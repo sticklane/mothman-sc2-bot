@@ -1081,12 +1081,110 @@
   (step-layer1-perception! rt-b3 obs-b3)
   (define acts-b3 (step-layer2-economy! rt-b3 obs-b3))
   (define b3-no-tl? (not (has-build-sym? acts-b3 'starport-techlab)))
+  ;; (c) Burrowed Widow Mine on 1 bare Starport -> MUST NOT suppress Medivac #1 or divert Starport #1 to TechLab!
+  (define rt-wm (make-live-bot-runtime #:bot-name 'Mothman-T #:race 'Terran))
+  (define obs-wm
+    (mk-live-obs #:race 'Terran #:enemy-race 'Terran #:frame 6000
+                 #:minerals 200 #:gas 125 #:supply-used 42 #:supply-cap 78 #:army-supply 10
+                 #:mineral-harvesters 24 #:vespene-harvesters 6
+                 #:ally-buildings bldgs-bare-sp1 #:ally-units units-bare-sp1
+                 #:enemy-buildings (list (mk-u 13999 'command-center 120.0 120.0 #:hp 1500.0))
+                 #:enemy-units (list (hash-set (mk-u 13921 'widow-mine-burrowed 88.0 64.0 #:hp 90.0 #:cloak 2) 'burrowed #t))))
+  (step-layer1-perception! rt-wm obs-wm)
+  (define acts-wm (step-layer2-economy! rt-wm obs-wm))
+  (define wm-trains-medivac? (ormap (lambda (a) (and (pair? a) (eq? (car a) 'train) (eq? (second a) 'medivac))) acts-wm))
+  (define wm-no-tl? (not (has-build-sym? acts-wm 'starport-techlab)))
   (check-test "T9-terran-confirmed-cloak-on-bare-starport-builds-techlab-for-raven"
-              (and dt-builds-tl? dt-no-rx? b3-no-tl?)
-              (format "dtTL=~a dtNoRx=~a b3NoTL=~a dtActs=~a b3Acts=~a"
-                      dt-builds-tl? dt-no-rx? b3-no-tl?
-                      (filter (lambda (a) (and (pair? a) (memq (car a) '(build train)))) acts-dt)
-                      (filter (lambda (a) (and (pair? a) (memq (car a) '(build train)))) acts-b3))))
+              (and dt-builds-tl? dt-no-rx? b3-no-tl? wm-trains-medivac? wm-no-tl?)
+              (format "dtTL=~a dtNoRx=~a b3NoTL=~a wmMed=~a wmNoTL=~a wmActs=~a"
+                      dt-builds-tl? dt-no-rx? b3-no-tl? wm-trains-medivac? wm-no-tl?
+                      (filter (lambda (a) (and (pair? a) (memq (car a) '(build train)))) acts-wm))))
+
+;; -----------------------------------------------------------------------------
+;; T10: Zerg ZvZ Brain-Scheduled Overseer Morphs Reliably (No 0-Overseer Stall)
+;; -----------------------------------------------------------------------------
+(let ()
+  (define (has-morph-sym? acts sym)
+    (ormap (lambda (a) (and (pair? a) (eq? (car a) 'morph) (eq? (second a) sym))) acts))
+  (define rt-zvz (make-live-bot-runtime #:bot-name 'Mothman-Z #:race 'Zerg))
+  (define z-bldgs
+    (list (mk-u 14001 'lair 32.5 32.5 #:hp 2000.0 #:assigned-harvesters 16 #:ideal-harvesters 16)
+          (mk-u 14002 'hatchery 62.5 32.5 #:hp 1500.0 #:assigned-harvesters 16 #:ideal-harvesters 16)
+          (mk-u 14003 'hatchery 32.5 64.5 #:hp 1500.0 #:assigned-harvesters 8 #:ideal-harvesters 16)
+          (mk-u 14004 'spawning-pool 36.0 36.0 #:hp 1000.0)
+          (mk-u 14005 'roach-warren 38.0 34.0 #:hp 850.0)
+          (mk-u 14006 'extractor 28.5 36.5 #:hp 500.0 #:assigned-harvesters 3 #:ideal-harvesters 3)
+          (mk-u 14007 'extractor 36.5 28.5 #:hp 500.0 #:assigned-harvesters 3 #:ideal-harvesters 3)))
+  (define z-units
+    (append (for/list ([i (in-range 40)]) (mk-u (+ 14100 i) 'drone 29.0 (+ 28.0 (* 0.15 i)) #:hp 40.0))
+            (for/list ([i (in-range 8)]) (mk-u (+ 14200 i) 'roach 46.0 (+ 30.0 (* 0.3 i)) #:hp 145.0))
+            (list (mk-u 14301 'queen 34.0 32.0 #:hp 175.0)
+                  (mk-u 14302 'queen 60.0 32.0 #:hp 175.0)
+                  (mk-u 14303 'queen 34.0 62.0 #:hp 175.0)
+                  (mk-u 14311 'overlord 35.0 35.0 #:hp 200.0 #:flying #t)
+                  (mk-u 14312 'overlord 37.0 35.0 #:hp 200.0 #:flying #t)
+                  (mk-u 14321 'larva 33.0 31.0 #:hp 25.0)
+                  (mk-u 14322 'larva 33.5 31.0 #:hp 25.0))))
+  ;; ZvZ with ready Lair, 3 Hatcheries, 60M/65G, 0 Overseers, enemy Queen/Overlord -> MUST morph Overseer #1!
+  (define obs-zvz
+    (mk-live-obs #:race 'Zerg #:enemy-race 'Zerg #:frame 6524
+                 #:minerals 60 #:gas 65 #:supply-used 62 #:supply-cap 84 #:army-supply 16
+                 #:mineral-harvesters 34 #:vespene-harvesters 6
+                 #:ally-buildings z-bldgs #:ally-units z-units
+                 #:enemy-units (list (mk-u 14901 'queen 110.0 110.0 #:hp 175.0)
+                                     (mk-u 14902 'overlord 112.0 112.0 #:hp 200.0 #:flying #t)
+                                     (mk-u 14903 'roach 108.0 108.0 #:hp 145.0))))
+  (step-layer1-perception! rt-zvz obs-zvz)
+  (define acts-zvz (step-layer2-economy! rt-zvz obs-zvz))
+  (check-test "T10-zerg-zvz-brain-scheduled-overseer-morphs-reliably"
+              (has-morph-sym? acts-zvz 'overseer)
+              (format "acts=~a" (filter (lambda (a) (and (pair? a) (memq (car a) '(morph train build)))) acts-zvz))))
+
+;; -----------------------------------------------------------------------------
+;; T11: Protoss Gateway Stalkers Respect Brain saving_for=immortal Escrow Floor
+;; -----------------------------------------------------------------------------
+(let ()
+  (define (has-train-sym? acts sym)
+    (ormap (lambda (a) (and (pair? a) (eq? (car a) 'train) (eq? (second a) sym))) acts))
+  (define p-bldgs
+    (list (mk-u 15001 'nexus 32.5 32.5 #:hp 1000.0 #:shield 1000.0 #:order-count 1 #:assigned-harvesters 16 #:ideal-harvesters 16)
+          (mk-u 15002 'nexus 62.5 32.5 #:hp 1000.0 #:shield 1000.0 #:order-count 1 #:assigned-harvesters 16 #:ideal-harvesters 16)
+          (mk-u 15003 'pylon 38.0 32.0 #:hp 200.0 #:shield 200.0)
+          (mk-u 15004 'pylon 44.0 34.0 #:hp 200.0 #:shield 200.0)
+          (mk-u 15005 'gateway 42.0 34.0 #:hp 500.0 #:shield 500.0)
+          (mk-u 15006 'gateway 42.0 38.0 #:hp 500.0 #:shield 500.0)
+          (mk-u 15007 'cybernetics-core 46.0 34.0 #:hp 550.0 #:shield 550.0 #:order-count 1)
+          (mk-u 15008 'robotics-facility 46.0 38.0 #:hp 450.0 #:shield 450.0)
+          (mk-u 15009 'assimilator 28.5 36.5 #:hp 300.0 #:shield 300.0 #:assigned-harvesters 3 #:ideal-harvesters 3)
+          (mk-u 15010 'assimilator 36.5 28.5 #:hp 300.0 #:shield 300.0 #:assigned-harvesters 3 #:ideal-harvesters 3)
+          (mk-u 15011 'assimilator 58.5 36.5 #:hp 300.0 #:shield 300.0 #:assigned-harvesters 3 #:ideal-harvesters 3)))
+  (define p-units
+    (append (for/list ([i (in-range 34)]) (mk-u (+ 15100 i) 'probe 29.0 (+ 28.0 (* 0.15 i)) #:hp 20.0 #:shield 20.0))
+            (for/list ([i (in-range 6)]) (mk-u (+ 15200 i) 'stalker 48.0 (+ 30.0 (* 0.35 i)) #:hp 80.0 #:shield 80.0))
+            (list (mk-u 15220 'observer 50.0 34.0 #:hp 40.0 #:shield 20.0 #:flying #t))))
+  ;; (a) Peaceful PvP with idle Robotics Facility, 0 Immortals, 145M/120G -> Brain saves for Immortal; Stalkers MUST NOT drain!
+  (define rt-p1 (make-live-bot-runtime #:bot-name 'Mothman-P #:race 'Protoss))
+  (define obs-p145
+    (mk-live-obs #:race 'Protoss #:enemy-race 'Protoss #:frame 7200
+                 #:minerals 145 #:gas 120 #:supply-used 47 #:supply-cap 70 #:army-supply 12
+                 #:mineral-harvesters 25 #:vespene-harvesters 9
+                 #:ally-buildings p-bldgs #:ally-units p-units
+                 #:enemy-units (list (mk-u 15901 'stalker 110.0 110.0 #:hp 80.0 #:shield 80.0)
+                                     (mk-u 15902 'stalker 112.0 110.0 #:hp 80.0 #:shield 80.0)
+                                     (mk-u 15903 'immortal 114.0 110.0 #:hp 200.0 #:shield 100.0))))
+  (step-layer1-perception! rt-p1 obs-p145)
+  (define acts-p145 (step-layer2-economy! rt-p1 obs-p145))
+  ;; (b) Once bank reaches 260M/120G -> MUST train Immortal #1!
+  (define rt-p2 (make-live-bot-runtime #:bot-name 'Mothman-P #:race 'Protoss))
+  (define obs-p260 (hash-set obs-p145 'minerals 260))
+  (step-layer1-perception! rt-p2 obs-p260)
+  (define acts-p260 (step-layer2-economy! rt-p2 obs-p260))
+  (check-test "T11-protoss-stalker-respects-brain-saving-for-immortal-escrow"
+              (and (not (has-train-sym? acts-p145 'stalker))
+                   (has-train-sym? acts-p260 'immortal))
+              (format "acts145=~a acts260=~a"
+                      (filter (lambda (a) (and (pair? a) (memq (car a) '(train build)))) acts-p145)
+                      (filter (lambda (a) (and (pair? a) (memq (car a) '(train build)))) acts-p260))))
 
 (printf "\n=== Summary: ~a passed, ~a failed ===\n" pass-count fail-count)
 (unless (= fail-count 0) (exit 1))

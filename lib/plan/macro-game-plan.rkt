@@ -3135,16 +3135,19 @@
                       (memq 'zerg-flyer-armor-1 researched-upgrades)
                       (not (sc2-tech-already-satisfied? 'zerg-flyer-armor-2 total-bldg-counts researched-upgrades pending-upgrades 1)))
              (add-goal-spec! 'zerg-flyer-armor-2 'tech-infrastructure 'research 1 520.0 'opp-cap-air-override)))
-         (when (and zerg-corruptors-ready?
+         (when (and enemy-cap-air?
+                    zerg-corruptors-ready?
                     zerg-lair-or-hive-ready?
                     (= (bldg-count-equivalent total-bldg-counts 'hive) 0))
-           (when (= (bldg-count-equivalent total-bldg-counts 'infestation-pit) 0)
+           (when (= (max (bldg-count-equivalent total-bldg-counts 'infestation-pit)
+                         (bldg-count-equivalent ready-bldg-counts 'infestation-pit)) 0)
              (add-goal-spec! 'infestation-pit 'tech-infrastructure 'build 1 518.0 'opp-cap-air-override))
            (when (> (bldg-count-equivalent ready-bldg-counts 'infestation-pit) 0)
              (add-goal-spec! 'hive 'tech-infrastructure 'morph 1 518.0 'opp-cap-air-override)))
-         (when (> (bldg-count-equivalent ready-bldg-counts 'hive) 0)
-           (add-goal-spec! 'viper 'army-production 'train (if zerg-corruptors-ready? 3 2)
-                           (if zerg-corruptors-ready? 518.0 490.0) 'opp-cap-air-override))]
+         (when (and enemy-cap-air?
+                    zerg-corruptors-ready?
+                    (> (bldg-count-equivalent ready-bldg-counts 'hive) 0))
+           (add-goal-spec! 'viper 'army-production 'train 3 518.0 'opp-cap-air-override))]
         [(Terran)
          (when (> (bldg-count-equivalent ready-bldg-counts 'factory) 0)
            (add-goal-spec! 'starport 'tech-infrastructure 'build (if (>= active-bases 3) 3 2) 510.0 'opp-cap-air-override))

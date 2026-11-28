@@ -698,7 +698,6 @@
   (or (memq csym '(spine-crawler bunker shield-battery planetary-fortress))
       (and requires-anti-air?
            (memq csym '(queen spore-crawler lair hydralisk-den hydralisk spire corruptor mutalisk
-                        zerg-flyer-armor-1 zerg-flyer-armor-2 infestation-pit hive viper
                         marine missile-turret engineering-bay viking-fighter starport thor cyclone
                         stalker blink cybernetics-core photon-cannon stargate fleet-beacon phoenix void-ray tempest carrier)))
       (and requires-detection?
@@ -955,9 +954,6 @@
        (or
         (t3-explicit-rush-intent-matches? nsym steps-so-far post-bo-goals raw-mirror-signals
                                           effective-phase-supply workers active-bases)
-        ;; Standard late-midgame Pro BO step (min-sup > 50): on-supply, >=34W, >=2 bases
-        ;; (prevents crippled low-supply clock drift from triggering premature T3, while
-        ;;  letting Track 2a schedule it at its natural macro-tech weight below Robo/Colossus!)
         (ormap (lambda (g)
                  (and (pro-bo-goal? g)
                       (let ([gsym (normalize-brain-sym (pro-bo-goal-target-sym g))]
@@ -1604,19 +1600,27 @@
              'photon-cannon 490.0
              'high-templar 488.0)]))
 
-(define (slice15-cap-air-extra-syms race ready-bldg-counts unit-counts)
+(define (slice15-cap-air-extra-syms race ready-bldg-counts unit-counts [total-bldg-counts ready-bldg-counts])
   (case race
     [(Zerg)
+     (define corr6? (>= (unit-count-equivalent unit-counts 'corruptor) 6))
      (append '(spire corruptor queen spore-crawler)
-             (if (> (bldg-count-equivalent ready-bldg-counts 'hive) 0) '(viper) '())
-             (if (or (> (bldg-count-equivalent ready-bldg-counts 'lair) 0)
-                     (> (bldg-count-equivalent ready-bldg-counts 'hive) 0))
+             (if (and corr6? (> (bldg-count-equivalent ready-bldg-counts 'hive) 0)) '(viper) '())
+             (if (and corr6?
+                      (or (> (bldg-count-equivalent ready-bldg-counts 'lair) 0)
+                          (> (bldg-count-equivalent ready-bldg-counts 'hive) 0))
+                      (= (max (bldg-count-equivalent total-bldg-counts 'infestation-pit)
+                              (bldg-count-equivalent ready-bldg-counts 'infestation-pit)) 0)
+                      (= (bldg-count-equivalent total-bldg-counts 'hive) 0))
                  '(infestation-pit)
                  '())
-             (if (> (bldg-count-equivalent ready-bldg-counts 'infestation-pit) 0) '(hive) '())
+             (if (and corr6?
+                      (> (bldg-count-equivalent ready-bldg-counts 'infestation-pit) 0)
+                      (= (bldg-count-equivalent total-bldg-counts 'hive) 0))
+                 '(hive) '())
              (if (or (> (bldg-count-equivalent ready-bldg-counts 'spire) 0)
                      (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0))
-                 '(zerg-flyer-armor-1 zerg-flyer-armor-2)
+                 (if corr6? '(zerg-flyer-armor-1 zerg-flyer-armor-2) '(zerg-flyer-armor-1))
                  '()))]
     [(Terran)
      (append '(starport viking-fighter cyclone missile-turret)
@@ -2048,13 +2052,6 @@
                                           [else #f])])
                                 (and (real? v) (max 0 (inexact->exact (floor v)))))))
 
-;; Helper: convert building/unit counts hash to flat list of symbols for legacy APIs
-(define (counts-hash->symbol-list ht)
-  (apply append
-         (for/list ([(sym cnt) (in-hash ht)]
-                    #:when (and (symbol? sym) (> cnt 0)))
-           (make-list (min 30 cnt) sym))))
-
 ;; Helper: rotate SW-canonical `(build sym x y)` offsets from `(base-x, base-y)` via exact SO(2)
 ;; onto the actual spawn's `(nat - base)` basis (exact identity on SW spawns, 4-corner symmetric on NE/NW/SE).
 (define (reproject-sw-build-action-symmetric act base-x base-y nat-x nat-y)
@@ -2309,9 +2306,6 @@
     (terran-desired-factories race enemy-race active-bases effective-phase-supply))
   (define enemy-tank-cnt (unit-count-equivalent enemy-u-counts 'siege-tank))
   (define ready-fac-cnt (bldg-count-equivalent ready-bldg-counts 'factory))
-  ;; L29-P0-2 (`#17/#47 TvT0Tank`): Keep `desired-factories >= 2` once >= 2 ready Factories exist
-  ;; in TvT (or vs >= 2 Tanks) regardless of transient gas dips (< 150G), so Factory #2 ALWAYS
-  ;; attaches its TechLab!
   (if (and (eq? race 'Terran)
            (or (eq? enemy-race 'Terran) (>= enemy-tank-cnt 2))
            (or (>= ready-fac-cnt 2)
@@ -2643,7 +2637,6 @@
     [(Zerg)
      (or (not (not (memq nsym '(hatchery extractor queen roach-warren baneling-nest
                                 lair evolution-chamber spore-crawler))))
-         ;; L48-W3B (`r14` Zerg): First 6 fast (17s) Zerglings BEFORE 36s SpineCrawler #1!
          (and (eq? nsym 'spine-crawler)
               (< (unit-count-equivalent unit-counts 'zergling) 6)))]
     [(Protoss)
@@ -2757,6 +2750,22 @@
                  base-x base-y nat-x nat-y third-x third-y)
     state)
 
+  (define (u# s) (unit-count-equivalent unit-counts s))
+  (define (eu# s) (unit-count-equivalent enemy-u-counts s))
+  (define (rb# s) (bldg-count-equivalent ready-bldg-counts s))
+  (define (tb# s) (bldg-count-equivalent total-bldg-counts s))
+  (define (eb# s) (bldg-count-equivalent enemy-b-counts s))
+  (define (u? s) (> (u# s) 0))
+  (define (eu? s) (> (eu# s) 0))
+  (define (rb? s) (> (rb# s) 0))
+  (define (tb? s) (> (tb# s) 0))
+  (define (eb? s) (> (eb# s) 0))
+  (define (u#sum . syms) (for/sum ([s (in-list syms)]) (u# s)))
+  (define (eu#sum . syms) (for/sum ([s (in-list syms)]) (eu# s)))
+  (define (ready-gw#) (+ (rb# 'gateway) (rb# 'warp-gate)))
+  (define (total-gw#) (+ (tb# 'gateway) (tb# 'warp-gate)))
+  (define (spire-ready?) (or (rb? 'spire) (rb? 'greater-spire)))
+  (define (spire-total?) (or (tb? 'spire) (tb? 'greater-spire)))
   (define effective-phase-supply (max supply-used peak-supply-reached))
   (define all-upgs (remove-duplicates (append researched-upgrades pending-upgrades) eq?))
   (define raw-mirror-signals (macro-world-state-mirror-signals state))
@@ -2778,20 +2787,20 @@
          (if (and (hash? raw-mirror-signals) (real? (hash-ref raw-mirror-signals 'enemy-bases #f)))
              (inexact->exact (floor (hash-ref raw-mirror-signals 'enemy-bases 1)))
              1)
-         (bldg-count-equivalent enemy-b-counts 'hatchery)
-         (bldg-count-equivalent enemy-b-counts 'lair)
-         (bldg-count-equivalent enemy-b-counts 'hive)
-         (bldg-count-equivalent enemy-b-counts 'command-center)
-         (bldg-count-equivalent enemy-b-counts 'orbital-command)
-         (bldg-count-equivalent enemy-b-counts 'planetary-fortress)
-         (bldg-count-equivalent enemy-b-counts 'nexus)))
+         (eb# 'hatchery)
+         (eb# 'lair)
+         (eb# 'hive)
+         (eb# 'command-center)
+         (eb# 'orbital-command)
+         (eb# 'planetary-fortress)
+         (eb# 'nexus)))
   (define enemy-gas-est
     (max (if (and (hash? raw-mirror-signals) (real? (hash-ref raw-mirror-signals 'enemy-gas-count #f)))
              (inexact->exact (floor (hash-ref raw-mirror-signals 'enemy-gas-count 0)))
              0)
-         (bldg-count-equivalent enemy-b-counts 'extractor)
-         (bldg-count-equivalent enemy-b-counts 'refinery)
-         (bldg-count-equivalent enemy-b-counts 'assimilator)))
+         (eb# 'extractor)
+         (eb# 'refinery)
+         (eb# 'assimilator)))
   (define opp-commitment-ht
     (let ([ext (and (hash? raw-mirror-signals) (hash-ref raw-mirror-signals 'opp-commitment-ht #f))])
       (if (hash? ext)
@@ -2872,12 +2881,12 @@
   (define raw-enemy-heavy-cap-air-plan?
     (or (protoss-enemy-capital-air? enemy-u-counts)
         opp-cap-air-override?
-        (> (unit-count-equivalent enemy-u-counts 'tempest) 0)
-        (> (unit-count-equivalent enemy-u-counts 'carrier) 0)
-        (> (unit-count-equivalent enemy-u-counts 'battlecruiser) 0)
-        (> (unit-count-equivalent enemy-u-counts 'mothership) 0)
-        (> (bldg-count-equivalent enemy-b-counts 'fusion-core) 0)
-        (> (bldg-count-equivalent enemy-b-counts 'fleet-beacon) 0)))
+        (eu? 'tempest)
+        (eu? 'carrier)
+        (eu? 'battlecruiser)
+        (eu? 'mothership)
+        (eb? 'fusion-core)
+        (eb? 'fleet-beacon)))
   (define enemy-heavy-cap-air-plan?
     (enemy-cap-air-latch-update! race enemy-race frame raw-enemy-heavy-cap-air-plan?))
   (define (sg-unit-allowed? raw-sym [cur-cnt #f])
@@ -2886,24 +2895,19 @@
       (and (eq? race 'Protoss)
            (eq? nsym 'phoenix)
            (not enemy-heavy-cap-air-plan?)
-           (or (>= (unit-count-equivalent enemy-u-counts 'banshee) 1)
-               (>= (+ (unit-count-equivalent enemy-u-counts 'phoenix)
-                      (unit-count-equivalent enemy-u-counts 'mutalisk)
-                      (unit-count-equivalent enemy-u-counts 'oracle))
-                   4)
-               (and eff-req-det? eff-req-aa?))))
+           (or (>= (eu# 'banshee) 1) (>= (eu#sum 'phoenix 'mutalisk 'oracle) 4) (and eff-req-det? eff-req-aa?))))
     (and (not (and (eq? race 'Protoss) (eq? nsym 'phoenix) enemy-heavy-cap-air-plan?))
          (or phoenix-vs-banshee-exempt?
              (not (memq nsym sg-suppressed-units)))
          (or phoenix-vs-banshee-exempt?
              (not (hash-has-key? sg-unit-caps nsym))
              (let ([cap (hash-ref sg-unit-caps nsym 999)]
-                   [have (or cur-cnt (unit-count-equivalent unit-counts nsym))])
+                   [have (or cur-cnt (u# nsym))])
                (< have cap)))))
   (define benchmark-targets
     (normalized-pro-unit-benchmarks race enemy-race frame active-bases))
-  (define has-robo? (> (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0))
-  (define has-ready-armory? (> (bldg-count-equivalent ready-bldg-counts 'armory) 0))
+  (define has-robo? (tb? 'robotics-facility))
+  (define has-ready-armory? (rb? 'armory))
   (define enemy-cap-air? enemy-heavy-cap-air-plan?)
   (define enemy-cap-air-ground-aa? (terran-enemy-capital-air-with-ground-aa? enemy-u-counts))
   (define desired-thors (terran-desired-thor-cap enemy-u-counts))
@@ -2931,19 +2935,13 @@
         (desired-zerg-spore-count active-bases enemy-u-counts enemy-b-counts enemy-race
                                   eff-req-aa? eff-req-det?)
         0))
-  (define has-lair-or-hive-ready?
-    (or (> (bldg-count-equivalent ready-bldg-counts 'lair) 0)
-        (> (bldg-count-equivalent ready-bldg-counts 'hive) 0)))
-  (define enemy-widow-mine-cnt-plan
-    (+ (unit-count-equivalent enemy-u-counts 'widow-mine)
-       (unit-count-equivalent enemy-u-counts 'widow-mine-burrowed)))
+  (define has-lair-or-hive-ready? (or (rb? 'lair) (rb? 'hive)))
+  (define enemy-widow-mine-cnt-plan (+ (eu# 'widow-mine) (eu# 'widow-mine-burrowed)))
   (define desired-overseers
     (if (eq? race 'Zerg)
         (desired-zerg-overseer-count active-bases army-supply has-lair-or-hive-ready? eff-req-det?
                                      #:enemy-widow-mines enemy-widow-mine-cnt-plan)
         0))
-  ;; L40-P0-2c (`#01 ZvZ` 13 OverlordTransports): Strictly cap ZvZ droppers <= 2 (and 0 while
-  ;; < 3 bases, < 75 army supply, or under any active threat/attack).
   (define desired-droppers
     (if (eq? race 'Zerg)
         (let ([raw (desired-zerg-overlord-transport-count active-bases army-supply workers has-lair-or-hive-ready? under-attack?)])
@@ -2958,13 +2956,13 @@
         0))
   (define gas-bldg-sym
     (case race [(Zerg) 'extractor] [(Terran) 'refinery] [else 'assimilator]))
-  (define total-gas-bldgs (bldg-count-equivalent total-bldg-counts gas-bldg-sym))
+  (define total-gas-bldgs (tb# gas-bldg-sym))
   (define suppress-tvp-extra-rax?
     (suppress-terran-extra-barracks-for-tvp-factory?
      race enemy-race
-     (bldg-count-equivalent total-bldg-counts 'barracks)
-     (bldg-count-equivalent total-bldg-counts 'factory)
-     (unit-count-equivalent unit-counts 'siege-tank)
+     (tb# 'barracks)
+     (tb# 'factory)
+     (u# 'siege-tank)
      minerals frame total-gas-bldgs gas
      enemy-u-counts enemy-b-counts))
   (define crisis-defer?
@@ -2979,7 +2977,7 @@
     (for/sum ([u (in-list '(mutalisk corruptor brood-lord phoenix oracle void-ray
                             carrier tempest mothership banshee liberator
                             viking-fighter battlecruiser))])
-      (unit-count-equivalent enemy-u-counts u)))
+      (eu# u)))
   (define defer-stargate?
     (and (not (and (eq? race 'Protoss)
                    (or enemy-cap-air?
@@ -2992,38 +2990,35 @@
          (= army-supply 0)))
   (define root-combat-facility-ready?
     (case race
-      [(Zerg) (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)]
-      [(Terran) (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)]
-      [else (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-                  (bldg-count-equivalent ready-bldg-counts 'warp-gate)) 0)]))
+      [(Zerg) (rb? 'spawning-pool)]
+      [(Terran) (rb? 'barracks)]
+      [else (> (ready-gw#) 0)]))
   (define early-enemy-combat-arrived?
     (and (< frame 3360)
          (or under-attack?
              (>= enemy-threat-supply 2)
-             (>= (unit-count-equivalent enemy-u-counts 'zergling) 6)
-             (and (>= (unit-count-equivalent enemy-u-counts 'zergling) 4)
+             (>= (eu# 'zergling) 6)
+             (and (>= (eu# 'zergling) 4)
                   (or (> enemy-threat-supply 0) (< frame 2688)))
-             (and (>= (unit-count-equivalent enemy-u-counts 'zergling) 2)
-                  (> enemy-threat-supply 0))
-             (>= (unit-count-equivalent enemy-u-counts 'zealot) 2)
-             (and (>= (unit-count-equivalent enemy-u-counts 'zealot) 1)
-                  (> enemy-threat-supply 0))
-             (>= (unit-count-equivalent enemy-u-counts 'marine) 2)
-             (>= (unit-count-equivalent enemy-u-counts 'marauder) 1))))
+             (and (>= (eu# 'zergling) 2) (> enemy-threat-supply 0))
+             (>= (eu# 'zealot) 2)
+             (and (>= (eu# 'zealot) 1) (> enemy-threat-supply 0))
+             (>= (eu# 'marine) 2)
+             (>= (eu# 'marauder) 1))))
   (define tvz-sealed-wall-light-lings-ok?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Zerg)
          (>= frame 1680)
          (not under-attack?)
          (<= enemy-threat-supply 3.0)
-         (<= (unit-count-equivalent enemy-u-counts 'zergling) 6)
-         (= (unit-count-equivalent enemy-u-counts 'roach) 0)
-         (= (unit-count-equivalent enemy-u-counts 'ravager) 0)
-         (= (unit-count-equivalent enemy-u-counts 'baneling) 0)
-         (>= (bldg-count-equivalent total-bldg-counts 'supply-depot) 2)
-         (>= (bldg-count-equivalent total-bldg-counts 'barracks) 1)
-         (>= (bldg-count-equivalent total-bldg-counts 'refinery) 1)
-         (or (>= (unit-count-equivalent unit-counts 'marine) 1)
+         (<= (eu# 'zergling) 6)
+         (= (eu# 'roach) 0)
+         (= (eu# 'ravager) 0)
+         (= (eu# 'baneling) 0)
+         (>= (tb# 'supply-depot) 2)
+         (>= (tb# 'barracks) 1)
+         (>= (tb# 'refinery) 1)
+         (or (>= (u# 'marine) 1)
              (>= minerals 200))))
   (define early-worker-rush-active?
     (compute-early-worker-rush-active?
@@ -3034,26 +3029,20 @@
              (not tvz-sealed-wall-light-lings-ok?)
              (or under-attack?
                  (>= enemy-threat-supply 3.0)
-                 (>= (unit-count-equivalent enemy-u-counts 'zergling) 6)
-                 (and (>= (unit-count-equivalent enemy-u-counts 'zergling) 4)
+                 (>= (eu# 'zergling) 6)
+                 (and (>= (eu# 'zergling) 4)
                       (or (> enemy-threat-supply 0)
                           (< frame 2688)))
-                 (and (>= (unit-count-equivalent enemy-u-counts 'zergling) 2)
-                      (>= enemy-threat-supply 1.0)
-                      (< army-supply 4))))))
+                 (and (>= (eu# 'zergling) 2) (>= enemy-threat-supply 1.0) (< army-supply 4))))))
   (define plan-supply-sym
     (case race [(Zerg) 'overlord] [(Terran) 'supply-depot] [else 'pylon]))
   (define plan-cur-supply-cnt
     (case race
-      [(Zerg) (unit-count-equivalent unit-counts 'overlord)]
-      [(Terran) (bldg-count-equivalent total-bldg-counts 'supply-depot)]
-      [else (bldg-count-equivalent total-bldg-counts 'pylon)]))
+      [(Zerg) (u# 'overlord)]
+      [(Terran) (tb# 'supply-depot)]
+      [else (tb# 'pylon)]))
   (define plan-total-townhalls
     (count-effective-townhalls race active-bases ready-bldg-counts total-bldg-counts))
-  ;; L39-P0-2a (`#28 ZvP mini-puck` 0-Hatchery Overlord escrow deadlock, SB 74.6%):
-  ;; When all TownHalls are gone (`active-bases == 0`, `plan-total-townhalls == 0`, `workers >= 1`),
-  ;; Zerg has 0 Larva (cannot morph Overlord!), and any race MUST rebuild a TownHall (`u=2500.0`)
-  ;; strictly above supply escrow!
   (define plan-zero-townhall-rebuild?
     (zero-townhall-destroyed-state? race workers ready-bldg-counts total-bldg-counts open-facility-slots))
   (define hard-supply-block?
@@ -3068,22 +3057,18 @@
          (<= pending-supply 0)
          (<= supply-left 1)
          (<= supply-cap (* 15 (max 1 active-bases)))
-         (or (and (eq? race 'Protoss)
-                  (= (bldg-count-equivalent total-bldg-counts 'pylon) 0)
-                  (>= supply-used 14))
-             (and (eq? race 'Terran)
-                  (= (bldg-count-equivalent total-bldg-counts 'supply-depot) 0)
-                  (>= supply-used 14)))))
+         (or (and (eq? race 'Protoss) (= (tb# 'pylon) 0) (>= supply-used 14))
+             (and (eq? race 'Terran) (= (tb# 'supply-depot) 0) (>= supply-used 14)))))
   (define supply-lockout-active?
     (or hard-supply-block? zero-supply-provider-lockout?))
 
   (define scouted-early-pool-or-rush?
     (or under-early-rush-crisis?
         (and (< frame 1904)
-             (> (bldg-count-equivalent enemy-b-counts 'spawning-pool) 0))
+             (eb? 'spawning-pool))
         (and (< frame 3200)
              (or (>= enemy-threat-supply 2.0)
-                 (and (>= (unit-count-equivalent enemy-u-counts 'zergling) 4)
+                 (and (>= (eu# 'zergling) 4)
                       (or (< frame 2688) (> enemy-threat-supply 0)))))))
   (define-values (elapsed-sec raw-steps-so-far due-upgs due-units due-timing-goals)
     (collect-due-bo-context race enemy-race frame effective-phase-supply
@@ -3132,20 +3117,14 @@
      plan-total-townhalls steps-so-far due-timing-goals repaired-prereqs
      post-bo-goals post-bo-deviation))
 
-  ;; Loop 64 A3 (Graph 18 Terran Medivac proportional Bio cap across all plan tracks):
-  ;; `<= floor(bio_sup / 5)`, max 6, `#3+` requires `bio_sup >= 14` (0 Medivacs when `bio_sup < 6`).
   (define terran-bio-sup-plan
     (if (eq? race 'Terran)
-        (+ (unit-count-equivalent unit-counts 'marine)
-           (* 2 (unit-count-equivalent unit-counts 'marauder))
-           (* 2 (unit-count-equivalent unit-counts 'ghost))
-           (unit-count-equivalent unit-counts 'reaper))
+        (+ (u# 'marine) (* 2 (u# 'marauder)) (* 2 (u# 'ghost)) (u# 'reaper))
         0))
   (define terran-medivac-bio-cap-plan
     (let ([raw (min 6 (max (if (>= terran-bio-sup-plan 6) 1 0)
                            (quotient terran-bio-sup-plan 5)))])
       (if (< terran-bio-sup-plan 14) (min 2 raw) raw)))
-  ;; Loop 90 Wave 3: Delegate Tracks 1..7 goal-spec synthesis cleanly to `lib/plan/macro-game-plan.rkt`.
   (define-values (raw-goal-specs slice15-defense-stabilized?)
     (synthesize-plan-goal-specs
      *PMB-PLAN-SYNTH-OPS*
@@ -3273,10 +3252,9 @@
               (eq? kind 'build)
               (eq? (plan-goal-node-status base-node) 'actionable-now)
               (< workers 13)
-              (> (bldg-count-equivalent total-bldg-counts 'spawning-pool) 0)
+              (tb? 'spawning-pool)
               (not (memq id '(spawning-pool spine-crawler spore-crawler)))
-              (or (not (eq? id 'extractor))
-                  (> (bldg-count-equivalent total-bldg-counts 'extractor) 0)))
+              (or (not (eq? id 'extractor)) (tb? 'extractor)))
          (struct-copy plan-goal-node base-node
                       [status 'needs-prereq]
                       [next-action-sym 'drone])]
@@ -3599,6 +3577,27 @@
   (parameterize ([current-ready-bldg-cache (cons ready-bldg-counts (make-hasheq))]
                  [current-total-bldg-cache (cons total-bldg-counts (make-hasheq))]
                  [current-unit-count-cache (cons unit-counts (make-hasheq))])
+    (define (u# s) (unit-count-equivalent unit-counts s))
+    (define (eu# s) (unit-count-equivalent enemy-u-counts s))
+    (define (rb# s) (bldg-count-equivalent ready-bldg-counts s))
+    (define (tb# s) (bldg-count-equivalent total-bldg-counts s))
+    (define (eb# s) (bldg-count-equivalent enemy-b-counts s))
+    (define (u? s) (> (u# s) 0))
+    (define (eu? s) (> (eu# s) 0))
+    (define (rb? s) (> (rb# s) 0))
+    (define (tb? s) (> (tb# s) 0))
+    (define (eb? s) (> (eb# s) 0))
+    (define (u#sum . syms) (for/sum ([s (in-list syms)]) (u# s)))
+    (define (eu#sum . syms) (for/sum ([s (in-list syms)]) (eu# s)))
+    (define (rb#sum . syms) (for/sum ([s (in-list syms)]) (rb# s)))
+    (define (tb#sum . syms) (for/sum ([s (in-list syms)]) (tb# s)))
+    (define (eb#sum . syms) (for/sum ([s (in-list syms)]) (eb# s)))
+    (define (ready-gw#) (+ (rb# 'gateway) (rb# 'warp-gate)))
+    (define (total-gw#) (+ (tb# 'gateway) (tb# 'warp-gate)))
+    (define (spire-ready?) (or (rb? 'spire) (rb? 'greater-spire)))
+    (define (spire-total?) (or (tb? 'spire) (tb? 'greater-spire)))
+    (define (slot# s) (if (hash? open-facility-slots) (hash-ref open-facility-slots s 0) 0))
+    (define (slot-open? s) (or (not (hash? open-facility-slots)) (> (hash-ref open-facility-slots s 0) 0)))
     (define effective-phase-supply (max supply-used peak-supply-reached))
 
     ;; 1. Evaluate pro supply curve targets & synthesize live Dynamic Macro Plan
@@ -3684,45 +3683,20 @@
     (define plan-next-actions-ht (dynamic-macro-plan-translated-next-actions dyn-plan))
 
     ;; Unpack reusable per-step context from synthesize-dynamic-macro-plan/ctx
-    (define all-upgs (dyn-plan-ctx-all-upgs dp-ctx))
-    (define benchmark-targets (dyn-plan-ctx-benchmark-targets dp-ctx))
-    (define has-robo? (dyn-plan-ctx-has-robo? dp-ctx))
-    (define has-ready-armory? (dyn-plan-ctx-has-ready-armory? dp-ctx))
-    (define enemy-cap-air? (dyn-plan-ctx-enemy-cap-air? dp-ctx))
-    (define enemy-cap-air-ground-aa? (dyn-plan-ctx-enemy-cap-air-ground-aa? dp-ctx))
-    (define desired-thors (dyn-plan-ctx-desired-thors dp-ctx))
-    (define air-fleet-cnt (dyn-plan-ctx-air-fleet-cnt dp-ctx))
-    (define ship-weap-due? (dyn-plan-ctx-ship-weap-due? dp-ctx))
-    (define zvp-stargate-threat? (dyn-plan-ctx-zvp-stargate-threat? dp-ctx))
-    (define keep-spire-aa? (dyn-plan-ctx-keep-spire-aa? dp-ctx))
-    (define aa-effective? (dyn-plan-ctx-aa-effective? dp-ctx))
-    (define pvt-fast-kiter-threat? (dyn-plan-ctx-pvt-fast-kiter-threat? dp-ctx))
-    (define tvp-cannon-contain? (dyn-plan-ctx-tvp-cannon-contain? dp-ctx))
-    (define desired-spores (dyn-plan-ctx-desired-spores dp-ctx))
-    (define has-lair-or-hive-ready? (dyn-plan-ctx-has-lair-or-hive-ready? dp-ctx))
-    (define desired-overseer-cnt (dyn-plan-ctx-desired-overseers dp-ctx))
-    (define desired-dropper-cnt (dyn-plan-ctx-desired-droppers dp-ctx))
-    (define gas-bldg-sym (dyn-plan-ctx-gas-bldg-sym dp-ctx))
-    (define total-gas-bldgs (dyn-plan-ctx-total-gas-bldgs dp-ctx))
-    (define suppress-tvp-extra-rax? (dyn-plan-ctx-suppress-tvp-extra-rax? dp-ctx))
-    (define crisis-defer? (dyn-plan-ctx-crisis-defer? dp-ctx))
-    (define severe-crisis-static-def? (dyn-plan-ctx-severe-crisis-static-def? dp-ctx))
-    (define defer-stargate? (dyn-plan-ctx-defer-stargate? dp-ctx))
-    (define early-zero-army-attack? (dyn-plan-ctx-early-zero-army-attack? dp-ctx))
-    (define root-combat-facility-ready? (dyn-plan-ctx-root-combat-facility-ready? dp-ctx))
-    (define early-worker-rush-active? (dyn-plan-ctx-early-worker-rush-active? dp-ctx))
-    (define under-early-rush-crisis? (dyn-plan-ctx-under-early-rush-crisis? dp-ctx))
-    (define race-supply-sym (dyn-plan-ctx-supply-sym dp-ctx))
-    (define hard-supply-block? (dyn-plan-ctx-hard-supply-block? dp-ctx))
-    (define zero-supply-provider-lockout? (dyn-plan-ctx-zero-supply-provider-lockout? dp-ctx))
-    (define supply-lockout-active? (dyn-plan-ctx-supply-lockout-active? dp-ctx))
-    (define total-townhalls-incl-pending (dyn-plan-ctx-total-townhalls dp-ctx))
-    (define steps-so-far (dyn-plan-ctx-steps-so-far dp-ctx))
-    (define due-timing-goals (dyn-plan-ctx-due-timing-goals dp-ctx))
-    (define post-bo-goals (dyn-plan-ctx-post-bo-goals dp-ctx))
-    (define post-bo-deviation (dyn-plan-ctx-post-bo-deviation dp-ctx))
+    (match-define (dyn-plan-ctx
+                   all-upgs benchmark-targets
+                   has-robo? has-ready-armory? enemy-cap-air? enemy-cap-air-ground-aa?
+                   desired-thors _ ship-weap-due?
+                   zvp-stargate-threat? keep-spire-aa? aa-effective? pvt-fast-kiter-threat? tvp-cannon-contain?
+                   desired-spores has-lair-or-hive-ready? desired-overseer-cnt desired-dropper-cnt
+                   gas-bldg-sym total-gas-bldgs suppress-tvp-extra-rax?
+                   crisis-defer? severe-crisis-static-def? defer-stargate?
+                   early-zero-army-attack? root-combat-facility-ready? early-worker-rush-active? under-early-rush-crisis?
+                   race-supply-sym _ _ supply-lockout-active?
+                   total-townhalls-incl-pending steps-so-far due-timing-goals _
+                   post-bo-goals post-bo-deviation)
+      dp-ctx)
     (define raw-mirror-signals (macro-world-state-mirror-signals state))
-    ;; Loop 87D: Detect lifted Terran buildings for Zerg Spire + Mutalisk/Corruptor close-out
     (define enemy-lifted-terran-bldg-cnt
       (if (hash? enemy-b-counts)
           (for/sum ([sym (in-list '(command-center-flying orbital-command-flying
@@ -3748,22 +3722,17 @@
                (>= (exact->inexact army-supply) (* 1.5 (max 8.0 (exact->inexact enemy-threat-supply)))))))
     (define zerg-lifted-lair-due?
       (and zerg-lifted-terran-closeout?
-           (= (bldg-count-equivalent total-bldg-counts 'lair) 0)
-           (= (bldg-count-equivalent total-bldg-counts 'hive) 0)
-           (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-           (> (bldg-count-equivalent ready-bldg-counts 'hatchery) 0)))
+           (= (tb# 'lair) 0)
+           (= (tb# 'hive) 0)
+           (rb? 'spawning-pool)
+           (rb? 'hatchery)))
     (define zerg-lifted-spire-due?
       (and zerg-lifted-terran-closeout?
            has-lair-or-hive-ready?
-           (= (bldg-count-equivalent total-bldg-counts 'spire) 0)
-           (= (bldg-count-equivalent total-bldg-counts 'greater-spire) 0)))
+           (= (tb# 'spire) 0)
+           (= (tb# 'greater-spire) 0)))
     (define zerg-lifted-flyer-due?
-      (and zerg-lifted-terran-closeout?
-           (or (> (bldg-count-equivalent ready-bldg-counts 'spire) 0)
-               (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0))
-           (< (+ (unit-count-equivalent unit-counts 'mutalisk)
-                 (unit-count-equivalent unit-counts 'corruptor))
-              4)))
+      (and zerg-lifted-terran-closeout? (spire-ready?) (< (+ (u# 'mutalisk) (u# 'corruptor)) 4)))
     (define ws-depleting-bases (macro-world-state-depleting-bases state))
     (define ws-natural-blocked? (macro-world-state-natural-blocked? state))
     (define ws-owm-summary
@@ -3819,12 +3788,9 @@
        #:in-progress-tech-etas ws-in-progress-tech-etas))
     (define desired-addons-ht (macro-game-plan-desired-addons game-plan))
     (define fwd-tech-gas-reserve (escrow-flow-report-forward-tech-gas-reserve flow-report))
-    ;; L31-P0-2 (`#20/#21/H2H#06`): Detect 0 alive workers even when total-workers includes pending workers,
-    ;; while preserving legacy synthetic tests with empty unit-counts or explicit positive harvesters.
     (define race-worker-sym
       (case race [(Zerg) 'drone] [(Terran) 'scv] [else 'probe]))
-    (define alive-workers-in-counts
-      (if (hash? unit-counts) (unit-count-equivalent unit-counts race-worker-sym) 0))
+    (define alive-workers-in-counts (if (hash? unit-counts) (u# race-worker-sym) 0))
     (define zero-alive-workers?
       (or (<= workers 0)
           (and (hash? unit-counts)
@@ -3884,25 +3850,17 @@
       (define phoenix-vs-banshee-exempt?
         (and (eq? race 'Protoss)
              (eq? nsym 'phoenix)
-             (or (>= (unit-count-equivalent enemy-u-counts 'banshee) 1)
-                 (>= (+ (unit-count-equivalent enemy-u-counts 'phoenix)
-                        (unit-count-equivalent enemy-u-counts 'mutalisk)
-                        (unit-count-equivalent enemy-u-counts 'oracle))
-                     4)
-                 (and eff-req-det? eff-req-aa?))))
-      ;; W17-P0-2a (`#1 Z v titania`): Never suppress ALL ground Zerg combat units at high bank
-      ;; when Lair-tier AA (`hydralisk-den`/`spire`/`greater-spire`) is not ready!
+             (or (>= (eu# 'banshee) 1) (>= (eu#sum 'phoenix 'mutalisk 'oracle) 4) (and eff-req-det? eff-req-aa?))))
       (define zerg-high-bank-no-aa-exempt?
         (and (eq? race 'Zerg)
              (memq nsym '(roach ravager baneling zergling))
-             (= (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0)
-             (= (bldg-count-equivalent ready-bldg-counts 'spire) 0)
-             (= (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0)
+             (= (rb# 'hydralisk-den) 0)
+             (= (rb# 'spire) 0)
+             (= (rb# 'greater-spire) 0)
              (or (>= minerals 600)
                  (and (>= minerals 400)
                       (hash? open-facility-slots)
                       (>= (hash-ref open-facility-slots 'larva 0) 8)))))
-      ;; W17-P0-2b (`#4 Z v monsterbot`): Allow low-mineral gas-heavy morphs when gas >= 600
       (define zerg-high-gas-morph-exempt?
         (and (eq? race 'Zerg)
              (>= gas 600)
@@ -3926,7 +3884,7 @@
                zerg-lifted-flyer-exempt?
                (not (hash-has-key? sg-unit-caps nsym))
                (let ([cap (hash-ref sg-unit-caps nsym 999)]
-                     [have (+ (or cur-cnt (unit-count-equivalent unit-counts nsym)) add-sched)])
+                     [have (+ (or cur-cnt (u# nsym)) add-sched)])
                  (< have cap)))))
 
     (define sit-weights
@@ -3980,11 +3938,11 @@
       (when (and (eq? (plan-goal-node-status n) 'needs-prereq)
                  (symbol? next-act)
                  (memq next-act '(barracks factory starport))
-                 (> (bldg-count-equivalent total-bldg-counts next-act) 0)
+                 (tb? next-act)
                  (not defer-extra-addon-parent?))
         ;; Allow building an additional parent facility when existing parents' add-on slots are full,
         ;; unless primary army production is starved under a tight mineral bank (< 250M).
-        (define needed-facs (add1 (bldg-count-equivalent total-bldg-counts next-act)))
+        (define needed-facs (add1 (tb# next-act)))
         (hash-set! goal-target-count-ht next-act
                    (max (hash-ref goal-target-count-ht next-act 1) needed-facs))))
     (define (lookup-timing-sec-for-sym sym)
@@ -3993,11 +3951,11 @@
       (let ([air-cnt (for/sum ([u (in-list '(mutalisk corruptor brood-lord phoenix oracle void-ray voidray
                                              carrier tempest mothership banshee liberator liberator-ag
                                              viking-fighter battlecruiser))])
-                       (unit-count-equivalent enemy-u-counts u))]
+                       (eu# u))]
             [gnd-cnt (for/sum ([u (in-list '(zealot stalker adept immortal colossus archon high-templar dark-templar sentry
                                              marine marauder siege-tank siege-tank-sieged hellion hellbat cyclone thor ghost
                                              zergling baneling roach ravager hydralisk lurker lurker-burrowed ultralisk))])
-                       (unit-count-equivalent enemy-u-counts u))])
+                       (eu# u))])
         (and (>= air-cnt 4) (>= air-cnt gnd-cnt))))
     (define (goal-target-count-for sym)
       (define nsym (normalize-brain-sym sym))
@@ -4014,49 +3972,36 @@
         [(and (eq? race 'Protoss)
               (eq? nsym 'robotics-facility)
               (>= active-bases 3)
-              (> (bldg-count-equivalent total-bldg-counts 'robotics-bay) 0)
-              (or (>= (+ (unit-count-equivalent enemy-u-counts 'marine)
-                         (unit-count-equivalent enemy-u-counts 'marauder))
-                      16)
-                  (and (>= (+ (unit-count-equivalent enemy-u-counts 'marine)
-                              (unit-count-equivalent enemy-u-counts 'marauder))
-                           12)
-                       (>= (unit-count-equivalent enemy-u-counts 'medivac) 2))))
+              (tb? 'robotics-bay)
+              (or (>= (+ (eu# 'marine) (eu# 'marauder)) 16)
+                  (and (>= (+ (eu# 'marine) (eu# 'marauder)) 12) (>= (eu# 'medivac) 2))))
          (max base 2)]
         [else base]))
 
-    (define has-armory? (> (bldg-count-equivalent total-bldg-counts 'armory) 0))
+    (define has-armory? (tb? 'armory))
     (define tvp-worker-recovery?
       (worker-recovery-after-cannon-or-contain?
        race enemy-race workers active-bases army-supply under-attack?
        enemy-threat-supply enemy-u-counts enemy-b-counts))
     (define early-aggro? (or under-attack? (> enemy-threat-supply 0) under-early-rush-crisis?))
-    ;; W7-P0-3-belief + W8-P0-2-belief (#16) + L37-P0-1 + L40-P0-2a + L63 (`#1704` Mass-Banshee >= 8 Queen surge):
     (define zerg-mass-banshee-step?
       (and (eq? race 'Zerg)
-           (or (>= (unit-count-equivalent enemy-u-counts 'banshee) 3)
-               (and (>= (unit-count-equivalent enemy-u-counts 'banshee) 2)
-                    (or (>= (bldg-count-equivalent enemy-b-counts 'starport) 2)
-                        (>= (bldg-count-equivalent enemy-b-counts 'starport-techlab) 2))))))
+           (or (>= (eu# 'banshee) 3)
+               (and (>= (eu# 'banshee) 2) (or (>= (eb# 'starport) 2) (>= (eb# 'starport-techlab) 2))))))
     (define zerg-anti-muta-step?
       (and (eq? race 'Zerg)
-           (or (>= (unit-count-equivalent enemy-u-counts 'mutalisk) 2)
-               (and (or (> (bldg-count-equivalent enemy-b-counts 'spire) 0)
-                        (> (bldg-count-equivalent enemy-b-counts 'greater-spire) 0))
+           (or (>= (eu# 'mutalisk) 2)
+               (and (or (eb? 'spire) (eb? 'greater-spire))
                     (>= frame 5376)))))
     (define zerg-banshee-queen-surge-step?
       (and (eq? race 'Zerg)
-           (or (>= (unit-count-equivalent enemy-u-counts 'banshee) 1)
-               (>= (bldg-count-equivalent enemy-b-counts 'starport-techlab) 2)
-               (and (>= (bldg-count-equivalent enemy-b-counts 'starport-techlab) 1)
+           (or (>= (eu# 'banshee) 1)
+               (>= (eb# 'starport-techlab) 2)
+               (and (>= (eb# 'starport-techlab) 1)
                     (<= frame 8064))
                zerg-anti-muta-step?)
-           (or (= (+ (bldg-count-equivalent total-bldg-counts 'hydralisk-den)
-                     (bldg-count-equivalent total-bldg-counts 'spire)
-                     (bldg-count-equivalent total-bldg-counts 'greater-spire))
-                  0)
-               (< (+ (unit-count-equivalent unit-counts 'hydralisk)
-                     (unit-count-equivalent unit-counts 'corruptor))
+           (or (= (tb#sum 'hydralisk-den 'spire 'greater-spire) 0)
+               (< (+ (u# 'hydralisk) (u# 'corruptor))
                   (if zerg-mass-banshee-step? 12 (if zerg-anti-muta-step? 8 6))))))
     (define zerg-queen-hard-cap
       (min 8 SC2-MAX-QUEENS-CAP
@@ -4071,7 +4016,7 @@
              [zerg-mass-banshee-step? 8]
              [zerg-banshee-queen-surge-step? 7]
              [else (desired-zerg-queen-count active-bases zvp-stargate-threat? early-aggro?)])))
-    (define ready-gas-bldgs (bldg-count-equivalent ready-bldg-counts gas-bldg-sym))
+    (define ready-gas-bldgs (rb# gas-bldg-sym))
     (define zerg-step-t3-on? (zerg-hive-t3-online? race ready-bldg-counts))
     (define repaired-prereqs
       (let ([plan-repaired (dyn-plan-ctx-repaired-prereqs dp-ctx)])
@@ -4150,7 +4095,7 @@
                           (memq gsym '(extractor refinery assimilator
                                        hatchery nexus command-center))))
                 (or (not (memq gsym '(extractor refinery assimilator)))
-                    (let ([cur-gb (bldg-count-equivalent total-bldg-counts gsym)])
+                    (let ([cur-gb (tb# gsym)])
                       (and (gas-building-cap-ok? cur-gb active-bases)
                            (>= workers (pro-min-workers-for-next-gas-bldg race enemy-race cur-gb))
                            (or (= cur-gb 0) (< gas (if (>= workers 42) 450 250)))
@@ -4197,8 +4142,7 @@
                               (and g-node
                                    (pair? (sc2-tech-node-prereqs g-node))
                                    (first (sc2-tech-node-prereqs g-node))))])
-         (if (and prereq-sym
-                  (= (bldg-count-equivalent total-bldg-counts prereq-sym) 0))
+         (if (and prereq-sym (= (tb# prereq-sym) 0))
              (let* ([p-node (lookup-sc2-tech-node prereq-sym)]
                     [p-prereqs (and p-node (sc2-tech-node-prereqs p-node))])
                (pro-bo-goal (if (and p-node (eq? (sc2-tech-node-kind p-node) 'morph)) 'morph 'build)
@@ -4233,19 +4177,11 @@
   ;; Facility count for production scaling (needed early to size dynamic supply lead-time buffer)
   (define prod-fac-count
     (case race
-      [(Zerg) (+ (bldg-count-equivalent total-bldg-counts 'hatchery)
-                 (bldg-count-equivalent total-bldg-counts 'roach-warren))]
-      [(Terran) (+ (bldg-count-equivalent total-bldg-counts 'barracks)
-                   (bldg-count-equivalent total-bldg-counts 'factory)
-                   (bldg-count-equivalent total-bldg-counts 'starport))]
-      [else (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-               (bldg-count-equivalent total-bldg-counts 'robotics-facility)
-               (bldg-count-equivalent total-bldg-counts 'stargate))]))
+      [(Zerg) (+ (tb# 'hatchery) (tb# 'roach-warren))]
+      [(Terran) (tb#sum 'barracks 'factory 'starport)]
+      [else (tb#sum 'gateway 'robotics-facility 'stargate)]))
   (define max-fac-count (max 2 (* 3 active-bases)))
 
-  ;; Supply threshold: continuously coupled to active bases, production facilities & worker saturation
-  ;; so multi-Rax/Gate/Hatch cycles trigger Overlord/Depot/Pylon lead time BEFORE hitting 100% cap.
-  ;; W9-P0-1/3-belief: Raise midgame Terran/Protoss headroom (`6 + 2*prod-facs` at cap >= 30) so SupBlk <= 6%!
   (define supply-buffer
     (if (hash? open-facility-slots)
         (let ([base-buf
@@ -4262,7 +4198,6 @@
                   (min 14
                        (max 6 (quotient supply-cap 7))
                        (+ 4 (exact-ceiling (* 1.5 prod-fac-count)))))]
-            ;; L49-W1B (`#1156`/`#1157`): 3+ base Zerg injected Larva waves consume 12-24 supply at once!
             [(and (eq? race 'Zerg) (>= active-bases 3) (>= supply-cap 44))
              (max base-buf (if (>= active-bases 4) 16 12))]
             [else base-buf]))
@@ -4318,17 +4253,16 @@
      #:army-supply army-supply
      #:enemy-threat-supply enemy-threat-supply
      #:workers workers
-     #:has-barracks-techlab? (> (bldg-count-equivalent ready-bldg-counts 'barracks-techlab) 0)
-     #:has-twilight-or-charge? (or (> (bldg-count-equivalent ready-bldg-counts 'twilight-council) 0)
-                                   (memq 'charge all-upgs))
-     #:has-hydralisk-den? (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0)
+     #:has-barracks-techlab? (rb? 'barracks-techlab)
+     #:has-twilight-or-charge? (or (rb? 'twilight-council) (memq 'charge all-upgs))
+     #:has-hydralisk-den? (rb? 'hydralisk-den)
      #:has-robo? has-robo?
      #:has-armory? has-armory?
      #:crisis-defense-defer? crisis-defer?
      #:enemy-capital-air-ground-aa? enemy-cap-air-ground-aa?
      #:terran-ship-weapons-due? ship-weap-due?
-     #:stalker-count (unit-count-equivalent unit-counts 'stalker)
-     #:roach-count (unit-count-equivalent unit-counts 'roach)
+     #:stalker-count (u# 'stalker)
+     #:roach-count (u# 'roach)
      #:enemy-unit-counts enemy-u-counts
      #:enemy-building-counts enemy-b-counts
      #:benchmark-targets benchmark-targets
@@ -4362,50 +4296,30 @@
         (sc2-tech-already-satisfied? sym total-bldg-counts researched-upgrades pending-upgrades
                                      (goal-target-count-for sym))))
 
-  (define feasible-cache (make-hasheq))
-  (define (cand-feasible-now? sym)
-    (define (compute)
-      (define node (lookup-sc2-tech-node sym))
-      (cond
-        [(not node) #t]
-        [(step-already-satisfied? sym) #f]
-        [(not (step-prereqs-ready? sym)) #f]
-        [else (slot-available? (sc2-tech-node-producer-slot node))]))
-    (if (symbol? sym)
-        (hash-ref! feasible-cache sym compute)
-        (compute)))
-
   (define can-escrow-cache (make-hasheq))
   (define eff-th-total-cnt
     (count-effective-townhalls race active-bases ready-bldg-counts total-bldg-counts))
-  ;; L39-P0-2a (`#28 ZvP mini-puck` 0-Hatchery Overlord escrow deadlock, SB 74.6%):
-  ;; When all TownHalls are destroyed (`active-bases == 0`, `eff-th-total-cnt == 0`) with >= 1 worker,
-  ;; Zerg has 0 Larva (cannot morph Overlord!), and any race MUST rebuild a TownHall (`u = 2500.0, blk = #t`)
-  ;; strictly ahead of supply/overlord escrow!
   (define zero-townhall-rebuild-due?
     (zero-townhall-destroyed-state? race workers ready-bldg-counts total-bldg-counts open-facility-slots))
   (define zerg-no-larva-supply-impossible?
-    (and (eq? race 'Zerg)
-         zero-townhall-rebuild-due?
-         (<= (if (hash? open-facility-slots) (hash-ref open-facility-slots 'larva 0) 0) 0)))
+    (and (eq? race 'Zerg) zero-townhall-rebuild-due? (<= (slot# 'larva) 0)))
   (define escrow-state-entry
     (macro-escrow-sync-entry! race enemy-race frame minerals eff-th-total-cnt
                               #:workers workers #:gas gas))
   (define prev-escrow-active-id
     (and (hash? escrow-state-entry)
          (hash-ref escrow-state-entry 'active-id #f)))
-  ;; L49-W1: Generalized 4-Law Stall Watchdog — Law 1 (Bounded Goal Progress & 160f Cooldown)
   (define wd-st (macro-stall-watchdog-sync! race enemy-race frame))
   (define wd-prev-goals (hash-ref wd-st 'last-tracked-goals '()))
   (define (wd-goal-current-cnt gsym)
     (define node (lookup-sc2-tech-node gsym))
     (cond
-      [(not node) (bldg-count-equivalent total-bldg-counts gsym)]
+      [(not node) (tb# gsym)]
       [(eq? (sc2-tech-node-kind node) 'research)
        (if (memq gsym all-upgs) 1 0)]
       [(memq (sc2-tech-node-kind node) '(build expand addon))
-       (bldg-count-equivalent total-bldg-counts gsym)]
-      [else (unit-count-equivalent unit-counts gsym)]))
+       (tb# gsym)]
+      [else (u# gsym)]))
   (define (wd-stage-rank stg)
     (case stg
       [(stage3-release-escrow) 3]
@@ -4427,23 +4341,18 @@
          (not (and zero-townhall-rebuild-due?
                    (eq? nsym (case race [(Zerg) 'hatchery] [(Terran) 'command-center] [else 'nexus]))))
          (wd-goal-on-cooldown? wd-st nsym frame)))
-  ;; L38-P0-2 (`#889`, Loop 37 `#23 TvP CryptBotRevival` `1BaseLock escrow(cc:22)` + `CloakLoss`):
-  ;; Confirmed DT/DarkShrine/Banshee/Lurker threat (with 0 Turrets & 0 Ravens) OR blocked natural
-  ;; (<350M) OR extended 1-base CC escrow backoff past 4:00 (`f >= 5376`) breaks 1-base CC lock!
   (define confirmed-cloak-threat-early?
-    (or (> (unit-count-equivalent enemy-u-counts 'dark-templar) 0)
-        (> (bldg-count-equivalent enemy-b-counts 'dark-shrine) 0)
-        (> (unit-count-equivalent enemy-u-counts 'banshee) 0)
-        (> (unit-count-equivalent enemy-u-counts 'lurker) 0)
-        (> (unit-count-equivalent enemy-u-counts 'lurker-burrowed) 0)
-        (> (bldg-count-equivalent enemy-b-counts 'lurker-den) 0)))
+    (or (eu? 'dark-templar)
+        (eb? 'dark-shrine)
+        (eu? 'banshee)
+        (eu? 'lurker)
+        (eu? 'lurker-burrowed)
+        (eb? 'lurker-den)))
   (define terran-1base-cc-lock-broken?
     (and (eq? race 'Terran)
          (= active-bases 1)
          (<= total-townhalls-incl-pending 1)
-         (or (and (or confirmed-cloak-threat-early? eff-req-det?)
-                  (= (bldg-count-equivalent total-bldg-counts 'missile-turret) 0)
-                  (= (unit-count-equivalent unit-counts 'raven) 0))
+         (or (and (or confirmed-cloak-threat-early? eff-req-det?) (= (tb# 'missile-turret) 0) (= (u# 'raven) 0))
              (and ws-natural-blocked? (< minerals 350))
              (and (>= frame 5376)
                   (or (macro-escrow-in-backoff? escrow-state-entry frame 'command-center)
@@ -4462,12 +4371,10 @@
         (and (eq? race 'Terran)
              (eq? enemy-race 'Terran)
              (eq? nsym 'siege-tank)
-             (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0)
-             (or (not (hash? open-facility-slots))
-                 (> (hash-ref open-facility-slots 'factory 0) 0))
-             (< (unit-count-equivalent unit-counts 'siege-tank)
-                (if (>= active-bases 2) 6 4))
-             (>= gas (if (< (unit-count-equivalent unit-counts 'siege-tank) 2) 75 100))
+             (rb? 'factory-techlab)
+             (slot-open? 'factory)
+             (< (u# 'siege-tank) (if (>= active-bases 2) 6 4))
+             (>= gas (if (< (u# 'siege-tank) 2) 75 100))
              (>= supply-left 3)))
       (define emergency-cloak-escrow?
         (let ([ecd (emergency-cloak-det-boost-info nsym)])
@@ -4522,8 +4429,6 @@
                (not supply-preempt-now?))
            (or supply-sym?
                (and zero-townhall-rebuild-due? (eq? nsym race-expand-sym))
-               ;; W5-P0-2-belief + L19-P0-2 + L44-P0-2a/2b: Never backoff-block a 1-base natural expansion
-               ;; when minerals >= 250, peaceful 1-base >= 150M, or PvP natural >= 125M — EXCEPT under 12-Pool!
                (and (eq? nsym race-expand-sym)
                     (= active-bases 1)
                     (<= total-townhalls-incl-pending 1)
@@ -4542,31 +4447,22 @@
                              (not under-early-rush-crisis?)
                              (not early-ling-rush-defense-active?)
                              (not early-proxy-marauder-rush-active?))))
-               ;; W17-P0-2b (`#4 Z v monsterbot`): Never backoff-block mined-out 2-base 3rd Hatchery!
                (and zerg-late-low-min-high-gas-3rd-hatch-due? (eq? nsym 'hatchery))
-               ;; L20-P0-2 (`#28 ZvP`): Never backoff-block Zerg Spire while Capital Air is active!
                (and zerg-cap-air-spire-due? (eq? nsym 'spire))
                (and zerg-cap-air-corruptor-priority-due? (eq? nsym 'corruptor))
                (and protoss-colossus-core2-due? (eq? nsym 'colossus))
                (and protoss-midgame-robo-bay-due? (eq? nsym 'robotics-bay))
                (and terran-overdue-first-factory-unlock? (eq? nsym 'factory))
                (and protoss-mandatory-templar-archive-due? (eq? nsym 'templar-archive))
-               ;; L21-P0-2 (`#19 ZvP`): Never backoff-block HydraliskDen under mass-air siege!
                (and zerg-mass-air-aa-tech-due? (eq? nsym 'hydralisk-den))
-               ;; L21/L22/L42-P0-2 (`#30 PvP` / `#32 TvT` / `#51/#59/#68` 1BaseLock): Never backoff-block midgame 1-base Natural!
                (and midgame-1base-natural-due? (not terran-1base-cc-lock-broken?) (eq? nsym race-expand-sym)
                     (or late-1base-commit-expand-due? (>= minerals 175)))
-               ;; L24/L31-P0-2 (`#02/#08/#26/#29/#32/#35/#47`): Never backoff-block peaceful 1-base Terran Natural CC lock!
                (and (or terran-1base-nat-cc-lock? terran-1base-past-315-nat-cc-due?)
                     (not terran-1base-cc-lock-broken?)
                     (eq? nsym 'command-center))
-               ;; L27-P0-2 (`#17/#32 TvT0Tank`): Never backoff-block core TvT Siege Tanks (<4 on 2b, <3 on 1b)!
                tvt-core-tank-escrow?
-               ;; L29-P0-2 (`#52/#54 CloakLoss`, `#17/#47 TvT0Tank`): Never backoff-block emergency cloak detectors or TvT Factory TechLab!
                emergency-cloak-escrow?
                tvt-factl-escrow?
-               ;; L30-P0-2 (`#38 TvT SP` mineral depletion) + L49-W2 (`#1174` `#05 PvZ` 2b oversat):
-               ;; Never backoff-block urgent Terran 3rd/4th CC or oversaturated 2-base Protoss 3rd Nexus!
                (and (or terran-3rd-cc-due? terran-4th-cc-due?)
                     (eq? nsym 'command-center)
                     (or (> ws-depleting-bases 0) (>= minerals 200)))
@@ -4613,8 +4509,7 @@
 
   (define terran-need-ghost? (terran-enemy-needs-ghost? enemy-u-counts))
   (define terran-need-lib? (terran-enemy-needs-liberator? enemy-u-counts))
-  (define desired-rax-tl
-    (terran-desired-barracks-techlabs race enemy-race (bldg-count-equivalent total-bldg-counts 'barracks)))
+  (define desired-rax-tl (terran-desired-barracks-techlabs race enemy-race (tb# 'barracks)))
   (define desired-factories
     (terran-effective-desired-factories
      race enemy-race active-bases effective-phase-supply ready-bldg-counts enemy-u-counts gas))
@@ -4634,15 +4529,12 @@
   ;; Declarative all-3-race army parity floor from `macro-game-plan` (lifts Zerg-only gate!)
   (define belief-army-floor (macro-game-plan-army-parity-floor game-plan))
   (define belief-army-deficit? (macro-game-plan-army-deficit? game-plan))
-  ;; Loop 64 A1 (P0 #2 Zerg 6:00-8:30 Midgame Drone Brake — EvoZ / t-bone):
-  ;; Freeze Drones at <= 55w from 5:30+ when known/believed enemy army >= 1.15x ours
-  ;; (or >= 50w & >= 1.10x when opponent stopped expanding)!
   (define zerg-known-or-believed-enemy-sup
     (max (exact->inexact enemy-threat-supply) believed-opp-army-sup))
   (define zerg-midgame-enemy-army-drone-brake?
     (and (eq? race 'Zerg)
          (>= frame 7392)
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
+         (rb? 'spawning-pool)
          (or (and (>= workers 55)
                   (>= zerg-known-or-believed-enemy-sup
                       (* 1.15 (max 20.0 (exact->inexact army-supply)))))
@@ -4651,12 +4543,10 @@
                   (>= believed-opp-army-sup
                       (* 1.10 (max 20.0 (exact->inexact army-supply))))))))
 
-  ;; Zerg Bimodal Wave Controller (W9-P0-4-belief + Loop 64 A1): cap peaceful Zerg droning at 44-46 workers
-  ;; until army >= 35, and at >= 55 workers past 5:30 enforce >= 0.87x known/believed enemy army (min 48.0)!
   (define zerg-wave-safety-floor
     (cond
       [(not (eq? race 'Zerg)) 0.0]
-      [(<= (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0) 0.0]
+      [(<= (rb# 'spawning-pool) 0) 0.0]
       [(or under-attack? (> enemy-threat-supply 0))
        (max belief-army-floor
             (exact->inexact (max 6 (exact-ceiling (* 1.15 enemy-threat-supply))))
@@ -4748,7 +4638,6 @@
           #:strategic-goals post-bo-goals
           #:post-bo-deviation post-bo-deviation)))
 
-  ;; Slice 1.5A runtime metadata unpacked from `synthesize-dynamic-macro-plan/ctx`
   (define slice15-meta (hash-ref dyn-plan-ctx-slice15-table dp-ctx (hasheq)))
   (define opp-commitment-ht (hash-ref slice15-meta 'opp-commitment-ht (hasheq)))
   (define loss-recovery-ht (hash-ref slice15-meta 'loss-recovery-ht (hasheq)))
@@ -4761,7 +4650,6 @@
   (define lr-boost-workers? (eq? (hash-ref loss-recovery-ht 'boost-workers? #f) #t))
   (define lr-boost-expand? (eq? (hash-ref loss-recovery-ht 'boost-expand? #f) #t))
   (define lr-boost-static-def? (eq? (hash-ref loss-recovery-ht 'boost-static-defense? #f) #t))
-  (define lr-suppress-failing-comp? (eq? (hash-ref loss-recovery-ht 'suppress-failing-comp? #f) #t))
   (define slice15-defense-stabilized?
     (eq? (hash-ref slice15-meta 'defense-stabilized? #t) #t))
   (define slice15-base-loss-expand-now?
@@ -4817,9 +4705,6 @@
   (define slice15-choke-def-syms (slice15-choke-static-def-syms race))
   (define slice15-worker-sym (case race [(Zerg) 'drone] [(Terran) 'scv] [else 'probe]))
 
-  ;; W5-P0-3-belief (W5-EARLY-1) + W12-P0-3-belief (#34/#35/#36 12PoolBot & #14/#15 oberon):
-  ;; General pre-3:45 (<5040f) early-rush override across P/T/Z: suppresses natural expand & greedy tech escrow,
-  ;; boosts continuous core defenders + defensive structure + supply buffer!
   (define mirror-proxy-post
     (if (hash? raw-mirror-signals)
         (let ([p (hash-ref raw-mirror-signals 'proxy-all-in-posterior 0.0)])
@@ -4846,7 +4731,6 @@
   (define mirror-protoss-wall-needs-slot3?
     (and (hash? raw-mirror-signals)
          (not (not (hash-ref raw-mirror-signals 'protoss-wall-needs-slot3? #f)))))
-  ;; Loop 85 (Gap B): General off-path proxy / 1-base heavy-tech aggression trigger (< 5:30).
   (define l85-cyclone-needs-techlab? (sc2-unit-requires-techlab? 'cyclone))
   (define l85-proxy-or-1base-aggro-active?
     (and (< frame 7392)
@@ -4862,8 +4746,7 @@
              mirror-enemy-1base-double-gas?
              mirror-enemy-missing-main-prod?
              mirror-enemy-early-pool?)
-         (< (unit-count-equivalent unit-counts 'immortal)
-            (if (eq? enemy-race 'Zerg) 1 2))))
+         (< (u# 'immortal) (if (eq? enemy-race 'Zerg) 1 2))))
   ;; In peaceful PvP (not under-attack, no forward proxy, 0 enemy threat, win >= 0.70),
   ;; speculative Bayesian rush posteriors must NOT suppress Natural Nexus or trigger proxy-hold!
   (define pvp-win-prob-early
@@ -4893,7 +4776,7 @@
   (define l85-protoss-post-hold-expand-ok?
     (and l85-protoss-proxy-def-active?
          (>= frame 4928)
-         (> (bldg-count-equivalent total-bldg-counts 'shield-battery) 0)
+         (tb? 'shield-battery)
          (>= army-supply 8)
          (>= army-supply (* 0.9 enemy-threat-supply))
          (or (not under-attack?)
@@ -4902,9 +4785,7 @@
     (and l85-protoss-proxy-def-active?
          (not l85-protoss-post-hold-expand-ok?)
          (<= total-townhalls-incl-pending 1)
-         (or (= (bldg-count-equivalent total-bldg-counts 'shield-battery) 0)
-             (< (unit-count-equivalent unit-counts 'immortal) 1)
-             (< army-supply 10))))
+         (or (= (tb# 'shield-battery) 0) (< (u# 'immortal) 1) (< army-supply 10))))
   (define l85-tvp-proxy-def-active?
     (and l85-proxy-or-1base-aggro-active?
          (eq? race 'Terran)
@@ -4913,7 +4794,7 @@
   (define l85-tvp-post-hold-expand-ok?
     (and l85-tvp-proxy-def-active?
          (>= frame 4928)
-         (> (bldg-count-equivalent total-bldg-counts 'bunker) 0)
+         (tb? 'bunker)
          (>= army-supply 8)
          (>= army-supply (* 0.9 enemy-threat-supply))
          (or (not under-attack?)
@@ -4922,84 +4803,69 @@
     (and l85-tvp-proxy-def-active?
          (not l85-tvp-post-hold-expand-ok?)
          (<= total-townhalls-incl-pending 1)
-         (or (= (bldg-count-equivalent total-bldg-counts 'bunker) 0)
-             (= (bldg-count-equivalent total-bldg-counts 'starport) 0)
-             (< (+ (unit-count-equivalent unit-counts 'viking-fighter)
-                   (unit-count-equivalent unit-counts 'cyclone))
-                1))))
+         (or (= (tb# 'bunker) 0) (= (tb# 'starport) 0) (< (+ (u# 'viking-fighter) (u# 'cyclone)) 1))))
   (define early-enemy-combat-seen?
-    (or (> (unit-count-equivalent enemy-u-counts 'zergling) 0)
-        (> (unit-count-equivalent enemy-u-counts 'zealot) 0)
-        (> (unit-count-equivalent enemy-u-counts 'adept) 0)
-        (> (unit-count-equivalent enemy-u-counts 'stalker) 0)
-        (> (unit-count-equivalent enemy-u-counts 'marine) 0)
-        (> (unit-count-equivalent enemy-u-counts 'marauder) 0)
-        (> (unit-count-equivalent enemy-u-counts 'reaper) 0)
-        (> (unit-count-equivalent enemy-u-counts 'roach) 0)))
+    (or (eu? 'zergling)
+        (eu? 'zealot)
+        (eu? 'adept)
+        (eu? 'stalker)
+        (eu? 'marine)
+        (eu? 'marauder)
+        (eu? 'reaper)
+        (eu? 'roach)))
   (define early-enemy-combat-arrived?
     (and (< frame 3360)
          (or under-attack?
              (>= enemy-threat-supply 2)
-             (>= (unit-count-equivalent enemy-u-counts 'zergling) 6)
-             (and (>= (unit-count-equivalent enemy-u-counts 'zergling) 4)
+             (>= (eu# 'zergling) 6)
+             (and (>= (eu# 'zergling) 4)
                   (or (> enemy-threat-supply 0) (< frame 2688)))
-             (and (>= (unit-count-equivalent enemy-u-counts 'zergling) 2)
-                  (> enemy-threat-supply 0))
-             (>= (unit-count-equivalent enemy-u-counts 'zealot) 2)
-             (and (>= (unit-count-equivalent enemy-u-counts 'zealot) 1)
-                  (> enemy-threat-supply 0))
-             (>= (unit-count-equivalent enemy-u-counts 'marine) 2)
-             (>= (unit-count-equivalent enemy-u-counts 'marauder) 1))))
-  ;; L26/L28-P0-2 (`#02/#05` TvZ Sealed-Wall Natural CC Lock): Once TvZ ramp wall is sealed
-  ;; (`>= 2` Depots + `>= 1` Rax + `>= 1` Ref, `f >= 1680`), keep `terran-1base-nat-cc-lock?`
-  ;; active against `<= 6` enemy Lings (`enemy-threat-supply <= 3.0`, not under-attack, 0 Roaches/Ravagers/Banelings)
-  ;; so `Factory`/`Barracks #2` never steals 150M ahead of Natural CC #2!
+             (and (>= (eu# 'zergling) 2) (> enemy-threat-supply 0))
+             (>= (eu# 'zealot) 2)
+             (and (>= (eu# 'zealot) 1) (> enemy-threat-supply 0))
+             (>= (eu# 'marine) 2)
+             (>= (eu# 'marauder) 1))))
   (define terran-tvz-post-wall-nat-ready?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Zerg)
          (>= frame 1680)
-         (>= (bldg-count-equivalent total-bldg-counts 'supply-depot) 2)
-         (>= (bldg-count-equivalent total-bldg-counts 'barracks) 1)
-         (>= (bldg-count-equivalent total-bldg-counts 'refinery) 1)))
+         (>= (tb# 'supply-depot) 2)
+         (>= (tb# 'barracks) 1)
+         (>= (tb# 'refinery) 1)))
+  (define terran-walled-now?
+    (and (eq? race 'Terran)
+         (>= (tb# 'supply-depot) 2)
+         (>= (tb# 'barracks) 1)
+         (or (tb? 'bunker)
+             (>= (+ (u# 'marine) (u# 'reaper)) 1))))
   (define terran-tvz-sealed-wall-holds-light-lings?
     (and terran-tvz-post-wall-nat-ready?
-         (= active-bases 1)
-         (<= total-townhalls-incl-pending 1)
+         (<= active-bases 2)
+         (<= total-townhalls-incl-pending 2)
          (not under-attack?)
          (not under-early-rush-crisis?)
-         (<= (unit-count-equivalent enemy-u-counts 'zergling) 6)
-         (or (<= (unit-count-equivalent enemy-u-counts 'zergling) 2)
-             (> (bldg-count-equivalent total-bldg-counts 'bunker) 0)
-             (>= (unit-count-equivalent unit-counts 'marine) 2))
-         (<= enemy-threat-supply 3.0)
-         (= (unit-count-equivalent enemy-u-counts 'roach) 0)
-         (= (unit-count-equivalent enemy-u-counts 'ravager) 0)
-         (= (unit-count-equivalent enemy-u-counts 'baneling) 0)
-         (or (>= (unit-count-equivalent unit-counts 'marine) 1)
-             (>= minerals 200)))) ; physics: Barracks/Bunker + Marine buffer
-  ;; L27-P0-2 + Loop 81: Single enemy scout or passive home defenders (`enemy-threat-supply <= 0`,
-  ;; not under-attack) must NOT cancel Terran's peaceful 1-base Natural CC opening lock!
+         (<= (eu# 'zergling) 6)
+         (= (eu# 'roach) 0)
+         (= (eu# 'ravager) 0)
+         (= (eu# 'baneling) 0)
+         (or (and (< (eu# 'zergling) 6)
+                  (< enemy-threat-supply 3.0)
+                  (or (tb? 'bunker) (>= (+ (u# 'marine) (u# 'reaper)) 1) (>= minerals 200))) ; physics: walled Terran calm vs <6 non-attacking Lings
+             (and (<= enemy-threat-supply 3.0)
+                  (or (<= (eu# 'zergling) 2) (tb? 'bunker) (>= (u# 'marine) 2))
+                  (or (>= (+ (u# 'marine) (u# 'reaper)) 1) (>= minerals 200)))))) ; physics: walled Terran fortified vs <=6 non-attacking Lings
   (define early-enemy-real-combat-arrived?
     (and (< frame 3360)
          (not terran-tvz-sealed-wall-holds-light-lings?)
          (or under-attack?
              (> enemy-threat-supply 2.0)
-             (>= (unit-count-equivalent enemy-u-counts 'marauder) 1)
-             (>= (unit-count-equivalent enemy-u-counts 'zealot) 2)
-             (>= (unit-count-equivalent enemy-u-counts 'zergling) 4)
-             (>= (unit-count-equivalent enemy-u-counts 'marine) 4)
+             (>= (eu# 'marauder) 1)
+             (>= (eu# 'zealot) 2)
+             (>= (eu# 'zergling) 4)
+             (>= (eu# 'marine) 4)
              (and (> enemy-threat-supply 0)
-                  (or (>= (unit-count-equivalent enemy-u-counts 'zergling) 2)
-                      (>= (unit-count-equivalent enemy-u-counts 'zealot) 1)
-                      (>= (unit-count-equivalent enemy-u-counts 'marine) 2))))))
-  ;; L38-P0-2 (`#889`, Prod L36 `#5138255` PvP post-Probe-rush 21 Zealots / CyberCore@4:34):
-  ;; Once a Protoss player survives an early worker rush (< 3 enemy workers left, 0 real enemy
-  ;; combat units, low residual threat <= 3.0) — OR already holds >= 2 Zealots against a
-  ;; worker-only rush past 1:47 (f >= 2400) — release Zealot-only lock so CyberCore starts by ~2:00!
-  (define enemy-worker-cnt-early
-    (+ (unit-count-equivalent enemy-u-counts 'probe)
-       (unit-count-equivalent enemy-u-counts 'scv)
-       (unit-count-equivalent enemy-u-counts 'drone)))
+                  (or (>= (eu# 'zergling) 2) (>= (eu# 'zealot) 1) (>= (eu# 'marine) 2))))))
+  (define enemy-worker-cnt-early (eu#sum 'probe 'scv 'drone))
   (define enemy-combat-cnt-early
     (for/sum ([u (in-list '(zealot stalker adept immortal colossus disruptor high-templar dark-templar
                             archon sentry phoenix void-ray oracle tempest carrier mothership
@@ -5007,7 +4873,7 @@
                             cyclone widow-mine thor ghost viking-fighter banshee liberator battlecruiser
                             zergling baneling roach ravager hydralisk lurker lurker-burrowed
                             ultralisk mutalisk corruptor brood-lord))])
-      (unit-count-equivalent enemy-u-counts u)))
+      (eu# u)))
   (define protoss-post-worker-rush-release-cyber?
     (and (eq? race 'Protoss)
          (not (eq? enemy-race 'Zerg))
@@ -5017,13 +4883,13 @@
          (or (and (> enemy-worker-cnt-early 0)
                   (< enemy-worker-cnt-early 3)
                   (<= enemy-threat-supply 3.0)
-                  (or (>= (unit-count-equivalent unit-counts 'zealot) 1)
+                  (or (>= (u# 'zealot) 1)
                       (>= frame 2240)))
              (and (= enemy-worker-cnt-early 0)
                   (<= enemy-threat-supply 2.0)
-                  (or (>= (unit-count-equivalent unit-counts 'zealot) 1)
+                  (or (>= (u# 'zealot) 1)
                       (>= frame 2400)))
-             (and (>= (unit-count-equivalent unit-counts 'zealot) 2)
+             (and (>= (u# 'zealot) 2)
                   (>= frame 2400)
                   (<= enemy-threat-supply 6.0)))))
   (define early-rush-override-active?
@@ -5038,16 +4904,14 @@
                           (>= enemy-threat-supply 4)
                           (and (>= mirror-rush-prob 0.50) early-enemy-combat-seen?)
                           (and (< frame 3360)
-                               (or (>= (unit-count-equivalent enemy-u-counts 'zergling) 6)
-                                   (and (>= (unit-count-equivalent enemy-u-counts 'zergling) 4)
+                               (or (>= (eu# 'zergling) 6)
+                                   (and (>= (eu# 'zergling) 4)
                                         (or (> enemy-threat-supply 0) (< frame 2688)))
-                                   (and (>= (unit-count-equivalent enemy-u-counts 'zergling) 2)
-                                        (> enemy-threat-supply 0))
-                                   (>= (unit-count-equivalent enemy-u-counts 'zealot) 2)
-                                   (and (>= (unit-count-equivalent enemy-u-counts 'zealot) 1)
-                                        (> enemy-threat-supply 0))
-                                   (>= (unit-count-equivalent enemy-u-counts 'marauder) 1)
-                                   (>= (unit-count-equivalent enemy-u-counts 'reaper) 2))))
+                                   (and (>= (eu# 'zergling) 2) (> enemy-threat-supply 0))
+                                   (>= (eu# 'zealot) 2)
+                                   (and (>= (eu# 'zealot) 1) (> enemy-threat-supply 0))
+                                   (>= (eu# 'marauder) 1)
+                                   (>= (eu# 'reaper) 2))))
                       (< army-supply (max 10 (+ enemy-threat-supply 4))))))))
   (define early-rush-root-sym
     (case race [(Zerg) 'spawning-pool] [(Terran) 'barracks] [else 'gateway]))
@@ -5055,68 +4919,39 @@
     (and (eq? race 'Protoss)
          (not eff-req-aa?)
          (not pvt-fast-kiter-threat?)
-         (>= (unit-count-equivalent enemy-u-counts 'zergling) 6)
-         (= (+ (unit-count-equivalent enemy-u-counts 'roach)
-               (unit-count-equivalent enemy-u-counts 'ravager)
-               (unit-count-equivalent enemy-u-counts 'hydralisk)
-               (unit-count-equivalent enemy-u-counts 'marauder)
-               (unit-count-equivalent enemy-u-counts 'reaper)
-               (unit-count-equivalent enemy-u-counts 'stalker)
-               (unit-count-equivalent enemy-u-counts 'mutalisk)
-               (unit-count-equivalent enemy-u-counts 'banshee)
-               (unit-count-equivalent enemy-u-counts 'oracle))
-            0)))
+         (>= (eu# 'zergling) 6)
+         (= (eu#sum 'roach 'ravager 'hydralisk 'marauder 'reaper 'stalker 'mutalisk 'banshee 'oracle) 0)))
   (define early-rush-core-unit-sym
     (case race
       [(Zerg) 'zergling]
       [(Terran) 'marine]
       [else
        (cond
-         [(and early-worker-rush-active?
-               (< (unit-count-equivalent unit-counts 'zealot) 2))
+         [(and early-worker-rush-active? (< (u# 'zealot) 2))
           'zealot]
          [protoss-pure-ling-swarm-rush?
-          (if (and (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-                   (>= gas 25))
+          (if (and (rb? 'cybernetics-core) (>= gas 25))
               'adept
               'zealot)]
-         [(and (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-               (or (>= gas 50)
-                   pvt-fast-kiter-threat?
-                   (> (unit-count-equivalent enemy-u-counts 'marauder) 0)
-                   (> (unit-count-equivalent enemy-u-counts 'reaper) 0)))
+         [(and (rb? 'cybernetics-core) (or (>= gas 50) pvt-fast-kiter-threat? (eu? 'marauder) (eu? 'reaper)))
           'stalker]
          [else 'zealot])]))
   (define early-rush-def-bldg-sym
     (case race [(Zerg) 'spine-crawler] [(Terran) 'bunker] [else 'shield-battery]))
-  ;; L48-W3B/W3C (`#1116`/`#1121` `r16` Probe leak): Pause worker training (`probe`/`scv`/`drone`)
-  ;; during `early-worker-rush-active?` while we have a breakout prod building (`spawning-pool`/
-  ;; `barracks`/`gateway`), `< 3` breakout combat units (`< 6` Zerglings = 3 pairs for Zerg),
-  ;; and `workers >= 5` so 100% of minerals feed Zealots/Marines/Zerglings (preserving `#5140055`
-  ;; 0..4 worker anti-deadlock Probe!).
   (define early-worker-rush-has-breakout-prod?
     (case race
-      [(Zerg)    (> (bldg-count-equivalent total-bldg-counts 'spawning-pool) 0)]
-      [(Terran)  (> (bldg-count-equivalent total-bldg-counts 'barracks) 0)]
-      [(Protoss) (> (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                       (bldg-count-equivalent total-bldg-counts 'warp-gate)) 0)]
+      [(Zerg)    (tb? 'spawning-pool)]
+      [(Terran)  (tb? 'barracks)]
+      [(Protoss) (> (total-gw#) 0)]
       [else #f]))
   (define early-worker-rush-combat-unit-cnt
     (case race
       [(Zerg)
-       (+ (quotient (unit-count-equivalent unit-counts 'zergling) 2)
-          (unit-count-equivalent unit-counts 'roach)
-          (unit-count-equivalent unit-counts 'baneling)
-          (unit-count-equivalent unit-counts 'queen))]
+       (+ (quotient (u# 'zergling) 2) (u# 'roach) (u# 'baneling) (u# 'queen))]
       [(Terran)
-       (+ (unit-count-equivalent unit-counts 'marine)
-          (unit-count-equivalent unit-counts 'marauder)
-          (unit-count-equivalent unit-counts 'reaper)
-          (unit-count-equivalent unit-counts 'hellion))]
+       (u#sum 'marine 'marauder 'reaper 'hellion)]
       [(Protoss)
-       (+ (unit-count-equivalent unit-counts 'zealot)
-          (unit-count-equivalent unit-counts 'stalker)
-          (unit-count-equivalent unit-counts 'adept))]
+       (u#sum 'zealot 'stalker 'adept)]
       [else 0]))
   (define early-worker-rush-pause-workers?
     (and early-worker-rush-active?
@@ -5127,35 +4962,28 @@
     (and (eq? race 'Zerg)
          (not early-worker-rush-active?)
          (< frame 3360)
-         (or (>= (unit-count-equivalent enemy-u-counts 'zergling) 2)
+         (or (>= (eu# 'zergling) 2)
              (and (eq? enemy-race 'Zerg)
                   (or under-early-rush-crisis?
                       under-attack?
                       (> enemy-threat-supply 0)
                       (and (< frame 2688)
-                           (> (bldg-count-equivalent enemy-b-counts 'spawning-pool) 0)
-                           (<= (bldg-count-equivalent enemy-b-counts 'hatchery) 1)))))))
-  ;; L21-P0-2 (`#34 ZvZ` vs 12-Pool): In ZvZ openings (< 1:30 = 2016f), prefer safe 16/17-Pool
-  ;; BEFORE 2nd Hatchery so Spawning Pool finishes at ~1:34 ahead of 12-Pool Lings!
+                           (eb? 'spawning-pool)
+                           (<= (eb# 'hatchery) 1)))))))
   (define zvz-safe-pool-first-due?
     (and (eq? race 'Zerg)
          (eq? enemy-race 'Zerg)
          (< frame 2016)
-         (= (bldg-count-equivalent total-bldg-counts 'spawning-pool) 0)
+         (= (tb# 'spawning-pool) 0)
          (<= total-townhalls-incl-pending 1)
          (>= supply-used 15)))
-  ;; L21-P0-2 (`#35 TvZ` vs 12-Pool): In TvZ (< 3:00 = 4032f), never escrow CommandCenter
-  ;; while Marines < 2 and SupplyDepots < 2 (finish wall Depot #2 + first 2 Marines first;
-  ;; preserves W10 `t-cc2-before-depot2` when 400M is already banked!).
   (define tvz-early-wall-marine-before-cc-escrow?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Zerg)
          (< frame 4032)
          (<= total-townhalls-incl-pending 1)
-         (< (unit-count-equivalent unit-counts 'marine) 2)
-         (< (bldg-count-equivalent total-bldg-counts 'supply-depot) 2)))
-  ;; W8-P0-3-belief (#35): Under early rush (crisis, under-attack, or <4000f while outnumbered), continuously pump Marines
-  ;; (u >= 640, strictly above Bunker/Reactor/Factory) until >= 6 Marines!
+         (< (u# 'marine) 2)
+         (< (tb# 'supply-depot) 2)))
   (define terran-early-rush-hold?
     (and (eq? race 'Terran)
          (not terran-tvz-sealed-wall-holds-light-lings?)
@@ -5164,21 +4992,12 @@
                   (or early-enemy-real-combat-arrived?
                       under-attack?
                       (> enemy-threat-supply army-supply))))
-         (or (< (unit-count-equivalent unit-counts 'marine) 6)
+         (or (< (u# 'marine) 6)
              (and (< frame 3360)
-                  (< (bldg-count-equivalent total-bldg-counts 'supply-depot) 2)))))
-  ;; W17-P1-1-belief (`#14 T v oberon`, `#15 P v oberon`):
-  ;; Detect `< 5:30` (`frame < 7392`) early Marauder / proxy 2-Rax rush -> suppress greedy tech/expand
-  ;; (`starport`, `robotics-bay`, `twilight-council`, `forge`, `engineering-bay`, `armory`, `reaper`,
-  ;;  `widow-mine`, `command-center`, `nexus`) and boost core hard-counters (`u >= 850`, non-blocked!):
-  ;;   - Terran: `siege-tank@1150`, `bunker@890`, `factory-techlab@880`, `factory@870`, `marine@860`, `marauder@855`
-  ;;   - Protoss: `immortal@1160`, `robotics-facility@890`, `shield-battery@885`, `stalker@870`, `zealot@855`
-  (define enemy-marauder-cnt (unit-count-equivalent enemy-u-counts 'marauder))
-  (define enemy-early-rax-cnt (bldg-count-equivalent enemy-b-counts 'barracks))
-  (define enemy-early-rax-tl-cnt (bldg-count-equivalent enemy-b-counts 'barracks-techlab))
-  ;; L63 + L63B (`#1752` Bug #1A — TvT 1-Base Mass-Marauder Hold): Require confirmed enemy Marauders
-  ;; (>= 4 Marauders < 6:30 OR >= 2 Marauders + >= 2 RaxTL < 4:30, NEVER fog-of-war 0-Marauder <= 1 CC!),
-  ;; decoupled from `early-proxy-marauder-rush-active?` so it NEVER suppresses `command-center`!
+                  (< (tb# 'supply-depot) 2)))))
+  (define enemy-marauder-cnt (eu# 'marauder))
+  (define enemy-early-rax-cnt (eb# 'barracks))
+  (define enemy-early-rax-tl-cnt (eb# 'barracks-techlab))
   (define terran-tvt-early-mass-marauder-hold?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Terran)
@@ -5190,23 +5009,21 @@
                    (>= army-supply 20)
                    (not under-attack?)
                    (<= enemy-threat-supply army-supply)
-                   (>= (unit-count-equivalent enemy-u-counts 'marine)
-                       (* 2 (max 1 enemy-marauder-cnt)))))
+                   (>= (eu# 'marine) (* 2 (max 1 enemy-marauder-cnt)))))
          (or (>= enemy-marauder-cnt 4)
              (and (< frame 6048)
                   (>= enemy-marauder-cnt 2)
                   (>= enemy-early-rax-tl-cnt 2)
-                  (<= (bldg-count-equivalent enemy-b-counts 'command-center) 1)
+                  (<= (eb# 'command-center) 1)
                   (< army-supply 20)))
          (< army-supply (max 28 (+ (* 2 enemy-marauder-cnt) enemy-threat-supply 6)))))
   (define terran-tvt-marauder-concussive-due?
     (and terran-tvt-early-mass-marauder-hold?
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks-techlab) 0)
-         (or (not (hash? open-facility-slots))
-             (> (hash-ref open-facility-slots 'barracks-techlab 0) 0))
-         (>= (unit-count-equivalent unit-counts 'marauder) 1)
-         (>= (bldg-count-equivalent total-bldg-counts 'bunker) 1)
-         (or (> (bldg-count-equivalent total-bldg-counts 'factory) 0)
+         (rb? 'barracks-techlab)
+         (slot-open? 'barracks-techlab)
+         (>= (u# 'marauder) 1)
+         (>= (tb# 'bunker) 1)
+         (or (tb? 'factory)
              (>= gas 100))
          (not (step-already-satisfied? 'concussive-shells))))
   (define early-proxy-marauder-rush-active?
@@ -5215,181 +5032,132 @@
          (not eff-req-det?)
          (not opp-cap-air-override?)
          (not (protoss-enemy-capital-air? enemy-u-counts))
-         ;; L39-P0-2c + L48-P0-2a (`H2H #04 PvT`): Do not misclassify standard unbreached 2-base
-         ;; marine-heavy Bio (`marines >= 2*marauders`, `>=36` workers, `>=16` army, not under attack,
-         ;; `enemy-threat-supply <= army-supply`) as proxy Marauders!
          (not (and (>= active-bases 2)
                    (>= workers 36)
                    (>= army-supply 16)
                    (not under-attack?)
                    (<= enemy-threat-supply army-supply)
-                   (>= (unit-count-equivalent enemy-u-counts 'marine)
-                       (* 2 (max 1 enemy-marauder-cnt)))))
+                   (>= (eu# 'marine) (* 2 (max 1 enemy-marauder-cnt)))))
          (or (>= enemy-marauder-cnt 3)
              (and (< frame 5600) (>= enemy-marauder-cnt 2))
              (and (< frame 4480)
                   (>= enemy-early-rax-cnt 2)
-                  (<= (bldg-count-equivalent enemy-b-counts 'command-center) 1)
+                  (<= (eb# 'command-center) 1)
                   (< army-supply 16)))
          (< army-supply (max 22 (+ (* 2 enemy-marauder-cnt) enemy-threat-supply 6)))))
   (define (early-proxy-marauder-suppressed-sym? nsym)
     (or (and early-proxy-marauder-rush-active?
              (or (memq nsym '(starport robotics-bay twilight-council forge engineering-bay armory
                               reaper widow-mine hellion command-center nexus))
-                 ;; L65H (`#1947`/`#1950`, Protoss-only): Defer Gateway #3+ (< 6 Stalkers) and
-                 ;; RoboticsFacility (< 4 Stalkers) during proxy-Marauder pressure so Stalkers &
-                 ;; WarpGate research never get drained by premature extra Gateways/Robo!
                  (and (eq? race 'Protoss)
                       (or (and (eq? nsym 'gateway)
-                               (>= (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                                      (bldg-count-equivalent total-bldg-counts 'warp-gate))
-                                   2)
-                               (< (unit-count-equivalent unit-counts 'stalker) 6)
+                               (>= (total-gw#) 2)
+                               (< (u# 'stalker) 6)
                                (or (< minerals 275)
                                    (and (hash? open-facility-slots)
                                         (> (+ (hash-ref open-facility-slots 'gateway 0)
                                               (hash-ref open-facility-slots 'warp-gate 0))
                                            0))))
                           (and (eq? nsym 'robotics-facility)
-                               (< (unit-count-equivalent unit-counts 'stalker) 4)
+                               (< (u# 'stalker) 4)
                                (not requires-detection?)
-                               (= (unit-count-equivalent enemy-u-counts 'banshee) 0))))
-                 ;; L58: Suppress Barracks #3+ while Factory exists & 0 Siege Tanks exist yet!
+                               (= (eu# 'banshee) 0))))
                  (and (eq? race 'Terran)
                       (eq? nsym 'barracks)
-                      (>= (bldg-count-equivalent total-bldg-counts 'barracks) 2)
-                      (> (bldg-count-equivalent total-bldg-counts 'factory) 0)
-                      (= (unit-count-equivalent unit-counts 'siege-tank) 0))))
-        ;; L63B (`#1752` Bug #1A): `terran-tvt-early-mass-marauder-hold?` NEVER suppresses `command-center`!
+                      (>= (tb# 'barracks) 2)
+                      (tb? 'factory)
+                      (= (u# 'siege-tank) 0))))
         (and terran-tvt-early-mass-marauder-hold?
              (or (memq nsym '(starport engineering-bay armory reaper widow-mine hellion))
-                 (and (eq? nsym 'barracks)
-                      (>= (bldg-count-equivalent total-bldg-counts 'barracks) 2)
-                      (> (bldg-count-equivalent total-bldg-counts 'factory) 0)
-                      (= (unit-count-equivalent unit-counts 'siege-tank) 0))))))
+                 (and (eq? nsym 'barracks) (>= (tb# 'barracks) 2) (tb? 'factory) (= (u# 'siege-tank) 0))))))
   (define (early-proxy-marauder-boost-info nsym)
     (and (or early-proxy-marauder-rush-active? terran-tvt-early-mass-marauder-hold?)
          (case race
            [(Terran)
-            (define bio-cnt
-              (+ (unit-count-equivalent unit-counts 'marine)
-                 (unit-count-equivalent unit-counts 'marauder)))
+            (define bio-cnt (+ (u# 'marine) (u# 'marauder)))
             (cond
-              ;; L58 + L63 + L63B: Tank #1 locks at >=75G/100M, Concussive Shells (906), Marauder (905),
-              ;; Factory #1 (902), FactoryTechLab (900), Bunker #1 (898, requires >= 2 Bio!),
-              ;; Marine (895), Bunker #2 (878, requires >= 6 Bio AND under-attack?)!
-              [(and (eq? nsym 'siege-tank)
-                    (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0))
+              [(and (eq? nsym 'siege-tank) (rb? 'factory-techlab))
                (cons 1150.0 (and (>= gas 75) (>= minerals 100)))]
               [(and terran-tvt-marauder-concussive-due?
                     (eq? nsym 'concussive-shells))
                (cons 906.0 (and (>= minerals 50) (>= gas 50)))]
-              [(and (eq? nsym 'marauder)
-                    (>= enemy-marauder-cnt 2)
-                    (> (bldg-count-equivalent ready-bldg-counts 'barracks-techlab) 0))
+              [(and (eq? nsym 'marauder) (>= enemy-marauder-cnt 2) (rb? 'barracks-techlab))
                (cons 905.0 (>= gas 25))]
               [(and terran-tvt-early-mass-marauder-hold?
                     (eq? nsym 'factory)
-                    (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-                    (= (bldg-count-equivalent total-bldg-counts 'factory) 0)
+                    (rb? 'barracks)
+                    (= (tb# 'factory) 0)
                     (>= gas 75)
-                    (or (>= (bldg-count-equivalent total-bldg-counts 'bunker) 1)
-                        (>= army-supply 4)))
+                    (or (>= (tb# 'bunker) 1) (>= army-supply 4)))
                (cons 902.0 (and (>= minerals 150) (>= gas 100)))]
               [(and (eq? nsym 'factory-techlab)
-                    (> (bldg-count-equivalent ready-bldg-counts 'factory) 0)
-                    (= (bldg-count-equivalent total-bldg-counts 'factory-techlab) 0)
+                    (rb? 'factory)
+                    (= (tb# 'factory-techlab) 0)
                     (not (facility-addon-slot-occupied? 'factory-techlab ready-bldg-counts total-bldg-counts #:min-ready-floor 1)))
-               ;; W18-P0-3 + L58: Never escrow-block <50M (preserves 28M/428G Bio), but attach immediately when affordable!
-               (cons 900.0 (and (>= army-supply 4)
-                                (>= (bldg-count-equivalent total-bldg-counts 'bunker) 1)
-                                (>= minerals 50)
-                                (>= gas 25)))]
-              [(and (eq? nsym 'bunker)
-                    (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-                    (= (bldg-count-equivalent total-bldg-counts 'bunker) 0)
-                    (>= bio-cnt 2))
+               (cons 900.0 (and (>= army-supply 4) (>= (tb# 'bunker) 1) (>= minerals 50) (>= gas 25)))]
+              [(and (eq? nsym 'bunker) (rb? 'barracks) (= (tb# 'bunker) 0) (>= bio-cnt 2))
                (if (and (>= army-supply 4) (not supply-preempt-now?))
                    (cons 898.0 #t)
                    (cons 885.0 #f))]
-              [(and (eq? nsym 'marine)
-                    (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0))
+              [(and (eq? nsym 'marine) (rb? 'barracks))
                (cons 895.0 #t)]
               [(and (eq? nsym 'barracks)
-                    (> (bldg-count-equivalent total-bldg-counts 'factory) 0)
-                    (< (bldg-count-equivalent total-bldg-counts 'barracks) 2)
+                    (tb? 'factory)
+                    (< (tb# 'barracks) 2)
                     (>= minerals 150))
                (cons 883.0 #f)]
-              [(and (eq? nsym 'bunker)
-                    (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-                    (= (bldg-count-equivalent total-bldg-counts 'bunker) 1)
-                    under-attack?
-                    (>= bio-cnt 6))
+              [(and (eq? nsym 'bunker) (rb? 'barracks) (= (tb# 'bunker) 1) under-attack? (>= bio-cnt 6))
                (cons 878.0 #f)]
               [(and (eq? nsym 'factory)
-                    (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-                    (= (bldg-count-equivalent total-bldg-counts 'factory) 0)
+                    (rb? 'barracks)
+                    (= (tb# 'factory) 0)
                     (>= gas 100)
                     (>= army-supply 6))
                (cons 870.0 #t)]
-              [(and (eq? nsym 'marauder)
-                    (> (bldg-count-equivalent ready-bldg-counts 'barracks-techlab) 0))
+              [(and (eq? nsym 'marauder) (rb? 'barracks-techlab))
                (cons 855.0 (>= gas 25))]
               [else #f])]
            [(Protoss)
             (cond
               [(and (eq? nsym 'immortal)
-                    (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
+                    (rb? 'robotics-facility)
                     (or (not (hash? open-facility-slots)) (> open-robo-slots 0))
                     (>= workers 16))
                (cons 1160.0 (and (>= gas 75) (or (>= minerals 150) (>= army-supply 6))))]
-              [(and (eq? nsym 'stalker)
-                    (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0))
+              [(and (eq? nsym 'stalker) (rb? 'cybernetics-core))
                (cons 895.0 (and (>= gas 50)
-                                (not (and (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
+                                (not (and (rb? 'robotics-facility)
                                           (or (not (hash? open-facility-slots)) (> open-robo-slots 0))
                                           (>= gas 75)
                                           (>= minerals 150)))))]
               [(and (eq? nsym 'shield-battery)
-                    (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-                    (< (bldg-count-equivalent total-bldg-counts 'shield-battery)
-                       (if (>= army-supply 4) 2 1))
+                    (rb? 'cybernetics-core)
+                    (< (tb# 'shield-battery) (if (>= army-supply 4) 2 1))
                     (or (>= army-supply 2) (>= minerals 150)))
                (cons 885.0 (>= army-supply 4))]
               [(and (eq? nsym 'robotics-facility)
-                    (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-                    (= (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0)
+                    (rb? 'cybernetics-core)
+                    (= (tb# 'robotics-facility) 0)
                     (>= gas 75)
                     (>= army-supply 6))
                (cons 880.0 (>= gas 100))]
               [(and (eq? nsym 'zealot)
-                    (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-                          (bldg-count-equivalent ready-bldg-counts 'warp-gate)) 0)
+                    (> (ready-gw#) 0)
                     (or (< gas 50)
-                        (= (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
+                        (= (rb# 'cybernetics-core) 0)
                         (>= minerals 200)))
                (cons 855.0 (< gas 50))]
               [else #f])]
            [else #f])))
-  ;; W18-P0-1-belief (`#8 T`, `#34 Z`, `#35 T`, `#36 P` `< 3:30` Early Zergling Rush Macro Response):
-  ;; Detect `< 3:30` (`frame < 4704`) early Ling rush (`>= 4` enemy Zerglings, OR `< 2:00` enemy SpawningPool
-  ;; on `<= 1` Hatchery, OR `< 3:00` ZvX early rush / Zerglings inside main/nat) -> suppress expansion & gas
-  ;; spending (`#34` Z expanded + Extractor before defense!), boost 2nd `Gateway`/`Barracks` (`u >= 920` when
-  ;; `min >= 200` & 1 prod, `#35/#36`), defensive structure (`Bunker`/`SpineCrawler`/`ShieldBattery`), and
-  ;; continuous core combat units (`u >= 950`, non-blocked vs non-supply)!
-  (define enemy-zergling-cnt (unit-count-equivalent enemy-u-counts 'zergling))
-  (define enemy-roach-ravager-cnt
-    (+ (unit-count-equivalent enemy-u-counts 'roach)
-       (unit-count-equivalent enemy-u-counts 'ravager)))
-  ;; Loop 81 + Loop 85 (Gap A): Strictly defer/block 400M Natural Nexus #2 in PvZ on confirmed early Ling rush
-  ;; or genuinely early Pool (including latched mirror early-pool / rush >= 0.55 through f < 3600 [2:40])!
+  (define enemy-zergling-cnt (eu# 'zergling))
+  (define enemy-roach-ravager-cnt (+ (eu# 'roach) (eu# 'ravager)))
   (define protoss-pvz-12pool-block-nexus2?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Zerg)
          (<= total-townhalls-incl-pending 1)
          (< frame 3600)
          (< army-supply 8)
-         (< (unit-count-equivalent unit-counts 'zealot) 3)
+         (< (u# 'zealot) 3)
          (or under-attack?
              mirror-enemy-early-pool?
              (>= mirror-rush-prob 0.55)
@@ -5399,7 +5167,7 @@
                   (or (> enemy-threat-supply 0)
                       (< frame 2688)))
              (and (< frame 1904)
-                  (> (bldg-count-equivalent enemy-b-counts 'spawning-pool) 0))
+                  (eb? 'spawning-pool))
              (and (< frame 2576)
                   (>= enemy-zergling-cnt 2)
                   (> enemy-threat-supply 0)))))
@@ -5409,24 +5177,25 @@
              (and (or (< frame 4704)
                       (and (eq? race 'Protoss) (< frame 5376)))
                   (not terran-tvz-sealed-wall-holds-light-lings?)
+                  (not (and terran-walled-now? (not under-attack?) (not under-early-rush-crisis?)
+                            (< enemy-zergling-cnt 6) (< enemy-threat-supply 3.0)
+                            (= (eu# 'roach) 0) (= (eu# 'ravager) 0) (= (eu# 'baneling) 0)))
                   (not eff-req-det?)
              ;; Do NOT lock Protoss into pure-Ling Zealot/Adept spam once Zerg has Roaches/Ravagers!
              (not (and (eq? race 'Protoss)
                        (or (>= enemy-roach-ravager-cnt 2)
-                           (and (>= enemy-roach-ravager-cnt 1)
-                                (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-                                (>= (unit-count-equivalent unit-counts 'zealot) 2)))))
+                           (and (>= enemy-roach-ravager-cnt 1) (rb? 'cybernetics-core) (>= (u# 'zealot) 2)))))
              (or (>= enemy-zergling-cnt 6)
                  (and (>= enemy-zergling-cnt 4)
                       (or (> enemy-threat-supply 0)
                           (< frame 2688)))
                  (and (< frame 1904)
-                      (> (bldg-count-equivalent enemy-b-counts 'spawning-pool) 0))
+                      (eb? 'spawning-pool))
                  (and (eq? enemy-race 'Zerg)
                       (< frame 3600)
                       mirror-enemy-early-pool?)
                  (and (< frame 2688)
-                      (> (bldg-count-equivalent enemy-b-counts 'spawning-pool) 0)
+                      (eb? 'spawning-pool)
                       (> enemy-threat-supply 0))
                  (and (eq? race 'Protoss)
                       (eq? enemy-race 'Zerg)
@@ -5445,7 +5214,7 @@
                                (or (>= enemy-threat-supply 1.0)
                                    (>= enemy-zergling-cnt 4))))))
              (< army-supply (max 16 (+ enemy-threat-supply 6)))))))
-  (define enemy-early-marine-cnt (unit-count-equivalent enemy-u-counts 'marine))
+  (define enemy-early-marine-cnt (eu# 'marine))
   (define early-cheese-flood-active?
     (and (not early-worker-rush-active?)
          (not protoss-post-worker-rush-release-cyber?)
@@ -5453,10 +5222,14 @@
          (not eff-req-det?)
          (or early-ling-rush-defense-active?
              (and (< frame (SC2-SECONDS->FRAMES 210.0)) ; pro-data: <3:30 early combat flood window
-                  (or (>= enemy-zergling-cnt 4)
+                  (or (if terran-walled-now?
+                          (and (>= enemy-zergling-cnt 4)
+                               (or under-attack? (>= enemy-zergling-cnt 6) (>= enemy-threat-supply 3.0)))
+                          (>= enemy-zergling-cnt 4))
                       (and (>= enemy-early-marine-cnt 6)
                            (or under-attack? (> enemy-threat-supply 0) (>= enemy-early-marine-cnt 10)))
-                      (and (>= (- enemy-combat-cnt-early (unit-count-equivalent enemy-u-counts 'reaper)) 4)
+                      (and (>= (- enemy-combat-cnt-early (eu# 'reaper)) 4)
+                           (or (not terran-walled-now?) under-attack? (>= enemy-zergling-cnt 6) (>= enemy-threat-supply 3.0))
                            (or (<= active-bases 1) (< army-supply enemy-threat-supply))
                            (or under-attack?
                                (>= enemy-threat-supply 3.0)
@@ -5472,23 +5245,20 @@
   (define protoss-early-rush-zealot-first?
     (and (eq? race 'Protoss)
          (< frame 5376)
-         (< (unit-count-equivalent unit-counts 'zealot) 2)
+         (< (u# 'zealot) 2)
          (not early-proxy-marauder-rush-active?)
          (not eff-req-aa?)
          (not eff-req-det?)
          (or early-ling-rush-defense-active?
              (and (eq? enemy-race 'Zerg)
                   (or (and (< frame 1904)
-                           (> (bldg-count-equivalent enemy-b-counts 'spawning-pool) 0))
+                           (eb? 'spawning-pool))
                       (and (>= enemy-zergling-cnt 2)
                            (or under-attack? (>= enemy-threat-supply 1.0)))
                       (and early-enemy-combat-arrived?
                            (< frame 3600)
                            (or under-attack? (>= enemy-threat-supply 2.0)))
                       under-early-rush-crisis?)))))
-  ;; L23-P0-2 (`#34 ZvZ` 12-Pool Wave-2 Hold @ 3:18): During < 4:00 (`5376f`) ZvZ early-ling defense,
-  ;; defer Hatchery #2 (`300M`) until >= 10 Zerglings AND (>= 1 Queen OR >= 1 SpineCrawler) are alive
-  ;; so Zerg wins BOTH wave 1 AND wave 2 cleanly!
   (define zvz-early-ling-wave2-hold?
     (and (eq? race 'Zerg)
          (eq? enemy-race 'Zerg)
@@ -5501,12 +5271,7 @@
              under-attack?
              (> enemy-threat-supply 0)
              (>= enemy-zergling-cnt 4))
-         (or (< (unit-count-equivalent unit-counts 'zergling) 10)
-             (and (= (unit-count-equivalent unit-counts 'queen) 0)
-                  (= (bldg-count-equivalent total-bldg-counts 'spine-crawler) 0)))))
-  ;; L26-P0-2 (`#34 ZvZ` `clip08`): Under < 4:30 (`6048f`) ZvZ Ling rush (>= 6 enemy Lings or
-  ;; active ZvZ ling defense/wave-2 hold), suppress RoachWarren & BanelingNest (`u <= 300, blk = #f`)
-  ;; until >= 1 Queen AND >= 1 SpineCrawler AND >= 12 Zerglings exist!
+         (or (< (u# 'zergling) 10) (and (= (u# 'queen) 0) (= (tb# 'spine-crawler) 0)))))
   (define zerg-zvz-rush-suppress-t15-tech?
     (and (eq? race 'Zerg)
          (eq? enemy-race 'Zerg)
@@ -5515,23 +5280,14 @@
              zvz-early-ling-defense-due?
              zvz-early-ling-wave2-hold?
              early-ling-rush-defense-active?)
-         (not (and (>= (unit-count-equivalent unit-counts 'queen) 1)
-                   (>= (bldg-count-equivalent total-bldg-counts 'spine-crawler) 1)
-                   (>= (unit-count-equivalent unit-counts 'zergling) 12)))))
-  ;; L43-P0-2b + L47-P0-2b (`#72` 12PoolBot): On >= 6 Zerglings before 150s (`frame < 3360`), cap
-  ;; Gateways at 2 while Zealot <= 2 & minerals < 275 so 150M-260M never starves Zealot + ShieldBattery + CyberCore,
-  ;; while lifting at >= 275M (e.g. post-Nexus-cancel 330M-375M float) so Gateway #3 deploys ahead of CyberCore!
+         (not (and (>= (u# 'queen) 1) (>= (tb# 'spine-crawler) 1) (>= (u# 'zergling) 12)))))
   (define protoss-12pool-2gate-cap-active?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Zerg)
          (< frame 3360)
          (>= enemy-zergling-cnt 6)
-         (<= (unit-count-equivalent unit-counts 'zealot) 2)
+         (<= (u# 'zealot) 2)
          (< minerals 275)))
-  ;; L62 (`#1660` `#72 PvZ 12PoolBot`, `pk=375M`, `sched=()` at `f=3808..4144`):
-  ;; Under `< 3:30` (`4704f`) early Ling rush with `>= 200M` banked and `0` open Gateway slots
-  ;; (all Gateways busy, building, or unpowered!), immediately force spend into `shield-battery`,
-  ;; `cybernetics-core` (if `0`), `gateway #3/#4`, or backup main `pylon` so Protoss never floats idle!
   (define protoss-early-flood-idle-bank-break?
     (and (eq? race 'Protoss)
          (< frame 4704)
@@ -5541,9 +5297,7 @@
                   (<= (+ (hash-ref open-facility-slots 'gateway 0)
                          (hash-ref open-facility-slots 'warp-gate 0))
                       0))
-             (= (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-                   (bldg-count-equivalent ready-bldg-counts 'warp-gate))
-                0))))
+             (= (ready-gw#) 0))))
   (define (early-ling-rush-suppressed-sym? nsym)
     (and early-ling-rush-defense-active?
          (or (eq? nsym race-expand-sym)
@@ -5555,111 +5309,89 @@
              (and (eq? race 'Protoss)
                   (eq? nsym 'stalker)
                   (or protoss-pure-ling-swarm-rush?
-                      (and (>= enemy-zergling-cnt 4)
-                           (= enemy-air-combat-cnt 0)
-                           (= (unit-count-equivalent enemy-u-counts 'roach) 0)
-                           (= (unit-count-equivalent enemy-u-counts 'ravager) 0))))
+                      (and (>= enemy-zergling-cnt 4) (= enemy-air-combat-cnt 0) (= (eu# 'roach) 0) (= (eu# 'ravager) 0))))
              (and (eq? race 'Protoss)
                   (eq? nsym 'cybernetics-core)
                   (not eff-req-aa?)
                   (not eff-req-det?)
                   (not (and protoss-early-flood-idle-bank-break?
                             (>= minerals 200) ; physics: CyberCore(150M) idle-bank threshold when GWs busy
-                            (>= (unit-count-equivalent unit-counts 'zealot) 1)
-                            (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-                                  (bldg-count-equivalent ready-bldg-counts 'warp-gate)) 0)))
-                  (not (and (>= (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                                   (bldg-count-equivalent total-bldg-counts 'warp-gate)) 2)
-                            (>= (unit-count-equivalent unit-counts 'zealot) 1)
+                            (>= (u# 'zealot) 1)
+                            (> (ready-gw#) 0)))
+                  (not (and (>= (total-gw#) 2)
+                            (>= (u# 'zealot) 1)
                             (>= minerals 200) ; physics: CyberCore(150M) idle-bank threshold when GWs busy
                             (hash? open-facility-slots)
                             (= (+ (hash-ref open-facility-slots 'gateway 0)
                                   (hash-ref open-facility-slots 'warp-gate 0)) 0)))
                   (or protoss-early-rush-zealot-first?
-                      (and (< (unit-count-equivalent unit-counts 'zealot) 4)
+                      (and (< (u# 'zealot) 4)
                            (< minerals 300)))) ; physics: hold CyberCore under 4 Zealots unless 300M banked
-             (and protoss-12pool-2gate-cap-active?
-                  (eq? nsym 'gateway)
-                  (>= (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                         (bldg-count-equivalent total-bldg-counts 'warp-gate)) 2))
+             (and protoss-12pool-2gate-cap-active? (eq? nsym 'gateway) (>= (total-gw#) 2))
              (and (eq? race 'Protoss)
                   (eq? nsym 'gateway)
                   protoss-early-rush-zealot-first?
-                  (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-                        (bldg-count-equivalent ready-bldg-counts 'warp-gate)) 0)
+                  (> (ready-gw#) 0)
                   (or (not (hash? open-facility-slots))
                       (> (+ (hash-ref open-facility-slots 'gateway 0)
                             (hash-ref open-facility-slots 'warp-gate 0)) 0))
                   (< minerals 250))
              (and (eq? race 'Zerg)
                   (memq nsym '(roach-warren baneling-nest))
-                  (< (unit-count-equivalent unit-counts 'zergling) 8)
+                  (< (u# 'zergling) 8)
                   (< minerals 250)))))
   (define (early-ling-rush-boost-info nsym)
     (and early-ling-rush-defense-active?
          (case race
            [(Zerg)
             (cond
-              [(and (eq? nsym 'spawning-pool)
-                    (= (bldg-count-equivalent total-bldg-counts 'spawning-pool) 0))
+              [(and (eq? nsym 'spawning-pool) (= (tb# 'spawning-pool) 0))
                (cons 980.0 #t)]
-              [(and (eq? nsym 'zergling)
-                    (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0))
+              [(and (eq? nsym 'zergling) (rb? 'spawning-pool))
                (cons 960.0 #t)]
               [(and (eq? nsym 'spine-crawler)
-                    (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-                    (< (bldg-count-equivalent total-bldg-counts 'spine-crawler)
+                    (rb? 'spawning-pool)
+                    (< (tb# 'spine-crawler)
                        (if (>= minerals 200) 2 1))
-                    (or (>= (unit-count-equivalent unit-counts 'zergling) 4)
+                    (or (>= (u# 'zergling) 4)
                         (>= minerals 150)))
                (cons 900.0 (>= minerals 100))]
               [else #f])]
            [(Terran)
             (cond
               [(and (eq? nsym 'barracks)
-                    (= (bldg-count-equivalent total-bldg-counts 'barracks) 0)
-                    (> (+ (bldg-count-equivalent ready-bldg-counts 'supply-depot)
-                          (bldg-count-equivalent ready-bldg-counts 'supply-depot-lowered)) 0))
+                    (= (tb# 'barracks) 0)
+                    (> (+ (rb# 'supply-depot) (rb# 'supply-depot-lowered)) 0))
                (cons 980.0 #t)]
-              [(and (eq? nsym 'marine)
-                    (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0))
+              [(and (eq? nsym 'marine) (rb? 'barracks))
                (cons 960.0 #t)]
               [(and (eq? nsym 'bunker)
-                    (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-                    (< (bldg-count-equivalent total-bldg-counts 'bunker)
+                    (rb? 'barracks)
+                    (or (not terran-walled-now?) under-attack? (>= enemy-zergling-cnt 6) (>= enemy-threat-supply 3.0))
+                    (< (tb# 'bunker)
                        (if (>= minerals 250) 2 1)) ; physics: 2nd bunker surplus mineral floor
-                    (or (>= (unit-count-equivalent unit-counts 'marine) 1)
+                    (or (>= (u# 'marine) 1)
                         (>= minerals 150))) ; physics: Bunker(100M) + Marine(50M)
-               (cons (if (= (bldg-count-equivalent total-bldg-counts 'bunker) 0) 940.0 900.0)
-                     (or (= (bldg-count-equivalent total-bldg-counts 'bunker) 0)
-                         (>= (unit-count-equivalent unit-counts 'marine) 2)))]
+               (cons (if (= (tb# 'bunker) 0) 940.0 900.0)
+                     (or (= (tb# 'bunker) 0) (>= (u# 'marine) 2)))]
               [(and (eq? nsym 'barracks)
-                    (> (+ (bldg-count-equivalent ready-bldg-counts 'supply-depot)
-                          (bldg-count-equivalent ready-bldg-counts 'supply-depot-lowered)) 0)
-                    (or (and (= (bldg-count-equivalent total-bldg-counts 'barracks) 1)
+                    (> (+ (rb# 'supply-depot) (rb# 'supply-depot-lowered)) 0)
+                    (or (and (= (tb# 'barracks) 1)
                              (>= minerals 200)) ; physics: Barracks(150M) + Marine(50M)
-                        (and (= (bldg-count-equivalent total-bldg-counts 'barracks) 2)
+                        (and (= (tb# 'barracks) 2)
                              (>= minerals 350)))) ; physics: 3rd Barracks surplus bank
                (cons 925.0 #t)]
               [else #f])]
            [(Protoss)
             (cond
-              [(and (eq? nsym 'gateway)
-                    (= (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                          (bldg-count-equivalent total-bldg-counts 'warp-gate)) 0)
-                    (> (bldg-count-equivalent ready-bldg-counts 'pylon) 0))
+              [(and (eq? nsym 'gateway) (= (total-gw#) 0) (rb? 'pylon))
                (cons 980.0 #t)]
-              [(and (eq? nsym 'zealot)
-                    (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-                          (bldg-count-equivalent ready-bldg-counts 'warp-gate)) 0))
+              [(and (eq? nsym 'zealot) (> (ready-gw#) 0))
                (cons (if protoss-early-rush-zealot-first? 975.0 960.0) #t)]
-              [(and (eq? nsym 'adept)
-                    (not protoss-early-rush-zealot-first?)
-                    (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-                    (>= gas 25))
+              [(and (eq? nsym 'adept) (not protoss-early-rush-zealot-first?) (rb? 'cybernetics-core) (>= gas 25))
                (cons 955.0 #f)]
               [(and (eq? nsym 'gateway)
-                    (> (bldg-count-equivalent ready-bldg-counts 'pylon) 0)
+                    (rb? 'pylon)
                     (or (not protoss-early-rush-zealot-first?)
                         (>= minerals 250) ; physics: Gateway(150M) + Zealot(100M)
                         (and (>= enemy-zergling-cnt 6) (< frame (SC2-SECONDS->FRAMES 135.0)) (>= minerals 150) ; physics: Gateway 150M early 12-pool
@@ -5669,78 +5401,66 @@
                         (and (hash? open-facility-slots)
                              (<= (+ (hash-ref open-facility-slots 'gateway 0)
                                     (hash-ref open-facility-slots 'warp-gate 0)) 0)))
-                    (or (and (= (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                                   (bldg-count-equivalent total-bldg-counts 'warp-gate)) 1)
+                    (or (and (= (total-gw#) 1)
                              (or (>= minerals 250) ; physics: Gateway(150M) + Zealot(100M)
                                  (and (>= minerals 150) ; physics: Gateway 150M when GW slots busy
                                       (hash? open-facility-slots)
                                       (<= (+ (hash-ref open-facility-slots 'gateway 0)
                                              (hash-ref open-facility-slots 'warp-gate 0)) 0))))
                         (and (not protoss-12pool-2gate-cap-active?)
-                             (= (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                                   (bldg-count-equivalent total-bldg-counts 'warp-gate)) 2)
+                             (= (total-gw#) 2)
                              (>= minerals (if protoss-early-flood-idle-bank-break? 250 275))) ; physics: GW3(150M) + Zealot(100M)
                         (and protoss-early-flood-idle-bank-break?
-                             (= (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                                   (bldg-count-equivalent total-bldg-counts 'warp-gate)) 3)
+                             (= (total-gw#) 3)
                              (>= minerals 300)))) ; physics: GW4 idle-bank break
                (cons 925.0 #t)]
               [(and (eq? nsym 'cybernetics-core)
-                    (= (bldg-count-equivalent total-bldg-counts 'cybernetics-core) 0)
+                    (= (tb# 'cybernetics-core) 0)
                     (or eff-req-aa?
                         eff-req-det?
-                        (>= (unit-count-equivalent unit-counts 'zealot) 4)
+                        (>= (u# 'zealot) 4)
                         (and (hash? open-facility-slots)
                              (= (+ (hash-ref open-facility-slots 'gateway 0)
                                    (hash-ref open-facility-slots 'warp-gate 0)) 0)
                              (>= minerals 200)) ; physics: CyberCore(150M) only when GWs busy & >=200M
                         (>= minerals 300)) ; physics: CyberCore(150M) + Zealot reserve
-                    (or (and protoss-early-flood-idle-bank-break?
-                             (>= (unit-count-equivalent unit-counts 'zealot) 1)
-                             (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-                                   (bldg-count-equivalent ready-bldg-counts 'warp-gate)) 0)
-                             (> (bldg-count-equivalent ready-bldg-counts 'pylon) 0))
+                    (or (and protoss-early-flood-idle-bank-break? (>= (u# 'zealot) 1) (> (ready-gw#) 0) (rb? 'pylon))
                         (and (or protoss-12pool-2gate-cap-active?
                                  (and (eq? enemy-race 'Zerg)
                                       (< frame (SC2-SECONDS->FRAMES 150.0))
                                       (>= enemy-zergling-cnt 6)
-                                      (<= (unit-count-equivalent unit-counts 'zealot) 2)))
-                             (>= (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                                    (bldg-count-equivalent total-bldg-counts 'warp-gate)) 2)
-                             (>= (unit-count-equivalent unit-counts 'zealot) 1)
+                                      (<= (u# 'zealot) 2)))
+                             (>= (total-gw#) 2)
+                             (>= (u# 'zealot) 1)
                              (>= minerals 200) ; physics: CyberCore(150M) when 2 GWs busy
                              (hash? open-facility-slots)
                              (= (+ (hash-ref open-facility-slots 'gateway 0)
                                    (hash-ref open-facility-slots 'warp-gate 0)) 0))))
                (cons (if protoss-early-flood-idle-bank-break? 910.0 600.0) #t)]
               [(and (eq? nsym 'shield-battery)
-                    (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-                    (> (bldg-count-equivalent ready-bldg-counts 'pylon) 0)
-                    (< (bldg-count-equivalent total-bldg-counts 'shield-battery)
+                    (rb? 'cybernetics-core)
+                    (rb? 'pylon)
+                    (< (tb# 'shield-battery)
                        (if (or (and protoss-12pool-2gate-cap-active? (not protoss-early-flood-idle-bank-break?))
                                (< minerals 200))
                            1
                            2))
                     (or protoss-early-flood-idle-bank-break?
-                        (>= (unit-count-equivalent unit-counts 'zealot) 1)
+                        (>= (u# 'zealot) 1)
                         (>= minerals 100)))
                (cons (if protoss-early-flood-idle-bank-break? 930.0 915.0)
                      (or protoss-early-flood-idle-bank-break?
-                         (>= (unit-count-equivalent unit-counts 'zealot) 1)
+                         (>= (u# 'zealot) 1)
                          (>= minerals 100)))]
               [(and protoss-early-flood-idle-bank-break?
                     (eq? nsym 'pylon)
-                    (< (bldg-count-equivalent total-bldg-counts 'pylon) 4)
-                    (or (<= (bldg-count-equivalent ready-bldg-counts 'pylon) 1)
-                        (and (>= (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                                    (bldg-count-equivalent total-bldg-counts 'warp-gate)) 2)
+                    (< (tb# 'pylon) 4)
+                    (or (<= (rb# 'pylon) 1)
+                        (and (>= (total-gw#) 2)
                              (>= minerals 250))))
                (cons 905.0 #t)]
               [else #f])]
            [else #f])))
-  ;; W18-P0-3-belief (`#29 T v Creepy`): NEVER escrow or train Reaper past 2:30 (`frame >= 3360`)
-  ;; or whenever under attack / enemy threat > 0 / enemy combat units seen / >= 1 Reaper already trained!
-  ;; Loop 87C: Exempt Version C proxy-Reaper profiles (where `'reaper` is explicitly in `army-comp`).
   (define terran-suppress-reaper-now?
     (and (eq? race 'Terran)
          (not (and cheese-active?
@@ -5749,19 +5469,15 @@
              under-attack?
              (> enemy-threat-supply 0)
              early-enemy-combat-seen?
-             (>= (unit-count-equivalent unit-counts 'reaper) 1))))
+             (>= (u# 'reaper) 1))))
   (define pvz-first-zealot-wall-due?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Zerg)
          (<= active-bases 1)
-         (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-               (bldg-count-equivalent ready-bldg-counts 'warp-gate))
-            0)
+         (> (ready-gw#) 0)
          (< army-supply 2)
-         (= (unit-count-equivalent unit-counts 'zealot) 0)
+         (= (u# 'zealot) 0)
          (not pvt-fast-kiter-threat?)))
-  ;; W6-P0-4-belief (#36): In PvZ when early Pool / Ling flood is observed, pump continuous Zealots
-  ;; ahead of CyberCore / Assimilator / extra non-urgent Pylons until >= 4 Zealots.
   (define pvz-early-ling-flood-active?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Zerg)
@@ -5769,89 +5485,62 @@
          (< frame 4200)
          (not pvt-fast-kiter-threat?)
          (or (and (< frame 1904)
-                  (> (bldg-count-equivalent enemy-b-counts 'spawning-pool) 0))
+                  (eb? 'spawning-pool))
              (and (< frame 2688)
-                  (> (bldg-count-equivalent enemy-b-counts 'spawning-pool) 0)
+                  (eb? 'spawning-pool)
                   (> enemy-threat-supply 0))
-             (>= (unit-count-equivalent enemy-u-counts 'zergling) 6)
-             (and (>= (unit-count-equivalent enemy-u-counts 'zergling) 4)
+             (>= (eu# 'zergling) 6)
+             (and (>= (eu# 'zergling) 4)
                   (or (> enemy-threat-supply 0) (< frame 2688)))
              (and early-enemy-combat-arrived?
                   (< frame 3600)
                   (or under-attack? (>= enemy-threat-supply 2.0)))
              under-early-rush-crisis?)))
   (define pvz-early-ling-zealot-pump?
-    (and pvz-early-ling-flood-active?
-         (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-               (bldg-count-equivalent ready-bldg-counts 'warp-gate))
-            0)
-         (< (unit-count-equivalent unit-counts 'zealot) 4)))
-  ;; L40-P0-2c (`#72` 12PoolBot `EarlyRushIdleBank` 255..300M):
-  ;; On 1 base vs early Ling flood, unlock Gateway #2 (>=150M) and Gateway #3 (>=240M) whenever
-  ;; existing Gateways are busy (`open-gw-slots == 0`), even while Zealot #1 is training!
+    (and pvz-early-ling-flood-active? (> (ready-gw#) 0) (< (u# 'zealot) 4)))
   (define pvz-ling-extra-gate-due?
     (and pvz-early-ling-zealot-pump?
-         (let ([cur-gw (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                          (bldg-count-equivalent total-bldg-counts 'warp-gate))])
+         (let ([cur-gw (total-gw#)])
            (and (< cur-gw (if protoss-12pool-2gate-cap-active? 2 3))
                 (>= minerals (if (< cur-gw 2) 150 240))
                 (if (hash? open-facility-slots)
                     (= (+ (hash-ref open-facility-slots 'gateway 0)
                           (hash-ref open-facility-slots 'warp-gate 0))
                        0)
-                    (>= (unit-count-equivalent unit-counts 'zealot) 1))))))
+                    (>= (u# 'zealot) 1))))))
   (define pvz-ling-allow-cyber-now?
     (and pvz-early-ling-zealot-pump?
-         (= (bldg-count-equivalent total-bldg-counts 'cybernetics-core) 0)
-         (>= (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                (bldg-count-equivalent total-bldg-counts 'warp-gate))
-             2)
+         (= (tb# 'cybernetics-core) 0)
+         (>= (total-gw#) 2)
          (or (>= minerals 220)
-             (and (>= (unit-count-equivalent unit-counts 'zealot) 1)
+             (and (>= (u# 'zealot) 1)
                   (>= minerals 150)))
          (hash? open-facility-slots)
          (= (+ (hash-ref open-facility-slots 'gateway 0)
                (hash-ref open-facility-slots 'warp-gate 0))
             0)))
-  ;; L41-P0-2c (`#72` 12PoolBot `bank=130M/88G sched=(probe@2.2)`): Pause Probe drain below 150M
-  ;; once >= 16 Probes exist & Gateway is busy training Zealots (<4 Zealots) so 100M stays ready for next Zealot/Battery!
   (define protoss-12pool-pause-probe-for-zealot?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Zerg)
          (< frame 3360)
          (or early-ling-rush-defense-active? pvz-early-ling-zealot-pump?)
          (>= workers 16)
-         (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-               (bldg-count-equivalent ready-bldg-counts 'warp-gate)) 0)
-         (< (unit-count-equivalent unit-counts 'zealot) 4)
+         (> (ready-gw#) 0)
+         (< (u# 'zealot) 4)
          (< minerals 150)))
   (define pvz-suppress-nonurgent-pylon?
     (and pvz-early-ling-zealot-pump?
          (or (>= supply-left 4)
              (> pending-supply 0))))
   (define zvz-suppress-nonurgent-overlord?
-    (and zvz-early-ling-defense-due?
-         (>= supply-left 2)
-         (< (unit-count-equivalent unit-counts 'zergling) 8)))
-  ;; W7-P0-3-belief (#12/#33) + L21-P0-2 (#19 ZvP): Hoisted enemy-air-combat-cnt so mass-air AA
-  ;; & Overlord escrow suppression can reference it cleanly before supply-preempt-now? / supply-crisis?!
+    (and zvz-early-ling-defense-due? (>= supply-left 2) (< (u# 'zergling) 8)))
   (define enemy-air-combat-cnt
     (for/sum ([u (in-list '(mutalisk corruptor brood-lord viper phoenix oracle void-ray
                             carrier tempest mothership banshee liberator
                             viking-fighter battlecruiser))])
-      (unit-count-equivalent enemy-u-counts u)))
-  ;; L21-P0-2 + L30-P0-2 (`#19 ZvP` AirAAStarve: 29 Phoenixes vs 0 Hydras post-Lair):
-  ;; When >= 4 Stargate air units (air-relevant vs ground, or >= 6 Stargate air, or Stargate + >= 2 Stargate air)
-  ;; are active and Zerg has ready Lair, force HydraliskDen (`1400, blk=#t`) & >= 12-16 Hydralisks (`1100, blk=#t`)
-  ;; — and NEVER let Roach bypass HydraliskDen/Hydralisk gas escrow!
+      (eu# u)))
   (define enemy-stargate-air-cnt
-    (+ (unit-count-equivalent enemy-u-counts 'phoenix)
-       (unit-count-equivalent enemy-u-counts 'oracle)
-       (unit-count-equivalent enemy-u-counts 'void-ray)
-       (unit-count-equivalent enemy-u-counts 'voidray)
-       (unit-count-equivalent enemy-u-counts 'carrier)
-       (unit-count-equivalent enemy-u-counts 'tempest)
-       (unit-count-equivalent enemy-u-counts 'mothership)))
+    (eu#sum 'phoenix 'oracle 'void-ray 'voidray 'carrier 'tempest 'mothership))
   (define zerg-stargate-mass-air-active?
     (and (eq? race 'Zerg)
          (or (>= enemy-stargate-air-cnt 6)
@@ -5859,16 +5548,9 @@
                   (> (* 2 enemy-stargate-air-cnt)
                      (for/sum ([u (in-list '(zealot stalker adept sentry immortal colossus archon
                                              high-templar dark-templar disruptor))])
-                       (unit-count-equivalent enemy-u-counts u))))
-             (and (> (bldg-count-equivalent enemy-b-counts 'stargate) 0)
-                  (>= enemy-stargate-air-cnt 2)))))
-  ;; L59-P2 (`#5143226 VoidCrushAgain` 17 Void Rays vs 0 Hydras/0 Corruptors/25 Overlords):
-  ;; Under heavy enemy air (`>= 3` Void Rays, `zerg-stargate-mass-air-active?`, or `enemy-cap-air?` /
-  ;; `enemy-air-dominant?` w/ >=4 combat air), freeze non-AA ground upgrades & structures, cap
-  ;; concurrent Overlord queue at <= 2 in flight, and force nonstop 8-10 Queens + Hydra/Corruptor + Spore!
-  (define enemy-void-ray-cnt
-    (+ (unit-count-equivalent enemy-u-counts 'void-ray)
-       (unit-count-equivalent enemy-u-counts 'voidray)))
+                       (eu# u))))
+             (and (eb? 'stargate) (>= enemy-stargate-air-cnt 2)))))
+  (define enemy-void-ray-cnt (+ (eu# 'void-ray) (eu# 'voidray)))
   (define zerg-heavy-air-aa-freeze?
     (and (eq? race 'Zerg)
          (or (>= enemy-void-ray-cnt 3)
@@ -5880,55 +5562,42 @@
          (>= pending-supply 2)))
   (define (zerg-heavy-air-frozen-sym? nsym)
     (and zerg-heavy-air-aa-freeze?
-         (< (+ (unit-count-equivalent unit-counts 'hydralisk)
-               (unit-count-equivalent unit-counts 'corruptor))
-            10)
+         (< (+ (u# 'hydralisk) (u# 'corruptor)) 10)
          (or (memq nsym '(zerg-ground-armor-1 zerg-ground-armor-2 zerg-ground-armor-3
                           zerg-melee-weapons-1 zerg-melee-weapons-2 zerg-melee-weapons-3
                           burrow baneling-nest roach-warren lurker-den ultralisk-cavern
                           centrifical-hooks glial-reconstitution tunneling-claws
                           adaptive-talons seismic-spines chitinous-plating anabolic-synthesis))
-             (and (eq? nsym 'evolution-chamber)
-                  (or (>= (bldg-count-equivalent total-bldg-counts 'evolution-chamber) 1)
-                      (= (unit-count-equivalent unit-counts 'hydralisk) 0)))
+             (and (eq? nsym 'evolution-chamber) (or (>= (tb# 'evolution-chamber) 1) (= (u# 'hydralisk) 0)))
              (and (eq? nsym 'hatchery)
                   (>= active-bases 3)))))
   (define zerg-heavy-air-queen-due?
     (and zerg-heavy-air-aa-freeze?
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-         (< (unit-count-equivalent unit-counts 'queen) (min 10 (max 8 (+ active-bases 5))))
+         (rb? 'spawning-pool)
+         (< (u# 'queen) (min 10 (max 8 (+ active-bases 5))))
          (not supply-lockout-active?)
          (not zero-townhall-rebuild-due?)))
   (define zerg-heavy-air-spore-due?
     (and zerg-heavy-air-aa-freeze?
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-         (< (bldg-count-equivalent total-bldg-counts 'spore-crawler) (min 4 (max 2 active-bases)))
+         (rb? 'spawning-pool)
+         (< (tb# 'spore-crawler) (min 4 (max 2 active-bases)))
          (not zero-townhall-rebuild-due?)))
   (define zerg-mass-air-aa-tech-due?
     (and zerg-stargate-mass-air-active?
          has-lair-or-hive-ready?
-         (= (bldg-count-equivalent total-bldg-counts 'hydralisk-den) 0)
-         (or (not enemy-cap-air?)
-             (and (= (bldg-count-equivalent total-bldg-counts 'spire) 0)
-                  (= (bldg-count-equivalent total-bldg-counts 'greater-spire) 0)))
-         (not (and (or enemy-cap-air? opp-cap-air-override?
-                       (> (unit-count-equivalent enemy-u-counts 'battlecruiser) 0)
-                       (> (bldg-count-equivalent enemy-b-counts 'fusion-core) 0))
+         (= (tb# 'hydralisk-den) 0)
+         (or (not enemy-cap-air?) (and (= (tb# 'spire) 0) (= (tb# 'greater-spire) 0)))
+         (not (and (or enemy-cap-air? opp-cap-air-override? (eu? 'battlecruiser) (eb? 'fusion-core))
                    (>= minerals 180)
                    (>= gas 180)))))
-  ;; L31-P0-2 (`#19` 7 Hydras vs 34 Phoenixes): Scale Hydralisk target proportionally to enemy Stargate air!
   (define zerg-mass-air-hydra-target
     (if (>= enemy-stargate-air-cnt 6)
         (max 12 (min 28 enemy-stargate-air-cnt))
         16))
   (define zerg-mass-air-hydra-due?
     (and zerg-stargate-mass-air-active?
-         (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0)
-         (< (unit-count-equivalent unit-counts 'hydralisk) zerg-mass-air-hydra-target)))
-  ;; L31-P0-2 (`SupBlk 5.9% -> <=4.0%`, `#14/#18/#19/H2H#02`) + L59-P2 (`#5143226` Overlord-snipe cap):
-  ;; Signed deficit-aware emergency supply replacement whenever supply-used >= supply-cap AND
-  ;; (+ (- supply-cap supply-used) (* 8 pending-supply)) <= 2 — capped at <= 2 concurrent Overlords
-  ;; under heavy enemy air (`zerg-heavy-air-aa-freeze?`) to break 25-Overlord death spirals!
+         (rb? 'hydralisk-den)
+         (< (u# 'hydralisk) zerg-mass-air-hydra-target)))
   (define raw-supply-left (- supply-cap supply-used))
   (define supply-deficit (max 0 (- supply-used supply-cap)))
   (define zerg-midgame-supply-wave-due?
@@ -5967,13 +5636,7 @@
          (not emergency-supply-deficit-active?)
          (>= supply-left 2)
          (or zerg-mass-air-aa-tech-due?
-             (and zerg-mass-air-hydra-due?
-                  (< (+ (unit-count-equivalent unit-counts 'hydralisk)
-                        (unit-count-equivalent unit-counts 'corruptor))
-                     8)
-                  (>= supply-left 4)))))
-  ;; L20-P0-2 (3D Visual-QA `#25 ZvP`): Never over-schedule Overlords when headroom >= 14 OR
-  ;; at >= 4:00 (`5376f`) with 0 active combat units (`army-supply <= 0`) and >= 6 supply headroom!
+             (and zerg-mass-air-hydra-due? (< (+ (u# 'hydralisk) (u# 'corruptor)) 8) (>= supply-left 4)))))
   (define zerg-overlord-overbuilt-suppress?
     (and (eq? race 'Zerg)
          (not supply-lockout-active?)
@@ -5988,13 +5651,10 @@
              (and (>= frame (SC2-SECONDS->FRAMES 240.0))
                   (<= army-supply 0)
                   (>= (+ raw-supply-left (* 8 pending-supply)) 6)
-                  (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)))))
-  ;; Loop 85 (Protoss Midgame Pylon Bloat Guard): Never over-schedule Pylons (9-11 by 7:00)
-  ;; when effective headroom including in-flight Pylons is already comfortable (>= 12 on 1-2b,
-  ;; >= 16 on 3b, >= 20 on 4+b), while preserving Pylon #1/#2 openings and all deficit recovery!
+                  (rb? 'spawning-pool)))))
   (define protoss-pylon-overbuilt-suppress?
     (and (eq? race 'Protoss)
-         (>= (bldg-count-equivalent total-bldg-counts 'pylon) 2)
+         (>= (tb# 'pylon) 2)
          (not supply-lockout-active?)
          (not emergency-supply-deficit-active?)
          (> raw-supply-left 6)
@@ -6004,34 +5664,29 @@
                [(>= active-bases 4) 20]
                [(>= active-bases 3) 16]
                [else 12]))))
-  ;; L20-P0-2 + L21-P0-2 (3D Visual-QA `#36 P v 12PoolBot`): Active base breach / early Ling rush
-  ;; with < 4 Protoss combat units -> suppress non-defense tech REGARDLESS of Gateway count, and
-  ;; prioritize `zealot` (`u >= 940`, `blk = #t`) whenever >= 1 Gateway is ready!
   (define protoss-early-breach-combat-cnt
     (if (eq? race 'Protoss)
         (for/sum ([u (in-list '(zealot stalker adept sentry immortal colossus disruptor
                                 high-templar dark-templar archon phoenix void-ray oracle
                                 tempest carrier mothership))])
-          (unit-count-equivalent unit-counts u))
+          (u# u))
         0))
-  ;; L45-P0-2a (`H2H #03 PvP` nat_sec=260.8s): A single non-attacking PvP opening scout
-  ;; (not under-attack?, 0 enemy Forge/Cannon/Zealot, army >= threat <= max(2, army)) is NOT a base breach!
   (define pvp-benign-opening-scout?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Protoss)
          (not under-attack?)
          (not under-early-rush-crisis?)
-         (= (bldg-count-equivalent enemy-b-counts 'forge) 0)
-         (= (bldg-count-equivalent enemy-b-counts 'photon-cannon) 0)
-         (= (unit-count-equivalent enemy-u-counts 'zealot) 0)
+         (= (eb# 'forge) 0)
+         (= (eb# 'photon-cannon) 0)
+         (= (eu# 'zealot) 0)
          (<= enemy-threat-supply (max 2.0 army-supply))
          (>= army-supply enemy-threat-supply)))
   (define l85-protoss-proxy-ready-for-robo?
     (and l85-protoss-proxy-def-active?
          (not early-worker-rush-active?)
-         (= (unit-count-equivalent enemy-u-counts 'zergling) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-         (>= (bldg-count-equivalent total-bldg-counts 'shield-battery) 1)
+         (= (eu# 'zergling) 0)
+         (rb? 'cybernetics-core)
+         (>= (tb# 'shield-battery) 1)
          (>= protoss-early-breach-combat-cnt 2)
          (>= gas 50)))
   (define protoss-early-breach-zealot-due?
@@ -6040,29 +5695,25 @@
          (not pvp-benign-opening-scout?)
          (not l85-protoss-proxy-ready-for-robo?)
          (or early-worker-rush-active? under-attack? (>= enemy-threat-supply 2.0))
-         (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-               (bldg-count-equivalent ready-bldg-counts 'warp-gate))
-            0)
+         (> (ready-gw#) 0)
          (< protoss-early-breach-combat-cnt 4)
          (< frame 6720)
          (not early-proxy-marauder-rush-active?)
          (not eff-req-aa?)
          (not eff-req-det?)
          ;; Do not force Zealot@940 ahead of Stalker when CyberCore + >=50G are ready against ranged/air threats!
-         (not (and (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
+         (not (and (rb? 'cybernetics-core)
                    (>= gas 50)
-                   (or (>= (unit-count-equivalent enemy-u-counts 'reaper) 2)
+                   (or (>= (eu# 'reaper) 2)
                        (>= enemy-roach-ravager-cnt 3)
-                       (and (>= enemy-roach-ravager-cnt 1)
-                            (>= (unit-count-equivalent unit-counts 'zealot) 2)))))))
+                       (and (>= enemy-roach-ravager-cnt 1) (>= (u# 'zealot) 2)))))))
   (define protoss-early-breach-no-tech?
     (and (eq? race 'Protoss)
          (not protoss-post-worker-rush-release-cyber?)
          (not pvp-benign-opening-scout?)
          (< protoss-early-breach-combat-cnt 4)
          (not early-proxy-marauder-rush-active?)
-         (or (and early-worker-rush-active?
-                  (< (unit-count-equivalent unit-counts 'zealot) 2))
+         (or (and early-worker-rush-active? (< (u# 'zealot) 2))
              early-ling-rush-defense-active?
              (and (< frame 5376)
                   (or under-attack? (>= enemy-threat-supply 2.0))
@@ -6072,41 +5723,25 @@
     (and (or protoss-early-breach-zealot-due? protoss-early-breach-no-tech?)
          (not (and (eq? nsym 'robotics-facility) l85-protoss-proxy-ready-for-robo?))
          (not (and (eq? nsym 'cybernetics-core)
-                   (or pvz-ling-allow-cyber-now?
-                       (and protoss-early-flood-idle-bank-break?
-                            (>= (unit-count-equivalent unit-counts 'zealot) 1)))))
+                   (or pvz-ling-allow-cyber-now? (and protoss-early-flood-idle-bank-break? (>= (u# 'zealot) 1)))))
          (or (eq? nsym 'nexus)
              (memq nsym '(cybernetics-core stargate twilight-council robotics-facility
                           robotics-bay forge templar-archive dark-shrine fleet-beacon
                           assimilator warp-gate-research))
-             (and (eq? nsym 'immortal)
-                  (= (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)))))
-  ;; W4-P0-1b + W6-P0-4-belief + W7-P0-4-belief + L36-P0-2 (`#5138232`): Unconditional Protoss
-  ;; root-tech CyberneticsCore priority once Gateway #1 is ready; strictly hard-capped at == 1
-  ;; across BOTH `total-bldg-counts` and `ready-bldg-counts` so a duplicate CyberCore is NEVER built!
-  (define protoss-cyber-core-exists?
-    (> (max (bldg-count-equivalent total-bldg-counts 'cybernetics-core)
-            (bldg-count-equivalent ready-bldg-counts 'cybernetics-core))
-       0))
+             (and (eq? nsym 'immortal) (= (rb# 'robotics-facility) 0)))))
+  (define protoss-cyber-core-exists? (> (max (tb# 'cybernetics-core) (rb# 'cybernetics-core)) 0))
   (define protoss-root-cyber-due?
     (and (eq? race 'Protoss)
-         (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-               (bldg-count-equivalent ready-bldg-counts 'warp-gate))
-            0)
-         (> (bldg-count-equivalent ready-bldg-counts 'pylon) 0)
+         (> (ready-gw#) 0)
+         (rb? 'pylon)
          (not protoss-cyber-core-exists?)
          (or (not pvz-early-ling-zealot-pump?)
              pvz-ling-allow-cyber-now?)
          (or pvz-ling-allow-cyber-now?
              (and (not protoss-early-breach-zealot-due?)
                   (not protoss-early-breach-no-tech?)))
-         (not (and early-worker-rush-active?
-                   (< (unit-count-equivalent unit-counts 'zealot) 2)))
-         (or protoss-post-worker-rush-release-cyber?
-             (not (and under-early-rush-crisis?
-                       (< (unit-count-equivalent unit-counts 'zealot) 1))))))
-  ;; Loop 85C: In peaceful PvT before CyberneticsCore #1 starts, never let a 100M Zealot
-  ;; drain minerals ahead of CyberneticsCore #1 (150M) unless defending threat or floating >= 275M.
+         (not (and early-worker-rush-active? (< (u# 'zealot) 2)))
+         (or protoss-post-worker-rush-release-cyber? (not (and under-early-rush-crisis? (< (u# 'zealot) 1))))))
   (define protoss-pvt-peaceful-no-pre-cyber-zealot?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Terran)
@@ -6117,11 +5752,9 @@
          (not early-rush-override-active?)
          (<= enemy-threat-supply 0)
          (< minerals 275)))
-  ;; Loop 73 A2: Allow CyberCore before Pylon #2 at >= 4 supply-left (19/23), but at 20/23 (supply-left=3)
-  ;; Pylon #2 takes priority so CyberCore never induces a 23/23 supply block!
   (define protoss-cyber-before-pylon2?
     (and protoss-root-cyber-due?
-         (= (bldg-count-equivalent total-bldg-counts 'pylon) 1)
+         (= (tb# 'pylon) 1)
          (>= supply-left 4)
          (not supply-lockout-active?)
          (>= minerals 100)))
@@ -6132,16 +5765,13 @@
       [(< raw-supply-left 0) 3]
       [(and (hash? open-facility-slots) (or (>= supply-cap 66) (>= prod-fac-count 5))) 3]
       [else 2]))
-  (define supply-margin (compute-supply-preemption-margin supply-cap))
-  ;; L49-W1/W1B Law 3a + L51-1B (`H2H #05 PvZ` 19/23 Pylon #2 when Gateway ready):
   (define wd-supply-urgent?
     (wd-preemptive-supply-urgent?
      supply-used supply-cap pending-supply
      (cond
        [(eq? race 'Zerg) active-bases]
        [(and (eq? race 'Protoss) (= supply-cap 23))
-        (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-           (bldg-count-equivalent ready-bldg-counts 'warp-gate))]
+        (ready-gw#)]
        [else prod-fac-count])
      race))
   (define supply-preempt-now?
@@ -6149,9 +5779,6 @@
          (or ;; L31-P0-2 (`#14/#18/#19/H2H#02`): Deficit-aware emergency supply replacement whenever
              ;; supply-used >= supply-cap AND (+ (- supply-cap supply-used) (* 8 pending-supply)) <= 2!
              emergency-supply-deficit-active?
-             ;; L24/L26-P0-2 (`#14` `SB=27.3%/25.6%`): Immediately replace lost/sniped supply whenever
-             ;; over cap (`raw-supply-left < 0`, up to `pending-supply < 3`!) OR at/over cap past the 14/15
-             ;; opener (`raw-supply-left <= 0`, `supply-cap >= 20`, `pending-supply < 2`)!
              (and (< supply-cap 200)
                   (or (and (< raw-supply-left 0) (< pending-supply 3))
                       (and (<= raw-supply-left 0) (>= supply-cap 20) (< pending-supply 2))))
@@ -6208,8 +5835,6 @@
 
   (define race-expand-sym
     (case race [(Zerg) 'hatchery] [(Terran) 'command-center] [else 'nexus]))
-  ;; W15-P0-1: Tier-A 1-base T3 rush holds Natural #2 until the T3 structure starts,
-  ;; then `step-post-t3-tech-expand-due?` immediately prioritizes expanding behind the tech!
   (define active-1base-t3-rush-pending?
     (and (= active-bases 1)
          (<= total-townhalls-incl-pending 1)
@@ -6249,15 +5874,15 @@
          (eq? enemy-race 'Protoss)
          (= active-bases 1)
          (<= total-townhalls-incl-pending 1)
-         (>= (bldg-count-equivalent total-bldg-counts 'pylon) 1)
-         (>= (bldg-count-equivalent total-bldg-counts 'gateway) 1)
-         (>= (bldg-count-equivalent total-bldg-counts 'cybernetics-core) 1)
+         (>= (tb# 'pylon) 1)
+         (>= (tb# 'gateway) 1)
+         (>= (tb# 'cybernetics-core) 1)
          (>= minerals 150) ; physics: >=37.5% of 400M Nexus committed to escrow
          (eq? prev-escrow-active-id 'nexus)
          (not pvp-forward-proxy-detected?)
          (or (>= frame (SC2-SECONDS->FRAMES 135.0)) ; pro-data: 2:15 early Stargate proxy guard
-             (= (bldg-count-equivalent enemy-b-counts 'stargate) 0))
-         (= (bldg-count-equivalent enemy-b-counts 'dark-shrine) 0)
+             (= (eb# 'stargate) 0))
+         (= (eb# 'dark-shrine) 0)
          (= enemy-air-combat-cnt 0)
          (not early-worker-rush-active?)
          (not early-ling-rush-defense-active?)
@@ -6278,20 +5903,19 @@
              (<= total-townhalls-incl-pending 1)
              (or (>= frame (SC2-SECONDS->FRAMES 95.0))
                  (and (>= frame (SC2-SECONDS->FRAMES 85.0)) (>= workers 19))) ; pro-data: 19-probe PvP natural window
-             (>= (bldg-count-equivalent total-bldg-counts 'pylon) 1)
-             (>= (bldg-count-equivalent total-bldg-counts 'gateway) 1)
-             (>= (bldg-count-equivalent total-bldg-counts 'cybernetics-core) 1)
-             (>= (bldg-count-equivalent total-bldg-counts 'assimilator) 1)
+             (>= (tb# 'pylon) 1)
+             (>= (tb# 'gateway) 1)
+             (>= (tb# 'cybernetics-core) 1)
+             (>= (tb# 'assimilator) 1)
              (or (>= workers 18) (>= frame (SC2-SECONDS->FRAMES 120.0))) ; pro-data: 18-probe PvP natural floor
              (not under-attack?)
              (not under-early-rush-crisis?)
              (or (not early-enemy-combat-arrived?)
                  (and (not under-attack?)
-                      (or (and (<= enemy-threat-supply 0)
-                               (<= (unit-count-equivalent enemy-u-counts 'zealot) 1))
-                          (and (= (bldg-count-equivalent enemy-b-counts 'photon-cannon) 0)
-                               (= (bldg-count-equivalent enemy-b-counts 'forge) 0)
-                               (<= (unit-count-equivalent enemy-u-counts 'zealot) 0)
+                      (or (and (<= enemy-threat-supply 0) (<= (eu# 'zealot) 1))
+                          (and (= (eb# 'photon-cannon) 0)
+                               (= (eb# 'forge) 0)
+                               (<= (eu# 'zealot) 0)
                                (<= enemy-threat-supply (max 2.0 army-supply))
                                (>= army-supply enemy-threat-supply)))))
              (or (not eff-req-aa?)
@@ -6302,12 +5926,11 @@
              ;; Passive home Stargate/Forge/Cannons with 0 threat & 0 enemy air combat never block
              ;; Natural Nexus past 2:15; an ultra-early (< 2:15) enemy Stargate still pauses greedy Nat!
              (or (>= frame (SC2-SECONDS->FRAMES 135.0)) ; pro-data: 2:15 early Stargate proxy window
-                 (= (bldg-count-equivalent enemy-b-counts 'stargate) 0))
-             (= (bldg-count-equivalent enemy-b-counts 'dark-shrine) 0)
+                 (= (eb# 'stargate) 0))
+             (= (eb# 'dark-shrine) 0)
              (= enemy-air-combat-cnt 0)
              (<= enemy-threat-supply
-                 (if (or (= (bldg-count-equivalent enemy-b-counts 'forge) 0)
-                         (>= frame (SC2-SECONDS->FRAMES 135.0)))
+                 (if (or (= (eb# 'forge) 0) (>= frame (SC2-SECONDS->FRAMES 135.0)))
                      (max 2.0 army-supply)
                      0)))))
   ;; While still on 1 base in unpressured PvP (1904f..6720f), defer Gateway #3+, PhotonCannon #2+,
@@ -6319,43 +5942,35 @@
          (<= total-townhalls-incl-pending 1)
          (>= frame 1904)
          (< frame 6720)
-         (>= (bldg-count-equivalent total-bldg-counts 'cybernetics-core) 1)
+         (>= (tb# 'cybernetics-core) 1)
          (not under-attack?)
          (not pvp-forward-proxy-detected?)
          (not under-early-rush-crisis?)
-         (or (= (bldg-count-equivalent enemy-b-counts 'photon-cannon) 0)
-             (<= enemy-threat-supply 0))
-         (= (unit-count-equivalent enemy-u-counts 'dark-templar) 0)
+         (or (= (eb# 'photon-cannon) 0) (<= enemy-threat-supply 0))
+         (= (eu# 'dark-templar) 0)
          (<= enemy-threat-supply
-             (if (or (= (bldg-count-equivalent enemy-b-counts 'forge) 0)
+             (if (or (= (eb# 'forge) 0)
                      (>= frame 3024))
                  (max 2.0 army-supply)
                  0))))
-  ;; L47/L48-P0-2b (`#53 zig-reapers`): Defer `orbital-command` and `command-center #2` against:
-  ;; (a) >= 2 pre-5:00 Reapers until >= 6 Marines OR >= 1 Bunker/Hellion exist;
-  ;; (b) >= 1 threatening pre-4:00 (`< 5376f`) TvT Reaper until >= 4 Marines OR >= 1 Bunker/Hellion exist!
   (define terran-early-reaper2-defer-oc-cc?
     (and (eq? race 'Terran)
          (< frame 6720)
-         (= (bldg-count-equivalent total-bldg-counts 'bunker) 0)
-         (= (unit-count-equivalent unit-counts 'hellion) 0)
-         (or (and (>= (unit-count-equivalent enemy-u-counts 'reaper) 2)
-                  (< (unit-count-equivalent unit-counts 'marine) 6))
+         (= (tb# 'bunker) 0)
+         (= (u# 'hellion) 0)
+         (or (and (>= (eu# 'reaper) 2) (< (u# 'marine) 6))
              (and (eq? enemy-race 'Terran)
                   (< frame 5376)
-                  (>= (unit-count-equivalent enemy-u-counts 'reaper) 1)
+                  (>= (eu# 'reaper) 1)
                   (or under-attack?
                       (> enemy-threat-supply 0)
                       early-enemy-combat-arrived?)
-                  (< (unit-count-equivalent unit-counts 'marine) 4)))))
+                  (< (u# 'marine) 4)))))
   (define (terran-early-reaper2-deferred-sym? nsym)
     (and terran-early-reaper2-defer-oc-cc?
          (or (eq? nsym 'orbital-command)
              (and (eq? nsym 'command-center)
                   (>= total-townhalls-incl-pending 1)))))
-  ;; L48-P0-2b (`H2H #01 ZvZ` `SB 5.6%`, `escrow=7:hatchery` blocking Hydralisk/Roach/Ling/Overlord):
-  ;; In ZvZ (>= 1 Hatchery exists), NEVER hold blocking `hatchery` escrow when `supply-left <= 2`
-  ;; OR when actively threatened and outnumbered (`enemy-threat-supply > 0 && army-supply < enemy-threat-supply + 4`)!
   (define zvz-hatchery-nonblocking-now?
     (and (eq? race 'Zerg)
          (eq? enemy-race 'Zerg)
@@ -6392,16 +6007,11 @@
                                  (eq? enemy-race 'Protoss)
                                  (not under-attack?)
                                  (<= enemy-threat-supply 0)
-                                 (<= (unit-count-equivalent enemy-u-counts 'zealot) 1)
-                                 (= (bldg-count-equivalent enemy-b-counts 'photon-cannon) 0))))
+                                 (<= (eu# 'zealot) 1)
+                                 (= (eb# 'photon-cannon) 0))))
                   (and (> enemy-threat-supply 0)
                        (< army-supply (+ enemy-threat-supply 2))))
               #:enemy-race enemy-race))))
-  ;; W4-P0-1c + W5-P0-2-belief + L44-P0-2a + L62 (`#1660` `#63 SmoothBrain`) + L62B (`#1680` Fix 5):
-  ;; 620.0 hard opening escrow (< 5400f & < 36 supply, or < 46 supply for Protoss 1-base
-  ;; natural windows once >= 250M is banked so 0..249M early banks never stall Probe/Robo/Stalker
-  ;; production while >= 250M keeps Nexus above Immortal@562 at 36..45 supply!);
-  ;; keep 1-base natural expansion at 560.0 up to 7200f (5:20) when not under-attack so PvP never stalls on 1 base.
   (define early-nat-exp-window?
     (and natural-exp-window?
          (< frame (SC2-SECONDS->FRAMES 241.07))
@@ -6412,26 +6022,16 @@
     (and natural-exp-window?
          (< frame (SC2-SECONDS->FRAMES 321.43))
          (or (not under-attack?) pvp-nat-escrow-committed?)))
-  ;; L22-P0-2 (`#32 TvT`): Never let midgame 1-base Natural (`command-center@910`) outrank/block
-  ;; `factory-techlab` or core `siege-tank` (<2 Tanks in TvT) when a ready Factory needs them!
   (define terran-tvt-1base-tank-core-due?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Terran)
-         (> (bldg-count-equivalent ready-bldg-counts 'factory) 0)
-         (or (and (= (bldg-count-equivalent total-bldg-counts 'factory-techlab) 0)
+         (rb? 'factory)
+         (or (and (= (tb# 'factory-techlab) 0)
                   (not (facility-addon-slot-occupied? 'factory-techlab ready-bldg-counts total-bldg-counts #:min-ready-floor 1)))
-             (and (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0)
-                  (< (unit-count-equivalent unit-counts 'siege-tank) 2)
-                  (or (not (hash? open-facility-slots))
-                      (> (hash-ref open-facility-slots 'factory 0) 0))
+             (and (rb? 'factory-techlab)
+                  (< (u# 'siege-tank) 2)
+                  (slot-open? 'factory)
                   (>= gas 100)))))
-  ;; L21/L22-P0-2 (`#30 PvP 2.07x B=1/10`, `#27`, `#32`): Unblock midgame 1-base Natural expansion
-  ;; past 3:20 (`4480f`) with >= 10 army supply, >= 175M banked (so it never stalls SCVs/Tanks at 85-145M!),
-  ;; no active base attack/rush, and not blocking urgent TvT FactoryTechLab / first 2 Siege Tanks:
-  ;; boost Nexus/CC to `u = 910.0` (strictly above TwilightCouncil@892, Stargate@880, PhotonCannon@870)!
-  ;; L31-P0-2 (`#08` nat=430s, `#26`): On 1 base past 3:15 (`frame >= 4368`, `workers >= 20`, no early rush),
-  ;; raise Natural `command-center` (`u = 835.0 >= 830.0`, `blk = #t`) strictly above `starport@810` regardless
-  ;; of transient `< 150M` bank so Starport never steals `saving_for`!
   (define terran-1base-past-315-nat-cc-due?
     (and (eq? race 'Terran)
          (= active-bases 1)
@@ -6449,10 +6049,6 @@
          (not terran-early-rush-hold?)
          (not active-1base-t3-rush-pending?)
          (<= enemy-threat-supply (if (< army-supply 8) 2.0 (* 1.15 army-supply)))))
-  ;; L42-P0-2c (`1BaseLock 4 -> 0`, `#51 PvP`, `#59 TvP`, `#68 TvP`):
-  ;; Past 4:30 (`frame >= 6048`), if STILL on 1 base (`active-bases == 1 && total-townhalls-incl-pending <= 1`)
-  ;; with >= 16 workers and not under active main-base invasion, force natural expansion commit (`u >= 910, blk = #t`,
-  ;; NO 175M cliff!) strictly ahead of extra Gateways/Barracks/Factories/Bunkers/Robo/Upgrades!
   (define late-1base-commit-expand-due?
     (and (= active-bases 1)
          (<= total-townhalls-incl-pending 1)
@@ -6473,10 +6069,6 @@
          (not active-1base-t3-rush-pending?)
          (not supply-preempt-now?)
          (<= enemy-threat-supply (max 2.0 army-supply))))
-  ;; L45-P0-2a (`1BaseLock 4 -> 0`, `#38/#59/#62/#68`):
-  ;; Once past 4:30 (`late-1base-commit-expand-due?`) with >= 20 workers & >= 16 standing army
-  ;; and < 400M banked, pause non-urgent marine/scv/zealot/stalker/probe training so 50M drips
-  ;; NEVER trap 1-base Terran/Protoss at 7M-41M while command-center/nexus(u=910) waits!
   (define late-1base-commit-pause-units?
     (and late-1base-commit-expand-due?
          (>= workers 20)
@@ -6514,49 +6106,33 @@
              (not terran-early-rush-hold?)
              (not active-1base-t3-rush-pending?)
              (<= enemy-threat-supply (* 1.25 (max 10 army-supply))))))
-  (define has-protoss-mid-tech?
-    (or (> (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0)
-        (> (bldg-count-equivalent total-bldg-counts 'twilight-council) 0)
-        (> (bldg-count-equivalent total-bldg-counts 'stargate) 0)))
+  (define has-protoss-mid-tech? (or (tb? 'robotics-facility) (tb? 'twilight-council) (tb? 'stargate)))
   (define enemy-armored-air-cnt
     (for/sum ([u (in-list '(void-ray voidray carrier tempest battlecruiser corruptor brood-lord mothership))])
-      (unit-count-equivalent enemy-u-counts u)))
-  ;; L19-P0-2: Scale Protoss Gateway hard cap (5 -> 8 -> 11 -> 12) to close midgame Prod8 (-5 vs Pro) deficit!
+      (eu# u)))
   (define protoss-gateway-hard-cap (min 12 (+ (* 3 (max 1 active-bases)) 2)))
   (define enemy-ground-combat-cnt
     (for/sum ([u (in-list '(zealot stalker adept immortal colossus archon high-templar dark-templar sentry
                             marine marauder siege-tank siege-tank-sieged hellion hellbat cyclone thor ghost
                             zergling baneling roach ravager hydralisk lurker lurker-burrowed ultralisk))])
-      (unit-count-equivalent enemy-u-counts u)))
-  (define enemy-reaper-cnt (unit-count-equivalent enemy-u-counts 'reaper))
-  ;; L48-W2 (`H2H #02 TvT`): Exclude air-to-air mirror `viking-fighter` from TvT ground-threatening air!
-  (define enemy-tvt-ground-attack-air-cnt
-    (+ (unit-count-equivalent enemy-u-counts 'banshee)
-       (unit-count-equivalent enemy-u-counts 'liberator)
-       (unit-count-equivalent enemy-u-counts 'liberator-ag)
-       (unit-count-equivalent enemy-u-counts 'battlecruiser)))
+      (eu# u)))
+  (define enemy-reaper-cnt (eu# 'reaper))
+  (define enemy-tvt-ground-attack-air-cnt (eu#sum 'banshee 'liberator 'liberator-ag 'battlecruiser))
   (define enemy-air-dominant?
     (or enemy-cap-air?
         (and (>= enemy-air-combat-cnt 4)
              (>= (* 2 enemy-air-combat-cnt) enemy-ground-combat-cnt))))
-  ;; W16-P1-1a + L19-P0-2 (`#5136362`, `#5136357`, `#43 ZvP`): Latched heavy capital-air & Battlecruiser predicates
-  ;; so fog-of-war flicker NEVER drops `enemy-cap-air?` / `zerg-cap-air-spire-due?` mid-match!
-  (define enemy-bc-present?
-    (or (> (unit-count-equivalent enemy-u-counts 'battlecruiser) 0)
-        (> (bldg-count-equivalent enemy-b-counts 'fusion-core) 0)))
+  (define enemy-bc-present? (or (eu? 'battlecruiser) (eb? 'fusion-core)))
   (define raw-enemy-heavy-cap-air?
     (or enemy-cap-air?
         opp-cap-air-override?
         enemy-bc-present?
-        (> (unit-count-equivalent enemy-u-counts 'carrier) 0)
-        (> (unit-count-equivalent enemy-u-counts 'tempest) 0)
-        (> (unit-count-equivalent enemy-u-counts 'mothership) 0)
-        (> (bldg-count-equivalent enemy-b-counts 'fleet-beacon) 0)))
+        (eu? 'carrier)
+        (eu? 'tempest)
+        (eu? 'mothership)
+        (eb? 'fleet-beacon)))
   (define enemy-heavy-cap-air?
     (enemy-cap-air-latch-update! race enemy-race frame raw-enemy-heavy-cap-air?))
-  ;; L32-P0-2 + L48-W2 (`#20` 168 Banshees, `#22` 30 Phoenixes, `H2H #02 TvT` mirror Vikings):
-  ;; In TvT, mirror air-to-air `viking-fighter` MUST NOT trigger `enemy-air-dominated-now?`
-  ;; (require >= 4 ground-attacking air Banshee/Liberator/BC or `enemy-heavy-cap-air?`).
   (define enemy-air-dominated-now?
     (if (and (eq? race 'Terran) (eq? enemy-race 'Terran))
         (or enemy-heavy-cap-air?
@@ -6564,26 +6140,21 @@
                  (>= enemy-tvt-ground-attack-air-cnt enemy-ground-combat-cnt)))
         (and (>= enemy-air-combat-cnt 4)
              (>= enemy-air-combat-cnt enemy-ground-combat-cnt))))
-  ;; W16-P1-1b (`#16`, `#5134985`, `#5135912`, `#5136228`): Zerg anti-Siege-Tank counter comp (>= 3 observed Tanks)
-  (define enemy-siege-tank-cnt
-    (+ (unit-count-equivalent enemy-u-counts 'siege-tank)
-       (unit-count-equivalent enemy-u-counts 'siege-tank-sieged)))
+  (define enemy-siege-tank-cnt (+ (eu# 'siege-tank) (eu# 'siege-tank-sieged)))
   (define zerg-anti-tank-comp-due?
     (and (eq? race 'Zerg)
          (>= enemy-siege-tank-cnt 3)
          (not enemy-air-dominant?)
          (not opp-cap-air-override?)
          (not enemy-heavy-cap-air?)))
-  ;; W10-P0-1/3-belief + W11-P0-1/3-belief: Cloaked / real air-harass response (never Phoenix/Observer/Medivac!)
-  ;; + hard Observer/WarpPrism/Battery caps + Observer defer (<8 army unless cloaked threat)
-  (define enemy-banshee-cnt (unit-count-equivalent enemy-u-counts 'banshee))
+  (define enemy-banshee-cnt (eu# 'banshee))
   (define enemy-explicit-cloaked-threat?
     (or (>= enemy-banshee-cnt 1)
-        (> (unit-count-equivalent enemy-u-counts 'dark-templar) 0)
-        (> (bldg-count-equivalent enemy-b-counts 'dark-shrine) 0)
-        (> (unit-count-equivalent enemy-u-counts 'lurker) 0)
-        (> (bldg-count-equivalent enemy-b-counts 'lurker-den) 0)
-        (> (unit-count-equivalent enemy-u-counts 'ghost) 0)
+        (eu? 'dark-templar)
+        (eb? 'dark-shrine)
+        (eu? 'lurker)
+        (eb? 'lurker-den)
+        (eu? 'ghost)
         (and (hash? enemy-u-counts)
              (ormap (lambda (s) (> (hash-ref enemy-u-counts s 0) 0))
                     '(lurker-burrowed widow-mine-burrowed roach-burrowed baneling-burrowed
@@ -6591,17 +6162,9 @@
                       drone-burrowed queen-burrowed hydralisk-burrowed ravager-burrowed)))))
   (define passive-only-cloak-here?
     (enemy-passive-only-cloak? enemy-u-counts enemy-b-counts))
-  (define enemy-starport-cnt
-    (bldg-count-equivalent enemy-b-counts 'starport))
-  (define enemy-starport-tl-cnt
-    (bldg-count-equivalent enemy-b-counts 'starport-techlab))
-  (define enemy-widow-mine-cnt-now
-    (+ (unit-count-equivalent enemy-u-counts 'widow-mine)
-       (unit-count-equivalent enemy-u-counts 'widow-mine-burrowed)))
-  ;; Loop 87G Track 3: A lone Terran StarportTechLab (0 Banshees/Ghosts/WidowMines/burrowed)
-  ;; with observed Raven(s) OR >= 12 ground combat OR past 6:00 (frame > 8064) is Raven/Bio-Tank
-  ;; tech, NOT an active cloak emergency (aligns `enemy-cloaked-threat-active?` with Loop 68C
-  ;; `zerg-zvt-banshee-aa-rush?` so non-cloak Bio+Tank+Raven never triggers 226-tick overseer escrow).
+  (define enemy-starport-cnt (eb# 'starport))
+  (define enemy-starport-tl-cnt (eb# 'starport-techlab))
+  (define enemy-widow-mine-cnt-now (+ (eu# 'widow-mine) (eu# 'widow-mine-burrowed)))
   (define terran-noncloak-sptl-only?
     (and (not enemy-explicit-cloaked-threat?)
          (enemy-noncloak-terran-sptl-only? enemy-race frame enemy-u-counts enemy-b-counts)))
@@ -6612,51 +6175,31 @@
              (not terran-noncloak-sptl-only?))))
   (define enemy-real-air-harass-cnt
     (for/sum ([u (in-list '(banshee oracle mutalisk liberator liberator-ag))])
-      (unit-count-equivalent enemy-u-counts u)))
-  ;; L37-P0-1 + L40-P0-2a + L42-P0-2a (`CloakLoss 3 -> 0`: `#73 Z`, `#74 T`, `#75 P` vs 8-10 Banshees @210s):
-  ;; Unified 3-race anti-Banshee trigger on >= 1 observed Banshee OR >= 1 StarportTechLab <= 6:00 (`frame <= 8064`):
-  ;; - Zerg: rush Lair -> HydraDen + >= 8 Hydras + >= 6-7 Queens + 1 Spore/base, blocking Baneling/Roach drain even >= 150G!
-  ;; - Terran: EBay + 1 MissileTurret/base (`u >= 1260`) + >= 4 Vikings (`u >= 940`) ahead of Tank/Starport/Rax/Hellion!
-  ;; - Protoss: Stalker floor >= 8 + Phoenix >= 3 (if Stargate ready) ahead of 3rd Nexus/Charge/Forge/Stargate (<6 Stalkers)!
+      (eu# u)))
   (define terran-enemy-banshee-starport-tl?
     (and (eq? race 'Terran)
          (or (>= enemy-banshee-cnt 1)
              (and (>= enemy-starport-tl-cnt 1) (<= frame 8064))
              (>= enemy-starport-tl-cnt 2))))
-  ;; Loop 68C (`#2121`): Keep >=1 Banshee and >=2 StarportTechLabs unconditional; for a lone
-  ;; StarportTechLab (0 Banshees) at <= 6:00, suppress when Raven or >= 12 enemy ground combat is seen!
   (define zerg-zvt-banshee-aa-rush?
     (and (eq? race 'Zerg)
          (or (>= enemy-banshee-cnt 1)
              (>= enemy-starport-tl-cnt 2)
              (and (= enemy-starport-tl-cnt 1)
                   (<= frame 8064)
-                  (not (or (> (unit-count-equivalent enemy-u-counts 'raven) 0)
-                           (>= enemy-ground-combat-cnt 12)))))))
-  ;; L63 (`#1704` ZvT Mass-Banshee AA Escalation): Against >= 3 Banshees (or >= 2 w/ >= 2
-  ;; Starports/TechLabs), escalate Spore/base (up to 5), >= 6 Queens, high Hydra target (up to 24),
-  ;; fast Spire + Corruptor pivot, and keep AA gas protection active even alongside Marines!
-  (define enemy-muta-cnt-now (unit-count-equivalent enemy-u-counts 'mutalisk))
-  (define enemy-spire-seen-now?
-    (or (> (bldg-count-equivalent enemy-b-counts 'spire) 0)
-        (> (bldg-count-equivalent enemy-b-counts 'greater-spire) 0)))
-  ;; Loop 64 A4 (`AppleBot` Anti-Mutalisk AA Escalation): Against >= 2 Mutalisks (or Spire >= 4:00),
-  ;; escalate Spores (`min(4, active-bases)`), Queens >= 6, Lair -> HydraDen + Hydras, and Spire/Corruptor
-  ;; ONLY once `hydralisk >= 4` when HydraDen is ready (strictly preserving `K13-L55-T4`!).
+                  (not (or (eu? 'raven) (>= enemy-ground-combat-cnt 12)))))))
+  (define enemy-muta-cnt-now (eu# 'mutalisk))
+  (define enemy-spire-seen-now? (or (eb? 'spire) (eb? 'greater-spire)))
   (define zerg-anti-muta-escalation?
     (and (eq? race 'Zerg)
          (or (>= enemy-muta-cnt-now 2)
              (and enemy-spire-seen-now? (>= frame 5376)))))
   (define zerg-anti-muta-spore-due?
     (and zerg-anti-muta-escalation?
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-         (< (bldg-count-equivalent total-bldg-counts 'spore-crawler)
-            (min 4 (max 1 active-bases)))))
+         (rb? 'spawning-pool)
+         (< (tb# 'spore-crawler) (min 4 (max 1 active-bases)))))
   (define zerg-anti-muta-lair-due?
-    (and zerg-anti-muta-escalation?
-         (= (bldg-count-equivalent total-bldg-counts 'lair) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'hive) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)))
+    (and zerg-anti-muta-escalation? (= (tb# 'lair) 0) (= (tb# 'hive) 0) (rb? 'spawning-pool)))
   (define zerg-mass-banshee-escalation?
     (and (eq? race 'Zerg)
          (or (>= enemy-banshee-cnt 3)
@@ -6670,51 +6213,34 @@
   (define zerg-mass-banshee-throttle-drone?
     (and zerg-mass-banshee-escalation?
          (>= workers 40)
-         (< (+ (unit-count-equivalent unit-counts 'hydralisk)
-               (unit-count-equivalent unit-counts 'corruptor)
-               (unit-count-equivalent unit-counts 'queen))
-            12)))
-  ;; L47-P0-2b + L63 + L64 A4: Lock >= 1 Spore/base (up to 5 under mass Banshees, 4 under Mutas) +
-  ;; >= 5 (or >= 6 under mass Banshees / Mutas) Queens ahead of Lair escrow / HydraDen / Zergling drain!
+         (< (u#sum 'hydralisk 'corruptor 'queen) 12)))
   (define zerg-banshee-spore-floor-needed?
     (or (and zerg-zvt-banshee-aa-rush?
-             (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-             (< (bldg-count-equivalent total-bldg-counts 'spore-crawler)
-                (min (if zerg-mass-banshee-escalation? 5 3) (max 1 active-bases))))
+             (rb? 'spawning-pool)
+             (< (tb# 'spore-crawler) (min (if zerg-mass-banshee-escalation? 5 3) (max 1 active-bases))))
         zerg-anti-muta-spore-due?))
-  ;; Loop 68 Gate 1 (`#2089`): Once >= 4 Queens exist and ready HydraDen/Spire can immediately
-  ;; train Hydralisk/Corruptor, yield Queen #5+ priority to T2 AA (still surging < 4 Queens or
-  ;; whenever T2 AA tech is not ready/affordable, including early anti-BC 6-Queen surge!).
   (define zerg-ready-t2-aa-affordable-now?
-    (and (>= (unit-count-equivalent unit-counts 'queen) 4)
-         (or (and (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0)
+    (and (>= (u# 'queen) 4)
+         (or (and (rb? 'hydralisk-den)
                   (>= minerals 100)
                   (>= gas 50))
-             (and (> (+ (bldg-count-equivalent ready-bldg-counts 'spire)
-                        (bldg-count-equivalent ready-bldg-counts 'greater-spire))
-                     0)
+             (and (> (+ (rb# 'spire) (rb# 'greater-spire)) 0)
                   (>= minerals 150)
                   (>= gas 100)))))
   (define zerg-banshee-queen5-floor-needed?
     (and (or zerg-zvt-banshee-aa-rush?
              zerg-anti-muta-escalation?
              (and (eq? race 'Zerg) enemy-cap-air?))
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
+         (rb? 'spawning-pool)
          (not zerg-ready-t2-aa-affordable-now?)
-         (< (unit-count-equivalent unit-counts 'queen)
+         (< (u# 'queen)
             (if (and (or zerg-mass-banshee-escalation?
                          zerg-anti-muta-escalation?
                          (and (eq? race 'Zerg) enemy-cap-air?))
-                     (or (not has-lair-or-hive-ready?)
-                         (> (bldg-count-equivalent total-bldg-counts 'hydralisk-den) 0)
-                         (> (bldg-count-equivalent total-bldg-counts 'spire) 0)))
+                     (or (not has-lair-or-hive-ready?) (tb? 'hydralisk-den) (tb? 'spire)))
                 6
                 5))))
-  (define zerg-has-lair-aa-struct-started?
-    (> (+ (bldg-count-equivalent total-bldg-counts 'hydralisk-den)
-          (bldg-count-equivalent total-bldg-counts 'spire)
-          (bldg-count-equivalent total-bldg-counts 'greater-spire))
-       0))
+  (define zerg-has-lair-aa-struct-started? (> (tb#sum 'hydralisk-den 'spire 'greater-spire) 0))
   (define zerg-banshee-suppress-ground-t15-tech?
     (and zerg-zvt-banshee-aa-rush?
          (not zerg-has-lair-aa-struct-started?)))
@@ -6729,60 +6255,41 @@
                       (and (>= enemy-banshee-cnt 1) (< enemy-ground-combat-cnt 6))
                       (and (>= enemy-starport-tl-cnt 1) (<= frame 8064) (< enemy-ground-combat-cnt 6)))
                   (< enemy-ground-combat-cnt 6)))
-         (< (+ (unit-count-equivalent unit-counts 'hydralisk)
-               (unit-count-equivalent unit-counts 'corruptor))
-            zerg-banshee-hydra-target)
-         (or has-lair-or-hive-ready?
-             (> (bldg-count-equivalent total-bldg-counts 'lair) 0)
-             (> (bldg-count-equivalent total-bldg-counts 'hydralisk-den) 0)
-             (> (bldg-count-equivalent total-bldg-counts 'spire) 0))))
+         (< (+ (u# 'hydralisk) (u# 'corruptor)) zerg-banshee-hydra-target)
+         (or has-lair-or-hive-ready? (tb? 'lair) (tb? 'hydralisk-den) (tb? 'spire))))
   (define (zerg-banshee-defer-ground-gas-sym? nsym)
-    (define cur-zerg-aa-units
-      (+ (unit-count-equivalent unit-counts 'hydralisk)
-         (unit-count-equivalent unit-counts 'corruptor)))
+    (define cur-zerg-aa-units (+ (u# 'hydralisk) (u# 'corruptor)))
     (or (and zerg-banshee-aa-gas-protect?
              (or (< gas 250)
                  (< minerals 225)
-                 (= (bldg-count-equivalent total-bldg-counts 'hydralisk-den) 0))
+                 (= (tb# 'hydralisk-den) 0))
              ;; Under mass Banshees + Marines (`>= 12` Marines), still allow Banelings while deferring
              ;; ground-only Roach/Ravager/Evo/ground upgrades until AA reaches target!
-             (not (and zerg-mass-banshee-escalation?
-                       (eq? nsym 'baneling)
-                       (>= (unit-count-equivalent enemy-u-counts 'marine) 12)))
+             (not (and zerg-mass-banshee-escalation? (eq? nsym 'baneling) (>= (eu# 'marine) 12)))
              (memq nsym '(baneling roach ravager evolution-chamber
                           zerg-melee-weapons-1 zerg-missile-weapons-1 zerg-ground-armor-1
                           centrifugical-hooks glial-reconstitution)))
-        ;; Loop 68 A2.2: Under mass Banshee escalation (>= 3 Banshees or >= 2 Banshees + >= 2 Starports/TLs),
-        ;; defer baneling-nest / roach-warren / roach / ravager / burrow until AA hits target unless
-        ;; facing heavy Marine bio (>= 18 Marines AND >= 6 AA units).
         (and zerg-mass-banshee-escalation?
              (< cur-zerg-aa-units zerg-banshee-hydra-target)
              (memq nsym '(baneling-nest roach-warren roach ravager burrow))
-             (not (and (>= (unit-count-equivalent enemy-u-counts 'marine) 18)
-                       (>= cur-zerg-aa-units 6))))
-        ;; Loop 68 A2.2: Under enemy Capital Air (BC/Tempest/Carrier/BroodLord), defer ground-only
-        ;; tech & units until Spire/HydraDen + >= 8 Corruptors/Hydralisks are online!
+             (not (and (>= (eu# 'marine) 18) (>= cur-zerg-aa-units 6))))
         (and (eq? race 'Zerg)
              enemy-cap-air?
              (< cur-zerg-aa-units 8)
              (memq nsym '(roach ravager roach-warren baneling baneling-nest burrow
                           evolution-chamber zerg-melee-weapons-1 zerg-missile-weapons-1
                           zerg-ground-armor-1 centrifugical-hooks glial-reconstitution)))
-        ;; L44-P0-2b (`#73 Z v who` CloakLoss -> 0): Strictly defer BanelingNest, RoachWarren, Baneling morphs,
-        ;; and SpineCrawler #2+ once Banshees / <= 6m StarportTechLab are scouted until Hydralisks >= 8!
         (and zerg-zvt-banshee-aa-rush?
              (< cur-zerg-aa-units zerg-banshee-hydra-target)
              (or (and (memq nsym '(baneling baneling-nest roach-warren))
                       (< enemy-ground-combat-cnt 12))
-                 (and (eq? nsym 'spine-crawler)
-                      (>= (bldg-count-equivalent total-bldg-counts 'spine-crawler) 1)
-                      (< enemy-ground-combat-cnt 10))))))
+                 (and (eq? nsym 'spine-crawler) (>= (tb# 'spine-crawler) 1) (< enemy-ground-combat-cnt 10))))))
   (define zerg-banshee-lair-rush-due?
     (and zerg-zvt-banshee-aa-rush?
-         (= (bldg-count-equivalent total-bldg-counts 'lair) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'hive) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'hatchery) 0)))
+         (= (tb# 'lair) 0)
+         (= (tb# 'hive) 0)
+         (rb? 'spawning-pool)
+         (rb? 'hatchery)))
   (define zerg-cloaked-air-crisis?
     (and (eq? race 'Zerg)
          (or (>= enemy-real-air-harass-cnt 1)
@@ -6793,9 +6300,6 @@
                            (= (hash-count enemy-u-counts) 0)
                            (= (hash-count enemy-b-counts) 0))))
              enemy-cap-air?)))
-  ;; L40-P0-2a + L42-P0-2a (`#75 PvT who` 10 Banshees@209s):
-  ;; Detect confirmed Banshee / <= 6m StarportTechLab for Stalker >= 8 + Phoenix >= 3 priority,
-  ;; while keeping bare Medivac Starport at Stalker floor 6 (preserving W41 #04 PvT RoboticsBay!).
   (define protoss-confirmed-banshee-or-sptl?
     (and (eq? race 'Protoss)
          (or (>= enemy-banshee-cnt 1)
@@ -6805,10 +6309,8 @@
     (and (eq? race 'Protoss)
          (or protoss-confirmed-banshee-or-sptl?
              (>= enemy-starport-tl-cnt 1)
-             (and (> (bldg-count-equivalent enemy-b-counts 'starport) 0)
+             (and (eb? 'starport)
                   (<= frame 8064)))))
-  ;; Loop 75 A3 (`#5148545`): Compute enemy ground combat supply early so Widow Mines + Medivacs
-  ;; or 1 lone Banshee against a ground-heavy Terran army NEVER lock `protoss-cloaked-air-crisis?`!
   (define enemy-ground-combat-supply-early
     (for/sum ([pair (in-list '((zealot . 2) (stalker . 2) (adept . 2) (sentry . 2)
                                (immortal . 4) (colossus . 6) (archon . 4) (high-templar . 2)
@@ -6817,20 +6319,18 @@
                                (widow-mine . 2) (cyclone . 3) (siege-tank . 3) (thor . 6) (ghost . 2)
                                (zergling . 0.5) (baneling . 0.5) (roach . 2) (ravager . 3)
                                (hydralisk . 2) (lurker . 3) (ultralisk . 6)))])
-      (* (cdr pair) (unit-count-equivalent enemy-u-counts (car pair)))))
+      (* (cdr pair) (eu# (car pair)))))
   (define protoss-cloaked-air-crisis?
     (and (eq? race 'Protoss)
          (or (>= enemy-banshee-cnt 2)
-             (and (>= enemy-banshee-cnt 1)
-                  (< (unit-count-equivalent unit-counts 'phoenix) 3)
-                  (< enemy-ground-combat-supply-early 20))
+             (and (>= enemy-banshee-cnt 1) (< (u# 'phoenix) 3) (< enemy-ground-combat-supply-early 20))
              (and enemy-cloaked-threat-active?
                   (> (+ enemy-muta-cnt-now
-                        (unit-count-equivalent enemy-u-counts 'oracle)
-                        (unit-count-equivalent enemy-u-counts 'void-ray)
-                        (unit-count-equivalent enemy-u-counts 'battlecruiser)
-                        (unit-count-equivalent enemy-u-counts 'carrier)
-                        (unit-count-equivalent enemy-u-counts 'tempest))
+                        (eu# 'oracle)
+                        (eu# 'void-ray)
+                        (eu# 'battlecruiser)
+                        (eu# 'carrier)
+                        (eu# 'tempest))
                      0))
              enemy-air-dominant?)))
   (define terran-cloaked-det-crisis?
@@ -6847,13 +6347,7 @@
        (min 3 (max 1 active-bases))]
       [(or enemy-air-dominant?
            protoss-cloaked-air-crisis?
-           ;; L57-B2 (`L54-1C` strictly under `>= 2` Reapers): Cap Shield Battery at 1 until >= 2 Gateways AND >= 2 Stalkers!
-           (and (eq? race 'Protoss)
-                (>= enemy-reaper-cnt 2)
-                (or (< (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                          (bldg-count-equivalent total-bldg-counts 'warp-gate))
-                       2)
-                    (< (unit-count-equivalent unit-counts 'stalker) 2))))
+           (and (eq? race 'Protoss) (>= enemy-reaper-cnt 2) (or (< (total-gw#) 2) (< (u# 'stalker) 2))))
        1]
       [else (min 3 (max 1 active-bases))]))
   (define protoss-observer-cap
@@ -6863,27 +6357,20 @@
             (not eff-req-det?)
             (< enemy-widow-mine-cnt-now 2))
        0]
-      ;; Loop 87B: Cap Protoss Observers strictly at <= 2 (<= 3 ONLY when active stealth/cloak
-      ;; threat AND >= 3 Widow Mines are present), and hold at 1 when ready RoboticsBay still needs
-      ;; Colossus #1 in PvT without active cloak crisis.
       [(and enemy-cloaked-threat-active? (>= enemy-widow-mine-cnt-now 3)) 3]
       [(>= enemy-widow-mine-cnt-now 2) 2]
       [(or enemy-air-dominant?
            enemy-cap-air?
            (>= enemy-air-combat-cnt 4)
-           (and (or protoss-cloaked-air-crisis? protoss-enemy-starport-banshee-threat?)
-                (< (unit-count-equivalent unit-counts 'stalker) 6))
+           (and (or protoss-cloaked-air-crisis? protoss-enemy-starport-banshee-threat?) (< (u# 'stalker) 6))
            (and (eq? enemy-race 'Terran)
-                (> (bldg-count-equivalent ready-bldg-counts 'robotics-bay) 0)
-                (= (unit-count-equivalent unit-counts 'colossus) 0)
+                (rb? 'robotics-bay)
+                (= (u# 'colossus) 0)
                 (not enemy-cloaked-threat-active?)
                 (< enemy-widow-mine-cnt-now 2))
-           ;; L58 + L65: In PvT & PvP with 0 Immortals/Colossi, 0 Banshees, no active cloak threat,
-           ;; and < 2 Widow Mines, cap Observers at 1 so Robo never loops Observers #2/#3 ahead of Immortal #1!
            (and (memq enemy-race '(Terran Protoss))
                 (< enemy-widow-mine-cnt-now 2)
-                (= (+ (unit-count-equivalent unit-counts 'immortal)
-                      (unit-count-equivalent unit-counts 'colossus)) 0)
+                (= (+ (u# 'immortal) (u# 'colossus)) 0)
                 (= enemy-banshee-cnt 0)
                 (not enemy-cloaked-threat-active?)))
        1]
@@ -6893,9 +6380,6 @@
                 (>= (safe-exact-int (hash-ref raw-mirror-signals 'enemy-burrow-mine-count 0) 0) 2)))
        2]
       [else 1]))
-  ;; Loop 65B (`#1861`/`#1864`): Remove blanket `eff-req-aa?` & `(> enemy-threat-supply 0)` from
-  ;; `protoss-warp-prism-cap` so enemy Medivacs/Overseers/Observers or distant army never block
-  ;; midgame Warp Prism; block only on actual heavy air crisis / capital air / active base breach!
   (define protoss-warp-prism-heavy-air-crisis?
     (or enemy-cap-air?
         enemy-heavy-cap-air?
@@ -6914,27 +6398,15 @@
            (< army-supply 20))
        0]
       [else 1]))
-  (define open-stargate-slots
-    (if (hash? open-facility-slots)
-        (hash-ref open-facility-slots 'stargate 0)
-        0))
-  (define open-starport-slots
-    (if (hash? open-facility-slots)
-        (hash-ref open-facility-slots 'starport 0)
-        0))
-  (define open-robo-slots
-    (if (hash? open-facility-slots)
-        (hash-ref open-facility-slots 'robotics-facility 0)
-        0))
+  (define open-stargate-slots (slot# 'stargate))
+  (define open-starport-slots (slot# 'starport))
+  (define open-robo-slots (slot# 'robotics-facility))
   (define open-gw-slots-live
     (if (hash? open-facility-slots)
         (+ (hash-ref open-facility-slots 'gateway 0)
            (hash-ref open-facility-slots 'warp-gate 0))
         0))
-  (define open-larva-cnt
-    (if (hash? open-facility-slots)
-        (hash-ref open-facility-slots 'larva 0)
-        0))
+  (define open-larva-cnt (slot# 'larva))
   (define open-townhall-slots
     (if (hash? open-facility-slots)
         (hash-ref open-facility-slots 'townhall 0)
@@ -6942,57 +6414,49 @@
   (define zerg-townhall-morph-slot-open?
     (or (not (hash? open-facility-slots))
         (> open-townhall-slots 0)))
-  ;; Loop 85 (Gap A): Wide PvZ natural choke 3-slot wall completion -> boost Gateway #2
-  ;; right after CyberneticsCore (u=568, blk=#t) whenever `protoss-wall-needs-slot3?` is set.
   (define protoss-pvz-wall-slot3-gate2-due?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Zerg)
          mirror-protoss-wall-needs-slot3?
          (< frame 4500)
-         (> (bldg-count-equivalent total-bldg-counts 'cybernetics-core) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'pylon) 0)
-         (< (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-               (bldg-count-equivalent total-bldg-counts 'warp-gate))
-            2)
+         (tb? 'cybernetics-core)
+         (rb? 'pylon)
+         (< (total-gw#) 2)
          (not supply-preempt-now?)
          (not early-worker-rush-active?)
          (not protoss-early-breach-zealot-due?)))
-  ;; Loop 85 (Gap B): Off-Path Proxy / 1-Base 2-Gas Defense (PvT/PvP & TvP) - 100% general SC2 mechanics!
   (define l85-protoss-confirmed-cloak-or-mine?
     (or enemy-cloaked-threat-active?
-        (> (unit-count-equivalent enemy-u-counts 'dark-templar) 0)
-        (> (bldg-count-equivalent enemy-b-counts 'dark-shrine) 0)
-        (> (unit-count-equivalent enemy-u-counts 'banshee) 0)
-        (> (unit-count-equivalent enemy-u-counts 'widow-mine) 0)
-        (> (unit-count-equivalent enemy-u-counts 'widow-mine-burrowed) 0)
-        (> (bldg-count-equivalent enemy-b-counts 'starport-techlab) 0)))
+        (eu? 'dark-templar)
+        (eb? 'dark-shrine)
+        (eu? 'banshee)
+        (eu? 'widow-mine)
+        (eu? 'widow-mine-burrowed)
+        (eb? 'starport-techlab)))
   (define l85-protoss-proxy-battery-due?
     (and l85-protoss-proxy-def-active?
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'pylon) 0)
-         (< (bldg-count-equivalent total-bldg-counts 'shield-battery)
-            (if (>= total-townhalls-incl-pending 2) 2 1))
+         (rb? 'cybernetics-core)
+         (rb? 'pylon)
+         (< (tb# 'shield-battery) (if (>= total-townhalls-incl-pending 2) 2 1))
          (not supply-preempt-now?)))
   (define l85-protoss-proxy-robo-due?
     (and (or l85-protoss-proxy-def-active? l85-protoss-rush-immortal-first?)
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'pylon) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0)
+         (rb? 'cybernetics-core)
+         (rb? 'pylon)
+         (= (tb# 'robotics-facility) 0)
          (or (>= army-supply 2)
              (<= open-gw-slots-live 0)
              (>= minerals 150))
-         (or (>= (bldg-count-equivalent total-bldg-counts 'shield-battery) 1)
+         (or (>= (tb# 'shield-battery) 1)
              (>= gas 100))
          (or (>= gas 75) has-gas-income?)
          (not supply-preempt-now?)))
   (define l85-protoss-proxy-immortal-due?
     (and (or l85-protoss-proxy-def-active? l85-protoss-rush-immortal-first?)
-         (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
+         (rb? 'robotics-facility)
          (or (not (hash? open-facility-slots)) (> open-robo-slots 0))
-         (< (unit-count-equivalent unit-counts 'immortal)
-            (if (eq? enemy-race 'Zerg) 2 3))
-         (not (and (= (unit-count-equivalent unit-counts 'observer) 0)
-                   l85-protoss-confirmed-cloak-or-mine?))
+         (< (u# 'immortal) (if (eq? enemy-race 'Zerg) 2 3))
+         (not (and (= (u# 'observer) 0) l85-protoss-confirmed-cloak-or-mine?))
          (>= minerals 100)
          (or (>= gas 75)
              (and (>= gas 50) has-gas-income?))
@@ -7008,9 +6472,7 @@
                  (memq nsym '(twilight-council robotics-bay templar-archive
                               dark-shrine blink charge resonating-glaives))))
         (and l85-protoss-proxy-def-active?
-             (or (= (bldg-count-equivalent total-bldg-counts 'shield-battery) 0)
-                 (< (unit-count-equivalent unit-counts 'immortal) 2)
-                 (< army-supply 12))
+             (or (= (tb# 'shield-battery) 0) (< (u# 'immortal) 2) (< army-supply 12))
              (or (and (eq? nsym 'observer)
                       (not l85-protoss-confirmed-cloak-or-mine?))
                  (eq? nsym 'warp-prism)
@@ -7018,96 +6480,86 @@
                               dark-shrine stargate blink charge resonating-glaives))
                  (and (eq? nsym 'phoenix) (< enemy-air-combat-cnt 2))
                  (and (eq? enemy-race 'Terran)
-                      (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
+                      (rb? 'cybernetics-core)
                       (>= gas 50)
                       (< minerals 300)
-                      (< (unit-count-equivalent unit-counts 'immortal) 2)
-                      (or (and (eq? nsym 'zealot) (>= (unit-count-equivalent unit-counts 'zealot) 1))
-                          (and (eq? nsym 'adept) (>= (unit-count-equivalent unit-counts 'adept) 1))))
+                      (< (u# 'immortal) 2)
+                      (or (and (eq? nsym 'zealot) (>= (u# 'zealot) 1)) (and (eq? nsym 'adept) (>= (u# 'adept) 1))))
                  (and (eq? nsym 'nexus)
                       (or l85-protoss-proxy-hold-nexus?
                           (>= total-townhalls-incl-pending 2)))))))
   (define l85-tvp-proxy-bunker-due?
     (and l85-tvp-proxy-def-active?
-         (> (bldg-count-equivalent total-bldg-counts 'barracks) 0)
-         (< (bldg-count-equivalent total-bldg-counts 'bunker) 1)
-         (or (>= (unit-count-equivalent unit-counts 'marine) 1)
+         (tb? 'barracks)
+         (< (tb# 'bunker) 1)
+         (or (>= (u# 'marine) 1)
              (>= minerals 150))
          (not supply-preempt-now?)))
   (define l85-tvp-proxy-factory-due?
     (and l85-tvp-proxy-def-active?
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'factory) 0)
-         (or (>= (bldg-count-equivalent total-bldg-counts 'bunker) 1)
+         (rb? 'barracks)
+         (= (tb# 'factory) 0)
+         (or (>= (tb# 'bunker) 1)
              (>= gas 100))
          (or (>= gas 75) has-gas-income?)
          (not supply-preempt-now?)))
   (define l85-tvp-proxy-starport-due?
     (and l85-tvp-proxy-def-active?
-         (> (bldg-count-equivalent ready-bldg-counts 'factory) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'starport) 0)
+         (rb? 'factory)
+         (= (tb# 'starport) 0)
          (or (>= gas 50) has-gas-income?)
          (not supply-preempt-now?)))
   (define l85-tvp-proxy-viking-due?
     (and l85-tvp-proxy-def-active?
-         (> (bldg-count-equivalent ready-bldg-counts 'starport) 0)
+         (rb? 'starport)
          (or (not (hash? open-facility-slots)) (> open-starport-slots 0))
-         (< (unit-count-equivalent unit-counts 'viking-fighter)
-            (if (>= enemy-air-combat-cnt 1) 4 2))
+         (< (u# 'viking-fighter) (if (>= enemy-air-combat-cnt 1) 4 2))
          (>= gas 50)
          (>= supply-left 2)
          (not supply-preempt-now?)))
   (define l85-tvp-proxy-factl-due?
     (and l85-tvp-proxy-def-active?
          l85-cyclone-needs-techlab?
-         (> (bldg-count-equivalent total-bldg-counts 'starport) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'factory) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'factory-techlab) 0)
+         (tb? 'starport)
+         (rb? 'factory)
+         (= (tb# 'factory-techlab) 0)
          (>= gas 25)
          (not supply-preempt-now?)))
   (define l85-tvp-proxy-cyclone-due?
     (and l85-tvp-proxy-def-active?
-         (> (bldg-count-equivalent total-bldg-counts 'starport) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'factory) 0)
-         (or (not l85-cyclone-needs-techlab?)
-             (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0))
-         (or (not (hash? open-facility-slots))
-             (> (hash-ref open-facility-slots 'factory 0) 0))
-         (< (unit-count-equivalent unit-counts 'cyclone) 2)
+         (tb? 'starport)
+         (rb? 'factory)
+         (or (not l85-cyclone-needs-techlab?) (rb? 'factory-techlab))
+         (slot-open? 'factory)
+         (< (u# 'cyclone) 2)
          (>= gas 75)
          (>= supply-left 3)
          (not supply-preempt-now?)))
   (define l85-tvp-proxy-turret-due?
     (and l85-tvp-proxy-def-active?
-         (> (bldg-count-equivalent ready-bldg-counts 'engineering-bay) 0)
-         (< (bldg-count-equivalent total-bldg-counts 'missile-turret) 1)
+         (rb? 'engineering-bay)
+         (< (tb# 'missile-turret) 1)
          (or (>= enemy-air-combat-cnt 1) (>= frame 4032))
          (not supply-preempt-now?)))
   (define (l85-tvp-proxy-defer-sym? nsym)
     (and l85-tvp-proxy-def-active?
-         (or (= (bldg-count-equivalent total-bldg-counts 'starport) 0)
-             (< (unit-count-equivalent unit-counts 'viking-fighter) 1)
-             (< (unit-count-equivalent unit-counts 'cyclone) 1))
+         (or (= (tb# 'starport) 0) (< (u# 'viking-fighter) 1) (< (u# 'cyclone) 1))
          (or (and (eq? nsym 'engineering-bay) (not enemy-cloaked-threat-active?))
-             (and (eq? nsym 'factory-techlab)
-                  (or (= (bldg-count-equivalent total-bldg-counts 'starport) 0)
-                      (not l85-cyclone-needs-techlab?)))
+             (and (eq? nsym 'factory-techlab) (or (= (tb# 'starport) 0) (not l85-cyclone-needs-techlab?)))
              (memq nsym '(siege-tank armory barracks-techlab barracks-reactor
                           stimpack combat-shield concussive-shells
                           medivac widow-mine hellion))
              (and (eq? nsym 'marauder)
-                  (= (bldg-count-equivalent total-bldg-counts 'starport) 0)
+                  (= (tb# 'starport) 0)
                   (< gas 150)
                   (not under-attack?))
              (and (eq? nsym 'command-center)
                   (or l85-tvp-proxy-hold-cc?
                       (>= total-townhalls-incl-pending 2))))))
-  ;; Loop 85 (Gap C): TvZ Roach-Ravager Bust Defense (fast Siege Tanks #1-#3/#4 + natural Bunker,
-  ;; stopping Widow Mine / BarracksReactor / Armory / Stimpack gas drain until >= 3 Siege Tanks exist!).
   (define terran-tvz-roach-bust-detected?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Zerg)
-         (or (> (bldg-count-equivalent enemy-b-counts 'roach-warren) 0)
+         (or (eb? 'roach-warren)
              (>= enemy-roach-ravager-cnt 1)
              (and (< frame 7392)
                   (or mirror-enemy-1base-double-gas?
@@ -7119,69 +6571,48 @@
   (define l85-tvz-roach-bunker-due?
     (and terran-tvz-roach-bust-detected?
          (< frame 9408)
-         (> (bldg-count-equivalent total-bldg-counts 'barracks) 0)
-         (< (bldg-count-equivalent total-bldg-counts 'bunker) 1)
-         (>= (unit-count-equivalent unit-counts 'marine) 2)
+         (tb? 'barracks)
+         (< (tb# 'bunker) 1)
+         (>= (u# 'marine) 2)
          (not supply-preempt-now?)))
   (define l85-tvz-roach-factl-due?
     (and terran-tvz-roach-bust-detected?
-         (> (bldg-count-equivalent ready-bldg-counts 'factory) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'factory-techlab) 0)
+         (rb? 'factory)
+         (= (tb# 'factory-techlab) 0)
          (>= gas 25)
          (not supply-preempt-now?)))
   (define (l85-tvz-roach-tank-defer-sym? nsym)
     (and terran-tvz-roach-bust-detected?
-         (< (unit-count-equivalent unit-counts 'siege-tank) l85-tvz-roach-tank-target)
+         (< (u# 'siege-tank) l85-tvz-roach-tank-target)
          (not enemy-cloaked-threat-active?)
          (or (memq nsym '(widow-mine barracks-reactor starport-reactor armory))
              (and (eq? nsym 'stimpack)
-                  (< (unit-count-equivalent unit-counts 'siege-tank) 2)
+                  (< (u# 'siege-tank) 2)
                   (< gas 175))
              (and (eq? nsym 'hellion) (< enemy-zergling-cnt 16))
              (and (eq? nsym 'engineering-bay) (or (< gas 150) (< minerals 250)))
              (and (eq? nsym 'medivac)
-                  (< (unit-count-equivalent unit-counts 'siege-tank) 2)
+                  (< (u# 'siege-tank) 2)
                   (< gas 200)))))
-  ;; L46-P0-2b (`#73` ZvP DT CloakLoss -> 0): On scouted DarkShrine or DarkTemplar,
-  ;; lock Lair -> Overseer (protecting gas from non-detector drains) + >= 8 Roaches!
-  (define zerg-zvp-dt-threat?
-    (and (eq? race 'Zerg)
-         (or (> (unit-count-equivalent enemy-u-counts 'dark-templar) 0)
-             (> (bldg-count-equivalent enemy-b-counts 'dark-shrine) 0))))
+  (define zerg-zvp-dt-threat? (and (eq? race 'Zerg) (or (eu? 'dark-templar) (eb? 'dark-shrine))))
   (define zerg-zvp-dt-lair-due?
-    (and zerg-zvp-dt-threat?
-         (= (bldg-count-equivalent total-bldg-counts 'lair) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'hive) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'hatchery) 0)))
+    (and zerg-zvp-dt-threat? (= (tb# 'lair) 0) (= (tb# 'hive) 0) (rb? 'spawning-pool) (rb? 'hatchery)))
   (define zerg-zvp-dt-overseer-due?
-    (and zerg-zvp-dt-threat?
-         has-lair-or-hive-ready?
-         (< (unit-count-equivalent unit-counts 'overseer) 2)
-         (> (unit-count-equivalent unit-counts 'overlord) 0)))
-  ;; Loop 87C: Emergency Zerg detection on OWM/observed `cloaking-field`, `banshee`, or enemy cloak/DT:
-  ;; rush Lair if absent, morph >= 2 Overseers once Lair/Hive is ready, and pair with mineral-line Spores!
+    (and zerg-zvp-dt-threat? has-lair-or-hive-ready? (< (u# 'overseer) 2) (u? 'overlord)))
   (define zerg-emergency-cloak-lair-due?
     (and (eq? race 'Zerg)
          (or enemy-cloaked-threat-active?
              (>= enemy-banshee-cnt 1)
              zerg-zvt-banshee-aa-rush?)
-         (= (bldg-count-equivalent total-bldg-counts 'lair) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'hive) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'hatchery) 0)))
+         (= (tb# 'lair) 0)
+         (= (tb# 'hive) 0)
+         (rb? 'spawning-pool)
+         (rb? 'hatchery)))
   (define zerg-defer-ov2-for-aa?
-    (and (>= (unit-count-equivalent unit-counts 'overseer) 1)
+    (and (>= (u# 'overseer) 1)
          (or (>= enemy-banshee-cnt 1) zerg-zvt-banshee-aa-rush?)
          (< gas 150)
-         (or (and (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0)
-                  (< (unit-count-equivalent unit-counts 'hydralisk) 4))
-             (and (or (> (bldg-count-equivalent ready-bldg-counts 'spire) 0)
-                      (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0))
-                  (< (unit-count-equivalent unit-counts 'corruptor) 4)))))
-  ;; Loop 87G Track 3: Demand emergency Overseer #2 ONLY on confirmed cloak/burrow/Banshee
-  ;; threats (or synthetic empty-enemy detection tests), never on speculative single StarportTechLab
-  ;; where runtime caps routine Overseers at 1. Also require a plain morphable Overlord.
+         (or (and (rb? 'hydralisk-den) (< (u# 'hydralisk) 4)) (and (spire-ready?) (< (u# 'corruptor) 4)))))
   (define zerg-confirmed-cloak-for-ov2?
     (or enemy-explicit-cloaked-threat?
         (>= enemy-banshee-cnt 1)
@@ -7194,64 +6625,37 @@
              (>= enemy-banshee-cnt 1)
              zerg-zvt-banshee-aa-rush?)
          has-lair-or-hive-ready?
-         (< (unit-count-equivalent unit-counts 'overseer)
-            (if zerg-confirmed-cloak-for-ov2? 2 1))
+         (< (u# 'overseer) (if zerg-confirmed-cloak-for-ov2? 2 1))
          (not zerg-defer-ov2-for-aa?)
          (> (morph-source-unit-count unit-counts 'overlord) 0)))
   (define zerg-zvp-dt-rw-due?
     (and zerg-zvp-dt-threat?
          (not zerg-zvp-dt-lair-due?)
-         (= (bldg-count-equivalent total-bldg-counts 'roach-warren) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-         (> (bldg-count-equivalent total-bldg-counts 'spore-crawler) 0)
+         (= (tb# 'roach-warren) 0)
+         (rb? 'spawning-pool)
+         (tb? 'spore-crawler)
          (not supply-preempt-now?)))
   (define zerg-zvp-dt-roach-due?
     (and zerg-zvp-dt-threat?
          (not zerg-zvp-dt-lair-due?)
-         (not (and has-lair-or-hive-ready?
-                   (= (unit-count-equivalent unit-counts 'overseer) 0)))
-         (> (bldg-count-equivalent ready-bldg-counts 'roach-warren) 0)
-         (< (unit-count-equivalent unit-counts 'roach) 8)
+         (not (and has-lair-or-hive-ready? (= (u# 'overseer) 0)))
+         (rb? 'roach-warren)
+         (< (u# 'roach) 8)
          (or (not (hash? open-facility-slots)) (> open-larva-cnt 0))
          (>= gas 25)
          (not supply-preempt-now?)))
   (define (zerg-zvp-dt-defer-gas-sym? nsym)
     (and zerg-zvp-dt-threat?
          (or (and zerg-zvp-dt-lair-due? (< gas 125))
-             (and has-lair-or-hive-ready?
-                  (= (unit-count-equivalent unit-counts 'overseer) 0)
-                  (< gas 75)))
+             (and has-lair-or-hive-ready? (= (u# 'overseer) 0) (< gas 75)))
          (memq nsym '(baneling roach ravager hydralisk evolution-chamber
                       metabolic-boost zerg-melee-weapons-1 zerg-missile-weapons-1
                       zerg-ground-armor-1 glial-reconstitution centrifugical-hooks))))
-  (define ready-protoss-gateways
-    (if (eq? race 'Protoss)
-        (bldg-count-equivalent ready-bldg-counts 'gateway)
-        0))
-  (define terran-total-depots
-    (if (eq? race 'Terran)
-        (bldg-count-equivalent total-bldg-counts 'supply-depot)
-        0))
-  ;; L35-P0-2 Pillar 3 (`#41 TvZ Thessaloniki` w4=0 + `#53 TvT zig-reapers` w4=3):
-  ;; Before 5:00 (`frame < 6720`), when facing `>= 3` Reapers OR `>= 12` Zerglings OR active early ground attack
-  ;; (`under-attack? & army-supply < 12`, excluding air/cloak/proxy-Marauder rushes), disable
-  ;; `siege-tank`/`starport`/`viking-fighter`/`orbital-command` escrow-blocking over `hellion` (`u >= 665` when
-  ;; Factory ready), `marine` (`u >= 655`), and `bunker` (`u >= 640`) until `>= 4` Hellions OR `>= 10` Marines!
-  ;; L60 + L61 + L61B (`#1580`/`#1615`/`#1618`/`#1641` `#53 zig-reapers`): In early TvT (`< 5:30` = `7392f`),
-  ;; when `>= 3` enemy Reapers (any base/army), OR `>= 2` Reapers (1-base OR `< 6` Marine+Hellion+Cyclone
-  ;; OR `< 21` workers, so Natural FE doesn't bypass defense while `l42-t-62-2reaper-factl` at 6 Marines/22W stays intact!),
-  ;; OR `>= 1` Reaper `< 4:00` (`5376f`) with `< 20` workers under attack/threat, strictly defer
-  ;; `engineering-bay`, `factory-techlab`, `barracks-techlab`, `armory`, `factory #2+`, and `barracks-reactor` (< 150M)
-  ;; until `marine + hellion + cyclone >= 8` (or `>= 4` Hellions/Cyclones w/ Bunker)!
+  (define ready-protoss-gateways (if (eq? race 'Protoss) (rb# 'gateway) 0))
+  (define terran-total-depots (if (eq? race 'Terran) (tb# 'supply-depot) 0))
   (define terran-early-tvt-mass-reaper-stabilized?
-    (or (>= (+ (unit-count-equivalent unit-counts 'marine)
-               (unit-count-equivalent unit-counts 'hellion)
-               (unit-count-equivalent unit-counts 'cyclone))
-            8)
-        (and (>= (+ (unit-count-equivalent unit-counts 'hellion)
-                    (unit-count-equivalent unit-counts 'cyclone))
-                 4)
-             (>= (bldg-count-equivalent total-bldg-counts 'bunker) 1))))
+    (or (>= (u#sum 'marine 'hellion 'cyclone) 8)
+        (and (>= (+ (u# 'hellion) (u# 'cyclone)) 4) (>= (tb# 'bunker) 1))))
   (define terran-early-tvt-mass-reaper-defer-tech?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Terran)
@@ -7259,10 +6663,7 @@
          (or (>= enemy-reaper-cnt 3)
              (and (>= enemy-reaper-cnt 2)
                   (or (= active-bases 1)
-                      (< (+ (unit-count-equivalent unit-counts 'marine)
-                            (unit-count-equivalent unit-counts 'hellion)
-                            (unit-count-equivalent unit-counts 'cyclone))
-                         6)
+                      (< (u#sum 'marine 'hellion 'cyclone) 6)
                       (< workers 21)))
              (and (>= enemy-reaper-cnt 1)
                   (< frame 5376)
@@ -7272,9 +6673,7 @@
          (not terran-enemy-banshee-starport-tl?)
          (not enemy-air-dominated-now?)
          (not terran-early-tvt-mass-reaper-stabilized?)))
-  (define terran-early-ground-rush-defense-met?
-    (or (>= (unit-count-equivalent unit-counts 'hellion) 4)
-        (>= (unit-count-equivalent unit-counts 'marine) 10)))
+  (define terran-early-ground-rush-defense-met? (or (>= (u# 'hellion) 4) (>= (u# 'marine) 10)))
   (define terran-early-ground-rush-survival-due?
     (and (eq? race 'Terran)
          (or (< frame 6720)
@@ -7290,43 +6689,28 @@
                   (< army-supply 12)
                   (= enemy-air-combat-cnt 0)
                   (< enemy-siege-tank-cnt 1)
-                  ;; L42-P0-2b (`#62 SmoothBrain` TvT0Tank): Require >= 3 Reapers (or >= 4 non-Reaper ground attackers)
-                  ;; before early Hellion can preempt FactoryTechLab #1, while preserving early Bunker vs 2 Reapers before Factory!
                   (or (not (eq? enemy-race 'Terran))
                       (and (>= enemy-threat-supply 4)
                            (or (>= enemy-reaper-cnt 3)
                                (>= (- enemy-ground-combat-cnt enemy-reaper-cnt) 4)))
-                      (and (= (bldg-count-equivalent total-bldg-counts 'factory) 0)
-                           (>= enemy-reaper-cnt 2)))))))
+                      (and (= (tb# 'factory) 0) (>= enemy-reaper-cnt 2)))))))
   (define terran-rush-survival-hellion-due?
     (and terran-early-ground-rush-survival-due?
-         (> (bldg-count-equivalent ready-bldg-counts 'factory) 0)
-         (or (not (hash? open-facility-slots))
-             (> (hash-ref open-facility-slots 'factory 0) 0))
-         (< (unit-count-equivalent unit-counts 'hellion)
-            (if (and (eq? enemy-race 'Terran)
-                     (= (bldg-count-equivalent total-bldg-counts 'factory-techlab) 0)
-                     (< enemy-reaper-cnt 3))
+         (rb? 'factory)
+         (slot-open? 'factory)
+         (< (u# 'hellion)
+            (if (and (eq? enemy-race 'Terran) (= (tb# 'factory-techlab) 0) (< enemy-reaper-cnt 3))
                 1
                 4))
          (>= supply-left 2)))
-  ;; Loop 64 A4 / P2 #5 (`PerilousProtoss` / `Crawler` / `DemsToss`):
-  ;; `< 4:00` (`frame < 5376`) TvP/TvZ proxy ground rush (`>= 2` Zealots/Stalkers/Adepts OR `>= 6` Lings
-  ;; OR `>= 4` arrived Lings) unlocks Bunker #1 at `100M` ahead of CC2/Factory/TechLab/OC ONCE `>= 2`
-  ;; Marines exist (strictly preserving Loop 63B zero-empty-Bunker invariant!) until Bunker #1 + `>= 4` Marines!
-  (define enemy-early-protoss-rush-cnt
-    (+ (unit-count-equivalent enemy-u-counts 'zealot)
-       (unit-count-equivalent enemy-u-counts 'stalker)
-       (unit-count-equivalent enemy-u-counts 'adept)))
+  (define enemy-early-protoss-rush-cnt (eu#sum 'zealot 'stalker 'adept))
   (define terran-sealed-wall-vs-light-lings?
-    ;; Preserve L28-P0-2: a completed 2-Depot + 1-Rax wall peacefully holds <= 6 Zerglings (threat <= 3)
-    ;; without breaking Natural CC #2 lock; >= 8 Lings, unsealed wall, or active attack triggers Bunker #1!
     (and (eq? enemy-race 'Zerg)
          (not under-attack?)
          (<= enemy-zergling-cnt 6)
          (<= enemy-threat-supply 3)
-         (>= (bldg-count-equivalent ready-bldg-counts 'supply-depot) 2)
-         (>= (bldg-count-equivalent ready-bldg-counts 'barracks) 1)))
+         (>= (rb# 'supply-depot) 2)
+         (>= (rb# 'barracks) 1)))
   (define terran-early-proxy-ground-rush-due?
     (and (eq? race 'Terran)
          (< frame 5376)
@@ -7335,84 +6719,60 @@
          (not terran-enemy-banshee-starport-tl?)
          (not enemy-air-dominated-now?)
          (not early-proxy-marauder-rush-active?)
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-         ;; Loop 64B (`#1811`/`#1812` Bug #3): Require genuine proximity (`enemy-threat-supply >= 2`)
-         ;; or `under-attack?` (NOT map-wide `early-enemy-combat-arrived?`) so scouting distant units
-         ;; never triggers premature Bunker #1 or yanks OC#1 / Natural CC #2!
+         (rb? 'barracks)
          (or under-attack? (>= enemy-threat-supply 2))
          (or (>= enemy-early-protoss-rush-cnt 2)
              (>= enemy-zergling-cnt 4))
-         (not (and (>= (bldg-count-equivalent total-bldg-counts 'bunker) 1)
-                   (>= (unit-count-equivalent unit-counts 'marine) 4)))))
+         (not (and (>= (tb# 'bunker) 1) (>= (u# 'marine) 4)))))
   (define terran-early-proxy-bunker1-due?
-    (and terran-early-proxy-ground-rush-due?
-         (= (bldg-count-equivalent total-bldg-counts 'bunker) 0)
-         (>= (unit-count-equivalent unit-counts 'marine) 2)))
+    (and terran-early-proxy-ground-rush-due? (= (tb# 'bunker) 0) (>= (u# 'marine) 2)))
   (define terran-rush-survival-marine-due?
     (and (or terran-early-ground-rush-survival-due?
              terran-early-reaper2-defer-oc-cc?
              terran-early-proxy-ground-rush-due?)
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-         (or (not (hash? open-facility-slots))
-             (> (hash-ref open-facility-slots 'barracks 0) 0))
-         (< (unit-count-equivalent unit-counts 'marine) 10)
+         (rb? 'barracks)
+         (slot-open? 'barracks)
+         (< (u# 'marine) 10)
          (>= supply-left 1)))
-  ;; L63B (`#1752` Bug #1B) + L64 P2 #5: Remove empty-Bunker bypasses; require >= 2 Marines
-  ;; (>= 1 only vs >= 2 Reapers) for Bunker #1, and cap < 4:00 Bunkers at 1 unless >= 6 Marines AND under-attack?!
   (define terran-rush-survival-bunker-due?
     (or terran-early-proxy-bunker1-due?
         (and (or terran-early-ground-rush-survival-due? terran-early-reaper2-defer-oc-cc?)
-             (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-             (< (bldg-count-equivalent total-bldg-counts 'bunker)
+             (rb? 'barracks)
+             (< (tb# 'bunker)
                 (if (and (or (>= frame 5376) under-attack?)
-                         (>= (unit-count-equivalent unit-counts 'marine)
+                         (>= (u# 'marine)
                              (if (< frame 5376) 6 4)))
                     2
                     1))
-             (or (>= (unit-count-equivalent unit-counts 'marine) 2)
-                 (and (>= enemy-reaper-cnt 2)
-                      (= (bldg-count-equivalent total-bldg-counts 'bunker) 0)
-                      (>= (unit-count-equivalent unit-counts 'marine) 1))))))
-  ;; L43-P0-2b (`#53 zig-reapers` >= 4 Reapers in TvT): Commit to Reactor Marines + >= 4 Hellions +
-  ;; mineral-line Bunker strictly ahead of Marauder / EngineeringBay / BarracksTechLab / WidowMine / Stim / Orbital!
+             (or (>= (u# 'marine) 2) (and (>= enemy-reaper-cnt 2) (= (tb# 'bunker) 0) (>= (u# 'marine) 1))))))
   (define terran-rush-survival-rax-reactor-due?
     (and terran-early-ground-rush-survival-due?
          (>= enemy-reaper-cnt 4)
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'barracks-reactor) 0)
+         (rb? 'barracks)
+         (= (tb# 'barracks-reactor) 0)
          (not (facility-addon-slot-occupied? 'barracks-reactor ready-bldg-counts total-bldg-counts #:min-ready-floor 0))
-         (or (>= (bldg-count-equivalent total-bldg-counts 'bunker) 1)
-             (>= (unit-count-equivalent unit-counts 'marine) 4)
-             (>= (bldg-count-equivalent ready-bldg-counts 'barracks) 2))
+         (or (>= (tb# 'bunker) 1) (>= (u# 'marine) 4) (>= (rb# 'barracks) 2))
          (>= gas 50)))
-  ;; L63 (`#1704` < 4:30 TvT Reaper Hold): Unlock Factory #1 (for Hellions!) once gas >= 100
-  ;; and either Bunker #1 or >= 2 Marines exist, and don't stall Orbital Command once Bunker #1
-  ;; or Hellion #1 is already up!
   (define terran-early-reaper-fac1-unlock?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Terran)
          (< frame 6048)
          (>= enemy-reaper-cnt 2)
-         (= (bldg-count-equivalent total-bldg-counts 'factory) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
+         (= (tb# 'factory) 0)
+         (rb? 'barracks)
          (>= gas 100)
-         (or (>= (bldg-count-equivalent total-bldg-counts 'bunker) 1)
-             (>= (unit-count-equivalent unit-counts 'marine) 2))))
+         (or (>= (tb# 'bunker) 1) (>= (u# 'marine) 2))))
   (define terran-reaper-oc1-unlock?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Terran)
          (< frame 6048)
          (>= enemy-reaper-cnt 2)
-         (= (bldg-count-equivalent total-bldg-counts 'orbital-command) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'command-center) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-         (or (>= (bldg-count-equivalent total-bldg-counts 'bunker) 1)
-             (>= (unit-count-equivalent unit-counts 'hellion) 1))
-         (>= (unit-count-equivalent unit-counts 'marine) 3)
+         (= (tb# 'orbital-command) 0)
+         (rb? 'command-center)
+         (rb? 'barracks)
+         (or (>= (tb# 'bunker) 1) (>= (u# 'hellion) 1))
+         (>= (u# 'marine) 3)
          (not supply-preempt-now?)))
-  ;; Loop 65F (`#1920`/`#1923` TvT early Tank #1 lock): Hard mineral/gas lock for TvT
-  ;; Siege Tank #1 once FactoryTechLab finishes with an open Factory slot (`gas >= 100`,
-  ;; `supply-left >= 3`) so SCV/Marine/Bunker/Starport NEVER starve Tank #1!
   (define terran-tvt-tank1-hard-lock?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Terran)
@@ -7420,10 +6780,9 @@
          (not (and (< frame 6048)
                    (>= enemy-reaper-cnt 3)
                    (not terran-early-tvt-mass-reaper-stabilized?)))
-         (= (unit-count-equivalent unit-counts 'siege-tank) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0)
-         (or (not (hash? open-facility-slots))
-             (> (hash-ref open-facility-slots 'factory 0) 0))
+         (= (u# 'siege-tank) 0)
+         (rb? 'factory-techlab)
+         (slot-open? 'factory)
          (>= gas 100)
          (>= supply-left 3)
          (not supply-preempt-now?)))
@@ -7440,17 +6799,13 @@
          (or (and terran-early-proxy-ground-rush-due?
                   (or (memq nsym '(factory barracks-techlab engineering-bay
                                    starport factory-techlab barracks-reactor armory))
-                      ;; Loop 64B (`#1811`/`#1812`): Never defer OC #1 once >= 2 Marines exist,
-                      ;; nor Natural CC #2 when minerals >= 350 & not under-attack?!
-                      (and (eq? nsym 'orbital-command)
-                           (< (unit-count-equivalent unit-counts 'marine) 2))
+                      (and (eq? nsym 'orbital-command) (< (u# 'marine) 2))
                       (and (eq? nsym 'command-center)
                            (<= total-townhalls-incl-pending 1)
                            (not (and (>= minerals 350) (not under-attack?))))))
              (and terran-early-tvt-mass-reaper-defer-tech?
                   (or (memq nsym '(engineering-bay factory-techlab barracks-techlab armory))
-                      (and (eq? nsym 'factory)
-                           (>= (bldg-count-equivalent total-bldg-counts 'factory) 1))
+                      (and (eq? nsym 'factory) (>= (tb# 'factory) 1))
                       (and (eq? nsym 'barracks-reactor)
                            (not (and terran-rush-survival-rax-reactor-due? (>= minerals 150))))))
              (and terran-early-ground-rush-survival-due?
@@ -7458,26 +6813,19 @@
                       (memq nsym '(starport viking-fighter factory-techlab
                                    engineering-bay marauder widow-mine barracks-techlab
                                    stimpack combat-shield concussive-shells armory))
-                      (and (eq? nsym 'orbital-command)
-                           (= (bldg-count-equivalent total-bldg-counts 'bunker) 0)
-                           (= (unit-count-equivalent unit-counts 'hellion) 0))
+                      (and (eq? nsym 'orbital-command) (= (tb# 'bunker) 0) (= (u# 'hellion) 0))
                       (and (eq? nsym 'cyclone)
-                           (< (unit-count-equivalent unit-counts 'hellion) 4)
+                           (< (u# 'hellion) 4)
                            (< minerals 200))
-                      (and (eq? nsym 'refinery)
-                           (>= (bldg-count-equivalent total-bldg-counts 'refinery) 1))
+                      (and (eq? nsym 'refinery) (>= (tb# 'refinery) 1))
                       (and (eq? nsym 'barracks)
-                           (>= (bldg-count-equivalent total-bldg-counts 'barracks) 1)
-                           (= (bldg-count-equivalent total-bldg-counts 'bunker) 0)
+                           (>= (tb# 'barracks) 1)
+                           (= (tb# 'bunker) 0)
                            (< minerals 225)))))))
-  ;; W10-P0-1-belief + W11-P0-1-belief: Zerg/Terran/Protoss cloaked & real air-harass defense goals (#22/#24/#52/#53/#54)
   (define zerg-suppress-spine-vs-air?
     (and (eq? race 'Zerg)
          (or enemy-air-dominant?
              (and (>= enemy-banshee-cnt 2) (< enemy-ground-combat-cnt 4)))))
-  ;; L23-P0-2 (`#25` 40t, `#19` 45t): Track enemy ground combat supply so SporeCrawler never
-  ;; holds high-priority escrow starving Roach/Queen/Zergling during active ground fights,
-  ;; and track enemy capital-air count for Corruptor > Hydra priority (`#28` `Tempest:26`).
   (define enemy-ground-combat-supply
     (for/sum ([pair (in-list '((zealot . 2) (stalker . 2) (adept . 2) (sentry . 2)
                                (immortal . 4) (colossus . 6) (archon . 4) (high-templar . 2)
@@ -7486,14 +6834,7 @@
                                (widow-mine . 2) (cyclone . 3) (siege-tank . 3) (thor . 6) (ghost . 2)
                                (zergling . 0.5) (baneling . 0.5) (roach . 2) (ravager . 3)
                                (hydralisk . 2) (lurker . 3) (ultralisk . 6)))])
-      (* (cdr pair) (unit-count-equivalent enemy-u-counts (car pair)))))
-  ;; L34-P0-2 + L40-P0-2a (`#73 ZvP/Random who` DT@239s, `#25 ZvT onlyfans` Banshee@252s):
-  ;; Schedule 1 proactive `spore-crawler` per base (max 2) starting at `frame >= 4928` (`3:40`)
-  ;; vs Protoss/Random/Unknown (or `frame >= 5264` [`3:55`] vs blind Terran, preserving W34 f=5000)
-  ;; when Lair is not yet ready & `overseers == 0` (non-blocking `blk = #f`, never under early rush crisis).
-  ;; ALSO trigger `zerg-reactive-cloak-spore-due?` IMMEDIATELY (any frame, even if Lair just finished
-  ;; while `overseers == 0`) upon scouting cloak/air-harass tech (`starport`, `starport-techlab`,
-  ;; `twilight-council`, `dark-shrine`, `warp-prism`, `stargate`)!
+      (* (cdr pair) (eu# (car pair)))))
   (define zerg-zvp-proactive-spore-due?
     (and (eq? race 'Zerg)
          (or (and (memq enemy-race '(Protoss Random Unknown)) (>= frame 4928))
@@ -7501,10 +6842,9 @@
                   (>= frame 5264)
                   (<= enemy-ground-combat-supply 8.0)))
          (not has-lair-or-hive-ready?)
-         (= (unit-count-equivalent unit-counts 'overseer) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-         (< (bldg-count-equivalent total-bldg-counts 'spore-crawler)
-            (min 2 (max 1 active-bases)))
+         (= (u# 'overseer) 0)
+         (rb? 'spawning-pool)
+         (< (tb# 'spore-crawler) (min 2 (max 1 active-bases)))
          (not under-early-rush-crisis?)
          (not early-rush-override-active?)
          (not early-ling-rush-defense-active?)
@@ -7513,30 +6853,26 @@
                    (< army-supply (max 8 enemy-ground-combat-supply))))))
   (define zerg-reactive-cloak-spore-due?
     (and (eq? race 'Zerg)
-         (= (unit-count-equivalent unit-counts 'overseer) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-         (< (bldg-count-equivalent total-bldg-counts 'spore-crawler)
-            (min 2 (max 1 active-bases)))
-         (or (> (bldg-count-equivalent enemy-b-counts 'starport-techlab) 0)
-             (> (bldg-count-equivalent enemy-b-counts 'starport) 0)
-             (> (bldg-count-equivalent enemy-b-counts 'twilight-council) 0)
-             (> (bldg-count-equivalent enemy-b-counts 'dark-shrine) 0)
-             (> (bldg-count-equivalent enemy-b-counts 'stargate) 0)
-             (> (unit-count-equivalent enemy-u-counts 'warp-prism) 0)
-             (> (unit-count-equivalent enemy-u-counts 'warp-prism-phasing) 0))
+         (= (u# 'overseer) 0)
+         (rb? 'spawning-pool)
+         (< (tb# 'spore-crawler) (min 2 (max 1 active-bases)))
+         (or (eb? 'starport-techlab)
+             (eb? 'starport)
+             (eb? 'twilight-council)
+             (eb? 'dark-shrine)
+             (eb? 'stargate)
+             (eu? 'warp-prism)
+             (eu? 'warp-prism-phasing))
          (not under-early-rush-crisis?)
          (not early-rush-override-active?)
          (not early-ling-rush-defense-active?)
          (not (and under-attack? (< army-supply 8) (>= enemy-ground-combat-supply 8.0)))))
-  ;; L61 (`#1615`/`#1618` `#25 ZvT onlyfans` Banshee:10 w/ Lair@302s & 0 Spores):
-  ;; Against Terran, force 1 emergency Spore Crawler (`u >= 1190, blk = #t`) at `>= 4:45` (`6384f`)
-  ;; if Banshee or StarportTechLab is scouted, OR at `>= 5:00` (`6720f`) if Lair is still incomplete!
   (define zerg-zvt-late-lair-emergency-spore-due?
     (and (eq? race 'Zerg)
          (eq? enemy-race 'Terran)
-         (= (bldg-count-equivalent total-bldg-counts 'spore-crawler) 0)
-         (= (unit-count-equivalent unit-counts 'overseer) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
+         (= (tb# 'spore-crawler) 0)
+         (= (u# 'overseer) 0)
+         (rb? 'spawning-pool)
          (not under-early-rush-crisis?)
          (not early-rush-override-active?)
          (not early-ling-rush-defense-active?)
@@ -7550,68 +6886,42 @@
          (not zerg-zvp-proactive-spore-due?)
          (not zerg-reactive-cloak-spore-due?)
          (not zerg-zvt-late-lair-emergency-spore-due?)
-         (or (>= (bldg-count-equivalent total-bldg-counts 'spore-crawler) (max 1 active-bases))
+         (or (>= (tb# 'spore-crawler) (max 1 active-bases))
              (and (>= enemy-ground-combat-supply 4.0)
                   (not (and (or enemy-cloaked-threat-active?
                                 zerg-zvt-banshee-aa-rush?
                                 (>= enemy-banshee-cnt 1))
-                            (or (= (unit-count-equivalent unit-counts 'overseer) 0)
-                                zerg-zvt-banshee-aa-rush?
-                                (>= enemy-banshee-cnt 1))
-                            (< (bldg-count-equivalent total-bldg-counts 'spore-crawler)
-                               (min 2 (max 1 active-bases)))))))))
-  (define enemy-cap-air-cnt
-    (+ (unit-count-equivalent enemy-u-counts 'tempest)
-       (unit-count-equivalent enemy-u-counts 'carrier)
-       (unit-count-equivalent enemy-u-counts 'battlecruiser)
-       (unit-count-equivalent enemy-u-counts 'mothership)
-       (unit-count-equivalent enemy-u-counts 'brood-lord)))
-  ;; L30-P0-2 (`#10` 19 Corruptors vs 7 Phoenix, `#42` 8 Corruptors vs Bio+Medivac):
-  ;; Exclude Medivac-only air from triggering Corruptors; hard-cap Corruptors <= max(6, ceil(1.2 * enemy-combat-air))!
-  (define enemy-corruptor-target-cnt
-    (+ enemy-air-combat-cnt
-       (unit-count-equivalent enemy-u-counts 'colossus)))
+                            (or (= (u# 'overseer) 0) zerg-zvt-banshee-aa-rush? (>= enemy-banshee-cnt 1))
+                            (< (tb# 'spore-crawler) (min 2 (max 1 active-bases)))))))))
+  (define enemy-cap-air-cnt (eu#sum 'tempest 'carrier 'battlecruiser 'mothership 'brood-lord))
+  (define enemy-corruptor-target-cnt (+ enemy-air-combat-cnt (eu# 'colossus)))
   (define zerg-medivac-only-air?
     (and (= enemy-corruptor-target-cnt 0)
          (not enemy-cap-air?)
          (not opp-cap-air-override?)
          (not enemy-bc-present?)
          (not enemy-heavy-cap-air?)
-         (= (bldg-count-equivalent enemy-b-counts 'stargate) 0)
-         (= (bldg-count-equivalent enemy-b-counts 'fleet-beacon) 0)
-         (= (bldg-count-equivalent enemy-b-counts 'spire) 0)
-         (= (bldg-count-equivalent enemy-b-counts 'greater-spire) 0)
-         (= (bldg-count-equivalent enemy-b-counts 'fusion-core) 0)
-         (or (> (unit-count-equivalent enemy-u-counts 'medivac) 0)
-             (> (unit-count-equivalent enemy-u-counts 'warp-prism) 0)
-             (> enemy-ground-combat-cnt 0)
-             (not eff-req-aa?))))
-  ;; L45/L46-P0-2b (Live Prod `#5138613` ZvT vs 92 Vikings & `#5138315` ZvP vs 45 Stalkers / 8 Observers):
-  ;; Hard-cap ZvT Corruptors <= 12 unless enemy has >= 2 Battlecruisers OR >= 4 Liberators,
-  ;; AND hard-cap ZvP Corruptors <= 12 unless enemy has >= 2 Carriers/Tempests/VoidRays/Mothership!
+         (= (eb# 'stargate) 0)
+         (= (eb# 'fleet-beacon) 0)
+         (= (eb# 'spire) 0)
+         (= (eb# 'greater-spire) 0)
+         (= (eb# 'fusion-core) 0)
+         (or (eu? 'medivac) (eu? 'warp-prism) (> enemy-ground-combat-cnt 0) (not eff-req-aa?))))
   (define zerg-zvt-heavy-air-present?
     (and (eq? race 'Zerg)
          (eq? enemy-race 'Terran)
-         (or (>= (unit-count-equivalent enemy-u-counts 'battlecruiser) 2)
-             (>= (unit-count-equivalent enemy-u-counts 'liberator) 4))))
+         (or (>= (eu# 'battlecruiser) 2) (>= (eu# 'liberator) 4))))
   (define zerg-zvp-cap-air-present?
     (and (eq? race 'Zerg)
          (eq? enemy-race 'Protoss)
-         (>= (+ (unit-count-equivalent enemy-u-counts 'carrier)
-                (unit-count-equivalent enemy-u-counts 'tempest)
-                (unit-count-equivalent enemy-u-counts 'void-ray)
-                (unit-count-equivalent enemy-u-counts 'voidray)
-                (unit-count-equivalent enemy-u-counts 'mothership))
-             2)))
+         (>= (eu#sum 'carrier 'tempest 'void-ray 'voidray 'mothership) 2)))
   (define zerg-corruptor-hard-cap
     (let ([raw-cap
            (cond
-             [(and zerg-anti-tank-comp-due?
-                   (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0))
+             [(and zerg-anti-tank-comp-due? (rb? 'greater-spire))
               (max 6 (min 16 (inexact->exact (ceiling (* 1.2 (max enemy-corruptor-target-cnt enemy-cap-air-cnt))))))]
              [zerg-medivac-only-air? 0]
-             [(or enemy-cap-air? opp-cap-air-override? enemy-bc-present? enemy-heavy-cap-air?
-                  (> (bldg-count-equivalent enemy-b-counts 'fleet-beacon) 0))
+             [(or enemy-cap-air? opp-cap-air-override? enemy-bc-present? enemy-heavy-cap-air? (eb? 'fleet-beacon))
               (min (if (>= enemy-cap-air-cnt 10) 24 18)
                    (max 8 (inexact->exact (ceiling (* 1.3 (max enemy-corruptor-target-cnt enemy-cap-air-cnt))))))]
              [(> enemy-corruptor-target-cnt 0)
@@ -7628,9 +6938,7 @@
               (not zerg-zvp-cap-air-present?))
          (min 12 raw-cap)]
         [else raw-cap])))
-  (define zerg-corruptor-capped?
-    (and (eq? race 'Zerg)
-         (>= (unit-count-equivalent unit-counts 'corruptor) zerg-corruptor-hard-cap)))
+  (define zerg-corruptor-capped? (and (eq? race 'Zerg) (>= (u# 'corruptor) zerg-corruptor-hard-cap)))
   (define zerg-cap-air-corruptor-target zerg-corruptor-hard-cap)
   (define zerg-skytoss-cap-confirmed?
     (and (eq? race 'Zerg)
@@ -7638,43 +6946,35 @@
              opp-cap-air-override?
              enemy-bc-present?
              enemy-heavy-cap-air?
-             (> (bldg-count-equivalent enemy-b-counts 'fleet-beacon) 0)
-             (>= (bldg-count-equivalent enemy-b-counts 'stargate) 2)
-             (and (>= (+ (unit-count-equivalent enemy-u-counts 'void-ray)
-                         (unit-count-equivalent enemy-u-counts 'voidray))
-                      2)
-                  (> (bldg-count-equivalent enemy-b-counts 'stargate) 0)))))
+             (eb? 'fleet-beacon)
+             (>= (eb# 'stargate) 2)
+             (and (>= (+ (eu# 'void-ray) (eu# 'voidray)) 2) (eb? 'stargate)))))
   (define zerg-cap-air-corruptor-priority-due?
     (and (eq? race 'Zerg)
          (not zerg-corruptor-capped?)
          zerg-skytoss-cap-confirmed?
-         (or (> (bldg-count-equivalent ready-bldg-counts 'spire) 0)
-             (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0))
-         (< (unit-count-equivalent unit-counts 'corruptor) zerg-cap-air-corruptor-target)
+         (spire-ready?)
+         (< (u# 'corruptor) zerg-cap-air-corruptor-target)
          (or (not (hash? open-facility-slots)) (> open-larva-cnt 0))))
   (define zerg-cloak-air-spore-due?
     (and (eq? race 'Zerg)
          (not zerg-spore-demoted-now?)
          (or zerg-cloaked-air-crisis? enemy-cloaked-threat-active?)
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-         (< (bldg-count-equivalent total-bldg-counts 'spore-crawler)
+         (rb? 'spawning-pool)
+         (< (tb# 'spore-crawler)
             (min (max 1 active-bases)
                  (if (or has-lair-or-hive-ready? zerg-zvt-banshee-aa-rush?)
                      active-bases
                      (min active-bases 2))))))
-  ;; W11-P0-2-belief (#8/#14): Keep Barracks #1 pumping continuous Marines when army-supply < 8!
-  ;; Never starve an imminent Supply Depot when supply-left <= 3 & pending-supply == 0 (preserves <6% SupBlk ATH!).
   (define terran-early-marine-pump-due?
     (and (eq? race 'Terran)
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-         (or (not (hash? open-facility-slots))
-             (> (hash-ref open-facility-slots 'barracks 0) 0))
+         (rb? 'barracks)
+         (slot-open? 'barracks)
          (< army-supply 8)
          (>= supply-left 1)
          (or (>= supply-left 3) (> pending-supply 0) under-attack?)
          (not supply-preempt-now?)
          (not (and early-nat-exp-window? (>= minerals 325) (not under-attack?) (<= enemy-threat-supply 0)))))
-  ;; W11-P0-2-belief (#2): Never let cyclone/viking-fighter starve 3rd CommandCenter when active-bases < 3 & frame >= 6048!
   (define terran-need-3rd-cc-over-tech-air?
     (and (eq? race 'Terran)
          (< total-townhalls-incl-pending 3)
@@ -7682,10 +6982,9 @@
          (not under-attack?)
          (not enemy-cap-air?)
          (not enemy-air-dominated-now?)))
-  ;; W12-P0-2-belief (#15/#24): Narrow Zealot suppression strictly to >=3 ready Gateways, >=100G, <150M!
   (define protoss-gas-rich-suppress-zealot?
     (and (eq? race 'Protoss)
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
+         (rb? 'cybernetics-core)
          (>= ready-protoss-gateways 3)
          (>= gas 100)
          (not pvz-early-ling-zealot-pump?)
@@ -7696,71 +6995,49 @@
                        (memq 'charge pending-upgrades)
                        (memq 'zealot-charge researched-upgrades)
                        (memq 'zealot-charge pending-upgrades))
-                   (< (unit-count-equivalent unit-counts 'zealot) 10)
+                   (< (u# 'zealot) 10)
                    (not enemy-air-dominant?)
                    (not enemy-heavy-cap-air?)))
          (not (and (eq? enemy-race 'Zerg) (< frame 3600) (< army-supply 6)))))
-  ;; W16-P1-1a + L19-P0-2 (`#5136357`, `#43 ZvP` `Tempest:26`): Lock `spire@1660` once Capital Air is latched
-  ;; whenever HydraDen exists OR Spire is funded/nearly funded (`>=180M & >=180G`, or BC `>=150M/150G`),
-  ;; stopping `hydralisk-den` ping-pong while preserving W12 `z-28-hydraden-before-spire` (120M/160G)!
   (define zerg-skytoss-cap-direct?
-    (and (eq? race 'Zerg)
-         (or (> (unit-count-equivalent enemy-u-counts 'tempest) 0)
-             (> (unit-count-equivalent enemy-u-counts 'carrier) 0)
-             (> (unit-count-equivalent enemy-u-counts 'mothership) 0)
-             (> (bldg-count-equivalent enemy-b-counts 'fleet-beacon) 0))))
+    (and (eq? race 'Zerg) (or (eu? 'tempest) (eu? 'carrier) (eu? 'mothership) (eb? 'fleet-beacon))))
   (define spire-min (sc2-min-cost 'spire 200))
   (define spire-gas (sc2-gas-cost 'spire 200))
   (define zerg-cap-air-spire-due?
     (and (eq? race 'Zerg)
          has-lair-or-hive-ready?
          zerg-skytoss-cap-confirmed?
-         ;; L30-P0-2 (`#19 ZvP` Phoenix+VoidRay): Never let Spire escrow starve Hydralisks (<12)
-         ;; when enemy has ONLY non-capital Stargate air (0 Carrier/Tempest/BC/Mothership/FleetBeacon)!
          (not (and zerg-stargate-mass-air-active?
                    (= enemy-cap-air-cnt 0)
                    (not enemy-bc-present?)
-                   (= (bldg-count-equivalent enemy-b-counts 'fleet-beacon) 0)
-                   (= (bldg-count-equivalent enemy-b-counts 'fusion-core) 0)
-                   (< (unit-count-equivalent unit-counts 'hydralisk) zerg-mass-air-hydra-target)
+                   (= (eb# 'fleet-beacon) 0)
+                   (= (eb# 'fusion-core) 0)
+                   (< (u# 'hydralisk) zerg-mass-air-hydra-target)
                    (not (and (>= minerals spire-min) (>= gas spire-gas)))))
-         (= (bldg-count-equivalent total-bldg-counts 'spire) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'greater-spire) 0)
-         (or (> (bldg-count-equivalent total-bldg-counts 'hydralisk-den) 0)
+         (= (tb# 'spire) 0)
+         (= (tb# 'greater-spire) 0)
+         (or (tb? 'hydralisk-den)
              (and (>= minerals (min 180 spire-min)) (>= gas (min 180 spire-gas)))
              (and enemy-bc-present? (>= minerals (min 150 spire-min)) (>= gas (min 150 spire-gas)))
-             ;; L40-P0-2b (`#31 ZvP` Tempest:13@276s -> Spire@467s 3m11s late):
-             ;; Lock Spire immediately on >=1 Tempest/Carrier/Mothership/FleetBeacon (even at 90M/166G!),
-             ;; while preserving W12 `z-28-hydraden-before-spire` (120M/160G immediate HydraDen drop).
              (and zerg-skytoss-cap-direct?
-                  (not (and (= (bldg-count-equivalent total-bldg-counts 'hydralisk-den) 0)
+                  (not (and (= (tb# 'hydralisk-den) 0)
                             (>= minerals 100) (< minerals 180)
                             (>= gas 100) (< gas 180)))))))
-  ;; L39-P0-2d (`#31/#58 ZvP` 14-29 Tempests `1,530M/21G`, `SpireDrop 3 -> 0`):
-  ;; While Skytoss/Capital Air is confirmed & Spire is due/building OR ready with < target Corruptors,
-  ;; protect Spire (200G) / Corruptor (100G) gas floor EVEN ON 0-Larva frames against Hydralisk/Roach/
-  ;; Ravager/Baneling/Lurker/ground-upgrade gas drain!
   (define zerg-cap-air-corruptor-gas-guard?
     (and zerg-skytoss-cap-confirmed?
          has-lair-or-hive-ready?
          (not zerg-corruptor-capped?)
-         (or zerg-cap-air-spire-due?
-             (and (or (> (bldg-count-equivalent total-bldg-counts 'spire) 0)
-                      (> (bldg-count-equivalent total-bldg-counts 'greater-spire) 0))
-                  (< (unit-count-equivalent unit-counts 'corruptor) zerg-cap-air-corruptor-target)))))
-  ;; L41-P0-2c (`#49/#73` SpireDrop post-Lair-loss): Immediately re-morph Lair (u >= 920..1260 via keep-lair-aa?)
-  ;; on any surviving ready Hatchery whenever Stargate/Tempest/VoidRay/Carrier/FleetBeacon is confirmed & Lair/Hive == 0!
+         (or zerg-cap-air-spire-due? (and (spire-total?) (< (u# 'corruptor) zerg-cap-air-corruptor-target)))))
   (define zerg-air-lair-remorph-due?
     (and (eq? race 'Zerg)
-         (= (bldg-count-equivalent total-bldg-counts 'lair) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'hive) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'hatchery) 0)
+         (= (tb# 'lair) 0)
+         (= (tb# 'hive) 0)
+         (rb? 'spawning-pool)
+         (rb? 'hatchery)
          (or zerg-skytoss-cap-confirmed?
              zerg-skytoss-cap-direct?
-             (> (bldg-count-equivalent enemy-b-counts 'stargate) 0)
-             (> (+ (unit-count-equivalent enemy-u-counts 'void-ray)
-                   (unit-count-equivalent enemy-u-counts 'voidray)) 0))))
+             (eb? 'stargate)
+             (> (+ (eu# 'void-ray) (eu# 'voidray)) 0))))
   (define (zerg-cap-air-defer-gas-drain-sym? nsym)
     (and (or (and zerg-cap-air-corruptor-gas-guard?
                   (< gas (if zerg-cap-air-spire-due? (+ spire-gas 50) 175)))
@@ -7769,30 +7046,26 @@
                   (or (>= gas 50) (< enemy-ground-combat-supply 16.0))))
          (not (memq nsym '(spire greater-spire corruptor lair overlord overseer
                            spore-crawler extractor queen hatchery zergling)))
-         (not (and (>= (unit-count-equivalent unit-counts 'corruptor) 6)
+         (not (and (>= (u# 'corruptor) 6)
                    (memq nsym '(zerg-flyer-weapons-1 zerg-flyer-weapons-2 zerg-flyer-weapons-3
                                 zerg-flyer-armor-1 zerg-flyer-armor-2 zerg-flyer-armor-3
                                 infestation-pit hive viper))))
          (let ([nd (lookup-sc2-tech-node nsym)])
            (and nd (> (sc2-tech-node-gas-cost nd) 0)))))
-  ;; W12-P0-4-belief (#28): Build HydraliskDen IMMEDIATELY on Lair finish vs Air threats before Spire!
   (define zerg-air-hydraden-before-spire?
     (and (eq? race 'Zerg)
          has-lair-or-hive-ready?
          (not zerg-cap-air-spire-due?)
          (not zerg-cap-air-corruptor-priority-due?)
-         (= (bldg-count-equivalent total-bldg-counts 'hydralisk-den) 0)
+         (= (tb# 'hydralisk-den) 0)
          (or zerg-cloaked-air-crisis? enemy-cap-air? opp-cap-air-override? eff-req-aa?)))
-  ;; W12-P0-4-belief (#16) + L26-P0-2 (#10 ZvP 3m starve -> W!, #34 ZvZ rush tech gate):
-  ;; Immediately rebuild/build RoachWarren #1 (`u >= 525.0, blk = #t` strictly ABOVE `drone@498.0`)
-  ;; once >= 24 workers & frame >= 3360 (2:30) with ready SpawningPool & 0 RoachWarrens (not under ZvZ breach)!
   (define zerg-rebuild-t15-tech-due?
     (and (eq? race 'Zerg)
          (not zerg-zvz-rush-suppress-t15-tech?)
          (not zerg-banshee-suppress-ground-t15-tech?)
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'roach-warren) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'baneling-nest) 0)
+         (rb? 'spawning-pool)
+         (= (tb# 'roach-warren) 0)
+         (= (tb# 'baneling-nest) 0)
          (>= frame 4480)
          (>= workers 22)
          (not under-early-rush-crisis?)
@@ -7800,56 +7073,34 @@
          (not enemy-air-dominant?)
          (not opp-cap-air-override?)
          (or (>= active-bases 2) (>= frame 6048))))
-  ;; L27/L33/L34-P0-2 (`#10 ZvP`, `#52 zig-reapers`, `#64 Clicadinha`, `#01 ZvZ`):
-  ;; Require GENUINE early ranged/harass pressure (`>= 2` Reapers/Hellions OR `>= 3` Adepts/Stalkers/Marines/Roaches)
-  ;; — NEVER trigger on a single 1-unit scout! Escalate RW to `740.0` ONLY under genuine `>= 2` Reaper/Hellion harass;
-  ;; normal 2-base RW stays `525–555` so it NEVER preempts Hatch #2 or starves `< 28` Drones!
   (define zerg-enemy-fast-harass-pressure?
-    (and (eq? race 'Zerg)
-         (>= (+ (unit-count-equivalent enemy-u-counts 'reaper)
-                (unit-count-equivalent enemy-u-counts 'hellion))
-             2)))
+    (and (eq? race 'Zerg) (>= (+ (eu# 'reaper) (eu# 'hellion)) 2)))
   (define zerg-enemy-early-ranged-harass?
     (and (eq? race 'Zerg)
          (or zerg-enemy-fast-harass-pressure?
-             (>= (for/sum ([u (in-list '(adept stalker marine roach))])
-                   (unit-count-equivalent enemy-u-counts u))
-                 3))))
+             (>= (for/sum ([u (in-list '(adept stalker marine roach))]) (eu# u)) 3))))
   (define zerg-2base-rw-allowed-with-bn?
     (and (eq? race 'Zerg)
          (or (and (>= frame 4032) (>= workers 26))
              (and zerg-enemy-early-ranged-harass? (>= frame 3360) (>= workers 20)))
-         ;; L58 (#37 norman): Never force RoachWarren on top of an existing BanelingNest
-         ;; once HydraliskDen/Spire is started/ready (Ling-Bane-Hydra/Muta committed!)
-         ;; OR while actively under a major attack on < 3 bases / < 24 army!
-         (= (bldg-count-equivalent total-bldg-counts 'hydralisk-den) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'spire) 0)
+         (= (tb# 'hydralisk-den) 0)
+         (= (tb# 'spire) 0)
          (not (and under-attack? (> enemy-threat-supply 0)
                    (or (< active-bases 3) (< army-supply 24))
                    (or (not zerg-enemy-early-ranged-harass?)
                        (>= enemy-threat-supply 12)
                        (>= frame 5376))))
          (not zerg-zvz-rush-suppress-t15-tech?)))
-  ;; L51-1D (`#61 ZvT` 4m `ESCROW_LOCKOUT(roach-warren, 465M)`) + L58 (`#37 norman` ZvP):
-  ;; Once ZvT/ZvP already has BOTH BanelingNest and HydraliskDen (started or ready — Ling-Bane-Hydra active!),
-  ;; drop mandatory RoachWarren priority & escrow lock so it never starves Banelings/Hydras!
   (define zerg-zvt-skip-rw-when-bn-hydra-ready?
     (and (eq? race 'Zerg)
          (memq enemy-race '(Terran Protoss))
-         (> (bldg-count-equivalent total-bldg-counts 'baneling-nest) 0)
-         (> (bldg-count-equivalent total-bldg-counts 'hydralisk-den) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'roach-warren) 0)))
-  ;; Loop 82 Track C: Scout-triggered macro-transition punish vs unwalled opponents.
-  ;; Protoss (`PvZ`, `PvP`, `PvT`): train 2 Adepts vs Z/P (44 >= 40 HP 1-volley worker kill)
-  ;; or 3 Adepts vs open Terran (66 >= 45 HP 1-volley SCV kill) in 1:45..4:30 (`2352..6048f`),
-  ;; strictly capped at 2/3 total Adepts produced and never cutting Natural Nexus or Probes.
-  ;; Zerg (`ZvP`, `ZvT`): train hard-capped 14-16 Speedlings in 2:00..4:15 (`2688..5712f`)
-  ;; once Spawning Pool is ready and Metabolic Boost is started/ready, keeping 2-base Queen
-  ;; and Speed intact, then immediately resuming Drones and 3rd Hatchery.
+         (tb? 'baneling-nest)
+         (tb? 'hydralisk-den)
+         (= (tb# 'roach-warren) 0)))
   (define protoss-unwalled-adept-target-cnt
     (protoss-unwalled-adept-target enemy-race))
   (define protoss-total-adepts-so-far
-    (max (unit-count-equivalent unit-counts 'adept)
+    (max (u# 'adept)
          (if (exact-nonnegative-integer? ws-total-adepts-produced)
              ws-total-adepts-produced
              0)))
@@ -7866,7 +7117,7 @@
          (not pvz-early-ling-flood-active?)
          (not early-proxy-marauder-rush-active?)
          (not pvt-fast-kiter-threat?)
-         (< (unit-count-equivalent enemy-u-counts 'reaper) 2)
+         (< (eu# 'reaper) 2)
          (= enemy-air-combat-cnt 0)
          (not protoss-early-rush-zealot-first?)
          (not protoss-early-breach-zealot-due?)
@@ -7877,10 +7128,8 @@
          (not supply-preempt-now?)))
   (define protoss-unwalled-adept-punish-due?
     (and protoss-unwalled-adept-window?
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-         (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-               (bldg-count-equivalent ready-bldg-counts 'warp-gate))
-            0)
+         (rb? 'cybernetics-core)
+         (> (ready-gw#) 0)
          (or (not (hash? open-facility-slots))
              (> open-gw-slots-live 0))
          (not early-nat-exp-window?)
@@ -7890,8 +7139,7 @@
          (>= gas 25)
          (>= supply-left 2)
          (< protoss-total-adepts-so-far protoss-unwalled-adept-target-cnt)))
-  (define zerg-cur-lings
-    (unit-count-equivalent unit-counts 'zergling))
+  (define zerg-cur-lings (u# 'zergling))
   (define zerg-total-lings-so-far
     (max zerg-cur-lings
          (if (exact-nonnegative-integer? ws-total-zerglings-produced)
@@ -7907,8 +7155,8 @@
         (memq 'zerg-ling-metabolic-boost pending-upgrades)))
   (define zerg-unwalled-choke-static-def?
     (or (> (enemy-wall-assessment-static-defense-count ws-enemy-wall-assessment) 0)
-        (> (bldg-count-equivalent enemy-b-counts 'photon-cannon) 0)
-        (> (bldg-count-equivalent enemy-b-counts 'bunker) 0)))
+        (eb? 'photon-cannon)
+        (eb? 'bunker)))
   (define zerg-unwalled-punish-eligible?
     (and (eq? race 'Zerg)
          (memq enemy-race '(Protoss Terran))
@@ -7931,14 +7179,13 @@
          (not supply-preempt-now?)))
   (define zerg-unwalled-speed-upgrade-due?
     (and zerg-unwalled-punish-eligible?
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
+         (rb? 'spawning-pool)
          (not zerg-metabolic-boost-started-or-ready?)
          (>= gas 75)
-         (or (not (hash? open-facility-slots))
-             (> (hash-ref open-facility-slots 'spawning-pool 0) 0))))
+         (slot-open? 'spawning-pool)))
   (define zerg-unwalled-speedling-punish-due?
     (and zerg-unwalled-punish-eligible?
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
+         (rb? 'spawning-pool)
          zerg-metabolic-boost-started-or-ready?
          (>= supply-left 1)
          (or (not (hash? open-facility-slots))
@@ -7953,14 +7200,12 @@
          (not zerg-zvt-skip-rw-when-bn-hydra-ready?)
          (not zerg-zvz-rush-suppress-t15-tech?)
          (not zerg-banshee-suppress-ground-t15-tech?)
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'roach-warren) 0)
-         (or (>= active-bases 3)
-             (= (bldg-count-equivalent total-bldg-counts 'baneling-nest) 0)
-             zerg-2base-rw-allowed-with-bn?)
+         (rb? 'spawning-pool)
+         (= (tb# 'roach-warren) 0)
+         (or (>= active-bases 3) (= (tb# 'baneling-nest) 0) zerg-2base-rw-allowed-with-bn?)
          (>= workers (if zerg-enemy-early-ranged-harass? 20 24))
          (>= frame 3360)
-         (or (>= (unit-count-equivalent unit-counts 'queen) (min 2 active-bases))
+         (or (>= (u# 'queen) (min 2 active-bases))
              (>= frame 4480)
              zerg-enemy-early-ranged-harass?)
          (or zerg-enemy-early-ranged-harass?
@@ -7976,16 +7221,15 @@
              (not zerg-cap-air-spire-due?)
              (not zerg-cap-air-corruptor-priority-due?)
              has-lair-or-hive-ready?
-             (= (bldg-count-equivalent total-bldg-counts 'hydralisk-den) 0)
-             (= (bldg-count-equivalent total-bldg-counts 'spire) 0))))
+             (= (tb# 'hydralisk-den) 0)
+             (= (tb# 'spire) 0))))
   (define zerg-cloak-air-aa-unit-sym
     (cond
       [(and (or enemy-cap-air? opp-cap-air-override? enemy-bc-present?)
             (not zerg-corruptor-capped?)
-            (or (> (bldg-count-equivalent ready-bldg-counts 'spire) 0)
-                (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0)))
+            (spire-ready?))
        'corruptor]
-      [(> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0)
+      [(rb? 'hydralisk-den)
        'hydralisk]
       [else 'corruptor]))
   (define zerg-cloak-air-aa-unit-due?
@@ -7994,30 +7238,16 @@
          (or (not (eq? zerg-cloak-air-aa-unit-sym 'corruptor))
              (not zerg-corruptor-capped?))
          (or (not (eq? zerg-cloak-air-aa-unit-sym 'hydralisk))
-             (< (unit-count-equivalent unit-counts 'hydralisk)
+             (< (u# 'hydralisk)
                 (if zerg-mass-banshee-escalation?
                     zerg-mass-banshee-aa-target
                     (min 16 (max 8 (* 2 (max 1 enemy-real-air-harass-cnt enemy-air-combat-cnt)))))))
-         (or (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0)
-             (> (bldg-count-equivalent ready-bldg-counts 'spire) 0)
-             (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0))
+         (or (rb? 'hydralisk-den) (rb? 'spire) (rb? 'greater-spire))
          (or (not (hash? open-facility-slots)) (> open-larva-cnt 0))))
   (define zerg-cloak-air-queen-due?
-    (and zerg-cloaked-air-crisis?
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-         (< (unit-count-equivalent unit-counts 'queen) desired-queens)))
-  ;; W17-P0-2a-belief (`#1 Z v titania`):
-  ;; 1) Never let `lair@1260` / `spore-crawler@940` escrow block ALL Zerg combat units when `minerals >= 400`
-  ;;    or `open-larva-cnt >= 8`!
-  ;; 2) When Zerg has NO ready Lair-tier AA (`hydralisk-den == 0 && spire == 0 && greater-spire == 0`)
-  ;;    AND high bank (`minerals >= 600` or `minerals >= 400 && open-larva-cnt >= 8`), NEVER let anti-air
-  ;;    unit-cap rules (`roach <= 4`, `ravager <= 1`, `zergling <= 12`, `slice15-all-suppressed-units`)
-  ;;    leave ZERO eligible combat units while Larvae rot at 14.2k M / 1k G!
+    (and zerg-cloaked-air-crisis? (rb? 'spawning-pool) (< (u# 'queen) desired-queens)))
   (define zerg-no-lair-aa-tech-ready?
-    (and (eq? race 'Zerg)
-         (= (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0)
-         (= (bldg-count-equivalent ready-bldg-counts 'spire) 0)
-         (= (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0)))
+    (and (eq? race 'Zerg) (= (rb# 'hydralisk-den) 0) (= (rb# 'spire) 0) (= (rb# 'greater-spire) 0)))
   (define zerg-high-bank-or-larva-overflow?
     (and (eq? race 'Zerg)
          (not under-early-rush-crisis?)
@@ -8030,25 +7260,12 @@
              (and (>= minerals 400)
                   (hash? open-facility-slots)
                   (>= open-larva-cnt 8)))))
-  ;; L30-P0-2 (`#41/#42` Zerg Midgame Army Calibration): Cap Zergling share once RoachWarren/HydraliskDen
-  ;; is ready so Zerg builds real Roach/Ravager/Hydra armies instead of naked Zergling waves!
   (define zerg-midgame-gas-army-cnt
     (if (eq? race 'Zerg)
-        (+ (unit-count-equivalent unit-counts 'roach)
-           (unit-count-equivalent unit-counts 'ravager)
-           (unit-count-equivalent unit-counts 'hydralisk)
-           (unit-count-equivalent unit-counts 'lurker)
-           (unit-count-equivalent unit-counts 'baneling)
-           (unit-count-equivalent unit-counts 'ultralisk)
-           (unit-count-equivalent unit-counts 'mutalisk)
-           (unit-count-equivalent unit-counts 'corruptor))
+        (u#sum 'roach 'ravager 'hydralisk 'lurker 'baneling 'ultralisk 'mutalisk 'corruptor)
         0))
-  ;; L33-P0-2 (`#34` Anti-Bio Baneling Scaling): Detect Bio-heavy Terran (`>= 12 Marines` or `>= 14 Bio`),
-  ;; unlock BanelingNest if missing, and elevate Banelings (`u >= 568`, target `12..24`) ahead of naked Lings/Roaches!
-  (define enemy-terran-marine-cnt (unit-count-equivalent enemy-u-counts 'marine))
-  (define enemy-terran-bio-cnt
-    (+ enemy-terran-marine-cnt
-       (unit-count-equivalent enemy-u-counts 'marauder)))
+  (define enemy-terran-marine-cnt (eu# 'marine))
+  (define enemy-terran-bio-cnt (+ enemy-terran-marine-cnt (eu# 'marauder)))
   (define zerg-enemy-heavy-bio?
     (and (eq? race 'Zerg)
          (or (>= enemy-terran-marine-cnt 12)
@@ -8067,27 +7284,24 @@
   (define zerg-anti-bio-baneling-nest-due?
     (and zerg-enemy-heavy-bio?
          (not zerg-banshee-suppress-ground-t15-tech?)
-         (= (bldg-count-equivalent total-bldg-counts 'baneling-nest) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
+         (= (tb# 'baneling-nest) 0)
+         (rb? 'spawning-pool)
          (>= workers 24)
          (not under-early-rush-crisis?)
          (not zerg-zvz-rush-suppress-t15-tech?)
          (not (and (or under-attack? (> enemy-threat-supply 0))
                    (< minerals 225)
-                   (> (+ (bldg-count-equivalent ready-bldg-counts 'roach-warren)
-                         (bldg-count-equivalent ready-bldg-counts 'hydralisk-den))
-                      0)))))
+                   (> (+ (rb# 'roach-warren) (rb# 'hydralisk-den)) 0)))))
   (define zerg-anti-bio-baneling-due?
     (and zerg-enemy-heavy-bio?
-         (> (bldg-count-equivalent ready-bldg-counts 'baneling-nest) 0)
-         (>= (unit-count-equivalent unit-counts 'zergling) 2)
-         (< (unit-count-equivalent unit-counts 'baneling) zerg-anti-bio-baneling-target)))
+         (rb? 'baneling-nest)
+         (>= (u# 'zergling) 2)
+         (< (u# 'baneling) zerg-anti-bio-baneling-target)))
   (define zerg-anti-bio-needs-morph-lings?
     (and zerg-enemy-heavy-bio?
-         (> (bldg-count-equivalent ready-bldg-counts 'baneling-nest) 0)
-         (< (unit-count-equivalent unit-counts 'baneling) zerg-anti-bio-baneling-target)
-         (< (unit-count-equivalent unit-counts 'zergling)
-            (if (>= enemy-terran-marine-cnt 18) 12 8))))
+         (rb? 'baneling-nest)
+         (< (u# 'baneling) zerg-anti-bio-baneling-target)
+         (< (u# 'zergling) (if (>= enemy-terran-marine-cnt 18) 12 8))))
   (define zerg-unwalled-speedling-cap-reached?
     (and (eq? race 'Zerg)
          (memq enemy-race '(Protoss Terran))
@@ -8102,9 +7316,6 @@
          (not early-ling-rush-defense-active?)
          (not early-worker-rush-active?)
          (not zerg-anti-bio-needs-morph-lings?)))
-  ;; L37-P0-1 (`#860`, `#34 ZvT AxeFighter` 0 Banelings vs 153 Marines w/ ready BanelingNest):
-  ;; Against >= 18 Terran Marines with ready BanelingNest, elevate Banelings (625u, blk=#t) &
-  ;; morph-lings (605u) strictly above Roach/Hydra/Drone so 12-18+ Banelings actually morph!
   (define zerg-zvt-heavy-marine-baneling-due?
     (and zerg-anti-bio-baneling-due?
          (>= enemy-terran-marine-cnt 18)
@@ -8117,31 +7328,25 @@
          (>= gas 25)
          (or (not (hash? open-facility-slots)) (> open-larva-cnt 0))
          (not supply-preempt-now?)))
-  ;; L33/L34-P0-2 (`#64/#37/#76/#19/#01` Midgame Zerg Combat-Army Floor):
-  ;; Trigger ONLY after 3-base economy is established (`workers >= 46 & active-bases >= 3`) — NEVER delay
-  ;; 3rd Hatch or `w4`/`w6` Drone saturation, NEVER escrow-lock Roach/Hydra (`blk = #f` when peaceful!),
-  ;; and keep Hatch #4 unlocked once `army-supply >= 20` OR `minerals >= 600`!
   (define zerg-midgame-combat-army-supply
     (if (eq? race 'Zerg)
-        (+ (* 0.5 (unit-count-equivalent unit-counts 'zergling))
-           (* 0.5 (unit-count-equivalent unit-counts 'baneling))
-           (* 2.0 (unit-count-equivalent unit-counts 'roach))
-           (* 3.0 (unit-count-equivalent unit-counts 'ravager))
-           (* 2.0 (unit-count-equivalent unit-counts 'hydralisk))
-           (* 3.0 (unit-count-equivalent unit-counts 'lurker))
-           (* 2.0 (unit-count-equivalent unit-counts 'mutalisk))
-           (* 2.0 (unit-count-equivalent unit-counts 'corruptor))
-           (* 6.0 (unit-count-equivalent unit-counts 'ultralisk))
-           (* 4.0 (unit-count-equivalent unit-counts 'brood-lord))
-           (* 3.0 (unit-count-equivalent unit-counts 'viper))
-           (* 2.0 (unit-count-equivalent unit-counts 'infestor))
-           (* 3.0 (unit-count-equivalent unit-counts 'swarm-host)))
+        (+ (* 0.5 (u# 'zergling))
+           (* 0.5 (u# 'baneling))
+           (* 2.0 (u# 'roach))
+           (* 3.0 (u# 'ravager))
+           (* 2.0 (u# 'hydralisk))
+           (* 3.0 (u# 'lurker))
+           (* 2.0 (u# 'mutalisk))
+           (* 2.0 (u# 'corruptor))
+           (* 6.0 (u# 'ultralisk))
+           (* 4.0 (u# 'brood-lord))
+           (* 3.0 (u# 'viper))
+           (* 2.0 (u# 'infestor))
+           (* 3.0 (u# 'swarm-host)))
         0.0))
   (define zerg-midgame-combat-supply-now
     (if (eq? race 'Zerg)
-        (max zerg-midgame-combat-army-supply
-             (max 0.0 (- (exact->inexact army-supply)
-                         (* 2.0 (unit-count-equivalent unit-counts 'queen)))))
+        (max zerg-midgame-combat-army-supply (max 0.0 (- (exact->inexact army-supply) (* 2.0 (u# 'queen)))))
         0.0))
   (define zerg-enemy-confirmed-tiny?
     (and (not under-attack?)
@@ -8159,23 +7364,17 @@
          (not under-early-rush-crisis?)
          (not enemy-air-dominated-now?)
          (not opp-cap-air-override?)
-         (or (> (bldg-count-equivalent ready-bldg-counts 'roach-warren) 0)
-             (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0)
-             (> (bldg-count-equivalent ready-bldg-counts 'baneling-nest) 0))))
+         (or (rb? 'roach-warren) (rb? 'hydralisk-den) (rb? 'baneling-nest))))
   (define zerg-midgame-floor-defer-hatch4?
     (and zerg-midgame-army-floor-due?
          (>= total-townhalls-incl-pending 3)
          (< army-supply 20)
          (< minerals 600)))
-  ;; L51-1D (`H2H #01 ZvZ` HydraDen @421s late + InfestationPit/Hive starved Hydras):
-  ;; Start ZvZ HydraliskDen earlier (~5:15-5:45 once Lair is ready, >=38 Drones, >=20 army,
-  ;; not in midgame army floor emergency, gas>=50) and defer InfestationPit (plus ZvZ Hive)
-  ;; until hydralisk >= 8 (unless gas >= 250 or cap-air)!
   (define zerg-zvz-midgame-hydraden-due?
     (and (eq? race 'Zerg)
          (eq? enemy-race 'Zerg)
          has-lair-or-hive-ready?
-         (= (bldg-count-equivalent total-bldg-counts 'hydralisk-den) 0)
+         (= (tb# 'hydralisk-den) 0)
          (not zerg-midgame-army-floor-due?)
          (>= army-supply 20)
          (not keep-spire-aa?)
@@ -8193,13 +7392,9 @@
          (not enemy-cap-air?)
          (not opp-cap-air-override?)
          (not enemy-heavy-cap-air?)
-         (< (+ (unit-count-equivalent enemy-u-counts 'siege-tank)
-               (unit-count-equivalent enemy-u-counts 'siege-tank-sieged))
-            3)
+         (< (+ (eu# 'siege-tank) (eu# 'siege-tank-sieged)) 3)
          (< gas 250)
-         (or zerg-zvz-midgame-hydraden-due?
-             (and (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0)
-                  (< (unit-count-equivalent unit-counts 'hydralisk) 8)))))
+         (or zerg-zvz-midgame-hydraden-due? (and (rb? 'hydralisk-den) (< (u# 'hydralisk) 8)))))
   (define zerg-tech-ready-ling-cap
     (cond
       [(not (eq? race 'Zerg)) 999]
@@ -8212,17 +7407,15 @@
            zerg-anti-bio-needs-morph-lings?
            (and (or under-attack? (> enemy-threat-supply army-supply))
                 (< army-supply (min 20 enemy-threat-supply))
-                (< (unit-count-equivalent unit-counts 'zergling) 16)))
+                (< (u# 'zergling) 16)))
        999]
-      [(and (or (> (bldg-count-equivalent ready-bldg-counts 'roach-warren) 0)
-                (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0))
-            (not zerg-no-aa-high-bank-combat-fallback?))
+      [(and (or (rb? 'roach-warren) (rb? 'hydralisk-den)) (not zerg-no-aa-high-bank-combat-fallback?))
        (cond
          [(and (>= minerals 400)
                (or (< gas 25)
                    (and (< gas 100)
-                        (= (bldg-count-equivalent total-bldg-counts 'lair) 0)
-                        (= (bldg-count-equivalent total-bldg-counts 'hive) 0)
+                        (= (tb# 'lair) 0)
+                        (= (tb# 'hive) 0)
                         (or eff-req-aa? eff-req-det? (>= enemy-banshee-cnt 1)
                             keep-spire-aa? enemy-cap-air? enemy-cloaked-threat-active?
                             (>= frame 5376)))))
@@ -8232,87 +7425,66 @@
          [(>= minerals 1000) 36]
          [else (min 24 (max 12 (* 2 zerg-midgame-gas-army-cnt)))])]
       [else 999]))
-  ;; L33-P0-2 (`#17/#62/#77 TvT0Tank -> 0`): Never let speculative `missile-turret`
-  ;; (no explicit cloaked threat AND 0 enemy combat air) outrank or escrow-block
-  ;; TvT Siege Tank #1/#2 when Factory+TechLab is ready!
   (define terran-tvt-protect-tank-over-spec-turret?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Terran)
          (not enemy-explicit-cloaked-threat?)
          (not terran-enemy-banshee-starport-tl?)
          (= enemy-air-combat-cnt 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0)
-         (< (unit-count-equivalent unit-counts 'siege-tank) 2)))
-  ;; L37-P0-1 + L42-P0-2a (`#860`, `#74 TvP/TvT who` DTs / 8 Banshees @210s):
-  ;; On confirmed DT/DarkShrine/Banshee/Lurker OR pre-6m StarportTechLab, lock EBay + 1 MissileTurret/base
-  ;; (`u >= 1255..1260, blk=#t`) AND >= 4 Vikings (`u >= 940, blk=#t`) ahead of Tank/Starport/Rax/Hellion!
+         (rb? 'factory-techlab)
+         (< (u# 'siege-tank) 2)))
   (define terran-confirmed-cloak-threat?
     (and (eq? race 'Terran)
-         (or (> (unit-count-equivalent enemy-u-counts 'dark-templar) 0)
-             (> (bldg-count-equivalent enemy-b-counts 'dark-shrine) 0)
+         (or (eu? 'dark-templar)
+             (eb? 'dark-shrine)
              (>= enemy-banshee-cnt 1)
              terran-enemy-banshee-starport-tl?
-             (> (unit-count-equivalent enemy-u-counts 'lurker) 0)
-             (> (bldg-count-equivalent enemy-b-counts 'lurker-den) 0))))
+             (eu? 'lurker)
+             (eb? 'lurker-den))))
   (define terran-confirmed-cloak-ebay-lock?
     (and terran-confirmed-cloak-threat?
-         (= (bldg-count-equivalent total-bldg-counts 'engineering-bay) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'missile-turret) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
+         (= (tb# 'engineering-bay) 0)
+         (= (tb# 'missile-turret) 0)
+         (rb? 'barracks)
          (or terran-enemy-banshee-starport-tl?
-             (> (bldg-count-equivalent total-bldg-counts 'orbital-command) 0)
+             (tb? 'orbital-command)
              (= (+ (hash-ref ready-bldg-counts 'command-center 0)
                    (hash-ref ready-bldg-counts 'command-center-flying 0))
                 0))))
-  ;; L59-P2 + L61 (`#5143784` & `#74 TvT who`): Keep low-econ `missile-turret` #2+ non-blocking
-  ;; (and non-Banshee Turret #1 when OC is ready), while NEVER downgrading Turret #1 against active
-  ;; enemy Banshees/StarportTechLab so Starport/Tank can never preempt Turret #1 & Marines!
   (define terran-turret-low-econ-nonblocking?
     (and (eq? race 'Terran)
          (< minerals 100)
          (or (< workers 18) (< army-supply 6))
-         (not (and (>= enemy-banshee-cnt 2)
-                   (< (bldg-count-equivalent total-bldg-counts 'missile-turret) 2)))
-         (or (>= (bldg-count-equivalent total-bldg-counts 'missile-turret) 1)
-             (and (not terran-enemy-banshee-starport-tl?)
-                  (= enemy-banshee-cnt 0)
-                  (> (bldg-count-equivalent ready-bldg-counts 'orbital-command) 0)))))
+         (not (and (>= enemy-banshee-cnt 2) (< (tb# 'missile-turret) 2)))
+         (or (>= (tb# 'missile-turret) 1)
+             (and (not terran-enemy-banshee-starport-tl?) (= enemy-banshee-cnt 0) (rb? 'orbital-command)))))
   (define terran-cloak-pre-turret1-defer-starport-tank?
     (and terran-cloaked-det-crisis?
-         (= (bldg-count-equivalent total-bldg-counts 'missile-turret) 0)
+         (= (tb# 'missile-turret) 0)
          (or (>= enemy-banshee-cnt 1)
              terran-enemy-banshee-starport-tl?
              terran-confirmed-cloak-threat?)
-         (or (= (bldg-count-equivalent total-bldg-counts 'engineering-bay) 0)
-             (> (bldg-count-equivalent ready-bldg-counts 'engineering-bay) 0))))
+         (or (= (tb# 'engineering-bay) 0) (rb? 'engineering-bay))))
   (define terran-banshee-marine-aa-urgent?
     (and terran-cloaked-det-crisis?
          (>= enemy-banshee-cnt 1)
-         (< (unit-count-equivalent unit-counts 'marine) 8)
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-         (or (not (hash? open-facility-slots))
-             (> (hash-ref open-facility-slots 'barracks 0) 0))
+         (< (u# 'marine) 8)
+         (rb? 'barracks)
+         (slot-open? 'barracks)
          (>= supply-left 1)
          (not supply-preempt-now?)))
   (define terran-cloak-turret-target-now
     (cond
       [(>= enemy-banshee-cnt 2)
-       (min 4 (max 2 (+ (max 1 active-bases)
-                        (if (and (>= enemy-banshee-cnt 4)
-                                 (= (unit-count-equivalent unit-counts 'raven) 0))
-                            1 0))))]
+       (min 4 (max 2 (+ (max 1 active-bases) (if (and (>= enemy-banshee-cnt 4) (= (u# 'raven) 0)) 1 0))))]
       [else
        (min (if terran-enemy-banshee-starport-tl? 3 2) (max 1 active-bases))]))
   (define terran-confirmed-cloak-turret-lock?
     (and terran-confirmed-cloak-threat?
          (not terran-tvt-protect-tank-over-spec-turret?)
          (not terran-turret-low-econ-nonblocking?)
-         (> (bldg-count-equivalent ready-bldg-counts 'engineering-bay) 0)
-         (< (bldg-count-equivalent total-bldg-counts 'missile-turret)
-            terran-cloak-turret-target-now)))
-  ;; L44-P0-2b (`#62 SmoothBrain` TvT0Tank -> 0): Once >= 2 Missile Turrets (or >= 1 Turret + >= 1 Viking)
-  ;; are up in TvT against light/probed Banshee/StarportTechLab (< 3 Banshees & < 4 combat air),
-  ;; keep FactoryTechLab #1 and SiegeTank #1–2 (`125G`) active unless 2 Banshees still need Viking #2!
+         (rb? 'engineering-bay)
+         (< (tb# 'missile-turret) terran-cloak-turret-target-now)))
   (define terran-tvt-turrets-stabilized?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Terran)
@@ -8320,39 +7492,29 @@
          (< enemy-air-combat-cnt 4)
          (not enemy-air-dominated-now?)
          (not enemy-heavy-cap-air?)
-         (or (>= (bldg-count-equivalent total-bldg-counts 'missile-turret) 2)
-             (and (>= (bldg-count-equivalent total-bldg-counts 'missile-turret) 1)
-                  (>= (unit-count-equivalent unit-counts 'viking-fighter) 1)))
+         (or (>= (tb# 'missile-turret) 2) (and (>= (tb# 'missile-turret) 1) (>= (u# 'viking-fighter) 1)))
          (or (< enemy-banshee-cnt 2)
-             (>= (unit-count-equivalent unit-counts 'viking-fighter) 2)
-             (= (bldg-count-equivalent ready-bldg-counts 'starport) 0)
+             (>= (u# 'viking-fighter) 2)
+             (= (rb# 'starport) 0)
              (and (hash? open-facility-slots)
                   (<= open-starport-slots 0)))))
   (define terran-tvt-tank1-with-factl-due?
-    ;; L59 (`#74 who` TvT0Tank vs Cloaked Banshees): Once >= 1 Missile Turret is down and
-    ;; Factory+TechLab is ready at 0 Siege Tanks, never block Siege Tank #1 when Starport is
-    ;; unbuilt/busy or gas >= 200 — guarantees TvT builds Tank #1 alongside Starport/Viking!
     (and (eq? race 'Terran)
          (eq? enemy-race 'Terran)
-         (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0)
-         (= (unit-count-equivalent unit-counts 'siege-tank) 0)
-         (>= (bldg-count-equivalent total-bldg-counts 'missile-turret) 1)
-         (or (= (bldg-count-equivalent ready-bldg-counts 'starport) 0)
+         (rb? 'factory-techlab)
+         (= (u# 'siege-tank) 0)
+         (>= (tb# 'missile-turret) 1)
+         (or (= (rb# 'starport) 0)
              (and (hash? open-facility-slots) (<= open-starport-slots 0))
              (>= gas 200))))
   (define terran-tvt-turrets-tank2-needed?
-    (or (and terran-tvt-turrets-stabilized?
-             (< (unit-count-equivalent unit-counts 'siege-tank) 2))
-        terran-tvt-tank1-with-factl-due?))
+    (or (and terran-tvt-turrets-stabilized? (< (u# 'siege-tank) 2)) terran-tvt-tank1-with-factl-due?))
   (define terran-det-starport-due?
-    ;; L59 (`#74 who` TvT 0 Vikings vs 8 Cloaked Banshees): Once >= 1 Missile Turret is down
-    ;; and Factory is ready with 0 Starports under active Banshee/StarportTechLab threat, force
-    ;; Starport #1 (u=945, blk=#t) so Vikings/Raven always unlock!
     (and terran-cloaked-det-crisis?
          (or (>= enemy-banshee-cnt 1) terran-enemy-banshee-starport-tl?)
-         (= (bldg-count-equivalent total-bldg-counts 'starport) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'factory) 0)
-         (>= (bldg-count-equivalent total-bldg-counts 'missile-turret) 1)))
+         (= (tb# 'starport) 0)
+         (rb? 'factory)
+         (>= (tb# 'missile-turret) 1)))
   (define (terran-confirmed-cloak-defer-prod-sym? nsym)
     (or (and terran-cloak-pre-turret1-defer-starport-tank?
              (memq nsym '(starport siege-tank cyclone factory medivac liberator
@@ -8363,7 +7525,7 @@
         (and terran-confirmed-cloak-turret-lock?
              (< minerals 225)
              (not (and terran-tvt-turrets-tank2-needed?
-                       (>= (bldg-count-equivalent total-bldg-counts 'missile-turret) 2)
+                       (>= (tb# 'missile-turret) 2)
                        (memq nsym '(factory-techlab siege-tank))))
              (not (and terran-det-starport-due? (eq? nsym 'starport)))
              (memq nsym '(barracks starport factory siege-tank hellion marauder
@@ -8380,8 +7542,8 @@
                           starport-techlab starport-reactor
                           stimpack combat-shield concussive-shells)))
         (and terran-enemy-banshee-starport-tl?
-             (> (bldg-count-equivalent ready-bldg-counts 'starport) 0)
-             (< (unit-count-equivalent unit-counts 'viking-fighter) 4)
+             (rb? 'starport)
+             (< (u# 'viking-fighter) 4)
              (or (< gas 150) (< minerals 225))
              (not (and terran-tvt-turrets-tank2-needed?
                        (memq nsym '(factory-techlab siege-tank))))
@@ -8391,34 +7553,27 @@
                           starport-techlab starport-reactor
                           stimpack combat-shield concussive-shells)))))
   (define terran-det-ebay-due?
-    (and terran-cloaked-det-crisis?
-         (= (bldg-count-equivalent total-bldg-counts 'engineering-bay) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)))
+    (and terran-cloaked-det-crisis? (= (tb# 'engineering-bay) 0) (rb? 'barracks)))
   (define terran-det-turret-due?
     (and terran-cloaked-det-crisis?
          (not terran-tvt-protect-tank-over-spec-turret?)
-         (> (bldg-count-equivalent ready-bldg-counts 'engineering-bay) 0)
-         (< (bldg-count-equivalent total-bldg-counts 'missile-turret)
-            (max terran-cloak-turret-target-now
-                 (min 3 (max 1 active-bases))))))
-  ;; L43-P0-2a (`PolyMorph T` 141-tick Viking leak): Strictly gate Terran `viking-fighter` demand
-  ;; behind real combat air, TvT, scouted Stargate/Spire/Starport/FusionCore/FleetBeacon, Colossus/RoboBay,
-  ;; or capital-air override — pure Overlord/ground Zerg armies NEVER trigger Viking production!
+         (rb? 'engineering-bay)
+         (< (tb# 'missile-turret) (max terran-cloak-turret-target-now (min 3 (max 1 active-bases))))))
   (define terran-enemy-air-tech-scouted?
-    (or (> (bldg-count-equivalent enemy-b-counts 'stargate) 0)
-        (> (bldg-count-equivalent enemy-b-counts 'fleet-beacon) 0)
-        (> (bldg-count-equivalent enemy-b-counts 'spire) 0)
-        (> (bldg-count-equivalent enemy-b-counts 'greater-spire) 0)
-        (> (bldg-count-equivalent enemy-b-counts 'starport) 0)
-        (> (bldg-count-equivalent enemy-b-counts 'starport-techlab) 0)
-        (> (bldg-count-equivalent enemy-b-counts 'fusion-core) 0)))
+    (or (eb? 'stargate)
+        (eb? 'fleet-beacon)
+        (eb? 'spire)
+        (eb? 'greater-spire)
+        (eb? 'starport)
+        (eb? 'starport-techlab)
+        (eb? 'fusion-core)))
   (define terran-viking-justified?
     (or (>= enemy-air-combat-cnt 1)
         l85-tvp-proxy-viking-due?
         (eq? enemy-race 'Terran)
         terran-enemy-air-tech-scouted?
-        (> (unit-count-equivalent enemy-u-counts 'colossus) 0)
-        (> (bldg-count-equivalent enemy-b-counts 'robotics-bay) 0)
+        (eu? 'colossus)
+        (eb? 'robotics-bay)
         enemy-cap-air?
         opp-cap-air-override?
         terran-enemy-banshee-starport-tl?
@@ -8428,20 +7583,17 @@
   (define terran-zero-air-suppress-viking?
     (and (eq? race 'Terran)
          (not terran-viking-justified?)))
-  ;; Loop 86D/86E: Cap Terran Vikings strictly at <= 4 when enemy has 0 air-combat / air-siege / Colossus
-  ;; threats (pure Bio+Medivac / Overlord / WarpPrism), while exempting TvT Tank/Factory/Viking opponents
-  ;; so TvT air-vision battles still scale Vikings cleanly past 4!
   (define terran-tvt-mech-or-viking-seen?
     (and (eq? enemy-race 'Terran)
-         (or (>= (unit-count-equivalent enemy-u-counts 'siege-tank) 1)
-             (>= (unit-count-equivalent enemy-u-counts 'siege-tank-sieged) 1)
-             (>= (bldg-count-equivalent enemy-b-counts 'factory) 1)
-             (>= (unit-count-equivalent enemy-u-counts 'viking-fighter) 1))))
+         (or (>= (eu# 'siege-tank) 1)
+             (>= (eu# 'siege-tank-sieged) 1)
+             (>= (eb# 'factory) 1)
+             (>= (eu# 'viking-fighter) 1))))
   (define terran-viking-no-air-combat-cap?
     (and (eq? race 'Terran)
          (= enemy-air-combat-cnt 0)
-         (= (unit-count-equivalent enemy-u-counts 'colossus) 0)
-         (= (bldg-count-equivalent enemy-b-counts 'robotics-bay) 0)
+         (= (eu# 'colossus) 0)
+         (= (eb# 'robotics-bay) 0)
          (not terran-tvt-mech-or-viking-seen?)
          (not enemy-cap-air?)
          (not opp-cap-air-override?)
@@ -8453,25 +7605,16 @@
          (or (not (hash? enemy-b-counts)) (= (hash-count enemy-b-counts) 0))))
   (define terran-viking-medivac-only-capped?
     (and terran-viking-no-air-combat-cap?
-         (>= (unit-count-equivalent unit-counts 'viking-fighter)
-             (if terran-viking-unscouted-tvt? 1 0))))
-  ;; Loop 87B/87C: General Terran Viking ratio cap vs low-air Mech/Bio.
-  ;; Cap Vikings strictly at 0 when enemy has 0 combat air & 0 Colossi (`terran-viking-no-air-combat-cap?`),
-  ;; allowing only the 1 BO scout Viking in completely unscouted early TvT, and at
-  ;; <= max(4, ceil(1.25 * (air-combat + colossus))) <= 8 unless true mass air / >=3 Colossi.
-  (define terran-viking-obs-air-or-colossus
-    (+ enemy-air-combat-cnt (unit-count-equivalent enemy-u-counts 'colossus)))
+         (>= (u# 'viking-fighter) (if terran-viking-unscouted-tvt? 1 0))))
+  (define terran-viking-obs-air-or-colossus (+ enemy-air-combat-cnt (eu# 'colossus)))
   (define terran-viking-mass-air-unlock?
-    (or enemy-cap-air?
-        opp-cap-air-override?
-        (>= enemy-air-combat-cnt 8)
-        (>= (unit-count-equivalent enemy-u-counts 'colossus) 3)))
+    (or enemy-cap-air? opp-cap-air-override? (>= enemy-air-combat-cnt 8) (>= (eu# 'colossus) 3)))
   (define terran-tvt-healthy-tank-vision?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Terran)
          (>= enemy-siege-tank-cnt 3)
-         (>= (unit-count-equivalent unit-counts 'siege-tank) 5)
-         (>= (unit-count-equivalent unit-counts 'medivac) 3)
+         (>= (u# 'siege-tank) 5)
+         (>= (u# 'medivac) 3)
          (>= army-supply 48)
          (>= (exact->inexact army-supply) (* 1.25 (exact->inexact enemy-threat-supply)))))
   (define terran-viking-hard-cap
@@ -8480,20 +7623,14 @@
        (if terran-viking-unscouted-tvt? 1 0)]
       [terran-viking-mass-air-unlock?
        (min 24 (max 10 (inexact->exact
-                        (ceiling (max (* 1.5 enemy-air-combat-cnt)
-                                      (* 3 (unit-count-equivalent enemy-u-counts 'colossus))
-                                      (if enemy-cap-air? 20.0 0.0))))))]
+                        (ceiling (max (* 1.5 enemy-air-combat-cnt) (* 3 (eu# 'colossus)) (if enemy-cap-air? 20.0 0.0))))))]
       [else
        (min 8 (max (if terran-tvt-healthy-tank-vision? 6 4)
                    (inexact->exact (ceiling (* 1.25 terran-viking-obs-air-or-colossus)))
                    (if (>= enemy-banshee-cnt 2) (* 2 enemy-banshee-cnt) 0)
-                   (* 3 (unit-count-equivalent enemy-u-counts 'colossus))))]))
+                   (* 3 (eu# 'colossus))))]))
   (define terran-viking-ratio-capped?
-    (and (eq? race 'Terran)
-         (>= (unit-count-equivalent unit-counts 'viking-fighter) terran-viking-hard-cap)))
-  ;; Loop 68 A2.3 + Loop 87B: Scale Terran Vikings against Banshees and real combat air
-  ;; (never triggering viking@940 for ground-only cloak when Banshees=0 and combat air<3!),
-  ;; bounded by terran-viking-hard-cap.
+    (and (eq? race 'Terran) (>= (u# 'viking-fighter) terran-viking-hard-cap)))
   (define terran-det-viking-due?
     (and (eq? race 'Terran)
          (or (>= enemy-banshee-cnt 1)
@@ -8504,109 +7641,82 @@
                   (= (hash-count enemy-u-counts) 0)))
          terran-viking-justified?
          (or eff-req-aa? (>= enemy-banshee-cnt 1) (>= enemy-air-combat-cnt 3) terran-enemy-banshee-starport-tl?)
-         (> (bldg-count-equivalent ready-bldg-counts 'starport) 0)
+         (rb? 'starport)
          (or (not (hash? open-facility-slots)) (> open-starport-slots 0))
-         (< (unit-count-equivalent unit-counts 'viking-fighter)
+         (< (u# 'viking-fighter)
             (min terran-viking-hard-cap
                  (min 12 (max 6 (+ 2 (max (if (>= enemy-banshee-cnt 2)
                                               (* 2 enemy-banshee-cnt)
                                               enemy-banshee-cnt)
                                           enemy-air-combat-cnt))))))))
-  ;; Loop 87: Under mass Banshee pressure (>= 3 Banshees), unlock StarportTechLab (after >= 4 Vikings)
-  ;; and Raven #1 (once StarportTechLab is ready and >= 2 Vikings exist) for mobile detection.
   (define terran-banshee-sptl-due?
     (and (eq? race 'Terran)
          (>= enemy-banshee-cnt 3)
-         (= (unit-count-equivalent unit-counts 'raven) 0)
-         (>= (unit-count-equivalent unit-counts 'viking-fighter) 4)
-         (> (bldg-count-equivalent ready-bldg-counts 'starport) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'starport-techlab) 0)
+         (= (u# 'raven) 0)
+         (>= (u# 'viking-fighter) 4)
+         (rb? 'starport)
+         (= (tb# 'starport-techlab) 0)
          (not (facility-addon-slot-occupied? 'starport-techlab ready-bldg-counts total-bldg-counts #:min-ready-floor 1))
          (not supply-preempt-now?)))
   (define terran-banshee-raven-due?
     (and (eq? race 'Terran)
          (>= enemy-banshee-cnt 3)
-         (= (unit-count-equivalent unit-counts 'raven) 0)
-         (>= (unit-count-equivalent unit-counts 'viking-fighter) 2)
-         (> (bldg-count-equivalent ready-bldg-counts 'starport) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'starport-techlab) 0)
+         (= (u# 'raven) 0)
+         (>= (u# 'viking-fighter) 2)
+         (rb? 'starport)
+         (rb? 'starport-techlab)
          (or (not (hash? open-facility-slots)) (> open-starport-slots 0))
          (>= supply-left 2)
          (not supply-preempt-now?)))
-  ;; L62 (`#1660` `#78 PvT VeTerran`): When on 1 base already at >=300M (within ~4s of 400M
-  ;; Natural Nexus!) with 0 active DTs/Banshees/Lurkers and non-overwhelming threat, let Nexus #2
-  ;; drop first instead of burning 380M of Nexus escrow on reactive Robo/Forge for a scouted Widow Mine!
   (define protoss-1base-near-nat-defer-spec-det?
     (and (eq? race 'Protoss)
          (= active-bases 1)
          (<= total-townhalls-incl-pending 1)
          (>= minerals 300)
-         (= (unit-count-equivalent enemy-u-counts 'dark-templar) 0)
-         (= (bldg-count-equivalent enemy-b-counts 'dark-shrine) 0)
-         (= (unit-count-equivalent enemy-u-counts 'banshee) 0)
-         (= (unit-count-equivalent enemy-u-counts 'lurker) 0)
-         (= (unit-count-equivalent enemy-u-counts 'lurker-burrowed) 0)
+         (= (eu# 'dark-templar) 0)
+         (= (eb# 'dark-shrine) 0)
+         (= (eu# 'banshee) 0)
+         (= (eu# 'lurker) 0)
+         (= (eu# 'lurker-burrowed) 0)
          (<= enemy-threat-supply army-supply)))
-  ;; L63 (`#1704` Early DT / Dark Shrine / Warp Prism Observer #1 + Mineral-Line Cannon):
-  ;; Against Dark Shrine / Dark Templar, guarantee BOTH Observer #1 AND mineral-line Photon Cannon #1
-  ;; (+ Forge #1) ahead of greedy tech; against bare PvP Warp Prism (0 DT/DarkShrine), guarantee
-  ;; Observer #1 urgently & Cannon #1 if Forge is ready without stealing Forge from Immortals!
   (define protoss-confirmed-dt-shrine-threat?
-    (and (eq? race 'Protoss)
-         (or (> (unit-count-equivalent enemy-u-counts 'dark-templar) 0)
-             (> (bldg-count-equivalent enemy-b-counts 'dark-shrine) 0))))
+    (and (eq? race 'Protoss) (or (eu? 'dark-templar) (eb? 'dark-shrine))))
   (define protoss-dt-shrine-prism-threat?
     (and (eq? race 'Protoss)
          (or protoss-confirmed-dt-shrine-threat?
-             (and (eq? enemy-race 'Protoss)
-                  (or (> (unit-count-equivalent enemy-u-counts 'warp-prism) 0)
-                      (> (unit-count-equivalent enemy-u-counts 'warp-prism-phasing) 0))))))
+             (and (eq? enemy-race 'Protoss) (or (eu? 'warp-prism) (eu? 'warp-prism-phasing))))))
   (define (protoss-dt-greedy-tech-deferred-sym? nsym)
-    (and (or (and protoss-confirmed-dt-shrine-threat?
-                  (or (= (unit-count-equivalent unit-counts 'observer) 0)
-                      (= (bldg-count-equivalent total-bldg-counts 'photon-cannon) 0)))
-             (and protoss-dt-shrine-prism-threat?
-                  (= (unit-count-equivalent unit-counts 'observer) 0)))
+    (and (or (and protoss-confirmed-dt-shrine-threat? (or (= (u# 'observer) 0) (= (tb# 'photon-cannon) 0)))
+             (and protoss-dt-shrine-prism-threat? (= (u# 'observer) 0)))
          (or (memq nsym '(twilight-council templar-archive dark-shrine robotics-bay
                           stargate fleet-beacon charge blink colossus disruptor))
-             (and (eq? nsym 'immortal)
-                  (= (unit-count-equivalent unit-counts 'observer) 0))
+             (and (eq? nsym 'immortal) (= (u# 'observer) 0))
              (and (eq? nsym 'nexus)
                   (>= total-townhalls-incl-pending 2)))))
   (define protoss-anti-muta-battery-due?
     (and protoss-anti-muta-escalation?
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-         (< (bldg-count-equivalent total-bldg-counts 'shield-battery)
-            (min 3 (max 1 active-bases)))
+         (rb? 'cybernetics-core)
+         (< (tb# 'shield-battery) (min 3 (max 1 active-bases)))
          (not supply-preempt-now?)))
   (define protoss-det-forge-due?
     (and (eq? race 'Protoss)
          (not protoss-1base-near-nat-defer-spec-det?)
-         (= (bldg-count-equivalent total-bldg-counts 'forge) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'gateway) 0)
-         (or (and enemy-cloaked-threat-active?
-                  (= (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0))
+         (= (tb# 'forge) 0)
+         (rb? 'gateway)
+         (or (and enemy-cloaked-threat-active? (= (tb# 'robotics-facility) 0))
              (and protoss-confirmed-dt-shrine-threat?
-                  (= (bldg-count-equivalent total-bldg-counts 'photon-cannon) 0)
-                  (or (= (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0)
-                      (> (unit-count-equivalent unit-counts 'observer) 0)
-                      (< gas 75))))))
+                  (= (tb# 'photon-cannon) 0)
+                  (or (= (tb# 'robotics-facility) 0) (u? 'observer) (< gas 75))))))
   (define protoss-det-cannon-due?
     (and (eq? race 'Protoss)
          (or enemy-cloaked-threat-active?
              protoss-confirmed-dt-shrine-threat?
-             (and protoss-dt-shrine-prism-threat?
-                  (> (bldg-count-equivalent ready-bldg-counts 'forge) 0)))
-         (> (bldg-count-equivalent ready-bldg-counts 'forge) 0)
-         (< (bldg-count-equivalent total-bldg-counts 'photon-cannon)
-            (min 3 (max 1 active-bases)))))
-  ;; L29-P0-2 + L60 (`#1580`/`#1582` `#75 who` PvP WarpPrism+DT):
-  ;; Upon ANY cloaked/burrowed enemy threat (`DT`, `Banshee`, `Lurker`, `Ghost`, `Burrowed`, `DarkShrine`)
-  ;; OR scouted enemy `WarpPrism`/`DarkShrine`/`DT` in Protoss with `0` Observers, immediately force
-  ;; `Observer #1` (`u = 1240.0, blk = #t`) ahead of Immortal escrow (`250M/100G`) & Twilight/RoboBay!
+             (and protoss-dt-shrine-prism-threat? (rb? 'forge)))
+         (rb? 'forge)
+         (< (tb# 'photon-cannon) (min 3 (max 1 active-bases)))))
   (define protoss-anti-dt-or-prism-obs1-urgent?
     (and (eq? race 'Protoss)
-         (= (unit-count-equivalent unit-counts 'observer) 0)
+         (= (u# 'observer) 0)
          (or enemy-cloaked-threat-active?
              protoss-dt-shrine-prism-threat?)))
   (define (emergency-cloak-det-boost-info nsym)
@@ -8619,12 +7729,12 @@
              (and (eq? race 'Zerg) (>= enemy-banshee-cnt 1)))
          (case race
            [(Protoss)
-            (let ([obs-cnt (unit-count-equivalent unit-counts 'observer)]
-                  [cannon-cnt (bldg-count-equivalent total-bldg-counts 'photon-cannon)]
-                  [robo-cnt (bldg-count-equivalent total-bldg-counts 'robotics-facility)]
-                  [ready-robo-cnt (bldg-count-equivalent ready-bldg-counts 'robotics-facility)]
-                  [forge-cnt (bldg-count-equivalent total-bldg-counts 'forge)]
-                  [ready-forge-cnt (bldg-count-equivalent ready-bldg-counts 'forge)]
+            (let ([obs-cnt (u# 'observer)]
+                  [cannon-cnt (tb# 'photon-cannon)]
+                  [robo-cnt (tb# 'robotics-facility)]
+                  [ready-robo-cnt (rb# 'robotics-facility)]
+                  [forge-cnt (tb# 'forge)]
+                  [ready-forge-cnt (rb# 'forge)]
                   [cannon-tgt (if (or under-attack? (> enemy-threat-supply 0))
                                   (min 2 (max 1 active-bases))
                                   1)])
@@ -8638,14 +7748,14 @@
                    [(photon-cannon)
                     (and (or enemy-cloaked-threat-active? protoss-confirmed-dt-shrine-threat?)
                          (> ready-forge-cnt 0)
-                         (> (bldg-count-equivalent ready-bldg-counts 'pylon) 0)
+                         (rb? 'pylon)
                          (< cannon-cnt cannon-tgt)
                          (cons 1200.0 #t))]
                    [(robotics-facility)
                     (and (= robo-cnt 0)
                          (= cannon-cnt 0)
                          (or (>= gas 60) (> forge-cnt 0))
-                         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
+                         (rb? 'cybernetics-core)
                          (not protoss-1base-near-nat-defer-spec-det?)
                          (cons 1185.0 #t))]
                    [(forge)
@@ -8653,46 +7763,42 @@
                          (= forge-cnt 0)
                          (= cannon-cnt 0)
                          (not protoss-1base-near-nat-defer-spec-det?)
-                         (> (bldg-count-equivalent ready-bldg-counts 'gateway) 0)
+                         (rb? 'gateway)
                          (or (and (= robo-cnt 0) (< gas 60))
                              (and (= ready-robo-cnt 0)
                                   (or under-attack? (> enemy-threat-supply 0) protoss-confirmed-dt-shrine-threat?)))
                          (cons (if (< gas 60) 1190.0 1160.0) #t))]
                    [else #f])]
-                ;; L63 (`#1704` Early DT): Even after Observer #1 is out, guarantee mineral-line
-                ;; Photon Cannon #1 (+ Forge #1 if missing) against confirmed Dark Shrine / DT!
                 [(and protoss-confirmed-dt-shrine-threat? (= cannon-cnt 0))
                  (case nsym
                    [(photon-cannon)
                     (and (> ready-forge-cnt 0)
-                         (> (bldg-count-equivalent ready-bldg-counts 'pylon) 0)
+                         (rb? 'pylon)
                          (cons 885.0 (>= minerals 150)))]
                    [(forge)
                     (and (= forge-cnt 0)
                          (not protoss-1base-near-nat-defer-spec-det?)
-                         (> (bldg-count-equivalent ready-bldg-counts 'gateway) 0)
+                         (rb? 'gateway)
                          (cons 875.0 (>= minerals 150)))]
                    [else #f])]
                 [else #f]))]
            [(Zerg)
-            (let ([overseer-cnt (unit-count-equivalent unit-counts 'overseer)]
-                  [spore-cnt (bldg-count-equivalent total-bldg-counts 'spore-crawler)]
-                  [lair-cnt (bldg-count-equivalent total-bldg-counts 'lair)]
-                  [hive-cnt (bldg-count-equivalent total-bldg-counts 'hive)]
+            (let ([overseer-cnt (u# 'overseer)]
+                  [spore-cnt (tb# 'spore-crawler)]
+                  [lair-cnt (tb# 'lair)]
+                  [hive-cnt (tb# 'hive)]
                   [spore-tgt (cond
                                [zerg-mass-banshee-escalation? (min 5 (max 2 active-bases))]
                                [zerg-anti-muta-escalation? (min 4 (max 1 active-bases))]
                                [else (min 2 (max 1 active-bases))])])
               (cond
-                ;; L55-M2 (`#25 onlyfans`) + L64 A4 (`AppleBot` anti-Muta): Weaponless Overseer #1 cannot kill Banshees/Mutas — keep Spore
-                ;; Crawler active up to `spore-tgt` whenever Banshees/Mutas threaten!
                 [(and (eq? nsym 'spore-crawler)
                       (or (= overseer-cnt 0)
                           zerg-zvt-banshee-aa-rush?
                           zerg-anti-muta-escalation?
                           zerg-zvt-late-lair-emergency-spore-due?
                           (>= enemy-banshee-cnt 1))
-                      (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
+                      (rb? 'spawning-pool)
                       (< spore-cnt (if zerg-zvt-late-lair-emergency-spore-due? (max 1 spore-tgt) spore-tgt)))
                  (cons (if (and zerg-banshee-spore-floor-needed?
                                 (or has-lair-or-hive-ready?
@@ -8715,19 +7821,19 @@
                          (= overseer-cnt 0)
                          (= lair-cnt 0)
                          (= hive-cnt 0)
-                         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-                         (> (bldg-count-equivalent ready-bldg-counts 'hatchery) 0)
+                         (rb? 'spawning-pool)
+                         (rb? 'hatchery)
                          (cons (if (>= gas 100) 1210.0 1165.0) #t))] ; physics: Lair 100G cost
                    [else #f])]
                 [else #f]))]
            [(Terran)
-            (let* ([raven-cnt (unit-count-equivalent unit-counts 'raven)]
-                   [turret-cnt (bldg-count-equivalent total-bldg-counts 'missile-turret)]
-                   [oc-cnt (bldg-count-equivalent total-bldg-counts 'orbital-command)]
+            (let* ([raven-cnt (u# 'raven)]
+                   [turret-cnt (tb# 'missile-turret)]
+                   [oc-cnt (tb# 'orbital-command)]
                    [ready-cc-cnt (+ (hash-ref ready-bldg-counts 'command-center 0)
                                     (hash-ref ready-bldg-counts 'command-center-flying 0))]
-                   [ebay-cnt (bldg-count-equivalent total-bldg-counts 'engineering-bay)]
-                   [ready-ebay-cnt (bldg-count-equivalent ready-bldg-counts 'engineering-bay)]
+                   [ebay-cnt (tb# 'engineering-bay)]
+                   [ready-ebay-cnt (rb# 'engineering-bay)]
                    [turret-tgt (if (or terran-confirmed-cloak-threat?
                                        (= oc-cnt 0)
                                        under-attack?
@@ -8748,8 +7854,8 @@
                  (case nsym
                    [(raven)
                     (and (= turret-cnt 0)
-                         (> (bldg-count-equivalent ready-bldg-counts 'starport) 0)
-                         (> (bldg-count-equivalent ready-bldg-counts 'starport-techlab) 0)
+                         (rb? 'starport)
+                         (rb? 'starport-techlab)
                          (or (not (hash? open-facility-slots)) (> open-starport-slots 0))
                          (cons (if (>= gas 150) 1230.0 1165.0) #t))]
                    [(missile-turret)
@@ -8758,26 +7864,16 @@
                          (< turret-cnt turret-tgt)
                          (cons 1200.0 (not terran-turret-low-econ-nonblocking?)))]
                    [(orbital-command)
-                    (and (= oc-cnt 0)
-                         (= turret-cnt 0)
-                         (> ready-cc-cnt 0)
-                         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-                         (cons 1185.0 #t))]
+                    (and (= oc-cnt 0) (= turret-cnt 0) (> ready-cc-cnt 0) (rb? 'barracks) (cons 1185.0 #t))]
                    [(engineering-bay)
-                    (and (= ebay-cnt 0)
-                         (= turret-cnt 0)
-                         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-                         (cons 1175.0 #t))]
+                    (and (= ebay-cnt 0) (= turret-cnt 0) (rb? 'barracks) (cons 1175.0 #t))]
                    [else #f])]
                 [else #f]))]
            [else #f])))
-  ;; W10-P0-2-belief + L22-P0-2 (`#35 TvZ`): Restore Pro #1 Terran BO `Dep->Rax->Ref->CC->Dep->Rax/Fact`
-  ;; in TvT/TvP, and in TvZ force wall SupplyDepot #2 (`u >= 650, blk=#t`) right after Barracks #1 (`sup >= 16`)
-  ;; strictly BEFORE Refinery #1 & Barracks #2 so the ramp wall seals BEFORE early Lings arrive!
   (define terran-suppress-rax2-before-depot2?
     (and (eq? race 'Terran)
          (= terran-total-depots 1)
-         (>= (bldg-count-equivalent total-bldg-counts 'barracks) 1)
+         (>= (tb# 'barracks) 1)
          (not terran-early-rush-hold?)
          (not early-ling-rush-defense-active?)
          (not early-worker-rush-active?)
@@ -8793,14 +7889,9 @@
              (and (or (>= total-townhalls-incl-pending 2)
                       (<= supply-left 1))
                   (or (<= supply-left 5) (>= supply-used 19))))))
-  ;; L24/L25-P0-2 (`#02/#08/#23/#26/#29/#32/#35/#47`, `T111Stall 5 -> <=1`): During peaceful 1-base
-  ;; natural window once Barracks >= 1 and minerals >= 150 (once OC #1 started or frame >= 2240; 200M earlier),
-  ;; lock CommandCenter #2 cleanly at `u = 625.0, blk = #t` strictly ABOVE `factory`/`orbital`/`scv@575`!
-  ;; L63B (`#1752` Bug #1B): Cap < 4:00 (`< 5376f`) Bunkers at 1 unless >= 6 Marines/Bio AND under-attack?!
   (define terran-bunker-cap
-    (let ([m-cnt (unit-count-equivalent unit-counts 'marine)]
-          [bio-cnt (+ (unit-count-equivalent unit-counts 'marine)
-                      (unit-count-equivalent unit-counts 'marauder))])
+    (let ([m-cnt (u# 'marine)]
+          [bio-cnt (+ (u# 'marine) (u# 'marauder))])
       (cond
         [(< frame 5376)
          (if (and under-attack? (>= bio-cnt 6)) 2 1)]
@@ -8822,11 +7913,11 @@
          (<= total-townhalls-incl-pending 1)
          (or (>= frame 1800) terran-tvz-post-wall-nat-ready?)
          (>= minerals (if (or terran-tvz-post-wall-nat-ready?
-                              (> (bldg-count-equivalent total-bldg-counts 'orbital-command) 0)
+                              (tb? 'orbital-command)
                               (>= frame 2240))
                           150
                           200))
-         (>= (bldg-count-equivalent total-bldg-counts 'barracks) 1)
+         (>= (tb# 'barracks) 1)
          (not terran-1base-cc-lock-broken?)
          (not terran-early-reaper2-defer-oc-cc?)
          (not terran-tvt-1base-tank-core-due?)
@@ -8841,91 +7932,62 @@
          (not terran-tvz-wall-depot2-due?)
          (not (and tvz-early-wall-marine-before-cc-escrow? (< minerals 400)))
          (<= enemy-threat-supply (if terran-tvz-sealed-wall-holds-light-lings? 3.0 2.0))))
-  ;; L22-P0-2 (`#36/#6 PvZ`): Textbook Pro 14-Pylon -> 16-Gateway -> 17-Assimilator!
-  ;; Once Pylon #1 is ready and >= 16 workers with 0 Gateways, Gateway #1 (`u=530`, `blk=#t`)
-  ;; strictly outranks Probe #17 (`488`) so Gateway #1 drops immediately at 150M!
   (define protoss-first-gateway-due?
     (and (eq? race 'Protoss)
          (not cheese-opening-lock?)
-         (= (bldg-count-equivalent total-bldg-counts 'gateway) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'pylon) 0)
+         (= (tb# 'gateway) 0)
+         (rb? 'pylon)
          (>= workers 16)))
-  ;; W9-P0-1-belief (#17) + L22/L30-P0-2 (`#17/#32 TvT`): Always pair Factory TechLab + Siege Tanks alongside Bio,
-  ;; scale to 2nd Factory in TvT (`min>=150/gas>=100`, dropping 300M/225G open-slot block once >=1 Tank or >=2 enemy Tanks),
-  ;; cap TvT Barracks <= 3 until >= 2 Tanks, and suppress redundant Factory/Starport at supply >= 194 (`#11`)!
   (define terran-maxed-suppress-extra-prod?
     (and (eq? race 'Terran)
          (>= supply-used 194)))
-  ;; L30/L31/L34-P0-2 (`#17/#38/#02 TvT` `barracks:109`): Align Brain `barracks` caps with Runtime:
-  ;; (a) Cap TvT Barracks `<= 2` until `>= 2` Siege Tanks OR `>= 2` Factories exist (unless `min >= 500`);
-  ;; (b) Cap Terran Barracks `<= 8` whenever `min < 1000` so Brain never repeatedly schedules Rax #9+!
   (define terran-tvt-rax-cap-for-tanks?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Terran)
          (not enemy-air-dominated-now?)
-         (< (unit-count-equivalent unit-counts 'siege-tank) 2)
-         (< (bldg-count-equivalent total-bldg-counts 'factory) 2)
+         (< (u# 'siege-tank) 2)
+         (< (tb# 'factory) 2)
          (< minerals 500)))
-  ;; L46-P0-2b (`#29`/`#65` ProdStall -> 0, `#62` 3x EBay, `#56` TvT0Tank):
-  ;; - Hard-cap true 2-base Terran (`active-bases <= 2` & `total-townhalls-incl-pending <= 2`, `< 800M`) at <= 4 Barracks;
-  ;; - Hard-cap Engineering Bay <= 1 on <= 2 bases (<= 2 max ever);
-  ;; - Hard-cap TvT Medivacs <= 2 while Siege Tanks < 4!
   (define terran-2base-rax4-capped?
     (and (eq? race 'Terran)
          (<= active-bases 2)
          (<= total-townhalls-incl-pending 2)
-         (>= (bldg-count-equivalent total-bldg-counts 'barracks) 4)
+         (>= (tb# 'barracks) 4)
          (< minerals 800)))
   (define terran-rax-hard-cap-reached?
     (or (and (eq? race 'Terran)
-             (>= (bldg-count-equivalent total-bldg-counts 'barracks) 8)
+             (>= (tb# 'barracks) 8)
              (< minerals 1000))
         terran-2base-rax4-capped?))
   (define terran-ebay-cap
     (if (>= active-bases 3) 2 1))
   (define terran-ebay-capped?
-    (and (eq? race 'Terran)
-         (>= (max (bldg-count-equivalent total-bldg-counts 'engineering-bay)
-                  (bldg-count-equivalent ready-bldg-counts 'engineering-bay))
-             terran-ebay-cap)))
+    (and (eq? race 'Terran) (>= (max (tb# 'engineering-bay) (rb# 'engineering-bay)) terran-ebay-cap)))
   (define terran-tvt-medivac-tank4-capped?
-    (and (eq? race 'Terran)
-         (eq? enemy-race 'Terran)
-         (< (unit-count-equivalent unit-counts 'siege-tank) 4)
-         (>= (unit-count-equivalent unit-counts 'medivac) 2)))
-  ;; L47-P0-2b (`#60 Creepy` 4x CyberCore wasted 600M): Explicitly cap Cybernetics Core <= 1
-  ;; (<= 2 ONLY on >= 3 bases with confirmed capital air & >= 1 Stargate + >= 400M)!
+    (and (eq? race 'Terran) (eq? enemy-race 'Terran) (< (u# 'siege-tank) 4) (>= (u# 'medivac) 2)))
   (define protoss-cyber-core-cap
     (if (and (eq? race 'Protoss)
              (>= active-bases 3)
              (or enemy-cap-air? enemy-heavy-cap-air?)
-             (> (bldg-count-equivalent total-bldg-counts 'stargate) 0)
+             (tb? 'stargate)
              (>= minerals 400))
         2
         1))
   (define protoss-cyber-core-capped?
     (and (eq? race 'Protoss)
-         (>= (max (bldg-count-equivalent total-bldg-counts 'cybernetics-core)
-                  (bldg-count-equivalent ready-bldg-counts 'cybernetics-core))
-             protoss-cyber-core-cap)))
-  ;; L48-P0-2b + L60 + L65H (PvP Natural Nexus timing): Defer Gateway #3+, PhotonCannon #2+,
-  ;; TwilightCouncil, non-detection Forge, peaceful RoboticsFacility/Stargate (< 4:00), and
-  ;; non-urgent Zealot #3+ / Sentry / unpressured ShieldBattery strictly behind Natural Nexus #2!
+         (>= (max (tb# 'cybernetics-core) (rb# 'cybernetics-core)) protoss-cyber-core-cap)))
   (define (pvp-nat-deferred-bldg-sym? nsym)
     (and pvp-nat-defer-gate3-cannon2?
          (not (emergency-cloak-det-boost-info nsym))
-         (or (and (eq? nsym 'gateway)
-                  (>= (bldg-count-equivalent total-bldg-counts 'gateway) 2))
-             (and (eq? nsym 'photon-cannon)
-                  (>= (bldg-count-equivalent total-bldg-counts 'photon-cannon) 1))
+         (or (and (eq? nsym 'gateway) (>= (tb# 'gateway) 2))
+             (and (eq? nsym 'photon-cannon) (>= (tb# 'photon-cannon) 1))
              (eq? nsym 'twilight-council)
              (and pvp-early-nat-nexus-due?
                   (< minerals 525)
                   (or (and (< frame 5376)
                            (not protoss-anti-dt-or-prism-obs1-urgent?)
                            (memq nsym '(robotics-facility stargate)))
-                      (and (eq? nsym 'zealot)
-                           (>= (unit-count-equivalent unit-counts 'zealot) 2))
+                      (and (eq? nsym 'zealot) (>= (u# 'zealot) 2))
                       (eq? nsym 'sentry)
                       (and (eq? nsym 'shield-battery)
                            (not under-attack?)
@@ -8934,29 +7996,20 @@
                   (not enemy-cloaked-threat-active?)
                   (not requires-detection?)
                   (not eff-req-det?)))))
-  ;; L36-P0-2 (`#840`, `#5138233` TvP 14 Widow Mines + `#5138231` Factory #2@175s -> Starport@342s):
-  ;; 1. Hard-cap TvP Widow Mines at <= 2 early (< 5:00 [6720f] or < 3 bases) and <= 3 midgame.
-  ;; 2. Block TvP Factory #2+ until Starport #1 AND Natural CC (>= 2 CCs) are started (unless >= 600M & >= 300G).
   (define terran-tvp-widow-mine-cap
     (if (or (< frame 6720) (< active-bases 3)) 2 3))
   (define terran-tvp-widow-mine-capped?
-    (and (eq? race 'Terran)
-         (eq? enemy-race 'Protoss)
-         (>= (unit-count-equivalent unit-counts 'widow-mine) terran-tvp-widow-mine-cap)))
+    (and (eq? race 'Terran) (eq? enemy-race 'Protoss) (>= (u# 'widow-mine) terran-tvp-widow-mine-cap)))
   (define terran-tvp-block-2nd-factory?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Protoss)
-         (>= (bldg-count-equivalent total-bldg-counts 'factory) 1)
-         (or (= (bldg-count-equivalent total-bldg-counts 'starport) 0)
-             (< total-townhalls-incl-pending 2))
+         (>= (tb# 'factory) 1)
+         (or (= (tb# 'starport) 0) (< total-townhalls-incl-pending 2))
          (not (and (>= minerals 600) (>= gas 300)))))
-  ;; L41-P0-2b (`#62 TvT0Tank` 4 Factories @156s w/ 0 TechLabs until 319s):
-  ;; Force FactoryTechLab #1 strictly BEFORE building Factories #2-#4 (unless >= 600M & >= 300G
-  ;; or active early ground-rush Hellion survival)!
   (define terran-block-extra-factory-before-techlab1?
     (and (eq? race 'Terran)
-         (>= (bldg-count-equivalent total-bldg-counts 'factory) 1)
-         (= (bldg-count-equivalent total-bldg-counts 'factory-techlab) 0)
+         (>= (tb# 'factory) 1)
+         (= (tb# 'factory-techlab) 0)
          (not terran-early-ground-rush-survival-due?)
          (not (and (>= minerals 600) (>= gas 300)))))
   (define terran-2nd-factory-due?
@@ -8967,14 +8020,13 @@
          (not terran-early-tvt-mass-reaper-defer-tech?)
          (not terran-cloak-pre-turret1-defer-starport-tank?)
          (>= desired-factories 2)
-         (= (bldg-count-equivalent total-bldg-counts 'factory) 1)
-         (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0)
+         (= (tb# 'factory) 1)
+         (rb? 'factory-techlab)
          ;; Never steal minerals/gas from Factory #1 before Tank #1 (unless >=2 enemy Tanks or 300M/225G)!
          (or (not (hash? open-facility-slots))
              (<= (hash-ref open-facility-slots 'factory 0) 0)
              (and (or (eq? enemy-race 'Terran) (>= enemy-siege-tank-cnt 2))
-                  (or (>= (unit-count-equivalent unit-counts 'siege-tank) 1)
-                      (>= enemy-siege-tank-cnt 2)))
+                  (or (>= (u# 'siege-tank) 1) (>= enemy-siege-tank-cnt 2)))
              (and (>= minerals 300) (>= gas 225)))
          (>= gas (if (or (eq? enemy-race 'Terran) (>= enemy-siege-tank-cnt 2)) 100 150))
          (or (not (eq? enemy-race 'Terran))
@@ -8986,50 +8038,38 @@
          (not terran-cloaked-det-crisis?)
          (not enemy-cap-air?)
          (not enemy-air-dominated-now?)))
-  ;; L29-P0-2 (`#17/#47 TvT0Tank`): Guarantee TvT Factory #1/#2 TechLab (`u = 890, blk = #t`
-  ;; strictly above Starport/SiegeTank/SCV!) and block Hellion/WidowMine from stealing bare Factory
-  ;; slots or gas until >= 2 Siege Tanks are built!
   (define terran-tvt-factl-target
     (if (and (eq? race 'Terran)
              (or (eq? enemy-race 'Terran) (>= enemy-siege-tank-cnt 2)))
-        (min 3 (max desired-factories (bldg-count-equivalent ready-bldg-counts 'factory)))
+        (min 3 (max desired-factories (rb# 'factory)))
         desired-factories))
-  ;; L59-P2 (`#5143672 Blinkstep` 51 Blink Stalkers vs bare Factory 8 Hellions + 5 WMs + 0 Tanks):
-  ;; In TvP against >= 4 Stalkers (or >= 2 Stalkers + Twilight), attach FactoryTechLab immediately
-  ;; and train Siege Tanks (< 3) instead of bare-Factory Hellion/WidowMine spam!
   (define terran-tvp-anti-stalker-tank-due?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Protoss)
-         (or (>= (unit-count-equivalent enemy-u-counts 'stalker) 4)
-             (and (>= (unit-count-equivalent enemy-u-counts 'stalker) 2)
-                  (> (bldg-count-equivalent enemy-b-counts 'twilight-council) 0)))
+         (or (>= (eu# 'stalker) 4) (and (>= (eu# 'stalker) 2) (eb? 'twilight-council)))
          (not early-worker-rush-active?)
          (not terran-confirmed-cloak-turret-lock?)
          (not enemy-air-dominated-now?)))
   (define terran-tvp-anti-stalker-tank-train-due?
     (and terran-tvp-anti-stalker-tank-due?
-         (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0)
-         (or (not (hash? open-facility-slots)) (> (hash-ref open-facility-slots 'factory 0) 0))
-         (< (unit-count-equivalent unit-counts 'siege-tank) 3)
-         (not (and (> (bldg-count-equivalent ready-bldg-counts 'starport) 0)
-                   (< (unit-count-equivalent unit-counts 'medivac) 2)
-                   (>= (+ (unit-count-equivalent unit-counts 'marine)
-                          (unit-count-equivalent unit-counts 'marauder))
-                       6)
+         (rb? 'factory-techlab)
+         (slot-open? 'factory)
+         (< (u# 'siege-tank) 3)
+         (not (and (rb? 'starport)
+                   (< (u# 'medivac) 2)
+                   (>= (+ (u# 'marine) (u# 'marauder)) 6)
                    (< minerals 150)))
          (not supply-preempt-now?)))
   (define terran-factory-techlab-due?
     (and (eq? race 'Terran)
          (not terran-early-tvt-mass-reaper-defer-tech?)
-         (> (bldg-count-equivalent ready-bldg-counts 'factory) 0)
-         (< (bldg-count-equivalent total-bldg-counts 'factory-techlab)
-            (min terran-tvt-factl-target (bldg-count-equivalent ready-bldg-counts 'factory)))
+         (rb? 'factory)
+         (< (tb# 'factory-techlab) (min terran-tvt-factl-target (rb# 'factory)))
          (not (facility-addon-slot-occupied? 'factory-techlab ready-bldg-counts total-bldg-counts #:min-ready-floor 1))
          (or early-proxy-marauder-rush-active?
              (and terran-tvp-anti-stalker-tank-due? (>= workers 16))
-             ;; L52-1C (`#77 TvT VeTerran`): Attach FactoryTechLab #1 immediately upon Factory #1 completion in TvT!
              (and (eq? enemy-race 'Terran)
-                  (= (bldg-count-equivalent total-bldg-counts 'factory-techlab) 0)
+                  (= (tb# 'factory-techlab) 0)
                   (not early-worker-rush-active?)
                   (not terran-early-ground-rush-survival-due?))
              (and (or (eq? enemy-race 'Terran) (>= workers 22))
@@ -9044,17 +8084,13 @@
          (not early-proxy-marauder-rush-active?)
          (or (and (not under-attack?)
                   (<= enemy-threat-supply army-supply))
-             (and (= (bldg-count-equivalent total-bldg-counts 'factory-techlab) 0)
+             (and (= (tb# 'factory-techlab) 0)
                   (not terran-1base-nat-cc-lock?)
                   (not early-worker-rush-active?)
                   (>= gas 25)))))
-  ;; L38-P0-2 (`#889`, Loop 37 `#65 TvZ Clicadinha` `BarracksTechLab:4` before `FactoryTechLab #1`):
-  ;; Across TvZ/TvP, once Factory #1 is ready and `factory-techlab == 0`, prioritize `factory-techlab #1`
-  ;; (`u = 795.0` when `barracks-techlab >= 1`, `615.0` when `0`, `blk = #t` at `gas >= 25`) and defer
-  ;; `barracks-techlab #2+` (`<= 520.0, blk = #f`) so Siege Tank #1 is never delayed 283s -> 387s!
   (define terran-first-factl-priority-due?
     (and terran-factory-techlab-due?
-         (= (bldg-count-equivalent total-bldg-counts 'factory-techlab) 0)
+         (= (tb# 'factory-techlab) 0)
          (not terran-tvt-factl-priority-due?)
          (not terran-1base-nat-cc-lock?)
          (not terran-early-ground-rush-survival-due?)
@@ -9066,44 +8102,27 @@
   (define (terran-defer-extra-rax-tl-for-factl1? nsym)
     (and (or terran-first-factl-priority-due? terran-tvt-factl-priority-due?)
          (eq? nsym 'barracks-techlab)
-         (>= (bldg-count-equivalent total-bldg-counts 'barracks-techlab) 1)))
-  ;; L52-1C (`#1280`/`#1281` `#77 TvT VeTerran`): Block `widow-mine` pre-TechLab and while `siege-tank < 4`
-  ;; in TvT, and defer `hellion` on Tech-Lab Factory while `siege-tank < 4` (outside early Reaper/ground rush)!
+         (>= (tb# 'barracks-techlab) 1)))
   (define terran-tvt-block-widow-mine?
     (and (eq? race 'Terran)
          (or (and (eq? enemy-race 'Terran)
-                  (or (= (bldg-count-equivalent total-bldg-counts 'factory-techlab) 0)
-                      terran-factory-techlab-due?
-                      (< (unit-count-equivalent unit-counts 'siege-tank) 4)))
-             (and terran-tvp-anti-stalker-tank-due?
-                  (or (= (bldg-count-equivalent total-bldg-counts 'factory-techlab) 0)
-                      (< (unit-count-equivalent unit-counts 'siege-tank) 3))))))
+                  (or (= (tb# 'factory-techlab) 0) terran-factory-techlab-due? (< (u# 'siege-tank) 4)))
+             (and terran-tvp-anti-stalker-tank-due? (or (= (tb# 'factory-techlab) 0) (< (u# 'siege-tank) 3))))))
   (define terran-tvt-no-hellion-wm?
     (and (eq? race 'Terran)
          (or (and (not terran-early-ground-rush-survival-due?)
-                  (or (and (eq? enemy-race 'Terran)
-                           (or terran-factory-techlab-due?
-                               (< (unit-count-equivalent unit-counts 'siege-tank) 4)))
-                      (and terran-tvp-anti-stalker-tank-due?
-                           (or (= (bldg-count-equivalent total-bldg-counts 'factory-techlab) 0)
-                               (< (unit-count-equivalent unit-counts 'siege-tank) 3)))
-                      (and terran-factory-techlab-due?
-                           (<= (bldg-count-equivalent ready-bldg-counts 'factory) 1)
-                           (< (unit-count-equivalent enemy-u-counts 'zergling) 16))))
-             ;; L44-P0-2b (`#62 SmoothBrain` TvT0Tank): Strictly block Hellion #2+ before FactoryTechLab #1
-             ;; in TvT unless >= 3 enemy Reapers are present!
+                  (or (and (eq? enemy-race 'Terran) (or terran-factory-techlab-due? (< (u# 'siege-tank) 4)))
+                      (and terran-tvp-anti-stalker-tank-due? (or (= (tb# 'factory-techlab) 0) (< (u# 'siege-tank) 3)))
+                      (and terran-factory-techlab-due? (<= (rb# 'factory) 1) (< (eu# 'zergling) 16))))
              (and (eq? enemy-race 'Terran)
-                  (= (bldg-count-equivalent total-bldg-counts 'factory-techlab) 0)
-                  (>= (unit-count-equivalent unit-counts 'hellion) 1)
+                  (= (tb# 'factory-techlab) 0)
+                  (>= (u# 'hellion) 1)
                   (< enemy-reaper-cnt 3)))))
-  ;; L52-1C P1 (`#1280`/`#1281`): Research `interference-matrix` (`807`, `50M/50G`) at ready
-  ;; `starport-techlab` once `raven >= 1` so live Terran Ravens unlock Interference Matrix (`3747`)!
   (define terran-interference-matrix-due?
     (and (eq? race 'Terran)
-         (>= (unit-count-equivalent unit-counts 'raven) 1)
-         (> (bldg-count-equivalent ready-bldg-counts 'starport-techlab) 0)
-         (or (not (hash? open-facility-slots))
-             (> (hash-ref open-facility-slots 'starport-techlab 0) 0))
+         (>= (u# 'raven) 1)
+         (rb? 'starport-techlab)
+         (slot-open? 'starport-techlab)
          (not (step-already-satisfied? 'interference-matrix))
          (not supply-preempt-now?)
          (not zero-townhall-rebuild-due?)
@@ -9114,78 +8133,57 @@
     (and (eq? race 'Terran)
          (not terran-early-ground-rush-survival-due?)
          (not enemy-air-dominated-now?)
-         (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0)
+         (rb? 'factory-techlab)
          (or early-proxy-marauder-rush-active?
              (not terran-early-rush-hold?))
          ;; Preserve #5122349 Medivac #1 priority for Bio in TvP/TvZ (>=6 bio, open ready Starport, 0 Medivacs, <225G),
          ;; NEVER starving TvT core Siege Tanks (<4) or firing when Starport slot is busy!
          (not (and (not early-proxy-marauder-rush-active?)
-                   (not (and (eq? enemy-race 'Terran)
-                             (< (unit-count-equivalent unit-counts 'siege-tank) 4)))
-                   (> (bldg-count-equivalent ready-bldg-counts 'starport) 0)
+                   (not (and (eq? enemy-race 'Terran) (< (u# 'siege-tank) 4)))
+                   (rb? 'starport)
                    (or (not (hash? open-facility-slots))
                        (> open-starport-slots 0))
-                   (= (unit-count-equivalent unit-counts 'medivac) 0)
-                   (>= (+ (unit-count-equivalent unit-counts 'marine)
-                          (unit-count-equivalent unit-counts 'marauder)) 6)
+                   (= (u# 'medivac) 0)
+                   (>= (+ (u# 'marine) (u# 'marauder)) 6)
                    (< gas 225)))
-         (< (unit-count-equivalent unit-counts 'siege-tank) (if (>= active-bases 2) 8 3))))
-  ;; W16-P1-1a (`#5136362`) + L29-P0-2 (`#24 Pvonlyfans 4.95x 30m Tie`):
-  ;; Cap anti-air-only Phoenix (`<= 8` unless enemy air `>= 12`, and `<= 6` whenever `< 10` ground-hitting
-  ;; combat supply or `>= 9:00` [`frame >= 12096`] with `>= 800M` banked), and pivot to ground/building-killing
-  ;; finishers (`tempest`/`void-ray`/`immortal`/`stalker`/`zealot`) so air dominance converts into clean wins!
-  (define protoss-phoenix-cnt
-    (if (eq? race 'Protoss)
-        (unit-count-equivalent unit-counts 'phoenix)
-        0))
+         (< (u# 'siege-tank) (if (>= active-bases 2) 8 3))))
+  (define protoss-phoenix-cnt (if (eq? race 'Protoss) (u# 'phoenix) 0))
   (define protoss-ground-hitting-combat-supply
     (if (eq? race 'Protoss)
-        (+ (* 2 (unit-count-equivalent unit-counts 'zealot))
-           (* 2 (unit-count-equivalent unit-counts 'stalker))
-           (* 2 (unit-count-equivalent unit-counts 'adept))
-           (* 2 (unit-count-equivalent unit-counts 'sentry))
-           (* 2 (unit-count-equivalent unit-counts 'dark-templar))
-           (* 2 (unit-count-equivalent unit-counts 'high-templar))
-           (* 4 (unit-count-equivalent unit-counts 'immortal))
-           (* 4 (unit-count-equivalent unit-counts 'archon))
-           (* 4 (unit-count-equivalent unit-counts 'void-ray))
-           (* 3 (unit-count-equivalent unit-counts 'oracle))
-           (* 6 (unit-count-equivalent unit-counts 'carrier))
-           (* 5 (unit-count-equivalent unit-counts 'tempest))
-           (* 6 (unit-count-equivalent unit-counts 'colossus))
-           (* 3 (unit-count-equivalent unit-counts 'disruptor)))
+        (+ (* 2 (u# 'zealot))
+           (* 2 (u# 'stalker))
+           (* 2 (u# 'adept))
+           (* 2 (u# 'sentry))
+           (* 2 (u# 'dark-templar))
+           (* 2 (u# 'high-templar))
+           (* 4 (u# 'immortal))
+           (* 4 (u# 'archon))
+           (* 4 (u# 'void-ray))
+           (* 3 (u# 'oracle))
+           (* 6 (u# 'carrier))
+           (* 5 (u# 'tempest))
+           (* 6 (u# 'colossus))
+           (* 3 (u# 'disruptor)))
         0))
   (define protoss-phoenix-closure-needed?
     (and (eq? race 'Protoss)
          (>= protoss-phoenix-cnt 6)
          (or (< protoss-ground-hitting-combat-supply 10)
              (and (>= frame 12096) (>= minerals 800)))))
-  ;; L43-P0-2b (Live `#5138711 PrismForge` PvP `9` Phoenixes into `57` Stalkers):
-  ;; Cap Phoenix <= 2 when enemy has >= 15 Stalkers and 0 Stargate air, funneling gas into Immortals + Charge + 8 Gateways!
   (define protoss-pvp-mass-stalker-no-air?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Protoss)
-         (>= (unit-count-equivalent enemy-u-counts 'stalker) 15)
+         (>= (eu# 'stalker) 15)
          (= enemy-air-combat-cnt 0)
-         (= (bldg-count-equivalent enemy-b-counts 'stargate) 0)
-         (= (bldg-count-equivalent enemy-b-counts 'fleet-beacon) 0)))
-  ;; L48-P0-2a (Live `#5138327`/`#5138328` `Phoenix:16..22` vs Tempests + Local `#82`/`#57` `Phoenix:12`):
-  ;; - Cap Phoenix <= 0 against ANY capital air (`enemy-cap-air?` / `protoss-anti-tempest-pvp-due?` / Tempest / Carrier / BC / Mothership);
-  ;; - Cap Phoenix <= 4 in PvT Bio / non-BC when `0` Banshees & `enemy-ground-combat-supply >= 10`!
+         (= (eb# 'stargate) 0)
+         (= (eb# 'fleet-beacon) 0)))
   (define protoss-phoenix-cap
     (cond
       [(or enemy-heavy-cap-air?
            enemy-cap-air?
-           (> (+ (unit-count-equivalent enemy-u-counts 'tempest)
-                 (unit-count-equivalent enemy-u-counts 'carrier)
-                 (unit-count-equivalent enemy-u-counts 'battlecruiser)
-                 (unit-count-equivalent enemy-u-counts 'mothership)
-                 (bldg-count-equivalent enemy-b-counts 'fleet-beacon))
-              0))
+           (> (+ (eu# 'tempest) (eu# 'carrier) (eu# 'battlecruiser) (eu# 'mothership) (eb# 'fleet-beacon)) 0))
        0]
       [protoss-pvp-mass-stalker-no-air? 2]
-      ;; L65H (`#1947`/`#1950`, Protoss-only): Tighten PvT Phoenix caps vs Terran Mech (<= 2)
-      ;; and ground-heavy armies (< 4 Banshees, <= 4) so gas flows to Chargelot/Immortal/Colossus!
       [(and (eq? enemy-race 'Terran)
             (>= enemy-siege-tank-cnt 4)
             (< enemy-banshee-cnt 3))
@@ -9204,47 +8202,34 @@
     (and protoss-phoenix-closure-needed?
          (case nsym
            [(tempest)
-            (and (> (bldg-count-equivalent ready-bldg-counts 'stargate) 0)
-                 (> (bldg-count-equivalent ready-bldg-counts 'fleet-beacon) 0)
+            (and (rb? 'stargate)
+                 (rb? 'fleet-beacon)
                  (or (not (hash? open-facility-slots)) (> open-stargate-slots 0))
                  910.0)]
            [(void-ray)
-            (and (> (bldg-count-equivalent ready-bldg-counts 'stargate) 0)
-                 (or (not (hash? open-facility-slots)) (> open-stargate-slots 0))
-                 900.0)]
+            (and (rb? 'stargate) (or (not (hash? open-facility-slots)) (> open-stargate-slots 0)) 900.0)]
            [(immortal)
-            (and (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
-                 (or (not (hash? open-facility-slots)) (> open-robo-slots 0))
-                 890.0)]
+            (and (rb? 'robotics-facility) (or (not (hash? open-facility-slots)) (> open-robo-slots 0)) 890.0)]
            [(stalker)
-            (and (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-                 (or (not (hash? open-facility-slots)) (> open-gw-slots-live 0))
-                 880.0)]
+            (and (rb? 'cybernetics-core) (or (not (hash? open-facility-slots)) (> open-gw-slots-live 0)) 880.0)]
            [(zealot)
             (and (> ready-protoss-gateways 0)
                  (or (not (hash? open-facility-slots)) (> open-gw-slots-live 0))
                  850.0)]
            [else #f])))
-  ;; L51-1C (`#18 RustyNikolaj` 11 Siege Tanks + 29 Vikings -> 0 Immortals!):
-  ;; RoboticsFacility cannot build AA Stalkers/Phoenixes; once we have >= 6 Stalkers (and >= 1 Observer in PvT)
-  ;; facing >= 2 Siege Tanks without heavy Capital Air, keep Robo training Immortals (< 4)!
   (define protoss-heavy-armored-ground-immortal-needed?
     (and (eq? race 'Protoss)
          (not enemy-heavy-cap-air?)
-         (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
+         (rb? 'robotics-facility)
          (or (not (hash? open-facility-slots)) (> open-robo-slots 0))
-         (>= (+ (unit-count-equivalent enemy-u-counts 'siege-tank)
-                (unit-count-equivalent enemy-u-counts 'siege-tank-sieged))
-             2)
-         (>= (unit-count-equivalent unit-counts 'stalker) 6)
-         (or (not (eq? enemy-race 'Terran))
-             (>= (unit-count-equivalent unit-counts 'observer) 1))
-         (< (unit-count-equivalent unit-counts 'immortal) 4)))
-  ;; W9-P0-3-belief + W10-P0-3-belief: Continuous Protoss midgame Robo/Templar/Gateway production (ArmyVal@8m -> 2,200+)
+         (>= (+ (eu# 'siege-tank) (eu# 'siege-tank-sieged)) 2)
+         (>= (u# 'stalker) 6)
+         (or (not (eq? enemy-race 'Terran)) (>= (u# 'observer) 1))
+         (< (u# 'immortal) 4)))
   (define protoss-robo-immortal-due?
     (and (eq? race 'Protoss)
          (not protoss-anti-dt-or-prism-obs1-urgent?)
-         (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
+         (rb? 'robotics-facility)
          (or (not (hash? open-facility-slots)) (> open-robo-slots 0))
          (or protoss-phoenix-closure-needed?
              protoss-heavy-armored-ground-immortal-needed?
@@ -9253,39 +8238,26 @@
          (or protoss-phoenix-closure-needed?
              protoss-heavy-armored-ground-immortal-needed?
              (eq? enemy-race 'Protoss)
-             (> (+ (unit-count-equivalent enemy-u-counts 'stalker)
-                   (unit-count-equivalent enemy-u-counts 'immortal)
-                   (unit-count-equivalent enemy-u-counts 'roach)
-                   (unit-count-equivalent enemy-u-counts 'marauder)
-                   (unit-count-equivalent enemy-u-counts 'siege-tank)) 0)
-             (< (unit-count-equivalent unit-counts 'immortal) 3))
-         (< (unit-count-equivalent unit-counts 'immortal)
+             (> (eu#sum 'stalker 'immortal 'roach 'marauder 'siege-tank) 0)
+             (< (u# 'immortal) 3))
+         (< (u# 'immortal)
             (if (eq? enemy-race 'Protoss)
                 (if (>= active-bases 3) 10 8)
                 (if (>= active-bases 3) 8 5)))))
-  ;; L36-P0-2 (`#840`, `#5138232`) + L38-P0-2 (`#5138250` PvZ continuous Immortals):
-  ;; Keep PvZ Robotics Facility & ranged Stalkers continuously active so Protoss never faces
-  ;; Roach-Ling with an idle Robo (escrow Immortal from 175M/100G, target 4..6 on >=2 bases/Roaches)!
-  ;; L43-P0-2b (`Clicadinha P` Roach:31 & Live `#5140050 sludgement2`):
-  ;; On >= 6 enemy Roaches/Ravagers scouted in PvZ, lock RoboticsFacility #1 & Immortal floor >= 4
-  ;; (`u = 665.0, blk = #t`, from >= 50G or gas income) strictly ahead of TwilightCouncil, extra Zealots (>= 2),
-  ;; repeat ShieldBattery spam, Forge, Stalker gas drain, and 3rd Nexus!
   (define protoss-pvz-mass-roach-immortal-lock?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Zerg)
          (>= enemy-roach-ravager-cnt 6)
-         (< (unit-count-equivalent unit-counts 'immortal) 4)
+         (< (u# 'immortal) 4)
          (not enemy-air-dominant?)
          (not enemy-heavy-cap-air?)
          (not protoss-cloaked-air-crisis?)
          (not supply-preempt-now?)))
   (define protoss-pvz-mass-roach-robo-due?
-    (and protoss-pvz-mass-roach-immortal-lock?
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0)))
+    (and protoss-pvz-mass-roach-immortal-lock? (rb? 'cybernetics-core) (= (tb# 'robotics-facility) 0)))
   (define protoss-pvz-mass-roach-immortal-due?
     (and protoss-pvz-mass-roach-immortal-lock?
-         (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
+         (rb? 'robotics-facility)
          (or (not (hash? open-facility-slots)) (> open-robo-slots 0))
          (>= supply-left 4)
          (or (>= gas 50) has-gas-income?)))
@@ -9296,27 +8268,21 @@
                   (>= total-townhalls-incl-pending 2)
                   (< minerals 550))
              (and (eq? nsym 'zealot)
-                  (>= (unit-count-equivalent unit-counts 'zealot) 2)
+                  (>= (u# 'zealot) 2)
                   (< minerals 350))
              (and (eq? nsym 'shield-battery)
-                  (>= (bldg-count-equivalent total-bldg-counts 'shield-battery) 1)
+                  (>= (tb# 'shield-battery) 1)
                   (< minerals 350))
              (and (eq? nsym 'stalker)
                   (or protoss-pvz-mass-roach-robo-due?
                       protoss-pvz-mass-roach-immortal-due?)
                   (< gas 150)
-                  (>= (unit-count-equivalent unit-counts 'stalker) 2)))))
-  ;; Loop 87B: Anti-Roach/Hydra ranged focus for Protoss.
-  ;; Prevent over-dumping minerals into pure Zealots against ranged Roach/Ravager/Hydra armies
-  ;; while Gateways can warp Stalkers and Robos can train Immortals/Colossi.
-  (define enemy-roach-hydra-cnt
-    (+ (unit-count-equivalent enemy-u-counts 'roach)
-       (unit-count-equivalent enemy-u-counts 'ravager)
-       (unit-count-equivalent enemy-u-counts 'hydralisk)))
+                  (>= (u# 'stalker) 2)))))
+  (define enemy-roach-hydra-cnt (eu#sum 'roach 'ravager 'hydralisk))
   (define protoss-anti-roach-hydra-ranged-focus?
     (and (eq? race 'Protoss)
          (>= enemy-roach-hydra-cnt 6)
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
+         (rb? 'cybernetics-core)
          (not enemy-air-dominant?)
          (not enemy-heavy-cap-air?)
          (not protoss-cloaked-air-crisis?)))
@@ -9324,9 +8290,8 @@
     (min 14 (max 8 (inexact->exact (ceiling (* 0.5 enemy-roach-hydra-cnt))))))
   (define protoss-anti-roach-hydra-stalker-due?
     (and protoss-anti-roach-hydra-ranged-focus?
-         (< (unit-count-equivalent unit-counts 'stalker) protoss-anti-roach-hydra-stalker-target)
-         (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-               (bldg-count-equivalent ready-bldg-counts 'warp-gate)) 0)
+         (< (u# 'stalker) protoss-anti-roach-hydra-stalker-target)
+         (> (ready-gw#) 0)
          (or (not (hash? open-facility-slots)) (> open-gw-slots-live 0))
          (>= gas 50)
          (>= supply-left 2)
@@ -9338,33 +8303,27 @@
          (not pvz-early-ling-zealot-pump?)
          (not pvz-first-zealot-wall-due?)
          (>= gas 50)
-         (or (< (unit-count-equivalent unit-counts 'stalker) 8)
-             (>= (unit-count-equivalent unit-counts 'zealot)
-                 (max 4 (unit-count-equivalent unit-counts 'stalker))))
+         (or (< (u# 'stalker) 8) (>= (u# 'zealot) (max 4 (u# 'stalker))))
          (< minerals 500)))
   (define protoss-pvz-robo-immortal-priority-due?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Zerg)
          protoss-robo-immortal-due?
          (not supply-preempt-now?)
-         (>= minerals (if (< (unit-count-equivalent unit-counts 'immortal) 3) 100 175))
+         (>= minerals (if (< (u# 'immortal) 3) 100 175))
          (or (>= gas 100)
-             (and (< (unit-count-equivalent unit-counts 'immortal) 3)
-                  (or (>= gas 75)
-                      (and (>= gas 50) has-gas-income?))))
-         (< (unit-count-equivalent unit-counts 'immortal)
+             (and (< (u# 'immortal) 3) (or (>= gas 75) (and (>= gas 50) has-gas-income?))))
+         (< (u# 'immortal)
             (cond
               [(>= enemy-roach-ravager-cnt 3) 6]
-              [(or (>= enemy-roach-ravager-cnt 1)
-                   (> (bldg-count-equivalent enemy-b-counts 'roach-warren) 0)
-                   (>= active-bases 2))
+              [(or (>= enemy-roach-ravager-cnt 1) (eb? 'roach-warren) (>= active-bases 2))
                4]
               [else 2]))))
   (define protoss-pvz-ranged-stalker-core-due?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Zerg)
          (not (and protoss-unwalled-adept-punish-due? (= enemy-roach-ravager-cnt 0)))
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
+         (rb? 'cybernetics-core)
          (> ready-protoss-gateways 0)
          (or (not (hash? open-facility-slots)) (> open-gw-slots-live 0))
          (not pvz-early-ling-zealot-pump?)
@@ -9375,97 +8334,68 @@
          (or (>= enemy-roach-ravager-cnt 1)
              (>= frame 4368)
              (>= workers 24))
-         (< (unit-count-equivalent unit-counts 'stalker)
-            (if (>= enemy-roach-ravager-cnt 3) 6 4))))
-  ;; L44-P0-2a (`#5140062` Live Prod PvP vs Proxy DT -> 16 Tempests on 4 Gateways / 0 Stargates):
-  ;; Whenever >= 2 enemy Tempests OR enemy FleetBeacon is scouted, immediately unlock Stargate #1–2
-  ;; (`u = 885.0, blk = #t` from `>= 100G`), VoidRay/Tempest production, Blink (`u = 848.0, blk = #t`
-  ;; once Twilight ready & >= 6 Stalkers), Stalker target >= 18, and >= 6–8 Gateways!
-  (define enemy-tempest-cnt (unit-count-equivalent enemy-u-counts 'tempest))
+         (< (u# 'stalker) (if (>= enemy-roach-ravager-cnt 3) 6 4))))
+  (define enemy-tempest-cnt (eu# 'tempest))
   (define protoss-anti-tempest-pvp-due?
-    (and (eq? race 'Protoss)
-         (or (>= enemy-tempest-cnt 2)
-             (> (bldg-count-equivalent enemy-b-counts 'fleet-beacon) 0))))
+    (and (eq? race 'Protoss) (or (>= enemy-tempest-cnt 2) (eb? 'fleet-beacon))))
   (define protoss-cap-air-tech-active?
     (and (eq? race 'Protoss)
          (or enemy-cap-air?
              opp-cap-air-override?
              protoss-anti-tempest-pvp-due?)))
   (define protoss-cap-air-6stalker-tech-due?
-    (and protoss-cap-air-tech-active?
-         (>= (unit-count-equivalent unit-counts 'stalker) 6)
-         (not supply-preempt-now?)))
+    (and protoss-cap-air-tech-active? (>= (u# 'stalker) 6) (not supply-preempt-now?)))
   (define protoss-anti-tempest-stargate-due?
     (and protoss-cap-air-tech-active?
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-         (let ([cur-sg (bldg-count-equivalent total-bldg-counts 'stargate)])
-           (and (< cur-sg (if (>= active-bases 2) 2 1))
-                (or (= cur-sg 0)
-                    (>= (unit-count-equivalent unit-counts 'stalker) 6))))
+         (rb? 'cybernetics-core)
+         (let ([cur-sg (tb# 'stargate)])
+           (and (< cur-sg (if (>= active-bases 2) 2 1)) (or (= cur-sg 0) (>= (u# 'stalker) 6))))
          (not supply-preempt-now?)
          (>= gas 100))) ; physics: Stargate 150G near-ready
   (define protoss-anti-tempest-blink-due?
     (and protoss-cap-air-6stalker-tech-due?
-         (> (bldg-count-equivalent ready-bldg-counts 'twilight-council) 0)
-         (or (not (hash? open-facility-slots))
-             (> (hash-ref open-facility-slots 'twilight-council 0) 0))
-         (or (> (bldg-count-equivalent total-bldg-counts 'stargate) 0)
+         (rb? 'twilight-council)
+         (slot-open? 'twilight-council)
+         (or (tb? 'stargate)
              (not protoss-anti-tempest-stargate-due?)
              (>= gas 300)) ; physics: Stargate(150G) + Blink(150G) both fundable
          (not (step-already-satisfied? 'blink))
          (>= gas 100))) ; physics: Blink 150G near-ready
-  (define protoss-anti-tempest-vr-capped?
-    (and protoss-anti-tempest-pvp-due?
-         (>= (unit-count-equivalent unit-counts 'void-ray) 2)))
+  (define protoss-anti-tempest-vr-capped? (and protoss-anti-tempest-pvp-due? (>= (u# 'void-ray) 2)))
   (define protoss-anti-tempest-fleet-beacon-due?
     (and protoss-cap-air-tech-active?
-         (> (bldg-count-equivalent ready-bldg-counts 'stargate) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'fleet-beacon) 0)
+         (rb? 'stargate)
+         (= (tb# 'fleet-beacon) 0)
          (or protoss-anti-tempest-vr-capped?
              (and (hash? open-facility-slots) (= open-stargate-slots 0))
              (and protoss-cap-air-6stalker-tech-due?
                   (not (and protoss-anti-tempest-pvp-due?
                             (or (not (hash? open-facility-slots)) (> open-stargate-slots 0))
-                            (< (unit-count-equivalent unit-counts 'void-ray) 2)))))
+                            (< (u# 'void-ray) 2)))))
          (not supply-preempt-now?)
          (>= gas 150))) ; physics: FleetBeacon costs 300M/200G
-  ;; L52-1B + L61B (`#1280`/`#1281`/`#1641` `#54 zig-reapers`):
-  ;; 1) When facing `>= 2` enemy Reapers with CyberCore ready and `< 4` Stalkers, hard-defer `zealot`
-  ;;    (melee can't catch Reapers!) and `robotics-facility` (150M/100G steals Stalkers & Shield Battery!).
-  ;; 2) When `< 5:00` (`frame < 6720`), `>= 2` enemy Reapers, and `< 6` Stalkers (no cloaked/det threat),
-  ;;    defer `twilight-council`, `stargate`, `forge`, `robotics-bay`, `templar-archive`, `dark-shrine`,
-  ;;    and `nexus` while keeping `cybernetics-core`, `warp-gate-research`, `gateway`, `stalker`,
-  ;;    `shield-battery`, and `pylon` fully active!
   (define protoss-anti-reaper-macro-active?
-    (and (eq? race 'Protoss)
-         (>= enemy-reaper-cnt 2)
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-         (< (unit-count-equivalent unit-counts 'stalker) 4)))
-  ;; L63 (`#1704` < 4:30 PvT Mass-Reaper Hold): Against >= 3 Reapers < 4:30 (`6048f`), keep
-  ;; Stalkers (up to `min(12, max(6, reapers))`) + mineral-line Shield Battery #1 ahead of
-  ;; RoboticsFacility / Twilight / Stargate / Forge / Nexus tech escrow!
+    (and (eq? race 'Protoss) (>= enemy-reaper-cnt 2) (rb? 'cybernetics-core) (< (u# 'stalker) 4)))
   (define protoss-early-mass-reaper-3plus?
     (and (eq? race 'Protoss)
          (< frame 6048)
          (>= enemy-reaper-cnt 3)
-         (< (unit-count-equivalent unit-counts 'stalker) (min 12 (max 6 enemy-reaper-cnt)))
+         (< (u# 'stalker) (min 12 (max 6 enemy-reaper-cnt)))
          (not enemy-cloaked-threat-active?)
          (not eff-req-det?)))
   (define protoss-early-reaper-battery-due?
     (and protoss-early-mass-reaper-3plus?
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-         (>= (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                (bldg-count-equivalent total-bldg-counts 'warp-gate))
-             2)
-         (= (bldg-count-equivalent total-bldg-counts 'shield-battery) 0)
-         (>= (unit-count-equivalent unit-counts 'stalker) 1)
+         (rb? 'cybernetics-core)
+         (>= (total-gw#) 2)
+         (= (tb# 'shield-battery) 0)
+         (>= (u# 'stalker) 1)
          (not supply-preempt-now?)))
   (define protoss-early-mass-reaper-defer-tech?
     (or protoss-early-mass-reaper-3plus?
         (and (eq? race 'Protoss)
              (< frame 6720)
              (>= enemy-reaper-cnt 2)
-             (< (unit-count-equivalent unit-counts 'stalker) 6)
+             (< (u# 'stalker) 6)
              (not enemy-cloaked-threat-active?)
              (not eff-req-det?))))
   (define (protoss-early-mass-reaper-deferred-tech-sym? nsym)
@@ -9473,56 +8403,41 @@
          (not (emergency-cloak-det-boost-info nsym))
          (or (memq nsym '(twilight-council stargate forge robotics-bay templar-archive dark-shrine nexus))
              (and (eq? nsym 'gateway)
-                  (>= (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                         (bldg-count-equivalent total-bldg-counts 'warp-gate))
-                      2)
-                  (< (unit-count-equivalent unit-counts 'stalker) 6)
+                  (>= (total-gw#) 2)
+                  (< (u# 'stalker) 6)
                   (or (< minerals 275)
                       (and (hash? open-facility-slots) (> open-gw-slots-live 0))))
-             (and (eq? nsym 'robotics-facility)
-                  (or protoss-early-mass-reaper-3plus?
-                      (< (unit-count-equivalent unit-counts 'stalker) 4))))))
+             (and (eq? nsym 'robotics-facility) (or protoss-early-mass-reaper-3plus? (< (u# 'stalker) 4))))))
   (define (protoss-anti-reaper-deferred-sym? nsym)
     (or (and protoss-anti-reaper-macro-active?
              (not (emergency-cloak-det-boost-info nsym))
              (or (and (eq? nsym 'zealot)
                       (< (- enemy-ground-combat-cnt enemy-reaper-cnt) 4))
                  (and (eq? nsym 'gateway)
-                      (>= (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                             (bldg-count-equivalent total-bldg-counts 'warp-gate))
-                          2)
-                      (< (unit-count-equivalent unit-counts 'stalker) 6)
+                      (>= (total-gw#) 2)
+                      (< (u# 'stalker) 6)
                       (or (< minerals 275)
                           (and (hash? open-facility-slots) (> open-gw-slots-live 0))))
-                 (and (eq? nsym 'robotics-facility)
-                      (< (unit-count-equivalent unit-counts 'stalker) 4))))
+                 (and (eq? nsym 'robotics-facility) (< (u# 'stalker) 4))))
         (protoss-early-mass-reaper-deferred-tech-sym? nsym)))
-  ;; L63 (`#1704` PvP Anti-Phoenix Stalker/Battery Lock): Against >= 2 Phoenix in PvP,
-  ;; lock mineral-line Shield Batteries (1/base up to 3) + bias Gateway spend to Stalkers
-  ;; (deferring Zealots/Immortals/Adepts/greedy RoboBay/Templar) until Stalker target is met!
-  (define enemy-phoenix-cnt (unit-count-equivalent enemy-u-counts 'phoenix))
+  (define enemy-phoenix-cnt (eu# 'phoenix))
   (define protoss-pvp-anti-phoenix-active?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Protoss)
          (>= enemy-phoenix-cnt 2)
          (not enemy-heavy-cap-air?)
-         (< (unit-count-equivalent unit-counts 'stalker)
-            (min 18 (max 10 (* 2 enemy-phoenix-cnt))))))
+         (< (u# 'stalker) (min 18 (max 10 (* 2 enemy-phoenix-cnt))))))
   (define protoss-pvp-anti-phoenix-battery-due?
     (and protoss-pvp-anti-phoenix-active?
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-         (< (bldg-count-equivalent total-bldg-counts 'shield-battery)
-            (min 3 (max 1 active-bases)))
-         (>= (unit-count-equivalent unit-counts 'stalker)
-             (if (= (bldg-count-equivalent total-bldg-counts 'shield-battery) 0) 2 4))
+         (rb? 'cybernetics-core)
+         (< (tb# 'shield-battery) (min 3 (max 1 active-bases)))
+         (>= (u# 'stalker) (if (= (tb# 'shield-battery) 0) 2 4))
          (not supply-preempt-now?)))
   (define protoss-pvp-anti-phoenix-gate-due?
     (and protoss-pvp-anti-phoenix-active?
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-         (< (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-               (bldg-count-equivalent total-bldg-counts 'warp-gate))
-            (min 4 (+ (max 1 active-bases) 2)))
-         (>= (unit-count-equivalent unit-counts 'stalker) 2)
+         (rb? 'cybernetics-core)
+         (< (total-gw#) (min 4 (+ (max 1 active-bases) 2)))
+         (>= (u# 'stalker) 2)
          (or (and (hash? open-facility-slots) (<= open-gw-slots-live 0) (>= minerals 150))
              (>= minerals 275))
          (not supply-preempt-now?)))
@@ -9534,11 +8449,8 @@
              (and (eq? nsym 'robotics-facility)
                   (not protoss-dt-shrine-prism-threat?)
                   (not enemy-cloaked-threat-active?)
-                  (< (unit-count-equivalent unit-counts 'stalker) 8))
-             (and (eq? nsym 'nexus)
-                  (>= total-townhalls-incl-pending 2)
-                  (< (unit-count-equivalent unit-counts 'stalker) 10)))))
-  ;; L35-P0-2 Pillar 1 + L36-P0-2 + L40-P0-2a + L42-P0-2a + L44-P0-2b + L63:
+                  (< (u# 'stalker) 8))
+             (and (eq? nsym 'nexus) (>= total-townhalls-incl-pending 2) (< (u# 'stalker) 10)))))
   (define protoss-urgent-aa-stalker-target
     (cond
       [protoss-anti-tempest-pvp-due?
@@ -9556,8 +8468,6 @@
            protoss-enemy-starport-banshee-threat?)
        6]
       [else 4]))
-  ;; Loop 85 (Gap C): Do not let 1-2 enemy air units (e.g. support Vikings) lock Stalker@840
-  ;; and starve Immortal #1-#2 when facing armored ground (Cyclones/Marauders/Tanks/Roaches/Stalkers)!
   (define protoss-light-air-yield-for-immortal?
     (and (eq? race 'Protoss)
          (< enemy-air-combat-cnt 3)
@@ -9568,26 +8478,17 @@
          (not protoss-confirmed-banshee-or-sptl?)
          (not protoss-anti-tempest-pvp-due?)
          (not protoss-pvp-anti-phoenix-active?)
-         (>= (unit-count-equivalent unit-counts 'stalker) 4)
-         (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
+         (>= (u# 'stalker) 4)
+         (rb? 'robotics-facility)
          (or (not (hash? open-facility-slots)) (> open-robo-slots 0))
-         (< (unit-count-equivalent unit-counts 'immortal) 2)
+         (< (u# 'immortal) 2)
          (or l85-protoss-proxy-def-active?
-             (> (+ (unit-count-equivalent enemy-u-counts 'cyclone)
-                   (unit-count-equivalent enemy-u-counts 'marauder)
-                   (unit-count-equivalent enemy-u-counts 'siege-tank)
-                   (unit-count-equivalent enemy-u-counts 'siege-tank-sieged)
-                   (unit-count-equivalent enemy-u-counts 'roach)
-                   (unit-count-equivalent enemy-u-counts 'ravager)
-                   (unit-count-equivalent enemy-u-counts 'stalker)
-                   (unit-count-equivalent enemy-u-counts 'immortal))
-                0))))
+             (> (eu#sum 'cyclone 'marauder 'siege-tank 'siege-tank-sieged 'roach 'ravager 'stalker 'immortal) 0))))
   (define protoss-urgent-aa-reaper-stalker-due?
     (and (eq? race 'Protoss)
          (not protoss-light-air-yield-for-immortal?)
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-         (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-               (bldg-count-equivalent ready-bldg-counts 'warp-gate)) 0)
+         (rb? 'cybernetics-core)
+         (> (ready-gw#) 0)
          (or (not (hash? open-facility-slots)) (> open-gw-slots-live 0))
          (or (and protoss-confirmed-banshee-or-sptl? has-gas-income?)
              (>= gas (if (or (>= enemy-air-combat-cnt 1)
@@ -9602,11 +8503,8 @@
              protoss-anti-tempest-pvp-due?
              protoss-cloaked-air-crisis?
              protoss-enemy-starport-banshee-threat?)
-         (< (unit-count-equivalent unit-counts 'stalker)
-            protoss-urgent-aa-stalker-target)
+         (< (u# 'stalker) protoss-urgent-aa-stalker-target)
          (not supply-preempt-now?)))
-  ;; Loop 87: Under active cloaked/air raid (Banshee / cloaked-air crisis / air dominance),
-  ;; cap Probe urgency below AA Stalker@840 and block Probe escrow drains down to 4..8 Probes.
   (define protoss-active-air-cloak-raid?
     (and (eq? race 'Protoss)
          (or (>= enemy-banshee-cnt 1)
@@ -9616,21 +8514,16 @@
   (define protoss-air-cloak-raid-pause-probes?
     (and protoss-active-air-cloak-raid?
          protoss-urgent-aa-reaper-stalker-due?
-         (< (unit-count-equivalent unit-counts 'stalker) 6)
+         (< (u# 'stalker) 6)
          (>= workers 4)
          (or (>= gas 50) has-gas-income?)))
-  ;; Loop 87B/87C: General active home-crisis / air-threat tech & over-macro pause.
-  ;; Use ONLY local `enemy-threat-supply` (NEVER inject global `believed-opp-army-sup` on a
-  ;; 1-unit poke!), NEVER suppress TownHall #2 (Natural expansion), and hard-block `stargate` /
-  ;; `twilight-council` during active Banshee/cloak crisis until Stalkers >= 10 (or >= 8 peaceful
-  ;; with >= 1 Observer & busy Gateways) and Observer >= 1!
   (define eff-home-enemy-army-sup
     (exact->inexact enemy-threat-supply))
   (define known-air-threat-active?
     (or (>= enemy-banshee-cnt 1)
         (>= enemy-muta-cnt-now 2)
-        (>= (unit-count-equivalent enemy-u-counts 'oracle) 1)
-        (>= (unit-count-equivalent enemy-u-counts 'void-ray) 2)
+        (>= (eu# 'oracle) 1)
+        (>= (eu# 'void-ray) 2)
         enemy-cap-air?
         enemy-air-dominated-now?
         protoss-cloaked-air-crisis?
@@ -9647,7 +8540,6 @@
          (>= workers crisis-worker-throttle-floor)))
   (define (home-crisis-suppressed-tech-or-exp-sym? nsym)
     (and (not zero-townhall-rebuild-due?)
-         ;; Loop 87C: NEVER suppress TownHall #2 (Natural expansion) during home crisis!
          (not (and (eq? nsym race-expand-sym) (< total-townhalls-incl-pending 2)))
          (or
           ;; Case A: Protoss active air/cloak/Banshee crisis suppresses luxury tech/Stargate before AA + Observer
@@ -9657,8 +8549,8 @@
                    protoss-confirmed-banshee-or-sptl?)
                (not enemy-heavy-cap-air?)
                (not protoss-anti-tempest-pvp-due?)
-               (let ([st-cnt (unit-count-equivalent unit-counts 'stalker)]
-                     [obs-cnt (unit-count-equivalent unit-counts 'observer)]
+               (let ([st-cnt (u# 'stalker)]
+                     [obs-cnt (u# 'observer)]
                      [banshee-or-cloak? (or (>= enemy-banshee-cnt 1)
                                             protoss-cloaked-air-crisis?
                                             protoss-confirmed-banshee-or-sptl?
@@ -9675,9 +8567,7 @@
                           (and (< minerals 750)
                                (eq? nsym 'forge)
                                (not (emergency-cloak-det-boost-info 'forge))
-                               (or (>= (bldg-count-equivalent total-bldg-counts 'forge) 1)
-                                   (> (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0)
-                                   (> obs-cnt 0)))
+                               (or (>= (tb# 'forge) 1) (tb? 'robotics-facility) (> obs-cnt 0)))
                           (and (< minerals 750)
                                (eq? nsym 'nexus)
                                (>= total-townhalls-incl-pending 3))))))
@@ -9692,85 +8582,70 @@
                            (not protoss-anti-tempest-pvp-due?))
                       (and (eq? nsym 'forge)
                            (not (emergency-cloak-det-boost-info 'forge))
-                           (or (>= (bldg-count-equivalent total-bldg-counts 'forge) 1)
-                               (> (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0)
-                               (> (unit-count-equivalent unit-counts 'observer) 0)))
+                           (or (>= (tb# 'forge) 1) (tb? 'robotics-facility) (u? 'observer)))
                       (and (eq? nsym 'nexus)
                            (>= total-townhalls-incl-pending 3)))]
                  [(Terran)
                   (or (eq? nsym 'fusion-core)
                       (and (eq? nsym 'armory) (not enemy-cap-air?))
                       (and (eq? nsym 'ghost-academy)
-                           (= (unit-count-equivalent enemy-u-counts 'high-templar) 0)
-                           (= (unit-count-equivalent enemy-u-counts 'archon) 0)
-                           (= (bldg-count-equivalent enemy-b-counts 'templar-archive) 0))
-                      (and (eq? nsym 'engineering-bay)
-                           (>= (bldg-count-equivalent total-bldg-counts 'engineering-bay) 1))
+                           (= (eu# 'high-templar) 0)
+                           (= (eu# 'archon) 0)
+                           (= (eb# 'templar-archive) 0))
+                      (and (eq? nsym 'engineering-bay) (>= (tb# 'engineering-bay) 1))
                       (and (eq? nsym 'command-center)
                            (>= total-townhalls-incl-pending 3)))]
                  [(Zerg)
                   (or (memq nsym '(infestation-pit nydus-network ultralisk-cavern))
-                      (and (eq? nsym 'evolution-chamber)
-                           (>= (bldg-count-equivalent total-bldg-counts 'evolution-chamber) 1))
+                      (and (eq? nsym 'evolution-chamber) (>= (tb# 'evolution-chamber) 1))
                       (and (eq? nsym 'hatchery)
                            (>= total-townhalls-incl-pending 3)))]
                  [else #f])))))
   (define protoss-banshee-gate3-due?
     (and protoss-confirmed-banshee-or-sptl?
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-         (< (bldg-count-equivalent total-bldg-counts 'gateway) 3)
-         (>= (unit-count-equivalent unit-counts 'stalker) 2)
+         (rb? 'cybernetics-core)
+         (< (tb# 'gateway) 3)
+         (>= (u# 'stalker) 2)
          (not supply-preempt-now?)
          (or (and (hash? open-facility-slots)
                   (<= open-gw-slots-live 0)
                   (>= minerals 100))
              (and (< gas 50) (>= minerals 150))
              (>= minerals 275))))
-  ;; L45-P0-2b: Hard-block dark-shrine, templar-archive, archon, high-templar, dark-templar,
-  ;; and assimilator #3+ under confirmed Banshee / <= 6m StarportTechLab until Stalkers >= target!
   (define (protoss-banshee-hard-block-sym? nsym)
     (and protoss-confirmed-banshee-or-sptl?
-         (< (unit-count-equivalent unit-counts 'stalker) protoss-urgent-aa-stalker-target)
+         (< (u# 'stalker) protoss-urgent-aa-stalker-target)
          (or (memq nsym '(dark-shrine templar-archive archon high-templar dark-templar))
-             (and (eq? nsym 'assimilator)
-                  (>= (bldg-count-equivalent total-bldg-counts 'assimilator) 2)))))
+             (and (eq? nsym 'assimilator) (>= (tb# 'assimilator) 2)))))
   (define (protoss-banshee-defer-non-aa-sym? nsym)
     (and protoss-confirmed-banshee-or-sptl?
-         (< (unit-count-equivalent unit-counts 'stalker) protoss-urgent-aa-stalker-target)
+         (< (u# 'stalker) protoss-urgent-aa-stalker-target)
          (not (and (eq? nsym 'immortal) protoss-heavy-armored-ground-immortal-needed?))
          (or (memq nsym '(charge twilight-council blink templar-archive dark-shrine
                           archon high-templar dark-templar robotics-bay
                           immortal warp-prism zealot adept sentry))
              (and (eq? nsym 'nexus) (>= total-townhalls-incl-pending 2))
-             (and (eq? nsym 'assimilator)
-                  (>= (bldg-count-equivalent total-bldg-counts 'assimilator) 2))
-             (and (eq? nsym 'shield-battery)
-                  (>= (bldg-count-equivalent total-bldg-counts 'shield-battery) 1))
+             (and (eq? nsym 'assimilator) (>= (tb# 'assimilator) 2))
+             (and (eq? nsym 'shield-battery) (>= (tb# 'shield-battery) 1))
              (and (eq? nsym 'forge)
                   (not (emergency-cloak-det-boost-info 'forge))
-                  (or (> (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0)
-                      (> (unit-count-equivalent unit-counts 'observer) 0)))
+                  (or (tb? 'robotics-facility) (u? 'observer)))
              (and (eq? nsym 'stargate)
-                  (or (< (unit-count-equivalent unit-counts 'observer) 1)
-                      (< (unit-count-equivalent unit-counts 'stalker) 8)
-                      (and (< (unit-count-equivalent unit-counts 'stalker) 10)
-                           (or under-attack? (> open-gw-slots-live 0))))))))
+                  (or (< (u# 'observer) 1)
+                      (< (u# 'stalker) 8)
+                      (and (< (u# 'stalker) 10) (or under-attack? (> open-gw-slots-live 0))))))))
   (define protoss-pure-reaper-or-air-demote-zealot?
     (and (eq? race 'Protoss)
          (not protoss-phoenix-closure-needed?)
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
+         (rb? 'cybernetics-core)
          (or (>= enemy-reaper-cnt 2)
              (>= enemy-air-combat-cnt 1)
              protoss-cloaked-air-crisis?)
          (<= (- enemy-ground-combat-cnt enemy-reaper-cnt) 1)
          (>= gas 25)))
-  ;; L35-P0-2 Pillar 2 + Loop 87B: Detect Bio-heavy or midgame Bio+Tank Terran so
-  ;; RoboticsBay + Colossus take priority over excess Immortals, Observers, and Zealots.
   (define protoss-enemy-heavy-bio?
     (and (eq? race 'Protoss)
-         (or (>= enemy-terran-bio-cnt 16)
-             (and (>= enemy-terran-bio-cnt 12)
-                  (>= (unit-count-equivalent enemy-u-counts 'medivac) 2)))
+         (or (>= enemy-terran-bio-cnt 16) (and (>= enemy-terran-bio-cnt 12) (>= (eu# 'medivac) 2)))
          (not enemy-heavy-cap-air?)
          (not opp-cap-air-override?)
          (not (and (>= enemy-air-combat-cnt 4)
@@ -9789,23 +8664,20 @@
     (if (>= active-bases 3) 5 3))
   (define protoss-pvt-anti-bio-colossus-due?
     (and protoss-enemy-heavy-bio?
-         (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'robotics-bay) 0)
+         (rb? 'robotics-facility)
+         (rb? 'robotics-bay)
          (or (not (hash? open-facility-slots)) (> open-robo-slots 0))
-         (< (unit-count-equivalent unit-counts 'colossus)
-            protoss-pvt-anti-bio-colossus-target)))
+         (< (u# 'colossus) protoss-pvt-anti-bio-colossus-target)))
   (define protoss-pvt-anti-bio-lance-due?
     (and protoss-enemy-heavy-bio?
-         (> (bldg-count-equivalent ready-bldg-counts 'robotics-bay) 0)
-         (>= (unit-count-equivalent unit-counts 'colossus) 1)
+         (rb? 'robotics-bay)
+         (>= (u# 'colossus) 1)
          (not (step-already-satisfied? 'extended-thermal-lance))))
-  ;; Loop 81: Generalize 2nd Robotics Facility to ALL 3-base Protoss matchups (>= 7:30 or
-  ;; RoboticsBay + >= 48w, >= 42w, >= 5 Gateways, >= 100G) while preserving heavy-bio PvT trigger!
   (define protoss-pvt-2nd-robo-due?
     (and (eq? race 'Protoss)
          (>= active-bases 3)
-         (= (bldg-count-equivalent total-bldg-counts 'robotics-facility) 1)
-         (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
+         (= (tb# 'robotics-facility) 1)
+         (rb? 'robotics-facility)
          (or (>= army-supply 22) (>= minerals 550))
          (not under-early-rush-crisis?)
          (not enemy-heavy-cap-air?)
@@ -9814,38 +8686,34 @@
          (not protoss-anti-tempest-pvp-due?)
          (not supply-preempt-now?)
          (or (and protoss-enemy-heavy-bio?
-                  (> (bldg-count-equivalent total-bldg-counts 'robotics-bay) 0)
+                  (tb? 'robotics-bay)
                   (>= workers 42)
                   (or (<= open-robo-slots 0)
                       (>= minerals 300)))
              (and (or (>= frame 10080)
-                      (and (> (bldg-count-equivalent total-bldg-counts 'robotics-bay) 0)
+                      (and (tb? 'robotics-bay)
                            (>= workers 48)
-                           (>= (bldg-count-equivalent total-bldg-counts 'gateway) 7)))
+                           (>= (tb# 'gateway) 7)))
                   (>= workers 42)
-                  (>= (bldg-count-equivalent total-bldg-counts 'gateway) 5)
+                  (>= (tb# 'gateway) 5)
                   (>= gas 100)
                   (or (<= open-robo-slots 0)
                       (>= minerals 200))))))
-  ;; Loop 81: Strict PvP upgrade ordering (Blink & +1 Ground Weapons strictly ahead of Charge,
-  ;; Resonating Glaives, Gravitic Booster, and Gravitic Drive) + mandatory 2-3 base splash tech!
   (define protoss-pvp-blink-done-or-pending?
     (step-already-satisfied? 'blink))
   (define protoss-pvp-weapons1-done-or-pending?
     (step-already-satisfied? 'protoss-ground-weapons-1))
-  (define protoss-has-splash-tech-started?
-    (or (> (bldg-count-equivalent total-bldg-counts 'robotics-bay) 0)
-        (> (bldg-count-equivalent total-bldg-counts 'templar-archive) 0)))
+  (define protoss-has-splash-tech-started? (or (tb? 'robotics-bay) (tb? 'templar-archive)))
   (define protoss-pvp-twilight-for-blink-due?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Protoss)
          (>= active-bases 2)
-         (= (bldg-count-equivalent total-bldg-counts 'twilight-council) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
+         (= (tb# 'twilight-council) 0)
+         (rb? 'cybernetics-core)
          (>= workers 28)
          (or (>= frame 5376) (>= workers 30))
-         (>= (bldg-count-equivalent total-bldg-counts 'gateway) 2)
-         (>= (unit-count-equivalent unit-counts 'stalker) 2)
+         (>= (tb# 'gateway) 2)
+         (>= (u# 'stalker) 2)
          (>= gas 75)
          (not supply-preempt-now?)
          (not under-attack?)
@@ -9855,15 +8723,13 @@
          (not protoss-early-breach-no-tech?)
          (not protoss-anti-dt-or-prism-obs1-urgent?)
          (not protoss-cloaked-air-crisis?)
-         (or (not protoss-pvp-anti-phoenix-active?)
-             (>= (unit-count-equivalent unit-counts 'stalker) 6))))
+         (or (not protoss-pvp-anti-phoenix-active?) (>= (u# 'stalker) 6))))
   (define protoss-pvp-blink-priority-due?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Protoss)
-         (> (bldg-count-equivalent ready-bldg-counts 'twilight-council) 0)
-         (or (not (hash? open-facility-slots))
-             (> (hash-ref open-facility-slots 'twilight-council 0) 0))
-         (>= (unit-count-equivalent unit-counts 'stalker) 3)
+         (rb? 'twilight-council)
+         (slot-open? 'twilight-council)
+         (>= (u# 'stalker) 3)
          (not protoss-pvp-blink-done-or-pending?)
          (not supply-preempt-now?)
          (not under-early-rush-crisis?)
@@ -9874,11 +8740,11 @@
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Protoss)
          (>= active-bases 2)
-         (= (bldg-count-equivalent total-bldg-counts 'forge) 0)
-         (>= (bldg-count-equivalent total-bldg-counts 'gateway) 4)
+         (= (tb# 'forge) 0)
+         (>= (tb# 'gateway) 4)
          (or (>= frame 6384) (>= active-bases 3))
          (>= army-supply 14)
-         (or (> (bldg-count-equivalent total-bldg-counts 'twilight-council) 0)
+         (or (tb? 'twilight-council)
              (>= frame 7392))
          (not supply-preempt-now?)
          (not under-attack?)
@@ -9890,9 +8756,8 @@
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Protoss)
          (>= active-bases 2)
-         (> (bldg-count-equivalent ready-bldg-counts 'forge) 0)
-         (or (not (hash? open-facility-slots))
-             (> (hash-ref open-facility-slots 'forge 0) 0))
+         (rb? 'forge)
+         (slot-open? 'forge)
          (not protoss-pvp-weapons1-done-or-pending?)
          (not supply-preempt-now?)
          (not under-early-rush-crisis?)
@@ -9904,13 +8769,9 @@
          (eq? enemy-race 'Protoss)
          (cond
            [(eq? nsym 'charge)
-            (and (not protoss-pvp-blink-done-or-pending?)
-                 (not (and (>= (unit-count-equivalent unit-counts 'zealot) 8)
-                           (< (unit-count-equivalent unit-counts 'stalker) 2))))]
+            (and (not protoss-pvp-blink-done-or-pending?) (not (and (>= (u# 'zealot) 8) (< (u# 'stalker) 2))))]
            [(eq? nsym 'resonating-glaives)
-            (and (not protoss-pvp-blink-done-or-pending?)
-                 (not (and (>= (unit-count-equivalent unit-counts 'adept) 6)
-                           (< (unit-count-equivalent unit-counts 'stalker) 2))))]
+            (and (not protoss-pvp-blink-done-or-pending?) (not (and (>= (u# 'adept) 6) (< (u# 'stalker) 2))))]
            [(memq nsym '(gravitic-booster gravitic-drive))
             (or (not protoss-pvp-blink-done-or-pending?)
                 (not protoss-pvp-weapons1-done-or-pending?)
@@ -9929,7 +8790,7 @@
          (>= active-bases 2)
          (or (and (>= active-bases 3) (>= frame 8736))
              (and (>= active-bases 2) (>= frame 9408)))
-         (>= (bldg-count-equivalent total-bldg-counts 'gateway)
+         (>= (tb# 'gateway)
              (if (>= frame 10752) 3 4))
          (or (>= army-supply 14) (>= minerals 400))
          (>= gas 100)
@@ -9941,106 +8802,89 @@
          (not under-early-rush-crisis?)
          (not supply-preempt-now?)))
   (define protoss-mandatory-templar-archive-due?
-    (and (> (bldg-count-equivalent ready-bldg-counts 'twilight-council) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'templar-archive) 0)
+    (and (rb? 'twilight-council)
+         (= (tb# 'templar-archive) 0)
          (>= gas 125) ; physics: TemplarArchive costs 150M/200G
          (or (and protoss-mandatory-splash-due?
-                  (or (= (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
-                      (and (>= (unit-count-equivalent enemy-u-counts 'viking-fighter) 6)
-                           (= (unit-count-equivalent unit-counts 'colossus) 0))))
+                  (or (= (rb# 'robotics-facility) 0) (and (>= (eu# 'viking-fighter) 6) (= (u# 'colossus) 0))))
              (and (eq? race 'Protoss)
                   (eq? enemy-race 'Protoss)
                   (>= active-bases 2)
                   (not supply-preempt-now?)
                   (not protoss-anti-tempest-pvp-due?)
-                  (or (>= (unit-count-equivalent enemy-u-counts 'high-templar) 2)
+                  (or (>= (eu# 'high-templar) 2)
                       (and (not protoss-pvp-mass-stalker-no-air?)
-                           (or (= (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0)
-                               (> (bldg-count-equivalent total-bldg-counts 'robotics-bay) 0)
+                           (or (= (tb# 'robotics-facility) 0)
+                               (tb? 'robotics-bay)
                                (>= active-bases 3)
                                (>= frame 8064)) ; pro-data: PvP midgame Archon transition after 6:00 or 3-base / post-RoboBay
-                           (>= (+ (unit-count-equivalent enemy-u-counts 'zealot)
-                                  (unit-count-equivalent enemy-u-counts 'stalker)
-                                  (unit-count-equivalent enemy-u-counts 'adept)
-                                  (unit-count-equivalent enemy-u-counts 'archon))
-                               10))))))) ; pro-data: PvP heavy Gateway >= 10 units triggers Archon tech
+                           (>= (eu#sum 'zealot 'stalker 'adept 'archon) 10))))))) ; pro-data: PvP heavy Gateway >= 10 units triggers Archon tech
   (define protoss-midgame-disruptor-due?
     (and (eq? race 'Protoss)
-         (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'robotics-bay) 0)
+         (rb? 'robotics-facility)
+         (rb? 'robotics-bay)
          (or (not (hash? open-facility-slots)) (> open-robo-slots 0))
-         (< (unit-count-equivalent unit-counts 'disruptor) 3)
+         (< (u# 'disruptor) 3)
          (>= gas 125)
          (not enemy-air-dominant?)
          (not protoss-cloaked-air-crisis?)
          (not protoss-anti-tempest-pvp-due?)
          (not supply-preempt-now?)
-         (or (and (>= (unit-count-equivalent enemy-u-counts 'viking-fighter) 6)
-                  (>= (unit-count-equivalent unit-counts 'colossus) 1)
-                  (or (< enemy-siege-tank-cnt 4)
-                      (>= (unit-count-equivalent unit-counts 'immortal) 3)))
-             (and protoss-pvp-mass-stalker-no-air?
-                  (>= (unit-count-equivalent unit-counts 'colossus) 1))
-             (and (= (unit-count-equivalent unit-counts 'colossus) 0)
+         (or (and (>= (eu# 'viking-fighter) 6)
+                  (>= (u# 'colossus) 1)
+                  (or (< enemy-siege-tank-cnt 4) (>= (u# 'immortal) 3)))
+             (and protoss-pvp-mass-stalker-no-air? (>= (u# 'colossus) 1))
+             (and (= (u# 'colossus) 0)
                   (< gas 200)
                   (>= frame 9408)))))
   (define (protoss-pvt-anti-bio-demote-sym? nsym)
     (and protoss-enemy-heavy-bio?
-         (> (bldg-count-equivalent ready-bldg-counts 'robotics-bay) 0)
-         (< (unit-count-equivalent unit-counts 'colossus)
-            protoss-pvt-anti-bio-colossus-target)
+         (rb? 'robotics-bay)
+         (< (u# 'colossus) protoss-pvt-anti-bio-colossus-target)
          (not (and (eq? nsym 'disruptor) protoss-midgame-disruptor-due?))
          (memq nsym '(disruptor oracle adept))))
   (define protoss-midgame-colossus-due?
     (and (eq? race 'Protoss)
-         (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'robotics-bay) 0)
+         (rb? 'robotics-facility)
+         (rb? 'robotics-bay)
          (or (not (hash? open-facility-slots)) (> open-robo-slots 0))
-         (not (and (>= (unit-count-equivalent enemy-u-counts 'viking-fighter) 6)
-                   (>= (unit-count-equivalent unit-counts 'colossus) 1)))
+         (not (and (>= (eu# 'viking-fighter) 6) (>= (u# 'colossus) 1)))
          (or protoss-enemy-heavy-bio?
              protoss-pvt-bio-tank-observed?
              (and (not enemy-air-dominant?)
                   (not protoss-cloaked-air-crisis?)))
-         (< (unit-count-equivalent unit-counts 'colossus) 5)))
-  ;; Loop 65B + L65H (`#1861`/`#1947`/`#1950`, Protoss-only): Midgame Warp Prism (`u = 565.0`,
-  ;; strictly below Urgent Immortal `610` / Colossus `600`/`566`) aligned to >= 2 bases,
-  ;; Charge (or >= 4:30 with >= 4 ready WGs), and >= 1 Immortal (PvP >= 2) or >= 1 Colossus!
+         (< (u# 'colossus) 5)))
   (define protoss-midgame-warp-prism-due?
     (and (eq? race 'Protoss)
          (> protoss-warp-prism-cap 0)
          (>= active-bases 2)
-         (= (unit-count-equivalent unit-counts 'warp-prism) 0)
+         (= (u# 'warp-prism) 0)
          (or (memq 'charge researched-upgrades)
              (memq 'charge pending-upgrades)
              (memq 'zealot-charge researched-upgrades)
              (memq 'zealot-charge pending-upgrades)
              (and (>= frame 6048)
-                  (>= (bldg-count-equivalent ready-bldg-counts 'warp-gate) 4)))
-         (or (>= (bldg-count-equivalent ready-bldg-counts 'warp-gate) 4)
+                  (>= (rb# 'warp-gate) 4)))
+         (or (>= (rb# 'warp-gate) 4)
              (and (or (memq 'warp-gate-research researched-upgrades)
                       (memq 'warp-gate researched-upgrades))
-                  (>= (bldg-count-equivalent ready-bldg-counts 'gateway) 4)))
-         (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
+                  (>= (rb# 'gateway) 4)))
+         (rb? 'robotics-facility)
          (or (not (hash? open-facility-slots)) (> open-robo-slots 0))
-         (or (>= (unit-count-equivalent unit-counts 'immortal) 1)
-             (>= (unit-count-equivalent unit-counts 'colossus) 1))
+         (or (>= (u# 'immortal) 1) (>= (u# 'colossus) 1))
          (not supply-preempt-now?)
          (not protoss-anti-dt-or-prism-obs1-urgent?)
          (not protoss-early-rush-zealot-first?)
          (not under-early-rush-crisis?)
          (not early-rush-override-active?)
-         (not (and (eq? enemy-race 'Protoss)
-                   (< (unit-count-equivalent unit-counts 'immortal) 2)))
+         (not (and (eq? enemy-race 'Protoss) (< (u# 'immortal) 2)))
          (>= supply-left 2)))
-  ;; Loop 65H (`#1947`/`#1950`, Protoss-only): Anti-Tempest PvP FleetBeacon deferral while
-  ;; open Stargate slots still need < 3 Void Rays, and midgame PvT Chargelot floor (`u >= 555.0`).
   (define protoss-anti-tempest-defer-beacon?
     (and (eq? race 'Protoss)
          protoss-anti-tempest-pvp-due?
-         (> (bldg-count-equivalent ready-bldg-counts 'stargate) 0)
+         (rb? 'stargate)
          (or (not (hash? open-facility-slots)) (> open-stargate-slots 0))
-         (< (unit-count-equivalent unit-counts 'void-ray) 2)))
+         (< (u# 'void-ray) 2)))
   (define protoss-pvt-midgame-chargelot-due?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Terran)
@@ -10049,47 +8893,35 @@
              (memq 'charge pending-upgrades)
              (memq 'zealot-charge researched-upgrades)
              (memq 'zealot-charge pending-upgrades))
-         (< (unit-count-equivalent unit-counts 'zealot) 10)
-         ;; Loop 87: Against >= 3 Siege Tanks with ready Robo needing Immortals #1-#3,
-         ;; do not let Chargelots drain minerals below 275M ahead of anti-Tank Immortals.
+         (< (u# 'zealot) 10)
          (not (and (>= enemy-siege-tank-cnt 3)
-                   (< (unit-count-equivalent unit-counts 'immortal) 3)
-                   (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
+                   (< (u# 'immortal) 3)
+                   (rb? 'robotics-facility)
                    (< minerals 275)))
-         (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-               (bldg-count-equivalent ready-bldg-counts 'warp-gate)) 0)
+         (> (ready-gw#) 0)
          (or (not (hash? open-facility-slots)) (> open-gw-slots-live 0))
          (not enemy-air-dominant?)
          (not enemy-heavy-cap-air?)
          (not protoss-early-mass-reaper-defer-tech?)
          (not supply-preempt-now?)
          (>= supply-left 2)))
-  (define protoss-midgame-archon-due?
-    (and (eq? race 'Protoss)
-         (>= (unit-count-equivalent unit-counts 'high-templar) 2)))
+  (define protoss-midgame-archon-due? (and (eq? race 'Protoss) (>= (u# 'high-templar) 2)))
   (define protoss-midgame-ht-due?
     (and (eq? race 'Protoss)
-         (> (bldg-count-equivalent ready-bldg-counts 'templar-archive) 0)
+         (rb? 'templar-archive)
          (or (not (hash? open-facility-slots)) (> open-gw-slots-live 0))
          (>= workers 34)
          (>= gas 150)
-         (< (unit-count-equivalent unit-counts 'high-templar) 4)))
-  ;; L40-P0-2c (`#04/#05` Protoss GasRich `147G/80M`, `365G`):
-  ;; Dump surplus gas into High Templar (`50M/150G`) when Templar Archive is ready and mineral-low!
+         (< (u# 'high-templar) 4)))
   (define protoss-gas-sink-ht-due?
     (and (eq? race 'Protoss)
-         (> (bldg-count-equivalent ready-bldg-counts 'templar-archive) 0)
+         (rb? 'templar-archive)
          (or (not (hash? open-facility-slots)) (> open-gw-slots-live 0))
          (>= gas 175)
          (< minerals 140)
          (not supply-preempt-now?)
          (not enemy-air-dominant?)
-         (< (unit-count-equivalent unit-counts 'high-templar) 6)))
-  ;; L57-B1 (Lightweight `L52-1A` ONLY — NO `L52-2A` runtime lock, NO `L53-W2-4` Forge/RoboBay/Immortal!):
-  ;; On 1 base (`<= total-townhalls-incl-pending 1`) during the Natural Nexus expand window once
-  ;; `>= 2` combat units exist (preserving L51-1A's `-37.5s` 1st Stalker!), not under attack/rush/reaper/cloak
-  ;; crisis, and `minerals >= 225`, yield L51-1A Stalker boost, `robotics-facility`, extra `gateway` (`>= 1`),
-  ;; and `twilight-council` so `400M` Natural Nexus lands cleanly!
+         (< (u# 'high-templar) 6)))
   (define protoss-1base-nat-nexus-floor-yield?
     (and (eq? race 'Protoss)
          (<= total-townhalls-incl-pending 1)
@@ -10108,31 +8940,18 @@
          (not protoss-confirmed-banshee-or-sptl?)
          (not protoss-cloaked-air-crisis?)
          (not supply-preempt-now?)
-         (>= (+ (unit-count-equivalent unit-counts 'zealot)
-                (unit-count-equivalent unit-counts 'stalker)
-                (unit-count-equivalent unit-counts 'adept)
-                (unit-count-equivalent unit-counts 'sentry)
-                (unit-count-equivalent unit-counts 'immortal))
-             2)
+         (>= (u#sum 'zealot 'stalker 'adept 'sentry 'immortal) 2)
          (>= minerals 225)))
   (define (protoss-1base-nat-floor-deferred-sym? nsym)
     (and protoss-1base-nat-nexus-floor-yield?
          (not (emergency-cloak-det-boost-info nsym))
          (or (eq? nsym 'robotics-facility)
-             (and (eq? nsym 'gateway)
-                  (not protoss-pvz-wall-slot3-gate2-due?)
-                  (>= (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                         (bldg-count-equivalent total-bldg-counts 'warp-gate))
-                      1))
+             (and (eq? nsym 'gateway) (not protoss-pvz-wall-slot3-gate2-due?) (>= (total-gw#) 1))
              (eq? nsym 'twilight-council))))
-  ;; L51-1A (`#1235`/`#1240` `#60/#75/#78/#18/#51`): Eliminate the +41..84s `CyberCore Done -> 1st Stalker` dead zone!
-  ;; Boost the first 2 Stalkers (`u = 525.0 > zealot@494.0`, `blk = #t` at >=90M) as soon as CyberCore is ready,
-  ;; open Gateway slot exists, and gas >= 50 (outside early-nat-exp-window? / pvz-early-ling-zealot-pump? / rush).
   (define protoss-early-core-stalker-due?
     (and (eq? race 'Protoss)
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-         (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-               (bldg-count-equivalent ready-bldg-counts 'warp-gate)) 0)
+         (rb? 'cybernetics-core)
+         (> (ready-gw#) 0)
          (or (not (hash? open-facility-slots)) (> open-gw-slots-live 0))
          (not early-nat-exp-window?)
          (not protoss-1base-nat-nexus-floor-yield?)
@@ -10144,23 +8963,13 @@
          (not protoss-early-breach-zealot-due?)
          (not supply-preempt-now?)
          (>= gas 50)
-         (< (+ (unit-count-equivalent unit-counts 'stalker)
-               (unit-count-equivalent unit-counts 'adept))
-            2)))
-  ;; Loop 85C: Once CyberneticsCore #1 finishes with 0 ranged defenders (Stalker/Adept),
-  ;; train the very first ranged unit (u=626.0, blk=#t) strictly ahead of WarpGate research (620.0)
-  ;; and Probe (575.0) so early raiders never arrive against 0 ranged defenders.
-  (define protoss-ranged-combat-cnt
-    (if (eq? race 'Protoss)
-        (+ (unit-count-equivalent unit-counts 'stalker)
-           (unit-count-equivalent unit-counts 'adept))
-        0))
+         (< (+ (u# 'stalker) (u# 'adept)) 2)))
+  (define protoss-ranged-combat-cnt (if (eq? race 'Protoss) (+ (u# 'stalker) (u# 'adept)) 0))
   (define protoss-first-ranged-unit-urgent?
     (and (eq? race 'Protoss)
          (= protoss-ranged-combat-cnt 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-         (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-               (bldg-count-equivalent ready-bldg-counts 'warp-gate)) 0)
+         (rb? 'cybernetics-core)
+         (> (ready-gw#) 0)
          (or (not (hash? open-facility-slots)) (> open-gw-slots-live 0))
          (not early-nat-exp-window?)
          (not protoss-1base-nat-nexus-floor-yield?)
@@ -10180,7 +8989,7 @@
         'stalker))
   (define protoss-midgame-stalker-pump-due?
     (and (eq? race 'Protoss)
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
+         (rb? 'cybernetics-core)
          (not early-nat-exp-window?)
          (not protoss-1base-nat-nexus-floor-yield?)
          (not pvz-early-ling-zealot-pump?)
@@ -10190,7 +8999,6 @@
          (or (not (hash? open-facility-slots)) (> open-gw-slots-live 0))
          (or (>= gas 50)
              (and (>= minerals 200) (>= gas 25)))))
-  ;; W9-P0-3-belief + W10-P0-3-belief: Stop Stalker escrow from starving Probes (<44W) or idle-Robo Immortals/Colossi
   (define protoss-stalker-nonblocking-now?
     (and (eq? race 'Protoss)
          (not enemy-air-dominated-now?)
@@ -10199,7 +9007,7 @@
          (not (and protoss-early-core-stalker-due? (>= minerals 90)))
          (not (and protoss-pvz-ranged-stalker-core-due?
                    (or (>= enemy-roach-ravager-cnt 1)
-                       (and (< (unit-count-equivalent unit-counts 'stalker) 2)
+                       (and (< (u# 'stalker) 2)
                             (>= minerals 100)))))
          (or (and (< workers 44)
                   (not under-attack?)
@@ -10210,66 +9018,56 @@
              (and (or protoss-robo-immortal-due? protoss-midgame-colossus-due?)
                   (>= minerals 150)
                   (>= gas 75)))))
-  ;; W8-P0-1-belief (#18/#30): When facing air / capital air with >= 3 ready Gateways & CyberCore,
-  ;; NEVER let void-ray / tempest / robotics-bay escrow hard-block Stalker training when minerals >= 250
-  ;; or Stargate slots are busy/absent!
   (define protoss-aa-stalker-over-heavy-escrow?
     (and (eq? race 'Protoss)
          (or eff-req-aa? enemy-cap-air?)
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
+         (rb? 'cybernetics-core)
          (>= ready-protoss-gateways 3)))
-  ;; W7-P0-4-belief + W9-P0-4-belief + L49-W1B (`#1155`/`#1157`): Peaceful early Zerg Queen target
-  ;; (2 on 1 Hatch, 3 on 2 Hatches >=22W/2:40/RW, 4 on 3+ Hatches) keeping Queen #2-#4 on Pro pace (`2:05-4:24`).
-  ;; Preserves W8-P0-2(b) non-blocking at 100M when cur-queens >= active-bases past 3:40 (`4928f`).
   (define zerg-early-pro-queen-target
     (cond
       [(< total-townhalls-incl-pending 2) 2]
       [zerg-unwalled-speedling-punish-due? 2]
       [(>= total-townhalls-incl-pending 3) 4]
-      [(or (> (+ (bldg-count-equivalent total-bldg-counts 'roach-warren)
-                 (bldg-count-equivalent total-bldg-counts 'baneling-nest)) 0)
+      [(or (> (+ (tb# 'roach-warren) (tb# 'baneling-nest)) 0)
            (and (< gas 100)
                 (or (>= workers 22) (>= frame 3584))))
        3]
       [else 2]))
   (define zerg-early-peaceful-queen-window?
     (and (eq? race 'Zerg)
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
+         (rb? 'spawning-pool)
          (not under-attack?)
          (not under-early-rush-crisis?)
          (<= enemy-threat-supply 0)
          (>= workers 16)
-         (< (unit-count-equivalent unit-counts 'queen) zerg-early-pro-queen-target)
+         (< (u# 'queen) zerg-early-pro-queen-target)
          (or (and (< frame 4928) (>= minerals 75))
              (and (< frame 6272)
                   (> army-supply 0)
-                  (or (and (< (unit-count-equivalent unit-counts 'queen) active-bases)
+                  (or (and (< (u# 'queen) active-bases)
                            (>= minerals 100))
                       (>= minerals 150))))))
-  ;; W8-P0-2-belief (#16/#10/#28): Make Queen non-blocking whenever cur-queens >= active-bases
-  ;; OR (larva >= 3 & minerals < 150 & army-supply < 20) (except brief pre-3:40 peaceful Queen #1-#3 window).
   (define queen-non-blocking-now?
     (and (eq? race 'Zerg)
          (not zerg-early-peaceful-queen-window?)
          (not zerg-banshee-queen5-floor-needed?)
          (not zerg-heavy-air-queen-due?)
-         (or (>= (unit-count-equivalent unit-counts 'queen) (max 1 active-bases))
+         (or (>= (u# 'queen) (max 1 active-bases))
              (and (hash? open-facility-slots)
                   (>= open-larva-cnt 3)
                   (< minerals 150)
                   (< army-supply 20)))))
   (define zerg-has-ready-gas-combat-tech?
     (and (eq? race 'Zerg)
-         (or (> (bldg-count-equivalent ready-bldg-counts 'roach-warren) 0)
-             (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0)
-             (> (bldg-count-equivalent ready-bldg-counts 'baneling-nest) 0)
-             (and (> (bldg-count-equivalent ready-bldg-counts 'spire) 0)
-                  (or eff-req-aa? enemy-cap-air? keep-spire-aa?)))))
+         (or (rb? 'roach-warren)
+             (rb? 'hydralisk-den)
+             (rb? 'baneling-nest)
+             (and (rb? 'spire) (or eff-req-aa? enemy-cap-air? keep-spire-aa?)))))
   (define protoss-aa-priority-active?
     (and (eq? race 'Protoss)
          (or eff-req-aa? enemy-cap-air? enemy-heavy-cap-air? protoss-cloaked-air-crisis?
              protoss-enemy-starport-banshee-threat? protoss-anti-tempest-pvp-due?)
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)))
+         (rb? 'cybernetics-core)))
   (define protoss-aa-stargate-due?
     (and protoss-aa-priority-active?
          (not (home-crisis-suppressed-tech-or-exp-sym? 'stargate))
@@ -10278,33 +9076,29 @@
              protoss-anti-tempest-pvp-due?
              protoss-cloaked-air-crisis?
              (and protoss-enemy-starport-banshee-threat?
-                  (or (>= (unit-count-equivalent unit-counts 'stalker) 4)
+                  (or (>= (u# 'stalker) 4)
                       (>= gas 150))))
-         (or (= (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0)
+         (or (= (tb# 'robotics-facility) 0)
              enemy-air-dominant?
              enemy-heavy-cap-air?
              protoss-anti-tempest-pvp-due?
              protoss-cloaked-air-crisis?
              protoss-enemy-starport-banshee-threat?
              (>= enemy-armored-air-cnt 3))
-         (< (bldg-count-equivalent total-bldg-counts 'stargate)
+         (< (tb# 'stargate)
             (if (and (>= active-bases 2)
                      (or (>= enemy-air-combat-cnt 6) enemy-heavy-cap-air? protoss-anti-tempest-pvp-due?))
                 2
                 1))))
-  ;; W16-P1-1a (`#5136362`) + L29-P0-2 (`#24 Pvonlyfans`): Strictly pivot Stargate from Phoenix
-  ;; to VoidRay / Tempest once Phoenix is capped or ground/building closure is needed!
   (define protoss-aa-air-unit-sym
     (cond
-      [(and (or protoss-anti-tempest-pvp-due? protoss-cap-air-6stalker-tech-due?)
-            (> (bldg-count-equivalent ready-bldg-counts 'fleet-beacon) 0))
-       (if (<= (unit-count-equivalent unit-counts 'carrier)
-               (unit-count-equivalent unit-counts 'tempest))
+      [(and (or protoss-anti-tempest-pvp-due? protoss-cap-air-6stalker-tech-due?) (rb? 'fleet-beacon))
+       (if (<= (u# 'carrier) (u# 'tempest))
            'carrier
            'tempest)]
       [(and (or enemy-heavy-cap-air? protoss-phoenix-closure-needed? protoss-phoenix-capped?)
-            (> (bldg-count-equivalent ready-bldg-counts 'fleet-beacon) 0)
-            (>= (unit-count-equivalent unit-counts 'void-ray) 3))
+            (rb? 'fleet-beacon)
+            (>= (u# 'void-ray) 3))
        'tempest]
       [(or enemy-heavy-cap-air?
            protoss-anti-tempest-pvp-due?
@@ -10313,13 +9107,7 @@
            (and (> enemy-armored-air-cnt 0) (= enemy-banshee-cnt 0)))
        'void-ray]
       [else 'phoenix]))
-  ;; W6-P0-2-belief + L25-P0-2 (`#21/#24/#27/#33`): Fast WarpGate (`u >= 620, blk = #t` once CyberCore finishes),
-  ;; and defer Forge (#1/#2) & RoboticsBay (`u <= 440, blk = #f`, unless cloaked/detection threat) until
-  ;; >= 4 Gateways (2-base) / >= 6 Gateways (3+ base) AND >= 16 army supply!
-  (define protoss-total-gw-cnt
-    (if (eq? race 'Protoss)
-        (bldg-count-equivalent total-bldg-counts 'gateway)
-        0))
+  (define protoss-total-gw-cnt (if (eq? race 'Protoss) (tb# 'gateway) 0))
   (define protoss-tech-gw-floor (if (>= active-bases 3) 6 4))
   (define protoss-forge-threat-exception?
     (or eff-req-det?
@@ -10337,8 +9125,6 @@
          (not protoss-pvp-forge-for-w1-due?)
          (or (< protoss-total-gw-cnt protoss-tech-gw-floor)
              (< army-supply 16))))
-  ;; L36-P0-2: Always gate `robotics-bay` on safe standing defense (`army-supply >= 14` OR `minerals >= 400`),
-  ;; independent of `protoss-forge-threat-exception?` or base count!
   (define protoss-robo-bay-unsafe-defer?
     (and (eq? race 'Protoss)
          (< army-supply 14)
@@ -10347,30 +9133,26 @@
   ;; Terran heavy Bio (`>= 16` Bio or `>= 12` w/ 2 Medivacs) or PvP 3-Immortal >=30 army unlock!
   (define protoss-2base-robo-bay-timing-ok?
     (or (>= total-townhalls-incl-pending 3)
-        (>= (bldg-count-equivalent total-bldg-counts 'robotics-facility) 2)
+        (>= (tb# 'robotics-facility) 2)
         (>= frame 8064)
         protoss-enemy-heavy-bio?
-        (and (eq? enemy-race 'Protoss)
-             (>= (unit-count-equivalent unit-counts 'immortal) 3)
-             (>= army-supply 30))))
+        (and (eq? enemy-race 'Protoss) (>= (u# 'immortal) 3) (>= army-supply 30))))
   (define protoss-pvt-robo-bay-gas-reserve-due?
     (and (eq? race 'Protoss)
          (>= active-bases 2)
          protoss-2base-robo-bay-timing-ok?
-         (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'robotics-bay) 0)
+         (rb? 'robotics-facility)
+         (= (tb# 'robotics-bay) 0)
          (>= army-supply 16)
          (not (and (eq? enemy-race 'Protoss)
                    protoss-pvp-mass-stalker-no-air?
                    (not protoss-mandatory-splash-due?)))
-         (or (and (eq? enemy-race 'Terran)
-                  (>= (unit-count-equivalent unit-counts 'immortal) 1)
-                  (>= gas 75))
+         (or (and (eq? enemy-race 'Terran) (>= (u# 'immortal) 1) (>= gas 75))
              (and (eq? enemy-race 'Protoss)
                   (not protoss-anti-tempest-pvp-due?)
                   (or protoss-mandatory-splash-due?
-                      (>= (unit-count-equivalent unit-counts 'immortal) 3)
-                      (and (>= (unit-count-equivalent unit-counts 'immortal) 2)
+                      (>= (u# 'immortal) 3)
+                      (and (>= (u# 'immortal) 2)
                            (or (and (hash? open-facility-slots) (<= open-robo-slots 0))
                                (>= effective-phase-supply 72))))
                   (>= protoss-total-gw-cnt 4)
@@ -10380,21 +9162,19 @@
          (memq enemy-race '(Terran Zerg Protoss))
          (>= active-bases 2)
          protoss-2base-robo-bay-timing-ok?
-         (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'robotics-bay) 0)
+         (rb? 'robotics-facility)
+         (= (tb# 'robotics-bay) 0)
          (not enemy-air-dominated-now?)
          (not enemy-heavy-cap-air?)
          (not protoss-cloaked-air-crisis?)
          (not protoss-anti-tempest-pvp-due?)
          (not (and (>= active-bases 3)
-                   (> (bldg-count-equivalent total-bldg-counts 'stargate) 0)
-                   (>= (unit-count-equivalent unit-counts 'immortal) 2)
-                   (< (unit-count-equivalent unit-counts 'tempest) 4)
-                   (let ([tk (+ (unit-count-equivalent enemy-u-counts 'siege-tank)
-                                (unit-count-equivalent enemy-u-counts 'siege-tank-sieged))]
-                         [lb (+ (unit-count-equivalent enemy-u-counts 'liberator)
-                                (unit-count-equivalent enemy-u-counts 'liberator-ag))]
-                         [pf (bldg-count-equivalent enemy-b-counts 'planetary-fortress)])
+                   (tb? 'stargate)
+                   (>= (u# 'immortal) 2)
+                   (< (u# 'tempest) 4)
+                   (let ([tk (+ (eu# 'siege-tank) (eu# 'siege-tank-sieged))]
+                         [lb (+ (eu# 'liberator) (eu# 'liberator-ag))]
+                         [pf (eb# 'planetary-fortress)])
                      (or (>= (+ tk lb pf) 6)
                          (and (>= tk 4) (or (>= lb 2) (>= pf 1)))))))
          (or protoss-enemy-heavy-bio?
@@ -10407,8 +9187,8 @@
                       (>= enemy-ground-combat-supply 12)))
              (and (eq? enemy-race 'Protoss)
                   (not enemy-cap-air?)
-                  (= (unit-count-equivalent enemy-u-counts 'void-ray) 0)
-                  (= (unit-count-equivalent enemy-u-counts 'oracle) 0)
+                  (= (eu# 'void-ray) 0)
+                  (= (eu# 'oracle) 0)
                   (<= enemy-air-combat-cnt 2)))
          (not protoss-defer-forge-robobay?)
          (not protoss-robo-bay-unsafe-defer?)
@@ -10425,22 +9205,17 @@
            [(eq? enemy-race 'Protoss)
             (or protoss-mandatory-splash-due?
                 (and (not protoss-pvp-mass-stalker-no-air?)
-                     (or (>= (unit-count-equivalent unit-counts 'immortal) 3)
-                         (and (>= (unit-count-equivalent unit-counts 'immortal) 2)
+                     (or (>= (u# 'immortal) 3)
+                         (and (>= (u# 'immortal) 2)
                               (or (and (hash? open-facility-slots) (<= open-robo-slots 0))
                                   (>= effective-phase-supply 72))))
                      (>= protoss-total-gw-cnt 4)
                      (>= army-supply 16)))]
            [else
-            (and (or (>= (unit-count-equivalent unit-counts 'immortal) 2)
+            (and (or (>= (u# 'immortal) 2)
                      (>= frame 10752)
-                     (>= (+ (unit-count-equivalent enemy-u-counts 'zergling)
-                            (unit-count-equivalent enemy-u-counts 'hydralisk)
-                            (unit-count-equivalent enemy-u-counts 'baneling))
-                         16))
-                 (or protoss-mandatory-splash-due?
-                     (>= (unit-count-equivalent unit-counts 'immortal) 3)
-                     (>= effective-phase-supply 72)))])))
+                     (>= (eu#sum 'zergling 'hydralisk 'baneling) 16))
+                 (or protoss-mandatory-splash-due? (>= (u# 'immortal) 3) (>= effective-phase-supply 72)))])))
   (define (protoss-pvt-robo-bay-defer-forge? nsym)
     (and protoss-midgame-robo-bay-due?
          protoss-pvt-robo-bay-gas-reserve-due?
@@ -10448,16 +9223,10 @@
          (not enemy-cloaked-threat-active?)
          (>= gas 100)
          (< minerals 300)))
-  ;; L42-P0-2c + L47-P0-2a (`H2H #04 PvT` / `#21` / `PvP 0-7` Colossus #1/#2 300M/200G escrow lock):
-  ;; Once RoboticsBay is ready and Colossus < 2 across PvT/PvZ/PvP, reserve 300M/200G for Colossus (`u >= 760.0, blk = #t`)
-  ;; strictly ahead of Stargate, Stalker, Immortal (when Colossus==0 & Immortal>=2), Nexus #3, Forge, and Lance!
-  ;; L54-1B (`#1322`/`#1323` `#39 norman` `ESCROW_LOCKOUT: colossus, 460M/119G`):
-  ;; Release Colossus gas guard when under attack with low gas/army OR high bank + low gas/army
-  ;; so defending Stalkers aren't locked out behind a 200G Colossus floor!
   (define protoss-colossus-release-for-defense?
     (and (eq? race 'Protoss)
          (not (and protoss-pvt-bio-tank-observed?
-                   (= (unit-count-equivalent unit-counts 'colossus) 0)
+                   (= (u# 'colossus) 0)
                    (>= gas 120)
                    (>= army-supply 12)))
          (or (and under-attack? (< gas 180) (< army-supply 20))
@@ -10466,13 +9235,10 @@
     (and (eq? race 'Protoss)
          (not protoss-colossus-release-for-defense?)
          (memq enemy-race '(Terran Zerg Protoss))
-         (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'robotics-bay) 0)
+         (rb? 'robotics-facility)
+         (rb? 'robotics-bay)
          (not protoss-anti-tempest-pvp-due?)
-         ;; L51-1C: Once Terran commits >= 6 anti-Colossus Vikings and Colossus #1 is out,
-         ;; stop force-locking Colossus #2 so Robo can train Tank-killing Immortals!
-         (not (and (>= (unit-count-equivalent enemy-u-counts 'viking-fighter) 6)
-                   (>= (unit-count-equivalent unit-counts 'colossus) 1)))
+         (not (and (>= (eu# 'viking-fighter) 6) (>= (u# 'colossus) 1)))
          (or protoss-enemy-heavy-bio?
              protoss-pvt-bio-tank-observed?
              (and (not enemy-air-dominant?)
@@ -10488,38 +9254,29 @@
                      (or (<= enemy-air-combat-cnt 2)
                          (>= enemy-ground-combat-supply 12))]
                     [(eq? enemy-race 'Protoss)
-                     (and (= (unit-count-equivalent enemy-u-counts 'void-ray) 0)
-                          (= (unit-count-equivalent enemy-u-counts 'oracle) 0)
-                          (<= enemy-air-combat-cnt 2))]
+                     (and (= (eu# 'void-ray) 0) (= (eu# 'oracle) 0) (<= enemy-air-combat-cnt 2))]
                     [else (= enemy-air-combat-cnt 0)])))
          (not early-proxy-marauder-rush-active?)
          (not supply-preempt-now?)
-         (< (unit-count-equivalent unit-counts 'colossus) 2)
-         ;; L35-T1e: Once Colossus #1 is out on >= 3 bases with Robo #1 busy, allow 2nd Robo / midgame tech!
+         (< (u# 'colossus) 2)
          (not (and (>= active-bases 3)
-                   (>= (unit-count-equivalent unit-counts 'colossus) 1)
-                   (= (bldg-count-equivalent total-bldg-counts 'robotics-facility) 1)
+                   (>= (u# 'colossus) 1)
+                   (= (tb# 'robotics-facility) 1)
                    (hash? open-facility-slots)
                    (<= open-robo-slots 0)))
-         ;; L50-W2: Lower Colossus #1 gas-guard floor 60->40 so side-tech/upgrades never drain gas before Colossus #1 starts!
-         (>= gas (if (= (unit-count-equivalent unit-counts 'colossus) 0) 40 60))))
+         (>= gas (if (= (u# 'colossus) 0) 40 60))))
   (define protoss-colossus-core2-due?
     (and protoss-midgame-colossus-due?
          protoss-colossus-core2-gas-guard?))
-  ;; L46-P0-2a + L47-P0-2a + Loop 87B: Hard-block Disruptor, WarpPrism, excess Immortal
-  ;; (when Colossus==0 & Immortal >= 1 in PvT Bio+Tank, or Immortal >= 2 otherwise), and extra Observer
-  ;; while RoboticsBay is ready & Colossus < 2 so Colossus #1 always builds ahead of Immortal/Observer spam!
   (define (protoss-colossus-core2-robo-block-sym? nsym)
     (and protoss-colossus-core2-gas-guard?
          (or (eq? nsym 'disruptor)
-             (and (eq? nsym 'warp-prism)
-                  (= (unit-count-equivalent unit-counts 'colossus) 0))
+             (and (eq? nsym 'warp-prism) (= (u# 'colossus) 0))
              (and (eq? nsym 'immortal)
-                  (= (unit-count-equivalent unit-counts 'colossus) 0)
-                  (>= (unit-count-equivalent unit-counts 'immortal)
-                      (if protoss-pvt-bio-tank-observed? 1 2)))
+                  (= (u# 'colossus) 0)
+                  (>= (u# 'immortal) (if protoss-pvt-bio-tank-observed? 1 2)))
              (and (eq? nsym 'observer)
-                  (>= (unit-count-equivalent unit-counts 'observer)
+                  (>= (u# 'observer)
                       (if (and (not protoss-pvt-bio-tank-observed?)
                                (or enemy-cloaked-threat-active?
                                    (>= enemy-widow-mine-cnt-now 2)
@@ -10527,15 +9284,13 @@
                                         (>= (safe-exact-int (hash-ref raw-mirror-signals 'enemy-burrow-mine-count 0) 0) 2))))
                           2
                           1))))))
-  ;; Loop 87: In PvT against >= 3 Siege Tanks (absent air dominance / cloaked-air crisis),
-  ;; maintain >= 3 Immortals (u=635, ahead of Chargelots) without blocking Colossus #1 when RoboBay is ready.
   (define protoss-pvt-anti-tank-immortal-due?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Terran)
          (>= active-bases 2)
          (>= enemy-siege-tank-cnt 3)
-         (< (unit-count-equivalent unit-counts 'immortal) 3)
-         (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
+         (< (u# 'immortal) 3)
+         (rb? 'robotics-facility)
          (or (not (hash? open-facility-slots)) (> open-robo-slots 0))
          (not (protoss-colossus-core2-robo-block-sym? 'immortal))
          (not enemy-air-dominated-now?)
@@ -10552,8 +9307,6 @@
          (not (and protoss-anti-tempest-pvp-due?
                    (memq nsym '(stargate stalker blink void-ray tempest gateway twilight-council))))
          (or (protoss-colossus-core2-robo-block-sym? nsym)
-             ;; L48-P0-2a (`#82`/`#57` Phoenix:12 drained gas while Colossus sat in escrow 53 ticks!):
-             ;; Defer Phoenix and VoidRay strictly behind core Colossi #1/#2 when no air emergency exists!
              (and (memq nsym '(phoenix void-ray))
                   (not enemy-cap-air?)
                   (not enemy-heavy-cap-air?)
@@ -10561,24 +9314,19 @@
                   (not protoss-cloaked-air-crisis?))
              (and protoss-colossus-core2-due?
                   (eq? nsym 'gateway)
-                  (>= (bldg-count-equivalent total-bldg-counts 'gateway) 4)
+                  (>= (tb# 'gateway) 4)
                   (< minerals 450)
-                  (or (= (unit-count-equivalent unit-counts 'colossus) 0)
-                      (< active-bases 3)))
+                  (or (= (u# 'colossus) 0) (< active-bases 3)))
              (and (< gas 250)
                   (or (and (memq nsym '(stargate stalker immortal sentry adept
                                         templar-archive dark-shrine twilight-council charge blink
                                         gravitic-booster gravitic-boosters observer-gravitic-booster gravitic-drive))
-                           (not (and (eq? nsym 'blink)
-                                     protoss-pvp-blink-priority-due?
-                                     (>= (unit-count-equivalent unit-counts 'colossus) 1)))
+                           (not (and (eq? nsym 'blink) protoss-pvp-blink-priority-due? (>= (u# 'colossus) 1)))
                            (or (< gas 200) (< minerals 300)))
-                      (and (eq? nsym 'robotics-facility)
-                           (= (unit-count-equivalent unit-counts 'colossus) 0)
-                           (>= (bldg-count-equivalent total-bldg-counts 'robotics-facility) 1))
+                      (and (eq? nsym 'robotics-facility) (= (u# 'colossus) 0) (>= (tb# 'robotics-facility) 1))
                       (and (eq? nsym 'gateway)
                            (< active-bases 3)
-                           (>= (bldg-count-equivalent total-bldg-counts 'gateway) 4)
+                           (>= (tb# 'gateway) 4)
                            (< minerals 450))
                       (and (eq? nsym 'forge)
                            (not (emergency-cloak-det-boost-info 'forge))
@@ -10595,25 +9343,19 @@
                            (>= total-townhalls-incl-pending 2)
                            (< minerals 450))
                       (and (eq? nsym 'extended-thermal-lance)
-                           (or (= (unit-count-equivalent unit-counts 'colossus) 0)
+                           (or (= (u# 'colossus) 0)
                                (and protoss-colossus-core2-due? (< gas 200)))))))))
-  ;; L42-P0-2c + L64 A3 + L65 + L65C (`#1831`/`#1833`/`#1877` PvP Immortal recovery without
-  ;; delaying 1-base Natural Nexus `#24 CryptBot` `pvp_nat_delay`):
-  ;; On >= 2 TownHalls (incl. pending) in ground-focused PvP with ready RoboticsFacility & open
-  ;; slot (>= 2 Gateways, workers >= 22), keep Immortal (`u = 610.0` for `#1-#3`, `585.0` for
-  ;; `#4-#10`, `blk = #t`) pumping ahead of extra Observers/Gateways/Stalker-Zealot drain!
   (define protoss-pvp-immortal-cadence-due?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Protoss)
          (>= total-townhalls-incl-pending 2)
          (not protoss-anti-dt-or-prism-obs1-urgent?)
          protoss-robo-immortal-due?
-         (>= (bldg-count-equivalent total-bldg-counts 'gateway) 2)
-         (< (unit-count-equivalent unit-counts 'immortal)
-            (if (>= active-bases 3) 10 8))
+         (>= (tb# 'gateway) 2)
+         (< (u# 'immortal) (if (>= active-bases 3) 10 8))
          (>= workers 22)
          (or (>= gas 50)
-             (and (< (unit-count-equivalent unit-counts 'immortal) 4)
+             (and (< (u# 'immortal) 4)
                   has-gas-income?
                   (>= minerals 150)))
          (not enemy-air-dominant?)
@@ -10635,35 +9377,34 @@
          (not (and protoss-pvp-forge-for-w1-due? (eq? nsym 'forge)))
          (not (and protoss-mandatory-templar-archive-due? (eq? nsym 'templar-archive)))
          (or (< minerals 350)
-             (and (< (unit-count-equivalent unit-counts 'immortal) 4)
+             (and (< (u# 'immortal) 4)
                   (< gas 150)))
          (or (memq nsym '(charge blink forge sentry twilight-council templar-archive dark-shrine))
              (and (eq? nsym 'observer)
-                  (>= (unit-count-equivalent unit-counts 'observer) 1)
+                  (>= (u# 'observer) 1)
                   (not enemy-cloaked-threat-active?)
                   (not protoss-anti-dt-or-prism-obs1-urgent?))
              (and (or (not under-attack?)
                       (<= enemy-threat-supply army-supply))
-                  (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
-                  (or (and (< (unit-count-equivalent unit-counts 'immortal) 4)
+                  (rb? 'robotics-facility)
+                  (or (and (< (u# 'immortal) 4)
                            (eq? nsym 'stalker)
-                           (>= (unit-count-equivalent unit-counts 'stalker) 4)
+                           (>= (u# 'stalker) 4)
                            (not protoss-urgent-aa-reaper-stalker-due?)
                            (not enemy-air-dominant?))
-                      (and (< (unit-count-equivalent unit-counts 'immortal) 4)
+                      (and (< (u# 'immortal) 4)
                            (eq? nsym 'zealot)
-                           (>= (unit-count-equivalent unit-counts 'zealot) 2)
+                           (>= (u# 'zealot) 2)
                            (< minerals 350))
                       (and (eq? nsym 'gateway)
                            (< active-bases 3)
                            (< frame 8064)
-                           (>= (bldg-count-equivalent total-bldg-counts 'gateway)
-                               (if (< (unit-count-equivalent unit-counts 'immortal) 4) 3 4)))))
+                           (>= (tb# 'gateway) (if (< (u# 'immortal) 4) 3 4)))))
              (and (eq? nsym 'nexus)
                   (not protoss-3rd-nexus-oversat-urgent?)
                   (not protoss-peaceful-3rd-nexus-priority-now?)
                   (>= total-townhalls-incl-pending 2)
-                  (< (unit-count-equivalent unit-counts 'immortal) 4)))))
+                  (< (u# 'immortal) 4)))))
   (define (protoss-colossus-defer-zealot-spam? nsym)
     (and (eq? nsym 'zealot)
          (not protoss-early-breach-zealot-due?)
@@ -10671,18 +9412,14 @@
          (not pvz-early-ling-zealot-pump?)
          (not pvz-first-zealot-wall-due?)
          (or (and protoss-colossus-core2-due?
-                  (or (>= (unit-count-equivalent unit-counts 'zealot) 6)
+                  (or (>= (u# 'zealot) 6)
                       (< minerals 400)))
              (and protoss-midgame-robo-bay-due?
                   (not (and protoss-pvt-midgame-chargelot-due?
-                            (< (unit-count-equivalent unit-counts 'zealot) 6)
+                            (< (u# 'zealot) 6)
                             (>= minerals 200)))
-                  (or (>= (unit-count-equivalent unit-counts 'zealot) 6)
+                  (or (>= (u# 'zealot) 6)
                       (< minerals 250))))))
-  ;; L27-P0-2 (`#03/#18/#21/#24/#33` Protoss W@4m 26 -> 28+): Limit Protoss to at most ONE
-  ;; T2 tech structure (`robotics-facility` OR `twilight-council`, counting existing/pending
-  ;; `stargate` too!) while `< 4:00` (`frame < 5376`) AND `< 30` Probes (on `<= 2` bases,
-  ;; `< 450M`), so `2:00..4:00` Probes train continuously on 2 Nexuses!
   (define protoss-early-t2-cap-window?
     (and (eq? race 'Protoss)
          (<= active-bases 2)
@@ -10691,9 +9428,7 @@
          (< minerals 450)))
   (define protoss-existing-t2-tech-cnt
     (if (eq? race 'Protoss)
-        (+ (bldg-count-equivalent total-bldg-counts 'robotics-facility)
-           (bldg-count-equivalent total-bldg-counts 'twilight-council)
-           (bldg-count-equivalent total-bldg-counts 'stargate))
+        (tb#sum 'robotics-facility 'twilight-council 'stargate)
         0))
   (define (protoss-early-2nd-t2-tech-deferred? nsym [extra-t2-cnt 0])
     (and protoss-early-t2-cap-window?
@@ -10707,19 +9442,15 @@
                   (not early-proxy-marauder-rush-active?)))))
   (define protoss-fast-warpgate-due?
     (and (eq? race 'Protoss)
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-         (or (not (hash? open-facility-slots))
-             (> (hash-ref open-facility-slots 'cybernetics-core 0) 0))
+         (rb? 'cybernetics-core)
+         (slot-open? 'cybernetics-core)
          (= (hash-ref total-bldg-counts 'warp-gate 0) 0)
          (not (step-already-satisfied? 'warp-gate-research))
          (not under-early-rush-crisis?)
          (not early-ling-rush-defense-active?)
-         (or (not early-proxy-marauder-rush-active?)
-             (and (>= (unit-count-equivalent unit-counts 'stalker) 2)
-                  (>= gas 50)))
+         (or (not early-proxy-marauder-rush-active?) (and (>= (u# 'stalker) 2) (>= gas 50)))
          (not protoss-early-breach-zealot-due?)
          (not protoss-early-breach-no-tech?)
-         ;; L26-P0-2: NEVER escrow 50M/50G WarpGate ahead of Natural Nexus #2!
          (not (and natural-exp-window?
                    (or (not (eq? enemy-race 'Protoss))
                        (>= minerals 200))))
@@ -10727,19 +9458,13 @@
          (or (>= gas 25) has-gas-income?)
          (or (not under-attack?)
              (>= army-supply 6)
-             (and early-proxy-marauder-rush-active?
-                  (>= (unit-count-equivalent unit-counts 'stalker) 2)
-                  (>= gas 50)))))
+             (and early-proxy-marauder-rush-active? (>= (u# 'stalker) 2) (>= gas 50)))))
   (define protoss-forge-gated-off?
     (and (eq? race 'Protoss)
          (not protoss-forge-threat-exception?)
          (not (and (>= active-bases 2)
                    (>= army-supply 16)
                    (>= protoss-total-gw-cnt protoss-tech-gw-floor)))))
-  ;; L61 (`#1615`/`#1618` `#42 PvZ Thessaloniki` Zergling:34, `#57 PvT Mulebot` Marine:32):
-  ;; Before 3:30 (`frame < 4704`), while Protoss has `<= 4` combat units and an active enemy
-  ;; ground rush is at base (excluding benign PvP opening scout & proxy-Marauder), strictly defer
-  ;; `robotics-facility` (150M/100G) so Shield Battery + Stalker/Adept + Pylons deploy first!
   (define protoss-early-flood-defer-robo?
     (and (eq? race 'Protoss)
          (< frame 4704)
@@ -10747,43 +9472,38 @@
          (not pvp-benign-opening-scout?)
          (not early-proxy-marauder-rush-active?)
          (not (and l85-protoss-proxy-robo-due?
-                   (>= (bldg-count-equivalent total-bldg-counts 'shield-battery) 1)
+                   (>= (tb# 'shield-battery) 1)
                    (>= protoss-early-breach-combat-cnt 2)
-                   (= (unit-count-equivalent enemy-u-counts 'zergling) 0)
-                   (< (unit-count-equivalent enemy-u-counts 'marine) 4)))
+                   (= (eu# 'zergling) 0)
+                   (< (eu# 'marine) 4)))
          (not enemy-cloaked-threat-active?)
          (not eff-req-det?)
          (or under-attack?
              under-early-rush-crisis?
              early-ling-rush-defense-active?
              (> enemy-threat-supply 0)
-             (>= (unit-count-equivalent enemy-u-counts 'zergling) 6)
-             (>= (unit-count-equivalent enemy-u-counts 'marine) 4))))
+             (>= (eu# 'zergling) 6)
+             (>= (eu# 'marine) 4))))
   (define protoss-early-flood-battery-due?
     (and protoss-early-flood-defer-robo?
-         (< (unit-count-equivalent enemy-u-counts 'reaper) 2)
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'pylon) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'shield-battery) 0)
+         (< (eu# 'reaper) 2)
+         (rb? 'cybernetics-core)
+         (rb? 'pylon)
+         (= (tb# 'shield-battery) 0)
          (not supply-preempt-now?)))
   (define protoss-early-flood-ranged-sym
     (if (>= gas 50) 'stalker 'adept))
   (define protoss-early-flood-ranged-due?
     (and protoss-early-flood-defer-robo?
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-         (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-               (bldg-count-equivalent ready-bldg-counts 'warp-gate))
-            0)
+         (rb? 'cybernetics-core)
+         (> (ready-gw#) 0)
          (or (not (hash? open-facility-slots))
              (> (+ (hash-ref open-facility-slots 'gateway 0)
                    (hash-ref open-facility-slots 'warp-gate 0))
                 0))
          (>= supply-left 2)
          (not supply-preempt-now?)
-         (or (>= gas 50)
-             (and (>= gas 25)
-                  (or (eq? enemy-race 'Zerg)
-                      (>= (unit-count-equivalent enemy-u-counts 'marine) 4))))))
+         (or (>= gas 50) (and (>= gas 25) (or (eq? enemy-race 'Zerg) (>= (eu# 'marine) 4))))))
   (define protoss-2base-robo-due?
     (and (eq? race 'Protoss)
          (not protoss-early-flood-defer-robo?)
@@ -10796,9 +9516,9 @@
                   (or (>= total-townhalls-incl-pending 2)
                       (>= workers 22)
                       (>= frame 3136))))
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'stargate) 0)
+         (rb? 'cybernetics-core)
+         (= (tb# 'robotics-facility) 0)
+         (= (tb# 'stargate) 0)
          (not protoss-aa-stargate-due?)
          (>= gas 75)
          (not under-early-rush-crisis?)
@@ -10806,19 +9526,15 @@
          (or (and (not under-attack?) (<= enemy-threat-supply 0))
              (and (>= army-supply 6) (>= gas 100))
              (and (eq? enemy-race 'Zerg) (>= army-supply 4) (>= gas 100)))))
-  ;; L38-P0-2 (`#889`, Prod L36 `#5138250` PvZ late Robo/Immortal@356s):
-  ;; Accelerate PvZ RoboticsFacility #1 (<= 155s) at u = 588.0, blk = #t (>= 75G) strictly ahead of
-  ;; TwilightCouncil & Stalker #2+ gas drain once CyberCore is ready & Natural Nexus #2 is started
-  ;; (or >= 22 workers / frame >= 3136 / enemy Roach/Ravager/RoachWarren), keeping CyberCore == 1!
   (define protoss-pvz-fast-robo-due?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Zerg)
          (not protoss-early-flood-defer-robo?)
          (not (and protoss-unwalled-adept-punish-due?
                    (or (< minerals 275) (< gas 125))))
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'stargate) 0)
+         (rb? 'cybernetics-core)
+         (= (tb# 'robotics-facility) 0)
+         (= (tb# 'stargate) 0)
          (not protoss-aa-stargate-due?)
          (not under-early-rush-crisis?)
          (not early-ling-rush-defense-active?)
@@ -10829,12 +9545,12 @@
          (not (and natural-exp-window? (< total-townhalls-incl-pending 2)))
          (or (not (protoss-early-2nd-t2-tech-deferred? 'robotics-facility))
              (>= enemy-roach-ravager-cnt 1)
-             (> (bldg-count-equivalent enemy-b-counts 'roach-warren) 0))
+             (eb? 'roach-warren))
          (or (>= total-townhalls-incl-pending 2)
              (>= workers 22)
              (>= frame 3136)
              (>= enemy-roach-ravager-cnt 1)
-             (> (bldg-count-equivalent enemy-b-counts 'roach-warren) 0))
+             (eb? 'roach-warren))
          (>= gas 75)
          (or (>= gas 100)
              (step-already-satisfied? 'warp-gate-research)
@@ -10846,18 +9562,11 @@
     (and protoss-pvz-fast-robo-due?
          (or (eq? nsym 'twilight-council)
              (and (eq? nsym 'stalker)
-                  (>= (unit-count-equivalent unit-counts 'stalker) 1)
+                  (>= (u# 'stalker) 1)
                   (< gas 150)
                   (not under-attack?)
                   (<= enemy-threat-supply 0)
                   (not protoss-urgent-aa-reaper-stalker-due?)))))
-  ;; W12-P0-2-belief + L59 (`#1500` 9:00 Income Cliff): Pro-timed Protoss 3rd Nexus (~5:00-5:30 vs Pro 5:11)!
-  ;; Keeps `protoss-3rd-nexus-pro-due?` true on safe 2-base midgame (preserving Robo Twilight cap @ 535.0),
-  ;; while `exp-u` 595/625 boost yields to `protoss-colossus-core2-due?`, `protoss-midgame-colossus-due?`,
-  ;; and `protoss-robo-immortal-due?` so Colossus #1/#2 & Immortal #1 are never starved!
-  ;; Loop 67 Phase D (`#2020`): Peaceful PvZ 3rd Nexus timing (>= 5:00 / 6720f, >= 36 probes,
-  ;; >= 10 army, >= 3 Gateways, >= 250M, safe, not mass-roach-immortal-lock?, and >= 1 Immortal
-  ;; or >= 5:30 / 7392f) pulls PvZ 3rd Nexus from 6:51 toward 5:05-5:30!
   (define protoss-pvz-peaceful-3rd-nexus-due?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Zerg)
@@ -10871,20 +9580,19 @@
          (not protoss-cloaked-air-crisis?)
          (not protoss-confirmed-banshee-or-sptl?)
          (not protoss-pvz-mass-roach-immortal-lock?)
-         (not (and (>= (unit-count-equivalent enemy-u-counts 'mutalisk) 2)
-                   (< (unit-count-equivalent unit-counts 'phoenix) 3)))
+         (not (and (>= (eu# 'mutalisk) 2) (< (u# 'phoenix) 3)))
          (<= enemy-threat-supply (* 1.25 (max 10 army-supply)))
          (not severe-home-army-deficit?)
          (>= frame 6720)
          (>= workers 36)
          (>= army-supply 10)
-         (>= (bldg-count-equivalent total-bldg-counts 'gateway) 3)
+         (>= (tb# 'gateway) 3)
          (or (>= minerals 250)
              (and (>= frame 7392)
                   (>= workers 40)
-                  (>= (unit-count-equivalent unit-counts 'immortal) 1)
+                  (>= (u# 'immortal) 1)
                   (>= minerals 150)))
-         (or (>= (unit-count-equivalent unit-counts 'immortal) 1)
+         (or (>= (u# 'immortal) 1)
              (>= frame 7392))))
   (define protoss-3rd-nexus-pro-due?
     (or protoss-pvz-peaceful-3rd-nexus-due?
@@ -10899,66 +9607,51 @@
              (not protoss-cloaked-air-crisis?)
              (not protoss-confirmed-banshee-or-sptl?)
              (not protoss-pvz-mass-roach-immortal-lock?)
-             (not (and (>= (unit-count-equivalent enemy-u-counts 'mutalisk) 2)
-                       (< (unit-count-equivalent unit-counts 'phoenix) 3)))
+             (not (and (>= (eu# 'mutalisk) 2) (< (u# 'phoenix) 3)))
              (<= enemy-threat-supply (* 1.25 (max 10 army-supply)))
              (>= frame 6048)
              (>= workers 34)
              (>= army-supply 12)
-             (>= (bldg-count-equivalent total-bldg-counts 'gateway) 3)
-             ;; Loop 64B (`#1811`/`#1812` Bug #2) + Loop 85C: Allow >= 250M on peaceful 2-base
-             ;; once >= 4 Gateways, >= 40 workers (>= 48 in PvP), and >= 1 Immortal/Colossus (or >= 6:00) with no Warp Prism due.
+             (>= (tb# 'gateway) 3)
              (>= minerals
-                 (if (and (>= (bldg-count-equivalent total-bldg-counts 'gateway) 4)
+                 (if (and (>= (tb# 'gateway) 4)
                           (>= workers (if (eq? enemy-race 'Protoss) 48 40))
                           (not protoss-midgame-warp-prism-due?)
-                          (or (>= (unit-count-equivalent unit-counts 'immortal) 1)
-                              (>= (unit-count-equivalent unit-counts 'colossus) 1)
+                          (or (>= (u# 'immortal) 1)
+                              (>= (u# 'colossus) 1)
                               (>= frame 8064)))
                      250
                      275)))))
-  ;; L59 + L64B (`#1811`/`#1812`): On safe 2-base Protoss at 5:00-5:30, 3rd Nexus yields to
-  ;; Colossus #1/#2, PvP Immortal cadence, armored-ground Immortal counter, Immortal #1 (w/ >=100G),
-  ;; AND Robotics Bay #1 in PvP/PvT when Robo is ready + >= 150G (< 300M; at >= 300M RoboBay@625
-  ;; still builds first while 3rd Nexus@595 protects the remaining bank from Gateway/Zealot drain!).
   (define protoss-3rd-nexus-yields-to-robo?
     (or protoss-colossus-core2-due?
         protoss-midgame-colossus-due?
         (and protoss-pvp-immortal-cadence-due?
-             (or (< (unit-count-equivalent unit-counts 'immortal) 2)
-                 (< (bldg-count-equivalent total-bldg-counts 'gateway) 4)
+             (or (< (u# 'immortal) 2)
+                 (< (tb# 'gateway) 4)
                  (< workers 48)))
         (and (memq enemy-race '(Protoss Terran))
              (or protoss-midgame-robo-bay-due?
                  protoss-pvt-robo-bay-gas-reserve-due?)
-             (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
-             (= (bldg-count-equivalent total-bldg-counts 'robotics-bay) 0)
+             (rb? 'robotics-facility)
+             (= (tb# 'robotics-bay) 0)
              (>= gas 150)
              (< minerals 300))
         (and protoss-robo-immortal-due?
              (or protoss-heavy-armored-ground-immortal-needed?
                  (and (not protoss-pvz-peaceful-3rd-nexus-due?)
-                      (= (unit-count-equivalent unit-counts 'immortal) 0)
+                      (= (u# 'immortal) 0)
                       (>= gas 100))))))
-  ;; Loop 85C: Extend peaceful 3rd Nexus priority (u=595.0, blk=#t from >= 250M) across ALL matchups
-  ;; (PvT/PvZ >= 40 workers, PvP >= 48 workers for 2-base saturation) once 2-base macro has >= 4 Gateways,
-  ;; >= 250M, and >= 1 Immortal/Colossus (or >= 6:00 / 8064f) with no active Robo/Colossus yield.
   (define protoss-peaceful-3rd-nexus-priority-now?
     (and protoss-3rd-nexus-pro-due?
          (not protoss-3rd-nexus-yields-to-robo?)
          (or protoss-pvz-peaceful-3rd-nexus-due?
-             (and (>= (bldg-count-equivalent total-bldg-counts 'gateway) 4)
+             (and (>= (tb# 'gateway) 4)
                   (>= workers (if (eq? enemy-race 'Protoss) 48 40))
                   (>= minerals 250)
                   (not (and protoss-midgame-warp-prism-due? (< frame 7392)))
-                  (or (>= (unit-count-equivalent unit-counts 'immortal) 1)
-                      (>= (unit-count-equivalent unit-counts 'colossus) 1)
+                  (or (>= (u# 'immortal) 1)
+                      (>= (u# 'colossus) 1)
                       (>= frame 8064))))))
-  ;; L49-W2 (`#1173`/`#1174` `#05 PvZ` 74 Probes trapped on 2 mined-out bases 6:32->10:40) +
-  ;; L50-W1 (`#1200`/`#1201` Fix 1C `#12 PvP` 73 Probes trapped on 2 bases) +
-  ;; L50-W2 (`#1212`/`#1213` W2-2 `#04 PvT`) + L51-1C (6 Phoenixes disabled Colossus yet still
-  ;; blocked 3rd Nexus!): Yield to Colossus #1 ONLY when `protoss-colossus-core2-gas-guard?` is actually true,
-  ;; and don't let light non-capital air trap 48+ Probes on 2 bases once >= 10 Stalkers exist!
   (define protoss-3rd-nexus-oversat-urgent?
     (and (eq? race 'Protoss)
          (= active-bases 2)
@@ -10966,9 +9659,7 @@
          (>= workers 48)
          (>= army-supply 20)
          (not severe-home-army-deficit?)
-         (not (and protoss-colossus-core2-gas-guard?
-                   (= (unit-count-equivalent unit-counts 'colossus) 0)
-                   (>= gas 60)))
+         (not (and protoss-colossus-core2-gas-guard? (= (u# 'colossus) 0) (>= gas 60)))
          (not under-attack?)
          (not under-early-rush-crisis?)
          (not early-rush-override-active?)
@@ -10978,20 +9669,14 @@
              (and (not enemy-cloaked-threat-active?)
                   (= enemy-banshee-cnt 0)
                   (not enemy-heavy-cap-air?)
-                  (>= (unit-count-equivalent unit-counts 'stalker) 10)))
+                  (>= (u# 'stalker) 10)))
          (not protoss-confirmed-banshee-or-sptl?)
          (not protoss-anti-tempest-pvp-due?)
-         (not (and enemy-cloaked-threat-active?
-                   (= (unit-count-equivalent unit-counts 'observer) 0)))
-         (or (not enemy-air-dominated-now?)
-             (and (>= (unit-count-equivalent unit-counts 'stalker) 10)
-                  (not enemy-heavy-cap-air?)))
+         (not (and enemy-cloaked-threat-active? (= (u# 'observer) 0)))
+         (or (not enemy-air-dominated-now?) (and (>= (u# 'stalker) 10) (not enemy-heavy-cap-air?)))
          (not enemy-heavy-cap-air?)
          (not protoss-pvz-mass-roach-immortal-lock?)
          (<= enemy-threat-supply (* 1.25 (max 20 army-supply)))))
-  ;; Loop 85 (Protoss Idle-Robo Fix): Keep RoboticsFacility #1 pumping Immortal #1-#3 (u=625/612, blk=#t)
-  ;; across PvT/PvZ/PvP from >= 100M & (>= 75G or >= 50G w/ gas income) ahead of Twilight/Forge/RoboBay/2nd
-  ;; Twilight upgrade/excess Stalker drain (eliminates 0-Immortal 8m games!).
   (define protoss-twilight-upg-count
     (if (eq? race 'Protoss)
         (+ (if (or (has-upgrade-sym? 'blink researched-upgrades) (has-upgrade-sym? 'blink pending-upgrades)) 1 0)
@@ -11001,14 +9686,14 @@
   (define protoss-idle-robo-immortal-cadence-due?
     (and (eq? race 'Protoss)
          protoss-robo-immortal-due?
-         (< (unit-count-equivalent unit-counts 'immortal) 3)
+         (< (u# 'immortal) 3)
          (not supply-preempt-now?)
          (not early-worker-rush-active?)
          (not early-ling-rush-defense-active?)
          (not protoss-early-breach-zealot-due?)
          (not protoss-anti-dt-or-prism-obs1-urgent?)
          (not (and (eq? enemy-race 'Terran)
-                   (= (unit-count-equivalent unit-counts 'observer) 0)
+                   (= (u# 'observer) 0)
                    (or enemy-cloaked-threat-active?
                        (> enemy-widow-mine-cnt-now 0))))
          (not enemy-air-dominant?)
@@ -11017,7 +9702,7 @@
          (not (and (or protoss-peaceful-3rd-nexus-priority-now?
                        protoss-3rd-nexus-oversat-urgent?)
                    (not protoss-3rd-nexus-yields-to-robo?)
-                   (>= (unit-count-equivalent unit-counts 'immortal) 1)
+                   (>= (u# 'immortal) 1)
                    (>= minerals 250)))
          (>= minerals 100)
          (or (>= gas 75)
@@ -11031,24 +9716,20 @@
              (and (eq? nsym 'forge)
                   (not enemy-cloaked-threat-active?)
                   (not protoss-confirmed-dt-shrine-threat?))
-             (and (eq? nsym 'robotics-bay)
-                  (< (unit-count-equivalent unit-counts 'immortal) 1))
+             (and (eq? nsym 'robotics-bay) (< (u# 'immortal) 1))
              (and (memq nsym '(blink charge resonating-glaives))
-                  (or (= (unit-count-equivalent unit-counts 'immortal) 0)
-                      (>= protoss-twilight-upg-count 1)))
+                  (or (= (u# 'immortal) 0) (>= protoss-twilight-upg-count 1)))
              (and (eq? nsym 'stalker)
-                  (< (unit-count-equivalent unit-counts 'immortal) 2)
-                  (>= (unit-count-equivalent unit-counts 'stalker) 4)
+                  (< (u# 'immortal) 2)
+                  (>= (u# 'stalker) 4)
                   (< gas 150)
                   (< enemy-air-combat-cnt 3)
                   (not (and under-attack?
                             (> enemy-threat-supply army-supply)
-                            (>= (unit-count-equivalent unit-counts 'immortal) 1)
+                            (>= (u# 'immortal) 1)
                             (< gas 100)))
                   (not enemy-air-dominant?)
                   (not protoss-cloaked-air-crisis?)))))
-  ;; Loop 81: Release 2-base Gateway #5-#6 hold past 6:00 (`>= 8064f`, `>= 34` workers) so
-  ;; 2-base Protoss cleanly scales to 5-6 Gateways and 3-base Protoss scales to 7-8 Gateways >= 7:30!
   (define protoss-gw-core-tech-hold-active?
     (and (eq? race 'Protoss)
          (< active-bases 3)
@@ -11059,54 +9740,40 @@
              protoss-colossus-core2-due?
              protoss-3rd-nexus-pro-due?
              protoss-3rd-nexus-oversat-urgent?
-             (and (eq? enemy-race 'Protoss)
-                  (< (unit-count-equivalent unit-counts 'immortal) 4))
-             (and (> (bldg-count-equivalent total-bldg-counts 'robotics-bay) 0)
-                  (< (unit-count-equivalent unit-counts 'colossus) 2))
+             (and (eq? enemy-race 'Protoss) (< (u# 'immortal) 4))
+             (and (tb? 'robotics-bay) (< (u# 'colossus) 2))
              (and (< frame 6720)
                   (< minerals 350)))))
   (define protoss-gw-scale-defer-for-core-tech?
-    (and protoss-gw-core-tech-hold-active?
-         (>= (bldg-count-equivalent total-bldg-counts 'gateway) 4)))
-  ;; Loop 86: General anti-turtle / anti-greed signal extraction, 4th/5th/6th expansion pacing,
-  ;; and gas-rich extra-gas deferral (100% general SC2 mechanics, strictly guarded against rushes).
+    (and protoss-gw-core-tech-hold-active? (>= (tb# 'gateway) 4)))
   (define l86-enemy-turtle-post
     (if (hash? raw-mirror-signals)
         (let ([v (hash-ref raw-mirror-signals 'enemy-turtle-posterior 0.0)])
           (if (real? v) (exact->inexact v) 0.0))
         0.0))
-  (define l86-hexp-post
-    (if (hash? raw-mirror-signals)
-        (let ([v (hash-ref raw-mirror-signals 'hidden-expand-posterior 0.14)])
-          (if (real? v) (exact->inexact v) 0.14))
-        0.14))
   (define l86-win-prob
     (if (hash? raw-mirror-signals)
         (let ([v (hash-ref raw-mirror-signals 'win-prob 0.50)])
           (if (real? v) (exact->inexact v) 0.50))
         0.50))
   (define l86-direct-static-def-cnt
-    (+ (bldg-count-equivalent enemy-b-counts 'bunker)
-       (bldg-count-equivalent enemy-b-counts 'shield-battery)
-       (bldg-count-equivalent enemy-b-counts 'photon-cannon)
-       (bldg-count-equivalent enemy-b-counts 'spine-crawler)
-       (* 2 (bldg-count-equivalent enemy-b-counts 'planetary-fortress))
-       (if (>= (+ (bldg-count-equivalent enemy-b-counts 'missile-turret)
-                  (bldg-count-equivalent enemy-b-counts 'spore-crawler))
-               4)
+    (+ (eb# 'bunker)
+       (eb# 'shield-battery)
+       (eb# 'photon-cannon)
+       (eb# 'spine-crawler)
+       (* 2 (eb# 'planetary-fortress))
+       (if (>= (+ (eb# 'missile-turret) (eb# 'spore-crawler)) 4)
            2
            0)))
-  (define l86-direct-burrow-mine-cnt
-    (+ (unit-count-equivalent enemy-u-counts 'widow-mine)
-       (unit-count-equivalent enemy-u-counts 'lurker)))
+  (define l86-direct-burrow-mine-cnt (+ (eu# 'widow-mine) (eu# 'lurker)))
   (define l86-direct-siege-zone-cnt
     (+ l86-direct-burrow-mine-cnt
        (if (hash? enemy-u-counts)
            (+ (safe-exact-int (hash-ref enemy-u-counts 'siege-tank-sieged 0) 0)
               (safe-exact-int (hash-ref enemy-u-counts 'liberator-ag 0) 0))
            0)
-       (unit-count-equivalent enemy-u-counts 'tempest)
-       (unit-count-equivalent enemy-u-counts 'swarm-host)))
+       (eu# 'tempest)
+       (eu# 'swarm-host)))
   (define l86-eff-static-def-cnt
     (max l86-direct-static-def-cnt
          (if (hash? raw-mirror-signals)
@@ -11123,13 +9790,7 @@
              (safe-exact-int (hash-ref raw-mirror-signals 'enemy-siege-or-turtle-count 0) 0)
              0)))
   (define l86-enemy-confirmed-bases
-    (max (+ (bldg-count-equivalent enemy-b-counts 'nexus)
-            (bldg-count-equivalent enemy-b-counts 'command-center)
-            (bldg-count-equivalent enemy-b-counts 'orbital-command)
-            (bldg-count-equivalent enemy-b-counts 'planetary-fortress)
-            (bldg-count-equivalent enemy-b-counts 'hatchery)
-            (bldg-count-equivalent enemy-b-counts 'lair)
-            (bldg-count-equivalent enemy-b-counts 'hive))
+    (max (eb#sum 'nexus 'command-center 'orbital-command 'planetary-fortress 'hatchery 'lair 'hive)
          (if (hash? raw-mirror-signals)
              (max (safe-exact-int (hash-ref raw-mirror-signals 'enemy-confirmed-bases 0) 0)
                   (safe-exact-int (hash-ref raw-mirror-signals 'enemy-bases 0) 0))
@@ -11139,9 +9800,7 @@
          (if (hash? raw-mirror-signals)
              (safe-exact-int (hash-ref raw-mirror-signals 'enemy-estimated-bases 0) 0)
              0)))
-  ;; Loop 86D: Count truly in-progress (unbuilt) TownHalls, excluding CC->OC/PF & Hatch->Lair/Hive morphs.
-  (define ready-townhalls-now
-    (bldg-count-equivalent ready-bldg-counts race-expand-sym))
+  (define ready-townhalls-now (rb# race-expand-sym))
   (define pending-townhalls
     (if (> ready-townhalls-now 0)
         (max 0 (- total-townhalls-incl-pending ready-townhalls-now))
@@ -11161,7 +9820,7 @@
          (>= frame 8736)
          (or (>= l86-enemy-turtle-post 0.45)
              (>= l86-eff-static-def-cnt 4)
-             (>= (bldg-count-equivalent enemy-b-counts 'planetary-fortress) 1)
+             (>= (eb# 'planetary-fortress) 1)
              (>= l86-eff-siege-or-turtle-cnt 6)
              (and (>= l86-eff-siege-or-turtle-cnt 4)
                   (>= l86-eff-static-def-cnt 2))
@@ -11178,14 +9837,12 @@
   (define (l86-gas-rich-defer-extra-gas? nsym)
     (and (not zero-townhall-rebuild-due?)
          (memq nsym '(assimilator refinery extractor))
-         (let ([cur-gas-bldgs (bldg-count-equivalent total-bldg-counts nsym)])
+         (let ([cur-gas-bldgs (tb# nsym)])
            (and (>= cur-gas-bldgs 2)
                 (or (and (>= gas 275) (< minerals 300))
                     (and (>= cur-gas-bldgs (max 2 (- (* 2 active-bases) 1)))
                          (>= gas 200)
                          (< minerals 250)))))))
-  ;; Protoss 4th (~7:30-8:00), 5th (~10:00), 6th (~12:30) expansion pacing under safe/anti-turtle/depleting conditions.
-  ;; Loop 86D: Require 0 pending TownHalls + healthy army floors (32/48/64; 24 on 4th when depleting).
   (define protoss-4th-nexus-anti-turtle-due?
     (and (eq? race 'Protoss)
          (= active-bases 3)
@@ -11201,7 +9858,7 @@
                    (not (and (>= gas 500) (< minerals 250)))
                    (or protoss-pvt-anti-bio-lance-due?
                        protoss-pvt-2nd-robo-due?)))
-         (>= (bldg-count-equivalent total-bldg-counts 'gateway) 4)
+         (>= (tb# 'gateway) 4)
          (>= workers 52)
          (or (>= army-supply 32)
              (and (> ws-depleting-bases 0) (>= army-supply 24)))
@@ -11219,7 +9876,7 @@
          (not protoss-anti-tempest-pvp-due?)
          (not protoss-cloaked-air-crisis?)
          (not enemy-heavy-cap-air?)
-         (>= (bldg-count-equivalent total-bldg-counts 'gateway) 6)
+         (>= (tb# 'gateway) 6)
          (>= workers 56)
          (>= army-supply 48)
          (or (>= frame 13440)
@@ -11236,7 +9893,7 @@
          (not protoss-anti-tempest-pvp-due?)
          (not protoss-cloaked-air-crisis?)
          (not enemy-heavy-cap-air?)
-         (>= (bldg-count-equivalent total-bldg-counts 'gateway) 6)
+         (>= (tb# 'gateway) 6)
          (>= workers 55)
          (>= army-supply 64)
          (or (>= frame 16800)
@@ -11256,10 +9913,7 @@
              (and (>= total-townhalls-incl-pending 4)
                   (not protoss-5th-nexus-due?)
                   (not protoss-6th-nexus-due?)
-                  (or (< (bldg-count-equivalent total-bldg-counts 'gateway) 8)
-                      (< army-supply 75))))))
-  ;; Loop 86E: Convert 3-4 Gateways into standing army before expanding to Gateway #5+ / #7+
-  ;; (unless floating a large mineral bank >= 650M / 800M, or facing active Tempest/capital-air crisis).
+                  (or (< (tb# 'gateway) 8) (< army-supply 75))))))
   (define protoss-gw-army-cap-now
     (cond
       [(or protoss-anti-tempest-pvp-due?
@@ -11272,8 +9926,6 @@
        (min 6 protoss-gateway-hard-cap)]
       [else
        (min 4 protoss-gateway-hard-cap)]))
-  ;; Loop 86E: In peaceful PvT (no attack, rush, proxy, drop, cloak, air, or Reaper threat),
-  ;; do not sink minerals into speculative Photon Cannons or Shield Batteries.
   (define protoss-peaceful-pvt-no-static-def?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Terran)
@@ -11292,9 +9944,9 @@
          (not opp-cap-air-override?)
          (not enemy-air-dominant?)
          (= enemy-reaper-cnt 0)
-         (= (unit-count-equivalent enemy-u-counts 'medivac) 0)
-         (= (unit-count-equivalent enemy-u-counts 'widow-mine) 0)
-         (= (unit-count-equivalent enemy-u-counts 'liberator) 0)
+         (= (eu# 'medivac) 0)
+         (= (eu# 'widow-mine) 0)
+         (= (eu# 'liberator) 0)
          (< mirror-rush-prob 0.40)
          (<= enemy-threat-supply 0)
          (< minerals 700)))
@@ -11312,17 +9964,17 @@
              (and (>= frame 4032)
                   (>= workers 22)
                   (or under-attack? (> enemy-threat-supply 0) (>= minerals 350))))
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
+         (rb? 'cybernetics-core)
          (not under-early-rush-crisis?)
          (not early-rush-override-active?)
          (not pvz-early-ling-zealot-pump?)
          (>= workers 22)
-         (or (> (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0)
-             (> (bldg-count-equivalent total-bldg-counts 'stargate) 0)
+         (or (tb? 'robotics-facility)
+             (tb? 'stargate)
              protoss-anti-tempest-pvp-due?
              (>= frame 4480)
              (>= workers 26))
-         (let* ([cur-gw (bldg-count-equivalent total-bldg-counts 'gateway)]
+         (let* ([cur-gw (tb# 'gateway)]
                 [open-gw open-gw-slots-live]
                 [tgt-gw (min protoss-gw-army-cap-now
                              (cond
@@ -11330,10 +9982,10 @@
                                          (and (>= workers 52) (>= minerals 350)))
                                      (or (< cur-gw 6)
                                          (>= frame 9408)
-                                         (>= (unit-count-equivalent unit-counts 'immortal) 2)
-                                         (>= (unit-count-equivalent unit-counts 'colossus) 1)
-                                         (>= (unit-count-equivalent unit-counts 'disruptor) 1)
-                                         (>= (unit-count-equivalent unit-counts 'archon) 1)
+                                         (>= (u# 'immortal) 2)
+                                         (>= (u# 'colossus) 1)
+                                         (>= (u# 'disruptor) 1)
+                                         (>= (u# 'archon) 1)
                                          (>= minerals 400)
                                          protoss-anti-tempest-pvp-due?))
                                 8]
@@ -11347,13 +9999,11 @@
                                 4]
                                [else 3]))])
            (and (< cur-gw tgt-gw)
-                ;; Preserve W6-P0-2: on 2-base before 5:00 with 5 Gateways already & 0 Forge (unlocked),
-                ;; drop Forge #1 before Gateway #6 (Gateway #6 fires immediately after or at >=5:00 / 3b!).
                 (not (and (>= cur-gw 5)
                           (< active-bases 3)
                           (< frame 6720)
                           (not protoss-anti-tempest-pvp-due?)
-                          (= (bldg-count-equivalent total-bldg-counts 'forge) 0)
+                          (= (tb# 'forge) 0)
                           (not protoss-forge-gated-off?)))
                 (or (<= open-gw 0)
                     (and (< cur-gw 4) (or (and (<= open-gw 1) (>= minerals 100)) (>= minerals 150)))
@@ -11363,10 +10013,8 @@
                     (and (>= active-bases 3) (< cur-gw 8) (>= minerals 150))
                     (and (<= open-gw 1) (< cur-gw 6) (>= minerals 150))
                     (>= minerals (if (< cur-gw 6) 200 250)))))))
-  ;; Loop 85 (Protoss 2b/3b Gateway Scaling Priority): Defer Robo #2, premature Forge/Bay (<5 Gates),
-  ;; and 2nd Twilight upgrade while scaling 2-3 base Gateways to 6 (unless cloaked threat or >= 400M)!
   (define (protoss-gw-scale-defer-tech-sym? nsym)
-    (let ([cur-gw (bldg-count-equivalent total-bldg-counts 'gateway)])
+    (let ([cur-gw (tb# 'gateway)])
       (and protoss-midgame-gateway-scale-due?
            (>= active-bases 2)
            (>= workers 28)
@@ -11375,34 +10023,24 @@
            (not enemy-cloaked-threat-active?)
            (not protoss-confirmed-dt-shrine-threat?)
            (not (emergency-cloak-det-boost-info nsym))
-           (or (and (eq? nsym 'robotics-facility)
-                    (>= (bldg-count-equivalent total-bldg-counts 'robotics-facility) 1))
+           (or (and (eq? nsym 'robotics-facility) (>= (tb# 'robotics-facility) 1))
                (and (eq? nsym 'robotics-bay) (< cur-gw 4))
                (and (eq? nsym 'forge) (< cur-gw 5))
                (and (memq nsym '(blink charge resonating-glaives))
                     (>= protoss-twilight-upg-count 1))))))
-  ;; W6-P0-1b-belief (#1) + W7-P0-3-belief + W11-P0-1-belief (#16/#28): Unconditional Zerg Hatchery caps:
-  ;; <= 4 Hatches until army-supply >= 45, and <= 5 hard cap ALWAYS!
   (define zerg-air-tech-needed?
     (or enemy-cap-air? opp-cap-air-override? eff-req-aa? keep-spire-aa?
         zvp-stargate-threat? enemy-air-dominant? (> enemy-air-combat-cnt 0)
         zerg-lifted-terran-closeout?))
-  ;; L25-P0-2 (`#19/#25/#31`): Prevent Zerg quad-tech bloat (LurkerDen + InfestationPit + Burrow
-  ;; + 2nd Evo + non-AA Spire -> u <= 420, blk = #f) whenever < 3 Hatcheries OR < 20 combat supply!
   (define (zerg-quad-tech-deferred-sym? nsym)
     (and (eq? race 'Zerg)
          (or (< total-townhalls-incl-pending 3)
              (< army-supply 20)
-             (and (eq? nsym 'spire)
-                  (> (bldg-count-equivalent total-bldg-counts 'hydralisk-den) 0)
-                  (< army-supply 24)))
+             (and (eq? nsym 'spire) (tb? 'hydralisk-den) (< army-supply 24)))
          (or (memq nsym '(lurker-den infestation-pit burrow))
-             (and (eq? nsym 'evolution-chamber)
-                  (>= (bldg-count-equivalent total-bldg-counts 'evolution-chamber) 1))
+             (and (eq? nsym 'evolution-chamber) (>= (tb# 'evolution-chamber) 1))
              (and (eq? nsym 'spire)
-                  (if (> (bldg-count-equivalent total-bldg-counts 'hydralisk-den) 0)
-                      ;; L58: Once HydraDen is started/ready, defer 200M/200G Spire on <3 bases
-                      ;; or <24 army unless true Capital Air / air-dominant / lifted-Terran Spire lock!
+                  (if (tb? 'hydralisk-den)
                       (not (or enemy-cap-air? opp-cap-air-override? enemy-air-dominant? zerg-cap-air-spire-due? zerg-lifted-spire-due?))
                       (not zerg-air-tech-needed?))))))
   (define zerg-5th-6th-hatch-anti-turtle-due?
@@ -11440,16 +10078,10 @@
              (not zerg-5th-6th-hatch-anti-turtle-due?)
              (>= (max active-bases total-townhalls-incl-pending) 4)
              (< army-supply 45))))
-  ;; W7-P0-4 + W8-P0-2 + L58: Zerg at-most-one of roach-warren / baneling-nest on < 3 bases
-  ;; (or < 24 army supply) even under attack (except >= 10 Marines exempted via `zerg-anti-bio-baneling-nest-due?`),
-  ;; Pro 3rd Hatchery (~28-32W / ~180-220s), and peaceful early Queens (2-3 by 4m).
   (define zerg-2base-second-t15-tech-blocked?
     (and (eq? race 'Zerg)
          (or (< active-bases 3)
              (< army-supply 24))))
-  ;; L62 (`#1660` `#64 ZvZ Clicadinha`): Against heavy ZvZ Roach/Ravager mass (`>= 8`, `0` air/cloak),
-  ;; cap Zergling over-investment and block BanelingNest/Baneling/MeleeWeapons/extra Spine#2+/Spore#2+,
-  ;; redirecting economy directly into Roach Warren + Roach/Ravager parity!
   (define zerg-zvz-heavy-roach-enemy?
     (and (eq? race 'Zerg)
          (eq? enemy-race 'Zerg)
@@ -11462,28 +10094,16 @@
          (not (emergency-cloak-det-boost-info nsym))
          (or (memq nsym '(baneling-nest baneling
                           zerg-melee-weapons-1 zerg-melee-weapons-2 zerg-melee-weapons-3))
-             (and (eq? nsym 'spine-crawler)
-                  (>= (bldg-count-equivalent total-bldg-counts 'spine-crawler) 1))
-             (and (eq? nsym 'spore-crawler)
-                  (>= (bldg-count-equivalent total-bldg-counts 'spore-crawler) 1))
-             (and (eq? nsym 'zergling)
-                  (> (bldg-count-equivalent ready-bldg-counts 'roach-warren) 0)
-                  (or (>= gas 25)
-                      (>= (unit-count-equivalent unit-counts 'zergling) 10))))))
+             (and (eq? nsym 'spine-crawler) (>= (tb# 'spine-crawler) 1))
+             (and (eq? nsym 'spore-crawler) (>= (tb# 'spore-crawler) 1))
+             (and (eq? nsym 'zergling) (rb? 'roach-warren) (or (>= gas 25) (>= (u# 'zergling) 10))))))
   (define zerg-zvz-heavy-roach-rw-due?
-    (and zerg-zvz-heavy-roach-enemy?
-         (= (bldg-count-equivalent total-bldg-counts 'roach-warren) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)))
-  ;; L62B (`#1680` Fix 4): Cap ZvZ Roach/Ravager parity boost once Zerg has >= 8 Roaches+Ravagers
-  ;; OR ready Hydralisk Den OR HydraDen transition due — and keep its floor strictly below
-  ;; `lair` (`472.0` / `585.0`), `hydralisk-den` (`468.0` / `560.0`), and `hydralisk` (`518.0`)!
+    (and zerg-zvz-heavy-roach-enemy? (= (tb# 'roach-warren) 0) (rb? 'spawning-pool)))
   (define zerg-zvz-heavy-roach-unit-due?
     (and zerg-zvz-heavy-roach-enemy?
-         (> (bldg-count-equivalent ready-bldg-counts 'roach-warren) 0)
-         (< (+ (unit-count-equivalent unit-counts 'roach)
-               (unit-count-equivalent unit-counts 'ravager))
-            8)
-         (= (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0)
+         (rb? 'roach-warren)
+         (< (+ (u# 'roach) (u# 'ravager)) 8)
+         (= (rb# 'hydralisk-den) 0)
          (not zerg-zvz-midgame-hydraden-due?)
          (not supply-preempt-now?)))
   (define zerg-3rd-hatch-pro-due?
@@ -11496,15 +10116,12 @@
          (or (not early-enemy-combat-arrived?)
              (<= enemy-threat-supply 2))
          (<= enemy-threat-supply (* 1.25 (max 6 army-supply)))
-         (> (bldg-count-equivalent total-bldg-counts 'spawning-pool) 0)
+         (tb? 'spawning-pool)
          (if (memq enemy-race '(Protoss Terran))
              (or (>= workers 24)
                  (and (>= frame 3808) (>= workers 22)))
              (or (>= workers 28)
                  (and (>= frame 4032) (>= workers 24))))))
-  ;; Loop 64 A2 (Graph 11 Pro ~6:50 Zerg 4th Hatchery):
-  ;; Trigger peaceful 3-base 4th Hatchery at >= 6:45 (9072f), workers >= 54, army >= 28 when
-  ;; Drone Brake is NOT active (preserving `zerg-4base-hatch-capped?` blocking 5th+ below 45 army!).
   (define zerg-4th-hatch-pro-due?
     (and (eq? race 'Zerg)
          (= active-bases 3)
@@ -11520,9 +10137,6 @@
          (>= frame 9072)
          (>= workers 54)
          (>= army-supply (if l86-anti-turtle-expand-pressure? 22 28))))
-  ;; Loop 67 Phase D (`#2020`): In peaceful ZvP (>= 3:15 / 4368f, >= 28w, safe,
-  ;; enemy-threat <= 0.75 * army), promote 3rd Hatchery (`608.0`, `blk = #t` at >= 180M)
-  ;; once roach-warren is started/ready OR >= 3:30 (4704f) & minerals >= 180!
   (define zerg-zvp-peaceful-3rd-hatch-ready?
     (and (eq? race 'Zerg)
          (eq? enemy-race 'Protoss)
@@ -11533,22 +10147,19 @@
          (>= frame 4368)
          (>= workers 28)
          (<= enemy-threat-supply (* 0.75 army-supply))
-         (or (> (bldg-count-equivalent total-bldg-counts 'roach-warren) 0)
+         (or (tb? 'roach-warren)
              (and (>= frame 4704) (>= minerals 180)))))
-  ;; L49-W1B + L59 + L59C (`#1566` Fix #3 — `#011 ZeroKill`):
-  ;; In ZvP/ZvT, require `roach-warren` built/in-progress (or early safe `< 2:00` / `2688f`, or peaceful ZvP `>= 3:30` & `>= 180M`)
-  ;; BEFORE boosting 3rd Hatch (`u=608.0`) above `roach-warren` (`555`) — never starve `roach-warren`!
   (define zerg-3rd-hatch-rw-ready-or-early?
     (or (eq? enemy-race 'Zerg)
         (< frame 2688)
-        (> (bldg-count-equivalent total-bldg-counts 'roach-warren) 0)
+        (tb? 'roach-warren)
         zerg-zvp-peaceful-3rd-hatch-ready?))
   (define zerg-3rd-hatch-pro-u
     (if (and zerg-3rd-hatch-pro-due?
              zerg-3rd-hatch-rw-ready-or-early?
              (not zerg-anti-bio-baneling-nest-due?)
              (memq enemy-race '(Protoss Terran))
-             (or (> (bldg-count-equivalent total-bldg-counts 'roach-warren) 0)
+             (or (tb? 'roach-warren)
                  (>= minerals 160)
                  (>= workers 26)
                  (>= frame 3920)))
@@ -11559,11 +10170,7 @@
   (define zerg-early-light-ground-pressure?
     (and (eq? race 'Zerg)
          (or zerg-enemy-heavy-bio?
-             (>= (+ (unit-count-equivalent enemy-u-counts 'marine)
-                    (unit-count-equivalent enemy-u-counts 'zealot)
-                    (unit-count-equivalent enemy-u-counts 'adept)
-                    (unit-count-equivalent enemy-u-counts 'zergling))
-                 4)
+             (>= (eu#sum 'marine 'zealot 'adept 'zergling) 4)
              under-attack?
              under-early-rush-crisis?
              early-ling-rush-defense-active?)))
@@ -11584,11 +10191,6 @@
          (not under-early-rush-crisis?)
          (not zerg-cloaked-air-crisis?)
          (not enemy-air-dominant?)))
-  ;; L53-1B + L55-M1 (`#07`/`#52`/`#16`/`#25`):
-  ;; Boost `ZvT` `Lair` (`u = 525.0`, `blk = #t` — above `queen@518`/`drone@488`, strictly below
-  ;; `roach-warren@555` & `3rd-hatch@595`) once `workers >= 26`, `gas >= 100`, `frame >= 3696` (2:45)
-  ;; on `>= 2` bases, ONLY when unpressured (`not under-attack?`, `not early-rush-override-active?`,
-  ;; `< 2` Reapers) and grounded (`army-supply >= 8` or `roach-warren > 0`)!
   (define zerg-zvt-early-lair-due?
     (and (eq? race 'Zerg)
          (eq? enemy-race 'Terran)
@@ -11596,12 +10198,11 @@
          (>= workers 26)
          (>= frame 3696)
          (>= gas 100)
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'hatchery) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'lair) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'hive) 0)
-         (or (>= army-supply 8)
-             (> (bldg-count-equivalent total-bldg-counts 'roach-warren) 0))
+         (rb? 'spawning-pool)
+         (rb? 'hatchery)
+         (= (tb# 'lair) 0)
+         (= (tb# 'hive) 0)
+         (or (>= army-supply 8) (tb? 'roach-warren))
          (< enemy-reaper-cnt 2)
          (not under-attack?)
          (not early-rush-override-active?)
@@ -11634,11 +10235,6 @@
     (or (and zerg-2base-defer-baneling-nest? (eq? nsym 'baneling-nest))
         (and zerg-2base-defer-evo-for-3rd-hatch? (eq? nsym 'evolution-chamber))
         (and zerg-2base-defer-lair-for-3rd-hatch? (eq? nsym 'lair))))
-  ;; W17-P0-2b-belief (`#4 Z v monsterbot`):
-  ;; When Zerg has `< 3` bases & `frame >= 10000` with `gas >= 600` & low minerals (`< 400M`),
-  ;; prioritize `3rd Hatchery` (`300M`, `u = 1280.0`, `blk = #t`) STRICTLY ABOVE gas/tech sinks
-  ;; (`lair@1146`, `evolution-chamber`, `spore-crawler`, research upgrades) AND convert excess gas
-  ;; (`>= 600G`) into `ravager` / `baneling` / `mutalisk` / `corruptor`!
   (define zerg-late-low-min-high-gas-3rd-hatch-due?
     (and (eq? race 'Zerg)
          (< total-townhalls-incl-pending 3)
@@ -11655,37 +10251,31 @@
     (and zerg-late-low-min-high-gas-3rd-hatch-due?
          (< minerals 300)
          (or (memq nsym '(lair evolution-chamber spine-crawler))
-             (and (eq? nsym 'spore-crawler)
-                  (or (not enemy-cloaked-threat-active?)
-                      (> (bldg-count-equivalent total-bldg-counts 'spore-crawler) 0)))
+             (and (eq? nsym 'spore-crawler) (or (not enemy-cloaked-threat-active?) (tb? 'spore-crawler)))
              (and (pair? act) (eq? (car act) 'research)))))
   (define zerg-early-pro-queen-due?
     (and (eq? race 'Zerg)
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
+         (rb? 'spawning-pool)
          (not under-attack?)
          (not under-early-rush-crisis?)
          (<= enemy-threat-supply 0)
          (>= workers 16)
-         (< (unit-count-equivalent unit-counts 'queen)
-            zerg-early-pro-queen-target)))
-  ;; W4-P0-3a: Post-16-Hatch Zerg SpawningPool priority (after 16-Hatch & once 18-Gas or 18+ supply)
+         (< (u# 'queen) zerg-early-pro-queen-target)))
   (define zerg-post-hatch-pool-due?
     (and (eq? race 'Zerg)
          (>= total-townhalls-incl-pending 2)
-         (= (bldg-count-equivalent total-bldg-counts 'spawning-pool) 0)
-         (or (> (bldg-count-equivalent total-bldg-counts 'extractor) 0)
+         (= (tb# 'spawning-pool) 0)
+         (or (tb? 'extractor)
              (>= supply-used 18))))
-  ;; W5-P0-1b-belief + L49-W1B: Mandatory Zerg Lair on >=2 bases (>=32W or >=4480f), deferred behind
-  ;; unpressured ZvP/ZvT 3rd Hatchery (< 5:00) unless air/cloak threat!
   (define zerg-macro-lair-due?
     (and (eq? race 'Zerg)
          (not zerg-2base-defer-lair-for-3rd-hatch?)
          (>= active-bases 2)
          (or (>= workers 32) (>= frame 4480))
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'hatchery) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'lair) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'hive) 0)
+         (rb? 'spawning-pool)
+         (rb? 'hatchery)
+         (= (tb# 'lair) 0)
+         (= (tb# 'hive) 0)
          (not under-attack?)
          (not crisis-defer?)))
   (define zerg-midgame-extractor-due?
@@ -11695,16 +10285,15 @@
          (not under-attack?)
          (not crisis-defer?)
          (< gas 250)
-         (let ([cur-ext (bldg-count-equivalent total-bldg-counts 'extractor)])
+         (let ([cur-ext (tb# 'extractor)])
            (and (gas-building-cap-ok? cur-ext active-bases)
                 (or (and (< cur-ext 2) (>= workers 30))
                     (and (< cur-ext 3) (>= workers 40)))))))
-  ;; Loop 81: Never let a delayed/cycling Natural or 3rd CC escrow block Factory #1 past 3:30 (`4704f`)!
   (define terran-overdue-first-factory-unlock?
     (and (eq? race 'Terran)
          (>= frame 4704)
-         (= (bldg-count-equivalent total-bldg-counts 'factory) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
+         (= (tb# 'factory) 0)
+         (rb? 'barracks)
          (>= gas 100)
          (not (and cheese-followup-active?
                    (<= total-townhalls-incl-pending 1)
@@ -11717,8 +10306,8 @@
   ;; Terran Factory #1 strictly above Barracks #2+/Bunker #2+/EBay/Marauder once gas >= 100.
   (define terran-first-factory-gas-ready?
     (and (eq? race 'Terran)
-         (= (bldg-count-equivalent total-bldg-counts 'factory) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
+         (= (tb# 'factory) 0)
+         (rb? 'barracks)
          (>= gas 100)
          (or (not early-nat-exp-window?)
              terran-overdue-first-factory-unlock?)
@@ -11726,9 +10315,9 @@
          (not (and under-early-rush-crisis? (< army-supply 4)))))
   (define terran-factory-gas-protect?
     (and (eq? race 'Terran)
-         (= (bldg-count-equivalent total-bldg-counts 'factory) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-         (> (bldg-count-equivalent total-bldg-counts 'refinery) 0)
+         (= (tb# 'factory) 0)
+         (rb? 'barracks)
+         (tb? 'refinery)
          (>= workers 18)
          (>= gas 60)
          (< gas 150)
@@ -11737,9 +10326,9 @@
   (define terran-first-factory-due?
     (or terran-first-factory-gas-ready?
         (and (eq? race 'Terran)
-             (= (bldg-count-equivalent total-bldg-counts 'factory) 0)
-             (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-             (> (bldg-count-equivalent total-bldg-counts 'refinery) 0)
+             (= (tb# 'factory) 0)
+             (rb? 'barracks)
+             (tb? 'refinery)
              (>= workers 18)
              (>= gas 80)
              (not under-attack?)
@@ -11753,26 +10342,20 @@
              (not terran-early-ground-rush-survival-due?)
              (not terran-cloak-pre-turret1-defer-starport-tank?)
              (not (and terran-tvt-tank1-hard-lock? (< minerals 300)))
-             (= (bldg-count-equivalent total-bldg-counts 'starport) 0)
-             (> (bldg-count-equivalent ready-bldg-counts 'factory) 0)
+             (= (tb# 'starport) 0)
+             (rb? 'factory)
              (>= workers 22)
              (>= gas 75)
              (not under-attack?)
              (not under-early-rush-crisis?)
              (not early-proxy-marauder-rush-active?)
              (not terran-early-rush-hold?))))
-  ;; W8-P0-3-belief (#29): Prevent Starport mineral escrow lockout when bank >= 300M & gas < 95G
   (define terran-starport-escrow-ok?
     (or l85-tvp-proxy-starport-due?
         (and terran-first-starport-due?
              (or (>= gas 95) (< minerals 300)))))
-  ;; L36-P0-2 (`#840`, `#5138231/#5138233` TvP 1-1-1 Starport@3:30 / Medivac #1 / Anti-Colossus Vikings):
-  ;; 1. Lock >= 3 Viking-Fighters per observed enemy Colossus (min 3 on RoboticsBay sight, capped <= 12).
-  ;; 2. Reserve 3:30 (frame >= 4704) TvP Starport #1 & Medivac #1 gas so Factory units/addons never starve them!
-  (define enemy-colossus-cnt
-    (unit-count-equivalent enemy-u-counts 'colossus))
-  (define enemy-robo-bay-cnt
-    (bldg-count-equivalent enemy-b-counts 'robotics-bay))
+  (define enemy-colossus-cnt (eu# 'colossus))
+  (define enemy-robo-bay-cnt (eb# 'robotics-bay))
   (define terran-tvp-anti-colossus-viking-target
     (if (eq? race 'Terran)
         (min 12 (max (if (> enemy-robo-bay-cnt 0) 3 0)
@@ -11781,17 +10364,16 @@
   (define terran-tvp-anti-colossus-viking-due?
     (and (eq? race 'Terran)
          (> terran-tvp-anti-colossus-viking-target 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'starport) 0)
+         (rb? 'starport)
          (or (not (hash? open-facility-slots)) (> open-starport-slots 0))
-         (< (unit-count-equivalent unit-counts 'viking-fighter)
-            terran-tvp-anti-colossus-viking-target)
+         (< (u# 'viking-fighter) terran-tvp-anti-colossus-viking-target)
          (not supply-preempt-now?)))
   (define terran-tvp-starport-priority-due?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Protoss)
          (not terran-early-ground-rush-survival-due?)
-         (= (bldg-count-equivalent total-bldg-counts 'starport) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'factory) 0)
+         (= (tb# 'starport) 0)
+         (rb? 'factory)
          (>= workers 20)
          (not under-early-rush-crisis?)
          (not terran-early-rush-hold?)
@@ -11809,16 +10391,12 @@
          (not enemy-cap-air?)
          (not terran-tvp-anti-colossus-viking-due?)
          (not terran-cloaked-det-crisis?)
-         (> (bldg-count-equivalent ready-bldg-counts 'starport) 0)
+         (rb? 'starport)
          (or (not (hash? open-facility-slots)) (> open-starport-slots 0))
-         (= (unit-count-equivalent unit-counts 'medivac) 0)
-         (>= (+ (unit-count-equivalent unit-counts 'marine)
-                (unit-count-equivalent unit-counts 'marauder))
-             4)
+         (= (u# 'medivac) 0)
+         (>= (+ (u# 'marine) (u# 'marauder)) 4)
          (or (>= frame 4704)
-             (>= (+ (unit-count-equivalent unit-counts 'marine)
-                    (unit-count-equivalent unit-counts 'marauder))
-                 6))
+             (>= (+ (u# 'marine) (u# 'marauder)) 6))
          (>= gas 75)
          (not under-early-rush-crisis?)
          (not terran-early-rush-hold?)
@@ -11839,11 +10417,7 @@
                   (< gas 225)
                   (not under-attack?)
                   (not early-proxy-marauder-rush-active?)
-                  (not (and terran-tvp-anti-stalker-tank-train-due?
-                            (= (unit-count-equivalent unit-counts 'siege-tank) 0)))))))
-  ;; L37-P0-1 + L39-P0-2b (`#02 TvT` `8@313s` vs L37 `33@238s`, `saving_for=command-center(75)/marauder(63)`):
-  ;; Protect `siege-tank` (150M/125G) mineral floor when FactoryTechLab ready (< 6 on >=2b / < 4 on 1b TvT, < 3 TvP)
-  ;; ahead of 3rd CC (unless depleting/400M) & TvT Marauder drain!
+                  (not (and terran-tvp-anti-stalker-tank-train-due? (= (u# 'siege-tank) 0)))))))
   (define terran-core-tank-floor-target
     (cond
       [(eq? enemy-race 'Terran) (if (>= active-bases 2) 6 4)]
@@ -11865,22 +10439,18 @@
          (not terran-tvp-medivac1-priority-due?)
          (not terran-tvp-anti-colossus-viking-due?)
          (not (and terran-tvt-factl-priority-due?
-                   (< (bldg-count-equivalent total-bldg-counts 'factory-techlab) 2)
-                   (>= (unit-count-equivalent unit-counts 'siege-tank) 1)
+                   (< (tb# 'factory-techlab) 2)
+                   (>= (u# 'siege-tank) 1)
                    (< minerals 150)))
-         (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0)
-         (or (not (hash? open-facility-slots))
-             (> (hash-ref open-facility-slots 'factory 0) 0))
-         (< (unit-count-equivalent unit-counts 'siege-tank) terran-core-tank-floor-target)
+         (rb? 'factory-techlab)
+         (slot-open? 'factory)
+         (< (u# 'siege-tank) terran-core-tank-floor-target)
          (>= gas (if terran-tvz-roach-bust-detected? 75 125))
          (>= minerals 75)
          (>= supply-left 3)
          (or early-proxy-marauder-rush-active?
              terran-tvz-roach-bust-detected?
              (not terran-early-rush-hold?))))
-  ;; L42-P0-2b + L44-P0-2b (`TvT0Tank 4 -> 0`, `#62 SmoothBrain`, `#77 VeTerran`, `H2H #02 TvT`):
-  ;; In TvT, once FactoryTechLab >= 1 and SiegeTank < 4 (with < 2 enemy combat air & no Banshee/cloak crisis,
-  ;; OR turrets stabilized needing Tank #1–2!), lock SiegeTank (`u >= 660, blk = #t`, 125G gas-floor)!
   (define terran-tvt-tank4-air-override?
     (and (not terran-tvt-turrets-tank2-needed?)
          (or (>= enemy-tvt-ground-attack-air-cnt 2)
@@ -11891,8 +10461,8 @@
   (define terran-tvt-tank4-gas-lock?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Terran)
-         (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0)
-         (< (unit-count-equivalent unit-counts 'siege-tank) 4)
+         (rb? 'factory-techlab)
+         (< (u# 'siege-tank) 4)
          (not terran-tvt-tank4-air-override?)
          (not terran-early-ground-rush-survival-due?)
          (not early-proxy-marauder-rush-active?)
@@ -11902,37 +10472,29 @@
   (define terran-tvt-tank4-lock-due?
     (and terran-tvt-tank4-gas-lock?
          (not (and terran-2nd-factory-due?
-                   (>= (unit-count-equivalent unit-counts 'siege-tank) 1)
+                   (>= (u# 'siege-tank) 1)
                    (< gas 125)))
-         (or (not (hash? open-facility-slots))
-             (> (hash-ref open-facility-slots 'factory 0) 0))
+         (slot-open? 'factory)
          (>= supply-left 3)
          (or (>= gas 50) (>= minerals 100))))
-  ;; L43-P0-2a (`#62 SmoothBrain` TvT0Tank 3->0): Block Medivac, Armory, WidowMine, and 2nd EngineeringBay
-  ;; alongside Viking/Liberator/Starport addons while TvT SiegeTank < 4 so gas never drains below 125G Tank floor!
   (define (terran-tvt-tank4-defer-air-sym? nsym)
     (and terran-tvt-tank4-gas-lock?
          (not (and terran-enemy-banshee-starport-tl?
                    (eq? nsym 'viking-fighter)
-                   (< (unit-count-equivalent unit-counts 'viking-fighter)
-                      (max 1 enemy-banshee-cnt))))
+                   (< (u# 'viking-fighter) (max 1 enemy-banshee-cnt))))
          (or (and (memq nsym '(viking-fighter liberator medivac raven banshee battlecruiser cyclone))
                   (or (< gas 250)
-                      (and (eq? nsym 'medivac)
-                           (>= (unit-count-equivalent unit-counts 'medivac) 1))))
+                      (and (eq? nsym 'medivac) (>= (u# 'medivac) 1))))
              (eq? nsym 'widow-mine)
              (and (eq? nsym 'armory)
                   (< gas 250)
                   (not (and (>= frame 10080)
                             (or (has-upgrade-sym? 'terran-infantry-weapons-1 researched-upgrades)
                                 (has-upgrade-sym? 'terran-infantry-weapons-1 pending-upgrades)))))
-             (and (eq? nsym 'engineering-bay)
-                  (>= (bldg-count-equivalent total-bldg-counts 'engineering-bay) 1))
+             (and (eq? nsym 'engineering-bay) (>= (tb# 'engineering-bay) 1))
              (and (memq nsym '(starport-techlab starport-reactor))
                   (< gas 225)))))
-  ;; L43-P0-2a (`H2H #02 TvT` Viking air control): Once >= 4 Tanks exist in TvT, prioritize Viking parity
-  ;; (`>= enemy-vikings + 2`, min 6 when enemy has >= 3 Tanks or >= 2 Vikings) while capping Medivacs <= 6!
-  (define enemy-tvt-viking-cnt (unit-count-equivalent enemy-u-counts 'viking-fighter))
+  (define enemy-tvt-viking-cnt (eu# 'viking-fighter))
   (define terran-tvt-viking-control-target
     (if (and (eq? race 'Terran)
              (eq? enemy-race 'Terran)
@@ -11947,70 +10509,53 @@
   (define terran-tvt-viking-control-due?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Terran)
-         (>= (unit-count-equivalent unit-counts 'siege-tank) 4)
+         (>= (u# 'siege-tank) 4)
          (> terran-tvt-viking-control-target 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'starport) 0)
+         (rb? 'starport)
          (or (not (hash? open-facility-slots)) (> open-starport-slots 0))
-         (< (unit-count-equivalent unit-counts 'viking-fighter) terran-tvt-viking-control-target)
+         (< (u# 'viking-fighter) terran-tvt-viking-control-target)
          (>= gas 75)
          (>= supply-left 2)
          (not terran-early-ground-rush-survival-due?)
          (not supply-preempt-now?)))
-  ;; L59-P2 (`#5143662 Vesper` GhostAcademy @ 6:28 with 0 Ghosts vs Archons/HTs):
-  ;; Trigger at `>= 2` Archons/HTs (or visible Templar Archive / completed Ghost Academy + >= 1 HT/Archon)
-  ;; so Terran always trains `>= 4` Ghosts (`u=665, blk=#t@100G`) once GhostAcademy finishes!
-  (define enemy-ht-archon-cnt
-    (+ (unit-count-equivalent enemy-u-counts 'high-templar)
-       (unit-count-equivalent enemy-u-counts 'archon)))
+  (define enemy-ht-archon-cnt (+ (eu# 'high-templar) (eu# 'archon)))
   (define terran-anti-ht-archon-threat?
     (and (eq? race 'Terran)
          (or (>= enemy-ht-archon-cnt 2)
-             (and (eq? enemy-race 'Protoss)
-                  (> (bldg-count-equivalent enemy-b-counts 'templar-archive) 0))
-             (and (> (bldg-count-equivalent ready-bldg-counts 'ghost-academy) 0)
-                  (>= enemy-ht-archon-cnt 1)))))
+             (and (eq? enemy-race 'Protoss) (eb? 'templar-archive))
+             (and (rb? 'ghost-academy) (>= enemy-ht-archon-cnt 1)))))
   (define terran-anti-ht-archon-ghost-target
     (if terran-anti-ht-archon-threat?
         (min 10 (max 4 (inexact->exact (ceiling (* 0.5 enemy-ht-archon-cnt)))))
         0))
   (define terran-anti-ht-archon-ghost-academy-due?
     (and terran-anti-ht-archon-threat?
-         (= (bldg-count-equivalent total-bldg-counts 'ghost-academy) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
+         (= (tb# 'ghost-academy) 0)
+         (rb? 'barracks)
          (>= active-bases 2)
          (not under-early-rush-crisis?)
          (not terran-confirmed-cloak-turret-lock?)
          (not supply-preempt-now?)))
   (define terran-anti-ht-archon-rax-tl-due?
     (and terran-anti-ht-archon-threat?
-         (> (bldg-count-equivalent total-bldg-counts 'ghost-academy) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'barracks-techlab) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
+         (tb? 'ghost-academy)
+         (= (tb# 'barracks-techlab) 0)
+         (rb? 'barracks)
          (not (facility-addon-slot-occupied? 'barracks-techlab ready-bldg-counts total-bldg-counts #:min-ready-floor 1))
          (not under-early-rush-crisis?)
          (not terran-confirmed-cloak-turret-lock?)
          (not supply-preempt-now?)))
   (define terran-anti-ht-archon-ghost-due?
     (and terran-anti-ht-archon-threat?
-         (> (bldg-count-equivalent ready-bldg-counts 'ghost-academy) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks-techlab) 0)
-         (or (not (hash? open-facility-slots))
-             (> (hash-ref open-facility-slots 'barracks 0) 0))
-         (< (unit-count-equivalent unit-counts 'ghost) terran-anti-ht-archon-ghost-target)
+         (rb? 'ghost-academy)
+         (rb? 'barracks-techlab)
+         (slot-open? 'barracks)
+         (< (u# 'ghost) terran-anti-ht-archon-ghost-target)
          (not terran-confirmed-cloak-turret-lock?)
          (not supply-preempt-now?)))
-  ;; L59-P2 (`#5143532/533/534 Aether2040` Turtle Mech Pivot — 27 Tanks + Liberators + Planetaries):
-  ;; On >= 3 bases against confirmed Turtle Mech (`>= 6` Tanks+Libs+PFs OR `>= 4` Tanks + `>= 2` Libs / `>= 1` PF):
-  ;; - Zerg hard-pivots to `Brood Lord (8-12) + Viper (3-4)` & curbs ground Lurker/Roach/Hydra gas suicide;
-  ;; - Protoss hard-pivots to `Tempest (6-8) + Carrier/Disruptor` & curbs mass Stalker suicide!
-  (define enemy-turtle-tank-cnt
-    (+ (unit-count-equivalent enemy-u-counts 'siege-tank)
-       (unit-count-equivalent enemy-u-counts 'siege-tank-sieged)))
-  (define enemy-turtle-lib-cnt
-    (+ (unit-count-equivalent enemy-u-counts 'liberator)
-       (unit-count-equivalent enemy-u-counts 'liberator-ag)))
-  (define enemy-turtle-pf-cnt
-    (bldg-count-equivalent enemy-b-counts 'planetary-fortress))
+  (define enemy-turtle-tank-cnt (+ (eu# 'siege-tank) (eu# 'siege-tank-sieged)))
+  (define enemy-turtle-lib-cnt (+ (eu# 'liberator) (eu# 'liberator-ag)))
+  (define enemy-turtle-pf-cnt (eb# 'planetary-fortress))
   (define enemy-turtle-mech?
     (and (>= active-bases 3)
          (not under-early-rush-crisis?)
@@ -12035,26 +10580,18 @@
     (or zerg-anti-turtle-mech-active? zerg-anti-tank-t3-active?))
   (define (zerg-turtle-mech-curb-ground? nsym)
     (and zerg-anti-turtle-mech-active?
-         (> (bldg-count-equivalent total-bldg-counts 'greater-spire) 0)
-         (< (+ (unit-count-equivalent unit-counts 'brood-lord)
-               (unit-count-equivalent unit-counts 'viper))
-            8)
+         (tb? 'greater-spire)
+         (< (+ (u# 'brood-lord) (u# 'viper)) 8)
          (< gas 400) ; governor-param: reserve gas for BroodLord/Viper
          (memq nsym '(lurker lurker-den roach ravager hydralisk))))
   (define protoss-anti-turtle-mech-active?
     (and (eq? race 'Protoss) enemy-turtle-mech?))
   (define (protoss-turtle-mech-curb-stalker? nsym)
     (and protoss-anti-turtle-mech-active?
-         (< (+ (unit-count-equivalent unit-counts 'tempest)
-               (unit-count-equivalent unit-counts 'carrier))
-            6)
+         (< (+ (u# 'tempest) (u# 'carrier)) 6)
          (< gas 400) ; governor-param: reserve gas for Tempest/Carrier
-         (or (and (eq? nsym 'stalker)
-                  (>= (unit-count-equivalent unit-counts 'stalker) 12))
-             (and (eq? nsym 'robotics-bay)
-                  (> (bldg-count-equivalent total-bldg-counts 'stargate) 0)
-                  (>= (unit-count-equivalent unit-counts 'immortal) 2)
-                  (< (unit-count-equivalent unit-counts 'tempest) 4)))))
+         (or (and (eq? nsym 'stalker) (>= (u# 'stalker) 12))
+             (and (eq? nsym 'robotics-bay) (tb? 'stargate) (>= (u# 'immortal) 2) (< (u# 'tempest) 4)))))
   ;; Early static-defense / burrowed-mine / siege-breaker & mobile detector macro (P/T/Z)
   (define l86-enemy-turtle-siege-active?
     (and (>= frame (SC2-SECONDS->FRAMES 300.0))
@@ -12065,7 +10602,7 @@
          (< mirror-rush-prob 0.50)
          (or (>= l86-enemy-turtle-post 0.45)
              (>= l86-eff-static-def-cnt 4)
-             (>= (bldg-count-equivalent enemy-b-counts 'planetary-fortress) 1)
+             (>= (eb# 'planetary-fortress) 1)
              (>= l86-eff-burrow-mine-cnt 4)
              (>= l86-eff-siege-or-turtle-cnt 6)
              (and (>= l86-eff-siege-or-turtle-cnt 4)
@@ -12083,16 +10620,13 @@
   (define l86-pvz-enemy-air-absent?
     (and (not enemy-air-dominated-now?)
          (not enemy-cap-air?)
-         (= (unit-count-equivalent enemy-u-counts 'mutalisk) 0)
-         (= (unit-count-equivalent enemy-u-counts 'corruptor) 0)
-         (= (unit-count-equivalent enemy-u-counts 'brood-lord) 0)
-         (= (bldg-count-equivalent enemy-b-counts 'spire) 0)
-         (= (bldg-count-equivalent enemy-b-counts 'greater-spire) 0)))
+         (= (eu# 'mutalisk) 0)
+         (= (eu# 'corruptor) 0)
+         (= (eu# 'brood-lord) 0)
+         (= (eb# 'spire) 0)
+         (= (eb# 'greater-spire) 0)))
   (define l86-pvz-needs-immortals-first?
-    (and (eq? race 'Protoss)
-         (eq? enemy-race 'Zerg)
-         l86-pvz-enemy-air-absent?
-         (< (unit-count-equivalent unit-counts 'immortal) 2)))
+    (and (eq? race 'Protoss) (eq? enemy-race 'Zerg) l86-pvz-enemy-air-absent? (< (u# 'immortal) 2)))
   (define l86-zerg-turtle-overseer-due?
     (and l86-enemy-turtle-siege-active?
          (eq? race 'Zerg)
@@ -12100,16 +10634,16 @@
          (or (>= l86-eff-burrow-mine-cnt 1)
              (>= l86-enemy-turtle-post 0.45)
              enemy-cloaked-threat-active?)
-         (< (unit-count-equivalent unit-counts 'overseer) 2)
+         (< (u# 'overseer) 2)
          (not supply-preempt-now?)))
   ;; Terran Stimpack pace: BarracksTechLab #1 -> Stimpack
   (define terran-fast-rax-tl1-due?
     (and (eq? race 'Terran)
          (>= total-townhalls-incl-pending 2)
-         (> (bldg-count-equivalent total-bldg-counts 'factory) 0)
-         (>= (bldg-count-equivalent total-bldg-counts 'barracks) 2)
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'barracks-techlab) 0)
+         (tb? 'factory)
+         (>= (tb# 'barracks) 2)
+         (rb? 'barracks)
+         (= (tb# 'barracks-techlab) 0)
          (not (facility-addon-slot-occupied? 'barracks-techlab ready-bldg-counts total-bldg-counts #:min-ready-floor 1))
          (not supply-preempt-now?)
          (not zero-townhall-rebuild-due?)
@@ -12125,12 +10659,11 @@
          (not (l85-tvp-proxy-defer-sym? 'stimpack))
          (not (l85-tvz-roach-tank-defer-sym? 'stimpack))
          (>= total-townhalls-incl-pending 2)
-         (> (bldg-count-equivalent total-bldg-counts 'factory) 0)
-         (or (> (bldg-count-equivalent total-bldg-counts 'starport) 0)
+         (tb? 'factory)
+         (or (tb? 'starport)
              (>= gas 200))
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks-techlab) 0)
-         (or (not (hash? open-facility-slots))
-             (> (hash-ref open-facility-slots 'barracks-techlab 0) 0))
+         (rb? 'barracks-techlab)
+         (slot-open? 'barracks-techlab)
          (>= workers 24)
          (not (step-already-satisfied? 'stimpack))
          (not supply-preempt-now?)
@@ -12141,25 +10674,18 @@
          (not terran-confirmed-cloak-turret-lock?)
          (not terran-tvt-tank4-gas-lock?)
          (>= gas 50)))
-  ;; W8-P0-3-belief + W12-P0-4-belief (#23): Force Terran Barracks #2/#3 by 4:00/5:15 & 3rd CC by <=5:45!
-  (define terran-midgame-rax-open-slots
-    (if (hash? open-facility-slots)
-        (hash-ref open-facility-slots 'barracks 0)
-        0))
+  (define terran-midgame-rax-open-slots (slot# 'barracks))
   (define terran-midgame-rax-scale-due?
     (and (eq? race 'Terran)
          (not terran-rax-hard-cap-reached?)
          (>= total-townhalls-incl-pending 2)
          (>= terran-total-depots 2)
-         (> (bldg-count-equivalent total-bldg-counts 'factory) 0)
+         (tb? 'factory)
          (not under-early-rush-crisis?)
          (not early-rush-override-active?)
          (not terran-early-rush-hold?)
          (>= workers 20)
-         (let* ([cur-rax (bldg-count-equivalent total-bldg-counts 'barracks)]
-                ;; L19/L30/L31/L46 + L65 (`#1831`/`#1833` Terran 3rd/4th CC unlock): Cap Rax `<= 5`
-                ;; before 3rd CC and `<= 6` before 4th CC (unlocking `8` Rax once 4th CC is started
-                ;; or >= 500M floating!) so 8-9 Rax never burn minerals to 15-75M ahead of CC #3/#4!
+         (let* ([cur-rax (tb# 'barracks)]
                 [raw-tgt-rax (cond
                                [(and (or (>= total-townhalls-incl-pending 4)
                                          (and (>= active-bases 3) (>= minerals 500)))
@@ -12176,7 +10702,6 @@
                 (not (and (< total-townhalls-incl-pending 3) (>= cur-rax 4) (>= workers 42) (< minerals 500)))
                 (not (and (< total-townhalls-incl-pending 4) (>= cur-rax 6) (>= workers 48) (< minerals 500)))
                 (or (<= terran-midgame-rax-open-slots 0)
-                    ;; W16-P0-2 (`#11`): Match L7843/L8773 `>= 100M` escrow window for Rax #2/#3 so Rax #3 saves instead of stalling on 2 Rax!
                     (and (< cur-rax 3) (>= minerals 100))
                     (and (<= terran-midgame-rax-open-slots 1) (< cur-rax 5) (>= minerals 175))
                     (and (<= terran-midgame-rax-open-slots 1) (>= total-townhalls-incl-pending 3) (< cur-rax 6) (>= minerals 200))
@@ -12186,7 +10711,6 @@
     (and (eq? race 'Terran)
          (< total-townhalls-incl-pending 3)
          (>= active-bases 2)
-         ;; W16-P0-2 (`#11`): Do not permanently stall 3rd CC past 5:30 under mild front poke when our standing army dominates!
          (or (not under-attack?)
              (and (>= frame 7392)
                   (>= army-supply 18)
@@ -12200,12 +10724,12 @@
              (and (>= frame 6720)
                   (>= workers 32)
                   (>= army-supply 10)
-                  (>= (bldg-count-equivalent total-bldg-counts 'barracks) 2)
+                  (>= (tb# 'barracks) 2)
                   (<= enemy-threat-supply (* 0.75 (max 10 army-supply)))
                   (or (>= minerals 150) (>= frame 7056)))
              (and (>= workers 32)
                   (>= army-supply 8)
-                  (or (>= (bldg-count-equivalent total-bldg-counts 'barracks) 2)
+                  (or (>= (tb# 'barracks) 2)
                       (>= frame 7392)
                       (>= workers 38)
                       (>= minerals 400)))
@@ -12216,9 +10740,6 @@
                   (or (> ws-depleting-bases 0) (>= gas 400) (>= minerals 350)))
              (and (>= frame 9408) (>= workers 18)))
          (<= enemy-threat-supply (* 1.35 (max 10 army-supply)))))
-  ;; Loop 67 Phase D (`#2020`): In peaceful TvP (>= 5:15 / 7056f, >= 34w, >= 10 army, >= 2 Rax,
-  ;; not under-attack?, threat <= 0.75 * army), promote 3rd CC (`u = 615.0`, `blk = #t` at >= 225M)
-  ;; ahead of redundant barracks/engineering-bay/stimpack without touching TvT Tank4 locks!
   (define terran-tvp-3rd-cc-priority-now?
     (and terran-3rd-cc-due?
          (eq? enemy-race 'Protoss)
@@ -12226,37 +10747,22 @@
          (>= frame 7056)
          (>= workers 34)
          (>= army-supply 10)
-         (>= (bldg-count-equivalent total-bldg-counts 'barracks) 2)
+         (>= (tb# 'barracks) 2)
          (<= enemy-threat-supply (* 0.75 army-supply))))
-  ;; L30-P0-2 (`#38 TvT SP` 30m mineral depletion): Guarantee Terran 4th (and late 5th) CC
-  ;; expansion past 7:00 on depleting bases or past 8:30 so Terran never mines out on 3 bases!
-  ;; L48-W2 (`H2H #02 TvT`): Defer TvT GhostAcademy/Ghost when under-attack, SiegeTank < 2, or
-  ;; without real enemy Ghost/BC threat; also defer TvT 4th CC when under-attack or SiegeTank < 2!
   (define terran-tvt-defer-ghost?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Terran)
          (not enemy-heavy-cap-air?)
-         (or under-attack?
-             (< (unit-count-equivalent unit-counts 'siege-tank) 2)
-             (not terran-need-ghost?))))
-  ;; L59C (`#1566` Fix #3): Never build GhostAcademy in TvZ (`#006 @6:33`) unless late-game Zerg T3
-  ;; spellcasters/Ultralisks (`>= 8:30`, `army >= 40`) are actually scouted, nor on `< 3` bases
-  ;; before `7:00` (`9408f`) unless enemy `high-templar`/`archon`/`templar-archive` is actually scouted!
+         (or under-attack? (< (u# 'siege-tank) 2) (not terran-need-ghost?))))
   (define terran-scouted-ht-archon-or-ta?
-    (and (eq? race 'Terran)
-         (or (> (unit-count-equivalent enemy-u-counts 'high-templar) 0)
-             (> (unit-count-equivalent enemy-u-counts 'archon) 0)
-             (> (bldg-count-equivalent enemy-b-counts 'templar-archive) 0))))
+    (and (eq? race 'Terran) (or (eu? 'high-templar) (eu? 'archon) (eb? 'templar-archive))))
   (define terran-block-premature-ghost-academy?
     (and (eq? race 'Terran)
          (cond
            [(eq? enemy-race 'Zerg)
             (not (and (>= frame 11424)
                       (>= army-supply 40)
-                      (or (> (unit-count-equivalent enemy-u-counts 'infestor) 0)
-                          (> (unit-count-equivalent enemy-u-counts 'viper) 0)
-                          (> (unit-count-equivalent enemy-u-counts 'ultralisk) 0)
-                          (> (unit-count-equivalent enemy-u-counts 'brood-lord) 0))))]
+                      (or (eu? 'infestor) (eu? 'viper) (eu? 'ultralisk) (eu? 'brood-lord))))]
            [else
             (and (< active-bases 3)
                  (< frame 9408)
@@ -12264,8 +10770,6 @@
   (define terran-defer-ghost-acad-any?
     (or terran-tvt-defer-ghost?
         terran-block-premature-ghost-academy?))
-  ;; Loop 65B (`#1861`/`#1864` `#8 TvT`): Allow 4th CC during mild `under-attack?` when standing army
-  ;; clearly dominates (`>= 20` & `>= 1.35x` threat) OR bases are depleting, while keeping `< 2` Tank defer!
   (define terran-tvt-defer-4th-cc?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Terran)
@@ -12274,7 +10778,7 @@
                   (not (and (>= army-supply 20)
                             (>= army-supply (* 1.35 (max 1 enemy-threat-supply)))))
                   (= ws-depleting-bases 0))
-             (< (unit-count-equivalent unit-counts 'siege-tank) 2))))
+             (< (u# 'siege-tank) 2))))
   (define terran-4th-cc-target-cap
     (cond
       [(or (>= frame 16800)
@@ -12360,7 +10864,7 @@
        125]
       [(and (eq? enemy-race 'Terran)
             (>= frame 7392)
-            (>= (unit-count-equivalent unit-counts 'siege-tank) 2)
+            (>= (u# 'siege-tank) 2)
             (>= workers 40))
        200]
       [terran-tvp-3rd-cc-priority-now? 225]
@@ -12371,10 +10875,6 @@
       [(or (>= workers 58) (> ws-depleting-bases 0) (>= frame 12096)) 75]
       [(>= workers 48) 125]
       [else 175]))
-  ;; L32-P0-2 Pillar 1 (`#20` 168 Banshees 2.30x L, `#22` 30 Phoenixes, `#40/#42` Tempests):
-  ;; Air-dominated enemy priority inversion — demote ground-only `siege-tank`/`roach`/`immortal`/`baneling`
-  ;; (`u <= 420, blk = #f`) strictly below AA (`viking-fighter@680+`, `starport #2+@665+`, `marine@560+`,
-  ;; `hydralisk@690+`, `corruptor@680+`, `stalker@680+`, `phoenix@690+`)!
   (define (air-dom-demoted-ground-only? nsym)
     (and enemy-air-dominated-now?
          (case nsym
@@ -12399,44 +10899,37 @@
          enemy-air-dominated-now?
          (not terran-maxed-suppress-extra-prod?)
          (not terran-cloak-pre-turret1-defer-starport-tank?)
-         (> (bldg-count-equivalent ready-bldg-counts 'factory) 0)
+         (rb? 'factory)
          (>= workers 20)
-         (< (bldg-count-equivalent total-bldg-counts 'starport)
-            terran-air-dom-starport-target)
-         (or (= (bldg-count-equivalent total-bldg-counts 'starport) 0)
-             (>= gas 75))))
+         (< (tb# 'starport) terran-air-dom-starport-target)
+         (or (= (tb# 'starport) 0) (>= gas 75))))
   (define terran-air-dom-viking-due?
     (and (eq? race 'Terran)
          enemy-air-dominated-now?
-         (> (bldg-count-equivalent ready-bldg-counts 'starport) 0)
+         (rb? 'starport)
          (or (not (hash? open-facility-slots)) (> open-starport-slots 0))
-         (< (unit-count-equivalent unit-counts 'viking-fighter)
+         (< (u# 'viking-fighter)
             (min terran-viking-hard-cap
                  (max 8 (min 24 (inexact->exact (ceiling (* 1.5 enemy-air-combat-cnt)))))))))
   (define terran-air-dom-marine-due?
-    (and (eq? race 'Terran)
-         enemy-air-dominated-now?
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-         (or (not (hash? open-facility-slots))
-             (> (hash-ref open-facility-slots 'barracks 0) 0))))
+    (and (eq? race 'Terran) enemy-air-dominated-now? (rb? 'barracks) (slot-open? 'barracks)))
   (define zerg-air-dom-corruptor-due?
     (and (eq? race 'Zerg)
          enemy-air-dominated-now?
          (not zerg-corruptor-capped?)
-         (or (> (bldg-count-equivalent ready-bldg-counts 'spire) 0)
-             (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0))
+         (spire-ready?)
          (or (not (hash? open-facility-slots)) (> open-larva-cnt 0))))
   (define zerg-air-dom-hydra-due?
     (and (eq? race 'Zerg)
          enemy-air-dominated-now?
          (not zerg-cap-air-corruptor-priority-due?)
          (not zerg-cap-air-spire-due?)
-         (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0)
+         (rb? 'hydralisk-den)
          (or (not (hash? open-facility-slots)) (> open-larva-cnt 0))))
   (define protoss-air-dom-stalker-due?
     (and (eq? race 'Protoss)
          enemy-air-dominated-now?
-         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
+         (rb? 'cybernetics-core)
          (or (not (hash? open-facility-slots)) (> open-gw-slots-live 0))))
   (define protoss-air-dom-phoenix-due?
     (and (eq? race 'Protoss)
@@ -12444,11 +10937,8 @@
          (not enemy-heavy-cap-air?)
          (not protoss-phoenix-capped?)
          (not protoss-phoenix-closure-needed?)
-         (> (bldg-count-equivalent ready-bldg-counts 'stargate) 0)
+         (rb? 'stargate)
          (or (not (hash? open-facility-slots)) (> open-stargate-slots 0))))
-  ;; L32-P0-2 Pillar 2 (`#41 Tvwho` DT `CloakLoss -> 0`):
-  ;; Schedule 1 proactive `engineering-bay` by 3:45 (`frame >= 5040`, `>= 2` bases) in TvP/TvT
-  ;; so Missile Turrets unlock immediately if DT/Banshee hits!
   (define terran-proactive-ebay-due?
     (and (eq? race 'Terran)
          (memq enemy-race '(Protoss Terran))
@@ -12456,8 +10946,8 @@
          (not terran-early-ground-rush-survival-due?)
          (>= total-townhalls-incl-pending 2)
          (>= workers 20)
-         (= (bldg-count-equivalent total-bldg-counts 'engineering-bay) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
+         (= (tb# 'engineering-bay) 0)
+         (rb? 'barracks)
          (not under-early-rush-crisis?)
          (not early-rush-override-active?)
          (not early-ling-rush-defense-active?)
@@ -12466,19 +10956,17 @@
          (not (and under-attack? (< army-supply 12)))
          (not terran-tvt-factl-priority-due?)
          (not terran-first-factory-gas-ready?)
-         (not (and terran-first-factory-due?
-                   (= (bldg-count-equivalent total-bldg-counts 'factory) 0)))
+         (not (and terran-first-factory-due? (= (tb# 'factory) 0)))
          (not (and (or (and terran-3rd-cc-due? (>= frame 8064))
                        terran-4th-cc-due?)
                    (< minerals 400)))))
-  ;; W4-P0-3b: Zerg vs Capital Air gas scaling (<200G & <4 Extractors)
   (define zerg-cap-air-extractor-boost?
     (and (eq? race 'Zerg)
          (not zerg-tight-supply-block-preempt?)
          (or enemy-cap-air? opp-cap-air-override?)
          (< gas 200)
-         (< (bldg-count-equivalent total-bldg-counts 'extractor) 4)
-         (gas-building-cap-ok? (bldg-count-equivalent total-bldg-counts 'extractor) active-bases)))
+         (< (tb# 'extractor) 4)
+         (gas-building-cap-ok? (tb# 'extractor) active-bases)))
   (define overdue-1base-expand?
     (or natural-exp-window?
         (and (>= minerals 400)
@@ -12499,28 +10987,28 @@
         (append
          (if (not root-combat-facility-ready?)
              (case race
-               [(Zerg) (if (= (bldg-count-equivalent total-bldg-counts 'spawning-pool) 0)
+               [(Zerg) (if (= (tb# 'spawning-pool) 0)
                            '(spawning-pool)
                            '())]
-               [(Terran) (if (> (bldg-count-equivalent total-bldg-counts 'supply-depot) 0)
+               [(Terran) (if (tb? 'supply-depot)
                              '(barracks)
                              '(supply-depot barracks))]
-               [else (if (> (bldg-count-equivalent total-bldg-counts 'pylon) 0)
+               [else (if (tb? 'pylon)
                          '(gateway)
                          '(pylon gateway))])
              '())
          (if (and root-combat-facility-ready?
                   (< army-supply (max 8 (+ enemy-threat-supply 4))))
              (case race
-               [(Zerg) (if (< (bldg-count-equivalent total-bldg-counts 'spine-crawler) 1)
+               [(Zerg) (if (< (tb# 'spine-crawler) 1)
                            '(zergling spine-crawler)
                            '(zergling))]
-               [(Terran) (if (< (bldg-count-equivalent total-bldg-counts 'bunker) 1)
+               [(Terran) (if (< (tb# 'bunker) 1)
                              '(marine bunker)
                              '(marine))]
                [else
-                (let ([need-sb? (< (bldg-count-equivalent total-bldg-counts 'shield-battery) 1)])
-                  (if (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
+                (let ([need-sb? (< (tb# 'shield-battery) 1)])
+                  (if (rb? 'cybernetics-core)
                       (if pvt-fast-kiter-threat?
                           (if need-sb?
                               '(stalker adept shield-battery)
@@ -12529,10 +11017,10 @@
                               '(stalker adept shield-battery zealot)
                               '(stalker adept zealot)))
                       (if need-sb?
-                          (if (= (bldg-count-equivalent total-bldg-counts 'cybernetics-core) 0)
+                          (if (= (tb# 'cybernetics-core) 0)
                               '(cybernetics-core zealot shield-battery)
                               '(zealot shield-battery))
-                          (if (= (bldg-count-equivalent total-bldg-counts 'cybernetics-core) 0)
+                          (if (= (tb# 'cybernetics-core) 0)
                               '(cybernetics-core zealot)
                               '(zealot)))))])
              '()))
@@ -12542,20 +11030,14 @@
     (and (eq? race 'Zerg)
          (or eff-req-aa? eff-req-det? (>= enemy-banshee-cnt 1) keep-spire-aa? enemy-cap-air?
              zerg-air-lair-remorph-due?)
-         (= (bldg-count-equivalent total-bldg-counts 'lair) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'hive) 0)))
+         (= (tb# 'lair) 0)
+         (= (tb# 'hive) 0)))
   (define existing-id-norms-ht
     (for/fold ([ht (hasheq)]) ([eid (in-list (map priority-candidate-id raw-cands))])
       (if (symbol? eid) (hash-set ht (normalize-brain-sym eid) #t) ht)))
   (define plan-translated-syms (map plan-goal-node-next-action-sym plan-actionable-nodes))
   ;; (`extra-syms` / `extra-cands` are built below by the Unified 5-Regime Crisis Rule Engine
   ;; once all step-level macro/regime predicates are bound.)
-  (define open-combat-fac-slots-cnt
-    (if (hash? open-facility-slots)
-        (for/sum ([k (in-list '(barracks factory starport gateway warp-gate robotics-facility stargate larva))])
-          (hash-ref open-facility-slots k 0))
-        99))
-
   ;; Declarative 4-State Macro Regime:
   ;;   1. 'survival-defense : genuine existential/in-base crisis (`emergency-army-before-workers?`,
   ;;                          `under-early-rush-crisis?`, or `under-attack?` while outnumbered)
@@ -12564,8 +11046,6 @@
   ;;   4. 'happy-path-macro : DEFAULT — never cut workers for distant map-wide poke or optional scaling buildings!
   (define pending-townhalls-cnt
     (max 0 (- (max eff-th-total-cnt total-townhalls-incl-pending) active-bases)))
-  ;; L25-P0-2 (`#19/#25/#31`): On <= 2 active Hatcheries with no 3rd Hatchery morphing, cap Zerg Drones
-  ;; at <= 40 (20/base) so surplus Larva + minerals build 3rd Hatchery and army instead of 56 Drones on 2 bases!
   (define zerg-2base-hard-drone-cap
     (cond
       [(not (eq? race 'Zerg)) 80]
@@ -12574,11 +11054,8 @@
       [(and (<= active-bases 2) (> pending-townhalls-cnt 0))
        (min 44 (+ (* 20 active-bases) (* 10 pending-townhalls-cnt)))]
       [else 80]))
-  ;; L51-1D (`#61 ZvT` 77 Drones / 23 army): In live games, never drone past 66 while army-supply < 40!
   (define zerg-live-low-army-drone-cap
     (if (and (eq? race 'Zerg) (hash? open-facility-slots) (< army-supply 40)) 66 80))
-  ;; Loop 64 A1: Fold `zerg-midgame-enemy-army-drone-brake?` directly into `worker-cap-now`
-  ;; so `macro-regime` flips to `'timing-cut` and Law 2 `wd-worker-plateau?` is suppressed!
   (define zerg-midgame-drone-brake-cap
     (if zerg-midgame-enemy-army-drone-brake? (min 55 workers) 80))
   (define worker-cap-now
@@ -12608,7 +11085,6 @@
          (eq? macro-regime 'happy-path-macro)
          (< workers worker-cap-now)))
 
-  ;; L49-W1 Law 2 (Worker Plateau Floor) & Law 3b (Idle-Bank Flush)
   (define wd-th-or-larva-avail?
     (if (hash? open-facility-slots)
         (if (eq? race 'Zerg)
@@ -12661,24 +11137,19 @@
     (wd-idle-bank-flush? wd-st minerals wd-supply-capped?
                          wd-idle-prod-or-larva? wd-early-rush? frame))
 
-  ;; L24-P0-2 (`#11/#26/#17/#41`): Priority Terran Orbital Command #1 (605.0, blk=#t) & #2 (580.0, blk=#t)
-  ;; plus missing Terran 1-1-1 core milestones so continuous SCV@575 never starves Orbital/Factory/Starport/Rax2/Tanks!
   (define terran-ready-unmorphed-ccs
     (if (eq? race 'Terran)
         (+ (hash-ref ready-bldg-counts 'command-center 0)
            (hash-ref ready-bldg-counts 'command-center-flying 0))
         0))
-  (define terran-total-orbitals
-    (if (eq? race 'Terran)
-        (bldg-count-equivalent total-bldg-counts 'orbital-command)
-        0))
+  (define terran-total-orbitals (if (eq? race 'Terran) (tb# 'orbital-command) 0))
   (define terran-orbital-1-urgent?
     (and (eq? race 'Terran)
          (not terran-early-ground-rush-survival-due?)
          (not terran-early-reaper2-defer-oc-cc?)
          (= terran-total-orbitals 0)
          (> terran-ready-unmorphed-ccs 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
+         (rb? 'barracks)
          (>= workers 16)
          (not under-early-rush-crisis?)
          (not terran-early-rush-hold?)
@@ -12696,59 +11167,46 @@
          (not terran-early-reaper2-defer-oc-cc?)
          (= terran-total-orbitals 1)
          (> terran-ready-unmorphed-ccs 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
+         (rb? 'barracks)
          (>= active-bases 2)
          (>= workers 18)
          (>= minerals 100)
-         (or (> (bldg-count-equivalent total-bldg-counts 'factory) 0)
-             (< gas 75))
+         (or (tb? 'factory) (< gas 75))
          (not under-early-rush-crisis?)
          (not terran-early-rush-hold?)
          (not early-ling-rush-defense-active?)
          (not under-attack?)
          (<= enemy-threat-supply army-supply)
-         (or (>= (bldg-count-equivalent total-bldg-counts 'barracks) 2)
+         (or (>= (tb# 'barracks) 2)
              (>= minerals 300))))
   (define terran-111-factory-due?
-    (and (eq? race 'Terran)
-         (= (bldg-count-equivalent total-bldg-counts 'factory) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-         (>= gas 75)))
+    (and (eq? race 'Terran) (= (tb# 'factory) 0) (rb? 'barracks) (>= gas 75)))
   (define terran-111-starport-due?
     (and (eq? race 'Terran)
          (not (and terran-tvt-tank1-hard-lock? (< minerals 300)))
-         (= (bldg-count-equivalent total-bldg-counts 'starport) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'factory) 0)
+         (= (tb# 'starport) 0)
+         (rb? 'factory)
          (>= gas 75)))
   (define terran-111-rax2-due?
-    (and (eq? race 'Terran)
-         (<= (bldg-count-equivalent total-bldg-counts 'barracks) 1)
-         (>= active-bases 2)
-         (> (bldg-count-equivalent total-bldg-counts 'factory) 0)))
+    (and (eq? race 'Terran) (<= (tb# 'barracks) 1) (>= active-bases 2) (tb? 'factory)))
   (define terran-111-tvt-tank-due?
     (or terran-tvt-tank1-hard-lock?
         (and (eq? race 'Terran)
              (not terran-early-ground-rush-survival-due?)
              (eq? enemy-race 'Terran)
              (not enemy-air-dominated-now?)
-             (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0)
-             (or (not (hash? open-facility-slots))
-                 (> (hash-ref open-facility-slots 'factory 0) 0))
-             (< (unit-count-equivalent unit-counts 'siege-tank)
-                (if (>= active-bases 2) 6 4))
-             (>= gas (if (< (unit-count-equivalent unit-counts 'siege-tank) 2) 75 100))
+             (rb? 'factory-techlab)
+             (slot-open? 'factory)
+             (< (u# 'siege-tank) (if (>= active-bases 2) 6 4))
+             (>= gas (if (< (u# 'siege-tank) 2) 75 100))
              (>= supply-left 3)
              (not supply-preempt-now?)
              (not terran-1base-nat-cc-lock?)
              (not midgame-1base-natural-due?)
-             ;; Preserve L22-P0-2a(5): once >= 1 Tank exists and a 2nd bare Factory needs its TechLab (< 150M),
-             ;; let factory-techlab (50M/25G) attach first so both Factories pump Tanks together!
              (not (and terran-factory-techlab-due?
-                       (>= (unit-count-equivalent unit-counts 'siege-tank) 1)
+                       (>= (u# 'siege-tank) 1)
                        (< minerals 150)))
              (or early-proxy-marauder-rush-active? (not terran-early-rush-hold?)))))
-  ;; L27-P0-2 + L29-P0-2 + L65F (`#17/#32/#47/#56/#77 TvT0Tank`): Never let Starport/Barracks addons
-  ;; (or Starport when Tank #1 hard-lock is active & < 300M) drain minerals/gas below Siege Tank!
   (define (terran-tvt-tank-defer-addon? nsym)
     (or (and terran-tvt-tank1-hard-lock?
              (eq? nsym 'starport)
@@ -12758,10 +11216,6 @@
         (and (or terran-111-tvt-tank-due? terran-tvt-factl-priority-due?)
              (memq nsym '(starport-techlab starport-reactor barracks-techlab barracks-reactor))
              (or (< minerals 200) (< gas 150)))))
-  ;; L39-P0-2b + Loop 65B (`#1861`/`#1864` `#8 TvT` 9:14 3rd CC):
-  ;; Keep TvT Siege Tank cadence (< 6 Tanks on >=2b with idle FactoryTechLab) ahead of 3rd CC
-  ;; (unless bases depleting or >= 400M), releasing past 6:00 (`8064f`) once `>= 4` Tanks & `>= 44`
-  ;; workers (unless actively behind enemy Tanks at low `< 250M` bank, preserving `L39-P0-2b`!).
   (define terran-tvt-tank-before-3rd-cc?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Terran)
@@ -12769,28 +11223,19 @@
          (= ws-depleting-bases 0)
          (< minerals 400)
          (not (and (>= frame 8064)
-                   (>= (unit-count-equivalent unit-counts 'siege-tank) 4)
+                   (>= (u# 'siege-tank) 4)
                    (>= workers 44)
                    (or (>= minerals 250)
-                       (>= (unit-count-equivalent unit-counts 'siege-tank)
-                           enemy-siege-tank-cnt))))))
-  ;; Loop 65B (`#1861`/`#1864` `#8 TvT`): Past 5:30 (`7392f`) with >= 2 Tanks in TvT and
-  ;; workers >= 40 (or minerals >= 250), raise 3rd CC utility `560.0 -> 675.0` (above
-  ;; `siege-tank@660` & `scv@575`), while preserving `L39-P0-2b` when actively behind enemy Tanks
-  ;; at low `< 250M` bank!
+                       (>= (u# 'siege-tank) enemy-siege-tank-cnt))))))
   (define terran-tvt-3rd-cc-priority-now?
     (and terran-3rd-cc-due?
          (eq? enemy-race 'Terran)
          (>= frame 7392)
-         (>= (unit-count-equivalent unit-counts 'siege-tank) 2)
+         (>= (u# 'siege-tank) 2)
          (or (>= workers 40) (>= minerals 250))
          (not (and terran-tvt-tank-before-3rd-cc?
                    (< minerals 250)
-                   (< (unit-count-equivalent unit-counts 'siege-tank)
-                      enemy-siege-tank-cnt)))))
-  ;; Loop 65F (`#1920`/`#1923` mined-out 2-base air defense): Hoist urgent 3rd CC rescue & mined-out
-  ;; air rescue so 2-base Terran (>= 6 Vikings, depleting or >= 7:30) boosts `command-center` `920 -> 960`
-  ;; (above `viking-fighter@940`) and caps `thor` <= 700 (`blk=#f`) while urgent 3rd CC rescue is active!
+                   (< (u# 'siege-tank) enemy-siege-tank-cnt)))))
   (define terran-3rd-cc-urgent-rescue-now?
     (and terran-3rd-cc-due?
          (not terran-tvt-tank-before-3rd-cc?)
@@ -12802,7 +11247,7 @@
     (and terran-3rd-cc-urgent-rescue-now?
          (<= active-bases 2)
          (or (> ws-depleting-bases 0) (>= frame 10080))
-         (>= (unit-count-equivalent unit-counts 'viking-fighter) 6)))
+         (>= (u# 'viking-fighter) 6)))
   (define (terran-tvt-tank-defer-marauder? nsym)
     (and (eq? race 'Terran)
          (eq? enemy-race 'Terran)
@@ -12816,9 +11261,6 @@
         terran-111-starport-due?
         terran-111-rax2-due?
         terran-111-tvt-tank-due?))
-  ;; L26-P0-2 (`#08/#11/#26`, `T111Stall 7 -> <=1`): Once CC #2 is started/pending, rank Factory #1
-  ;; at `585.0, blk=#t` (at >= 75G) and defer Refinery #2 / BarracksTechLab / non-crisis Bunker
-  ;; below OC #1 (605) & Factory #1 (585) (and defer Factory/Rax2 below 1-base Natural CC@625)!
   (define terran-111-factory-priority-due?
     (or terran-overdue-first-factory-unlock?
         (and terran-111-factory-due?
@@ -12843,22 +11285,12 @@
                   (or (and (eq? nsym 'factory)
                            (not terran-overdue-first-factory-unlock?))
                       (memq nsym '(barracks-techlab barracks-reactor bunker))
-                      (and (eq? nsym 'barracks)
-                           (>= (bldg-count-equivalent total-bldg-counts 'barracks) 1))
-                      (and (eq? nsym 'refinery)
-                           (>= (bldg-count-equivalent total-bldg-counts 'refinery) 1))))
+                      (and (eq? nsym 'barracks) (>= (tb# 'barracks) 1))
+                      (and (eq? nsym 'refinery) (>= (tb# 'refinery) 1))))
              (and (or terran-orbital-1-urgent? terran-111-factory-priority-due?)
                   (or (memq nsym '(barracks-techlab barracks-reactor bunker))
-                      (and (eq? nsym 'refinery)
-                           (>= (bldg-count-equivalent total-bldg-counts 'refinery) 1)))))))
+                      (and (eq? nsym 'refinery) (>= (tb# 'refinery) 1)))))))
 
-  ;; L23-P0-2 (THE BIG UNLOCK — Continuous 2:00-4:00+ Terran/Protoss Worker Production):
-  ;; Terran SCVs and Protoss Probes train from dedicated TownHall slots (never competing with Larva!).
-  ;; During happy-path-macro below undersaturation, rank SCV/Probe at `u = 575.0` (`blk = #f`) and
-  ;; exempt them from non-supply, non-natural-expand escrow floors so buildings never freeze TownHalls!
-  ;; L28-P0-2 (`#33/#15/#18` PvT W@4m +3w -> 6/9 Gates!): Allow `probe@575` to interleave
-  ;; cleanly whenever `minerals < 260` while saving for Natural Nexus #2 (up to 24 Probes on
-  ;; 1 base), so Nexus #2 only hard-escrows `260M -> 400M` instead of freezing Nexus #1 idle!
   (define protoss-nat-probe-interleave?
     (and (eq? race 'Protoss)
          (eq? macro-regime 'happy-path-macro)
@@ -12917,13 +11349,6 @@
          (eq? macro-regime 'happy-path-macro)
          (>= active-bases 3)
          (< workers race-max-workers)))
-
-  (define passive-sat-ok?
-    (or tvp-worker-recovery?
-        (and (eq? macro-regime 'happy-path-macro)
-             (or (<= enemy-threat-supply 0)
-                 zerg-passive-sat-ok?
-                 (<= enemy-threat-supply (* 1.50 (max 6 army-supply)))))))
 
   (define worker-army-curve-ok?
     (or (not (hash? open-facility-slots))
@@ -13101,24 +11526,24 @@
   ;; Populates O(1) per-step tables for `extra-syms`, `cand-wanted-now?`,
   ;; `can-esc?`, and ordered utility bands in `boosted-u`.
   ;; ===========================================================================
-  (define step-cur-queens (unit-count-equivalent unit-counts 'queen))
+  (define step-cur-queens (u# 'queen))
   (define step-queen-defer-for-first-lings?
     (or (and (or under-attack? (> enemy-threat-supply 2)) (< army-supply 4))
-        (and under-early-rush-crisis? (< (unit-count-equivalent unit-counts 'zergling) 8))
+        (and under-early-rush-crisis? (< (u# 'zergling) 8))
         (and early-cheese-flood-active?
              (>= step-cur-queens 1)
              (not (or eff-req-aa? keep-spire-aa? enemy-cap-air? zvp-stargate-threat?)))
         (and (not (or eff-req-aa? keep-spire-aa? enemy-cap-air? zvp-stargate-threat?))
-             (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
+             (rb? 'spawning-pool)
              (or under-attack? (> enemy-threat-supply army-supply)))))
   (define (static-det-repeat-nonblk? s)
     (and (memq s '(spore-crawler photon-cannon missile-turret))
          (not (emergency-cloak-det-boost-info s))
          (not (and (eq? s 'spore-crawler) zerg-banshee-spore-floor-needed?))
-         (>= (bldg-count-equivalent total-bldg-counts s) 1)))
+         (>= (tb# s) 1)))
   (define (protoss-stargate-nonblk? s)
     (and (eq? race 'Protoss) (eq? s 'stargate)
-         (or (and (>= (bldg-count-equivalent total-bldg-counts 'stargate) 1)
+         (or (and (>= (tb# 'stargate) 1)
                   (or (< minerals 250) (< gas 125))) ; physics: Stargate(150M/150G) + unit buffer
              (and (>= ready-protoss-gateways 3) (>= gas 100) (or (< gas 150) (< minerals 150))) ; physics: Stargate 150M/150G cost
              (and (>= minerals 250) (< gas 75))))) ; physics: Stargate 150G gas floor
@@ -13137,17 +11562,13 @@
                   (>= (plan-goal-node-priority-weight pnode) 440.0)))
          #t))
   (define step-terran-proactive-ebay-u
-    (if (and (eq? enemy-race 'Terran) terran-midgame-rax-scale-due?
-             (< (bldg-count-equivalent total-bldg-counts 'barracks) 3))
+    (if (and (eq? enemy-race 'Terran) terran-midgame-rax-scale-due? (< (tb# 'barracks) 3))
         539.0 574.0))
-  (define step-zerg-aa-lair-survival?
-    (and keep-lair-aa?
-         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-         (> (bldg-count-equivalent ready-bldg-counts 'hatchery) 0)))
+  (define step-zerg-aa-lair-survival? (and keep-lair-aa? (rb? 'spawning-pool) (rb? 'hatchery)))
   (define zerg-any-lair-due?
     (and (eq? race 'Zerg)
-         (= (bldg-count-equivalent total-bldg-counts 'lair) 0)
-         (= (bldg-count-equivalent total-bldg-counts 'hive) 0)
+         (= (tb# 'lair) 0)
+         (= (tb# 'hive) 0)
          (or step-zerg-aa-lair-survival? zerg-banshee-lair-rush-due? zerg-anti-muta-lair-due?
              zerg-zvp-dt-lair-due? zerg-emergency-cloak-lair-due? zerg-lifted-lair-due?
              zerg-macro-lair-due? zerg-zvt-early-lair-due?)))
@@ -13161,10 +11582,15 @@
          (not zerg-heavy-air-queen-due?)
          (not early-worker-rush-active?)
          (not early-ling-rush-defense-active?)))
+  (define (singleton-tech-exists? s)
+    (or (> (max (tb# s) (rb# s)) 0)
+        (and (hash? ws-in-progress-tech-etas)
+             (let ([eta (hash-ref ws-in-progress-tech-etas s #f)])
+               (and (real? eta) (> eta 0.0))))))
   (define zerg-cap-air-6corruptor-tech-due?
     (and (eq? race 'Zerg)
-         (or enemy-cap-air? opp-cap-air-override? zerg-skytoss-cap-confirmed? enemy-bc-present?)
-         (>= (unit-count-equivalent unit-counts 'corruptor) 6)
+         (or enemy-cap-air? zerg-skytoss-cap-confirmed? enemy-bc-present?)
+         (>= (u# 'corruptor) 6)
          (not supply-preempt-now?)))
   (define zerg-cap-air-open-spire-slot?
     (or (not (hash? open-facility-slots))
@@ -13201,10 +11627,40 @@
         (unless (hash-has-key? ht sym)
           (hash-set! ht sym u-floor)))))
 
+  (define zvz-rush-spine-due?
+    (and zvz-early-ling-defense-due? (rb? 'spawning-pool) (< (tb# 'spine-crawler) 1)
+         (or (>= (u# 'zergling) 4) (>= minerals 100)))) ; physics: Spine Crawler 100M
+
+  (define (early-worker-rush-core-sym? s #:strict-spine? [strict-spine? #t])
+    (and early-worker-rush-active?
+         (case race
+           [(Zerg) (or (and (= (tb# 'spawning-pool) 0) (eq? s 'spawning-pool))
+                       (and (rb? 'spawning-pool)
+                            (or (eq? s 'zergling)
+                                (and (eq? s 'spine-crawler) (< (tb# 'spine-crawler) 1)
+                                     (or (not strict-spine?) (>= (u# 'zergling) 6))))))]
+           [(Terran) (or (and (= (tb# 'supply-depot) 0) (eq? s 'supply-depot))
+                         (and (= (tb# 'barracks) 0) (> (+ (rb# 'supply-depot) (rb# 'supply-depot-lowered)) 0) (eq? s 'barracks))
+                         (and (rb? 'barracks) (eq? s 'marine)))]
+           [(Protoss) (or (and (= (tb# 'pylon) 0) (eq? s 'pylon))
+                          (and (= (total-gw#) 0) (rb? 'pylon) (eq? s 'gateway))
+                          (and (> (ready-gw#) 0) (eq? s 'zealot)))]
+           [else #f])))
+
   ;; Regime 1: worker-rush & zero-townhall rebuild
   (define (register-worker-rush-regime!)
     (reg! race-expand-sym zero-townhall-rebuild-due? #:wanted? #f)
-    (reg! race-supply-sym (or supply-crisis? emergency-supply-deficit-active?) #:wanted? #f))
+    (reg! race-supply-sym (or supply-crisis? emergency-supply-deficit-active?) #:wanted? #f)
+    (when early-worker-rush-active?
+      (for ([s (in-list (case race [(Zerg) '(spawning-pool zergling spine-crawler)]
+                              [(Terran) '(supply-depot barracks marine)]
+                              [(Protoss) '(pylon gateway zealot)] [else '()]))])
+        (when (early-worker-rush-core-sym? s #:strict-spine? #f)
+          (reg! s #t #:wanted? #f
+                #:esc? (or (and (= (tb# early-rush-root-sym) 0) (eq? s early-rush-root-sym))
+                           (and root-combat-facility-ready?
+                                (or (eq? s early-rush-core-unit-sym)
+                                    (and (eq? race 'Zerg) (eq? s 'spine-crawler) (>= (u# 'zergling) 6) (< (tb# 'spine-crawler) 1))))))))))
 
   ;; Regime 2: cloak-air-crisis (cloak/det, banshee, DT, muta, tempest, cap-air, air-dom)
   (define (register-cloak-air-crisis-regime!)
@@ -13227,8 +11683,7 @@
     ;; Protoss Stargate#1@930 > Blink@920 > FleetBeacon@910 > Tempest/Carrier above Stalker@840.
     (reg! 'zerg-flyer-armor-1
           (and zerg-cap-air-6corruptor-tech-due?
-               (or (> (bldg-count-equivalent ready-bldg-counts 'spire) 0)
-                   (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0))
+               (spire-ready?)
                zerg-cap-air-open-spire-slot?
                (not (step-already-satisfied? 'zerg-flyer-armor-1))
                (>= gas 100)) ; physics: Flyer Carapace 1 costs 150G
@@ -13236,8 +11691,7 @@
     (reg! 'zerg-flyer-armor-2
           (and zerg-cap-air-6corruptor-tech-due?
                has-lair-or-hive-ready?
-               (or (> (bldg-count-equivalent ready-bldg-counts 'spire) 0)
-                   (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0))
+               (spire-ready?)
                zerg-cap-air-open-spire-slot?
                (memq 'zerg-flyer-armor-1 researched-upgrades)
                (not (step-already-satisfied? 'zerg-flyer-armor-2))
@@ -13246,28 +11700,28 @@
     (reg! 'infestation-pit
           (and zerg-cap-air-6corruptor-tech-due?
                has-lair-or-hive-ready?
-               (= (bldg-count-equivalent total-bldg-counts 'infestation-pit) 0)
-               (= (bldg-count-equivalent total-bldg-counts 'hive) 0)
+               (not (singleton-tech-exists? 'infestation-pit))
+               (= (tb# 'hive) 0)
                (or (not under-attack?) (>= gas 200)) ; physics: Pit(100G) + Corruptor(100G) under attack
                (>= gas 75))
           #:band 'b2a #:u 1660.0 #:esc? #t)
     (reg! 'hive
           (and zerg-cap-air-6corruptor-tech-due?
-               (> (bldg-count-equivalent ready-bldg-counts 'infestation-pit) 0)
-               (= (bldg-count-equivalent total-bldg-counts 'hive) 0)
+               (rb? 'infestation-pit)
+               (= (tb# 'hive) 0)
                zerg-townhall-morph-slot-open?
                (or (not under-attack?) (>= gas 200)) ; physics: Hive(150G) + Corruptor gas buffer under attack
                (>= gas 100)) ; physics: Hive costs 150G
           #:band 'b2a #:u 1660.0 #:esc? zerg-townhall-morph-slot-open?)
     (reg! 'viper
           (and zerg-cap-air-6corruptor-tech-due?
-               (> (bldg-count-equivalent ready-bldg-counts 'hive) 0)
-               (< (unit-count-equivalent unit-counts 'viper) 3)
+               (rb? 'hive)
+               (< (u# 'viper) 3)
                (or (not (hash? open-facility-slots)) (> open-larva-cnt 0))
                (>= gas 100)) ; physics: Viper costs 200G
           #:band 'b2a #:u 1660.0 #:esc? #t)
     (reg! 'stargate protoss-anti-tempest-stargate-due? #:band 'b2a
-          #:u (if (= (bldg-count-equivalent total-bldg-counts 'stargate) 0) 985.0 885.0) #:esc? #t)
+          #:u (if (= (tb# 'stargate) 0) 985.0 885.0) #:esc? #t)
     (reg! 'blink protoss-anti-tempest-blink-due? #:band 'b2a #:u 920.0 #:esc? #t)
     (reg! 'fleet-beacon protoss-anti-tempest-fleet-beacon-due? #:band 'b2a #:u 910.0 #:esc? #t)
     (reg! 'gateway protoss-banshee-gate3-due? #:band 'b2a #:u 845.0 #:esc? #t)
@@ -13278,20 +11732,20 @@
           #:u (if (or (>= enemy-air-combat-cnt 1) protoss-anti-tempest-pvp-due? protoss-pvp-anti-phoenix-active? protoss-cloaked-air-crisis? protoss-enemy-starport-banshee-threat?)
                   840.0 (if (or early-rush-override-active? protoss-early-mass-reaper-3plus?) 735.0 665.0))
           #:esc? #t)
-    (reg! 'phoenix (and protoss-anti-muta-escalation? (> (bldg-count-equivalent ready-bldg-counts 'stargate) 0)
+    (reg! 'phoenix (and protoss-anti-muta-escalation? (rb? 'stargate)
                         (or (not (hash? open-facility-slots)) (> open-stargate-slots 0))
-                        (< (unit-count-equivalent unit-counts 'phoenix) (min 10 (max 5 enemy-muta-cnt-now))) (not supply-preempt-now?))
+                        (< (u# 'phoenix) (min 10 (max 5 enemy-muta-cnt-now))) (not supply-preempt-now?))
           #:band 'b2a #:u 850.0 #:esc? (>= gas 75))
-    (reg! 'archon (and protoss-anti-muta-escalation? (>= (unit-count-equivalent unit-counts 'high-templar) 2)
-                       (< (unit-count-equivalent unit-counts 'archon) 4) (not supply-preempt-now?))
+    (reg! 'archon (and protoss-anti-muta-escalation? (>= (u# 'high-templar) 2)
+                       (< (u# 'archon) 4) (not supply-preempt-now?))
           #:band 'b2a #:u 845.0 #:esc? #t)
     (reg! 'shield-battery protoss-anti-muta-battery-due? #:band 'b2a #:u 842.0 #:esc? (>= minerals 100)) ; physics: Shield Battery 100M
-    (reg! 'stalker (and protoss-anti-muta-escalation? (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
+    (reg! 'stalker (and protoss-anti-muta-escalation? (rb? 'cybernetics-core)
                         (or (not (hash? open-facility-slots)) (> open-gw-slots-live 0))
-                        (< (unit-count-equivalent unit-counts 'stalker) (min 16 (max 8 (* 2 (max 2 enemy-muta-cnt-now))))) (not supply-preempt-now?))
+                        (< (u# 'stalker) (min 16 (max 8 (* 2 (max 2 enemy-muta-cnt-now))))) (not supply-preempt-now?))
           #:band 'b2a #:u 840.0 #:esc? (>= gas 25))
-    (reg! 'photon-cannon (and protoss-anti-muta-escalation? (> (bldg-count-equivalent ready-bldg-counts 'forge) 0)
-                              (< (bldg-count-equivalent total-bldg-counts 'photon-cannon) (min 3 (max 1 active-bases))) (not supply-preempt-now?))
+    (reg! 'photon-cannon (and protoss-anti-muta-escalation? (rb? 'forge)
+                              (< (tb# 'photon-cannon) (min 3 (max 1 active-bases))) (not supply-preempt-now?))
           #:band 'b2a #:u 835.0 #:esc? (>= minerals 150)) ; physics: Photon Cannon 150M
     ;; Band b2b (cap-air, anti-muta Zerg, det, air-dom, banshee-raven, ZvP DT, lifted)
     (reg! 'spire zerg-cap-air-spire-due? #:band 'b2b #:u 1660.0 #:esc? #t)
@@ -13299,24 +11753,24 @@
     (reg! 'spore-crawler zerg-anti-muta-spore-due? #:band 'b2b
           #:u (if (or has-lair-or-hive-ready? (> (bldg-count-equivalent total-bldg-counts 'lair) 0) (< gas 100)) 1640.0 1190.0) #:esc? #t) ; physics: Lair 100G check
     (reg! 'hydralisk-den (or zerg-cloak-air-hydraden-due?
-                             (and zerg-anti-muta-escalation? has-lair-or-hive-ready? (= (bldg-count-equivalent total-bldg-counts 'hydralisk-den) 0)))
+                             (and zerg-anti-muta-escalation? has-lair-or-hive-ready? (= (tb# 'hydralisk-den) 0)))
           #:band 'b2b #:u 1020.0 #:esc? #t)
     (reg! 'spire (and has-lair-or-hive-ready?
-                      (= (bldg-count-equivalent total-bldg-counts 'spire) 0) (= (bldg-count-equivalent total-bldg-counts 'greater-spire) 0)
-                      (or (= (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0) (>= (unit-count-equivalent unit-counts 'hydralisk) 4))
-                      (or (and zerg-mass-banshee-escalation? (or (> (bldg-count-equivalent total-bldg-counts 'hydralisk-den) 0) (>= enemy-banshee-cnt 5)))
-                          (and zerg-anti-muta-escalation? (>= enemy-muta-cnt-now 3) (> (bldg-count-equivalent total-bldg-counts 'hydralisk-den) 0))))
+                      (= (tb# 'spire) 0) (= (tb# 'greater-spire) 0)
+                      (or (= (rb# 'hydralisk-den) 0) (>= (u# 'hydralisk) 4))
+                      (or (and zerg-mass-banshee-escalation? (or (tb? 'hydralisk-den) (>= enemy-banshee-cnt 5)))
+                          (and zerg-anti-muta-escalation? (>= enemy-muta-cnt-now 3) (tb? 'hydralisk-den))))
           #:band 'b2b #:u 1010.0 #:esc? (and (>= minerals 150) (>= gas 150))) ; physics: Spire 200M/200G near-ready
     (reg! 'corruptor (and (not zerg-corruptor-capped?) (not supply-preempt-now?)
-                          (or (> (bldg-count-equivalent ready-bldg-counts 'spire) 0) (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0))
-                          (or (and zerg-mass-banshee-escalation? (< (unit-count-equivalent unit-counts 'corruptor) (min 14 (max 6 enemy-banshee-cnt))))
-                              (and zerg-anti-muta-escalation? (< (unit-count-equivalent unit-counts 'corruptor) (min 12 (max 6 enemy-muta-cnt-now))))))
+                          (spire-ready?)
+                          (or (and zerg-mass-banshee-escalation? (< (u# 'corruptor) (min 14 (max 6 enemy-banshee-cnt))))
+                              (and zerg-anti-muta-escalation? (< (u# 'corruptor) (min 12 (max 6 enemy-muta-cnt-now))))))
           #:band 'b2b #:u 1005.0 #:esc? (>= gas 75))
     (reg! zerg-cloak-air-aa-unit-sym zerg-cloak-air-aa-unit-due? #:band 'b2b
           #:u (if (and (eq? zerg-cloak-air-aa-unit-sym 'corruptor) (or enemy-cap-air? opp-cap-air-override? enemy-bc-present?)) 1650.0 990.0)
           #:esc? (>= gas 25))
-    (reg! 'hydralisk (and zerg-anti-muta-escalation? (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0)
-                          (< (unit-count-equivalent unit-counts 'hydralisk) (min 20 (max 8 (* 2 (max 2 enemy-muta-cnt-now))))) (not supply-preempt-now?))
+    (reg! 'hydralisk (and zerg-anti-muta-escalation? (rb? 'hydralisk-den)
+                          (< (u# 'hydralisk) (min 20 (max 8 (* 2 (max 2 enemy-muta-cnt-now))))) (not supply-preempt-now?))
           #:band 'b2b #:u 990.0 #:esc? (>= gas 25))
     (reg! 'queen zerg-cloak-air-queen-due?
           #:esc? (and (< step-cur-queens (cond [zerg-mass-banshee-step? 8] [zerg-banshee-queen-surge-step? 7] [else 4]))
@@ -13324,11 +11778,11 @@
                           (and zerg-banshee-queen-surge-step? (>= minerals 100)) (>= minerals 150)))) ; physics: Queen 150M cost
     (reg! 'starport terran-det-starport-due? #:band 'b2b #:u 945.0 #:esc? #t)
     (reg! 'viking-fighter terran-det-viking-due? #:band 'b2b #:u (and (not (sym-cap-air-plan-bo? 'viking-fighter)) 940.0)
-          #:esc? (or (>= gas 75) (and terran-enemy-banshee-starport-tl? (< (unit-count-equivalent unit-counts 'viking-fighter) 4) (>= gas 25))))
+          #:esc? (or (>= gas 75) (and terran-enemy-banshee-starport-tl? (< (u# 'viking-fighter) 4) (>= gas 25))))
     (reg! 'stargate protoss-aa-stargate-due? #:band 'b2b
-          #:u (and (or (not protoss-urgent-aa-reaper-stalker-due?) (>= (unit-count-equivalent unit-counts 'stalker) 6))
+          #:u (and (or (not protoss-urgent-aa-reaper-stalker-due?) (>= (u# 'stalker) 6))
                    (or protoss-cloaked-air-crisis? enemy-heavy-cap-air?)
-                   (= (bldg-count-equivalent total-bldg-counts 'stargate) 0) (>= gas 150) 880.0) ; physics: Stargate 150G cost
+                   (= (tb# 'stargate) 0) (>= gas 150) 880.0) ; physics: Stargate 150G cost
           #:esc? (not (protoss-stargate-nonblk? 'stargate)))
     (reg! 'photon-cannon protoss-det-cannon-due? #:band 'b2b #:u (if (static-det-repeat-nonblk? 'photon-cannon) 516.0 870.0)
           #:esc? (not (static-det-repeat-nonblk? 'photon-cannon)))
@@ -13336,7 +11790,7 @@
     (reg! protoss-aa-air-unit-sym
           (and protoss-aa-priority-active?
                (or (>= enemy-air-combat-cnt 3) enemy-heavy-cap-air? protoss-anti-tempest-pvp-due? protoss-cloaked-air-crisis? protoss-confirmed-banshee-or-sptl?)
-               (> (bldg-count-equivalent ready-bldg-counts 'stargate) 0)
+               (rb? 'stargate)
                (not (and protoss-anti-tempest-vr-capped? (eq? protoss-aa-air-unit-sym 'void-ray))))
           #:band 'b2b
           #:u (and (or (not (hash? open-facility-slots)) (> open-stargate-slots 0))
@@ -13359,11 +11813,11 @@
     (reg! 'starport terran-air-dom-starport-scale-due? #:band 'b2b #:u (and (not (sym-cap-air-plan-bo? 'starport)) 665.0) #:esc? (>= gas 75))
     (reg! 'raven terran-banshee-raven-due? #:band 'b2b #:u 680.0 #:esc? (>= gas 100)) ; physics: Raven 200G floor
     (reg! 'starport-techlab terran-banshee-sptl-due? #:band 'b2b #:u 670.0 #:esc? (>= gas 25))
-    (reg! 'spore-crawler zerg-heavy-air-spore-due? #:band 'b2b #:u 620.0 #:esc? (= (bldg-count-equivalent total-bldg-counts 'spore-crawler) 0) #:wanted? #f)
+    (reg! 'spore-crawler zerg-heavy-air-spore-due? #:band 'b2b #:u 620.0 #:esc? (= (tb# 'spore-crawler) 0) #:wanted? #f)
     (reg! 'queen zerg-heavy-air-queen-due? #:band 'b2b #:u 610.0 #:esc? (>= minerals 100) #:wanted? #f) ; physics: Queen near-ready floor
     (reg! 'overseer (and (not zerg-tight-supply-block-preempt?)
                          (or zerg-zvp-dt-overseer-due? zerg-emergency-cloak-overseer-due?)) #:band 'b2b
-          #:u (if (= (unit-count-equivalent unit-counts 'overseer) 0) 1240.0 1030.0) #:esc? (not zerg-tight-supply-block-preempt?))
+          #:u (if (= (u# 'overseer) 0) 1240.0 1030.0) #:esc? (not zerg-tight-supply-block-preempt?))
     (reg! 'lair (and zerg-townhall-morph-slot-open?
                      (or zerg-zvp-dt-lair-due? zerg-emergency-cloak-lair-due?)) #:band 'b2b #:u 1210.0 #:esc? zerg-townhall-morph-slot-open?)
     (reg! 'spire zerg-lifted-spire-due? #:band 'b2b #:u 715.0 #:esc? (>= gas 125)) ; physics: Spire lifted counter gas floor
@@ -13374,16 +11828,34 @@
     (reg! 'roach-warren zerg-zvp-dt-rw-due? #:band 'b2b #:u 640.0 #:esc? #t)
     ;; Secondary cloak/air rules (b2c2a/b2c2b & early cap-air/mass-air)
     (reg! 'marine terran-air-dom-marine-due? #:band 'b2c2a #:u 560.0 #:esc? (>= supply-left 1))
-    (reg! 'spore-crawler zerg-reactive-cloak-spore-due? #:band 'b2c2a #:u 620.0 #:esc? (= (bldg-count-equivalent total-bldg-counts 'spore-crawler) 0))
+    (reg! 'spore-crawler zerg-reactive-cloak-spore-due? #:band 'b2c2a #:u 620.0 #:esc? (= (tb# 'spore-crawler) 0))
     (reg! 'spore-crawler zerg-zvp-proactive-spore-due? #:band 'b2c2a #:u 560.0)
     (reg! 'stargate protoss-aa-stargate-due? #:band 'b2c2b #:u 605.0 #:extra? #f #:wanted? #f)
     (reg! 'stalker protoss-aa-priority-active? #:band 'b2c2b #:u 530.0 #:extra? #f #:wanted? #f)
     (reg! 'extractor zerg-cap-air-extractor-boost? #:band 'b2c2b #:u 525.0 #:esc? #t)
     (reg! 'corruptor zerg-cap-air-corruptor-priority-due? #:esc? #t #:wanted? #f)
     (reg! 'hydralisk-den zerg-mass-air-aa-tech-due? #:esc? (and (not zerg-cap-air-spire-due?) (not zerg-cap-air-corruptor-priority-due?)) #:wanted? #f)
-    (reg! 'hydralisk zerg-mass-air-hydra-due? #:esc? (and (not zerg-cap-air-spire-due?) (not zerg-cap-air-corruptor-priority-due?) (>= gas 25)) #:wanted? #f))
+    (reg! 'hydralisk zerg-mass-air-hydra-due? #:esc? (and (not zerg-cap-air-spire-due?) (not zerg-cap-air-corruptor-priority-due?) (>= gas 25)) #:wanted? #f)
+    ;; Cloak-det, Phoenix-closure, and Zerg/Terran anti-capital-air extra candidates
+    (when (or enemy-cloaked-threat-active? protoss-anti-dt-or-prism-obs1-urgent?)
+      (for ([s (in-list (case race [(Protoss) '(observer photon-cannon robotics-facility forge)]
+                              [(Zerg) '(overseer lair spore-crawler)]
+                              [(Terran) '(raven missile-turret orbital-command engineering-bay)] [else '()]))])
+        (reg! s (and (emergency-cloak-det-boost-info s) #t) #:wanted? #f)))
+    (when protoss-phoenix-closure-needed?
+      (for ([s (in-list '(tempest void-ray immortal stalker zealot))])
+        (reg! s (and (protoss-phoenix-closure-finisher-u s) #t) #:wanted? #f)))
+    (when (and (eq? race 'Zerg) enemy-cap-air?)
+      (reg! 'queen (and (rb? 'spawning-pool) (< (u# 'queen) desired-queens)) #:wanted? #f)
+      (reg! 'spire (and has-lair-or-hive-ready? (= (tb# 'spire) 0) (= (tb# 'greater-spire) 0)) #:wanted? #f)
+      (when (spire-ready?)
+        (reg! 'corruptor (< (u# 'corruptor) (zerg-enemy-capital-air-corruptor-cap enemy-u-counts eff-req-aa? enemy-race)) #:wanted? #f)
+        (reg! 'zerg-flyer-armor-1 #t #:wanted? #f))
+      (reg! 'hydralisk (rb? 'hydralisk-den) #:wanted? #f))
+    (when (and (eq? race 'Terran) enemy-cap-air?)
+      (reg! 'armory (and (or enemy-cap-air-ground-aa? (tb? 'factory-techlab)) (rb? 'factory) (= (tb# 'armory) 0)) #:wanted? #f)
+      (reg! 'thor (and (rb? 'factory-techlab) has-ready-armory? (< (u# 'thor) desired-thors)) #:wanted? #f)))
 
-  ;; Regime 3: early-cheese-hold (L85 proxy, early reaper/flood, ling rush, walling, unwalled punish)
   (define (register-early-cheese-hold-regime!)
     ;; Confirmed early Ling/Marine flood defense above expansion/CyberCore/Drone/Queen
     (when early-cheese-flood-active?
@@ -13391,37 +11863,30 @@
         [(Terran)
          (reg! 'marine (and (not terran-tvt-tank1-hard-lock?)
                             (not terran-tvt-factl-priority-due?)
-                            (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
+                            (rb? 'barracks)
                             (< army-supply 12))
                #:band 'b2a #:u 955.0 #:esc? #t #:wanted? #f)
          (reg! 'bunker (and (not terran-tvt-tank1-hard-lock?)
                             (not terran-tvt-factl-priority-due?)
-                            (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-                            (= (bldg-count-equivalent total-bldg-counts 'bunker) 0))
+                            (or (not terran-walled-now?) under-attack? (>= enemy-zergling-cnt 6) (>= enemy-threat-supply 3.0))
+                            (rb? 'barracks)
+                            (= (tb# 'bunker) 0))
                #:band 'b2a #:u 910.0 #:esc? #t)]
         [(Protoss)
-         (reg! 'zealot (and (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-                                  (bldg-count-equivalent ready-bldg-counts 'warp-gate)) 0)
-                            (not eff-req-aa?)
-                            (not protoss-early-flood-ranged-due?)
-                            (< (unit-count-equivalent unit-counts 'zealot) 6))
+         (reg! 'zealot (and (> (ready-gw#) 0) (not eff-req-aa?) (not protoss-early-flood-ranged-due?) (< (u# 'zealot) 6))
                #:band 'b2a #:u 965.0 #:esc? #t #:wanted? #f)
-         (reg! 'shield-battery (and (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-                                    (> (bldg-count-equivalent ready-bldg-counts 'pylon) 0)
-                                    (< (bldg-count-equivalent total-bldg-counts 'shield-battery) 2))
+         (reg! 'shield-battery (and (rb? 'cybernetics-core) (rb? 'pylon) (< (tb# 'shield-battery) 2))
                #:band 'b2a #:u 920.0 #:esc? #t)]
         [(Zerg)
-         (reg! 'zergling (and (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-                              (< (unit-count-equivalent unit-counts 'zergling) 18)) ; pro-data: early flood Ling wave target
+         (reg! 'zergling (and (rb? 'spawning-pool) (< (u# 'zergling) 18)) ; pro-data: early flood Ling wave target
                #:band 'b2a #:u 960.0 #:esc? #t #:wanted? #f)
-         (reg! 'baneling-nest (and (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-                                   (= (bldg-count-equivalent total-bldg-counts 'baneling-nest) 0)
+         (reg! 'baneling-nest (and (rb? 'spawning-pool)
+                                   (= (tb# 'baneling-nest) 0)
                                    (not zerg-zvz-rush-suppress-t15-tech?)
                                    (or (>= enemy-early-marine-cnt 6)
                                        (and (eq? enemy-race 'Zerg) (>= enemy-zergling-cnt 10)))
                                    (>= gas 25))
                #:band 'b2a #:u 940.0 #:esc? #t)]))
-    ;; Band b1 (L85 proxy & PvZ wall slot3 gate2)
     (reg! 'immortal l85-protoss-proxy-immortal-due? #:band 'b1
           #:u (and (not (early-proxy-marauder-boost-info 'immortal)) (not (early-ling-rush-boost-info 'immortal)) 750.0) #:esc? #t)
     (reg! 'shield-battery l85-protoss-proxy-battery-due? #:band 'b1
@@ -13431,25 +11896,25 @@
     (reg! 'robotics-facility l85-protoss-proxy-robo-due? #:band 'b1 #:u (if l85-protoss-proxy-ready-for-robo? 735.0 640.0) #:esc? #t)
     (reg! 'viking-fighter l85-tvp-proxy-viking-due? #:band 'b1 #:u (and (not terran-det-viking-due?) 755.0) #:esc? #t)
     (reg! 'starport l85-tvp-proxy-starport-due? #:band 'b1
-          #:u (if (and (>= (bldg-count-equivalent total-bldg-counts 'bunker) 1) (>= (unit-count-equivalent unit-counts 'marine) 4)) 745.0 665.0) #:esc? #t)
+          #:u (if (and (>= (tb# 'bunker) 1) (>= (u# 'marine) 4)) 745.0 665.0) #:esc? #t)
     (reg! 'cyclone l85-tvp-proxy-cyclone-due? #:band 'b1 #:u 742.0 #:esc? #t)
     (reg! 'bunker l85-tvp-proxy-bunker-due? #:band 'b1 #:u (and (not terran-early-proxy-bunker1-due?) 650.0) #:esc? #t)
     (reg! 'factory l85-tvp-proxy-factory-due? #:band 'b1 #:u (and (not terran-early-reaper-fac1-unlock?) (not terran-overdue-first-factory-unlock?) 645.0) #:esc? #t)
     (reg! 'factory-techlab l85-tvp-proxy-factl-due? #:band 'b1
-          #:u (and (not (and terran-first-factl-priority-due? (>= (bldg-count-equivalent total-bldg-counts 'barracks-techlab) 1))) 642.0) #:esc? #t)
+          #:u (and (not (and terran-first-factl-priority-due? (>= (tb# 'barracks-techlab) 1))) 642.0) #:esc? #t)
     (reg! 'missile-turret l85-tvp-proxy-turret-due? #:band 'b1 #:u (and (not terran-det-turret-due?) 640.0) #:esc? #t)
     (reg! 'factory-techlab l85-tvz-roach-factl-due? #:band 'b1
-          #:u (and (not (and terran-first-factl-priority-due? (>= (bldg-count-equivalent total-bldg-counts 'barracks-techlab) 1))) 655.0) #:esc? #t)
+          #:u (and (not (and terran-first-factl-priority-due? (>= (tb# 'barracks-techlab) 1))) 655.0) #:esc? #t)
     (reg! 'bunker l85-tvz-roach-bunker-due? #:band 'b1 #:u (and (not terran-early-proxy-bunker1-due?) (not terran-rush-survival-bunker-due?) 650.0) #:esc? #t)
     (reg! 'gateway protoss-pvz-wall-slot3-gate2-due? #:band 'b1
           #:u (and (not (early-proxy-marauder-boost-info 'gateway)) (not (early-ling-rush-boost-info 'gateway)) 594.0) #:esc? #t)
     ;; Band b2a (early reaper & Terran rush survival)
     (reg! 'shield-battery protoss-early-reaper-battery-due? #:band 'b2a #:u 680.0 #:esc? (>= minerals 100)) ; physics: Shield Battery 100M
-    (reg! 'marine (and terran-early-proxy-ground-rush-due? (< (unit-count-equivalent unit-counts 'marine) 4)) #:band 'b2a #:u 740.0 #:extra? #f #:wanted? #f)
+    (reg! 'marine (and terran-early-proxy-ground-rush-due? (< (u# 'marine) 4)) #:band 'b2a #:u 740.0 #:extra? #f #:wanted? #f)
     (reg! 'bunker terran-early-proxy-bunker1-due? #:band 'b2a #:u 735.0 #:extra? #f #:wanted? #f)
     (reg! 'bunker terran-rush-survival-bunker-due? #:band 'b2a
-          #:u (let ([bunk-ok? (and (= (bldg-count-equivalent total-bldg-counts 'bunker) 0)
-                                   (or (= (bldg-count-equivalent ready-bldg-counts 'factory) 0)
+          #:u (let ([bunk-ok? (and (= (tb# 'bunker) 0)
+                                   (or (= (rb# 'factory) 0)
                                        (and (hash? open-facility-slots) (<= (hash-ref open-facility-slots 'factory 0) 0))
                                        (>= minerals 200)))]) ; physics: Bunker(100M) + unit(100M)
                 (cond [(and (or (>= enemy-reaper-cnt 4) (and (< frame (SC2-SECONDS->FRAMES 270.0)) (>= enemy-reaper-cnt 3))) bunk-ok?) 735.0]
@@ -13481,9 +11946,48 @@
     (reg! 'adept protoss-unwalled-adept-punish-due? #:band 'b2c2b #:u 562.0
           #:esc? (and (>= minerals 90) (or (not (hash? open-facility-slots)) (= (hash-ref open-facility-slots 'townhall 0) 0) (>= minerals 150))) #:wanted? #f) ; physics: Adept(100M) + Probe(50M)
     (reg! 'metabolic-boost zerg-unwalled-speed-upgrade-due? #:band 'b2c2b #:u 525.0 #:esc? (>= gas 75))
-    (reg! 'zergling zerg-unwalled-speedling-punish-due? #:band 'b2c2b #:u 510.0 #:esc? #t #:wanted? #f))
+    (reg! 'zergling zerg-unwalled-speedling-punish-due? #:band 'b2c2b #:u 510.0 #:esc? #t #:wanted? #f)
+    ;; Consolidated early-cheese extra/wanted/escrow/b2c1 rules
+    (when protoss-early-flood-idle-bank-break?
+      (for ([s (in-list '(shield-battery gateway cybernetics-core pylon))]) (reg! s #t #:wanted? #f)))
+    (when (and tvz-early-wall-marine-before-cc-escrow? (< minerals 400) (rb? 'barracks)) ; physics: CC 400M bank check
+      (reg! 'marine #t #:esc? #t #:wanted? #f)
+      (reg! 'supply-depot #t #:wanted? #f))
+    (reg! 'zealot (and protoss-early-rush-zealot-first? (> (ready-gw#) 0)) #:esc? #t)
+    (when early-rush-override-active?
+      (reg! early-rush-root-sym (= (tb# early-rush-root-sym) 0) #:esc? #t)
+      (when root-combat-facility-ready?
+        (reg! early-rush-core-unit-sym #t #:esc? #t)
+        (let ([def-ok? (and (< (tb# early-rush-def-bldg-sym) 1) (or (>= army-supply 2) (>= minerals 150)))]) ; physics: def bldg(100M) + unit(50M)
+          (reg! early-rush-def-bldg-sym (< (tb# early-rush-def-bldg-sym) 1) #:extra? def-ok?
+                #:esc? (and def-ok? (not (and early-worker-rush-active? (eq? race 'Zerg) (< (u# 'zergling) 6))))))))
+    (when terran-early-rush-hold?
+      (reg! 'marine #t #:extra? (and (rb? 'barracks) (< (u# 'marine) 6))
+            #:band 'b2c1 #:u (and (< (u# 'marine) 6) 640.0) #:esc? (< (u# 'marine) 6))
+      (reg! 'supply-depot (and (not early-worker-rush-active?) (or (< (tb# 'supply-depot) 2) (<= supply-left 4)))
+            #:extra? (< (tb# 'supply-depot) 2) #:wanted? (<= supply-left 4)))
+    (when (and zvz-early-ling-wave2-hold? (rb? 'spawning-pool))
+      (reg! 'zergling #t #:esc? #t #:wanted? #f)
+      (reg! 'spine-crawler (= (tb# 'spine-crawler) 0) #:esc? (>= (u# 'zergling) 4) #:wanted? #f)
+      (reg! 'queen (= (u# 'queen) 0) #:esc? (>= (u# 'zergling) 6) #:wanted? #f))
+    (when zvz-early-ling-defense-due?
+      (reg! 'spawning-pool (= (tb# 'spawning-pool) 0) #:band 'b2c1 #:u 720.0 #:esc? #t)
+      (let ([ling-ok? (and (rb? 'spawning-pool) (< (u# 'zergling) 8))])
+        (reg! 'zergling #t #:extra? ling-ok? #:band 'b2c1 #:u (and ling-ok? 660.0) #:esc? ling-ok?))
+      (reg! 'spine-crawler #t #:extra? (and (rb? 'spawning-pool) (< (tb# 'spine-crawler) 1))
+            #:band 'b2c1 #:u (and zvz-rush-spine-due? 650.0) #:esc? zvz-rush-spine-due?))
+    (when early-ling-rush-defense-active?
+      (for ([s (in-list (case race [(Zerg) '(spawning-pool zergling spine-crawler)] [(Terran) '(barracks marine bunker)] [(Protoss) '(gateway zealot adept shield-battery)] [else '()]))])
+        (reg! s (and (early-ling-rush-boost-info s) #t) #:wanted? #f)))
+    (when (or early-proxy-marauder-rush-active? terran-tvt-early-mass-marauder-hold?)
+      (for ([s (in-list (case race [(Terran) '(siege-tank bunker factory-techlab barracks factory marine marauder)] [(Protoss) '(immortal robotics-facility shield-battery stalker zealot)] [else '()]))])
+        (reg! s (and (early-proxy-marauder-boost-info s) #t) #:wanted? #f)))
+    (reg! 'cybernetics-core (and (eq? race 'Protoss) under-early-rush-crisis? (not pvz-early-ling-zealot-pump?)
+                                 (not (and early-worker-rush-active? (< (u# 'zealot) 2)))
+                                 root-combat-facility-ready? (= (tb# 'cybernetics-core) 0)) #:wanted? #f)
+    (reg! 'spawning-pool (and (eq? race 'Zerg) (or under-early-rush-crisis? under-attack? (> enemy-threat-supply 0))
+                              (>= workers 2) (= (tb# 'spawning-pool) 0)) #:wanted? #f))
 
-  ;; Regime 4: siege-t3-counter (anti-colossus, tank floor, anti-HT/bio, turtle-mech, L86 turtle-breaker)
   (define (register-siege-t3-counter-regime!)
     (reg! 'immortal protoss-pvt-anti-tank-immortal-due? #:band 'b1
           #:u (and (not (early-proxy-marauder-boost-info 'immortal)) (not (early-ling-rush-boost-info 'immortal)) 635.0) #:esc? #t)
@@ -13494,119 +11998,120 @@
           #:u (cond [(eq? enemy-race 'Terran) 645.0] [terran-tvz-roach-bust-detected? 660.0] [else 605.0]) #:esc? #t)
     (reg! 'siege-tank terran-tvp-anti-stalker-tank-train-due? #:band 'b2b #:u 635.0 #:esc? (>= gas 75) #:wanted? #f)
     (reg! 'baneling zerg-zvt-heavy-marine-baneling-due? #:band 'b2b #:u 625.0 #:esc? (>= gas 25) #:extra? #f #:wanted? #f)
-    (reg! 'zergling zerg-zvt-heavy-marine-morph-lings-due? #:band 'b2b #:u 605.0 #:esc? (< (unit-count-equivalent unit-counts 'zergling) 6) #:extra? #f #:wanted? #f)
+    (reg! 'zergling zerg-zvt-heavy-marine-morph-lings-due? #:band 'b2b #:u 605.0 #:esc? (< (u# 'zergling) 6) #:extra? #f #:wanted? #f)
     (reg! 'ghost-academy terran-anti-ht-archon-ghost-academy-due? #:band 'b2b #:u 610.0 #:esc? (>= gas 50))
     (reg! 'ghost terran-anti-ht-archon-ghost-due? #:band 'b2b #:u 665.0 #:esc? (>= gas 100)) ; physics: Ghost 125G floor
     (reg! 'barracks-techlab terran-anti-ht-archon-rax-tl-due? #:band 'b2b #:u 595.0 #:esc? (>= gas 25))
     ;; Zerg T3 anti-turtle-mech / anti-tank ladder
     (when zerg-t3-siege-tech-active?
-      (reg! 'brood-lord (and (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0) (> (unit-count-equivalent unit-counts 'corruptor) 0)
-                             (< (unit-count-equivalent unit-counts 'brood-lord) (if (>= active-bases 4) 12 8)) (not supply-preempt-now?))
+      (reg! 'brood-lord (and (rb? 'greater-spire) (u? 'corruptor)
+                             (< (u# 'brood-lord) (if (>= active-bases 4) 12 8)) (not supply-preempt-now?))
             #:band 'b2b #:u 680.0 #:esc? (>= gas 100) #:wanted? #f) ; physics: Brood Lord 150G floor
-      (reg! 'viper (and (> (bldg-count-equivalent ready-bldg-counts 'hive) 0) (< (unit-count-equivalent unit-counts 'viper) 4) (not supply-preempt-now?))
+      (reg! 'viper (and (rb? 'hive) (< (u# 'viper) 4) (not supply-preempt-now?))
             #:band 'b2b #:u 670.0 #:esc? (>= gas 150) #:wanted? #f) ; physics: Viper 200G near-ready
-      (reg! 'greater-spire (and (> (bldg-count-equivalent ready-bldg-counts 'hive) 0) (> (bldg-count-equivalent ready-bldg-counts 'spire) 0) (= (bldg-count-equivalent total-bldg-counts 'greater-spire) 0))
+      (reg! 'greater-spire (and (rb? 'hive) (rb? 'spire) (= (tb# 'greater-spire) 0))
             #:band 'b2b #:u 635.0 #:esc? (>= gas 150) #:wanted? #f) ; physics: Greater Spire 150G cost
-      (reg! 'hive (and (> (bldg-count-equivalent ready-bldg-counts 'infestation-pit) 0) (= (bldg-count-equivalent total-bldg-counts 'hive) 0))
+      (reg! 'hive (and (rb? 'infestation-pit) (= (tb# 'hive) 0))
             #:band 'b2b #:u 620.0 #:esc? (>= gas 150) #:wanted? #f) ; physics: Hive 150G cost
-      (reg! 'spire (and has-lair-or-hive-ready? (= (bldg-count-equivalent total-bldg-counts 'spire) 0) (= (bldg-count-equivalent total-bldg-counts 'greater-spire) 0))
+      (reg! 'spire (and has-lair-or-hive-ready? (= (tb# 'spire) 0) (= (tb# 'greater-spire) 0))
             #:band 'b2b #:u 615.0 #:esc? (>= gas 150) #:wanted? #f) ; physics: Spire 200G near-ready
-      (reg! 'infestation-pit (and (> (bldg-count-equivalent ready-bldg-counts 'lair) 0) (= (bldg-count-equivalent total-bldg-counts 'hive) 0) (= (bldg-count-equivalent total-bldg-counts 'infestation-pit) 0))
+      (reg! 'infestation-pit (and (rb? 'lair) (= (tb# 'hive) 0) (not (singleton-tech-exists? 'infestation-pit)))
             #:band 'b2b #:u 610.0 #:esc? (>= gas 100) #:wanted? #f) ; physics: Infestation Pit 100G cost
-      (reg! 'corruptor (and (or (> (bldg-count-equivalent ready-bldg-counts 'spire) 0) (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0))
-                            (< (+ (unit-count-equivalent unit-counts 'corruptor) (unit-count-equivalent unit-counts 'brood-lord)) (if (>= active-bases 4) 14 10)) (not supply-preempt-now?))
+      (reg! 'corruptor (and (spire-ready?)
+                            (< (+ (u# 'corruptor) (u# 'brood-lord)) (if (>= active-bases 4) 14 10)) (not supply-preempt-now?))
             #:band 'b2b #:u 600.0 #:esc? (>= gas 100) #:wanted? #f)) ; physics: Corruptor 100G cost
     ;; Protoss T3 anti-turtle-mech ladder
     (when protoss-anti-turtle-mech-active?
-      (define sg-rdy? (and (> (bldg-count-equivalent ready-bldg-counts 'stargate) 0) (> (bldg-count-equivalent ready-bldg-counts 'fleet-beacon) 0)
-                           (or (not (hash? open-facility-slots)) (> (hash-ref open-facility-slots 'stargate 0) 0)) (not supply-preempt-now?)))
-      (reg! 'tempest (and sg-rdy? (< (unit-count-equivalent unit-counts 'tempest) (if (>= active-bases 4) 8 6)))
+      (define sg-rdy? (and (rb? 'stargate) (rb? 'fleet-beacon) (slot-open? 'stargate) (not supply-preempt-now?)))
+      (reg! 'tempest (and sg-rdy? (< (u# 'tempest) (if (>= active-bases 4) 8 6)))
             #:band 'b2b #:u 680.0 #:esc? (>= gas 125) #:wanted? #f) ; physics: Tempest 175G near-ready
-      (reg! 'fleet-beacon (and (> (bldg-count-equivalent ready-bldg-counts 'stargate) 0) (= (bldg-count-equivalent total-bldg-counts 'fleet-beacon) 0))
+      (reg! 'fleet-beacon (and (rb? 'stargate) (= (tb# 'fleet-beacon) 0))
             #:band 'b2b #:u 635.0 #:esc? (>= gas 150) #:wanted? #f) ; physics: Fleet Beacon 200G near-ready
-      (reg! 'stargate (and (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0) (< (bldg-count-equivalent total-bldg-counts 'stargate) 2))
+      (reg! 'stargate (and (rb? 'cybernetics-core) (< (tb# 'stargate) 2))
             #:band 'b2b #:u 620.0 #:esc? (>= gas 100) #:wanted? #f) ; physics: Stargate 150G near-ready
-      (reg! 'carrier (and sg-rdy? (>= (unit-count-equivalent unit-counts 'tempest) 4) (< (unit-count-equivalent unit-counts 'carrier) 4))
+      (reg! 'carrier (and sg-rdy? (>= (u# 'tempest) 4) (< (u# 'carrier) 4))
             #:band 'b2b #:u 620.0 #:esc? (>= gas 200) #:wanted? #f) ; physics: Carrier 250G near-ready
-      (reg! 'disruptor (and (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0) (> (bldg-count-equivalent ready-bldg-counts 'robotics-bay) 0)
-                            (or (not (hash? open-facility-slots)) (> (hash-ref open-facility-slots 'robotics-facility 0) 0))
-                            (< (unit-count-equivalent unit-counts 'disruptor) 3) (not supply-preempt-now?))
+      (reg! 'disruptor (and (rb? 'robotics-facility) (rb? 'robotics-bay)
+                            (slot-open? 'robotics-facility)
+                            (< (u# 'disruptor) 3) (not supply-preempt-now?))
             #:band 'b2b #:u 610.0 #:esc? (>= gas 125) #:wanted? #f)) ; physics: Disruptor 150G near-ready
     ;; Anti-turtle siege-breaker & mobile detector ladder (P/T/Z)
     (when (and l86-enemy-turtle-siege-active? (not supply-preempt-now?))
       (case race
         [(Protoss)
-         (define robo-open? (and (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
-                                 (or (not (hash? open-facility-slots)) (> open-robo-slots 0))))
+         (define robo-open? (and (rb? 'robotics-facility) (or (not (hash? open-facility-slots)) (> open-robo-slots 0))))
          (reg! 'observer (and robo-open? (or (>= l86-eff-burrow-mine-cnt 1) (>= l86-enemy-turtle-post 0.45) eff-req-det?)
-                              (< (unit-count-equivalent unit-counts 'observer) (if (or enemy-cloaked-threat-active? (>= l86-eff-burrow-mine-cnt 2)) 2 1))
-                              (not (and l86-protoss-peaceful-3rd-yield? (>= (unit-count-equivalent unit-counts 'observer) 1))))
-               #:band 'b2b #:u (if (= (unit-count-equivalent unit-counts 'observer) 0) 640.0 585.0) #:esc? (>= gas 50))
+                              (< (u# 'observer) (if (or enemy-cloaked-threat-active? (>= l86-eff-burrow-mine-cnt 2)) 2 1))
+                              (not (and l86-protoss-peaceful-3rd-yield? (>= (u# 'observer) 1))))
+               #:band 'b2b #:u (if (= (u# 'observer) 0) 640.0 585.0) #:esc? (>= gas 50))
          (reg! 'colossus (and robo-open? (not protoss-colossus-core2-due?) (not enemy-air-dominated-now?) (not l86-pvz-needs-immortals-first?)
-                              (> (bldg-count-equivalent ready-bldg-counts 'robotics-bay) 0) (< (unit-count-equivalent unit-counts 'colossus) 3))
+                              (rb? 'robotics-bay) (< (u# 'colossus) 3))
                #:band 'b2b #:u 620.0 #:esc? (>= gas 150)) ; physics: Colossus 200G near-ready
          (reg! 'robotics-bay (and (not enemy-air-dominated-now?) (not l86-protoss-peaceful-3rd-yield?) (not l86-pvz-needs-immortals-first?)
-                                  (not (and protoss-anti-turtle-mech-active? (> (bldg-count-equivalent total-bldg-counts 'stargate) 0) (>= (unit-count-equivalent unit-counts 'immortal) 2)))
-                                  (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0) (= (bldg-count-equivalent total-bldg-counts 'robotics-bay) 0))
+                                  (not (and protoss-anti-turtle-mech-active? (tb? 'stargate) (>= (u# 'immortal) 2)))
+                                  (rb? 'robotics-facility) (= (tb# 'robotics-bay) 0))
                #:band 'b2b #:u 615.0 #:esc? (>= gas 100)) ; physics: RoboBay 150G near-ready
-         (reg! 'disruptor (and robo-open? (not enemy-air-dominated-now?) (> (bldg-count-equivalent ready-bldg-counts 'robotics-bay) 0)
-                               (>= (unit-count-equivalent unit-counts 'colossus) 1) (< (unit-count-equivalent unit-counts 'disruptor) 2))
+         (reg! 'disruptor (and robo-open? (not enemy-air-dominated-now?) (rb? 'robotics-bay)
+                               (>= (u# 'colossus) 1) (< (u# 'disruptor) 2))
                #:band 'b2b #:u 605.0 #:esc? (>= gas 125))] ; physics: Disruptor 150G near-ready
         [(Terran)
-         (define raven-need? (and (= (unit-count-equivalent unit-counts 'raven) 0)
+         (define raven-need? (and (= (u# 'raven) 0)
                                   (or (>= l86-eff-burrow-mine-cnt 2) (>= l86-eff-static-def-cnt 4) enemy-cloaked-threat-active?)))
-         (reg! 'raven (and raven-need? (> (bldg-count-equivalent ready-bldg-counts 'starport-techlab) 0)
+         (reg! 'raven (and raven-need? (rb? 'starport-techlab)
                            (or (not (hash? open-facility-slots)) (> open-starport-slots 0)))
                #:band 'b2b #:u 625.0 #:esc? (>= gas 150)) ; physics: Raven 200G near-ready
-         (reg! 'siege-tank (and (not enemy-air-dominated-now?) (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0)
-                                (or (not (hash? open-facility-slots)) (> (hash-ref open-facility-slots 'factory 0) 0))
-                                (< (unit-count-equivalent unit-counts 'siege-tank) (if (>= active-bases 3) 6 4)))
+         (reg! 'siege-tank (and (not enemy-air-dominated-now?) (rb? 'factory-techlab)
+                                (slot-open? 'factory)
+                                (< (u# 'siege-tank) (if (>= active-bases 3) 6 4)))
                #:band 'b2b #:u 615.0 #:esc? (>= gas 100)) ; physics: Siege Tank 125G near-ready
-         (reg! 'starport-techlab (and raven-need? (> (bldg-count-equivalent ready-bldg-counts 'starport) 0) (= (bldg-count-equivalent total-bldg-counts 'starport-techlab) 0)
-                                      (or (>= (unit-count-equivalent unit-counts 'medivac) 1) (>= (unit-count-equivalent unit-counts 'siege-tank) 1) (>= active-bases 3))
+         (reg! 'starport-techlab (and raven-need? (rb? 'starport) (= (tb# 'starport-techlab) 0)
+                                      (or (>= (u# 'medivac) 1) (>= (u# 'siege-tank) 1) (>= active-bases 3))
                                       (not (facility-addon-slot-occupied? 'starport-techlab ready-bldg-counts total-bldg-counts #:min-ready-floor 1)))
                #:band 'b2b #:u 612.0 #:esc? (>= gas 25))
-         (reg! 'factory-techlab (and (not enemy-air-dominated-now?) (> (bldg-count-equivalent ready-bldg-counts 'factory) 0) (= (bldg-count-equivalent total-bldg-counts 'factory-techlab) 0)
+         (reg! 'factory-techlab (and (not enemy-air-dominated-now?) (rb? 'factory) (= (tb# 'factory-techlab) 0)
                                      (not (facility-addon-slot-occupied? 'factory-techlab ready-bldg-counts total-bldg-counts #:min-ready-floor 1)))
                #:band 'b2b #:u 610.0 #:esc? (>= gas 25))
-         (reg! 'liberator (and (> (bldg-count-equivalent ready-bldg-counts 'starport) 0) (or (not (hash? open-facility-slots)) (> open-starport-slots 0))
-                               (or (>= (unit-count-equivalent unit-counts 'medivac) 2) (>= active-bases 3)) (< (unit-count-equivalent unit-counts 'liberator) 3))
+         (reg! 'liberator (and (rb? 'starport) (or (not (hash? open-facility-slots)) (> open-starport-slots 0))
+                               (or (>= (u# 'medivac) 2) (>= active-bases 3)) (< (u# 'liberator) 3))
                #:band 'b2b #:u 605.0 #:esc? (>= gas 125))] ; physics: Liberator 150G near-ready
         [(Zerg)
-         (define no-gspire-ground? (and (not enemy-air-dominated-now?) (= (bldg-count-equivalent total-bldg-counts 'greater-spire) 0)))
-         (reg! 'overseer l86-zerg-turtle-overseer-due? #:band 'b2b #:u (if (= (unit-count-equivalent unit-counts 'overseer) 0) 635.0 580.0) #:esc? (>= gas 50))
-         (reg! 'ravager (and no-gspire-ground? (> (bldg-count-equivalent ready-bldg-counts 'roach-warren) 0) (> (unit-count-equivalent unit-counts 'roach) 0) (< (unit-count-equivalent unit-counts 'ravager) 5))
+         (define no-gspire-ground? (and (not enemy-air-dominated-now?) (= (tb# 'greater-spire) 0)))
+         (reg! 'overseer l86-zerg-turtle-overseer-due? #:band 'b2b #:u (if (= (u# 'overseer) 0) 635.0 580.0) #:esc? (>= gas 50))
+         (reg! 'ravager (and no-gspire-ground? (rb? 'roach-warren) (u? 'roach) (< (u# 'ravager) 5))
                #:band 'b2b #:u 605.0 #:esc? (>= gas 75))
-         (reg! 'lurker (and no-gspire-ground? (> (bldg-count-equivalent ready-bldg-counts 'lurker-den) 0) (> (unit-count-equivalent unit-counts 'hydralisk) 0) (< (unit-count-equivalent unit-counts 'lurker) 4))
+         (reg! 'lurker (and no-gspire-ground? (rb? 'lurker-den) (u? 'hydralisk) (< (u# 'lurker) 4))
                #:band 'b2b #:u 598.0 #:esc? (>= gas 100)) ; physics: Lurker 100G cost
-         (reg! 'lurker-den (and no-gspire-ground? (>= active-bases 3) (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0) (= (bldg-count-equivalent total-bldg-counts 'lurker-den) 0))
+         (reg! 'lurker-den (and no-gspire-ground? (>= active-bases 3) (rb? 'hydralisk-den) (= (tb# 'lurker-den) 0))
                #:band 'b2b #:u 595.0 #:esc? (>= gas 150))])) ; physics: Lurker Den 150G cost
     (reg! 'stalker protoss-anti-roach-hydra-stalker-due? #:band 'b2b #:u 605.0 #:esc? #t)
     (reg! 'colossus protoss-colossus-core2-due? #:band 'b2b #:u 880.0 #:esc? #t #:extra? #f)
     (reg! 'baneling zerg-anti-bio-baneling-due? #:band 'b2c2a #:u 568.0 #:esc? (>= gas 25))
     (reg! 'baneling-nest zerg-anti-bio-baneling-nest-due? #:band 'b2c2a #:u 506.0 #:esc? (>= gas 25))
     (reg! 'zergling zerg-anti-bio-needs-morph-lings?)
-    (reg! 'interference-matrix terran-interference-matrix-due? #:band 'b2c2b #:u 585.0))
+    (reg! 'interference-matrix terran-interference-matrix-due? #:band 'b2c2b #:u 585.0)
+    (when zerg-zvz-heavy-roach-unit-due?
+      (reg! 'roach #t)
+      (reg! 'ravager #t #:extra? (>= (u# 'roach) 4))))
 
   ;; Regime 5: steady-macro (openings, tech/upgrade milestones, production & expansion cadence)
   (define (register-steady-macro-regime!)
     (reg! 'immortal protoss-idle-robo-immortal-cadence-due? #:band 'b1
           #:u (and (not (early-proxy-marauder-boost-info 'immortal)) (not (early-ling-rush-boost-info 'immortal))
                    (not protoss-pvz-mass-roach-immortal-due?)
-                   (if (= (unit-count-equivalent unit-counts 'immortal) 0) 625.0 612.0)) #:esc? #t)
+                   (if (= (u# 'immortal) 0) 625.0 612.0)) #:esc? #t)
     (reg! 'starport terran-tvp-starport-priority-due? #:band 'b2b #:u 595.0 #:esc? #t)
     (reg! 'medivac terran-tvp-medivac1-priority-due? #:band 'b2b #:u 590.0 #:esc? #t)
     ;; Band b2c1 (below PvP upgrade demote, above emergency-rush-root-boost?)
     (reg! 'factory terran-overdue-first-factory-unlock? #:band 'b2c1 #:u 925.0 #:esc? (and (>= minerals 100) (>= gas 100))) ; physics: Factory 150M/100G near-ready
     (reg! 'blink protoss-pvp-blink-priority-due? #:band 'b2c1
           #:u (cond [(and (>= enemy-threat-supply 30.0) (> enemy-threat-supply (* 0.65 (max 1.0 army-supply)))) 530.0]
-                    [(and protoss-pvp-immortal-cadence-due? (< (unit-count-equivalent unit-counts 'immortal) 3)
-                          (= (unit-count-equivalent unit-counts 'colossus) 0) (>= minerals 275) (>= gas 100)) 608.0] ; physics: Immortal 275M/100G
+                    [(and protoss-pvp-immortal-cadence-due? (< (u# 'immortal) 3)
+                          (= (u# 'colossus) 0) (>= minerals 275) (>= gas 100)) 608.0] ; physics: Immortal 275M/100G
                     [else 630.0])
           #:esc? (and (>= minerals 100) (>= gas 100))) ; physics: Blink 150M/150G near-ready
     (reg! 'protoss-ground-weapons-1 protoss-pvp-weapons1-priority-due? #:band 'b2c1
-          #:u (if (and protoss-pvp-immortal-cadence-due? (< (unit-count-equivalent unit-counts 'immortal) 3)
-                       (= (unit-count-equivalent unit-counts 'colossus) 0) (>= minerals 275) (>= gas 100)) 604.0 618.0) ; physics: Immortal 275M/100G
+          #:u (if (and protoss-pvp-immortal-cadence-due? (< (u# 'immortal) 3)
+                       (= (u# 'colossus) 0) (>= minerals 275) (>= gas 100)) 604.0 618.0) ; physics: Immortal 275M/100G
           #:esc? (and (>= minerals 75) (>= gas 75)))
     (reg! 'templar-archive protoss-mandatory-templar-archive-due? #:band 'b2c1 #:u 615.0 #:esc? (and (>= minerals 125) (>= gas 150))) ; physics: Templar Archive 150M/200G near-ready
     (reg! 'twilight-council protoss-pvp-twilight-for-blink-due? #:esc? (and (>= minerals 100) (>= gas 75))) ; physics: Twilight Council 150M/100G near-ready
@@ -13617,8 +12122,8 @@
     (reg! 'immortal protoss-pvz-robo-immortal-priority-due? #:band 'b2c1 #:u 588.0 #:esc? #t #:extra? #f #:wanted? #f)
     (reg! 'stalker (and protoss-pvz-ranged-stalker-core-due? (>= enemy-roach-ravager-cnt 1)) #:band 'b2c1 #:u 586.0 #:extra? #f #:wanted? #f)
     (reg! 'immortal protoss-pvp-immortal-cadence-due? #:band 'b2c1
-          #:u (and (not (and protoss-peaceful-3rd-nexus-priority-now? (>= frame (SC2-SECONDS->FRAMES 330.0)) (>= (unit-count-equivalent unit-counts 'immortal) 2)))
-                   (if (< (unit-count-equivalent unit-counts 'immortal) 3) 610.0 585.0))
+          #:u (and (not (and protoss-peaceful-3rd-nexus-priority-now? (>= frame (SC2-SECONDS->FRAMES 330.0)) (>= (u# 'immortal) 2)))
+                   (if (< (u# 'immortal) 3) 610.0 585.0))
           #:esc? #t #:extra? #f #:wanted? #f)
     ;; Band b2c2a (above protoss-root-cyber-due? defer)
     (reg! 'supply-depot terran-depot2-before-rax2? #:band 'b2c2a #:u (if terran-tvz-wall-depot2-due? 650.0 605.0) #:esc? #t)
@@ -13652,7 +12157,7 @@
     (reg! 'factory-techlab terran-factory-techlab-due? #:band 'b2c2b
           #:u (cond [terran-tvt-factl-priority-due? 890.0]
                     [(and terran-first-factl-priority-due? (not terran-orbital-1-urgent?) (not terran-orbital-2-urgent?))
-                     (if (>= (bldg-count-equivalent total-bldg-counts 'barracks-techlab) 1) 795.0 615.0)]
+                     (if (>= (tb# 'barracks-techlab) 1) 795.0 615.0)]
                     [(or (eq? enemy-race 'Terran) (>= (bldg-count-equivalent total-bldg-counts 'starport) 1) (< gas 100) (>= gas 125)) 565.0] ; physics: Starport(100G)/Tank(125G) window
                     [else 496.0])
           #:esc? (or (>= gas 25) terran-tvt-factl-priority-due?))
@@ -13665,42 +12170,41 @@
     (reg! 'spawning-pool zerg-post-hatch-pool-due? #:band 'b2c2b #:u 545.0 #:esc? #t)
     (reg! 'factory terran-first-factory-gas-ready? #:band 'b2c2b #:u 545.0 #:esc? #t #:extra? #f #:wanted? #f)
     (reg! 'siege-tank terran-siege-tank-core-due? #:band 'b2c2b
-          #:u (let ([cur-tanks (unit-count-equivalent unit-counts 'siege-tank)]
+          #:u (let ([cur-tanks (u# 'siege-tank)]
                     [core-tanks (if (or (eq? enemy-race 'Terran) (>= enemy-siege-tank-cnt 1)) 6 4)])
                 (cond [terran-111-tvt-tank-due? 645.0] [terran-tvt-1base-tank-core-due? 562.0]
                       [(< cur-tanks core-tanks) 560.0] [(< cur-tanks 6) 544.0] [else 488.0]))
           #:esc? (or (and (>= gas 125) (or (>= minerals 150) under-attack? (> enemy-threat-supply 0))) terran-111-tvt-tank-due?)) ; physics: Siege Tank 150M/125G cost
     (reg! 'gateway protoss-midgame-gateway-scale-due?)
     (reg! 'barracks terran-midgame-rax-scale-due?)
-    (reg! 'extended-thermal-lance (and (eq? race 'Protoss) (>= (unit-count-equivalent unit-counts 'colossus) 1)
-                                       (> (bldg-count-equivalent ready-bldg-counts 'robotics-bay) 0)) #:band 'b2c2b #:u 528.0 #:extra? #f #:wanted? #f)
+    (reg! 'extended-thermal-lance (and (eq? race 'Protoss) (>= (u# 'colossus) 1) (rb? 'robotics-bay)) #:band 'b2c2b #:u 528.0 #:extra? #f #:wanted? #f)
     (when zerg-anti-tank-comp-due?
-      (reg! 'brood-lord (and (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0) (> (unit-count-equivalent unit-counts 'corruptor) 0)) #:band 'b2c2b #:u 600.0 #:extra? #f #:wanted? #f)
-      (reg! 'viper (> (bldg-count-equivalent ready-bldg-counts 'hive) 0) #:band 'b2c2b #:u 575.0 #:extra? #f #:wanted? #f)
-      (reg! 'ravager (> (unit-count-equivalent unit-counts 'roach) 0) #:band 'b2c2b #:u 565.0 #:extra? #f #:wanted? #f)
-      (reg! 'baneling (>= (unit-count-equivalent unit-counts 'zergling) 2) #:band 'b2c2b #:u 555.0 #:extra? #f #:wanted? #f)
-      (reg! 'hydralisk (>= gas 50) #:band 'b2c2b #:u 525.0 #:extra? #f #:wanted? #f)
-      (reg! 'roach (< (unit-count-equivalent unit-counts 'roach) 8) #:band 'b2c2b #:u 520.0 #:extra? #f #:wanted? #f))
+      (reg! 'roach-warren #t #:extra? (and (rb? 'spawning-pool) (= (tb# 'roach-warren) 0)))
+      (reg! 'brood-lord #t #:extra? (and (rb? 'greater-spire) (u? 'corruptor)) #:band 'b2c2b #:u (and (rb? 'greater-spire) (u? 'corruptor) 600.0))
+      (reg! 'viper #t #:extra? (rb? 'hive) #:band 'b2c2b #:u (and (rb? 'hive) 575.0))
+      (reg! 'ravager #t #:extra? (and (rb? 'roach-warren) (u? 'roach)) #:band 'b2c2b #:u (and (u? 'roach) 565.0))
+      (reg! 'baneling #t #:extra? (and (rb? 'baneling-nest) (>= (u# 'zergling) 2)) #:band 'b2c2b #:u (and (>= (u# 'zergling) 2) 555.0))
+      (reg! 'hydralisk #t #:extra? (rb? 'hydralisk-den) #:band 'b2c2b #:u (and (>= gas 50) 525.0))
+      (reg! 'roach #t #:extra? (rb? 'roach-warren) #:band 'b2c2b #:u (and (< (u# 'roach) 8) 520.0)))
     (when zerg-excess-gas-spend-due?
-      (reg! 'ravager (> (unit-count-equivalent unit-counts 'roach) 0) #:band 'b2c2b #:u 545.0 #:extra? #f #:wanted? #f)
-      (reg! 'baneling (and (> (bldg-count-equivalent ready-bldg-counts 'baneling-nest) 0) (>= (unit-count-equivalent unit-counts 'zergling) 2)) #:band 'b2c2b #:u 540.0 #:extra? #f #:wanted? #f)
-      (reg! 'mutalisk (or (> (bldg-count-equivalent ready-bldg-counts 'spire) 0) (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0)) #:band 'b2c2b #:u 538.0 #:extra? #f #:wanted? #f)
-      (reg! 'corruptor (and (not zerg-corruptor-capped?) (or (> (bldg-count-equivalent ready-bldg-counts 'spire) 0) (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0)) (or eff-req-aa? enemy-cap-air? keep-spire-aa? (>= gas 800))) #:band 'b2c2b #:u 536.0 #:extra? #f #:wanted? #f)) ; governor-param: gas dump at extreme surplus
+      (reg! 'ravager (u? 'roach) #:band 'b2c2b #:u 545.0 #:extra? #f #:wanted? #f)
+      (reg! 'baneling (and (rb? 'baneling-nest) (>= (u# 'zergling) 2)) #:band 'b2c2b #:u 540.0 #:extra? #f #:wanted? #f)
+      (reg! 'mutalisk (spire-ready?) #:band 'b2c2b #:u 538.0 #:extra? #f #:wanted? #f)
+      (reg! 'corruptor (and (not zerg-corruptor-capped?) (spire-ready?) (or eff-req-aa? enemy-cap-air? keep-spire-aa? (>= gas 800))) #:band 'b2c2b #:u 536.0 #:extra? #f #:wanted? #f)) ; governor-param: gas dump at extreme surplus
     (reg! 'stalker (and protoss-gas-rich-suppress-zealot? (or (not (hash? open-facility-slots)) (> open-gw-slots-live 0))) #:band 'b2c2b #:u 522.0 #:extra? #f #:wanted? #f)
     (reg! 'starport terran-first-starport-due? #:band 'b2c2b
-          #:u (if (or (not (eq? enemy-race 'Terran)) (>= (bldg-count-equivalent total-bldg-counts 'factory-techlab) 1)) 552.0 520.0) #:esc? terran-starport-escrow-ok?)
+          #:u (if (or (not (eq? enemy-race 'Terran)) (>= (tb# 'factory-techlab) 1)) 552.0 520.0) #:esc? terran-starport-escrow-ok?)
     (reg! 'marine terran-early-marine-pump-due? #:band 'b2c2b #:u 515.0)
     (when zerg-midgame-army-floor-due?
-      (reg! 'hydralisk (and (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0) (>= gas 50)) #:band 'b2c2b #:u 518.0 #:extra? #f #:wanted? #f)
-      (reg! 'baneling (and (> (bldg-count-equivalent ready-bldg-counts 'baneling-nest) 0) (>= (unit-count-equivalent unit-counts 'zergling) 2) (>= gas 25)) #:band 'b2c2b #:u 516.0 #:extra? #f #:wanted? #f)
-      (reg! 'roach (and (> (bldg-count-equivalent ready-bldg-counts 'roach-warren) 0) (>= gas 25)) #:band 'b2c2b #:u 515.0 #:extra? #f #:wanted? #f))
+      (reg! 'hydralisk (rb? 'hydralisk-den) #:extra? (>= gas 50) #:band 'b2c2b #:u (and (>= gas 50) 518.0))
+      (reg! 'baneling (and (rb? 'baneling-nest) (>= (u# 'zergling) 2)) #:extra? (>= gas 25) #:band 'b2c2b #:u (and (>= gas 25) 516.0))
+      (reg! 'roach (rb? 'roach-warren) #:extra? (>= gas 25) #:band 'b2c2b #:u (and (>= gas 25) 515.0)))
     (reg! 'extractor zerg-midgame-extractor-due? #:band 'b2c2b #:u 505.0 #:esc? #t)
     (reg! 'robotics-facility protoss-2base-robo-due? #:band 'b2c2b #:u (if (eq? enemy-race 'Zerg) 548.0 505.0) #:esc? #t)
     (reg! 'factory terran-first-factory-due? #:band 'b2c2b #:u 505.0 #:esc? #t)
     (reg! 'high-templar (or protoss-midgame-ht-due? protoss-gas-sink-ht-due?) #:band 'b2c2b
           #:u (cond [protoss-gas-sink-ht-due? 535.0]
-                    [(and (= (unit-count-equivalent unit-counts 'colossus) 0) (= (unit-count-equivalent unit-counts 'disruptor) 0)
-                          (< (+ (unit-count-equivalent unit-counts 'high-templar) (unit-count-equivalent unit-counts 'archon)) 2)) 560.0]
+                    [(and (= (u# 'colossus) 0) (= (u# 'disruptor) 0) (< (+ (u# 'high-templar) (u# 'archon)) 2)) 560.0]
                     [else 498.0]))
     (reg! 'hydralisk-den zerg-zvz-midgame-hydraden-due? #:band 'b2c2b #:u 560.0 #:esc? #t)
     (reg! 'stimpack terran-fast-stimpack-due? #:band 'b2c2b #:u 605.0 #:esc? (>= gas 75))
@@ -13710,9 +12214,53 @@
           #:u (cond [(or (>= workers 44) under-attack? (> enemy-threat-supply 0)) 496.0] ; pro-data: 2-base saturated worker count
                     [(>= open-gw-slots-live 2) 488.0] [else 482.0]))
     (reg! 'queen zerg-early-pro-queen-due?
+          #:band 'b2c2b #:u (and (not step-queen-defer-for-first-lings?)
+                                 (not (and zerg-unwalled-speedling-punish-due? (>= step-cur-queens 2)))
+                                 518.0)
           #:esc? (and (not step-queen-defer-for-first-lings?) (not queen-non-blocking-now?)
                       (or (>= minerals 150) zerg-early-peaceful-queen-window? ; physics: Queen 150M cost
                           (and (< step-cur-queens (max 1 active-bases)) (< open-larva-cnt 3) (>= minerals 75)))))
+    ;; Terran OC priority, Protoss anti-Reaper GW#2, steady macro / crisis-defer / Zerg bank dump extras
+    (let* ([oc-extra? (and (eq? race 'Terran) (rb? 'barracks)
+                           (> (+ (hash-ref ready-bldg-counts 'command-center 0) (hash-ref ready-bldg-counts 'command-center-flying 0)) 0)
+                           (< (tb# 'orbital-command) (min 3 (max 1 active-bases))))]
+           [oc-prio? (and oc-extra? (>= workers 16) (not terran-early-reaper2-defer-oc-cc?) ; physics: 1-base mineral saturation
+                          (not under-early-rush-crisis?) (not terran-early-rush-hold?) (not under-attack?)
+                          (<= enemy-threat-supply army-supply) (not natural-exp-window?))])
+      (reg! 'orbital-command oc-extra? #:band 'b2c2b #:u (and oc-prio? 512.0) #:esc? oc-prio? #:wanted? #f))
+    (reg! 'gateway (and protoss-anti-reaper-macro-active? (< (total-gw#) 2)) #:band 'b2c2b #:u 504.0 #:wanted? #f)
+    (reg! 'factory (and (eq? race 'Terran) (= (tb# 'factory) 0) (rb? 'barracks) (>= gas 75) (>= total-townhalls-incl-pending 2)) #:wanted? #f)
+    (reg! race-expand-sym overdue-1base-expand? #:wanted? #f)
+    (when (and (eq? race 'Zerg) (not under-early-rush-crisis?)
+               (or (and (>= minerals 600) (>= gas 50)) zerg-high-bank-or-larva-overflow? zerg-excess-gas-spend-due?)) ; governor-param: high-bank larva dump
+      (reg! 'hydralisk (and (rb? 'hydralisk-den) (>= gas 50)) #:wanted? #f)
+      (when (and (spire-ready?) (>= gas 100)) ; physics: Muta/Corruptor 100G cost
+        (reg! 'corruptor (and (not zerg-corruptor-capped?) (or eff-req-aa? enemy-cap-air? keep-spire-aa?)) #:wanted? #f)
+        (reg! 'mutalisk #t #:wanted? #f))
+      (when (and (rb? 'roach-warren) (>= gas 25))
+        (reg! 'ravager (and (u? 'roach) (>= gas 75)) #:wanted? #f)
+        (reg! 'roach #t #:wanted? #f))
+      (reg! 'baneling (and (rb? 'baneling-nest) (>= (u# 'zergling) 2) (>= gas 25)) #:wanted? #f)
+      (reg! 'zergling (and (rb? 'spawning-pool)
+                           (or (>= minerals 800) ; governor-param: extreme mineral surplus zergling flush
+                               (and (>= minerals 400) (hash? open-facility-slots) (>= open-larva-cnt 8)) ; governor-param: larva overflow flush
+                               (and zerg-no-aa-high-bank-combat-fallback? (= (rb# 'roach-warren) 0)))) #:wanted? #f))
+    (when crisis-defer?
+      (case race
+        [(Zerg) (when (rb? 'spawning-pool)
+                  (reg! 'queen #t #:wanted? #f)
+                  (reg! 'spine-crawler (and severe-crisis-static-def? (< (tb# 'spine-crawler) 2)) #:wanted? #f))
+                (when (rb? 'roach-warren)
+                  (reg! 'roach #t #:wanted? #f)
+                  (reg! 'ravager (u? 'roach) #:wanted? #f))]
+        [(Protoss) (when (rb? 'cybernetics-core)
+                     (reg! 'stalker #t #:wanted? #f)
+                     (reg! 'shield-battery (and severe-crisis-static-def? (< (tb# 'shield-battery) 2)) #:wanted? #f))
+                   (reg! 'immortal (rb? 'robotics-facility) #:wanted? #f)
+                   (reg! 'zealot (and (not pvt-fast-kiter-threat?) (> (ready-gw#) 0)) #:wanted? #f)]
+        [else (reg! 'siege-tank (rb? 'factory-techlab) #:wanted? #f)
+              (reg! 'marauder (rb? 'barracks-techlab) #:wanted? #f)
+              (reg! 'bunker (and severe-crisis-static-def? (rb? 'barracks) (< (tb# 'bunker) 2)) #:wanted? #f)]))
     ;; Expansion & misc steady-macro forced symbols
     (reg! 'hatchery (or zerg-3rd-hatch-pro-due? zerg-4th-hatch-pro-due? zerg-5th-6th-hatch-anti-turtle-due? zerg-late-low-min-high-gas-3rd-hatch-due?))
     (reg! 'nexus (or pvp-nat-escrow-committed? protoss-l86-late-nexus-due? protoss-3rd-nexus-pro-due? protoss-3rd-nexus-oversat-urgent?))
@@ -13727,185 +12275,71 @@
   (register-siege-t3-counter-regime!)
   (register-steady-macro-regime!)
 
+  (define (step-zerg-2base-t15-blocked? s [extra-rw 0] [extra-bn 0])
+    (and zerg-2base-second-t15-tech-blocked?
+         (or (and (not zerg-2base-rw-allowed-with-bn?) (eq? s 'roach-warren) (> (+ (tb# 'baneling-nest) extra-bn) 0))
+             (and (not zerg-anti-bio-baneling-nest-due?) (eq? s 'baneling-nest) (> (+ (tb# 'roach-warren) extra-rw) 0)))))
+  (define step-spore-crawler-cap
+    (min (max 1 active-bases)
+         (max 1 desired-spores
+              (if zerg-zvt-banshee-aa-rush? (min 3 (max 1 active-bases)) 0)
+              (if (or zerg-zvp-proactive-spore-due? zerg-reactive-cloak-spore-due?
+                      (and enemy-cloaked-threat-active? (= (u# 'overseer) 0)))
+                  (min 2 (max 1 active-bases)) 0))))
+  (define step-forge-cap (if (or (< active-bases 3) enemy-air-dominant? (< army-supply 30)) 1 2))
+  (define (step-terran-reaper-defer-tech? s #:include-ground-rush? [inc-gr? #t])
+    (and (or (and inc-gr? terran-early-ground-rush-survival-due? (>= enemy-reaper-cnt 3))
+             terran-early-tvt-mass-reaper-defer-tech?)
+         (or (memq s '(engineering-bay factory-techlab barracks-techlab armory))
+             (and terran-early-tvt-mass-reaper-defer-tech?
+                  (or (and (eq? s 'factory) (>= (tb# 'factory) 1))
+                      (and (eq? s 'barracks-reactor)
+                           (not (and terran-rush-survival-rax-reactor-due? (>= minerals 150))))))))) ; physics: Reactor(50M) + reserve
+  (define (step-shared-defer-blocked? s)
+    (or (zerg-zvz-heavy-roach-deferred-sym? s)
+        (terran-early-reaper2-deferred-sym? s)
+        (pvp-nat-deferred-bldg-sym? s)
+        (and protoss-robo-bay-unsafe-defer? (eq? s 'robotics-bay))
+        (and zerg-banshee-suppress-ground-t15-tech? (memq s '(roach-warren baneling-nest)))
+        (zerg-banshee-defer-ground-gas-sym? s)
+        (terran-confirmed-cloak-defer-prod-sym? s)
+        (and protoss-5th-plus-nexus-capped? (eq? s 'nexus))
+        (protoss-banshee-hard-block-sym? s)))
+
   (define extra-syms
     (remove-duplicates
      (filter (lambda (s)
-               (and s (symbol? s) (sg-unit-allowed? s)
-                    (not (hash-has-key? existing-id-norms-ht (normalize-brain-sym s)))
-                    (lookup-sc2-tech-node s)
-                    (or (and (emergency-cloak-det-boost-info (normalize-brain-sym s)) #t)
-                        (and protoss-anti-reaper-macro-active? (eq? (normalize-brain-sym s) 'gateway)
-                             (< (+ (bldg-count-equivalent total-bldg-counts 'gateway) (bldg-count-equivalent total-bldg-counts 'warp-gate)) 2))
-                        (and (not (crisis-deferred-sym? (normalize-brain-sym s) crisis-defer?
-                                                        #:defer-stargate? defer-stargate?
-                                                        #:keep-ship-weapons? ship-weap-due?
-                                                        #:keep-spire-aa? keep-spire-aa?
-                                                        #:keep-lair-aa? (or keep-lair-aa? zerg-zvt-early-lair-due?)))
-                             (not (and protoss-forge-gated-off? (eq? (normalize-brain-sym s) 'forge)))))
-                    (not (and zerg-2base-second-t15-tech-blocked?
-                              (or (and (not zerg-2base-rw-allowed-with-bn?) (eq? (normalize-brain-sym s) 'roach-warren)
-                                       (> (bldg-count-equivalent total-bldg-counts 'baneling-nest) 0))
-                                  (and (not zerg-anti-bio-baneling-nest-due?) (eq? (normalize-brain-sym s) 'baneling-nest)
-                                       (> (bldg-count-equivalent total-bldg-counts 'roach-warren) 0)))))
-                    (not (and zerg-step-t3-on? (zerg-t3-obsolete-unbuilt? s total-bldg-counts)))
-                    (not (and (eq? (normalize-brain-sym s) 'spore-crawler) (>= (bldg-count-equivalent total-bldg-counts 'spore-crawler) (max 1 active-bases))))
-                    (not (and (eq? (normalize-brain-sym s) 'corruptor) zerg-corruptor-capped?))
-                    (not (and terran-maxed-suppress-extra-prod? (memq (normalize-brain-sym s) '(factory starport))
-                              (>= (bldg-count-equivalent total-bldg-counts (normalize-brain-sym s)) 1)))
-                    (not (and (eq? (normalize-brain-sym s) 'barracks)
-                              (or terran-rax-hard-cap-reached?
-                                  (and terran-tvt-rax-cap-for-tanks? (>= (bldg-count-equivalent total-bldg-counts 'barracks) 2)))))
-                    (not (zero-worker-suppressed-bldg? (normalize-brain-sym s)
-                                                       (if (memq (normalize-brain-sym s) '(supply-depot pylon overlord)) 'supply 'other) #f))
-                    (or (not (step-already-satisfied? s))
-                        (and protoss-pvt-2nd-robo-due? (eq? (normalize-brain-sym s) 'robotics-facility)))))
+               (let ([ns (and (symbol? s) (normalize-brain-sym s))])
+                 (and ns (sg-unit-allowed? s)
+                      (not (hash-has-key? existing-id-norms-ht ns))
+                      (lookup-sc2-tech-node s)
+                      (or (and (emergency-cloak-det-boost-info ns) #t)
+                          (and protoss-anti-reaper-macro-active? (eq? ns 'gateway) (< (total-gw#) 2))
+                          (and (not (crisis-deferred-sym? ns crisis-defer?
+                                                          #:defer-stargate? defer-stargate?
+                                                          #:keep-ship-weapons? ship-weap-due?
+                                                          #:keep-spire-aa? keep-spire-aa?
+                                                          #:keep-lair-aa? (or keep-lair-aa? zerg-zvt-early-lair-due?)))
+                               (not (and protoss-forge-gated-off? (eq? ns 'forge)))))
+                      (not (step-zerg-2base-t15-blocked? ns))
+                      (not (and zerg-step-t3-on? (zerg-t3-obsolete-unbuilt? s total-bldg-counts)))
+                      (not (and (eq? ns 'spore-crawler) (>= (tb# 'spore-crawler) (max 1 active-bases))))
+                      (not (and (eq? ns 'corruptor) zerg-corruptor-capped?))
+                      (not (and terran-maxed-suppress-extra-prod? (memq ns '(factory starport)) (>= (tb# ns) 1)))
+                      (not (and (eq? ns 'barracks)
+                                (or terran-rax-hard-cap-reached? (and terran-tvt-rax-cap-for-tanks? (>= (tb# 'barracks) 2)))))
+                      (not (and (memq ns SC2-SINGLETON-TECH-BUILDINGS) (not (eq? ns 'cybernetics-core)) (singleton-tech-exists? ns)))
+                      (not (zero-worker-suppressed-bldg? ns (if (memq ns '(supply-depot pylon overlord)) 'supply 'other) #f))
+                      (or (not (step-already-satisfied? s))
+                          (and protoss-pvt-2nd-robo-due? (eq? ns 'robotics-facility))))))
              (append (reverse regime-extra-rev)
                      emergency-rush-syms
-                     (if (or enemy-cloaked-threat-active? protoss-anti-dt-or-prism-obs1-urgent?)
-                         (filter (lambda (s) (and (emergency-cloak-det-boost-info s) #t))
-                                 (case race
-                                   [(Protoss) '(observer photon-cannon robotics-facility forge)]
-                                   [(Zerg)    '(overseer lair spore-crawler)]
-                                   [(Terran)  '(raven missile-turret orbital-command engineering-bay)]
-                                   [else      '()]))
-                         '())
-                     (if protoss-phoenix-closure-needed?
-                         (filter (lambda (s) (and (protoss-phoenix-closure-finisher-u s) #t))
-                                 '(tempest void-ray immortal stalker zealot))
-                         '())
-                     (if protoss-early-flood-idle-bank-break? '(shield-battery gateway cybernetics-core pylon) '())
-                     (if zerg-zvz-heavy-roach-unit-due?
-                         (if (>= (unit-count-equivalent unit-counts 'roach) 4) '(ravager roach) '(roach)) '())
-                     (if (and tvz-early-wall-marine-before-cc-escrow? (< minerals 400) ; physics: CC 400M bank check
-                              (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0))
-                         '(marine supply-depot) '())
-                     (if zerg-anti-tank-comp-due?
-                         (append (if (and (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0) (= (bldg-count-equivalent total-bldg-counts 'roach-warren) 0)) '(roach-warren) '())
-                                 (if (> (bldg-count-equivalent ready-bldg-counts 'roach-warren) 0) (if (> (unit-count-equivalent unit-counts 'roach) 0) '(ravager roach) '(roach)) '())
-                                 (if (and (> (bldg-count-equivalent ready-bldg-counts 'baneling-nest) 0) (>= (unit-count-equivalent unit-counts 'zergling) 2)) '(baneling) '())
-                                 (if (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0) '(hydralisk) '())
-                                 (if (> (bldg-count-equivalent ready-bldg-counts 'hive) 0) '(viper) '())
-                                 (if (and (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0) (> (unit-count-equivalent unit-counts 'corruptor) 0)) '(brood-lord) '()))
-                         '())
-                     (if (and protoss-anti-reaper-macro-active?
-                              (< (+ (bldg-count-equivalent total-bldg-counts 'gateway) (bldg-count-equivalent total-bldg-counts 'warp-gate)) 2))
-                         '(gateway) '())
-                     (if zerg-midgame-army-floor-due?
-                         (append (if (and (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0) (>= gas 50)) '(hydralisk) '())
-                                 (if (and (> (bldg-count-equivalent ready-bldg-counts 'baneling-nest) 0) (>= (unit-count-equivalent unit-counts 'zergling) 2) (>= gas 25)) '(baneling) '())
-                                 (if (and (> (bldg-count-equivalent ready-bldg-counts 'roach-warren) 0) (>= gas 25)) '(roach) '()))
-                         '())
-                     (if (and (eq? race 'Terran) (= (bldg-count-equivalent total-bldg-counts 'factory) 0)
-                              (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0) (>= gas 75) (>= total-townhalls-incl-pending 2))
-                         '(factory) '())
-                     (if early-rush-override-active?
-                         (append (if (= (bldg-count-equivalent total-bldg-counts early-rush-root-sym) 0) (list early-rush-root-sym) '())
-                                 (if root-combat-facility-ready?
-                                     (append (list early-rush-core-unit-sym)
-                                             (if (and (< (bldg-count-equivalent total-bldg-counts early-rush-def-bldg-sym) 1)
-                                                      (or (>= army-supply 2) (>= minerals 150))) ; physics: def bldg(100M) + unit(50M)
-                                                 (list early-rush-def-bldg-sym) '()))
-                                     '()))
-                         '())
-                     (if (and protoss-early-rush-zealot-first?
-                              (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway) (bldg-count-equivalent ready-bldg-counts 'warp-gate)) 0))
-                         '(zealot) '())
-                     (if terran-early-rush-hold?
-                         (append (if (and (not early-worker-rush-active?) (< (bldg-count-equivalent total-bldg-counts 'supply-depot) 2)) '(supply-depot) '())
-                                 (if (and (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0) (< (unit-count-equivalent unit-counts 'marine) 6)) '(marine) '()))
-                         '())
-                     (if early-worker-rush-active?
-                         (case race
-                           [(Zerg) (append (if (= (bldg-count-equivalent total-bldg-counts 'spawning-pool) 0) '(spawning-pool) '())
-                                           (if (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-                                               (append '(zergling) (if (< (bldg-count-equivalent total-bldg-counts 'spine-crawler) 1) '(spine-crawler) '())) '()))]
-                           [(Terran) (append (if (= (bldg-count-equivalent total-bldg-counts 'supply-depot) 0) '(supply-depot) '())
-                                             (if (and (= (bldg-count-equivalent total-bldg-counts 'barracks) 0)
-                                                      (> (+ (bldg-count-equivalent ready-bldg-counts 'supply-depot) (bldg-count-equivalent ready-bldg-counts 'supply-depot-lowered)) 0)) '(barracks) '())
-                                             (if (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0) '(marine) '()))]
-                           [(Protoss) (append (if (= (bldg-count-equivalent total-bldg-counts 'pylon) 0) '(pylon) '())
-                                              (if (and (= (+ (bldg-count-equivalent total-bldg-counts 'gateway) (bldg-count-equivalent total-bldg-counts 'warp-gate)) 0)
-                                                       (> (bldg-count-equivalent ready-bldg-counts 'pylon) 0)) '(gateway) '())
-                                              (if (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway) (bldg-count-equivalent ready-bldg-counts 'warp-gate)) 0) '(zealot) '()))]
-                           [else '()])
-                         '())
-                     (if (and zvz-early-ling-wave2-hold? (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0))
-                         (append '(zergling)
-                                 (if (= (bldg-count-equivalent total-bldg-counts 'spine-crawler) 0) '(spine-crawler) '())
-                                 (if (= (unit-count-equivalent unit-counts 'queen) 0) '(queen) '()))
-                         '())
-                     (if zvz-early-ling-defense-due?
-                         (append (if (= (bldg-count-equivalent total-bldg-counts 'spawning-pool) 0) '(spawning-pool) '())
-                                 (if (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-                                     (append (if (< (unit-count-equivalent unit-counts 'zergling) 8) '(zergling) '())
-                                             (if (< (bldg-count-equivalent total-bldg-counts 'spine-crawler) 1) '(spine-crawler) '())) '()))
-                         '())
-                     (if early-ling-rush-defense-active?
-                         (filter (lambda (s) (and (early-ling-rush-boost-info s) #t))
-                                 (case race [(Zerg) '(spawning-pool zergling spine-crawler)] [(Terran) '(barracks marine bunker)] [(Protoss) '(gateway zealot adept shield-battery)] [else '()]))
-                         '())
-                     (if (or early-proxy-marauder-rush-active? terran-tvt-early-mass-marauder-hold?)
-                         (filter (lambda (s) (and (early-proxy-marauder-boost-info s) #t))
-                                 (case race [(Terran) '(siege-tank bunker factory-techlab barracks factory marine marauder)] [(Protoss) '(immortal robotics-facility shield-battery stalker zealot)] [else '()]))
-                         '())
-                     (if (and (eq? race 'Zerg) (not under-early-rush-crisis?)
-                              (or (and (>= minerals 600) (>= gas 50)) zerg-high-bank-or-larva-overflow? zerg-excess-gas-spend-due?)) ; governor-param: high-bank larva dump
-                         (append (if (and (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0) (>= gas 50)) '(hydralisk) '())
-                                 (if (and (or (> (bldg-count-equivalent ready-bldg-counts 'spire) 0) (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0)) (>= gas 100)) ; physics: Muta/Corruptor 100G cost
-                                     (if (and (not zerg-corruptor-capped?) (or eff-req-aa? enemy-cap-air? keep-spire-aa?)) '(corruptor mutalisk) '(mutalisk)) '())
-                                 (if (and (> (bldg-count-equivalent ready-bldg-counts 'roach-warren) 0) (>= gas 25))
-                                     (if (and (> (unit-count-equivalent unit-counts 'roach) 0) (>= gas 75)) '(ravager roach) '(roach)) '())
-                                 (if (and (> (bldg-count-equivalent ready-bldg-counts 'baneling-nest) 0) (>= (unit-count-equivalent unit-counts 'zergling) 2) (>= gas 25)) '(baneling) '())
-                                 (if (and (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-                                          (or (>= minerals 800) ; governor-param: extreme mineral surplus zergling flush
-                                              (and (>= minerals 400) (hash? open-facility-slots) (>= open-larva-cnt 8)) ; governor-param: larva overflow flush
-                                              (and zerg-no-aa-high-bank-combat-fallback? (= (bldg-count-equivalent ready-bldg-counts 'roach-warren) 0))))
-                                     '(zergling) '()))
-                         '())
-                     (if (and (eq? race 'Protoss) under-early-rush-crisis? (not pvz-early-ling-zealot-pump?)
-                              (not (and early-worker-rush-active? (< (unit-count-equivalent unit-counts 'zealot) 2)))
-                              root-combat-facility-ready? (= (bldg-count-equivalent total-bldg-counts 'cybernetics-core) 0))
-                         '(cybernetics-core) '())
-                     (if (and (eq? race 'Zerg) (or under-early-rush-crisis? under-attack? (> enemy-threat-supply 0))
-                              (>= workers 2) (= (bldg-count-equivalent total-bldg-counts 'spawning-pool) 0))
-                         '(spawning-pool) '())
-                     (if crisis-defer?
-                         (case race
-                           [(Zerg) (append (if (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-                                               (append '(queen) (if (and severe-crisis-static-def? (< (bldg-count-equivalent total-bldg-counts 'spine-crawler) 2)) '(spine-crawler) '())) '())
-                                           (if (> (bldg-count-equivalent ready-bldg-counts 'roach-warren) 0) (if (> (unit-count-equivalent unit-counts 'roach) 0) '(roach ravager) '(roach)) '()))]
-                           [(Protoss) (append (if (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-                                                  (if (and severe-crisis-static-def? (< (bldg-count-equivalent total-bldg-counts 'shield-battery) 2)) '(stalker shield-battery) '(stalker)) '())
-                                              (if (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0) '(immortal) '())
-                                              (if (and (not pvt-fast-kiter-threat?) (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway) (bldg-count-equivalent ready-bldg-counts 'warp-gate)) 0)) '(zealot) '()))]
-                           [else (append (if (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0) '(siege-tank) '())
-                                         (if (> (bldg-count-equivalent ready-bldg-counts 'barracks-techlab) 0) '(marauder) '())
-                                         (if (and severe-crisis-static-def? (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0) (< (bldg-count-equivalent total-bldg-counts 'bunker) 2)) '(bunker) '()))])
-                         '())
-                     (if (and (eq? race 'Zerg) enemy-cap-air?)
-                         (append (if (and (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0) (< (unit-count-equivalent unit-counts 'queen) desired-queens)) '(queen) '())
-                                 (if (and has-lair-or-hive-ready? (= (bldg-count-equivalent total-bldg-counts 'spire) 0) (= (bldg-count-equivalent total-bldg-counts 'greater-spire) 0)) '(spire) '())
-                                 (if (or (> (bldg-count-equivalent ready-bldg-counts 'spire) 0) (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0))
-                                     (append (if (< (unit-count-equivalent unit-counts 'corruptor) (zerg-enemy-capital-air-corruptor-cap enemy-u-counts eff-req-aa? enemy-race)) '(corruptor) '()) '(zerg-flyer-armor-1)) '())
-                                 (if (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0) '(hydralisk) '()))
-                         '())
-                     (if (and (eq? race 'Terran) enemy-cap-air? (or enemy-cap-air-ground-aa? (> (bldg-count-equivalent total-bldg-counts 'factory-techlab) 0))
-                              (> (bldg-count-equivalent ready-bldg-counts 'factory) 0) (= (bldg-count-equivalent total-bldg-counts 'armory) 0))
-                         '(armory) '())
-                     (if (and (eq? race 'Terran) enemy-cap-air? (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0)
-                              has-ready-armory? (< (unit-count-equivalent unit-counts 'thor) desired-thors))
-                         '(thor) '())
-                     (if (and (eq? race 'Terran) (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-                              (> (+ (hash-ref ready-bldg-counts 'command-center 0) (hash-ref ready-bldg-counts 'command-center-flying 0)) 0)
-                              (< (bldg-count-equivalent total-bldg-counts 'orbital-command) (min 3 (max 1 active-bases))))
-                         '(orbital-command) '())
-                     (if overdue-1base-expand? (list race-expand-sym) '())
                      repaired-prereqs
                      plan-translated-syms
                      (if bo-goal-sym (list bo-goal-sym) '())
                      (if (and sg-upg-escalation? (not crisis-defer?) (symbol? sg-desired-upg-bay-sym)
-                              (< (bldg-count-equivalent total-bldg-counts sg-desired-upg-bay-sym) sg-desired-upg-bays)
-                              (or (= (bldg-count-equivalent total-bldg-counts sg-desired-upg-bay-sym) 0) (not (hash? open-facility-slots))
+                              (< (tb# sg-desired-upg-bay-sym) sg-desired-upg-bays)
+                              (or (= (tb# sg-desired-upg-bay-sym) 0) (not (hash? open-facility-slots))
                                   (>= army-supply 12) (>= active-bases 3) (>= minerals 300))) ; governor-param: surplus bank upgrade bay
                          (list sg-desired-upg-bay-sym) '())
                      (if (and sg-counter-inject-active? (not crisis-defer?))
@@ -13920,12 +12354,12 @@
                                (filter (lambda (u) (not (speculative-late-tech-unit-deferred? u ready-bldg-counts total-bldg-counts))) (hash-keys sg-rec-units))
                                (hash-keys sg-rec-units)))
                          '())
-                     (if opp-cap-air-override? (slice15-cap-air-extra-syms race ready-bldg-counts unit-counts) '())
+                     (if opp-cap-air-override? (slice15-cap-air-extra-syms race ready-bldg-counts unit-counts total-bldg-counts) '())
                      (case loss-recovery-mode
                        [(worker-loss-recovery)
                         (append (list slice15-worker-sym)
-                                (cond [(and (eq? race 'Zerg) (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0) (< (unit-count-equivalent unit-counts 'queen) desired-queens)) '(queen)]
-                                      [(and (eq? race 'Terran) (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0) (< (bldg-count-equivalent total-bldg-counts 'orbital-command) active-bases)) '(orbital-command)]
+                                (cond [(and (eq? race 'Zerg) (rb? 'spawning-pool) (< (u# 'queen) desired-queens)) '(queen)]
+                                      [(and (eq? race 'Terran) (rb? 'barracks) (< (tb# 'orbital-command) active-bases)) '(orbital-command)]
                                       [else '()])
                                 (if lr-boost-static-def?
                                     (filter (lambda (sd) (and (or (not (memq sd '(spore-crawler missile-turret photon-cannon))) eff-req-aa? eff-req-det?)
@@ -13948,8 +12382,8 @@
                                        (< total-gas-bldgs (* 2 (max 1 active-bases))) (not (and bo-raw-goal (<= (pro-bo-goal-min-supply bo-raw-goal) 19)))))
                               (gas-building-cap-ok? total-gas-bldgs active-bases) (>= workers 14) (not early-zero-army-attack?)
                               (or (not (hash? open-facility-slots)) (eq? race 'Zerg)
-                                  (and (eq? race 'Terran) (> (bldg-count-equivalent total-bldg-counts 'barracks) 0))
-                                  (and (eq? race 'Protoss) (> (bldg-count-equivalent total-bldg-counts 'gateway) 0))))
+                                  (and (eq? race 'Terran) (tb? 'barracks))
+                                  (and (eq? race 'Protoss) (tb? 'gateway))))
                          (list gas-bldg-sym) '())))
      eq?))
 
@@ -14000,15 +12434,11 @@
                                   (not (eq? (pro-bo-goal-target-sym effective-bo-goal) 'spawning-pool))
                                   (>= (pro-bo-goal-min-supply effective-bo-goal) 16)))
                          (memq c-norm '(roach-warren extractor queen zergling)))]
-             [(Protoss) (or (and (eq? c-norm 'gateway)
-                                 (>= (bldg-count-equivalent total-bldg-counts 'gateway) 1))
-                            (and (eq? c-norm 'photon-cannon)
-                                 (>= (bldg-count-equivalent total-bldg-counts 'photon-cannon) 1))
-                            ;; L44/L46-P0-2a (`PvPNatDelay`): Never let T2 tech, Forge, Cannon #2+,
-                            ;; ShieldBattery, or extra Assimilator drain the 400M 1-base Natural Nexus bank!
+             [(Protoss) (or (and (eq? c-norm 'gateway) (>= (tb# 'gateway) 1))
+                            (and (eq? c-norm 'photon-cannon) (>= (tb# 'photon-cannon) 1))
                             (memq c-norm '(robotics-facility twilight-council forge stargate shield-battery))
                             (and (eq? c-norm 'assimilator)
-                                 (>= (bldg-count-equivalent total-bldg-counts 'assimilator)
+                                 (>= (tb# 'assimilator)
                                      (if (and (eq? enemy-race 'Protoss) (< minerals 200)) 2 1)))
                             (and (eq? cat 'tech-upgrade)
                                  (pair? act)
@@ -14016,16 +12446,11 @@
                             (and (eq? cat 'combat-unit)
                                  (memq c-norm '(zealot stalker adept sentry immortal))
                                  (>= army-supply 2)))]
-             [(Terran) (or (and (eq? c-norm 'barracks)
-                                (>= (bldg-count-equivalent total-bldg-counts 'barracks) 1))
+             [(Terran) (or (and (eq? c-norm 'barracks) (>= (tb# 'barracks) 1))
                            (and (eq? c-norm 'factory)
                                 (not terran-overdue-first-factory-unlock?))
-                           (and (eq? c-norm 'marine)
-                                (>= (unit-count-equivalent unit-counts 'marine) 1)))]
+                           (and (eq? c-norm 'marine) (>= (u# 'marine) 1)))]
              [else #f])))
-    ;; L47-P0-2b (`H2H #03 PvP` f=5092 `immortal@585` blew 275M while natural Probe walked):
-    ;; At >= 300M during unpressured 1-base natural expansion window (or PvP natural hold < 5600f),
-    ;; defer non-urgent combat units so natural Nexus/CC/Hatchery NEVER loses its 400M bank mid-walk!
     (define unpressured-nat-300m-unit-defer?
       (and (= active-bases 1)
            (<= total-townhalls-incl-pending 1)
@@ -14065,13 +12490,13 @@
            (<= active-bases 1)
            (< total-townhalls-incl-pending 2)
            (or (not (memq enemy-race '(Protoss Random)))
-               (and (< (bldg-count-equivalent total-bldg-counts 'gateway) 2)
+               (and (< (tb# 'gateway) 2)
                     (< workers 17)))
            (not under-early-rush-crisis?)
-           (>= (bldg-count-equivalent total-bldg-counts 'assimilator) 1)))
+           (>= (tb# 'assimilator) 1)))
     (define geyser-cap-ok?
       (or (not (memq id '(extractor refinery assimilator)))
-          (let ([cur-gas-bldgs (bldg-count-equivalent total-bldg-counts id)])
+          (let ([cur-gas-bldgs (tb# id)])
             (and (not early-ling-rush-defense-active?)
                  (not protoss-1base-2nd-gas-capped?)
                  (not (and (eq? race 'Protoss)
@@ -14082,18 +12507,12 @@
                                pvz-early-ling-flood-active?
                                (>= enemy-zergling-cnt 2)
                                (>= mirror-rush-prob 0.50))))
-                 ;; L40-P0-2c (`#04/#05` Protoss GasRich): Do not pull 3 more Probes onto Assimilator #3+
-                 ;; while already gas-rich (>=150G) and mineral-starved (<150M)!
                  (not (and (eq? race 'Protoss)
                            (eq? id 'assimilator)
                            (>= cur-gas-bldgs 2)
                            (>= gas 150)
                            (< minerals 150)))
-                 ;; L22-P0-2 (`#36/#6 PvZ`): Strictly gate Protoss Assimilator #1 behind Gateway #1
-                 ;; (Pro 14-Pylon -> 16-Gateway -> 17-Assimilator) across ALL Protoss openings!
-                 (or (not (eq? id 'assimilator))
-                     (> (bldg-count-equivalent total-bldg-counts 'gateway) 0))
-                 ;; L22-P0-2 (`#35 TvZ`): Defer Refinery #1 until wall SupplyDepot #2 starts!
+                 (or (not (eq? id 'assimilator)) (tb? 'gateway))
                  (not (and terran-tvz-wall-depot2-due? (eq? id 'refinery)))
                  (or (not supply-lockout-active?)
                      (>= minerals (+ (sc2-min-cost race-supply-sym 100)
@@ -14108,10 +12527,8 @@
                      (> cur-gas-bldgs 0)
                      (and bo-goal-sym (same-brain-sym? id bo-goal-sym))
                      (eq? id 'extractor)
-                     (and (eq? id 'refinery)
-                          (> (bldg-count-equivalent total-bldg-counts 'barracks) 0))
-                     (and (eq? id 'assimilator)
-                          (> (bldg-count-equivalent total-bldg-counts 'gateway) 0)))
+                     (and (eq? id 'refinery) (tb? 'barracks))
+                     (and (eq? id 'assimilator) (tb? 'gateway)))
                  (or (= cur-gas-bldgs 0)
                      (< gas (cond
                               [(>= active-bases 4) 650]
@@ -14124,12 +12541,10 @@
       (and (hash? open-facility-slots)
            (< minerals 250)
            (or (and (eq? id 'barracks)
-                    (>= (bldg-count-equivalent total-bldg-counts 'barracks)
-                        (cond [(>= active-bases 3) 8] [(>= active-bases 2) 5] [else 2]))
+                    (>= (tb# 'barracks) (cond [(>= active-bases 3) 8] [(>= active-bases 2) 5] [else 2]))
                     (>= (hash-ref open-facility-slots 'barracks 0) 2))
                (and (eq? id 'gateway)
-                    (>= (bldg-count-equivalent total-bldg-counts 'gateway)
-                        (cond [(>= active-bases 3) 8] [(>= active-bases 2) 6] [else 2]))
+                    (>= (tb# 'gateway) (cond [(>= active-bases 3) 8] [(>= active-bases 2) 6] [else 2]))
                     (>= (+ (hash-ref open-facility-slots 'gateway 0)
                            (hash-ref open-facility-slots 'warp-gate 0))
                         2)))))
@@ -14142,9 +12557,7 @@
                (eq? race 'Terran)
                (or (>= army-supply 18)
                    (and (>= active-bases 3) (>= workers 44) (>= army-supply 22))
-                   (and enemy-cap-air?
-                        (or enemy-cap-air-ground-aa?
-                            (> (bldg-count-equivalent total-bldg-counts 'factory-techlab) 0)))))
+                   (and enemy-cap-air? (or enemy-cap-air-ground-aa? (tb? 'factory-techlab)))))
           (and (memq id T3-TECH-STRUCT-SYMS)
                (t3-tech-authorized?
                 id
@@ -14175,31 +12588,23 @@
           (and (or under-early-rush-crisis? early-ling-rush-defense-active? under-attack? (> enemy-threat-supply 0))
                (>= workers 2)
                (or (and (eq? id 'spawning-pool)
-                        (= (bldg-count-equivalent total-bldg-counts 'spawning-pool) 0)
+                        (= (tb# 'spawning-pool) 0)
                         (>= minerals 200))
                    (and (eq? id 'spine-crawler)
-                        (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
+                        (rb? 'spawning-pool)
                         (>= minerals 100))))
           (and (>= workers 5)
                (or (>= workers 13)
                    overdue-1base-expand?
-                   (= (bldg-count-equivalent total-bldg-counts 'spawning-pool) 0)
+                   (= (tb# 'spawning-pool) 0)
                    (memq id '(spawning-pool spine-crawler spore-crawler))
-                   (and (eq? id 'extractor)
-                        (= (bldg-count-equivalent total-bldg-counts 'extractor) 0))))))
+                   (and (eq? id 'extractor) (= (tb# 'extractor) 0))))))
     (define nat-reserve-allows-2nd-fac?
       (or (not (memq id '(gateway barracks)))
-          (= (bldg-count-equivalent total-bldg-counts id) 0)
+          (= (tb# id) 0)
           early-ling-rush-defense-active?
-          (and protoss-anti-reaper-macro-active?
-               (eq? id 'gateway)
-               (< (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                     (bldg-count-equivalent total-bldg-counts 'warp-gate))
-                  2))
-          (and (eq? race 'Protoss)
-               (memq enemy-race '(Protoss Random))
-               (eq? id 'gateway)
-               (< (bldg-count-equivalent total-bldg-counts 'gateway) 2))
+          (and protoss-anti-reaper-macro-active? (eq? id 'gateway) (< (total-gw#) 2))
+          (and (eq? race 'Protoss) (memq enemy-race '(Protoss Random)) (eq? id 'gateway) (< (tb# 'gateway) 2))
           (<= nat-exp-min-reserve 0)
           (>= (- minerals nat-exp-min-reserve) (priority-candidate-min-cost c))))
     (define supply-lockout-allows-expand?
@@ -14248,7 +12653,6 @@
            (or (not (eq? cat 'expansion))
                slice15-base-loss-expand-now?
                (not (hash? open-facility-slots))
-               ;; W7-P0-3-belief (#34/#36): Never allow <2-base expansion re-escrow mid-rush!
                (and (< active-bases 2)
                     (not under-early-rush-crisis?)
                     (not early-ling-rush-defense-active?)
@@ -14272,7 +12676,6 @@
                step-post-t3-tech-expand-due?
                (and (not under-attack?)
                     (<= enemy-threat-supply (* 1.35 (max 10 army-supply)))
-                    ;; W4-P0-1a + L64 A2: Gate Protoss 3rd/4th Nexus on mid-tier tech + standing army
                     (or (not (eq? race 'Protoss))
                         (if (= active-bases 2)
                             (and (or has-protoss-mid-tech? (>= minerals 600))
@@ -14298,23 +12701,14 @@
                         (>= minerals 650)))))))
     (define csym (normalize-brain-sym id))
     (define suppressed-kiter-zealot?
-      (and pvt-fast-kiter-threat?
-           (eq? csym 'zealot)
-           (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)))
+      (and pvt-fast-kiter-threat? (eq? csym 'zealot) (rb? 'cybernetics-core)))
     (define suppressed-tvp-extra-rax?
-      (and suppress-tvp-extra-rax?
-           (eq? csym 'barracks)
-           (>= (bldg-count-equivalent total-bldg-counts 'barracks) 1)))
-    (define sentry-cap-ok?
-      (or (not (eq? csym 'sentry))
-          (< (unit-count-equivalent unit-counts 'sentry) 2)))
+      (and suppress-tvp-extra-rax? (eq? csym 'barracks) (>= (tb# 'barracks) 1)))
+    (define sentry-cap-ok? (or (not (eq? csym 'sentry)) (< (u# 'sentry) 2)))
     (define stalker-ling-swarm-cap-ok?
-      (or (not (eq? csym 'stalker))
-          (not protoss-pure-ling-swarm-rush?)
-          (< (unit-count-equivalent unit-counts 'stalker) 3)))
+      (or (not (eq? csym 'stalker)) (not protoss-pure-ling-swarm-rush?) (< (u# 'stalker) 3)))
     (define research-unit-prereq-ok?
-      (or (not (eq? csym 'extended-thermal-lance))
-          (>= (unit-count-equivalent unit-counts 'colossus) 1)))
+      (or (not (eq? csym 'extended-thermal-lance)) (>= (u# 'colossus) 1)))
     (and (not (wd-sym-on-cooldown? csym))
          (not suppressed-kiter-zealot?)
          (not suppressed-tvp-extra-rax?)
@@ -14336,325 +12730,111 @@
                    (< minerals 450)
                    (not (is-repaired-prereq? id))))
          (cond
-           [(and zero-townhall-rebuild-due? (eq? csym race-expand-sym))
-            #t]
-           [(and pvp-nat-escrow-committed? (eq? csym 'nexus))
-            #t]
-           [(and zerg-no-larva-supply-impossible? (eq? csym 'overlord))
-            #f]
-           [(emergency-cloak-det-boost-info csym)
-            #t]
-           [(and terran-tvt-marauder-concussive-due? (eq? csym 'concussive-shells))
-            #t]
-           [(and terran-reaper-oc1-unlock? (eq? csym 'orbital-command))
-            #t]
-           [(and protoss-anti-reaper-macro-active?
-                 (eq? csym 'gateway)
-                 (< (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                       (bldg-count-equivalent total-bldg-counts 'warp-gate))
-                    2))
-            #t]
-           [(zerg-cap-air-defer-gas-drain-sym? csym)
-            #f]
-           [(zerg-zvz-heavy-roach-deferred-sym? csym)
-            #f]
-           [(crisis-deferred-sym? csym crisis-defer?
-                                  #:defer-stargate? defer-stargate?
-                                  #:keep-ship-weapons? ship-weap-due?
-                                  #:keep-spire-aa? keep-spire-aa?
-                                  #:keep-lair-aa? (or keep-lair-aa? zerg-zvt-early-lair-due?))
-            #f]
-           [(and (eq? csym 'spore-crawler)
-                 (>= (bldg-count-equivalent total-bldg-counts 'spore-crawler) (max 1 active-bases)))
-            #f]
-           [(and (eq? csym 'corruptor) zerg-corruptor-capped?)
-            #f]
-           [(and terran-maxed-suppress-extra-prod?
-                 (memq csym '(factory starport))
-                 (>= (bldg-count-equivalent total-bldg-counts csym) 1))
-            #f]
-           [(and (eq? csym 'barracks)
-                 (or terran-rax-hard-cap-reached?
-                     (and terran-tvt-rax-cap-for-tanks?
-                          (>= (bldg-count-equivalent total-bldg-counts 'barracks) 2))))
-            #f]
-           [(zero-worker-suppressed-bldg? csym cat act)
-            #f]
-           [(and (eq? csym 'spire)
-                 (> (+ (bldg-count-equivalent total-bldg-counts 'spire)
-                       (bldg-count-equivalent total-bldg-counts 'greater-spire))
-                    0))
-            #f]
-           [(and (eq? csym 'cybernetics-core) protoss-cyber-core-capped?)
-            #f]
-           [(and (memq csym SC2-SINGLETON-TECH-BUILDINGS)
-                 (not (eq? csym 'cybernetics-core))
-                 (> (max (bldg-count-equivalent total-bldg-counts csym)
-                         (bldg-count-equivalent ready-bldg-counts csym))
-                    0))
-            #f]
-           [(and (eq? csym 'engineering-bay) terran-ebay-capped?)
-            #f]
-           [(terran-early-reaper2-deferred-sym? csym)
-            #f]
-           [(and (eq? csym 'medivac) terran-tvt-medivac-tank4-capped?)
-            #f]
-           [(protoss-colossus-core2-robo-block-sym? csym)
-            #f]
-           [(zerg-zvp-dt-defer-gas-sym? csym)
-            #f]
-           [(pvp-nat-deferred-bldg-sym? csym)
-            #f]
-           [(protoss-1base-nat-floor-deferred-sym? csym)
-            #f]
-           [(protoss-anti-reaper-deferred-sym? csym)
-            #f]
-           [(protoss-pvp-anti-phoenix-deferred-sym? csym)
-            #f]
-           [(protoss-dt-greedy-tech-deferred-sym? csym)
-            #f]
-           [(and terran-tvt-block-widow-mine? (eq? csym 'widow-mine))
-            #f]
-           [(and terran-tvt-no-hellion-wm? (memq csym '(widow-mine hellion)))
-            #f]
-           [(and (memq csym SC2-DUAL-CAP-TECH-BUILDINGS)
-                 (>= (bldg-count-equivalent total-bldg-counts csym) 2))
-            #f]
-           [(and protoss-forge-gated-off? (eq? csym 'forge))
-            #f]
-           [(and protoss-robo-bay-unsafe-defer? (eq? csym 'robotics-bay))
-            #f]
-           [(and terran-tvp-widow-mine-capped? (eq? csym 'widow-mine))
-            #f]
-           [(and protoss-anti-tempest-vr-capped? (eq? csym 'void-ray))
-            #f]
-           [(and (or terran-tvp-block-2nd-factory? terran-block-extra-factory-before-techlab1?)
-                 (eq? csym 'factory))
-            #f]
-           [(and zerg-banshee-suppress-ground-t15-tech?
-                 (memq csym '(roach-warren baneling-nest)))
-            #f]
-           [(and zerg-zvt-skip-rw-when-bn-hydra-ready? (eq? csym 'roach-warren))
-            #f]
-           [(and zerg-defer-infestation-pit-for-hydras?
-                 (or (eq? csym 'infestation-pit)
-                     (and (eq? enemy-race 'Zerg) (eq? csym 'hive))))
-            #f]
-           [(zerg-banshee-defer-ground-gas-sym? csym)
-            #f]
-           [(terran-confirmed-cloak-defer-prod-sym? csym)
-            #f]
-           [(and (terran-tvp-starport-medivac-defer-sym? csym)
-                 (< gas 150)
-                 (not under-attack?))
-            #f]
-           [(and zerg-2base-second-t15-tech-blocked?
-                 (or (and (not zerg-2base-rw-allowed-with-bn?)
-                          (eq? csym 'roach-warren)
-                          (> (bldg-count-equivalent total-bldg-counts 'baneling-nest) 0))
-                     (and (not zerg-anti-bio-baneling-nest-due?)
-                          (eq? csym 'baneling-nest)
-                          (> (bldg-count-equivalent total-bldg-counts 'roach-warren) 0))))
-            #f]
-           [(and pvz-early-ling-zealot-pump?
-                 (or (eq? csym 'assimilator)
-                     (and (eq? csym 'cybernetics-core)
-                          (not pvz-ling-allow-cyber-now?)))
-                 (< minerals 260))
-            #f]
-           [(and terran-first-factory-gas-ready?
-                 (< minerals 300)
-                 (or (and (eq? csym 'barracks)
-                          (>= (bldg-count-equivalent total-bldg-counts 'barracks) 1))
-                     (and (eq? csym 'bunker)
-                          (>= (bldg-count-equivalent total-bldg-counts 'bunker) 1))
-                     (and (eq? csym 'engineering-bay)
-                          (not eff-req-det?))
-                     (eq? csym 'marauder)
-                     (and (eq? csym 'reaper)
-                          (not (and cheese-active?
-                                    (memq 'reaper (cheese-build-spec-army-comp eff-cheese-spec))))
-                          (or (< gas 150) (< minerals 200)))))
-            #f]
-           [(and cheese-opening-lock?
-                 (eq? csym 'widow-mine)
-                 (pair? (cheese-build-spec-army-comp eff-cheese-spec))
-                 (eq? (car (cheese-build-spec-army-comp eff-cheese-spec)) 'cyclone)
-                 (< (unit-count-equivalent unit-counts 'cyclone) 3))
-            #f]
-           [(and (not cheese-opening-lock?)
-                 terran-factory-gas-protect?
-                 (or (and (memq csym '(barracks-techlab barracks-reactor))
-                          (< gas 125))
-                     (eq? csym 'concussive-shells)
-                     (eq? csym 'marauder)
-                     (and (eq? csym 'reaper)
-                          (or (>= (unit-count-equivalent unit-counts 'reaper) 1)
-                              (>= frame 2200)))))
-            #f]
-           [(and terran-zero-air-suppress-viking? (eq? csym 'viking-fighter))
-            #f]
-           [(and protoss-pvz-12pool-block-nexus2? (eq? csym 'nexus))
-            #f]
-           [(and protoss-5th-plus-nexus-capped? (eq? csym 'nexus))
-            #f]
-           [(protoss-banshee-hard-block-sym? csym)
-            #f]
-           [(and late-1base-commit-pause-units?
-                 (memq csym '(marine scv zealot stalker probe)))
-            #f]
-           [(and protoss-12pool-2gate-cap-active?
-                 (eq? csym 'gateway)
-                 (>= (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                        (bldg-count-equivalent total-bldg-counts 'warp-gate)) 2))
-            #f]
-           [(and protoss-gw-scale-defer-for-core-tech? (eq? csym 'gateway))
-            #f]
-           [(and terran-rush-survival-bunker-due? (eq? csym 'bunker))
-            #t]
-           [(and terran-rush-survival-rax-reactor-due? (eq? csym 'barracks-reactor))
-            #t]
-           [(and terran-early-rush-hold?
-                 (not (early-proxy-marauder-boost-info csym))
-                 (not (early-ling-rush-boost-info csym))
-                 (or (and (eq? csym 'orbital-command)
-                          (< (unit-count-equivalent unit-counts 'marine) 4))
-                     (eq? csym 'factory)
-                     (memq csym '(barracks-reactor barracks-techlab))
-                     (and (eq? csym 'bunker)
-                          (or (>= (bldg-count-equivalent total-bldg-counts 'bunker) 1)
-                              (< (unit-count-equivalent unit-counts 'marine) 2)))
-                     (and (eq? csym 'command-center) (<= total-townhalls-incl-pending 1))))
-            #f]
-           [(and terran-suppress-rax2-before-depot2?
-                 (eq? csym 'barracks)
-                 (>= (bldg-count-equivalent total-bldg-counts 'barracks) 1))
-            #f]
-           [(and (eq? csym 'observer)
-                 (>= (unit-count-equivalent unit-counts 'observer) protoss-observer-cap))
-            #f]
-           [(and (eq? csym 'warp-prism)
-                 (>= (unit-count-equivalent unit-counts 'warp-prism) protoss-warp-prism-cap))
-            #f]
-           [(and (eq? csym 'overlord-transport)
-                 (>= (unit-count-for-goal unit-counts 'overlord-transport) desired-dropper-cnt))
-            #f]
-           [(and (eq? race 'Terran)
-                 (eq? csym 'cyclone)
-                 (>= (unit-count-equivalent unit-counts 'cyclone) 2))
-            #f]
-           [(and zerg-4base-hatch-capped? (eq? csym 'hatchery))
-            #f]
-           [(and protoss-gas-rich-suppress-zealot?
-                 (eq? csym 'zealot)
-                 (< minerals 225))
-            #f]
-           [(and (eq? race 'Protoss)
-                 (eq? csym 'forge)
-                 (>= (bldg-count-equivalent total-bldg-counts 'forge)
-                     (if (or (< active-bases 3) enemy-air-dominant? (< army-supply 30)) 1 2)))
-            #f]
-           [(and (eq? race 'Terran)
-                 (eq? csym 'bunker)
-                 (>= (bldg-count-equivalent total-bldg-counts 'bunker) terran-bunker-cap))
-            #f]
-           [(and (eq? race 'Terran)
-                 (eq? csym 'missile-turret)
-                 (>= (bldg-count-equivalent total-bldg-counts 'missile-turret) terran-missile-turret-cap))
-            #f]
-           [(and protoss-fast-warpgate-due? (eq? csym 'warp-gate-research))
-            #t]
-           [(and zerg-suppress-spine-vs-air? (eq? csym 'spine-crawler))
-            #f]
-           [(and (eq? race 'Protoss) (eq? csym 'phoenix) (or enemy-heavy-cap-air? protoss-phoenix-capped?))
-            #f]
-           [(and (eq? race 'Protoss) (protoss-phoenix-closure-finisher-u csym))
-            #t]
-           [(and terran-suppress-reaper-now? (eq? csym 'reaper))
-            #f]
-           [(zerg-late-3rd-hatch-suppressed? csym act)
-            #f]
-           [(zerg-2base-3rd-hatch-deferred-sym? csym)
-            #f]
-           [(wd-sym-on-cooldown? csym)
-            #f]
-           [(and early-worker-rush-active?
-                 (early-worker-rush-suppressed-sym? race csym unit-counts army-supply total-bldg-counts))
-            #f]
-           [(and early-worker-rush-pause-workers? (eq? cat 'worker))
-            #f]
-           [(or (and terran-tvt-defer-ghost? (memq csym '(ghost-academy ghost)))
-                (and terran-block-premature-ghost-academy? (eq? csym 'ghost-academy)))
-            #f]
-           [(and terran-tvt-defer-4th-cc? (eq? csym 'command-center))
-            #f]
-           [(early-ling-rush-suppressed-sym? csym)
-            #f]
-           [(protoss-early-breach-suppressed-sym? csym)
-            #f]
-           [(and early-worker-rush-active?
-                 (case race
-                   [(Zerg)
-                    (or (and (= (bldg-count-equivalent total-bldg-counts 'spawning-pool) 0)
-                             (eq? csym 'spawning-pool))
-                        (and (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-                             (or (eq? csym 'zergling)
-                                 (and (eq? csym 'spine-crawler)
-                                      (>= (unit-count-equivalent unit-counts 'zergling) 6)
-                                      (< (bldg-count-equivalent total-bldg-counts 'spine-crawler) 1)))))]
-                   [(Terran)
-                    (or (and (= (bldg-count-equivalent total-bldg-counts 'supply-depot) 0)
-                             (eq? csym 'supply-depot))
-                        (and (= (bldg-count-equivalent total-bldg-counts 'barracks) 0)
-                             (> (+ (bldg-count-equivalent ready-bldg-counts 'supply-depot)
-                                   (bldg-count-equivalent ready-bldg-counts 'supply-depot-lowered)) 0)
-                             (eq? csym 'barracks))
-                        (and (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-                             (eq? csym 'marine)))]
-                   [(Protoss)
-                    (or (and (= (bldg-count-equivalent total-bldg-counts 'pylon) 0)
-                             (eq? csym 'pylon))
-                        (and (= (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                                   (bldg-count-equivalent total-bldg-counts 'warp-gate)) 0)
-                             (> (bldg-count-equivalent ready-bldg-counts 'pylon) 0)
-                             (eq? csym 'gateway))
-                        (and (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-                                   (bldg-count-equivalent ready-bldg-counts 'warp-gate)) 0)
-                             (eq? csym 'zealot)))]
-                   [else #f]))
-            #t]
-           [(and early-ling-rush-defense-active? (early-ling-rush-boost-info csym))
-            #t]
-           [(and protoss-early-breach-zealot-due? (eq? csym 'zealot))
-            #t]
-           [(and zvz-early-ling-wave2-hold? (eq? csym 'hatchery))
-            #f]
-           [(and zerg-cap-air-corruptor-priority-due? (eq? csym 'corruptor))
-            #t]
-           [(and zvz-early-ling-wave2-hold?
-                 (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-                 (memq csym '(zergling spine-crawler queen)))
-            #t]
-           [(and (or midgame-1base-natural-due? terran-1base-nat-cc-lock? terran-1base-past-315-nat-cc-due?)
-                 (eq? csym race-expand-sym))
-            #t]
-           [(and (or terran-orbital-1-urgent? terran-orbital-2-urgent?) (eq? csym 'orbital-command))
-            #t]
-           [(and zerg-mass-air-aa-tech-due? (not zerg-cap-air-spire-due?) (not zerg-cap-air-corruptor-priority-due?) (eq? csym 'hydralisk-den))
-            #t]
-           [(and zerg-mass-air-hydra-due? (not zerg-cap-air-spire-due?) (not zerg-cap-air-corruptor-priority-due?) (eq? csym 'hydralisk))
-            #t]
-           [(and zvz-safe-pool-first-due? (eq? csym 'spawning-pool))
-            #t]
-           [(and tvz-early-wall-marine-before-cc-escrow? (< minerals 400)
-                 (or (and (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-                          (eq? csym 'marine))
-                     (and (or (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-                              (>= workers 18))
-                          (eq? csym 'supply-depot))))
-            #t]
-           [(early-proxy-marauder-suppressed-sym? csym)
-            #f]
+           [(or (and zero-townhall-rebuild-due? (eq? csym race-expand-sym))
+                (and pvp-nat-escrow-committed? (eq? csym 'nexus))) #t]
+           [(and zerg-no-larva-supply-impossible? (eq? csym 'overlord)) #f]
+           [(or (emergency-cloak-det-boost-info csym)
+                (and terran-tvt-marauder-concussive-due? (eq? csym 'concussive-shells))
+                (and terran-reaper-oc1-unlock? (eq? csym 'orbital-command))
+                (and protoss-anti-reaper-macro-active? (eq? csym 'gateway) (< (total-gw#) 2))) #t]
+           [(or (step-shared-defer-blocked? csym)
+                (zerg-cap-air-defer-gas-drain-sym? csym)
+                (crisis-deferred-sym? csym crisis-defer? #:defer-stargate? defer-stargate? #:keep-ship-weapons? ship-weap-due?
+                                      #:keep-spire-aa? keep-spire-aa? #:keep-lair-aa? (or keep-lair-aa? zerg-zvt-early-lair-due?))
+                (and (eq? csym 'spore-crawler) (>= (tb# 'spore-crawler) (max 1 active-bases)))
+                (and (eq? csym 'corruptor) zerg-corruptor-capped?)
+                (and terran-maxed-suppress-extra-prod? (memq csym '(factory starport)) (>= (tb# csym) 1))
+                (and (eq? csym 'barracks) (or terran-rax-hard-cap-reached? (and terran-tvt-rax-cap-for-tanks? (>= (tb# 'barracks) 2))))
+                (zero-worker-suppressed-bldg? csym cat act)
+                (and (eq? csym 'spire) (> (+ (tb# 'spire) (tb# 'greater-spire)) 0))
+                (and (eq? csym 'cybernetics-core) protoss-cyber-core-capped?)
+                (and (memq csym SC2-SINGLETON-TECH-BUILDINGS) (not (eq? csym 'cybernetics-core)) (singleton-tech-exists? csym))
+                (and (eq? csym 'engineering-bay) terran-ebay-capped?)
+                (and (eq? csym 'medivac) terran-tvt-medivac-tank4-capped?)
+                (protoss-colossus-core2-robo-block-sym? csym)
+                (zerg-zvp-dt-defer-gas-sym? csym)
+                (protoss-1base-nat-floor-deferred-sym? csym)
+                (protoss-anti-reaper-deferred-sym? csym)
+                (protoss-pvp-anti-phoenix-deferred-sym? csym)
+                (protoss-dt-greedy-tech-deferred-sym? csym)
+                (and terran-tvt-block-widow-mine? (eq? csym 'widow-mine))
+                (and terran-tvt-no-hellion-wm? (memq csym '(widow-mine hellion)))
+                (and (memq csym SC2-DUAL-CAP-TECH-BUILDINGS) (>= (tb# csym) 2))
+                (and protoss-forge-gated-off? (eq? csym 'forge))
+                (and terran-tvp-widow-mine-capped? (eq? csym 'widow-mine))
+                (and protoss-anti-tempest-vr-capped? (eq? csym 'void-ray))
+                (and (or terran-tvp-block-2nd-factory? terran-block-extra-factory-before-techlab1?) (eq? csym 'factory))
+                (and zerg-zvt-skip-rw-when-bn-hydra-ready? (eq? csym 'roach-warren))
+                (and zerg-defer-infestation-pit-for-hydras? (or (eq? csym 'infestation-pit) (and (eq? enemy-race 'Zerg) (eq? csym 'hive))))
+                (and (terran-tvp-starport-medivac-defer-sym? csym) (< gas 150) (not under-attack?)) ; physics: Starport/Medivac 100G+ buffer
+                (step-zerg-2base-t15-blocked? csym)
+                (and pvz-early-ling-zealot-pump? (or (eq? csym 'assimilator) (and (eq? csym 'cybernetics-core) (not pvz-ling-allow-cyber-now?))) (< minerals 260)) ; physics: Zealot+Gateway mineral floor
+                (and terran-first-factory-gas-ready? (< minerals 300) ; physics: Factory(150M) + Marine reserve
+                     (or (and (eq? csym 'barracks) (>= (tb# 'barracks) 1))
+                         (and (eq? csym 'bunker) (>= (tb# 'bunker) 1))
+                         (and (eq? csym 'engineering-bay) (not eff-req-det?))
+                         (eq? csym 'marauder)
+                         (and (eq? csym 'reaper)
+                              (not (and cheese-active? (memq 'reaper (cheese-build-spec-army-comp eff-cheese-spec))))
+                              (or (< gas 150) (< minerals 200))))) ; physics: Factory(150M/100G) + Reaper(50M/50G)
+                (and cheese-opening-lock? (eq? csym 'widow-mine) (pair? (cheese-build-spec-army-comp eff-cheese-spec))
+                     (eq? (car (cheese-build-spec-army-comp eff-cheese-spec)) 'cyclone) (< (u# 'cyclone) 3))
+                (and (not cheese-opening-lock?) terran-factory-gas-protect?
+                     (or (and (memq csym '(barracks-techlab barracks-reactor)) (< gas 125)) ; physics: Factory(100G) + addon(25G)
+                         (eq? csym 'concussive-shells) (eq? csym 'marauder)
+                         (and (eq? csym 'reaper) (or (>= (u# 'reaper) 1) (>= frame (SC2-SECONDS->FRAMES 98.2))))))
+                (and terran-zero-air-suppress-viking? (eq? csym 'viking-fighter))
+                (and protoss-pvz-12pool-block-nexus2? (eq? csym 'nexus))
+                (and late-1base-commit-pause-units? (memq csym '(marine scv zealot stalker probe)))
+                (and protoss-12pool-2gate-cap-active? (eq? csym 'gateway) (>= (total-gw#) 2))
+                (and protoss-gw-scale-defer-for-core-tech? (eq? csym 'gateway))) #f]
+           [(or (and terran-rush-survival-bunker-due? (eq? csym 'bunker))
+                (and terran-rush-survival-rax-reactor-due? (eq? csym 'barracks-reactor))) #t]
+           [(or (and terran-early-rush-hold? (not (early-proxy-marauder-boost-info csym)) (not (early-ling-rush-boost-info csym))
+                     (or (and (eq? csym 'orbital-command) (< (u# 'marine) 4))
+                         (eq? csym 'factory) (memq csym '(barracks-reactor barracks-techlab))
+                         (and (eq? csym 'bunker) (or (>= (tb# 'bunker) 1) (< (u# 'marine) 2)))
+                         (and (eq? csym 'command-center) (<= total-townhalls-incl-pending 1))))
+                (and terran-suppress-rax2-before-depot2? (eq? csym 'barracks) (>= (tb# 'barracks) 1))
+                (and (eq? csym 'observer) (>= (u# 'observer) protoss-observer-cap))
+                (and (eq? csym 'warp-prism) (>= (u# 'warp-prism) protoss-warp-prism-cap))
+                (and (eq? csym 'overlord-transport) (>= (unit-count-for-goal unit-counts 'overlord-transport) desired-dropper-cnt))
+                (and (eq? race 'Terran) (eq? csym 'cyclone) (>= (u# 'cyclone) 2))
+                (and zerg-4base-hatch-capped? (eq? csym 'hatchery))
+                (and protoss-gas-rich-suppress-zealot? (eq? csym 'zealot) (< minerals 225)) ; physics: Stalker(125M) + Zealot(100M)
+                (and (eq? race 'Protoss) (eq? csym 'forge) (>= (tb# 'forge) step-forge-cap))
+                (and (eq? race 'Terran) (eq? csym 'bunker) (>= (tb# 'bunker) terran-bunker-cap))
+                (and (eq? race 'Terran) (eq? csym 'missile-turret) (>= (tb# 'missile-turret) terran-missile-turret-cap))) #f]
+           [(and protoss-fast-warpgate-due? (eq? csym 'warp-gate-research)) #t]
+           [(or (and zerg-suppress-spine-vs-air? (eq? csym 'spine-crawler))
+                (and (eq? race 'Protoss) (eq? csym 'phoenix) (or enemy-heavy-cap-air? protoss-phoenix-capped?))) #f]
+           [(and (eq? race 'Protoss) (protoss-phoenix-closure-finisher-u csym)) #t]
+           [(or (and terran-suppress-reaper-now? (eq? csym 'reaper))
+                (zerg-late-3rd-hatch-suppressed? csym act)
+                (zerg-2base-3rd-hatch-deferred-sym? csym)
+                (wd-sym-on-cooldown? csym)
+                (and early-worker-rush-active? (early-worker-rush-suppressed-sym? race csym unit-counts army-supply total-bldg-counts))
+                (and early-worker-rush-pause-workers? (eq? cat 'worker))
+                (and terran-tvt-defer-ghost? (memq csym '(ghost-academy ghost)))
+                (and terran-block-premature-ghost-academy? (eq? csym 'ghost-academy))
+                (and terran-tvt-defer-4th-cc? (eq? csym 'command-center))
+                (early-ling-rush-suppressed-sym? csym)
+                (protoss-early-breach-suppressed-sym? csym)) #f]
+           [(or (early-worker-rush-core-sym? csym)
+                (and early-ling-rush-defense-active? (early-ling-rush-boost-info csym))
+                (and protoss-early-breach-zealot-due? (eq? csym 'zealot))) #t]
+           [(and zvz-early-ling-wave2-hold? (eq? csym 'hatchery)) #f]
+           [(or (and zerg-cap-air-corruptor-priority-due? (eq? csym 'corruptor))
+                (and zvz-early-ling-wave2-hold? (rb? 'spawning-pool) (memq csym '(zergling spine-crawler queen)))
+                (and (or midgame-1base-natural-due? terran-1base-nat-cc-lock? terran-1base-past-315-nat-cc-due?) (eq? csym race-expand-sym))
+                (and (or terran-orbital-1-urgent? terran-orbital-2-urgent?) (eq? csym 'orbital-command))
+                (and zerg-mass-air-aa-tech-due? (not zerg-cap-air-spire-due?) (not zerg-cap-air-corruptor-priority-due?) (eq? csym 'hydralisk-den))
+                (and zerg-mass-air-hydra-due? (not zerg-cap-air-spire-due?) (not zerg-cap-air-corruptor-priority-due?) (eq? csym 'hydralisk))
+                (and zvz-safe-pool-first-due? (eq? csym 'spawning-pool))
+                (and tvz-early-wall-marine-before-cc-escrow? (< minerals 400) ; physics: CC 400M bank check
+                     (or (and (rb? 'barracks) (eq? csym 'marine))
+                         (and (or (rb? 'barracks) (>= workers 18)) (eq? csym 'supply-depot))))) #t] ; pro-data: 18-supply wall depot2
+           [(early-proxy-marauder-suppressed-sym? csym) #f]
            [(and (or early-proxy-marauder-rush-active? terran-tvt-early-mass-marauder-hold?)
                  (early-proxy-marauder-boost-info csym))
             #t]
@@ -14663,8 +12843,8 @@
            [(and (or zerg-high-bank-or-larva-overflow? zerg-excess-gas-spend-due?)
                  (memq csym '(roach ravager hydralisk baneling mutalisk corruptor zergling))
                  (step-prereqs-ready? csym)
-                 (or (not (eq? csym 'baneling)) (>= (unit-count-equivalent unit-counts 'zergling) 2))
-                 (or (not (eq? csym 'ravager)) (>= (unit-count-equivalent unit-counts 'roach) 1))
+                 (or (not (eq? csym 'baneling)) (>= (u# 'zergling) 2))
+                 (or (not (eq? csym 'ravager)) (>= (u# 'roach) 1))
                  (or (not (eq? csym 'corruptor))
                      (and (not zerg-corruptor-capped?)
                           (or eff-req-aa? enemy-cap-air? keep-spire-aa? (>= gas 800))))
@@ -14692,43 +12872,9 @@
            [(and zerg-unwalled-speedling-punish-due? (eq? csym 'zergling)) #t]
            [(and zerg-unwalled-speedling-cap-reached? (eq? csym 'zergling)) #f]
            [(hash-has-key? regime-wanted-ht csym) #t]
-           [(and zerg-zvz-heavy-roach-unit-due? (memq csym '(roach ravager))) #t]
-           [(and protoss-early-rush-zealot-first?
-                 (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-                       (bldg-count-equivalent ready-bldg-counts 'warp-gate)) 0)
-                 (eq? csym 'zealot))
-            #t]
-           [(and zerg-anti-tank-comp-due?
-                 (memq csym '(roach-warren roach ravager baneling hydralisk viper brood-lord)))
-            #t]
-           [(and zerg-midgame-army-floor-due?
-                 (or (and (eq? csym 'hydralisk) (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0))
-                     (and (eq? csym 'baneling) (> (bldg-count-equivalent ready-bldg-counts 'baneling-nest) 0) (>= (unit-count-equivalent unit-counts 'zergling) 2))
-                     (and (eq? csym 'roach) (> (bldg-count-equivalent ready-bldg-counts 'roach-warren) 0))))
-            #t]
-           [(and early-rush-override-active?
-                 (or (and (= (bldg-count-equivalent total-bldg-counts early-rush-root-sym) 0)
-                          (eq? csym early-rush-root-sym))
-                     (and root-combat-facility-ready?
-                          (or (eq? csym early-rush-core-unit-sym)
-                              (and (eq? csym early-rush-def-bldg-sym)
-                                   (< (bldg-count-equivalent total-bldg-counts early-rush-def-bldg-sym) 1))))))
-            #t]
-           [(and terran-early-rush-hold?
-                 (or (eq? csym 'marine)
-                     (and (eq? csym 'supply-depot)
-                          (not early-worker-rush-active?)
-                          (<= supply-left 4))))
-            #t]
-           [(and zvz-early-ling-defense-due?
-                 (or (and (eq? csym 'spawning-pool)
-                          (= (bldg-count-equivalent total-bldg-counts 'spawning-pool) 0))
-                     (memq csym '(zergling spine-crawler)))) #t]
            [(and (eq? race 'Zerg)
                  (eq? csym 'infestation-pit)
-                 (not (or eff-req-aa?
-                          eff-req-det?
-                          enemy-cap-air?
+                 (not (or zerg-cap-air-6corruptor-tech-due?
                           zerg-t3-siege-tech-active?
                           (and (>= active-bases 3) (>= army-supply 36))))) ; pro-data: 3-base midgame siege-breaker Hive
             #f]
@@ -14746,19 +12892,15 @@
            [(and (eq? race 'Protoss)
                  (eq? csym 'stargate)
                  (<= active-bases 2)
-                 (> (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0)
+                 (tb? 'robotics-facility)
                  (not enemy-air-dominant?)
                  (not protoss-cloaked-air-crisis?)
                  (< enemy-armored-air-cnt 3)
                  (not (> (hash-ref sg-rec-units 'stargate 0.0) 0.0)))
             #f]
            [(is-repaired-prereq? id)
-            (and (not (and (eq? csym 'spire)
-                           (> (+ (bldg-count-equivalent total-bldg-counts 'spire)
-                                 (bldg-count-equivalent total-bldg-counts 'greater-spire))
-                              0)))
-                 (not (and (memq csym SC2-SINGLETON-TECH-BUILDINGS)
-                           (> (bldg-count-equivalent total-bldg-counts csym) 0))))]
+            (and (not (and (eq? csym 'spire) (> (+ (tb# 'spire) (tb# 'greater-spire)) 0)))
+                 (not (and (memq csym SC2-SINGLETON-TECH-BUILDINGS) (singleton-tech-exists? csym))))]
            [(memq id emergency-rush-syms) #t]
            [(eq? cat 'supply)
             (or supply-crisis?
@@ -14808,7 +12950,7 @@
            [(eq? cat 'counter-tech)
             (cond
               [(memq id '(queen observer))
-               (define cur-cnt (unit-count-equivalent unit-counts id))
+               (define cur-cnt (u# id))
                (define max-cnt (if (eq? id 'queen) desired-queens protoss-observer-cap))
                (and blk0 (< cur-cnt max-cnt))]
               [(eq? id 'raven)
@@ -14817,14 +12959,11 @@
                         (> (hash-ref sg-rec-units 'raven 0.0) 0.0)
                         (and bo-goal-sym (same-brain-sym? id bo-goal-sym))
                         (and plan-node (>= (plan-goal-node-priority-weight plan-node) 440.0)))
-                    (< (unit-count-equivalent unit-counts 'raven)
+                    (< (u# 'raven)
                        (if (or eff-req-det? (>= active-bases 2) (> (hash-ref sg-rec-units 'raven 0.0) 0.0)) 2 1)))]
               [(eq? id 'overseer)
                (and has-lair-or-hive-ready?
-                    (< (unit-count-equivalent unit-counts 'overseer)
-                       (if zerg-emergency-cloak-overseer-due?
-                           2
-                           (min 2 (max 1 desired-overseer-cnt)))))]
+                    (< (u# 'overseer) (if zerg-emergency-cloak-overseer-due? 2 (min 2 (max 1 desired-overseer-cnt)))))]
               [(memq id '(viking viking-fighter corruptor phoenix))
                (and blk0
                     (or (not (eq? id 'corruptor))
@@ -14848,40 +12987,26 @@
                         (and bo-goal-sym (same-brain-sym? id bo-goal-sym))))]
               [(eq? id 'spore-crawler)
                (and (or aa-effective? eff-req-det? enemy-cap-air? keep-spire-aa? zerg-cloaked-air-crisis? enemy-cloaked-threat-active? zerg-zvp-proactive-spore-due? zerg-reactive-cloak-spore-due?)
-                    (< (bldg-count-equivalent total-bldg-counts 'spore-crawler)
-                       (min (max 1 active-bases)
-                            (max 1 desired-spores
-                                 (if zerg-zvt-banshee-aa-rush?
-                                     (min 3 (max 1 active-bases))
-                                     0)
-                                 (if (or zerg-zvp-proactive-spore-due?
-                                         zerg-reactive-cloak-spore-due?
-                                         (and enemy-cloaked-threat-active?
-                                              (= (unit-count-equivalent unit-counts 'overseer) 0)))
-                                     (min 2 (max 1 active-bases))
-                                     0)))))]
+                    (< (tb# 'spore-crawler) step-spore-crawler-cap))]
               [(memq id '(photon-cannon missile-turret))
                (and (or aa-effective? eff-req-det? enemy-cloaked-threat-active?)
-                    (< (bldg-count-equivalent total-bldg-counts id)
-                       (if enemy-cloaked-threat-active? (min 3 (max 1 active-bases)) 1)))]
+                    (< (tb# id) (if enemy-cloaked-threat-active? (min 3 (max 1 active-bases)) 1)))]
               [(eq? id 'shield-battery)
                (and (or under-attack? (> enemy-threat-supply 0))
-                    (< (bldg-count-equivalent total-bldg-counts 'shield-battery)
-                       (min protoss-shield-battery-hard-cap (if severe-crisis-static-def? 2 1))))]
+                    (< (tb# 'shield-battery) (min protoss-shield-battery-hard-cap (if severe-crisis-static-def? 2 1))))]
               [(eq? id 'spine-crawler)
                (and (not zerg-suppress-spine-vs-air?)
                     (or under-attack? (> enemy-threat-supply 0))
-                    (< (bldg-count-equivalent total-bldg-counts 'spine-crawler)
-                       (if severe-crisis-static-def? 2 1)))]
+                    (< (tb# 'spine-crawler) (if severe-crisis-static-def? 2 1)))]
               [(eq? id 'bunker)
                (and (or under-attack? (> enemy-threat-supply 0))
-                    (< (bldg-count-equivalent total-bldg-counts 'bunker)
+                    (< (tb# 'bunker)
                        (if (or (< frame 4000) under-early-rush-crisis?) 1 (if severe-crisis-static-def? 2 1))))]
               [else blk0])]
            [(eq? cat 'production-scaling)
             (cond
               [(memq id '(gateway barracks))
-               (define cur-facs (bldg-count-equivalent total-bldg-counts id))
+               (define cur-facs (tb# id))
                (define fac-cap
                  (cond
                    [(eq? id 'gateway)
@@ -14919,16 +13044,14 @@
                         (and (>= active-bases 3) (>= workers 44)))]))
                (and (< cur-facs fac-cap) worker-gate-ok?)]
               [(eq? id 'barracks-techlab)
-               (< (bldg-count-equivalent total-bldg-counts 'barracks-techlab) desired-rax-tl)]
+               (< (tb# 'barracks-techlab) desired-rax-tl)]
               [(eq? id 'factory)
-               (< (bldg-count-equivalent total-bldg-counts 'factory)
-                  (max desired-factories (goal-target-count-for 'factory)))]
+               (< (tb# 'factory) (max desired-factories (goal-target-count-for 'factory)))]
               [(eq? id 'factory-techlab)
-               (< (bldg-count-equivalent total-bldg-counts 'factory-techlab)
-                  (max terran-tvt-factl-target (goal-target-count-for 'factory-techlab)))]
+               (< (tb# 'factory-techlab) (max terran-tvt-factl-target (goal-target-count-for 'factory-techlab)))]
               [(memq id '(extractor refinery assimilator))
                ;; `geyser-cap-ok?` already enforced above; only retain the stricter production-scaling gas ceiling.
-               (define cur-gas-bldgs (bldg-count-equivalent total-bldg-counts id))
+               (define cur-gas-bldgs (tb# id))
                (or (= cur-gas-bldgs 0) (< gas (if (>= workers 42) 450 250)))] ; governor-param: gas ceiling on additional geysers
               [else blk0])]
            [(eq? cat 'combat-unit)
@@ -14941,7 +13064,7 @@
                      (< (unit-count-for-goal unit-counts 'overlord-transport) desired-dropper-cnt))
                  (or (not (hash? open-facility-slots))
                      (not (eq? csym 'zergling))
-                     (< (unit-count-equivalent unit-counts 'zergling)
+                     (< (u# 'zergling)
                         (min zerg-tech-ready-ling-cap
                              (zergling-target-cap minerals enemy-u-counts
                                                   #:workers workers
@@ -14978,33 +13101,17 @@
 
   (define all-wanted-cands
     (filter cand-wanted-now? (append raw-cands extra-cands)))
-  ;; Loop 67B (`#2037`): Genuine gas starvation only (>= 480M AND < 50G); never fire at gas = 140
-  ;; while waiting on a 200G Colossus!
   (define min-overflow-gas-wait?
     (and (>= minerals 480)
          (< gas 50)))
   (define protoss-ground-combat-cnt
     (if (eq? race 'Protoss)
-        (+ (unit-count-equivalent unit-counts 'zealot)
-           (unit-count-equivalent unit-counts 'stalker)
-           (unit-count-equivalent unit-counts 'adept)
-           (unit-count-equivalent unit-counts 'sentry)
-           (unit-count-equivalent unit-counts 'immortal)
-           (unit-count-equivalent unit-counts 'colossus)
-           (unit-count-equivalent unit-counts 'disruptor)
-           (unit-count-equivalent unit-counts 'high-templar)
-           (unit-count-equivalent unit-counts 'dark-templar)
-           (unit-count-equivalent unit-counts 'archon))
+        (u#sum 'zealot 'stalker 'adept 'sentry 'immortal 'colossus 'disruptor 'high-templar 'dark-templar 'archon)
         0))
   (define protoss-air-combat-cnt
     (if (eq? race 'Protoss)
-        (+ (unit-count-equivalent unit-counts 'void-ray)
-           (unit-count-equivalent unit-counts 'carrier)
-           (unit-count-equivalent unit-counts 'tempest)
-           (unit-count-equivalent unit-counts 'phoenix)
-           (unit-count-equivalent unit-counts 'oracle))
+        (u#sum 'void-ray 'carrier 'tempest 'phoenix 'oracle)
         0))
-  ;; Unified single-pass candidate scorer (Loop 90 Wave 2: replaces legacy Pass-2 `post-adjust-candidate`).
   (define all-adjusted-cands
     (for/list ([c (in-list all-wanted-cands)])
       (define sym (priority-candidate-id c))
@@ -15063,7 +13170,7 @@
                       (memq nsym '(stimpack terran-infantry-weapons-1 terran-infantry-armor-1))
                       bo-goal-sym
                       (eq? (normalize-brain-sym bo-goal-sym) 'factory)
-                      (= (bldg-count-equivalent total-bldg-counts 'factory) 0)
+                      (= (tb# 'factory) 0)
                       (< gas 200))))) ; physics: Factory(100G) + upgrade(100G) gas budget
       (define is-repaired-raw?
         (is-repaired-prereq? sym))
@@ -15098,22 +13205,18 @@
         [(eq? cat 'supply)
          (define worker-rush-prereq-supply1?
            (and early-worker-rush-active?
-                (or (and (eq? race 'Terran)
-                         (eq? nsym 'supply-depot)
-                         (= (bldg-count-equivalent total-bldg-counts 'supply-depot) 0))
-                    (and (eq? race 'Protoss)
-                         (eq? nsym 'pylon)
-                         (= (bldg-count-equivalent total-bldg-counts 'pylon) 0)))))
+                (or (and (eq? race 'Terran) (eq? nsym 'supply-depot) (= (tb# 'supply-depot) 0))
+                    (and (eq? race 'Protoss) (eq? nsym 'pylon) (= (tb# 'pylon) 0)))))
          (define terran-rush-wall-depot?
            (and (not early-worker-rush-active?)
                 (<= supply-left 4)
                 (or terran-early-rush-hold?
                     (and tvz-early-wall-marine-before-cc-escrow?
                          (< minerals 400)
-                         (or (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
+                         (or (rb? 'barracks)
                              (>= workers 18))))
                 (eq? nsym 'supply-depot)
-                (< (bldg-count-equivalent total-bldg-counts 'supply-depot) 2)))
+                (< (tb# 'supply-depot) 2)))
          (define terran-depot2-supply-boost?
            (and (not early-worker-rush-active?)
                 (or terran-tvz-wall-depot2-due?
@@ -15194,18 +13297,11 @@
              [(>= workers sat-target) 0.0]
              [pt-continuous-worker-due?
               (cond
-                [(and (= (bldg-count-equivalent total-bldg-counts
-                                                (if (eq? race 'Terran) 'refinery 'assimilator))
-                         0)
+                [(and (= (tb# (if (eq? race 'Terran) 'refinery 'assimilator)) 0)
                       (>= minerals 75)
                       (< minerals 125)
-                      (or (eq? race 'Terran)
-                          (> (bldg-count-equivalent total-bldg-counts 'gateway) 0)))
+                      (or (eq? race 'Terran) (tb? 'gateway)))
                  488.0]
-                ;; L24-P0-2 (`#11/#26/#17/#41`) + L64B: Yield Terran SCV to `502.0` (below all 1-1-1
-                ;; core milestones: Factory@505+, OC@512+, Starport@545+, Rax#2@556+, TvT Tank@645+,
-                ;; yet strictly above non-priority addons like FactoryTechLab@492-496 after L1 OWM hoist!)
-                ;; in `100..199M` when any missing Terran 1-1-1 core milestone is due!
                 [(and (eq? race 'Terran)
                       terran-missing-111-milestone-due?
                       (>= minerals 100)
@@ -15249,9 +13345,7 @@
                (max 140.0 raw-worker-u0)
                raw-worker-u0))
          (define zvz-rush-pause-drones?
-           (and zvz-early-ling-defense-due?
-                (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-                (< (unit-count-equivalent unit-counts 'zergling) 8)))
+           (and zvz-early-ling-defense-due? (rb? 'spawning-pool) (< (u# 'zergling) 8)))
          (define zerg-midgame-floor-pause-drones?
            (and zerg-midgame-army-floor-due?
                 (>= workers 46)))
@@ -15300,9 +13394,6 @@
                           (and tvp-worker-recovery? (< workers 20))) ; physics: 1-base saturated recovery floor (16m+4g)
                       has-mineral-income?))]
 
-        ;; Expansion candidate: high priority when active plan expansion goal or 1-base natural ready,
-        ;; but NEVER blocks combat units when under-attack?, enemy-threat-supply > 0 (PV1/PV2/PV7),
-        ;; or when 2-base Terran/Protoss lacks standing army (< 10 supply) below 550M (#5122353 fix).
         [(eq? cat 'expansion)
          (define depletion-or-mirror-exp?
            (depletion-or-mirror-expand-due?
@@ -15371,7 +13462,6 @@
          (define protoss-4th-nexus-ready?
            (and (protoss-4th-nexus-due? race active-bases workers army-supply minerals enemy-cap-air?
                                         #:has-tech? has-protoss-mid-tech?)
-                ;; Loop 64B (`#1811`/`#1812`): Restore Protoss 4th Nexus army floor >= 32 (or >= 26 + 600M)!
                 (or (>= army-supply 32)
                     (and (>= army-supply 26) (>= minerals 600)))
                 light-expand-threat-ok?))
@@ -15518,8 +13608,7 @@
                                     (>= frame (SC2-SECONDS->FRAMES 330.0))
                                     (>= workers 40)
                                     (>= minerals 150)))
-                           (or (>= (unit-count-equivalent unit-counts 'immortal) 1)
-                               (>= (unit-count-equivalent unit-counts 'colossus) 1)))
+                           (or (>= (u# 'immortal) 1) (>= (u# 'colossus) 1)))
                       630.0]
                      [protoss-peaceful-3rd-nexus-priority-now? 595.0]
                      [(and protoss-3rd-nexus-pro-boost-now? (>= minerals 400)) 587.0] ; physics: Nexus cost 400M
@@ -15540,14 +13629,13 @@
              [(and depletion-or-mirror-exp? exp-ok?) (max 484.0 plan-weight u0)]
              [(and high-bank-exp? exp-ok?) (max 484.0 plan-weight u0)]
              [overdue-1base-expand? (max 490.0 plan-weight u0)]
-             ;; Loop 64B (`#1811`/`#1812` Bug #2): Cap 4th Nexus at 540.0 unless >= 400M & >= 60w (& 8 GW)!
              [protoss-4th-nexus-ready?
               (max (if (and (>= minerals 400)
                             (>= workers 60)
-                            (>= (bldg-count-equivalent total-bldg-counts 'gateway) 8)
+                            (>= (tb# 'gateway) 8)
                             (not protoss-anti-tempest-pvp-due?))
                        600.0
-                       (if (>= (bldg-count-equivalent total-bldg-counts 'gateway) 8)
+                       (if (>= (tb# 'gateway) 8)
                            540.0
                            (if (or (>= workers 58) (>= minerals 380)) 525.0 495.0)))
                    plan-weight u0)]
@@ -15644,7 +13732,7 @@
            (and (eq? sym 'queen)
                 (not queen-defer-for-first-lings?)
                 (< cur-queens queen-sat-cap)
-                (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)))
+                (rb? 'spawning-pool)))
          (define proactive-overseer-boost?
            (and (eq? sym 'overseer)
                 (not zerg-tight-supply-block-preempt?)
@@ -15652,7 +13740,7 @@
                 (> (morph-source-unit-count unit-counts 'overlord) 0)
                 (or enemy-cloaked-threat-active?
                     (and (not under-attack?) (<= enemy-threat-supply army-supply)))
-                (< (unit-count-equivalent unit-counts 'overseer)
+                (< (u# 'overseer)
                    (if (or enemy-cloaked-threat-active? zerg-zvt-banshee-aa-rush?)
                        (min 2 (max 1 desired-overseer-cnt))
                        1))))
@@ -15661,23 +13749,21 @@
                 (or zerg-tight-supply-block-preempt?
                     (and (not (emergency-cloak-det-boost-info 'overseer))
                          (or (not has-lair-or-hive-ready?)
-                             (>= (unit-count-equivalent unit-counts 'overseer) 1)
+                             (>= (u# 'overseer) 1)
                              (and (not enemy-cloaked-threat-active?)
                                   (not l86-zerg-turtle-overseer-due?)
                                   (or under-attack? (> enemy-threat-supply 0)))
                              (and zerg-cloaked-air-crisis?
-                                  (= (bldg-count-equivalent total-bldg-counts 'hydralisk-den) 0)
-                                  (= (bldg-count-equivalent total-bldg-counts 'spire) 0)
-                                  (>= (bldg-count-equivalent total-bldg-counts 'spore-crawler) 1)))))))
+                                  (= (tb# 'hydralisk-den) 0)
+                                  (= (tb# 'spire) 0)
+                                  (>= (tb# 'spore-crawler) 1)))))))
          (define observer-nonblocking-now?
-           (and (eq? sym 'observer)
-                (not (emergency-cloak-det-boost-info 'observer))
-                (>= (unit-count-equivalent unit-counts 'observer) 1)))
+           (and (eq? sym 'observer) (not (emergency-cloak-det-boost-info 'observer)) (>= (u# 'observer) 1)))
          (define protoss-forge-nonblocking-now?
            (and (eq? race 'Protoss)
                 (eq? nsym 'forge)
                 (not (emergency-cloak-det-boost-info 'forge))
-                (or (>= (bldg-count-equivalent total-bldg-counts 'forge) 1)
+                (or (>= (tb# 'forge) 1)
                     (and (not enemy-cloaked-threat-active?)
                          (or under-attack? (> enemy-threat-supply 0))))))
          (define protoss-stargate-nonblocking-now? (protoss-stargate-nonblk? nsym))
@@ -15686,22 +13772,20 @@
            (and (or (and under-early-rush-crisis?
                          (not root-combat-facility-ready?)
                          (memq sym '(spawning-pool barracks gateway supply-depot pylon))
-                         (or (memq sym '(supply-depot pylon))
-                             (= (bldg-count-equivalent total-bldg-counts sym) 0))
+                         (or (memq sym '(supply-depot pylon)) (= (tb# sym) 0))
                          (memq sym emergency-rush-syms))
                     (and under-early-rush-crisis?
                          (eq? race 'Protoss)
                          (not pvz-early-ling-zealot-pump?)
-                         (not (and early-worker-rush-active?
-                                   (< (unit-count-equivalent unit-counts 'zealot) 2)))
+                         (not (and early-worker-rush-active? (< (u# 'zealot) 2)))
                          root-combat-facility-ready?
                          (eq? sym 'cybernetics-core)
-                         (= (bldg-count-equivalent total-bldg-counts 'cybernetics-core) 0))
+                         (= (tb# 'cybernetics-core) 0))
                     (and (or under-early-rush-crisis? under-attack? (> enemy-threat-supply 0))
                          (eq? race 'Zerg)
                          (>= workers 2)
                          (eq? sym 'spawning-pool)
-                         (= (bldg-count-equivalent total-bldg-counts 'spawning-pool) 0)))))
+                         (= (tb# 'spawning-pool) 0)))))
          (define emergency-rush-def-boost?
            (and under-early-rush-crisis?
                 root-combat-facility-ready?
@@ -15711,7 +13795,7 @@
                 (or (>= enemy-air-combat-cnt 3) enemy-heavy-cap-air?
                     protoss-anti-tempest-pvp-due?
                     protoss-cloaked-air-crisis? protoss-confirmed-banshee-or-sptl?)
-                (> (bldg-count-equivalent ready-bldg-counts 'stargate) 0)
+                (rb? 'stargate)
                 (or (not (hash? open-facility-slots)) (> open-stargate-slots 0))
                 (not (and protoss-anti-tempest-vr-capped?
                           (eq? protoss-aa-air-unit-sym 'void-ray)))
@@ -15743,30 +13827,19 @@
                 (eq? nsym 'zergling)
                 zerg-has-ready-gas-combat-tech?
                 (>= gas 50)
-                (>= (unit-count-equivalent unit-counts 'zergling) 6)))
+                (>= (u# 'zergling) 6)))
          (define zerg-midgame-floor-unit-u
            (and zerg-midgame-army-floor-due?
                 (case nsym
                   [(hydralisk)
-                   (and (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0)
-                        (>= gas 50)
-                        518.0)]
+                   (and (rb? 'hydralisk-den) (>= gas 50) 518.0)]
                   [(baneling)
-                   (and (> (bldg-count-equivalent ready-bldg-counts 'baneling-nest) 0)
-                        (>= (unit-count-equivalent unit-counts 'zergling) 2)
-                        (>= gas 25)
-                        516.0)]
+                   (and (rb? 'baneling-nest) (>= (u# 'zergling) 2) (>= gas 25) 516.0)]
                   [(roach)
-                   (and (> (bldg-count-equivalent ready-bldg-counts 'roach-warren) 0)
-                        (>= gas 25)
-                        515.0)]
+                   (and (rb? 'roach-warren) (>= gas 25) 515.0)]
                   [else #f])))
          (define terran-depot2-suppress-rax2?
-           (and terran-suppress-rax2-before-depot2?
-                (eq? nsym 'barracks)
-                (>= (bldg-count-equivalent total-bldg-counts 'barracks) 1)))
-         ;; W9-P0-1-belief (#11/#17) + L40-P0-2c (`#02` Viking EscrowLock @ 494M):
-         ;; Never let non-urgent starport/liberator/viking escrow hard-block SCV/Marine/Marauder or float >= 400M!
+           (and terran-suppress-rax2-before-depot2? (eq? nsym 'barracks) (>= (tb# 'barracks) 1)))
          (define terran-air-nonblocking?
            (and (eq? race 'Terran)
                 (let ([s nsym])
@@ -15780,22 +13853,19 @@
                                     (not (and (eq? s 'viking-fighter)
                                               terran-det-viking-due?
                                               terran-enemy-banshee-starport-tl?
-                                              (< (unit-count-equivalent unit-counts 'viking-fighter) 4)
+                                              (< (u# 'viking-fighter) 4)
                                               (>= gas 25)))
                                     (or (< workers 44)
                                         (< gas 75)
                                         (and (>= minerals 400)
                                              (not (and (eq? s 'viking-fighter) terran-det-viking-due?)))))))
                       (and (eq? s 'starport)
-                           (>= (bldg-count-equivalent total-bldg-counts 'starport) 1)
+                           (>= (tb# 'starport) 1)
                            (not terran-air-dom-starport-scale-due?)
                            (or (< minerals 200) (< gas 100) (< workers 44)))))))
-         ;; W9-P0-4-belief + W11-P0-1-belief (#13/#16/#19): Never let Hydralisk/HydraliskDen hard-block
-         ;; Roach/Baneling/Zergling production when RoachWarren or BanelingNest is ready & larva >= 3 (except capital air)!
          (define zerg-hydra-nonblocking-for-roach?
            (and (eq? race 'Zerg)
-                (or (> (bldg-count-equivalent ready-bldg-counts 'roach-warren) 0)
-                    (> (bldg-count-equivalent ready-bldg-counts 'baneling-nest) 0))
+                (or (rb? 'roach-warren) (rb? 'baneling-nest))
                 (not enemy-cap-air?)
                 (not enemy-air-dominated-now?)
                 (not zerg-stargate-mass-air-active?)
@@ -15823,7 +13893,6 @@
                     (memq nsym '(cyclone viking-fighter))
                     (not (and (eq? nsym 'viking-fighter)
                               terran-tvp-anti-colossus-viking-due?)))
-               ;; W16/L30-P0-2 (`#11/#38`): Past 6:00 saving for 3rd/4th CC, stop secondary tech/upgrades from draining bank < 400M!
                (and (or terran-3rd-cc-urgent-rescue-now?
                         (and terran-3rd-cc-due? (>= frame (SC2-SECONDS->FRAMES 360.0)))
                         terran-4th-cc-due?)
@@ -15837,54 +13906,30 @@
            (and protoss-gas-rich-suppress-zealot?
                 (eq? nsym 'zealot)
                 (< minerals 225))) ; physics: Stalker(125M) + Zealot(100M) mineral floor
-         (define zerg-early-pro-queen-boost?
-           (and zerg-early-pro-queen-due?
-                (not queen-defer-for-first-lings?)
-                (eq? nsym 'queen)))
          (define terran-factory-gas-protect-item?
            (and terran-factory-gas-protect?
                 (let ([s nsym])
                   (or (and (memq s '(barracks-techlab barracks-reactor)) (< gas 125)) ; physics: Factory(100G) + addon(25G)
                       (eq? s 'concussive-shells)
                       (eq? s 'marauder)
-                      (and (eq? s 'reaper)
-                           (or (>= (unit-count-equivalent unit-counts 'reaper) 1)
-                               (>= frame (SC2-SECONDS->FRAMES 98.2))))))))
+                      (and (eq? s 'reaper) (or (>= (u# 'reaper) 1) (>= frame (SC2-SECONDS->FRAMES 98.2))))))))
          (define terran-factory-deferred-item?
            (and terran-first-factory-gas-ready?
                 (let ([s nsym])
-                  (or (and (eq? s 'barracks) (>= (bldg-count-equivalent total-bldg-counts 'barracks) 1))
-                      (and (eq? s 'bunker) (>= (bldg-count-equivalent total-bldg-counts 'bunker) 1))
+                  (or (and (eq? s 'barracks) (>= (tb# 'barracks) 1))
+                      (and (eq? s 'bunker) (>= (tb# 'bunker) 1))
                       (and (eq? s 'engineering-bay) (not eff-req-det?))
                       (eq? s 'marauder)
                       (and (memq s '(reaper barracks-techlab barracks-reactor))
                            (or (< gas 150) (< minerals 200)))))))
-         ;; W6-P0-1b-belief (#1): Never escrow InfestationPit or OverlordTransport ahead of Zerg midgame army while army < 60
          (define zerg-defer-pit-dropper-for-army?
            (and (eq? race 'Zerg)
                 (< army-supply 60)
                 (memq nsym '(infestation-pit overlord-transport))
                 (not (and (eq? nsym 'infestation-pit)
-                          (or enemy-cap-air?
-                              eff-req-aa?
+                          (or zerg-cap-air-6corruptor-tech-due?
                               (and zerg-t3-siege-tech-active?
                                    (>= army-supply 36))))))) ; pro-data: ZvT anti-tank Hive unlock at 36 army supply
-         (define terran-orbital-priority-due?
-           (and (eq? race 'Terran)
-                (eq? nsym 'orbital-command)
-                (>= workers 16) ; physics: 1-base mineral saturation (16 workers on 8 patches)
-                (not terran-early-reaper2-defer-oc-cc?)
-                (not under-early-rush-crisis?)
-                (not terran-early-rush-hold?)
-                (not under-attack?)
-                (<= enemy-threat-supply army-supply)
-                (not natural-exp-window?)
-                (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-                (> (+ (hash-ref ready-bldg-counts 'command-center 0)
-                      (hash-ref ready-bldg-counts 'command-center-flying 0))
-                   0)
-                (< (bldg-count-equivalent total-bldg-counts 'orbital-command)
-                   (min 3 (max 1 active-bases)))))
          (define pvz-ling-suppress-tech?
            (and pvz-early-ling-zealot-pump?
                 (or (eq? nsym 'assimilator)
@@ -15899,12 +13944,9 @@
                   [(corruptor) (and (not zerg-corruptor-capped?)
                                     (or eff-req-aa? enemy-cap-air? keep-spire-aa?))]
                   [(hydralisk) #t]
-                  [(ravager) (>= (unit-count-equivalent unit-counts 'roach) 1)]
-                  [(roach) (not (and opp-cap-air-override?
-                                     (or (> (bldg-count-equivalent ready-bldg-counts 'spire) 0)
-                                         (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0))))]
-                  [(baneling) (and (not opp-cap-air-override?)
-                                   (>= (unit-count-equivalent unit-counts 'zergling) 4))]
+                  [(ravager) (>= (u# 'roach) 1)]
+                  [(roach) (not (and opp-cap-air-override? (or (rb? 'spire) (rb? 'hydralisk-den))))]
+                  [(baneling) (and (not opp-cap-air-override?) (>= (u# 'zergling) 4))]
                   [else #f])))
          (define zerg-gas-combat-above-drones?
            (or (not need-worker-saturation?)
@@ -15913,10 +13955,6 @@
                (not zerg-army-step-ok?)
                (>= minerals 300) ; governor-param: spend surplus minerals into gas army
                (>= gas 150))) ; governor-param: spend surplus gas into gas army
-         (define terran-rush-marine-boost?
-           (and terran-early-rush-hold?
-                (eq? nsym 'marine)
-                (< (unit-count-equivalent unit-counts 'marine) 6)))
          (define terran-rush-defer-item?
            (and terran-early-rush-hold?
                 (not (early-proxy-marauder-boost-info nsym))
@@ -15925,54 +13963,31 @@
                           (eq? nsym 'barracks-reactor)))
                 (let ([s nsym])
                   (or (memq s '(factory barracks-reactor barracks-techlab))
-                      (and (eq? s 'bunker)
-                           (or (>= (bldg-count-equivalent total-bldg-counts 'bunker) 1)
-                               (< (unit-count-equivalent unit-counts 'marine) 2)))))))
-         (define zvz-rush-pool-boost?
-           (and zvz-early-ling-defense-due?
-                (eq? nsym 'spawning-pool)
-                (= (bldg-count-equivalent total-bldg-counts 'spawning-pool) 0)))
-         (define zvz-rush-ling-boost?
-           (and zvz-early-ling-defense-due?
-                (eq? nsym 'zergling)
-                (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-                (< (unit-count-equivalent unit-counts 'zergling) 8)))
-         (define zvz-rush-spine-boost?
-           (and zvz-early-ling-defense-due?
-                (eq? nsym 'spine-crawler)
-                (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-                (< (bldg-count-equivalent total-bldg-counts 'spine-crawler) 1)
-                (or (>= (unit-count-equivalent unit-counts 'zergling) 4)
-                    (>= minerals 100))))
+                      (and (eq? s 'bunker) (or (>= (tb# 'bunker) 1) (< (u# 'marine) 2)))))))
          (define gas-unlock-tech-boost?
            (and (hash? open-facility-slots)
                 (not under-attack?)
                 (<= enemy-threat-supply 0)
                 (>= gas 80)
-                (or (and (eq? sym 'roach-warren)
-                         (= (bldg-count-equivalent total-bldg-counts 'roach-warren) 0)
-                         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0))
+                (or (and (eq? sym 'roach-warren) (= (tb# 'roach-warren) 0) (rb? 'spawning-pool))
                     (and (eq? sym 'lair)
                          (>= gas 100)
-                         (= (bldg-count-equivalent total-bldg-counts 'lair) 0)
-                         (= (bldg-count-equivalent total-bldg-counts 'hive) 0)
-                         (> (bldg-count-equivalent total-bldg-counts 'roach-warren) 0))
-                    (and (eq? sym 'cybernetics-core)
-                         (= (bldg-count-equivalent total-bldg-counts 'cybernetics-core) 0)
-                         (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-                               (bldg-count-equivalent ready-bldg-counts 'warp-gate)) 0))
+                         (= (tb# 'lair) 0)
+                         (= (tb# 'hive) 0)
+                         (tb? 'roach-warren))
+                    (and (eq? sym 'cybernetics-core) (= (tb# 'cybernetics-core) 0) (> (ready-gw#) 0))
                     (and (eq? sym 'robotics-facility)
                          (>= gas 100)
-                         (= (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0)
-                         (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0))
+                         (= (tb# 'robotics-facility) 0)
+                         (rb? 'cybernetics-core))
                     (and (eq? sym 'factory)
                          (>= gas 100)
-                         (= (bldg-count-equivalent total-bldg-counts 'factory) 0)
-                         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0))
+                         (= (tb# 'factory) 0)
+                         (rb? 'barracks))
                     (and (eq? sym 'starport)
                          (>= gas 100)
-                         (= (bldg-count-equivalent total-bldg-counts 'starport) 0)
-                         (> (bldg-count-equivalent ready-bldg-counts 'factory) 0)))))
+                         (= (tb# 'starport) 0)
+                         (rb? 'factory)))))
          (define is-combat-unit-cand?
            (or (eq? cat 'combat-unit)
                (and (eq? cat 'counter-tech)
@@ -15994,9 +14009,7 @@
          (define sit-recommended? (and is-combat-unit-cand? (not (not (memq nsym sit-recommended-units)))))
          (define sit-cap-val (and is-combat-unit-cand? (hash-ref sit-unit-caps nsym #f)))
          (define sit-over-cap?
-           (and is-combat-unit-cand?
-                (exact-integer? sit-cap-val)
-                (>= (unit-count-equivalent unit-counts nsym) sit-cap-val)))
+           (and is-combat-unit-cand? (exact-integer? sit-cap-val) (>= (u# nsym) sit-cap-val)))
          (define mineral-only-gas-locked?
            (and (hash? open-facility-slots)
                 (eq? cat 'combat-unit)
@@ -16015,8 +14028,8 @@
          (define colossus-unlock-needed?
            (and (eq? race 'Protoss)
                 (eq? sym 'colossus)
-                (= (unit-count-equivalent unit-counts 'colossus) 0)
-                (> (bldg-count-equivalent ready-bldg-counts 'robotics-bay) 0)
+                (= (u# 'colossus) 0)
+                (rb? 'robotics-bay)
                 (not (step-already-satisfied? 'extended-thermal-lance))))
          (define pvt-robo-bay-boost?
            (and (eq? sym 'robotics-bay)
@@ -16027,7 +14040,7 @@
                 (not (and protoss-peaceful-3rd-nexus-priority-now?
                           (or (< gas 150)
                               (and (>= minerals 250)
-                                   (>= (unit-count-equivalent unit-counts 'immortal) 1)))
+                                   (>= (u# 'immortal) 1)))
                           (not protoss-enemy-heavy-bio?)
                           (not protoss-mandatory-splash-due?)))
                 (pvt-immortal-robo-bay-due? race enemy-race effective-phase-supply
@@ -16061,6 +14074,9 @@
                 sym
                 (or aa-effective? (and (eq? race 'Protoss) enemy-cap-air?))
                 eff-req-det?)
+               (and (eq? race 'Zerg)
+                    zerg-cap-air-6corruptor-tech-due?
+                    (memq nsym '(zerg-flyer-armor-1 zerg-flyer-armor-2 infestation-pit hive viper)))
                (and (eq? race 'Protoss)
                     enemy-cap-air?
                     (memq nsym '(stargate fleet-beacon void-ray tempest)))
@@ -16074,10 +14090,7 @@
                         (and (eq? nsym 'liberator) terran-need-lib?)
                         (and (memq nsym '(starport starport-reactor viking-fighter))
                              (or enemy-cap-air? enemy-air-dominated-now?))
-                        (and (eq? nsym 'armory)
-                             enemy-cap-air?
-                             (or enemy-cap-air-ground-aa?
-                                 (> (bldg-count-equivalent total-bldg-counts 'factory-techlab) 0)))
+                        (and (eq? nsym 'armory) enemy-cap-air? (or enemy-cap-air-ground-aa? (tb? 'factory-techlab)))
                         (and (eq? nsym 'terran-ship-weapons-1)
                              ship-weap-due?)
                         (and (eq? nsym 'thor) enemy-cap-air?)))
@@ -16086,8 +14099,8 @@
                emergency-rush-def-boost?))
          (define first-robo-under-attack-ok?
            (and (eq? sym 'robotics-facility)
-                (= (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0)
-                (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
+                (= (tb# 'robotics-facility) 0)
+                (rb? 'cybernetics-core)
                 (>= workers 20)))
          (define tech-under-attack-escrow-ok?
            (or (not (hash? open-facility-slots))
@@ -16146,7 +14159,7 @@
            (and (hash? open-facility-slots)
                 (not early-ling-rush-defense-active?)
                 (or (and (eq? sym 'gateway)
-                         (let ([cur-gw (bldg-count-equivalent total-bldg-counts 'gateway)]
+                         (let ([cur-gw (tb# 'gateway)]
                                [open-gw (+ (hash-ref open-facility-slots 'gateway 0)
                                            (hash-ref open-facility-slots 'warp-gate 0))])
                            (and (< minerals
@@ -16155,11 +14168,10 @@
                                      [(and (>= active-bases 2) (< cur-gw (if (>= active-bases 3) 8 6))) 175]
                                      [else 275]))
                                 (>= cur-gw 1)
-                                (or (>= cur-gw 2)
-                                    (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0))
+                                (or (>= cur-gw 2) (rb? 'cybernetics-core))
                                 (>= open-gw 1))))
                     (and (eq? sym 'barracks)
-                         (let ([cur-rax (bldg-count-equivalent total-bldg-counts 'barracks)])
+                         (let ([cur-rax (tb# 'barracks)])
                            (and (< minerals
                                    (cond
                                      [(< cur-rax 3) 150]
@@ -16180,15 +14192,12 @@
                 (not eff-req-aa?)
                 (not (and post-bo-deviated? (> (hash-ref sg-rec-units nsym 0.0) 0.0)))
                 (not (and bo-goal-sym (same-brain-sym? sym bo-goal-sym)))
-                (> (if (memq cat '(combat-unit counter-tech))
-                       (unit-count-equivalent unit-counts sym)
-                       (bldg-count-equivalent total-bldg-counts sym))
-                   0)))
+                (> (if (memq cat '(combat-unit counter-tech)) (u# sym) (tb# sym)) 0)))
          (define unique-bo-unit-ready?
            (and (memq race '(Terran Protoss))
                 (eq? cat 'combat-unit)
                 (>= workers 22)
-                (= (unit-count-equivalent unit-counts sym) 0)
+                (= (u# sym) 0)
                 (or (and bo-goal-sym (same-brain-sym? sym bo-goal-sym))
                     colossus-unlock-needed?)))
          (define defer-for-worker-recovery?
@@ -16233,10 +14242,7 @@
                    (let ([bo-tgt (hash-ref bo-unit-target-ht nsym 0)])
                      (not (or opp-cap-air-override?
                               answers-aa-or-det?
-                              (and is-bo-goal?
-                                   (> bo-tgt 0)
-                                   (<= bo-tgt 2)
-                                   (< (unit-count-equivalent unit-counts nsym) bo-tgt)))))]
+                              (and is-bo-goal? (> bo-tgt 0) (<= bo-tgt 2) (< (u# nsym) bo-tgt)))))]
                   [(eq? sit-penalty 'early-econ-gas-starvation)
                    (not (or sit-hard-counter-exempt?
                             (and (>= gas 250)
@@ -16343,7 +14349,7 @@
                           (or zerg-pause-queen-for-lair?
                               (and queen-non-blocking-now?
                                    (not (and zerg-cloak-air-queen-due? (eq? nsym 'queen)))
-                                   (not (and zvz-early-ling-wave2-hold? (= (unit-count-equivalent unit-counts 'queen) 0)))))))
+                                   (not (and zvz-early-ling-wave2-hold? (= (u# 'queen) 0)))))))
                 (not (and (memq nsym '(lair hive)) (not zerg-townhall-morph-slot-open?)))
                 (not (and (memq nsym '(overseer extractor)) zerg-tight-supply-block-preempt?))
                 (not (and early-cheese-flood-active?
@@ -16351,7 +14357,7 @@
                           (eq? nsym 'cybernetics-core)
                           (not eff-req-aa?)
                           (not eff-req-det?)
-                          (< (unit-count-equivalent unit-counts 'zealot) 4)
+                          (< (u# 'zealot) 4)
                           (or (not (hash? open-facility-slots))
                               (> open-gw-slots-live 0)
                               (< minerals 200)) ; physics: hold CyberCore while GW open or <200M
@@ -16394,16 +14400,14 @@
                 (not (and pvz-ling-extra-gate-due? (eq? nsym 'gateway)))
                 (not (and (eq? race 'Terran)
                           (not terran-early-ground-rush-survival-due?)
-                          (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0)
-                          (< (unit-count-equivalent unit-counts 'siege-tank) 6)
-                          (or (eq? nsym 'widow-mine)
-                              (and (eq? nsym 'hellion)
-                                   (< (unit-count-equivalent enemy-u-counts 'zergling) 16)))))
+                          (rb? 'factory-techlab)
+                          (< (u# 'siege-tank) 6)
+                          (or (eq? nsym 'widow-mine) (and (eq? nsym 'hellion) (< (eu# 'zergling) 16)))))
                 (not (and zerg-cap-air-spire-due? (eq? nsym 'hydralisk-den)))
                 (not (and protoss-robo-immortal-due? (eq? nsym 'immortal)
                           (not protoss-pvz-robo-immortal-priority-due?)
                           protoss-midgame-gateway-scale-due?
-                          (< (bldg-count-equivalent total-bldg-counts 'gateway) 3)
+                          (< (tb# 'gateway) 3)
                           (< minerals 275))) ; physics: Immortal mineral cost 275M
                 (not zerg-hydra-nonblocking-for-roach?)
                 (not (and (memq nsym '(stalker adept))
@@ -16423,12 +14427,11 @@
                  ;; Urgent counter/defense/milestone escrow overrides via Unified 5-Regime Crisis Rule Engine
                  (or
                     (hash-has-key? regime-escrow-ht nsym)
-                    terran-orbital-priority-due?
                     (and proactive-overseer-boost? (not overseer-nonblocking-now?))
                     emergency-rush-root-boost?
                     emergency-rush-def-boost?
                     (and protoss-midgame-gateway-scale-due? (eq? nsym 'gateway)
-                         (let ([cur-gw (bldg-count-equivalent total-bldg-counts 'gateway)])
+                         (let ([cur-gw (tb# 'gateway)])
                            (and (not (and protoss-aa-stargate-due? (< minerals 300))) ; physics: Stargate(150M) + Gateway(150M)
                                 (not (and protoss-midgame-warp-prism-due? (>= cur-gw 4) (< minerals 400))) ; physics: Prism(250M) + Gateway(150M)
                                 (not (and protoss-peaceful-3rd-nexus-priority-now? (>= cur-gw 4) (< minerals 400))) ; physics: 3rd Nexus 400M
@@ -16439,57 +14442,17 @@
                                     (and (>= active-bases 3) (< cur-gw 8) (>= minerals 150)) ; physics: Gateway 150M
                                     (and (<= open-gw-slots-live 1) (< cur-gw 6) (>= minerals 150)) ; physics: Gateway 150M
                                     (>= minerals 250))))) ; governor-param: surplus mineral gateway scaling
-                    (and early-worker-rush-active?
-                         (or (and (= (bldg-count-equivalent total-bldg-counts early-rush-root-sym) 0)
-                                  (eq? nsym early-rush-root-sym))
-                             (and root-combat-facility-ready?
-                                  (or (eq? nsym early-rush-core-unit-sym)
-                                      (and (eq? race 'Zerg)
-                                           (eq? nsym 'spine-crawler)
-                                           (>= (unit-count-equivalent unit-counts 'zergling) 6)
-                                           (< (bldg-count-equivalent total-bldg-counts 'spine-crawler) 1))))))
-                    (and early-rush-override-active?
-                         (or (and (= (bldg-count-equivalent total-bldg-counts early-rush-root-sym) 0)
-                                  (eq? nsym early-rush-root-sym))
-                             (and root-combat-facility-ready?
-                                  (or (eq? nsym early-rush-core-unit-sym)
-                                      (and (eq? nsym early-rush-def-bldg-sym)
-                                           (not (and early-worker-rush-active?
-                                                     (eq? race 'Zerg)
-                                                     (< (unit-count-equivalent unit-counts 'zergling) 6)))
-                                           (< (bldg-count-equivalent total-bldg-counts early-rush-def-bldg-sym) 1)
-                                           (or (>= army-supply 2) (>= minerals 150))))))) ; physics: def bldg(100M) + unit(50M)
                     (and l29-phoenix-finisher-u (not protoss-aa-heavy-escrow-unblocked?))
                     (and terran-midgame-rax-scale-due? (eq? nsym 'barracks)
-                         (let ([cur-rax (bldg-count-equivalent total-bldg-counts 'barracks)])
+                         (let ([cur-rax (tb# 'barracks)])
                            (or (and (< cur-rax 3) (>= minerals 100)) ; physics: Barracks 150M near-ready
                                (<= terran-midgame-rax-open-slots 0)
                                (and (<= terran-midgame-rax-open-slots 1)
                                     (or (and (< cur-rax 5) (>= minerals 175)) ; physics: Barracks(150M) + Marine reserve
                                         (and (>= active-bases 3) (< cur-rax 8) (>= minerals 200)))) ; physics: 3-base Barracks(150M) + Marine(50M) bank
                                (>= minerals 250)))) ; governor-param: surplus mineral barracks scaling
-                    terran-rush-marine-boost?
-                    (and zvz-early-ling-wave2-hold?
-                         (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-                         (or (eq? nsym 'zergling)
-                             (and (eq? nsym 'spine-crawler)
-                                  (= (bldg-count-equivalent total-bldg-counts 'spine-crawler) 0)
-                                  (>= (unit-count-equivalent unit-counts 'zergling) 4))
-                             (and (eq? nsym 'queen)
-                                  (= (unit-count-equivalent unit-counts 'queen) 0)
-                                  (>= (unit-count-equivalent unit-counts 'zergling) 6))))
-                    (and tvz-early-wall-marine-before-cc-escrow? (< minerals 400) ; physics: CC 400M bank check
-                         (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-                         (eq? nsym 'marine))
-                    (and protoss-early-rush-zealot-first?
-                         (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-                               (bldg-count-equivalent ready-bldg-counts 'warp-gate)) 0)
-                         (eq? nsym 'zealot))
                     (and w18-ling-boost (cdr w18-ling-boost))
-                    (and w17-marauder-boost (cdr w17-marauder-boost))
-                    zvz-rush-pool-boost?
-                    zvz-rush-ling-boost?
-                    zvz-rush-spine-boost?)
+                    (and w17-marauder-boost (cdr w17-marauder-boost)))
                  ;; Baseline BO/plan escrow (gated by combat/queen/attack/recovery checks)
                  (and (not defer-for-worker-recovery?)
                       (not sit-penalized-block?)
@@ -16507,11 +14470,8 @@
                       (not secondary-starving-primary-slots?)
                       (not scaling-fac-starving-open-slots?)
                       (not (and (memq sym '(spine-crawler bunker shield-battery))
-                                (not (and early-worker-rush-active?
-                                          (eq? race 'Zerg)
-                                          (eq? sym 'spine-crawler)
-                                          (>= (unit-count-equivalent unit-counts 'zergling) 6)))
-                                (not zvz-rush-spine-boost?)
+                                (not (and early-worker-rush-active? (eq? race 'Zerg) (eq? sym 'spine-crawler) (>= (u# 'zergling) 6)))
+                                (not (and (eq? sym 'spine-crawler) zvz-rush-spine-due?))
                                 (not w18-ling-boost)
                                 (not w17-marauder-boost)
                                 (not terran-rush-survival-bunker-due?)
@@ -16537,7 +14497,7 @@
                    (eq? nsym 'cybernetics-core)
                    (not eff-req-aa?)
                    (not eff-req-det?)
-                   (< (unit-count-equivalent unit-counts 'zealot) 4)
+                   (< (u# 'zealot) 4)
                    (or (not (hash? open-facility-slots))
                        (> open-gw-slots-live 0)
                        (< minerals 200)) ; physics: hold CyberCore while GW open or <200M
@@ -16549,9 +14509,8 @@
              [(and zerg-zvz-heavy-roach-unit-due?
                    (not zerg-macro-lair-due?)
                    (eq? nsym 'ravager)
-                   (>= (unit-count-equivalent unit-counts 'roach) 4)
-                   (< (unit-count-equivalent unit-counts 'ravager)
-                      (max 2 (quotient (unit-count-equivalent unit-counts 'roach) 2)))
+                   (>= (u# 'roach) 4)
+                   (< (u# 'ravager) (max 2 (quotient (u# 'roach) 2)))
                    (>= gas 75))
               (max 466.0 plan-weight u0)]
              [(and zerg-zvz-heavy-roach-unit-due?
@@ -16575,22 +14534,20 @@
              [(or (and terran-tvt-defer-ghost? (memq nsym '(ghost-academy ghost)))
                   (and terran-block-premature-ghost-academy? (eq? nsym 'ghost-academy)))
               (min 150.0 u-after-gas-lock)]
-             [(and early-worker-rush-active?
-                   (= (bldg-count-equivalent total-bldg-counts early-rush-root-sym) 0)
-                   (eq? nsym early-rush-root-sym))
+             [(and early-worker-rush-active? (= (tb# early-rush-root-sym) 0) (eq? nsym early-rush-root-sym))
               (max 750.0 plan-weight u0)]
              [(and early-worker-rush-active?
                    (eq? race 'Zerg)
                    root-combat-facility-ready?
                    (eq? nsym 'zergling)
-                   (< (unit-count-equivalent unit-counts 'zergling) 6))
+                   (< (u# 'zergling) 6))
               (max 780.0 plan-weight u0)]
              [(and early-worker-rush-active?
                    (eq? race 'Zerg)
                    root-combat-facility-ready?
                    (eq? nsym 'spine-crawler)
-                   (>= (unit-count-equivalent unit-counts 'zergling) 6)
-                   (< (bldg-count-equivalent total-bldg-counts 'spine-crawler) 1))
+                   (>= (u# 'zergling) 6)
+                   (< (tb# 'spine-crawler) 1))
               (max 760.0 plan-weight u0)]
              [(and early-worker-rush-active?
                    root-combat-facility-ready?
@@ -16610,31 +14567,26 @@
               (max 1400.0 plan-weight u0)]
              [(and zerg-mass-air-hydra-due? (not zerg-cap-air-spire-due?) (not zerg-cap-air-corruptor-priority-due?) (eq? nsym 'hydralisk))
               (max 1220.0 plan-weight u0)]
-             [(and protoss-early-rush-zealot-first?
-                   (> (+ (bldg-count-equivalent ready-bldg-counts 'gateway)
-                         (bldg-count-equivalent ready-bldg-counts 'warp-gate)) 0)
-                   (eq? nsym 'zealot))
+             [(and protoss-early-rush-zealot-first? (> (ready-gw#) 0) (eq? nsym 'zealot))
               (max 975.0 plan-weight u0)]
              [w18-ling-boost
               (let ([tu (car w18-ling-boost)])
                 (if (memq nsym '(zergling marine zealot adept))
                     tu
                     (max tu plan-weight u0)))]
-             [(and zvz-early-ling-wave2-hold?
-                   (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
-                   (eq? nsym 'zergling))
+             [(and zvz-early-ling-wave2-hold? (rb? 'spawning-pool) (eq? nsym 'zergling))
               (max 740.0 plan-weight u0)]
              [(and zvz-early-ling-wave2-hold?
-                   (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
+                   (rb? 'spawning-pool)
                    (eq? nsym 'spine-crawler)
-                   (= (bldg-count-equivalent total-bldg-counts 'spine-crawler) 0)
-                   (>= (unit-count-equivalent unit-counts 'zergling) 4))
+                   (= (tb# 'spine-crawler) 0)
+                   (>= (u# 'zergling) 4))
               (max 690.0 plan-weight u0)]
              [(and zvz-early-ling-wave2-hold?
-                   (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
+                   (rb? 'spawning-pool)
                    (eq? nsym 'queen)
-                   (= (unit-count-equivalent unit-counts 'queen) 0)
-                   (>= (unit-count-equivalent unit-counts 'zergling) 6))
+                   (= (u# 'queen) 0)
+                   (>= (u# 'zergling) 6))
               (max 680.0 plan-weight u0)]
              [(and protoss-early-breach-zealot-due? (eq? nsym 'zealot))
               (max 940.0 plan-weight u0)]
@@ -16654,7 +14606,7 @@
               (max 680.0 plan-weight u0)]
              [(and tvz-early-wall-marine-before-cc-escrow?
                    (< minerals 400)
-                   (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
+                   (rb? 'barracks)
                    (eq? nsym 'marine))
               (max 635.0 plan-weight u0)]
              [queen-defer-for-first-lings? (min 80.0 u-after-gas-lock)]
@@ -16663,9 +14615,9 @@
              [protoss-aa-defer-ground-only? (min 340.0 u-after-gas-lock)]
              [(and zerg-cloaked-air-crisis?
                    (eq? nsym 'overseer)
-                   (>= (unit-count-equivalent unit-counts 'overseer) 1)
-                   (= (bldg-count-equivalent total-bldg-counts 'hydralisk-den) 0)
-                   (= (bldg-count-equivalent total-bldg-counts 'spire) 0))
+                   (>= (u# 'overseer) 1)
+                   (= (tb# 'hydralisk-den) 0)
+                   (= (tb# 'spire) 0))
               (min 350.0 u-after-gas-lock)]
              [(and (eq? race 'Protoss)
                    (eq? nsym 'void-ray)
@@ -16680,7 +14632,7 @@
              [zerg-anti-tank-ling-demote? (min 420.0 u-after-gas-lock)]
              [(and (eq? race 'Terran)
                    (eq? nsym 'engineering-bay)
-                   (>= (bldg-count-equivalent total-bldg-counts 'engineering-bay) 1)
+                   (>= (tb# 'engineering-bay) 1)
                    (or terran-cloaked-det-crisis? under-attack?))
               (min 400.0 u-after-gas-lock)]
              [protoss-gas-rich-zealot-suppress? (min 40.0 u-after-gas-lock)]
@@ -16700,11 +14652,9 @@
               (min 480.0 u-after-gas-lock)]
              [(and (eq? race 'Terran)
                    (not terran-early-ground-rush-survival-due?)
-                   (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0)
-                   (< (unit-count-equivalent unit-counts 'siege-tank) 6)
-                   (or (eq? nsym 'widow-mine)
-                       (and (eq? nsym 'hellion)
-                            (< (unit-count-equivalent enemy-u-counts 'zergling) 16))))
+                   (rb? 'factory-techlab)
+                   (< (u# 'siege-tank) 6)
+                   (or (eq? nsym 'widow-mine) (and (eq? nsym 'hellion) (< (eu# 'zergling) 16))))
               (min u0 420.0)]
              [(hash-ref regime-u-b2a-ht nsym #f) => (lambda (uf) (max uf plan-weight u0))]
              [(and (or protoss-3rd-nexus-pro-due?
@@ -16716,7 +14666,7 @@
                             (not under-attack?)))
                    (eq? nsym 'twilight-council)
                    (not protoss-pvp-twilight-for-blink-due?)
-                   (> (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0))
+                   (tb? 'robotics-facility))
               (min u0 535.0)]
              [(eq? nsym 'sentry) (min u0 480.0)]
              [(and zerg-air-hydraden-before-spire? (eq? nsym 'hydralisk-den))
@@ -16740,9 +14690,7 @@
                    (memq nsym '(factory robotics-facility twilight-council starport lair
                                 evolution-chamber engineering-bay forge)))
               (min u0 320.0)]
-             [(and early-rush-override-active?
-                   (= (bldg-count-equivalent total-bldg-counts early-rush-root-sym) 0)
-                   (eq? nsym early-rush-root-sym))
+             [(and early-rush-override-active? (= (tb# early-rush-root-sym) 0) (eq? nsym early-rush-root-sym))
               (max 750.0 plan-weight u0)]
              [(and early-rush-override-active?
                    root-combat-facility-ready?
@@ -16751,7 +14699,7 @@
              [(and early-rush-override-active?
                    root-combat-facility-ready?
                    (eq? nsym early-rush-def-bldg-sym)
-                   (< (bldg-count-equivalent total-bldg-counts early-rush-def-bldg-sym) 1)
+                   (< (tb# early-rush-def-bldg-sym) 1)
                    (or (>= army-supply 2) (>= minerals 150))) ; physics: def bldg(100M) + unit(50M)
               (max 680.0 plan-weight u0)]
              [(and zerg-cap-air-spire-due? (eq? nsym 'hydralisk-den))
@@ -16764,11 +14712,10 @@
                  (min u0 485.0)]
                 [(and zerg-banshee-queen5-floor-needed?
                       (not (and zerg-air-lair-remorph-due? (>= gas 60) (< minerals 325))) ; physics: Queen(150M) + Lair(150M) buffer
-                      (or (= (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0)
-                          (and (or zerg-mass-banshee-escalation? zerg-anti-muta-escalation?)
-                               (>= (unit-count-equivalent unit-counts 'hydralisk) 4)))
+                      (or (= (rb# 'hydralisk-den) 0)
+                          (and (or zerg-mass-banshee-escalation? zerg-anti-muta-escalation?) (>= (u# 'hydralisk) 4)))
                       (or has-lair-or-hive-ready?
-                          (> (bldg-count-equivalent total-bldg-counts 'lair) 0)
+                          (tb? 'lair)
                           (< gas 100))) ; physics: Lair 100G cost
                  (max 1630.0 plan-weight u0)]
                 [(and zerg-rebuild-t15-tech-due? (>= cur-queens (max 1 active-bases)))
@@ -16796,11 +14743,7 @@
                             [else 590.0])
                       plan-weight u0)])]
              [(hash-ref regime-u-b2c1-ht nsym #f) => (lambda (uf) (max uf plan-weight u0))]
-             [zvz-rush-pool-boost? (max 720.0 plan-weight u0)]
              [emergency-rush-root-boost? (max 680.0 (+ 500.0 u0))]
-             [zvz-rush-ling-boost? (max 660.0 plan-weight u0)]
-             [zvz-rush-spine-boost? (max 650.0 plan-weight u0)]
-             [terran-rush-marine-boost? (max 640.0 plan-weight u0)]
              [(and emergency-rush-def-boost?
                    (eq? cat 'combat-unit)
                    (not (and protoss-root-cyber-due?
@@ -16811,7 +14754,7 @@
              [(hash-ref regime-u-b2c2a-ht nsym #f) => (lambda (uf) (max uf plan-weight u0))]
              [(and protoss-robo-immortal-due? (eq? nsym 'immortal))
               (if (and protoss-midgame-gateway-scale-due?
-                       (< (bldg-count-equivalent total-bldg-counts 'gateway) 3)
+                       (< (tb# 'gateway) 3)
                        (< minerals 275)) ; physics: Immortal mineral cost 275M
                   (min 520.0 u-after-gas-lock)
                   (max 562.0 plan-weight u0))]
@@ -16821,15 +14764,15 @@
                                   '(zealot gateway assimilator))))
               (min 520.0 u-after-gas-lock)]
              [(and protoss-midgame-gateway-scale-due? (eq? nsym 'gateway))
-              (let ([cur-gw (bldg-count-equivalent total-bldg-counts 'gateway)]
+              (let ([cur-gw (tb# 'gateway)]
                     [yield-to-aa-sg? (and protoss-aa-stargate-due? (< minerals 300))] ; physics: Stargate(150M)+Gateway(150M)
                     [yield-to-prism-or-imm?
                      (or protoss-midgame-warp-prism-due?
                          (and protoss-peaceful-3rd-nexus-priority-now? (< minerals 400)) ; physics: 3rd Nexus 400M
-                         (and (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
+                         (and (rb? 'robotics-facility)
                               (> open-robo-slots 0)
                               (>= enemy-siege-tank-cnt 2)
-                              (< (unit-count-equivalent unit-counts 'immortal) 3)))])
+                              (< (u# 'immortal) 3)))])
                 (cond
                   [(and protoss-anti-tempest-pvp-due? (< cur-gw (if (>= active-bases 3) 8 6)))
                    (max 610.0 plan-weight u0)]
@@ -16855,7 +14798,7 @@
                   [(> open-gw-slots-live 0) (max 455.0 u0)]
                   [else (max (if (or (>= workers 44) (>= minerals 250)) 492.0 485.0) plan-weight u0)]))] ; pro-data: 2-base saturated gateway floor
              [(and terran-midgame-rax-scale-due? (eq? nsym 'barracks))
-              (let ([cur-rax (bldg-count-equivalent total-bldg-counts 'barracks)])
+              (let ([cur-rax (tb# 'barracks)])
                 (cond
                   [(= cur-rax 1) (max 556.0 plan-weight u0)]
                   [(< cur-rax 3) (max 540.0 plan-weight u0)]
@@ -16868,24 +14811,13 @@
                   [(> terran-midgame-rax-open-slots 0) (max 455.0 u0)]
                   [else (max (if (or (>= workers 44) (>= minerals 250)) 492.0 485.0) plan-weight u0)]))] ; pro-data: 2-base saturated barracks floor
              [(hash-ref regime-u-b2c2b-ht nsym #f) => (lambda (uf) (max uf plan-weight u0))]
-             [terran-orbital-priority-due? (max 512.0 plan-weight u0)]
-             [(and zerg-unwalled-speedling-punish-due?
-                   (eq? nsym 'queen)
-                   (>= (unit-count-equivalent unit-counts 'queen) 2))
+             [(and zerg-unwalled-speedling-punish-due? (eq? nsym 'queen) (>= (u# 'queen) 2))
               (min 440.0 u-after-gas-lock)]
-             [(and protoss-anti-reaper-macro-active?
-                   (eq? nsym 'gateway)
-                   (< (+ (bldg-count-equivalent total-bldg-counts 'gateway)
-                         (bldg-count-equivalent total-bldg-counts 'warp-gate))
-                      2))
-              (max 504.0 plan-weight u0)]
              [(and protoss-anti-reaper-macro-active?
                    (not protoss-early-reaper-battery-due?)
                    (not protoss-pvp-anti-phoenix-battery-due?)
                    (eq? nsym 'shield-battery))
-              (min (if (= (bldg-count-equivalent total-bldg-counts 'shield-battery) 0) 496.0 484.0)
-                   u-after-gas-lock)]
-             [zerg-early-pro-queen-boost? (max 518.0 plan-weight u0)]
+              (min (if (= (tb# 'shield-battery) 0) 496.0 484.0) u-after-gas-lock)]
              [else
               (define u-base
                 (cond
@@ -16904,22 +14836,20 @@
                   [is-repaired? (max (+ 380.0 u0) 520.0)]
                   [(and (memq sym '(extractor refinery assimilator))
                         (not (and (eq? sym 'extractor) zerg-tight-supply-block-preempt?))
-                        (or (= (bldg-count-equivalent total-bldg-counts sym) 0)
+                        (or (= (tb# sym) 0)
                             (and (escrow-flow-report-need-more-gas-geysers? flow-report)
                                  (not under-early-rush-crisis?)
                                  (not early-ling-rush-defense-active?)
                                  (not early-proxy-marauder-rush-active?)
                                  (not (terran-defer-for-111-sym? sym))))
                         (>= workers 15)
-                        (or (not (eq? sym 'assimilator))
-                            (> (bldg-count-equivalent total-bldg-counts 'gateway) 0))
+                        (or (not (eq? sym 'assimilator)) (tb? 'gateway))
                         (not (and terran-tvz-wall-depot2-due? (eq? sym 'refinery)))
                         (not natural-exp-window?)
                         (not zerg-16-hatch-pending?))
                    (max plan-weight
                         (cond
-                          [(and (escrow-flow-report-need-more-gas-geysers? flow-report)
-                                (<= (bldg-count-equivalent total-bldg-counts sym) 1))
+                          [(and (escrow-flow-report-need-more-gas-geysers? flow-report) (<= (tb# sym) 1))
                            585.0] ; governor-param: gas geyser #2 above optional upgrade bays when gas-starved
                           [(escrow-flow-report-need-more-gas-geysers? flow-report) 520.0]
                           [else 490.0])
@@ -17000,15 +14930,14 @@
                       (not zvz-early-ling-wave2-hold?)
                       (not zerg-anti-bio-needs-morph-lings?)
                       (not zerg-unwalled-speedling-punish-due?)
-                      (>= (unit-count-equivalent unit-counts 'zergling)
-                          (if (eq? enemy-race 'Zerg) 6 4)))
+                      (>= (u# 'zergling) (if (eq? enemy-race 'Zerg) 6 4)))
                  (min u-base 440.0)]
                 [(and zerg-has-ready-gas-combat-tech?
                       (eq? nsym 'zergling)
                       (not zerg-anti-bio-needs-morph-lings?)
                       (not zerg-unwalled-speedling-punish-due?)
                       (>= gas 25)
-                      (>= (unit-count-equivalent unit-counts 'zergling) 8)
+                      (>= (u# 'zergling) 8)
                       (not under-early-rush-crisis?)
                       (not early-ling-rush-defense-active?)
                       (not zvz-early-ling-defense-due?)
@@ -17021,7 +14950,7 @@
                       (not zerg-anti-bio-needs-morph-lings?)
                       (not zerg-unwalled-speedling-punish-due?)
                       (>= gas 50)
-                      (>= (unit-count-equivalent unit-counts 'zergling) 6)
+                      (>= (u# 'zergling) 6)
                       (not under-early-rush-crisis?))
                  (min u-base 440.0)]
                 [(and (eq? race 'Protoss)
@@ -17055,7 +14984,6 @@
                          [utility-score cand-u]
                          [blocking-allowed? (not (not cand-blk?))])])])))
 
-  ;; Slice 1.5A utility overrides, counter pivots, escrow preemptions, and failing-comp suppression
   (define slice15-adjusted-cands
     (if (and (not opp-cap-air-override?) (eq? loss-recovery-mode 'none))
         all-adjusted-cands
@@ -17083,12 +15011,13 @@
           (define sit-aa-capped-here?
             (let ([cap (hash-ref sit-unit-caps csym #f)])
               (or (eq? (hash-ref sit-penalties csym #f) 'aa-supply-over-cap)
-                  (and (exact-integer? cap)
-                       (> (unit-count-equivalent unit-counts csym) 0)
-                       (>= (unit-count-equivalent unit-counts csym) cap)))))
+                  (and (exact-integer? cap) (u? csym) (>= (u# csym) cap)))))
           (define-values (u1 blk1)
             (if opp-cap-air-override?
-                (let ([cap-u (hash-ref cap-air-boost-table csym #f)])
+                (let ([cap-u (and (or (not (eq? race 'Zerg))
+                                      (not (memq csym '(infestation-pit hive viper zerg-flyer-armor-2)))
+                                      zerg-cap-air-6corruptor-tech-due?)
+                                  (hash-ref cap-air-boost-table csym #f))])
                   (cond
                     [(and terran-need-3rd-cc-over-tech-air? (memq csym '(cyclone viking-fighter)))
                      (values (min u 460.0) #f)]
@@ -17124,7 +15053,7 @@
                                                      (hash? open-facility-slots)
                                                      (<= open-starport-slots 0))
                                                 (and (eq? csym 'starport)
-                                                     (>= (bldg-count-equivalent total-bldg-counts 'starport) 1)
+                                                     (>= (tb# 'starport) 1)
                                                      (not terran-air-dom-starport-scale-due?)
                                                      (or (< minerals 200) (< gas 100) (< workers 44))))))
                                   (not (and protoss-aa-stalker-over-heavy-escrow?
@@ -17174,16 +15103,13 @@
                (cond
                  [(and (eq? race 'Protoss)
                        (>= workers 22) ; pro-data: 2-base Robo tech unlock floor
-                       (> (bldg-count-equivalent ready-bldg-counts 'robotics-bay) 0)
-                       (or (and (eq? csym 'immortal)
-                                (= (unit-count-equivalent unit-counts 'immortal) 0)
-                                (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0))
+                       (rb? 'robotics-bay)
+                       (or (and (eq? csym 'immortal) (= (u# 'immortal) 0) (rb? 'robotics-facility))
                            (and (eq? csym 'colossus)
-                                (>= (unit-count-equivalent unit-counts 'immortal) 1)
-                                (= (unit-count-equivalent unit-counts 'colossus) 0)
+                                (>= (u# 'immortal) 1)
+                                (= (u# 'colossus) 0)
                                 (not (step-already-satisfied? 'extended-thermal-lance)))
-                           (and (eq? csym 'extended-thermal-lance)
-                                (>= (unit-count-equivalent unit-counts 'colossus) 1))))
+                           (and (eq? csym 'extended-thermal-lance) (>= (u# 'colossus) 1))))
                   (values (max u1 500.0) #t)]
                  [(and (not (and under-early-rush-crisis? (< army-supply 6)))
                        (not early-cheese-flood-active?)
@@ -17197,11 +15123,11 @@
                                 (not (and (or under-attack? (> enemy-threat-supply 2)) (< army-supply 4)))
                                 (not (and (not (or eff-req-aa? keep-spire-aa? enemy-cap-air? zvp-stargate-threat?))
                                           (or under-attack? (> enemy-threat-supply army-supply))))
-                                (< (unit-count-equivalent unit-counts 'queen) desired-queens))
+                                (< (u# 'queen) desired-queens))
                            (and (eq? race 'Terran)
                                 (eq? csym 'orbital-command)
-                                (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0)
-                                (< (bldg-count-equivalent total-bldg-counts 'orbital-command) active-bases))))
+                                (rb? 'barracks)
+                                (< (tb# 'orbital-command) active-bases))))
                   (values (if (eq? cat 'supply) u1 (max u1 498.0))
                           (not (and (eq? csym 'queen) (or queen-non-blocking-now? zerg-pause-queen-for-lair?))))]
                  [(and lr-boost-static-def?
@@ -17209,11 +15135,10 @@
                        (or (not (memq csym '(spore-crawler missile-turret photon-cannon)))
                            eff-req-aa?
                            eff-req-det?)
-                       (< (bldg-count-equivalent total-bldg-counts csym) (max 1 active-bases)))
+                       (< (tb# csym) (max 1 active-bases)))
                   (values (max u1 496.0)
                           (and prereq-ok?
-                               (not (and (memq csym '(spore-crawler missile-turret photon-cannon))
-                                         (>= (bldg-count-equivalent total-bldg-counts csym) 1)))))]
+                               (not (and (memq csym '(spore-crawler missile-turret photon-cannon)) (>= (tb# csym) 1)))))]
                  [(and lr-preempt-greedy-tech?
                        (not opp-cap-air-override?)
                        (not (slice15-lr-tech-protected? csym))
@@ -17234,11 +15159,10 @@
                        (or (not (memq csym '(spore-crawler missile-turret)))
                            eff-req-aa?
                            eff-req-det?)
-                       (< (bldg-count-equivalent total-bldg-counts csym) 2))
+                       (< (tb# csym) 2))
                   (values (max u1 494.0)
                           (and prereq-ok?
-                               (not (and (memq csym '(spore-crawler missile-turret photon-cannon))
-                                         (>= (bldg-count-equivalent total-bldg-counts csym) 1)))))]
+                               (not (and (memq csym '(spore-crawler missile-turret photon-cannon)) (>= (tb# csym) 1)))))]
                  [(and lr-preempt-greedy-tech?
                        slice15-defense-stabilized?
                        (not opp-cap-air-override?)
@@ -17251,12 +15175,11 @@
                (cond
                  [(and (memq csym slice15-choke-def-syms)
                        (not (and (eq? csym 'spine-crawler) zerg-suppress-spine-vs-air?))
-                       (not (and (eq? csym 'bunker)
-                                 (< (unit-count-equivalent unit-counts 'marine) 2)))
+                       (not (and (eq? csym 'bunker) (< (u# 'marine) 2)))
                        (or (not (memq csym '(spore-crawler missile-turret)))
                            eff-req-aa?
                            eff-req-det?)
-                       (< (bldg-count-equivalent total-bldg-counts csym)
+                       (< (tb# csym)
                           (case csym
                             [(photon-cannon) (if (or eff-req-aa? eff-req-det? enemy-cloaked-threat-active?) (min 2 active-bases) 1)]
                             [(shield-battery) protoss-shield-battery-hard-cap]
@@ -17267,8 +15190,7 @@
                             [else (min 4 (max 2 active-bases))])))
                   (values (max u1 494.0)
                           (and prereq-ok?
-                               (not (and (memq csym '(spore-crawler missile-turret photon-cannon))
-                                         (>= (bldg-count-equivalent total-bldg-counts csym) 1)))))]
+                               (not (and (memq csym '(spore-crawler missile-turret photon-cannon)) (>= (tb# csym) 1)))))]
                  [(and (not opp-cap-air-override?) w-counter-u)
                   (values (max u1 w-counter-u)
                           (and prereq-ok?
@@ -17295,9 +15217,6 @@
                        [utility-score u2-final]
                        [blocking-allowed? blk2-final]))))
 
-  ;; Loop 66 / Architecture Phase C1 (`#1987` Section 2.3): Bounded `+20.0` cross-step
-  ;; arbiter override-feedback boosts (strictly non-disruptive to P0 survival/supply
-  ;; and opening BO step 1-3 invariants).
   (define arbiter-bo-early-lock?
     (and bo-raw-goal
          (<= (pro-bo-goal-min-supply bo-raw-goal) 19)))
@@ -17357,10 +15276,6 @@
   (define sorted-cands active-cands)
 
   ;; Mutable simulation ledger for this frame's scheduling pass
-  (define desired-corruptor-cap
-    (if (eq? race 'Zerg)
-        (zerg-enemy-capital-air-corruptor-cap enemy-u-counts eff-req-aa? enemy-race)
-        0))
   (define rem-min minerals)
   (define rem-gas gas)
   (define rem-sup (max 0 supply-left))
@@ -17382,8 +15297,7 @@
     (and (memq race '(Terran Protoss))
          (< workers worker-cap-now)
          (or (not cheese-active?) (< workers cheese-worker-cap))
-         (or (not (hash? open-facility-slots))
-             (> (hash-ref open-facility-slots 'townhall 0) 0))
+         (slot-open? 'townhall)
          (not supply-preempt-now?)
          (not supply-lockout-active?)
          (not zero-townhall-rebuild-due?)
@@ -17422,10 +15336,8 @@
         (and zero-townhall-rebuild-due? (eq? csym race-expand-sym))
         (and (emergency-cloak-det-boost-info csym) #t)
         (and (memq csym '(overseer observer raven))
-             (= (unit-count-equivalent unit-counts csym) 0)
-             (or requires-detection?
-                 (and (hash? enemy-u-counts)
-                      (> (unit-count-equivalent enemy-u-counts 'observer) 0))))
+             (= (u# csym) 0)
+             (or requires-detection? (and (hash? enemy-u-counts) (eu? 'observer))))
         (and early-worker-rush-active? (memq csym '(zergling spine-crawler marine zealot)))
         (and early-ling-rush-defense-active? (<= army-supply 8) (early-ling-rush-boost-info csym))
         (and early-proxy-marauder-rush-active? (< army-supply 12) (early-proxy-marauder-boost-info csym))
@@ -17457,9 +15369,7 @@
                 (and (eq? csym 'factory-techlab) terran-tvt-factl-priority-due?)
                 (and (eq? csym 'siege-tank)
                      (or terran-tvt-tank1-hard-lock?
-                         (and (or terran-111-tvt-tank-due? terran-tvt-tank4-lock-due?)
-                              (< (unit-count-equivalent unit-counts 'siege-tank) 2)
-                              (>= gas 90)))) ; physics: tank gas near-ready
+                         (and (or terran-111-tvt-tank-due? terran-tvt-tank4-lock-due?) (< (u# 'siege-tank) 2) (>= gas 90)))) ; physics: tank gas near-ready
                 (and (eq? csym 'viking-fighter) terran-det-viking-due?
                      (or (>= enemy-banshee-cnt 2) terran-enemy-banshee-starport-tl?))
                 (and (eq? csym 'command-center)
@@ -17479,8 +15389,7 @@
                 (and (eq? csym 'stalker)
                      protoss-urgent-aa-reaper-stalker-due?
                      (if protoss-active-air-cloak-raid? (>= workers 4) (>= workers 20))) ; physics: 1-base saturated economy (16m+4g)
-                (and (eq? csym 'colossus) protoss-colossus-core2-due?
-                     (>= gas (if (= (unit-count-equivalent unit-counts 'colossus) 0) 60 100))) ; physics: core colossus gas
+                (and (eq? csym 'colossus) protoss-colossus-core2-due? (>= gas (if (= (u# 'colossus) 0) 60 100))) ; physics: core colossus gas
                 (and (eq? csym 'stargate) protoss-anti-tempest-stargate-due?)
                 (and (eq? csym 'fleet-beacon) protoss-anti-tempest-fleet-beacon-due?)
                 (and (eq? csym 'nexus) (or late-1base-commit-expand-due? protoss-3rd-nexus-oversat-urgent?))))
@@ -17491,7 +15400,7 @@
                      (or zerg-banshee-lair-rush-due? zerg-zvp-dt-lair-due? zerg-air-lair-remorph-due?))
                 (and (eq? csym 'hydralisk-den) (or zerg-mass-air-aa-tech-due? zerg-zvt-banshee-aa-rush?))))
        'T0]
-      [(and (eq? csym 'robotics-bay) protoss-pvt-midgame-chargelot-due? (< (unit-count-equivalent unit-counts 'zealot) 6))
+      [(and (eq? csym 'robotics-bay) protoss-pvt-midgame-chargelot-due? (< (u# 'zealot) 6))
        'T2]
       [(memq csym protected-core-gas-syms) 'T1]
       [else (macro-game-plan-tier-for-category cat #f)]))
@@ -17511,7 +15420,7 @@
     (define pslot (if node (sc2-tech-node-producer-slot node) 'worker))
 
     ;; Strict singleton (== 0) and upgrade-bay (<= 2) deduplication across existing+pending+same-frame.
-    (define existing-tech-cnt (bldg-count-equivalent total-bldg-counts csym))
+    (define existing-tech-cnt (tb# csym))
     (define sched-tech-cnt (hash-ref seen-tech-counts csym 0))
     (define cheese-bldg-not-yet-due?
       (and cheese-opening-lock?
@@ -17533,564 +15442,215 @@
                   (let ([earliest-sec (apply min (map (lambda (g) (exact->inexact (pro-bo-goal-target-sec g))) matching))])
                     (and (> earliest-sec 0.0)
                          (< el-sec (- earliest-sec 20.0))))))))
+    (define (tcap? cap) (< (+ existing-tech-cnt sched-tech-cnt) cap))
+    (define (ucap? sym cap) (< (+ (u# sym) (hash-ref seen-unit-counts sym 0)) cap))
     (define tech-cap-ok?
       (cond
-        [(and cheese-active?
-              (eq? cat 'expansion)
-              (>= (+ total-townhalls-incl-pending sched-tech-cnt) cheese-max-bases))
-         #f]
-        [cheese-bldg-not-yet-due?
-         #f]
-        [(and cheese-active?
-              (not (eq? cat 'supply))
-              (not (eq? cat 'worker))
-              (not (is-repaired-prereq? id))
-              (not (and under-attack? (memq csym '(spine-crawler spore-crawler bunker missile-turret photon-cannon shield-battery))))
-              (not (and zerg-lifted-terran-closeout? (memq csym '(lair spire mutalisk corruptor))))
-              (not (hash-ref cheese-allowed-syms csym #f))
-              (not (hash-ref cheese-allowed-syms id #f)))
-         #f]
-        [(wd-sym-on-cooldown? csym)
-         #f]
-        [(refusal-active? ws-physical-refusals csym frame)
-         #f]
-        [(zerg-2base-3rd-hatch-deferred-sym? csym)
-         #f]
-        [(and (eq? race 'Protoss)
-              (not (emergency-cloak-det-boost-info csym))
-              (or (and protoss-forge-gated-off? (eq? csym 'forge))
-                  (and protoss-defer-forge-robobay? (memq csym '(forge robotics-bay templar-archive)))))
-         #f]
-        [(and protoss-robo-bay-unsafe-defer? (eq? csym 'robotics-bay))
-         #f]
-        [(protoss-early-2nd-t2-tech-deferred?
-          csym
-          (+ (hash-ref seen-tech-counts 'robotics-facility 0)
-             (hash-ref seen-tech-counts 'twilight-council 0)
-             (hash-ref seen-tech-counts 'stargate 0)
-             (if (ormap (lambda (ee)
-                          (memq (normalize-brain-sym (cadddr ee))
-                                '(robotics-facility twilight-council stargate)))
-                        escrowed-entries)
-                 1
-                 0)))
-         #f]
-        [(zerg-quad-tech-deferred-sym? csym)
-         #f]
-        [(and zerg-zvz-rush-suppress-t15-tech? (memq csym '(roach-warren baneling-nest)))
-         #f]
-        [(and zerg-banshee-suppress-ground-t15-tech? (memq csym '(roach-warren baneling-nest)))
-         #f]
-        [(zerg-banshee-defer-ground-gas-sym? csym)
-         #f]
-        [(zerg-zvz-heavy-roach-deferred-sym? csym)
-         #f]
-        [(zerg-heavy-air-frozen-sym? csym)
-         #f]
-        [(and zerg-heavy-air-ov-capped? (eq? csym 'overlord))
-         #f]
-        [(terran-confirmed-cloak-defer-prod-sym? csym)
-         #f]
-        ;; Loop 65F (`#1920`/`#1923` `#56/#77`): Defer non-crisis Starport (< 300M) during TvT Tank #1 hard-lock!
-        [(and terran-tvt-tank1-hard-lock?
-              (eq? csym 'starport)
-              (not terran-det-starport-due?)
-              (not terran-air-dom-starport-scale-due?)
-              (< minerals 300))
-         #f]
-        ;; L43-P0-2a + Loop 75 A2: Block Armory (<250G, unless >= 7:30 after +1W) and 2nd EngineeringBay while TvT SiegeTank < 4!
-        [(and terran-tvt-tank4-gas-lock?
-              (or (and (eq? csym 'armory)
-                       (< gas 250)
-                       (not (and (>= frame 10080)
-                                 (or (has-upgrade-sym? 'terran-infantry-weapons-1 researched-upgrades)
-                                     (has-upgrade-sym? 'terran-infantry-weapons-1 pending-upgrades)))))
-                  (and (eq? csym 'engineering-bay)
-                       (>= (+ existing-tech-cnt sched-tech-cnt) 1))))
-         #f]
-        ;; L43-P0-2b + L60 + L61 (`#53 zig-reapers`): Block EBay / FactoryTechLab / BarracksTechLab / Armory
-        ;; + Factory #2+ + BarracksReactor (unless >=150M & rax-reactor-due?) while holding early TvT Reapers!
-        [(and (or (and terran-early-ground-rush-survival-due? (>= enemy-reaper-cnt 3))
-                  terran-early-tvt-mass-reaper-defer-tech?)
-              (or (memq csym '(engineering-bay factory-techlab barracks-techlab armory))
-                  (and terran-early-tvt-mass-reaper-defer-tech?
-                       (or (and (eq? csym 'factory)
-                                (>= (bldg-count-equivalent total-bldg-counts 'factory) 1))
-                           (and (eq? csym 'barracks-reactor)
-                                (not (and terran-rush-survival-rax-reactor-due? (>= minerals 150))))))))
-         #f]
-        ;; L61 (`#42 PvZ Thessaloniki`, `#57 PvT Mulebot`): Defer <3:30 Protoss RoboticsFacility while <=4 combat under active flood!
-        [(and protoss-early-flood-defer-robo? (eq? csym 'robotics-facility))
-         #f]
-        ;; L61B (`#54 PvT zig-reapers`): Defer <5:00 mid-tier tech & Nexus while >=2 Reapers & <6 Stalkers!
-        [(protoss-early-mass-reaper-deferred-tech-sym? csym)
-         #f]
-        ;; L47-P0-2b (`#53 zig-reapers`): Block OC & CC #2 vs >= 2 pre-5:00 Reapers until >= 6 Marines or Bunker/Hellion!
-        [(terran-early-reaper2-deferred-sym? csym)
-         #f]
-        ;; L48-P0-2b (`#12`/`#39`/`#51` PvPNatDelay): Defer GW#3+, Cannon#2+, Twilight, non-det Forge before Nexus #2!
-        [(pvp-nat-deferred-bldg-sym? csym)
-         #f]
-        ;; L43-P0-2b (`Clicadinha P`): Block TwilightCouncil / Forge / RoboBay while locking < 4 Immortals vs >= 6 Roaches!
-        [(and protoss-pvz-mass-roach-immortal-lock?
-              (memq csym '(twilight-council forge robotics-bay)))
-         #f]
-        ;; Loop 85B: Hard-block greedy tech/upgrades under active <5:30 rush / proxy / TvZ Roach bust
-        ;; so utility demotion alone never lets Twilight/Stimpack/Addons/Armory leak on idle frames!
-        [(and l85-protoss-rush-immortal-first?
-              (or (memq csym '(twilight-council robotics-bay templar-archive dark-shrine))
-                  (and (eq? csym 'forge) (not l85-protoss-confirmed-cloak-or-mine?))))
-         #f]
-        [(and (l85-tvp-proxy-defer-sym? csym)
-              (memq csym '(engineering-bay factory-techlab barracks-techlab barracks-reactor
-                           armory stimpack combat-shield concussive-shells)))
-         #f]
-        [(and (l85-tvz-roach-tank-defer-sym? csym)
-              (memq csym '(armory barracks-reactor starport-reactor stimpack)))
-         #f]
-        [(home-crisis-suppressed-tech-or-exp-sym? csym)
-         #f]
-        [(and terran-defer-ghost-acad-any? (eq? csym 'ghost-academy))
-         #f]
-        [(and (eq? race 'Protoss)
-              (eq? csym 'robotics-bay)
-              (= active-bases 2)
-              (not protoss-2base-robo-bay-timing-ok?)
-              (< minerals 500))
-         #f]
-        [(and terran-tvt-defer-4th-cc? (eq? csym 'command-center))
-         #f]
-        [(and (memq csym '(nexus command-center))
-              (>= total-townhalls-incl-pending 3)
-              (< minerals 1000)
-              (or (> pending-townhalls-cnt 0)
-                  (> (- (max eff-th-total-cnt total-townhalls-incl-pending)
-                        (for/sum ([s (in-list '(nexus command-center orbital-command planetary-fortress))])
-                          (hash-ref ready-bldg-counts s 0)))
-                     0)
-                  (and (eq? csym 'nexus) (< army-supply 22) (not protoss-l86-late-nexus-due?))))
-         #f]
+        [(or (and cheese-active? (eq? cat 'expansion) (>= (+ total-townhalls-incl-pending sched-tech-cnt) cheese-max-bases))
+             cheese-bldg-not-yet-due?
+             (and cheese-active? (not (eq? cat 'supply)) (not (eq? cat 'worker)) (not (is-repaired-prereq? id))
+                  (not (and under-attack? (memq csym '(spine-crawler spore-crawler bunker missile-turret photon-cannon shield-battery))))
+                  (not (and zerg-lifted-terran-closeout? (memq csym '(lair spire mutalisk corruptor))))
+                  (not (hash-ref cheese-allowed-syms csym #f)) (not (hash-ref cheese-allowed-syms id #f)))
+             (wd-sym-on-cooldown? csym)
+             (refusal-active? ws-physical-refusals csym frame)
+             (zerg-2base-3rd-hatch-deferred-sym? csym)
+             (step-shared-defer-blocked? csym)
+             (and (eq? race 'Protoss) (not (emergency-cloak-det-boost-info csym))
+                  (or (and protoss-forge-gated-off? (eq? csym 'forge))
+                      (and protoss-defer-forge-robobay? (memq csym '(forge robotics-bay templar-archive)))))
+             (protoss-early-2nd-t2-tech-deferred?
+              csym (+ (hash-ref seen-tech-counts 'robotics-facility 0) (hash-ref seen-tech-counts 'twilight-council 0)
+                      (hash-ref seen-tech-counts 'stargate 0)
+                      (if (ormap (lambda (ee) (memq (normalize-brain-sym (cadddr ee)) '(robotics-facility twilight-council stargate)))
+                                 escrowed-entries) 1 0)))
+             (zerg-quad-tech-deferred-sym? csym)
+             (and zerg-zvz-rush-suppress-t15-tech? (memq csym '(roach-warren baneling-nest)))
+             (zerg-heavy-air-frozen-sym? csym)
+             (and zerg-heavy-air-ov-capped? (eq? csym 'overlord))
+             (and terran-tvt-tank1-hard-lock? (eq? csym 'starport) (not terran-det-starport-due?) (not terran-air-dom-starport-scale-due?) (< minerals 300)) ; physics: Tank(150M) + Starport(150M)
+             (and terran-tvt-tank4-gas-lock?
+                  (or (and (eq? csym 'armory) (< gas 250) ; physics: Tank(125G) + Armory(100G) gas lock
+                           (not (and (>= frame (SC2-SECONDS->FRAMES 450.0))
+                                     (or (has-upgrade-sym? 'terran-infantry-weapons-1 researched-upgrades)
+                                         (has-upgrade-sym? 'terran-infantry-weapons-1 pending-upgrades)))))
+                      (and (eq? csym 'engineering-bay) (>= (+ existing-tech-cnt sched-tech-cnt) 1))))
+             (step-terran-reaper-defer-tech? csym)
+             (and protoss-early-flood-defer-robo? (eq? csym 'robotics-facility))
+             (protoss-early-mass-reaper-deferred-tech-sym? csym)
+             (and protoss-pvz-mass-roach-immortal-lock? (memq csym '(twilight-council forge robotics-bay)))
+             (and l85-protoss-rush-immortal-first?
+                  (or (memq csym '(twilight-council robotics-bay templar-archive dark-shrine))
+                      (and (eq? csym 'forge) (not l85-protoss-confirmed-cloak-or-mine?))))
+             (and (l85-tvp-proxy-defer-sym? csym)
+                  (memq csym '(engineering-bay factory-techlab barracks-techlab barracks-reactor armory stimpack combat-shield concussive-shells)))
+             (and (l85-tvz-roach-tank-defer-sym? csym) (memq csym '(armory barracks-reactor starport-reactor stimpack)))
+             (home-crisis-suppressed-tech-or-exp-sym? csym)
+             (and terran-defer-ghost-acad-any? (eq? csym 'ghost-academy))
+             (and (eq? race 'Protoss) (eq? csym 'robotics-bay) (= active-bases 2) (not protoss-2base-robo-bay-timing-ok?) (< minerals 500)) ; governor-param: 2-base RoboBay mineral gate
+             (and terran-tvt-defer-4th-cc? (eq? csym 'command-center))
+             (and (memq csym '(nexus command-center)) (>= total-townhalls-incl-pending 3) (< minerals 1000) ; governor-param: 3+ base concurrent expand gate
+                  (or (> pending-townhalls-cnt 0)
+                      (> (- (max eff-th-total-cnt total-townhalls-incl-pending)
+                            (for/sum ([s (in-list '(nexus command-center orbital-command planetary-fortress))]) (hash-ref ready-bldg-counts s 0))) 0)
+                      (and (eq? csym 'nexus) (< army-supply 22) (not protoss-l86-late-nexus-due?))))
+             (step-zerg-2base-t15-blocked? csym (hash-ref seen-tech-counts 'roach-warren 0) (hash-ref seen-tech-counts 'baneling-nest 0))) #f]
         [(eq? csym 'hatchery)
          (< (+ total-townhalls-incl-pending sched-tech-cnt)
-            (cond
-              [(and zerg-5th-6th-hatch-anti-turtle-due?
-                    (>= total-townhalls-incl-pending 5))
-               6]
-              [zerg-5th-6th-hatch-anti-turtle-due? 5]
-              [(and l86-safe-expand-env?
-                    (>= army-supply 45)
-                    (or (>= frame 16800) (>= ws-depleting-bases 2) l86-anti-turtle-expand-pressure?))
-               7]
-              [(and l86-safe-expand-env? (>= army-supply 45)) 6]
-              [(>= army-supply 45) 5]
-              [else 4]))]
-        [(and zerg-2base-second-t15-tech-blocked?
-              (or (and (not zerg-2base-rw-allowed-with-bn?)
-                       (eq? csym 'roach-warren)
-                       (> (+ (bldg-count-equivalent total-bldg-counts 'baneling-nest)
-                             (hash-ref seen-tech-counts 'baneling-nest 0)) 0))
-                  (and (not zerg-anti-bio-baneling-nest-due?)
-                       (eq? csym 'baneling-nest)
-                       (> (+ (bldg-count-equivalent total-bldg-counts 'roach-warren)
-                             (hash-ref seen-tech-counts 'roach-warren 0)) 0))))
-         #f]
-        [(eq? csym 'spire)
-         (= (+ (bldg-count-equivalent total-bldg-counts 'spire)
-               (bldg-count-equivalent total-bldg-counts 'greater-spire)
-               sched-tech-cnt)
-            0)]
-        [(eq? csym 'cybernetics-core)
-         (< (+ (max existing-tech-cnt (bldg-count-equivalent ready-bldg-counts 'cybernetics-core))
-               sched-tech-cnt)
-            protoss-cyber-core-cap)]
-        [(memq csym SC2-SINGLETON-TECH-BUILDINGS)
-         (= (+ (max existing-tech-cnt (bldg-count-equivalent ready-bldg-counts csym))
-               sched-tech-cnt)
-            0)]
-        [(eq? csym 'forge)
-         (< (+ existing-tech-cnt sched-tech-cnt)
-            (if (or (< active-bases 3) enemy-air-dominant? (< army-supply 30)) 1 2))]
-        [(eq? csym 'engineering-bay)
-         (< (+ (max existing-tech-cnt (bldg-count-equivalent ready-bldg-counts 'engineering-bay))
-               sched-tech-cnt)
-            terran-ebay-cap)]
-        [(memq csym SC2-DUAL-CAP-TECH-BUILDINGS)
-         (< (+ existing-tech-cnt sched-tech-cnt) 2)]
-        [(and protoss-5th-plus-nexus-capped? (eq? csym 'nexus))
-         #f]
-        [(protoss-banshee-hard-block-sym? csym)
-         #f]
+            (cond [(and zerg-5th-6th-hatch-anti-turtle-due? (>= total-townhalls-incl-pending 5)) 6]
+                  [zerg-5th-6th-hatch-anti-turtle-due? 5]
+                  [(and l86-safe-expand-env? (>= army-supply 45)
+                        (or (>= frame (SC2-SECONDS->FRAMES 750.0)) (>= ws-depleting-bases 2) l86-anti-turtle-expand-pressure?)) 7]
+                  [(and l86-safe-expand-env? (>= army-supply 45)) 6]
+                  [(>= army-supply 45) 5] [else 4]))]
+        [(eq? csym 'spire) (= (+ (tb# 'spire) (tb# 'greater-spire) sched-tech-cnt) 0)]
+        [(eq? csym 'cybernetics-core) (< (+ (max existing-tech-cnt (rb# 'cybernetics-core)) sched-tech-cnt) protoss-cyber-core-cap)]
+        [(memq csym SC2-SINGLETON-TECH-BUILDINGS) (and (not (singleton-tech-exists? csym)) (= sched-tech-cnt 0))]
+        [(eq? csym 'forge) (tcap? step-forge-cap)]
+        [(eq? csym 'engineering-bay) (< (+ (max existing-tech-cnt (rb# 'engineering-bay)) sched-tech-cnt) terran-ebay-cap)]
+        [(memq csym SC2-DUAL-CAP-TECH-BUILDINGS) (tcap? 2)]
         [(eq? csym 'gateway)
-         (< (+ existing-tech-cnt sched-tech-cnt)
-            (cond
-              [(and early-worker-rush-active?
-                    (< (unit-count-equivalent unit-counts 'zealot) 3))
-               1]
-              [protoss-12pool-2gate-cap-active? 2]
-              [pvp-nat-defer-gate3-cannon2? 2]
-              [protoss-gw-core-tech-hold-active? 4]
-              [else protoss-gw-army-cap-now]))]
+         (tcap? (cond [(and early-worker-rush-active? (< (u# 'zealot) 3)) 1]
+                      [protoss-12pool-2gate-cap-active? 2] [pvp-nat-defer-gate3-cannon2? 2]
+                      [protoss-gw-core-tech-hold-active? 4] [else protoss-gw-army-cap-now]))]
         [(memq csym '(extractor refinery assimilator))
-         (< (+ existing-tech-cnt sched-tech-cnt)
-            (if (and (eq? csym 'assimilator)
-                     protoss-confirmed-banshee-or-sptl?
-                     (< (unit-count-equivalent unit-counts 'stalker) protoss-urgent-aa-stalker-target))
-                (min 2 (gas-building-cap active-bases))
-                (gas-building-cap active-bases)))]
-        [(eq? csym 'barracks-techlab)
-         (< (+ existing-tech-cnt sched-tech-cnt) desired-rax-tl)]
-        [(and (eq? csym 'barracks)
-              early-worker-rush-active?
-              (< (unit-count-equivalent unit-counts 'marine) 4))
-         (< (+ existing-tech-cnt sched-tech-cnt) 1)]
-        [(and (eq? csym 'barracks) terran-tvt-rax-cap-for-tanks?)
-         (< (+ existing-tech-cnt sched-tech-cnt) 2)]
-        [(and (eq? csym 'barracks)
-              (<= active-bases 2)
-              (<= total-townhalls-incl-pending 2)
-              (< minerals 800))
-         (< (+ existing-tech-cnt sched-tech-cnt) 4)]
-        [(and (eq? csym 'barracks)
-              (<= total-townhalls-incl-pending 2)
-              (< minerals 1200))
-         (< (+ existing-tech-cnt sched-tech-cnt) 5)]
-        ;; Loop 65 (`#1831`/`#1833`): Cap Barracks <= 6 before 4th CC so 3-base Terran saves 400M!
-        [(and (eq? csym 'barracks)
-              (<= total-townhalls-incl-pending 3)
-              (< minerals 600))
-         (< (+ existing-tech-cnt sched-tech-cnt) 6)]
-        [(and (eq? csym 'barracks) (< minerals 1000))
-         (< (+ existing-tech-cnt sched-tech-cnt) 8)]
-        [(zero-worker-suppressed-bldg? csym cat act)
-         #f]
-        [(and terran-maxed-suppress-extra-prod?
-              (memq csym '(factory starport))
-              (>= existing-tech-cnt 1))
-         #f]
+         (tcap? (if (and (eq? csym 'assimilator) protoss-confirmed-banshee-or-sptl? (< (u# 'stalker) protoss-urgent-aa-stalker-target))
+                    (min 2 (gas-building-cap active-bases)) (gas-building-cap active-bases)))]
+        [(eq? csym 'barracks-techlab) (tcap? desired-rax-tl)]
+        [(eq? csym 'barracks)
+         (cond [(and early-worker-rush-active? (< (u# 'marine) 4)) (tcap? 1)]
+               [terran-tvt-rax-cap-for-tanks? (tcap? 2)]
+               [(and (<= active-bases 2) (<= total-townhalls-incl-pending 2) (< minerals 800)) (tcap? 4)] ; governor-param: 2-base Barracks ceiling
+               [(and (<= total-townhalls-incl-pending 2) (< minerals 1200)) (tcap? 5)] ; governor-param: 2-base high-bank Barracks ceiling
+               [(and (<= total-townhalls-incl-pending 3) (< minerals 600)) (tcap? 6)] ; governor-param: 3-base Barracks ceiling before 4th CC
+               [(< minerals 1000) (tcap? 8)] ; governor-param: 4+ base Barracks ceiling
+               [else (not (zero-worker-suppressed-bldg? csym cat act))])]
+        [(zero-worker-suppressed-bldg? csym cat act) #f]
+        [(and terran-maxed-suppress-extra-prod? (memq csym '(factory starport)) (>= existing-tech-cnt 1)) #f]
         [(eq? csym 'factory)
-         (and (not terran-tvp-block-2nd-factory?)
-              (not terran-block-extra-factory-before-techlab1?)
-              (< (+ existing-tech-cnt sched-tech-cnt)
-                 (max desired-factories (goal-target-count-for 'factory))))]
-        [(eq? csym 'factory-techlab)
-         (< (+ existing-tech-cnt sched-tech-cnt)
-            (max terran-tvt-factl-target (goal-target-count-for 'factory-techlab)))]
+         (and (not terran-tvp-block-2nd-factory?) (not terran-block-extra-factory-before-techlab1?)
+              (tcap? (max desired-factories (goal-target-count-for 'factory))))]
+        [(eq? csym 'factory-techlab) (tcap? (max terran-tvt-factl-target (goal-target-count-for 'factory-techlab)))]
         [(eq? csym 'starport)
-         (< (+ existing-tech-cnt sched-tech-cnt)
-            (let ([raw-sp-cap
-                   (max 1 (if (and (eq? race 'Terran) (or enemy-cap-air? enemy-air-dominated-now?))
-                              (if (>= active-bases 3) 3 2)
-                              (goal-target-count-for 'starport)))])
-              (if (and (eq? race 'Terran) (eq? enemy-race 'Terran) (not enemy-heavy-cap-air?))
-                  (min 2 raw-sp-cap)
-                  raw-sp-cap)))]
+         (let ([raw-sp-cap (max 1 (if (and (eq? race 'Terran) (or enemy-cap-air? enemy-air-dominated-now?))
+                                      (if (>= active-bases 3) 3 2) (goal-target-count-for 'starport)))])
+           (tcap? (if (and (eq? race 'Terran) (eq? enemy-race 'Terran) (not enemy-heavy-cap-air?)) (min 2 raw-sp-cap) raw-sp-cap)))]
         [(eq? csym 'starport-reactor)
-         (< (+ existing-tech-cnt sched-tech-cnt)
-            (max 1 (if (and (eq? race 'Terran) (or enemy-cap-air? enemy-air-dominated-now?))
-                       (if (>= active-bases 3) 2 1)
-                       (goal-target-count-for 'starport-reactor))))]
+         (tcap? (max 1 (if (and (eq? race 'Terran) (or enemy-cap-air? enemy-air-dominated-now?))
+                           (if (>= active-bases 3) 2 1) (goal-target-count-for 'starport-reactor))))]
         [(eq? csym 'stargate)
-         (< (+ existing-tech-cnt sched-tech-cnt)
-            (max 1 (if (and (eq? race 'Protoss)
-                            (or enemy-cap-air? protoss-anti-tempest-pvp-due?)
-                            (>= active-bases 2))
-                       2
-                       (goal-target-count-for 'stargate))))]
+         (tcap? (max 1 (if (and (eq? race 'Protoss) (or enemy-cap-air? protoss-anti-tempest-pvp-due?) (>= active-bases 2))
+                           2 (goal-target-count-for 'stargate))))]
         [(eq? csym 'robotics-facility)
-         (< (+ existing-tech-cnt sched-tech-cnt)
-            (let ([raw-robo-cap
-                   (max 1 (if protoss-pvt-2nd-robo-due?
-                              2
-                              (goal-target-count-for 'robotics-facility)))])
-              (if (and (eq? race 'Protoss)
-                       (not (or (>= army-supply 22) (>= minerals 550))))
-                  (min 1 raw-robo-cap)
-                  raw-robo-cap)))]
-        [(eq? csym 'spore-crawler)
-         (< (+ existing-tech-cnt sched-tech-cnt)
-            (min (max 1 active-bases)
-                 (max 1 desired-spores
-                      (if zerg-zvt-banshee-aa-rush?
-                          (min 3 (max 1 active-bases))
-                          0)
-                      (if (or zerg-zvp-proactive-spore-due?
-                              zerg-reactive-cloak-spore-due?
-                              (and enemy-cloaked-threat-active?
-                                   (= (unit-count-equivalent unit-counts 'overseer) 0)))
-                          (min 2 (max 1 active-bases))
-                          0))))]
+         (let ([raw-robo-cap (max 1 (if protoss-pvt-2nd-robo-due? 2 (goal-target-count-for 'robotics-facility)))])
+           (tcap? (if (and (eq? race 'Protoss) (not (or (>= army-supply 22) (>= minerals 550)))) (min 1 raw-robo-cap) raw-robo-cap)))] ; governor-param: 2nd Robo army/bank gate
+        [(eq? csym 'spore-crawler) (tcap? step-spore-crawler-cap)]
         [(eq? csym 'spine-crawler)
          (and (not zerg-suppress-spine-vs-air?)
-              (not (and early-worker-rush-active?
-                        (eq? race 'Zerg)
-                        (< (unit-count-equivalent unit-counts 'zergling) 6)))
-              (< (+ existing-tech-cnt sched-tech-cnt)
-                 (if (and zerg-zvt-banshee-aa-rush?
-                          (< (unit-count-equivalent unit-counts 'hydralisk) zerg-banshee-hydra-target)
-                          (< enemy-ground-combat-cnt 10))
-                     1
-                     2)))]
+              (not (and early-worker-rush-active? (eq? race 'Zerg) (< (u# 'zergling) 6)))
+              (tcap? (if (and zerg-zvt-banshee-aa-rush? (< (u# 'hydralisk) zerg-banshee-hydra-target) (< enemy-ground-combat-cnt 10)) 1 2)))]
         [(eq? csym 'shield-battery)
          (and (not protoss-peaceful-pvt-no-static-def?)
-              (< (+ existing-tech-cnt sched-tech-cnt)
-                 (if (and protoss-confirmed-banshee-or-sptl?
-                          (< (unit-count-equivalent unit-counts 'stalker) protoss-urgent-aa-stalker-target))
-                     1
-                     protoss-shield-battery-hard-cap)))]
-        [(eq? csym 'bunker)
-         (< (+ existing-tech-cnt sched-tech-cnt) terran-bunker-cap)]
+              (tcap? (if (and protoss-confirmed-banshee-or-sptl? (< (u# 'stalker) protoss-urgent-aa-stalker-target)) 1 protoss-shield-battery-hard-cap)))]
+        [(eq? csym 'bunker) (tcap? terran-bunker-cap)]
         [(eq? csym 'photon-cannon)
          (and (not protoss-peaceful-pvt-no-static-def?)
-              (< (+ existing-tech-cnt sched-tech-cnt)
-                 (cond
-                   [pvp-nat-defer-gate3-cannon2? 1]
-                   [(or eff-req-aa? eff-req-det? enemy-cap-air? enemy-cloaked-threat-active?)
-                    (min 3 (max 1 active-bases))]
-                   [else 1])))]
-        [(eq? csym 'missile-turret)
-         (< (+ existing-tech-cnt sched-tech-cnt) terran-missile-turret-cap)]
+              (tcap? (cond [pvp-nat-defer-gate3-cannon2? 1]
+                           [(or eff-req-aa? eff-req-det? enemy-cap-air? enemy-cloaked-threat-active?) (min 3 (max 1 active-bases))]
+                           [else 1])))]
+        [(eq? csym 'missile-turret) (tcap? terran-missile-turret-cap)]
         [else #t]))
     (define unit-cap-ok?
       (and
        (not (protoss-banshee-hard-block-sym? csym))
        (not (protoss-colossus-core2-robo-block-sym? csym))
-       ;; Loop 85B: Hard-block Observer/WarpPrism before Immortal #1-#2 under <5:30 rush,
-       ;; excess Zealot/Adept under PvT proxy, and Tank/Medivac/Mine/Hellion under TvP proxy / TvZ Roach!
        (not (and l85-protoss-rush-immortal-first?
-                 (or (and (eq? csym 'observer) (not l85-protoss-confirmed-cloak-or-mine?))
-                     (eq? csym 'warp-prism))))
-       (not (and protoss-pvt-peaceful-no-pre-cyber-zealot?
-                 (eq? csym 'zealot)))
-       (not (and l85-protoss-proxy-def-active?
-                 (eq? enemy-race 'Terran)
-                 (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-                 (>= gas 50)
-                 (< minerals 300)
-                 (< (unit-count-equivalent unit-counts 'immortal) 2)
-                 (or (and (eq? csym 'zealot) (>= (unit-count-equivalent unit-counts 'zealot) 1))
-                     (and (eq? csym 'adept) (>= (unit-count-equivalent unit-counts 'adept) 1)))))
-       (not (and (l85-tvp-proxy-defer-sym? csym)
-                 (memq csym '(siege-tank medivac widow-mine hellion marauder))))
-       (not (and (l85-tvz-roach-tank-defer-sym? csym)
-                 (memq csym '(widow-mine hellion))))
-       (not (and late-1base-commit-pause-units?
-                 (memq csym '(marine scv zealot stalker probe))))
+                 (or (and (eq? csym 'observer) (not l85-protoss-confirmed-cloak-or-mine?)) (eq? csym 'warp-prism))))
+       (not (and protoss-pvt-peaceful-no-pre-cyber-zealot? (eq? csym 'zealot)))
+       (not (and l85-protoss-proxy-def-active? (eq? enemy-race 'Terran) (rb? 'cybernetics-core) (>= gas 50) (< minerals 300) (< (u# 'immortal) 2) ; physics: Immortal(275M) proxy floor
+                 (or (and (eq? csym 'zealot) (>= (u# 'zealot) 1)) (and (eq? csym 'adept) (>= (u# 'adept) 1)))))
+       (not (and (l85-tvp-proxy-defer-sym? csym) (memq csym '(siege-tank medivac widow-mine hellion marauder))))
+       (not (and (l85-tvz-roach-tank-defer-sym? csym) (memq csym '(widow-mine hellion))))
+       (not (and late-1base-commit-pause-units? (memq csym '(marine scv zealot stalker probe))))
        (sg-unit-allowed? csym #f (hash-ref seen-unit-counts csym 0))
-       (not (and (eq? cat 'combat-unit)
-                 (memq csym slice15-all-suppressed-units)
-                 (not (and cap-air-gas-starved-mineral-sink?
-                           (memq csym '(zergling marine zealot))))
-                 (not (and zerg-no-aa-high-bank-combat-fallback?
-                           (memq csym '(roach ravager baneling zergling))))
-                 (or opp-cap-air-override? (< minerals 650))))
+       (not (and (eq? cat 'combat-unit) (memq csym slice15-all-suppressed-units)
+                 (not (and cap-air-gas-starved-mineral-sink? (memq csym '(zergling marine zealot))))
+                 (not (and zerg-no-aa-high-bank-combat-fallback? (memq csym '(roach ravager baneling zergling))))
+                 (or opp-cap-air-override? (< minerals 650)))) ; governor-param: high-bank suppressed unit release
        (case csym
-         [(queen)
-          (< (+ (unit-count-equivalent unit-counts 'queen)
-                (hash-ref seen-unit-counts 'queen 0))
-             desired-queens)]
-         [(observer)
-          (< (+ (unit-count-equivalent unit-counts 'observer)
-                (hash-ref seen-unit-counts 'observer 0))
-             protoss-observer-cap)]
-         [(phoenix)
-          (< (+ protoss-phoenix-cnt
-                (hash-ref seen-unit-counts 'phoenix 0))
-             protoss-phoenix-cap)]
-         [(raven)
-          (< (+ (unit-count-equivalent unit-counts 'raven)
-                (hash-ref seen-unit-counts 'raven 0))
-             (if (or eff-req-det? enemy-cloaked-threat-active? (>= active-bases 2)) 2 1))]
-         [(warp-prism)
-          (< (+ (unit-count-equivalent unit-counts 'warp-prism)
-                (hash-ref seen-unit-counts 'warp-prism 0))
-             protoss-warp-prism-cap)]
+         [(queen) (ucap? 'queen desired-queens)]
+         [(observer) (ucap? 'observer protoss-observer-cap)]
+         [(phoenix) (< (+ protoss-phoenix-cnt (hash-ref seen-unit-counts 'phoenix 0)) protoss-phoenix-cap)]
+         [(raven) (ucap? 'raven (if (or eff-req-det? enemy-cloaked-threat-active? (>= active-bases 2)) 2 1))]
+         [(warp-prism) (ucap? 'warp-prism protoss-warp-prism-cap)]
          [(zealot)
-          (and (not (and protoss-gas-rich-suppress-zealot? (< minerals 225)))
+          (and (not (and protoss-gas-rich-suppress-zealot? (< minerals 225))) ; physics: Stalker(125M) + Zealot(100M)
                (not protoss-anti-roach-hydra-suppress-zealot?)
-               (not (and protoss-pvz-mass-roach-immortal-lock?
-                         (>= (unit-count-equivalent unit-counts 'zealot) 2)
-                         (< minerals 350)))
-               (or protoss-phoenix-closure-needed?
-                   protoss-pvt-midgame-chargelot-due?
-                   (not (or enemy-air-dominant?
-                            (and protoss-cloaked-air-crisis? (>= enemy-air-combat-cnt 2))))
-                   (< (+ (unit-count-equivalent unit-counts 'zealot)
-                         (hash-ref seen-unit-counts 'zealot 0))
-                      4)))]
-         [(cyclone)
-          (< (+ (unit-count-equivalent unit-counts 'cyclone)
-                (hash-ref seen-unit-counts 'cyclone 0))
-             2)]
-         ;; L43-P0-2a + Loop 87B: Never train Vikings vs zero-air non-TvT armies, and enforce
-         ;; terran-viking-hard-cap ratio ceiling vs low-air Mech/Bio.
-         [(viking-fighter)
-          (and (not terran-zero-air-suppress-viking?)
-               (< (+ (unit-count-equivalent unit-counts 'viking-fighter)
-                     (hash-ref seen-unit-counts 'viking-fighter 0))
-                  terran-viking-hard-cap))]
-         ;; L43-P0-2a (`#62 SmoothBrain` Tank4 gas-floor + `H2H #02 TvT` Medivac:15 vs Viking:14/Tank:5):
-         ;; Cap Medivac to 0 (<250G) / 1 (>=250G) while TvT Tanks < 4, <= 4..6 in TvT, and <= 8 non-TvT!
+               (not (and protoss-pvz-mass-roach-immortal-lock? (>= (u# 'zealot) 2) (< minerals 350))) ; physics: Immortal(275M) + reserve
+               (or protoss-phoenix-closure-needed? protoss-pvt-midgame-chargelot-due?
+                   (not (or enemy-air-dominant? (and protoss-cloaked-air-crisis? (>= enemy-air-combat-cnt 2))))
+                   (ucap? 'zealot 4)))]
+         [(cyclone) (ucap? 'cyclone 2)]
+         [(viking-fighter) (and (not terran-zero-air-suppress-viking?) (ucap? 'viking-fighter terran-viking-hard-cap))]
          [(medivac)
-          (let ([med-cap
-                 (cond
-                   [terran-tvt-tank4-gas-lock? (if (>= gas 250) 1 0)]
-                   [(and (eq? enemy-race 'Terran)
-                         (< (unit-count-equivalent unit-counts 'siege-tank) 4))
-                    2]
-                   [(eq? enemy-race 'Terran)
-                    (if (and (or (>= enemy-tvt-viking-cnt 4) (>= enemy-siege-tank-cnt 3))
-                             (or (< (unit-count-equivalent unit-counts 'viking-fighter) (+ enemy-tvt-viking-cnt 2))
-                                 (< (unit-count-equivalent unit-counts 'siege-tank) 8)))
-                        4
-                        6)]
-                   [else 8])])
-            (< (+ (unit-count-equivalent unit-counts 'medivac)
-                  (hash-ref seen-unit-counts 'medivac 0))
-               med-cap))]
-         ;; L43-P0-2b (`#53 zig-reapers`): Never drain minerals/gas on Marauders against >= 3 Reapers!
-         [(marauder)
-          (not (and terran-early-ground-rush-survival-due? (>= enemy-reaper-cnt 3)))]
-         [(reaper)
-          (not terran-suppress-reaper-now?)]
+          (ucap? 'medivac
+                 (cond [terran-tvt-tank4-gas-lock? (if (>= gas 250) 1 0)] ; physics: Tank(125G) + Medivac(100G) gas lock
+                       [(and (eq? enemy-race 'Terran) (< (u# 'siege-tank) 4)) 2]
+                       [(eq? enemy-race 'Terran)
+                        (if (and (or (>= enemy-tvt-viking-cnt 4) (>= enemy-siege-tank-cnt 3))
+                                 (or (< (u# 'viking-fighter) (+ enemy-tvt-viking-cnt 2)) (< (u# 'siege-tank) 8))) 4 6)]
+                       [else 8]))]
+         [(marauder) (not (and terran-early-ground-rush-survival-due? (>= enemy-reaper-cnt 3)))]
+         [(reaper) (not terran-suppress-reaper-now?)]
          [(hellion)
           (and (not terran-tvt-no-hellion-wm?)
-               (or (not (or (eq? enemy-race 'Terran)
-                            (and (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0)
-                                 (< (unit-count-equivalent unit-counts 'siege-tank) 4))))
-                   (< (+ (unit-count-equivalent unit-counts 'hellion)
-                         (hash-ref seen-unit-counts 'hellion 0))
-                      4)))]
+               (or (not (or (eq? enemy-race 'Terran) (and (rb? 'factory-techlab) (< (u# 'siege-tank) 4)))) (ucap? 'hellion 4)))]
          [(roach ravager)
           (and (not (and zerg-stargate-mass-air-active?
-                         (or (and zerg-mass-air-aa-tech-due? (< gas 100))
-                             (and zerg-mass-air-hydra-due?
-                                  (< (unit-count-equivalent unit-counts 'hydralisk) zerg-mass-air-hydra-target)
-                                  (or (< minerals 175) (< gas 100))))))
-               (or (not (or enemy-air-dominant?
-                            (and zerg-cloaked-air-crisis? (>= enemy-air-combat-cnt 3))))
-                   (and (= (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0)
-                        (= (bldg-count-equivalent ready-bldg-counts 'spire) 0)
-                        (not (and (eq? csym 'ravager) (>= enemy-banshee-cnt 2)))
-                        (>= enemy-ground-combat-cnt 6))
-                   ;; W17-P0-2a (`#1 Z v titania`): Never deadlock at 0 combat units when 0 ready AA tech & high bank!
+                         (or (and zerg-mass-air-aa-tech-due? (< gas 100)) ; physics: HydraDen 100G cost
+                             (and zerg-mass-air-hydra-due? (< (u# 'hydralisk) zerg-mass-air-hydra-target)
+                                  (or (< minerals 175) (< gas 100)))))) ; physics: Hydra(100M/50G) + Roach(75M/25G)
+               (or (not (or enemy-air-dominant? (and zerg-cloaked-air-crisis? (>= enemy-air-combat-cnt 3))))
+                   (and (= (rb# 'hydralisk-den) 0) (= (rb# 'spire) 0)
+                        (not (and (eq? csym 'ravager) (>= enemy-banshee-cnt 2))) (>= enemy-ground-combat-cnt 6))
                    (and zerg-no-aa-high-bank-combat-fallback?
-                        (< (+ (unit-count-equivalent unit-counts csym)
-                              (hash-ref seen-unit-counts csym 0))
-                           (if (eq? csym 'ravager)
-                               (if (>= minerals 3000) 16 12)
-                               (if (>= minerals 3000) 32 24))))
-                   ;; W17-P0-2b (`#4 Z v monsterbot`): Always allow Ravager excess-gas conversion when gas >= 600!
-                   (and (eq? csym 'ravager)
-                        zerg-excess-gas-spend-due?
-                        (< (+ (unit-count-equivalent unit-counts 'ravager)
-                              (hash-ref seen-unit-counts 'ravager 0))
-                           16))
-                   (< (+ (unit-count-equivalent unit-counts csym)
-                         (hash-ref seen-unit-counts csym 0))
-                      (if (eq? csym 'ravager) 1 4))))]
-         [(corruptor)
-          (< (+ (unit-count-equivalent unit-counts 'corruptor)
-                (hash-ref seen-unit-counts 'corruptor 0))
-             zerg-corruptor-hard-cap)]
-         [(overseer)
-          (and has-lair-or-hive-ready?
-               (< (+ (unit-count-equivalent unit-counts 'overseer)
-                     (hash-ref seen-unit-counts 'overseer 0))
-                  (if zerg-emergency-cloak-overseer-due?
-                      2
-                      (min 2 (max 1 desired-overseer-cnt)))))]
-         [(overlord-transport)
-          (< (+ (unit-count-for-goal unit-counts 'overlord-transport)
-                (hash-ref seen-unit-counts 'overlord-transport 0))
-             desired-dropper-cnt)]
-         [(sentry)
-          (< (+ (unit-count-equivalent unit-counts 'sentry)
-                (hash-ref seen-unit-counts 'sentry 0))
-             2)]
-         [(lurker)
-          (< (+ (unit-count-equivalent unit-counts 'lurker)
-                (hash-ref seen-unit-counts 'lurker 0))
-             10)]
-         [(hellbat)
-          (< (+ (unit-count-equivalent unit-counts 'hellbat)
-                (hash-ref seen-unit-counts 'hellbat 0))
-             12)]
-         ;; W9-P0-1-belief (#17) + L20-P0-2 (`#17/#32 TvT`) + L36-P0-2 (`#5138233 TvP`):
-         ;; Cap Widow Mines == 0 while TvT bare Factory needs TechLab / <2 Tanks,
-         ;; <= 2 early / <= 3 midgame in TvP, and <= 2 when TechLab ready & Tanks < 4!
+                        (ucap? csym (if (eq? csym 'ravager) (if (>= minerals 3000) 16 12) (if (>= minerals 3000) 32 24)))) ; governor-param: high-bank fallback unit cap
+                   (and (eq? csym 'ravager) zerg-excess-gas-spend-due? (ucap? 'ravager 16))
+                   (ucap? csym (if (eq? csym 'ravager) 1 4))))]
+         [(corruptor) (ucap? 'corruptor zerg-corruptor-hard-cap)]
+         [(overseer) (and has-lair-or-hive-ready? (ucap? 'overseer (if zerg-emergency-cloak-overseer-due? 2 (min 2 (max 1 desired-overseer-cnt)))))]
+         [(overlord-transport) (< (+ (unit-count-for-goal unit-counts 'overlord-transport) (hash-ref seen-unit-counts 'overlord-transport 0)) desired-dropper-cnt)]
+         [(sentry) (ucap? 'sentry 2)]
+         [(lurker) (ucap? 'lurker 10)]
+         [(hellbat) (ucap? 'hellbat 12)]
          [(widow-mine)
-          (let ([wm-cap (cond
-                          [terran-tvt-block-widow-mine? 0]
-                          [terran-tvt-no-hellion-wm? 0]
-                          [terran-tvt-tank4-gas-lock? 0]
-                          [terran-early-ground-rush-survival-due? 0]
-                          [(eq? enemy-race 'Protoss) terran-tvp-widow-mine-cap]
-                          [(and (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0)
-                                (< (unit-count-equivalent unit-counts 'siege-tank) 4))
-                           2]
-                          [else 4])])
-            (< (+ (unit-count-equivalent unit-counts 'widow-mine)
-                  (hash-ref seen-unit-counts 'widow-mine 0))
-               wm-cap))]
-         [(adept)
-          (if protoss-unwalled-adept-punish-due?
-              (< (+ protoss-total-adepts-so-far
-                    (hash-ref seen-unit-counts 'adept 0))
-                 protoss-unwalled-adept-target-cnt)
-              #t)]
+          (ucap? 'widow-mine
+                 (cond [(or terran-tvt-block-widow-mine? terran-tvt-no-hellion-wm? terran-tvt-tank4-gas-lock? terran-early-ground-rush-survival-due?) 0]
+                       [(eq? enemy-race 'Protoss) terran-tvp-widow-mine-cap]
+                       [(and (rb? 'factory-techlab) (< (u# 'siege-tank) 4)) 2] [else 4]))]
+         [(adept) (or (not protoss-unwalled-adept-punish-due?) (< (+ protoss-total-adepts-so-far (hash-ref seen-unit-counts 'adept 0)) protoss-unwalled-adept-target-cnt))]
          [(zergling)
           (and (not zerg-unwalled-speedling-cap-reached?)
-               (or (not zerg-unwalled-speedling-punish-due?)
-                   (< (+ zerg-total-lings-so-far
-                         (* 2 (hash-ref seen-unit-counts 'zergling 0)))
-                      16))
-               (not (and zerg-stargate-mass-air-active?
-                         zerg-mass-air-hydra-due?
-                         (< minerals 150)
-                         (>= gas 50)))
+               (or (not zerg-unwalled-speedling-punish-due?) (< (+ zerg-total-lings-so-far (* 2 (hash-ref seen-unit-counts 'zergling 0))) 16))
+               (not (and zerg-stargate-mass-air-active? zerg-mass-air-hydra-due? (< minerals 150) (>= gas 50))) ; physics: Hydra(100M) + Ling(50M)
                (or (not (hash? open-facility-slots))
-                   (let* ([base-cap
-                           (min zerg-tech-ready-ling-cap
-                                (zergling-target-cap minerals enemy-u-counts
-                                                     #:workers workers
-                                                     #:gas gas
-                                                     #:enemy-b-counts enemy-b-counts)
-                                (if (or enemy-air-dominant?
-                                        (and zerg-cloaked-air-crisis? (>= enemy-air-combat-cnt 3)))
-                                    12
-                                    999))]
-                          ;; W17-P0-2a (`#1 Z v titania`): Never cap out Zerglings at 12 while floating 14k M & 50 Larvae w/ 0 ready AA tech!
-                          [ling-cap
-                           (if (and zerg-no-aa-high-bank-combat-fallback?
-                                    (or (>= minerals 1500)
-                                        (and (>= minerals 800) (>= open-larva-cnt 8))
-                                        (= (bldg-count-equivalent ready-bldg-counts 'roach-warren) 0)))
-                               (max base-cap (if (>= minerals 3000) 90 48))
-                               base-cap)])
-                     (< (+ (unit-count-equivalent unit-counts 'zergling)
-                           (hash-ref seen-unit-counts 'zergling 0))
-                        ling-cap))))]
-         [(ghost)
-          (and (not terran-tvt-defer-ghost?)
-               (< (+ (unit-count-equivalent unit-counts 'ghost)
-                     (hash-ref seen-unit-counts 'ghost 0))
-                  (max desired-ghosts terran-anti-ht-archon-ghost-target)))]
-         [(liberator)
-          (< (+ (unit-count-equivalent unit-counts 'liberator)
-                (hash-ref seen-unit-counts 'liberator 0))
-             desired-libs)]
-         [(thor)
-          (< (+ (unit-count-equivalent unit-counts 'thor)
-                (hash-ref seen-unit-counts 'thor 0))
-             (if enemy-cap-air? desired-thors 4))]
+                   (let* ([base-cap (min zerg-tech-ready-ling-cap
+                                         (zergling-target-cap minerals enemy-u-counts #:workers workers #:gas gas #:enemy-b-counts enemy-b-counts)
+                                         (if (or enemy-air-dominant? (and zerg-cloaked-air-crisis? (>= enemy-air-combat-cnt 3))) 12 999))]
+                          [ling-cap (if (and zerg-no-aa-high-bank-combat-fallback?
+                                             (or (>= minerals 1500) (and (>= minerals 800) (>= open-larva-cnt 8)) (= (rb# 'roach-warren) 0))) ; governor-param: high-bank ling cap lift
+                                        (max base-cap (if (>= minerals 3000) 90 48)) base-cap)]) ; governor-param: extreme mineral surplus ling cap
+                     (ucap? 'zergling ling-cap))))]
+         [(ghost) (and (not terran-tvt-defer-ghost?) (ucap? 'ghost (max desired-ghosts terran-anti-ht-archon-ghost-target)))]
+         [(liberator) (ucap? 'liberator desired-libs)]
+         [(thor) (ucap? 'thor (if enemy-cap-air? desired-thors 4))]
          [else #t])))
 
     ;; Check tech prerequisite readiness & open producer slot
     (define prereq-ok?
       (and (step-prereqs-ready? id)
            (protoss-air-upgrade-gate-ok? csym total-bldg-counts unit-counts)
-           (or (not (eq? csym 'extended-thermal-lance))
-               (>= (unit-count-equivalent unit-counts 'colossus) 1))))
+           (or (not (eq? csym 'extended-thermal-lance)) (>= (u# 'colossus) 1))))
     (define slot-ok?
       (and (not (memq pslot reserved-slots))
            (cond
@@ -18128,9 +15688,6 @@
     (define min-ok? (>= rem-min m-cost))
     (define gas-ok? (>= rem-gas g-cost))
 
-    ;; High-bank deadlock guard (L20-P0-2: lower non-expansion/non-supply release 600M -> 450M!):
-    ;; when minerals >= 450 (non-expansion) or >= 600 (general) and supply-left >= 2, tech/morph/upgrade
-    ;; goals never freeze downstream combat/worker spending (supply & expansion escrow still protected).
     (define high-bank-tech-unlock?
       (or (high-bank-unlock-allowed? minerals 600 rem-sup reserved-cand)
           (and (high-bank-unlock-allowed? minerals 450 rem-sup reserved-cand)
@@ -18141,9 +15698,6 @@
                                   (memq (normalize-brain-sym (priority-candidate-id reserved-cand))
                                         protected-core-gas-syms))))))))
 
-    ;; Single general Time-Horizon Slack Escrow check (Loop 88A, `lib/econ/escrow-engine.rkt`):
-    ;; replaces all 23 ad-hoc `*-ignores-*-escrow?` overrides with zero-delay disjoint-slot
-    ;; slack + T0 survival precedence + 3.5s Zeno-Paradox worker lock!
     (define c-tier (cand-escrow-tier csym cat u-score))
     (define worker-rush-anti-deadlock-probe?
       (and early-worker-rush-active?
@@ -18272,9 +15826,6 @@
                                             u-score blk-ok? 'scheduled
                                             app-min-floor app-gas-floor #f)
                    decision-entries))
-       ;; L31-P0-2 (`SupBlk 5.9% -> <=4.0%`, `#14/#18/#19/H2H#02`): Under active supply deficit
-       ;; (sniped Depots/Pylons/Overlords), schedule concurrent replacement copies (`ceil((deficit+6)/8)`)
-       ;; and escrow the next replacement copy if minerals fall short of the full concurrent replacement!
        (when (and (eq? cat 'supply)
                   emergency-supply-deficit-active?
                   (> emergency-supply-needed-now 1))
@@ -18328,8 +15879,6 @@
               (or (>= gas 400) (>= rem-gas g-cost))
               (memq cat '(tech-upgrade counter-tech production-scaling))
               (not (and node (eq? (sc2-tech-node-kind node) 'train)))))
-       ;; L20-P0-2 (`EscrowLock 17 -> <=5`, `#20/#24`): Never hold escrow on static defense at >= 275M
-       ;; (EXCEPT active emergency cloak detection!).
        (define static-def-skip-escrow?
          (and (memq csym '(bunker photon-cannon spore-crawler spine-crawler))
               (not (emergency-cloak-det-boost-info csym))
@@ -18357,13 +15906,10 @@
                                step-post-t3-tech-expand-due?)
                            320
                            120))))
-       ;; W4-P0-1c + L53-1C (`#39 norman` `ESCROW_LOCKOUT: immortal, 455M/92G`):
-       ;; Never hold a blocking Immortal escrow when workers < 16, Robo not ready, OR under active
-       ;; base attack / heavy threat (`> 1.3 * army`) with open Gateway slots, `minerals >= 275`, and `gas >= 50`!
        (define unbuildable-immortal-escrow?
          (and (eq? csym 'immortal)
               (or (< workers 16)
-                  (= (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
+                  (= (rb# 'robotics-facility) 0)
                   (and (or under-attack?
                            (> enemy-threat-supply (* 1.3 army-supply)))
                        (or (not (hash? open-facility-slots))
@@ -18391,8 +15937,7 @@
        (when (and tech-cap-ok? unit-cap-ok? prereq-ok? slot-ok? worker-slot-escrow-ok? blk-ok? supply-ok?
                   rem-escrow-plausible?
                   (escrow-slack-result-should-escrow? c-slack)
-                  (not (and (eq? csym 'spawning-pool)
-                            (> (bldg-count-equivalent total-bldg-counts 'spawning-pool) 0)))
+                  (not (and (eq? csym 'spawning-pool) (tb? 'spawning-pool)))
                   (not unbuildable-immortal-escrow?)
                   (not skip-exp-behind-gas-starved?)
                   (not high-bank-skip-tech-escrow?)
@@ -18441,9 +15986,6 @@
                                             app-min-floor app-gas-floor blocked-by-id)
                    decision-entries))]))
 
-  ;; High-bank deadlock guard (L20-P0-2: lower non-expansion/non-supply floor release 600M -> 460M;
-  ;; L67B `#2037`: release min-floor -> 0 for gas-blocked non-expansion, non-protected-core-tech
-  ;; reserves only under genuine gas starvation: `< g-cost - 35` & `>= max(480, m-cost + 250)`!)
   (define high-bank-gas-blocked-release?
     (and reserved-gas-blocked?
          reserved-cand
@@ -18467,55 +16009,44 @@
     (set! min-floor 0)
     (when (>= gas 400)
       (set! gas-floor 0)))
-  ;; L39-P0-2d (`#31/#58 ZvP` 14-29 Tempests): Protect Spire (200G) / Corruptor (100G) gas floor
-  ;; even on 0-Larva frames so downstream L2 never drains gas on ground units/upgrades!
   (when (and zerg-cap-air-corruptor-gas-guard?
              (not supply-preempt-now?)
              (< gas (if zerg-cap-air-spire-due? spire-gas 100)))
     (set! gas-floor (max gas-floor (if zerg-cap-air-spire-due? spire-gas 100))))
-  ;; L54-1B (`#58` `corruptor` escrow un-locker): keep `min-floor = 0` when `corruptor` waits on `< 100G` with `>= 350M`!
   (when (and reserved-cand
              (eq? (normalize-brain-sym (priority-candidate-id reserved-cand)) 'corruptor)
              (< gas 100)
              (>= minerals 350))
     (set! min-floor 0))
-  ;; L40-P0-2a + L55-M3 (`#25 ZvT` 15 Banshees): Protect 100G floor until HydraDen is ready,
-  ;; dropping to 50G once `(ready 'hydralisk-den) > 0` so Hydralisks (`100M/50G`) train immediately!
   (when (and zerg-banshee-aa-gas-protect?
              (not supply-preempt-now?))
-    (define banshee-gas-floor
-      (if (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0) 50 100))
+    (define banshee-gas-floor (if (rb? 'hydralisk-den) 50 100))
     (when (< gas banshee-gas-floor)
       (set! gas-floor (max gas-floor banshee-gas-floor))))
-  ;; L41-P0-2a (`#04 PvT` Sole H2H Loss): Protect 150G floor for RoboticsBay on 2-base PvT once army >= 16 & >= 1 Immortal!
   (when (and protoss-midgame-robo-bay-due?
              protoss-pvt-robo-bay-gas-reserve-due?
              (not supply-preempt-now?)
              (< gas 150))
     (set! gas-floor (max gas-floor 150)))
-  ;; L41-P0-2c (`#49/#73` Post-Lair-Loss): Protect 100G floor to immediately re-morph Lair vs Stargate/Tempest/VoidRay!
   (when (and zerg-air-lair-remorph-due?
              (not supply-preempt-now?)
              (< gas 100))
     (set! gas-floor (max gas-floor 100)))
-  ;; L42-P0-2b (`TvT0Tank 4 -> 0`): Protect 125G floor for TvT Siege Tanks #1-#4 (unless >= 2 enemy combat air/Banshee)!
   (when (and terran-tvt-tank4-gas-lock?
              (< gas 125))
     (set! gas-floor (max gas-floor 125)))
-  ;; L42-P0-2c (`H2H #04 PvT`): Protect 200G floor for core Colossi #1-#2 once RoboticsBay is ready!
   (when (and protoss-colossus-core2-gas-guard?
              (< gas 200))
     (set! gas-floor (max gas-floor 200)))
-  ;; L42-P0-2a (`CloakLoss 3 -> 0`): Protect 75G floor for Terran anti-Banshee Vikings (#1-#4) & 50G for Protoss AA Stalkers!
   (when (and terran-enemy-banshee-starport-tl?
-             (> (bldg-count-equivalent ready-bldg-counts 'starport) 0)
-             (< (unit-count-equivalent unit-counts 'viking-fighter) 4)
+             (rb? 'starport)
+             (< (u# 'viking-fighter) 4)
              (not supply-preempt-now?)
              (< gas 75))
     (set! gas-floor (max gas-floor 75)))
   (when (and protoss-confirmed-banshee-or-sptl?
-             (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-             (< (unit-count-equivalent unit-counts 'stalker) protoss-urgent-aa-stalker-target)
+             (rb? 'cybernetics-core)
+             (< (u# 'stalker) protoss-urgent-aa-stalker-target)
              (not supply-preempt-now?)
              (< gas 50))
     (set! gas-floor (max gas-floor 50)))
@@ -18560,8 +16091,7 @@
   (define creep-self-sustaining-now?
     (or (not (eq? race 'Zerg))
         (creep-self-sustaining? active-creep-tumors active-bases)))
-  (define cur-queen-total
-    (if (eq? race 'Zerg) (unit-count-equivalent unit-counts 'queen) 0))
+  (define cur-queen-total (if (eq? race 'Zerg) (u# 'queen) 0))
   (define emit-creep-tumor-directive?
     (and (eq? race 'Zerg)
          (not creep-self-sustaining-now?)
@@ -18694,15 +16224,13 @@
         (and (regime-defer-cap-t2 gsym) #t)
         (and (regime-early-rush-defer-cap gsym) #t)
         (and queen-non-blocking-now? (eq? gsym 'queen))
-        (and (eq? race 'Protoss) (eq? gsym 'assimilator) (< (bldg-count-equivalent total-bldg-counts 'gateway) 1))
+        (and (eq? race 'Protoss) (eq? gsym 'assimilator) (< (tb# 'gateway) 1))
         (and terran-tvz-wall-depot2-due? (eq? gsym 'refinery))
         (and (or zerg-overlord-overbuilt-suppress? zerg-mass-air-suppress-overlord? zerg-no-larva-supply-impossible?)
              (eq? gsym 'overlord))
         (and protoss-pylon-overbuilt-suppress? (eq? gsym 'pylon))
         (and zero-townhall-rebuild-due? (not (eq? gsym race-expand-sym)))
-        (and (eq? gsym 'spire)
-             (> (+ (bldg-count-equivalent total-bldg-counts 'spire)
-                   (bldg-count-equivalent total-bldg-counts 'greater-spire)) 0))
+        (and (eq? gsym 'spire) (> (+ (tb# 'spire) (tb# 'greater-spire)) 0))
         (and (or zvz-safe-pool-first-due? zvz-early-ling-wave2-hold? zvz-hatchery-nonblocking-now? zerg-4base-hatch-capped?)
              (eq? gsym 'hatchery))
         (and (eq? gsym 'spore-crawler) zerg-spore-demoted-now?)
@@ -18718,13 +16246,12 @@
         (and (eq? gsym 'immortal)
              (or protoss-anti-dt-or-prism-obs1-urgent?
                  (< workers 16) ; physics: 1-base mineral saturation floor before Robo unit escrow
-                 (= (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)))
+                 (= (rb# 'robotics-facility) 0)))
         (and protoss-early-flood-defer-robo? (eq? gsym 'robotics-facility))
         (and (eq? gsym 'lurker-den) (or (< gas 110) (and (>= minerals 460) (< gas 150)))) ; physics: Lurker Den 150G cost
         (and (eq? gsym 'overlord-transport) (>= (unit-count-for-goal unit-counts 'overlord-transport) desired-dropper-cnt))
         (and (eq? gsym 'barracks)
-             (or terran-rax-hard-cap-reached?
-                 (and terran-tvt-rax-cap-for-tanks? (>= (bldg-count-equivalent total-bldg-counts 'barracks) 2))))
+             (or terran-rax-hard-cap-reached? (and terran-tvt-rax-cap-for-tanks? (>= (tb# 'barracks) 2))))
         (and (memq gsym '(hatchery nexus command-center))
              (or under-early-rush-crisis? early-ling-rush-defense-active? early-proxy-marauder-rush-active?
                  (and early-enemy-combat-arrived? (not terran-1base-nat-cc-lock?))
@@ -18733,21 +16260,15 @@
                       (< army-supply (if (eq? race 'Protoss) 14 10)) (< rem-min 550)))) ; governor-param: 2-base expansion army guard
         (and (eq? race 'Terran) (eq? gsym 'factory-techlab)
              (or under-attack? (> enemy-threat-supply 0) (< army-supply 12) early-proxy-marauder-rush-active?))
-        (and zerg-2base-second-t15-tech-blocked?
-             (or (and (not zerg-2base-rw-allowed-with-bn?) (eq? gsym 'roach-warren)
-                      (> (bldg-count-equivalent total-bldg-counts 'baneling-nest) 0))
-                 (and (not zerg-anti-bio-baneling-nest-due?) (eq? gsym 'baneling-nest)
-                      (> (bldg-count-equivalent total-bldg-counts 'roach-warren) 0))))
+        (step-zerg-2base-t15-blocked? gsym)
         (and protoss-aa-priority-active?
              (or (memq gsym '(immortal zealot))
                  (and (eq? gsym 'warp-prism) protoss-warp-prism-heavy-air-crisis?)))
         (and (eq? race 'Zerg) (< army-supply 60) (memq gsym '(infestation-pit overlord-transport)) ; pro-data: Zerg T3 Pit/Dropper army floor
              (not (and (eq? gsym 'infestation-pit)
-                       (or enemy-cap-air? eff-req-aa?
+                       (or zerg-cap-air-6corruptor-tech-due?
                            (and zerg-t3-siege-tech-active? (>= army-supply 36)))))) ; pro-data: ZvT anti-tank Hive unlock at 36 army supply
-        (and (memq gsym SC2-SINGLETON-TECH-BUILDINGS)
-             (> (max (bldg-count-equivalent total-bldg-counts gsym)
-                     (bldg-count-equivalent ready-bldg-counts gsym)) 0))
+        (and (memq gsym SC2-SINGLETON-TECH-BUILDINGS) (singleton-tech-exists? gsym))
         (and pvz-early-ling-zealot-pump?
              (or (eq? gsym 'assimilator) (and (eq? gsym 'cybernetics-core) (not pvz-ling-allow-cyber-now?))))
         (and protoss-robo-bay-unsafe-defer? (eq? gsym 'robotics-bay))))
@@ -18869,7 +16390,6 @@
         raw-saving-id))
   (define out-reserved-slots (if supply-preempt-saving? '() (reverse reserved-slots)))
   (macro-escrow-record-decision! race enemy-race frame minerals eff-th-total-cnt saving-id final-ids)
-  ;; L49-W1 Law 1: Track active escrow AND top scheduled non-supply/non-worker build/tech/expand/upgrade
   (define wd-next-saving-goal
     (and saving-id (not (eq? saving-id 'none))
          (not (memq (normalize-brain-sym saving-id) '(overlord pylon supply-depot)))
@@ -18915,18 +16435,10 @@
   (define reported-effective-bo-goal
     (if (and (pro-bo-goal? raw-reported-effective-bo-goal)
              (let ([gsym (normalize-brain-sym (pro-bo-goal-target-sym raw-reported-effective-bo-goal))])
-               (or (and (memq gsym SC2-SINGLETON-TECH-BUILDINGS)
-                        (> (max (bldg-count-equivalent total-bldg-counts gsym)
-                                (bldg-count-equivalent ready-bldg-counts gsym))
-                           0))
+               (or (and (memq gsym SC2-SINGLETON-TECH-BUILDINGS) (singleton-tech-exists? gsym))
                    (terran-rush-survival-defer-tech-sym? gsym)
                    (terran-confirmed-cloak-defer-prod-sym? gsym)
-                   (and terran-early-tvt-mass-reaper-defer-tech?
-                        (or (memq gsym '(engineering-bay factory-techlab barracks-techlab armory))
-                            (and (eq? gsym 'factory)
-                                 (>= (bldg-count-equivalent total-bldg-counts 'factory) 1))
-                            (and (eq? gsym 'barracks-reactor)
-                                 (not (and terran-rush-survival-rax-reactor-due? (>= minerals 150))))))
+                   (step-terran-reaper-defer-tech? gsym #:include-ground-rush? #f)
                    (pvp-nat-deferred-bldg-sym? gsym)
                    (and protoss-early-flood-defer-robo?
                         (eq? gsym 'robotics-facility))
@@ -19114,7 +16626,6 @@
                      has-mining-gain?)]
                [nat-age
                 (cond
-                  ;; L19-P0-2: Extend peaceful 1-base natural escrow timeout to 960f while mining is active!
                   [nat-1base-saving? (max MAX-ESCROW-AGE-FRAMES 960)]
                   [core-or-exp-saving? (max MAX-ESCROW-AGE-FRAMES 672)]
                   [(and aid

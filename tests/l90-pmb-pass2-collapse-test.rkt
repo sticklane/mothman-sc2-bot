@@ -87,6 +87,9 @@
 (check! (null? post-def-hits)
         (format "1a. lib/priority-macro-brain.rkt MUST have 0 post-adjust-candidate / *-post? defs: found ~s"
                 post-def-hits))
+(check! (< (length pmb-lines) 18000)
+        (format "1b. lib/priority-macro-brain.rkt LOC ratchet (< 18000): got ~a"
+                (length pmb-lines)))
 
 ;; =============================================================================
 ;; Group 2: Crisis Defense (Zerg / Protoss / Terran)
@@ -1113,6 +1116,120 @@
                 (macro-brain-decision-scheduled-ids d-l90b-z-tight-sup-no-preempt)
                 (cand-u d-l90b-z-3base-wave-ov-active 'overlord)
                 (macro-brain-decision-scheduled-ids d-l90b-z-3base-wave-ov-active)))
+
+;; =============================================================================
+;; Group 12: Loop 91 Wave 3C Live-Audit Regression Guards (#3237)
+;; =============================================================================
+
+;; 12a. Terran TvZ Early-Wall Calm vs Scouting Lings (no 3-Bunker panic on 3-5 Lings!):
+;;      (1) Walled 2-base Terran at f=3972 vs 3 non-attacking Zerglings stays calm (no bunker@910);
+;;      (2) Walled 2-base Terran at f=4032 vs 5 non-attacking Zerglings on 2 Hatch stays calm;
+;;      (3) Same walled Terran under active attack (`under-attack? #t`) STILL builds bunker!
+(reset-macro-escrow-tracker!)
+(define d-l91-t-walled-3lings-calm
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Terran #:enemy-race 'Zerg #:frame 3972
+    #:minerals 160 #:gas 100 #:supply-used 34 #:supply-cap 46 #:supply-left 12 #:pending-supply 0
+    #:workers 26 #:active-bases 2 #:mineral-harvesters 20 #:gas-harvesters 6
+    #:army-supply 4 #:enemy-threat-supply 1.5 #:under-attack? #f
+    #:ready-building-counts (hasheq 'command-center 1 'orbital-command 1 'supply-depot 2 'barracks 1 'refinery 1)
+    #:total-building-counts (hasheq 'command-center 1 'orbital-command 1 'supply-depot 2 'barracks 1 'refinery 1)
+    #:unit-counts (hasheq 'scv 26 'marine 1 'reaper 1)
+    #:enemy-unit-counts (hasheq 'zergling 3)
+    #:enemy-building-counts (hasheq 'hatchery 2 'spawning-pool 1)
+    #:open-facility-slots (hasheq 'townhall 2 'barracks 1))))
+(reset-macro-escrow-tracker!)
+(define d-l91-t-walled-5lings-calm
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Terran #:enemy-race 'Zerg #:frame 4032
+    #:minerals 170 #:gas 105 #:supply-used 36 #:supply-cap 46 #:supply-left 10 #:pending-supply 0
+    #:workers 28 #:active-bases 2 #:mineral-harvesters 22 #:gas-harvesters 6
+    #:army-supply 4 #:enemy-threat-supply 2.5 #:under-attack? #f
+    #:ready-building-counts (hasheq 'command-center 1 'orbital-command 1 'supply-depot 2 'barracks 1 'refinery 1)
+    #:total-building-counts (hasheq 'command-center 1 'orbital-command 1 'supply-depot 2 'barracks 1 'refinery 1)
+    #:unit-counts (hasheq 'scv 28 'marine 1 'reaper 1)
+    #:enemy-unit-counts (hasheq 'zergling 5)
+    #:enemy-building-counts (hasheq 'hatchery 2 'spawning-pool 1)
+    #:open-facility-slots (hasheq 'townhall 2 'barracks 1))))
+(reset-macro-escrow-tracker!)
+(define d-l91-t-walled-under-attack-bunker
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Terran #:enemy-race 'Zerg #:frame 3972
+    #:minerals 160 #:gas 40 #:supply-used 30 #:supply-cap 46 #:supply-left 16 #:pending-supply 0
+    #:workers 24 #:active-bases 2 #:mineral-harvesters 18 #:gas-harvesters 6
+    #:army-supply 2 #:enemy-threat-supply 4.0 #:under-attack? #t
+    #:ready-building-counts (hasheq 'command-center 1 'orbital-command 1 'supply-depot 2 'barracks 1 'refinery 1)
+    #:total-building-counts (hasheq 'command-center 1 'orbital-command 1 'supply-depot 2 'barracks 1 'refinery 1)
+    #:unit-counts (hasheq 'scv 24 'marine 1 'reaper 1)
+    #:enemy-unit-counts (hasheq 'zergling 6)
+    #:enemy-building-counts (hasheq 'hatchery 2 'spawning-pool 1)
+    #:open-facility-slots (hasheq 'townhall 2 'barracks 1))))
+(check! (and (not (eq? (macro-brain-decision-saving-for d-l91-t-walled-3lings-calm) 'bunker))
+             (not (memq 'bunker (macro-brain-decision-scheduled-ids d-l91-t-walled-3lings-calm)))
+             (< (cand-u d-l91-t-walled-3lings-calm 'bunker) 900.0)
+             (not (eq? (macro-brain-decision-saving-for d-l91-t-walled-5lings-calm) 'bunker))
+             (not (memq 'bunker (macro-brain-decision-scheduled-ids d-l91-t-walled-5lings-calm)))
+             (< (cand-u d-l91-t-walled-5lings-calm 'bunker) 900.0)
+             (not (not (memq 'bunker (macro-brain-decision-scheduled-ids d-l91-t-walled-under-attack-bunker)))))
+        (format "12a. Walled TvZ MUST stay calm vs 3-5 scouting Lings & still build Bunker under attack: 3L(sav=~a sched=~s bU=~a) 5L(sav=~a sched=~s bU=~a) atk(sched=~s)"
+                (macro-brain-decision-saving-for d-l91-t-walled-3lings-calm)
+                (macro-brain-decision-scheduled-ids d-l91-t-walled-3lings-calm)
+                (cand-u d-l91-t-walled-3lings-calm 'bunker)
+                (macro-brain-decision-saving-for d-l91-t-walled-5lings-calm)
+                (macro-brain-decision-scheduled-ids d-l91-t-walled-5lings-calm)
+                (cand-u d-l91-t-walled-5lings-calm 'bunker)
+                (macro-brain-decision-scheduled-ids d-l91-t-walled-under-attack-bunker)))
+
+;; 12b. Zerg Infestation Pit No Ordinary-AA Bleed & Strict == 0 Singleton Guard:
+;;      (1) Vs non-capital Protoss air (Oracle/Phoenix/VoidRay, 0 Corruptors, 0 HydraDen),
+;;          Zerg MUST NOT schedule or elevate infestation-pit ahead of hydralisk-den;
+;;      (2) With infestation-pit already in progress (in-progress-tech-etas OR total=1),
+;;          Zerg MUST NEVER schedule a 2nd infestation-pit even with >= 6 Corruptors vs Tempests!
+(reset-macro-escrow-tracker!)
+(define d-l91-z-noncap-air-no-pit
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Zerg #:enemy-race 'Protoss #:frame 7200
+    #:minerals 220 #:gas 180 #:supply-used 68 #:supply-cap 82 #:supply-left 14 #:pending-supply 0
+    #:workers 46 #:active-bases 3 #:mineral-harvesters 34 #:gas-harvesters 12
+    #:army-supply 22 #:enemy-threat-supply 10 #:under-attack? #f #:requires-anti-air? #t
+    #:ready-building-counts (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'roach-warren 1 'extractor 4)
+    #:total-building-counts (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'roach-warren 1 'extractor 4)
+    #:unit-counts (hasheq 'drone 46 'queen 4 'roach 8 'zergling 8)
+    #:enemy-unit-counts (hasheq 'phoenix 3 'oracle 1 'void-ray 2)
+    #:enemy-building-counts (hasheq 'nexus 2 'stargate 2)
+    #:open-facility-slots (hasheq 'townhall 3 'larva 5))))
+(reset-macro-escrow-tracker!)
+(define d-l91-z-cap-air-no-double-pit-eta
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Zerg #:enemy-race 'Protoss #:frame 11800
+    #:minerals 450 #:gas 350 #:supply-used 110 #:supply-cap 130 #:supply-left 20 #:pending-supply 0
+    #:workers 64 #:active-bases 4 #:mineral-harvesters 48 #:gas-harvesters 16
+    #:army-supply 46 #:enemy-threat-supply 20 #:under-attack? #f #:requires-anti-air? #t
+    #:ready-building-counts (hasheq 'hatchery 3 'lair 1 'spawning-pool 1 'spire 1 'extractor 6)
+    #:total-building-counts (hasheq 'hatchery 3 'lair 1 'spawning-pool 1 'spire 1 'extractor 6)
+    #:unit-counts (hasheq 'drone 64 'queen 4 'corruptor 8 'roach 10)
+    #:enemy-unit-counts (hasheq 'tempest 4 'carrier 2)
+    #:enemy-building-counts (hasheq 'nexus 3 'stargate 2 'fleet-beacon 1)
+    #:open-facility-slots (hasheq 'townhall 4 'larva 6 'spire 1))
+   #:in-progress-tech-etas (hasheq 'infestation-pit 22.0)))
+(check! (and (not (memq 'infestation-pit (macro-brain-decision-scheduled-ids d-l91-z-noncap-air-no-pit)))
+             (not (eq? (macro-brain-decision-saving-for d-l91-z-noncap-air-no-pit) 'infestation-pit))
+             (or (memq 'hydralisk-den (macro-brain-decision-scheduled-ids d-l91-z-noncap-air-no-pit))
+                 (>= (cand-u d-l91-z-noncap-air-no-pit 'hydralisk-den) (cand-u d-l91-z-noncap-air-no-pit 'infestation-pit)))
+             (not (memq 'infestation-pit (macro-brain-decision-scheduled-ids d-l91-z-cap-air-no-double-pit-eta)))
+             (not (eq? (macro-brain-decision-saving-for d-l91-z-cap-air-no-double-pit-eta) 'infestation-pit)))
+        (format "12b. Zerg infestation-pit MUST NOT bleed on non-cap AA or double-build when in-progress: noncap(sched=~s sav=~a hdU=~a pitU=~a) eta(sched=~s sav=~a)"
+                (macro-brain-decision-scheduled-ids d-l91-z-noncap-air-no-pit)
+                (macro-brain-decision-saving-for d-l91-z-noncap-air-no-pit)
+                (cand-u d-l91-z-noncap-air-no-pit 'hydralisk-den)
+                (cand-u d-l91-z-noncap-air-no-pit 'infestation-pit)
+                (macro-brain-decision-scheduled-ids d-l91-z-cap-air-no-double-pit-eta)
+                (macro-brain-decision-saving-for d-l91-z-cap-air-no-double-pit-eta)))
 
 (printf "l90-pmb-pass2-collapse-test: ~a/~a passed (~a failed)\n"
         pass-count (+ pass-count fail-count) fail-count)
