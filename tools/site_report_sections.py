@@ -4760,6 +4760,837 @@ def render_matchup_evaluation_section(
 """
 
 
+# ---------------------------------------------------------------------------
+# 5b. Matchup Playbooks (v1/v2 Macro) & Version C Cheese Fleet (Source-Backed)
+# ---------------------------------------------------------------------------
+
+_PLAYBOOK_UNIT_SING: Dict[str, str] = {
+    "pylon": "Pylon",
+    "gateway": "Gateway",
+    "assimilator": "Gas",
+    "nexus": "Nexus",
+    "cybernetics-core": "Cyber Core",
+    "warp-gate-research": "Warp Gate",
+    "robotics-facility": "Robotics Facility",
+    "robotics-bay": "Robotics Bay",
+    "twilight-council": "Twilight Council",
+    "forge": "Forge",
+    "templar-archive": "Templar Archives",
+    "stargate": "Stargate",
+    "photon-cannon": "Cannon",
+    "shield-battery": "Shield Battery",
+    "fleet-beacon": "Fleet Beacon",
+    "stalker": "Stalker",
+    "zealot": "Zealot",
+    "adept": "Adept",
+    "sentry": "Sentry",
+    "immortal": "Immortal",
+    "observer": "Observer",
+    "warp-prism": "Warp Prism",
+    "colossus": "Colossus",
+    "void-ray": "Void Ray",
+    "archon": "Archon",
+    "blink": "Blink",
+    "charge": "Charge",
+    "extended-thermal-lance": "Extended Thermal Lance",
+    "protoss-ground-weapons-1": "+1 Ground Weapons",
+    "protoss-ground-armor-1": "+1 Ground Armor",
+    "supply-depot": "Depot",
+    "barracks": "Barracks",
+    "refinery": "Gas",
+    "orbital-command": "Orbital",
+    "command-center": "CC",
+    "factory": "Factory",
+    "starport": "Starport",
+    "barracks-reactor": "Rax Reactor",
+    "barracks-techlab": "Tech Lab",
+    "factory-techlab": "Factory Tech Lab",
+    "factory-reactor": "Factory Reactor",
+    "starport-reactor": "Starport Reactor",
+    "starport-techlab": "Starport Tech Lab",
+    "engineering-bay": "Eng Bay",
+    "armory": "Armory",
+    "ghost-academy": "Ghost Academy",
+    "bunker": "Bunker",
+    "marine": "Marine",
+    "marauder": "Marauder",
+    "reaper": "Reaper",
+    "hellion": "Hellion",
+    "widow-mine": "Widow Mine",
+    "cyclone": "Cyclone",
+    "siege-tank": "Siege Tank",
+    "medivac": "Medivac",
+    "viking-fighter": "Viking",
+    "raven": "Raven",
+    "banshee": "Banshee",
+    "banshee-cloak": "Banshee Cloak",
+    "liberator": "Liberator",
+    "stimpack": "Stimpack",
+    "combat-shield": "Combat Shield",
+    "concussive-shells": "Concussive Shells",
+    "terran-infantry-weapons-1": "+1 Infantry Attack",
+    "terran-infantry-armor-1": "+1 Infantry Armor",
+    "overlord": "Overlord",
+    "hatchery": "Hatchery",
+    "extractor": "Gas",
+    "spawning-pool": "Pool",
+    "queen": "Queen",
+    "zergling": "Zergling",
+    "metabolic-boost": "Ling Speed",
+    "baneling-nest": "Baneling Nest",
+    "baneling": "Baneling",
+    "roach-warren": "Roach Warren",
+    "roach": "Roach",
+    "ravager": "Ravager",
+    "lair": "Lair",
+    "evolution-chamber": "Evo Chamber",
+    "hydralisk-den": "Hydra Den",
+    "hydralisk": "Hydralisk",
+    "lurker-den": "Lurker Den",
+    "infestation-pit": "Infestation Pit",
+    "hive": "Hive",
+    "spire": "Spire",
+    "mutalisk": "Mutalisk",
+    "nydus-network": "Nydus Network",
+    "nydus-worm": "Nydus Worm",
+    "spine-crawler": "Spine Crawler",
+    "glial-reconstitution": "Roach Speed",
+    "grooved-spines": "Hydra Range",
+    "centrifical-hooks": "Baneling Speed",
+    "adaptive-talons": "Adaptive Talons",
+    "zerg-missile-weapons-1": "+1 Missile Attack",
+    "zerg-ground-armor-1": "+1 Ground Carapace",
+}
+
+_PLAYBOOK_UNIT_PLUR: Dict[str, str] = {
+    "gateway": "Gateways",
+    "photon-cannon": "Cannons",
+    "shield-battery": "Shield Batteries",
+    "stalker": "Stalkers",
+    "zealot": "Zealots",
+    "immortal": "Immortals",
+    "void-ray": "Void Rays",
+    "barracks": "Barracks",
+    "barracks-techlab": "Tech Labs",
+    "bunker": "Bunkers",
+    "marine": "Marines",
+    "marauder": "Marauders",
+    "reaper": "Reapers",
+    "hellion": "Hellions",
+    "cyclone": "Cyclones",
+    "siege-tank": "Siege Tanks",
+    "viking-fighter": "Vikings",
+    "banshee": "Banshees",
+    "widow-mine": "Widow Mines",
+    "queen": "Queens",
+    "zergling": "Zerglings",
+    "baneling": "Banelings",
+    "roach": "Roaches",
+    "ravager": "Ravagers",
+    "spine-crawler": "Spine Crawlers",
+}
+
+_PLAYBOOK_MACRO_SHORT: Dict[str, str] = {
+    "pylon": "Pylon",
+    "gateway": "Gate",
+    "assimilator": "Gas",
+    "nexus": "Nexus",
+    "cybernetics-core": "Cyber Core",
+    "warp-gate-research": "Warp Gate",
+    "robotics-facility": "Robo",
+    "twilight-council": "Twilight",
+    "supply-depot": "Depot",
+    "barracks": "Rax",
+    "refinery": "Gas",
+    "orbital-command": "Orbital",
+    "command-center": "CC",
+    "factory": "Factory",
+    "starport": "Starport",
+    "barracks-reactor": "Rax Reactor",
+    "factory-techlab": "Factory Tech Lab",
+    "overlord": "Overlord",
+    "hatchery": "Hatch",
+    "extractor": "Gas",
+    "spawning-pool": "Pool",
+    "queen": "Queens",
+    "zergling": "Lings",
+    "metabolic-boost": "Ling Speed",
+    "baneling-nest": "Bane Nest",
+    "roach-warren": "Roach Warren",
+}
+
+_PLAYBOOK_ADAPTIVE_BRANCHES: Dict[str, Dict[str, str]] = {
+    "PvT": {
+        "midgame": "Stalker, Charge Zealot, Immortal, and Observer core into 3rd Nexus, Extended Thermal Lance Colossi, and Templar Archives.",
+        "adaptive": "Prioritizes Observers against cloaked Banshees or Widow Mines and pivots to Fleet Beacon Carriers or Tempests against heavy capital air.",
+    },
+    "PvZ": {
+        "midgame": "Warp Gate Stalkers with Immortal and Observer safety into Twilight Charge, 3rd Nexus, Extended Thermal Lance Colossi, and Templar Archives.",
+        "adaptive": "Adds Archon and Colossus splash against dense Ling/Bane or Hydra ground armies and switches to Void Rays or Tempests against Brood Lords.",
+    },
+    "PvP": {
+        "midgame": "Two-Gate Stalker and Sentry defense into natural Nexus, Robotics Immortals, Observer, Blink, and mid-game Archon/Colossus scaling.",
+        "adaptive": "Counters enemy Tempests or Fleet Beacon by capping Void Rays and transitioning to Blink Stalkers, Carriers, and Tempests.",
+    },
+    "TvZ": {
+        "midgame": "Four-Hellion map control into fast 3rd Command Center, 3-to-5 Barracks Stimpack and Combat Shield Bio, Siege Tanks, and Reactor Medivacs.",
+        "adaptive": "Ramps Siege Tanks and Liberators against armored Roach or Lurker lines and builds Vikings against Mutalisks or Brood Lords.",
+    },
+    "TvP": {
+        "midgame": "Three-Barracks Stimpack, Combat Shield, and Concussive Shells Marine-Marauder Bio with Reactor Medivacs, Armory, and Ghost Academy.",
+        "adaptive": "Shifts Starport production to Vikings against Colossi or capital air and adds Ravens and Ghosts against Dark Templar or High Templar.",
+    },
+    "TvT": {
+        "midgame": "Early Siege Tank, Viking, and Raven air control into 3-to-5 Barracks Stimpack and Combat Shield Bio-Tank with a 3rd Command Center.",
+        "adaptive": "Keeps heavy Siege Tank and Viking priority for tank-line air control, plus Ravens for cloaked Banshees and Liberators against turtle mech.",
+    },
+    "ZvT": {
+        "midgame": "Three-Hatchery Drone surge into Roach Warren, Baneling Nest, Lair, Hydralisk Den with Hydra Range, Lurker Den, and Hive with Adaptive Talons.",
+        "adaptive": "Triggers Hive Viper and Brood Lord siege-breakers when facing three or more Siege Tanks, two or more Liberators, or a fortified turtle.",
+    },
+    "ZvP": {
+        "midgame": "Fast 3-base economy into 4 Queens, Roach Warren, Lair with Roach Speed, +1 Missile Hydralisks with Hydra Range, Lurker Den, and Hive.",
+        "adaptive": "Shifts heavy supply into Corruptors and Hydralisks against Skytoss Carriers or Tempests, with Ravagers and Overseers against ground walls and cloak.",
+    },
+    "ZvZ": {
+        "midgame": "Safe natural Hatchery with Ling/Baneling defense into fast 3rd Hatchery, +1 Missile Roach-Ravager, Lair with Roach Speed, Hydralisks, and Lurkers.",
+        "adaptive": "Leans into Banelings against Zergling floods, Ravagers against entrenched Roaches, and Hydralisks or Corruptors against Spire Mutalisks.",
+    },
+}
+
+_MATCHUP_NAMES_FULL: Dict[str, str] = {
+    "PvT": "Protoss vs. Terran",
+    "PvZ": "Protoss vs. Zerg",
+    "PvP": "Protoss vs. Protoss",
+    "TvZ": "Terran vs. Zerg",
+    "TvP": "Terran vs. Protoss",
+    "TvT": "Terran vs. Terran",
+    "ZvT": "Zerg vs. Terran",
+    "ZvP": "Zerg vs. Protoss",
+    "ZvZ": "Zerg vs. Zerg",
+}
+
+_RACE_WORKER_NOUN: Dict[str, str] = {
+    "Protoss": "Probes",
+    "Terran": "SCVs",
+    "Zerg": "Drones",
+}
+
+_PROXY_KIND_LABEL: Dict[str, str] = {
+    "off-path-mid": "Proxy",
+    "close-cannon": "Cannon Rush",
+    "proxy-spine": "Proxy Spines",
+    "nydus-main": "Main Nydus",
+    "none": "In-Base",
+}
+
+
+def _tokenize_racket_sexp(src: str) -> List[Tuple[str, str]]:
+    out: List[Tuple[str, str]] = []
+    i, n = 0, len(src)
+    while i < n:
+        c = src[i]
+        if c == ";":
+            while i < n and src[i] != "\n":
+                i += 1
+        elif c == '"':
+            j = i + 1
+            buf: List[str] = []
+            while j < n and src[j] != '"':
+                if src[j] == "\\" and j + 1 < n:
+                    buf.append(src[j + 1])
+                    j += 2
+                else:
+                    buf.append(src[j])
+                    j += 1
+            out.append(("STR", "".join(buf)))
+            i = j + 1
+        elif c in "()[]":
+            out.append(("(" if c in "([" else ")", c))
+            i += 1
+        elif c == "'":
+            out.append(("QUOTE", "'"))
+            i += 1
+        elif c.isspace():
+            i += 1
+        else:
+            j = i
+            while j < n and not src[j].isspace() and src[j] not in '()[]";\'':
+                j += 1
+            out.append(("ATOM", src[i:j]))
+            i = j
+    return out
+
+
+def _parse_racket_sexps(src: str) -> List[Any]:
+    toks = _tokenize_racket_sexp(src)
+    pos = [0]
+
+    def _one() -> Any:
+        if pos[0] >= len(toks):
+            return None
+        k, v = toks[pos[0]]
+        if k == "(":
+            pos[0] += 1
+            lst: List[Any] = []
+            while pos[0] < len(toks) and toks[pos[0]][0] != ")":
+                lst.append(_one())
+            if pos[0] < len(toks):
+                pos[0] += 1
+            return lst
+        if k == "QUOTE":
+            pos[0] += 1
+            return ["quote", _one()]
+        pos[0] += 1
+        return (k, v)
+
+    res: List[Any] = []
+    while pos[0] < len(toks):
+        res.append(_one())
+    return res
+
+
+def _sexp_val(node: Any) -> Any:
+    if isinstance(node, tuple):
+        return node[1]
+    if isinstance(node, list) and len(node) == 2 and node[0] == "quote":
+        return _sexp_val(node[1])
+    return node
+
+
+def _sexp_list_vals(node: Any) -> List[Any]:
+    if isinstance(node, list) and len(node) == 2 and node[0] == "quote" and isinstance(node[1], list):
+        return [_sexp_val(e) for e in node[1]]
+    if isinstance(node, list) and node and _sexp_val(node[0]) == "list":
+        return [_sexp_val(e) for e in node[1:]]
+    if isinstance(node, list):
+        return [_sexp_val(e) for e in node]
+    return []
+
+
+def _human_unit_label(sym: str, plural: bool = False) -> str:
+    if plural and sym in _PLAYBOOK_UNIT_PLUR:
+        return _PLAYBOOK_UNIT_PLUR[sym]
+    if sym in _PLAYBOOK_UNIT_SING:
+        return _PLAYBOOK_UNIT_SING[sym]
+    return sym.replace("-", " ").replace("_", " ").title()
+
+
+def _fmt_mmss_short(sec: float) -> str:
+    s = max(0, int(round(float(sec))))
+    return f"{s // 60}:{s % 60:02d}"
+
+
+def _clean_cheese_title(raw: str, matchup: str) -> str:
+    t = re.sub(rf"^{re.escape(matchup)}\s+", "", raw.strip())
+    t = re.sub(r"\s*\([^)]*\)\s*$", "", t).strip()
+    t = t.replace("Reaper-FE Fast ", "Reaper Expand ")
+    t = t.replace("Reaper-FE", "Reaper Expand")
+    t = t.replace(" + ", " & ")
+    return t
+
+
+def _format_macro_opener_steps(goals: List[Tuple[str, str, int, int, float]]) -> str:
+    steps: List[str] = []
+    skip_early_units = {"stalker", "zergling", "sentry", "marine"}
+    for kind, sym, cnt, sup, _sec in goals:
+        if sym in ("pylon", "supply-depot") and cnt >= 2:
+            continue
+        if sym == "overlord" and cnt >= 3:
+            continue
+        if sym in skip_early_units:
+            continue
+        if sym == "orbital-command" and cnt >= 2:
+            continue
+        if sym == "queen" and cnt >= 3:
+            continue
+        if sym in ("assimilator", "refinery", "extractor") and cnt >= 2 and len(steps) >= 6:
+            continue
+        lbl = _PLAYBOOK_MACRO_SHORT.get(sym, _human_unit_label(sym))
+        if kind == "expand" and cnt == 3:
+            lbl = f"3rd {lbl}"
+        elif sym in ("assimilator", "refinery", "extractor") and cnt == 2:
+            lbl = "2nd Gas"
+        elif sym == "gateway" and cnt == 2:
+            lbl = "2nd Gate"
+        elif sym == "queen" and cnt > 1:
+            lbl = f"{cnt} Queens"
+        steps.append(f"{sup} {lbl}")
+        if len(steps) >= 8:
+            break
+    return ", ".join(steps)
+
+
+def _format_cheese_opener_steps(goals: List[Tuple[str, str, int, int, float]]) -> str:
+    low_pri = {
+        "assimilator", "refinery", "extractor", "cybernetics-core",
+        "warp-gate-research", "barracks-reactor", "factory-techlab",
+        "starport-techlab", "queen", "marine", "stalker",
+    }
+    start_syms = {"photon-cannon", "gateway", "barracks", "spine-crawler", "zergling"}
+    by_sym: Dict[str, Dict[str, Any]] = {}
+    for kind, sym, cnt, sup, sec in goals:
+        if sym in ("pylon", "supply-depot", "overlord", "orbital-command"):
+            continue
+        if sym not in by_sym:
+            by_sym[sym] = {
+                "first_sec": sec,
+                "last_sec": sec,
+                "max_cnt": cnt,
+                "kind": kind,
+                "sym": sym,
+            }
+        else:
+            by_sym[sym]["last_sec"] = sec
+            by_sym[sym]["max_cnt"] = max(by_sym[sym]["max_cnt"], cnt)
+
+    beats: List[Tuple[float, Dict[str, Any]]] = []
+    for sym, info in by_sym.items():
+        if sym == "gateway" and info["max_cnt"] >= 6:
+            t_use = info["last_sec"]
+        elif sym in start_syms and info["first_sec"] <= 95.0:
+            t_use = info["first_sec"]
+        else:
+            t_use = info["last_sec"]
+        beats.append((t_use, info))
+    beats.sort(key=lambda x: x[0])
+
+    while len(beats) > 6:
+        drop_idx = next(
+            (
+                idx
+                for idx, (_, inf) in enumerate(beats)
+                if inf["sym"] in low_pri
+                and not (inf["sym"] in ("extractor", "assimilator", "refinery") and inf["first_sec"] <= 30.0)
+            ),
+            None,
+        )
+        if drop_idx is None:
+            drop_idx = next(
+                (idx for idx, (_, inf) in enumerate(beats) if inf["sym"] in ("hatchery", "nexus", "command-center")),
+                len(beats) - 2,
+            )
+        beats.pop(drop_idx)
+
+    parts: List[str] = []
+    for t_use, info in beats:
+        sym = str(info["sym"])
+        cnt = int(info["max_cnt"])
+        t_first = _fmt_mmss_short(info["first_sec"])
+        t_last = _fmt_mmss_short(info["last_sec"])
+        ts = _fmt_mmss_short(t_use)
+        span_s = float(info["last_sec"]) - float(info["first_sec"])
+        if sym in start_syms and cnt > 1 and t_first != t_last and info["first_sec"] <= 95.0 and span_s <= 80.0:
+            ts_disp = f"{t_first}–{t_last}"
+        else:
+            ts_disp = ts
+        if sym in ("hatchery", "nexus", "command-center"):
+            ord_s = "2nd" if cnt == 2 else ("3rd" if cnt == 3 else f"{cnt}th")
+            parts.append(f"{ord_s} {_human_unit_label(sym)} ({ts_disp})")
+        elif sym in ("assimilator", "refinery", "extractor"):
+            parts.append(("Double Gas" if cnt >= 2 else "Gas") + f" ({ts_disp})")
+        elif cnt > 1:
+            parts.append(f"{cnt} {_human_unit_label(sym, plural=True)} ({ts_disp})")
+        else:
+            parts.append(f"{_human_unit_label(sym)} ({ts_disp})")
+    return " → ".join(parts)
+
+
+def load_playbooks_and_cheese(repo_dir: Path) -> Dict[str, Any]:
+    """Dynamically parse all 9 macro build orders and all 18 Version C cheese specs from Racket sources."""
+    bo_dir = repo_dir / "lib" / "build-orders"
+    macro_by_mu: Dict[str, Dict[str, Any]] = {}
+    cheese_by_mu: Dict[str, List[Dict[str, Any]]] = {}
+
+    if not bo_dir.is_dir():
+        return {"macro": macro_by_mu, "cheese": cheese_by_mu, "total_cheese": 0}
+
+    # 1. Parse the 9 macro build-order specs
+    def _find_bo_spec(node: Any) -> Optional[List[Any]]:
+        if isinstance(node, list) and node:
+            if _sexp_val(node[0]) == "build-order-spec":
+                return node
+            for ch in node:
+                found = _find_bo_spec(ch)
+                if found is not None:
+                    return found
+        return None
+
+    for fn in sorted(bo_dir.glob("*.rkt")):
+        if fn.name == "cheese.rkt" or fn.name.endswith("-tech-tree.rkt"):
+            continue
+        try:
+            forms = _parse_racket_sexps(fn.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        for form in forms:
+            bo = _find_bo_spec(form)
+            if not bo or len(bo) < 7:
+                continue
+            mu = str(_sexp_val(bo[1]))
+            race = str(_sexp_val(bo[2]))
+            title = str(_sexp_val(bo[3])).strip()
+            desc = str(_sexp_val(bo[5])).strip()
+            goals: List[Tuple[str, str, int, int, float]] = []
+            if isinstance(bo[6], list):
+                for g in bo[6][1:]:
+                    if isinstance(g, list) and len(g) >= 7 and _sexp_val(g[0]) == "pro-bo-goal":
+                        goals.append((
+                            str(_sexp_val(g[1])),
+                            str(_sexp_val(g[2])),
+                            int(float(_sexp_val(g[3]))),
+                            int(float(_sexp_val(g[4]))),
+                            float(_sexp_val(g[6])),
+                        ))
+            branch = _PLAYBOOK_ADAPTIVE_BRANCHES.get(mu, {})
+            macro_by_mu[mu] = {
+                "matchup": mu,
+                "race": race,
+                "title": title,
+                "desc": desc,
+                "opener": _format_macro_opener_steps(goals),
+                "midgame": branch.get("midgame", desc),
+                "adaptive": branch.get("adaptive", ""),
+            }
+
+    # 2. Parse all 18 Version C cheese specs, matchup order, Random pool, and follow-up plans
+    cheese_path = bo_dir / "cheese.rkt"
+    specs_by_var: Dict[str, Dict[str, Any]] = {}
+    order_by_mu: Dict[str, List[str]] = {}
+    rand_by_mu: Dict[str, set] = {}
+    followups_by_id: Dict[str, Dict[str, Any]] = {}
+
+    if cheese_path.is_file():
+        try:
+            cforms = _parse_racket_sexps(cheese_path.read_text(encoding="utf-8"))
+        except Exception:
+            cforms = []
+        for f in cforms:
+            if not isinstance(f, list) or len(f) < 3 or _sexp_val(f[0]) != "define":
+                continue
+            vname = str(_sexp_val(f[1]))
+            body = f[2]
+            if isinstance(body, list) and len(body) >= 15 and _sexp_val(body[0]) == "cheese-build-spec":
+                cid = str(_sexp_val(body[1]))
+                mu = str(_sexp_val(body[2]))
+                race = str(_sexp_val(body[3]))
+                bo = body[4]
+                raw_title = str(_sexp_val(bo[3])) if isinstance(bo, list) and len(bo) > 3 else ""
+                wcap = int(float(_sexp_val(body[5])))
+                mbases = int(float(_sexp_val(body[6])))
+                pkind = str(_sexp_val(body[7]))
+                hit = body[11]
+                hit_sup = int(float(_sexp_val(hit[1]))) if isinstance(hit, list) and len(hit) > 1 else 0
+                hit_sec = float(_sexp_val(hit[2])) if isinstance(hit, list) and len(hit) > 2 else 0.0
+                pull = int(float(_sexp_val(body[12])))
+                fb_sec = float(_sexp_val(body[13]))
+                c_goals: List[Tuple[str, str, int, int, float]] = []
+                if isinstance(bo, list) and len(bo) > 6 and isinstance(bo[6], list):
+                    for g in bo[6][1:]:
+                        if isinstance(g, list) and len(g) >= 7 and _sexp_val(g[0]) == "pro-bo-goal":
+                            c_goals.append((
+                                str(_sexp_val(g[1])),
+                                str(_sexp_val(g[2])),
+                                int(float(_sexp_val(g[3]))),
+                                int(float(_sexp_val(g[4]))),
+                                float(_sexp_val(g[6])),
+                            ))
+                specs_by_var[vname] = {
+                    "id": cid,
+                    "matchup": mu,
+                    "race": race,
+                    "title": _clean_cheese_title(raw_title, mu),
+                    "worker_cap": wcap,
+                    "max_bases": mbases,
+                    "proxy_label": _PROXY_KIND_LABEL.get(pkind, "Proxy"),
+                    "hit_supply": hit_sup,
+                    "hit_mmss": _fmt_mmss_short(hit_sec),
+                    "pull_workers": pull,
+                    "fallback_mmss": _fmt_mmss_short(fb_sec),
+                    "steps": _format_cheese_opener_steps(c_goals),
+                }
+            elif vname == "CHEESE-PROFILES-BY-MATCHUP" and isinstance(body, list):
+                items = body[1:]
+                for idx in range(0, len(items) - 1, 2):
+                    order_by_mu[str(_sexp_val(items[idx]))] = [str(v) for v in _sexp_list_vals(items[idx + 1])]
+            elif vname == "RANDOM-CHEESE-PROFILES-BY-MATCHUP" and isinstance(body, list):
+                items = body[1:]
+                for idx in range(0, len(items) - 1, 2):
+                    rand_by_mu[str(_sexp_val(items[idx]))] = {str(v) for v in _sexp_list_vals(items[idx + 1])}
+            elif vname == "CHEESE-FOLLOWUP-PLANS-BY-ID" and isinstance(body, list):
+                items = body[1:]
+                for idx in range(0, len(items) - 1, 2):
+                    cid = str(_sexp_val(items[idx]))
+                    plan = items[idx + 1]
+                    if not isinstance(plan, list):
+                        continue
+                    kv: Dict[str, Any] = {}
+                    j = 1
+                    while j < len(plan) - 1:
+                        k = _sexp_val(plan[j])
+                        if isinstance(k, str) and k.startswith("#:"):
+                            kv[k[2:]] = plan[j + 1]
+                            j += 2
+                        else:
+                            j += 1
+                    army = [_human_unit_label(str(u)) for u in _sexp_list_vals(kv.get("army-comp"))]
+                    tech = [_human_unit_label(str(u)) for u in _sexp_list_vals(kv.get("tech-upgrades"))]
+                    followups_by_id[cid] = {
+                        "max_bases": int(float(_sexp_val(kv.get("max-bases", ("ATOM", "2"))))),
+                        "worker_cap": int(float(_sexp_val(kv.get("worker-cap", ("ATOM", "42"))))),
+                        "edge_mmss": _fmt_mmss_short(float(_sexp_val(kv.get("edge-sec", ("ATOM", "210"))))),
+                        "held_mmss": _fmt_mmss_short(float(_sexp_val(kv.get("held-sec", ("ATOM", "260"))))),
+                        "army": army[:4],
+                        "tech": tech[:2],
+                    }
+
+    total_cheese = 0
+    for mu, var_list in order_by_mu.items():
+        rset = rand_by_mu.get(mu, set())
+        entries: List[Dict[str, Any]] = []
+        for idx, vn in enumerate(var_list):
+            sp = specs_by_var.get(vn)
+            if not sp:
+                continue
+            item = dict(sp)
+            item["role"] = "Primary" if idx == 0 else "Secondary"
+            item["in_random_pool"] = vn in rset
+            fu = followups_by_id.get(sp["id"])
+            if fu:
+                wnoun = _RACE_WORKER_NOUN.get(sp["race"], "workers")
+                army_str = ", ".join(fu["army"])
+                tech_str = " & ".join(fu["tech"])
+                tech_tail = f" with {tech_str}" if tech_str else ""
+                item["followup_text"] = (
+                    f"If held ({fu['edge_mmss']}–{fu['held_mmss']}): expand to {fu['max_bases']} bases "
+                    f"({fu['worker_cap']} {wnoun}) into {army_str}{tech_tail}."
+                )
+            else:
+                item["followup_text"] = f"Releases to standard macro around {sp['fallback_mmss']}."
+            entries.append(item)
+            total_cheese += 1
+        cheese_by_mu[mu] = entries
+
+    return {
+        "macro": macro_by_mu,
+        "cheese": cheese_by_mu,
+        "total_cheese": total_cheese,
+    }
+
+
+def _fmt_fleet_div_range(bots: List[Dict[str, Any]], fallback: str) -> str:
+    divs = sorted({int(b["division"]) for b in bots if b.get("division")})
+    if len(divs) > 1:
+        return f"Division {divs[0]}–{divs[-1]}"
+    if len(divs) == 1:
+        return f"Division {divs[0]}"
+    return fallback
+
+
+def render_playbooks_and_cheese_section(
+    playbooks: Dict[str, Any],
+    ai_live: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Render the source-backed Matchup Build Orders & Version C Cheese Fleet section."""
+    macro_map = playbooks.get("macro") or {}
+    cheese_map = playbooks.get("cheese") or {}
+    if not macro_map and not cheese_map:
+        return ""
+
+    ai = ai_live or {}
+    v1_bots = ai.get("v1_bots") or []
+    v2_bots = ai.get("v2_bots") or []
+    vc_bots = ai.get("vc_bots") or []
+
+    # Dynamic live fleet stat summaries
+    if v1_bots:
+        v1_elos = [int(b.get("elo") or 0) for b in v1_bots if b.get("elo")]
+        v1_div = _fmt_fleet_div_range(v1_bots, "Division 9")
+        v1_stat = f"{v1_div} · {min(v1_elos)}–{max(v1_elos)} Elo" if v1_elos else v1_div
+    else:
+        v1_stat = "Long-running ladder accounts"
+
+    if v2_bots:
+        v2_elos = [int(b.get("elo") or 0) for b in v2_bots if b.get("elo")]
+        v2_div = _fmt_fleet_div_range(v2_bots, "Division 9")
+        v2_cr = sum(int(b.get("crashes") or 0) for b in v2_bots)
+        v2_cr_s = "zero crashes" if v2_cr == 0 else f"{v2_cr} crashes"
+        v2_stat = f"{v2_div} · {min(v2_elos)}–{max(v2_elos)} Elo · {v2_cr_s}" if v2_elos else v2_div
+    else:
+        v2_stat = "Current-season ladder accounts"
+
+    if vc_bots:
+        vc_elos = [int(b.get("elo") or 0) for b in vc_bots if b.get("elo")]
+        vc_div = _fmt_fleet_div_range(vc_bots, "Division 6")
+        vc_w = sum(int(b.get("w") or 0) or int(b.get("rp_w") or 0) for b in vc_bots)
+        vc_l = sum(int(b.get("l") or 0) or int(b.get("rp_l") or 0) for b in vc_bots)
+        vc_t = sum(int(b.get("t") or 0) or int(b.get("rp_t") or 0) for b in vc_bots)
+        vc_cr = sum(int(b.get("crashes") or 0) for b in vc_bots)
+        vc_rec = f"{vc_w}–{vc_l}" + (f"–{vc_t}" if vc_t else "")
+        vc_cr_s = "zero crashes" if vc_cr == 0 else f"{vc_cr} crashes"
+        top_vc = max(vc_bots, key=lambda b: int(b.get("elo") or 0))
+        vc_stat = (
+            f"{vc_div} · {min(vc_elos)}–{max(vc_elos)} Elo · {vc_rec} · {vc_cr_s}"
+            if vc_elos
+            else f"{vc_div} · {vc_rec}"
+        )
+        vc_top_tail = (
+            f" Led live by {html.escape(top_vc['bot'])} at {top_vc['elo']} Elo "
+            f"({int(top_vc.get('w') or 0)}–{int(top_vc.get('l') or 0)}"
+            + (f"–{int(top_vc.get('t') or 0)}" if top_vc.get("t") else "")
+            + ")."
+        )
+    else:
+        vc_stat = "18 pre-6:00 pressure openings"
+        vc_top_tail = ""
+
+    race_groups: List[Tuple[str, Tuple[str, str, str]]] = [
+        ("Protoss", ("PvT", "PvZ", "PvP")),
+        ("Terran", ("TvZ", "TvP", "TvT")),
+        ("Zerg", ("ZvT", "ZvP", "ZvZ")),
+    ]
+
+    tab_btns: List[str] = []
+    race_panels: List[str] = []
+    for r_idx, (race, matchups) in enumerate(race_groups):
+        is_first = r_idx == 0
+        act_cls = " is-active" if is_first else ""
+        disp = "" if is_first else ' style="display:none;"'
+        mu_sub = " · ".join(matchups)
+        tab_btns.append(
+            f'<button type="button" class="cat-pill{act_cls}" data-pb-race="{html.escape(race)}" '
+            f'role="tab" aria-selected="{"true" if is_first else "false"}">'
+            f'{html.escape(race)} <span class="pb-tab-sub">({html.escape(mu_sub)})</span></button>'
+        )
+
+        cards_html: List[str] = []
+        wnoun = _RACE_WORKER_NOUN.get(race, "workers")
+        for mu in matchups:
+            m_spec = macro_map.get(mu)
+            c_list = cheese_map.get(mu) or []
+            full_name = _MATCHUP_NAMES_FULL.get(mu, mu)
+
+            if m_spec:
+                macro_pane = (
+                    f'<div class="pb-macro-pane">'
+                    f'<div class="pb-pane-kicker">Macro Playbook (v1 &amp; v2)</div>'
+                    f'<h4 class="pb-build-title">{html.escape(m_spec["title"])}</h4>'
+                    f'<div class="pb-opener-line"><span class="pb-label">Opener:</span> {html.escape(m_spec["opener"])}</div>'
+                    f'<p class="pb-body-line"><span class="pb-label">Core army:</span> {html.escape(m_spec["midgame"])}</p>'
+                    f'<p class="pb-body-line"><span class="pb-label">Adaptive switch:</span> {html.escape(m_spec["adaptive"])}</p>'
+                    f'</div>'
+                )
+            else:
+                macro_pane = ""
+
+            cheese_items: List[str] = []
+            for ch in c_list:
+                role_cls = "pb-badge-pri" if ch["role"] == "Primary" else "pb-badge-sec"
+                rand_badge = (
+                    '<span class="pb-badge pb-badge-rand" title="Included in Mothman-XC hidden-race Random pool">Random Pool</span>'
+                    if ch.get("in_random_pool")
+                    else ""
+                )
+                bases_lbl = "1 Base" if ch["max_bases"] == 1 else f"{ch['max_bases']} Bases"
+                meta_bits = [
+                    f"Cap: {ch['worker_cap']} {wnoun}",
+                    f"Hit: ~{ch['hit_mmss']}",
+                    bases_lbl,
+                    ch["proxy_label"],
+                ]
+                if ch.get("pull_workers", 0) > 0:
+                    w_sing = wnoun[:-1] if wnoun.endswith("s") else wnoun
+                    meta_bits.append(f"+{ch['pull_workers']} {w_sing} pull")
+                meta_html = "".join(f'<span class="pb-meta-chip">{html.escape(b)}</span>' for b in meta_bits)
+                cheese_items.append(
+                    f'<div class="pb-cheese-item">'
+                    f'<div class="pb-cheese-top">'
+                    f'<span class="pb-badge {role_cls}">{html.escape(ch["role"])}</span>'
+                    f'{rand_badge}'
+                    f'<strong class="pb-cheese-title">{html.escape(ch["title"])}</strong>'
+                    f'</div>'
+                    f'<div class="pb-meta-row">{meta_html}</div>'
+                    f'<div class="pb-cheese-steps">{html.escape(ch["steps"])}</div>'
+                    f'<p class="pb-cheese-fu">{html.escape(ch["followup_text"])}</p>'
+                    f'</div>'
+                )
+
+            cheese_pane = (
+                f'<div class="pb-cheese-pane">'
+                f'<div class="pb-pane-kicker">Version C Cheese Profiles (Primary &amp; Secondary)</div>'
+                f'<div class="pb-cheese-stack">{"".join(cheese_items)}</div>'
+                f'</div>'
+            )
+
+            cards_html.append(
+                f'<article class="pb-matchup-card">'
+                f'<div class="pb-card-head">'
+                f'<div class="pb-card-title-row">'
+                f'<span class="pb-mu-pill">{html.escape(mu)}</span>'
+                f'<h3>{html.escape(full_name)}</h3>'
+                f'</div>'
+                f'<span class="pb-card-count">1 Macro · {len(c_list)} Cheese Profiles</span>'
+                f'</div>'
+                f'<div class="pb-card-grid">{macro_pane}{cheese_pane}</div>'
+                f'</article>'
+            )
+
+        race_panels.append(
+            f'<div class="pb-race-panel" data-pb-panel="{html.escape(race)}"{disp}>'
+            f'{"".join(cards_html)}'
+            f'</div>'
+        )
+
+    return f"""
+<section class="section-rule wide-col" id="playbooks-section" aria-labelledby="playbooks-heading">
+  <div class="section-head">
+    <h2 id="playbooks-heading" class="section-kicker">Matchup Build Orders &amp; Version C Cheese Fleet</h2>
+    <p class="section-intro">
+      All twelve Mothman ladder accounts share the same Racket engine with two strategic modes: nine standard macro build orders for our v1 and v2 bots, and eighteen pre-6:00 early-pressure playbooks for our four Version C cheese bots. Every opener, worker cap, hit timing, and fallback transition below is parsed straight from the bot's live build-order definitions.
+    </p>
+  </div>
+
+  <div class="fleet-grid" aria-label="Three live AI Arena fleets">
+    <div class="fleet-card">
+      <div class="fleet-head">
+        <span class="fleet-title">Long-Running Macro (v1)</span>
+        <span class="fleet-stat">{html.escape(v1_stat)}</span>
+      </div>
+      <p>Mothman-P, Mothman-T, Mothman-Z, and Mothman-X play the nine macro openings below with full mid-game and late-game counter switches across our longest-running ladder history. <a href="#standings-heading">View standings ↑</a></p>
+    </div>
+    <div class="fleet-card">
+      <div class="fleet-head">
+        <span class="fleet-title">Current-Season Macro (v2)</span>
+        <span class="fleet-stat">{html.escape(v2_stat)}</span>
+      </div>
+      <p>Mothman-P2, Mothman-T2, Mothman-Z2, and Mothman-X2 run the identical macro build orders on clean current-season accounts so rating movement reflects recent builds without older crash history.</p>
+    </div>
+    <div class="fleet-card fleet-card-accent">
+      <div class="fleet-head">
+        <span class="fleet-title">Early-Pressure Cheese (Version C)</span>
+        <span class="fleet-stat">{html.escape(vc_stat)}</span>
+      </div>
+      <p>Mothman-PC, Mothman-TC, Mothman-ZC, and Mothman-XC rotate two pre-6:00 pressure openings per matchup (18 profiles total), with Mothman-XC focused on fast hidden-race openings that punish late scouts.{vc_top_tail} <a href="#standings-heading">Live rows ↑</a></p>
+    </div>
+  </div>
+
+  <p class="table-note" style="margin:0.55rem 0 1.05rem;">
+    <strong>Reactive macro fallbacks &amp; Release #29 Version C recovery:</strong> Each Version C profile carries a state-driven follow-up plan so a held rush expands cleanly onto 2 or 3 bases instead of stalling on one base. Release #29 restored the gasless 16-Probe Proxy 4-Gate Zealot timing, added cheese cancel cooldowns, unified cloaked-unit detection across all fleets, and tightened Cannon Rush abort guards.
+  </p>
+
+  <div class="interactive-panel pb-explorer">
+    <div class="pb-toolbar">
+      <div class="cat-pills" role="tablist" aria-label="Select race playbook" style="margin-bottom:0;">
+        {"".join(tab_btns)}
+      </div>
+      <span class="pb-legend"><strong>Random Pool</strong> marks fast hidden-race openers used by Mothman-XC.</span>
+    </div>
+    {"".join(race_panels)}
+  </div>
+</section>
+"""
+
+
 def render_issues_fixed_section(
     chart_sym_svg: str,
     sym: Dict[str, Any],
@@ -5968,15 +6799,271 @@ INTERACTIVE_SECTIONS_CSS = """
   padding: 0.45rem 1.15rem;
 }
 
+/* Matchup Build Orders & Version C Cheese Fleet */
+.fleet-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.9rem;
+  margin: 0.25rem 0 0.65rem;
+  align-items: stretch;
+}
+.fleet-card {
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 0.85rem 0.95rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  min-width: 0;
+}
+.fleet-card-accent {
+  border-left: 3px solid var(--accent);
+  background: #FFFDFB;
+}
+.fleet-head {
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+}
+.fleet-title {
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+.fleet-stat {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+.fleet-card p {
+  margin: 0;
+  font-size: 0.84rem;
+  line-height: 1.48;
+  color: var(--ink-2);
+}
+.fleet-card a {
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.fleet-card a:hover { text-decoration: underline; }
+
+.pb-explorer { padding: 1.05rem 1.1rem; }
+.pb-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem 1rem;
+  margin-bottom: 0.95rem;
+}
+.pb-tab-sub {
+  font-size: 0.76rem;
+  font-weight: 500;
+  opacity: 0.82;
+  margin-left: 0.15rem;
+}
+.pb-legend {
+  font-size: 0.79rem;
+  color: var(--ink-2);
+}
+.pb-race-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+.pb-matchup-card {
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  overflow: hidden;
+  min-width: 0;
+}
+.pb-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 0.75rem;
+  padding: 0.65rem 0.95rem;
+  background: #F6F4EC;
+  border-bottom: 1px solid var(--border);
+}
+.pb-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-width: 0;
+}
+.pb-mu-pill {
+  display: inline-block;
+  font-size: 0.76rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: #FAF9F5;
+  background: #2C2B28;
+  padding: 0.16rem 0.52rem;
+  border-radius: 999px;
+}
+.pb-card-head h3 {
+  margin: 0;
+  font-size: 0.98rem;
+  font-weight: 650;
+  color: var(--ink);
+}
+.pb-card-count {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.pb-card-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 0.88fr) minmax(0, 1.12fr);
+  align-items: stretch;
+}
+.pb-macro-pane {
+  padding: 0.9rem 1rem;
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  min-width: 0;
+}
+.pb-cheese-pane {
+  padding: 0.9rem 1rem;
+  background: #FDFCFA;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  min-width: 0;
+}
+.pb-pane-kicker {
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-2);
+}
+.pb-build-title {
+  margin: 0;
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.3;
+}
+.pb-opener-line {
+  font-size: 0.83rem;
+  line-height: 1.48;
+  color: var(--ink);
+  background: #F6F4EC;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.45rem 0.62rem;
+}
+.pb-body-line {
+  margin: 0;
+  font-size: 0.83rem;
+  line-height: 1.48;
+  color: var(--ink-2);
+}
+.pb-label {
+  font-weight: 650;
+  color: var(--ink);
+}
+.pb-cheese-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+.pb-cheese-item {
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 0.62rem 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.32rem;
+  min-width: 0;
+}
+.pb-cheese-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.45rem;
+}
+.pb-cheese-title {
+  font-size: 0.88rem;
+  font-weight: 650;
+  color: var(--ink);
+  line-height: 1.3;
+}
+.pb-badge {
+  display: inline-block;
+  font-size: 0.69rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  padding: 0.1rem 0.44rem;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.pb-badge-pri {
+  background: rgba(196, 99, 62, 0.14);
+  color: #9A4120;
+  border: 1px solid rgba(196, 99, 62, 0.32);
+}
+.pb-badge-sec {
+  background: rgba(74, 107, 130, 0.12);
+  color: #365267;
+  border: 1px solid rgba(74, 107, 130, 0.28);
+}
+.pb-badge-rand {
+  background: rgba(44, 122, 82, 0.12);
+  color: #205E3E;
+  border: 1px solid rgba(44, 122, 82, 0.28);
+}
+.pb-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.28rem 0.35rem;
+}
+.pb-meta-chip {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--ink-2);
+  background: #F6F4EC;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 0.1rem 0.42rem;
+  white-space: nowrap;
+}
+.pb-cheese-steps {
+  font-size: 0.8rem;
+  line-height: 1.44;
+  color: var(--ink);
+  word-break: break-word;
+}
+.pb-cheese-fu {
+  margin: 0;
+  font-size: 0.78rem;
+  line-height: 1.44;
+  color: var(--ink-2);
+}
+
 @media (max-width: 1060px) {
   .wall-blueprint-grid, .wall-clips-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 900px) {
-  .subsys-grid, .charts-pair, .case-grid, .case-split, .mu-two-col, .explain-grid, .hist-pair, .site-curves-grid, .obs-grid, .obs-split-2, .ve-grid, .base-control-grid, .wall-blueprint-grid, .wall-clips-grid { grid-template-columns: minmax(0, 1fr); }
+  .subsys-grid, .charts-pair, .case-grid, .case-split, .mu-two-col, .explain-grid, .hist-pair, .site-curves-grid, .obs-grid, .obs-split-2, .ve-grid, .base-control-grid, .wall-blueprint-grid, .wall-clips-grid, .fleet-grid, .pb-card-grid { grid-template-columns: minmax(0, 1fr); }
+  .pb-macro-pane { border-right: none; border-bottom: 1px solid var(--border); }
   .site-curve-card.site-curve-span-2, .obs-card.obs-span-2 { grid-column: auto; }
   .obs-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 699px) {
+  .pb-explorer { padding: 0.8rem 0.65rem; }
+  .pb-macro-pane, .pb-cheese-pane { padding: 0.75rem 0.72rem; }
+  .pb-tab-sub { display: none; }
   .still-callout { font-size: 0.66rem; padding: 0.16rem 0.42rem; max-width: 66%; }
   .visual-explainer-card { padding: 0.85rem; }
   .interactive-panel { padding: 0.9rem 0.75rem; }
@@ -6411,6 +7498,23 @@ INTERACTIVE_SECTIONS_JS = """
       bpBtns.forEach(function(b) { b.classList.toggle('is-active', b === btn); });
       bpPanels.forEach(function(p) {
         p.style.display = p.getAttribute('data-pro-bp-panel') === r ? '' : 'none';
+      });
+    });
+  });
+
+  // 5b. Matchup Build Orders & Version C Cheese Fleet Race Tabs
+  const pbBtns = document.querySelectorAll('[data-pb-race]');
+  const pbPanels = document.querySelectorAll('[data-pb-panel]');
+  pbBtns.forEach(function(btn) {
+    btn.addEventListener('click', function() {
+      const r = btn.getAttribute('data-pb-race');
+      pbBtns.forEach(function(b) {
+        const on = b === btn;
+        b.classList.toggle('is-active', on);
+        b.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+      pbPanels.forEach(function(p) {
+        p.style.display = p.getAttribute('data-pb-panel') === r ? '' : 'none';
       });
     });
   });

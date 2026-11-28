@@ -37,12 +37,14 @@ if _TOOLS_DIR not in sys.path:
 from site_report_sections import (  # noqa: E402
     INTERACTIVE_SECTIONS_CSS,
     INTERACTIVE_SECTIONS_JS,
+    load_playbooks_and_cheese,
     load_rich_report_telemetry,
     render_architecture_section,
     render_historical_faults_details,
     render_issues_fixed_section,
     render_loop_diagram_section,
     render_matchup_evaluation_section,
+    render_playbooks_and_cheese_section,
     render_tactics_explorer_section,
     render_video_element,
     stage_ios_playable_mp4s,
@@ -1590,8 +1592,19 @@ def load_aiarena_live_summary(brain_dir: Path, sqlite_path: Path) -> Dict[str, A
         "v1_opp_elo_min": 0,
         "v1_opp_elo_max": 0,
         "v1_nonmirror": {"w": 0, "l": 0, "t": 0},
+        "vc_opp_elo_avg": 0.0,
+        "vc_opp_elo_min": 0,
+        "vc_opp_elo_max": 0,
     }
     cand_dirs: List[Path] = []
+    prod_aiarena_root = sqlite_path.parent / "prod_aiarena"
+    if prod_aiarena_root.is_dir():
+        for p in sorted(prod_aiarena_root.glob("run_*")):
+            if p.is_dir():
+                if (p / "aiarena-replays" / "all_bots_summary.json").is_file():
+                    cand_dirs.append(p / "aiarena-replays")
+                if (p / "all_bots_summary.json").is_file():
+                    cand_dirs.append(p)
     for pat in ("aiarena_v1_v2_fetch*", "aiarena_prod_audit_*", "aiarena_live_*"):
         for p in sorted(Path("/tmp").glob(pat)):
             if p.is_dir():
@@ -1651,6 +1664,8 @@ def load_aiarena_live_summary(brain_dir: Path, sqlite_path: Path) -> Dict[str, A
     by_bot_nm: Dict[str, Dict[str, Any]] = {}
     v1_elos: List[int] = []
     v2_elos: List[int] = []
+    vc_elos: List[int] = []
+    vc_bot_names = {"Mothman-PC", "Mothman-TC", "Mothman-ZC", "Mothman-XC"}
     for mf in sorted(meta_dir.glob("*_meta.json")):
         try:
             m = json.loads(mf.read_text(encoding="utf-8"))
@@ -1675,6 +1690,8 @@ def load_aiarena_live_summary(brain_dir: Path, sqlite_path: Path) -> Dict[str, A
                 v2_elos.append(int(oelo))
             elif coh == "v1":
                 v1_elos.append(int(oelo))
+            elif bname in vc_bot_names:
+                vc_elos.append(int(oelo))
         if coh == "v2":
             if res == "win":
                 result["v2_nonmirror"]["w"] += 1
@@ -1698,9 +1715,17 @@ def load_aiarena_live_summary(brain_dir: Path, sqlite_path: Path) -> Dict[str, A
         result["v1_opp_elo_avg"] = round(sum(v1_elos) / len(v1_elos), 1)
         result["v1_opp_elo_min"] = min(v1_elos)
         result["v1_opp_elo_max"] = max(v1_elos)
+    if vc_elos:
+        result["vc_opp_elo_avg"] = round(sum(vc_elos) / len(vc_elos), 1)
+        result["vc_opp_elo_min"] = min(vc_elos)
+        result["vc_opp_elo_max"] = max(vc_elos)
 
     # Backfill per-bot ranked opponent Elo from older snapshots if a bot only had unranked matches in meta_dir
-    for b_need in ("Mothman-P2", "Mothman-T2", "Mothman-Z2", "Mothman-X2", "Mothman-P", "Mothman-T", "Mothman-Z", "Mothman-X"):
+    for b_need in (
+        "Mothman-P2", "Mothman-T2", "Mothman-Z2", "Mothman-X2",
+        "Mothman-P", "Mothman-T", "Mothman-Z", "Mothman-X",
+        "Mothman-PC", "Mothman-TC", "Mothman-ZC", "Mothman-XC",
+    ):
         if by_bot_nm.get(b_need, {}).get("elos"):
             continue
         for cand_d in sorted(
@@ -1738,7 +1763,12 @@ def load_aiarena_live_summary(brain_dir: Path, sqlite_path: Path) -> Dict[str, A
                        ROUND(SUM(killed_val)*1.0/NULLIF(SUM(lost_val),0), 2)
                 FROM matches
                 WHERE source_type='prod_aiarena' AND COALESCE(is_selfplay,0)=0
-                  AND bot_build_version IN ('womqlpsp_6917245e', 'qpqqolmk_3b21fe7a', 'oyzplryr_dc3a33b6', 'mmmkputx_6c3f9529', 'nkxlrsuk_4e7c6f39', 'tppnrnpo_22f810ed')
+                  AND bot_build_version IN (
+                      'usllqkoo_333e94fb', 'qvnkuuus_d18f38a3', 'vukqzvkl_61dec731',
+                      'kqzvkl_61dec731', 'yqxzluwr_2a5380f4', 'womqlpsp_6917245e',
+                      'qpqqolmk_3b21fe7a', 'oyzplryr_dc3a33b6', 'mmmkputx_6c3f9529',
+                      'nkxlrsuk_4e7c6f39', 'tppnrnpo_22f810ed'
+                  )
                 GROUP BY bot
                 """
             ).fetchall():
@@ -4374,6 +4404,8 @@ def _render_standings_tables(
                 cr_n = int(b.get("crashes") or 0)
                 vc_tot_cr += cr_n
                 rec = f"{dw}–{dl}" + (f"–{dt}" if dt else "") if (dw + dl + dt) else "—"
+                opp_val = b.get("opp_elo_avg")
+                opp_s = f"{opp_val}" if opp_val else "-"
                 is_pl = bool(b.get("in_placements") or not b.get("division"))
                 stage_s = "Placements" if is_pl else f"Div {b['division']}"
                 stage_full = "placements" if is_pl else f"Division {b['division']}"
@@ -4391,10 +4423,12 @@ def _render_standings_tables(
                     f'<td class="nw" style="text-align:right">{stage_s}</td>'
                     f'<td class="nw" style="text-align:right"><strong>{b["elo"]}</strong></td>'
                     f'<td class="nw" style="text-align:right">{rec}</td>'
+                    f'<td class="nw" style="text-align:right">{opp_s}</td>'
                     f'<td class="nw" style="text-align:right">{b["crashes"]}</td>'
                     f"<td>{html.escape(vc_note)}</td>"
                     f"</tr>"
                 )
+                vc_opp_mob = f" · Opp avg {opp_s}" if opp_val else ""
                 vc_mob.append(
                     f'<div class="standing-row">'
                     f'<div class="standing-top">'
@@ -4402,17 +4436,23 @@ def _render_standings_tables(
                     f'<span class="standing-race">· {html.escape(b["race"])} · {stage_s}</span></span>'
                     f'<span class="standing-elo">{b["elo"]}</span>'
                     f"</div>"
-                    f'<div class="standing-stats">{rec_col_hdr} {rec} · {b["crashes"]} crashes</div>'
+                    f'<div class="standing-stats">{rec_col_hdr} {rec}{vc_opp_mob} · {b["crashes"]} crashes</div>'
                     f'<p class="standing-note">{html.escape(vc_note)}</p>'
                     f"</div>"
                 )
             vc_tot_n = vc_tot_w + vc_tot_l + vc_tot_t
             vc_wr_pct = round(100.0 * vc_tot_w / vc_tot_n) if vc_tot_n else 0
             vc_rec_tail = f" ({vc_wr_pct}%) in placements" if vc_all_pl else f" ({vc_wr_pct}%) in {vc_div_lbl}"
+            vc_opp_tag = (
+                f" · avg opponent Elo {ai_live['vc_opp_elo_avg']:.0f}"
+                if ai_live.get("vc_opp_elo_avg")
+                else ""
+            )
             vc_tag = (
                 f"Version C accounts · 18 pre-6:00 playbooks · {vc_tot_w}–{vc_tot_l}"
                 + (f"–{vc_tot_t}" if vc_tot_t else "")
                 + vc_rec_tail
+                + vc_opp_tag
                 if vc_tot_n
                 else "Version C accounts · 18 pre-6:00 playbooks"
             )
@@ -4430,6 +4470,7 @@ def _render_standings_tables(
           <th style="text-align:right">{stage_col_hdr}</th>
           <th style="text-align:right">Rating</th>
           <th style="text-align:right">{rec_col_hdr}</th>
+          <th style="text-align:right">Opp Elo</th>
           <th style="text-align:right">Crashes</th>
           <th>Notes</th>
         </tr>
@@ -4457,8 +4498,9 @@ def _render_standings_tables(
         )
         n_active_all = len(v2_bots) + len(v1_bots) + len(vc_bots)
         acct_word = "twelve" if n_active_all == 12 else ("eight" if n_active_all == 8 else str(n_active_all))
+        vc_rec_note = f"{vc_tot_w}–{vc_tot_l}" + (f"–{vc_tot_t}" if vc_tot_t else "")
         vc_note_tail = (
-            f", and the four early-pressure accounts (Mothman-PC, Mothman-TC, Mothman-ZC, Mothman-XC) hold {vc_tot_w}–{vc_tot_l} ({vc_wr_pct}%) in {vc_div_lbl} with zero crashes"
+            f", and the four early-pressure accounts (Mothman-PC, Mothman-TC, Mothman-ZC, Mothman-XC) hold {vc_rec_note} ({vc_wr_pct}%) in {vc_div_lbl} with zero crashes"
             if vc_bots and vc_tot_cr == 0 and vc_tot_n > 0
             else ""
         )
@@ -4729,6 +4771,8 @@ def build_index_page(
             )
 
     standings_html = _render_standings_tables(ai_live, dash["bots"], recent_note_builds)
+    playbooks_data = load_playbooks_and_cheese(repo_dir)
+    sec_playbooks = render_playbooks_and_cheese_section(playbooks_data, ai_live)
     sec_matchups = render_matchup_evaluation_section(
         rich,
         section_num="Section 2",
@@ -4790,6 +4834,7 @@ def build_index_page(
   </p>
   <nav class="jump-bar" aria-label="Current state sections">
     <a href="#standings-heading">Ladder Standings</a>
+    <a href="#playbooks-section">Build Orders &amp; Cheese</a>
     <a href="#matchups-section">Benchmark vs. Pros</a>
     <a href="#how-we-fight">How We Fight</a>
     <a href="#tactics-section">Combat Drills</a>
@@ -4814,6 +4859,7 @@ def build_index_page(
   </details>
 </section>
 
+{sec_playbooks}
 {sec_matchups}
 {sec_tactics}
 {replays_strip}
