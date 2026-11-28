@@ -2,9 +2,11 @@
 
 ;; =============================================================================
 ;; `lib/tactics/mode-and-stealth-safety.rkt`
-;; Layer 2c Pure Tactical Mode-Toggle & Emergency Stealth Safety Leaf
+;; Layer 4 Pure Tactical Mode-Toggle, Emergency Stealth Safety & Mobile Detector
+;; Cloak/Escort Controller
 ;;
-;; Layer Purity: L0 (`../sc2-game-constants.rkt`) + L3 (`../engine/arbiter.rkt`).
+;; Layer Purity: L0 (`../sc2-game-constants.rkt`, `../sc2-common.rkt`),
+;; L1 (`../perception/frame-perception.rkt`), and `../engine/arbiter.rkt`.
 ;; Zero imports of `bot-runtime.rkt`, `sc2-protobuf-ws.rkt`,
 ;; `priority-macro-brain.rkt`, `econ-ledger.rkt`, or `plan/*`.
 ;;
@@ -18,21 +20,38 @@
 ;;     and Emergency Terran OC Scanner Sweep (`399`) arbitrated through
 ;;     `arbiter-resolve!` so the wire codec blocks competing scout MOVE `16`
 ;;     and MULE `171` upfront with zero retroactive `raw-cmds` filtering.
+;;   - Section 12b: Mobile Detector Army Escort (`plan-mobile-detector-army-escort`)
+;;     and unified Phase-7 Cloak-Intercept, Home-Stealth & Multi-Base Observer
+;;     Split Controller (`plan-mobile-detector-cloak-and-home-escort`).
 ;; =============================================================================
 
 (require racket/list
          racket/math
          racket/set
          racket/flonum
+         racket/string
+         (only-in "../sc2-common.rkt"
+                  safe-tile-coord)
          (only-in "../sc2-game-constants.rkt"
                   SC2-BUILD-COMPLETE-PROGRESS
+                  SC2-SECONDS->FRAMES
                   sc2-canonical-order-ability
                   sc2-order-protection-class
                   sc2-canonical-unit-sym
                   sc2-canonical-structure-sym
                   sc2-supply-cost
+                  sc2-unit-can-attack-air?
+                  sc2-non-combat-or-summon-sym?
                   unit-role-lease?
                   unit-role-lease-expires-frame)
+         (only-in "../perception/frame-perception.rkt"
+                  frame-perception?
+                  frame-perception-ally-queens
+                  frame-perception-ally-detectors
+                  frame-perception-ally-ths
+                  frame-perception-enemy-detectors
+                  frame-perception-enemy-cloaked-or-burrowed
+                  fp-enemy-count)
          (only-in "../engine/arbiter.rkt"
                   make-proposal-claim
                   make-proposal-energy
@@ -58,7 +77,8 @@
  friendly-unit-on-depot-footprint-info?
  friendly-unit-requesting-depot-transit-info?
  plan-mode-and-stealth-safety!
- plan-mobile-detector-army-escort)
+ plan-mobile-detector-army-escort
+ plan-mobile-detector-cloak-and-home-escort)
 
 ;; =============================================================================
 ;; Frozen Cross-Lane Struct Contracts (Loop 66 Section 2.2)
@@ -1236,3 +1256,777 @@
            (if (and (fl<= (dist2d-fl dx0 dy0 tx ty) 2.2) cur-safe?)
                (values '() (seteqv det-id))
                (values (list (list 'move det-id tx ty)) (seteqv det-id)))])])]))
+
+;; =============================================================================
+;; Section 12b: Unified Mobile Detector Cloak-Intercept, Home-Stealth &
+;; Multi-Base Observer Split Controller (Layer 4, backed by Layer 1 FramePerception)
+;; =============================================================================
+
+(define MS-NONCOMBAT-EXCLUDED-SET
+  (hasheq
+   'drone #t 'probe #t 'scv #t 'overlord #t 'overseer #t 'queen #t 'larva #t 'egg #t
+   'cocoon #t 'mule #t 'observer #t 'overlord-cocoon #t 'transport-overlord-cocoon #t
+   'baneling-cocoon #t 'ravager-cocoon #t 'brood-lord-cocoon #t 'lurker-egg #t 'lurker-mp-egg #t
+   'creep-tumor #t 'creep-tumor-burrowed #t 'creep-tumor-queen #t
+   'warp-prism #t 'warp-prism-phasing #t 'observer-siege-mode #t 'overseer-siege-mode #t
+   'medivac #t 'overlord-transport #t
+   'interceptor #t 'auto-turret #t 'point-defense-drone #t 'raven-repair-drone #t
+   'adept-phase-shift #t 'disruptor-phased #t
+   'changeling #t 'changeling-zealot #t 'changeling-marine #t 'changeling-marine-shield #t
+   'changeling-zergling #t 'changeling-zergling-wings #t
+   'kd8-charge #t 'parasitic-bomb-dummy #t 'oracle-stasis-trap #t 'stasis-ward #t
+   'force-field #t 'broodling-escort #t))
+
+(define (ms-hash-unit-type-sym u)
+  (cond
+    [(hash? u)
+     (define raw (hash-ref u 'type 'unknown))
+     (cond
+       [(symbol? raw) raw]
+       [(string? raw) (string->symbol (string-downcase raw))]
+       [else 'unknown])]
+    [(symbol? u) u]
+    [(string? u) (string->symbol (string-downcase u))]
+    [else 'unknown]))
+
+(define (ms-combat-unit-record? u)
+  (and (hash? u)
+       (let ([t (ms-hash-unit-type-sym u)])
+         (and (not (hash-ref MS-NONCOMBAT-EXCLUDED-SET t #f))
+              (not (sc2-non-combat-or-summon-sym? t))
+              (not (eq? (hash-ref u 'is-hallucination #f) #t))
+              (not (eq? (hash-ref u 'hallucination #f) #t))
+              (not (eq? (hash-ref u 'hallucination? #f) #t))))))
+
+(define (ms-mobile-detector-sym? s)
+  (and (memq s '(observer observer-siege-mode overseer overseer-siege-mode raven)) #t))
+
+(define (ms-observer-sym? s)
+  (and (memq s '(observer observer-siege-mode)) #t))
+
+(define (ms-th-struct-sym? s)
+  (and (memq (sc2-canonical-structure-sym s)
+             '(nexus hatchery lair hive command-center orbital-command planetary-fortress))
+       #t))
+
+(define (ms-cloak1-undetected? ce)
+  (let ([cv (hash-ref ce 'cloak #f)])
+    (or (eqv? cv 1) (eq? cv 'cloaked))))
+
+;; Pure Layer-4 mobile detector cloak-intercept, army-escort, and home-stealth controller.
+;; Consumes Layer 1 `frame-perception` (`#:perception`) when provided, falling back cleanly
+;; to raw unit/building lists when `#f`.
+;;
+;; Returns `(values commands claimed-det-ids escorted-det-ids)`:
+;;   - `commands`: ordered list of S-expression tactical commands to emit
+;;   - `claimed-det-ids`: list of mobile detector tag IDs claimed by cloak/home/escort logic
+;;   - `escorted-det-ids`: `seteqv` of detector tag IDs dispatched for army escort (for lease updates)
+(define (plan-mobile-detector-cloak-and-home-escort
+         #:perception [fp #f]
+         #:ally-units ally-units
+         #:ally-buildings ally-bldgs
+         #:combat-units combat-units
+         #:enemy-units enemy-units
+         #:enemy-buildings enemy-bldgs
+         #:base-x base-x
+         #:base-y base-y
+         #:enemy-x enemy-x
+         #:enemy-y enemy-y
+         #:frame frame
+         #:enemy-race [obs-enemy-race 'Unknown]
+         #:shimmer-ripples [raw-shimmer-ripples '()]
+         #:requires-detection? [tech-requires-detection? #f]
+         #:turtle-posterior [turtle-post 0.0]
+         #:burrow-mine-count [burrow-mine-cnt 0]
+         #:has-enemy-burrow-or-sh-counter? [has-enemy-burrow-or-sh-counter? #f]
+         #:attack-target-xy [escort-atk-xy #f]
+         #:already-claimed-ids [already-claimed-ids (seteqv)]
+         #:map-width [map-w 200.0]
+         #:map-height [map-h 200.0])
+  (define has-fp? (frame-perception? fp))
+  (define fbx (to-fl base-x))
+  (define fby (to-fl base-y))
+  (define safe-ally-units (if (list? ally-units) ally-units '()))
+  (define safe-ally-bldgs (if (list? ally-bldgs) ally-bldgs '()))
+  (define safe-combat-units (if (list? combat-units) combat-units '()))
+  (define safe-enemy-units (if (list? enemy-units) enemy-units '()))
+  (define safe-enemy-bldgs (if (list? enemy-bldgs) enemy-bldgs '()))
+  (define safe-already-claimed (if (set? already-claimed-ids) already-claimed-ids (seteqv)))
+  (define eff-atk-xy
+    (or escort-atk-xy (cons (to-fl enemy-x) (to-fl enemy-y))))
+  (define eff-map-w (flmax 64.0 (to-fl map-w)))
+  (define eff-map-h (flmax 64.0 (to-fl map-h)))
+
+  (define emitted-rev '())
+  (define (emit-all! cmds)
+    (for ([c (in-list cmds)])
+      (set! emitted-rev (cons c emitted-rev))))
+
+  ;; Step 1: Undetected/detected cloaked units & Widow Mines (high-ground/mineral-line illumination).
+  ;; Queens are outside `combat-units`, so include `has-ally-queen?` so Overseers illuminate
+  ;; mineral-line Widow Mines for defending Queens.
+  (define has-ally-queen?
+    (if has-fp?
+        (pair? (frame-perception-ally-queens fp))
+        (for/or ([u (in-list safe-ally-units)])
+          (and (hash? u) (eq? (ms-hash-unit-type-sym u) 'queen)))))
+  (define any-cloak-or-wm-candidate?
+    (if has-fp?
+        (or (pair? (frame-perception-enemy-cloaked-or-burrowed fp))
+            (> (fp-enemy-count fp 'widow-mine) 0)
+            (> (fp-enemy-count fp 'widow-mine-burrowed) 0))
+        (pair? safe-enemy-units)))
+  (define undetected-cloak-enemies
+    (if (and any-cloak-or-wm-candidate?
+             (or (pair? safe-combat-units) has-ally-queen?))
+        (for/list ([e (in-list safe-enemy-units)]
+                   #:when (and (hash? e)
+                               (real? (hash-ref e 'x #f))
+                               (real? (hash-ref e 'y #f))
+                               (let ([cv (hash-ref e 'cloak #f)]
+                                     [cs (sc2-canonical-unit-sym (ms-hash-unit-type-sym e))])
+                                 (or (eqv? cv 1) (eqv? cv 2)
+                                     (eq? cv 'cloaked) (eq? cv 'cloaked-detected)
+                                     (memq cs '(widow-mine widow-mine-burrowed))))))
+          e)
+        '()))
+  (define cloak-det-ids '())
+  (define escorted-ids-acc (seteqv))
+
+  (define enemy-aa-pts
+    (if (pair? undetected-cloak-enemies)
+        (append
+         (for/list ([e (in-list safe-enemy-units)]
+                    #:when (and (hash? e)
+                                (ms-combat-unit-record? e)
+                                (real? (hash-ref e 'x #f))
+                                (real? (hash-ref e 'y #f))
+                                (sc2-unit-can-attack-air?
+                                 (sc2-canonical-unit-sym (ms-hash-unit-type-sym e)))))
+           (list (exact->inexact (hash-ref e 'x 9999.0))
+                 (exact->inexact (hash-ref e 'y 9999.0))
+                 (and (memq (sc2-canonical-unit-sym (ms-hash-unit-type-sym e))
+                            '(widow-mine widow-mine-burrowed))
+                      #t)))
+         (for/list ([eb (in-list safe-enemy-bldgs)]
+                    #:when (and (hash? eb)
+                                (real? (hash-ref eb 'x #f))
+                                (real? (hash-ref eb 'y #f))
+                                (memq (sc2-canonical-structure-sym (ms-hash-unit-type-sym eb))
+                                      '(missile-turret photon-cannon spore-crawler bunker))))
+           (list (exact->inexact (hash-ref eb 'x 9999.0))
+                 (exact->inexact (hash-ref eb 'y 9999.0))
+                 #f)))
+        '()))
+
+  (define owned-th-coords
+    (for/list ([b (in-list (if has-fp? (frame-perception-ally-ths fp) safe-ally-bldgs))]
+               #:when (and (hash? b)
+                           (real? (hash-ref b 'x #f))
+                           (real? (hash-ref b 'y #f))
+                           (or has-fp? (ms-th-struct-sym? (ms-hash-unit-type-sym b)))))
+      (cons (exact->inexact (hash-ref b 'x fbx))
+            (exact->inexact (hash-ref b 'y fby)))))
+  (define spread-multi-base?
+    (and (>= (length owned-th-coords) 2)
+         (for/or ([a (in-list owned-th-coords)])
+           (for/or ([b (in-list owned-th-coords)])
+             (fl> (dist2d-fl (car a) (cdr a) (car b) (cdr b)) 14.0)))))
+
+  (define det-source-list
+    (if has-fp? (frame-perception-ally-detectors fp) safe-ally-units))
+
+  ;; Step 2: Direct mobile detector intercept & AA standoff against visible cloaked / Mine threats
+  (when (pair? undetected-cloak-enemies)
+    (define true-undet-cloaks (filter ms-cloak1-undetected? undetected-cloak-enemies))
+    (define other-cloaks
+      (filter (lambda (ce) (not (ms-cloak1-undetected? ce))) undetected-cloak-enemies))
+    (define enemy-det-pts
+      (if has-fp?
+          (for/list ([d (in-list (frame-perception-enemy-detectors fp))]
+                     #:when (and (hash? d)
+                                 (real? (hash-ref d 'x #f))
+                                 (real? (hash-ref d 'y #f))))
+            (cons (exact->inexact (hash-ref d 'x 9999.0))
+                  (exact->inexact (hash-ref d 'y 9999.0))))
+          (append
+           (for/list ([d (in-list safe-enemy-units)]
+                      #:when (and (hash? d)
+                                  (real? (hash-ref d 'x #f))
+                                  (real? (hash-ref d 'y #f))
+                                  (ms-mobile-detector-sym? (ms-hash-unit-type-sym d))))
+             (cons (exact->inexact (hash-ref d 'x 9999.0))
+                   (exact->inexact (hash-ref d 'y 9999.0))))
+           (for/list ([d (in-list safe-enemy-bldgs)]
+                      #:when (and (hash? d)
+                                  (real? (hash-ref d 'x #f))
+                                  (real? (hash-ref d 'y #f))
+                                  (memq (sc2-canonical-structure-sym (ms-hash-unit-type-sym d))
+                                        '(missile-turret photon-cannon spore-crawler))))
+             (cons (exact->inexact (hash-ref d 'x 9999.0))
+                   (exact->inexact (hash-ref d 'y 9999.0)))))))
+    (define det-candidates-raw
+      (for/list ([u (in-list det-source-list)]
+                 #:when (and (hash? u)
+                             (ms-mobile-detector-sym? (ms-hash-unit-type-sym u))
+                             (real? (hash-ref u 'x #f))
+                             (real? (hash-ref u 'y #f))))
+        u))
+    (define obs-split-active?
+      (and spread-multi-base?
+           (>= (count (lambda (u) (ms-observer-sym? (ms-hash-unit-type-sym u)))
+                      det-candidates-raw)
+               2)))
+    (define det-sort-targets
+      (if (pair? true-undet-cloaks) true-undet-cloaks undetected-cloak-enemies))
+    (define det-candidates
+      (if obs-split-active?
+          (sort det-candidates-raw <
+                #:key (lambda (u)
+                        (define ux0 (exact->inexact (hash-ref u 'x fbx)))
+                        (define uy0 (exact->inexact (hash-ref u 'y fby)))
+                        (for/fold ([m +inf.0]) ([ce (in-list det-sort-targets)])
+                          (flmin m (dist2d-fl ux0 uy0
+                                              (exact->inexact (hash-ref ce 'x 9999.0))
+                                              (exact->inexact (hash-ref ce 'y 9999.0)))))))
+          det-candidates-raw))
+    (define-values (det-cloak-cmds claimed-det-ids _obs-pts)
+      (for/fold ([acc '()] [cids '()] [obs-pts '()])
+                ([u (in-list det-candidates)])
+        (define did (hash-ref u 'id -1))
+        (define dx0 (exact->inexact (hash-ref u 'x fbx)))
+        (define dy0 (exact->inexact (hash-ref u 'y fby)))
+        (define is-obs-u? (ms-observer-sym? (ms-hash-unit-type-sym u)))
+        (define (scan-cloak-pool pool max-d2)
+          (for/fold ([bx 0.0] [by 0.0] [bd2 max-d2] [twm? #f] [found? #f])
+                    ([ce (in-list pool)])
+            (define ex0 (exact->inexact (hash-ref ce 'x 9999.0)))
+            (define ey0 (exact->inexact (hash-ref ce 'y 9999.0)))
+            (define covered-by-other-obs?
+              (and obs-split-active?
+                   is-obs-u?
+                   (pair? obs-pts)
+                   (for/or ([pt (in-list obs-pts)])
+                     (fl<= (dist2d-fl ex0 ey0 (car pt) (cdr pt)) 12.0))))
+            (if covered-by-other-obs?
+                (values bx by bd2 twm? found?)
+                (let* ([ddx (fl- ex0 dx0)]
+                       [ddy (fl- ey0 dy0)]
+                       [d2 (fl+ (fl* ddx ddx) (fl* ddy ddy))]
+                       [is-wm? (and (memq (sc2-canonical-unit-sym (ms-hash-unit-type-sym ce))
+                                          '(widow-mine widow-mine-burrowed))
+                                    #t)])
+                  (if (fl< d2 bd2)
+                      (values ex0 ey0 d2 is-wm? #t)
+                      (values bx by bd2 twm? found?))))))
+        (define-values (cx cy bd2 target-is-wm? found-cloak?)
+          (let ([undet-max-d2 (if is-obs-u? 3600.0 576.0)]
+                [other-max-d2 (if is-obs-u? 784.0 576.0)])
+            (let-values ([(ux1 uy1 ud2 uwm? ufound?)
+                          (scan-cloak-pool true-undet-cloaks undet-max-d2)])
+              (if ufound?
+                  (values ux1 uy1 ud2 uwm? #t)
+                  (scan-cloak-pool other-cloaks other-max-d2)))))
+        (if (and (exact-integer? did) (> did 0) found-cloak?)
+            (let* ([non-wm-aa-near?
+                    (and (pair? enemy-aa-pts)
+                         (for/or ([ap (in-list enemy-aa-pts)])
+                           (and (not (third ap))
+                                (let ([adx (fl- cx (first ap))]
+                                      [ady (fl- cy (second ap))])
+                                  (fl<= (fl+ (fl* adx adx) (fl* ady ady)) 110.25)))))]
+                   [aa-near-cloak?
+                    (and (pair? enemy-aa-pts)
+                         (for/or ([ap (in-list enemy-aa-pts)])
+                           (define adx (fl- cx (first ap)))
+                           (define ady (fl- cy (second ap)))
+                           (fl<= (fl+ (fl* adx adx) (fl* ady ady)) 110.25)))]
+                   [obs-enemy-det-near?
+                    (and is-obs-u?
+                         (pair? enemy-det-pts)
+                         (for/or ([dp (in-list enemy-det-pts)])
+                           (define ddx (fl- cx (car dp)))
+                           (define ddy (fl- cy (cdr dp)))
+                           (define ddx0 (fl- dx0 (car dp)))
+                           (define ddy0 (fl- dy0 (cdr dp)))
+                           (or (fl<= (fl+ (fl* ddx ddx) (fl* ddy ddy)) 196.0)
+                               (fl<= (fl+ (fl* ddx0 ddx0) (fl* ddy0 ddy0)) 196.0))))]
+                   [det-needs-aa-standoff? (or (not is-obs-u?) obs-enemy-det-near?)]
+                   [eff-non-wm-aa-near? (and det-needs-aa-standoff? non-wm-aa-near?)]
+                   [eff-aa-near-cloak? (and det-needs-aa-standoff? aa-near-cloak?)]
+                   ;; Uncloaked Overseer/Raven (or detected Observer within 14t of enemy detector)
+                   ;; holds 9.5t (standoff-r2=96.04, lim2=67.24) vs non-WM AA; permanently-
+                   ;; cloaked Observer without enemy detectors holds 5.5t (or 6.8t vs Mines).
+                   [wm-only-drop? (and target-is-wm? (not eff-non-wm-aa-near?))]
+                   [standoff-r (cond [eff-non-wm-aa-near? 9.5]
+                                     [wm-only-drop? 6.8]
+                                     [eff-aa-near-cloak? 9.5]
+                                     [else 5.5])]
+                   [standoff-r2 (cond [eff-non-wm-aa-near? 96.04]
+                                      [wm-only-drop? 56.25]
+                                      [eff-aa-near-cloak? 96.04]
+                                      [else 36.0])]
+                   [closest-violating-aa
+                    (and eff-aa-near-cloak?
+                         (let ([lim2 (if wm-only-drop? 33.64 67.24)])
+                           (for/fold ([best #f] [best-d2 +inf.0] #:result best)
+                                     ([ap (in-list enemy-aa-pts)])
+                             (define adx (fl- dx0 (first ap)))
+                             (define ady (fl- dy0 (second ap)))
+                             (define ad2 (fl+ (fl* adx adx) (fl* ady ady)))
+                             (if (and (fl<= ad2 lim2) (fl< ad2 best-d2))
+                                 (values ap ad2)
+                                 (values best best-d2)))))]
+                   [too-close-aa? (and closest-violating-aa #t)]
+                   [next-obs-pts (if is-obs-u? (cons (cons cx cy) obs-pts) obs-pts)]
+                   ;; Shelter Observer +1.5t behind friendly AA defenders when all cloaked threats
+                   ;; are already revealed and defenders sit within 9.0t of target.
+                   [behind-aa-pt
+                    (and (not eff-aa-near-cloak?)
+                         is-obs-u?
+                         (null? true-undet-cloaks)
+                         (let ([aa-def
+                                (filter (lambda (au)
+                                          (and (hash? au)
+                                               (real? (hash-ref au 'x #f))
+                                               (real? (hash-ref au 'y #f))
+                                               (memq (sc2-canonical-unit-sym (ms-hash-unit-type-sym au))
+                                                     '(stalker phoenix archon void-ray))))
+                                        safe-combat-units)])
+                           (and (pair? aa-def)
+                                (let* ([n (exact->inexact (length aa-def))]
+                                       [acx (/ (for/sum ([au (in-list aa-def)])
+                                                 (exact->inexact (hash-ref au 'x fbx)))
+                                               n)]
+                                       [acy (/ (for/sum ([au (in-list aa-def)])
+                                                 (exact->inexact (hash-ref au 'y fby)))
+                                               n)]
+                                       [d-aa-e (dist2d-fl acx acy cx cy)]
+                                       [d-obs-e (flsqrt bd2)])
+                                  (and (fl<= d-aa-e 9.0)
+                                       (fl< d-obs-e (fl- d-aa-e 0.5))
+                                       (let* ([vx (fl- acx cx)]
+                                              [vy (fl- acy cy)]
+                                              [vd (flmax 0.1 d-aa-e)])
+                                         (cons (safe-tile-coord (fl+ acx (fl* 1.5 (fl/ vx vd))) acx)
+                                               (safe-tile-coord (fl+ acy (fl* 1.5 (fl/ vy vd))) acy))))))))])
+              (cond
+                [too-close-aa?
+                 (define rx (first closest-violating-aa))
+                 (define ry (second closest-violating-aa))
+                 (define rdx (fl- dx0 rx))
+                 (define rdy (fl- dy0 ry))
+                 (define rd (flmax 0.5 (flsqrt (fl+ (fl* rdx rdx) (fl* rdy rdy)))))
+                 (define back-step (flmin 2.5 (flmax 0.8 (fl- (if wm-only-drop? 7.5 10.0) rd))))
+                 (define tx (safe-tile-coord (fl+ dx0 (fl* back-step (fl/ rdx rd))) dx0))
+                 (define ty (safe-tile-coord (fl+ dy0 (fl* back-step (fl/ rdy rd))) dy0))
+                 (values (cons (list 'move did tx ty) acc) (cons did cids) next-obs-pts)]
+                [behind-aa-pt
+                 (values (cons (list 'move did (car behind-aa-pt) (cdr behind-aa-pt)) acc)
+                         (cons did cids)
+                         next-obs-pts)]
+                [(fl> bd2 standoff-r2)
+                 (let* ([d (flsqrt bd2)]
+                        [step (flmax 1.0 (fl- d standoff-r))]
+                        [tx (safe-tile-coord (fl+ dx0 (fl* step (fl/ (fl- cx dx0) d))) dx0)]
+                        [ty (safe-tile-coord (fl+ dy0 (fl* step (fl/ (fl- cy dy0) d))) dy0)])
+                   (values (cons (list 'move did tx ty) acc) (cons did cids) next-obs-pts))]
+                [else
+                 (values acc (cons did cids) next-obs-pts)]))
+            (values acc cids obs-pts))))
+    (set! cloak-det-ids claimed-det-ids)
+    (when (pair? det-cloak-cmds)
+      (emit-all! det-cloak-cmds)))
+
+  ;; Step 3: Mobile Detector Army Escort & Home Stealth Defense (including Multi-Base Observer Split)
+  (let* ([ally-all-dets
+          (for/list ([u (in-list det-source-list)]
+                     #:when (and (hash? u)
+                                 (not (eq? (hash-ref u 'is-hallucination #f) #t))
+                                 (not (eq? (hash-ref u 'hallucination? #f) #t))
+                                 (not (eq? (hash-ref u 'hallucination #f) #t))
+                                 (ms-mobile-detector-sym? (ms-hash-unit-type-sym u))
+                                 (real? (hash-ref u 'x #f))
+                                 (real? (hash-ref u 'y #f))))
+            u)]
+         [ally-obs-list
+          (filter (lambda (u) (ms-observer-sym? (ms-hash-unit-type-sym u)))
+                  ally-all-dets)]
+         [eff-th-coords-obs
+          (if (pair? owned-th-coords)
+              owned-th-coords
+              (list (cons fbx fby)))]
+         [home-cloak-or-drop-enemies
+          (if (null? ally-all-dets)
+              '()
+              (for/list ([e (in-list safe-enemy-units)]
+                         #:when (and (hash? e)
+                                     (real? (hash-ref e 'x #f))
+                                     (real? (hash-ref e 'y #f))
+                                     (let ([esym (sc2-canonical-unit-sym (ms-hash-unit-type-sym e))]
+                                           [cv (hash-ref e 'cloak #f)])
+                                       (or (memq esym '(banshee dark-templar ghost lurker-burrowed lurker-mp-burrowed
+                                                        warp-prism warp-prism-phasing))
+                                           (eq? (hash-ref e 'cloaked #f) #t)
+                                           (eqv? cv 1) (eqv? cv 2)
+                                           (eq? cv 'cloaked) (eq? cv 'cloaked-detected)
+                                           (= (hash-ref e 'display-type 1) 3)))
+                                     (let ([ex (exact->inexact (hash-ref e 'x 9999.0))]
+                                           [ey (exact->inexact (hash-ref e 'y 9999.0))])
+                                       (for/or ([th (in-list eff-th-coords-obs)])
+                                         (fl<= (dist2d-fl ex ey (car th) (cdr th)) 24.0)))))
+                e))]
+         [obs-shimmer-ripples
+          (if (list? raw-shimmer-ripples)
+              (filter (lambda (r)
+                        (and (hash? r) (real? (hash-ref r 'x #f)) (real? (hash-ref r 'y #f))))
+                      raw-shimmer-ripples)
+              '())]
+         [home-shimmer-near?
+          (for/or ([r (in-list obs-shimmer-ripples)])
+            (let ([rx (exact->inexact (hash-ref r 'x 9999.0))]
+                  [ry (exact->inexact (hash-ref r 'y 9999.0))])
+              (for/or ([th (in-list eff-th-coords-obs)])
+                (fl<= (dist2d-fl rx ry (car th) (cdr th)) 24.0))))]
+         [enemy-warp-prism-any?
+          (if has-fp?
+              (> (+ (fp-enemy-count fp 'warp-prism)
+                    (fp-enemy-count fp 'warp-prism-phasing))
+                 0)
+              (for/or ([e (in-list safe-enemy-units)])
+                (and (hash? e)
+                     (memq (sc2-canonical-unit-sym (ms-hash-unit-type-sym e))
+                           '(warp-prism warp-prism-phasing)))))]
+         [proactive-pvp-home-obs?
+          (and (>= (length ally-obs-list) 2)
+               (pair? owned-th-coords)
+               (eq? obs-enemy-race 'Protoss)
+               (>= frame (SC2-SECONDS->FRAMES 187.5)))] ; pro-data: ~3:07 PvP Dark Shrine arrival window
+         [any-enemy-stealth-unit?
+          (if has-fp?
+              (> (+ (fp-enemy-count fp 'banshee)
+                    (fp-enemy-count fp 'dark-templar)
+                    (fp-enemy-count fp 'ghost)
+                    (fp-enemy-count fp 'lurker-burrowed))
+                 0)
+              (for/or ([e (in-list safe-enemy-units)])
+                (and (hash? e)
+                     (memq (sc2-canonical-unit-sym (ms-hash-unit-type-sym e))
+                           '(banshee dark-templar ghost lurker-burrowed lurker-mp-burrowed)))))]
+         [any-enemy-stealth-bldg?
+          (if has-fp?
+              (> (+ (fp-enemy-count fp 'dark-shrine)
+                    (fp-enemy-count fp 'lurker-den))
+                 0)
+              (for/or ([eb (in-list safe-enemy-bldgs)])
+                (and (hash? eb)
+                     (memq (sc2-canonical-structure-sym (ms-hash-unit-type-sym eb))
+                           '(dark-shrine lurker-den lurker-den-mp)))))]
+         [confirmed-cloak-threat?
+          (and (pair? ally-obs-list)
+               (or (pair? home-cloak-or-drop-enemies)
+                   (pair? obs-shimmer-ripples)
+                   enemy-warp-prism-any?
+                   proactive-pvp-home-obs?
+                   tech-requires-detection?
+                   (pair? undetected-cloak-enemies)
+                   any-enemy-stealth-unit?
+                   any-enemy-stealth-bldg?))]
+         [home-stealth-active?
+          (and (or (pair? home-cloak-or-drop-enemies) home-shimmer-near?) #t)]
+         [escort-required?
+          (and (pair? ally-all-dets)
+               (or (>= turtle-post 0.45)
+                   (>= burrow-mine-cnt 1)
+                   has-enemy-burrow-or-sh-counter?
+                   confirmed-cloak-threat?
+                   tech-requires-detection?
+                   any-enemy-stealth-unit?
+                   (if has-fp?
+                       (> (+ (fp-enemy-count fp 'widow-mine)
+                             (fp-enemy-count fp 'widow-mine-burrowed)
+                             (fp-enemy-count fp 'lurker))
+                          0)
+                       (for/or ([e (in-list safe-enemy-units)])
+                         (and (hash? e)
+                              (memq (sc2-canonical-unit-sym (ms-hash-unit-type-sym e))
+                                    '(widow-mine widow-mine-burrowed lurker)))))))]
+         [run-army-escort!
+          (lambda (eff-home-stealth?)
+            (when escort-required?
+              (define claimed-det-set
+                (for/fold ([s (for/seteqv ([did (in-list cloak-det-ids)]) did)])
+                          ([d (in-list ally-all-dets)])
+                  (define did (hash-ref d 'id -1))
+                  (if (and (exact-integer? did) (> did 0) (set-member? safe-already-claimed did))
+                      (set-add s did)
+                      s)))
+              (define-values (escort-cmds escorted-ids)
+                (plan-mobile-detector-army-escort
+                 #:detectors ally-all-dets
+                 #:combat-units safe-combat-units
+                 #:enemy-units safe-enemy-units
+                 #:enemy-buildings safe-enemy-bldgs
+                 #:own-townhall-pts eff-th-coords-obs
+                 #:attack-target-xy eff-atk-xy
+                 #:active-home-stealth? eff-home-stealth?
+                 #:escort-required? #t
+                 #:claimed-ids claimed-det-set
+                 #:map-width eff-map-w
+                 #:map-height eff-map-h))
+              (when (pair? escort-cmds)
+                (emit-all! escort-cmds))
+              (when (and (set? escorted-ids) (> (set-count escorted-ids) 0))
+                (for ([did (in-set escorted-ids)])
+                  (when (and (exact-integer? did) (> did 0))
+                    (unless (memv did cloak-det-ids)
+                      (set! cloak-det-ids (cons did cloak-det-ids)))
+                    (set! escorted-ids-acc (set-add escorted-ids-acc did)))))))])
+    (define escort-ran? #f)
+    ;; When home has ZERO active stealth/drop threats, escort the forward main army FIRST
+    ;; (even with sole Observer/Overseer/Raven), leaving remaining Observers for home guard.
+    (when (not home-stealth-active?)
+      (run-army-escort! #f)
+      (set! escort-ran? #t))
+    (when confirmed-cloak-threat?
+      (define def-aa-units
+        (for/list ([u (in-list safe-combat-units)]
+                   #:when (and (hash? u)
+                               (real? (hash-ref u 'x #f))
+                               (real? (hash-ref u 'y #f))
+                               (memq (sc2-canonical-unit-sym (ms-hash-unit-type-sym u))
+                                     '(stalker phoenix archon high-templar void-ray sentry))))
+          u))
+      (define home-def-aa-units
+        (filter (lambda (u)
+                  (define ux (exact->inexact (hash-ref u 'x fbx)))
+                  (define uy (exact->inexact (hash-ref u 'y fby)))
+                  (for/or ([th (in-list eff-th-coords-obs)])
+                    (fl<= (dist2d-fl ux uy (car th) (cdr th)) 26.0)))
+                def-aa-units))
+      (define primary-home-threat
+        (and (pair? home-cloak-or-drop-enemies)
+             (argmin (lambda (e)
+                       (define ex (exact->inexact (hash-ref e 'x fbx)))
+                       (define ey (exact->inexact (hash-ref e 'y fby)))
+                       (define esym (sc2-canonical-unit-sym (ms-hash-unit-type-sym e)))
+                       (define prio-bias (if (memq esym '(dark-templar banshee)) -8.0 0.0))
+                       (+ prio-bias
+                          (for/fold ([m +inf.0]) ([th (in-list eff-th-coords-obs)])
+                            (flmin m (dist2d-fl ex ey (car th) (cdr th))))))
+                     home-cloak-or-drop-enemies)))
+      (define-values (ax ay leash-dist)
+        (cond
+          [primary-home-threat
+           (define ptx (exact->inexact (hash-ref primary-home-threat 'x fbx)))
+           (define pty (exact->inexact (hash-ref primary-home-threat 'y fby)))
+           (define aa-cx
+             (and (pair? home-def-aa-units)
+                  (/ (for/sum ([u (in-list home-def-aa-units)])
+                       (exact->inexact (hash-ref u 'x fbx)))
+                     (exact->inexact (length home-def-aa-units)))))
+           (define aa-cy
+             (and (pair? home-def-aa-units)
+                  (/ (for/sum ([u (in-list home-def-aa-units)])
+                       (exact->inexact (hash-ref u 'y fby)))
+                     (exact->inexact (length home-def-aa-units)))))
+           (define all-cloak-within-aa?
+             (and aa-cx aa-cy
+                  (fl<= (dist2d-fl aa-cx aa-cy ptx pty) 9.5)
+                  (for/and ([ce (in-list undetected-cloak-enemies)])
+                    (fl<= (dist2d-fl aa-cx aa-cy
+                                     (exact->inexact (hash-ref ce 'x ptx))
+                                     (exact->inexact (hash-ref ce 'y pty)))
+                          9.5))))
+           (define pht-sym (sc2-canonical-unit-sym (ms-hash-unit-type-sym primary-home-threat)))
+           (define pht-ground-only-cloak? (and (memq pht-sym '(banshee dark-templar)) #t))
+           (cond
+             [pht-ground-only-cloak?
+              (if (and aa-cx aa-cy)
+                  (let* ([dx (fl- aa-cx ptx)]
+                         [dy (fl- aa-cy pty)]
+                         [d (flmax 0.1 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))]
+                         [pull (flmin 3.5 d)])
+                    (values (safe-tile-coord (fl+ ptx (fl* pull (fl/ dx d))) ptx)
+                            (safe-tile-coord (fl+ pty (fl* pull (fl/ dy d))) pty)
+                            2.5))
+                  (values ptx pty 2.5))]
+             [all-cloak-within-aa?
+              (let* ([dx (fl- aa-cx ptx)]
+                     [dy (fl- aa-cy pty)]
+                     [d (flmax 0.1 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))])
+                (values (safe-tile-coord (fl+ aa-cx (fl* 1.5 (fl/ dx d))) aa-cx)
+                        (safe-tile-coord (fl+ aa-cy (fl* 1.5 (fl/ dy d))) aa-cy)
+                        2.5))]
+             [else
+              (values ptx pty 4.0)])]
+          [(pair? obs-shimmer-ripples)
+           (define sr0
+             (argmin (lambda (r)
+                       (for/fold ([m +inf.0]) ([th (in-list eff-th-coords-obs)])
+                         (flmin m (dist2d-fl (exact->inexact (hash-ref r 'x fbx))
+                                             (exact->inexact (hash-ref r 'y fby))
+                                             (car th) (cdr th)))))
+                     obs-shimmer-ripples))
+           (values (exact->inexact (hash-ref sr0 'x fbx))
+                   (exact->inexact (hash-ref sr0 'y fby))
+                   4.0)]
+          [(pair? home-def-aa-units)
+           (define n (exact->inexact (length home-def-aa-units)))
+           (values (/ (for/sum ([u (in-list home-def-aa-units)])
+                        (exact->inexact (hash-ref u 'x fbx)))
+                      n)
+                   (/ (for/sum ([u (in-list home-def-aa-units)])
+                        (exact->inexact (hash-ref u 'y fby)))
+                      n)
+                   5.5)]
+          [(and (<= (length ally-obs-list) 1)
+                (not enemy-warp-prism-any?)
+                (or (pair? undetected-cloak-enemies) any-enemy-stealth-unit?))
+           ;; Sole Observer with 0 home threats / 0 home defenders and an active mid-map stealth
+           ;; enemy: do NOT yank back to an empty safe Nexus; let counter-burrow fly onto it.
+           (values #f #f 0.0)]
+          [(pair? owned-th-coords)
+           (define front-th
+             (argmax (lambda (th) (dist2d-fl (car th) (cdr th) fbx fby))
+                     owned-th-coords))
+           (values (car front-th) (cdr front-th) 5.5)]
+          [(pair? def-aa-units)
+           (define n (exact->inexact (length def-aa-units)))
+           (values (/ (for/sum ([u (in-list def-aa-units)])
+                        (exact->inexact (hash-ref u 'x fbx)))
+                      n)
+                   (/ (for/sum ([u (in-list def-aa-units)])
+                        (exact->inexact (hash-ref u 'y fby)))
+                      n)
+                   5.5)]
+          [else
+           (values fbx fby 5.5)]))
+      (when (and ax ay)
+        (define closest-any-obs
+          (and (pair? ally-obs-list)
+               (argmin (lambda (o)
+                         (dist2d-fl (exact->inexact (hash-ref o 'x fbx))
+                                    (exact->inexact (hash-ref o 'y fby))
+                                    ax ay))
+                       ally-obs-list)))
+        (define closest-any-oid (if closest-any-obs (hash-ref closest-any-obs 'id -1) -1))
+        (define home-already-covered-by-cloak-det?
+          (and home-stealth-active?
+               (exact-integer? closest-any-oid)
+               (> closest-any-oid 0)
+               (memv closest-any-oid cloak-det-ids)
+               #t))
+        (define avail-home-obs
+          (if home-already-covered-by-cloak-det?
+              '()
+              (filter (lambda (o)
+                        (define oid (hash-ref o 'id -1))
+                        (and (exact-integer? oid) (> oid 0) (not (memv oid cloak-det-ids))))
+                      ally-obs-list)))
+        (define home-obs
+          (and (pair? avail-home-obs)
+               (argmin (lambda (o)
+                         (dist2d-fl (exact->inexact (hash-ref o 'x fbx))
+                                    (exact->inexact (hash-ref o 'y fby))
+                                    ax ay))
+                       avail-home-obs)))
+        (define hoid
+          (cond
+            [home-already-covered-by-cloak-det? closest-any-oid]
+            [home-obs (hash-ref home-obs 'id -1)]
+            [else -1]))
+        (define home-obs-claimed? home-already-covered-by-cloak-det?)
+        (when (and home-obs
+                   (exact-integer? hoid)
+                   (> hoid 0)
+                   (not (memv hoid cloak-det-ids)))
+          (define ox (exact->inexact (hash-ref home-obs 'x fbx)))
+          (define oy (exact->inexact (hash-ref home-obs 'y fby)))
+          (when (fl> (dist2d-fl ox oy ax ay) leash-dist)
+            (emit-all! (list (list 'move hoid
+                                   (safe-tile-coord ax ox)
+                                   (safe-tile-coord ay oy)))))
+          (set! cloak-det-ids (cons hoid cloak-det-ids))
+          (set! home-obs-claimed? #t))
+        ;; Under active home stealth, now that Detector #1 guards home, dispatch Detector #2 to
+        ;; escort the forward main army BEFORE the secondary empty-base Observer #2 pull.
+        (when (not escort-ran?)
+          (run-army-escort! (not home-obs-claimed?))
+          (set! escort-ran? #t))
+        ;; Multi-Base Observer Split: anchor any remaining unclaimed Observer over the second
+        ;; threatened/unattended Nexus (> 14t from (ax, ay)).
+        (when (and (>= (length ally-obs-list) 2)
+                   (>= (length owned-th-coords) 2))
+          (define free-obs-2
+            (filter (lambda (o)
+                      (define oid (hash-ref o 'id -1))
+                      (and (exact-integer? oid)
+                           (> oid 0)
+                           (not (eqv? oid hoid))
+                           (not (memv oid cloak-det-ids))))
+                    ally-obs-list))
+          (when (pair? free-obs-2)
+            (define sec-threats
+              (filter (lambda (e)
+                        (fl> (dist2d-fl (exact->inexact (hash-ref e 'x ax))
+                                        (exact->inexact (hash-ref e 'y ay))
+                                        ax ay)
+                             14.0))
+                      home-cloak-or-drop-enemies))
+            (define sec-shimmers
+              (filter (lambda (r)
+                        (fl> (dist2d-fl (exact->inexact (hash-ref r 'x ax))
+                                        (exact->inexact (hash-ref r 'y ay))
+                                        ax ay)
+                             14.0))
+                      obs-shimmer-ripples))
+            (define sec-bases
+              (filter (lambda (th)
+                        (fl> (dist2d-fl (car th) (cdr th) ax ay) 14.0))
+                      owned-th-coords))
+            (define-values (ax2 ay2 leash2)
+              (cond
+                [(pair? sec-threats)
+                 (define st0
+                   (argmin (lambda (e)
+                             (define ex (exact->inexact (hash-ref e 'x ax)))
+                             (define ey (exact->inexact (hash-ref e 'y ay)))
+                             (for/fold ([m +inf.0]) ([th (in-list owned-th-coords)])
+                               (flmin m (dist2d-fl ex ey (car th) (cdr th)))))
+                           sec-threats))
+                 (values (exact->inexact (hash-ref st0 'x ax))
+                         (exact->inexact (hash-ref st0 'y ay))
+                         4.0)]
+                [(pair? sec-shimmers)
+                 (define sr2 (car sec-shimmers))
+                 (values (exact->inexact (hash-ref sr2 'x ax))
+                         (exact->inexact (hash-ref sr2 'y ay))
+                         4.0)]
+                [(pair? sec-bases)
+                 (define b2
+                   (argmax (lambda (th) (dist2d-fl (car th) (cdr th) ax ay))
+                           sec-bases))
+                 (values (car b2) (cdr b2) 5.5)]
+                [else (values #f #f 0.0)]))
+            (when (and ax2 ay2)
+              (define home-obs-2
+                (argmin (lambda (o)
+                          (dist2d-fl (exact->inexact (hash-ref o 'x fbx))
+                                     (exact->inexact (hash-ref o 'y fby))
+                                     ax2 ay2))
+                        free-obs-2))
+              (define hoid2 (hash-ref home-obs-2 'id -1))
+              (when (and (exact-integer? hoid2) (> hoid2 0))
+                (define o2x (exact->inexact (hash-ref home-obs-2 'x fbx)))
+                (define o2y (exact->inexact (hash-ref home-obs-2 'y fby)))
+                (when (fl> (dist2d-fl o2x o2y ax2 ay2) leash2)
+                  (emit-all! (list (list 'move hoid2
+                                         (safe-tile-coord ax2 o2x)
+                                         (safe-tile-coord ay2 o2y)))))
+                (set! cloak-det-ids (cons hoid2 cloak-det-ids))))))))
+    ;; Non-Observer races (Terran Raven / Zerg Overseer) under active home stealth
+    (when (not escort-ran?)
+      (run-army-escort! home-stealth-active?)))
+
+  (values (reverse emitted-rev) cloak-det-ids escorted-ids-acc))

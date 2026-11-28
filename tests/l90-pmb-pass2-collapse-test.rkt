@@ -26,6 +26,8 @@
          racket/runtime-path
          racket/string
          "../lib/econ-ledger.rkt"
+         "../lib/perception/frame-perception.rkt"
+         "../lib/plan/macro-game-plan.rkt"
          "../lib/priority-macro-brain.rkt")
 
 (define-runtime-path pmb-path "../lib/priority-macro-brain.rkt")
@@ -534,6 +536,220 @@
         (format "7c. Terran needing Factory#1 @ 120G MUST build Factory and block Stimpack gas steal: sched=~s u_stim=~a"
                 (macro-brain-decision-scheduled-ids d-t-res-block)
                 (cand-u d-t-res-block 'stimpack)))
+
+;; =============================================================================
+;; Group 8: Loop 90 Wave 3 `obs-hash->macro-world-state` FramePerception Parity
+;; =============================================================================
+
+(define (mws-parity-equal? ws-raw ws-fp)
+  (and (eq? (macro-world-state-race ws-raw) (macro-world-state-race ws-fp))
+       (eq? (macro-world-state-enemy-race ws-raw) (macro-world-state-enemy-race ws-fp))
+       (= (macro-world-state-workers ws-raw) (macro-world-state-workers ws-fp))
+       (= (macro-world-state-active-bases ws-raw) (macro-world-state-active-bases ws-fp))
+       (equal? (macro-world-state-gas-harvesters ws-raw) (macro-world-state-gas-harvesters ws-fp))
+       (equal? (macro-world-state-ready-building-counts ws-raw)
+               (macro-world-state-ready-building-counts ws-fp))
+       (equal? (macro-world-state-total-building-counts ws-raw)
+               (macro-world-state-total-building-counts ws-fp))
+       (equal? (macro-world-state-unit-counts ws-raw)
+               (macro-world-state-unit-counts ws-fp))
+       (equal? (macro-world-state-enemy-unit-counts ws-raw)
+               (macro-world-state-enemy-unit-counts ws-fp))
+       (equal? (macro-world-state-enemy-building-counts ws-raw)
+               (macro-world-state-enemy-building-counts ws-fp))
+       (eq? (macro-world-state-requires-anti-air? ws-raw)
+            (macro-world-state-requires-anti-air? ws-fp))
+       (eq? (macro-world-state-requires-detection? ws-raw)
+            (macro-world-state-requires-detection? ws-fp))))
+
+;; 8a. Terran with cloaked Banshee + Refinery harvesters + pending SCV: exact parity with vs without fp!
+(let* ([ally-u (append (for/list ([i (in-range 16)]) (hasheq 'tag (+ 100 i) 'type 'scv 'hp 45.0 'x 32.0 'y 32.0))
+                       (for/list ([i (in-range 4)]) (hasheq 'tag (+ 200 i) 'type 'marine 'hp 45.0 'x 35.0 'y 35.0)))]
+       [ally-b (list (hasheq 'tag 301 'type 'orbital-command 'hp 1500.0 'build-progress 1.0 'x 32.5 'y 32.5)
+                     (hasheq 'tag 302 'type 'command-center 'hp 800.0 'build-progress 0.5 'x 50.5 'y 50.5)
+                     (hasheq 'tag 303 'type 'supply-depot 'hp 400.0 'build-progress 1.0 'x 36.0 'y 34.0)
+                     (hasheq 'tag 304 'type 'barracks 'hp 1000.0 'build-progress 1.0 'x 38.0 'y 34.0)
+                     (hasheq 'tag 305 'type 'refinery 'hp 500.0 'build-progress 1.0 'assigned-harvesters 3 'x 30.0 'y 34.0))]
+       [enemy-u (list (hasheq 'tag 401 'type 'banshee 'hp 140.0 'flying? #t 'cloaked #t 'x 40.0 'y 40.0))]
+       [enemy-b (list (hasheq 'tag 501 'type 'starport 'hp 1300.0 'build-progress 1.0 'x 150.0 'y 150.0))]
+       [obs-base (hasheq 'race 'Terran 'enemy-race 'Terran 'frame 5400
+                         'minerals 180 'gas 110 'supply-used 20 'supply-cap 23 'supply-left 3
+                         'pending-workers 1 'army-supply 4 'enemy-threat-supply 3 'under-attack? #t
+                         'ally-units ally-u 'ally-buildings ally-b
+                         'enemy-units enemy-u 'enemy-buildings enemy-b)]
+       [fp (build-frame-perception 5400 ally-u ally-b enemy-u enemy-b
+                                   #:race 'Terran #:minerals 180 #:vespene 110
+                                   #:supply-used 20 #:supply-cap 23)]
+       [ws-raw (obs-hash->macro-world-state obs-base 'Terran)]
+       [ws-fp  (obs-hash->macro-world-state (hash-set obs-base 'frame-perception fp) 'Terran)])
+  (reset-macro-escrow-tracker!)
+  (define d-raw (step-priority-macro-brain ws-raw))
+  (reset-macro-escrow-tracker!)
+  (define d-fp  (step-priority-macro-brain ws-fp))
+  (check! (and (mws-parity-equal? ws-raw ws-fp)
+               (macro-world-state-requires-anti-air? ws-fp)
+               (macro-world-state-requires-detection? ws-fp)
+               (equal? (macro-brain-decision-scheduled-ids d-raw)
+                       (macro-brain-decision-scheduled-ids d-fp))
+               (eq? (macro-brain-decision-saving-for d-raw)
+                    (macro-brain-decision-saving-for d-fp)))
+          (format "8a. Terran obs-hash->macro-world-state fp parity failed: raw-sched=~s fp-sched=~s raw-aa=~a fp-aa=~a raw-det=~a fp-det=~a"
+                  (macro-brain-decision-scheduled-ids d-raw)
+                  (macro-brain-decision-scheduled-ids d-fp)
+                  (macro-world-state-requires-anti-air? ws-raw)
+                  (macro-world-state-requires-anti-air? ws-fp)
+                  (macro-world-state-requires-detection? ws-raw)
+                  (macro-world-state-requires-detection? ws-fp))))
+
+;; 8b. Protoss with unpowered Gateway + in-progress Robo + enemy Medivac-only (NOT AA!) + cloaked DT: exact parity!
+(let* ([ally-u (append (for/list ([i (in-range 22)]) (hasheq 'tag (+ 100 i) 'type 'probe 'hp 20.0 'shield 20.0 'x 32.0 'y 32.0))
+                       (for/list ([i (in-range 4)]) (hasheq 'tag (+ 200 i) 'type 'stalker 'hp 80.0 'shield 80.0 'x 36.0 'y 36.0)))]
+       [ally-b (list (hasheq 'tag 301 'type 'nexus 'hp 1000.0 'shield 1000.0 'build-progress 1.0 'x 32.5 'y 32.5)
+                     (hasheq 'tag 302 'type 'pylon 'hp 200.0 'shield 200.0 'build-progress 1.0 'x 35.0 'y 33.0)
+                     (hasheq 'tag 303 'type 'gateway 'hp 500.0 'shield 500.0 'build-progress 1.0 'powered? #t 'x 36.0 'y 34.0)
+                     (hasheq 'tag 304 'type 'gateway 'hp 500.0 'shield 500.0 'build-progress 1.0 'powered? #f 'x 44.0 'y 44.0)
+                     (hasheq 'tag 305 'type 'cybernetics-core 'hp 550.0 'shield 550.0 'build-progress 1.0 'powered? #t 'x 37.0 'y 35.0)
+                     (hasheq 'tag 306 'type 'robotics-facility 'hp 450.0 'shield 450.0 'build-progress 0.6 'powered? #t 'x 38.0 'y 36.0)
+                     (hasheq 'tag 307 'type 'assimilator 'hp 450.0 'shield 450.0 'build-progress 1.0 'assigned-harvesters 3 'x 30.0 'y 34.0))]
+       [enemy-u (list (hasheq 'tag 401 'type 'medivac 'hp 150.0 'flying? #t 'x 90.0 'y 90.0)
+                      (hasheq 'tag 402 'type 'dark-templar 'hp 40.0 'shield 80.0 'cloaked #t 'x 42.0 'y 42.0))]
+       [enemy-b (list (hasheq 'tag 501 'type 'dark-shrine 'hp 500.0 'shield 500.0 'build-progress 1.0 'x 150.0 'y 150.0))]
+       [obs-base (hasheq 'race 'Protoss 'enemy-race 'Protoss 'frame 6000
+                         'minerals 200 'gas 120 'supply-used 30 'supply-cap 39 'supply-left 9
+                         'army-supply 8 'enemy-threat-supply 2 'under-attack? #t
+                         'ally-units ally-u 'ally-buildings ally-b
+                         'enemy-units enemy-u 'enemy-buildings enemy-b)]
+       [fp (build-frame-perception 6000 ally-u ally-b enemy-u enemy-b
+                                   #:race 'Protoss #:minerals 200 #:vespene 120
+                                   #:supply-used 30 #:supply-cap 39)]
+       [ws-raw (obs-hash->macro-world-state obs-base 'Protoss)]
+       [ws-fp  (obs-hash->macro-world-state (hash-set obs-base 'frame-perception fp) 'Protoss)])
+  (reset-macro-escrow-tracker!)
+  (define d-raw (step-priority-macro-brain ws-raw))
+  (reset-macro-escrow-tracker!)
+  (define d-fp  (step-priority-macro-brain ws-fp))
+  (check! (and (mws-parity-equal? ws-raw ws-fp)
+               (= (hash-ref (macro-world-state-ready-building-counts ws-fp) 'gateway 0) 1)
+               (= (hash-ref (macro-world-state-total-building-counts ws-fp) 'gateway 0) 2)
+               (not (macro-world-state-requires-anti-air? ws-fp))
+               (macro-world-state-requires-detection? ws-fp)
+               (equal? (macro-brain-decision-scheduled-ids d-raw)
+                       (macro-brain-decision-scheduled-ids d-fp))
+               (eq? (macro-brain-decision-saving-for d-raw)
+                    (macro-brain-decision-saving-for d-fp)))
+          (format "8b. Protoss unpowered GW + Medivac/DT fp parity failed: rdy-gw=~a tot-gw=~a aa=~a det=~a"
+                  (hash-ref (macro-world-state-ready-building-counts ws-fp) 'gateway 0)
+                  (hash-ref (macro-world-state-total-building-counts ws-fp) 'gateway 0)
+                  (macro-world-state-requires-anti-air? ws-fp)
+                  (macro-world-state-requires-detection? ws-fp))))
+
+;; 8c. Zerg vs Mutalisk + burrowed Creep Tumor (excluded from detection!) + O(1) zero-raw-list proof:
+(let* ([ally-u (append (for/list ([i (in-range 20)]) (hasheq 'tag (+ 100 i) 'type 'drone 'hp 40.0 'x 32.0 'y 32.0))
+                       (for/list ([i (in-range 6)]) (hasheq 'tag (+ 200 i) 'type 'zergling 'hp 35.0 'x 36.0 'y 36.0))
+                       (list (hasheq 'tag 250 'type 'queen 'hp 175.0 'x 33.0 'y 33.0)
+                             (hasheq 'tag 251 'type 'overlord 'hp 200.0 'x 33.0 'y 33.0)))]
+       [ally-b (list (hasheq 'tag 301 'type 'hatchery 'hp 1500.0 'build-progress 1.0 'x 32.5 'y 32.5)
+                     (hasheq 'tag 302 'type 'hatchery 'hp 1500.0 'build-progress 1.0 'x 50.5 'y 50.5)
+                     (hasheq 'tag 303 'type 'spawning-pool 'hp 1000.0 'build-progress 1.0 'x 36.0 'y 34.0)
+                     (hasheq 'tag 304 'type 'extractor 'hp 500.0 'build-progress 1.0 'assigned-harvesters 3 'x 30.0 'y 34.0))]
+       [enemy-u (list (hasheq 'tag 401 'type 'mutalisk 'hp 120.0 'flying? #t 'x 48.0 'y 48.0)
+                      (hasheq 'tag 402 'type 'creep-tumor-burrowed 'hp 50.0 'burrowed #t 'x 80.0 'y 80.0))]
+       [enemy-b (list (hasheq 'tag 501 'type 'spire 'hp 850.0 'build-progress 1.0 'x 150.0 'y 150.0))]
+       [obs-base (hasheq 'race 'Zerg 'enemy-race 'Zerg 'frame 6800
+                         'minerals 220 'gas 140 'supply-used 25 'supply-cap 36 'supply-left 11
+                         'army-supply 5 'enemy-threat-supply 2 'under-attack? #f
+                         'ally-units ally-u 'ally-buildings ally-b
+                         'enemy-units enemy-u 'enemy-buildings enemy-b)]
+       [fp (build-frame-perception 6800 ally-u ally-b enemy-u enemy-b
+                                   #:race 'Zerg #:minerals 220 #:vespene 140
+                                   #:supply-used 25 #:supply-cap 36)]
+       [ws-raw (obs-hash->macro-world-state obs-base 'Zerg)]
+       [ws-fp  (obs-hash->macro-world-state (hash-set obs-base 'frame-perception fp) 'Zerg)]
+       ;; O(1) proof: empty raw unit/building lists with fp attached MUST yield identical world state!
+       [obs-fp-only (hasheq 'race 'Zerg 'enemy-race 'Zerg 'frame 6800
+                            'minerals 220 'gas 140 'supply-used 25 'supply-cap 36 'supply-left 11
+                            'army-supply 5 'enemy-threat-supply 2 'under-attack? #f
+                            'ally-units '() 'ally-buildings '()
+                            'enemy-units '() 'enemy-buildings '()
+                            'frame-perception fp)]
+       [ws-fp-only (obs-hash->macro-world-state obs-fp-only 'Zerg)])
+  (check! (and (mws-parity-equal? ws-raw ws-fp)
+               (mws-parity-equal? ws-raw ws-fp-only)
+               (macro-world-state-requires-anti-air? ws-fp-only)
+               (not (macro-world-state-requires-detection? ws-fp-only))
+               (= (macro-world-state-workers ws-fp-only) 20)
+               (= (macro-world-state-active-bases ws-fp-only) 2)
+               (= (macro-world-state-gas-harvesters ws-fp-only) 3))
+          (format "8c. Zerg Mutalisk/CreepTumor fp parity & zero-list O(1) projection failed: w=~a b=~a gh=~a aa=~a det=~a"
+                  (macro-world-state-workers ws-fp-only)
+                  (macro-world-state-active-bases ws-fp-only)
+                  (macro-world-state-gas-harvesters ws-fp-only)
+                  (macro-world-state-requires-anti-air? ws-fp-only)
+                  (macro-world-state-requires-detection? ws-fp-only))))
+
+;; =============================================================================
+;; Group 9: Loop 90 Wave 3 Declarative Plan Synthesis (`macro-game-plan.rkt`)
+;; =============================================================================
+
+;; 9a. Zerg vs Terran Siege Tanks: delegated plan synthesis emits ZvT anti-Tank T3 goals!
+(reset-macro-escrow-tracker!)
+(let* ([ws (make-macro-world-state
+            #:race 'Zerg #:enemy-race 'Terran #:frame 11500
+            #:minerals 250 #:gas 200 #:supply-used 100 #:supply-cap 116 #:supply-left 16 #:pending-supply 0
+            #:workers 58 #:active-bases 3 #:mineral-harvesters 44 #:gas-harvesters 14
+            #:army-supply 42 #:enemy-threat-supply 0 #:under-attack? #f
+            #:ready-building-counts (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'evolution-chamber 1 'roach-warren 1 'hydralisk-den 1 'extractor 5)
+            #:total-building-counts (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'evolution-chamber 1 'roach-warren 1 'hydralisk-den 1 'extractor 5)
+            #:unit-counts (hasheq 'drone 58 'queen 4 'roach 10 'hydralisk 8 'zergling 12 'overlord 12)
+            #:enemy-unit-counts (hasheq 'siege-tank-sieged 4 'marine 20 'medivac 2)
+            #:open-facility-slots (hasheq 'larva 6 'townhall 3))]
+       [dp (synthesize-dynamic-macro-plan ws)]
+       [tmap (dynamic-macro-plan-translated-next-actions dp)])
+  (check! (and (dynamic-macro-plan? dp)
+               (hash-has-key? tmap 'spire)
+               (hash-has-key? tmap 'infestation-pit))
+          (format "9a. Zerg declarative plan synthesis MUST produce Spire & InfestationPit vs 4 Siege Tanks: keys=~s"
+                  (hash-keys tmap))))
+
+;; 9b. Terran TvT 1-1-1: delegated plan synthesis produces Orbital / FactoryTechLab / SiegeTank goals!
+(reset-macro-escrow-tracker!)
+(let* ([ws (make-macro-world-state
+            #:race 'Terran #:enemy-race 'Terran #:frame 5800
+            #:minerals 180 #:gas 140 #:supply-used 46 #:supply-cap 62 #:supply-left 16 #:pending-supply 0
+            #:workers 34 #:active-bases 2 #:mineral-harvesters 28 #:gas-harvesters 6
+            #:army-supply 12 #:enemy-threat-supply 0 #:under-attack? #f
+            #:ready-building-counts (hasheq 'orbital-command 2 'supply-depot 5 'barracks 2 'factory 1 'factory-techlab 1 'refinery 2)
+            #:total-building-counts (hasheq 'orbital-command 2 'supply-depot 5 'barracks 2 'factory 1 'factory-techlab 1 'refinery 2)
+            #:unit-counts (hasheq 'scv 34 'marine 10 'reaper 1)
+            #:enemy-unit-counts (hasheq 'marine 10 'siege-tank 1)
+            #:open-facility-slots (hasheq 'townhall 2 'barracks 2 'factory 1))]
+       [dp (synthesize-dynamic-macro-plan ws)]
+       [tmap (dynamic-macro-plan-translated-next-actions dp)])
+  (check! (and (dynamic-macro-plan? dp)
+               (hash-has-key? tmap 'siege-tank)
+               (hash-has-key? tmap 'starport))
+          (format "9b. Terran TvT declarative plan synthesis MUST produce SiegeTank & Starport: keys=~s"
+                  (hash-keys tmap))))
+
+;; 9c. Protoss PvP vs Tempests: delegated plan synthesis produces Fleet Beacon & Stalker/Carrier goals!
+(reset-macro-escrow-tracker!)
+(let* ([ws (make-macro-world-state
+            #:race 'Protoss #:enemy-race 'Protoss #:frame 12500
+            #:minerals 350 #:gas 250 #:supply-used 110 #:supply-cap 130 #:supply-left 20 #:pending-supply 0
+            #:workers 58 #:active-bases 3 #:mineral-harvesters 40 #:gas-harvesters 18
+            #:army-supply 52 #:enemy-threat-supply 0 #:under-attack? #f
+            #:requires-anti-air? #t
+            #:ready-building-counts (hasheq 'nexus 3 'pylon 12 'gateway 6 'cybernetics-core 1 'twilight-council 1 'stargate 2 'assimilator 6)
+            #:total-building-counts (hasheq 'nexus 3 'pylon 12 'gateway 6 'cybernetics-core 1 'twilight-council 1 'stargate 2 'assimilator 6)
+            #:unit-counts (hasheq 'probe 58 'stalker 18 'void-ray 2 'immortal 2)
+            #:enemy-unit-counts (hasheq 'tempest 4 'carrier 2)
+            #:open-facility-slots (hasheq 'townhall 3 'gateway 6 'stargate 2))]
+       [dp (synthesize-dynamic-macro-plan ws)]
+       [tmap (dynamic-macro-plan-translated-next-actions dp)])
+  (check! (and (dynamic-macro-plan? dp)
+               (hash-has-key? tmap 'fleet-beacon))
+          (format "9c. Protoss PvP vs Tempests declarative plan synthesis MUST produce FleetBeacon: keys=~s"
+                  (hash-keys tmap))))
 
 (printf "l90-pmb-pass2-collapse-test: ~a/~a passed (~a failed)\n"
         pass-count (+ pass-count fail-count) fail-count)
