@@ -35,6 +35,7 @@
  ;; Core Structs
  (struct-out fp-entry)
  (struct-out spatial-grid)
+ (struct-out threat-summary)
  (struct-out frame-perception)
 
  ;; Single-Pass Snapshot Builder
@@ -43,12 +44,30 @@
  ;; Shared Spatial Grid Queries
  fp-grid-count
  fp-grid-for-each-within
+ fp-grid-ormap-within
  fp-grid-query-radius
  fp-grid-count-within
  fp-grid-nearest
  fp-grid-cluster-score
  fp-best-enemy-cluster
  fp-best-enemy-cluster-values
+
+ ;; High-Level SpatialGrid-Backed Tactical & Base Queries
+ fp-enemy-hostile-near?
+ fp-enemy-weapon-attacker-within?
+ fp-combat-supply-within
+ fp-active-enemy-combat-within?
+ fp-pad-contested?
+ fp-pad-contest-metrics
+ fp-enemy-aa-within?
+ fp-ally-within?
+ fp-enemy-within?
+
+ ;; Entry Flag Predicates
+ fp-entry-combat?
+ fp-entry-true-worker?
+ fp-entry-anti-air?
+ fp-entry-non-combat-scout?
 
  ;; Memoized Splash Safety
  fp-enemy-splash-safe?
@@ -61,6 +80,9 @@
  fp-enemy-count
  fp-ally-unit-by-tag
  fp-enemy-unit-by-tag
+ fp-threat-summary
+ fp-dying-in-progress-bldgs
+ fp-ally-in-prog-bldgs
  fp-has-home-economy-base?
  fp-enemy-near-th-14?
  fp-enemy-near-th-26?
@@ -93,23 +115,49 @@
 (define (fp-grid-cell-key gx gy)
   (fx+ (fx* (fx+ gx 1024) 2048) (fx+ gy 1024)))
 
-;; Fixnum classification bitmask flags packed into `fp-sym-meta`.
-(define FLAG-WORKER         #x0001)
-(define FLAG-QUEEN          #x0002)
-(define FLAG-SPELLCASTER    #x0004)
-(define FLAG-DETECTOR-UNIT  #x0008)
-(define FLAG-TRANSPORT      #x0010)
-(define FLAG-NON-COMBAT     #x0020)
-(define FLAG-AIR            #x0040)
-(define FLAG-CLOAKED        #x0080)
-(define FLAG-TH             #x0100)
-(define FLAG-UPGRADED-TH    #x0200)
-(define FLAG-GAS-BLDG       #x0400)
-(define FLAG-PROD-BLDG      #x0800)
-(define FLAG-TECH-BLDG      #x1000)
-(define FLAG-STATIC-DEF     #x2000)
-(define FLAG-DETECTOR-BLDG  #x4000)
-(define FLAG-TRANSFUSE-BLDG #x8000)
+;; Fixnum classification bitmask flags packed into `fp-sym-meta` (bits 0..29).
+(define FLAG-WORKER             #x00000001)
+(define FLAG-QUEEN              #x00000002)
+(define FLAG-SPELLCASTER        #x00000004)
+(define FLAG-DETECTOR-UNIT      #x00000008)
+(define FLAG-TRANSPORT          #x00000010)
+(define FLAG-NON-COMBAT         #x00000020)
+(define FLAG-AIR                #x00000040)
+(define FLAG-CLOAKED            #x00000080)
+(define FLAG-TH                 #x00000100)
+(define FLAG-UPGRADED-TH        #x00000200)
+(define FLAG-GAS-BLDG           #x00000400)
+(define FLAG-PROD-BLDG          #x00000800)
+(define FLAG-TECH-BLDG          #x00001000)
+(define FLAG-STATIC-DEF         #x00002000)
+(define FLAG-DETECTOR-BLDG      #x00004000)
+(define FLAG-TRANSFUSE-BLDG     #x00008000)
+;; Loop 90 Wave 1: Layer 1 threat-summary & spatial-query bitmask flags (zero extra passes).
+(define FLAG-TRUE-WORKER        #x00010000) ;; strictly probe/scv/drone
+(define FLAG-NON-COMBAT-SCOUT   #x00020000) ;; NON-COMBAT-AND-SCOUT-ENEMY-SYMS
+(define FLAG-UNTARGETABLE       #x00040000) ;; SC2-UNTARGETABLE-OR-DECOY-UNIT-SYMS
+(define FLAG-NO-WEAPON          #x00080000) ;; neither ground nor air weapon
+(define FLAG-ANTI-AIR           #x00100000) ;; can attack air (unit or static def)
+(define FLAG-COMBAT-AIR         #x00200000) ;; combat air units
+(define FLAG-GROUND-ATK-AIR     #x00400000) ;; banshee/liberator/battlecruiser
+(define FLAG-CAPITAL-AIR        #x00800000) ;; tempest/carrier/bc/brood-lord/mothership
+(define FLAG-SIEGE              #x01000000) ;; tank/lurker/liberator/colossus/disruptor/tempest/bl
+(define FLAG-CLOAK-THREAT-SYM   #x02000000) ;; offensive stealth unit or dark-shrine/lurker-den
+(define FLAG-CAMP-BLDG          #x04000000) ;; pad-camping TH or static defense bldg
+(define FLAG-DROP-THREAT        #x08000000) ;; medivac/warp-prism/dropperlord/nydus
+(define FLAG-ENEMY-PROD-BLDG    #x10000000) ;; enemy production/unit-tech buildings
+(define FLAG-COMBAT-EXCLUDED    #x20000000) ;; combat-unit-excluded-sym? (workers/scouts/transports/queens)
+(define FLAG-CREEP-TUMOR        #x40000000) ;; creep-tumor* (excluded from offensive cloak threat)
+(define FLAG-CASTER-NONQUEEN    #x80000000) ;; infestor/viper/ht/archon/lurker/brood-lord
+(define FLAG-HALLUCINATION    #x0100000000) ;; per-instance dynamic flag set on fp-entry
+(define FLAG-IN-PROGRESS      #x0200000000) ;; per-instance dynamic flag for incomplete ally units
+
+;; Combined masks for single-instruction spatial query checks
+(define MASK-ENEMY-COMBAT-EXCL     (fxior FLAG-COMBAT-EXCLUDED FLAG-HALLUCINATION))
+(define MASK-ALLY-DONE-COMBAT-EXCL (fxior FLAG-COMBAT-EXCLUDED FLAG-HALLUCINATION FLAG-IN-PROGRESS))
+(define MASK-HOSTILE-COMBAT-EXCL   (fxior FLAG-COMBAT-EXCLUDED FLAG-HALLUCINATION FLAG-UNTARGETABLE))
+(define MASK-WEAPON-ATK-EXCL       (fxior FLAG-UNTARGETABLE FLAG-NON-COMBAT-SCOUT FLAG-NO-WEAPON))
+(define MASK-ENEMY-SUP-EXCL        (fxior FLAG-UNTARGETABLE FLAG-NON-COMBAT-SCOUT FLAG-COMBAT-EXCLUDED))
 
 (struct fp-sym-meta (canon flags sup val))
 
@@ -119,6 +167,7 @@
    'lurker-mp 'lurker
    'lurker-mp-burrowed 'lurker-burrowed
    'lurker-mp-egg 'lurker-egg
+   'lurker-den-mp 'lurker-den
    'swarm-host-mp 'swarm-host
    'swarm-host-burrowed-mp 'swarm-host-burrowed
    'locust-mp 'locust
@@ -127,6 +176,14 @@
    'viking-assault 'viking-assault
    'liberator-ag 'liberator-ag
    'thor-ap 'thor-ap
+   'voidray 'void-ray
+   'broodlord 'brood-lord
+   'warpgate 'warp-gate
+   'robotics-support-bay 'robotics-bay
+   'templar-archives 'templar-archive
+   'barracks-tech-lab 'barracks-techlab
+   'factory-tech-lab 'factory-techlab
+   'starport-tech-lab 'starport-techlab
    'command-center-flying 'command-center
    'orbital-command-flying 'orbital-command
    'barracks-flying 'barracks
@@ -239,6 +296,84 @@
               'spawning-pool #t 'roach-warren #t 'hydralisk-den #t 'baneling-nest #t
               'lurker-den-mp #t 'lurker-den #t 'infestation-pit #t
               'spire #t 'greater-spire #t 'ultralisk-cavern #t))
+    (define true-worker-s (hasheq 'scv #t 'probe #t 'drone #t))
+    (define non-combat-scout-s
+      (hasheq 'overlord #t 'overseer #t 'observer #t 'overlord-transport #t
+              'overseer-siege-mode #t 'observer-siege-mode #t 'warp-prism-phasing #t
+              'changeling #t 'changeling-zealot #t 'changeling-marine #t
+              'changeling-marine-shield #t 'changeling-zergling #t 'changeling-zergling-wings #t
+              'larva #t 'egg #t 'cocoon #t 'overlord-cocoon #t 'transport-overlord-cocoon #t
+              'baneling-cocoon #t 'ravager-cocoon #t 'brood-lord-cocoon #t 'lurker-egg #t
+              'mule #t 'interceptor #t 'auto-turret #t 'point-defense-drone #t
+              'raven-repair-drone #t 'adept-phase-shift #t 'disruptor-phased #t
+              'kd8-charge #t 'parasitic-bomb-dummy #t 'oracle-stasis-trap #t
+              'stasis-ward #t 'force-field #t 'broodling-escort #t))
+    (define untargetable-s
+      (hasheq 'adept-phase-shift #t 'disruptor-phased #t 'kd8-charge #t 'parasitic-bomb-dummy #t
+              'larva #t 'egg #t 'cocoon #t 'broodling-escort #t
+              'changeling #t 'changeling-zealot #t 'changeling-marine #t
+              'changeling-marine-shield #t 'changeling-zergling #t 'changeling-zergling-wings #t))
+    (define no-weapon-s
+      (hasheq 'disruptor #t 'drone-burrowed #t 'hydralisk-burrowed #t
+              'infestor #t 'infestor-burrowed #t 'locust-flying #t 'medivac #t 'mule #t
+              'observer #t 'observer-siege-mode #t 'oracle-stasis-trap #t
+              'overlord #t 'overlord-transport #t 'overseer #t 'overseer-siege-mode #t
+              'point-defense-drone #t 'queen-burrowed #t 'ravager-burrowed #t 'raven #t
+              'roach-burrowed #t 'spine-crawler-uprooted #t 'spore-crawler-uprooted #t
+              'stasis-ward #t 'transport-overlord-cocoon #t 'ultralisk-burrowed #t
+              'viper #t 'warp-prism #t 'warp-prism-phasing #t 'widow-mine #t 'zergling-burrowed #t
+              'creep-tumor #t 'creep-tumor-burrowed #t 'creep-tumor-queen #t))
+    (define anti-air-s
+      (hasheq 'archon #t 'auto-turret #t 'battlecruiser #t 'bunker #t 'carrier #t
+              'corruptor #t 'cyclone #t 'ghost #t 'hydralisk #t 'interceptor #t
+              'liberator #t 'marine #t 'missile-turret #t 'mothership #t 'mutalisk #t
+              'phoenix #t 'photon-cannon #t 'queen #t 'sentry #t 'spore-crawler #t
+              'stalker #t 'tempest #t 'thor #t 'thor-ap #t 'viking #t 'void-ray #t
+              'widow-mine-burrowed #t))
+    (define combat-air-s
+      (hasheq 'banshee #t 'phoenix #t 'mutalisk #t 'oracle #t 'void-ray #t
+              'liberator #t 'liberator-ag #t 'viking #t 'corruptor #t
+              'battlecruiser #t 'carrier #t 'tempest #t 'brood-lord #t 'mothership #t))
+    (define ground-atk-air-s
+      (hasheq 'banshee #t 'liberator #t 'liberator-ag #t 'battlecruiser #t))
+    (define capital-air-s
+      (hasheq 'tempest #t 'carrier #t 'battlecruiser #t 'brood-lord #t 'mothership #t))
+    (define siege-s
+      (hasheq 'siege-tank #t 'siege-tank-sieged #t 'lurker #t 'lurker-burrowed #t
+              'liberator #t 'liberator-ag #t 'colossus #t 'disruptor #t
+              'tempest #t 'brood-lord #t))
+    (define cloak-threat-s
+      (hasheq 'dark-templar #t 'banshee #t 'ghost #t 'lurker-burrowed #t
+              'widow-mine-burrowed #t 'roach-burrowed #t 'infestor-burrowed #t
+              'swarm-host-burrowed #t 'dark-shrine #t 'lurker-den #t))
+    (define camp-bldg-s
+      (hasheq 'photon-cannon #t 'bunker #t 'planetary-fortress #t 'spine-crawler #t
+              'hatchery #t 'lair #t 'hive #t 'nexus #t 'command-center #t 'orbital-command #t))
+    (define drop-threat-s
+      (hasheq 'medivac #t 'warp-prism #t 'warp-prism-phasing #t 'overlord-transport #t
+              'nydus-canal #t))
+    (define enemy-prod-bldg-s
+      (hasheq 'barracks #t 'factory #t 'starport #t
+              'gateway #t 'warp-gate #t 'robotics-facility #t 'stargate #t
+              'roach-warren #t 'hydralisk-den #t 'baneling-nest #t 'spire #t 'greater-spire #t))
+    (define combat-excluded-s
+      (hasheq 'drone #t 'probe #t 'scv #t 'drone-burrowed #t 'mule #t
+              'overlord #t 'overseer #t 'overseer-siege-mode #t 'overlord-transport #t
+              'queen #t 'queen-burrowed #t 'observer #t 'observer-siege-mode #t
+              'warp-prism #t 'warp-prism-phasing #t 'medivac #t
+              'larva #t 'egg #t 'cocoon #t 'overlord-cocoon #t 'transport-overlord-cocoon #t
+              'baneling-cocoon #t 'ravager-cocoon #t 'brood-lord-cocoon #t 'lurker-egg #t
+              'creep-tumor #t 'creep-tumor-burrowed #t 'creep-tumor-queen #t
+              'interceptor #t 'auto-turret #t 'point-defense-drone #t 'raven-repair-drone #t
+              'adept-phase-shift #t 'disruptor-phased #t 'kd8-charge #t 'parasitic-bomb-dummy #t
+              'oracle-stasis-trap #t 'stasis-ward #t 'force-field #t 'broodling-escort #t
+              'changeling #t 'changeling-zealot #t 'changeling-marine #t
+              'changeling-marine-shield #t 'changeling-zergling #t 'changeling-zergling-wings #t))
+    (define creep-tumor-s
+      (hasheq 'creep-tumor #t 'creep-tumor-burrowed #t 'creep-tumor-queen #t))
+    (define caster-nonqueen-s
+      (hasheq 'infestor #t 'infestor-burrowed #t 'viper #t 'high-templar #t
+              'archon #t 'lurker #t 'lurker-burrowed #t 'brood-lord #t))
     ;; Exact SC2 LotV supply costs (sc2-constant)
     (define sup-tbl
       (hasheq
@@ -286,6 +421,10 @@
     (define all-syms (make-hasheq))
     (for ([tbl (in-list (list worker-s queen-s transport-s det-u-s det-b-s caster-s non-combat-s
                               air-s cloak-s th-s upg-th-s gas-s prod-s tech-s sdef-s t-bldg-s
+                              true-worker-s non-combat-scout-s untargetable-s no-weapon-s
+                              anti-air-s combat-air-s ground-atk-air-s capital-air-s siege-s
+                              cloak-threat-s camp-bldg-s drop-threat-s enemy-prod-bldg-s
+                              combat-excluded-s creep-tumor-s caster-nonqueen-s
                               sup-tbl val-tbl))])
       (for ([k (in-hash-keys tbl)])
         (hash-set! all-syms k #t)))
@@ -309,7 +448,23 @@
                (if (hash-ref tech-s canon #f) FLAG-TECH-BLDG 0)
                (if (hash-ref sdef-s canon #f) FLAG-STATIC-DEF 0)
                (if (hash-ref det-b-s canon #f) FLAG-DETECTOR-BLDG 0)
-               (if (hash-ref t-bldg-s canon #f) FLAG-TRANSFUSE-BLDG 0)))
+               (if (hash-ref t-bldg-s canon #f) FLAG-TRANSFUSE-BLDG 0)
+               (if (hash-ref true-worker-s canon #f) FLAG-TRUE-WORKER 0)
+               (if (hash-ref non-combat-scout-s canon #f) FLAG-NON-COMBAT-SCOUT 0)
+               (if (hash-ref untargetable-s canon #f) FLAG-UNTARGETABLE 0)
+               (if (hash-ref no-weapon-s canon #f) FLAG-NO-WEAPON 0)
+               (if (hash-ref anti-air-s canon #f) FLAG-ANTI-AIR 0)
+               (if (hash-ref combat-air-s canon #f) FLAG-COMBAT-AIR 0)
+               (if (hash-ref ground-atk-air-s canon #f) FLAG-GROUND-ATK-AIR 0)
+               (if (hash-ref capital-air-s canon #f) FLAG-CAPITAL-AIR 0)
+               (if (hash-ref siege-s canon #f) FLAG-SIEGE 0)
+               (if (hash-ref cloak-threat-s canon #f) FLAG-CLOAK-THREAT-SYM 0)
+               (if (hash-ref camp-bldg-s canon #f) FLAG-CAMP-BLDG 0)
+               (if (hash-ref drop-threat-s canon #f) FLAG-DROP-THREAT 0)
+               (if (hash-ref enemy-prod-bldg-s canon #f) FLAG-ENEMY-PROD-BLDG 0)
+               (if (hash-ref combat-excluded-s canon #f) FLAG-COMBAT-EXCLUDED 0)
+               (if (hash-ref creep-tumor-s canon #f) FLAG-CREEP-TUMOR 0)
+               (if (hash-ref caster-nonqueen-s canon #f) FLAG-CASTER-NONQUEEN 0)))
       (fp-sym-meta canon fl
                    (hash-ref sup-tbl canon #f)
                    (hash-ref val-tbl canon #f)))
@@ -327,12 +482,36 @@
 
 ;; Packed spatial entry: eliminates hash lookups inside spatial queries.
 (struct fp-entry
-  (tag x y val sup air? bldg? sym unit)
+  (tag x y val sup air? bldg? sym unit flags)
   #:transparent)
 
 ;; 4.0t fixnum-keyed spatial grid with parallel flat vector for large-radius fallback.
 (struct spatial-grid
   (cell-size inv-cell-size cells entries count)
+  #:transparent)
+
+;; Canonical single-pass per-frame threat summary (proxy/cloak/air/siege/worker-rush/drop).
+(struct threat-summary
+  (cloak?
+   cloak-unit-cnt
+   cloak-bldg-cnt
+   air-combat-cnt
+   ground-atk-air-cnt
+   capital-air-cnt
+   capital-air?
+   siege-cnt
+   siege?
+   worker-rush-cnt
+   worker-rush?
+   drop-cnt
+   drop?
+   proxy-bldg-cnt
+   proxy?
+   enemy-prod-bldg-cnt
+   enemy-gas-bldg-cnt
+   enemy-aa-cnt
+   enemy-caster-nonqueen?
+   ally-bldg-under-attack?)
   #:transparent)
 
 ;; Unified Layer 1 per-frame perception snapshot.
@@ -362,6 +541,8 @@
    ally-prod-bldgs
    ally-tech-bldgs
    ally-static-def
+   ally-in-prog-bldgs
+   dying-in-progress-bldgs
    ;; Pre-classified enemy partitions
    enemy-combat-units
    enemy-ground-combat
@@ -396,6 +577,7 @@
    enemies-within-38-of-th
    nearest-enemy-to-own-th-dist
    softest-enemy-base-hint
+   threat-summary
    ;; Per-frame lazy splash-safety memo table (`(enemy-tag, r-centi) -> Boolean`)
    splash-safe-cache)
   #:transparent)
@@ -470,23 +652,58 @@
      (define v2 (hash-ref u 'shields #f))
      (if v2 (fast-fl v2 0.0) 0.0)]))
 
+(define (extract-max-shield u)
+  (define v (hash-ref u 'max-shield #f))
+  (cond
+    [(flonum? v) v]
+    [v (fast-fl v 0.0)]
+    [else
+     (define v2 (or (hash-ref u 'shield-max #f) (hash-ref u 'max-shields #f)))
+     (if v2 (fast-fl v2 0.0) 0.0)]))
+
+(define (extract-build-progress u)
+  (define bp (hash-ref u 'build-progress #f))
+  (cond
+    [(flonum? bp) bp]
+    [bp (fast-fl bp 1.0)]
+    [(eq? (hash-ref u 'under-construction #f) #t) 0.5]
+    [(eq? (hash-ref u 'is-completed #t) #f) 0.5]
+    [else
+     (define bp2 (hash-ref u 'build_progress #f))
+     (if bp2 (fast-fl bp2 1.0) 1.0)]))
+
 (define (unit-completed-fast? u)
   (define bp (hash-ref u 'build-progress #f))
   (cond
     [(flonum? bp) (fl>= bp 0.999)]
     [bp (fl>= (fast-fl bp 1.0) 0.999)]
+    [(eq? (hash-ref u 'under-construction #f) #t) #f]
     [(eq? (hash-ref u 'is-completed #t) #f) #f]
     [else
      (define bp2 (hash-ref u 'build_progress #f))
      (if bp2 (fl>= (fast-fl bp2 1.0) 0.999) #t)]))
 
-(define (unit-cloaked-extra? u)
-  (or (eq? (hash-ref u 'cloaked #f) #t)
-      (eq? (hash-ref u 'burrowed #f) #t)
-      (eq? (hash-ref u 'is-cloaked #f) #t)
-      (eq? (hash-ref u 'is-burrowed #f) #t)
-      (let ([cs (or (hash-ref u 'cloak #f) (hash-ref u 'cloak-state #f))])
-        (and (exact-integer? cs) (or (= cs 1) (= cs 2) (= cs 4))))))
+(define (unit-hallucination? u)
+  (or (eq? (hash-ref u 'hallucination #f) #t)
+      (eq? (hash-ref u 'is-hallucination #f) #t)
+      (eq? (hash-ref u 'hallucination? #f) #t)))
+
+;; Returns 0 (none), 1 (CloakState=4), or 2 (active cloak/burrow/shimmer).
+(define (unit-cloaked-level u)
+  (cond
+    [(or (eq? (hash-ref u 'cloaked #f) #t)
+         (eq? (hash-ref u 'burrowed #f) #t)
+         (eq? (hash-ref u 'is-cloaked #f) #t)
+         (eq? (hash-ref u 'is-burrowed #f) #t)
+         (eqv? (hash-ref u 'display-type 1) 3))
+     2]
+    [else
+     (define cs (or (hash-ref u 'cloak #f) (hash-ref u 'cloak-state #f)))
+     (cond
+       [(not cs) 0]
+       [(or (eqv? cs 1) (eqv? cs 2) (eq? cs 'cloaked) (eq? cs 'cloaked-detected)) 2]
+       [(eqv? cs 4) 1]
+       [else 0])]))
 
 (define (hash-inc! ht k)
   (hash-set! ht k (fx+ (hash-ref ht k 0) 1)))
@@ -553,6 +770,191 @@
              (when (fl<= d2 r2)
                (proc e d2)))
            (loop-v (fx+ i 1))))])))
+
+;; Short-circuiting existential spatial query: returns `#t` on first matching entry within `<= radius`.
+(define (fp-grid-ormap-within grid x y radius pred #:include-bldgs? [include-bldgs? #t])
+  (define cnt (spatial-grid-count grid))
+  (cond
+    [(fx<= cnt 0) #f]
+    [else
+     (define fx0 (if (flonum? x) x (fast-fl x 0.0)))
+     (define fy0 (if (flonum? y) y (fast-fl y 0.0)))
+     (define fr  (flmax 0.0 (if (flonum? radius) radius (fast-fl radius 0.0))))
+     (define r2  (fl* fr fr))
+     (define gx0 (fl->fx (flfloor (fl* (fl- fx0 fr) FP-GRID-INV-CELL-SIZE))))
+     (define gx1 (fl->fx (flfloor (fl* (fl+ fx0 fr) FP-GRID-INV-CELL-SIZE))))
+     (define gy0 (fl->fx (flfloor (fl* (fl- fy0 fr) FP-GRID-INV-CELL-SIZE))))
+     (define gy1 (fl->fx (flfloor (fl* (fl+ fy0 fr) FP-GRID-INV-CELL-SIZE))))
+     (define ncells (fx* (fx+ (fx- gx1 gx0) 1) (fx+ (fx- gy1 gy0) 1)))
+     (cond
+       [(fx<= ncells (fxmax 16 (fxquotient cnt 2)))
+        (define cells (spatial-grid-cells grid))
+        (let loop-x ([gx gx0])
+          (cond
+            [(fx> gx gx1) #f]
+            [else
+             (define base-k (fx* (fx+ gx 1024) 2048))
+             (or (let loop-y ([gy gy0])
+                   (cond
+                     [(fx> gy gy1) #f]
+                     [else
+                      (define bucket (hash-ref cells (fx+ base-k (fx+ gy 1024)) '()))
+                      (or (let loop-b ([bs bucket])
+                            (cond
+                              [(null? bs) #f]
+                              [else
+                               (define e (car bs))
+                               (if (and (or include-bldgs? (not (fp-entry-bldg? e)))
+                                        (let* ([dx (fl- (fp-entry-x e) fx0)]
+                                               [dy (fl- (fp-entry-y e) fy0)]
+                                               [d2 (fl+ (fl* dx dx) (fl* dy dy))])
+                                          (and (fl<= d2 r2) (pred e d2))))
+                                   #t
+                                   (loop-b (cdr bs)))]))
+                          (loop-y (fx+ gy 1)))]))
+                 (loop-x (fx+ gx 1)))]))]
+       [else
+        (define entries (spatial-grid-entries grid))
+        (let loop-v ([i 0])
+          (cond
+            [(fx>= i cnt) #f]
+            [else
+             (define e (vector-ref entries i))
+             (if (and (or include-bldgs? (not (fp-entry-bldg? e)))
+                      (let* ([dx (fl- (fp-entry-x e) fx0)]
+                             [dy (fl- (fp-entry-y e) fy0)]
+                             [d2 (fl+ (fl* dx dx) (fl* dy dy))])
+                        (and (fl<= d2 r2) (pred e d2))))
+                 #t
+                 (loop-v (fx+ i 1)))]))])]))
+
+;; =============================================================================
+;; 4b. High-Level SpatialGrid-Backed Tactical & Base Queries (Zero Hash Lookups)
+;; =============================================================================
+
+(define (fp-entry-combat? e)
+  (and (not (fp-entry-bldg? e))
+       (fx= (fxand (fp-entry-flags e) MASK-ENEMY-COMBAT-EXCL) 0)))
+
+(define (fp-entry-true-worker? e)
+  (and (not (fp-entry-bldg? e))
+       (fx> (fxand (fp-entry-flags e) FLAG-TRUE-WORKER) 0)))
+
+(define (fp-entry-anti-air? e)
+  (fx> (fxand (fp-entry-flags e) FLAG-ANTI-AIR) 0))
+
+(define (fp-entry-non-combat-scout? e)
+  (fx> (fxand (fp-entry-flags e) FLAG-NON-COMBAT-SCOUT) 0))
+
+;; True iff any targetable enemy combat unit OR >= min-rush-workers non-hallucination enemy workers
+;; lie within `radius` of `(px, py)` (O(1) local spatial-grid lookup).
+(define (fp-enemy-hostile-near? fp px py [radius 16.0] #:min-rush-workers [min-workers 5])
+  (define grid (frame-perception-enemy-all-grid fp))
+  (define min-w (fast-int min-workers 5))
+  (define w-cnt 0)
+  (fp-grid-ormap-within
+   grid px py radius
+   (lambda (e _d2)
+     (define fl (fp-entry-flags e))
+     (cond
+       [(fx= (fxand fl MASK-HOSTILE-COMBAT-EXCL) 0) #t]
+       [(and (fx> (fxand fl FLAG-TRUE-WORKER) 0)
+             (fx= (fxand fl FLAG-HALLUCINATION) 0))
+        (set! w-cnt (fx+ w-cnt 1))
+        (fx>= w-cnt min-w)]
+       [else #f]))
+   #:include-bldgs? #f))
+
+;; True iff any targetable enemy unit with a weapon (excl. scouts/dummies) lies within `radius`.
+(define (fp-enemy-weapon-attacker-within? fp bx by radius)
+  (fp-grid-ormap-within
+   (frame-perception-enemy-all-grid fp) bx by radius
+   (lambda (e _d2)
+     (fx= (fxand (fp-entry-flags e) MASK-WEAPON-ATK-EXCL) 0))
+   #:include-bldgs? #f))
+
+;; Sum of combat unit supply (`max(0.5, sup)`) within `radius` of `(bx, by)` for enemy or ally units.
+(define (fp-combat-supply-within fp bx by radius enemy?)
+  (define grid (if enemy?
+                   (frame-perception-enemy-all-grid fp)
+                   (frame-perception-ally-all-grid fp)))
+  (define sup 0.0)
+  (fp-grid-for-each-within
+   grid bx by radius
+   (lambda (e _d2)
+     (define fl (fp-entry-flags e))
+     (when (if enemy?
+               (fx= (fxand fl MASK-ENEMY-SUP-EXCL) 0)
+               (or (fx> (fxand fl FLAG-QUEEN) 0)
+                   (fx= (fxand fl MASK-ENEMY-COMBAT-EXCL) 0)))
+       (set! sup (fl+ sup (flmax 0.5 (fp-entry-sup e))))))
+   #:include-bldgs? #f)
+  sup)
+
+;; True iff any active non-hallucination enemy combat unit lies within `radius` of `(x, y)`.
+(define (fp-active-enemy-combat-within? fp x y radius)
+  (fp-grid-ormap-within
+   (frame-perception-enemy-all-grid fp) x y radius
+   (lambda (e _d2)
+     (fx= (fxand (fp-entry-flags e) MASK-ENEMY-COMBAT-EXCL) 0))
+   #:include-bldgs? #f))
+
+;; True iff any enemy camp building (TH/static def) or active enemy combat unit lies within `radius`.
+(define (fp-pad-contested? fp px py [radius 11.5])
+  (fp-grid-ormap-within
+   (frame-perception-enemy-all-grid fp) px py radius
+   (lambda (e _d2)
+     (define fl (fp-entry-flags e))
+     (if (fp-entry-bldg? e)
+         (fx> (fxand fl FLAG-CAMP-BLDG) 0)
+         (fx= (fxand fl MASK-ENEMY-COMBAT-EXCL) 0)))
+   #:include-bldgs? #t))
+
+;; Returns `(values camp-bldg? enemy-combat-cnt ally-combat-cnt)` for Bayesian pad-camped posterior
+;; in two O(1)-cell spatial grid queries (replaces 3 full-list O(N) scans).
+(define (fp-pad-contest-metrics fp px py [radius 11.5] [ally-radius 14.0])
+  (define camp-bldg? #f)
+  (define enemy-cnt 0)
+  (define ally-cnt 0)
+  (fp-grid-for-each-within
+   (frame-perception-enemy-all-grid fp) px py radius
+   (lambda (e _d2)
+     (define fl (fp-entry-flags e))
+     (cond
+       [(fp-entry-bldg? e)
+        (when (fx> (fxand fl FLAG-CAMP-BLDG) 0)
+          (set! camp-bldg? #t))]
+       [(fx= (fxand fl MASK-ENEMY-COMBAT-EXCL) 0)
+        (set! enemy-cnt (fx+ enemy-cnt 1))]))
+   #:include-bldgs? #t)
+  (fp-grid-for-each-within
+   (frame-perception-ally-all-grid fp) px py ally-radius
+   (lambda (e _d2)
+     (when (fx= (fxand (fp-entry-flags e) MASK-ALLY-DONE-COMBAT-EXCL) 0)
+       (set! ally-cnt (fx+ ally-cnt 1))))
+   #:include-bldgs? #f)
+  (values camp-bldg? enemy-cnt ally-cnt))
+
+;; True iff any enemy anti-air unit or static AA building lies within `radius` of `(x, y)`.
+(define (fp-enemy-aa-within? fp x y radius #:include-bldgs? [include-bldgs? #t])
+  (fp-grid-ormap-within
+   (frame-perception-enemy-all-grid fp) x y radius
+   (lambda (e _d2) (fx> (fxand (fp-entry-flags e) FLAG-ANTI-AIR) 0))
+   #:include-bldgs? include-bldgs?))
+
+;; True iff any ally unit (or building when `include-bldgs?`) lies within `radius` of `(x, y)`.
+(define (fp-ally-within? fp x y radius #:include-bldgs? [include-bldgs? #f])
+  (fp-grid-ormap-within
+   (frame-perception-ally-all-grid fp) x y radius
+   (lambda (_e _d2) #t)
+   #:include-bldgs? include-bldgs?))
+
+;; True iff any enemy unit (or building when `include-bldgs?`) lies within `radius` of `(x, y)`.
+(define (fp-enemy-within? fp x y radius #:include-bldgs? [include-bldgs? #t])
+  (fp-grid-ormap-within
+   (frame-perception-enemy-all-grid fp) x y radius
+   (lambda (_e _d2) #t)
+   #:include-bldgs? include-bldgs?))
 
 (define (fp-grid-query-radius grid x y radius #:include-bldgs? [include-bldgs? #t])
   (define acc '())
@@ -777,8 +1179,11 @@
   (define ally-prod-bldgs-rev '())
   (define ally-tech-bldgs-rev '())
   (define ally-static-def-rev '())
+  (define ally-in-prog-bldgs-rev '())
+  (define dying-in-prog-rev '())
   (define ally-upgraded-th? #f)
   (define ally-bldg-alive-cnt 0)
+  (define ally-bldg-under-attack? #f)
 
   (define enemy-combat-rev '())
   (define enemy-ground-combat-rev '())
@@ -788,6 +1193,20 @@
   (define enemy-cloaked-rev '())
   (define enemy-ths-rev '())
   (define enemy-bldg-alive-cnt 0)
+
+  ;; Single-pass canonical threat-summary accumulators (zero extra loops).
+  (define ts-cloak-unit-cnt 0)
+  (define ts-cloak-bldg-cnt 0)
+  (define ts-air-combat-cnt 0)
+  (define ts-ground-atk-air-cnt 0)
+  (define ts-capital-air-cnt 0)
+  (define ts-siege-cnt 0)
+  (define ts-drop-cnt 0)
+  (define ts-proxy-bldg-cnt 0)
+  (define ts-enemy-prod-bldg-cnt 0)
+  (define ts-enemy-gas-bldg-cnt 0)
+  (define ts-enemy-aa-cnt 0)
+  (define ts-enemy-caster-nonqueen? #f)
 
   (define ally-army-supply 0.0)
   (define ally-army-val 0.0)
@@ -807,10 +1226,14 @@
           (define sym (fp-sym-meta-canon meta))
           (define fl (fp-sym-meta-flags meta))
           (define done? (unit-completed-fast? u))
-          (define rx (hash-ref u 'x 0.0))
-          (define ry (hash-ref u 'y 0.0))
-          (define x (if (flonum? rx) rx (fast-fl rx 0.0)))
-          (define y (if (flonum? ry) ry (fast-fl ry 0.0)))
+          (define hall? (unit-hallucination? u))
+          (define efl0 (if hall? (fxior fl FLAG-HALLUCINATION) fl))
+          (define efl (if done? efl0 (fxior efl0 FLAG-IN-PROGRESS)))
+          (define rx (hash-ref u 'x #f))
+          (define ry (hash-ref u 'y #f))
+          (define has-xy? (and (real? rx) (real? ry)))
+          (define x (if has-xy? (if (flonum? rx) rx (fast-fl rx 0.0)) 0.0))
+          (define y (if has-xy? (if (flonum? ry) ry (fast-fl ry 0.0)) 0.0))
           (define air? (or (fx> (fxand fl FLAG-AIR) 0)
                            (eq? (hash-ref u 'flying? #f) #t)
                            (eq? (hash-ref u 'is-flying #f) #t)))
@@ -822,12 +1245,13 @@
           (if done?
               (hash-inc! ally-counts sym)
               (hash-inc! ally-in-prog-counts sym))
-          (define entry (fp-entry tag x y val sup air? #f sym u))
-          (grid-insert! ally-all-cells x y entry)
-          (set! ally-all-rev (cons entry ally-all-rev))
-          (unless air?
-            (grid-insert! ally-ground-cells x y entry)
-            (set! ally-ground-rev (cons entry ally-ground-rev)))
+          (when has-xy?
+            (define entry (fp-entry tag x y val sup air? #f sym u efl))
+            (grid-insert! ally-all-cells x y entry)
+            (set! ally-all-rev (cons entry ally-all-rev))
+            (unless air?
+              (grid-insert! ally-ground-cells x y entry)
+              (set! ally-ground-rev (cons entry ally-ground-rev))))
           (define is-worker? (fx> (fxand fl FLAG-WORKER) 0))
           (when is-worker?
             (set! ally-workers-rev (cons u ally-workers-rev)))
@@ -858,7 +1282,7 @@
       (loop-au (cdr us))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Pass 1b: Ally Buildings (single linear pass)
+  ;; Pass 1b: Ally Buildings (single linear pass + dying in-progress pre-collect)
   ;; ---------------------------------------------------------------------------
   (let loop-ab ([bs ally-bldgs])
     (when (pair? bs)
@@ -871,24 +1295,43 @@
           (define sym (fp-sym-meta-canon meta))
           (define fl (fp-sym-meta-flags meta))
           (define done? (unit-completed-fast? b))
-          (define rx (hash-ref b 'x 0.0))
-          (define ry (hash-ref b 'y 0.0))
-          (define x (if (flonum? rx) rx (fast-fl rx 0.0)))
-          (define y (if (flonum? ry) ry (fast-fl ry 0.0)))
+          (define rx (hash-ref b 'x #f))
+          (define ry (hash-ref b 'y #f))
+          (define has-xy? (and (real? rx) (real? ry)))
+          (define x (if has-xy? (if (flonum? rx) rx (fast-fl rx 0.0)) 0.0))
+          (define y (if has-xy? (if (flonum? ry) ry (fast-fl ry 0.0)) 0.0))
           (define air? (or (fx> (fxand fl FLAG-AIR) 0)
                            (eq? (hash-ref b 'flying? #f) #t)
                            (eq? (hash-ref b 'is-flying #f) #t)))
           (define val (or (fp-sym-meta-val meta) 0.0))
           (set! ally-bldg-alive-cnt (fx+ ally-bldg-alive-cnt 1))
+          (when (and (not ally-bldg-under-attack?) (eq? (hash-ref b 'under-attack #f) #t))
+            (set! ally-bldg-under-attack? #t))
           (when (> tag 0)
             (hash-set! ally-by-tag tag b))
           (hash-inc! ally-total-counts sym)
-          (if done?
-              (hash-inc! ally-counts sym)
-              (hash-inc! ally-in-prog-counts sym))
-          (define entry (fp-entry tag x y val 0.0 air? #t sym b))
-          (grid-insert! ally-all-cells x y entry)
-          (set! ally-all-rev (cons entry ally-all-rev))
+          (cond
+            [done?
+             (hash-inc! ally-counts sym)]
+            [else
+             (hash-inc! ally-in-prog-counts sym)
+             (set! ally-in-prog-bldgs-rev (cons b ally-in-prog-bldgs-rev))
+             ;; Pre-collect critically damaged in-progress buildings for O(1) save-cancel scans.
+             (define bp (extract-build-progress b))
+             (when (and (fl> bp 0.01) (fl< bp 0.999))
+               (define hull-present? (hash-has-key? b 'hull-hp))
+               (define bhp (if (fl>= hp 0.0) hp 100.0))
+               (define bmhp (let ([m (extract-max-hp b)]) (if (fl> m 0.0) m 500.0)))
+               (define bsh (if hull-present? 0.0 (flmax 0.0 (extract-shield b))))
+               (define bmsh (if hull-present? 0.0 (flmax 0.0 (extract-max-shield b))))
+               (define vit (fl/ (fl+ bhp bsh) (flmax 1.0 (fl+ bmhp bmsh))))
+               (define exp-vit (fl+ 0.10 (fl* 0.90 bp))) ; physics: SC2 building ramps 10%->100% vitality
+               (when (fl< vit (fl* 0.35 exp-vit)) ; physics: critically damaged (<35% expected vitality)
+                 (set! dying-in-prog-rev (cons b dying-in-prog-rev))))])
+          (when has-xy?
+            (define entry (fp-entry tag x y val 0.0 air? #t sym b fl))
+            (grid-insert! ally-all-cells x y entry)
+            (set! ally-all-rev (cons entry ally-all-rev)))
           (when (fx> (fxand fl FLAG-TH) 0)
             (set! ally-ths-rev (cons b ally-ths-rev))
             (when done?
@@ -919,14 +1362,20 @@
   (define th-cnt (length ally-ths))
   (define th-xs (make-flvector th-cnt 0.0))
   (define th-ys (make-flvector th-cnt 0.0))
-  (let loop-th ([ts ally-ths] [i 0])
-    (when (pair? ts)
-      (define th (car ts))
-      (define rx (hash-ref th 'x 0.0))
-      (define ry (hash-ref th 'y 0.0))
-      (flvector-set! th-xs i (if (flonum? rx) rx (fast-fl rx 0.0)))
-      (flvector-set! th-ys i (if (flonum? ry) ry (fast-fl ry 0.0)))
-      (loop-th (cdr ts) (fx+ i 1))))
+  (define th-xy-cnt
+    (let loop-th ([ts ally-ths] [i 0])
+      (cond
+        [(null? ts) i]
+        [else
+         (define th (car ts))
+         (define rx (hash-ref th 'x #f))
+         (define ry (hash-ref th 'y #f))
+         (if (and (real? rx) (real? ry))
+             (begin
+               (flvector-set! th-xs i (if (flonum? rx) rx (fast-fl rx 0.0)))
+               (flvector-set! th-ys i (if (flonum? ry) ry (fast-fl ry 0.0)))
+               (loop-th (cdr ts) (fx+ i 1)))
+             (loop-th (cdr ts) i))])))
 
   ;; Canonical home-perimeter threat accumulators (computed in the SAME enemy pass!).
   (define near-14? #f)
@@ -941,7 +1390,7 @@
   (define worker-min-th-d2 +inf.0)
 
   ;; ---------------------------------------------------------------------------
-  ;; Pass 1c: Enemy Units (single linear pass + home-perimeter evaluation)
+  ;; Pass 1c: Enemy Units (single linear pass + home-perimeter + threat summary)
   ;; ---------------------------------------------------------------------------
   (let loop-eu ([us enemy-units])
     (when (pair? us)
@@ -953,10 +1402,13 @@
           (define meta (extract-meta u))
           (define sym (fp-sym-meta-canon meta))
           (define fl (fp-sym-meta-flags meta))
-          (define rx (hash-ref u 'x 0.0))
-          (define ry (hash-ref u 'y 0.0))
-          (define x (if (flonum? rx) rx (fast-fl rx 0.0)))
-          (define y (if (flonum? ry) ry (fast-fl ry 0.0)))
+          (define hall? (unit-hallucination? u))
+          (define efl (if hall? (fxior fl FLAG-HALLUCINATION) fl))
+          (define rx (hash-ref u 'x #f))
+          (define ry (hash-ref u 'y #f))
+          (define has-xy? (and (real? rx) (real? ry)))
+          (define x (if has-xy? (if (flonum? rx) rx (fast-fl rx 0.0)) 0.0))
+          (define y (if has-xy? (if (flonum? ry) ry (fast-fl ry 0.0)) 0.0))
           (define air? (or (fx> (fxand fl FLAG-AIR) 0)
                            (eq? (hash-ref u 'flying? #f) #t)
                            (eq? (hash-ref u 'is-flying #f) #t)))
@@ -965,18 +1417,35 @@
           (when (> tag 0)
             (hash-set! enemy-by-tag tag u))
           (hash-inc! enemy-counts sym)
-          (define entry (fp-entry tag x y val sup air? #f sym u))
-          (grid-insert! enemy-all-cells x y entry)
-          (set! enemy-all-rev (cons entry enemy-all-rev))
-          (unless air?
-            (grid-insert! enemy-ground-cells x y entry)
-            (set! enemy-ground-rev (cons entry enemy-ground-rev)))
+          (when has-xy?
+            (define entry (fp-entry tag x y val sup air? #f sym u efl))
+            (grid-insert! enemy-all-cells x y entry)
+            (set! enemy-all-rev (cons entry enemy-all-rev))
+            (unless air?
+              (grid-insert! enemy-ground-cells x y entry)
+              (set! enemy-ground-rev (cons entry enemy-ground-rev))))
+          ;; Single-pass threat-summary bitmask counters (zero extra loops)
+          (when (fx> (fxand fl FLAG-COMBAT-AIR) 0)
+            (unless hall?
+              (set! ts-air-combat-cnt (fx+ ts-air-combat-cnt 1))
+              (when (fx> (fxand fl FLAG-GROUND-ATK-AIR) 0)
+                (set! ts-ground-atk-air-cnt (fx+ ts-ground-atk-air-cnt 1)))
+              (when (fx> (fxand fl FLAG-CAPITAL-AIR) 0)
+                (set! ts-capital-air-cnt (fx+ ts-capital-air-cnt 1)))))
+          (when (and (not hall?) (fx> (fxand fl FLAG-SIEGE) 0))
+            (set! ts-siege-cnt (fx+ ts-siege-cnt 1)))
+          (when (and (not hall?) (fx> (fxand fl FLAG-DROP-THREAT) 0))
+            (set! ts-drop-cnt (fx+ ts-drop-cnt 1)))
+          (when (and (not hall?) (fx> (fxand fl FLAG-ANTI-AIR) 0))
+            (set! ts-enemy-aa-cnt (fx+ ts-enemy-aa-cnt 1)))
+          (when (and (not ts-enemy-caster-nonqueen?) (not hall?) (fx> (fxand fl FLAG-CASTER-NONQUEEN) 0))
+            (set! ts-enemy-caster-nonqueen? #t))
           (when (fx> (fxand fl FLAG-WORKER) 0)
             (set! enemy-workers-rev (cons u enemy-workers-rev))
-            (when (fx> th-cnt 0)
+            (when (and has-xy? (fx> th-xy-cnt 0) (not hall?))
               (define w-best-d2
                 (let loop-wd ([i 0] [m +inf.0])
-                  (if (fx= i th-cnt)
+                  (if (fx= i th-xy-cnt)
                       m
                       (let* ([dx (fl- x (flvector-ref th-xs i))]
                              [dy (fl- y (flvector-ref th-ys i))]
@@ -992,8 +1461,13 @@
                     (set! worker-near-14? #t))))))
           (when (fx> (fxand fl FLAG-DETECTOR-UNIT) 0)
             (set! enemy-detectors-rev (cons u enemy-detectors-rev)))
-          (when (or (fx> (fxand fl FLAG-CLOAKED) 0) (unit-cloaked-extra? u))
+          (define clk-lvl (unit-cloaked-level u))
+          (when (or (fx> (fxand fl FLAG-CLOAKED) 0) (fx> clk-lvl 0))
             (set! enemy-cloaked-rev (cons u enemy-cloaked-rev)))
+          (when (and (fx= (fxand fl FLAG-CREEP-TUMOR) 0)
+                     (or (fx> (fxand fl FLAG-CLOAK-THREAT-SYM) 0)
+                         (fx>= clk-lvl 2)))
+            (set! ts-cloak-unit-cnt (fx+ ts-cloak-unit-cnt 1)))
           (when (fx= (fxand fl FLAG-NON-COMBAT) 0)
             (set! enemy-combat-rev (cons u enemy-combat-rev))
             (if air?
@@ -1001,10 +1475,10 @@
                 (set! enemy-ground-combat-rev (cons u enemy-ground-combat-rev)))
             (set! enemy-visible-army-val (fl+ enemy-visible-army-val val))
             ;; Evaluate distance to closest own TownHall in the same pass!
-            (when (fx> th-cnt 0)
+            (when (and has-xy? (fx> th-xy-cnt 0))
               (define best-d2
                 (let loop-d ([i 0] [m +inf.0])
-                  (if (fx= i th-cnt)
+                  (if (fx= i th-xy-cnt)
                       m
                       (let* ([dx (fl- x (flvector-ref th-xs i))]
                              [dy (fl- y (flvector-ref th-ys i))]
@@ -1037,7 +1511,7 @@
     (set! within-38-rev (append worker-within-38-rev within-38-rev)))
 
   ;; ---------------------------------------------------------------------------
-  ;; Pass 1d: Enemy Buildings (single linear pass)
+  ;; Pass 1d: Enemy Buildings (single linear pass + proxy/tech threat summary)
   ;; ---------------------------------------------------------------------------
   (let loop-eb ([bs enemy-bldgs])
     (when (pair? bs)
@@ -1049,10 +1523,11 @@
           (define meta (extract-meta b))
           (define sym (fp-sym-meta-canon meta))
           (define fl (fp-sym-meta-flags meta))
-          (define rx (hash-ref b 'x 0.0))
-          (define ry (hash-ref b 'y 0.0))
-          (define x (if (flonum? rx) rx (fast-fl rx 0.0)))
-          (define y (if (flonum? ry) ry (fast-fl ry 0.0)))
+          (define rx (hash-ref b 'x #f))
+          (define ry (hash-ref b 'y #f))
+          (define has-xy? (and (real? rx) (real? ry)))
+          (define x (if has-xy? (if (flonum? rx) rx (fast-fl rx 0.0)) 0.0))
+          (define y (if has-xy? (if (flonum? ry) ry (fast-fl ry 0.0)) 0.0))
           (define air? (or (fx> (fxand fl FLAG-AIR) 0)
                            (eq? (hash-ref b 'flying? #f) #t)
                            (eq? (hash-ref b 'is-flying #f) #t)))
@@ -1061,34 +1536,50 @@
           (when (> tag 0)
             (hash-set! enemy-by-tag tag b))
           (hash-inc! enemy-counts sym)
-          (define entry (fp-entry tag x y val 0.0 air? #t sym b))
-          (grid-insert! enemy-all-cells x y entry)
-          (set! enemy-all-rev (cons entry enemy-all-rev))
+          (when has-xy?
+            (define entry (fp-entry tag x y val 0.0 air? #t sym b fl))
+            (grid-insert! enemy-all-cells x y entry)
+            (set! enemy-all-rev (cons entry enemy-all-rev)))
           (when (fx> (fxand fl FLAG-TH) 0)
             (set! enemy-ths-rev (cons b enemy-ths-rev)))
           (when (and (fx> (fxand fl FLAG-DETECTOR-BLDG) 0) (unit-completed-fast? b))
             (set! enemy-detectors-rev (cons b enemy-detectors-rev)))
-          ;; Nydus Worm / Nydus Canal emerging near an owned TownHall is an immediate home threat!
-          (when (and (fx> th-cnt 0) (or (eq? sym 'nydus-canal) (eq? sym 'nydus-worm)))
+          (when (fx> (fxand fl FLAG-CLOAK-THREAT-SYM) 0)
+            (set! ts-cloak-bldg-cnt (fx+ ts-cloak-bldg-cnt 1)))
+          (when (fx> (fxand fl FLAG-ENEMY-PROD-BLDG) 0)
+            (set! ts-enemy-prod-bldg-cnt (fx+ ts-enemy-prod-bldg-cnt 1)))
+          (when (fx> (fxand fl FLAG-GAS-BLDG) 0)
+            (set! ts-enemy-gas-bldg-cnt (fx+ ts-enemy-gas-bldg-cnt 1)))
+          (when (fx> (fxand fl FLAG-ANTI-AIR) 0)
+            (set! ts-enemy-aa-cnt (fx+ ts-enemy-aa-cnt 1)))
+          (when (fx> (fxand fl FLAG-DROP-THREAT) 0)
+            (set! ts-drop-cnt (fx+ ts-drop-cnt 1)))
+          ;; Proxy building near own TH (<= 38.0t) & Nydus home-perimeter threat check
+          (when (and has-xy? (fx> th-xy-cnt 0)
+                     (fx= (fxand fl (fxior FLAG-TH FLAG-GAS-BLDG)) 0))
             (define b-best-d2
               (let loop-bd ([i 0] [m +inf.0])
-                (if (fx= i th-cnt)
+                (if (fx= i th-xy-cnt)
                     m
                     (let* ([dx (fl- x (flvector-ref th-xs i))]
                            [dy (fl- y (flvector-ref th-ys i))]
                            [d2 (fl+ (fl* dx dx) (fl* dy dy))])
                       (loop-bd (fx+ i 1) (if (fl< d2 m) d2 m))))))
-            (when (fl< b-best-d2 min-th-d2)
-              (set! min-th-d2 b-best-d2))
-            (when (fl<= b-best-d2 FP-PERIM-40-SQ)
-              (set! near-40? #t)
-              (when (fl<= b-best-d2 FP-PERIM-38-SQ)
-                (set! near-38? #t)
-                (set! within-38-rev (cons b within-38-rev))
-                (when (fl<= b-best-d2 FP-PERIM-26-SQ)
-                  (set! near-26? #t)
-                  (when (fl<= b-best-d2 FP-PERIM-14-SQ)
-                    (set! near-14? #t))))))))
+            (when (fl<= b-best-d2 FP-PERIM-38-SQ)
+              (set! ts-proxy-bldg-cnt (fx+ ts-proxy-bldg-cnt 1)))
+            ;; Nydus Worm / Nydus Canal emerging near an owned TownHall is an immediate home threat!
+            (when (eq? sym 'nydus-canal)
+              (when (fl< b-best-d2 min-th-d2)
+                (set! min-th-d2 b-best-d2))
+              (when (fl<= b-best-d2 FP-PERIM-40-SQ)
+                (set! near-40? #t)
+                (when (fl<= b-best-d2 FP-PERIM-38-SQ)
+                  (set! near-38? #t)
+                  (set! within-38-rev (cons b within-38-rev))
+                  (when (fl<= b-best-d2 FP-PERIM-26-SQ)
+                    (set! near-26? #t)
+                    (when (fl<= b-best-d2 FP-PERIM-14-SQ)
+                      (set! near-14? #t)))))))))
       (loop-eb (cdr bs))))
 
   ;; Finalize grids & lists
@@ -1111,22 +1602,25 @@
          (or (fx> th-cnt 1)
              (fx> ally-bldg-alive-cnt 1)
              ally-upgraded-th?
-             (let ([tx0 (flvector-ref th-xs 0)]
-                   [ty0 (flvector-ref th-ys 0)])
-               (let loop-w ([ws ally-workers] [near-w 0])
-                 (cond
-                   [(fx>= near-w FP-HOME-ECON-MIN-WORKERS) #t]
-                   [(null? ws) #f]
-                   [else
-                    (define w (car ws))
-                    (define wx (hash-ref w 'x 0.0))
-                    (define wy (hash-ref w 'y 0.0))
-                    (define dx (fl- (if (flonum? wx) wx (fast-fl wx 0.0)) tx0))
-                    (define dy (fl- (if (flonum? wy) wy (fast-fl wy 0.0)) ty0))
-                    (loop-w (cdr ws)
-                            (if (fl<= (fl+ (fl* dx dx) (fl* dy dy)) FP-HOME-ECON-WORKER-RADIUS-SQ)
-                                (fx+ near-w 1)
-                                near-w))]))))))
+             (and (fx> th-xy-cnt 0)
+                  (let ([tx0 (flvector-ref th-xs 0)]
+                        [ty0 (flvector-ref th-ys 0)])
+                    (let loop-w ([ws ally-workers] [near-w 0])
+                      (cond
+                        [(fx>= near-w FP-HOME-ECON-MIN-WORKERS) #t]
+                        [(null? ws) #f]
+                        [else
+                         (define w (car ws))
+                         (define wx (hash-ref w 'x #f))
+                         (define wy (hash-ref w 'y #f))
+                         (if (and (real? wx) (real? wy))
+                             (let* ([dx (fl- (if (flonum? wx) wx (fast-fl wx 0.0)) tx0)]
+                                    [dy (fl- (if (flonum? wy) wy (fast-fl wy 0.0)) ty0)])
+                               (loop-w (cdr ws)
+                                       (if (fl<= (fl+ (fl* dx dx) (fl* dy dy)) FP-HOME-ECON-WORKER-RADIUS-SQ)
+                                           (fx+ near-w 1)
+                                           near-w)))
+                             (loop-w (cdr ws) near-w))])))))))
 
   ;; Softest visible enemy base hint via O(enemy-ths) local grid scan (lowest combat+static-def value).
   (define softest-hint
@@ -1136,27 +1630,51 @@
           (if (null? ets)
               best-vec
               (let* ([et (car ets)]
-                     [rx (hash-ref et 'x 0.0)]
-                     [ry (hash-ref et 'y 0.0)]
-                     [ex (if (flonum? rx) rx (fast-fl rx 0.0))]
-                     [ey (if (flonum? ry) ry (fast-fl ry 0.0))]
-                     [etag (extract-tag et)]
-                     [def-val 0.0])
-                (fp-grid-for-each-within
-                 enemy-all-grid ex ey FP-SOFTEST-BASE-DEF-RADIUS
-                 (lambda (e _d2)
-                   (define m (hash-ref FP-SYM-META (fp-entry-sym e) DEFAULT-UNIT-META))
-                   (define fl (fp-sym-meta-flags m))
-                   (cond
-                     [(fp-entry-bldg? e)
-                      (when (fx> (fxand fl FLAG-STATIC-DEF) 0)
-                        (set! def-val (fl+ def-val (fp-entry-val e))))]
-                     [(fx= (fxand fl FLAG-NON-COMBAT) 0)
-                      (set! def-val (fl+ def-val (fp-entry-val e)))]))
-                 #:include-bldgs? #t)
-                (if (fl< def-val best-def)
-                    (loop-et (cdr ets) (vector ex ey def-val etag) def-val)
+                     [rx (hash-ref et 'x #f)]
+                     [ry (hash-ref et 'y #f)])
+                (if (and (real? rx) (real? ry))
+                    (let* ([ex (if (flonum? rx) rx (fast-fl rx 0.0))]
+                           [ey (if (flonum? ry) ry (fast-fl ry 0.0))]
+                           [etag (extract-tag et)]
+                           [def-val 0.0])
+                      (fp-grid-for-each-within
+                       enemy-all-grid ex ey FP-SOFTEST-BASE-DEF-RADIUS
+                       (lambda (e _d2)
+                         (define fl (fp-entry-flags e))
+                         (cond
+                           [(fp-entry-bldg? e)
+                            (when (fx> (fxand fl FLAG-STATIC-DEF) 0)
+                              (set! def-val (fl+ def-val (fp-entry-val e))))]
+                           [(fx= (fxand fl FLAG-NON-COMBAT) 0)
+                            (set! def-val (fl+ def-val (fp-entry-val e)))]))
+                       #:include-bldgs? #t)
+                      (if (fl< def-val best-def)
+                          (loop-et (cdr ets) (vector ex ey def-val etag) def-val)
+                          (loop-et (cdr ets) best-vec best-def)))
                     (loop-et (cdr ets) best-vec best-def)))))))
+
+  (define t-summary
+    (threat-summary
+     (or (fx> ts-cloak-unit-cnt 0) (fx> ts-cloak-bldg-cnt 0))
+     ts-cloak-unit-cnt
+     ts-cloak-bldg-cnt
+     ts-air-combat-cnt
+     ts-ground-atk-air-cnt
+     ts-capital-air-cnt
+     (fx> ts-capital-air-cnt 0)
+     ts-siege-cnt
+     (fx> ts-siege-cnt 0)
+     worker-near-26-cnt
+     (fx>= worker-near-26-cnt 5)
+     ts-drop-cnt
+     (fx> ts-drop-cnt 0)
+     ts-proxy-bldg-cnt
+     (fx> ts-proxy-bldg-cnt 0)
+     ts-enemy-prod-bldg-cnt
+     ts-enemy-gas-bldg-cnt
+     ts-enemy-aa-cnt
+     ts-enemy-caster-nonqueen?
+     ally-bldg-under-attack?))
 
   ;; Fast structural cache-signature for `mc-cv` invalidation without re-scanning lists.
   (define cache-sig
@@ -1200,6 +1718,8 @@
    (reverse ally-prod-bldgs-rev)
    (reverse ally-tech-bldgs-rev)
    (reverse ally-static-def-rev)
+   (reverse ally-in-prog-bldgs-rev)
+   (reverse dying-in-prog-rev)
    enemy-combat-units
    (reverse enemy-ground-combat-rev)
    (reverse enemy-air-combat-rev)
@@ -1229,6 +1749,7 @@
    (reverse within-38-rev)
    (if (fl< min-th-d2 +inf.0) (flsqrt min-th-d2) +inf.0)
    softest-hint
+   t-summary
    (make-hasheqv)))
 
 ;; =============================================================================
@@ -1252,6 +1773,15 @@
 
 (define (fp-enemy-unit-by-tag fp tag)
   (hash-ref (frame-perception-enemy-by-tag fp) (fast-int tag 0) #f))
+
+(define (fp-threat-summary fp)
+  (frame-perception-threat-summary fp))
+
+(define (fp-dying-in-progress-bldgs fp)
+  (frame-perception-dying-in-progress-bldgs fp))
+
+(define (fp-ally-in-prog-bldgs fp)
+  (frame-perception-ally-in-prog-bldgs fp))
 
 (define (fp-has-home-economy-base? fp)
   (frame-perception-has-home-economy-base? fp))

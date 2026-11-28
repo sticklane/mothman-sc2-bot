@@ -45,8 +45,11 @@
     (define near : (Option FpEntry) (fp-grid-nearest eg 66.1 50.0 3.0))
     (define-values (cx cy csc ctag)
       (fp-best-enemy-cluster-values fp 58.0 50.0 12.0 2.0 #:ground-only? #t #:mode 'value))
+    (define ts : ThreatSummary (fp-threat-summary fp))
+    (define-values (camp-b? camp-e camp-a) (fp-pad-contest-metrics fp 60.0 50.0 11.5 14.0))
     (and (frame-perception? fp)
          (spatial-grid? eg)
+         (threat-summary? ts)
          (= (frame-perception-frame fp) 500)
          (eq? (frame-perception-race fp) 'Terran)
          (= (fp-ally-count fp 'marine) 1)
@@ -55,6 +58,18 @@
          (fp-has-home-economy-base? fp)
          (fp-enemy-near-th-38? fp)
          (not (fp-enemy-near-th-14? fp))
+         (null? (fp-dying-in-progress-bldgs fp))
+         (not (threat-summary-cloak? ts))
+         (= (threat-summary-air-combat-cnt ts) 0)
+         (fp-enemy-hostile-near? fp 60.0 50.0 12.0)
+         (fp-enemy-weapon-attacker-within? fp 60.0 50.0 8.5)
+         (= (fp-combat-supply-within fp 60.0 50.0 10.0 #t) 4.5) ;; 1 ling (0.5) + 2 roaches (4.0)
+         (= (fp-combat-supply-within fp 60.0 50.0 12.0 #f) 4.0) ;; 1 marine (1.0) + 1 tank (3.0)
+         (fp-active-enemy-combat-within? fp 60.0 50.0 10.0)
+         (fp-pad-contested? fp 60.0 50.0 11.5)
+         (not camp-b?)
+         (= camp-e 3)
+         (= camp-a 2)
          ;; 301 is a Zergling (0.5 sup) next to ally Marine (1.0 sup) -> unsafe splash (#f)
          (not (fp-enemy-splash-safe? fp 301 #:exclude-ally-tag 101))
          ;; 302 is a Roach with 0 nearby allies -> safe splash (#t)
@@ -582,7 +597,133 @@
   (check! (< build-ms 0.5)
           (format "6a. 200-supply build-frame-perception exceeded 0.5 ms/frame target: ~a ms" build-ms))
   (check! (< query-batch-ms 0.1)
-          (format "6b. 200-supply spatial query batch (30 grid + 800 splash checks) exceeded 0.1 ms target: ~a ms" query-batch-ms)))
+          (format "6b. 200-supply spatial query batch (30 grid + 800 splash checks) exceeded 0.1 ms target: ~a ms" query-batch-ms))
+
+  ;; 6c (Loop 90 Wave 1): Benchmark new SpatialGrid-backed L2/L4 queries on 200-supply snapshot
+  (define (run-l90-spatial-batch!)
+    (for ([j (in-range 10)])
+      (define qx (+ 48.0 (* 1.2 j)))
+      (define qy 42.0)
+      (fp-enemy-hostile-near? last-fp qx qy 16.0)
+      (fp-enemy-weapon-attacker-within? last-fp qx qy 8.5)
+      (fp-combat-supply-within last-fp qx qy 14.0 #t)
+      (fp-active-enemy-combat-within? last-fp qx qy 12.0)
+      (fp-pad-contested? last-fp qx qy 11.5)
+      (fp-pad-contest-metrics last-fp qx qy 11.5 14.0)))
+  (for ([_ (in-range 10)]) (run-l90-spatial-batch!))
+  (define l90-spatial-ms
+    (for/fold ([best +inf.0]) ([_ (in-range 5)])
+      (define t2 (current-inexact-milliseconds))
+      (for ([_ (in-range q-iters)]) (run-l90-spatial-batch!))
+      (min best (/ (- (current-inexact-milliseconds) t2) q-iters))))
+  (printf "200-supply L90 spatial batch (60 queries: hostile/weapon/supply/active/pad): ~a ms\n"
+          (/ (round (* l90-spatial-ms 1000.0)) 1000.0))
+  (check! (< l90-spatial-ms 0.25)
+          (format "6c. 200-supply L90 spatial query batch exceeded 0.25 ms target: ~a ms" l90-spatial-ms)))
+
+;; -----------------------------------------------------------------------------
+;; 7. Loop 90 Wave 1: `fp-threat-summary`, `fp-dying-in-progress-bldgs`, Spatial Queries
+;; -----------------------------------------------------------------------------
+(let ()
+  ;; 7a: Canonical single-pass `fp-threat-summary` across proxy/cloak/air/siege/worker-rush/drop
+  (define a-bldgs
+    (list (hasheq 'tag 8001 'type 'command-center 'x 32.0 'y 32.0 'hp 1500.0 'max-hp 1500.0 'under-attack #t)
+          (hasheq 'tag 8002 'type 'barracks 'x 38.0 'y 32.0 'hp 18.0 'max-hp 1000.0 'build-progress 0.45) ;; dying!
+          (hasheq 'tag 8003 'type 'factory 'x 42.0 'y 32.0 'hp 600.0 'max-hp 1250.0 'build-progress 0.50) ;; healthy in-prog
+          (hasheq 'tag 8004 'type 'pylon 'x 44.0 'y 32.0 'hp 15.0 'max-hp 200.0 'shield 0.0 'max-shield 200.0 'build-progress 0.45) ;; dying shield-inclusive!
+          (hasheq 'tag 8005 'type 'pylon 'x 46.0 'y 32.0 'hp 15.0 'max-hp 200.0 'shield 180.0 'max-shield 200.0 'build-progress 0.45) ;; shield saves it!
+          (hasheq 'tag 8006 'type 'pylon 'x 48.0 'y 32.0 'hp 15.0 'max-hp 200.0 'hull-hp 15.0 'shield 180.0 'max-shield 200.0 'build-progress 0.45))) ;; hull-hp ignores shield -> dying!
+  (define a-units
+    (list (hasheq 'tag 8101 'type 'marine 'x 60.0 'y 32.0 'hp 45.0 'max-hp 45.0)
+          (hasheq 'tag 8102 'type 'queen 'x 61.0 'y 32.0 'hp 175.0 'max-hp 175.0)
+          (hasheq 'tag 8103 'type 'stalker 'x 62.0 'y 32.0 'hp 80.0 'shield 80.0 'hallucination #t) ;; excluded!
+          (hasheq 'tag 8104 'type 'zealot 'x 63.0 'y 32.0 'hp 100.0 'shield 50.0 'build-progress 0.4))) ;; warping-in!
+  (define e-units
+    (append
+     (list (hasheq 'tag 8201 'type 'banshee 'x 70.0 'y 32.0 'hp 140.0 'flying? #t 'cloaked #t)
+           (hasheq 'tag 8202 'type 'carrier 'x 75.0 'y 32.0 'hp 300.0 'shield 150.0 'flying? #t)
+           (hasheq 'tag 8203 'type 'siege-tank-sieged 'x 80.0 'y 32.0 'hp 175.0)
+           (hasheq 'tag 8204 'type 'warp-prism 'x 85.0 'y 32.0 'hp 80.0 'shield 100.0 'flying? #t)
+           (hasheq 'tag 8205 'type 'high-templar 'x 90.0 'y 32.0 'hp 40.0 'shield 40.0)
+           (hasheq 'tag 8206 'type 'creep-tumor-burrowed 'x 95.0 'y 32.0 'hp 50.0) ;; must NOT count as cloak threat!
+           (hasheq 'tag 8207 'type 'phoenix 'x 100.0 'y 32.0 'hp 120.0 'flying? #t 'hallucination #t) ;; hallucination!
+           (hasheq 'tag 8208 'type 'adept-phase-shift 'x 120.0 'y 32.0 'hp 1.0) ;; untargetable!
+           (hasheq 'tag 8209 'type 'widow-mine 'x 130.0 'y 32.0 'hp 90.0) ;; unburrowed -> no weapon!
+           (hasheq 'tag 8210 'type 'widow-mine-burrowed 'x 140.0 'y 32.0 'hp 90.0)) ;; burrowed -> weapon + cloak!
+     ;; 5 rushing enemy probes within 26t of CC (32, 32)
+     (for/list ([i (in-range 5)])
+       (hasheq 'tag (+ 8220 i) 'type 'probe 'x (+ 40.0 (* 0.5 i)) 'y 32.0 'hp 20.0 'shield 20.0))))
+  (define e-bldgs
+    (list (hasheq 'tag 8301 'type 'photon-cannon 'x 52.0 'y 32.0 'hp 150.0 'shield 150.0) ;; proxy <= 38t + camp + AA!
+          (hasheq 'tag 8302 'type 'dark-shrine 'x 150.0 'y 150.0 'hp 500.0 'shield 500.0) ;; cloak bldg!
+          (hasheq 'tag 8303 'type 'gateway 'x 152.0 'y 150.0 'hp 500.0 'shield 500.0) ;; enemy prod!
+          (hasheq 'tag 8304 'type 'assimilator 'x 154.0 'y 150.0 'hp 450.0 'shield 450.0) ;; enemy gas!
+          (hasheq 'tag 8305 'type 'robotics-support-bay 'x 156.0 'y 150.0 'hp 500.0 'shield 500.0))) ;; alias -> robotics-bay!
+
+  (define fp (build-frame-perception 900 a-units a-bldgs e-units e-bldgs #:race 'Terran))
+  (define ts (fp-threat-summary fp))
+  (define dying-tags (list->seteqv (map (lambda (b) (hash-ref b 'tag 0)) (fp-dying-in-progress-bldgs fp))))
+  (define-values (pad-b? pad-e pad-a) (fp-pad-contest-metrics fp 58.0 32.0 11.5 14.0))
+
+  (check! (and (threat-summary? ts)
+               (threat-summary-cloak? ts)
+               (= (threat-summary-cloak-unit-cnt ts) 2) ;; banshee + widow-mine-burrowed (excludes creep-tumor!)
+               (= (threat-summary-cloak-bldg-cnt ts) 1) ;; dark-shrine
+               (= (threat-summary-air-combat-cnt ts) 2) ;; banshee + carrier (excludes hallucinated phoenix!)
+               (= (threat-summary-ground-atk-air-cnt ts) 1) ;; banshee
+               (= (threat-summary-capital-air-cnt ts) 1) ;; carrier
+               (threat-summary-capital-air? ts)
+               (= (threat-summary-siege-cnt ts) 1) ;; siege-tank-sieged
+               (threat-summary-siege? ts)
+               (= (threat-summary-worker-rush-cnt ts) 5)
+               (threat-summary-worker-rush? ts)
+               (= (threat-summary-drop-cnt ts) 1) ;; warp-prism
+               (threat-summary-drop? ts)
+               (= (threat-summary-proxy-bldg-cnt ts) 1) ;; photon-cannon <= 38t
+               (threat-summary-proxy? ts)
+               (= (threat-summary-enemy-prod-bldg-cnt ts) 1) ;; gateway
+               (= (threat-summary-enemy-gas-bldg-cnt ts) 1) ;; assimilator
+               (threat-summary-enemy-caster-nonqueen? ts) ;; high-templar
+               (threat-summary-ally-bldg-under-attack? ts)
+               (= (fp-enemy-count fp 'robotics-bay) 1)) ;; robotics-support-bay alias!
+          (format "7a. fp-threat-summary mismatch: ~s" ts))
+
+  (check! (and (= (length (fp-ally-in-prog-bldgs fp)) 5)
+               (equal? dying-tags (seteqv 8002 8004 8006)))
+          (format "7b. fp-dying-in-progress-bldgs mismatch: dying=~s inprog=~a"
+                  dying-tags (length (fp-ally-in-prog-bldgs fp))))
+
+  (check! (and ;; Hostile near: 5 probes at (40..42, 32) -> #t; with min-rush-workers=6 -> #f;
+               ;; hallucinated phoenix at (100, 32) -> #f; untargetable shade at (120, 32) -> #f; banshee at (70, 32) -> #t!
+               (fp-enemy-hostile-near? fp 41.0 32.0 5.0 #:min-rush-workers 5)
+               (not (fp-enemy-hostile-near? fp 41.0 32.0 5.0 #:min-rush-workers 6))
+               (not (fp-enemy-hostile-near? fp 100.0 32.0 4.0))
+               (not (fp-enemy-hostile-near? fp 120.0 32.0 4.0))
+               (fp-enemy-hostile-near? fp 70.0 32.0 4.0)
+               ;; Weapon attacker: probes at (41, 32) -> #t; shade at (120, 32) -> #f;
+               ;; unburrowed WM at (130, 32) -> #f; burrowed WM at (140, 32) -> #t!
+               (fp-enemy-weapon-attacker-within? fp 41.0 32.0 3.0)
+               (not (fp-enemy-weapon-attacker-within? fp 120.0 32.0 3.0))
+               (not (fp-enemy-weapon-attacker-within? fp 130.0 32.0 3.0))
+               (fp-enemy-weapon-attacker-within? fp 140.0 32.0 3.0)
+               ;; Combat supply: enemy around (75, 32) r=6 -> banshee(3) + carrier(6) + tank(3) = 12.0;
+               ;; ally around (61, 32) r=5 -> marine(1) + queen(2) + zealot(2) = 5.0 (excl. hallucinated stalker!)
+               (= (fp-combat-supply-within fp 75.0 32.0 6.0 #t) 12.0)
+               (= (fp-combat-supply-within fp 61.0 32.0 5.0 #f) 5.0)
+               ;; Active enemy combat: ignores probes & hallucination & shade; sees tank/banshee!
+               (not (fp-active-enemy-combat-within? fp 41.0 32.0 4.0))
+               (not (fp-active-enemy-combat-within? fp 100.0 32.0 4.0))
+               (fp-active-enemy-combat-within? fp 80.0 32.0 4.0)
+               ;; Pad contest metrics at (58, 32) r=11.5: cannon at 52 (camp-bldg=#t), 0 enemy combat (banshee at 70 is 12t > 11.5),
+               ;; ally within 14t = 1 completed non-queen marine (excludes queen, hallucination, and warping zealot!)
+               (fp-pad-contested? fp 58.0 32.0 11.5)
+               pad-b?
+               (= pad-e 0)
+               (= pad-a 1))
+          (format "7c. SpatialGrid-backed query parity failed: pad=(~a,~a,~a) esup=~a asup=~a"
+                  pad-b? pad-e pad-a
+                  (fp-combat-supply-within fp 75.0 32.0 6.0 #t)
+                  (fp-combat-supply-within fp 61.0 32.0 5.0 #f))))
 
 (printf "l89-frame-perception-test: ~a passed, ~a failed\n" pass-count fail-count)
 (unless (= fail-count 0)

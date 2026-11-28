@@ -185,7 +185,7 @@ RATCHET_RULES: Tuple[Tuple[str, re.Pattern[str], Tuple[str, ...]], ...] = (
     ),
     (
         "post-escrow-override",
-        re.compile(r"\(\s*define\s+\(?[A-Za-z0-9_-]+-post\?(?:\s|\))"),
+        re.compile(r"\(\s*define\s+\(?\s*(?:post-adjust-candidate|[A-Za-z0-9_-]+-post\?)(?:\s|\)|$)"),
         (),
     ),
     (
@@ -341,6 +341,16 @@ PERCEPTION_CONSUMER_RE = re.compile(
     r"\(\s*(?:frame-perception-(?!typed\b)[a-z0-9_-]+\??|"
     r"fp-(?:ally-|enemy-|grid-|best-enemy-|has-home-economy-base\?|"
     r"nearest-enemy-to-own-th-dist|coord->cell|entry-)[a-z0-9_-]*\??)(?=\s|\))"
+)
+
+# Permanent full-tree ratchet on lib/priority-macro-brain.rkt (Loop 90 Wave 2):
+# zero `post-adjust-candidate` or `*-post?` wrapper definitions allowed anywhere in Brain.
+PMB_REL_PATH = "lib/priority-macro-brain.rkt"
+PMB_POST_ADJUST_DEF_RE = re.compile(
+    r"\(\s*define\s+\(?\s*post-adjust-candidate(?:\s|\)|$)"
+)
+PMB_POST_WRAPPER_DEF_RE = re.compile(
+    r"\(\s*define\s+\(?\s*[A-Za-z0-9_-]+-post\?(?:\s|\)|$)"
 )
 
 DEFINE_LINE_RE = re.compile(r"^\s*\(define(?:-[A-Za-z0-9_-]+)?[\s(]")
@@ -695,6 +705,36 @@ def audit_layering_ratchet(
                     removed_counts[rule_name] += 1
 
     return violations, removed_counts
+
+
+def audit_pmb_post_pred_count(repo_root: Path) -> List[Dict[str, object]]:
+    """Permanent Loop 90 Wave 2 ratchet: zero `post-adjust-candidate` or `*-post?` defs in Brain."""
+    hits: List[Dict[str, object]] = []
+    pmb_path = repo_root / PMB_REL_PATH
+    if not pmb_path.is_file():
+        return hits
+    text = pmb_path.read_text(encoding="utf-8", errors="replace")
+    for lineno, line in enumerate(text.splitlines(), 1):
+        code_part, _ = strip_racket_comment(line)
+        if not code_part.strip():
+            continue
+        for kind, pat in (
+            ("post-adjust-candidate-def", PMB_POST_ADJUST_DEF_RE),
+            ("post-wrapper-def", PMB_POST_WRAPPER_DEF_RE),
+        ):
+            m = pat.search(code_part)
+            if m:
+                hits.append(
+                    {
+                        "kind": kind,
+                        "file": PMB_REL_PATH,
+                        "line": lineno,
+                        "match": m.group(0).strip(),
+                        "snippet": line.strip()[:140],
+                    }
+                )
+                break
+    return hits
 
 
 def audit_owm_7dim_wiring(
@@ -1060,6 +1100,7 @@ def run_audit(
     apm_hits = audit_apm_hardcoded_tiers(repo_root, diff_changes, check_full_tree=check_apm_full)
     pro_flags = audit_pro_data_constants(diff_changes)
     ratchet_violations, ratchet_removed = audit_layering_ratchet(diff_changes)
+    pmb_post_preds = audit_pmb_post_pred_count(repo_root)
     owm_wiring = audit_owm_7dim_wiring(repo_root, prod_files)
     perception_wiring = audit_perception_wiring(repo_root, prod_files)
     complexity = audit_complexity_budget(repo_root, diff_changes)
@@ -1074,6 +1115,8 @@ def run_audit(
         hard_failures.append(f"HARDCODED_APM_TIERS={len(apm_hits)}")
     if ratchet_violations:
         hard_failures.append(f"LAYERING_RATCHET_VIOLATIONS={len(ratchet_violations)}")
+    if pmb_post_preds:
+        hard_failures.append(f"POST_PRED_COUNT={len(pmb_post_preds)}")
     if hygiene["em_dash_hits"]:
         hard_failures.append(f"ADDED_EM_DASH={len(hygiene['em_dash_hits'])}")
     if hygiene["en_dash_hits"]:
@@ -1103,6 +1146,8 @@ def run_audit(
             "violations": ratchet_violations,
             "removed_counts": ratchet_removed,
         },
+        "pmb_post_pred_hits": pmb_post_preds,
+        "post_pred_count": len(pmb_post_preds),
         "owm_7dim_wiring": owm_wiring,
         "owm_wired_count": len(OWM_DIMENSIONS) - len(owm_unwired),
         "owm_total_dims": len(OWM_DIMENSIONS),
@@ -1134,6 +1179,7 @@ def format_report(report: Dict[str, object]) -> str:
         f"GENERALITY_HITS={len(report['generality_hits'])} | "
         f"HARDCODED_APM_TIERS={len(report['apm_hardcoded_hits'])} | "
         f"LAYERING_VIOLATIONS={len(report['layering_ratchet']['violations'])} | "
+        f"POST_PRED_COUNT={report['post_pred_count']} | "
         f"PRO_CONST_FLAGS={len(report['pro_data_flags'])} | "
         f"OWM_WIRED={report['owm_wired_count']}/{report['owm_total_dims']} | "
         f"PERCEPTION_WIRED={pw_tok} | "
@@ -1155,6 +1201,11 @@ def format_report(report: Dict[str, object]) -> str:
         lines.append("\n[FAIL] Single-Authority Layering Ratchet Violations:")
         for item in report["layering_ratchet"]["violations"][:15]:
             lines.append(f"  - {item['file']}:{item['line']} [{item['rule']}] :: {item['snippet']}")
+
+    if report["pmb_post_pred_hits"]:
+        lines.append("\n[FAIL] Legacy Brain Pass-2 / *-post? Violations (POST_PRED_COUNT > 0):")
+        for item in report["pmb_post_pred_hits"][:15]:
+            lines.append(f"  - {item['file']}:{item['line']} [{item['kind']}] :: {item['snippet']}")
 
     removed_nonzero = {k: v for k, v in report["layering_ratchet"]["removed_counts"].items() if v > 0}
     if removed_nonzero:

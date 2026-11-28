@@ -142,6 +142,8 @@ class TestAuditGeneralityLayering(unittest.TestCase):
             self.assertEqual(len(report["generality_hits"]), 0)
             self.assertEqual(len(report["apm_hardcoded_hits"]), 0)
             self.assertEqual(len(report["layering_ratchet"]["violations"]), 0)
+            self.assertEqual(report["post_pred_count"], 0)
+            self.assertIn("POST_PRED_COUNT=0", AGL.format_report(report))
             self.assertEqual(len(report["pro_data_flags"]), 0)
             self.assertEqual(report["owm_wired_count"], 7)
             self.assertTrue(report["perception_wiring"]["wired"])
@@ -294,6 +296,41 @@ class TestAuditGeneralityLayering(unittest.TestCase):
             self.assertEqual(removed["duplicate-runtime-escrow"], 1)
             self.assertEqual(removed["ignores-escrow-override"], 1)
 
+    def test_pmb_post_pred_count_full_tree_ratchet(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            build_clean_mini_repo(root)
+            # Clean repo passes with POST_PRED_COUNT=0 even when comments mention legacy names
+            pmb = root / "lib" / "priority-macro-brain.rkt"
+            base_text = pmb.read_text(encoding="utf-8")
+            pmb.write_text(
+                base_text
+                + ";; Replaced legacy post-adjust-candidate and foo-post? wrappers.\n",
+                encoding="utf-8",
+            )
+            rep_clean = AGL.run_audit(root, "")
+            self.assertTrue(rep_clean["passed"])
+            self.assertEqual(rep_clean["post_pred_count"], 0)
+            self.assertIn("POST_PRED_COUNT=0", AGL.format_report(rep_clean))
+
+            # Re-introducing `post-adjust-candidate` or `*-post?` definitions (single or multi-line) MUST hard FAIL Gate 0.5
+            pmb.write_text(
+                base_text
+                + "(define (post-adjust-candidate c) c)\n"
+                + "(define my-crisis-post? #t)\n"
+                + "(define multi-line-post?\n  #t)\n"
+                + "(define (other-check-post? x) #f)\n",
+                encoding="utf-8",
+            )
+            rep_fail = AGL.run_audit(root, "")
+            self.assertFalse(rep_fail["passed"])
+            self.assertEqual(rep_fail["post_pred_count"], 4)
+            kinds = [h["kind"] for h in rep_fail["pmb_post_pred_hits"]]
+            self.assertEqual(kinds.count("post-adjust-candidate-def"), 1)
+            self.assertEqual(kinds.count("post-wrapper-def"), 3)
+            self.assertTrue(any("POST_PRED_COUNT=4" in f for f in rep_fail["hard_failures"]))
+            self.assertIn("POST_PRED_COUNT=4", AGL.format_report(rep_fail))
+
     def test_owm_7dim_ignores_logging_only_and_detects_unwired(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -430,6 +467,8 @@ class TestAuditGeneralityLayering(unittest.TestCase):
             data = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertTrue(data["passed"])
             self.assertEqual(len(data["generality_hits"]), 0)
+            self.assertEqual(data["post_pred_count"], 0)
+            self.assertIn("POST_PRED_COUNT=0", proc.stdout)
             self.assertIn("perception_wiring", data)
             self.assertTrue(data["perception_wiring"]["module_present"])
             self.assertIn("PERCEPTION_WIRED=", proc.stdout)

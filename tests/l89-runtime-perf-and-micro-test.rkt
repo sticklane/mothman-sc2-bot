@@ -858,5 +858,108 @@
               (format "crAbort=~a farActive=~a py2Abort=~a wcAbort=~a"
                       cr-aborted? far-stayed-active? py2-aborted? wc-aborted?)))
 
+;; -----------------------------------------------------------------------------
+;; T7: Loop 90 Wave 1 Runtime Perception Migration (L2 P2..6, Terran L2, L34 P4a/4b)
+;; -----------------------------------------------------------------------------
+(let ()
+  ;; T7a: L2 Phase 1/4/6 via `fp-dying-in-progress-bldgs` + `fp-pad-contest-metrics` + `fp-threat-summary`
+  (define rt-p6 (make-live-bot-runtime #:bot-name 'Mothman-P #:race 'Protoss))
+  (define acts-p6
+    (hash-ref
+     (step-live-bot-runtime!
+      rt-p6
+      (mk-live-obs #:race 'Protoss #:enemy-race 'Protoss #:frame 4032
+                   #:minerals 450 #:gas 150 #:supply-used 34 #:supply-cap 54 #:army-supply 12
+                   #:ally-buildings (list (mk-u 11001 'nexus 32.5 32.5 #:hp 1000.0 #:shield 1000.0)
+                                          (mk-u 11002 'pylon 36.0 34.0 #:hp 200.0 #:shield 200.0)
+                                          (mk-u 11003 'gateway 39.0 34.0 #:hp 500.0 #:shield 500.0)
+                                          (mk-u 11004 'cybernetics-core 41.0 34.0 #:hp 550.0 #:shield 550.0)
+                                          (mk-u 11005 'robotics-facility 43.0 34.0 #:hp 450.0 #:shield 450.0)
+                                          ;; Critically damaged in-progress Twilight Council under Stalker fire -> cancels!
+                                          (mk-u 11006 'twilight-council 46.0 34.0 #:hp 15.0 #:max-hp 500.0 #:shield 0.0 #:max-shield 500.0 #:build-progress 0.45)
+                                          ;; Healthy in-progress Forge -> must NOT cancel!
+                                          (mk-u 11007 'forge 34.0 38.0 #:hp 260.0 #:max-hp 400.0 #:shield 260.0 #:max-shield 400.0 #:build-progress 0.45))
+                   #:ally-units (append (for/list ([i (in-range 22)]) (mk-u (+ 11010 i) 'probe (+ 29.0 (* 0.2 (modulo i 8))) (+ 31.0 (* 0.2 (quotient i 8))) #:hp 20.0 #:shield 20.0))
+                                        (list (mk-u 11040 'observer 35.0 35.0 #:hp 40.0 #:shield 20.0 #:flying #t)
+                                              (mk-u 11041 'observer 65.0 65.0 #:hp 40.0 #:shield 20.0 #:flying #t)))
+                   #:enemy-units (list (mk-u 11080 'stalker 50.0 34.0 #:hp 80.0 #:shield 80.0))
+                   #:enemy-buildings (list (mk-u 11090 'dark-shrine 136.0 136.0 #:hp 500.0 #:shield 500.0)
+                                           (mk-u 11091 'photon-cannon 62.5 32.5 #:hp 150.0 #:shield 150.0))))
+     'actions '()))
+  (define fp-p6 (rt-frame-perception rt-p6))
+  (define canceled-tc? (ormap (lambda (a) (and (pair? a) (eq? (car a) 'cancel) (= (second a) 11006))) acts-p6))
+  (define canceled-forge? (ormap (lambda (a) (and (pair? a) (eq? (car a) 'cancel) (= (second a) 11007))) acts-p6))
+  (define hijacked-obs-scout? (ormap (lambda (a) (and (pair? a) (eq? (car a) 'periodic-scout) (memv (second a) '(11040 11041)))) acts-p6))
+  (check-test "T7a-l90w1-l2-dying-bldg-cancel-pad-contest-and-cloak-threat-observer-hold"
+              (and (frame-perception? fp-p6)
+                   (threat-summary-cloak? (fp-threat-summary fp-p6))
+                   (fp-pad-contested? fp-p6 62.5 32.5 11.5)
+                   canceled-tc?
+                   (not canceled-forge?)
+                   (not hijacked-obs-scout?))
+              (format "cloak=~a pad=~a cTC=~a cForge=~a obsScout=~a"
+                      (and (frame-perception? fp-p6) (threat-summary-cloak? (fp-threat-summary fp-p6)))
+                      (and (frame-perception? fp-p6) (fp-pad-contested? fp-p6 62.5 32.5 11.5))
+                      canceled-tc? canceled-forge? hijacked-obs-scout?))
+
+  ;; T7b: Terran L2 ramp Supply Depot raise/lower via `enemy-ground-grid` & `ally-ground-grid`
+  (define rt-td (make-live-bot-runtime #:bot-name 'Mothman-T #:race 'Terran))
+  (define td-base-bldgs
+    (list (mk-u 11201 'orbital-command 32.5 32.5 #:hp 1500.0)
+          (mk-u 11202 'barracks 42.0 34.0 #:hp 1000.0)))
+  (define td-scvs (for/list ([i (in-range 16)]) (mk-u (+ 11210 i) 'scv (+ 29.0 (* 0.2 i)) 32.5 #:hp 45.0)))
+  ;; Lowered depot at (45, 35) with approaching enemy Zergling at (54, 35) (9t <= 16t) -> raises!
+  (define acts-raise
+    (hash-ref (step-live-bot-runtime!
+               rt-td
+               (mk-live-obs #:race 'Terran #:enemy-race 'Zerg #:frame 2200
+                            #:ally-buildings (cons (mk-u 11203 'supply-depot-lowered 45.0 35.0 #:hp 400.0) td-base-bldgs)
+                            #:ally-units td-scvs
+                            #:enemy-units (list (mk-u 11280 'zergling 54.0 35.0 #:hp 35.0))))
+              'actions '()))
+  ;; Raised depot at (45, 35) with transiting Marine at (43.5, 35) and Zergling far away at (120, 120) -> lowers!
+  (define acts-lower
+    (hash-ref (step-live-bot-runtime!
+               rt-td
+               (mk-live-obs #:race 'Terran #:enemy-race 'Zerg #:frame 2240
+                            #:ally-buildings (cons (mk-u 11203 'supply-depot 45.0 35.0 #:hp 400.0) td-base-bldgs)
+                            #:ally-units (cons (mk-u 11250 'marine 43.5 35.0 #:hp 45.0) td-scvs)
+                            #:enemy-units (list (mk-u 11280 'zergling 120.0 120.0 #:hp 35.0))))
+              'actions '()))
+  (define raised-depot? (ormap (lambda (a) (and (pair? a) (eq? (car a) 'cast-spell) (= (second a) 11203) (eq? (third a) 'morph-supply-depot-raise))) acts-raise))
+  (define lowered-depot? (ormap (lambda (a) (and (pair? a) (eq? (car a) 'cast-spell) (= (second a) 11203) (eq? (third a) 'morph-supply-depot-lower))) acts-lower))
+  (check-test "T7b-l90w1-terran-l2-depot-door-spatial-grid-raise-and-lower"
+              (and raised-depot? lowered-depot?)
+              (format "raised=~a lowered=~a" raised-depot? lowered-depot?))
+
+  ;; T7c: L34 phase4a/4b Widow Mine lock-on split (`fp-ally-unit-by-tag` + `ally-all-grid`)
+  ;;      and Baneling light pre-split (`enemy-ground-grid` `fp-grid-nearest`)
+  (define rt-hz (make-live-bot-runtime #:bot-name 'Mothman-P #:race 'Protoss #:skip-build-order? #t))
+  (define acts-wm
+    (hash-ref (step-live-bot-runtime!
+               rt-hz
+               (mk-live-obs #:race 'Protoss #:enemy-race 'Terran #:frame 500
+                            #:ally-units (list (mk-u 11301 'zealot 70.0 70.0 #:hp 100.0 #:shield 50.0)
+                                               (mk-u 11302 'zealot 71.2 70.0 #:hp 100.0 #:shield 50.0)
+                                               (mk-u 11303 'zealot 85.0 85.0 #:hp 100.0 #:shield 50.0))
+                            #:enemy-units (list (hash-set* (mk-u 11390 'widow-mine-burrowed 73.0 70.0 #:hp 90.0)
+                                                           'engaged-target-tag 11301 'cloak 2))))
+              'actions '()))
+  (define wm-split-11301? (ormap (lambda (a) (and (pair? a) (eq? (car a) 'kite) (= (second a) 11301))) acts-wm))
+  (define wm-split-11302? (ormap (lambda (a) (and (pair? a) (eq? (car a) 'kite) (= (second a) 11302))) acts-wm))
+  (define wm-split-11303? (ormap (lambda (a) (and (pair? a) (eq? (car a) 'kite) (= (second a) 11303))) acts-wm))
+  (define rt-bn (make-live-bot-runtime #:bot-name 'Mothman-T #:race 'Terran #:skip-build-order? #t))
+  (define acts-bn
+    (hash-ref (step-live-bot-runtime!
+               rt-bn
+               (mk-live-obs #:race 'Terran #:enemy-race 'Zerg #:frame 500
+                            #:ally-units (list (mk-u 11401 'marine 70.0 70.0 #:hp 45.0))
+                            #:enemy-units (list (mk-u 11490 'baneling 73.0 70.0 #:hp 30.0))))
+              'actions '()))
+  (define bn-split-11401? (ormap (lambda (a) (and (pair? a) (eq? (car a) 'kite) (= (second a) 11401))) acts-bn))
+  (check-test "T7c-l90w1-l34-phase4a-wm-lock-split-and-phase4b-baneling-grid-split"
+              (and wm-split-11301? wm-split-11302? (not wm-split-11303?) bn-split-11401?)
+              (format "wm1=~a wm2=~a wm3=~a bn1=~a" wm-split-11301? wm-split-11302? wm-split-11303? bn-split-11401?)))
+
 (printf "\n=== Summary: ~a passed, ~a failed ===\n" pass-count fail-count)
 (unless (= fail-count 0) (exit 1))

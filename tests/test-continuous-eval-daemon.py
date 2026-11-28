@@ -2097,6 +2097,200 @@ class TestContinuousEvalDaemon(unittest.TestCase):
                 rp1.stat().st_ino,
             )
 
+    def test_tactics_streamed_catalog_tier_does_not_clobber_queue_tier(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arena_dir, canary = _make_synthetic_arena(root, num_core=6, num_unseen=0)
+            fake_repo = _make_fake_repo(root)
+            state_dir = root / "continuous_eval"
+            snaps_dir = root / "snapshots"
+            conn = CE.open_db(state_dir / "eval_stream.sqlite")
+            enq = CE.enqueue_revision(
+                conn=conn,
+                repo_dir=fake_repo,
+                arena_dir=arena_dir,
+                state_dir=state_dir,
+                snapshots_dir=snaps_dir,
+                label="tier_collision_test",
+                tiers_spec="tier1_core_dummy,tier2_all_dummy,tier3_core_self",
+                canary_opponents=canary,
+            )
+            rev_id = enq["rev_id"]
+            # Trim to 1 shard per tactics tier for crisp deterministic execution
+            with conn:
+                conn.execute("DELETE FROM tactics_queue WHERE shard_index > 0")
+            conn.close()
+
+            def mock_tactics_runner(
+                item: dict[str, Any],
+                _rev_meta: dict[str, Any],
+                _sjsonl: Path,
+                _ojson: Path,
+                on_record: Any,
+            ) -> list[dict[str, Any]]:
+                qtier = item["tier"]
+                if qtier == "tier1_core_dummy":
+                    on_record({
+                        "scenario_id": "sc_canon",
+                        "tier": "canonical",
+                        "category": "kiting-concave",
+                        "terrain": "open",
+                        "race": "Zerg",
+                        "enemy_race": "Terran",
+                        "passed": True,
+                        "trade_ratio": 4.2,
+                    })
+                    on_record({
+                        "scenario_id": "sc_econ",
+                        "tier": "econ-harass",
+                        "category": "runby-defense",
+                        "terrain": "mineral-line-harass",
+                        "race": "Protoss",
+                        "enemy_race": "Zerg",
+                        "passed": True,
+                        "trade_ratio": 3.5,
+                    })
+                elif qtier == "tier2_all_dummy":
+                    # Attempt to overwrite sc_canon with a fail -> MUST be blocked by preserve_tier1!
+                    on_record({
+                        "scenario_id": "sc_canon",
+                        "tier": "canonical",
+                        "category": "kiting-concave",
+                        "terrain": "open",
+                        "race": "Zerg",
+                        "enemy_race": "Terran",
+                        "passed": False,
+                        "trade_ratio": 0.4,
+                    })
+                    on_record({
+                        "scenario_id": "sc_extra",
+                        "tier": "regression",
+                        "category": "spellcasters",
+                        "terrain": "open",
+                        "race": "Terran",
+                        "enemy_race": "Protoss",
+                        "passed": True,
+                        "trade_ratio": 2.8,
+                    })
+                elif qtier == "tier3_core_self":
+                    on_record({
+                        "scenario_id": "sc_self",
+                        "tier": "canonical",
+                        "category": "kiting-concave",
+                        "terrain": "open",
+                        "race": "Zerg",
+                        "enemy_race": "Zerg",
+                        "passed": True,
+                        "trade_ratio": 1.9,
+                    })
+                return []
+
+            daemon = CE.EvalDaemon(
+                repo_dir=fake_repo,
+                arena_dir=arena_dir,
+                state_dir=state_dir,
+                snapshots_dir=snaps_dir,
+                ladder_workers=0,
+                tactics_workers=1,
+                max_total_sc2=4,
+                poll_sec=0.05,
+                once=True,
+                tactics_runner=mock_tactics_runner,
+                active_sc2_counter=lambda: 0,
+            )
+            daemon.run_forever(write_pid=False)
+            daemon.close()
+
+            conn = CE.open_db(state_dir / "eval_stream.sqlite")
+            try:
+                rows = {
+                    (r["opponent_mode"], r["scenario_id"]): dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM tactics_results WHERE rev_id = ?", (rev_id,)
+                    ).fetchall()
+                }
+                self.assertEqual(rows[("dummy", "sc_canon")]["tier"], "tier1_core_dummy")
+                self.assertEqual(rows[("dummy", "sc_canon")]["passed"], 1)
+                self.assertAlmostEqual(rows[("dummy", "sc_canon")]["trade_ratio"], 4.2, places=2)
+                self.assertEqual(rows[("dummy", "sc_econ")]["tier"], "tier1_core_dummy")
+                self.assertEqual(rows[("dummy", "sc_extra")]["tier"], "tier2_all_dummy")
+                self.assertEqual(rows[("self", "sc_self")]["tier"], "tier3_core_self")
+
+                # Verify direct upsert_tactics_result explicit tier param & queue_tier fallback
+                with conn:
+                    CE.upsert_tactics_result(
+                        conn,
+                        {
+                            "rev_id": rev_id,
+                            "opponent_mode": "dummy",
+                            "scenario_id": "sc_direct",
+                            "tier": "econ-harass",
+                            "category": "runby-offense",
+                            "terrain": "open",
+                            "race": "Zerg",
+                            "enemy_race": "Terran",
+                            "passed": 1,
+                            "trade_ratio": 2.0,
+                            "win_margin": 100.0,
+                            "our_surviving_val": 200.0,
+                            "enemy_surviving_val": 0.0,
+                            "elapsed_frames": 150,
+                            "step_p95_ms": 12.0,
+                            "finished_at": CE.utc_now_iso(),
+                        },
+                        tier="tier1_core_dummy",
+                    )
+                    CE.upsert_tactics_result(
+                        conn,
+                        {
+                            "rev_id": rev_id,
+                            "opponent_mode": "dummy",
+                            "scenario_id": "sc_qfallback",
+                            "queue_tier": "tier2_all_dummy",
+                            "tier": "canonical",
+                            "category": "kiting-concave",
+                            "terrain": "open",
+                            "race": "Zerg",
+                            "enemy_race": "Terran",
+                            "passed": 1,
+                            "trade_ratio": 2.0,
+                            "win_margin": 100.0,
+                            "our_surviving_val": 200.0,
+                            "enemy_surviving_val": 0.0,
+                            "elapsed_frames": 150,
+                            "step_p95_ms": 12.0,
+                            "finished_at": CE.utc_now_iso(),
+                        },
+                    )
+                d_tier = conn.execute(
+                    "SELECT tier FROM tactics_results WHERE rev_id=? AND scenario_id='sc_direct'",
+                    (rev_id,),
+                ).fetchone()["tier"]
+                q_tier = conn.execute(
+                    "SELECT tier FROM tactics_results WHERE rev_id=? AND scenario_id='sc_qfallback'",
+                    (rev_id,),
+                ).fetchone()["tier"]
+                self.assertEqual(d_tier, "tier1_core_dummy")
+                self.assertEqual(q_tier, "tier2_all_dummy")
+
+                # Refresh and verify latest_milestones.json attribution
+                CE.write_live_state_files(conn, state_dir)
+                ms = json.loads((state_dir / "latest_milestones.json").read_text(encoding="utf-8"))["milestones"]
+                # tier1_core_dummy: sc_canon, sc_econ, sc_direct = 3
+                self.assertTrue(ms["tier1_core_dummy"]["completed"])
+                self.assertEqual(ms["tier1_core_dummy"]["results_n"], 3)
+                self.assertEqual(ms["tier1_core_dummy"]["passed"], 3)
+                # tier2_all_dummy: full union of all dummy drills = 5
+                self.assertTrue(ms["tier2_all_dummy"]["completed"])
+                self.assertEqual(ms["tier2_all_dummy"]["results_n"], 5)
+                self.assertEqual(ms["tier2_all_dummy"]["passed"], 5)
+                # tier3_core_self: opponent_mode == 'self' = 1
+                self.assertTrue(ms["tier3_core_self"]["completed"])
+                self.assertEqual(ms["tier3_core_self"]["results_n"], 1)
+                self.assertEqual(ms["tier3_core_self"]["passed"], 1)
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

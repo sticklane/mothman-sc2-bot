@@ -91,6 +91,7 @@ OPPONENT_FAULT_RAW_RESULTS = frozenset({
 
 ALL_LADDER_TIERS = ("tier1_sentinel", "tier2_full84", "tier3_multiseed")
 ALL_TACTICS_TIERS = ("tier1_core_dummy", "tier2_all_dummy", "tier3_core_self")
+ALL_TACTICS_TIERS_SET = frozenset(ALL_TACTICS_TIERS)
 
 SNAPSHOT_EXCLUDE_TOP = frozenset({".git", ".jj", "scratch", "__pycache__"})
 SC2_CONTAINER_NAME_PREFIXES = ("sc2a-", "sc2-", "tactics-", "mothman-", "ce-sc2-")
@@ -1117,6 +1118,27 @@ def enqueue_revision(
 # ---------------------------------------------------------------------------
 
 
+def _resolve_tactics_queue_tier(
+    rec: dict[str, Any],
+    explicit_tier: str | None = None,
+) -> str:
+    """Resolve daemon queue tier (`tier1_core_dummy` / `tier2_all_dummy` / `tier3_core_self`).
+
+    Explicit queue tier always overrides the scenario catalog's `rec["tier"]`
+    (which carries `'canonical'` / `'econ-harass'` / `'regression'` / `'non-combat'`).
+    """
+    exp = str(explicit_tier or "").strip()
+    if exp:
+        return exp
+    qt = str(rec.get("queue_tier") or "").strip()
+    if qt:
+        return qt
+    cand = str(rec.get("tier") or "").strip()
+    if cand in ALL_TACTICS_TIERS_SET or cand == "baseline":
+        return cand
+    return ""
+
+
 def _extract_tactics_row(
     rec: dict[str, Any],
     rev_id: str,
@@ -1148,7 +1170,7 @@ def _extract_tactics_row(
         "rev_id": rev_id,
         "opponent_mode": opp_mode,
         "scenario_id": sid,
-        "tier": str(rec.get("tier") or default_tier or ""),
+        "tier": _resolve_tactics_queue_tier(rec, explicit_tier=default_tier),
         "category": str(rec.get("category") or ""),
         "terrain": str(rec.get("terrain") or "open"),
         "race": str(rec.get("race") or ""),
@@ -1327,9 +1349,10 @@ def upsert_tactics_result(
     conn: sqlite3.Connection,
     row: dict[str, Any],
     *,
+    tier: str | None = None,
     preserve_tier1: bool = True,
 ) -> bool:
-    row_tier = str(row.get("tier") or "")
+    row_tier = _resolve_tactics_queue_tier(row, explicit_tier=tier)
     if preserve_tier1 and row_tier == "tier2_all_dummy":
         existing = conn.execute(
             """
@@ -2420,18 +2443,29 @@ def build_milestones_payload(
             entry["grm_rate_pct"] = ls["grm_rate_pct"]
         elif target_rev and kind == "tactics":
             om = tactics_opp_by_tier[tier]
-            if tier == "tier2_all_dummy":
+            if tier == "tier1_core_dummy":
                 trow = conn.execute(
-                    "SELECT COUNT(*) AS n, COALESCE(SUM(passed), 0) AS p FROM tactics_results WHERE rev_id = ? AND opponent_mode = ?",
-                    (target_rev, om),
+                    """
+                    SELECT COUNT(*) AS n, COALESCE(SUM(passed), 0) AS p FROM tactics_results
+                    WHERE rev_id = ? AND opponent_mode = 'dummy' AND tier = 'tier1_core_dummy'
+                    """,
+                    (target_rev,),
+                ).fetchone()
+            elif tier == "tier2_all_dummy":
+                trow = conn.execute(
+                    """
+                    SELECT COUNT(*) AS n, COALESCE(SUM(passed), 0) AS p FROM tactics_results
+                    WHERE rev_id = ? AND opponent_mode = 'dummy'
+                    """,
+                    (target_rev,),
                 ).fetchone()
             else:
                 trow = conn.execute(
                     """
                     SELECT COUNT(*) AS n, COALESCE(SUM(passed), 0) AS p FROM tactics_results
-                    WHERE rev_id = ? AND opponent_mode = ? AND (tier = ? OR tier = '')
+                    WHERE rev_id = ? AND opponent_mode = ?
                     """,
-                    (target_rev, om, tier),
+                    (target_rev, om),
                 ).fetchone()
             tn = int(trow["n"]) if trow else 0
             tp = int(trow["p"]) if trow else 0
@@ -3464,7 +3498,7 @@ class EvalDaemon:
         if row is None:
             return
         with self._db_lock, self.conn:
-            written = upsert_tactics_result(self.conn, row, preserve_tier1=True)
+            written = upsert_tactics_result(self.conn, row, tier=tier or None, preserve_tier1=True)
             if written:
                 evaluate_tactics_alerts(self.conn, rev_id, latest_row=row)
                 write_live_state_files(self.conn, self.state_dir)

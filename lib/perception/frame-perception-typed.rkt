@@ -19,6 +19,7 @@
   [#:opaque FramePerception frame-perception?]
   [#:opaque SpatialGrid spatial-grid?]
   [#:opaque FpEntry fp-entry?]
+  [#:opaque ThreatSummary threat-summary?]
 
   ;; Constants & grid math
   [FP-GRID-CELL-SIZE Float]
@@ -36,6 +37,34 @@
   [fp-entry-bldg? (-> FpEntry Boolean)]
   [fp-entry-sym (-> FpEntry Symbol)]
   [fp-entry-unit (-> FpEntry Any)]
+  [fp-entry-flags (-> FpEntry Integer)]
+  [fp-entry-combat? (-> FpEntry Boolean)]
+  [fp-entry-true-worker? (-> FpEntry Boolean)]
+  [fp-entry-anti-air? (-> FpEntry Boolean)]
+  [fp-entry-non-combat-scout? (-> FpEntry Boolean)]
+
+  ;; Canonical per-frame threat summary accessors
+  [fp-threat-summary (-> FramePerception ThreatSummary)]
+  [threat-summary-cloak? (-> ThreatSummary Boolean)]
+  [threat-summary-cloak-unit-cnt (-> ThreatSummary Integer)]
+  [threat-summary-cloak-bldg-cnt (-> ThreatSummary Integer)]
+  [threat-summary-air-combat-cnt (-> ThreatSummary Integer)]
+  [threat-summary-ground-atk-air-cnt (-> ThreatSummary Integer)]
+  [threat-summary-capital-air-cnt (-> ThreatSummary Integer)]
+  [threat-summary-capital-air? (-> ThreatSummary Boolean)]
+  [threat-summary-siege-cnt (-> ThreatSummary Integer)]
+  [threat-summary-siege? (-> ThreatSummary Boolean)]
+  [threat-summary-worker-rush-cnt (-> ThreatSummary Integer)]
+  [threat-summary-worker-rush? (-> ThreatSummary Boolean)]
+  [threat-summary-drop-cnt (-> ThreatSummary Integer)]
+  [threat-summary-drop? (-> ThreatSummary Boolean)]
+  [threat-summary-proxy-bldg-cnt (-> ThreatSummary Integer)]
+  [threat-summary-proxy? (-> ThreatSummary Boolean)]
+  [threat-summary-enemy-prod-bldg-cnt (-> ThreatSummary Integer)]
+  [threat-summary-enemy-gas-bldg-cnt (-> ThreatSummary Integer)]
+  [threat-summary-enemy-aa-cnt (-> ThreatSummary Integer)]
+  [threat-summary-enemy-caster-nonqueen? (-> ThreatSummary Boolean)]
+  [threat-summary-ally-bldg-under-attack? (-> ThreatSummary Boolean)]
 
   ;; FramePerception metadata & spatial grid accessors
   [frame-perception-frame (-> FramePerception Integer)]
@@ -61,6 +90,10 @@
   [frame-perception-ally-injured-transfuse (-> FramePerception (Listof Any))]
   [frame-perception-ally-ths (-> FramePerception (Listof Any))]
   [frame-perception-ally-completed-ths (-> FramePerception (Listof Any))]
+  [frame-perception-ally-in-prog-bldgs (-> FramePerception (Listof Any))]
+  [frame-perception-dying-in-progress-bldgs (-> FramePerception (Listof Any))]
+  [fp-ally-in-prog-bldgs (-> FramePerception (Listof Any))]
+  [fp-dying-in-progress-bldgs (-> FramePerception (Listof Any))]
   [frame-perception-enemy-combat-units (-> FramePerception (Listof Any))]
   [frame-perception-enemy-ground-combat (-> FramePerception (Listof Any))]
   [frame-perception-enemy-air-combat (-> FramePerception (Listof Any))]
@@ -80,6 +113,19 @@
    (->* (FramePerception Real Real Real Real)
         (#:ground-only? Boolean #:mode Symbol #:min-score Real)
         (Values Float Float Float Integer))]
+
+  ;; High-level SpatialGrid-backed tactical & base queries
+  [fp-enemy-hostile-near?
+   (->* (FramePerception Real Real) (Real #:min-rush-workers Integer) Boolean)]
+  [fp-enemy-weapon-attacker-within? (-> FramePerception Real Real Real Boolean)]
+  [fp-combat-supply-within (-> FramePerception Real Real Real Boolean Float)]
+  [fp-active-enemy-combat-within? (-> FramePerception Real Real Real Boolean)]
+  [fp-pad-contested? (->* (FramePerception Real Real) (Real) Boolean)]
+  [fp-pad-contest-metrics
+   (->* (FramePerception Real Real) (Real Real) (Values Boolean Integer Integer))]
+  [fp-enemy-aa-within? (->* (FramePerception Real Real Real) (#:include-bldgs? Boolean) Boolean)]
+  [fp-ally-within? (->* (FramePerception Real Real Real) (#:include-bldgs? Boolean) Boolean)]
+  [fp-enemy-within? (->* (FramePerception Real Real Real) (#:include-bldgs? Boolean) Boolean)]
 
   ;; Per-frame memoized splash safety
   [fp-enemy-splash-safe?
