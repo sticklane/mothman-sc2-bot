@@ -5258,6 +5258,7 @@ def load_playbooks_and_cheese(repo_dir: Path) -> Dict[str, Any]:
     specs_by_var: Dict[str, Dict[str, Any]] = {}
     order_by_mu: Dict[str, List[str]] = {}
     rand_by_mu: Dict[str, set] = {}
+    rand_vs_unk_vars: Dict[str, List[str]] = {}
     followups_by_id: Dict[str, Dict[str, Any]] = {}
 
     if cheese_path.is_file():
@@ -5317,6 +5318,10 @@ def load_playbooks_and_cheese(repo_dir: Path) -> Dict[str, Any]:
                 items = body[1:]
                 for idx in range(0, len(items) - 1, 2):
                     rand_by_mu[str(_sexp_val(items[idx]))] = {str(v) for v in _sexp_list_vals(items[idx + 1])}
+            elif vname == "RANDOM-VS-UNKNOWN-CHEESE-BY-RACE" and isinstance(body, list):
+                items = body[1:]
+                for idx in range(0, len(items) - 1, 2):
+                    rand_vs_unk_vars[str(_sexp_val(items[idx]))] = [str(v) for v in _sexp_list_vals(items[idx + 1])]
             elif vname == "CHEESE-FOLLOWUP-PLANS-BY-ID" and isinstance(body, list):
                 items = body[1:]
                 for idx in range(0, len(items) - 1, 2):
@@ -5345,6 +5350,8 @@ def load_playbooks_and_cheese(repo_dir: Path) -> Dict[str, Any]:
                     }
 
     total_cheese = 0
+    random_pool_count = 0
+    random_excluded: List[str] = []
     for mu, var_list in order_by_mu.items():
         rset = rand_by_mu.get(mu, set())
         entries: List[Dict[str, Any]] = []
@@ -5354,7 +5361,12 @@ def load_playbooks_and_cheese(repo_dir: Path) -> Dict[str, Any]:
                 continue
             item = dict(sp)
             item["role"] = "Primary" if idx == 0 else "Secondary"
-            item["in_random_pool"] = vn in rset
+            in_rand = vn in rset
+            item["in_random_pool"] = in_rand
+            if in_rand:
+                random_pool_count += 1
+            else:
+                random_excluded.append(sp["title"])
             fu = followups_by_id.get(sp["id"])
             if fu:
                 wnoun = _RACE_WORKER_NOUN.get(sp["race"], "workers")
@@ -5371,10 +5383,18 @@ def load_playbooks_and_cheese(repo_dir: Path) -> Dict[str, Any]:
             total_cheese += 1
         cheese_by_mu[mu] = entries
 
+    random_vs_unknown: Dict[str, str] = {}
+    for rkey, vlist in rand_vs_unk_vars.items():
+        if vlist and vlist[0] in specs_by_var:
+            random_vs_unknown[rkey] = specs_by_var[vlist[0]]["title"]
+
     return {
         "macro": macro_by_mu,
         "cheese": cheese_by_mu,
         "total_cheese": total_cheese,
+        "random_pool_count": random_pool_count,
+        "random_excluded": random_excluded,
+        "random_vs_unknown": random_vs_unknown,
     }
 
 
@@ -5541,6 +5561,27 @@ def render_playbooks_and_cheese_section(
             f'</div>'
         )
 
+    rand_vs_unk = playbooks.get("random_vs_unknown") or {}
+    rand_pool_n = int(playbooks.get("random_pool_count") or 14)
+    total_cheese_n = int(playbooks.get("total_cheese") or 18)
+    z_unk = rand_vs_unk.get("Zerg", "13/12 Gas-Pool Speedling-Baneling All-In")
+    t_unk = rand_vs_unk.get("Terran", "17-SCV Proxy 2-Rax Marine-Bunker Rush")
+    p_unk = rand_vs_unk.get("Protoss", "22-Probe Proxy Stargate Void Ray & Shield Battery All-In")
+    rand_excl = playbooks.get("random_excluded") or []
+    excl_short_map = {
+        "42-Drone 3-Hatch Queen-Speedling Nydus All-In": "42-Drone Nydus",
+        "Reaper Expand Reactor-Hellion & Banshee Timing": "Reaper Expand Hellion-Banshee",
+        "1-Base 1-1-1 Marine-Tank-Viking Containment Push": "1-Base 1-1-1 Tank",
+        "16-Probe Gasless Proxy 4-Gate Zealot All-In": "Proxy 4-Gate Zealot into sealed Terran walls",
+    }
+    excl_labels = [excl_short_map.get(t, t) for t in rand_excl]
+    if len(excl_labels) > 1:
+        excl_phrase = ", ".join(excl_labels[:-1]) + ", and " + excl_labels[-1]
+    elif excl_labels:
+        excl_phrase = excl_labels[0]
+    else:
+        excl_phrase = "42-Drone Nydus and Proxy 4-Gate Zealot into sealed Terran walls"
+
     return f"""
 <section class="section-rule wide-col" id="playbooks-section" aria-labelledby="playbooks-heading">
   <div class="section-head">
@@ -5586,6 +5627,50 @@ def render_playbooks_and_cheese_section(
       <span class="pb-legend"><strong>Random Pool</strong> marks fast hidden-race openers used by Mothman-XC.</span>
     </div>
     {"".join(race_panels)}
+  </div>
+
+  <div class="eval-subsection rand-mod-wrap" id="vs-random-strategy">
+    <h3>Versus Random &amp; Playing as Random</h3>
+    <p class="prose-tight">
+      When an opponent queues as Random, Mothman tightens scouting, wall placement, opening safety, and cloak reserves until the enemy race is confirmed, while our own Random cheese account (Mothman-XC) leans into fast hidden-race pressure.
+    </p>
+    <div class="rand-mod-grid">
+      <article class="rand-mod-card">
+        <div class="pb-pane-kicker">Scouting &amp; Wall Geometry</div>
+        <h4>13–14 Supply Worker Scout &amp; Main-Ramp Wall Lock</h4>
+        <ul class="rand-mod-list">
+          <li><strong>Early worker scout:</strong> Against known races, Protoss scouts on Gateway #1 (16–17 supply) and Terran scouts on Barracks #1 (skipping the early SCV scout in TvT so Reaper #1 scouts). Versus Random, both switch immediately to a <strong>13–14 supply (~8s) worker scout</strong> to reveal the enemy race before wall, gas, or expansion commitments; Zerg keeps scouting with Overlords #1 and #2.</li>
+          <li><strong>Main-ramp wall lock:</strong> Against known Zerg, Protoss walls the natural choke. Versus Random, Protoss locks onto a <strong>main-ramp wall</strong> (even if the opponent later reveals as Zerg) so blind 2-Gate, Proxy Reaper, or Cannon openings cannot punish an exposed natural; Terran keeps its tight main-ramp wall.</li>
+        </ul>
+      </article>
+      <article class="rand-mod-card">
+        <div class="pb-pane-kicker">Safe Macro Defaults (Until Scouted)</div>
+        <h4>Race-Agnostic Openers With Dynamic Pivot</h4>
+        <ul class="rand-mod-list">
+          <li><strong>Protoss vs. Random:</strong> Opens <strong>2-Gate Cyber Expand</strong> (the PvP opener) on the main ramp with an early 18-supply second gas instead of a greedy 19-Nexus Fast Expand.</li>
+          <li><strong>Terran vs. Random:</strong> Opens <strong>Reaper Fast Expand into 1-1-1</strong> (the TvZ opener) so the first Reaper safely scouts race and early tech.</li>
+          <li><strong>Zerg vs. Random:</strong> Opens <strong>16-Hatch Macro</strong> (the ZvT opener) with early Queens and Overlord vision.</li>
+        </ul>
+        <p class="rand-mod-foot">Once our scout spots an enemy unit or structure, all three races pivot straight into the revealed matchup's build order and counter matrix.</p>
+      </article>
+      <article class="rand-mod-card">
+        <div class="pb-pane-kicker">Posture, Proxy Checks &amp; Cloak Safety</div>
+        <h4>Defensive Proxy Posture &amp; Proactive Scan Reserves</h4>
+        <ul class="rand-mod-list">
+          <li><strong>Proxy-defense posture:</strong> Initial situational posture defaults to proxy and all-in defense, with missing-production checks before 2:15, lateral 28-tile off-path proxy scans, and early static defense readiness.</li>
+          <li><strong>Terran cloak reserves:</strong> Unrevealed Random is treated like Protoss for Dark Templar risk, so Terran reserves <strong>100 energy on Orbital Commands</strong> for proactive Scanner Sweeps from 4:00 (on two Orbitals) or 5:00 (on one Orbital) until confirmed non-Protoss.</li>
+          <li><strong>Flexible off-path proxies:</strong> When attacking off-path against Random, proxy compositions switch to versatile lines: Barracks/Factory Reaper-Cyclone (Terran), Gateway/Stargate Oracle (Protoss), and Roach-Ravager (Zerg).</li>
+        </ul>
+      </article>
+      <article class="rand-mod-card rand-mod-card-accent">
+        <div class="pb-pane-kicker">Version C Cheese Mode</div>
+        <h4>Cheese Versus Random &amp; Playing as Random (Mothman-XC)</h4>
+        <ul class="rand-mod-list">
+          <li><strong>Versus Random (before 0:45 reveal):</strong> Version C defaults to race-safe early pressure until scouted: <strong>{html.escape(z_unk)}</strong> (Zerg), <strong>{html.escape(t_unk)}</strong> (Terran), and <strong>{html.escape(p_unk)}</strong> (Protoss).</li>
+          <li><strong>Playing as Random (Mothman-XC):</strong> Draws strictly from its dedicated <strong>{rand_pool_n}-of-{total_cheese_n} Random Pool</strong> (badged above) of fast hidden-information openers that hit before the opponent scouts our race, and excludes slower or wall-sensitive builds ({html.escape(excl_phrase)}).</li>
+        </ul>
+      </article>
+    </div>
   </div>
 </section>
 """
@@ -7051,11 +7136,58 @@ INTERACTIVE_SECTIONS_CSS = """
   color: var(--ink-2);
 }
 
+.rand-mod-wrap { margin-top: 1.35rem; }
+.rand-mod-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.9rem;
+  margin-top: 0.75rem;
+  align-items: stretch;
+}
+.rand-mod-card {
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 0.9rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.42rem;
+  min-width: 0;
+}
+.rand-mod-card-accent {
+  border-left: 3px solid var(--accent);
+  background: #FFFDFB;
+}
+.rand-mod-card h4 {
+  margin: 0;
+  font-size: 0.94rem;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.3;
+}
+.rand-mod-list {
+  margin: 0.15rem 0 0;
+  padding-left: 1.05rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  font-size: 0.83rem;
+  line-height: 1.48;
+  color: var(--ink-2);
+}
+.rand-mod-list li strong { color: var(--ink); }
+.rand-mod-foot {
+  margin: 0.25rem 0 0;
+  font-size: 0.8rem;
+  line-height: 1.44;
+  color: var(--ink-2);
+}
+
 @media (max-width: 1060px) {
   .wall-blueprint-grid, .wall-clips-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 900px) {
-  .subsys-grid, .charts-pair, .case-grid, .case-split, .mu-two-col, .explain-grid, .hist-pair, .site-curves-grid, .obs-grid, .obs-split-2, .ve-grid, .base-control-grid, .wall-blueprint-grid, .wall-clips-grid, .fleet-grid, .pb-card-grid { grid-template-columns: minmax(0, 1fr); }
+  .subsys-grid, .charts-pair, .case-grid, .case-split, .mu-two-col, .explain-grid, .hist-pair, .site-curves-grid, .obs-grid, .obs-split-2, .ve-grid, .base-control-grid, .wall-blueprint-grid, .wall-clips-grid, .fleet-grid, .pb-card-grid, .rand-mod-grid { grid-template-columns: minmax(0, 1fr); }
   .pb-macro-pane { border-right: none; border-bottom: 1px solid var(--border); }
   .site-curve-card.site-curve-span-2, .obs-card.obs-span-2 { grid-column: auto; }
   .obs-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
