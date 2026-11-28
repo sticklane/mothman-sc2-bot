@@ -16778,11 +16778,12 @@
                 [fp-ov (or (l2-ctx-fp ctx) (rt-ensure-frame-perception! rt-ov (l2-ctx-obs ctx)))]
                 [owm-ov (and rt-ov (opponent-world-model-last-summary (rt-opponent-world-model rt-ov)))]
                 [kc-ov (and owm-ov (opponent-world-summary-known-unit-counts owm-ov))]
-                [air-syms '(void-ray voidray phoenix oracle carrier tempest battlecruiser banshee mutalisk)]
-                [vr-cnt (max (+ (fp-enemy-count fp-ov 'void-ray) (fp-enemy-count fp-ov 'voidray))
+                [fp-air-syms '(void-ray phoenix oracle carrier tempest battlecruiser banshee mutalisk)]
+                [owm-air-syms '(void-ray voidray phoenix oracle carrier tempest battlecruiser banshee mutalisk)]
+                [vr-cnt (max (fp-enemy-count fp-ov 'void-ray)
                              (if (hash? kc-ov) (+ (hash-ref kc-ov 'void-ray 0) (hash-ref kc-ov 'voidray 0)) 0))]
-                [air-cnt (max (for/sum ([s (in-list air-syms)]) (fp-enemy-count fp-ov s))
-                              (if (hash? kc-ov) (for/sum ([s (in-list air-syms)]) (hash-ref kc-ov s 0)) 0))])
+                [air-cnt (max (for/sum ([s (in-list fp-air-syms)]) (fp-enemy-count fp-ov s))
+                              (if (hash? kc-ov) (for/sum ([s (in-list owm-air-syms)]) (hash-ref kc-ov s 0)) 0))])
            (and (or (>= vr-cnt 3) (>= air-cnt 4)) (>= eff-pending-supply 2))))
        (when (and (not l2-zerg-heavy-air-ov-cap?)
                   (or (not live-larva-tracking-early?) (> explicit-larvae-early 0)))
@@ -19723,11 +19724,11 @@
   (define zerg-owm-kc-p1 (and zerg-owm-sum-p1 (opponent-world-summary-known-unit-counts zerg-owm-sum-p1)))
   (define zerg-owm-bc-p1 (and zerg-owm-sum-p1 (opponent-world-summary-known-bldg-counts zerg-owm-sum-p1)))
   (define-values (zerg-real-anti-air-threat? zerg-banshee-air-threat? zerg-heavy-cap-air-threat?)
-       (let* ([heavy-syms '(mutalisk void-ray voidray carrier tempest battlecruiser brood-lord broodlord colossus)]
+       (let* ([heavy-syms '(mutalisk void-ray carrier tempest battlecruiser brood-lord colossus)]
               [heavy-air-units (for/sum ([s (in-list heavy-syms)]) (fp-enemy-count fp-zp1 s))]
               [banshee-units (fp-enemy-count fp-zp1 'banshee)]
               [real-air-units (+ heavy-air-units banshee-units
-                                 (for/sum ([s (in-list '(oracle phoenix liberator liberator-ag viking viking-fighter))])
+                                 (for/sum ([s (in-list '(oracle phoenix liberator liberator-ag viking))])
                                    (fp-enemy-count fp-zp1 s)))]
               [transport-air-units (+ (fp-enemy-count fp-zp1 'medivac) (fp-enemy-count fp-zp1 'warp-prism)
                                       (fp-enemy-count fp-zp1 'warp-prism-phasing))]
@@ -19736,7 +19737,7 @@
                                  (for/sum ([s (in-list '(battlecruiser carrier tempest void-ray voidray brood-lord broodlord mutalisk))])
                                    (hash-ref zerg-owm-kc-p1 s 0))
                                  0)]
-              [vis-sptl-cnt (+ (fp-enemy-count fp-zp1 'starport-techlab) (fp-enemy-count fp-zp1 'starport-tech-lab))]
+              [vis-sptl-cnt (fp-enemy-count fp-zp1 'starport-techlab)]
               [owm-sptl-cnt (if (hash? zerg-owm-bc-p1)
                                 (+ (hash-ref zerg-owm-bc-p1 'starport-techlab 0) (hash-ref zerg-owm-bc-p1 'starport-tech-lab 0))
                                 0)]

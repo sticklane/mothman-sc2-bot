@@ -16564,7 +16564,8 @@
                      (not (memq 'probe (macro-brain-decision-scheduled-ids l44-p-60-pvp-nat))))
                 "L44-P0-2a(1) #03 PvP holds GW#5+ before Immortal#4 & #60 PvP natural locks Nexus over Robo/Probe")
 
-  ;; L44-P0-2a(2): Live Prod #5140062 Anti-Tempest PvP unlocks Stargate #1 @115G, Blink, VoidRay, & 8 GW
+  ;; L44-P0-2a(2) + L89P-Prod (4h): Anti-Tempest PvP escrows Stargate #1 @115G; once Fleet Beacon is ready
+  ;; with 2 Void Rays already built (VR cap <= 2), unlocks Carrier (350M/250G) + Stargate #2 (150M/150G) + Blink (150M/150G)!
   (reset-macro-escrow-tracker!)
   (define l44-p-tempest-sg1
     (step-priority-macro-brain
@@ -16586,7 +16587,7 @@
     (step-priority-macro-brain
      (make-macro-world-state
       #:race 'Protoss #:enemy-race 'Protoss #:frame 9400
-      #:minerals 560 #:gas 460 #:supply-used 92 #:supply-cap 130 #:workers 46 #:active-bases 3
+      #:minerals 660 #:gas 560 #:supply-used 92 #:supply-cap 130 #:workers 46 #:active-bases 3
       #:mineral-harvesters 34 #:gas-harvesters 12
       #:army-supply 46 #:enemy-threat-supply 24 #:under-attack? #f #:requires-anti-air? #t
       #:ready-building-counts (hasheq 'nexus 3 'pylon 15 'gateway 6 'cybernetics-core 1
@@ -16598,10 +16599,10 @@
       #:enemy-building-counts (hasheq 'stargate 2 'fleet-beacon 1)
       #:open-facility-slots (hasheq 'townhall 3 'gateway 4 'stargate 1 'twilight-council 1))))
   (assert-true! (and (eq? (macro-brain-decision-saving-for l44-p-tempest-sg1) 'stargate)
-                     (not (not (memq 'void-ray (macro-brain-decision-scheduled-ids l44-p-tempest-combo))))
+                     (not (not (memq 'carrier (macro-brain-decision-scheduled-ids l44-p-tempest-combo))))
                      (not (not (memq 'stargate (macro-brain-decision-scheduled-ids l44-p-tempest-combo))))
                      (not (not (memq 'blink (macro-brain-decision-scheduled-ids l44-p-tempest-combo)))))
-                "L44-P0-2a(2) #5140062 Anti-Tempest PvP escrows Stargate#1@115G & unlocks VoidRay+SG#2+Blink")
+                "L44-P0-2a(2) #5140062 Anti-Tempest PvP escrows Stargate#1@115G & unlocks Carrier(VR<=2)+SG#2+Blink")
 
   ;; L44-P0-2b(1): #62 SmoothBrain Turrets+1 Viking unlocks FactoryTechLab#1 & SiegeTank#1 + #72 12Pool blocks Nexus#2
   (reset-macro-escrow-tracker!)

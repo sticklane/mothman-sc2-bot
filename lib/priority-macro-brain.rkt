@@ -6193,7 +6193,10 @@
          (not eff-req-det?)
          (not requires-detection?)
          (not enemy-cap-air?)
-         ;; Passive home Stargate/Forge/Cannons with 0 threat & 0 enemy air combat never block Natural Nexus!
+         ;; Passive home Stargate/Forge/Cannons with 0 threat & 0 enemy air combat never block
+         ;; Natural Nexus past 2:15; an ultra-early (< 2:15) enemy Stargate still pauses greedy Nat!
+         (or (>= frame (SC2-SECONDS->FRAMES 135.0)) ; pro-data: 2:15 early Stargate proxy window
+             (= (bldg-count-equivalent enemy-b-counts 'stargate) 0))
          (= (bldg-count-equivalent enemy-b-counts 'dark-shrine) 0)
          (= enemy-air-combat-cnt 0)
          (<= enemy-threat-supply
@@ -16502,7 +16505,12 @@
              [zvz-rush-ling-boost? (max 660.0 plan-weight u0)]
              [zvz-rush-spine-boost? (max 650.0 plan-weight u0)]
              [terran-rush-marine-boost? (max 640.0 plan-weight u0)]
-             [(and emergency-rush-def-boost? (eq? cat 'combat-unit))
+             [(and emergency-rush-def-boost?
+                   (eq? cat 'combat-unit)
+                   (not (and protoss-root-cyber-due?
+                             (not pvz-first-zealot-wall-due?)
+                             (not pvz-early-ling-zealot-pump?)
+                             (eq? nsym 'zealot))))
               (max 620.0 (+ 340.0 u0))]
              [(hash-ref regime-u-b2c2a-ht nsym #f) => (lambda (uf) (max uf plan-weight u0))]
              [(and protoss-robo-immortal-due? (eq? nsym 'immortal))
