@@ -26,7 +26,8 @@
 (provide
  plan-nydus-worm-tactics
  plan-counter-nydus-worm-tactics
- plan-nydus-actions)
+ plan-nydus-actions
+ reset-nydus-unload-tracker!)
 
 ;; -----------------------------------------------------------------------------
 ;; 1. Fast Cached Observation, Index & Geometry Helpers (Zero Contract Churn)
@@ -38,6 +39,58 @@
 (define *flying-sym-cache* (make-hasheq))
 (define *noncombat-sym-cache* (make-hasheq))
 (define *unit-meta-cache* (make-hasheq))
+(define *nydus-last-unload-frame* (make-hasheqv))
+(define *nydus-last-seen-frame* -1)
+(define NYDUS-UNLOAD-COOLDOWN-FRAMES 28) ; physics: ~8f/unit Nydus Worm pop cadence; 28f prevents 4f unload-reset spam
+
+(define (reset-nydus-unload-tracker!)
+  (hash-clear! *nydus-last-unload-frame*)
+  (set! *nydus-last-seen-frame* -1))
+
+(define (nydus-bldg-cargo b)
+  (if (hash? b)
+      (max (fast-safe-nonneg-int (hash-ref b 'cargo-space-taken 0) 0)
+           (let ([ps (hash-ref b 'passengers '())])
+             (if (list? ps) (length ps) 0)))
+      0))
+
+(define (nydus-worm-already-unloading? w)
+  (and (hash? w)
+       (let ([cur-ab (fast-safe-int (hash-ref w 'order-ability-id 0) 0)])
+         (or (and (memv cur-ab '(1438 2371 3669 3670)) #t)
+             (let ([ords (hash-ref w 'orders '())])
+               (and (list? ords)
+                    (ormap (lambda (o)
+                             (define oab
+                               (cond
+                                 [(exact-integer? o) o]
+                                 [(hash? o) (fast-safe-int (hash-ref o 'ability-id 0) 0)]
+                                 [else 0]))
+                             (and (memv oab '(1438 2371 3669 3670)) #t))
+                           ords)))))))
+
+(define (nydus-unit-burrowed-or-immobile? au)
+  (if (not (hash? au))
+      #f
+      (let* ([raw-sym (fast-raw-unit-sym au)]
+             [csym (fast-canon-unit raw-sym)]
+             [raw-str (symbol->string raw-sym)])
+        (or (eq? (hash-ref au 'burrowed #f) #t)
+            (eq? (hash-ref au 'is-burrowed #f) #t)
+            (and (regexp-match? #rx"burrowed$" raw-str) #t)
+            (and (memq raw-sym
+                       '(lurker-burrowed lurker-mp-burrowed roach-burrowed zergling-burrowed
+                         baneling-burrowed infestor-burrowed swarm-host-burrowed
+                         swarm-host-burrowed-mp drone-burrowed widow-mine-burrowed
+                         swarm-host swarm-host-mp locust locust-mp locust-mp-flying broodling))
+                 #t)
+            (and (memq csym '(swarm-host swarm-host-mp locust locust-mp broodling)) #t)))))
+
+(define (nydus-unit-actively-fighting? au)
+  (and (hash? au)
+       (or (> (fast-safe-int (hash-ref au 'engaged-target-tag 0) 0) 0)
+           (> (fast-safe-real (hash-ref au 'weapon-cooldown 0.0) 0.0) 0.0)
+           (= (fast-safe-int (hash-ref au 'order-ability-id 0) 0) 23))))
 
 (define (fast-safe-real v default)
   (if (and (real? v) (< -inf.0 v +inf.0))
@@ -749,19 +802,28 @@
                (emit! (list 'build-nydus-worm (u-id (second nets))
                             (clamp-coord (- eex 10.0)) (clamp-coord (+ eey 10.0)))))]))
 
-        ;; Loop 87C: Pre-load up to 7 Queens + 24 ground army units once a worm is emerging/active
-        ;; OR once an active spotter is in position at the enemy main with a completed Network!
-        (when (and (pair? nets)
-                   (u-complete? (first nets))
+        ;; Loop 87C + Loop 89: Pre-load up to 7 Queens + 24 mobile unburrowed ground army units
+        ;; once a worm is emerging/active OR an active spotter is in position with a completed Network.
+        (define completed-nets
+          (for/fold ([acc '()] #:result (reverse acc))
+                    ([n (in-list nets)])
+            (if (u-complete? n) (cons n acc) acc)))
+        (when (and (pair? completed-nets)
                    (or (pair? worms) (pair? active-spotters)))
-          (define army (bucket-pos-ids au-ht '(zergling baneling roach ravager hydralisk lurker ultralisk)))
-          (define net0 (first nets))
+          (define army
+            (filter (lambda (au) (not (nydus-unit-burrowed-or-immobile? au)))
+                    (bucket-pos-ids au-ht '(zergling baneling roach ravager hydralisk lurker ultralisk))))
+          (define net0 (first completed-nets))
           (define nx0 (u-x net0 bx))
           (define ny0 (u-y net0 by))
           (for ([q (in-list (k-nearest-to nx0 ny0 7 queens 22.0))])
             (emit! (list 'nydus-load (u-id net0) (u-id q))))
           (for ([au (in-list (k-nearest-to nx0 ny0 24 army 24.0))])
             (emit! (list 'nydus-load (u-id net0) (u-id au)))))
+
+        (when (< frame *nydus-last-seen-frame*)
+          (reset-nydus-unload-tracker!))
+        (set! *nydus-last-seen-frame* frame)
 
         (define completed-worms
           (for/fold ([acc '()] #:result (reverse acc))
@@ -770,6 +832,8 @@
         (when (pair? completed-worms)
           (define au-cld (ensure-au-cloud! idx))
           (define eu-cld (ensure-eu-cloud! idx))
+          (define net-cargo
+            (for/sum ([n (in-list nets)]) (nydus-bldg-cargo n)))
           (define queen-pts
             (for/list ([q (in-list queens)])
               (vector (u-id q) (u-x q bx) (u-y q by) (u-energy q 0.0))))
@@ -777,35 +841,49 @@
             (define wid (u-id w))
             (define wx (u-x w ex))
             (define wy (u-y w ey))
-            ;; L59-P2 (`n20` fix): Only ground COMBAT allies can enter a Nydus Worm (`overseer`/`changeling` cannot!),
-            ;; only enemy COMBAT units count toward outnumbering (never 16 SCVs in a mineral line!), and never abort
-            ;; `(nydus-unload wid)` while the worm still holds cargo and has `>= 35%` HP!
+            ;; Loop 89: Only mobile, unburrowed ground combat units (never burrowed Lurkers /
+            ;; SwarmHosts which reject `2370` with code=73, and never actively fighting units)
+            ;; may evacuate, and NEVER into a dying (<45% HP) or exit-less Worm!
             (define local-allies
               (for/list ([au (in-list (cloud-entities-within au-cld wx wy 12.0))]
                          #:when (let ([meta (fast-unit-meta (fast-hash-raw-sym au))])
                                   (and (not (vector-ref meta 2))
-                                       (not (vector-ref meta 3)))))
+                                       (not (vector-ref meta 3))
+                                       (not (nydus-unit-burrowed-or-immobile? au)))))
                 au))
+            (define evac-idle-allies
+              (filter (lambda (au) (not (nydus-unit-actively-fighting? au))) local-allies))
             (define enemy-combat-cnt
               (for/sum ([eu (in-list (cloud-entities-within eu-cld wx wy 14.0))]
                         #:when (let ([meta (fast-unit-meta (fast-hash-raw-sym eu))])
                                  (and (not (vector-ref meta 1))
                                       (not (vector-ref meta 2)))))
                 1))
-            (define worm-cargo
-              (fast-safe-nonneg-int (hash-ref w 'cargo-space-taken 0) 0))
-            (define trapped-or-dying?
-              (and (pair? local-allies)
-                   (or (< (u-hp-frac w) 0.35)
-                       (and (= worm-cargo 0)
-                            (>= (length local-allies) 3)
-                            (>= enemy-combat-cnt (+ 1 (* 2 (length local-allies))))))))
+            (define worm-cargo (nydus-bldg-cargo w))
+            (define total-nydus-cargo (+ worm-cargo net-cargo))
+            (define safe-retreat-into-worm?
+              (and (pair? completed-nets)
+                   (pair? evac-idle-allies)
+                   (= total-nydus-cargo 0)
+                   (>= (u-hp-frac w) 0.45) ; physics: never stuff units into a dying Worm
+                   (>= (length local-allies) 3)
+                   (>= enemy-combat-cnt (+ 3 (* 3 (length local-allies))))))
             (cond
-              [trapped-or-dying?
-               (for ([au (in-list local-allies)])
+              [safe-retreat-into-worm?
+               (hash-remove! *nydus-last-unload-frame* wid)
+               (for ([au (in-list evac-idle-allies)])
                  (emit! (list 'nydus-load wid (u-id au))))]
               [else
-               (emit! (list 'nydus-unload wid))
+               (cond
+                 [(= total-nydus-cargo 0)
+                  (hash-remove! *nydus-last-unload-frame* wid)]
+                 [(and (not (nydus-worm-already-unloading? w))
+                       (let ([last-u (hash-ref *nydus-last-unload-frame* wid #f)])
+                         (or (not last-u)
+                             (< frame last-u)
+                             (>= (- frame last-u) NYDUS-UNLOAD-COOLDOWN-FRAMES))))
+                  (hash-set! *nydus-last-unload-frame* wid frame)
+                  (emit! (list 'nydus-unload wid))])
                (when (pair? queen-pts)
                  (define low-hp? (< (u-hp-frac w) 0.90))
                  (define tumor-x (clamp-coord (+ wx 2.0)))

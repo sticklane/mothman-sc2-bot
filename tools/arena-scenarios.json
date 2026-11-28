@@ -3748,7 +3748,7 @@
       "p1_upgrades": [
         "Blink"
       ],
-      "description": "Detection-First PvP (Mobile Detector): 4 Dark Templars + 8 Blink Stalkers sniping 2 Observers to blind 3 Immortals + 8 Stalkers",
+      "description": "Detection-First PvP (Mobile Detector): 4 Dark Templars + 8 Blink Stalkers + 1 Observer sniping 2 Observers to blind 3 Immortals + 8 Stalkers",
       "p1_units": [
         [
           "dark-templar",
@@ -3761,6 +3761,12 @@
           8,
           -5.0,
           0.0
+        ],
+        [
+          "observer",
+          1,
+          -4.6,
+          1.5
         ]
       ],
       "p2_units": [
@@ -14764,8 +14770,8 @@
         [
           "probe",
           1,
-          6.5,
-          0.0
+          3.2,
+          2.2
         ]
       ],
       "p2_units": [
@@ -14806,8 +14812,8 @@
         [
           "probe",
           1,
-          2.5,
-          0.0
+          3.5,
+          1.5
         ]
       ],
       "p2_units": [
@@ -15781,7 +15787,7 @@
         [
           "warp-prism",
           1,
-          9.5,
+          14.5,
           0.0
         ],
         [

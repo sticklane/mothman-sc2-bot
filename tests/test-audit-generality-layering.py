@@ -45,7 +45,8 @@ def make_struct_def(name: str, arity: int) -> str:
 
 
 def build_clean_mini_repo(root: Path) -> None:
-    """Populate a minimal valid synthetic repo with clean ABI arities and 7-dim OWM wiring."""
+    """Populate a minimal valid synthetic repo with clean ABI arities, 7-dim OWM, and L1 perception wiring."""
+    (root / "lib" / "perception").mkdir(parents=True, exist_ok=True)
     (root / "lib" / "plan").mkdir(parents=True, exist_ok=True)
     (root / "lib" / "econ").mkdir(parents=True, exist_ok=True)
     (root / "lib" / "tactics").mkdir(parents=True, exist_ok=True)
@@ -53,13 +54,24 @@ def build_clean_mini_repo(root: Path) -> None:
     (root / "sim").mkdir(parents=True, exist_ok=True)
     (root / "bots").mkdir(parents=True, exist_ok=True)
 
+    (root / "lib" / "perception" / "frame-perception.rkt").write_text(
+        "#lang racket/base\n"
+        "(provide build-frame-perception fp-ally-count fp-enemy-splash-safe? frame-perception-enemy-near-th-38?)\n"
+        "(define (build-frame-perception frame a b c d) #t)\n"
+        "(define (fp-ally-count fp sym) 0)\n"
+        "(define (fp-enemy-splash-safe? fp tag) #t)\n"
+        "(define (frame-perception-enemy-near-th-38? fp) #f)\n",
+        encoding="utf-8",
+    )
     (root / "lib" / "bot-runtime.rkt").write_text(
         "#lang racket\n"
         ";; Comment mentioning (struct live-bot-runtime ...) safely\n"
         + make_struct_def("live-bot-runtime", 19)
         + "(define (step-runtime obs)\n"
+        + "  (define fp (build-frame-perception 1 '() '() '() '()))\n"
+        + "  (define mc (fp-ally-count fp 'marine))\n"
         + "  (define b (opponent-world-summary-confirmed-bases obs))\n"
-        + "  b)\n",
+        + "  (list b mc))\n",
         encoding="utf-8",
     )
     (root / "lib" / "opponent-world-model.rkt").write_text(
@@ -98,10 +110,17 @@ def build_clean_mini_repo(root: Path) -> None:
     )
     (root / "lib" / "tactics" / "operation-controller.rkt").write_text(
         "#lang racket\n"
-        "(define (compute-tactical-op owm)\n"
+        "(define (compute-tactical-op owm #:perception [fp #f])\n"
+        "  (define near? (and fp (frame-perception-enemy-near-th-38? fp)))\n"
         "  (define arm (opponent-world-summary-believed-total-army-value owm))\n"
         "  (define upg (owm-upgrade-delta owm))\n"
-        "  (list arm upg))\n",
+        "  (list arm upg near?))\n",
+        encoding="utf-8",
+    )
+    (root / "lib" / "tactics" / "unit-mode-micro.rkt").write_text(
+        "#lang racket\n"
+        "(define (plan-tank-shot fp tag)\n"
+        "  (fp-enemy-splash-safe? fp tag))\n",
         encoding="utf-8",
     )
 
@@ -117,6 +136,7 @@ class TestAuditGeneralityLayering(unittest.TestCase):
                 check_apm_full=True,
                 strict_pro_constants=True,
                 require_all_owm_dims=True,
+                require_perception=True,
             )
             self.assertTrue(report["passed"], f"Expected clean pass, got: {report['hard_failures']}")
             self.assertEqual(len(report["generality_hits"]), 0)
@@ -124,6 +144,8 @@ class TestAuditGeneralityLayering(unittest.TestCase):
             self.assertEqual(len(report["layering_ratchet"]["violations"]), 0)
             self.assertEqual(len(report["pro_data_flags"]), 0)
             self.assertEqual(report["owm_wired_count"], 7)
+            self.assertTrue(report["perception_wiring"]["wired"])
+            self.assertIn("PERCEPTION_WIRED=OK", AGL.format_report(report))
             self.assertEqual(report["hygiene_and_abi"]["abi_mismatches"], 0)
 
     def test_generality_catches_code_and_diff_hacks(self) -> None:
@@ -300,6 +322,58 @@ class TestAuditGeneralityLayering(unittest.TestCase):
             self.assertEqual(report["owm_wired_count"], 6)
             self.assertEqual(report["owm_unwired_dims"], ["dim7_upgrades"])
 
+    def test_layer1_perception_wiring_build_l2_l3_l4_and_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            build_clean_mini_repo(root)
+
+            # 1. Remove runtime build & L2 consumer (leaving only comment + logging + require)
+            (root / "lib" / "bot-runtime.rkt").write_text(
+                "#lang racket\n"
+                '(require "perception/frame-perception.rkt")\n'
+                + make_struct_def("live-bot-runtime", 19)
+                + "(define (step-runtime obs fp)\n"
+                + "  ;; TODO: (build-frame-perception 1 '() '() '() '())\n"
+                + '  (fprintf (current-error-port) "cnt=~a" (fp-ally-count fp \'marine))\n'
+                + "  (opponent-world-summary-confirmed-bases obs))\n",
+                encoding="utf-8",
+            )
+            # 2. Replace L3 consumer with require + predicate-only + logging (not real consumption)
+            (root / "lib" / "tactics" / "operation-controller.rkt").write_text(
+                "#lang racket\n"
+                '(require "../perception/frame-perception.rkt")\n'
+                "(define (compute-tactical-op owm #:perception [fp #f])\n"
+                '  (fprintf (current-error-port) "near=~a" (frame-perception-enemy-near-th-38? fp))\n'
+                "  (list (frame-perception? fp)\n"
+                "        (opponent-world-summary-believed-total-army-value owm)\n"
+                "        (owm-upgrade-delta owm)))\n",
+                encoding="utf-8",
+            )
+            # 3. Remove L4 consumer (keep only require/typed path)
+            (root / "lib" / "tactics" / "unit-mode-micro.rkt").write_text(
+                "#lang racket\n"
+                '(require "../perception/frame-perception-typed.rkt")\n'
+                "(define (plan-tank-shot fp tag) #t)\n",
+                encoding="utf-8",
+            )
+
+            # Non-blocking by default (advisory), hard FAIL with require_perception=True
+            rep_adv = AGL.run_audit(root, "", require_perception=False)
+            self.assertTrue(rep_adv["passed"])
+            pw = rep_adv["perception_wiring"]
+            self.assertFalse(pw["wired"])
+            self.assertTrue(pw["module_present"])
+            self.assertEqual(pw["runtime_build_hits"], 0)
+            self.assertEqual(pw["l2_hits"], 0)
+            self.assertEqual(pw["l3_hits"], 0)
+            self.assertEqual(pw["l4_hits"], 0)
+            self.assertEqual(pw["missing"], ["runtime_build", "L2", "L3", "L4"])
+            self.assertIn("PERCEPTION_WIRED=UNWIRED(runtime_build,L2,L3,L4)", AGL.format_report(rep_adv))
+
+            rep_req = AGL.run_audit(root, "", require_perception=True)
+            self.assertFalse(rep_req["passed"])
+            self.assertTrue(any("PERCEPTION_UNWIRED" in f for f in rep_req["hard_failures"]))
+
     def test_complexity_budget_hygiene_and_abi(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -356,6 +430,9 @@ class TestAuditGeneralityLayering(unittest.TestCase):
             data = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertTrue(data["passed"])
             self.assertEqual(len(data["generality_hits"]), 0)
+            self.assertIn("perception_wiring", data)
+            self.assertTrue(data["perception_wiring"]["module_present"])
+            self.assertIn("PERCEPTION_WIRED=", proc.stdout)
             self.assertEqual(data["hygiene_and_abi"]["abi_mismatches"], 0)
             self.assertEqual(len(data["hygiene_and_abi"]["stray_zo"]), 0)
             self.assertLess(data["elapsed_ms"], 3500.0)

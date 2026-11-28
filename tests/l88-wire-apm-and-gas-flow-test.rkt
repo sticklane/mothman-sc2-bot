@@ -52,6 +52,7 @@
                  #:sh [sh 200.0]
                  #:rad [rad 1.0]
                  #:bp [bp 1.0]
+                 #:cloak [cloak 3]
                  #:powered? [powered? #t]
                  #:flying? [flying? #f]
                  #:orders [orders '()]
@@ -60,7 +61,7 @@
                  #:asgn [asgn 0]
                  #:ideal [ideal 0])
   (sc2-unit 1 alliance tag utype (if (= alliance 1) 1 (if (= alliance 4) 2 0))
-            (sc2-point3d x y 10.0) 0.0 rad bp 0 #f #t #f
+            (sc2-point3d x y 10.0) 0.0 rad bp cloak #f #t #f
             hp hp-max sh sh 50.0 200.0 mins vesp
             flying? #f #f powered? #f
             orders 0 '() 0 0 0.0 0 asgn ideal 0 '() 0 0))
@@ -482,6 +483,64 @@
                (= (hash-ref (hash-ref u23-st 'by_tier) 'P2 -1) 1))
           (format "1j. Stage-2 drop refractory / 3678 Stage 1c / urgent-23 tier failed: d=~a/~a l=~a/~a/~a u23=~a"
                   drops-after-1 drops-after-2 (length l0) (length l1) (length l2) u23-st)))
+
+;; 1k (Loop 89): O(K log K) governor exact same-sel ordering, 200-supply speed (< 3ms/step), & CloakState=4!
+(let ()
+  ;; Verify exact ordering on mixed batch with chats, cameras, P0 spells, Core P1 macro, & repeated same-sel tags
+  (define gov-eq (make-wire-apm-governor #:max-apm 760.0 #:burst-capacity 760.0))
+  (void (govern-sc2-wire-actions! gov-eq (list (sc2-raw-unit-command 251 #f 99001 '(4910) #f)) 100))
+  (define mix-cmds
+    (list (sc2-raw-camera-move 50.0 50.0 0.0)
+          (sc2-raw-unit-command 23 (sc2-point2d 60.0 60.0) 0 '(4911) #f)
+          (sc2-raw-unit-command 560 #f 0 '(4912) #f)
+          (sc2-raw-unit-command 524 #f 0 '(4910) #f)     ;; initial same-sel '(4910) -> 2x density beats 560!
+          (sc2-raw-unit-command 251 #f 99002 '(4913) #f) ;; P0 spell -> switches cur-sel to '(4913) mid-step!
+          (sc2-chat-action "glhf" #f)                    ;; cost 0 -> +inf.0 density -> FIRST!
+          (sc2-raw-unit-command 23 (sc2-point2d 62.0 60.0) 0 '(4913) #f) ;; mid-step same-sel '(4913) beats idx=1!
+          (sc2-raw-unit-command 23 (sc2-point2d 64.0 60.0) 0 '(4914) #f))) ;; idx=7 loses tie-break to idx=1 (4911)
+  (define eq-out (govern-sc2-wire-actions! gov-eq mix-cmds 104))
+  (define eq-sig
+    (map (lambda (c)
+           (cond
+             [(sc2-chat-action? c) 'chat]
+             [(sc2-raw-camera-move? c) 'cam]
+             [else (list (sc2-raw-unit-command-ability-id c)
+                         (car (sc2-raw-unit-command-unit-tags c)))]))
+         eq-out))
+  ;; Expected exact greedy V(c)/ev-cost(c, cur-sel) sequence (fresh gov-eq has dt-train=1104):
+  ;; 1. chat (cost 0, +inf.0) -> cur-sel stays '(4910)
+  ;; 2. (524 4910) initial same-sel cost 1 (dens=3030 > 560's 1515) -> cur-sel='(4910)
+  ;; 3. (560 4912) stale train cost 2 (dens=1515 > 251's 1420) -> cur-sel='(4912)
+  ;; 4. (251 4913) P0 spell cost 2 (dens=1420) -> switches cur-sel='(4913) mid-step!
+  ;; 5. (23 4913) idx=6 jumps ahead of idx=1 via mid-step same-sel '(4913) cost 1 (dens=560 > 280)!
+  ;; 6. (23 4911) idx=1 beats (23 4914) idx=7 on equal-density idx tie-break (both cost 2, dens=280)
+  ;; 7. (23 4914) idx=7 (cost 2, dens=280 > cam's 160)
+  ;; 8. cam cost 1 (dens=160)
+  (define expected-sig '(chat (524 4910) (560 4912) (251 4913) (23 4913) (23 4911) (23 4914) cam))
+  ;; 240-command 200-supply speed check (< 3.0 ms/step average over 10 steps)
+  (define gov-spd (make-wire-apm-governor #:max-apm 760.0 #:burst-capacity 760.0))
+  (define t0 (current-inexact-monotonic-milliseconds))
+  (for ([s (in-range 10)])
+    (define gl (+ 3000 (* s 20)))
+    (define cmds240
+      (for/list ([k (in-range 240)])
+        (sc2-raw-unit-command 23 (sc2-point2d (+ 10.0 (modulo k 90)) (+ 10.0 (quotient k 10)))
+                              0 (list (+ 80000 (* s 300) k)) #f)))
+    (void (govern-sc2-wire-actions! gov-spd cmds240 gl)))
+  (define avg-ms (/ (- (current-inexact-monotonic-milliseconds) t0) 10.0))
+  ;; CloakState=4 (CloakedAllied) check
+  (define g-c4 (mk-unit 4951 50 1 40.0 40.0 #:cloak 4))
+  (define g-c3 (mk-unit 4952 50 1 42.0 40.0 #:cloak 3))
+  (define obs-c (mk-obs 5000 100 50 (list g-c4 g-c3)))
+  (define rt-c (sc2-observation->runtime-obs-hash obs-c))
+  (define u4 (findf (lambda (h) (= (hash-ref h 'id) 4951)) (hash-ref rt-c 'ally-units '())))
+  (define u3 (findf (lambda (h) (= (hash-ref h 'id) 4952)) (hash-ref rt-c 'ally-units '())))
+  (check! (and (equal? eq-sig expected-sig)
+               (< avg-ms 3.0)
+               (and u4 (eq? (hash-ref u4 'cloaked #f) #t))
+               (and u3 (eq? (hash-ref u3 'cloaked #t) #f)))
+          (format "1k. O(K log K) exact order / 200-sup speed / CloakState=4 failed: sig=~a avgMs=~a u4=~a u3=~a"
+                  eq-sig avg-ms (and u4 (hash-ref u4 'cloaked #f)) (and u3 (hash-ref u3 'cloaked #t)))))
 
 ;; =============================================================================
 ;; SECTION 2: Closed-Form SC2 Physics Flow-Balanced Gas Saturation

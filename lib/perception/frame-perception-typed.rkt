@@ -1,0 +1,120 @@
+#lang typed/racket/base
+
+;; =============================================================================
+;; `lib/perception/frame-perception-typed.rkt`
+;; Zero-Chaperone Typed Racket Opaque Bridge to `frame-perception.rkt`.
+;;
+;; Exposes `FramePerception`, `SpatialGrid`, and `FpEntry` as `#:opaque` types
+;; with flat-typed query helpers (primitives, opaque structs, flat lists) so
+;; Typed Racket modules (`unit-mode-micro.rkt`, `pro-spellcaster-micro.rkt`,
+;; `transport-drop-micro.rkt`, `operation-controller.rkt`) consume the exact
+;; same per-frame Layer 1 perception snapshot with ZERO contract-chaperone
+;; overhead!
+;; =============================================================================
+
+(require typed/racket/base)
+
+(require/typed/provide "frame-perception.rkt"
+  ;; Opaque Layer 1 types (zero chaperone wrappers)
+  [#:opaque FramePerception frame-perception?]
+  [#:opaque SpatialGrid spatial-grid?]
+  [#:opaque FpEntry fp-entry?]
+
+  ;; Constants & grid math
+  [FP-GRID-CELL-SIZE Float]
+  [FP-DEFAULT-SPLASH-CHECK-RADIUS Float]
+  [fp-coord->cell (-> Float Integer)]
+  [fp-grid-cell-key (-> Integer Integer Integer)]
+
+  ;; Packed entry flat accessors
+  [fp-entry-tag (-> FpEntry Integer)]
+  [fp-entry-x (-> FpEntry Float)]
+  [fp-entry-y (-> FpEntry Float)]
+  [fp-entry-val (-> FpEntry Float)]
+  [fp-entry-sup (-> FpEntry Float)]
+  [fp-entry-air? (-> FpEntry Boolean)]
+  [fp-entry-bldg? (-> FpEntry Boolean)]
+  [fp-entry-sym (-> FpEntry Symbol)]
+  [fp-entry-unit (-> FpEntry Any)]
+
+  ;; FramePerception metadata & spatial grid accessors
+  [frame-perception-frame (-> FramePerception Integer)]
+  [frame-perception-race (-> FramePerception Symbol)]
+  [frame-perception-minerals (-> FramePerception Integer)]
+  [frame-perception-vespene (-> FramePerception Integer)]
+  [frame-perception-supply-used (-> FramePerception Float)]
+  [frame-perception-supply-cap (-> FramePerception Float)]
+  [frame-perception-ally-ground-grid (-> FramePerception SpatialGrid)]
+  [frame-perception-ally-all-grid (-> FramePerception SpatialGrid)]
+  [frame-perception-enemy-ground-grid (-> FramePerception SpatialGrid)]
+  [frame-perception-enemy-all-grid (-> FramePerception SpatialGrid)]
+
+  ;; Pre-classified partition list accessors (flat `(Listof Any)` = O(1) `list?` check)
+  [frame-perception-ally-combat-units (-> FramePerception (Listof Any))]
+  [frame-perception-ally-ground-combat (-> FramePerception (Listof Any))]
+  [frame-perception-ally-air-combat (-> FramePerception (Listof Any))]
+  [frame-perception-ally-workers (-> FramePerception (Listof Any))]
+  [frame-perception-ally-queens (-> FramePerception (Listof Any))]
+  [frame-perception-ally-spellcasters (-> FramePerception (Listof Any))]
+  [frame-perception-ally-detectors (-> FramePerception (Listof Any))]
+  [frame-perception-ally-transports (-> FramePerception (Listof Any))]
+  [frame-perception-ally-injured-transfuse (-> FramePerception (Listof Any))]
+  [frame-perception-ally-ths (-> FramePerception (Listof Any))]
+  [frame-perception-ally-completed-ths (-> FramePerception (Listof Any))]
+  [frame-perception-enemy-combat-units (-> FramePerception (Listof Any))]
+  [frame-perception-enemy-ground-combat (-> FramePerception (Listof Any))]
+  [frame-perception-enemy-air-combat (-> FramePerception (Listof Any))]
+  [frame-perception-enemy-workers (-> FramePerception (Listof Any))]
+  [frame-perception-enemy-detectors (-> FramePerception (Listof Any))]
+  [frame-perception-enemy-cloaked-or-burrowed (-> FramePerception (Listof Any))]
+  [frame-perception-enemy-ths (-> FramePerception (Listof Any))]
+  [frame-perception-enemies-within-38-of-th (-> FramePerception (Listof Any))]
+
+  ;; Flat-typed spatial grid queries
+  [fp-grid-count (-> SpatialGrid Integer)]
+  [fp-grid-query-radius (->* (SpatialGrid Real Real Real) (#:include-bldgs? Boolean) (Listof FpEntry))]
+  [fp-grid-count-within (->* (SpatialGrid Real Real Real) (#:include-bldgs? Boolean) Integer)]
+  [fp-grid-nearest (->* (SpatialGrid Real Real Real) (#:include-bldgs? Boolean) (Option FpEntry))]
+  [fp-grid-cluster-score (->* (SpatialGrid Real Real Real) (#:mode Symbol #:include-bldgs? Boolean) Float)]
+  [fp-best-enemy-cluster-values
+   (->* (FramePerception Real Real Real Real)
+        (#:ground-only? Boolean #:mode Symbol #:min-score Real)
+        (Values Float Float Float Integer))]
+
+  ;; Per-frame memoized splash safety
+  [fp-enemy-splash-safe?
+   (->* (FramePerception Integer)
+        (#:splash-radius Real #:exclude-ally-tag Integer)
+        Boolean)]
+  [fp-enemy-splash-safe-at?
+   (->* (FramePerception Real Real)
+        (#:splash-radius Real #:exclude-ally-tag Integer)
+        Boolean)]
+
+  ;; O(1) counts, tag lookups & canonical home-perimeter signals
+  [fp-ally-count (-> FramePerception Symbol Integer)]
+  [fp-ally-in-prog-count (-> FramePerception Symbol Integer)]
+  [fp-ally-total-count (-> FramePerception Symbol Integer)]
+  [fp-enemy-count (-> FramePerception Symbol Integer)]
+  [fp-ally-unit-by-tag (-> FramePerception Integer Any)]
+  [fp-enemy-unit-by-tag (-> FramePerception Integer Any)]
+  [fp-has-home-economy-base? (-> FramePerception Boolean)]
+  [fp-enemy-near-th-14? (-> FramePerception Boolean)]
+  [fp-enemy-near-th-26? (-> FramePerception Boolean)]
+  [fp-enemy-near-th-38? (-> FramePerception Boolean)]
+  [fp-enemy-near-th-40? (-> FramePerception Boolean)]
+  [fp-nearest-enemy-to-own-th-dist (-> FramePerception Float)]
+  [fp-ally-army-supply (-> FramePerception Float)]
+  [fp-ally-army-val (-> FramePerception Float)]
+  [fp-enemy-visible-army-val (-> FramePerception Float)]
+
+  ;; Builder (when constructed directly from Typed Racket tests/callers)
+  [build-frame-perception
+   (->* (Integer (Listof Any) (Listof Any) (Listof Any) (Listof Any))
+        (#:minerals Integer
+         #:vespene Integer
+         #:supply-used Real
+         #:supply-cap Real
+         #:race Symbol
+         #:skip-build-order? Boolean)
+        FramePerception)])

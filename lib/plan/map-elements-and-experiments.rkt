@@ -3131,11 +3131,18 @@
      #:has-townhall? has-live-econ-th?
      #:townhall-pts (append ths enemy-ths)
      #:expansion-pads expansion-pads))
-  ;; L59-H2H (`#1566` Fix #1): Gate Phase 7 `plan-destructible-rocks-and-rockslides` strictly to
-  ;; Arena (`0` owned townhalls) so live full matches NEVER hijack combat units onto Destructible*/Collapsible*
-  ;; mid-fight while `nc-09` & `nc-10` (`0` townhalls) stay 100% green!
+  ;; Loop 89: Gate `plan-destructible-rocks-and-rockslides` using `has-live-econ-th?`
+  ;; (instead of raw `(pair? ths)`), so isolated Tactics Arena drills keeping 1 anchor
+  ;; TownHall (`0..1` nearby workers, `0` other buildings) execute rock/rockslide clearing
+  ;; while live macro matches with active economy NEVER hijack combat units onto rocks!
+  (define allow-rock-plan? : Boolean
+    (or (null? ths)
+        (and (not has-live-econ-th?)
+             (or (>= (length combat) 2)
+                 (pair? enemy-units)
+                 (pair? enemy-buildings)))))
   (define rock-dirs
-    (if (pair? ths)
+    (if (not allow-rock-plan?)
         '()
         (plan-destructible-rocks-and-rockslides
          combat neutral-units enemy-units

@@ -29,7 +29,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -39,17 +39,55 @@ DEFAULT_ARENA_DIR = Path(
 DEFAULT_BENCH_SEED = "mothman-v1"
 DEFAULT_ROTATED_BENCH_SEED = "mothman-v1-rot1"
 DEFAULT_KEEP_SNAPSHOTS = 6
-DEFAULT_LADDER_WORKERS = 6
-DEFAULT_TACTICS_WORKERS = 2
-DEFAULT_MAX_TOTAL_SC2 = 10
+DEFAULT_LADDER_WORKERS = 4
+DEFAULT_TACTICS_WORKERS = 1
+DEFAULT_MAX_TOTAL_SC2 = 6
 DEFAULT_MAX_LOADAVG = 0.0
 DEFAULT_POLL_SEC = 5.0
-DEFAULT_TIMEOUT_SEC = 480
+DEFAULT_TIMEOUT_SEC = 720
 DEFAULT_MAX_GAME_TIME = 33600
 CHEESE_MAX_GAME_TIME = 16128
+DEFAULT_MAX_INFRA_RETRIES = 3
+DEFAULT_WORKER_STAGGER_SEC = 9.0
+DEFAULT_NICE_LEVEL = 10
+DEFAULT_PERF_LOADAVG_SUPPRESS = 20.0
+TACTICS_TRADE_COMPARE_CAP = 10.0
+TACTICS_CRUSHING_WIN_TRADE = 3.0
 
 MAIN_BOTS = ("Mothman-Z", "Mothman-T", "Mothman-P")
 CHEESE_BOTS = ("Mothman-PC", "Mothman-TC", "Mothman-ZC")
+CHEESE_BOT_SET = frozenset(CHEESE_BOTS)
+
+MILESTONE_ORDER = (
+    "tier1_sentinel",
+    "tier1_core_dummy",
+    "tier2_full84",
+    "tier2_all_dummy",
+    "tier3_core_self",
+    "tier3_multiseed",
+)
+
+INFRA_ERROR_RAW_RESULTS = frozenset({
+    "containererror",
+    "container_error",
+    "infraerror",
+    "infra_error",
+    "initializationerror",
+    "initialization_error",
+})
+LEGIT_ZERO_DUR_RAW_RESULTS = frozenset({
+    "player1win",
+    "player2win",
+    "player1crash",
+    "player1timeout",
+    "player2crash",
+    "player2timeout",
+    "tie",
+})
+OPPONENT_FAULT_RAW_RESULTS = frozenset({
+    "player2crash",
+    "player2timeout",
+})
 
 ALL_LADDER_TIERS = ("tier1_sentinel", "tier2_full84", "tier3_multiseed")
 ALL_TACTICS_TIERS = ("tier1_core_dummy", "tier2_all_dummy", "tier3_core_self")
@@ -99,6 +137,15 @@ def atomic_write_json(path: Path, payload: Any) -> None:
     tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
     tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp, path)
+
+
+def wrap_with_nice(cmd: list[str], nice_level: int = DEFAULT_NICE_LEVEL) -> list[str]:
+    if nice_level <= 0:
+        return list(cmd)
+    nice_bin = shutil.which("nice")
+    if not nice_bin:
+        return list(cmd)
+    return [nice_bin, "-n", str(int(nice_level)), *cmd]
 
 
 def normalize_cohort(raw: str | None, is_selfplay: bool = False) -> str:
@@ -267,6 +314,7 @@ CREATE TABLE IF NOT EXISTS ladder_results (
     w6_workers INTEGER,
     replay_path TEXT DEFAULT '',
     log_path TEXT DEFAULT '',
+    host_loadavg REAL,
     finished_at TEXT NOT NULL
 );
 
@@ -291,6 +339,7 @@ CREATE TABLE IF NOT EXISTS tactics_results (
     rev_id TEXT NOT NULL,
     opponent_mode TEXT NOT NULL,
     scenario_id TEXT NOT NULL,
+    tier TEXT NOT NULL DEFAULT '',
     category TEXT NOT NULL DEFAULT '',
     terrain TEXT NOT NULL DEFAULT '',
     race TEXT NOT NULL DEFAULT '',
@@ -339,6 +388,21 @@ CREATE INDEX IF NOT EXISTS idx_alerts_rev
 """
 
 
+def _ensure_schema_migrations(conn: sqlite3.Connection) -> None:
+    lr_cols = {
+        str(r["name"])
+        for r in conn.execute("PRAGMA table_info(ladder_results)").fetchall()
+    }
+    if "host_loadavg" not in lr_cols:
+        conn.execute("ALTER TABLE ladder_results ADD COLUMN host_loadavg REAL")
+    tr_cols = {
+        str(r["name"])
+        for r in conn.execute("PRAGMA table_info(tactics_results)").fetchall()
+    }
+    if "tier" not in tr_cols:
+        conn.execute("ALTER TABLE tactics_results ADD COLUMN tier TEXT NOT NULL DEFAULT ''")
+
+
 def open_db(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=30.0, check_same_thread=False)
@@ -348,6 +412,7 @@ def open_db(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=15000;")
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.executescript(SCHEMA_SQL)
+    _ensure_schema_migrations(conn)
     conn.commit()
     return conn
 
@@ -1057,6 +1122,7 @@ def _extract_tactics_row(
     rev_id: str,
     default_opp_mode: str = "dummy",
     finished_at: str | None = None,
+    default_tier: str = "",
 ) -> dict[str, Any] | None:
     sid = str(rec.get("scenario_id") or rec.get("id") or "").strip()
     if not sid:
@@ -1082,6 +1148,7 @@ def _extract_tactics_row(
         "rev_id": rev_id,
         "opponent_mode": opp_mode,
         "scenario_id": sid,
+        "tier": str(rec.get("tier") or default_tier or ""),
         "category": str(rec.get("category") or ""),
         "terrain": str(rec.get("terrain") or "open"),
         "race": str(rec.get("race") or ""),
@@ -1256,15 +1323,32 @@ def seed_baseline(
     }
 
 
-def upsert_tactics_result(conn: sqlite3.Connection, row: dict[str, Any]) -> None:
+def upsert_tactics_result(
+    conn: sqlite3.Connection,
+    row: dict[str, Any],
+    *,
+    preserve_tier1: bool = True,
+) -> bool:
+    row_tier = str(row.get("tier") or "")
+    if preserve_tier1 and row_tier == "tier2_all_dummy":
+        existing = conn.execute(
+            """
+            SELECT tier FROM tactics_results
+            WHERE rev_id = ? AND opponent_mode = ? AND scenario_id = ?
+            """,
+            (row["rev_id"], row["opponent_mode"], row["scenario_id"]),
+        ).fetchone()
+        if existing and str(existing["tier"] or "") == "tier1_core_dummy":
+            return False
     conn.execute(
         """
         INSERT INTO tactics_results
-            (rev_id, opponent_mode, scenario_id, category, terrain, race, enemy_race,
+            (rev_id, opponent_mode, scenario_id, tier, category, terrain, race, enemy_race,
              passed, trade_ratio, win_margin, our_surviving_val, enemy_surviving_val,
              elapsed_frames, step_p95_ms, finished_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(rev_id, opponent_mode, scenario_id) DO UPDATE SET
+            tier = COALESCE(NULLIF(excluded.tier, ''), tactics_results.tier),
             category = excluded.category,
             terrain = excluded.terrain,
             race = excluded.race,
@@ -1282,6 +1366,7 @@ def upsert_tactics_result(conn: sqlite3.Connection, row: dict[str, Any]) -> None
             row["rev_id"],
             row["opponent_mode"],
             row["scenario_id"],
+            row_tier,
             row["category"],
             row["terrain"],
             row["race"],
@@ -1296,6 +1381,81 @@ def upsert_tactics_result(conn: sqlite3.Connection, row: dict[str, Any]) -> None
             row["finished_at"],
         ),
     )
+    return True
+
+
+def load_tactics_catalog_scenarios(repo_dir: Path) -> list[dict[str, Any]]:
+    cand = repo_dir / "tools" / "arena-scenarios.json"
+    if not cand.is_file():
+        cand = REPO_ROOT / "tools" / "arena-scenarios.json"
+    if not cand.is_file():
+        return []
+    try:
+        doc = json.loads(cand.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if isinstance(doc, dict):
+        items = doc.get("scenarios") or []
+    elif isinstance(doc, list):
+        items = doc
+    else:
+        items = []
+    return [sc for sc in items if isinstance(sc, dict) and str(sc.get("id") or "").strip()]
+
+
+def select_tactics_shard_scenario_ids(
+    conn: sqlite3.Connection,
+    repo_dir: Path,
+    rev_id: str,
+    item: dict[str, Any],
+) -> list[str] | None:
+    """Compute exact non-overlapping scenario IDs for a tier2_all_dummy shard.
+
+    When tier1_core_dummy is part of the same revision (or already populated),
+    tier2_all_dummy runs only non-core scenarios (`fast_core == False`) and also
+    skips any scenario IDs already recorded in `tactics_results` for `(rev_id, opponent_mode)`.
+    Returns `None` for non-tier2 tiers or when no scenario catalog exists (fallback to `--suite`).
+    """
+    if str(item.get("tier") or "") != "tier2_all_dummy":
+        return None
+    catalog = load_tactics_catalog_scenarios(repo_dir)
+    if not catalog:
+        return None
+    opp_mode = str(item.get("opponent_mode") or "dummy")
+    has_tier1 = bool(
+        conn.execute(
+            """
+            SELECT 1 FROM tactics_queue
+            WHERE rev_id = ? AND tier = 'tier1_core_dummy' AND status != 'superseded'
+            LIMIT 1
+            """,
+            (rev_id,),
+        ).fetchone()
+    ) or bool(
+        conn.execute(
+            """
+            SELECT 1 FROM tactics_results
+            WHERE rev_id = ? AND opponent_mode = ? AND tier = 'tier1_core_dummy'
+            LIMIT 1
+            """,
+            (rev_id, opp_mode),
+        ).fetchone()
+    )
+    if has_tier1:
+        base_ids = [str(sc["id"]).strip() for sc in catalog if not bool(sc.get("fast_core", False))]
+    else:
+        base_ids = [str(sc["id"]).strip() for sc in catalog]
+    scount = max(1, safe_int(item.get("shard_count"), 1))
+    sidx = safe_int(item.get("shard_index"), 0)
+    shard_slice = [sid for idx, sid in enumerate(base_ids) if idx % scount == sidx]
+    done_ids = {
+        str(r["scenario_id"])
+        for r in conn.execute(
+            "SELECT scenario_id FROM tactics_results WHERE rev_id = ? AND opponent_mode = ?",
+            (rev_id, opp_mode),
+        ).fetchall()
+    }
+    return [sid for sid in shard_slice if sid not in done_ids]
 
 
 # ---------------------------------------------------------------------------
@@ -1414,9 +1574,49 @@ def parse_match_log_telemetry(log_path: Path | None, summary_match: dict[str, An
                         out["step_p95_ms"] = safe_float(tm.group(3), 0.0)
         out["op_modes"] = op_counts
 
-    if str(srec.get("raw_result") or "").lower() in ("player1crash", "crash", "error"):
+    if str(srec.get("raw_result") or "").strip().lower() in ("player1crash", "crash"):
         out["crashes"] = max(1, out["crashes"])
     return out
+
+
+def is_infra_container_error(result: dict[str, Any]) -> bool:
+    """Return True when a match failed due to container/infra errors rather than gameplay.
+
+    Infrastructure ContainerError / InfraError outcomes (or duration_sec == 0 with
+    missing replay + missing score.json and crashes == 0, excluding legitimate
+    bot/opponent crash or timeout outcomes) must be retried or marked infra_error
+    on ladder_queue, never inserted into ladder_results as loss / GS=0.0.
+    """
+    if not isinstance(result, dict):
+        return False
+    if safe_int(result.get("crashes"), 0) > 0:
+        return False
+    raw_res = str(result.get("raw_result") or "").strip().lower()
+    if raw_res in ("player1crash", "player1timeout", "player2crash", "player2timeout"):
+        return False
+    if bool(result.get("infra_error")):
+        return True
+    if raw_res in INFRA_ERROR_RAW_RESULTS:
+        return True
+    dur = safe_float(result.get("duration_sec"), 0.0)
+    has_replay = bool(str(result.get("replay_path") or "").strip())
+    if "score_missing" in result:
+        score_missing = bool(result.get("score_missing"))
+    else:
+        score_missing = (
+            result.get("game_score") is None
+            or safe_float(result.get("game_score"), 0.0) == 0.0
+        )
+    if raw_res in ("error", "harnesstimeout", "cancelled") and dur <= 0.0 and not has_replay and score_missing:
+        return True
+    if (
+        raw_res not in LEGIT_ZERO_DUR_RAW_RESULTS
+        and dur <= 0.0
+        and not has_replay
+        and score_missing
+    ):
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -1514,6 +1714,13 @@ def _get_revision_baseline(conn: sqlite3.Connection, rev_id: str) -> str:
     return ""
 
 
+def _is_verc_row(row: dict[str, Any]) -> bool:
+    return (
+        str(row.get("opp_cohort") or "") == "cheese_radar"
+        or str(row.get("bot") or "") in CHEESE_BOT_SET
+    )
+
+
 def _latest_ladder_by_pair(
     conn: sqlite3.Connection,
     rev_id: str,
@@ -1530,7 +1737,29 @@ def _latest_ladder_by_pair(
     by_pair: dict[tuple[str, str], dict[str, Any]] = {}
     for r in rows:
         d = dict(r)
-        if exclude_cheese and d.get("opp_cohort") == "cheese_radar":
+        if exclude_cheese and _is_verc_row(d):
+            continue
+        key = (str(d["bot"]), str(d["opponent"]))
+        by_pair[key] = d
+    return by_pair
+
+
+def _latest_verc_by_pair(
+    conn: sqlite3.Connection,
+    rev_id: str,
+) -> dict[tuple[str, str], dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT * FROM ladder_results
+        WHERE rev_id = ?
+        ORDER BY id ASC
+        """,
+        (rev_id,),
+    ).fetchall()
+    by_pair: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in rows:
+        d = dict(r)
+        if not _is_verc_row(d):
             continue
         key = (str(d["bot"]), str(d["opponent"]))
         by_pair[key] = d
@@ -1573,7 +1802,19 @@ def evaluate_ladder_alerts(
                     )
                 )
         p95 = safe_float(latest_row.get("step_p95_ms"), 0.0)
-        if p95 > 40.0:
+        dur = safe_float(latest_row.get("duration_sec"), 0.0)
+        raw_res_low = str(latest_row.get("raw_result") or "").strip().lower()
+        host_load = (
+            safe_float(latest_row.get("host_loadavg"), 0.0)
+            if latest_row.get("host_loadavg") is not None
+            else 0.0
+        )
+        suppress_perf = (
+            dur < 30.0
+            or raw_res_low in OPPONENT_FAULT_RAW_RESULTS
+            or host_load > DEFAULT_PERF_LOADAVG_SUPPRESS
+        )
+        if p95 > 40.0 and not suppress_perf:
             sev = "critical" if p95 > 60.0 else "warning"
             fired.append(
                 _upsert_alert(
@@ -1780,8 +2021,11 @@ def evaluate_tactics_alerts(
             )
         base_trade = safe_float(brow["trade_ratio"], 0.0)
         rev_trade = safe_float(r.get("trade_ratio"), 0.0)
-        if base_trade >= 0.5 and rev_trade <= base_trade * 0.75 + 1e-9:
-            drop_pct = ((rev_trade - base_trade) / base_trade) * 100.0
+        base_t_cap = min(base_trade, TACTICS_TRADE_COMPARE_CAP)
+        rev_t_cap = min(rev_trade, TACTICS_TRADE_COMPARE_CAP)
+        crushing_win = rev_passed == 1 and rev_t_cap >= TACTICS_CRUSHING_WIN_TRADE
+        if not crushing_win and base_t_cap >= 0.5 and rev_t_cap <= base_t_cap * 0.75 + 1e-9:
+            drop_pct = ((rev_t_cap - base_t_cap) / base_t_cap) * 100.0
             fired.append(
                 _upsert_alert(
                     conn,
@@ -1791,11 +2035,11 @@ def evaluate_tactics_alerts(
                     severity="warning",
                     scope=scope,
                     metric="trade_ratio",
-                    rev_value=round(rev_trade, 3),
-                    baseline_value=round(base_trade, 3),
+                    rev_value=round(rev_t_cap, 3),
+                    baseline_value=round(base_t_cap, 3),
                     sample_n=1,
                     detail=(
-                        f"Tactical trade drop {base_trade:.2f} -> {rev_trade:.2f} "
+                        f"Tactical trade drop {base_t_cap:.2f} -> {rev_t_cap:.2f} "
                         f"({drop_pct:.1f}%) on {r['scenario_id']}"
                     ),
                 )
@@ -1977,11 +2221,12 @@ def build_status_payload(
 
     rev_rows = (
         [
-            dict(r)
+            d
             for r in conn.execute(
-                "SELECT * FROM ladder_results WHERE rev_id = ? AND opp_cohort != 'cheese_radar'",
+                "SELECT * FROM ladder_results WHERE rev_id = ?",
                 (target_rev,),
             ).fetchall()
+            if not _is_verc_row((d := dict(r)))
         ]
         if target_rev
         else []
@@ -2085,11 +2330,137 @@ def build_alerts_payload(
     }
 
 
+def build_milestones_payload(
+    conn: sqlite3.Connection,
+    state_dir: Path,
+    rev_id: str | None = None,
+) -> dict[str, Any]:
+    target_rev = _resolve_target_rev(conn, rev_id)
+    base_rev = _get_revision_baseline(conn, target_rev) if target_rev else ""
+    milestones: dict[str, dict[str, Any]] = {}
+    completed_list: list[str] = []
+
+    ladder_tier_set = set(ALL_LADDER_TIERS)
+    tactics_opp_by_tier = {
+        "tier1_core_dummy": "dummy",
+        "tier2_all_dummy": "dummy",
+        "tier3_core_self": "self",
+    }
+
+    for tier in MILESTONE_ORDER:
+        kind = "ladder" if tier in ladder_tier_set else "tactics"
+        table = "ladder_queue" if kind == "ladder" else "tactics_queue"
+        counts: dict[str, int] = {
+            "queued": 0,
+            "running": 0,
+            "done": 0,
+            "infra_error": 0,
+            "failed": 0,
+            "superseded": 0,
+        }
+        completed_at: str | None = None
+        if target_rev:
+            for row in conn.execute(
+                f"SELECT status, COUNT(*) AS cnt FROM {table} WHERE rev_id = ? AND tier = ? GROUP BY status",
+                (target_rev, tier),
+            ).fetchall():
+                st_key = str(row["status"])
+                counts[st_key] = counts.get(st_key, 0) + int(row["cnt"])
+            frow = conn.execute(
+                f"SELECT MAX(finished_at) AS ts FROM {table} WHERE rev_id = ? AND tier = ? AND finished_at IS NOT NULL",
+                (target_rev, tier),
+            ).fetchone()
+            if frow and frow["ts"]:
+                completed_at = str(frow["ts"])
+
+        total = sum(counts.values())
+        terminal = counts["done"] + counts["infra_error"] + counts["failed"] + counts["superseded"]
+        is_completed = total > 0 and counts["queued"] == 0 and counts["running"] == 0 and counts["done"] > 0
+        if total == 0:
+            st_label = "not_queued"
+        elif is_completed:
+            st_label = "completed"
+        elif counts["queued"] == 0 and counts["running"] == 0:
+            st_label = "superseded" if counts["superseded"] > 0 else "failed"
+        elif counts["running"] > 0 or terminal > 0:
+            st_label = "running"
+        else:
+            st_label = "pending"
+
+        if is_completed:
+            completed_list.append(tier)
+
+        entry: dict[str, Any] = {
+            "kind": kind,
+            "status": st_label,
+            "completed": is_completed,
+            "completed_at": completed_at if is_completed else None,
+            "total": total,
+            "done": counts["done"],
+            "queued": counts["queued"],
+            "running": counts["running"],
+            "infra_error": counts["infra_error"],
+            "failed": counts["failed"],
+            "superseded": counts["superseded"],
+        }
+        if target_rev and kind == "ladder":
+            lrows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM ladder_results WHERE rev_id = ? AND tier = ?",
+                    (target_rev, tier),
+                ).fetchall()
+            ]
+            ls = _summarize_ladder_rows(lrows)
+            entry["results_n"] = ls["n"]
+            entry["wins"] = ls["wins"]
+            entry["losses"] = ls["losses"]
+            entry["ties"] = ls["ties"]
+            entry["mean_gs"] = ls["mean_gs"]
+            entry["grm_rate_pct"] = ls["grm_rate_pct"]
+        elif target_rev and kind == "tactics":
+            om = tactics_opp_by_tier[tier]
+            if tier == "tier2_all_dummy":
+                trow = conn.execute(
+                    "SELECT COUNT(*) AS n, COALESCE(SUM(passed), 0) AS p FROM tactics_results WHERE rev_id = ? AND opponent_mode = ?",
+                    (target_rev, om),
+                ).fetchone()
+            else:
+                trow = conn.execute(
+                    """
+                    SELECT COUNT(*) AS n, COALESCE(SUM(passed), 0) AS p FROM tactics_results
+                    WHERE rev_id = ? AND opponent_mode = ? AND (tier = ? OR tier = '')
+                    """,
+                    (target_rev, om, tier),
+                ).fetchone()
+            tn = int(trow["n"]) if trow else 0
+            tp = int(trow["p"]) if trow else 0
+            entry["results_n"] = tn
+            entry["passed"] = tp
+            entry["pass_rate_pct"] = round(100.0 * tp / tn, 1) if tn else 0.0
+        milestones[tier] = entry
+
+    all_84_ready = bool(
+        milestones["tier1_sentinel"]["completed"] and milestones["tier2_full84"]["completed"]
+    )
+    return {
+        "updated_at": utc_now_iso(),
+        "rev_id": target_rev,
+        "baseline_rev_id": base_rev or None,
+        "completed_milestones": completed_list,
+        "all_84_ready": all_84_ready,
+        "milestones": milestones,
+    }
+
+
 def write_live_state_files(conn: sqlite3.Connection, state_dir: Path) -> None:
     status_doc = build_status_payload(conn, state_dir)
-    alerts_doc = build_alerts_payload(conn, rev_id=status_doc.get("active_rev"), unacked_only=True)
+    active_rev = status_doc.get("active_rev")
+    alerts_doc = build_alerts_payload(conn, rev_id=active_rev, unacked_only=True)
+    milestones_doc = build_milestones_payload(conn, state_dir, rev_id=active_rev)
     atomic_write_json(state_dir / "latest_status.json", status_doc)
     atomic_write_json(state_dir / "latest_alerts.json", alerts_doc)
+    atomic_write_json(state_dir / "latest_milestones.json", milestones_doc)
 
 
 def build_report_payload(
@@ -2105,14 +2476,18 @@ def build_report_payload(
     rev_map = _latest_ladder_by_pair(conn, target_rev, exclude_cheese=True)
     base_map = _latest_ladder_by_pair(conn, base_rev, exclude_cheese=True) if base_rev else {}
 
-    def _bucket_stats(pred: Callable[[dict[str, Any]], bool]) -> dict[str, Any]:
-        r_list = [r for r in rev_map.values() if pred(r)]
+    def _bucket_stats_for(
+        cur_map: dict[tuple[str, str], dict[str, Any]],
+        ref_map: dict[tuple[str, str], dict[str, Any]],
+        pred: Callable[[dict[str, Any]], bool],
+    ) -> dict[str, Any]:
+        r_list = [r for r in cur_map.values() if pred(r)]
         stats = _summarize_ladder_rows(r_list)
         if base_rev:
             m_pairs = [
-                (rev_map[k], base_map[k])
-                for k in sorted(rev_map.keys())
-                if k in base_map and pred(rev_map[k])
+                (cur_map[k], ref_map[k])
+                for k in sorted(cur_map.keys())
+                if k in ref_map and pred(cur_map[k])
             ]
             gs_deltas = [
                 r["game_score"] - b["game_score"]
@@ -2129,6 +2504,9 @@ def build_report_payload(
             stats["base_grm_rate_pct"] = base_sub["grm_rate_pct"]
         return stats
 
+    def _bucket_stats(pred: Callable[[dict[str, Any]], bool]) -> dict[str, Any]:
+        return _bucket_stats_for(rev_map, base_map, pred)
+
     ladder_breakdown = {
         "ALL": _bucket_stats(lambda _r: True),
         "EXT_Z": _bucket_stats(lambda r: r["opp_cohort"] != "selfplay" and r["our_race"] == "Zerg"),
@@ -2138,6 +2516,29 @@ def build_report_payload(
         "CORE": _bucket_stats(lambda r: r["opp_cohort"] == "core"),
         "UNSEEN": _bucket_stats(lambda r: r["opp_cohort"] == "unseen"),
     }
+
+    verc_rev_map = _latest_verc_by_pair(conn, target_rev)
+    verc_base_map = _latest_verc_by_pair(conn, base_rev) if base_rev else {}
+    verc_breakdown: dict[str, Any] = {}
+    if verc_rev_map:
+        verc_breakdown = {
+            "VERC_78": _bucket_stats_for(verc_rev_map, verc_base_map, lambda _r: True),
+            "VERC_T": _bucket_stats_for(
+                verc_rev_map,
+                verc_base_map,
+                lambda r: normalize_race_full(r.get("our_race"), str(r.get("bot") or "")) == "Terran",
+            ),
+            "VERC_P": _bucket_stats_for(
+                verc_rev_map,
+                verc_base_map,
+                lambda r: normalize_race_full(r.get("our_race"), str(r.get("bot") or "")) == "Protoss",
+            ),
+            "VERC_Z": _bucket_stats_for(
+                verc_rev_map,
+                verc_base_map,
+                lambda r: normalize_race_full(r.get("our_race"), str(r.get("bot") or "")) == "Zerg",
+            ),
+        }
 
     regressed_matches: list[dict[str, Any]] = []
     if base_rev:
@@ -2220,10 +2621,11 @@ def build_report_payload(
         if not b:
             continue
         flipped = safe_int(b["passed"], 0) == 1 and safe_int(r["passed"], 0) == 0
-        bt = safe_float(b.get("trade_ratio"), 0.0)
-        rt = safe_float(r.get("trade_ratio"), 0.0)
+        bt = min(safe_float(b.get("trade_ratio"), 0.0), TACTICS_TRADE_COMPARE_CAP)
+        rt = min(safe_float(r.get("trade_ratio"), 0.0), TACTICS_TRADE_COMPARE_CAP)
         trade_delta = round(rt - bt, 3)
-        if flipped or (bt >= 0.5 and rt <= bt * 0.75 + 1e-9):
+        crushing_win = safe_int(r["passed"], 0) == 1 and rt >= TACTICS_CRUSHING_WIN_TRADE
+        if flipped or (not crushing_win and bt >= 0.5 and rt <= bt * 0.75 + 1e-9):
             regressed_scenarios.append({
                 "opponent_mode": r["opponent_mode"],
                 "scenario_id": r["scenario_id"],
@@ -2245,11 +2647,320 @@ def build_report_payload(
         "rev_id": target_rev,
         "baseline_rev_id": base_rev or None,
         "ladder_breakdown": ladder_breakdown,
+        "verc_breakdown": verc_breakdown,
         "top_regressed_matches": regressed_matches[:15],
         "tactics_by_category": _agg_tactics("category"),
         "tactics_by_terrain": _agg_tactics("terrain"),
         "top_regressed_scenarios": regressed_scenarios[:15],
         "active_alerts": alerts,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Export completed ALL_84 run directory (compatible with post-bench-pipeline)
+# ---------------------------------------------------------------------------
+
+
+def _link_or_copy_file(src: Path, dst: Path) -> bool:
+    if not src.is_file():
+        return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+        return True
+    except OSError:
+        _copy_entry_cow(src, dst)
+        return dst.is_file()
+
+
+def _infer_single_run_dir(row: dict[str, Any], state_dir: Path) -> Path | None:
+    for col in ("replay_path", "log_path"):
+        raw = str(row.get(col) or "").strip()
+        if not raw:
+            continue
+        p = Path(raw)
+        if p.parent.name in ("replays", "logs"):
+            cand = p.parent.parent
+            if cand.is_dir():
+                return cand
+    qid = row.get("queue_id")
+    rev_id = str(row.get("rev_id") or "")
+    runs_root = state_dir / "runs"
+    if qid is not None and rev_id and runs_root.is_dir():
+        prefix = sanitize_token(f"ce_{rev_id[-16:]}_q{qid}")
+        cands = sorted(runs_root.glob(f"{prefix}*"), key=lambda x: x.stat().st_mtime, reverse=True)
+        for c in cands:
+            if c.is_dir():
+                return c
+    return None
+
+
+def _race_full_to_short(raw: str | None, bot_name: str = "") -> str:
+    full = normalize_race_full(raw, bot_name)
+    return {"Zerg": "Z", "Terran": "T", "Protoss": "P", "Random": "R"}.get(full, "Unknown")
+
+
+def export_revision_run(
+    conn: sqlite3.Connection,
+    state_dir: Path,
+    arena_dir: Path,
+    repo_dir: Path,
+    rev_id: str | None = None,
+    out_dir: Path | None = None,
+    label: str = "",
+    tiers: Sequence[str] = ("tier1_sentinel", "tier2_full84"),
+) -> dict[str, Any]:
+    """Merge completed tier1_sentinel + tier2_full84 matches into a standard runs/ directory.
+
+    Hardlinks (or CoW copies on cross-device) replays/ and logs/, and writes
+    standard summary.json, results.json, and summary.txt compatible with
+    post-bench-pipeline.py, replay-db.py, score-replay-batch.rkt, and publish-gh-pages.py.
+    """
+    target_rev = _resolve_target_rev(conn, rev_id)
+    if not target_rev:
+        raise ValueError("No revisions found in database.")
+    rrow = conn.execute("SELECT * FROM revisions WHERE rev_id = ?", (target_rev,)).fetchone()
+    rev_meta = dict(rrow) if rrow else {"rev_id": target_rev, "label": target_rev, "commit_id": ""}
+
+    tier_list = [t.strip() for t in tiers if t and t.strip()]
+    if not tier_list:
+        tier_list = ["tier1_sentinel", "tier2_full84"]
+    placeholders = ",".join("?" for _ in tier_list)
+    raw_rows = [
+        dict(r)
+        for r in conn.execute(
+            f"""
+            SELECT * FROM ladder_results
+            WHERE rev_id = ? AND tier IN ({placeholders})
+            ORDER BY id ASC
+            """,
+            [target_rev, *tier_list],
+        ).fetchall()
+    ]
+    # Keep latest completed result per (bot, opponent), excluding cheese unless tier3 explicitly asked
+    include_cheese = "tier3_multiseed" in tier_list
+    by_pair: dict[tuple[str, str], dict[str, Any]] = {}
+    for d in raw_rows:
+        if not include_cheese and _is_verc_row(d):
+            continue
+        by_pair[(str(d["bot"]), str(d["opponent"]))] = d
+
+    selected = sorted(
+        by_pair.values(),
+        key=lambda r: (
+            0 if r.get("tier") == "tier1_sentinel" else 1,
+            safe_int(r.get("queue_id"), 999999),
+            safe_int(r.get("id"), 0),
+        ),
+    )
+
+    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d_%H%M%S")
+    eff_label = sanitize_token(label or str(rev_meta.get("label") or target_rev))
+    if out_dir is None:
+        dest_dir = (arena_dir / "runs" / f"{ts}_{eff_label}").resolve()
+    else:
+        dest_dir = out_dir.resolve()
+    replays_dir = dest_dir / "replays"
+    logs_dir = dest_dir / "logs"
+    replays_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+
+    exported_matches: list[dict[str, Any]] = []
+    replays_linked = 0
+    logs_linked = 0
+    mothman_mode = "source"
+    bench_seed = DEFAULT_BENCH_SEED
+    image_name = ""
+    max_game_time = DEFAULT_MAX_GAME_TIME
+    timeout_sec = DEFAULT_TIMEOUT_SEC
+    total_wall = 0.0
+
+    for idx, row in enumerate(selected, start=1):
+        single_dir = _infer_single_run_dir(row, state_dir)
+        s_doc: dict[str, Any] = {}
+        s_match: dict[str, Any] = {}
+        if single_dir is not None and (single_dir / "summary.json").is_file():
+            try:
+                s_doc = json.loads((single_dir / "summary.json").read_text(encoding="utf-8"))
+                ms = s_doc.get("matches") or []
+                if ms and isinstance(ms[0], dict):
+                    s_match = dict(ms[0])
+                if s_doc.get("mothman_mode"):
+                    mothman_mode = str(s_doc["mothman_mode"])
+                if s_doc.get("bench_seed"):
+                    bench_seed = str(s_doc["bench_seed"])
+                if s_doc.get("image"):
+                    image_name = str(s_doc["image"])
+                if s_doc.get("max_game_time"):
+                    max_game_time = safe_int(s_doc["max_game_time"], max_game_time)
+                if s_doc.get("timeout_sec"):
+                    timeout_sec = safe_int(s_doc["timeout_sec"], timeout_sec)
+            except Exception:
+                s_match = {}
+
+        bot1 = str(s_match.get("bot1") or row["bot"])
+        bot2 = str(s_match.get("bot2") or row["opponent"])
+        map_name = str(s_match.get("map") or row.get("map_name") or "Unknown")
+        slug = f"{idx:03d}_{sanitize_token(bot1)}_vs_{sanitize_token(bot2)}_{sanitize_token(map_name)}"
+
+        if s_match:
+            mrec = dict(s_match)
+        else:
+            res_low = str(row.get("result") or "tie").lower()
+            outcome_cap = {"win": "Win", "loss": "Loss", "tie": "Tie"}.get(res_low, "Tie")
+            raw_res = {"win": "Player1Win", "loss": "Player2Win", "tie": "Tie"}.get(res_low, "Tie")
+            dur_s = safe_float(row.get("duration_sec"), 0.0)
+            mrec = {
+                "bot1": bot1,
+                "bot1_race": _race_full_to_short(row.get("our_race"), bot1),
+                "bot2": bot2,
+                "bot2_race": _race_full_to_short(None, bot2),
+                "bot2_type": "unknown",
+                "bot2_elo": 0,
+                "cohort": str(row.get("opp_cohort") or "core"),
+                "map": map_name,
+                "random_seed": safe_int(row.get("random_seed"), 0),
+                "outcome": outcome_cap,
+                "raw_result": raw_res,
+                "game_minutes": round(dur_s / 60.0, 2),
+                "game_steps": int(round(dur_s * 22.4)),
+                "wall_sec": 0.0,
+                "bot1_avg_step_ms": safe_float(row.get("step_avg_ms"), 0.0),
+                "exit_code": 0,
+                "timed_out": False,
+                "apm_cap_drops": {
+                    "by_tier": {
+                        "P0": safe_int(row.get("apm_p0_drops"), 0),
+                        "P1": safe_int(row.get("apm_p1_drops"), 0),
+                    }
+                },
+                "our_telemetry": {
+                    "avg_step_ms": safe_float(row.get("step_avg_ms"), 0.0),
+                    "p95_step_ms": safe_float(row.get("step_p95_ms"), 0.0),
+                    "bot_action_reject_count": safe_int(row.get("wire_rejects"), 0),
+                },
+            }
+
+        mrec["index"] = idx
+        mrec["slug"] = slug
+        if not mrec.get("cohort"):
+            mrec["cohort"] = str(row.get("opp_cohort") or "core")
+        total_wall += safe_float(mrec.get("wall_sec"), 0.0)
+
+        # Hardlink / CoW copy replay
+        src_replay: Path | None = None
+        for rp_cand in (str(row.get("replay_path") or ""), str(mrec.get("replay_path") or "")):
+            if rp_cand and Path(rp_cand).is_file():
+                src_replay = Path(rp_cand)
+                break
+        if src_replay is None and single_dir is not None and (single_dir / "replays").is_dir():
+            rlist = sorted((single_dir / "replays").glob("*.SC2Replay"))
+            if rlist:
+                src_replay = rlist[0]
+        if src_replay is not None:
+            dst_replay = replays_dir / f"{slug}.SC2Replay"
+            if _link_or_copy_file(src_replay, dst_replay):
+                replays_linked += 1
+                mrec["replay_path"] = str(dst_replay)
+        else:
+            mrec["replay_path"] = ""
+
+        # Hardlink / CoW copy logs (our_log, opp_log, controller_log)
+        src_our_log: Path | None = None
+        for lp_cand in (str(row.get("log_path") or ""), str(mrec.get("our_log_path") or "")):
+            if lp_cand and Path(lp_cand).is_file():
+                src_our_log = Path(lp_cand)
+                break
+        if src_our_log is not None:
+            dst_our = logs_dir / f"{slug}_{sanitize_token(bot1)}.log"
+            if _link_or_copy_file(src_our_log, dst_our):
+                logs_linked += 1
+                mrec["our_log_path"] = str(dst_our)
+        else:
+            mrec["our_log_path"] = ""
+
+        opp_lp = str(mrec.get("opp_log_path") or "")
+        if opp_lp and Path(opp_lp).is_file():
+            dst_opp = logs_dir / f"{slug}_{sanitize_token(bot2)}.log"
+            if _link_or_copy_file(Path(opp_lp), dst_opp):
+                logs_linked += 1
+                mrec["opp_log_path"] = str(dst_opp)
+        else:
+            mrec["opp_log_path"] = ""
+
+        ctrl_lp = str(mrec.get("controller_log_path") or "")
+        if ctrl_lp and Path(ctrl_lp).is_file():
+            dst_ctrl = logs_dir / f"{slug}_controller.log"
+            if _link_or_copy_file(Path(ctrl_lp), dst_ctrl):
+                logs_linked += 1
+                mrec["controller_log_path"] = str(dst_ctrl)
+        else:
+            mrec["controller_log_path"] = ""
+
+        exported_matches.append(mrec)
+
+    arena_mod = load_arena_module(repo_dir)
+    by_bot: dict[str, Any] = {}
+    for b in sorted({m["bot1"] for m in exported_matches}):
+        by_bot[b] = arena_mod.aggregate_records([m for m in exported_matches if m["bot1"] == b])
+    by_opponent: dict[str, Any] = {}
+    for o in sorted({m["bot2"] for m in exported_matches}):
+        by_opponent[o] = arena_mod.aggregate_records([m for m in exported_matches if m["bot2"] == o])
+    by_matchup: dict[str, Any] = {}
+    for mu in sorted({f"{m.get('bot1_race', 'Unknown')}v{m.get('bot2_race', 'Unknown')}" for m in exported_matches}):
+        by_matchup[mu] = arena_mod.aggregate_records(
+            [m for m in exported_matches if f"{m.get('bot1_race', 'Unknown')}v{m.get('bot2_race', 'Unknown')}" == mu]
+        )
+    by_cohort: dict[str, Any] = {}
+    for c in sorted({str(m.get("cohort") or "unknown") for m in exported_matches}):
+        by_cohort[c] = arena_mod.aggregate_records([m for m in exported_matches if str(m.get("cohort") or "unknown") == c])
+    ext_matches = [m for m in exported_matches if m.get("cohort") != "selfplay"]
+
+    summary: dict[str, Any] = {
+        "run_id": dest_dir.name,
+        "run_dir": str(dest_dir),
+        "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "repo_commit": str(rev_meta.get("commit_id") or target_rev),
+        "rev_id": target_rev,
+        "exported_from_continuous_eval": True,
+        "mothman_mode": mothman_mode,
+        "preset": None,
+        "schedule_order": "continuous_eval_export",
+        "bench_seed": bench_seed,
+        "image": image_name,
+        "concurrency": 1,
+        "max_game_time": max_game_time,
+        "max_frame_time": 0,
+        "timeout_sec": timeout_sec,
+        "wall_elapsed_sec": round(total_wall, 2),
+        "totals": arena_mod.aggregate_records(exported_matches),
+        "totals_external": arena_mod.aggregate_records(ext_matches) if ext_matches else None,
+        "apm_cap_drops": arena_mod.aggregate_apm_cap_drops(exported_matches),
+        "spawn_balance": arena_mod.aggregate_spawn_balance(exported_matches),
+        "by_cohort": by_cohort,
+        "by_bot": by_bot,
+        "by_opponent": by_opponent,
+        "by_matchup": by_matchup,
+        "cheese_vulnerability": None,
+        "matches": exported_matches,
+    }
+
+    summary_payload = json.dumps(summary, indent=2) + "\n"
+    (dest_dir / "summary.json").write_text(summary_payload, encoding="utf-8")
+    (dest_dir / "results.json").write_text(summary_payload, encoding="utf-8")
+    (dest_dir / "summary.txt").write_text(arena_mod.format_summary_text(summary), encoding="utf-8")
+
+    return {
+        "rev_id": target_rev,
+        "run_id": dest_dir.name,
+        "out_dir": str(dest_dir),
+        "tiers": tier_list,
+        "exported_matches": len(exported_matches),
+        "replays_linked": replays_linked,
+        "logs_linked": logs_linked,
+        "summary_json": str(dest_dir / "summary.json"),
     }
 
 
@@ -2312,6 +3023,9 @@ class EvalDaemon:
         poll_sec: float = DEFAULT_POLL_SEC,
         timeout_sec: int = DEFAULT_TIMEOUT_SEC,
         max_game_time: int = DEFAULT_MAX_GAME_TIME,
+        max_infra_retries: int = DEFAULT_MAX_INFRA_RETRIES,
+        worker_stagger_sec: float | None = None,
+        nice_level: int = DEFAULT_NICE_LEVEL,
         once: bool = False,
         ladder_runner: Callable[[dict[str, Any], dict[str, Any], Path], dict[str, Any]] | None = None,
         tactics_runner: Callable[
@@ -2333,6 +3047,14 @@ class EvalDaemon:
         self.poll_sec = max(0.05, float(poll_sec))
         self.timeout_sec = int(timeout_sec)
         self.max_game_time = int(max_game_time)
+        self.max_infra_retries = max(1, int(max_infra_retries))
+        if worker_stagger_sec is None:
+            self.worker_stagger_sec = (
+                0.0 if (ladder_runner is not None or tactics_runner is not None) else DEFAULT_WORKER_STAGGER_SEC
+            )
+        else:
+            self.worker_stagger_sec = max(0.0, float(worker_stagger_sec))
+        self.nice_level = max(0, int(nice_level))
         self.once = bool(once)
         self.ladder_runner = ladder_runner
         self.tactics_runner = tactics_runner
@@ -2407,6 +3129,7 @@ class EvalDaemon:
                     """,
                     (worker_id, now_iso, item["id"]),
                 )
+            item["attempts"] = safe_int(item.get("attempts"), 0) + 1
             return item, rev_meta
 
     def _claim_tactics_item(self, worker_id: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
@@ -2436,6 +3159,7 @@ class EvalDaemon:
                     """,
                     (worker_id, now_iso, item["id"]),
                 )
+            item["attempts"] = safe_int(item.get("attempts"), 0) + 1
             return item, rev_meta
 
     def _maybe_finalize_revision_status(self, rev_id: str) -> None:
@@ -2475,8 +3199,9 @@ class EvalDaemon:
         return work_arena
 
     def _run_subprocess(self, cmd: list[str], cwd: Path, timeout_sec: int) -> subprocess.CompletedProcess[str]:
+        launch_cmd = wrap_with_nice(cmd, self.nice_level)
         proc = subprocess.Popen(
-            cmd,
+            launch_cmd,
             cwd=cwd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -2508,7 +3233,9 @@ class EvalDaemon:
         snap_dir = Path(rev_meta.get("snapshot_dir") or self.repo_dir)
         if not snap_dir.is_dir():
             snap_dir = self.repo_dir
-        run_id = sanitize_token(f"ce_{item['rev_id'][-16:]}_q{item['id']}")
+        attempt = max(1, safe_int(item.get("attempts"), 1))
+        run_suffix = f"_a{attempt}" if attempt > 1 else ""
+        run_id = sanitize_token(f"ce_{item['rev_id'][-16:]}_q{item['id']}{run_suffix}")
         match_run_dir = self.state_dir / "runs" / run_id
         mf_path = self.state_dir / "match_files" / f"{run_id}.json"
         mf_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2553,7 +3280,16 @@ class EvalDaemon:
             "--max-game-time",
             str(mgt),
         ]
+        try:
+            load_start = float(self.loadavg_getter())
+        except Exception:
+            load_start = 0.0
         self._run_subprocess(cmd, cwd=snap_dir, timeout_sec=self.timeout_sec + 120)
+        try:
+            load_end = float(self.loadavg_getter())
+        except Exception:
+            load_end = load_start
+        host_loadavg = round(max(load_start, load_end), 2)
 
         summary_path = match_run_dir / "summary.json"
         s_match: dict[str, Any] = {}
@@ -2601,7 +3337,7 @@ class EvalDaemon:
             or score_match.get("adjudicated_outcome")
             or res
         )
-        return {
+        res_doc: dict[str, Any] = {
             "rev_id": item["rev_id"],
             "queue_id": item["id"],
             "tier": item["tier"],
@@ -2613,6 +3349,8 @@ class EvalDaemon:
             "random_seed": int(item["random_seed"]),
             "result": res,
             "state_result": state_res,
+            "raw_result": str(s_match.get("raw_result") or ""),
+            "score_missing": not bool(score_match),
             "game_score": normalize_gs_100(score_match.get("game_state_score")),
             "trade_ratio": safe_float(score_match.get("trade_ratio"), 0.0),
             "duration_sec": safe_float(
@@ -2644,11 +3382,22 @@ class EvalDaemon:
             else None,
             "replay_path": str(s_match.get("replay_path") or (replays[0] if replays else "")),
             "log_path": str(s_match.get("our_log_path") or ""),
+            "host_loadavg": host_loadavg,
             "finished_at": utc_now_iso(),
         }
+        res_doc["infra_error"] = is_infra_container_error(res_doc)
+        return res_doc
 
     def _record_ladder_result(self, item: dict[str, Any], result: dict[str, Any]) -> None:
         now_iso = result.get("finished_at") or utc_now_iso()
+        host_load = result.get("host_loadavg")
+        if host_load is None and self.ladder_runner is None:
+            try:
+                host_load = round(float(self.loadavg_getter()), 2)
+            except Exception:
+                host_load = None
+        if host_load is not None:
+            result = {**result, "host_loadavg": safe_float(host_load, 0.0)}
         with self._db_lock, self.conn:
             self.conn.execute(
                 """
@@ -2658,9 +3407,10 @@ class EvalDaemon:
                      trade_ratio, duration_sec, step_avg_ms, step_p95_ms,
                      crashes, wire_rejects, self_cancel, arbiter_error,
                      own_retreat_ticks, grm_flag, apm_p0_drops, apm_p1_drops,
-                     supply_block_pct, w6_workers, replay_path, log_path, finished_at)
+                     supply_block_pct, w6_workers, replay_path, log_path,
+                     host_loadavg, finished_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     result["rev_id"],
@@ -2691,6 +3441,7 @@ class EvalDaemon:
                     result.get("w6_workers"),
                     str(result.get("replay_path") or ""),
                     str(result.get("log_path") or ""),
+                    result.get("host_loadavg"),
                     now_iso,
                 ),
             )
@@ -2702,14 +3453,21 @@ class EvalDaemon:
             self._maybe_finalize_revision_status(result["rev_id"])
             write_live_state_files(self.conn, self.state_dir)
 
-    def _ingest_single_tactics_record(self, rev_id: str, opp_mode: str, raw_rec: dict[str, Any]) -> None:
-        row = _extract_tactics_row(raw_rec, rev_id, default_opp_mode=opp_mode)
+    def _ingest_single_tactics_record(
+        self,
+        rev_id: str,
+        opp_mode: str,
+        raw_rec: dict[str, Any],
+        tier: str = "",
+    ) -> None:
+        row = _extract_tactics_row(raw_rec, rev_id, default_opp_mode=opp_mode, default_tier=tier)
         if row is None:
             return
         with self._db_lock, self.conn:
-            upsert_tactics_result(self.conn, row)
-            evaluate_tactics_alerts(self.conn, rev_id, latest_row=row)
-            write_live_state_files(self.conn, self.state_dir)
+            written = upsert_tactics_result(self.conn, row, preserve_tier1=True)
+            if written:
+                evaluate_tactics_alerts(self.conn, rev_id, latest_row=row)
+                write_live_state_files(self.conn, self.state_dir)
 
     def _default_run_tactics_item(
         self,
@@ -2731,6 +3489,14 @@ class EvalDaemon:
         if stream_jsonl.exists():
             stream_jsonl.unlink()
 
+        with self._db_lock:
+            explicit_sids = select_tactics_shard_scenario_ids(
+                self.conn, snap_dir, str(item["rev_id"]), item
+            )
+        if explicit_sids is not None and len(explicit_sids) == 0:
+            # All scenarios for this shard were already completed (e.g. covered by tier1_core_dummy).
+            return []
+
         cmd = [
             sys.executable,
             str(tactics_script),
@@ -2740,10 +3506,24 @@ class EvalDaemon:
             str(item["suite"]),
             "--opponent",
             str(item["opponent_mode"]),
-            "--shard-index",
-            str(item["shard_index"]),
-            "--shard-count",
-            str(item["shard_count"]),
+        ]
+        if explicit_sids is not None:
+            cmd.extend([
+                "--scenario-ids",
+                ",".join(explicit_sids),
+                "--shard-index",
+                "0",
+                "--shard-count",
+                "1",
+            ])
+        else:
+            cmd.extend([
+                "--shard-index",
+                str(item["shard_index"]),
+                "--shard-count",
+                str(item["shard_count"]),
+            ])
+        cmd.extend([
             "--workers",
             "1",
             "--repo-dir",
@@ -2756,12 +3536,13 @@ class EvalDaemon:
             str(out_json),
             "--stream-jsonl",
             str(stream_jsonl),
-        ]
+        ])
+        launch_cmd = wrap_with_nice(cmd, self.nice_level)
         shard_log = out_json.with_suffix(".log")
         log_fh = shard_log.open("w", encoding="utf-8", errors="replace")
         try:
             proc = subprocess.Popen(
-                cmd,
+                launch_cmd,
                 cwd=snap_dir,
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
@@ -2838,8 +3619,75 @@ class EvalDaemon:
                 pass
         return extra
 
-    def _ladder_worker_loop(self, worker_id: str) -> None:
+    def _handle_ladder_infra_error(
+        self,
+        item: dict[str, Any],
+        result: dict[str, Any],
+        worker_id: str,
+    ) -> str:
+        now_iso = utc_now_iso()
+        raw_res = str(result.get("raw_result") or "ContainerError")
+        with self._db_lock, self.conn:
+            row = self.conn.execute(
+                "SELECT attempts FROM ladder_queue WHERE id = ?", (item["id"],)
+            ).fetchone()
+            attempts = (
+                safe_int(row["attempts"], safe_int(item.get("attempts"), 1))
+                if row
+                else safe_int(item.get("attempts"), 1)
+            )
+            rev_row = self.conn.execute(
+                "SELECT status FROM revisions WHERE rev_id = ?", (item["rev_id"],)
+            ).fetchone()
+            rev_status = str(rev_row["status"]) if rev_row else "active"
+            if rev_status in ("draining", "superseded"):
+                self.conn.execute(
+                    """
+                    UPDATE ladder_queue
+                    SET status = 'superseded', worker_id = '', finished_at = ?
+                    WHERE id = ?
+                    """,
+                    (now_iso, item["id"]),
+                )
+                new_status = "superseded"
+                self._maybe_finalize_revision_status(item["rev_id"])
+            elif attempts < self.max_infra_retries:
+                self.conn.execute(
+                    """
+                    UPDATE ladder_queue
+                    SET status = 'queued', worker_id = '', started_at = NULL, finished_at = NULL
+                    WHERE id = ?
+                    """,
+                    (item["id"],),
+                )
+                new_status = "queued"
+            else:
+                self.conn.execute(
+                    """
+                    UPDATE ladder_queue
+                    SET status = 'infra_error', worker_id = '', finished_at = ?
+                    WHERE id = ?
+                    """,
+                    (now_iso, item["id"]),
+                )
+                new_status = "infra_error"
+                self._maybe_finalize_revision_status(item["rev_id"])
+            write_live_state_files(self.conn, self.state_dir)
+        eff_opp = item.get("p2_alias") or item["opponent"]
+        print(
+            f"[{worker_id}] ladder item #{item['id']} ({item['bot']} vs {eff_opp}) "
+            f"infra error ({raw_res}, attempt {attempts}/{self.max_infra_retries}) -> {new_status}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return new_status
+
+    def _ladder_worker_loop(self, worker_id: str, initial_delay_sec: float = 0.0) -> None:
         work_arena = self._prepare_worker_arena(worker_id)
+        if initial_delay_sec > 0.0:
+            self.shutdown_event.wait(initial_delay_sec)
+            if self.shutdown_event.is_set():
+                return
         while not self.shutdown_event.is_set():
             if not self._can_launch_container():
                 self.shutdown_event.wait(self.poll_sec)
@@ -2853,12 +3701,17 @@ class EvalDaemon:
             item, rev_meta = claimed
             with self._spawn_lock:
                 self._in_flight_sc2 += 1
+            requeued = False
             try:
                 if self.ladder_runner is not None:
                     res = self.ladder_runner(item, rev_meta, work_arena)
                 else:
                     res = self._default_run_ladder_item(item, rev_meta, work_arena)
-                self._record_ladder_result(item, res)
+                if is_infra_container_error(res):
+                    new_status = self._handle_ladder_infra_error(item, res, worker_id)
+                    requeued = new_status == "queued"
+                else:
+                    self._record_ladder_result(item, res)
             except Exception as exc:
                 with self._db_lock, self.conn:
                     self.conn.execute(
@@ -2871,8 +3724,14 @@ class EvalDaemon:
             finally:
                 with self._spawn_lock:
                     self._in_flight_sc2 = max(0, self._in_flight_sc2 - 1)
+            if requeued and self.ladder_runner is None:
+                self.shutdown_event.wait(min(self.poll_sec, 5.0))
 
-    def _tactics_worker_loop(self, worker_id: str) -> None:
+    def _tactics_worker_loop(self, worker_id: str, initial_delay_sec: float = 0.0) -> None:
+        if initial_delay_sec > 0.0:
+            self.shutdown_event.wait(initial_delay_sec)
+            if self.shutdown_event.is_set():
+                return
         while not self.shutdown_event.is_set():
             if not self._can_launch_container():
                 self.shutdown_event.wait(self.poll_sec)
@@ -2886,12 +3745,13 @@ class EvalDaemon:
             item, rev_meta = claimed
             rev_id = item["rev_id"]
             opp_mode = item["opponent_mode"]
+            tier = str(item.get("tier") or "")
             tdir = self.state_dir / "tactics" / sanitize_token(rev_id)
             stream_jsonl = tdir / f"{item['tier']}_s{item['shard_index']}_of_{item['shard_count']}.jsonl"
             out_json = tdir / f"{item['tier']}_s{item['shard_index']}_of_{item['shard_count']}.json"
 
             def _on_rec(rec: dict[str, Any]) -> None:
-                self._ingest_single_tactics_record(rev_id, opp_mode, rec)
+                self._ingest_single_tactics_record(rev_id, opp_mode, rec, tier=tier)
 
             with self._spawn_lock:
                 self._in_flight_sc2 += 1
@@ -2901,7 +3761,7 @@ class EvalDaemon:
                 else:
                     extra = self._default_run_tactics_item(item, rev_meta, stream_jsonl, out_json, _on_rec)
                 for rec in extra:
-                    self._ingest_single_tactics_record(rev_id, opp_mode, rec)
+                    self._ingest_single_tactics_record(rev_id, opp_mode, rec, tier=tier)
                 with self._db_lock, self.conn:
                     self.conn.execute(
                         "UPDATE tactics_queue SET status = 'done', finished_at = ? WHERE id = ?",
@@ -2953,19 +3813,24 @@ class EvalDaemon:
             write_live_state_files(self.conn, self.state_dir)
 
         threads: list[threading.Thread] = []
+        slot_idx = 0
         for i in range(self.ladder_workers):
+            delay = slot_idx * self.worker_stagger_sec
+            slot_idx += 1
             t = threading.Thread(
                 target=self._ladder_worker_loop,
-                args=(f"ladder-{i}",),
+                args=(f"ladder-{i}", delay),
                 name=f"ce-ladder-{i}",
                 daemon=True,
             )
             t.start()
             threads.append(t)
         for i in range(self.tactics_workers):
+            delay = slot_idx * self.worker_stagger_sec
+            slot_idx += 1
             t = threading.Thread(
                 target=self._tactics_worker_loop,
-                args=(f"tactics-{i}",),
+                args=(f"tactics-{i}", delay),
                 name=f"ce-tactics-{i}",
                 daemon=True,
             )
@@ -3057,6 +3922,19 @@ def format_report_text(doc: dict[str, Any]) -> str:
             f"{gs_s:>7} {dgs_s:>8} {st.get('own_retreat_ticks', 0):>7} "
             f"{st.get('grm_rate_pct', 0.0):>5.1f}% {st.get('n', 0):>4}"
         )
+    verc_bd = doc.get("verc_breakdown") or {}
+    if verc_bd and safe_int((verc_bd.get("VERC_78") or {}).get("n"), 0) > 0:
+        lines.append("-" * 88)
+        for bname in ("VERC_78", "VERC_T", "VERC_P", "VERC_Z"):
+            st = verc_bd.get(bname, {})
+            wlt = f"{st.get('wins', 0)}-{st.get('losses', 0)}-{st.get('ties', 0)}"
+            gs_s = f"{st['mean_gs']:.1f}" if st.get("mean_gs") is not None else "n/a"
+            dgs_s = f"{st['delta_gs']:+.1f}" if st.get("delta_gs") is not None else "n/a"
+            lines.append(
+                f"{bname:<10} {wlt:<10} {st.get('win_rate_pct', 0.0):>5.1f}% "
+                f"{gs_s:>7} {dgs_s:>8} {st.get('own_retreat_ticks', 0):>7} "
+                f"{st.get('grm_rate_pct', 0.0):>5.1f}% {st.get('n', 0):>4}"
+            )
     if doc.get("top_regressed_matches"):
         lines.append("-" * 88)
         lines.append("Top Regressed Matches:")
@@ -3177,8 +4055,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
         p_run.add_argument("--poll-sec", type=float, default=DEFAULT_POLL_SEC)
         p_run.add_argument("--timeout-sec", type=int, default=DEFAULT_TIMEOUT_SEC)
         p_run.add_argument("--max-game-time", type=int, default=DEFAULT_MAX_GAME_TIME)
+        p_run.add_argument(
+            "--worker-stagger-sec",
+            type=float,
+            default=DEFAULT_WORKER_STAGGER_SEC,
+            help="Stagger initial worker container launches by N seconds per worker slot (default: 9.0)",
+        )
+        p_run.add_argument(
+            "--nice-level",
+            type=int,
+            default=DEFAULT_NICE_LEVEL,
+            help="POSIX nice increment for spawned runner subprocesses (default: 10; 0 disables)",
+        )
         p_run.add_argument("--once", action="store_true", help="Drain queued work then exit")
         p_run.add_argument("--log-file", type=Path, default=None)
+
+    p_exp = sub.add_parser(
+        "export-run",
+        help="Merge completed tier1_sentinel + tier2_full84 (ALL_84) matches into a standard runs/ directory",
+    )
+    p_exp.add_argument("--rev", default=None, help="Revision ID to export (defaults to active revision)")
+    p_exp.add_argument("--out-dir", type=Path, default=None, help="Output run directory path")
+    p_exp.add_argument("--label", default="", help="Optional label suffix when --out-dir is omitted")
+    p_exp.add_argument(
+        "--tiers",
+        default="tier1_sentinel,tier2_full84",
+        help="Comma-separated ladder tiers to merge (default: tier1_sentinel,tier2_full84)",
+    )
+    p_exp.add_argument("--json", action="store_true")
 
     p_stop = sub.add_parser("stop", help="Gracefully stop a running background daemon")
     p_stop.add_argument("--timeout", type=float, default=15.0)
@@ -3394,6 +4298,10 @@ def main(argv: list[str] | None = None) -> int:
                 str(args.timeout_sec),
                 "--max-game-time",
                 str(args.max_game_time),
+                "--worker-stagger-sec",
+                str(args.worker_stagger_sec),
+                "--nice-level",
+                str(args.nice_level),
             ]
             if args.once:
                 child_cmd.append("--once")
@@ -3420,6 +4328,8 @@ def main(argv: list[str] | None = None) -> int:
             poll_sec=args.poll_sec,
             timeout_sec=args.timeout_sec,
             max_game_time=args.max_game_time,
+            worker_stagger_sec=args.worker_stagger_sec,
+            nice_level=args.nice_level,
             once=args.once,
         )
 
@@ -3429,6 +4339,31 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, _handle_sig)
         signal.signal(signal.SIGINT, _handle_sig)
         return daemon.run_forever(write_pid=True)
+
+    if args.command == "export-run":
+        tier_tokens = [t.strip() for t in str(args.tiers).split(",") if t.strip()]
+        conn = open_db(db_path)
+        try:
+            res = export_revision_run(
+                conn=conn,
+                state_dir=state_dir,
+                arena_dir=arena_dir,
+                repo_dir=repo_dir,
+                rev_id=args.rev,
+                out_dir=args.out_dir,
+                label=args.label,
+                tiers=tier_tokens,
+            )
+        finally:
+            conn.close()
+        if args.json:
+            print(json.dumps(res, indent=2, sort_keys=True))
+        else:
+            print(
+                f"Exported rev={res['rev_id']} -> {res['out_dir']} "
+                f"(matches={res['exported_matches']}, replays={res['replays_linked']}, logs={res['logs_linked']})"
+            )
+        return 0
 
     if args.command == "status":
         conn = open_db(db_path)

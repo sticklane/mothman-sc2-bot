@@ -43,12 +43,14 @@
          racket/string
          racket/vector
          typed/racket/unsafe
-         "../sc2-game-constants.rkt")
+         "../sc2-game-constants.rkt"
+         "../perception/frame-perception-typed.rkt")
 
 ;; Safe bridge for inspecting heterogeneous untyped/mutable/immutable hashes.
 (module dyn-hash-ops racket/base
   (require racket/flonum
-           racket/string)
+           racket/string
+           "../perception/frame-perception.rkt")
   (provide dyn-hash-ref
            dyn-hash-has-key?
            dyn-u-raw-type
@@ -64,7 +66,13 @@
            dyn-u-snapshot-flag
            dyn-u-burrowed-flag
            dyn-u-has-order-ability?
-           dyn-units-xy-batch)
+           dyn-units-xy-batch
+           dyn-fp-count-within
+           dyn-fp-any-within?
+           dyn-fp-count-at-most?
+           dyn-fp-best-unit-target
+           dyn-fp-for-each-within
+           dyn-fp-cluster-agg)
   (define (dyn-hash-ref h k default)
     (if (hash? h)
         (hash-ref h k (lambda () default))
@@ -176,14 +184,14 @@
     (and (hash? u)
          (or (eq? (hash-ref u 'is-hallucination #f) #t)
              (eq? (hash-ref u 'hallucination #f) #t))))
-  ;; Returns 'undetected (cloak=1), 'detected (cloak=2), 'not-cloaked (cloak=3/4), or 'unknown
+  ;; Returns 'undetected (cloak=1/4), 'detected (cloak=2), 'not-cloaked (cloak=3), or 'unknown
   (define (dyn-u-cloak-state u)
     (if (hash? u)
         (let ([cv (hash-ref u 'cloak #f)])
           (cond
-            [(or (eqv? cv 1) (eq? cv 'cloaked)) 'undetected]
+            [(or (eqv? cv 1) (eqv? cv 4) (eq? cv 'cloaked) (eq? cv 'cloaked-allied)) 'undetected]
             [(or (eqv? cv 2) (eq? cv 'cloaked-detected)) 'detected]
-            [(or (eqv? cv 3) (eqv? cv 4) (eq? cv 'not-cloaked) (eq? cv 'not-cloaked-unknown)) 'not-cloaked]
+            [(or (eqv? cv 3) (eq? cv 'not-cloaked) (eq? cv 'not-cloaked-unknown)) 'not-cloaked]
             [(eq? (hash-ref u 'cloaked #f) #t) 'undetected]
             [else 'unknown]))
         'unknown))
@@ -226,7 +234,87 @@
                (flvector-set! ys k (to-fl (hash-ref u 'y 0.0) 0.0))
                (vector-set! us k u)
                (loop (cdr rem) (+ k 1)))
-             (loop (cdr rem) k))]))))
+             (loop (cdr rem) k))])))
+
+  ;; Loop 89P: Zero-allocation, zero-contract Layer 1 `SpatialGrid` queries for spellcaster hot paths.
+  (define (dyn-fp-count-within grid cx cy radius inc-bldgs? pred)
+    (define n 0)
+    (fp-grid-for-each-within
+     grid cx cy radius
+     (lambda (ee _d2)
+       (when (pred (fp-entry-unit ee))
+         (set! n (+ n 1))))
+     #:include-bldgs? inc-bldgs?)
+    n)
+
+  (define (dyn-fp-any-within? grid cx cy radius inc-bldgs? pred)
+    (let/ec return
+      (fp-grid-for-each-within
+       grid cx cy radius
+       (lambda (ee _d2)
+         (when (pred (fp-entry-unit ee))
+           (return #t)))
+       #:include-bldgs? inc-bldgs?)
+      #f))
+
+  (define (dyn-fp-count-at-most? grid cx cy radius limit inc-bldgs? pred)
+    (let/ec return
+      (define n 0)
+      (fp-grid-for-each-within
+       grid cx cy radius
+       (lambda (ee _d2)
+         (when (pred (fp-entry-unit ee))
+           (set! n (+ n 1))
+           (when (> n limit)
+             (return #f))))
+       #:include-bldgs? inc-bldgs?)
+      #t))
+
+  (define (dyn-fp-best-unit-target grid cx cy cast-range inc-bldgs? pred weight-fn)
+    (define found? #f)
+    (define best-u #f)
+    (define best-w 0.0)
+    (fp-grid-for-each-within
+     grid cx cy cast-range
+     (lambda (ee _d2)
+       (when (> (fp-entry-tag ee) 0)
+         (define u (fp-entry-unit ee))
+         (when (pred u)
+           (define w (weight-fn u))
+           (when (fl> w best-w)
+             (set! found? #t)
+             (set! best-u u)
+             (set! best-w w)))))
+     #:include-bldgs? inc-bldgs?)
+    (values found? best-u best-w))
+
+  (define (dyn-fp-for-each-within grid cx cy radius inc-bldgs? proc)
+    (fp-grid-for-each-within
+     grid cx cy radius
+     (lambda (ee d2)
+       (proc (fp-entry-unit ee) (fp-entry-x ee) (fp-entry-y ee) d2))
+     #:include-bldgs? inc-bldgs?))
+
+  (define (dyn-fp-cluster-agg grid sx sy aoe-radius inc-bldgs? targetable? vx-fn vy-fn)
+    (define cl '())
+    (define sx-acc 0.0)
+    (define sy-acc 0.0)
+    (define svx-acc 0.0)
+    (define svy-acc 0.0)
+    (define n 0)
+    (fp-grid-for-each-within
+     grid sx sy aoe-radius
+     (lambda (ee _d2)
+       (define e (fp-entry-unit ee))
+       (when (targetable? e)
+         (set! cl (cons e cl))
+         (set! sx-acc (fl+ sx-acc (fp-entry-x ee)))
+         (set! sy-acc (fl+ sy-acc (fp-entry-y ee)))
+         (set! svx-acc (fl+ svx-acc (vx-fn e)))
+         (set! svy-acc (fl+ svy-acc (vy-fn e)))
+         (set! n (+ n 1))))
+     #:include-bldgs? inc-bldgs?)
+    (values cl sx-acc sy-acc svx-acc svy-acc n)))
 
 (unsafe-require/typed (submod "." dyn-hash-ops)
   [dyn-hash-ref (-> Any Any Any Any)]
@@ -244,7 +332,15 @@
   [dyn-u-snapshot-flag (-> Any Boolean)]
   [dyn-u-burrowed-flag (-> Any Boolean)]
   [dyn-u-has-order-ability? (-> Any Integer Boolean)]
-  [dyn-units-xy-batch (-> (Listof Any) (Values FlVector FlVector (Vectorof Any) Integer))])
+  [dyn-units-xy-batch (-> (Listof Any) (Values FlVector FlVector (Vectorof Any) Integer))]
+  [dyn-fp-count-within (-> SpatialGrid Float Float Float Boolean (-> Any Boolean) Integer)]
+  [dyn-fp-any-within? (-> SpatialGrid Float Float Float Boolean (-> Any Boolean) Boolean)]
+  [dyn-fp-count-at-most? (-> SpatialGrid Float Float Float Integer Boolean (-> Any Boolean) Boolean)]
+  [dyn-fp-best-unit-target (-> SpatialGrid Float Float Float Boolean (-> Any Boolean) (-> Any Float) (Values Boolean Any Float))]
+  [dyn-fp-for-each-within (-> SpatialGrid Float Float Float Boolean (-> Any Float Float Float Void) Void)]
+  [dyn-fp-cluster-agg
+   (-> SpatialGrid Float Float Float Boolean (-> Any Boolean) (-> Any Float) (-> Any Float)
+       (Values (Listof Any) Float Float Float Float Integer))])
 
 (provide
  ;; Pro-calibrated constants
@@ -513,6 +609,37 @@
    (make-hasheqv)
    (make-hasheqv)
    (make-hasheqv)))
+
+;; Zero-ABI-change weak side-tables on `spell-claims` for per-Sentry Guardian Shield
+;; stagger (`27f` per caster, never locking out sister Sentries!) and per-Disruptor
+;; Purification Nova (`2346`) cooldown tracking (`480f` = 21.4s).
+(define sentry-gs-frame-table : (HashTable spell-claims (HashTable Integer Integer))
+  ((inst make-weak-hasheq spell-claims (HashTable Integer Integer))))
+
+(: get-sentry-gs-table (-> spell-claims (HashTable Integer Integer)))
+(define (get-sentry-gs-table claims)
+  (or (hash-ref sentry-gs-frame-table claims (lambda () #f))
+      (let ([ht : (HashTable Integer Integer) ((inst make-hasheqv Integer Integer))])
+        (hash-set! sentry-gs-frame-table claims ht)
+        ht)))
+
+(define disruptor-nova-ready-table : (HashTable spell-claims (HashTable Integer Integer))
+  ((inst make-weak-hasheq spell-claims (HashTable Integer Integer))))
+
+(: get-disruptor-nova-ready-table (-> spell-claims (HashTable Integer Integer)))
+(define (get-disruptor-nova-ready-table claims)
+  (or (hash-ref disruptor-nova-ready-table claims (lambda () #f))
+      (let ([ht : (HashTable Integer Integer) ((inst make-hasheqv Integer Integer))])
+        (hash-set! disruptor-nova-ready-table claims ht)
+        ht)))
+
+;; SC2 4.10 (`Base75689`) lacks 5.0.14-only abilities such as Microbial Shroud (`4111`):
+;; when live ResponseData is loaded, require the ability to be explicitly present and `#t`.
+(: live-ability-explicitly-present? (-> Integer Boolean))
+(define (live-ability-explicitly-present? ab-id)
+  (if (unbox SC2-LIVE-DATA-LOADED?)
+      (hash-ref SC2-LIVE-AVAILABLE-ABILITIES ab-id (lambda () #f))
+      #t))
 
 ;; Explicit pro-replay-calibrated tactical mode entry for each caster and spell ability.
 (struct spell-tactic-mode
@@ -984,14 +1111,52 @@
             ([u (in-list units)])
     (+ tot (fn u))))
 
+;; 4.0-tile spatial hash grid helpers for O(1) spellcaster target & cluster lookups.
+(: spell-grid-key (-> Integer Integer Integer))
+(define (spell-grid-key gx gy)
+  (bitwise-ior (arithmetic-shift (bitwise-and (+ gx 2048) #xfff) 12)
+               (bitwise-and (+ gy 2048) #xfff)))
+
+(: spell-coord->cell (-> Float Integer))
+(define (spell-coord->cell v)
+  (fl->exact-integer (flfloor (* v 0.25))))
+
 (struct spell-xy-index
   ([xs : FlVector]
    [ys : FlVector]
    [us : (Vectorof Any)]
-   [n : Integer]))
+   [n : Integer]
+   [grid : (Option (HashTable Integer (Listof Integer)))]))
 
 (define current-spell-xy-table : (Parameterof (Option (HashTable Any spell-xy-index)))
   (make-parameter #f))
+
+;; Loop 89P: Optional Layer 1 `FramePerception` spatial-grid binding for zero-rebuild
+;; O(1) spatial neighborhood queries across Zerg, Terran, and Protoss spellcasters.
+(struct spell-fp-ctx
+  ([fp : FramePerception]
+   [ally-units : Any]
+   [enemy-units : Any]
+   [all-enemies : Any]
+   [all-allies : Any]))
+
+(define current-spell-fp-ctx : (Parameterof (Option spell-fp-ctx))
+  (make-parameter #f))
+
+(: lookup-fp-grid (-> (Listof Any) (Values (Option SpatialGrid) Boolean)))
+(define (lookup-fp-grid units)
+  (define ctx (current-spell-fp-ctx))
+  (cond
+    [(not ctx) (values #f #f)]
+    [(eq? units (spell-fp-ctx-enemy-units ctx))
+     (values (frame-perception-enemy-all-grid (spell-fp-ctx-fp ctx)) #f)]
+    [(eq? units (spell-fp-ctx-ally-units ctx))
+     (values (frame-perception-ally-all-grid (spell-fp-ctx-fp ctx)) #f)]
+    [(eq? units (spell-fp-ctx-all-enemies ctx))
+     (values (frame-perception-enemy-all-grid (spell-fp-ctx-fp ctx)) #t)]
+    [(eq? units (spell-fp-ctx-all-allies ctx))
+     (values (frame-perception-ally-all-grid (spell-fp-ctx-fp ctx)) #t)]
+    [else (values #f #f)]))
 
 (: list-at-least-8? (-> (Listof Any) Boolean))
 (define (list-at-least-8? lst)
@@ -1019,7 +1184,17 @@
     [else
      (or (hash-ref tbl units (lambda () #f))
          (let-values ([(xs ys us n) (dyn-units-xy-batch units)])
-           (define idx (spell-xy-index xs ys us n))
+           (define g : (Option (HashTable Integer (Listof Integer)))
+             (if (>= n 24)
+                 (let ([ht : (HashTable Integer (Listof Integer))
+                           ((inst make-hasheqv Integer (Listof Integer)))])
+                   (for ([i (in-range n)])
+                     (define k (spell-grid-key (spell-coord->cell (flvector-ref xs i))
+                                               (spell-coord->cell (flvector-ref ys i))))
+                     (hash-set! ht k (cons i (hash-ref ht k (lambda () '())))))
+                   ht)
+                 #f))
+           (define idx (spell-xy-index xs ys us n g))
            (hash-set! tbl units idx)
            idx))]))
 
@@ -1255,8 +1430,8 @@
   (or (eq? (dyn-hash-ref u 'cloaked #f) #t)
       (let ([cv (dyn-hash-ref u 'cloak 0)])
         (or (eq? cv #t)
-            (and (exact-integer? cv) (or (= cv 1) (= cv 2)))
-            (and (memq (safe-sym cv 'unknown) '(cloaked cloaked-detected)) #t)))))
+            (and (exact-integer? cv) (or (= cv 1) (= cv 2) (= cv 4)))
+            (and (memq (safe-sym cv 'unknown) '(cloaked cloaked-detected cloaked-allied)) #t)))))
 
 (: uh-burrowed? (-> Any Boolean))
 (define (uh-burrowed? u)
@@ -1714,6 +1889,13 @@
              (uh-has-buff? oracle-u 'pulsar-beam)
              (eq? (dyn-hash-ref oracle-u 'pulsar-beam-on? #f) #t)
              (eq? (dyn-hash-ref oracle-u 'pulsar-beam? #f) #t))))
+  ;; Loop 89P-T1 (`#3130` `sc2-runby-ro09`): When live obs carries `'buffs` and `oracle-weapon`
+  ;; (`99`) is NOT active, only trust `start-ht` for a 12f in-flight grace window instead of
+  ;; latching a phantom beam-on state for 450f when `2375` did not activate!
+  (define has-live-buffs?
+    (and (hash? oracle-u)
+         (or (dyn-hash-has-key? oracle-u 'buffs)
+             (dyn-hash-has-key? oracle-u 'buff-ids))))
   (cond
     [explicit-off?
      (hash-remove! start-ht o-tag)
@@ -1726,7 +1908,8 @@
     [(hash-ref start-ht o-tag (lambda () #f))
      => (lambda ([st : Integer])
           (define dwell (max 0 (- current-frame st)))
-          (if (> dwell 450)
+          (define max-stale (if has-live-buffs? 12 450))
+          (if (or (< current-frame st) (> dwell max-stale))
               (begin (hash-remove! start-ht o-tag) (values #f 0))
               (values #t dwell)))]
     [else (values #f 0)]))
@@ -1779,23 +1962,50 @@
   (cond
     [(or (< radius 0.0) (null? units)) 0]
     [else
+     (define-values (fp-grid fp-inc-bldgs?) (lookup-fp-grid units))
+     (cond
+       [fp-grid
+        (dyn-fp-count-within fp-grid cx cy radius fp-inc-bldgs? pred)]
+       [else
      (define r2 (* radius radius))
      (define idx (get-spell-xy-index units))
      (if idx
          (let ([xs (spell-xy-index-xs idx)]
                [ys (spell-xy-index-ys idx)]
                [us (spell-xy-index-us idx)]
-               [n (spell-xy-index-n idx)])
-           (for/sum : Integer ([i (in-range n)])
-             (define dx (- cx (flvector-ref xs i)))
-             (if (<= (flabs dx) radius)
-                 (let ([dy (- cy (flvector-ref ys i))])
-                   (if (and (<= (flabs dy) radius)
-                            (<= (+ (* dx dx) (* dy dy)) r2)
-                            (pred (vector-ref us i)))
-                       1
-                       0))
-                 0)))
+               [n (spell-xy-index-n idx)]
+               [g (spell-xy-index-grid idx)])
+           (if (and g (<= radius 18.0))
+               (let ([gx0 (spell-coord->cell (- cx radius))]
+                     [gx1 (spell-coord->cell (+ cx radius))]
+                     [gy0 (spell-coord->cell (- cy radius))]
+                     [gy1 (spell-coord->cell (+ cy radius))])
+                 (for*/fold ([cnt : Integer 0])
+                            ([gx (in-range gx0 (+ gx1 1))]
+                             [gy (in-range gy0 (+ gy1 1))])
+                   (define bucket (hash-ref g (spell-grid-key gx gy) (lambda () '())))
+                   (if (null? bucket)
+                       cnt
+                       (for/fold ([c : Integer cnt]) ([i (in-list bucket)])
+                         (define dx (- cx (flvector-ref xs i)))
+                         (if (<= (flabs dx) radius)
+                             (let ([dy (- cy (flvector-ref ys i))])
+                               (if (and (<= (flabs dy) radius)
+                                        (<= (+ (* dx dx) (* dy dy)) r2)
+                                        (pred (vector-ref us i)))
+                                   (+ c 1)
+                                   c))
+                             c)))))
+               (for/sum : Integer ([i (in-range n)])
+                 (define dx (- cx (flvector-ref xs i)))
+                 (if (<= (flabs dx) radius)
+                     (let ([dy (- cy (flvector-ref ys i))])
+                       (if (and (<= (flabs dy) radius)
+                                (<= (+ (* dx dx) (* dy dy)) r2)
+                                (pred (vector-ref us i)))
+                           1
+                           0))
+                     0))))
          (for/sum : Integer ([u (in-list units)])
            (if (hash? u)
                (let ([dx (- cx (uh-x u))])
@@ -1807,33 +2017,67 @@
                            1
                            0))
                      0))
-               0)))]))
+               0)))])]))
 
 (: any-unit-within? (-> (Listof Any) Float Float Float (-> Any Boolean) Boolean))
 (define (any-unit-within? units cx cy radius pred)
   (cond
     [(or (< radius 0.0) (null? units)) #f]
     [else
+     (define-values (fp-grid fp-inc-bldgs?) (lookup-fp-grid units))
+     (cond
+       [fp-grid
+        (dyn-fp-any-within? fp-grid cx cy radius fp-inc-bldgs? pred)]
+       [else
      (define r2 (* radius radius))
      (define idx (get-spell-xy-index units))
      (if idx
          (let ([xs (spell-xy-index-xs idx)]
                [ys (spell-xy-index-ys idx)]
                [us (spell-xy-index-us idx)]
-               [n (spell-xy-index-n idx)])
-           (let loop : Boolean ([i : Integer 0])
-             (cond
-               [(>= i n) #f]
-               [else
-                (define dx (- cx (flvector-ref xs i)))
-                (if (<= (flabs dx) radius)
-                    (let ([dy (- cy (flvector-ref ys i))])
-                      (if (and (<= (flabs dy) radius)
-                               (<= (+ (* dx dx) (* dy dy)) r2)
-                               (pred (vector-ref us i)))
-                          #t
-                          (loop (+ i 1))))
-                    (loop (+ i 1)))])))
+               [n (spell-xy-index-n idx)]
+               [g (spell-xy-index-grid idx)])
+           (if (and g (<= radius 18.0))
+               (let ([gx0 (spell-coord->cell (- cx radius))]
+                     [gx1 (spell-coord->cell (+ cx radius))]
+                     [gy0 (spell-coord->cell (- cy radius))]
+                     [gy1 (spell-coord->cell (+ cy radius))])
+                 (let loop-x : Boolean ([gx : Integer gx0])
+                   (if (> gx gx1)
+                       #f
+                       (or (let loop-y : Boolean ([gy : Integer gy0])
+                             (if (> gy gy1)
+                                 #f
+                                 (or (let loop-b : Boolean ([rem : (Listof Integer)
+                                                             (hash-ref g (spell-grid-key gx gy) (lambda () '()))])
+                                       (cond
+                                         [(null? rem) #f]
+                                         [else
+                                          (define i (car rem))
+                                          (define dx (- cx (flvector-ref xs i)))
+                                          (if (<= (flabs dx) radius)
+                                              (let ([dy (- cy (flvector-ref ys i))])
+                                                (if (and (<= (flabs dy) radius)
+                                                         (<= (+ (* dx dx) (* dy dy)) r2)
+                                                         (pred (vector-ref us i)))
+                                                    #t
+                                                    (loop-b (cdr rem))))
+                                              (loop-b (cdr rem)))]))
+                                     (loop-y (+ gy 1)))))
+                           (loop-x (+ gx 1))))))
+               (let loop : Boolean ([i : Integer 0])
+                 (cond
+                   [(>= i n) #f]
+                   [else
+                    (define dx (- cx (flvector-ref xs i)))
+                    (if (<= (flabs dx) radius)
+                        (let ([dy (- cy (flvector-ref ys i))])
+                          (if (and (<= (flabs dy) radius)
+                                   (<= (+ (* dx dx) (* dy dy)) r2)
+                                   (pred (vector-ref us i)))
+                              #t
+                              (loop (+ i 1))))
+                        (loop (+ i 1)))]))))
          (for/or : Boolean ([u (in-list units)])
            (and (hash? u)
                 (let ([dx (- cx (uh-x u))])
@@ -1841,7 +2085,7 @@
                        (let ([dy (- cy (uh-y u))])
                          (and (<= (flabs dy) radius)
                               (<= (+ (* dx dx) (* dy dy)) r2)
-                              (pred u))))))))]))
+                              (pred u))))))))])]))
 
 (: count-within-at-most? (-> (Listof Any) Float Float Float Integer (-> Any Boolean) Boolean))
 (define (count-within-at-most? units cx cy radius limit pred)
@@ -1850,27 +2094,65 @@
     [(< limit 0) #f]
     [(null? units) #t]
     [else
+     (define-values (fp-grid fp-inc-bldgs?) (lookup-fp-grid units))
+     (cond
+       [fp-grid
+        (dyn-fp-count-at-most? fp-grid cx cy radius limit fp-inc-bldgs? pred)]
+       [else
      (define r2 (* radius radius))
      (define idx (get-spell-xy-index units))
      (if idx
          (let ([xs (spell-xy-index-xs idx)]
                [ys (spell-xy-index-ys idx)]
                [us (spell-xy-index-us idx)]
-               [n (spell-xy-index-n idx)])
-           (let loop : Boolean ([i : Integer 0] [cnt : Integer 0])
-             (cond
-               [(>= i n) #t]
-               [else
-                (define dx (- cx (flvector-ref xs i)))
-                (if (<= (flabs dx) radius)
-                    (let ([dy (- cy (flvector-ref ys i))])
-                      (if (and (<= (flabs dy) radius)
-                               (<= (+ (* dx dx) (* dy dy)) r2)
-                               (pred (vector-ref us i)))
-                          (let ([nxt (+ cnt 1)])
-                            (if (> nxt limit) #f (loop (+ i 1) nxt)))
-                          (loop (+ i 1) cnt)))
-                    (loop (+ i 1) cnt))])))
+               [n (spell-xy-index-n idx)]
+               [g (spell-xy-index-grid idx)])
+           (if (and g (<= radius 18.0))
+               (let ([gx0 (spell-coord->cell (- cx radius))]
+                     [gx1 (spell-coord->cell (+ cx radius))]
+                     [gy0 (spell-coord->cell (- cy radius))]
+                     [gy1 (spell-coord->cell (+ cy radius))])
+                 (let loop-x : Boolean ([gx : Integer gx0] [cnt : Integer 0])
+                   (if (> gx gx1)
+                       #t
+                       (let ([row-c
+                              (let loop-y : (Option Integer) ([gy : Integer gy0] [c : Integer cnt])
+                                (cond
+                                  [(> gy gy1) c]
+                                  [else
+                                   (define bucket (hash-ref g (spell-grid-key gx gy) (lambda () '())))
+                                   (define next-c : (Option Integer)
+                                     (let loop-b : (Option Integer) ([rem : (Listof Integer) bucket] [bc : Integer c])
+                                       (cond
+                                         [(null? rem) bc]
+                                         [else
+                                          (define i (car rem))
+                                          (define dx (- cx (flvector-ref xs i)))
+                                          (if (<= (flabs dx) radius)
+                                              (let ([dy (- cy (flvector-ref ys i))])
+                                                (if (and (<= (flabs dy) radius)
+                                                         (<= (+ (* dx dx) (* dy dy)) r2)
+                                                         (pred (vector-ref us i)))
+                                                    (let ([nxt (+ bc 1)])
+                                                      (if (> nxt limit) #f (loop-b (cdr rem) nxt)))
+                                                    (loop-b (cdr rem) bc)))
+                                              (loop-b (cdr rem) bc))])))
+                                   (if next-c (loop-y (+ gy 1) next-c) #f)]))])
+                         (if row-c (loop-x (+ gx 1) row-c) #f)))))
+               (let loop : Boolean ([i : Integer 0] [cnt : Integer 0])
+                 (cond
+                   [(>= i n) #t]
+                   [else
+                    (define dx (- cx (flvector-ref xs i)))
+                    (if (<= (flabs dx) radius)
+                        (let ([dy (- cy (flvector-ref ys i))])
+                          (if (and (<= (flabs dy) radius)
+                                   (<= (+ (* dx dx) (* dy dy)) r2)
+                                   (pred (vector-ref us i)))
+                              (let ([nxt (+ cnt 1)])
+                                (if (> nxt limit) #f (loop (+ i 1) nxt)))
+                              (loop (+ i 1) cnt)))
+                        (loop (+ i 1) cnt))]))))
          (let loop : Boolean ([rem : (Listof Any) units] [cnt : Integer 0])
            (cond
              [(null? rem) #t]
@@ -1887,7 +2169,7 @@
                                 (if (> nxt limit) #f (loop (cdr rem) nxt)))
                               (loop (cdr rem) cnt)))
                         (loop (cdr rem) cnt)))
-                  (loop (cdr rem) cnt))])))]))
+                  (loop (cdr rem) cnt))])))])]))
 
 (: count-all-allies-within (-> (Listof Any) (Listof Any) Float Float Float (-> Any Boolean) Integer))
 (define (count-all-allies-within units bldgs cx cy radius pred)
@@ -1985,38 +2267,94 @@
      (define r-outer-sq (* r-outer r-outer))
      (define cast-r2 (* cast-range cast-range))
      (define aoe-r2 (* aoe-radius aoe-radius))
-     (define idx (get-spell-xy-index enemies))
+     (define-values (fp-grid fp-inc-bldgs?) (lookup-fp-grid enemies))
+     (cond
+       [(and fp-grid
+             (= (fp-grid-count-within fp-grid caster-x caster-y cast-range #:include-bldgs? fp-inc-bldgs?) 0))
+        (values #f 0.0 0.0 0.0)]
+       [else
+     (define idx (if fp-grid #f (get-spell-xy-index enemies)))
      (define-values (nearby seeds)
+       (if fp-grid
+           (let ([nb : (Listof cluster-pt) '()]
+                 [sd : (Listof cluster-pt) '()])
+             (dyn-fp-for-each-within
+              fp-grid caster-x caster-y r-outer fp-inc-bldgs?
+              (lambda ([e : Any] [ex : Float] [ey : Float] [d2 : Float])
+                (when (sc2-enemy-unit-targetable? e)
+                  (define pt (cluster-pt ex ey (uh-vx e) (uh-vy e) e))
+                  (set! nb (cons pt nb))
+                  (when (<= d2 cast-r2)
+                    (set! sd (cons pt sd))))))
+             (values nb (reverse sd)))
        (if idx
            (let ([xs (spell-xy-index-xs idx)]
                  [ys (spell-xy-index-ys idx)]
                  [us (spell-xy-index-us idx)]
-                 [n (spell-xy-index-n idx)])
-             (for/fold ([nb : (Listof cluster-pt) '()]
-                        [sd : (Listof cluster-pt) '()]
-                        #:result (values nb (reverse sd)))
-                       ([i (in-range n)])
-               (define ex (flvector-ref xs i))
-               (define dx (- caster-x ex))
-               (if (<= (flabs dx) r-outer)
-                   (let* ([ey (flvector-ref ys i)]
-                          [dy (- caster-y ey)])
-                     (if (<= (flabs dy) r-outer)
-                         (let ([d2 (+ (* dx dx) (* dy dy))])
-                           (if (<= d2 r-outer-sq)
-                               (let ([e (vector-ref us i)])
-                                 (if (sc2-enemy-unit-targetable? e)
-                                     (let ([pt (cluster-pt ex ey (uh-vx e) (uh-vy e) e)])
-                                       (values (cons pt nb)
-                                               (if (and (<= (flabs dx) cast-range)
-                                                        (<= (flabs dy) cast-range)
-                                                        (<= d2 cast-r2))
-                                                   (cons pt sd)
-                                                   sd)))
-                                     (values nb sd)))
-                               (values nb sd)))
-                         (values nb sd)))
-                   (values nb sd))))
+                 [n (spell-xy-index-n idx)]
+                 [g (spell-xy-index-grid idx)])
+             (if (and g (<= r-outer 20.0))
+                 (let ([gx0 (spell-coord->cell (- caster-x r-outer))]
+                       [gx1 (spell-coord->cell (+ caster-x r-outer))]
+                       [gy0 (spell-coord->cell (- caster-y r-outer))]
+                       [gy1 (spell-coord->cell (+ caster-y r-outer))])
+                   (for*/fold ([nb : (Listof cluster-pt) '()]
+                               [sd : (Listof cluster-pt) '()]
+                               #:result (values nb (reverse sd)))
+                              ([gx (in-range gx0 (+ gx1 1))]
+                               [gy (in-range gy0 (+ gy1 1))])
+                     (define bucket (hash-ref g (spell-grid-key gx gy) (lambda () '())))
+                     (if (null? bucket)
+                         (values nb sd)
+                         (for/fold ([nb2 : (Listof cluster-pt) nb]
+                                    [sd2 : (Listof cluster-pt) sd])
+                                   ([i (in-list bucket)])
+                           (define ex (flvector-ref xs i))
+                           (define dx (- caster-x ex))
+                           (if (<= (flabs dx) r-outer)
+                               (let* ([ey (flvector-ref ys i)]
+                                      [dy (- caster-y ey)])
+                                 (if (<= (flabs dy) r-outer)
+                                     (let ([d2 (+ (* dx dx) (* dy dy))])
+                                       (if (<= d2 r-outer-sq)
+                                           (let ([e (vector-ref us i)])
+                                             (if (sc2-enemy-unit-targetable? e)
+                                                 (let ([pt (cluster-pt ex ey (uh-vx e) (uh-vy e) e)])
+                                                   (values (cons pt nb2)
+                                                           (if (and (<= (flabs dx) cast-range)
+                                                                    (<= (flabs dy) cast-range)
+                                                                    (<= d2 cast-r2))
+                                                               (cons pt sd2)
+                                                               sd2)))
+                                                 (values nb2 sd2)))
+                                           (values nb2 sd2)))
+                                     (values nb2 sd2)))
+                               (values nb2 sd2))))))
+                 (for/fold ([nb : (Listof cluster-pt) '()]
+                            [sd : (Listof cluster-pt) '()]
+                            #:result (values nb (reverse sd)))
+                           ([i (in-range n)])
+                   (define ex (flvector-ref xs i))
+                   (define dx (- caster-x ex))
+                   (if (<= (flabs dx) r-outer)
+                       (let* ([ey (flvector-ref ys i)]
+                              [dy (- caster-y ey)])
+                         (if (<= (flabs dy) r-outer)
+                             (let ([d2 (+ (* dx dx) (* dy dy))])
+                               (if (<= d2 r-outer-sq)
+                                   (let ([e (vector-ref us i)])
+                                     (if (sc2-enemy-unit-targetable? e)
+                                         (let ([pt (cluster-pt ex ey (uh-vx e) (uh-vy e) e)])
+                                           (values (cons pt nb)
+                                                   (if (and (<= (flabs dx) cast-range)
+                                                            (<= (flabs dy) cast-range)
+                                                            (<= d2 cast-r2))
+                                                       (cons pt sd)
+                                                       sd)))
+                                         (values nb sd)))
+                                   (values nb sd)))
+                             (values nb sd)))
+                       (values nb sd)))))
            (for/fold ([nb : (Listof cluster-pt) '()]
                       [sd : (Listof cluster-pt) '()]
                       #:result (values nb (reverse sd)))
@@ -2040,25 +2378,37 @@
                                            sd)))
                              (values nb sd)))
                        (values nb sd)))
-                 (values nb sd)))))
+                 (values nb sd))))))
      (if (null? seeds)
          (values #f 0.0 0.0 0.0)
-         (let ([eval-seeds
-                (if (null? (list-tail seeds (min 16 (length seeds))))
-                    seeds
-                    (let ([inv-step (/ 1.0 (max 0.85 (* 0.65 aoe-radius)))]
-                          [seen : (HashTable Fixnum Boolean) ((inst make-hasheq Fixnum Boolean))])
-                      (for/fold ([acc : (Listof cluster-pt) '()]
-                                 #:result (reverse acc))
-                                ([s (in-list seeds)])
-                        (define gx (fxand (fx+ 2048 (fl->exact-integer (flround (* (cluster-pt-x s) inv-step)))) #xfff))
-                        (define gy (fxand (fx+ 2048 (fl->exact-integer (flround (* (cluster-pt-y s) inv-step)))) #xfff))
-                        (define k (fxior (fxlshift gx 12) gy))
-                        (if (hash-has-key? seen k)
-                            acc
-                            (begin
-                              (hash-set! seen k #t)
-                              (cons s acc))))))])
+         (let* ([eval-seeds
+                 (if (null? (list-tail seeds (min 16 (length seeds))))
+                     seeds
+                     (let ([inv-step (/ 1.0 (max 0.85 (* 0.65 aoe-radius)))]
+                           [seen : (HashTable Fixnum Boolean) ((inst make-hasheq Fixnum Boolean))])
+                       (for/fold ([acc : (Listof cluster-pt) '()]
+                                  #:result (reverse acc))
+                                 ([s (in-list seeds)])
+                         (define gx (fxand (fx+ 2048 (fl->exact-integer (flround (* (cluster-pt-x s) inv-step)))) #xfff))
+                         (define gy (fxand (fx+ 2048 (fl->exact-integer (flround (* (cluster-pt-y s) inv-step)))) #xfff))
+                         (define k (fxior (fxlshift gx 12) gy))
+                         (if (hash-has-key? seen k)
+                             acc
+                             (begin
+                               (hash-set! seen k #t)
+                               (cons s acc))))))]
+                ;; 4.0-tile local spatial grid over pre-filtered `nearby` (`cluster-pt`s with cached vx/vy)
+                ;; eliminates O(|eval-seeds| * |nearby|) scans AND avoids re-checking `targetable?`/vx/vy!
+                [nb-grid : (Option (HashTable Integer (Listof cluster-pt)))
+                 (if (and (> (length nearby) 16) (<= aoe-radius 8.0))
+                     (let ([ht : (HashTable Integer (Listof cluster-pt))
+                               ((inst make-hasheqv Integer (Listof cluster-pt)))])
+                       (for ([p (in-list nearby)])
+                         (define k (spell-grid-key (spell-coord->cell (cluster-pt-x p))
+                                                   (spell-coord->cell (cluster-pt-y p))))
+                         (hash-set! ht k (cons p (hash-ref ht k (lambda () '())))))
+                       ht)
+                     #f)])
            (for/fold ([f? : Boolean #f]
                       [best-x : Float 0.0]
                       [best-y : Float 0.0]
@@ -2067,27 +2417,66 @@
            (define sx (cluster-pt-x s))
            (define sy (cluster-pt-y s))
            (define-values (cluster ax ay avx avy cnt)
-             (for/fold ([cl : (Listof Any) '()]
-                        [sx-acc : Float 0.0]
-                        [sy-acc : Float 0.0]
-                        [svx-acc : Float 0.0]
-                        [svy-acc : Float 0.0]
-                        [n : Integer 0])
-                       ([p (in-list nearby)])
-               (define px (cluster-pt-x p))
-               (define py (cluster-pt-y p))
-               (define dx (- sx px))
-               (define dy (- sy py))
-               (if (and (<= (abs dx) aoe-radius)
-                        (<= (abs dy) aoe-radius)
-                        (<= (+ (* dx dx) (* dy dy)) aoe-r2))
-                   (values (cons (cluster-pt-u p) cl)
-                           (+ sx-acc px)
-                           (+ sy-acc py)
-                           (+ svx-acc (cluster-pt-vx p))
-                           (+ svy-acc (cluster-pt-vy p))
-                           (+ n 1))
-                   (values cl sx-acc sy-acc svx-acc svy-acc n))))
+             (cond
+               [nb-grid
+                 (let ([gx0 (spell-coord->cell (- sx aoe-radius))]
+                       [gx1 (spell-coord->cell (+ sx aoe-radius))]
+                       [gy0 (spell-coord->cell (- sy aoe-radius))]
+                       [gy1 (spell-coord->cell (+ sy aoe-radius))])
+                   (for*/fold ([cl : (Listof Any) '()]
+                               [sx-acc : Float 0.0]
+                               [sy-acc : Float 0.0]
+                               [svx-acc : Float 0.0]
+                               [svy-acc : Float 0.0]
+                               [n : Integer 0])
+                              ([gx (in-range gx0 (+ gx1 1))]
+                               [gy (in-range gy0 (+ gy1 1))])
+                     (define bucket (hash-ref nb-grid (spell-grid-key gx gy) (lambda () '())))
+                     (if (null? bucket)
+                         (values cl sx-acc sy-acc svx-acc svy-acc n)
+                         (for/fold ([cl2 : (Listof Any) cl]
+                                    [sx2 : Float sx-acc]
+                                    [sy2 : Float sy-acc]
+                                    [svx2 : Float svx-acc]
+                                    [svy2 : Float svy-acc]
+                                    [n2 : Integer n])
+                                   ([p (in-list bucket)])
+                           (define px (cluster-pt-x p))
+                           (define py (cluster-pt-y p))
+                           (define dx (- sx px))
+                           (define dy (- sy py))
+                           (if (and (<= (abs dx) aoe-radius)
+                                    (<= (abs dy) aoe-radius)
+                                    (<= (+ (* dx dx) (* dy dy)) aoe-r2))
+                               (values (cons (cluster-pt-u p) cl2)
+                                       (+ sx2 px)
+                                       (+ sy2 py)
+                                       (+ svx2 (cluster-pt-vx p))
+                                       (+ svy2 (cluster-pt-vy p))
+                                       (+ n2 1))
+                               (values cl2 sx2 sy2 svx2 svy2 n2))))))]
+               [else
+                 (for/fold ([cl : (Listof Any) '()]
+                            [sx-acc : Float 0.0]
+                            [sy-acc : Float 0.0]
+                            [svx-acc : Float 0.0]
+                            [svy-acc : Float 0.0]
+                            [n : Integer 0])
+                           ([p (in-list nearby)])
+                   (define px (cluster-pt-x p))
+                   (define py (cluster-pt-y p))
+                   (define dx (- sx px))
+                   (define dy (- sy py))
+                   (if (and (<= (abs dx) aoe-radius)
+                            (<= (abs dy) aoe-radius)
+                            (<= (+ (* dx dx) (* dy dy)) aoe-r2))
+                       (values (cons (cluster-pt-u p) cl)
+                               (+ sx-acc px)
+                               (+ sy-acc py)
+                               (+ svx-acc (cluster-pt-vx p))
+                               (+ svy-acc (cluster-pt-vy p))
+                               (+ n 1))
+                       (values cl sx-acc sy-acc svx-acc svy-acc n)))]))
            (cond
              [(= cnt 0) (values f? best-x best-y best-s)]
              [else
@@ -2113,7 +2502,7 @@
                              0.0))
               (if (> sc best-s)
                   (values #t lx ly sc)
-                  (values f? best-x best-y best-s))]))))]))
+                  (values f? best-x best-y best-s))]))))])]))
 
 (: effect-type (-> Any Symbol))
 (define (effect-type eff)
@@ -2148,31 +2537,68 @@
     [(or (< cast-range 0.0) (null? candidates))
      (values #f #f 0.0)]
     [else
+     (define-values (fp-grid fp-inc-bldgs?) (lookup-fp-grid candidates))
+     (cond
+       [fp-grid
+        (dyn-fp-best-unit-target fp-grid cx cy cast-range fp-inc-bldgs? pred weight-fn)]
+       [else
      (define r2 (* cast-range cast-range))
      (define idx (get-spell-xy-index candidates))
      (if idx
          (let ([xs (spell-xy-index-xs idx)]
                [ys (spell-xy-index-ys idx)]
                [us (spell-xy-index-us idx)]
-               [n (spell-xy-index-n idx)])
-           (for/fold ([found? : Boolean #f]
-                      [best-u : Any #f]
-                      [best-w : Float 0.0])
-                     ([i (in-range n)])
-             (define dx (- cx (flvector-ref xs i)))
-             (if (<= (flabs dx) cast-range)
-                 (let ([dy (- cy (flvector-ref ys i))])
-                   (if (and (<= (flabs dy) cast-range)
-                            (<= (+ (* dx dx) (* dy dy)) r2))
-                       (let ([u (vector-ref us i)])
-                         (if (and (> (uh-tag u) 0) (pred u))
-                             (let ([w (weight-fn u)])
-                               (if (> w best-w)
-                                   (values #t u w)
-                                   (values found? best-u best-w)))
-                             (values found? best-u best-w)))
-                       (values found? best-u best-w)))
-                 (values found? best-u best-w))))
+               [n (spell-xy-index-n idx)]
+               [g (spell-xy-index-grid idx)])
+           (if (and g (<= cast-range 18.0))
+               (let ([gx0 (spell-coord->cell (- cx cast-range))]
+                     [gx1 (spell-coord->cell (+ cx cast-range))]
+                     [gy0 (spell-coord->cell (- cy cast-range))]
+                     [gy1 (spell-coord->cell (+ cy cast-range))])
+                 (for*/fold ([found? : Boolean #f]
+                             [best-u : Any #f]
+                             [best-w : Float 0.0])
+                            ([gx (in-range gx0 (+ gx1 1))]
+                             [gy (in-range gy0 (+ gy1 1))])
+                   (define bucket (hash-ref g (spell-grid-key gx gy) (lambda () '())))
+                   (if (null? bucket)
+                       (values found? best-u best-w)
+                       (for/fold ([f2 : Boolean found?]
+                                  [bu2 : Any best-u]
+                                  [bw2 : Float best-w])
+                                 ([i (in-list bucket)])
+                         (define dx (- cx (flvector-ref xs i)))
+                         (if (<= (flabs dx) cast-range)
+                             (let ([dy (- cy (flvector-ref ys i))])
+                               (if (and (<= (flabs dy) cast-range)
+                                        (<= (+ (* dx dx) (* dy dy)) r2))
+                                   (let ([u (vector-ref us i)])
+                                     (if (and (> (uh-tag u) 0) (pred u))
+                                         (let ([w (weight-fn u)])
+                                           (if (> w bw2)
+                                               (values #t u w)
+                                               (values f2 bu2 bw2)))
+                                         (values f2 bu2 bw2)))
+                                   (values f2 bu2 bw2)))
+                             (values f2 bu2 bw2))))))
+               (for/fold ([found? : Boolean #f]
+                          [best-u : Any #f]
+                          [best-w : Float 0.0])
+                         ([i (in-range n)])
+                 (define dx (- cx (flvector-ref xs i)))
+                 (if (<= (flabs dx) cast-range)
+                     (let ([dy (- cy (flvector-ref ys i))])
+                       (if (and (<= (flabs dy) cast-range)
+                                (<= (+ (* dx dx) (* dy dy)) r2))
+                           (let ([u (vector-ref us i)])
+                             (if (and (> (uh-tag u) 0) (pred u))
+                                 (let ([w (weight-fn u)])
+                                   (if (> w best-w)
+                                       (values #t u w)
+                                       (values found? best-u best-w)))
+                                 (values found? best-u best-w)))
+                           (values found? best-u best-w)))
+                     (values found? best-u best-w)))))
          (for/fold ([found? : Boolean #f]
                     [best-u : Any #f]
                     [best-w : Float 0.0])
@@ -2190,7 +2616,7 @@
                            (values #t u w)
                            (values found? best-u best-w)))
                      (values found? best-u best-w)))
-               (values found? best-u best-w))))]))
+               (values found? best-u best-w))))])]))
 
 ;; -----------------------------------------------------------------------------
 ;; 6. Attribute, Size & Spell Targetability Helpers + Zerg Spellcaster Patterns
@@ -2582,7 +3008,7 @@
    (->* ((Listof Any) (Listof Any) (Listof Any) spell-claims Integer
          (Listof Any) (Listof Any) (Listof Any) Float Float Float Float
          (Listof Integer) (Listof Integer))
-        ((Listof Any) Boolean Boolean Float Symbol)
+        ((Listof Any) Boolean Boolean Float Symbol #:perception Any)
         (Listof spell-directive)))
 (define (run-zerg-spellcaster-micro
          caster-units ally-units enemy-units
@@ -2593,11 +3019,17 @@
          [neural-parasite-researched? #t]
          [microbial-shroud-ok? #t]
          [microbial-shroud-energy 75.0]
-         [carrier-mode-arg 'auto])
+         [carrier-mode-arg 'auto]
+         #:perception [fp #f])
   (define all-enemies (if (null? enemy-buildings) enemy-units (append enemy-units enemy-buildings)))
   (define all-allies (if (null? ally-buildings) ally-units (append ally-units ally-buildings)))
   ;; W8-TAC-2: Gate Infestor Neural Parasite (249) on 'neural-parasite upgrade
   (define neural-ok? (zerg-upgrade-ready? researched-upgrades 'neural-parasite neural-parasite-researched?))
+  ;; Loop 89 Track 2: Gate 5.0.14-only Microbial Shroud (`4111`) off on SC2 4.10 (`Base75689`)
+  ;; where `4111` is absent from live ResponseData (zero `code=3` wire rejects!).
+  (define eff-microbial-shroud-ok?
+    (and microbial-shroud-ok?
+         (live-ability-explicitly-present? (sc2-spell-ability-id 'microbial-shroud 4111))))
   (define eff-carrier-mode : Symbol
     (if (eq? carrier-mode-arg 'auto)
         (spellcaster-carrier-engagement-mode ally-units enemy-units)
@@ -2605,7 +3037,13 @@
   (define interceptor-burn-mode? : Boolean (eq? eff-carrier-mode 'interceptor-burn))
 
   (define-values (dirs-rev _)
-    (parameterize ([current-bile-allies all-allies])
+    (parameterize ([current-bile-allies all-allies]
+                   [current-spell-fp-ctx
+                    (if (frame-perception? fp)
+                        (spell-fp-ctx fp ally-units enemy-units all-enemies all-allies)
+                        (current-spell-fp-ctx))]
+                   [current-spell-xy-table
+                    (or (current-spell-xy-table) ((inst make-hasheq Any spell-xy-index)))])
       (for/fold ([acc : (Listof spell-directive) '()]
                  [used-tags : (Listof Integer) exclude-tags])
                 ([u (in-list caster-units)])
@@ -2989,7 +3427,7 @@
                         [fungal-claim-r (sc2-spell-claim-radius 'fungal-growth FUNGAL-CLAIM-RADIUS)]
                         [fungal-en (sc2-spell-energy 'fungal-growth 75.0)])
                     (or
-                     (and microbial-shroud-ok?
+                     (and eff-microbial-shroud-ok?
                           (not defer-second-neural-for-opening-fungal?)
                           (not neural-ok?)
                           (>= en microbial-shroud-energy)
@@ -3040,7 +3478,7 @@
                                  (spell-claim-point?! claims 'fungal-growth fx fy fungal-claim-r current-frame FUNGAL-CLAIM-TTL)
                                  (spell-directive tag 'infestor 'fungal-growth 'point 0 fx fy 'infestor-fungal))))
                      ;; 3b. Microbial Shroud fallback when Neural IS researched and no Fungal target is in range
-                     (and microbial-shroud-ok?
+                     (and eff-microbial-shroud-ok?
                           neural-ok?
                           (>= en microbial-shroud-energy)
                           (>= (count-units-within enemy-units ux uy 16.0 enemy-air-capital-or-ranged?) 3)
@@ -3126,11 +3564,12 @@
                            (and ok?
                                 (spell-claim-point?! claims 'blinding-cloud cx cy bc-claim-r current-frame BLINDING-CLOUD-CLAIM-TTL)
                                 (spell-directive tag 'viper 'blinding-cloud 'point 0 cx cy 'viper-blinding-cloud)))))
-                  ;; 2. L27-P0-3 / L28-P0-3 / L29-P0-3 (`z07`/`z08`/`#16`) + Loop 79 A3: Prioritize Parasitic Bomb
-                  ;;    (`energy >= 125`, `r=8.5`, `>= 2` air within `4.5t`, OR `>= 4` Interceptors within `3.5t`
-                  ;;    strictly in `'interceptor-burn` mode!) ABOVE Abduct AND HOLD Abduct whenever an unbombed
-                  ;;    clump sits inside `13.0t`!
-                  (let* ([pbomb-eligible?
+                  ;; 2. L27-P0-3 / L28-P0-3 / L29-P0-3 (`z07`/`z08`/`#16`) + Loop 79 A3 + Loop 89P-T1 (`#3130`):
+                  ;;    Prioritize Parasitic Bomb (`energy >= 125`, `r=8.5`, `>= 2` air within `4.5t`, OR
+                  ;;    `>= 4` Interceptors within `3.5t` strictly in `'interceptor-burn` mode!) ABOVE Abduct
+                  ;;    AND HOLD Abduct whenever an unbombed clump (incl. one with only a sister Viper's
+                  ;;    in-flight `'parasitic-bomb-zone` claim and no live `824` dummy yet) sits inside `13.0t`!
+                  (let* ([pbomb-unbombed-clump-unit?
                           (lambda ([e : Any]) : Boolean
                             (and (not (uh-has-buff? e 'parasitic-bomb))
                                  (or (and (enemy-air-capital-or-ranged? e)
@@ -3149,11 +3588,14 @@
                                          (or (eq? (uh-type d) 'parasitic-bomb-dummy)
                                              (= (safe-int (dyn-hash-ref d 'unit-type-id 0) 0) 824)
                                              (= (safe-int (dyn-hash-ref d 'type 0) 0) 824)
-                                             (uh-has-buff? d 'parasitic-bomb)))))
+                                             (uh-has-buff? d 'parasitic-bomb)))))))]
+                         [pbomb-eligible?
+                          (lambda ([e : Any]) : Boolean
+                            (and (pbomb-unbombed-clump-unit? e)
                                  (not (spell-point-claimed? claims 'parasitic-bomb-zone (uh-x e) (uh-y e) 3.5 current-frame))))]
                          [pbomb-clump-in-13t?
                           (and (>= en 125.0)
-                               (any-unit-within? enemy-units ux uy 13.0 pbomb-eligible?))])
+                               (any-unit-within? enemy-units ux uy 13.0 pbomb-unbombed-clump-unit?))])
                     (or
                      (and (>= en 125.0)
                           (let-values ([(ok? tgt _w)
@@ -3161,16 +3603,18 @@
                                          ux uy 8.5 enemy-units
                                          pbomb-eligible?
                                          (lambda ([e : Any])
+                                           (define d-e (dist2 ux uy (uh-x e) (uh-y e)))
                                            (if (eq? (uh-type e) 'interceptor)
                                                (let ([int-cnt (count-units-within enemy-units (uh-x e) (uh-y e) 3.5
                                                                                   (lambda ([o : Any])
                                                                                     (and (eq? (uh-type o) 'interceptor)
                                                                                          (sc2-enemy-unit-targetable? o))))])
-                                                 (* 22.0 (->float int-cnt)))
+                                                 (- (* 22.0 (->float int-cnt)) (* 0.01 d-e)))
                                                (let ([air-cnt (count-units-within enemy-units (uh-x e) (uh-y e) 4.5 enemy-air-capital-or-ranged?)]
                                                      [pack (aoe-radius-packing-multiplier (unit-collision-radius (uh-type e)) 3.0)])
-                                                 (+ (* 20.0 pack (->float air-cnt))
-                                                    (min 100.0 (* 0.2 (uh-total-hp e))))))))])
+                                                 (- (+ (* 20.0 pack (->float air-cnt))
+                                                       (min 100.0 (* 0.2 (uh-total-hp e))))
+                                                    (* 0.01 d-e))))))])
                             (and ok?
                                  (spell-claim-unit?! claims 'parasitic-bomb (uh-tag tgt) current-frame UNIT-SPELL-CLAIM-TTL
                                                      #:caster-tag tag)
@@ -3488,7 +3932,8 @@
          #:enemy-base-y Float
          #:inject-queen-tags (Listof Integer)
          #:exclude-tags (Listof Integer)
-         #:carrier-mode Symbol)
+         #:carrier-mode Symbol
+         #:perception Any)
         (Listof spell-directive)))
 (define (plan-zerg-spellcaster-micro
          ally-units enemy-units
@@ -3507,7 +3952,8 @@
          #:enemy-base-y [enemy-base-y SC2-DEFAULT-ENEMY-BASE-Y]
          #:inject-queen-tags [inject-queen-tags '()]
          #:exclude-tags [exclude-tags '()]
-         #:carrier-mode [carrier-mode 'auto])
+         #:carrier-mode [carrier-mode 'auto]
+         #:perception [fp #f])
   (define casters
     (for/fold ([acc : (Listof Any) '()] #:result (reverse acc))
               ([u (in-list ally-units)]
@@ -3526,7 +3972,8 @@
        ally-buildings enemy-buildings effects home-x home-y
        enemy-base-x enemy-base-y inject-queen-tags exclude-tags
        researched-upgrades neural-parasite-researched?
-       microbial-shroud-ok? microbial-shroud-energy carrier-mode)))
+       microbial-shroud-ok? microbial-shroud-energy carrier-mode
+       #:perception fp)))
 
 ;; -----------------------------------------------------------------------------
 ;; 7. Terran Spellcaster Patterns (Ghost, Raven, Battlecruiser)
@@ -3618,7 +4065,7 @@
    (->* ((Listof Any) (Listof Any) (Listof Any) spell-claims Integer
          (Listof Any) (Listof Any) (Listof Any) (Listof Any) Boolean Float Float
          (Listof Integer))
-        ((Option (Listof Any)) Boolean Boolean)
+        ((Option (Listof Any)) Boolean Boolean #:perception Any)
         (Listof spell-directive)))
 (define (run-terran-spellcaster-micro
          caster-units ally-units enemy-units
@@ -3626,8 +4073,15 @@
          researched-upgrades yamato-researched? home-x home-y exclude-tags
          [precomputed-repair-targets #f]
          [ghost-cloak-researched? #t]
-         [interference-matrix-researched? #t])
+         [interference-matrix-researched? #t]
+         #:perception [fp #f])
+  ;; Loop 89 Track 2 + 89P: Bind Layer 1 `FramePerception` grid & 4.0t spatial fallback.
   (define all-enemies (if (null? enemy-buildings) enemy-units (append enemy-units enemy-buildings)))
+  (parameterize ([current-spell-fp-ctx
+                  (if (frame-perception? fp)
+                      (spell-fp-ctx fp ally-units enemy-units all-enemies #f)
+                      (current-spell-fp-ctx))]
+                 [current-spell-xy-table (or (current-spell-xy-table) (make-hasheq))])
   ;; L40-P0-1d (`#918/#919`, `t15`): SC2 4.10/5.0 still requires Fusion Core `WeaponRefit`
   ;; (upgrade ID `76`, `'weapon-refit`) to unlock Battlecruiser Yamato Cannon (`401`).
   (define yamato-ok?
@@ -4341,7 +4795,7 @@
          (if dir
              (values (cons dir acc) (cons tag used-tags))
              (values acc used-tags))])))
-  (reverse dirs-rev))
+  (reverse dirs-rev)))
 
 ;; Plan #115-calibrated Terran spellcaster micro (`ghost`, `raven`, `battlecruiser`)
 ;; enforcing Ghost `34f` Snipe channel lockout, close-range `<4.5` guard, and detector Cloak check.
@@ -4358,7 +4812,8 @@
          #:interference-matrix-researched? Boolean
          #:home-x Float
          #:home-y Float
-         #:exclude-tags (Listof Integer))
+         #:exclude-tags (Listof Integer)
+         #:perception Any)
         (Listof spell-directive)))
 (define (plan-terran-spellcaster-micro
          ally-units enemy-units
@@ -4373,7 +4828,8 @@
          #:interference-matrix-researched? [interference-matrix-researched? #t]
          #:home-x [home-x SC2-DEFAULT-HOME-BASE-X]
          #:home-y [home-y SC2-DEFAULT-HOME-BASE-Y]
-         #:exclude-tags [exclude-tags '()])
+         #:exclude-tags [exclude-tags '()]
+         #:perception [fp #f])
   (define-values (casters scvs dmg-units)
     (for/fold ([acc : (Listof Any) '()]
                [scv-acc : (Listof Any) '()]
@@ -4413,7 +4869,8 @@
        effective-casters ally-units enemy-units claims current-frame
        ally-buildings enemy-buildings effects researched-upgrades
        yamato-researched? home-x home-y exclude-tags repair-targets
-       ghost-cloak-researched? interference-matrix-researched?)))
+       ghost-cloak-researched? interference-matrix-researched?
+       #:perception fp)))
 
 ;; -----------------------------------------------------------------------------
 ;; 8. Protoss Spellcaster Patterns (Sentry, High Templar, Oracle)
@@ -4443,7 +4900,8 @@
 (define (force-field-splitter-target? e)
   (and (not (uh-flying? e))
        (not (memq (uh-type e) '(ultralisk ultralisk-burrowed archon colossus thor thor-ap)))
-       (<= (enemy-ground-range e) 3.5)
+       ;; Loop 89 Track 2: Range `<= 4.5` catches range-4.0 Roaches alongside melee!
+       (<= (enemy-ground-range e) 4.5)
        (sc2-enemy-unit-targetable? e)))
 
 (: oracle-revelation-priority-target? (-> Any Boolean))
@@ -4486,7 +4944,7 @@
    (->* ((Listof Any) (Listof Any) (Listof Any) (Listof Any)
          spell-claims Integer (Listof Any) (Listof Any) (Listof Any) (Listof Any)
          Boolean Float Float Float Float Float Float (Listof (Pairof Real Real)) (Listof Integer))
-        (Symbol)
+        (Symbol #:perception Any)
         (Listof spell-directive)))
 (define (run-protoss-spellcaster-micro
          caster-units friendly-hts ally-units enemy-units
@@ -4494,9 +4952,16 @@
          researched-upgrades psi-storm-researched?
          home-x home-y natural-x natural-y enemy-base-x enemy-base-y
          choke-points exclude-tags
-         [carrier-mode-arg 'auto])
+         [carrier-mode-arg 'auto]
+         #:perception [fp #f])
   (define all-enemies (if (null? enemy-buildings) enemy-units (append enemy-units enemy-buildings)))
   (define all-allies (if (null? ally-buildings) ally-units (append ally-units ally-buildings)))
+  (parameterize ([current-spell-fp-ctx
+                  (if (frame-perception? fp)
+                      (spell-fp-ctx fp ally-units enemy-units all-enemies all-allies)
+                      (current-spell-fp-ctx))]
+                 [current-spell-xy-table
+                  (or (current-spell-xy-table) ((inst make-hasheq Any spell-xy-index)))])
   (define eff-carrier-mode : Symbol
     (if (eq? carrier-mode-arg 'auto)
         (spellcaster-carrier-engagement-mode ally-units enemy-units)
@@ -4520,7 +4985,13 @@
         (uh-total-hp e)))
 
   ;; Phase A: Per-unit primary spell actions (`sentry`, `high-templar` Storm/Feedback, `oracle`)
+  (define sentry-gs-ht (get-sentry-gs-table claims))
+  (define disruptor-nova-ht (get-disruptor-nova-ready-table claims))
+  (define disruptor-nova-cd-frames : Integer
+    (sc2-spell-cooldown-frames 'purification-nova 480))
   (define-values (dirs-rev used-tags)
+    (parameterize ([current-spell-xy-table
+                    (or (current-spell-xy-table) ((inst make-hasheq Any spell-xy-index)))])
     (for/fold ([acc : (Listof spell-directive) '()]
                [used : (Listof Integer) exclude-tags])
               ([u (in-list caster-units)])
@@ -4546,11 +5017,15 @@
                     (>= (count-units-within enemy-units ux uy 10.0 enemy-ranged-threat?) 2)
                     (spell-claim-point?! claims 'guardian-shield ux uy
                                          GUARDIAN-SHIELD-CLAIM-RADIUS current-frame GUARDIAN-SHIELD-CLAIM-TTL)
-                    (spell-directive tag 'sentry 'guardian-shield 'none 0 ux uy 'sentry-guardian-shield))
-               ;; 2. Force Field (`energy >= 50`, `~27f` post-GS stagger, splitting >= 3 melee or >= 2 close chargers <= 6.5t, zero allies < 1.8)
-               (let* ([last-gs (spell-claims-last-guardian-shield-frame claims)]
-                      [gs-stagger-ok? (or (< last-gs 0)
-                                           (>= (- current-frame last-gs) SENTRY-FORCE-FIELD-POST-GS-DELAY-FRAMES))])
+                    (begin
+                      (hash-set! sentry-gs-ht tag current-frame)
+                      (spell-directive tag 'sentry 'guardian-shield 'none 0 ux uy 'sentry-guardian-shield)))
+               ;; 2. Force Field (`energy >= 50`, `~27f` PER-SENTRY post-GS stagger so sister Sentries
+               ;;    can immediately slice ramps/Roaches without global 27f lockout!)
+               (let* ([last-self-gs (hash-ref sentry-gs-ht tag (lambda () -10000))]
+                      [gs-stagger-ok? (or (< last-self-gs 0)
+                                          (< current-frame last-self-gs)
+                                          (>= (- current-frame last-self-gs) SENTRY-FORCE-FIELD-POST-GS-DELAY-FRAMES))])
                  (and (>= en SC2-SENTRY-FORCE-FIELD-ENERGY)
                       gs-stagger-ok?
                       (let-values ([(ok? mx my _s)
@@ -4688,17 +5163,98 @@
              ;; --- ORACLE (#115 [P0] Strict 1-command-per-frame mutex + >=60f Pulsar dwell) ---
              [(oracle)
               (define-values (beam-on? dwell) (oracle-pulsar-beam-active? claims u current-frame))
+              ;; Branch (a): Oracle Revelation (`energy >= 25`, `r=6.0 ttl=448`).
+              ;; Loop 89 Track 2: Check Revelation EVEN while Pulsar Beam is ON and even when
+              ;; `friendly-hts` is empty (e.g. Adept/Immortal armies vs burrowed Lurkers!),
+              ;; including direct `lurker-spines` effect detection when Lurkers are undetected!
+              (define near-raid-workers-rev
+                (count-units-within enemy-units ux uy 14.0
+                                    (lambda ([e : Any])
+                                      (and (memq (uh-type e) '(scv probe drone mule)) #t))))
+              (define rev-dir : (Option spell-directive)
+                (and (>= en 25.0)
+                     (or
+                      ;; (a1) Cloaked / burrowed priority threat
+                      (let-values ([(ok? tgt _w)
+                                    (best-unit-target
+                                     ux uy 10.5 enemy-units oracle-revelation-priority-target?
+                                     (lambda ([e : Any])
+                                       (if (memq (uh-type e) '(lurker-burrowed lurker-mp-burrowed))
+                                           120.0 95.0)))])
+                        (and ok?
+                             (spell-claim-point?! claims 'oracle-revelation (uh-x tgt) (uh-y tgt)
+                                                  ORACLE-REVELATION-CLAIM-RADIUS current-frame ORACLE-REVELATION-CLAIM-TTL)
+                             (spell-directive tag 'oracle 'oracle-revelation 'point 0
+                                              (uh-x tgt) (uh-y tgt) 'oracle-revelation-stealth)))
+                      ;; (a1b) Active enemy burrowed-Lurker spines effect (`effect-id = 12`) when
+                      ;;       Lurkers are undetected and absent from `enemy-units`!
+                      (let ([lurker-eff
+                             (for/or : (Option Any) ([eff (in-list effects)])
+                               (and (hash? eff)
+                                    (not (effect-friendly? eff))
+                                    (memq (effect-type eff) '(lurker-spines lurker-mp lurker))
+                                    (<= (dist2 ux uy (uh-x eff) (uh-y eff)) 10.5)
+                                    (not (spell-point-claimed? claims 'oracle-revelation
+                                                               (uh-x eff) (uh-y eff)
+                                                               ORACLE-REVELATION-CLAIM-RADIUS current-frame))
+                                    eff))])
+                        (and lurker-eff
+                             (let ([lx (uh-x lurker-eff)]
+                                   [ly (uh-y lurker-eff)])
+                               (and (spell-claim-point?! claims 'oracle-revelation lx ly
+                                                         ORACLE-REVELATION-CLAIM-RADIUS current-frame ORACLE-REVELATION-CLAIM-TTL)
+                                    (spell-directive tag 'oracle 'oracle-revelation 'point 0 lx ly
+                                                     'oracle-revelation-stealth)))))
+                      ;; (a2) Unrevealed enemy combat army ahead of friendly HTs OR ahead of a
+                      ;;      friendly combat army (`>= 3` non-Oracle allies, 0 Observers nearby)
+                      ;;      (skipped during pure worker raids so Pulsar Beam energy stays focused!)
+                      (and (< near-raid-workers-rev 4)
+                           (let-values ([(ok? rx ry _s)
+                                         (best-enemy-cluster
+                                          ux uy 9.5 enemy-units 4.5 0.0
+                                          (lambda ([cx : Float] [cy : Float] [cl : (Listof Any)])
+                                            (define unrev-combat
+                                              (for/sum : Integer ([e (in-list cl)])
+                                                (if (and (not (uh-has-buff? e 'oracle-revelation))
+                                                         (unit-combat-relevant? e))
+                                                    1 0)))
+                                            (define key-unrev?
+                                              (for/or : Boolean ([e (in-list cl)])
+                                                (and (not (uh-has-buff? e 'oracle-revelation))
+                                                     (memq (uh-type e)
+                                                           '(siege-tank-sieged colossus disruptor high-templar ghost immortal tempest liberator-ag lurker lurker-mp))
+                                                     #t)))
+                                            (define ht-near?
+                                              (any-unit-within? friendly-hts cx cy 16.0 (lambda ([_h : Any]) #t)))
+                                            (define ally-army-needs-vision?
+                                              (and (not ht-near?)
+                                                   (>= (count-units-within
+                                                        ally-units cx cy 16.0
+                                                        (lambda ([a : Any])
+                                                          (and (unit-combat-relevant? a)
+                                                               (not (eq? (uh-type a) 'oracle)))))
+                                                       3)
+                                                   (not (any-unit-within?
+                                                         ally-units cx cy 12.0
+                                                         (lambda ([a : Any])
+                                                           (and (memq (uh-type a) '(observer observer-siege-mode)) #t))))))
+                                            (if (and (or ht-near? ally-army-needs-vision?)
+                                                     (or (>= unrev-combat 2) key-unrev?)
+                                                     (not (spell-point-claimed? claims 'oracle-revelation cx cy
+                                                                                 ORACLE-REVELATION-CLAIM-RADIUS current-frame)))
+                                                (+ (->float unrev-combat) (if key-unrev? 2.0 0.0))
+                                                0.0)))])
+                             (and ok?
+                                  (spell-claim-point?! claims 'oracle-revelation rx ry
+                                                       ORACLE-REVELATION-CLAIM-RADIUS current-frame ORACLE-REVELATION-CLAIM-TTL)
+                                  (spell-directive tag 'oracle 'oracle-revelation 'point 0 rx ry
+                                                   'oracle-revelation-army)))))))
               (cond
-                ;; When Pulsar Beam is ON: ONLY permit OFF after >= 60f minimum dwell
-                ;; L45-P0-1b + L46-P0-1a (`ro09`): When raiding a mineral line (`>= 4` enemy workers
-                ;; within `<= 14.0t` or `>= 4` light pulsar victims within `<= 9.5t`), hold Pulsar Beam
-                ;; ON down to `sh < 10.0` (and `en < 10.0`) so Oracles finish crossing front Marines and
-                ;; shredding SCVs/Drones/Probes instead of toggling OFF at `sh = 24`!
+                [rev-dir rev-dir]
+                ;; When Pulsar Beam is ON: ONLY permit OFF after >= 60f minimum dwell.
+                ;; Hold Pulsar Beam ON while near a visible enemy TownHall (`beam-enemy-th-near-22?`)
+                ;; so fogged mineral-line workers (`> 8.0t`) NEVER trigger premature beam-off!
                 [beam-on?
-                 (define near-raid-workers
-                   (count-units-within enemy-units ux uy 14.0
-                                       (lambda ([e : Any])
-                                         (and (memq (uh-type e) '(scv probe drone mule)) #t))))
                  (define near-light-victims
                    (count-units-within enemy-units ux uy 9.5 oracle-pulsar-victim?))
                  (define beam-enemy-th-near-22?
@@ -4707,7 +5263,7 @@
                     (lambda ([b : Any])
                       (and (memq (uh-type b) SC2-TOWNHALL-STRUCTURE-SYMS) #t))))
                  (define worker-raid-hold?
-                   (or (>= near-raid-workers 4)
+                   (or (>= near-raid-workers-rev 4)
                        (>= near-light-victims 4)
                        beam-enemy-th-near-22?))
                  (define min-sh-off (if worker-raid-hold? 10.0 25.0))
@@ -4715,59 +5271,15 @@
                  (and (>= dwell ORACLE-PULSAR-BEAM-MIN-DWELL-FRAMES)
                       (or (< en min-en-off)
                           (< sh min-sh-off)
-                          (and (>= dwell ORACLE-PULSAR-BEAM-ZERO-TARGET-DWELL-FRAMES)
+                          (and (not beam-enemy-th-near-22?)
+                               (>= dwell ORACLE-PULSAR-BEAM-ZERO-TARGET-DWELL-FRAMES)
                                (= (count-units-within all-enemies ux uy 8.0 sc2-enemy-unit-targetable?) 0)))
                       (begin
                         (hash-remove! (spell-claims-oracle-beam-start claims) tag)
                         (spell-directive tag 'oracle 'pulsar-beam-off 'none 0 ux uy
                                          'oracle-pulsar-beam-off)))]
                 [else
-                 ;; Branch (a): Oracle Revelation (`energy >= 25`, `r=6.0 ttl=448`)
-                 (define rev-dir : (Option spell-directive)
-                   (and (>= en 25.0)
-                        (or
-                         ;; (a1) Cloaked / burrowed priority threat
-                         (let-values ([(ok? tgt _w)
-                                       (best-unit-target
-                                        ux uy 10.5 enemy-units oracle-revelation-priority-target?
-                                        (lambda ([e : Any])
-                                          (if (memq (uh-type e) '(lurker-burrowed lurker-mp-burrowed))
-                                              120.0 95.0)))])
-                           (and ok?
-                                (spell-claim-point?! claims 'oracle-revelation (uh-x tgt) (uh-y tgt)
-                                                     ORACLE-REVELATION-CLAIM-RADIUS current-frame ORACLE-REVELATION-CLAIM-TTL)
-                                (spell-directive tag 'oracle 'oracle-revelation 'point 0
-                                                 (uh-x tgt) (uh-y tgt) 'oracle-revelation-stealth)))
-                         ;; (a2) Unrevealed enemy army ahead of friendly HTs
-                         (let-values ([(ok? rx ry _s)
-                                       (best-enemy-cluster
-                                        ux uy 9.5 enemy-units 4.5 0.0
-                                        (lambda ([cx : Float] [cy : Float] [cl : (Listof Any)])
-                                          (define unrev-combat
-                                            (for/sum : Integer ([e (in-list cl)])
-                                              (if (and (not (uh-has-buff? e 'oracle-revelation))
-                                                       (unit-combat-relevant? e))
-                                                  1 0)))
-                                          (define key-unrev?
-                                            (for/or : Boolean ([e (in-list cl)])
-                                              (and (not (uh-has-buff? e 'oracle-revelation))
-                                                   (memq (uh-type e)
-                                                         '(siege-tank-sieged colossus disruptor high-templar ghost immortal tempest liberator-ag))
-                                                   #t)))
-                                          (define ht-near?
-                                            (any-unit-within? friendly-hts cx cy 16.0 (lambda ([_h : Any]) #t)))
-                                          (if (and ht-near?
-                                                   (or (>= unrev-combat 2) key-unrev?)
-                                                   (not (spell-point-claimed? claims 'oracle-revelation cx cy
-                                                                               ORACLE-REVELATION-CLAIM-RADIUS current-frame)))
-                                              (+ (->float unrev-combat) (if key-unrev? 2.0 0.0))
-                                              0.0)))])
-                           (and ok?
-                                (spell-claim-point?! claims 'oracle-revelation rx ry
-                                                     ORACLE-REVELATION-CLAIM-RADIUS current-frame ORACLE-REVELATION-CLAIM-TTL)
-                                (spell-directive tag 'oracle 'oracle-revelation 'point 0 rx ry
-                                                 'oracle-revelation-army))))))
-                 (or rev-dir
+                 (or
                      ;; Branch (b): Pulsar Beam ON (`energy >= 40`, `shields >= 35`, `>= 2` light/workers in `7.5t`,
                      ;; or `>= 4` workers in `9.0t` with `energy >= 35` & `shields >= 25`, or full mineral line
                      ;; `>= 8` workers in `10.0t` / active AA-contested worker raid down to `shields >= 15`)
@@ -4986,10 +5498,17 @@
                                  (spell-directive tag 'phoenix 'graviton-beam 'unit ttag
                                                   (uh-x tgt) (uh-y tgt) 'phoenix-graviton-lift-siege-lurker))))))]
 
-             ;; --- DISRUPTOR (Purification Nova 2346 w/ 28-32f `31f` stagger gate) ---
+             ;; --- DISRUPTOR (Purification Nova 2346 w/ 28-32f `31f` stagger + per-Disruptor 480f CD) ---
              [(disruptor)
+              (define tracked-ready-f (hash-ref disruptor-nova-ht tag (lambda () -1)))
+              ;; Reset per-Disruptor CD cleanly on frame rewind (`current-frame` jumped backwards > 600f)
+              (define self-cd-ok?
+                (or (< tracked-ready-f 0)
+                    (>= current-frame tracked-ready-f)
+                    (< current-frame (- tracked-ready-f (+ disruptor-nova-cd-frames 120)))))
               (define nova-ready?
-                (and (not (spellcaster-channel-protected? u))
+                (and self-cd-ok?
+                     (not (spellcaster-channel-protected? u))
                      (not (eq? (dyn-hash-ref u 'nova-ready? #t) #f))
                      (<= (safe-int (dyn-hash-ref u 'nova-cooldown 0) 0) 0)))
               (and nova-ready?
@@ -5019,13 +5538,15 @@
                      (and ok?
                           (disruptor-nova-stagger-ready? claims current-frame DISRUPTOR-NOVA-STAGGER-DEFAULT-FRAMES #:commit? #t)
                           (spell-claim-point?! claims 'purification-nova nx ny 2.0 current-frame 31)
-                          (spell-directive tag 'disruptor 'purification-nova 'point 0 nx ny
-                                           'disruptor-nova-stagger-clump))))]
+                          (begin
+                            (hash-set! disruptor-nova-ht tag (+ current-frame disruptor-nova-cd-frames))
+                            (spell-directive tag 'disruptor 'purification-nova 'point 0 nx ny
+                                             'disruptor-nova-stagger-clump)))))]
 
              [else #f]))
          (if dir
              (values (cons dir acc) (cons tag used))
-             (values acc used))])))
+             (values acc used))]))))
 
   ;; Phase B: Post-storm dry High Templars (< 50 energy) -> Hold merge if a friendly ready Nexus
   ;; (`>= 50e`, off `4126` Energy Recharge cooldown) is within `rech-approach-rng` (`max 18.0, +3.5t`)
@@ -5154,7 +5675,7 @@
                                                  acc)
                                            (cons t1 seen)))
                                    (loop (cdr rem) acc (cons t1 seen)))])])]))])
-        (reverse final-rev))))
+        (reverse final-rev)))))
 
 ;; Plan #115-calibrated Protoss spellcaster micro (`sentry`, `high-templar`, `oracle`)
 ;; enforcing Sentry `246f` GS / `~27f` Force Field stagger / `<1.8` ally trap guard,
@@ -5177,7 +5698,8 @@
          #:enemy-base-y Float
          #:choke-points (Listof (Pairof Real Real))
          #:exclude-tags (Listof Integer)
-         #:carrier-mode Symbol)
+         #:carrier-mode Symbol
+         #:perception Any)
         (Listof spell-directive)))
 (define (plan-protoss-spellcaster-micro
          ally-units enemy-units
@@ -5196,7 +5718,8 @@
          #:enemy-base-y [enemy-base-y SC2-DEFAULT-ENEMY-BASE-Y]
          #:choke-points [choke-points '()]
          #:exclude-tags [exclude-tags '()]
-         #:carrier-mode [carrier-mode 'auto])
+         #:carrier-mode [carrier-mode 'auto]
+         #:perception [fp #f])
   (define-values (casters friendly-hts)
     (for/fold ([cs : (Listof Any) '()]
                [hts : (Listof Any) '()]
@@ -5216,7 +5739,8 @@
        casters friendly-hts ally-units enemy-units claims current-frame
        ally-buildings enemy-buildings effects researched-upgrades psi-storm-researched?
        home-x home-y natural-x natural-y enemy-base-x enemy-base-y
-       choke-points exclude-tags carrier-mode)))
+       choke-points exclude-tags carrier-mode
+       #:perception fp)))
 
 ;; -----------------------------------------------------------------------------
 ;; 9. Unified Multi-Race Spellcaster Entrypoints
@@ -5248,7 +5772,8 @@
          #:inject-queen-tags (Listof Integer)
          #:choke-points (Listof (Pairof Real Real))
          #:exclude-tags (Listof Integer)
-         #:carrier-mode Symbol)
+         #:carrier-mode Symbol
+         #:perception Any)
         (Listof spell-directive)))
 (define (step-pro-spellcaster-micro!
          ally-units enemy-units
@@ -5274,7 +5799,8 @@
          #:inject-queen-tags [inject-queen-tags '()]
          #:choke-points [choke-points '()]
          #:exclude-tags [exclude-tags '()]
-         #:carrier-mode [carrier-mode 'auto])
+         #:carrier-mode [carrier-mode 'auto]
+         #:perception [fp #f])
   (prune-spell-claims! claims current-frame)
   (define-values (z-casters t-casters t-scvs dmg-units p-casters p-hts)
     (for/fold ([zs : (Listof Any) '()]
@@ -5331,21 +5857,24 @@
                  ally-buildings enemy-buildings effects home-x home-y
                  enemy-base-x enemy-base-y inject-queen-tags exclude-tags
                  researched-upgrades neural-parasite-researched?
-                 microbial-shroud-ok? microbial-shroud-energy carrier-mode))
+                 microbial-shroud-ok? microbial-shroud-energy carrier-mode
+                 #:perception fp))
             (if (null? eff-t-casters)
                 '()
                 (run-terran-spellcaster-micro
                  eff-t-casters ally-units enemy-units claims current-frame
                  ally-buildings enemy-buildings effects researched-upgrades
                  yamato-researched? home-x home-y exclude-tags t-repair-targets
-                 ghost-cloak-researched? interference-matrix-researched?))
+                 ghost-cloak-researched? interference-matrix-researched?
+                 #:perception fp))
             (if (null? p-casters)
                 '()
                 (run-protoss-spellcaster-micro
                  p-casters p-hts ally-units enemy-units claims current-frame
                  ally-buildings enemy-buildings effects researched-upgrades psi-storm-researched?
                  home-x home-y natural-x natural-y enemy-base-x enemy-base-y
-                 choke-points exclude-tags carrier-mode)))))
+                 choke-points exclude-tags carrier-mode
+                 #:perception fp)))))
        (cond
          [(and (null? z-dirs) (null? t-dirs)) p-dirs]
          [(and (null? t-dirs) (null? p-dirs)) z-dirs]
@@ -5377,7 +5906,8 @@
          #:inject-queen-tags (Listof Integer)
          #:choke-points (Listof (Pairof Real Real))
          #:exclude-tags (Listof Integer)
-         #:carrier-mode Symbol)
+         #:carrier-mode Symbol
+         #:perception Any)
         (Listof (Listof Any))))
 (define (step-pro-spellcaster-sexps!
          ally-units enemy-units
@@ -5403,7 +5933,8 @@
          #:inject-queen-tags [inject-queen-tags '()]
          #:choke-points [choke-points '()]
          #:exclude-tags [exclude-tags '()]
-         #:carrier-mode [carrier-mode 'auto])
+         #:carrier-mode [carrier-mode 'auto]
+         #:perception [fp #f])
   (map spell-directive->sexp
        (step-pro-spellcaster-micro!
         ally-units enemy-units
@@ -5429,7 +5960,8 @@
         #:enemy-base-y enemy-base-y
         #:inject-queen-tags inject-queen-tags
         #:choke-points choke-points
-        #:exclude-tags exclude-tags)))
+        #:exclude-tags exclude-tags
+        #:perception fp)))
 
 ;; -----------------------------------------------------------------------------
 ;; 9. L38-P0-1a / 1b: DT ShadowStride PF Snipe & Burrowed Widow Mine Helpers

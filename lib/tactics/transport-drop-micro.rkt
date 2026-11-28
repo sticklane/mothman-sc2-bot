@@ -56,6 +56,7 @@
     (if (hash? u)
         (or (hash-ref u 'unit-type #f)
             (hash-ref u 'unit_type #f)
+            (hash-ref u 'unit-type-id #f)
             (hash-ref u 'type #f))
         #f))
   (define (dyn-u-raw-tag u)
@@ -152,12 +153,14 @@
  transport-tracker?
  make-transport-tracker
  TRANSPORT-LOAD-UNLOAD-COOLDOWN-FRAMES
+ TRANSPORT-UNLOAD-CHANNEL-LOCK-FRAMES
  WARP-PRISM-MODE-TOGGLE-COOLDOWN-FRAMES
  transport-tracker-record-pickup!
  transport-tracker-record-load!
  transport-tracker-record-unload!
  transport-tracker-load-cooldown
  transport-tracker-unload-cooldown
+ transport-unload-channel-locked?
  transport-tracker-record-boost!
  transport-tracker-passenger-pickup-frame
  transport-tracker-carry-dwell-frames
@@ -300,6 +303,9 @@
 (: TRANSPORT-LOAD-UNLOAD-COOLDOWN-FRAMES Integer)
 (define TRANSPORT-LOAD-UNLOAD-COOLDOWN-FRAMES 44)
 
+(: TRANSPORT-UNLOAD-CHANNEL-LOCK-FRAMES Integer)
+(define TRANSPORT-UNLOAD-CHANNEL-LOCK-FRAMES 44) ; physics: 2.0s SC2 unload channel (~4 passengers at ~0.5s/unit)
+
 (: SAFE-DROP-REAR-OFFSET-MIN Float)
 (define SAFE-DROP-REAR-OFFSET-MIN 3.5)
 
@@ -415,12 +421,14 @@
    [prism-phases : (Mutable-HashTable Integer prism-phase-rec)]
    [transport-last-load : (Mutable-HashTable Integer Integer)]
    [transport-last-unload : (Mutable-HashTable Integer Integer)]
-   [transport-seen-empty : (Mutable-HashTable Integer Boolean)]))
+   [transport-seen-empty : (Mutable-HashTable Integer Boolean)]
+   [transport-cargo-progress : (Mutable-HashTable Integer (Pair Integer Integer))]))
 
 ;; Creates a fresh empty `transport-tracker`.
 (: make-transport-tracker (-> transport-tracker))
 (define (make-transport-tracker)
   (transport-tracker
+   (make-hasheqv)
    (make-hasheqv)
    (make-hasheqv)
    (make-hasheqv)
@@ -434,7 +442,8 @@
 (define (transport-tracker-record-load! tr tr-tag current-frame)
   (when (> tr-tag 0)
     (hash-set! (transport-tracker-transport-last-load tr) tr-tag current-frame)
-    (hash-remove! (transport-tracker-transport-seen-empty tr) tr-tag)))
+    (hash-remove! (transport-tracker-transport-seen-empty tr) tr-tag)
+    (hash-remove! (transport-tracker-transport-cargo-progress tr) tr-tag)))
 
 ;; Records a transport UnloadAt (`396` / `913` / `1408` / `3669`) frame.
 (: transport-tracker-record-unload! (-> transport-tracker Integer Integer Void))
@@ -574,7 +583,56 @@
     [(77)   'sentry]
     [(76)   'dark-templar]
     [(105)  'zergling]
+    [(45)   'scv]
+    [(84)   'probe]
+    [(104)  'drone]
+    [(268)  'mule]
+    [(18)   'command-center]
+    [(132)  'orbital-command]
+    [(130)  'planetary-fortress]
+    [(59)   'nexus]
+    [(86)   'hatchery]
     [else   'unknown]))
+
+(: enemy-townhall-sym? (-> Symbol Boolean))
+(define (enemy-townhall-sym? sym)
+  (not (not (memq sym '(command-center orbital-command planetary-fortress
+                        nexus hatchery lair hive)))))
+
+(: transport-has-active-unload-order? (-> Any Boolean))
+(define (transport-has-active-unload-order? tr-u)
+  (define cur-ab (safe-exact-int (dyn-hash-ref tr-u 'order-ability-id 0) 0))
+  (or (not (not (memv cur-ab '(395 396 397 913 914 915 1408 1409 1410 3669 3670))))
+      (let ([ords (dyn-hash-ref tr-u 'orders '())])
+        (and (list? ords)
+             (for/or : Boolean ([o (in-list ords)])
+               (define oab : Integer
+                 (cond
+                   [(exact-integer? o) o]
+                   [(hash? o) (safe-exact-int (dyn-hash-ref o 'ability-id 0) 0)]
+                   [else 0]))
+               (not (not (memv oab '(395 396 397 913 914 915 1408 1409 1410 3669 3670)))))))))
+
+;; Loop 89: Active SC2 unload-channel lock preventing 4f-12f re-issue spam on `396`/`913`/`1408`.
+;; Stays locked while: (a) SC2 order is actively unloading, (b) cargo was observed decreasing within
+;; the last 24f (~1.07s between passenger pops), OR (c) we issued unload within the last 44f (~2.0s)
+;; since the most recent load (with frame-rewind safety).
+(: transport-unload-channel-locked? (-> Any (Option transport-tracker) Integer Integer Boolean))
+(define (transport-unload-channel-locked? tr-u tr tr-tag current-frame)
+  (or (transport-has-active-unload-order? tr-u)
+      (and tr
+           (let* ([last-u (hash-ref (transport-tracker-transport-last-unload tr) tr-tag (lambda () -10000))]
+                  [last-l (hash-ref (transport-tracker-transport-last-load tr) tr-tag (lambda () -10000))]
+                  [cprog  (hash-ref (transport-tracker-transport-cargo-progress tr) tr-tag (lambda () #f))]
+                  [actively-draining?
+                   (and cprog
+                        (>= current-frame (cdr cprog))
+                        (< (- current-frame (cdr cprog)) 24))] ; physics: 1.07s between consecutive passenger pops
+                  [in-unload-lock?
+                   (and (>= current-frame last-u)
+                        (>= last-u last-l)
+                        (< (- current-frame last-u) TRANSPORT-UNLOAD-CHANNEL-LOCK-FRAMES))])
+             (or actively-draining? in-unload-lock?)))))
 
 (: exact-unit-type (-> Any Symbol))
 (define (exact-unit-type u)
@@ -983,6 +1041,7 @@
   (define last-load-tbl (transport-tracker-transport-last-load tr))
   (define last-unload-tbl (transport-tracker-transport-last-unload tr))
   (define seen-empty-tbl (transport-tracker-transport-seen-empty tr))
+  (define cargo-prog-tbl (transport-tracker-transport-cargo-progress tr))
 
   (for ([a (in-list ally-units)])
     (define ut (exact-unit-type a))
@@ -991,6 +1050,7 @@
       (when (> tag 0)
         (define ptags (extract-passenger-tags a))
         (define cargo-used (u-cargo-space-taken a))
+        (define eff-cargo (max cargo-used (length ptags)))
         (for ([ptag (in-list ptags)])
           (hash-set! active-passengers ptag #t)
           (unless (hash-has-key? p-tbl ptag)
@@ -1002,6 +1062,14 @@
                           (not (hash-has-key? c-tbl tag))))
              (hash-set! last-load-tbl tag current-frame))
            (hash-remove! seen-empty-tbl tag)
+           (let ([prev-cp (hash-ref cargo-prog-tbl tag (lambda () #f))])
+             (cond
+               [(and prev-cp (< eff-cargo (car prev-cp)))
+                ;; Cargo actively decreased -> passenger popped out, extend active unload lock!
+                (hash-set! cargo-prog-tbl tag (cons eff-cargo current-frame))
+                (hash-set! last-unload-tbl tag current-frame)]
+               [(or (not prev-cp) (> eff-cargo (car prev-cp)))
+                (hash-set! cargo-prog-tbl tag (cons eff-cargo -10000))]))
            (unless (hash-has-key? c-tbl tag)
              (define earliest-p
                (for/fold ([best : Integer current-frame]) ([pt (in-list ptags)])
@@ -1014,6 +1082,7 @@
              (when (or (not prev-u) (< prev-u prev-cargo-since))
                (hash-set! last-unload-tbl tag current-frame)))
            (hash-remove! c-tbl tag)
+           (hash-remove! cargo-prog-tbl tag)
            (hash-set! seen-empty-tbl tag #t)])
         (when (memq ut '(warp-prism warp-prism-phasing))
           (define phasing-now? (eq? ut 'warp-prism-phasing))
@@ -1046,7 +1115,8 @@
     (hash-remove! boost-tbl dt)
     (hash-remove! last-load-tbl dt)
     (hash-remove! last-unload-tbl dt)
-    (hash-remove! seen-empty-tbl dt)))
+    (hash-remove! seen-empty-tbl dt)
+    (hash-remove! cargo-prog-tbl dt)))
 
 ;; =============================================================================
 ;; Active Danger Zones & Threat Inspection
@@ -1635,10 +1705,10 @@
      (define safe-pt
        (or pre-safe
            (compute-safe-rear-drop-point front-x front-y home-x home-y zones enemy-units)))
-     ;; L59-P2 (`n18`/`ro28`/`ro26` offensive mineral-line drop fix):
-     ;; When a loaded transport arrives near an enemy mineral line (`>= 4` enemy workers within `22t`)
-     ;; with `0` friendly ground combat units already on the ground (`<= 10t`), fly PAST defenders
-     ;; straight to the enemy worker cluster `(wcx, wcy)` instead of dumping `4.25t` toward home!
+     ;; L59-P2 + Loop 89 (fog-aware offensive mineral-line drop):
+     ;; Trigger when a loaded transport arrives near an enemy mineral line (`>= 4` visible enemy
+     ;; workers within `22t` OR a visible enemy TownHall within `24t` whose workers sit behind it
+     ;; under Fog-of-War outside `11t` vision) with `0` friendly ground combat units nearby (`<= 10t`).
      (define nearby-enemy-workers : (Listof Any)
        (if (and (not front-x-arg) (not front-y-arg))
            (for/list : (Listof Any)
@@ -1648,8 +1718,17 @@
                                   (<= (dist-2d tx ty (u-x e) (u-y e)) 22.0)))
              e)
            '()))
+     (define nearby-enemy-ths : (Listof Any)
+       (if (and (not front-x-arg) (not front-y-arg))
+           (for/list : (Listof Any)
+                     ([e (in-list enemy-units)]
+                      #:when (and (u-alive? e)
+                                  (enemy-townhall-sym? (exact-unit-type e))
+                                  (<= (dist-2d tx ty (u-x e) (u-y e)) 24.0)))
+             e)
+           '()))
      (define ally-ground-near? : Boolean
-       (and (pair? nearby-enemy-workers)
+       (and (or (pair? nearby-enemy-workers) (pair? nearby-enemy-ths))
             (for/or : Boolean ([a (in-list ally-units)])
               (and (u-alive? a)
                    (not (u-flying? a))
@@ -1657,26 +1736,40 @@
                    (not (memq (exact-unit-type a) '(scv probe drone mule)))
                    (<= (dist-2d tx ty (u-x a) (u-y a)) 10.0)))))
      (define offensive-mineral-drop?
-       (and (>= (length nearby-enemy-workers) 4)
+       (and (or (>= (length nearby-enemy-workers) 4)
+                ;; Fogged enemy mineral line: 0-1 visible workers near a visible enemy TownHall
+                ;; (when >= 2 workers are already visible like `w3-tac-5`, they are NOT fogged).
+                (and (< (length nearby-enemy-workers) 2)
+                     (pair? nearby-enemy-ths)))
             (not ally-ground-near?)))
      (define ptypes-now (extract-passenger-types tr-u))
      (define has-bane-cargo? (not (not (memq 'baneling ptypes-now))))
      (define-values (sx sy)
-       (if offensive-mineral-drop?
-           (let ([nw (exact->inexact (length nearby-enemy-workers))])
-             (values (/ (for/fold ([s : Float 0.0]) ([w (in-list nearby-enemy-workers)]) (+ s (u-x w))) nw)
-                     (/ (for/fold ([s : Float 0.0]) ([w (in-list nearby-enemy-workers)]) (+ s (u-y w))) nw)))
-           (values (point2d-x safe-pt) (point2d-y safe-pt))))
+       (cond
+         [(and offensive-mineral-drop? (>= (length nearby-enemy-workers) 2))
+          (let ([nw (exact->inexact (length nearby-enemy-workers))])
+            (values (/ (for/fold ([s : Float 0.0]) ([w (in-list nearby-enemy-workers)]) (+ s (u-x w))) nw)
+                    (/ (for/fold ([s : Float 0.0]) ([w (in-list nearby-enemy-workers)]) (+ s (u-y w))) nw)))]
+         [(and offensive-mineral-drop? (pair? nearby-enemy-ths))
+          ;; Project `3.2t` past the nearest visible enemy TownHall along transport approach vector
+          ;; into the fogged mineral arc behind the TownHall!
+          (let* ([th0 (argmin (lambda ([b : Any]) (dist-2d tx ty (u-x b) (u-y b))) nearby-enemy-ths)]
+                 [thx (u-x th0)]
+                 [thy (u-y th0)]
+                 [vx (- thx tx)]
+                 [vy (- thy ty)]
+                 [vn (dist-2d 0.0 0.0 vx vy)]
+                 [ux (if (> vn 0.25) (/ vx vn) 0.0)]
+                 [uy (if (> vn 0.25) (/ vy vn) 0.0)]
+                 [pt (clamp-playable-pt (+ thx (* 3.2 ux)) (+ thy (* 3.2 uy)))]) ; physics: mineral arc sits ~3.2t behind TH
+            (values (point2d-x pt) (point2d-y pt)))]
+         [else
+          (values (point2d-x safe-pt) (point2d-y safe-pt))]))
      (define unload-ab-id (transport-unload-ability-id tr-sym))
-     ;; L59-P3 (`n05`/`n18`/`n14` anti-spam fix): Never re-issue `396`/`913`/`1408` while the
-     ;; transport is ALREADY executing an unload order or within `< 12f` of our last unload order,
-     ;; otherwise SC2 resets the `0.5s` unload channel every 4 frames and traps passengers inside!
-     (define cur-order-ab (safe-exact-int (dyn-hash-ref tr-u 'order-ability-id 0) 0))
+     ;; Loop 89: Active SC2 unload-channel lock (`44f` / active cargo drain / active unload order)
+     ;; so `396`/`913`/`1408` NEVER resets SC2's unload channel mid-drop!
      (define already-unloading?
-       (or (not (not (memv cur-order-ab '(395 396 913 914 1408 1409 3669))))
-           (and tr
-                (let ([last-u (hash-ref (transport-tracker-transport-last-unload tr) tr-tag (lambda () -10000))])
-                  (and (>= current-frame last-u) (< (- current-frame last-u) 12))))))
+       (transport-unload-channel-locked? tr-u tr tr-tag current-frame))
 
      (define last-boost
        (if tr (hash-ref (transport-tracker-medivac-last-boost tr) tr-tag (lambda () -1000)) -1000))
@@ -1697,8 +1790,10 @@
        (if active-prof (drop-profile-load-cd-frames active-prof) TRANSPORT-LOAD-UNLOAD-COOLDOWN-FRAMES))
      (define unload-cd
        (if tr
-           (let ([last-load (hash-ref (transport-tracker-transport-last-load tr) tr-tag (lambda () -10000))])
-             (max 0 (- (+ last-load eff-load-cd) current-frame)))
+           (if active-prof
+               (let ([last-load (hash-ref (transport-tracker-transport-last-load tr) tr-tag (lambda () -10000))])
+                 (max 0 (- (+ last-load eff-load-cd) current-frame)))
+               (transport-tracker-unload-cooldown tr tr-tag current-frame))
            0))
      (define can-unload?
        (and (not already-unloading?)
@@ -2394,8 +2489,8 @@
          #:lair-or-hive-ready? (U Boolean 'auto))
         (Listof transport-directive)))
 (define (plan-multi-angle-mini-overlord-drops ally-units enemy-units
-                                              #:tracker [_tr #f]
-                                              #:current-frame [_current-frame 0]
+                                              #:tracker [tr #f]
+                                              #:current-frame [current-frame 0]
                                               #:home-x [home-x SC2-DEFAULT-HOME-BASE-X]
                                               #:home-y [home-y SC2-DEFAULT-HOME-BASE-Y]
                                               #:enemy-main-x [enemy-main-x #f]
@@ -2450,12 +2545,14 @@
       (define d-edge (dist-2d dx dy wx wy))
       (define d-home-to-dl (dist-2d fh-x fh-y dx dy))
       (define d-home-to-edge (dist-2d fh-x fh-y wx wy))
-      (define dir
+      (define dir : (Option transport-directive)
         (cond
           ;; Loaded (`>= 4` cargo or already deep near enemy line) -> fly via peripheral edge & unload
           [(or (>= cargo MINI-DROP-CARGO-MIN)
                (and (> cargo 0) (< d-target 26.0)))
            (define ptags-dl (extract-passenger-tags dl))
+           (define dl-unloading? (transport-unload-channel-locked? dl tr dtag current-frame))
+           (define dl-unload-cd (if tr (transport-tracker-unload-cooldown tr dtag current-frame) 0))
            ;; L59-P2 (`#1481`): Detect Baneling carpet-bomb cargo -> moving self-drop right overhead (`<= 1.2t`)!
            (define raw-pass-list (if (hash? dl) (dyn-hash-ref dl 'passengers '()) '()))
            (define has-baneling-cargo?
@@ -2465,11 +2562,14 @@
                  (let ([ctypes (if (hash? dl) (dyn-hash-ref dl 'cargo-types '()) '())])
                    (and (list? ctypes) (not (not (memq 'baneling ctypes)))))))
            (cond
-             [(and has-baneling-cargo? (<= d-target 1.2))
+             [dl-unloading? #f]
+             [(and (= dl-unload-cd 0) has-baneling-cargo? (<= d-target 1.2))
+              (when tr (transport-tracker-record-unload! tr dtag current-frame))
               (transport-directive dtag 'overlord-transport 'transport-drop-moving
                                    'transport-drop-moving OVERLORD-UNLOAD-ALL-AT-ABILITY-ID
                                    dtag ptags-dl tx ty 'baneling-drop-moving-carpet-bomb)]
-             [(and (not has-baneling-cargo?) (<= d-target 5.5))
+             [(and (= dl-unload-cd 0) (not has-baneling-cargo?) (<= d-target 5.5))
+              (when tr (transport-tracker-record-unload! tr dtag current-frame))
               (transport-directive dtag 'overlord-transport 'transport-drop-point
                                    'unload-all-at OVERLORD-UNLOAD-ALL-AT-ABILITY-ID
                                    dtag ptags-dl tx ty
@@ -2506,7 +2606,7 @@
              [else
               (transport-directive dtag 'overlord-transport 'hold-and-reposition 'move 16
                                    dtag '() dx dy 'mini-dropperlord-await-cargo)])]))
-      (cons dir acc)))
+      (if dir (cons dir acc) acc)))
   ;; Morph additional Dropperlords up to `cap-drops` (`<= 3`) when Lair/Hive + >= 16 supply ready
   (define active-cnt (length dropperlords))
   (define lair-ok?
@@ -2834,7 +2934,9 @@
         ;; If loaded & near cliff plateau (or full / no more nearby passengers), deliver & unload!
         [(and (> cargo-used 0)
               (or (null? ground-cands) (<= cargo-free 1) (<= d-dest 6.0)))
+         (define cliff-unloading? (transport-unload-channel-locked? tr-u tr tr-tag current-frame))
          (cond
+           [cliff-unloading? #f]
            [(and (<= d-dest 2.2) dest-safe?)
             (when tr (transport-tracker-record-unload! tr tr-tag current-frame))
             (transport-directive tr-tag tr-sym 'transport-drop-point 'unload-all-at
@@ -3044,16 +3146,20 @@
                                         tr current-frame home-x home-y
                                         zones prefer-moving-drop?
                                         warp-in-complete? warp-in-requested?)
-  (or (evaluate-transport-drop/zones tr-u ally-units enemy-units
-                                      tr current-frame home-x home-y
-                                      #f #f zones prefer-moving-drop?)
-      (evaluate-save-pickup/zones tr-u ally-units enemy-units
-                                  tr current-frame zones)
-      (and (memq (exact-unit-type tr-u) '(warp-prism warp-prism-phasing))
-           ;; `evaluate-save-pickup/zones` just checked save targets; skip re-scanning on `#f`
-           (evaluate-warp-prism-phasing/zones tr-u ally-units enemy-units
-                                              tr current-frame zones
-                                              warp-in-complete? warp-in-requested? #f))))
+  ;; Loop 89: Never fall through to save-pickup or WarpPrism phasing while actively unloading!
+  (if (and (or (pair? (extract-passenger-tags tr-u)) (> (u-cargo-space-taken tr-u) 0))
+           (transport-unload-channel-locked? tr-u tr (u-tag tr-u) current-frame))
+      #f
+      (or (evaluate-transport-drop/zones tr-u ally-units enemy-units
+                                          tr current-frame home-x home-y
+                                          #f #f zones prefer-moving-drop?)
+          (evaluate-save-pickup/zones tr-u ally-units enemy-units
+                                      tr current-frame zones)
+          (and (memq (exact-unit-type tr-u) '(warp-prism warp-prism-phasing))
+               ;; `evaluate-save-pickup/zones` just checked save targets; skip re-scanning on `#f`
+               (evaluate-warp-prism-phasing/zones tr-u ally-units enemy-units
+                                                  tr current-frame zones
+                                                  warp-in-complete? warp-in-requested? #f)))))
 
 (: evaluate-transport-micro
    (->* (Any (Listof Any) (Listof Any))
@@ -3227,6 +3333,8 @@
               (define active-evac-dir : (Option transport-directive)
                 (if (and (not cliff-dir)
                          (not emergency-dump-needed?)
+                         (not (and (> a-cargo 0)
+                                   (transport-unload-channel-locked? a tr at-tag current-frame)))
                          raid-context?
                          (or (pair? near-raiders)
                              (and (> a-cargo 0) recent-load?)))

@@ -1587,8 +1587,10 @@
              'missile-turret 495.0
              'raven 490.0)]
     [else
-     (hasheq 'tempest 514.0
+     (hasheq 'carrier 516.0
+             'tempest 514.0
              'void-ray 508.0
+             'fleet-beacon 506.0
              'stargate 504.0
              'stalker 498.0
              'archon 494.0
@@ -1610,7 +1612,7 @@
              (if (> (bldg-count-equivalent ready-bldg-counts 'armory) 0) '(thor) '())
              (if (> (bldg-count-equivalent ready-bldg-counts 'starport-techlab) 0) '(raven) '()))]
     [else
-     (append '(stargate fleet-beacon tempest void-ray stalker shield-battery photon-cannon)
+     (append '(stargate fleet-beacon carrier tempest void-ray stalker shield-battery photon-cannon)
              (if (> (bldg-count-equivalent ready-bldg-counts 'templar-archive) 0)
                  (if (>= (unit-count-equivalent unit-counts 'high-templar) 2)
                      '(archon high-templar)
@@ -3083,6 +3085,10 @@
     (add-goal-spec! (case race [(Zerg) 'hatchery] [(Terran) 'command-center] [else 'nexus])
                     'economy-expansion 'build 2
                     (cond
+                      [(and (eq? race 'Protoss) (eq? enemy-race 'Protoss)
+                            (>= frame 3360) (< frame 7200) ; pro-data: 2:30-5:20 peaceful PvP natural expand
+                            (not under-attack?) (<= enemy-threat-supply 0))
+                       740.0]
                       [(and (< frame 5400) (< supply-used 36)) 620.0]
                       [(and (< frame 7200) (not under-attack?)) 560.0]
                       [else 484.0])
@@ -4185,8 +4191,14 @@
     (define enemy-tank-cnt-plan
       (+ (unit-count-equivalent enemy-u-counts 'siege-tank)
          (unit-count-equivalent enemy-u-counts 'siege-tank-sieged)))
-    (when (and (>= enemy-tank-cnt-plan 3)
-               (not enemy-cap-air?))
+    (define enemy-liberator-cnt-plan
+      (+ (unit-count-equivalent enemy-u-counts 'liberator)
+         (unit-count-equivalent enemy-u-counts 'liberator-ag)))
+    (define zerg-anti-tank-siege-due?
+      (and (or (>= enemy-tank-cnt-plan 3)
+               (>= (+ enemy-tank-cnt-plan enemy-liberator-cnt-plan) 4))
+           (not enemy-cap-air?)))
+    (when zerg-anti-tank-siege-due?
       (when (and (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
                  (= (bldg-count-equivalent total-bldg-counts 'roach-warren) 0))
         (add-goal-spec! 'roach-warren 'tech-infrastructure 'build 1 490.0 'zerg-anti-tank-comp))
@@ -4201,11 +4213,28 @@
         (add-goal-spec! 'baneling 'army-production 'morph 14 512.0 'zerg-anti-tank-comp))
       (when (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0)
         (add-goal-spec! 'hydralisk 'army-production 'train 12 504.0 'zerg-anti-tank-comp))
+      ;; Schedule Hive -> Viper and Spire -> GreaterSpire -> BroodLord AHEAD of LurkerDen (492.0) on >=3 bases!
+      (when (and (>= active-bases 3) has-lair-or-hive-ready?)
+        (when (and (= (bldg-count-equivalent total-bldg-counts 'infestation-pit) 0)
+                   (= (bldg-count-equivalent total-bldg-counts 'hive) 0))
+          (add-goal-spec! 'infestation-pit 'tech-infrastructure 'build 1 506.0 'zerg-anti-tank-comp))
+        (when (and (> (bldg-count-equivalent ready-bldg-counts 'infestation-pit) 0)
+                   (= (bldg-count-equivalent total-bldg-counts 'hive) 0))
+          (add-goal-spec! 'hive 'tech-infrastructure 'morph 1 512.0 'zerg-anti-tank-comp))
+        (when (and (= (bldg-count-equivalent total-bldg-counts 'spire) 0)
+                   (= (bldg-count-equivalent total-bldg-counts 'greater-spire) 0))
+          (add-goal-spec! 'spire 'tech-infrastructure 'build 1 504.0 'zerg-anti-tank-comp))
+        (when (and (> (bldg-count-equivalent ready-bldg-counts 'hive) 0)
+                   (> (bldg-count-equivalent ready-bldg-counts 'spire) 0)
+                   (= (bldg-count-equivalent total-bldg-counts 'greater-spire) 0))
+          (add-goal-spec! 'greater-spire 'tech-infrastructure 'morph 1 514.0 'zerg-anti-tank-comp)))
       (when (> (bldg-count-equivalent ready-bldg-counts 'hive) 0)
         (add-goal-spec! 'viper 'army-production 'train 3 518.0 'zerg-anti-tank-comp))
-      (when (and (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0)
-                 (> (unit-count-equivalent unit-counts 'corruptor) 0))
-        (add-goal-spec! 'brood-lord 'army-production 'morph 6 520.0 'zerg-anti-tank-comp)))
+      (when (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0)
+        (when (< (unit-count-equivalent unit-counts 'corruptor) 3)
+          (add-goal-spec! 'corruptor 'army-production 'train 4 515.0 'zerg-anti-tank-comp))
+        (when (> (unit-count-equivalent unit-counts 'corruptor) 0)
+          (add-goal-spec! 'brood-lord 'army-production 'morph 6 520.0 'zerg-anti-tank-comp))))
     ;; Boost ready-tech Ultralisk & Brood Lord whenever Ultralisk Cavern / Greater Spire are ready,
     ;; AND proactively escalate to Lurkers / Brood Lords / Vipers past 54 Drones vs Bunkers/Planetaries/Siege!
     (define zerg-siege-breaker-needed?
@@ -4230,7 +4259,7 @@
           (add-goal-spec! 'hydralisk 'army-production 'train 6 493.0 'zerg-siege-breaker))
         (add-goal-spec! 'lurker 'army-production 'morph 8 496.0 'zerg-siege-breaker))
       (when (and has-lair-or-hive-ready?
-                 (>= army-supply 60)
+                 (>= army-supply 36) ; pro-data: 3-base midgame siege-breaker Hive timing
                  (= (bldg-count-equivalent total-bldg-counts 'infestation-pit) 0)
                  (= (bldg-count-equivalent total-bldg-counts 'hive) 0))
         (add-goal-spec! 'infestation-pit 'tech-infrastructure 'build 1 486.0 'zerg-siege-breaker))
@@ -6567,6 +6596,7 @@
                  (and protoss-confirmed-banshee-or-sptl? protoss-urgent-aa-reaper-stalker-due? (eq? nsym 'stalker))
                  (and protoss-banshee-gate3-due? (eq? nsym 'gateway))
                  (and protoss-anti-tempest-stargate-due? (eq? nsym 'stargate))
+                 (and protoss-anti-tempest-fleet-beacon-due? (eq? nsym 'fleet-beacon))
                  (and protoss-anti-tempest-blink-due? (eq? nsym 'blink))
                  (and terran-overdue-first-factory-unlock? (eq? nsym 'factory))
                  (and protoss-pvp-blink-priority-due? (eq? nsym 'blink))
@@ -6939,8 +6969,29 @@
              mirror-enemy-early-pool?)
          (< (unit-count-equivalent unit-counts 'immortal)
             (if (eq? enemy-race 'Zerg) 1 2))))
+  ;; In peaceful PvP (not under-attack, no forward proxy, 0 enemy threat, win >= 0.70),
+  ;; speculative Bayesian rush posteriors must NOT suppress Natural Nexus or trigger proxy-hold!
+  (define pvp-win-prob-early
+    (if (hash? raw-mirror-signals)
+        (let ([v (hash-ref raw-mirror-signals 'win-prob 0.50)])
+          (if (real? v) (exact->inexact v) 0.50))
+        0.50))
+  (define pvp-forward-proxy-detected?
+    (and (hash? raw-mirror-signals)
+         (not (not (or (hash-ref raw-mirror-signals 'forward-proxy-detected? #f)
+                       (hash-ref raw-mirror-signals 'proxy-building-detected? #f))))))
+  (define pvp-concrete-aggro?
+    (or under-attack?
+        pvp-forward-proxy-detected?
+        (> enemy-threat-supply 0)))
+  (define pvp-speculative-rush-ignored?
+    (and (eq? race 'Protoss)
+         (eq? enemy-race 'Protoss)
+         (not pvp-concrete-aggro?)
+         (>= pvp-win-prob-early 0.70)))
   (define l85-protoss-proxy-def-active?
     (and l85-proxy-or-1base-aggro-active?
+         (not pvp-speculative-rush-ignored?)
          (eq? race 'Protoss)
          (memq enemy-race '(Terran Protoss))
          (< army-supply 26)))
@@ -8230,14 +8281,15 @@
           #:crisis-defer? crisis-defer?
           #:supply-preempt-now? supply-preempt-now?
           #:natural-blocked? ws-natural-blocked?)))
-  ;; Loop 81: Keep peaceful PvP Natural Nexus committed cleanly (< 2:30-3:00) against
-  ;; non-rush opponents: a scouted home Zealot/Forge/Stargate (with 0 local threat and
-  ;; not under-attack) must not delay Natural Nexus past 3:00, while confirmed proxy
-  ;; Cannon/Zealot/Stargate/DT attacks remain strictly gated!
+  ;; Keep peaceful PvP Natural Nexus committed cleanly (< 2:30-3:00): only suppress on
+  ;; concrete aggression (under-attack, forward-proxy-detected, or enemy-threat-supply > 0),
+  ;; NEVER on passive home Stargate/Cannons or speculative rush posterior when win >= 0.70!
   (define pvp-early-nat-nexus-due?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Protoss)
-         (not l85-protoss-proxy-hold-nexus?)
+         (not pvp-forward-proxy-detected?)
+         (or (not l85-protoss-proxy-hold-nexus?)
+             pvp-speculative-rush-ignored?)
          (= active-bases 1)
          (<= total-townhalls-incl-pending 1)
          (or (>= frame 2128)
@@ -8251,27 +8303,19 @@
          (not under-early-rush-crisis?)
          (or (not early-enemy-combat-arrived?)
              (and (not under-attack?)
-                  (= (bldg-count-equivalent enemy-b-counts 'photon-cannon) 0)
                   (or (and (<= enemy-threat-supply 0)
                            (<= (unit-count-equivalent enemy-u-counts 'zealot) 1))
-                      (and (= (bldg-count-equivalent enemy-b-counts 'forge) 0)
+                      (and (= (bldg-count-equivalent enemy-b-counts 'photon-cannon) 0)
+                           (= (bldg-count-equivalent enemy-b-counts 'forge) 0)
                            (<= (unit-count-equivalent enemy-u-counts 'zealot) 0)
                            (<= enemy-threat-supply (max 2.0 army-supply))
                            (>= army-supply enemy-threat-supply)))))
-         (not eff-req-aa?)
+         (or (not eff-req-aa?)
+             (and (= enemy-air-combat-cnt 0) (not pvp-concrete-aggro?)))
          (not eff-req-det?)
          (not requires-detection?)
          (not enemy-cap-air?)
-         ;; Peaceful home enemy Forge (0 cannons, 0 local threat) must not delay Natural Nexus;
-         ;; early < 2:15 (`< 3024f`) Stargate proxy still pauses greedy Nexus until >= 2:15!
-         (or (>= frame 3024)
-             (and (= (bldg-count-equivalent enemy-b-counts 'stargate) 0)
-                  (or (= (bldg-count-equivalent enemy-b-counts 'forge) 0)
-                      (and (<= enemy-threat-supply 0)
-                           (= (bldg-count-equivalent enemy-b-counts 'photon-cannon) 0)
-                           (= enemy-air-combat-cnt 0)))))
-         (or (= (bldg-count-equivalent enemy-b-counts 'photon-cannon) 0)
-             (and (>= frame 3024) (<= enemy-threat-supply 0)))
+         ;; Passive home Stargate/Forge/Cannons with 0 threat & 0 enemy air combat never block Natural Nexus!
          (= (bldg-count-equivalent enemy-b-counts 'dark-shrine) 0)
          (= enemy-air-combat-cnt 0)
          (<= enemy-threat-supply
@@ -8290,9 +8334,10 @@
          (< frame 6720)
          (>= (bldg-count-equivalent total-bldg-counts 'cybernetics-core) 1)
          (not under-attack?)
+         (not pvp-forward-proxy-detected?)
          (not under-early-rush-crisis?)
          (or (= (bldg-count-equivalent enemy-b-counts 'photon-cannon) 0)
-             (and (>= frame 3024) (<= enemy-threat-supply 0)))
+             (<= enemy-threat-supply 0))
          (= (unit-count-equivalent enemy-u-counts 'dark-templar) 0)
          (<= enemy-threat-supply
              (if (or (= (bldg-count-equivalent enemy-b-counts 'forge) 0)
@@ -8340,7 +8385,8 @@
          (not early-rush-override-active?)
          (not early-ling-rush-defense-active?)
          (not protoss-pvz-12pool-block-nexus2?)
-         (not l85-protoss-proxy-hold-nexus?)
+         (or (not l85-protoss-proxy-hold-nexus?)
+             pvp-speculative-rush-ignored?)
          (not l85-tvp-proxy-hold-cc?)
          (not early-proxy-marauder-rush-active?)
          (not terran-early-rush-hold?)
@@ -10192,6 +10238,9 @@
          (not enemy-cap-air?)
          (not opp-cap-air-override?)
          (not enemy-heavy-cap-air?)
+         (< (+ (unit-count-equivalent enemy-u-counts 'siege-tank)
+               (unit-count-equivalent enemy-u-counts 'siege-tank-sieged))
+            3)
          (< gas 250)
          (or zerg-zvz-midgame-hydraden-due?
              (and (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0)
@@ -11422,6 +11471,17 @@
          (not (step-already-satisfied? 'blink))
          (not supply-preempt-now?)
          (>= gas 100)))
+  (define protoss-anti-tempest-vr-capped?
+    (and protoss-anti-tempest-pvp-due?
+         (>= (unit-count-equivalent unit-counts 'void-ray) 2)))
+  (define protoss-anti-tempest-fleet-beacon-due?
+    (and protoss-anti-tempest-pvp-due?
+         (> (bldg-count-equivalent ready-bldg-counts 'stargate) 0)
+         (= (bldg-count-equivalent total-bldg-counts 'fleet-beacon) 0)
+         (or protoss-anti-tempest-vr-capped?
+             (and (hash? open-facility-slots) (= open-stargate-slots 0)))
+         (not supply-preempt-now?)
+         (>= gas 150))) ; physics: FleetBeacon costs 300M/200G
   ;; L52-1B + L61B (`#1280`/`#1281`/`#1641` `#54 zig-reapers`):
   ;; 1) When facing `>= 2` enemy Reapers with CyberCore ready and `< 4` Stalkers, hard-defer `zealot`
   ;;    (melee can't catch Reapers!) and `robotics-facility` (150M/100G steals Stalkers & Shield Battery!).
@@ -11934,12 +11994,29 @@
          (not under-early-rush-crisis?)
          (not supply-preempt-now?)))
   (define protoss-mandatory-templar-archive-due?
-    (and protoss-mandatory-splash-due?
-         (> (bldg-count-equivalent ready-bldg-counts 'twilight-council) 0)
-         (>= gas 125)
-         (or (= (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
-             (and (>= (unit-count-equivalent enemy-u-counts 'viking-fighter) 6)
-                  (= (unit-count-equivalent unit-counts 'colossus) 0)))))
+    (and (> (bldg-count-equivalent ready-bldg-counts 'twilight-council) 0)
+         (= (bldg-count-equivalent total-bldg-counts 'templar-archive) 0)
+         (>= gas 125) ; physics: TemplarArchive costs 150M/200G
+         (or (and protoss-mandatory-splash-due?
+                  (or (= (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
+                      (and (>= (unit-count-equivalent enemy-u-counts 'viking-fighter) 6)
+                           (= (unit-count-equivalent unit-counts 'colossus) 0))))
+             (and (eq? race 'Protoss)
+                  (eq? enemy-race 'Protoss)
+                  (>= active-bases 2)
+                  (not supply-preempt-now?)
+                  (not protoss-anti-tempest-pvp-due?)
+                  (or (>= (unit-count-equivalent enemy-u-counts 'high-templar) 2)
+                      (and (not protoss-pvp-mass-stalker-no-air?)
+                           (or (= (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0)
+                               (> (bldg-count-equivalent total-bldg-counts 'robotics-bay) 0)
+                               (>= active-bases 3)
+                               (>= frame 8064)) ; pro-data: PvP midgame Archon transition after 6:00 or 3-base / post-RoboBay
+                           (>= (+ (unit-count-equivalent enemy-u-counts 'zealot)
+                                  (unit-count-equivalent enemy-u-counts 'stalker)
+                                  (unit-count-equivalent enemy-u-counts 'adept)
+                                  (unit-count-equivalent enemy-u-counts 'archon))
+                               10))))))) ; pro-data: PvP heavy Gateway >= 10 units triggers Archon tech
   (define protoss-midgame-disruptor-due?
     (and (eq? race 'Protoss)
          (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
@@ -12016,7 +12093,7 @@
          protoss-anti-tempest-pvp-due?
          (> (bldg-count-equivalent ready-bldg-counts 'stargate) 0)
          (or (not (hash? open-facility-slots)) (> open-stargate-slots 0))
-         (< (unit-count-equivalent unit-counts 'void-ray) 3)))
+         (< (unit-count-equivalent unit-counts 'void-ray) 2)))
   (define protoss-pvt-midgame-chargelot-due?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Terran)
@@ -12272,7 +12349,13 @@
   ;; to VoidRay / Tempest once Phoenix is capped or ground/building closure is needed!
   (define protoss-aa-air-unit-sym
     (cond
-      [(and (or enemy-heavy-cap-air? protoss-anti-tempest-pvp-due? protoss-phoenix-closure-needed? protoss-phoenix-capped?)
+      [(and protoss-anti-tempest-pvp-due?
+            (> (bldg-count-equivalent ready-bldg-counts 'fleet-beacon) 0))
+       (if (<= (unit-count-equivalent unit-counts 'carrier)
+               (unit-count-equivalent unit-counts 'tempest))
+           'carrier
+           'tempest)]
+      [(and (or enemy-heavy-cap-air? protoss-phoenix-closure-needed? protoss-phoenix-capped?)
             (> (bldg-count-equivalent ready-bldg-counts 'fleet-beacon) 0)
             (>= (unit-count-equivalent unit-counts 'void-ray) 3))
        'tempest]
@@ -13992,38 +14075,48 @@
                   (or (>= enemy-turtle-lib-cnt 2) (>= enemy-turtle-pf-cnt 1))))))
   (define zerg-anti-turtle-mech-active?
     (and (eq? race 'Zerg) enemy-turtle-mech?))
+  (define zerg-anti-tank-t3-active?
+    (and (eq? race 'Zerg)
+         (>= active-bases 3)
+         (not under-early-rush-crisis?)
+         (not zero-townhall-rebuild-due?)
+         (not enemy-cap-air?)
+         (or (>= enemy-turtle-tank-cnt 3)
+             (>= (+ enemy-turtle-tank-cnt enemy-turtle-lib-cnt) 4))))
+  (define zerg-t3-siege-tech-active?
+    (or zerg-anti-turtle-mech-active? zerg-anti-tank-t3-active?))
   (define zerg-turtle-mech-infpit-due?
-    (and zerg-anti-turtle-mech-active?
+    (and zerg-t3-siege-tech-active?
          (> (bldg-count-equivalent ready-bldg-counts 'lair) 0)
          (= (bldg-count-equivalent total-bldg-counts 'hive) 0)
          (= (bldg-count-equivalent total-bldg-counts 'infestation-pit) 0)))
   (define zerg-turtle-mech-hive-due?
-    (and zerg-anti-turtle-mech-active?
+    (and zerg-t3-siege-tech-active?
          (> (bldg-count-equivalent ready-bldg-counts 'infestation-pit) 0)
          (= (bldg-count-equivalent total-bldg-counts 'hive) 0)))
   (define zerg-turtle-mech-spire-due?
-    (and zerg-anti-turtle-mech-active?
+    (and zerg-t3-siege-tech-active?
          has-lair-or-hive-ready?
          (= (bldg-count-equivalent total-bldg-counts 'spire) 0)
          (= (bldg-count-equivalent total-bldg-counts 'greater-spire) 0)))
   (define zerg-turtle-mech-gspire-due?
-    (and zerg-anti-turtle-mech-active?
+    (and zerg-t3-siege-tech-active?
          (> (bldg-count-equivalent ready-bldg-counts 'hive) 0)
          (> (bldg-count-equivalent ready-bldg-counts 'spire) 0)
          (= (bldg-count-equivalent total-bldg-counts 'greater-spire) 0)))
   (define zerg-turtle-mech-viper-due?
-    (and zerg-anti-turtle-mech-active?
+    (and zerg-t3-siege-tech-active?
          (> (bldg-count-equivalent ready-bldg-counts 'hive) 0)
          (< (unit-count-equivalent unit-counts 'viper) 4)
          (not supply-preempt-now?)))
   (define zerg-turtle-mech-brood-lord-due?
-    (and zerg-anti-turtle-mech-active?
+    (and zerg-t3-siege-tech-active?
          (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0)
          (> (unit-count-equivalent unit-counts 'corruptor) 0)
          (< (unit-count-equivalent unit-counts 'brood-lord) (if (>= active-bases 4) 12 8))
          (not supply-preempt-now?)))
   (define zerg-turtle-mech-corruptor-due?
-    (and zerg-anti-turtle-mech-active?
+    (and zerg-t3-siege-tech-active?
          (or (> (bldg-count-equivalent ready-bldg-counts 'spire) 0)
              (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0))
          (< (+ (unit-count-equivalent unit-counts 'corruptor)
@@ -14785,10 +14878,13 @@
                      (if protoss-aa-priority-active?
                          (append '(stalker)
                                  (if (or protoss-aa-stargate-due? protoss-anti-tempest-stargate-due?) '(stargate) '())
+                                 (if protoss-anti-tempest-fleet-beacon-due? '(fleet-beacon) '())
                                  (if (and (or (>= enemy-air-combat-cnt 3) enemy-heavy-cap-air?
                                               protoss-anti-tempest-pvp-due?
                                               protoss-cloaked-air-crisis? protoss-confirmed-banshee-or-sptl?)
-                                          (> (bldg-count-equivalent ready-bldg-counts 'stargate) 0))
+                                          (> (bldg-count-equivalent ready-bldg-counts 'stargate) 0)
+                                          (not (and protoss-anti-tempest-vr-capped?
+                                                    (eq? protoss-aa-air-unit-sym 'void-ray))))
                                      (list protoss-aa-air-unit-sym)
                                      '()))
                          '())
@@ -16291,6 +16387,8 @@
             #f]
            [(and terran-tvp-widow-mine-capped? (eq? csym 'widow-mine))
             #f]
+           [(and protoss-anti-tempest-vr-capped? (eq? csym 'void-ray))
+            #f]
            [(and (or terran-tvp-block-2nd-factory? terran-block-extra-factory-before-techlab1?)
                  (eq? csym 'factory))
             #f]
@@ -16678,6 +16776,7 @@
            [(and zerg-early-pro-queen-due? (eq? csym 'queen)) #t]
            [(and protoss-aa-priority-active? (eq? csym 'stalker)) #t]
            [(and (or protoss-aa-stargate-due? protoss-anti-tempest-stargate-due?) (eq? csym 'stargate)) #t]
+           [(and protoss-anti-tempest-fleet-beacon-due? (eq? csym 'fleet-beacon)) #t]
            [(and protoss-anti-tempest-blink-due? (eq? csym 'blink)) #t]
            [(and protoss-pvp-twilight-for-blink-due? (eq? csym 'twilight-council)) #t]
            [(and protoss-pvp-blink-priority-due? (eq? csym 'blink)) #t]
@@ -16692,6 +16791,8 @@
                      protoss-anti-tempest-pvp-due?
                      protoss-cloaked-air-crisis? protoss-confirmed-banshee-or-sptl?)
                  (> (bldg-count-equivalent ready-bldg-counts 'stargate) 0)
+                 (not (and protoss-anti-tempest-vr-capped?
+                           (eq? protoss-aa-air-unit-sym 'void-ray)))
                  (eq? csym protoss-aa-air-unit-sym))
             #t]
            [(and (or pvz-first-zealot-wall-due? pvz-early-ling-zealot-pump?) (eq? csym 'zealot)) #t]
@@ -16749,7 +16850,8 @@
                  (not (or eff-req-aa?
                           eff-req-det?
                           enemy-cap-air?
-                          (and (>= active-bases 3) (>= army-supply 60)))))
+                          zerg-t3-siege-tech-active?
+                          (and (>= active-bases 3) (>= army-supply 36))))) ; pro-data: 3-base midgame siege-breaker Hive
             #f]
            [(and (eq? race 'Zerg)
                  (eq? csym 'spire)
@@ -17444,9 +17546,13 @@
              [terran-1base-nat-cc-lock? (max 625.0 plan-weight u0)]
              [is-repaired? (max 520.0 u0)]
              [nat-exp-yield-to-open-worker-slot? 477.0]
-             [early-nat-exp-window? (max 620.0 plan-weight u0)]
+             [early-nat-exp-window?
+              (max (if (and pvp-early-nat-nexus-due? (>= frame 3360)) 740.0 620.0) ; pro-data: 2:30 PvP peaceful nat urgency
+                   plan-weight u0)]
              [step-post-t3-tech-expand-due? (max 565.0 plan-weight u0)]
-             [mid-nat-exp-window? (max 560.0 plan-weight u0)]
+             [mid-nat-exp-window?
+              (max (if (and pvp-early-nat-nexus-due? (>= frame 3360)) 740.0 560.0) ; pro-data: 2:30+ PvP peaceful nat urgency
+                   plan-weight u0)]
              [zerg-3rd-hatch-pro-due? (max zerg-3rd-hatch-pro-u plan-weight u0)]
              [zerg-4th-hatch-pro-due? (max 595.0 plan-weight u0)]
              [zerg-5th-6th-hatch-anti-turtle-due?
@@ -17642,6 +17748,8 @@
                     protoss-cloaked-air-crisis? protoss-confirmed-banshee-or-sptl?)
                 (> (bldg-count-equivalent ready-bldg-counts 'stargate) 0)
                 (or (not (hash? open-facility-slots)) (> open-stargate-slots 0))
+                (not (and protoss-anti-tempest-vr-capped?
+                          (eq? protoss-aa-air-unit-sym 'void-ray)))
                 (eq? (normalize-brain-sym sym) protoss-aa-air-unit-sym)))
          (define protoss-suppress-phoenix-vs-cap-air?
            (and (eq? race 'Protoss)
@@ -17931,7 +18039,8 @@
                 (< army-supply 60)
                 (let ([s (normalize-brain-sym sym)])
                   (and (memq s '(infestation-pit overlord-transport))
-                       (not (and (eq? s 'infestation-pit) (or enemy-cap-air? eff-req-aa?)))))))
+                       (not (and (eq? s 'infestation-pit)
+                                 (or enemy-cap-air? eff-req-aa? zerg-t3-siege-tech-active?)))))))
          (define terran-rush-marine-boost?
            (and terran-early-rush-hold?
                 (eq? (normalize-brain-sym sym) 'marine)
@@ -18638,6 +18747,7 @@
                     (and zerg-zvz-midgame-hydraden-due? (eq? nsym 'hydralisk-den))
                     (and protoss-banshee-gate3-due? (eq? nsym 'gateway))
                     (and protoss-anti-tempest-stargate-due? (eq? nsym 'stargate))
+                    (and protoss-anti-tempest-fleet-beacon-due? (eq? nsym 'fleet-beacon))
                     (and protoss-anti-tempest-blink-due? (eq? nsym 'blink))
                     (and (or zerg-zvp-dt-lair-due? zerg-emergency-cloak-lair-due?) (eq? nsym 'lair))
                     (and (or zerg-zvp-dt-overseer-due? zerg-emergency-cloak-overseer-due?) (eq? nsym 'overseer))
@@ -19145,6 +19255,8 @@
               (min u0 420.0)]
              [(and protoss-anti-tempest-stargate-due? (eq? nsym 'stargate))
               (max 885.0 plan-weight u0)]
+             [(and protoss-anti-tempest-fleet-beacon-due? (eq? nsym 'fleet-beacon))
+              (max 880.0 plan-weight u0)]
              [(and protoss-anti-tempest-blink-due? (eq? nsym 'blink))
               (max 848.0 plan-weight u0)]
              [(and protoss-banshee-gate3-due? (eq? nsym 'gateway))
@@ -20348,7 +20460,11 @@
          (and (eq? race 'Zerg)
               (< army-supply 60)
               (memq nsym '(infestation-pit overlord-transport))
-              (not (and (eq? nsym 'infestation-pit) (or enemy-cap-air? eff-req-aa?)))))
+              (not (and (eq? nsym 'infestation-pit)
+                        (or enemy-cap-air?
+                            eff-req-aa?
+                            (and zerg-t3-siege-tech-active?
+                                 (>= army-supply 36))))))) ; pro-data: ZvT anti-tank Hive unlock at 36 army supply
        (define terran-rush-marine-post?
          (and terran-early-rush-hold?
               (eq? nsym 'marine)
@@ -20737,6 +20853,8 @@
             (min u 420.0)]
            [(and protoss-anti-tempest-stargate-due? (eq? nsym 'stargate))
             (max u 885.0)]
+           [(and protoss-anti-tempest-fleet-beacon-due? (eq? nsym 'fleet-beacon))
+            (max u 880.0)]
            [(and protoss-anti-tempest-blink-due? (eq? nsym 'blink))
             (max u 848.0)]
            [(and protoss-banshee-gate3-due? (eq? nsym 'gateway))
@@ -20946,7 +21064,8 @@
            [protoss-det-cannon-post? (max u (if static-det-repeat-nonblocking-post? 516.0 870.0))]
            [protoss-det-forge-post? (max u 870.0)]
            [(and protoss-aa-air-unit-post?
-                 (not (and (eq? nsym 'phoenix) protoss-phoenix-capped?)))
+                 (not (and (eq? nsym 'phoenix) protoss-phoenix-capped?))
+                 (not (and protoss-anti-tempest-vr-capped? (eq? nsym 'void-ray))))
             (max u (cond [(or enemy-heavy-cap-air? protoss-anti-tempest-pvp-due?) 1520.0]
                          [(or protoss-cloaked-air-crisis?
                               (and protoss-confirmed-banshee-or-sptl? (< protoss-phoenix-cnt 3)))
@@ -21835,6 +21954,7 @@
                      (and zerg-zvz-midgame-hydraden-due? (eq? nsym 'hydralisk-den))
                      (and protoss-banshee-gate3-due? (eq? nsym 'gateway))
                      (and protoss-anti-tempest-stargate-due? (eq? nsym 'stargate))
+                     (and protoss-anti-tempest-fleet-beacon-due? (eq? nsym 'fleet-beacon))
                      (and protoss-anti-tempest-blink-due? (eq? nsym 'blink))
                      (and (or zerg-zvp-dt-lair-due? zerg-emergency-cloak-lair-due?) (eq? nsym 'lair))
                      (and (or zerg-zvp-dt-overseer-due? zerg-emergency-cloak-overseer-due?) (eq? nsym 'overseer))
@@ -22029,6 +22149,8 @@
                      (values (min u 700.0) #f)]
                     [(and protoss-anti-tempest-defer-beacon? (eq? csym 'fleet-beacon))
                      (values (min u 495.0) #f)]
+                    [(and protoss-anti-tempest-vr-capped? (eq? csym 'void-ray))
+                     (values (min u 35.0) #f)]
                     [(zerg-heavy-air-frozen-sym? csym)
                      (values (min u 120.0) #f)]
                     [(zerg-turtle-mech-curb-ground? csym)
@@ -22471,6 +22593,7 @@
                 (and (eq? csym 'colossus) protoss-colossus-core2-due?
                      (>= gas (if (= (unit-count-equivalent unit-counts 'colossus) 0) 60 100))) ; physics: core colossus gas
                 (and (eq? csym 'stargate) protoss-anti-tempest-stargate-due?)
+                (and (eq? csym 'fleet-beacon) protoss-anti-tempest-fleet-beacon-due?)
                 (and (eq? csym 'nexus) (or late-1base-commit-expand-due? protoss-3rd-nexus-oversat-urgent?))))
        'T0]
       [(and (eq? race 'Zerg)
@@ -23820,7 +23943,11 @@
          (not (and (eq? race 'Zerg)
                    (< army-supply 60)
                    (memq final-bo-goal-norm '(infestation-pit overlord-transport))
-                   (not (and (eq? final-bo-goal-norm 'infestation-pit) (or enemy-cap-air? eff-req-aa?)))))
+                   (not (and (eq? final-bo-goal-norm 'infestation-pit)
+                             (or enemy-cap-air?
+                                 eff-req-aa?
+                                 (and zerg-t3-siege-tech-active?
+                                      (>= army-supply 36))))))) ; pro-data: ZvT anti-tank Hive unlock at 36 army supply
          (not (and (memq final-bo-goal-norm SC2-SINGLETON-TECH-BUILDINGS)
                    (> (max (bldg-count-equivalent total-bldg-counts final-bo-goal-norm)
                            (bldg-count-equivalent ready-bldg-counts final-bo-goal-norm))

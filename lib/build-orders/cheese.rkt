@@ -854,7 +854,7 @@
    '(stalker adept zealot)
    '()))
 
-;; PvT Primary: Canonical LotV Proxy 4-Gate Zealot-Stalker (16-Probe cutoff, hits 2:35!)
+;; PvT Primary: Canonical LotV Gasless 16-Probe Proxy 4-Gate Zealot (hits @ 2:15; Cyber/Gas/WarpGate/Stalkers in follow-up!)
 (define PvT-PROXY-4GATE-ZEALOT-STALKER
   (cheese-build-spec
    'pvt-proxy-4gate-zealot-stalker
@@ -863,46 +863,41 @@
    (build-order-spec
     'PvT
     'Protoss
-    "PvT 16-Probe Proxy 4-Gate Zealot-Stalker All-In (Canonical LotV)"
+    "PvT 16-Probe Gasless Proxy 4-Gate Zealot All-In (Canonical LotV)"
     'one-base-all-in
-    "0:18 Pylon + Probe dispatch -> 0:42 Proxy Pylon -> 15 Gate / 16 Gas / 18 Gas #2 / 19 Cyber @ 1:30 + WarpGate -> 3-4 Proxy Gates pumping Stalkers + Adepts."
+    "0:18 Pylon + Probe dispatch -> 0:42 Proxy Pylon -> 0:55/0:58/1:18/1:26 4x Proxy Gates -> 16-Probe cutoff -> Chrono Zealot flood hitting @ 2:15 (Cyber/Gas/WarpGate/Stalkers in follow-up)."
     (list
-     (pro-bo-goal 'build    'pylon              1 13 #f                18.0)  ;; 0:18 home
-     (pro-bo-goal 'build    'pylon              2 15 #f                42.0)  ;; 0:42 [PROXY]
-     (pro-bo-goal 'build    'gateway            1 15 'pylon            45.0)  ;; 0:45 [PROXY]
-     (pro-bo-goal 'build    'assimilator        1 16 'pylon            48.0)  ;; 0:48 Gas #1
-     (pro-bo-goal 'build    'gateway            2 17 'pylon            60.0)  ;; 1:00 [PROXY]
-     (pro-bo-goal 'build    'assimilator        2 18 'pylon            65.0)  ;; 1:05 Gas #2
-     (pro-bo-goal 'build    'cybernetics-core   1 19 'gateway          90.0)  ;; 1:30 Pro Cyber Core!
-     (pro-bo-goal 'build    'pylon              3 19 'gateway          98.0)  ;; 1:38 [PROXY]
-     (pro-bo-goal 'build    'gateway            3 20 'gateway          105.0) ;; 1:45 [PROXY]
-     (pro-bo-goal 'research 'warp-gate-research 1 20 'cybernetics-core 118.0) ;; 1:58 WarpGate!
-     (pro-bo-goal 'build    'gateway            4 20 'cybernetics-core 128.0) ;; 2:08 [PROXY]
-     (pro-bo-goal 'train    'stalker            4 20 'cybernetics-core 135.0) ;; 2:15 ranged Stalkers
-     (pro-bo-goal 'build    'pylon              4 26 'gateway          155.0))
-    '((1 . (17.0 .  0.0))
-      (2 . (20.0 .  6.0))
-      (3 . (20.0 . 18.0))
-      (4 . (20.0 . 26.0))
-      (5 . (20.0 . 32.0))
-      (6 . (22.0 . 38.0))
-      (7 . (34.0 . 46.0)))
+     (pro-bo-goal 'build 'pylon   1 13 #f       18.0)  ;; 0:18 home
+     (pro-bo-goal 'build 'pylon   2 15 #f       42.0)  ;; 0:42 [PROXY]
+     (pro-bo-goal 'build 'gateway 1 16 'pylon   55.0)  ;; 0:55 [PROXY]
+     (pro-bo-goal 'build 'gateway 2 16 'pylon   58.0)  ;; 0:58 [PROXY]
+     (pro-bo-goal 'build 'gateway 3 16 'pylon   78.0)  ;; 1:18 [PROXY]
+     (pro-bo-goal 'build 'pylon   3 16 'gateway 82.0)  ;; 1:22 [PROXY]
+     (pro-bo-goal 'build 'gateway 4 16 'pylon   86.0)  ;; 1:26 [PROXY]
+     (pro-bo-goal 'train 'zealot  8 16 'gateway 105.0) ;; 1:45 fast Zealot flood
+     (pro-bo-goal 'build 'pylon   4 24 'gateway 140.0))
+    '((1 . (16.0 .  0.0))
+      (2 . (16.0 .  6.0))
+      (3 . (16.0 . 18.0))
+      (4 . (16.0 . 26.0))
+      (5 . (16.0 . 32.0))
+      (6 . (20.0 . 38.0))
+      (7 . (32.0 . 46.0)))
     (list
-     (pro-unit-timing 'stalker 2 22 150.0 'cybernetics-core)
-     (pro-unit-timing 'stalker 6 28 195.0 'cybernetics-core))
-    (list
-     (pro-upgrade-timing 'warp-gate-research 118.0 218.0 20 'cybernetics-core)))
-   20
+     (pro-unit-timing 'zealot 4 18 125.0 'gateway)
+     (pro-unit-timing 'zealot 8 24 155.0 'gateway))
+    '())
+   16
    1
    'off-path-mid
    18.0
    1
    '(pylon gateway gateway gateway pylon gateway)
-   (make-hit-trigger 12 155.0 'stalker #f)
+   (make-hit-trigger 8 145.0 'zealot #f)
    0
    360.0
-   '(stalker adept zealot)
-   '(warp-gate-research)))
+   '(zealot)
+   '()))
 
 ;; PvT Secondary: Canonical LotV Proxy Stargate Void Ray + Shield Battery (22-Probe cutoff, hits 3:15!)
 (define PvT-PROXY-STARGATE-VOIDRAY
@@ -1471,13 +1466,17 @@
     #:edge-sec 225.0 #:held-sec 275.0 #:graduate-sec 430.0
     #:bo-steps
     (list
-     (pro-bo-goal 'expand   'nexus             2 26 'cybernetics-core  225.0)
-     (pro-bo-goal 'build    'twilight-council  1 28 'cybernetics-core  245.0)
-     (pro-bo-goal 'build    'robotics-facility 1 32 'cybernetics-core  270.0)
-     (pro-bo-goal 'research 'blink             1 34 'twilight-council  290.0)
-     (pro-bo-goal 'build    'gateway           4 36 'cybernetics-core  305.0)
-     (pro-bo-goal 'train    'observer          1 38 'robotics-facility 320.0)
-     (pro-bo-goal 'train    'immortal          2 42 'robotics-facility 345.0))
+     (pro-bo-goal 'build    'assimilator        1 18 'gateway           200.0)
+     (pro-bo-goal 'build    'cybernetics-core   1 19 'gateway           205.0)
+     (pro-bo-goal 'build    'assimilator        2 20 'cybernetics-core  215.0)
+     (pro-bo-goal 'research 'warp-gate-research 1 20 'cybernetics-core  220.0)
+     (pro-bo-goal 'expand   'nexus              2 22 'gateway           225.0)
+     (pro-bo-goal 'build    'twilight-council   1 28 'cybernetics-core  245.0)
+     (pro-bo-goal 'build    'robotics-facility  1 32 'cybernetics-core  270.0)
+     (pro-bo-goal 'research 'blink              1 34 'twilight-council  290.0)
+     (pro-bo-goal 'build    'gateway            4 36 'cybernetics-core  305.0)
+     (pro-bo-goal 'train    'observer           1 38 'robotics-facility 320.0)
+     (pro-bo-goal 'train    'immortal           2 42 'robotics-facility 345.0))
     #:army-comp '(immortal observer stalker zealot adept)
     #:tech-upgrades '(warp-gate-research blink charge))
 

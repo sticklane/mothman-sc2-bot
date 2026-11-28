@@ -30,6 +30,12 @@
                   verify-sc2-action-bytes)
          (only-in "../lib/plan/multitask-harass-and-proxy.rkt"
                   AUTO-TURRET-ABILITY-ID)
+         (only-in "../lib/tactics/mode-and-stealth-safety.rkt"
+                  make-mode-stealth-state
+                  ms-unit-info
+                  ms-directive-ability-id
+                  mode-stealth-plan-directives
+                  plan-mode-and-stealth-safety!)
          (only-in "../lib/plan/wall-and-block.rkt"
                   classify-enemy-wall-state
                   EnemyWallAssessment-entry-x
@@ -14523,6 +14529,254 @@
                    (= (length out-inject-next) 1)
                    (= (sc2-raw-unit-command-ability-id (first out-inject-next)) 251)
                    (= (hash-ref (hash-ref st-inj 'by_tier) 'P0 -1) 0))))
+
+(printf "[Loop 89 Wire] Testing CloakState=4 (CloakedAllied) + 382/392 wire guard & O(K log K) 200-supply governor...\n")
+(let ()
+  (define (mk-l89-u tag utype alliance x y cloak-st
+                    #:buffs [buffs '()] #:flying? [flying? (= utype 55)])
+    (sc2-unit 1 alliance tag utype (if (= alliance 1) 1 2)
+              (sc2-point3d x y 10.0) 0.0 0.625 1.0 cloak-st #f #t #f
+              100.0 100.0 0.0 0.0 100.0 200.0 0 0 flying? #f #f #t #f
+              '() 0 buffs 0 0 0.0 0 0 0 0 '() 0 0))
+  ;; 1. CloakState=4 (CloakedAllied) parsed as 'cloaked #t; wire 382/392/383/393 polarity guard prevents rejects
+  (define ghost-ally-cloaked (mk-l89-u 98101 50 1 40.0 40.0 4))
+  (define banshee-ally-cloaked (mk-l89-u 98102 55 1 42.0 40.0 4))
+  (define ghost-uncloaked (mk-l89-u 98103 50 1 44.0 40.0 3))
+  (define ghost-detected (mk-l89-u 98104 50 1 46.0 40.0 2))
+  (define obs-c4 (make-test-obs 5000 200 100 (list ghost-ally-cloaked banshee-ally-cloaked ghost-uncloaked ghost-detected)))
+  (define rt-hash (sc2-observation->runtime-obs-hash obs-c4))
+  (define ally-by-id
+    (for/hasheqv ([uh (in-list (hash-ref rt-hash 'ally-units '()))])
+      (values (hash-ref uh 'id) uh)))
+  (define cloak-cmds
+    (translate-bot-actions->sc2-raw-commands
+     '((cast-spell 98101 cloak-ghost)      ;; already CloakState=4 -> MUST strip!
+       (cast-spell 98102 cloak-banshee)    ;; already CloakState=4 -> MUST strip!
+       (cast-spell 98103 cloak-ghost)      ;; uncloaked CloakState=3 -> MUST emit 382!
+       (cast-spell 98101 decloak-ghost)    ;; already CloakState=4 -> MUST emit 383!
+       (cast-spell 98103 decloak-ghost))   ;; uncloaked CloakState=3 -> MUST strip!
+     obs-c4))
+  (define c382 (filter (lambda (c) (and (sc2-raw-unit-command? c) (= (sc2-raw-unit-command-ability-id c) 382))) cloak-cmds))
+  (define c392 (filter (lambda (c) (and (sc2-raw-unit-command? c) (= (sc2-raw-unit-command-ability-id c) 392))) cloak-cmds))
+  (define c383 (filter (lambda (c) (and (sc2-raw-unit-command? c) (= (sc2-raw-unit-command-ability-id c) 383))) cloak-cmds))
+  (check-true "l89-cloak-state-4-allied-parsed-and-wrong-polarity-cloak-stripped"
+              (and (eq? (hash-ref (hash-ref ally-by-id 98101) 'cloaked #f) #t)
+                   (= (hash-ref (hash-ref ally-by-id 98101) 'cloak -1) 4)
+                   (eq? (hash-ref (hash-ref ally-by-id 98102) 'cloaked #f) #t)
+                   (eq? (hash-ref (hash-ref ally-by-id 98103) 'cloaked #t) #f)
+                   (eq? (hash-ref (hash-ref ally-by-id 98104) 'cloaked #f) #t)
+                   (= (length c382) 1)
+                   (equal? (sc2-raw-unit-command-unit-tags (first c382)) '(98103))
+                   (null? c392)
+                   (= (length c383) 1)
+                   (equal? (sc2-raw-unit-command-unit-tags (first c383)) '(98101))))
+
+  ;; 2. O(K log K) wire governor preserves exact same-sel 2x density boost + idx tie-break & runs 200-sup < 5ms/step!
+  (define gov-sel (make-wire-apm-governor #:max-apm 760.0 #:burst-capacity 760.0))
+  ;; Seed cur-sel = '(98201) via a P0 spell at loop 100
+  (void (govern-sc2-wire-actions! gov-sel (list (sc2-raw-unit-command 251 #f 99001 '(98201) #f)) 100))
+  ;; At loop 104, batch has:
+  ;;   idx=0: P1 Train (560, tags='(98202), cost=2, V=2000+30+... -> dens~1015)
+  ;;   idx=1: P2 Attack (23, tags='(98201), same-sel cost=1, V~560 -> dens~560)
+  ;;   idx=2: P1 Core (524, tags='(98201), same-sel cost=1, V=2000+30+... -> dens~2030 > idx=0!)
+  ;; Same-sel 524 MUST jump ahead of 560, and after 524 emits (cur-sel stays '(98201)), 560 (dens~1015) MUST beat 23 (dens~560)!
+  (define sel-out
+    (govern-sc2-wire-actions!
+     gov-sel
+     (list (sc2-raw-unit-command 560 #f 0 '(98202) #f)
+           (sc2-raw-unit-command 23 (sc2-point2d 80.0 80.0) 0 '(98201) #f)
+           (sc2-raw-unit-command 524 #f 0 '(98201) #f))
+     104))
+  (define sel-abs (map sc2-raw-unit-command-ability-id sel-out))
+  ;; 200-supply latency check: 240 mixed-tier commands/step x 10 steps MUST average < 5.0 ms/step!
+  (define gov-200 (make-wire-apm-governor #:max-apm 760.0 #:burst-capacity 760.0))
+  (define t0-200 (current-inexact-monotonic-milliseconds))
+  (define total-out-200 0)
+  (for ([s (in-range 10)])
+    (define gl (+ 2000 (* s 20)))
+    (define batch
+      (append
+       (list (sc2-raw-unit-command 251 #f (+ 99100 s) (list (+ 98300 s)) #f)
+             (sc2-raw-unit-command 560 #f 0 (list (+ 98350 s)) #f)
+             (sc2-raw-camera-move (+ 30.0 s) 40.0 0.0))
+       (for/list ([k (in-range 237)])
+         (define u-tag (+ 98400 (* s 300) (modulo k 180)))
+         (sc2-raw-unit-command 23 (sc2-point2d (+ 20.0 (modulo k 100)) (+ 20.0 (quotient k 10))) 0 (list u-tag) #f))))
+    (define out-s (govern-sc2-wire-actions! gov-200 batch gl))
+    (set! total-out-200 (+ total-out-200 (length out-s))))
+  (define avg-ms-200 (/ (- (current-inexact-monotonic-milliseconds) t0-200) 10.0))
+  (check-true (format "l89-o-klogk-governor-same-sel-and-200sup-speed (avg=~a ms/step, out=~a)"
+                      (/ (round (* avg-ms-200 100.0)) 100.0) total-out-200)
+              (and (equal? sel-abs '(524 560 23))
+                   (> total-out-200 0)
+                   (< avg-ms-200 5.0)))
+
+  ;; 3. Loop 89P-Prod: `[wire-gate]` top-3 rejected reasons/heads summary line (backward-compatible prefix)
+  (define wg-base-cnt (get-total-bot-action-reject-count))
+  (define wg-base-ht (get-total-bot-action-reject-counts))
+  (define wg-obs (make-test-obs 5100 100 50 '()))
+  (void (translate-bot-actions->sc2-raw-commands
+         (list '(overlord-drop 901 50.0 50.0)
+               '(overlord-drop 901 51.0 50.0)
+               '(overlord-drop 901 52.0 50.0)
+               '(morph 902 overlord-bad-morph)
+               '(morph 902 overlord-bad-morph)
+               (list 'unload-all-at 903 +nan.0 50.0)
+               (list 'unload-all-at 903 +nan.0 51.0)
+               '(cast 904 emp-round 999))
+         wg-obs))
+  (define wg-delta-cnt (- (get-total-bot-action-reject-count) wg-base-cnt))
+  (define wg-end-ht (get-total-bot-action-reject-counts))
+  (define wg-line
+    (format-wire-gate-summary-line wg-delta-cnt 1 wg-end-ht #:baseline wg-base-ht #:top-k 3))
+  (define wg-none-line
+    (format-wire-gate-summary-line 0 2 wg-end-ht #:baseline wg-end-ht #:top-k 3))
+  (reset-typed-command-gate-stats!)
+  (check-true (format "l89-wire-gate-top3-reject-summary-line (~a)" wg-line)
+              (and (= wg-delta-cnt 8)
+                   (string=? wg-line
+                             "[wire-gate] bot_action_reject_count=8 wire_action_drop_count=1 top_rejects=unknown-action-head/overlord-drop:3,invalid-world-point/unload-all-at:2,unknown-morph-symbol/morph/overlord-bad-morph:2")
+                   (string=? wg-none-line
+                             "[wire-gate] bot_action_reject_count=0 wire_action_drop_count=2 top_rejects=none")
+                   (= (get-total-bot-action-reject-count) 0)
+                   (hash-empty? (get-total-bot-action-reject-counts))))
+
+  ;; 4. Loop 89P-T1 (`#3130`/`#3135`): Oracle buff 99 (`oracle-weapon`) permits wire ATTACK (23),
+  ;;    while buff 56 (`oracle-cloak-field-effect`) and unbuffed beam-off Oracles are blocked!
+  (define ora-beam-99  (mk-l89-u 98801 495 1 60.0 60.0 0 #:buffs '(99) #:flying? #t))
+  (define ora-cloak-56 (mk-l89-u 98802 495 1 61.0 60.0 0 #:buffs '(56) #:flying? #t))
+  (define ora-beam-off (mk-l89-u 98803 495 1 62.0 60.0 0 #:buffs '()   #:flying? #t))
+  (define scv-target   (mk-l89-u 98899 45  4 63.0 60.0 0))
+  (define ora-atk-cmds
+    (translate-bot-actions->sc2-raw-commands
+     '((attack 98801 98899)
+       (attack 98802 98899)
+       (attack 98803 98899))
+     (make-test-obs 5200 200 100 (list ora-beam-99 ora-cloak-56 ora-beam-off scv-target))))
+  (define (ora-emitted-atk23? tag)
+    (ormap (lambda (c)
+             (and (sc2-raw-unit-command? c)
+                  (= (sc2-raw-unit-command-ability-id c) 23)
+                  (memv tag (sc2-raw-unit-command-unit-tags c))))
+           ora-atk-cmds))
+  (check-true "l89-oracle-buff99-attack-allowed-and-buff56-only-blocked"
+              (and (ora-emitted-atk23? 98801)
+                   (not (ora-emitted-atk23? 98802))
+                   (not (ora-emitted-atk23? 98803))))
+
+  ;; 5. Loop 89P-T1 (`#3130`/`#3135`): Microbial Shroud (`4111`) gated on explicit live availability
+  ;;    when `SC2-LIVE-DATA-LOADED?` is `#t` (blocks SC2 4.10 `code=3` rejects, preserves 5.0.14+ & offline)
+  (define inf-shroud (mk-l89-u 98810 111 1 55.0 55.0 0))
+  (define obs-shroud (make-test-obs 5300 200 100 (list inf-shroud)))
+  (define prev-live-loaded? (unbox SC2-LIVE-DATA-LOADED?))
+  (define prev-74-has? (hash-has-key? SC2-LIVE-AVAILABLE-ABILITIES 74))
+  (define prev-74-val (hash-ref SC2-LIVE-AVAILABLE-ABILITIES 74 #f))
+  (define prev-4111-has? (hash-has-key? SC2-LIVE-AVAILABLE-ABILITIES 4111))
+  (define prev-4111-val (hash-ref SC2-LIVE-AVAILABLE-ABILITIES 4111 #f))
+  (define (has-4111-cmd? cmds)
+    (ormap (lambda (c) (and (sc2-raw-unit-command? c) (= (sc2-raw-unit-command-ability-id c) 4111))) cmds))
+  (define-values (shroud-410-aura? shroud-410-cast? shroud-5014-aura? shroud-offline-aura?)
+    (dynamic-wind
+      void
+      (lambda ()
+        ;; SC2 4.10: live data loaded (e.g. Fungal `74` present, `4111` absent) -> BOTH paths suppress `4111`
+        (set-box! SC2-LIVE-DATA-LOADED? #t)
+        (hash-set! SC2-LIVE-AVAILABLE-ABILITIES 74 #t)
+        (hash-remove! SC2-LIVE-AVAILABLE-ABILITIES 4111)
+        (define c-410-aura
+          (translate-bot-actions->sc2-raw-commands
+           '((cast-protective-buff-aura microbial-shroud 60.0 60.0 3.5))
+           obs-shroud))
+        (define c-410-cast
+          (translate-bot-actions->sc2-raw-commands
+           '((cast-spell 98810 microbial-shroud 60.0 60.0))
+           obs-shroud))
+        ;; SC2 5.0.14+: live data loaded, `4111` explicitly `#t` -> MUST emit `4111`
+        (hash-set! SC2-LIVE-AVAILABLE-ABILITIES 4111 #t)
+        (define c-5014-aura
+          (translate-bot-actions->sc2-raw-commands
+           '((cast-protective-buff-aura microbial-shroud 60.0 60.0 3.5))
+           obs-shroud))
+        ;; Offline test: live data NOT loaded -> MUST emit `4111`
+        (set-box! SC2-LIVE-DATA-LOADED? #f)
+        (hash-remove! SC2-LIVE-AVAILABLE-ABILITIES 4111)
+        (define c-off-aura
+          (translate-bot-actions->sc2-raw-commands
+           '((cast-protective-buff-aura microbial-shroud 60.0 60.0 3.5))
+           obs-shroud))
+        (values (has-4111-cmd? c-410-aura)
+                (has-4111-cmd? c-410-cast)
+                (has-4111-cmd? c-5014-aura)
+                (has-4111-cmd? c-off-aura)))
+      (lambda ()
+        (set-box! SC2-LIVE-DATA-LOADED? prev-live-loaded?)
+        (if prev-74-has?
+            (hash-set! SC2-LIVE-AVAILABLE-ABILITIES 74 prev-74-val)
+            (hash-remove! SC2-LIVE-AVAILABLE-ABILITIES 74))
+        (if prev-4111-has?
+            (hash-set! SC2-LIVE-AVAILABLE-ABILITIES 4111 prev-4111-val)
+            (hash-remove! SC2-LIVE-AVAILABLE-ABILITIES 4111)))))
+  (check-true "l89-microbial-shroud-4111-gated-on-sc2-410-live-data"
+              (and (not shroud-410-aura?)
+                   (not shroud-410-cast?)
+                   shroud-5014-aura?
+                   shroud-offline-aura?))
+
+  ;; 6. Loop 89B (`#3141` `sc2-rmp-h06`): Siege Tank `tank-unsiege-clear (390)` suppressed during
+  ;;    active/emitted/explicit Scanner Sweeps and blind 0-enemy `< 16f` dwell, fires once clear `>= 16f`
+  ;;    with no scans, and resets cleanly on visible enemy or frame rewind!
+  (define ms-h06-st (make-mode-stealth-state))
+  (define ms-h06-tank
+    (ms-unit-info 98901 32 50.0 50.0 0.0 0.0 0.875 #f #f #f #f
+                  0.0 1.0 0 #f #f #f #f #f #t))
+  (define ms-h06-far-enemy
+    (ms-unit-info 98999 48 80.0 50.0 0.0 0.0 0.375 #f #f #f #f
+                  0.0 1.0 0 #f #f #f #f #f #t))
+  (define (ms-has-390? plan)
+    (and (ormap (lambda (d) (= (ms-directive-ability-id d) 390))
+                (mode-stealth-plan-directives plan))
+         #t))
+  ;; (a) Active/emitted/explicit scan on blind frame 200 -> 390 suppressed!
+  (define p-scan-oc
+    (plan-mode-and-stealth-safety! ms-h06-st #:loop 200 #:self-units (list ms-h06-tank) #:enemy-units '()
+                                   #:explicit-scan-oc-tags (seteqv 98910)))
+  (define p-scan-emitted
+    (plan-mode-and-stealth-safety! ms-h06-st #:loop 204 #:self-units (list ms-h06-tank) #:enemy-units '()
+                                   #:emitted-scan-pts '((62.0 . 50.0))))
+  (define p-scan-active
+    (plan-mode-and-stealth-safety! ms-h06-st #:loop 208 #:self-units (list ms-h06-tank) #:enemy-units '()
+                                   #:active-scan-pts '((62.0 . 50.0))))
+  ;; (b) Scan gone at f=212 -> blind 0-enemy dwell starts at 212 (< 16f at f=212, 224 -> suppressed!)
+  (define p-dwell-0
+    (plan-mode-and-stealth-safety! ms-h06-st #:loop 212 #:self-units (list ms-h06-tank) #:enemy-units '()))
+  (define p-dwell-12
+    (plan-mode-and-stealth-safety! ms-h06-st #:loop 224 #:self-units (list ms-h06-tank) #:enemy-units '()))
+  ;; (c) At f=228 (16f clear, no scans) -> 390 fires!
+  (define p-dwell-16
+    (plan-mode-and-stealth-safety! ms-h06-st #:loop 228 #:self-units (list ms-h06-tank) #:enemy-units '()))
+  ;; (d) Frame rewind resets dwell & cooldown cleanly (f=200 after f=228 -> suppressed at 0f, fires at +16f)
+  (define p-rew-0
+    (plan-mode-and-stealth-safety! ms-h06-st #:loop 200 #:self-units (list ms-h06-tank) #:enemy-units '()))
+  ;; Visible far enemy resets blind dwell too, while scan suppresses even with far enemy visible
+  (define p-far-scan
+    (plan-mode-and-stealth-safety! ms-h06-st #:loop 204 #:self-units (list ms-h06-tank)
+                                   #:enemy-units (list ms-h06-far-enemy)
+                                   #:active-scan-pts '((62.0 . 50.0))))
+  (define p-after-enemy-0
+    (plan-mode-and-stealth-safety! ms-h06-st #:loop 208 #:self-units (list ms-h06-tank) #:enemy-units '()))
+  (define p-after-enemy-16
+    (plan-mode-and-stealth-safety! ms-h06-st #:loop 224 #:self-units (list ms-h06-tank) #:enemy-units '()))
+  (check-true "l89b-tank-unsiege-clear-scan-and-16f-dwell-guard"
+              (and (not (ms-has-390? p-scan-oc))
+                   (not (ms-has-390? p-scan-emitted))
+                   (not (ms-has-390? p-scan-active))
+                   (not (ms-has-390? p-dwell-0))
+                   (not (ms-has-390? p-dwell-12))
+                   (ms-has-390? p-dwell-16)
+                   (not (ms-has-390? p-rew-0))
+                   (not (ms-has-390? p-far-scan))
+                   (not (ms-has-390? p-after-enemy-0))
+                   (ms-has-390? p-after-enemy-16))))
 
 (printf "-----------------------------------------------------------------\n")
 (printf "Pure-Racket SC2 Protobuf + WebSocket Checks: ~a/~a passed (~a failed)\n"

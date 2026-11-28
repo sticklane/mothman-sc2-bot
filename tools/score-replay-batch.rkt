@@ -116,7 +116,7 @@
        "Interceptor" "CreepTumor" "CreepTumorBurrowed" "CreepTumorQueen"
        "BeaconArmy" "MineralField" "VespeneGeyser" "KD8Charge" "ForceField"
        "AutoTurret" "LocustMP" "LocustMPFlying" "AdeptPhaseShift" "DisruptorPhased"
-       "ParasiticBombDummy" "InvisibleTargetDummy" "PointDefenseDrone"
+       "OracleStasisTrap" "ParasiticBombDummy" "InvisibleTargetDummy" "PointDefenseDrone"
        "OverlordCocoon" "TransportOverlordCocoon" "BanelingCocoon" "RavagerCocoon"
        "LurkerMPEgg" "BroodLordCocoon" "CreepTumorMissile"))
 
@@ -1364,6 +1364,7 @@
                             (not (set-member? NON-COMBAT-UNIT-SET ut))
                             (not (set-member? SCOUT-IGNORE-SET ut))
                             (not (set-member? WIN-BLDG-SET ut))
+                            (not (string-prefix? ut "Changeling"))
                             (not (string-prefix? ut "Beacon")))
                    (hash-set! idx->combat-pid u-idx p))
                  (when (and (= p our-pid) (set-member? TOWNHALL-SET ut))
@@ -1609,7 +1610,8 @@
                             (or (and (= p our-pid) (equal? killer-pid opp-pid))
                                 (and (= p opp-pid)
                                      (not (set-member? NON-COMBAT-UNIT-SET ut))
-                                     (not (set-member? SCOUT-IGNORE-SET ut)))))
+                                     (not (set-member? SCOUT-IGNORE-SET ut))
+                                     (not (string-prefix? ut "Changeling")))))
                    (define dx (exact->inexact (hash-ref pl 3 -9999)))
                    (define dy (exact->inexact (hash-ref pl 4 -9999)))
                    (define d2th (min-dist2-to-our-th dx dy))

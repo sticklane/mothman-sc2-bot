@@ -23,6 +23,7 @@
          "build-orders/cheese.rkt"
          "sc2-logging.rkt"
          "perception-grid.rkt"
+         "perception/frame-perception.rkt"
          "econ-ledger.rkt"
          (except-in "plan-sim.rkt"
                     MORPH-VIKING-ASSAULT-ABILITY-ID
@@ -44,7 +45,9 @@
                   plan-counter-drop-defense
                   counter-drop-plan->sexps
                   counter-drop-plan-enemy-drops-detected
-                  plan-multi-angle-mini-overlord-drops)
+                  plan-multi-angle-mini-overlord-drops
+                  transport-unload-channel-locked?
+                  transport-tracker-record-unload!)
          (only-in "tactics/pro-spellcaster-micro.rkt"
                   spell-claims-cyclone-lock-on-ready-frame
                   spell-claims-stalker-blink-ready-frame
@@ -169,6 +172,7 @@
  rt-active-physical-refusals
  rt-macro-demand-state
  rt-tactical-op-state
+ rt-frame-perception
  l2-execute-macro-decision!
  reset-wave3-tactical-state!
  bayesian-posterior-from-likelihoods
@@ -276,6 +280,51 @@
 (define-rt-weak-state rt-physical-refusals-ht (make-hasheq))
 (define-rt-weak-state rt-macro-demand-state (make-hasheq))
 (define-rt-weak-state rt-tactical-op-state (make-tactical-op-state))
+;; Single-pass Layer 1 per-frame perception snapshot cache (`#(frame au ab eu eb skip-bo? fp)`).
+(define-rt-weak-state rt-frame-perception-box (box #f))
+
+(define (rt-frame-perception rt)
+  (define v (and (live-bot-runtime? rt) (unbox (rt-frame-perception-box rt))))
+  (and (vector? v) (vector-ref v 6)))
+
+(define (rt-build-frame-perception! rt obs)
+  (define fr (safe-nonneg-int (hash-ref obs 'frame 0) 0))
+  (define au (hash-ref obs 'ally-units '()))
+  (define ab (hash-ref obs 'ally-buildings '()))
+  (define eu (hash-ref obs 'enemy-units '()))
+  (define eb (hash-ref obs 'enemy-buildings '()))
+  (define skip-bo? (rt-skip-build-order? rt))
+  (define r0 (live-bot-runtime-actual-race rt))
+  (define fp
+    (build-frame-perception
+     fr au ab eu eb
+     #:minerals (hash-ref obs 'minerals 0)
+     #:vespene (hash-ref obs 'gas 0)
+     #:supply-used (hash-ref obs 'supply-used 0)
+     #:supply-cap (hash-ref obs 'supply-cap 0)
+     #:race (if (and (symbol? r0) (not (eq? r0 'Unknown))) r0 (hash-ref obs 'race 'Unknown))
+     #:skip-build-order? skip-bo?))
+  (when (live-bot-runtime? rt)
+    (set-box! (rt-frame-perception-box rt) (vector fr au ab eu eb skip-bo? fp)))
+  fp)
+
+(define (rt-ensure-frame-perception! rt obs)
+  (define fr (safe-nonneg-int (hash-ref obs 'frame 0) 0))
+  (define au (hash-ref obs 'ally-units '()))
+  (define ab (hash-ref obs 'ally-buildings '()))
+  (define eu (hash-ref obs 'enemy-units '()))
+  (define eb (hash-ref obs 'enemy-buildings '()))
+  (define skip-bo? (rt-skip-build-order? rt))
+  (define v (and (live-bot-runtime? rt) (unbox (rt-frame-perception-box rt))))
+  (if (and (vector? v)
+           (= (vector-ref v 0) fr)
+           (eq? (vector-ref v 1) au)
+           (eq? (vector-ref v 2) ab)
+           (eq? (vector-ref v 3) eu)
+           (eq? (vector-ref v 4) eb)
+           (eq? (vector-ref v 5) skip-bo?))
+      (vector-ref v 6)
+      (rt-build-frame-perception! rt obs)))
 
 ;; Closed-loop physical-refusal feedback (`rt` <-> Wire <-> Brain).
 (define (rt-record-physical-refusal! rt sym reason frame [ttl-frames 64])
@@ -698,27 +747,19 @@
            [else 99999.0])))
      (define post-commit-sec (fl- elapsed-sec commit-sec))
      (define cur-min-ch (exact->inexact (safe-finite-real (hash-ref obs 'minerals 0) 0)))
+     (define fp-sync (rt-ensure-frame-perception! rt obs))
      (define ally-u-sync (hash-ref obs 'ally-units '()))
-     (define ally-b-sync (hash-ref obs 'ally-buildings '()))
      (define enemy-u-sync (hash-ref obs 'enemy-units '()))
-     (define enemy-b-sync (hash-ref obs 'enemy-buildings '()))
-     (define cur-th-cnt-sync
-       (for/sum ([b (in-list ally-b-sync)]
-                 #:when (and (hash? b)
-                             (memq (fast-canonical-structure-sym (unit-type-sym b))
-                                   '(hatchery lair hive nexus command-center orbital-command planetary-fortress))))
-         1))
+     (define cur-th-cnt-sync (length (frame-perception-ally-ths fp-sync)))
      (define cur-worker-cnt-sync
-       (for/sum ([u (in-list ally-u-sync)]
-                 #:when (and (hash? u) (memq (unit-type-sym u) '(scv probe drone))))
-         1))
+       (- (length (frame-perception-ally-workers fp-sync)) (fp-ally-count fp-sync 'mule)))
+     (hash-set! cst 'peak-worker-cnt (max (hash-ref cst 'peak-worker-cnt 0) cur-worker-cnt-sync))
      ;; Track approximate enemy worker kills (from obs 'enemy-workers-killed or observed vanished wounded workers)
      (define prev-wounded-ew (hash-ref cst 'prev-wounded-enemy-wids '()))
      (define cur-ew-ids (make-hasheqv))
      (define next-wounded-ew '())
-     (for ([e (in-list enemy-u-sync)]
+     (for ([e (in-list (frame-perception-enemy-workers fp-sync))]
            #:when (and (hash? e)
-                       (memq (unit-type-sym e) '(scv probe drone))
                        (exact-integer? (hash-ref e 'id 0))
                        (> (hash-ref e 'id 0) 0)))
        (define eid (hash-ref e 'id 0))
@@ -751,11 +792,7 @@
      (define enemy-confirmed-bases
        (max (safe-nonneg-int (hash-ref obs 'enemy-confirmed-bases 0) 0)
             (if owm-sum-sync (opponent-world-summary-confirmed-bases owm-sum-sync) 0)
-            (for/sum ([eb (in-list enemy-b-sync)]
-                      #:when (and (hash? eb)
-                                  (memq (fast-canonical-structure-sym (unit-type-sym eb))
-                                        '(hatchery lair hive nexus command-center orbital-command planetary-fortress))))
-              1)))
+            (length (frame-perception-enemy-ths fp-sync))))
      (define edge-sec (if (hash? fplan) (exact->inexact (hash-ref fplan 'edge-sec 220.0)) 9999.0))
      (define held-sec (if (hash? fplan) (exact->inexact (hash-ref fplan 'held-sec 270.0)) 9999.0))
      (define grad-sec (if (hash? fplan) (exact->inexact (hash-ref fplan 'graduate-sec fallback-sec)) fallback-sec))
@@ -824,8 +861,45 @@
                 (and (fl>= elapsed-sec 95.0)
                      (>= cannon-pylon-deaths-sync 2)
                      (not has-live-proxy-probe-sync?)))))
+     ;; Enemy home-cheese / cannon-rush / severe home worker collapse abort -> full defensive macro!
+     (define enemy-home-cheese-abort?
+       (or (and (fl< elapsed-sec 300.0) ; physics: early-game home cheese window (< 5:00)
+                (or (> (fp-enemy-count fp-sync 'photon-cannon) 0)
+                    (> (fp-enemy-count fp-sync 'bunker) 0)
+                    (> (fp-enemy-count fp-sync 'spine-crawler) 0)
+                    (>= (fp-enemy-count fp-sync 'pylon) 2))
+                (let* ([eg (frame-perception-enemy-all-grid fp-sync)]
+                       [bx (hash-ref obs 'base-x #f)] [by (hash-ref obs 'base-y #f)]
+                       [nx (hash-ref obs 'natural-x #f)] [ny (hash-ref obs 'natural-y #f)]
+                       [home-pts
+                        (append (for/list ([th (in-list (frame-perception-ally-ths fp-sync))]
+                                           #:when (and (hash? th) (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))))
+                                  (cons (exact->inexact (hash-ref th 'x 0.0)) (exact->inexact (hash-ref th 'y 0.0))))
+                                (if (and (real? bx) (real? by)) (list (cons (exact->inexact bx) (exact->inexact by))) '())
+                                (if (and (real? nx) (real? ny)) (list (cons (exact->inexact nx) (exact->inexact ny))) '()))]
+                       [seen-sd? #f]
+                       [near-pylons (mutable-set)])
+                  (for ([pt (in-list home-pts)] #:break seen-sd?)
+                    (fp-grid-for-each-within
+                     eg (car pt) (cdr pt) 38.0 ; physics: 38.0t home main/natural cheese perimeter
+                     (lambda (e _d2)
+                       (when (fp-entry-bldg? e)
+                         (define s (fp-entry-sym e))
+                         (cond
+                           [(memq s '(photon-cannon bunker spine-crawler)) (set! seen-sd? #t)]
+                           [(eq? s 'pylon)
+                            (define tg (fp-entry-tag e))
+                            (set-add! near-pylons (if (and (exact-integer? tg) (> tg 0)) tg (cons (fp-entry-x e) (fp-entry-y e))))])))
+                     #:include-bldgs? #t))
+                  (or seen-sd? (>= (set-count near-pylons) 2))))
+           (and (fl>= elapsed-sec 90.0) ; physics: 90s post-opening collapse threshold
+                (<= cur-worker-cnt-sync 10) ; physics: severe home worker collapse (<= 10 workers)
+                (fl< my-army-val 400.0) ; physics: insufficient army value (< 400M+G) to justify staying in cheese
+                (or (> cur-worker-cnt-sync 0)
+                    (> (hash-ref cst 'peak-worker-cnt 0) 0)
+                    (hash-has-key? obs 'mineral-harvesters)))))
      (when (or followup-graduated? legacy-timeout-fallback? proxy-destroyed-fallback?
-               no-fplan-float-fallback? cannon-deadlock-fallback?)
+               no-fplan-float-fallback? cannon-deadlock-fallback? enemy-home-cheese-abort?)
        (hash-set! cst 'fallback-triggered? #t)
        (hash-set! cst 'cheese-phase 'fallback)
        (hash-set! cst 'proxy-worker-tags '())
@@ -1050,6 +1124,7 @@
     (set-box! (rt-initial-enemy-race-box rt) #f)
     (set-box! (rt-experiment-box rt) #f)
     (set-box! (rt-sit-plan-cache rt) #f)
+    (set-box! (rt-frame-perception-box rt) #f)
     (let ([tr (rt-arena-batch-tracker rt)])
       (when (vector? tr)
         (vector-set! tr 0 -1)
@@ -3847,6 +3922,7 @@
    pad-last-val
    ally-canon-bldg-counts-ht
    rt
+   fp
    raw-obs
    orig-raw-obs
    race
@@ -4141,6 +4217,7 @@
   (set-l2-ctx-opp-commit-ht! ctx #f)
   (set-l2-ctx-loss-recovery-ht! ctx #f)
   (set-l2-ctx-rt! ctx #f)
+  (set-l2-ctx-fp! ctx #f)
   (set-l2-ctx-raw-obs! ctx #f)
   (set-l2-ctx-orig-raw-obs! ctx #f)
   (set-l2-ctx-race! ctx #f)
@@ -4730,10 +4807,13 @@
                                          (vector-ref csite 0)
                                          (vector-ref csite 1)
                                          12.0)))
+  (define is-terran-addon?
+    (memq cs '(barracks-techlab barracks-reactor factory-techlab factory-reactor starport-techlab starport-reactor)))
   (define repeat-cancel-cooldown
     (cond
       [(>= csite-strikes 3) 1344]
       [(= csite-strikes 2) 672]
+      [(and is-terran-addon? (>= csite-strikes 1)) 224]
       [else 0]))
   (define eff-cooldown
     (max cooldown-frames
@@ -6100,6 +6180,7 @@
   ;; while tightening Cybernetics Core deferral to `< 2` combat units (`< 1` vs Terran; keep `< 4`
   ;; during `< 3:00` 12-Pool Zergling rush only while `< 2` Gateways so Gateway #2 drops first!).
   (define tech-obs-cb (l2-ctx-tech-obs ctx))
+  (define fp-cd (or (l2-ctx-fp ctx) (rt-ensure-frame-perception! (l2-ctx-rt ctx) (l2-ctx-obs ctx))))
   (define protoss-early-breach-tech-defer?
     (and (eq? (l2-ctx-race ctx) 'Protoss)
          (l2-ctx-live-obs-harvesters? ctx)
@@ -6113,13 +6194,17 @@
          (< (l2-ctx-minerals ctx) 400)
          (not (l2-ctx-enemy-cloaked-or-air? ctx))
          (not (and tech-obs-cb (enemy-tech-observation-requires-anti-air? tech-obs-cb)))
-         (not (ormap (lambda (e)
-                       (and (hash? e)
-                            (eq? (fast-canonical-unit-sym (unit-type-sym e)) 'reaper)))
-                     (l2-ctx-enemy-units ctx)))
+         (= (fp-enemy-count fp-cd 'reaper) 0)
          (not (not (memq csym '(cybernetics-core robotics-facility stargate twilight-council forge))))))
+  (define cloak-det-bldg-exempt?
+    (and (memq csym '(robotics-facility engineering-bay))
+         (or (l2-ctx-enemy-cloaked-or-air? ctx)
+             (and tech-obs-cb (enemy-tech-observation-requires-detection? tech-obs-cb))
+             (pair? (frame-perception-enemy-cloaked-or-burrowed fp-cd))
+             (> (+ (fp-enemy-count fp-cd 'banshee) (fp-enemy-count fp-cd 'dark-templar) (fp-enemy-count fp-cd 'ghost)) 0))))
   (or protoss-early-breach-tech-defer?
-      (and (not (and (l2-ctx-zerg-real-anti-air-threat? ctx)
+      (and (not cloak-det-bldg-exempt?)
+           (not (and (l2-ctx-zerg-real-anti-air-threat? ctx)
                      (memq csym '(lair hydralisk-den spire))))
            (not brain-sched-spire?)
            (or crisis-tech-upgrade-deferral? preempt-lr?)
@@ -8494,14 +8579,14 @@
                          (>= (- (l2-ctx-gas ctx) g-cost) (sc2-gas-cost 'extended-thermal-lance)))))))
 
 (define (l2-terran-facility-has-addon? ctx b)
-  (define terran-addon-ox (l2-ctx-terran-addon-ox ctx))
-  (define terran-addon-oy (l2-ctx-terran-addon-oy ctx))
+  (define terran-addon-ox (let ([v (l2-ctx-terran-addon-ox ctx)]) (if (real? v) (exact->inexact v) SC2-TERRAN-ADDON-OFFSET-X)))
+  (define terran-addon-oy (let ([v (l2-ctx-terran-addon-oy ctx)]) (if (real? v) (exact->inexact v) SC2-TERRAN-ADDON-OFFSET-Y)))
   (define terran-addon-xs (l2-ctx-terran-addon-xs ctx))
   (define terran-addon-ys (l2-ctx-terran-addon-ys ctx))
        (or (eq? (hash-ref b 'has-addon? #f) #t)
            (not (not (hash-ref b 'addon #f)))
            (> (hash-ref b 'add-on-tag 0) 0)
-           (and (pair? terran-addon-xs)
+           (and (pair? terran-addon-xs) (pair? terran-addon-ys)
                 (let ([tx (fl+ (exact->inexact (hash-ref b 'x -999.0)) terran-addon-ox)]
                       [ty (fl+ (exact->inexact (hash-ref b 'y -999.0)) terran-addon-oy)])
                   (for/or ([ax (in-list terran-addon-xs)]
@@ -8512,13 +8597,14 @@
 
 (define (l2-facility-being-swapped? ctx b)
   (define addon-swap-acts (l2-ctx-addon-swap-acts ctx))
-       (define bid (hash-ref b 'id -1))
-       (for/or ([a (in-list addon-swap-acts)])
-         (and (pair? a)
-              (eq? (car a) 'terran-addon-swap)
-              (>= (length a) 3)
-              (or (equal? (second a) bid)
-                  (equal? (third a) bid)))))
+  (and (pair? addon-swap-acts)
+       (let ([bid (hash-ref b 'id -1)])
+         (for/or ([a (in-list addon-swap-acts)])
+           (and (pair? a)
+                (eq? (car a) 'terran-addon-swap)
+                (>= (length a) 3)
+                (or (equal? (second a) bid)
+                    (equal? (third a) bid)))))))
 
 ;; W16-P0-2-rt (`#17` 147s Terran freeze / `#5134986` / `#5136226`): Detect blocked 2x2 Terran
 ;; addon pads `(fx + 2.5, fy - 0.5)` and exponentially back off failing `(fac-id . addon-sym)`
@@ -8648,7 +8734,7 @@
                           (>= (hash-ref b 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
                           (or (not live-game?) (= (hash-ref b 'order-count 0) 0))
                           (not (l2-terran-facility-has-addon? ctx b)) (not (l2-facility-being-swapped? ctx b))
-                          (not (set-member? claimed (hash-ref b 'id -1)))
+                          (not (and (set? claimed) (set-member? claimed (hash-ref b 'id -1))))
                           (or (not live-game?) (not (order-ledger-facility-busy? oledger b frame)))
                           (or (not addon-sym) (l2-addon-retry-ready? ctx b addon-sym))))
     b))
@@ -8709,6 +8795,8 @@
   (set-l2-ctx-orig-raw-obs! ctx orig-raw-obs)
   (define obs (if sanitized? raw-obs (sanitize-obs-hash raw-obs)))
   (set-l2-ctx-obs! ctx obs)
+  (define fp (rt-ensure-frame-perception! rt obs))
+  (set-l2-ctx-fp! ctx fp)
   (define raw-rt-race (live-bot-runtime-actual-race rt))
   (define race
     (if (eq? raw-rt-race 'Random)
@@ -8899,22 +8987,13 @@
           known
           raw-req-race)))
   (set-l2-ctx-effective-enemy-race! ctx effective-enemy-race)
-  (define townhall-bldg-cnt
-    (for/sum ([ab (in-list ally-bldgs)])
-      (if (memq (fast-canonical-structure-sym (unit-type-sym ab))
-                '(command-center orbital-command planetary-fortress nexus hatchery lair hive))
-          1
-          0)))
+  (define townhall-bldg-cnt (length (frame-perception-ally-ths fp)))
   (define raw-obs-live-harvesters? (hash-has-key? raw-obs 'mineral-harvesters))
   (define self-canceled-bldg-ids (make-hasheqv))
   (define early-ally-zealot-cnt
-    (if (and raw-obs-live-harvesters? (< frame 3600))
-        (count (lambda (u) (and (hash? u) (eq? (unit-type-sym u) 'zealot))) ally-units)
-        0))
+    (if (and raw-obs-live-harvesters? (< frame (SC2-SECONDS->FRAMES 160.75))) (fp-ally-total-count fp 'zealot) 0))
   (define early-ally-marine-cnt
-    (if (and raw-obs-live-harvesters? (< frame 3600))
-        (count (lambda (u) (and (hash? u) (eq? (unit-type-sym u) 'marine))) ally-units)
-        0))
+    (if (and raw-obs-live-harvesters? (< frame (SC2-SECONDS->FRAMES 160.75))) (fp-ally-total-count fp 'marine) 0))
   (for ([b (in-list ally-bldgs)])
     (define-values (prog vitality-pct expected-vitality-pct)
       (l2-bldg-shield-inclusive-vitality-pct b))
@@ -8954,6 +9033,7 @@
                  (eq? (hash-ref b 'under-attack #f) #t))
             (l2-enemy-weapon-attacker-within? bx by 8.5 enemy-units)))
       (when (and under-fire?
+                 (not (memq canon-bt '(nydus-canal nydus-worm)))
                  (not (and main-townhall?
                            (or (>= vitality-pct 0.05) (> prog 0.25))))
                  ;; L55-T5 (`#25 onlyfans`): Never self-cancel half-built static detectors
@@ -9014,11 +9094,13 @@
                            (exact->inexact (hash-ref b 'y base-y)))))))
   (set-l2-ctx-uncontested-zerg-hatch-cache! ctx 'uninit)
   (define enemy-gas-steals
-    (filter (lambda (eb)
-              (and (memq (unit-type-sym eb) '(assimilator extractor refinery))
-                   (<= (dist2d base-x base-y (hash-ref eb 'x 9999) (hash-ref eb 'y 9999))
-                       SC2-GAS-STEAL-RADIUS)))
-            enemy-bldgs))
+    (if (zero? (+ (fp-enemy-count fp 'assimilator) (fp-enemy-count fp 'extractor) (fp-enemy-count fp 'refinery)))
+        '()
+        (filter (lambda (eb)
+                  (and (memq (unit-type-sym eb) '(assimilator extractor refinery))
+                       (<= (dist2d base-x base-y (hash-ref eb 'x 9999) (hash-ref eb 'y 9999))
+                           SC2-GAS-STEAL-RADIUS)))
+                enemy-bldgs)))
   (for ([eg (in-list enemy-gas-steals)])
     (l2-emit! ctx (list 'clear-gas-steal
                  (hash-ref eg 'id 901)
@@ -9030,11 +9112,7 @@
     (let ([t (live-bot-runtime-last-telemetry rt)])
       (if (hash? t) t (hash))))
   (set-l2-ctx-prev-tel-early! ctx prev-tel-early)
-  (define townhalls
-    (for/list ([b (in-list ally-bldgs)]
-               #:when (memq (fast-canonical-structure-sym (unit-type-sym b))
-                            '(hatchery lair hive nexus command-center orbital-command planetary-fortress)))
-      b))
+  (define townhalls (frame-perception-ally-ths fp))
   (set-l2-ctx-townhalls! ctx townhalls)
   (define active-bases (max 1 (length townhalls)))
   (set-l2-ctx-active-bases! ctx active-bases)
@@ -9045,18 +9123,8 @@
       [else 'command-center]))
   (set-l2-ctx-early-race-th-sym! ctx early-race-th-sym)
   (define th-coords
-    (let loop ([rem (if (list? townhalls) townhalls '())] [acc '()])
-      (if (null? rem)
-          (reverse acc)
-          (let* ([b (car rem)]
-                 [bx (and (hash? b) (hash-ref b 'x #f))]
-                 [by (and bx (hash-ref b 'y #f))])
-            (loop (cdr rem)
-                  (if (and bx by)
-                      (cons (cons bx by) acc)
-                      (if (and (hash? b) (hash-has-key? b 'x) (hash-has-key? b 'y))
-                          (cons (cons (hash-ref b 'x base-x) (hash-ref b 'y base-y)) acc)
-                          acc)))))))
+    (for/list ([b (in-list townhalls)] #:when (and (hash? b) (hash-has-key? b 'x) (hash-has-key? b 'y)))
+      (cons (hash-ref b 'x base-x) (hash-ref b 'y base-y))))
   (define owned-base-coords
     (cons (cons base-x base-y)
           (if (>= active-bases 2)
@@ -9069,18 +9137,17 @@
                   th-coords))))
   (set-l2-ctx-owned-base-coords! ctx owned-base-coords)
   (define ally-combat-units
-    (for/list ([u (in-list ally-units)]
+    (for/list ([u (in-list (frame-perception-ally-combat-units fp))]
                #:when (combat-unit-record? u))
       u))
   (set-l2-ctx-ally-combat-units! ctx ally-combat-units)
   (define ally-combat-supply-early
     (hash-ref obs 'army-supply
               (lambda ()
-                (for/sum ([u (in-list ally-combat-units)])
-                  (define ut (unit-type-sym u))
-                  (if (eq? (fast-canonical-unit-sym ut) 'zergling)
-                      0.5
-                      (unit-supply-cost ut))))))
+                (flmax 0.0 (fl- (frame-perception-ally-army-supply fp)
+                                (fl* 2.0 (exact->inexact (+ (fp-ally-count fp 'queen) (fp-ally-count fp 'queen-burrowed)
+                                                            (fp-ally-count fp 'medivac)
+                                                            (fp-ally-count fp 'warp-prism) (fp-ally-count fp 'warp-prism-phasing)))))))))
   (set-l2-ctx-ally-combat-supply-early! ctx ally-combat-supply-early)
   (define early-enemy-nat-x
     (hash-ref obs 'enemy-natural-x (hash-ref obs 'enemy-expand-x SC2-DEFAULT-ENEMY-EXPAND-X)))
@@ -9308,18 +9375,11 @@
   ;; from passive Hatch-first safety Zerglings sitting at Zerg's own main/natural!
   (define pre-345-enemy-hatch-first?
     (and (< frame 3360)
-         (or (>= (count (lambda (eb)
-                          (and (hash? eb)
-                               (eq? (fast-canonical-structure-sym (unit-type-sym eb)) 'hatchery)))
-                        enemy-bldgs)
-                 2)
+         (or (>= (fp-enemy-count fp 'hatchery) 2)
              (ormap (lambda (eb)
-                      (and (hash? eb)
-                           (eq? (fast-canonical-structure-sym (unit-type-sym eb)) 'hatchery)
-                           (<= (dist2d early-enemy-nat-x early-enemy-nat-y
-                                       (hash-ref eb 'x 9999.0) (hash-ref eb 'y 9999.0))
-                               14.0)))
-                    enemy-bldgs))))
+                      (and (eq? (fast-canonical-structure-sym (unit-type-sym eb)) 'hatchery)
+                           (<= (dist2d early-enemy-nat-x early-enemy-nat-y (hash-ref eb 'x 9999.0) (hash-ref eb 'y 9999.0)) 14.0)))
+                    (frame-perception-enemy-ths fp)))))
   (define pre-345-approaching-ling-cnt
     (count (lambda (e)
              (and (eq? (fast-canonical-unit-sym (unit-type-sym e)) 'zergling)
@@ -16920,26 +16980,17 @@
                         (loop (cdr rem) lc #t)]
                        [else (loop (cdr rem) lc #f)]))))
              (values 0 #f)))
-       ;; L59-P2 (`#5143226 VoidCrushAgain`): Under heavy enemy air (`>= 3` Void Rays or `>= 4` enemy air),
-       ;; cap concurrent Overlord queue at `<= 2` in flight so Overlord-snipe spirals never starve Queens/AA!
        (define l2-zerg-heavy-air-ov-cap?
          (let* ([rt-ov (l2-ctx-rt ctx)]
+                [fp-ov (or (l2-ctx-fp ctx) (rt-ensure-frame-perception! rt-ov (l2-ctx-obs ctx)))]
                 [owm-ov (and rt-ov (opponent-world-model-last-summary (rt-opponent-world-model rt-ov)))]
                 [kc-ov (and owm-ov (opponent-world-summary-known-unit-counts owm-ov))]
-                [vr-cnt (max (count (lambda (e) (and (hash? e) (memq (unit-type-sym e) '(void-ray voidray))))
-                                    (l2-ctx-enemy-units ctx))
+                [air-syms '(void-ray voidray phoenix oracle carrier tempest battlecruiser banshee mutalisk)]
+                [vr-cnt (max (+ (fp-enemy-count fp-ov 'void-ray) (fp-enemy-count fp-ov 'voidray))
                              (if (hash? kc-ov) (+ (hash-ref kc-ov 'void-ray 0) (hash-ref kc-ov 'voidray 0)) 0))]
-                [air-cnt (max (count (lambda (e) (and (hash? e) (memq (unit-type-sym e) '(void-ray voidray phoenix oracle carrier tempest battlecruiser banshee mutalisk))))
-                                     (l2-ctx-enemy-units ctx))
-                              (if (hash? kc-ov)
-                                  (+ (hash-ref kc-ov 'void-ray 0) (hash-ref kc-ov 'voidray 0)
-                                     (hash-ref kc-ov 'phoenix 0) (hash-ref kc-ov 'oracle 0)
-                                     (hash-ref kc-ov 'carrier 0) (hash-ref kc-ov 'tempest 0)
-                                     (hash-ref kc-ov 'battlecruiser 0) (hash-ref kc-ov 'banshee 0)
-                                     (hash-ref kc-ov 'mutalisk 0))
-                                  0))])
-           (and (or (>= vr-cnt 3) (>= air-cnt 4))
-                (>= eff-pending-supply 2))))
+                [air-cnt (max (for/sum ([s (in-list air-syms)]) (fp-enemy-count fp-ov s))
+                              (if (hash? kc-ov) (for/sum ([s (in-list air-syms)]) (hash-ref kc-ov s 0)) 0))])
+           (and (or (>= vr-cnt 3) (>= air-cnt 4)) (>= eff-pending-supply 2))))
        (when (and (not l2-zerg-heavy-air-ov-cap?)
                   (or (not live-larva-tracking-early?) (> explicit-larvae-early 0)))
          (l2-recall-building-group! ctx 4)
@@ -17708,6 +17759,10 @@
       (and rt0
            (or live-obs-harvesters? (eq? (hash-ref obs 'enable-opponent-world-model #f) #t))
            (opponent-world-model-last-summary (rt-opponent-world-model rt0)))))
+  (define fp-p8 (or (l2-ctx-fp ctx) (rt-ensure-frame-perception! (l2-ctx-rt ctx) obs)))
+  (define l85-vis-ling-cnt (fp-enemy-count fp-p8 'zergling))
+  (define l85-early-enemy-combat-cnt
+    (if (< frame (SC2-SECONDS->FRAMES 160.75)) (length (frame-perception-enemy-combat-units fp-p8)) 0))
   (define enemy-u-counts
     (let ([m (pooled-hasheq! l2-sc 'enemy-u-counts-m)])
       (for ([eu (in-list enemy-units)])
@@ -17720,6 +17775,12 @@
             (hash-set! m ksym kcnt))))
       (reuse-or-freeze-hasheq! l2-sc 'enemy-u-counts-immut m)))
   (set-l2-ctx-enemy-u-counts! ctx enemy-u-counts)
+  (define l85-vis-enemy-th-cnt (length (frame-perception-enemy-ths fp-p8)))
+  (define l85-vis-enemy-gas-cnt
+    (+ (fp-enemy-count fp-p8 'extractor) (fp-enemy-count fp-p8 'extractor-rich)
+       (fp-enemy-count fp-p8 'refinery) (fp-enemy-count fp-p8 'refinery-rich)
+       (fp-enemy-count fp-p8 'assimilator) (fp-enemy-count fp-p8 'assimilator-rich)))
+  (define l86-vis-pf-cnt-p8 (fp-enemy-count fp-p8 'planetary-fortress))
   (define enemy-b-counts
     (let ([m (pooled-hasheq! l2-sc 'enemy-b-counts-m)])
       (for ([eb (in-list (l2-ctx-enemy-bldgs ctx))])
@@ -17789,13 +17850,16 @@
     (hash-remove! wall-st-p8 'l82-seen-zergling-tags))
   (define seen-adept-tags-p8 (hash-ref! wall-st-p8 'l82-seen-adept-tags mutable-seteqv))
   (define seen-ling-tags-p8 (hash-ref! wall-st-p8 'l82-seen-zergling-tags mutable-seteqv))
-  (for ([u (in-list (or (l2-ctx-ally-units ctx) '()))] #:when (hash? u))
-    (define ut (unit-type-sym u))
-    (define uid (hash-ref u 'id 0))
-    (when (and (exact-integer? uid) (> uid 0))
-      (cond
-        [(eq? ut 'adept) (set-add! seen-adept-tags-p8 uid)]
-        [(eq? ut 'zergling) (set-add! seen-ling-tags-p8 uid)])))
+  (when (and (<= frame (SC2-SECONDS->FRAMES 300.0))
+             (or (and (eq? race 'Protoss) (> (l2-unit-count ctx 'adept) 0))
+                 (and (eq? race 'Zerg) (> (l2-unit-count ctx 'zergling) 0))))
+    (for ([u (in-list (or (l2-ctx-ally-units ctx) '()))] #:when (hash? u))
+      (define ut (unit-type-sym u))
+      (define uid (hash-ref u 'id 0))
+      (when (and (exact-integer? uid) (> uid 0))
+        (cond
+          [(eq? ut 'adept) (set-add! seen-adept-tags-p8 uid)]
+          [(eq? ut 'zergling) (set-add! seen-ling-tags-p8 uid)]))))
   (define l82-total-adepts-produced
     (max (safe-nonneg-int (hash-ref obs 'total-adepts-produced 0) 0)
          (l2-unit-count ctx 'adept)
@@ -17808,89 +17872,9 @@
             (* 2 (order-ledger-pending-count-for-type oledger 'zergling frame)))))
   (hash-set! wall-st-p8 'l82-total-adepts-produced l82-total-adepts-produced)
   (hash-set! wall-st-p8 'l82-total-zerglings-produced l82-total-zerglings-produced)
-  (define ex-p8 (exact->inexact (l2-ctx-enemy-x ctx)))
-  (define ey-p8 (exact->inexact (l2-ctx-enemy-y ctx)))
-  (define enx-p8 (exact->inexact (fast-finite-real (hash-ref obs 'enemy-natural-x (- ex-p8 16.0)) (- ex-p8 16.0))))
-  (define eny-p8 (exact->inexact (fast-finite-real (hash-ref obs 'enemy-natural-y (- ey-p8 16.0)) (- ey-p8 16.0))))
   (define l82-has-explicit-wall-key?
     (or (hash-has-key? obs 'enemy-wall-open?)
         (hash-has-key? obs 'enemy-wall-assessment)))
-  (define erx-p8 (hash-ref obs 'enemy-ramp-x #f))
-  (define ery-p8 (hash-ref obs 'enemy-ramp-y #f))
-  (define has-eramp-p8? (and (real? erx-p8) (real? ery-p8)))
-  (define erx-f8 (if has-eramp-p8? (exact->inexact erx-p8) ex-p8))
-  (define ery-f8 (if has-eramp-p8? (exact->inexact ery-p8) ey-p8))
-  ;; Loop 82B: Strict separation of high-ground enemy main-ramp vision vs low-ground natural scout!
-  ;; NEVER forge `'scouted-enemy-main? #t` from a low-ground natural scout (`<= 22t` of enemy natural);
-  ;; default fogged Terran main ramps (and fogged 1-base Protoss main ramps) to CLOSED (`#f`).
-  (define l82-ally-saw-enemy-main-unit?
-    (for/or ([u (in-list (or (l2-ctx-ally-units ctx) '()))])
-      (and (hash? u)
-           (let ([ux (exact->inexact (hash-ref u 'x -999.0))]
-                 [uy (exact->inexact (hash-ref u 'y -999.0))])
-             (or (fl<= (fast-dist2d ux uy ex-p8 ey-p8) 12.0)
-                 (and has-eramp-p8?
-                      (fl<= (fast-dist2d ux uy erx-f8 ery-f8) 12.0)))))))
-  (define l82-enemy-main-bldg-seen?
-    (let ([main-non-th?
-           (for/or ([eb (in-list enemy-bldgs)])
-             (and (hash? eb)
-                  (not (memq (fast-canonical-structure-sym (unit-type-sym eb))
-                             '(nexus command-center orbital-command planetary-fortress hatchery lair hive)))
-                  (let ([bx (exact->inexact (hash-ref eb 'x -999.0))]
-                        [by (exact->inexact (hash-ref eb 'y -999.0))])
-                    (and (fl<= (fast-dist2d bx by ex-p8 ey-p8) 16.0)
-                         (> (fast-dist2d bx by enx-p8 eny-p8) 8.0)))))]
-          [main-any-cnt
-           (count (lambda (eb)
-                    (and (hash? eb)
-                         (let ([bx (exact->inexact (hash-ref eb 'x -999.0))]
-                               [by (exact->inexact (hash-ref eb 'y -999.0))])
-                           (fl<= (fast-dist2d bx by ex-p8 ey-p8) 18.0))))
-                  enemy-bldgs)])
-      (or main-non-th? (>= main-any-cnt 2))))
-  (define l82-enemy-nat-th-seen?
-    (for/or ([eb (in-list enemy-bldgs)])
-      (and (hash? eb)
-           (memq (fast-canonical-structure-sym (unit-type-sym eb))
-                 '(nexus command-center orbital-command planetary-fortress hatchery lair hive))
-           (fl<= (fast-dist2d (exact->inexact (hash-ref eb 'x -999.0))
-                              (exact->inexact (hash-ref eb 'y -999.0))
-                              enx-p8 eny-p8)
-                 10.0))))
-  (define l82-ally-saw-enemy-nat-unit?
-    (for/or ([u (in-list (or (l2-ctx-ally-units ctx) '()))])
-      (and (hash? u)
-           (fl<= (fast-dist2d (exact->inexact (hash-ref u 'x -999.0))
-                              (exact->inexact (hash-ref u 'y -999.0))
-                              enx-p8 eny-p8)
-                 15.0))))
-  (define l82-scouted-enemy-main-now?
-    (or (eq? (hash-ref obs 'scouted-enemy-main? #f) #t)
-        (eq? (hash-ref scout-st-p8 'visited-main? #f) #t)
-        l82-ally-saw-enemy-main-unit?
-        l82-enemy-main-bldg-seen?))
-  (define l82-scouted-enemy-choke-now?
-    (or (eq? (hash-ref obs 'scouted-enemy-choke? #f) #t)
-        (eq? (hash-ref scout-st-p8 'visited-nat? #f) #t)
-        l82-ally-saw-enemy-nat-unit?
-        l82-scouted-enemy-main-now?))
-  ;; Decide whether we actually have sufficient vision to classify this enemy race's wall:
-  ;; - Terran/Unknown: walls on high-ground main ramp -> MUST have real main-ramp vision (`l82-scouted-enemy-main-now?`)!
-  ;; - Protoss: if 2-base (`l82-enemy-nat-th-seen?`) or explicit `scouted-enemy-choke?`, natural scout suffices;
-  ;;            if 1-base (no natural Nexus seen), Protoss may wall main ramp -> require `l82-scouted-enemy-main-now?`!
-  ;; - Zerg: natural choke / main scout suffices.
-  (define l82-wall-vision-sufficient?
-    (cond
-      [(memq effective-enemy-race '(Terran Unknown Random))
-       l82-scouted-enemy-main-now?]
-      [(eq? effective-enemy-race 'Protoss)
-       (or l82-scouted-enemy-main-now?
-           (and l82-scouted-enemy-choke-now?
-                (or l82-enemy-nat-th-seen?
-                    (eq? (hash-ref obs 'scouted-enemy-choke? #f) #t))))]
-      [else
-       (or l82-scouted-enemy-choke-now? l82-scouted-enemy-main-now?)]))
   (define-values (l82-enemy-wall-assessment l82-enemy-wall-open?)
     (cond
       [l82-has-explicit-wall-key?
@@ -17902,64 +17886,78 @@
        (hash-set! wall-st-p8 'l82-enemy-wall-assessment raw-a)
        (hash-set! wall-st-p8 'l82-enemy-wall-open? raw-o)
        (values raw-a raw-o)]
-      [(and (<= frame 6720)
-            l82-wall-vision-sufficient?
-            (or l82-ally-saw-enemy-main-unit?
-                l82-ally-saw-enemy-nat-unit?
-                l82-enemy-main-bldg-seen?
-                l82-enemy-nat-th-seen?
-                (eq? (hash-ref obs 'scouted-enemy-choke? #f) #t)
-                (eq? (hash-ref obs 'scouted-enemy-main? #f) #t)
-                (not (hash-has-key? wall-st-p8 'l82-enemy-wall-open?))))
-       (define wobs
-         (hash-set* obs
-                    'frame frame
-                    'enemy-race effective-enemy-race
-                    'base-x base-x 'base-y base-y
-                    'enemy-x ex-p8 'enemy-y ey-p8
-                    'enemy-natural-x enx-p8 'enemy-natural-y eny-p8
-                    'ally-units (l2-ctx-ally-units ctx)
-                    'enemy-buildings enemy-bldgs
-                    'enemy-units enemy-units
-                    'scouted-enemy-choke? l82-scouted-enemy-choke-now?
-                    'scouted-enemy-main? l82-scouted-enemy-main-now?))
-       (define assmt (classify-enemy-wall-state wobs))
-       (define open? (enemy-wall-assessment->open? assmt))
-       (hash-set! wall-st-p8 'l82-enemy-wall-assessment assmt)
-       (hash-set! wall-st-p8 'l82-enemy-wall-open? open?)
-       (values assmt open?)]
       [(<= frame 6720)
-       (values (hash-ref wall-st-p8 'l82-enemy-wall-assessment #f)
-               (and (hash-ref wall-st-p8 'l82-enemy-wall-open? #f) #t))]
-      [else
-       (values #f #f)]))
-  ;; Loop 85 (Gaps A & B): Compute live OWM-backed proxy/1-base belief & 3-slot wall signals
-  ;; for `mirror-signals-ht` (`step-priority-macro-brain`), Protoss ShieldBattery, & Terran Bunker!
+       (define ex-p8 (exact->inexact (l2-ctx-enemy-x ctx)))
+       (define ey-p8 (exact->inexact (l2-ctx-enemy-y ctx)))
+       (define enx-p8 (exact->inexact (fast-finite-real (hash-ref obs 'enemy-natural-x (- ex-p8 16.0)) (- ex-p8 16.0))))
+       (define eny-p8 (exact->inexact (fast-finite-real (hash-ref obs 'enemy-natural-y (- ey-p8 16.0)) (- ey-p8 16.0))))
+       (define erx-p8 (hash-ref obs 'enemy-ramp-x #f))
+       (define ery-p8 (hash-ref obs 'enemy-ramp-y #f))
+       (define has-eramp-p8? (and (real? erx-p8) (real? ery-p8)))
+       (define erx-f8 (if has-eramp-p8? (exact->inexact erx-p8) ex-p8))
+       (define ery-f8 (if has-eramp-p8? (exact->inexact ery-p8) ey-p8))
+       (define ally-g-p8 (frame-perception-ally-all-grid fp-p8))
+       (define l82-ally-saw-enemy-main-unit?
+         (and (or (fp-grid-nearest ally-g-p8 ex-p8 ey-p8 12.0 #:include-bldgs? #f)
+                  (and has-eramp-p8? (fp-grid-nearest ally-g-p8 erx-f8 ery-f8 12.0 #:include-bldgs? #f))) #t))
+       (define l82-ally-saw-enemy-nat-unit?
+         (and (fp-grid-nearest ally-g-p8 enx-p8 eny-p8 15.0 #:include-bldgs? #f) #t))
+       (define-values (main-non-th? main-any-cnt l82-enemy-nat-th-seen?)
+         (for/fold ([mnt? #f] [mac 0] [nth? #f]) ([eb (in-list enemy-bldgs)])
+           (if (hash? eb)
+               (let* ([cs (fast-canonical-structure-sym (unit-type-sym eb))]
+                      [is-th? (and (memq cs '(nexus command-center orbital-command planetary-fortress hatchery lair hive)) #t)]
+                      [bx (exact->inexact (hash-ref eb 'x -999.0))]
+                      [by (exact->inexact (hash-ref eb 'y -999.0))]
+                      [d-main (fast-dist2d bx by ex-p8 ey-p8)]
+                      [d-nat (fast-dist2d bx by enx-p8 eny-p8)])
+                 (values (or mnt? (and (not is-th?) (fl<= d-main 16.0) (fl> d-nat 8.0)))
+                         (if (fl<= d-main 18.0) (add1 mac) mac)
+                         (or nth? (and is-th? (fl<= d-nat 10.0)))))
+               (values mnt? mac nth?))))
+       (define l82-enemy-main-bldg-seen? (or main-non-th? (>= main-any-cnt 2)))
+       (define l82-scouted-enemy-main-now?
+         (or (eq? (hash-ref obs 'scouted-enemy-main? #f) #t)
+             (eq? (hash-ref scout-st-p8 'visited-main? #f) #t)
+             l82-ally-saw-enemy-main-unit? l82-enemy-main-bldg-seen?))
+       (define l82-scouted-enemy-choke-now?
+         (or (eq? (hash-ref obs 'scouted-enemy-choke? #f) #t)
+             (eq? (hash-ref scout-st-p8 'visited-nat? #f) #t)
+             l82-ally-saw-enemy-nat-unit? l82-scouted-enemy-main-now?))
+       (define l82-wall-vision-sufficient?
+         (cond
+           [(memq effective-enemy-race '(Terran Unknown Random)) l82-scouted-enemy-main-now?]
+           [(eq? effective-enemy-race 'Protoss)
+            (or l82-scouted-enemy-main-now?
+                (and l82-scouted-enemy-choke-now?
+                     (or l82-enemy-nat-th-seen? (eq? (hash-ref obs 'scouted-enemy-choke? #f) #t))))]
+           [else (or l82-scouted-enemy-choke-now? l82-scouted-enemy-main-now?)]))
+       (if (and l82-wall-vision-sufficient?
+                (or l82-ally-saw-enemy-main-unit? l82-ally-saw-enemy-nat-unit?
+                    l82-enemy-main-bldg-seen? l82-enemy-nat-th-seen?
+                    (eq? (hash-ref obs 'scouted-enemy-choke? #f) #t)
+                    (eq? (hash-ref obs 'scouted-enemy-main? #f) #t)
+                    (not (hash-has-key? wall-st-p8 'l82-enemy-wall-open?))))
+           (let* ([wobs (hash-set* obs 'frame frame 'enemy-race effective-enemy-race
+                                   'base-x base-x 'base-y base-y 'enemy-x ex-p8 'enemy-y ey-p8
+                                   'enemy-natural-x enx-p8 'enemy-natural-y eny-p8
+                                   'ally-units (l2-ctx-ally-units ctx) 'enemy-buildings enemy-bldgs
+                                   'enemy-units enemy-units
+                                   'scouted-enemy-choke? l82-scouted-enemy-choke-now?
+                                   'scouted-enemy-main? l82-scouted-enemy-main-now?)]
+                  [assmt (classify-enemy-wall-state wobs)]
+                  [open? (enemy-wall-assessment->open? assmt)])
+             (hash-set! wall-st-p8 'l82-enemy-wall-assessment assmt)
+             (hash-set! wall-st-p8 'l82-enemy-wall-open? open?)
+             (values assmt open?))
+           (values (hash-ref wall-st-p8 'l82-enemy-wall-assessment #f)
+                   (and (hash-ref wall-st-p8 'l82-enemy-wall-open? #f) #t)))]
+      [else (values #f #f)]))
   (define owm-p8 (and rt-p8 (rt-opponent-world-model rt-p8)))
   (define l85-owm-hprod (if owm-p8 (owm-home-prod-count owm-p8) 0))
   (define l85-owm-htech (if owm-sum-p8 (owm-home-tech-count owm-p8) #f))
   (define l85-owm-smain?
-    (and (if owm-sum-p8
-             (owm-scouted-enemy-main? owm-p8)
-             (eq? (hash-ref obs 'scouted-enemy-main? #f) #t))
-         #t))
-  (define l85-vis-enemy-th-cnt
-    (count (lambda (eb)
-             (and (hash? eb)
-                  (memq (fast-canonical-structure-sym (unit-type-sym eb))
-                        '(hatchery lair hive nexus command-center orbital-command planetary-fortress))))
-           enemy-bldgs))
-  (define l85-vis-enemy-gas-cnt
-    (count (lambda (eb)
-             (and (hash? eb)
-                  (memq (fast-canonical-structure-sym (unit-type-sym eb))
-                        '(extractor refinery assimilator))))
-           enemy-bldgs))
-  (define l85-vis-ling-cnt
-    (count (lambda (e)
-             (and (hash? e)
-                  (eq? (fast-canonical-unit-sym (unit-type-sym e)) 'zergling)))
-           enemy-units))
+    (and (if owm-sum-p8 (owm-scouted-enemy-main? owm-p8) (eq? (hash-ref obs 'scouted-enemy-main? #f) #t)) #t))
   (define l85-confirmed-bases
     (max (if owm-sum-p8 (opponent-world-summary-confirmed-bases owm-sum-p8) 1)
          l85-vis-enemy-th-cnt))
@@ -18017,23 +18015,31 @@
                        [(<= frame 4500) 3601]
                        [(<= frame 6384) 4501]
                        [else 6385])]
-           [p-ec (if (< frame 3600)
-                     (count (lambda (e) (and (hash? e) (combat-unit-record? e))) enemy-units)
-                     0)]
-           [fresh (compute-bayesian-proxy-all-in-posterior
-                   #:prior 0.12
-                   #:home-production-count l85-owm-hprod
-                   #:expected-home-production p-exp
-                   #:enemy-natural-taken? (>= l85-confirmed-bases 2)
-                   #:scouted-enemy-main? l85-owm-smain?
-                   #:enemy-gas-count l85-confirmed-geysers
-                   #:frame p-fb
-                   #:proxy-bldg-spotted? (and (l2-ctx-forward-proxy-detected? ctx) #t)
-                   #:early-enemy-combat-count p-ec
-                   #:enemy-worker-deficit? #f
-                   #:home-tech-count l85-owm-htech
-                   #:early-pool-spotted? l85-early-pool?
-                   #:enemy-race effective-enemy-race)]
+           [p-ec l85-early-enemy-combat-cnt]
+           [proxy-k (vector effective-enemy-race l85-owm-hprod p-exp (>= l85-confirmed-bases 2)
+                            l85-owm-smain? l85-confirmed-geysers p-fb
+                            (and (l2-ctx-forward-proxy-detected? ctx) #t)
+                            p-ec l85-owm-htech l85-early-pool?)]
+           [cached-pp (hash-ref wall-st-p8 'l89-proxy-post-cache #f)]
+           [fresh
+            (if (and (pair? cached-pp) (equal? (car cached-pp) proxy-k))
+                (cdr cached-pp)
+                (let ([v (compute-bayesian-proxy-all-in-posterior
+                          #:prior 0.12
+                          #:home-production-count l85-owm-hprod
+                          #:expected-home-production p-exp
+                          #:enemy-natural-taken? (>= l85-confirmed-bases 2)
+                          #:scouted-enemy-main? l85-owm-smain?
+                          #:enemy-gas-count l85-confirmed-geysers
+                          #:frame p-fb
+                          #:proxy-bldg-spotted? (and (l2-ctx-forward-proxy-detected? ctx) #t)
+                          #:early-enemy-combat-count p-ec
+                          #:enemy-worker-deficit? #f
+                          #:home-tech-count l85-owm-htech
+                          #:early-pool-spotted? l85-early-pool?
+                          #:enemy-race effective-enemy-race)])
+                  (hash-set! wall-st-p8 'l89-proxy-post-cache (cons proxy-k v))
+                  v))]
            [prev-pp (exact->inexact (safe-finite-real (hash-ref prev-telemetry-ht 'proxy-all-in-posterior 0.12) 0.12))])
       (max fresh prev-pp)))
   (define l85-owm-rush-floor
@@ -18090,11 +18096,6 @@
                   'static-aa-count saa
                   'burrow-mine-count bm
                   'siege-zone-count sz))))
-  (define l86-vis-pf-cnt-p8
-    (count (lambda (eb)
-             (and (hash? eb)
-                  (eq? (fast-canonical-structure-sym (unit-type-sym eb)) 'planetary-fortress)))
-           enemy-bldgs))
   (define l86-static-ground-cnt (hash-ref l86-turtle-bd 'static-ground-count 0))
   (define l86-pf-cnt (max (hash-ref l86-turtle-bd 'pf-count 0) l86-vis-pf-cnt-p8))
   (define l86-static-aa-cnt (hash-ref l86-turtle-bd 'static-aa-count 0))
@@ -18102,15 +18103,23 @@
   (define l86-siege-zone-cnt (hash-ref l86-turtle-bd 'siege-zone-count 0))
   (define l86-static-def-cnt (+ l86-static-ground-cnt l86-pf-cnt l86-static-aa-cnt))
   (define l86-enemy-turtle-post
-    (compute-bayesian-enemy-turtle-posterior
-     #:static-ground-count l86-static-ground-cnt
-     #:pf-count l86-pf-cnt
-     #:static-aa-count l86-static-aa-cnt
-     #:burrow-mine-count l86-burrow-mine-cnt
-     #:siege-zone-count l86-siege-zone-cnt
-     #:enemy-bases l85-confirmed-bases
-     #:frame frame
-     #:rush-posterior l85-rush-prob))
+    (let* ([tk (vector l86-static-ground-cnt l86-pf-cnt l86-static-aa-cnt l86-burrow-mine-cnt
+                       l86-siege-zone-cnt l85-confirmed-bases (quotient frame 224)
+                       (inexact->exact (floor (* 20.0 l85-rush-prob))))]
+           [cached-tp (hash-ref wall-st-p8 'l89-turtle-post-cache #f)])
+      (if (and (pair? cached-tp) (equal? (car cached-tp) tk))
+          (cdr cached-tp)
+          (let ([v (compute-bayesian-enemy-turtle-posterior
+                    #:static-ground-count l86-static-ground-cnt
+                    #:pf-count l86-pf-cnt
+                    #:static-aa-count l86-static-aa-cnt
+                    #:burrow-mine-count l86-burrow-mine-cnt
+                    #:siege-zone-count l86-siege-zone-cnt
+                    #:enemy-bases l85-confirmed-bases
+                    #:frame frame
+                    #:rush-posterior l85-rush-prob)])
+            (hash-set! wall-st-p8 'l89-turtle-post-cache (cons tk v))
+            v))))
   (define l86-hexp-post
     (let ([obs-h (hash-ref obs 'hidden-expand-posterior #f)]
           [ws-h (hash-ref wall-st-p8 'l86-hidden-expand-posterior #f)]
@@ -18158,10 +18167,12 @@
        (* 256 (if l85-protoss-wall-needs-slot3? 1 0))))
   (define active-phys-refusals-p8
     (rt-active-physical-refusals rt-p8 frame (hash-ref obs 'wire-placement-refusals #f)))
+  (define fp-cache-sig-p8 (frame-perception-cache-signature fp-p8))
   (define macro-cache-ok?
     (and live-game?
          (> frame 60)
          (hash-empty? active-phys-refusals-p8)
+         (equal? (hash-ref wall-st-p8 'l89-fp-cache-sig #f) fp-cache-sig-p8)
          (equal? (hash-ref wall-st-p8 'l88-phys-refusals #f) active-phys-refusals-p8)
          (let* ([cf (vector-ref mc-cv 0)]
                 [base-ttl (if (< frame 2400) 13 29)]
@@ -18339,7 +18350,9 @@
                     #:total-adepts-produced l82-total-adepts-produced
                     #:total-zerglings-produced l82-total-zerglings-produced)]
                [in-prog-tech-etas-p8
-                (for/fold ([ht (hasheq)]) ([b (in-list (or (l2-ctx-ally-bldgs ctx) '()))])
+                (if (zero? (hash-count (frame-perception-ally-in-prog-counts fp-p8)))
+                    (hasheq)
+                    (for/fold ([ht (hasheq)]) ([b (in-list (or (l2-ctx-ally-bldgs ctx) '()))])
                   (if (hash? b)
                       (let* ([bp (exact->inexact (hash-ref b 'build-progress 1.0))]
                              [cs (fast-canonical-structure-sym (unit-type-sym b))])
@@ -18362,7 +18375,7 @@
                                   (hash-set ht cs eta)
                                   ht))
                             ht))
-                      ht))]
+                      ht)))]
                [md (step-priority-macro-brain
                     mw
                     #:arbiter-gas-override-count arb-gas-ov-cnt
@@ -18435,6 +18448,7 @@
             (vector-set! mc-cv 85 arb-fac-boost-active?)
             (hash-set! wall-st-p8 'l85-mc-key l85-mc-key-now)
             (hash-set! wall-st-p8 'l86-mc-key l86-mc-key-now)
+            (hash-set! wall-st-p8 'l89-fp-cache-sig fp-cache-sig-p8)
             (hash-set! wall-st-p8 'l88-phys-refusals active-phys-refusals-p8)
             (hash-set! wall-st-p8 'l82-mc-key
                        (+ (if l82-enemy-wall-open? 1 0)
@@ -19909,61 +19923,32 @@
         under-early-cheese?
         early-survival-crisis?
         zerg-early-pool-rush?))
-  ;; L22-P0-3 (`#28` ZvP Spire 7x drop) + L37-P0-2 (`#25/#73` ZvT Banshee mobile AA):
-  ;; Detect confirmed Banshees (even 1 visible or OWM-remembered) & `>= 2` StarportTechLabs
-  ;; alongside heavy/multi-unit air threats so Zerg rushes `Lair -> HydraDen/Spire` + Queens!
+  (define fp-zp1 (or (l2-ctx-fp ctx) (rt-ensure-frame-perception! (l2-ctx-rt ctx) (l2-ctx-obs ctx))))
   (define zerg-owm-sum-p1
     (let ([rt1 (l2-ctx-rt ctx)])
       (and rt1 (opponent-world-model-last-summary (rt-opponent-world-model rt1)))))
   (define zerg-owm-kc-p1 (and zerg-owm-sum-p1 (opponent-world-summary-known-unit-counts zerg-owm-sum-p1)))
   (define zerg-owm-bc-p1 (and zerg-owm-sum-p1 (opponent-world-summary-known-bldg-counts zerg-owm-sum-p1)))
   (define-values (zerg-real-anti-air-threat? zerg-banshee-air-threat? zerg-heavy-cap-air-threat?)
-       (let ([real-air-units 0]
-             [heavy-air-units 0]
-             [banshee-units 0]
-             [transport-air-units 0])
-         (for ([e (in-list enemy-units)])
-           (define et (fast-canonical-unit-sym (unit-type-sym e)))
-           (case et
-             [(mutalisk void-ray voidray carrier tempest battlecruiser brood-lord broodlord colossus)
-              (set! real-air-units (add1 real-air-units))
-              (set! heavy-air-units (add1 heavy-air-units))]
-             [(banshee)
-              (set! banshee-units (add1 banshee-units))
-              (set! real-air-units (add1 real-air-units))]
-             [(oracle phoenix liberator liberator-ag viking viking-fighter)
-              (set! real-air-units (add1 real-air-units))]
-             [(medivac warp-prism warp-prism-phasing)
-              (set! transport-air-units (add1 transport-air-units))]))
-         (define owm-banshees (if (hash? zerg-owm-kc-p1) (hash-ref zerg-owm-kc-p1 'banshee 0) 0))
-         (define owm-heavy-air
-           (if (hash? zerg-owm-kc-p1)
-               (+ (hash-ref zerg-owm-kc-p1 'battlecruiser 0)
-                  (hash-ref zerg-owm-kc-p1 'carrier 0)
-                  (hash-ref zerg-owm-kc-p1 'tempest 0)
-                  (hash-ref zerg-owm-kc-p1 'void-ray 0)
-                  (hash-ref zerg-owm-kc-p1 'voidray 0)
-                  (hash-ref zerg-owm-kc-p1 'brood-lord 0)
-                  (hash-ref zerg-owm-kc-p1 'broodlord 0)
-                  (hash-ref zerg-owm-kc-p1 'mutalisk 0))
-               0))
-         (define vis-sptl-cnt
-           (for/sum ([eb (in-list enemy-bldgs)])
-             (if (memq (fast-canonical-structure-sym (unit-type-sym eb)) '(starport-techlab starport-tech-lab)) 1 0)))
-         (define owm-sptl-cnt
-           (if (hash? zerg-owm-bc-p1)
-               (+ (hash-ref zerg-owm-bc-p1 'starport-techlab 0)
-                  (hash-ref zerg-owm-bc-p1 'starport-tech-lab 0))
-               0))
-         ;; Loop 68B: Exclude a lone `starport-techlab` (common Bio-Tank+Medivac+Raven opening)
-         ;; from generic `air-tech-bldgs` so it never triggers Spire + Corruptors starving Roaches;
-         ;; `>= 2` StarportTechLabs or any live/OWM Banshee still sets `banshee-threat?` below!
-         (define air-tech-bldgs
-           (for/sum ([eb (in-list enemy-bldgs)])
-             (if (memq (fast-canonical-structure-sym (unit-type-sym eb))
-                       '(stargate fleet-beacon spire greater-spire fusion-core))
-                 1
-                 0)))
+       (let* ([heavy-syms '(mutalisk void-ray voidray carrier tempest battlecruiser brood-lord broodlord colossus)]
+              [heavy-air-units (for/sum ([s (in-list heavy-syms)]) (fp-enemy-count fp-zp1 s))]
+              [banshee-units (fp-enemy-count fp-zp1 'banshee)]
+              [real-air-units (+ heavy-air-units banshee-units
+                                 (for/sum ([s (in-list '(oracle phoenix liberator liberator-ag viking viking-fighter))])
+                                   (fp-enemy-count fp-zp1 s)))]
+              [transport-air-units (+ (fp-enemy-count fp-zp1 'medivac) (fp-enemy-count fp-zp1 'warp-prism)
+                                      (fp-enemy-count fp-zp1 'warp-prism-phasing))]
+              [owm-banshees (if (hash? zerg-owm-kc-p1) (hash-ref zerg-owm-kc-p1 'banshee 0) 0)]
+              [owm-heavy-air (if (hash? zerg-owm-kc-p1)
+                                 (for/sum ([s (in-list '(battlecruiser carrier tempest void-ray voidray brood-lord broodlord mutalisk))])
+                                   (hash-ref zerg-owm-kc-p1 s 0))
+                                 0)]
+              [vis-sptl-cnt (+ (fp-enemy-count fp-zp1 'starport-techlab) (fp-enemy-count fp-zp1 'starport-tech-lab))]
+              [owm-sptl-cnt (if (hash? zerg-owm-bc-p1)
+                                (+ (hash-ref zerg-owm-bc-p1 'starport-techlab 0) (hash-ref zerg-owm-bc-p1 'starport-tech-lab 0))
+                                0)]
+              [air-tech-bldgs (for/sum ([s (in-list '(stargate fleet-beacon spire greater-spire fusion-core))])
+                                (fp-enemy-count fp-zp1 s))])
          (define banshee-threat?
            (and live-game?
                 (or (> banshee-units 0)
@@ -20146,21 +20131,10 @@
          (or brain-sched-pool-now?
              (and (eq? effective-enemy-race 'Zerg)
                   (< frame 2016)))))
-  ;; L23-P0-3 (`#34 ZvZ` 12-Pool Wave-2 Hold): Mirror Brain's ZvZ early-rush hold in L2 —
-  ;; under active <4:00 ZvZ early Ling pressure, do NOT spend 300M on Hatchery #2 until
-  ;; >= 10 Zerglings AND (1 Queen or 1 Spine Crawler) are out to beat both wave 1 and wave 2!
   (define zvz-early-ling-rush-active?
-    (and live-game?
-         (eq? effective-enemy-race 'Zerg)
-         (< frame 5376)
-         (or early-survival-crisis?
-             under-base-attack?
-             (l2-enemy-early-pool-detected? ctx)
-             (>= (count (lambda (e)
-                          (and (hash? e)
-                               (eq? (fast-canonical-unit-sym (unit-type-sym e)) 'zergling)))
-                        enemy-units)
-                 4))))
+    (and live-game? (eq? effective-enemy-race 'Zerg) (< frame (SC2-SECONDS->FRAMES 240.0))
+         (or early-survival-crisis? under-base-attack? (l2-enemy-early-pool-detected? ctx)
+             (>= (fp-enemy-count (or (l2-ctx-fp ctx) (rt-ensure-frame-perception! (l2-ctx-rt ctx) (l2-ctx-obs ctx))) 'zergling) 4))))
   (define zvz-early-ling-rush-hold-hatch2?
     (and zvz-early-ling-rush-active?
          (< (length hatcheries) 2)
@@ -20928,15 +20902,8 @@
   ;; Roach frontline (`v2 ZvZ` 31% Ravager -> Pro 7% Ravager / 70% Roach!).
   (define zvz-enemy-lurker-or-spine?
     (and (eq? effective-enemy-race 'Zerg)
-         (or (ormap (lambda (e)
-                      (and (hash? e)
-                           (memq (fast-canonical-unit-sym (unit-type-sym e))
-                                 '(lurker lurker-burrowed lurker-mp lurker-mp-burrowed))))
-                    enemy-units)
-             (ormap (lambda (eb)
-                      (and (hash? eb)
-                           (eq? (fast-canonical-structure-sym (unit-type-sym eb)) 'spine-crawler)))
-                    enemy-bldgs))))
+         (let ([fp-zl (or (l2-ctx-fp ctx) (rt-ensure-frame-perception! (l2-ctx-rt ctx) (l2-ctx-obs ctx)))])
+           (> (+ (fp-enemy-count fp-zl 'lurker) (fp-enemy-count fp-zl 'lurker-burrowed) (fp-enemy-count fp-zl 'spine-crawler)) 0))))
   (define zvz-home-doorstep-bile-breach?
     (and (eq? effective-enemy-race 'Zerg)
          (or (ormap (lambda (eb)
@@ -20994,7 +20961,18 @@
                           (< (l2-ctx-gas ctx) 175)
                           (not zvz-home-doorstep-bile-breach?)))
                 (>= (- (l2-ctx-minerals ctx) zerg-spire-res-min) (sc2-min-cost 'ravager))
-                (>= (- (l2-ctx-gas ctx) zerg-spire-res-gas) (sc2-gas-cost 'ravager))
+                (>= (- (l2-ctx-gas ctx)
+                       (+ zerg-spire-res-gas
+                          (if (and (memq 'hive ready-bldg-types)
+                                   (not zvz-home-doorstep-bile-breach?)
+                                   (< (+ (l2-unit-count ctx 'viper)
+                                         (order-ledger-pending-count-for-type oledger 'viper frame))
+                                      3)
+                                   (or (l2-ctx-enemy-heavy-ground-siege? ctx)
+                                       (l2-plan-wants-now? ctx 'viper)))
+                              (sc2-gas-cost 'viper)
+                              0)))
+                    (sc2-gas-cost 'ravager))
                 (or (not live-game?)
                     (< (l2-unit-count ctx 'ravager) zerg-live-ravager-cap))
                 (or crisis-tech-upgrade-deferral?
@@ -21158,6 +21136,36 @@
   (define zerg-spire-res-gas (l2-ctx-zerg-spire-res-gas ctx))
   (define zerg-spire-res-min (l2-ctx-zerg-spire-res-min ctx))
   (define zerg-vs-tp-or-fog-floor (l2-ctx-zerg-vs-tp-or-fog-floor ctx))
+  (define fp-zp3 (or (l2-ctx-fp ctx) (rt-ensure-frame-perception! (l2-ctx-rt ctx) (l2-ctx-obs ctx))))
+  (define zerg-p3-owm-sum
+    (let ([rt3 (l2-ctx-rt ctx)])
+      (and rt3 (opponent-world-model-last-summary (rt-opponent-world-model rt3)))))
+  (define zerg-p3-owm-kc (and zerg-p3-owm-sum (opponent-world-summary-known-unit-counts zerg-p3-owm-sum)))
+  (define zerg-p3-tank-cnt
+    (max (+ (fp-enemy-count fp-zp3 'siege-tank) (fp-enemy-count fp-zp3 'siege-tank-sieged))
+         (if (hash? zerg-p3-owm-kc)
+             (+ (hash-ref zerg-p3-owm-kc 'siege-tank 0) (hash-ref zerg-p3-owm-kc 'siege-tank-sieged 0))
+             0)))
+  (define zerg-p3-lib-cnt
+    (max (+ (fp-enemy-count fp-zp3 'liberator) (fp-enemy-count fp-zp3 'liberator-ag))
+         (if (hash? zerg-p3-owm-kc)
+             (+ (hash-ref zerg-p3-owm-kc 'liberator 0) (hash-ref zerg-p3-owm-kc 'liberator-ag 0))
+             0)))
+  (define zerg-anti-tank-siege?
+    (or (>= zerg-p3-tank-cnt 3)
+        (>= (+ zerg-p3-tank-cnt zerg-p3-lib-cnt) 4)))
+  (define zerg-viper-target
+    (if (or zerg-anti-tank-siege? enemy-heavy-ground-siege? (>= eff-phase-supply 130)) 3 2))
+  (define (zerg-viper-reserve-needed?)
+    (and (memq 'hive ready-bldg-types)
+         (not zerg-heavy-cap-air-threat?)
+         (< (+ (l2-unit-count ctx 'viper)
+               (order-ledger-pending-count-for-type (l2-ctx-oledger ctx) 'viper frame))
+            zerg-viper-target)
+         (or zerg-anti-tank-siege?
+             enemy-heavy-ground-siege?
+             (l2-plan-wants-now? ctx 'viper)
+             (and live-game? (>= live-army-supply 34)))))
   (when (or (memq 'lair ready-bldg-types) (memq 'hive ready-bldg-types))
        (define p3-brain-wants-spire?
          (and (or (not live-game?)
@@ -21165,8 +21173,9 @@
                   zerg-cap-air-scouted-no-defer?
                   (memq 'hive ready-bldg-types)
                   (l2-building-present-or-pending? ctx 'hive)
-                  (and (not (eq? effective-enemy-race 'Terran))
-                       (>= (length hatcheries) 3)))
+                  (and (>= (length hatcheries) 3)
+                       (or (not (eq? effective-enemy-race 'Terran))
+                           zerg-anti-tank-siege?)))
               (or (eq? (l2-ctx-prio-saving-for-sym ctx) 'spire)
                   (and (macro-brain-decision? (l2-ctx-macro-decision ctx))
                        (not (not (memq 'spire (macro-brain-decision-scheduled-ids (l2-ctx-macro-decision ctx)))))))))
@@ -21402,6 +21411,9 @@
             (l2-emit-research-verified! ctx 'anabolic-synthesis)]))
        (when (and (memq 'hydralisk-den ready-bldg-types)
                   (not zerg-saving-for-expand?)
+                  (not (and live-game? zerg-anti-tank-siege?
+                            (not (l2-building-present-or-pending? ctx 'hive))
+                            (memq (l2-ctx-prio-saving-for-sym ctx) '(infestation-pit hive spire greater-spire))))
                   (not (l2-building-present-or-pending? ctx 'lurker-den))
                   (l2-save-cancel-rebuild-ready? ctx 'lurker-den 60)
                   (>= (l2-ctx-minerals ctx) (sc2-min-cost 'lurker-den))
@@ -21651,10 +21663,13 @@
          (l2-emit! ctx (list 'cast ov-id 'spawn-changeling enemy-x enemy-y))))
   (cond
        [(memq 'lurker-den ready-bldg-types)
-        (when (or (not live-game?)
-                  (and (not zerg-saving-for-expand?)
-                       (< (l2-unit-count ctx 'lurker) 8)
-                       (l2-can-spend-by-priority? ctx 'lurker 'combat-unit)))
+        (define vr-lurk? (zerg-viper-reserve-needed?))
+        (when (and (or (not live-game?)
+                       (and (not zerg-saving-for-expand?)
+                            (< (l2-unit-count ctx 'lurker) 8)
+                            (l2-can-spend-by-priority? ctx 'lurker 'combat-unit)))
+                   (>= (- (l2-ctx-minerals ctx) (if vr-lurk? (sc2-min-cost 'viper) 0)) (sc2-min-cost 'lurker))
+                   (>= (- (l2-ctx-gas ctx) (if vr-lurk? (sc2-gas-cost 'viper) 0)) (sc2-gas-cost 'lurker)))
           (l2-emit-unit-morph-verified! ctx 'lurker 'hydralisk 1))]
        [(and (not live-game?)
              (memq 'spire ready-bldg-types)
@@ -21690,15 +21705,6 @@
                 zerg-larva-mineral-surplus-ok?
                 (>= live-army-supply (max 4.0 zerg-vs-tp-or-fog-floor)))
             (>= live-army-supply 4.0)))
-  (define zerg-p3-owm-sum
-    (let ([rt3 (l2-ctx-rt ctx)])
-      (and rt3 (opponent-world-model-last-summary (rt-opponent-world-model rt3)))))
-  (define zerg-p3-owm-kc (and zerg-p3-owm-sum (opponent-world-summary-known-unit-counts zerg-p3-owm-sum)))
-  ;; Loop 63 + 63B Bug #3B (Peaceful Zerg 2:30-4:30 Drone-vs-Ling/Roach Larva Tempo):
-  ;; Scope to HOME threat (no visible enemy combat unit <= 40t of Main/Nat, 0 threat supply,
-  ;; no base-attack/cheese/proxy/worker-rush) so distant scouted armies never flip peaceful
-  ;; opening macro off; keep Drone batch at 4, bypass non-essential BO reserves < 4:00 (< 34w),
-  ;; cap safety Lings at 4 (6 ZvZ) batch 2, and cap peaceful Roaches at <= 2!
   (define zerg-p3-nat-x (l2-ctx-nat-x ctx))
   (define zerg-p3-nat-y (l2-ctx-nat-y ctx))
   (define zerg-enemy-combat-near-home?
@@ -21762,31 +21768,14 @@
             (< (l2-ctx-minerals ctx) (+ (sc2-min-cost 'spawning-pool) (sc2-min-cost 'drone)))))
   ;; L37-P0-2 (`#34` ZvT Bio -> 0 Banelings): Compute heavy-bio Baneling demand BEFORE Drone
   ;; training so urgent Banelings (`25M/25G`, 0 Larva) morph immediately vs >= 10 visible / >= 18 OWM Marines!
-  (define zerg-vis-marine-cnt
-    (count (lambda (e)
-             (and (hash? e)
-                  (memq (fast-canonical-unit-sym (unit-type-sym e)) '(marine zealot))))
-           enemy-units))
+  (define zerg-vis-marine-cnt (+ (fp-enemy-count fp-zp3 'marine) (fp-enemy-count fp-zp3 'zealot)))
   (define zerg-owm-marine-cnt
     (if (hash? zerg-p3-owm-kc)
-        (+ (hash-ref zerg-p3-owm-kc 'marine 0)
-           (hash-ref zerg-p3-owm-kc 'zealot 0))
+        (+ (hash-ref zerg-p3-owm-kc 'marine 0) (hash-ref zerg-p3-owm-kc 'zealot 0))
         0))
-  ;; L50-W1 (`#1192`/`#1201`) + L53-W2-3 (`#001 ZvZ` Stale Early-Ling OWM Guard):
-  ;; Gate Baneling morphs on enemy Light ground presence (`>= 4` Marines/Zealots/Zerglings/
-  ;; Hydralisks/Adepts), AND in ZvZ suppress stale lifetime OWM `zergling` counts once
-  ;; opponent has transitioned to Roach/Ravager (`>= 8`) and visible Zerglings `< 12`!
-  (define zerg-vis-zergling-cnt
-    (count (lambda (e)
-             (and (hash? e)
-                  (eq? (fast-canonical-unit-sym (unit-type-sym e)) 'zergling)))
-           enemy-units))
+  (define zerg-vis-zergling-cnt (fp-enemy-count fp-zp3 'zergling))
   (define zerg-enemy-roach-ravager-cnt
-    (max (count (lambda (e)
-                  (and (hash? e)
-                       (memq (fast-canonical-unit-sym (unit-type-sym e))
-                             '(roach roach-burrowed ravager))))
-                enemy-units)
+    (max (+ (fp-enemy-count fp-zp3 'roach) (fp-enemy-count fp-zp3 'roach-burrowed) (fp-enemy-count fp-zp3 'ravager))
          (if (hash? zerg-p3-owm-kc)
              (+ (hash-ref zerg-p3-owm-kc 'roach 0)
                 (hash-ref zerg-p3-owm-kc 'roach-burrowed 0)
@@ -21797,11 +21786,7 @@
          (>= zerg-enemy-roach-ravager-cnt 8)
          (< zerg-vis-zergling-cnt 12)))
   (define zerg-vis-light-gnd-cnt
-    (count (lambda (e)
-             (and (hash? e)
-                  (memq (fast-canonical-unit-sym (unit-type-sym e))
-                        '(marine zealot zergling hydralisk adept))))
-           enemy-units))
+    (+ zerg-vis-marine-cnt zerg-vis-zergling-cnt (fp-enemy-count fp-zp3 'hydralisk) (fp-enemy-count fp-zp3 'adept)))
   (define zerg-owm-light-gnd-cnt
     (if (hash? zerg-p3-owm-kc)
         (+ (hash-ref zerg-p3-owm-kc 'marine 0)
@@ -22018,9 +22003,9 @@
   (define zvt-heavy-air-crisis?
     (and live-game?
          (eq? effective-enemy-race 'Terran)
-         (let* ([vis-ban (count (lambda (e) (and (hash? e) (eq? (fast-canonical-unit-sym (unit-type-sym e)) 'banshee))) enemy-units)]
-                [vis-bc  (count (lambda (e) (and (hash? e) (eq? (fast-canonical-unit-sym (unit-type-sym e)) 'battlecruiser))) enemy-units)]
-                [vis-lib (count (lambda (e) (and (hash? e) (memq (fast-canonical-unit-sym (unit-type-sym e)) '(liberator liberator-ag)))) enemy-units)]
+         (let* ([vis-ban (fp-enemy-count fp-zp3 'banshee)]
+                [vis-bc  (fp-enemy-count fp-zp3 'battlecruiser)]
+                [vis-lib (+ (fp-enemy-count fp-zp3 'liberator) (fp-enemy-count fp-zp3 'liberator-ag))]
                 [owm-ban (if (hash? zerg-p3-owm-kc) (hash-ref zerg-p3-owm-kc 'banshee 0) 0)]
                 [owm-bc  (if (hash? zerg-p3-owm-kc) (hash-ref zerg-p3-owm-kc 'battlecruiser 0) 0)]
                 [owm-lib (if (hash? zerg-p3-owm-kc) (+ (hash-ref zerg-p3-owm-kc 'liberator 0) (hash-ref zerg-p3-owm-kc 'liberator-ag 0)) 0)])
@@ -22053,6 +22038,8 @@
                (not zerg-holding-for-aa-spire?)
                (or (not zerg-holding-for-aa-corruptor?)
                    (>= (- (l2-ctx-gas ctx) zerg-spire-res-gas) (sc2-gas-cost 'hydralisk)))
+               (or (not (and zerg-anti-tank-siege? (zerg-viper-reserve-needed?)))
+                   (>= (- (l2-ctx-gas ctx) (+ zerg-spire-res-gas (sc2-gas-cost 'viper))) (sc2-gas-cost 'hydralisk)))
                (< (l2-unit-count ctx 'hydralisk) zvt-hydra-cap)
                (zvt-hydra-frontline-ok?))
       (l2-try-train-unit! ctx 'hydralisk 'larva 4 #:respect-bo-reserve? zerg-holding-for-aa-corruptor?)))
@@ -22062,6 +22049,9 @@
              (or (not live-game?) zerg-enemy-light-ground-present?)
              (< (l2-unit-count ctx 'baneling)
                 (max 4 (quotient (max 1 (l2-unit-count ctx 'zergling)) 2)))
+             (or (not (zerg-viper-reserve-needed?))
+                 (and (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'viper)) (sc2-min-cost 'baneling))
+                      (>= (- (l2-ctx-gas ctx) (sc2-gas-cost 'viper)) (sc2-gas-cost 'baneling))))
              (l2-can-spend-by-priority? ctx 'baneling 'combat-unit))
     (l2-emit-unit-morph-verified! ctx 'baneling 'zergling 0))
   (unless zerg-saving-for-expand?
@@ -22084,25 +22074,35 @@
                     (>= (l2-ctx-minerals ctx) (sc2-min-cost 'mutalisk))
                     (>= (l2-ctx-gas ctx) (sc2-gas-cost 'mutalisk)))
            (l2-try-train-unit! ctx 'mutalisk 'larva 4)))
+       ;; T3 Hive Caster: Viper (Blinding Cloud / Abduct / Parasitic Bomb) + 100M/200G reserve for < 3 Vipers
+       (when (and (memq 'hive ready-bldg-types)
+                  (< (+ (l2-unit-count ctx 'viper)
+                        (order-ledger-pending-count-for-type (l2-ctx-oledger ctx) 'viper frame))
+                     zerg-viper-target)
+                  (or (l2-plan-wants-now? ctx 'viper)
+                      zerg-anti-tank-siege?
+                      enemy-heavy-ground-siege?
+                      (and live-game? (>= live-army-supply 34)))
+                  (>= (l2-ctx-minerals ctx) (sc2-min-cost 'viper))
+                  (>= (l2-ctx-gas ctx) (sc2-gas-cost 'viper)))
+         (l2-try-train-unit! ctx 'viper 'larva 4 #:respect-bo-reserve? (not zerg-anti-tank-siege?)))
+       (define hold-viper-res? (zerg-viper-reserve-needed?))
+       (define zerg-viper-res-min (if hold-viper-res? (sc2-min-cost 'viper) 0))
+       (define zerg-viper-res-gas (if hold-viper-res? (sc2-gas-cost 'viper) 0))
        (define brood-lord-corruptor-target
          (if (or enemy-heavy-ground-siege? (memq 'greater-spire ready-bldg-types)) 5 3))
        ;; T3 Air Siege: Corruptor -> Brood Lord when Greater Spire is ready or morphing (`< 8` cap, `#89` [UNCOVERED-Z3])
        (when (and (or (memq 'greater-spire ready-bldg-types)
                       (l2-building-present-or-pending? ctx 'greater-spire))
                   (< (l2-unit-count ctx 'brood-lord) 8))
-         (when (< (l2-unit-count ctx 'corruptor) brood-lord-corruptor-target)
+         (when (and (< (l2-unit-count ctx 'corruptor) brood-lord-corruptor-target)
+                    (>= (- (l2-ctx-minerals ctx) zerg-viper-res-min) (sc2-min-cost 'corruptor))
+                    (>= (- (l2-ctx-gas ctx) zerg-viper-res-gas) (sc2-gas-cost 'corruptor)))
            (l2-try-train-unit! ctx 'corruptor 'larva 4 #:respect-bo-reserve? #t))
-         (when (memq 'greater-spire ready-bldg-types)
+         (when (and (memq 'greater-spire ready-bldg-types)
+                    (>= (- (l2-ctx-minerals ctx) zerg-viper-res-min) (sc2-min-cost 'brood-lord))
+                    (>= (- (l2-ctx-gas ctx) zerg-viper-res-gas) (sc2-gas-cost 'brood-lord)))
            (l2-emit-unit-morph-verified! ctx 'brood-lord 'corruptor 2)))
-       ;; T3 Hive Caster: Viper (Blinding Cloud / Abduct / Parasitic Bomb)
-       (when (and (memq 'hive ready-bldg-types)
-                  (< (l2-unit-count ctx 'viper) (if (>= eff-phase-supply 130) 3 2))
-                  (or (l2-plan-wants-now? ctx 'viper)
-                      enemy-heavy-ground-siege?
-                      (and live-game? (>= live-army-supply 34)))
-                  (>= (l2-ctx-minerals ctx) (sc2-min-cost 'viper))
-                  (>= (l2-ctx-gas ctx) (sc2-gas-cost 'viper)))
-         (l2-try-train-unit! ctx 'viper 'larva 4 #:respect-bo-reserve? #t))
        ;; T3 Frontline: Ultralisk (`ultralisk-cavern` protects `200G` ahead of Hydra drain, `#89` [UNCOVERED-Z3])
        (define hold-ultra-gas?
          (and live-game?
@@ -22112,11 +22112,12 @@
               (< (l2-unit-count ctx 'ultralisk) 6)
               (not zerg-real-anti-air-threat?)))
        (define zerg-ultra-res-gas
-         (if hold-ultra-gas? (sc2-gas-cost 'ultralisk) 0))
+         (+ (if hold-ultra-gas? (sc2-gas-cost 'ultralisk) 0) zerg-viper-res-gas))
+       (define zerg-eff-spire-res-min (+ zerg-spire-res-min zerg-viper-res-min))
        (when (and (memq 'ultralisk-cavern ready-bldg-types)
                   (< (l2-unit-count ctx 'ultralisk) 8)
-                  (>= (l2-ctx-minerals ctx) (sc2-min-cost 'ultralisk))
-                  (>= (l2-ctx-gas ctx) (sc2-gas-cost 'ultralisk))
+                  (>= (- (l2-ctx-minerals ctx) zerg-viper-res-min) (sc2-min-cost 'ultralisk))
+                  (>= (- (l2-ctx-gas ctx) zerg-viper-res-gas) (sc2-gas-cost 'ultralisk))
                   (or (l2-can-spend-by-priority? ctx 'ultralisk 'combat-unit)
                       (and live-game? (< (l2-unit-count ctx 'ultralisk) 4))))
          (l2-try-train-unit! ctx 'ultralisk 'larva 4 #:respect-bo-reserve? #t))
@@ -22125,7 +22126,7 @@
                   (< (l2-unit-count ctx 'infestor) 2)
                   (or (l2-plan-wants-now? ctx 'infestor)
                       (and live-game? (>= live-army-supply 50)))
-                  (>= (l2-ctx-minerals ctx) (sc2-min-cost 'infestor))
+                  (>= (- (l2-ctx-minerals ctx) zerg-viper-res-min) (sc2-min-cost 'infestor))
                   (>= (- (l2-ctx-gas ctx) zerg-ultra-res-gas) (sc2-gas-cost 'infestor)))
          (l2-try-train-unit! ctx 'infestor 'larva 4 #:respect-bo-reserve? #t))
        (define zerg-aa-tech-ready?
@@ -22248,14 +22249,14 @@
            (if (or (< cur-roaches 8) (and live-game? (>= (l2-ctx-gas ctx) 50)))
                (sc2-min-cost 'roach)
                200))
-         (define eff-ultra-gas (if (and live-game? (< cur-roaches 4)) 0 zerg-ultra-res-gas))
+         (define eff-ultra-gas (if (and live-game? (< cur-roaches 4)) zerg-viper-res-gas zerg-ultra-res-gas))
          (when (and (memq 'roach-warren ready-bldg-types)
                     zerg-ground-threats-exist?
                     (not zerg-p3-air-suppress-ground-gas?)
                     (not (and zerg-real-anti-air-threat?
                               (not zerg-aa-tech-ready?)
                               (< (l2-ctx-gas ctx) 150)))
-                    (>= (- (l2-ctx-minerals ctx) zerg-spire-res-min) min-floor)
+                    (>= (- (l2-ctx-minerals ctx) zerg-eff-spire-res-min) min-floor)
                     (>= (- (l2-ctx-gas ctx) (+ eff-ultra-gas zerg-spire-res-gas)) (sc2-gas-cost 'roach))
                     (or (not live-game?) (< cur-roaches 24))
                     (or (< cur-roaches 4)
@@ -22320,6 +22321,7 @@
                      (l2-can-spend-by-priority? ctx 'mutalisk 'combat-unit))
             (l2-try-train-unit! ctx 'mutalisk 'larva 4 #:respect-bo-reserve? #t))
           (when (and (memq 'hydralisk-den ready-bldg-types)
+                     (>= (- (l2-ctx-minerals ctx) zerg-viper-res-min) (sc2-min-cost 'hydralisk))
                      (>= (- (l2-ctx-gas ctx)
                             (+ zerg-ultra-res-gas
                                (if (l2-ctx-zerg-holding-for-aa-corruptor? ctx) zerg-spire-res-gas 0)))
@@ -22338,7 +22340,7 @@
                      (or zerg-mineral-dump? (l2-can-spend-by-priority? ctx 'zergling 'combat-unit)))
             (l2-try-train-unit! ctx 'zergling 'larva (if zerg-mineral-dump? 6 4) #:respect-bo-reserve? (not zerg-mineral-dump?)))]
          [(and (memq 'hydralisk-den ready-bldg-types)
-               (>= (- (l2-ctx-minerals ctx) zerg-spire-res-min) (sc2-min-cost 'hydralisk))
+               (>= (- (l2-ctx-minerals ctx) zerg-eff-spire-res-min) (sc2-min-cost 'hydralisk))
                (>= (- (l2-ctx-gas ctx) (+ zerg-ultra-res-gas zerg-spire-res-gas)) (sc2-gas-cost 'hydralisk)))
           (when (and (or (not live-game?)
                          (< (l2-unit-count ctx 'hydralisk) zvt-hydra-std-cap))
@@ -22359,8 +22361,8 @@
                                   (>= (l2-ctx-minerals ctx) 200)
                                   (< (l2-ctx-gas ctx) (sc2-gas-cost 'hydralisk)))
                               (< (l2-unit-count ctx 'roach) 20)))
-                     (>= (- (l2-ctx-minerals ctx) zerg-spire-res-min) (sc2-min-cost 'roach))
-                     (>= (- (l2-ctx-gas ctx) (+ (if (< (l2-unit-count ctx 'roach) 4) 0 zerg-ultra-res-gas) zerg-spire-res-gas)) (sc2-gas-cost 'roach))
+                     (>= (- (l2-ctx-minerals ctx) zerg-eff-spire-res-min) (sc2-min-cost 'roach))
+                     (>= (- (l2-ctx-gas ctx) (+ (if (< (l2-unit-count ctx 'roach) 4) zerg-viper-res-gas zerg-ultra-res-gas) zerg-spire-res-gas)) (sc2-gas-cost 'roach))
                      (or (< (l2-unit-count ctx 'roach) 4)
                          (and live-game? (>= (l2-ctx-gas ctx) 50))
                          (l2-can-spend-by-priority? ctx 'roach 'combat-unit)))
@@ -22382,17 +22384,14 @@
                          (< (l2-ctx-gas ctx) 150)))
                (or (not zerg-early-peaceful-drone-tempo?)
                    (< (l2-unit-count ctx 'roach) 2))
-               (>= (- (l2-ctx-minerals ctx) zerg-spire-res-min) (sc2-min-cost 'roach))
+               (>= (- (l2-ctx-minerals ctx) zerg-eff-spire-res-min) (sc2-min-cost 'roach))
                (or (and (not zerg-p3-air-suppress-ground-gas?)
-                        (>= (- (l2-ctx-gas ctx) (+ (if (< (l2-unit-count ctx 'roach) 4) 0 zerg-ultra-res-gas) zerg-spire-res-gas))
+                        (>= (- (l2-ctx-gas ctx) (+ (if (< (l2-unit-count ctx 'roach) 4) zerg-viper-res-gas zerg-ultra-res-gas) zerg-spire-res-gas))
                             (sc2-gas-cost 'roach)))
-                   ;; Loop 67B Phase D + Loop 73 B3: Enter gas-deficit `#:alternatives` cascade (`roach` -> `'zergling`)
-                   ;; at `>= 500M`, `< 25` effective gas (after Spire/Ultra reserves), and `>= 2` larvae so Spire/AA gas
-                   ;; reservation never freezes Larva spend while keeping reserved gas 100% untouched!
                    (zerg-gas-deficit-ling-overflow?)))
           (define roach-eff-gas-ok?
             (and (not zerg-p3-air-suppress-ground-gas?)
-                 (>= (- (l2-ctx-gas ctx) (+ (if (< (l2-unit-count ctx 'roach) 4) 0 zerg-ultra-res-gas) zerg-spire-res-gas))
+                 (>= (- (l2-ctx-gas ctx) (+ (if (< (l2-unit-count ctx 'roach) 4) zerg-viper-res-gas zerg-ultra-res-gas) zerg-spire-res-gas))
                      (sc2-gas-cost 'roach))))
           (define peaceful-roach-max-batch
             (if zerg-early-peaceful-drone-tempo?
@@ -23373,21 +23372,15 @@
   (define protoss-aa-needed?
        (enemy-tech-observation-requires-anti-air? tech-obs))
   (set-l2-ctx-protoss-aa-needed?! ctx protoss-aa-needed?)
-  (define enemy-muta-cnt-p
-       (count (lambda (e) (eq? (unit-type-sym e) 'mutalisk)) enemy-units))
+  (define fp-psb (or (l2-ctx-fp ctx) (rt-ensure-frame-perception! (l2-ctx-rt ctx) (l2-ctx-obs ctx))))
+  (define enemy-muta-cnt-p (fp-enemy-count fp-psb 'mutalisk))
   (set-l2-ctx-enemy-muta-cnt-p! ctx enemy-muta-cnt-p)
   (define enemy-air-raiders?
-       (ormap (lambda (e)
-                (memq (fast-canonical-unit-sym (unit-type-sym e))
-                      '(mutalisk oracle banshee)))
-              enemy-units))
+    (> (+ enemy-muta-cnt-p (fp-enemy-count fp-psb 'oracle) (fp-enemy-count fp-psb 'banshee)) 0))
   (set-l2-ctx-enemy-air-raiders?! ctx enemy-air-raiders?)
   (define cur-sb-cnt
-       (+ (count (lambda (b) (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'shield-battery)) ally-bldgs)
-          (order-ledger-pending-count-for-type oledger 'shield-battery frame)))
-  ;; Loop 85 (Gaps B & C): Trigger early ShieldBattery on high inferred rush/proxy posterior
-  ;; (`rush-prob >= 0.55`), `1-base 2-gas`, or early-pool, anchoring Battery #1 at natural front
-  ;; whenever `>= 2` Nexuses exist!
+    (+ (fp-ally-total-count fp-psb 'shield-battery)
+       (order-ledger-pending-count-for-type oledger 'shield-battery frame)))
   (define wall-st-sb (l2-ctx-wall-st ctx))
   (define sb-rush-prob (exact->inexact (safe-finite-real (hash-ref wall-st-sb 'l85-rush-prob 0.0) 0.0)))
   (define sb-1base-2gas? (and (hash-ref wall-st-sb 'l85-1base-double-gas? #f) #t))
@@ -23411,7 +23404,7 @@
                     forward-proxy-detected?
                     sb-proxy-or-1base-alert?
                     (and live-game? (or enemy-air-raiders? protoss-aa-needed?))
-                    (>= (count (lambda (e) (eq? (unit-type-sym e) 'reaper)) enemy-units) 2))
+                    (>= (fp-enemy-count fp-psb 'reaper) 2))
                 (or (not live-game-obs?) (memq 'pylon ready-bldg-types))
                 (memq 'cybernetics-core ready-bldg-types)
                 (< cur-sb-cnt desired-sb-cnt)
@@ -23424,18 +23417,13 @@
                              (>= (l2-ctx-minerals ctx) (+ (sc2-min-cost 'shield-battery) 125))))
                     (<= (hash-ref open-prod-slots 'gateway 0) 0)
                     (l2-non-combat-min-ok? ctx (sc2-min-cost 'shield-battery))))
-       (define main-has-sb?
+       (define (has-sb-near? qx qy)
          (ormap (lambda (b)
-                  (and (hash? b)
-                       (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'shield-battery)
-                       (<= (dist2d base-x base-y (hash-ref b 'x -999.0) (hash-ref b 'y -999.0)) 12.0)))
-                ally-bldgs))
-       (define nat-has-sb?
-         (ormap (lambda (b)
-                  (and (hash? b)
-                       (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'shield-battery)
-                       (<= (dist2d nat-x nat-y (hash-ref b 'x -999.0) (hash-ref b 'y -999.0)) 12.0)))
-                ally-bldgs))
+                  (and (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'shield-battery)
+                       (<= (dist2d qx qy (hash-ref b 'x -999.0) (hash-ref b 'y -999.0)) 12.0)))
+                (frame-perception-ally-static-def fp-psb)))
+       (define main-has-sb? (has-sb-near? base-x base-y))
+       (define nat-has-sb? (has-sb-near? nat-x nat-y))
        (define (pick-main-sb-coords)
          (define-values (def-sbx def-sby) (l2-interior-offset ctx 5.0 -2.0))
          (let* ([px (if first-ready-pylon (exact->inexact (hash-ref first-ready-pylon 'x def-sbx)) def-sbx)]
@@ -23503,9 +23491,8 @@
              (sc2-gas-cost 'robotics-facility)]
             [else 0])
           0))
-    (define breach-reaper-cnt
-      (count (lambda (e) (and (hash? e) (eq? (fast-canonical-unit-sym (unit-type-sym e)) 'reaper)))
-             enemy-units))
+    (define fp-pb (or (l2-ctx-fp ctx) (rt-ensure-frame-perception! (l2-ctx-rt ctx) (l2-ctx-obs ctx))))
+    (define breach-reaper-cnt (fp-enemy-count fp-pb 'reaper))
     (define breach-anti-reaper-stalker-only?
       (and (>= breach-reaper-cnt 2)
            (memq 'cybernetics-core ready-bldg-types)
@@ -23515,8 +23502,6 @@
             (< (l2-unit-count ctx 'zealot) 2)
             (>= (l2-ctx-minerals ctx) (sc2-min-cost 'zealot)))
        (l2-try-train-unit! ctx 'zealot 'gateway 5 #:respect-bo-reserve? #f)]
-      ;; L55-T8 (`#003 PvP`): Prefer Stalker over Adept in PvP breach defense, and cap
-      ;; non-PvP breach Adepts at `< 2` so Warp Gate never floods 9+ Adepts!
       [(and (or breach-need-ranged?
                 (eq? (l2-ctx-effective-enemy-race ctx) 'Protoss))
             (memq 'cybernetics-core ready-bldg-types)
@@ -23531,24 +23516,11 @@
             (>= (l2-ctx-minerals ctx) (sc2-min-cost 'adept))
             (>= (- (l2-ctx-gas ctx) breach-det-gas-reserve) (sc2-gas-cost 'adept)))
        (l2-try-train-unit! ctx 'adept 'gateway 5 #:respect-bo-reserve? #f)])
-    ;; L57-R1 (`#063 SmoothBrain`, `+40` Zealot leak): When CyberneticsCore is ready with
-    ;; `gas >= 50` (outside pure Zergling swarms / early ling rush), hold `100..224M` (~1.5s)
-    ;; for a `125M/50G` Stalker instead of dumping `100M` into an un-Charged Zealot!
     (define breach-pure-ling-swarm?
       (and (eq? (l2-ctx-effective-enemy-race ctx) 'Zerg)
-           (let ([ling-cnt (count (lambda (e)
-                                    (and (hash? e)
-                                         (memq (fast-canonical-unit-sym (unit-type-sym e))
-                                               '(zergling baneling))))
-                                  enemy-units)]
-                 [non-ling-cnt (count (lambda (e)
-                                        (and (hash? e)
-                                             (combat-unit-record? e)
-                                             (not (memq (fast-canonical-unit-sym (unit-type-sym e))
-                                                        '(zergling baneling)))))
-                                      enemy-units)])
-             (and (>= ling-cnt 6)
-                  (> ling-cnt (* 2 (max 1 non-ling-cnt)))))))
+           (let* ([ling-cnt (+ (fp-enemy-count fp-pb 'zergling) (fp-enemy-count fp-pb 'baneling))]
+                  [non-ling-cnt (max 0 (- (length (frame-perception-enemy-combat-units fp-pb)) ling-cnt))])
+             (and (>= ling-cnt 6) (> ling-cnt (* 2 (max 1 non-ling-cnt)))))))
     (when (and (not breach-anti-reaper-stalker-only?)
                (not (and live-game?
                          (memq 'cybernetics-core ready-bldg-types)
@@ -23562,8 +23534,7 @@
                (l2-can-spend-supply? ctx (sc2-supply-cost 'zealot)))
       (l2-try-train-unit! ctx 'zealot 'gateway 5 #:respect-bo-reserve? #f)))
   (define cyber-enemy-reaper?
-       (ormap (lambda (e) (eq? (fast-canonical-unit-sym (unit-type-sym e)) 'reaper))
-              enemy-units))
+       (> (fp-enemy-count (or (l2-ctx-fp ctx) (rt-ensure-frame-perception! (l2-ctx-rt ctx) (l2-ctx-obs ctx))) 'reaper) 0))
   (when (and (or (memq 'gateway ready-bldg-types) (memq 'warp-gate ready-bldg-types))
                 (not protoss-unpowered-no-zealot-rush?)
                 ;; L21-P0-3 / L25-P0-3 / L57-R2 (`#078 VeTerran` 110s CyberCore deadlock):
@@ -23615,44 +23586,25 @@
                                  #:exact-wall-slot? #t)
            (l2-emit-build-verified! ctx 'cybernetics-core inmain-cy-x inmain-cy-y))))
 
-;; L29-P0-3 (Air-Dominance Ground Closure): Return (values need-closure? live-enemy-air-cnt)
-;; so Protoss caps anti-air-only Phoenixes and shifts Stargates/Gateways to building-killing
-;; Void Rays / Tempests / Stalkers / Zealots once air dominance is established!
 (define (l2-protoss-air-dom-closure-status ctx)
   (define live-game? (l2-ctx-live-obs-harvesters? ctx))
-  (define ally-combat-units (or (l2-ctx-ally-combat-units ctx) '()))
-  (define enemy-units (or (l2-ctx-enemy-units ctx) '()))
+  (define fp (or (l2-ctx-fp ctx) (rt-ensure-frame-perception! (l2-ctx-rt ctx) (l2-ctx-obs ctx))))
   (define enemy-bldgs (or (l2-ctx-enemy-bldgs ctx) '()))
   (define frame (l2-ctx-frame ctx))
   (define ground-hitting-sup
-    (for/sum ([u (in-list ally-combat-units)]
-              #:when (not (memq (fast-canonical-unit-sym (unit-type-sym u))
-                                '(phoenix observer warp-prism warp-prism-phasing))))
+    (for/sum ([u (in-list (or (l2-ctx-ally-combat-units ctx) '()))]
+              #:when (not (memq (fast-canonical-unit-sym (unit-type-sym u)) '(phoenix observer warp-prism warp-prism-phasing))))
       (max 0.5 (exact->inexact (sc2-supply-cost (fast-canonical-unit-sym (unit-type-sym u)))))))
   (define live-enemy-air-cnt
-    (count (lambda (e)
-             (and (hash? e) (combat-unit-record? e)
-                  (let ([et (fast-canonical-unit-sym (unit-type-sym e))])
-                    (and (not (memq et '(overlord overseer observer warp-prism medivac)))
-                         (or (eq? (hash-ref e 'flying #f) #t)
-                             (eq? (hash-ref e 'is-flying #f) #t)
-                             (fast-unit-is-flying-sym? et))))))
-           enemy-units))
-  (define live-enemy-ground-cnt
-    (count (lambda (e)
-             (and (hash? e) (combat-unit-record? e)
-                  (let ([et (fast-canonical-unit-sym (unit-type-sym e))])
-                    (not (or (eq? (hash-ref e 'flying #f) #t)
-                             (eq? (hash-ref e 'is-flying #f) #t)
-                             (fast-unit-is-flying-sym? et))))))
-           enemy-units))
+    (max 0 (- (length (frame-perception-enemy-air-combat fp))
+              (+ (fp-enemy-count fp 'medivac) (fp-enemy-count fp 'warp-prism) (fp-enemy-count fp 'warp-prism-phasing)))))
+  (define live-enemy-ground-cnt (length (frame-perception-enemy-ground-combat fp)))
   (values (and live-game?
                (>= (l2-unit-count ctx 'phoenix) 6)
                (< live-enemy-air-cnt 12)
                (or (< ground-hitting-sup 10.0)
                    (and (>= frame 12096) (>= (l2-ctx-minerals ctx) 800))
-                   (and (= live-enemy-ground-cnt 0)
-                        (pair? enemy-bldgs))))
+                   (and (= live-enemy-ground-cnt 0) (pair? enemy-bldgs))))
           live-enemy-air-cnt))
 
 ;; L35-P0-3 (`#75` CloakLoss -> 0, `#54` Reapers): Urgent anti-air / anti-Reaper Stalker sensor.
@@ -23747,38 +23699,21 @@
                          cloak-present?)))))
      (values urgent? eff-reap eff-air stalker-target cloak-det-gas-need)]))
 
-;; L52-2C (`#54 zig-reapers`): Live + OWM enemy Reaper count independent of Gateway slot availability
-;; so Robotics Facility and Zealots defer cleanly until `stalker >= 4` even while Gateways are busy.
 (define (l2-protoss-enemy-reaper-count ctx)
-  (define enemy-units (or (l2-ctx-enemy-units ctx) '()))
-  (define vis-reap
-    (count (lambda (e) (and (hash? e) (eq? (fast-canonical-unit-sym (unit-type-sym e)) 'reaper)))
-           enemy-units))
   (define rt (l2-ctx-rt ctx))
+  (define fp (or (l2-ctx-fp ctx) (rt-ensure-frame-perception! rt (l2-ctx-obs ctx))))
   (define owm-sum (and rt (opponent-world-model-last-summary (rt-opponent-world-model rt))))
   (define kc (and owm-sum (opponent-world-summary-known-unit-counts owm-sum)))
-  (define owm-reap (if (hash? kc) (hash-ref kc 'reaper 0) 0))
-  (max vis-reap owm-reap))
+  (max (fp-enemy-count fp 'reaper) (if (hash? kc) (hash-ref kc 'reaper 0) 0)))
 
-;; L35-P0-3 (`H2H #04` PvT Anti-Bio Colossus Scaling): Detect Bio-heavy Terran (`>= 16` visible
-;; or OWM-remembered Marines + Marauders) so Protoss raises Colossus cap to `4`, trains Colossi
-;; strictly ahead of Disruptors/Immortals when Robotics Bay is ready, and unlocks 2nd Robo on >= 3 bases!
 (define (l2-protoss-enemy-bio-heavy? ctx)
-  (define live-game? (l2-ctx-live-obs-harvesters? ctx))
-  (and live-game?
-       (let* ([enemy-units (or (l2-ctx-enemy-units ctx) '())]
-              [vis-bio (for/sum ([e (in-list enemy-units)]
-                                 #:when (and (hash? e)
-                                             (memq (fast-canonical-unit-sym (unit-type-sym e))
-                                                   '(marine marauder))))
-                         1)]
-              [rt (l2-ctx-rt ctx)]
+  (and (l2-ctx-live-obs-harvesters? ctx)
+       (let* ([rt (l2-ctx-rt ctx)]
+              [fp (or (l2-ctx-fp ctx) (rt-ensure-frame-perception! rt (l2-ctx-obs ctx)))]
+              [vis-bio (+ (fp-enemy-count fp 'marine) (fp-enemy-count fp 'marauder))]
               [owm-sum (and rt (opponent-world-model-last-summary (rt-opponent-world-model rt)))]
               [kc (and owm-sum (opponent-world-summary-known-unit-counts owm-sum))]
-              [owm-bio (if (hash? kc)
-                           (+ (hash-ref kc 'marine 0)
-                              (hash-ref kc 'marauder 0))
-                           0)])
+              [owm-bio (if (hash? kc) (+ (hash-ref kc 'marine 0) (hash-ref kc 'marauder 0)) 0)])
          (>= (max vis-bio owm-bio) 16))))
 
 (define (l2-protoss-phase2-tech-expand! ctx)
@@ -32112,6 +32047,20 @@
         (max (cheese-build-spec-max-bases cspec) (hash-ref fplan 'max-bases (cheese-build-spec-max-bases cspec)))
         (cheese-build-spec-max-bases cspec)))
   (define bo-spec (cheese-build-spec-bo-spec cspec))
+  (define fp-ch (or (l2-ctx-fp ctx) (rt-ensure-frame-perception! rt obs)))
+  (define owm-sum-ch (let ([om (rt-opponent-world-model rt)]) (and om (opponent-world-model-last-summary om))))
+  (define owm-kc-ch (and owm-sum-ch (opponent-world-summary-known-unit-counts owm-sum-ch)))
+  (define owm-bc-ch (and owm-sum-ch (opponent-world-summary-known-bldg-counts owm-sum-ch)))
+  (define cheese-enemy-cloak-risk?
+    (or (pair? (l2-shimmer-ripples ctx))
+        (pair? (frame-perception-enemy-cloaked-or-burrowed fp-ch))
+        (for/or ([sym (in-list '(banshee dark-templar ghost widow-mine-burrowed lurker-burrowed
+                                 starport-techlab dark-shrine))])
+          (or (> (fp-enemy-count fp-ch sym) 0)
+              (and (hash? owm-kc-ch) (> (hash-ref owm-kc-ch sym 0) 0))
+              (and (hash? owm-bc-ch) (> (hash-ref owm-bc-ch sym 0) 0))))
+        (for/or ([eu (in-list enemy-units)])
+          (and (hash? eu) (or (eq? (hash-ref eu 'cloaked #f) #t) (eq? (hash-ref eu 'is-cloaked #f) #t))))))
   (define enemy-bldgs-ch0 (or (l2-ctx-enemy-bldgs ctx) '()))
   (define enemy-has-lifted-bldg?
     (ormap (lambda (eb)
@@ -32174,11 +32123,7 @@
          (l2-building-present-or-pending-count ctx sym #t)))
 
   (define (cur-th-cnt)
-    (+ (for/sum ([b (in-list ally-bldgs)]
-                 #:when (and (hash? b)
-                             (memq (fast-canonical-structure-sym (unit-type-sym b))
-                                   '(hatchery lair hive nexus command-center orbital-command planetary-fortress))))
-         1)
+    (+ (length (frame-perception-ally-ths fp-ch))
        (order-ledger-pending-count-for-type
         oledger (case race [(Zerg) 'hatchery] [(Terran) 'command-center] [else 'nexus]) frame)))
 
@@ -32224,12 +32169,13 @@
            (l2-emit! ctx (list 'cast-spell qid 'inject-larva hid))
            (order-ledger-record-issued! oledger qid 'cast-spell 'inject-larva hx hy frame))))]
     [(Terran)
-     ;; Orbital Command Calldown MULE (funds 1-base proxy Marauder/Reaper/Bunker!)
+     ;; Orbital Command Calldown MULE (reserves 50e for scanner-sweep under cloak risk!)
+     (define mule-energy-min (if cheese-enemy-cloak-risk? 100.0 50.0)) ; sc2-constant: 50e MULE + 50e scanner-sweep reserve
      (define mps (or (l2-ctx-step-mineral-patches ctx) '()))
      (for ([b (in-list ready-bldgs)]
            #:when (and (hash? b)
                        (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'orbital-command)
-                       (>= (exact->inexact (hash-ref b 'energy 0.0)) 50.0)))
+                       (>= (exact->inexact (hash-ref b 'energy 0.0)) mule-energy-min)))
        (define cid (hash-ref b 'id 0))
        (define bx (exact->inexact (hash-ref b 'x base-x)))
        (define by (exact->inexact (hash-ref b 'y base-y)))
@@ -32840,11 +32786,23 @@
           (define m-cost (sc2-min-cost cs (if is-nydus? 75 100)))
           (define g-cost (sc2-gas-cost cs (if is-nydus? 75 0)))
           (define emitted-now? #f)
-          (when (and (not (l2-build-issue-blocked? ctx lock-sym lock-frames))
+          (when (and (l2-save-cancel-rebuild-ready? ctx cs)
+                     (not (l2-build-issue-blocked? ctx lock-sym lock-frames))
                      (>= (l2-ctx-minerals ctx) m-cost)
                      (>= (l2-ctx-gas ctx) g-cost))
             (cond
-              [(or is-addon? is-nydus?)
+              [is-addon?
+               (define parent-sym (case cs [(barracks-techlab barracks-reactor) 'barracks] [(factory-techlab factory-reactor) 'factory] [else 'starport]))
+               (define safe-fac (l2-grounded-bare-facility ctx parent-sym cs))
+               (when (and safe-fac (or (not live-game?) (l2-addon-pad-safe? ctx safe-fac cs)))
+                 (l2-emit! ctx (list 'build-proxy pb tpx tpy))
+                 (l2-record-build-issue-lock! ctx lock-sym)
+                 (l2-addon-record-emit! ctx safe-fac cs)
+                 (order-ledger-record-issued! oledger (+ 831000 (modulo frame 10000) (length (l2-ctx-actions ctx)))
+                                              'build cs tpx tpy frame)
+                 (l2-spend-resources-and-supply! ctx m-cost g-cost 0)
+                 (set! emitted-now? #t))]
+              [is-nydus?
                (l2-emit! ctx (list 'build-proxy pb tpx tpy))
                (l2-record-build-issue-lock! ctx lock-sym)
                (order-ledger-record-issued! oledger (+ 831000 (modulo frame 10000) (length (l2-ctx-actions ctx)))
@@ -32899,6 +32857,8 @@
   ;; Count live Zerg morphing Overlord eggs (1344) + oledger pending Overlords!
   ;; -------------------------------------------------------------------------
   (define sup-thresh (if (>= supply-used 30) 6 3))
+  (define gw-cnt-ch (if (eq? race 'Protoss) (+ (fp-ally-count fp-ch 'gateway) (fp-ally-count fp-ch 'warp-gate)) 0))
+  (define eff-sup-thresh (if (>= gw-cnt-ch 4) (max sup-thresh (* 2 (min 6 gw-cnt-ch))) sup-thresh))
   (define sup-bldg-sym (case race [(Terran) 'supply-depot] [(Protoss) 'pylon] [else 'overlord]))
   (define live-zerg-ov-egg-cnt
     (if (eq? race 'Zerg)
@@ -32924,15 +32884,7 @@
   (define unfinished-supply-bldg-cnt
     (if (eq? race 'Zerg)
         zerg-pending-ov-cnt
-        (+ (for/sum ([b (in-list ally-bldgs)]
-                     #:when (and (hash? b)
-                                 (memq (fast-canonical-structure-sym (unit-type-sym b))
-                                       (if (eq? race 'Terran)
-                                           '(supply-depot supply-depot-lowered)
-                                           '(pylon)))
-                                 (< (exact->inexact (hash-ref b 'build-progress 1.0))
-                                    SC2-BUILD-COMPLETE-PROGRESS)))
-             1)
+        (+ (fp-ally-in-prog-count fp-ch sup-bldg-sym)
            (order-ledger-pending-count-for-type oledger sup-bldg-sym frame))))
   (define projected-free-supply
     (max (l2-ctx-effective-free-supply ctx)
@@ -32941,7 +32893,7 @@
     (and (<= supply-used 16)
          (> unfinished-supply-bldg-cnt 0)))
   (when (and (not early-supply-already-in-flight?)
-             (<= projected-free-supply sup-thresh)
+             (<= projected-free-supply eff-sup-thresh)
              (>= supply-used 13)
              (or (not (eq? race 'Zerg))
                  (>= supply-used 14)
@@ -32964,44 +32916,25 @@
          (l2-emit-build-verified! ctx 'pylon (+ base-x 5.0) (+ base-y 2.0)
                                   #:waive-worker-reserve? #t #:bypass-escrow? #t))]))
 
-  ;; Loop 87C (Item #7): Reactive 1-building home static defense when an uncontested raid
-  ;; hits our Main (enemy combat <= 18t, local ally combat < 1.0 sup, 0 home static defense).
   (define uncontested-home-raid?
     (and (not worker-rush-active?)
          (ormap (lambda (e)
-                  (and (hash? e)
-                       (not (eq? (hash-ref e 'snapshot? #f) #t))
-                       (combat-unit-record? e)
-                       (not (memq (unit-type-sym e) '(scv probe drone)))
+                  (and (not (eq? (hash-ref e 'snapshot? #f) #t))
                        (real? (hash-ref e 'x #f)) (real? (hash-ref e 'y #f))
-                       (fl<= (fast-dist2d base-x base-y
-                                          (exact->inexact (hash-ref e 'x 9999.0))
-                                          (exact->inexact (hash-ref e 'y 9999.0)))
-                             18.0)))
-                enemy-units)
-         (< (for/fold ([s 0.0]) ([u (in-list ally-units)]
-                      #:when (and (hash? u)
-                                  (combat-unit-record? u)
-                                  (not (memq (fast-canonical-unit-sym (unit-type-sym u))
-                                             '(scv probe drone overlord overseer observer warp-prism warp-prism-phasing medivac)))
+                       (fl<= (fast-dist2d base-x base-y (exact->inexact (hash-ref e 'x 9999.0)) (exact->inexact (hash-ref e 'y 9999.0))) 18.0)))
+                (frame-perception-enemy-combat-units fp-ch))
+         (< (for/fold ([s 0.0]) ([u (in-list (frame-perception-ally-combat-units fp-ch))]
+                      #:when (and (not (memq (fast-canonical-unit-sym (unit-type-sym u)) '(warp-prism warp-prism-phasing medivac)))
                                   (real? (hash-ref u 'x #f)) (real? (hash-ref u 'y #f))
-                                  (fl<= (fast-dist2d base-x base-y
-                                                     (exact->inexact (hash-ref u 'x 9999.0))
-                                                     (exact->inexact (hash-ref u 'y 9999.0)))
-                                        22.0)))
+                                  (fl<= (fast-dist2d base-x base-y (exact->inexact (hash-ref u 'x 9999.0)) (exact->inexact (hash-ref u 'y 9999.0))) 22.0)))
               (fl+ s (flmax 0.5 (exact->inexact (sc2-supply-cost (fast-canonical-unit-sym (unit-type-sym u)) 1)))))
             1.0)))
   (when uncontested-home-raid?
     (define home-sd-cnt
-      (for/sum ([b (in-list ally-bldgs)]
-                #:when (and (hash? b)
-                            (memq (fast-canonical-structure-sym (unit-type-sym b))
-                                  '(shield-battery photon-cannon bunker spine-crawler))
+      (for/sum ([b (in-list (frame-perception-ally-static-def fp-ch))]
+                #:when (and (memq (fast-canonical-structure-sym (unit-type-sym b)) '(shield-battery photon-cannon bunker spine-crawler))
                             (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))
-                            (fl<= (fast-dist2d base-x base-y
-                                               (exact->inexact (hash-ref b 'x 9999.0))
-                                               (exact->inexact (hash-ref b 'y 9999.0)))
-                                  16.0)))
+                            (fl<= (fast-dist2d base-x base-y (exact->inexact (hash-ref b 'x 9999.0)) (exact->inexact (hash-ref b 'y 9999.0))) 16.0)))
         1))
     (when (= home-sd-cnt 0)
       (define sd-sym
@@ -33021,6 +32954,84 @@
                                  #:waive-worker-reserve? #t #:bypass-escrow? #t)
         (l2-record-build-issue-lock! ctx 'cheese-home-sd))))
 
+  ;; Stage 3b: Reactive Cloak Detection (T: E-Bay -> 1 Turret/base; P: Observer #1 / Robo; Z: 1 Spore/Hatch or Overseer)
+  (define cloak-det-res-min 0)
+  (define cloak-det-res-gas 0)
+  (define obs-blocks-robo? #f)
+  (when cheese-enemy-cloak-risk?
+    (define (pick-uncovered-th-xy det-sym)
+      (define sds (frame-perception-ally-static-def fp-ch))
+      (define uncov
+        (for/first ([th (in-list (frame-perception-ally-ths fp-ch))]
+                    #:when (and (hash? th) (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))
+                                (let ([tx (exact->inexact (hash-ref th 'x base-x))]
+                                      [ty (exact->inexact (hash-ref th 'y base-y))])
+                                  (not (ormap (lambda (sd)
+                                                (and (eq? (fast-canonical-structure-sym (unit-type-sym sd)) det-sym)
+                                                     (real? (hash-ref sd 'x #f)) (real? (hash-ref sd 'y #f))
+                                                     (fl<= (fast-dist2d tx ty (exact->inexact (hash-ref sd 'x 9999.0))
+                                                                        (exact->inexact (hash-ref sd 'y 9999.0)))
+                                                           12.0)))
+                                              sds)))))
+          th))
+      (if uncov
+          (values (exact->inexact (hash-ref uncov 'x base-x)) (exact->inexact (hash-ref uncov 'y base-y)))
+          (values base-x base-y)))
+    (case race
+      [(Terran)
+       (cond
+         [(not (memq 'engineering-bay ready-bldg-types))
+          (when (= (cur-bldg-cnt 'engineering-bay) 0)
+            (if (and (>= (l2-ctx-minerals ctx) (sc2-min-cost 'engineering-bay))
+                     (not (l2-build-issue-blocked? ctx 'cheese-cloak-ebay 48)))
+                (begin (l2-emit-build-verified! ctx 'engineering-bay (+ base-x 4.0) (+ base-y 4.0) #:waive-worker-reserve? #t)
+                       (l2-record-build-issue-lock! ctx 'cheese-cloak-ebay))
+                (set! cloak-det-res-min (max cloak-det-res-min (sc2-min-cost 'engineering-bay)))))]
+         [(< (cur-bldg-cnt 'missile-turret) (max 1 (min 3 active-bases)))
+          (if (and (>= (l2-ctx-minerals ctx) (sc2-min-cost 'missile-turret))
+                   (not (l2-build-issue-blocked? ctx 'cheese-cloak-turret 36)))
+              (let-values ([(tx ty) (pick-uncovered-th-xy 'missile-turret)])
+                (l2-emit-build-verified! ctx 'missile-turret (+ tx 3.0) (+ ty 3.0) #:waive-worker-reserve? #t)
+                (l2-record-build-issue-lock! ctx 'cheese-cloak-turret))
+              (set! cloak-det-res-min (max cloak-det-res-min (sc2-min-cost 'missile-turret))))])]
+      [(Protoss)
+       (define cur-obs-ch
+         (+ (l2-unit-count ctx 'observer) (l2-unit-count ctx 'observer-siege-mode)
+            (order-ledger-pending-count-for-type oledger 'observer frame)))
+       (when (= cur-obs-ch 0)
+         (cond
+           [(memq 'robotics-facility ready-bldg-types)
+            (when (= (l2-cheese-try-train! ctx 'observer 0 0 1) 0)
+              (set! obs-blocks-robo? #t)
+              (set! cloak-det-res-min (max cloak-det-res-min (sc2-min-cost 'observer)))
+              (set! cloak-det-res-gas (max cloak-det-res-gas (sc2-gas-cost 'observer))))]
+           [(and (= (cur-bldg-cnt 'robotics-facility) 0) (memq 'cybernetics-core ready-bldg-types))
+            (if (and (>= (l2-ctx-minerals ctx) (sc2-min-cost 'robotics-facility))
+                     (>= (l2-ctx-gas ctx) (sc2-gas-cost 'robotics-facility))
+                     (not (l2-build-issue-blocked? ctx 'cheese-cloak-robo 48)))
+                (begin (l2-emit-build-verified! ctx 'robotics-facility (+ base-x 5.0) (+ base-y 4.0) #:waive-worker-reserve? #t)
+                       (l2-record-build-issue-lock! ctx 'cheese-cloak-robo))
+                (begin (set! cloak-det-res-min (max cloak-det-res-min (sc2-min-cost 'robotics-facility)))
+                       (set! cloak-det-res-gas (max cloak-det-res-gas (sc2-gas-cost 'robotics-facility)))))]))]
+      [(Zerg)
+       (when (and (or (memq 'lair ready-bldg-types) (memq 'hive ready-bldg-types))
+                  (= (+ (l2-unit-count ctx 'overseer) (l2-unit-count ctx 'overseer-siege-mode)
+                        (order-ledger-pending-count-for-type oledger 'overseer frame))
+                     0))
+         (if (and (>= (l2-ctx-minerals ctx) (sc2-min-cost 'overseer))
+                  (>= (l2-ctx-gas ctx) (sc2-gas-cost 'overseer)))
+             (l2-emit-unit-morph-verified! ctx 'overseer 'overlord 0 #:waive-worker-reserve? #t)
+             (begin (set! cloak-det-res-min (max cloak-det-res-min (sc2-min-cost 'overseer)))
+                    (set! cloak-det-res-gas (max cloak-det-res-gas (sc2-gas-cost 'overseer))))))
+       (when (and (memq 'spawning-pool ready-bldg-types)
+                  (< (cur-bldg-cnt 'spore-crawler) (max 1 (min 3 active-bases))))
+         (if (and (>= (l2-ctx-minerals ctx) (sc2-min-cost 'spore-crawler))
+                  (not (l2-build-issue-blocked? ctx 'cheese-cloak-spore 36)))
+             (let-values ([(tx ty) (pick-uncovered-th-xy 'spore-crawler)])
+               (l2-emit-build-verified! ctx 'spore-crawler (+ tx 3.0) (+ ty 3.0) #:waive-worker-reserve? #t)
+               (l2-record-build-issue-lock! ctx 'cheese-cloak-spore))
+             (set! cloak-det-res-min (max cloak-det-res-min (sc2-min-cost 'spore-crawler)))))]))
+
   ;; -------------------------------------------------------------------------
   ;; Stage 4: Ordered Cheese Build-Order Steps (Home Quota vs Proxy Quota)
   ;; Loop 87D (Part B #2): Immortal #1 pre-pass BEFORE Warp Prism #1 in PvP Proxy Robo;
@@ -33030,7 +33041,8 @@
     (+ (l2-unit-count ctx 'immortal)
        (order-ledger-pending-count-for-type oledger 'immortal frame)))
   (define imm1-needed-now?
-    (and (memq 'immortal eff-army-comp)
+    (and (not obs-blocks-robo?)
+         (memq 'immortal eff-army-comp)
          (= cur-immortal-cnt 0)
          (memq 'robotics-facility ready-bldg-types)
          (> (hash-ref (l2-ctx-open-prod-slots ctx) 'robotics-facility 0) 0)))
@@ -33047,7 +33059,8 @@
     (or (not (memq 'immortal eff-army-comp))
         (>= cur-immortal-cnt 1)))
   (define prism-needed-now?
-    (and (memq 'warp-prism eff-army-comp)
+    (and (not obs-blocks-robo?)
+         (memq 'warp-prism eff-army-comp)
          prism-immortal-gate-ok?
          (memq 'robotics-facility ready-bldg-types)
          (> (hash-ref (l2-ctx-open-prod-slots ctx) 'robotics-facility 0) 0)
@@ -33080,8 +33093,8 @@
       [(eq? cs 'pylon) 1]
       [else (max 0 (- (hash-ref bo-max-counts cs 0) pcnt))]))
 
-  (define bo-res-min (max proxy-res-min imm1-res-min))
-  (define bo-res-gas (max proxy-res-gas imm1-res-gas))
+  (define bo-res-min (max proxy-res-min imm1-res-min cloak-det-res-min))
+  (define bo-res-gas (max proxy-res-gas imm1-res-gas cloak-det-res-gas))
   (define (bo-step-is-infra? g)
     (define kind (pro-bo-goal-kind g))
     (define sym (cheese-canon-sym (pro-bo-goal-target-sym g)))
@@ -33197,13 +33210,14 @@
                                          (not (hash-ref b 'addon #f))
                                          (= (hash-ref b 'add-on-tag 0) 0)))
                    b))
-               (when (and bare-parent (not (l2-build-issue-blocked? ctx sym 24)))
+               (when (and bare-parent (l2-save-cancel-rebuild-ready? ctx sym) (not (l2-build-issue-blocked? ctx sym 24)))
                  (define px0 (exact->inexact (hash-ref bare-parent 'x base-x)))
                  (define py0 (exact->inexact (hash-ref bare-parent 'y base-y)))
                  (l2-emit! ctx (list 'build sym px0 py0))
                  (l2-record-build-issue-lock! ctx sym)
                  (order-ledger-record-issued! oledger (hash-ref bare-parent 'id 832000) 'build sym px0 py0 frame)
                  (l2-spend-resources-and-supply! ctx m-cost g-cost 0))]
+              [(not (l2-save-cancel-rebuild-ready? ctx sym)) (void)]
               [else
                (l2-emit-build-verified! ctx sym (+ base-x 5.0) (+ base-y 4.0)
                                         #:waive-worker-reserve? #t #:bypass-escrow? #t)])]
@@ -33293,28 +33307,20 @@
          (fl< elapsed-sec (fl- hit-min-sec 45.0))
          (not (and is-42d-nydus? (or (>= total-workers 30) (fl>= elapsed-sec 195.0))))
          (not (l2-ctx-under-base-attack? ctx))))
-  (define stage7-res-min (max bo-res-min prism-res-min))
-  (define stage7-res-gas bo-res-gas)
-  ;; Hold home (train zealot) while a forward Warp Prism is phased or <= 18t from enemy
-  ;; so Warp Gates preserve cooldown & minerals for forward Prism warp-ins (unless home raid)!
+  (define stage7-res-min
+    (max bo-res-min cloak-det-res-min (if (and (rt-cheese-committed? rt) (fl>= elapsed-sec 300.0)) 0 prism-res-min)))
+  (define stage7-res-gas (max bo-res-gas cloak-det-res-gas))
   (define hold-home-zealot-for-prism?
     (and (eq? race 'Protoss)
          (not uncontested-home-raid?)
-         (ormap (lambda (b)
-                  (and (hash? b)
-                       (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'warp-gate)))
-                ready-bldgs)
-         (ormap (lambda (u)
-                  (and (hash? u)
-                       (let ([ut (unit-type-sym u)])
-                         (or (eq? ut 'warp-prism-phasing)
-                             (and (eq? ut 'warp-prism)
-                                  (real? (hash-ref u 'x #f)) (real? (hash-ref u 'y #f))
-                                  (let ([ux (exact->inexact (hash-ref u 'x 0.0))]
-                                        [uy (exact->inexact (hash-ref u 'y 0.0))])
-                                    (or (fl<= (fast-dist2d ux uy ex0-ch ey0-ch) 18.0)
-                                        (fl<= (fast-dist2d ux uy enx0-ch eny0-ch) 18.0))))))))
-                ally-units)))
+         (> (fp-ally-count fp-ch 'warp-gate) 0)
+         (for/or ([u (in-list (frame-perception-ally-transports fp-ch))])
+           (define ut (unit-type-sym u))
+           (or (eq? ut 'warp-prism-phasing)
+               (and (eq? ut 'warp-prism)
+                    (let ([ux (exact->inexact (hash-ref u 'x 0.0))] [uy (exact->inexact (hash-ref u 'y 0.0))])
+                      (or (fl<= (fast-dist2d ux uy ex0-ch ey0-ch) 18.0)
+                          (fl<= (fast-dist2d ux uy enx0-ch eny0-ch) 18.0))))))))
   (define gate-cyclone-opening-mine?
     (and (not in-followup?)
          (eq? (cheese-build-spec-id cspec) 'tvp-1base-2gas-cyclone)
@@ -33324,6 +33330,7 @@
     (define is-filler? (memq cu '(zergling zealot marine)))
     (unless (or (and gate-stage7-filler? is-filler?)
                 (and gate-cyclone-opening-mine? (eq? cu 'widow-mine))
+                (and obs-blocks-robo? (memq cu '(warp-prism immortal colossus disruptor)))
                 (and (eq? cu 'zealot) hold-home-zealot-for-prism?))
       (cond
         [(eq? cu 'baneling)
@@ -33411,9 +33418,16 @@
       (and (eq? race 'Zerg) (> (l2-building-present-or-pending-count ctx 'hydralisk-den) 0)
            (let* ([owm-sum (opponent-world-model-last-summary (rt-opponent-world-model rt))]
                   [owm-kc (and owm-sum (opponent-world-summary-known-unit-counts owm-sum))]
-                  [owm-bc (and owm-sum (opponent-world-summary-known-bldg-counts owm-sum))])
-             (not (zerg-cap-air-tech-or-unit-scouted?
-                   enemy-units (or (l2-ctx-enemy-bldgs ctx) '()) owm-kc owm-bc (l2-ctx-tech-obs ctx))))))
+                  [owm-bc (and owm-sum (opponent-world-summary-known-bldg-counts owm-sum))]
+                  [fp-ex (or (l2-ctx-fp ctx) (rt-ensure-frame-perception! rt (l2-ctx-obs ctx)))]
+                  [tanks (max (+ (fp-enemy-count fp-ex 'siege-tank) (fp-enemy-count fp-ex 'siege-tank-sieged))
+                              (if (hash? owm-kc) (+ (hash-ref owm-kc 'siege-tank 0) (hash-ref owm-kc 'siege-tank-sieged 0)) 0))]
+                  [libs (max (+ (fp-enemy-count fp-ex 'liberator) (fp-enemy-count fp-ex 'liberator-ag))
+                             (if (hash? owm-kc) (+ (hash-ref owm-kc 'liberator 0) (hash-ref owm-kc 'liberator-ag 0)) 0))])
+             (and (not (and (>= (l2-ctx-active-bases ctx) 3)
+                            (or (>= tanks 3) (>= (+ tanks libs) 4))))
+                  (not (zerg-cap-air-tech-or-unit-scouted?
+                        enemy-units (or (l2-ctx-enemy-bldgs ctx) '()) owm-kc owm-bc (l2-ctx-tech-obs ctx)))))))
     (define defer-hydra-den?
       (and (eq? race 'Zerg)
            (or (> (l2-building-present-or-pending-count ctx 'spire) 0)
@@ -33726,13 +33740,35 @@
   ;; cliff dead-airspace when beyond `(+ air-range 1.0)`, so Stalkers/Marines/Hydras shoot
   ;; reachable mineral-line Banshees instead of slamming into cliff walls!
   (define attacker-ground? (not (fast-unit-is-flying-sym? attacker-type)))
-  (define attacker-cliff-air-lim
-    (fl+ (let ([st (fast-unit-combat-stats attacker-type)])
-           (if (hash? st) (exact->inexact (hash-ref st 'air-range 6.0)) 6.0))
-         1.0))
+  (define attacker-stats (fast-unit-combat-stats attacker-type))
+  (define attacker-gnd-range
+    (if (hash? attacker-stats) (exact->inexact (hash-ref attacker-stats 'ground-range 0.0)) 0.0))
+  (define attacker-air-range
+    (if (hash? attacker-stats) (exact->inexact (hash-ref attacker-stats 'air-range 6.0)) 6.0))
+  (define attacker-cliff-air-lim (fl+ attacker-air-range 1.0))
   (define attacker-cliff-air-lim2 (fl* attacker-cliff-air-lim attacker-cliff-air-lim))
   (define fx (if (flonum? ux) ux (exact->inexact ux)))
   (define fy (if (flonum? uy) uy (exact->inexact uy)))
+  ;; Guard non-Blink ground ranged units from suicide-walking through heavy active frontline DPS
+  ;; (`>= 3` enemy combat units within `wpn-range + 1.0`) to chase out-of-range rear detectors/Pylons!
+  (define non-blink-ranged-ground?
+    (and attacker-ground? (not (eq? attacker-type 'dark-templar)) (fl>= attacker-gnd-range 3.0)))
+  (define det-reach-lim (fl+ (flmax attacker-gnd-range attacker-air-range) 2.0))
+  (define det-reach-r2 (fl* det-reach-lim det-reach-lim))
+  (define frontline-dps-blocking?
+    (and stealth-active?
+         non-blink-ranged-ground?
+         (let ([fl-r2 (fl* (fl+ attacker-gnd-range 1.0) (fl+ attacker-gnd-range 1.0))])
+           (let fl-loop ([rem prepped] [cnt 0])
+             (cond
+               [(>= cnt 3) #t]
+               [(null? rem) #f]
+               [else
+                (let ([rv (car rem)])
+                  (if (and (vector-ref rv 9) (not (vector-ref rv 8)) (not (vector-ref rv 10)))
+                      (let ([rdx (fl- (vector-ref rv 1) fx)] [rdy (fl- (vector-ref rv 2) fy)])
+                        (fl-loop (cdr rem) (if (fl<= (fl+ (fl* rdx rdx) (fl* rdy rdy)) fl-r2) (add1 cnt) cnt)))
+                      (fl-loop (cdr rem) cnt)))])))))
   ;; L44-P0-1a (`#04 PvT` / `#82 PvT`): Gate `-85.0` `raider-adj` worker focus strictly to
   ;; mineral-line runby context (nearby non-worker enemy combat threats `<= 8.0t` are light:
   ;; `<= 3` for dedicated harassers, `<= 2` for Zealots/Zerglings/DTs/Reapers), NEVER pulling
@@ -33875,10 +33911,13 @@
                                       (fl>= d2 10.5625)))])
                 (if (and (not valid?) best-valid)
                     (loop (cdr rem) best-valid best-valid-sc best-any best-any-sc)
-                    (let* ([adj-base (if stealth-active? (vector-ref v 6) (vector-ref v 5))]
+                    (let* ([edet? (vector-ref v 10)]
+                           [skip-far-det-pull? (and frontline-dps-blocking? (fl> d2 det-reach-r2))]
+                           [adj-base (if (and stealth-active? (not (and edet? skip-far-det-pull?)))
+                                         (vector-ref v 6)
+                                         (vector-ref v 5))]
                            [hp (vector-ref v 4)]
                            [eworker? (vector-ref v 8)]
-                           [edet? (vector-ref v 10)]
                            ;; L43-P0-1c + L44-P0-1a (Runby-Only Worker Focus): Raiders prioritize
                            ;; mineral-line workers ONLY in mineral-line runby context!
                            [raider-adj
@@ -33911,6 +33950,7 @@
                             (and primary-det-id (hash? e0) (eqv? (hash-ref e0 'id -1) primary-det-id))]
                            [primary-det-adj
                             (cond
+                              [skip-far-det-pull? 0.0]
                               [(and is-primary-det? edet?) -140.0]
                               [is-primary-det? -520.0]
                               [else 0.0])]
@@ -33967,6 +34007,7 @@
 ;; Pooled mutable context & top-level phases for step-layer3-and-4-tactics!
 (struct l34-ctx
   (rt
+   fp
    raw-obs
    fap-score
    obs
@@ -34152,6 +34193,7 @@
 
 (define (l34-clear-ctx-refs! ctx)
   (set-l34-ctx-rt! ctx #f)
+  (set-l34-ctx-fp! ctx #f)
   (set-l34-ctx-raw-obs! ctx #f)
   (set-l34-ctx-obs! ctx #f)
   (set-l34-ctx-ally-units! ctx '())
@@ -36213,6 +36255,8 @@
   (set-l34-ctx-actions! ctx '())
   (set-l34-ctx-bo-tplan-box! ctx #f)
   (define obs (if sanitized? raw-obs (sanitize-obs-hash raw-obs)))
+  (define fp (rt-ensure-frame-perception! rt obs))
+  (set-l34-ctx-fp! ctx fp)
   (define frame (hash-ref obs 'frame 0))
   (define oledger (live-bot-runtime-order-ledger rt))
   (define tbrain (live-bot-runtime-tactical-brain rt))
@@ -36597,31 +36641,26 @@
     (if (= gcu-cnt 0)
         nat-y
         (safe-coord (fl/ gcu-sum-y (exact->inexact gcu-cnt)) nat-y)))
+  (define ally-all-g-p1 (frame-perception-ally-all-grid fp))
+  (define enemy-all-g-p1 (frame-perception-enemy-all-grid fp))
   (define first-stealth-threat-near-army
     (and (pair? live-overseers)
-         (or (for/or ([e (in-list enemy-units)]) (l34-stealth-unit-or-bldg? e))
-             (for/or ([e (in-list enemy-bldgs)]) (l34-stealth-unit-or-bldg? e)))
+         (let ([fp-clk (frame-perception-enemy-cloaked-or-burrowed fp)])
+           (or (pair? fp-clk)
+               (> (fp-enemy-count fp 'banshee) 0)
+               (> (fp-enemy-count fp 'ghost) 0)
+               (for/or ([e (in-list enemy-bldgs)]) (l34-stealth-unit-or-bldg? e))))
          (let ()
-           (define cu-xs
-             (for/list ([cu (in-list combat-units)]) (exact->inexact (hash-ref cu 'x base-x))))
-           (define cu-ys
-             (for/list ([cu (in-list combat-units)]) (exact->inexact (hash-ref cu 'y base-y))))
            (define (near-3-combat? e)
              (and (l34-stealth-unit-or-bldg? e)
-                  (let ([ex0 (exact->inexact (hash-ref e 'x 9999.0))]
-                        [ey0 (exact->inexact (hash-ref e 'y 9999.0))])
-                    (let loop ([xs cu-xs] [ys cu-ys] [hits 0])
-                      (cond
-                        [(>= hits 3) #t]
-                        [(null? xs) #f]
-                        [else
-                         (define dx (fl- ex0 (car xs)))
-                         (define dy (fl- ey0 (car ys)))
-                         (loop (cdr xs) (cdr ys)
-                               (if (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 196.0)
-                                   (add1 hits)
-                                   hits))])))))
-           (or (for/first ([e (in-list enemy-units)] #:when (near-3-combat? e)) e)
+                  (>= (fp-grid-count-within ally-all-g-p1
+                                            (exact->inexact (hash-ref e 'x 9999.0))
+                                            (exact->inexact (hash-ref e 'y 9999.0))
+                                            14.0 #:include-bldgs? #f
+                                            #:pred (lambda (ae) (combat-unit-record? (fp-entry-unit ae))))
+                      3)))
+           (or (for/first ([e (in-list (frame-perception-enemy-cloaked-or-burrowed fp))] #:when (near-3-combat? e)) e)
+               (for/first ([e (in-list enemy-units)] #:when (near-3-combat? e)) e)
                (for/first ([e (in-list enemy-bldgs)] #:when (near-3-combat? e)) e)))))
   (define reveal-assigned-ov-id
     (and first-stealth-threat-near-army
@@ -36648,16 +36687,8 @@
     (define fovx (if (flonum? ovx) ovx (exact->inexact ovx)))
     (define fovy (if (flonum? ovy) ovy (exact->inexact ovy)))
     (define allies-near-ov
-      (let loop ([rem combat-units] [cnt 0])
-        (cond
-          [(or (>= cnt 3) (null? rem)) cnt]
-          [else
-           (define cu (car rem))
-           (define cux (hash-ref cu 'x base-x))
-           (define cuy (hash-ref cu 'y base-y))
-           (define dx (fl- fovx (if (flonum? cux) cux (exact->inexact cux))))
-           (define dy (fl- fovy (if (flonum? cuy) cuy (exact->inexact cuy))))
-           (loop (cdr rem) (if (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 144.0) (add1 cnt) cnt))])))
+      (fp-grid-count-within ally-all-g-p1 fovx fovy 12.0 #:include-bldgs? #f
+                            #:pred (lambda (ae) (combat-unit-record? (fp-entry-unit ae)))))
     (define (aa-danger-radius et)
       (define cs (fast-canonical-unit-sym et))
       (cond
@@ -36671,22 +36702,11 @@
     (define (nearest-aa-at px py max-r)
       (define fpx (exact->inexact px))
       (define fpy (exact->inexact py))
-      (define best-e #f)
-      (define best-d max-r)
-      (define (scan lst)
-        (for ([e (in-list lst)] #:when (and (hash? e) (aa-threat-unit? e)))
-          (define rx (hash-ref e 'x 9999.0))
-          (define ry (hash-ref e 'y 9999.0))
-          (when (and (real? rx) (real? ry))
-            (define dx (fl- fpx (exact->inexact rx)))
-            (define dy (fl- fpy (exact->inexact ry)))
-            (define d (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))
-            (when (fl< d best-d)
-              (set! best-d d)
-              (set! best-e e)))))
-      (scan enemy-units)
-      (scan enemy-bldgs)
-      (values best-e best-d))
+      (define ent (fp-grid-nearest enemy-all-g-p1 fpx fpy max-r #:include-bldgs? #t
+                                   #:pred (lambda (e) (aa-threat-unit? (fp-entry-unit e)))))
+      (if ent
+          (values (fp-entry-unit ent) (fast-dist2d fpx fpy (fp-entry-x ent) (fp-entry-y ent)))
+          (values #f max-r)))
     (define-values (near-aa-ov near-aa-ov-d) (nearest-aa-at fovx fovy 11.5))
     (define ov-in-aa-fire?
       (and near-aa-ov
@@ -36876,6 +36896,7 @@
 (define (l34-eval-combat-prediction! ctx)
   (define rt (l34-ctx-rt ctx))
   (define obs (l34-ctx-obs ctx))
+  (define fp-eval (or (l34-ctx-fp ctx) (rt-ensure-frame-perception! rt obs)))
   (define frame (l34-ctx-frame ctx))
   (define ally-bldgs (l34-ctx-ally-bldgs ctx))
   (define combat-units (l34-ctx-combat-units ctx))
@@ -36889,8 +36910,7 @@
                            (>= (hash-ref eb 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)))
       eb))
   (define th-coords
-    (for/list ([b (in-list ally-bldgs)]
-               #:when (bitwise-bit-set? (fast-ally-bldg-flags (unit-type-sym b)) 2))
+    (for/list ([b (in-list (frame-perception-ally-ths fp-eval))])
       (cons (exact->inexact (safe-finite-real (hash-ref b 'x 0.0) 0.0))
             (exact->inexact (safe-finite-real (hash-ref b 'y 0.0) 0.0)))))
   (define home-anchor-ths
@@ -37209,12 +37229,8 @@
   (define eval-enemy-x (exact->inexact (l34-ctx-enemy-x ctx)))
   (define eval-enemy-y (exact->inexact (l34-ctx-enemy-y ctx)))
   (define observed-enemy-ths
-    (for/list ([eb (in-list enemy-bldgs)]
-               #:when (and (hash? eb)
-                           (memq (fast-canonical-structure-sym (unit-type-sym eb))
-                                 '(hatchery lair hive nexus command-center orbital-command planetary-fortress))
-                           (real? (hash-ref eb 'x #f))
-                           (real? (hash-ref eb 'y #f))))
+    (for/list ([eb (in-list (frame-perception-enemy-ths fp-eval))]
+               #:when (and (real? (hash-ref eb 'x #f)) (real? (hash-ref eb 'y #f))))
       eb))
   (define observed-nonmain-enemy-ths
     (for/list ([eb (in-list observed-enemy-ths)]
@@ -37268,16 +37284,12 @@
   ;; `<= 22t` (`484.0`) close-contact guard so `combat-should-engage?!` is NEVER cleared while units
   ;; stand next to enemies. Also exempt early/midgame Protoss/Terran timing attacks (`< 8:00`)!
   (define visible-enemy-combat-pts
-    (if (and (pair? combat-units) (pair? enemy-units))
-        (for/list ([e (in-list enemy-units)]
-                   #:when (and (hash? e)
-                               (combat-unit-record? e)
-                               (not (eq? (hash-ref e 'snapshot? #f) #t))
+    (if (pair? combat-units)
+        (for/list ([e (in-list (frame-perception-enemy-combat-units fp-eval))]
+                   #:when (and (combat-unit-record? e) (not (eq? (hash-ref e 'snapshot? #f) #t))
                                (eqv? (hash-ref e 'display-type 1) 1)
-                               (real? (hash-ref e 'x #f))
-                               (real? (hash-ref e 'y #f))))
-          (cons (exact->inexact (hash-ref e 'x 0.0))
-                (exact->inexact (hash-ref e 'y 0.0))))
+                               (real? (hash-ref e 'x #f)) (real? (hash-ref e 'y #f))))
+          (cons (exact->inexact (hash-ref e 'x 0.0)) (exact->inexact (hash-ref e 'y 0.0))))
         '()))
   (define visible-enemy-def-pts
     (if (and (pair? combat-units) (pair? enemy-def-bldgs))
@@ -37336,15 +37348,10 @@
       (if (null? enemy-def-bldgs) non-summon-enemies (append non-summon-enemies enemy-def-bldgs))))
   ;; Geometry inputs for unified Layer 4 operation controller (safe fallback & home core threat).
   (define l64-ally-bldgs-eval (or (l34-ctx-ally-bldgs ctx) '()))
-  (define l64-live-th-recs
-    (for/list ([b (in-list l64-ally-bldgs-eval)]
-               #:when (and (hash? b) (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))
-                           (memq (fast-canonical-structure-sym (unit-type-sym b))
-                                 '(hatchery lair hive nexus command-center orbital-command planetary-fortress))))
-      b))
+  (define l64-live-th-recs (frame-perception-ally-ths fp-eval))
   (define l64-vis-enemy-combat-recs
-    (for/list ([e (in-list enemy-units)]
-               #:when (and (hash? e) (combat-unit-record? e) (not (eq? (hash-ref e 'snapshot? #f) #t))
+    (for/list ([e (in-list (frame-perception-enemy-combat-units fp-eval))]
+               #:when (and (combat-unit-record? e) (not (eq? (hash-ref e 'snapshot? #f) #t))
                            (eqv? (hash-ref e 'display-type 1) 1)
                            (real? (hash-ref e 'x #f)) (real? (hash-ref e 'y #f))))
       e))
@@ -37450,11 +37457,8 @@
                (pair? combat-units)
                (pair? enemy-units)
                (let ([ec-pts
-                      (for/list ([e (in-list enemy-units)]
-                                 #:when (and (hash? e)
-                                             (combat-unit-record? e)
-                                             (not (eq? (hash-ref e 'snapshot? #f) #t))
-                                             (eqv? (hash-ref e 'display-type 1) 1)
+                      (for/list ([e (in-list (l34-live-enemy-combat-units ctx))]
+                                 #:when (and (eqv? (hash-ref e 'display-type 1) 1)
                                              (real? (hash-ref e 'x #f)) (real? (hash-ref e 'y #f))))
                         (cons (exact->inexact (hash-ref e 'x 0.0))
                               (exact->inexact (hash-ref e 'y 0.0))))])
@@ -37477,30 +37481,27 @@
     (let ([acx (exact->inexact (l34-ctx-prelim-army-cx ctx))]
           [acy (exact->inexact (l34-ctx-prelim-army-cy ctx))])
       (and (or (pair? home-anchor-ths) (pair? home-bldg-coords))
-           (or (for/or ([tc (in-list home-anchor-ths)])
-                 (define dx (fl- acx (car tc)))
-                 (define dy (fl- acy (cdr tc)))
+           (or (and (frame-perception-enemy-near-th-38? fp-eval)
+                    (for/or ([e (in-list (frame-perception-enemies-within-38-of-th fp-eval))])
+                      (and (combat-unit-record? e) (not (eq? (hash-ref e 'snapshot? #f) #t))
+                           (eqv? (hash-ref e 'display-type 1) 1))))
+               (for/or ([tc (in-list home-anchor-ths)])
+                 (define dx (fl- acx (car tc))) (define dy (fl- acy (cdr tc)))
                  (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 1444.0))
                (for/or ([bc (in-list home-bldg-coords)])
-                 (define dx (fl- acx (car bc)))
-                 (define dy (fl- acy (cdr bc)))
+                 (define dx (fl- acx (car bc))) (define dy (fl- acy (cdr bc)))
                  (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 576.0))
-               (for/or ([e (in-list enemy-units)])
-                 (and (hash? e)
-                      (combat-unit-record? e)
-                      (not (eq? (hash-ref e 'snapshot? #f) #t))
-                      (eqv? (hash-ref e 'display-type 1) 1)
-                      (real? (hash-ref e 'x #f))
-                      (real? (hash-ref e 'y #f))
+               (for/or ([e (in-list (l34-live-enemy-combat-units ctx))])
+                 (and (eqv? (hash-ref e 'display-type 1) 1)
+                      (real? (hash-ref e 'x #f)) (real? (hash-ref e 'y #f))
                       (let ([ex (exact->inexact (hash-ref e 'x 9999.0))]
                             [ey (exact->inexact (hash-ref e 'y 9999.0))])
-                        (or (for/or ([tc (in-list home-anchor-ths)])
-                              (define dx (fl- ex (car tc)))
-                              (define dy (fl- ey (cdr tc)))
-                              (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 1444.0))
+                        (or (and (null? (frame-perception-ally-ths fp-eval))
+                                 (for/or ([tc (in-list home-anchor-ths)])
+                                   (define dx (fl- ex (car tc))) (define dy (fl- ey (cdr tc)))
+                                   (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 1444.0)))
                             (for/or ([bc (in-list home-bldg-coords)])
-                              (define dx (fl- ex (car bc)))
-                              (define dy (fl- ey (cdr bc)))
+                              (define dx (fl- ex (car bc))) (define dy (fl- ey (cdr bc)))
                               (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 576.0))))))))))
   (define army-at-home-eval?
     (or enemy-within-14-of-th?
@@ -37545,16 +37546,11 @@
   (define-values (l86-choke-hold-active? l86-choke-redirect-xy l86-choke-release-reason
                   l86-soft-pt l86-soft-score l86-avoid-pt l86-flank-pt l86-all-enemy-base-pts l86-choke-bl-fn)
     (if l86-choke-gate-ok?
-        (let* ([th-syms '(hatchery lair hive nexus command-center orbital-command planetary-fortress)]
-               [ex-main (exact->inexact (l34-ctx-enemy-x ctx))]
+        (let* ([ex-main (exact->inexact (l34-ctx-enemy-x ctx))]
                [ey-main (exact->inexact (l34-ctx-enemy-y ctx))]
                [live-eth-pts
-                (for/list ([eb (in-list enemy-bldgs)]
-                           #:when (and (hash? eb)
-                                       (real? (hash-ref eb 'x #f)) (real? (hash-ref eb 'y #f))
-                                       (memq (fast-canonical-structure-sym (unit-type-sym eb)) th-syms)))
-                  (cons (exact->inexact (hash-ref eb 'x 0.0))
-                        (exact->inexact (hash-ref eb 'y 0.0))))]
+                (for/list ([eb (in-list observed-enemy-ths)])
+                  (cons (exact->inexact (hash-ref eb 'x 0.0)) (exact->inexact (hash-ref eb 'y 0.0))))]
                [owm-eth-pts (if l86-owm-inst-eval (owm-confirmed-enemy-base-pts l86-owm-inst-eval) '())]
                [merged-eth-pts
                 (for/fold ([acc live-eth-pts]) ([pt (in-list owm-eth-pts)])
@@ -37575,16 +37571,36 @@
                [bl-fn (lambda (pt) (choke-attrition-zone-blacklisted? choke-st pt frame))])
           (define-values (s-pt s-score av-pt fl-pt)
             (if (pair? all-eth-pts)
-                (select-softest-enemy-base-target
-                 #:enemy-base-pts all-eth-pts
-                 #:enemy-units enemy-units
-                 #:enemy-buildings enemy-bldgs
-                 #:enemy-main-xy (cons ex-main ey-main)
-                 #:army-xy (cons l64-group-cx l64-group-cy)
-                 #:map-width l64-map-w
-                 #:map-height l64-map-h
-                 #:bfs-dist-fn l64-bfs-fn-eval
-                 #:choke-blacklist-fn bl-fn)
+                (let* ([ds-sb (rt-door-state rt)]
+                       [sb-c (and (hash? ds-sb) (hash-ref ds-sb 'l89-softest-base-cache #f))]
+                       [eb-cnt (length enemy-bldgs)]
+                       [eth-cnt (length all-eth-pts)]
+                       [gcell-x (quotient (inexact->exact (floor l64-group-cx)) 8)]
+                       [gcell-y (quotient (inexact->exact (floor l64-group-cy)) 8)])
+                  (if (and (vector? sb-c)
+                           (>= frame (vector-ref sb-c 0))
+                           (< (- frame (vector-ref sb-c 0)) 16)
+                           (= (vector-ref sb-c 1) eb-cnt)
+                           (= (vector-ref sb-c 2) eth-cnt)
+                           (= (vector-ref sb-c 3) gcell-x)
+                           (= (vector-ref sb-c 4) gcell-y)
+                           (let ([csp (vector-ref sb-c 5)]) (or (not csp) (not (bl-fn csp)))))
+                      (values (vector-ref sb-c 5) (vector-ref sb-c 6) (vector-ref sb-c 7) (vector-ref sb-c 8))
+                      (let-values ([(p sc ap fp)
+                                    (select-softest-enemy-base-target
+                                     #:enemy-base-pts all-eth-pts
+                                     #:enemy-units enemy-units
+                                     #:enemy-buildings enemy-bldgs
+                                     #:enemy-main-xy (cons ex-main ey-main)
+                                     #:army-xy (cons l64-group-cx l64-group-cy)
+                                     #:map-width l64-map-w
+                                     #:map-height l64-map-h
+                                     #:bfs-dist-fn l64-bfs-fn-eval
+                                     #:choke-blacklist-fn bl-fn)])
+                        (when (hash? ds-sb)
+                          (hash-set! ds-sb 'l89-softest-base-cache
+                                     (vector frame eb-cnt eth-cnt gcell-x gcell-y p sc ap fp)))
+                        (values p sc ap fp))))
                 (values #f +inf.0 #f #f)))
           (define our-siege-cnt
             (for/sum ([u (in-list combat-units)] #:when (hash? u))
@@ -37603,14 +37619,11 @@
                              '(widow-mine widow-mine-burrowed lurker lurker-burrowed lurker-mp-burrowed
                                dark-templar banshee ghost))))))
           (define has-army-det?
-            (for/or ([u (in-list (or (l34-ctx-ally-units ctx) '()))])
-              (and (hash? u)
-                   (not (eq? (hash-ref u 'is-hallucination #f) #t))
+            (for/or ([u (in-list (frame-perception-ally-detectors fp-eval))])
+              (and (not (eq? (hash-ref u 'is-hallucination #f) #t))
                    (not (eq? (hash-ref u 'hallucination? #f) #t))
                    (not (eq? (hash-ref u 'hallucination #f) #t))
-                   (memq (unit-type-sym u)
-                         '(observer observer-siege-mode overseer overseer-siege-mode raven))
-                   (real? (hash-ref u 'x #f)) (real? (hash-ref u 'y #f))
+                   (memq (unit-type-sym u) '(observer observer-siege-mode overseer overseer-siege-mode raven))
                    (fl<= (fast-dist2d (exact->inexact (hash-ref u 'x 9999.0))
                                       (exact->inexact (hash-ref u 'y 9999.0))
                                       l64-group-cx l64-group-cy)
@@ -37727,17 +37740,20 @@
                (and (or (pair? eval-enemies) (< our-s-eval 14.0))
                     (> est-e 0.0) (< our-s-eval (* 0.85 est-e)))))))
   (define active-spike-eta-eval
-    (let ([has-col? (ormap (lambda (u) (and (hash? u) (eq? (fast-canonical-unit-sym (unit-type-sym u)) 'colossus))) combat-units)]
-          [has-robo? (ormap (lambda (b) (and (hash? b) (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'robotics-facility))) l64-ally-bldgs-eval)])
-      (for/fold ([best 0.0]) ([b (in-list l64-ally-bldgs-eval)] #:when (hash? b))
-        (define bp (exact->inexact (hash-ref b 'build-progress 1.0)))
-        (define cs (fast-canonical-structure-sym (unit-type-sym b)))
-        (cond
-          [(and (fl< bp SC2-BUILD-COMPLETE-PROGRESS) (memq cs '(robotics-bay spire factory-techlab starport-techlab templar-archive)))
-           (let ([eta (fl* (fl- 1.0 bp) 36.0)]) (if (and (fl> eta 0.0) (or (fl<= best 0.0) (fl< eta best))) eta best))]
-          [(and (eq? cs 'robotics-bay) (fl>= bp SC2-BUILD-COMPLETE-PROGRESS) has-robo? (not has-col?))
-           (if (or (fl<= best 0.0) (fl< 15.0 best)) 15.0 best)]
-          [else best]))))
+    (let ([has-col? (> (fp-ally-count fp-eval 'colossus) 0)]
+          [has-robo? (> (fp-ally-total-count fp-eval 'robotics-facility) 0)])
+      (if (and (zero? (hash-count (frame-perception-ally-in-prog-counts fp-eval)))
+               (or (not has-robo?) has-col?))
+          0.0
+          (for/fold ([best 0.0]) ([b (in-list l64-ally-bldgs-eval)] #:when (hash? b))
+            (define bp (exact->inexact (hash-ref b 'build-progress 1.0)))
+            (define cs (fast-canonical-structure-sym (unit-type-sym b)))
+            (cond
+              [(and (fl< bp SC2-BUILD-COMPLETE-PROGRESS) (memq cs '(robotics-bay spire factory-techlab starport-techlab templar-archive)))
+               (let ([eta (fl* (fl- 1.0 bp) 36.0)]) (if (and (fl> eta 0.0) (or (fl<= best 0.0) (fl< eta best))) eta best))]
+              [(and (eq? cs 'robotics-bay) (fl>= bp SC2-BUILD-COMPLETE-PROGRESS) has-robo? (not has-col?))
+               (if (or (fl<= best 0.0) (fl< 15.0 best)) 15.0 best)]
+              [else best])))))
   (define our-workers-eval
     (safe-nonneg-int (+ (safe-nonneg-int (hash-ref obs 'mineral-harvesters 0) 0)
                         (safe-nonneg-int (hash-ref obs 'vespene-harvesters 0) 0))
@@ -37781,6 +37797,7 @@
                      (and (hash? mg)
                           (lambda (px py) (l34-wing-point-pathable? ctx px py))))
      #:fallback-pt l64-fb-pt
+     #:perception fp-eval
      #:state (and rt (rt-tactical-op-state rt))))
   (define op-mode (tactical-op-plan-op-mode op-plan))
   (define pred-engage? (if (hash? pred-ht-eval) (hash-ref pred-ht-eval 'should-engage? #t) #t))
@@ -38400,6 +38417,7 @@
      ;; and emits preserved `(unload-all-at tr-id x y)` (`396`/`913`/`1408`)!
      ;; Preserves emergency AoE offset drops (`w10-tac-3`), wounded-unit rescues, and `novel-34`!
      (when (pair? transports)
+       (sync-transport-tracker! transport-tr transports frame #:dead-tags dead-tags-rt)
        (define drop-enemy-workers
          (for/list ([e (in-list enemy-units)]
                     #:when (and (hash? e)
@@ -38503,26 +38521,14 @@
                                            12.0)))
                                 combat-units))))
              (define enemy-th-near
-               (and tr-solo-drop-raid?
-                    (for/first ([eb (in-list enemy-bldgs)]
-                                #:when (and (hash? eb)
-                                            (memq (fast-canonical-structure-sym (unit-type-sym eb))
-                                                  '(hatchery lair hive nexus command-center orbital-command planetary-fortress))
-                                            (real? (hash-ref eb 'x #f))
-                                            (real? (hash-ref eb 'y #f))
-                                            (<= (fast-dist2d tx ty
-                                                             (exact->inexact (hash-ref eb 'x 9999.0))
-                                                             (exact->inexact (hash-ref eb 'y 9999.0)))
-                                                40.0)))
-                      eb)))
-             (define fog-target-x
+               (and tr-solo-drop-raid? (l34-nearest-enemy-th ctx tx ty 40.0)))
+             (define-values (fog-target-x fog-target-y)
                (if enemy-th-near
-                   (exact->inexact (hash-ref enemy-th-near 'x enemy-x))
-                   (exact->inexact enemy-x)))
-             (define fog-target-y
-               (if enemy-th-near
-                   (exact->inexact (hash-ref enemy-th-near 'y enemy-y))
-                   (exact->inexact enemy-y)))
+                   (l34-th-backside-fog-xy ctx tx ty
+                                           (exact->inexact (hash-ref enemy-th-near 'x enemy-x))
+                                           (exact->inexact (hash-ref enemy-th-near 'y enemy-y))
+                                           3.5)
+                   (values (exact->inexact enemy-x) (exact->inexact enemy-y))))
              (define fog-target-dist (fast-dist2d tx ty fog-target-x fog-target-y))
              (define fog-mineral-approach?
                (and (> tr-cargo 0)
@@ -38622,12 +38628,15 @@
                  (l34-emit-preserved! ctx (list 'cast-spell tr-id 'medivac-boost tr-id)))
                (cond
                  [(and (>= drop-r 0.0) (<= d-drop drop-r))
-                  (l34-emit-preserved!
-                   ctx
-                   (list 'unload-all-at tr-id
-                         (safe-coord drop-x tx)
-                         (safe-coord drop-y ty)))]
-                 [(> d-drop 2.0)
+                  (unless (transport-unload-channel-locked? tr transport-tr tr-id frame)
+                    (when transport-tr (transport-tracker-record-unload! transport-tr tr-id frame))
+                    (l34-emit-preserved!
+                     ctx
+                     (list 'unload-all-at tr-id
+                           (safe-coord drop-x tx)
+                           (safe-coord drop-y ty))))]
+                 [(and (> d-drop 2.0)
+                       (not (transport-unload-channel-locked? tr transport-tr tr-id frame)))
                   (l34-emit-preserved!
                    ctx
                    (list 'move tr-id
@@ -38640,9 +38649,13 @@
                    (let ([bt (unit-type-sym b)])
                      (or (eq? bt 'lair) (eq? bt 'hive)))
                    (>= (hash-ref b 'build-progress 1.0) 1.0)))))
+     (define fleet-transports
+       (if (set-empty? transport-acted-tags)
+           transports
+           (filter (lambda (tr) (not (set-member? transport-acted-tags (hash-ref tr 'id -1)))) transports)))
      (define tr-dirs
        (cond
-         [(and (null? transports)
+         [(and (null? fleet-transports)
                (or (not lair-or-hive-ok?)
                    (and (hash-has-key? obs 'mineral-harvesters)
                         (not (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt)
@@ -38658,11 +38671,11 @@
                   (unit-supply-cost (unit-type-sym u)))
                 0.0))
           (define any-cargo?
-            (for/or ([tr (in-list transports)])
+            (for/or ([tr (in-list fleet-transports)])
               (or (pair? (hash-ref tr 'passengers '()))
                   (> (hash-ref tr 'cargo-space-taken 0) 0))))
           (define tr-pts
-            (for/list ([tr (in-list transports)])
+            (for/list ([tr (in-list fleet-transports)])
               (cons (exact->inexact (hash-ref tr 'x base-x))
                     (exact->inexact (hash-ref tr 'y base-y)))))
           (define-values (tr-min-x tr-max-x tr-min-y tr-max-y)
@@ -38699,14 +38712,14 @@
                      (or (fl<= (fl+ (fl* dx dx) (fl* dy dy)) r2)
                          (loop (cdr rem)))))))
           (define tr-ally-slice
-            (if (null? transports)
+            (if (null? fleet-transports)
                 (for/list ([u (in-list ally-units)]
                            #:when (eq? (unit-type-sym u) 'overlord))
                   u)
                 (let ([passenger-id-ht
                        (and any-cargo?
                             (let ([ht (make-hasheqv)])
-                              (for ([tr (in-list transports)])
+                              (for ([tr (in-list fleet-transports)])
                                 (for ([p (in-list (hash-ref tr 'passengers '()))])
                                   (define pid (if (hash? p) (hash-ref p 'tag (hash-ref p 'id #f)) p))
                                   (when (exact-integer? pid) (hash-set! ht pid #t))))
@@ -38728,10 +38741,8 @@
                               ([u (in-list ally-units)])
                       (define ut (unit-type-sym u))
                       (cond
-                        [(or (eq? ut 'warp-prism)
-                             (eq? ut 'warp-prism-phasing)
-                             (eq? ut 'medivac)
-                             (eq? ut 'overlord-transport)
+                        [(or (and (memq ut '(warp-prism warp-prism-phasing medivac overlord-transport))
+                                  (not (set-member? transport-acted-tags (hash-ref u 'id -1))))
                              (and lair-or-hive-ok? (eq? ut 'overlord))
                              (and passenger-id-ht
                                   (hash-ref passenger-id-ht (hash-ref u 'id -1) #f)))
@@ -38766,7 +38777,7 @@
                         (append tr-core capped-ground))))))
           (define tr-enemy-slice
             (cond
-              [(null? transports)
+              [(null? fleet-transports)
                (define ovi-pts
                  (for/list ([o (in-list tr-ally-slice)])
                    (cons (exact->inexact (hash-ref o 'x base-x))
@@ -38798,7 +38809,17 @@
                    (if (<= dmin 625.0)
                        (cons (cons dmin e) acc)
                        acc)))
-               (map cdr (take (sort scored < #:key car) (min 24 (length scored))))]
+               (define nearby-eths
+                 (for/list ([eb (in-list (frame-perception-enemy-ths (or (l34-ctx-fp ctx) (rt-ensure-frame-perception! rt obs))))]
+                            #:when (and (real? (hash-ref eb 'x #f)) (real? (hash-ref eb 'y #f))
+                                        (let ([bx0 (exact->inexact (hash-ref eb 'x 9999.0))]
+                                              [by0 (exact->inexact (hash-ref eb 'y 9999.0))])
+                                          (or (near-pts? tr-pts bx0 by0 676.0)
+                                              (<= (+ (* (- bx0 ex-tgt) (- bx0 ex-tgt))
+                                                     (* (- by0 ey-tgt) (- by0 ey-tgt)))
+                                                  676.0)))))
+                   eb))
+               (append (map cdr (take (sort scored < #:key car) (min 24 (length scored)))) nearby-eths)]
               [else
                (define e-bminx (fl- tr-min-x 19.0))
                (define e-bmaxx (fl+ tr-max-x 19.0))
@@ -38817,7 +38838,6 @@
                                 (near-pts? tr-pts ex ey 361.0))
                            (loop (cdr rem) (add1 cnt) (cons e acc))
                            (loop (cdr rem) cnt acc)))))]))
-          (sync-transport-tracker! transport-tr transports frame #:dead-tags dead-tags-rt)
           (plan-transport-fleet-micro tr-ally-slice tr-enemy-slice
                                       #:tracker transport-tr
                                       #:current-frame frame
@@ -39002,6 +39022,8 @@
                        (not (and (eq? (unit-type-sym tr) 'medivac)
                                  (= (safe-nonneg-int (hash-ref tr 'cargo-space-taken 0) 0) 0)
                                  (not (unit-medivac-loaded? tr))))
+                       (not (and (> (safe-nonneg-int (hash-ref tr 'cargo-space-taken 0) 0) 0)
+                                 (transport-unload-channel-locked? tr transport-tr (hash-ref tr 'id 706) frame)))
                        ;; Loop 65C (`#1874`/`#1876`): Leave empty Warp Prisms unclaimed for
                        ;; Phase 5b `step-multiprong-coordinator!` single-authority control!
                        (not (and mp-prism-single-auth?
@@ -39069,31 +39091,24 @@
   ;; over/near our mineral line (`<= 16.0t` from an owned townhall, NOT passing mid-map!),
   ;; AND ONLY assign nearby home defenders (`<= 28.0t` from a threatened owned base — NEVER
   ;; yanking a frontline pushing army `>= 40t` away like `#012` `620–643s`!).
-  (when (and live-tactics-obs?
-             (>= (length combat-units) 4))
+  (when (and live-tactics-obs? (>= (length combat-units) 4))
+    (define fp-cd (or (l34-ctx-fp ctx) (rt-ensure-frame-perception! rt obs)))
+    (define has-e-tr?
+      (> (+ (fp-enemy-count fp-cd 'medivac) (fp-enemy-count fp-cd 'warp-prism)
+            (fp-enemy-count fp-cd 'warp-prism-phasing) (fp-enemy-count fp-cd 'overlord-transport)) 0))
     (define cd-base-pts
-      (for/list ([b (in-list ally-bldgs)]
-                 #:when (and (hash? b)
-                             (memq (fast-canonical-structure-sym (unit-type-sym b))
-                                   '(hatchery lair hive nexus command-center orbital-command planetary-fortress))
-                             (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))))
-        (cons (exact->inexact (hash-ref b 'x base-x))
-              (exact->inexact (hash-ref b 'y base-y)))))
-    (define cd-threatened-base-pts
-      (if (pair? cd-base-pts)
-          (filter (lambda (bp)
-                    (ormap (lambda (e)
-                             (and (hash? e)
-                                  (memq (fast-canonical-unit-sym (unit-type-sym e))
-                                        '(medivac warp-prism warp-prism-phasing overlord-transport))
-                                  (real? (hash-ref e 'x #f)) (real? (hash-ref e 'y #f))
-                                  (<= (fast-dist2d (exact->inexact (hash-ref e 'x 9999.0))
-                                                   (exact->inexact (hash-ref e 'y 9999.0))
-                                                   (car bp) (cdr bp))
-                                      16.0)))
-                           enemy-units))
-                  cd-base-pts)
+      (if has-e-tr?
+          (for/list ([b (in-list (frame-perception-ally-ths fp-cd))]
+                     #:when (and (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))))
+            (cons (exact->inexact (hash-ref b 'x base-x)) (exact->inexact (hash-ref b 'y base-y))))
           '()))
+    (define cd-e-grid (frame-perception-enemy-all-grid fp-cd))
+    (define cd-threatened-base-pts
+      (filter (lambda (bp)
+                (and (fp-grid-nearest cd-e-grid (car bp) (cdr bp) 16.0 #:include-bldgs? #f
+                                      #:pred (lambda (ee) (memq (fp-entry-sym ee) '(medivac warp-prism warp-prism-phasing overlord-transport))))
+                     #t))
+              cd-base-pts))
     (when (pair? cd-threatened-base-pts)
       (define cd-free-allies
         (for/list ([u (in-list ally-units)]
@@ -41755,13 +41770,10 @@
   (define short-range-bio-syms
     '(marine marauder zergling roach hydralisk zealot stalker adept))
   (define (l34-friendly-th-coords)
+    (define fp0 (or (l34-ctx-fp ctx) (rt-ensure-frame-perception! (l34-ctx-rt ctx) (l34-ctx-obs ctx))))
     (define ths
-      (for/list ([b (in-list ally-bldgs)]
-                 #:when (and (hash? b)
-                             (memq (fast-canonical-structure-sym (unit-type-sym b))
-                                   '(hatchery lair hive nexus command-center orbital-command planetary-fortress))))
-        (cons (exact->inexact (hash-ref b 'x base-x))
-              (exact->inexact (hash-ref b 'y base-y)))))
+      (for/list ([b (in-list (frame-perception-ally-ths fp0))])
+        (cons (exact->inexact (hash-ref b 'x base-x)) (exact->inexact (hash-ref b 'y base-y)))))
     (if (pair? ths) ths (list (cons (exact->inexact base-x) (exact->inexact base-y)))))
   (define (l34-nearest-th-xy-dist th-coords x y)
     (for/fold ([bx (exact->inexact base-x)] [by (exact->inexact base-y)] [bd2 +inf.0]
@@ -41772,12 +41784,9 @@
       (define d2 (fl+ (fl* dx dx) (fl* dy dy)))
       (if (fl< d2 bd2) (values (car tc) (cdr tc) d2) (values bx by bd2))))
   (define (l34-home-reserved-queen-id-set th-coords)
+    (define fp0 (or (l34-ctx-fp ctx) (rt-ensure-frame-perception! (l34-ctx-rt ctx) (l34-ctx-obs ctx))))
     (define qs
-      (for/list ([u (in-list ally-units)]
-                 #:when (and (hash? u)
-                             (eq? (fast-canonical-unit-sym (unit-type-sym u)) 'queen)
-                             (exact-integer? (hash-ref u 'id #f))))
-        u))
+      (for/list ([u (in-list (frame-perception-ally-queens fp0))] #:when (exact-integer? (hash-ref u 'id #f))) u))
     (define cap (min (length qs) (+ (* 2 (max 1 (length th-coords))) 2)))
     (define ranked
       (sort qs <
@@ -41838,6 +41847,15 @@
          (define pcmaxx -inf.0)
          (define pcminy +inf.0)
          (define pcmaxy -inf.0)
+         ;; Consume Layer 1 `frame-perception` pre-filtered `ally-injured-transfuse` and `4.0t` spatial grids
+         ;; directly instead of nested O(Q * (A + B)) / O(Q * A * E) scans inside the Queen loop.
+         (define fp-p5a (or (l34-ctx-fp ctx) (rt-ensure-frame-perception! (l34-ctx-rt ctx) (l34-ctx-obs ctx))))
+         (define fp-transfuse-tgts (frame-perception-ally-injured-transfuse fp-p5a))
+         (define fp-enemy-g-p5a (frame-perception-enemy-all-grid fp-p5a))
+         (define fp-ally-g-p5a (frame-perception-ally-all-grid fp-p5a))
+         (define (q-live-combat-enemy? ee)
+           (define e (fp-entry-unit ee))
+           (and (combat-unit-record? e) (not (eq? (hash-ref e 'snapshot? #f) #t))))
          (for ([u (in-list ally-units)]
                #:when (hash? u))
            (define ut (unit-type-sym u))
@@ -41857,39 +41875,6 @@
               (when (and has-ally-queen? (eq? ut 'queen))
                 (define uid (hash-ref u 'id #f))
                 (when (exact-integer? uid)
-                  ;; W3-TAC-6: Exempt combat Queens with >= 50 energy within <= 10t of an injured
-                  ;; high-value ally (<65% HP) from home-recall & inject-queen reservation so Transfuse fires!
-                  (define queen-urgent-transfuse?
-                    (and (>= (hash-ref u 'energy 0) 50)
-                         (real? rx) (real? ry)
-                         (let ([fqx (exact->inexact rx)]
-                               [fqy (exact->inexact ry)])
-                           (or (for/or ([a (in-list ally-units)] #:when (hash? a))
-                                 (and (not (eqv? (hash-ref a 'id -1) uid))
-                                      (let* ([hp (hash-ref a 'hp #f)]
-                                             [mhp (or (hash-ref a 'max-hp #f) (hash-ref a 'hp-max #f))]
-                                             [ax (hash-ref a 'x #f)]
-                                             [ay (hash-ref a 'y #f)])
-                                        (and (real? hp) (real? mhp) (>= mhp 120.0)
-                                             (< hp (* 0.65 mhp))
-                                             (>= (- mhp hp) 50.0)
-                                             (real? ax) (real? ay)
-                                             (let ([dx (fl- fqx (exact->inexact ax))]
-                                                   [dy (fl- fqy (exact->inexact ay))])
-                                               (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 100.0))))))
-                               (for/or ([b (in-list ally-bldgs)] #:when (hash? b))
-                                 (and (memq (fast-canonical-structure-sym (unit-type-sym b))
-                                            '(hatchery lair hive spine-crawler spore-crawler))
-                                      (let* ([hp (hash-ref b 'hp #f)]
-                                             [mhp (or (hash-ref b 'max-hp #f) (hash-ref b 'hp-max #f))]
-                                             [bx (hash-ref b 'x #f)]
-                                             [by (hash-ref b 'y #f)])
-                                        (and (real? hp) (real? mhp) (> mhp 0.0)
-                                             (< hp (* 0.65 mhp))
-                                             (real? bx) (real? by)
-                                             (let ([dx (fl- fqx (exact->inexact bx))]
-                                                   [dy (fl- fqy (exact->inexact by))])
-                                               (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 100.0))))))))))
                   (define thc (or (hash-ref l34-sc 'th-coords-cache #f)
                                   (let ([c (l34-friendly-th-coords)])
                                     (hash-set! l34-sc 'th-coords-cache c)
@@ -41898,58 +41883,50 @@
                                    (let ([s (l34-home-reserved-queen-id-set thc)])
                                      (hash-set! l34-sc 'reserved-q-set s)
                                      s)))
-                  (define-values (qth-x qth-y qth-dist)
-                    (l34-nearest-th-xy-dist thc (hash-ref u 'x base-x) (hash-ref u 'y base-y)))
-                  ;; W5-TAC-2: Never recall frontline Queens home mid-fight when enemy combat is <= 16t
-                  ;; or allied combat is engaged <= 12t of the Queen (fixes z04 3/3 frontline Queens recalled 64t home!).
-                  (define queen-in-active-combat?
-                    (and (real? rx) (real? ry)
-                         (let ([fqx (exact->inexact rx)]
-                               [fqy (exact->inexact ry)])
-                           (or (for/or ([e (in-list enemy-units)] #:when (hash? e))
-                                 (and (combat-unit-record? e)
-                                      (not (memq (unit-type-sym e)
-                                                 '(overlord overlord-cocoon overlord-transport overlord-transport-cocoon
-                                                   overseer overseer-siege-mode observer larva egg
-                                                   changeling changeling-zealot changeling-zergling
-                                                   changeling-zergling-wings changeling-marine changeling-marine-shield
-                                                   creep-tumor creep-tumor-burrowed creep-tumor-queen)))
-                                      (real? (hash-ref e 'x #f)) (real? (hash-ref e 'y #f))
-                                      (let ([dx (fl- fqx (exact->inexact (hash-ref e 'x 9999.0)))]
-                                            [dy (fl- fqy (exact->inexact (hash-ref e 'y 9999.0)))])
-                                        (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 256.0))))
-                               (and (pair? enemy-units)
-                                    (for/or ([a (in-list combat-units)] #:when (hash? a))
-                                      (and (not (eqv? (hash-ref a 'id -1) uid))
-                                           (not (eq? (unit-type-sym a) 'queen))
-                                           (real? (hash-ref a 'x #f)) (real? (hash-ref a 'y #f))
-                                           (let ([ax (exact->inexact (hash-ref a 'x 9999.0))]
-                                                 [ay (exact->inexact (hash-ref a 'y 9999.0))])
-                                             (and (let ([dx (fl- fqx ax)] [dy (fl- fqy ay)])
-                                                    (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 144.0))
-                                                  (for/or ([e (in-list enemy-units)] #:when (hash? e))
-                                                    (and (combat-unit-record? e)
-                                                         (real? (hash-ref e 'x #f)) (real? (hash-ref e 'y #f))
-                                                         (let ([edx (fl- ax (exact->inexact (hash-ref e 'x 9999.0)))]
-                                                               [edy (fl- ay (exact->inexact (hash-ref e 'y 9999.0)))])
-                                                           (fl<= (fl+ (fl* edx edx) (fl* edy edy)) 256.0)))))))))))))
-                  (cond
-                    [(or queen-urgent-transfuse? queen-in-active-combat?) (void)]
-                    [(and (> qth-dist 35.0)
-                          (or (set-member? rset uid)
-                              (unit-leased-above? leases uid 'inject-queen frame)
-                              (unit-leased-above? leases uid 'creep-queen frame)))
-                     (add-tag! uid)
-                     (when (refractory-allow-action?! (live-bot-runtime-cooldown-tracker (l34-ctx-rt ctx))
-                                                      (list 'queen-home-recall uid)
-                                                      frame
-                                                      16)
-                       (l34-emit! ctx (list 'move uid (safe-coord qth-x base-x) (safe-coord qth-y base-y))))]
-                    [(unit-leased-above? leases uid 'creep-queen frame)
-                     (add-tag! uid)]
-                    [(or (unit-leased-above? leases uid 'inject-queen frame)
-                         (set-member? rset uid))
-                     (set! inject-q-rev (cons uid inject-q-rev))])))]
+                  (define in-rset? (set-member? rset uid))
+                  (define inject-leased? (unit-leased-above? leases uid 'inject-queen frame))
+                  (define creep-leased? (unit-leased-above? leases uid 'creep-queen frame))
+                  (when (or in-rset? inject-leased? creep-leased?)
+                    (define-values (qth-x qth-y qth-dist)
+                      (l34-nearest-th-xy-dist thc (hash-ref u 'x base-x) (hash-ref u 'y base-y)))
+                    (define queen-exempt?
+                      (and (real? rx) (real? ry)
+                           (let ([fqx (exact->inexact rx)] [fqy (exact->inexact ry)])
+                             (or (and (>= (hash-ref u 'energy 0) 50)
+                                      (for/or ([t (in-list fp-transfuse-tgts)])
+                                        (and (not (eqv? (hash-ref t 'id -1) uid))
+                                             (let ([dx (fl- fqx (exact->inexact (hash-ref t 'x 9999.0)))]
+                                                   [dy (fl- fqy (exact->inexact (hash-ref t 'y 9999.0)))])
+                                               (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 100.0)))))
+                                 (and (fp-grid-nearest fp-enemy-g-p5a fqx fqy 16.0 #:include-bldgs? #f
+                                                       #:pred (lambda (ee)
+                                                                (and (q-live-combat-enemy? ee)
+                                                                     (not (memq (fp-entry-sym ee)
+                                                                                '(overlord overlord-cocoon overlord-transport overlord-transport-cocoon
+                                                                                  overseer overseer-siege-mode observer larva egg
+                                                                                  changeling changeling-zealot changeling-zergling
+                                                                                  changeling-zergling-wings changeling-marine changeling-marine-shield
+                                                                                  creep-tumor creep-tumor-burrowed creep-tumor-queen))))))
+                                      #t)
+                                 (and (fp-grid-nearest fp-ally-g-p5a fqx fqy 12.0 #:include-bldgs? #f
+                                                       #:pred (lambda (ae)
+                                                                (and (not (= (fp-entry-tag ae) uid))
+                                                                     (not (eq? (fp-entry-sym ae) 'queen))
+                                                                     (combat-unit-record? (fp-entry-unit ae))
+                                                                     (and (fp-grid-nearest fp-enemy-g-p5a (fp-entry-x ae) (fp-entry-y ae) 16.0
+                                                                                           #:include-bldgs? #f #:pred q-live-combat-enemy?)
+                                                                          #t))))
+                                      #t)))))
+                    (cond
+                      [queen-exempt? (void)]
+                      [(> qth-dist 35.0)
+                       (add-tag! uid)
+                       (when (refractory-allow-action?! (live-bot-runtime-cooldown-tracker (l34-ctx-rt ctx))
+                                                        (list 'queen-home-recall uid) frame 16)
+                         (l34-emit! ctx (list 'move uid (safe-coord qth-x base-x) (safe-coord qth-y base-y))))]
+                      [creep-leased? (add-tag! uid)]
+                      [(or inject-leased? in-rset?)
+                       (set! inject-q-rev (cons uid inject-q-rev))]))))]
              [(eq? cr 'terran)
               (cond
                 [(eq? ut 'scv)
@@ -42120,7 +42097,8 @@
                 #:enemy-base-y (exact->inexact enemy-y)
                 #:inject-queen-tags inject-q-tags
                 #:exclude-tags spell-excl-tags
-                #:carrier-mode (if (hash? l34-sc) (hash-ref l34-sc 'l79-carrier-mode 'auto) 'auto))
+                #:carrier-mode (if (hash? l34-sc) (hash-ref l34-sc 'l79-carrier-mode 'auto) 'auto)
+                #:perception fp-p5a)
                '()))
          (define t-dirs
            (if has-terran-caster?
@@ -42200,10 +42178,15 @@
                   #:yamato-researched? (or (not (l34-ctx-live-upgrades-tracked? ctx))
                                            (l34-has-upgrade? ctx 'weapon-refit))
                   #:ghost-cloak-researched? (l34-has-upgrade? ctx 'personal-cloaking)
-                  #:interference-matrix-researched? (l34-has-upgrade? ctx 'interference-matrix)
+                  #:interference-matrix-researched?
+                  (or (not (sc2-upgrade-live-available? 'interference-matrix))
+                      (let ([bb (hash-ref (l34-ctx-obs ctx) 'base-build 0)])
+                        (and (exact-integer? bb) (> bb 0) (< bb 90870)))
+                      (l34-has-upgrade? ctx 'interference-matrix))
                   #:home-x hx
                   #:home-y hy
-                  #:exclude-tags spell-excl-tags))
+                  #:exclude-tags spell-excl-tags
+                  #:perception (if t-pure-worker-rush-no-bldg-repair? #f fp-p5a)))
                '()))
          (define p-dirs
            (if has-protoss-caster?
@@ -42225,7 +42208,8 @@
                 #:enemy-base-y (exact->inexact enemy-y)
                 #:choke-points (list (cons nat-x nat-y) (cons enemy-exp-x enemy-exp-y))
                 #:exclude-tags spell-excl-tags
-                #:carrier-mode (if (hash? l34-sc) (hash-ref l34-sc 'l79-carrier-mode 'auto) 'auto))
+                #:carrier-mode (if (hash? l34-sc) (hash-ref l34-sc 'l79-carrier-mode 'auto) 'auto)
+                #:perception fp-p5a)
                '()))
          (cond
            [(and (null? t-dirs) (null? p-dirs)) z-dirs]
@@ -43017,12 +43001,15 @@
             (l34-emit-preserved! ctx (unit-mode-directive->sexp cd))))))
       ;; L59 Tier-1A (`#1499`): Wire `plan-counter-unit-mode-micro` (incl. `break-enemy-cyclone-lock-on`)
       ;; when enemy Cyclone / Hellbat / landed Viking / Thor AP is visible!
-      (when (and (pair? enemy-units)
-                 (ormap (lambda (e)
-                          (and (hash? e)
-                               (memq (fast-canonical-unit-sym (unit-type-sym e))
-                                     '(cyclone hellbat viking-assault thor-ap))))
-                        enemy-units))
+      (when (let ([fp-cum (l34-ctx-fp ctx)])
+              (if (frame-perception? fp-cum)
+                  (> (+ (fp-enemy-count fp-cum 'cyclone) (fp-enemy-count fp-cum 'hellbat)
+                        (fp-enemy-count fp-cum 'viking-assault) (fp-enemy-count fp-cum 'thor-ap)) 0)
+                  (ormap (lambda (e)
+                           (and (hash? e)
+                                (memq (fast-canonical-unit-sym (unit-type-sym e))
+                                      '(cyclone hellbat viking-assault thor-ap))))
+                         enemy-units)))
         (define cum-allies
           (for/list ([u (in-list ally-units)]
                      #:when (and (hash? u)
@@ -43672,27 +43659,18 @@
     ;; to our hidden starting natural! ZERO diff on normal ladder (`skip-build-order? = #f`).
     (define nomacro-guarding-mineral-line?
       (and (rt-skip-build-order? sweep-rt)
-           (let* ([acx0 (exact->inexact (l34-ctx-prelim-army-cx ctx))]
+           (let* ([fp-eh (or (l34-ctx-fp ctx) (rt-ensure-frame-perception! sweep-rt sweep-obs))]
+                  [acx0 (exact->inexact (l34-ctx-prelim-army-cx ctx))]
                   [acy0 (exact->inexact (l34-ctx-prelim-army-cy ctx))]
-                  [au0 (or (l34-ctx-ally-units ctx) '())]
-                  [ab0 (or (l34-ctx-ally-bldgs ctx) '())])
-             (for/or ([b (in-list ab0)]
-                      #:when (and (hash? b)
-                                  (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))
-                                  (memq (fast-canonical-structure-sym (unit-type-sym b))
-                                        '(hatchery lair hive nexus command-center orbital-command planetary-fortress))))
+                  [ws0 (frame-perception-ally-workers fp-eh)])
+             (for/or ([b (in-list (frame-perception-ally-ths fp-eh))])
                (define tx (exact->inexact (hash-ref b 'x 0.0)))
                (define ty (exact->inexact (hash-ref b 'y 0.0)))
                (and (fl<= (fast-dist2d acx0 acy0 tx ty) 24.0)
                     (>= (count (lambda (u)
-                                 (and (hash? u)
-                                      (memq (unit-type-sym u) '(probe scv drone))
-                                      (real? (hash-ref u 'x #f)) (real? (hash-ref u 'y #f))
-                                      (fl<= (fast-dist2d tx ty
-                                                         (exact->inexact (hash-ref u 'x 9999.0))
-                                                         (exact->inexact (hash-ref u 'y 9999.0)))
-                                            16.0)))
-                               au0)
+                                 (fl<= (fast-dist2d tx ty (exact->inexact (hash-ref u 'x 9999.0))
+                                                    (exact->inexact (hash-ref u 'y 9999.0))) 16.0))
+                               ws0)
                         4))))))
     (define nomacro-fog-sweep?
       (and (rt-skip-build-order? sweep-rt)
@@ -44038,6 +44016,52 @@
              (assign-and-emit-squads! ground-squads #f)
              (hash-set! sweep-st 'unit-wp next-unit-wp)]))))
     endgame-hunt-active?))
+
+(define (l34-live-enemy-combat-units ctx)
+  (define fp (l34-ctx-fp ctx))
+  (define src (if (frame-perception? fp) (frame-perception-enemy-combat-units fp) (or (l34-ctx-enemy-units ctx) '())))
+  (define sc (l34-ctx-l34-sc ctx))
+  (define cached (and (hash? sc) (hash-ref sc 'l89-live-enemy-combat-cache #f)))
+  (if (and (pair? cached) (eq? (car cached) src))
+      (cdr cached)
+      (let ([res (for/list ([e (in-list src)]
+                            #:when (and (combat-unit-record? e) (not (eq? (hash-ref e 'snapshot? #f) #t))))
+                   e)])
+        (when (hash? sc) (hash-set! sc 'l89-live-enemy-combat-cache (cons src res)))
+        res)))
+
+(define (l34-nearest-enemy-th ctx fux fuy [max-r 22.0])
+  (define fp (l34-ctx-fp ctx))
+  (define eths (if (frame-perception? fp) (frame-perception-enemy-ths fp) (or (l34-ctx-enemy-bldgs ctx) '())))
+  (for/fold ([best #f] [bd (exact->inexact max-r)] #:result best) ([eb (in-list eths)])
+    (if (and (hash? eb)
+             (or (frame-perception? fp)
+                 (memq (fast-canonical-structure-sym (unit-type-sym eb))
+                       '(command-center orbital-command planetary-fortress hatchery lair hive nexus)))
+             (real? (hash-ref eb 'x #f)) (real? (hash-ref eb 'y #f)))
+        (let ([d (fast-dist2d fux fuy (exact->inexact (hash-ref eb 'x 9999.0)) (exact->inexact (hash-ref eb 'y 9999.0)))])
+          (if (fl<= d bd) (values eb d) (values best bd)))
+        (values best bd))))
+
+(define (l34-th-backside-fog-xy ctx fux fuy thx thy [push-dist 5.8])
+  (define obs0 (l34-ctx-obs ctx))
+  (define mps (if (hash? obs0) (hash-ref obs0 'mineral-patches '()) '()))
+  (define-values (mc msx msy)
+    (for/fold ([c 0] [sx 0.0] [sy 0.0]) ([m (in-list (if (list? mps) mps '()))])
+      (if (and (hash? m) (real? (hash-ref m 'x #f)) (real? (hash-ref m 'y #f)))
+          (let ([mx (exact->inexact (hash-ref m 'x 0.0))] [my (exact->inexact (hash-ref m 'y 0.0))])
+            (if (fl<= (fast-dist2d thx thy mx my) 10.5) (values (add1 c) (fl+ sx mx) (fl+ sy my)) (values c sx sy)))
+          (values c sx sy))))
+  (if (>= mc 2)
+      (let ([mcx (fl/ msx (exact->inexact mc))] [mcy (fl/ msy (exact->inexact mc))])
+        (values (safe-coord (fl+ (fl* 0.72 mcx) (fl* 0.28 thx)) thx)
+                (safe-coord (fl+ (fl* 0.72 mcy) (fl* 0.28 thy)) thy)))
+      (let* ([d-u (fast-dist2d fux fuy thx thy)]
+             [vx (if (fl> d-u 2.5) (fl- thx fux) (fl- thx (exact->inexact (l34-ctx-base-x ctx))))]
+             [vy (if (fl> d-u 2.5) (fl- thy fuy) (fl- thy (exact->inexact (l34-ctx-base-y ctx))))]
+             [vl (flmax 0.1 (flsqrt (fl+ (fl* vx vx) (fl* vy vy))))])
+        (values (safe-coord (fl+ thx (fl* (exact->inexact push-dist) (fl/ vx vl))) thx)
+                (safe-coord (fl+ thy (fl* (exact->inexact push-dist) (fl/ vy vl))) thy)))))
 
 (define (l34-phase5b-engage! ctx)
   (define endgame-hunt-active? (l34-run-endgame-building-hunt! ctx))
@@ -44768,13 +44792,12 @@
          (define lib-peel-harass-ids (mutable-seteqv))
          (define lib-peel-harass-ths '())
          (define lib-peel-unit-ids (mutable-seteqv))
-         (when (and live-p (pair? cu-p) (pair? eu-p) (pair? ab-p))
+         (define fp-p5b-mp (or (l34-ctx-fp ctx) (rt-ensure-frame-perception! rt-p obs-p)))
+         (when (and live-p (pair? cu-p)
+                    (> (+ (fp-enemy-count fp-p5b-mp 'liberator) (fp-enemy-count fp-p5b-mp 'liberator-ag)) 0))
            (define th-pts-aa
-             (for/list ([b (in-list ab-p)]
-                        #:when (and (hash? b)
-                                    (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))
-                                    (memq (fast-canonical-structure-sym (unit-type-sym b))
-                                          '(hatchery lair hive nexus command-center orbital-command planetary-fortress))))
+             (for/list ([b (in-list (frame-perception-ally-ths fp-p5b-mp))]
+                        #:when (and (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))))
                (cons (exact->inexact (hash-ref b 'x (l34-ctx-base-x ctx)))
                      (exact->inexact (hash-ref b 'y (l34-ctx-base-y ctx))))))
            (when (pair? th-pts-aa)
@@ -44861,18 +44884,8 @@
            (hash-set! sc-p 'l79-lib-peel-harass-ths lib-peel-harass-ths))
          ;; Loop 65 + Phase B + Loop 65B + Loop 65E (`#1828`/`#1846`/`#1863`/`#1909`): Thin operational
          ;; multiprong/rotate/backstab/defensive-split + Protoss empty-Prism Chargelot warp-in hook!
-         (let* ([th-syms '(hatchery lair hive nexus command-center orbital-command planetary-fortress)]
-                [ally-ths-mp
-                 (for/list ([b (in-list ab-p)]
-                            #:when (and (hash? b) (memq (fast-canonical-structure-sym (unit-type-sym b)) th-syms)))
-                   b)]
-                [eb-mp (or (l34-ctx-enemy-bldgs ctx) '())]
-                [enemy-ths-mp
-                 (for/list ([b (in-list eb-mp)]
-                            #:when (and (hash? b) (memq (fast-canonical-structure-sym (unit-type-sym b)) th-syms)))
-                   b)]
-                ;; Allow Prism backstab & multiprong even after enemy main dies (`em-cleared-p`)
-                ;; while surviving enemy TownHalls still exist (`pair? enemy-ths-mp`)!
+         (let* ([ally-ths-mp (frame-perception-ally-ths fp-p5b-mp)]
+                [enemy-ths-mp (frame-perception-enemy-ths fp-p5b-mp)]
                 [mp-main-cleared? (and em-cleared-p (null? enemy-ths-mp))]
                 [mp-race (live-bot-runtime-actual-race rt-p)])
            (when (and live-p (>= fr-p 5376)
@@ -44933,7 +44946,7 @@
                 #:delay-harass-allowed? mp-delay-harass?
                 #:endgame-hunt-active? endgame-hunt-active?
                 #:enemy-main-cleared? mp-main-cleared?
-                #:enemy-buildings eb-mp
+                #:enemy-buildings (or (l34-ctx-enemy-bldgs ctx) '())
                 #:bfs-dist-fn bfs-fn-p
                 #:ready-warp-gates (length ready-wgs-mp)
                 #:minerals mp-minerals
@@ -45060,7 +45073,7 @@
                                               [d-en (fast-dist2d px py fex-wp fey-wp)]
                                               [near-enemy-base?
                                                (or (fl<= d-en 16.0)
-                                                   (for/or ([eb (in-list eb-mp)])
+                                                   (for/or ([eb (in-list (or (l34-ctx-enemy-bldgs ctx) '()))])
                                                      (and (hash? eb) (real? (hash-ref eb 'x #f)) (real? (hash-ref eb 'y #f))
                                                           (fl<= (fast-dist2d px py
                                                                              (exact->inexact (hash-ref eb 'x 9999.0))
@@ -45103,14 +45116,11 @@
          [nx-r (exact->inexact (l34-ctx-nat-x ctx))]
          [ny-r (exact->inexact (l34-ctx-nat-y ctx))]
          [enemy-near-22?
-          (for/or ([e (in-list eu-r)])
-            (and (hash? e)
-                 (combat-unit-record? e)
-                 (not (eq? (hash-ref e 'snapshot? #f) #t))
-                 (let ([ex (exact->inexact (hash-ref e 'x 9999.0))]
-                       [ey (exact->inexact (hash-ref e 'y 9999.0))])
-                   (or (fl<= (fast-dist2d ex ey bx-r by-r) 22.0)
-                       (fl<= (fast-dist2d ex ey nx-r ny-r) 22.0)))))])
+          (for/or ([e (in-list (l34-live-enemy-combat-units ctx))])
+            (let ([ex (exact->inexact (hash-ref e 'x 9999.0))]
+                  [ey (exact->inexact (hash-ref e 'y 9999.0))])
+              (or (fl<= (fast-dist2d ex ey bx-r by-r) 22.0)
+                  (fl<= (fast-dist2d ex ey nx-r ny-r) 22.0))))])
     (define rt-r (l34-ctx-rt ctx))
     (define our-race-r
       (let ([r (and rt-r (live-bot-runtime-actual-race rt-r))])
@@ -45120,7 +45130,9 @@
     (when (and (l34-ctx-live-obs? ctx)
                (eq? our-race-r 'Protoss)
                (<= fr-r 6720)
-               (pair? (l34-ctx-ally-bldgs ctx))
+               (if rt-r
+                   (l34-has-home-economy-base? rt-r (if (pair? (l34-ctx-ally-bldgs ctx)) (max 1 (or (l34-ctx-live-owned-townhalls ctx) 0)) 0))
+                   (pair? (l34-ctx-ally-bldgs ctx)))
                (not (l34-ctx-under-tactics-base-attack? ctx))
                (not (l34-ctx-enemy-within-14-of-th? ctx))
                (not enemy-near-22?))
@@ -45153,14 +45165,11 @@
                              16.0)))))
           (define midmap-combat-clash?
             (and (not near-enemy-base-or-worker?)
-                 (for/or ([e (in-list eu-r)])
-                   (and (hash? e)
-                        (combat-unit-record? e)
-                        (not (eq? (hash-ref e 'snapshot? #f) #t))
-                        (fl<= (fast-dist2d ax-r ay-r
-                                           (exact->inexact (hash-ref e 'x 9999.0))
-                                           (exact->inexact (hash-ref e 'y 9999.0)))
-                              10.0)))))
+                 (for/or ([e (in-list (l34-live-enemy-combat-units ctx))])
+                   (fl<= (fast-dist2d ax-r ay-r
+                                      (exact->inexact (hash-ref e 'x 9999.0))
+                                      (exact->inexact (hash-ref e 'y 9999.0)))
+                         10.0))))
           (unless midmap-combat-clash?
             (define aid (hash-ref a 'id 0))
             (set-add! res-set aid)
@@ -45178,14 +45187,9 @@
                rt-r
                (eq? (hash-ref (rt-wall-state rt-r) 'l82-enemy-wall-open? #f) #t))
       (define enemy-combat-coords-r
-        (for/list ([e (in-list eu-r)]
-                   #:when (and (hash? e)
-                               (combat-unit-record? e)
-                               (not (eq? (hash-ref e 'snapshot? #f) #t))
-                               (real? (hash-ref e 'x #f))
-                               (real? (hash-ref e 'y #f))))
-          (cons (exact->inexact (hash-ref e 'x 0.0))
-                (exact->inexact (hash-ref e 'y 0.0)))))
+        (for/list ([e (in-list (l34-live-enemy-combat-units ctx))]
+                   #:when (and (real? (hash-ref e 'x #f)) (real? (hash-ref e 'y #f))))
+          (cons (exact->inexact (hash-ref e 'x 0.0)) (exact->inexact (hash-ref e 'y 0.0)))))
       (define early-punish-lings
         (for/list ([u (in-list combat-r)]
                    #:when (and (hash? u)
@@ -45217,42 +45221,16 @@
          [rt-rk (l34-ctx-rt ctx)]
          [dst-rk (and rt-rk (rt-door-state rt-rk))]
          [fr-rk (l34-ctx-frame ctx)]
-         [ab-rk (or (l34-ctx-ally-bldgs ctx) '())]
-         [th-list-rk
-          (for/list ([b (in-list ab-rk)]
-                     #:when (and (hash? b)
-                                 (memq (fast-canonical-structure-sym (unit-type-sym b))
-                                       '(hatchery lair hive nexus command-center orbital-command planetary-fortress))))
-            b)]
+         [fp-rk (or (l34-ctx-fp ctx) (and rt-rk (rt-ensure-frame-perception! rt-rk obs-rk)))]
+         [th-list-rk (if (frame-perception? fp-rk) (frame-perception-ally-ths fp-rk) '())]
          [has-th-rk?
-          (and (not (rt-skip-build-order? rt-rk))
-               (pair? th-list-rk)
-               (or (> (length ab-rk) 1)
-                   (> (length th-list-rk) 1)
-                   (for/or ([b (in-list th-list-rk)])
-                     (memq (fast-canonical-structure-sym (unit-type-sym b))
-                           '(orbital-command planetary-fortress lair hive)))
-                   (let ([mh (if (hash? obs-rk) (safe-finite-real (hash-ref obs-rk 'mineral-harvesters 0) 0) 0)]
-                         [gh (if (hash? obs-rk)
-                                 (safe-finite-real (hash-ref obs-rk 'vespene-harvesters
-                                                             (hash-ref obs-rk 'gas-harvesters 0))
-                                                   0)
-                                 0)])
-                     (>= (+ mh gh) 3))
-                   (let* ([th0 (car th-list-rk)]
-                          [tx (exact->inexact (hash-ref th0 'x 0.0))]
-                          [ty (exact->inexact (hash-ref th0 'y 0.0))]
-                          [near-w
-                           (count (lambda (u)
-                                    (and (hash? u)
-                                         (memq (unit-type-sym u) '(probe scv drone))
-                                         (real? (hash-ref u 'x #f)) (real? (hash-ref u 'y #f))
-                                         (fl<= (fast-dist2d tx ty
-                                                            (exact->inexact (hash-ref u 'x 9999.0))
-                                                            (exact->inexact (hash-ref u 'y 9999.0)))
-                                               16.0)))
-                                  (or (l34-ctx-ally-units ctx) '()))])
-                     (>= near-w 3))))])
+          (and (pair? th-list-rk)
+               (or (and (frame-perception? fp-rk) (frame-perception-has-home-economy-base? fp-rk))
+                   (and (if rt-rk (l34-has-home-economy-base? rt-rk (length th-list-rk)) #t)
+                        (hash? obs-rk)
+                        (>= (+ (safe-finite-real (hash-ref obs-rk 'mineral-harvesters 0) 0)
+                               (safe-finite-real (hash-ref obs-rk 'vespene-harvesters (hash-ref obs-rk 'gas-harvesters 0)) 0))
+                            3))))])
     (when (and (hash? dst-rk) (< fr-rk (hash-ref dst-rk 'l59-prev-barrier-frame -1)))
       (hash-set! dst-rk 'l59-prev-barrier-cnt 0)
       (hash-set! dst-rk 'l59-barrier-cleared-until -1)
@@ -45270,14 +45248,9 @@
       (define eu-rk (or (l34-ctx-enemy-units ctx) '()))
       (define eb-rk (or (l34-ctx-enemy-bldgs ctx) '()))
       (define th-pts-rk
-        (for/list ([b (in-list (append ab-rk eb-rk))]
-                   #:when (and (hash? b)
-                               (real? (hash-ref b 'x #f))
-                               (real? (hash-ref b 'y #f))
-                               (memq (fast-canonical-structure-sym (unit-type-sym b))
-                                     '(hatchery lair hive nexus command-center orbital-command planetary-fortress))))
-          (cons (exact->inexact (hash-ref b 'x 0.0))
-                (exact->inexact (hash-ref b 'y 0.0)))))
+        (for/list ([b (in-list (append th-list-rk (if (frame-perception? fp-rk) (frame-perception-enemy-ths fp-rk) '())))]
+                   #:when (and (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))))
+          (cons (exact->inexact (hash-ref b 'x 0.0)) (exact->inexact (hash-ref b 'y 0.0)))))
       (define (rk-collapsible-tower? n)
         (and (hash? n)
              (let ([nid (hash-ref n 'id (hash-ref n 'tag 0))]
@@ -45338,12 +45311,8 @@
                     (let ([st (fast-unit-combat-stats ut)])
                       (and (hash? st) (fl> (exact->inexact (hash-ref st 'ground-dps 0.0)) 0.0)))))))
       (define live-enemy-combat-rk
-        (for/list ([e (in-list eu-rk)]
-                   #:when (and (hash? e)
-                               (combat-unit-record? e)
-                               (not (hash-ref e 'snapshot? #f))
-                               (real? (hash-ref e 'x #f))
-                               (real? (hash-ref e 'y #f))))
+        (for/list ([e (in-list (l34-live-enemy-combat-units ctx))]
+                   #:when (and (real? (hash-ref e 'x #f)) (real? (hash-ref e 'y #f))))
           e))
       ;; Track nearby thin mineral walls & destructible rocks for post-clear follow-through
       ;; Check cheap neutral type/mineral-contents filter FIRST (`O(|neutrals|)`) before scanning
@@ -45514,10 +45483,15 @@
                 (l34-emit-preserved! ctx (list 'attack-unit uid rid)))))))
       ;; 3. Post-Barrier-Clear Follow-Through (`nc-07`/`nc-08`/`nc-09` cleared gap crossing)
       (when (and (hash? dst-rk)
-                 (null? eu-rk)
-                 (null? eb-rk)
+                 (null? live-enemy-combat-rk)
+                 (or (not has-th-rk?) (null? eb-rk))
                  (<= fr-rk (hash-ref dst-rk 'l59-barrier-cleared-until -1)))
-        (define gpt (hash-ref dst-rk 'l59-barrier-goal-pt #f))
+        (define gpt
+          (or (hash-ref dst-rk 'l59-barrier-goal-pt #f)
+              (and (not has-th-rk?) (pair? eb-rk) (hash? (car eb-rk))
+                   (real? (hash-ref (car eb-rk) 'x #f)) (real? (hash-ref (car eb-rk) 'y #f))
+                   (cons (exact->inexact (hash-ref (car eb-rk) 'x 0.0))
+                         (exact->inexact (hash-ref (car eb-rk) 'y 0.0))))))
         (when (and (pair? gpt) (real? (car gpt)) (real? (cdr gpt)))
           (define gx (exact->inexact (car gpt)))
           (define gy (exact->inexact (cdr gpt)))
@@ -46747,8 +46721,11 @@
     ;; switch off friendly-splash-risk targets!
     (define p5-tank-splash-handled-set
       (let* ([p5-ally-units (or (l34-ctx-ally-units ctx) '())]
+             [fp-p5t (l34-ctx-fp ctx)]
              [has-eligible-tank?
               (and (pair? enemy-units)
+                   (or (not (frame-perception? fp-p5t))
+                       (> (fp-ally-count fp-p5t 'siege-tank-sieged) 0))
                    (for/or ([u (in-list p5-ally-units)])
                      (and (hash? u)
                           (eq? (unit-type-sym u) 'siege-tank-sieged)
@@ -46759,7 +46736,7 @@
                                            (not (set-member? p5-home-guard-tags tid)))))))))])
         (and has-eligible-tank?
              (let ([handled (mutable-seteqv)])
-               (for ([std (in-list (plan-siege-tank-targets p5-ally-units enemy-units #:only-on-splash-risk? #t))])
+               (for ([std (in-list (plan-siege-tank-targets p5-ally-units enemy-units #:only-on-splash-risk? #t #:perception fp-p5t))])
                  (define stid (unit-mode-directive-unit-tag std))
                  (when (and (not (set-member? wave3-handled-tags stid))
                             (not (and has-combat-skip-tags? (hash-has-key? combat-skip-tags stid)))
@@ -46787,6 +46764,14 @@
                (and (pair? bf-rec) (<= frame (cdr bf-rec))))
              (let ([raw-wcd (hash-ref u 'weapon-cooldown (hash-ref u 'weapon_cooldown 0.0))])
                (or (not (real? raw-wcd)) (<= (exact->inexact raw-wcd) 0.05)))))
+      (define reaper-kd8-or-kite-ready?
+        (and (eq? (unit-type-sym u) 'reaper)
+             (let* ([cd-tr (and rt (live-bot-runtime-cooldown-tracker rt))]
+                    [cd-tbl (and (refractory-cooldown-tracker? cd-tr) (refractory-cooldown-tracker-table cd-tr))]
+                    [last-kd8 (and (hash? cd-tbl) (hash-ref cd-tbl (list 'kd8-charge uid) #f))]
+                    [kd8-ready? (or (not (exact-integer? last-kd8)) (>= (- frame last-kd8) 314))]
+                    [raw-wcd (hash-ref u 'weapon-cooldown (hash-ref u 'weapon_cooldown 0.0))])
+               (or kd8-ready? (and (real? raw-wcd) (> (exact->inexact raw-wcd) 0.08))))))
       (define skip?
         (or (and has-combat-skip-tags? (hash-has-key? combat-skip-tags uid))
             (and p5-p7-reserved-harass-set (set-member? p5-p7-reserved-harass-set uid))
@@ -46794,6 +46779,7 @@
             (and p5-tank-splash-handled-set (set-member? p5-tank-splash-handled-set uid))
             (and live-obs? (memq protected-class '(morph channel cast-walk)))
             (and (not post-blink-focus-ready?)
+                 (not reaper-kd8-or-kite-ready?)
                  (order-ledger-unit-in-attack-swing? oledger u))))
       (when (and (eq? (unit-type-sym u) 'carrier)
                  (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt) (list 'carrier-int uid) frame 68))
@@ -48482,7 +48468,7 @@
                  (eq? (hash-ref u 'pulsar-beam-active? #f) #t)
                  (and (list? o-buffs)
                       (for/or ([b (in-list o-buffs)])
-                        (or (eqv? b 56) (eq? b 'oracle-weapon) (eq? b 'pulsar-beam))))
+                        (or (eqv? b 99) (eq? b 'oracle-weapon) (eq? b 'pulsar-beam))))
                  (let ([sc-rt (l34-ctx-spell-claims-rt ctx)])
                    (and sc-rt (hash-has-key? (spell-claims-oracle-beam-start sc-rt) uid)))))
            (define o-ehp (exact->inexact (unit-total-hp-and-shield u)))
@@ -48654,16 +48640,9 @@
                    o-raid-safe?
                    (< (length o-workers) 4)
                    (<= (length combat-units) 4)
-                   (or oracle-beam-on? (and (fl>= o-en 35.0) (fl>= o-sh 35.0)))
-                   (fl<= o-fog-d 22.0)
-                   (fl> o-fog-d 2.5))
-              ;; L49-W1 + L49-W2: Push past front Marines AND `+6.5t` past the enemy TownHall into
-              ;; the mineral-line backside so workers in Fog behind the CC are revealed immediately!
-              (define ovx (fl- o-fog-tx fux-o))
-              (define ovy (fl- o-fog-ty fuy-o))
-              (define ovl (flmax 0.1 (flsqrt (fl+ (fl* ovx ovx) (fl* ovy ovy)))))
-              (define o-back-tx (safe-coord (fl+ o-fog-tx (fl* 6.5 (fl/ ovx ovl))) o-fog-tx))
-              (define o-back-ty (safe-coord (fl+ o-fog-ty (fl* 6.5 (fl/ ovy ovl))) o-fog-ty))
+                   (or oracle-beam-on? (and (fl>= o-en 25.0) (fl>= o-sh 25.0)))
+                   (fl<= o-fog-d 24.0))
+              (define-values (o-back-tx o-back-ty) (l34-th-backside-fog-xy ctx fux-o fuy-o o-fog-tx o-fog-ty 6.2))
               (define-values (ox-wp oy-wp _flk?) (oracle-flank-around-aa o-back-tx o-back-ty))
               (set-add! wave3-handled-tags uid)
               (l34-emit-preserved! ctx (list 'move uid ox-wp oy-wp))]
@@ -48892,27 +48871,34 @@
                                                   (exact->inexact (hash-ref e 'y 9999.0)))
                                      16.0)))
                         enemy-units)))
+           (define near-det-for-dt
+             (and (pair? live-enemy-dets)
+                  (argmin (lambda (d)
+                            (fast-dist2d fux-dt fuy-dt
+                                         (exact->inexact (hash-ref d 'x ex))
+                                         (exact->inexact (hash-ref d 'y ey))))
+                          live-enemy-dets)))
+           (define dt-near-det-mobile?
+             (and (hash? near-det-for-dt)
+                  (memq (fast-canonical-unit-sym (unit-type-sym near-det-for-dt))
+                        '(observer observer-siege-mode overseer overseer-siege-mode raven))))
            (cond
              [(and (not dt-has-blink?)
-                   (pair? live-enemy-dets)
+                   near-det-for-dt
                    (>= anti-det-allies-cnt 2)
-                   (>= enemy-guard-cnt 3))
-              (define near-det
-                (argmin (lambda (d)
-                          (fast-dist2d fux-dt fuy-dt
-                                       (exact->inexact (hash-ref d 'x ex))
-                                       (exact->inexact (hash-ref d 'y ey))))
-                        live-enemy-dets))
-              (define dtx (exact->inexact (hash-ref near-det 'x ex)))
-              (define dty (exact->inexact (hash-ref near-det 'y ey)))
+                   (>= enemy-guard-cnt (if dt-near-det-mobile? 2 3)))
+              (define dtx (exact->inexact (hash-ref near-det-for-dt 'x ex)))
+              (define dty (exact->inexact (hash-ref near-det-for-dt 'y ey)))
               (define d-det (fast-dist2d fux-dt fuy-dt dtx dty))
+              (define dt-trig-r (if dt-near-det-mobile? 16.5 12.2))
+              (define dt-stage-r (if dt-near-det-mobile? 18.0 12.6))
               (set-add! wave3-handled-tags uid)
-              (when (fl< d-det 12.2)
+              (when (fl< d-det dt-trig-r)
                 (define vx (fl- fux-dt dtx))
                 (define vy (fl- fuy-dt dty))
                 (define vl (flmax 0.1 (flsqrt (fl+ (fl* vx vx) (fl* vy vy)))))
-                (define stg-x (safe-coord (fl+ dtx (fl* 12.6 (fl/ vx vl))) ux))
-                (define stg-y (safe-coord (fl+ dty (fl* 12.6 (fl/ vy vl))) uy))
+                (define stg-x (safe-coord (fl+ dtx (fl* dt-stage-r (fl/ vx vl))) ux))
+                (define stg-y (safe-coord (fl+ dty (fl* dt-stage-r (fl/ vy vl))) uy))
                 (l34-emit-preserved! ctx (list 'move uid stg-x stg-y)))]
              [else
               (l34-emit-engage-or-rally! ctx uid ux uy ex ey eid nearest-enemy-tank zergling-hold-off-pf-siege? tank-supporting-vs-static? unit-should-engage-target? u ut can-hit-target? edist2 target-enemy)])]
@@ -48945,25 +48931,67 @@
              (l34-emit-preserved! ctx (list 'cast-spell uid 'prismatic-alignment)))
            (l34-emit-engage-or-rally! ctx uid ux uy ex ey eid nearest-enemy-tank zergling-hold-off-pf-siege? tank-supporting-vs-static? unit-should-engage-target? u ut can-hit-target? edist2 target-enemy)]
           [(reaper)
-           ;; W12-P0-4-rt (`w12-tac-4` / `t06`): Throw KD8 Charge (`2588`, 5t range, 314f CD) onto
-           ;; pursuing ground enemies within 5.0t before continuing normal stutter/kite!
-           (define target-ground-combat?
-             (and (hash? target-enemy)
-                  (not (or (eq? (hash-ref target-enemy 'flying #f) #t)
-                           (eq? (hash-ref target-enemy 'flying? #f) #t)
-                           (eq? (hash-ref target-enemy 'is-flying #f) #t)
-                           (fast-unit-is-flying-sym? etype)))
-                  (not (hash-ref target-enemy 'structure? #f))))
-           (if (and target-ground-combat?
-                    (fl<= edist2 25.0)
-                    (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt)
-                                               (list 'kd8-charge uid)
-                                               frame
-                                               314))
-               (let ([kx (safe-coord (+ (* 0.75 (exact->inexact ex)) (* 0.25 (exact->inexact ux))) ex)]
-                     [ky (safe-coord (+ (* 0.75 (exact->inexact ey)) (* 0.25 (exact->inexact uy))) ey)])
-                 (l34-emit-preserved! ctx (list 'cast-spell uid 'kd8-charge kx ky)))
-               (l34-emit-engage-or-rally! ctx uid ux uy ex ey eid nearest-enemy-tank zergling-hold-off-pf-siege? tank-supporting-vs-static? unit-should-engage-target? u ut can-hit-target? edist2 target-enemy))]
+           ;; Prioritize KD8 Charge (`2588`, 5t cast range, 314f CD), kite melee/pursuers on weapon cooldown,
+           ;; and push behind visible enemy TownHalls into fogged mineral arcs when guards are cleared!
+           (define fux-rp (exact->inexact ux))
+           (define fuy-rp (exact->inexact uy))
+           (define rp-wcd (let ([w (hash-ref u 'weapon-cooldown (hash-ref u 'weapon_cooldown 0.0))])
+                            (if (real? w) (exact->inexact w) 0.0)))
+           (define-values (kd8-tgt kd8-d nearest-gnd-pursuer pursuer-d rp-wcnt rp-gcnt)
+             (for/fold ([kt #f] [kd 5.51] [pt #f] [pd 4.21] [wc 0] [gc 0])
+                       ([e (in-list enemy-units)]
+                        #:when (and (hash? e) (not (p5-snapshot-entity? e))
+                                    (real? (hash-ref e 'x #f)) (real? (hash-ref e 'y #f))))
+               (define ec (fast-canonical-unit-sym (unit-type-sym e)))
+               (define e-fly? (or (eq? (hash-ref e 'flying #f) #t) (eq? (hash-ref e 'flying? #f) #t)
+                                  (eq? (hash-ref e 'is-flying #f) #t) (fast-unit-is-flying-sym? ec)))
+               (define e-struct?
+                 (or (hash-ref e 'structure? #f)
+                     (not (zero? (bitwise-and (combat:unit-attribute-mask ec) combat:SC2-UNIT-ATTR-STRUCTURE)))))
+               (define d (fast-dist2d fux-rp fuy-rp (exact->inexact (hash-ref e 'x 9999.0)) (exact->inexact (hash-ref e 'y 9999.0))))
+               (define is-w? (and (memq ec '(scv probe drone mule)) #t))
+               (define is-c? (and (not is-w?) (not e-struct?) (combat-unit-record? e)))
+               (values (if (and (not e-fly?) (not e-struct?) (fl< d kd)) e kt)
+                       (if (and (not e-fly?) (not e-struct?) (fl< d kd)) d kd)
+                       (if (and is-c? (not e-fly?) (fl< d pd)) e pt)
+                       (if (and is-c? (not e-fly?) (fl< d pd)) d pd)
+                       (if (and is-w? (fl<= d 14.0)) (add1 wc) wc)
+                       (if (and is-c? (fl<= d 12.0)) (add1 gc) gc))))
+           (define eff-kd8-tgt
+             (or kd8-tgt
+                 (and (hash? target-enemy) (fl<= edist2 25.0)
+                      (not (or (eq? (hash-ref target-enemy 'flying #f) #t) (eq? (hash-ref target-enemy 'flying? #f) #t)
+                               (eq? (hash-ref target-enemy 'is-flying #f) #t) (fast-unit-is-flying-sym? etype)
+                               (hash-ref target-enemy 'structure? #f)))
+                      target-enemy)))
+           (define rp-fog-th (and live-obs? (< rp-wcnt 4) (<= rp-gcnt 2) (<= (length combat-units) 6)
+                                  (l34-nearest-enemy-th ctx fux-rp fuy-rp 22.0)))
+           (cond
+             [(and eff-kd8-tgt
+                   (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt) (list 'kd8-charge uid) frame 314))
+              (define kex (exact->inexact (hash-ref eff-kd8-tgt 'x ex)))
+              (define key (exact->inexact (hash-ref eff-kd8-tgt 'y ey)))
+              (define vx (fl- kex fux-rp)) (define vy (fl- key fuy-rp))
+              (define vl (flmax 0.1 (flsqrt (fl+ (fl* vx vx) (fl* vy vy)))))
+              (define throw-r (flmin 4.8 (fl* 0.85 vl)))
+              (define kx (safe-coord (fl+ fux-rp (fl* throw-r (fl/ vx vl))) kex))
+              (define ky (safe-coord (fl+ fuy-rp (fl* throw-r (fl/ vy vl))) key))
+              (set-add! wave3-handled-tags uid)
+              (l34-emit-preserved! ctx (list 'cast-spell uid 'kd8-charge kx ky))]
+             [(and nearest-gnd-pursuer (fl> rp-wcd 0.08))
+              (define px (exact->inexact (hash-ref nearest-gnd-pursuer 'x ex)))
+              (define py (exact->inexact (hash-ref nearest-gnd-pursuer 'y ey)))
+              (define-values (kx ky) (compute-kite-vector fux-rp fuy-rp px py 3.2))
+              (set-add! wave3-handled-tags uid)
+              (l34-emit-preserved! ctx (list 'move uid (safe-coord kx ux) (safe-coord ky uy)))]
+             [(and rp-fog-th (= rp-gcnt 0))
+              (define-values (bx by) (l34-th-backside-fog-xy ctx fux-rp fuy-rp
+                                                             (exact->inexact (hash-ref rp-fog-th 'x p5-ex0))
+                                                             (exact->inexact (hash-ref rp-fog-th 'y p5-ey0)) 5.5))
+              (set-add! wave3-handled-tags uid)
+              (l34-emit-preserved! ctx (list 'move uid bx by))]
+             [else
+              (l34-emit-engage-or-rally! ctx uid ux uy ex ey eid nearest-enemy-tank zergling-hold-off-pf-siege? tank-supporting-vs-static? unit-should-engage-target? u ut can-hit-target? edist2 target-enemy)])]
           [(sentry)
            (cond
              [(and (not live-obs?)
@@ -49035,27 +49063,49 @@
              [else
               (l34-emit-engage-or-rally! ctx uid ux uy ex ey eid nearest-enemy-tank zergling-hold-off-pf-siege? tank-supporting-vs-static? unit-should-engage-target? u ut can-hit-target? edist2 target-enemy)])]
           [(adept)
+           (define fux-ad (exact->inexact ux)) (define fuy-ad (exact->inexact uy))
            (define adept-fork-shade?
              (and bo-fork-active?
                   (not under-tactics-base-attack?)
                   (> (+ (* (- bo-sx ux) (- bo-sx ux))
                         (* (- bo-sy uy) (- bo-sy uy)))
                      64.0)))
-           (if (and (or adept-fork-shade?
-                        (not live-upgrades-tracked?)
-                        (fl<= edist2 144.0))
-                    (or (not live-obs?)
-                        (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt)
-                                                   (list 'adept-shade uid)
-                                                   frame
-                                                   248)))
-               (begin
-                 (l34-emit! ctx (list 'cast uid 'psionic-transfer
-                              (if adept-fork-shade? bo-sx ex)
-                              (if adept-fork-shade? bo-sy ey)))
-                 (unless live-obs?
-                   (l34-emit-engage-or-rally! ctx uid ux uy ex ey eid nearest-enemy-tank zergling-hold-off-pf-siege? tank-supporting-vs-static? unit-should-engage-target? u ut can-hit-target? edist2 target-enemy)))
-               (l34-emit-engage-or-rally! ctx uid ux uy ex ey eid nearest-enemy-tank zergling-hold-off-pf-siege? tank-supporting-vs-static? unit-should-engage-target? u ut can-hit-target? edist2 target-enemy))]
+           (define-values (ad-wcnt ad-gcnt)
+             (if (and live-obs? (<= (length combat-units) 6))
+                 (for/fold ([wc 0] [gc 0]) ([e (in-list enemy-units)] #:when (and (hash? e) (not (p5-snapshot-entity? e)) (real? (hash-ref e 'x #f)) (real? (hash-ref e 'y #f))))
+                   (define ec (fast-canonical-unit-sym (unit-type-sym e)))
+                   (define d (fast-dist2d fux-ad fuy-ad (exact->inexact (hash-ref e 'x 9999.0)) (exact->inexact (hash-ref e 'y 9999.0))))
+                   (cond [(and (memq ec '(scv probe drone mule)) (fl<= d 14.0)) (values (add1 wc) gc)]
+                         [(and (combat-unit-record? e) (fl<= d 12.0)) (values wc (add1 gc))]
+                         [else (values wc gc)]))
+                 (values 4 4)))
+           (define ad-fog-th
+             (and live-obs? (< ad-wcnt 4) (<= ad-gcnt 2) (<= (length combat-units) 6)
+                  (l34-nearest-enemy-th ctx fux-ad fuy-ad 22.0)))
+           (define-values (ad-back-x ad-back-y)
+             (if ad-fog-th
+                 (l34-th-backside-fog-xy ctx fux-ad fuy-ad
+                                         (exact->inexact (hash-ref ad-fog-th 'x p5-ex0))
+                                         (exact->inexact (hash-ref ad-fog-th 'y p5-ey0)) 5.5)
+                 (values ex ey)))
+           (cond
+             [(and (or adept-fork-shade? ad-fog-th (not live-upgrades-tracked?) (fl<= edist2 144.0))
+                   (or (not live-obs?)
+                       (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt) (list 'adept-shade uid) frame 248)))
+              (l34-emit! ctx (list 'cast uid 'psionic-transfer
+                                   (cond [adept-fork-shade? bo-sx] [ad-fog-th ad-back-x] [else ex])
+                                   (cond [adept-fork-shade? bo-sy] [ad-fog-th ad-back-y] [else ey])))
+              (cond
+                [ad-fog-th
+                 (set-add! wave3-handled-tags uid)
+                 (l34-emit-preserved! ctx (list 'move uid ad-back-x ad-back-y))]
+                [(not live-obs?)
+                 (l34-emit-engage-or-rally! ctx uid ux uy ex ey eid nearest-enemy-tank zergling-hold-off-pf-siege? tank-supporting-vs-static? unit-should-engage-target? u ut can-hit-target? edist2 target-enemy)])]
+             [ad-fog-th
+              (set-add! wave3-handled-tags uid)
+              (l34-emit-preserved! ctx (list 'move uid ad-back-x ad-back-y))]
+             [else
+              (l34-emit-engage-or-rally! ctx uid ux uy ex ey eid nearest-enemy-tank zergling-hold-off-pf-siege? tank-supporting-vs-static? unit-should-engage-target? u ut can-hit-target? edist2 target-enemy)])]
           [(siege-tank siege-tank-sieged)
            (define is-sieged? (or (eq? ut 'siege-tank-sieged) (hash-ref u 'sieged #f)))
            (define min-enemy-dist (l34-min-eng-dist2d ctx ux uy ex ey))
@@ -49385,20 +49435,16 @@
                                                   (fl- b-safe-det-r 5.5))))))
                    e)
                  '()))
-           (define b-enemy-th
-             (and b-undetected-cloak?
-                  (for/first ([eb (in-list (l34-ctx-enemy-bldgs ctx))]
-                              #:when (and (hash? eb)
-                                          (memq (fast-canonical-structure-sym (unit-type-sym eb))
-                                                '(command-center orbital-command planetary-fortress hatchery lair hive nexus))
-                                          (real? (hash-ref eb 'x #f)) (real? (hash-ref eb 'y #f))
-                                          (fl<= (fast-dist2d fux-b fuy-b
-                                                             (exact->inexact (hash-ref eb 'x 9999.0))
-                                                             (exact->inexact (hash-ref eb 'y 9999.0)))
-                                                22.0)))
-                    eb)))
+           (define b-enemy-th (l34-nearest-enemy-th ctx fux-b fuy-b 24.0))
            (define b-anchor-x (if b-enemy-th (exact->inexact (hash-ref b-enemy-th 'x p5-ex0)) p5-ex0))
            (define b-anchor-y (if b-enemy-th (exact->inexact (hash-ref b-enemy-th 'y p5-ey0)) p5-ey0))
+           (define b-aa-near-self?
+             (for/or ([e (in-list enemy-units)])
+               (and (hash? e) (not (p5-snapshot-entity? e))
+                    (memq (fast-canonical-unit-sym (unit-type-sym e))
+                          '(queen marine stalker hydralisk viking-fighter phoenix corruptor mutalisk cyclone thor thor-ap))
+                    (real? (hash-ref e 'x #f)) (real? (hash-ref e 'y #f))
+                    (fl<= (fast-dist2d fux-b fuy-b (exact->inexact (hash-ref e 'x 9999.0)) (exact->inexact (hash-ref e 'y 9999.0))) 11.0))))
            (define b-chase-workers
              (if b-undetected-cloak?
                  (for/list ([e (in-list enemy-units)]
@@ -49498,17 +49544,12 @@
               (set-add! wave3-handled-tags uid)
               (l34-emit-preserved! ctx (list 'attack-unit uid (hash-ref best-bw 'id eid)))]
              [(and live-obs?
-                   b-undetected-cloak?
+                   (or b-undetected-cloak? (and (not b-detector-near?) (not b-aa-near-self?)))
                    (null? b-chase-workers)
                    (<= (length combat-units) 4)
-                   (fl<= b-fog-d 22.0)
-                   (fl> b-fog-d 3.5))
-              ;; Fly across/past the enemy TownHall into the Fog mineral line to find evacuated workers!
-              (define bvx (fl- b-anchor-x fux-b))
-              (define bvy (fl- b-anchor-y fuy-b))
-              (define bvl (flmax 0.1 (flsqrt (fl+ (fl* bvx bvx) (fl* bvy bvy)))))
-              (define push-x (safe-coord (fl+ b-anchor-x (fl* 3.2 (fl/ bvx bvl))) b-anchor-x))
-              (define push-y (safe-coord (fl+ b-anchor-y (fl* 3.2 (fl/ bvy bvl))) b-anchor-y))
+                   b-enemy-th
+                   (fl<= b-fog-d 24.0))
+              (define-values (push-x push-y) (l34-th-backside-fog-xy ctx fux-b fuy-b b-anchor-x b-anchor-y 5.8))
               (set-add! wave3-handled-tags uid)
               (l34-emit-preserved! ctx (list 'move uid push-x push-y))]
              [else
@@ -49650,12 +49691,15 @@
              [(and live-obs?
                    (< h-wcnt 6)
                    h-pack-mostly-hellions?
-                   (pair? h-blockers)
                    (<= (length h-blockers) 3)
                    (= h-other-combat 0)
-                   (fl<= h-fog-d 22.0)
-                   (fl> h-fog-d 4.0))
-              (define-values (fx-wp fy-wp) (hellion-flank-waypoint h-fog-tx h-fog-ty))
+                   (or (pair? h-blockers) h-fog-th-near)
+                   (fl<= h-fog-d 24.0))
+              (define-values (hb-tx hb-ty)
+                (if h-fog-th-near
+                    (l34-th-backside-fog-xy ctx fux-h fuy-h h-fog-tx h-fog-ty 5.5)
+                    (values h-fog-tx h-fog-ty)))
+              (define-values (fx-wp fy-wp) (hellion-flank-waypoint hb-tx hb-ty))
               (set-add! wave3-handled-tags uid)
               (l34-emit-preserved! ctx (list 'move uid fx-wp fy-wp))]
              [(and (>= h-wcnt 3) h-target-worker? eid (fl<= edist2 36.0))
@@ -51419,7 +51463,8 @@
                                        (and (< avg-rat 0.75)
                                             (or (< avg-rat 0.50) (>= low45 3))
                                             (> epwr (* 1.75 (max 1.0 apwr))))))))])
-                   (not (or home-defense-emergency? survival-emergency?)))))
+                   (or (not (and rt (l34-has-home-economy-base? rt (l34-ctx-live-owned-townhalls ctx))))
+                       (not (or home-defense-emergency? survival-emergency?))))))
           (unless (or skip-layer34-macro-leak? skip-worker-proxy-pull? skip-dummy?
                       skip-full-hp-repair? skip-adept-shade-cd? skip-overseer-changeling-spam?
                       skip-widow-mine-retarget-spam? skip-premature-mass-recall?
@@ -51543,11 +51588,11 @@
   ;; `combat-units` AND include `widow-mine`/`widow-mine-burrowed` so friendly Overseers ALWAYS
   ;; advance within `<= 7.5t` (`6.8t`, strictly outside `5.0t` mine range and inside `11.0t` reveal!)
   ;; to illuminate mineral-line Widow Mines for defending Queens!
-  (define has-ally-queen-l31?
-    (for/or ([u (in-list ally-units)])
-      (and (hash? u) (eq? (unit-type-sym u) 'queen))))
+  (define fp-p7 (or (l34-ctx-fp ctx) (rt-ensure-frame-perception! rt obs)))
+  (define has-ally-queen-l31? (pair? (frame-perception-ally-queens fp-p7)))
   (define l31-undetected-cloak-enemies
-    (if (and (pair? enemy-units)
+    (if (and (or (pair? (frame-perception-enemy-cloaked-or-burrowed fp-p7))
+                 (> (fp-enemy-count fp-p7 'widow-mine) 0))
              (or (pair? (l34-ctx-combat-units ctx)) has-ally-queen-l31?))
         (for/list ([e (in-list enemy-units)]
                    #:when (and (hash? e)
@@ -51583,60 +51628,29 @@
                  (exact->inexact (hash-ref eb 'y 9999.0))
                  #f)))
         '()))
-  ;; L55-T2 (`#16 RustyNikolaj` + `#75 PvT who`): Track owned spread bases (`>= 2` townhalls
-  ;; `> 14t` apart) and live Observers so `>= 2` Observers never stack onto a single cloaked
-  ;; cluster when a second base is exposed or under simultaneous attack!
   (define l55-owned-th-coords-det
-    (for/list ([b (in-list ally-bldgs)]
-               #:when (and (hash? b)
-                           (real? (hash-ref b 'x #f))
-                           (real? (hash-ref b 'y #f))
-                           (memq (fast-canonical-structure-sym (unit-type-sym b))
-                                 '(nexus hatchery lair hive command-center orbital-command planetary-fortress))))
-      (cons (exact->inexact (hash-ref b 'x base-x))
-            (exact->inexact (hash-ref b 'y base-y)))))
+    (for/list ([b (in-list (frame-perception-ally-ths fp-p7))]
+               #:when (and (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))))
+      (cons (exact->inexact (hash-ref b 'x base-x)) (exact->inexact (hash-ref b 'y base-y)))))
   (define l55-spread-multi-base?
     (and (>= (length l55-owned-th-coords-det) 2)
          (for/or ([a (in-list l55-owned-th-coords-det)])
            (for/or ([b (in-list l55-owned-th-coords-det)])
              (fl> (fast-dist2d (car a) (cdr a) (car b) (cdr b)) 14.0)))))
   (when (pair? l31-undetected-cloak-enemies)
-    ;; L55-T11 (`#005 PvT who`) + R1 (`#10 puck`): Partition true UNDETECTED (`cloak = 1`) enemies
-    ;; from already-revealed (`cloak = 2`) / Widow Mine entries so detectors ALWAYS fly to
-    ;; undetected threats first: permanently-cloaked Observers dispatch across `60t` (`3600.0`)
-    ;; for `cloak = 1` (`28t` fallback), whereas uncloaked Overseers/Ravens are capped strictly at
-    ;; `<= 24t` (`576.0`) so Overseers never fly cross-map into enemy Stalkers! Also compute nearby
-    ;; enemy detectors (`<= 14t`) so cloaked Observers hold `5.5t` vs detectionless Marines while
-    ;; uncloaked Overseers/Ravens keep `9.5t` standoff (`#16`)!
     (define (l55-cloak1-undetected? ce)
       (let ([cv (hash-ref ce 'cloak #f)])
         (or (eqv? cv 1) (eq? cv 'cloaked))))
     (define l55-true-undet-cloaks (filter l55-cloak1-undetected? l31-undetected-cloak-enemies))
     (define l55-other-cloaks (filter (lambda (ce) (not (l55-cloak1-undetected? ce))) l31-undetected-cloak-enemies))
     (define l55-enemy-det-pts
-      (append
-       (for/list ([eb (in-list enemy-bldgs)]
-                  #:when (and (hash? eb)
-                              (real? (hash-ref eb 'x #f))
-                              (real? (hash-ref eb 'y #f))
-                              (memq (fast-canonical-structure-sym (unit-type-sym eb))
-                                    '(missile-turret photon-cannon spore-crawler))))
-         (cons (exact->inexact (hash-ref eb 'x 9999.0))
-               (exact->inexact (hash-ref eb 'y 9999.0))))
-       (for/list ([e (in-list enemy-units)]
-                  #:when (and (hash? e)
-                              (real? (hash-ref e 'x #f))
-                              (real? (hash-ref e 'y #f))
-                              (memq (fast-canonical-unit-sym (unit-type-sym e))
-                                    '(observer observer-siege-mode overseer overseer-siege-mode raven))))
-         (cons (exact->inexact (hash-ref e 'x 9999.0))
-               (exact->inexact (hash-ref e 'y 9999.0))))))
+      (for/list ([d (in-list (frame-perception-enemy-detectors fp-p7))]
+                 #:when (and (real? (hash-ref d 'x #f)) (real? (hash-ref d 'y #f))))
+        (cons (exact->inexact (hash-ref d 'x 9999.0)) (exact->inexact (hash-ref d 'y 9999.0)))))
     (define det-candidates-raw
-      (for/list ([u (in-list ally-units)]
-                 #:when (and (hash? u)
-                             (memq (unit-type-sym u) '(observer observer-siege-mode overseer overseer-siege-mode raven))
-                             (real? (hash-ref u 'x #f))
-                             (real? (hash-ref u 'y #f))))
+      (for/list ([u (in-list (frame-perception-ally-detectors fp-p7))]
+                 #:when (and (memq (unit-type-sym u) '(observer observer-siege-mode overseer overseer-siege-mode raven))
+                             (real? (hash-ref u 'x #f)) (real? (hash-ref u 'y #f))))
         u))
     (define l55-obs-split-active?
       (and l55-spread-multi-base?
@@ -52852,19 +52866,12 @@
                  [army-sup (exact->inexact (safe-finite-real (hash-ref obs 'army-supply 0.0) 0.0))]
                  [salvaged-this-step? #f]
                  [allow-printf-cannon-block?
-                  (or (rt-cheese-mode? rt)
-                      (ormap (lambda (b)
-                               (and (hash? b)
-                                    (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'photon-cannon)))
-                             ally-bldgs))]
+                  (or (rt-cheese-mode? rt) (> (fp-ally-total-count fp-p7 'photon-cannon) 0))]
                  [cheese-proxy-wset
                   (if (cheese-mode-active? rt)
                       (rt-cheese-proxy-worker-tags rt)
                       (seteqv))]
-                 [bldg-by-id
-                  (for/hasheqv ([b (in-list ally-bldgs)]
-                                #:when (and (hash? b) (exact-integer? (hash-ref b 'id #f))))
-                    (values (hash-ref b 'id) b))])
+                 [bldg-by-id (frame-perception-ally-by-tag fp-p7)])
             (for/fold ([acc '()] #:result (reverse acc))
                       ([a (in-list raw-sd-acts)])
               (match a
@@ -53773,6 +53780,7 @@
 
   ;; Layer 1
   (step-layer1-perception! rt obs #:sanitized? #t)
+  (define step-fp (rt-build-frame-perception! rt obs))
   ;; Layer 1b
   (define-values (posture-acts fap-score) (step-layer1b-mastermind! rt obs #:sanitized? #t))
   ;; Layer 1c (Generic k-Level Mirror-Mind Opponent Prediction Layer)
@@ -54561,12 +54569,9 @@
        (define log-base-x (exact->inexact (hash-ref obs 'base-x 32.0)))
        (define log-base-y (exact->inexact (hash-ref obs 'base-y 32.0)))
        (define owned-th-recs
-         (for/list ([b (in-list (hash-ref obs 'ally-buildings '()))]
-                    #:when (and (hash? b)
-                                (not (eq? (hash-ref b 'flying #f) #t))
-                                (not (eq? (hash-ref b 'is-flying #f) #t))
-                                (memq (fast-canonical-structure-sym (unit-type-sym b))
-                                      '(hatchery lair hive nexus command-center orbital-command planetary-fortress))))
+         (for/list ([b (in-list (frame-perception-ally-ths step-fp))]
+                    #:when (and (not (eq? (hash-ref b 'flying #f) #t))
+                                (not (eq? (hash-ref b 'is-flying #f) #t))))
            b))
        (define log-own-th-pts
          (if (pair? owned-th-recs)
@@ -54575,12 +54580,7 @@
                      (exact->inexact (hash-ref th 'y log-base-y))))
              (list (cons log-base-x log-base-y))))
        (define log-own-base-cnt (max 1 (length owned-th-recs)))
-       (define log-vis-enemy-th-cnt
-         (count (lambda (eb)
-                  (and (hash? eb)
-                       (memq (fast-canonical-structure-sym (unit-type-sym eb))
-                             '(hatchery lair hive nexus command-center orbital-command planetary-fortress))))
-                enemy-bldgs-obs))
+       (define log-vis-enemy-th-cnt (length (frame-perception-enemy-ths step-fp)))
        (define log-conf-enemy-bases
          (max (if b-owm-sum (opponent-world-summary-confirmed-bases b-owm-sum) 0)
               log-vis-enemy-th-cnt))
@@ -54588,11 +54588,9 @@
          (max log-conf-enemy-bases
               (if b-owm-sum (owm-estimated-enemy-bases b-owm-sum) 1)))
        (define log-vis-enemy-gas-cnt
-         (count (lambda (eb)
-                  (and (hash? eb)
-                       (memq (fast-canonical-structure-sym (unit-type-sym eb))
-                             '(extractor assimilator refinery))))
-                enemy-bldgs-obs))
+         (+ (fp-enemy-count step-fp 'extractor) (fp-enemy-count step-fp 'extractor-rich)
+            (fp-enemy-count step-fp 'assimilator) (fp-enemy-count step-fp 'assimilator-rich)
+            (fp-enemy-count step-fp 'refinery) (fp-enemy-count step-fp 'refinery-rich)))
        (define log-conf-enemy-gases
          (max (if b-owm-sum (opponent-world-summary-confirmed-geysers b-owm-sum) 0)
               log-vis-enemy-gas-cnt))

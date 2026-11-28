@@ -238,16 +238,24 @@
 ;; 9a. pvt-proxy-4gate-zealot-stalker, pvt-proxy-stargate-voidray, pvp-proxy-robo-immortal, zvp-19d
 ;;     (Loop 87D: pvt-proxy-stargate trains VoidRay #1 BEFORE follow-up Nexus #2; pvp-proxy-robo trains Immortal #1 BEFORE WarpPrism!)
 (let* ([p4g (lookup-cheese-build-spec 'pvt-proxy-4gate-zealot-stalker)]
+       [p4g-fu (cheese-followup-plan 'pvt-proxy-4gate-zealot-stalker)]
        [psg (lookup-cheese-build-spec 'pvt-proxy-stargate-voidray)]
        [psg-fu (cheese-followup-plan 'pvt-proxy-stargate-voidray)]
        [probo (lookup-cheese-build-spec 'pvp-proxy-robo-immortal)]
        [zvp19 (lookup-cheese-build-spec 'zvp-19d-speedling-roach-ravager)])
-  (check! (and (find-bo-step p4g 'build 'assimilator 1)
-               (find-bo-step p4g 'build 'assimilator 2)
-               (find-bo-step p4g 'build 'cybernetics-core 1)
-               (find-bo-step p4g 'research 'warp-gate-research 1)
-               (= (cheese-build-spec-worker-cap p4g) 20)
-               (equal? (cheese-build-spec-army-comp p4g) '(stalker adept zealot))
+  (check! (and (not (find-bo-step p4g 'build 'assimilator 1))
+               (not (find-bo-step p4g 'build 'cybernetics-core 1))
+               (find-bo-step p4g 'build 'gateway 4)
+               (find-bo-step p4g 'train 'zealot 8)
+               (= (cheese-build-spec-worker-cap p4g) 16)
+               (equal? (cheese-build-spec-army-comp p4g) '(zealot))
+               (= (hash-ref (cheese-build-spec-hit-trigger p4g) 'min-combat-supply) 8)
+               (eq? (hash-ref (cheese-build-spec-hit-trigger p4g) 'key-unit-req) 'zealot)
+               (hash? p4g-fu)
+               (findf (lambda (g) (and (eq? (pro-bo-goal-kind g) 'build) (eq? (pro-bo-goal-target-sym g) 'cybernetics-core)))
+                      (hash-ref p4g-fu 'bo-steps))
+               (findf (lambda (g) (and (eq? (pro-bo-goal-kind g) 'research) (eq? (pro-bo-goal-target-sym g) 'warp-gate-research)))
+                      (hash-ref p4g-fu 'bo-steps))
                (= (cheese-build-spec-max-bases psg) 1)
                (= (cheese-build-spec-worker-cap psg) 22)
                (not (find-bo-step psg 'expand 'nexus 2))

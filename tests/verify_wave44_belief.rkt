@@ -142,7 +142,8 @@
                 (macro-brain-decision-scheduled-ids p-pvp-proxy-still-blocks-nat)))
 
 ;; (5) Live Prod #5140062 Anti-Tempest PvP: >=2 Tempests on 4 GW / 0 Stargate @ 220M/115G (<150G!)
-;;     MUST escrow Stargate #1 (u>=885) strictly above Stalker@840, then unlock Blink (u>=848) + VoidRay (u>=1520) + Stargate #2!
+;;     MUST escrow Stargate #1 (u>=885) strictly above Stalker@840, then once void-ray=2 & fleet-beacon=1
+;;     are ready, cap void-ray<=2 and unlock Carrier (350/250) + Stargate #2 (150/150) + Blink (150/150, u>=848)!
 (reset-macro-escrow-tracker!)
 (define p-5140062-tempest-sg1-escrow
   (step-priority-macro-brain
@@ -164,7 +165,7 @@
   (step-priority-macro-brain
    (make-macro-world-state
     #:race 'Protoss #:enemy-race 'Protoss #:frame 9400
-    #:minerals 560 #:gas 460 #:supply-used 92 #:supply-cap 130 #:workers 46 #:active-bases 3
+    #:minerals 660 #:gas 560 #:supply-used 92 #:supply-cap 130 #:workers 46 #:active-bases 3
     #:mineral-harvesters 34 #:gas-harvesters 12
     #:army-supply 46 #:enemy-threat-supply 24 #:under-attack? #f #:requires-anti-air? #t
     #:ready-building-counts (hasheq 'nexus 3 'pylon 15 'gateway 6 'cybernetics-core 1
@@ -178,11 +179,12 @@
 (check! (and (eq? (macro-brain-decision-saving-for p-5140062-tempest-sg1-escrow) 'stargate)
              (>= (cand-u p-5140062-tempest-sg1-escrow 'stargate) 885.0)
              (not (memq 'stalker (macro-brain-decision-scheduled-ids p-5140062-tempest-sg1-escrow)))
-             (not (not (memq 'void-ray (macro-brain-decision-scheduled-ids p-5140062-tempest-vr-blink-sg2))))
+             (not (memq 'void-ray (macro-brain-decision-scheduled-ids p-5140062-tempest-vr-blink-sg2)))
+             (not (not (memq 'carrier (macro-brain-decision-scheduled-ids p-5140062-tempest-vr-blink-sg2))))
              (not (not (memq 'stargate (macro-brain-decision-scheduled-ids p-5140062-tempest-vr-blink-sg2))))
              (not (not (memq 'blink (macro-brain-decision-scheduled-ids p-5140062-tempest-vr-blink-sg2))))
              (>= (cand-u p-5140062-tempest-vr-blink-sg2 'blink) 848.0))
-        (format "L44-P0-2a(5) #5140062 Anti-Tempest MUST escrow SG#1@115G(u>=885) & unlock VoidRay+SG#2+Blink(u>=848): sg1=~a(u=~a,sc=~s) combo=~s(bu=~a)"
+        (format "L44-P0-2a(5) #5140062 Anti-Tempest MUST escrow SG#1@115G(u>=885) & cap VoidRay<=2 into Carrier+SG#2+Blink(u>=848): sg1=~a(u=~a,sc=~s) combo=~s(bu=~a)"
                 (macro-brain-decision-saving-for p-5140062-tempest-sg1-escrow)
                 (cand-u p-5140062-tempest-sg1-escrow 'stargate)
                 (macro-brain-decision-scheduled-ids p-5140062-tempest-sg1-escrow)

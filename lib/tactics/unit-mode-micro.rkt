@@ -30,22 +30,29 @@
 ;; `../sc2-types.rkt`, `../sc2-geometry.rkt`, `../sc2-game-constants.rkt`).
 ;; =============================================================================
 
-(require racket/list
+(require racket/fixnum
+         racket/flonum
+         racket/list
          racket/math
          typed/racket/unsafe
          "../sc2-types.rkt"
          "../sc2-geometry.rkt"
-         (except-in "../sc2-game-constants.rkt" aabb-overlaps?))
+         (except-in "../sc2-game-constants.rkt" aabb-overlaps?)
+         "../perception/frame-perception-typed.rkt")
 
 ;; Safe dynamic hash boundary for untyped observation hashes (`sc2-unit` / `hasheq`).
 (module dyn-hash-ops racket/base
+  (require racket/flonum
+           "../perception/frame-perception.rkt")
   (provide dyn-hash-ref
            dyn-hash-has-key?
            dyn-u-raw-type
            dyn-u-raw-tag
            dyn-u-x
            dyn-u-y
-           dyn-u-alive-fast)
+           dyn-u-alive-fast
+           dyn-fp-make-ehp-cache
+           dyn-fp-tank-best-target)
   (define (dyn-hash-ref h k default)
     (if (hash? h)
         (hash-ref h k (lambda () default))
@@ -90,7 +97,46 @@
                  (hash-has-key? u 'shields))
              'check-ehp]
             [else 'true])]
-         [else 'check-ehp])])))
+         [else 'check-ehp])]))
+  (define (dyn-fp-make-ehp-cache) (make-hasheqv))
+  ;; Loop 89P: Zero-contract, zero-allocation SiegeTank target scan directly over Layer 1 `frame-perception`.
+  (define (dyn-fp-tank-best-target fp tx ty splash-r excl-tag ehp-cache)
+    (define e-grid (frame-perception-enemy-ground-grid fp))
+    (define best-tag 0)
+    (define best-x 0.0)
+    (define best-y 0.0)
+    (define best-sc -1e9)
+    (define any-unsafe? #f)
+    (fp-grid-for-each-within
+     e-grid tx ty 13.0
+     (lambda (ee d2)
+       (when (and (fl>= d2 4.0) (fl<= d2 169.0))
+         (define etag (fp-entry-tag ee))
+         (when (> etag 0)
+           (cond
+             [(not (fp-enemy-splash-safe? fp etag
+                                          #:splash-radius splash-r
+                                          #:exclude-ally-tag excl-tag))
+              (set! any-unsafe? #t)]
+             [else
+              (define base-sc
+                (let ([hit (hash-ref ehp-cache etag #f)])
+                  (or hit
+                      (let* ([u (fp-entry-unit ee)]
+                             [hp (to-fl (or (hash-ref u 'hp #f) (hash-ref u 'health #f) 1.0) 1.0)]
+                             [sh (to-fl (or (hash-ref u 'shield #f) (hash-ref u 'shields #f) 0.0) 0.0)]
+                             [ehp (flmax 1.0 (fl+ (flmax 0.0 hp) (flmax 0.0 sh)))]
+                             [bsc (fl- (fl* 100.0 (fp-entry-sup ee)) (fl* 0.05 ehp))])
+                        (hash-set! ehp-cache etag bsc)
+                        bsc))))
+              (define sc (fl- base-sc (fl* 0.5 (flsqrt d2))))
+              (when (fl> sc best-sc)
+                (set! best-sc sc)
+                (set! best-tag etag)
+                (set! best-x (fp-entry-x ee))
+                (set! best-y (fp-entry-y ee)))]))))
+     #:include-bldgs? #f)
+    (values best-tag best-x best-y any-unsafe?)))
 
 (unsafe-require/typed (submod "." dyn-hash-ops)
   [dyn-hash-ref (-> Any Any Any Any)]
@@ -99,7 +145,9 @@
   [dyn-u-raw-tag (-> Any Any)]
   [dyn-u-x (-> Any Float)]
   [dyn-u-y (-> Any Float)]
-  [dyn-u-alive-fast (-> Any Symbol)])
+  [dyn-u-alive-fast (-> Any Symbol)]
+  [dyn-fp-make-ehp-cache (-> Any)]
+  [dyn-fp-tank-best-target (-> FramePerception Float Float Float Integer Any (Values Integer Float Float Boolean))])
 
 (provide
  ;; Canonical Unit Type & Ability Constants
@@ -208,6 +256,7 @@
  select-widow-mine-cluster-target
  siege-tank-target-safe?
  plan-siege-tank-targets
+ plan-siege-tank-targets/list
  evaluate-siege-tank-emergency-unsiege
  plan-siege-tank-emergency-unsiege
  evaluate-liberator-mode
@@ -440,6 +489,10 @@
 
 (: VIKING-AIR-MEMORY-TTL-FRAMES Integer)
 (define VIKING-AIR-MEMORY-TTL-FRAMES 336)
+;; Loop 89B (`#3141` `sc2-ab-t01`): 44f (~2.0s) short-term Colossus/enemy-air fog-flicker
+;; memory on `unit-mode-tracker` prevents premature Viking landing during brief kiting fogouts.
+(: VIKING-FOG-FLICKER-AIR-MEMORY-FRAMES Integer)
+(define VIKING-FOG-FLICKER-AIR-MEMORY-FRAMES 44)
 
 (: VIKING-LAND-STANDOFF-MIN Float)
 (define VIKING-LAND-STANDOFF-MIN 4.5)
@@ -588,6 +641,49 @@
    (make-hasheqv)
    (make-hasheqv)))
 
+;; Loop 89B (`#3141`): Weak side-tables on `unit-mode-tracker` (zero struct ABI change)
+;; holding 44f Colossus/enemy-air fog-flicker memory (`tag -> last-seen-frame`) + last frame.
+(define viking-brief-air-mem-table : (HashTable unit-mode-tracker (HashTable Integer Integer))
+  ((inst make-weak-hasheq unit-mode-tracker (HashTable Integer Integer))))
+
+(define viking-brief-air-frame-table : (HashTable unit-mode-tracker Integer)
+  ((inst make-weak-hasheq unit-mode-tracker Integer)))
+
+(: get-viking-brief-air-table (-> unit-mode-tracker (HashTable Integer Integer)))
+(define (get-viking-brief-air-table tr)
+  (or (hash-ref viking-brief-air-mem-table tr (lambda () #f))
+      (let ([ht : (HashTable Integer Integer) ((inst make-hasheqv Integer Integer))])
+        (hash-set! viking-brief-air-mem-table tr ht)
+        ht)))
+
+(: update-viking-brief-air-memory! (-> unit-mode-tracker (Listof Any) Integer Boolean))
+(define (update-viking-brief-air-memory! tr enemy-units current-frame)
+  (cond
+    [(<= current-frame 0) #f]
+    [else
+     (define tbl (get-viking-brief-air-table tr))
+     (define prev-f (hash-ref viking-brief-air-frame-table tr (lambda () -1)))
+     (when (and (>= prev-f 0)
+                (or (< current-frame prev-f)
+                    (> (- current-frame prev-f) 600)))
+       (hash-clear! tbl))
+     (hash-set! viking-brief-air-frame-table tr current-frame)
+     (for ([e (in-list enemy-units)]
+           #:when (and (u-alive? e)
+                       (> (u-tag e) 0)
+                       (viking-combat-air-or-colossus-sym? (exact-unit-type e))))
+       (hash-set! tbl (u-tag e) current-frame))
+     (define expired
+       (for/fold ([acc : (Listof Integer) '()])
+                 ([(k seen-f) (in-hash tbl)])
+         (if (or (< current-frame seen-f)
+                 (>= (- current-frame seen-f) VIKING-FOG-FLICKER-AIR-MEMORY-FRAMES))
+             (cons k acc)
+             acc)))
+     (for ([k (in-list expired)])
+       (hash-remove! tbl k))
+     (not (hash-empty? tbl))]))
+
 (: mode-dwell-elapsed (-> (Mutable-HashTable Integer mode-switch-rec) Integer Integer Integer))
 (define (mode-dwell-elapsed tbl tag current-frame)
   (define rec (hash-ref tbl tag (lambda () #f)))
@@ -685,8 +781,10 @@
   (define tk-tbl (unit-mode-tracker-siege-tank-modes tr))
   (define lib-tbl (unit-mode-tracker-liberator-modes tr))
   (define lib-emp-tbl (unit-mode-tracker-liberator-empty-since tr))
+  (define brief-air-tbl (hash-ref viking-brief-air-mem-table tr (lambda () #f)))
   (for ([dtag (in-list dead-tags)])
     (hash-remove! mem dtag)
+    (when brief-air-tbl (hash-remove! brief-air-tbl dtag))
     (hash-remove! slow-tbl dtag)
     (hash-remove! wm-tbl dtag)
     (hash-remove! tr-load-tbl dtag)
@@ -1644,7 +1742,15 @@
                 (or (<= current-frame 0)
                     (<= seen-f 0)
                     (<= (- current-frame seen-f) VIKING-AIR-MEMORY-TTL-FRAMES))))))
-  (or explicit-threat? tracker-threat?))
+  (define brief-threat?
+    (and tr
+         (> current-frame 0)
+         (let ([btbl (hash-ref viking-brief-air-mem-table tr (lambda () #f))])
+           (and btbl
+                (for/or : Boolean ([(_ seen-f) (in-hash btbl)])
+                  (and (>= current-frame seen-f)
+                       (< (- current-frame seen-f) VIKING-FOG-FLICKER-AIR-MEMORY-FRAMES)))))))
+  (or explicit-threat? tracker-threat? brief-threat?))
 
 (: evaluate-viking-mode/pre
    (-> Any Symbol Integer Float Float Boolean Float Integer
@@ -1919,7 +2025,11 @@
   (cond
     [(null? vikings) '()]
     [else
-     (define air-mem-threat? (enemy-air-memory-has-threat? tr enemy-air-memory current-frame))
+     (define brief-air-mem-threat?
+       (and tr (update-viking-brief-air-memory! tr enemy-units current-frame)))
+     (define air-mem-threat?
+       (or brief-air-mem-threat?
+           (enemy-air-memory-has-threat? tr enemy-air-memory current-frame)))
      ;; Precheck if any Viking can possibly act before building full enemy/ally tables
      (define need-tables?
        (for/or : Boolean ([v (in-list vikings)])
@@ -3167,63 +3277,252 @@
              sup)))
      (not (> friendly-sup enemy-sup))]))
 
+;; 4.0-tile spatial grid cell key for O(1) SiegeTank splash-safety neighborhood queries.
+(: splash-grid-key (-> Integer Integer Integer))
+(define (splash-grid-key gx gy)
+  (bitwise-ior (arithmetic-shift (bitwise-and (+ gx 2048) #xfff) 12)
+               (bitwise-and (+ gy 2048) #xfff)))
+
+(: splash-coord->cell (-> Float Integer))
+(define (splash-coord->cell v)
+  (fl->exact-integer (flfloor (* v 0.25))))
+
 ;; Selects splash-safe `siege-tank-sieged` (`32`) attack directives in `[2.0 .. 13.0]` range.
 ;; When `only-on-splash-risk?` is `#t`, emits only when at least one in-range ground target
 ;; threatens friendly splash (`friendly-supply > enemy-supply`) so safe targets exist cleanly.
+;; Loop 89 Track 2: Pre-extracts ground `(x, y, sup)` FlVectors + 4t spatial grids ONCE per
+;; step and evaluates `enemy-splash-safe?` ONCE per candidate enemy (Tank min range `2.0t` >
+;; `1.75t` splash check so `tank-tag` can never self-splash) -> O(A + E + T*E_local), ~30x faster!
+;; Loop 89P: When Layer 1 `FramePerception` is provided via `#:perception`, delegates
+;; directly to its pre-indexed `enemy-ground-grid` and per-frame memoized `fp-enemy-splash-safe?`
+;; with zero local grid allocation; falls back to the local 4t spatial grid when `#f`.
 (: plan-siege-tank-targets/list
-   (-> (Listof Any) (Listof Any) (Listof Any) Boolean (Listof unit-mode-directive)))
-(define (plan-siege-tank-targets/list tanks ally-units enemy-units only-on-splash-risk?)
-  (define ground-enemies
-    (for/list : (Listof Any) ([e (in-list enemy-units)]
-                              #:when (and (u-alive? e)
-                                          (> (u-tag e) 0)
-                                          (not (u-flying? e))))
-      e))
-  (if (or (null? tanks) (null? ground-enemies))
-      '()
-      (for/fold ([acc : (Listof unit-mode-directive) '()] #:result (reverse acc))
-                ([t (in-list tanks)]
-                 #:when (and (u-alive? t) (eq? (exact-unit-type t) 'siege-tank-sieged)))
-        (define ttag (u-tag t))
-        (define tx (u-x t))
-        (define ty (u-y t))
-        (define-values (best-safe best-safe-score any-unsafe?)
-          (for/fold ([best : (Option Any) #f]
-                     [best-sc : Float -1e9]
-                     [unsafe? : Boolean #f])
-                    ([e (in-list ground-enemies)])
-            (define d (dist-2d tx ty (u-x e) (u-y e)))
-            (cond
-              [(or (< d 2.0) (> d 13.0))
-               (values best best-sc unsafe?)]
-              [(not (siege-tank-target-safe? t e ally-units ground-enemies))
-               (values best best-sc #t)]
-              [else
-               (define esym (exact-unit-type e))
-               (define ehp (max 1.0 (u-total-ehp e)))
-               (define sc (- (* 100.0 (unit-splash-supply e esym)) (* 0.05 ehp) (* 0.5 d)))
-               (if (> sc best-sc)
-                   (values e sc unsafe?)
-                   (values best best-sc unsafe?))])))
-        (if (and best-safe (or (not only-on-splash-risk?) any-unsafe?))
-            (cons (unit-mode-directive ttag 'siege-tank-sieged 'attack-unit #f 0
-                                       (u-tag best-safe) (u-x best-safe) (u-y best-safe)
-                                       'siege-tank-splash-safe-target)
-                  acc)
-            acc))))
+   (->* ((Listof Any) (Listof Any) (Listof Any) Boolean)
+        (#:perception Any)
+        (Listof unit-mode-directive)))
+(define (plan-siege-tank-targets/list tanks ally-units enemy-units only-on-splash-risk?
+                                      #:perception [fp #f])
+  (define splash-check-r (+ SIEGE-TANK-SPLASH-RADIUS 0.5))
+  (define tank-self-splash-impossible? (< splash-check-r 2.0))
+  (cond
+    [(null? tanks) '()]
+    [(frame-perception? fp)
+     (define e-grid (frame-perception-enemy-ground-grid fp))
+     (if (= (fp-grid-count e-grid) 0)
+         '()
+         (let ([ehp-cache (dyn-fp-make-ehp-cache)])
+           (for/fold ([acc : (Listof unit-mode-directive) '()] #:result (reverse acc))
+                     ([t (in-list tanks)]
+                      #:when (and (u-alive? t) (eq? (exact-unit-type t) 'siege-tank-sieged)))
+             (define ttag (u-tag t))
+             (define tx (u-x t))
+             (define ty (u-y t))
+             (define excl-tag (if tank-self-splash-impossible? 0 ttag))
+             (define-values (best-tag best-x best-y any-unsafe?)
+               (dyn-fp-tank-best-target fp tx ty splash-check-r excl-tag ehp-cache))
+             (if (and (> best-tag 0) (or (not only-on-splash-risk?) any-unsafe?))
+                 (cons (unit-mode-directive ttag 'siege-tank-sieged 'attack-unit #f 0
+                                            best-tag best-x best-y
+                                            'siege-tank-splash-safe-target)
+                       acc)
+                 acc))))]
+    [else
+     (define ground-enemies
+       (for/list : (Listof Any) ([e (in-list enemy-units)]
+                                 #:when (and (u-alive? e)
+                                             (> (u-tag e) 0)
+                                             (not (u-flying? e))))
+         e))
+     (cond
+       [(null? ground-enemies) '()]
+       [else
+        (define splash-r2 (* splash-check-r splash-check-r))
+
+     ;; 1. Pre-extract alive ground allies ONCE into flat FlVectors + 4t spatial grid.
+     (define ground-allies
+       (for/list : (Listof Any) ([a (in-list ally-units)]
+                                 #:when (and (u-alive? a)
+                                             (not (u-flying? a))))
+         a))
+     (define an : Index (length ground-allies))
+     (define a-xs : FlVector (make-flvector an 0.0))
+     (define a-ys : FlVector (make-flvector an 0.0))
+     (define a-sups : FlVector (make-flvector an 0.0))
+     (define a-grid : (HashTable Integer (Listof Integer)) ((inst make-hasheqv Integer (Listof Integer))))
+     (for ([a (in-list ground-allies)]
+           [i (in-range an)])
+       (define ax (u-x a))
+       (define ay (u-y a))
+       (flvector-set! a-xs i ax)
+       (flvector-set! a-ys i ay)
+       (flvector-set! a-sups i (unit-splash-supply a (exact-unit-type a)))
+       (define k (splash-grid-key (splash-coord->cell ax) (splash-coord->cell ay)))
+       (hash-set! a-grid k (cons i (hash-ref a-grid k (lambda () '())))))
+
+     ;; 2. Pre-extract alive ground enemies ONCE into flat FlVectors + 4t spatial grid.
+     (define en : Index (length ground-enemies))
+     (define e-xs : FlVector (make-flvector en 0.0))
+     (define e-ys : FlVector (make-flvector en 0.0))
+     (define e-sups : FlVector (make-flvector en 0.0))
+     (define e-base-scs : FlVector (make-flvector en 0.0))
+     (define e-tags : (Vectorof Integer) (make-vector en 0))
+     (define e-us : (Vectorof Any) (make-vector en #f))
+     (define e-grid : (HashTable Integer (Listof Integer)) ((inst make-hasheqv Integer (Listof Integer))))
+     (for ([e (in-list ground-enemies)]
+           [i (in-range en)])
+       (define ex (u-x e))
+       (define ey (u-y e))
+       (define esym (exact-unit-type e))
+       (define esup (unit-splash-supply e esym))
+       (define ehp (max 1.0 (u-total-ehp e)))
+       (flvector-set! e-xs i ex)
+       (flvector-set! e-ys i ey)
+       (flvector-set! e-sups i esup)
+       (flvector-set! e-base-scs i (- (* 100.0 esup) (* 0.05 ehp)))
+       (vector-set! e-tags i (u-tag e))
+       (vector-set! e-us i e)
+       (define k (splash-grid-key (splash-coord->cell ex) (splash-coord->cell ey)))
+       (hash-set! e-grid k (cons i (hash-ref e-grid k (lambda () '())))))
+
+     ;; 3. Evaluate `enemy-splash-safe?` ONCE per ground enemy `i` using O(1) 3x3 cell queries.
+     (define e-safe? : (Vectorof Boolean) (make-vector en #t))
+     (when (and tank-self-splash-impossible? (> an 0))
+       (for ([i (in-range en)])
+         (define ex (flvector-ref e-xs i))
+         (define ey (flvector-ref e-ys i))
+         (define gx0 (splash-coord->cell (- ex splash-check-r)))
+         (define gx1 (splash-coord->cell (+ ex splash-check-r)))
+         (define gy0 (splash-coord->cell (- ey splash-check-r)))
+         (define gy1 (splash-coord->cell (+ ey splash-check-r)))
+         (define friendly-sup : Float
+           (for*/fold ([sup : Float 0.0])
+                      ([gx (in-range gx0 (+ gx1 1))]
+                       [gy (in-range gy0 (+ gy1 1))])
+             (define bucket (hash-ref a-grid (splash-grid-key gx gy) (lambda () '())))
+             (if (null? bucket)
+                 sup
+                 (for/fold ([s : Float sup]) ([ai (in-list bucket)])
+                   (define dx (- ex (flvector-ref a-xs ai)))
+                   (if (<= (flabs dx) splash-check-r)
+                       (let ([dy (- ey (flvector-ref a-ys ai))])
+                         (if (and (<= (flabs dy) splash-check-r)
+                                  (<= (+ (* dx dx) (* dy dy)) splash-r2))
+                             (+ s (flvector-ref a-sups ai))
+                             s))
+                       s)))))
+         (when (> friendly-sup 0.0)
+           (define enemy-sup : Float
+             (for*/fold ([sup : Float 0.0])
+                        ([gx (in-range gx0 (+ gx1 1))]
+                         [gy (in-range gy0 (+ gy1 1))])
+               (define bucket (hash-ref e-grid (splash-grid-key gx gy) (lambda () '())))
+               (if (null? bucket)
+                   sup
+                   (for/fold ([s : Float sup]) ([ei (in-list bucket)])
+                     (define dx (- ex (flvector-ref e-xs ei)))
+                     (if (<= (flabs dx) splash-check-r)
+                         (let ([dy (- ey (flvector-ref e-ys ei))])
+                           (if (and (<= (flabs dy) splash-check-r)
+                                    (<= (+ (* dx dx) (* dy dy)) splash-r2))
+                               (+ s (flvector-ref e-sups ei))
+                               s))
+                         s)))))
+           (when (> friendly-sup enemy-sup)
+             (vector-set! e-safe? i #f)))))
+
+     ;; 4. Score in-range targets `[2.0 .. 13.0]` per sieged Tank with O(1) precomputed safety!
+     (for/fold ([acc : (Listof unit-mode-directive) '()] #:result (reverse acc))
+               ([t (in-list tanks)]
+                #:when (and (u-alive? t) (eq? (exact-unit-type t) 'siege-tank-sieged)))
+       (define ttag (u-tag t))
+       (define tx (u-x t))
+       (define ty (u-y t))
+       (define-values (best-i best-safe-score any-unsafe?)
+         (if (> en 32)
+             (let ([gx0 (splash-coord->cell (- tx 13.0))]
+                   [gx1 (splash-coord->cell (+ tx 13.0))]
+                   [gy0 (splash-coord->cell (- ty 13.0))]
+                   [gy1 (splash-coord->cell (+ ty 13.0))])
+               (for*/fold ([best : Integer -1]
+                           [best-sc : Float -1e9]
+                           [unsafe? : Boolean #f])
+                          ([gx (in-range gx0 (+ gx1 1))]
+                           [gy (in-range gy0 (+ gy1 1))])
+                 (define bucket (hash-ref e-grid (splash-grid-key gx gy) (lambda () '())))
+                 (if (null? bucket)
+                     (values best best-sc unsafe?)
+                     (for/fold ([b : Integer best]
+                                [bsc : Float best-sc]
+                                [uns? : Boolean unsafe?])
+                               ([i (in-list bucket)])
+                       (define dx (- tx (flvector-ref e-xs i)))
+                       (if (<= (flabs dx) 13.0)
+                           (let ([dy (- ty (flvector-ref e-ys i))])
+                             (if (<= (flabs dy) 13.0)
+                                 (let ([d2 (+ (* dx dx) (* dy dy))])
+                                   (cond
+                                     [(or (< d2 4.0) (> d2 169.0))
+                                      (values b bsc uns?)]
+                                     [(not (if tank-self-splash-impossible?
+                                               (vector-ref e-safe? i)
+                                               (siege-tank-target-safe? t (vector-ref e-us i) ally-units ground-enemies)))
+                                      (values b bsc #t)]
+                                     [else
+                                      (define d (flsqrt d2))
+                                      (define sc (- (flvector-ref e-base-scs i) (* 0.5 d)))
+                                      (if (> sc bsc)
+                                          (values i sc uns?)
+                                          (values b bsc uns?))]))
+                                 (values b bsc uns?)))
+                           (values b bsc uns?))))))
+             (for/fold ([best : Integer -1]
+                        [best-sc : Float -1e9]
+                        [unsafe? : Boolean #f])
+                       ([i (in-range en)])
+               (define dx (- tx (flvector-ref e-xs i)))
+               (if (<= (flabs dx) 13.0)
+                   (let ([dy (- ty (flvector-ref e-ys i))])
+                     (if (<= (flabs dy) 13.0)
+                         (let ([d2 (+ (* dx dx) (* dy dy))])
+                           (cond
+                             [(or (< d2 4.0) (> d2 169.0))
+                              (values best best-sc unsafe?)]
+                             [(not (if tank-self-splash-impossible?
+                                       (vector-ref e-safe? i)
+                                       (siege-tank-target-safe? t (vector-ref e-us i) ally-units ground-enemies)))
+                              (values best best-sc #t)]
+                             [else
+                              (define d (flsqrt d2))
+                              (define sc (- (flvector-ref e-base-scs i) (* 0.5 d)))
+                              (if (> sc best-sc)
+                                  (values i sc unsafe?)
+                                  (values best best-sc unsafe?))]))
+                         (values best best-sc unsafe?)))
+                   (values best best-sc unsafe?)))))
+       (if (and (>= best-i 0) (or (not only-on-splash-risk?) any-unsafe?))
+           (cons (unit-mode-directive ttag 'siege-tank-sieged 'attack-unit #f 0
+                                      (vector-ref e-tags best-i)
+                                      (flvector-ref e-xs best-i)
+                                      (flvector-ref e-ys best-i)
+                                      'siege-tank-splash-safe-target)
+                 acc)
+           acc))])]))
 
 (: plan-siege-tank-targets
    (->* ((Listof Any) (Listof Any))
-        (#:only-on-splash-risk? Boolean)
+        (#:only-on-splash-risk? Boolean
+         #:perception Any)
         (Listof unit-mode-directive)))
 (define (plan-siege-tank-targets ally-units enemy-units
-                                 #:only-on-splash-risk? [only-on-splash-risk? #f])
+                                 #:only-on-splash-risk? [only-on-splash-risk? #f]
+                                 #:perception [fp #f])
   (define tanks
     (for/fold ([rev : (Listof Any) '()] #:result (reverse rev))
               ([a (in-list ally-units)]
                #:when (and (u-alive? a) (eq? (exact-unit-type a) 'siege-tank-sieged)))
       (cons a rev)))
-  (plan-siege-tank-targets/list tanks ally-units enemy-units only-on-splash-risk?))
+  (plan-siege-tank-targets/list tanks ally-units enemy-units only-on-splash-risk?
+                                #:perception fp))
 
 ;; =============================================================================
 ;; 6b. Liberator (`689`) <-> Defender Mode (`734`) Micro (`2558` / `2560`)
@@ -3809,7 +4108,8 @@
          #:track-air-memory? Boolean
          #:carrier-mode Symbol
          #:liberator-harass-targets (Option (HashTable Integer (Pairof Real Real)))
-         #:liberator-range-upg? Boolean)
+         #:liberator-range-upg? Boolean
+         #:perception Any)
         (Listof (Listof Any))))
 (define (step-unit-mode-micro! ally-units enemy-units
                                #:tracker [tr-arg #f]
@@ -3823,7 +4123,8 @@
                                #:track-air-memory? [track-air-memory? #f]
                                #:carrier-mode [carrier-mode 'none]
                                #:liberator-harass-targets [lib-harass-targets #f]
-                               #:liberator-range-upg? [lib-range-upg? #f])
+                               #:liberator-range-upg? [lib-range-upg? #f]
+                               #:perception [fp #f])
   (define tr (or tr-arg (make-unit-mode-tracker)))
   (define thor-tbl (unit-mode-tracker-thor-modes tr))
   (define hellion-tbl (unit-mode-tracker-hellion-modes tr))
@@ -3956,7 +4257,7 @@
   (define siege-tank-target-dirs
     (if (null? siege-tanks-rev)
         '()
-        (plan-siege-tank-targets/list (reverse siege-tanks-rev) ally-units enemy-units #t)))
+        (plan-siege-tank-targets/list (reverse siege-tanks-rev) ally-units enemy-units #t #:perception fp)))
   (define liberator-dirs
     (if (null? liberators-rev)
         '()

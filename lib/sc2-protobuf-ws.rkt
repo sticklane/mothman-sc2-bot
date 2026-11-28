@@ -249,6 +249,9 @@
  get-last-wire-placement-refusals
  get-last-bot-action-rejects
  get-total-bot-action-reject-count
+ get-total-bot-action-reject-counts
+ format-top-bot-action-rejects
+ format-wire-gate-summary-line
  get-total-wire-action-drop-count
  reset-typed-command-gate-stats!
  mark-urgent-survival-cmd!
@@ -6048,7 +6051,7 @@
                'passengers pax-hashes
                'flying? (sc2-unit-is-flying u)
                'cloak cloak-st
-               'cloaked (or (= cloak-st 1) (= cloak-st 2))
+               'cloaked (or (= cloak-st 1) (= cloak-st 2) (= cloak-st 4))
                'is-burrowed is-burr?
                'burrowed is-burr?
                'is-hallucination is-halluc?
@@ -11025,6 +11028,7 @@
 (define SC2-TRANS-LAST-CAM-LOOP (box -1000))
 (define SC2-LAST-BOT-ACTION-REJECTS (box '()))
 (define SC2-TOTAL-BOT-ACTION-REJECT-COUNT (box 0))
+(define SC2-TOTAL-BOT-ACTION-REJECT-BY-KEY (make-hash))
 (define SC2-ACTIVE-RECALL-ZONES (box '()))
 (define SC2-NEXUS-RECALL-READY-LOOP (box -10000))
 
@@ -11143,12 +11147,100 @@
 (define (get-last-bot-action-rejects)
   (unbox SC2-LAST-BOT-ACTION-REJECTS))
 
+(define (sanitize-reject-token v)
+  (define raw-str (format "~a" v))
+  (define cleaned (regexp-replace* #px"[\\s,:=\\/]+" raw-str "-"))
+  (define trimmed (if (> (string-length cleaned) 48) (substring cleaned 0 48) cleaned))
+  (if (string=? trimmed "") "empty" trimmed))
+
+(define (bot-action-reject->summary-key r)
+  (define-values (reason raw)
+    (cond
+      [(BotActionReject? r) (values (BotActionReject-reason r) (BotActionReject-raw r))]
+      [(and (pair? r) (symbol? (car r)))
+       (values (car r) (if (pair? (cdr r)) (cadr r) #f))]
+      [else (values 'unknown-reject r)]))
+  (define reason-s (sanitize-reject-token reason))
+  (cond
+    [(and (pair? raw) (symbol? (car raw)))
+     (define head-sym (car raw))
+     (define head-s (sanitize-reject-token head-sym))
+     (define sub-sym
+       (and (memq head-sym '(cast cast-spell train train-unit warp-in morph build build-proxy research upgrade))
+            (pair? (cdr raw))
+            (cond
+              [(symbol? (cadr raw)) (cadr raw)]
+              [(and (pair? (cddr raw)) (symbol? (caddr raw))) (caddr raw)]
+              [else #f])))
+     (if sub-sym
+         (format "~a/~a/~a" reason-s head-s (sanitize-reject-token sub-sym))
+         (format "~a/~a" reason-s head-s))]
+    [(pair? raw) (format "~a/non-symbol-head" reason-s)]
+    [else (format "~a/non-list" reason-s)]))
+
+(define (record-bot-action-reject-keys! rejects)
+  (for ([r (in-list rejects)])
+    (define k (bot-action-reject->summary-key r))
+    (define eff-k
+      (if (or (hash-has-key? SC2-TOTAL-BOT-ACTION-REJECT-BY-KEY k)
+              (< (hash-count SC2-TOTAL-BOT-ACTION-REJECT-BY-KEY) 256))
+          k
+          "other"))
+    (hash-set! SC2-TOTAL-BOT-ACTION-REJECT-BY-KEY
+               eff-k
+               (add1 (hash-ref SC2-TOTAL-BOT-ACTION-REJECT-BY-KEY eff-k 0)))))
+
 (define (get-total-bot-action-reject-count)
   (unbox SC2-TOTAL-BOT-ACTION-REJECT-COUNT))
+
+(define (get-total-bot-action-reject-counts)
+  (for/hash ([(k v) (in-hash SC2-TOTAL-BOT-ACTION-REJECT-BY-KEY)])
+    (values k v)))
+
+(define (format-top-bot-action-rejects [reject-counts #f]
+                                       #:baseline [baseline-counts #f]
+                                       #:top-k [top-k 3])
+  (define src (if (hash? reject-counts) reject-counts SC2-TOTAL-BOT-ACTION-REJECT-BY-KEY))
+  (define base (if (hash? baseline-counts) baseline-counts #f))
+  (define pairs
+    (for/list ([(k v) (in-hash src)]
+               #:when (exact-integer? v)
+               #:do [(define prev (if base (hash-ref base k 0) 0))
+                     (define delta (- v (if (exact-integer? prev) prev 0)))]
+               #:when (> delta 0))
+      (cons (format "~a" k) delta)))
+  (define ordered
+    (sort pairs
+          (lambda (a b)
+            (if (= (cdr a) (cdr b))
+                (string<? (car a) (car b))
+                (> (cdr a) (cdr b))))))
+  (define cap (max 0 (if (exact-integer? top-k) top-k 3)))
+  (define top-pairs (take ordered (min cap (length ordered))))
+  (if (null? top-pairs)
+      "none"
+      (string-join
+       (for/list ([kv (in-list top-pairs)])
+         (format "~a:~a" (car kv) (cdr kv)))
+       ",")))
+
+(define (format-wire-gate-summary-line reject-count drop-count
+                                       [reject-counts #f]
+                                       #:baseline [baseline-counts #f]
+                                       #:top-k [top-k 3])
+  (define top-str
+    (format-top-bot-action-rejects reject-counts
+                                   #:baseline baseline-counts
+                                   #:top-k top-k))
+  (format "[wire-gate] bot_action_reject_count=~a wire_action_drop_count=~a top_rejects=~a"
+          reject-count
+          drop-count
+          top-str))
 
 (define (reset-typed-command-gate-stats!)
   (set-box! SC2-LAST-BOT-ACTION-REJECTS '())
   (set-box! SC2-TOTAL-BOT-ACTION-REJECT-COUNT 0)
+  (hash-clear! SC2-TOTAL-BOT-ACTION-REJECT-BY-KEY)
   (set-box! SC2-TOTAL-WIRE-ACTION-DROP-COUNT 0))
 
 (define (translate-bot-actions->sc2-raw-commands raw-actions obs
@@ -11255,7 +11347,8 @@
   (set-box! SC2-STEP-PLACEMENT-REFUSALS '())
   (when (pair? step-action-rejects)
     (set-box! SC2-TOTAL-BOT-ACTION-REJECT-COUNT
-              (+ (unbox SC2-TOTAL-BOT-ACTION-REJECT-COUNT) (length step-action-rejects))))
+              (+ (unbox SC2-TOTAL-BOT-ACTION-REJECT-COUNT) (length step-action-rejects)))
+    (record-bot-action-reject-keys! step-action-rejects))
   (define (finite-world-coord? v)
     (and (real? v) (not (nan? v)) (not (infinite? v)) (>= v 0.0) (<= v 256.0)))
   (define (finite-num? v)
@@ -13119,7 +13212,7 @@
                   [else #f])))))
 
   ;; W12-P0-3-wire (`w12-tac-1`): Pre-scan Oracles activating Pulsar Beam (2375) this step
-  ;; so weaponless beam-off Oracles (`utype=495` without buff `56` and without `2375` this step)
+  ;; so weaponless beam-off Oracles (`utype=495` without buff `99` `oracle-weapon` and without `2375` this step)
   ;; NEVER emit suicide `ATTACK (23)` commands!
   (define step-activating-pulsar-beam-tags
     (for/seteqv ([a (in-list actions)]
@@ -13137,8 +13230,16 @@
     (define u (hash-ref self-unit-by-tag t #f))
     (and u
          (= (sc2-unit-unit-type u) 495)
-         (not (memv 56 (sc2-unit-buff-ids u)))
+         (not (memv 99 (sc2-unit-buff-ids u)))
          (not (set-member? step-activating-pulsar-beam-tags t))))
+
+  ;; SC2 4.10 (`Base75689`) lacks 5.0.14-only abilities (e.g. Microbial Shroud `4111`):
+  ;; when live ResponseData with populated abilities is loaded, require explicit `#t` presence.
+  (define (live-ability-explicitly-available? ab-id)
+    (if (and (unbox SC2-LIVE-DATA-LOADED?)
+             (> (hash-count SC2-LIVE-AVAILABLE-ABILITIES) 0))
+        (and (hash-ref SC2-LIVE-AVAILABLE-ABILITIES ab-id #f) #t)
+        #t))
 
   ;; Immobile burrowed / sieged / phased / cocoon / incomplete non-structure units that reject
   ;; `Move (16)` / `Patrol (17)` with `2:NotSupported` (explicitly excludes burrow-moving `118`
@@ -18896,6 +18997,21 @@
                                caster-ids)))
                  (when (pair? valid-prism-ids)
                    (emit! (sc2-raw-unit-command ab-id #f 0 valid-prism-ids #f)))]
+                [(memv ab-id '(382 392 383 393))
+                 (define want-cloak? (memv ab-id '(382 392)))
+                 (define valid-cloak-ids
+                   (if (null? self-units)
+                       caster-ids
+                       (filter (lambda (cid)
+                                 (define cu (hash-ref self-unit-by-tag cid #f))
+                                 (if cu
+                                     (let* ([cst (sc2-unit-cloak cu)]
+                                            [already-cloaked? (or (= cst 1) (= cst 2) (= cst 4))])
+                                       (if want-cloak? (not already-cloaked?) already-cloaked?))
+                                     #t))
+                               caster-ids)))
+                 (when (pair? valid-cloak-ids)
+                   (emit! (sc2-raw-unit-command ab-id #f 0 valid-cloak-ids #f)))]
                 [(= ab-id 181)
                  (unless uncovered-stealth-present?
                    (for ([cid (in-list caster-ids)])
@@ -19245,18 +19361,19 @@
                    (emit! (sc2-raw-unit-command ab-id (sc2-point2d tx ty) 0 valid-tr-ids #f)))]
                 [(memv ab-id '(74 4111 2545))
                  ;; L58-P2: Burrowed Infestors (`127`) cannot cast Fungal Growth (`74`: `2:NotSupported`)
-                 ;; or Microbial Shroud (`4111`/`2545`: `211:TargetIsOutOfArc`) — drop cleanly!
-                 (define unburrowed-casters
-                   (filter (lambda (cid)
-                             (define cu (hash-ref self-unit-by-tag cid #f))
-                             (not (and cu
-                                       (or (= (sc2-unit-unit-type cu) 127)
-                                           (sc2-unit-is-burrowed cu)))))
-                           caster-ids))
-                 (when (pair? unburrowed-casters)
-                   (for ([cid (in-list unburrowed-casters)])
-                     (set-add! commanded-combat-tags cid))
-                   (emit! (sc2-raw-unit-command ab-id (sc2-point2d tx ty) 0 unburrowed-casters #f)))]
+                 ;; or Microbial Shroud (`4111`/`2545`: `211:TargetIsOutOfArc`), and SC2 4.10 lacks `4111`!
+                 (when (or (= ab-id 74) (live-ability-explicitly-available? ab-id))
+                   (define unburrowed-casters
+                     (filter (lambda (cid)
+                               (define cu (hash-ref self-unit-by-tag cid #f))
+                               (not (and cu
+                                         (or (= (sc2-unit-unit-type cu) 127)
+                                             (sc2-unit-is-burrowed cu)))))
+                             caster-ids))
+                   (when (pair? unburrowed-casters)
+                     (for ([cid (in-list unburrowed-casters)])
+                       (set-add! commanded-combat-tags cid))
+                     (emit! (sc2-raw-unit-command ab-id (sc2-point2d tx ty) 0 unburrowed-casters #f))))]
                 [(= ab-id 3757)
                  (unless (and (pair? self-units)
                               (< cur-loop (unbox SC2-NEXUS-RECALL-READY-LOOP)))
@@ -20890,17 +21007,18 @@
             (record-unit-used! stag)
             (emit! (sc2-raw-unit-command 76 #f 0 (list stag) #f)))]
          [(eq? norm-aura 'microbial-shroud)
-          (define infestor-u
-            (for/first ([u (in-list self-units)]
-                        #:when (and (= (sc2-unit-unit-type u) 111)
-                                    (not (sc2-unit-is-burrowed u))
-                                    (>= (sc2-unit-energy u) 75.0)
-                                    (not (set-member? commanded-combat-tags (sc2-unit-tag u)))))
-              u))
-          (when infestor-u
-            (define itag (sc2-unit-tag infestor-u))
-            (record-unit-used! itag)
-            (emit! (sc2-raw-unit-command 4111 (sc2-point2d tx ty) 0 (list itag) #f)))])]
+          (when (live-ability-explicitly-available? 4111)
+            (define infestor-u
+              (for/first ([u (in-list self-units)]
+                          #:when (and (= (sc2-unit-unit-type u) 111)
+                                      (not (sc2-unit-is-burrowed u))
+                                      (>= (sc2-unit-energy u) 75.0)
+                                      (not (set-member? commanded-combat-tags (sc2-unit-tag u)))))
+                u))
+            (when infestor-u
+              (define itag (sc2-unit-tag infestor-u))
+              (record-unit-used! itag)
+              (emit! (sc2-raw-unit-command 4111 (sc2-point2d tx ty) 0 (list itag) #f))))])]
 
       [(list 'high-ground-tactics hg-mode (? real? raw-x) (? real? raw-y) spot-flag)
        (define tx (scale-bot-coord-to-world raw-x home-x))
@@ -22237,27 +22355,58 @@
        1]
       [else 2]))
 
-  ;; Build flat candidate list & compute queued current-step high-value demand Q_high
+  ;; Build flat candidate vector & compute queued current-step high-value demand Q_high
   (define rem-q-high 0)
-  (define cands
-    (for/list ([c (in-list stage1-cmds)]
-               [idx (in-naturals)])
-      (define tier (eff-cmd-tier c))
-      (define val (cmd-marginal-value c tier))
-      (define urgent-23-16?
-        (and (urgent-survival-cmd? c)
-             (sc2-raw-unit-command? c)
-             (memv (sc2-raw-unit-command-ability-id c) '(23 16))))
-      (define stale-squad?
-        (and (= tier 2)
-             (sc2-raw-unit-command? c)
-             (memv (sc2-raw-unit-command-ability-id c) '(23 16))
-             (>= (length (sc2-raw-unit-command-unit-tags c)) 4)
-             (>= dt-combat 8.0)))
-      (define high? (and (<= tier 1) (>= val SC2-GOV-V-MACRO)))
-      (when (and high? (not urgent-23-16?))
-        (set! rem-q-high (+ rem-q-high (cmd-ev-cost c cur-sel))))
-      (vector c val high? tier idx urgent-23-16? stale-squad?)))
+  (define n-cands (length stage1-cmds))
+  (define sorted-vec (make-vector n-cands #f))
+  (for ([c (in-list stage1-cmds)]
+        [idx (in-naturals)])
+    (define tier (eff-cmd-tier c))
+    (define val (cmd-marginal-value c tier))
+    (define urgent-23-16?
+      (and (urgent-survival-cmd? c)
+           (sc2-raw-unit-command? c)
+           (memv (sc2-raw-unit-command-ability-id c) '(23 16))))
+    (define stale-squad?
+      (and (= tier 2)
+           (sc2-raw-unit-command? c)
+           (memv (sc2-raw-unit-command-ability-id c) '(23 16))
+           (>= (length (sc2-raw-unit-command-unit-tags c)) 4)
+           (>= dt-combat 8.0)))
+    (define high? (and (<= tier 1) (>= val SC2-GOV-V-MACRO)))
+    (when (and high? (not urgent-23-16?))
+      (set! rem-q-high (+ rem-q-high (cmd-ev-cost c cur-sel))))
+    (define base-cost
+      (cond
+        [(sc2-chat-action? c) 0]
+        [(sc2-raw-camera-move? c) 1]
+        [else 2]))
+    (define base-dens
+      (if (= base-cost 0)
+          +inf.0
+          (/ val (exact->inexact base-cost))))
+    (vector-set! sorted-vec idx
+                 (vector c val high? tier idx urgent-23-16? stale-squad? base-dens base-cost)))
+
+  ;; Loop 89: O(K log K) sort by static (base-dens desc, idx asc) + O(K) hash-indexed same-sel
+  ;; buckets preserve 100% exact greedy V(c)/ev-cost(c, cur-sel) dispatch with zero O(K^2) scans!
+  (when (> n-cands 1)
+    (vector-sort!
+     sorted-vec
+     (lambda (a b)
+       (define da (vector-ref a 7))
+       (define db (vector-ref b 7))
+       (or (> da db)
+           (and (= da db)
+                (< (vector-ref a 4) (vector-ref b 4)))))))
+  (define sel-buckets (and (> n-cands 0) (make-hash)))
+  (when sel-buckets
+    (for ([pos (in-range (sub1 n-cands) -1 -1)])
+      (define c (vector-ref (vector-ref sorted-vec pos) 0))
+      (when (sc2-raw-unit-command? c)
+        (define tags (sc2-raw-unit-command-unit-tags c))
+        (hash-set! sel-buckets tags (cons pos (hash-ref sel-buckets tags '()))))))
+  (define visited? (make-vector n-cands #f))
 
   (define mu-high (vector-ref high-ema 0))
   (define sigma-high (sqrt (max 0.0 (vector-ref high-ema 1))))
@@ -22276,31 +22425,45 @@
     (unless apm-fail-ht (set! apm-fail-ht (make-hasheq)))
     (hash-set! apm-fail-ht cmd reason))
 
-  ;; Greedy value-density dispatch (`V(c) / ev-cost(c, cur-sel)`), unified single-cap + live EMA reserve!
-  (let dispatch-loop ([rem cands])
-    (unless (null? rem)
-      ;; Pick highest V(c) / ev-cost(c, cur-sel), tie-breaking by input index
-      (define best-entry (car rem))
-      (define best-cost (cmd-ev-cost (vector-ref best-entry 0) cur-sel))
-      (define best-dens
-        (if (= best-cost 0)
-            +inf.0
-            (/ (vector-ref best-entry 1) (exact->inexact best-cost))))
-      (for ([e (in-list (cdr rem))])
-        (define ec (cmd-ev-cost (vector-ref e 0) cur-sel))
-        (define ed (if (= ec 0) +inf.0 (/ (vector-ref e 1) (exact->inexact ec))))
-        (when (or (> ed best-dens)
-                  (and (= ed best-dens)
-                       (< (vector-ref e 4) (vector-ref best-entry 4))))
-          (set! best-entry e)
-          (set! best-cost ec)
-          (set! best-dens ed)))
-      (define rest-rem
-        (let rem-one ([xs rem])
-          (cond
-            [(null? xs) '()]
-            [(eq? (car xs) best-entry) (cdr xs)]
-            [else (cons (car xs) (rem-one (cdr xs)))])))
+  ;; O(K) amortized greedy value-density dispatch (`V(c) / ev-cost(c, cur-sel)`):
+  ;; compare head of static `sorted-vec` vs head of `sel-buckets[cur-sel]` in O(1)!
+  (define base-ptr 0)
+  (let dispatch-loop ()
+    (let skip-visited ()
+      (when (and (< base-ptr n-cands) (vector-ref visited? base-ptr))
+        (set! base-ptr (add1 base-ptr))
+        (skip-visited)))
+    (when (< base-ptr n-cands)
+      (define same-pos
+        (and cur-sel sel-buckets
+             (let ([raw-b (hash-ref sel-buckets cur-sel '())])
+               (let pop-vis ([rem raw-b] [popped? #f])
+                 (cond
+                   [(null? rem)
+                    (when popped? (hash-set! sel-buckets cur-sel '()))
+                    #f]
+                   [(vector-ref visited? (car rem))
+                    (pop-vis (cdr rem) #t)]
+                   [else
+                    (when popped? (hash-set! sel-buckets cur-sel rem))
+                    (car rem)])))))
+      (define base-entry (vector-ref sorted-vec base-ptr))
+      (define-values (chosen-pos best-entry best-cost)
+        (cond
+          [(and same-pos (= same-pos base-ptr))
+           (values base-ptr base-entry 1)]
+          [same-pos
+           (define same-entry (vector-ref sorted-vec same-pos))
+           (define same-dens (vector-ref same-entry 1))
+           (define base-dens (vector-ref base-entry 7))
+           (if (or (> same-dens base-dens)
+                   (and (= same-dens base-dens)
+                        (< (vector-ref same-entry 4) (vector-ref base-entry 4))))
+               (values same-pos same-entry 1)
+               (values base-ptr base-entry (vector-ref base-entry 8)))]
+          [else
+           (values base-ptr base-entry (vector-ref base-entry 8))]))
+      (vector-set! visited? chosen-pos #t)
       (define chosen (vector-ref best-entry 0))
       (define val (vector-ref best-entry 1))
       (define high? (vector-ref best-entry 2))
@@ -22421,7 +22584,7 @@
            (vector-set! class-loops 3 cur-loop))
          (hash-set! emitted-set chosen #t)
          (set! emitted (cons chosen emitted))])
-      (dispatch-loop rest-rem)))
+      (dispatch-loop)))
 
   ;; Update high-value EMA immediately when high-value events emitted this step
   (when (pair? new-high-events)

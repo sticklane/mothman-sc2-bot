@@ -1123,9 +1123,16 @@
       (define ovl-id (dyn-hash-ref ovl 'id 0))
       (define ox (safe-real (dyn-hash-ref ovl 'x base-x) base-x))
       (define oy (safe-real (dyn-hash-ref ovl 'y base-y) base-y))
-      (define cargo-ids (dyn-list (dyn-hash-ref ovl 'cargo-tags
+      (define raw-cargo (dyn-list (dyn-hash-ref ovl 'cargo-tags
                                                 (dyn-hash-ref ovl 'passengers '()))))
-      (define cargo-cnt (max (length cargo-ids)
+      (define cargo-ids : (Listof Integer)
+        (filter (lambda ([tid : Integer]) (> tid 0))
+                (map (lambda ([p : Any])
+                       (if (hash? p)
+                           (safe-exact-int (dyn-hash-ref p 'id (dyn-hash-ref p 'tag 0)) 0)
+                           (safe-exact-int p 0)))
+                     raw-cargo)))
+      (define cargo-cnt (max (length raw-cargo)
                              (safe-exact-int (dyn-hash-ref ovl 'cargo-space-taken 0) 0)))
       (define tgt (list-ref targets (modulo ti (length targets))))
       (define tx (car tgt))
@@ -1143,9 +1150,11 @@
             (emit! (list 'transport-juggle ovl-id tx ty))
             (unless gen-creep?
               (emit! (list 'cast-spell ovl-id 'overlord-generate-creep)))
-            (for ([pid (in-list cargo-ids)])
-              (hash-set! used-ids pid #t)
-              (emit! (list 'cast-spell pid 'spawn-creep-tumor tx ty)))]
+            ;; Bookkeep passenger integer tags in `used-ids` only; never emit `cast-spell`
+            ;; on loaded cargo inside a Dropperlord (causes `invalid-actor-tags` wire rejects;
+            ;; ground Queens cast `spawn-creep-tumor` at L1118 once unloaded!).
+            (for ([pid : Integer (in-list cargo-ids)])
+              (hash-set! used-ids pid #t))]
            [else
             (emit! (list 'move ovl-id tx ty))])]
         [(<= d-tgt 4.0)

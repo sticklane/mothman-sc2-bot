@@ -41,7 +41,13 @@ invariants plus ABI & hygiene checks:
      have >= 1 non-logging control-loop consumer across Layer 2 (`lib/plan/`,
      `lib/econ/`, `lib/priority-macro-brain.rkt`, `lib/bot-runtime.rkt`) and/or
      Layer 4 (`lib/tactics/`).
-  6. Complexity & Deletion Budget + Hygiene & ABI:
+  6. Layer 1 Perception Wiring Check (full-tree across Runtime & L2/L3/L4):
+     Verifies `lib/perception/frame-perception.rkt` exists, is built via
+     `build-frame-perception` in `lib/bot-runtime.rkt`, and is consumed across
+     L2 (`bot-runtime`/`priority-macro-brain`/`plan`/`econ`), L3
+     (`lib/tactics/operation-controller.rkt`), and L4 (`lib/tactics/*` micro)
+     (`PERCEPTION_WIRED=OK`, hard fail under `--require-perception`).
+  7. Complexity & Deletion Budget + Hygiene & ABI:
      - Tracks LOC, `define` count, and `Loop/L##` patch comment count (total +
        net diff delta) on `lib/bot-runtime.rkt`, `lib/priority-macro-brain.rkt`,
        and `lib/sc2-protobuf-ws.rkt`.
@@ -325,6 +331,16 @@ OWM_DIMENSIONS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
 OWM_LOGGING_LINE_RE = re.compile(
     r"\b(?:fprintf|printf|format|log-bot-mind|SCBOT_OWM|SCBOT_STATE|bot-mind-log-snapshot|"
     r"write-string|owm-log-|emit-owm-telemetry)\b"
+)
+
+# Layer 1 unified frame-perception build & consumer call patterns
+PERCEPTION_MODULE_REL = "lib/perception/frame-perception.rkt"
+PERCEPTION_TYPED_REL = "lib/perception/frame-perception-typed.rkt"
+PERCEPTION_BUILD_RE = re.compile(r"\(\s*build-frame-perception\b")
+PERCEPTION_CONSUMER_RE = re.compile(
+    r"\(\s*(?:frame-perception-(?!typed\b)[a-z0-9_-]+\??|"
+    r"fp-(?:ally-|enemy-|grid-|best-enemy-|has-home-economy-base\?|"
+    r"nearest-enemy-to-own-th-dist|coord->cell|entry-)[a-z0-9_-]*\??)(?=\s|\))"
 )
 
 DEFINE_LINE_RE = re.compile(r"^\s*\(define(?:-[A-Za-z0-9_-]+)?[\s(]")
@@ -745,6 +761,89 @@ def audit_owm_7dim_wiring(
     return out
 
 
+def audit_perception_wiring(
+    repo_root: Path,
+    prod_files: Sequence[Tuple[str, Path]],
+) -> Dict[str, object]:
+    """Check 6: Verify Layer 1 frame-perception is built in runtime and consumed across L2/L3/L4."""
+    module_present = (repo_root / PERCEPTION_MODULE_REL).is_file()
+    typed_bridge_present = (repo_root / PERCEPTION_TYPED_REL).is_file()
+
+    l2_prefixes = (
+        "lib/plan/",
+        "lib/econ/",
+        "lib/priority-macro-brain.rkt",
+        "lib/bot-runtime.rkt",
+    )
+    l3_rel = "lib/tactics/operation-controller.rkt"
+
+    runtime_build_hits = 0
+    l2_hits = 0
+    l3_hits = 0
+    l4_hits = 0
+    l2_files: set[str] = set()
+    l3_files: set[str] = set()
+    l4_files: set[str] = set()
+
+    for rel, path in prod_files:
+        if rel.startswith("lib/perception/"):
+            continue
+        is_runtime = rel == "lib/bot-runtime.rkt"
+        is_l2 = any(rel == p or rel.startswith(p) for p in l2_prefixes)
+        is_l3 = rel == l3_rel
+        is_l4 = rel.startswith("lib/tactics/") and not is_l3
+        if not (is_runtime or is_l2 or is_l3 or is_l4):
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for line in text.splitlines():
+            code_part, _ = strip_racket_comment(line)
+            if not code_part.strip():
+                continue
+            if OWM_LOGGING_LINE_RE.search(code_part):
+                continue
+            stripped = code_part.lstrip()
+            if stripped.startswith(("(provide", "(struct ", "(require", "(require/typed")):
+                continue
+            if is_runtime and PERCEPTION_BUILD_RE.search(code_part):
+                runtime_build_hits += 1
+            if PERCEPTION_CONSUMER_RE.search(code_part):
+                if is_l2:
+                    l2_hits += 1
+                    l2_files.add(rel)
+                if is_l3:
+                    l3_hits += 1
+                    l3_files.add(rel)
+                if is_l4:
+                    l4_hits += 1
+                    l4_files.add(rel)
+
+    missing: List[str] = []
+    if not module_present:
+        missing.append("module")
+    if runtime_build_hits == 0:
+        missing.append("runtime_build")
+    if l2_hits == 0:
+        missing.append("L2")
+    if l3_hits == 0:
+        missing.append("L3")
+    if l4_hits == 0:
+        missing.append("L4")
+
+    return {
+        "wired": len(missing) == 0,
+        "module_present": module_present,
+        "typed_bridge_present": typed_bridge_present,
+        "runtime_build_hits": runtime_build_hits,
+        "l2_hits": l2_hits,
+        "l3_hits": l3_hits,
+        "l4_hits": l4_hits,
+        "l2_files": sorted(l2_files),
+        "l3_files": sorted(l3_files),
+        "l4_files": sorted(l4_files),
+        "missing": missing,
+    }
+
+
 def audit_complexity_budget(
     repo_root: Path,
     diff_changes: Dict[str, DiffFileChange],
@@ -950,8 +1049,9 @@ def run_audit(
     check_apm_full: bool = True,
     strict_pro_constants: bool = False,
     require_all_owm_dims: bool = False,
+    require_perception: bool = False,
 ) -> Dict[str, object]:
-    """Execute the full 6-part Generality, Pro-Data & Clean-Layering audit."""
+    """Execute the full Generality, Pro-Data, Perception & Clean-Layering audit."""
     t0 = time.monotonic()
     diff_changes = parse_unified_diff(diff_text)
     prod_files = iter_prod_rkt_files(repo_root)
@@ -961,6 +1061,7 @@ def run_audit(
     pro_flags = audit_pro_data_constants(diff_changes)
     ratchet_violations, ratchet_removed = audit_layering_ratchet(diff_changes)
     owm_wiring = audit_owm_7dim_wiring(repo_root, prod_files)
+    perception_wiring = audit_perception_wiring(repo_root, prod_files)
     complexity = audit_complexity_budget(repo_root, diff_changes)
     hygiene = audit_hygiene_and_abi(repo_root, diff_changes)
 
@@ -985,6 +1086,8 @@ def run_audit(
         hard_failures.append(f"PRO_DATA_CONSTANT_FLAGS={len(pro_flags)}")
     if require_all_owm_dims and owm_unwired:
         hard_failures.append(f"OWM_UNWIRED_DIMS={len(owm_unwired)} ({','.join(owm_unwired)})")
+    if require_perception and not perception_wiring["wired"]:
+        hard_failures.append(f"PERCEPTION_UNWIRED ({','.join(perception_wiring['missing'])})")
 
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
     return {
@@ -1004,6 +1107,7 @@ def run_audit(
         "owm_wired_count": len(OWM_DIMENSIONS) - len(owm_unwired),
         "owm_total_dims": len(OWM_DIMENSIONS),
         "owm_unwired_dims": owm_unwired,
+        "perception_wiring": perception_wiring,
         "complexity_budget": complexity,
         "hygiene_and_abi": hygiene,
     }
@@ -1020,6 +1124,8 @@ def format_report(report: Dict[str, object]) -> str:
 
     # Key one-line verifier tokens
     h = report["hygiene_and_abi"]
+    pw = report["perception_wiring"]
+    pw_tok = "OK" if pw["wired"] else f"UNWIRED({','.join(pw['missing'])})"
     abi_str = "/".join(
         str(h["abi"][k]["actual"])
         for k in ("live-bot-runtime", "opponent-world-summary", "bot-mind-log-snapshot", "cheese-build-spec")
@@ -1030,6 +1136,7 @@ def format_report(report: Dict[str, object]) -> str:
         f"LAYERING_VIOLATIONS={len(report['layering_ratchet']['violations'])} | "
         f"PRO_CONST_FLAGS={len(report['pro_data_flags'])} | "
         f"OWM_WIRED={report['owm_wired_count']}/{report['owm_total_dims']} | "
+        f"PERCEPTION_WIRED={pw_tok} | "
         f"EM_DASH={len(h['em_dash_hits'])} EN_DASH={len(h['en_dash_hits'])} | "
         f"STRAY_ZO={len(h['stray_zo'])} | ABI={abi_str}"
     )
@@ -1066,6 +1173,15 @@ def format_report(report: Dict[str, object]) -> str:
             f"  - {dim_name:36s}: {tag:7s} (L2={info['l2_hits']} in {len(info['l2_files'])}f, "
             f"L4={info['l4_hits']} in {len(info['l4_files'])}f)"
         )
+
+    lines.append("\nLayer 1 Perception Wiring:")
+    lines.append(
+        f"  - {'frame-perception':36s}: {pw_tok:7s} "
+        f"(build={pw['runtime_build_hits']} in bot-runtime, "
+        f"L2={pw['l2_hits']} in {len(pw['l2_files'])}f, "
+        f"L3={pw['l3_hits']} in {len(pw['l3_files'])}f, "
+        f"L4={pw['l4_hits']} in {len(pw['l4_files'])}f)"
+    )
 
     lines.append("\nMonolith Complexity & Deletion Budget:")
     for rel, stats in report["complexity_budget"].items():
@@ -1131,6 +1247,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Treat any unwired OWM dimension (0 control-loop consumers) as hard FAIL.",
     )
     ap.add_argument(
+        "--require-perception",
+        action="store_true",
+        help="Treat unwired Layer 1 frame-perception (missing runtime build or L2/L3/L4 consumer) as hard FAIL.",
+    )
+    ap.add_argument(
         "--json-out",
         type=Path,
         default=None,
@@ -1156,6 +1277,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         check_apm_full=not args.skip_apm_full_tree,
         strict_pro_constants=args.strict_pro_constants,
         require_all_owm_dims=args.require_all_owm_dims,
+        require_perception=args.require_perception,
     )
     print(format_report(report))
 

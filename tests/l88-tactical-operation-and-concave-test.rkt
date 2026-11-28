@@ -290,23 +290,39 @@
               (format "mode=~a ratio=~a" (tactical-op-plan-op-mode p-sh-cd)
                       (tactical-op-plan-eff-power-ratio p-sh-cd)))
 
-  ;; 3h. Locust wave active (`>= 6` summons) triggers `'retreat-regroup`
+  ;; 3h. Locust wave active (`>= 6` summons): mid-map (`> 38t` from owned THs) triggers
+  ;;     `'retreat-regroup`, while inside our `38t` owned-TH perimeter (Loop 89 Track 2, `P vs who`!)
+  ;;     MUST NOT fire `'retreat-regroup`!
+  (define mid-map-a
+    (for/list ([i (in-range 8)]) (mk-u (+ 650 i) 'stalker (+ 105.0 (* 0.5 i)) 105.0 #:z 8.0 #:hp 80.0 #:shield 80.0)))
+  (define locust-owm
+    (owm-control-signals
+     2 2 2 #f #f #f #f
+     2 2 1400 300 9000 1800
+     40 0 4 4 0
+     0 0 #f #f #f 0.0 #f #f
+     16 1400 16 1400 0 #t #f 10 0 0
+     0 'MacroStandard))
   (define p-locust
     (evaluate-tactical-operation
      #:frame 9000 #:race 'Protoss #:live-obs? #t
-     #:combat-units tight-a #:enemy-units '()
-     #:owm-signals (owm-control-signals
-                    2 2 2 #f #f #f #f
-                    2 2 1400 300 9000 1800
-                    40 0 4 4 0
-                    0 0 #f #f #f 0.0 #f #f
-                    16 1400 16 1400 0 #t #f 10 0 0
-                    0 'MacroStandard)
+     #:combat-units mid-map-a #:enemy-units '()
+     #:owm-signals locust-owm
      #:ally-buildings ally-ths #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
      #:our-bases 2))
-  (check-true "g3-locust-wave-triggers-retreat-regroup"
-              (eq? (tactical-op-plan-op-mode p-locust) 'retreat-regroup)
-              (format "mode=~a" (tactical-op-plan-op-mode p-locust)))
+  (define p-locust-home
+    (evaluate-tactical-operation
+     #:frame 9000 #:race 'Protoss #:live-obs? #t
+     #:combat-units tight-a #:enemy-units '()
+     #:owm-signals locust-owm
+     #:ally-buildings ally-ths #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+     #:our-bases 2))
+  (check-true "g3-locust-wave-retreats-midmap-never-inside-own-38t-perimeter"
+              (and (eq? (tactical-op-plan-op-mode p-locust) 'retreat-regroup)
+                   (not (eq? (tactical-op-plan-op-mode p-locust-home) 'retreat-regroup)))
+              (format "mid=~a home=~a"
+                      (tactical-op-plan-op-mode p-locust)
+                      (tactical-op-plan-op-mode p-locust-home)))
 
   ;; 3i. Active home defense (`active-home-defense-engaged?`) ALWAYS commits `'defend-home`
   ;;     and disables `delay-harass-allowed?` (never splits a live home defense fight!)
@@ -738,7 +754,210 @@
                       (tactical-op-plan-op-mode p-pb-win)
                       (tactical-op-plan-op-mode p-pb-ooc)
                       (tactical-op-plan-op-mode p-ret-enter)
-                      (tactical-op-plan-op-mode p-ret-exit))))
+                      (tactical-op-plan-op-mode p-ret-exit)))
+
+  ;; 3q (Loop 89P `#3110` Item 3): `112f` (5s) recent-home-threat holdover on `tactical-op-state`
+  ;;     suppresses mid-raid `'retreat-regroup` flickers when fast Phoenix/Zealot harass darts
+  ;;     past `38t` / breaks vision, expires cleanly after `>= 112f`, and resets on rewind / 0-TH Arena!
+  (define hold-st (make-tactical-op-state))
+  (define t-home-ths (list (mk-th 41 'command-center 32.0 32.0)
+                           (mk-th 42 'orbital-command 56.0 32.0)))
+  (define home-harass-e (list (mk-u 1901 'phoenix 38.0 36.0 #:hp 120.0 #:shield 60.0)
+                              (mk-u 1902 'zealot 40.0 36.0 #:hp 100.0 #:shield 50.0)))
+  (define fwd-bio-small (for/list ([i (in-range 4)]) (mk-u (+ 1910 i) 'marine (+ 112.0 (* 0.4 i)) 106.0 #:hp 55.0)))
+  (define fwd-toss-big (for/list ([i (in-range 10)]) (mk-u (+ 1920 i) 'stalker (+ 120.0 (* 0.4 i)) 106.0 #:hp 80.0 #:shield 80.0)))
+  ;; f=10000: Home harass hits inside 38t -> records recent-home-threat frame
+  (define p-h1-contact
+    (evaluate-tactical-operation
+     #:frame 10000 #:race 'Terran #:live-obs? #t
+     #:combat-units fwd-bio-small #:enemy-units home-harass-e
+     #:ally-buildings t-home-ths #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+     #:our-bases 2 #:state hold-st))
+  ;; f=10060 (+60f < 112f): Harass darts out of vision while forward pocket faces big Toss -> NO `'retreat-regroup`!
+  (define p-h2-holdover
+    (evaluate-tactical-operation
+     #:frame 10060 #:race 'Terran #:live-obs? #t
+     #:combat-units fwd-bio-small #:enemy-units fwd-toss-big
+     #:ally-buildings t-home-ths #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+     #:our-bases 2 #:state hold-st))
+  ;; f=10120 (+120f >= 112f): Holdover expired -> genuine mid-map outgunned clash returns `'retreat-regroup`
+  (define p-h3-expired
+    (evaluate-tactical-operation
+     #:frame 10120 #:race 'Terran #:live-obs? #t
+     #:combat-units fwd-bio-small #:enemy-units fwd-toss-big
+     #:ally-buildings t-home-ths #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+     #:our-bases 2 #:state hold-st))
+  ;; Re-arm at f=10200, then verify frame rewind (`f=5000 < 10200`) resets holdover cleanly!
+  (evaluate-tactical-operation
+   #:frame 10200 #:race 'Terran #:live-obs? #t
+   #:combat-units fwd-bio-small #:enemy-units home-harass-e
+   #:ally-buildings t-home-ths #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+   #:our-bases 2 #:state hold-st)
+  (define p-h4-rewind
+    (evaluate-tactical-operation
+     #:frame 5000 #:race 'Terran #:live-obs? #t
+     #:combat-units fwd-bio-small #:enemy-units fwd-toss-big
+     #:ally-buildings t-home-ths #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+     #:our-bases 2 #:state hold-st))
+  ;; Re-arm at f=5100, then verify 0-TH Arena (`ally-buildings = '()`) clears holdover & allows `'retreat-regroup`!
+  (evaluate-tactical-operation
+   #:frame 5100 #:race 'Terran #:live-obs? #t
+   #:combat-units fwd-bio-small #:enemy-units home-harass-e
+   #:ally-buildings t-home-ths #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+   #:our-bases 2 #:state hold-st)
+  (define p-h5-0th
+    (evaluate-tactical-operation
+     #:frame 5130 #:race 'Terran #:live-obs? #t
+     #:combat-units fwd-bio-small #:enemy-units fwd-toss-big
+     #:ally-buildings '() #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+     #:our-bases 1 #:state hold-st))
+  (check-true "g3-loop89p-112f-recent-home-threat-holdover-blocks-mid-raid-retreat-flicker"
+              (and (not (eq? (tactical-op-plan-op-mode p-h1-contact) 'retreat-regroup))
+                   (not (eq? (tactical-op-plan-op-mode p-h2-holdover) 'retreat-regroup))
+                   (eq? (tactical-op-plan-op-mode p-h3-expired) 'retreat-regroup)
+                   (eq? (tactical-op-plan-op-mode p-h4-rewind) 'retreat-regroup)
+                   (eq? (tactical-op-plan-op-mode p-h5-0th) 'retreat-regroup))
+              (format "c=~a hold=~a exp=~a rew=~a 0th=~a"
+                      (tactical-op-plan-op-mode p-h1-contact)
+                      (tactical-op-plan-op-mode p-h2-holdover)
+                      (tactical-op-plan-op-mode p-h3-expired)
+                      (tactical-op-plan-op-mode p-h4-rewind)
+                      (tactical-op-plan-op-mode p-h5-0th)))
+
+  ;; 3r (Loop 89P-Prod `#3128` + Loop 89C `#3155`): `critical-mass-army?` (60+ supply) MUST NOT
+  ;;     bypass `'flank-rotate`/`'pre-arc-hold` into `>= 6` unanswered enemy siege units (ZvT Tanks /
+  ;;     PvP Tempests+Cannons), while `<= 4` Tanks, air-siege breakers (Corruptors vs Tempests),
+  ;;     maxed macro army (`>= 105` army supply), or clear lead (`>= 1.18x`) commit cleanly!
+  (define z-64sup-nobreaker
+    (append (for/list ([i (in-range 20)]) (mk-u (+ 2000 i) 'roach (+ 90.0 (* 0.3 i)) 80.0 #:hp 145.0))
+            (for/list ([i (in-range 12)]) (mk-u (+ 2030 i) 'hydralisk (+ 92.0 (* 0.3 i)) 82.0 #:hp 90.0))))
+  ;; 64 supply (`4350` val) vs OWM `6` Tanks (`4600` val -> ratio ~0.95 < 1.18)
+  (define owm-6tanks
+    (owm-control-signals
+     3 3 3 #f #f #f #f 4 4 1400 500 12000 4000
+     50 2 6 6 4 0 0 #f #f #f 0.0 #f #f
+     36 4200 40 4600 6 #f #f 0 0 0 0 'MacroStandard))
+  (define p-zvt-flank
+    (evaluate-tactical-operation
+     #:frame 11200 #:race 'Zerg #:live-obs? #t
+     #:combat-units z-64sup-nobreaker #:enemy-units '()
+     #:owm-signals owm-6tanks #:ally-buildings z-4ths
+     #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+     #:choke-redirect-xy (cons 120.0 50.0) #:our-bases 4))
+  (define p-zvt-prearc
+    (evaluate-tactical-operation
+     #:frame 11200 #:race 'Zerg #:live-obs? #t
+     #:combat-units z-64sup-nobreaker #:enemy-units '()
+     #:owm-signals owm-6tanks #:ally-buildings z-4ths
+     #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+     #:our-bases 4))
+  ;; Same 64-sup army vs only 4 Tanks (< 6) STILL commits (no 6m midgame freeze!)
+  (define owm-4tanks
+    (owm-control-signals
+     3 3 3 #f #f #f #f 4 4 1400 500 12000 4000
+     50 2 6 6 4 0 0 #f #f #f 0.0 #f #f
+     36 4200 40 4600 4 #f #f 0 0 0 0 'MacroStandard))
+  (define p-zvt-4tanks-commit
+    (evaluate-tactical-operation
+     #:frame 11200 #:race 'Zerg #:live-obs? #t
+     #:combat-units z-64sup-nobreaker #:enemy-units '()
+     #:owm-signals owm-4tanks #:ally-buildings z-4ths
+     #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+     #:our-bases 4))
+  ;; Clear advantage (`ratio = 4350 / (3200 + 300) = 1.24 >= 1.18`) vs 6 Tanks STILL commits!
+  (define owm-6tanks-ahead
+    (owm-control-signals
+     3 3 3 #f #f #f #f 4 4 1400 500 12000 4000
+     50 2 6 6 4 0 0 #f #f #f 0.0 #f #f
+     28 3200 28 3200 6 #f #f 0 0 0 0 'MacroStandard))
+  (define p-zvt-ahead-commit
+    (evaluate-tactical-operation
+     #:frame 11200 #:race 'Zerg #:live-obs? #t
+     #:combat-units z-64sup-nobreaker #:enemy-units '()
+     #:owm-signals owm-6tanks-ahead #:ally-buildings z-4ths
+     #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+     #:our-bases 4))
+  ;; PvP: 64-sup Stalkers (0 breakers) vs 6 Tempests -> `'pre-arc-hold`; with 4 Carriers -> `'commit-push`!
+  (define p-64sup-stalkers
+    (for/list ([i (in-range 32)]) (mk-u (+ 2100 i) 'stalker (+ 90.0 (* 0.3 i)) 80.0 #:hp 80.0 #:shield 80.0)))
+  (define p-with-carriers
+    (append (for/list ([i (in-range 20)]) (mk-u (+ 2150 i) 'stalker (+ 90.0 (* 0.3 i)) 80.0 #:hp 80.0 #:shield 80.0))
+            (for/list ([i (in-range 4)]) (mk-u (+ 2190 i) 'carrier (+ 92.0 (* 0.4 i)) 82.0 #:hp 300.0 #:shield 150.0))))
+  (define owm-6tempests
+    (owm-control-signals
+     3 3 3 #f #f #f #f 4 4 1400 600 12000 5000
+     50 2 6 6 4 0 0 #f #f #f 0.0 #t #f
+     45 6400 45 6400 6 #f #f 0 0 0 0 'MacroStandard))
+  (define p-pvp-hold
+    (evaluate-tactical-operation
+     #:frame 11500 #:race 'Protoss #:live-obs? #t
+     #:combat-units p-64sup-stalkers #:enemy-units '()
+     #:owm-signals owm-6tempests #:ally-buildings ally-ths
+     #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+     #:our-bases 3))
+  (define p-pvp-carriers-commit
+    (evaluate-tactical-operation
+     #:frame 11500 #:race 'Protoss #:live-obs? #t
+     #:combat-units p-with-carriers #:enemy-units '()
+     #:owm-signals owm-6tempests #:ally-buildings ally-ths
+     #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+     #:our-bases 3))
+  ;; ZvP air-siege parity: 20 Corruptors (`0` ground breakers, `20` air breakers) + 12 Roaches (64 sup)
+  ;; vs 6 Tempests (fog OWM `req-aa?=#t` AND visible Tempests) -> `'commit-push` (zero 463-tick hold!)
+  (define z-20corr-12roach
+    (append (for/list ([i (in-range 20)]) (mk-u (+ 2195 i) 'corruptor (+ 90.0 (* 0.3 i)) 80.0 #:hp 200.0))
+            (for/list ([i (in-range 12)]) (mk-u (+ 2230 i) 'roach (+ 91.0 (* 0.3 i)) 81.0 #:hp 145.0))))
+  (define vis-6tempests
+    (for/list ([i (in-range 6)]) (mk-u (+ 2260 i) 'tempest (+ 130.0 (* 0.5 i)) 110.0 #:hp 200.0 #:shield 125.0)))
+  (define p-zvp-corruptor-fog-commit
+    (evaluate-tactical-operation
+     #:frame 11500 #:race 'Zerg #:live-obs? #t
+     #:combat-units z-20corr-12roach #:enemy-units '()
+     #:owm-signals owm-6tempests #:ally-buildings z-4ths
+     #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+     #:our-bases 4))
+  (define p-zvp-corruptor-vis-commit
+    (evaluate-tactical-operation
+     #:frame 11500 #:race 'Zerg #:live-obs? #t
+     #:combat-units z-20corr-12roach #:enemy-units vis-6tempests
+     #:owm-signals owm-6tempests #:ally-buildings z-4ths
+     #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+     #:our-bases 4))
+  ;; Maxed 75-worker macro army (`108` army supply >= `105.0`) vs 6 Tanks STILL commits!
+  (define z-108sup
+    (for/list ([i (in-range 54)]) (mk-u (+ 2280 i) 'roach (+ 90.0 (* 0.2 i)) 80.0 #:hp 145.0)))
+  (define owm-6tanks-big
+    (owm-control-signals
+     3 3 3 #f #f #f #f 4 4 1400 500 18000 6000
+     60 2 8 8 4 0 0 #f #f #f 0.0 #f #f
+     60 7200 60 7200 6 #f #f 0 0 0 0 'MacroStandard))
+  (define p-nearmax-commit
+    (evaluate-tactical-operation
+     #:frame 13000 #:race 'Zerg #:live-obs? #t
+     #:combat-units z-108sup #:enemy-units '()
+     #:owm-signals owm-6tanks-big #:ally-buildings z-4ths
+     #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+     #:our-bases 4))
+  (check-true "g3-loop89c-air-vs-ground-siege-breakers-6siege-wall-and-105sup-release"
+              (and (eq? (tactical-op-plan-op-mode p-zvt-flank) 'flank-rotate)
+                   (eq? (tactical-op-plan-op-mode p-zvt-prearc) 'pre-arc-hold)
+                   (eq? (tactical-op-plan-op-mode p-zvt-4tanks-commit) 'commit-push)
+                   (eq? (tactical-op-plan-op-mode p-zvt-ahead-commit) 'commit-push)
+                   (eq? (tactical-op-plan-op-mode p-pvp-hold) 'pre-arc-hold)
+                   (eq? (tactical-op-plan-op-mode p-pvp-carriers-commit) 'commit-push)
+                   (eq? (tactical-op-plan-op-mode p-zvp-corruptor-fog-commit) 'commit-push)
+                   (eq? (tactical-op-plan-op-mode p-zvp-corruptor-vis-commit) 'commit-push)
+                   (eq? (tactical-op-plan-op-mode p-nearmax-commit) 'commit-push))
+              (format "flank=~a prearc=~a 4tk=~a ahead=~a pvp-hold=~a pvp-car=~a z-cfog=~a z-cvis=~a nearmax=~a"
+                      (tactical-op-plan-op-mode p-zvt-flank)
+                      (tactical-op-plan-op-mode p-zvt-prearc)
+                      (tactical-op-plan-op-mode p-zvt-4tanks-commit)
+                      (tactical-op-plan-op-mode p-zvt-ahead-commit)
+                      (tactical-op-plan-op-mode p-pvp-hold)
+                      (tactical-op-plan-op-mode p-pvp-carriers-commit)
+                      (tactical-op-plan-op-mode p-zvp-corruptor-fog-commit)
+                      (tactical-op-plan-op-mode p-zvp-corruptor-vis-commit)
+                      (tactical-op-plan-op-mode p-nearmax-commit))))
 
 ;; =============================================================================
 ;; Group 4: `concave-positioning.rkt` All-Race Uphill, Per-Cluster Axis,

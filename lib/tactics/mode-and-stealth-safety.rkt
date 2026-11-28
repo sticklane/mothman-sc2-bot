@@ -74,6 +74,10 @@
    fallback-ledger)        ;; arbiter-ledger used when #:arbiter-ledger is #f
   #:transparent)
 
+;; Weak per-state side-table tracking first loop of blind 0-enemy visibility for Siege Tank
+;; `tank-unsiege-clear` dwell (`>= 16f`), preserving frozen `mode-stealth-state` struct ABI.
+(define tank-zero-enemy-clear-table (make-weak-hasheq))
+
 (define (make-mode-stealth-state)
   (mode-stealth-state
    -1
@@ -92,6 +96,7 @@
     (hash-clear! (mode-stealth-state-mine-clear-since-loop st))
     (hash-clear! (mode-stealth-state-mine-last-type st))
     (hash-clear! (mode-stealth-state-scan-cell-cooldown st))
+    (hash-remove! tank-zero-enemy-clear-table st)
     (reset-arbiter-ledger! (mode-stealth-state-fallback-ledger st))))
 
 (define (clear-mode-stealth-depot-cooldown! st [tag #f])
@@ -345,6 +350,27 @@
          raw-stealth-candidates)))
   (define uncovered-stealth-present? (pair? uncovered-stealth-enemies))
 
+  ;; Loop 89B (`sc2-rmp-h06`): Track active/pending Scanner Sweeps and blind 0-enemy dwell
+  ;; (`>= 16f`, reset on visible enemy, scan, or frame rewind) so uphill Scans never trigger
+  ;; frame-1 Siege Tank `tank-unsiege-clear (390)`!
+  (define scan-active-or-pending?
+    (or (and (set? explicit-scan-ocs) (not (set-empty? explicit-scan-ocs)))
+        (pair? emitted-scan-pts)
+        (pair? active-scan-pts)))
+  (define blind-zero-enemy-dwell-ok?
+    (cond
+      [(or (pair? enemy-infos) scan-active-or-pending?)
+       (hash-remove! tank-zero-enemy-clear-table st)
+       (not scan-active-or-pending?)]
+      [else
+       (define clear-start (hash-ref tank-zero-enemy-clear-table st #f))
+       (cond
+         [(not clear-start)
+          (hash-set! tank-zero-enemy-clear-table st cur-loop)
+          #f]
+         [else
+          (>= (- cur-loop clear-start) 16)])]))
+
   ;; Early-exit fast path: zero mode-toggleable units and zero uncovered stealth!
   (if (and (null? self-mode-units) (not uncovered-stealth-present?))
       (mode-stealth-plan '() (seteqv) (seteqv) (seteqv) #f '())
@@ -404,10 +430,14 @@
                  (set! directives-rev
                        (cons (ms-directive 558 (list utag) #f #f #f 'depot-raise-enemy-near)
                              directives-rev))]))
-            ;; (b) Siege Tank sieged (32 -> 390 unsiege when no enemy <= 15.5t)
+            ;; (b) Siege Tank sieged (32 -> 390 unsiege when no enemy <= 15.5t;
+            ;;     suppressed while any Scanner Sweep is active/pending and requires
+            ;;     >= 16f blind 0-enemy dwell before auto-unsiege)
             (when (and (= ut 32)
                        (not (set-member? explicit-tags utag))
-                       (>= cur-loop (hash-ref mode-cd utag -1)))
+                       (>= cur-loop (hash-ref mode-cd utag -1))
+                       (not scan-active-or-pending?)
+                       blind-zero-enemy-dwell-ok?)
               (define enemy-in-siege-range?
                 (for/or ([e (in-list enemy-infos)])
                   (fl<= (dist2d-fl ux uy (to-fl (ms-unit-info-x e)) (to-fl (ms-unit-info-y e))) 15.5)))

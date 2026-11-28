@@ -200,7 +200,8 @@
 ;; Declarative target composition weights derived from matchup, observed enemy
 ;; army, OWM signals, and optional Version C cheese playbook.
 (define (compute-target-comp-mix race enemy-race enemy-u-counts enemy-b-counts
-                                 owm-ht cheese-spec cheese-active?)
+                                 owm-ht cheese-spec cheese-active?
+                                 #:frame [frame 0])
   (cond
     [(and cheese-active? (cheese-build-spec? cheese-spec)
           (pair? (cheese-build-spec-army-comp cheese-spec)))
@@ -221,6 +222,18 @@
        (safe-ht-sum enemy-u-counts '(marine zergling zealot adept hydralisk baneling)))
      (define enemy-tanks
        (safe-ht-sum enemy-u-counts '(siege-tank siege-tank-sieged)))
+     (define enemy-liberators
+       (safe-ht-sum enemy-u-counts '(liberator liberator-ag)))
+     (define enemy-tempests
+       (safe-ht-count enemy-u-counts 'tempest))
+     (define enemy-tempest-threat?
+       (or (>= enemy-tempests 2)
+           (> (safe-ht-count enemy-b-counts 'fleet-beacon) 0)))
+     (define enemy-ht-cnt
+       (safe-ht-count enemy-u-counts 'high-templar))
+     (define enemy-gw-or-ht
+       (+ enemy-ht-cnt
+          (safe-ht-sum enemy-u-counts '(zealot stalker adept archon))))
      (define enemy-colossi
        (safe-ht-count enemy-u-counts 'colossus))
      (define enemy-cloak
@@ -262,7 +275,20 @@
         (define w-zealot    (if (>= enemy-air 4) 0.10 0.24))
         (define w-immortal  (if (or (>= enemy-armored 3) (eq? enemy-race 'Protoss) (eq? enemy-race 'Zerg)) 0.22 0.14))
         (define w-colossus  (if (and (>= enemy-bio-light 6) (<= enemy-cap-air 0)) 0.16 0.06))
-        (define w-void-ray  (if (>= enemy-cap-air 1) 0.24 0.0))
+        ;; Loop 89P-Prod: vs enemy Tempests / FleetBeacon, cap VoidRay weight low and route
+        ;; into FleetBeacon + Carrier/Tempest + Blink Stalkers; add Archon vs heavy Gateway/HT!
+        (define w-void-ray  (cond
+                              [enemy-tempest-threat? 0.06]
+                              [(>= enemy-cap-air 1) 0.24]
+                              [else 0.0]))
+        (define w-carrier   (if enemy-tempest-threat? 0.22 0.0))
+        (define w-tempest   (if (or enemy-tempest-threat? (>= enemy-cap-air 2)) 0.14 0.0))
+        (define w-archon    (if (and (not enemy-tempest-threat?)
+                                     (or (>= enemy-ht-cnt 2)
+                                         (and (eq? enemy-race 'Protoss) (>= enemy-gw-or-ht 8))
+                                         (and (eq? enemy-race 'Protoss) (>= frame 8064)))) ; pro-data: 6:00 PvP midgame Archon transition
+                                0.12
+                                0.0))
         (define w-observer  (if (or (> enemy-cloak 0) hidden-gas?) 0.06 0.03))
         (define w-prism     0.04)
         (normalize-weights
@@ -271,9 +297,16 @@
                (cons 'immortal w-immortal)
                (cons 'colossus w-colossus)
                (cons 'void-ray w-void-ray)
+               (cons 'carrier w-carrier)
+               (cons 'tempest w-tempest)
+               (cons 'archon w-archon)
                (cons 'observer w-observer)
                (cons 'warp-prism w-prism)))]
        [(Zerg)
+        (define zerg-anti-siege-t3?
+          (or (>= enemy-tanks 3)
+              (>= enemy-liberators 2)
+              (and turtle? (>= frame 8064)))) ; pro-data: 6:00 Zerg Hive/Viper/BroodLord siege-breaker timing
         (define w-corruptor (cond
                               [(>= enemy-cap-air 1) 0.42]
                               [(>= enemy-air 4) 0.24]
@@ -286,6 +319,8 @@
         (define w-ravager   (if (or (>= enemy-tanks 2) turtle?) 0.22 0.12))
         (define w-zergling  (if (>= enemy-cap-air 2) 0.08 0.18))
         (define w-baneling  (if (and (>= enemy-bio-light 8) (<= enemy-cap-air 0)) 0.14 0.04))
+        (define w-viper     (if zerg-anti-siege-t3? 0.08 0.0))
+        (define w-brood-lord (if zerg-anti-siege-t3? 0.12 0.0))
         (define w-overseer  (if (or (> enemy-cloak 0) hidden-gas?) 0.04 0.02))
         (normalize-weights
          (list (cons 'corruptor w-corruptor)
@@ -294,6 +329,8 @@
                (cons 'ravager w-ravager)
                (cons 'zergling w-zergling)
                (cons 'baneling w-baneling)
+               (cons 'viper w-viper)
+               (cons 'brood-lord w-brood-lord)
                (cons 'overseer w-overseer)))]
        [else (hasheq)])]))
 
@@ -319,16 +356,23 @@
           '(robotics-facility)
           '())
       (if (want? 'colossus 0.10) '(robotics-bay) '())
-      (if (or (want? 'void-ray 0.10) (want? 'phoenix 0.08) (want? 'tempest 0.05))
+      (if (or (want? 'void-ray 0.05) (want? 'phoenix 0.08) (want? 'tempest 0.05) (want? 'carrier 0.05))
           '(stargate)
-          '()))]
+          '())
+      (if (or (want? 'carrier 0.08) (want? 'tempest 0.08)) '(fleet-beacon) '())
+      (if (or (want? 'archon 0.08) (want? 'high-templar 0.08)) '(twilight-council templar-archive) '()))]
     [(Zerg)
      (append
       (if (or (want? 'roach 0.10) (want? 'ravager 0.08)) '(roach-warren) '())
       (if (want? 'baneling 0.08) '(baneling-nest) '())
-      (if (or (want? 'hydralisk 0.12) (want? 'corruptor 0.10) (want? 'overseer 0.02)) '(lair) '())
+      (if (or (want? 'hydralisk 0.12) (want? 'corruptor 0.10) (want? 'overseer 0.02)
+              (want? 'viper 0.05) (want? 'brood-lord 0.05))
+          '(lair)
+          '())
       (if (want? 'hydralisk 0.12) '(hydralisk-den) '())
-      (if (want? 'corruptor 0.15) '(spire) '()))]
+      (if (or (want? 'viper 0.05) (want? 'brood-lord 0.05)) '(infestation-pit hive) '())
+      (if (or (want? 'corruptor 0.15) (want? 'brood-lord 0.05)) '(spire) '())
+      (if (want? 'brood-lord 0.08) '(greater-spire) '()))]
     [else '()]))
 
 (define (build-macro-game-plan
@@ -461,7 +505,8 @@
   ;; Target composition & derived Terran addon goals (fixes Reactor-locked Factory!)
   (define comp-mix
     (compute-target-comp-mix race enemy-race enemy-u-counts enemy-b-counts
-                             owm-ht cheese-spec cheese-active?))
+                             owm-ht cheese-spec cheese-active?
+                             #:frame frame))
   (define desired-tech-roots (comp-mix->tech-roots race comp-mix))
 
   (define fac-cnt (max 1 (safe-ht-count total-bldg-counts 'factory)))

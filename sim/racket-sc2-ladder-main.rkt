@@ -981,6 +981,7 @@
       (define wire-apm-gov (make-wire-apm-governor #:max-apm 760.0))
       (define pending-wire-placement-refusals '())
       (define start-bot-action-reject-count (get-total-bot-action-reject-count))
+      (define start-bot-action-reject-counts (get-total-bot-action-reject-counts))
       (define start-wire-action-drop-count (get-total-wire-action-drop-count))
       (define frame0-split-done? #f)
 
@@ -1283,13 +1284,14 @@
                         #:gas-demand-rate step-gas-demand-rate
                         #:desired-gas-workers step-desired-gas-workers))
                      ;; Loop 83 (`--no-macro`): Keep worker mineral/gas saturation active while
-                     ;; stripping wire-layer autonomous macro casts (MULE 171, Supply Drop 255, Chrono 3755).
+                     ;; stripping wire-layer autonomous macro casts (MULE 171, Supply Drop 255,
+                     ;; Chrono 3755, Rally Workers 3690).
                      (define sat-cmds
                        (if skip-build-order?
                            (filter (lambda (c)
                                      (not (and (sc2-raw-unit-command? c)
                                                (memv (sc2-raw-unit-command-ability-id c)
-                                                     '(171 255 3755)))))
+                                                     '(171 255 3755 3690)))))
                                    sat-cmds0)
                            sat-cmds0))
                      (define raw-cmds0 (append split-cmds action-cmds sat-cmds))
@@ -1364,12 +1366,20 @@
         (max 0 (- (get-total-bot-action-reject-count) start-bot-action-reject-count)))
       (define match-wire-action-drop-count
         (max 0 (- (get-total-wire-action-drop-count) start-wire-action-drop-count)))
+      (define end-bot-action-reject-counts (get-total-bot-action-reject-counts))
+      (define match-top-bot-action-rejects
+        (format-top-bot-action-rejects end-bot-action-reject-counts
+                                       #:baseline start-bot-action-reject-counts
+                                       #:top-k 3))
       (when (or (> match-bot-action-reject-count 0)
                 (> match-wire-action-drop-count 0))
         (fprintf (current-error-port)
-                 "[wire-gate] bot_action_reject_count=~a wire_action_drop_count=~a\n"
-                 match-bot-action-reject-count
-                 match-wire-action-drop-count)
+                 "~a\n"
+                 (format-wire-gate-summary-line match-bot-action-reject-count
+                                                match-wire-action-drop-count
+                                                end-bot-action-reject-counts
+                                                #:baseline start-bot-action-reject-counts
+                                                #:top-k 3))
         (flush-output (current-error-port)))
 
       (define apm-drop-stats (get-wire-apm-drop-stats wire-apm-gov #:top-k 12))
@@ -1427,6 +1437,7 @@
                 'steps_executed total-steps
                 'commands_sent total-raw-cmds-sent
                 'bot_action_reject_count match-bot-action-reject-count
+                'top_bot_action_rejects match-top-bot-action-rejects
                 'wire_action_drop_count match-wire-action-drop-count
                 'apm_cap_drops apm-drop-stats
                 'priority_logs_emitted priority-logs-emitted

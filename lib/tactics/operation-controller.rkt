@@ -22,6 +22,17 @@
          racket/list
          racket/math
          racket/set
+         (only-in "../perception/frame-perception.rkt"
+                  frame-perception?
+                  frame-perception-ally-combat-units
+                  frame-perception-ally-ths
+                  frame-perception-enemy-combat-units
+                  frame-perception-enemy-all-grid
+                  frame-perception-enemy-near-th-26?
+                  frame-perception-enemy-near-th-38?
+                  frame-perception-enemy-near-th-40?
+                  frame-perception-enemies-within-38-of-th
+                  fp-grid-count-within)
          (only-in "../sc2-game-constants.rkt"
                   SC2-MAX-SUPPLY
                   sc2-canonical-unit-sym
@@ -99,6 +110,7 @@
 (define OP-SPIKE-WINDOW-SEC 25.0)
 (define OP-POWER-SPIKE-DWELL-FRAMES 448) ;; 20.0s upgrade power-spike window
 (define OP-HYSTERESIS-DWELL-FRAMES 67)   ;; ~3.0s anti-flicker dwell
+(define OP-HOME-THREAT-HOLDOVER-FRAMES 112) ;; 5.0s recent home-threat holdover vs fast harass flickers
 
 (define TOWNHALL-SYMS
   '(hatchery lair hive nexus command-center orbital-command planetary-fortress))
@@ -113,15 +125,22 @@
 (define BASE-BOUND-MACRO-COMBAT-SYMS
   '(queen))
 
-(define SIEGE-BREAKER-SYMS
-  '(colossus disruptor tempest immortal
+(define GROUND-SIEGE-BREAKER-SYMS
+  '(colossus disruptor tempest carrier immortal
     siege-tank siege-tank-sieged liberator liberator-ag battlecruiser
     ravager lurker lurker-burrowed lurker-mp-burrowed brood-lord broodlord viper
     swarm-host swarm-host-mp))
 
-(define ENEMY-SIEGE-WALL-SYMS
-  '(siege-tank siege-tank-sieged tempest lurker lurker-burrowed lurker-mp-burrowed
-    brood-lord broodlord liberator-ag))
+(define AIR-SIEGE-BREAKER-SYMS
+  '(corruptor viking viking-fighter void-ray carrier tempest viper
+    thor thor-ap hydralisk))
+
+(define ENEMY-AIR-SIEGE-WALL-SYMS
+  '(tempest brood-lord broodlord))
+
+(define ENEMY-GROUND-SIEGE-WALL-SYMS
+  '(siege-tank siege-tank-sieged lurker lurker-burrowed lurker-mp-burrowed
+    liberator-ag))
 
 (define SLOW-FOG-COMMIT-SYMS
   '(siege-tank siege-tank-sieged thor thor-ap immortal colossus disruptor
@@ -130,6 +149,9 @@
 ;; Weak side-table on `tactical-op-state` tracking newly completed ally upgrades
 ;; (zero struct ABI change) so upgrade power-spike timing windows fire automatically.
 (define op-state-upgrade-table (make-weak-hasheq))
+;; Weak side-table on `tactical-op-state` tracking the last frame of home/own-territory
+;; threat (`<= 38t` of owned TH, zero struct ABI change) for 112f (5s) anti-flicker holdover.
+(define op-state-home-threat-table (make-weak-hasheq))
 
 ;; =============================================================================
 ;; Structs
@@ -172,7 +194,8 @@
     (set-tactical-op-state-last-frame! st -1)
     (set-tactical-op-state-last-mode! st 'commit-push)
     (set-tactical-op-state-mode-entered-frame! st 0)
-    (hash-remove! op-state-upgrade-table st)))
+    (hash-remove! op-state-upgrade-table st)
+    (hash-remove! op-state-home-threat-table st)))
 
 ;; =============================================================================
 ;; Pure Record & Geometry Helpers
@@ -439,6 +462,7 @@
          #:combat-pred-ht [combat-pred-ht #f]
          #:pathable-fn [pathable-fn #f]
          #:fallback-pt [fallback-pt #f]
+         #:perception [fp #f]
          #:state [op-state #f])
   (define cur-frame (if (exact-integer? frame) frame 0))
   (when (and (tactical-op-state? op-state)
@@ -508,26 +532,40 @@
   (define ny (if (real? nat-y) (exact->inexact nat-y) by))
   (define ex0 (fl->safe enemy-x 160.5))
   (define ey0 (fl->safe enemy-y 160.5))
-  (define own-th-pts (extract-owned-th-pts ally-buildings bx by))
+  (define fp-ok? (frame-perception? fp))
+  (define own-th-pts
+    (extract-owned-th-pts (if fp-ok? (frame-perception-ally-ths fp) ally-buildings) bx by))
   (define eff-our-bases
     (if (and (exact-integer? our-bases) (> our-bases 0))
         our-bases
         (max 1 (length own-th-pts))))
 
+  (define enemy-src
+    (cond
+      [(and (list? enemy-units) (pair? enemy-units)) enemy-units]
+      [fp-ok? (frame-perception-enemy-combat-units fp)]
+      [else '()]))
+  (define ally-src
+    (cond
+      [(and (list? combat-units) (pair? combat-units)) combat-units]
+      [fp-ok? (frame-perception-ally-combat-units fp)]
+      [else '()]))
   (define vis-enemy-combat
-    (for/list ([e (in-list (if (list? enemy-units) enemy-units '()))]
+    (for/list ([e (in-list enemy-src)]
                #:when (rec-combat-unit? e))
       e))
   (define vis-ally-combat
-    (for/list ([u (in-list (if (list? combat-units) combat-units '()))]
+    (for/list ([u (in-list ally-src)]
                #:when (rec-combat-unit? u))
       u))
   (define total-ally-sup
     (for/fold ([s 0.0]) ([u (in-list vis-ally-combat)])
       (fl+ s (unit-sup-val u))))
-  (define our-siege-breaker-cnt
-    (for/sum ([u (in-list vis-ally-combat)])
-      (if (memq (rec-canon-sym u) SIEGE-BREAKER-SYMS) 1 0)))
+  (define-values (our-ground-siege-breaker-cnt our-air-siege-breaker-cnt)
+    (for/fold ([gc 0] [ac 0]) ([u (in-list vis-ally-combat)])
+      (define sym (rec-canon-sym u))
+      (values (if (memq sym GROUND-SIEGE-BREAKER-SYMS) (add1 gc) gc)
+              (if (memq sym AIR-SIEGE-BREAKER-SYMS) (add1 ac) ac))))
 
   ;; Owned-base defense perimeter (`<= 26t` immediate TH threat, `<= 38t` own-territory
   ;; clash guard, `<= 40t` home-approach Queen retention; strictly requires `(pair? own-th-pts)`
@@ -539,26 +577,62 @@
   (define (pt-near-owned-th? px py)
     (pt-within-owned-th-radius? px py OP-HOME-THREAT-RADIUS))
 
+  ;; Loop 89P: When Layer 1 `frame-perception` is provided, short-circuit TH perimeter
+  ;; scans in O(1) via precomputed 26t / 38t / 40t signals & `enemies-within-38-of-th`.
   (define th-perimeter-enemies
-    (for/list ([e (in-list vis-enemy-combat)]
-               #:when (pt-near-owned-th? (rec-x e 9999.0) (rec-y e 9999.0)))
-      e))
+    (cond
+      [fp-ok?
+       (if (and (pair? own-th-pts) (frame-perception-enemy-near-th-26? fp))
+           (for/list ([e (in-list (frame-perception-enemies-within-38-of-th fp))]
+                      #:when (and (rec-combat-unit? e)
+                                  (pt-near-owned-th? (rec-x e 9999.0) (rec-y e 9999.0))))
+             e)
+           '())]
+      [else
+       (for/list ([e (in-list vis-enemy-combat)]
+                  #:when (pt-near-owned-th? (rec-x e 9999.0) (rec-y e 9999.0)))
+         e)]))
   (define own-territory-enemies
-    (for/list ([e (in-list vis-enemy-combat)]
-               #:when (pt-within-owned-th-radius? (rec-x e 9999.0) (rec-y e 9999.0)
-                                                  OP-OWN-TERRITORY-CLASH-RADIUS))
-      e))
+    (cond
+      [fp-ok?
+       (if (and (pair? own-th-pts) (frame-perception-enemy-near-th-38? fp))
+           (for/list ([e (in-list (frame-perception-enemies-within-38-of-th fp))]
+                      #:when (rec-combat-unit? e))
+             e)
+           '())]
+      [else
+       (for/list ([e (in-list vis-enemy-combat)]
+                  #:when (pt-within-owned-th-radius? (rec-x e 9999.0) (rec-y e 9999.0)
+                                                     OP-OWN-TERRITORY-CLASH-RADIUS))
+         e)]))
   (define enemy-near-home-approach?
-    (for/or ([e (in-list vis-enemy-combat)])
-      (pt-within-owned-th-radius? (rec-x e 9999.0) (rec-y e 9999.0)
-                                  OP-HOME-APPROACH-RADIUS)))
+    (cond
+      [fp-ok?
+       (and (pair? own-th-pts)
+            (frame-perception-enemy-near-th-40? fp)
+            (or (pair? own-territory-enemies)
+                (for/or ([e (in-list vis-enemy-combat)])
+                  (pt-within-owned-th-radius? (rec-x e 9999.0) (rec-y e 9999.0)
+                                              OP-HOME-APPROACH-RADIUS))))]
+      [else
+       (for/or ([e (in-list vis-enemy-combat)])
+         (pt-within-owned-th-radius? (rec-x e 9999.0) (rec-y e 9999.0)
+                                     OP-HOME-APPROACH-RADIUS))]))
   (define any-local-clash-now?
     (and (pair? vis-enemy-combat)
-         (for/or ([u (in-list vis-ally-combat)])
-           (let ([ux (rec-x u 0.0)] [uy (rec-y u 0.0)])
-             (for/or ([e (in-list vis-enemy-combat)])
-               (fl<= (dist2d-fl ux uy (rec-x e 9999.0) (rec-y e 9999.0))
-                     OP-LOCAL-CLASH-RADIUS))))))
+         (if fp-ok?
+             (let ([e-grid (frame-perception-enemy-all-grid fp)])
+               (for/or ([u (in-list vis-ally-combat)])
+                 (let ([ux (rec-x u 0.0)] [uy (rec-y u 0.0)])
+                   (and (> (fp-grid-count-within e-grid ux uy OP-LOCAL-CLASH-RADIUS #:include-bldgs? #f) 0)
+                        (for/or ([e (in-list vis-enemy-combat)])
+                          (fl<= (dist2d-fl ux uy (rec-x e 9999.0) (rec-y e 9999.0))
+                                OP-LOCAL-CLASH-RADIUS))))))
+             (for/or ([u (in-list vis-ally-combat)])
+               (let ([ux (rec-x u 0.0)] [uy (rec-y u 0.0)])
+                 (for/or ([e (in-list vis-enemy-combat)])
+                   (fl<= (dist2d-fl ux uy (rec-x e 9999.0) (rec-y e 9999.0))
+                         OP-LOCAL-CLASH-RADIUS)))))))
   (define home-enemy-units th-perimeter-enemies)
   (define th-threat-active?
     (or enemy-near-main? under-home-attack? (pair? home-enemy-units)))
@@ -600,11 +674,14 @@
   (define local-enemy-val
     (for/fold ([v 0.0]) ([e (in-list local-enemy-cluster)])
       (fl+ v (unit-res-val e))))
-  ;; Include all visible enemy combat units (including distant scouted siege/armies)
-  (define-values (total-vis-enemy-val vis-enemy-siege-cnt)
-    (for/fold ([tv 0.0] [sc 0]) ([e (in-list vis-enemy-combat)])
+  ;; Include all visible enemy combat units (splitting ground-siege vs air-siege walls)
+  (define-values (total-vis-enemy-val vis-enemy-ground-siege-cnt vis-enemy-air-siege-cnt)
+    (for/fold ([tv 0.0] [gsc 0] [asc 0]) ([e (in-list vis-enemy-combat)])
+      (define sym (rec-canon-sym e))
       (values (fl+ tv (unit-res-val e))
-              (if (memq (rec-canon-sym e) ENEMY-SIEGE-WALL-SYMS) (add1 sc) sc))))
+              (if (memq sym ENEMY-GROUND-SIEGE-WALL-SYMS) (add1 gsc) gsc)
+              (if (memq sym ENEMY-AIR-SIEGE-WALL-SYMS) (add1 asc) asc))))
+  (define vis-enemy-siege-cnt (+ vis-enemy-ground-siege-cnt vis-enemy-air-siege-cnt))
   (define slow-nonretreatable-army?
     (for/or ([u (in-list vis-ally-combat)])
       (and (memq (rec-canon-sym u) SLOW-FOG-COMMIT-SYMS) #t)))
@@ -689,6 +766,26 @@
          (pair? local-enemy-cluster)
          (or (pt-within-owned-th-radius? main-cx main-cy OP-OWN-TERRITORY-CLASH-RADIUS)
              (pair? own-territory-enemies))))
+  ;; Loop 89P (`#3110` Item 3): 112f (5s) recent-home-threat holdover on `tactical-op-state`
+  ;; prevents fast harass (e.g. Phoenix/Zealot darting across 38t or breaking vision for 1f)
+  ;; from flickering `'retreat-regroup` mid-raid; strictly clears on 0-TH Arena / frame rewind.
+  (define recent-home-threat-holdover?
+    (cond
+      [(or (null? own-th-pts) (not has-home-base?) skip-build-order?)
+       (when (tactical-op-state? op-state)
+         (hash-remove! op-state-home-threat-table op-state))
+       #f]
+      [(not (tactical-op-state? op-state)) #f]
+      [(or home-threat-active? own-territory-clash? (pair? own-territory-enemies))
+       (hash-set! op-state-home-threat-table op-state cur-frame)
+       #t]
+      [else
+       (define last-home-f (hash-ref op-state-home-threat-table op-state -1))
+       (and (>= last-home-f 0)
+            (>= cur-frame last-home-f)
+            (< (- cur-frame last-home-f) OP-HOME-THREAT-HOLDOVER-FRAMES))]))
+  (define own-territory-or-recent-home?
+    (or own-territory-clash? recent-home-threat-holdover?))
 
   ;; ---------------------------------------------------------------------------
   ;; C. Combine All 7 OWM Dimensions + Local Cohesive Lanchester Physics
@@ -780,10 +877,42 @@
         (fl>= owm-imminent-sup 10.0)
         owm-early-pool?))
 
+  ;; Loop 89C (`#3155`): Match air-siege breakers (Corruptor/Viking/VoidRay/Carrier/Tempest/
+  ;; Viper/Thor/Hydra) against air-siege walls (Tempest/BroodLord) and ground-siege breakers
+  ;; against ground-siege walls (Tanks/Lurkers/Liberator-AG).
+  (define air-siege-dominant?
+    (or (and (> vis-enemy-air-siege-cnt 0) (= vis-enemy-ground-siege-cnt 0))
+        (and (= vis-enemy-siege-cnt 0) owm-req-aa?)))
+  (define our-siege-breaker-cnt
+    (cond
+      [(and (> vis-enemy-air-siege-cnt 0) (> vis-enemy-ground-siege-cnt 0))
+       (+ our-ground-siege-breaker-cnt our-air-siege-breaker-cnt)]
+      [air-siege-dominant?
+       (max our-air-siege-breaker-cnt our-ground-siege-breaker-cnt)]
+      [else
+       our-ground-siege-breaker-cnt]))
   (define siege-parity-met?
-    (and (>= our-siege-breaker-cnt 3)
-         (>= our-siege-breaker-cnt
-             (inexact->exact (ceiling (fl* 0.65 (exact->inexact eff-enemy-siege-cnt)))))))
+    (cond
+      [(and (> vis-enemy-air-siege-cnt 0) (> vis-enemy-ground-siege-cnt 0))
+       (and (>= our-ground-siege-breaker-cnt
+                (inexact->exact (ceiling (fl* 0.65 (exact->inexact vis-enemy-ground-siege-cnt)))))
+            (>= our-air-siege-breaker-cnt
+                (inexact->exact (ceiling (fl* 0.65 (exact->inexact vis-enemy-air-siege-cnt))))))]
+      [else
+       (and (>= our-siege-breaker-cnt 3)
+            (>= our-siege-breaker-cnt
+                (inexact->exact (ceiling (fl* 0.65 (exact->inexact eff-enemy-siege-cnt))))))]))
+  ;; Only true mass-siege walls (`>= 6` Tanks / Tempests without breaker parity) override
+  ;; 60-supply `critical-mass-army?`; maxed 180+ macro armies (`>= 105` army supply on 75w)
+  ;; or clear advantage (`>= 1.18x`) still commit decisively!
+  (define heavy-unanswered-siege?
+    (and (>= eff-enemy-siege-cnt 6)
+         (not siege-parity-met?)))
+  (define critical-mass-fortified-bypass?
+    (and critical-mass-army?
+         (or (not heavy-unanswered-siege?)
+             (fl>= total-ally-sup (fl* 0.525 (exact->inexact SC2-MAX-SUPPLY)))
+             (fl>= eff-power-ratio 1.18))))
 
   (define base-commit-thresh
     (let* ([t0 0.95]
@@ -810,10 +939,11 @@
                                        (not frontline-contest-target?))
                                   0.08
                                   0.0))))]
-           ;; Dim 6: Siege/turtle requires breaker parity or critical mass; SH cooldown opens punish
+           ;; Dim 6: Siege/turtle requires breaker parity or critical mass (blocked vs >=4 unanswered siege);
+           ;;        SH cooldown opens punish
            [t4 (fl+ t3
                     (cond [owm-sh-cooldown? -0.20]
-                          [critical-mass-army? 0.0]
+                          [critical-mass-fortified-bypass? 0.0]
                           [(and enemy-fortified? siege-parity-met?) 0.0]
                           [(and enemy-fortified? (< our-siege-breaker-cnt 2)) 0.18]
                           [enemy-fortified? 0.06]
@@ -826,9 +956,9 @@
                                [else 0.0])
                          (if enemy-aggressive-posture? 0.06 0.0)))]
            ;; Prevent penalty stacking from locking midgame armies in passive hold:
-           ;; non-fortified (or siege-parity / critical-mass) capped at 1.12; fortified at 1.22.
+           ;; non-fortified (or siege-parity / critical-mass bypass) capped at 1.12; fortified at 1.22.
            [max-thresh (if (and enemy-fortified?
-                                (not critical-mass-army?)
+                                (not critical-mass-fortified-bypass?)
                                 (not siege-parity-met?))
                            1.22
                            1.12)])
@@ -856,7 +986,7 @@
   ;; Relax `dispersed-army?` whenever our main cohesive cluster ALREADY beats the enemy
   ;; threat (or holds critical mass), so multi-base rallies never stall a winning push!
   (define main-cluster-beats-threat?
-    (or critical-mass-army?
+    (or critical-mass-fortified-bypass?
         (and (fl> eff-enemy-threat-val 200.0)
              (fl>= local-cluster-val (fl* eff-enemy-threat-val base-commit-thresh)))))
   (define dispersed-army?
@@ -864,10 +994,20 @@
          (fl< local-cohesion 0.65)
          (null? local-enemy-cluster)
          (not main-cluster-beats-threat?)))
+  ;; Never trigger `'retreat-regroup` for Locust waves inside our `38t` owned-TH perimeter
+  ;; (fixes Protoss `ownRet` vs Swarm Host Locusts diving into our Natural/3rd while preserving
+  ;; mid-map & 0-TH arena Locust kiting!).
+  (define main-in-own-territory?
+    (and (pair? own-th-pts)
+         (pair? main-cluster)
+         (pt-within-owned-th-radius? main-cx main-cy OP-OWN-TERRITORY-CLASH-RADIUS)))
   (define locust-kite-now?
     (and owm-locust-wave?
          (>= owm-summon-cnt 6)
-         (not enemy-near-main?)))
+         (not enemy-near-main?)
+         (not home-threat-active?)
+         (not own-territory-or-recent-home?)
+         (not main-in-own-territory?)))
   (define valid-redirect-pt
     (and (pair? choke-redirect-xy)
          (real? (car choke-redirect-xy))
@@ -918,9 +1058,10 @@
            (cons 'defend-home 'home-defense-commit)
            (cons 'pre-arc-hold 'home-outer-base-pre-arc))]
       ;; 3. Free-summon anti-bait or genuinely outgunned mid-map fight
-      ;;    (NEVER triggers `'retreat-regroup` inside our own 38t TH perimeter or on stale pullback!)
+      ;;    (NEVER triggers `'retreat-regroup` inside our own 38t TH perimeter, during the 112f
+      ;;     post-home-contact holdover, or on stale pullback!)
       [(or locust-kite-now?
-           (and (not own-territory-clash?)
+           (and (not own-territory-or-recent-home?)
                 (pair? local-enemy-cluster)
                 (fl< eff-power-ratio retreat-thresh)))
        (cons 'retreat-regroup
@@ -936,7 +1077,7 @@
             (or choke-hold-active?
                 uphill-brake-active?
                 (and enemy-fortified?
-                     (not critical-mass-army?)
+                     (not critical-mass-fortified-bypass?)
                      (not siege-parity-met?)
                      (fl< eff-power-ratio base-commit-thresh))))
        (cons 'flank-rotate 'soft-base-flank-redirect)]
@@ -951,7 +1092,7 @@
        (cons 'regroup-stage 'cohesion-link-up)]
       ;; 8. Insufficient local cohesive force vs believed/imminent enemy threat or fortified choke
       [(or choke-hold-active?
-           (and (not critical-mass-army?)
+           (and (not critical-mass-fortified-bypass?)
                 (fl> eff-enemy-threat-val 200.0)
                 (fl< eff-power-ratio base-commit-thresh)))
        (cons (if (or enemy-fortified? (pair? local-enemy-cluster) enemy-stopped-behind-happy?)

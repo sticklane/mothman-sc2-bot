@@ -493,15 +493,34 @@
   ;; takes a clean `max` floor between `active-escrow-gas-floor` and horizon burn
   ;; `eff-g-burn-H + fwd-g-res` (NEVER additive, so high-gas escrows like Colossus
   ;; 200G or Tank 125G never double-count on top of 30s burn!).
+  ;; When mineral-starved (< 100M) AND holding real gas surplus (>= max(162G, escrow)),
+  ;; shorten unbanked mineral-inflow credit to 0.20*m-rate-min and clamp g-need=0 once gas
+  ;; also exceeds 1.5x stoichiometric ratio so `worker-saturation-policy.rkt` immediately
+  ;; pulls surplus gas workers back to minerals without starving early 62..110G tech openings!
   (define h-frac (/ FLOW-DEMAND-HORIZON-SEC 60.0))
-  (define m-need (max 0.0 (- (* m-demand-min h-frac) (exact->inexact cur-min))))
-  (define m-avail-H (+ (exact->inexact cur-min) (* m-rate-min h-frac)))
+  (define min-starved-floor 100.0) ; physics: 100M basic unit/structure floor (1 Zealot / 2 Marines / 1 Pylon)
+  (define one-geyser-min-gas (* 3.0 SC2-GAS-RATE-PER-WORKER-MIN)) ; physics: 3*54 = 162G (1 full geyser-minute)
+  (define cur-min-fl (exact->inexact cur-min))
+  (define cur-gas-fl (exact->inexact cur-gas))
+  (define min-starved? (< cur-min-fl min-starved-floor))
+  (define gas-surplus-while-min-starved?
+    (and min-starved?
+         (>= cur-gas-fl (max one-geyser-min-gas (exact->inexact active-escrow-gas-floor)))))
+  (define m-need (max 0.0 (- (* m-demand-min h-frac) cur-min-fl)))
+  (define m-inflow-frac (if gas-surplus-while-min-starved? 0.20 h-frac)) ; physics: 12s near-term inflow credit only when mineral-starved with real gas surplus
+  (define m-avail-H (+ cur-min-fl (* m-rate-min m-inflow-frac)))
   (define eff-gas-ratio (min 0.85 (/ g-demand-min (max 1.0 m-demand-min)))) ; physics: stoichiometric gas/mineral cap
   (define eff-g-burn-H (min (* g-demand-min h-frac) (* m-avail-H eff-gas-ratio)))
   (define target-g-H
     (max (exact->inexact active-escrow-gas-floor)
          (+ eff-g-burn-H (exact->inexact fwd-g-res))))
-  (define g-need (max 0.0 (- target-g-H (exact->inexact cur-gas))))
+  (define gas-rich-min-starved?
+    (and gas-surplus-while-min-starved?
+         (> cur-gas-fl (* 1.5 (max min-starved-floor cur-min-fl) eff-gas-ratio))))
+  (define g-need
+    (if gas-rich-min-starved?
+        0.0
+        (max 0.0 (- target-g-H cur-gas-fl))))
   (define denom (+ (/ m-need SC2-MINERAL-RATE-PER-WORKER-MIN)
                    (/ g-need SC2-GAS-RATE-PER-WORKER-MIN)))
   (define g-star
@@ -520,7 +539,10 @@
   (define need-more-gas?
     (and (> actual-facility-g-demand (* 1.15 (max 60.0 g-rate-min)))
          (< total-geysers (* 2 (max 1 total-bases)))
-         (>= workers 15)))
+         (>= workers 15)
+         (< cur-gas-fl (max one-geyser-min-gas (+ (exact->inexact active-escrow-gas-floor)
+                                                  (exact->inexact fwd-g-res))))
+         (not gas-rich-min-starved?)))
   (define sat-ratio (/ (exact->inexact (max 0 workers))
                        (exact->inexact (max 1 (* 16 (max 1 active-bases))))))
   (define target-bases (if (macro-game-plan? plan) (macro-game-plan-target-bases plan) 2))

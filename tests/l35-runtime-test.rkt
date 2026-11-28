@@ -361,8 +361,9 @@
                       (hash-ref ds3a 'l88-op-mode #f)
                       acts3a))
 
-  ;; T3b: Anti-Tempest scaling (`10` Tempests + `8` Carriers = `98` sup -> capped at `60.0` sup req!):
-  ;; 24-supply army holds (`#t`), while 62-supply army (`31` Stalkers) releases (`#f`)!
+  ;; T3b: Anti-Tempest siege-parity guard (`10` Tempests + `8` Carriers = `98` sup):
+  ;; 24-supply (`12` Stalkers) and 62-supply pure-ground (`31` Stalkers, 0 siege breakers) hold (`#t`),
+  ;; while `31` Stalkers + `10` Carriers (siege-breaker parity met!) releases (`#f`)!
   (define enemy-tempests10-far
     (append (for/list ([i (in-range 10)])
               (mk-u (+ 901 i) 'tempest (+ 130.0 (* 1.5 i)) 110.0 #:hp 200.0 #:shield 125.0 #:flying? #t))
@@ -390,14 +391,32 @@
                   #:enemy-units enemy-tempests10-far)
      0.0))
   (define ds3b2 (rt-door-state rt3b2))
-  (check-true "L35-T3b-anti-tempest-clamps-at-60sup-holds-24sup-releases-62sup"
+  (define stalkers31-plus-carriers10
+    (append stalkers31
+            (for/list ([i (in-range 10)])
+              (mk-u (+ 651 i) 'carrier (+ 55.0 (* 1.0 i)) 36.0 #:hp 300.0 #:shield 150.0 #:flying? #t))))
+  (define rt3b3 (make-live-bot-runtime #:race 'Protoss))
+  (define-values (_acts3b3 _v3b3 _r3b3)
+    (step-layer3-and-4-tactics!
+     rt3b3
+     (mk-live-obs 'Protoss 'Protoss 12000
+                  #:supply-used 170 #:supply-cap 200
+                  #:ally-units stalkers31-plus-carriers10
+                  #:ally-buildings base-bldgs-p
+                  #:enemy-units enemy-tempests10-far)
+     0.0))
+  (define ds3b3 (rt-door-state rt3b3))
+  (check-true "L35-T3b-anti-tempest-holds-unanswered-stalkers-and-releases-with-carrier-parity"
               (and (hash-ref ds3b1 'l34-mass-staging? #f)
-                   (not (hash-ref ds3b2 'l34-mass-staging? #f)))
-              (format "Expected 24sup hold & 62sup critical-mass release; b1-stage=~a b1-mode=~a b2-stage=~a b2-mode=~a"
+                   (hash-ref ds3b2 'l34-mass-staging? #f)
+                   (not (hash-ref ds3b3 'l34-mass-staging? #f)))
+              (format "Expected 24sup/62sup-ground hold & Carrier-parity release; b1=~a(~a) b2=~a(~a) b3=~a(~a)"
                       (hash-ref ds3b1 'l34-mass-staging? #f)
                       (hash-ref ds3b1 'l88-op-mode #f)
                       (hash-ref ds3b2 'l34-mass-staging? #f)
-                      (hash-ref ds3b2 'l88-op-mode #f)))
+                      (hash-ref ds3b2 'l88-op-mode #f)
+                      (hash-ref ds3b3 'l34-mass-staging? #f)
+                      (hash-ref ds3b3 'l88-op-mode #f)))
 
   ;; T3c (Home defense guard): Same 6 Tanks approaching within 10t of natural Nexus (`enemy-within-14-of-th?`)
   ;; -> MUST NOT activate `l35-siege-tempest-mass-hold?`!

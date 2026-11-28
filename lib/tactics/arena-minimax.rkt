@@ -835,7 +835,7 @@
   (define utype (hash-ref u 'type 'marine))
   (define weaponless-disruptor? (or (eq? utype 'disruptor) (eq? utype 'disruptor-phased)))
   ;; W12-P0-4-rt (`w12-tac-1` + Suite 5.18): An Oracle with live buff/beam/cooldown state
-  ;; and WITHOUT active Pulsar Beam (`buff=56` / `'oracle-weapon` / `'pulsar-beam`) has NO
+  ;; and WITHOUT active Pulsar Beam (`buff=99` / `'oracle-weapon` / `'pulsar-beam`) has NO
   ;; weapon and must never emit suicide `ATTACK (23)`. Synthetic stat hashes omitting those
   ;; live keys preserve nominal active-beam combat DPS.
   (define weaponless-beam-off-oracle?
@@ -849,7 +849,7 @@
          (let ([bfs (hash-ref u 'buffs #f)])
            (not (and (pair? bfs)
                      (for/or ([b (in-list bfs)])
-                       (or (eqv? b 56)
+                       (or (eqv? b 99)
                            (eq? b 'oracle-weapon)
                            (eq? b 'pulsar-beam))))))))
   (define weaponless-caster? (or weaponless-disruptor? weaponless-beam-off-oracle?))

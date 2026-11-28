@@ -1069,6 +1069,1034 @@ class TestContinuousEvalDaemon(unittest.TestCase):
             self.assertFalse((fake_repo / "bots" / "compiled").exists())
             self.assertFalse((fake_repo / "lib" / "compiled" / "bot_rkt.zo").exists())
 
+    def test_container_error_retry_and_infra_error_exclusion(self) -> None:
+        # 1. parse_match_log_telemetry must NOT treat ContainerError/Error as a bot crash
+        self.assertEqual(
+            CE.parse_match_log_telemetry(None, {"raw_result": "ContainerError"})["crashes"], 0
+        )
+        self.assertEqual(
+            CE.parse_match_log_telemetry(None, {"raw_result": "Error"})["crashes"], 0
+        )
+        self.assertEqual(
+            CE.parse_match_log_telemetry(None, {"raw_result": "Player1Crash"})["crashes"], 1
+        )
+
+        # 2. Direct classifier checks
+        self.assertTrue(
+            CE.is_infra_container_error({
+                "raw_result": "ContainerError",
+                "duration_sec": 0.0,
+                "replay_path": "",
+                "score_missing": True,
+                "crashes": 0,
+            })
+        )
+        self.assertTrue(
+            CE.is_infra_container_error({
+                "raw_result": "InfraError",
+                "duration_sec": 0.0,
+                "crashes": 0,
+            })
+        )
+        self.assertTrue(
+            CE.is_infra_container_error({
+                "raw_result": "",
+                "duration_sec": 0.0,
+                "game_score": 0.0,
+                "replay_path": "",
+                "score_missing": True,
+                "crashes": 0,
+            })
+        )
+        self.assertFalse(
+            CE.is_infra_container_error({
+                "raw_result": "Player2Crash",
+                "duration_sec": 0.0,
+                "replay_path": "",
+                "score_missing": True,
+                "crashes": 0,
+            })
+        )
+        self.assertFalse(
+            CE.is_infra_container_error({
+                "raw_result": "Player2TimeOut",
+                "duration_sec": 0.0,
+                "replay_path": "",
+                "score_missing": True,
+                "crashes": 0,
+            })
+        )
+        self.assertFalse(
+            CE.is_infra_container_error({
+                "raw_result": "Player1Crash",
+                "duration_sec": 0.0,
+                "replay_path": "",
+                "score_missing": True,
+                "crashes": 1,
+            })
+        )
+
+        # 3. End-to-end EvalDaemon retry + infra_error exclusion (never inserts bogus loss/GS=0.0)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arena_dir, canary = _make_synthetic_arena(root, num_core=6, num_unseen=0)
+            fake_repo = _make_fake_repo(root)
+            state_dir = root / "continuous_eval"
+            snaps_dir = root / "snapshots"
+            conn = CE.open_db(state_dir / "eval_stream.sqlite")
+            enq = CE.enqueue_revision(
+                conn=conn,
+                repo_dir=fake_repo,
+                arena_dir=arena_dir,
+                state_dir=state_dir,
+                snapshots_dir=snaps_dir,
+                label="infra_retry_test",
+                tiers_spec="tier1_sentinel",
+                canary_opponents=canary,
+            )
+            rev_id = enq["rev_id"]
+            # Keep exactly 3 deterministic ladder items (one per behavior path)
+            kept_rows = conn.execute(
+                "SELECT id, opponent FROM ladder_queue WHERE rev_id = ? AND cohort = 'core' ORDER BY id ASC LIMIT 3",
+                (rev_id,),
+            ).fetchall()
+            kept_ids = [int(r["id"]) for r in kept_rows]
+            with conn:
+                conn.execute(
+                    f"DELETE FROM ladder_queue WHERE rev_id = ? AND id NOT IN ({','.join('?' for _ in kept_ids)})",
+                    [rev_id, *kept_ids],
+                )
+            transient_id, persistent_id, crash_id = kept_ids
+            seen_attempts: dict[int, list[int]] = {qid: [] for qid in kept_ids}
+
+            def mock_runner(item: dict[str, Any], _rev_meta: dict[str, Any], _wa: Path) -> dict[str, Any]:
+                qid = int(item["id"])
+                att = int(item["attempts"])
+                seen_attempts[qid].append(att)
+                base = {
+                    "rev_id": item["rev_id"],
+                    "queue_id": qid,
+                    "tier": item["tier"],
+                    "bot": item["bot"],
+                    "our_race": CE.normalize_race_full("", item["bot"]),
+                    "opponent": item["p2_alias"] or item["opponent"],
+                    "opp_cohort": item["cohort"],
+                    "map_name": item["map_name"],
+                    "random_seed": item["random_seed"],
+                    "trade_ratio": 0.0,
+                    "step_avg_ms": 10.0,
+                    "step_p95_ms": 18.0,
+                    "wire_rejects": 0,
+                    "self_cancel": 0,
+                    "arbiter_error": 0,
+                    "own_retreat_ticks": 0,
+                    "grm_flag": 0,
+                    "apm_p0_drops": 0,
+                    "apm_p1_drops": 0,
+                    "supply_block_pct": 0.0,
+                    "w6_workers": None,
+                    "finished_at": CE.utc_now_iso(),
+                }
+                if qid == transient_id:
+                    if att < 3:
+                        return {
+                            **base,
+                            "result": "loss",
+                            "state_result": "loss",
+                            "raw_result": "ContainerError",
+                            "score_missing": True,
+                            "game_score": 0.0,
+                            "duration_sec": 0.0,
+                            "crashes": 0,
+                            "replay_path": "",
+                        }
+                    return {
+                        **base,
+                        "result": "win",
+                        "state_result": "win",
+                        "raw_result": "Player1Win",
+                        "score_missing": False,
+                        "game_score": 91.5,
+                        "trade_ratio": 2.1,
+                        "duration_sec": 410.0,
+                        "crashes": 0,
+                        "replay_path": "/tmp/transient_ok.SC2Replay",
+                    }
+                if qid == persistent_id:
+                    return {
+                        **base,
+                        "result": "loss",
+                        "state_result": "loss",
+                        "raw_result": "",
+                        "score_missing": True,
+                        "game_score": 0.0,
+                        "duration_sec": 0.0,
+                        "crashes": 0,
+                        "replay_path": "",
+                    }
+                # Legitimate Player1Crash on attempt 1: must NOT be skipped or retried
+                return {
+                    **base,
+                    "result": "loss",
+                    "state_result": "loss",
+                    "raw_result": "Player1Crash",
+                    "score_missing": True,
+                    "game_score": None,
+                    "duration_sec": 0.0,
+                    "crashes": 1,
+                    "replay_path": "",
+                }
+
+            daemon = CE.EvalDaemon(
+                repo_dir=fake_repo,
+                arena_dir=arena_dir,
+                state_dir=state_dir,
+                snapshots_dir=snaps_dir,
+                ladder_workers=1,
+                tactics_workers=0,
+                max_total_sc2=4,
+                poll_sec=0.05,
+                once=True,
+                ladder_runner=mock_runner,
+                active_sc2_counter=lambda: 0,
+            )
+            daemon.run_forever(write_pid=False)
+            daemon.close()
+
+            self.assertEqual(seen_attempts[transient_id], [1, 2, 3])
+            self.assertEqual(seen_attempts[persistent_id], [1, 2, 3])
+            self.assertEqual(seen_attempts[crash_id], [1])
+
+            q_state = {
+                int(r["id"]): (r["status"], int(r["attempts"]))
+                for r in conn.execute(
+                    "SELECT id, status, attempts FROM ladder_queue WHERE rev_id = ?",
+                    (rev_id,),
+                ).fetchall()
+            }
+            self.assertEqual(q_state[transient_id], ("done", 3))
+            self.assertEqual(q_state[persistent_id], ("infra_error", 3))
+            self.assertEqual(q_state[crash_id], ("done", 1))
+
+            res_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM ladder_results WHERE rev_id = ? ORDER BY queue_id ASC",
+                    (rev_id,),
+                ).fetchall()
+            ]
+            # Only transient (win) and real crash (loss) are recorded; persistent infra_error has ZERO rows!
+            self.assertEqual([int(r["queue_id"]) for r in res_rows], [transient_id, crash_id])
+            self.assertEqual(res_rows[0]["result"], "win")
+            self.assertAlmostEqual(res_rows[0]["game_score"], 91.5, places=2)
+            self.assertEqual(res_rows[1]["result"], "loss")
+            self.assertEqual(res_rows[1]["crashes"], 1)
+
+            rev_status = conn.execute(
+                "SELECT status FROM revisions WHERE rev_id = ?", (rev_id,)
+            ).fetchone()["status"]
+            self.assertEqual(rev_status, "completed")
+
+            status_doc = CE.build_status_payload(conn, state_dir, rev_id=rev_id)
+            self.assertEqual(status_doc["ladder_tiers"]["tier1_sentinel"].get("infra_error"), 1)
+            alerts = CE.build_alerts_payload(conn, rev_id=rev_id)["alerts"]
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0]["kind"], "hard_fault")
+            self.assertEqual(alerts[0]["metric"], "crashes")
+            conn.close()
+
+    def test_frame0_perf_fault_suppression(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            conn = CE.open_db(Path(td) / "eval_stream.sqlite")
+            try:
+                now = CE.utc_now_iso()
+                with conn:
+                    conn.execute(
+                        "INSERT INTO revisions (rev_id, label, status, created_at) "
+                        "VALUES ('perf_rev', 'perf', 'active', ?)",
+                        (now,),
+                    )
+
+                def _make_row(opp: str, dur: float, p95: float, raw_res: str) -> dict[str, Any]:
+                    return {
+                        "rev_id": "perf_rev",
+                        "bot": "Mothman-P",
+                        "our_race": "Protoss",
+                        "opponent": opp,
+                        "map_name": "SynthMap_01",
+                        "duration_sec": dur,
+                        "step_p95_ms": p95,
+                        "raw_result": raw_res,
+                        "crashes": 0,
+                        "wire_rejects": 0,
+                        "self_cancel": 0,
+                        "arbiter_error": 0,
+                    }
+
+                # Must suppress: duration_sec < 30.0 (frame-0 spike) and Player2Crash/Player2TimeOut
+                with conn:
+                    f1 = CE.evaluate_ladder_alerts(
+                        conn, "perf_rev", latest_row=_make_row("Opp_Frame0", 0.0, 160.07, "Player2Crash")
+                    )
+                    f2 = CE.evaluate_ladder_alerts(
+                        conn, "perf_rev", latest_row=_make_row("Opp_Short", 12.5, 88.0, "Player1Win")
+                    )
+                    f3 = CE.evaluate_ladder_alerts(
+                        conn, "perf_rev", latest_row=_make_row("Opp_P2Crash", 180.0, 72.0, "Player2Crash")
+                    )
+                    f4 = CE.evaluate_ladder_alerts(
+                        conn, "perf_rev", latest_row=_make_row("Opp_P2TO", 95.0, 64.0, "Player2TimeOut")
+                    )
+                self.assertEqual(f1, [])
+                self.assertEqual(f2, [])
+                self.assertEqual(f3, [])
+                self.assertEqual(f4, [])
+
+                # Must fire: genuine >= 30.0s match without opponent crash/timeout
+                with conn:
+                    f_warn = CE.evaluate_ladder_alerts(
+                        conn, "perf_rev", latest_row=_make_row("Opp_Warn", 30.0, 48.5, "Player1Win")
+                    )
+                    f_crit = CE.evaluate_ladder_alerts(
+                        conn, "perf_rev", latest_row=_make_row("Opp_Crit", 420.0, 65.2, "Player1Win")
+                    )
+                self.assertEqual(len(f_warn), 1)
+                self.assertEqual(f_warn[0]["kind"], "perf_fault")
+                self.assertEqual(f_warn[0]["severity"], "warning")
+                self.assertEqual(len(f_crit), 1)
+                self.assertEqual(f_crit[0]["kind"], "perf_fault")
+                self.assertEqual(f_crit[0]["severity"], "critical")
+            finally:
+                conn.close()
+
+    def test_verc_78_breakdown_in_report_json_and_text(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            conn = CE.open_db(Path(td) / "eval_stream.sqlite")
+            try:
+                now = CE.utc_now_iso()
+                with conn:
+                    conn.execute(
+                        "INSERT INTO revisions (rev_id, label, status, created_at) "
+                        "VALUES ('base_v', 'Base', 'baseline', ?)",
+                        (now,),
+                    )
+                    conn.execute(
+                        "INSERT INTO revisions (rev_id, label, baseline_rev_id, status, created_at) "
+                        "VALUES ('cand_v', 'Cand', 'base_v', 'active', ?)",
+                        (now,),
+                    )
+                    conn.execute(
+                        "INSERT INTO revisions (rev_id, label, status, created_at) "
+                        "VALUES ('macro_only', 'MacroOnly', 'completed', ?)",
+                        (now,),
+                    )
+
+                    def _ins(
+                        rev: str,
+                        bot: str,
+                        race: str,
+                        opp: str,
+                        cohort: str,
+                        res: str,
+                        gs: float,
+                        own_ret: int = 0,
+                        grm: int = 0,
+                    ) -> None:
+                        conn.execute(
+                            """
+                            INSERT INTO ladder_results
+                                (rev_id, tier, bot, our_race, opponent, opp_cohort,
+                                 result, state_result, game_score, trade_ratio, duration_sec,
+                                 own_retreat_ticks, grm_flag, finished_at)
+                            VALUES (?, 'tier2_full84', ?, ?, ?, ?, ?, ?, ?, 1.5, 420.0, ?, ?, ?)
+                            """,
+                            (rev, bot, race, opp, cohort, res, res, gs, own_ret, grm, now),
+                        )
+
+                    # Baseline: 1 macro + 3 Version C matches (one per race)
+                    _ins("base_v", "Mothman-T", "Terran", "Opp_01", "core", "win", 80.0)
+                    _ins("base_v", "Mothman-TC", "Terran", "Opp_01", "cheese_radar", "win", 70.0)
+                    _ins("base_v", "Mothman-PC", "Protoss", "Opp_01", "cheese_radar", "loss", 40.0)
+                    _ins("base_v", "Mothman-ZC", "Zerg", "Opp_01", "cheese_radar", "win", 60.0)
+
+                    # Candidate: 2 macro matches + 4 Version C matches (2 TC, 1 PC, 1 ZC)
+                    _ins("cand_v", "Mothman-T", "Terran", "Opp_01", "core", "win", 85.0)
+                    _ins("cand_v", "Mothman-Z", "Zerg", "Opp_02", "unseen", "win", 90.0)
+                    _ins("cand_v", "Mothman-TC", "Terran", "Opp_01", "cheese_radar", "win", 80.0, own_ret=1)
+                    _ins("cand_v", "Mothman-TC", "Terran", "Opp_02", "cheese_radar", "loss", 50.0, own_ret=2)
+                    _ins("cand_v", "Mothman-PC", "Protoss", "Opp_01", "cheese_radar", "win", 70.0, grm=1)
+                    _ins("cand_v", "Mothman-ZC", "Zerg", "Opp_01", "cheese_radar", "tie", 60.0)
+
+                    # Macro-only revision (no Version C matches)
+                    _ins("macro_only", "Mothman-Z", "Zerg", "Opp_01", "core", "win", 88.0)
+
+                rep = CE.build_report_payload(conn, rev_id="cand_v")
+                # Macro breakdown strictly excludes Version C matches
+                self.assertEqual(rep["ladder_breakdown"]["ALL"]["n"], 2)
+                self.assertEqual(rep["ladder_breakdown"]["EXT_T"]["n"], 1)
+
+                vbd = rep["verc_breakdown"]
+                self.assertEqual(set(vbd.keys()), {"VERC_78", "VERC_T", "VERC_P", "VERC_Z"})
+                self.assertEqual(vbd["VERC_78"]["n"], 4)
+                self.assertEqual(vbd["VERC_78"]["wins"], 2)
+                self.assertEqual(vbd["VERC_78"]["losses"], 1)
+                self.assertEqual(vbd["VERC_78"]["ties"], 1)
+                self.assertAlmostEqual(vbd["VERC_78"]["mean_gs"], 65.0, places=2)
+                # Matched pairs vs base_v: TC Opp_01 (+10), PC Opp_01 (+30), ZC Opp_01 (0) -> avg +13.33
+                self.assertEqual(vbd["VERC_78"]["matched_n"], 3)
+                self.assertAlmostEqual(vbd["VERC_78"]["delta_gs"], 13.33, places=2)
+                self.assertEqual(vbd["VERC_78"]["own_retreat_ticks"], 3)
+                self.assertAlmostEqual(vbd["VERC_78"]["grm_rate_pct"], 25.0, places=1)
+
+                self.assertEqual(vbd["VERC_T"]["n"], 2)
+                self.assertEqual(vbd["VERC_T"]["wins"], 1)
+                self.assertEqual(vbd["VERC_T"]["losses"], 1)
+                self.assertAlmostEqual(vbd["VERC_T"]["delta_gs"], 10.0, places=2)
+                self.assertEqual(vbd["VERC_P"]["n"], 1)
+                self.assertAlmostEqual(vbd["VERC_P"]["delta_gs"], 30.0, places=2)
+                self.assertEqual(vbd["VERC_Z"]["n"], 1)
+                self.assertEqual(vbd["VERC_Z"]["ties"], 1)
+                self.assertAlmostEqual(vbd["VERC_Z"]["delta_gs"], 0.0, places=2)
+
+                txt = CE.format_report_text(rep)
+                self.assertIn("VERC_78", txt)
+                self.assertIn("VERC_T", txt)
+                self.assertIn("VERC_P", txt)
+                self.assertIn("VERC_Z", txt)
+                # VERC_78 must appear directly below the macro table (after UNSEEN)
+                self.assertLess(txt.index("UNSEEN"), txt.index("VERC_78"))
+                self.assertLess(txt.index("VERC_78"), txt.index("VERC_T"))
+                self.assertLess(txt.index("VERC_T"), txt.index("VERC_P"))
+                self.assertLess(txt.index("VERC_P"), txt.index("VERC_Z"))
+
+                # Macro-only revision omits VERC rows cleanly
+                rep_macro = CE.build_report_payload(conn, rev_id="macro_only")
+                self.assertEqual(rep_macro["verc_breakdown"], {})
+                txt_macro = CE.format_report_text(rep_macro)
+                self.assertNotIn("VERC_78", txt_macro)
+            finally:
+                conn.close()
+
+    def test_thermal_defaults_nice_wrapper_stagger_and_host_loadavg_filter(self) -> None:
+        # 1. Verify thermal/timeout defaults
+        self.assertEqual(CE.DEFAULT_TIMEOUT_SEC, 720)
+        self.assertEqual(CE.DEFAULT_LADDER_WORKERS, 4)
+        self.assertEqual(CE.DEFAULT_TACTICS_WORKERS, 1)
+        self.assertEqual(CE.DEFAULT_MAX_TOTAL_SC2, 6)
+        self.assertEqual(CE.DEFAULT_NICE_LEVEL, 10)
+        self.assertGreaterEqual(CE.DEFAULT_WORKER_STAGGER_SEC, 8.0)
+        self.assertLessEqual(CE.DEFAULT_WORKER_STAGGER_SEC, 10.0)
+
+        # 2. Verify nice -n 10 wrapper
+        wrapped = CE.wrap_with_nice(["python3", "script.py"], nice_level=10)
+        if CE.shutil.which("nice"):
+            self.assertEqual(wrapped[1:3], ["-n", "10"])
+            self.assertEqual(wrapped[3:], ["python3", "script.py"])
+        self.assertEqual(CE.wrap_with_nice(["python3", "script.py"], nice_level=0), ["python3", "script.py"])
+
+        # 3. Verify safe ALTER TABLE migration on legacy DB missing host_loadavg & tactics_results.tier
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            legacy_db = root / "legacy.sqlite"
+            raw_conn = CE.sqlite3.connect(str(legacy_db))
+            with raw_conn:
+                raw_conn.executescript(
+                    """
+                    CREATE TABLE revisions (
+                        rev_id TEXT PRIMARY KEY, label TEXT NOT NULL, jj_change_id TEXT,
+                        commit_id TEXT, snapshot_dir TEXT, baseline_rev_id TEXT,
+                        status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, superseded_at TEXT
+                    );
+                    CREATE TABLE ladder_results (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, rev_id TEXT NOT NULL, queue_id INTEGER,
+                        tier TEXT NOT NULL DEFAULT '', bot TEXT NOT NULL, our_race TEXT NOT NULL,
+                        opponent TEXT NOT NULL, opp_cohort TEXT NOT NULL DEFAULT 'core',
+                        map_name TEXT NOT NULL DEFAULT '', random_seed INTEGER NOT NULL DEFAULT 0,
+                        result TEXT NOT NULL DEFAULT 'tie', state_result TEXT NOT NULL DEFAULT 'tie',
+                        game_score REAL, trade_ratio REAL, duration_sec REAL, step_avg_ms REAL,
+                        step_p95_ms REAL, crashes INTEGER NOT NULL DEFAULT 0,
+                        wire_rejects INTEGER NOT NULL DEFAULT 0, self_cancel INTEGER NOT NULL DEFAULT 0,
+                        arbiter_error INTEGER NOT NULL DEFAULT 0, own_retreat_ticks INTEGER NOT NULL DEFAULT 0,
+                        grm_flag INTEGER NOT NULL DEFAULT 0, apm_p0_drops INTEGER NOT NULL DEFAULT 0,
+                        apm_p1_drops INTEGER NOT NULL DEFAULT 0, supply_block_pct REAL, w6_workers INTEGER,
+                        replay_path TEXT DEFAULT '', log_path TEXT DEFAULT '', finished_at TEXT NOT NULL
+                    );
+                    CREATE TABLE tactics_results (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, rev_id TEXT NOT NULL,
+                        opponent_mode TEXT NOT NULL, scenario_id TEXT NOT NULL,
+                        category TEXT NOT NULL DEFAULT '', terrain TEXT NOT NULL DEFAULT '',
+                        race TEXT NOT NULL DEFAULT '', enemy_race TEXT NOT NULL DEFAULT '',
+                        passed INTEGER NOT NULL DEFAULT 0, trade_ratio REAL, win_margin REAL,
+                        our_surviving_val REAL, enemy_surviving_val REAL, elapsed_frames INTEGER,
+                        step_p95_ms REAL, finished_at TEXT NOT NULL,
+                        UNIQUE(rev_id, opponent_mode, scenario_id)
+                    );
+                    INSERT INTO revisions (rev_id, label, status, created_at)
+                        VALUES ('old_rev', 'old', 'completed', '2026-11-28T00:00:00Z');
+                    INSERT INTO ladder_results (rev_id, bot, our_race, opponent, result, state_result, finished_at)
+                        VALUES ('old_rev', 'Mothman-Z', 'Zerg', 'Opp_01', 'win', 'win', '2026-11-28T00:00:00Z');
+                    """
+                )
+            raw_conn.close()
+
+            conn = CE.open_db(legacy_db)
+            try:
+                lr_cols = {r["name"] for r in conn.execute("PRAGMA table_info(ladder_results)").fetchall()}
+                tr_cols = {r["name"] for r in conn.execute("PRAGMA table_info(tactics_results)").fetchall()}
+                self.assertIn("host_loadavg", lr_cols)
+                self.assertIn("tier", tr_cols)
+                cnt = conn.execute("SELECT COUNT(*) AS c FROM ladder_results WHERE rev_id='old_rev'").fetchone()["c"]
+                self.assertEqual(cnt, 1)
+
+                # 4. Verify host_loadavg > 20.0 suppresses perf_fault while <= 20.0 still fires
+                with conn:
+                    suppressed = CE.evaluate_ladder_alerts(
+                        conn,
+                        "old_rev",
+                        latest_row={
+                            "rev_id": "old_rev",
+                            "bot": "Mothman-T",
+                            "our_race": "Terran",
+                            "opponent": "Opp_HighLoad",
+                            "map_name": "SynthMap_01",
+                            "duration_sec": 480.0,
+                            "step_p95_ms": 58.0,
+                            "raw_result": "Player1Win",
+                            "host_loadavg": 24.5,
+                            "crashes": 0,
+                            "wire_rejects": 0,
+                            "self_cancel": 0,
+                            "arbiter_error": 0,
+                        },
+                    )
+                    fired = CE.evaluate_ladder_alerts(
+                        conn,
+                        "old_rev",
+                        latest_row={
+                            "rev_id": "old_rev",
+                            "bot": "Mothman-T",
+                            "our_race": "Terran",
+                            "opponent": "Opp_QuietHost",
+                            "map_name": "SynthMap_01",
+                            "duration_sec": 480.0,
+                            "step_p95_ms": 58.0,
+                            "raw_result": "Player1Win",
+                            "host_loadavg": 14.2,
+                            "crashes": 0,
+                            "wire_rejects": 0,
+                            "self_cancel": 0,
+                            "arbiter_error": 0,
+                        },
+                    )
+                self.assertEqual(suppressed, [])
+                self.assertEqual(len(fired), 1)
+                self.assertEqual(fired[0]["kind"], "perf_fault")
+            finally:
+                conn.close()
+
+            # 5. Verify worker initial stagger delays slot 1 behind slot 0
+            arena_dir, canary = _make_synthetic_arena(root, num_core=6, num_unseen=0)
+            fake_repo = _make_fake_repo(root)
+            state_dir = root / "stagger_ce"
+            snaps_dir = root / "stagger_snaps"
+            sconn = CE.open_db(state_dir / "eval_stream.sqlite")
+            enq = CE.enqueue_revision(
+                conn=sconn,
+                repo_dir=fake_repo,
+                arena_dir=arena_dir,
+                state_dir=state_dir,
+                snapshots_dir=snaps_dir,
+                label="stagger",
+                tiers_spec="tier1_sentinel",
+                canary_opponents=canary,
+            )
+            rev_id = enq["rev_id"]
+            keep2 = [
+                int(r["id"])
+                for r in sconn.execute(
+                    "SELECT id FROM ladder_queue WHERE rev_id = ? ORDER BY id ASC LIMIT 2", (rev_id,)
+                ).fetchall()
+            ]
+            with sconn:
+                sconn.execute(
+                    f"DELETE FROM ladder_queue WHERE rev_id = ? AND id NOT IN ({','.join('?' for _ in keep2)})",
+                    [rev_id, *keep2],
+                )
+            sconn.close()
+
+            launch_times: list[float] = []
+            lock = threading.Lock()
+
+            def slow_mock_runner(item: dict[str, Any], _rm: dict[str, Any], _wa: Path) -> dict[str, Any]:
+                with lock:
+                    launch_times.append(time.monotonic())
+                time.sleep(0.18)
+                return {
+                    "rev_id": item["rev_id"],
+                    "queue_id": item["id"],
+                    "tier": item["tier"],
+                    "bot": item["bot"],
+                    "our_race": CE.normalize_race_full("", item["bot"]),
+                    "opponent": item["p2_alias"] or item["opponent"],
+                    "opp_cohort": item["cohort"],
+                    "map_name": item["map_name"],
+                    "random_seed": item["random_seed"],
+                    "result": "win",
+                    "state_result": "win",
+                    "game_score": 85.0,
+                    "trade_ratio": 1.6,
+                    "duration_sec": 360.0,
+                    "step_avg_ms": 12.0,
+                    "step_p95_ms": 20.0,
+                    "host_loadavg": 8.5,
+                    "finished_at": CE.utc_now_iso(),
+                }
+
+            daemon = CE.EvalDaemon(
+                repo_dir=fake_repo,
+                arena_dir=arena_dir,
+                state_dir=state_dir,
+                snapshots_dir=snaps_dir,
+                ladder_workers=2,
+                tactics_workers=0,
+                max_total_sc2=4,
+                poll_sec=0.05,
+                worker_stagger_sec=0.12,
+                once=True,
+                ladder_runner=slow_mock_runner,
+                active_sc2_counter=lambda: 0,
+            )
+            daemon.run_forever(write_pid=False)
+            daemon.close()
+            self.assertEqual(len(launch_times), 2)
+            self.assertGreaterEqual(launch_times[1] - launch_times[0], 0.09)
+
+    def test_tactics_trade_cap_noise_suppression_and_non_overlapping_tier2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_repo = _make_fake_repo(root)
+            (fake_repo / "tools").mkdir(parents=True, exist_ok=True)
+            catalog_scenarios = [
+                {"id": f"core_{i}", "fast_core": True, "category": "kiting-concave"}
+                for i in range(1, 5)
+            ] + [
+                {"id": f"ext_{i}", "fast_core": False, "category": "spellcasters"}
+                for i in range(1, 7)
+            ]
+            (fake_repo / "tools" / "arena-scenarios.json").write_text(
+                json.dumps({"scenarios": catalog_scenarios}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+            conn = CE.open_db(root / "eval.sqlite")
+            try:
+                now = CE.utc_now_iso()
+                with conn:
+                    conn.execute(
+                        "INSERT INTO revisions (rev_id, label, status, created_at) "
+                        "VALUES ('t_base', 'Base', 'baseline', ?)",
+                        (now,),
+                    )
+                    conn.execute(
+                        "INSERT INTO revisions (rev_id, label, baseline_rev_id, status, created_at) "
+                        "VALUES ('t_cand', 'Cand', 't_base', 'active', ?)",
+                        (now,),
+                    )
+                    # Enqueue tier1_core_dummy + 2 shards of tier2_all_dummy
+                    conn.execute(
+                        "INSERT INTO tactics_queue (rev_id, tier, priority, suite, opponent_mode, shard_index, shard_count, status) "
+                        "VALUES ('t_cand', 'tier1_core_dummy', 15, 'core', 'dummy', 0, 1, 'done')"
+                    )
+                    for sidx in range(2):
+                        conn.execute(
+                            "INSERT INTO tactics_queue (rev_id, tier, priority, suite, opponent_mode, shard_index, shard_count, status) "
+                            "VALUES ('t_cand', 'tier2_all_dummy', 25, 'all', 'dummy', ?, 2, 'queued')",
+                            (sidx,),
+                        )
+
+                    # Seed baseline scenarios
+                    for sid, tr in (
+                        ("s_zero_loss_win", 99.0),
+                        ("s_zero_loss_hi", 99.0),
+                        ("s_real_margin_drop", 99.0),
+                        ("s_pass_to_fail", 2.0),
+                    ):
+                        CE.upsert_tactics_result(
+                            conn,
+                            {
+                                "rev_id": "t_base",
+                                "opponent_mode": "dummy",
+                                "scenario_id": sid,
+                                "tier": "tier1_core_dummy",
+                                "category": "kiting-concave",
+                                "terrain": "open",
+                                "race": "Zerg",
+                                "enemy_race": "Terran",
+                                "passed": 1,
+                                "trade_ratio": tr,
+                                "win_margin": 400.0,
+                                "our_surviving_val": 700.0,
+                                "enemy_surviving_val": 0.0,
+                                "elapsed_frames": 200,
+                                "step_p95_ms": 15.0,
+                                "finished_at": now,
+                            },
+                        )
+
+                    # 1. Non-overlapping tier2_all_dummy skips all fast_core AND already-done scenarios
+                    CE.upsert_tactics_result(
+                        conn,
+                        {
+                            "rev_id": "t_cand",
+                            "opponent_mode": "dummy",
+                            "scenario_id": "core_1",
+                            "tier": "tier1_core_dummy",
+                            "category": "kiting-concave",
+                            "terrain": "open",
+                            "race": "Zerg",
+                            "enemy_race": "Terran",
+                            "passed": 1,
+                            "trade_ratio": 12.0,
+                            "win_margin": 500.0,
+                            "our_surviving_val": 600.0,
+                            "enemy_surviving_val": 0.0,
+                            "elapsed_frames": 180,
+                            "step_p95_ms": 12.0,
+                            "finished_at": now,
+                        },
+                    )
+                    CE.upsert_tactics_result(
+                        conn,
+                        {
+                            "rev_id": "t_cand",
+                            "opponent_mode": "dummy",
+                            "scenario_id": "ext_2",
+                            "tier": "tier2_all_dummy",
+                            "category": "spellcasters",
+                            "terrain": "open",
+                            "race": "Zerg",
+                            "enemy_race": "Terran",
+                            "passed": 1,
+                            "trade_ratio": 3.0,
+                            "win_margin": 300.0,
+                            "our_surviving_val": 400.0,
+                            "enemy_surviving_val": 0.0,
+                            "elapsed_frames": 220,
+                            "step_p95_ms": 14.0,
+                            "finished_at": now,
+                        },
+                    )
+
+                    # Attempting tier2 overwrite of existing tier1_core_dummy row MUST be rejected
+                    overwritten = CE.upsert_tactics_result(
+                        conn,
+                        {
+                            "rev_id": "t_cand",
+                            "opponent_mode": "dummy",
+                            "scenario_id": "core_1",
+                            "tier": "tier2_all_dummy",
+                            "category": "kiting-concave",
+                            "terrain": "open",
+                            "race": "Zerg",
+                            "enemy_race": "Terran",
+                            "passed": 0,
+                            "trade_ratio": 0.5,
+                            "win_margin": -200.0,
+                            "our_surviving_val": 100.0,
+                            "enemy_surviving_val": 300.0,
+                            "elapsed_frames": 240,
+                            "step_p95_ms": 15.0,
+                            "finished_at": now,
+                        },
+                        preserve_tier1=True,
+                    )
+                    self.assertFalse(overwritten)
+                    core1_row = dict(
+                        conn.execute(
+                            "SELECT * FROM tactics_results WHERE rev_id='t_cand' AND scenario_id='core_1'"
+                        ).fetchone()
+                    )
+                    self.assertEqual(core1_row["passed"], 1)
+                    self.assertEqual(core1_row["tier"], "tier1_core_dummy")
+                    self.assertAlmostEqual(core1_row["trade_ratio"], 12.0, places=2)
+
+                s0 = CE.select_tactics_shard_scenario_ids(
+                    conn,
+                    fake_repo,
+                    "t_cand",
+                    {"tier": "tier2_all_dummy", "opponent_mode": "dummy", "shard_index": 0, "shard_count": 2},
+                )
+                s1 = CE.select_tactics_shard_scenario_ids(
+                    conn,
+                    fake_repo,
+                    "t_cand",
+                    {"tier": "tier2_all_dummy", "opponent_mode": "dummy", "shard_index": 1, "shard_count": 2},
+                )
+                self.assertEqual(s0, ["ext_1", "ext_3", "ext_5"])
+                self.assertEqual(s1, ["ext_4", "ext_6"])  # ext_2 already completed -> skipped; ZERO core_*!
+
+                # 2. Trade cap & noise-free alerts (99.0 -> 3.75 and 99.0 -> 15.0 wins produce ZERO alerts)
+                def _stream_t(sid: str, passed: int, tr: float) -> list[dict[str, Any]]:
+                    row = {
+                        "rev_id": "t_cand",
+                        "opponent_mode": "dummy",
+                        "scenario_id": sid,
+                        "tier": "tier1_core_dummy",
+                        "category": "kiting-concave",
+                        "terrain": "open",
+                        "race": "Zerg",
+                        "enemy_race": "Terran",
+                        "passed": passed,
+                        "trade_ratio": tr,
+                        "win_margin": 300.0 if passed else -200.0,
+                        "our_surviving_val": 500.0,
+                        "enemy_surviving_val": 0.0 if passed else 300.0,
+                        "elapsed_frames": 200,
+                        "step_p95_ms": 14.0,
+                        "finished_at": now,
+                    }
+                    with conn:
+                        CE.upsert_tactics_result(conn, row)
+                        return CE.evaluate_tactics_alerts(conn, "t_cand", latest_row=row)
+
+                self.assertEqual(_stream_t("s_zero_loss_win", 1, 3.75), [])
+                self.assertEqual(_stream_t("s_zero_loss_hi", 1, 15.0), [])
+
+                # Real narrow-margin drop (99.0 capped to 10.0 -> 1.2) fires WARNING only (never CRITICAL)
+                drop_alerts = _stream_t("s_real_margin_drop", 1, 1.2)
+                self.assertEqual(len(drop_alerts), 1)
+                self.assertEqual(drop_alerts[0]["kind"], "tactics_trade_drop")
+                self.assertEqual(drop_alerts[0]["severity"], "warning")
+                self.assertAlmostEqual(drop_alerts[0]["baseline_value"], 10.0, places=2)
+                self.assertAlmostEqual(drop_alerts[0]["rev_value"], 1.2, places=2)
+
+                # PASS -> FAIL flip fires CRITICAL tactics_flip + WARNING tactics_trade_drop
+                flip_alerts = _stream_t("s_pass_to_fail", 0, 0.8)
+                by_kind = {a["kind"]: a for a in flip_alerts}
+                self.assertEqual(by_kind["tactics_flip"]["severity"], "critical")
+                self.assertEqual(by_kind["tactics_trade_drop"]["severity"], "warning")
+
+                # Report top_regressed_scenarios also suppresses 99.0 -> 3.75 noise
+                rep = CE.build_report_payload(conn, rev_id="t_cand")
+                reg_ids = {s["scenario_id"] for s in rep["top_regressed_scenarios"]}
+                self.assertNotIn("s_zero_loss_win", reg_ids)
+                self.assertNotIn("s_zero_loss_hi", reg_ids)
+                self.assertIn("s_pass_to_fail", reg_ids)
+                self.assertIn("s_real_margin_drop", reg_ids)
+            finally:
+                conn.close()
+
+    def test_export_run_all84_and_latest_milestones_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arena_dir, canary = _make_synthetic_arena(root, num_core=6, num_unseen=2)
+            fake_repo = _make_fake_repo(root)
+            state_dir = root / "continuous_eval"
+            snaps_dir = root / "snapshots"
+            conn = CE.open_db(state_dir / "eval_stream.sqlite")
+            try:
+                now = CE.utc_now_iso()
+                rev_id = "l89c_export_abc12345"
+                with conn:
+                    conn.execute(
+                        "INSERT INTO revisions (rev_id, label, commit_id, status, created_at) "
+                        "VALUES (?, 'l89c_ship', 'abc12345', 'active', ?)",
+                        (rev_id, now),
+                    )
+                    # Enqueue minimal queue entries across all 6 milestone tiers
+                    conn.execute(
+                        "INSERT INTO ladder_queue (rev_id, tier, priority, bot, opponent, map_name, random_seed, cohort, status, finished_at) "
+                        "VALUES (?, 'tier1_sentinel', 10, 'Mothman-Z', 'SynthBot_01', 'SynthMap_01', 111, 'core', 'done', ?)",
+                        (rev_id, now),
+                    )
+                    q1_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+                    conn.execute(
+                        "INSERT INTO ladder_queue (rev_id, tier, priority, bot, opponent, map_name, random_seed, cohort, status) "
+                        "VALUES (?, 'tier2_full84', 20, 'Mothman-T', 'SynthBot_07', 'SynthMap_02', 222, 'unseen', 'queued')",
+                        (rev_id,),
+                    )
+                    q2_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+                    conn.execute(
+                        "INSERT INTO ladder_queue (rev_id, tier, priority, bot, opponent, map_name, random_seed, cohort, status, finished_at) "
+                        "VALUES (?, 'tier3_multiseed', 30, 'Mothman-ZC', 'SynthBot_01', 'SynthMap_01', 333, 'cheese_radar', 'done', ?)",
+                        (rev_id, now),
+                    )
+                    q3_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+                    conn.execute(
+                        "INSERT INTO tactics_queue (rev_id, tier, priority, suite, opponent_mode, shard_index, shard_count, status, finished_at) "
+                        "VALUES (?, 'tier1_core_dummy', 15, 'core', 'dummy', 0, 1, 'done', ?)",
+                        (rev_id, now),
+                    )
+                    conn.execute(
+                        "INSERT INTO tactics_queue (rev_id, tier, priority, suite, opponent_mode, shard_index, shard_count, status) "
+                        "VALUES (?, 'tier2_all_dummy', 25, 'all', 'dummy', 0, 1, 'queued')",
+                        (rev_id,),
+                    )
+                    conn.execute(
+                        "INSERT INTO tactics_queue (rev_id, tier, priority, suite, opponent_mode, shard_index, shard_count, status) "
+                        "VALUES (?, 'tier3_core_self', 30, 'core', 'self', 0, 1, 'queued')",
+                        (rev_id,),
+                    )
+
+                # Create real single-match artifacts (summary.json + replay + logs) for q1 and q2
+                def _make_single_run(qid: int, bot1: str, b1r: str, bot2: str, b2r: str, cohort: str, mp: str, outcome: str) -> tuple[Path, Path]:
+                    rdir = state_dir / "runs" / f"ce_{rev_id[-16:]}_q{qid}"
+                    (rdir / "replays").mkdir(parents=True, exist_ok=True)
+                    (rdir / "logs").mkdir(parents=True, exist_ok=True)
+                    rp = rdir / "replays" / f"001_{bot1}_vs_{bot2}_{mp}.SC2Replay"
+                    lp1 = rdir / "logs" / f"001_{bot1}_vs_{bot2}_{mp}_{bot1}.log"
+                    lp2 = rdir / "logs" / f"001_{bot1}_vs_{bot2}_{mp}_{bot2}.log"
+                    rp.write_bytes(f"REPLAY-{qid}".encode("utf-8"))
+                    lp1.write_text(f"[SCBOT_STATE] q={qid}\n", encoding="utf-8")
+                    lp2.write_text(f"opp log q={qid}\n", encoding="utf-8")
+                    sdoc = {
+                        "run_id": rdir.name,
+                        "mothman_mode": "source",
+                        "bench_seed": "mothman-v1",
+                        "image": "local/arenaclient:test",
+                        "max_game_time": 33600,
+                        "timeout_sec": 720,
+                        "matches": [
+                            {
+                                "index": 1,
+                                "slug": f"001_{bot1}_vs_{bot2}_{mp}",
+                                "bot1": bot1,
+                                "bot1_race": b1r,
+                                "bot2": bot2,
+                                "bot2_race": b2r,
+                                "bot2_type": "python",
+                                "bot2_elo": 1350,
+                                "cohort": cohort,
+                                "map": mp,
+                                "random_seed": 111 * qid,
+                                "outcome": outcome,
+                                "raw_result": "Player1Win" if outcome == "Win" else "Player2Win",
+                                "game_minutes": 8.5,
+                                "game_steps": 11424,
+                                "wall_sec": 42.0,
+                                "bot1_avg_step_ms": 13.5,
+                                "exit_code": 0,
+                                "timed_out": False,
+                                "replay_path": str(rp),
+                                "our_log_path": str(lp1),
+                                "opp_log_path": str(lp2),
+                                "apm_cap_drops": {"by_tier": {"P0": 0, "P1": 2}},
+                                "our_telemetry": {"avg_step_ms": 13.5, "p95_step_ms": 22.0},
+                            }
+                        ],
+                    }
+                    (rdir / "summary.json").write_text(json.dumps(sdoc, indent=2) + "\n", encoding="utf-8")
+                    return rp, lp1
+
+                rp1, lp1 = _make_single_run(q1_id, "Mothman-Z", "Z", "SynthBot_01", "P", "core", "SynthMap_01", "Win")
+                rp2, lp2 = _make_single_run(q2_id, "Mothman-T", "T", "SynthBot_07", "Z", "unseen", "SynthMap_02", "Loss")
+
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO ladder_results
+                            (rev_id, queue_id, tier, bot, our_race, opponent, opp_cohort, map_name,
+                             random_seed, result, state_result, game_score, duration_sec,
+                             replay_path, log_path, host_loadavg, finished_at)
+                        VALUES (?, ?, 'tier1_sentinel', 'Mothman-Z', 'Zerg', 'SynthBot_01', 'core', 'SynthMap_01',
+                                111, 'win', 'win', 92.0, 510.0, ?, ?, 9.4, ?)
+                        """,
+                        (rev_id, q1_id, str(rp1), str(lp1), now),
+                    )
+                    # Version C match in tier3_multiseed must NOT be included in default ALL_84 export
+                    conn.execute(
+                        """
+                        INSERT INTO ladder_results
+                            (rev_id, queue_id, tier, bot, our_race, opponent, opp_cohort, map_name,
+                             random_seed, result, state_result, game_score, duration_sec, finished_at)
+                        VALUES (?, ?, 'tier3_multiseed', 'Mothman-ZC', 'Zerg', 'SynthBot_01', 'cheese_radar', 'SynthMap_01',
+                                333, 'win', 'win', 88.0, 240.0, ?)
+                        """,
+                        (rev_id, q3_id, now),
+                    )
+                # Before tier2_full84 completes: tier1_sentinel + tier1_core_dummy done, all_84_ready=False
+                CE.write_live_state_files(conn, state_dir)
+                ms_before = json.loads((state_dir / "latest_milestones.json").read_text(encoding="utf-8"))
+                self.assertEqual(set(ms_before["milestones"].keys()), set(CE.MILESTONE_ORDER))
+                self.assertTrue(ms_before["milestones"]["tier1_sentinel"]["completed"])
+                self.assertTrue(ms_before["milestones"]["tier1_core_dummy"]["completed"])
+                self.assertFalse(ms_before["milestones"]["tier2_full84"]["completed"])
+                self.assertFalse(ms_before["all_84_ready"])
+
+                # Complete tier2_full84 -> all_84_ready flips to True!
+                with conn:
+                    conn.execute(
+                        "UPDATE ladder_queue SET status = 'done', finished_at = ? WHERE id = ?",
+                        (now, q2_id),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO ladder_results
+                            (rev_id, queue_id, tier, bot, our_race, opponent, opp_cohort, map_name,
+                             random_seed, result, state_result, game_score, duration_sec,
+                             replay_path, log_path, host_loadavg, finished_at)
+                        VALUES (?, ?, 'tier2_full84', 'Mothman-T', 'Terran', 'SynthBot_07', 'unseen', 'SynthMap_02',
+                                222, 'loss', 'loss', 24.0, 510.0, ?, ?, 11.2, ?)
+                        """,
+                        (rev_id, q2_id, str(rp2), str(lp2), now),
+                    )
+                CE.write_live_state_files(conn, state_dir)
+                ms_after = json.loads((state_dir / "latest_milestones.json").read_text(encoding="utf-8"))
+                self.assertTrue(ms_after["milestones"]["tier2_full84"]["completed"])
+                self.assertTrue(ms_after["all_84_ready"])
+                self.assertIn("tier1_sentinel", ms_after["completed_milestones"])
+                self.assertIn("tier2_full84", ms_after["completed_milestones"])
+            finally:
+                conn.close()
+
+            # Invoke CLI `export-run` and verify standard post-bench-pipeline run layout
+            out_dir = root / "runs" / "20261128_120000_l89c_exported"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = CE.main([
+                    "--arena-dir", str(arena_dir),
+                    "--state-dir", str(state_dir),
+                    "--snapshots-dir", str(snaps_dir),
+                    "--repo-dir", str(REPO_ROOT),
+                    "export-run",
+                    "--rev", rev_id,
+                    "--out-dir", str(out_dir),
+                    "--json",
+                ])
+            self.assertEqual(rc, 0)
+            exp_meta = json.loads(buf.getvalue())
+            self.assertEqual(exp_meta["exported_matches"], 2)
+            self.assertEqual(exp_meta["replays_linked"], 2)
+            self.assertEqual(exp_meta["logs_linked"], 4)  # 2 our_logs + 2 opp_logs
+
+            self.assertTrue((out_dir / "summary.json").is_file())
+            self.assertTrue((out_dir / "results.json").is_file())
+            self.assertTrue((out_dir / "summary.txt").is_file())
+            sdoc = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(sdoc["run_id"], out_dir.name)
+            self.assertEqual(sdoc["repo_commit"], "abc12345")
+            self.assertEqual(sdoc["totals"]["matches"], 2)
+            self.assertEqual(sdoc["totals"]["wins"], 1)
+            self.assertEqual(sdoc["totals"]["losses"], 1)
+            self.assertEqual(len(sdoc["matches"]), 2)
+            self.assertIn("core", sdoc["by_cohort"])
+            self.assertIn("unseen", sdoc["by_cohort"])
+            self.assertNotIn("cheese_radar", sdoc["by_cohort"])
+
+            for idx, m in enumerate(sdoc["matches"], start=1):
+                self.assertEqual(m["index"], idx)
+                self.assertTrue(m["slug"].startswith(f"{idx:03d}_"))
+                self.assertTrue(Path(m["replay_path"]).is_file())
+                self.assertEqual(Path(m["replay_path"]).parent, out_dir / "replays")
+                self.assertTrue(Path(m["our_log_path"]).is_file())
+                self.assertEqual(Path(m["our_log_path"]).parent, out_dir / "logs")
+                self.assertTrue(Path(m["opp_log_path"]).is_file())
+            # Verify zero-copy hardlink inode match on same filesystem
+            self.assertEqual(
+                Path(sdoc["matches"][0]["replay_path"]).stat().st_ino,
+                rp1.stat().st_ino,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
