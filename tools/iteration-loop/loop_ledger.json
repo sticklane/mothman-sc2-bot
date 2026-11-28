@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "active_wave": "iter88e_clean_ship28_full",
+  "active_wave": "iter89c_ship29_full",
   "promotion_criteria": {
     "zero_crashes_and_rejects": true,
     "overall_wr_ge_50pct": 50.0,
@@ -12505,6 +12505,152 @@
       "build_tag": "qvnkuuus_d18f38a3",
       "ship_number": 28,
       "elf_smoke_run_dir": "/home/sjaconette/sc2-local-arena/runs/20261128_034436_iter88e_ship28_elf_smoke"
+    },
+    {
+      "id": "iter89c_ship29_full",
+      "status": "SHIPPED_RELEASE_29",
+      "campaign": "Loops 89 / 89P / 89B / 89C Release #29 Layer-1 General FramePerception, O(K log K) Wire Governor, Dropperlord Wire-Reject Fix, Version C Prod Recovery, Escrow Gas-Surplus Pullback, Air/Ground Siege Parity & Holistic Continuous Eval Daemon Campaign (Loop 89C Live Ship #29 / Release #29, commit usllqkoo 61871d62: ALL_84 32W-47L-5T [38.1% WR, State 32-50-2, GS 41.6, trade_agg 0.80x / mean Tr 2.40x, SB 2.33%, GRM 5/84 = 6.0% (-19.0pp / -76% vs R28), ownBaseRet 21, avgStep 19.96ms / p95 35.93ms, 0 crashes / 0 wire_rejects / 0 self_cancel], CORE_42 22W-20L-0T [52.4% WR, +4W vs R28 18-21-3, GS 54.3, trade_agg 1.12x], SELF_6 4W-2L-0T [66.7% WR, GS 66.0, trade_agg 1.38x / mean Tr 2.19x], EXT_T 10W-14L-2T [38.5% WR, GS 42.4 (+11.5 vs R28), trade_agg 0.92x / mean Tr 3.84x, SB 1.81%, GRM 7.7%, ownRet 0], EXT_Z 10W-14L-2T [38.5% WR, GS 42.4, GRM 0.0%], EXT_P 8W-17L-1T [30.8% WR, GS 34.5, GRM 3.8%], OWM 84/84 [SCBOT_OWM] Upg P/R/F1 0.89/0.84/0.86, Real-SC2 Tactical Drills 410/410 [dummy 180/295 = 61.0% (+8W / +2.7pp vs R28), self 47/115 = 40.9%], and 5/5 compiled ELF BotZip smoke PASS)",
+      "rev": "61871d62",
+      "run_dir": "/home/sjaconette/sc2-local-arena/runs/20261128_124900_iter89c_ship29_full",
+      "score_json": "/home/sjaconette/.gemini/antigravity/brain/d28d22f4-2d13-41e2-9b7b-32757f58523b/scratch/iter89c_ship29_full_score.json",
+      "single_race_diff": false,
+      "has_single_race_precheck": false,
+      "has_canary_precheck": true,
+      "clean_n": 78,
+      "record_clean": "28W-45L-5T",
+      "win_rate_pct": 35.9,
+      "non_loss_pct": 42.3,
+      "core14_wr_pct": 52.4,
+      "unseen12_wins": 6,
+      "trade_agg": 0.73,
+      "trade_med": 0.32,
+      "sup_blk_pct": 2.37,
+      "min_ratio": 0.92,
+      "gas_ratio": 0.93,
+      "mean_game_state_score": 41.6,
+      "state_adjudicated_wlt": "32-50-2",
+      "ext78_mean_game_state_score": 39.8,
+      "ext78_state_adjudicated_wlt": "28-48-2",
+      "unseen12_mean_game_state_score": 22.8,
+      "unseen12_state_adjudicated_wlt": "6-28-2",
+      "all84_record": "32W-47L-5T",
+      "all84_trade_agg": 0.8,
+      "all84_trade_mean": 2.4,
+      "all84_min_ratio": 0.93,
+      "all84_gas_ratio": 0.93,
+      "self6_record": "4W-2L-0T",
+      "self6_mean_game_state_score": 66.0,
+      "self6_trade_agg": 1.38,
+      "arbiter_telemetry": {
+        "games_logged": 90,
+        "errors": 0,
+        "total_overrides": 111632,
+        "by_reason": {
+          "budget-gas": 43720,
+          "budget-larva": 11720,
+          "budget-mineral": 51699,
+          "budget-supply": 17,
+          "facility-busy": 3164,
+          "superseded-by-alternative": 566,
+          "threat-veto": 662,
+          "unit-claimed-higher-priority": 84
+        }
+      },
+      "spec_summary": "Loop 89C Live Ship #29 / Release #29 (Loops 89 / 89P / 89B / 89C, commit usllqkoo 61871d62, build_tag usllqkoo_333e94fb, ship_number 29, continuous_eval rev loop89c_ship29_usllqkoo_1f5e0568): Shipped Layer 1 general FramePerception (0.119ms/frame at 200 supply, wired across L2/L3/L4 + Gate 0.5 --require-perception), O(K log K) wire governor + live Zerg Dropperlord wire_rejects=0 fix (creep-and-changeling.rkt), escrow-engine.rkt gas-surplus mineral-starved pullback (cutting ALL_84 GRM 25.0% -> 6.0% [-19.0pp / -76% vs R28] and EXT_78 GRM to 3/78 = 3.8%), operation-controller.rkt air-vs-ground siege breaker parity (>= 6 wall, 105 army-supply release), Version C live prod recovery (pvt-proxy-4gate-zealot-stalker, cheese cancel cooldown, unified cloak detection, cannon-rush abort), ZvT anti-Tank Viper/Brood Lord + PvP Natural Nexus / anti-Tempest, holistic continuous background eval daemon (4L+1T, nice -n 10, 9s stagger, 720s timeout, non-overlapping tier2, export-run, latest_milestones.json), and hierarchical AGENTS.md + lib/AGENTS.md layering rules. Full ALL_84 exported run (20261128_124900_iter89c_ship29_full): ALL_84 32W-47L-5T (38.1% WR, 44.0% NL, State 32-50-2, GS 41.6, trade_agg 0.80x / mean Tr 2.40x, SB 2.33%, GRM 5/84 = 6.0%, ownBaseRet 21, avgStep 19.96ms / p95 35.93ms, 0 crashes / 0 wire_rejects / 0 self_cancel / 0 arbiter errors); EXT_78 28W-45L-5T (35.9% WR, GS 39.8, trade_agg 0.73x / mean Tr 2.41x, GRM 3/78 = 3.8%); CORE_42 22W-20L-0T (52.4% WR, +4W vs R28 18-21-3, GS 54.3, trade_agg 1.12x); UNSEEN_36 6W-25L-5T (GS 22.8); SELF_6 4W-2L-0T (66.7% WR, GS 66.0, trade_agg 1.38x / mean Tr 2.19x). By race (EXT_78): EXT_T 10W-14L-2T (38.5% WR, GS 42.4 [+11.5 vs R28], trade_agg 0.92x / mean Tr 3.84x, SB 1.81%, GRM 7.7%, ownRet 0), EXT_Z 10W-14L-2T (38.5% WR, GS 42.4, trade_agg 0.66x / mean Tr 1.65x, SB 3.41%, GRM 0.0%), EXT_P 8W-17L-1T (30.8% WR, GS 34.5, trade_agg 0.63x / mean Tr 1.74x, SB 1.90%, GRM 3.8%). OWM 7-dim belief scorecard (84/84 [SCBOT_OWM], n=673): B_MAE=0.73, G_MAE=1.23, W_MAE=7.4, MRate_MAE=392, GRate_MAE=164, Arm_MAE=430, PrdL1=1.56, Upg P/R/F1=0.89/0.84/0.86. Real-SC2 Tactical Drills (410/410): dummy 180/295 (61.0%, +8W / +2.7pp vs R28 172/295 = 58.3%: spellcasters +19.0pp, stasis-ward +12.5pp, yamato-jump +10.0pp, transport-nydus +9.5pp, high-ground-ramp +9.1pp, stalker-blink +7.1pp), self 47/115 (40.9%). Compiled ELF 5-match BotZip smoke (20261128_190223_iter89c_ship29_elf_smoke, Mothman-Z/T/P/X/XC): 5/5 PASS (0 err, wall 49.95s, avgStep 14.56ms, version=usllqkoo_333e94fb, 36.86 MB BotZips, 4/4 Version C dry-run 37.07 MB).",
+      "by_race": {
+        "Protoss": {
+          "n": 26,
+          "record": "8W-17L-1T",
+          "win_rate_pct": 30.8,
+          "non_loss_pct": 34.6,
+          "trade_agg": 0.63,
+          "min_ratio": 0.85,
+          "gas_ratio": 0.76,
+          "sup_blk_pct": 1.9,
+          "mean_game_state_score": 34.5,
+          "state_adjudicated_wlt": "8-17-1"
+        },
+        "Terran": {
+          "n": 26,
+          "record": "10W-14L-2T",
+          "win_rate_pct": 38.5,
+          "non_loss_pct": 46.2,
+          "trade_agg": 0.92,
+          "min_ratio": 0.8,
+          "gas_ratio": 0.87,
+          "sup_blk_pct": 1.81,
+          "mean_game_state_score": 42.4,
+          "state_adjudicated_wlt": "10-15-1"
+        },
+        "Zerg": {
+          "n": 26,
+          "record": "10W-14L-2T",
+          "win_rate_pct": 38.5,
+          "non_loss_pct": 46.2,
+          "trade_agg": 0.66,
+          "min_ratio": 1.12,
+          "gas_ratio": 1.21,
+          "sup_blk_pct": 3.41,
+          "mean_game_state_score": 42.4,
+          "state_adjudicated_wlt": "10-16-0"
+        }
+      },
+      "siege_range_zero_dps_losses": 11,
+      "cloaked_unit_damage_losses": 1,
+      "gas_rich_min_starved_matches": 3,
+      "one_base_lockout_matches": 0,
+      "terran_111_opening_stall_matches": 5,
+      "prod_placement_stall_matches": 0,
+      "zero_kill_collapse_matches": 4,
+      "drip_feed_collapse_matches": 29,
+      "gas_zero_harvest_freeze_matches": 0,
+      "spire_sched_drop_matches": 0,
+      "wall_timeout_ties": 5,
+      "pvp_nat_delay_matches": 1,
+      "owm_scorecard_json": "/home/sjaconette/.gemini/antigravity/brain/d28d22f4-2d13-41e2-9b7b-32757f58523b/scratch/iter89c_ship29_owm_scorecard.json",
+      "owm_7dim_scorecard": {
+        "matches_logged": 84,
+        "checkpoints": 673,
+        "b_mae": 0.73,
+        "g_mae": 1.23,
+        "w_mae": 7.4,
+        "min_rate_mae": 392.0,
+        "gas_rate_mae": 164.0,
+        "army_val_mae": 430.0,
+        "prod_l1_mean": 1.56,
+        "upg_precision": 0.886,
+        "upg_recall": 0.836,
+        "upg_f1": 0.86,
+        "early_gas_recall_2m_3m": {
+          "Protoss": [
+            60.7,
+            64.3
+          ],
+          "Terran": [
+            28.0,
+            50.0
+          ],
+          "Zerg": [
+            8.0,
+            72.0
+          ]
+        }
+      },
+      "tactics_arena": {
+        "total_drills": 410,
+        "dummy_passed": 180,
+        "dummy_total": 295,
+        "dummy_pass_rate_pct": 61.0,
+        "dummy_delta_vs_r28_wins": 8,
+        "dummy_delta_vs_r28_pp": 2.7,
+        "self_passed": 47,
+        "self_total": 115,
+        "self_pass_rate_pct": 40.9
+      },
+      "continuous_eval_rev_id": "loop89c_ship29_usllqkoo_1f5e0568",
+      "build_tag": "usllqkoo_333e94fb",
+      "ship_number": 29,
+      "elf_smoke_run_dir": "/home/sjaconette/sc2-local-arena/runs/20261128_190223_iter89c_ship29_elf_smoke"
     }
   ],
   "final_18_loop_summary": {

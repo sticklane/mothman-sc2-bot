@@ -1513,6 +1513,11 @@ DEPLOY_LABELS: Dict[str, str] = {
     "wqqmqyvl_161ad430": "Loop 67B",
     "mkmrwtny_b6ab8e0e": "Loop 68C",
     "mnttolso_f3a00720": "Loop 73",
+    "yqxzluwr_2a5380f4": "Loop 86E",
+    "vukqzvkl_61dec731": "Loop 87G",
+    "kqzvkl_61dec731": "Loop 87G",
+    "qvnkuuus_d18f38a3": "Loop 88E",
+    "usllqkoo_333e94fb": "Loop 89C",
 }
 
 BOT_META: Dict[str, Dict[str, str]] = {
@@ -4460,8 +4465,8 @@ def _render_standings_tables(
         note_html = (
             '<p class="table-note">'
             f"AI Arena ratings start at 1600. All {acct_word} active ladder accounts run "
-            '<a href="https://github.com/sticklane/mothman-sc2-bot/actions/runs/46104426775" target="_blank" rel="noopener noreferrer"><strong>Release #28 (Build 88E)</strong></a>, '
-            "which replaces hardcoded APM tiers and 23 legacy escrow overrides with a declarative Pro-backed macro plan, continuous single-cap priority allocation, unified tactical operations, record enemy belief tracking (0.88 upgrade F1), and a 4–2–0 head-to-head win over Release #27. "
+            '<a href="https://github.com/sticklane/mothman-sc2-bot/actions/runs/46179172090" target="_blank" rel="noopener noreferrer"><strong>Release #29 (Build 89C)</strong></a>, '
+            "which ships shared single-pass battlefield perception, a faster O(K log K) command governor with zero wire rejects, a 76% drop in gas-rich mineral starvation, 52.4% wins against the 14 Core bots (22–20–0, 1.12× trade), 61.0% pass rate across 295 tactical drills, and a 4–2–0 head-to-head win over Release #28 (1.38× trade). "
             f"Current-season accounts hold {html.escape(crash_phrase)}{html.escape(vc_note_tail)}. "
             "Trade ratio divides enemy army and worker value destroyed by our own value lost."
             "</p>"
@@ -4557,17 +4562,17 @@ def build_index_page(
     prev_l = dash["prev_build_l"]
     comb_w = prev_w + latest_w
     comb_l = prev_l + latest_l
-    latest_num_m = re.search(r"(\d+)", latest_lbl)
-    prev_num_m = re.search(r"(\d+)", prev_lbl)
-    latest_b_num = int(latest_num_m.group(1)) if latest_num_m else 45
-    prev_b_num = int(prev_num_m.group(1)) if prev_num_m else 42
+    latest_num_m = re.search(r"(\d+[A-Z]?)", latest_lbl)
+    prev_num_m = re.search(r"(\d+[A-Z]?)", prev_lbl)
+    latest_b_tag = latest_num_m.group(1) if latest_num_m else latest_lbl
+    prev_b_tag = prev_num_m.group(1) if prev_num_m else prev_lbl
     if live_ship_num > int(cb.get("ship_num") or 0):
         eyebrow_txt = f"AI Arena Ladder · Live Release #{live_ship_num} (Build {live_loop_num})"
     elif cb.get("is_shipped") and cb.get("ship_num"):
         eyebrow_txt = f"AI Arena Ladder · Live Release #{cb['ship_num']} (Build {b_tag})"
     else:
         eyebrow_txt = f"AI Arena Ladder · Live Release #{live_ship_num} (Build {live_loop_num}) · Local Benchmark: Build {b_tag}"
-    recent_note_builds = f"Builds {prev_b_num} and {latest_b_num} ({comb_w} wins, {comb_l} losses across completed v1 games)"
+    recent_note_builds = f"Builds {prev_b_tag} and {latest_b_tag} ({comb_w} wins, {comb_l} losses across completed ladder games)"
 
     # 1. Build Per-Category Playable Tactics Arena Video Clips (EVERY verified scenario we run — NO [:4] cap!)
     clips_by_cat: Dict[str, List[Dict[str, Any]]] = {}
@@ -4864,10 +4869,13 @@ def build_history_page(
     prev_ties = max(0, prev_n_val - prev_w - prev_l)
     latest_rec_str = f"{latest_w}–{latest_l}" + (f"–{latest_ties}" if latest_ties else "")
     prev_rec_str = f"{prev_w}–{prev_l}" + (f"–{prev_ties}" if prev_ties else "")
-    latest_num_m = re.search(r"(\d+)", latest_lbl)
-    prev_num_m = re.search(r"(\d+)", prev_lbl)
-    latest_b_num = int(latest_num_m.group(1)) if latest_num_m else 45
-    prev_b_num = int(prev_num_m.group(1)) if prev_num_m else 42
+    latest_num_m = re.search(r"(\d+[A-Z]?)", latest_lbl)
+    prev_num_m = re.search(r"(\d+[A-Z]?)", prev_lbl)
+    latest_b_tag = latest_num_m.group(1) if latest_num_m else latest_lbl
+    prev_b_tag = prev_num_m.group(1) if prev_num_m else prev_lbl
+    prev_tr = float(dash.get("prev_build_trade") or 0.0)
+    prev_wr = round(100.0 * prev_w / prev_n_val, 1) if prev_n_val else 0.0
+    latest_wr = round(100.0 * latest_w / latest_n, 1) if latest_n else 0.0
 
     prod_series = [dict(s) for s in dash["prod_series"]]
     has_l51 = any(
@@ -4904,15 +4912,17 @@ def build_history_page(
                 "trade": None,
             }
         )
+    prod_series.sort(key=lambda s: DEPLOY_ORDER.get(str(s.get("bv") or ""), 10_000))
 
     chart_live_svg = render_live_progress_svg(prod_series)
     chart_sym_svg = render_symmetry_svg(sym)
     live_caption = (
-        f"The first deployed build went 0–10 on AI Arena. Recent v1 builds win roughly 55–61% of their games: "
-        f"Build {prev_b_num} went {prev_rec_str}, Build {latest_b_num} went {latest_rec_str} ({latest_tr:.2f}× trade), "
-        f"and Release #9 (Build 51) climbed to 19–9–3 (61.3% wins). Release #21 (Build 73) went 40–19–1 (66.7%, 31–7–1 in Division 9) "
-        f"and promoted both Mothman-P and Mothman-T, followed by Releases #22 through #27 and "
-        f'<a href="https://github.com/sticklane/mothman-sc2-bot/actions/runs/46104426775" target="_blank" rel="noopener noreferrer">Release #28 (Build 88E)</a> '
+        f"The first deployed build went 0–10 on AI Arena. Early Division 9 runs climbed into the 55–61% win range, "
+        f"with Release #9 (Build 51) reaching 19–9–3 (61.3% wins) and Release #21 (Build 73) going 40–19–1 (66.7%, 31–7–1 in Division 9) "
+        f"to promote Mothman-P and Mothman-T. Across recent combined ladder play (Division 9–10 and Version C accounts), "
+        f"Build {prev_b_tag} went {prev_rec_str} ({prev_wr:.1f}%, {prev_tr:.2f}× trade) and Build {latest_b_tag} went {latest_rec_str} "
+        f"({latest_wr:.1f}%, {latest_tr:.2f}× trade), followed by "
+        f'<a href="https://github.com/sticklane/mothman-sc2-bot/actions/runs/46179172090" target="_blank" rel="noopener noreferrer">Release #29 (Build 89C)</a> '
         f"across all 12 active ladder bots (8 macro accounts plus 4 early-pressure Version C accounts)."
     )
 
@@ -4991,6 +5001,7 @@ def build_history_page(
         "iter86e_ship26_full": 26,
         "iter87g_ship27_full": 27,
         "iter88e_clean_ship28_full": 28,
+        "iter89c_ship29_full": 29,
     }
 
     def _format_run_label(run_id: str, status_raw: str = "") -> str:
@@ -5238,8 +5249,9 @@ def build_history_page(
     </p>
   </div>
   <div class="release-highlights" style="margin-bottom:1.15rem;">
-    <div class="rh-kicker">Recent Campaign &amp; Release Arc (Loops 69–88)</div>
+    <div class="rh-kicker">Recent Campaign &amp; Release Arc (Loops 69–89)</div>
     <ul class="rh-list">
+      <li><strong>Loops 89–89C (Shipped as Release #29):</strong> Added a single-pass per-frame battlefield perception layer (0.119 ms per frame at 200 supply), moved the command governor to O(K log K) ordering and fixed live Zerg Dropperlord wire rejects (zero crashes, wire rejects, or self-cancels across all 84 games), added gas-surplus mineral-starved escrow pullbacks (cutting overall gas-rich mineral starvation 76%, from 25.0% to 6.0%, and holding Zerg external play to 0.0%), enforced air-vs-ground siege-breaker parity, restored Version C early-pressure playbooks across all 4 accounts, and upgraded continuous background evaluation with zero-rerun benchmark export and hierarchical layering checks. Lifted Core-14 to 22–20–0 (52.4% wins, 1.12× trade), Terran external play to 10–14–2 (0.92× trade, zero own-base retreats), head-to-head to 4–2–0 vs. Release #28 (1.38× trade), overall play to 32–47–5 (0.80× aggregate trade, 2.33% supply-blocked), and live tactical drills to 180 of 295 (61.0%, up 8 wins; 47 of 115 self-play) with 0.86 enemy upgrade belief F1 and 5-for-5 standalone binary smoke (14.56 ms step time); honest remaining gaps are 28–45–5 external (0.73× trade), 6–25–5 against the 12 held-out bots, Zerg 10–14–2, and Protoss 8–17–1 against late-game Protoss Tempest walls and CryptBotRevival.</li>
       <li><strong>Loops 88A–88E (Shipped as Release #28):</strong> Replaced 23 escrow overrides, 9 duplicate gas valves, and 470 lines of brittle macro rules with a compiled Grandmaster curve game plan wired to all seven enemy-belief dimensions plus a time-horizon slack escrow engine; deleted all hardcoded APM percentage tiers for continuous single-cap 500-APM priority allocation and repair deduplication (-93.7% urgent macro drops); unified army posture and home-perimeter defense; and added a permanent generality and layering audit gate plus a continuous background evaluation daemon. Beat Release #27 4–2–0 head-to-head (66.7% wins, 1.10× trade, 1.47% supply-blocked), lifted Protoss to a 9–15–2 external high (4 gas-starved games), set enemy-belief highs at 0.88 upgrade F1 (387 army-value error), and finished 31–45–8 overall (2.20% supply-blocked, zero real crashes, wire rejects, or self-cancels) with 5-for-5 standalone binary smoke (12.2 ms step time); external trade-offs to address next are 27–43–8 external (77 contested games after one 0:00 opponent timeout against Mulebot), 9–22–5 against the 12 held-out bots, Zerg 11–12–3, and Terran 7–16–3 amid seven wall-clock ties and four host-load step timeouts.</li>
       <li><strong>Loops 87A–87G (Shipped as Release #27):</strong> Built and calibrated 7-dimension fog-of-war enemy belief tracking across all 84 local matches (upgrade F1 climbed from 0.51 to 0.86 at 89.3% precision and 83.5% recall; worker error fell to 7.0 workers, base error to 0.60, and gas error to 1.08), shipped a strict tiered APM-500 fairness governor that cut external urgent macro drops 66% (84% for Zerg) and burst-bucket drops 94%, decoupled idle Nexus and Command Center worker slots from combat savings, cleared a non-cloak ZvT Overseer deadlock, and upgraded Version C with 18 follow-up transitions plus a ground-pathing 3-Pylon Cannon Rush wall solver (Mothman-TC 10–9–7 at 0.83× trade, Mothman-ZC 8–11–7 at 0.35% supply-blocked, Cannon Rush test trade 0.72× to 1.16×). Set all-time local external highs at 31–42–5 (39.7% wins; 30–42–5 across 77 contested games after one early opponent crash against Chance), 13–21–2 against the 12 held-out bots (36.1% wins), and 14–10–2 for Zerg (53.8% wins, 1.01× trade) at exact 50.0% North/South spawn balance (32–47–5 overall, zero crashes or wire rejects), while Terran dipped to 9–16–1 (0.79× trade) and head-to-head finished 1–5 against Release #26 (300-APM baseline) due to SCV repair command floods hitting the fixed 390-APM routine-micro ceiling; cleared all 5 standalone compiled binaries in 29.42 s (7.14 ms step time).</li>
       <li><strong>Loops 86–86E (Shipped as Release #26):</strong> Added fog-of-war enemy base and gas deduplication with live enemy-economy tracking (0.15-base error at 2:00 and 0.75 at 6:00 across 84 games; scout Overlord losses held to 3.7%), anti-greed 4th-to-6th base scaling with gas-balance worker pullbacks (cutting external gas-rich mineral starvation 68%, 22 to 7, and halving zero-kill and economic efficiency collapses), and anti-turtle outer-base targeting with rear mobile detector escorts while holding Protoss live walling at 82.8% (zero self-traps) and Terran at 96.4%. Set overall highs at 34–43–7 (40.5% wins, 0.89× trade) and 30–41–7 external (0.83× trade), lifted 12 Held-Out Bots from 16.7% to 30.6% wins (0.68× trade), pushed Zerg to 13–11–2 (50.0% wins, 0.84× trade) and Terran to 1.04× external trade, beat Release #25 4–2 (1.49×) head-to-head, and went 3–0–2 unbeaten in standalone 5-bot smoke (10.05 ms step time).</li>
@@ -5255,7 +5267,7 @@ def build_history_page(
   </div>
   {shipped_table_html}
   <p class="table-note" style="margin:-0.65rem 0 1.05rem;">
-    Release #28 (Build 88E) beat Release #27 4–2–0 head-to-head (66.7% wins, 1.10× trade, 1.47% supply-blocked), lifted Protoss to a 9–15–2 external high, pushed enemy upgrade belief F1 to 0.88 (387 army-value error), cut urgent macro drops 93.7% with zero hardcoded APM tiers, and finished 31–45–8 across all 84 local matches (zero real crashes, wire rejects, or self-cancels) plus 5-for-5 standalone binary smoke; external play finished 27–43–8 (77 contested games after one 0:00 opponent timeout against Mulebot, with 12 held-out bots at 9–22–5, Zerg 11–12–3, and Terran 7–16–3 amid seven wall-clock ties and four host-load step timeouts). Release #22 (Build 79B) kept Release #21's macro code untouched and cleared deployment via 12–1 live drill verification against Carriers, Swarm Hosts, and Liberators rarely fielded by the local bot pool.
+    Release #29 (Build 89C) lifted Core-14 to 22–20–0 (52.4% wins, 1.12× trade), beat Release #28 4–2–0 head-to-head (1.38× trade), pushed Terran external play to 10–14–2 (0.92× trade, zero own-base retreats), cut gas-rich mineral starvation 76% (to 6.0% overall and 0.0% for Zerg), raised live tactical drills to 180 of 295 (61.0%, up 8 wins), and finished 32–47–5 across all 84 matches (0.80× aggregate trade, 0.86 enemy upgrade belief F1, zero crashes, wire rejects, or self-cancels) alongside a 5-for-5 standalone binary smoke (14.56 ms step time); external play finished 28–45–5 (0.73× trade, 6–25–5 held-out, Zerg 10–14–2, Protoss 8–17–1, with late-game Tempest walls and CryptBotRevival targeted for Loop 90). Release #22 (Build 79B) kept Release #21's macro code untouched and cleared deployment via 12–1 live drill verification against Carriers, Swarm Hosts, and Liberators rarely fielded by the local bot pool.
   </p>
   {ledger_section}
   {hist_faults}
@@ -5659,7 +5671,15 @@ def _sanitize_flywheel_retro_md(md: str, repo_dir: Optional[Path] = None) -> str
             if sub == "6b" and s.startswith("|") and not s.startswith("| Loop") and not s.startswith("|---"):
                 cells = [c.strip().strip("`") for c in s.strip("|").split("|")]
                 if len(cells) >= 9:
-                    sched = "Longest-first (LPT)" if cells[4].lower() == "lpt" else ("Default" if cells[4].lower() == "unknown" else cells[4])
+                    raw_sched = cells[4].lower()
+                    if raw_sched == "lpt":
+                        sched = "Longest-first (LPT)"
+                    elif raw_sched == "continuous_eval_export":
+                        sched = "Continuous eval"
+                    elif raw_sched == "unknown":
+                        sched = "Default"
+                    else:
+                        sched = cells[4]
                     cells[4] = sched
                     out6.append("| " + " | ".join(cells[:9]) + " |")
                 continue

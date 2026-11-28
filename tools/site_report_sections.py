@@ -407,6 +407,7 @@ def load_rich_report_telemetry(
             or (it_n == 86 and suf.lower() == "e" and sh_n == 26)
             or (it_n == 87 and suf.lower() == "g" and sh_n == 27)
             or (it_n == 88 and suf.lower() == "e" and sh_n == 28 and cid == "iter88e_clean_ship28_full")
+            or (it_n == 89 and suf.lower() == "c" and sh_n == 29)
         )
 
     # A2. Load Combat Positioning (Section 5) & Army-Group Positioning (Section 6) vs. Pro
@@ -1349,7 +1350,7 @@ def load_rich_report_telemetry(
                  OR m.run_id LIKE '%iter73_ship21_full%' OR m.run_id LIKE '%iter81c_ship23_full%'
                  OR m.run_id LIKE '%iter82b_ship24_full%' OR m.run_id LIKE '%iter85c_ship25_full%'
                  OR m.run_id LIKE '%iter86e_ship26_full%' OR m.run_id LIKE '%iter87g_ship27_full%'
-                 OR m.run_id LIKE '%iter88e_clean_ship28_full%')
+                 OR m.run_id LIKE '%iter88e_clean_ship28_full%' OR m.run_id LIKE '%iter89c_ship29_full%')
         """
 
         # Per-matchup Local stats (All 26 external opponents)
@@ -2726,9 +2727,8 @@ def render_tactics_explorer_section(
     <h2 class="section-kicker">Isolated Micro &amp; Spell Drills</h2>
     <p class="section-intro">
       Short combat, harassment, and spell-casting drills run inside StarCraft II under real Fog-of-War with macro actions disabled
-      so unit control is verified in isolation (zero macro leaks across 133 checks: <strong>55–54–6</strong> at <strong>1.11×</strong>
-      trade on the core pass, <strong>9–0</strong> on creep Transfusion checks, and <strong>12–2–1</strong> at <strong>1.76×</strong>
-      trade with <strong>97.0%</strong> active firing share across 15 full-bot self-play matchups).
+      so unit control is verified in isolation (zero macro leaks across the 410-drill suite: <strong>180 of 295</strong> (<strong>61.0%</strong>)
+      against scripted opponents and <strong>47 of 115</strong> (<strong>40.9%</strong>) in full-bot self-play).
       The drill harness also logs live battle-geometry telemetry per clip: concave arc width, melee-ranged role inversion,
       anti-splash spacing, and active firing share. Videos stay unloaded until you press play.
     </p>
@@ -3383,7 +3383,7 @@ def render_matchup_evaluation_section(
         elif (co.get("selfplay") or {}).get("n"):
             sp = co["selfplay"]
             rid_low = str(cb.get("run_id") or "").lower()
-            if "iter81c_" in rid_low or "iter82b_" in rid_low or "iter85c_" in rid_low or "iter86e_" in rid_low or "iter87g_" in rid_low or "iter88e_" in rid_low:
+            if "iter81c_" in rid_low or "iter82b_" in rid_low or "iter85c_" in rid_low or "iter86e_" in rid_low or "iter87g_" in rid_low or "iter88e_" in rid_low or "iter89c_" in rid_low:
                 chips.append(
                     (f"Head-to-Head ({sp['n']}g)", f"{_fmt_wlt(sp)}", f"{sp['wr']:.1f}% vs. prev live · {sp['tr']:.2f}×")
                 )
@@ -4095,7 +4095,26 @@ def render_matchup_evaluation_section(
         run_id_low = str(pro_curves.get("run_id") or "").lower()
         live_ship_n = int(cb.get("live_ship_num") or cb.get("ship_num") or 0)
         live_loop_n = int(cb.get("live_loop_num") or cb.get("loop_num") or 0)
-        if live_ship_n >= 28 or "iter88e_" in run_id_low:
+        if live_ship_n >= 29 or "iter89c_" in run_id_low:
+            r_mech_para = f"""
+    <div class="release-highlights">
+      <div class="rh-kicker">What Changed in Release #{live_ship_n} ({html.escape(build_lbl)})</div>
+      <ul class="rh-list">
+        <li><strong>Shared per-frame perception &amp; faster wire governor:</strong> Added a single-pass battlefield perception layer (0.119 ms per frame at 200 supply across macro, planning, and micro), moved the command governor to O(K log K) ordering, and resolved live Zerg Dropperlord wire rejects so all 84 benchmark games finished with zero crashes, wire rejects, or self-cancels.</li>
+        <li><strong>Gas-surplus escrow pullback &amp; siege-breaker parity:</strong> Rebalanced gas workers automatically whenever minerals run dry under gas surplus (cutting overall gas-rich mineral starvation 76%, from 25.0% to 6.0%, and holding Zerg external play to 0.0%) while matching air-vs-ground siege forces before pushing.</li>
+        <li><strong>Core-14, head-to-head &amp; tactical drill gains:</strong> Core-14 climbed to 52.4% wins (1.12× trade), head-to-head beat Release #28 4–2–0 (1.38× trade), and real-SC2 tactical drills rose to 61.0% across 295 scripted scenarios, with Terran adding three external wins and zero own-base retreats.</li>
+      </ul>
+      <details style="margin-top:0.65rem;">
+        <summary>Release #{live_ship_n} benchmark, tactical drills &amp; trade-off audit</summary>
+        <ul class="compact-list" style="margin-top:0.5rem;">
+          <li><strong>Full 84-match benchmark &amp; cohort gains:</strong> Finished 32–47–5 overall (38.1% wins, 0.80× aggregate trade up from 0.70×, 2.33% supply-blocked, 19.96 ms average step time, zero crashes, wire rejects, or self-cancels), lifted Core-14 to 22–20–0 (52.4% wins, +4 wins vs. Release #28, 1.12× trade), beat Release #28 4–2–0 head-to-head (66.7% wins, 1.38× trade, 1.85% supply-blocked), and lifted Terran external play to 10–14–2 (38.5% wins, 0.92× trade up from 0.58×, 1.81% supply-blocked, zero own-base retreats).</li>
+          <li><strong>Real-SC2 tactical drills &amp; enemy belief accuracy:</strong> Across 410 live engine drills, core tactical passes rose to 180 of 295 (61.0%, up 8 wins and 2.7 percentage points from Release #28's 172 of 295), led by spellcasters (+19.0 percentage points), Stasis Ward (+12.5), Yamato jump (+10.0), transport and Nydus drops (+9.5), high-ground ramps (+9.1), and Stalker Blink (+7.1), alongside 47 of 115 self-play drills (40.9%). Seven-dimension enemy belief tracking ran across all 84 matches (673 checkpoints) at 0.86 upgrade F1 (88.6% precision, 83.6% recall), 7.4 worker error, 0.73 base error, 1.23 gas error, and 430 army-value error.</li>
+          <li><strong>Version C live recovery, continuous eval &amp; standalone smoke:</strong> Deployed all four Version C early-pressure bots alongside the eight macro bots in our 12-bot AI Arena update (restoring Protoss proxy 4-Gate, cheese cancel cooldowns, unified cloak detection, and Cannon Rush aborts), upgraded our continuous background evaluation daemon with zero-rerun benchmark export and hierarchical layering checks, and cleared all five compiled standalone binaries (Mothman-Z, Mothman-T, Mothman-P, Mothman-X, and Mothman-XC) in 49.95 s at 14.56 ms average step time with zero errors.</li>
+          <li><strong>Honest remaining gaps for Loop 90:</strong> External play finished 28–45–5 across all 78 contested games (35.9% wins, 0.73× aggregate trade, only 3 gas-rich mineral-starved games), with the 12 held-out bots at 6–25–5 (0.48× trade), Zerg at 10–14–2 (38.5% wins, 0.66× trade, 0% gas-starved), and Protoss at 8–17–1 (30.8% wins, 0.63× trade, 3.8% gas-starved); late-game Protoss Tempest walls and CryptBotRevival remain top Loop 90 priorities alongside trimming macro-brain and runtime complexity.</li>
+        </ul>
+      </details>
+    </div>"""
+        elif live_ship_n >= 28 or "iter88e_" in run_id_low:
             r_mech_para = f"""
     <div class="release-highlights">
       <div class="rh-kicker">What Changed in Release #{live_ship_n} ({html.escape(build_lbl)})</div>
