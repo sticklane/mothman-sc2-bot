@@ -381,13 +381,14 @@ def classify_media_path(p: Path) -> Tuple[str, str]:
     if m_cm:
         return f"media-{m_cm.group(1)}", m_cm.group(2)
 
-    m_fm = re.search(r"/visuals_(iter\d+)/(?:replays/)?full_matches/([^/\s)]+)$", s)
+    m_fm = re.search(r"/visuals_(iter\d+[a-z]?)/(?:replays/)?full_matches/([^/\s)]+)$", s)
     if m_fm:
         return f"media-{m_fm.group(1)}-matches", m_fm.group(2)
 
-    m_ia = re.search(r"/(iter\d+)_arena/(?:[^/]+/)*([^/\s)]+)$", s)
+    m_ia = re.search(r"/(?:(iter\d+[a-z]?)_arena|arena_(iter\d+[a-z]?))/(?:[^/]+/)*([^/\s)]+)$", s)
     if m_ia:
-        iter_name, fname = m_ia.group(1), m_ia.group(2)
+        iter_name = m_ia.group(1) or m_ia.group(2)
+        fname = m_ia.group(3)
         asset_name = fname if fname.startswith("arena_") else f"arena_{fname}"
         return f"media-{iter_name}", asset_name
 
@@ -432,11 +433,12 @@ def _iter_manifest_files(brain_dir: Path) -> Tuple[List[Tuple[int, Path]], List[
     for vis_dir in sorted(loop_dir.iterdir()):
         if not vis_dir.is_dir():
             continue
-        m = re.fullmatch(r"visuals_iter(\d+)", vis_dir.name)
+        m = re.fullmatch(r"visuals_iter(\d+)[a-z]?", vis_dir.name)
         if not m:
             continue
         loop_num = int(m.group(1))
         for cand in (
+            vis_dir / "full_matches" / "manifest.json",
             vis_dir / "full_matches" / "full_matches_manifest.json",
             vis_dir / "replays" / "full_matches_manifest.json",
             vis_dir / "full_matches_manifest.json",
@@ -501,19 +503,23 @@ def discover_media_to_upload(
             if p.is_file():
                 register(p)
 
-    # 2. Scan Loop 42+ full_matches_manifest.json and .mp4 arena/selfplay manifests.
+    # 2. Scan Loop 42+ full_matches_manifest.json / manifest.json and .mp4 arena/selfplay manifests.
     full_manifests, arena_manifests = _iter_manifest_files(brain_dir)
     for loop_num, mpath in full_manifests:
         try:
             data = json.loads(mpath.read_text(encoding="utf-8"))
         except Exception:
             continue
-        entries = data.get("matches", data.get("clips", [])) if isinstance(data, dict) else []
+        entries = (
+            data.get("videos", data.get("matches", data.get("clips", [])))
+            if isinstance(data, dict)
+            else []
+        )
         match_tag = f"media-iter{loop_num}-matches"
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
-            for key in ("mp4", "video", "png", "webp"):
+            for key in ("filename", "png_filename", "mp4", "video", "png", "webp"):
                 val = entry.get(key)
                 if not val or not isinstance(val, str):
                     continue
@@ -584,14 +590,21 @@ def discover_media_to_upload(
             if p.is_file() and not _is_placeholder_arena_clip(p):
                 register(p, force_tag="media-iter51", force_name=f"arena_{p.name}")
 
-    # 2D. Auto-register verified Loop 58+ iter*_arena/pass* renders (core + ability-mastery + non-combat), skipping placeholders.
+    # 2D. Auto-register verified Loop 58+ iter*_arena and arena_iter* renders (core + ability-mastery + non-combat), skipping placeholders.
     loop_scratch_dir = brain_dir / "scratch" / "loop"
     if loop_scratch_dir.is_dir():
-        for adir in sorted(loop_scratch_dir.glob("iter*_arena")):
-            m_it = re.search(r"iter(\d+)_arena$", adir.name)
-            if not m_it or not adir.is_dir():
-                continue
-            tag_name = f"media-iter{m_it.group(1)}"
+        def _arena_dir_num(dname: str) -> int:
+            m_it = re.search(r"(?:iter(\d+)[a-z]?_arena|arena_iter(\d+)[a-z]?)$", dname.lower())
+            if not m_it:
+                return 0
+            return int(m_it.group(1) or m_it.group(2) or 0)
+
+        for adir in sorted(
+            (d for d in loop_scratch_dir.iterdir() if d.is_dir() and _arena_dir_num(d.name) > 0),
+            key=lambda p: (_arena_dir_num(p.name), p.name),
+        ):
+            anum = _arena_dir_num(adir.name)
+            tag_name = f"media-iter{anum}"
             # Sort ascending by (pass_num, mtime) so the highest pass wins in tag_files / abs_to_asset
             rdirs_asc = sorted(
                 (d for d in adir.iterdir() if d.is_dir() and "render" in d.name.lower()),
@@ -2496,16 +2509,17 @@ def discover_gallery_items(
 
     full_manifests, arena_manifests = _iter_manifest_files(brain_dir)
 
-    # 1. Loop 42+ Full-Length Match Videos (full_matches_manifest.json)
+    # 1. Loop 42+ Full-Length Match Videos (manifest.json / full_matches_manifest.json)
     for loop_num, mpath in sorted(full_manifests, reverse=True):
         try:
             data = json.loads(mpath.read_text(encoding="utf-8"))
         except Exception:
             continue
-        for entry in data.get("matches", data.get("clips", [])):
+        raw_entries = data.get("videos", data.get("matches", data.get("clips", [])))
+        for entry in raw_entries:
             if not isinstance(entry, dict):
                 continue
-            raw_mp4_val = entry.get("mp4") or entry.get("video")
+            raw_mp4_val = entry.get("filename") or entry.get("mp4") or entry.get("video")
             mp4_local_p = None
             if raw_mp4_val and isinstance(raw_mp4_val, str):
                 cand_p = Path(raw_mp4_val)
@@ -2516,42 +2530,53 @@ def discover_gallery_items(
             mp4_url = resolve_cdn(raw_mp4_val, mpath.parent)
             if not mp4_url and not mp4_local_p:
                 continue
-            png_url = resolve_cdn(entry.get("png"), mpath.parent) or ""
-            our_bot = str(entry.get("our_bot") or "Mothman")
-            opp_bot = str(entry.get("opp_bot") or "Opponent")
+            raw_png_val = entry.get("png_filename") or entry.get("png")
+            png_url = resolve_cdn(raw_png_val, mpath.parent) or ""
+            our_bot = str(entry.get("our_bot") or entry.get("bot") or "Mothman")
+            opp_bot_raw = str(entry.get("opp_bot") or entry.get("opponent") or "Opponent")
+            opp_disp = {
+                "Mothman-Z-Base": "Release #28 Zerg",
+                "Mothman-T-Base": "Release #28 Terran",
+                "Mothman-P-Base": "Release #28 Protoss",
+            }.get(opp_bot_raw, opp_bot_raw)
             mu = str(entry.get("matchup") or "")
             map_raw = str(entry.get("map_canon") or entry.get("map") or "")
             map_name = re.sub(r"(?:AIE_v\d+)?(?:\.SC2Map)?$", "", map_raw)
-            result_raw = str(entry.get("result") or "")
+            map_name = re.sub(r"([a-z])([A-Z])", r"\1 \2", map_name)
+            result_raw = str(entry.get("result") or ("win" if entry.get("source") else ""))
             outcome = _outcome_norm(result_raw)
             tr = entry.get("trade_ratio")
             dur = entry.get("duration_sec")
             sb = entry.get("supply_blocked_pct")
-            cohort = str(entry.get("cohort") or "match")
+            src_lbl = str(entry.get("source") or "")
+            cohort = str(entry.get("cohort") or src_lbl or "match")
             mid = entry.get("match_id", "")
             meta_bits = []
+            if src_lbl:
+                meta_bits.append(src_lbl)
             if mu:
                 meta_bits.append(mu)
             if map_name:
                 meta_bits.append(map_name)
             if isinstance(dur, (int, float)) and dur > 0:
-                mins, secs = divmod(int(dur), 60)
+                mins, secs = divmod(int(round(dur)), 60)
                 meta_bits.append(f"{mins}:{secs:02d}")
             tr_lbl = _format_trade_label(tr, outcome)
             if tr_lbl:
                 meta_bits.append(tr_lbl)
             if isinstance(sb, (int, float)):
                 meta_bits.append(f"{sb:.1f}% supply-blocked")
+            loop_disp = "Release #29" if loop_num == 89 else f"Loop {loop_num}"
             items.append(
                 {
-                    "loop": f"Loop {loop_num}",
+                    "loop": loop_disp,
                     "loop_num": loop_num,
                     "category": "Full Matches",
                     "cohort": cohort,
                     "race": _race_full(str(entry.get("our_race") or our_bot)),
                     "outcome": outcome,
                     "result_label": result_raw.title() if result_raw else outcome.title(),
-                    "title": f"#{mid} {our_bot} vs. {opp_bot}" if mid != "" else f"{our_bot} vs. {opp_bot}",
+                    "title": f"#{mid} {our_bot} vs. {opp_disp}" if mid != "" else f"{our_bot} vs. {opp_disp}",
                     "subtitle": " · ".join(meta_bits),
                     "media_type": "mp4",
                     "playable_mp4": False,
@@ -2560,7 +2585,7 @@ def discover_gallery_items(
                     "poster": png_url,
                     "_local_mp4": str(mp4_local_p) if mp4_local_p else "",
                     "_safe_name": f"l{loop_num}_match_{mp4_local_p.name}" if mp4_local_p else "",
-                    "search": f"loop {loop_num} {mid} {our_bot} {opp_bot} {mu} {map_name} {cohort} {result_raw}".lower(),
+                    "search": f"{loop_disp} loop {loop_num} {mid} {our_bot} {opp_bot_raw} {opp_disp} {mu} {map_name} {cohort} {src_lbl} {result_raw}".lower(),
                 }
             )
 
@@ -2801,11 +2826,20 @@ def discover_gallery_items(
             m_p = re.search(r"pass(\d+)", low)
             return int(m_p.group(1)) if m_p else 0
 
-        for adir in sorted(loop_scratch_dir.glob("iter*_arena"), reverse=True):
-            m_it = re.search(r"iter(\d+)_arena$", adir.name)
-            if not m_it or not adir.is_dir():
+        def _arena_dir_lnum(dname: str) -> int:
+            m_it = re.search(r"(?:iter(\d+)[a-z]?_arena|arena_iter(\d+)[a-z]?)$", dname.lower())
+            if not m_it:
+                return 0
+            return int(m_it.group(1) or m_it.group(2) or 0)
+
+        for adir in sorted(
+            (d for d in loop_scratch_dir.iterdir() if d.is_dir() and _arena_dir_lnum(d.name) > 0),
+            key=lambda p: (_arena_dir_lnum(p.name), p.name),
+            reverse=True,
+        ):
+            alnum = _arena_dir_lnum(adir.name)
+            if alnum <= 0:
                 continue
-            alnum = int(m_it.group(1))
             # Merge pass JSON metadata (highest pass number wins per scenario ID)
             pass_tactics: Dict[str, Dict[str, Any]] = {}
             pass_jsons = sorted(
@@ -2894,7 +2928,7 @@ def discover_gallery_items(
                         bits.append("Spell uncast")
                     items.append(
                         {
-                            "loop": f"Loop {alnum}",
+                            "loop": "Release #29" if alnum == 89 else f"Loop {alnum}",
                             "loop_num": alnum,
                             "pass_num": rdir_pnum,
                             "category": "Tactics Drills",
@@ -2917,7 +2951,7 @@ def discover_gallery_items(
                             "poster": png_url,
                             "_local_mp4": str(mp4_p),
                             "_safe_name": f"l{alnum}_arena_{mp4_p.name}",
-                            "search": f"loop {alnum} {sid} {clean_title} tactics drills {race_guess} {res_label}".lower(),
+                            "search": f"{'release 29 build 89c ' if alnum == 89 else ''}loop {alnum} {sid} {clean_title} tactics drills {race_guess} {res_label}".lower(),
                         }
                     )
 
@@ -3984,7 +4018,13 @@ def build_video_gallery_page(
     mp4_count = sum(1 for it in gallery_items if it["media_type"] == "mp4")
     playable_count = sum(1 for it in gallery_items if it.get("playable_mp4"))
     webp_count = sum(1 for it in gallery_items if it["media_type"] != "mp4")
-    loops = sorted({it["loop"] for it in gallery_items}, reverse=True)
+    def _loop_sort_key(lbl: str) -> Tuple[int, str]:
+        if "Release #29" in lbl:
+            return (1000, lbl)
+        m_n = re.search(r"(\d+)", lbl)
+        return (int(m_n.group(1)) if m_n else 0, lbl)
+
+    loops = sorted({it["loop"] for it in gallery_items}, key=_loop_sort_key, reverse=True)
     categories = ["Full Matches", "Tactics Drills", "Self-Play Drills", "Featured Clips"]
     present_cats = [c for c in categories if any(it["category"] == c for it in gallery_items)]
 
@@ -4662,24 +4702,25 @@ def build_index_page(
         smeta = scen_meta_by_id.get(sid, {})
         sres = arena_res_by_id.get(sid, {})
         cat = str(smeta.get("category") or sres.get("category") or it.get("cohort") or "other")
-        if sid == "sc2-det-d10-t-cloaked-banshee-viking-vs-observers-stalker" and int(it.get("loop_num") or 0) >= 51:
+        outcome_val = str(it.get("outcome") or "win")
+        if sid == "sc2-det-d10-t-cloaked-banshee-viking-vs-observers-stalker" and 51 <= int(it.get("loop_num") or 0) <= 62 and outcome_val == "win":
             desc = (
                 "Vikings clear both Observers so Cloaked Banshees stay invisible, then land on the remaining "
                 "Stalkers while the Raven casts Anti-Armor Missile and Auto-Turret and survives."
             )
-        elif sid == "sc2-real-t14-raven-imatrix-aam-bio-vs-colossus" and int(it.get("loop_num") or 0) >= 51:
+        elif sid == "sc2-real-t14-raven-imatrix-aam-bio-vs-colossus" and 51 <= int(it.get("loop_num") or 0) <= 62 and outcome_val == "win":
             desc = (
                 "Both Ravens open with Interference Matrix to shut down both enemy Colossi before they fire, "
                 "follow with Anti-Armor Missile on the Stalkers, and land Vikings to finish the sweep with zero Ravens or Medivacs lost."
             )
         else:
             desc = _clean_drill_caption(str(smeta.get("description") or it.get("subtitle") or ""))
-        outcome_val = str(it.get("outcome") or "win")
         scoring_mode = str(it.get("scoring_mode") or sres.get("scoring_mode") or smeta.get("scoring_mode") or "").lower()
         nc_raw = it.get("non_combat_score") if it.get("non_combat_score") is not None else sres.get("non_combat_score")
         nc_score = float(nc_raw) if isinstance(nc_raw, (int, float)) else None
         is_nc = (scoring_mode == "non-combat") or (cat == "non-combat") or (nc_score is not None)
         if is_nc:
+            tr = None
             tr_str = ""
         else:
             tr = it.get("trade_ratio") if it.get("trade_ratio") is not None else sres.get("trade_ratio")
@@ -4699,6 +4740,7 @@ def build_index_page(
                 "meta": f"{it.get('loop', f'Loop {arena_loop_num}')} · {race_val}{tr_str}",
                 "outcome": outcome_val,
                 "result_label": res_lbl,
+                "trade_ratio": tr,
                 "non_combat_score": nc_score,
                 "scoring_mode": "non-combat" if is_nc else scoring_mode,
                 "spell_verified": sv,
@@ -4710,45 +4752,75 @@ def build_index_page(
                 "playable_mp4": True,
             }
         )
-    for cat_clips in clips_by_cat.values():
-        cat_clips.sort(
-            key=lambda cl: (
-                0 if cl.get("spell_verified") is True else (1 if cl.get("outcome") == "win" else 2),
-                str(cl.get("id") or ""),
-            )
-        )
+    def _tactics_clip_sort_key(cl: Dict[str, Any]) -> Tuple[int, int, float, str]:
+        is_r29 = 0 if "l89_arena_" in str(cl.get("src") or "") else 1
+        out_v = str(cl.get("outcome") or "")
+        is_nc_c = cl.get("scoring_mode") == "non-combat" or cl.get("non_combat_score") is not None
+        tr_raw = cl.get("trade_ratio")
+        try:
+            tr_f = float(tr_raw) if tr_raw is not None else (1.0 if is_nc_c else 0.0)
+        except (TypeError, ValueError):
+            tr_f = 0.0
+        sv_ok = cl.get("spell_verified") is True
+        if out_v == "win" and (is_nc_c or tr_f >= 1.0):
+            tier = 0 if sv_ok else 1
+        elif out_v == "win":
+            tier = 2 if sv_ok else 3
+        else:
+            tier = 4
+        nc_sort = -float(cl.get("non_combat_score") or 0.0) if is_nc_c else -tr_f
+        return (is_r29, tier, nc_sort, str(cl.get("id") or ""))
 
-    # 2. Compact Full-Match Featured Replays strip (4 playable in-browser replays)
+    for cat_clips in clips_by_cat.values():
+        cat_clips.sort(key=_tactics_clip_sort_key)
+
+    # 2. Recent Full-Match Featured Replays grid (6 playable in-browser Release #29 & Live AI Arena replays)
     match_flagships = [
         (
-            "showcase:h2h003",
-            "Protoss · Head-to-Head",
-            "Mothman-P vs. Previous Live Build (PvP · 3.40×)",
-            "Protoss mirror win with Blink Stalkers, Immortals, and Colossi.",
+            "showcase:r29_m036",
+            "Release #29 · Terran",
+            "Mothman-T vs. who (TvP · 52.50×)",
+            "Nine-minute Terran victory on Magannatha with decisive Bio-Tank trades against a Division-level Protoss opponent.",
             None,
             None,
         ),
         (
-            "showcase:h2h006",
-            "Terran · Head-to-Head",
-            "Mothman-T vs. Previous Live Build (TvZ · 6.32×)",
-            "Infantry, Siege Tank, and Medivac push breaks Zerg expansions.",
+            "showcase:r29_m002",
+            "Release #29 · Protoss",
+            "Mothman-P vs. puck (PvP · 11.98×)",
+            "Protoss mirror win on Incorporeal with Blink Stalkers, Immortals, and Colossus support (flipped from a prior loss).",
             None,
             None,
         ),
         (
-            "showcase:m074",
-            "Terran · Held-Out Bot",
-            "Mothman-T vs. who (TvP · 23.75×)",
-            "Terran win against held-out bot who, finished under nine minutes with 1.8% supply-blocked time.",
+            "showcase:r29_m005",
+            "Release #29 · Zerg · Held-Out",
+            "Mothman-Z vs. QueenBot (ZvZ · 4.97×)",
+            "Zerg mirror victory against held-out opponent QueenBot on Ley Lines behind Roach-Ravager-Hydra scaling.",
             None,
             None,
         ),
         (
-            "showcase:h2h002",
-            "Terran · Head-to-Head",
-            "Mothman-T vs. Previous Live Build (TvT · 2.18×)",
-            "Terran mirror win behind earlier Siege Tanks and faster second-base timing.",
+            "showcase:r29_m013",
+            "Release #29 · Head-to-Head",
+            "Mothman-P vs. Release #28 Zerg (PvZ · 4.34×)",
+            "Head-to-head Protoss victory over the previous live Release #28 Zerg build on Ley Lines.",
+            None,
+            None,
+        ),
+        (
+            "showcase:r29_vc_5157558",
+            "Live AI Arena · Version C Cheese",
+            "Mothman-TC vs. Reynard (TvT · 18.25×)",
+            "Live Division 6 early-pressure Terran victory over a 1611 Elo ladder opponent on Persephone in under ten minutes.",
+            None,
+            None,
+        ),
+        (
+            "showcase:r29_live_5156808",
+            "Live AI Arena · Macro",
+            "Mothman-P2 vs. Michelle5 (PvT · 9.80×)",
+            "Live current-season Protoss macro victory on Ley Lines finished in eight and a half minutes.",
             None,
             None,
         ),
@@ -4789,8 +4861,8 @@ def build_index_page(
   <div class="section-head">
     <h2 id="replays-heading" class="section-kicker">Full-Match Replays</h2>
     <p class="section-intro">
-      Full-length games playable directly in your browser.
-      <a href="./video-gallery.html">Browse the full replay archive →</a>
+      Recent Release #29 benchmark, head-to-head, and live AI Arena matches (including Version C early pressure) playable directly in your browser.
+      <a href="./video-gallery.html">Browse all 8 featured matches &amp; the full replay archive →</a>
     </p>
   </div>
   <div class="featured-grid">{"".join(featured_cards)}</div>
@@ -5867,7 +5939,42 @@ def build_static_site(
             if u and lp.is_file() and not _is_placeholder_arena_clip(lp):
                 cdn_to_local_mp4[u] = lp
 
-    # Tier 1: Deduplicated unique Tactics Arena scenario clips (latest verified non-placeholder per scenario ID)
+    # Tier 0: Featured Release #29 + Live AI Arena Full-Match Replays + Walling & Wall-Punish showcase clips
+    # (Guaranteed staged first before the 220 MB cap so index.html + video-gallery.html top clips are 100% playable)
+    loop_root = brain_dir / "scratch" / "loop"
+    wall_root = brain_dir / "scratch" / "walling_clips"
+    r29_fm_dir = loop_root / "visuals_iter89c" / "full_matches"
+    flagship_specs = [
+        ("showcase:r29_m036", r29_fm_dir / "full_m036_Mothman-T_vs_who.mp4", "l89_match_full_m036_Mothman-T_vs_who.mp4"),
+        ("showcase:r29_m002", r29_fm_dir / "full_m002_Mothman-P_vs_puck.mp4", "l89_match_full_m002_Mothman-P_vs_puck.mp4"),
+        ("showcase:r29_m005", r29_fm_dir / "full_m005_Mothman-Z_vs_QueenBot.mp4", "l89_match_full_m005_Mothman-Z_vs_QueenBot.mp4"),
+        ("showcase:r29_m027", r29_fm_dir / "full_m027_Mothman-T_vs_PolyMorph.mp4", "l89_match_full_m027_Mothman-T_vs_PolyMorph.mp4"),
+        ("showcase:r29_m013", r29_fm_dir / "full_m013_Mothman-P_vs_Mothman-Z-Base.mp4", "l89_match_full_m013_Mothman-P_vs_Mothman-Z-Base.mp4"),
+        ("showcase:r29_m019", r29_fm_dir / "full_m019_Mothman-T_vs_Mothman-T-Base.mp4", "l89_match_full_m019_Mothman-T_vs_Mothman-T-Base.mp4"),
+        ("showcase:r29_vc_5157558", r29_fm_dir / "full_m5157558_Mothman-TC_vs_Reynard.mp4", "l89_match_full_m5157558_Mothman-TC_vs_Reynard.mp4"),
+        ("showcase:r29_live_5156808", r29_fm_dir / "full_m5156808_Mothman-P2_vs_Michelle5.mp4", "l89_match_full_m5156808_Mothman-P2_vs_Michelle5.mp4"),
+        ("wall:terran_main_ramp", wall_root / "wall_terran_main_ramp.mp4", "wall_terran_main_ramp.mp4"),
+        ("wall:protoss_main_ramp", wall_root / "wall_protoss_main_ramp.mp4", "wall_protoss_main_ramp.mp4"),
+        ("wall:protoss_nat_choke", wall_root / "wall_protoss_nat_choke.mp4", "wall_protoss_nat_choke.mp4"),
+        ("punish:zerg_open_wall", wall_root / "punish_zerg_open_wall.mp4", "punish_zerg_open_wall.mp4"),
+        ("punish:protoss_adept_shade", wall_root / "punish_protoss_adept_shade.mp4", "punish_protoss_adept_shade.mp4"),
+        ("punish:terran_wall_break", wall_root / "punish_terran_wall_break.mp4", "punish_terran_wall_break.mp4"),
+    ]
+    for fkey, fp, fname in flagship_specs:
+        if fp.is_file() and not _is_placeholder_arena_clip(fp):
+            priority_entries.append((fkey, fp, fname))
+
+    # Also prioritize the corresponding Release #29 gallery keys right in Tier 0 (shares identical staged file)
+    for it in gallery_items:
+        if it.get("media_type") == "mp4" and it.get("category") == "Full Matches" and int(it.get("loop_num") or 0) >= 89:
+            lp_s = it.get("_local_mp4") or ""
+            lp = Path(lp_s) if lp_s else cdn_to_local_mp4.get(it.get("src", ""))
+            if lp and lp.is_file() and not _is_placeholder_arena_clip(lp, it):
+                key = it.get("src") or f"gal:{it.get('_safe_name') or lp.name}"
+                sname = it.get("_safe_name") or lp.name
+                priority_entries.append((key, lp, sname))
+
+    # Tier 1: Deduplicated unique Tactics Arena scenario clips (latest verified non-placeholder per scenario ID; Loop 89C first!)
     staged_arena_sids: set[str] = set()
     arena_only = [
         it for it in gallery_items
@@ -5893,25 +6000,6 @@ def build_static_site(
         key = it.get("src") or f"gal:{it.get('_safe_name') or lp.name}"
         sname = it.get("_safe_name") or lp.name
         priority_entries.append((key, lp, sname))
-
-    # Tier 2: Featured full-match replays + Walling & Wall-Punish showcase clips
-    loop_root = brain_dir / "scratch" / "loop"
-    wall_root = brain_dir / "scratch" / "walling_clips"
-    flagship_specs = [
-        ("showcase:h2h003", loop_root / "visuals_iter45/full_matches/full_h2h003_Mothman-P_vs_Mothman-P-Base.mp4", "feat_l45_h2h003_pvp.mp4"),
-        ("showcase:h2h006", loop_root / "visuals_iter45/full_matches/full_h2h006_Mothman-T_vs_Mothman-Z-Base.mp4", "feat_l45_h2h006_tvz.mp4"),
-        ("showcase:m074", loop_root / "visuals_iter45/full_matches/full_m074_Mothman-T_vs_who.mp4", "feat_l45_m074_tvt_who.mp4"),
-        ("showcase:h2h002", loop_root / "visuals_iter45/full_matches/full_h2h002_Mothman-T_vs_Mothman-T-Base.mp4", "feat_l45_h2h002_tvt.mp4"),
-        ("wall:terran_main_ramp", wall_root / "wall_terran_main_ramp.mp4", "wall_terran_main_ramp.mp4"),
-        ("wall:protoss_main_ramp", wall_root / "wall_protoss_main_ramp.mp4", "wall_protoss_main_ramp.mp4"),
-        ("wall:protoss_nat_choke", wall_root / "wall_protoss_nat_choke.mp4", "wall_protoss_nat_choke.mp4"),
-        ("punish:zerg_open_wall", wall_root / "punish_zerg_open_wall.mp4", "punish_zerg_open_wall.mp4"),
-        ("punish:protoss_adept_shade", wall_root / "punish_protoss_adept_shade.mp4", "punish_protoss_adept_shade.mp4"),
-        ("punish:terran_wall_break", wall_root / "punish_terran_wall_break.mp4", "punish_terran_wall_break.mp4"),
-    ]
-    for fkey, fp, fname in flagship_specs:
-        if fp.is_file() and not _is_placeholder_arena_clip(fp):
-            priority_entries.append((fkey, fp, fname))
 
     # Tier 3: Scan markdown reports for embedded MP4 URLs
     rewrite_md = make_path_rewriter(
@@ -5984,23 +6072,36 @@ def build_static_site(
         for bf in sorted(base_layout_src.glob("base_layout_*.jpg")):
             shutil.copy2(bf, media_out / bf.name)
 
-    # Extract key editorial diagram stills from staged 3D SC2 videos (idempotent)
+    # Extract key editorial diagram stills from highest-loop staged 3D SC2 videos (auto-updates to Release #29)
     diagram_extracts = [
         (
-            "l62_arena_sc2-ab-p08-warp-prism-phasing-mode-deploy.mp4",
+            "sc2-ab-p08-warp-prism-phasing-mode-deploy",
             "diagram_prism_layering.jpg",
             ["-ss", "3.5"],
         ),
         (
-            "l60_arena_sc2-nc-16-queen-creep-tumor-highway-and-pillar-vision.mp4",
+            "sc2-nc-16-queen-creep-tumor-highway-and-pillar-vision",
             "diagram_zerg_creep_spread.jpg",
             ["-sseof", "-1.5"],
         ),
     ]
-    for src_mp4_name, dst_jpg_name, seek_args in diagram_extracts:
-        src_mp4 = media_out / src_mp4_name
+    for sid_pat, dst_jpg_name, seek_args in diagram_extracts:
+        cands = sorted(
+            media_out.glob(f"*_arena_{sid_pat}.mp4"),
+            key=lambda p: (
+                int(re.match(r"l(\d+)_", p.name).group(1)) if re.match(r"l(\d+)_", p.name) else 0,
+                p.stat().st_mtime,
+            ),
+            reverse=True,
+        )
+        src_mp4 = cands[0] if cands else None
         dst_jpg = media_out / dst_jpg_name
-        if src_mp4.is_file() and not dst_jpg.is_file():
+        need_extract = (
+            src_mp4 is not None
+            and src_mp4.is_file()
+            and (not dst_jpg.is_file() or src_mp4.stat().st_mtime > dst_jpg.stat().st_mtime)
+        )
+        if need_extract and src_mp4 is not None:
             try:
                 subprocess.run(
                     [
@@ -6026,7 +6127,7 @@ def build_static_site(
     # Rewrite gallery items to use same-origin playable MP4s & JPG posters, stripping private local keys
     # Never emit links to unpublished GitHub Release tags (> media-iter51 when self-hosted via --skip-media).
     def _is_unpublished_release_url(url: str) -> bool:
-        m_rel = re.search(r"/releases/download/media-iter(\d+)\b", str(url or ""))
+        m_rel = re.search(r"/releases/download/media-iter(\d+)[a-z]?(?:-matches)?\b", str(url or ""))
         return bool(m_rel and int(m_rel.group(1)) > 51)
 
     clean_gallery_items: List[Dict[str, Any]] = []

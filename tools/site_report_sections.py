@@ -827,17 +827,24 @@ def load_rich_report_telemetry(
             m_p = re.search(r"pass(\d+)", low)
             return int(m_p.group(1)) if m_p else 0
 
+        def _arena_dir_loop_num(name: str) -> int:
+            m_it = re.search(r"(?:iter(\d+)[a-z]?_arena|arena_iter(\d+)[a-z]?)$", name.lower())
+            if not m_it:
+                return 0
+            return int(m_it.group(1) or m_it.group(2) or 0)
+
         iter_arena_dirs = sorted(
-            (d for d in loop_scratch.glob("iter*_arena") if d.is_dir()),
-            key=lambda p: int(re.search(r"iter(\d+)_arena$", p.name).group(1))
-            if re.search(r"iter(\d+)_arena$", p.name)
-            else 0,
+            (
+                d
+                for d in loop_scratch.iterdir()
+                if d.is_dir() and _arena_dir_loop_num(d.name) > 0
+            ),
+            key=lambda p: (_arena_dir_loop_num(p.name), p.name),
         )
         for adir in iter_arena_dirs:
-            m_it = re.search(r"iter(\d+)_arena$", adir.name)
-            if not m_it:
+            alnum = _arena_dir_loop_num(adir.name)
+            if alnum <= 0:
                 continue
-            alnum = int(m_it.group(1))
             pass_files = sorted(
                 adir.glob("*.json"),
                 key=lambda p: (_arena_pass_rank(p.name), p.stat().st_mtime),
@@ -857,7 +864,8 @@ def load_rich_report_telemetry(
                 if alnum >= out["arena3"].get("loop_num", 0):
                     out["arena3"]["loop_num"] = alnum
                 pdata_summ = pdata.get("summary") or {}
-                if "core" in low_name and int(pdata_summ.get("total", 0) or 0) >= 60:
+                n_in_pass = int(pdata_summ.get("total", len(sc_list)) or len(sc_list))
+                if ("core" in low_name or "pass1_tactics" in low_name) and n_in_pass >= 60:
                     dw_t = int(pdata_summ.get("mothman_wins", pdata_summ.get("wins", 0)) or 0)
                     dl_t = int(pdata_summ.get("p2_wins", pdata_summ.get("losses", 0)) or 0)
                     dd_t = int(pdata_summ.get("draws", 0) or 0)
@@ -865,7 +873,7 @@ def load_rich_report_telemetry(
                     out["arena3"]["dummy_trade"] = float(
                         pdata_summ.get("agg_trade_ratio", pdata_summ.get("trade_ratio", 0.0)) or 0.0
                     )
-                elif "all" in low_name and int(pdata_summ.get("total", 0) or 0) >= 200:
+                elif "all" in low_name and n_in_pass >= 200:
                     aw_t = int(pdata_summ.get("mothman_wins", pdata_summ.get("wins", 0)) or 0)
                     al_t = int(pdata_summ.get("p2_wins", pdata_summ.get("losses", 0)) or 0)
                     ad_t = int(pdata_summ.get("draws", 0) or 0)
@@ -928,7 +936,7 @@ def load_rich_report_telemetry(
                     b_tot = b["wins"] + b["losses"] + b["draws"]
                     cat_tot = int((cat_catalog.get(c) or {}).get("total", 0) or 0)
                     is_full_cat = 1 if (cat_tot <= 0 or b_tot >= cat_tot) else 0
-                    cand_rank = (is_full_cat, alnum, pnum, b_tot)
+                    cand_rank = (is_full_cat, alnum, b_tot, pnum)
                     if cand_rank >= d_by_cat_rank.get(c, (-1, -1, -1, -1)):
                         d_by_cat_rank[c] = cand_rank
                         d_by_cat[c] = b
@@ -1986,133 +1994,132 @@ def render_video_element(
 def render_loop_diagram_section(rich: Dict[str, Any], section_num: str = "Section 2") -> str:
     lp = rich["live_perf"]
     a3 = rich["arena3"]
-    peak_note = (
-        f" · Loop {a3['peak_loop_num']} peak: {a3['peak_dummy_rec']} ({a3['peak_dummy_trade']:.2f}×)"
-        if a3.get("peak_loop_num") and a3["peak_loop_num"] != a3["loop_num"]
-        else ""
-    )
+    cb = rich.get("current_build") or {}
+    live_ship_num = int(cb.get("live_ship_num") or cb.get("ship_num") or 29)
     nodes = [
         {
             "id": "live",
-            "title": "1. Live & Practice Games",
-            "badge": "Step 1 · Replays",
+            "title": "1. Live & Practice Replays",
+            "badge": "Step 1 · Telemetry",
             "what": (
-                "Twelve Mothman bots play continuously on AI Arena and across local practice batches. "
-                "Every replay is parsed into minute-by-minute worker counts, army values, expansion timings, and fault flags."
+                "Twelve active Mothman bots (v1 long-running macro, v2 current-season macro, and Version C early-pressure) "
+                "play continuously on AI Arena alongside local benchmark streams. Every replay is parsed into worker counts, "
+                "army values, concave geometry, gas-starvation flags, and 7-dimension belief checkpoints."
             ),
             "why": (
-                "Win rate bounces around over ten-game samples. Recording economy curves and fault flags "
-                "catches silent bugs, such as production stalling mid-game, even in matches Mothman wins."
+                "Raw win rate bounces over small samples. Logging minute-by-minute economy curves, battle geometry, "
+                "and fault flags exposes silent regressions even in games Mothman wins."
             ),
-            "metric": f"{lp['prod_replays']} public AI Arena matches · 0 crashes across recent live builds",
+            "metric": f"{lp['prod_replays']} public AI Arena replays · {lp['total_replays']:,} total indexed matches",
         },
         {
             "id": "forensics",
-            "title": "2. Review Why Games Were Lost",
+            "title": "2. Automated Replay Forensics",
             "badge": "Step 2 · Diagnosis",
             "what": (
-                "We inspect the worst live and local losses along their match timelines to separate bad luck "
-                "from repeatable bot mistakes, such as expanding late, building the wrong counter unit, or chasing kiting workers."
+                "Automated replay analyzers inspect the worst live and local losses along their match timelines: "
+                "fog-of-war belief accuracy, gas-rich mineral stalls, siege-line standoffs, and worker-rush pulls."
             ),
             "why": (
-                "Starting from specific replays keeps us from guessing. Replay logs showed that dead Zerg buildings "
-                "spawned Broodlings that tricked Terran into building 13 Vikings against a ground army."
+                "Starting from replay evidence isolates repeatable game-physics or architectural faults instead of guessing, "
+                "and prevents brittle patches tuned to a single opponent or map."
             ),
-            "metric": "Every code change targets a general bug seen in replays, never a hardcoded opponent name",
+            "metric": "Zero opponent-name or map-name hardcoding · Every change derives from SC2 physics or pro data",
         },
         {
             "id": "code",
-            "title": "3. Code Fixes",
-            "badge": "Step 3 · Implementation",
+            "title": "3. Layered Fixes & Generality Audit",
+            "badge": "Step 3 · Gate 0.5",
             "what": (
-                "Separate coding passes update three non-overlapping parts of the codebase: economy and enemy-tech rules, "
-                "squad control in fights, and building placement plus command filtering."
+                "Each change lands inside the strict 5-layer downward architecture (perception, 7-dimension belief, "
+                "declarative macro and escrow, operation control, tactical micro, and wire governor) and must pass "
+                "our automated generality and layering audit before any test runs."
             ),
             "why": (
-                "Keeping economy scoring, unit control, and map geometry in separate files prevents merge conflicts "
-                "and keeps spending logic untangled from low-level movement code."
+                "Enforcing single-authority escrow, zero hardcoded APM tiers, shared Layer 1 perception, and "
+                "struct ABI parity stops duplicate valves and monolith drift before code ever compiles."
             ),
-            "metric": "Economy & scouting · Squad control · Building placement & command filter",
+            "metric": "0 generality hits · 0 hardcoded APM tiers · 7/7 belief dimensions & Layer 1 perception wired",
         },
         {
             "id": "verify",
-            "title": "4. Fast Unit Tests",
-            "badge": "Step 4 · 2 min",
+            "title": "4. Fast CPU Regression & Formal Checks",
+            "badge": "Step 4 · Gate 1 (CPU)",
             "what": (
-                "Before launching StarCraft II, the build compiles and runs fast unit tests covering build-order math, "
-                "unit control edge cases, command encoding, and whether spending rules ever deadlock on pro replay states."
+                "Before launching StarCraft II containers, the candidate compiles into an isolated temporary bytecode "
+                "directory and runs Racket unit suites, strict wire-reject tactics checks, patch-resilience suites, "
+                "and SMV formal deadlock proofs."
             ),
             "why": (
-                "Catching a broken limit or crash in two minutes of CPU tests avoids wasting half an hour "
-                "running full StarCraft II games on a broken build."
+                "Catching a broken invariant, rejected command, or spending deadlock in minutes on CPU keeps broken "
+                "candidates out of the StarCraft II evaluation queue and leaves zero compiled artifacts in the repo."
             ),
-            "metric": "Runs in 2 minutes on CPU · Blocks invalid game commands and spending deadlocks",
+            "metric": "Isolated CPU compile · Unit suites, strict tactics harness & SMV formal checks",
         },
         {
-            "id": "arena",
-            "title": "5. Combat Drills",
-            "badge": "Step 5 · 25 sec per drill",
+            "id": "daemon",
+            "title": "5. CoW Snapshot & Background Daemon",
+            "badge": "Step 5 · Zero-Lock Eval",
             "what": (
-                f"The bot plays {a3['fast_core']} short combat and harassment scenarios inside the StarCraft II engine, "
-                "testing detector sniping, Stalker Blink, Widow Mine drops, worker-rush defense, and spellcasters "
-                "against a scripted AI and against itself."
+                "Verified candidates freeze onto an immutable Btrfs Copy-on-Write snapshot with precompiled bytecode. "
+                "Our continuous background daemon streams 84 ladder matches across 4 ladder workers and 410 real-SC2 "
+                "tactical drills on a dedicated tactics worker (nice -n 10, 9-second stagger, 720-second timeout)."
             ),
             "why": (
-                "Full ladder games take ten minutes to reach one fight. Twenty-second scenarios let us test "
-                "a combat change and watch the video clip right away."
+                "Running containers against immutable snapshots eliminates repository locks completely: active "
+                "development continues on fresh Jujutsu changes while full 84-match and 410-drill evaluations stream."
             ),
-            "metric": (
-                f"Loop {a3['loop_num']} core drills: {a3['dummy_rec']} ({a3['dummy_trade']:.2f}× trade) vs. scripted AI"
-                f"{peak_note}"
-            ),
+            "metric": "4 ladder + 1 tactics workers · 84 matches + 410 real-SC2 drills · Zero coding lock",
         },
         {
-            "id": "bench",
-            "title": "6. Head-to-Head Gate & 84-Game Benchmark",
+            "id": "promote",
+            "title": "6. Zero-Rerun Export & 5-ELF Smoke",
             "badge": "Step 6 · Release Gate",
             "what": (
-                "Every candidate first plays a 6- to 12-game head-to-head set (about 2 to 5 minutes) against the build currently live on AI Arena. "
-                "Only builds that beat or clear the live bot run the 30-minute, 84-game benchmark against 14 regular practice bots, "
-                "12 held-out bots, and self-play."
+                "Completed daemon shards export directly into canonical scorecards with zero duplicate simulation. "
+                "Candidates that beat the live bot head-to-head and clear the 14 Core + 12 held-out benchmark "
+                "compile into five standalone Linux BotZips (Z, T, P, X, and XC) for a real StarCraft II smoke check."
             ),
             "why": (
-                "That 2-minute head-to-head match caught all 8 regressed builds before they reached the ladder, "
-                "and running it first spares 30 minutes of simulation whenever a candidate regresses."
+                "Zero-rerun export removes hours of redundant benchmarking, while testing the exact compiled "
+                "standalone binaries verifies startup, step latency, and zero errors before live upload."
             ),
-            "metric": "8 bad builds held back before shipping · 12 held-out bots check for overfitting",
+            "metric": "Zero-rerun scorecard export · 5/5 compiled standalone BotZips verified (14.56 ms avg step)",
         },
         {
             "id": "ship",
-            "title": "7. Package & Deploy to AI Arena",
-            "badge": "Step 7 · Release",
+            "title": "7. 12-Bot Deploy & Public Report",
+            "badge": "Step 7 · Live Release",
             "what": (
-                "Builds that beat the live bot and hold up across the 84-game benchmark compile into four standalone Linux bot packages, "
-                "run a 4-game smoke check in StarCraft II, and upload to AI Arena."
+                "Passing packages deploy across all twelve live AI Arena accounts (four v1 macro, four v2 macro, "
+                "and four Version C early-pressure bots). Post-deploy matches are checked for zero crashes, and "
+                "this public report clears an independent editorial and Playwright visual QA review before publish."
             ),
             "why": (
-                "A new version only replaces the ladder bot after beating it directly and clearing the full practice pool without crashes."
+                "Verifying every live account after upload and auditing report figures against raw telemetry keeps "
+                "the ladder fleet crash-free and the public numbers honest."
             ),
-            "metric": f"{int((rich.get('current_build') or {}).get('live_ship_num') or 15)} live releases shipped across 8 AI Arena bots",
+            "metric": f"{live_ship_num} live releases shipped across 12 AI Arena bots (v1, v2 & Version C)",
         },
         {
             "id": "flywheel",
-            "title": "Reviewing Build & Test Logs",
+            "title": "Continuous Flywheel Telemetry",
             "badge": "Process Check",
             "what": (
-                "After each pass, a script summarizes how long coding, testing, and benchmarking took "
-                "and flags subsystems that were edited repeatedly across back-to-back runs."
+                "Every run appends timing, anomaly, and outcome telemetry to our campaign log across 111 logged runs "
+                "and 29 live releases, and highlights repeat-edit hotspots and slow pipeline stages."
             ),
             "why": (
-                "Checking Loops 34–47 showed we had been running the 30-minute benchmark before the 2-minute head-to-head check "
-                "that caught every bad build, wasting over three hours of simulation time."
+                "Reviewing process bottlenecks drove the shift from blocking 30-minute sequential benchmarks "
+                "to immutable-snapshot continuous background evaluation with zero-rerun promotion."
             ),
-            "metric": "Swapped the 2-minute head-to-head check ahead of the 30-minute benchmark in Loop 48",
+            "metric": f"111 logged runs · {live_ship_num} shipped releases · Continuous background evaluation",
         },
     ]
     nodes_json = json.dumps(nodes, ensure_ascii=False).replace("</", "<\\/")
 
     loop_svg = f"""
-<svg viewBox="0 0 760 445" class="diagram-svg" id="loop-svg" role="img" aria-label="Seven-step testing and release cycle diagram">
+<svg viewBox="0 0 760 445" class="diagram-svg" id="loop-svg" role="img" aria-label="Seven-step continuous evaluation and release cycle diagram">
   <defs>
     <marker id="arr-outer" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
       <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#8C877A" />
@@ -2126,77 +2133,77 @@ def render_loop_diagram_section(rich: Dict[str, Any], section_num: str = "Sectio
   <ellipse cx="380" cy="224" rx="286" ry="172" fill="none" stroke="#E5E1D6" stroke-width="1.5" stroke-dasharray="4,4" />
 
   <!-- Clockwise outer arrows -->
-  <path d="M 465 56 Q 528 62 558 84" fill="none" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-outer)" />
+  <path d="M 476 56 Q 528 62 558 84" fill="none" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-outer)" />
   <path d="M 656 146 Q 674 176 666 206" fill="none" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-outer)" />
-  <path d="M 636 274 Q 618 308 586 330" fill="none" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-outer)" />
-  <path d="M 480 378 L 456 382" fill="none" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-outer)" />
-  <path d="M 304 382 L 278 378" fill="none" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-outer)" />
+  <path d="M 636 274 Q 618 308 592 330" fill="none" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-outer)" />
+  <path d="M 490 378 L 466 382" fill="none" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-outer)" />
+  <path d="M 296 382 L 270 378" fill="none" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-outer)" />
   <path d="M 152 332 Q 116 286 112 228" fill="none" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-outer)" />
-  <path d="M 156 144 Q 204 82 282 60" fill="none" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-outer)" />
+  <path d="M 156 144 Q 204 82 280 60" fill="none" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-outer)" />
 
   <!-- Process check dashed arrows -->
   <path d="M 380 348 L 380 288" fill="none" stroke="#C4633E" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arr-fw)" />
-  <text x="388" y="324" fill="#A34E2E" font-size="10.5" font-weight="600">Run timings</text>
+  <text x="388" y="324" fill="#A34E2E" font-size="10.5" font-weight="600">Shard metrics</text>
   <path d="M 462 184 Q 504 162 532 146" fill="none" stroke="#C4633E" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arr-fw)" />
   <path d="M 298 258 Q 252 292 224 326" fill="none" stroke="#C4633E" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arr-fw)" />
-  <text x="200" y="286" fill="#A34E2E" font-size="10.5" font-weight="600">Gate order</text>
+  <text x="200" y="286" fill="#A34E2E" font-size="10.5" font-weight="600">Zero-rerun</text>
 
-  <!-- Node 0: Top Center (Live Games) -->
-  <g class="svg-node is-active" data-loop-idx="0" tabindex="0" role="button" aria-label="1. Live and Practice Games">
-    <rect x="288" y="20" width="184" height="62" rx="10" class="node-bg" />
-    <text x="380" y="44" text-anchor="middle" class="node-title">1. Live &amp; Practice Games</text>
-    <text x="380" y="63" text-anchor="middle" class="node-sub">AI Arena + local matches</text>
+  <!-- Node 0: Top Center -->
+  <g class="svg-node is-active" data-loop-idx="0" tabindex="0" role="button" aria-label="1. Live and Practice Replays">
+    <rect x="284" y="20" width="192" height="62" rx="10" class="node-bg" />
+    <text x="380" y="44" text-anchor="middle" class="node-title">1. Live &amp; Practice Replays</text>
+    <text x="380" y="63" text-anchor="middle" class="node-sub">12 AI Arena bots + local</text>
   </g>
 
-  <!-- Node 1: Top Right (Review Losses) -->
-  <g class="svg-node" data-loop-idx="1" tabindex="0" role="button" aria-label="2. Review Losses">
-    <rect x="536" y="84" width="182" height="62" rx="10" class="node-bg" />
-    <text x="627" y="108" text-anchor="middle" class="node-title">2. Review Losses</text>
-    <text x="627" y="127" text-anchor="middle" class="node-sub">Find repeatable bugs</text>
+  <!-- Node 1: Top Right -->
+  <g class="svg-node" data-loop-idx="1" tabindex="0" role="button" aria-label="2. Replay Forensics">
+    <rect x="536" y="84" width="184" height="62" rx="10" class="node-bg" />
+    <text x="628" y="108" text-anchor="middle" class="node-title">2. Replay Forensics</text>
+    <text x="628" y="127" text-anchor="middle" class="node-sub">Belief, economy &amp; concaves</text>
   </g>
 
-  <!-- Node 2: Mid Right (Code Fixes) -->
-  <g class="svg-node" data-loop-idx="2" tabindex="0" role="button" aria-label="3. Code Fixes">
-    <rect x="562" y="210" width="182" height="62" rx="10" class="node-bg" />
-    <text x="653" y="234" text-anchor="middle" class="node-title">3. Code Fixes</text>
-    <text x="653" y="253" text-anchor="middle" class="node-sub">Economy · Combat · Walls</text>
+  <!-- Node 2: Mid Right -->
+  <g class="svg-node" data-loop-idx="2" tabindex="0" role="button" aria-label="3. Layered Fixes and Audit">
+    <rect x="556" y="210" width="190" height="62" rx="10" class="node-bg" />
+    <text x="651" y="234" text-anchor="middle" class="node-title">3. Layered Fixes &amp; Audit</text>
+    <text x="651" y="253" text-anchor="middle" class="node-sub">5-layer DAG + generality check</text>
   </g>
 
-  <!-- Node 3: Bottom Right (Fast Unit Tests) -->
-  <g class="svg-node" data-loop-idx="3" tabindex="0" role="button" aria-label="4. Fast Unit Tests">
-    <rect x="484" y="336" width="182" height="62" rx="10" class="node-bg" />
-    <text x="575" y="360" text-anchor="middle" class="node-title">4. Fast Unit Tests</text>
-    <text x="575" y="379" text-anchor="middle" class="node-sub">Compile &amp; logic checks (2m)</text>
+  <!-- Node 3: Bottom Right -->
+  <g class="svg-node" data-loop-idx="3" tabindex="0" role="button" aria-label="4. CPU Regression and SMV">
+    <rect x="494" y="336" width="184" height="62" rx="10" class="node-bg" />
+    <text x="586" y="360" text-anchor="middle" class="node-title">4. CPU Tests &amp; SMV</text>
+    <text x="586" y="379" text-anchor="middle" class="node-sub">Isolated compile &amp; unit suites</text>
   </g>
 
-  <!-- Node 4: Bottom Center (Combat Drills) -->
-  <g class="svg-node" data-loop-idx="4" tabindex="0" role="button" aria-label="5. Combat Drills">
+  <!-- Node 4: Bottom Center -->
+  <g class="svg-node" data-loop-idx="4" tabindex="0" role="button" aria-label="5. CoW Snapshot Daemon">
     <rect x="298" y="354" width="164" height="62" rx="10" class="node-bg" />
-    <text x="380" y="378" text-anchor="middle" class="node-title">5. Combat Drills</text>
-    <text x="380" y="397" text-anchor="middle" class="node-sub">{a3['fast_core']} fast SC2 scenarios</text>
+    <text x="380" y="378" text-anchor="middle" class="node-title">5. CoW Eval Daemon</text>
+    <text x="380" y="397" text-anchor="middle" class="node-sub">84 matches + 410 drills</text>
   </g>
 
-  <!-- Node 5: Bottom Left (Beat Live Bot -> 84 Games) -->
-  <g class="svg-node" data-loop-idx="5" tabindex="0" role="button" aria-label="6. Beat Live Bot then 84 Games">
-    <rect x="76" y="336" width="204" height="62" rx="10" class="node-bg" />
-    <text x="178" y="360" text-anchor="middle" class="node-title">6. Beat Live Bot → 84 Games</text>
-    <text x="178" y="379" text-anchor="middle" class="node-sub">2m gate before 30m bench</text>
+  <!-- Node 5: Bottom Left -->
+  <g class="svg-node" data-loop-idx="5" tabindex="0" role="button" aria-label="6. Export and ELF Smoke">
+    <rect x="68" y="336" width="198" height="62" rx="10" class="node-bg" />
+    <text x="167" y="360" text-anchor="middle" class="node-title">6. Export &amp; 5-ELF Smoke</text>
+    <text x="167" y="379" text-anchor="middle" class="node-sub">Zero-rerun + 5 BotZips</text>
   </g>
 
-  <!-- Node 6: Top Left (Deploy to Ladder) -->
-  <g class="svg-node" data-loop-idx="6" tabindex="0" role="button" aria-label="7. Deploy to Ladder">
-    <rect x="34" y="150" width="176" height="68" rx="10" class="node-bg" />
-    <text x="122" y="177" text-anchor="middle" class="node-title">7. Deploy to Ladder</text>
-    <text x="122" y="196" text-anchor="middle" class="node-sub">8 bots (v1+v2) → AI Arena</text>
+  <!-- Node 6: Top Left -->
+  <g class="svg-node" data-loop-idx="6" tabindex="0" role="button" aria-label="7. Deploy 12 Bots">
+    <rect x="30" y="150" width="184" height="68" rx="10" class="node-bg" />
+    <text x="122" y="177" text-anchor="middle" class="node-title">7. Deploy &amp; Report</text>
+    <text x="122" y="196" text-anchor="middle" class="node-sub">12 bots (v1, v2, C) → Arena</text>
   </g>
 
-  <!-- Node 7: CENTER HUB (Process Check) -->
-  <g class="svg-node node-flywheel" data-loop-idx="7" tabindex="0" role="button" aria-label="Review build and test logs">
-    <rect x="260" y="176" width="240" height="106" rx="14" class="node-bg-fw" />
-    <text x="380" y="201" text-anchor="middle" class="node-kicker-fw">PROCESS CHECK</text>
-    <text x="380" y="223" text-anchor="middle" class="node-title">Review Build &amp; Test Logs</text>
-    <text x="380" y="243" text-anchor="middle" class="node-sub">Tracks slow steps &amp; repeat edits</text>
-    <text x="380" y="261" text-anchor="middle" class="node-sub">Moved 2m gate ahead of 30m bench</text>
+  <!-- Node 7: CENTER HUB -->
+  <g class="svg-node node-flywheel" data-loop-idx="7" tabindex="0" role="button" aria-label="Continuous Flywheel Telemetry">
+    <rect x="256" y="176" width="248" height="106" rx="14" class="node-bg-fw" />
+    <text x="380" y="201" text-anchor="middle" class="node-kicker-fw">CONTINUOUS FLYWHEEL</text>
+    <text x="380" y="223" text-anchor="middle" class="node-title">Zero-Lock Eval Pipeline</text>
+    <text x="380" y="243" text-anchor="middle" class="node-sub">111 logged runs · {live_ship_num} releases</text>
+    <text x="380" y="261" text-anchor="middle" class="node-sub">Immutable snapshots keep coding open</text>
   </g>
 </svg>
 """
@@ -2207,9 +2214,9 @@ def render_loop_diagram_section(rich: Dict[str, Any], section_num: str = "Sectio
   <div class="section-head">
     <h2 class="section-kicker">How We Test and Ship Changes</h2>
     <p class="section-intro">
-      Every update goes through the same seven-step check before reaching the live ladder.
-      After each pass, a script also checks our build and test logs to see where time was wasted
-      or which rules kept getting edited back and forth.
+      Every update clears a seven-step pipeline built around immutable Btrfs snapshots and a continuous background
+      evaluation daemon: generality and layering checks run first, isolated CPU tests and formal proofs verify invariants,
+      and full 84-match plus 410-drill evaluations stream in the background while active coding continues unlocked.
     </p>
   </div>
   <div class="interactive-panel">
@@ -2278,128 +2285,99 @@ def render_architecture_section(
     include_history_details: bool = False,
 ) -> str:
     lp = rich["live_perf"]
-    a3 = rich["arena3"]
     cb = rich.get("current_build") or {}
     t_sb = ((cb.get("by_race") or {}).get("Terran") or {}).get("ext", {}).get("sb", 2.3)
 
     pieces = {
         "sc2": {
             "title": "StarCraft II Engine (22.4 Steps / Sec)",
-            "badge": "Game State",
-            "what": "Every 45 milliseconds, StarCraft II sends everything visible on the map: our units, resources, building progress, and enemy units outside the fog of war.",
-            "connects": "Feeds the six state readers and executes the filtered command batch returned at the end of the step.",
-            "perf": f"{lp['avg_step_ms']:.2f} ms average bot step time (200 ms tournament limit) · 0 crashes on current build",
+            "badge": "Game State · 45 ms Tick",
+            "what": "Every 45 milliseconds, StarCraft II sends everything visible on the map: our units, resources, building progress, live game-data ability tables, and enemy units outside the fog of war.",
+            "connects": "Streams raw observations into Layer 1 Unified Frame Perception and executes the governed command batch returned by Layer 0 at the end of the step.",
+            "perf": "19.96 ms average / 35.9 ms p95 step time across 84 games (14.56 ms standalone ELF smoke vs. 200 ms tournament limit)",
         },
-        "econ": {
-            "title": "Economy & Supply",
-            "badge": "State Reader → Spending Queue",
-            "what": "Tracks minerals, gas, active workers per base, free supply, and resources already promised to workers walking to build sites.",
-            "connects": "Tells the spending queue what Mothman can afford right now, when supply is tight, and when a gas geyser has idle slots.",
-            "perf": f"Re-assigns empty gas geysers within 8 seconds · Terran supply-blocked {t_sb:.1f}% of match time",
+        "l1": {
+            "title": "Layer 1: Unified Frame Perception",
+            "badge": "Single O(N) Pass → Layers 1.5, 2, 3 & 4",
+            "what": "Performs one single O(N) scan per game frame to build an immutable snapshot: pre-classified ally and enemy unit partitions, O(1) type counts, 4.0-tile integer spatial grids, canonical town-hall perimeter threat signals, and Nydus or worker-rush alerts.",
+            "connects": "Passed once at frame entry through a zero-overhead Typed Racket bridge so Layers 1.5, 2, 3, and 4 all share the exact same battlefield state with zero duplicate raw-list scans.",
+            "perf": "~0.12 ms/frame on 200-supply armies · Shared across all macro, posture, and micro layers",
         },
-        "scout": {
-            "title": "Scouting & Memory",
-            "badge": "State Reader → Tech Inference & Combat",
-            "what": "Remembers enemy units and buildings after they duck back into the fog of war, along with how long each base location has gone unscouted.",
-            "connects": "Feeds sightings into enemy tech inference and tells combat squads where hidden bases or siege lines sit.",
-            "perf": "Tracks fog-of-war tile visibility so raiders clear hidden corners instead of stalling",
+        "l15": {
+            "title": "Layer 1.5: 7-Dimension Opponent World Model",
+            "badge": "Fog-of-War Belief → Layers 2, 3 & 4",
+            "what": "Infers hidden enemy state across seven dimensions: bases, gases, workers, income and unaccounted spend, production and imminent supply, army and threat, and upgrades, paired with Bayesian rush, proxy, and cloak posteriors.",
+            "connects": "Exposes structured opponent-belief signals consumed by Layer 2 macro planning, Layer 3 operation posture, and Layer 4 detection and defense modules while filtering out hallucinations and Broodlings.",
+            "perf": "0.86 upgrade F1 (88.6% precision, 83.6% recall across 673 checkpoints) · All 7 dimensions wired end-to-end",
         },
-        "mirror": {
-            "title": "Enemy Tech & Rush Inference",
-            "badge": "Inference → Spending & Combat",
-            "what": "Infers hidden tech and rushes from partial clues: an early Starport with a Tech Lab warns of cloaked Banshees, and 12 enemy workers crossing the map flags an all-in worker rush.",
-            "connects": "Sends counter requests (such as rushing detection or canceling a greedy expansion) to both the spending queue and squad control.",
-            "perf": "Filters out Sentry hallucinations and short-lived Broodlings so tech counters stay accurate",
+        "l2": {
+            "title": "Layer 2: Declarative Macro Plan & Single-Authority Escrow",
+            "badge": "Macro & Spending → Layer 0",
+            "what": "Declares what we want from pro-backed matchup build orders, Version C cheese playbooks, and reactive tech trees, while one single-authority mineral, gas, and larva escrow engine decides when to spend, save, expand, or pull excess gas workers.",
+            "connects": "Reads Layer 1 perception and Layer 1.5 opponent beliefs to issue conflict-free macro actions with zero escrow bypasses or parallel gas valves.",
+            "perf": f"Gas-surplus pullback cut gas-rich mineral starvation 76% (25% to 6%) · Terran supply-blocked {t_sb:.1f}%",
         },
-        "prodb": {
-            "title": "Pro Timing Targets",
-            "badge": "Benchmarks → Spending Queue",
-            "what": "Compares Mothman's worker count, base count, and gas timings against Grandmaster medians for the current matchup.",
-            "connects": "Raises the priority of workers or expansions whenever economy growth falls behind normal ladder pace.",
-            "perf": "Benchmarked per matchup from Grandmaster replays",
+        "l3": {
+            "title": "Layer 3: Unified Operation Controller",
+            "badge": "Single Posture Authority → Layer 4",
+            "what": "Acts as the sole authority for army operational posture: home defense, pre-arc hold, staging, flank rotation, commit push, or regroup retreat, guided by air-vs-ground siege-breaker parity, local fight odds, and a 112-frame home-threat holdover.",
+            "connects": "Consumes Layer 1 perception, Layer 1.5 enemy threat beliefs, and map geometry, then passes one unified posture plan down to Layer 4 tactical modules.",
+            "perf": "Zero parallel retreat flags · Own-territory defense never emits premature retreats",
         },
-        "fap": {
-            "title": "Fight Simulator",
-            "badge": "Simulation → Spending & Combat",
-            "what": "Runs a fast local check on nearby friendly and enemy squads, accounting for unit types, splash damage, high ground, and siege range.",
-            "connects": "Tells squads whether to press an attack, kite back, or retreat, and tells the spending queue when to stop droning and build army.",
-            "perf": "Stops outnumbered Stalkers from blinking onto sieged Tank lines",
+        "l4": {
+            "title": "Layer 4: Tactical Micro, Spellcasters & Transports",
+            "badge": "Pure Combat Execution → Layer 0",
+            "what": "Executes concave and ramp positioning, Stalker Blink and ranged kiting, targeted spellcasters (Storm, EMP, Matrix, Abduct, Fungal), transport and Nydus unload locks, cloaked-unit and detector safety, and multiprong raids.",
+            "connects": "Follows Layer 3 posture and reads Layer 1 spatial grids without making macro spend decisions, then submits typed combat orders to Layer 0.",
+            "perf": "61.0% pass rate across 295 tactical drills (180 of 295) · Spellcasters +19.0 percentage points in Release #29",
         },
-        "map": {
-            "title": "Map & Base Layout",
-            "badge": "Geometry → Spending & Combat",
-            "what": "Computes ramps, chokes, expansion pads, and mineral pockets from actual walking distances rather than compass directions, so layouts behave identically from north or south spawns.",
-            "connects": "Gives safe wall and building spots to the build queue and flank or retreat paths to combat squads.",
-            "perf": "Pathing-distance placement keeps north and south spawn win rates within 1.0 percentage point locally",
-        },
-        "prio": {
-            "title": "Build & Spending Queue (What to Build)",
-            "badge": "Decision → Arbiter",
-            "what": "Every tick, workers, supply buildings, expansions, tech, upgrades, and army units compete on one priority list. When an expensive item like a second Nexus (400 minerals) or Robotics Bay is almost affordable, it sets cash aside (\"escrow\") so cheaper units do not drain the bank first.",
-            "connects": "Turns all six state readers into ranked build and train proposals, then hands them to the Resource & Unit Arbiter.",
-            "perf": "Shared facility caps keep the build queue and unit executor aligned",
-        },
-        "micro": {
-            "title": "Squad & Multi-Prong Control (How to Fight)",
-            "badge": "Decision → Arbiter",
-            "what": "Controls army staging, concave arcs, synchronized multi-prong raids, base rotations, detector sniping, Blink kiting, transport drops, spellcasting, and worker defense against early rushes.",
-            "connects": "Uses scouting memory, hidden-tech clues, fight odds, and map geometry to propose unit and squad actions to the Resource & Unit Arbiter.",
-            "perf": "Concaves, multi-prong flanking, Warp Prism warp-ins, spellcasting, and rush defense",
-        },
-        "arbiter": {
-            "title": "Resource & Unit Arbiter",
-            "badge": "Coordination → Command Filter",
-            "what": "Owns the shared mineral, gas, larva, and unit-assignment ledger each frame so macro and combat modules never double-spend the same cash or pull the same unit in opposite directions. When gas savings stall a tech unit, it safely spends surplus minerals on army or production without draining reserved gas.",
-            "connects": "Resolves conflicts between Build & Spending Queue and Squad & Multi-Prong Control, feeds resource-starvation signals back to macro abilities, and passes approved orders to the Command Priority Filter.",
-            "perf": "Zero double-spent resources or conflicting unit leases per frame",
-        },
-        "apm": {
-            "title": "Command Priority Filter",
-            "badge": "Output → StarCraft II",
-            "what": "Sorts approved orders into four priority levels (1. Survival & Spells, 2. Combat Control, 3. Building & Training, 4. Routine Mining), drops duplicate clicks, and blocks lower-priority rules from overwriting urgent commands on the same unit.",
-            "connects": "Delivers one conflict-free command batch to StarCraft II every 45 milliseconds.",
-            "perf": f"{lp['wire_rejects']} rejected game commands · {lp['avg_step_ms']:.2f} ms average step time",
+        "l0": {
+            "title": "Layer 0: Native Protobuf Wire & Dynamic Command Governor",
+            "badge": "O(K log K) Output → StarCraft II",
+            "what": "Scores every candidate command by continuous value-per-event-cost with a live EMA budget reserve under a single max-APM cap (zero hardcoded APM tiers), enforces SC2 4.10 vs. 5.0+ ability availability, and drops redundant clicks.",
+            "connects": "Encodes approved Layer 2 macro and Layer 4 combat actions into one clean native protobuf batch delivered to StarCraft II every 45 milliseconds.",
+            "perf": f"{lp['wire_rejects']} rejected game commands across 84 games · Pure Racket standalone ELF (36.9 MB BotZip)",
         },
     }
 
     walkthroughs = {
         "explore": {
-            "label": "Inspect Parts",
-            "active": ["prio"],
-            "title": "Click any block on the diagram to see what it does",
+            "label": "Inspect Layers",
+            "active": ["l2"],
+            "title": "Click any layer on the diagram to see what it owns",
             "steps": [],
         },
         "macro": {
             "label": "Example: Taking a 2nd Base",
-            "active": ["sc2", "econ", "prodb", "map", "prio", "arbiter", "apm"],
-            "title": "How Mothman saves 400 minerals for a second Nexus at 1:30 without Stalkers spending the cash",
+            "active": ["sc2", "l1", "l15", "l2", "l0"],
+            "title": "How Mothman saves 400 minerals for a second Nexus at 1:30 without Stalkers draining the bank",
             "steps": [
-                "1. Economy & Supply sees 350 minerals and 20 Probes; Pro Timing Targets show Grandmasters take a second base around 1:33.",
-                "2. Build & Spending Queue ranks the second Nexus ahead of training another Stalker and requests a 400-mineral reservation.",
-                "3. Resource & Unit Arbiter locks those minerals aside while Map & Base Layout picks the natural expansion pad by walking distance.",
-                "4. Command Priority Filter sends the Build Nexus order at Priority 3 and locks that builder Probe so routine mining (Priority 4) cannot pull it back.",
+                "1. Layer 1 Unified Frame Perception captures 350 minerals, 20 Probes, and clear natural-choke perimeter signals in one O(N) pass.",
+                "2. Layer 1.5 Opponent World Model confirms low early-rush probability so expanding stays safe.",
+                "3. Layer 2 Declarative Macro Plan ranks Nexus #2 against pro timing targets, and the Single-Authority Escrow Engine reserves 400 minerals so cheaper Stalkers cannot spend the bank first.",
+                "4. Layer 0 Dynamic Command Governor schedules the Build Nexus command and locks the builder Probe so routine mining cannot pull it away.",
             ],
         },
         "rush": {
             "label": "Example: 15-Probe Rush",
-            "active": ["sc2", "scout", "mirror", "fap", "prio", "micro", "arbiter", "apm"],
-            "title": "How the bot responds when 15 enemy Probes rush the main base at 1:00",
+            "active": ["sc2", "l1", "l15", "l2", "l3", "l4", "l0"],
+            "title": "How the 5-layer engine responds when 15 enemy Probes rush the main base at 1:00",
             "steps": [
-                "1. Scouting & Memory counts 12+ enemy workers crossing the map, and Local Fight Odds flags immediate danger at home.",
-                "2. Hidden-Tech Clues flags an all-in worker rush, pausing expansions, extra Supply Depots, and gas mining.",
-                "3. Build & Spending Queue cancels unfinished expansions or gas buildings for a 75% refund and rushes the first defenders.",
-                "4. Squad & Multi-Prong Control pulls defending workers while keeping 3 to 4 mining, and the Arbiter + Command Filter lock those defenders at Priority 1.",
+                "1. Layer 1 Unified Frame Perception flags 12+ enemy workers crossing the map and entering the home town-hall perimeter.",
+                "2. Layer 1.5 Opponent World Model raises the all-in worker-rush posterior and alerts both macro and combat layers.",
+                "3. Layer 2 Escrow cancels unfinished greedy expansions or gas structures for a 75% refund and prioritizes immediate defenders.",
+                "4. Layer 3 Operation Controller locks posture to home defense, Layer 4 Tactical Micro clumps defending workers around the mineral line, and Layer 0 dispatches urgent combat commands ahead of routine mining.",
             ],
         },
         "cloak": {
             "label": "Example: Cloaked Banshee",
-            "active": ["sc2", "scout", "mirror", "prio", "micro", "arbiter", "apm"],
-            "title": "How the bot handles cloaked Banshees before they wipe a mineral line",
+            "active": ["sc2", "l1", "l15", "l2", "l3", "l4", "l0"],
+            "title": "How the engine handles cloaked Banshees before they wipe a mineral line",
             "steps": [
-                "1. Scouting & Memory spots a Starport with a Tech Lab (or workers taking invisible damage).",
-                "2. Hidden-Tech Clues flags a cloaked threat while ignoring false alarms like Sentry hallucinations.",
-                "3. Build & Spending Queue + Resource & Unit Arbiter reserve minerals and gas for detection (Observer, Spore Crawler, or Missile Turret) ahead of normal army.",
-                "4. Squad & Multi-Prong Control pulls workers away until detection arrives, then focus-fires the revealed Banshee at Priority 2.",
+                "1. Layer 1 Unified Frame Perception detects an enemy Starport with a Tech Lab or cloaked units damaging workers.",
+                "2. Layer 1.5 Opponent World Model latches the cloak threat posterior while filtering out Sentry hallucinations.",
+                "3. Layer 2 Declarative Macro Plan and Escrow reserve minerals and gas for detection (Observer, Spore Crawler, Missile Turret, or Raven) ahead of normal army.",
+                "4. Layer 3 holds home defense while Layer 4 Stealth Safety pulls exposed workers until detection reveals the Banshee, then focus-fires through Layer 0.",
             ],
         },
     }
@@ -2408,7 +2386,7 @@ def render_architecture_section(
     walks_json = json.dumps(walkthroughs, ensure_ascii=False).replace("</", "<\\/")
 
     arch_svg = """
-<svg viewBox="0 0 760 662" class="diagram-svg" id="arch-svg" role="img" aria-label="How the bot decides each frame: six game-state readers feeding build queue and squad control through a resource and unit arbiter into a command priority filter">
+<svg viewBox="0 0 760 648" class="diagram-svg" id="arch-svg" role="img" aria-label="Release 29 strict 5-layer downward architecture: StarCraft II feeds Layer 1 Unified Frame Perception and Layer 1.5 7-Dimension Opponent World Model into Layer 2 Macro Plan and Escrow, Layer 3 Operation Controller, Layer 4 Tactical Micro, and Layer 0 Native Protobuf Wire and Dynamic Command Governor">
   <defs>
     <marker id="arr-arch" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#8C877A" />
@@ -2421,143 +2399,109 @@ def render_architecture_section(
     </marker>
   </defs>
 
-  <!-- Right-side feedback loop arrow: Command Priority Filter -> StarCraft II -->
-  <path d="M 684 598 L 730 598 L 730 42 L 690 42" fill="none" stroke="#4A6B82" stroke-width="2.2" marker-end="url(#arr-ret)" />
-  <text x="742" y="320" text-anchor="middle" fill="#4A6B82" font-size="11" font-weight="600" transform="rotate(-90 742 320)">Filtered commands sent 22×/sec</text>
-
-  <!-- Left-side subtle feedback arrow: Arbiter -> Build & Spending Queue -->
-  <path d="M 30 482 L 10 482 L 10 365 L 26 365" fill="none" stroke="#C4633E" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arr-fb)" />
+  <!-- Right-side feedback loop arrow: Layer 0 Wire Governor -> StarCraft II -->
+  <path d="M 684 590 L 730 590 L 730 42 L 690 42" fill="none" stroke="#4A6B82" stroke-width="2.2" marker-end="url(#arr-ret)" />
+  <text x="742" y="316" text-anchor="middle" fill="#4A6B82" font-size="11" font-weight="600" transform="rotate(-90 742 316)">Governed protobuf commands 22×/sec</text>
 
   <!-- ROW 1: StarCraft II Engine -->
   <g class="svg-node arch-svg-node" data-arch-id="sc2" tabindex="0" role="button" aria-label="StarCraft II Engine">
     <rect x="30" y="14" width="654" height="56" rx="10" class="node-bg-dark" />
-    <text x="357" y="37" text-anchor="middle" fill="#FAF9F5" font-size="14" font-weight="600">StarCraft II Engine (every 45 ms)</text>
-    <text x="357" y="55" text-anchor="middle" fill="#D4D0C5" font-size="11.5">Visible units, resources, supply, and terrain</text>
+    <text x="357" y="37" text-anchor="middle" fill="#FAF9F5" font-size="14" font-weight="600">StarCraft II Engine (22.4 steps/sec · every 45 ms)</text>
+    <text x="357" y="55" text-anchor="middle" fill="#D4D0C5" font-size="11.5">Visible units, resources, supply, live ability tables, and fog-of-war terrain</text>
   </g>
 
-  <!-- Fan-out arrows from SC2 to Readers -->
-  <line x1="133" y1="70" x2="133" y2="106" stroke="#8C877A" stroke-width="1.8" marker-end="url(#arr-arch)" />
-  <line x1="357" y1="70" x2="357" y2="106" stroke="#8C877A" stroke-width="1.8" marker-end="url(#arr-arch)" />
-  <line x1="581" y1="70" x2="581" y2="106" stroke="#8C877A" stroke-width="1.8" marker-end="url(#arr-arch)" />
+  <line x1="357" y1="70" x2="357" y2="96" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-arch)" />
 
-  <!-- ROW 2: Six Game-State Readers -->
-  <rect x="20" y="92" width="674" height="176" rx="12" fill="#F4F2EA" stroke="#E0DCD0" stroke-width="1.2" />
-  <text x="34" y="108" fill="#7A7870" font-size="10.5" font-weight="600" letter-spacing="0.06em">SIX GAME-STATE READERS</text>
-
-  <g class="svg-node arch-svg-node" data-arch-id="econ" tabindex="0" role="button" aria-label="Economy and Supply reader">
-    <rect x="32" y="116" width="204" height="64" rx="8" class="node-bg" />
-    <text x="134" y="140" text-anchor="middle" class="node-title">Economy &amp; Supply</text>
-    <text x="134" y="159" text-anchor="middle" class="node-sub">Minerals, gas, workers, free supply</text>
-  </g>
-  <g class="svg-node arch-svg-node" data-arch-id="scout" tabindex="0" role="button" aria-label="Scouting and Memory reader">
-    <rect x="255" y="116" width="204" height="64" rx="8" class="node-bg" />
-    <text x="357" y="140" text-anchor="middle" class="node-title">Scouting &amp; Memory</text>
-    <text x="357" y="159" text-anchor="middle" class="node-sub">Seen enemies &amp; last-known positions</text>
-  </g>
-  <g class="svg-node arch-svg-node" data-arch-id="mirror" tabindex="0" role="button" aria-label="Hidden-Tech Clues">
-    <rect x="478" y="116" width="204" height="64" rx="8" class="node-bg-accent" />
-    <text x="580" y="140" text-anchor="middle" class="node-title">Hidden-Tech Clues</text>
-    <text x="580" y="159" text-anchor="middle" class="node-sub">Infers hidden tech &amp; early rushes</text>
-  </g>
-  <line x1="459" y1="148" x2="476" y2="148" stroke="#C4633E" stroke-width="1.8" marker-end="url(#arr-fb)" />
-
-  <g class="svg-node arch-svg-node" data-arch-id="prodb" tabindex="0" role="button" aria-label="Pro Timing Targets">
-    <rect x="32" y="192" width="204" height="64" rx="8" class="node-bg" />
-    <text x="134" y="216" text-anchor="middle" class="node-title">Pro Timing Targets</text>
-    <text x="134" y="235" text-anchor="middle" class="node-sub">Grandmaster worker, base &amp; gas curves</text>
-  </g>
-  <g class="svg-node arch-svg-node" data-arch-id="fap" tabindex="0" role="button" aria-label="Local Fight Odds">
-    <rect x="255" y="192" width="204" height="64" rx="8" class="node-bg" />
-    <text x="357" y="216" text-anchor="middle" class="node-title">Local Fight Odds</text>
-    <text x="357" y="235" text-anchor="middle" class="node-sub">Estimates whether nearby squads win</text>
-  </g>
-  <g class="svg-node arch-svg-node" data-arch-id="map" tabindex="0" role="button" aria-label="Map and Choke Geometry">
-    <rect x="478" y="192" width="204" height="64" rx="8" class="node-bg" />
-    <text x="580" y="216" text-anchor="middle" class="node-title">Map &amp; Choke Geometry</text>
-    <text x="580" y="235" text-anchor="middle" class="node-sub">Ramps, chokes &amp; safe building spots</text>
+  <!-- ROW 2: Layer 1 Unified Frame Perception -->
+  <g class="svg-node arch-svg-node" data-arch-id="l1" tabindex="0" role="button" aria-label="Layer 1 Unified Frame Perception">
+    <rect x="30" y="100" width="654" height="72" rx="10" class="node-bg" />
+    <text x="357" y="121" text-anchor="middle" class="node-kicker-fw">LAYER 1 · SINGLE O(N) PASS (~0.12 MS/FRAME)</text>
+    <text x="357" y="141" text-anchor="middle" class="node-title">Unified Frame Perception</text>
+    <text x="357" y="159" text-anchor="middle" class="node-sub">4.0-tile integer spatial grids, unit partitions, home-perimeter threat signals, zero-overhead Typed Racket bridge</text>
   </g>
 
-  <!-- Converging arrows from Readers into Decision Modules -->
-  <path d="M 160 268 L 160 314" fill="none" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-arch)" />
-  <path d="M 320 268 L 265 314" fill="none" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-arch)" />
-  <path d="M 394 268 L 450 314" fill="none" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-arch)" />
-  <path d="M 554 268 L 554 314" fill="none" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-arch)" />
-  <text x="150" y="297" text-anchor="end" fill="#7A7870" font-size="10.5">Spending &amp; counter signals</text>
-  <text x="566" y="297" fill="#7A7870" font-size="10.5">Threat &amp; target map</text>
+  <line x1="357" y1="172" x2="357" y2="198" stroke="#C4633E" stroke-width="2" marker-end="url(#arr-fb)" />
 
-  <!-- ROW 3: Two Parallel Decision Modules -->
-  <g class="svg-node arch-svg-node is-active" data-arch-id="prio" tabindex="0" role="button" aria-label="Build and Spending Queue">
-    <rect x="30" y="318" width="318" height="90" rx="10" class="node-bg" />
-    <text x="189" y="339" text-anchor="middle" class="node-kicker-fw">ECONOMY · WHAT TO BUILD</text>
-    <text x="189" y="359" text-anchor="middle" class="node-title">Build &amp; Spending Queue</text>
-    <text x="189" y="378" text-anchor="middle" class="node-sub">Scores workers, bases, tech &amp; units each tick;</text>
-    <text x="189" y="394" text-anchor="middle" class="node-sub">reserves cash for priority expansions and tech</text>
+  <!-- ROW 3: Layer 1.5 Opponent World Model -->
+  <g class="svg-node arch-svg-node" data-arch-id="l15" tabindex="0" role="button" aria-label="Layer 1.5 7-Dimension Opponent World Model">
+    <rect x="30" y="202" width="654" height="74" rx="10" class="node-bg-accent" />
+    <text x="357" y="223" text-anchor="middle" class="node-kicker-fw">LAYER 1.5 · FOG-OF-WAR BAYESIAN INFERENCE (0.86 UPGRADE F1)</text>
+    <text x="357" y="243" text-anchor="middle" class="node-title">7-Dimension Opponent World Model</text>
+    <text x="357" y="261" text-anchor="middle" class="node-sub">Bases, gases, workers, income/unaccounted spend, production/supply, army/threat, upgrades &amp; rush/cloak posteriors</text>
   </g>
 
-  <g class="svg-node arch-svg-node" data-arch-id="micro" tabindex="0" role="button" aria-label="Squad and Multi-Prong Control">
-    <rect x="366" y="318" width="318" height="90" rx="10" class="node-bg" />
-    <text x="525" y="339" text-anchor="middle" class="node-kicker-fw">COMBAT · HOW TO FIGHT</text>
-    <text x="525" y="359" text-anchor="middle" class="node-title">Squad &amp; Multi-Prong Control</text>
-    <text x="525" y="378" text-anchor="middle" class="node-sub">Staging, concaves, multi-prong flanks, base switches,</text>
-    <text x="525" y="394" text-anchor="middle" class="node-sub">spells, drops, and worker rush defense</text>
+  <!-- Branching downward arrows to Layer 2 (left) and Layer 3 (right) -->
+  <line x1="189" y1="276" x2="189" y2="310" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-arch)" />
+  <line x1="525" y1="276" x2="525" y2="310" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-arch)" />
+  <text x="178" y="298" text-anchor="end" fill="#7A7870" font-size="10.5">Economy &amp; tech signals</text>
+  <text x="536" y="298" fill="#7A7870" font-size="10.5">Threat &amp; siege signals</text>
+
+  <!-- ROW 4: Layer 2 (Left: Macro + Escrow) & Layer 3 (Right: Unified Operation Controller) -->
+  <g class="svg-node arch-svg-node is-active" data-arch-id="l2" tabindex="0" role="button" aria-label="Layer 2 Declarative Macro Plan and Single-Authority Escrow">
+    <rect x="30" y="314" width="318" height="198" rx="10" class="node-bg" />
+    <text x="189" y="338" text-anchor="middle" class="node-kicker-fw">LAYER 2 · SINGLE SPENDING AUTHORITY</text>
+    <text x="189" y="360" text-anchor="middle" class="node-title">Declarative Macro Plan</text>
+    <text x="189" y="380" text-anchor="middle" class="node-title">&amp; Escrow Engine</text>
+    <text x="189" y="406" text-anchor="middle" class="node-sub">9 macro build orders &amp; 18 Version C cheeses</text>
+    <text x="189" y="425" text-anchor="middle" class="node-sub">Pro timing baselines &amp; reactive tech DAGs</text>
+    <text x="189" y="444" text-anchor="middle" class="node-sub">Unified mineral, gas &amp; larva escrow</text>
+    <text x="189" y="463" text-anchor="middle" class="node-sub">Gas-surplus pullback (-76% starvation)</text>
+    <text x="189" y="489" text-anchor="middle" fill="#A34E2E" font-size="10.5" font-weight="600">Zero escrow bypasses or parallel valves</text>
   </g>
 
-  <!-- Arrows into Resource & Unit Arbiter -->
-  <line x1="189" y1="408" x2="189" y2="442" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-arch)" />
-  <line x1="525" y1="408" x2="525" y2="442" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-arch)" />
-  <text x="200" y="430" fill="#7A7870" font-size="10.5">Build &amp; train proposals</text>
-  <text x="536" y="430" fill="#7A7870" font-size="10.5">Squad &amp; spell proposals</text>
-
-  <!-- ROW 4: Resource & Unit Arbiter (NEW) -->
-  <g class="svg-node arch-svg-node" data-arch-id="arbiter" tabindex="0" role="button" aria-label="Resource and Unit Arbiter">
-    <rect x="30" y="446" width="654" height="68" rx="10" class="node-bg-accent" />
-    <text x="357" y="466" text-anchor="middle" class="node-kicker-fw">COORDINATION · SINGLE BUDGET &amp; UNIT LEDGER</text>
-    <text x="357" y="485" text-anchor="middle" class="node-title">Resource &amp; Unit Arbiter</text>
-    <text x="357" y="502" text-anchor="middle" class="node-sub">Prevents double-spending minerals, gas, larva, or combat units; spends surplus minerals safely when gas-blocked</text>
+  <g class="svg-node arch-svg-node" data-arch-id="l3" tabindex="0" role="button" aria-label="Layer 3 Unified Operation Controller">
+    <rect x="366" y="314" width="318" height="86" rx="10" class="node-bg" />
+    <text x="525" y="335" text-anchor="middle" class="node-kicker-fw">LAYER 3 · SOLE POSTURE AUTHORITY</text>
+    <text x="525" y="355" text-anchor="middle" class="node-title">Unified Operation Controller</text>
+    <text x="525" y="374" text-anchor="middle" class="node-sub">Home defense, staging, flanks &amp; siege parity</text>
+    <text x="525" y="390" text-anchor="middle" class="node-sub">112-frame home-threat holdover</text>
   </g>
 
-  <!-- Arrow Arbiter -> Command Priority Filter -->
-  <line x1="357" y1="514" x2="357" y2="548" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-arch)" />
-  <text x="369" y="536" fill="#7A7870" font-size="10.5">Approved conflict-free orders</text>
+  <line x1="525" y1="400" x2="525" y2="424" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-arch)" />
 
-  <!-- ROW 5: Command Priority Filter -->
-  <g class="svg-node arch-svg-node" data-arch-id="apm" tabindex="0" role="button" aria-label="Command Priority Filter">
-    <rect x="30" y="552" width="654" height="94" rx="10" class="node-bg" />
-    <text x="357" y="575" text-anchor="middle" class="node-title">Command Priority Filter</text>
-    <text x="357" y="593" text-anchor="middle" class="node-sub">Drops duplicate clicks so routine mining never overwrites urgent combat or survival orders</text>
-    <rect x="50" y="606" width="144" height="28" rx="5" fill="#FCECE6" stroke="#C4633E" stroke-width="1" />
-    <text x="122" y="624" text-anchor="middle" fill="#A34E2E" font-size="10.5" font-weight="600">1 · Survival &amp; Spells</text>
+  <!-- ROW 5 (Right): Layer 4 Tactical Micro, Spellcasters & Transports -->
+  <g class="svg-node arch-svg-node" data-arch-id="l4" tabindex="0" role="button" aria-label="Layer 4 Tactical Micro, Spellcasters and Transports">
+    <rect x="366" y="428" width="318" height="84" rx="10" class="node-bg" />
+    <text x="525" y="449" text-anchor="middle" class="node-kicker-fw">LAYER 4 · PURE COMBAT EXECUTION</text>
+    <text x="525" y="469" text-anchor="middle" class="node-title">Tactical Micro &amp; Spellcasters</text>
+    <text x="525" y="488" text-anchor="middle" class="node-sub">Concaves, Blink/kiting, spellcasters, drops,</text>
+    <text x="525" y="504" text-anchor="middle" class="node-sub">Nydus unload locks &amp; cloak/detector safety</text>
+  </g>
 
-    <rect x="206" y="606" width="144" height="28" rx="5" fill="#EEF3F6" stroke="#4A6B82" stroke-width="1" />
-    <text x="278" y="624" text-anchor="middle" fill="#355166" font-size="10.5" font-weight="600">2 · Combat Control</text>
+  <!-- Converging arrows into Layer 0 Wire Governor -->
+  <line x1="189" y1="512" x2="189" y2="544" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-arch)" />
+  <line x1="525" y1="512" x2="525" y2="544" stroke="#8C877A" stroke-width="2" marker-end="url(#arr-arch)" />
+  <text x="200" y="534" fill="#7A7870" font-size="10.5">Macro &amp; build orders</text>
+  <text x="536" y="534" fill="#7A7870" font-size="10.5">Combat, spell &amp; drop orders</text>
 
-    <rect x="362" y="606" width="144" height="28" rx="5" fill="#F4F2EA" stroke="#B5B0A3" stroke-width="1" />
-    <text x="434" y="624" text-anchor="middle" fill="#4A4945" font-size="10.5" font-weight="600">3 · Building &amp; Training</text>
-
-    <rect x="518" y="606" width="144" height="28" rx="5" fill="#FAF9F5" stroke="#D5D1C5" stroke-width="1" />
-    <text x="590" y="624" text-anchor="middle" fill="#7A7870" font-size="10.5" font-weight="600">4 · Routine Mining</text>
+  <!-- ROW 6: Layer 0 Native Protobuf Wire & Dynamic Command Governor -->
+  <g class="svg-node arch-svg-node" data-arch-id="l0" tabindex="0" role="button" aria-label="Layer 0 Native Protobuf Wire and Dynamic Command Governor">
+    <rect x="30" y="548" width="654" height="84" rx="10" class="node-bg" />
+    <text x="357" y="569" text-anchor="middle" class="node-kicker-fw">LAYER 0 · NATIVE PROTOBUF WIRE &amp; O(K LOG K) GOVERNOR</text>
+    <text x="357" y="589" text-anchor="middle" class="node-title">Dynamic Command Governor (Zero Hardcoded APM Tiers)</text>
+    <text x="357" y="608" text-anchor="middle" class="node-sub">Continuous value-per-event-cost scheduling, live EMA budget reserve, SC2 4.10 vs. 5.0+ ability gating &amp; 0 wire rejects</text>
   </g>
 </svg>
 """
 
-    init_p = pieces["prio"]
+    init_p = pieces["l2"]
     history_block = render_economy_stalls_history_details() if include_history_details else ""
     return f"""
 <section class="section-rule wide-col" id="architecture-section">
   <div class="section-head">
     <h2 class="section-kicker">How the Bot Decides Each Frame</h2>
     <p class="section-intro">
-      Every 45 milliseconds, StarCraft II sends the current map state. Six independent readers digest economy,
-      scouting, hidden-tech clues, pro timing targets, local fight odds, and map geometry, then feed two modules:
-      one scores <strong>what to build</strong> and the other directs <strong>how squads fight</strong>.
-      A shared <strong>Resource &amp; Unit Arbiter</strong> prevents double-spending or conflicting unit orders
-      before the <strong>Command Priority Filter</strong> sends one clean batch back to the game.
+      Release #29 runs a strict five-layer downward architecture in pure Typed and Untyped Racket, compiled to an
+      untethered standalone Linux executable (36.9 MB BotZip, 19.96 ms average / 35.9 ms p95 step time across 84 games)
+      that powers all twelve live AI Arena accounts. Every 45 milliseconds, a single O(N) perception pass feeds
+      seven-dimension opponent inference, single-authority macro escrow, unified operation posture, tactical micro,
+      and an O(K log K) dynamic command governor with zero hardcoded APM tiers.
     </p>
   </div>
 
   <div class="interactive-panel">
     <div class="walk-bar" role="tablist" aria-label="Frame decision examples">
-      <button type="button" class="cat-pill is-active" data-walk-id="explore">Inspect Parts</button>
+      <button type="button" class="cat-pill is-active" data-walk-id="explore">Inspect Layers</button>
       <button type="button" class="cat-pill" data-walk-id="macro">Example: Taking a 2nd Base</button>
       <button type="button" class="cat-pill" data-walk-id="rush">Example: 15-Probe Rush</button>
       <button type="button" class="cat-pill" data-walk-id="cloak">Example: Cloaked Banshee</button>
@@ -2573,7 +2517,7 @@ def render_architecture_section(
       <div id="arch-piece-view">
         <div class="explain-grid">
           <div>
-            <div class="mini-kicker">What it does</div>
+            <div class="mini-kicker">What it owns</div>
             <p class="detail-body" id="arch-detail-what">{html.escape(init_p["what"])}</p>
           </div>
           <div>
@@ -3991,6 +3935,42 @@ def render_matchup_evaluation_section(
 </svg>
 """
 
+    # Resolve editorial battle-still posters and trade ratios dynamically from staged Release #29 clips
+    _arena_res_map = (rich.get("arena3") or {}).get("scenario_results") or {}
+    _pmap = staged_poster_map or {}
+
+    def _resolve_editorial_poster(sid: str, fallback: str) -> str:
+        cands = [v for v in _pmap.values() if isinstance(v, str) and f"_arena_{sid}.jpg" in v]
+        if cands:
+            cands.sort(
+                key=lambda u: int(re.search(r"l(\d+)_arena_", u).group(1))
+                if re.search(r"l(\d+)_arena_", u)
+                else 0,
+                reverse=True,
+            )
+            return cands[0]
+        return fallback
+
+    def _resolve_editorial_trade(sid: str, fallback: float) -> str:
+        tr_v = (_arena_res_map.get(sid) or {}).get("trade_ratio")
+        try:
+            val = float(tr_v) if tr_v is not None and float(tr_v) > 0 else fallback
+        except (TypeError, ValueError):
+            val = fallback
+        return f"{val:.2f}"
+
+    b11_poster = _resolve_editorial_poster(
+        "sc2-blk-b11-pvp-waterfall-blink-front-rank-arc",
+        "./media/l59_arena_sc2-blk-b11-pvp-waterfall-blink-front-rank-arc.jpg",
+    )
+    f01_poster = _resolve_editorial_poster(
+        "sc2-flk-f01-pvt-chargelot-archon-2prong-flank-tanks",
+        "./media/l59_arena_sc2-flk-f01-pvt-chargelot-archon-2prong-flank-tanks.jpg",
+    )
+    b11_tr = _resolve_editorial_trade("sc2-blk-b11-pvp-waterfall-blink-front-rank-arc", 2.75)
+    p08_tr = _resolve_editorial_trade("sc2-ab-p08-warp-prism-phasing-mode-deploy", 3.18)
+    f01_tr = _resolve_editorial_trade("sc2-flk-f01-pvt-chargelot-archon-2prong-flank-tanks", 4.10)
+
     how_we_fight_section = f"""
   <div class="eval-subsection" id="how-we-fight">
     <h3>How Armies Form Up, Flank, and Rotate</h3>
@@ -4015,25 +3995,25 @@ def render_matchup_evaluation_section(
         <div class="ve-col">
           <div class="still-panel" data-still-panel="concave:arc">
             <div class="still-annotated">
-              <img class="clip-img" src="./media/l59_arena_sc2-blk-b11-pvp-waterfall-blink-front-rank-arc.jpg"
+              <img class="clip-img" src="{html.escape(b11_poster, quote=True)}"
                    alt="Ten red Mothman Stalkers fanned into a concave arc firing simultaneously into a clumped blue Stalker ball"
-                   data-lightbox-src="./media/l59_arena_sc2-blk-b11-pvp-waterfall-blink-front-rank-arc.jpg"
-                   data-lightbox-alt="Concave firing arc: ten red Mothman Stalkers in range vs. clumped blue ball (2.75x trade)" />
+                   data-lightbox-src="{html.escape(b11_poster, quote=True)}"
+                   data-lightbox-alt="Concave firing arc: ten red Mothman Stalkers in range vs. clumped blue ball ({b11_tr}x trade)" />
               <span class="still-callout" style="top:13%;left:3%;">Wide firing arc (all 10 in range)</span>
               <span class="still-callout still-callout-muted" style="bottom:8%;right:3%;">Clumped ball (rear units blocked)</span>
             </div>
-            <p class="ve-cap">Real 3D capture (2.75× trade): ten red Mothman Stalkers curve into a wide arc on the left so every unit shoots at once, while rear blue Stalkers stall behind their front rank.</p>
+            <p class="ve-cap">Real 3D capture ({b11_tr}× trade): ten red Mothman Stalkers curve into a wide arc on the left so every unit shoots at once, while rear blue Stalkers stall behind their front rank.</p>
           </div>
           <div class="still-panel" data-still-panel="concave:prism" style="display:none;">
             <div class="still-annotated">
               <img class="clip-img" src="./media/diagram_prism_layering.jpg"
                    alt="Phased Warp Prism with armored Immortals screening in front of ranged Stalkers against Roaches"
                    data-lightbox-src="./media/diagram_prism_layering.jpg"
-                   data-lightbox-alt="Front-to-back layering: Immortals screen for Stalkers under a phased Warp Prism (3.38x trade)" />
+                   data-lightbox-alt="Front-to-back layering: Immortals screen for Stalkers under a phased Warp Prism ({p08_tr}x trade)" />
               <span class="still-callout" style="top:13%;left:4%;">Phased Warp Prism + Immortal screen</span>
-              <span class="still-callout still-callout-good" style="bottom:10%;right:4%;">Ranged behind heavy · 3.38× trade</span>
+              <span class="still-callout still-callout-good" style="bottom:10%;right:4%;">Ranged behind heavy · {p08_tr}× trade</span>
             </div>
-            <p class="ve-cap">Real 3D capture (3.38× trade): heavy Immortals absorb Roach fire up front while Stalkers shoot safely behind them and a phased Warp Prism reinforces on site.</p>
+            <p class="ve-cap">Real 3D capture ({p08_tr}× trade): heavy Immortals absorb Roach fire up front while Stalkers shoot safely behind them and a phased Warp Prism reinforces on site.</p>
           </div>
         </div>
       </div>
@@ -4051,15 +4031,15 @@ def render_matchup_evaluation_section(
         </div>
         <div class="ve-col">
           <div class="still-annotated">
-            <img class="clip-img" src="./media/l59_arena_sc2-flk-f01-pvt-chargelot-archon-2prong-flank-tanks.jpg"
+            <img class="clip-img" src="{html.escape(f01_poster, quote=True)}"
                  alt="Chargelots and Archons flanking a sieged Terran Tank and Marine line from South-West and North-East simultaneously"
-                 data-lightbox-src="./media/l59_arena_sc2-flk-f01-pvt-chargelot-archon-2prong-flank-tanks.jpg"
-                 data-lightbox-alt="Two-prong flank surround onto sieged Terran Tanks and Marines (4.10x trade)" />
+                 data-lightbox-src="{html.escape(f01_poster, quote=True)}"
+                 data-lightbox-alt="Two-prong flank surround onto sieged Terran Tanks and Marines ({f01_tr}x trade)" />
             <span class="still-callout still-callout-muted" style="top:13%;left:3%;">Sieged Tank line pinched</span>
             <span class="still-callout" style="bottom:8%;left:18%;">Flank A (SW)</span>
-            <span class="still-callout still-callout-good" style="top:13%;right:3%;">Flank B (NE) · 4.10×</span>
+            <span class="still-callout still-callout-good" style="top:13%;right:3%;">Flank B (NE) · {f01_tr}×</span>
           </div>
-          <p class="ve-cap">Real 3D capture (4.10× trade): Chargelots and Archons collapse from South-West and North-East at the same moment so Tank splash cannot cover both angles.</p>
+          <p class="ve-cap">Real 3D capture ({f01_tr}× trade): Chargelots and Archons collapse from South-West and North-East at the same moment so Tank splash cannot cover both angles.</p>
         </div>
       </div>
       {pag_table_drawer}
@@ -7276,7 +7256,7 @@ INTERACTIVE_SECTIONS_JS = """
     if (!w) return;
     walkBtns.forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-walk-id') === wid); });
     if (wid === 'explore') {
-      selectArchPiece('prio');
+      selectArchPiece('l2');
       return;
     }
     const activeSet = new Set(w.active || []);
