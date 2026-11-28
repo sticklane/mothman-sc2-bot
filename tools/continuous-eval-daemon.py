@@ -51,6 +51,12 @@ DEFAULT_MAX_INFRA_RETRIES = 3
 DEFAULT_WORKER_STAGGER_SEC = 9.0
 DEFAULT_NICE_LEVEL = 10
 DEFAULT_PERF_LOADAVG_SUPPRESS = 20.0
+DEFAULT_MIN_TMP_FREE_GB = 2.0
+DEFAULT_MIN_MEM_AVAILABLE_GB = 16.0
+DEFAULT_INFRA_CIRCUIT_BREAKER_THRESHOLD = 4
+DEFAULT_INFRA_CIRCUIT_BREAKER_BACKOFF_SEC = 45.0
+DEFAULT_TMP_WARN_THROTTLE_SEC = 30.0
+DEFAULT_MEM_WARN_THROTTLE_SEC = 30.0
 TACTICS_TRADE_COMPARE_CAP = 10.0
 TACTICS_CRUSHING_WIN_TRADE = 3.0
 
@@ -147,6 +153,20 @@ def wrap_with_nice(cmd: list[str], nice_level: int = DEFAULT_NICE_LEVEL) -> list
     if not nice_bin:
         return list(cmd)
     return [nice_bin, "-n", str(int(nice_level)), *cmd]
+
+
+def get_tmp_free_gb(path: str = "/tmp") -> float:
+    return float(shutil.disk_usage(path).free) / float(1024 ** 3)
+
+
+def get_mem_available_gb(meminfo_path: str = "/proc/meminfo") -> float:
+    with open(meminfo_path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return float(int(parts[1])) / float(1024 ** 2)
+    raise RuntimeError(f"MemAvailable not found in {meminfo_path}")
 
 
 def normalize_cohort(raw: str | None, is_selfplay: bool = False) -> str:
@@ -2398,13 +2418,23 @@ def build_milestones_payload(
 
         total = sum(counts.values())
         terminal = counts["done"] + counts["infra_error"] + counts["failed"] + counts["superseded"]
-        is_completed = total > 0 and counts["queued"] == 0 and counts["running"] == 0 and counts["done"] > 0
+        is_completed = (
+            total > 0
+            and counts["done"] == total
+            and counts["infra_error"] == 0
+            and counts["failed"] == 0
+        )
         if total == 0:
             st_label = "not_queued"
         elif is_completed:
             st_label = "completed"
         elif counts["queued"] == 0 and counts["running"] == 0:
-            st_label = "superseded" if counts["superseded"] > 0 else "failed"
+            if counts["infra_error"] > 0 or counts["failed"] > 0:
+                st_label = "degraded" if counts["done"] > 0 else "failed"
+            elif counts["superseded"] > 0:
+                st_label = "superseded"
+            else:
+                st_label = "failed"
         elif counts["running"] > 0 or terminal > 0:
             st_label = "running"
         else:
@@ -2474,8 +2504,19 @@ def build_milestones_payload(
             entry["pass_rate_pct"] = round(100.0 * tp / tn, 1) if tn else 0.0
         milestones[tier] = entry
 
+    t1 = milestones["tier1_sentinel"]
+    t2 = milestones["tier2_full84"]
     all_84_ready = bool(
-        milestones["tier1_sentinel"]["completed"] and milestones["tier2_full84"]["completed"]
+        t1["completed"]
+        and t2["completed"]
+        and t1["total"] > 0
+        and t2["total"] > 0
+        and t1["done"] == t1["total"]
+        and t2["done"] == t2["total"]
+        and t1["infra_error"] == 0
+        and t2["infra_error"] == 0
+        and t1["failed"] == 0
+        and t2["failed"] == 0
     )
     return {
         "updated_at": utc_now_iso(),
@@ -3060,6 +3101,10 @@ class EvalDaemon:
         max_infra_retries: int = DEFAULT_MAX_INFRA_RETRIES,
         worker_stagger_sec: float | None = None,
         nice_level: int = DEFAULT_NICE_LEVEL,
+        min_tmp_free_gb: float = DEFAULT_MIN_TMP_FREE_GB,
+        min_mem_available_gb: float = DEFAULT_MIN_MEM_AVAILABLE_GB,
+        infra_cb_threshold: int = DEFAULT_INFRA_CIRCUIT_BREAKER_THRESHOLD,
+        infra_cb_backoff_sec: float = DEFAULT_INFRA_CIRCUIT_BREAKER_BACKOFF_SEC,
         once: bool = False,
         ladder_runner: Callable[[dict[str, Any], dict[str, Any], Path], dict[str, Any]] | None = None,
         tactics_runner: Callable[
@@ -3068,6 +3113,8 @@ class EvalDaemon:
         ] | None = None,
         active_sc2_counter: Callable[[], int] | None = None,
         loadavg_getter: Callable[[], float] | None = None,
+        tmp_free_gb_getter: Callable[[], float] | None = None,
+        mem_available_gb_getter: Callable[[], float] | None = None,
     ) -> None:
         self.repo_dir = repo_dir.resolve()
         self.arena_dir = arena_dir.resolve()
@@ -3089,11 +3136,17 @@ class EvalDaemon:
         else:
             self.worker_stagger_sec = max(0.0, float(worker_stagger_sec))
         self.nice_level = max(0, int(nice_level))
+        self.min_tmp_free_gb = max(0.0, float(min_tmp_free_gb))
+        self.min_mem_available_gb = max(0.0, float(min_mem_available_gb))
+        self.infra_cb_threshold = max(0, int(infra_cb_threshold))
+        self.infra_cb_backoff_sec = max(0.0, float(infra_cb_backoff_sec))
         self.once = bool(once)
         self.ladder_runner = ladder_runner
         self.tactics_runner = tactics_runner
         self.active_sc2_counter = active_sc2_counter or count_active_sc2_containers
         self.loadavg_getter = loadavg_getter or (lambda: float(os.getloadavg()[0]))
+        self.tmp_free_gb_getter = tmp_free_gb_getter or get_tmp_free_gb
+        self.mem_available_gb_getter = mem_available_gb_getter or get_mem_available_gb
 
         self.shutdown_event = threading.Event()
         self._db_lock = threading.Lock()
@@ -3101,6 +3154,11 @@ class EvalDaemon:
         self._child_procs: set[subprocess.Popen[Any]] = set()
         self._procs_lock = threading.Lock()
         self._in_flight_sc2 = 0
+        self._consecutive_infra_errors = 0
+        self._circuit_open_until = 0.0
+        self._circuit_breaker_trips = 0
+        self._last_tmp_warn_ts = 0.0
+        self._last_mem_warn_ts = 0.0
 
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.conn = open_db(self.db_path)
@@ -3123,8 +3181,73 @@ class EvalDaemon:
                 "UPDATE tactics_queue SET status = 'queued', worker_id = '' WHERE status = 'running'"
             )
 
+    def _check_tmp_free_ok(self, now_mono: float | None = None) -> bool:
+        if self.min_tmp_free_gb <= 0.0:
+            return True
+        try:
+            free_gb = float(self.tmp_free_gb_getter())
+        except Exception:
+            return True
+        if free_gb < self.min_tmp_free_gb:
+            now_m = time.monotonic() if now_mono is None else now_mono
+            should_warn = False
+            with self._spawn_lock:
+                if (
+                    self._last_tmp_warn_ts == 0.0
+                    or (now_m - self._last_tmp_warn_ts) >= DEFAULT_TMP_WARN_THROTTLE_SEC
+                ):
+                    self._last_tmp_warn_ts = now_m
+                    should_warn = True
+            if should_warn:
+                print(
+                    f"[daemon] Deferring container launch: /tmp free space {free_gb:.2f} GB "
+                    f"< floor {self.min_tmp_free_gb:.2f} GB",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return False
+        return True
+
+    def _check_mem_available_ok(self, now_mono: float | None = None) -> bool:
+        if self.min_mem_available_gb <= 0.0:
+            return True
+        try:
+            avail_gb = float(self.mem_available_gb_getter())
+        except Exception:
+            return True
+        if avail_gb < self.min_mem_available_gb:
+            now_m = time.monotonic() if now_mono is None else now_mono
+            should_warn = False
+            with self._spawn_lock:
+                if (
+                    self._last_mem_warn_ts == 0.0
+                    or (now_m - self._last_mem_warn_ts) >= DEFAULT_MEM_WARN_THROTTLE_SEC
+                ):
+                    self._last_mem_warn_ts = now_m
+                    should_warn = True
+            if should_warn:
+                print(
+                    f"[daemon] Deferring container launch: host MemAvailable {avail_gb:.2f} GB "
+                    f"< floor {self.min_mem_available_gb:.2f} GB",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return False
+        return True
+
     def _can_launch_container(self) -> bool:
         if self.shutdown_event.is_set() or self.is_paused():
+            return False
+        now_m = time.monotonic()
+        with self._spawn_lock:
+            if self._circuit_open_until > now_m:
+                return False
+            if self._circuit_open_until > 0.0 and now_m >= self._circuit_open_until:
+                self._circuit_open_until = 0.0
+                self._consecutive_infra_errors = 0
+        if not self._check_tmp_free_ok(now_m):
+            return False
+        if not self._check_mem_available_ok(now_m):
             return False
         if self.max_loadavg > 0.0:
             try:
@@ -3486,6 +3609,8 @@ class EvalDaemon:
             evaluate_ladder_alerts(self.conn, result["rev_id"], latest_row=result)
             self._maybe_finalize_revision_status(result["rev_id"])
             write_live_state_files(self.conn, self.state_dir)
+        with self._spawn_lock:
+            self._consecutive_infra_errors = 0
 
     def _ingest_single_tactics_record(
         self,
@@ -3714,6 +3839,27 @@ class EvalDaemon:
             file=sys.stderr,
             flush=True,
         )
+        tripped = False
+        consec = 0
+        with self._spawn_lock:
+            self._consecutive_infra_errors += 1
+            consec = self._consecutive_infra_errors
+            if self.infra_cb_threshold > 0 and consec >= self.infra_cb_threshold:
+                self._circuit_open_until = max(
+                    self._circuit_open_until,
+                    time.monotonic() + self.infra_cb_backoff_sec,
+                )
+                self._circuit_breaker_trips += 1
+                tripped = True
+        if tripped:
+            print(
+                f"[{worker_id}] ContainerError circuit-breaker tripped "
+                f"({consec} consecutive infra errors): pausing container dispatch for "
+                f"{self.infra_cb_backoff_sec:.1f}s (re-checking /tmp >= {self.min_tmp_free_gb:.2f} GB "
+                f"and MemAvailable >= {self.min_mem_available_gb:.2f} GB before resume)",
+                file=sys.stderr,
+                flush=True,
+            )
         return new_status
 
     def _ladder_worker_loop(self, worker_id: str, initial_delay_sec: float = 0.0) -> None:
@@ -3804,6 +3950,8 @@ class EvalDaemon:
                     evaluate_tactics_alerts(self.conn, rev_id, latest_row=None)
                     self._maybe_finalize_revision_status(rev_id)
                     write_live_state_files(self.conn, self.state_dir)
+                with self._spawn_lock:
+                    self._consecutive_infra_errors = 0
             except Exception as exc:
                 with self._db_lock, self.conn:
                     self.conn.execute(
@@ -4101,6 +4249,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
             default=DEFAULT_NICE_LEVEL,
             help="POSIX nice increment for spawned runner subprocesses (default: 10; 0 disables)",
         )
+        p_run.add_argument(
+            "--min-tmp-free-gb",
+            type=float,
+            default=DEFAULT_MIN_TMP_FREE_GB,
+            help="Defer launching new SC2 containers when /tmp free space < threshold GB (default: 2.0; 0 disables)",
+        )
+        p_run.add_argument(
+            "--min-mem-available-gb",
+            type=float,
+            default=DEFAULT_MIN_MEM_AVAILABLE_GB,
+            help="Defer launching new SC2 containers when host MemAvailable < threshold GB (default: 16.0; 0 disables)",
+        )
         p_run.add_argument("--once", action="store_true", help="Drain queued work then exit")
         p_run.add_argument("--log-file", type=Path, default=None)
 
@@ -4336,6 +4496,10 @@ def main(argv: list[str] | None = None) -> int:
                 str(args.worker_stagger_sec),
                 "--nice-level",
                 str(args.nice_level),
+                "--min-tmp-free-gb",
+                str(args.min_tmp_free_gb),
+                "--min-mem-available-gb",
+                str(args.min_mem_available_gb),
             ]
             if args.once:
                 child_cmd.append("--once")
@@ -4364,6 +4528,8 @@ def main(argv: list[str] | None = None) -> int:
             max_game_time=args.max_game_time,
             worker_stagger_sec=args.worker_stagger_sec,
             nice_level=args.nice_level,
+            min_tmp_free_gb=args.min_tmp_free_gb,
+            min_mem_available_gb=args.min_mem_available_gb,
             once=args.once,
         )
 

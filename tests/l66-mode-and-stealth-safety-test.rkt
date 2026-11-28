@@ -332,6 +332,182 @@
                       (/ (round (* avg-ms 10000.0)) 10000.0))
               (< avg-ms 0.12)))
 
+;; -----------------------------------------------------------------------------
+;; 6. Loop 90B: Active-Scan DT Focus-Fire Override & Defensive Raven
+;;    Mineral-Line Anchor (`7-9t` Behind Marines Over Threatened Mineral Line)
+;; -----------------------------------------------------------------------------
+(let ()
+  (define st (make-mode-stealth-state))
+  ;; (6a) Active Scanner Sweep covering DTs (`<= 10.5t`):
+  ;; - Marks `uncovered-stealth-present? = #f` (no wasted duplicate scan or anti-stealth retreat)
+  ;; - Claims nearby Marines (`<= 14.0t`) in `claimed-mode-unit-tags` (suppressing downstream kite)
+  ;; - Emits urgent batched `ATTACK (23)` (`'active-scan-dt-focus-fire`) for retreating/idle Marines
+  ;; - Skips redundant `ATTACK (23)` for Marines already attacking the DT while STILL claiming them!
+  (define oc (mk-info 1001 132 46.0 50.0 #:energy 100.0 #:structure? #t #:townhall? #t))
+  (define m-retreat (mk-info 1011 48 51.0 50.0 #:combat? #t
+                             #:order-ability-id 16 #:order-target-x 40.0 #:order-target-y 50.0))
+  (define m-idle    (mk-info 1012 48 51.5 51.0 #:combat? #t))
+  (define m-already (mk-info 1013 48 52.0 49.5 #:combat? #t
+                             #:order-ability-id 23 #:order-target-x 58.0 #:order-target-y 50.0))
+  (define m-far     (mk-info 1014 48 90.0 90.0 #:combat? #t))
+  (define dt1 (mk-info 1051 76 58.0 50.0 #:cloaked? #t #:detected? #t #:combat? #t))
+  (define dt2 (mk-info 1052 76 60.0 50.5 #:cloaked? #t #:detected? #f #:combat? #t))
+  (define p-scan
+    (plan-mode-and-stealth-safety!
+     st #:loop 5000
+     #:self-units (list oc m-retreat m-idle m-already m-far)
+     #:enemy-units (list dt1 dt2)
+     #:explicit-combat-tags (seteqv 1011 1012 1013)
+     #:active-scan-pts (list (cons 58.5 50.0))))
+  (define ff-dirs
+    (filter (lambda (d) (eq? (ms-directive-reason d) 'active-scan-dt-focus-fire))
+            (mode-stealth-plan-directives p-scan)))
+  (define scan-dirs
+    (filter (lambda (d) (= (ms-directive-ability-id d) 399))
+            (mode-stealth-plan-directives p-scan)))
+  (define ff1 (and (= (length ff-dirs) 1) (first ff-dirs)))
+  (define claimed-m (mode-stealth-plan-claimed-mode-unit-tags p-scan))
+  (check-true "L66-MS-6a-active-scan-dt-focus-fire-claims-marines-blocks-kite-and-no-dup-scan"
+              (and (not (mode-stealth-plan-uncovered-stealth-present? p-scan))
+                   (null? scan-dirs)
+                   ff1
+                   (= (ms-directive-ability-id ff1) 23)
+                   (ms-directive-urgent? ff1)
+                   (equal? (ms-directive-unit-tags ff1) '(1011 1012))
+                   (<= (abs (- (ms-directive-target-x ff1) 58.0)) 0.5)
+                   (<= (abs (- (ms-directive-target-y ff1) 50.0)) 0.5)
+                   (set-member? claimed-m 1011)
+                   (set-member? claimed-m 1012)
+                   (set-member? claimed-m 1013)
+                   (not (set-member? claimed-m 1014)))
+              (format "uncov=~a dirs=~a claimed=~a"
+                      (mode-stealth-plan-uncovered-stealth-present? p-scan)
+                      (mode-stealth-plan-directives p-scan)
+                      claimed-m))
+
+  ;; (6b) Defensive Raven mineral-line anchor in `plan-mode-and-stealth-safety!`:
+  ;; - Raven drifted forward (`x=55.5`, ahead of Marines at `52.8`, only `4.0t` from DTs at `59.5`)
+  ;;   pulls BACK to `7-9t` (`~8.0t`) behind Marines over the SCV mineral line (`46.8, 50.0`),
+  ;;   keeping all 3 DTs inside `11.0t` detection!
+  (define cc   (mk-info 1101 18 50.0 50.0 #:structure? #t #:townhall? #t))
+  (define scv1 (mk-info 1102 45 46.8 49.0 #:worker? #t))
+  (define scv2 (mk-info 1103 45 46.8 51.0 #:worker? #t))
+  (define mar1 (mk-info 1111 48 52.8 49.0 #:combat? #t))
+  (define mar2 (mk-info 1112 48 52.8 50.5 #:combat? #t))
+  (define rv-fwd (mk-info 1120 56 55.5 50.0 #:flying? #t #:energy 75.0))
+  (define dta (mk-info 1151 76 59.5 49.2 #:cloaked? #t #:detected? #t #:combat? #t))
+  (define dtb (mk-info 1152 76 59.5 49.9 #:cloaked? #t #:detected? #t #:combat? #t))
+  (define dtc (mk-info 1153 76 59.5 50.6 #:cloaked? #t #:detected? #t #:combat? #t))
+  (define p-rv-fwd
+    (plan-mode-and-stealth-safety!
+     st #:loop 5100
+     #:self-units (list cc scv1 scv2 mar1 mar2 rv-fwd)
+     #:enemy-units (list dta dtb dtc)))
+  (define rv-dirs
+    (filter (lambda (d) (eq? (ms-directive-reason d) 'defensive-raven-dt-anchor))
+            (mode-stealth-plan-directives p-rv-fwd)))
+  (define rvd1 (and (= (length rv-dirs) 1) (first rv-dirs)))
+  (define ax1 (and rvd1 (ms-directive-target-x rvd1)))
+  (define ay1 (and rvd1 (ms-directive-target-y rvd1)))
+  (define d-ax-dt (and ax1 ay1 (sqrt (+ (sqr (- ax1 59.5)) (sqr (- ay1 49.9))))))
+  (check-true "L66-MS-6b-raven-forward-drift-pulls-back-7-to-9t-behind-marines-over-minerals"
+              (and rvd1
+                   (= (ms-directive-ability-id rvd1) 16)
+                   (equal? (ms-directive-unit-tags rvd1) '(1120))
+                   (ms-directive-urgent? rvd1)
+                   (set-member? (mode-stealth-plan-claimed-detector-tags p-rv-fwd) 1120)
+                   (<= ax1 52.5) ;; strictly behind Marines (`x=52.8`) over mineral line!
+                   (>= d-ax-dt 7.0)
+                   (<= d-ax-dt 9.2))
+              (format "dir=~a d=~a claimed=~a" rvd1 d-ax-dt
+                      (mode-stealth-plan-claimed-detector-tags p-rv-fwd)))
+
+  ;; Once Raven is safely anchored at `(51.6, 51.8)` (`8.1t` behind Marines), it stays steady
+  ;; (no move spam) AND STILL claims tag `1120` in `claimed-detector-tags`!
+  (define rv-ok (mk-info 1120 56 51.6 51.8 #:flying? #t #:energy 75.0))
+  (define p-rv-ok
+    (plan-mode-and-stealth-safety!
+     st #:loop 5105
+     #:self-units (list cc scv1 scv2 mar1 mar2 rv-ok)
+     #:enemy-units (list dta dtb dtc)))
+  (check-true "L66-MS-6c-raven-already-anchored-holds-steady-and-stays-claimed"
+              (and (null? (mode-stealth-plan-directives p-rv-ok))
+                   (set-member? (mode-stealth-plan-claimed-detector-tags p-rv-ok) 1120))
+              (format "dirs=~a claimed=~a"
+                      (mode-stealth-plan-directives p-rv-ok)
+                      (mode-stealth-plan-claimed-detector-tags p-rv-ok)))
+
+  ;; Raven executing active Auto-Turret (`1764`) spell is NOT interrupted by anchor!
+  (define rv-spell (mk-info 1120 56 55.5 50.0 #:flying? #t #:energy 75.0
+                            #:order-ability-id 1764 #:order-target-x 58.0 #:order-target-y 50.0))
+  (define p-rv-sp
+    (plan-mode-and-stealth-safety!
+     st #:loop 5110
+     #:self-units (list cc scv1 scv2 mar1 mar2 rv-spell)
+     #:enemy-units (list dta dtb dtc)))
+  (check-true "L66-MS-6d-raven-active-spell-order-not-interrupted"
+              (and (null? (mode-stealth-plan-directives p-rv-sp))
+                   (not (set-member? (mode-stealth-plan-claimed-detector-tags p-rv-sp) 1120)))
+              (format "dirs=~a claimed=~a"
+                      (mode-stealth-plan-directives p-rv-sp)
+                      (mode-stealth-plan-claimed-detector-tags p-rv-sp)))
+
+  ;; Enemy Stalker (`74`, AA) at `(57.0, 50.0)` pushes Raven anchor back to `>= 9.5t` AA standoff!
+  (define e-stalk (mk-info 1160 74 57.0 50.0 #:combat? #t))
+  (define p-rv-aa
+    (plan-mode-and-stealth-safety!
+     st #:loop 5115
+     #:self-units (list cc scv1 scv2 mar1 mar2 rv-fwd)
+     #:enemy-units (list dta dtb dtc e-stalk)))
+  (define rvd-aa (first (filter (lambda (d) (eq? (ms-directive-reason d) 'defensive-raven-dt-anchor))
+                                (mode-stealth-plan-directives p-rv-aa))))
+  (define d-aa (sqrt (+ (sqr (- (ms-directive-target-x rvd-aa) 57.0))
+                        (sqr (- (ms-directive-target-y rvd-aa) 50.0)))))
+  (check-true "L66-MS-6e-raven-anchor-maintains-9.5t-aa-standoff"
+              (>= d-aa 9.45)
+              (format "target=(~a,~a) d-aa=~a"
+                      (ms-directive-target-x rvd-aa) (ms-directive-target-y rvd-aa) d-aa))
+
+  ;; (6f) Phase-7 runtime `plan-mobile-detector-cloak-and-home-escort` NEVER pushes Raven ahead
+  ;; of Marines on `rd15` geometry (`51.6 -> 54.0` bug fixed!), and pulls forward-drifted Raven back!
+  (define h-cc (hasheq 'id 1101 'type 'command-center 'x 50.0 'y 50.0))
+  (define h-scv (hasheq 'id 1102 'type 'scv 'x 46.8 'y 50.0))
+  (define h-mar1 (hasheq 'id 1111 'type 'marine 'x 52.8 'y 49.0))
+  (define h-mar2 (hasheq 'id 1112 'type 'marine 'x 52.8 'y 50.5))
+  (define h-rv-ok (hasheq 'id 1120 'type 'raven 'x 51.6 'y 51.8))
+  (define h-rv-fwd (hasheq 'id 1120 'type 'raven 'x 55.5 'y 50.0))
+  (define h-dts (list (hasheq 'id 1151 'type 'dark-templar 'x 59.5 'y 49.2 'cloak 2)
+                      (hasheq 'id 1152 'type 'dark-templar 'x 59.5 'y 49.9 'cloak 2)
+                      (hasheq 'id 1153 'type 'dark-templar 'x 59.5 'y 50.6 'cloak 2)))
+  (define-values (cmds-ok cids-ok _esc-ok)
+    (plan-mobile-detector-cloak-and-home-escort
+     #:ally-units (list h-scv h-mar1 h-mar2 h-rv-ok)
+     #:ally-buildings (list h-cc)
+     #:combat-units (list h-mar1 h-mar2)
+     #:enemy-units h-dts
+     #:enemy-buildings '()
+     #:base-x 50.0 #:base-y 50.0 #:enemy-x 110.0 #:enemy-y 50.0
+     #:frame 5200 #:enemy-race 'Protoss))
+  (define rv-moves-ok (filter (lambda (c) (and (pair? c) (eq? (first c) 'move) (eqv? (second c) 1120))) cmds-ok))
+  (define-values (cmds-fwd cids-fwd _esc-fwd)
+    (plan-mobile-detector-cloak-and-home-escort
+     #:ally-units (list h-scv h-mar1 h-mar2 h-rv-fwd)
+     #:ally-buildings (list h-cc)
+     #:combat-units (list h-mar1 h-mar2)
+     #:enemy-units h-dts
+     #:enemy-buildings '()
+     #:base-x 50.0 #:base-y 50.0 #:enemy-x 110.0 #:enemy-y 50.0
+     #:frame 5200 #:enemy-race 'Protoss))
+  (define rv-moves-fwd (filter (lambda (c) (and (pair? c) (eq? (first c) 'move) (eqv? (second c) 1120))) cmds-fwd))
+  (check-true "L66-MS-6f-runtime-cloak-escort-never-pushes-raven-ahead-of-marines"
+              (and (null? rv-moves-ok)
+                   (memv 1120 cids-ok)
+                   (= (length rv-moves-fwd) 1)
+                   (<= (third (first rv-moves-fwd)) 52.5)
+                   (memv 1120 cids-fwd))
+              (format "ok=~a cids-ok=~a fwd=~a cids-fwd=~a"
+                      rv-moves-ok cids-ok rv-moves-fwd cids-fwd)))
+
 (printf "\n=== Loop 66 Mode & Stealth Safety Summary: ~a/~a passed, ~a failed ===\n"
         tests-passed tests-run tests-failed)
 (when (> tests-failed 0)

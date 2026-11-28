@@ -8761,35 +8761,6 @@
   (and (<= missing-m m3)
        (<= missing-g g3)))
 
-(define (l2-holding-for-first-starport? ctx)
-  (define cur-escrow-age-frames (l2-ctx-cur-escrow-age-frames ctx))
-  (define early-survival-crisis? (l2-ctx-early-survival-crisis? ctx))
-  (define escrow-suppressed-active? (l2-ctx-escrow-suppressed-active? ctx))
-  (define live-game? (l2-ctx-live-obs-harvesters? ctx))
-  (define max-escrow-timeout-frames (l2-ctx-max-escrow-timeout-frames ctx))
-  (define ready-bldg-types (l2-ctx-ready-bldg-types ctx))
-  (define terran-cannon-breakout-mode? (l2-ctx-terran-cannon-breakout-mode? ctx))
-  (define terran-saving-for-expand? (l2-ctx-terran-saving-for-expand? ctx))
-  (define under-base-attack? (l2-ctx-under-base-attack? ctx))
-       (and live-game?
-            (memq 'factory ready-bldg-types)
-            (not terran-cannon-breakout-mode?)
-            (not terran-saving-for-expand?)
-            (not early-survival-crisis?)
-            (not under-base-attack?)
-            (not escrow-suppressed-active?)
-            (< cur-escrow-age-frames max-escrow-timeout-frames)
-            (not (l2-building-present-or-pending? ctx 'starport))
-            (not (l2-build-issue-blocked? ctx 'starport))
-            (or (eq? (l2-ctx-active-escrow-sym ctx) 'starport)
-                (l2-imminent-escrow-needed? ctx (sc2-min-cost 'starport) (sc2-gas-cost 'starport)))))
-
-(define (l2-starport-escrow-ok? ctx m-cost g-cost)
-       (or (not (l2-holding-for-first-starport? ctx))
-           (and (>= (- (l2-ctx-minerals ctx) m-cost) (sc2-min-cost 'starport))
-                (or (<= g-cost 0)
-                    (>= (- (l2-ctx-gas ctx) g-cost) (sc2-gas-cost 'starport))))))
-
 (define (l2-phase1-setup! ctx rt raw-obs orig-raw-obs sanitized?)
   (set-l2-ctx-rt! ctx rt)
   (set-l2-ctx-raw-obs! ctx raw-obs)
@@ -9808,24 +9779,61 @@
           (safe-nonneg-int (hash-ref far-mp 'id 0) 0)
           (safe-nonneg-int (hash-ref obs 'mineral-patch-id 0) 0)))
 
+    ;; Mixed Probe+Zealot / worker+combat rush detection near main mineral line
+    (define enemy-combat-near-main
+      (filter (lambda (e)
+                (and (not (memq (unit-type-sym e) '(probe scv drone)))
+                     (or (combat-unit-record? e)
+                         (memq (fast-canonical-unit-sym (unit-type-sym e))
+                               '(zealot zergling adept stalker marine reaper hellion hellbat roach marauder)))
+                     (let ([ex (hash-ref e 'x 9999.0)]
+                           [ey (hash-ref e 'y 9999.0)])
+                       (or (<= (dist-to-owned-townhall ex ey) 11.0)
+                           (<= (dist-to-mineral-line ex ey) 8.5)))))
+              ground-enemy-units-for-cheese))
+    (define mixed-worker-combat-rush?
+      (and (not (null? enemy-combat-near-main))
+           (not (null? enemy-rush-workers))))
+    (define pure-worker-rush-now?
+      (and (not mixed-worker-combat-rush?)
+           (null? enemy-combat-near-main)))
+
     ;; Physical pull trigger: ONLY once rush workers enter <= 9.0 tiles of TownHall (<= 7.0 vs >= 8-worker all-ins
     ;; with 0 combat units so workers NEVER conga-line single-file out to an 8.8-tile ramp Pylon!),
     ;; <= 6.5 tiles of mineral line, or <= 4.5 tiles of an in-main friendly structure.
     (define heavy-worker-allin-no-army?
       (and (>= (length enemy-rush-workers) 8)
            (null? ally-combat-units)))
-    ;; L50-W1 (`#08 TvP vs Chance` / `r15` Owned-Structure Defense): Never filter out or leash
-    ;; workers away from enemy rushers within `<= 5.5t` of ANY owned early structure in main!
+    ;; Physics: Pure >= 8-worker all-in with 0 ally combat units, 0 non-worker enemy combat
+    ;; within 16t of main, and 0 in-base proxy structures.
+    (define pure-heavy-worker-allin-no-army?
+      (and heavy-worker-allin-no-army?
+           pure-worker-rush-now?
+           (null? (or (l2-ctx-in-base-proxy-structures ctx) '()))
+           (not (fp-grid-ormap-within (frame-perception-enemy-ground-grid fp)
+                                      base-x base-y 16.0
+                                      (lambda (e _d2)
+                                        (and (fp-entry-combat? e)
+                                             (not (fp-entry-true-worker? e))))
+                                      #:include-bldgs? #f))))
+    ;; Owned-Structure Defense: Protect in-main early structures (<= 22t), EXCEPT under a pure
+    ;; >= 8-worker all-in with 0 combat units where outer ramp Depots/Pylons and uncompleted outer
+    ;; wall structures (> 8.5t from TH) must NOT pull workers 1-by-1 out of the TH mineral-walk clump.
     (define protected-rush-bldgs
       (filter (lambda (b)
                 (and (hash? b)
-                     (memq (fast-canonical-structure-sym (unit-type-sym b))
-                           '(barracks gateway supply-depot pylon spawning-pool))
-                     (real? (hash-ref b 'x #f))
-                     (real? (hash-ref b 'y #f))
-                     (<= (dist-to-owned-townhall (hash-ref b 'x base-x)
-                                                 (hash-ref b 'y base-y))
-                         22.0)))
+                     (let ([bs (fast-canonical-structure-sym (unit-type-sym b))])
+                       (and (memq bs '(barracks gateway supply-depot pylon spawning-pool))
+                            (real? (hash-ref b 'x #f))
+                            (real? (hash-ref b 'y #f))
+                            (let ([d-th (dist-to-owned-townhall (hash-ref b 'x base-x)
+                                                                (hash-ref b 'y base-y))])
+                              (and (<= d-th 22.0)
+                                   (not (and pure-heavy-worker-allin-no-army?
+                                             (> d-th 8.5)
+                                             (or (memq bs '(supply-depot pylon))
+                                                 (< (exact->inexact (hash-ref b 'build-progress 1.0))
+                                                    SC2-BUILD-COMPLETE-PROGRESS))))))))))
               ally-bldgs))
     (define (near-protected-rush-bldg? px py [rad 5.5])
       (ormap (lambda (b)
@@ -9956,34 +9964,11 @@
                  enemy-rush-workers)]
         [else '()]))
 
-    ;; Mixed Probe+Zealot / worker+combat rush detection near main mineral line
-    (define enemy-combat-near-main
-      (filter (lambda (e)
-                (and (not (memq (unit-type-sym e) '(probe scv drone)))
-                     (or (combat-unit-record? e)
-                         (memq (fast-canonical-unit-sym (unit-type-sym e))
-                               '(zealot zergling adept stalker marine reaper hellion hellbat roach marauder)))
-                     (let ([ex (hash-ref e 'x 9999.0)]
-                           [ey (hash-ref e 'y 9999.0)])
-                       (or (<= (dist-to-owned-townhall ex ey) 11.0)
-                           (<= (dist-to-mineral-line ex ey) 8.5)))))
-              ground-enemy-units-for-cheese))
-    (define mixed-worker-combat-rush?
-      (and (not (null? enemy-combat-near-main))
-           (not (null? enemy-rush-workers))))
-    ;; L39-P0-1a + L40-P0-1b + L41-P0-1b + L42-P0-1a (`r02`/`r05`/`r06` 3-Race Pure Worker All-In):
-    ;; Latch `heavy-pure-worker-allin?` once triggered (`>= 10` pure enemy workers) until `< 3`
-    ;; remain (or non-worker enemy combat enters), AND track `heavy-pure-worker-allin-12plus?`
-    ;; (`>= 11` pure enemy workers latched down to `>= 3`) so full `15`-Probe all-ins commit with
-    ;; ZERO mid-fight `3666` disengage pulls (`max-total-dis-heavy-rush = 0` when `hw <= ew + 2`)
-    ;; while preserving 10-Probe early-warning `10 HP` disengage!
+    ;; Pure Worker All-In latch (>= 10 / >= 11 pure enemy workers latched down to >= 3)
     (define prev-heavy-allin?
       (eq? (hash-ref rush-def-st 'heavy-pure-worker-allin-latched? #f) #t))
     (define prev-heavy-allin-12plus?
       (eq? (hash-ref rush-def-st 'heavy-pure-worker-allin-12plus? #f) #t))
-    (define pure-worker-rush-now?
-      (and (not mixed-worker-combat-rush?)
-           (null? enemy-combat-near-main)))
     (define heavy-pure-worker-allin?
       (and pure-worker-rush-now?
            (or (>= (length enemy-rush-workers) 10)
@@ -10281,10 +10266,13 @@
             (l2-emit! ctx (list 'mineral-walk wid evac-patch-id evac-px evac-py))
             (l2-emit! ctx (list 'mineral-walk wid evac-px evac-py)))))
 
-    ;; L49-W2 + L50-W1 (`r16` Protoss `<= 8.5t` Leash Recall; `#08 Chance` / `r15` Safe):
-    ;; Strictly Protoss-only when no outer/damaged owned structure is under attack, and never
-    ;; recalls workers defending within `<= 5.5t` of an owned early structure!
-    (when (and tight-protoss-first-def-leash? pure-worker-rush-now?)
+    ;; Physics: Mineral-walk recall stray workers > 8.5t from TH back into the main clump
+    ;; during Protoss/kiting first-defender leash OR pure >= 8-worker all-in with 0 combat units
+    ;; when no protected inner structure is under attack.
+    (when (and pure-worker-rush-now?
+               (or tight-protoss-first-def-leash?
+                   (and pure-heavy-worker-allin-no-army?
+                        (not protected-bldg-under-attack?))))
       (for ([w (in-list non-builder-defense-workers)])
         (define wid (hash-ref w 'id 0))
         (define wx (hash-ref w 'x base-x))
@@ -26008,41 +25996,111 @@
        (l2-try-train-unit! ctx 'probe 'townhall 4
                         #:respect-bo-reserve? (l2-worker-respect-bo-reserve? ctx))))
 
-;; L35-P0-3 (`#41` Zerglings, `#53` Reapers): Pre-5:00 (`frame < 6720`) early-rush Hellion/Marine
-;; defense override. When facing `>= 3` Reapers or `>= 12` Zerglings (or active base attack /
-;; early survival crisis with `< 12` army supply) until home defense reaches `>= 4` Hellions or
-;; `>= 10` Marines, immediately emit Hellions from bare/Reactor Factories + Marines from Barracks
-;; without waiting on FactoryTechLab, Starport, SiegeTank, or OrbitalCommand escrow!
-(define (l2-terran-early-fast-rush-status ctx)
-  (define live-game? (l2-ctx-live-obs-harvesters? ctx))
-  (define frame (l2-ctx-frame ctx))
-  (cond
-    [(or (not live-game?) (>= frame 6720))
-     (values #f #f 0 0)]
-    [else
-     (define enemy-units (or (l2-ctx-enemy-units ctx) '()))
-     (define-values (vis-reap vis-ling)
-       (for/fold ([rc 0] [lc 0]) ([e (in-list enemy-units)] #:when (hash? e))
-         (define cu (fast-canonical-unit-sym (unit-type-sym e)))
-         (values (if (eq? cu 'reaper) (add1 rc) rc)
-                 (if (eq? cu 'zergling) (add1 lc) lc))))
-     (define rt (l2-ctx-rt ctx))
-     (define owm-sum (and rt (opponent-world-model-last-summary (rt-opponent-world-model rt))))
-     (define kc (and owm-sum (opponent-world-summary-known-unit-counts owm-sum)))
-     (define eff-reap (max vis-reap (if (hash? kc) (hash-ref kc 'reaper 0) 0)))
-     (define eff-ling (max vis-ling (if (hash? kc) (hash-ref kc 'zergling 0) 0)))
-     (define cur-hellions (+ (l2-unit-count ctx 'hellion) (l2-unit-count ctx 'hellbat)))
-     (define cur-marines (l2-unit-count ctx 'marine))
-     (define defense-below-floor? (and (< cur-hellions 4) (< cur-marines 10)))
-     (define reaper-or-ling-swarm? (or (>= eff-reap 3) (>= eff-ling 12)))
-     (define early-crisis-low-army?
-       (and (or (l2-ctx-under-base-attack? ctx)
-                (l2-ctx-early-survival-crisis? ctx))
-            (< (l2-ctx-live-army-supply ctx) 12.0)))
-     (values (and defense-below-floor? (or reaper-or-ling-swarm? early-crisis-low-army?))
-             (and defense-below-floor? reaper-or-ling-swarm?)
-             eff-reap
-             eff-ling)]))
+;; Shared Terran L2 OWM/Perception Threat Snapshot & Execution Helpers
+(define TERRAN-OWM-COMBAT-AIR-SYMS
+  '(banshee oracle phoenix mutalisk void-ray voidray liberator liberator-ag
+    viking viking-fighter corruptor battlecruiser carrier tempest brood-lord broodlord mothership))
+(define TERRAN-OWM-CAPITAL-AIR-SYMS '(tempest carrier battlecruiser brood-lord broodlord mothership))
+(define TERRAN-OWM-CAPITAL-AIR-BLDGS '(fleet-beacon fusion-core greater-spire))
+(define TERRAN-OWM-CLOAK-UNIT-SYMS '(dark-templar banshee lurker lurker-burrowed lurker-mp lurker-mp-burrowed ghost))
+(define TERRAN-OWM-CLOAK-EXT-SYMS '(dark-templar lurker lurker-burrowed lurker-mp lurker-mp-burrowed roach-burrowed ghost widow-mine-burrowed))
+(define TERRAN-OWM-CLOAK-BLDG-SYMS '(dark-shrine lurker-den lurker-den-mp))
+
+(define (l2-owm-sum-syms tbl syms)
+  (if (hash? tbl) (for/sum ([s (in-list syms)]) (hash-ref tbl s 0)) 0))
+
+(define (l2-brain-wants-sym? ctx sym [sched-act #f])
+  (and (l2-ctx-live-obs-harvesters? ctx)
+       (or (eq? (l2-ctx-prio-saving-for-sym ctx) sym)
+           (and sched-act (and (member sched-act (l2-ctx-prio-scheduled-actions ctx)) #t))
+           (l2-brain-scheduled-now? ctx sym))))
+
+;; Single per-frame Terran threat/OWM/proxy snapshot cached in `rt-l2-scratch` (keyed by `fp`),
+;; eliminating duplicate OWM/wall-st/rush scans across Phases 1, 2, and 3.
+(define (l2-terran-frame-intel ctx)
+  (define rt (l2-ctx-rt ctx))
+  (define fp (l2-ctx-fp ctx))
+  (define sc (and rt (rt-l2-scratch rt)))
+  (define cached (and (hash? sc) (hash-ref sc 'terran-frame-intel #f)))
+  (if (and (hash? cached) (eq? (hash-ref cached 'fp #f) fp))
+      cached
+      (let* ([live-game? (l2-ctx-live-obs-harvesters? ctx)]
+             [frame (l2-ctx-frame ctx)]
+             [erace (l2-ctx-effective-enemy-race ctx)]
+             [ts (fp-threat-summary fp)]
+             [owm-sum (and rt (opponent-world-model-last-summary (rt-opponent-world-model rt)))]
+             [kc (and owm-sum (opponent-world-summary-known-unit-counts owm-sum))]
+             [bc (and owm-sum (opponent-world-summary-known-bldg-counts owm-sum))]
+             [reap-cnt (max (fp-enemy-count fp 'reaper) (if (hash? kc) (hash-ref kc 'reaper 0) 0))]
+             [ling-cnt (max (fp-enemy-count fp 'zergling) (if (hash? kc) (hash-ref kc 'zergling 0) 0))]
+             [early-fast-win? (and live-game? (< frame (SC2-SECONDS->FRAMES 300.0)))]
+             [def-below-floor? (and (< (+ (l2-unit-count ctx 'hellion) (l2-unit-count ctx 'hellbat)) 4)
+                                    (< (l2-unit-count ctx 'marine) 10))]
+             [reap-or-ling? (and early-fast-win? def-below-floor? (or (>= reap-cnt 3) (>= ling-cnt 12)))]
+             [fast-rush? (and early-fast-win? def-below-floor?
+                              (or reap-or-ling?
+                                  (and (or (l2-ctx-under-base-attack? ctx)
+                                           (l2-ctx-early-survival-crisis? ctx))
+                                       (< (l2-ctx-live-army-supply ctx) 12.0))))]
+             [banshee-cnt (max (fp-enemy-count fp 'banshee) (if (hash? kc) (hash-ref kc 'banshee 0) 0))]
+             [vis-air-cnt (threat-summary-air-combat-cnt ts)]
+             [combat-air-cnt (max vis-air-cnt (l2-owm-sum-syms kc TERRAN-OWM-COMBAT-AIR-SYMS))]
+             [cap-air? (or (threat-summary-capital-air? ts)
+                           (> (l2-owm-sum-syms kc TERRAN-OWM-CAPITAL-AIR-SYMS) 0)
+                           (> (l2-owm-sum-syms bc TERRAN-OWM-CAPITAL-AIR-BLDGS) 0))]
+             [owm-cloak? (and live-game?
+                              (or (> (l2-owm-sum-syms kc TERRAN-OWM-CLOAK-UNIT-SYMS) 0)
+                                  (> (l2-owm-sum-syms bc TERRAN-OWM-CLOAK-BLDG-SYMS) 0)))]
+             [confirmed-cloak? (or (> banshee-cnt 0)
+                                   (threat-summary-cloak? ts)
+                                   (> (fp-enemy-count fp 'lurker) 0)
+                                   (> (l2-owm-sum-syms kc TERRAN-OWM-CLOAK-EXT-SYMS) 0)
+                                   (> (l2-owm-sum-syms bc TERRAN-OWM-CLOAK-BLDG-SYMS) 0))]
+             [colossus-cnt (max (fp-enemy-count fp 'colossus) (if (hash? kc) (hash-ref kc 'colossus 0) 0))]
+             [robo-bay? (or (> (fp-enemy-count fp 'robotics-bay) 0)
+                            (> (l2-owm-sum-syms bc '(robotics-bay robotics-support-bay)) 0))]
+             [e-tank-cnt (+ (fp-enemy-count fp 'siege-tank) (fp-enemy-count fp 'siege-tank-sieged))]
+             [e-bio-cnt (+ (fp-enemy-count fp 'marine) (fp-enemy-count fp 'marauder))]
+             [tvt-tank-core? (and (eq? erace 'Terran) (not cap-air?) (>= e-tank-cnt 4) (>= e-bio-cnt 4))]
+             [wall-st (l2-ctx-wall-st ctx)]
+             [rush-prob (exact->inexact (safe-finite-real (hash-ref wall-st 'l85-rush-prob 0.0) 0.0))]
+             [one-b-2g? (and (hash-ref wall-st 'l85-1base-double-gas? #f) #t)]
+             [miss-prod? (and (hash-ref wall-st 'l85-missing-main-prod? #f) #t)]
+             [tvp-proxy? (and live-game? (eq? erace 'Protoss) (< frame (SC2-SECONDS->FRAMES 330.0))
+                              (or (>= rush-prob 0.60) (l2-ctx-forward-proxy-detected? ctx) one-b-2g? miss-prod?))]
+             [tvz-rush-tank? (and live-game? (eq? erace 'Zerg) (< frame (SC2-SECONDS->FRAMES 330.0))
+                                  (or (>= rush-prob 0.55) one-b-2g? (l2-ctx-forward-proxy-detected? ctx)))]
+             [roach-cnt (max (fp-enemy-count fp 'roach) (if (hash? kc) (hash-ref kc 'roach 0) 0))]
+             [rav-cnt (max (fp-enemy-count fp 'ravager) (if (hash? kc) (hash-ref kc 'ravager 0) 0))]
+             [tvz-roach-bunker? (and (eq? erace 'Zerg) (< frame (SC2-SECONDS->FRAMES 360.0))
+                                     (or (> (fp-enemy-count fp 'roach-warren) 0)
+                                         (> (l2-owm-sum-syms bc '(roach-warren)) 0)
+                                         (>= roach-cnt 2) (>= rav-cnt 1)
+                                         (and one-b-2g? (>= frame (SC2-SECONDS->FRAMES 89.3)))))]
+             [tvp-proxy-bunker? (and (eq? erace 'Protoss) (< frame (SC2-SECONDS->FRAMES 300.0))
+                                     (or (>= rush-prob 0.55) one-b-2g? miss-prod?))]
+             [ht-archon-cnt (max (+ (fp-enemy-count fp 'high-templar) (fp-enemy-count fp 'archon))
+                                 (l2-owm-sum-syms kc '(high-templar archon))
+                                 (if (or (> (fp-enemy-count fp 'templar-archive) 0)
+                                         (> (l2-owm-sum-syms bc '(templar-archive templar-archives)) 0))
+                                     2 0))]
+             [res (hasheq 'fp fp
+                          'reaper-cnt reap-cnt 'ling-cnt ling-cnt
+                          'fast-rush? fast-rush? 'reaper-or-ling? reap-or-ling?
+                          'banshee-cnt banshee-cnt 'vis-air-cnt vis-air-cnt
+                          'combat-air-cnt combat-air-cnt
+                          'vis-ground-atk-air-cnt (threat-summary-ground-atk-air-cnt ts)
+                          'enemy-capital-air? cap-air?
+                          'real-combat-air-urgent? (or cap-air? (>= banshee-cnt 2) (>= combat-air-cnt 3))
+                          'owm-cloak? owm-cloak? 'confirmed-cloak? confirmed-cloak?
+                          'colossus-cnt colossus-cnt 'robo-bay? robo-bay?
+                          'tvt-tank-core? tvt-tank-core?
+                          'tvp-proxy? tvp-proxy? 'tvz-rush-tank? tvz-rush-tank?
+                          'tvz-roach-bunker? tvz-roach-bunker?
+                          'proactive-bunker? (or tvz-roach-bunker? tvp-proxy-bunker?)
+                          'ht-archon-cnt ht-archon-cnt)])
+        (when (hash? sc) (hash-set! sc 'terran-frame-intel res))
+        res)))
 
 (define (l2-terran-early-fast-rush-min-reserve ctx)
   (define ready-bldg-types (l2-ctx-ready-bldg-types ctx))
@@ -26058,44 +26116,85 @@
          (sc2-min-cost 'marine)
          0)))
 
+(define (l2-terran-try-attach-addon! ctx fac addon-sym slot-key group-id def-id def-dx def-dy
+                                     #:decrement-slot? [dec-slot? #t])
+  (define live-game? (l2-ctx-live-obs-harvesters? ctx))
+  (define fp (l2-ctx-fp ctx))
+  (define base-x (l2-ctx-base-x ctx))
+  (define base-y (l2-ctx-base-y ctx))
+  (define frame (l2-ctx-frame ctx))
+  (define rt (l2-ctx-rt ctx))
+  (define fid (hash-ref fac 'id def-id))
+  (and (or (not live-game?)
+           (and (not (l2-addon-pad-blocked? ctx fac))
+                (not (eq? (hash-ref fac 'under-attack #f) #t))
+                (not (fp-active-enemy-combat-within? fp (hash-ref fac 'x base-x) (hash-ref fac 'y base-y) 6.5))))
+       (l2-addon-retry-ready? ctx fac addon-sym)
+       (or (not live-game?)
+           (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt)
+                                      (list 'terran-addon-emit fid addon-sym) frame 36))
+       (let ([ax (safe-coord (+ (hash-ref fac 'x (+ base-x def-dx)) SC2-TERRAN-ADDON-OFFSET-X)
+                             (+ base-x def-dx SC2-TERRAN-ADDON-OFFSET-X))]
+             [ay (safe-coord (+ (hash-ref fac 'y (+ base-y def-dy)) SC2-TERRAN-ADDON-OFFSET-Y)
+                             (+ base-y def-dy SC2-TERRAN-ADDON-OFFSET-Y))])
+         (l2-recall-building-group! ctx group-id)
+         (l2-emit! ctx (list 'build addon-sym ax ay))
+         (l2-addon-record-emit! ctx fac addon-sym)
+         (set-add! (l2-ctx-claimed-addon-fac-ids ctx) fid)
+         (order-ledger-record-issued! (l2-ctx-oledger ctx) fid 'build addon-sym ax ay frame)
+         (set-l2-ctx-bldg-types! ctx (cons addon-sym (l2-ctx-bldg-types ctx)))
+         (when (and dec-slot? live-game?)
+           (define slots (l2-ctx-open-prod-slots ctx))
+           (hash-set! slots slot-key (max 0 (sub1 (hash-ref slots slot-key 0)))))
+         (l2-spend-resources-and-supply! ctx (sc2-min-cost addon-sym) (sc2-gas-cost addon-sym) 0)
+         #t)))
+
+(define (l2-terran-train-rax-tl-unit! ctx unit-sym rax-tl-open-now
+                                      #:max-batch [max-batch #f]
+                                      #:respect-bo-reserve? [respect-bo? #t])
+  (define live-game? (l2-ctx-live-obs-harvesters? ctx))
+  (define open-prod-slots (l2-ctx-open-prod-slots ctx))
+  (define pre-slots (hash-ref open-prod-slots 'barracks 0))
+  (define clamped? (and live-game? (> rax-tl-open-now 0) (< rax-tl-open-now pre-slots)))
+  (when clamped? (hash-set! open-prod-slots 'barracks rax-tl-open-now))
+  (define trained?
+    (l2-try-train-unit! ctx unit-sym 'barracks 5
+                        #:max-batch max-batch
+                        #:respect-bo-reserve? respect-bo?))
+  (define post-slots (hash-ref open-prod-slots 'barracks 0))
+  (define consumed (max 0 (- (if clamped? rax-tl-open-now pre-slots) post-slots)))
+  (when clamped? (hash-set! open-prod-slots 'barracks (max 0 (- pre-slots consumed))))
+  (if trained?
+      (let ([next-tl (max 0 (- rax-tl-open-now consumed))])
+        (hash-set! open-prod-slots 'barracks-techlab-open next-tl)
+        next-tl)
+      rax-tl-open-now))
+
 (define (l2-terran-phase1-orbital-addon-expand! ctx)
   (define allow-exact-wall-slot? (l2-ctx-allow-exact-wall-slot? ctx))
   (define ally-bldgs (l2-ctx-ally-bldgs ctx))
   (define base-x (l2-ctx-base-x ctx))
   (define base-y (l2-ctx-base-y ctx))
-  (define blocked-nat-expanded-early? (l2-ctx-blocked-nat-expanded-early? ctx))
   (define bypass-wall-depot1? (l2-ctx-bypass-wall-depot1? ctx))
   (define cd-tracker (l2-ctx-cd-tracker ctx))
-  (define crisis-freeze-expand-or-gas? (l2-ctx-crisis-freeze-expand-or-gas? ctx))
   (define crisis-tech-upgrade-deferral? (l2-ctx-crisis-tech-upgrade-deferral? ctx))
-  (define cur-escrow-age-frames (l2-ctx-cur-escrow-age-frames ctx))
-  (define desired-bases (l2-ctx-desired-bases ctx))
   (define early-survival-crisis? (l2-ctx-early-survival-crisis? ctx))
   (define eff-phase-supply (l2-ctx-eff-phase-supply ctx))
   (define endgame-corner-hunt? (l2-ctx-endgame-corner-hunt? ctx))
   (define enemy-units (l2-ctx-enemy-units ctx))
-  (define escrow-suppressed-active? (l2-ctx-escrow-suppressed-active? ctx))
   (define forward-proxy-detected? (l2-ctx-forward-proxy-detected? ctx))
   (define frame (l2-ctx-frame ctx))
-  (define hard-supply-lockout-reserve-min (l2-ctx-hard-supply-lockout-reserve-min ctx))
-  (define in-base-proxy-completed-cannon? (l2-ctx-in-base-proxy-completed-cannon? ctx))
-  (define intel-confidence (l2-ctx-intel-confidence ctx))
   (define live-army-supply (l2-ctx-live-army-supply ctx))
   (define live-enemy-threat-supply (l2-ctx-live-enemy-threat-supply ctx))
-  (define live-game-obs? (l2-ctx-live-game-obs? ctx))
   (define live-game? (l2-ctx-live-obs-harvesters? ctx))
-  (define macro-plan (l2-ctx-macro-plan ctx))
-  (define max-escrow-timeout-frames (l2-ctx-max-escrow-timeout-frames ctx))
   (define nat-x (l2-ctx-nat-x ctx))
   (define nat-y (l2-ctx-nat-y ctx))
   (define natural-blocked? (l2-ctx-natural-blocked? ctx))
   (define obs (l2-ctx-obs ctx))
   (define oledger (l2-ctx-oledger ctx))
   (define open-prod-slots (l2-ctx-open-prod-slots ctx))
-  (define orphaned-prereqs (l2-ctx-orphaned-prereqs ctx))
   (define ready-bldg-types (l2-ctx-ready-bldg-types ctx))
   (define rt (l2-ctx-rt ctx))
-  (define supply-used (l2-ctx-supply-used ctx))
   (define tech-obs (l2-ctx-tech-obs ctx))
   (define terran-ramp-wall (l2-ctx-terran-ramp-wall ctx))
   (define total-workers (l2-ctx-total-workers ctx))
@@ -26104,33 +26203,25 @@
   (define fp (l2-ctx-fp ctx))
   (define ts (fp-threat-summary fp))
   (define urgent-combat-or-intel-need? (l2-ctx-urgent-combat-or-intel-need? ctx))
+  (define intel (l2-terran-frame-intel ctx))
   (define ccs (frame-perception-ally-ths fp))
   (set-l2-ctx-ccs! ctx ccs)
-  (define refineries-rev '())
-  (define active-refineries-rev '())
-  (for ([b (in-list (frame-perception-ally-gas-bldgs fp))])
-    (when (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'refinery)
-      (set! refineries-rev (cons b refineries-rev))
-      (when (l2-active-gas-bldg? ctx b)
-        (set! active-refineries-rev (cons b active-refineries-rev)))))
-  (define barracks-rev '())
-  (define factories-rev '())
-  (for ([b (in-list (frame-perception-ally-prod-bldgs fp))])
-    (define cs (fast-canonical-structure-sym (unit-type-sym b)))
-    (cond
-      [(eq? cs 'barracks) (set! barracks-rev (cons b barracks-rev))]
-      [(eq? cs 'factory)  (set! factories-rev (cons b factories-rev))]))
-  (define refineries (reverse refineries-rev))
-  (define active-refineries (reverse active-refineries-rev))
+  (define active-refineries
+    (for/list ([b (in-list (frame-perception-ally-gas-bldgs fp))]
+               #:when (and (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'refinery)
+                           (l2-active-gas-bldg? ctx b)))
+      b))
+  (define-values (barracks-list factories-list)
+    (for/fold ([br '()] [fr '()] #:result (values (reverse br) (reverse fr)))
+              ([b (in-list (frame-perception-ally-prod-bldgs fp))])
+      (case (fast-canonical-structure-sym (unit-type-sym b))
+        [(barracks) (values (cons b br) fr)]
+        [(factory)  (values br (cons b fr))]
+        [else (values br fr)])))
   (set-l2-ctx-active-refineries! ctx active-refineries)
-  (define barracks-list (reverse barracks-rev))
   (set-l2-ctx-barracks-list! ctx barracks-list)
-  (define factories-list (reverse factories-rev))
   (set-l2-ctx-factories-list! ctx factories-list)
   (define mule-patch-id (hash-ref obs 'mineral-patch-id SC2-SYNTHETIC-MINERAL-PATCH-ID))
-  (define raw-mineral-patches
-       (let ([mps (hash-ref obs 'mineral-patches '())])
-         (if (list? mps) (filter hash? mps) '())))
   (define splash-st (rt-splash-state rt))
   (define scanned-pts '())
   (define claimed-mule-patches (mutable-seteqv))
@@ -26169,77 +26260,29 @@
                                                 dark-templar banshee ghost widow-mine widow-mine-burrowed)))))
                e)
              raw-ripples)))
-      ;; L29-P0-3 (`#52/#54` CloakLoss): Prioritize UNDETECTED (`cloak=1` / shimmer / burrowed) threats
-      ;; NOT already covered by a Raven or Missile Turret, closest to our base/natural!
       (define (cand-priority-score e)
         (define ex0 (exact->inexact (hash-ref e 'x nat-x)))
         (define ey0 (exact->inexact (hash-ref e 'y nat-y)))
         (define clk (hash-ref e 'cloak 0))
         (define undet?
-          (or (eqv? clk 1)
-              (eq? clk 'cloaked)
-              (= (hash-ref e 'display-type 1) 3)
-              (eq? (hash-ref e 'burrowed #f) #t)
-              (eq? (hash-ref e 'is-burrowed #f) #t)
+          (or (eqv? clk 1) (eq? clk 'cloaked) (= (hash-ref e 'display-type 1) 3)
+              (eq? (hash-ref e 'burrowed #f) #t) (eq? (hash-ref e 'is-burrowed #f) #t)
               (not (hash-has-key? e 'type))))
-        (define det-pen (if (covered-by-det? ex0 ey0) 500.0 0.0))
-        (define undet-pen (if undet? 0.0 100.0))
-        (+ det-pen undet-pen
-           (min (dist2d base-x base-y ex0 ey0)
-                (dist2d nat-x nat-y ex0 ey0))))
-      (set! scan-candidates-box
-            (sort raw-cands < #:key cand-priority-score)))
+        (+ (if (covered-by-det? ex0 ey0) 500.0 0.0)
+           (if undet? 0.0 100.0)
+           (min (dist2d base-x base-y ex0 ey0) (dist2d nat-x nat-y ex0 ey0))))
+      (set! scan-candidates-box (sort raw-cands < #:key cand-priority-score)))
     scan-candidates-box)
-  (define ally-combat-units (l2-ctx-ally-combat-units ctx))
-  ;; Loop 62 Phase 2: Delegate Terran OC MULE-vs-Scan energy floors, 32t uncovered cloak hard-block,
-  ;; and safe mineral patch selection to pure leaf `lib/plan/macro-ability-policy.rkt` (exact parity
-  ;; with `sc2-protobuf-ws.rkt`, zero duplicated scan/MULE policy tables!).
+  ;; Delegate Terran OC MULE-vs-Scan energy floors, 32t uncovered cloak hard-block,
+  ;; and safe mineral patch selection to pure leaf `lib/plan/macro-ability-policy.rkt`.
   (define mule-policy-latch (rt-macro-policy-latch rt))
   (define scan-cands-now (get-scan-candidates))
-  (define owm-cloak-threat-known?
-    (let* ([owm-s (and rt (opponent-world-model-last-summary (rt-opponent-world-model rt)))]
-           [kc (and owm-s (opponent-world-summary-known-unit-counts owm-s))]
-           [bc (and owm-s (opponent-world-summary-known-bldg-counts owm-s))])
-      (and live-game?
-           (or (and (hash? kc)
-                    (> (+ (hash-ref kc 'dark-templar 0)
-                          (hash-ref kc 'banshee 0)
-                          (hash-ref kc 'lurker 0)
-                          (hash-ref kc 'lurker-burrowed 0)
-                          (hash-ref kc 'lurker-mp-burrowed 0)
-                          (hash-ref kc 'ghost 0))
-                       0))
-               (and (hash? bc)
-                    (> (+ (hash-ref bc 'dark-shrine 0)
-                          (hash-ref bc 'lurker-den 0)
-                          (hash-ref bc 'lurker-den-mp 0))
-                       0))))))
+  (define owm-cloak-threat-known? (hash-ref intel 'owm-cloak? #f))
   (when (and live-game?
              (or (pair? scan-cands-now)
                  owm-cloak-threat-known?
                  (and tech-obs (enemy-tech-observation-requires-detection? tech-obs))))
     (set-macro-policy-latch-seen-enemy-cloak?! mule-policy-latch #t))
-  (define (hash->macro-enemy-info e #:force-cloak1? [force-cloak1? #f])
-    (define sym (fast-canonical-unit-sym (unit-type-sym e)))
-    (define cv (hash-ref e 'cloak 0))
-    (define cloak-i
-      (cond
-        [(or force-cloak1? (eqv? cv 1) (eq? cv 'cloaked)
-             (eq? (hash-ref e 'cloaked #f) #t) (= (hash-ref e 'display-type 1) 3))
-         1]
-        [(or (eqv? cv 2) (eq? cv 'cloaked-detected)) 2]
-        [else 0]))
-    (macro-enemy-info sym
-                      (hash-ref e 'unit-type-id 0)
-                      (exact->inexact (hash-ref e 'x nat-x))
-                      (exact->inexact (hash-ref e 'y nat-y))
-                      (exact->inexact (hash-ref e 'z 0.0))
-                      cloak-i
-                      (or (eq? (hash-ref e 'burrowed #f) #t)
-                          (eq? (hash-ref e 'is-burrowed #f) #t))
-                      (or (eq? (hash-ref e 'flying #f) #t)
-                          (eq? (hash-ref e 'is-flying #f) #t)
-                          (fast-unit-is-flying-sym? sym))))
   (define l2-mule-ready-oc-infos
     (for/list ([cc (in-list ccs)]
                #:when (and (eq? (unit-type-sym cc) 'orbital-command)
@@ -26249,95 +26292,93 @@
                      (exact->inexact (hash-ref cc 'x base-x))
                      (exact->inexact (hash-ref cc 'y base-y))
                      (exact->inexact (hash-ref cc 'energy SC2-ORBITAL-MULE-ENERGY)))))
-  (define l2-mule-th-infos
-    (for/list ([cc (in-list ccs)] #:when (hash? cc))
-      (define raw-cs (unit-type-sym cc))
-      (macro-th-info (hash-ref cc 'id 301)
-                     raw-cs
-                     (exact->inexact (hash-ref cc 'x base-x))
-                     (exact->inexact (hash-ref cc 'y base-y))
-                     (>= (hash-ref cc 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
-                     (or (not (l2-building-grounded-and-powered? ctx cc))
-                         (eq? (hash-ref cc 'flying #f) #t)
-                         (eq? (hash-ref cc 'is-flying #f) #t)))))
-  (define l2-mule-self-infos
-    (append
-     (for/list ([u (in-list (or (l2-ctx-ally-units ctx) '()))] #:when (hash? u))
-       (define sym (fast-canonical-unit-sym (unit-type-sym u)))
-       (macro-self-unit-info sym
-                             (hash-ref u 'unit-type-id 0)
-                             (exact->inexact (hash-ref u 'x base-x))
-                             (exact->inexact (hash-ref u 'y base-y))
-                             (exact->inexact (hash-ref u 'z 0.0))
-                             #f
-                             (memq sym '(scv probe drone))
-                             #t))
-     (for/list ([b (in-list ally-bldgs)] #:when (hash? b))
-       (define sym (fast-canonical-structure-sym (unit-type-sym b)))
-       (macro-self-unit-info sym
-                             (hash-ref b 'unit-type-id 0)
-                             (exact->inexact (hash-ref b 'x base-x))
-                             (exact->inexact (hash-ref b 'y base-y))
-                             (exact->inexact (hash-ref b 'z 0.0))
-                             #t
-                             #f
-                             (>= (hash-ref b 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)))))
-  (define l2-mule-enemy-infos
-    (append
-     (for/list ([e (in-list enemy-units)] #:when (hash? e))
-       (hash->macro-enemy-info e))
-     (for/list ([eb (in-list enemy-bldgs)] #:when (hash? eb))
-       (hash->macro-enemy-info eb))
-     (for/list ([sh (in-list scan-cands-now)]
-                #:when (and (hash? sh) (not (hash-has-key? sh 'type))))
-       (hash->macro-enemy-info sh #:force-cloak1? #t))))
-  (define l2-mule-mineral-infos
-    (for/list ([mp (in-list raw-mineral-patches)]
-               #:when (and (hash? mp)
-                           (> (hash-ref mp 'id 0) 0)
-                           (> (hash-ref mp 'mineral-contents 1000) 0)))
-      (macro-mineral-info (hash-ref mp 'id 0)
-                          (exact->inexact (hash-ref mp 'x base-x))
-                          (exact->inexact (hash-ref mp 'y base-y))
-                          (hash-ref mp 'mineral-contents 1500)
-                          (not (eqv? (hash-ref mp 'display-type 1) 2)))))
   (define l2-terran-oc-under-pressure?
-    (and live-game?
-         (or under-base-attack?
-             urgent-combat-or-intel-need?
-             (> live-enemy-threat-supply 0))))
-  (define l2-terran-active-bases
-    (max 1 (count (lambda (th)
-                    (and (macro-th-info? th)
-                         (macro-th-info-completed? th)
-                         (not (macro-th-info-flying? th))))
-                  l2-mule-th-infos)))
-  (define step-mule-min-pressure?
-    (and live-game?
-         (l2-arbiter-override-pressure? ctx 'budget-mineral 224 6)
-         (>= (l2-ctx-gas ctx) 200)
-         (< (l2-ctx-minerals ctx) 150)))
-  (define step-mule-gas-pressure?
-    (and live-game? (l2-arbiter-override-pressure? ctx 'budget-gas)))
-  (define l2-mule-policy
-    (if (pair? l2-mule-ready-oc-infos)
-        (evaluate-terran-mule-policy
-         #:latch mule-policy-latch
-         #:loop (if live-game? frame 0)
-         #:ready-ocs l2-mule-ready-oc-infos
-         #:self-units l2-mule-self-infos
-         #:enemy-units l2-mule-enemy-infos
-         #:townhalls l2-mule-th-infos
-         #:worker-count total-workers
-         #:known-enemy-race (let ([er (l2-ctx-effective-enemy-race ctx)])
-                              (and (memq er '(Zerg Terran Protoss Random)) er))
-         #:under-pressure? l2-terran-oc-under-pressure?
-         #:cloak-threat-known? (or owm-cloak-threat-known?
-                                   (and tech-obs (enemy-tech-observation-requires-detection? tech-obs)))
-         #:active-bases l2-terran-active-bases
-         #:mineral-override-pressure? step-mule-min-pressure?
-         #:gas-override-pressure? step-mule-gas-pressure?)
-        #f))
+    (and live-game? (or under-base-attack? urgent-combat-or-intel-need? (> live-enemy-threat-supply 0))))
+  (define-values (l2-mule-th-infos l2-mule-enemy-infos l2-mule-mineral-infos l2-mule-policy)
+    (if (null? l2-mule-ready-oc-infos)
+        (values '() '() '() #f)
+        (let ()
+          (define (hash->macro-enemy-info e #:force-cloak1? [force-cloak1? #f])
+            (define sym (fast-canonical-unit-sym (unit-type-sym e)))
+            (define cv (hash-ref e 'cloak 0))
+            (define cloak-i
+              (cond
+                [(or force-cloak1? (eqv? cv 1) (eq? cv 'cloaked)
+                     (eq? (hash-ref e 'cloaked #f) #t) (= (hash-ref e 'display-type 1) 3)) 1]
+                [(or (eqv? cv 2) (eq? cv 'cloaked-detected)) 2]
+                [else 0]))
+            (macro-enemy-info sym (hash-ref e 'unit-type-id 0)
+                              (exact->inexact (hash-ref e 'x nat-x))
+                              (exact->inexact (hash-ref e 'y nat-y))
+                              (exact->inexact (hash-ref e 'z 0.0))
+                              cloak-i
+                              (or (eq? (hash-ref e 'burrowed #f) #t) (eq? (hash-ref e 'is-burrowed #f) #t))
+                              (or (eq? (hash-ref e 'flying #f) #t) (eq? (hash-ref e 'is-flying #f) #t)
+                                  (fast-unit-is-flying-sym? sym))))
+          (define th-infos
+            (for/list ([cc (in-list ccs)] #:when (hash? cc))
+              (macro-th-info (hash-ref cc 'id 301) (unit-type-sym cc)
+                             (exact->inexact (hash-ref cc 'x base-x))
+                             (exact->inexact (hash-ref cc 'y base-y))
+                             (>= (hash-ref cc 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
+                             (or (not (l2-building-grounded-and-powered? ctx cc))
+                                 (eq? (hash-ref cc 'flying #f) #t)
+                                 (eq? (hash-ref cc 'is-flying #f) #t)))))
+          (define self-infos
+            (append
+             (for/list ([u (in-list (or (l2-ctx-ally-units ctx) '()))] #:when (hash? u))
+               (define sym (fast-canonical-unit-sym (unit-type-sym u)))
+               (macro-self-unit-info sym (hash-ref u 'unit-type-id 0)
+                                     (exact->inexact (hash-ref u 'x base-x))
+                                     (exact->inexact (hash-ref u 'y base-y))
+                                     (exact->inexact (hash-ref u 'z 0.0))
+                                     #f (memq sym '(scv probe drone)) #t))
+             (for/list ([b (in-list ally-bldgs)] #:when (hash? b))
+               (macro-self-unit-info (fast-canonical-structure-sym (unit-type-sym b))
+                                     (hash-ref b 'unit-type-id 0)
+                                     (exact->inexact (hash-ref b 'x base-x))
+                                     (exact->inexact (hash-ref b 'y base-y))
+                                     (exact->inexact (hash-ref b 'z 0.0))
+                                     #t #f
+                                     (>= (hash-ref b 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)))))
+          (define enemy-infos
+            (append
+             (for/list ([e (in-list enemy-units)] #:when (hash? e)) (hash->macro-enemy-info e))
+             (for/list ([eb (in-list enemy-bldgs)] #:when (hash? eb)) (hash->macro-enemy-info eb))
+             (for/list ([sh (in-list scan-cands-now)] #:when (and (hash? sh) (not (hash-has-key? sh 'type))))
+               (hash->macro-enemy-info sh #:force-cloak1? #t))))
+          (define raw-mps (let ([mps (hash-ref obs 'mineral-patches '())]) (if (list? mps) (filter hash? mps) '())))
+          (define min-infos
+            (for/list ([mp (in-list raw-mps)]
+                       #:when (and (> (hash-ref mp 'id 0) 0) (> (hash-ref mp 'mineral-contents 1000) 0)))
+              (macro-mineral-info (hash-ref mp 'id 0)
+                                  (exact->inexact (hash-ref mp 'x base-x))
+                                  (exact->inexact (hash-ref mp 'y base-y))
+                                  (hash-ref mp 'mineral-contents 1500)
+                                  (not (eqv? (hash-ref mp 'display-type 1) 2)))))
+          (define active-bases
+            (max 1 (count (lambda (th) (and (macro-th-info-completed? th) (not (macro-th-info-flying? th)))) th-infos)))
+          (define pol
+            (evaluate-terran-mule-policy
+             #:latch mule-policy-latch
+             #:loop (if live-game? frame 0)
+             #:ready-ocs l2-mule-ready-oc-infos
+             #:self-units self-infos
+             #:enemy-units enemy-infos
+             #:townhalls th-infos
+             #:worker-count total-workers
+             #:known-enemy-race (let ([er (l2-ctx-effective-enemy-race ctx)])
+                                  (and (memq er '(Zerg Terran Protoss Random)) er))
+             #:under-pressure? l2-terran-oc-under-pressure?
+             #:cloak-threat-known? (or owm-cloak-threat-known?
+                                       (and tech-obs (enemy-tech-observation-requires-detection? tech-obs)))
+             #:active-bases active-bases
+             #:mineral-override-pressure? (and live-game?
+                                               (l2-arbiter-override-pressure? ctx 'budget-mineral 224 6)
+                                               (>= (l2-ctx-gas ctx) 200) ; physics: gas surplus vs mineral squeeze
+                                               (< (l2-ctx-minerals ctx) 150)) ; physics: low-mineral squeeze threshold
+             #:gas-override-pressure? (and live-game? (l2-arbiter-override-pressure? ctx 'budget-gas))))
+          (values th-infos enemy-infos min-infos pol))))
   (define enemy-cloaked-or-burrowed-active?
     (or (pair? scan-cands-now)
         (and l2-mule-policy (terran-mule-policy-result-hard-blocked? l2-mule-policy))
@@ -26347,9 +26388,7 @@
                  (macro-policy-latch-seen-terran-cloak-tech? mule-policy-latch)
                  owm-cloak-threat-known?
                  (and tech-obs (enemy-tech-observation-requires-detection? tech-obs))))))
-  ;; Loop 64 A5/B3 (`#1755`, Graph 20, `#1788` SC2 `255` EFFECT_SUPPLYDROP):
-  ;; Calldown: Extra Supplies on a completed non-upgraded Supply Depot during 4:00-12:00
-  ;; combat supply blocks (< 192 cap) while preserving Scan reserves.
+  ;; Calldown: Extra Supplies on a completed non-upgraded Supply Depot during midgame supply blocks.
   (define l2-supply-drop-depot-infos
     (if (and live-game? (pair? l2-mule-ready-oc-infos))
         (for/list ([b (in-list ally-bldgs)]
@@ -26358,448 +26397,284 @@
                                      '(supply-depot supply-depot-lowered))))
           (define bsym (fast-canonical-structure-sym (unit-type-sym b)))
           (define tid (hash-ref b 'id 0))
-          (define max-hp (exact->inexact (hash-ref b 'max-hp (hash-ref b 'health-max 400.0))))
           (define already-upg?
-            (or (> max-hp 450.0)
+            (or (> (exact->inexact (hash-ref b 'max-hp (hash-ref b 'health-max 400.0))) 450.0)
                 (eq? (hash-ref b 'extra-supplies? #f) #t)
                 (memq 'supply-drop (hash-ref b 'buffs '()))
                 (memq 'calldown-extra-supplies (hash-ref b 'buffs '()))
                 (and (exact-integer? tid) (> tid 0)
                      (not (refractory-ready? (live-bot-runtime-cooldown-tracker rt)
-                                             (list 'oc-supply-drop-depot tid)
-                                             frame
-                                             672)))))
-          (macro-depot-info tid
-                            bsym
+                                             (list 'oc-supply-drop-depot tid) frame (SC2-SECONDS->FRAMES 30.0))))))
+          (macro-depot-info tid bsym
                             (exact->inexact (hash-ref b 'x base-x))
                             (exact->inexact (hash-ref b 'y base-y))
                             (>= (hash-ref b 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
                             already-upg?))
         '()))
   (define l2-supply-drop-dec
-    (if (and live-game? (pair? l2-mule-ready-oc-infos) (pair? l2-supply-drop-depot-infos))
-        (evaluate-terran-supply-drop-policy
-         #:loop frame
-         #:supply-used supply-used
-         #:supply-cap (l2-ctx-supply-cap ctx)
-         #:ready-ocs l2-mule-ready-oc-infos
-         #:depots l2-supply-drop-depot-infos
-         #:under-pressure? l2-terran-oc-under-pressure?
-         #:cloak-seen? enemy-cloaked-or-burrowed-active?
-         #:mule-policy l2-mule-policy)
-        #f))
-  (define l2-supply-drop-oc-id
-    (and l2-supply-drop-dec (terran-supply-drop-decision-oc-tag l2-supply-drop-dec)))
-  (define l2-supply-drop-depot-id
-    (and l2-supply-drop-dec (terran-supply-drop-decision-depot-tag l2-supply-drop-dec)))
-  (define-values (p1-fast-rush-override? p1-reaper-or-ling-swarm-override? _p1-reap _p1-ling)
-    (l2-terran-early-fast-rush-status ctx))
+    (and live-game? (pair? l2-mule-ready-oc-infos) (pair? l2-supply-drop-depot-infos)
+         (evaluate-terran-supply-drop-policy
+          #:loop frame #:supply-used (l2-ctx-supply-used ctx) #:supply-cap (l2-ctx-supply-cap ctx)
+          #:ready-ocs l2-mule-ready-oc-infos #:depots l2-supply-drop-depot-infos
+          #:under-pressure? l2-terran-oc-under-pressure?
+          #:cloak-seen? enemy-cloaked-or-burrowed-active? #:mule-policy l2-mule-policy)))
+  (define l2-supply-drop-oc-id (and l2-supply-drop-dec (terran-supply-drop-decision-oc-tag l2-supply-drop-dec)))
+  (define l2-supply-drop-depot-id (and l2-supply-drop-dec (terran-supply-drop-decision-depot-tag l2-supply-drop-dec)))
+  (define p1-fast-rush-override? (hash-ref intel 'fast-rush? #f))
+  (define p1-reaper-or-ling-swarm-override? (hash-ref intel 'reaper-or-ling? #f))
   (for ([cc (in-list ccs)])
-       (define raw-ctype (unit-type-sym cc))
-       (define cid (hash-ref cc 'id 301))
-       (define cenergy (hash-ref cc 'energy SC2-ORBITAL-MULE-ENERGY))
+    (define raw-ctype (unit-type-sym cc))
+    (define cid (hash-ref cc 'id 301))
+    (define cenergy (hash-ref cc 'energy SC2-ORBITAL-MULE-ENERGY))
+    (cond
+      [(and (eq? raw-ctype 'command-center)
+            (l2-building-grounded-and-powered? ctx cc)
+            (>= (hash-ref cc 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
+            (<= (hash-ref cc 'order-count 0) 0)
+            (= (hash-ref cc 'order-ability-id 0) 0)
+            (memq 'barracks ready-bldg-types)
+            (not (order-ledger-facility-busy? oledger cc frame))
+            (or (not p1-fast-rush-override?)
+                (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'orbital-command))
+                    (l2-terran-early-fast-rush-min-reserve ctx)))
+            (>= (l2-ctx-minerals ctx) (sc2-min-cost 'orbital-command))
+            (not (l2-brain-reserves-for-higher? ctx 'orbital-command (sc2-min-cost 'orbital-command)))
+            (l2-non-combat-min-ok? ctx (sc2-min-cost 'orbital-command) 'orbital-command)
+            (or (not live-game?)
+                (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt)
+                                           (list 'morph-cc cid 'orbital-command) frame 28)))
+       (l2-recall-building-group! ctx 4)
+       (l2-emit! ctx (list 'morph cid 'orbital-command))
+       (order-ledger-record-issued! oledger cid 'morph 'orbital-command base-x base-y frame)
+       (set-l2-ctx-morphing-bldg-types! ctx (cons 'orbital-command (l2-ctx-morphing-bldg-types ctx)))
+       (when live-game?
+         (hash-set! open-prod-slots 'townhall (max 0 (sub1 (hash-ref open-prod-slots 'townhall 0)))))
+       (l2-spend-resources-and-supply! ctx (sc2-min-cost 'orbital-command) 0 0)]
+      [(and (eq? raw-ctype 'orbital-command)
+            (l2-building-grounded-and-powered? ctx cc)
+            (>= (hash-ref cc 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS))
+       (define last-scan-f (hash-ref splash-st 'last-scan-frame -9999))
+       (define scan-ready?
+         (and (>= cenergy SC2-ORBITAL-SCAN-ENERGY)
+              (or (not live-game?) (< frame last-scan-f) (>= (- frame last-scan-f) 44))))
+       (define cloaked-enemy
+         (and scan-ready?
+              (for/first ([e (in-list (get-scan-candidates))]
+                          #:when (let ([ex0 (exact->inexact (hash-ref e 'x nat-x))]
+                                       [ey0 (exact->inexact (hash-ref e 'y nat-y))])
+                                   (not (for/or ([pt (in-list scanned-pts)])
+                                          (define dx (fl- ex0 (exact->inexact (car pt))))
+                                          (define dy (fl- ey0 (exact->inexact (cdr pt))))
+                                          (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 144.0)))))
+                e)))
        (cond
-         [(and (eq? raw-ctype 'command-center)
-               (l2-building-grounded-and-powered? ctx cc)
-               (>= (hash-ref cc 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
-               (<= (hash-ref cc 'order-count 0) 0)
-               (= (hash-ref cc 'order-ability-id 0) 0)
-               (memq 'barracks ready-bldg-types)
-               (not (order-ledger-facility-busy? oledger cc frame))
-               (or (not p1-fast-rush-override?)
-                   (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'orbital-command))
-                       (l2-terran-early-fast-rush-min-reserve ctx)))
-               (>= (l2-ctx-minerals ctx) (sc2-min-cost 'orbital-command))
-               (not (l2-brain-reserves-for-higher? ctx 'orbital-command (sc2-min-cost 'orbital-command)))
-               (l2-non-combat-min-ok? ctx (sc2-min-cost 'orbital-command) 'orbital-command)
+         [cloaked-enemy
+          (define sx (safe-coord (hash-ref cloaked-enemy 'x nat-x) nat-x))
+          (define sy (safe-coord (hash-ref cloaked-enemy 'y nat-y) nat-y))
+          (set! scanned-pts (cons (cons sx sy) scanned-pts))
+          (hash-set! splash-st 'last-scan-frame frame)
+          (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt) (list 'oc-mule cid) frame 44)
+          (l2-emit! ctx (list 'cast-spell cid 'scanner-sweep sx sy))]
+         [(and l2-supply-drop-oc-id l2-supply-drop-depot-id
+               (equal? cid l2-supply-drop-oc-id)
                (or (not live-game?)
-                   (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt)
-                                              (list 'morph-cc cid 'orbital-command)
-                                              frame
-                                              28)))
-          (l2-recall-building-group! ctx 4)
-          (l2-emit! ctx (list 'morph cid 'orbital-command))
-          (order-ledger-record-issued! oledger cid 'morph 'orbital-command base-x base-y frame)
-          (set-l2-ctx-morphing-bldg-types! ctx (cons 'orbital-command (l2-ctx-morphing-bldg-types ctx)))
-          (when live-game?
-            (hash-set! open-prod-slots 'townhall
-                       (max 0 (sub1 (hash-ref open-prod-slots 'townhall 0)))))
-          (l2-spend-resources-and-supply! ctx (sc2-min-cost 'orbital-command) 0 0)]
-         [(and (eq? raw-ctype 'orbital-command)
-               (l2-building-grounded-and-powered? ctx cc)
-               (>= (hash-ref cc 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS))
-          (define last-scan-f (hash-ref splash-st 'last-scan-frame -9999))
-          (define scan-ready?
-            (and (>= cenergy SC2-ORBITAL-SCAN-ENERGY)
-                 (or (not live-game?)
-                     (< frame last-scan-f)
-                     (>= (- frame last-scan-f) 44))))
-          (define cloaked-enemy
-            (and scan-ready?
-                 (for/first ([e (in-list (get-scan-candidates))]
-                             #:when (let ([ex0 (exact->inexact (hash-ref e 'x nat-x))]
-                                          [ey0 (exact->inexact (hash-ref e 'y nat-y))])
-                                      (not (for/or ([pt (in-list scanned-pts)])
-                                             (define dx (fl- ex0 (exact->inexact (car pt))))
-                                             (define dy (fl- ey0 (exact->inexact (cdr pt))))
-                                             (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 144.0)))))
-                   e)))
-          (cond
-            [cloaked-enemy
-             (define sx (safe-coord (hash-ref cloaked-enemy 'x nat-x) nat-x))
-             (define sy (safe-coord (hash-ref cloaked-enemy 'y nat-y) nat-y))
-             (set! scanned-pts (cons (cons sx sy) scanned-pts))
-             (hash-set! splash-st 'last-scan-frame frame)
-             (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt)
-                                        (list 'oc-mule cid)
-                                        frame
-                                        44)
-             (l2-emit! ctx (list 'cast-spell cid 'scanner-sweep sx sy))]
-            [(and l2-supply-drop-oc-id
-                  l2-supply-drop-depot-id
-                  (equal? cid l2-supply-drop-oc-id)
-                  (or (not live-game?)
-                      (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt)
-                                                 (list 'oc-supply-drop cid)
-                                                 frame
-                                                 44)))
-             (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt)
-                                        (list 'oc-supply-drop-depot l2-supply-drop-depot-id)
-                                        frame
-                                        672)
-             (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt)
-                                        (list 'oc-mule cid)
-                                        frame
-                                        44)
-             (l2-emit! ctx (list 'cast-spell cid 'calldown-extra-supplies l2-supply-drop-depot-id))]
-            [(and l2-mule-policy
-                  (terran-oc-mule-allowed? l2-mule-policy cid cenergy)
-                  (or (not live-game?) (pair? l2-mule-mineral-infos))
-                  (or (not live-game?)
-                      (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt)
-                                                 (list 'oc-mule cid)
-                                                 frame
-                                                 44)))
-             (define ccx (exact->inexact (hash-ref cc 'x base-x)))
-             (define ccy (exact->inexact (hash-ref cc 'y base-y)))
-             (define unclaimed-mins
-               (filter (lambda (m) (not (set-member? claimed-mule-patches (macro-mineral-info-tag m))))
-                       l2-mule-mineral-infos))
-             (define best-patch-id
-               (let ([p1 (if (pair? unclaimed-mins)
-                             (select-safe-mule-mineral-patch-tag ccx ccy l2-mule-th-infos unclaimed-mins l2-mule-enemy-infos)
-                             0)])
-                 (if (> p1 0)
-                     p1
-                     (select-safe-mule-mineral-patch-tag ccx ccy l2-mule-th-infos l2-mule-mineral-infos l2-mule-enemy-infos))))
-             (define chosen-patch-id
-               (if (> best-patch-id 0)
-                   best-patch-id
-                   (and (not live-game?) mule-patch-id)))
-             (when (and chosen-patch-id (> chosen-patch-id 0))
-               (set-add! claimed-mule-patches chosen-patch-id)
-               (l2-emit! ctx (list 'cast-spell cid 'calldown-mule chosen-patch-id)))])]))
-  ;; Loop 82 (`norman` 0-3 Expansion-Block Defense): Float Terran's high-ground in-base 2nd CC/OC
-  ;; cleanly down to the Natural once the block is cleared (and land any idle flying CC/OC).
-  (when (and live-game?
-             (not under-base-attack?)
-             (not early-survival-crisis?)
-             (not (l2-ctx-worker-rush-active? ctx)))
+                   (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt) (list 'oc-supply-drop cid) frame 44)))
+          (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt)
+                                     (list 'oc-supply-drop-depot l2-supply-drop-depot-id) frame (SC2-SECONDS->FRAMES 30.0))
+          (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt) (list 'oc-mule cid) frame 44)
+          (l2-emit! ctx (list 'cast-spell cid 'calldown-extra-supplies l2-supply-drop-depot-id))]
+         [(and l2-mule-policy
+               (terran-oc-mule-allowed? l2-mule-policy cid cenergy)
+               (or (not live-game?) (pair? l2-mule-mineral-infos))
+               (or (not live-game?)
+                   (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt) (list 'oc-mule cid) frame 44)))
+          (define ccx (exact->inexact (hash-ref cc 'x base-x)))
+          (define ccy (exact->inexact (hash-ref cc 'y base-y)))
+          (define unclaimed-mins
+            (filter (lambda (m) (not (set-member? claimed-mule-patches (macro-mineral-info-tag m))))
+                    l2-mule-mineral-infos))
+          (define best-patch-id
+            (let ([p1 (if (pair? unclaimed-mins)
+                          (select-safe-mule-mineral-patch-tag ccx ccy l2-mule-th-infos unclaimed-mins l2-mule-enemy-infos)
+                          0)])
+              (if (> p1 0) p1
+                  (select-safe-mule-mineral-patch-tag ccx ccy l2-mule-th-infos l2-mule-mineral-infos l2-mule-enemy-infos))))
+          (define chosen-patch-id (if (> best-patch-id 0) best-patch-id (and (not live-game?) mule-patch-id)))
+          (when (and chosen-patch-id (> chosen-patch-id 0))
+            (set-add! claimed-mule-patches chosen-patch-id)
+            (l2-emit! ctx (list 'cast-spell cid 'calldown-mule chosen-patch-id)))])]))
+  ;; Float Terran's high-ground in-base 2nd CC/OC to Natural once clear (and land idle flying CC/OC).
+  (when (and live-game? (not under-base-attack?) (not early-survival-crisis?) (not (l2-ctx-worker-rush-active? ctx)))
     (define nat-th-occupied?
       (for/or ([cc (in-list ccs)])
         (and (hash? cc)
-             (<= (dist2d nat-x nat-y
-                         (exact->inexact (hash-ref cc 'x 9999.0))
-                         (exact->inexact (hash-ref cc 'y 9999.0)))
-                 8.0))))
+             (<= (dist2d nat-x nat-y (exact->inexact (hash-ref cc 'x 9999.0)) (exact->inexact (hash-ref cc 'y 9999.0))) 8.0))))
     (define nat-clear-for-float?
       (and (not nat-th-occupied?)
            (> (dist2d base-x base-y nat-x nat-y) 10.0)
            (not natural-blocked?)
            (not (l2-pad-camped-by-enemy? ctx nat-x nat-y 11.5))))
-    ;; Phase A: Land any idle flying Command Center / Orbital Command on Natural (or safe uncamped pad).
     (for ([fb (in-list ally-bldgs)]
           #:when (and (hash? fb)
                       (memq (unit-type-sym fb) '(command-center-flying orbital-command-flying))
-                      (<= (hash-ref fb 'order-count 0) 0)
-                      (= (hash-ref fb 'order-ability-id 0) 0)))
+                      (<= (hash-ref fb 'order-count 0) 0) (= (hash-ref fb 'order-ability-id 0) 0)))
       (define fid (hash-ref fb 'id 0))
       (when (and (> fid 0)
-                 (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt)
-                                            (list 'terran-float-cc-land fid)
-                                            frame
-                                            48))
-        (define-values (lx ly)
-          (if nat-clear-for-float?
-              (values nat-x nat-y)
-              (l2-select-uncamped-expansion-pad ctx #f)))
-        (when (and (real? lx) (real? ly))
-          (l2-emit! ctx (list 'land-building fid lx ly)))))
-    ;; Phase B: Lift an idle completed 2nd CC/OC built on the high ground inside Main once Natural is clear.
-    (when (and nat-clear-for-float?
-               (< frame 8064)
-               (>= (length ccs) 2)
+                 (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt) (list 'terran-float-cc-land fid) frame 48))
+        (define-values (lx ly) (if nat-clear-for-float? (values nat-x nat-y) (l2-select-uncamped-expansion-pad ctx #f)))
+        (when (and (real? lx) (real? ly)) (l2-emit! ctx (list 'land-building fid lx ly)))))
+    (when (and nat-clear-for-float? (< frame (SC2-SECONDS->FRAMES 360.0)) (>= (length ccs) 2)
                (for/or ([cc (in-list ccs)])
-                 (<= (dist2d base-x base-y
-                             (exact->inexact (hash-ref cc 'x 9999.0))
-                             (exact->inexact (hash-ref cc 'y 9999.0)))
-                     6.0)))
+                 (<= (dist2d base-x base-y (exact->inexact (hash-ref cc 'x 9999.0)) (exact->inexact (hash-ref cc 'y 9999.0))) 6.0)))
       (define high-ground-2nd-cc
         (for/first ([cc (in-list ccs)]
-                    #:when (let* ([ct (unit-type-sym cc)]
-                                  [ccx (exact->inexact (hash-ref cc 'x 9999.0))]
-                                  [ccy (exact->inexact (hash-ref cc 'y 9999.0))]
-                                  [d-main (dist2d base-x base-y ccx ccy)])
-                             (and (memq ct '(command-center orbital-command))
+                    #:when (let ([d-main (dist2d base-x base-y (exact->inexact (hash-ref cc 'x 9999.0)) (exact->inexact (hash-ref cc 'y 9999.0)))])
+                             (and (memq (unit-type-sym cc) '(command-center orbital-command))
                                   (l2-building-grounded-and-powered? ctx cc)
                                   (>= (hash-ref cc 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
-                                  (<= (hash-ref cc 'order-count 0) 0)
-                                  (= (hash-ref cc 'order-ability-id 0) 0)
+                                  (<= (hash-ref cc 'order-count 0) 0) (= (hash-ref cc 'order-ability-id 0) 0)
                                   (not (order-ledger-facility-busy? oledger cc frame))
-                                  (> d-main 2.5)
-                                  (<= d-main 18.0))))
+                                  (> d-main 2.5) (<= d-main 18.0))))
           cc))
       (when high-ground-2nd-cc
         (define hid (hash-ref high-ground-2nd-cc 'id 0))
         (when (and (> hid 0)
-                   (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt)
-                                              (list 'terran-float-cc-lift hid)
-                                              frame
-                                              112))
+                   (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt) (list 'terran-float-cc-lift hid) frame 112))
           (l2-emit! ctx (list 'cast-spell hid 'lift))
           (order-ledger-record-issued! oledger hid 'cast-spell 'lift nat-x nat-y frame)))))
-  (when (and live-game?
-                (memq 'starport ready-bldg-types)
-                (memq 'starport-techlab ready-bldg-types)
-                (< (l2-unit-count ctx 'raven) 2)
-                (ormap (lambda (e)
-                         (memq (fast-canonical-unit-sym (unit-type-sym e)) THOR-CAPITAL-AIR-SYMS))
-                       enemy-units)
-                (l2-can-spend-supply? ctx (sc2-supply-cost 'raven)))
-       (l2-try-train-unit! ctx 'raven 'starport 6 #:respect-bo-reserve? #f))
-  (when (and endgame-corner-hunt?
-                (memq 'starport ready-bldg-types)
-                (< (l2-unit-count ctx 'viking) 2)
-                (l2-can-spend-supply? ctx (sc2-supply-cost 'viking)))
-       (l2-try-train-unit! ctx 'viking 'starport 6 #:respect-bo-reserve? #f))
-  ;; L49-W2 + L50-W1 (`#02 TvT` / `#50 TvP` Phase-1 Starport Gas Yield for Siege Tank #1..#3):
-  ;; Require an OPEN Factory slot (`open-prod-slots 'factory > 0`) so busy FactoryTechLabs NEVER
-  ;; hold `125G` idle for `32s` starving Starport Medivacs, and exempt the first `2` Medivacs in
-  ;; non-TvT matchups (`#50`/`#68`) while keeping `TvT` Siege Tank #1..#3 priority intact!
-  (define p1-enemy-cap-air?
-    (ormap (lambda (e)
-             (and (hash? e)
-                  (memq (fast-canonical-unit-sym (unit-type-sym e)) THOR-CAPITAL-AIR-SYMS)))
-           enemy-units))
-  (define p1-fac-open-now?
-    (> (hash-ref (l2-ctx-open-prod-slots ctx) 'factory 0) 0))
-  (define p1-tvt-need-tanks?
-    (and (eq? (l2-ctx-effective-enemy-race ctx) 'Terran)
-         (< (l2-unit-count ctx 'siege-tank) 3)))
-  (define p1-yield-gas-for-tank?
-    (and live-game?
-         (not p1-enemy-cap-air?)
-         (memq 'factory ready-bldg-types)
-         (memq 'factory-techlab ready-bldg-types)
-         p1-fac-open-now?
-         (or p1-tvt-need-tanks?
-             (eq? (l2-ctx-prio-saving-for-sym ctx) 'siege-tank)
-             (member '(train siege-tank) (l2-ctx-prio-scheduled-actions ctx)))))
-  (define (p1-tank-gas-ok? unit-sym)
-    (or (not p1-yield-gas-for-tank?)
-        (and (eq? unit-sym 'medivac)
-             (not p1-tvt-need-tanks?)
-             (< (l2-unit-count ctx 'medivac) 2))
-        (>= (- (l2-ctx-gas ctx) (sc2-gas-cost unit-sym))
-            (sc2-gas-cost 'siege-tank))))
-  (when (and live-game?
-                (not endgame-corner-hunt?)
-                (memq 'starport ready-bldg-types)
-                (enemy-tech-observation-requires-anti-air? tech-obs)
-                (< (l2-unit-count ctx 'viking) 2)
-                (p1-tank-gas-ok? 'viking)
-                ;; L37-P0-2 (`TvT0Tank`): Do not let speculative Phase-1 Viking (no visible air
-                ;; unit yet) spend 150M ahead of ready Factory-TL Tank #1 in TvT!
-                (not (and (eq? (l2-ctx-effective-enemy-race ctx) 'Terran)
-                          (memq 'factory ready-bldg-types)
-                          (memq 'factory-techlab ready-bldg-types)
-                          (= (l2-unit-count ctx 'siege-tank) 0)
-                          (>= (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank))
-                          (not (ormap (lambda (e)
-                                        (and (hash? e) (fast-unit-is-flying-sym? (unit-type-sym e))))
-                                      enemy-units))))
-                (l2-can-spend-supply? ctx (sc2-supply-cost 'viking)))
-       (l2-try-train-unit! ctx 'viking 'starport 6 #:respect-bo-reserve? #f))
-  ;; Loop 85B (`Mode B #16` TvP Proxy): Proactively train Vikings #1..#3 BEFORE Phase-1
-  ;; Medivac (`100M/100G`) can steal Starport slot/gas, and defer Phase-1 Medivac until >= 2 Vikings!
-  (define l85-p1-wall-st (l2-ctx-wall-st ctx))
-  (define l85-p1-tvp-proxy?
-    (and live-game?
-         (eq? (l2-ctx-effective-enemy-race ctx) 'Protoss)
-         (< (l2-ctx-frame ctx) 7392)
-         (or (>= (exact->inexact (safe-finite-real (hash-ref l85-p1-wall-st 'l85-rush-prob 0.0) 0.0)) 0.60)
-             (l2-ctx-forward-proxy-detected? ctx)
-             (eq? (hash-ref l85-p1-wall-st 'l85-1base-double-gas? #f) #t)
-             (eq? (hash-ref l85-p1-wall-st 'l85-missing-main-prod? #f) #t))))
-  (when (and l85-p1-tvp-proxy?
-                (not endgame-corner-hunt?)
-                (memq 'starport ready-bldg-types)
-                (< (l2-unit-count ctx 'viking) 3)
-                (l2-can-spend-supply? ctx (sc2-supply-cost 'viking)))
-       (l2-try-train-unit! ctx 'viking 'starport 6 #:respect-bo-reserve? #f))
-  (when (and live-game?
-                (not endgame-corner-hunt?)
-                (memq 'starport ready-bldg-types)
-                (or (not l85-p1-tvp-proxy?)
-                    (>= (l2-unit-count ctx 'viking) 2))
-                (or (not (enemy-tech-observation-requires-anti-air? tech-obs))
-                    (>= (l2-unit-count ctx 'viking) 2))
-                (p1-tank-gas-ok? 'medivac)
-                ;; L37-P0-2 (`TvT0Tank` & `#5122349` TvP Medivac #1): Never let Phase-1 Medivac drain
-                ;; 100M/100G ahead of ready Factory-TL Siege Tank #1 in TvT (or when Brain scheduled
-                ;; `siege-tank`), while preserving TvP Medivac #1 priority (`#5122349`)!
-                (not (and (or (eq? (l2-ctx-effective-enemy-race ctx) 'Terran)
-                              (and (eq? (l2-ctx-effective-enemy-race ctx) 'Protoss)
-                                   (or (eq? (l2-ctx-prio-saving-for-sym ctx) 'siege-tank)
-                                       (member '(train siege-tank) (l2-ctx-prio-scheduled-actions ctx)))))
-                          (memq 'factory ready-bldg-types)
-                          (memq 'factory-techlab ready-bldg-types)
-                          p1-fac-open-now?
-                          (= (l2-unit-count ctx 'siege-tank) 0)
-                          (>= (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank))))
-                (>= (+ (l2-unit-count ctx 'marine) (l2-unit-count ctx 'marauder)) 6)
-                (< (l2-unit-count ctx 'medivac) 1)
-                (l2-can-spend-supply? ctx (sc2-supply-cost 'medivac)))
-       (l2-try-train-unit! ctx 'medivac 'starport 6 #:respect-bo-reserve? #f))
-  (when (and live-game?
-                (not endgame-corner-hunt?)
-                (memq 'starport ready-bldg-types)
-                (enemy-tech-observation-requires-anti-air? tech-obs)
-                (p1-tank-gas-ok? 'viking)
-                (>= (l2-unit-count ctx 'medivac) 2)
-                (< (l2-unit-count ctx 'viking) 8)
-                (l2-can-spend-supply? ctx (sc2-supply-cost 'viking)))
-       (l2-try-train-unit! ctx 'viking 'starport 6 #:respect-bo-reserve? #f))
+  ;; Early Priority Starport Training (Raven vs capital air, AA/proxy Vikings, Medivac #1)
+  (when (memq 'starport ready-bldg-types)
+    (define p1-cap-air? (threat-summary-capital-air? ts))
+    (define p1-tvt-need-tanks? (and (eq? (l2-ctx-effective-enemy-race ctx) 'Terran) (< (l2-unit-count ctx 'siege-tank) 3)))
+    (define p1-fac-tl-open?
+      (and live-game? (memq 'factory ready-bldg-types) (memq 'factory-techlab ready-bldg-types)
+           (> (hash-ref open-prod-slots 'factory 0) 0)))
+    (define p1-yield-gas-for-tank?
+      (and p1-fac-tl-open? (not p1-cap-air?)
+           (or p1-tvt-need-tanks? (l2-brain-wants-sym? ctx 'siege-tank '(train siege-tank)))))
+    (define (p1-tank-gas-ok? unit-sym)
+      (or (not p1-yield-gas-for-tank?)
+          (and (eq? unit-sym 'medivac) (not p1-tvt-need-tanks?) (< (l2-unit-count ctx 'medivac) 2)
+               (not (and (eq? (l2-ctx-effective-enemy-race ctx) 'Protoss)
+                         (= (l2-unit-count ctx 'siege-tank) 0)
+                         (>= (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank))
+                         (l2-brain-wants-sym? ctx 'siege-tank '(train siege-tank)))))
+          (>= (- (l2-ctx-gas ctx) (sc2-gas-cost unit-sym)) (sc2-gas-cost 'siege-tank))))
+    (define p1-tvp-proxy? (hash-ref intel 'tvp-proxy? #f))
+    (define p1-req-aa? (enemy-tech-observation-requires-anti-air? tech-obs))
+    (when (and live-game? p1-cap-air? (memq 'starport-techlab ready-bldg-types)
+               (< (l2-unit-count ctx 'raven) 2) (l2-can-spend-supply? ctx (sc2-supply-cost 'raven)))
+      (l2-try-train-unit! ctx 'raven 'starport 6 #:respect-bo-reserve? #f))
+    (define p1-vik-target
+      (cond
+        [endgame-corner-hunt? 2]
+        [(and live-game? p1-tvp-proxy?) 3]
+        [(and live-game? p1-req-aa? (p1-tank-gas-ok? 'viking)
+              (not (and (eq? (l2-ctx-effective-enemy-race ctx) 'Terran)
+                        (memq 'factory ready-bldg-types) (memq 'factory-techlab ready-bldg-types)
+                        (= (l2-unit-count ctx 'siege-tank) 0)
+                        (>= (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank))
+                        (= (threat-summary-air-combat-cnt ts) 0))))
+         (if (>= (l2-unit-count ctx 'medivac) 2) 8 2)]
+        [else 0]))
+    (when (and (< (l2-unit-count ctx 'viking) p1-vik-target)
+               (l2-can-spend-supply? ctx (sc2-supply-cost 'viking)))
+      (l2-try-train-unit! ctx 'viking 'starport 6 #:respect-bo-reserve? #f))
+    (define p1-cloak-needs-sp-tl?
+      (and (hash-ref intel 'confirmed-cloak? #f) (= (l2-unit-count ctx 'raven) 0)
+           (not (l2-building-present-or-pending? ctx 'starport-techlab #f))
+           (not (hash-ref intel 'real-combat-air-urgent? #f))
+           (l2-grounded-bare-facility ctx 'starport 'starport-techlab)
+           (<= (hash-ref open-prod-slots 'starport 0) 1)))
+    (when (and live-game? (not endgame-corner-hunt?) (not p1-cloak-needs-sp-tl?)
+               (or (not p1-tvp-proxy?) (>= (l2-unit-count ctx 'viking) 2))
+               (or (not p1-req-aa?) (>= (l2-unit-count ctx 'viking) 2))
+               (p1-tank-gas-ok? 'medivac)
+               (>= (+ (l2-unit-count ctx 'marine) (l2-unit-count ctx 'marauder)) 6)
+               (< (l2-unit-count ctx 'medivac) 1)
+               (l2-can-spend-supply? ctx (sc2-supply-cost 'medivac)))
+      (l2-try-train-unit! ctx 'medivac 'starport 6 #:respect-bo-reserve? #f)))
   (define-values (unmorphed-ready-cc-cnt morphed-ready-oc-open-cnt unmorphed-completed-cc-cnt)
-       (for/fold ([unm 0] [mor 0] [unm-all 0]) ([cc (in-list ccs)])
-         (define ct (unit-type-sym cc))
-         (define completed-grounded?
-           (and (l2-building-grounded-and-powered? ctx cc)
-                (>= (hash-ref cc 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)))
-         (define idle-ready?
-           (and completed-grounded?
-                (<= (hash-ref cc 'order-count 0) 0)
-                (= (hash-ref cc 'order-ability-id 0) 0)
-                (not (order-ledger-facility-busy? oledger cc frame))))
-         (define next-unm-all (if (and completed-grounded? (eq? ct 'command-center)) (add1 unm-all) unm-all))
-         (cond
-           [(and idle-ready? (eq? ct 'command-center)) (values (add1 unm) mor next-unm-all)]
-           [(and idle-ready? (memq ct '(orbital-command planetary-fortress))) (values unm (add1 mor) next-unm-all)]
-           [else (values unm mor next-unm-all)])))
+    (for/fold ([unm 0] [mor 0] [unm-all 0]) ([cc (in-list ccs)])
+      (define ct (unit-type-sym cc))
+      (define completed-grounded?
+        (and (l2-building-grounded-and-powered? ctx cc)
+             (>= (hash-ref cc 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)))
+      (define idle-ready?
+        (and completed-grounded? (<= (hash-ref cc 'order-count 0) 0)
+             (= (hash-ref cc 'order-ability-id 0) 0) (not (order-ledger-facility-busy? oledger cc frame))))
+      (define next-unm-all (if (and completed-grounded? (eq? ct 'command-center)) (add1 unm-all) unm-all))
+      (cond
+        [(and idle-ready? (eq? ct 'command-center)) (values (add1 unm) mor next-unm-all)]
+        [(and idle-ready? (memq ct '(orbital-command planetary-fortress))) (values unm (add1 mor) next-unm-all)]
+        [else (values unm mor next-unm-all)])))
   (set-l2-ctx-terran-morphed-th-open-slots! ctx morphed-ready-oc-open-cnt)
-  ;; Scope orbital saving ONLY to unmorphed CCs at >= 100M (< 150M) — or from >= 50M when
-  ;; Brain is explicitly saving for OC #1 (`0` OCs built yet, `#11/#20` `OC #1` drain fix!) —
-  ;; so already-morphed Orbitals keep training SCVs and OC #1 lands cleanly at ~115s!
   (define brain-saving-oc1-p1?
     (and live-game?
          (eq? (l2-ctx-prio-saving-for-sym ctx) 'orbital-command)
          (= (l2-cur-ally-canon-bldg-count ctx 'orbital-command) 0)
          (<= live-enemy-threat-supply 2.0)))
   (define terran-saving-for-orbital?
-       (and live-game?
-            (> unmorphed-ready-cc-cnt 0)
-            (= (order-ledger-pending-count-for-type oledger 'orbital-command frame) 0)
-            (memq 'barracks ready-bldg-types)
-            (not under-base-attack?)
-            (not under-early-cheese?)
-            (not early-survival-crisis?)
-            (not urgent-combat-or-intel-need?)
-            (not escrow-suppressed-active?)
-            (>= (l2-ctx-minerals ctx) (if brain-saving-oc1-p1? 50 100))
-            (< (l2-ctx-minerals ctx) (sc2-min-cost 'orbital-command))))
+    (and live-game?
+         (> unmorphed-ready-cc-cnt 0)
+         (= (order-ledger-pending-count-for-type oledger 'orbital-command frame) 0)
+         (memq 'barracks ready-bldg-types)
+         (not under-base-attack?) (not under-early-cheese?) (not early-survival-crisis?)
+         (not urgent-combat-or-intel-need?) (not (l2-ctx-escrow-suppressed-active? ctx))
+         (>= (l2-ctx-minerals ctx) (if brain-saving-oc1-p1? 50 100)) ; sc2-constant: OC morph save window
+         (< (l2-ctx-minerals ctx) (sc2-min-cost 'orbital-command))))
   (set-l2-ctx-terran-saving-for-orbital?! ctx terran-saving-for-orbital?)
-  ;; Loop 67 Phase D (`#2019 (a)`): Protect `150..249M` for OC #1 even while CC is busy
-  ;; finishing an SCV (`order-count=1`), preventing Bunker/Ref#2/RaxTL/RaxRx/FacTL drain!
   (set-l2-ctx-terran-protect-oc1-base?!
    ctx
-   (and live-game?
-        (> unmorphed-completed-cc-cnt 0)
+   (and live-game? (> unmorphed-completed-cc-cnt 0)
         (= (l2-cur-ally-canon-bldg-count ctx 'orbital-command) 0)
         (= (order-ledger-pending-count-for-type oledger 'orbital-command frame) 0)
         (memq 'barracks ready-bldg-types)
-        (or (not under-base-attack?)
-            (<= live-enemy-threat-supply 2.0))
+        (or (not under-base-attack?) (<= live-enemy-threat-supply 2.0))
         (not early-survival-crisis?)))
-  ;; Reserve only the unmorphed CC slot(s) for Orbital morph while keeping morphed Orbitals open for SCVs.
   (when terran-saving-for-orbital?
     (hash-set! open-prod-slots 'townhall
-               (min (hash-ref open-prod-slots 'townhall 0)
-                    morphed-ready-oc-open-cnt)))
-  (define terran-addon-xs-ys
-       (for/fold ([xs '()] [ys '()] #:result (cons xs ys))
-                 ([ab (in-list ally-bldgs)]
-                  #:when (hash-has-key? TERRAN-ADDON-BLDG-SET (unit-type-sym ab)))
-         (values (cons (exact->inexact (hash-ref ab 'x -9999.0)) xs)
-                 (cons (exact->inexact (hash-ref ab 'y -9999.0)) ys))))
-  (define terran-addon-xs (car terran-addon-xs-ys))
+               (min (hash-ref open-prod-slots 'townhall 0) morphed-ready-oc-open-cnt)))
+  (define-values (terran-addon-xs terran-addon-ys)
+    (for/fold ([xs '()] [ys '()])
+              ([ab (in-list ally-bldgs)]
+               #:when (hash-has-key? TERRAN-ADDON-BLDG-SET (unit-type-sym ab)))
+      (values (cons (exact->inexact (hash-ref ab 'x -9999.0)) xs)
+              (cons (exact->inexact (hash-ref ab 'y -9999.0)) ys))))
   (set-l2-ctx-terran-addon-xs! ctx terran-addon-xs)
-  (define terran-addon-ys (cdr terran-addon-xs-ys))
   (set-l2-ctx-terran-addon-ys! ctx terran-addon-ys)
-  (define terran-addon-ox (exact->inexact SC2-TERRAN-ADDON-OFFSET-X))
-  (set-l2-ctx-terran-addon-ox! ctx terran-addon-ox)
-  (define terran-addon-oy (exact->inexact SC2-TERRAN-ADDON-OFFSET-Y))
-  (set-l2-ctx-terran-addon-oy! ctx terran-addon-oy)
+  (set-l2-ctx-terran-addon-ox! ctx (exact->inexact SC2-TERRAN-ADDON-OFFSET-X))
+  (set-l2-ctx-terran-addon-oy! ctx (exact->inexact SC2-TERRAN-ADDON-OFFSET-Y))
   (when (not live-game?)
-       (define rax-with-reactor
-         (for/first ([b (in-list ally-bldgs)]
-                     #:when (let ([bt (unit-type-sym b)])
-                              (or (eq? bt 'barracks-reactor)
-                                  (and (eq? bt 'barracks)
-                                       (l2-building-grounded-and-powered? ctx b)
-                                       (eq? (hash-ref b 'addon #f) 'reactor)))))
-           b))
-       (define fac-needing-addon
-         (for/first ([b (in-list ally-bldgs)]
-                     #:when (and (eq? (unit-type-sym b) 'factory)
-                                 (l2-building-grounded-and-powered? ctx b)
-                                 (not (l2-terran-facility-has-addon? ctx b))))
-           b))
-       (when (and rax-with-reactor fac-needing-addon)
-         (l2-emit! ctx (list 'swap-addon
-                      (hash-ref rax-with-reactor 'id 704)
-                      (hash-ref fac-needing-addon 'id 705)))))
-  ;; Loop 82 (Track B/D): Pro `31.25M` TvP Natural Ebay-Cancel Block (only after Barracks #1 started).
+    (define rax-with-reactor
+      (for/first ([b (in-list ally-bldgs)]
+                  #:when (let ([bt (unit-type-sym b)])
+                           (or (eq? bt 'barracks-reactor)
+                               (and (eq? bt 'barracks) (l2-building-grounded-and-powered? ctx b)
+                                    (eq? (hash-ref b 'addon #f) 'reactor)))))
+        b))
+    (define fac-needing-addon
+      (for/first ([b (in-list ally-bldgs)]
+                  #:when (and (eq? (unit-type-sym b) 'factory)
+                              (l2-building-grounded-and-powered? ctx b)
+                              (not (l2-terran-facility-has-addon? ctx b))))
+        b))
+    (when (and rax-with-reactor fac-needing-addon)
+      (l2-emit! ctx (list 'swap-addon (hash-ref rax-with-reactor 'id 704) (hash-ref fac-needing-addon 'id 705)))))
   (l2-try-pro-offensive-expansion-block! ctx (pair? barracks-list))
-  ;; Goal-driven Terran addon swap: read Game Plan's target TechLab/Reactor goals
-  ;; so a Factory needed for Siege Tanks / Cyclones never gets locked onto a Reactor!
+  ;; Goal-driven Terran addon swap (read Game Plan TechLab/Reactor goals so Factory never Reactor-locks)
   (define door-st-swap (rt-door-state rt))
   (define desired-addons-swap
     (or (hash-ref door-st-swap 'l88-desired-addons #f)
         (macro-brain-decision-desired-addons (l2-ctx-macro-decision ctx))))
-  (define want-fac-tl-swap?
-    (and (hash? desired-addons-swap) (hash-ref desired-addons-swap 'factory-techlab? #f)))
-  (define want-fac-tl-cnt-swap
-    (if (hash? desired-addons-swap) (max 1 (hash-ref desired-addons-swap 'factory-techlab-count 1)) 1))
-  (define ready-fac-tl-cnt-swap
-    (count (lambda (b)
-             (and (hash? b)
-                  (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'factory-techlab)
-                  (>= (hash-ref b 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)))
-           ally-bldgs))
   (define need-fac-tl-swap?
-    (and want-fac-tl-swap? (< ready-fac-tl-cnt-swap want-fac-tl-cnt-swap)))
-  (define want-sp-tl-swap?
-    (and (hash? desired-addons-swap) (hash-ref desired-addons-swap 'starport-techlab? #f)))
-  (define want-sp-tl-cnt-swap
-    (if (hash? desired-addons-swap) (max 1 (hash-ref desired-addons-swap 'starport-techlab-count 1)) 1))
-  (define ready-sp-tl-cnt-swap
-    (count (lambda (b)
-             (and (hash? b)
-                  (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'starport-techlab)
-                  (>= (hash-ref b 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)))
-           ally-bldgs))
+    (and (hash? desired-addons-swap) (hash-ref desired-addons-swap 'factory-techlab? #f)
+         (< (fp-ally-count fp 'factory-techlab)
+            (max 1 (hash-ref desired-addons-swap 'factory-techlab-count 1)))))
   (define need-sp-tl-swap?
-    (and want-sp-tl-swap? (< ready-sp-tl-cnt-swap want-sp-tl-cnt-swap)))
+    (and (hash? desired-addons-swap) (hash-ref desired-addons-swap 'starport-techlab? #f)
+         (< (fp-ally-count fp 'starport-techlab)
+            (max 1 (hash-ref desired-addons-swap 'starport-techlab-count 1)))))
   (define allow-rax-tl-strip-now?
     (and (or (>= (length barracks-list) 2)
              (and need-fac-tl-swap? (pair? (l2-ctx-terran-rax-techlab-bldgs ctx))))
@@ -26811,54 +26686,35 @@
                       (memq (unit-type-sym b) '(tech-lab techlab barracks-techlab barracks-tech-lab))
                       (>= (hash-ref b 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)))
                ally-bldgs)))
-  (define swap-obs-0
-    (if (and allow-rax-tl-strip-now?
-             (not (eq? (hash-ref obs 'allow-barracks-techlab-strip? #f) #t)))
-        (hash-set obs 'allow-barracks-techlab-strip? #t)
-        obs))
-  (define swap-obs-1
-    (let ([rw (l2-ctx-terran-ramp-wall ctx)])
-      (if (and (hash? rw) (not (hash-empty? rw)))
-          (hash-set swap-obs-0 'terran-ramp-wall rw)
-          swap-obs-0)))
   (define swap-obs
-    (if live-game?
-        (let* ([raw-ab (hash-ref swap-obs-1 'ally-buildings '())]
-               [filtered-ab
-                (if (list? raw-ab)
-                    (filter (lambda (b)
-                              (cond
-                                [(not (hash? b)) #t]
-                                [(and (memq (unit-type-sym b) '(barracks factory starport))
-                                      (not (l2-terran-facility-has-addon? ctx b))
-                                      (order-ledger-facility-busy? oledger b frame))
-                                 #f]
-                                [(and need-fac-tl-swap?
-                                      (not has-tl-donor-for-swap?)
-                                      (eq? (unit-type-sym b) 'factory)
-                                      (l2-building-grounded-and-powered? ctx b)
-                                      (not (l2-terran-facility-has-addon? ctx b)))
-                                 #f]
-                                [(and need-sp-tl-swap?
-                                      (not has-tl-donor-for-swap?)
-                                      (eq? (unit-type-sym b) 'starport)
-                                      (l2-building-grounded-and-powered? ctx b)
-                                      (not (l2-terran-facility-has-addon? ctx b)))
-                                 #f]
-                                [(and need-fac-tl-swap?
-                                      has-tl-donor-for-swap?
-                                      (eq? (unit-type-sym b) 'barracks)
-                                      (eq? (l2-barracks-addon-kind ctx b) 'reactor))
-                                 #f]
-                                [else #t]))
-                            raw-ab)
-                    raw-ab)])
-          (hash-set swap-obs-1 'ally-buildings filtered-ab))
-        swap-obs-1))
+    (let* ([o0 (if (and allow-rax-tl-strip-now? (not (eq? (hash-ref obs 'allow-barracks-techlab-strip? #f) #t)))
+                   (hash-set obs 'allow-barracks-techlab-strip? #t) obs)]
+           [o1 (if (and (hash? terran-ramp-wall) (not (hash-empty? terran-ramp-wall)))
+                   (hash-set o0 'terran-ramp-wall terran-ramp-wall) o0)])
+      (if live-game?
+          (let ([raw-ab (hash-ref o1 'ally-buildings '())])
+            (hash-set o1 'ally-buildings
+                      (if (list? raw-ab)
+                          (filter (lambda (b)
+                                    (or (not (hash? b))
+                                        (let ([bt (unit-type-sym b)])
+                                          (not (or (and (memq bt '(barracks factory starport))
+                                                        (not (l2-terran-facility-has-addon? ctx b))
+                                                        (order-ledger-facility-busy? oledger b frame))
+                                                   (and need-fac-tl-swap? (not has-tl-donor-for-swap?)
+                                                        (eq? bt 'factory) (l2-building-grounded-and-powered? ctx b)
+                                                        (not (l2-terran-facility-has-addon? ctx b)))
+                                                   (and need-sp-tl-swap? (not has-tl-donor-for-swap?)
+                                                        (eq? bt 'starport) (l2-building-grounded-and-powered? ctx b)
+                                                        (not (l2-terran-facility-has-addon? ctx b)))
+                                                   (and need-fac-tl-swap? has-tl-donor-for-swap?
+                                                        (eq? bt 'barracks) (eq? (l2-barracks-addon-kind ctx b) 'reactor)))))))
+                                  raw-ab)
+                          raw-ab)))
+          o1)))
   (define addon-swap-acts (plan-terran-addon-swap swap-obs))
   (set-l2-ctx-addon-swap-acts! ctx addon-swap-acts)
-  (for ([swap-act (in-list addon-swap-acts)])
-       (l2-emit! ctx swap-act))
+  (for ([swap-act (in-list addon-swap-acts)]) (l2-emit! ctx swap-act))
   (if (ormap (lambda (a) (and (pair? a) (eq? (car a) 'terran-addon-swap))) addon-swap-acts)
       (hash-remove! door-st-swap 'pending-swap-donor-id)
       (when (and live-game? (>= frame SC2-TERRAN-FIRST-ADDON-SWAP-FRAME))
@@ -26877,19 +26733,12 @@
                (for/first ([b (in-list ally-bldgs)]
                            #:when (let* ([bt (unit-type-sym b)]
                                          [atag (hash-ref b 'add-on-tag 0)]
-                                         [ad-rec (and (> atag 0)
-                                                      (findf (lambda (ab) (= (hash-ref ab 'id -1) atag))
-                                                             ally-bldgs))]
-                                         [ad (or (hash-ref b 'addon #f)
-                                                 (and ad-rec (unit-type-sym ad-rec)))])
-                                    (define-values (is-wall-rax? _wall-ac?)
-                                      (l2-terran-wall-barracks-info ctx b))
+                                         [ad-rec (and (> atag 0) (fp-ally-unit-by-tag fp atag))]
+                                         [ad (or (hash-ref b 'addon #f) (and ad-rec (unit-type-sym ad-rec)))])
+                                    (define-values (is-wall-rax? _wall-ac?) (l2-terran-wall-barracks-info ctx b))
                                     (and (memq bt '(barracks factory))
                                          (not (eq? bt (unit-type-sym bare-recipient)))
-                                         ;; Loop 82 (Bug T1): Do not hold a ramp-wall Barracks idle as swap donor
-                                         ;; unless a Factory is immediately ready to swap-seal or late midgame!
-                                         (or (not is-wall-rax?)
-                                             (>= frame 6720)
+                                         (or (not is-wall-rax?) (>= frame (SC2-SECONDS->FRAMES 300.0))
                                              (eq? (unit-type-sym bare-recipient) 'factory))
                                          (>= (hash-ref b 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
                                          (l2-building-grounded-and-powered? ctx b)
@@ -26907,712 +26756,389 @@
             (begin
               (hash-remove! door-st-swap 'pending-swap-donor-id)
               (hash-remove! door-st-swap 'pending-swap-donor-type)))))
-  (define claimed-addon-fac-ids (mutable-seteqv))
-  (set-l2-ctx-claimed-addon-fac-ids! ctx claimed-addon-fac-ids)
+  (set-l2-ctx-claimed-addon-fac-ids! ctx (mutable-seteqv))
   (define terran-exp-x #f)
   (define terran-exp-y #f)
-  (define enemy-inside-main-base?
-    (fp-active-enemy-combat-within? fp base-x base-y 14.5))
   (define natural-pad-camped?
     (and live-game?
          (> (dist2d base-x base-y nat-x nat-y) 8.0)
          (let-values ([(_cb e-near-nat a-near-nat) (fp-pad-contest-metrics fp nat-x nat-y 14.0 14.0)])
            (and (> e-near-nat 0) (>= e-near-nat a-near-nat)))))
-  (define terran-1base-camped-nat-breakout?
-       (and live-game?
-            (= (length ccs) 1)
-            (>= frame 2600)
-            (>= total-workers 17)
-            (memq 'barracks (l2-ctx-bldg-types ctx))
-            (not forward-proxy-detected?)
-            (not under-early-cheese?)
-            (not early-survival-crisis?)
-            (not (l2-ctx-bldg-actively-damaged? ctx))
-            (not enemy-inside-main-base?)
-            (>= (l2-ctx-minerals ctx) 450)
-            (or natural-pad-camped?
-                (let-values ([(ux uy) (l2-select-uncamped-expansion-pad ctx #t)])
-                  (not (and ux uy))))))
   (define terran-contained-bank-breakout?
-       (or terran-1base-camped-nat-breakout?
-           (and live-game?
-                (<= (length ccs) 3)
-                (>= (l2-ctx-minerals ctx)
-                    (cond
-                      [(>= (length ccs) 3) 1500]
-                      [(l2-ctx-bldg-actively-damaged? ctx) 1400]
-                      [else 750]))
-                (not early-survival-crisis?))))
-  ;; W11-P0-2-rt + Loop 67 Phase D: Never let Cyclone/Viking priority starve 3rd CC past 4:30
-  ;; (6048f), AND promote peaceful midgame 3rd CC at >= 5:15 (7056f, >= 34w, >= 10 army sup)!
+    (and live-game? (not early-survival-crisis?)
+         (or (and (= (length ccs) 1) (>= frame (SC2-SECONDS->FRAMES 116.0)) (>= total-workers 17) ; pro-data: 1-base camped natural breakout
+                  (memq 'barracks (l2-ctx-bldg-types ctx))
+                  (not forward-proxy-detected?) (not under-early-cheese?)
+                  (not (l2-ctx-bldg-actively-damaged? ctx))
+                  (not (fp-active-enemy-combat-within? fp base-x base-y 14.5))
+                  (>= (l2-ctx-minerals ctx) (+ (sc2-min-cost 'command-center) 50))
+                  (or natural-pad-camped?
+                      (let-values ([(ux uy) (l2-select-uncamped-expansion-pad ctx #t)]) (not (and ux uy)))))
+             (and (<= (length ccs) 3)
+                  (>= (l2-ctx-minerals ctx) ; physics: macro bank overflow breakout
+                      (cond [(>= (length ccs) 3) 1500]
+                            [(l2-ctx-bldg-actively-damaged? ctx) 1400]
+                            [else 750]))))))
   (define terran-3rd-cc-overdue-override?
-    (and live-game?
-         (= (length ccs) 2)
-         (not under-base-attack?)
-         (not early-survival-crisis?)
+    (and live-game? (= (length ccs) 2) (not under-base-attack?) (not early-survival-crisis?)
          (>= (l2-ctx-minerals ctx) (sc2-min-cost 'command-center))
-         (or (and (>= frame 6048)
-                  (>= total-workers 24)
+         (or (and (>= frame (SC2-SECONDS->FRAMES 270.0)) (>= total-workers 24) ; pro-data: 4:30 3rd CC floor
                   (memq (l2-ctx-prio-saving-for-sym ctx) '(cyclone viking viking-fighter none #f)))
-             (and (>= frame 7056)
-                  (>= total-workers 34)
-                  (>= live-army-supply 10)
-                  (<= live-enemy-threat-supply (* 0.85 live-army-supply))
-                  (not (memq (l2-ctx-prio-saving-for-sym ctx)
-                             '(supply-depot missile-turret raven siege-tank)))))))
-  ;; L19-P0-3 (`#029`/`#047` 1BaseLock): Never let light poke (`enemy-threat <= army`),
-  ;; blocked-nat flags, or L2 surcharges silently veto a Brain-scheduled 1-base Terran CC!
+             (and (>= frame (SC2-SECONDS->FRAMES 315.0)) (>= total-workers 34) ; pro-data: 5:15 3rd CC promotion
+                  (>= live-army-supply 10) (<= live-enemy-threat-supply (* 0.85 live-army-supply))
+                  (not (memq (l2-ctx-prio-saving-for-sym ctx) '(supply-depot missile-turret raven siege-tank)))))))
   (define terran-light-poke-ok?
-    (and (not (l2-ctx-worker-rush-active? ctx))
-         (not under-early-cheese?)
-         (not early-survival-crisis?)
-         (not (l2-ctx-bldg-actively-damaged? ctx))
-         (<= (l2-ctx-live-enemy-threat-supply ctx) live-army-supply)))
+    (and (not (l2-ctx-worker-rush-active? ctx)) (not under-early-cheese?)
+         (not early-survival-crisis?) (not (l2-ctx-bldg-actively-damaged? ctx))
+         (<= live-enemy-threat-supply live-army-supply)))
+  (define brain-sched-cc-base?
+    (and live-game?
+         (>= (l2-ctx-minerals ctx) (sc2-min-cost 'command-center))
+         (l2-brain-scheduled-now? ctx 'command-center)
+         (not (l2-brain-scheduled-now? ctx 'supply-depot))
+         (not (l2-ctx-worker-rush-active? ctx)) (not under-early-cheese?)
+         (not early-survival-crisis?) (not (l2-ctx-bldg-actively-damaged? ctx))))
   (define brain-sched-t-nat-cc?
-    (and live-game?
-         (< (length ccs) 2)
-         (>= (l2-ctx-minerals ctx) (sc2-min-cost 'command-center))
-         (macro-brain-decision? (l2-ctx-macro-decision ctx))
-         (let ([sids (macro-brain-decision-scheduled-ids (l2-ctx-macro-decision ctx))])
-           (and (memq 'command-center sids)
-                (not (memq 'supply-depot sids))))
+    (and brain-sched-cc-base? (< (length ccs) 2)
          (not (and (l2-ctx-severe-intel-blindness? ctx) (null? (l2-ctx-ally-combat-units ctx))))
-         (not (l2-ctx-worker-rush-active? ctx))
-         (not under-early-cheese?)
-         (not early-survival-crisis?)
-         (not (l2-ctx-bldg-actively-damaged? ctx))
-         (or (not under-base-attack?)
-             terran-light-poke-ok?)))
-  ;; Loop 87 (Track 4): Allow Brain-scheduled 3rd/4th/5th/6th Terran CCs to emit cleanly
-  ;; without being trapped by the 64/80 SCV floor (`total-workers >= (* (length ccs) 16)`),
-  ;; `desired-bases`, or distant minor threat!
+         (or (not under-base-attack?) terran-light-poke-ok?)))
   (define brain-sched-t-late-cc?
-    (and live-game?
-         (>= (length ccs) 2)
-         (or (>= (length ccs) 3)
-             (memq 'starport ready-bldg-types)
-             (l2-building-present-or-pending? ctx 'starport)
-             (>= (l2-ctx-minerals ctx) 550))
-         (>= (l2-ctx-minerals ctx) (sc2-min-cost 'command-center))
-         (macro-brain-decision? (l2-ctx-macro-decision ctx))
-         (let ([sids (macro-brain-decision-scheduled-ids (l2-ctx-macro-decision ctx))])
-           (and (memq 'command-center sids)
-                (not (memq 'supply-depot sids))))
-         ;; Do not jump a lower-utility late CC ahead of a higher-priority blocking combat counter
-         ;; (e.g. Thor vs Tempests, Tank vs Siege, Raven/Viking vs Banshees) scheduled in the same step.
+    (and brain-sched-cc-base? (>= (length ccs) 2)
+         (or (>= (length ccs) 3) (memq 'starport ready-bldg-types)
+             (l2-building-present-or-pending? ctx 'starport) (>= (l2-ctx-minerals ctx) 550)) ; pro-data: bank bypass for late CC
          (not (let* ([ps (l2-ctx-prio-summary ctx)]
                      [decs (if (hash? ps) (hash-ref ps 'decisions '()) '())]
                      [cc-dec (findf (lambda (d) (and (hash? d) (eq? (hash-ref d 'id #f) 'command-center))) decs)]
                      [cc-util (if cc-dec (hash-ref cc-dec 'utility 0.0) 0.0)])
                 (for/or ([d (in-list decs)])
-                  (and (hash? d)
-                       (eq? (hash-ref d 'outcome #f) 'scheduled)
+                  (and (hash? d) (eq? (hash-ref d 'outcome #f) 'scheduled)
                        (eq? (hash-ref d 'category #f) 'combat-unit)
-                       (hash-ref d 'blocking? #f)
-                       (> (hash-ref d 'utility 0.0) cc-util)))))
-         (not (l2-ctx-worker-rush-active? ctx))
-         (not under-early-cheese?)
-         (not early-survival-crisis?)
-         (not (l2-ctx-bldg-actively-damaged? ctx))
-         (or (<= (l2-ctx-live-enemy-threat-supply ctx)
-                 (* 0.85 (max 10.0 live-army-supply)))
-             (> (l2-ctx-depleting-bases ctx) 0))
-         (or (not under-base-attack?)
-             (<= (l2-ctx-live-enemy-threat-supply ctx)
-                 (* 0.85 (max 10.0 live-army-supply))))))
-  ;; L51-2B (`#20 TvZ PolyMorph` Natural CC Placement-Reject Retry Loop):
-  ;; Detect when 1-base Terran natural `(expand ...)` orders expire/reject in `order-ledger`
-  ;; without starting CC #2: on expiration #1 lower ramp Depots & allow a fast retry (`24f`);
-  ;; after `>= 2` retries/expirations (within `80f`, or `360f` safety window), lower ramp Depots
-  ;; AND immediately fall back to high-ground in-base CC (ending the `280s` `ESCROW_LOCKOUT` loop!).
-  (define door-st-cc (rt-door-state rt))
+                       (hash-ref d 'blocking? #f) (> (hash-ref d 'utility 0.0) cc-util)))))
+         (let ([safe-threat? (<= live-enemy-threat-supply (* 0.85 (max 10.0 live-army-supply)))])
+           (and (or safe-threat? (> (l2-ctx-depleting-bases ctx) 0))
+                (or (not under-base-attack?) safe-threat?)))))
+  ;; Natural CC placement-reject retry tracker (lower ramp depots + high-ground in-base CC fallback).
   (when (or (<= frame 4) (>= (length ccs) 2))
-    (hash-remove! door-st-cc 'terran-cc-nat-retry-st)
-    (when (>= (length ccs) 2)
-      (hash-remove! door-st-cc 'terran-cc-needs-depot-lower-until)))
-  (define cc-retry-st0
-    (and live-game?
-         (= (length ccs) 1)
-         (hash-ref door-st-cc 'terran-cc-nat-retry-st #f)))
+    (hash-remove! door-st-swap 'terran-cc-nat-retry-st)
+    (when (>= (length ccs) 2) (hash-remove! door-st-swap 'terran-cc-needs-depot-lower-until)))
+  (define cc-retry-st0 (and live-game? (= (length ccs) 1) (hash-ref door-st-swap 'terran-cc-nat-retry-st #f)))
   (define pend-cc-pre (order-ledger-pending-count-for-type oledger 'command-center frame))
   (define cc-retry-st
-    (cond
-      [(and live-game? (= (length ccs) 1) (hash? cc-retry-st0))
-       (define last-ef (hash-ref cc-retry-st0 'last-exp-f -1))
-       (define counted? (hash-ref cc-retry-st0 'last-exp-counted? #t))
-       (define old-fails
-         (filter (lambda (f) (and (exact-integer? f) (<= 0 (- frame f)) (<= (- frame f) 360)))
-                 (hash-ref cc-retry-st0 'fail-frames '())))
-       (if (and (> last-ef 0)
-                (not counted?)
-                (= pend-cc-pre 0)
-                (>= (- frame last-ef) 8))
-           (let ([new-fails (cons frame old-fails)]
-                 [new-st (hasheq 'last-exp-f last-ef
-                                 'last-exp-counted? #t
-                                 'fail-frames (cons frame old-fails))])
-             (hash-set! door-st-cc 'terran-cc-nat-retry-st new-st)
-             (hash-set! door-st-cc 'terran-cc-needs-depot-lower-until (+ frame 160))
-             new-st)
-           (if (equal? old-fails (hash-ref cc-retry-st0 'fail-frames '()))
-               cc-retry-st0
-               (let ([pruned (hash-set cc-retry-st0 'fail-frames old-fails)])
-                 (hash-set! door-st-cc 'terran-cc-nat-retry-st pruned)
-                 pruned)))]
-      [else #f]))
+    (if (and live-game? (= (length ccs) 1) (hash? cc-retry-st0))
+        (let ([last-ef (hash-ref cc-retry-st0 'last-exp-f -1)]
+              [counted? (hash-ref cc-retry-st0 'last-exp-counted? #t)]
+              [old-fails (filter (lambda (f) (and (exact-integer? f) (<= 0 (- frame f)) (<= (- frame f) 360)))
+                                 (hash-ref cc-retry-st0 'fail-frames '()))])
+          (cond
+            [(and (> last-ef 0) (not counted?) (= pend-cc-pre 0) (>= (- frame last-ef) 8))
+             (define new-st (hasheq 'last-exp-f last-ef 'last-exp-counted? #t 'fail-frames (cons frame old-fails)))
+             (hash-set! door-st-swap 'terran-cc-nat-retry-st new-st)
+             (hash-set! door-st-swap 'terran-cc-needs-depot-lower-until (+ frame 160))
+             new-st]
+            [(equal? old-fails (hash-ref cc-retry-st0 'fail-frames '())) cc-retry-st0]
+            [else
+             (define pruned (hash-set cc-retry-st0 'fail-frames old-fails))
+             (hash-set! door-st-swap 'terran-cc-nat-retry-st pruned)
+             pruned]))
+        #f))
   (define cc-fail-frames-now (if (hash? cc-retry-st) (hash-ref cc-retry-st 'fail-frames '()) '()))
-  (define cc-fails-within-80 (count (lambda (f) (<= (- frame f) 80)) cc-fail-frames-now))
   (define cc-fails-total (length cc-fail-frames-now))
-  (define terran-nat-cc-in-base-fallback?
-    (and live-game?
-         (= (length ccs) 1)
-         (or (>= cc-fails-within-80 2)
-             (>= cc-fails-total 2))))
+  (define terran-nat-cc-in-base-fallback? (and live-game? (= (length ccs) 1) (>= cc-fails-total 2)))
   (define terran-nat-cc-fast-retry?
-    (and live-game?
-         (= (length ccs) 1)
-         (= cc-fails-total 1)
-         (hash? cc-retry-st)
+    (and live-game? (= (length ccs) 1) (= cc-fails-total 1) (hash? cc-retry-st)
          (>= (- frame (hash-ref cc-retry-st 'last-exp-f -9999)) 24)))
   (define terran-cc-expand-cd
-    (cond
-      [terran-nat-cc-in-base-fallback? 8]
-      [terran-nat-cc-fast-retry? 24]
-      [(and live-game? (< (length ccs) 2)) 196]
-      [else SC2-EXPANSION-COOLDOWN-FRAMES]))
+    (cond [terran-nat-cc-in-base-fallback? 8]
+          [terran-nat-cc-fast-retry? 24]
+          [(and live-game? (< (length ccs) 2)) 196]
+          [else SC2-EXPANSION-COOLDOWN-FRAMES]))
+  (define cc-retry-bypass? (or terran-nat-cc-in-base-fallback? terran-nat-cc-fast-retry?))
   (when (and (>= (l2-ctx-minerals ctx) (sc2-min-cost 'command-center))
-                (or terran-contained-bank-breakout?
-                    terran-3rd-cc-overdue-override?
-                    brain-sched-t-nat-cc?
-                    brain-sched-t-late-cc?
-                    terran-nat-cc-in-base-fallback?
-                    (l2-non-combat-min-ok? ctx (sc2-min-cost 'command-center) 'command-center))
-                (or brain-sched-t-nat-cc?
-                    brain-sched-t-late-cc?
-                    terran-nat-cc-in-base-fallback?
-                    (not blocked-nat-expanded-early?))
-                (not under-early-cheese?)
-                (not early-survival-crisis?)
-                (or terran-contained-bank-breakout?
-                    (and brain-sched-t-nat-cc? terran-light-poke-ok?)
-                    brain-sched-t-late-cc?
-                    (not crisis-freeze-expand-or-gas?))
-                (or terran-contained-bank-breakout?
-                    brain-sched-t-nat-cc?
-                    brain-sched-t-late-cc?
-                    (not under-base-attack?))
-                (< (length ccs) SC2-MAX-ACTIVE-BASES)
-                (= pend-cc-pre 0)
-                (or terran-nat-cc-in-base-fallback?
-                    terran-nat-cc-fast-retry?
-                    (not (l2-terran-cc-walk-pending-now? ctx)))
-                (or terran-contained-bank-breakout?
-                    terran-3rd-cc-overdue-override?
-                    brain-sched-t-late-cc?
-                    (< (length ccs) SC2-MIN-DESIRED-BASES)
-                    (and (= (length ccs) 2)
-                         (>= eff-phase-supply 42)
-                         (or (not live-game?) (>= live-army-supply 10) (>= (l2-ctx-minerals ctx) 550))
-                         (or (not live-game?)
-                             (memq 'starport ready-bldg-types)
-                             (l2-building-present-or-pending? ctx 'starport)
-                             (>= (l2-ctx-minerals ctx) 550))
-                         (or live-game?
-                             (memq 'starport (l2-ctx-bldg-types ctx))
-                             (memq 'factory (l2-ctx-bldg-types ctx))
-                             (l2-plan-wants-now? ctx 'command-center)))
-                    (and (< (length ccs) desired-bases)
-                         (or (not live-game?)
-                             (>= (length ccs) 3)
-                             (and (>= eff-phase-supply 42)
-                                  (not crisis-tech-upgrade-deferral?)
-                                  (or (>= live-army-supply 8)
-                                      (>= (l2-ctx-minerals ctx) 750))))
-                         (or (not (and live-game?
-                                       (= (length ccs) 2)
-                                       (not (memq 'starport ready-bldg-types))
-                                       (not (l2-building-present-or-pending? ctx 'starport))))
-                             (>= (l2-ctx-minerals ctx) 550))
-                         (or (not (and endgame-corner-hunt?
-                                       (< (l2-unit-count ctx 'viking) 2)))
-                             (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'command-center)) 150))
-                         (>= total-workers (* (length ccs)
-                                              (if (>= (length ccs) 3) 16 SC2-MIN-WORKERS-PER-BASE-FOR-EXPAND)))
-                         (or (coupled-macro-plan-should-expand? macro-plan)
-                             (eq? (l2-ctx-prio-saving-for-sym ctx) 'command-center)
-                             (>= frame SC2-MACRO-EXPAND-FRAME-THRESHOLD))))
-                (or terran-nat-cc-in-base-fallback?
-                    terran-nat-cc-fast-retry?
-                    (not (l2-build-issue-blocked? ctx 'command-center)))
-                (or terran-nat-cc-in-base-fallback?
-                    terran-nat-cc-fast-retry?
-                    (refractory-ready? cd-tracker '(macro-expand Terran) frame terran-cc-expand-cd))
-                (or (and live-game? (= (length ccs) 1)
-                         (or natural-blocked? natural-pad-camped? terran-nat-cc-in-base-fallback?))
-                    (let-values ([(cand-ex cand-ey)
-                                  (if (and live-game?
-                                           (= (length ccs) 1)
-                                           forward-proxy-detected?
-                                           (< live-army-supply 10)
-                                           (< (l2-ctx-minerals ctx) 550))
-                                      (values #f #f)
-                                      (l2-select-uncamped-expansion-pad ctx (< (length ccs) SC2-MIN-DESIRED-BASES)))])
-                      (set! terran-exp-x cand-ex)
-                      (set! terran-exp-y cand-ey)
-                      ;; When 1-base Terran's natural pad is camped (`cand-ex == #f`, `#5131251` & `#5130502`),
-                      ;; build the 2nd CC safely on the high ground in-main (morph Orbital + float later)!
-                      (or (and cand-ex cand-ey)
-                          terran-contained-bank-breakout?
-                          brain-sched-t-nat-cc?
-                          (and live-game?
-                               (= (length ccs) 1)
-                               (not forward-proxy-detected?)
-                               (>= total-workers 17)
-                               (memq 'barracks (l2-ctx-bldg-types ctx)))
-                          (and live-game? (= (length ccs) 2) (>= (l2-ctx-minerals ctx) 500))
-                          (and brain-sched-t-late-cc?
-                               (>= (length ccs) 3)
-                               (>= (l2-ctx-minerals ctx) 450)))))
-                (or terran-nat-cc-in-base-fallback?
-                    terran-nat-cc-fast-retry?
-                    (refractory-allow-action?! cd-tracker
-                                               '(macro-expand Terran)
-                                               frame
-                                               terran-cc-expand-cd)))
-       (cond
-         [(and live-game?
-               (= (length ccs) 1)
-               (or natural-blocked?
-                   natural-pad-camped?
-                   terran-nat-cc-in-base-fallback?
-                   (l2-enemy-early-pool-detected? ctx)
-                   (not (and terran-exp-x terran-exp-y))))
-          (when terran-nat-cc-in-base-fallback?
-            (hash-set! door-st-cc 'terran-cc-needs-depot-lower-until (+ frame 160))
-            (hash-remove! door-st-cc 'terran-cc-nat-retry-st)
-            (when (and (refractory-cooldown-tracker? cd-tracker)
-                       (hash? (refractory-cooldown-tracker-table cd-tracker)))
-              (hash-remove! (refractory-cooldown-tracker-table cd-tracker)
-                            (fast-build-issue-lock-key 'command-center))))
-          (let-values ([(in-ccx in-ccy) (l2-interior-offset ctx 5.0 0.0)])
-            (l2-emit-build-verified! ctx 'command-center in-ccx in-ccy))]
-         [(and terran-exp-x terran-exp-y
-               (l2-arbiter-authorize-spend!
-                ctx 'command-center 'macro 820.0
-                #:minerals (sc2-min-cost 'command-center)
-                #:gas 0
-                #:essential? #t))
-          (when (and live-game? (= (length ccs) 1))
-            (hash-set! door-st-cc 'terran-cc-nat-retry-st
-                       (hasheq 'last-exp-f frame
-                               'last-exp-counted? #f
-                               'fail-frames cc-fail-frames-now))
-            (hash-set! door-st-cc 'terran-cc-needs-depot-lower-until (+ frame 64)))
-          (l2-emit! ctx (list 'expand terran-exp-x terran-exp-y))
-          (l2-record-expand-pad-issued! ctx terran-exp-x terran-exp-y)
-          (l2-record-build-issue-lock! ctx 'command-center)
-          (order-ledger-record-issued! oledger (+ 810000 (modulo frame 10000)) 'expand 'command-center terran-exp-x terran-exp-y frame)
-          (l2-spend-resources-and-supply! ctx (sc2-min-cost 'command-center) 0 0)]
-         [(or terran-contained-bank-breakout?
-              (and live-game? (= (length ccs) 2) (>= (l2-ctx-minerals ctx) 500))
-              (and brain-sched-t-late-cc?
-                   (>= (length ccs) 3)
-                   (>= (l2-ctx-minerals ctx) 450)))
-          (let-values ([(in-ccx in-ccy)
-                        (l2-interior-offset ctx (* 4.0 (add1 (modulo (length ccs) 2)))
-                                            (* -2.5 (modulo (length ccs) 2)))])
-            (l2-emit-build-verified! ctx 'command-center in-ccx in-ccy))]))
-  (define pending-cc-count
-       (order-ledger-pending-count-for-type oledger 'command-center frame))
+             (or terran-contained-bank-breakout? terran-3rd-cc-overdue-override?
+                 brain-sched-t-nat-cc? brain-sched-t-late-cc? terran-nat-cc-in-base-fallback?
+                 (l2-non-combat-min-ok? ctx (sc2-min-cost 'command-center) 'command-center))
+             (or brain-sched-t-nat-cc? brain-sched-t-late-cc? terran-nat-cc-in-base-fallback?
+                 (not (l2-ctx-blocked-nat-expanded-early? ctx)))
+             (not under-early-cheese?) (not early-survival-crisis?)
+             (or terran-contained-bank-breakout? (and brain-sched-t-nat-cc? terran-light-poke-ok?)
+                 brain-sched-t-late-cc? (not (l2-ctx-crisis-freeze-expand-or-gas? ctx)))
+             (or terran-contained-bank-breakout? brain-sched-t-nat-cc? brain-sched-t-late-cc? (not under-base-attack?))
+             (< (length ccs) SC2-MAX-ACTIVE-BASES)
+             (= pend-cc-pre 0)
+             (or cc-retry-bypass? (not (l2-terran-cc-walk-pending-now? ctx)))
+             (or terran-contained-bank-breakout? terran-3rd-cc-overdue-override? brain-sched-t-late-cc?
+                 (< (length ccs) SC2-MIN-DESIRED-BASES)
+                 (and (= (length ccs) 2) (>= eff-phase-supply 42)
+                      (or (not live-game?) (>= live-army-supply 10) (>= (l2-ctx-minerals ctx) 550)) ; pro-data: 3rd CC bank threshold
+                      (or (not live-game?) (memq 'starport ready-bldg-types)
+                          (l2-building-present-or-pending? ctx 'starport) (>= (l2-ctx-minerals ctx) 550)) ; pro-data: 3rd CC bank threshold
+                      (or live-game? (memq 'starport (l2-ctx-bldg-types ctx))
+                          (memq 'factory (l2-ctx-bldg-types ctx)) (l2-plan-wants-now? ctx 'command-center)))
+                 (and (< (length ccs) (l2-ctx-desired-bases ctx))
+                      (>= (length ccs) 3)
+                      (or (not (and endgame-corner-hunt? (< (l2-unit-count ctx 'viking) 2)))
+                          (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'command-center)) (sc2-min-cost 'viking)))
+                      (>= total-workers (* (length ccs) 16)) ; pro-data: SC2 optimal mineral saturation per base
+                      (or (coupled-macro-plan-should-expand? (l2-ctx-macro-plan ctx))
+                          (eq? (l2-ctx-prio-saving-for-sym ctx) 'command-center)
+                          (>= frame SC2-MACRO-EXPAND-FRAME-THRESHOLD))))
+             (or cc-retry-bypass? (not (l2-build-issue-blocked? ctx 'command-center)))
+             (or cc-retry-bypass? (refractory-ready? cd-tracker '(macro-expand Terran) frame terran-cc-expand-cd))
+             (or (and live-game? (= (length ccs) 1) (or natural-blocked? natural-pad-camped? terran-nat-cc-in-base-fallback?))
+                 (let-values ([(cand-ex cand-ey)
+                               (if (and live-game? (= (length ccs) 1) forward-proxy-detected?
+                                        (< live-army-supply 10) (< (l2-ctx-minerals ctx) 550)) ; pro-data: proxy hold before natural CC
+                                   (values #f #f)
+                                   (l2-select-uncamped-expansion-pad ctx (< (length ccs) SC2-MIN-DESIRED-BASES)))])
+                   (set! terran-exp-x cand-ex)
+                   (set! terran-exp-y cand-ey)
+                   (or (and cand-ex cand-ey) terran-contained-bank-breakout? brain-sched-t-nat-cc?
+                       (and live-game? (= (length ccs) 1) (not forward-proxy-detected?)
+                            (>= total-workers 17) (memq 'barracks (l2-ctx-bldg-types ctx))) ; pro-data: 1-base FE worker count
+                       (and live-game? (= (length ccs) 2) (>= (l2-ctx-minerals ctx) 500)) ; pro-data: 3rd CC in-base bank
+                       (and brain-sched-t-late-cc? (>= (length ccs) 3) (>= (l2-ctx-minerals ctx) 450))))) ; pro-data: 4th+ CC in-base bank
+             (or cc-retry-bypass? (refractory-allow-action?! cd-tracker '(macro-expand Terran) frame terran-cc-expand-cd)))
+    (cond
+      [(and live-game? (= (length ccs) 1)
+            (or natural-blocked? natural-pad-camped? terran-nat-cc-in-base-fallback?
+                (l2-enemy-early-pool-detected? ctx) (not (and terran-exp-x terran-exp-y))))
+       (when terran-nat-cc-in-base-fallback?
+         (hash-set! door-st-swap 'terran-cc-needs-depot-lower-until (+ frame 160))
+         (hash-remove! door-st-swap 'terran-cc-nat-retry-st)
+         (when (and (refractory-cooldown-tracker? cd-tracker) (hash? (refractory-cooldown-tracker-table cd-tracker)))
+           (hash-remove! (refractory-cooldown-tracker-table cd-tracker) (fast-build-issue-lock-key 'command-center))))
+       (let-values ([(in-ccx in-ccy) (l2-interior-offset ctx 5.0 0.0)])
+         (l2-emit-build-verified! ctx 'command-center in-ccx in-ccy))]
+      [(and terran-exp-x terran-exp-y
+            (l2-arbiter-authorize-spend! ctx 'command-center 'macro 820.0
+                                         #:minerals (sc2-min-cost 'command-center) #:gas 0 #:essential? #t))
+       (when (and live-game? (= (length ccs) 1))
+         (hash-set! door-st-swap 'terran-cc-nat-retry-st
+                    (hasheq 'last-exp-f frame 'last-exp-counted? #f 'fail-frames cc-fail-frames-now))
+         (hash-set! door-st-swap 'terran-cc-needs-depot-lower-until (+ frame 64)))
+       (l2-emit! ctx (list 'expand terran-exp-x terran-exp-y))
+       (l2-record-expand-pad-issued! ctx terran-exp-x terran-exp-y)
+       (l2-record-build-issue-lock! ctx 'command-center)
+       (order-ledger-record-issued! oledger (+ 810000 (modulo frame 10000)) 'expand 'command-center terran-exp-x terran-exp-y frame)
+       (l2-spend-resources-and-supply! ctx (sc2-min-cost 'command-center) 0 0)]
+      [(or terran-contained-bank-breakout?
+           (and live-game? (= (length ccs) 2) (>= (l2-ctx-minerals ctx) 500)) ; pro-data: 3rd CC in-base fallback
+           (and brain-sched-t-late-cc? (>= (length ccs) 3) (>= (l2-ctx-minerals ctx) 450))) ; pro-data: 4th+ CC in-base fallback
+       (let-values ([(in-ccx in-ccy)
+                     (l2-interior-offset ctx (* 4.0 (add1 (modulo (length ccs) 2))) (* -2.5 (modulo (length ccs) 2)))])
+         (l2-emit-build-verified! ctx 'command-center in-ccx in-ccy))]))
+  (define pending-cc-count (order-ledger-pending-count-for-type oledger 'command-center frame))
   (set-l2-ctx-pending-cc-count! ctx pending-cc-count)
-  ;; Loop 67 Phase D + Loop 68 B5: Keep 1-base Natural CC mineral reserve alive from >= 50M
-  ;; while actively saving for 'command-center (or `l2-terran-1base-cc-intent?`) in peaceful
-  ;; < 4:00 (5376f) openings so timeout expiry never drains Nat CC!
-  ;; Loop 82B: When 1-base Terran Natural is non-combat blocked (Pylon/Ebay) and OC #1 is started/ready,
-  ;; protect 400M escrow strictly ahead of Factory / Barracks #2 so high-ground in-base CC #2 lands immediately!
   (define terran-blocked-nat-inbase-cc-escrow?
-    (and live-game?
-         (= (length ccs) 1)
-         (= pending-cc-count 0)
-         (< frame 4800)
-         (l2-nat-block-has-safe-pivot? ctx)
-         (l2-building-present-or-pending? ctx 'orbital-command)
+    (and live-game? (= (length ccs) 1) (= pending-cc-count 0) (< frame (SC2-SECONDS->FRAMES 214.3))
+         (l2-nat-block-has-safe-pivot? ctx) (l2-building-present-or-pending? ctx 'orbital-command)
          (>= (l2-ctx-minerals ctx) 50)))
   (define terran-1base-nat-cc-escrow-keep?
     (or terran-blocked-nat-inbase-cc-escrow?
-        (and (= (length ccs) 1)
-             (= pending-cc-count 0)
-             (< frame 5376)
-             (not under-base-attack?)
-             (not early-survival-crisis?)
-             (>= live-army-supply 1)
-             (or (eq? (l2-ctx-prio-saving-for-sym ctx) 'command-center)
-                 (l2-terran-1base-cc-intent? ctx))
+        (and (= (length ccs) 1) (= pending-cc-count 0) (< frame (SC2-SECONDS->FRAMES 240.0))
+             (not under-base-attack?) (not early-survival-crisis?) (>= live-army-supply 1)
+             (or (eq? (l2-ctx-prio-saving-for-sym ctx) 'command-center) (l2-terran-1base-cc-intent? ctx))
              (>= (l2-ctx-minerals ctx) 50))))
-  (define terran-2base-cc-escrow-keep?
-    (l2-terran-2base-cc-escrow-ok? ctx (length ccs)))
+  (define terran-2base-cc-escrow-keep? (l2-terran-2base-cc-escrow-ok? ctx (length ccs)))
   (define reserved-expansion-minerals
-       (if live-game?
-           (max (if (or terran-2base-cc-escrow-keep? terran-blocked-nat-inbase-cc-escrow?)
-                    (sc2-min-cost 'command-center)
-                    0)
-                (compute-natural-expansion-mineral-reserve
-                 #:race 'Terran
-                 #:frame frame
-                 #:active-bases (length ccs)
-                 #:pending-bases pending-cc-count
-                 #:workers total-workers
-                 #:under-attack? (or under-base-attack? early-survival-crisis?)
-                 #:enemy-threat-supply live-enemy-threat-supply
-                 #:natural-blocked? (and natural-blocked? (not (l2-nat-block-has-safe-pivot? ctx)))
-                 #:escrow-expired? (and (not terran-blocked-nat-inbase-cc-escrow?)
-                                        (or (and escrow-suppressed-active?
-                                                 (not (and terran-1base-nat-cc-escrow-keep?
-                                                           (>= (l2-ctx-minerals ctx) 175)
-                                                           (< cur-escrow-age-frames 960))))
-                                            early-survival-crisis?
-                                            (l2-macro-brain-expand-backed-off? ctx)
-                                            (and (not terran-1base-nat-cc-escrow-keep?)
-                                                 (>= cur-escrow-age-frames max-escrow-timeout-frames))
-                                            urgent-combat-or-intel-need?
-                                            (not (null? orphaned-prereqs))))))
-           0))
+    (if live-game?
+        (max (if (or terran-2base-cc-escrow-keep? terran-blocked-nat-inbase-cc-escrow?) (sc2-min-cost 'command-center) 0)
+             (compute-natural-expansion-mineral-reserve
+              #:race 'Terran #:frame frame #:active-bases (length ccs) #:pending-bases pending-cc-count
+              #:workers total-workers #:under-attack? (or under-base-attack? early-survival-crisis?)
+              #:enemy-threat-supply live-enemy-threat-supply
+              #:natural-blocked? (and natural-blocked? (not (l2-nat-block-has-safe-pivot? ctx)))
+              #:escrow-expired? (and (not terran-blocked-nat-inbase-cc-escrow?)
+                                     (or (and (l2-ctx-escrow-suppressed-active? ctx)
+                                              (not (and terran-1base-nat-cc-escrow-keep?
+                                                        (>= (l2-ctx-minerals ctx) 175) ; pro-data: natural CC escrow keep floor
+                                                        (< (l2-ctx-cur-escrow-age-frames ctx) (SC2-SECONDS->FRAMES 42.9)))))
+                                         early-survival-crisis?
+                                         (l2-macro-brain-expand-backed-off? ctx)
+                                         (and (not terran-1base-nat-cc-escrow-keep?)
+                                              (>= (l2-ctx-cur-escrow-age-frames ctx) (l2-ctx-max-escrow-timeout-frames ctx)))
+                                         urgent-combat-or-intel-need?
+                                         (not (null? (l2-ctx-orphaned-prereqs ctx)))))))
+        0))
   (set-l2-ctx-reserved-expansion-minerals! ctx reserved-expansion-minerals)
   (l2-protect-unemitted-scheduled-expansion! ctx 'command-center)
   (define terran-saving-for-cc-expand?
-       (or terran-2base-cc-escrow-keep?
-           (l2-saving-for-expansion-now? ctx (length ccs))
-           (and (> reserved-expansion-minerals 0) (< (l2-ctx-minerals ctx) reserved-expansion-minerals))))
+    (or terran-2base-cc-escrow-keep?
+        (l2-saving-for-expansion-now? ctx (length ccs))
+        (and (> reserved-expansion-minerals 0) (< (l2-ctx-minerals ctx) reserved-expansion-minerals))))
   (set-l2-ctx-terran-saving-for-cc-expand?! ctx terran-saving-for-cc-expand?)
-  (define terran-saving-for-expand?
-       (or terran-saving-for-cc-expand?
-           terran-saving-for-orbital?))
+  (define terran-saving-for-expand? (or terran-saving-for-cc-expand? terran-saving-for-orbital?))
   (set-l2-ctx-terran-saving-for-expand?! ctx terran-saving-for-expand?)
-  (define cur-bunker-cnt
-    (+ (fp-ally-total-count fp 'bunker)
-       (order-ledger-pending-count-for-type oledger 'bunker frame)))
-  (define unfinished-bunker-cnt
-    (+ (fp-ally-in-prog-count fp 'bunker)
-       (order-ledger-pending-count-for-type oledger 'bunker frame)))
-  ;; W8-P0-3-rt / L25-P0-3 / L49-W1 / L63B Bug #1B: Require Marine backing (>= 2 Marines, or >= 1 only
-  ;; vs >= 2 Reapers or active base breach), cap < 4:00 Bunkers at 1 unless >= 6 Marines & attack/crisis,
-  ;; allow 0 unfinished Bunkers in parallel, and protect < 2:15 1-base Natural CC from non-breach Bunkers!
+  ;; Defensive Bunker placement
+  (define cur-bunker-cnt (+ (fp-ally-total-count fp 'bunker) (order-ledger-pending-count-for-type oledger 'bunker frame)))
+  (define unfinished-bunker-cnt (+ (fp-ally-in-prog-count fp 'bunker) (order-ledger-pending-count-for-type oledger 'bunker frame)))
   (define l2-terran-cur-marines (l2-unit-count ctx 'marine))
-  (define l2-terran-enemy-reapers
-    (max (fp-enemy-count fp 'reaper)
-         (let* ([rt3 (l2-ctx-rt ctx)]
-                [os (and rt3 (opponent-world-model-last-summary (rt-opponent-world-model rt3)))]
-                [kc (and os (opponent-world-summary-known-unit-counts os))])
-           (if (hash? kc) (hash-ref kc 'reaper 0) 0))))
-  ;; Loop 85 (Gaps B & C): Detect TvZ Roach/Ravager/2-gas bust and TvP proxy/1-base threat so
-  ;; Terran drops an early defensive Bunker anchored at the Natural front (NOT behind Main CC!).
-  (define wall-st-bk (l2-ctx-wall-st ctx))
-  (define bk-rush-prob (exact->inexact (safe-finite-real (hash-ref wall-st-bk 'l85-rush-prob 0.0) 0.0)))
-  (define bk-1base-2gas? (and (hash-ref wall-st-bk 'l85-1base-double-gas? #f) #t))
-  (define bk-missing-prod? (and (hash-ref wall-st-bk 'l85-missing-main-prod? #f) #t))
-  (define bk-owm-sum
-    (let ([rt-bk (l2-ctx-rt ctx)])
-      (and rt-bk (opponent-world-model-last-summary (rt-opponent-world-model rt-bk)))))
-  (define bk-owm-u (and bk-owm-sum (opponent-world-summary-known-unit-counts bk-owm-sum)))
-  (define bk-owm-b (and bk-owm-sum (opponent-world-summary-known-bldg-counts bk-owm-sum)))
-  (define bk-roach-warren?
-    (or (> (fp-enemy-count fp 'roach-warren) 0)
-        (and (hash? bk-owm-b) (> (hash-ref bk-owm-b 'roach-warren 0) 0))))
-  (define bk-roach-cnt
-    (max (fp-enemy-count fp 'roach)
-         (if (hash? bk-owm-u) (hash-ref bk-owm-u 'roach 0) 0)))
-  (define bk-ravager-cnt
-    (max (fp-enemy-count fp 'ravager)
-         (if (hash? bk-owm-u) (hash-ref bk-owm-u 'ravager 0) 0)))
-  (define terran-tvz-roach-bust-bunker?
-    (and (eq? (l2-ctx-effective-enemy-race ctx) 'Zerg)
-         (< frame 8064)
-         (or bk-roach-warren?
-             (>= bk-roach-cnt 2)
-             (>= bk-ravager-cnt 1)
-             (and bk-1base-2gas? (>= frame 2000)))))
-  (define terran-tvp-proxy-bunker?
-    (and (eq? (l2-ctx-effective-enemy-race ctx) 'Protoss)
-         (< frame 6720)
-         (or (>= bk-rush-prob 0.55)
-             bk-1base-2gas?
-             bk-missing-prod?)))
-  (define l85-terran-proactive-bunker?
-    (or terran-tvz-roach-bust-bunker? terran-tvp-proxy-bunker?))
+  (define terran-tvz-roach-bust-bunker? (hash-ref intel 'tvz-roach-bunker? #f))
+  (define l85-terran-proactive-bunker? (hash-ref intel 'proactive-bunker? #f))
   (define l2-terran-bunker-marine-ok?
     (or (not live-game?)
         (>= l2-terran-cur-marines 2)
         (and (>= l2-terran-cur-marines 1)
-             (or (>= l2-terran-enemy-reapers 2)
-                 under-base-attack?
-                 l85-terran-proactive-bunker?))))
+             (or (>= (hash-ref intel 'reaper-cnt 0) 2) under-base-attack? l85-terran-proactive-bunker?))))
   (define l2-terran-protect-early-nat-cc-bunker?
-    (and live-game?
-         (= (length ccs) 1)
-         (< frame 3024)
-         (not under-base-attack?)
-         (not (l2-ctx-worker-rush-active? ctx))
-         (not (l2-ctx-in-base-proxy-detected? ctx))
-         (not l85-terran-proactive-bunker?)
-         (< (- (l2-ctx-minerals ctx) (sc2-min-cost 'bunker))
-            (sc2-min-cost 'command-center))))
+    (and live-game? (= (length ccs) 1) (< frame (SC2-SECONDS->FRAMES 135.0))
+         (not under-base-attack?) (not (l2-ctx-worker-rush-active? ctx))
+         (not (l2-ctx-in-base-proxy-detected? ctx)) (not l85-terran-proactive-bunker?)
+         (< (- (l2-ctx-minerals ctx) (sc2-min-cost 'bunker)) (sc2-min-cost 'command-center))))
   (define desired-bunker-cnt
-       (if (and crisis-tech-upgrade-deferral?
-                (or (not live-game?)
-                    (if (< frame 5376)
-                        (and (>= l2-terran-cur-marines 6)
-                             (or under-base-attack? early-survival-crisis?))
-                        (and (or early-survival-crisis?
-                                 under-early-cheese?
-                                 (and under-base-attack?
-                                      (>= live-enemy-threat-supply 8)
-                                      (> live-enemy-threat-supply live-army-supply)))
-                             (>= l2-terran-cur-marines 4))))
-                (or (>= live-army-supply 4)
-                    (>= (l2-ctx-minerals ctx) 200)))
-           2
-           1))
-  ;; L51-2B (`#20 TvZ PolyMorph`): Drop unnecessary `92s` (`< 2:30`) 1-base main Bunker against
-  ;; peaceful zero-threat Hatch-first Zerg when no enemy combat unit is within 36t of Main or 30t of Natural.
+    (if (and crisis-tech-upgrade-deferral?
+             (or (not live-game?)
+                 (if (< frame (SC2-SECONDS->FRAMES 240.0))
+                     (and (>= l2-terran-cur-marines 6) (or under-base-attack? early-survival-crisis?))
+                     (and (or early-survival-crisis? under-early-cheese?
+                              (and under-base-attack? (>= live-enemy-threat-supply 8) (> live-enemy-threat-supply live-army-supply)))
+                          (>= l2-terran-cur-marines 4))))
+             (or (>= live-army-supply 4) (>= (l2-ctx-minerals ctx) (* 2 (sc2-min-cost 'bunker)))))
+        2 1))
   (define terran-zero-threat-early-zerg?
-    (and live-game?
-         (eq? (l2-ctx-effective-enemy-race ctx) 'Zerg)
-         (<= (length ccs) 1)
-         (< frame 3360)
-         (not terran-tvz-roach-bust-bunker?)
-         (not (l2-ctx-worker-rush-active? ctx))
-         (not (l2-ctx-in-base-proxy-detected? ctx))
-         (not forward-proxy-detected?)
-         (not under-base-attack?)
+    (and live-game? (eq? (l2-ctx-effective-enemy-race ctx) 'Zerg) (<= (length ccs) 1)
+         (< frame (SC2-SECONDS->FRAMES 150.0)) (not terran-tvz-roach-bust-bunker?)
+         (not (l2-ctx-worker-rush-active? ctx)) (not (l2-ctx-in-base-proxy-detected? ctx))
+         (not forward-proxy-detected?) (not under-base-attack?)
          (not (or (fp-active-enemy-combat-within? fp base-x base-y 36.0)
                   (fp-active-enemy-combat-within? fp nat-x nat-y 30.0)))))
   (when (and (not terran-zero-threat-early-zerg?)
              (not l2-terran-protect-early-nat-cc-bunker?)
-             (not (and (l2-terran-protect-oc1-min? ctx)
-                       (not under-early-cheese?)
-                       (not l85-terran-proactive-bunker?)
-                       (not (l2-ctx-worker-rush-active? ctx))))
+             (not (and (l2-terran-protect-oc1-min? ctx) (not under-early-cheese?)
+                       (not l85-terran-proactive-bunker?) (not (l2-ctx-worker-rush-active? ctx))))
              l2-terran-bunker-marine-ok?
-             (or early-survival-crisis?
-                    under-early-cheese?
-                    under-base-attack?
-                    forward-proxy-detected?
-                    l85-terran-proactive-bunker?
-                    (and (>= live-enemy-threat-supply 6)
-                         (or (not live-game?)
-                             (> live-enemy-threat-supply (* 1.15 live-army-supply)))))
-                (not (and live-game?
-                          (= (length ccs) 1)
-                          terran-saving-for-cc-expand?
-                          (l2-terran-1base-cc-intent? ctx)
-                          (not early-survival-crisis?)
-                          (not under-early-cheese?)
-                          (not under-base-attack?)
-                          (<= live-enemy-threat-supply live-army-supply)
-                          (>= (l2-ctx-minerals ctx) 150)
-                          (< (- (l2-ctx-minerals ctx) (sc2-min-cost 'bunker)) (sc2-min-cost 'command-center))))
-                (memq 'barracks (l2-ctx-bldg-types ctx))
-                ;; W6-P0-3-rt: Defer Bunker #2+ until Factory #1 drops when 100G is banked
-                (or (= cur-bunker-cnt 0)
-                    (not (l2-terran-need-factory1-now? ctx))
-                    (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'bunker)) (sc2-min-cost 'factory)))
-                (< cur-bunker-cnt desired-bunker-cnt)
-                (< unfinished-bunker-cnt 1)
-                (= (order-ledger-pending-count-for-type oledger 'bunker frame) 0)
-                (l2-save-cancel-rebuild-ready? ctx 'bunker 60)
-                (or (not (and p1-reaper-or-ling-swarm-override?
-                              (memq 'factory ready-bldg-types)
-                              (> (hash-ref open-prod-slots 'factory 0) 0)))
-                    (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'bunker))
-                        (l2-terran-early-fast-rush-min-reserve ctx)))
-                (>= (l2-ctx-minerals ctx) (sc2-min-cost 'bunker))
-                ;; L37-P0-2 (`#74 TvP who` WarpPrism DTs): Never let a blind Bunker (`100M`) spend
-                ;; minerals ahead of urgent `MissileTurret #1` when Engineering Bay is already ready
-                ;; and an un-turreted cloaked/DT/Banshee threat is active!
-                (or (not (and live-game?
-                              (memq 'engineering-bay ready-bldg-types)
-                              (= (+ (l2-cur-ally-canon-bldg-count ctx 'missile-turret)
-                                    (order-ledger-pending-count-for-type oledger 'missile-turret frame))
-                                 0)
-                              enemy-cloaked-or-burrowed-active?))
-                    (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'bunker))
-                        (sc2-min-cost 'missile-turret)))
-                ;; Single-authority Brain guard: outside active base breach or early survival crisis,
-                ;; never let an out-of-band Bunker steal minerals from Brain-scheduled/escrowed items!
-                (or (not live-game?)
-                    under-base-attack?
-                    early-survival-crisis?
-                    (l2-ctx-worker-rush-active? ctx)
-                    (not (l2-brain-reserves-for-higher? ctx 'bunker (sc2-min-cost 'bunker))))
-                (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'bunker))
-                    (if (and live-game? (not under-base-attack?))
-                        (let-values ([(smin _sgas) (l2-scheduled-combat-reserve ctx 'bunker)])
-                          smin)
-                        0)))
-       (define-values (bk-x bk-y)
-         (cond
-           [(and (<= (length ccs) 1)
-                 (not (and terran-tvz-roach-bust-bunker?
-                           (> (order-ledger-pending-count-for-type oledger 'command-center frame) 0))))
-            (define-values (b-ux b-uy b-px b-py) (l2-interior-basis ctx base-x base-y))
-            (define lat-b (if (> cur-bunker-cnt 0) 3.0 0.0))
-            (values (safe-coord (+ base-x (* 0.25 (- nat-x base-x)) (* lat-b b-px)) base-x)
-                    (safe-coord (+ base-y (* 0.25 (- nat-y base-y)) (* lat-b b-py)) base-y))]
-           [(> cur-bunker-cnt 0)
-            (define-values (n-ax n-ay) (l2-interior-offset ctx 0.0 3.5 nat-x nat-y))
-            (l2-offset-defense-anchor ctx n-ax n-ay 5.5)]
-           [else
-            (l2-offset-defense-anchor ctx nat-x nat-y 5.5)]))
-       (l2-emit-build-verified! ctx 'bunker bk-x bk-y))
+             (or early-survival-crisis? under-early-cheese? under-base-attack?
+                 forward-proxy-detected? l85-terran-proactive-bunker?
+                 (and (>= live-enemy-threat-supply 6)
+                      (or (not live-game?) (> live-enemy-threat-supply (* 1.15 live-army-supply)))))
+             (not (and live-game? (= (length ccs) 1) terran-saving-for-cc-expand? (l2-terran-1base-cc-intent? ctx)
+                       (not early-survival-crisis?) (not under-early-cheese?) (not under-base-attack?)
+                       (<= live-enemy-threat-supply live-army-supply)
+                       (>= (l2-ctx-minerals ctx) 150) ; pro-data: protect natural CC bank from non-crisis bunker
+                       (< (- (l2-ctx-minerals ctx) (sc2-min-cost 'bunker)) (sc2-min-cost 'command-center))))
+             (memq 'barracks (l2-ctx-bldg-types ctx))
+             (or (= cur-bunker-cnt 0) (not (l2-terran-need-factory1-now? ctx))
+                 (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'bunker)) (sc2-min-cost 'factory)))
+             (< cur-bunker-cnt desired-bunker-cnt)
+             (< unfinished-bunker-cnt 1)
+             (= (order-ledger-pending-count-for-type oledger 'bunker frame) 0)
+             (l2-save-cancel-rebuild-ready? ctx 'bunker 60)
+             (or (not (and p1-reaper-or-ling-swarm-override? (memq 'factory ready-bldg-types)
+                           (> (hash-ref open-prod-slots 'factory 0) 0)))
+                 (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'bunker)) (l2-terran-early-fast-rush-min-reserve ctx)))
+             (>= (l2-ctx-minerals ctx) (sc2-min-cost 'bunker))
+             (or (not (and live-game? (memq 'engineering-bay ready-bldg-types)
+                           (= (+ (l2-cur-ally-canon-bldg-count ctx 'missile-turret)
+                                 (order-ledger-pending-count-for-type oledger 'missile-turret frame)) 0)
+                           enemy-cloaked-or-burrowed-active?))
+                 (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'bunker)) (sc2-min-cost 'missile-turret)))
+             (or (not live-game?) under-base-attack? early-survival-crisis? (l2-ctx-worker-rush-active? ctx)
+                 (not (l2-brain-reserves-for-higher? ctx 'bunker (sc2-min-cost 'bunker))))
+             (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'bunker))
+                 (if (and live-game? (not under-base-attack?))
+                     (let-values ([(smin _sgas) (l2-scheduled-combat-reserve ctx 'bunker)]) smin) 0)))
+    (define-values (bk-x bk-y)
+      (cond
+        [(and (<= (length ccs) 1)
+              (not (and terran-tvz-roach-bust-bunker?
+                        (> (order-ledger-pending-count-for-type oledger 'command-center frame) 0))))
+         (define-values (_b-ux _b-uy b-px b-py) (l2-interior-basis ctx base-x base-y))
+         (define lat-b (if (> cur-bunker-cnt 0) 3.0 0.0))
+         (values (safe-coord (+ base-x (* 0.25 (- nat-x base-x)) (* lat-b b-px)) base-x)
+                 (safe-coord (+ base-y (* 0.25 (- nat-y base-y)) (* lat-b b-py)) base-y))]
+        [(> cur-bunker-cnt 0)
+         (define-values (n-ax n-ay) (l2-interior-offset ctx 0.0 3.5 nat-x nat-y))
+         (l2-offset-defense-anchor ctx n-ax n-ay 5.5)]
+        [else (l2-offset-defense-anchor ctx nat-x nat-y 5.5)]))
+    (l2-emit-build-verified! ctx 'bunker bk-x bk-y))
+  ;; Barracks #1 (exact ramp wall slot outside worker rush / early crisis)
   (when (and (null? barracks-list)
-                (or (not live-game-obs?) (memq 'supply-depot ready-bldg-types))
-                (not (l2-building-present-or-pending? ctx 'barracks))
-                (l2-save-cancel-rebuild-ready? ctx 'barracks 60)
-                (>= (l2-ctx-minerals ctx) (sc2-min-cost 'barracks))
-                (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'barracks)) hard-supply-lockout-reserve-min))
-       ;; L48-W2 (Terran In-Main Barracks #1 Under Worker Rush / Early Crisis):
-       ;; Never build Barracks #1 out on the exposed 12.7t ramp during a worker rush or early crisis!
-       ;; Tuck Barracks #1 tightly inside the main behind the CC (`3.5t`) so the builder SCV stays safe!
-       (define terran-rush-in-main-rax1?
-         (or (l2-ctx-worker-rush-active? ctx)
-             early-survival-crisis?
-             under-base-attack?))
-       (define wall-rax
-         (and allow-exact-wall-slot?
-              (not bypass-wall-depot1?)
-              (not terran-rush-in-main-rax1?)
-              (<= (length ccs) 2)
-              (hash-ref terran-ramp-wall 'barracks #f)))
-       (define-values (def-rx0 def-ry0) (l2-interior-offset ctx 5.5 0.0))
-       (define rx0 (if (pair? wall-rax) (safe-coord (car wall-rax) def-rx0) def-rx0))
-       (define ry0 (if (pair? wall-rax) (safe-coord (cdr wall-rax) def-ry0) def-ry0))
-       (l2-emit-build-verified! ctx 'barracks rx0 ry0 SC2-BUILD-SITE-MIN-CLEARANCE
-                             #:exact-wall-slot? (and allow-exact-wall-slot?
-                                                     (not bypass-wall-depot1?)
-                                                     (not terran-rush-in-main-rax1?)
-                                                     (<= (length ccs) 2)
-                                                     (pair? wall-rax))))
+             (or (not (l2-ctx-live-game-obs? ctx)) (memq 'supply-depot ready-bldg-types))
+             (not (l2-building-present-or-pending? ctx 'barracks))
+             (l2-save-cancel-rebuild-ready? ctx 'barracks 60)
+             (>= (l2-ctx-minerals ctx) (sc2-min-cost 'barracks))
+             (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'barracks)) (l2-ctx-hard-supply-lockout-reserve-min ctx)))
+    (define wall-ok?
+      (and allow-exact-wall-slot? (not bypass-wall-depot1?) (<= (length ccs) 2)
+           (not (or (l2-ctx-worker-rush-active? ctx) early-survival-crisis? under-base-attack?))))
+    (define wall-rax (and wall-ok? (hash-ref terran-ramp-wall 'barracks #f)))
+    (define-values (def-rx0 def-ry0) (l2-interior-offset ctx 5.5 0.0))
+    (l2-emit-build-verified! ctx 'barracks
+                             (if (pair? wall-rax) (safe-coord (car wall-rax) def-rx0) def-rx0)
+                             (if (pair? wall-rax) (safe-coord (cdr wall-rax) def-ry0) def-ry0)
+                             SC2-BUILD-SITE-MIN-CLEARANCE
+                             #:exact-wall-slot? (and wall-ok? (pair? wall-rax))))
   (define terran-cannon-breakout-mode?
-       (and live-game?
-            in-base-proxy-completed-cannon?
-            (< (l2-unit-count ctx 'siege-tank) 2)))
+    (and live-game? (l2-ctx-in-base-proxy-completed-cannon? ctx) (< (l2-unit-count ctx 'siege-tank) 2)))
   (set-l2-ctx-terran-cannon-breakout-mode?! ctx terran-cannon-breakout-mode?)
+  ;; Refinery scaling
   (define desired-refineries
-       (if (and early-survival-crisis?
-                (not terran-cannon-breakout-mode?)
-                (null? active-refineries))
-           0
-           (min (* SC2-GEYSERS-PER-BASE (length ccs))
-                (if live-game?
-                    (cond
-                      [(and (>= (length ccs) 4) (>= total-workers 62) (< (l2-ctx-gas ctx) 600)) 8]
-                      [(and (>= (length ccs) 3) (>= total-workers 50) (< (l2-ctx-gas ctx) 450)) 6]
-                      [(and (>= eff-phase-supply 56) (>= total-workers 42) (< (l2-ctx-gas ctx) 350)) 4]
-                      [(and (>= eff-phase-supply 44) (>= total-workers 34) (< (l2-ctx-gas ctx) 300)) 3]
-                      [(and (or (memq 'factory (l2-ctx-bldg-types ctx)) (>= eff-phase-supply 22))
-                            (>= total-workers 21)
-                            (< (l2-ctx-gas ctx) 250))
-                       2]
-                      [else 1])
-                    (cond
-                      [(>= supply-used 56) 4]
-                      [(>= supply-used 44) 3]
-                      [(or (memq 'factory (l2-ctx-bldg-types ctx)) (>= supply-used 22)) 2]
-                      [else 1])))))
-  ;; L23-P0-3 (`#35 TvZ` `tvz_late_depot2_loss`): Defer L2 Refinery in TvZ while `< 2:00`
-  ;; (`< 2688f`) and `< 2` ACTUAL started Supply Depots in `ally-bldgs` so `Depot -> Barracks -> Depot`
-  ;; seals the main ramp before a 3-tile Refinery can start ahead of a walking Depot #2 SCV!
+    (if (and early-survival-crisis? (not terran-cannon-breakout-mode?) (null? active-refineries))
+        0
+        (min (* SC2-GEYSERS-PER-BASE (length ccs))
+             (if live-game?
+                 (cond
+                   [(and (>= (length ccs) 4) (>= total-workers 62) (< (l2-ctx-gas ctx) 600)) 8] ; pro-data: 4-base gas scaling
+                   [(and (>= (length ccs) 3) (>= total-workers 50) (< (l2-ctx-gas ctx) 450)) 6] ; pro-data: 3-base gas scaling
+                   [(and (>= eff-phase-supply 56) (>= total-workers 42) (< (l2-ctx-gas ctx) 350)) 4] ; pro-data: 2-base 4-gas
+                   [(and (>= eff-phase-supply 44) (>= total-workers 34) (< (l2-ctx-gas ctx) 300)) 3] ; pro-data: 2-base 3-gas
+                   [(and (or (memq 'factory (l2-ctx-bldg-types ctx)) (>= eff-phase-supply 22))
+                         (>= total-workers 21) (< (l2-ctx-gas ctx) 250)) 2] ; pro-data: 2nd refinery curve
+                   [else 1])
+                 (cond [(>= (l2-ctx-supply-used ctx) 56) 4] ; pro-data: synthetic gas curve
+                       [(>= (l2-ctx-supply-used ctx) 44) 3] ; pro-data: synthetic gas curve
+                       [(or (memq 'factory (l2-ctx-bldg-types ctx)) (>= (l2-ctx-supply-used ctx) 22)) 2] ; pro-data: synthetic gas curve
+                       [else 1])))))
   (define tvz-defer-ref-for-depot2?
-    (and live-game?
-         (eq? (l2-ctx-effective-enemy-race ctx) 'Zerg)
-         (< frame 2688)
-         (< (count (lambda (b)
-                     (and (hash? b)
-                          (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'supply-depot)))
-                   ally-bldgs)
-            2)))
-  ;; L34-P0-3 (`#74` TvT `CloakLoss -> 0`): Never let Refinery (`75M`) steal minerals below `100M`
-  ;; when Engineering Bay is ready and an emergency or Brain-scheduled Missile Turret is needed!
+    (and live-game? (eq? (l2-ctx-effective-enemy-race ctx) 'Zerg) (< frame (SC2-SECONDS->FRAMES 120.0))
+         (< (fp-ally-total-count fp 'supply-depot) 2)))
   (define terran-defer-ref-for-urgent-turret?
-    (and live-game?
-         (memq 'engineering-bay ready-bldg-types)
-         (let ([tech-obs-p1 (l2-ctx-tech-obs ctx)]
-               [md-p1 (l2-ctx-macro-decision ctx)])
-           (or (enemy-tech-observation-requires-detection? tech-obs-p1)
-               (enemy-tech-observation-requires-anti-air? tech-obs-p1)
-               (eq? (l2-ctx-prio-saving-for-sym ctx) 'missile-turret)
-               (and (macro-brain-decision? md-p1)
-                    (memq 'missile-turret (macro-brain-decision-scheduled-ids md-p1)))))
-         (< (+ (count (lambda (t) (eq? t 'missile-turret)) (l2-ctx-bldg-types ctx))
-               (order-ledger-pending-count-for-type oledger 'missile-turret frame))
-            2)
-         (< (- (l2-ctx-minerals ctx) (sc2-min-cost 'refinery))
-            (sc2-min-cost 'missile-turret))))
+    (and live-game? (memq 'engineering-bay ready-bldg-types)
+         (or (enemy-tech-observation-requires-detection? tech-obs)
+             (enemy-tech-observation-requires-anti-air? tech-obs)
+             (l2-brain-wants-sym? ctx 'missile-turret))
+         (< (+ (fp-ally-total-count fp 'missile-turret)
+               (order-ledger-pending-count-for-type oledger 'missile-turret frame)) 2)
+         (< (- (l2-ctx-minerals ctx) (sc2-min-cost 'refinery)) (sc2-min-cost 'missile-turret))))
   (when (and (memq 'barracks (l2-ctx-bldg-types ctx))
-                (not terran-defer-ref-for-urgent-turret?)
-                (or terran-cannon-breakout-mode? (not tvz-defer-ref-for-depot2?))
-                (or terran-cannon-breakout-mode? (not crisis-freeze-expand-or-gas?))
-                (l2-save-cancel-rebuild-ready? ctx 'refinery 60)
-                (or (null? active-refineries) (not terran-saving-for-expand?) terran-cannon-breakout-mode?)
-                (or (null? active-refineries) (not (l2-terran-protect-oc1-min? ctx)) terran-cannon-breakout-mode?)
-                (or (null? active-refineries)
-                    terran-cannon-breakout-mode?
-                    (not (and (= (length ccs) 1)
-                              terran-saving-for-cc-expand?
-                              (< (l2-ctx-minerals ctx) 475))))
-                ;; W6-P0-3-rt: Defer Refinery #2+ until Factory #1 drops once 100G is banked
-                (or (null? active-refineries)
-                    terran-cannon-breakout-mode?
-                    (not (l2-terran-need-factory1-now? ctx))
-                    (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'refinery)) (sc2-min-cost 'factory)))
-                (let ([cur-ref-cnt (+ (length active-refineries)
-                                      (order-ledger-pending-count-for-type oledger 'refinery frame))])
-                  (and (< cur-ref-cnt desired-refineries)
-                       (or (not live-game?)
-                           terran-cannon-breakout-mode?
-                           (>= total-workers
-                               (pro-min-workers-for-next-gas-bldg 'Terran (l2-ctx-effective-enemy-race ctx) cur-ref-cnt)))))
-                (or (< (length active-refineries) 2)
-                    (l2-starport-escrow-ok? ctx (sc2-min-cost 'refinery) 0))
-                ;; W12 (`Suite 5.17` / `#5112039`) + L23-P0-3: Unscheduled Refinery #3+ must never
-                ;; steal from any Brain-scheduled build; unscheduled Refinery #1/#2 must never steal
-                ;; from a Brain-scheduled major (>= 150M) structure + scheduled SCV!
-                (or (not live-game?)
-                    terran-cannon-breakout-mode?
-                    (let ([md (l2-ctx-macro-decision ctx)])
-                      (or (not (macro-brain-decision? md))
-                          (let ([sids (macro-brain-decision-scheduled-ids md)])
-                            (or (null? sids)
-                                (memq 'refinery sids)
-                                (if (>= (length active-refineries) 2)
-                                    (not (ormap (lambda (sid)
+             (not terran-defer-ref-for-urgent-turret?)
+             (or terran-cannon-breakout-mode? (not tvz-defer-ref-for-depot2?))
+             (or terran-cannon-breakout-mode? (not (l2-ctx-crisis-freeze-expand-or-gas? ctx)))
+             (l2-save-cancel-rebuild-ready? ctx 'refinery 60)
+             (or (null? active-refineries) (not terran-saving-for-expand?) terran-cannon-breakout-mode?)
+             (or (null? active-refineries) (not (l2-terran-protect-oc1-min? ctx)) terran-cannon-breakout-mode?)
+             (or (null? active-refineries) terran-cannon-breakout-mode?
+                 (not (and (= (length ccs) 1) terran-saving-for-cc-expand?
+                           (< (l2-ctx-minerals ctx) (+ (sc2-min-cost 'command-center) (sc2-min-cost 'refinery))))))
+             (or (null? active-refineries) terran-cannon-breakout-mode?
+                 (not (l2-terran-need-factory1-now? ctx))
+                 (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'refinery)) (sc2-min-cost 'factory)))
+             (let ([cur-ref-cnt (+ (length active-refineries) (order-ledger-pending-count-for-type oledger 'refinery frame))])
+               (and (< cur-ref-cnt desired-refineries)
+                    (or (not live-game?) terran-cannon-breakout-mode?
+                        (>= total-workers (pro-min-workers-for-next-gas-bldg 'Terran (l2-ctx-effective-enemy-race ctx) cur-ref-cnt)))))
+             (or (< (length active-refineries) 2)
+                 (not (l2-brain-reserves-for-higher? ctx 'refinery (sc2-min-cost 'refinery))))
+             (or (not live-game?) terran-cannon-breakout-mode?
+                 (let ([md (l2-ctx-macro-decision ctx)])
+                   (or (not (macro-brain-decision? md))
+                       (let ([sids (macro-brain-decision-scheduled-ids md)])
+                         (or (null? sids) (memq 'refinery sids)
+                             (if (>= (length active-refineries) 2)
+                                 (not (l2-brain-reserves-for-higher? ctx 'refinery (sc2-min-cost 'refinery)))
+                                 (let ([major-m (for/sum ([sid (in-list sids)])
                                                   (define n (lookup-sc2-tech-node sid))
-                                                  (and n
-                                                       (eq? (sc2-tech-node-kind n) 'build)
-                                                       (not (eq? sid 'refinery))
-                                                       (< (- (l2-ctx-minerals ctx) (sc2-min-cost 'refinery))
-                                                          (sc2-min-cost sid))))
-                                                sids))
-                                    (let ([major-bldg-min
-                                           (for/sum ([sid (in-list sids)])
-                                             (define n (lookup-sc2-tech-node sid))
-                                             (if (and n
-                                                      (eq? (sc2-tech-node-kind n) 'build)
-                                                      (not (eq? sid 'refinery))
-                                                      (>= (sc2-min-cost sid) 150))
-                                                 (sc2-min-cost sid)
-                                                 0))])
-                                      (or (<= major-bldg-min 0)
-                                          (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'refinery))
-                                              (+ major-bldg-min
-                                                 (if (memq 'scv sids) (sc2-min-cost 'scv) 0)))))))))))
-                (or (not live-game?)
-                    (< (length active-refineries) 2)
-                    (< (l2-ctx-gas ctx) 150)
-                    (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'refinery)) (l2-ctx-bo-reserved-min ctx)))
-                (>= (l2-ctx-minerals ctx) (sc2-min-cost 'refinery))
-                (or terran-cannon-breakout-mode? (l2-non-combat-min-ok? ctx (sc2-min-cost 'refinery))))
-       (l2-emit-gas-build-verified! ctx 'refinery (safe-coord (+ base-x 3.0)) (safe-coord (+ base-y 5.0)))))
+                                                  (if (and n (eq? (sc2-tech-node-kind n) 'build)
+                                                           (not (eq? sid 'refinery)) (>= (sc2-min-cost sid) 150))
+                                                      (sc2-min-cost sid) 0))])
+                                   (or (<= major-m 0)
+                                       (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'refinery))
+                                           (+ major-m (if (memq 'scv sids) (sc2-min-cost 'scv) 0)))))))))))
+             (or (not live-game?) (< (length active-refineries) 2) (< (l2-ctx-gas ctx) 150) ; pro-data: extra gas reserve
+                 (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'refinery)) (l2-ctx-bo-reserved-min ctx)))
+             (>= (l2-ctx-minerals ctx) (sc2-min-cost 'refinery))
+             (or terran-cannon-breakout-mode? (l2-non-combat-min-ok? ctx (sc2-min-cost 'refinery))))
+    (l2-emit-gas-build-verified! ctx 'refinery (safe-coord (+ base-x 3.0)) (safe-coord (+ base-y 5.0)))))
 
 (define (l2-terran-phase2-tech-starport! ctx)
   (define active-refineries (l2-ctx-active-refineries ctx))
@@ -27623,7 +27149,6 @@
   (define base-y (l2-ctx-base-y ctx))
   (define ccs (l2-ctx-ccs ctx))
   (define cd-tracker (l2-ctx-cd-tracker ctx))
-  (define claimed-addon-fac-ids (l2-ctx-claimed-addon-fac-ids ctx))
   (define crisis-tech-upgrade-deferral? (l2-ctx-crisis-tech-upgrade-deferral? ctx))
   (define early-survival-crisis? (l2-ctx-early-survival-crisis? ctx))
   (define eff-phase-supply (l2-ctx-eff-phase-supply ctx))
@@ -27642,7 +27167,6 @@
   (define pending-cc-count (l2-ctx-pending-cc-count ctx))
   (define ready-bldg-types (l2-ctx-ready-bldg-types ctx))
   (define reserved-expansion-minerals (l2-ctx-reserved-expansion-minerals ctx))
-  (define rt (l2-ctx-rt ctx))
   (define tech-obs (l2-ctx-tech-obs ctx))
   (define terran-cannon-breakout-mode? (l2-ctx-terran-cannon-breakout-mode? ctx))
   (define terran-saving-for-expand? (l2-ctx-terran-saving-for-expand? ctx))
@@ -27654,1546 +27178,826 @@
   (define fp (l2-ctx-fp ctx))
   (define ts (fp-threat-summary fp))
   (define urgent-combat-or-intel-need? (l2-ctx-urgent-combat-or-intel-need? ctx))
+  (define intel (l2-terran-frame-intel ctx))
+  (define enemy-capital-air? (hash-ref intel 'enemy-capital-air? #f))
+  (set-l2-ctx-enemy-capital-air?! ctx enemy-capital-air?)
   (define known-heavy-race? (and (memq effective-enemy-race '(Protoss Zerg Terran)) #t))
-  ;; Loop 68 B2: OWM-backed `enemy-capital-air?` so fog-of-war never drops capital-air AA scaling!
-  (define p2-owm-sum-t (and rt (opponent-world-model-last-summary (rt-opponent-world-model rt))))
-  (define p2-owm-kc-t (and p2-owm-sum-t (opponent-world-summary-known-unit-counts p2-owm-sum-t)))
-  (define p2-owm-bc-t (and p2-owm-sum-t (opponent-world-summary-known-bldg-counts p2-owm-sum-t)))
-  (define vis-enemy-capital-air? (threat-summary-capital-air? ts))
-  (define enemy-queen-count-t (fp-enemy-count fp 'queen))
-  (define enemy-caster-nonqueen? (threat-summary-enemy-caster-nonqueen? ts))
   (define enemy-heavy-mech-or-bio?
-    (and live-game?
-         (not known-heavy-race?)
+    (and live-game? (not known-heavy-race?)
          (> (+ (fp-enemy-count fp 'stalker) (fp-enemy-count fp 'immortal)
                (fp-enemy-count fp 'marauder) (fp-enemy-count fp 'roach)
                (fp-enemy-count fp 'ravager) (fp-enemy-count fp 'siege-tank)
                (fp-enemy-count fp 'siege-tank-sieged) (fp-enemy-count fp 'thor)
-               (fp-enemy-count fp 'colossus) (fp-enemy-count fp 'ultralisk))
-            0)))
-  (define enemy-capital-air?
-    (or vis-enemy-capital-air?
-        (and (hash? p2-owm-kc-t)
-             (> (+ (hash-ref p2-owm-kc-t 'tempest 0)
-                   (hash-ref p2-owm-kc-t 'carrier 0)
-                   (hash-ref p2-owm-kc-t 'battlecruiser 0)
-                   (hash-ref p2-owm-kc-t 'brood-lord 0)
-                   (hash-ref p2-owm-kc-t 'broodlord 0)
-                   (hash-ref p2-owm-kc-t 'mothership 0))
-                0))
-        (and (hash? p2-owm-bc-t)
-             (> (+ (hash-ref p2-owm-bc-t 'fleet-beacon 0)
-                   (hash-ref p2-owm-bc-t 'fusion-core 0)
-                   (hash-ref p2-owm-bc-t 'greater-spire 0))
-                0))))
-  (set-l2-ctx-enemy-capital-air?! ctx enemy-capital-air?)
+               (fp-enemy-count fp 'colossus) (fp-enemy-count fp 'ultralisk)) 0)))
   (define enemy-caster-or-queen-swarm?
-       (or (>= enemy-queen-count-t 4) enemy-caster-nonqueen?))
-  ;; Loop 85B (`Mode B #16` TvP proxy & `#5` TvZ Roach/Ravager): Read OWM-backed rush/proxy
-  ;; signals from `wall-st` so L2 never drains Starport/Tank gas on Stim/Addons/EBay/Armory
-  ;; and respects patch-hydrated `(sc2-unit-requires-techlab? 'cyclone)` (bare on 4.10, TL on 5.0.14+).
-  (define l85-t-wall-st (l2-ctx-wall-st ctx))
-  (define l85-t-rush-prob
-    (exact->inexact (safe-finite-real (hash-ref l85-t-wall-st 'l85-rush-prob 0.0) 0.0)))
-  (define l85-t-1b2g? (and (hash-ref l85-t-wall-st 'l85-1base-double-gas? #f) #t))
-  (define l85-t-missing-prod? (and (hash-ref l85-t-wall-st 'l85-missing-main-prod? #f) #t))
+    (or (>= (fp-enemy-count fp 'queen) 4) (threat-summary-enemy-caster-nonqueen? ts)))
   (define l85-cyclone-needs-techlab? (sc2-unit-requires-techlab? 'cyclone))
-  (define l85-tvp-proxy-mode?
-    (and live-game?
-         (eq? effective-enemy-race 'Protoss)
-         (< frame 7392)
-         (or (>= l85-t-rush-prob 0.60)
-             (l2-ctx-forward-proxy-detected? ctx)
-             l85-t-1b2g?
-             l85-t-missing-prod?)))
+  (define l85-tvp-proxy-mode? (hash-ref intel 'tvp-proxy? #f))
   (define l85-tvp-proxy-aa-ready?
     (and (>= (l2-building-present-or-pending-count ctx 'starport) 1)
          (>= (l2-unit-count ctx 'viking) 1)
          (>= (l2-unit-count ctx 'cyclone) 1)))
-  (define l85-tvz-rush-tank-mode?
-    (and live-game?
-         (eq? effective-enemy-race 'Zerg)
-         (< frame 7392)
-         (or (>= l85-t-rush-prob 0.55)
-             l85-t-1b2g?
-             (l2-ctx-forward-proxy-detected? ctx))))
-  (define cur-rax-techlab-cnt
-       (+ (count (lambda (t) (memq t '(barracks-techlab tech-lab))) (l2-ctx-bldg-types ctx))
-          (order-ledger-pending-count-for-type oledger 'barracks-techlab frame)))
-  (define desired-rax-techlabs
-       (if (and live-game?
-                (or known-heavy-race? enemy-heavy-mech-or-bio?))
-           (cond
-             [(>= (length barracks-list) 5) 3]
-             [(>= (length barracks-list) 3) 2]
-             [else 1])
-           1))
-  (define has-rax-techlab?
-       (or (>= cur-rax-techlab-cnt desired-rax-techlabs)
-           (and (= desired-rax-techlabs 1)
-                (l2-building-present-or-pending? ctx 'barracks-techlab #t))))
-  (define (facility-safe-for-addon? fac)
+  (define l85-tvz-rush-tank-mode? (hash-ref intel 'tvz-rush-tank? #f))
+  (define p2-fast-rush-override? (hash-ref intel 'fast-rush? #f))
+  (define p2-reaper-or-ling-swarm-override? (hash-ref intel 'reaper-or-ling? #f))
+  (define p2-reaper-cnt (hash-ref intel 'reaper-cnt 0))
+  (define (brain-allows-spend? sym m-cost [g-cost 0])
     (or (not live-game?)
-        (and (not (l2-addon-pad-blocked? ctx fac)) (not (eq? (hash-ref fac 'under-attack #f) #t))
-             (not (fp-active-enemy-combat-within? fp (hash-ref fac 'x base-x) (hash-ref fac 'y base-y) 6.5)))))
-  ;; L37-P0-2 (`#74 TvP who` WarpPrism DTs): Fire urgent anti-cloak Missile Turret (`100M`)
-  ;; BEFORE Factory/Starport/Barracks/Reactor can spend minerals whenever Engineering Bay is
-  ;; ready and confirmed DT/DarkShrine/Banshee/Brain-scheduled turret threat is active!
-  (define p2-cloak-turret-urgent?
-    (and live-game?
-         (memq 'engineering-bay ready-bldg-types)
-         (or (enemy-tech-observation-requires-detection? tech-obs)
-             (eq? (l2-ctx-prio-saving-for-sym ctx) 'missile-turret)
-             (and (macro-brain-decision? (l2-ctx-macro-decision ctx))
-                  (memq 'missile-turret (macro-brain-decision-scheduled-ids (l2-ctx-macro-decision ctx))))
-             (threat-summary-cloak? ts))))
-  (when p2-cloak-turret-urgent?
+        (not (and (eq? (l2-ctx-active-escrow-sym ctx) 'starport)
+                  (not (l2-building-present-or-pending? ctx 'starport))
+                  (l2-brain-reserves-for-higher? ctx sym m-cost g-cost)))))
+  (define cur-rax-techlab-cnt
+    (+ (count (lambda (t) (memq t '(barracks-techlab tech-lab))) (l2-ctx-bldg-types ctx))
+       (order-ledger-pending-count-for-type oledger 'barracks-techlab frame)))
+  (define desired-rax-techlabs
+    (if (and live-game? (or known-heavy-race? enemy-heavy-mech-or-bio?))
+        (cond [(>= (length barracks-list) 5) 3]
+              [(>= (length barracks-list) 3) 2]
+              [else 1])
+        1))
+  (define has-rax-techlab?
+    (or (>= cur-rax-techlab-cnt desired-rax-techlabs)
+        (and (= desired-rax-techlabs 1) (l2-building-present-or-pending? ctx 'barracks-techlab #t))))
+  ;; Shared Missile Turret placement helper (used for urgent cloak detection & standard static AA/det)
+  (define (try-build-turret! cur-t want-t urgent? cd-frames #:nat-defense-anchor? [nat-def? #f])
+    (when (and (< cur-t want-t)
+               (l2-save-cancel-rebuild-ready? ctx 'missile-turret 60)
+               (>= (l2-ctx-minerals ctx) (sc2-min-cost 'missile-turret))
+               (refractory-allow-action?! cd-tracker (list 'static-detector 'missile-turret) frame cd-frames))
+      (define-values (tx ty)
+        (if (and (> cur-t 0) (>= (length ccs) 2))
+            (if nat-def? (l2-offset-defense-anchor ctx nat-x nat-y 4.5) (l2-mineral-line-offset ctx nat-x nat-y 3.5))
+            (l2-mineral-line-offset ctx base-x base-y 3.5)))
+      (if live-game?
+          (l2-emit-build-verified! ctx 'missile-turret tx ty #:waive-worker-reserve? urgent?)
+          (l2-emit! ctx (list 'build 'missile-turret tx ty)))))
+  ;; Urgent anti-cloak Missile Turret BEFORE Factory/Starport/Barracks/Addons spend minerals
+  (when (and live-game? (memq 'engineering-bay ready-bldg-types)
+             (or (enemy-tech-observation-requires-detection? tech-obs)
+                 (l2-brain-wants-sym? ctx 'missile-turret)
+                 (threat-summary-cloak? ts)))
     (define cur-t-pre
       (+ (count (lambda (t) (eq? t 'missile-turret)) (l2-ctx-bldg-types ctx))
          (order-ledger-pending-count-for-type oledger 'missile-turret frame)))
-    (define want-t-pre (min 2 (max 1 (length ccs))))
-    (when (and (< cur-t-pre want-t-pre)
-               (>= (l2-ctx-minerals ctx) (sc2-min-cost 'missile-turret))
-               (l2-save-cancel-rebuild-ready? ctx 'missile-turret 60)
-               (refractory-allow-action?! cd-tracker
-                                          (list 'static-detector 'missile-turret)
-                                          frame
-                                          (if (= cur-t-pre 0) 44 SC2-STATIC-DETECTOR-COOLDOWN-FRAMES)))
-      (define-values (tx0 ty0)
-        (if (and (> cur-t-pre 0) (>= (length ccs) 2))
-            (l2-mineral-line-offset ctx nat-x nat-y 3.5)
-            (l2-mineral-line-offset ctx base-x base-y 3.5)))
-      (l2-emit-build-verified! ctx 'missile-turret tx0 ty0 #:waive-worker-reserve? #t)))
-  ;; W3-P0-3a / L32-P0-3 (`#35`/`H2H #02` Terran Factory #2 Alignment): Align L2 `desired-factories`
-  ;; with Macro Brain (`brain-sched-fac-now?` OR `>= 2` CCs in TvT/TvP at `eff-phase-supply >= 44` & `gas >= 100`)
-  ;; so Factory #2 never stalls behind `eff-phase-supply >= 68`!
-  (define brain-sched-fac-now?
-    (and live-game?
-         (or (eq? (l2-ctx-prio-saving-for-sym ctx) 'factory)
-             (and (macro-brain-decision? (l2-ctx-macro-decision ctx))
-                  (memq 'factory (macro-brain-decision-scheduled-ids (l2-ctx-macro-decision ctx)))))))
+    (try-build-turret! cur-t-pre (min 2 (max 1 (length ccs))) #t
+                       (if (= cur-t-pre 0) 44 SC2-STATIC-DETECTOR-COOLDOWN-FRAMES)))
+  ;; Factory #1/#2 scaling
+  (define brain-sched-fac-now? (l2-brain-wants-sym? ctx 'factory))
   (define tvp-fac2-prereqs-ok?
     (or (not (eq? effective-enemy-race 'Protoss))
-        (and (>= (+ (length ccs)
-                    (order-ledger-pending-count-for-type oledger 'command-center frame))
-                 2)
+        (and (>= (+ (length ccs) pending-cc-count) 2)
              (l2-building-present-or-pending? ctx 'starport))))
   (define desired-factories
-       (cond
-         [(not live-game?) 1]
-         [(and (eq? effective-enemy-race 'Terran)
-               (>= (length ccs) 2)
-               (or brain-sched-fac-now?
-                   (and (>= eff-phase-supply 44)
-                        (>= (l2-ctx-gas ctx) 100))))
-          2]
-         [(and (eq? effective-enemy-race 'Protoss)
-               tvp-fac2-prereqs-ok?
-               (or brain-sched-fac-now?
-                   (and (>= eff-phase-supply 56)
-                        (>= (l2-ctx-gas ctx) 125))))
-          2]
-         [(and (>= (length ccs) 3)
-               tvp-fac2-prereqs-ok?
-               (or brain-sched-fac-now?
-                   (and (>= eff-phase-supply 106) (>= (l2-ctx-gas ctx) 200))))
-          2]
-         [else 1]))
-  (define rush-factory-vs-proxy-cannon?
-       (and terran-cannon-breakout-mode?
-            (null? factories-list)))
+    (cond
+      [(not live-game?) 1]
+      [(and (eq? effective-enemy-race 'Terran) (>= (length ccs) 2)
+            (or brain-sched-fac-now? (and (>= eff-phase-supply 44) (>= (l2-ctx-gas ctx) (sc2-gas-cost 'factory))))) 2]
+      [(and (eq? effective-enemy-race 'Protoss) tvp-fac2-prereqs-ok?
+            (or brain-sched-fac-now? (and (>= eff-phase-supply 56) (>= (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank))))) 2]
+      [(and (>= (length ccs) 3) tvp-fac2-prereqs-ok?
+            (or brain-sched-fac-now? (and (>= eff-phase-supply 106) (>= (l2-ctx-gas ctx) (* 2 (sc2-gas-cost 'factory)))))) 2]
+      [else 1]))
+  (define rush-factory-vs-proxy-cannon? (and terran-cannon-breakout-mode? (null? factories-list)))
   (define stimpack-ready-ahead-of-factory?
-       (and (memq 'barracks-techlab ready-bldg-types)
-            (not urgent-combat-or-intel-need?)
-            (l2-upgrade-needed? ctx 'stimpack)
-            (or (not live-game?)
-                (>= (fp-ally-total-count fp 'orbital-command) 2))
-            (>= (l2-ctx-minerals ctx) (sc2-min-cost 'stimpack))
-            (>= (l2-ctx-gas ctx) (sc2-gas-cost 'stimpack))))
-  ;; L34-P0-3 (`#77` TvT 0 Tanks): Protect Siege Tank #1 (and Tank #2 in TvT when Brain
-  ;; schedules `siege-tank`) from Factory #2 gas theft whenever a `factory-techlab` is ready
-  ;; unless `min >= 300 & gas >= 225` (afford BOTH Tank and Factory #2)!
-  ;; L37-P0-2: `l2-unit-count` canonicalizes `'siege-tank-sieged -> 'siege-tank`; never add both (avoids 2x double-count!)
+    (and (memq 'barracks-techlab ready-bldg-types) (not urgent-combat-or-intel-need?)
+         (l2-upgrade-needed? ctx 'stimpack)
+         (or (not live-game?) (>= (fp-ally-total-count fp 'orbital-command) 2))
+         (>= (l2-ctx-minerals ctx) (sc2-min-cost 'stimpack))
+         (>= (l2-ctx-gas ctx) (sc2-gas-cost 'stimpack))))
   (define cur-tank-cnt-p2
-    (+ (l2-unit-count ctx 'siege-tank)
-       (order-ledger-pending-count-for-type oledger 'siege-tank frame)))
-  (define brain-sched-tank-p2?
-    (and live-game?
-         (or (eq? (l2-ctx-prio-saving-for-sym ctx) 'siege-tank)
-             (and (member '(train siege-tank) (l2-ctx-prio-scheduled-actions ctx)) #t)
-             (and (macro-brain-decision? (l2-ctx-macro-decision ctx))
-                  (memq 'siege-tank (macro-brain-decision-scheduled-ids (l2-ctx-macro-decision ctx)))))))
+    (+ (l2-unit-count ctx 'siege-tank) (order-ledger-pending-count-for-type oledger 'siege-tank frame)))
+  (define brain-sched-tank-p2? (l2-brain-wants-sym? ctx 'siege-tank '(train siege-tank)))
   (define fac2-defer-for-tank-unlock?
-    (and live-game?
-         (pair? factories-list)
-         (memq 'factory-techlab ready-bldg-types)
+    (and live-game? (pair? factories-list) (memq 'factory-techlab ready-bldg-types)
          (or (= cur-tank-cnt-p2 0)
-             (and (eq? effective-enemy-race 'Terran)
-                  (< cur-tank-cnt-p2 2)
+             (and (eq? effective-enemy-race 'Terran) (< cur-tank-cnt-p2 2)
                   (or brain-sched-tank-p2?
                       (and (> (hash-ref open-prod-slots 'factory 0) 0)
                            (>= (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank))))))
-         (not (and (>= (l2-ctx-minerals ctx) 300)
-                   (>= (l2-ctx-gas ctx) 225)))))
-  ;; Loop 63B Bug #1B (`#56` oc1 delay): Defer Factory #1 when 0 OCs are present/pending
-  ;; and Brain scheduled `(morph orbital-command)` (or ranked `orbital-command` ahead of `factory`
-  ;; while CC finishes an SCV with `facility-busy`) until >= 300M (covers both OC #1 + Factory #1).
+         (not (and (>= (l2-ctx-minerals ctx) (+ (sc2-min-cost 'factory) (sc2-min-cost 'siege-tank)))
+                   (>= (l2-ctx-gas ctx) (+ (sc2-gas-cost 'factory) (sc2-gas-cost 'siege-tank)))))))
   (define fac1-defer-for-oc1?
-    (and live-game?
-         (null? factories-list)
+    (and live-game? (null? factories-list)
          (not (l2-building-present-or-pending? ctx 'orbital-command))
-         (< (l2-ctx-minerals ctx) 300)
-         (or (eq? (l2-ctx-prio-saving-for-sym ctx) 'orbital-command)
-             (and (member '(morph orbital-command) (l2-ctx-prio-scheduled-actions ctx)) #t)
-             (let ([md (l2-ctx-macro-decision ctx)])
-               (and (macro-brain-decision? md)
-                    (or (and (memq 'orbital-command (macro-brain-decision-scheduled-ids md)) #t)
-                        (let ([sched (macro-brain-decision-priority-schedule md)])
-                          (and (priority-schedule-result? sched)
-                               (let loop ([rem (priority-schedule-decision-trace sched)])
-                                 (cond
-                                   [(null? rem) #f]
-                                   [(not (priority-decision-entry? (car rem))) (loop (cdr rem))]
-                                   [(eq? (priority-decision-entry-id (car rem)) 'orbital-command)
-                                    (not (not (memq (priority-decision-entry-outcome (car rem))
-                                                    '(scheduled facility-busy escrowed-saving))))]
-                                   [(eq? (priority-decision-entry-id (car rem)) 'factory) #f]
-                                   [else (loop (cdr rem))]))))))))))
-  ;; Loop 81: Overdue Factory #1 past 3:30 (>= 4700f) is NEVER blocked by CC escrow!
+         (< (l2-ctx-minerals ctx) (+ (sc2-min-cost 'orbital-command) (sc2-min-cost 'factory)))
+         (or (l2-brain-wants-sym? ctx 'orbital-command '(morph orbital-command))
+             (let* ([md (l2-ctx-macro-decision ctx)]
+                    [sched (and (macro-brain-decision? md) (macro-brain-decision-priority-schedule md))])
+               (and (priority-schedule-result? sched)
+                    (let loop ([rem (priority-schedule-decision-trace sched)])
+                      (cond
+                        [(null? rem) #f]
+                        [(not (priority-decision-entry? (car rem))) (loop (cdr rem))]
+                        [(eq? (priority-decision-entry-id (car rem)) 'orbital-command)
+                         (and (memq (priority-decision-entry-outcome (car rem)) '(scheduled facility-busy escrowed-saving)) #t)]
+                        [(eq? (priority-decision-entry-id (car rem)) 'factory) #f]
+                        [else (loop (cdr rem))])))))))
   (define terran-overdue-factory1-now?
-    (and live-game?
-         (null? factories-list)
-         (>= frame 4700)
+    (and live-game? (null? factories-list) (>= frame (SC2-SECONDS->FRAMES 210.0))
          (>= (l2-ctx-gas ctx) (sc2-gas-cost 'factory))
-         (not early-survival-crisis?)
-         (not under-base-attack?)
-         (not stimpack-ready-ahead-of-factory?)))
+         (not early-survival-crisis?) (not under-base-attack?) (not stimpack-ready-ahead-of-factory?)))
   (when (and (memq 'barracks ready-bldg-types)
-                (not fac2-defer-for-tank-unlock?)
-                ;; L53-W2-1: Gate Factory #2+ behind Starport #1 (matching Brain 1-1-1 order)
-                ;; unless banking >= 600M & >= 300G, AND when Starport #1 is ready & idle with
-                ;; 0 Medivacs (+ >= 4 Bio), yield 100G so Medivac #1 trains before Factory #2!
-                (or (not live-game?)
-                    (null? factories-list)
-                    (l2-building-present-or-pending? ctx 'starport)
-                    (and (>= (l2-ctx-minerals ctx) 600)
-                         (>= (l2-ctx-gas ctx) 300)))
-                (not (and live-game?
-                          (not (eq? effective-enemy-race 'Terran))
-                          (pair? factories-list)
-                          (memq 'starport ready-bldg-types)
-                          (> (hash-ref open-prod-slots 'starport 0) 0)
-                          (= (l2-unit-count ctx 'medivac) 0)
-                          (>= (+ (l2-unit-count ctx 'marine) (l2-unit-count ctx 'marauder)) 4)
-                          (< (l2-ctx-gas ctx) (+ (sc2-gas-cost 'factory) (sc2-gas-cost 'medivac)))))
-                (or (not terran-saving-for-expand?) rush-factory-vs-proxy-cannon? terran-overdue-factory1-now?)
-                (or (not fac1-defer-for-oc1?) rush-factory-vs-proxy-cannon? terran-overdue-factory1-now?)
-                (or rush-factory-vs-proxy-cannon?
-                    (not stimpack-ready-ahead-of-factory?)
-                    (>= (- (l2-ctx-gas ctx) (sc2-gas-cost 'factory)) (sc2-gas-cost 'stimpack)))
-                (l2-save-cancel-rebuild-ready? ctx 'factory 60)
-                (< (+ (length factories-list) (order-ledger-pending-count-for-type oledger 'factory frame))
-                   desired-factories)
-                (or (null? factories-list)
-                    brain-sched-fac-now?
-                    (l2-can-spend-by-priority? ctx 'factory 'production-scaling)
-                    (and (memq effective-enemy-race '(Terran Protoss))
-                         (>= (length ccs) 2)
-                         (>= eff-phase-supply 44)
-                         (>= (l2-ctx-minerals ctx) (sc2-min-cost 'factory))
-                         (>= (l2-ctx-gas ctx) (sc2-gas-cost 'factory)))
-                    (>= (l2-ctx-minerals ctx) 400))
-                (or rush-factory-vs-proxy-cannon?
-                    terran-overdue-factory1-now?
-                    (>= (- (l2-ctx-minerals ctx) reserved-expansion-minerals) (sc2-min-cost 'factory)))
-                (>= (l2-ctx-minerals ctx) (sc2-min-cost 'factory))
-                (>= (l2-ctx-gas ctx) (sc2-gas-cost 'factory))
-                (or rush-factory-vs-proxy-cannon?
-                    terran-overdue-factory1-now?
-                    ;; W6-P0-3-rt: First Factory (150M/100G) emits immediately at 150M/100G
-                    ;; without worker/combat surcharges (still respecting hard supply lockout)
-                    (and (or (l2-terran-need-factory1-now? ctx) brain-sched-fac-now?)
-                         (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'factory))
-                             (l2-ctx-hard-supply-lockout-reserve-min ctx)))
-                    (and (l2-non-combat-min-ok? ctx (sc2-min-cost 'factory) 'factory)
-                         (l2-non-combat-gas-ok? ctx (sc2-gas-cost 'factory) 'factory))))
-       (define fac-idx (length factories-list))
-       (let-values ([(fx fy) (l2-interior-offset ctx (* (add1 fac-idx) SC2-TERRAN-FACILITY-STEP-X) SC2-TERRAN-FACILITY-STEP-Y)])
-         (l2-emit-build-verified! ctx 'factory fx fy
-                                  #:bypass-escrow? (or rush-factory-vs-proxy-cannon?
-                                                       terran-overdue-factory1-now?))))
+             (not fac2-defer-for-tank-unlock?)
+             (or (not live-game?) (null? factories-list) (l2-building-present-or-pending? ctx 'starport)
+                 (and (>= (l2-ctx-minerals ctx) (* 4 (sc2-min-cost 'factory))) (>= (l2-ctx-gas ctx) (* 3 (sc2-gas-cost 'factory)))))
+             (not (and live-game? (not (eq? effective-enemy-race 'Terran)) (pair? factories-list)
+                       (memq 'starport ready-bldg-types) (> (hash-ref open-prod-slots 'starport 0) 0)
+                       (= (l2-unit-count ctx 'medivac) 0)
+                       (>= (+ (l2-unit-count ctx 'marine) (l2-unit-count ctx 'marauder)) 4)
+                       (< (l2-ctx-gas ctx) (+ (sc2-gas-cost 'factory) (sc2-gas-cost 'medivac)))))
+             (or (not terran-saving-for-expand?) rush-factory-vs-proxy-cannon? terran-overdue-factory1-now?)
+             (or (not fac1-defer-for-oc1?) rush-factory-vs-proxy-cannon? terran-overdue-factory1-now?)
+             (or rush-factory-vs-proxy-cannon? (not stimpack-ready-ahead-of-factory?)
+                 (>= (- (l2-ctx-gas ctx) (sc2-gas-cost 'factory)) (sc2-gas-cost 'stimpack)))
+             (l2-save-cancel-rebuild-ready? ctx 'factory 60)
+             (< (+ (length factories-list) (order-ledger-pending-count-for-type oledger 'factory frame)) desired-factories)
+             (or (null? factories-list) brain-sched-fac-now?
+                 (l2-can-spend-by-priority? ctx 'factory 'production-scaling)
+                 (and (memq effective-enemy-race '(Terran Protoss)) (>= (length ccs) 2) (>= eff-phase-supply 44))
+                 (>= (l2-ctx-minerals ctx) (sc2-min-cost 'command-center)))
+             (or rush-factory-vs-proxy-cannon? terran-overdue-factory1-now?
+                 (>= (- (l2-ctx-minerals ctx) reserved-expansion-minerals) (sc2-min-cost 'factory)))
+             (>= (l2-ctx-minerals ctx) (sc2-min-cost 'factory))
+             (>= (l2-ctx-gas ctx) (sc2-gas-cost 'factory))
+             (or rush-factory-vs-proxy-cannon? terran-overdue-factory1-now?
+                 (and (or (l2-terran-need-factory1-now? ctx) brain-sched-fac-now?)
+                      (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'factory)) (l2-ctx-hard-supply-lockout-reserve-min ctx)))
+                 (and (l2-non-combat-min-ok? ctx (sc2-min-cost 'factory) 'factory)
+                      (l2-non-combat-gas-ok? ctx (sc2-gas-cost 'factory) 'factory))))
+    (let-values ([(fx fy) (l2-interior-offset ctx (* (add1 (length factories-list)) SC2-TERRAN-FACILITY-STEP-X) SC2-TERRAN-FACILITY-STEP-Y)])
+      (l2-emit-build-verified! ctx 'factory fx fy #:bypass-escrow? (or rush-factory-vs-proxy-cannon? terran-overdue-factory1-now?))))
   (define terran-factory1-gas-guard?
-       (and live-game?
-            (not stimpack-ready-ahead-of-factory?)
-            (memq 'barracks ready-bldg-types)
-            (null? factories-list)
-            (= (order-ledger-pending-count-for-type oledger 'factory frame) 0)
-            (l2-save-cancel-rebuild-ready? ctx 'factory 60)))
+    (and live-game? (not stimpack-ready-ahead-of-factory?) (memq 'barracks ready-bldg-types)
+         (null? factories-list) (= (order-ledger-pending-count-for-type oledger 'factory frame) 0)
+         (l2-save-cancel-rebuild-ready? ctx 'factory 60)))
   (define (terran-factory1-gas-ok? gas-cost)
-       (or (not terran-factory1-gas-guard?)
-           (>= (- (l2-ctx-gas ctx) gas-cost) (sc2-gas-cost 'factory))))
-  ;; W8-P0-3-rt / W17-P1-1-rt (`#14` <5:30 proxy 2-Rax Marauder rush): Defer Barracks addons
-  ;; on a solo Barracks under active early rush/proxy threat (< 4000f < 6 Marines, OR < 7392f
-  ;; < 16 army supply with enemy threat >= our army or >= 3 early Marauders / rush near natural)
-  ;; so Barracks #1 pumps continuous Bio instead of locking for 18s on a TechLab!
+    (or (not terran-factory1-gas-guard?) (>= (- (l2-ctx-gas ctx) gas-cost) (sc2-gas-cost 'factory))))
+  ;; Early proxy/Marauder pressure (defer solo-Barracks addons so Bio trains continuously)
   (define early-rush-enemy-near-nat-sup
-       (if (and live-game? (< frame 7392) (< live-army-supply 16))
-           (for/sum ([e (in-list enemy-units)]
-                     #:when (and (hash? e)
-                                 (combat-unit-record? e)
-                                 (let ([ex (exact->inexact (hash-ref e 'x 9999.0))]
-                                       [ey (exact->inexact (hash-ref e 'y 9999.0))])
-                                   (or (<= (fast-dist2d ex ey base-x base-y) 32.0)
-                                       (<= (fast-dist2d ex ey nat-x nat-y) 26.0)))))
-             (max 1.0 (exact->inexact (sc2-supply-cost (fast-canonical-unit-sym (unit-type-sym e)) 1))))
-           0.0))
+    (if (and live-game? (< frame (SC2-SECONDS->FRAMES 330.0)) (< live-army-supply 16))
+        (for/sum ([e (in-list enemy-units)]
+                  #:when (and (hash? e) (combat-unit-record? e)
+                              (let ([ex (exact->inexact (hash-ref e 'x 9999.0))]
+                                    [ey (exact->inexact (hash-ref e 'y 9999.0))])
+                                (or (<= (fast-dist2d ex ey base-x base-y) 32.0)
+                                    (<= (fast-dist2d ex ey nat-x nat-y) 26.0)))))
+          (max 1.0 (exact->inexact (sc2-supply-cost (fast-canonical-unit-sym (unit-type-sym e)) 1))))
+        0.0))
   (define terran-early-proxy-or-marauder-pressure?
-       (and live-game?
-            (< frame 7392)
-            (< live-army-supply 16)
-            (or under-base-attack?
-                under-early-cheese?
-                early-survival-crisis?
-                (l2-ctx-forward-proxy-detected? ctx)
-                (> live-enemy-threat-supply live-army-supply)
-                (> early-rush-enemy-near-nat-sup live-army-supply)
-                (>= (fp-enemy-count fp 'marauder)
-                    (if (< frame (SC2-SECONDS->FRAMES 250.0)) 2 3)))))
+    (and live-game? (< frame (SC2-SECONDS->FRAMES 330.0)) (< live-army-supply 16)
+         (or under-base-attack? under-early-cheese? early-survival-crisis?
+             (l2-ctx-forward-proxy-detected? ctx)
+             (> live-enemy-threat-supply live-army-supply)
+             (> early-rush-enemy-near-nat-sup live-army-supply)
+             (>= (fp-enemy-count fp 'marauder) (if (< frame (SC2-SECONDS->FRAMES 250.0)) 2 3)))))
   (define terran-early-rush-defer-rax-addon?
-       (and live-game?
-            (or (and (< frame 4000)
-                     (< (l2-unit-count ctx 'marine) 6)
-                     (or under-base-attack?
-                         under-early-cheese?
-                         early-survival-crisis?
-                         (l2-ctx-forward-proxy-detected? ctx)
-                         (> live-enemy-threat-supply 0)))
-                (and terran-early-proxy-or-marauder-pressure?
-                     (<= (length barracks-list) 1)))))
+    (and live-game?
+         (or (and (< frame (SC2-SECONDS->FRAMES 178.6)) (< (l2-unit-count ctx 'marine) 6)
+                  (or under-base-attack? under-early-cheese? early-survival-crisis?
+                      (l2-ctx-forward-proxy-detected? ctx) (> live-enemy-threat-supply 0)))
+             (and terran-early-proxy-or-marauder-pressure? (<= (length barracks-list) 1)))))
+  ;; Barracks TechLab
   (define bare-rax-for-tl (l2-grounded-bare-facility ctx 'barracks 'barracks-techlab))
-  (define rax-tl-claimed? #f)
   (when (and bare-rax-for-tl
-                (not terran-saving-for-expand?)
-                (not (l2-terran-protect-oc1-min? ctx))
-                (not (and l85-tvp-proxy-mode? (not l85-tvp-proxy-aa-ready?)))
-                (not (and terran-early-rush-defer-rax-addon?
-                          (<= (length barracks-list) 1)))
-                (not has-rax-techlab?)
-                (terran-factory1-gas-ok? (sc2-gas-cost 'barracks-techlab))
-                (or (= cur-rax-techlab-cnt 0)
-                    (l2-starport-escrow-ok? ctx (sc2-min-cost 'barracks-techlab) (sc2-gas-cost 'barracks-techlab)))
-                (or (not live-game?)
-                    (and (> (hash-ref open-prod-slots 'barracks 0) 0)
-                         (or (not urgent-combat-or-intel-need?)
-                             (not (null? ally-combat-units))
-                             (> (hash-ref open-prod-slots 'barracks 0) 1))))
-                (>= (l2-ctx-minerals ctx) (sc2-min-cost 'barracks-techlab))
-                (>= (l2-ctx-gas ctx) (sc2-gas-cost 'barracks-techlab))
-                (l2-non-combat-min-ok? ctx (sc2-min-cost 'barracks-techlab) 'barracks-techlab)
-                (l2-non-combat-gas-ok? ctx (sc2-gas-cost 'barracks-techlab) 'barracks-techlab)
-                (facility-safe-for-addon? bare-rax-for-tl)
-                (l2-addon-retry-ready? ctx bare-rax-for-tl 'barracks-techlab)
-                (or (not live-game?)
-                    (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt)
-                                               (list 'terran-addon-emit (hash-ref bare-rax-for-tl 'id 303) 'barracks-techlab)
-                                               frame
-                                               36)))
-       (set! rax-tl-claimed? #t)
-       (define rbx (safe-coord (+ (hash-ref bare-rax-for-tl 'x (+ base-x 4.0)) SC2-TERRAN-ADDON-OFFSET-X) (+ base-x 6.5)))
-       (define rby (safe-coord (+ (hash-ref bare-rax-for-tl 'y (+ base-y 4.0)) SC2-TERRAN-ADDON-OFFSET-Y) (+ base-y 3.5)))
-       (l2-recall-building-group! ctx 5)
-       (l2-emit! ctx (list 'build 'barracks-techlab rbx rby))
-       (l2-addon-record-emit! ctx bare-rax-for-tl 'barracks-techlab)
-       (set-add! claimed-addon-fac-ids (hash-ref bare-rax-for-tl 'id 303))
-       (order-ledger-record-issued! oledger (hash-ref bare-rax-for-tl 'id 303) 'build 'barracks-techlab rbx rby frame)
-       (set-l2-ctx-bldg-types! ctx (cons 'barracks-techlab (l2-ctx-bldg-types ctx)))
-       (set! cur-rax-techlab-cnt (add1 cur-rax-techlab-cnt))
-       (set! has-rax-techlab? (>= cur-rax-techlab-cnt desired-rax-techlabs))
-       (when live-game?
-         (hash-set! open-prod-slots 'barracks (max 0 (sub1 (hash-ref open-prod-slots 'barracks 0)))))
-       (l2-spend-resources-and-supply! ctx (sc2-min-cost 'barracks-techlab) (sc2-gas-cost 'barracks-techlab) 0))
+             (not terran-saving-for-expand?) (not (l2-terran-protect-oc1-min? ctx))
+             (not (and l85-tvp-proxy-mode? (not l85-tvp-proxy-aa-ready?)))
+             (not (and terran-early-rush-defer-rax-addon? (<= (length barracks-list) 1)))
+             (not has-rax-techlab?)
+             (terran-factory1-gas-ok? (sc2-gas-cost 'barracks-techlab))
+             (or (= cur-rax-techlab-cnt 0)
+                 (brain-allows-spend? 'barracks-techlab (sc2-min-cost 'barracks-techlab) (sc2-gas-cost 'barracks-techlab)))
+             (or (not live-game?)
+                 (and (> (hash-ref open-prod-slots 'barracks 0) 0)
+                      (or (not urgent-combat-or-intel-need?) (not (null? ally-combat-units))
+                          (> (hash-ref open-prod-slots 'barracks 0) 1))))
+             (>= (l2-ctx-minerals ctx) (sc2-min-cost 'barracks-techlab))
+             (>= (l2-ctx-gas ctx) (sc2-gas-cost 'barracks-techlab))
+             (l2-non-combat-min-ok? ctx (sc2-min-cost 'barracks-techlab) 'barracks-techlab)
+             (l2-non-combat-gas-ok? ctx (sc2-gas-cost 'barracks-techlab) 'barracks-techlab)
+             (l2-terran-try-attach-addon! ctx bare-rax-for-tl 'barracks-techlab 'barracks 5 303 4.0 4.0))
+    (set! cur-rax-techlab-cnt (add1 cur-rax-techlab-cnt))
+    (set! has-rax-techlab? (>= cur-rax-techlab-cnt desired-rax-techlabs)))
+  ;; Starport scaling & air/Colossus threat counters
   (define starports-list
     (filter (lambda (b) (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'starport))
             (frame-perception-ally-prod-bldgs fp)))
-  (define cur-sp-total
-    (+ (length starports-list) (order-ledger-pending-count-for-type oledger 'starport frame)))
-  ;; L32-P0-3 (`#05/#20/#29/#35` Terran Starport Alignment): Scale Starports `2..4` whenever
-  ;; Macro Brain schedules `starport`, enemy fields `>= 4` combat air (incl. Banshee/Phoenix/
-  ;; Mutalisk/Oracle/VoidRay/CapitalAir) or `>= 2` Colossi, or `>= 3` CCs with `min >= 350`!
-  (define brain-sched-sp-now?
-    (and live-game?
-         (or (eq? (l2-ctx-prio-saving-for-sym ctx) 'starport)
-             (and (macro-brain-decision? (l2-ctx-macro-decision ctx))
-                  (memq 'starport (macro-brain-decision-scheduled-ids (l2-ctx-macro-decision ctx)))))))
-  (define terran-vis-combat-air-cnt (threat-summary-air-combat-cnt ts))
-  (define terran-vis-ground-atk-air-cnt (threat-summary-ground-atk-air-cnt ts))
-  (define terran-vis-colossus-cnt (fp-enemy-count fp 'colossus))
-  (define terran-enemy-tank-cnt (+ (fp-enemy-count fp 'siege-tank) (fp-enemy-count fp 'siege-tank-sieged)))
-  (define terran-enemy-ground-bio-cnt (+ (fp-enemy-count fp 'marine) (fp-enemy-count fp 'marauder)))
-  (define terran-enemy-combat-air-cnt terran-vis-combat-air-cnt)
-  (define terran-enemy-colossus-cnt
-    (max terran-vis-colossus-cnt
-         (if (hash? p2-owm-kc-t) (hash-ref p2-owm-kc-t 'colossus 0) 0)))
-  (define terran-enemy-robo-bay-p2?
-    (or (> (fp-enemy-count fp 'robotics-bay) 0)
-        (and (hash? p2-owm-bc-t)
-             (> (+ (hash-ref p2-owm-bc-t 'robotics-bay 0)
-                   (hash-ref p2-owm-bc-t 'robotics-support-bay 0))
-                0))))
-  ;; L34-P0-3 + L48-W2 (`#02` TvT 4 vs 9 Tanks / `Starport#3` Cap): In TvT, strictly cap
-  ;; `desired-starports <= 2` unless facing real capital air (`enemy-capital-air?`) OR mass
-  ;; ground-attacking air (`>= 4` Banshees/Liberators/BCs, preserving `L34-T2e`) — mirror
-  ;; air-to-air Vikings NEVER trigger Starport #3 at the expense of Siege Tanks!
-  (define tvt-enemy-tank-ground-core?
-    (and (eq? effective-enemy-race 'Terran)
-         (not enemy-capital-air?)
-         (>= terran-enemy-tank-cnt 4)
-         (>= terran-enemy-ground-bio-cnt 4)))
+  (define cur-sp-total (+ (length starports-list) (order-ledger-pending-count-for-type oledger 'starport frame)))
+  (define brain-sched-sp-now? (l2-brain-wants-sym? ctx 'starport))
+  (define terran-vis-air-cnt (hash-ref intel 'vis-air-cnt 0))
+  (define terran-enemy-colossus-cnt (hash-ref intel 'colossus-cnt 0))
+  (define tvt-enemy-tank-ground-core? (hash-ref intel 'tvt-tank-core? #f))
   (define terran-heavy-air-or-colossus-sp?
     (or enemy-capital-air?
-        (and (>= terran-enemy-combat-air-cnt (if tvt-enemy-tank-ground-core? 8 4)))
+        (>= terran-vis-air-cnt (if tvt-enemy-tank-ground-core? 8 4))
         (>= terran-enemy-colossus-cnt 1)
-        terran-enemy-robo-bay-p2?))
+        (hash-ref intel 'robo-bay? #f)))
   (define raw-desired-starports
-       (cond
-         [(or enemy-capital-air? (>= terran-enemy-combat-air-cnt 6))
-          (min 4 (max 2 (length ccs)))]
-         [(or (>= terran-enemy-combat-air-cnt 4)
-              (>= terran-enemy-colossus-cnt 2))
-          (min 4 (max 2 (if (>= (length ccs) 3) 3 2)))]
-         [(and live-game? (>= (length ccs) 3) (>= (l2-ctx-minerals ctx) 350))
-          (min 4 (max 2 (if (or brain-sched-sp-now? (>= (l2-ctx-minerals ctx) 600)) 3 2)))]
-         [(and brain-sched-sp-now? (>= (length ccs) 2))
-          (min 4 (max 2 (length ccs)))]
-         [else 1]))
+    (cond
+      [(or enemy-capital-air? (>= terran-vis-air-cnt 6)) (min 4 (max 2 (length ccs)))]
+      [(or (>= terran-vis-air-cnt 4) (>= terran-enemy-colossus-cnt 2)) (min 4 (max 2 (if (>= (length ccs) 3) 3 2)))]
+      [(and live-game? (>= (length ccs) 3) (>= (l2-ctx-minerals ctx) 350)) ; pro-data: 3-base Starport scaling
+       (min 4 (max 2 (if (or brain-sched-sp-now? (>= (l2-ctx-minerals ctx) 600)) 3 2)))] ; pro-data: 3rd Starport bank
+      [(and brain-sched-sp-now? (>= (length ccs) 2)) (min 4 (max 2 (length ccs)))]
+      [else 1]))
   (define desired-starports
     (if (or tvt-enemy-tank-ground-core?
-            (and (eq? effective-enemy-race 'Terran)
-                 (not enemy-capital-air?)
-                 (< terran-vis-ground-atk-air-cnt 4)))
+            (and (eq? effective-enemy-race 'Terran) (not enemy-capital-air?)
+                 (< (hash-ref intel 'vis-ground-atk-air-cnt 0) 4)))
         (min 2 raw-desired-starports)
         raw-desired-starports))
-  (define l85-tvp-proxy-sp1-urgent?
-    (and l85-tvp-proxy-mode?
-         (= cur-sp-total 0)
-         (memq 'factory ready-bldg-types)))
-  (define terran-urgent-starport-gas-guard?
-    (and live-game?
-         (memq 'factory ready-bldg-types)
-         (< cur-sp-total desired-starports)
-         (or terran-heavy-air-or-colossus-sp?
-             l85-tvp-proxy-sp1-urgent?
-             brain-sched-sp-now?)))
+  (define l85-tvp-proxy-sp1-urgent? (and l85-tvp-proxy-mode? (= cur-sp-total 0) (memq 'factory ready-bldg-types)))
   (define (terran-urgent-starport-gas-ok? gas-cost)
-    (or (not terran-urgent-starport-gas-guard?)
+    (or (not (and live-game? (memq 'factory ready-bldg-types) (< cur-sp-total desired-starports)
+                  (or terran-heavy-air-or-colossus-sp? l85-tvp-proxy-sp1-urgent? brain-sched-sp-now?)))
         (>= (- (l2-ctx-gas ctx) gas-cost) (sc2-gas-cost 'starport))))
+  ;; Barracks TechLab Bio Upgrades (Stimpack -> Combat Shield -> Concussive Shells)
   (when (and (memq 'barracks-techlab ready-bldg-types)
-                (not urgent-combat-or-intel-need?)
-                (not (and l85-tvp-proxy-mode? (not l85-tvp-proxy-aa-ready?)))
-                (not (and l85-tvz-rush-tank-mode? (< cur-tank-cnt-p2 2) (< (l2-ctx-gas ctx) 175))))
-       (cond
-         [(l2-upgrade-needed? ctx 'stimpack)
-          (when (and (terran-factory1-gas-ok? (sc2-gas-cost 'stimpack))
-                     (terran-urgent-starport-gas-ok? (sc2-gas-cost 'stimpack))
-                     (>= (l2-ctx-minerals ctx) (sc2-min-cost 'stimpack))
-                     (>= (l2-ctx-gas ctx) (sc2-gas-cost 'stimpack))
-                     (or (not live-game?)
-                         (and (>= (l2-building-present-or-pending-count ctx 'factory) 1)
-                              (>= (length ccs) 2)
-                              (>= (l2-ctx-gas ctx) (sc2-gas-cost 'stimpack))
-                              (not (memq (l2-ctx-prio-saving-for-sym ctx) '(siege-tank starport)))
-                              (not (and (eq? effective-enemy-race 'Terran)
-                                        (< (l2-unit-count ctx 'siege-tank) 3)
-                                        (> (hash-ref open-prod-slots 'factory-techlab 0) 0)
-                                        (< (l2-ctx-gas ctx) (+ (sc2-gas-cost 'stimpack) (sc2-gas-cost 'siege-tank))))))
-                         (and (l2-non-combat-min-ok? ctx (sc2-min-cost 'stimpack) 'stimpack)
-                              (l2-non-combat-gas-ok? ctx (sc2-gas-cost 'stimpack) 'stimpack))))
-            (l2-emit-research-verified! ctx 'stimpack))]
-         [(l2-upgrade-needed? ctx 'combat-shield)
-          (when (and (terran-factory1-gas-ok? (sc2-gas-cost 'combat-shield))
-                     (terran-urgent-starport-gas-ok? (sc2-gas-cost 'combat-shield))
-                     (l2-starport-escrow-ok? ctx (sc2-min-cost 'combat-shield) (sc2-gas-cost 'combat-shield))
-                     (>= (l2-ctx-minerals ctx) (sc2-min-cost 'combat-shield))
-                     (>= (l2-ctx-gas ctx) (sc2-gas-cost 'combat-shield))
-                     (or (not live-game?)
-                         (and (l2-non-combat-min-ok? ctx (sc2-min-cost 'combat-shield) 'combat-shield)
-                              (l2-non-combat-gas-ok? ctx (sc2-gas-cost 'combat-shield) 'combat-shield))))
-            (l2-emit-research-verified! ctx 'combat-shield))]
-         [(and (l2-upgrade-needed? ctx 'concussive-shells)
-               (terran-factory1-gas-ok? (sc2-gas-cost 'concussive-shells))
-               (terran-urgent-starport-gas-ok? (sc2-gas-cost 'concussive-shells))
-               (l2-starport-escrow-ok? ctx (sc2-min-cost 'concussive-shells) (sc2-gas-cost 'concussive-shells))
-               (or (not live-game?)
-                   (and (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'concussive-shells)) (l2-ctx-bo-reserved-min ctx))
-                        (l2-non-combat-min-ok? ctx (sc2-min-cost 'concussive-shells) 'concussive-shells)
-                        (l2-non-combat-gas-ok? ctx (sc2-gas-cost 'concussive-shells) 'concussive-shells)))
-               (>= (l2-ctx-minerals ctx) (sc2-min-cost 'concussive-shells))
-               (>= (l2-ctx-gas ctx) (sc2-gas-cost 'concussive-shells)))
-          (l2-emit-research-verified! ctx 'concussive-shells)]))
-  (define-values (p2-fast-rush-override? p2-reaper-or-ling-swarm-override? _p2-t-reap _p2-t-ling)
-    (l2-terran-early-fast-rush-status ctx))
-  ;; Loop 68 B2: Defer optional Starport (`100G`) & BarracksReactor (`50G`) ahead of Siege Tank #1
-  ;; in TvT when Factory-TL is ready, 0 Tanks exist, and >= 2 enemy Reapers are pressuring!
+             (not urgent-combat-or-intel-need?)
+             (not (and l85-tvp-proxy-mode? (not l85-tvp-proxy-aa-ready?)))
+             (not (and l85-tvz-rush-tank-mode? (< cur-tank-cnt-p2 2) (< (l2-ctx-gas ctx) 175)))) ; pro-data: TvZ Tank gas protect
+    (define (try-rax-upg! sym #:fast-ok? [fast-ok? #f] #:check-brain? [chk-br? #t] #:bo-min? [bo-min? #f])
+      (define mc (sc2-min-cost sym))
+      (define gc (sc2-gas-cost sym))
+      (when (and (terran-factory1-gas-ok? gc)
+                 (terran-urgent-starport-gas-ok? gc)
+                 (or (not chk-br?) (brain-allows-spend? sym mc gc))
+                 (>= (l2-ctx-minerals ctx) mc) (>= (l2-ctx-gas ctx) gc)
+                 (or (not live-game?) fast-ok?
+                     (and (or (not bo-min?) (>= (- (l2-ctx-minerals ctx) mc) (l2-ctx-bo-reserved-min ctx)))
+                          (l2-non-combat-min-ok? ctx mc sym)
+                          (l2-non-combat-gas-ok? ctx gc sym))))
+        (l2-emit-research-verified! ctx sym)))
+    (cond
+      [(l2-upgrade-needed? ctx 'stimpack)
+       (try-rax-upg! 'stimpack #:check-brain? #f
+                     #:fast-ok? (and (>= (l2-building-present-or-pending-count ctx 'factory) 1) (>= (length ccs) 2)
+                                     (not (memq (l2-ctx-prio-saving-for-sym ctx) '(siege-tank starport)))
+                                     (not (and (eq? effective-enemy-race 'Terran) (< (l2-unit-count ctx 'siege-tank) 3)
+                                               (> (hash-ref open-prod-slots 'factory-techlab 0) 0)
+                                               (< (l2-ctx-gas ctx) (+ (sc2-gas-cost 'stimpack) (sc2-gas-cost 'siege-tank)))))))]
+      [(l2-upgrade-needed? ctx 'combat-shield) (try-rax-upg! 'combat-shield)]
+      [(l2-upgrade-needed? ctx 'concussive-shells) (try-rax-upg! 'concussive-shells #:bo-min? #t)]))
   (define (tvt-reaper-defer-gas-for-tank1? gas-cost)
-    (and live-game?
-         (eq? effective-enemy-race 'Terran)
-         (memq 'factory ready-bldg-types)
-         (memq 'factory-techlab ready-bldg-types)
-         (= cur-tank-cnt-p2 0)
-         (>= _p2-t-reap 2)
+    (and live-game? (eq? effective-enemy-race 'Terran)
+         (memq 'factory ready-bldg-types) (memq 'factory-techlab ready-bldg-types)
+         (= cur-tank-cnt-p2 0) (>= p2-reaper-cnt 2)
          (< (- (l2-ctx-gas ctx) gas-cost) (sc2-gas-cost 'siege-tank))))
-  (when (and (or (not terran-saving-for-expand?)
-                 endgame-corner-hunt?
-                 terran-heavy-air-or-colossus-sp?
-                 l85-tvp-proxy-sp1-urgent?)
-                (or terran-heavy-air-or-colossus-sp?
-                    l85-tvp-proxy-sp1-urgent?
-                    (not (tvt-reaper-defer-gas-for-tank1? (sc2-gas-cost 'starport))))
-                (or l85-tvp-proxy-sp1-urgent?
-                    (not (and terran-early-proxy-or-marauder-pressure?
-                              (<= (length barracks-list) 1)
-                              (< (l2-ctx-minerals ctx) 350))))
-                (or (not p2-fast-rush-override?)
-                    terran-heavy-air-or-colossus-sp?
-                    l85-tvp-proxy-sp1-urgent?
-                    (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'starport))
-                        (l2-terran-early-fast-rush-min-reserve ctx)))
-                (memq 'factory ready-bldg-types)
-                (< cur-sp-total desired-starports)
-                (= (order-ledger-pending-count-for-type oledger 'starport frame) 0)
-                (l2-save-cancel-rebuild-ready? ctx 'starport 60)
-                (>= (l2-ctx-minerals ctx) (sc2-min-cost 'starport))
-                (>= (l2-ctx-gas ctx) (sc2-gas-cost 'starport))
-                (or endgame-corner-hunt?
-                    terran-heavy-air-or-colossus-sp?
-                    l85-tvp-proxy-sp1-urgent?
-                    (and (= cur-sp-total 0)
-                         (eq? (l2-ctx-prio-saving-for-sym ctx) 'starport)
-                         (not (let ([md0 (l2-ctx-macro-decision ctx)])
-                                (and (macro-brain-decision? md0)
-                                     (memq 'scv (macro-brain-decision-scheduled-ids md0))))))
-                    (not (l2-brain-reserves-for-higher? ctx 'starport
-                                                        (sc2-min-cost 'starport)
-                                                        (sc2-gas-cost 'starport))))
-                (or endgame-corner-hunt?
-                    terran-heavy-air-or-colossus-sp?
-                    (and (or brain-sched-sp-now? l85-tvp-proxy-sp1-urgent?)
-                         (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'starport))
-                             (l2-ctx-hard-supply-lockout-reserve-min ctx)))
-                    (and (l2-non-combat-min-ok? ctx (sc2-min-cost 'starport) 'starport)
-                         (l2-non-combat-gas-ok? ctx (sc2-gas-cost 'starport) 'starport))))
-       (define sp-idx (length starports-list))
-       (let-values ([(spx spy)
-                     (l2-interior-offset ctx
-                                         (* (add1 (modulo sp-idx 2)) SC2-TERRAN-FACILITY-STEP-X)
-                                         (* (+ 1.5 (quotient sp-idx 2)) SC2-TERRAN-FACILITY-STEP-Y))])
-         (l2-emit-build-verified! ctx 'starport spx spy
-                                  #:bypass-escrow? (or endgame-corner-hunt?
-                                                       terran-heavy-air-or-colossus-sp?
-                                                       l85-tvp-proxy-sp1-urgent?
-                                                       (and brain-sched-sp-now?
-                                                            (not (and (= (length ccs) 1)
-                                                                      (eq? (l2-ctx-prio-saving-for-sym ctx) 'command-center))))))))
-  (define terran-ideal-worker-cap
-       (l2-compute-race-ideal-worker-cap ctx ccs))
+  ;; Starport construction
+  (when (and (or (not terran-saving-for-expand?) endgame-corner-hunt? terran-heavy-air-or-colossus-sp? l85-tvp-proxy-sp1-urgent?)
+             (or terran-heavy-air-or-colossus-sp? l85-tvp-proxy-sp1-urgent?
+                 (not (tvt-reaper-defer-gas-for-tank1? (sc2-gas-cost 'starport))))
+             (or l85-tvp-proxy-sp1-urgent?
+                 (not (and terran-early-proxy-or-marauder-pressure? (<= (length barracks-list) 1) (< (l2-ctx-minerals ctx) 350)))) ; pro-data: proxy hold before starport
+             (or (not p2-fast-rush-override?) terran-heavy-air-or-colossus-sp? l85-tvp-proxy-sp1-urgent?
+                 (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'starport)) (l2-terran-early-fast-rush-min-reserve ctx)))
+             (memq 'factory ready-bldg-types)
+             (< cur-sp-total desired-starports)
+             (= (order-ledger-pending-count-for-type oledger 'starport frame) 0)
+             (l2-save-cancel-rebuild-ready? ctx 'starport 60)
+             (>= (l2-ctx-minerals ctx) (sc2-min-cost 'starport))
+             (>= (l2-ctx-gas ctx) (sc2-gas-cost 'starport))
+             (or endgame-corner-hunt? terran-heavy-air-or-colossus-sp? l85-tvp-proxy-sp1-urgent?
+                 (and (= cur-sp-total 0) (eq? (l2-ctx-prio-saving-for-sym ctx) 'starport)
+                      (not (l2-brain-scheduled-now? ctx 'scv)))
+                 (not (l2-brain-reserves-for-higher? ctx 'starport (sc2-min-cost 'starport) (sc2-gas-cost 'starport))))
+             (or endgame-corner-hunt? terran-heavy-air-or-colossus-sp?
+                 (and (or brain-sched-sp-now? l85-tvp-proxy-sp1-urgent?)
+                      (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'starport)) (l2-ctx-hard-supply-lockout-reserve-min ctx)))
+                 (and (l2-non-combat-min-ok? ctx (sc2-min-cost 'starport) 'starport)
+                      (l2-non-combat-gas-ok? ctx (sc2-gas-cost 'starport) 'starport))))
+    (define sp-idx (length starports-list))
+    (let-values ([(spx spy)
+                  (l2-interior-offset ctx
+                                      (* (add1 (modulo sp-idx 2)) SC2-TERRAN-FACILITY-STEP-X)
+                                      (* (+ 1.5 (quotient sp-idx 2)) SC2-TERRAN-FACILITY-STEP-Y))])
+      (l2-emit-build-verified! ctx 'starport spx spy
+                               #:bypass-escrow? (or endgame-corner-hunt? terran-heavy-air-or-colossus-sp? l85-tvp-proxy-sp1-urgent?
+                                                    (and brain-sched-sp-now?
+                                                         (not (and (= (length ccs) 1)
+                                                                   (eq? (l2-ctx-prio-saving-for-sym ctx) 'command-center))))))))
+  (define terran-ideal-worker-cap (l2-compute-race-ideal-worker-cap ctx ccs))
   (set-l2-ctx-terran-ideal-worker-cap! ctx terran-ideal-worker-cap)
   (define terran-worker-min-floor
-       (if (and live-game?
-                (>= (length ccs) 2)
-                (< total-workers (* 18 (length ccs)))
-                (< (l2-ctx-gas ctx) 200)
-                (> (hash-ref open-prod-slots 'townhall 0) 0)
-                (not under-base-attack?)
-                (<= live-enemy-threat-supply 0)
-                (not under-early-cheese?)
-                (not (and terran-saving-for-orbital?
-                          (<= (or (l2-ctx-terran-morphed-th-open-slots ctx) 0) 0))))
-           (sc2-min-cost 'scv)
-           0))
-  ;; W16-P0-2-rt (`#17` 147s freeze / `#5134986` / `#5136226`): Reserve minerals for idle
-  ;; core training (`SCV` + `Marine` + TechLab `SiegeTank`, capped at 300M) so speculative
-  ;; Phase 2 builds/retries (`barracks #2+`, `engineering-bay`, `armory`, `missile-turret`)
-  ;; NEVER phantom-drain `l2-ctx-minerals` to 0 ahead of `l2-terran-phase3-units-depots!`!
+    (if (and live-game? (>= (length ccs) 2) (< total-workers (* 18 (length ccs))) (< (l2-ctx-gas ctx) 200) ; pro-data: SCV mineral floor
+             (> (hash-ref open-prod-slots 'townhall 0) 0) (not under-base-attack?)
+             (<= live-enemy-threat-supply 0) (not under-early-cheese?)
+             (not (and terran-saving-for-orbital? (<= (or (l2-ctx-terran-morphed-th-open-slots ctx) 0) 0))))
+        (sc2-min-cost 'scv) 0))
   (define terran-core-prod-reserve-min
-       (if (and live-game?
-                (memq 'barracks ready-bldg-types)
-                (not terran-saving-for-expand?)
-                (not (l2-terran-need-factory1-now? ctx))
-                (l2-can-spend-supply? ctx 1))
-           (min 300
-                (+ (if (and (> (hash-ref open-prod-slots 'townhall 0) 0)
-                            (< total-workers (min 66 terran-ideal-worker-cap))
-                            (not (l2-ctx-crisis-freeze-workers? ctx)))
-                       (sc2-min-cost 'scv)
-                       0)
-                   (* (sc2-min-cost 'marine)
-                      (min 2 (hash-ref open-prod-slots 'barracks 0)))
-                   (if (and (> (hash-ref open-prod-slots 'factory 0) 0)
-                            (memq 'factory-techlab ready-bldg-types)
-                            (>= (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank)))
-                       (sc2-min-cost 'siege-tank)
-                       0)))
-           0))
-  (define cur-rax-total
-       (+ (length barracks-list) (order-ledger-pending-count-for-type oledger 'barracks frame)))
-  ;; L48-W2 (`r15` Terran vs 15 Kiting Probes): Cap Barracks `<= 1` during `worker-rush-active?`
-  ;; until `>= 4` Marines exist so L2 NEVER builds `Barracks #2` (`150M`) instead of Marines!
+    (if (and live-game? (memq 'barracks ready-bldg-types) (not terran-saving-for-expand?)
+             (not (l2-terran-need-factory1-now? ctx)) (l2-can-spend-supply? ctx 1))
+        (min 300
+             (+ (if (and (> (hash-ref open-prod-slots 'townhall 0) 0)
+                         (< total-workers (min 66 terran-ideal-worker-cap))
+                         (not (l2-ctx-crisis-freeze-workers? ctx)))
+                    (sc2-min-cost 'scv) 0)
+                (* (sc2-min-cost 'marine) (min 2 (hash-ref open-prod-slots 'barracks 0)))
+                (if (and (> (hash-ref open-prod-slots 'factory 0) 0) (memq 'factory-techlab ready-bldg-types)
+                         (>= (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank)))
+                    (sc2-min-cost 'siege-tank) 0)))
+        0))
+  ;; Barracks #2+ scaling
+  (define cur-rax-total (+ (length barracks-list) (order-ledger-pending-count-for-type oledger 'barracks frame)))
   (define terran-worker-rush-cap-rax1?
-    (and live-game?
-         (l2-ctx-worker-rush-active? ctx)
-         (< (l2-unit-count ctx 'marine) 4)))
-  ;; W18-P0-1-rt (`#35/#8` <3:30 12-Pool Zergling rush + `#14` proxy Marauder):
-  ;; Under early rush/crisis with 1 Barracks and >= 200M, immediately drop 2nd Barracks in main
-  ;; instead of sitting on 1 Barracks with 300-410M idle bank!
+    (and live-game? (l2-ctx-worker-rush-active? ctx) (< (l2-unit-count ctx 'marine) 4)))
   (define terran-early-rush-2nd-rax?
-       (and live-game?
-            (not terran-worker-rush-cap-rax1?)
-            (< frame 5400)
-            (or early-survival-crisis?
-                under-base-attack?
-                terran-early-proxy-or-marauder-pressure?)
-            (>= (length barracks-list) 1)
-            (< cur-rax-total 2)
-            (>= (l2-ctx-minerals ctx) 200)))
-  ;; Loop 82B (Terran East-Ramp RaxTL +33s / Stim +35s Fix):
-  ;; When ramp-wall Barracks #1's add-on pad is blocked (`addon-clear? = #f` on east-facing spawns),
-  ;; accelerate an add-on-clear in-base Barracks #2 right after Natural CC #2 & OC #1 (~105-115s,
-  ;; ahead of EngineeringBay and without waiting for 350M / Factory finish) so `BarracksTechLab` &
-  ;; `Stim` start on time while keeping 96.4% ramp walling intact!
+    (and live-game? (not terran-worker-rush-cap-rax1?) (< frame (SC2-SECONDS->FRAMES 241.1))
+         (or early-survival-crisis? under-base-attack? terran-early-proxy-or-marauder-pressure?)
+         (>= (length barracks-list) 1) (< cur-rax-total 2)
+         (>= (l2-ctx-minerals ctx) (+ (sc2-min-cost 'barracks) (sc2-min-cost 'marine)))))
   (define terran-wall-rax1-need-addon-rax2?
-    (and live-game?
-         (< frame 4800)
-         (not (memq 'engineering-bay ready-bldg-types))
-         (not terran-worker-rush-cap-rax1?)
-         (= (length barracks-list) 1)
-         (= cur-rax-total 1)
-         (>= (+ (length ccs) pending-cc-count) 2)
-         (not terran-saving-for-orbital?)
+    (and live-game? (< frame (SC2-SECONDS->FRAMES 214.3))
+         (not (memq 'engineering-bay ready-bldg-types)) (not terran-worker-rush-cap-rax1?)
+         (= (length barracks-list) 1) (= cur-rax-total 1)
+         (>= (+ (length ccs) pending-cc-count) 2) (not terran-saving-for-orbital?)
          (l2-terran-wall-barracks-addon-blocked? ctx (car barracks-list))))
   (define raw-desired-barracks
-       (min SC2-MAX-PRODUCTION-FACILITIES
-            (max (if (or terran-early-rush-2nd-rax? terran-wall-rax1-need-addon-rax2?) 2 1)
-                 (if (>= (+ (length ccs) pending-cc-count) SC2-MIN-DESIRED-BASES)
-                     (* SC2-TERRAN-FACILITIES-PER-BASE (max (length ccs) (+ (length ccs) pending-cc-count)))
-                     (if (or terran-early-rush-2nd-rax?
-                             (and (memq 'factory (l2-ctx-bldg-types ctx))
-                                  (or (not live-game?)
-                                      (<= reserved-expansion-minerals 0)
-                                      (>= (- (l2-ctx-minerals ctx) reserved-expansion-minerals) (sc2-min-cost 'barracks)))))
-                         2
-                         1)))))
-  ;; L22-P0-3 (`#20/#23/#26` Terran Barracks ProdPlaceStall): When Macro Brain explicitly
-  ;; scheduled `barracks` (`prio-saving-for-sym == 'barracks` or `'barracks` in scheduled-ids),
-  ;; waive the 100M `terran-core-prod-reserve-min` surcharge & `open-prod-slots < 2` throttle
-  ;; so `160M` banks actually build the scheduled Barracks instead of looping Marines at 50M!
-  (define brain-sched-rax-now?
-    (and live-game?
-         (or (eq? (l2-ctx-prio-saving-for-sym ctx) 'barracks)
-             (and (macro-brain-decision? (l2-ctx-macro-decision ctx))
-                  (memq 'barracks (macro-brain-decision-scheduled-ids (l2-ctx-macro-decision ctx)))))))
-  ;; L32-P0-3 (`#17` `TvT0Tank -> 0`): Strictly cap TvT Barracks `<= 2` until `>= 2` Siege Tanks
-  ;; OR `>= 2` Factories exist (unless `min >= 500`), matching Macro Brain's Tank-before-Rax3 law!
-  (define cur-fac-total-for-rax
-    (+ (length factories-list) (order-ledger-pending-count-for-type oledger 'factory frame)))
-  (define cur-tank-cnt-for-rax (l2-unit-count ctx 'siege-tank))
+    (min SC2-MAX-PRODUCTION-FACILITIES
+         (max (if (or terran-early-rush-2nd-rax? terran-wall-rax1-need-addon-rax2?) 2 1)
+              (if (>= (+ (length ccs) pending-cc-count) SC2-MIN-DESIRED-BASES)
+                  (* SC2-TERRAN-FACILITIES-PER-BASE (+ (length ccs) pending-cc-count))
+                  (if (or terran-early-rush-2nd-rax?
+                          (and (memq 'factory (l2-ctx-bldg-types ctx))
+                               (or (not live-game?) (<= reserved-expansion-minerals 0)
+                                   (>= (- (l2-ctx-minerals ctx) reserved-expansion-minerals) (sc2-min-cost 'barracks)))))
+                      2 1)))))
+  (define brain-sched-rax-now? (l2-brain-wants-sym? ctx 'barracks))
   (define terran-tvt-cap-rax-for-tanks?
-    (and live-game?
-         (eq? effective-enemy-race 'Terran)
-         (< cur-tank-cnt-for-rax 2)
-         (< cur-fac-total-for-rax 2)
-         (< (l2-ctx-minerals ctx) 500)))
-  ;; L37-P0-2 (`#38/#59/#68`): Gate `Barracks #3+` on `CC #2` unless an active melee breach
-  ;; (`early-survival-crisis?`, `under-base-attack?`, proxy/Marauder pressure, or Zergling/Zealot/Reaper
-  ;; within 26t of main) or heavy mineral overflow (`>= 650M`) demands extra 1-base Barracks!
-  (define terran-melee-breach-for-rax?
-    (and live-game?
-         (or early-survival-crisis?
-             under-base-attack?
-             terran-early-proxy-or-marauder-pressure?
-             (ormap (lambda (e)
-                      (and (hash? e)
-                           (memq (fast-canonical-unit-sym (unit-type-sym e))
-                                 '(zergling zealot reaper))
-                           (<= (dist2d base-x base-y
-                                       (exact->inexact (hash-ref e 'x 9999.0))
-                                       (exact->inexact (hash-ref e 'y 9999.0)))
-                               26.0)))
-                    enemy-units))))
+    (and live-game? (eq? effective-enemy-race 'Terran)
+         (< (l2-unit-count ctx 'siege-tank) 2)
+         (< (+ (length factories-list) (order-ledger-pending-count-for-type oledger 'factory frame)) 2)
+         (< (l2-ctx-minerals ctx) 500))) ; pro-data: TvT Tank-before-Rax3 bank cap
   (define terran-1base-cap-rax-at-2?
-    (and live-game?
-         (< (+ (length ccs) pending-cc-count) 2)
-         (not terran-melee-breach-for-rax?)
-         (< (l2-ctx-minerals ctx) 650)))
+    (and live-game? (< (+ (length ccs) pending-cc-count) 2) (< (l2-ctx-minerals ctx) 650) ; pro-data: 1-base Rax overflow cap
+         (not (or early-survival-crisis? under-base-attack? terran-early-proxy-or-marauder-pressure?
+                  (fp-grid-ormap-within (frame-perception-enemy-ground-grid fp) base-x base-y 26.0
+                                        (lambda (e _d2) (memq (fp-entry-sym e) '(zergling zealot reaper)))
+                                        #:include-bldgs? #f)))))
   (define desired-barracks
-       (cond
-         [(not live-game?) raw-desired-barracks]
-         [terran-worker-rush-cap-rax1? 1]
-         [(or terran-tvt-cap-rax-for-tanks? terran-1base-cap-rax-at-2?)
-          (min 2 raw-desired-barracks)]
-         [terran-early-rush-2nd-rax? (max 2 raw-desired-barracks)]
-         [(and (not (memq 'factory (l2-ctx-bldg-types ctx)))
-               (not (and (< (length active-refineries) 1) (>= (l2-ctx-minerals ctx) 450))))
-          (min 2 raw-desired-barracks)]
-         [(and (not (memq 'starport (l2-ctx-bldg-types ctx)))
-               (< (l2-ctx-minerals ctx) (if (memq 'factory (l2-ctx-bldg-types ctx)) 350 500))
-               (not (and brain-sched-rax-now? (>= (l2-ctx-minerals ctx) 300))))
-          (if (and brain-sched-rax-now?
-                   (memq 'factory (l2-ctx-bldg-types ctx))
-                   (l2-starport-escrow-ok? ctx (sc2-min-cost 'barracks) 0))
-              (min 4 raw-desired-barracks)
-              (min 2 raw-desired-barracks))]
-         ;; L48-P0-1a (`H2H #02 TvT` `prod_stall=132`, `#47/#74/#84` `ProdStall 3 -> 0`):
-         ;; When Macro Brain explicitly schedules `barracks` (`brain-sched-rax-now?`), allow
-         ;; building up to `SC2-MAX-PRODUCTION-FACILITIES` (8) instead of silently capping at
-         ;; `raw-desired-barracks = 2 * CCs` (4 on 2b / 6 on 3b)!
-         [brain-sched-rax-now? SC2-MAX-PRODUCTION-FACILITIES]
-         [(< (l2-ctx-minerals ctx) 1000)
-          (min 8 raw-desired-barracks)]
-         [else raw-desired-barracks]))
-  ;; W9-P0-1-rt / L23-P0-3 (`#35 TvZ`): Keep SupplyDepot #2 strictly BEFORE Barracks #2
-  ;; (and in TvZ `< 2:00` ALWAYS seal the ramp with Depot #2 before Barracks #2!).
+    (cond
+      [(not live-game?) raw-desired-barracks]
+      [terran-worker-rush-cap-rax1? 1]
+      [(or terran-tvt-cap-rax-for-tanks? terran-1base-cap-rax-at-2?) (min 2 raw-desired-barracks)]
+      [terran-early-rush-2nd-rax? (max 2 raw-desired-barracks)]
+      [(and (not (memq 'factory (l2-ctx-bldg-types ctx)))
+            (not (and (< (length active-refineries) 1) (>= (l2-ctx-minerals ctx) 450)))) ; pro-data: gasless mineral overflow
+       (min 2 raw-desired-barracks)]
+      [(and (not (memq 'starport (l2-ctx-bldg-types ctx)))
+            (< (l2-ctx-minerals ctx) (if (memq 'factory (l2-ctx-bldg-types ctx)) 350 500)) ; pro-data: pre-Starport Rax cap
+            (not (and brain-sched-rax-now? (>= (l2-ctx-minerals ctx) (* 2 (sc2-min-cost 'barracks))))))
+       (if (and brain-sched-rax-now? (memq 'factory (l2-ctx-bldg-types ctx))
+                (brain-allows-spend? 'barracks (sc2-min-cost 'barracks)))
+           (min 4 raw-desired-barracks)
+           (min 2 raw-desired-barracks))]
+      [brain-sched-rax-now? SC2-MAX-PRODUCTION-FACILITIES]
+      [(< (l2-ctx-minerals ctx) 1000) (min 8 raw-desired-barracks)] ; pro-data: standard production cap
+      [else raw-desired-barracks]))
   (define cur-depot-total-for-rax
-       (+ (count (lambda (t) (memq t '(supply-depot supply-depot-lowered))) (l2-ctx-bldg-types ctx))
-          (order-ledger-pending-count-for-type oledger 'supply-depot frame)))
-  (define tvz-defer-rax2-for-depot2?
-    (and live-game?
-         (eq? effective-enemy-race 'Zerg)
-         (< frame 2688)
-         (< (l2-building-present-or-pending-count ctx 'supply-depot) 2)))
-  (when (and (or (not terran-saving-for-expand?)
-                 terran-early-rush-2nd-rax?
-                 (and brain-sched-rax-now?
-                      (not terran-saving-for-orbital?)
+    (+ (count (lambda (t) (memq t '(supply-depot supply-depot-lowered))) (l2-ctx-bldg-types ctx))
+       (order-ledger-pending-count-for-type oledger 'supply-depot frame)))
+  (when (and (or (not terran-saving-for-expand?) terran-early-rush-2nd-rax?
+                 (and brain-sched-rax-now? (not terran-saving-for-orbital?)
                       (not (memq (l2-ctx-prio-saving-for-sym ctx) '(command-center orbital-command)))))
-                ;; Loop 81: Never let Barracks #2+ drain minerals ahead of an overdue Factory #1 (>= 4700f).
-                (or (not (and (>= frame 4700) (l2-terran-need-factory1-now? ctx)))
-                    (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'barracks)) (sc2-min-cost 'factory)))
-                (not tvz-defer-rax2-for-depot2?)
-                (or (not live-game?)
-                    terran-early-rush-2nd-rax?
-                    (>= cur-rax-total 2)
-                    (>= frame 3600)
-                    (>= cur-depot-total-for-rax 2)
-                    (>= (l2-ctx-minerals ctx) (+ (sc2-min-cost 'barracks) (sc2-min-cost 'supply-depot))))
-                (l2-save-cancel-rebuild-ready? ctx 'barracks 60)
-                (or terran-early-rush-2nd-rax?
-                    terran-wall-rax1-need-addon-rax2?
-                    brain-sched-rax-now?
-                    (and live-game?
-                         (memq 'factory (l2-ctx-bldg-types ctx))
-                         (>= (l2-ctx-minerals ctx) 350)
-                         (not (memq (l2-ctx-prio-saving-for-sym ctx) '(command-center orbital-command))))
-                    (l2-can-spend-by-priority? ctx 'barracks 'production-scaling))
-                (>= (length barracks-list) 1)
-                (or (< cur-rax-total 2)
-                    (and brain-sched-rax-now? (>= (l2-ctx-minerals ctx) 300))
-                    (l2-starport-escrow-ok? ctx (sc2-min-cost 'barracks) 0))
-                ;; L28-P0-3 / L37-P0-2 (`#17` TvT0Tank & TvP): Never let Barracks #2+ drain
-                ;; 150M out from under Brain-scheduled `siege-tank` or ready Factory-TL Tank #1!
-                (or (not live-game?)
-                    (not (or (member '(train siege-tank) (l2-ctx-prio-scheduled-actions ctx))
-                             (and (memq effective-enemy-race '(Terran Protoss))
-                                  (memq 'factory-techlab ready-bldg-types)
-                                  (= cur-tank-cnt-p2 0)
-                                  (>= (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank)))))
-                    (not (memq 'factory ready-bldg-types))
-                    (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'barracks)) (sc2-min-cost 'siege-tank)))
-                (or (not live-game?)
-                    (not (and (eq? (l2-ctx-prio-saving-for-sym ctx) 'orbital-command)
-                              (= (l2-cur-ally-canon-bldg-count ctx 'orbital-command) 0)
-                              (memq 'barracks ready-bldg-types)
-                              (not under-base-attack?)
-                              (<= live-enemy-threat-supply 2.0)))
-                    (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'barracks)) (sc2-min-cost 'orbital-command)))
-                (or (not live-game?)
-                    (< (length barracks-list) 2)
-                    brain-sched-rax-now?
-                    (< (hash-ref open-prod-slots 'barracks 0) 2)
-                    (>= (l2-ctx-minerals ctx) 350))
-                (< cur-rax-total desired-barracks)
-                (or terran-early-rush-2nd-rax?
-                    terran-wall-rax1-need-addon-rax2?
-                    brain-sched-rax-now?
-                    (memq 'factory (l2-ctx-bldg-types ctx))
-                    (< (l2-ctx-gas ctx) (sc2-gas-cost 'factory))
-                    (>= (l2-ctx-minerals ctx) SC2-SURPLUS-MINERAL-BANK-THRESHOLD))
-                (if (or terran-early-rush-2nd-rax? terran-wall-rax1-need-addon-rax2? brain-sched-rax-now?)
-                    (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'barracks))
-                        (cond
-                          [terran-early-rush-2nd-rax?
-                           (max (l2-ctx-hard-supply-lockout-reserve-min ctx)
-                                (if (> (hash-ref open-prod-slots 'barracks 0) 0)
-                                    (sc2-min-cost 'marine)
-                                    0))]
-                          [terran-wall-rax1-need-addon-rax2?
-                           (+ (if (memq (l2-ctx-prio-saving-for-sym ctx) '(command-center orbital-command))
-                                  reserved-expansion-minerals
-                                  0)
-                              (l2-ctx-hard-supply-lockout-reserve-min ctx))]
-                          [else
-                           ;; L48-P0-1a: When Macro Brain explicitly scheduled `barracks` (and is NOT
-                           ;; saving for `command-center`/`orbital-command`), waive `reserved-expansion-minerals`
-                           ;; so `160..265M` banks actually build Barracks #5/#7 instead of stalling 132x!
-                           (+ (if (memq (l2-ctx-prio-saving-for-sym ctx) '(command-center orbital-command))
-                                  reserved-expansion-minerals
-                                  0)
-                              (l2-ctx-hard-supply-lockout-reserve-min ctx))]))
-                    (and (>= (- (l2-ctx-minerals ctx)
-                                (+ reserved-expansion-minerals
-                                   (max terran-worker-min-floor
-                                        (if (<= cur-rax-total 1) 100 terran-core-prod-reserve-min))))
-                             (sc2-min-cost 'barracks))
-                         (l2-non-combat-min-ok? ctx (sc2-min-cost 'barracks) 'barracks))))
-       (define rax-idx (length barracks-list))
-       ;; L22-P0-3 (`#20/#23/#26`): For Barracks #4+ (`rax-idx >= 3`) on `>= 2` bases, fall back
-       ;; to a safe natural-base anchor when main is crowded (`>= 10` buildings within 14t) OR a
-       ;; prior main-base Barracks placement attempt failed (`fail-streak > 0`).
-       (define rax-fail-streak
-         (let* ([tbl (and live-game?
-                          (refractory-cooldown-tracker? cd-tracker)
-                          (refractory-cooldown-tracker-table cd-tracker))]
-                [le (and (hash? tbl) (hash-ref tbl (fast-build-issue-lock-key 'barracks) #f))])
-           (if (and (pair? le) (>= (length le) 3)) (caddr le) 0)))
-       (define main-bldg-crowd-cnt
-         (if (and live-game? (>= rax-idx 3) (>= (length ccs) 2))
-             (count (lambda (b)
-                      (and (hash? b)
-                           (<= (dist2d base-x base-y
-                                       (hash-ref b 'x -999.0)
-                                       (hash-ref b 'y -999.0))
-                               14.0)))
-                    ally-bldgs)
-             0))
-       (define rax-use-nat-anchor?
-         (and live-game?
-              (>= rax-idx 3)
-              (>= (length ccs) 2)
-              (not under-base-attack?)
-              (or (>= main-bldg-crowd-cnt 10) (> rax-fail-streak 0))))
-       (define rax-nat-idx (max 0 (- rax-idx 3)))
-       (define-values (rax-ax rax-ay)
-         (if rax-use-nat-anchor?
-             (l2-interior-offset ctx
-                                 (+ 4.0 (* SC2-TERRAN-FACILITY-STEP-X (modulo rax-nat-idx 2)))
-                                 (* SC2-TERRAN-FACILITY-STEP-Y (quotient rax-nat-idx 2))
-                                 nat-x nat-y)
-             (l2-interior-offset ctx
-                                 (+ 5.0 (* SC2-TERRAN-FACILITY-STEP-X (modulo rax-idx 2)))
-                                 (* SC2-TERRAN-FACILITY-STEP-Y (quotient rax-idx 2)))))
-       (l2-emit-build-verified! ctx 'barracks rax-ax rax-ay))
+             (or (not (and (>= frame (SC2-SECONDS->FRAMES 210.0)) (l2-terran-need-factory1-now? ctx)))
+                 (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'barracks)) (sc2-min-cost 'factory)))
+             (not (and live-game? (eq? effective-enemy-race 'Zerg) (< frame (SC2-SECONDS->FRAMES 120.0))
+                       (< (l2-building-present-or-pending-count ctx 'supply-depot) 2)))
+             (or (not live-game?) terran-early-rush-2nd-rax? (>= cur-rax-total 2)
+                 (>= frame (SC2-SECONDS->FRAMES 160.7)) (>= cur-depot-total-for-rax 2)
+                 (>= (l2-ctx-minerals ctx) (+ (sc2-min-cost 'barracks) (sc2-min-cost 'supply-depot))))
+             (l2-save-cancel-rebuild-ready? ctx 'barracks 60)
+             (or terran-early-rush-2nd-rax? terran-wall-rax1-need-addon-rax2? brain-sched-rax-now?
+                 (and live-game? (memq 'factory (l2-ctx-bldg-types ctx)) (>= (l2-ctx-minerals ctx) 350) ; pro-data: midgame Rax surplus
+                      (not (memq (l2-ctx-prio-saving-for-sym ctx) '(command-center orbital-command))))
+                 (l2-can-spend-by-priority? ctx 'barracks 'production-scaling))
+             (>= (length barracks-list) 1)
+             (or (< cur-rax-total 2)
+                 (and brain-sched-rax-now? (>= (l2-ctx-minerals ctx) (* 2 (sc2-min-cost 'barracks))))
+                 (brain-allows-spend? 'barracks (sc2-min-cost 'barracks)))
+             (or (not live-game?)
+                 (not (or (member '(train siege-tank) (l2-ctx-prio-scheduled-actions ctx))
+                          (and (memq effective-enemy-race '(Terran Protoss))
+                               (memq 'factory-techlab ready-bldg-types) (= cur-tank-cnt-p2 0)
+                               (>= (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank)))))
+                 (not (memq 'factory ready-bldg-types))
+                 (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'barracks)) (sc2-min-cost 'siege-tank)))
+             (or (not live-game?)
+                 (not (and (eq? (l2-ctx-prio-saving-for-sym ctx) 'orbital-command)
+                           (= (l2-cur-ally-canon-bldg-count ctx 'orbital-command) 0)
+                           (memq 'barracks ready-bldg-types) (not under-base-attack?) (<= live-enemy-threat-supply 2.0)))
+                 (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'barracks)) (sc2-min-cost 'orbital-command)))
+             (or (not live-game?) (< (length barracks-list) 2) brain-sched-rax-now?
+                 (< (hash-ref open-prod-slots 'barracks 0) 2) (>= (l2-ctx-minerals ctx) 350)) ; pro-data: Rax queue overflow
+             (< cur-rax-total desired-barracks)
+             (or terran-early-rush-2nd-rax? terran-wall-rax1-need-addon-rax2? brain-sched-rax-now?
+                 (memq 'factory (l2-ctx-bldg-types ctx))
+                 (< (l2-ctx-gas ctx) (sc2-gas-cost 'factory))
+                 (>= (l2-ctx-minerals ctx) SC2-SURPLUS-MINERAL-BANK-THRESHOLD))
+             (if (or terran-early-rush-2nd-rax? terran-wall-rax1-need-addon-rax2? brain-sched-rax-now?)
+                 (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'barracks))
+                     (if terran-early-rush-2nd-rax?
+                         (max (l2-ctx-hard-supply-lockout-reserve-min ctx)
+                              (if (> (hash-ref open-prod-slots 'barracks 0) 0) (sc2-min-cost 'marine) 0))
+                         (+ (if (memq (l2-ctx-prio-saving-for-sym ctx) '(command-center orbital-command))
+                                reserved-expansion-minerals 0)
+                            (l2-ctx-hard-supply-lockout-reserve-min ctx))))
+                 (and (>= (- (l2-ctx-minerals ctx)
+                             (+ reserved-expansion-minerals
+                                (max terran-worker-min-floor (if (<= cur-rax-total 1) 100 terran-core-prod-reserve-min))))
+                          (sc2-min-cost 'barracks))
+                      (l2-non-combat-min-ok? ctx (sc2-min-cost 'barracks) 'barracks))))
+    (define rax-idx (length barracks-list))
+    (define rax-fail-streak
+      (let* ([tbl (and live-game? (refractory-cooldown-tracker? cd-tracker) (refractory-cooldown-tracker-table cd-tracker))]
+             [le (and (hash? tbl) (hash-ref tbl (fast-build-issue-lock-key 'barracks) #f))])
+        (if (and (pair? le) (>= (length le) 3)) (caddr le) 0)))
+    (define rax-use-nat-anchor?
+      (and live-game? (>= rax-idx 3) (>= (length ccs) 2) (not under-base-attack?)
+           (or (> rax-fail-streak 0)
+               (>= (count (lambda (b) (and (hash? b) (<= (dist2d base-x base-y (hash-ref b 'x -999.0) (hash-ref b 'y -999.0)) 14.0)))
+                          ally-bldgs) 10))))
+    (define-values (rax-ax rax-ay)
+      (if rax-use-nat-anchor?
+          (let ([ni (max 0 (- rax-idx 3))])
+            (l2-interior-offset ctx (+ 4.0 (* SC2-TERRAN-FACILITY-STEP-X (modulo ni 2)))
+                                (* SC2-TERRAN-FACILITY-STEP-Y (quotient ni 2)) nat-x nat-y))
+          (l2-interior-offset ctx (+ 5.0 (* SC2-TERRAN-FACILITY-STEP-X (modulo rax-idx 2)))
+                              (* SC2-TERRAN-FACILITY-STEP-Y (quotient rax-idx 2)))))
+    (l2-emit-build-verified! ctx 'barracks rax-ax rax-ay))
+  ;; Barracks Reactor
   (define bare-rax-for-rx (l2-grounded-bare-facility ctx 'barracks 'barracks-reactor))
   (define cur-rax-reactor-cnt
-       (+ (count (lambda (t) (memq t '(barracks-reactor reactor))) (l2-ctx-bldg-types ctx))
-          (order-ledger-pending-count-for-type oledger 'barracks-reactor frame)))
-  (when (and (not terran-saving-for-expand?)
-                (not (l2-terran-protect-oc1-min? ctx))
-                (not (and l85-tvp-proxy-mode? (not l85-tvp-proxy-aa-ready?)))
-                (not (and l85-tvz-rush-tank-mode? (< cur-tank-cnt-p2 2)))
-                (terran-factory1-gas-ok? (sc2-gas-cost 'barracks-reactor))
-                (not (tvt-reaper-defer-gas-for-tank1? (sc2-gas-cost 'barracks-reactor)))
-                (not terran-early-rush-defer-rax-addon?)
-                (>= (length barracks-list) 2)
-                bare-rax-for-rx
-                (l2-starport-escrow-ok? ctx (sc2-min-cost 'barracks-reactor) (sc2-gas-cost 'barracks-reactor))
-                (if (and live-game? (memq 'factory (l2-ctx-bldg-types ctx)) (>= (length barracks-list) 3))
-                    (< cur-rax-reactor-cnt (max 1 (- (length barracks-list) desired-rax-techlabs)))
-                    (not (l2-building-present-or-pending? ctx 'barracks-reactor #t)))
-                (or (not live-game?) (> (hash-ref open-prod-slots 'barracks 0) 0))
-                (>= (l2-ctx-minerals ctx) (sc2-min-cost 'barracks-reactor))
-                (>= (l2-ctx-gas ctx) (sc2-gas-cost 'barracks-reactor))
-                (l2-non-combat-min-ok? ctx (sc2-min-cost 'barracks-reactor) 'barracks-reactor)
-                (l2-non-combat-gas-ok? ctx (sc2-gas-cost 'barracks-reactor) 'barracks-reactor)
-                (facility-safe-for-addon? bare-rax-for-rx)
-                (l2-addon-retry-ready? ctx bare-rax-for-rx 'barracks-reactor)
-                (or (not live-game?)
-                    (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt)
-                                               (list 'terran-addon-emit (hash-ref bare-rax-for-rx 'id 304) 'barracks-reactor)
-                                               frame
-                                               36)))
-       (define rrx (safe-coord (+ (hash-ref bare-rax-for-rx 'x (+ base-x 8.5)) SC2-TERRAN-ADDON-OFFSET-X) (+ base-x 11.0)))
-       (define rry (safe-coord (+ (hash-ref bare-rax-for-rx 'y (+ base-y 4.0)) SC2-TERRAN-ADDON-OFFSET-Y) (+ base-y 3.5)))
-       (l2-recall-building-group! ctx 5)
-       (l2-emit! ctx (list 'build 'barracks-reactor rrx rry))
-       (l2-addon-record-emit! ctx bare-rax-for-rx 'barracks-reactor)
-       (set-add! claimed-addon-fac-ids (hash-ref bare-rax-for-rx 'id 304))
-       (order-ledger-record-issued! oledger (hash-ref bare-rax-for-rx 'id 304) 'build 'barracks-reactor rrx rry frame)
-       (set-l2-ctx-bldg-types! ctx (cons 'barracks-reactor (l2-ctx-bldg-types ctx)))
-       (when live-game?
-         (hash-set! open-prod-slots 'barracks (max 0 (sub1 (hash-ref open-prod-slots 'barracks 0)))))
-       (l2-spend-resources-and-supply! ctx (sc2-min-cost 'barracks-reactor) (sc2-gas-cost 'barracks-reactor) 0))
-  (define has-fac-techlab-any?
-       (l2-building-present-or-pending? ctx 'factory-techlab #t))
+    (+ (count (lambda (t) (memq t '(barracks-reactor reactor))) (l2-ctx-bldg-types ctx))
+       (order-ledger-pending-count-for-type oledger 'barracks-reactor frame)))
+  (when (and bare-rax-for-rx
+             (not terran-saving-for-expand?) (not (l2-terran-protect-oc1-min? ctx))
+             (not (and l85-tvp-proxy-mode? (not l85-tvp-proxy-aa-ready?)))
+             (not (and l85-tvz-rush-tank-mode? (< cur-tank-cnt-p2 2)))
+             (terran-factory1-gas-ok? (sc2-gas-cost 'barracks-reactor))
+             (not (tvt-reaper-defer-gas-for-tank1? (sc2-gas-cost 'barracks-reactor)))
+             (not terran-early-rush-defer-rax-addon?)
+             (>= (length barracks-list) 2)
+             (brain-allows-spend? 'barracks-reactor (sc2-min-cost 'barracks-reactor) (sc2-gas-cost 'barracks-reactor))
+             (if (and live-game? (memq 'factory (l2-ctx-bldg-types ctx)) (>= (length barracks-list) 3))
+                 (< cur-rax-reactor-cnt (max 1 (- (length barracks-list) desired-rax-techlabs)))
+                 (not (l2-building-present-or-pending? ctx 'barracks-reactor #t)))
+             (or (not live-game?) (> (hash-ref open-prod-slots 'barracks 0) 0))
+             (>= (l2-ctx-minerals ctx) (sc2-min-cost 'barracks-reactor))
+             (>= (l2-ctx-gas ctx) (sc2-gas-cost 'barracks-reactor))
+             (l2-non-combat-min-ok? ctx (sc2-min-cost 'barracks-reactor) 'barracks-reactor)
+             (l2-non-combat-gas-ok? ctx (sc2-gas-cost 'barracks-reactor) 'barracks-reactor))
+    (l2-terran-try-attach-addon! ctx bare-rax-for-rx 'barracks-reactor 'barracks 5 304 8.5 4.0))
+  ;; Factory TechLab & Factory Reactor
+  (define has-fac-techlab-any? (l2-building-present-or-pending? ctx 'factory-techlab #t))
   (define cur-fac-techlab-cnt
-       (+ (count (lambda (t) (eq? t 'factory-techlab)) (l2-ctx-bldg-types ctx))
-          (order-ledger-pending-count-for-type oledger 'factory-techlab frame)))
-  ;; L34-P0-3 (`#02` TvT 4 vs 9 Tanks): Scale `desired-fac-techlabs` with Factories (`<= 3`)
-  ;; in TvT/TvP and give Factory #2 TechLab priority in TvT so Factory #2 never sits bare!
+    (+ (count (lambda (t) (eq? t 'factory-techlab)) (l2-ctx-bldg-types ctx))
+       (order-ledger-pending-count-for-type oledger 'factory-techlab frame)))
   (define desired-fac-techlabs
-       (cond
-         [(and live-game? (memq effective-enemy-race '(Terran Protoss)))
-          (min 3 (max 1 (length factories-list)))]
-         [(and live-game? (>= (length factories-list) 2)) 2]
-         [else 1]))
+    (cond [(and live-game? (memq effective-enemy-race '(Terran Protoss))) (min 3 (max 1 (length factories-list)))]
+          [(and live-game? (>= (length factories-list) 2)) 2]
+          [else 1]))
   (define bare-fac-for-tl (l2-grounded-bare-facility ctx 'factory 'factory-techlab))
-  ;; W18-P0-3-rt + L52 (`#14`, `#77 TvT VeTerran`):
-  ;; In TvT, ALWAYS attach FactoryTechLab immediately upon Factory #1 completion (before WidowMine
-  ;; or Starport escrow, even when `total-workers < 22`), moving SiegeTank #1 from `4:55 -> ~3:45`!
-  ;; Loop 68B: Once Hellion #1 is out in TvT, unlock Factory #1 TechLab immediately even under
-  ;; Reaper swarm override (`0` Hellions still trains Hellion #1 first before TechLab!).
+  (define defer-fac-tl-for-sp1?
+    (and live-game? (memq 'factory ready-bldg-types) (= cur-sp-total 0)
+         (not terran-cannon-breakout-mode?) (not early-survival-crisis?) (not under-base-attack?)
+         (>= (l2-ctx-minerals ctx) (sc2-min-cost 'starport))
+         (< (l2-ctx-gas ctx) (sc2-gas-cost 'starport))
+         (>= (l2-ctx-gas ctx) (- (sc2-gas-cost 'starport) (sc2-gas-cost 'factory-techlab)))))
+  (define starport-escrow-active?
+    (or (eq? (l2-ctx-active-escrow-sym ctx) 'starport) defer-fac-tl-for-sp1?))
   (define tvt-reaper-fac-tl-unlock?
-    (and live-game?
-         (eq? effective-enemy-race 'Terran)
-         (not has-fac-techlab-any?)
+    (and live-game? (eq? effective-enemy-race 'Terran) (not has-fac-techlab-any?)
          (>= (+ (l2-unit-count ctx 'hellion) (l2-unit-count ctx 'hellbat)) 1)))
   (define tvt-first-fac-tl-now?
-    (and live-game?
-         (eq? effective-enemy-race 'Terran)
-         (not has-fac-techlab-any?)
+    (and live-game? (eq? effective-enemy-race 'Terran) (not has-fac-techlab-any?)
          (or (not p2-reaper-or-ling-swarm-override?) tvt-reaper-fac-tl-unlock?)
-         (not (l2-holding-for-first-starport? ctx))
+         (not starport-escrow-active?)
          (not (eq? (l2-ctx-prio-saving-for-sym ctx) 'command-center))))
   (define l85-tvp-proxy-defer-fac-tl?
     (and l85-tvp-proxy-mode?
-         (or (= cur-sp-total 0)
-             (and (not l85-cyclone-needs-techlab?)
-                  (< (l2-unit-count ctx 'cyclone) 2)))))
+         (or (= cur-sp-total 0) (and (not l85-cyclone-needs-techlab?) (< (l2-unit-count ctx 'cyclone) 2)))))
   (define l85-tvp-proxy-fac-tl-urgent?
-    (and l85-tvp-proxy-mode?
-         l85-cyclone-needs-techlab?
-         (>= cur-sp-total 1)
-         (not has-fac-techlab-any?)))
+    (and l85-tvp-proxy-mode? l85-cyclone-needs-techlab? (>= cur-sp-total 1) (not has-fac-techlab-any?)))
   (define l85-tvz-rush-fac-tl-urgent?
-    (and l85-tvz-rush-tank-mode?
-         (not has-fac-techlab-any?)
-         (< cur-tank-cnt-p2 2)
-         (not p2-reaper-or-ling-swarm-override?)))
+    (and l85-tvz-rush-tank-mode? (not has-fac-techlab-any?) (< cur-tank-cnt-p2 2) (not p2-reaper-or-ling-swarm-override?)))
+  (define fac-tl-urgent-any? (or tvt-first-fac-tl-now? l85-tvp-proxy-fac-tl-urgent? l85-tvz-rush-fac-tl-urgent?))
   (define first-fac-tl-priority-now?
-       (and (not has-fac-techlab-any?)
-            (not l85-tvp-proxy-defer-fac-tl?)
-            (or tvt-first-fac-tl-now?
-                l85-tvp-proxy-fac-tl-urgent?
-                l85-tvz-rush-fac-tl-urgent?
-                (and (>= total-workers 22)
-                     (not (l2-holding-for-first-starport? ctx)))
-                under-base-attack?
-                early-survival-crisis?
-                terran-early-proxy-or-marauder-pressure?
-                (>= (l2-ctx-gas ctx) 100)
-                (eq? (l2-ctx-prio-saving-for-sym ctx) 'factory-techlab)
-                (member '(build factory-techlab) (l2-ctx-prio-scheduled-actions ctx)))))
+    (and (not has-fac-techlab-any?) (not l85-tvp-proxy-defer-fac-tl?)
+         (or fac-tl-urgent-any?
+             (and (>= total-workers 22) (not starport-escrow-active?)) ; pro-data: 1-1-1 Factory TL worker timing
+             under-base-attack? early-survival-crisis? terran-early-proxy-or-marauder-pressure?
+             (>= (l2-ctx-gas ctx) (sc2-gas-cost 'starport))
+             (l2-brain-wants-sym? ctx 'factory-techlab '(build factory-techlab)))))
   (define tvt-second-fac-tl-priority-now?
-       (and live-game?
-            (eq? effective-enemy-race 'Terran)
-            (>= (length factories-list) 2)
-            (< cur-fac-techlab-cnt desired-fac-techlabs)
-            bare-fac-for-tl
-            (>= total-workers 22)
-            (not (eq? (l2-ctx-prio-saving-for-sym ctx) 'command-center))))
-  (define fac-tl-claimed? #f)
-  (when (and (or (not p2-reaper-or-ling-swarm-override?) tvt-reaper-fac-tl-unlock?)
-                (not l85-tvp-proxy-defer-fac-tl?)
-                (not (l2-terran-protect-oc1-min? ctx))
-                (not (and p2-fast-rush-override?
-                          (not tvt-first-fac-tl-now?)
-                          (not l85-tvp-proxy-fac-tl-urgent?)
-                          (not l85-tvz-rush-fac-tl-urgent?)
-                          (<= (length factories-list) 1)
-                          (< (l2-ctx-gas ctx) 100)))
-                (or (not terran-saving-for-expand?)
-                    terran-cannon-breakout-mode?
-                    l85-tvp-proxy-fac-tl-urgent?
-                    l85-tvz-rush-fac-tl-urgent?
-                    (and tvt-first-fac-tl-now? (>= (length ccs) 2))
-                    (and (or first-fac-tl-priority-now? tvt-second-fac-tl-priority-now?)
-                         (>= (length ccs) 2)
-                         (>= total-workers 22)
-                         (not (memq (l2-ctx-prio-saving-for-sym ctx) '(command-center orbital-command)))))
-                bare-fac-for-tl
-                (or terran-cannon-breakout-mode?
-                    first-fac-tl-priority-now?
-                    tvt-second-fac-tl-priority-now?
-                    (l2-starport-escrow-ok? ctx (sc2-min-cost 'factory-techlab) (sc2-gas-cost 'factory-techlab)))
-                (< cur-fac-techlab-cnt desired-fac-techlabs)
-                (or (not live-game?) (> (hash-ref open-prod-slots 'factory 0) 0))
-                (>= (l2-ctx-minerals ctx)
-                    (+ (sc2-min-cost 'factory-techlab)
-                       (if (and terran-early-proxy-or-marauder-pressure?
-                                (not tvt-first-fac-tl-now?)
-                                (not l85-tvp-proxy-fac-tl-urgent?)
-                                (not l85-tvz-rush-fac-tl-urgent?)
-                                (> (hash-ref open-prod-slots 'barracks 0) 0))
-                           (sc2-min-cost 'marine)
-                           0)))
-                (>= (l2-ctx-gas ctx) (sc2-gas-cost 'factory-techlab))
-                (or terran-cannon-breakout-mode?
-                    tvt-first-fac-tl-now?
-                    l85-tvp-proxy-fac-tl-urgent?
-                    l85-tvz-rush-fac-tl-urgent?
-                    (and (or first-fac-tl-priority-now? tvt-second-fac-tl-priority-now?) (>= total-workers 22))
-                    (and (l2-non-combat-min-ok? ctx (sc2-min-cost 'factory-techlab) 'factory-techlab)
-                         (l2-non-combat-gas-ok? ctx (sc2-gas-cost 'factory-techlab) 'factory-techlab)))
-                (facility-safe-for-addon? bare-fac-for-tl)
-                (l2-addon-retry-ready? ctx bare-fac-for-tl 'factory-techlab)
-                (or (not live-game?)
-                    (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt)
-                                               (list 'terran-addon-emit (hash-ref bare-fac-for-tl 'id 305) 'factory-techlab)
-                                               frame
-                                               36)))
-       (set! fac-tl-claimed? #t)
-       (define ftx (safe-coord (+ (hash-ref bare-fac-for-tl 'x (+ base-x 6.0)) SC2-TERRAN-ADDON-OFFSET-X) (+ base-x 8.5)))
-       (define fty (safe-coord (+ (hash-ref bare-fac-for-tl 'y (+ base-y 3.5)) SC2-TERRAN-ADDON-OFFSET-Y) (+ base-y 3.0)))
-       (l2-recall-building-group! ctx 6)
-       (l2-emit! ctx (list 'build 'factory-techlab ftx fty))
-       (l2-addon-record-emit! ctx bare-fac-for-tl 'factory-techlab)
-       (set-add! claimed-addon-fac-ids (hash-ref bare-fac-for-tl 'id 305))
-       (order-ledger-record-issued! oledger (hash-ref bare-fac-for-tl 'id 305) 'build 'factory-techlab ftx fty frame)
-       (set-l2-ctx-bldg-types! ctx (cons 'factory-techlab (l2-ctx-bldg-types ctx)))
-       (set! has-fac-techlab-any? #t)
-       (set! cur-fac-techlab-cnt (add1 cur-fac-techlab-cnt))
-       (when live-game?
-         (hash-set! open-prod-slots 'factory (max 0 (sub1 (hash-ref open-prod-slots 'factory 0)))))
-       (l2-spend-resources-and-supply! ctx (sc2-min-cost 'factory-techlab) (sc2-gas-cost 'factory-techlab) 0))
+    (and live-game? (eq? effective-enemy-race 'Terran) (>= (length factories-list) 2)
+         (< cur-fac-techlab-cnt desired-fac-techlabs) bare-fac-for-tl
+         (>= total-workers 22) ; pro-data: TvT 2nd Factory TL worker threshold
+         (not (eq? (l2-ctx-prio-saving-for-sym ctx) 'command-center))))
+  (when (and bare-fac-for-tl
+             (not defer-fac-tl-for-sp1?)
+             (or (not p2-reaper-or-ling-swarm-override?) tvt-reaper-fac-tl-unlock?)
+             (not l85-tvp-proxy-defer-fac-tl?)
+             (not (l2-terran-protect-oc1-min? ctx))
+             (not (and p2-fast-rush-override? (not fac-tl-urgent-any?)
+                       (<= (length factories-list) 1) (< (l2-ctx-gas ctx) (sc2-gas-cost 'factory))))
+             (or (not terran-saving-for-expand?) terran-cannon-breakout-mode?
+                 l85-tvp-proxy-fac-tl-urgent? l85-tvz-rush-fac-tl-urgent?
+                 (and tvt-first-fac-tl-now? (>= (length ccs) 2))
+                 (and (or first-fac-tl-priority-now? tvt-second-fac-tl-priority-now?)
+                      (>= (length ccs) 2) (>= total-workers 22) ; pro-data: 2-base Factory TL threshold
+                      (not (memq (l2-ctx-prio-saving-for-sym ctx) '(command-center orbital-command)))))
+             (or terran-cannon-breakout-mode? first-fac-tl-priority-now? tvt-second-fac-tl-priority-now?
+                 (brain-allows-spend? 'factory-techlab (sc2-min-cost 'factory-techlab) (sc2-gas-cost 'factory-techlab)))
+             (< cur-fac-techlab-cnt desired-fac-techlabs)
+             (or (not live-game?) (> (hash-ref open-prod-slots 'factory 0) 0))
+             (>= (l2-ctx-minerals ctx)
+                 (+ (sc2-min-cost 'factory-techlab)
+                    (if (and terran-early-proxy-or-marauder-pressure? (not fac-tl-urgent-any?)
+                             (> (hash-ref open-prod-slots 'barracks 0) 0))
+                        (sc2-min-cost 'marine) 0)))
+             (>= (l2-ctx-gas ctx) (sc2-gas-cost 'factory-techlab))
+             (or terran-cannon-breakout-mode? fac-tl-urgent-any?
+                 (and (or first-fac-tl-priority-now? tvt-second-fac-tl-priority-now?) (>= total-workers 22)) ; pro-data: Factory TL worker threshold
+                 (and (l2-non-combat-min-ok? ctx (sc2-min-cost 'factory-techlab) 'factory-techlab)
+                      (l2-non-combat-gas-ok? ctx (sc2-gas-cost 'factory-techlab) 'factory-techlab)))
+             (l2-terran-try-attach-addon! ctx bare-fac-for-tl 'factory-techlab 'factory 6 305 6.0 3.5))
+    (set! has-fac-techlab-any? #t)
+    (set! cur-fac-techlab-cnt (add1 cur-fac-techlab-cnt)))
   (define bare-fac-for-rx (l2-grounded-bare-facility ctx 'factory 'factory-reactor))
-  (when (and (not terran-saving-for-expand?)
-                (not tvt-second-fac-tl-priority-now?)
-                bare-fac-for-rx
-                has-fac-techlab-any?
-                (l2-plan-wants-now? ctx 'factory-reactor)
-                (not (l2-building-present-or-pending? ctx 'factory-reactor #t))
-                (>= (- (l2-ctx-minerals ctx) (l2-brain-worker-reserve-min ctx 'factory-reactor))
-                    (sc2-min-cost 'factory-reactor))
-                (>= (l2-ctx-gas ctx) (sc2-gas-cost 'factory-reactor))
-                (facility-safe-for-addon? bare-fac-for-rx)
-                (l2-addon-retry-ready? ctx bare-fac-for-rx 'factory-reactor)
-                (or (not live-game?)
-                    (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt)
-                                               (list 'terran-addon-emit (hash-ref bare-fac-for-rx 'id 307) 'factory-reactor)
-                                               frame
-                                               36)))
-       (define frx (safe-coord (+ (hash-ref bare-fac-for-rx 'x (+ base-x 6.0)) SC2-TERRAN-ADDON-OFFSET-X) (+ base-x 8.5)))
-       (define fry (safe-coord (+ (hash-ref bare-fac-for-rx 'y (+ base-y 3.5)) SC2-TERRAN-ADDON-OFFSET-Y) (+ base-y 3.0)))
-       (l2-recall-building-group! ctx 6)
-       (l2-emit! ctx (list 'build 'factory-reactor frx fry))
-       (l2-addon-record-emit! ctx bare-fac-for-rx 'factory-reactor)
-       (set-add! claimed-addon-fac-ids (hash-ref bare-fac-for-rx 'id 307))
-       (order-ledger-record-issued! oledger (hash-ref bare-fac-for-rx 'id 307) 'build 'factory-reactor frx fry frame)
-       (set-l2-ctx-bldg-types! ctx (cons 'factory-reactor (l2-ctx-bldg-types ctx)))
-       (l2-spend-resources-and-supply! ctx (sc2-min-cost 'factory-reactor) (sc2-gas-cost 'factory-reactor) 0))
-  ;; Loop 75 B3: At >= 7:30 (`10080f`), peaceful, after +1 Infantry Weapons is started/done,
-  ;; waive the 300M core-prod reserve on cash-funded Armory (150M/100G) so +2/+3 upgrades unlock
-  ;; cleanly with ZERO early 2-base Armory greed (< 7:30 stays 100% untouched!).
+  (when (and bare-fac-for-rx has-fac-techlab-any?
+             (not terran-saving-for-expand?) (not tvt-second-fac-tl-priority-now?)
+             (l2-plan-wants-now? ctx 'factory-reactor)
+             (not (l2-building-present-or-pending? ctx 'factory-reactor #t))
+             (>= (- (l2-ctx-minerals ctx) (l2-brain-worker-reserve-min ctx 'factory-reactor)) (sc2-min-cost 'factory-reactor))
+             (>= (l2-ctx-gas ctx) (sc2-gas-cost 'factory-reactor)))
+    (l2-terran-try-attach-addon! ctx bare-fac-for-rx 'factory-reactor 'factory 6 307 6.0 3.5 #:decrement-slot? #f))
+  ;; Armory & Drilling Claws
   (define terran-late-armory-for-upg2?
-    (and live-game?
-         (>= frame 10080)
-         (not under-base-attack?)
-         (not early-survival-crisis?)
+    (and live-game? (>= frame (SC2-SECONDS->FRAMES 450.0)) (not under-base-attack?) (not early-survival-crisis?)
          (memq 'engineering-bay (l2-ctx-bldg-types ctx))
-         (not (l2-upgrade-needed? ctx 'terran-infantry-weapons-1))
-         (>= live-army-supply 18)))
+         (not (l2-upgrade-needed? ctx 'terran-infantry-weapons-1)) (>= live-army-supply 18)))
   (when (and (or (not terran-saving-for-expand?) endgame-corner-hunt? enemy-capital-air?)
-                (not (and crisis-tech-upgrade-deferral? (not enemy-capital-air?)))
-                (not (and l85-tvp-proxy-mode? (not enemy-capital-air?) (not l85-tvp-proxy-aa-ready?)))
-                (not (and l85-tvz-rush-tank-mode? (not enemy-capital-air?) (< cur-tank-cnt-p2 2)))
-                (or (not urgent-combat-or-intel-need?) endgame-corner-hunt? enemy-capital-air? (>= (l2-ctx-minerals ctx) 400))
-                (memq 'factory ready-bldg-types))
-       (when (and (not (l2-building-present-or-pending? ctx 'armory))
-                  (l2-save-cancel-rebuild-ready? ctx 'armory 60)
-                  (or enemy-capital-air?
-                      (l2-starport-escrow-ok? ctx (sc2-min-cost 'armory) (sc2-gas-cost 'armory)))
-                  (or (not live-game?)
-                      enemy-capital-air?
-                      (and (memq 'engineering-bay (l2-ctx-bldg-types ctx))
-                           (>= live-army-supply 18)))
-                  (or enemy-capital-air? terran-late-armory-for-upg2? (l2-plan-wants-now? ctx 'armory) (>= eff-phase-supply 52))
-                  (>= (- (l2-ctx-minerals ctx)
-                         (if (or enemy-capital-air? terran-late-armory-for-upg2?) 0 terran-core-prod-reserve-min))
-                      (sc2-min-cost 'armory))
-                  (>= (l2-ctx-gas ctx) (sc2-gas-cost 'armory)))
-         (let-values ([(armx army) (l2-interior-offset ctx 5.0 4.0)])
-           (l2-emit-build-verified!
-            ctx 'armory armx army
-            #:bypass-escrow?
-            (and terran-late-armory-for-upg2?
-                 (not (memq (l2-ctx-active-escrow-sym ctx)
-                            '(command-center orbital-command starport)))))))
-       ;; In SC2 LotV, Drilling Claws requires BOTH Factory TechLab AND Armory!
-       (when (and (not crisis-tech-upgrade-deferral?)
-                  (if live-game?
-                      (and (memq 'factory-techlab ready-bldg-types)
-                           (memq 'armory ready-bldg-types)
-                           (>= (l2-unit-count ctx 'widow-mine) 2))
-                      #t)
-                  (l2-upgrade-needed? ctx 'drilling-claws))
-         (l2-emit-research-verified! ctx 'drilling-claws)))
+             (not (and crisis-tech-upgrade-deferral? (not enemy-capital-air?)))
+             (not (and l85-tvp-proxy-mode? (not enemy-capital-air?) (not l85-tvp-proxy-aa-ready?)))
+             (not (and l85-tvz-rush-tank-mode? (not enemy-capital-air?) (< cur-tank-cnt-p2 2)))
+             (or (not urgent-combat-or-intel-need?) endgame-corner-hunt? enemy-capital-air?
+                 (>= (l2-ctx-minerals ctx) (sc2-min-cost 'command-center)))
+             (memq 'factory ready-bldg-types))
+    (define waive-armory-escrow?
+      (and terran-late-armory-for-upg2?
+           (not (memq (l2-ctx-active-escrow-sym ctx) '(command-center orbital-command starport)))))
+    (when (and (not (l2-building-present-or-pending? ctx 'armory))
+               (l2-save-cancel-rebuild-ready? ctx 'armory 60)
+               (or enemy-capital-air? waive-armory-escrow?
+                   (brain-allows-spend? 'armory (sc2-min-cost 'armory) (sc2-gas-cost 'armory)))
+               (or (not live-game?) enemy-capital-air?
+                   (and (memq 'engineering-bay (l2-ctx-bldg-types ctx)) (>= live-army-supply 18)))
+               (or enemy-capital-air? terran-late-armory-for-upg2? (l2-plan-wants-now? ctx 'armory) (>= eff-phase-supply 52))
+               (>= (- (l2-ctx-minerals ctx) (if (or enemy-capital-air? terran-late-armory-for-upg2?) 0 terran-core-prod-reserve-min))
+                   (sc2-min-cost 'armory))
+               (>= (l2-ctx-gas ctx) (sc2-gas-cost 'armory)))
+      (let-values ([(armx army) (l2-interior-offset ctx 5.0 4.0)])
+        (l2-emit-build-verified! ctx 'armory armx army #:bypass-escrow? waive-armory-escrow?)))
+    (when (and (not crisis-tech-upgrade-deferral?)
+               (or (not live-game?)
+                   (and (memq 'factory-techlab ready-bldg-types) (memq 'armory ready-bldg-types)
+                        (>= (l2-unit-count ctx 'widow-mine) 2)))
+               (l2-upgrade-needed? ctx 'drilling-claws))
+      (l2-emit-research-verified! ctx 'drilling-claws)))
+  ;; Engineering Bay & Missile Turret
   (define need-emergency-ebay-or-turret?
-       (or (enemy-tech-observation-requires-detection? tech-obs)
-           (enemy-tech-observation-requires-anti-air? tech-obs)))
-  (define brain-sched-ebay-now?
-    (and live-game?
-         (let ([md (l2-ctx-macro-decision ctx)])
-           (and (macro-brain-decision? md)
-                (or (eq? (l2-ctx-prio-saving-for-sym ctx) 'engineering-bay)
-                    (memq 'engineering-bay (macro-brain-decision-scheduled-ids md)))))))
+    (or (enemy-tech-observation-requires-detection? tech-obs)
+        (enemy-tech-observation-requires-anti-air? tech-obs)))
+  (define brain-sched-ebay-now? (l2-brain-wants-sym? ctx 'engineering-bay))
   (define proactive-ebay1-vs-gas-blocked-sp?
     (and live-game? (= (l2-building-present-or-pending-count ctx 'engineering-bay) 0)
          (>= (length ccs) 2) (memq 'factory ready-bldg-types) (>= eff-phase-supply 40)
          (eq? (l2-ctx-prio-saving-for-sym ctx) 'starport) (< (l2-ctx-gas ctx) (sc2-gas-cost 'starport))))
-  (when (and (not terran-saving-for-expand?)
-                (not terran-saving-for-orbital?)
-                (or need-emergency-ebay-or-turret?
-                    proactive-ebay1-vs-gas-blocked-sp?
-                    (not (l2-brain-reserves-for-higher? ctx 'engineering-bay (sc2-min-cost 'engineering-bay))))
-                (or need-emergency-ebay-or-turret?
-                    (not (and l85-tvp-proxy-mode? (not l85-tvp-proxy-aa-ready?))))
-                ;; Loop 82B: On east-facing spawns where wall Barracks #1 is add-on blocked,
-                ;; never let non-emergency EngineeringBay jump ahead of add-on-clear in-base Barracks #2!
-                (or need-emergency-ebay-or-turret?
-                    (not terran-wall-rax1-need-addon-rax2?)
-                    (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'engineering-bay)) (sc2-min-cost 'barracks)))
-                (or (not live-game?)
-                    (memq 'barracks ready-bldg-types))
-                (or (not urgent-combat-or-intel-need?)
-                    need-emergency-ebay-or-turret?
-                    (and (l2-non-combat-min-ok? ctx (sc2-min-cost 'engineering-bay) 'engineering-bay)
-                         (>= (l2-ctx-minerals ctx) 250)))
-                (or need-emergency-ebay-or-turret?
-                    brain-sched-ebay-now?
-                    (l2-plan-wants-now? ctx 'engineering-bay)
-                    (l2-plan-wants-now? ctx 'missile-turret)
-                    (memq 'starport ready-bldg-types)
-                    (and live-game?
-                         (>= (length ccs) 2)
-                         (memq 'factory ready-bldg-types)
-                         (>= eff-phase-supply 40)))
-                (>= (l2-ctx-minerals ctx) (sc2-min-cost 'engineering-bay)))
-      (define cur-ebay-cnt (l2-building-present-or-pending-count ctx 'engineering-bay))
-      (define desired-ebay-cnt
-        (if (and live-game?
-                 (not under-base-attack?)
-                 (not early-survival-crisis?)
-                 (>= (length ccs) 2)
-                 (>= eff-phase-supply 56)
-                 (memq 'engineering-bay ready-bldg-types)
-                 (or (memq 'armory ready-bldg-types)
-                     (>= (l2-ctx-minerals ctx) 350)))
-            2
-            1))
-      (when (and (< cur-ebay-cnt desired-ebay-cnt)
-                 (l2-save-cancel-rebuild-ready? ctx 'engineering-bay 60)
-                 ;; W6-P0-3-rt: Non-emergency Engineering Bay yields to Factory #1 when 100G banked
-                 (or need-emergency-ebay-or-turret?
-                     (not (l2-terran-need-factory1-now? ctx))
-                     (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'engineering-bay)) (sc2-min-cost 'factory)))
-                 (or need-emergency-ebay-or-turret?
-                     (l2-non-combat-min-ok? ctx (sc2-min-cost 'engineering-bay) 'engineering-bay))
-                 (>= (- (l2-ctx-minerals ctx)
-                        (cond
-                          [need-emergency-ebay-or-turret? 0]
-                          [(and (= cur-ebay-cnt 0)
-                                (or brain-sched-ebay-now?
-                                    (and (memq 'starport ready-bldg-types)
-                                         (>= total-workers 36))))
-                           terran-worker-min-floor]
-                          [else (max terran-worker-min-floor terran-core-prod-reserve-min)]))
-                     (sc2-min-cost 'engineering-bay)))
-        (let-values ([(ebx eby) (l2-interior-offset ctx (if (= cur-ebay-cnt 0) 5.5 8.5) -3.5)])
-          (l2-emit-build-verified! ctx 'engineering-bay ebx eby
-                                   #:waive-worker-reserve? (or need-emergency-ebay-or-turret? brain-sched-ebay-now? proactive-ebay1-vs-gas-blocked-sp?)))))
-  ;; L34-P0-3 (`#74` TvT `CloakLoss -> 0`): Decouple `missile-turret` (`100M`) from the
-  ;; `engineering-bay` (`125M`) / `terran-saving-for-orbital?` / `terran-saving-for-expand?`
-  ;; locks so emergency or Brain-scheduled Missile Turrets build IMMEDIATELY at `100M` once
-  ;; an Engineering Bay is ready!
-  (define brain-sched-turret-now?
-    (and live-game?
-         (or (eq? (l2-ctx-prio-saving-for-sym ctx) 'missile-turret)
-             (and (macro-brain-decision? (l2-ctx-macro-decision ctx))
-                  (memq 'missile-turret (macro-brain-decision-scheduled-ids (l2-ctx-macro-decision ctx)))))))
-  (define urgent-missile-turret-now?
-    (or need-emergency-ebay-or-turret?
-        brain-sched-turret-now?))
+  (when (and (not terran-saving-for-expand?) (not terran-saving-for-orbital?)
+             (or need-emergency-ebay-or-turret? proactive-ebay1-vs-gas-blocked-sp?
+                 (not (l2-brain-reserves-for-higher? ctx 'engineering-bay (sc2-min-cost 'engineering-bay))))
+             (or need-emergency-ebay-or-turret? (not (and l85-tvp-proxy-mode? (not l85-tvp-proxy-aa-ready?))))
+             (or need-emergency-ebay-or-turret? (not terran-wall-rax1-need-addon-rax2?)
+                 (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'engineering-bay)) (sc2-min-cost 'barracks)))
+             (or (not live-game?) (memq 'barracks ready-bldg-types))
+             (or (not urgent-combat-or-intel-need?) need-emergency-ebay-or-turret?
+                 (and (l2-non-combat-min-ok? ctx (sc2-min-cost 'engineering-bay) 'engineering-bay)
+                      (>= (l2-ctx-minerals ctx) (* 2 (sc2-min-cost 'engineering-bay)))))
+             (or need-emergency-ebay-or-turret? brain-sched-ebay-now?
+                 (l2-plan-wants-now? ctx 'engineering-bay) (l2-plan-wants-now? ctx 'missile-turret)
+                 (memq 'starport ready-bldg-types)
+                 (and live-game? (>= (length ccs) 2) (memq 'factory ready-bldg-types) (>= eff-phase-supply 40)))
+             (>= (l2-ctx-minerals ctx) (sc2-min-cost 'engineering-bay)))
+    (define cur-ebay-cnt (l2-building-present-or-pending-count ctx 'engineering-bay))
+    (define desired-ebay-cnt
+      (if (and live-game? (not under-base-attack?) (not early-survival-crisis?)
+               (>= (length ccs) 2) (>= eff-phase-supply 56) (memq 'engineering-bay ready-bldg-types)
+               (or (memq 'armory ready-bldg-types) (>= (l2-ctx-minerals ctx) 350))) ; pro-data: 2nd E-Bay bank
+          2 1))
+    (when (and (< cur-ebay-cnt desired-ebay-cnt)
+               (l2-save-cancel-rebuild-ready? ctx 'engineering-bay 60)
+               (or need-emergency-ebay-or-turret? (not (l2-terran-need-factory1-now? ctx))
+                   (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'engineering-bay)) (sc2-min-cost 'factory)))
+               (or need-emergency-ebay-or-turret? (l2-non-combat-min-ok? ctx (sc2-min-cost 'engineering-bay) 'engineering-bay))
+               (>= (- (l2-ctx-minerals ctx)
+                      (cond [need-emergency-ebay-or-turret? 0]
+                            [(and (= cur-ebay-cnt 0)
+                                  (or brain-sched-ebay-now? (and (memq 'starport ready-bldg-types) (>= total-workers 36)))) ; pro-data: 2-base E-Bay timing
+                             terran-worker-min-floor]
+                            [else (max terran-worker-min-floor terran-core-prod-reserve-min)]))
+                   (sc2-min-cost 'engineering-bay)))
+      (let-values ([(ebx eby) (l2-interior-offset ctx (if (= cur-ebay-cnt 0) 5.5 8.5) -3.5)])
+        (l2-emit-build-verified! ctx 'engineering-bay ebx eby
+                                 #:waive-worker-reserve? (or need-emergency-ebay-or-turret? brain-sched-ebay-now? proactive-ebay1-vs-gas-blocked-sp?)))))
+  (define brain-sched-turret-now? (l2-brain-wants-sym? ctx 'missile-turret))
+  (define urgent-missile-turret-now? (or need-emergency-ebay-or-turret? brain-sched-turret-now?))
   (define cur-turret-cnt
     (+ (count (lambda (t) (eq? t 'missile-turret)) (l2-ctx-bldg-types ctx))
        (order-ledger-pending-count-for-type oledger 'missile-turret frame)))
   (define desired-turrets
-    (cond
-      [(and live-game? need-emergency-ebay-or-turret?) 2]
-      [(and live-game? brain-sched-turret-now?) (min 2 (max 1 (length ccs)))]
-      [else 1]))
+    (cond [(and live-game? need-emergency-ebay-or-turret?) 2]
+          [(and live-game? brain-sched-turret-now?) (min 2 (max 1 (length ccs)))]
+          [else 1]))
   (when (and (if live-game?
                  (and (memq 'engineering-bay ready-bldg-types)
-                      (< cur-turret-cnt desired-turrets)
                       (or urgent-missile-turret-now?
-                          (and (not terran-saving-for-expand?)
-                               (not terran-saving-for-orbital?)
+                          (and (not terran-saving-for-expand?) (not terran-saving-for-orbital?)
                                (not urgent-combat-or-intel-need?)
-                               (not (and (eq? effective-enemy-race 'Terran)
-                                         (< cur-tank-cnt-p2 2)
+                               (not (and (eq? effective-enemy-race 'Terran) (< cur-tank-cnt-p2 2)
                                          (memq 'factory-techlab ready-bldg-types)))
-                               (or (l2-plan-wants-now? ctx 'missile-turret)
-                                   (>= eff-phase-supply 60)))))
-                 (and (not terran-saving-for-expand?)
-                      (not terran-saving-for-orbital?)
-                      (or (not urgent-combat-or-intel-need?)
-                          need-emergency-ebay-or-turret?
-                          (and (l2-non-combat-min-ok? ctx (sc2-min-cost 'engineering-bay) 'engineering-bay)
-                               (>= (l2-ctx-minerals ctx) 250)))
-                      (or need-emergency-ebay-or-turret?
-                          (l2-plan-wants-now? ctx 'engineering-bay)
-                          (l2-plan-wants-now? ctx 'missile-turret)
-                          (memq 'starport ready-bldg-types))))
-             (>= (- (l2-ctx-minerals ctx)
-                    (if urgent-missile-turret-now? 0 terran-core-prod-reserve-min))
-                 (sc2-min-cost 'missile-turret))
-             (refractory-allow-action?! cd-tracker
-                                        (list 'static-detector 'missile-turret)
-                                        frame
-                                        SC2-STATIC-DETECTOR-COOLDOWN-FRAMES))
-    (define-values (tx ty)
-      (if (and live-game? (> cur-turret-cnt 0) (>= (length ccs) 2))
-          (l2-offset-defense-anchor ctx nat-x nat-y 4.5)
-          (l2-mineral-line-offset ctx base-x base-y 3.5)))
-    (if live-game?
-        (l2-emit-build-verified! ctx 'missile-turret tx ty
-                                 #:waive-worker-reserve? urgent-missile-turret-now?)
-        (l2-emit! ctx (list 'build 'missile-turret tx ty))))
+                               (or (l2-plan-wants-now? ctx 'missile-turret) (>= eff-phase-supply 60)))))
+                 (and (not terran-saving-for-expand?) (not terran-saving-for-orbital?)
+                      (or (not urgent-combat-or-intel-need?) need-emergency-ebay-or-turret?
+                          (>= (l2-ctx-minerals ctx) (* 2 (sc2-min-cost 'engineering-bay))))
+                      (or need-emergency-ebay-or-turret? (l2-plan-wants-now? ctx 'engineering-bay)
+                          (l2-plan-wants-now? ctx 'missile-turret) (memq 'starport ready-bldg-types))))
+             (>= (- (l2-ctx-minerals ctx) (if urgent-missile-turret-now? 0 terran-core-prod-reserve-min))
+                 (sc2-min-cost 'missile-turret)))
+    (try-build-turret! cur-turret-cnt desired-turrets urgent-missile-turret-now?
+                       SC2-STATIC-DETECTOR-COOLDOWN-FRAMES #:nat-defense-anchor? #t))
+  ;; E-Bay & Armory Upgrades
   (define terran-air-fleet-count
-       (+ (l2-unit-count ctx 'viking)
-          (l2-unit-count ctx 'liberator)
-          (l2-unit-count ctx 'battlecruiser)))
+    (+ (l2-unit-count ctx 'viking) (l2-unit-count ctx 'liberator) (l2-unit-count ctx 'battlecruiser)))
   (define full-ebay-armory-ok?
-       (and (not terran-saving-for-expand?)
-            (not crisis-tech-upgrade-deferral?)
-            (or (not urgent-combat-or-intel-need?) (>= (l2-ctx-minerals ctx) 300))))
-  ;; Loop 75 B3: On >= 3 bases at >= 7:30 (`10080f`) peaceful with >= 200M/175G, allow already-built
-  ;; Engineering Bays to chain +2/+3 infantry upgrades even while expand/urgent flags flicker!
-  (define terran-3base-ready-ebay-upg-ok?
-    (and live-game?
-         (>= frame 10080)
-         (>= (length ccs) 3)
-         (not under-base-attack?)
-         (not crisis-tech-upgrade-deferral?)
-         (>= (l2-ctx-minerals ctx) 200)
-         (>= (l2-ctx-gas ctx) 175)))
-  (when (and (not full-ebay-armory-ok?)
-                (or (not terran-saving-for-expand?)
-                    (and (>= (length ccs) 2) (>= terran-air-fleet-count 4)))
-                (not crisis-tech-upgrade-deferral?)
-                (memq 'armory ready-bldg-types)
-                (or (>= terran-air-fleet-count 4)
-                    (l2-plan-wants-now? ctx 'terran-ship-weapons-1)))
+    (and (not terran-saving-for-expand?) (not crisis-tech-upgrade-deferral?)
+         (or (not urgent-combat-or-intel-need?) (>= (l2-ctx-minerals ctx) (* 2 (sc2-min-cost 'armory))))))
+  (when (and (memq 'engineering-bay ready-bldg-types)
+             (or full-ebay-armory-ok?
+                 (and live-game? (>= frame (SC2-SECONDS->FRAMES 450.0)) (>= (length ccs) 3)
+                      (not under-base-attack?) (not crisis-tech-upgrade-deferral?)
+                      (>= (l2-ctx-minerals ctx) 200) (>= (l2-ctx-gas ctx) 175)))) ; pro-data: 3-base +2/+3 infantry upg
+    (define armory-ready? (memq 'armory ready-bldg-types))
+    (l2-emit-upgrade-queue!
+     ctx 'engineering-bay
+     (list (list 'terran-infantry-weapons-1 #f #t)
+           (list 'terran-infantry-armor-1 #f #t)
+           (list 'terran-infantry-weapons-2 'terran-infantry-weapons-1 armory-ready?)
+           (list 'terran-infantry-armor-2 'terran-infantry-armor-1 armory-ready?)
+           (list 'terran-infantry-weapons-3 'terran-infantry-weapons-2 armory-ready?)
+           (list 'terran-infantry-armor-3 'terran-infantry-armor-2 armory-ready?))))
+  (when (and (memq 'armory ready-bldg-types) (not crisis-tech-upgrade-deferral?))
+    (define ship-prio? (or (>= terran-air-fleet-count 4) (l2-plan-wants-now? ctx 'terran-ship-weapons-1)))
+    (cond
+      [full-ebay-armory-ok?
        (l2-emit-upgrade-queue!
-        ctx
-        'armory
-        (list
-         (list 'terran-ship-weapons-1 #f #t)
-         (list 'terran-ship-weapons-2 'terran-ship-weapons-1 (>= terran-air-fleet-count 6))
-         (list 'terran-ship-weapons-3 'terran-ship-weapons-2 (>= terran-air-fleet-count 8)))))
-  (when (and (or full-ebay-armory-ok? terran-3base-ready-ebay-upg-ok?)
-             (memq 'engineering-bay ready-bldg-types))
-       (define armory-ready? (memq 'armory ready-bldg-types))
+        ctx 'armory
+        (list (list 'terran-ship-weapons-1 #f ship-prio?)
+              (list 'terran-vehicle-weapons-1 #f #t)
+              (list 'terran-vehicle-and-ship-plating-1 #f #t)
+              (list 'terran-ship-weapons-2 'terran-ship-weapons-1 (>= terran-air-fleet-count 6))
+              (list 'terran-vehicle-weapons-2 'terran-vehicle-weapons-1 #t)
+              (list 'terran-vehicle-and-ship-plating-2 'terran-vehicle-and-ship-plating-1 #t)
+              (list 'terran-ship-weapons-3 'terran-ship-weapons-2 (>= terran-air-fleet-count 8))
+              (list 'terran-vehicle-weapons-3 'terran-vehicle-weapons-2 #t)
+              (list 'terran-vehicle-and-ship-plating-3 'terran-vehicle-and-ship-plating-2 #t)))]
+      [(and ship-prio? (or (not terran-saving-for-expand?) (and (>= (length ccs) 2) (>= terran-air-fleet-count 4))))
        (l2-emit-upgrade-queue!
-        ctx
-        'engineering-bay
-        (list
-         (list 'terran-infantry-weapons-1 #f #t)
-         (list 'terran-infantry-armor-1 #f #t)
-         (list 'terran-infantry-weapons-2 'terran-infantry-weapons-1 armory-ready?)
-         (list 'terran-infantry-armor-2 'terran-infantry-armor-1 armory-ready?)
-         (list 'terran-infantry-weapons-3 'terran-infantry-weapons-2 armory-ready?)
-         (list 'terran-infantry-armor-3 'terran-infantry-armor-2 armory-ready?))))
-  (when full-ebay-armory-ok?
-       (when (memq 'armory ready-bldg-types)
-         (define ship-prio? (or (>= terran-air-fleet-count 4) (l2-plan-wants-now? ctx 'terran-ship-weapons-1)))
-         (l2-emit-upgrade-queue!
-          ctx
-          'armory
-          (list
-           (list 'terran-ship-weapons-1 #f ship-prio?)
-           (list 'terran-vehicle-weapons-1 #f #t)
-           (list 'terran-vehicle-and-ship-plating-1 #f #t)
-           (list 'terran-ship-weapons-2 'terran-ship-weapons-1 (>= terran-air-fleet-count 6))
-           (list 'terran-vehicle-weapons-2 'terran-vehicle-weapons-1 #t)
-           (list 'terran-vehicle-and-ship-plating-2 'terran-vehicle-and-ship-plating-1 #t)
-           (list 'terran-ship-weapons-3 'terran-ship-weapons-2 (>= terran-air-fleet-count 8))
-           (list 'terran-vehicle-weapons-3 'terran-vehicle-weapons-2 #t)
-           (list 'terran-vehicle-and-ship-plating-3 'terran-vehicle-and-ship-plating-2 #t)))))
+        ctx 'armory
+        (list (list 'terran-ship-weapons-1 #f #t)
+              (list 'terran-ship-weapons-2 'terran-ship-weapons-1 (>= terran-air-fleet-count 6))
+              (list 'terran-ship-weapons-3 'terran-ship-weapons-2 (>= terran-air-fleet-count 8))))]))
+  ;; Starport Addons (Reactor & TechLab) + Banshee Cloak / Raven Interference Matrix
   (define bare-sp-for-rx (l2-grounded-bare-facility ctx 'starport 'starport-reactor))
   (define bare-sp-for-tl (l2-grounded-bare-facility ctx 'starport 'starport-techlab))
   (define cur-sp-reactor-cnt
-       (+ (count (lambda (t) (memq t '(starport-reactor reactor))) (l2-ctx-bldg-types ctx))
-          (order-ledger-pending-count-for-type oledger 'starport-reactor frame)))
-  ;; Loop 68 B2: Live + OWM combat-air & mobile-cloak detection in Phase 2 so Starport Reactors
-  ;; scale to 2 under mass Banshee/air AND Starport TechLab builds Raven #1 vs confirmed cloak!
-  (define enemy-banshee-cnt-p2
-    (max (fp-enemy-count fp 'banshee)
-         (if (hash? p2-owm-kc-t) (hash-ref p2-owm-kc-t 'banshee 0) 0)))
-  (define p2-combat-air-cnt
-    (max (threat-summary-air-combat-cnt ts)
-         (if (hash? p2-owm-kc-t)
-             (+ (hash-ref p2-owm-kc-t 'banshee 0)
-                (hash-ref p2-owm-kc-t 'oracle 0)
-                (hash-ref p2-owm-kc-t 'phoenix 0)
-                (hash-ref p2-owm-kc-t 'mutalisk 0)
-                (hash-ref p2-owm-kc-t 'void-ray 0)
-                (hash-ref p2-owm-kc-t 'voidray 0)
-                (hash-ref p2-owm-kc-t 'liberator 0)
-                (hash-ref p2-owm-kc-t 'viking 0)
-                (hash-ref p2-owm-kc-t 'viking-fighter 0)
-                (hash-ref p2-owm-kc-t 'corruptor 0)
-                (hash-ref p2-owm-kc-t 'battlecruiser 0)
-                (hash-ref p2-owm-kc-t 'carrier 0)
-                (hash-ref p2-owm-kc-t 'tempest 0)
-                (hash-ref p2-owm-kc-t 'brood-lord 0)
-                (hash-ref p2-owm-kc-t 'broodlord 0)
-                (hash-ref p2-owm-kc-t 'mothership 0))
-             0)))
-  (define terran-p2-real-combat-air-urgent?
-    (or enemy-capital-air? (>= enemy-banshee-cnt-p2 2) (>= p2-combat-air-cnt 3)))
-  (define terran-p2-confirmed-cloak?
-    (or (>= enemy-banshee-cnt-p2 1)
-        (threat-summary-cloak? ts)
-        (> (fp-enemy-count fp 'lurker) 0)
-        (and (hash? p2-owm-kc-t)
-             (> (+ (hash-ref p2-owm-kc-t 'dark-templar 0)
-                   (hash-ref p2-owm-kc-t 'lurker 0)
-                   (hash-ref p2-owm-kc-t 'lurker-burrowed 0)
-                   (hash-ref p2-owm-kc-t 'roach-burrowed 0)
-                   (hash-ref p2-owm-kc-t 'ghost 0)
-                   (hash-ref p2-owm-kc-t 'widow-mine-burrowed 0))
-                0))
-        (and (hash? p2-owm-bc-t)
-             (> (+ (hash-ref p2-owm-bc-t 'dark-shrine 0)
-                   (hash-ref p2-owm-bc-t 'lurker-den 0)
-                   (hash-ref p2-owm-bc-t 'lurker-den-mp 0))
-                0))))
-  (define desired-sp-reactors
-       (cond
-         [enemy-capital-air? 3]
-         [terran-p2-real-combat-air-urgent? 2]
-         [else 1]))
-  (when (and (or (not terran-saving-for-expand?) endgame-corner-hunt? enemy-capital-air? terran-p2-real-combat-air-urgent?)
-                (or (not urgent-combat-or-intel-need?) endgame-corner-hunt? enemy-capital-air? terran-p2-real-combat-air-urgent? (>= (l2-ctx-minerals ctx) 300))
-                (memq 'starport ready-bldg-types))
-       (define has-local-terran-detection?
-         (or (memq 'orbital-command ready-bldg-types)
-             (> (hash-ref total-bldg-counts 'missile-turret 0) 0)))
-       (define want-starport-techlab-now?
-         (or (not live-game?)
-             (>= (l2-unit-count ctx 'banshee) 1)
-             (>= (l2-unit-count ctx 'raven) 1)
-             (and (or (not enemy-capital-air?) (>= cur-sp-reactor-cnt 1))
-                  (or (l2-plan-wants-now? ctx 'raven)
-                      (l2-plan-wants-now? ctx 'banshee)
-                      (l2-plan-wants-now? ctx 'battlecruiser)
-                      (and enemy-capital-air? (= (l2-unit-count ctx 'raven) 0))))
-             (and terran-p2-confirmed-cloak?
-                  (= (l2-unit-count ctx 'raven) 0)
-                  (not (l2-building-present-or-pending? ctx 'starport-techlab #f))
-                  (or (>= cur-sp-reactor-cnt 1)
-                      (>= (l2-unit-count ctx 'viking) 2)
-                      (and (>= (length starports-list) 2) (>= enemy-banshee-cnt-p2 2))))
-             (and endgame-corner-hunt? (>= (l2-unit-count ctx 'viking) 2) (= (l2-unit-count ctx 'raven) 0))
-             (and (enemy-tech-observation-requires-detection? tech-obs)
-                  (not has-local-terran-detection?))))
-       ;; L37-P0-2 (`TvT0Tank` & `TvP`): Do not let optional `starport-reactor` (`50M/50G`)
-       ;; drain 150M/125G ahead of ready Factory-TL Siege Tank #1!
-       (define hold-sp-reactor-for-tank1?
-         (and live-game?
-              (memq effective-enemy-race '(Terran Protoss))
-              (not enemy-capital-air?)
-              (not terran-p2-real-combat-air-urgent?)
-              (memq 'factory ready-bldg-types)
-              (memq 'factory-techlab ready-bldg-types)
-              (= cur-tank-cnt-p2 0)
-              (or (< (- (l2-ctx-minerals ctx) (sc2-min-cost 'starport-reactor)) (sc2-min-cost 'siege-tank))
-                  (< (- (l2-ctx-gas ctx) (sc2-gas-cost 'starport-reactor)) (sc2-gas-cost 'siege-tank)))))
-       (cond
-         [(and bare-sp-for-rx
-               live-game?
-               (not want-starport-techlab-now?)
-               (not hold-sp-reactor-for-tank1?)
-               (> (hash-ref open-prod-slots 'starport 0) 0)
-               (or enemy-capital-air?
-                   terran-p2-real-combat-air-urgent?
-                   (l2-plan-wants-now? ctx 'starport-reactor)
-                   (>= eff-phase-supply 34)
-                   (>= (length ccs) 2))
-               (< cur-sp-reactor-cnt desired-sp-reactors)
-               (not (and (not enemy-capital-air?)
-                         (not terran-p2-real-combat-air-urgent?)
-                         (l2-building-present-or-pending? ctx 'starport-techlab #f)))
-               (>= (- (l2-ctx-minerals ctx) (l2-brain-worker-reserve-min ctx 'starport-reactor))
-                   (sc2-min-cost 'starport-reactor))
-               (>= (l2-ctx-gas ctx) (sc2-gas-cost 'starport-reactor))
-               (facility-safe-for-addon? bare-sp-for-rx)
-               (l2-addon-retry-ready? ctx bare-sp-for-rx 'starport-reactor)
-               (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt)
-                                          (list 'terran-addon-emit (hash-ref bare-sp-for-rx 'id 308) 'starport-reactor)
-                                          frame
-                                          36))
-          (define sp-id (hash-ref bare-sp-for-rx 'id 308))
-          (define srx (safe-coord (+ (hash-ref bare-sp-for-rx 'x (+ base-x 6.0)) SC2-TERRAN-ADDON-OFFSET-X) (+ base-x 8.5)))
-          (define sry (safe-coord (+ (hash-ref bare-sp-for-rx 'y (+ base-y 7.0)) SC2-TERRAN-ADDON-OFFSET-Y) (+ base-y 6.5)))
-          (l2-recall-building-group! ctx 6)
-          (l2-emit! ctx (list 'build 'starport-reactor srx sry))
-          (l2-addon-record-emit! ctx bare-sp-for-rx 'starport-reactor)
-          (set-add! claimed-addon-fac-ids sp-id)
-          (order-ledger-record-issued! oledger sp-id 'build 'starport-reactor srx sry frame)
-          (set-l2-ctx-bldg-types! ctx (cons 'starport-reactor (l2-ctx-bldg-types ctx)))
-          (hash-set! open-prod-slots 'starport (max 0 (sub1 (hash-ref open-prod-slots 'starport 0))))
-          (l2-spend-resources-and-supply! ctx (sc2-min-cost 'starport-reactor) (sc2-gas-cost 'starport-reactor) 0)]
-         [(and bare-sp-for-tl
-               (or (not live-game?) (> (hash-ref open-prod-slots 'starport 0) 0))
-               (or want-starport-techlab-now?
-                   (and (>= (hash-ref total-bldg-counts 'starport-reactor 0) 1)
-                        (l2-plan-wants-now? ctx 'starport-techlab)))
-               (not (l2-building-present-or-pending? ctx 'starport-techlab #t))
-               (not (and live-game?
-                         (l2-building-present-or-pending? ctx 'starport-reactor #f)
-                         (< (count (lambda (b) (eq? (unit-type-sym b) 'starport)) ally-bldgs) 2)))
-               (>= (- (l2-ctx-minerals ctx) (l2-brain-worker-reserve-min ctx 'starport-techlab))
-                   (sc2-min-cost 'starport-techlab))
-               (>= (l2-ctx-gas ctx) (sc2-gas-cost 'starport-techlab))
-               (facility-safe-for-addon? bare-sp-for-tl)
-               (l2-addon-retry-ready? ctx bare-sp-for-tl 'starport-techlab)
+    (+ (count (lambda (t) (memq t '(starport-reactor reactor))) (l2-ctx-bldg-types ctx))
+       (order-ledger-pending-count-for-type oledger 'starport-reactor frame)))
+  (define enemy-banshee-cnt-p2 (hash-ref intel 'banshee-cnt 0))
+  (define terran-p2-real-combat-air-urgent? (hash-ref intel 'real-combat-air-urgent? #f))
+  (define terran-p2-confirmed-cloak? (hash-ref intel 'confirmed-cloak? #f))
+  (define urgent-cloak-sp-tl?
+    (and terran-p2-confirmed-cloak? (= (l2-unit-count ctx 'raven) 0)
+         (not (l2-building-present-or-pending? ctx 'starport-techlab #f))
+         (not terran-p2-real-combat-air-urgent?)))
+  (define desired-sp-reactors (cond [enemy-capital-air? 3] [terran-p2-real-combat-air-urgent? 2] [else 1]))
+  (when (and (or (not terran-saving-for-expand?) endgame-corner-hunt? enemy-capital-air?
+                 terran-p2-real-combat-air-urgent? urgent-cloak-sp-tl?)
+             (or (not urgent-combat-or-intel-need?) endgame-corner-hunt? enemy-capital-air?
+                 terran-p2-real-combat-air-urgent? urgent-cloak-sp-tl?
+                 (>= (l2-ctx-minerals ctx) (* 2 (sc2-min-cost 'starport))))
+             (memq 'starport ready-bldg-types))
+    (define has-local-terran-detection?
+      (or (memq 'orbital-command ready-bldg-types) (> (hash-ref total-bldg-counts 'missile-turret 0) 0)))
+    (define want-starport-techlab-now?
+      (or (not live-game?) (>= (l2-unit-count ctx 'banshee) 1) (>= (l2-unit-count ctx 'raven) 1)
+          (and (or (not enemy-capital-air?) (>= cur-sp-reactor-cnt 1))
+               (or (l2-plan-wants-now? ctx 'raven) (l2-plan-wants-now? ctx 'banshee)
+                   (l2-plan-wants-now? ctx 'battlecruiser) (and enemy-capital-air? (= (l2-unit-count ctx 'raven) 0))))
+          urgent-cloak-sp-tl?
+          (and terran-p2-confirmed-cloak? (= (l2-unit-count ctx 'raven) 0)
+               (not (l2-building-present-or-pending? ctx 'starport-techlab #f))
+               (or (>= cur-sp-reactor-cnt 1) (>= (l2-unit-count ctx 'viking) 2)
+                   (and (>= (length starports-list) 2) (>= enemy-banshee-cnt-p2 2))))
+          (and endgame-corner-hunt? (>= (l2-unit-count ctx 'viking) 2) (= (l2-unit-count ctx 'raven) 0))
+          (and (enemy-tech-observation-requires-detection? tech-obs) (not has-local-terran-detection?))))
+    (define hold-sp-reactor-for-tank1?
+      (and live-game? (memq effective-enemy-race '(Terran Protoss))
+           (not enemy-capital-air?) (not terran-p2-real-combat-air-urgent?)
+           (memq 'factory ready-bldg-types) (memq 'factory-techlab ready-bldg-types) (= cur-tank-cnt-p2 0)
+           (or (< (- (l2-ctx-minerals ctx) (sc2-min-cost 'starport-reactor)) (sc2-min-cost 'siege-tank))
+               (< (- (l2-ctx-gas ctx) (sc2-gas-cost 'starport-reactor)) (sc2-gas-cost 'siege-tank)))))
+    (define (try-sp-rx! allow-air-urgent-bypass?)
+      (and bare-sp-for-rx live-game? (not hold-sp-reactor-for-tank1?)
+           (> (hash-ref open-prod-slots 'starport 0) 0)
+           (or enemy-capital-air? (and allow-air-urgent-bypass? terran-p2-real-combat-air-urgent?)
+               (l2-plan-wants-now? ctx 'starport-reactor) (>= eff-phase-supply 34)
+               (and allow-air-urgent-bypass? (>= (length ccs) 2)))
+           (< cur-sp-reactor-cnt desired-sp-reactors)
+           (not (and (not enemy-capital-air?)
+                     (not (and allow-air-urgent-bypass? terran-p2-real-combat-air-urgent?))
+                     (l2-building-present-or-pending? ctx 'starport-techlab #f)))
+           (>= (- (l2-ctx-minerals ctx) (l2-brain-worker-reserve-min ctx 'starport-reactor)) (sc2-min-cost 'starport-reactor))
+           (>= (l2-ctx-gas ctx) (sc2-gas-cost 'starport-reactor))
+           (l2-terran-try-attach-addon! ctx bare-sp-for-rx 'starport-reactor 'starport 6 308 6.0 7.0)))
+    (define (try-sp-tl!)
+      (and bare-sp-for-tl
+           (or (not live-game?) (> (hash-ref open-prod-slots 'starport 0) 0))
+           (or want-starport-techlab-now?
+               (and (>= (hash-ref total-bldg-counts 'starport-reactor 0) 1) (l2-plan-wants-now? ctx 'starport-techlab)))
+           (not (l2-building-present-or-pending? ctx 'starport-techlab #t))
+           (not (and live-game? (l2-building-present-or-pending? ctx 'starport-reactor #f) (< (length starports-list) 2)))
+           (>= (- (l2-ctx-minerals ctx) (l2-brain-worker-reserve-min ctx 'starport-techlab)) (sc2-min-cost 'starport-techlab))
+           (>= (l2-ctx-gas ctx) (sc2-gas-cost 'starport-techlab))
+           (l2-terran-try-attach-addon! ctx bare-sp-for-tl 'starport-techlab 'starport 6 306 6.0 7.0)))
+    (or (and (not want-starport-techlab-now?) (try-sp-rx! #t))
+        (try-sp-tl!)
+        (and (not urgent-cloak-sp-tl?) (try-sp-rx! #f)))
+    (when (and (not crisis-tech-upgrade-deferral?) (memq 'starport-techlab ready-bldg-types)
                (or (not live-game?)
-                   (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt)
-                                              (list 'terran-addon-emit (hash-ref bare-sp-for-tl 'id 306) 'starport-techlab)
-                                              frame
-                                              36)))
-          (define sp-id (hash-ref bare-sp-for-tl 'id 306))
-          (define stx (safe-coord (+ (hash-ref bare-sp-for-tl 'x (+ base-x 6.0)) SC2-TERRAN-ADDON-OFFSET-X) (+ base-x 8.5)))
-          (define sty (safe-coord (+ (hash-ref bare-sp-for-tl 'y (+ base-y 7.0)) SC2-TERRAN-ADDON-OFFSET-Y) (+ base-y 6.5)))
-          (l2-recall-building-group! ctx 6)
-          (l2-emit! ctx (list 'build 'starport-techlab stx sty))
-          (l2-addon-record-emit! ctx bare-sp-for-tl 'starport-techlab)
-          (set-add! claimed-addon-fac-ids sp-id)
-          (order-ledger-record-issued! oledger sp-id 'build 'starport-techlab stx sty frame)
-          (set-l2-ctx-bldg-types! ctx (cons 'starport-techlab (l2-ctx-bldg-types ctx)))
-          (hash-set! open-prod-slots 'starport (max 0 (sub1 (hash-ref open-prod-slots 'starport 0))))
-          (l2-spend-resources-and-supply! ctx (sc2-min-cost 'starport-techlab) (sc2-gas-cost 'starport-techlab) 0)]
-         [(and bare-sp-for-rx
-               live-game?
-               (not hold-sp-reactor-for-tank1?)
-               (> (hash-ref open-prod-slots 'starport 0) 0)
-               (or enemy-capital-air?
-                   (l2-plan-wants-now? ctx 'starport-reactor)
-                   (>= eff-phase-supply 34)
-                   (and (>= (length ccs) 2) (>= eff-phase-supply 52)))
-               (< cur-sp-reactor-cnt desired-sp-reactors)
-               (not (and (not enemy-capital-air?)
-                         (l2-building-present-or-pending? ctx 'starport-techlab #f)))
-               (>= (- (l2-ctx-minerals ctx) (l2-brain-worker-reserve-min ctx 'starport-reactor))
-                   (sc2-min-cost 'starport-reactor))
-               (>= (l2-ctx-gas ctx) (sc2-gas-cost 'starport-reactor))
-               (facility-safe-for-addon? bare-sp-for-rx)
-               (l2-addon-retry-ready? ctx bare-sp-for-rx 'starport-reactor)
-               (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt)
-                                          (list 'terran-addon-emit (hash-ref bare-sp-for-rx 'id 308) 'starport-reactor)
-                                          frame
-                                          36))
-          (define sp-id (hash-ref bare-sp-for-rx 'id 308))
-          (define srx (safe-coord (+ (hash-ref bare-sp-for-rx 'x (+ base-x 6.0)) SC2-TERRAN-ADDON-OFFSET-X) (+ base-x 8.5)))
-          (define sry (safe-coord (+ (hash-ref bare-sp-for-rx 'y (+ base-y 7.0)) SC2-TERRAN-ADDON-OFFSET-Y) (+ base-y 6.5)))
-          (l2-recall-building-group! ctx 6)
-          (l2-emit! ctx (list 'build 'starport-reactor srx sry))
-          (l2-addon-record-emit! ctx bare-sp-for-rx 'starport-reactor)
-          (set-add! claimed-addon-fac-ids sp-id)
-          (order-ledger-record-issued! oledger sp-id 'build 'starport-reactor srx sry frame)
-          (set-l2-ctx-bldg-types! ctx (cons 'starport-reactor (l2-ctx-bldg-types ctx)))
-          (hash-set! open-prod-slots 'starport (max 0 (sub1 (hash-ref open-prod-slots 'starport 0))))
-          (l2-spend-resources-and-supply! ctx (sc2-min-cost 'starport-reactor) (sc2-gas-cost 'starport-reactor) 0)])
-       (when (and (not crisis-tech-upgrade-deferral?)
-                  (memq 'starport-techlab ready-bldg-types)
-                  (or (not live-game?)
-                      (and (>= (l2-unit-count ctx 'banshee) 1)
-                           (l2-can-spend-by-priority? ctx 'banshee-cloak 'tech-upgrade)))
-                  (l2-upgrade-needed? ctx 'banshee-cloak))
-         (l2-emit-research-verified! ctx 'banshee-cloak)))
-  ;; L52-P1 (`#1281/#1283`): Research Raven Interference Matrix (`807`, 50M/50G) at ready
-  ;; StarportTechLab once `raven >= 1` (or Brain schedules it) and live ResponseData reports `807` available!
-  ;; Yield to anti-air Starport Viking (`150M/75G`) whenever enemy air threats need Vikings right now.
-  (define im-enemy-air-cnt
-    (if (and live-game? (memq 'starport-techlab ready-bldg-types))
-        (max 0 (- (length (frame-perception-enemy-air-combat fp))
-                  (+ (fp-enemy-count fp 'warp-prism)
-                     (fp-enemy-count fp 'warp-prism-phasing)
-                     (fp-enemy-count fp 'medivac)
-                     (fp-enemy-count fp 'overlord-transport))))
-        0))
+                   (and (>= (l2-unit-count ctx 'banshee) 1) (l2-can-spend-by-priority? ctx 'banshee-cloak 'tech-upgrade)))
+               (l2-upgrade-needed? ctx 'banshee-cloak))
+      (l2-emit-research-verified! ctx 'banshee-cloak)))
   (define im-yield-for-viking?
-    (and live-game?
-         (or enemy-capital-air? (>= im-enemy-air-cnt 2))
-         (> (hash-ref open-prod-slots 'starport 0) 0)
-         (l2-can-spend-supply? ctx (sc2-supply-cost 'viking))
+    (and live-game? (memq 'starport-techlab ready-bldg-types)
+         (or enemy-capital-air? (>= (threat-summary-air-combat-cnt ts) 2))
+         (> (hash-ref open-prod-slots 'starport 0) 0) (l2-can-spend-supply? ctx (sc2-supply-cost 'viking))
          (or (< (l2-ctx-minerals ctx) (+ (sc2-min-cost 'interference-matrix) (sc2-min-cost 'viking)))
              (< (l2-ctx-gas ctx) (+ (sc2-gas-cost 'interference-matrix) (sc2-gas-cost 'viking))))))
   (when (and (or (not crisis-tech-upgrade-deferral?)
-                 (and (>= (l2-unit-count ctx 'raven) 1)
-                      (not early-survival-crisis?)
-                      (not under-early-cheese?)))
-             (not im-yield-for-viking?)
-             (memq 'starport-techlab ready-bldg-types)
+                 (and (>= (l2-unit-count ctx 'raven) 1) (not early-survival-crisis?) (not under-early-cheese?)))
+             (not im-yield-for-viking?) (memq 'starport-techlab ready-bldg-types)
              (sc2-ability-live-available? 807)
              (>= (l2-ctx-minerals ctx) (sc2-min-cost 'interference-matrix))
              (>= (l2-ctx-gas ctx) (sc2-gas-cost 'interference-matrix))
-             (or (not live-game?)
-                 (l2-plan-wants-now? ctx 'interference-matrix)
-                 (>= (l2-unit-count ctx 'raven) 1))
+             (or (not live-game?) (l2-plan-wants-now? ctx 'interference-matrix) (>= (l2-unit-count ctx 'raven) 1))
              (l2-upgrade-needed? ctx 'interference-matrix))
     (define pre-im-cnt (length (l2-ctx-actions ctx)))
     (l2-emit-research-verified! ctx 'interference-matrix)
     (when (> (length (l2-ctx-actions ctx)) pre-im-cnt)
       (define im-min (sc2-min-cost 'interference-matrix))
       (define im-gas (sc2-gas-cost 'interference-matrix))
-      (when (< im-min 50)
-        (l2-spend-resources-and-supply! ctx (- 50 im-min) 0 0))
-      (when (< im-gas 50)
-        (l2-spend-resources-and-supply! ctx 0 (- 50 im-gas) 0))))
-  ;; L48-W2 (`H2H #02 TvT`): Gate `ghost-academy` out of live TvT unless `enemy-capital-air?`!
+      (when (< im-min 50) (l2-spend-resources-and-supply! ctx (- 50 im-min) 0 0))
+      (when (< im-gas 50) (l2-spend-resources-and-supply! ctx 0 (- 50 im-gas) 0))))
+  ;; Ghost Academy, Personal Cloaking, Fusion Core
   (when (and (not crisis-tech-upgrade-deferral?)
-                (not (l2-building-present-or-pending? ctx 'ghost-academy))
-                (l2-save-cancel-rebuild-ready? ctx 'ghost-academy 60)
-                (or (not live-game?)
-                    (not (eq? effective-enemy-race 'Terran))
-                    enemy-capital-air?)
-                (or (not live-game?)
-                    (l2-plan-wants-now? ctx 'ghost-academy)
-                    (and (>= (length ccs) 3) (>= live-army-supply 34) (>= eff-phase-supply 92))
-                    (and live-game?
-                         enemy-caster-or-queen-swarm?
-                         (memq 'barracks ready-bldg-types)
-                         (>= eff-phase-supply 42))
-                    (and live-game?
-                         (memq 'barracks ready-bldg-types)
-                         (>= (l2-ctx-minerals ctx) 1200)
-                         (>= (l2-ctx-gas ctx) 150)
-                         (memq effective-enemy-race '(Protoss Zerg))))
-                (>= eff-phase-supply (if enemy-caster-or-queen-swarm? 42 56))
-                (>= (l2-ctx-minerals ctx) (sc2-min-cost 'ghost-academy))
-                (>= (l2-ctx-gas ctx) (sc2-gas-cost 'ghost-academy)))
-       (let-values ([(gax gay) (l2-interior-offset ctx 5.0 -4.5)])
-         (l2-emit-build-verified! ctx 'ghost-academy gax gay)))
-  (when (and (not crisis-tech-upgrade-deferral?)
-                (memq 'ghost-academy ready-bldg-types)
-                (or (not live-game?)
-                    (l2-plan-wants-now? ctx 'personal-cloaking)
-                    (>= (l2-unit-count ctx 'ghost) 1))
-                (l2-upgrade-needed? ctx 'personal-cloaking))
-       (l2-emit-research-verified! ctx 'personal-cloaking))
-  (when (and (memq 'starport ready-bldg-types)
-                (not crisis-tech-upgrade-deferral?)
-                (not early-survival-crisis?)
-                (not terran-saving-for-expand?)
-                (not (l2-building-present-or-pending? ctx 'fusion-core))
-                (l2-save-cancel-rebuild-ready? ctx 'fusion-core 60)
-                (or (l2-plan-wants-now? ctx 'fusion-core)
-                    (and live-game? (>= (length ccs) 3) (>= eff-phase-supply 118) (>= (l2-ctx-gas ctx) 250)))
-                (or (not live-game?) (l2-can-spend-by-priority? ctx 'fusion-core 'tech-bldg) (>= (l2-ctx-minerals ctx) 350))
-                (>= (l2-ctx-minerals ctx) (sc2-min-cost 'fusion-core))
-                (>= (l2-ctx-gas ctx) (sc2-gas-cost 'fusion-core)))
-       (let-values ([(fcx fcy) (l2-interior-offset ctx 6.0 4.5)])
-         (l2-emit-build-verified! ctx 'fusion-core fcx fcy))))
+             (not (l2-building-present-or-pending? ctx 'ghost-academy))
+             (l2-save-cancel-rebuild-ready? ctx 'ghost-academy 60)
+             (or (not live-game?) (not (eq? effective-enemy-race 'Terran)) enemy-capital-air?)
+             (or (not live-game?) (l2-plan-wants-now? ctx 'ghost-academy)
+                 (and (>= (length ccs) 3) (>= live-army-supply 34) (>= eff-phase-supply 92))
+                 (and enemy-caster-or-queen-swarm? (memq 'barracks ready-bldg-types) (>= eff-phase-supply 42))
+                 (and (memq 'barracks ready-bldg-types) (>= (l2-ctx-minerals ctx) 1200) ; pro-data: bank overflow Ghost Academy
+                      (>= (l2-ctx-gas ctx) (sc2-gas-cost 'ghost)) (memq effective-enemy-race '(Protoss Zerg))))
+             (>= eff-phase-supply (if enemy-caster-or-queen-swarm? 42 56))
+             (>= (l2-ctx-minerals ctx) (sc2-min-cost 'ghost-academy))
+             (>= (l2-ctx-gas ctx) (sc2-gas-cost 'ghost-academy)))
+    (let-values ([(gax gay) (l2-interior-offset ctx 5.0 -4.5)])
+      (l2-emit-build-verified! ctx 'ghost-academy gax gay)))
+  (when (and (not crisis-tech-upgrade-deferral?) (memq 'ghost-academy ready-bldg-types)
+             (or (not live-game?) (l2-plan-wants-now? ctx 'personal-cloaking) (>= (l2-unit-count ctx 'ghost) 1))
+             (l2-upgrade-needed? ctx 'personal-cloaking))
+    (l2-emit-research-verified! ctx 'personal-cloaking))
+  (when (and (memq 'starport ready-bldg-types) (not crisis-tech-upgrade-deferral?)
+             (not early-survival-crisis?) (not terran-saving-for-expand?)
+             (not (l2-building-present-or-pending? ctx 'fusion-core))
+             (l2-save-cancel-rebuild-ready? ctx 'fusion-core 60)
+             (or (l2-plan-wants-now? ctx 'fusion-core)
+                 (and live-game? (>= (length ccs) 3) (>= eff-phase-supply 118) (>= (l2-ctx-gas ctx) 250))) ; pro-data: late Fusion Core gas
+             (or (not live-game?) (l2-can-spend-by-priority? ctx 'fusion-core 'tech-bldg) (>= (l2-ctx-minerals ctx) 350)) ; pro-data: Fusion Core bank
+             (>= (l2-ctx-minerals ctx) (sc2-min-cost 'fusion-core))
+             (>= (l2-ctx-gas ctx) (sc2-gas-cost 'fusion-core)))
+    (let-values ([(fcx fcy) (l2-interior-offset ctx 6.0 4.5)])
+      (l2-emit-build-verified! ctx 'fusion-core fcx fcy))))
 
 (define (l2-terran-phase3-units-depots! ctx)
   (define ally-bldgs (l2-ctx-ally-bldgs ctx))
@@ -29201,7 +28005,6 @@
   (define ally-units (l2-ctx-ally-units ctx))
   (define base-x (l2-ctx-base-x ctx))
   (define base-y (l2-ctx-base-y ctx))
-  (define bo-goal-sym (l2-ctx-bo-goal-sym ctx))
   (define ccs (l2-ctx-ccs ctx))
   (define cd-tracker (l2-ctx-cd-tracker ctx))
   (define crisis-freeze-workers? (l2-ctx-crisis-freeze-workers? ctx))
@@ -29210,7 +28013,6 @@
   (define effective-enemy-race (l2-ctx-effective-enemy-race ctx))
   (define endgame-corner-hunt? (l2-ctx-endgame-corner-hunt? ctx))
   (define enemy-capital-air? (l2-ctx-enemy-capital-air? ctx))
-  (define enemy-units (l2-ctx-enemy-units ctx))
   (define frame (l2-ctx-frame ctx))
   (define live-army-supply (l2-ctx-live-army-supply ctx))
   (define live-enemy-threat-supply (l2-ctx-live-enemy-threat-supply ctx))
@@ -29219,9 +28021,7 @@
   (define nat-y (l2-ctx-nat-y ctx))
   (define oledger (l2-ctx-oledger ctx))
   (define open-prod-slots (l2-ctx-open-prod-slots ctx))
-  (define pressure-metrics (l2-ctx-pressure-metrics ctx))
   (define prio-scheduled-actions (l2-ctx-prio-scheduled-actions ctx))
-  (define race (l2-ctx-race ctx))
   (define raw-obs (l2-ctx-raw-obs ctx))
   (define ready-bldg-types (l2-ctx-ready-bldg-types ctx))
   (define rt (l2-ctx-rt ctx))
@@ -29232,1408 +28032,762 @@
   (define terran-ramp-wall (l2-ctx-terran-ramp-wall ctx))
   (define terran-saving-for-expand? (l2-ctx-terran-saving-for-expand? ctx))
   (define terran-saving-for-orbital? (l2-ctx-terran-saving-for-orbital? ctx))
+  (define terran-saving-for-cc-expand? (l2-ctx-terran-saving-for-cc-expand? ctx))
   (define total-workers (l2-ctx-total-workers ctx))
   (define under-base-attack? (l2-ctx-under-base-attack? ctx))
   (define under-early-cheese? (l2-ctx-under-early-cheese? ctx))
   (define urgent-combat-or-intel-need? (l2-ctx-urgent-combat-or-intel-need? ctx))
   (define fp (l2-ctx-fp ctx))
   (define ts (fp-threat-summary fp))
-  (define worker-rush-active? (l2-ctx-worker-rush-active? ctx))
-  (when (and (memq 'fusion-core ready-bldg-types)
-                (not crisis-tech-upgrade-deferral?)
-                (not urgent-combat-or-intel-need?))
-       (cond
-         [(and (>= (l2-unit-count ctx 'battlecruiser) 1)
-               (l2-upgrade-needed? ctx 'weapon-refit))
-          (l2-emit-research-verified! ctx 'weapon-refit)]
-         [(and (>= (l2-unit-count ctx 'liberator) 2)
-               (l2-upgrade-needed? ctx 'advanced-ballistics))
-          (l2-emit-research-verified! ctx 'advanced-ballistics)]))
-  (define has-fac-tl?
-       (or (memq 'factory-techlab ready-bldg-types)
-           (ormap (lambda (b)
-                    (and (hash? b)
-                         (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'factory)
-                         (>= (hash-ref b 'build-progress 1.0) 1.0)
-                         (or (memq (hash-ref b 'addon #f) '(techlab factory-techlab))
-                             (memq (hash-ref b 'addon-type #f) '(techlab factory-techlab))
-                             (let* ([atag (hash-ref b 'add-on-tag 0)]
-                                    [addon-rec (and (> atag 0) (fp-ally-unit-by-tag fp atag))])
-                               (and (> atag 0)
-                                    (if addon-rec
-                                        (and (>= (hash-ref addon-rec 'build-progress 1.0) 1.0)
-                                             (memq (unit-type-sym addon-rec) '(factory-techlab techlab)))
-                                        #t))))))
-                  (frame-perception-ally-prod-bldgs fp))
-           (not (hash-has-key? raw-obs 'mineral-harvesters))))
-  (define terran-saving-for-cc-expand? (l2-ctx-terran-saving-for-cc-expand? ctx))
-  (define terran-orbital-freezes-all-scvs?
-       (and terran-saving-for-orbital?
-            (<= (or (l2-ctx-terran-morphed-th-open-slots ctx) 0) 0)))
-  ;; L28-P0-3 / L37-P0-2 (`#17/#11/#62/#68/#32` `TvT0Tank 4->0` & `TvP 0-7-1`):
-  ;; Track Brain-scheduled `siege-tank`, TvT (`< 4`) & TvP (`< 3`) Tank demand with ready
-  ;; Factory-TL, and a brief (<2s) `[100M..150M)` SCV/Marine mineral hold when `gas >= 125`
-  ;; so `SCV`/`Marine`/`Marauder` never loop-drain minerals below 150M!
-  (define cur-siege-tanks-p3
-    (+ (l2-unit-count ctx 'siege-tank)
-       (order-ledger-pending-count-for-type oledger 'siege-tank frame)))
-  (define brain-sched-siege-tank-p3?
-    (and live-game?
-         has-fac-tl?
-         (memq 'factory ready-bldg-types)
-         (or (not (not (member '(train siege-tank) prio-scheduled-actions)))
-             (eq? (l2-ctx-prio-saving-for-sym ctx) 'siege-tank)
-             (and (macro-brain-decision? (l2-ctx-macro-decision ctx))
-                  (not (not (memq 'siege-tank (macro-brain-decision-scheduled-ids (l2-ctx-macro-decision ctx)))))))))
-  (define tvt-need-tanks-p3?
-    (and live-game?
-         has-fac-tl?
-         (memq 'factory ready-bldg-types)
-         (eq? effective-enemy-race 'Terran)
-         (< cur-siege-tanks-p3 4)))
-  (define tvp-need-tanks-p3?
-    (and live-game?
-         has-fac-tl?
-         (memq 'factory ready-bldg-types)
-         (eq? effective-enemy-race 'Protoss)
-         (< cur-siege-tanks-p3 3)))
-  (define terran-tank-target-p3
+  (define intel (l2-terran-frame-intel ctx))
+  (define (brain-allows-spend? sym m-cost [g-cost 0])
+    (or (not live-game?)
+        (not (and (eq? (l2-ctx-active-escrow-sym ctx) 'starport)
+                  (not (l2-building-present-or-pending? ctx 'starport))
+                  (l2-brain-reserves-for-higher? ctx sym m-cost g-cost)))))
+  ;; Fusion Core upgrades
+  (when (and (memq 'fusion-core ready-bldg-types) (not crisis-tech-upgrade-deferral?) (not urgent-combat-or-intel-need?))
     (cond
-      [(eq? effective-enemy-race 'Terran) 4]
-      [(eq? effective-enemy-race 'Protoss) 3]
-      [else 2]))
-  (define-values (p3-fast-rush-override? p3-reaper-or-ling-swarm-override? _p3-t-reap _p3-t-ling)
-    (l2-terran-early-fast-rush-status ctx))
-  (define terran-priority-tank-p3?
-    (and live-game?
-         has-fac-tl?
-         (memq 'factory ready-bldg-types)
-         (> (hash-ref open-prod-slots 'factory 0) 0)
-         (not enemy-capital-air?)
+      [(and (>= (l2-unit-count ctx 'battlecruiser) 1) (l2-upgrade-needed? ctx 'weapon-refit))
+       (l2-emit-research-verified! ctx 'weapon-refit)]
+      [(and (>= (l2-unit-count ctx 'liberator) 2) (l2-upgrade-needed? ctx 'advanced-ballistics))
+       (l2-emit-research-verified! ctx 'advanced-ballistics)]))
+  (define has-fac-tl?
+    (or (memq 'factory-techlab ready-bldg-types)
+        (not (hash-has-key? raw-obs 'mineral-harvesters))
+        (ormap (lambda (b)
+                 (and (hash? b) (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'factory)
+                      (>= (hash-ref b 'build-progress 1.0) 1.0)
+                      (or (memq (hash-ref b 'addon #f) '(techlab factory-techlab))
+                          (memq (hash-ref b 'addon-type #f) '(techlab factory-techlab))
+                          (let* ([atag (hash-ref b 'add-on-tag 0)]
+                                 [ad (and (> atag 0) (fp-ally-unit-by-tag fp atag))])
+                            (and (> atag 0)
+                                 (or (not ad)
+                                     (and (>= (hash-ref ad 'build-progress 1.0) 1.0)
+                                          (memq (unit-type-sym ad) '(factory-techlab techlab)))))))))
+               (frame-perception-ally-prod-bldgs fp))))
+  (define terran-orbital-freezes-all-scvs?
+    (and terran-saving-for-orbital? (<= (or (l2-ctx-terran-morphed-th-open-slots ctx) 0) 0)))
+  (define cur-siege-tanks-p3
+    (+ (l2-unit-count ctx 'siege-tank) (order-ledger-pending-count-for-type oledger 'siege-tank frame)))
+  (define fac-tl-ready-live? (and live-game? has-fac-tl? (memq 'factory ready-bldg-types)))
+  (define brain-sched-siege-tank-p3? (and fac-tl-ready-live? (l2-brain-wants-sym? ctx 'siege-tank '(train siege-tank))))
+  (define tvt-need-tanks-p3? (and fac-tl-ready-live? (eq? effective-enemy-race 'Terran) (< cur-siege-tanks-p3 4)))
+  (define tvp-need-tanks-p3? (and fac-tl-ready-live? (eq? effective-enemy-race 'Protoss) (< cur-siege-tanks-p3 3)))
+  (define terran-tank-target-p3 (case effective-enemy-race [(Terran) 4] [(Protoss) 3] [else 2]))
+  (define p3-fast-rush-override? (hash-ref intel 'fast-rush? #f))
+  (define p3-reaper-or-ling-swarm-override? (hash-ref intel 'reaper-or-ling? #f))
+  (define p3-reaper-cnt (hash-ref intel 'reaper-cnt 0))
+  (define fac-tank-slot-open?
+    (and fac-tl-ready-live? (> (hash-ref open-prod-slots 'factory 0) 0) (not enemy-capital-air?)
          (or (not p3-reaper-or-ling-swarm-override?)
-             (and (eq? effective-enemy-race 'Terran) (= cur-siege-tanks-p3 0)))
-         (or brain-sched-siege-tank-p3?
-             tvt-need-tanks-p3?
+             (and (eq? effective-enemy-race 'Terran) (= cur-siege-tanks-p3 0)))))
+  (define terran-priority-tank-p3?
+    (and fac-tank-slot-open?
+         (or brain-sched-siege-tank-p3? tvt-need-tanks-p3?
              (and tvp-need-tanks-p3? (>= (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank))))))
   (define terran-hold-for-siege-tank-now?
-    (and live-game?
-         has-fac-tl?
-         (memq 'factory ready-bldg-types)
-         (> (hash-ref open-prod-slots 'factory 0) 0)
-         (not enemy-capital-air?)
-         (or (not p3-reaper-or-ling-swarm-override?)
-             (and (eq? effective-enemy-race 'Terran) (= cur-siege-tanks-p3 0)))
+    (and fac-tank-slot-open?
          (not (l2-ctx-early-survival-crisis? ctx))
          (not (and under-base-attack? (< live-army-supply 4)))
          (>= total-workers 18)
          (>= (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank))
-         (>= (l2-ctx-minerals ctx) 100)
+         (>= (l2-ctx-minerals ctx) 100) ; pro-data: short mineral hold for ready TechLab Tank
          (< (l2-ctx-minerals ctx) (sc2-min-cost 'siege-tank))
-         (or brain-sched-siege-tank-p3?
-             (< cur-siege-tanks-p3 terran-tank-target-p3))))
+         (or brain-sched-siege-tank-p3? (< cur-siege-tanks-p3 terran-tank-target-p3))))
   (define brain-saving-oc1-p3?
-    (and live-game?
-         (eq? (l2-ctx-prio-saving-for-sym ctx) 'orbital-command)
+    (and live-game? (eq? (l2-ctx-prio-saving-for-sym ctx) 'orbital-command)
          (= (l2-cur-ally-canon-bldg-count ctx 'orbital-command) 0)
-         (memq 'barracks ready-bldg-types)
-         (not under-base-attack?)
-         (not under-early-cheese?)
-         (not (l2-ctx-early-survival-crisis? ctx))
+         (memq 'barracks ready-bldg-types) (not under-base-attack?)
+         (not under-early-cheese?) (not (l2-ctx-early-survival-crisis? ctx))
          (<= live-enemy-threat-supply 2.0)))
-  ;; W6-P0-3-rt: Brief (~2.5s) mineral escrow when gas >= 100 & minerals in [100..150) so
-  ;; SCVs/Marines/Marauders never continuously drain minerals right before Factory #1 drops.
   (define terran-hold-for-factory1-now?
-       (and (l2-terran-need-factory1-now? ctx)
-            (>= (l2-ctx-minerals ctx) 100)
-            (< (l2-ctx-minerals ctx) (+ (sc2-min-cost 'factory) (sc2-min-cost 'scv)))))
+    (and (l2-terran-need-factory1-now? ctx)
+         (>= (l2-ctx-minerals ctx) 100) ; pro-data: short mineral hold for Factory #1
+         (< (l2-ctx-minerals ctx) (+ (sc2-min-cost 'factory) (sc2-min-cost 'scv)))))
+  ;; SCV Training (Priority pass + Fallback pass sharing common safety guards)
+  (define scv-common-ok?
+    (and (not crisis-freeze-workers?)
+         (l2-worker-army-curve-satisfied? ctx)
+         (not terran-orbital-freezes-all-scvs?)
+         (not terran-hold-for-siege-tank-now?)
+         (not (and terran-hold-for-factory1-now? (>= total-workers 18)))))
+  (define scv-2base-cc-ok? (l2-terran-2base-cc-escrow-ok? ctx (length ccs)))
+  (define scv-yield-for-tank?
+    (or brain-sched-siege-tank-p3?
+        (and terran-priority-tank-p3? (>= total-workers 18) (>= (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank)))))
   (define terran-scv-priority?
-       (and (or (not terran-saving-for-cc-expand?)
-                (and (not terran-orbital-freezes-all-scvs?)
-                     (or (not (not (member '(train scv) prio-scheduled-actions)))
-                         ;; Loop 81B: Keep SCVs unblocked on 2-base while saving for 3rd CC (< 200M)
-                         ;; so the final 200M->400M sprint finishes fast without dragging out!
-                         (and (>= (length ccs) 2)
-                              (< total-workers 48)
-                              (< (l2-ctx-minerals ctx) 200)))
-                     (or (and (>= (length ccs) 2)
-                              (or (not (l2-terran-2base-cc-escrow-ok? ctx (length ccs)))
-                                  (< (l2-ctx-minerals ctx) 200)))
-                         (< (l2-ctx-minerals ctx)
-                            (if (and (l2-terran-1base-cc-intent? ctx)
-                                     (>= total-workers 18))
-                                150
-                                225))))
-                (and (not terran-orbital-freezes-all-scvs?) (< total-workers 17) (< (l2-ctx-minerals ctx) 225)))
-            (not crisis-freeze-workers?)
-            (l2-worker-army-curve-satisfied? ctx)
-            (not terran-orbital-freezes-all-scvs?)
-            (not (and terran-hold-for-factory1-now? (>= total-workers 18)))
-            (not terran-hold-for-siege-tank-now?)
-            (or (not urgent-combat-or-intel-need?)
-                (not (l2-ctx-can-train-basic-combat-now? ctx))
-                (and (< frame 3360) (< total-workers 18) (<= live-enemy-threat-supply 0) (not under-base-attack?))
-                (and (not under-base-attack?)
-                     (< live-enemy-threat-supply 6)
-                     (>= (l2-ctx-minerals ctx) (+ (sc2-min-cost 'scv) (l2-ctx-basic-combat-min-floor ctx)))))
-            (or (< total-workers terran-ideal-worker-cap)
-                (l2-can-spend-by-priority? ctx 'scv 'worker))
-            (< total-workers (min 66 (max target-workers terran-ideal-worker-cap)))
-            (or (not live-game?)
-                (not under-base-attack?)
-                (< total-workers 20)
-                (not (memq 'barracks ready-bldg-types))
-                (>= live-army-supply (max 4.0 (* 1.15 live-enemy-threat-supply))))
-            (>= (l2-ctx-minerals ctx)
-                (+ (sc2-min-cost 'scv)
-                   (if (and live-game?
-                            (>= total-workers 18)
-                            (or under-base-attack?
-                                (> live-enemy-threat-supply live-army-supply)))
-                       (let-values ([(cm _cg) (l2-scheduled-combat-reserve ctx 'scv)]) cm)
-                       0)))
-            (l2-can-spend-supply? ctx (sc2-supply-cost 'scv))
-            (or (and terran-saving-for-cc-expand?
-                     (l2-terran-2base-cc-escrow-ok? ctx (length ccs))
-                     (>= (l2-unit-count ctx 'siege-tank)
-                         (if (eq? effective-enemy-race 'Terran) 3 2)))
-                (not (or brain-sched-siege-tank-p3?
-                         (and terran-priority-tank-p3?
-                              (>= total-workers 18)
-                              (>= (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank)))))
-                (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'scv)) (sc2-min-cost 'siege-tank)))
-            (or (not brain-saving-oc1-p3?)
-                (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'scv)) (sc2-min-cost 'orbital-command)))
-            (let-values ([(fr-ov? _fr-rl? _fr-r _fr-l) (l2-terran-early-fast-rush-status ctx)])
-              (or (not fr-ov?)
-                  (< total-workers 16)
-                  (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'scv))
-                      (l2-terran-early-fast-rush-min-reserve ctx))))
-            (not under-early-cheese?)))
-  (when terran-scv-priority?
-       (define scv-yield-batch-cap
-         (if (and live-game?
-                  (or under-base-attack? (>= live-enemy-threat-supply 6))
-                  (or brain-sched-siege-tank-p3?
-                      (and terran-priority-tank-p3?
-                           (>= total-workers 18)
-                           (>= (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank))))
-                  (< (l2-ctx-minerals ctx) (+ (* 2 (sc2-min-cost 'scv)) (sc2-min-cost 'siege-tank))))
-             1
-             #f))
-       (l2-try-train-unit! ctx 'scv 'townhall 4
-                        #:max-batch scv-yield-batch-cap
-                        #:respect-bo-reserve? (and (not (and (>= (length ccs) 2)
-                                                             terran-saving-for-cc-expand?
-                                                             (l2-terran-2base-cc-escrow-ok? ctx (length ccs))
-                                                             (< (l2-ctx-minerals ctx) 200)))
-                                                   (or brain-saving-oc1-p3?
-                                                       (l2-worker-respect-bo-reserve? ctx)))))
-  (set-l2-ctx-brain-scheduled-workers-rem! ctx 0)
-  ;; L19-P0-3 / L24-P0-3 / L30-P0-3 / L31-P0-3 (`#32`/`#08`/`#26` Natural CC Escrow Guard):
-  ;; Fire whenever `'command-center` is `saving_for`, `bo-goal`, top-2 of `escrow_queue`, or scheduled,
-  ;; and bank >= 150M (with >= 16 workers and >= 4 army or 0 threat; else >= 225M), holding non-emergency
-  ;; Barracks/Factory/Marine spends so 1-base Terran climbs cleanly to 400M!
-  (define terran-brain-saving-1base-cc?
-    (and live-game?
-         (= (length ccs) 1)
-         terran-saving-for-cc-expand?
-         (or (l2-terran-1base-cc-intent? ctx)
-             (and (macro-brain-decision? (l2-ctx-macro-decision ctx))
-                  (memq 'command-center
-                        (macro-brain-decision-scheduled-ids (l2-ctx-macro-decision ctx)))))
+    (and scv-common-ok? (not under-early-cheese?)
+         (or (not terran-saving-for-cc-expand?)
+             (and (or (and (member '(train scv) prio-scheduled-actions) #t)
+                      (and (>= (length ccs) 2) (< total-workers 48) (< (l2-ctx-minerals ctx) 200))) ; pro-data: 2-base SCV sprint cap
+                  (or (and (>= (length ccs) 2) (or (not scv-2base-cc-ok?) (< (l2-ctx-minerals ctx) 200))) ; pro-data: 3rd CC sprint cutoff
+                      (< (l2-ctx-minerals ctx) (if (and (l2-terran-1base-cc-intent? ctx) (>= total-workers 18)) 150 225)))) ; pro-data: 1-base CC cutoff
+             (and (< total-workers 17) (< (l2-ctx-minerals ctx) 225))) ; pro-data: early SCV floor
+         (or (not urgent-combat-or-intel-need?) (not (l2-ctx-can-train-basic-combat-now? ctx))
+             (and (< frame (SC2-SECONDS->FRAMES 150.0)) (< total-workers 18) (<= live-enemy-threat-supply 0) (not under-base-attack?))
+             (and (not under-base-attack?) (< live-enemy-threat-supply 6)
+                  (>= (l2-ctx-minerals ctx) (+ (sc2-min-cost 'scv) (l2-ctx-basic-combat-min-floor ctx)))))
+         (or (< total-workers terran-ideal-worker-cap) (l2-can-spend-by-priority? ctx 'scv 'worker))
+         (< total-workers (min 66 (max target-workers terran-ideal-worker-cap)))
+         (or (not live-game?) (not under-base-attack?) (< total-workers 20)
+             (not (memq 'barracks ready-bldg-types)) (>= live-army-supply (max 4.0 (* 1.15 live-enemy-threat-supply))))
          (>= (l2-ctx-minerals ctx)
-             (if (and (l2-terran-1base-cc-intent? ctx)
-                      (>= total-workers 16)
-                      (>= live-army-supply 1)
+             (+ (sc2-min-cost 'scv)
+                (if (and live-game? (>= total-workers 18) (or under-base-attack? (> live-enemy-threat-supply live-army-supply)))
+                    (let-values ([(cm _cg) (l2-scheduled-combat-reserve ctx 'scv)]) cm) 0)))
+         (l2-can-spend-supply? ctx (sc2-supply-cost 'scv))
+         (or (and terran-saving-for-cc-expand? scv-2base-cc-ok?
+                  (>= (l2-unit-count ctx 'siege-tank) (if (eq? effective-enemy-race 'Terran) 3 2)))
+             (not scv-yield-for-tank?)
+             (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'scv)) (sc2-min-cost 'siege-tank)))
+         (or (not brain-saving-oc1-p3?)
+             (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'scv)) (sc2-min-cost 'orbital-command)))
+         (or (not p3-fast-rush-override?) (< total-workers 16)
+             (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'scv)) (l2-terran-early-fast-rush-min-reserve ctx)))))
+  (when terran-scv-priority?
+    (define scv-yield-batch-cap
+      (and live-game? (or under-base-attack? (>= live-enemy-threat-supply 6)) scv-yield-for-tank?
+           (< (l2-ctx-minerals ctx) (+ (* 2 (sc2-min-cost 'scv)) (sc2-min-cost 'siege-tank))) 1))
+    (l2-try-train-unit! ctx 'scv 'townhall 4
+                        #:max-batch scv-yield-batch-cap
+                        #:respect-bo-reserve? (and (not (and (>= (length ccs) 2) terran-saving-for-cc-expand?
+                                                             scv-2base-cc-ok? (< (l2-ctx-minerals ctx) 200))) ; pro-data: 2-base SCV sprint
+                                                   (or brain-saving-oc1-p3? (l2-worker-respect-bo-reserve? ctx)))))
+  (set-l2-ctx-brain-scheduled-workers-rem! ctx 0)
+  ;; Expand / Orbital / Build-Order Imminent Escrow Holds + Pending Addon-Swap Slot Hold
+  (define terran-brain-saving-1base-cc?
+    (and live-game? (= (length ccs) 1) terran-saving-for-cc-expand?
+         (or (l2-terran-1base-cc-intent? ctx) (l2-brain-scheduled-now? ctx 'command-center))
+         (>= (l2-ctx-minerals ctx) ; pro-data: 1-base natural CC save threshold
+             (if (and (l2-terran-1base-cc-intent? ctx) (>= total-workers 16) (>= live-army-supply 1)
                       (or (>= live-army-supply 4) (<= live-enemy-threat-supply 0)))
-                 50
-                 (if (>= live-army-supply 1) 100 150)))
+                 50 (if (>= live-army-supply 1) 100 150)))
          (<= live-enemy-threat-supply (max 6.0 live-army-supply))
-         (not (l2-ctx-worker-rush-active? ctx))
-         (not under-early-cheese?)
-         (not (l2-ctx-early-survival-crisis? ctx))
-         (not (l2-ctx-bldg-actively-damaged? ctx))
-         (or (not under-base-attack?)
-             (<= live-enemy-threat-supply live-army-supply))))
-  ;; Loop 81: Extend peaceful hard mineral reserve to 2-base -> 3rd Command Center so
-  ;; Phase 3 combat production pauses cleanly below 400M (~12-20s) while SCVs & Supply
-  ;; Depots stay unblocked, with an immediate safety valve on danger!
-  (define terran-brain-saving-2base-cc?
-    (and terran-saving-for-cc-expand?
-         (l2-terran-2base-cc-escrow-ok? ctx (length ccs))))
-  (define terran-brain-saving-expand-cc?
-    (or terran-brain-saving-1base-cc?
-        terran-brain-saving-2base-cc?))
-  (define terran-expand-escrow-imminent?
-       (or terran-brain-saving-expand-cc?
-           (and live-game?
-                (not crisis-tech-upgrade-deferral?)
-                (not urgent-combat-or-intel-need?)
-                (<= live-enemy-threat-supply 6.0)
-                (or (and terran-saving-for-orbital?
-                         (l2-imminent-escrow-needed? ctx (sc2-min-cost 'orbital-command) 0))
-                    (and terran-saving-for-expand?
-                         (l2-imminent-escrow-needed?
-                          ctx
-                          (max (l2-ctx-reserved-expansion-minerals ctx)
-                               (sc2-min-cost 'command-center))
-                          0))))))
-  (define terran-prod-save-hold?
-       (if live-game? terran-expand-escrow-imminent? terran-saving-for-expand?))
+         (not (l2-ctx-worker-rush-active? ctx)) (not under-early-cheese?)
+         (not (l2-ctx-early-survival-crisis? ctx)) (not (l2-ctx-bldg-actively-damaged? ctx))
+         (or (not under-base-attack?) (<= live-enemy-threat-supply live-army-supply))))
+  (define terran-brain-saving-2base-cc? (and terran-saving-for-cc-expand? scv-2base-cc-ok?))
+  (define terran-brain-saving-expand-cc? (or terran-brain-saving-1base-cc? terran-brain-saving-2base-cc?))
+  (define low-threat-for-save?
+    (and live-game? (not crisis-tech-upgrade-deferral?) (not urgent-combat-or-intel-need?) (<= live-enemy-threat-supply 6.0)))
   (define terran-orbital-save-hold?
-       (if live-game?
-           (and terran-saving-for-orbital?
-                (not crisis-tech-upgrade-deferral?)
-                (not urgent-combat-or-intel-need?)
-                (<= live-enemy-threat-supply 6.0)
-                (l2-imminent-escrow-needed? ctx (sc2-min-cost 'orbital-command) 0))
-           terran-saving-for-orbital?))
+    (if live-game?
+        (and terran-saving-for-orbital? low-threat-for-save?
+             (l2-imminent-escrow-needed? ctx (sc2-min-cost 'orbital-command) 0))
+        terran-saving-for-orbital?))
+  (define terran-prod-save-hold?
+    (if live-game?
+        (or terran-brain-saving-expand-cc? terran-orbital-save-hold?
+            (and low-threat-for-save? terran-saving-for-expand?
+                 (l2-imminent-escrow-needed? ctx (max (l2-ctx-reserved-expansion-minerals ctx) (sc2-min-cost 'command-center)) 0)))
+        terran-saving-for-expand?))
   (define terran-bo-escrow-imminent?
-       (and live-game?
-            (or (> (l2-ctx-bo-reserved-min ctx) 0)
-                (> (l2-ctx-bo-reserved-gas ctx) 0))
-            (<= live-enemy-threat-supply 6.0)
-            (not urgent-combat-or-intel-need?)
-            (l2-imminent-escrow-needed? ctx (l2-ctx-bo-reserved-min ctx) (l2-ctx-bo-reserved-gas ctx))))
+    (and live-game? (or (> (l2-ctx-bo-reserved-min ctx) 0) (> (l2-ctx-bo-reserved-gas ctx) 0))
+         (<= live-enemy-threat-supply 6.0) (not urgent-combat-or-intel-need?)
+         (l2-imminent-escrow-needed? ctx (l2-ctx-bo-reserved-min ctx) (l2-ctx-bo-reserved-gas ctx))))
   (define door-st-prod (rt-door-state rt))
-  (define held-swap-donor-id
-       (let ([did (hash-ref door-st-prod 'pending-swap-donor-id #f)]
-             [since-f (hash-ref door-st-prod 'pending-swap-since -9999)])
-         (and live-game?
-              did
-              (<= (- frame since-f) 224)
-              (<= live-enemy-threat-supply 6.0)
-              (>= frame SC2-TERRAN-FIRST-ADDON-SWAP-FRAME)
-              did)))
-  (when held-swap-donor-id
-       (define dtype (hash-ref door-st-prod 'pending-swap-donor-type #f))
-       (when (memq dtype '(barracks factory))
-         (define cur-d-slots (hash-ref open-prod-slots dtype 0))
-         (when (> cur-d-slots 0)
-           (hash-set! open-prod-slots dtype (sub1 cur-d-slots)))))
-  ;; W11-P0-2-rt / W12-P0-3-rt (`#14`/`#35`) / L19-P0-3: Allow Barracks #1 early Marines (< 8 army supply)
-  ;; during expand escrow, yielding when Brain is saving for 1-base CC #2 at >= 250M (or >= 350M peaceful),
-  ;; and ALWAYS bypass holds during active `early-survival-crisis?`!
+  (when (let ([did (hash-ref door-st-prod 'pending-swap-donor-id #f)]
+              [since-f (hash-ref door-st-prod 'pending-swap-since -9999)])
+          (and live-game? did (<= (- frame since-f) 224) (<= live-enemy-threat-supply 6.0)
+               (>= frame SC2-TERRAN-FIRST-ADDON-SWAP-FRAME)))
+    (define dtype (hash-ref door-st-prod 'pending-swap-donor-type #f))
+    (when (memq dtype '(barracks factory))
+      (define cur-d-slots (hash-ref open-prod-slots dtype 0))
+      (when (> cur-d-slots 0) (hash-set! open-prod-slots dtype (sub1 cur-d-slots)))))
   (define terran-early-marine-bypass?
-    (and live-game?
-         (< live-army-supply 8)
-         (< (l2-unit-count ctx 'marine) 10)
-         (memq 'barracks ready-bldg-types)
+    (and live-game? (< live-army-supply 8) (< (l2-unit-count ctx 'marine) 10) (memq 'barracks ready-bldg-types)
          (or (l2-ctx-early-survival-crisis? ctx)
              (and (not terran-brain-saving-1base-cc?)
-                  (not (and (= (length ccs) 1)
-                            (>= (l2-ctx-minerals ctx) 350)
-                            (<= live-enemy-threat-supply 0)))))))
-  ;; L32-P0-3 / L34-P0-3 / L36-P0-3 / Loop 68 B2: Hoist live + OWM enemy air, Banshee, and Colossus
-  ;; tracking BEFORE Raven/Tank/Factory/Starport scheduling so real combat air (`>= 2` Banshees,
-  ;; `>= 3` combat air, capital air, or air-dominated) NEVER loses gas to Tanks or save-holds!
-  (define p3-vis-air-cnt (threat-summary-air-combat-cnt ts))
-  (define p3-enemy-gnd-cnt (length (frame-perception-enemy-ground-combat fp)))
-  (define p3-enemy-tank-cnt (+ (fp-enemy-count fp 'siege-tank) (fp-enemy-count fp 'siege-tank-sieged)))
-  (define p3-enemy-bio-cnt (+ (fp-enemy-count fp 'marine) (fp-enemy-count fp 'marauder)))
-  (define p3-vis-colossus-cnt (fp-enemy-count fp 'colossus))
-  (define p3-vis-banshee-cnt (fp-enemy-count fp 'banshee))
-  (define p3-owm-sum-t (and rt (opponent-world-model-last-summary (rt-opponent-world-model rt))))
-  (define p3-owm-kc-t (and p3-owm-sum-t (opponent-world-summary-known-unit-counts p3-owm-sum-t)))
-  (define p3-owm-bc-t (and p3-owm-sum-t (opponent-world-summary-known-bldg-counts p3-owm-sum-t)))
-  (define p3-banshee-cnt
-    (max p3-vis-banshee-cnt
-         (if (hash? p3-owm-kc-t) (hash-ref p3-owm-kc-t 'banshee 0) 0)))
-  (define p3-owm-combat-air-cnt
-    (if (hash? p3-owm-kc-t)
-        (+ (hash-ref p3-owm-kc-t 'banshee 0)
-           (hash-ref p3-owm-kc-t 'oracle 0)
-           (hash-ref p3-owm-kc-t 'phoenix 0)
-           (hash-ref p3-owm-kc-t 'mutalisk 0)
-           (hash-ref p3-owm-kc-t 'void-ray 0)
-           (hash-ref p3-owm-kc-t 'voidray 0)
-           (hash-ref p3-owm-kc-t 'liberator 0)
-           (hash-ref p3-owm-kc-t 'liberator-ag 0)
-           (hash-ref p3-owm-kc-t 'viking 0)
-           (hash-ref p3-owm-kc-t 'viking-fighter 0)
-           (hash-ref p3-owm-kc-t 'corruptor 0)
-           (hash-ref p3-owm-kc-t 'battlecruiser 0)
-           (hash-ref p3-owm-kc-t 'carrier 0)
-           (hash-ref p3-owm-kc-t 'tempest 0)
-           (hash-ref p3-owm-kc-t 'brood-lord 0)
-           (hash-ref p3-owm-kc-t 'broodlord 0)
-           (hash-ref p3-owm-kc-t 'mothership 0))
-        0))
-  (define p3-enemy-air-cnt (max p3-vis-air-cnt p3-owm-combat-air-cnt))
-  (define p3-enemy-colossus-cnt
-    (max p3-vis-colossus-cnt
-         (if (hash? p3-owm-kc-t) (hash-ref p3-owm-kc-t 'colossus 0) 0)))
-  (define p3-enemy-robo-bay?
-    (or (> (fp-enemy-count fp 'robotics-bay) 0)
-        (and (hash? p3-owm-bc-t)
-             (> (+ (hash-ref p3-owm-bc-t 'robotics-bay 0)
-                   (hash-ref p3-owm-bc-t 'robotics-support-bay 0))
-                0))))
+                  (not (and (= (length ccs) 1) (>= (l2-ctx-minerals ctx) 350) (<= live-enemy-threat-supply 0))))))) ; pro-data: 1-base CC finish sprint
+  ;; Shared Air / Cloak / Proxy threat metrics from `l2-terran-frame-intel`
+  (define p3-banshee-cnt (hash-ref intel 'banshee-cnt 0))
+  (define p3-enemy-air-cnt (hash-ref intel 'combat-air-cnt 0))
+  (define p3-enemy-colossus-cnt (hash-ref intel 'colossus-cnt 0))
   (define tvp-colossus-viking-target
-    (if (or (> p3-enemy-colossus-cnt 0) p3-enemy-robo-bay?)
-        (min 16 (max 3 (* 3 (max 1 p3-enemy-colossus-cnt))))
-        0))
-  (define p3-tvt-enemy-tank-ground-core?
-    (and (eq? effective-enemy-race 'Terran)
-         (not enemy-capital-air?)
-         (>= p3-enemy-tank-cnt 4)
-         (>= p3-enemy-bio-cnt 4)))
+    (if (or (> p3-enemy-colossus-cnt 0) (hash-ref intel 'robo-bay? #f))
+        (min 16 (max 3 (* 3 (max 1 p3-enemy-colossus-cnt)))) 0))
+  (define p3-tvt-enemy-tank-ground-core? (hash-ref intel 'tvt-tank-core? #f))
   (define enemy-air-dominated-p3?
-    (and (not p3-tvt-enemy-tank-ground-core?)
-         (>= p3-enemy-air-cnt 4)
-         (>= p3-enemy-air-cnt p3-enemy-gnd-cnt)))
+    (and (not p3-tvt-enemy-tank-ground-core?) (>= p3-enemy-air-cnt 4)
+         (>= p3-enemy-air-cnt (length (frame-perception-enemy-ground-combat fp)))))
   (define desired-viking-cap
     (max tvp-colossus-viking-target
-         (cond
-           [enemy-capital-air? 24]
-           [p3-tvt-enemy-tank-ground-core? 8]
-           [enemy-air-dominated-p3? 20]
-           [(or (enemy-tech-observation-requires-anti-air? tech-obs) endgame-corner-hunt?) 12]
-           [else 10])))
-  (define p3-real-combat-air-urgent?
-    (or enemy-capital-air?
-        (>= p3-banshee-cnt 2)
-        (>= p3-enemy-air-cnt 3)
-        enemy-air-dominated-p3?))
-  ;; L29-P0-3 (`#52 DT:7`, `#54 Banshee:14`, `CloakLoss -> 0`) + Loop 68 B2: Train urgent `Raven #1` FIRST
-  ;; before Barracks/Factory spend minerals/gas whenever a live or OWM cloaked/burrowed threat is active with 0 Ravens!
+         (cond [enemy-capital-air? 24]
+               [p3-tvt-enemy-tank-ground-core? 8]
+               [enemy-air-dominated-p3? 20]
+               [(or (enemy-tech-observation-requires-anti-air? tech-obs) endgame-corner-hunt?) 12]
+               [else 10])))
+  (define p3-real-combat-air-urgent? (or (hash-ref intel 'real-combat-air-urgent? #f) enemy-air-dominated-p3?))
   (define terran-raven-cloak-urgent?
-    (and live-game?
-         (= (l2-unit-count ctx 'raven) 0)
-         (or (pair? (l2-shimmer-ripples ctx))
-             (> p3-banshee-cnt 0)
-             (and (hash? p3-owm-kc-t)
-                  (> (+ (hash-ref p3-owm-kc-t 'dark-templar 0)
-                        (hash-ref p3-owm-kc-t 'lurker 0)
-                        (hash-ref p3-owm-kc-t 'lurker-burrowed 0)
-                        (hash-ref p3-owm-kc-t 'lurker-mp 0)
-                        (hash-ref p3-owm-kc-t 'lurker-mp-burrowed 0)
-                        (hash-ref p3-owm-kc-t 'ghost 0))
-                     0))
-             (and (hash? p3-owm-bc-t)
-                  (> (+ (hash-ref p3-owm-bc-t 'dark-shrine 0)
-                        (hash-ref p3-owm-bc-t 'lurker-den 0)
-                        (hash-ref p3-owm-bc-t 'lurker-den-mp 0))
-                     0))
-             (threat-summary-cloak? ts))))
-  (when (and terran-raven-cloak-urgent?
-             (memq 'starport ready-bldg-types)
-             (memq 'starport-techlab ready-bldg-types)
-             (l2-can-spend-supply? ctx (sc2-supply-cost 'raven)))
+    (and live-game? (= (l2-unit-count ctx 'raven) 0)
+         (or (pair? (l2-shimmer-ripples ctx)) (> p3-banshee-cnt 0)
+             (hash-ref intel 'owm-cloak? #f) (threat-summary-cloak? ts))))
+  ;; Urgent Raven #1 vs active/OWM cloak BEFORE Barracks/Factory spend minerals/gas
+  (when (and terran-raven-cloak-urgent? (memq 'starport ready-bldg-types)
+             (memq 'starport-techlab ready-bldg-types) (l2-can-spend-supply? ctx (sc2-supply-cost 'raven)))
     (l2-try-train-unit! ctx 'raven 'starport 6 #:respect-bo-reserve? #f))
   (define terran-3cc-need-tank-parity?
-    (and has-fac-tl?
-         (< cur-siege-tanks-p3 (if (eq? effective-enemy-race 'Terran) 3 2))
+    (and has-fac-tl? (< cur-siege-tanks-p3 (if (eq? effective-enemy-race 'Terran) 3 2))
          (>= (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank))))
   (define terran-tank-bypass-save-hold?
-    (or (and brain-sched-siege-tank-p3?
-             (or (not terran-brain-saving-2base-cc?)
-                 terran-3cc-need-tank-parity?))
-        (and (or (not terran-brain-saving-expand-cc?)
-                 (and terran-brain-saving-2base-cc? terran-3cc-need-tank-parity?))
+    (or (and brain-sched-siege-tank-p3? (or (not terran-brain-saving-2base-cc?) terran-3cc-need-tank-parity?))
+        (and (or (not terran-brain-saving-expand-cc?) (and terran-brain-saving-2base-cc? terran-3cc-need-tank-parity?))
              (or tvt-need-tanks-p3?
                  (and tvp-need-tanks-p3? (>= (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank)))
                  (and terran-brain-saving-2base-cc? terran-3cc-need-tank-parity?)))))
-  ;; Loop 85B (`Mode B #16` TvP Proxy): Hoist above the outer Phase-3 `terran-prod-save-hold?`
-  ;; gate so 1-base CC escrow NEVER blocks Vikings #1..#3 or Cyclones #1..#2 (bare Factory on
-  ;; SC2 4.10 or TechLab Factory on 5.0.14+) ahead of Medivacs/Tanks/Mines/Marauders!
-  (define l85-p3-wall-st (l2-ctx-wall-st ctx))
-  (define l85-p3-rush-prob
-    (exact->inexact (safe-finite-real (hash-ref l85-p3-wall-st 'l85-rush-prob 0.0) 0.0)))
-  (define l85-tvp-proxy-p3?
-    (and live-game?
-         (eq? effective-enemy-race 'Protoss)
-         (< frame 7392)
-         (or (>= l85-p3-rush-prob 0.60)
-             (l2-ctx-forward-proxy-detected? ctx)
-             (eq? (hash-ref l85-p3-wall-st 'l85-1base-double-gas? #f) #t)
-             (eq? (hash-ref l85-p3-wall-st 'l85-missing-main-prod? #f) #t))))
-  (define l85-cyclone-needs-techlab-p3? (sc2-unit-requires-techlab? 'cyclone))
-  (define l85-tvp-proxy-sp-started?
-    (>= (l2-building-present-or-pending-count ctx 'starport) 1))
+  (define l85-tvp-proxy-p3? (hash-ref intel 'tvp-proxy? #f))
+  (define l85-tvp-proxy-sp-started? (>= (l2-building-present-or-pending-count ctx 'starport) 1))
   (define l85-tvp-proxy-want-cyclone?
-    (and l85-tvp-proxy-p3?
-         l85-tvp-proxy-sp-started?
-         (or (not l85-cyclone-needs-techlab-p3?) has-fac-tl?)
+    (and l85-tvp-proxy-p3? l85-tvp-proxy-sp-started?
+         (or (not (sc2-unit-requires-techlab? 'cyclone)) has-fac-tl?)
          (< (l2-unit-count ctx 'cyclone) 2)))
   (define l85-tvp-proxy-hold-fac-for-sp-or-cyclone?
-    (and l85-tvp-proxy-p3?
-         (or (not l85-tvp-proxy-sp-started?)
-             (< (l2-unit-count ctx 'cyclone) 2))))
+    (and l85-tvp-proxy-p3? (or (not l85-tvp-proxy-sp-started?) (< (l2-unit-count ctx 'cyclone) 2))))
   (define l85-tvp-proxy-bypass-save-hold?
     (and l85-tvp-proxy-p3?
-         (or (and (memq 'starport ready-bldg-types)
-                  (< (l2-unit-count ctx 'viking) 3))
-             l85-tvp-proxy-want-cyclone?)))
-  (when (and (or (not terran-prod-save-hold?)
-                    terran-tank-bypass-save-hold?
-                    terran-early-marine-bypass?
-                    p3-fast-rush-override?
-                    l85-tvp-proxy-bypass-save-hold?
-                    (l2-ctx-early-survival-crisis? ctx)
-                    (and crisis-tech-upgrade-deferral?
-                         (not (and terran-brain-saving-expand-cc?
-                                   (<= live-enemy-threat-supply live-army-supply))))
-                    enemy-capital-air?
-                    p3-real-combat-air-urgent?
-                    (and endgame-corner-hunt? (< (l2-unit-count ctx 'viking) 2)))
-                (or crisis-tech-upgrade-deferral?
-                    terran-tank-bypass-save-hold?
-                    p3-fast-rush-override?
-                    l85-tvp-proxy-bypass-save-hold?
-                    (l2-ctx-early-survival-crisis? ctx)
-                    p3-real-combat-air-urgent?
-                    (and (not terran-orbital-save-hold?) (not brain-saving-oc1-p3?))
-                    (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'marine)) (sc2-min-cost 'orbital-command)))
-                (l2-can-spend-supply? ctx (sc2-supply-cost 'marine)))
-       ;; L37-P0-2 + L53-W2-1 + L56-W2-3 + Loop 68 B2:
-       ;; Train priority `siege-tank` FIRST (preserving fast Tank #1/#2), EXCEPT:
-       ;; (a) when urgent real combat air needs Starport Vikings (`yield-tank-for-urgent-air-aa?`), or
-       ;; (b) in non-TvT once `SiegeTank >= 2` and `Starport` is idle with `0` Medivacs (`yield-tank3-for-medivac1?`).
-       (define yield-tank-for-urgent-air-aa?
-         (and live-game?
-              p3-real-combat-air-urgent?
-              (or (>= cur-siege-tanks-p3 1) (>= p3-banshee-cnt 2))
-              (memq 'starport ready-bldg-types)
-              (> (hash-ref open-prod-slots 'starport 0) 0)
-              (< (l2-unit-count ctx 'viking)
-                 (min desired-viking-cap (max 6 (+ 2 p3-banshee-cnt))))
-              (l2-can-spend-supply? ctx (sc2-supply-cost 'viking))
-              (< (- (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank))
-                 (sc2-gas-cost 'viking))))
-       (define yield-tank3-for-medivac1?
-         (and live-game?
-              (not (eq? effective-enemy-race 'Terran))
-              (>= cur-siege-tanks-p3 2)
-              (= (l2-unit-count ctx 'medivac) 0)
-              (memq 'starport ready-bldg-types)
-              (> (hash-ref open-prod-slots 'starport 0) 0)
-              (not enemy-capital-air?)
-              (or (not (enemy-tech-observation-requires-anti-air? tech-obs))
-                  (>= (l2-unit-count ctx 'viking) 2))
-              (>= (+ (l2-unit-count ctx 'marine) (l2-unit-count ctx 'marauder)) 4)
-              (l2-can-spend-supply? ctx (sc2-supply-cost 'medivac))
-              (or (< (l2-ctx-minerals ctx) (+ (sc2-min-cost 'siege-tank) (sc2-min-cost 'medivac)))
-                  (< (l2-ctx-gas ctx) (+ (sc2-gas-cost 'siege-tank) (sc2-gas-cost 'medivac))))))
-       (when (and terran-priority-tank-p3?
-                  (not l85-tvp-proxy-hold-fac-for-sp-or-cyclone?)
-                  (not yield-tank-for-urgent-air-aa?)
-                  (not yield-tank3-for-medivac1?)
-                  (or (not terran-prod-save-hold?)
-                      terran-tank-bypass-save-hold?
-                      terran-cannon-breakout-mode?
-                      crisis-tech-upgrade-deferral?)
-                  (>= (l2-ctx-minerals ctx) (sc2-min-cost 'siege-tank))
-                  (>= (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank))
-                  (l2-can-spend-supply? ctx (sc2-supply-cost 'siege-tank)))
-         (l2-try-train-unit! ctx 'siege-tank 'factory 6 #:respect-bo-reserve? #f))
-       ;; L35-P0-3 + Loop 68 B2: Pre-5:00 early-rush Hellion/Cyclone/Marine override!
-       ;; On a TvT TechLab Factory, cap fast-rush Hellions at `< 1` (and hold `>= 75G` for Tank #1,
-       ;; or train 1 `cyclone` at `100..124G` vs >= 3 Reapers) so TechLab Factory never locks on 4 Hellions!
-       (when p3-fast-rush-override?
-         (when (and (eq? effective-enemy-race 'Terran)
-                    has-fac-tl?
-                    (memq 'factory ready-bldg-types)
-                    (= cur-siege-tanks-p3 0)
-                    (>= _p3-t-reap 3)
-                    (= (l2-unit-count ctx 'cyclone) 0)
-                    (>= (l2-ctx-gas ctx) (sc2-gas-cost 'cyclone))
-                    (< (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank))
-                    (l2-can-spend-supply? ctx (sc2-supply-cost 'cyclone)))
-           (l2-try-train-unit! ctx 'cyclone 'factory 6 #:respect-bo-reserve? #f))
-         ;; Loop 68B: Extend TvT fast-rush Hellion `< 1` cap to ALSO cover a bare Factory #1 waiting
-         ;; on `FactoryTechLab` (`0` Tanks) and hold Hellion `#2+` at `>= 25G` so Factory #1 attaches
-         ;; `FactoryTechLab (50M/25G)` -> `Siege Tank #1` immediately after Hellion #1!
-         (define tvt-bare-fac-needs-tl-p3?
-           (and (eq? effective-enemy-race 'Terran)
-                (not has-fac-tl?)
-                (not (l2-building-present-or-pending? ctx 'factory-techlab #t))
-                (= cur-siege-tanks-p3 0)))
-         (when (and (memq 'factory ready-bldg-types)
-                    (not l85-tvp-proxy-hold-fac-for-sp-or-cyclone?)
-                    (< (+ (l2-unit-count ctx 'hellion) (l2-unit-count ctx 'hellbat))
-                       (if (and (eq? effective-enemy-race 'Terran)
-                                (or has-fac-tl? tvt-bare-fac-needs-tl-p3?))
-                           1
-                           4))
-                    (not (and (eq? effective-enemy-race 'Terran)
-                              (= cur-siege-tanks-p3 0)
-                              (or (and has-fac-tl? (>= (l2-ctx-gas ctx) 75))
-                                  (and (>= (+ (l2-unit-count ctx 'hellion) (l2-unit-count ctx 'hellbat)) 1)
-                                       (>= (l2-ctx-gas ctx) 25)))))
-                    (not (and (eq? effective-enemy-race 'Terran)
-                              (not p3-reaper-or-ling-swarm-override?)
-                              (< (l2-unit-count ctx 'siege-tank) 4)
-                              (or has-fac-tl?
-                                  (and (not (l2-building-present-or-pending? ctx 'factory-techlab #t))
-                                       (let ([bf (l2-grounded-bare-facility ctx 'factory 'factory-techlab)])
-                                         (and bf (not (l2-addon-pad-blocked? ctx bf))))))))
-                    (or (not has-fac-tl?)
-                        p3-reaper-or-ling-swarm-override?
-                        (< (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank)))
-                    (l2-can-spend-supply? ctx (sc2-supply-cost 'hellion)))
-           (l2-try-train-unit! ctx 'hellion 'factory 6 #:respect-bo-reserve? #f))
-         (when (and (memq 'barracks ready-bldg-types)
-                    (not terran-hold-for-siege-tank-now?)
-                    (< (l2-unit-count ctx 'marine) 10)
-                    (l2-can-spend-supply? ctx (sc2-supply-cost 'marine)))
-           (l2-try-train-unit! ctx 'marine 'barracks 5 #:respect-bo-reserve? #f)))
-       (define-values (enemy-stalker-cnt-thor enemy-heavy-cap-air?)
-         (if (and has-fac-tl?
-                  (memq 'factory ready-bldg-types)
-                  (memq 'armory ready-bldg-types)
-                  (or (not terran-prod-save-hold?)
-                      enemy-capital-air?
-                      terran-cannon-breakout-mode?
-                      crisis-tech-upgrade-deferral?))
-             (values (fp-enemy-count fp 'stalker)
-                     (> (+ (fp-enemy-count fp 'battlecruiser) (fp-enemy-count fp 'carrier)
-                           (fp-enemy-count fp 'mothership) (fp-enemy-count fp 'brood-lord))
-                        0))
-             (values 0 #f)))
-       (define live-thor-cap
-         (cond
-           [(or (>= enemy-stalker-cnt-thor 6) enemy-heavy-cap-air?) 6]
-           [enemy-capital-air? 5]
-           [else 4]))
-       ;; Loop 85B (`Mode B #16` TvP Proxy): Proactively train Vikings #1..#3 from Starport
-       ;; BEFORE Medivacs/Tanks/Mines consume gas or Starport slots!
-       (when (and l85-tvp-proxy-p3?
-                  (memq 'starport ready-bldg-types)
-                  (< (l2-unit-count ctx 'viking) 3)
-                  (l2-can-spend-supply? ctx (sc2-supply-cost 'viking)))
-         (l2-try-train-unit! ctx 'viking 'starport 6 #:respect-bo-reserve? #f))
-       ;; Priority corner-hunter air-to-air: ensure >= 2 Vikings before Medivacs/tanks consume Starport/gas!
-       (when (and endgame-corner-hunt?
-                  (memq 'starport ready-bldg-types)
-                  (< (l2-unit-count ctx 'viking) 2))
-         (l2-try-train-unit! ctx 'viking 'starport 6 #:respect-bo-reserve? #f))
-       ;; Priority vs-Air & Anti-Colossus Vikings (`#5138231`): ensure >= 2 Vikings vs Air AND
-       ;; >= 3 Vikings per observed Colossus (or Robotics Bay) BEFORE Medivacs/Tanks consume gas!
-       ;; L49-W2 (`#02 TvT`): In the non-Colossus `requires-anti-air?` branch, yield gas to ready
-       ;; `FactoryTechLab` Siege Tank #1..#3 (`125G`) when no enemy Capital Air exists!
-       (when (and live-game?
-                  (not endgame-corner-hunt?)
-                  (or (not terran-prod-save-hold?) crisis-tech-upgrade-deferral? (> tvp-colossus-viking-target 0))
-                  (memq 'starport ready-bldg-types)
-                  (or (and (> tvp-colossus-viking-target 0)
-                           (< (l2-unit-count ctx 'viking) tvp-colossus-viking-target))
-                      (and (enemy-tech-observation-requires-anti-air? tech-obs)
-                           (< (l2-unit-count ctx 'viking) 2)
-                           (or (not (and has-fac-tl?
-                                         (> (hash-ref open-prod-slots 'factory 0) 0)
-                                         (not enemy-capital-air?)
-                                         (or brain-sched-siege-tank-p3?
-                                             (and tvt-need-tanks-p3? (< cur-siege-tanks-p3 3)))))
-                               (>= (- (l2-ctx-gas ctx) (sc2-gas-cost 'viking))
-                                   (sc2-gas-cost 'siege-tank))))))
-         (l2-try-train-unit! ctx 'viking 'starport 6 #:respect-bo-reserve? #f))
-       ;; Facing Capital Air: start ready Factory-TL Thor before uncapped Reactor Starport Vikings drain minerals!
-       (when (and enemy-capital-air?
-                  has-fac-tl?
-                  (memq 'factory ready-bldg-types)
-                  (memq 'armory ready-bldg-types)
-                  (< (l2-unit-count ctx 'thor) live-thor-cap))
-         (l2-try-train-unit! ctx 'thor 'factory 6 #:respect-bo-reserve? #f))
-       ;; Facing Capital Air with Starport-TL ready: queue 1 Raven (Interference Matrix / detection) before Vikings fill all Starport slots!
-       (when (and enemy-capital-air?
-                  (memq 'starport ready-bldg-types)
-                  (memq 'starport-techlab ready-bldg-types)
-                  (< (l2-unit-count ctx 'raven) 2))
-         (l2-try-train-unit! ctx 'raven 'starport 6 #:respect-bo-reserve? #f))
-       ;; L59 + Loop 68 B2: Immediately train Raven (with Starport-TL) and Vikings from ready
-       ;; Starport whenever live or OWM Banshees are active (`p3-banshee-cnt` hoisted above!).
-       (when (and (> p3-banshee-cnt 0)
-                  (memq 'starport ready-bldg-types)
-                  (memq 'starport-techlab ready-bldg-types)
-                  (< (l2-unit-count ctx 'raven) 1))
-         (l2-try-train-unit! ctx 'raven 'starport 6 #:respect-bo-reserve? #f))
-       (when (and (> p3-banshee-cnt 0)
-                  (memq 'starport ready-bldg-types)
-                  (< (l2-unit-count ctx 'viking) (min desired-viking-cap (max 6 (+ p3-banshee-cnt 2)))))
-         (l2-try-train-unit! ctx 'viking 'starport 6 #:respect-bo-reserve? #f))
-       ;; Priority Capital Air / Air-Dominated / Urgent Real Combat Air Vikings BEFORE Medivacs/Tanks consume Starport slots or gas!
-       (when (and (memq 'starport ready-bldg-types)
-                  (or enemy-capital-air? enemy-air-dominated-p3? p3-real-combat-air-urgent?)
-                  (< (l2-unit-count ctx 'viking)
-                     (if (or enemy-capital-air? enemy-air-dominated-p3?)
-                         desired-viking-cap
-                         (min desired-viking-cap (max 6 (+ 2 p3-banshee-cnt p3-enemy-air-cnt))))))
-         (l2-try-train-unit! ctx 'viking 'starport 6 #:respect-bo-reserve? #f))
-       ;; Priority bio sustain (#5122349) + Loop 64 B2 (Graph 18 Proportional Medivac Cap):
-       ;; Cap Medivacs proportionally to Bio supply (`<= floor(bio_sup / 5)`, max `6`,
-       ;; never `#3+` unless `bio_sup >= 14`) across ALL Starport Medivac train paths!
-       (define priority-medivac1-after-tanks?
-         (and (not (eq? effective-enemy-race 'Terran))
-              (>= cur-siege-tanks-p3 2)
-              (= (l2-unit-count ctx 'medivac) 0)
-              (not terran-brain-saving-expand-cc?)))
-       (define terran-bio-sup-p3
-         (+ (l2-unit-count ctx 'marine)
-            (* 2 (l2-unit-count ctx 'marauder))
-            (* 2 (l2-unit-count ctx 'ghost))
-            (l2-unit-count ctx 'reaper)))
-       (define prop-medivac-cap-p3
-         (let* ([raw-prop (max (if (or (>= terran-bio-sup-p3 6) priority-medivac1-after-tanks?) 1 0)
-                               (quotient terran-bio-sup-p3 5))]
-                [gated (if (< terran-bio-sup-p3 14) (min 2 raw-prop) raw-prop)])
-           (min 6 gated)))
-       (when (and live-game?
-                  (or (not l85-tvp-proxy-p3?) (>= (l2-unit-count ctx 'viking) 2))
-                  (or (not crisis-tech-upgrade-deferral?) priority-medivac1-after-tanks?)
-                  (or (not terran-prod-save-hold?) priority-medivac1-after-tanks?)
-                  (memq 'starport ready-bldg-types)
-                  (or (not (and (> (hash-ref open-prod-slots 'factory 0) 0)
-                                (or (and brain-sched-siege-tank-p3?
-                                         (not (and (not (eq? effective-enemy-race 'Terran))
-                                                   (>= cur-siege-tanks-p3 2)
-                                                   (= (l2-unit-count ctx 'medivac) 0))))
-                                    (and tvt-need-tanks-p3? (< cur-siege-tanks-p3 2)))))
-                      (and (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'medivac)) (sc2-min-cost 'siege-tank))
-                           (>= (- (l2-ctx-gas ctx) (sc2-gas-cost 'medivac)) (sc2-gas-cost 'siege-tank))))
-                  (or (not enemy-capital-air?) (>= (l2-unit-count ctx 'viking) 8))
-                  (or (not enemy-air-dominated-p3?)
-                      (>= (l2-unit-count ctx 'viking) (max 6 (+ 2 p3-enemy-air-cnt))))
-                  (or (= tvp-colossus-viking-target 0)
-                      (>= (l2-unit-count ctx 'viking) (min 6 tvp-colossus-viking-target)))
-                  (or (not (enemy-tech-observation-requires-anti-air? tech-obs))
-                      (>= (l2-unit-count ctx 'viking) 2))
-                  (>= (+ (l2-unit-count ctx 'marine) (l2-unit-count ctx 'marauder))
-                      (if (and (not (eq? effective-enemy-race 'Terran))
-                               (>= cur-siege-tanks-p3 2)
-                               (= (l2-unit-count ctx 'medivac) 0))
-                          4
-                          6))
-                  (< (l2-unit-count ctx 'medivac) (min (if enemy-capital-air? 1 2) prop-medivac-cap-p3))
-                  (l2-can-spend-supply? ctx (sc2-supply-cost 'medivac)))
-         (l2-try-train-unit! ctx 'medivac 'starport 6 #:respect-bo-reserve? #f))
-       ;; Factory production first (Group 6): Siege Tank / Cyclone / Thor on Factory
-       (when (and (or (not terran-prod-save-hold?)
-                      l85-tvp-proxy-want-cyclone?
-                      (and brain-sched-siege-tank-p3?
-                           (or (not terran-brain-saving-2base-cc?)
-                               terran-3cc-need-tank-parity?))
-                      (and terran-brain-saving-2base-cc? terran-3cc-need-tank-parity?)
-                      (and tvt-need-tanks-p3? has-fac-tl? (not terran-brain-saving-expand-cc?))
-                      (and tvp-need-tanks-p3? has-fac-tl? (not terran-brain-saving-expand-cc?)
-                           (>= (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank)))
-                      terran-cannon-breakout-mode?
-                      crisis-tech-upgrade-deferral?
-                      enemy-capital-air?)
-                  (memq 'factory ready-bldg-types))
-         ;; Loop 85B (`Mode B #16` TvP Proxy): Directly train Cyclone #1..#2 ahead of Tanks/Mines/Hellions
-         ;; once Starport #1 is started (bare Factory on SC2 4.10, TechLab Factory on 5.0.14+)!
-         (when (and l85-tvp-proxy-want-cyclone?
-                    (l2-can-spend-supply? ctx (sc2-supply-cost 'cyclone)))
-           (l2-try-train-unit! ctx 'cyclone 'factory 6 #:respect-bo-reserve? #f))
-         (when (and has-fac-tl?
-                    (memq 'armory ready-bldg-types)
-                    (or enemy-capital-air?
-                        (l2-starport-escrow-ok? ctx (sc2-min-cost 'thor) (sc2-gas-cost 'thor)))
-                    (or (and enemy-capital-air?
-                             (< (l2-unit-count ctx 'thor) live-thor-cap)
-                             (>= (l2-ctx-minerals ctx) (sc2-min-cost 'thor))
-                             (>= (l2-ctx-gas ctx) (sc2-gas-cost 'thor)))
-                        (and (or (enemy-tech-observation-requires-anti-air? tech-obs)
-                                 (and (not crisis-tech-upgrade-deferral?)
-                                      (>= (l2-unit-count ctx 'siege-tank) 4)))
-                             (< (l2-unit-count ctx 'thor) 4)
-                             (>= (l2-ctx-minerals ctx) (sc2-min-cost 'thor))
-                             (>= (l2-ctx-gas ctx) (sc2-gas-cost 'thor)))
-                        (l2-plan-wants-now? ctx 'thor))
-                    (or enemy-capital-air?
-                        (not terran-bo-escrow-imminent?)
-                        (l2-can-spend-by-priority? ctx 'thor 'combat-unit)))
-           (l2-try-train-unit! ctx 'thor 'factory 6 #:respect-bo-reserve? (and (not enemy-capital-air?) terran-bo-escrow-imminent?)))
-         ;; W9-P0-1-rt / W11-P0-2-rt / L36-P0-3 (`#5138233` TvP 14 Widow Mines): Count pending
-         ;; Widow Mines and strictly cap TvP Widow Mines `<= 2` early (`< 5:30` / `< 2` CCs)
-         ;; and `<= 3` midgame so bare Factories never spam 14 Mines while starving Starport/Bio!
-         (define cur-widow-mines
-           (+ (l2-unit-count ctx 'widow-mine)
-              (order-ledger-pending-count-for-type oledger 'widow-mine frame)))
-         (define cur-siege-tanks (l2-unit-count ctx 'siege-tank))
-         (define cur-factory-cnt (l2-cur-ally-canon-bldg-count ctx 'factory))
-         (define tvt-need-tanks?
-           (and (eq? effective-enemy-race 'Terran) (< cur-siege-tanks 4)))
-         (define max-widow-mine-cap
-           (cond
-             [tvt-need-tanks? 1]
-             [(eq? effective-enemy-race 'Protoss)
-              (if (or (< frame 7392) (< (length ccs) 2)) 2 3)]
-             [else 4]))
-         ;; L24-P0-3 (`#47/#17/#41` `TvT0Tank`): Always hold TechLab Factory for Siege Tanks
-         ;; even at 0..49G while `< 4` Tanks in TvT (`< 3` non-TvT) so 25G Widow Mines and
-         ;; 100M Hellions can NEVER infinite-drain gas/slots ahead of Siege Tanks!
-         (define hold-fac-tl-for-tank?
-           (and live-game?
-                has-fac-tl?
-                (not enemy-capital-air?)
-                (or (not p3-reaper-or-ling-swarm-override?)
-                    (and (eq? effective-enemy-race 'Terran)
-                         (or (>= (+ (l2-unit-count ctx 'hellion) (l2-unit-count ctx 'hellbat)) 1)
-                             (and (= cur-siege-tanks 0) (>= (l2-ctx-gas ctx) 75)))))
-                (or (< cur-siege-tanks (if (eq? effective-enemy-race 'Terran) 4 3))
-                    (and (< cur-siege-tanks 6)
-                         (>= (l2-ctx-gas ctx) 50)))))
-         ;; W18-P0-3-rt / L20-P0-3 / L52 (`#17/#32/#77 TvT` `TvT0Tank`):
-         ;; Never let bare-Factory WidowMine/Hellion clog Factory #1 in TvT (even `< 22` workers!)
-         ;; or non-TvT once `total-workers >= 22` while `factory-techlab` is missing!
-         (define hold-bare-fac-for-techlab?
-           (and live-game?
-                (or (not p3-reaper-or-ling-swarm-override?)
-                    (and (eq? effective-enemy-race 'Terran)
-                         (= cur-siege-tanks 0)
-                         (>= (+ (l2-unit-count ctx 'hellion) (l2-unit-count ctx 'hellbat)) 1)))
-                (or (eq? effective-enemy-race 'Terran) (not p3-fast-rush-override?))
-                (not has-fac-tl?)
-                (not (l2-building-present-or-pending? ctx 'factory-techlab #t))
-                (let ([bf (l2-grounded-bare-facility ctx 'factory 'factory-techlab)])
-                  (and bf (not (l2-addon-pad-blocked? ctx bf))))
-                (or (eq? effective-enemy-race 'Terran)
-                    (>= total-workers 22)
-                    (and (>= (l2-ctx-gas ctx) (sc2-gas-cost 'factory-techlab))
-                         (< (l2-ctx-minerals ctx) 125)
-                         (>= live-army-supply 4)
-                         (or (eq? (l2-ctx-prio-saving-for-sym ctx) 'factory-techlab)
-                             (member '(build factory-techlab) (l2-ctx-prio-scheduled-actions ctx)))))))
-         (if has-fac-tl?
-             (when (and (not l85-tvp-proxy-hold-fac-for-sp-or-cyclone?)
-                        (not yield-tank-for-urgent-air-aa?)
-                        (or (not enemy-capital-air?)
-                            (>= (l2-unit-count ctx 'viking) 12)
-                            (>= (l2-ctx-gas ctx) 250))
-                        ;; L28-P0-3 / L37-P0-2 (`#17` TvT0Tank & TvP): Bypass Starport escrow whenever
-                        ;; Brain scheduled `siege-tank`, `tvt-need-tanks?`, or `tvp-need-tanks-p3?`!
-                        (or terran-cannon-breakout-mode?
-                            crisis-tech-upgrade-deferral?
-                            brain-sched-siege-tank-p3?
-                            tvt-need-tanks?
-                            tvp-need-tanks-p3?
-                            (l2-starport-escrow-ok? ctx (sc2-min-cost 'siege-tank) (sc2-gas-cost 'siege-tank))))
-               (l2-try-train-unit! ctx 'siege-tank 'factory 6 #:respect-bo-reserve? #f))
-             (when (and (not l85-tvp-proxy-hold-fac-for-sp-or-cyclone?)
-                        (not hold-bare-fac-for-techlab?)
-                        (or (not live-game?) (< cur-widow-mines max-widow-mine-cap))
-                        (or crisis-tech-upgrade-deferral?
-                            (l2-starport-escrow-ok? ctx (sc2-min-cost 'widow-mine) (sc2-gas-cost 'widow-mine))))
-               (l2-try-train-unit! ctx 'widow-mine 'factory 6)))
-         (when (and (not l85-tvp-proxy-hold-fac-for-sp-or-cyclone?)
-                    (not hold-fac-tl-for-tank?)
-                    (not hold-bare-fac-for-techlab?)
-                    (or crisis-tech-upgrade-deferral?
-                        (l2-starport-escrow-ok? ctx (sc2-min-cost 'hellion) (sc2-gas-cost 'hellion)))
-                    (if live-game?
-                        (and (or (not has-fac-tl?) (< (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank)))
-                             (or (< (l2-unit-count ctx 'hellion) 4)
-                                 (> (hash-ref open-prod-slots 'factory 0) 0)))
-                        (or (< (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank))
-                            (>= (l2-ctx-minerals ctx) (+ (sc2-min-cost 'siege-tank) (* 2 (sc2-min-cost 'marine)))))))
-           (l2-try-train-unit! ctx 'hellion 'factory 6 #:respect-bo-reserve? (and live-game? terran-bo-escrow-imminent?)))
-         ;; Continuous Factory idle-slot fill when not waiting on an imminent (< 3s) priority escrow
-         (when (and live-game?
-                    (not l85-tvp-proxy-hold-fac-for-sp-or-cyclone?)
-                    (> (hash-ref open-prod-slots 'factory 0) 0)
-                    (not terran-prod-save-hold?)
-                    (not terran-bo-escrow-imminent?))
-           (when (and has-fac-tl?
-                      (not yield-tank-for-urgent-air-aa?)
-                      (or (not enemy-capital-air?) (>= (l2-ctx-gas ctx) 250))
-                      (or brain-sched-siege-tank-p3?
-                          tvt-need-tanks?
-                          (l2-starport-escrow-ok? ctx (sc2-min-cost 'siege-tank) (sc2-gas-cost 'siege-tank))))
-             (l2-try-train-unit! ctx 'siege-tank 'factory 6 #:respect-bo-reserve? #f))
-           (when (and (< cur-widow-mines max-widow-mine-cap)
-                      (not hold-fac-tl-for-tank?)
-                      (not hold-bare-fac-for-techlab?)
-                      (not (and has-fac-tl? (<= cur-factory-cnt 1)))
-                      (not (and has-fac-tl? tvt-need-tanks?))
-                      (l2-starport-escrow-ok? ctx (sc2-min-cost 'widow-mine) (sc2-gas-cost 'widow-mine)))
-             (l2-try-train-unit! ctx 'widow-mine 'factory 6 #:respect-bo-reserve? #f))
-           (when (and (not hold-fac-tl-for-tank?)
-                      (not hold-bare-fac-for-techlab?)
-                      (> (hash-ref open-prod-slots 'factory 0) 0)
-                      (l2-starport-escrow-ok? ctx (sc2-min-cost 'hellion) 0))
-             (l2-try-train-unit! ctx 'hellion 'factory 6 #:respect-bo-reserve? #f))))
-       ;; Starport production (Group 6): Battlecruiser -> Raven -> Vikings (up to 24 vs capital air) -> Medivac -> Liberator
-       (when (and (or (not terran-prod-save-hold?) enemy-capital-air? p3-real-combat-air-urgent?)
-                  (memq 'starport ready-bldg-types))
-         (when (and (memq 'fusion-core ready-bldg-types)
-                    (memq 'starport-techlab ready-bldg-types)
-                    (< (l2-unit-count ctx 'battlecruiser) 4)
-                    (or (l2-plan-wants-now? ctx 'battlecruiser)
-                        (and (>= (l2-ctx-minerals ctx) 450) (>= (l2-ctx-gas ctx) 350)))
-                    (l2-can-spend-supply? ctx (sc2-supply-cost 'battlecruiser)))
-           (l2-try-train-unit! ctx 'battlecruiser 'starport 6 #:respect-bo-reserve? (if live-game? terran-bo-escrow-imminent? #t)))
-         (when (and (memq 'starport-techlab ready-bldg-types)
-                    (< (l2-unit-count ctx 'raven)
-                       (if (or enemy-capital-air? terran-raven-cloak-urgent? (enemy-tech-observation-requires-detection? tech-obs)) 2 1))
-                    (or enemy-capital-air?
-                        terran-raven-cloak-urgent?
-                        (enemy-tech-observation-requires-detection? tech-obs)
-                        endgame-corner-hunt?
-                        (l2-plan-wants-now? ctx 'raven)
-                        (and live-game? (>= live-army-supply 30))))
-           (l2-try-train-unit! ctx 'raven 'starport 6
-                               #:respect-bo-reserve? (and (not enemy-capital-air?)
-                                                          (not terran-raven-cloak-urgent?)
-                                                          (if live-game? terran-bo-escrow-imminent? #t))))
-         ;; L49-W2 + L50-W1 + Loop 68 B2: Exempt real combat air (`p3-real-combat-air-urgent?`)
-         ;; and cloak-urgent Raven from Tank gas-yield so Vikings/Ravens never starve vs Banshees/air!
-         (define sp-yield-gas-for-tank?
-           (and live-game?
-                has-fac-tl?
-                (> (hash-ref open-prod-slots 'factory 0) 0)
-                (not enemy-capital-air?)
-                (not p3-real-combat-air-urgent?)
-                (or brain-sched-siege-tank-p3?
-                    (and tvt-need-tanks-p3? (< cur-siege-tanks-p3 3)))))
-         (define (sp-tank-gas-ok? unit-sym)
-           (or (not sp-yield-gas-for-tank?)
-               (and (memq unit-sym '(viking raven))
-                    (or p3-real-combat-air-urgent? terran-raven-cloak-urgent?))
-               (and (eq? unit-sym 'medivac)
-                    (or (and (not tvt-need-tanks-p3?) (< (l2-unit-count ctx 'medivac) 2))
-                        (and (not (eq? effective-enemy-race 'Terran))
-                             (>= cur-siege-tanks-p3 2)
-                             (= (l2-unit-count ctx 'medivac) 0))))
-               (>= (- (l2-ctx-gas ctx) (sc2-gas-cost unit-sym))
-                   (sc2-gas-cost 'siege-tank))))
-         (when (and live-game?
-                    (or enemy-capital-air?
-                        p3-real-combat-air-urgent?
-                        (enemy-tech-observation-requires-anti-air? tech-obs))
-                    (sp-tank-gas-ok? 'viking)
-                    (< (l2-unit-count ctx 'viking)
-                       (if (or enemy-capital-air? p3-real-combat-air-urgent?)
-                           (min desired-viking-cap (max 6 (+ 2 p3-banshee-cnt p3-enemy-air-cnt)))
-                           2)))
-           (l2-try-train-unit! ctx 'viking 'starport 6 #:respect-bo-reserve? #f))
-         (define base-medivac-cap
-           (cond
-             [enemy-capital-air? 2]
-             [(enemy-tech-observation-requires-anti-air? tech-obs)
-              (if (>= (l2-unit-count ctx 'viking) 8) 4 2)]
-             [(or (>= (length ccs) 4) (>= eff-phase-supply 130)) 6]
-             [else 4]))
-         (define desired-medivac-cap
-           (min base-medivac-cap prop-medivac-cap-p3))
-         (when (and (or (not l85-tvp-proxy-p3?) (>= (l2-unit-count ctx 'viking) 2))
-                    (or (not enemy-capital-air?) (>= (l2-unit-count ctx 'viking) 12))
-                    (or (not live-game?)
-                        (not (enemy-tech-observation-requires-anti-air? tech-obs))
-                        (>= (l2-unit-count ctx 'viking) 2))
-                    (sp-tank-gas-ok? 'medivac)
-                    (or (not live-game?)
-                        (and (< (l2-unit-count ctx 'medivac) desired-medivac-cap)
-                             (or (< (l2-unit-count ctx 'medivac)
-                                    (min desired-medivac-cap
-                                         (if (enemy-tech-observation-requires-anti-air? tech-obs) 2 4)))
-                                 (not terran-bo-escrow-imminent?)
-                                 (l2-can-spend-by-priority? ctx 'medivac 'combat-unit)))))
-           (l2-try-train-unit! ctx 'medivac 'starport 6 #:respect-bo-reserve? (if live-game? terran-bo-escrow-imminent? #t)))
-         (when (and live-game?
-                    (or enemy-capital-air? (enemy-tech-observation-requires-anti-air? tech-obs))
-                    (sp-tank-gas-ok? 'viking)
-                    (< (l2-unit-count ctx 'viking) (if enemy-capital-air? desired-viking-cap 8)))
-           (l2-try-train-unit! ctx 'viking 'starport 6 #:respect-bo-reserve? #f))
-         (define enemy-ground-siege-for-lib?
-           (> (+ (fp-enemy-count fp 'siege-tank) (fp-enemy-count fp 'siege-tank-sieged)
-                 (fp-enemy-count fp 'lurker) (fp-enemy-count fp 'lurker-burrowed)
-                 (fp-enemy-count fp 'ultralisk))
-              0))
-         (define desired-liberator-cap
-           (cond
-             [(>= (length ccs) 4) 8]
-             [enemy-ground-siege-for-lib? 6]
-             [else 4]))
-         (when (and (sp-tank-gas-ok? 'viking)
-                    (or (not live-game?)
-                        (and (or enemy-capital-air? (enemy-tech-observation-requires-anti-air? tech-obs))
-                             (< (l2-unit-count ctx 'viking) desired-viking-cap))
-                        (and endgame-corner-hunt?
-                             (< (l2-unit-count ctx 'viking) 10))
-                        (and (< (l2-unit-count ctx 'viking) desired-viking-cap)
-                             (>= (l2-unit-count ctx 'medivac) 2)
-                             (or (l2-plan-wants-now? ctx 'viking)
-                                 (not terran-bo-escrow-imminent?)
-                                 (>= (l2-unit-count ctx 'liberator) desired-liberator-cap))
-                             (or (not terran-bo-escrow-imminent?)
-                                 (l2-can-spend-by-priority? ctx 'viking 'combat-unit)))))
-           (l2-try-train-unit! ctx 'viking 'starport 6 #:respect-bo-reserve? (and (not enemy-capital-air?) (if live-game? terran-bo-escrow-imminent? #t))))
-         (when (and (< (l2-unit-count ctx 'liberator) desired-liberator-cap)
-                    (sp-tank-gas-ok? 'liberator)
-                    (or (l2-plan-wants-now? ctx 'liberator)
-                        (and live-game?
-                             (>= eff-phase-supply 80)
-                             (>= (l2-unit-count ctx 'medivac) (if enemy-ground-siege-for-lib? 1 2))))
-                    (or (not terran-bo-escrow-imminent?)
-                        (l2-can-spend-by-priority? ctx 'liberator 'combat-unit)))
-           (l2-try-train-unit! ctx 'liberator 'starport 6 #:respect-bo-reserve? (if live-game? terran-bo-escrow-imminent? #t)))
-         ;; Continuous Starport idle-slot fill when not waiting on an imminent (< 3s) priority escrow
-         ;; Loop 64 B2/B3 (Graph 18/19/22): Strictly enforce proportional `desired-medivac-cap` here too,
-         ;; and fill remaining Starport slots with Liberators (vs ground) + capped Vikings!
-         (when (and live-game?
-                    (> (hash-ref open-prod-slots 'starport 0) 0)
-                    (not terran-prod-save-hold?)
-                    (not terran-bo-escrow-imminent?))
-           (when (and (or (not l85-tvp-proxy-p3?) (>= (l2-unit-count ctx 'viking) 2))
-                      (< (l2-unit-count ctx 'medivac) desired-medivac-cap)
-                      (sp-tank-gas-ok? 'medivac))
-             (l2-try-train-unit! ctx 'medivac 'starport 6 #:respect-bo-reserve? #f))
-           (when (and (> (hash-ref open-prod-slots 'starport 0) 0)
-                      (< (l2-unit-count ctx 'liberator) desired-liberator-cap)
-                      (not enemy-capital-air?)
-                      (not (enemy-tech-observation-requires-anti-air? tech-obs))
-                      (sp-tank-gas-ok? 'liberator))
-             (l2-try-train-unit! ctx 'liberator 'starport 6 #:respect-bo-reserve? #f))
-           (when (and (> (hash-ref open-prod-slots 'starport 0) 0)
-                      (< (l2-unit-count ctx 'viking) desired-viking-cap)
-                      (sp-tank-gas-ok? 'viking))
-             (l2-try-train-unit! ctx 'viking 'starport 6 #:respect-bo-reserve? #f))
-           (when (and (> (hash-ref open-prod-slots 'starport 0) 0)
-                      (< (l2-unit-count ctx 'liberator) desired-liberator-cap)
-                      (sp-tank-gas-ok? 'liberator))
-             (l2-try-train-unit! ctx 'liberator 'starport 6 #:respect-bo-reserve? #f))))
-       ;; Barracks production (Group 5)
-       ;; Loop 81B: Gate Barracks strictly on `terran-brain-saving-expand-cc?` (NOT broad
-       ;; `terran-prod-save-hold?`) so Tank/Air bypasses don't piggyback during 400M CC sprints
-       ;; while Orbital Command escrows never freeze Barracks Marine production!
-       (when (and (memq 'barracks ready-bldg-types)
-                  (or (not terran-brain-saving-expand-cc?)
-                      terran-early-marine-bypass?
-                      p3-fast-rush-override?
-                      (l2-ctx-early-survival-crisis? ctx)))
-         (define has-rax-tl-ready?
-           (or (memq 'barracks-techlab ready-bldg-types)
-               (not (hash-has-key? raw-obs 'mineral-harvesters))))
-         (define rax-tl-open-now (hash-ref open-prod-slots 'barracks-techlab-open 0))
-         (define rax-basic-open-now (hash-ref open-prod-slots 'barracks-basic-open 0))
-         (define tvp-or-armored-marauder?
-           (and live-game?
-                (or (memq effective-enemy-race '(Protoss Terran))
-                    (> (+ (fp-enemy-count fp 'stalker) (fp-enemy-count fp 'immortal)
-                          (fp-enemy-count fp 'colossus) (fp-enemy-count fp 'marauder)
-                          (fp-enemy-count fp 'roach) (fp-enemy-count fp 'ravager)
-                          (fp-enemy-count fp 'siege-tank) (fp-enemy-count fp 'siege-tank-sieged)
-                          (fp-enemy-count fp 'thor) (fp-enemy-count fp 'ultralisk))
-                       0))))
-         ;; Loop 64 B2 (Graph 18 TvP Bio Ratio): Maintain TechLab Marauder target >= 12 (2-base)
-         ;; / >= 18 (3-base) whenever gas >= 25 in TvP (lifting Marauder share from 14% toward Pro 29%)!
-         (define desired-marauder-target
-           (let ([ratio-tgt (max 4 (quotient (* 2 (max 3 (l2-unit-count ctx 'marine))) 3))])
-             (if (and live-game?
-                      (eq? effective-enemy-race 'Protoss)
-                      (>= (l2-ctx-gas ctx) (sc2-gas-cost 'marauder)))
-                 (max ratio-tgt (if (>= (length ccs) 3) 18 12))
-                 ratio-tgt)))
-         (when (and live-game?
-                    (< frame 2600)
-                    (= (l2-unit-count ctx 'reaper) 0)
-                    (= (length ally-combat-units) 0)
-                    (>= (l2-ctx-gas ctx) (sc2-gas-cost 'reaper))
-                    (not under-base-attack?)
-                    (not under-early-cheese?)
-                    (not (l2-ctx-early-survival-crisis? ctx))
-                    (<= live-enemy-threat-supply 0))
-           (when (l2-try-train-unit! ctx 'reaper 'barracks 5)
-             (when (> rax-basic-open-now 0)
-               (set! rax-basic-open-now (sub1 rax-basic-open-now)))))
-         (define enemy-ht-archon-owm-cnt
-           (let* ([rt-g (l2-ctx-rt ctx)]
-                  [owm-g (and rt-g (opponent-world-model-last-summary (rt-opponent-world-model rt-g)))]
-                  [kc-g (and owm-g (opponent-world-summary-known-unit-counts owm-g))]
-                  [bc-g (and owm-g (opponent-world-summary-known-bldg-counts owm-g))]
-                  [vis-ha (+ (fp-enemy-count fp 'high-templar) (fp-enemy-count fp 'archon))]
-                  [owm-ha (if (hash? kc-g)
-                              (+ (hash-ref kc-g 'high-templar 0) (hash-ref kc-g 'archon 0))
-                              0)]
-                  [has-ta? (or (and (hash? bc-g)
-                                    (> (+ (hash-ref bc-g 'templar-archive 0)
-                                          (hash-ref bc-g 'templar-archives 0))
-                                       0))
-                               (> (fp-enemy-count fp 'templar-archive) 0))])
-             (max vis-ha owm-ha (if has-ta? 2 0))))
-         (define enemy-high-value-ghost-tgts?
-           (or (>= enemy-ht-archon-owm-cnt 2)
-               (>= (fp-enemy-count fp 'queen) 4)
-               (threat-summary-enemy-caster-nonqueen? ts)
-               (> (fp-enemy-count fp 'ultralisk) 0)))
-         (define desired-ghost-cap
-           (if enemy-high-value-ghost-tgts? 10 6))
-         ;; Loop 73 B4: Require an open TechLab Barracks slot (`rax-tl-open-now > 0`) in live games
-         ;; and clamp Ghost batch to `min(rax-tl-open-now, remaining cap)` so busy TechLab + idle
-         ;; Reactor/bare Barracks never spam dropped `562` train-ghost commands!
-         (when (and has-rax-tl-ready?
-                    (or (not live-game?) (> rax-tl-open-now 0))
-                    (or (not crisis-tech-upgrade-deferral?)
-                        (and enemy-high-value-ghost-tgts? (< (l2-unit-count ctx 'ghost) 4)))
-                    (memq 'ghost-academy ready-bldg-types)
-                    (< (l2-unit-count ctx 'ghost) desired-ghost-cap)
-                    (>= (l2-ctx-gas ctx) (sc2-gas-cost 'ghost))
-                    (or (l2-plan-wants-now? ctx 'ghost)
-                        enemy-high-value-ghost-tgts?
-                        (memq effective-enemy-race '(Protoss Zerg))))
-           (define pre-slots (hash-ref open-prod-slots 'barracks 0))
-           (when (and live-game? (> rax-tl-open-now 0) (< rax-tl-open-now pre-slots))
-             (hash-set! open-prod-slots 'barracks rax-tl-open-now))
-           (define ghost-batch-cap
-             (if live-game?
-                 (min rax-tl-open-now (max 1 (- desired-ghost-cap (l2-unit-count ctx 'ghost))))
-                 1))
-           (define trained-ghost?
-             (l2-try-train-unit! ctx 'ghost 'barracks 5
-                                 #:max-batch ghost-batch-cap
-                                 #:respect-bo-reserve? (and (not enemy-high-value-ghost-tgts?)
-                                                            (if live-game? terran-bo-escrow-imminent? #t))))
-           (define post-slots (hash-ref open-prod-slots 'barracks 0))
-           (define consumed (max 0 (- (if (and live-game? (> rax-tl-open-now 0) (< rax-tl-open-now pre-slots))
-                                          rax-tl-open-now
-                                          pre-slots)
-                                      post-slots)))
-           (when (and live-game? (> rax-tl-open-now 0) (< rax-tl-open-now pre-slots))
-             (hash-set! open-prod-slots 'barracks (max 0 (- pre-slots consumed))))
-           (when trained-ghost?
-             (set! rax-tl-open-now (max 0 (- rax-tl-open-now consumed)))
-             (hash-set! open-prod-slots 'barracks-techlab-open rax-tl-open-now)))
-         (define marauder-gate-open?
-           (and has-rax-tl-ready?
-                (or (not live-game?) (> rax-tl-open-now 0))
-                (not terran-hold-for-siege-tank-now?)
-                ;; Loop 85B (`Mode B #16`): Never let pre-Starport Marauders drain Starport #1's 100G!
-                (not (and l85-tvp-proxy-p3?
-                          (not l85-tvp-proxy-sp-started?)
-                          (< (l2-ctx-gas ctx) 150)
-                          (not under-base-attack?)))
-                ;; W6-P0-3-rt: Never let Marauders drain 100G->75G or 150M->50M ahead of Factory #1
-                (or (not (l2-terran-need-factory1-now? ctx))
-                    (and (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'marauder)) (sc2-min-cost 'factory))
-                         (>= (- (l2-ctx-gas ctx) (sc2-gas-cost 'marauder)) (sc2-gas-cost 'factory))))
-                (or (not enemy-capital-air?)
-                    (>= (l2-unit-count ctx 'viking) 16)
-                    (>= (l2-ctx-gas ctx) 250))
-                (or urgent-combat-or-intel-need?
-                    crisis-tech-upgrade-deferral?
-                    (and tvp-or-armored-marauder? (< (l2-unit-count ctx 'marauder) (max 6 desired-marauder-target)))
-                    (l2-starport-escrow-ok? ctx (sc2-min-cost 'marauder) (sc2-gas-cost 'marauder)))
-                (or crisis-tech-upgrade-deferral?
-                    (not terran-bo-escrow-imminent?)
-                    (l2-can-spend-by-priority? ctx 'marauder 'combat-unit))))
-         (when marauder-gate-open?
-           (define pre-slots (hash-ref open-prod-slots 'barracks 0))
-           (when (and live-game? (> rax-tl-open-now 0) (< rax-tl-open-now pre-slots))
-             (hash-set! open-prod-slots 'barracks rax-tl-open-now))
-           (define trained-mar?
-             (l2-try-train-unit! ctx 'marauder 'barracks 5
-                              #:respect-bo-reserve? (and (not tvp-or-armored-marauder?)
-                                                         (not crisis-tech-upgrade-deferral?)
-                                                         (if live-game? terran-bo-escrow-imminent? #t))))
-           (define post-slots (hash-ref open-prod-slots 'barracks 0))
-           (define consumed (max 0 (- (if (and live-game? (> rax-tl-open-now 0) (< rax-tl-open-now pre-slots))
-                                          rax-tl-open-now
-                                          pre-slots)
-                                      post-slots)))
-           (when (and live-game? (> rax-tl-open-now 0) (< rax-tl-open-now pre-slots))
-             (hash-set! open-prod-slots 'barracks (max 0 (- pre-slots consumed))))
-           (when trained-mar?
-             (set! rax-tl-open-now (max 0 (- rax-tl-open-now consumed)))
-             (hash-set! open-prod-slots 'barracks-techlab-open rax-tl-open-now)))
-         ;; Reserve TechLab Barracks slots from Marine training ONLY when Marauder training is active & gas >= 25 (no 15-gas deadlock!)
-         (define reserve-tl-for-marauder?
-           (and live-game?
-                marauder-gate-open?
-                has-rax-tl-ready?
-                (> rax-tl-open-now 0)
-                (>= (l2-ctx-gas ctx) (sc2-gas-cost 'marauder))
-                (l2-imminent-escrow-needed? ctx (sc2-min-cost 'marauder) (sc2-gas-cost 'marauder))
-                (or (and tvp-or-armored-marauder?
-                         (< (l2-unit-count ctx 'marauder) desired-marauder-target))
-                    (< (l2-unit-count ctx 'marauder) (max 2 (quotient (l2-unit-count ctx 'marine) 3))))
-                (not (and under-early-cheese? (= (length ally-combat-units) 0) (< (l2-ctx-minerals ctx) 95)))))
-         ;; W4-P0-4b-L2 / W11-P0-2-rt (`#14`/`#8`): Keep Barracks #1 constantly training 0-gas
-         ;; Marines (< 8 army supply or under threat) during Factory/Bunker/CC escrow!
-         (define terran-early-marine-floor?
-           (and live-game?
-                (or (< live-army-supply 8)
-                    (> live-enemy-threat-supply 0))
-                (< (l2-unit-count ctx 'marine) 10)))
-         (when (and (not terran-hold-for-siege-tank-now?)
-                    (or (not enemy-capital-air?)
-                        (not (memq 'starport ready-bldg-types))
-                        (< (+ (l2-unit-count ctx 'marine) (l2-unit-count ctx 'marauder)) 18)
-                        (>= (l2-ctx-minerals ctx) 200)
-                        (>= (l2-unit-count ctx 'viking) 16))
-                    ;; W6-P0-3-rt / W11-P0-2-rt / Loop 81: When Factory #1 is <=50M away with 100G banked and we
-                    ;; already have >=4 early army supply under low threat (or overdue past 3:30 peacefully), hold
-                    ;; briefly so Factory #1 drops on time.
-                    (not (and terran-hold-for-factory1-now?
-                              (or (<= live-enemy-threat-supply 2.0)
-                                  (and (>= frame 4700)
-                                       (not under-base-attack?)
-                                       (<= live-enemy-threat-supply live-army-supply)))
-                              (>= live-army-supply 4)
-                              (>= (+ (l2-unit-count ctx 'marine) (l2-unit-count ctx 'reaper)) 3)))
-                    (or urgent-combat-or-intel-need?
-                        crisis-tech-upgrade-deferral?
-                        terran-early-marine-floor?
-                        (< (+ (l2-unit-count ctx 'marine) (l2-unit-count ctx 'marauder)) 4)
-                        (l2-starport-escrow-ok? ctx (sc2-min-cost 'marine) 0))
-                    (or (not reserve-tl-for-marauder?) (> rax-basic-open-now 0))
-                    (or crisis-tech-upgrade-deferral?
-                        terran-early-marine-floor?
-                        (not terran-bo-escrow-imminent?)
-                        (l2-can-spend-by-priority? ctx 'marine 'combat-unit)))
-           (define full-rax-slots (hash-ref open-prod-slots 'barracks 0))
-           (when reserve-tl-for-marauder?
-             (hash-set! open-prod-slots 'barracks rax-basic-open-now))
-           (l2-try-train-unit! ctx 'marine 'barracks 5
-                               #:respect-bo-reserve? (or brain-saving-oc1-p3?
-                                                         (and (not crisis-tech-upgrade-deferral?)
-                                                              (not terran-early-marine-floor?)
-                                                              (if live-game? terran-bo-escrow-imminent? #t))))
-           (when reserve-tl-for-marauder?
-             (define used-basic (max 0 (- rax-basic-open-now (hash-ref open-prod-slots 'barracks 0))))
-             (hash-set! open-prod-slots 'barracks (max 0 (- full-rax-slots used-basic)))))))
-  (when (and (not terran-scv-priority?)
-                (not terran-hold-for-siege-tank-now?)
-                (not crisis-freeze-workers?)
-                (l2-worker-army-curve-satisfied? ctx)
-                (not terran-saving-for-cc-expand?)
-                (not terran-orbital-freezes-all-scvs?)
-                (not brain-saving-oc1-p3?)
-                (or (not brain-sched-siege-tank-p3?)
-                    (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'scv)) (sc2-min-cost 'siege-tank)))
-                (not (and terran-hold-for-factory1-now? (>= total-workers 18)))
-                (l2-can-spend-by-priority? ctx 'scv 'worker)
-                (< total-workers
+         (or (and (memq 'starport ready-bldg-types) (< (l2-unit-count ctx 'viking) 3)) l85-tvp-proxy-want-cyclone?)))
+  ;; Combat Unit Production (Priority Tank/Rush/Air -> Factory -> Starport -> Barracks)
+  (when (and (or (not terran-prod-save-hold?) terran-tank-bypass-save-hold? terran-early-marine-bypass?
+                 p3-fast-rush-override? l85-tvp-proxy-bypass-save-hold? (l2-ctx-early-survival-crisis? ctx)
+                 (and crisis-tech-upgrade-deferral?
+                      (not (and terran-brain-saving-expand-cc? (<= live-enemy-threat-supply live-army-supply))))
+                 enemy-capital-air? p3-real-combat-air-urgent?
+                 (and endgame-corner-hunt? (< (l2-unit-count ctx 'viking) 2)))
+             (or crisis-tech-upgrade-deferral? terran-tank-bypass-save-hold? p3-fast-rush-override?
+                 l85-tvp-proxy-bypass-save-hold? (l2-ctx-early-survival-crisis? ctx) p3-real-combat-air-urgent?
+                 (and (not terran-orbital-save-hold?) (not brain-saving-oc1-p3?))
+                 (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'marine)) (sc2-min-cost 'orbital-command)))
+             (l2-can-spend-supply? ctx (sc2-supply-cost 'marine)))
+    (define yield-tank-for-urgent-air-aa?
+      (and live-game? p3-real-combat-air-urgent? (or (>= cur-siege-tanks-p3 1) (>= p3-banshee-cnt 2))
+           (memq 'starport ready-bldg-types) (> (hash-ref open-prod-slots 'starport 0) 0)
+           (< (l2-unit-count ctx 'viking) (min desired-viking-cap (max 6 (+ 2 p3-banshee-cnt))))
+           (l2-can-spend-supply? ctx (sc2-supply-cost 'viking))
+           (< (- (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank)) (sc2-gas-cost 'viking))))
+    (define yield-tank3-for-medivac1?
+      (and live-game? (not (eq? effective-enemy-race 'Terran)) (>= cur-siege-tanks-p3 2)
+           (= (l2-unit-count ctx 'medivac) 0) (memq 'starport ready-bldg-types)
+           (> (hash-ref open-prod-slots 'starport 0) 0) (not enemy-capital-air?)
+           (or (not (enemy-tech-observation-requires-anti-air? tech-obs)) (>= (l2-unit-count ctx 'viking) 2))
+           (>= (+ (l2-unit-count ctx 'marine) (l2-unit-count ctx 'marauder)) 4)
+           (l2-can-spend-supply? ctx (sc2-supply-cost 'medivac))
+           (or (< (l2-ctx-minerals ctx) (+ (sc2-min-cost 'siege-tank) (sc2-min-cost 'medivac)))
+               (< (l2-ctx-gas ctx) (+ (sc2-gas-cost 'siege-tank) (sc2-gas-cost 'medivac))))))
+    ;; 1. Priority Siege Tank #1..N
+    (when (and terran-priority-tank-p3? (not l85-tvp-proxy-hold-fac-for-sp-or-cyclone?)
+               (not yield-tank-for-urgent-air-aa?) (not yield-tank3-for-medivac1?)
+               (or (not terran-prod-save-hold?) terran-tank-bypass-save-hold?
+                   terran-cannon-breakout-mode? crisis-tech-upgrade-deferral?)
+               (>= (l2-ctx-minerals ctx) (sc2-min-cost 'siege-tank))
+               (>= (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank))
+               (l2-can-spend-supply? ctx (sc2-supply-cost 'siege-tank)))
+      (l2-try-train-unit! ctx 'siege-tank 'factory 6 #:respect-bo-reserve? #f))
+    ;; 2. Pre-5:00 Early-Rush Hellion/Cyclone/Marine Defense Override
+    (when p3-fast-rush-override?
+      (when (and (eq? effective-enemy-race 'Terran) has-fac-tl? (memq 'factory ready-bldg-types)
+                 (= cur-siege-tanks-p3 0) (>= p3-reaper-cnt 3) (= (l2-unit-count ctx 'cyclone) 0)
+                 (>= (l2-ctx-gas ctx) (sc2-gas-cost 'cyclone)) (< (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank))
+                 (l2-can-spend-supply? ctx (sc2-supply-cost 'cyclone)))
+        (l2-try-train-unit! ctx 'cyclone 'factory 6 #:respect-bo-reserve? #f))
+      (define tvt-bare-fac-needs-tl-p3?
+        (and (eq? effective-enemy-race 'Terran) (not has-fac-tl?)
+             (not (l2-building-present-or-pending? ctx 'factory-techlab #t)) (= cur-siege-tanks-p3 0)))
+      (define cur-hellions-p3 (+ (l2-unit-count ctx 'hellion) (l2-unit-count ctx 'hellbat)))
+      (when (and (memq 'factory ready-bldg-types) (not l85-tvp-proxy-hold-fac-for-sp-or-cyclone?)
+                 (< cur-hellions-p3 (if (and (eq? effective-enemy-race 'Terran) (or has-fac-tl? tvt-bare-fac-needs-tl-p3?)) 1 4))
+                 (not (and (eq? effective-enemy-race 'Terran) (= cur-siege-tanks-p3 0)
+                           (or (and has-fac-tl? (>= (l2-ctx-gas ctx) 75))
+                               (and (>= cur-hellions-p3 1) (>= (l2-ctx-gas ctx) 25)))))
+                 (not (and (eq? effective-enemy-race 'Terran) (not p3-reaper-or-ling-swarm-override?)
+                           (< (l2-unit-count ctx 'siege-tank) 4)
+                           (or has-fac-tl?
+                               (and (not (l2-building-present-or-pending? ctx 'factory-techlab #t))
+                                    (let ([bf (l2-grounded-bare-facility ctx 'factory 'factory-techlab)])
+                                      (and bf (not (l2-addon-pad-blocked? ctx bf))))))))
+                 (or (not has-fac-tl?) p3-reaper-or-ling-swarm-override? (< (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank)))
+                 (l2-can-spend-supply? ctx (sc2-supply-cost 'hellion)))
+        (l2-try-train-unit! ctx 'hellion 'factory 6 #:respect-bo-reserve? #f))
+      (when (and (memq 'barracks ready-bldg-types) (not terran-hold-for-siege-tank-now?)
+                 (< (l2-unit-count ctx 'marine) 10) (l2-can-spend-supply? ctx (sc2-supply-cost 'marine)))
+        (l2-try-train-unit! ctx 'marine 'barracks 5 #:respect-bo-reserve? #f)))
+    ;; 3. Pre-Medivac Priority AA Vikings, Capital-Air Thor & Raven
+    (define live-thor-cap
+      (cond [(or (>= (fp-enemy-count fp 'stalker) 6)
+                 (> (+ (fp-enemy-count fp 'battlecruiser) (fp-enemy-count fp 'carrier)
+                       (fp-enemy-count fp 'mothership) (fp-enemy-count fp 'brood-lord)) 0)) 6]
+            [enemy-capital-air? 5]
+            [else 4]))
+    (define sp-yield-gas-for-tank?
+      (and live-game? has-fac-tl? (> (hash-ref open-prod-slots 'factory 0) 0)
+           (not enemy-capital-air?) (not p3-real-combat-air-urgent?)
+           (or brain-sched-siege-tank-p3? (and tvt-need-tanks-p3? (< cur-siege-tanks-p3 3)))))
+    (define (sp-tank-gas-ok? unit-sym)
+      (or (not sp-yield-gas-for-tank?)
+          (and (memq unit-sym '(viking raven)) (or p3-real-combat-air-urgent? terran-raven-cloak-urgent?))
+          (and (eq? unit-sym 'medivac)
+               (or (and (not tvt-need-tanks-p3?) (< (l2-unit-count ctx 'medivac) 2))
+                   (and (not (eq? effective-enemy-race 'Terran)) (>= cur-siege-tanks-p3 2) (= (l2-unit-count ctx 'medivac) 0))))
+          (>= (- (l2-ctx-gas ctx) (sc2-gas-cost unit-sym)) (sc2-gas-cost 'siege-tank))))
+    (when (memq 'starport ready-bldg-types)
+      (define pre-thor-vik-tgt
+        (max (if l85-tvp-proxy-p3? 3 0)
+             (if endgame-corner-hunt? 2 0)
+             (if (and live-game? (not endgame-corner-hunt?)
+                      (or (not terran-prod-save-hold?) crisis-tech-upgrade-deferral? (> tvp-colossus-viking-target 0)))
+                 (max tvp-colossus-viking-target
+                      (if (and (enemy-tech-observation-requires-anti-air? tech-obs) (sp-tank-gas-ok? 'viking)) 2 0))
+                 0)))
+      (when (and (< (l2-unit-count ctx 'viking) pre-thor-vik-tgt) (l2-can-spend-supply? ctx (sc2-supply-cost 'viking)))
+        (l2-try-train-unit! ctx 'viking 'starport 6 #:respect-bo-reserve? #f)))
+    (when (and enemy-capital-air? has-fac-tl? (memq 'factory ready-bldg-types) (memq 'armory ready-bldg-types)
+               (< (l2-unit-count ctx 'thor) live-thor-cap))
+      (l2-try-train-unit! ctx 'thor 'factory 6 #:respect-bo-reserve? #f))
+    (when (memq 'starport ready-bldg-types)
+      (when (and (memq 'starport-techlab ready-bldg-types)
+                 (or (and enemy-capital-air? (< (l2-unit-count ctx 'raven) 2))
+                     (and (> p3-banshee-cnt 0) (< (l2-unit-count ctx 'raven) 1))))
+        (l2-try-train-unit! ctx 'raven 'starport 6 #:respect-bo-reserve? #f))
+      (define urgent-air-vik-tgt
+        (max (if (> p3-banshee-cnt 0) (min desired-viking-cap (max 6 (+ p3-banshee-cnt 2))) 0)
+             (cond [(or enemy-capital-air? enemy-air-dominated-p3?) desired-viking-cap]
+                   [p3-real-combat-air-urgent? (min desired-viking-cap (max 6 (+ 2 p3-banshee-cnt p3-enemy-air-cnt)))]
+                   [else 0])))
+      (when (< (l2-unit-count ctx 'viking) urgent-air-vik-tgt)
+        (l2-try-train-unit! ctx 'viking 'starport 6 #:respect-bo-reserve? #f)))
+    ;; 4. Priority Medivac #1..2 (Proportional to Bio supply)
+    (define priority-medivac1-after-tanks?
+      (and (not (eq? effective-enemy-race 'Terran)) (>= cur-siege-tanks-p3 2)
+           (= (l2-unit-count ctx 'medivac) 0) (not terran-brain-saving-expand-cc?)))
+    (define terran-bio-sup-p3
+      (+ (l2-unit-count ctx 'marine) (* 2 (l2-unit-count ctx 'marauder))
+         (* 2 (l2-unit-count ctx 'ghost)) (l2-unit-count ctx 'reaper)))
+    (define prop-medivac-cap-p3
+      (let ([raw-prop (max (if (or (>= terran-bio-sup-p3 6) priority-medivac1-after-tanks?) 1 0)
+                           (quotient terran-bio-sup-p3 5))])
+        (min 6 (if (< terran-bio-sup-p3 14) (min 2 raw-prop) raw-prop))))
+    (when (and live-game? (memq 'starport ready-bldg-types)
+               (or (not l85-tvp-proxy-p3?) (>= (l2-unit-count ctx 'viking) 2))
+               (or (not crisis-tech-upgrade-deferral?) priority-medivac1-after-tanks?)
+               (or (not terran-prod-save-hold?) priority-medivac1-after-tanks?)
+               (or (not (and (> (hash-ref open-prod-slots 'factory 0) 0)
+                             (or (and brain-sched-siege-tank-p3? (not priority-medivac1-after-tanks?))
+                                 (and tvt-need-tanks-p3? (< cur-siege-tanks-p3 2)))))
+                   (and (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'medivac)) (sc2-min-cost 'siege-tank))
+                        (>= (- (l2-ctx-gas ctx) (sc2-gas-cost 'medivac)) (sc2-gas-cost 'siege-tank))))
+               (or (not enemy-capital-air?) (>= (l2-unit-count ctx 'viking) 8))
+               (or (not enemy-air-dominated-p3?) (>= (l2-unit-count ctx 'viking) (max 6 (+ 2 p3-enemy-air-cnt))))
+               (or (= tvp-colossus-viking-target 0) (>= (l2-unit-count ctx 'viking) (min 6 tvp-colossus-viking-target)))
+               (or (not (enemy-tech-observation-requires-anti-air? tech-obs)) (>= (l2-unit-count ctx 'viking) 2))
+               (>= (+ (l2-unit-count ctx 'marine) (l2-unit-count ctx 'marauder)) (if priority-medivac1-after-tanks? 4 6))
+               (< (l2-unit-count ctx 'medivac) (min (if enemy-capital-air? 1 2) prop-medivac-cap-p3))
+               (l2-can-spend-supply? ctx (sc2-supply-cost 'medivac)))
+      (l2-try-train-unit! ctx 'medivac 'starport 6 #:respect-bo-reserve? #f))
+    ;; 5. Factory Production (Group 6): Cyclone -> Thor -> Siege Tank -> Widow Mine -> Hellion
+    (when (and (memq 'factory ready-bldg-types)
+               (or (not terran-prod-save-hold?) l85-tvp-proxy-want-cyclone? terran-tank-bypass-save-hold?
+                   terran-cannon-breakout-mode? crisis-tech-upgrade-deferral? enemy-capital-air?))
+      (when (and l85-tvp-proxy-want-cyclone? (l2-can-spend-supply? ctx (sc2-supply-cost 'cyclone)))
+        (l2-try-train-unit! ctx 'cyclone 'factory 6 #:respect-bo-reserve? #f))
+      (when (and has-fac-tl? (memq 'armory ready-bldg-types)
+                 (or enemy-capital-air? (brain-allows-spend? 'thor (sc2-min-cost 'thor) (sc2-gas-cost 'thor)))
+                 (or (and (or (enemy-tech-observation-requires-anti-air? tech-obs)
+                              (and (not crisis-tech-upgrade-deferral?) (>= (l2-unit-count ctx 'siege-tank) 4)))
+                          (< (l2-unit-count ctx 'thor) 4)
+                          (>= (l2-ctx-minerals ctx) (sc2-min-cost 'thor))
+                          (>= (l2-ctx-gas ctx) (sc2-gas-cost 'thor)))
+                     (l2-plan-wants-now? ctx 'thor))
+                 (or enemy-capital-air? (not terran-bo-escrow-imminent?) (l2-can-spend-by-priority? ctx 'thor 'combat-unit)))
+        (l2-try-train-unit! ctx 'thor 'factory 6 #:respect-bo-reserve? (and (not enemy-capital-air?) terran-bo-escrow-imminent?)))
+      (define cur-widow-mines (+ (l2-unit-count ctx 'widow-mine) (order-ledger-pending-count-for-type oledger 'widow-mine frame)))
+      (define cur-siege-tanks (l2-unit-count ctx 'siege-tank))
+      (define cur-factory-cnt (l2-cur-ally-canon-bldg-count ctx 'factory))
+      (define tvt-need-tanks? (and (eq? effective-enemy-race 'Terran) (< cur-siege-tanks 4)))
+      (define max-widow-mine-cap
+        (cond [tvt-need-tanks? 1]
+              [(eq? effective-enemy-race 'Protoss) (if (or (< frame (SC2-SECONDS->FRAMES 330.0)) (< (length ccs) 2)) 2 3)]
+              [else 4]))
+      (define hold-fac-tl-for-tank?
+        (and live-game? has-fac-tl? (not enemy-capital-air?)
+             (or (not p3-reaper-or-ling-swarm-override?)
+                 (and (eq? effective-enemy-race 'Terran)
+                      (or (>= (+ (l2-unit-count ctx 'hellion) (l2-unit-count ctx 'hellbat)) 1)
+                          (and (= cur-siege-tanks 0) (>= (l2-ctx-gas ctx) 75)))))
+             (or (< cur-siege-tanks (if (eq? effective-enemy-race 'Terran) 4 3))
+                 (and (< cur-siege-tanks 6) (>= (l2-ctx-gas ctx) 50)))))
+      (define hold-bare-fac-for-techlab?
+        (and live-game?
+             (or (not p3-reaper-or-ling-swarm-override?)
+                 (and (eq? effective-enemy-race 'Terran) (= cur-siege-tanks 0)
+                      (>= (+ (l2-unit-count ctx 'hellion) (l2-unit-count ctx 'hellbat)) 1)))
+             (or (eq? effective-enemy-race 'Terran) (not p3-fast-rush-override?))
+             (not has-fac-tl?) (not (l2-building-present-or-pending? ctx 'factory-techlab #t))
+             (let ([bf (l2-grounded-bare-facility ctx 'factory 'factory-techlab)])
+               (and bf (not (l2-addon-pad-blocked? ctx bf))))
+             (or (eq? effective-enemy-race 'Terran) (>= total-workers 22) ; pro-data: Factory TL worker timing
+                 (and (>= (l2-ctx-gas ctx) (sc2-gas-cost 'factory-techlab))
+                      (< (l2-ctx-minerals ctx) 125) (>= live-army-supply 4) ; pro-data: protect Factory TL mineral threshold
+                      (l2-brain-wants-sym? ctx 'factory-techlab '(build factory-techlab))))))
+      (define fac-idle-fill? (and live-game? (> (hash-ref open-prod-slots 'factory 0) 0)
+                                  (not terran-prod-save-hold?) (not terran-bo-escrow-imminent?)))
+      (unless l85-tvp-proxy-hold-fac-for-sp-or-cyclone?
+        (when (and has-fac-tl? (not yield-tank-for-urgent-air-aa?)
+                   (or (not enemy-capital-air?) (>= (l2-unit-count ctx 'viking) 12) (>= (l2-ctx-gas ctx) 250)) ; pro-data: excess gas Tank vs cap air
+                   (or terran-cannon-breakout-mode? crisis-tech-upgrade-deferral?
+                       brain-sched-siege-tank-p3? tvt-need-tanks? tvp-need-tanks-p3?
+                       (brain-allows-spend? 'siege-tank (sc2-min-cost 'siege-tank) (sc2-gas-cost 'siege-tank))))
+          (l2-try-train-unit! ctx 'siege-tank 'factory 6 #:respect-bo-reserve? #f))
+        (when (and (not hold-bare-fac-for-techlab?)
+                   (or (not live-game?) (< cur-widow-mines max-widow-mine-cap))
+                   (or (not has-fac-tl?)
+                       (and fac-idle-fill? (not hold-fac-tl-for-tank?) (> cur-factory-cnt 1) (not tvt-need-tanks?)))
+                   (or crisis-tech-upgrade-deferral?
+                       (brain-allows-spend? 'widow-mine (sc2-min-cost 'widow-mine) (sc2-gas-cost 'widow-mine))))
+          (l2-try-train-unit! ctx 'widow-mine 'factory 6 #:respect-bo-reserve? (and (not fac-idle-fill?) #t)))
+        (when (and (not hold-fac-tl-for-tank?) (not hold-bare-fac-for-techlab?)
+                   (or crisis-tech-upgrade-deferral? (brain-allows-spend? 'hellion (sc2-min-cost 'hellion)))
                    (if live-game?
-                       (min 70 (max target-workers terran-ideal-worker-cap))
-                       target-workers))
-                (or (member '(train scv) prio-scheduled-actions)
-                    worker-rush-active?
-                    (< total-workers 14)
-                    (< (hash-ref pressure-metrics 'threat-pressure 0.0) 1.0)))
-       (l2-try-train-unit! ctx 'scv 'townhall 4
-                        #:respect-bo-reserve? (l2-worker-respect-bo-reserve? ctx)))
+                       (or (and (or (not has-fac-tl?) (< (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank)))
+                                (or (< (l2-unit-count ctx 'hellion) 4) (> (hash-ref open-prod-slots 'factory 0) 0)))
+                           (and fac-idle-fill? (> (hash-ref open-prod-slots 'factory 0) 0)))
+                       (or (< (l2-ctx-gas ctx) (sc2-gas-cost 'siege-tank))
+                           (>= (l2-ctx-minerals ctx) (+ (sc2-min-cost 'siege-tank) (* 2 (sc2-min-cost 'marine)))))))
+          (l2-try-train-unit! ctx 'hellion 'factory 6 #:respect-bo-reserve? (and live-game? terran-bo-escrow-imminent?)))))
+    ;; 6. Starport Production (Group 6): BC -> Raven -> Medivac -> Viking -> Liberator + Idle Slot Fill
+    (when (and (or (not terran-prod-save-hold?) enemy-capital-air? p3-real-combat-air-urgent?)
+               (memq 'starport ready-bldg-types))
+      (define bo-res-sp? (if live-game? terran-bo-escrow-imminent? #t))
+      (when (and (memq 'fusion-core ready-bldg-types) (memq 'starport-techlab ready-bldg-types)
+                 (< (l2-unit-count ctx 'battlecruiser) 4)
+                 (or (l2-plan-wants-now? ctx 'battlecruiser)
+                     (and (>= (l2-ctx-minerals ctx) (+ (sc2-min-cost 'battlecruiser) 50))
+                          (>= (l2-ctx-gas ctx) (+ (sc2-gas-cost 'battlecruiser) 50))))
+                 (l2-can-spend-supply? ctx (sc2-supply-cost 'battlecruiser)))
+        (l2-try-train-unit! ctx 'battlecruiser 'starport 6 #:respect-bo-reserve? bo-res-sp?))
+      (when (and (memq 'starport-techlab ready-bldg-types)
+                 (< (l2-unit-count ctx 'raven)
+                    (if (or enemy-capital-air? terran-raven-cloak-urgent? (enemy-tech-observation-requires-detection? tech-obs)) 2 1))
+                 (or enemy-capital-air? terran-raven-cloak-urgent? (enemy-tech-observation-requires-detection? tech-obs)
+                     endgame-corner-hunt? (l2-plan-wants-now? ctx 'raven) (and live-game? (>= live-army-supply 30))))
+        (l2-try-train-unit! ctx 'raven 'starport 6
+                            #:respect-bo-reserve? (and (not enemy-capital-air?) (not terran-raven-cloak-urgent?) bo-res-sp?)))
+      (define req-aa? (enemy-tech-observation-requires-anti-air? tech-obs))
+      (define desired-medivac-cap
+        (min prop-medivac-cap-p3
+             (cond [enemy-capital-air? 2]
+                   [req-aa? (if (>= (l2-unit-count ctx 'viking) 8) 4 2)]
+                   [(or (>= (length ccs) 4) (>= eff-phase-supply 130)) 6]
+                   [else 4])))
+      (when (and (or (not l85-tvp-proxy-p3?) (>= (l2-unit-count ctx 'viking) 2))
+                 (or (not enemy-capital-air?) (>= (l2-unit-count ctx 'viking) 12))
+                 (or (not live-game?) (not req-aa?) (>= (l2-unit-count ctx 'viking) 2))
+                 (sp-tank-gas-ok? 'medivac)
+                 (or (not live-game?)
+                     (and (< (l2-unit-count ctx 'medivac) desired-medivac-cap)
+                          (or (< (l2-unit-count ctx 'medivac) (min desired-medivac-cap (if req-aa? 2 4)))
+                              (not terran-bo-escrow-imminent?)
+                              (l2-can-spend-by-priority? ctx 'medivac 'combat-unit)))))
+        (l2-try-train-unit! ctx 'medivac 'starport 6 #:respect-bo-reserve? bo-res-sp?))
+      (define enemy-ground-siege-for-lib?
+        (> (+ (fp-enemy-count fp 'siege-tank) (fp-enemy-count fp 'siege-tank-sieged)
+              (fp-enemy-count fp 'lurker) (fp-enemy-count fp 'lurker-burrowed)
+              (fp-enemy-count fp 'ultralisk)) 0))
+      (define desired-liberator-cap
+        (cond [(>= (length ccs) 4) 8] [enemy-ground-siege-for-lib? 6] [else 4]))
+      (when (and (sp-tank-gas-ok? 'viking)
+                 (or (not live-game?)
+                     (and (or enemy-capital-air? req-aa?) (< (l2-unit-count ctx 'viking) desired-viking-cap))
+                     (and endgame-corner-hunt? (< (l2-unit-count ctx 'viking) 10))
+                     (and (< (l2-unit-count ctx 'viking) desired-viking-cap) (>= (l2-unit-count ctx 'medivac) 2)
+                          (or (l2-plan-wants-now? ctx 'viking) (not terran-bo-escrow-imminent?)
+                              (>= (l2-unit-count ctx 'liberator) desired-liberator-cap))
+                          (or (not terran-bo-escrow-imminent?) (l2-can-spend-by-priority? ctx 'viking 'combat-unit)))))
+        (l2-try-train-unit! ctx 'viking 'starport 6 #:respect-bo-reserve? (and (not enemy-capital-air?) (not req-aa?) bo-res-sp?)))
+      (when (and (< (l2-unit-count ctx 'liberator) desired-liberator-cap) (sp-tank-gas-ok? 'liberator)
+                 (or (l2-plan-wants-now? ctx 'liberator)
+                     (and live-game? (>= eff-phase-supply 80)
+                          (>= (l2-unit-count ctx 'medivac) (if enemy-ground-siege-for-lib? 1 2))))
+                 (or (not terran-bo-escrow-imminent?) (l2-can-spend-by-priority? ctx 'liberator 'combat-unit)))
+        (l2-try-train-unit! ctx 'liberator 'starport 6 #:respect-bo-reserve? bo-res-sp?))
+      (when (and live-game? (> (hash-ref open-prod-slots 'starport 0) 0)
+                 (not terran-prod-save-hold?) (not terran-bo-escrow-imminent?))
+        (define (fill-sp! u cap)
+          (when (and (> (hash-ref open-prod-slots 'starport 0) 0) (< (l2-unit-count ctx u) cap) (sp-tank-gas-ok? u))
+            (l2-try-train-unit! ctx u 'starport 6 #:respect-bo-reserve? #f)))
+        (when (or (not l85-tvp-proxy-p3?) (>= (l2-unit-count ctx 'viking) 2))
+          (fill-sp! 'medivac desired-medivac-cap))
+        (if (and (not enemy-capital-air?) (not req-aa?))
+            (begin (fill-sp! 'liberator desired-liberator-cap) (fill-sp! 'viking desired-viking-cap))
+            (begin (fill-sp! 'viking desired-viking-cap) (fill-sp! 'liberator desired-liberator-cap)))))
+    ;; 7. Barracks Production (Group 5): Reaper -> Ghost -> Marauder -> Marine
+    (when (and (memq 'barracks ready-bldg-types)
+               (or (not terran-brain-saving-expand-cc?) terran-early-marine-bypass?
+                   p3-fast-rush-override? (l2-ctx-early-survival-crisis? ctx)))
+      (define has-rax-tl-ready?
+        (or (memq 'barracks-techlab ready-bldg-types) (not (hash-has-key? raw-obs 'mineral-harvesters))))
+      (define rax-tl-open-now (hash-ref open-prod-slots 'barracks-techlab-open 0))
+      (define rax-basic-open-now (hash-ref open-prod-slots 'barracks-basic-open 0))
+      (define tvp-or-armored-marauder?
+        (and live-game?
+             (or (memq effective-enemy-race '(Protoss Terran))
+                 (> (+ (fp-enemy-count fp 'stalker) (fp-enemy-count fp 'immortal) (fp-enemy-count fp 'colossus)
+                       (fp-enemy-count fp 'marauder) (fp-enemy-count fp 'roach) (fp-enemy-count fp 'ravager)
+                       (fp-enemy-count fp 'siege-tank) (fp-enemy-count fp 'siege-tank-sieged)
+                       (fp-enemy-count fp 'thor) (fp-enemy-count fp 'ultralisk)) 0))))
+      (define desired-marauder-target
+        (let ([ratio-tgt (max 4 (quotient (* 2 (max 3 (l2-unit-count ctx 'marine))) 3))])
+          (if (and live-game? (eq? effective-enemy-race 'Protoss) (>= (l2-ctx-gas ctx) (sc2-gas-cost 'marauder)))
+              (max ratio-tgt (if (>= (length ccs) 3) 18 12))
+              ratio-tgt)))
+      (when (and live-game? (< frame (SC2-SECONDS->FRAMES 116.0))
+                 (= (l2-unit-count ctx 'reaper) 0) (null? ally-combat-units)
+                 (>= (l2-ctx-gas ctx) (sc2-gas-cost 'reaper))
+                 (not under-base-attack?) (not under-early-cheese?)
+                 (not (l2-ctx-early-survival-crisis? ctx)) (<= live-enemy-threat-supply 0))
+        (when (and (l2-try-train-unit! ctx 'reaper 'barracks 5) (> rax-basic-open-now 0))
+          (set! rax-basic-open-now (sub1 rax-basic-open-now))))
+      (define enemy-high-value-ghost-tgts?
+        (or (>= (hash-ref intel 'ht-archon-cnt 0) 2)
+            (>= (fp-enemy-count fp 'queen) 4)
+            (threat-summary-enemy-caster-nonqueen? ts)
+            (> (fp-enemy-count fp 'ultralisk) 0)))
+      (define desired-ghost-cap (if enemy-high-value-ghost-tgts? 10 6))
+      (when (and has-rax-tl-ready? (or (not live-game?) (> rax-tl-open-now 0))
+                 (or (not crisis-tech-upgrade-deferral?)
+                     (and enemy-high-value-ghost-tgts? (< (l2-unit-count ctx 'ghost) 4)))
+                 (memq 'ghost-academy ready-bldg-types)
+                 (< (l2-unit-count ctx 'ghost) desired-ghost-cap)
+                 (>= (l2-ctx-gas ctx) (sc2-gas-cost 'ghost))
+                 (or (l2-plan-wants-now? ctx 'ghost) enemy-high-value-ghost-tgts?
+                     (memq effective-enemy-race '(Protoss Zerg))))
+        (set! rax-tl-open-now
+              (l2-terran-train-rax-tl-unit!
+               ctx 'ghost rax-tl-open-now
+               #:max-batch (if live-game? (min rax-tl-open-now (max 1 (- desired-ghost-cap (l2-unit-count ctx 'ghost)))) 1)
+               #:respect-bo-reserve? (and (not enemy-high-value-ghost-tgts?) (if live-game? terran-bo-escrow-imminent? #t)))))
+      (define marauder-gate-open?
+        (and has-rax-tl-ready? (or (not live-game?) (> rax-tl-open-now 0))
+             (not terran-hold-for-siege-tank-now?)
+             (not (and l85-tvp-proxy-p3? (not l85-tvp-proxy-sp-started?)
+                       (< (l2-ctx-gas ctx) 150) (not under-base-attack?))) ; pro-data: protect Starport #1 gas vs proxy
+             (or (not (l2-terran-need-factory1-now? ctx))
+                 (and (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'marauder)) (sc2-min-cost 'factory))
+                      (>= (- (l2-ctx-gas ctx) (sc2-gas-cost 'marauder)) (sc2-gas-cost 'factory))))
+             (or (not enemy-capital-air?) (>= (l2-unit-count ctx 'viking) 16) (>= (l2-ctx-gas ctx) 250)) ; pro-data: excess gas Marauder vs cap air
+             (or urgent-combat-or-intel-need? crisis-tech-upgrade-deferral?
+                 (and tvp-or-armored-marauder? (< (l2-unit-count ctx 'marauder) (max 6 desired-marauder-target)))
+                 (brain-allows-spend? 'marauder (sc2-min-cost 'marauder) (sc2-gas-cost 'marauder)))
+             (or crisis-tech-upgrade-deferral? (not terran-bo-escrow-imminent?)
+                 (l2-can-spend-by-priority? ctx 'marauder 'combat-unit))))
+      (when marauder-gate-open?
+        (set! rax-tl-open-now
+              (l2-terran-train-rax-tl-unit!
+               ctx 'marauder rax-tl-open-now
+               #:respect-bo-reserve? (and (not tvp-or-armored-marauder?)
+                                          (not crisis-tech-upgrade-deferral?)
+                                          (if live-game? terran-bo-escrow-imminent? #t)))))
+      (define reserve-tl-for-marauder?
+        (and live-game? marauder-gate-open? has-rax-tl-ready? (> rax-tl-open-now 0)
+             (>= (l2-ctx-gas ctx) (sc2-gas-cost 'marauder))
+             (l2-imminent-escrow-needed? ctx (sc2-min-cost 'marauder) (sc2-gas-cost 'marauder))
+             (or (and tvp-or-armored-marauder? (< (l2-unit-count ctx 'marauder) desired-marauder-target))
+                 (< (l2-unit-count ctx 'marauder) (max 2 (quotient (l2-unit-count ctx 'marine) 3))))
+             (not (and under-early-cheese? (null? ally-combat-units) (< (l2-ctx-minerals ctx) 95)))))
+      (define terran-early-marine-floor?
+        (and live-game? (or (< live-army-supply 8) (> live-enemy-threat-supply 0)) (< (l2-unit-count ctx 'marine) 10)))
+      (when (and (not terran-hold-for-siege-tank-now?)
+                 (or (not enemy-capital-air?) (not (memq 'starport ready-bldg-types))
+                     (< (+ (l2-unit-count ctx 'marine) (l2-unit-count ctx 'marauder)) 18)
+                     (>= (l2-ctx-minerals ctx) 200) (>= (l2-unit-count ctx 'viking) 16)) ; pro-data: bio sustain vs cap air
+                 (not (and terran-hold-for-factory1-now?
+                           (or (<= live-enemy-threat-supply 2.0)
+                               (and (>= frame (SC2-SECONDS->FRAMES 210.0)) (not under-base-attack?)
+                                    (<= live-enemy-threat-supply live-army-supply)))
+                           (>= live-army-supply 4)
+                           (>= (+ (l2-unit-count ctx 'marine) (l2-unit-count ctx 'reaper)) 3)))
+                 (or urgent-combat-or-intel-need? crisis-tech-upgrade-deferral? terran-early-marine-floor?
+                     (< (+ (l2-unit-count ctx 'marine) (l2-unit-count ctx 'marauder)) 4)
+                     (brain-allows-spend? 'marine (sc2-min-cost 'marine)))
+                 (or (not reserve-tl-for-marauder?) (> rax-basic-open-now 0))
+                 (or crisis-tech-upgrade-deferral? terran-early-marine-floor?
+                     (not terran-bo-escrow-imminent?) (l2-can-spend-by-priority? ctx 'marine 'combat-unit)))
+        (define full-rax-slots (hash-ref open-prod-slots 'barracks 0))
+        (when reserve-tl-for-marauder? (hash-set! open-prod-slots 'barracks rax-basic-open-now))
+        (l2-try-train-unit! ctx 'marine 'barracks 5
+                            #:respect-bo-reserve? (or brain-saving-oc1-p3?
+                                                      (and (not crisis-tech-upgrade-deferral?)
+                                                           (not terran-early-marine-floor?)
+                                                           (if live-game? terran-bo-escrow-imminent? #t))))
+        (when reserve-tl-for-marauder?
+          (define used-basic (max 0 (- rax-basic-open-now (hash-ref open-prod-slots 'barracks 0))))
+          (hash-set! open-prod-slots 'barracks (max 0 (- full-rax-slots used-basic)))))))
+  ;; Fallback SCV pass
+  (when (and (not terran-scv-priority?) scv-common-ok?
+             (not terran-saving-for-cc-expand?) (not brain-saving-oc1-p3?)
+             (or (not brain-sched-siege-tank-p3?)
+                 (>= (- (l2-ctx-minerals ctx) (sc2-min-cost 'scv)) (sc2-min-cost 'siege-tank)))
+             (l2-can-spend-by-priority? ctx 'scv 'worker)
+             (< total-workers (if live-game? (min 70 (max target-workers terran-ideal-worker-cap)) target-workers))
+             (or (member '(train scv) prio-scheduled-actions) (l2-ctx-worker-rush-active? ctx)
+                 (< total-workers 14) (< (hash-ref (l2-ctx-pressure-metrics ctx) 'threat-pressure 0.0) 1.0)))
+    (l2-try-train-unit! ctx 'scv 'townhall 4 #:respect-bo-reserve? (l2-worker-respect-bo-reserve? ctx)))
+  ;; Terran Supply Depot Door Physics (raise vs melee/ground threat, lower for transit & CC expand)
   (define depot-bldgs
-       (if (or (eq? race 'Terran)
-               (memq 'supply-depot (l2-ctx-bldg-types ctx))
-               (memq 'supply-depot-lowered (l2-ctx-bldg-types ctx)))
-           (for/list ([b (in-list ally-bldgs)]
-                      #:when (memq (unit-type-sym b) '(supply-depot supply-depot-lowered)))
-             b)
-           '()))
-  (when (not (null? depot-bldgs))
-       (define door-st (rt-door-state rt))
-       (define stuck-tbl (hash-ref! door-st 'terran-stuck-counts (lambda () (make-hasheqv))))
-       (define wall-dep1 (and (hash? terran-ramp-wall) (hash-ref terran-ramp-wall 'depot-1 #f)))
-       (define wall-dep2 (and (hash? terran-ramp-wall) (hash-ref terran-ramp-wall 'depot-2 #f)))
-       (define has-wall-coords? (or (pair? wall-dep1) (pair? wall-dep2)))
-       ;; L54-2B: Expand ramp-wall lowering radius `6.0 -> 11.0t` AND include any raised
-       ;; Supply Depot near stuck or transiting friendly ground units (`<= 6.0t`) so ramp-mouth
-       ;; or interior raised depots can never lock the army inside main!
-       (define ground-ally-pts-for-depots
-         (if has-wall-coords?
-             (for/list ([u (in-list ally-units)]
-                        #:when (let ([uid (hash-ref u 'id #f)])
-                                 (and (exact-integer? uid)
-                                      (> uid 0)
-                                      (not (eq? (hash-ref u 'is-flying #f) #t))
-                                      (not (eq? (hash-ref u 'flying? #f) #t)))))
-               (vector (exact->inexact (hash-ref u 'x base-x))
-                       (exact->inexact (hash-ref u 'y base-y))
-                       (hash-has-key? stuck-tbl (hash-ref u 'id 0))))
-             '()))
-       (define front-depots
-         (if (not has-wall-coords?)
-             depot-bldgs
-             (let ([wd (for/list ([d (in-list depot-bldgs)]
-                                  #:when (let ([dx (exact->inexact (hash-ref d 'x base-x))]
-                                               [dy (exact->inexact (hash-ref d 'y base-y))])
-                                           (or (and (pair? wall-dep1) (<= (fast-dist2d dx dy (car wall-dep1) (cdr wall-dep1)) 11.0))
-                                               (and (pair? wall-dep2) (<= (fast-dist2d dx dy (car wall-dep2) (cdr wall-dep2)) 11.0))
-                                               (and (eq? (unit-type-sym d) 'supply-depot)
-                                                    (for/or ([gp (in-list ground-ally-pts-for-depots)])
-                                                      (define ddx (fl- dx (vector-ref gp 0)))
-                                                      (define ddy (fl- dy (vector-ref gp 1)))
-                                                      (fl<= (fl+ (fl* ddx ddx) (fl* ddy ddy))
-                                                            (if (vector-ref gp 2) 64.0 36.0)))))))
-                         d)])
-               (if (null? wd) depot-bldgs wd))))
-       (define-values (raised-depots lowered-depots)
-         (for/fold ([r-rev '()] [l-rev '()]
-                    #:result (values (reverse r-rev) (reverse l-rev)))
-                   ([d (in-list front-depots)])
-           (if (eq? (unit-type-sym d) 'supply-depot)
-               (values (cons d r-rev) l-rev)
-               (values r-rev (cons d l-rev)))))
-       (define eg-grid (frame-perception-enemy-ground-grid fp))
-       (define ag-grid (frame-perception-ally-ground-grid fp))
-       (define (depot-ground-enemy-within? dx dy norm-r2 fast-r2 max-r)
-         (fp-grid-ormap-within
-          eg-grid dx dy max-r
-          (lambda (e d2)
-            (and (not (fp-entry-non-combat-scout? e))
-                 (fl<= d2 (if (memq (fp-entry-sym e) '(zergling baneling reaper adept hellion hellbat cyclone))
-                              fast-r2
-                              norm-r2))))
-          #:include-bldgs? #f))
-       (define raised-enemy-near-ht (pooled-hasheq! (rt-l2-scratch rt) 'door-raised-enemy-near))
-       (define (raised-depot-enemy-near? d dx dy)
-         (define cached (hash-ref raised-enemy-near-ht d 'miss))
-         (if (eq? cached 'miss)
-             (let ([res (depot-ground-enemy-within? dx dy 225.0 289.0 17.0)])
-               (hash-set! raised-enemy-near-ht d res)
-               res)
-             cached))
-       (define base-x-fl (exact->inexact base-x))
-       (define base-y-fl (exact->inexact base-y))
-       (define nat-x-fl (exact->inexact nat-x))
-       (define nat-y-fl (exact->inexact nat-y))
-       (define front-depot-xs (for/list ([fd (in-list front-depots)]) (exact->inexact (hash-ref fd 'x base-x))))
-       (define front-depot-ys (for/list ([fd (in-list front-depots)]) (exact->inexact (hash-ref fd 'y base-y))))
-       (define raised-depot-xs (for/list ([rd (in-list raised-depots)]) (exact->inexact (hash-ref rd 'x base-x))))
-       (define raised-depot-ys (for/list ([rd (in-list raised-depots)]) (exact->inexact (hash-ref rd 'y base-y))))
-       (define has-front? (pair? front-depots))
-       (define has-raised? (pair? raised-depots))
-       (define active-stuck-tags (pooled-mutable-seteqv! (rt-l2-scratch rt) 'door-active-stuck-tags))
-       (define seen-transiting-ht (pooled-hasheqv! (rt-l2-scratch rt) 'door-seen-transiting))
-       (define transiting-tags-rev '())
-       (when (or has-front? has-raised?)
-         (for ([u (in-list ally-units)])
-           (define uid (hash-ref u 'id #f))
-           (when (and (exact-integer? uid)
-                      (> uid 0)
-                      (not (eq? (hash-ref u 'is-flying #f) #t))
-                      (not (eq? (hash-ref u 'flying? #f) #t)))
-             (define ux-raw (hash-ref u 'x base-x))
-             (define uy-raw (hash-ref u 'y base-y))
-             (define ux (if (flonum? ux-raw) ux-raw (exact->inexact ux-raw)))
-             (define uy (if (flonum? uy-raw) uy-raw (exact->inexact uy-raw)))
-             (when (and has-front?
-                        (not (hash-ref seen-transiting-ht uid #f))
-                        (for/or ([fx (in-list front-depot-xs)]
-                                 [fy (in-list front-depot-ys)])
-                          (define ddx (fl- ux fx))
-                          (define ddy (fl- uy fy))
-                          (fl<= (fl+ (fl* ddx ddx) (fl* ddy ddy)) 17.64)))
-               (hash-set! seen-transiting-ht uid #t)
-               (set! transiting-tags-rev (cons uid transiting-tags-rev)))
-             (when (and has-raised?
-                        (not (= (hash-ref u 'order-ability-id 0) 18)))
-               (define near-raised #f)
-               (define near-dx 0.0)
-               (define near-dy 0.0)
-               (for ([rd (in-list raised-depots)]
-                     [dx (in-list raised-depot-xs)]
-                     [dy (in-list raised-depot-ys)]
-                     #:break near-raised)
-                 (define ddx (fl- ux dx))
-                 (define ddy (fl- uy dy))
-                 (when (fl<= (fl+ (fl* ddx ddx) (fl* ddy ddy)) 12.25)
-                   (set! near-raised rd)
-                   (set! near-dx dx)
-                   (set! near-dy dy)))
-               (when near-raised
-               (unless (raised-depot-enemy-near? near-raised near-dx near-dy)
-                 (set-add! active-stuck-tags uid)
-                 (define cnt (add1 (hash-ref stuck-tbl uid 0)))
-                 (hash-set! stuck-tbl uid cnt)
-                 (when (>= cnt 2)
-                   (define on-base-side?
-                     (let ([udx (fl- ux base-x-fl)]
-                           [udy (fl- uy base-y-fl)]
-                           [ddx (fl- near-dx base-x-fl)]
-                           [ddy (fl- near-dy base-y-fl)])
-                       (fl<= (fl+ (fl* udx udx) (fl* udy udy))
-                             (fl+ (fl* ddx ddx) (fl* ddy ddy)))))
-                   (define-values (tx ty)
-                     (if on-base-side?
-                         (let* ([vx (fl- nat-x-fl near-dx)]
-                                [vy (fl- nat-y-fl near-dy)]
-                                [vn (flmax 1.0 (flsqrt (fl+ (fl* vx vx) (fl* vy vy))))])
-                           (values (safe-coord (fl+ near-dx (fl* 4.5 (fl/ vx vn))) nat-x)
-                                   (safe-coord (fl+ near-dy (fl* 4.5 (fl/ vy vn))) nat-y)))
-                         (let* ([vx (fl- base-x-fl near-dx)]
-                                [vy (fl- base-y-fl near-dy)]
-                                [vn (flmax 1.0 (flsqrt (fl+ (fl* vx vx) (fl* vy vy))))])
-                           (values (safe-coord (fl+ near-dx (fl* 4.5 (fl/ vx vn))) base-x)
-                                   (safe-coord (fl+ near-dy (fl* 4.5 (fl/ vy vn))) base-y)))))
-                   (l2-emit! ctx (list 'move uid tx ty))
-                   (order-ledger-record-issued! oledger uid 'move 'depot-unstick tx ty frame))))))))
-       (define transiting-tags (reverse transiting-tags-rev))
-       ;; W5-EARLY-1: Before 3:00 (`<4000f`), keep main ramp Supply Depots raised whenever
-       ;; enemy melee (`zergling`/`zealot`/`baneling`) is visible within `<=22t` (or during
-       ;; early pool/rush crisis) so 12-Pool Zerglings can never slip through a lowered depot!
-       (define early-melee-wall-lock?
-         (and (< frame (SC2-SECONDS->FRAMES 178.6))
-              (> (+ (fp-enemy-count fp 'zergling) (fp-enemy-count fp 'baneling) (fp-enemy-count fp 'zealot)) 0)
-              (or (for/or ([fx (in-list front-depot-xs)]
-                           [fy (in-list front-depot-ys)])
-                    (fp-grid-ormap-within eg-grid fx fy 22.0
-                                          (lambda (e _d2) (memq (fp-entry-sym e) '(zergling baneling zealot)))
-                                          #:include-bldgs? #f))
-                  (or (l2-ctx-under-early-cheese? ctx)
-                      (l2-ctx-early-survival-crisis? ctx)
-                      (l2-enemy-early-pool-detected? ctx)))))
-       ;; Raise lowered depots early (<= 14.0 tiles, <= 16.0 vs fast speedlings/reapers/adepts/hellions, or <= 22.0 vs early melee rush)
-       (for ([d (in-list lowered-depots)]
-             #:when (>= (hash-ref d 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS))
-         (define did (hash-ref d 'id 0))
-         (define dx (exact->inexact (hash-ref d 'x base-x)))
-         (define dy (exact->inexact (hash-ref d 'y base-y)))
-         (define breach-threat?
-           (or early-melee-wall-lock?
-               (depot-ground-enemy-within? dx dy 196.0 256.0 16.0)))
-         (when breach-threat?
-           (define vdx (fl- (exact->inexact base-x) dx))
-           (define vdy (fl- (exact->inexact base-y) dy))
-           (define vd (flmax 1.0 (flsqrt (fl+ (fl* vdx vdx) (fl* vdy vdy)))))
-           (define move-tx (safe-coord (+ dx (* 3.5 (/ vdx vd))) base-x))
-           (define move-ty (safe-coord (+ dy (* 3.5 (/ vdy vd))) base-y))
-           (define any-blocking? #f)
-           (fp-grid-for-each-within
-            ag-grid dx dy 1.55
-            (lambda (e _d2)
-              (define uid (fp-entry-tag e))
-              (when (> uid 0)
-                (set! any-blocking? #t)
-                (l2-emit! ctx (list 'move uid move-tx move-ty))))
-            #:include-bldgs? #f)
-           (when (and (not any-blocking?)
-                      (> did 0)
-                      (refractory-allow-action?! cd-tracker (list 'depot-raise did) frame 12))
-             (l2-emit! ctx (list 'cast-spell did 'morph-supply-depot-raise)))))
-       ;; Lower raised depots when friendly units need transit OR when 1-base Terran CC expansion
-       ;; is pending/retrying/falling back (L51-2B `#20 TvZ`), and NO ground enemy is within 15.0
-       ;; (17.0 vs fast) and NOT locked raised against early melee rush (`early-melee-wall-lock?`).
-       (define terran-cc-depot-lower-req?
-         (let ([until-f (hash-ref door-st 'terran-cc-needs-depot-lower-until -1)])
-           (and (l2-ctx-live-obs-harvesters? ctx)
-                (exact-integer? until-f)
-                (>= until-f frame))))
-       (when (and (or (not (null? transiting-tags))
-                      terran-cc-depot-lower-req?)
-                  (not early-melee-wall-lock?))
-         (for ([rd (in-list raised-depots)]
-               #:when (>= (hash-ref rd 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS))
-           (define did (hash-ref rd 'id 0))
-           (define dx (hash-ref rd 'x base-x))
-           (define dy (hash-ref rd 'y base-y))
-           (define enemy-within-safe-door? (raised-depot-enemy-near? rd dx dy))
-           (when (and (not enemy-within-safe-door?)
-                      (> did 0)
-                      (refractory-allow-action?! cd-tracker (list 'depot-lower did) frame 24))
-             (l2-emit! ctx (list 'cast-spell did 'morph-supply-depot-lower)))))
-       (when (positive? (hash-count stuck-tbl))
-         (for ([k (in-list (hash-keys stuck-tbl))])
-           (unless (set-member? active-stuck-tags k)
-             (hash-remove! stuck-tbl k))))
-       (hash-set! door-st 'transiting-tags transiting-tags)
-       (hash-set! door-st 'state
-                  (cond
-                    [(and (not (null? lowered-depots)) (null? raised-depots)) 'open]
-                    [(and (not (null? lowered-depots)) (= (set-count active-stuck-tags) 0)) 'open]
-                    [else 'closed])))
+    (if (or (eq? (l2-ctx-race ctx) 'Terran)
+            (memq 'supply-depot (l2-ctx-bldg-types ctx))
+            (memq 'supply-depot-lowered (l2-ctx-bldg-types ctx)))
+        (for/list ([b (in-list ally-bldgs)]
+                   #:when (memq (unit-type-sym b) '(supply-depot supply-depot-lowered)))
+          b)
+        '()))
+  (when (pair? depot-bldgs)
+    (define door-st (rt-door-state rt))
+    (define stuck-tbl (hash-ref! door-st 'terran-stuck-counts (lambda () (make-hasheqv))))
+    (define wall-dep1 (and (hash? terran-ramp-wall) (hash-ref terran-ramp-wall 'depot-1 #f)))
+    (define wall-dep2 (and (hash? terran-ramp-wall) (hash-ref terran-ramp-wall 'depot-2 #f)))
+    (define has-wall-coords? (or (pair? wall-dep1) (pair? wall-dep2)))
+    (define ground-ally-pts-for-depots
+      (if has-wall-coords?
+          (for/list ([u (in-list ally-units)]
+                     #:when (let ([uid (hash-ref u 'id #f)])
+                              (and (exact-integer? uid) (> uid 0)
+                                   (not (eq? (hash-ref u 'is-flying #f) #t))
+                                   (not (eq? (hash-ref u 'flying? #f) #t)))))
+            (vector (exact->inexact (hash-ref u 'x base-x))
+                    (exact->inexact (hash-ref u 'y base-y))
+                    (hash-has-key? stuck-tbl (hash-ref u 'id 0))))
+          '()))
+    (define front-depots
+      (if (not has-wall-coords?)
+          depot-bldgs
+          (let ([wd (for/list ([d (in-list depot-bldgs)]
+                               #:when (let ([dx (exact->inexact (hash-ref d 'x base-x))]
+                                            [dy (exact->inexact (hash-ref d 'y base-y))])
+                                        (or (and (pair? wall-dep1) (<= (fast-dist2d dx dy (car wall-dep1) (cdr wall-dep1)) 11.0))
+                                            (and (pair? wall-dep2) (<= (fast-dist2d dx dy (car wall-dep2) (cdr wall-dep2)) 11.0))
+                                            (and (eq? (unit-type-sym d) 'supply-depot)
+                                                 (for/or ([gp (in-list ground-ally-pts-for-depots)])
+                                                   (define ddx (fl- dx (vector-ref gp 0)))
+                                                   (define ddy (fl- dy (vector-ref gp 1)))
+                                                   (fl<= (fl+ (fl* ddx ddx) (fl* ddy ddy)) (if (vector-ref gp 2) 64.0 36.0)))))))
+                      d)])
+            (if (null? wd) depot-bldgs wd))))
+    (define-values (raised-depots lowered-depots)
+      (for/fold ([r-rev '()] [l-rev '()] #:result (values (reverse r-rev) (reverse l-rev)))
+                ([d (in-list front-depots)])
+        (if (eq? (unit-type-sym d) 'supply-depot) (values (cons d r-rev) l-rev) (values r-rev (cons d l-rev)))))
+    (define eg-grid (frame-perception-enemy-ground-grid fp))
+    (define ag-grid (frame-perception-ally-ground-grid fp))
+    (define (depot-ground-enemy-within? dx dy norm-r2 fast-r2 max-r)
+      (fp-grid-ormap-within eg-grid dx dy max-r
+                            (lambda (e d2)
+                              (and (not (fp-entry-non-combat-scout? e))
+                                   (fl<= d2 (if (memq (fp-entry-sym e) '(zergling baneling reaper adept hellion hellbat cyclone))
+                                                fast-r2 norm-r2))))
+                            #:include-bldgs? #f))
+    (define raised-enemy-near-ht (pooled-hasheq! (rt-l2-scratch rt) 'door-raised-enemy-near))
+    (define (raised-depot-enemy-near? d dx dy)
+      (define cached (hash-ref raised-enemy-near-ht d 'miss))
+      (if (eq? cached 'miss)
+          (let ([res (depot-ground-enemy-within? dx dy 225.0 289.0 17.0)])
+            (hash-set! raised-enemy-near-ht d res) res)
+          cached))
+    (define base-x-fl (exact->inexact base-x))
+    (define base-y-fl (exact->inexact base-y))
+    (define nat-x-fl (exact->inexact nat-x))
+    (define nat-y-fl (exact->inexact nat-y))
+    (define front-depot-xs (for/list ([fd (in-list front-depots)]) (exact->inexact (hash-ref fd 'x base-x))))
+    (define front-depot-ys (for/list ([fd (in-list front-depots)]) (exact->inexact (hash-ref fd 'y base-y))))
+    (define raised-depot-xs (for/list ([rd (in-list raised-depots)]) (exact->inexact (hash-ref rd 'x base-x))))
+    (define raised-depot-ys (for/list ([rd (in-list raised-depots)]) (exact->inexact (hash-ref rd 'y base-y))))
+    (define active-stuck-tags (pooled-mutable-seteqv! (rt-l2-scratch rt) 'door-active-stuck-tags))
+    (define seen-transiting-ht (pooled-hasheqv! (rt-l2-scratch rt) 'door-seen-transiting))
+    (define transiting-tags-rev '())
+    (when (or (pair? front-depots) (pair? raised-depots))
+      (for ([u (in-list ally-units)])
+        (define uid (hash-ref u 'id #f))
+        (when (and (exact-integer? uid) (> uid 0)
+                   (not (eq? (hash-ref u 'is-flying #f) #t)) (not (eq? (hash-ref u 'flying? #f) #t)))
+          (define ux-raw (hash-ref u 'x base-x))
+          (define uy-raw (hash-ref u 'y base-y))
+          (define ux (if (flonum? ux-raw) ux-raw (exact->inexact ux-raw)))
+          (define uy (if (flonum? uy-raw) uy-raw (exact->inexact uy-raw)))
+          (when (and (pair? front-depots) (not (hash-ref seen-transiting-ht uid #f))
+                     (for/or ([fx (in-list front-depot-xs)] [fy (in-list front-depot-ys)])
+                       (define ddx (fl- ux fx)) (define ddy (fl- uy fy))
+                       (fl<= (fl+ (fl* ddx ddx) (fl* ddy ddy)) 17.64)))
+            (hash-set! seen-transiting-ht uid #t)
+            (set! transiting-tags-rev (cons uid transiting-tags-rev)))
+          (when (and (pair? raised-depots) (not (= (hash-ref u 'order-ability-id 0) 18)))
+            (define near-raised #f) (define near-dx 0.0) (define near-dy 0.0)
+            (for ([rd (in-list raised-depots)] [dx (in-list raised-depot-xs)] [dy (in-list raised-depot-ys)] #:break near-raised)
+              (define ddx (fl- ux dx)) (define ddy (fl- uy dy))
+              (when (fl<= (fl+ (fl* ddx ddx) (fl* ddy ddy)) 12.25)
+                (set! near-raised rd) (set! near-dx dx) (set! near-dy dy)))
+            (when (and near-raised (not (raised-depot-enemy-near? near-raised near-dx near-dy)))
+              (set-add! active-stuck-tags uid)
+              (define cnt (add1 (hash-ref stuck-tbl uid 0)))
+              (hash-set! stuck-tbl uid cnt)
+              (when (>= cnt 2)
+                (define on-base-side?
+                  (fl<= (fl+ (fl* (fl- ux base-x-fl) (fl- ux base-x-fl)) (fl* (fl- uy base-y-fl) (fl- uy base-y-fl)))
+                        (fl+ (fl* (fl- near-dx base-x-fl) (fl- near-dx base-x-fl)) (fl* (fl- near-dy base-y-fl) (fl- near-dy base-y-fl)))))
+                (define dst-x (if on-base-side? nat-x-fl base-x-fl))
+                (define dst-y (if on-base-side? nat-y-fl base-y-fl))
+                (define vx (fl- dst-x near-dx)) (define vy (fl- dst-y near-dy))
+                (define vn (flmax 1.0 (flsqrt (fl+ (fl* vx vx) (fl* vy vy)))))
+                (define tx (safe-coord (fl+ near-dx (fl* 4.5 (fl/ vx vn))) (if on-base-side? nat-x base-x)))
+                (define ty (safe-coord (fl+ near-dy (fl* 4.5 (fl/ vy vn))) (if on-base-side? nat-y base-y)))
+                (l2-emit! ctx (list 'move uid tx ty))
+                (order-ledger-record-issued! oledger uid 'move 'depot-unstick tx ty frame)))))))
+    (define transiting-tags (reverse transiting-tags-rev))
+    (define early-melee-wall-lock?
+      (and (< frame (SC2-SECONDS->FRAMES 178.6))
+           (> (+ (fp-enemy-count fp 'zergling) (fp-enemy-count fp 'baneling) (fp-enemy-count fp 'zealot)) 0)
+           (or (for/or ([fx (in-list front-depot-xs)] [fy (in-list front-depot-ys)])
+                 (fp-grid-ormap-within eg-grid fx fy 22.0
+                                       (lambda (e _d2) (memq (fp-entry-sym e) '(zergling baneling zealot)))
+                                       #:include-bldgs? #f))
+               under-early-cheese? (l2-ctx-early-survival-crisis? ctx) (l2-enemy-early-pool-detected? ctx))))
+    (for ([d (in-list lowered-depots)]
+          #:when (>= (hash-ref d 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS))
+      (define did (hash-ref d 'id 0))
+      (define dx (exact->inexact (hash-ref d 'x base-x)))
+      (define dy (exact->inexact (hash-ref d 'y base-y)))
+      (when (or early-melee-wall-lock? (depot-ground-enemy-within? dx dy 196.0 256.0 16.0))
+        (define vdx (fl- base-x-fl dx)) (define vdy (fl- base-y-fl dy))
+        (define vd (flmax 1.0 (flsqrt (fl+ (fl* vdx vdx) (fl* vdy vdy)))))
+        (define move-tx (safe-coord (+ dx (* 3.5 (/ vdx vd))) base-x))
+        (define move-ty (safe-coord (+ dy (* 3.5 (/ vdy vd))) base-y))
+        (define any-blocking? #f)
+        (fp-grid-for-each-within ag-grid dx dy 1.55
+                                 (lambda (e _d2)
+                                   (define uid (fp-entry-tag e))
+                                   (when (> uid 0)
+                                     (set! any-blocking? #t)
+                                     (l2-emit! ctx (list 'move uid move-tx move-ty))))
+                                 #:include-bldgs? #f)
+        (when (and (not any-blocking?) (> did 0)
+                   (refractory-allow-action?! cd-tracker (list 'depot-raise did) frame 12))
+          (l2-emit! ctx (list 'cast-spell did 'morph-supply-depot-raise)))))
+    (define terran-cc-depot-lower-req?
+      (let ([until-f (hash-ref door-st 'terran-cc-needs-depot-lower-until -1)])
+        (and live-game? (exact-integer? until-f) (>= until-f frame))))
+    (when (and (or (pair? transiting-tags) terran-cc-depot-lower-req?) (not early-melee-wall-lock?))
+      (for ([rd (in-list raised-depots)]
+            #:when (>= (hash-ref rd 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS))
+        (define did (hash-ref rd 'id 0))
+        (when (and (not (raised-depot-enemy-near? rd (hash-ref rd 'x base-x) (hash-ref rd 'y base-y)))
+                   (> did 0) (refractory-allow-action?! cd-tracker (list 'depot-lower did) frame 24))
+          (l2-emit! ctx (list 'cast-spell did 'morph-supply-depot-lower)))))
+    (when (positive? (hash-count stuck-tbl))
+      (for ([k (in-list (hash-keys stuck-tbl))])
+        (unless (set-member? active-stuck-tags k) (hash-remove! stuck-tbl k))))
+    (hash-set! door-st 'transiting-tags transiting-tags)
+    (hash-set! door-st 'state
+               (if (and (pair? lowered-depots) (or (null? raised-depots) (= (set-count active-stuck-tags) 0)))
+                   'open 'closed)))
   (void))
 
 (define (l2-phase9-post-race-telemetry! ctx)

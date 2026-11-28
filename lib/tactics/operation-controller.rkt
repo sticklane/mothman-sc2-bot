@@ -232,7 +232,7 @@
 
 (define AIR-SIEGE-BREAKER-SYMS
   '(corruptor viking viking-fighter void-ray carrier tempest viper
-    thor thor-ap hydralisk))
+    thor thor-ap))
 
 (define ENEMY-AIR-SIEGE-WALL-SYMS
   '(tempest brood-lord broodlord))
@@ -1051,9 +1051,10 @@
         (fl>= owm-imminent-sup 10.0)
         owm-early-pool?))
 
-  ;; Loop 89C (`#3155`): Match air-siege breakers (Corruptor/Viking/VoidRay/Carrier/Tempest/
-  ;; Viper/Thor/Hydra) against air-siege walls (Tempest/BroodLord) and ground-siege breakers
-  ;; against ground-siege walls (Tanks/Lurkers/Liberator-AG).
+  ;; Match air-siege breakers (Corruptor/Viking/VoidRay/Carrier/Tempest/Viper/Thor)
+  ;; strictly against air-siege walls (Tempest/BroodLord) and ground-siege breakers
+  ;; against ground-siege walls (Tanks/Lurkers/Liberator-AG). Ground-only units and
+  ;; 6-range Hydralisks never count toward anti-air-siege parity.
   (define air-siege-dominant?
     (or (and (> vis-enemy-air-siege-cnt 0) (= vis-enemy-ground-siege-cnt 0))
         (and (= vis-enemy-siege-cnt 0) owm-req-aa?)))
@@ -1062,9 +1063,15 @@
       [(and (> vis-enemy-air-siege-cnt 0) (> vis-enemy-ground-siege-cnt 0))
        (+ our-ground-siege-breaker-cnt our-air-siege-breaker-cnt)]
       [air-siege-dominant?
-       (max our-air-siege-breaker-cnt our-ground-siege-breaker-cnt)]
+       our-air-siege-breaker-cnt]
       [else
        our-ground-siege-breaker-cnt]))
+  (define eff-air-siege-cnt
+    (if air-siege-dominant? eff-enemy-siege-cnt vis-enemy-air-siege-cnt))
+  (define air-siege-parity-met?
+    (and (>= our-air-siege-breaker-cnt 3)
+         (>= our-air-siege-breaker-cnt
+             (inexact->exact (ceiling (fl* 0.65 (exact->inexact eff-air-siege-cnt)))))))
   (define siege-parity-met?
     (cond
       [(and (> vis-enemy-air-siege-cnt 0) (> vis-enemy-ground-siege-cnt 0))
@@ -1072,21 +1079,32 @@
                 (inexact->exact (ceiling (fl* 0.65 (exact->inexact vis-enemy-ground-siege-cnt)))))
             (>= our-air-siege-breaker-cnt
                 (inexact->exact (ceiling (fl* 0.65 (exact->inexact vis-enemy-air-siege-cnt))))))]
+      [air-siege-dominant?
+       air-siege-parity-met?]
       [else
        (and (>= our-siege-breaker-cnt 3)
             (>= our-siege-breaker-cnt
                 (inexact->exact (ceiling (fl* 0.65 (exact->inexact eff-enemy-siege-cnt))))))]))
-  ;; Only true mass-siege walls (`>= 6` Tanks / Tempests without breaker parity) override
-  ;; 60-supply `critical-mass-army?`; maxed 180+ macro armies (`>= 105` army supply on 75w)
-  ;; or clear advantage (`>= 1.18x`) still commit decisively!
+  ;; Air-siege walls (`>= 3` Tempests/Brood Lords without true air-siege breaker parity)
+  ;; always hold/rotate to stage a massed anti-air volley instead of trickling ground units
+  ;; into 14-range cliff fire; ground-siege walls remain gated at `>= 6` so 4-Tank timings push.
+  (define unanswered-air-siege-wall?
+    (and (>= eff-air-siege-cnt 3)
+         (not air-siege-parity-met?)))
   (define heavy-unanswered-siege?
-    (and (>= eff-enemy-siege-cnt 6)
-         (not siege-parity-met?)))
+    (or unanswered-air-siege-wall?
+        (and (>= eff-enemy-siege-cnt 6)
+             (not siege-parity-met?))))
   (define critical-mass-fortified-bypass?
     (and critical-mass-army?
-         (or (not heavy-unanswered-siege?)
-             (fl>= total-ally-sup (fl* 0.525 (exact->inexact SC2-MAX-SUPPLY)))
-             (fl>= eff-power-ratio 1.18))))
+         (cond
+           [unanswered-air-siege-wall?
+            (and (> our-air-siege-breaker-cnt 0)
+                 (fl>= total-ally-sup (fl* 0.525 (exact->inexact SC2-MAX-SUPPLY))))]
+           [else
+            (or (not heavy-unanswered-siege?)
+                (fl>= total-ally-sup (fl* 0.525 (exact->inexact SC2-MAX-SUPPLY)))
+                (fl>= eff-power-ratio 1.18))])))
 
   (define base-commit-thresh
     (let* ([t0 0.95]
@@ -1254,10 +1272,12 @@
             (not (and (pair? local-enemy-cluster)
                       (fl>= eff-power-ratio base-commit-thresh))))
        (cons 'regroup-stage 'wave-loss-regroup-stage)]
-      ;; 4. Flank / soft-outer-base rotation around fortified chokes or uphill sieges
+      ;; 4. Flank / soft-outer-base rotation around fortified chokes, uphill sieges,
+      ;;    or unanswered air-siege walls
       [(and valid-redirect-pt
             (or choke-hold-active?
                 uphill-brake-active?
+                (and unanswered-air-siege-wall? (not critical-mass-fortified-bypass?))
                 (and enemy-fortified?
                      (not critical-mass-fortified-bypass?)
                      (not siege-parity-met?)
@@ -1272,15 +1292,20 @@
       ;; 7. Dispersed army link-up before crossing the map
       [dispersed-army?
        (cons 'regroup-stage 'cohesion-link-up)]
-      ;; 8. Insufficient local cohesive force vs believed/imminent enemy threat or fortified choke
+      ;; 8. Insufficient local cohesive force vs believed/imminent enemy threat,
+      ;;    fortified choke, or unanswered air-siege wall (`>= 3` Tempests/Brood Lords)
       [(or choke-hold-active?
+           (and unanswered-air-siege-wall? (not critical-mass-fortified-bypass?))
            (and (not critical-mass-fortified-bypass?)
                 (fl> eff-enemy-threat-val 200.0)
                 (fl< eff-power-ratio base-commit-thresh)))
-       (cons (if (or enemy-fortified? (pair? local-enemy-cluster) enemy-stopped-behind-happy?)
+       (cons (if (or enemy-fortified? unanswered-air-siege-wall? (pair? local-enemy-cluster) enemy-stopped-behind-happy?)
                  'pre-arc-hold
                  'regroup-stage)
-             (if choke-hold-active? 'choke-attrition-hold 'below-commit-threshold))]
+             (cond
+               [choke-hold-active? 'choke-attrition-hold]
+               [unanswered-air-siege-wall? 'unanswered-air-siege-wall]
+               [else 'below-commit-threshold]))]
       ;; 9. Ready to commit!
       [else
        (cons 'commit-push 'favorable-commit)]))

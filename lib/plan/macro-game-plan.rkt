@@ -931,7 +931,10 @@
                       (cond
                         [(and (eq? race 'Protoss) (eq? enemy-race 'Protoss)
                               (>= frame (SC2-SECONDS->FRAMES 150.0)) (< frame (SC2-SECONDS->FRAMES 321.43)) ; pro-data: 2:30-5:20 peaceful PvP natural expand
-                              (not under-attack?) (<= enemy-threat-supply 0))
+                              (or (and (not under-attack?) (<= enemy-threat-supply 0))
+                                  (and (< enemy-threat-supply 4.0)
+                                       (not enemy-cap-air?)
+                                       (= (bldg-count-equivalent enemy-b-counts 'dark-shrine) 0))))
                          740.0]
                         [(and (< frame (SC2-SECONDS->FRAMES 241.07)) (< supply-used 36)) 620.0]
                         [(and (< frame (SC2-SECONDS->FRAMES 321.43)) (not under-attack?)) 560.0]
@@ -3108,6 +3111,10 @@
     (when opp-cap-air-override?
       (case race
         [(Zerg)
+         (define zerg-corruptors-ready? (>= (unit-count-equivalent unit-counts 'corruptor) 6))
+         (define zerg-lair-or-hive-ready?
+           (or (> (bldg-count-equivalent ready-bldg-counts 'lair) 0)
+               (> (bldg-count-equivalent ready-bldg-counts 'hive) 0)))
          (when (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0)
            (when (< (unit-count-equivalent unit-counts 'queen) desired-queens)
              (add-goal-spec! 'queen 'army-production 'train desired-queens 502.0 'opp-cap-air-override))
@@ -3121,14 +3128,28 @@
                    (> (bldg-count-equivalent ready-bldg-counts 'greater-spire) 0))
            (add-goal-spec! 'corruptor 'army-production 'train (max 12 corruptor-cap) 514.0 'opp-cap-air-override)
            (unless (sc2-tech-already-satisfied? 'zerg-flyer-armor-1 total-bldg-counts researched-upgrades pending-upgrades 1)
-             (add-goal-spec! 'zerg-flyer-armor-1 'tech-infrastructure 'research 1 488.0 'opp-cap-air-override)))
+             (add-goal-spec! 'zerg-flyer-armor-1 'tech-infrastructure 'research 1
+                             (if zerg-corruptors-ready? 520.0 488.0) 'opp-cap-air-override))
+           (when (and zerg-corruptors-ready?
+                      zerg-lair-or-hive-ready?
+                      (memq 'zerg-flyer-armor-1 researched-upgrades)
+                      (not (sc2-tech-already-satisfied? 'zerg-flyer-armor-2 total-bldg-counts researched-upgrades pending-upgrades 1)))
+             (add-goal-spec! 'zerg-flyer-armor-2 'tech-infrastructure 'research 1 520.0 'opp-cap-air-override)))
+         (when (and zerg-corruptors-ready?
+                    zerg-lair-or-hive-ready?
+                    (= (bldg-count-equivalent total-bldg-counts 'hive) 0))
+           (when (= (bldg-count-equivalent total-bldg-counts 'infestation-pit) 0)
+             (add-goal-spec! 'infestation-pit 'tech-infrastructure 'build 1 518.0 'opp-cap-air-override))
+           (when (> (bldg-count-equivalent ready-bldg-counts 'infestation-pit) 0)
+             (add-goal-spec! 'hive 'tech-infrastructure 'morph 1 518.0 'opp-cap-air-override)))
          (when (> (bldg-count-equivalent ready-bldg-counts 'hive) 0)
-           (add-goal-spec! 'viper 'army-production 'train 2 490.0 'opp-cap-air-override))]
+           (add-goal-spec! 'viper 'army-production 'train (if zerg-corruptors-ready? 3 2)
+                           (if zerg-corruptors-ready? 518.0 490.0) 'opp-cap-air-override))]
         [(Terran)
          (when (> (bldg-count-equivalent ready-bldg-counts 'factory) 0)
            (add-goal-spec! 'starport 'tech-infrastructure 'build (if (>= active-bases 3) 3 2) 510.0 'opp-cap-air-override))
          (when (> (bldg-count-equivalent ready-bldg-counts 'starport) 0)
-           (add-goal-spec! 'viking-fighter 'army-production 'train 20 514.0 'opp-cap-air-override)
+           (add-goal-spec! 'viking-fighter 'army-production 'train 20 514.0 'opp-cap-air-override) ; governor-param: anti-cap-air Viking cap
            (when (> (bldg-count-equivalent ready-bldg-counts 'starport-techlab) 0)
              (add-goal-spec! 'raven 'army-production 'train 2 490.0 'opp-cap-air-override)))
          (when (and (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0)
@@ -3141,14 +3162,22 @@
          (when (> (bldg-count-equivalent ready-bldg-counts 'engineering-bay) 0)
            (add-goal-spec! 'missile-turret 'intel-recon 'build (max 1 active-bases) 495.0 'opp-cap-air-override))]
         [else
+         (define protoss-stalkers-ready? (>= (unit-count-equivalent unit-counts 'stalker) 6))
          (when (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
            (add-goal-spec! 'stargate 'tech-infrastructure 'build (if (>= active-bases 2) 2 1) 504.0 'opp-cap-air-override)
            (add-goal-spec! 'stalker 'army-production 'train 14 498.0 'opp-cap-air-override)
            (add-goal-spec! 'shield-battery 'survival-supply 'build (min 4 (max 1 active-bases)) 492.0 'opp-cap-air-override))
+         (when (and protoss-stalkers-ready?
+                    (> (bldg-count-equivalent ready-bldg-counts 'twilight-council) 0)
+                    (> (bldg-count-equivalent total-bldg-counts 'stargate) 0)
+                    (not (sc2-tech-already-satisfied? 'blink total-bldg-counts researched-upgrades pending-upgrades 1)))
+           (add-goal-spec! 'blink 'tech-infrastructure 'research 1 512.0 'opp-cap-air-override))
          (when (> (bldg-count-equivalent ready-bldg-counts 'stargate) 0)
            (add-goal-spec! 'void-ray 'army-production 'train 8 508.0 'opp-cap-air-override)
-           (add-goal-spec! 'fleet-beacon 'tech-infrastructure 'build 1 506.0 'opp-cap-air-override))
+           (add-goal-spec! 'fleet-beacon 'tech-infrastructure 'build 1
+                           (if protoss-stalkers-ready? 510.0 506.0) 'opp-cap-air-override))
          (when (> (bldg-count-equivalent ready-bldg-counts 'fleet-beacon) 0)
+           (add-goal-spec! 'carrier 'army-production 'train 6 516.0 'opp-cap-air-override)
            (add-goal-spec! 'tempest 'army-production 'train 10 514.0 'opp-cap-air-override))
          (when (> (bldg-count-equivalent ready-bldg-counts 'templar-archive) 0)
            (add-goal-spec! 'high-templar 'army-production 'train 4 488.0 'opp-cap-air-override)

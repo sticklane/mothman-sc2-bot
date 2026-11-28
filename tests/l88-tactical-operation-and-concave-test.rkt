@@ -924,6 +924,54 @@
      #:owm-signals owm-6tempests #:ally-buildings z-4ths
      #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
      #:our-bases 4))
+  ;; Loop 90B P1: Air-siege breaker parity strictly excludes ground-only Immortals and
+  ;; 6-range Hydralisks, gating `>= 3` unanswered Tempests/Brood Lords into `'pre-arc-hold`
+  ;; or `'flank-rotate`, while Vikings / Corruptors / Carriers / Vipers commit cleanly!
+  (define vis-4tempests
+    (for/list ([i (in-range 4)]) (mk-u (+ 2270 i) 'tempest (+ 130.0 (* 0.5 i)) 110.0 #:hp 200.0 #:shield 125.0)))
+  (define p-ground-immortals
+    (append (for/list ([i (in-range 8)]) (mk-u (+ 2350 i) 'immortal (+ 90.0 (* 0.4 i)) 80.0 #:hp 200.0 #:shield 100.0))
+            (for/list ([i (in-range 16)]) (mk-u (+ 2365 i) 'stalker (+ 91.0 (* 0.3 i)) 81.0 #:hp 80.0 #:shield 80.0))))
+  (define p-imm-4temp-hold
+    (evaluate-tactical-operation
+     #:frame 11500 #:race 'Protoss #:live-obs? #t
+     #:combat-units p-ground-immortals #:enemy-units vis-4tempests
+     #:ally-buildings ally-ths #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+     #:our-bases 3))
+  (define p-imm-4temp-flank
+    (evaluate-tactical-operation
+     #:frame 11500 #:race 'Protoss #:live-obs? #t
+     #:combat-units p-ground-immortals #:enemy-units vis-4tempests
+     #:ally-buildings ally-ths #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+     #:choke-redirect-xy (cons 120.0 50.0) #:our-bases 3))
+  (define z-hydra-only
+    (append (for/list ([i (in-range 20)]) (mk-u (+ 2390 i) 'hydralisk (+ 90.0 (* 0.3 i)) 80.0 #:hp 90.0))
+            (for/list ([i (in-range 12)]) (mk-u (+ 2420 i) 'roach (+ 91.0 (* 0.3 i)) 81.0 #:hp 145.0))))
+  (define p-hydra-4temp-hold
+    (evaluate-tactical-operation
+     #:frame 11500 #:race 'Zerg #:live-obs? #t
+     #:combat-units z-hydra-only #:enemy-units vis-4tempests
+     #:ally-buildings z-4ths #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+     #:our-bases 4))
+  (define t-vikings-vs-4temp
+    (append (for/list ([i (in-range 8)]) (mk-u (+ 2440 i) 'viking-fighter (+ 90.0 (* 0.3 i)) 80.0 #:hp 135.0))
+            (for/list ([i (in-range 24)]) (mk-u (+ 2450 i) 'marine (+ 91.0 (* 0.2 i)) 81.0 #:hp 55.0))))
+  (define p-vikings-4temp-commit
+    (evaluate-tactical-operation
+     #:frame 11500 #:race 'Terran #:live-obs? #t
+     #:combat-units t-vikings-vs-4temp #:enemy-units vis-4tempests
+     #:ally-buildings ally-ths #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+     #:our-bases 3))
+  (define z-vipers-corr-4temp
+    (append (for/list ([i (in-range 2)]) (mk-u (+ 2480 i) 'viper (+ 90.0 (* 0.4 i)) 80.0 #:hp 150.0))
+            (for/list ([i (in-range 4)]) (mk-u (+ 2485 i) 'corruptor (+ 91.0 (* 0.4 i)) 80.0 #:hp 200.0))
+            (for/list ([i (in-range 20)]) (mk-u (+ 2490 i) 'roach (+ 91.0 (* 0.3 i)) 81.0 #:hp 145.0))))
+  (define p-vipers-4temp-commit
+    (evaluate-tactical-operation
+     #:frame 11500 #:race 'Zerg #:live-obs? #t
+     #:combat-units z-vipers-corr-4temp #:enemy-units vis-4tempests
+     #:ally-buildings z-4ths #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+     #:our-bases 4))
   ;; Maxed 75-worker macro army (`108` army supply >= `105.0`) vs 6 Tanks STILL commits!
   (define z-108sup
     (for/list ([i (in-range 54)]) (mk-u (+ 2280 i) 'roach (+ 90.0 (* 0.2 i)) 80.0 #:hp 145.0)))
@@ -948,8 +996,13 @@
                    (eq? (tactical-op-plan-op-mode p-pvp-carriers-commit) 'commit-push)
                    (eq? (tactical-op-plan-op-mode p-zvp-corruptor-fog-commit) 'commit-push)
                    (eq? (tactical-op-plan-op-mode p-zvp-corruptor-vis-commit) 'commit-push)
+                   (eq? (tactical-op-plan-op-mode p-imm-4temp-hold) 'pre-arc-hold)
+                   (eq? (tactical-op-plan-op-mode p-imm-4temp-flank) 'flank-rotate)
+                   (eq? (tactical-op-plan-op-mode p-hydra-4temp-hold) 'pre-arc-hold)
+                   (eq? (tactical-op-plan-op-mode p-vikings-4temp-commit) 'commit-push)
+                   (eq? (tactical-op-plan-op-mode p-vipers-4temp-commit) 'commit-push)
                    (eq? (tactical-op-plan-op-mode p-nearmax-commit) 'commit-push))
-              (format "flank=~a prearc=~a 4tk=~a ahead=~a pvp-hold=~a pvp-car=~a z-cfog=~a z-cvis=~a nearmax=~a"
+              (format "flank=~a prearc=~a 4tk=~a ahead=~a pvp-hold=~a pvp-car=~a z-cfog=~a z-cvis=~a immH=~a immF=~a hydH=~a vikC=~a vipC=~a nearmax=~a"
                       (tactical-op-plan-op-mode p-zvt-flank)
                       (tactical-op-plan-op-mode p-zvt-prearc)
                       (tactical-op-plan-op-mode p-zvt-4tanks-commit)
@@ -958,6 +1011,11 @@
                       (tactical-op-plan-op-mode p-pvp-carriers-commit)
                       (tactical-op-plan-op-mode p-zvp-corruptor-fog-commit)
                       (tactical-op-plan-op-mode p-zvp-corruptor-vis-commit)
+                      (tactical-op-plan-op-mode p-imm-4temp-hold)
+                      (tactical-op-plan-op-mode p-imm-4temp-flank)
+                      (tactical-op-plan-op-mode p-hydra-4temp-hold)
+                      (tactical-op-plan-op-mode p-vikings-4temp-commit)
+                      (tactical-op-plan-op-mode p-vipers-4temp-commit)
                       (tactical-op-plan-op-mode p-nearmax-commit))))
 
 ;; =============================================================================

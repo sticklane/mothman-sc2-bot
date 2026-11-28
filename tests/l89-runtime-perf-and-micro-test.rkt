@@ -961,5 +961,132 @@
               (and wm-split-11301? wm-split-11302? (not wm-split-11303?) bn-split-11401?)
               (format "wm1=~a wm2=~a wm3=~a bn1=~a" wm-split-11301? wm-split-11302? wm-split-11303? bn-split-11401?)))
 
+;; -----------------------------------------------------------------------------
+;; T8: Pure >= 8-Worker Rush Clump & Surround (No Outer-Ramp 16t Trickle Pull)
+;; -----------------------------------------------------------------------------
+(let ()
+  (define (worker-attack-acts acts)
+    (filter (lambda (a) (and (pair? a) (memq (car a) '(pull-workers-attack worker-drill-stack-attack attack attack-pos)))) acts))
+  (define (worker-attack-count acts)
+    (for/sum ([a (in-list (worker-attack-acts acts))])
+      (if (and (>= (length a) 2) (list? (second a))) (length (second a)) 1)))
+  (define (worker-recall-act? acts wid)
+    (ormap (lambda (a) (and (pair? a) (memq (car a) '(mineral-walk move)) (= (second a) wid))) acts))
+  ;; (a) Terran with 14 SCVs near CC (32.5,32.5) + 1 stray SCV at 13t + uncompleted outer ramp
+  ;;     Depot at 16t (48.5,32.5) under attack by 12 Drones at 16t: MUST NOT trickle SCVs out to 16t,
+  ;;     AND MUST mineral-walk recall stray SCV (> 8.5t) back to TH clump!
+  (define rt-t (make-live-bot-runtime #:bot-name 'Mothman-T #:race 'Terran))
+  (define scvs-clump
+    (cons (mk-u 12199 'scv 45.5 32.5 #:hp 45.0)
+          (for/list ([i (in-range 14)])
+            (mk-u (+ 12100 i) 'scv (+ 29.0 (* 0.25 (modulo i 5))) (+ 31.5 (* 0.25 (quotient i 5))) #:hp 45.0))))
+  (define drones-12-ramp
+    (for/list ([i (in-range 12)])
+      (mk-u (+ 12900 i) 'drone (+ 48.0 (* 0.2 (modulo i 4))) (+ 31.8 (* 0.2 (quotient i 4))) #:hp 40.0)))
+  (define acts-t-ramp
+    (step-layer2-economy!
+     rt-t
+     (mk-live-obs #:race 'Terran #:enemy-race 'Zerg #:frame 1080
+                  #:minerals 80 #:gas 0 #:supply-used 15 #:supply-cap 15 #:army-supply 0
+                  #:mineral-harvesters 14 #:vespene-harvesters 0
+                  #:ally-buildings (list (mk-u 12001 'command-center 32.5 32.5 #:hp 1500.0)
+                                         (mk-u 12002 'supply-depot 48.5 32.5 #:hp 220.0 #:max-hp 400.0 #:build-progress 0.65))
+                  #:ally-units scvs-clump #:enemy-units drones-12-ramp)))
+  (define t-no-ramp-trickle? (null? (worker-attack-acts acts-t-ramp)))
+  (define t-recalled-stray? (worker-recall-act? acts-t-ramp 12199))
+  ;; (b) Protoss with 14 Probes near Nexus + 1 stray Probe at 13t + uncompleted outer ramp Pylon at 16t
+  ;;     under attack by 12 Drones: MUST stay clumped near Nexus and mineral-walk recall stray Probe!
+  (define rt-p (make-live-bot-runtime #:bot-name 'Mothman-P #:race 'Protoss))
+  (define probes-clump
+    (cons (mk-u 12299 'probe 45.5 32.5 #:hp 20.0 #:shield 20.0)
+          (for/list ([i (in-range 14)])
+            (mk-u (+ 12200 i) 'probe (+ 29.0 (* 0.25 (modulo i 5))) (+ 31.5 (* 0.25 (quotient i 5))) #:hp 20.0 #:shield 20.0))))
+  (define acts-p-ramp
+    (step-layer2-economy!
+     rt-p
+     (mk-live-obs #:race 'Protoss #:enemy-race 'Zerg #:frame 1080
+                  #:minerals 80 #:gas 0 #:supply-used 15 #:supply-cap 15 #:army-supply 0
+                  #:mineral-harvesters 14 #:vespene-harvesters 0
+                  #:ally-buildings (list (mk-u 12011 'nexus 32.5 32.5 #:hp 1000.0 #:shield 1000.0)
+                                         (mk-u 12012 'pylon 48.5 32.5 #:hp 120.0 #:max-hp 200.0 #:shield 40.0 #:max-shield 200.0 #:build-progress 0.65))
+                  #:ally-units probes-clump #:enemy-units drones-12-ramp)))
+  (define p-no-ramp-trickle? (null? (worker-attack-acts acts-p-ramp)))
+  (define p-recalled-stray? (worker-recall-act? acts-p-ramp 12299))
+  ;; (c) Once the 12 Drones enter <= 6.5t of TH (38.0,32.5), clumped workers engage together!
+  (define drones-12-th
+    (for/list ([i (in-range 12)])
+      (mk-u (+ 12900 i) 'drone (+ 37.5 (* 0.2 (modulo i 4))) (+ 31.8 (* 0.2 (quotient i 4))) #:hp 40.0)))
+  (define acts-t-engage
+    (step-layer2-economy!
+     rt-t
+     (mk-live-obs #:race 'Terran #:enemy-race 'Zerg #:frame 1120
+                  #:minerals 100 #:gas 0 #:supply-used 15 #:supply-cap 15 #:army-supply 0
+                  #:mineral-harvesters 14 #:vespene-harvesters 0
+                  #:ally-buildings (list (mk-u 12001 'command-center 32.5 32.5 #:hp 1500.0))
+                  #:ally-units (cdr scvs-clump) #:enemy-units drones-12-th)))
+  (define t-engages-near-th? (>= (worker-attack-count acts-t-engage) 12))
+  (check-test "T8-pure-worker-rush-suppresses-outer-ramp-chase-and-clumps-near-th"
+              (and t-no-ramp-trickle? t-recalled-stray? p-no-ramp-trickle? p-recalled-stray? t-engages-near-th?)
+              (format "tNoTrickle=~a tRecall=~a pNoTrickle=~a pRecall=~a tEngageCnt=~a"
+                      t-no-ramp-trickle? t-recalled-stray? p-no-ramp-trickle? p-recalled-stray? (worker-attack-count acts-t-engage))))
+
+;; -----------------------------------------------------------------------------
+;; T9: Terran Confirmed Cloak on Bare Starport #1 Builds Starport-TechLab for Raven
+;; -----------------------------------------------------------------------------
+(let ()
+  (define (has-build-sym? acts sym)
+    (ormap (lambda (a) (and (pair? a) (eq? (car a) 'build) (eq? (second a) sym))) acts))
+  (define bldgs-bare-sp1
+    (list (mk-u 13001 'orbital-command 32.5 32.5 #:hp 1500.0 #:order-count 1)
+          (mk-u 13002 'orbital-command 62.5 32.5 #:hp 1500.0 #:order-count 1)
+          (mk-u 13003 'supply-depot 38.0 30.0 #:hp 400.0)
+          (mk-u 13004 'supply-depot 40.0 30.0 #:hp 400.0)
+          (mk-u 13005 'barracks 42.0 34.0 #:hp 1000.0 #:order-count 1)
+          (mk-u 13006 'factory 46.0 34.0 #:hp 1250.0 #:order-count 1 #:add-on-tag 13007 #:addon 'techlab)
+          (mk-u 13007 'factory-techlab 48.5 33.5 #:hp 400.0)
+          (mk-u 13008 'starport 52.0 34.0 #:hp 1300.0)
+          (mk-u 13009 'engineering-bay 38.0 38.0 #:hp 850.0 #:order-count 1)
+          (mk-u 13010 'missile-turret 30.0 34.0 #:hp 250.0)
+          (mk-u 13011 'missile-turret 60.0 34.0 #:hp 250.0)
+          (mk-u 13012 'refinery 28.5 36.5 #:hp 500.0)
+          (mk-u 13013 'refinery 36.5 28.5 #:hp 500.0)))
+  (define units-bare-sp1
+    (append (for/list ([i (in-range 30)])
+              (mk-u (+ 13100 i) 'scv 29.0 (+ 28.0 (* 0.2 i)) #:hp 45.0))
+            (for/list ([i (in-range 10)])
+              (mk-u (+ 13140 i) 'marine 52.0 (+ 28.0 (* 0.35 i)) #:hp 45.0))))
+  ;; (a) Confirmed enemy DTs with 1 bare Starport, 0 Reactors, 0 Vikings, 0 Ravens -> MUST build starport-techlab (NOT starport-reactor)!
+  (define rt-dt (make-live-bot-runtime #:bot-name 'Mothman-T #:race 'Terran))
+  (define obs-dt
+    (mk-live-obs #:race 'Terran #:enemy-race 'Protoss #:frame 6000
+                 #:minerals 200 #:gas 125 #:supply-used 42 #:supply-cap 78 #:army-supply 10
+                 #:mineral-harvesters 24 #:vespene-harvesters 6
+                 #:ally-buildings bldgs-bare-sp1 #:ally-units units-bare-sp1
+                 #:enemy-units (list (mk-u 13901 'dark-templar 68.0 34.0 #:hp 40.0 #:shield 80.0 #:cloak 2)
+                                     (mk-u 13902 'dark-templar 70.0 34.0 #:hp 40.0 #:shield 80.0 #:cloak 2))))
+  (step-layer1-perception! rt-dt obs-dt)
+  (define acts-dt (step-layer2-economy! rt-dt obs-dt))
+  (define dt-builds-tl? (has-build-sym? acts-dt 'starport-techlab))
+  (define dt-no-rx? (not (has-build-sym? acts-dt 'starport-reactor)))
+  ;; (b) Immediate combat-air urgency (3 Banshees) on 1 bare Starport -> MUST NOT steal Starport #1 for TechLab ahead of Vikings/Reactor!
+  (define rt-b3 (make-live-bot-runtime #:bot-name 'Mothman-T #:race 'Terran))
+  (define obs-b3
+    (mk-live-obs #:race 'Terran #:enemy-race 'Terran #:frame 6000
+                 #:minerals 200 #:gas 125 #:supply-used 42 #:supply-cap 78 #:army-supply 10
+                 #:mineral-harvesters 24 #:vespene-harvesters 6
+                 #:ally-buildings bldgs-bare-sp1 #:ally-units units-bare-sp1
+                 #:enemy-units (list (mk-u 13911 'banshee 90.0 70.0 #:hp 140.0 #:flying #t)
+                                     (mk-u 13912 'banshee 92.0 72.0 #:hp 140.0 #:flying #t)
+                                     (mk-u 13913 'banshee 94.0 74.0 #:hp 140.0 #:flying #t))))
+  (step-layer1-perception! rt-b3 obs-b3)
+  (define acts-b3 (step-layer2-economy! rt-b3 obs-b3))
+  (define b3-no-tl? (not (has-build-sym? acts-b3 'starport-techlab)))
+  (check-test "T9-terran-confirmed-cloak-on-bare-starport-builds-techlab-for-raven"
+              (and dt-builds-tl? dt-no-rx? b3-no-tl?)
+              (format "dtTL=~a dtNoRx=~a b3NoTL=~a dtActs=~a b3Acts=~a"
+                      dt-builds-tl? dt-no-rx? b3-no-tl?
+                      (filter (lambda (a) (and (pair? a) (memq (car a) '(build train)))) acts-dt)
+                      (filter (lambda (a) (and (pair? a) (memq (car a) '(build train)))) acts-b3))))
+
 (printf "\n=== Summary: ~a passed, ~a failed ===\n" pass-count fail-count)
 (unless (= fail-count 0) (exit 1))

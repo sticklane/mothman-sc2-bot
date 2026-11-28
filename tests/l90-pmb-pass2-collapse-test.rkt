@@ -843,6 +843,277 @@
                 (macro-brain-decision-scheduled-ids d-w3b-t-medivac)
                 (cand-u d-w3b-t-medivac 'medivac)))
 
+;; ============================================================================
+;; Group 11 (Loop 90B Track 2): 5 Live-Audit Macro Fixes (#3188 P1-P3)
+;; ============================================================================
+
+;; 11a. Anti-Capital-Air Protoss (>= 6 Stalkers vs Tempests):
+;;      Blink (>= 920) & FleetBeacon (>= 910) strictly outrank Stalker (<= 840, never 1060.9),
+;;      and Carrier/Tempest (>= 900) outrank Stalker once FleetBeacon is ready!
+(reset-macro-escrow-tracker!)
+(define d-l90b-p-cap-air-tech
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Protoss #:enemy-race 'Protoss #:frame 10800
+    #:minerals 460 #:gas 360 #:supply-used 96 #:supply-cap 140 #:supply-left 44 #:pending-supply 0
+    #:workers 50 #:active-bases 3 #:mineral-harvesters 38 #:gas-harvesters 12
+    #:army-supply 46 #:enemy-threat-supply 20 #:under-attack? #f #:requires-anti-air? #t
+    #:ready-building-counts (hasheq 'nexus 3 'pylon 14 'warp-gate 6 'cybernetics-core 1
+                                    'twilight-council 1 'stargate 2 'assimilator 6)
+    #:total-building-counts (hasheq 'nexus 3 'pylon 14 'warp-gate 6 'cybernetics-core 1
+                                    'twilight-council 1 'stargate 2 'assimilator 6)
+    #:unit-counts (hasheq 'probe 50 'stalker 10 'void-ray 2)
+    #:enemy-unit-counts (hasheq 'tempest 4 'stalker 6)
+    #:enemy-building-counts (hasheq 'stargate 2 'fleet-beacon 1)
+    #:open-facility-slots (hasheq 'townhall 3 'warp-gate 4 'stargate 1 'twilight-council 1))))
+(check! (and (>= (cand-u d-l90b-p-cap-air-tech 'blink) 920.0)
+             (>= (cand-u d-l90b-p-cap-air-tech 'fleet-beacon) 910.0)
+             (<= (cand-u d-l90b-p-cap-air-tech 'stalker) 840.0)
+             (not (not (memq 'blink (macro-brain-decision-scheduled-ids d-l90b-p-cap-air-tech))))
+             (not (not (memq 'fleet-beacon (macro-brain-decision-scheduled-ids d-l90b-p-cap-air-tech)))))
+        (format "11a. Protoss >=6 Stalkers vs Tempests MUST promote Blink(>=920) & FleetBeacon(>=910) above Stalker(<=840): blink=~a fb=~a st=~a sched=~s"
+                (cand-u d-l90b-p-cap-air-tech 'blink)
+                (cand-u d-l90b-p-cap-air-tech 'fleet-beacon)
+                (cand-u d-l90b-p-cap-air-tech 'stalker)
+                (macro-brain-decision-scheduled-ids d-l90b-p-cap-air-tech)))
+
+;; 11b. Anti-Capital-Air Zerg (>= 6 Corruptors vs Tempests):
+;;      Flyer Armor 1/2 (>= 1680) and InfestationPit/Hive/Viper (>= 1660) strictly outrank Corruptor (1650)!
+(reset-macro-escrow-tracker!)
+(define d-l90b-z-cap-air-armor1-pit
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Zerg #:enemy-race 'Protoss #:frame 11200
+    #:minerals 400 #:gas 300 #:supply-used 110 #:supply-cap 150 #:supply-left 40 #:pending-supply 0
+    #:workers 56 #:active-bases 3 #:mineral-harvesters 42 #:gas-harvesters 14
+    #:army-supply 54 #:enemy-threat-supply 24 #:under-attack? #f #:requires-anti-air? #t
+    #:ready-building-counts (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'spire 1 'extractor 6)
+    #:total-building-counts (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'spire 1 'extractor 6)
+    #:unit-counts (hasheq 'drone 56 'queen 4 'corruptor 8 'zergling 12)
+    #:enemy-unit-counts (hasheq 'tempest 5 'carrier 2)
+    #:enemy-building-counts (hasheq 'stargate 3 'fleet-beacon 1)
+    #:open-facility-slots (hasheq 'townhall 3 'larva 6 'spire 1))))
+(reset-macro-escrow-tracker!)
+(define d-l90b-z-cap-air-armor2-viper
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Zerg #:enemy-race 'Protoss #:frame 13400
+    #:minerals 500 #:gas 450 #:supply-used 124 #:supply-cap 160 #:supply-left 36 #:pending-supply 0
+    #:workers 58 #:active-bases 4 #:mineral-harvesters 44 #:gas-harvesters 14
+    #:army-supply 66 #:enemy-threat-supply 28 #:under-attack? #f #:requires-anti-air? #t
+    #:ready-building-counts (hasheq 'hatchery 3 'hive 1 'spawning-pool 1 'infestation-pit 1 'spire 1 'extractor 6)
+    #:total-building-counts (hasheq 'hatchery 3 'hive 1 'spawning-pool 1 'infestation-pit 1 'spire 1 'extractor 6)
+    #:unit-counts (hasheq 'drone 58 'queen 4 'corruptor 10 'viper 0)
+    #:researched-upgrades '(zerg-flyer-armor-1)
+    #:enemy-unit-counts (hasheq 'tempest 6 'carrier 3)
+    #:enemy-building-counts (hasheq 'stargate 3 'fleet-beacon 1)
+    #:open-facility-slots (hasheq 'townhall 4 'larva 6 'spire 1))))
+(check! (and (>= (cand-u d-l90b-z-cap-air-armor1-pit 'zerg-flyer-armor-1) 1680.0)
+             (>= (cand-u d-l90b-z-cap-air-armor1-pit 'infestation-pit) 1660.0)
+             (> (cand-u d-l90b-z-cap-air-armor1-pit 'zerg-flyer-armor-1)
+                (cand-u d-l90b-z-cap-air-armor1-pit 'corruptor))
+             (not (not (memq 'zerg-flyer-armor-1 (macro-brain-decision-scheduled-ids d-l90b-z-cap-air-armor1-pit))))
+             (not (not (memq 'infestation-pit (macro-brain-decision-scheduled-ids d-l90b-z-cap-air-armor1-pit))))
+             (>= (cand-u d-l90b-z-cap-air-armor2-viper 'zerg-flyer-armor-2) 1680.0)
+             (>= (cand-u d-l90b-z-cap-air-armor2-viper 'viper) 1660.0)
+             (not (not (memq 'zerg-flyer-armor-2 (macro-brain-decision-scheduled-ids d-l90b-z-cap-air-armor2-viper))))
+             (not (not (memq 'viper (macro-brain-decision-scheduled-ids d-l90b-z-cap-air-armor2-viper)))))
+        (format "11b. Zerg >=6 Corruptors vs Tempests MUST promote FlyerArmor1/2(>=1680) & Pit/Viper(>=1660) above Corruptor(1650): a1=~a pit=~a corr=~a s1=~s | a2=~a vip=~a s2=~s"
+                (cand-u d-l90b-z-cap-air-armor1-pit 'zerg-flyer-armor-1)
+                (cand-u d-l90b-z-cap-air-armor1-pit 'infestation-pit)
+                (cand-u d-l90b-z-cap-air-armor1-pit 'corruptor)
+                (macro-brain-decision-scheduled-ids d-l90b-z-cap-air-armor1-pit)
+                (cand-u d-l90b-z-cap-air-armor2-viper 'zerg-flyer-armor-2)
+                (cand-u d-l90b-z-cap-air-armor2-viper 'viper)
+                (macro-brain-decision-scheduled-ids d-l90b-z-cap-air-armor2-viper)))
+
+;; 11c. Zerg Busy-Hatchery Lair Escrow Deadlock Guard:
+;;      When all Hatcheries are busy (`open-facility-slots townhall = 0`), Lair MUST NOT lock escrow,
+;;      and when Lair is due with >= 100M/75G & <= 1 open Hatchery slot, non-critical Queen yields!
+(reset-macro-escrow-tracker!)
+(define d-l90b-z-lair-busy-hatch
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Zerg #:enemy-race 'Terran #:frame 5400
+    #:minerals 160 #:gas 110 #:supply-used 46 #:supply-cap 66 #:supply-left 20 #:pending-supply 0
+    #:workers 34 #:active-bases 2 #:mineral-harvesters 28 #:gas-harvesters 6
+    #:army-supply 12 #:enemy-threat-supply 0 #:under-attack? #f #:requires-anti-air? #t
+    #:ready-building-counts (hasheq 'hatchery 2 'spawning-pool 1 'extractor 2)
+    #:total-building-counts (hasheq 'hatchery 2 'spawning-pool 1 'extractor 2)
+    #:unit-counts (hasheq 'drone 34 'queen 2 'zergling 8)
+    #:enemy-building-counts (hasheq 'starport 1 'starport-techlab 1)
+    #:open-facility-slots (hasheq 'townhall 0 'larva 4))))
+(reset-macro-escrow-tracker!)
+(define d-l90b-z-lair-pauses-queen
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Zerg #:enemy-race 'Terran #:frame 7000
+    #:minerals 125 #:gas 85 #:supply-used 46 #:supply-cap 66 #:supply-left 20 #:pending-supply 0
+    #:workers 34 #:active-bases 2 #:mineral-harvesters 28 #:gas-harvesters 6
+    #:army-supply 12 #:enemy-threat-supply 0 #:under-attack? #f
+    #:ready-building-counts (hasheq 'hatchery 2 'spawning-pool 1 'roach-warren 1 'extractor 2)
+    #:total-building-counts (hasheq 'hatchery 2 'spawning-pool 1 'roach-warren 1 'extractor 2)
+    #:unit-counts (hasheq 'drone 34 'queen 2 'zergling 8)
+    #:open-facility-slots (hasheq 'townhall 1 'larva 3))))
+(check! (and (not (eq? (macro-brain-decision-saving-for d-l90b-z-lair-busy-hatch) 'lair))
+             (not (memq 'lair (macro-brain-decision-scheduled-ids d-l90b-z-lair-busy-hatch)))
+             (pair? (macro-brain-decision-scheduled-ids d-l90b-z-lair-busy-hatch))
+             (<= (cand-u d-l90b-z-lair-pauses-queen 'queen) 380.0)
+             (not (memq 'queen (macro-brain-decision-scheduled-ids d-l90b-z-lair-pauses-queen))))
+        (format "11c. Busy Hatchery MUST NOT deadlock Lair escrow & due Lair pauses non-critical Queen: busySav=~a busySched=~s qU=~a qSched=~s"
+                (macro-brain-decision-saving-for d-l90b-z-lair-busy-hatch)
+                (macro-brain-decision-scheduled-ids d-l90b-z-lair-busy-hatch)
+                (cand-u d-l90b-z-lair-pauses-queen 'queen)
+                (macro-brain-decision-scheduled-ids d-l90b-z-lair-pauses-queen)))
+
+;; 11d. PvP Natural Nexus Escrow Hysteresis:
+;;      Once >= 150M is escrowed for Nexus, a single scout flicker (`under-attack? #t`, threat 1,
+;;      `bayesian-rush 0.96`) keeps Nexus committed, while genuine threat (6 supply) or < 2:15 Stargate drops it!
+(reset-macro-escrow-tracker!)
+(define d-l90b-pvp-nat-commit1
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Protoss #:enemy-race 'Protoss #:frame 3360
+    #:minerals 220 #:gas 90 #:supply-used 28 #:supply-cap 39 #:supply-left 11 #:pending-supply 0
+    #:workers 20 #:active-bases 1 #:mineral-harvesters 14 #:gas-harvesters 6
+    #:army-supply 8 #:enemy-threat-supply 0 #:under-attack? #f
+    #:ready-building-counts (hasheq 'nexus 1 'pylon 3 'gateway 2 'cybernetics-core 1 'assimilator 2)
+    #:total-building-counts (hasheq 'nexus 1 'pylon 3 'gateway 2 'cybernetics-core 1 'assimilator 2)
+    #:unit-counts (hasheq 'probe 20 'stalker 3 'zealot 1)
+    #:open-facility-slots (hasheq 'townhall 1 'gateway 2))))
+(define d-l90b-pvp-nat-hysteresis-hold
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Protoss #:enemy-race 'Protoss #:frame 3400
+    #:minerals 240 #:gas 100 #:supply-used 28 #:supply-cap 39 #:supply-left 11 #:pending-supply 0
+    #:workers 20 #:active-bases 1 #:mineral-harvesters 14 #:gas-harvesters 6
+    #:army-supply 8 #:enemy-threat-supply 1 #:under-attack? #t
+    #:ready-building-counts (hasheq 'nexus 1 'pylon 3 'gateway 2 'cybernetics-core 1 'assimilator 2)
+    #:total-building-counts (hasheq 'nexus 1 'pylon 3 'gateway 2 'cybernetics-core 1 'assimilator 2)
+    #:unit-counts (hasheq 'probe 20 'stalker 3 'zealot 1)
+    #:enemy-unit-counts (hasheq 'probe 1)
+    #:mirror-signals (hasheq 'bayesian-rush 0.96 'win-prob 0.55)
+    #:open-facility-slots (hasheq 'townhall 1 'gateway 2))))
+(define d-l90b-pvp-nat-real-threat-drop
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Protoss #:enemy-race 'Protoss #:frame 3440
+    #:minerals 240 #:gas 100 #:supply-used 28 #:supply-cap 39 #:supply-left 11 #:pending-supply 0
+    #:workers 20 #:active-bases 1 #:mineral-harvesters 14 #:gas-harvesters 6
+    #:army-supply 4 #:enemy-threat-supply 6 #:under-attack? #t
+    #:ready-building-counts (hasheq 'nexus 1 'pylon 3 'gateway 2 'cybernetics-core 1 'assimilator 2)
+    #:total-building-counts (hasheq 'nexus 1 'pylon 3 'gateway 2 'cybernetics-core 1 'assimilator 2)
+    #:unit-counts (hasheq 'probe 20 'stalker 2)
+    #:enemy-unit-counts (hasheq 'stalker 3)
+    #:open-facility-slots (hasheq 'townhall 1 'gateway 2))))
+(check! (and (eq? (macro-brain-decision-saving-for d-l90b-pvp-nat-commit1) 'nexus)
+             (eq? (macro-brain-decision-saving-for d-l90b-pvp-nat-hysteresis-hold) 'nexus)
+             (not (eq? (macro-brain-decision-saving-for d-l90b-pvp-nat-real-threat-drop) 'nexus)))
+        (format "11d. PvP Nat Nexus hysteresis MUST hold through scout flicker & drop on >=4 threat: c1=~a hold=~a drop=~a"
+                (macro-brain-decision-saving-for d-l90b-pvp-nat-commit1)
+                (macro-brain-decision-saving-for d-l90b-pvp-nat-hysteresis-hold)
+                (macro-brain-decision-saving-for d-l90b-pvp-nat-real-threat-drop)))
+
+;; 11e. Early-Cheese Flood Regime Priority:
+;;      (1) T vs 6 Lings @ f=2240 blocks CC escrow and builds Bunker/Marine;
+;;      (2) P vs 8 Lings @ f=3648 with open GW schedules Zealot over CyberCore;
+;;      (3) Z vs 12 Marines @ f=4480 schedules Zergling/BanelingNest over Drone/Queen.
+(reset-macro-escrow-tracker!)
+(define d-l90b-t-6lings-bunker
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Terran #:enemy-race 'Zerg #:frame 2240
+    #:minerals 230 #:gas 40 #:supply-used 20 #:supply-cap 31 #:supply-left 11 #:pending-supply 0
+    #:workers 18 #:active-bases 1 #:mineral-harvesters 15 #:gas-harvesters 3
+    #:army-supply 1 #:enemy-threat-supply 3 #:under-attack? #f
+    #:ready-building-counts (hasheq 'command-center 1 'supply-depot 2 'barracks 1 'refinery 1)
+    #:total-building-counts (hasheq 'command-center 1 'supply-depot 2 'barracks 1 'refinery 1)
+    #:unit-counts (hasheq 'scv 18 'marine 1)
+    #:enemy-unit-counts (hasheq 'zergling 6)
+    #:enemy-building-counts (hasheq 'spawning-pool 1 'hatchery 1)
+    #:open-facility-slots (hasheq 'townhall 1 'barracks 1))))
+(reset-macro-escrow-tracker!)
+(define d-l90b-p-lings-zealot-over-cyber
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Protoss #:enemy-race 'Zerg #:frame 3648
+    #:minerals 180 #:gas 60 #:supply-used 22 #:supply-cap 31 #:supply-left 9 #:pending-supply 0
+    #:workers 16 #:active-bases 1 #:mineral-harvesters 13 #:gas-harvesters 3
+    #:army-supply 4 #:enemy-threat-supply 6 #:under-attack? #t
+    #:ready-building-counts (hasheq 'nexus 1 'pylon 3 'gateway 2 'assimilator 1)
+    #:total-building-counts (hasheq 'nexus 1 'pylon 3 'gateway 2 'assimilator 1)
+    #:unit-counts (hasheq 'probe 16 'zealot 2)
+    #:enemy-unit-counts (hasheq 'zergling 8)
+    #:open-facility-slots (hasheq 'townhall 1 'gateway 1))))
+(reset-macro-escrow-tracker!)
+(define d-l90b-z-12marines-ling-bane
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Zerg #:enemy-race 'Terran #:frame 4480
+    #:minerals 200 #:gas 75 #:supply-used 34 #:supply-cap 52 #:supply-left 18 #:pending-supply 0
+    #:workers 26 #:active-bases 2 #:mineral-harvesters 23 #:gas-harvesters 3
+    #:army-supply 4 #:enemy-threat-supply 12 #:under-attack? #f
+    #:ready-building-counts (hasheq 'hatchery 2 'spawning-pool 1 'extractor 1)
+    #:total-building-counts (hasheq 'hatchery 2 'spawning-pool 1 'extractor 1)
+    #:unit-counts (hasheq 'drone 26 'queen 2 'zergling 4)
+    #:enemy-unit-counts (hasheq 'marine 12)
+    #:open-facility-slots (hasheq 'townhall 2 'larva 4))))
+(check! (and (not (eq? (macro-brain-decision-saving-for d-l90b-t-6lings-bunker) 'command-center))
+             (not (not (memq 'bunker (macro-brain-decision-scheduled-ids d-l90b-t-6lings-bunker))))
+             (not (not (memq 'zealot (macro-brain-decision-scheduled-ids d-l90b-p-lings-zealot-over-cyber))))
+             (not (memq 'cybernetics-core (macro-brain-decision-scheduled-ids d-l90b-p-lings-zealot-over-cyber)))
+             (not (not (memq 'baneling-nest (macro-brain-decision-scheduled-ids d-l90b-z-12marines-ling-bane))))
+             (not (not (memq 'zergling (macro-brain-decision-scheduled-ids d-l90b-z-12marines-ling-bane))))
+             (<= (cand-u d-l90b-z-12marines-ling-bane 'drone) 155.0))
+        (format "11e. Early-cheese flood priority failed: tSav=~a tSched=~s | pSched=~s | zSched=~s dU=~a"
+                (macro-brain-decision-saving-for d-l90b-t-6lings-bunker)
+                (macro-brain-decision-scheduled-ids d-l90b-t-6lings-bunker)
+                (macro-brain-decision-scheduled-ids d-l90b-p-lings-zealot-over-cyber)
+                (macro-brain-decision-scheduled-ids d-l90b-z-12marines-ling-bane)
+                (cand-u d-l90b-z-12marines-ling-bane 'drone)))
+
+;; 11f. Zerg Midgame Supply Block Fix:
+;;      (1) At raw-supply-left <= 2 (`74/76`), block Overseer/Extractor preemption & schedule Overlord@1350;
+;;      (2) On 3 bases at `76/76` with 1 Overlord pending (`0 + 8 = 8 <= 3 * 3`), keep Overlord@1350 active!
+(reset-macro-escrow-tracker!)
+(define d-l90b-z-tight-sup-no-preempt
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Zerg #:enemy-race 'Protoss #:frame 8400
+    #:minerals 130 #:gas 90 #:supply-used 74 #:supply-cap 76 #:supply-left 2 #:pending-supply 0
+    #:workers 48 #:active-bases 3 #:mineral-harvesters 40 #:gas-harvesters 8
+    #:army-supply 26 #:enemy-threat-supply 12 #:under-attack? #f #:requires-detection? #t
+    #:ready-building-counts (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'roach-warren 1 'extractor 3)
+    #:total-building-counts (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'roach-warren 1 'extractor 3)
+    #:unit-counts (hasheq 'drone 48 'queen 4 'overlord 8 'roach 10 'zergling 8)
+    #:enemy-unit-counts (hasheq 'dark-templar 1)
+    #:open-facility-slots (hasheq 'townhall 3 'larva 5))))
+(reset-macro-escrow-tracker!)
+(define d-l90b-z-3base-wave-ov-active
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Zerg #:enemy-race 'Terran #:frame 8600
+    #:minerals 160 #:gas 80 #:supply-used 76 #:supply-cap 76 #:supply-left 0 #:pending-supply 1
+    #:workers 50 #:active-bases 3 #:mineral-harvesters 42 #:gas-harvesters 8
+    #:army-supply 26 #:enemy-threat-supply 0 #:under-attack? #f
+    #:ready-building-counts (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'roach-warren 1 'extractor 3)
+    #:total-building-counts (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'roach-warren 1 'extractor 3)
+    #:unit-counts (hasheq 'drone 50 'queen 4 'overlord 8 'roach 10 'zergling 8)
+    #:open-facility-slots (hasheq 'townhall 3 'larva 6))))
+(check! (and (>= (cand-u d-l90b-z-tight-sup-no-preempt 'overlord) 1350.0)
+             (not (not (memq 'overlord (macro-brain-decision-scheduled-ids d-l90b-z-tight-sup-no-preempt))))
+             (<= (cand-u d-l90b-z-tight-sup-no-preempt 'overseer) 300.0)
+             (not (memq 'overseer (macro-brain-decision-scheduled-ids d-l90b-z-tight-sup-no-preempt)))
+             (not (memq 'extractor (macro-brain-decision-scheduled-ids d-l90b-z-tight-sup-no-preempt)))
+             (>= (cand-u d-l90b-z-3base-wave-ov-active 'overlord) 1350.0)
+             (not (not (memq 'overlord (macro-brain-decision-scheduled-ids d-l90b-z-3base-wave-ov-active)))))
+        (format "11f. Zerg midgame supply fix failed: tightOv=~a tightOvs=~a tightSched=~s | waveOv=~a waveSched=~s"
+                (cand-u d-l90b-z-tight-sup-no-preempt 'overlord)
+                (cand-u d-l90b-z-tight-sup-no-preempt 'overseer)
+                (macro-brain-decision-scheduled-ids d-l90b-z-tight-sup-no-preempt)
+                (cand-u d-l90b-z-3base-wave-ov-active 'overlord)
+                (macro-brain-decision-scheduled-ids d-l90b-z-3base-wave-ov-active)))
+
 (printf "l90-pmb-pass2-collapse-test: ~a/~a passed (~a failed)\n"
         pass-count (+ pass-count fail-count) fail-count)
 (unless (= fail-count 0)

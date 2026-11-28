@@ -2291,6 +2291,444 @@ class TestContinuousEvalDaemon(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_milestones_all84_honesty_under_infra_error_and_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "continuous_eval"
+            conn = CE.open_db(state_dir / "eval_stream.sqlite")
+            try:
+                now = CE.utc_now_iso()
+                rev_id = "l90a_degraded_test"
+                with conn:
+                    conn.execute(
+                        "INSERT INTO revisions (rev_id, label, status, created_at) "
+                        "VALUES (?, 'l90a', 'completed', ?)",
+                        (rev_id, now),
+                    )
+                    # tier1_sentinel: 2/2 done, 0 infra_error -> completed
+                    for i in range(2):
+                        conn.execute(
+                            "INSERT INTO ladder_queue (rev_id, tier, priority, bot, opponent, map_name, random_seed, cohort, status, finished_at) "
+                            "VALUES (?, 'tier1_sentinel', 10, 'Mothman-Z', ?, 'SynthMap_01', ?, 'core', 'done', ?)",
+                            (rev_id, f"SynthBot_{i+1:02d}", i + 1, now),
+                        )
+                    # tier2_full84: 1 done + 1 infra_error -> degraded, NOT completed, all_84_ready MUST be False!
+                    conn.execute(
+                        "INSERT INTO ladder_queue (rev_id, tier, priority, bot, opponent, map_name, random_seed, cohort, status, finished_at) "
+                        "VALUES (?, 'tier2_full84', 20, 'Mothman-T', 'SynthBot_03', 'SynthMap_02', 3, 'unseen', 'done', ?)",
+                        (rev_id, now),
+                    )
+                    conn.execute(
+                        "INSERT INTO ladder_queue (rev_id, tier, priority, bot, opponent, map_name, random_seed, cohort, status, finished_at) "
+                        "VALUES (?, 'tier2_full84', 20, 'Mothman-P', 'SynthBot_04', 'SynthMap_02', 4, 'unseen', 'infra_error', ?)",
+                        (rev_id, now),
+                    )
+                    t2_bad_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+                    # tier3_multiseed: 0 done + 1 infra_error -> failed, NOT completed
+                    conn.execute(
+                        "INSERT INTO ladder_queue (rev_id, tier, priority, bot, opponent, map_name, random_seed, cohort, status, finished_at) "
+                        "VALUES (?, 'tier3_multiseed', 30, 'Mothman-ZC', 'SynthBot_01', 'SynthMap_01', 5, 'cheese_radar', 'infra_error', ?)",
+                        (rev_id, now),
+                    )
+
+                ms_deg = CE.build_milestones_payload(conn, state_dir, rev_id=rev_id)
+                self.assertTrue(ms_deg["milestones"]["tier1_sentinel"]["completed"])
+                self.assertEqual(ms_deg["milestones"]["tier1_sentinel"]["status"], "completed")
+                self.assertFalse(ms_deg["milestones"]["tier2_full84"]["completed"])
+                self.assertEqual(ms_deg["milestones"]["tier2_full84"]["status"], "degraded")
+                self.assertIsNone(ms_deg["milestones"]["tier2_full84"]["completed_at"])
+                self.assertEqual(ms_deg["milestones"]["tier2_full84"]["infra_error"], 1)
+                self.assertFalse(ms_deg["milestones"]["tier3_multiseed"]["completed"])
+                self.assertEqual(ms_deg["milestones"]["tier3_multiseed"]["status"], "failed")
+                self.assertFalse(ms_deg["all_84_ready"])
+                self.assertNotIn("tier2_full84", ms_deg["completed_milestones"])
+
+                # Same honesty when status is 'failed'
+                with conn:
+                    conn.execute("UPDATE ladder_queue SET status = 'failed' WHERE id = ?", (t2_bad_id,))
+                ms_fail = CE.build_milestones_payload(conn, state_dir, rev_id=rev_id)
+                self.assertFalse(ms_fail["milestones"]["tier2_full84"]["completed"])
+                self.assertEqual(ms_fail["milestones"]["tier2_full84"]["status"], "degraded")
+                self.assertFalse(ms_fail["all_84_ready"])
+
+                # Once all tier2_full84 items are cleanly 'done' (done == total, infra_error == 0, failed == 0) -> all_84_ready=True!
+                with conn:
+                    conn.execute("UPDATE ladder_queue SET status = 'done' WHERE id = ?", (t2_bad_id,))
+                ms_ok = CE.build_milestones_payload(conn, state_dir, rev_id=rev_id)
+                self.assertTrue(ms_ok["milestones"]["tier2_full84"]["completed"])
+                self.assertEqual(ms_ok["milestones"]["tier2_full84"]["status"], "completed")
+                self.assertTrue(ms_ok["all_84_ready"])
+                self.assertIn("tier2_full84", ms_ok["completed_milestones"])
+            finally:
+                conn.close()
+
+    def test_tmp_disk_space_guard_defers_spawns_and_resumes_when_freed(self) -> None:
+        self.assertAlmostEqual(CE.DEFAULT_MIN_TMP_FREE_GB, 2.0, places=2)
+        self.assertEqual(CE.DEFAULT_INFRA_CIRCUIT_BREAKER_THRESHOLD, 4)
+        self.assertAlmostEqual(CE.DEFAULT_INFRA_CIRCUIT_BREAKER_BACKOFF_SEC, 45.0, places=1)
+        args = CE.build_arg_parser().parse_args(["run"])
+        self.assertAlmostEqual(args.min_tmp_free_gb, 2.0, places=2)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arena_dir, canary = _make_synthetic_arena(root, num_core=6, num_unseen=0)
+            fake_repo = _make_fake_repo(root)
+            state_dir = root / "continuous_eval"
+            snaps_dir = root / "snapshots"
+            conn = CE.open_db(state_dir / "eval_stream.sqlite")
+            enq = CE.enqueue_revision(
+                conn=conn,
+                repo_dir=fake_repo,
+                arena_dir=arena_dir,
+                state_dir=state_dir,
+                snapshots_dir=snaps_dir,
+                label="tmp_guard_test",
+                tiers_spec="tier1_sentinel,tier1_core_dummy",
+                canary_opponents=canary,
+            )
+            rev_id = enq["rev_id"]
+            first_lq = int(
+                conn.execute("SELECT id FROM ladder_queue WHERE rev_id = ? ORDER BY id ASC LIMIT 1", (rev_id,)).fetchone()["id"]
+            )
+            with conn:
+                conn.execute("DELETE FROM ladder_queue WHERE rev_id = ? AND id != ?", (rev_id, first_lq))
+                conn.execute("DELETE FROM tactics_queue WHERE rev_id = ? AND shard_index > 0", (rev_id,))
+            conn.close()
+
+            tmp_free = [0.4]  # Below 2.0 GB floor
+            ran_events: list[str] = []
+
+            def mock_ladder(item: dict[str, Any], _rm: dict[str, Any], _wa: Path) -> dict[str, Any]:
+                ran_events.append("ladder")
+                return {
+                    "rev_id": item["rev_id"],
+                    "queue_id": item["id"],
+                    "tier": item["tier"],
+                    "bot": item["bot"],
+                    "our_race": CE.normalize_race_full("", item["bot"]),
+                    "opponent": item["p2_alias"] or item["opponent"],
+                    "opp_cohort": item["cohort"],
+                    "map_name": item["map_name"],
+                    "random_seed": item["random_seed"],
+                    "result": "win",
+                    "state_result": "win",
+                    "game_score": 88.0,
+                    "trade_ratio": 1.8,
+                    "duration_sec": 380.0,
+                    "step_avg_ms": 12.0,
+                    "step_p95_ms": 20.0,
+                    "finished_at": CE.utc_now_iso(),
+                }
+
+            def mock_tactics(item: dict[str, Any], _rm: dict[str, Any], _s: Path, _o: Path, on_rec: Any) -> list[dict[str, Any]]:
+                ran_events.append("tactics")
+                on_rec({
+                    "scenario_id": "sc_tmp_01",
+                    "category": "kiting-concave",
+                    "terrain": "open",
+                    "race": "Zerg",
+                    "enemy_race": "Terran",
+                    "passed": True,
+                    "trade_ratio": 2.4,
+                })
+                return []
+
+            daemon = CE.EvalDaemon(
+                repo_dir=fake_repo,
+                arena_dir=arena_dir,
+                state_dir=state_dir,
+                snapshots_dir=snaps_dir,
+                ladder_workers=1,
+                tactics_workers=1,
+                max_total_sc2=4,
+                poll_sec=0.05,
+                min_tmp_free_gb=2.0,
+                once=True,
+                ladder_runner=mock_ladder,
+                tactics_runner=mock_tactics,
+                active_sc2_counter=lambda: 0,
+                tmp_free_gb_getter=lambda: tmp_free[0],
+            )
+            t = threading.Thread(target=daemon.run_forever, kwargs={"write_pid": False}, daemon=True)
+            t.start()
+
+            # While /tmp free < 2.0 GB, neither ladder nor tactics may launch (zero burned items!)
+            time.sleep(0.18)
+            self.assertEqual(ran_events, [])
+
+            # Free up /tmp >= 2.0 GB -> both launch immediately and drain cleanly!
+            tmp_free[0] = 12.5
+            t.join(timeout=5.0)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(sorted(ran_events), ["ladder", "tactics"])
+
+    def test_container_error_circuit_breaker_backoff_and_tmp_recheck(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arena_dir, canary = _make_synthetic_arena(root, num_core=6, num_unseen=0)
+            fake_repo = _make_fake_repo(root)
+            state_dir = root / "continuous_eval"
+            snaps_dir = root / "snapshots"
+            conn = CE.open_db(state_dir / "eval_stream.sqlite")
+            enq = CE.enqueue_revision(
+                conn=conn,
+                repo_dir=fake_repo,
+                arena_dir=arena_dir,
+                state_dir=state_dir,
+                snapshots_dir=snaps_dir,
+                label="cb_test",
+                tiers_spec="tier1_sentinel",
+                canary_opponents=canary,
+            )
+            rev_id = enq["rev_id"]
+            keep2 = [
+                int(r["id"])
+                for r in conn.execute(
+                    "SELECT id FROM ladder_queue WHERE rev_id = ? AND cohort = 'core' ORDER BY id ASC LIMIT 2",
+                    (rev_id,),
+                ).fetchall()
+            ]
+            with conn:
+                conn.execute(
+                    f"DELETE FROM ladder_queue WHERE rev_id = ? AND id NOT IN ({','.join('?' for _ in keep2)})",
+                    [rev_id, *keep2],
+                )
+            conn.close()
+
+            call_times: list[float] = []
+            tmp_free = [10.0]
+            lock = threading.Lock()
+
+            def cb_mock_runner(item: dict[str, Any], _rm: dict[str, Any], _wa: Path) -> dict[str, Any]:
+                with lock:
+                    call_times.append(time.monotonic())
+                    n_call = len(call_times)
+                base = {
+                    "rev_id": item["rev_id"],
+                    "queue_id": item["id"],
+                    "tier": item["tier"],
+                    "bot": item["bot"],
+                    "our_race": CE.normalize_race_full("", item["bot"]),
+                    "opponent": item["p2_alias"] or item["opponent"],
+                    "opp_cohort": item["cohort"],
+                    "map_name": item["map_name"],
+                    "random_seed": item["random_seed"],
+                    "finished_at": CE.utc_now_iso(),
+                }
+                # First 4 calls hit ContainerError (trips circuit-breaker on call #4);
+                # also dip /tmp free space on call #4 to prove post-backoff /tmp re-check!
+                if n_call <= 4:
+                    if n_call == 4:
+                        tmp_free[0] = 0.5
+                    return {
+                        **base,
+                        "result": "loss",
+                        "state_result": "loss",
+                        "raw_result": "ContainerError",
+                        "score_missing": True,
+                        "game_score": 0.0,
+                        "duration_sec": 0.0,
+                        "crashes": 0,
+                        "replay_path": "",
+                    }
+                return {
+                    **base,
+                    "result": "win",
+                    "state_result": "win",
+                    "raw_result": "Player1Win",
+                    "score_missing": False,
+                    "game_score": 90.0,
+                    "trade_ratio": 2.0,
+                    "duration_sec": 400.0,
+                    "step_avg_ms": 11.0,
+                    "step_p95_ms": 19.0,
+                    "crashes": 0,
+                    "replay_path": "/tmp/cb_ok.SC2Replay",
+                }
+
+            daemon = CE.EvalDaemon(
+                repo_dir=fake_repo,
+                arena_dir=arena_dir,
+                state_dir=state_dir,
+                snapshots_dir=snaps_dir,
+                ladder_workers=1,
+                tactics_workers=0,
+                max_total_sc2=4,
+                poll_sec=0.05,
+                max_infra_retries=5,
+                min_tmp_free_gb=2.0,
+                infra_cb_threshold=4,
+                infra_cb_backoff_sec=0.22,
+                once=True,
+                ladder_runner=cb_mock_runner,
+                active_sc2_counter=lambda: 0,
+                tmp_free_gb_getter=lambda: tmp_free[0],
+            )
+            t = threading.Thread(target=daemon.run_forever, kwargs={"write_pid": False}, daemon=True)
+            t.start()
+
+            # Wait until call #4 trips circuit breaker
+            deadline = time.monotonic() + 3.0
+            while len(call_times) < 4 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(len(call_times), 4)
+            self.assertEqual(daemon._circuit_breaker_trips, 1)
+
+            # Even AFTER the 0.22s backoff expires, /tmp is still 0.5 GB -> must STILL NOT launch call #5!
+            time.sleep(0.32)
+            self.assertEqual(len(call_times), 4)
+
+            # Recover /tmp free space -> resumes immediately and finishes both items cleanly!
+            tmp_free[0] = 15.0
+            t.join(timeout=5.0)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(len(call_times), 6)  # 4 infra errors + 2 successful wins
+            self.assertGreaterEqual(call_times[4] - call_times[3], 0.28)
+            self.assertEqual(daemon._consecutive_infra_errors, 0)
+
+            check_conn = CE.open_db(state_dir / "eval_stream.sqlite")
+            try:
+                statuses = [
+                    r["status"]
+                    for r in check_conn.execute(
+                        "SELECT status FROM ladder_queue WHERE rev_id = ?", (rev_id,)
+                    ).fetchall()
+                ]
+                self.assertEqual(statuses, ["done", "done"])
+                res_cnt = check_conn.execute(
+                    "SELECT COUNT(*) AS c FROM ladder_results WHERE rev_id = ?", (rev_id,)
+                ).fetchone()["c"]
+                self.assertEqual(res_cnt, 2)
+            finally:
+                check_conn.close()
+
+    def test_mem_available_guard_defers_spawns_and_resumes_when_recovered(self) -> None:
+        self.assertAlmostEqual(CE.DEFAULT_MIN_MEM_AVAILABLE_GB, 16.0, places=2)
+        args = CE.build_arg_parser().parse_args(["run"])
+        self.assertAlmostEqual(args.min_mem_available_gb, 16.0, places=2)
+        args_custom = CE.build_arg_parser().parse_args(["start", "--min-mem-available-gb", "24.5"])
+        self.assertAlmostEqual(args_custom.min_mem_available_gb, 24.5, places=2)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_meminfo = root / "meminfo"
+            fake_meminfo.write_text(
+                "MemTotal:       131198836 kB\n"
+                "MemFree:         2097152 kB\n"
+                "MemAvailable:   16777216 kB\n",
+                encoding="utf-8",
+            )
+            self.assertAlmostEqual(CE.get_mem_available_gb(str(fake_meminfo)), 16.0, places=4)
+
+            arena_dir, canary = _make_synthetic_arena(root, num_core=6, num_unseen=0)
+            fake_repo = _make_fake_repo(root)
+            state_dir = root / "continuous_eval"
+            snaps_dir = root / "snapshots"
+            conn = CE.open_db(state_dir / "eval_stream.sqlite")
+            enq = CE.enqueue_revision(
+                conn=conn,
+                repo_dir=fake_repo,
+                arena_dir=arena_dir,
+                state_dir=state_dir,
+                snapshots_dir=snaps_dir,
+                label="mem_guard_test",
+                tiers_spec="tier1_sentinel,tier1_core_dummy",
+                canary_opponents=canary,
+            )
+            rev_id = enq["rev_id"]
+            first_lq = int(
+                conn.execute("SELECT id FROM ladder_queue WHERE rev_id = ? ORDER BY id ASC LIMIT 1", (rev_id,)).fetchone()["id"]
+            )
+            with conn:
+                conn.execute("DELETE FROM ladder_queue WHERE rev_id = ? AND id != ?", (rev_id, first_lq))
+                conn.execute("DELETE FROM tactics_queue WHERE rev_id = ? AND shard_index > 0", (rev_id,))
+            conn.close()
+
+            mem_avail = [6.5]  # Below 16.0 GB floor
+            ran_events: list[str] = []
+
+            def mock_ladder(item: dict[str, Any], _rm: dict[str, Any], _wa: Path) -> dict[str, Any]:
+                ran_events.append("ladder")
+                return {
+                    "rev_id": item["rev_id"],
+                    "queue_id": item["id"],
+                    "tier": item["tier"],
+                    "bot": item["bot"],
+                    "our_race": CE.normalize_race_full("", item["bot"]),
+                    "opponent": item["p2_alias"] or item["opponent"],
+                    "opp_cohort": item["cohort"],
+                    "map_name": item["map_name"],
+                    "random_seed": item["random_seed"],
+                    "result": "win",
+                    "state_result": "win",
+                    "game_score": 88.0,
+                    "trade_ratio": 1.8,
+                    "duration_sec": 380.0,
+                    "step_avg_ms": 12.0,
+                    "step_p95_ms": 20.0,
+                    "finished_at": CE.utc_now_iso(),
+                }
+
+            def mock_tactics(item: dict[str, Any], _rm: dict[str, Any], _s: Path, _o: Path, on_rec: Any) -> list[dict[str, Any]]:
+                ran_events.append("tactics")
+                on_rec({
+                    "scenario_id": "sc_mem_01",
+                    "category": "kiting-concave",
+                    "terrain": "open",
+                    "race": "Zerg",
+                    "enemy_race": "Terran",
+                    "passed": True,
+                    "trade_ratio": 2.4,
+                })
+                return []
+
+            daemon = CE.EvalDaemon(
+                repo_dir=fake_repo,
+                arena_dir=arena_dir,
+                state_dir=state_dir,
+                snapshots_dir=snaps_dir,
+                ladder_workers=1,
+                tactics_workers=1,
+                max_total_sc2=4,
+                poll_sec=0.05,
+                min_tmp_free_gb=2.0,
+                min_mem_available_gb=16.0,
+                once=True,
+                ladder_runner=mock_ladder,
+                tactics_runner=mock_tactics,
+                active_sc2_counter=lambda: 0,
+                tmp_free_gb_getter=lambda: 50.0,
+                mem_available_gb_getter=lambda: mem_avail[0],
+            )
+            t = threading.Thread(target=daemon.run_forever, kwargs={"write_pid": False}, daemon=True)
+            t.start()
+
+            # While host MemAvailable < 16.0 GB, neither ladder nor tactics may launch
+            time.sleep(0.18)
+            self.assertEqual(ran_events, [])
+
+            # Recover MemAvailable >= 16.0 GB -> both launch immediately and drain cleanly
+            mem_avail[0] = 32.0
+            t.join(timeout=5.0)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(sorted(ran_events), ["ladder", "tactics"])
+
+            # Verify 0.0 disables the MemAvailable guard completely
+            daemon_disabled = CE.EvalDaemon(
+                repo_dir=fake_repo,
+                arena_dir=arena_dir,
+                state_dir=state_dir,
+                snapshots_dir=snaps_dir,
+                min_mem_available_gb=0.0,
+                active_sc2_counter=lambda: 0,
+                tmp_free_gb_getter=lambda: 50.0,
+                mem_available_gb_getter=lambda: 0.5,
+            )
+            try:
+                self.assertTrue(daemon_disabled._check_mem_available_ok())
+            finally:
+                daemon_disabled.close()
+
 
 if __name__ == "__main__":
     unittest.main()
