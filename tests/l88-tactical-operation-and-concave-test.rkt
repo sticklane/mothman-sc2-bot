@@ -15,6 +15,7 @@
 (require racket/list
          racket/math
          racket/set
+         "../lib/perception/frame-perception.rkt"
          "../lib/opponent-world-model.rkt"
          "../lib/sc2-combat-eval.rkt"
          "../lib/tactics/operation-controller.rkt"
@@ -1125,6 +1126,173 @@
   (check-true "g5-active-home-defense-blocks-delay-harass"
               (not (memq (multiprong-result-mode res-hdef) '(counter-backstab offensive-rotate)))
               (format "mode=~a" (multiprong-result-mode res-hdef))))
+
+;; =============================================================================
+;; Group 6: Loop 90 Wave 5B Single-Posture Authority & Perception Helpers
+;; =============================================================================
+(let ()
+  (define ally-ths (list (mk-th 1 'nexus 32.0 32.0) (mk-th 2 'nexus 56.0 32.0)))
+
+  ;; 6a. `evaluate-home-and-contact-signals` with FramePerception:
+  ;;     20t capital air triggers main threat, 22t spatial contact works O(A),
+  ;;     9t/12t-firing detects active combat contact, and `army-at-home?` holds at home.
+  (define a-stalkers (for/list ([i (in-range 4)]) (mk-u (+ 7000 i) 'stalker (+ 54.0 (* 0.4 i)) 32.0)))
+  (define e-tempests (list (mk-u 7101 'tempest 50.0 32.0 #:hp 200.0 #:shield 125.0)
+                           (mk-u 7102 'tempest 51.0 33.0 #:hp 200.0 #:shield 125.0)))
+  (define fp-hc
+    (build-frame-perception 9000 a-stalkers ally-ths e-tempests '()
+                            #:minerals 200 #:vespene 100 #:supply-used 40.0 #:supply-cap 62.0 #:race 'Protoss))
+  (define hc
+    (evaluate-home-and-contact-signals
+     #:live-obs? #t #:combat-units a-stalkers #:enemy-units e-tempests
+     #:ally-buildings ally-ths #:enemy-buildings '()
+     #:base-x 32.0 #:base-y 32.0 #:enemy-x 155.0 #:enemy-y 155.0
+     #:army-cx 54.5 #:army-cy 32.0 #:perception fp-hc))
+  (check-true "g6a-home-contact-signals-perception-backed"
+              (and (home-contact-signals-enemy-within-14-of-th? hc)
+                   (home-contact-signals-enemy-within-14-of-main? hc)
+                   (home-contact-signals-enemy-within-22-of-any-combat? hc)
+                   (home-contact-signals-active-combat-contact? hc)
+                   (home-contact-signals-army-at-home? hc)
+                   (= (home-contact-signals-enemy-tempest-cnt hc) 2)
+                   (> (home-contact-signals-local-push-val hc) 0))
+              (format "hc=~a" hc))
+
+  ;; 6b. `evaluate-locust-wave-posture` + single-authority `evaluate-tactical-operation`
+  ;;     `#:locust-kite-override?` (0-TH arena -> `'retreat-regroup`, own-territory ->
+  ;;     `'pre-arc-hold` `'locust-wave-kite-home`, base-defense <= 12t -> stand-and-clear!)
+  (define mid-stalkers (for/list ([i (in-range 6)]) (mk-u (+ 7200 i) 'stalker (+ 100.0 (* 0.3 i)) 100.0)))
+  (define mid-locusts (for/list ([i (in-range 10)]) (mk-u (+ 7250 i) 'locust-mp (+ 108.0 (* 0.3 i)) 100.0)))
+  (define lpost-mid
+    (evaluate-locust-wave-posture
+     #:owm-locust-wave? #t #:combat-units mid-stalkers #:enemy-units mid-locusts
+     #:th-coords '() #:enemy-within-14-of-th? #f #:army-cx 101.0 #:army-cy 100.0))
+  (define plan-arena-loc
+    (evaluate-tactical-operation
+     #:frame 6000 #:race 'Protoss #:live-obs? #f #:skip-build-order? #t #:has-home-economy-base? #f
+     #:combat-units mid-stalkers #:enemy-units mid-locusts #:ally-buildings '()
+     #:locust-kite-override? (locust-wave-posture-kite-retreat? lpost-mid)
+     #:locust-stand-and-clear? (locust-wave-posture-stand-and-clear? lpost-mid)))
+  (define home-stalkers (for/list ([i (in-range 6)]) (mk-u (+ 7300 i) 'stalker (+ 68.0 (* 0.3 i)) 32.0)))
+  (define home-locusts-16t (for/list ([i (in-range 10)]) (mk-u (+ 7350 i) 'locust-mp (+ 72.0 (* 0.3 i)) 32.0)))
+  (define lpost-home16
+    (evaluate-locust-wave-posture
+     #:owm-locust-wave? #t #:combat-units home-stalkers #:enemy-units home-locusts-16t
+     #:th-coords (list (cons 32.0 32.0) (cons 56.0 32.0)) #:enemy-within-14-of-th? #t
+     #:army-cx 69.0 #:army-cy 32.0))
+  (define plan-home-loc
+    (evaluate-tactical-operation
+     #:frame 9000 #:race 'Protoss #:live-obs? #t #:combat-units home-stalkers #:enemy-units home-locusts-16t
+     #:ally-buildings ally-ths #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+     #:under-home-attack? #t #:our-bases 2
+     #:locust-kite-override? (locust-wave-posture-kite-retreat? lpost-home16)
+     #:locust-stand-and-clear? (locust-wave-posture-stand-and-clear? lpost-home16)))
+  (define home-locusts-8t (for/list ([i (in-range 10)]) (mk-u (+ 7400 i) 'locust-mp (+ 62.0 (* 0.3 i)) 32.0)))
+  (define lpost-base8
+    (evaluate-locust-wave-posture
+     #:owm-locust-wave? #t #:combat-units home-stalkers #:enemy-units home-locusts-8t
+     #:th-coords (list (cons 32.0 32.0) (cons 56.0 32.0)) #:enemy-within-14-of-th? #t
+     #:army-cx 60.0 #:army-cy 32.0))
+  (check-true "g6b-locust-single-authority-arena-home-and-base-defense"
+              (and (locust-wave-posture-kite-retreat? lpost-mid)
+                   (eq? (tactical-op-plan-op-mode plan-arena-loc) 'retreat-regroup)
+                   (tactical-op-plan-suppress-main-attack? plan-arena-loc)
+                   (not (tactical-op-plan-should-engage-local? plan-arena-loc))
+                   (locust-wave-posture-kite-retreat? lpost-home16)
+                   (eq? (tactical-op-plan-op-mode plan-home-loc) 'pre-arc-hold)
+                   (eq? (tactical-op-plan-rationale plan-home-loc) 'locust-wave-kite-home)
+                   (tactical-op-plan-suppress-main-attack? plan-home-loc)
+                   (not (tactical-op-plan-should-engage-local? plan-home-loc))
+                   (locust-wave-posture-stand-and-clear? lpost-base8)
+                   (not (locust-wave-posture-kite-retreat? lpost-base8)))
+              (format "arena=~a(~a) home16=~a(~a) base8-sc=~a"
+                      (tactical-op-plan-op-mode plan-arena-loc)
+                      (tactical-op-plan-should-engage-local? plan-arena-loc)
+                      (tactical-op-plan-op-mode plan-home-loc)
+                      (tactical-op-plan-rationale plan-home-loc)
+                      (locust-wave-posture-stand-and-clear? lpost-base8)))
+
+  ;; 6c. Single-authority defensive-muster 224f timeout + 168f cooldown + rewind reset
+  (define dm-st (make-tactical-op-state))
+  (define dm-small (for/list ([i (in-range 2)]) (mk-u (+ 7500 i) 'marine (+ 35.0 (* 0.5 i)) 32.0)))
+  (define dm-big-e (for/list ([i (in-range 12)]) (mk-u (+ 7550 i) 'stalker (+ 74.0 (* 0.4 i)) 32.0)))
+  (evaluate-tactical-operation
+   #:frame 7000 #:race 'Terran #:live-obs? #t #:combat-units dm-small #:enemy-units dm-big-e
+   #:ally-buildings ally-ths #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+   #:under-home-attack? #t #:our-bases 2 #:state dm-st)
+  (define dm-active-enter? (tactical-op-state-defensive-muster-active? dm-st))
+  (evaluate-tactical-operation
+   #:frame 7224 #:race 'Terran #:live-obs? #t #:combat-units dm-small #:enemy-units dm-big-e
+   #:ally-buildings ally-ths #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+   #:under-home-attack? #t #:our-bases 2 #:state dm-st)
+  (define dm-active-timeout? (tactical-op-state-defensive-muster-active? dm-st))
+  (evaluate-tactical-operation
+   #:frame 7232 #:race 'Terran #:live-obs? #t #:combat-units dm-small #:enemy-units dm-big-e
+   #:ally-buildings ally-ths #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+   #:under-home-attack? #t #:our-bases 2 #:state dm-st)
+  (define dm-active-cd? (tactical-op-state-defensive-muster-active? dm-st))
+  (evaluate-tactical-operation
+   #:frame 7400 #:race 'Terran #:live-obs? #t #:combat-units dm-small #:enemy-units dm-big-e
+   #:ally-buildings ally-ths #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0
+   #:under-home-attack? #t #:our-bases 2 #:state dm-st)
+  (define dm-active-reenter? (tactical-op-state-defensive-muster-active? dm-st))
+  (reset-tactical-op-state! dm-st)
+  (define dm-active-reset? (tactical-op-state-defensive-muster-active? dm-st))
+  (check-true "g6c-defensive-muster-hysteresis-224f-timeout-168f-cd-and-reset"
+              (and dm-active-enter? (not dm-active-timeout?) (not dm-active-cd?)
+                   dm-active-reenter? (not dm-active-reset?))
+              (format "enter=~a to=~a cd=~a re=~a rst=~a"
+                      dm-active-enter? dm-active-timeout? dm-active-cd? dm-active-reenter? dm-active-reset?))
+
+  ;; 6d. Single-authority `#:combat-pred-ht` `should-engage? = #f` + `resolve-runtime-fap-posture`
+  (define plan-pred-hold
+    (evaluate-tactical-operation
+     #:frame 6000 #:race 'Protoss #:live-obs? #f #:skip-build-order? #t #:has-home-economy-base? #f
+     #:combat-units mid-stalkers #:enemy-units dm-big-e
+     #:combat-pred-ht (hasheq 'should-engage? #f 'predicted-lanchester-ratio 0.45)))
+  (check-true "g6d-combat-pred-and-fap-posture-single-authority"
+              (and (tactical-op-plan-suppress-main-attack? plan-pred-hold)
+                   (not (tactical-op-plan-should-engage-local? plan-pred-hold))
+                   (eq? (resolve-runtime-fap-posture #:op-mode 'defend-home #:any-combat-fight? #t) 'attack)
+                   (eq? (resolve-runtime-fap-posture #:op-mode 'pre-arc-hold #:any-combat-fight? #t) 'hold)
+                   (eq? (resolve-runtime-fap-posture #:op-mode 'retreat-regroup #:army-at-home? #t #:any-combat-fight? #f) 'hold)
+                   (eq? (resolve-runtime-fap-posture #:op-mode 'retreat-regroup #:army-at-home? #f) 'retreat))
+              (format "sup=~a eng=~a"
+                      (tactical-op-plan-suppress-main-attack? plan-pred-hold)
+                      (tactical-op-plan-should-engage-local? plan-pred-hold)))
+
+  ;; 6e. `compute-staging-in-prod-counts` + `filter-harass-pack-for-staging` + `compute-mass-stage-rally-plan`
+  (define-values (ip-ht wg-list)
+    (compute-staging-in-prod-counts
+     #:race 'Protoss
+     #:ally-buildings (list (hash 'id 901 'type 'robotics-facility 'order-ability-id 978 'build-progress 1.0)
+                            (hash 'id 902 'type 'warp-gate 'build-progress 1.0 'order-count 0 'warp-ready? #t)
+                            (hash 'id 903 'type 'warp-gate 'build-progress 1.0 'order-count 0 'warp-ready? #t))
+     #:ally-units (list (hash 'id 951 'type 'stalker 'build-progress 0.5))
+     #:minerals 250 #:supply-left 4))
+  (define filtered-harass
+    (filter-harass-pack-for-staging
+     (list (mk-u 961 'zergling 40.0 32.0)
+           (mk-u 962 'zergling 41.0 32.0)
+           (mk-u 963 'zergling 120.0 120.0)
+           (mk-u 964 'oracle 40.0 32.0))
+     #t 32.0 32.0))
+  (define-values (sx sy scmd scands)
+    (compute-mass-stage-rally-plan
+     #:combat-units (list (mk-u 971 'stalker 32.0 32.0))
+     #:enemy-units '() #:enemy-within-14-of-th? #f #:live-owned-townhalls 2
+     #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 32.0))
+  (check-true "g6e-staging-in-prod-harass-filter-and-rally-plan"
+              (and (= (hash-ref ip-ht 'colossus 0) 1)
+                   (= (hash-ref ip-ht 'stalker 0) 1)
+                   (= (hash-ref ip-ht 'warp-gate-ready 0) 2)
+                   (= (length wg-list) 2)
+                   (= (length filtered-harass) 2)
+                   (eq? scmd 'move)
+                   (= (length scands) 1)
+                   (= sx 56.0) (= sy 32.0))
+              (format "ip=~a wgs=~a fh=~a rally=(~a,~a,~a,~a)"
+                      ip-ht (length wg-list) (length filtered-harass) sx sy scmd (length scands))))
 
 (printf "l88-tactical-operation-and-concave-test: ~a/~a passed (~a failed)\n"
         pass-cnt (+ pass-cnt fail-cnt) fail-cnt)

@@ -970,7 +970,51 @@
                (not (not (memq 'carrier (macro-brain-decision-scheduled-ids pvp-fb-ready-carrier)))))
           (format "4h. PvP anti-Tempest FleetBeacon/Carrier & HT Archon failed: vr2Sched=~s fbSched=~s"
                   (macro-brain-decision-scheduled-ids pvp-vr2-unlock-fb)
-                  (macro-brain-decision-scheduled-ids pvp-fb-ready-carrier))))
+                  (macro-brain-decision-scheduled-ids pvp-fb-ready-carrier)))
+
+  ;; 4i (Loop 90 Wave 3B): Shared `escrow-bo-fallback-eligible?` single-pass gate in escrow-engine.rkt
+  (define (fb-ok? #:supply-preempt-now? [spn? #f]
+                  #:supply-preempt-saving? [sps? #f]
+                  #:is-supply? [is-sup? #f]
+                  #:is-nat-expand? [is-nat? #f]
+                  #:already-scheduled? [sched? #f]
+                  #:on-cooldown? [cd? #f]
+                  #:physical-refusals [refs #f]
+                  #:backoff-blocked? [bo? #f]
+                  #:regime-suppressed? [rs? #f]
+                  #:minerals [m 100]
+                  #:gas [g 50]
+                  #:min-cost [mc 150]
+                  #:gas-cost [gc 100]
+                  #:fundable? [fnd? #t]
+                  #:supply-cost [sc 0]
+                  #:supply-left [sl 8])
+    (escrow-bo-fallback-eligible?
+     #:goal-sym 'robotics-facility #:goal-norm 'robotics-facility
+     #:has-mineral-income? #t
+     #:supply-preempt-now? spn? #:supply-preempt-saving? sps?
+     #:is-supply? is-sup? #:is-nat-expand? is-nat?
+     #:already-scheduled? sched? #:on-cooldown? cd?
+     #:physical-refusals refs #:frame 5000
+     #:backoff-blocked? bo? #:regime-suppressed? rs?
+     #:prereqs-ready? #t #:slot-available? #t #:upgrade-gates-ok? #t
+     #:minerals m #:gas g #:min-cost mc #:gas-cost gc
+     #:fundable? fnd? #:supply-cost sc #:supply-left sl))
+  (check! (and (fb-ok?)
+               (not (fb-ok? #:supply-preempt-saving? #t))
+               (not (fb-ok? #:supply-preempt-now? #t))
+               (fb-ok? #:supply-preempt-now? #t #:is-nat-expand? #t)
+               (not (fb-ok? #:already-scheduled? #t))
+               (not (fb-ok? #:on-cooldown? #t))
+               (not (fb-ok? #:physical-refusals (hasheq 'robotics-facility 5100)))
+               (fb-ok? #:physical-refusals (hasheq 'robotics-facility 4900))
+               (not (fb-ok? #:backoff-blocked? #t))
+               (not (fb-ok? #:regime-suppressed? #t))
+               (not (fb-ok? #:minerals 200 #:gas 150))
+               (not (fb-ok? #:fundable? #f))
+               (fb-ok? #:fundable? #f #:is-supply? #t)
+               (not (fb-ok? #:supply-cost 4 #:supply-left 2)))
+          "4i. escrow-bo-fallback-eligible? single-pass fallback eligibility guards failed"))
 
 (printf "l88-declarative-escrow-engine-test: ~a passed, ~a failed\n" pass-count fail-count)
 (unless (= fail-count 0)

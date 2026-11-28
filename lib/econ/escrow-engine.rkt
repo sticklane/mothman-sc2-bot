@@ -33,7 +33,8 @@
          escrow-allows-disjoint-spend?
          compute-forward-tech-demand
          compute-flow-balance
-         escrow-flow-report->sat-kwargs)
+         escrow-flow-report->sat-kwargs
+         escrow-bo-fallback-eligible?)
 
 ;; LotV SC2 engine steady-state harvesting physics constants:
 ;;   - Saturated mineral worker: ~58 minerals/min (~0.967 M/sec)
@@ -568,3 +569,48 @@
       (hasheq 'mineral-demand-rate #f
               'gas-demand-rate #f
               'desired-gas-workers #f)))
+
+;; 6. Build-Order Fallback Escrow Eligibility Gate (Loop 90 Wave 3B)
+;; Single-pass general check deciding whether an unscheduled BO goal may serve
+;; as the fallback escrow target without violating supply preemption, physical
+;; refusal, backoff, regime deferral, resource deficit, funding horizon, or
+;; supply headroom.
+(define (escrow-bo-fallback-eligible?
+         #:goal-sym goal-sym
+         #:goal-norm goal-norm
+         #:has-mineral-income? has-mineral-income?
+         #:supply-preempt-now? supply-preempt-now?
+         #:supply-preempt-saving? supply-preempt-saving?
+         #:is-supply? is-supply?
+         #:is-nat-expand? is-nat-expand?
+         #:already-scheduled? already-scheduled?
+         #:on-cooldown? on-cooldown?
+         #:physical-refusals physical-refusals
+         #:frame frame
+         #:backoff-blocked? backoff-blocked?
+         #:regime-suppressed? regime-suppressed?
+         #:prereqs-ready? prereqs-ready?
+         #:slot-available? slot-available?
+         #:upgrade-gates-ok? upgrade-gates-ok?
+         #:minerals minerals
+         #:gas gas
+         #:min-cost min-cost
+         #:gas-cost gas-cost
+         #:fundable? fundable?
+         #:supply-cost supply-cost
+         #:supply-left supply-left)
+  (and has-mineral-income?
+       (symbol? goal-sym)
+       (not supply-preempt-saving?)
+       (not already-scheduled?)
+       (or (not supply-preempt-now?) is-supply? is-nat-expand?)
+       (not on-cooldown?)
+       (not (refusal-active? physical-refusals goal-norm frame))
+       (not backoff-blocked?)
+       (not regime-suppressed?)
+       prereqs-ready?
+       slot-available?
+       upgrade-gates-ok?
+       (or (< minerals min-cost) (< gas gas-cost))
+       (or is-supply? is-nat-expand? fundable?)
+       (<= supply-cost supply-left)))

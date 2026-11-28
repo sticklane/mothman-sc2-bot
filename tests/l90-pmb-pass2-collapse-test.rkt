@@ -751,6 +751,98 @@
           (format "9c. Protoss PvP vs Tempests declarative plan synthesis MUST produce FleetBeacon: keys=~s"
                   (hash-keys tmap))))
 
+;; =============================================================================
+;; Group 10: Loop 90 Wave 3B Unified 5-Regime Engine & BO Fallback Deferral
+;; =============================================================================
+
+;; 10a. Cloak-air-crisis regime: Zerg vs 3 Mutalisks @ 250M/200G with HydraliskDen & Spire ready
+;;      MUST schedule anti-muta Hydralisk/Corruptor via unified regime engine!
+(reset-macro-escrow-tracker!)
+(define d-w3b-z-muta
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Zerg #:enemy-race 'Zerg #:frame 8200
+    #:minerals 250 #:gas 200 #:supply-used 72 #:supply-cap 96 #:supply-left 24 #:pending-supply 0
+    #:workers 44 #:active-bases 3 #:mineral-harvesters 32 #:gas-harvesters 12
+    #:army-supply 28 #:enemy-threat-supply 6 #:under-attack? #t
+    #:requires-anti-air? #t
+    #:ready-building-counts (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'roach-warren 1 'hydralisk-den 1 'spire 1 'extractor 4 'spore-crawler 3)
+    #:total-building-counts (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'roach-warren 1 'hydralisk-den 1 'spire 1 'extractor 4 'spore-crawler 3)
+    #:unit-counts (hasheq 'drone 44 'queen 4 'roach 10 'hydralisk 2)
+    #:enemy-unit-counts (hasheq 'mutalisk 4 'zergling 8)
+    #:open-facility-slots (hasheq 'larva 6 'townhall 3))))
+(check! (and (all-trace-blk-strict-bool? d-w3b-z-muta)
+             (or (memq 'hydralisk (macro-brain-decision-scheduled-ids d-w3b-z-muta))
+                 (memq 'corruptor (macro-brain-decision-scheduled-ids d-w3b-z-muta))))
+        (format "10a. Cloak-air-crisis regime MUST schedule Hydralisk/Corruptor vs 4 Mutalisks: sched=~s"
+                (macro-brain-decision-scheduled-ids d-w3b-z-muta)))
+
+;; 10b. Siege-t3-counter regime: Protoss vs turtle Terran (6 Siege Tanks + 4 Missile Turrets)
+;;      with Stargate + Fleet Beacon ready @ 350M/250G MUST schedule Tempest via unified turtle ladder!
+(reset-macro-escrow-tracker!)
+(define d-w3b-p-turtle
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Protoss #:enemy-race 'Terran #:frame 13500
+    #:minerals 350 #:gas 250 #:supply-used 108 #:supply-cap 140 #:supply-left 32 #:pending-supply 0
+    #:workers 58 #:active-bases 3 #:mineral-harvesters 40 #:gas-harvesters 18
+    #:army-supply 50 #:enemy-threat-supply 0 #:under-attack? #f
+    #:ready-building-counts (hasheq 'nexus 3 'pylon 14 'warp-gate 6 'cybernetics-core 1 'twilight-council 1 'forge 1 'robotics-facility 1 'stargate 2 'fleet-beacon 1 'assimilator 6)
+    #:total-building-counts (hasheq 'nexus 3 'pylon 14 'warp-gate 6 'cybernetics-core 1 'twilight-council 1 'forge 1 'robotics-facility 1 'stargate 2 'fleet-beacon 1 'assimilator 6)
+    #:unit-counts (hasheq 'probe 58 'stalker 14 'immortal 3 'tempest 1)
+    #:enemy-unit-counts (hasheq 'siege-tank 6 'liberator 2 'marine 12)
+    #:enemy-building-counts (hasheq 'missile-turret 4 'planetary-fortress 1 'bunker 2)
+    #:open-facility-slots (hasheq 'townhall 3 'warp-gate 6 'stargate 2 'robotics-facility 1))))
+(check! (and (all-trace-blk-strict-bool? d-w3b-p-turtle)
+             (not (not (memq 'tempest (macro-brain-decision-scheduled-ids d-w3b-p-turtle)))))
+        (format "10b. Siege-t3-counter regime MUST schedule Tempest vs turtle mech: sched=~s u_temp=~a"
+                (macro-brain-decision-scheduled-ids d-w3b-p-turtle)
+                (cand-u d-w3b-p-turtle 'tempest)))
+
+;; 10c. Early-cheese-hold regime + final-bo-goal fallback deferral guard:
+;;      Terran on 1 base holding 4 early enemy Reapers @ 120M/60G MUST NOT fallback-save
+;;      for deferred greedy tech (EngineeringBay/Armory) or expansion (CommandCenter)!
+(reset-macro-escrow-tracker!)
+(define d-w3b-t-reaper-defer
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Terran #:enemy-race 'Terran #:frame 3400
+    #:minerals 120 #:gas 60 #:supply-used 22 #:supply-cap 31 #:supply-left 9 #:pending-supply 0
+    #:workers 18 #:active-bases 1 #:mineral-harvesters 15 #:gas-harvesters 3
+    #:army-supply 4 #:enemy-threat-supply 6 #:under-attack? #t
+    #:ready-building-counts (hasheq 'command-center 1 'supply-depot 2 'barracks 1 'refinery 1)
+    #:total-building-counts (hasheq 'command-center 1 'supply-depot 2 'barracks 1 'refinery 1)
+    #:unit-counts (hasheq 'scv 18 'marine 4)
+    #:enemy-unit-counts (hasheq 'reaper 4)
+    #:open-facility-slots (hasheq 'townhall 1 'barracks 1))))
+(check! (and (all-trace-blk-strict-bool? d-w3b-t-reaper-defer)
+             (not (memq (macro-brain-decision-saving-for d-w3b-t-reaper-defer)
+                        '(command-center orbital-command engineering-bay armory))))
+        (format "10c. Early-cheese-hold MUST suppress deferred tech/expand fallback saving vs 4 Reapers: saving=~s sched=~s"
+                (macro-brain-decision-saving-for d-w3b-t-reaper-defer)
+                (macro-brain-decision-scheduled-ids d-w3b-t-reaper-defer)))
+
+;; 10d. Steady-macro regime: Terran TvP with 2 Rax + Factory + Starport ready @ 150M/100G
+;;      MUST schedule Medivac #1 via unified steady-macro regime!
+(reset-macro-escrow-tracker!)
+(define d-w3b-t-medivac
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Terran #:enemy-race 'Protoss #:frame 6200
+    #:minerals 150 #:gas 100 #:supply-used 52 #:supply-cap 70 #:supply-left 18 #:pending-supply 0
+    #:workers 36 #:active-bases 2 #:mineral-harvesters 28 #:gas-harvesters 8
+    #:army-supply 16 #:enemy-threat-supply 0 #:under-attack? #f
+    #:ready-building-counts (hasheq 'orbital-command 2 'supply-depot 6 'barracks 2 'barracks-techlab 1 'factory 1 'starport 1 'refinery 2)
+    #:total-building-counts (hasheq 'orbital-command 2 'supply-depot 6 'barracks 2 'barracks-techlab 1 'factory 1 'starport 1 'refinery 2)
+    #:unit-counts (hasheq 'scv 36 'marine 12 'marauder 2)
+    #:enemy-unit-counts (hasheq 'stalker 6 'zealot 2)
+    #:open-facility-slots (hasheq 'townhall 2 'barracks 2 'factory 1 'starport 1))))
+(check! (and (all-trace-blk-strict-bool? d-w3b-t-medivac)
+             (not (not (memq 'medivac (macro-brain-decision-scheduled-ids d-w3b-t-medivac)))))
+        (format "10d. Steady-macro regime MUST schedule Medivac #1 on TvP 1-1-1: sched=~s u_med=~a"
+                (macro-brain-decision-scheduled-ids d-w3b-t-medivac)
+                (cand-u d-w3b-t-medivac 'medivac)))
+
 (printf "l90-pmb-pass2-collapse-test: ~a/~a passed (~a failed)\n"
         pass-count (+ pass-count fail-count) fail-count)
 (unless (= fail-count 0)
