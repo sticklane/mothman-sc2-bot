@@ -600,9 +600,14 @@
       (define d-ec (dist2d-fl ux uy ecx ecy))
       (define near-f? (or (= ecnt 0) (fl<= d-ec 26.0)))
       (define is-lurk?
+        ;; Only burrowed Lurkers anchor a firing spine arc for rear-leashed Vipers;
+        ;; mobile unburrowed Lurkers cannot shoot and must not pull Vipers past frontline units.
         (and near-f?
-             (or (memq raw '(lurker lurker-mp lurker-burrowed lurker-mp-burrowed))
-                 (eq? canon 'lurker))))
+             (or (memq raw '(lurker-burrowed lurker-mp-burrowed))
+                 (and (eq? canon 'lurker)
+                      (hash? u)
+                      (or (eq? (hash-ref u 'burrowed #f) #t)
+                          (eq? (hash-ref u 'is-burrowed #f) #t))))))
       (define is-lb? (and (memq canon '(zergling baneling)) #t))
       (define lb-unit-sup (if (memq canon '(zergling baneling)) 0.5 0.0))
       (define is-light-sp?

@@ -2407,6 +2407,22 @@
                         zerg-missile-weapons-1 zerg-missile-weapons-2 zerg-missile-weapons-3))
            (= (bldg-count-equivalent total-bldg-counts 'evolution-chamber) 0))))
 
+;; General Protoss T3 Robotics-Bay branch commitment: when Robotics Bay is ready
+;; (Colossus/Disruptor splash online), unbuilt orthogonal opening-branch BO steps
+;; (Stargate/Oracle or Templar Archive/HT/Archon/Storm) are not broken-prereq
+;; repair emergencies; owned downstream tech (e.g. Fleet Beacon after Stargate loss)
+;; still repairs via `find-all-broken-tech-dependencies` `owned-syms`.
+(define (protoss-robo-t3-online? race bldg-counts)
+  (and (eq? race 'Protoss)
+       (> (bldg-count-equivalent bldg-counts 'robotics-bay) 0)))
+
+(define (protoss-robo-t3-obsolete-unbuilt? sym total-bldg-counts)
+  (define nsym (normalize-brain-sym sym))
+  (or (and (memq nsym '(stargate oracle phoenix void-ray carrier tempest fleet-beacon))
+           (= (bldg-count-equivalent total-bldg-counts 'stargate) 0))
+      (and (memq nsym '(templar-archive high-templar archon psi-storm))
+           (= (bldg-count-equivalent total-bldg-counts 'templar-archive) 0))))
+
 ;; Prevents Mirror-Mind expand directives from forcing a premature 3rd+ base escrow
 ;; before Protoss/Terran stabilize army supply (10+) and 32+ workers (or 550+ M bank),
 ;; while keeping natural expansion (<2 bases), Zerg macro, and base depletion unrestricted.
@@ -2967,11 +2983,14 @@
   (define steps-so-far (append raw-steps-so-far custom-due-bo-steps))
   (define plan-believed-opp-army (extract-believed-opp-army-supply raw-mirror-signals))
   (define zerg-t3-on? (zerg-hive-t3-online? race ready-bldg-counts))
+  (define protoss-robo-t3-on? (protoss-robo-t3-online? race ready-bldg-counts))
+  (define (plan-repair-goal-obsolete? g)
+    (define gsym (pro-bo-goal-target-sym g))
+    (or (and zerg-t3-on? (zerg-t3-obsolete-unbuilt? gsym total-bldg-counts))
+        (and protoss-robo-t3-on? (protoss-robo-t3-obsolete-unbuilt? gsym total-bldg-counts))))
   (define filtered-repair-goals
-    (if zerg-t3-on?
-        (filter (lambda (g)
-                  (not (zerg-t3-obsolete-unbuilt? (pro-bo-goal-target-sym g) total-bldg-counts)))
-                steps-so-far)
+    (if (or zerg-t3-on? protoss-robo-t3-on?)
+        (filter (lambda (g) (not (plan-repair-goal-obsolete? g))) steps-so-far)
         steps-so-far))
   (define repaired-prereqs
     (filter (lambda (sym)
@@ -4001,6 +4020,11 @@
              [else (desired-zerg-queen-count active-bases zvp-stargate-threat? early-aggro?)])))
     (define ready-gas-bldgs (rb# gas-bldg-sym))
     (define zerg-step-t3-on? (zerg-hive-t3-online? race ready-bldg-counts))
+    (define protoss-step-robo-t3-on? (protoss-robo-t3-online? race ready-bldg-counts))
+    (define (step-repair-goal-obsolete? g)
+      (define gsym (pro-bo-goal-target-sym g))
+      (or (and zerg-step-t3-on? (zerg-t3-obsolete-unbuilt? gsym total-bldg-counts))
+          (and protoss-step-robo-t3-on? (protoss-robo-t3-obsolete-unbuilt? gsym total-bldg-counts))))
     (define repaired-prereqs
       (let ([plan-repaired (dyn-plan-ctx-repaired-prereqs dp-ctx)])
         (if (or (not bo-raw-goal)
@@ -4017,10 +4041,7 @@
                                                              #:keep-spire-aa? keep-spire-aa?))))
                            (find-all-broken-tech-dependencies
                             race ready-bldg-counts total-bldg-counts
-                            #:active-goals (if (and zerg-step-t3-on?
-                                                    (zerg-t3-obsolete-unbuilt?
-                                                     (pro-bo-goal-target-sym bo-raw-goal)
-                                                     total-bldg-counts))
+                            #:active-goals (if (step-repair-goal-obsolete? bo-raw-goal)
                                                '()
                                                (list bo-raw-goal))))])
               (if (or (null? bo-repaired)
@@ -4037,11 +4058,8 @@
                                                             #:keep-spire-aa? keep-spire-aa?))))
                           (find-all-broken-tech-dependencies
                            race ready-bldg-counts total-bldg-counts
-                           #:active-goals (if zerg-step-t3-on?
-                                              (filter (lambda (g)
-                                                        (not (zerg-t3-obsolete-unbuilt?
-                                                              (pro-bo-goal-target-sym g)
-                                                              total-bldg-counts)))
+                           #:active-goals (if (or zerg-step-t3-on? protoss-step-robo-t3-on?)
+                                              (filter (lambda (g) (not (step-repair-goal-obsolete? g)))
                                                       (cons bo-raw-goal steps-so-far))
                                               (cons bo-raw-goal steps-so-far)))))))))
     (define repaired-prereq-set (make-hasheq))

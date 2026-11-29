@@ -34,15 +34,12 @@
                   frame-perception-enemy-near-th-38?
                   fp-ally-army-supply
                   fp-ally-combat-centroid)
-         (only-in "plan/pro-curves.rkt"
+         (only-in "pro-corpus-data.rkt"
                   lookup-pro-matchup-curve
                   pro-matchup-curve-nat-sec
-                  pro-matchup-curve-third-sec)
-         (only-in "plan/pro-scenario-buckets.rkt"
+                  pro-matchup-curve-third-sec
                   pro-scenario-matchup-key
                   infer-owm-scenario-weights
-                  pro-scenario-blended-target
-                  pro-scenario-blended-band
                   select-committed-scenario-regime
                   owm-detect-scenario-anomaly))
 
@@ -595,7 +592,7 @@
     [else '()]))
 
 ;; Empirically calibrated pro happy-path base schedule (22.4 loops/sec) derived
-;; directly from `lib/plan/pro-curves.rkt` for `(enemy-race, our-race)`:
+;; directly from `lib/pro-corpus-data.rkt` for `(enemy-race, our-race)`:
 ;; Past these deadlines, a rational macro player has STARTED their 2nd..6th base.
 ;; Using matchup-exact pro curves prevents false early PvP `stopped-expanding?`
 ;; alarms (PvP pro median natural = 194.2s) while catching 2-base all-ins 90s+
@@ -3912,7 +3909,7 @@
                 (and (> cnt 0)
                      (< (dist2 cx cy (car en-pt) (cdr en-pt)) 1764.0))))))) ; physics: 42.0t^2 enemy-natural pin radius
 
-;; Posterior scenario weights over opponent strategic buckets (`pro-scenario-buckets.rkt`).
+;; Posterior scenario weights over opponent strategic buckets (`lib/pro-corpus-data.rkt`).
 (define (owm-scenario-weights sig-or-sum [our-race #f])
   (if (not sig-or-sum)
       '()

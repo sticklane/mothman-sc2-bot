@@ -376,7 +376,7 @@
     (segment-ground-arc-waypoints tx ty fx4 fy4 pathable?))
   (list
    (cons 'primary (append base-arcs (list (cons nx ny) (cons tx ty) (cons cx cy) (cons enx eny))))
-   (cons 'flank-a (append third-to-fourth-arcs (list (cons tx ty) (cons fx4 fy4) (cons e3x e3y))))
+   (cons 'flank-a (cons (cons tx ty) (append third-to-fourth-arcs (list (cons fx4 fy4) (cons e3x e3y)))))
    (cons 'flank-b (append (segment-ground-arc-waypoints bx by nx ny pathable?)
                           (list (cons nx ny) (cons corr-bx corr-by) (cons eflank-x eflank-y))))))
 

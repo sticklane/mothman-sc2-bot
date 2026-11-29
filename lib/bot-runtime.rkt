@@ -19804,7 +19804,8 @@
              (or (l2-plan-wants-now? ctx 'evolution-chamber) (>= (l2-ctx-minerals ctx) 250) (>= (l2-ctx-gas ctx) 150))) ; pro-data: 2nd Evo bank
         2 1))
   (when (and (memq 'spawning-pool ready-bldg-types) (not zerg-saving-for-expand?)
-             (or (not live-game?) (>= hatch-count-now 3) (>= total-workers 34)) ; pro-data: 2-base Evo worker floor
+             (or (not live-game?) (l2-brain-scheduled-now? ctx 'evolution-chamber)
+                 (>= total-workers (if (>= hatch-count-now 3) 30 34))) ; pro-data: Evo worker floor (30w 3b / 34w 2b)
              (not (and live-game? zerg-real-anti-air-threat? (memq 'hydralisk-den ready-bldg-types) (< (l2-unit-count ctx 'hydralisk) 4)))
              (or (l2-plan-wants-now? ctx 'evolution-chamber) (>= eff-phase-supply 36))
              (< cur-evo-cnt desired-evo-cnt) (l2-save-cancel-rebuild-ready? ctx 'evolution-chamber 60)
