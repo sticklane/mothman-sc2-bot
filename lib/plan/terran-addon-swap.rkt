@@ -18,10 +18,13 @@
 (provide
  SC2-TERRAN-ADDON-RELIFT-COOLDOWN-FRAMES
  SC2-TERRAN-WALL-RAX-PROTECT-UNTIL-FRAME
+ SC2-TERRAN-MIN-READINESS-SWAP-FRAME
+ reset-terran-addon-swap-locks!
  terran-wall-barracks-lift-allowed?
  plan-terran-addon-swap)
 
 (define SC2-TERRAN-WALL-RAX-PROTECT-UNTIL-FRAME 6720)
+(define SC2-TERRAN-MIN-READINESS-SWAP-FRAME (SC2-SECONDS->FRAMES 135.0))
 
 ;; Module-level anti-thrash state for Terran add-on swaps:
 ;; - `TERRAN-RELIFT-COOLDOWN-UNTIL`: `bldg-tag -> cooldown-until-frame` (`448` loops = `20.0s`)
@@ -31,6 +34,11 @@
 (define TERRAN-RELIFT-COOLDOWN-UNTIL (make-hasheqv))
 (define TERRAN-DONOR-OFFSET-PAD      (make-hasheqv))
 (define TERRAN-ADDON-CLAIM-LOCK      (make-hasheqv))
+
+(define (reset-terran-addon-swap-locks!)
+  (hash-clear! TERRAN-RELIFT-COOLDOWN-UNTIL)
+  (hash-clear! TERRAN-DONOR-OFFSET-PAD)
+  (hash-clear! TERRAN-ADDON-CLAIM-LOCK))
 (define LAST-TERRAN-SWAP-OBS-FRAME   (box -1))
 (define TERRAN-SWAP-NONCOMBAT-CACHE  (make-hasheq))
 (define TERRAN-ADDON-SYMS
@@ -369,53 +377,164 @@
           (findf (lambda (b) (not (hash-has-key? TERRAN-DONOR-OFFSET-PAD (hash-ref b 'id 0))))
                  idle-lifted-list))
 
-        (define bare-fac-or-port
+        (define (bare-prod-ready? b)
+          (define bid (hash-ref b 'id 0))
+          (and (memq (hash-ref b 'type 'unknown) '(factory starport))
+               (bldg-complete? b)
+               (not (bldg-is-flying-prod? b))
+               (not (bldg-has-addon? b))
+               (not (hash-ref b 'busy? #f))
+               (or (not (bldg-on-relift-cooldown? bid))
+                   (ormap (lambda (ad)
+                            (define lk (hash-ref TERRAN-ADDON-CLAIM-LOCK (addon-claim-key ad) #f))
+                            (and lk (= (first lk) bid)))
+                          free-addons))))
+
+        (define (addon-sym-role ad-sym)
+          (cond
+            [(memq ad-sym '(barracks-techlab barracks-tech-lab
+                            factory-techlab factory-tech-lab
+                            starport-techlab starport-tech-lab
+                            tech-lab techlab))
+             'techlab]
+            [(memq ad-sym '(barracks-reactor factory-reactor starport-reactor reactor))
+             'reactor]
+            [else 'unknown]))
+
+        (define (obs-mentions-any-sym? keys syms)
+          (for/or ([k (in-list keys)])
+            (define v (hash-ref sanitized-obs k #f))
+            (cond
+              [(list? v) (ormap (lambda (x) (and (memq x syms) #t)) v)]
+              [(hash? v) (for/or ([s (in-list syms)])
+                           (define hv (hash-ref v s #f))
+                           (and hv (or (eq? hv #t) (and (real? hv) (> hv 0)))))]
+              [(symbol? v) (and (memq v syms) #t)]
+              [else #f])))
+
+        (define existing-starport-tl-cnt
+          (for/sum ([b (in-list ally-bldgs)])
+            (define bt (hash-ref b 'type 'unknown))
+            (if (or (memq bt '(starport-techlab starport-tech-lab))
+                    (and (eq? bt 'starport)
+                         (eq? (addon-sym-role (bldg-attached-addon-sym b)) 'techlab)))
+                1
+                0)))
+
+        (define bare-starport-ready
           (findf (lambda (b)
-                   (define bid (hash-ref b 'id 0))
-                   (and (memq (hash-ref b 'type 'unknown) '(factory starport))
-                        (bldg-complete? b)
-                        (not (bldg-is-flying-prod? b))
-                        (not (bldg-has-addon? b))
-                        (not (hash-ref b 'busy? #f))
-                        (or (not (bldg-on-relift-cooldown? bid))
-                            (ormap (lambda (ad)
-                                     (define lk (hash-ref TERRAN-ADDON-CLAIM-LOCK (addon-claim-key ad) #f))
-                                     (and lk (= (first lk) bid)))
-                                   free-addons))))
+                   (and (bare-prod-ready? b)
+                        (eq? (hash-ref b 'type 'unknown) 'starport)))
                  ally-bldgs))
 
+        (define desired-addons-ht
+          (let ([da (hash-ref sanitized-obs 'desired-addons #f)])
+            (and (hash? da) da)))
+
+        (define starport-needs-techlab-swap?
+          (and (= existing-starport-tl-cnt 0)
+               bare-starport-ready
+               (or (eq? (hash-ref sanitized-obs 'target-starport-techlab? #f) #t)
+                   (and desired-addons-ht
+                        (eq? (hash-ref desired-addons-ht 'starport-techlab? #f) #t))
+                   (obs-mentions-any-sym?
+                    '(target-units target-upgrades recommended-units
+                      recommended-upgrades desired-tech build-order-targets)
+                    '(raven banshee-cloak starport-techlab)))))
+
+        (define bare-fac-or-port
+          (if starport-needs-techlab-swap?
+              bare-starport-ready
+              (findf bare-prod-ready? ally-bldgs)))
+
+        (define (donor-attached-addon-complete? b)
+          (define dx (exact->inexact (hash-ref b 'x 32.0)))
+          (define dy (exact->inexact (hash-ref b 'y 32.0)))
+          (define ax (exact->inexact (hash-ref b 'addon-x (+ dx SC2-TERRAN-ADDON-OFFSET-X))))
+          (define ay (exact->inexact (hash-ref b 'addon-y (+ dy SC2-TERRAN-ADDON-OFFSET-Y))))
+          (define ad-rec
+            (findf (lambda (ad)
+                     (<= (dist2d-sq ax ay
+                                    (exact->inexact (hash-ref ad 'x 9999.0))
+                                    (exact->inexact (hash-ref ad 'y 9999.0)))
+                         1.5625))
+                   all-ally-addons))
+          (or (not ad-rec) (bldg-complete? ad-rec)))
+
+        (define (addon-swap-role-matches? donor-ad-sym rec-type)
+          (define role (addon-sym-role donor-ad-sym))
+          (cond
+            [(and starport-needs-techlab-swap? (eq? rec-type 'starport))
+             (eq? role 'techlab)]
+            [(and desired-addons-ht (eq? rec-type 'factory))
+             (define want-tl? (eq? (hash-ref desired-addons-ht 'factory-techlab? #f) #t))
+             (define want-rx? (eq? (hash-ref desired-addons-ht 'factory-reactor? #f) #t))
+             (cond
+               [(and want-tl? (not want-rx?)) (eq? role 'techlab)]
+               [(and want-rx? (not want-tl?)) (eq? role 'reactor)]
+               [else #t])]
+            [(and desired-addons-ht (eq? rec-type 'starport))
+             (define want-tl? (eq? (hash-ref desired-addons-ht 'starport-techlab? #f) #t))
+             (define want-rx? (eq? (hash-ref desired-addons-ht 'starport-reactor? #f) #t))
+             (cond
+               [(and want-tl? (not want-rx?)) (eq? role 'techlab)]
+               [(and want-rx? (not want-tl?)) (eq? role 'reactor)]
+               [else #t])]
+            [(and (eq? rec-type 'starport)
+                  (not starport-needs-techlab-swap?)
+                  (obs-mentions-any-sym?
+                   '(target-units recommended-units build-order-targets)
+                   '(medivac viking viking-fighter liberator))
+                  (not (obs-mentions-any-sym?
+                        '(target-units target-upgrades recommended-units
+                          recommended-upgrades desired-tech build-order-targets)
+                        '(raven banshee battlecruiser banshee-cloak starport-techlab))))
+             (eq? role 'reactor)]
+            [else #t]))
+
         ;; Donor eligibility:
-        ;; - Must be complete (`build-progress >= 0.999`), grounded, idle, and NOT on `448`-loop cooldown.
-        ;; - Never strip `factory-techlab` off a `Factory` unless `allow-factory-techlab-strip?` is `#t`.
-        ;; - In live games (`mineral-harvesters` present), never strip `barracks-techlab` off a `Barracks`;
-        ;;   only swap `Reactor`s!
-        (define allow-fac-tl-strip? (eq? (hash-ref sanitized-obs 'allow-factory-techlab-strip? #f) #t))
+        ;; - Must be complete (`build-progress >= 0.999`), grounded, idle, with completed addon,
+        ;;   and NOT on `448`-loop cooldown.
+        ;; - Never strip `factory-techlab` off a `Factory` unless `allow-factory-techlab-strip?`
+        ;;   or `starport-needs-techlab-swap?` is `#t`.
+        ;; - In live games (`mineral-harvesters` present), only strip `barracks-techlab` when
+        ;;   `allow-barracks-techlab-strip?` or `starport-needs-techlab-swap?` is `#t`.
+        (define allow-fac-tl-strip?
+          (or (eq? (hash-ref sanitized-obs 'allow-factory-techlab-strip? #f) #t)
+              (and starport-needs-techlab-swap? #t)))
         (define allow-rax-tl-strip?
           (or (eq? (hash-ref sanitized-obs 'allow-barracks-techlab-strip? #f) #t)
+              (and starport-needs-techlab-swap? #t)
               (not (hash-has-key? sanitized-obs 'mineral-harvesters))))
         (define bare-fac-ready-for-swap?
           (and bare-fac-or-port
                (eq? (hash-ref bare-fac-or-port 'type 'unknown) 'factory)))
+        (define rec-target-type
+          (if bare-fac-or-port (hash-ref bare-fac-or-port 'type 'unknown) 'unknown))
         (define (donor-eligible? b)
           (define bid (hash-ref b 'id 0))
           (define btype (hash-ref b 'type 'unknown))
+          (define ad-sym (bldg-attached-addon-sym b))
           (and (memq btype '(barracks factory))
                (bldg-complete? b)
                (not (bldg-is-flying-prod? b))
                (bldg-has-addon? b)
+               (donor-attached-addon-complete? b)
                (not (hash-ref b 'busy? #f))
                (not (bldg-on-relift-cooldown? bid))
+               (or (eq? rec-target-type 'unknown)
+                   (addon-swap-role-matches? ad-sym rec-target-type))
                (cond
                  [(eq? btype 'barracks)
                   (and (or allow-rax-tl-strip?
-                           (memq (bldg-attached-addon-sym b) '(barracks-reactor reactor)))
+                           (memq ad-sym '(barracks-reactor reactor)))
                        (terran-wall-barracks-lift-allowed?
                         b sanitized-obs ally-bldgs enemy-units
                         #:factory-swap-ready? bare-fac-ready-for-swap?
                         #:exclude-backup-id (if bare-fac-or-port (hash-ref bare-fac-or-port 'id 0) 0)))]
                  [else
                   (or allow-fac-tl-strip?
-                      (memq (bldg-attached-addon-sym b) '(factory-reactor reactor)))])))
+                      (memq ad-sym '(factory-reactor reactor)))])))
         ;; Always prefer a non-wall donor Barracks/Factory ahead of a ramp-wall Barracks!
         (define donor-rax-or-fac
           (or (findf (lambda (b)
@@ -480,14 +599,15 @@
                   (define ay (exact->inexact (hash-ref addon 'y 31.5)))
                   (claim-addon-for-bldg! addon ax ay rid)
                   (list (list 'terran-addon-swap 0 rid ax ay)))]
-            ;; Case 2: Active pro swap (`frame >= SC2-TERRAN-FIRST-ADDON-SWAP-FRAME`), only when no free add-ons exist
+            ;; Case 2: Readiness-driven active pro swap when no free add-ons exist
             [(and (null? donor-land-actions)
                   (null? free-addons)
                   bare-fac-or-port
                   donor-rax-or-fac
                   (not (eq? (hash-ref bare-fac-or-port 'type 'unknown)
                             (hash-ref donor-rax-or-fac 'type 'unknown)))
-                  (>= frame SC2-TERRAN-FIRST-ADDON-SWAP-FRAME))
+                  (or (not (hash-has-key? sanitized-obs 'mineral-harvesters))
+                      (>= frame SC2-TERRAN-MIN-READINESS-SWAP-FRAME)))
              (define did (hash-ref donor-rax-or-fac 'id 0))
              (define rid (hash-ref bare-fac-or-port 'id 0))
              (define dx (exact->inexact (hash-ref donor-rax-or-fac 'x 32.0)))

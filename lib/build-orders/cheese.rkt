@@ -343,15 +343,16 @@
      (pro-bo-goal 'build  'extractor     1 18 #f             65.0)  ;; 1:05
      (pro-bo-goal 'build  'spawning-pool 1 17 #f             68.0)  ;; 1:08
      (pro-bo-goal 'train  'overlord      3 19 #f             85.0)  ;; 1:25
-     (pro-bo-goal 'train  'queen         2 20 'spawning-pool 110.0) ;; 1:50
-     (pro-bo-goal 'train  'zergling      4 20 'spawning-pool 112.0) ;; 1:52
-     (pro-bo-goal 'build  'extractor     2 22 'spawning-pool 124.0) ;; 2:04
-     (pro-bo-goal 'build  'roach-warren  1 24 'spawning-pool 135.0) ;; 2:15
-     (pro-bo-goal 'train  'overlord      4 26 #f             145.0) ;; 2:25
-     (pro-bo-goal 'train  'overlord      5 30 #f             172.0) ;; 2:52
-     (pro-bo-goal 'train  'roach        12 30 'roach-warren  180.0) ;; 3:00 Roaches BEFORE Lings!
-     (pro-bo-goal 'morph  'ravager       4 44 'roach-warren  235.0) ;; 3:55
-     (pro-bo-goal 'train  'zergling     24 48 'spawning-pool 250.0)) ;; 4:10
+     (pro-bo-goal 'train    'queen           2 20 'spawning-pool 110.0) ;; 1:50
+     (pro-bo-goal 'train    'zergling        4 20 'spawning-pool 112.0) ;; 1:52
+     (pro-bo-goal 'research 'metabolic-boost 1 21 'spawning-pool 120.0) ;; 2:00 Speedlings wrap Tanks/Bunkers!
+     (pro-bo-goal 'build    'extractor       2 22 'spawning-pool 124.0) ;; 2:04
+     (pro-bo-goal 'build    'roach-warren    1 24 'spawning-pool 135.0) ;; 2:15
+     (pro-bo-goal 'train    'overlord        4 26 #f             145.0) ;; 2:25
+     (pro-bo-goal 'train    'overlord        5 30 #f             172.0) ;; 2:52
+     (pro-bo-goal 'train    'roach          12 30 'roach-warren  180.0) ;; 3:00 Roaches BEFORE Lings!
+     (pro-bo-goal 'morph    'ravager         4 44 'roach-warren  235.0) ;; 3:55
+     (pro-bo-goal 'train    'zergling       24 48 'spawning-pool 250.0)) ;; 4:10
     '((1 . (15.0 .  0.0))
       (2 . (19.0 .  2.0))
       (3 . (26.0 .  6.0))
@@ -366,7 +367,8 @@
      (pro-unit-timing 'roach   12 32 217.0 'roach-warren)
      (pro-unit-timing 'ravager  4 54 305.0 'roach-warren)
      (pro-unit-timing 'zergling 24 44 270.0 'spawning-pool))
-    '())
+    (list
+     (pro-upgrade-timing 'metabolic-boost 120.0 199.0 21 'spawning-pool)))
    26
    2
    'none
@@ -377,7 +379,7 @@
    0
    390.0
    '(ravager roach zergling queen)
-   '()))
+   '(metabolic-boost)))
 
 ;; ZvT Secondary: SHIN > LiquidClem (6:16 on Incorporeal LE, Nydus hits 5:23!)
 ;; 42-Drone 3-Hatch Queen-Speedling Nydus All-In — Nydus pops dE=11.0 @ 5:23
@@ -542,6 +544,59 @@
    '(cyclone widow-mine viking-fighter marauder marine)
    '()))
 
+;; Wall-Safe 1-1-1 Reaper/Cyclone/Marine Profile for Terran Random-vs-Unknown
+(define TvR-1BASE-111-REAPER-CYCLONE
+  (cheese-build-spec
+   'tvr-1base-111-reaper-cyclone
+   'TvP
+   'Terran
+   (build-order-spec
+    'TvP
+    'Terran
+    "Terran Wall-Safe 1-1-1 Reaper/Cyclone/Marine Opener"
+    'one-base-all-in
+    "Home wall Depot + 15 Rax -> Reaper scout -> Double Gas -> Factory TechLab Cyclones + Reactor Marines + Starport."
+    (list
+     (pro-bo-goal 'build 'supply-depot     1 13 #f               17.0)  ;; 0:17
+     (pro-bo-goal 'build 'barracks         1 15 'supply-depot    40.0)  ;; 0:40
+     (pro-bo-goal 'build 'refinery         1 15 'supply-depot    44.0)  ;; 0:44
+     (pro-bo-goal 'build 'refinery         2 16 'supply-depot    53.0)  ;; 0:53
+     (pro-bo-goal 'build 'supply-depot     2 18 'barracks        86.0)  ;; 1:26
+     (pro-bo-goal 'train 'reaper           1 18 'barracks        88.0)  ;; 1:28 fast scout Reaper
+     (pro-bo-goal 'train 'marine           2 19 'barracks        96.0)  ;; 1:36 home wall Marines
+     (pro-bo-goal 'build 'factory          1 19 'barracks        103.0) ;; 1:43
+     (pro-bo-goal 'build 'barracks-reactor 1 20 'barracks        108.0) ;; 1:48
+     (pro-bo-goal 'build 'factory-techlab  1 20 'factory         112.0) ;; 1:52
+     (pro-bo-goal 'morph 'orbital-command  1 20 'barracks        117.0) ;; 1:57
+     (pro-bo-goal 'build 'supply-depot     3 22 'barracks        142.0) ;; 2:22
+     (pro-bo-goal 'train 'cyclone          4 23 'factory-techlab 155.0) ;; 2:35
+     (pro-bo-goal 'build 'starport         1 34 'factory         215.0) ;; 3:35 1-1-1 Starport
+     (pro-bo-goal 'train 'viking-fighter   2 36 'starport        235.0)) ;; 3:55
+    '((1 . (16.0 .  0.0))
+      (2 . (19.0 .  2.0))
+      (3 . (24.0 . 10.0))
+      (4 . (24.0 . 20.0))
+      (5 . (24.0 . 28.0))
+      (6 . (26.0 . 36.0))
+      (7 . (38.0 . 46.0)))
+    (list
+     (pro-unit-timing 'reaper     1 18  88.0 'barracks)
+     (pro-unit-timing 'marine     2 20 107.0 'barracks)
+     (pro-unit-timing 'cyclone    2 26 182.0 'factory-techlab)
+     (pro-unit-timing 'cyclone    4 34 220.0 'factory-techlab))
+    '())
+   24
+   1
+   'none
+   0.0
+   0
+   '()
+   (make-hit-trigger 14 215.0 'cyclone #f)
+   0
+   390.0
+   '(cyclone reaper marine viking-fighter)
+   '()))
+
 ;; TvT Primary: Canonical LotV Pro Proxy 2-Rax Reaper (filling 0-replay TvT <6:45 gap)
 ;; 19-SCV Cutoff, Off-Path Proxy dE~52, hits 2:05 w/ 2 Reapers -> 6-8 Reapers by 3:00
 (define TvT-PROXY-2RAX-REAPER
@@ -616,6 +671,7 @@
      (pro-bo-goal 'build 'factory-techlab  1 22 'factory         153.0) ;; 2:33
      (pro-bo-goal 'build 'starport         1 22 'factory         153.0) ;; 2:33
      (pro-bo-goal 'build 'supply-depot     3 23 'barracks        161.0) ;; 2:41
+     (pro-bo-goal 'build 'bunker           1 24 'barracks        174.0) ;; 2:54 containment Bunker!
      (pro-bo-goal 'train 'siege-tank       2 28 'factory-techlab 185.0) ;; 3:05
      (pro-bo-goal 'train 'viking-fighter   2 32 'starport        200.0) ;; 3:20
      (pro-bo-goal 'train 'marine          12 34 'barracks        210.0))
@@ -1086,7 +1142,7 @@
 (define RANDOM-VS-UNKNOWN-CHEESE-BY-RACE
   (hasheq
    'Zerg    (list ZvZ-13-12-LING-BANE)
-   'Terran  (list TvZ-PROXY-2RAX-BUNKER)
+   'Terran  (list TvR-1BASE-111-REAPER-CYCLONE)
    'Protoss (list PvT-PROXY-STARGATE-VOIDRAY)))
 
 (define all-cheese-build-specs
@@ -1111,7 +1167,7 @@
    PvP-CANNON-RUSH))
 
 (define CHEESE-SPECS-BY-ID
-  (for/hasheq ([spec (in-list all-cheese-build-specs)])
+  (for/hasheq ([spec (in-list (cons TvR-1BASE-111-REAPER-CYCLONE all-cheese-build-specs))])
     (values (cheese-build-spec-id spec) spec)))
 
 ;; Lookup a cheese-build-spec by exact profile ID (symbol or string; #f if unknown)
@@ -1373,6 +1429,24 @@
      (pro-bo-goal 'build    'barracks         3 44 'barracks         305.0)
      (pro-bo-goal 'research 'stimpack         1 46 'barracks-techlab 320.0)
      (pro-bo-goal 'build    'factory-techlab  1 48 'factory          335.0)
+     (pro-bo-goal 'train    'medivac          2 50 'starport         350.0)
+     (pro-bo-goal 'train    'siege-tank       2 52 'factory-techlab  365.0)
+     (pro-bo-goal 'research 'combat-shield    1 54 'barracks-techlab 385.0))
+    #:army-comp '(siege-tank cyclone medivac viking-fighter marauder marine)
+    #:tech-upgrades '(stimpack combat-shield))
+
+   'tvr-1base-111-reaper-cyclone
+   (make-followup-plan
+    #:max-bases 2 #:worker-cap 46
+    #:edge-sec 235.0 #:held-sec 285.0 #:graduate-sec 430.0
+    #:bo-steps
+    (list
+     (pro-bo-goal 'expand   'command-center   2 34 'factory          235.0)
+     (pro-bo-goal 'build    'barracks         2 36 'barracks         250.0)
+     (pro-bo-goal 'build    'barracks-techlab 1 38 'barracks         265.0)
+     (pro-bo-goal 'morph    'orbital-command  2 42 'barracks         295.0)
+     (pro-bo-goal 'build    'barracks         3 44 'barracks         305.0)
+     (pro-bo-goal 'research 'stimpack         1 46 'barracks-techlab 320.0)
      (pro-bo-goal 'train    'medivac          2 50 'starport         350.0)
      (pro-bo-goal 'train    'siege-tank       2 52 'factory-techlab  365.0)
      (pro-bo-goal 'research 'combat-shield    1 54 'barracks-techlab 385.0))

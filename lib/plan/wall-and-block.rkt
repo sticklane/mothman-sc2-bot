@@ -58,6 +58,7 @@
  classify-enemy-wall-state
  plan-unwalled-opponent-punish
  plan-own-wall-integrity-defense
+ reset-pvz-door-step-aside-state!
  plan-expansion-and-gas-blocks
  plan-counter-expansion-and-gas-blocks
  assess-protoss-emergency-walloff
@@ -548,10 +549,45 @@
 ;; runby units approach within 15.0 tiles, emits `morph-supply-depot-raise` (`558`)
 ;; on lowered depots or parks 1 `zealot`/`adept`/`immortal`/`queen`/`roach` in the
 ;; door slot on `hold-position` (`18`).
-(: plan-own-wall-integrity-defense (-> Any (Listof (Listof Any))))
-(define (plan-own-wall-integrity-defense obs)
+;; Per-unit step-aside window `(cons issued-frame expires-frame)` for PvZ doorway transit.
+(define *pvz-door-step-aside-until* : (HashTable Integer (Pairof Integer Integer))
+  (make-hasheqv))
+
+(: reset-pvz-door-step-aside-state! (-> Void))
+(define (reset-pvz-door-step-aside-state!)
+  (hash-clear! *pvz-door-step-aside-until*))
+
+(: ally-unit-collision-radius (-> Any Symbol Flonum))
+(define (ally-unit-collision-radius u ut)
+  (define expl (dyn-hash-ref u 'radius #f))
+  (if (real? expl)
+      (safe-real expl 0.5)
+      (let ([stats (sc2-unit-combat-stats ut)])
+        (safe-real (hash-ref stats 'radius (lambda () 0.5)) 0.5))))
+
+(: unit-unleased-at-frame? (-> Any Integer Integer Boolean))
+(define (unit-unleased-at-frame? leases uid frame)
+  (if (not (hash? leases))
+      #t
+      (let ([existing (hash-ref leases uid (lambda () #f))])
+        (not (and (unit-role-lease? existing)
+                  (> (unit-role-lease-expires-frame existing) frame))))))
+
+(: unit-leased-as-door-guard? (-> Any Integer Integer Boolean))
+(define (unit-leased-as-door-guard? leases uid frame)
+  (and (hash? leases)
+       (let ([existing (hash-ref leases uid (lambda () #f))])
+         (and (unit-role-lease? existing)
+              (> (unit-role-lease-expires-frame existing) frame)
+              (eq? (unit-role-lease-role existing) 'door-guard)))))
+
+(: plan-own-wall-integrity-defense (->* (Any) (#:leases Any) (Listof (Listof Any))))
+(define (plan-own-wall-integrity-defense obs #:leases [leases-kw #f])
   (define sanitized-obs : Any (if (hash? obs) obs (hash)))
+  (define frame (safe-exact-int (dyn-hash-ref sanitized-obs 'frame 0) 0))
+  (define eff-leases : Any (or leases-kw (dyn-hash-ref sanitized-obs 'leases #f)))
   (define enemy-units (dyn-list (dyn-hash-ref sanitized-obs 'enemy-units '())))
+  (define enemy-bldgs (dyn-list (dyn-hash-ref sanitized-obs 'enemy-buildings '())))
   (define ally-bldgs (dyn-list (dyn-hash-ref sanitized-obs 'ally-buildings '())))
   (define ally-units (dyn-list (dyn-hash-ref sanitized-obs 'ally-units '())))
   (define base-x (safe-real (dyn-hash-ref sanitized-obs 'base-x SC2-DEFAULT-HOME-BASE-X) 32.0))
@@ -602,6 +638,43 @@
     (and (pair? enemy-units)
          (fast-runby-within-15? enemy-units door-x door-y wall-slots)))
 
+  ;; Persistent PvZ natural doorway `'door-guard` (`priority = 90`) lease (< 450s, 0 Roach/Ravager/Hydra/Lurker,
+  ;; unsealed Protoss wall present), active regardless of `runby-threat?` so Speedlings never beat the walk-back!
+  (define our-protoss? : Boolean
+    (or (eq? (dyn-symbol (dyn-hash-ref sanitized-obs 'our-race
+                                       (dyn-hash-ref sanitized-obs 'race 'unknown))
+                         'unknown)
+             'Protoss)
+        (fast-units-have-any-type? ally-bldgs '(nexus gateway warp-gate cybernetics-core pylon))))
+  (define enemy-zerg? : Boolean
+    (or (not (not (memq (dyn-symbol (dyn-hash-ref sanitized-obs 'enemy-race
+                                                  (dyn-hash-ref sanitized-obs 'effective-enemy-race 'unknown))
+                                    'unknown)
+                        '(Zerg zerg))))
+        (fast-units-have-any-type? enemy-units '(drone zergling baneling queen roach ravager hydralisk overlord overseer))
+        (fast-units-have-any-type? enemy-bldgs '(hatchery lair hive spawning-pool extractor))))
+  (define has-protoss-wall-bldg? : Boolean
+    (fast-units-have-any-type? ally-bldgs '(gateway warp-gate cybernetics-core forge photon-cannon shield-battery)))
+  (define door-sealed-by-bldg? : Boolean
+    (for/or : Boolean ([b (in-list ally-bldgs)])
+      (and (hash? b)
+           (<= (dist2d door-x door-y
+                       (safe-real (dyn-hash-ref b 'x 9999.0) 9999.0)
+                       (safe-real (dyn-hash-ref b 'y 9999.0) 9999.0))
+               1.35))))
+  (define zero-ranged-wall-breakers? : Boolean
+    (not (fast-units-have-any-type?
+          enemy-units
+          '(roach roach-burrowed ravager hydralisk hydralisk-burrowed
+            lurker lurker-mp lurker-burrowed lurker-mp-burrowed))))
+  (define pvz-persistent-door-guard? : Boolean
+    (and our-protoss?
+         enemy-zerg?
+         has-protoss-wall-bldg?
+         (not door-sealed-by-bldg?)
+         (< frame (SC2-SECONDS->FRAMES 450.0))
+         zero-ranged-wall-breakers?))
+
   ;; 1. Terran lowered depots threatened either via wall-door/slots OR directly within 15.0t of ground enemies
   (define threatened-lowered-depots : (Listof Any)
     (if (null? enemy-units)
@@ -641,6 +714,7 @@
 
   (cond
     [(and (not runby-threat?)
+          (not pvz-persistent-door-guard?)
           (null? threatened-lowered-depots)
           (null? clear-raised-depots))
      '()]
@@ -685,48 +759,119 @@
          (hash-set! used-ids did #t)
          (emit! (list 'cast-spell did 'morph-supply-depot-lower))))
 
-     (when runby-threat?
-       ;; 2. Door slot hold-position unit (`1` zealot/adept/immortal/queen/roach) when no depot covered door
-    (define door-covered-by-depot?
-      (for/or : Boolean ([b (in-list ally-bldgs)])
-        (and (hash? b)
-             (memq (dyn-symbol (dyn-hash-ref b 'type 'unknown) 'unknown)
-                   '(supply-depot supply-depot-lowered))
-             (<= (dist2d door-x door-y
-                         (safe-real (dyn-hash-ref b 'x 9999.0) 9999.0)
-                         (safe-real (dyn-hash-ref b 'y 9999.0) 9999.0))
-                 1.8))))
-    (unless door-covered-by-depot?
-      (define door-candidates : (Listof Any)
-        (filter (lambda ([u : Any])
-                  (and (hash? u)
-                       (not (hash-ref used-ids (dyn-hash-ref u 'id 0) #f))
-                       (not (not (memq (dyn-symbol (dyn-hash-ref u 'type 'unknown) 'unknown)
-                                       WALL-DOOR-UNIT-ORDER)))
-                       (not (dyn-hash-ref u 'is-hallucination #f))))
-                ally-units))
-      (unless (null? door-candidates)
-        (define best-plug
-          (argmin (lambda ([u : Any])
-                    (define ut (dyn-symbol (dyn-hash-ref u 'type 'unknown) 'unknown))
-                    (define rank : Flonum
-                      (cond [(eq? ut 'zealot) 0.0]
-                            [(eq? ut 'adept) 2.0]
-                            [(eq? ut 'immortal) 4.0]
-                            [(eq? ut 'queen) 4.0]
-                            [(eq? ut 'roach) 5.0]
-                            [else 12.0]))
-                    (+ rank (dist2d door-x door-y
-                                    (safe-real (dyn-hash-ref u 'x base-x) base-x)
-                                    (safe-real (dyn-hash-ref u 'y base-y) base-y))))
-                  door-candidates))
-        (define pid (dyn-hash-ref best-plug 'id 0))
-        (define px (safe-real (dyn-hash-ref best-plug 'x base-x) base-x))
-        (define py (safe-real (dyn-hash-ref best-plug 'y base-y) base-y))
-        (hash-set! used-ids pid #t)
-        (if (<= (dist2d px py door-x door-y) 1.2)
-            (emit! (list 'hold-position pid))
-            (emit! (list 'move pid door-x door-y))))))
+     (when (or runby-threat? pvz-persistent-door-guard?)
+       ;; 2. Door slot hold-position unit (`1` zealot/adept/immortal/queen/roach) when an actual wall
+       ;;    doorway exists and no depot covered or sealed the ramp/doorway
+       (define actual-wall-near-door? : Boolean
+         (or (not (not explicit-door))
+             (dyn-hash-has-key? sanitized-obs 'wall-door-x)
+             (pair? wall-slots)
+             (for/or : Boolean ([b (in-list ally-bldgs)])
+               (and (hash? b)
+                    (let ([bt (dyn-symbol (dyn-hash-ref b 'type 'unknown) 'unknown)])
+                      (and (not (memq bt WALL-NON-WALLING-BLDGS))
+                           (<= (dist2d door-x door-y
+                                       (safe-real (dyn-hash-ref b 'x 9999.0) 9999.0)
+                                       (safe-real (dyn-hash-ref b 'y 9999.0) 9999.0))
+                               8.0))))))) ; physics: <= 8.0t wall structure adjacency around doorway
+       (define door-covered-by-depot?
+         (or (pair? threatened-lowered-depots)
+             (not actual-wall-near-door?)
+             (for/or : Boolean ([b (in-list ally-bldgs)])
+               (and (hash? b)
+                    (memq (dyn-symbol (dyn-hash-ref b 'type 'unknown) 'unknown)
+                          '(supply-depot supply-depot-lowered))
+                    (<= (dist2d door-x door-y
+                                (safe-real (dyn-hash-ref b 'x 9999.0) 9999.0)
+                                (safe-real (dyn-hash-ref b 'y 9999.0) 9999.0))
+                        1.8))))) ; physics: <= 1.8t raised/lowered Supply Depot doorway footprint
+       (unless door-covered-by-depot?
+         (define door-candidates : (Listof Any)
+           (filter (lambda ([u : Any])
+                     (and (hash? u)
+                          (let ([uid (safe-exact-int (dyn-hash-ref u 'id 0) 0)])
+                            (and (> uid 0)
+                                 (not (hash-ref used-ids uid #f))
+                                 (not (unit-leased-above? eff-leases uid 'door-guard frame))
+                                 (not (not (memq (dyn-symbol (dyn-hash-ref u 'type 'unknown) 'unknown)
+                                                 WALL-DOOR-UNIT-ORDER)))
+                                 (not (dyn-hash-ref u 'is-hallucination #f))
+                                 ;; Main-Army Negative Guard: never yank across-map army (> 24.0t from door)
+                                 ;; when persistent peacetime PvZ door-guard is active!
+                                 (or runby-threat?
+                                     (<= (dist2d door-x door-y
+                                                 (safe-real (dyn-hash-ref u 'x 9999.0) 9999.0)
+                                                 (safe-real (dyn-hash-ref u 'y 9999.0) 9999.0))
+                                         24.0)))))) ; physics: <= 24.0t natural base vicinity
+                   ally-units))
+         (unless (null? door-candidates)
+           (define best-plug
+             (argmin (lambda ([u : Any])
+                       (define uid (safe-exact-int (dyn-hash-ref u 'id 0) 0))
+                       (define ut (dyn-symbol (dyn-hash-ref u 'type 'unknown) 'unknown))
+                       (define sticky-bonus : Flonum
+                         (if (unit-leased-as-door-guard? eff-leases uid frame) -8.0 0.0))
+                       (define rank : Flonum
+                         (cond [(eq? ut 'zealot) 0.0]
+                               [(eq? ut 'adept) 2.0]
+                               [(eq? ut 'stalker) 3.5]
+                               [(eq? ut 'immortal) 4.0]
+                               [(eq? ut 'queen) 4.0]
+                               [(eq? ut 'roach) 5.0]
+                               [else 12.0]))
+                       (+ sticky-bonus
+                          rank
+                          (dist2d door-x door-y
+                                  (safe-real (dyn-hash-ref u 'x base-x) base-x)
+                                  (safe-real (dyn-hash-ref u 'y base-y) base-y))))
+                     door-candidates))
+           (define pid (safe-exact-int (dyn-hash-ref best-plug 'id 0) 0))
+           (define px (safe-real (dyn-hash-ref best-plug 'x base-x) base-x))
+           (define py (safe-real (dyn-hash-ref best-plug 'y base-y) base-y))
+           (hash-set! used-ids pid #t)
+           (define step-aside-ttl : Integer (SC2-SECONDS->FRAMES 1.07))
+           (define zero-enemies-14? : Boolean (not (ground-enemy-within? door-x door-y 14.0)))
+           (define large-unleased-transiting? : Boolean
+             (and pvz-persistent-door-guard?
+                  zero-enemies-14?
+                  (for/or : Boolean ([u (in-list ally-units)])
+                    (and (hash? u)
+                         (let ([uid (safe-exact-int (dyn-hash-ref u 'id 0) 0)]
+                               [ut (dyn-symbol (dyn-hash-ref u 'type 'unknown) 'unknown)])
+                           (and (> uid 0)
+                                (not (= uid pid))
+                                (not (dyn-hash-ref u 'flying #f))
+                                (not (dyn-hash-ref u 'is-flying #f))
+                                (not (dyn-hash-ref u 'is-hallucination #f))
+                                (unit-unleased-at-frame? eff-leases uid frame)
+                                (>= (ally-unit-collision-radius u ut) 0.625) ; physics: >= 0.625t radius requires doorway clearance
+                                (<= (dist2d door-x door-y
+                                            (safe-real (dyn-hash-ref u 'x 9999.0) 9999.0)
+                                            (safe-real (dyn-hash-ref u 'y 9999.0) 9999.0))
+                                    2.75)))))))
+           (when large-unleased-transiting?
+             (hash-set! *pvz-door-step-aside-until* pid (cons frame (+ frame step-aside-ttl))))
+           (define step-aside-active? : Boolean
+             (and pvz-persistent-door-guard?
+                  zero-enemies-14?
+                  (let ([rec (hash-ref *pvz-door-step-aside-until* pid (lambda () #f))])
+                    (and rec (>= frame (car rec)) (< frame (cdr rec))))))
+           (cond
+             [step-aside-active?
+              (define ref-x (if (> (dist2d door-x door-y nat-x nat-y) 1.0) nat-x base-x))
+              (define ref-y (if (> (dist2d door-x door-y nat-x nat-y) 1.0) nat-y base-y))
+              (define vx (- ref-x door-x))
+              (define vy (- ref-y door-y))
+              (define vd (max 0.01 (dist2d 0.0 0.0 vx vy)))
+              (define step-x (clamp-playable (+ door-x (* 1.75 (/ vx vd))))) ; physics: 1.75t inward doorway step-aside
+              (define step-y (clamp-playable (+ door-y (* 1.75 (/ vy vd)))))
+              (acquire-unit-lease! eff-leases pid 'door-guard frame step-aside-ttl #:x step-x #:y step-y)
+              (emit! (list 'move pid step-x step-y))]
+             [else
+              (acquire-unit-lease! eff-leases pid 'door-guard frame step-aside-ttl #:x door-x #:y door-y)
+              (if (<= (dist2d px py door-x door-y) 1.2)
+                  (emit! (list 'hold-position pid))
+                  (emit! (list 'move pid door-x door-y)))]))))
 
         (reverse actions)]))
 

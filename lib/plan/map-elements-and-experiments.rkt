@@ -238,9 +238,10 @@
  make-map-element-tracker
  map-element-tracker?
 
- ;; B. Mineral Walls, Worker-Only Seams, Destructible Rocks & Rockslides
+ ;; B. Mineral Walls, Worker-Only Seams, Destructible Rocks, Rockslides & Watchtowers
  plan-mineral-wall-and-worker-path-tactics
  plan-destructible-rocks-and-rockslides
+ plan-watchtower-spotter-capture
 
  ;; C. Non-Standard Bases, Gold Minerals & Rich Vespene Geysers
  compute-base-optimal-worker-allocation
@@ -379,6 +380,7 @@
        [(= tid 59) 'nexus]
        [(= tid 54) 'medivac]
        [(= tid 893) 'overlord-transport]
+       [(= tid 149) 'xelnaga-tower]
        [else 'unknown])]))
 
 (: u-x (-> Any Float))
@@ -3026,6 +3028,108 @@
 ;; Unified Converters & Stepper
 ;; =============================================================================
 
+(: xelnaga-watchtower-unit? (-> Any Boolean))
+(define (xelnaga-watchtower-unit? n)
+  (or (= (u-type-id n) 149)
+      (safe-boolean (memq (u-sym n) '(xelnaga-tower xel-naga-tower watchtower)))))
+
+(: watchtower-spotter-cost-rank (-> Symbol (Option Float)))
+(define (watchtower-spotter-cost-rank sym)
+  (case sym
+    [(zergling) 25.0]
+    [(marine)   50.0]
+    [(reaper)   100.0]
+    [(adept)    125.0]
+    [else       #f]))
+
+;; Assigns strictly 1 cheapest fast spotter (`zergling`/`marine`/`adept`/`reaper`) to
+;; neutral Xel'Naga Watchtowers (`tid = 149`) when `ally-combat-supply >= 6` and zero
+;; enemies sit within `14.0t` of the tower (never peeling units from active home defense
+;; or close engagements `<= 12.0t`).
+(: plan-watchtower-spotter-capture
+   (->* ((Listof Any) (Listof Any) (Listof Any))
+        (#:ally-townhalls (Listof Any)
+         #:frame (Option Integer))
+        (Listof MapElementDirective)))
+(define (plan-watchtower-spotter-capture ally-combat neutral-units enemy-entities
+                                         #:ally-townhalls [ally-ths '()]
+                                         #:frame [frame #f])
+  (define ally-combat-sup : Float
+    (for/fold ([s : Float 0.0]) ([u (in-list ally-combat)])
+      (define canon (sc2-canonical-unit-sym (u-sym u)))
+      (define sup-raw
+        (cond
+          [(eq? canon 'zergling) 0.5]
+          [else (safe-finite-real (sc2-supply-cost canon 1) 1.0)]))
+      (+ s sup-raw)))
+  (define home-under-attack? : Boolean
+    (and (pair? ally-ths)
+         (for/or : Boolean ([th (in-list ally-ths)])
+           (define tx (u-x th))
+           (define ty (u-y th))
+           (for/or : Boolean ([e (in-list enemy-entities)])
+             (and (> (u-tag e) 0)
+                  (<= (dist-2d-sq tx ty (u-x e) (u-y e)) 1444.0)))))) ; physics: 38.0t home defense perimeter^2
+  (define frame-ready? : Boolean
+    (or (not frame)
+        (>= frame (SC2-SECONDS->FRAMES 210)))) ; pro-data: >= 3:30 midgame watchtower spotter onset
+  (cond
+    [(or (not frame-ready?)
+         (< (length ally-combat) 8) ; pro-data: >= 8 combat units before peeling 1 watchtower spotter
+         (< ally-combat-sup 6.0) ; pro-data: >= 6.0 combat supply floor
+         home-under-attack?
+         (null? neutral-units))
+     '()]
+    [else
+     (define safe-towers
+       (filter (lambda ([n : Any])
+                 (and (xelnaga-watchtower-unit? n)
+                      (not (for/or : Boolean ([e (in-list enemy-entities)])
+                             (and (> (u-tag e) 0)
+                                  (<= (dist-2d-sq (u-x n) (u-y n) (u-x e) (u-y e)) 196.0))))))
+               neutral-units))
+     (cond
+       [(null? safe-towers) '()]
+       [else
+        (define spotter-cands
+          (filter (lambda ([u : Any])
+                    (define rk (watchtower-spotter-cost-rank (sc2-canonical-unit-sym (u-sym u))))
+                    (and rk
+                         (> (u-tag u) 0)
+                         (not (for/or : Boolean ([e (in-list enemy-entities)])
+                                (and (> (u-tag e) 0)
+                                     (<= (dist-2d-sq (u-x u) (u-y u) (u-x e) (u-y e)) 144.0))))))
+                  ally-combat))
+        (define claimed-spotters : (Mutable-HashTable Integer Boolean) (make-hasheqv))
+        (for/fold ([acc : (Listof MapElementDirective) '()] #:result (reverse acc))
+                  ([tw (in-list safe-towers)])
+          (define twx (u-x tw))
+          (define twy (u-y tw))
+          (define already-held?
+            (for/or : Boolean ([u (in-list ally-combat)])
+              (and (> (u-tag u) 0)
+                   (not (u-flying? u))
+                   (<= (dist-2d-sq twx twy (u-x u) (u-y u)) 3.0625))))
+          (if already-held?
+              acc
+              (let-values ([(best-u _best-sc)
+                            (for/fold ([bu : (Option Any) #f] [bsc : Float 1e12])
+                                      ([u (in-list spotter-cands)]
+                                       #:when (not (hash-has-key? claimed-spotters (u-tag u))))
+                              (define rk (or (watchtower-spotter-cost-rank (sc2-canonical-unit-sym (u-sym u))) 999.0))
+                              (define d (dist-2d twx twy (u-x u) (u-y u)))
+                              (define sc (+ rk (* 0.15 d)))
+                              (if (< sc bsc) (values u sc) (values bu bsc)))])
+                (if best-u
+                    (let ([sid (u-tag best-u)])
+                      (hash-set! claimed-spotters sid #t)
+                      (cons (MapElementDirective
+                             'capture-watchtower sid (u-tag tw) twx twy 62.0
+                             'xelnaga-watchtower-spotter
+                             (list 'move sid twx twy))
+                            acc))
+                    acc))))])]))
+
 (: map-element-directives->sexps (->* ((Listof MapElementDirective)) (#:allow-unvalidated-spells? Boolean) (Listof (Listof Any))))
 (define (map-element-directives->sexps dirs #:allow-unvalidated-spells? [allow-raw? #f])
   (for/fold ([acc : (Listof (Listof Any)) '()])
@@ -3322,12 +3426,23 @@
   (define counter-prism-dirs
     (plan-counter-warp-prism-and-recall
      ally-units enemy-units #:frame frame #:home-x home-x #:home-y home-y))
+  (define watchtower-dirs
+    (plan-watchtower-spotter-capture
+     combat neutral-units (append enemy-units enemy-buildings)
+     #:ally-townhalls ths
+     #:frame frame))
+  (define counter-gold-dirs
+    (if (and (pair? enemy-buildings) (pair? neutral-units) (pair? combat))
+        (plan-counter-enemy-gold-base enemy-buildings neutral-units combat)
+        '()))
 
   (define all-dirs
     (append uphill-scan-dirs
             lone-harass-dirs
             mw-dirs
             rock-dirs
+            watchtower-dirs
+            counter-gold-dirs
             (NonstandardBasePlan-rebalance-directives base-plan)
             prism-recall-dirs
             counter-prism-dirs))

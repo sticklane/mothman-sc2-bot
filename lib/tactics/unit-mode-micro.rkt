@@ -239,6 +239,7 @@
  WIDOW-MINE-BURROWED-UNIT-TYPE-ID
  WIDOW-MINE-UNBURROW-ABILITY-ID
  WIDOW-MINE-BURROW-ENEMY-RANGE
+ WIDOW-MINE-MIN-STAGGER-SPACING
  WIDOW-MINE-UNBURROW-CLEAR-RADIUS
  WIDOW-MINE-UNBURROW-ARMY-DIST
  WIDOW-MINE-MODE-COOLDOWN-FRAMES
@@ -340,7 +341,10 @@
 (define WIDOW-MINE-UNBURROW-ABILITY-ID 2097)
 
 (: WIDOW-MINE-BURROW-ENEMY-RANGE Float)
-(define WIDOW-MINE-BURROW-ENEMY-RANGE 11.5)
+(define WIDOW-MINE-BURROW-ENEMY-RANGE 13.5)
+
+(: WIDOW-MINE-MIN-STAGGER-SPACING Float)
+(define WIDOW-MINE-MIN-STAGGER-SPACING 3.8)
 
 (: WIDOW-MINE-UNBURROW-CLEAR-RADIUS Float)
 (define WIDOW-MINE-UNBURROW-CLEAR-RADIUS 15.5)
@@ -3120,17 +3124,106 @@
                                 'widow-mine-unburrow-clear-army-far)]
           [else #f])])]))
 
+(: find-staggered-widow-mine-slot
+   (-> Float Float Float Float Integer (Listof (Pairof Float Float)) (Pairof Float Float)))
+(define (find-staggered-widow-mine-slot wx wy nex ney rank-idx claimed-pts)
+  (define dx (- wx nex))
+  (define dy (- wy ney))
+  (define dn (max 0.1 (dist-2d 0.0 0.0 dx dy)))
+  (define rux (/ dx dn))
+  (define ruy (/ dy dn))
+  (define pux (- ruy))
+  (define puy rux)
+  (define candidate-offsets : (Listof (Pairof Float Float))
+    (list (cons 4.2 0.0) (cons -4.2 0.0)
+          (cons 4.2 2.2) (cons -4.2 2.2)
+          (cons 0.0 4.0) (cons 8.2 1.0) (cons -8.2 1.0)
+          (cons 6.0 4.0) (cons -6.0 4.0)))
+  (define n-cands (length candidate-offsets))
+  (let loop : (Pairof Float Float) ([k : Integer 0] [best : (Pairof Float Float) (cons wx wy)] [best-min-d : Float -1.0])
+    (if (>= k n-cands)
+        best
+        (let* ([off (list-ref candidate-offsets (modulo (+ rank-idx k) n-cands))]
+               [lat (car off)]
+               [rear (cdr off)]
+               [cx (max 4.0 (min 248.0 (+ wx (* lat pux) (* rear rux))))]
+               [cy (max 4.0 (min 248.0 (+ wy (* lat puy) (* rear ruy))))]
+               [min-d (for/fold ([md : Float 999.0]) ([pt (in-list claimed-pts)])
+                        (min md (dist-2d cx cy (car pt) (cdr pt))))])
+          (if (>= min-d 4.0)
+              (cons cx cy)
+              (if (> min-d best-min-d)
+                  (loop (+ k 1) (cons cx cy) min-d)
+                  (loop (+ k 1) best best-min-d)))))))
+
 (: plan-widow-mine-modes/list
    (-> (Listof Any) (Listof Any) (Listof Any) (Option unit-mode-tracker) Integer
        (Listof (Pairof Float Float)) (Listof unit-mode-directive)))
 (define (plan-widow-mine-modes/list wms ally-units enemy-units tr current-frame anchors)
-  (for/fold ([acc : (Listof unit-mode-directive) '()] #:result (reverse acc))
-            ([wm (in-list wms)])
-    (define d (evaluate-widow-mine-mode wm ally-units enemy-units
-                                        #:tracker tr
-                                        #:current-frame current-frame
-                                        #:defensive-anchors anchors))
-    (if d (cons d acc) acc)))
+  (define init-claimed : (Listof (Pairof Float Float))
+    (for/fold ([pts : (Listof (Pairof Float Float)) '()])
+              ([wm (in-list wms)])
+      (if (or (eq? (exact-unit-type wm) 'widow-mine-burrowed)
+              (eq? (dyn-hash-ref wm 'burrowed #f) #t))
+          (cons (cons (u-x wm) (u-y wm)) pts)
+          pts)))
+  (define-values (rev-dirs _final-claimed)
+    (for/fold ([acc : (Listof unit-mode-directive) '()]
+               [claimed : (Listof (Pairof Float Float)) init-claimed])
+              ([wm (in-list wms)]
+               [idx (in-naturals)])
+      (define wt (exact-unit-type wm))
+      (define burrowed?
+        (or (eq? wt 'widow-mine-burrowed)
+            (eq? (dyn-hash-ref wm 'burrowed #f) #t)))
+      (cond
+        [burrowed?
+         (define d (evaluate-widow-mine-mode wm ally-units enemy-units
+                                             #:tracker tr
+                                             #:current-frame current-frame
+                                             #:defensive-anchors anchors))
+         (values (if d (cons d acc) acc) claimed)]
+        [else
+         (define wx (u-x wm))
+         (define wy (u-y wm))
+         (define wtag (u-tag wm))
+         (define-values (near-d nex ney near-workers)
+           (for/fold ([bd : Float 1e9] [bx : Float (+ wx 10.0)] [by : Float wy] [wc : Integer 0])
+                     ([e (in-list enemy-units)]
+                      #:when (and (u-alive? e)
+                                  (not (eq? (dyn-hash-ref e 'is-hallucination? #f) #t))))
+             (define ex (u-x e))
+             (define ey (u-y e))
+             (define d (dist-2d wx wy ex ey))
+             (define nw (if (and (<= d 6.5) (memq (exact-unit-type e) '(scv probe drone mule)))
+                            (+ wc 1)
+                            wc))
+             (if (< d bd)
+                 (values d ex ey nw)
+                 (values bd bx by nw))))
+         (define too-close-to-ally-mine?
+           (for/or : Boolean ([pt (in-list claimed)])
+             (< (dist-2d wx wy (car pt) (cdr pt)) WIDOW-MINE-MIN-STAGGER-SPACING)))
+         (cond
+           [(and (> near-d 8.0)
+                 (<= near-d WIDOW-MINE-BURROW-ENEMY-RANGE)
+                 (< near-workers 2)
+                 too-close-to-ally-mine?)
+            (define slot (find-staggered-widow-mine-slot wx wy nex ney idx claimed))
+            (values (cons (unit-mode-directive wtag wt 'move 'move 16 0
+                                               (car slot) (cdr slot)
+                                               'widow-mine-stagger-grid-slot)
+                          acc)
+                    (cons slot claimed))]
+           [else
+            (define d (evaluate-widow-mine-mode wm ally-units enemy-units
+                                                #:tracker tr
+                                                #:current-frame current-frame
+                                                #:defensive-anchors anchors))
+            (if d
+                (values (cons d acc) (cons (cons wx wy) claimed))
+                (values acc claimed))])])))
+  (reverse rev-dirs))
 
 (: plan-widow-mine-modes
    (->* ((Listof Any) (Listof Any))

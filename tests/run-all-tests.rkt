@@ -2812,23 +2812,23 @@
      (make-macro-world-state
       #:race 'Zerg
       #:enemy-race 'Terran
-      #:frame 3600
+      #:frame 5800
       #:minerals 150
       #:gas 100
-      #:supply-used 38
-      #:supply-cap 46
-      #:workers 28
+      #:supply-used 46
+      #:supply-cap 54
+      #:workers 32
       #:active-bases 3
-      #:ready-building-counts (hasheq 'hatchery 3 'spawning-pool 1 'extractor 1)
-      #:total-building-counts (hasheq 'hatchery 3 'spawning-pool 1 'extractor 1 'roach-warren 1)
-      #:unit-counts (hasheq 'drone 28 'queen 2 'zergling 4 'overlord 4)
+      #:ready-building-counts (hasheq 'hatchery 3 'spawning-pool 1 'extractor 2)
+      #:total-building-counts (hasheq 'hatchery 3 'spawning-pool 1 'extractor 2 'baneling-nest 1)
+      #:unit-counts (hasheq 'drone 32 'queen 2 'zergling 4 'overlord 5)
       #:researched-upgrades '(metabolic-boost))))
-  (assert-true! (memq 'roach-warren (dynamic-macro-plan-in-progress-syms z-parallel-plan))
-                "synthesize-dynamic-macro-plan must track in-progress Roach Warren in in-progress-syms")
-  (assert-true! (hash-has-key? (dynamic-macro-plan-translated-next-actions z-parallel-plan) 'baneling-nest)
-                "While Roach Warren is in-progress, parallel Baneling Nest goal must be actionable in translated-next-actions")
+  (assert-true! (memq 'baneling-nest (dynamic-macro-plan-in-progress-syms z-parallel-plan))
+                "synthesize-dynamic-macro-plan must track in-progress Baneling Nest in in-progress-syms")
+  (assert-true! (hash-has-key? (dynamic-macro-plan-translated-next-actions z-parallel-plan) 'lair)
+                "While Baneling Nest is in-progress, parallel Lair goal must be actionable in translated-next-actions")
   (assert-true! (hash-has-key? (dynamic-macro-plan-translated-next-actions z-parallel-plan) 'queen)
-                "While Roach Warren is in-progress, parallel 3rd Queen goal must be actionable in translated-next-actions")
+                "While Baneling Nest is in-progress, parallel 3rd Queen goal must be actionable in translated-next-actions")
   (define t-detect-plan
     (synthesize-dynamic-macro-plan
      (make-macro-world-state
@@ -9721,11 +9721,11 @@
   (assert-true! (and (pro-bo-goal? brain-clock-bo-g)
                      (> (pro-bo-goal-target-sec brain-clock-bo-g) 0.0)))
 
-  ;; Minute 5 of ZvT uses fractional SupplyCurvePoint (44.5 . 23.5) -> rounds 23.5 army to 24
+  ;; Minute 5 of ZvT uses SupplyCurvePoint (46.0 . 22.0) -> 22 army supply
   (define-values (zvt-m5-w zvt-m5-a)
     (pro-supply-curve-target 'Zerg 'Terran (exact-round (* 270.0 22.4)) 3))
   (assert-eq! zvt-m5-w 66)
-  (assert-eq! zvt-m5-a 24)
+  (assert-eq! zvt-m5-a 22)
   (define-values (zvt-m7-w zvt-m7-a)
     (pro-supply-curve-target 'Zerg 'Terran (exact-round (* 390.0 22.4)) 3))
   (assert-true! (>= zvt-m7-w 66))

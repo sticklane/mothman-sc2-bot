@@ -187,6 +187,8 @@
 
   ;; Single-Transport & Fleet Planners
   evaluate-save-pickup
+  evaluate-warp-prism-backswing-juggle
+  plan-warp-prism-ht-storm-bus
   evaluate-transport-drop
   evaluate-warp-prism-phasing
   evaluate-transport-micro
@@ -447,6 +449,49 @@
    (make-hasheqv)
    (make-hasheqv)
    (make-hasheqv)))
+
+;; Zero-ABI-change weak side-tables on `transport-tracker` for:
+;;   1. Weapon-backswing Prism juggle (`tr-tag -> ready-unload-frame` & `last-backswing-unload-frame`)
+;;   2. Anti-Ghost/Viper HT Storm-Bus (`ht-tag -> drop-frame` & `tr-tag -> active-bus?`)
+(define *backswing-redrop-table* : (HashTable transport-tracker (Mutable-HashTable Integer Integer))
+  ((inst make-weak-hasheq transport-tracker (Mutable-HashTable Integer Integer))))
+
+(: get-backswing-redrop-ht (-> transport-tracker (Mutable-HashTable Integer Integer)))
+(define (get-backswing-redrop-ht tr)
+  (or (hash-ref *backswing-redrop-table* tr (lambda () #f))
+      (let ([ht : (Mutable-HashTable Integer Integer) (make-hasheqv)])
+        (hash-set! *backswing-redrop-table* tr ht)
+        ht)))
+
+(define *backswing-last-unload-table* : (HashTable transport-tracker (Mutable-HashTable Integer Integer))
+  ((inst make-weak-hasheq transport-tracker (Mutable-HashTable Integer Integer))))
+
+(: get-backswing-last-unload-ht (-> transport-tracker (Mutable-HashTable Integer Integer)))
+(define (get-backswing-last-unload-ht tr)
+  (or (hash-ref *backswing-last-unload-table* tr (lambda () #f))
+      (let ([ht : (Mutable-HashTable Integer Integer) (make-hasheqv)])
+        (hash-set! *backswing-last-unload-table* tr ht)
+        ht)))
+
+(define *storm-bus-drop-table* : (HashTable transport-tracker (Mutable-HashTable Integer Integer))
+  ((inst make-weak-hasheq transport-tracker (Mutable-HashTable Integer Integer))))
+
+(: get-storm-bus-drop-ht (-> transport-tracker (Mutable-HashTable Integer Integer)))
+(define (get-storm-bus-drop-ht tr)
+  (or (hash-ref *storm-bus-drop-table* tr (lambda () #f))
+      (let ([ht : (Mutable-HashTable Integer Integer) (make-hasheqv)])
+        (hash-set! *storm-bus-drop-table* tr ht)
+        ht)))
+
+(define *storm-bus-prism-table* : (HashTable transport-tracker (Mutable-HashTable Integer Integer))
+  ((inst make-weak-hasheq transport-tracker (Mutable-HashTable Integer Integer))))
+
+(: get-storm-bus-prism-ht (-> transport-tracker (Mutable-HashTable Integer Integer)))
+(define (get-storm-bus-prism-ht tr)
+  (or (hash-ref *storm-bus-prism-table* tr (lambda () #f))
+      (let ([ht : (Mutable-HashTable Integer Integer) (make-hasheqv)])
+        (hash-set! *storm-bus-prism-table* tr ht)
+        ht)))
 
 ;; Records a transport Load (`MedivacLoad` / `WarpPrismLoad` / `3668`) frame.
 (: transport-tracker-record-load! (-> transport-tracker Integer Integer Void))
@@ -984,6 +1029,25 @@
     [(dyn-hash-has-key? u 'cooldown)
      (<= (safe-exact-int (dyn-hash-ref u 'cooldown 0) 0) 0)]
     [else #t]))
+
+(: u-weapon-cooldown-frames (-> Any Integer))
+(define (u-weapon-cooldown-frames u)
+  (cond
+    [(not (hash? u)) 0]
+    [else
+     (define raw
+       (if (dyn-hash-has-key? u 'weapon-cooldown)
+           (dyn-hash-ref u 'weapon-cooldown 0.0)
+           (dyn-hash-ref u 'weapon_cooldown 0.0)))
+     (if (and (real? raw) (< 0.0 raw +inf.0))
+         (exact-round (exact->inexact raw))
+         0)]))
+
+(: u-energy-val (-> Any Float))
+(define (u-energy-val u)
+  (if (hash? u)
+      (max 0.0 (safe-finite-real (dyn-hash-ref u 'energy 0.0) 0.0))
+      0.0))
 
 (: clamp-playable-pt (-> Real Real point2d))
 (define (clamp-playable-pt x y)
@@ -1529,6 +1593,110 @@
                        (values a sc)
                        (values best best-sc)))))))]))
 
+;; Zero-DPS-Loss Weapon-Backswing WarpPrism Juggle:
+;; Schedules frame-exact pickup (`3668`) for `8-14f` (-> `913` unload on cooldown reset)
+;; when an `immortal`, `archon`, or `colossus` within `5.0t` of an unphased `warp-prism`
+;; has `weapon-cooldown >= 10` AND incoming projectile/Corrosive-Bile threat or `ehp-ratio <= 0.75`.
+(: evaluate-warp-prism-backswing-juggle
+   (->* (Any (Listof Any) (Listof Any))
+        (#:tracker (Option transport-tracker)
+         #:current-frame Integer
+         #:danger-zones (Listof danger-zone)
+         #:effects (Listof Any))
+        (Option transport-directive)))
+(define (evaluate-warp-prism-backswing-juggle
+         tr-u ally-units enemy-units
+         #:tracker [tr #f]
+         #:current-frame [current-frame 0]
+         #:danger-zones [explicit-zones '()]
+         #:effects [effects '()])
+  (define tr-sym (exact-unit-type tr-u))
+  (define tr-tag (u-tag tr-u))
+  (cond
+    [(or (not (u-alive? tr-u))
+         (<= tr-tag 0)
+         (not (eq? tr-sym 'warp-prism))
+         (< (u-hp-ratio tr-u) EMERGENCY-DUMP-HP-RATIO))
+     #f]
+    [else
+     (define zones
+       (if (null? effects)
+           explicit-zones
+           (append explicit-zones (collect-active-danger-zones enemy-units effects current-frame))))
+     (define cargo-used (u-cargo-space-taken tr-u))
+     (define cargo-free (max 0 (- TRANSPORT-MAX-CARGO-CAPACITY cargo-used)))
+     (define carried-tags (extract-passenger-tags tr-u))
+     (define load-cd-ok?
+       (or (not tr)
+           (= (transport-tracker-load-cooldown tr tr-tag current-frame) 0)
+           (let ([last-bs-u (hash-ref (get-backswing-last-unload-ht tr) tr-tag (lambda () #f))])
+             (and last-bs-u (>= (- current-frame last-bs-u) 10)))))
+     (cond
+       [(or (<= cargo-free 0) (not load-cd-ok?)) #f]
+       [else
+        (define tx (u-x tr-u))
+        (define ty (u-y tr-u))
+        (define-values (best-u best-wcd _best-sc)
+          (for/fold ([bu : (Option Any) #f]
+                     [bwcd : Integer 0]
+                     [bsc : Float 0.0])
+                    ([a (in-list ally-units)])
+            (define ut (exact-unit-type a))
+            (define atag (u-tag a))
+            (cond
+              [(or (<= atag 0)
+                   (= atag tr-tag)
+                   (memv atag carried-tags)
+                   (not (memq ut '(immortal archon colossus)))
+                   (not (u-alive? a))
+                   (not (u-completed? a))
+                   (u-channeling-protected-order? a)
+                   (> (unit-cargo-size ut) cargo-free))
+               (values bu bwcd bsc)]
+              [else
+               (define ax (u-x a))
+               (define ay (u-y a))
+               (define d (dist-2d tx ty ax ay))
+               (define wcd (u-weapon-cooldown-frames a))
+               (cond
+                 ;; Strict Zero-DPS-Loss Guard: never scoop when weapon is ready (`wcd < 10`)!
+                 [(or (> d WARP-PRISM-PICKUP-RANGE) (< wcd 10))
+                  (values bu bwcd bsc)]
+                 [else
+                  (define ehp-rat (u-hp-ratio a))
+                  (define in-bile-or-aoe? (point-in-danger-zones? ax ay zones 0.65))
+                  (define proj-threat?
+                    (or in-bile-or-aoe?
+                        (eq? (dyn-hash-ref a 'incoming-projectile? #f) #t)
+                        (eq? (dyn-hash-ref a 'incoming-volley? #f) #t)
+                        (eq? (dyn-hash-ref a 'corrosive-bile-targeted? #f) #t)))
+                  (define bruised-under-fire?
+                    (and (<= ehp-rat 0.75)
+                         (>= (count-attackers-in-range a enemy-units) 1)))
+                  (if (or proj-threat? bruised-under-fire?)
+                      (let ([sc (+ (if in-bile-or-aoe? 800.0 0.0)
+                                   (if proj-threat? 400.0 0.0)
+                                   (* 300.0 (- 1.0 ehp-rat))
+                                   (exact->inexact wcd))])
+                        (if (> sc bsc)
+                            (values a wcd sc)
+                            (values bu bwcd bsc)))
+                      (values bu bwcd bsc))])])))
+        (cond
+          [(not best-u) #f]
+          [else
+           (define vtag (u-tag best-u))
+           (define vx (u-x best-u))
+           (define vy (u-y best-u))
+           (define juggle-dwell (max 8 (min 14 (- best-wcd 1))))
+           (when tr
+             (hash-set! (get-backswing-redrop-ht tr) tr-tag (+ current-frame juggle-dwell))
+             (transport-tracker-record-pickup! tr tr-tag vtag current-frame)
+             (transport-tracker-record-load! tr tr-tag current-frame))
+           (transport-directive tr-tag 'warp-prism 'load-unit 'load-transport
+                                LOAD-TRANSPORT-ABILITY-ID vtag (list vtag) vx vy
+                                'warp-prism-weapon-backswing-pickup)])])]))
+
 (: evaluate-save-pickup/zones
    (-> Any (Listof Any) (Listof Any) (Option transport-tracker) Integer (Listof danger-zone)
        (Option transport-directive)))
@@ -1540,7 +1708,12 @@
     [else
      (define-values (victim reason) (find-save-pickup-target tr-u tr-sym ally-units enemy-units zones))
      (cond
-       [(not victim) #f]
+       [(not victim)
+        (if (eq? tr-sym 'warp-prism)
+            (evaluate-warp-prism-backswing-juggle
+             tr-u ally-units enemy-units
+             #:tracker tr #:current-frame current-frame #:danger-zones zones)
+            #f)]
        [(eq? tr-sym 'warp-prism-phasing)
         (cond
           [(not (prism-can-unphase? tr tr-tag current-frame)) #f]
@@ -2189,8 +2362,39 @@
      (define can-unload?
        (and (not already-unloading?)
             (or (= unload-cd 0) (>= carry-dwell STUCK-CARGO-CEILING-FRAMES))))
+     (define backswing-ready-f : (Option Integer)
+       (and tr
+            (eq? tr-sym 'warp-prism)
+            (hash-ref (get-backswing-redrop-ht tr) tr-tag (lambda () #f))))
+     (define storm-bus-hold? : Boolean
+       (and tr
+            (eq? tr-sym 'warp-prism)
+            (> (hash-ref (get-storm-bus-prism-ht tr) tr-tag (lambda () 0)) 0)))
 
      (cond
+       ;; 0a. Active Storm-Bus staging hold: keep Storm-ready HTs safely aboard outside Ghost EMP threat!
+       [(and storm-bus-hold? (>= hp-rat EMERGENCY-DUMP-HP-RATIO))
+        #f]
+
+       ;; 0a2. Frame-exact Weapon-Backswing Juggle (`8-14f` carry -> instant `913` unload on cooldown reset!)
+       [(and backswing-ready-f (not already-unloading?))
+        (if (>= current-frame backswing-ready-f)
+            (begin
+              (when tr
+                (hash-remove! (get-backswing-redrop-ht tr) tr-tag)
+                (hash-set! (get-backswing-last-unload-ht tr) tr-tag current-frame)
+                (transport-tracker-record-unload! tr tr-tag current-frame))
+              (if pos-safe?
+                  (transport-directive tr-tag 'warp-prism 'transport-drop-point 'unload-all-at
+                                       WARP-PRISM-UNLOAD-ALL-AT-ABILITY-ID 0 ptags tx ty
+                                       'warp-prism-backswing-cooldown-redrop)
+                  (transport-directive tr-tag 'warp-prism 'transport-drop-point 'unload-all-at
+                                       WARP-PRISM-UNLOAD-ALL-AT-ABILITY-ID 0 ptags sx sy
+                                       'warp-prism-backswing-cooldown-redrop)))
+            (transport-directive tr-tag 'warp-prism 'hold-and-reposition 'move
+                                 16 tr-tag ptags (if pos-safe? tx sx) (if pos-safe? ty sy)
+                                 'warp-prism-backswing-dwell-hold))]
+
        ;; 0. Offensive mineral-line drop transit & reliable unload with hard 7.5t static-AA
        ;;    (Spore Crawler / Missile Turret / Photon Cannon) avoidance ring!
        ;;    Never fly over or unload inside 7.5t of static AA (except <25% emergency dump);
@@ -3594,6 +3798,253 @@
         [else #f]))
     (if dir (cons dir acc) acc)))
 
+;; Protected Speed-Prism HT Storm-Bus:
+;; When `enemy-ghosts >= 2` or `enemy-vipers >= 2`, stages 1 unphased Warp Prism `6.0t` behind
+;; the main army concave (outside `11.5t` Ghost EMP threat) carrying up to `2` High Templars
+;; (`>= 75e`), executing `drop -> instant psi-storm (1036) -> 14f re-pickup`.
+;; Main-Army Negative Guards:
+;;   1) Requires `>= 3` main ground combat allies (never hijacks solo retreats or empty fields).
+;;   2) Pre-loads ONLY Storm-ready HTs (`energy >= 75.0`), never kidnapping retreating dry casters!
+(: plan-warp-prism-ht-storm-bus
+   (->* ((Listof Any) (Listof Any))
+        (#:tracker (Option transport-tracker)
+         #:current-frame Integer
+         #:home-x Real
+         #:home-y Real
+         #:danger-zones (Listof danger-zone)
+         #:enemy-ghost-count (Option Integer)
+         #:enemy-viper-count (Option Integer))
+        (Option transport-directive)))
+(define (plan-warp-prism-ht-storm-bus
+         ally-units enemy-units
+         #:tracker [tr #f]
+         #:current-frame [current-frame 0]
+         #:home-x [home-x SC2-DEFAULT-HOME-BASE-X]
+         #:home-y [home-y SC2-DEFAULT-HOME-BASE-Y]
+         #:danger-zones [zones '()]
+         #:enemy-ghost-count [explicit-ghosts #f]
+         #:enemy-viper-count [explicit-vipers #f])
+  (define ghost-enemies : (Listof Any)
+    (for/list : (Listof Any) ([e (in-list enemy-units)]
+                              #:when (and (u-alive? e) (eq? (exact-unit-type e) 'ghost)))
+      e))
+  (define ghost-cnt : Integer
+    (or explicit-ghosts (length ghost-enemies)))
+  (define viper-cnt : Integer
+    (or explicit-vipers
+        (for/sum : Integer ([e (in-list enemy-units)]
+                            #:when (and (u-alive? e) (eq? (exact-unit-type e) 'viper)))
+          1)))
+  (cond
+    [(not (or (>= ghost-cnt 2) (>= viper-cnt 2)))
+     (when tr (hash-clear! (get-storm-bus-prism-ht tr)))
+     #f]
+    [else
+     ;; Main-Army Negative Guard #1: Require >= 3 non-HT, non-worker friendly ground combat units
+     (define-values (main-cnt main-sx main-sy)
+       (for/fold ([n : Integer 0] [sx : Float 0.0] [sy : Float 0.0])
+                 ([a (in-list ally-units)]
+                  #:when (let ([ut (exact-unit-type a)])
+                           (and (u-alive? a)
+                                (not (u-flying? a))
+                                (not (u-structure? a))
+                                (not (memq ut '(scv probe drone mule high-templar larva egg))))))
+         (values (add1 n) (+ sx (u-x a)) (+ sy (u-y a)))))
+     (cond
+       [(< main-cnt 3)
+        (when tr (hash-clear! (get-storm-bus-prism-ht tr)))
+        #f]
+       [else
+        (define front-x (/ main-sx (->float main-cnt)))
+        (define front-y (/ main-sy (->float main-cnt)))
+        (define hx (->float home-x))
+        (define hy (->float home-y))
+        (define candidate-prisms : (Listof Any)
+          (for/list : (Listof Any)
+                    ([a (in-list ally-units)]
+                     #:when (and (u-alive? a)
+                                 (> (u-tag a) 0)
+                                 (eq? (exact-unit-type a) 'warp-prism)
+                                 (>= (u-hp-ratio a) 0.45)
+                                 (<= (dist-2d front-x front-y (u-x a) (u-y a)) 24.0))) ; physics: <= 24.0t army escort reach
+            a))
+        (cond
+          [(null? candidate-prisms)
+           (when tr (hash-clear! (get-storm-bus-prism-ht tr)))
+           #f]
+          [else
+           (define prism
+             (argmin (lambda ([p : Any]) (dist-2d front-x front-y (u-x p) (u-y p)))
+                     candidate-prisms))
+           (define ptag (u-tag prism))
+           (define px (u-x prism))
+           (define py (u-y prism))
+           (define cargo-used (u-cargo-space-taken prism))
+           (define cargo-free (max 0 (- TRANSPORT-MAX-CARGO-CAPACITY cargo-used)))
+           (define ptags (extract-passenger-tags prism))
+           (define ptypes (extract-passenger-types prism))
+           ;; Compute safe rear staging slot `6.0t` behind main concave and `> 11.5t` from visible Ghosts!
+           (define rdx (- hx front-x))
+           (define rdy (- hy front-y))
+           (define rd (max 0.01 (dist-2d 0.0 0.0 rdx rdy)))
+           (define raw-stage-pt
+             (clamp-playable-pt (+ front-x (* 6.0 (/ rdx rd)))
+                                (+ front-y (* 6.0 (/ rdy rd)))))
+           (define-values (stage-x stage-y)
+             (for/fold ([sx0 : Float (point2d-x raw-stage-pt)]
+                        [sy0 : Float (point2d-y raw-stage-pt)])
+                       ([g (in-list ghost-enemies)])
+               (define gx (u-x g))
+               (define gy (u-y g))
+               (define dg (dist-2d sx0 sy0 gx gy))
+               ;; Ghost EMP threat radius = 10.0t cast + 1.5t splash = 11.5t; push to 12.2t safe buffer!
+               (if (<= dg 11.8)
+                   (let* ([vx (- sx0 gx)]
+                          [vy (- sy0 gy)]
+                          [vn (max 0.01 (dist-2d 0.0 0.0 vx vy))]
+                          [pushed (clamp-playable-pt (+ gx (* 12.2 (/ vx vn)))
+                                                     (+ gy (* 12.2 (/ vy vn))))])
+                     (values (point2d-x pushed) (point2d-y pushed)))
+                   (values sx0 sy0))))
+
+           (define drop-ht (if tr (get-storm-bus-drop-ht tr) #f))
+           ;; Priority 1: `14f` Post-Storm Re-Pickup of dropped HTs (or immediate once energy < 75e after casting 1036!)
+           (define repickup-ht : (Option Any)
+             (and (> cargo-free 1)
+                  drop-ht
+                  (for/or : (Option Any) ([a (in-list ally-units)])
+                    (and (u-alive? a)
+                         (eq? (exact-unit-type a) 'high-templar)
+                         (<= (dist-2d px py (u-x a) (u-y a)) 9.5)
+                         (let ([df (hash-ref drop-ht (u-tag a) (lambda () #f))])
+                           (and df
+                                (or (>= (- current-frame df) 14)
+                                    (< (u-energy-val a) 75.0)))) ; sc2-constant: 75e Psi Storm cost
+                         a))))
+           ;; Enemy combat cluster within 13.5t of front concave ready for Storm drop
+           (define storm-cluster-enemies : (Listof Any)
+             (for/list : (Listof Any)
+                       ([e (in-list enemy-units)]
+                        #:when (and (u-alive? e)
+                                    (not (u-structure? e))
+                                    (not (memq (exact-unit-type e) '(scv probe drone mule larva egg interceptor observer overlord)))
+                                    (<= (dist-2d front-x front-y (u-x e) (u-y e)) 13.5)))
+               e))
+           (define has-storm-target-cluster? (>= (length storm-cluster-enemies) 2))
+           (define carrying-ht?
+             (or (not (not (memq 'high-templar ptypes)))
+                 (and tr (> (hash-ref (get-storm-bus-prism-ht tr) ptag (lambda () 0)) 0) (> cargo-used 0))))
+           ;; Main-Army Negative Guard #2: ONLY pre-load Storm-ready (`energy >= 75.0`) non-hallucination HTs!
+           (define preload-ht-cand : (Option Any)
+             (and (< cargo-used 4)
+                  (>= cargo-free 2)
+                  (let ([hts
+                         (for/list : (Listof Any)
+                                   ([a (in-list ally-units)]
+                                    #:when (let ([atag (u-tag a)])
+                                             (and (u-alive? a)
+                                                  (> atag 0)
+                                                  (not (memv atag ptags))
+                                                  (eq? (exact-unit-type a) 'high-templar)
+                                                  (not (eq? (dyn-hash-ref a 'is-hallucination #f) #t))
+                                                  (not (eq? (dyn-hash-ref a 'hallucination #f) #t))
+                                                  (>= (u-energy-val a) 75.0) ; sc2-constant: >= 75e Storm-ready guard
+                                                  (<= (dist-2d front-x front-y (u-x a) (u-y a)) 14.0)
+                                                  (not (and drop-ht
+                                                            (let ([df (hash-ref drop-ht atag (lambda () #f))])
+                                                              (and df (< (- current-frame df) 14))))))))
+                           a)])
+                    (and (pair? hts)
+                         (argmin (lambda ([h : Any]) (dist-2d px py (u-x h) (u-y h))) hts)))))
+           (cond
+             [repickup-ht
+              (define htag (u-tag repickup-ht))
+              (define hx0 (u-x repickup-ht))
+              (define hy0 (u-y repickup-ht))
+              (if (<= (dist-2d px py hx0 hy0) WARP-PRISM-PICKUP-RANGE)
+                  (begin
+                    (when tr
+                      (when drop-ht (hash-remove! drop-ht htag))
+                      (hash-set! (get-storm-bus-prism-ht tr) ptag current-frame)
+                      (transport-tracker-record-pickup! tr ptag htag current-frame)
+                      (transport-tracker-record-load! tr ptag current-frame))
+                    (transport-directive ptag 'warp-prism 'load-unit 'load-transport
+                                         LOAD-TRANSPORT-ABILITY-ID htag (list htag) hx0 hy0
+                                         'storm-bus-post-storm-repickup))
+                  (transport-directive ptag 'warp-prism 'approach-save-pickup 'move
+                                       16 htag (list htag) hx0 hy0
+                                       'storm-bus-approach-post-storm-ht))]
+             [(and carrying-ht? has-storm-target-cluster?)
+              (define ne (->float (length storm-cluster-enemies)))
+              (define ecx (/ (for/fold ([s : Float 0.0]) ([e (in-list storm-cluster-enemies)]) (+ s (u-x e))) ne))
+              (define ecy (/ (for/fold ([s : Float 0.0]) ([e (in-list storm-cluster-enemies)]) (+ s (u-y e))) ne))
+              (define vdx (- stage-x ecx))
+              (define vdy (- stage-y ecy))
+              (define vdn (max 0.01 (dist-2d 0.0 0.0 vdx vdy)))
+              ;; Drop at `8.6t` from target cluster (inside 9.0t Psi Storm cast range), nudged > 11.5t from Ghosts if possible
+              (define base-drop
+                (clamp-playable-pt (+ ecx (* 8.6 (/ vdx vdn)))
+                                   (+ ecy (* 8.6 (/ vdy vdn)))))
+              (define-values (drop-x drop-y)
+                (for/fold ([dx0 : Float (point2d-x base-drop)]
+                           [dy0 : Float (point2d-y base-drop)])
+                          ([g (in-list ghost-enemies)])
+                  (define gx (u-x g))
+                  (define gy (u-y g))
+                  (define dg (dist-2d dx0 dy0 gx gy))
+                  (if (<= dg 11.6)
+                      (let* ([avx (- dx0 gx)]
+                             [avy (- dy0 gy)]
+                             [avn (max 0.01 (dist-2d 0.0 0.0 avx avy))]
+                             [cand (clamp-playable-pt (+ gx (* 11.8 (/ avx avn)))
+                                                      (+ gy (* 11.8 (/ avy avn))))])
+                        (if (<= (dist-2d (point2d-x cand) (point2d-y cand) ecx ecy) 9.0)
+                            (values (point2d-x cand) (point2d-y cand))
+                            (values dx0 dy0)))
+                      (values dx0 dy0))))
+              (cond
+                [(and tr (transport-unload-channel-locked? prism tr ptag current-frame)) #f]
+                [(and (<= (dist-2d px py drop-x drop-y) 2.6)
+                      (not (point-in-danger-zones? drop-x drop-y zones 0.5)))
+                 (when tr
+                   (hash-remove! (get-storm-bus-prism-ht tr) ptag)
+                   (when drop-ht
+                     (for ([ht-id (in-list ptags)])
+                       (hash-set! drop-ht ht-id current-frame)))
+                   (transport-tracker-record-unload! tr ptag current-frame))
+                 (transport-directive ptag 'warp-prism 'transport-drop-point 'unload-all-at
+                                      WARP-PRISM-UNLOAD-ALL-AT-ABILITY-ID 0 ptags drop-x drop-y
+                                      'storm-bus-drop-for-psi-storm)]
+                [else
+                 (when tr (hash-set! (get-storm-bus-prism-ht tr) ptag current-frame))
+                 (transport-directive ptag 'warp-prism 'move-to-drop 'move
+                                      16 ptag ptags drop-x drop-y
+                                      'storm-bus-approach-drop-point)])]
+             [preload-ht-cand
+              (define htag (u-tag preload-ht-cand))
+              (define hx0 (u-x preload-ht-cand))
+              (define hy0 (u-y preload-ht-cand))
+              (when tr (hash-set! (get-storm-bus-prism-ht tr) ptag current-frame))
+              (if (<= (dist-2d px py hx0 hy0) WARP-PRISM-PICKUP-RANGE)
+                  (begin
+                    (when tr
+                      (transport-tracker-record-pickup! tr ptag htag current-frame)
+                      (transport-tracker-record-load! tr ptag current-frame))
+                    (transport-directive ptag 'warp-prism 'load-unit 'load-transport
+                                         LOAD-TRANSPORT-ABILITY-ID htag (list htag) hx0 hy0
+                                         'storm-bus-preload-ht))
+                  (transport-directive ptag 'warp-prism 'approach-save-pickup 'move
+                                       16 htag (list htag) hx0 hy0
+                                       'storm-bus-approach-ht))]
+             [carrying-ht?
+              (when tr (hash-set! (get-storm-bus-prism-ht tr) ptag current-frame))
+              (transport-directive ptag 'warp-prism 'hold-and-reposition 'move
+                                   16 ptag ptags stage-x stage-y
+                                   'storm-bus-stage-behind-concave)]
+             [else
+              (when tr (hash-remove! (get-storm-bus-prism-ht tr) ptag))
+              #f])])])]))
+
 ;; =============================================================================
 ;; 6. Unified Single-Transport, Fleet & S-Expression Orchestrator
 ;; =============================================================================
@@ -3794,9 +4245,22 @@
               (define recent-load? : Boolean
                 (let ([last-l (hash-ref (transport-tracker-transport-last-load tr) at-tag (lambda () #f))])
                   (and last-l (<= (- current-frame last-l) 240))))
-              (define active-evac-dir : (Option transport-directive)
+              (define storm-bus-dir : (Option transport-directive)
                 (if (and (not cliff-dir)
                          (not emergency-dump-needed?)
+                         (eq? at-sym 'warp-prism))
+                    (let ([sb (plan-warp-prism-ht-storm-bus
+                               ally-units enemy-units
+                               #:tracker tr #:current-frame current-frame
+                               #:home-x home-x #:home-y home-y
+                               #:danger-zones zones)])
+                      (and sb (= (transport-directive-transport-tag sb) at-tag) sb))
+                    #f))
+              (define active-evac-dir : (Option transport-directive)
+                (if (and (not cliff-dir)
+                         (not storm-bus-dir)
+                         (not emergency-dump-needed?)
+                         (not (hash-has-key? (get-backswing-redrop-ht tr) at-tag))
                          (not (and (> a-cargo 0)
                                    (transport-unload-channel-locked? a tr at-tag current-frame)))
                          raid-context?
@@ -3811,6 +4275,7 @@
                     #f))
               (define d
                 (or cliff-dir
+                    storm-bus-dir
                     active-evac-dir
                     (evaluate-transport-micro/zones a ally-units enemy-units
                                                     tr current-frame home-x home-y

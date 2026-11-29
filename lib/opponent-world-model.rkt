@@ -28,7 +28,23 @@
          racket/flonum
          racket/set
          racket/string
-         "sc2-game-constants.rkt")
+         "sc2-game-constants.rkt"
+         (only-in "perception/frame-perception.rkt"
+                  frame-perception?
+                  frame-perception-enemy-near-th-38?
+                  fp-ally-army-supply
+                  fp-ally-combat-centroid)
+         (only-in "plan/pro-curves.rkt"
+                  lookup-pro-matchup-curve
+                  pro-matchup-curve-nat-sec
+                  pro-matchup-curve-third-sec)
+         (only-in "plan/pro-scenario-buckets.rkt"
+                  pro-scenario-matchup-key
+                  infer-owm-scenario-weights
+                  pro-scenario-blended-target
+                  pro-scenario-blended-band
+                  select-committed-scenario-regime
+                  owm-detect-scenario-anomaly))
 
 (provide (struct-out tracked-enemy-unit)
          (struct-out tracked-enemy-bldg)
@@ -55,6 +71,17 @@
          owm-belief-telemetry-snapshot
          (struct-out owm-control-signals)
          owm-build-control-signals
+         owm-calibrated-upgrades
+         owm-calibrated-unit-counts
+         owm-tech-posterior-entropy
+         owm-offensive-map-pin?
+         owm-scenario-weights
+         owm-scenario-anomaly
+         owm-committed-scenario-regime
+         owm-enemy-remaining-mining-value
+         owm-economic-horizon-ratio
+         owm-anti-counter-t3-recommendation
+         ally-sees-point?
          make-opponent-world-model
          reset-opponent-world-model!
          free-summon-unit-sym?
@@ -567,33 +594,44 @@
     [(dark-templar) '(gateway cybernetics-core twilight-council dark-shrine assimilator)]
     [else '()]))
 
-;; Empirically calibrated pro happy-path base schedule (22.4 loops/sec):
+;; Empirically calibrated pro happy-path base schedule (22.4 loops/sec) derived
+;; directly from `lib/plan/pro-curves.rkt` for `(enemy-race, our-race)`:
 ;; Past these deadlines, a rational macro player has STARTED their 2nd..6th base.
-;; If they have NOT, they are deviating from the happy path to invest in Army / Tech!
-(define (happy-path-expected-bases enemy-race frame)
+;; Using matchup-exact pro curves prevents false early PvP `stopped-expanding?`
+;; alarms (PvP pro median natural = 194.2s) while catching 2-base all-ins 90s+
+;; earlier in PvZ/PvT/TvZ (pro median 3rd = 235.8s..257.1s).
+(define (happy-path-expected-bases enemy-race frame [our-race #f])
   (define sec (/ (exact->inexact (max 0 frame)) 22.4))
-  (case enemy-race
-    [(Zerg)
-     (cond [(>= sec 720.0) 6]
-           [(>= sec 570.0) 5]
-           [(>= sec 420.0) 4]
-           [(>= sec 215.0) 3]
-           [(>= sec 78.0)  2]
-           [else           1])]
-    [(Protoss)
-     (cond [(>= sec 840.0) 6]
-           [(>= sec 690.0) 5]
-           [(>= sec 540.0) 4]
-           [(>= sec 355.0) 3]
-           [(>= sec 120.0) 2]
-           [else           1])]
-    [else ; Terran / Unknown
-     (cond [(>= sec 870.0) 6]
-           [(>= sec 720.0) 5]
-           [(>= sec 570.0) 4]
-           [(>= sec 375.0) 3]
-           [(>= sec 135.0) 2]
-           [else           1])]))
+  (define matchup-known?
+    (and (memq enemy-race '(Protoss Terran Zerg))
+         (memq our-race '(Protoss Terran Zerg))))
+  (define-values (nat-dl third-dl)
+    (cond
+      [matchup-known?
+       (define c (lookup-pro-matchup-curve enemy-race our-race))
+       (define raw-3rd (+ (pro-matchup-curve-third-sec c) 15.0)) ; pro-data: median 3rd + 15s variance
+       (values (+ (pro-matchup-curve-nat-sec c) 5.0) ; pro-data: median nat + 5s variance
+               (case enemy-race
+                 [(Protoss) (min 355.0 raw-3rd)]
+                 [(Terran)  (min 375.0 raw-3rd)]
+                 [else      (min 215.0 raw-3rd)]))]
+      [else
+       (case enemy-race
+         [(Zerg)    (values 78.0 215.0)]
+         [(Protoss) (values 120.0 355.0)]
+         [else      (values 135.0 375.0)])]))
+  (define-values (fourth-dl fifth-dl sixth-dl)
+    (case enemy-race
+      [(Zerg)    (values (max 420.0 (+ third-dl 90.0)) 570.0 720.0)]
+      [(Protoss) (values (max 540.0 (+ third-dl 90.0)) 690.0 840.0)]
+      [else      (values (max 570.0 (+ third-dl 90.0)) 720.0 870.0)]))
+  (cond
+    [(>= sec sixth-dl)  6]
+    [(>= sec fifth-dl)  5]
+    [(>= sec fourth-dl) 4]
+    [(>= sec third-dl)  3]
+    [(>= sec nat-dl)    2]
+    [else               1]))
 
 ;; -----------------------------------------------------------------------------
 ;; 3. Cumulative Resource Integrator (No Worker Visibility Required!)
@@ -791,10 +829,34 @@
   (define dy (- (exact->inexact y1) (exact->inexact y2)))
   (+ (* dx dx) (* dy dy)))
 
-(define (ally-sees-point? ally-units px py [r2 81.0])
+;; Cliff-elevation & unit-sight gated visibility check:
+;; Ground units at lower elevation (`u-z < pad-z - 0.5`) CANNOT see up SC2 cliffs
+;; to sight-clear high-ground expansion pads, and explicit unit `'sight-range` caps `r2`.
+(define (ally-unit-flying-for-sight? u)
+  (or (eq? (hash-ref u 'flying #f) #t)
+      (eq? (hash-ref u 'flying? #f) #t)
+      (eq? (hash-ref u 'is-flying #f) #t)
+      (eq? (hash-ref u 'is-flying? #f) #t)
+      (sc2-unit-is-flying-sym? (unit-type-sym u))))
+
+(define (ally-sees-point? ally-units px py [r2 81.0] [pad-z #f])
+  (define max-r2 (exact->inexact r2))
   (for/or ([u (in-list ally-units)])
     (and (hash? u)
-         (<= (dist2 (hash-ref u 'x -999.0) (hash-ref u 'y -999.0) px py) r2))))
+         (let* ([fly? (ally-unit-flying-for-sight? u)]
+                [uz (hash-ref u 'z #f)]
+                [elev-ok?
+                 (or fly?
+                     (not (real? pad-z))
+                     (not (real? uz))
+                     (>= (exact->inexact uz) (- (exact->inexact pad-z) 0.5)))]
+                [sr (hash-ref u 'sight-range #f)]
+                [eff-r2
+                 (if (and (real? sr) (> sr 0.0))
+                     (min max-r2 (* (exact->inexact sr) (exact->inexact sr)))
+                     max-r2)])
+           (and elev-ok?
+                (<= (dist2 (hash-ref u 'x -999.0) (hash-ref u 'y -999.0) px py) eff-r2))))))
 
 (define (step-opponent-world-model! owm raw-obs)
   (define obs (if (hash? raw-obs) raw-obs (hash)))
@@ -1465,6 +1527,23 @@
   (define rush-posterior-floor (if early-worker-rush-active? 0.91 0.0))
 
   ;; Step E: Update 3-State Expansion Pad Belief (`Confirmed-Base` | `Confirmed-Empty` | `Unscouted`)
+  (define terrain-height-fn
+    (let ([fn (hash-ref obs 'terrain-height-fn #f)])
+      (and (procedure? fn) fn)))
+  (define pad-elev-ht
+    (let ([ht (hash-ref obs 'pad-elevations #f)])
+      (and (hash? ht) ht)))
+  (define enemy-main-z (hash-ref obs 'enemy-z (hash-ref obs 'enemy-main-z #f)))
+  (define (resolve-pad-z px py [label #f])
+    (cond
+      [(and label pad-elev-ht (real? (hash-ref pad-elev-ht label #f)))
+       (exact->inexact (hash-ref pad-elev-ht label))]
+      [(and (eq? label 'enemy-main) (real? enemy-main-z))
+       (exact->inexact enemy-main-z)]
+      [terrain-height-fn
+       (let ([hz (terrain-height-fn px py)])
+         (and (real? hz) (exact->inexact hz)))]
+      [else #f]))
   (define th-bldgs
     (for/list ([rec (in-hash-values known-bldgs)]
                #:when (and (hash-has-key? TOWNHALL-SYM-SET (tracked-enemy-bldg-canon-type rec))
@@ -1474,6 +1553,8 @@
   (for ([pd (in-list (opponent-world-model-pads owm))])
     (define px (pad-belief-entry-x pd))
     (define py (pad-belief-entry-y pd))
+    (define plabel (pad-belief-entry-label pd))
+    (define pz (resolve-pad-z px py plabel))
     (define matching-th
       (for/first ([th (in-list th-bldgs)]
                   #:when (<= (dist2 (tracked-enemy-bldg-x th) (tracked-enemy-bldg-y th) px py) 169.0))
@@ -1483,15 +1564,15 @@
        (set-pad-belief-entry-state! pd 'confirmed-base)
        (set-pad-belief-entry-base-tag! pd (tracked-enemy-bldg-tag matching-th))
        (set-pad-belief-entry-last-seen-frame! pd frame)]
-      [(eq? (pad-belief-entry-label pd) 'enemy-main)
+      [(eq? plabel 'enemy-main)
        ;; Enemy main TownHall exists at frame 0 unless sight-cleared empty!
-       (if (ally-sees-point? ally-units px py 90.25)
+       (if (ally-sees-point? ally-units px py 90.25 pz)
            (begin
              (set-pad-belief-entry-state! pd 'confirmed-empty)
              (set-pad-belief-entry-last-cleared-frame! pd frame))
            (when (not (eq? (pad-belief-entry-state pd) 'confirmed-empty))
              (set-pad-belief-entry-state! pd 'confirmed-base)))]
-      [(ally-sees-point? ally-units px py 90.25)
+      [(ally-sees-point? ally-units px py 90.25 pz)
        (set-pad-belief-entry-state! pd 'confirmed-empty)
        (set-pad-belief-entry-base-tag! pd #f)
        (set-pad-belief-entry-last-cleared-frame! pd frame)]
@@ -1518,8 +1599,8 @@
                                  (real? (hash-ref ef 'y #f))))
             (cons (exact->inexact (hash-ref ef 'x)) (exact->inexact (hash-ref ef 'y))))
           '())))
-  (define (ally-or-scan-sees-point? px py r2)
-    (or (ally-sees-point? ally-units px py r2)
+  (define (ally-or-scan-sees-point? px py r2 [pz #f])
+    (or (ally-sees-point? ally-units px py r2 (or pz (resolve-pad-z px py #f)))
         (for/or ([sp (in-list scanner-sweep-pts)])
           (<= (dist2 (car sp) (cdr sp) px py) 169.0))))
   (define (visible-enemy-th-near? px py r2)
@@ -1528,14 +1609,15 @@
   (for ([rp (in-list cur-ring-pads)])
     (define px (vector-ref rp 0))
     (define py (vector-ref rp 1))
+    (define r-pz (if (>= (vector-length rp) 7) (vector-ref rp 6) (resolve-pad-z px py #f)))
     (define vis-th? (visible-enemy-th-near? px py 100.0))
     (define tracked-th
       (and (not vis-th?)
            (for/first ([th (in-list th-bldgs)]
                        #:when (<= (dist2 (tracked-enemy-bldg-x th) (tracked-enemy-bldg-y th) px py) 100.0))
              th)))
-    (define visited-now? (ally-or-scan-sees-point? px py 144.0))
-    (define cleared-now? (and (not vis-th?) (ally-or-scan-sees-point? px py 100.0)))
+    (define visited-now? (ally-or-scan-sees-point? px py 144.0 r-pz))
+    (define cleared-now? (and (not vis-th?) (ally-or-scan-sees-point? px py 100.0 r-pz)))
     (when (or visited-now? vis-th?)
       (vector-set! rp 2 frame))
     (cond
@@ -1605,7 +1687,12 @@
           dedup-exp-th-ready-frames))
   (define confirmed-bases
     (max 1 (length confirmed-enemy-base-pts)))
-  (define happy-bases (happy-path-expected-bases erace frame))
+  (define our-race-obs
+    (let ([r (or (hash-ref obs 'actual-race #f)
+                 (hash-ref obs 'our-race #f)
+                 (hash-ref obs 'race #f))])
+      (and (memq r '(Protoss Terran Zerg)) r)))
+  (define happy-bases (happy-path-expected-bases erace frame our-race-obs))
 
   ;; Check whether next expected pad (`natural` or `third`) was recently confirmed empty vs unscouted!
   (define pads (opponent-world-model-pads owm))
@@ -2358,9 +2445,26 @@
 
   ;; Imminent reachable supply (`within 18s` of our bases):
   ;; Known reachable tags + fraction of unseen army when opponent stopped expanding or mid-map is unscouted!
+  ;; Also credit captured Xel'Naga Watchtowers (`tid=149`, 22.0t vision radius when an ally ground unit holds <= 2.75t).
   (define mid-x (* 0.5 (+ nat-x enemy-nat-x)))
   (define mid-y (* 0.5 (+ nat-y enemy-nat-y)))
-  (define mid-map-clear? (ally-sees-point? ally-units mid-x mid-y 225.0))
+  (define watchtower-sees-mid?
+    (let ([nus (hash-ref obs 'neutral-units (hash-ref obs 'watchtowers '()))])
+      (and (list? nus)
+           (for/or ([nu (in-list nus)])
+             (and (hash? nu)
+                  (or (memq (unit-type-sym nu) '(xelnaga-tower xel-naga-tower watchtower))
+                      (equal? (hash-ref nu 'unit-type-id #f) 149))
+                  (let ([tx (hash-ref nu 'x -999.0)]
+                        [ty (hash-ref nu 'y -999.0)])
+                    (and (<= (dist2 tx ty mid-x mid-y) 484.0) ; physics: 22.0t Watchtower vision radius^2
+                         (for/or ([au (in-list ally-units)])
+                           (and (hash? au)
+                                (not (ally-unit-flying-for-sight? au))
+                                (<= (dist2 (hash-ref au 'x -999.0) (hash-ref au 'y -999.0) tx ty) 7.5625)))))))))) ; physics: 2.75t Watchtower capture pad^2
+  (define mid-map-clear?
+    (or (ally-sees-point? ally-units mid-x mid-y 225.0)
+        watchtower-sees-mid?))
   (define imm-unseen-sup
     (cond
       [(< frame 2240) 0]
@@ -2663,6 +2767,8 @@
   (hash-set! ring-st 'combat-unit-counts combat-unit-counts-ht)
   (hash-set! ring-st 'owm-upgrades owm-upgrades-list)
   (hash-set! ring-st 'believed-army-val-unweighted believed-army-val-unweighted)
+  (hash-set! ring-st 'enemy-nat-pt (cons enemy-nat-x enemy-nat-y))
+  (hash-set! ring-st 'known-bldg-counts (for/hasheq ([(k v) (in-hash known-bldg-counts-mut)]) (values k v)))
 
   (define ring-snapshot-ht
     (hasheq 'ring-pads
@@ -2680,7 +2786,9 @@
             'prod-counts prod-counts-ht
             'combat-unit-counts combat-unit-counts-ht
             'owm-upgrades owm-upgrades-list
-            'believed-army-val-unweighted believed-army-val-unweighted))
+            'believed-army-val-unweighted believed-army-val-unweighted
+            'enemy-nat-pt (cons enemy-nat-x enemy-nat-y)
+            'known-bldg-counts (for/hasheq ([(k v) (in-hash known-bldg-counts-mut)]) (values k v))))
   (hash-set! owm-summary-l86-ring-state-table summary ring-snapshot-ht)
   (set-opponent-world-model-last-summary! owm summary)
   summary)
@@ -3510,6 +3618,23 @@
    enemy-posture)
   #:transparent)
 
+;; Weak side-table attaching calibrated `ring-st` snapshot to `owm-control-signals`
+;; instances without altering the 38-field `owm-control-signals` struct arity.
+(define owm-signals-ring-state-table (make-weak-hasheq))
+
+(define (owm-resolve-ring-state x)
+  (cond
+    [(not x) #f]
+    [(owm-control-signals? x)
+     (hash-ref owm-signals-ring-state-table x #f)]
+    [(opponent-world-summary? x)
+     (owm-l86-ring-state x)]
+    [(opponent-world-model? x)
+     (or (let ([ls (opponent-world-model-last-summary x)])
+           (and ls (owm-l86-ring-state ls)))
+         (owm-l86-ring-state x))]
+    [else #f]))
+
 (define (owm-build-control-signals owm-or-sum
                                    #:enemy-upgrade-advantage [enemy-upg-adv 0]
                                    #:enemy-posture [enemy-posture 'MacroStandard])
@@ -3520,6 +3645,7 @@
       [owm (opponent-world-model-last-summary owm)]
       [else #f]))
   (define src (or summary owm))
+  (define ring-st (owm-resolve-ring-state (or summary owm)))
   (define upg-adv
     (if (real? enemy-upg-adv) (inexact->exact (round enemy-upg-adv)) 0))
   (define posture (if (symbol? enemy-posture) enemy-posture 'MacroStandard))
@@ -3538,42 +3664,660 @@
      (define est-b (max conf-b (owm-estimated-enemy-bases src)))
      (define conf-g (opponent-world-summary-confirmed-geysers summary))
      (define est-g (max conf-g (owm-estimated-enemy-gases src)))
-     (owm-control-signals
-      conf-b
-      est-b
-      (opponent-world-summary-happy-expected-bases summary)
-      (and (opponent-world-summary-stopped-expanding? summary) #t)
-      (and (opponent-world-summary-unscouted-expansion-ambiguity? summary) #t)
-      (and (opponent-world-summary-confirmed-early-greed? summary) #t)
-      (opponent-world-summary-urgent-scout-pad summary)
-      conf-g
-      est-g
-      (owm-estimated-min-rate src)
-      (owm-estimated-gas-rate src)
-      (opponent-world-summary-cum-minerals-mined summary)
-      (opponent-world-summary-cum-gas-mined summary)
-      (opponent-world-summary-estimated-workers summary)
-      (opponent-world-summary-workers-killed summary)
-      (opponent-world-summary-production-facility-count summary)
-      (owm-home-prod-count src)
-      (opponent-world-summary-imminent-reachable-supply summary)
-      (opponent-world-summary-unaccounted-minerals summary)
-      (opponent-world-summary-unaccounted-gas summary)
-      (and (opponent-world-summary-hidden-gas-tech-risk? summary) #t)
-      (and (owm-enemy-1base-double-gas? src) #t)
-      (and (owm-early-pool-latched? src) #t)
-      (exact->inexact (owm-inferred-proxy-rush-floor src))
-      (and (opponent-world-summary-requires-anti-air? summary) #t)
-      (and (opponent-world-summary-requires-detection? summary) #t)
-      (opponent-world-summary-known-army-supply summary)
-      (opponent-world-summary-known-army-value summary)
-      (opponent-world-summary-believed-total-army-supply summary)
-      (opponent-world-summary-believed-total-army-value summary)
-      (opponent-world-summary-enemy-siege-or-turtle-count summary)
-      (and (opponent-world-summary-locust-wave-active? summary) #t)
-      (and (opponent-world-summary-swarm-host-cooldown-window? summary) #t)
-      (opponent-world-summary-active-summon-count summary)
-      (opponent-world-summary-destroyed-min summary)
-      (opponent-world-summary-destroyed-gas summary)
-      upg-adv
-      posture)]))
+     (define cal-prod-cnt
+       (let ([pht (and (hash? ring-st) (hash-ref ring-st 'prod-counts #f))])
+         (if (hash? pht)
+             (max (opponent-world-summary-production-facility-count summary)
+                  (for/sum ([v (in-hash-values pht)])
+                    (if (exact-integer? v) (max 0 v) 0)))
+             (opponent-world-summary-production-facility-count summary))))
+     (define cal-bel-val
+       (opponent-world-summary-believed-total-army-value summary))
+     (define sig
+       (owm-control-signals
+        conf-b
+        est-b
+        (opponent-world-summary-happy-expected-bases summary)
+        (and (opponent-world-summary-stopped-expanding? summary) #t)
+        (and (opponent-world-summary-unscouted-expansion-ambiguity? summary) #t)
+        (and (opponent-world-summary-confirmed-early-greed? summary) #t)
+        (opponent-world-summary-urgent-scout-pad summary)
+        conf-g
+        est-g
+        (owm-estimated-min-rate src)
+        (owm-estimated-gas-rate src)
+        (opponent-world-summary-cum-minerals-mined summary)
+        (opponent-world-summary-cum-gas-mined summary)
+        (opponent-world-summary-estimated-workers summary)
+        (opponent-world-summary-workers-killed summary)
+        cal-prod-cnt
+        (owm-home-prod-count src)
+        (opponent-world-summary-imminent-reachable-supply summary)
+        (opponent-world-summary-unaccounted-minerals summary)
+        (opponent-world-summary-unaccounted-gas summary)
+        (and (opponent-world-summary-hidden-gas-tech-risk? summary) #t)
+        (and (owm-enemy-1base-double-gas? src) #t)
+        (and (owm-early-pool-latched? src) #t)
+        (exact->inexact (owm-inferred-proxy-rush-floor src))
+        (and (opponent-world-summary-requires-anti-air? summary) #t)
+        (and (opponent-world-summary-requires-detection? summary) #t)
+        (opponent-world-summary-known-army-supply summary)
+        (opponent-world-summary-known-army-value summary)
+        (opponent-world-summary-believed-total-army-supply summary)
+        cal-bel-val
+        (opponent-world-summary-enemy-siege-or-turtle-count summary)
+        (and (opponent-world-summary-locust-wave-active? summary) #t)
+        (and (opponent-world-summary-swarm-host-cooldown-window? summary) #t)
+        (opponent-world-summary-active-summon-count summary)
+        (opponent-world-summary-destroyed-min summary)
+        (opponent-world-summary-destroyed-gas summary)
+        upg-adv
+        posture))
+     (when (hash? ring-st)
+       (hash-set! owm-signals-ring-state-table sig ring-st))
+     sig]))
+
+;; Exported safe helper returning calibrated OWM enemy upgrades (`0.860 F1` zero-FP
+;; kinematic speed upgrades + unit-tier inference + refutation). Returns `'()` on `#f`.
+(define (owm-calibrated-upgrades sig-or-sum)
+  (define ring-st (owm-resolve-ring-state sig-or-sum))
+  (cond
+    [(not sig-or-sum) '()]
+    [(and (hash? ring-st) (list? (hash-ref ring-st 'owm-upgrades #f)))
+     (hash-ref ring-st 'owm-upgrades)]
+    [(opponent-world-model? sig-or-sum)
+     (sort (set->list (opponent-world-model-observed-upgrades-set sig-or-sum)) symbol<?)]
+    [else '()]))
+
+;; Exported safe helper returning fog-retained calibrated enemy combat unit counts
+;; (`(hasheq)` on `#f`).
+(define (owm-calibrated-unit-counts sig-or-sum)
+  (define ring-st (owm-resolve-ring-state sig-or-sum))
+  (cond
+    [(not sig-or-sum) (hasheq)]
+    [(and (hash? ring-st) (hash? (hash-ref ring-st 'combat-unit-counts #f)))
+     (hash-ref ring-st 'combat-unit-counts)]
+    [(opponent-world-summary? sig-or-sum)
+     (for/hasheq ([(ut cnt) (in-hash (opponent-world-summary-known-unit-counts sig-or-sum))]
+                  #:when (and (exact-integer? cnt) (> cnt 0)
+                              (not (hash-has-key? WORKER-SYM-SET ut))
+                              (not (hash-has-key? FREE-SUMMON-SET ut))
+                              (not (hash-has-key? TOWNHALL-SYM-SET ut))
+                              (not (hash-has-key? GEYSER-BLDG-SYM-SET ut))))
+       (values ut cnt))]
+    [(opponent-world-model? sig-or-sum)
+     (let ([ls (opponent-world-model-last-summary sig-or-sum)])
+       (if ls (owm-calibrated-unit-counts ls) (hasheq)))]
+    [else (hasheq)]))
+
+;; Hybrid Idea #2 (Part 1): Shannon entropy in bits `H(p) = -sum_i p_i log2(p_i)`
+;; over the 4 canonical hidden-tech branches (`air`, `stealth`, `aoe-siege`, `ground-std`).
+;;   - Returns `0.0` on `#f`.
+;;   - Low entropy (`~0.3..0.8` bits) when opponent mined ~0 gas OR when gas spend is
+;;     already explained by scouted tech structures.
+;;   - High entropy (`~1.4..2.0` bits) when opponent banks unaccounted gas / 1-base 2-gas
+;;     with uncollapsed tech branches, triggering Scan / Hallucination / Overlord scouts.
+(define (owm-tech-posterior-entropy sig-or-sum)
+  (if (not sig-or-sum)
+      0.0
+      (let* ([ring-st (owm-resolve-ring-state sig-or-sum)]
+             [bldg-ht
+              (cond
+                [(and (hash? ring-st) (hash? (hash-ref ring-st 'known-bldg-counts #f)))
+                 (hash-ref ring-st 'known-bldg-counts)]
+                [(opponent-world-summary? sig-or-sum)
+                 (opponent-world-summary-known-bldg-counts sig-or-sum)]
+                [(and (opponent-world-model? sig-or-sum)
+                      (opponent-world-model-last-summary sig-or-sum))
+                 (opponent-world-summary-known-bldg-counts
+                  (opponent-world-model-last-summary sig-or-sum))]
+                [else (hasheq)])]
+             [has-any-bldg?
+              (lambda (syms)
+                (for/or ([s (in-list syms)])
+                  (> (hash-ref bldg-ht s 0) 0)))]
+             [unacc-g
+              (exact->inexact
+               (max 0
+                    (cond
+                      [(owm-control-signals? sig-or-sum)
+                       (owm-control-signals-unaccounted-gas sig-or-sum)]
+                      [(opponent-world-summary? sig-or-sum)
+                       (opponent-world-summary-unaccounted-gas sig-or-sum)]
+                      [(and (opponent-world-model? sig-or-sum)
+                            (opponent-world-model-last-summary sig-or-sum))
+                       (opponent-world-summary-unaccounted-gas
+                        (opponent-world-model-last-summary sig-or-sum))]
+                      [else 0])))]
+             [est-g
+              (max 0
+                   (cond
+                     [(owm-control-signals? sig-or-sum)
+                      (max (owm-control-signals-confirmed-geysers sig-or-sum)
+                           (owm-control-signals-estimated-geysers sig-or-sum))]
+                     [(opponent-world-summary? sig-or-sum)
+                      (max (opponent-world-summary-confirmed-geysers sig-or-sum)
+                           (owm-estimated-enemy-gases sig-or-sum))]
+                     [(opponent-world-model? sig-or-sum)
+                      (owm-estimated-enemy-gases sig-or-sum)]
+                     [else 0]))]
+             [hidden-risk?
+              (cond
+                [(owm-control-signals? sig-or-sum)
+                 (or (owm-control-signals-hidden-gas-tech-risk? sig-or-sum)
+                     (owm-control-signals-enemy-1base-double-gas? sig-or-sum))]
+                [(opponent-world-summary? sig-or-sum)
+                 (or (opponent-world-summary-hidden-gas-tech-risk? sig-or-sum)
+                     (owm-enemy-1base-double-gas? sig-or-sum))]
+                [(opponent-world-model? sig-or-sum)
+                 (owm-enemy-1base-double-gas? sig-or-sum)]
+                [else #f])]
+             [req-aa?
+              (cond
+                [(owm-control-signals? sig-or-sum) (owm-control-signals-requires-anti-air? sig-or-sum)]
+                [(opponent-world-summary? sig-or-sum) (opponent-world-summary-requires-anti-air? sig-or-sum)]
+                [else #f])]
+             [req-det?
+              (cond
+                [(owm-control-signals? sig-or-sum) (owm-control-signals-requires-detection? sig-or-sum)]
+                [(opponent-world-summary? sig-or-sum) (opponent-world-summary-requires-detection? sig-or-sum)]
+                [else #f])]
+             [air-seen?
+              (or req-aa?
+                  (has-any-bldg? '(stargate fleet-beacon starport starport-techlab fusion-core spire greater-spire)))]
+             [stealth-seen?
+              (or req-det?
+                  (has-any-bldg? '(dark-shrine ghost-academy lurker-den lurker-den-mp)))]
+             [aoe-seen?
+              (has-any-bldg? '(robotics-facility robotics-bay templar-archive factory factory-techlab armory
+                               baneling-nest roach-warren hydralisk-den infestation-pit ultralisk-cavern))]
+             [seen-clades
+              (+ (if air-seen? 1 0) (if stealth-seen? 1 0) (if aoe-seen? 1 0))]
+             ;; Gas-feasibility weight for hidden tech branches (150G ~ 1 Stargate/Starport/DarkShrine/Lair)
+             [mystery-boost
+              (cond
+                [(and (= est-g 0) (< unacc-g 50.0) (not hidden-risk?)) 0.04] ; physics: gasless opponent cannot fund tech clades
+                [(and (> seen-clades 0) (< unacc-g 175.0) (not hidden-risk?)) 0.12]
+                [else
+                 (min 2.5 (+ (if hidden-risk? 0.90 0.15)
+                             (/ unacc-g 200.0)
+                             (* 0.18 (min 4 est-g))))])]
+             [w-air     (+ (if air-seen? 4.5 0.05) mystery-boost)]
+             [w-stealth (+ (if stealth-seen? 4.5 0.05) (* 0.90 mystery-boost))]
+             [w-aoe     (+ (if aoe-seen? 4.5 0.10) (* 1.05 mystery-boost))]
+             [w-std     (cond
+                          [(and (= est-g 0) (< unacc-g 50.0) (= seen-clades 0)) 6.5]
+                          [(= seen-clades 0) (+ 0.85 (* 0.35 mystery-boost))]
+                          [else 0.35])]
+             [ws (list w-air w-stealth w-aoe w-std)]
+             [tot (apply + ws)]
+             [inv-ln2 (/ 1.0 (log 2.0))])
+        (if (<= tot 0.0)
+            0.0
+            (for/fold ([h 0.0]) ([w (in-list ws)])
+              (define p (/ w tot))
+              (if (> p 1e-9)
+                  (- h (* p (log p) inv-ln2))
+                  h))))))
+
+;; Hybrid Idea #2 (Part 2): Pure downward L1 + L1.5 geometric offensive map-pin check.
+;; `#t` iff:
+;;   1. Zero enemy threats within 38.0t of our owned TownHalls (`not enemy-near-th-38?`),
+;;   2. Mobile ally combat squad (`>= 8.0` supply) has supply-weighted centroid `< 42.0t`
+;;      from the opponent's natural/front base, AND
+;;   3. `ally-army-supply / max(1.0, owm-believed-army-supply) >= 0.85`.
+(define (owm-offensive-map-pin? fp sig-or-sum
+                                #:enemy-nat-x [kw-enx #f]
+                                #:enemy-nat-y [kw-eny #f])
+  (and (frame-perception? fp)
+       (not (not sig-or-sum))
+       (not (frame-perception-enemy-near-th-38? fp))
+       (let* ([ally-sup (fp-ally-army-supply fp)]
+              [bel-sup
+               (exact->inexact
+                (max 0
+                     (cond
+                       [(owm-control-signals? sig-or-sum)
+                        (owm-control-signals-believed-army-supply sig-or-sum)]
+                       [(opponent-world-summary? sig-or-sum)
+                        (opponent-world-summary-believed-total-army-supply sig-or-sum)]
+                       [(and (opponent-world-model? sig-or-sum)
+                             (opponent-world-model-last-summary sig-or-sum))
+                        (opponent-world-summary-believed-total-army-supply
+                         (opponent-world-model-last-summary sig-or-sum))]
+                       [else 0])))]
+              [ring-st (owm-resolve-ring-state sig-or-sum)]
+              [en-pt
+               (cond
+                 [(and (real? kw-enx) (real? kw-eny))
+                  (cons (exact->inexact kw-enx) (exact->inexact kw-eny))]
+                 [(and (hash? ring-st) (pair? (hash-ref ring-st 'enemy-nat-pt #f)))
+                  (hash-ref ring-st 'enemy-nat-pt)]
+                 [(and (opponent-world-model? sig-or-sum)
+                       (>= (length (opponent-world-model-pads sig-or-sum)) 2))
+                  (define np (second (opponent-world-model-pads sig-or-sum)))
+                  (cons (exact->inexact (pad-belief-entry-x np))
+                        (exact->inexact (pad-belief-entry-y np)))]
+                 [(and (owm-control-signals? sig-or-sum)
+                       (pair? (owm-control-signals-urgent-scout-pad sig-or-sum)))
+                  (owm-control-signals-urgent-scout-pad sig-or-sum)]
+                 [(and (opponent-world-summary? sig-or-sum)
+                       (pair? (opponent-world-summary-urgent-scout-pad sig-or-sum)))
+                  (opponent-world-summary-urgent-scout-pad sig-or-sum)]
+                 [else #f])])
+         (and (fl>= ally-sup 8.0) ; physics: >= 8 supply squad required to pin opponent
+              (fl>= (/ ally-sup (max 1.0 bel-sup)) 0.85)
+              (pair? en-pt)
+              (let-values ([(cx cy cnt) (fp-ally-combat-centroid fp)])
+                (and (> cnt 0)
+                     (< (dist2 cx cy (car en-pt) (cdr en-pt)) 1764.0))))))) ; physics: 42.0t^2 enemy-natural pin radius
+
+;; Posterior scenario weights over opponent strategic buckets (`pro-scenario-buckets.rkt`).
+(define (owm-scenario-weights sig-or-sum [our-race #f])
+  (if (not sig-or-sum)
+      '()
+      (let* ([ring-st (owm-resolve-ring-state sig-or-sum)]
+             [sum (cond
+                    [(opponent-world-summary? sig-or-sum) sig-or-sum]
+                    [(opponent-world-model? sig-or-sum) (opponent-world-model-last-summary sig-or-sum)]
+                    [else #f])]
+             [erace
+              (cond
+                [sum (opponent-world-summary-enemy-race sum)]
+                [(opponent-world-model? sig-or-sum) (opponent-world-model-enemy-race sig-or-sum)]
+                [(and (hash? ring-st) (symbol? (hash-ref ring-st 'enemy-race #f))) (hash-ref ring-st 'enemy-race)]
+                [else 'Unknown])]
+             [fr
+              (max 0
+                   (cond
+                     [sum (opponent-world-summary-frame sum)]
+                     [(opponent-world-model? sig-or-sum) (opponent-world-model-last-frame sig-or-sum)]
+                     [(and (hash? ring-st) (exact-integer? (hash-ref ring-st 'frame #f))) (hash-ref ring-st 'frame)]
+                     [else 0]))]
+             [sec (/ (exact->inexact fr) 22.4)]
+             [conf-b
+              (max 1
+                   (cond
+                     [(owm-control-signals? sig-or-sum) (owm-control-signals-confirmed-bases sig-or-sum)]
+                     [sum (opponent-world-summary-confirmed-bases sum)]
+                     [else (owm-estimated-enemy-bases sig-or-sum)]))]
+             [conf-g
+              (max 0
+                   (cond
+                     [(owm-control-signals? sig-or-sum) (owm-control-signals-confirmed-geysers sig-or-sum)]
+                     [sum (opponent-world-summary-confirmed-geysers sum)]
+                     [else (owm-estimated-enemy-gases sig-or-sum)]))]
+             [bldg-ht
+              (cond
+                [(and (hash? ring-st) (hash? (hash-ref ring-st 'known-bldg-counts #f)))
+                 (hash-ref ring-st 'known-bldg-counts)]
+                [sum (opponent-world-summary-known-bldg-counts sum)]
+                [else (hasheq)])]
+             [tech-syms
+              (if (hash? bldg-ht)
+                  (for/list ([(k v) (in-hash bldg-ht)]
+                             #:when (and (symbol? k) (real? v) (> v 0)))
+                    k)
+                  '())]
+             [rush-p
+              (cond
+                [(owm-control-signals? sig-or-sum)
+                 (owm-control-signals-inferred-proxy-rush-floor sig-or-sum)]
+                [else (owm-inferred-proxy-rush-floor sig-or-sum)])]
+             [eff-our
+              (if (memq our-race '(Protoss Terran Zerg))
+                  our-race
+                  (if (memq erace '(Protoss Terran Zerg)) erace 'Terran))])
+        (if (memq erace '(Protoss Terran Zerg))
+            (infer-owm-scenario-weights eff-our erace sec conf-b conf-g tech-syms (fl>= (exact->inexact rush-p) 0.45))
+            '()))))
+
+;; Scenario-band anomaly classification (`'allin-base-deficit | 'greedy-fast-expand | 'within-band`).
+(define (owm-scenario-anomaly sig-or-sum [our-race #f])
+  (if (not sig-or-sum)
+      'within-band
+      (let* ([ring-st (owm-resolve-ring-state sig-or-sum)]
+             [sum (cond
+                    [(opponent-world-summary? sig-or-sum) sig-or-sum]
+                    [(opponent-world-model? sig-or-sum) (opponent-world-model-last-summary sig-or-sum)]
+                    [else #f])]
+             [erace
+              (cond
+                [sum (opponent-world-summary-enemy-race sum)]
+                [(opponent-world-model? sig-or-sum) (opponent-world-model-enemy-race sig-or-sum)]
+                [(and (hash? ring-st) (symbol? (hash-ref ring-st 'enemy-race #f))) (hash-ref ring-st 'enemy-race)]
+                [else 'Unknown])]
+             [eff-our
+              (if (memq our-race '(Protoss Terran Zerg))
+                  our-race
+                  (if (memq erace '(Protoss Terran Zerg)) erace 'Terran))]
+             [fr
+              (max 0
+                   (cond
+                     [sum (opponent-world-summary-frame sum)]
+                     [(opponent-world-model? sig-or-sum) (opponent-world-model-last-frame sig-or-sum)]
+                     [(and (hash? ring-st) (exact-integer? (hash-ref ring-st 'frame #f))) (hash-ref ring-st 'frame)]
+                     [else 0]))]
+             [obs-b
+              (max 1
+                   (cond
+                     [(owm-control-signals? sig-or-sum) (owm-control-signals-confirmed-bases sig-or-sum)]
+                     [sum (opponent-world-summary-confirmed-bases sum)]
+                     [else (owm-estimated-enemy-bases sig-or-sum)]))]
+             [obs-sup
+              (exact->inexact
+               (max 0
+                    (cond
+                      [(owm-control-signals? sig-or-sum) (owm-control-signals-believed-army-supply sig-or-sum)]
+                      [sum (opponent-world-summary-believed-total-army-supply sum)]
+                      [else 0])))])
+        (if (memq erace '(Protoss Terran Zerg))
+            (let ([mu (pro-scenario-matchup-key erace eff-our)]
+                  [ws (owm-scenario-weights sig-or-sum eff-our)])
+              (owm-detect-scenario-anomaly mu ws (/ (exact->inexact fr) 22.4) obs-b obs-sup))
+            'within-band))))
+
+;; =============================================================================
+;; Phase-2 Regime Commitment, Economic-Horizon Asymmetry & Orthogonal T3 Punish
+;; =============================================================================
+
+;; Committed opponent/response scenario regime from OWM belief (`'macro-3base`,
+;; `'tech-harass-expand`, `'two-base-timing`, `'one-base-pressure-or-cheese`,
+;; or `'defensive-anti-allin`), snapping cleanly to MAP macro/tech once `threat-covered?` is `#t`.
+(define (owm-committed-scenario-regime belief
+                                       #:threat-covered? [threat-covered? #t]
+                                       #:our-race [our-race #f]
+                                       #:pressure-prob-thresh [thresh 0.35]) ; pro-data: 35% credible pressure lock threshold
+  (cond
+    [(not belief) 'macro-3base]
+    [(and (list? belief) (pair? belief) (pair? (car belief)))
+     (define-values (reg _pp)
+       (select-committed-scenario-regime belief
+                                         #:threat-covered? threat-covered?
+                                         #:pressure-prob-thresh thresh))
+     reg]
+    [else
+     (define sum
+       (cond
+         [(opponent-world-summary? belief) belief]
+         [(opponent-world-model? belief) (opponent-world-model-last-summary belief)]
+         [else #f]))
+     (define base-ws (owm-scenario-weights belief our-race))
+     (define stopped?
+       (cond
+         [(owm-control-signals? belief)
+          (or (owm-control-signals-stopped-expanding? belief)
+              (owm-control-signals-early-pool-latched? belief)
+              (owm-control-signals-enemy-1base-double-gas? belief))]
+         [sum
+          (or (opponent-world-summary-stopped-expanding? sum)
+              (opponent-world-summary-early-worker-rush-active? sum)
+              (owm-early-pool-latched? sum)
+              (owm-enemy-1base-double-gas? sum))]
+         [(hash? belief)
+          (and (hash-ref belief 'stopped-expanding? #f) #t)]
+         [else #f]))
+     (define est-b
+       (max 1
+            (cond
+              [(owm-control-signals? belief) (owm-control-signals-estimated-bases belief)]
+              [sum (max (opponent-world-summary-confirmed-bases sum)
+                        (owm-estimated-enemy-bases sum))]
+              [(opponent-world-model? belief) (owm-estimated-enemy-bases belief)]
+              [(hash? belief) (hash-ref belief 'estimated-bases (hash-ref belief 'confirmed-bases 1))]
+              [else 1])))
+     (define adj-ws
+       (if stopped?
+           (let ([boost-sc (if (<= est-b 1) 'one-base-pressure-or-cheese 'two-base-timing)])
+             (if (pair? base-ws)
+                 (cons (cons boost-sc 0.55) base-ws) ; pro-data: stopped-expanding confirmation boost
+                 (list (cons boost-sc 0.65) (cons 'macro-3base 0.35))))
+           base-ws))
+     (define-values (reg _pp)
+       (select-committed-scenario-regime adj-ws
+                                         #:threat-covered? threat-covered?
+                                         #:pressure-prob-thresh thresh))
+     reg]))
+
+;; Estimate opponent's remaining extractable base value (`rem_minerals + 2.0 * rem_gas`)
+;; from OWM active/estimated bases, geysers, and cumulative/elapsed mining depletion.
+(define (owm-enemy-remaining-mining-value belief #:frame [frame 0])
+  (if (not belief)
+      4000.0 ; pro-data: neutral midgame fallback matches default ally-rem=4000.0 (1.0 ratio)
+      (let* ([ring-st (owm-resolve-ring-state belief)]
+             [sum
+              (cond
+                [(opponent-world-summary? belief) belief]
+                [(opponent-world-model? belief) (opponent-world-model-last-summary belief)]
+                [else #f])]
+             [b-frame
+              (max 0
+                   (cond
+                     [sum (opponent-world-summary-frame sum)]
+                     [(opponent-world-model? belief) (opponent-world-model-last-frame belief)]
+                     [(and (hash? ring-st) (exact-integer? (hash-ref ring-st 'frame #f)))
+                      (hash-ref ring-st 'frame)]
+                     [(and (hash? belief) (real? (hash-ref belief 'frame #f)))
+                      (inexact->exact (round (hash-ref belief 'frame)))]
+                     [else 0]))]
+             [arg-frame (if (and (real? frame) (> frame 0)) (inexact->exact (round frame)) 0)]
+             [eff-frame (if (> arg-frame 0) arg-frame b-frame)]
+             [eff-sec (/ (exact->inexact (max 0 eff-frame)) 22.4)] ; physics: 22.4 Faster loops/sec
+             [b-sec (/ (exact->inexact (max 0 b-frame)) 22.4)]
+             [est-b
+              (max 1
+                   (cond
+                     [(owm-control-signals? belief)
+                      (max (owm-control-signals-confirmed-bases belief)
+                           (owm-control-signals-estimated-bases belief))]
+                     [sum
+                      (max (opponent-world-summary-confirmed-bases sum)
+                           (owm-estimated-enemy-bases sum))]
+                     [(opponent-world-model? belief)
+                      (owm-estimated-enemy-bases belief)]
+                     [(hash? belief)
+                      (max 1 (inexact->exact (round (hash-ref belief 'estimated-bases
+                                                              (hash-ref belief 'confirmed-bases 1)))))]
+                     [else 1]))]
+             [raw-g
+              (max 0
+                   (cond
+                     [(owm-control-signals? belief)
+                      (max (owm-control-signals-confirmed-geysers belief)
+                           (owm-control-signals-estimated-geysers belief))]
+                     [sum
+                      (max (opponent-world-summary-confirmed-geysers sum)
+                           (owm-estimated-enemy-gases sum))]
+                     [(opponent-world-model? belief)
+                      (owm-estimated-enemy-gases belief)]
+                     [(hash? belief)
+                      (inexact->exact (round (hash-ref belief 'estimated-gases
+                                                       (hash-ref belief 'confirmed-gases 0))))]
+                     [else 0]))]
+             [eff-g
+              (if (> raw-g 0)
+                  raw-g
+                  (if (>= eff-sec 90.0) ; pro-data: standard macro geyser uptake after 1:30
+                      (min (* 2 est-b) (max 1 (inexact->exact (round (* 1.5 est-b)))))
+                      0))]
+             [cum-m
+              (max 0
+                   (cond
+                     [(owm-control-signals? belief) (owm-control-signals-cum-minerals-mined belief)]
+                     [sum (opponent-world-summary-cum-minerals-mined sum)]
+                     [(hash? belief) (hash-ref belief 'cum-min (hash-ref belief 'cum-minerals-mined 0))]
+                     [else 0]))]
+             [cum-g
+              (max 0
+                   (cond
+                     [(owm-control-signals? belief) (owm-control-signals-cum-gas-mined belief)]
+                     [sum (opponent-world-summary-cum-gas-mined sum)]
+                     [(hash? belief) (hash-ref belief 'cum-gas (hash-ref belief 'cum-gas-mined 0))]
+                     [else 0]))]
+             [min-rate-pm
+              (max 0
+                   (cond
+                     [(owm-control-signals? belief) (owm-control-signals-est-min-rate belief)]
+                     [sum (owm-estimated-min-rate sum)]
+                     [(opponent-world-model? belief) (owm-estimated-min-rate belief)]
+                     [(hash? belief) (hash-ref belief 'est-min-rate 0)]
+                     [else 0]))]
+             [gas-rate-pm
+              (max 0
+                   (cond
+                     [(owm-control-signals? belief) (owm-control-signals-est-gas-rate belief)]
+                     [sum (owm-estimated-gas-rate sum)]
+                     [(opponent-world-model? belief) (owm-estimated-gas-rate belief)]
+                     [(hash? belief) (hash-ref belief 'est-gas-rate 0)]
+                     [else 0]))]
+             [mined-m0 (max 0.0 (- (exact->inexact cum-m) 50.0))] ; physics: 50M starting bank not mined from patches
+             [mined-g0 (max 0.0 (exact->inexact cum-g))]
+             [eff-sat-b (min 3.5 (exact->inexact est-b))] ; physics: ~70 worker cap saturates <= 3.5 mineral lines
+             [extra-m
+              (cond
+                [(and (<= cum-m 50) (> eff-sec 5.0))
+                 (if (<= eff-sec 90.0)
+                     (* 10.5 (- eff-sec 5.0)) ; physics: opening 12->20 worker mineral harvest ramp
+                     (+ 892.5 (* 13.5 eff-sat-b (- eff-sec 90.0))))] ; physics: ~13.5 M/sec per saturated LotV base
+                [(> eff-sec b-sec)
+                 (define dt (- eff-sec b-sec))
+                 (if (> min-rate-pm 0)
+                     (* (/ (exact->inexact min-rate-pm) 60.0) dt)
+                     (* 13.5 eff-sat-b dt))]
+                [else 0.0])]
+             [extra-g
+              (cond
+                [(and (<= cum-g 0) (> eff-g 0) (> eff-sec 60.0))
+                 (* 2.5 (exact->inexact (min 6 eff-g)) (- eff-sec 60.0))] ; physics: ~2.5 G/sec per active LotV geyser
+                [(and (> eff-sec b-sec) (> eff-g 0))
+                 (define dt (- eff-sec b-sec))
+                 (if (> gas-rate-pm 0)
+                     (* (/ (exact->inexact gas-rate-pm) 60.0) dt)
+                     (* 2.5 (exact->inexact (min 6 eff-g)) dt))]
+                [else 0.0])]
+             [rem-min (max 0.0 (- (* 10800.0 (exact->inexact est-b)) (+ mined-m0 extra-m)))] ; physics: 10800M per LotV base
+             [rem-gas (max 0.0 (- (* 2250.0 (exact->inexact eff-g)) (+ mined-g0 extra-g)))]) ; physics: 2250G per LotV geyser
+        (+ rem-min (* 2.0 rem-gas)))))
+
+;; Split-map economic-horizon asymmetry ratio:
+;; `(ally_rem + ally_min + 2*ally_gas) / max(500.0, enemy_rem + est_enemy_bank)`.
+(define (owm-economic-horizon-ratio belief
+                                    #:ally-remaining-mining-val [ally-rem 4000.0]
+                                    #:ally-minerals [ally-min 0.0]
+                                    #:ally-gas [ally-gas 0.0]
+                                    #:frame [frame 0])
+  (define ally-tot
+    (+ (max 0.0 (exact->inexact ally-rem))
+       (max 0.0 (exact->inexact ally-min))
+       (* 2.0 (max 0.0 (exact->inexact ally-gas)))))
+  (define enemy-rem (owm-enemy-remaining-mining-value belief #:frame frame))
+  (define sum
+    (cond
+      [(opponent-world-summary? belief) belief]
+      [(opponent-world-model? belief) (opponent-world-model-last-summary belief)]
+      [else #f]))
+  (define est-enemy-bank
+    (cond
+      [(not belief) 0.0]
+      [(and (hash? belief)
+            (or (real? (hash-ref belief 'enemy-minerals #f))
+                (real? (hash-ref belief 'enemy-gas #f))))
+       (+ (max 0.0 (exact->inexact (hash-ref belief 'enemy-minerals 0.0)))
+          (* 2.0 (max 0.0 (exact->inexact (hash-ref belief 'enemy-gas 0.0)))))]
+      [else
+       (define unacc-m
+         (max 0.0
+              (exact->inexact
+               (cond
+                 [(owm-control-signals? belief) (owm-control-signals-unaccounted-minerals belief)]
+                 [sum (opponent-world-summary-unaccounted-minerals sum)]
+                 [(hash? belief) (hash-ref belief 'unseen-min (hash-ref belief 'unaccounted-minerals 0))]
+                 [else 0]))))
+       (define unacc-g
+         (max 0.0
+              (exact->inexact
+               (cond
+                 [(owm-control-signals? belief) (owm-control-signals-unaccounted-gas belief)]
+                 [sum (opponent-world-summary-unaccounted-gas sum)]
+                 [(hash? belief) (hash-ref belief 'unseen-gas (hash-ref belief 'unaccounted-gas 0))]
+                 [else 0]))))
+       (define known-val
+         (max 0.0
+              (exact->inexact
+               (cond
+                 [(owm-control-signals? belief) (owm-control-signals-known-army-value belief)]
+                 [sum (opponent-world-summary-known-army-value sum)]
+                 [(hash? belief) (hash-ref belief 'known-army-val 0)]
+                 [else 0]))))
+       (define bel-val
+         (max 0.0
+              (exact->inexact
+               (cond
+                 [(owm-control-signals? belief) (owm-control-signals-believed-army-value belief)]
+                 [sum (opponent-world-summary-believed-total-army-value sum)]
+                 [(hash? belief) (hash-ref belief 'believed-army-val 0)]
+                 [else 0]))))
+       (define unacc-val (+ unacc-m (* 2.0 unacc-g)))
+       (define unseen-army (max 0.0 (- bel-val known-val)))
+       (max 0.0 (min 8000.0 (max (* 0.25 unacc-val) (- unacc-val unseen-army))))])) ; pro-data: unspent enemy bank cap
+  (/ ally-tot (max 500.0 (+ enemy-rem est-enemy-bank)))) ; physics: 500.0 resource denominator floor
+
+;; Recommend orthogonal Tier-3 tech switch when opponent heavily over-stacks one counter axis:
+;;   - `'orthogonal-ground-t3` vs stacked anti-air (`>= 6` Vikings / `>= 6` Corruptors / `>= 5` Tempests / `>= 8` Phoenixes / `>= 4` Thors)
+;;   - `'orthogonal-air-t3` vs stacked anti-ground siege (`>= 5` Immortals / `>= 5` Siege Tanks / `>= 5` Lurkers / `>= 4` Colossi / `>= 4` Disruptors)
+;;   - `#f` when balanced.
+(define (owm-anti-counter-t3-recommendation belief [our-race #f])
+  (define _unused-race our-race)
+  (if (not belief)
+      #f
+      (let* ([cal-ht (owm-calibrated-unit-counts belief)]
+             [raw-ht
+              (cond
+                [(opponent-world-summary? belief)
+                 (opponent-world-summary-known-unit-counts belief)]
+                [(and (opponent-world-model? belief)
+                      (opponent-world-model-last-summary belief))
+                 (opponent-world-summary-known-unit-counts
+                  (opponent-world-model-last-summary belief))]
+                [(hash? belief)
+                 (if (hash? (hash-ref belief 'units #f))
+                     (hash-ref belief 'units)
+                     belief)]
+                [else (hasheq)])]
+             [cnt
+              (lambda (sym)
+                (define v1 (if (hash? cal-ht) (hash-ref cal-ht sym 0) 0))
+                (define v2 (if (hash? raw-ht) (hash-ref raw-ht sym 0) 0))
+                (exact->inexact
+                 (max 0
+                      (if (real? v1) (inexact->exact (round v1)) 0)
+                      (if (real? v2) (inexact->exact (round v2)) 0))))]
+             [vikings (+ (cnt 'viking) (cnt 'viking-fighter) (cnt 'viking-assault))]
+             [corruptors (cnt 'corruptor)]
+             [tempests (cnt 'tempest)]
+             [phoenixes (cnt 'phoenix)]
+             [thors (+ (cnt 'thor) (cnt 'thor-ap))]
+             [immortals (cnt 'immortal)]
+             [tanks (+ (cnt 'siege-tank) (cnt 'siege-tank-sieged))]
+             [lurkers (+ (cnt 'lurker) (cnt 'lurker-mp) (cnt 'lurker-burrowed) (cnt 'lurker-mp-burrowed))]
+             [colossi (cnt 'colossus)]
+             [disruptors (+ (cnt 'disruptor) (cnt 'disruptor-phased))]
+             ;; Normalized counter-stacking scores (1.0 = heavy single-axis counter threshold)
+             [aa-score
+              (+ (/ vikings 6.0)     ; pro-data: >= 6 Vikings heavy AA stack
+                 (/ corruptors 6.0)  ; pro-data: >= 6 Corruptors heavy AA stack
+                 (/ tempests 5.0)    ; pro-data: >= 5 Tempests heavy AA stack
+                 (/ phoenixes 8.0)   ; pro-data: >= 8 Phoenixes heavy AA stack
+                 (/ thors 4.0))]     ; pro-data: >= 4 Thors heavy AA stack
+             [ag-score
+              (+ (/ immortals 5.0)   ; pro-data: >= 5 Immortals heavy anti-ground stack
+                 (/ tanks 5.0)       ; pro-data: >= 5 Siege Tanks heavy anti-ground stack
+                 (/ lurkers 5.0)     ; pro-data: >= 5 Lurkers heavy anti-ground stack
+                 (/ colossi 4.0)     ; pro-data: >= 4 Colossi heavy anti-ground stack
+                 (/ disruptors 4.0))]) ; pro-data: >= 4 Disruptors heavy anti-ground stack
+        (cond
+          [(and (>= aa-score 1.0) (>= aa-score (* 1.25 ag-score)))
+           'orthogonal-ground-t3]
+          [(and (>= ag-score 1.0) (>= ag-score (* 1.25 aa-score)))
+           'orthogonal-air-t3]
+          [else #f]))))

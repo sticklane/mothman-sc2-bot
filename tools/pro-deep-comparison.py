@@ -1854,16 +1854,16 @@ def _parse_mothman_combat_replay(
         return rid, [], None
     pylibs_dir = Path(pylibs_str)
     rdb = _get_replay_db_module(pylibs_dir)
-    import mpyq  # type: ignore
+    scen_mod = _get_scenario_buckets_module()
     try:
-        arch = mpyq.MPQArchive(rp_str)
-        hdr = rdb._load_protocol(75689, pylibs_dir).decode_replay_header(
+        arch = scen_mod.open_mpq_archive(rp_str, pylibs_dir)
+        hdr = scen_mod.load_s2_protocol(75689, pylibs_dir, rdb).decode_replay_header(
             arch.header["user_data_header"]["content"]
         )
         bb = hdr["m_version"]["m_baseBuild"]
         if bb < COMBAT_MIN_BASE_BUILD:
             return rid, [], None
-        proto = rdb._load_protocol(bb, pylibs_dir)
+        proto = scen_mod.load_s2_protocol(bb, pylibs_dir, rdb)
         trk_bytes = arch.read_file("replay.tracker.events")
         if not trk_bytes:
             return rid, [], None
@@ -1919,6 +1919,7 @@ def _parse_mothman_combat_replay(
         return rid, [], None
 
 _RDB_MOD = None
+_SCEN_MOD = None
 
 
 def _get_replay_db_module(pylibs_dir: Path):
@@ -1931,6 +1932,56 @@ def _get_replay_db_module(pylibs_dir: Path):
         mod._ensure_pylibs(pylibs_dir)
         _RDB_MOD = mod
     return _RDB_MOD
+
+
+def _get_scenario_buckets_module():
+    global _SCEN_MOD
+    if _SCEN_MOD is None:
+        spec = importlib.util.spec_from_file_location(
+            "sc2_scenario_buckets_helper", str(REPO_ROOT / "tools" / "sc2_scenario_buckets.py")
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _SCEN_MOD = mod
+    return _SCEN_MOD
+
+
+def _classify_deep_record_scenario(rec: dict[str, Any]) -> str:
+    scen_mod = _get_scenario_buckets_module()
+    sb = rec.get("scenario_bucket")
+    if sb in scen_mod.SCENARIO_IDS:
+        return str(sb)
+    mu = str(rec.get("matchup") or "TvZ")
+    orace = str(rec.get("race") or {"P": "Protoss", "T": "Terran", "Z": "Zerg"}.get(mu[0], "Terran"))
+    erace = {"P": "Protoss", "T": "Terran", "Z": "Zerg"}.get(mu[-1], "Zerg")
+    tm = rec.get("timings") or {}
+    t_first: dict[str, float] = {}
+    for k_in, k_out in (
+        ("stargate", "Stargate"),
+        ("robo", "RoboticsFacility"),
+        ("twilight", "TwilightCouncil"),
+        ("starport", "Starport"),
+        ("rax_3", "Barracks3"),
+        ("gate_3", "Gateway3"),
+        ("lair", "Lair"),
+        ("spire", "Spire"),
+        ("rw", "RoachWarren"),
+        ("bane_nest", "BanelingNest"),
+        ("pool", "SpawningPool"),
+    ):
+        if tm.get(k_in) is not None:
+            t_first[k_out] = float(tm[k_in])
+    g150 = sum(1 for gk in ("gas_1", "gas_2") if tm.get(gk) is not None and float(tm[gk]) <= 150.0)
+    return scen_mod.classify_strategic_scenario(
+        orace,
+        erace,
+        time_or_dur_sec=float(rec.get("duration_sec") or 300.0),
+        nat_sec=tm.get("nat"),
+        third_sec=tm.get("third"),
+        gases_at_150s=g150,
+        tech_first_sec=t_first,
+    )
 
 
 def _pctiles(vals: list[float]) -> dict[str, Any]:
@@ -2274,19 +2325,19 @@ def _parse_single_pro_replay(args_tuple: tuple[str, str, float, bool, bool]) -> 
     rp_str, pylibs_str, min_dur_sec, include_combat, include_army_groups = args_tuple
     pylibs_dir = Path(pylibs_str)
     rdb = _get_replay_db_module(pylibs_dir)
-    import mpyq  # type: ignore
+    scen_mod = _get_scenario_buckets_module()
 
     results: list[dict[str, Any]] = []
     try:
-        arch = mpyq.MPQArchive(rp_str)
-        hdr = rdb._load_protocol(75689, pylibs_dir).decode_replay_header(
+        arch = scen_mod.open_mpq_archive(rp_str, pylibs_dir)
+        hdr = scen_mod.load_s2_protocol(75689, pylibs_dir, rdb).decode_replay_header(
             arch.header["user_data_header"]["content"]
         )
         dur_sec = hdr["m_elapsedGameLoops"] / GAME_LOOPS_PER_SEC
         if dur_sec < min_dur_sec:
             return results
         bb = hdr["m_version"]["m_baseBuild"]
-        proto = rdb._load_protocol(bb, pylibs_dir)
+        proto = scen_mod.load_s2_protocol(bb, pylibs_dir, rdb)
         det = proto.decode_replay_details(arch.read_file("replay.details"))
         pls = det.get("m_playerList") or []
         if len(pls) != 2:
@@ -2457,7 +2508,7 @@ def _parse_single_pro_replay(args_tuple: tuple[str, str, float, bool, bool]) -> 
             if norm is not None:
                 nat_dist, nb = norm
                 spatial = compute_spatial_metrics(orace, nat_dist, nb)
-            results.append({
+            rec_out = {
                 "matchup": mu,
                 "race": orace,
                 "duration_sec": round(dur_sec, 1),
@@ -2465,7 +2516,9 @@ def _parse_single_pro_replay(args_tuple: tuple[str, str, float, bool, bool]) -> 
                 "spatial": spatial,
                 "combat_battles": combat_by_pid.get(pid, []),
                 "army_group": army_group_by_pid.get(pid),
-            })
+            }
+            rec_out["scenario_bucket"] = _classify_deep_record_scenario(rec_out)
+            results.append(rec_out)
     except Exception:
         return []
     return results
@@ -2525,8 +2578,28 @@ def load_mothman_sqlite(
     include_combat: bool = True,
     include_army_groups: bool = True,
 ) -> tuple[dict[str, list[dict[str, Any]]], int]:
-    """Load Mothman spatial + timing (+ optional combat positioning & army-group) records from read-only `arena_replays.sqlite`."""
+    """Load Mothman spatial + timing (+ optional combat positioning & army-group) records from read-only `arena_replays.sqlite` (with repo replay dir fallback)."""
     p = os.path.abspath(os.path.expanduser(str(db_path)))
+    if not os.path.isfile(p):
+        by_mu_fb: dict[str, list[dict[str, Any]]] = {mu: [] for mu in MATCHUPS}
+        local_dir = REPO_ROOT / "replays" / "local_real_matches"
+        if not local_dir.is_dir():
+            return by_mu_fb, 0
+        work_fb = [
+            (str(rp), str(pylibs_dir or DEFAULT_PYLIBS_DIR), min_dur_sec, include_combat, include_army_groups)
+            for rp in sorted(local_dir.glob("*.SC2Replay"))
+        ]
+        matched_fb = 0
+        with concurrent.futures.ProcessPoolExecutor(max_workers=max(1, jobs)) as ex:
+            for batch in ex.map(_parse_single_pro_replay, work_fb, chunksize=4):
+                if batch:
+                    # First side of `Mothman-*_vs_*` replay is Mothman when parsed as 2-player replay
+                    rec0 = batch[0]
+                    mu0 = rec0["matchup"]
+                    if mu0 in by_mu_fb:
+                        by_mu_fb[mu0].append(rec0)
+                        matched_fb += 1
+        return by_mu_fb, matched_fb
     conn = sqlite3.connect(Path(p).as_uri() + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
@@ -2679,7 +2752,7 @@ def load_mothman_sqlite(
             if norm is not None:
                 nat_dist, nb = norm
                 spatial = compute_spatial_metrics(orace, nat_dist, nb)
-            by_mu[mu].append({
+            rec_m = {
                 "matchup": mu,
                 "race": orace,
                 "duration_sec": round(float(m["duration_sec"] or 0.0), 1),
@@ -2687,7 +2760,9 @@ def load_mothman_sqlite(
                 "spatial": spatial,
                 "combat_battles": combat_by_rid.get(str(m["replay_id"]), []),
                 "army_group": ag_by_rid.get(str(m["replay_id"])),
-            })
+            }
+            rec_m["scenario_bucket"] = _classify_deep_record_scenario(rec_m)
+            by_mu[mu].append(rec_m)
         return by_mu, len(mrows)
     finally:
         conn.close()
@@ -3138,6 +3213,39 @@ def build_comparison_report(
             "fragile_tech_in_wall_pct": _diff_opt(ms["fragile_tech_in_wall_pct"], ps["fragile_tech_in_wall_pct"], 1),
         }
 
+        scen_mod = _get_scenario_buckets_module()
+        p_mu_recs = pro_by_mu.get(mu, [])
+        m_mu_recs = mm_by_mu.get(mu, [])
+        by_scenario_bucket: dict[str, Any] = {}
+        for sc_id in scen_mod.SCENARIO_IDS:
+            lbl, desc = scen_mod.MATCHUP_SCENARIO_META[mu][sc_id]
+            p_sc = [r for r in p_mu_recs if _classify_deep_record_scenario(r) == sc_id]
+            m_sc = [r for r in m_mu_recs if _classify_deep_record_scenario(r) == sc_id]
+            p_sc_agg = aggregate_side(race, p_sc)
+            m_sc_agg = aggregate_side(race, m_sc)
+            sc_timing_cmp: dict[str, Any] = {}
+            for tkey, tlabel, _tsrc, _tnames, _tnth in TIMING_SPECS[race]:
+                pt_s = p_sc_agg["timings"][tkey]
+                mt_s = m_sc_agg["timings"][tkey]
+                sc_timing_cmp[tkey] = {
+                    "label": tlabel,
+                    "pro": pt_s,
+                    "mothman": mt_s,
+                    "delta_med_sec": _diff_opt(mt_s["med"], pt_s["med"], 1),
+                }
+            by_scenario_bucket[sc_id] = {
+                "id": sc_id,
+                "label": lbl,
+                "description": desc,
+                "pro_n": len(p_sc),
+                "pro_share_pct": round(100.0 * len(p_sc) / len(p_mu_recs), 1) if p_mu_recs else 0.0,
+                "mothman_n": len(m_sc),
+                "mothman_share_pct": round(100.0 * len(m_sc) / len(m_mu_recs), 1) if m_mu_recs else 0.0,
+                "pro": p_sc_agg,
+                "mothman": m_sc_agg,
+                "timing_comparison": sc_timing_cmp,
+            }
+
         by_matchup[mu] = {
             "race": race,
             "pro": p_agg,
@@ -3146,6 +3254,7 @@ def build_comparison_report(
             "combat_deltas": _build_combat_deltas(p_comb, m_comb),
             "army_group_deltas": _build_army_group_deltas(p_ag, m_ag),
             "timing_comparison": timing_deltas,
+            "by_scenario_bucket": by_scenario_bucket,
         }
 
     # Also build per-race rollups
@@ -3513,6 +3622,38 @@ def render_markdown(report: dict[str, Any]) -> str:
                     f"| {_fmt_num(ms['worker_kills_per_event'],'',2)} ({_fmt_num(ms['sync_pct'],'%')}) |"
                 )
             lines.append("")
+
+    # Section 7: Strategy-Bucketed Scenario Stratification Across All 9 Matchups
+    if any("by_scenario_bucket" in by_mu[mu] for mu in MATCHUPS):
+        scen_mod = _get_scenario_buckets_module()
+        lines.append("## 7. Strategy-Bucketed Scenario Stratification (All 9 Matchups)")
+        lines.append("")
+        lines.append(
+            "| Matchup | Scenario Bucket | Pro n (Share%) | Mothman n (Share%) | "
+            "Nat Med (Pro vs Us) | 3rd Med (Pro vs Us) | Nat Wall% (Pro/Us) |"
+        )
+        lines.append("|---|---|---:|---:|---|---|---:|")
+        for mu in MATCHUPS:
+            bsb = by_mu[mu].get("by_scenario_bucket") or {}
+            for sc_id in scen_mod.SCENARIO_IDS:
+                sb = bsb.get(sc_id)
+                if not sb or (sb["pro_n"] == 0 and sb["mothman_n"] == 0):
+                    continue
+                p_nat = sb["timing_comparison"]["nat"]["pro"]["med"]
+                m_nat = sb["timing_comparison"]["nat"]["mothman"]["med"]
+                p_3rd = sb["timing_comparison"]["third"]["pro"]["med"]
+                m_3rd = sb["timing_comparison"]["third"]["mothman"]["med"]
+                p_nw = sb["pro"]["spatial"]["nat_wall"]["wall_pct"]
+                m_nw = sb["mothman"]["spatial"]["nat_wall"]["wall_pct"]
+                lines.append(
+                    f"| **{mu}** | `{sc_id}` ({sb['label']}) "
+                    f"| {sb['pro_n']} ({sb['pro_share_pct']:.1f}%) "
+                    f"| {sb['mothman_n']} ({sb['mothman_share_pct']:.1f}%) "
+                    f"| {_fmt_sec(p_nat)} vs {_fmt_sec(m_nat)} "
+                    f"| {_fmt_sec(p_3rd)} vs {_fmt_sec(m_3rd)} "
+                    f"| {_fmt_num(p_nw,'%')} / {_fmt_num(m_nw,'%')} |"
+                )
+        lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
 

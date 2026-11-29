@@ -24,8 +24,9 @@
                   plan-avoid-siege-tank-and-lurker-splash-zones
                   disruptor-nova-catchable-range))
 
-(define KERNEL-FSTRIDE 19)
+(define KERNEL-FSTRIDE 20)
 (define KERNEL-ISTRIDE 6)
+(define HAZ-FSTRIDE 8)
 
 (define (reset-bufs! dst-fl dst-fx src-fl src-fx n)
   (let ([fn (unsafe-fx* n KERNEL-FSTRIDE)]
@@ -39,7 +40,7 @@
         (unsafe-fxvector-set! dst-fx i (unsafe-fxvector-ref src-fx i))
         (loop-i (unsafe-fx+ i 1))))))
 
-(define (step-side-buf! a-fl a-fx na o-fl o-fx ne act opp-det? side-z-idx opp-z-idx ally-side? ally-wc scratch params)
+(define (step-side-buf! a-fl a-fx na o-fl o-fx ne act opp-act opp-det? side-z-idx opp-z-idx ally-side? ally-wc scratch params)
   ;; scratch[15] = elev-mult, scratch[5] = bv-sc, scratch[6] = bw-hp
   (let ([sz (unsafe-flvector-ref params side-z-idx)]
         [oz (unsafe-flvector-ref params opp-z-idx)])
@@ -240,6 +241,21 @@
                (when (unsafe-fl> srad 0.5)
                  (unsafe-flvector-set! scratch 16 (unsafe-fl* srad srad))
                  (unsafe-flvector-set! scratch 17 (unsafe-fl* (if flank? 0.25 0.50) eff-dmg))
+                 ;; Intra-cohort splash onto clumped multi-unit representative `tidx`
+                 ;; modulated by `(std-x, std-y)` clump exposure (`o-fl[tb+19]`) and `opp-act`.
+                 (let ([t-cnt (unsafe-fxvector-ref o-fx (unsafe-fx+ tib 5))])
+                   (when (unsafe-fx>= t-cnt 2)
+                     (let* ([base-clump (unsafe-flvector-ref o-fl (unsafe-fx+ tb 19))]
+                            [act-mod (cond [(unsafe-fx= opp-act 3) 0.35]
+                                           [(unsafe-fx= opp-act 1) 0.65]
+                                           [else 1.0])]
+                            [eff-nbrs (unsafe-flmin 2.5
+                                        (unsafe-fl* (unsafe-fl* base-clump act-mod)
+                                                    (unsafe-fx->fl (unsafe-fx- t-cnt 1))))]
+                            [intra-sp (unsafe-fl* 0.35 (unsafe-fl* eff-nbrs eff-dmg))])
+                       (when (unsafe-fl> intra-sp 0.0)
+                         (unsafe-flvector-set! o-fl tb
+                           (unsafe-fl- (unsafe-flvector-ref o-fl tb) intra-sp))))))
                  (let aloop ([aj 0])
                    (when (unsafe-fx< aj ne)
                      (unless (unsafe-fx= aj tidx)
@@ -345,17 +361,146 @@
                             (unsafe-fl- (unsafe-fl* (unsafe-flvector-ref params 10) (unsafe-fx->fl wk))
                                         (unsafe-fl* (unsafe-flvector-ref params 11) (unsafe-fx->fl hl)))))))
 
+(define (apply-siege-splash-hazards-buf! sim-a-fl sim-a-fx na sim-e-fl ne haz-fl nhaz our-act params dt)
+  (when (unsafe-fx> nhaz 0)
+    (define frontal-or-hold?
+      (or (unsafe-fx= our-act 0) (unsafe-fx= our-act 2) (unsafe-fx= our-act 6)))
+    (define hold-choke? (unsafe-fx= our-act 6))
+    (when (or frontal-or-hold? hold-choke?)
+      (define init-ally-cost (unsafe-flvector-ref params 2))
+      (define init-enemy-cost (unsafe-flvector-ref params 3))
+      (define not-overwhelming?
+        (unsafe-fl< init-ally-cost (unsafe-fl* 1.35 init-enemy-cost)))
+      (define not-dominant-150?
+        (unsafe-fl< init-ally-cost (unsafe-fl* 1.50 init-enemy-cost)))
+      (define underdog-or-even?
+        (unsafe-fl< init-ally-cost (unsafe-fl* 1.05 init-enemy-cost)))
+      (let aloop ([i 0])
+        (when (unsafe-fx< i na)
+          (define b (unsafe-fx* i KERNEL-FSTRIDE))
+          (define ib (unsafe-fx* i KERNEL-ISTRIDE))
+          (define hp0 (unsafe-flvector-ref sim-a-fl b))
+          (when (and (unsafe-fl> hp0 0.0)
+                     (unsafe-fl<= (unsafe-flvector-ref sim-a-fl (unsafe-fx+ b 18)) 0.0))
+            (define fly? (unsafe-fx= (unsafe-fxvector-ref sim-a-fx ib) 1))
+            (define ax (unsafe-flvector-ref sim-a-fl (unsafe-fx+ b 15)))
+            (define ay (unsafe-flvector-ref sim-a-fl (unsafe-fx+ b 16)))
+            (define spd (unsafe-flvector-ref sim-a-fl (unsafe-fx+ b 4)))
+            (define aa-dps (unsafe-flvector-ref sim-a-fl (unsafe-fx+ b 6)))
+            (define ag-rng (unsafe-flvector-ref sim-a-fl (unsafe-fx+ b 7)))
+            (define aa-rng (unsafe-flvector-ref sim-a-fl (unsafe-fx+ b 8)))
+            (define clump (unsafe-flvector-ref sim-a-fl (unsafe-fx+ b 19)))
+            (let hloop ([k 0] [cur-hp hp0] [stasis-hit? #f])
+              (cond
+                [(unsafe-fx>= k nhaz)
+                 (when (unsafe-fl< cur-hp hp0)
+                   (unsafe-flvector-set! sim-a-fl b cur-hp))]
+                [else
+                 (define hb (unsafe-fx* k HAZ-FSTRIDE))
+                 (define src-j (unsafe-fl->fx (unsafe-flvector-ref haz-fl hb)))
+                 (define src-alive?
+                   (if (unsafe-fx< src-j 0)
+                       #t
+                       (and (unsafe-fx< src-j ne)
+                            (let ([eb (unsafe-fx* src-j KERNEL-FSTRIDE)])
+                              (and (unsafe-fl> (unsafe-flvector-ref sim-e-fl eb) 0.0)
+                                   (unsafe-fl<= (unsafe-flvector-ref sim-e-fl (unsafe-fx+ eb 18)) 0.0))))))
+                 (if (not src-alive?)
+                     (hloop (unsafe-fx+ k 1) cur-hp stasis-hit?)
+                     (let* ([hx (if (unsafe-fx< src-j 0)
+                                    (unsafe-flvector-ref haz-fl (unsafe-fx+ hb 1))
+                                    (unsafe-flvector-ref sim-e-fl (unsafe-fx+ (unsafe-fx* src-j KERNEL-FSTRIDE) 15)))]
+                            [hy (if (unsafe-fx< src-j 0)
+                                    (unsafe-flvector-ref haz-fl (unsafe-fx+ hb 2))
+                                    (unsafe-flvector-ref sim-e-fl (unsafe-fx+ (unsafe-fx* src-j KERNEL-FSTRIDE) 16)))]
+                            [kind (unsafe-flvector-ref haz-fl (unsafe-fx+ hb 3))]
+                            [dom-r (unsafe-flvector-ref haz-fl (unsafe-fx+ hb (if fly? 5 4)))]
+                            [dom-pen (unsafe-flvector-ref haz-fl (unsafe-fx+ hb (if fly? 7 6)))])
+                       (if (or (unsafe-fl<= dom-r 0.0) (unsafe-fl<= dom-pen 0.0))
+                           (hloop (unsafe-fx+ k 1) cur-hp stasis-hit?)
+                           (let* ([dx (unsafe-fl- ax hx)]
+                                  [dy (unsafe-fl- ay hy)]
+                                  [d2 (unsafe-fl+ (unsafe-fl* dx dx) (unsafe-fl* dy dy))]
+                                  [r2 (unsafe-fl* dom-r dom-r)])
+                             (if (unsafe-fl> d2 r2)
+                                 (hloop (unsafe-fx+ k 1) cur-hp stasis-hit?)
+                                 (let* ([dist (unsafe-flsqrt d2)]
+                                        [pen-rate
+                                         (cond
+                                           ;; 1.0 = Stasis Ward (ground short-range <= 4.5t, max once per tick)
+                                           [(unsafe-fl= kind 1.0)
+                                            (if (and frontal-or-hold?
+                                                     (not fly?)
+                                                     (not stasis-hit?)
+                                                     (unsafe-fl<= ag-rng 4.5))
+                                                dom-pen
+                                                0.0)]
+                                           ;; 2.0 = Siege Tank (13t) / Burrowed Lurker (8-10t) splash zone
+                                           [(unsafe-fl= kind 2.0)
+                                            (if (and frontal-or-hold?
+                                                     not-overwhelming?
+                                                     (not fly?)
+                                                     (or (unsafe-fl> dist (unsafe-fl+ ag-rng 0.75))
+                                                         (unsafe-fl>= clump 0.45)))
+                                                (unsafe-fl* dom-pen
+                                                  (unsafe-fl+ 0.40 (unsafe-fl* 0.60 clump)))
+                                                0.0)]
+                                           ;; 3.0 = Liberator Defender-Mode ground zone (10t)
+                                           [(unsafe-fl= kind 3.0)
+                                            (if (and frontal-or-hold?
+                                                     not-overwhelming?
+                                                     (not fly?)
+                                                     (or (unsafe-fl<= aa-dps 0.0)
+                                                         (unsafe-fl> dist (unsafe-fl+ aa-rng 0.5))
+                                                         hold-choke?))
+                                                (unsafe-fl* dom-pen
+                                                  (unsafe-fl+ 0.45 (unsafe-fl* 0.35 clump)))
+                                                0.0)]
+                                           ;; 4.0 = Tempest domain-exact range (10t ground vs 13t/15t air)
+                                           [(unsafe-fl= kind 4.0)
+                                            (if (and (or hold-choke?
+                                                         (and frontal-or-hold? underdog-or-even?))
+                                                     (or (unsafe-fl<= aa-dps 0.0)
+                                                         (unsafe-fl> dist (unsafe-fl+ aa-rng 1.25))))
+                                                (unsafe-fl* dom-pen (if hold-choke? 1.0 0.75))
+                                                0.0)]
+                                           ;; 5.0 = High Templar Psi-Storm (energy >= 75) / active Storm
+                                           [(unsafe-fl= kind 5.0)
+                                            (if (and frontal-or-hold? not-dominant-150?)
+                                                (unsafe-fl* dom-pen
+                                                  (unsafe-fl+ 0.35 (unsafe-fl* 0.65 clump)))
+                                                0.0)]
+                                           ;; 6.0 = Disruptor Purification Nova catchable zone
+                                           [(unsafe-fl= kind 6.0)
+                                            (if (and frontal-or-hold? not-dominant-150? (not fly?))
+                                                (let ([nr (unsafe-flmax 5.0
+                                                            (unsafe-flmin dom-r
+                                                              (unsafe-fl+ (unsafe-fl- 14.25 (unsafe-fl* 1.85 spd))
+                                                                          (if (unsafe-fl>= clump 0.55) 1.0 0.0))))])
+                                                  (if (unsafe-fl<= d2 (unsafe-fl* nr nr))
+                                                      (unsafe-fl* dom-pen
+                                                        (unsafe-fl+ 0.40 (unsafe-fl* 0.60 clump)))
+                                                      0.0))
+                                                0.0)]
+                                           [else 0.0])])
+                                   (hloop (unsafe-fx+ k 1)
+                                          (if (unsafe-fl> pen-rate 0.0)
+                                              (unsafe-flmax 1.0 (unsafe-fl- cur-hp (unsafe-fl* pen-rate dt)))
+                                              cur-hp)
+                                          (or stasis-hit?
+                                              (and (unsafe-fl= kind 1.0) (unsafe-fl> pen-rate 0.0))))))))))]))
+              )
+          (aloop (unsafe-fx+ i 1)))))))
+
 (define (sim-pair-score-buf! init-a-fl init-a-fx sim-a-fl sim-a-fx na
                              init-e-fl init-e-fx sim-e-fl sim-e-fx ne
-                             trap-xy ntraps
+                             haz-fl nhaz
                              our-act enemy-act
-                             ally-det? enemy-det? check-stasis?
+                             ally-det? enemy-det? has-hazards?
                              d1t d2t d3t params scratch out-idx)
   (reset-bufs! sim-a-fl sim-a-fx init-a-fl init-a-fx na)
   (reset-bufs! sim-e-fl sim-e-fx init-e-fl init-e-fx ne)
   (define cloak-harass? (unsafe-fx= our-act 4))
-  (define check-traps? (and check-stasis? (or (unsafe-fx= our-act 0) (unsafe-fx= our-act 2) (unsafe-fx= our-act 6))))
-  (define ntraps2 (unsafe-fx* ntraps 2))
   (unsafe-flvector-set! scratch 7 0.0)
   (unsafe-flvector-set! scratch 8 0.0)
   (let tloop ([tick 1])
@@ -392,47 +537,10 @@
             (when (unsafe-fl> cd 0.0)
               (unsafe-flvector-set! sim-e-fl (unsafe-fx+ b 11) (unsafe-flmax 0.0 (unsafe-fl- cd dt)))))
           (loop (unsafe-fx+ j 1))))
-      (when check-traps?
-        (define has-active-trap?
-          (or (unsafe-fx> ntraps 0)
-              (let loop ([j 0])
-                (and (unsafe-fx< j ne)
-                     (or (and (unsafe-fl> (unsafe-flvector-ref sim-e-fl (unsafe-fx* j KERNEL-FSTRIDE)) 0.0)
-                              (unsafe-fx= (unsafe-fxvector-ref sim-e-fx (unsafe-fx+ (unsafe-fx* j KERNEL-ISTRIDE) 5)) 1))
-                         (loop (unsafe-fx+ j 1)))))))
-        (when has-active-trap?
-          (let aloop ([i 0])
-            (when (unsafe-fx< i na)
-              (define b (unsafe-fx* i KERNEL-FSTRIDE))
-              (define ib (unsafe-fx* i KERNEL-ISTRIDE))
-              (define hp (unsafe-flvector-ref sim-a-fl b))
-              (when (and (unsafe-fl> hp 0.0)
-                         (unsafe-fx= (unsafe-fxvector-ref sim-a-fx ib) 0)
-                         (unsafe-fl<= (unsafe-flvector-ref sim-a-fl (unsafe-fx+ b 7)) 4.5))
-                (define near-trap?
-                  (let ([ax (unsafe-flvector-ref sim-a-fl (unsafe-fx+ b 15))]
-                        [ay (unsafe-flvector-ref sim-a-fl (unsafe-fx+ b 16))])
-                    (or (let eloop ([j 0])
-                          (and (unsafe-fx< j ne)
-                               (let ([eb (unsafe-fx* j KERNEL-FSTRIDE)]
-                                     [eib (unsafe-fx* j KERNEL-ISTRIDE)])
-                                 (or (and (unsafe-fl> (unsafe-flvector-ref sim-e-fl eb) 0.0)
-                                          (unsafe-fx= (unsafe-fxvector-ref sim-e-fx (unsafe-fx+ eib 5)) 1)
-                                          (let ([dx (unsafe-fl- ax (unsafe-flvector-ref sim-e-fl (unsafe-fx+ eb 15)))]
-                                                [dy (unsafe-fl- ay (unsafe-flvector-ref sim-e-fl (unsafe-fx+ eb 16)))])
-                                            (unsafe-fl<= (unsafe-fl+ (unsafe-fl* dx dx) (unsafe-fl* dy dy)) 20.25)))
-                                     (eloop (unsafe-fx+ j 1))))))
-                        (let tscan ([ti 0])
-                          (and (unsafe-fx< ti ntraps2)
-                               (let ([dx (unsafe-fl- ax (unsafe-flvector-ref trap-xy ti))]
-                                     [dy (unsafe-fl- ay (unsafe-flvector-ref trap-xy (unsafe-fx+ ti 1)))])
-                                 (or (unsafe-fl<= (unsafe-fl+ (unsafe-fl* dx dx) (unsafe-fl* dy dy)) 20.25)
-                                     (tscan (unsafe-fx+ ti 2)))))))))
-                (when near-trap?
-                  (unsafe-flvector-set! sim-a-fl b (unsafe-flmax 1.0 (unsafe-fl- hp (unsafe-fl* 18.0 dt))))))
-              (aloop (unsafe-fx+ i 1))))))
-      (step-side-buf! sim-a-fl sim-a-fx na sim-e-fl sim-e-fx ne our-act enemy-det? 0 1 #t ally-wc scratch params)
-      (step-side-buf! sim-e-fl sim-e-fx ne sim-a-fl sim-a-fx na enemy-act ally-det? 1 0 #f ally-wc scratch params)
+      (when has-hazards?
+        (apply-siege-splash-hazards-buf! sim-a-fl sim-a-fx na sim-e-fl ne haz-fl nhaz our-act params dt))
+      (step-side-buf! sim-a-fl sim-a-fx na sim-e-fl sim-e-fx ne our-act enemy-act enemy-det? 0 1 #t ally-wc scratch params)
+      (step-side-buf! sim-e-fl sim-e-fx ne sim-a-fl sim-a-fx na enemy-act our-act ally-det? 1 0 #f ally-wc scratch params)
       (when (unsafe-fx= tick d1t)
         (compute-net-val-buf! init-a-fl sim-a-fl sim-a-fx na init-e-fl sim-e-fl sim-e-fx ne params scratch 7))
       (when (unsafe-fx= tick d2t)
@@ -446,9 +554,9 @@
 
 (define (eval-arena-minimax-kernel! init-a-fl init-a-fx sim-a-fl sim-a-fx na
                                     init-e-fl init-e-fx sim-e-fl sim-e-fx ne
-                                    trap-xy ntraps
+                                    haz-fl nhaz
                                     our-cands-fx n-our enemy-cands-fx n-en cur-committed-code
-                                    ally-det? enemy-det? check-stasis?
+                                    ally-det? enemy-det? has-hazards?
                                     d1t d2t d3t
                                     params scratch out-vals)
   (define oa0 (unsafe-fxvector-ref our-cands-fx 0))
@@ -462,7 +570,7 @@
           (let ([ea (unsafe-fxvector-ref enemy-cands-fx j)])
             (sim-pair-score-buf! init-a-fl init-a-fx sim-a-fl sim-a-fx na
                                  init-e-fl init-e-fx sim-e-fl sim-e-fx ne
-                                 trap-xy ntraps oa0 ea ally-det? enemy-det? check-stasis?
+                                 haz-fl nhaz oa0 ea ally-det? enemy-det? has-hazards?
                                  d1t d2t d3t params scratch 14)
             (let* ([v (unsafe-flvector-ref scratch 14)]
                    [nec (if (unsafe-fx= ea 5)
@@ -506,7 +614,7 @@
                     (let ([ea (unsafe-fxvector-ref enemy-cands-fx j)])
                       (sim-pair-score-buf! init-a-fl init-a-fx sim-a-fl sim-a-fx na
                                            init-e-fl init-e-fx sim-e-fl sim-e-fx ne
-                                           trap-xy ntraps oa ea ally-det? enemy-det? check-stasis?
+                                           haz-fl nhaz oa ea ally-det? enemy-det? has-hazards?
                                            d1t d2t d3t params scratch 15)
                       (let* ([v (unsafe-flvector-ref scratch 15)]
                              [nec (if (unsafe-fx= ea 5)
@@ -568,6 +676,8 @@
  simulate-mirrored-arena-pair
  compress-arena-sim-units
  compress-two-arena-sim-lists
+ tactical-sim-unit-lateral-spread
+ enemy-siege-splash-hazard-spec
  evaluate-arena-minimax-and-regret!
  resolve-committed-micro-action!
  arena-direct-should-commit-through-splash?
@@ -905,6 +1015,154 @@
    (vector-ref sv 17)
    (vector-ref sv 18)))
 
+;; Loop 91 Item 6: Side-table preserving exact canonical `(std-x, std-y, chunk-cnt)` lateral spread
+;; across `aggregate-sim-unit-chunk`, `struct-copy`, `clone-tactical-sim-unit`, and `reset-sim-units!`
+;; without altering `tactical-sim-unit` 29-field struct ABI.
+(define SIM-UNIT-LATERAL-SPREAD-HT (make-weak-hasheq))
+(define DEFAULT-SPREAD-VEC (vector-immutable 0.0 0.0 1))
+
+(define (tactical-sim-unit-spread-vec su)
+  (if (tactical-sim-unit? su)
+      (hash-ref SIM-UNIT-LATERAL-SPREAD-HT su DEFAULT-SPREAD-VEC)
+      DEFAULT-SPREAD-VEC))
+
+(define (tactical-sim-unit-lateral-spread su)
+  (define v (tactical-sim-unit-spread-vec su))
+  (values (vector-ref v 0) (vector-ref v 1)))
+
+(define (copy-sim-unit-lateral-spread! src dst)
+  (when (and (tactical-sim-unit? src) (tactical-sim-unit? dst) (not (eq? src dst)))
+    (define v (hash-ref SIM-UNIT-LATERAL-SPREAD-HT src #f))
+    (if v
+        (hash-set! SIM-UNIT-LATERAL-SPREAD-HT dst v)
+        (hash-remove! SIM-UNIT-LATERAL-SPREAD-HT dst)))
+  dst)
+
+(define (clump-exposure-from-spread-hypot spread-h)
+  (flmax 0.12 (flmin 1.0 (fl- 1.0 (fl/ (flmax 0.0 (fl- spread-h 0.75)) 3.25)))))
+
+(define (compute-domain-squad-spread-hypot units fly?)
+  (define-values (cnt sx sy)
+    (let loop ([rem units] [c 0] [ax 0.0] [ay 0.0])
+      (if (null? rem)
+          (values c ax ay)
+          (let ([u (car rem)])
+            (if (and (eq? (tactical-sim-unit-flying? u) fly?)
+                     (fl> (tactical-sim-unit-hp u) 0.0)
+                     (fl<= (tactical-sim-unit-eta-sec u) 0.0))
+                (loop (cdr rem) (add1 c)
+                      (fl+ ax (tactical-sim-unit-x u))
+                      (fl+ ay (tactical-sim-unit-y u)))
+                (loop (cdr rem) c ax ay))))))
+  (if (< cnt 2)
+      -1.0
+      (let* ([fcnt (exact->inexact cnt)]
+             [mx (fl/ sx fcnt)]
+             [my (fl/ sy fcnt)])
+        (let vloop ([rem units] [vx 0.0] [vy 0.0])
+          (if (null? rem)
+              (flsqrt (fl+ (fl/ vx fcnt) (fl/ vy fcnt)))
+              (let ([u (car rem)])
+                (if (and (eq? (tactical-sim-unit-flying? u) fly?)
+                         (fl> (tactical-sim-unit-hp u) 0.0)
+                         (fl<= (tactical-sim-unit-eta-sec u) 0.0))
+                    (let ([dx (fl- (tactical-sim-unit-x u) mx)]
+                          [dy (fl- (tactical-sim-unit-y u) my)])
+                      (vloop (cdr rem)
+                             (fl+ vx (fl* dx dx))
+                             (fl+ vy (fl* dy dy))))
+                    (vloop (cdr rem) vx vy))))))))
+
+(define (sim-unit-effective-clump-exposure su gnd-squad-spread air-squad-spread)
+  (define sv (tactical-sim-unit-spread-vec su))
+  (define cnt (vector-ref sv 2))
+  (cond
+    [(>= cnt 2)
+     (define sx (vector-ref sv 0))
+     (define sy (vector-ref sv 1))
+     (clump-exposure-from-spread-hypot (flsqrt (fl+ (fl* sx sx) (fl* sy sy))))]
+    [else
+     (define sq-sp (if (tactical-sim-unit-flying? su) air-squad-spread gnd-squad-spread))
+     (if (fl< sq-sp 0.0)
+         0.15
+         (clump-exposure-from-spread-hypot sq-sp))]))
+
+;; Loop 91 Item 6: General physics-driven siege/splash hazard specification querying
+;; `(sc2-unit-combat-stats sym)` per target domain (never hardcoding Tempest range!).
+(define (enemy-siege-splash-hazard-spec sym [energy 0.0] [weapon-cd 0.0])
+  (define canon
+    (if (symbol? sym)
+        (sc2-canonical-unit-sym sym)
+        'unknown))
+  (define eff-sym
+    (cond
+      [(memq sym '(oracle-stasis-trap stasis-ward siege-tank-sieged
+                   lurker-burrowed lurker-mp-burrowed liberator-ag
+                   tempest high-templar psi-storm disruptor disruptor-phased))
+       sym]
+      [else canon]))
+  (define en-fl (fast->fl energy))
+  (define cd-fl (fast->fl weapon-cd))
+  (case eff-sym
+    [(oracle-stasis-trap stasis-ward)
+     (define st (sc2-unit-combat-stats eff-sym))
+     (define gr (flmax 4.5 (fl+ 0.5 (fast->fl (hash-ref st 'ground-range 4.0)))))
+     (hasheq 'kind 1.0 'tag 'stasis-ward
+             'ground-range gr 'air-range 0.0
+             'ground-dps 18.0 'air-dps 0.0)]
+    [(siege-tank-sieged)
+     (define st (sc2-unit-combat-stats 'siege-tank-sieged))
+     (define gr (fast->fl (hash-ref st 'ground-range 13.0)))
+     (define gdps (fast->fl (hash-ref st 'ground-dps 23.4)))
+     (hasheq 'kind 2.0 'tag 'siege-tank-sieged
+             'ground-range gr 'air-range 0.0
+             'ground-dps (fl* 0.80 gdps) 'air-dps 0.0)]
+    [(lurker-burrowed lurker-mp-burrowed)
+     (define st (sc2-unit-combat-stats eff-sym))
+     (define gr (fast->fl (hash-ref st 'ground-range 8.0)))
+     (define gdps (fast->fl (hash-ref st 'ground-dps 20.0)))
+     (hasheq 'kind 2.0 'tag 'lurker-burrowed
+             'ground-range gr 'air-range 0.0
+             'ground-dps (fl* 0.90 gdps) 'air-dps 0.0)]
+    [(liberator-ag)
+     (define st (sc2-unit-combat-stats 'liberator-ag))
+     (define gr (fast->fl (hash-ref st 'ground-range 10.0)))
+     (define gdps (fast->fl (hash-ref st 'ground-dps 65.8)))
+     (hasheq 'kind 3.0 'tag 'liberator-ag
+             'ground-range gr 'air-range 0.0
+             'ground-dps (fl* 0.40 gdps) 'air-dps 0.0)]
+    [(tempest)
+     (define st (sc2-unit-combat-stats 'tempest))
+     (define gr (fast->fl (hash-ref st 'ground-range 10.0)))
+     (define ar (fast->fl (hash-ref st 'air-range 13.0)))
+     (define gdps (fast->fl (hash-ref st 'ground-dps 16.8)))
+     (define adps (fast->fl (hash-ref st 'air-dps 14.3)))
+     (hasheq 'kind 4.0 'tag 'tempest
+             'ground-range gr 'air-range ar
+             'ground-dps (fl* 0.95 gdps) 'air-dps (fl* 0.95 adps))]
+    [(high-templar)
+     (and (fl>= en-fl 75.0)
+          (let ([st (sc2-unit-combat-stats 'high-templar)])
+            (void st)
+            (hasheq 'kind 5.0 'tag 'psi-storm
+                    'ground-range 10.5 'air-range 10.5
+                    'ground-dps 24.0 'air-dps 24.0)))]
+    [(psi-storm)
+     (hasheq 'kind 5.0 'tag 'psi-storm
+             'ground-range 2.2 'air-range 2.2
+             'ground-dps 28.5 'air-dps 28.5)]
+    [(disruptor)
+     (and (fl<= cd-fl 3.0)
+          (let ([nr (disruptor-nova-catchable-range 3.15 #t #:disruptor-ready? #t)])
+            (hasheq 'kind 6.0 'tag 'disruptor-nova
+                    'ground-range (flmax 9.5 nr) 'air-range 0.0
+                    'ground-dps 28.0 'air-dps 0.0)))]
+    [(disruptor-phased)
+     (hasheq 'kind 6.0 'tag 'disruptor-nova
+             'ground-range 5.0 'air-range 0.0
+             'ground-dps 34.0 'air-dps 0.0)]
+    [else #f]))
+
 (define (ensure-fl-sim-unit su)
   (if (and (flonum? (tactical-sim-unit-hp su))
            (flonum? (tactical-sim-unit-max-hp su))
@@ -912,30 +1170,33 @@
            (flonum? (tactical-sim-unit-x su))
            (flonum? (tactical-sim-unit-collision-radius su)))
       su
-      (struct-copy tactical-sim-unit su
-                   [hp (fast->fl (tactical-sim-unit-hp su))]
-                   [max-hp (fast->fl (tactical-sim-unit-max-hp su))]
-                   [shield (fast->fl (tactical-sim-unit-shield su))]
-                   [armor (fast->fl (tactical-sim-unit-armor su))]
-                   [speed (fast->fl (tactical-sim-unit-speed su))]
-                   [ground-dps (fast->fl (tactical-sim-unit-ground-dps su))]
-                   [air-dps (fast->fl (tactical-sim-unit-air-dps su))]
-                   [ground-range (fast->fl (tactical-sim-unit-ground-range su))]
-                   [air-range (fast->fl (tactical-sim-unit-air-range su))]
-                   [weapon-period (fast->fl (tactical-sim-unit-weapon-period su))]
-                   [damage-point (fast->fl (tactical-sim-unit-damage-point su))]
-                   [weapon-cooldown (fast->fl (tactical-sim-unit-weapon-cooldown su))]
-                   [splash-radius (fast->fl (tactical-sim-unit-splash-radius su))]
-                   [energy (fast->fl (tactical-sim-unit-energy su))]
-                   [cost (fast->fl (tactical-sim-unit-cost su))]
-                   [x (fast->fl (tactical-sim-unit-x su))]
-                   [y (fast->fl (tactical-sim-unit-y su))]
-                   [radius (fast->fl (tactical-sim-unit-radius su))]
-                   [eta-sec (fast->fl (tactical-sim-unit-eta-sec su))]
-                   [collision-radius (fast->fl (tactical-sim-unit-collision-radius su))])))
+      (copy-sim-unit-lateral-spread!
+       su
+       (struct-copy tactical-sim-unit su
+                    [hp (fast->fl (tactical-sim-unit-hp su))]
+                    [max-hp (fast->fl (tactical-sim-unit-max-hp su))]
+                    [shield (fast->fl (tactical-sim-unit-shield su))]
+                    [armor (fast->fl (tactical-sim-unit-armor su))]
+                    [speed (fast->fl (tactical-sim-unit-speed su))]
+                    [ground-dps (fast->fl (tactical-sim-unit-ground-dps su))]
+                    [air-dps (fast->fl (tactical-sim-unit-air-dps su))]
+                    [ground-range (fast->fl (tactical-sim-unit-ground-range su))]
+                    [air-range (fast->fl (tactical-sim-unit-air-range su))]
+                    [weapon-period (fast->fl (tactical-sim-unit-weapon-period su))]
+                    [damage-point (fast->fl (tactical-sim-unit-damage-point su))]
+                    [weapon-cooldown (fast->fl (tactical-sim-unit-weapon-cooldown su))]
+                    [splash-radius (fast->fl (tactical-sim-unit-splash-radius su))]
+                    [energy (fast->fl (tactical-sim-unit-energy su))]
+                    [cost (fast->fl (tactical-sim-unit-cost su))]
+                    [x (fast->fl (tactical-sim-unit-x su))]
+                    [y (fast->fl (tactical-sim-unit-y su))]
+                    [radius (fast->fl (tactical-sim-unit-radius su))]
+                    [eta-sec (fast->fl (tactical-sim-unit-eta-sec su))]
+                    [collision-radius (fast->fl (tactical-sim-unit-collision-radius su))]))))
 
 (define (clone-tactical-sim-unit su)
-  (struct-copy tactical-sim-unit (ensure-fl-sim-unit su)))
+  (define fl-su (ensure-fl-sim-unit su))
+  (copy-sim-unit-lateral-spread! fl-su (struct-copy tactical-sim-unit fl-su)))
 
 (define (reset-sim-units! srcs dsts)
   (let loop ([s srcs] [d dsts])
@@ -949,6 +1210,7 @@
       (set-tactical-sim-unit-x! dst (tactical-sim-unit-x src))
       (set-tactical-sim-unit-y! dst (tactical-sim-unit-y src))
       (set-tactical-sim-unit-eta-sec! dst (tactical-sim-unit-eta-sec src))
+      (copy-sim-unit-lateral-spread! src dst)
       (loop (cdr s) (cdr d)))))
 
 (define (cluster-tactical-arenas ally-units raw-enemy-units enemy-bldgs
@@ -1051,8 +1313,13 @@
                        (loop (add1 j) acc sx sy n-sq))])))
             (set! squads (cons (vector cluster (fl/ sx (exact->inexact n-sq)) (fl/ sy (exact->inexact n-sq))) squads))))
 
+        (define hazard-decoy-entities
+          (for/list ([e (in-list raw-enemy-units)]
+                     #:when (and (hash? e)
+                                 (memq (hash-ref e 'type #f) '(disruptor-phased psi-storm))))
+            e))
         (define bldg-vecs
-          (for/list ([eb (in-list enemy-bldgs)])
+          (for/list ([eb (in-list (append enemy-bldgs hazard-decoy-entities))])
             (vector eb
                     (fast->fl (hash-ref eb 'x 999.0))
                     (fast->fl (hash-ref eb 'y 999.0))
@@ -1089,7 +1356,9 @@
                        #:when (let* ([dx (fl- (fast->fl (vector-ref ev 1)) cx-fl)]
                                      [dy (fl- (fast->fl (vector-ref ev 2)) cy-fl)]
                                      [lim-sq (if (memq (vector-ref ev 3)
-                                                       '(tempest carrier brood-lord broodlord battlecruiser siege-tank-sieged))
+                                                       '(tempest carrier brood-lord broodlord battlecruiser
+                                                         siege-tank-sieged lurker-burrowed lurker-mp-burrowed
+                                                         liberator-ag high-templar disruptor))
                                                  siege-cap-eng-rad-sq-fl
                                                  eng-rad-sq-fl)])
                                 (fl<= (fl+ (fl* dx dx) (fl* dy dy)) lim-sq)))
@@ -1128,7 +1397,9 @@
                            [dy (fl- (fast->fl (vector-ref ev 2)) cy-fl)]
                            [d2 (fl+ (fl* dx dx) (fl* dy dy))]
                            [lim-sq (if (memq (vector-ref ev 3)
-                                             '(tempest carrier brood-lord broodlord battlecruiser siege-tank-sieged))
+                                             '(tempest carrier brood-lord broodlord battlecruiser
+                                               siege-tank-sieged lurker-burrowed lurker-mp-burrowed
+                                               liberator-ag high-templar disruptor))
                                        siege-cap-eng-rad-sq-fl
                                        eng-rad-sq-fl)])
                       (if (and (fl> d2 lim-sq) (fl<= d2 reinf-rad-sq))
@@ -1203,8 +1474,8 @@
               (tactical-sim-unit-ground-dps attacker))
           0.0)))
 
-(define (step-kinematic-side! actors opponents action opp-det? side-z opp-z ally-side?
-                              arena dt ally-worker-count)
+(define (step-kinematic-side! actors opponents action opp-action opp-det? side-z opp-z ally-side?
+                              arena dt ally-worker-count opp-gnd-spread opp-air-spread)
   (define elev-mult
     (cond
       [(fl> side-z (fl+ opp-z 0.5)) 1.15]
@@ -1371,6 +1642,20 @@
              (when (fl> srad 0.5)
                (define srad-sq (fl* srad srad))
                (define splash-dmg (fl* (if flank? 0.25 0.50) eff-dmg))
+               (define t-sv (tactical-sim-unit-spread-vec target))
+               (define t-cnt (vector-ref t-sv 2))
+               (when (>= t-cnt 2)
+                 (define base-clump
+                   (sim-unit-effective-clump-exposure target opp-gnd-spread opp-air-spread))
+                 (define act-mod
+                   (cond [(eq? opp-action 'FlankSurround) 0.35]
+                         [(eq? opp-action 'StutterKiteBack) 0.65]
+                         [else 1.0]))
+                 (define eff-nbrs
+                   (flmin 2.5 (fl* (fl* base-clump act-mod) (exact->inexact (- t-cnt 1)))))
+                 (define intra-sp (fl* 0.35 (fl* eff-nbrs eff-dmg)))
+                 (when (fl> intra-sp 0.0)
+                   (set-tactical-sim-unit-hp! target (fl- (tactical-sim-unit-hp target) intra-sp))))
                (let aloop ([rem-a opponents])
                  (unless (null? rem-a)
                    (define adj (car rem-a))
@@ -1455,40 +1740,132 @@
           (set-tactical-sim-unit-weapon-cooldown! u (flmax 0.0 (fl- cd dt)))))
       (loop (cdr rem))))
 
-  ;; Oracle Stasis Ward hazard penalty: penalize CommitFocusFire / KiteForwardChase when an enemy
-  ;; stasis trap is within 4.5 tiles of friendly short-range units, rewarding StutterKiteBack / FlankSurround
+  ;; Loop 91 Item 6: General physics-driven siege/splash zone hazard evaluation querying
+  ;; `(sc2-unit-combat-stats sym)` per target domain (SiegeTank 13t, Lurker 8-10t, Liberator-AG
+  ;; 10t zone, Tempest 10t ground vs 13t/15t air, Psi-Storm, Disruptor Nova, Stasis Ward)
+  ;; modulated by `(std-x, std-y)` lateral spread.
+  (define ally-gnd-spread (compute-domain-squad-spread-hypot sim-allies #f))
+  (define ally-air-spread (compute-domain-squad-spread-hypot sim-allies #t))
+  (define enemy-gnd-spread (compute-domain-squad-spread-hypot sim-enemies #f))
+  (define enemy-air-spread (compute-domain-squad-spread-hypot sim-enemies #t))
   (when (and check-stasis?
-             (memq our-action '(CommitFocusFire KiteForwardChase HoldChoke))
-             (or (for/or ([e (in-list sim-enemies)])
-                   (and (fl> (tactical-sim-unit-hp e) 0.0)
-                        (memq (tactical-sim-unit-type e) '(oracle-stasis-trap stasis-ward))))
-                 (for/or ([eb (in-list (tactical-arena-enemy-structures arena))])
-                   (and (hash? eb)
-                        (memq (hash-ref eb 'type #f) '(oracle-stasis-trap stasis-ward))))))
-    (for ([a (in-list sim-allies)]
-          #:when (and (fl> (tactical-sim-unit-hp a) 0.0)
-                      (not (tactical-sim-unit-flying? a))
-                      (fl<= (tactical-sim-unit-ground-range a) 4.5)))
-      (define ax (tactical-sim-unit-x a))
-      (define ay (tactical-sim-unit-y a))
-      (define near-trap?
-        (or (for/or ([e (in-list sim-enemies)])
-              (and (fl> (tactical-sim-unit-hp e) 0.0)
-                   (memq (tactical-sim-unit-type e) '(oracle-stasis-trap stasis-ward))
-                   (let ([dx (fl- ax (tactical-sim-unit-x e))]
-                         [dy (fl- ay (tactical-sim-unit-y e))])
-                     (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 20.25))))
-            (for/or ([eb (in-list (tactical-arena-enemy-structures arena))])
-              (and (hash? eb)
-                   (memq (hash-ref eb 'type #f) '(oracle-stasis-trap stasis-ward))
-                   (let ([dx (fl- ax (fast->fl (hash-ref eb 'x 999.0)))]
-                         [dy (fl- ay (fast->fl (hash-ref eb 'y 999.0)))])
-                     (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 20.25))))))
-      (when near-trap?
-        (set-tactical-sim-unit-hp! a (flmax 1.0 (fl- (tactical-sim-unit-hp a) (fl* 18.0 dt)))))))
+             (memq our-action '(CommitFocusFire KiteForwardChase HoldChoke)))
+    (define frontal-or-hold?
+      (memq our-action '(CommitFocusFire KiteForwardChase HoldChoke)))
+    (define hold-choke? (eq? our-action 'HoldChoke))
+    (define cur-ally-cost
+      (for/fold ([s 0.0]) ([a (in-list sim-allies)])
+        (if (fl> (tactical-sim-unit-hp a) 0.0) (fl+ s (tactical-sim-unit-cost a)) s)))
+    (define cur-enemy-cost
+      (for/fold ([s 0.0]) ([e (in-list sim-enemies)])
+        (if (fl> (tactical-sim-unit-hp e) 0.0) (fl+ s (tactical-sim-unit-cost e)) s)))
+    (define not-overwhelming? (fl< cur-ally-cost (fl* 1.35 cur-enemy-cost)))
+    (define not-dominant-150? (fl< cur-ally-cost (fl* 1.50 cur-enemy-cost)))
+    (define underdog-or-even? (fl< cur-ally-cost (fl* 1.05 cur-enemy-cost)))
+    (define active-hazards
+      (append
+       (for/fold ([acc '()]) ([e (in-list sim-enemies)])
+         (if (and (fl> (tactical-sim-unit-hp e) 0.0)
+                  (fl<= (tactical-sim-unit-eta-sec e) 0.0))
+             (let ([sp (enemy-siege-splash-hazard-spec
+                        (tactical-sim-unit-type e)
+                        (tactical-sim-unit-energy e)
+                        (tactical-sim-unit-weapon-cooldown e))])
+               (if sp
+                   (cons (vector (tactical-sim-unit-x e) (tactical-sim-unit-y e) sp) acc)
+                   acc))
+             acc))
+       (for/fold ([acc '()]) ([eb (in-list (tactical-arena-enemy-structures arena))])
+         (if (hash? eb)
+             (let ([sp (enemy-siege-splash-hazard-spec
+                        (hash-ref eb 'type #f)
+                        (hash-ref eb 'energy 0.0)
+                        (hash-ref eb 'weapon-cooldown 0.0))])
+               (if sp
+                   (cons (vector (fast->fl (hash-ref eb 'x 999.0))
+                                 (fast->fl (hash-ref eb 'y 999.0))
+                                 sp)
+                         acc)
+                   acc))
+             acc))))
+    (when (pair? active-hazards)
+      (for ([a (in-list sim-allies)]
+            #:when (and (fl> (tactical-sim-unit-hp a) 0.0)
+                        (fl<= (tactical-sim-unit-eta-sec a) 0.0)))
+        (define fly? (tactical-sim-unit-flying? a))
+        (define ax (tactical-sim-unit-x a))
+        (define ay (tactical-sim-unit-y a))
+        (define spd (tactical-sim-unit-speed a))
+        (define aa-dps (tactical-sim-unit-air-dps a))
+        (define ag-rng (tactical-sim-unit-ground-range a))
+        (define aa-rng (tactical-sim-unit-air-range a))
+        (define clump (sim-unit-effective-clump-exposure a ally-gnd-spread ally-air-spread))
+        (let hloop ([rem active-hazards]
+                    [cur-hp (tactical-sim-unit-hp a)]
+                    [stasis-hit? #f])
+          (cond
+            [(null? rem)
+             (set-tactical-sim-unit-hp! a cur-hp)]
+            [else
+             (define hv (car rem))
+             (define hx (vector-ref hv 0))
+             (define hy (vector-ref hv 1))
+             (define sp (vector-ref hv 2))
+             (define kind (hash-ref sp 'kind 0.0))
+             (define dom-r (hash-ref sp (if fly? 'air-range 'ground-range) 0.0))
+             (define dom-pen (hash-ref sp (if fly? 'air-dps 'ground-dps) 0.0))
+             (if (or (fl<= dom-r 0.0) (fl<= dom-pen 0.0))
+                 (hloop (cdr rem) cur-hp stasis-hit?)
+                 (let* ([dx (fl- ax hx)]
+                        [dy (fl- ay hy)]
+                        [d2 (fl+ (fl* dx dx) (fl* dy dy))])
+                   (if (fl> d2 (fl* dom-r dom-r))
+                       (hloop (cdr rem) cur-hp stasis-hit?)
+                       (let* ([dist (flsqrt d2)]
+                              [pen-rate
+                               (cond
+                                 [(fl= kind 1.0)
+                                  (if (and frontal-or-hold? (not fly?) (not stasis-hit?) (fl<= ag-rng 4.5))
+                                      dom-pen
+                                      0.0)]
+                                 [(fl= kind 2.0)
+                                  (if (and frontal-or-hold? not-overwhelming? (not fly?)
+                                           (or (fl> dist (fl+ ag-rng 0.75)) (fl>= clump 0.45)))
+                                      (fl* dom-pen (fl+ 0.40 (fl* 0.60 clump)))
+                                      0.0)]
+                                 [(fl= kind 3.0)
+                                  (if (and frontal-or-hold? not-overwhelming? (not fly?)
+                                           (or (fl<= aa-dps 0.0) (fl> dist (fl+ aa-rng 0.5)) hold-choke?))
+                                      (fl* dom-pen (fl+ 0.45 (fl* 0.35 clump)))
+                                      0.0)]
+                                 [(fl= kind 4.0)
+                                  (if (and (or hold-choke? (and frontal-or-hold? underdog-or-even?))
+                                           (or (fl<= aa-dps 0.0) (fl> dist (fl+ aa-rng 1.25))))
+                                      (fl* dom-pen (if hold-choke? 1.0 0.75))
+                                      0.0)]
+                                 [(fl= kind 5.0)
+                                  (if (and frontal-or-hold? not-dominant-150?)
+                                      (fl* dom-pen (fl+ 0.35 (fl* 0.65 clump)))
+                                      0.0)]
+                                 [(fl= kind 6.0)
+                                  (if (and frontal-or-hold? not-dominant-150? (not fly?))
+                                      (let ([nr (flmax 5.0
+                                                  (flmin dom-r
+                                                    (fl+ (fl- 14.25 (fl* 1.85 spd))
+                                                         (if (fl>= clump 0.55) 1.0 0.0))))])
+                                        (if (fl<= d2 (fl* nr nr))
+                                            (fl* dom-pen (fl+ 0.40 (fl* 0.60 clump)))
+                                            0.0))
+                                      0.0)]
+                                 [else 0.0])])
+                         (hloop (cdr rem)
+                                (if (fl> pen-rate 0.0)
+                                    (flmax 1.0 (fl- cur-hp (fl* pen-rate dt)))
+                                    cur-hp)
+                                (or stasis-hit? (and (fl= kind 1.0) (fl> pen-rate 0.0))))))))])))))
 
-  (step-kinematic-side! sim-allies sim-enemies our-action enemy-det? our-z enemy-z #t arena dt ally-worker-count)
-  (step-kinematic-side! sim-enemies sim-allies enemy-action ally-det? enemy-z our-z #f arena dt ally-worker-count))
+  (step-kinematic-side! sim-allies sim-enemies our-action enemy-action enemy-det? our-z enemy-z #t arena dt ally-worker-count enemy-gnd-spread enemy-air-spread)
+  (step-kinematic-side! sim-enemies sim-allies enemy-action our-action ally-det? enemy-z our-z #f arena dt ally-worker-count ally-gnd-spread ally-air-spread))
 
 (define (compute-arena-horizon-metrics init-allies init-enemies sim-allies sim-enemies
                                       [given-init-ally-cost #f] [given-init-enemy-cost #f])
@@ -1630,21 +2007,37 @@
                  [clk (if (tactical-sim-unit-cloaked? u0) 1 0)]
                  [min-id (tactical-sim-unit-id u0)])
         (if (null? cur)
-            (let ([fcnt (exact->inexact cnt)])
-              (struct-copy tactical-sim-unit u0
-                           [id min-id]
-                           [hp hp]
-                           [max-hp mhp]
-                           [shield sh]
-                           [ground-dps gdps]
-                           [air-dps adps]
-                           [cost cost]
-                           [x (fl/ sx fcnt)]
-                           [y (fl/ sy fcnt)]
-                           [weapon-cooldown (fl/ scd fcnt)]
-                           [energy (fl/ sen fcnt)]
-                           [eta-sec (fl/ seta fcnt)]
-                           [cloaked? (>= (* 2 clk) cnt)]))
+            (let* ([fcnt (exact->inexact cnt)]
+                   [mx (fl/ sx fcnt)]
+                   [my (fl/ sy fcnt)]
+                   [rep (struct-copy tactical-sim-unit u0
+                                     [id min-id]
+                                     [hp hp]
+                                     [max-hp mhp]
+                                     [shield sh]
+                                     [ground-dps gdps]
+                                     [air-dps adps]
+                                     [cost cost]
+                                     [x mx]
+                                     [y my]
+                                     [weapon-cooldown (fl/ scd fcnt)]
+                                     [energy (fl/ sen fcnt)]
+                                     [eta-sec (fl/ seta fcnt)]
+                                     [cloaked? (>= (* 2 clk) cnt)])])
+              ;; Exact canonical-order population `(std-x, std-y)` (100% permutation-invariant)
+              (let vloop ([rem chunk] [vx 0.0] [vy 0.0])
+                (if (null? rem)
+                    (let ([std-x (flsqrt (flmax 0.0 (fl/ vx fcnt)))]
+                          [std-y (flsqrt (flmax 0.0 (fl/ vy fcnt)))])
+                      (hash-set! SIM-UNIT-LATERAL-SPREAD-HT rep
+                                 (vector-immutable std-x std-y cnt))
+                      rep)
+                    (let* ([cu (car rem)]
+                           [dx (fl- (tactical-sim-unit-x cu) mx)]
+                           [dy (fl- (tactical-sim-unit-y cu) my)])
+                      (vloop (cdr rem)
+                             (fl+ vx (fl* dx dx))
+                             (fl+ vy (fl* dy dy)))))))
             (let ([u (car cur)]
                   [uid (tactical-sim-unit-id (car cur))])
               (loop (cdr cur)
@@ -1707,13 +2100,15 @@
                  (if (fl<= (flabs (fl- scale 1.0)) 1e-6)
                      kept
                      (for/list ([u (in-list kept)])
-                       (struct-copy tactical-sim-unit u
-                                    [hp (fl* scale (tactical-sim-unit-hp u))]
-                                    [max-hp (fl* scale (tactical-sim-unit-max-hp u))]
-                                    [shield (fl* scale (tactical-sim-unit-shield u))]
-                                    [ground-dps (fl* scale (tactical-sim-unit-ground-dps u))]
-                                    [air-dps (fl* scale (tactical-sim-unit-air-dps u))]
-                                    [cost (fl* scale (tactical-sim-unit-cost u))])))))))]))
+                       (copy-sim-unit-lateral-spread!
+                        u
+                        (struct-copy tactical-sim-unit u
+                                     [hp (fl* scale (tactical-sim-unit-hp u))]
+                                     [max-hp (fl* scale (tactical-sim-unit-max-hp u))]
+                                     [shield (fl* scale (tactical-sim-unit-shield u))]
+                                     [ground-dps (fl* scale (tactical-sim-unit-ground-dps u))]
+                                     [air-dps (fl* scale (tactical-sim-unit-air-dps u))]
+                                     [cost (fl* scale (tactical-sim-unit-cost u))]))))))))]))
 
 (define (compress-arena-sim-units units [max-rep 4])
   (compress-sim-units-by-type units '() max-rep))
@@ -1844,16 +2239,24 @@
                  (tactical-arena-reinforcing-enemies arena)))))
   (define sim-allies (or given-sim-allies (map clone-tactical-sim-unit init-allies)))
   (define sim-enemies (or given-sim-enemies (map clone-tactical-sim-unit init-enemies)))
-  (define check-stasis?
+  (define check-hazards?
     (or (for/or ([e (in-list init-enemies)])
-          (memq (tactical-sim-unit-type e) '(oracle-stasis-trap stasis-ward)))
+          (and (enemy-siege-splash-hazard-spec
+                (tactical-sim-unit-type e)
+                (tactical-sim-unit-energy e)
+                (tactical-sim-unit-weapon-cooldown e))
+               #t))
         (for/or ([eb (in-list (tactical-arena-enemy-structures arena))])
           (and (hash? eb)
-               (memq (hash-ref eb 'type #f) '(oracle-stasis-trap stasis-ward))))))
+               (enemy-siege-splash-hazard-spec
+                (hash-ref eb 'type #f)
+                (hash-ref eb 'energy 0.0)
+                (hash-ref eb 'weapon-cooldown 0.0))
+               #t))))
   (simulate-mirrored-arena-pair-fast arena our-action enemy-action
                                      init-allies init-enemies
                                      sim-allies sim-enemies
-                                     check-stasis?))
+                                     check-hazards?))
 
 (define (candidate-actions-for-arena arena)
   (define has-cloak-or-harass?
@@ -1880,14 +2283,17 @@
 (define OUR-CAND-NOCLOAK-FX (fxvector 0 1 2 3 5 6))
 (define WORKER-VAL-FL (exact->inexact SC2-WORKER-KILL-ECONOMIC-VALUE))
 (define HERO-PEN-FL (exact->inexact SC2-HERO-UNIT-LOSS-PENALTY))
-(define EMPTY-TRAP-FL (flvector))
+(define EMPTY-HAZ-FL (flvector))
 
 (define (pack-sim-units-to-buf! units flb fxb)
+  (define gnd-spread (compute-domain-squad-spread-hypot units #f))
+  (define air-spread (compute-domain-squad-spread-hypot units #t))
   (let loop ([rem units] [i 0])
     (unless (null? rem)
       (define su (car rem))
-      (define b (* i 19))
-      (define ib (* i 6))
+      (define sv (tactical-sim-unit-spread-vec su))
+      (define b (* i KERNEL-FSTRIDE))
+      (define ib (* i KERNEL-ISTRIDE))
       (flvector-set! flb b (tactical-sim-unit-hp su))
       (flvector-set! flb (+ b 1) (tactical-sim-unit-max-hp su))
       (flvector-set! flb (+ b 2) (tactical-sim-unit-shield su))
@@ -1907,13 +2313,72 @@
       (flvector-set! flb (+ b 16) (tactical-sim-unit-y su))
       (flvector-set! flb (+ b 17) (tactical-sim-unit-radius su))
       (flvector-set! flb (+ b 18) (tactical-sim-unit-eta-sec su))
+      (flvector-set! flb (+ b 19) (sim-unit-effective-clump-exposure su gnd-spread air-spread))
       (fxvector-set! fxb ib (if (tactical-sim-unit-flying? su) 1 0))
       (fxvector-set! fxb (+ ib 1) (if (tactical-sim-unit-detector? su) 1 0))
       (fxvector-set! fxb (+ ib 2) (if (tactical-sim-unit-cloaked? su) 1 0))
       (fxvector-set! fxb (+ ib 3) (if (tactical-sim-unit-can-cloak? su) 1 0))
       (fxvector-set! fxb (+ ib 4) (tactical-sim-unit-attr-flags su))
-      (fxvector-set! fxb (+ ib 5) (if (memq (tactical-sim-unit-type su) '(oracle-stasis-trap stasis-ward)) 1 0))
+      (fxvector-set! fxb (+ ib 5) (vector-ref sv 2))
       (loop (cdr rem) (+ i 1)))))
+
+(define (build-enemy-hazard-zones-fl init-enemies enemy-structures)
+  (define unit-entries
+    (for/fold ([acc '()]) ([e (in-list init-enemies)] [j (in-naturals)])
+      (define sp
+        (enemy-siege-splash-hazard-spec
+         (tactical-sim-unit-type e)
+         (tactical-sim-unit-energy e)
+         (tactical-sim-unit-weapon-cooldown e)))
+      (if sp
+          (cons (vector (exact->inexact j)
+                        (tactical-sim-unit-x e)
+                        (tactical-sim-unit-y e)
+                        sp)
+                acc)
+          acc)))
+  (define struct-raw
+    (for/fold ([acc '()]) ([eb (in-list enemy-structures)])
+      (if (hash? eb)
+          (let ([sp (enemy-siege-splash-hazard-spec
+                     (hash-ref eb 'type #f)
+                     (hash-ref eb 'energy 0.0)
+                     (hash-ref eb 'weapon-cooldown 0.0))])
+            (if sp
+                (cons (vector -1.0
+                              (fast->fl (hash-ref eb 'x 999.0))
+                              (fast->fl (hash-ref eb 'y 999.0))
+                              sp)
+                      acc)
+                acc))
+          acc)))
+  (define sorted-structs
+    (sort struct-raw
+          (lambda (a b)
+            (define ka (hash-ref (vector-ref a 3) 'kind 0.0))
+            (define kb (hash-ref (vector-ref b 3) 'kind 0.0))
+            (cond
+              [(not (fl= ka kb)) (fl< ka kb)]
+              [(not (fl= (vector-ref a 1) (vector-ref b 1)))
+               (fl< (vector-ref a 1) (vector-ref b 1))]
+              [else (fl< (vector-ref a 2) (vector-ref b 2))]))))
+  (define all-entries (append (reverse unit-entries) sorted-structs))
+  (define nhaz (length all-entries))
+  (if (zero? nhaz)
+      (values EMPTY-HAZ-FL 0)
+      (let ([v (make-flvector (* nhaz HAZ-FSTRIDE))])
+        (for ([ent (in-list all-entries)] [k (in-naturals)])
+          (define hb (* k HAZ-FSTRIDE))
+          (define sp (vector-ref ent 3))
+          (flvector-set! v hb (vector-ref ent 0))
+          (flvector-set! v (+ hb 1) (vector-ref ent 1))
+          (flvector-set! v (+ hb 2) (vector-ref ent 2))
+          (flvector-set! v (+ hb 3) (hash-ref sp 'kind 0.0))
+          (flvector-set! v (+ hb 4) (hash-ref sp 'ground-range 0.0))
+          (flvector-set! v (+ hb 5) (hash-ref sp 'air-range 0.0))
+          (flvector-set! v (+ hb 6) (hash-ref sp 'ground-dps 0.0))
+          (flvector-set! v (+ hb 7) (hash-ref sp 'air-dps 0.0)))
+        (values v nhaz))))
 
 (define (evaluate-arena-minimax-and-regret! brain arena frame #:strategic-opp-depth [_opp-d 1])
   (define aid (tactical-arena-id arena))
@@ -1938,36 +2403,21 @@
     (let loop ([r init-allies] [s 0.0]) (if (null? r) s (loop (cdr r) (fl+ s (tactical-sim-unit-cost (car r)))))))
   (define init-enemy-cost
     (let loop ([r init-enemies] [s 0.0]) (if (null? r) s (loop (cdr r) (fl+ s (tactical-sim-unit-cost (car r)))))))
-  (define trap-coords
-    (for/fold ([acc '()]) ([eb (in-list (tactical-arena-enemy-structures arena))])
-      (if (and (hash? eb) (memq (hash-ref eb 'type #f) '(oracle-stasis-trap stasis-ward)))
-          (cons (cons (fast->fl (hash-ref eb 'x 999.0)) (fast->fl (hash-ref eb 'y 999.0))) acc)
-          acc)))
-  (define enemy-has-trap?
-    (let loop ([r init-enemies])
-      (and (pair? r)
-           (or (memq (tactical-sim-unit-type (car r)) '(oracle-stasis-trap stasis-ward))
-               (loop (cdr r))))))
-  (define check-stasis? (or enemy-has-trap? (pair? trap-coords)))
-  (define ntraps (length trap-coords))
-  (define trap-xy
-    (if (zero? ntraps)
-        EMPTY-TRAP-FL
-        (let ([v (make-flvector (* 2 ntraps))])
-          (for ([p (in-list trap-coords)] [i (in-naturals)])
-            (flvector-set! v (* 2 i) (car p))
-            (flvector-set! v (+ (* 2 i) 1) (cdr p)))
-          v)))
+  (define-values (haz-fl nhaz)
+    (build-enemy-hazard-zones-fl init-enemies (tactical-arena-enemy-structures arena)))
+  (define has-hazards? (> nhaz 0))
   (define need-cap (max 16 na ne))
   (define bcache (hash-ref! ROLLOUT-CACHE-BY-STATE brain make-hasheqv))
   (define kpool
     (let ([existing (hash-ref bcache '__kernel-pool #f)])
-      (if (and existing (>= (vector-ref existing 11) need-cap))
+      (if (and existing
+               (>= (vector-ref existing 11) need-cap)
+               (>= (flvector-length (vector-ref existing 0)) (* need-cap KERNEL-FSTRIDE)))
           existing
-          (let ([v (vector (make-flvector (* need-cap 19)) (make-fxvector (* need-cap 6))
-                           (make-flvector (* need-cap 19)) (make-fxvector (* need-cap 6))
-                           (make-flvector (* need-cap 19)) (make-fxvector (* need-cap 6))
-                           (make-flvector (* need-cap 19)) (make-fxvector (* need-cap 6))
+          (let ([v (vector (make-flvector (* need-cap KERNEL-FSTRIDE)) (make-fxvector (* need-cap KERNEL-ISTRIDE))
+                           (make-flvector (* need-cap KERNEL-FSTRIDE)) (make-fxvector (* need-cap KERNEL-ISTRIDE))
+                           (make-flvector (* need-cap KERNEL-FSTRIDE)) (make-fxvector (* need-cap KERNEL-ISTRIDE))
+                           (make-flvector (* need-cap KERNEL-FSTRIDE)) (make-fxvector (* need-cap KERNEL-ISTRIDE))
                            (make-flvector 2)
                            (make-flvector 20)
                            (make-flvector 12)
@@ -2004,11 +2454,11 @@
   (define-values (best-code pred-code)
     (eval-arena-minimax-kernel! ia-fl ia-fx sa-fl sa-fx na
                                 ie-fl ie-fx se-fl se-fx ne
-                                trap-xy ntraps
+                                haz-fl nhaz
                                 our-cands-fx n-our ENEMY-CAND-FX 5 cur-committed-code
                                 (and (tactical-arena-ally-has-detection? arena) #t)
                                 (and (tactical-arena-enemy-has-detection? arena) #t)
-                                check-stasis?
+                                has-hazards?
                                 SIM-D1-TICKS SIM-D2-TICKS SIM-D3-TICKS
                                 params-fl scratch-fl out-vals))
   (define best-oa (vector-ref CODE->ACTION-VEC best-code))
@@ -2019,7 +2469,7 @@
     (simulate-mirrored-arena-pair-fast arena best-oa pred-enemy-action
                                        init-allies init-enemies
                                        sim-allies-buf sim-enemies-buf
-                                       check-stasis?
+                                       has-hazards?
                                        init-ally-cost
                                        init-enemy-cost))
   (values best-oa pred-enemy-action best-val cur-val best-rollout))

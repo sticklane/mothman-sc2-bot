@@ -165,7 +165,9 @@
          attribute-counter-unit-for-enemy
          archetype-signature-unit
          compute-calibrated-win-prob
-         compute-calibrated-snowball-adv)
+         compute-calibrated-snowball-adv
+         mirror-opponent-off-cone?
+         evaluate-dual-regime-mirror-plan)
 
 ;; =============================================================================
 ;; 1. Unit & Structure Cost Lookup (Single-Source via `lib/sc2-game-constants.rkt`)
@@ -851,7 +853,9 @@
          #:our-nat-x [raw-our-nat-x 50]
          #:our-nat-y [raw-our-nat-y 56]
          #:enemy-exp-x [raw-enemy-exp-x 142]
-         #:enemy-exp-y [raw-enemy-exp-y 136])
+         #:enemy-exp-y [raw-enemy-exp-y 136]
+         #:off-cone? [off-cone? #f]
+         #:owm-believed-supply [owm-bel-sup #f])
   (define _frame (safe-frame raw-frame))
   (define ally-units (safe-hash-list raw-ally-units))
   (define enemy-units (safe-hash-list raw-enemy-units))
@@ -896,15 +900,25 @@
                     (+ sy (if (flonum? uy) uy (safe-real uy 56.0)))))
           (values sup cnt sx sy))))
 
-  ;; Zero-Sum Spatial Conservation: every unit seen at (x, y) is ALREADY accounted for in
-  ;; `seen-enemy-unit-costs` inside `ledger`, so it reduces `unaccounted-minerals` and
-  ;; CANNOT simultaneously be in fog-of-war elsewhere!
+  ;; Zero-Sum Spatial Conservation + Off-Cone Kinematic/Economic Fallback:
+  ;; Every unit seen at (x, y) is ALREADY accounted for in `seen-enemy-unit-costs`
+  ;; inside `ledger`. When an opponent exits human `reachability_cone` build-order
+  ;; priors (`off-cone?` = #t, e.g. AI Arena proxy/all-in/macro skew), fall back
+  ;; cleanly to pure OWM economic conservation (`unaccounted-min + 1.5*unaccounted-gas`)
+  ;; and kinematic travel bounds (`eff-speed * dt`) without human rally assumptions!
+  (define raw-econ-unaccounted-supply
+    (cond
+      [(and (real? owm-bel-sup) (> owm-bel-sup 0))
+       (max 0 (inexact->exact (round (- (exact->inexact owm-bel-sup) seen-supply))))]
+      [(shadow-ledger? ledger)
+       (define u-min (max 0 (- (shadow-ledger-unaccounted-minerals ledger) (* 45 seen-supply))))
+       (define u-gas (max 0 (shadow-ledger-unaccounted-gas ledger)))
+       (if off-cone?
+           (max 0 (quotient (+ u-min (quotient (* 3 u-gas) 2)) 55)) ; physics: pure M + 1.5G supply conservation
+           (max 0 (quotient u-min 50)))]
+      [else 0]))
   (define unaccounted-supply
-    (if (shadow-ledger? ledger)
-        (max 0 (quotient (max 0 (- (shadow-ledger-unaccounted-minerals ledger)
-                                   (* 45 seen-supply)))
-                         50))
-        0))
+    (min (max 0 (- 200 seen-supply)) raw-econ-unaccounted-supply))
 
   (define obs-upgrades
     (if (enemy-tech-observation? tech-obs)
@@ -948,11 +962,17 @@
   (define path-factor (if has-transport-or-air? 1.0 1.18))
   (define eta-main
     (if (= e-cnt 0)
-        25.0
+        (if off-cone?
+            (max 8.0 (/ (* path-factor (dist enemy-exp-x enemy-exp-y our-base-x our-base-y))
+                        (max 4.2 (* 1.25 eff-speed)))) ; physics: pure kinematic off-cone travel bound
+            25.0)
         (/ (* path-factor (dist ex ey our-base-x our-base-y)) eff-speed)))
   (define eta-nat
     (if (= e-cnt 0)
-        20.0
+        (if off-cone?
+            (max 6.0 (/ (* path-factor (dist enemy-exp-x enemy-exp-y our-nat-x our-nat-y))
+                        (max 4.2 (* 1.25 eff-speed)))) ; physics: pure kinematic off-cone travel bound
+            20.0)
         (/ (* path-factor (dist ex ey our-nat-x our-nat-y)) eff-speed)))
   (define eta-enemy-exp
     (if (= e-cnt 0)
@@ -6674,6 +6694,219 @@
                           'mirror-preemptive-unit (mirror-mind-state-preemptive-counter-unit mstate))))
       (hasheq)))
 
+;; Weak side-table tracking previous observed enemy tech-building count per `mstate`
+;; so Depth-2 tech-pivot alerts fire cleanly on structural tech jumps as well as
+;; `unaccounted-gas >= 300` without mutating the `mirror-mind-state` struct ABI.
+(define MIRROR-LAST-TECH-COUNT-TABLE (make-weak-hasheq))
+
+(define MIRROR-HIGHER-TECH-BLDG-SET
+  (hasheq 'stargate #t 'fleet-beacon #t 'robotics-facility #t 'robotics-bay #t
+          'twilight-council #t 'templar-archive #t 'dark-shrine #t
+          'factory #t 'factory-techlab #t 'starport #t 'starport-techlab #t
+          'armory #t 'ghost-academy #t 'fusion-core #t
+          'roach-warren #t 'baneling-nest #t 'lair #t 'hive #t
+          'hydralisk-den #t 'lurker-den #t 'lurker-den-mp #t
+          'spire #t 'greater-spire #t 'infestation-pit #t 'ultralisk-cavern #t
+          'nydus-network #t 'nydus-canal #t))
+
+;; Synthesize virtual unit entries from fog-retained OWM calibrated unit counts
+;; for any unit types currently out of direct vision so Depth 0/1 continuous
+;; counter weights never drop to empty/remnant counts when the enemy steps into fog.
+(define (blend-enemy-units-with-owm-counts vis-enemy-units owm-counts-ht enemy-x enemy-y)
+  (if (not (hash? owm-counts-ht))
+      vis-enemy-units
+      (let ([vis-counts (make-hasheq)]
+            [extras '()])
+        (for ([e (in-list vis-enemy-units)])
+          (define ut (mirror-canonical-unit-sym (unit-type-sym e)))
+          (hash-set! vis-counts ut (add1 (hash-ref vis-counts ut 0))))
+        (for ([(ut tot-cnt) (in-hash owm-counts-ht)]
+              #:when (and (symbol? ut) (exact-integer? tot-cnt) (> tot-cnt 0)
+                          (not (mirror-building-or-noncombat-sym? ut))))
+          (define canon (mirror-canonical-unit-sym ut))
+          (define missing (max 0 (- tot-cnt (hash-ref vis-counts canon 0))))
+          (for ([i (in-range (min missing 24))]) ; physics: cap synthesized fog entries per type
+            (set! extras
+                  (cons (hasheq 'id (- -10000 (+ (* 32 (equal-hash-code canon)) i))
+                                'type canon
+                                'x enemy-x
+                                'y enemy-y)
+                        extras))))
+        (if (null? extras)
+            vis-enemy-units
+            (append vis-enemy-units extras)))))
+
+;; Hybrid Idea #1 (Part A): Detect when an opponent has exited human `reachability_cone`
+;; build-order priors (`33.9%` AI Arena ladder fit vs `69.2%` pro fit):
+;;   - Observed proxy structures (`is-proxy?` or within 45t of our natural)
+;;   - Extreme expansion skew (`enemy-bases >= 5` pre-7:00 or `1-base` past 4:15 without natural)
+;;   - Diffuse / unconfirmed BO-tree projection past 3:30 with large unaccounted bank.
+(define (mirror-opponent-off-cone? mstate raw-obs
+                                   #:ledger [given-ledger #f]
+                                   #:reading [given-reading #f])
+  (define obs (if (hash? raw-obs) raw-obs (hash)))
+  (define frame (safe-frame (hash-ref obs 'frame 0)))
+  (define enemy-bldgs (safe-hash-list (hash-ref obs 'enemy-buildings '())))
+  (define enemy-units (safe-hash-list (hash-ref obs 'enemy-units '())))
+  (define nat-x (safe-coord (hash-ref obs 'natural-x 50) 50))
+  (define nat-y (safe-coord (hash-ref obs 'natural-y 56) 56))
+  (define ledger
+    (or given-ledger
+        (and (mirror-mind-state? mstate) (mirror-mind-state-last-shadow-ledger mstate))))
+  (define reading
+    (or given-reading
+        (and (mirror-mind-state? mstate) (mirror-mind-state-last-action-reading mstate))))
+  (define proxy-seen?
+    (or (and (action-lens-reading? reading)
+             (action-lens-reading-proxy-or-rush-detected? reading))
+        (for/or ([b (in-list enemy-bldgs)])
+          (and (hash? b)
+               (or (eq? (hash-ref b 'is-proxy? #f) #t)
+                   (<= (dist2d (hash-ref b 'x 160) (hash-ref b 'y 160) nat-x nat-y) 45.0))))))
+  (define en-bases
+    (or (let ([v (hash-ref obs 'enemy-confirmed-bases #f)]) (and (real? v) (exact-round v)))
+        (for/sum ([b (in-list enemy-bldgs)])
+          (if (memq (unit-type-sym b)
+                    '(nexus command-center orbital-command planetary-fortress hatchery lair hive))
+              1 0))))
+  (define extreme-base-skew?
+    (or (and (< frame 9408) (>= en-bases 5)) ; pro-data: >= 5 bases before 7:00 = off-cone bot boom
+        (and (>= frame 5712) (= en-bases 1) (pair? enemy-bldgs)))) ; pro-data: 1-base past 4:15 = off-cone all-in
+  (define unanchored-midgame-fog?
+    (and (>= frame 4704) ; pro-data: past 3:30 opening tree window
+         (null? enemy-units)
+         (not (for/or ([b (in-list enemy-bldgs)])
+                (hash-ref MIRROR-HIGHER-TECH-BLDG-SET (unit-type-sym b) #f)))
+         (shadow-ledger? ledger)
+         (>= (+ (max 0 (shadow-ledger-unaccounted-minerals ledger))
+                (max 0 (shadow-ledger-unaccounted-gas ledger)))
+             550))) ; physics: >= 550 unaccounted resources with zero visible tech
+  (or proxy-seen? extreme-base-skew? unanchored-midgame-fog?))
+
+;; Pick a single pre-seeded safety counter / detector unlock from a Depth-2 tech-pivot prediction
+;; without inverting the primary Depth-0/1 core army mix.
+(define (pivot-safety-unlock-for-prediction our-race pred-enemy-unit tech-obs)
+  (define req-det?
+    (or (memq pred-enemy-unit '(dark-templar banshee lurker lurker-burrowed ghost widow-mine roach-burrowed infestor))
+        (and (enemy-tech-observation? tech-obs)
+             (enemy-tech-observation-requires-detection? tech-obs))))
+  (define air-pivot?
+    (memq pred-enemy-unit '(oracle phoenix void-ray carrier tempest mothership
+                            mutalisk corruptor brood-lord viper
+                            banshee liberator viking-fighter battlecruiser)))
+  (cond
+    [req-det?
+     (case our-race
+       [(Terran)  'missile-turret]
+       [(Protoss) 'observer]
+       [(Zerg)    'spore-crawler]
+       [else      'missile-turret])]
+    [air-pivot?
+     (case our-race
+       [(Terran)  'viking-fighter]
+       [(Protoss) 'stalker]
+       [(Zerg)    'corruptor]
+       [else      'marine])]
+    [(memq pred-enemy-unit '(colossus siege-tank siege-tank-sieged disruptor high-templar archon ultralisk))
+     (case our-race
+       [(Terran)  (if (eq? pred-enemy-unit 'colossus) 'viking-fighter 'ghost)]
+       [(Protoss) 'immortal]
+       [(Zerg)    (if (eq? pred-enemy-unit 'colossus) 'corruptor 'viper)]
+       [else      'marauder])]
+    [else
+     (case our-race
+       [(Terran)  'marauder]
+       [(Protoss) 'immortal]
+       [(Zerg)    'hydralisk]
+       [else      'marine])]))
+
+;; Hybrid Idea #1 (Part B): Dual-Regime Mirror-Mind Evaluator
+;;   1. Steady-state unit counter locked to Depth 0/1 (`73.2%` pro spend accuracy)
+;;      over OWM fog-retained enemy unit counts (`owm-unit-counts`).
+;;   2. Depth 2 invoked strictly as an event-driven tech-pivot detector when
+;;      `unaccounted-gas >= 300`, enemy tech-building count jumps, or hidden air/cloak
+;;      hypothesis fires -> emits 1 pre-seeded safety counter unlock (`pivot-safety-unlock`).
+;;   3. Off-cone opponents (`mirror-opponent-off-cone?`) lock continuous response to
+;;      observational/kinematic Depth 0/1 + pure OWM conservation bounds.
+(define (evaluate-dual-regime-mirror-plan
+         mstate raw-obs
+         #:owm-unit-counts [kw-owm-counts #f]
+         #:owm-unaccounted-gas [kw-owm-unacc-gas #f])
+  (define obs (if (hash? raw-obs) raw-obs (hash)))
+  (define frame (safe-frame (hash-ref obs 'frame 0)))
+  (define ally-units (safe-hash-list (hash-ref obs 'ally-units '())))
+  (define ally-bldgs (safe-hash-list (hash-ref obs 'ally-buildings '())))
+  (define raw-enemy-units (safe-hash-list (hash-ref obs 'enemy-units '())))
+  (define enemy-bldgs (safe-hash-list (hash-ref obs 'enemy-buildings '())))
+  (define enemy-x (safe-coord (hash-ref obs 'enemy-x 160) 160))
+  (define enemy-y (safe-coord (hash-ref obs 'enemy-y 160) 160))
+  (define owm-counts
+    (or kw-owm-counts
+        (hash-ref obs 'owm-unit-counts #f)
+        (hash-ref obs 'enemy-unit-counts #f)))
+  (define blended-enemy-units
+    (blend-enemy-units-with-owm-counts raw-enemy-units owm-counts enemy-x enemy-y))
+  (define ledger (and (mirror-mind-state? mstate) (mirror-mind-state-last-shadow-ledger mstate)))
+  (define reading (and (mirror-mind-state? mstate) (mirror-mind-state-last-action-reading mstate)))
+  (define tech-obs (and (mirror-mind-state? mstate) (mirror-mind-state-last-tech-observation mstate)))
+  (define unacc-gas
+    (max 0
+         (cond
+           [(real? kw-owm-unacc-gas) (inexact->exact (round kw-owm-unacc-gas))]
+           [(real? (hash-ref obs 'unaccounted-gas #f))
+            (inexact->exact (round (hash-ref obs 'unaccounted-gas)))]
+           [(shadow-ledger? ledger) (max 0 (shadow-ledger-unaccounted-gas ledger))]
+           [else 0])))
+  (define cur-tech-cnt
+    (for/sum ([b (in-list enemy-bldgs)])
+      (if (hash-ref MIRROR-HIGHER-TECH-BLDG-SET (unit-type-sym b) #f) 1 0)))
+  (define prev-tech-cnt
+    (if (mirror-mind-state? mstate)
+        (hash-ref MIRROR-LAST-TECH-COUNT-TABLE mstate cur-tech-cnt)
+        cur-tech-cnt))
+  (when (mirror-mind-state? mstate)
+    (hash-set! MIRROR-LAST-TECH-COUNT-TABLE mstate cur-tech-cnt))
+  (define tech-jump? (> cur-tech-cnt prev-tech-cnt))
+  (define hidden-switch?
+    (and (shadow-ledger? ledger)
+         (eq? (shadow-ledger-dark-matter-hypothesis ledger) 'hidden-air-or-cloak-tech-switch)))
+  (define pivot-alert?
+    (or (>= unacc-gas 300) ; pro-data: >= 300G unaccounted gas triggers Depth-2 tech-pivot alert
+        tech-jump?
+        hidden-switch?))
+  (define off-cone?
+    (mirror-opponent-off-cone? mstate obs #:ledger ledger #:reading reading))
+  (define blended-obs
+    (hash 'frame frame
+          'ally-units ally-units
+          'ally-buildings ally-bldgs
+          'enemy-units blended-enemy-units
+          'enemy-buildings enemy-bldgs
+          'minerals (max 0 (safe-int (hash-ref obs 'minerals 200) 200))
+          'gas (max 0 (safe-int (hash-ref obs 'gas 100) 100))))
+  (define steady-d (if (null? blended-enemy-units) 1 0))
+  (define steady-node (predict-at-depth mstate steady-d blended-obs))
+  (define steady-counter (depth-node-our-response-unit steady-node))
+  (define steady-pred-enemy (depth-node-predicted-enemy-unit steady-node))
+  (define d2-node (and pivot-alert? (predict-at-depth mstate 2 blended-obs)))
+  (define d2-pred-enemy (and d2-node (depth-node-predicted-enemy-unit d2-node)))
+  (define safety-unlock
+    (and pivot-alert?
+         (pivot-safety-unlock-for-prediction
+          (if (mirror-mind-state? mstate) (mirror-mind-state-our-race mstate) 'Terran)
+          (or d2-pred-enemy steady-pred-enemy)
+          tech-obs)))
+  (hasheq 'steady-depth steady-d
+          'steady-counter-unit steady-counter
+          'steady-predicted-enemy-unit steady-pred-enemy
+          'tech-pivot-alert? (and pivot-alert? #t)
+          'pivot-depth (if pivot-alert? 2 steady-d)
+          'pivot-predicted-enemy-unit d2-pred-enemy
+          'pivot-safety-unlock safety-unlock
+          'off-cone-kinematic-fallback? (and off-cone? #t)
+          'unaccounted-gas unacc-gas
+          'tech-jump? tech-jump?))
+
 (define (step-mirror-mind-predictor! mstate raw-obs
                                      #:our-upgrade-tier [kw-our-upgrade-tier #f]
                                      #:enemy-workers-killed [kw-enemy-workers-killed #f])
@@ -6788,6 +7021,12 @@
                    ledger)])
           (set-mirror-mind-state-last-zero-sum-reading! mstate zr)
           zr)))
+  (define off-cone-now?
+    (mirror-opponent-off-cone? mstate obs #:ledger ledger #:reading reading))
+  (define owm-bel-sup-obs
+    (let ([v (hash-ref obs 'believed-enemy-army-supply
+                       (lambda () (hash-ref obs 'enemy-believed-supply #f)))])
+      (and (real? v) v)))
   (define reach-model
     (evaluate-enemy-army-spatio-temporal-reachability
      frame ally-units enemy-units
@@ -6796,7 +7035,9 @@
      #:our-base-x base-x #:our-base-y base-y
      #:our-nat-x nat-x #:our-nat-y nat-y
      #:enemy-exp-x enemy-exp-x
-     #:enemy-exp-y enemy-exp-y))
+     #:enemy-exp-y enemy-exp-y
+     #:off-cone? off-cone-now?
+     #:owm-believed-supply owm-bel-sup-obs))
   (set-mirror-mind-state-last-reachability-model! mstate reach-model)
 
   ;; 3b. Evaluate pending diagnostic probes & periodically issue a new test probe
@@ -6980,6 +7221,31 @@
   (define opp-req-aa?
     (and opp-committed?
          (not (not (memq opp-dom-path '(air-starport-bc stargate-fleet greater-spire))))))
+  (define dual-regime-ht
+    (evaluate-dual-regime-mirror-plan
+     mstate
+     (hash-set (hash-set sanitized-obs
+                         'owm-unit-counts
+                         (or (hash-ref obs 'owm-unit-counts #f)
+                             (hash-ref obs 'enemy-unit-counts #f)))
+               'enemy-confirmed-bases
+               (or rem-eb-obs pred-enemy-bases))
+     #:owm-unaccounted-gas
+     (or (and (real? (hash-ref obs 'unaccounted-gas #f)) (hash-ref obs 'unaccounted-gas))
+         (shadow-ledger-unaccounted-gas ledger))))
+  (define has-owm-unit-counts?
+    (hash? (or (hash-ref obs 'owm-unit-counts #f)
+               (hash-ref obs 'enemy-unit-counts #f))))
+  ;; Lock steady-state continuous counter to Depth 0/1 over OWM fog-retained unit counts
+  ;; on live games, OWM-backed states, and off-cone opponents unless a probe confirmed bait!
+  (define effective-continuous-counter
+    (if (and (or live-fast-path? off-cone-now? has-owm-unit-counts?)
+             (eq? (mirror-mind-state-last-probe-response mstate) 'untested)
+             (not (and zs-opp-committed?
+                       (memq zs-opp-dom-path '(air-starport-bc stargate-fleet greater-spire)))))
+        (or (hash-ref dual-regime-ht 'steady-counter-unit #f) chosen-counter-unit)
+        chosen-counter-unit))
+  (set-mirror-mind-state-preemptive-counter-unit! mstate effective-continuous-counter)
   (define opp-signals-ht
     (hasheq 'opportunity-cost-commitment opp-committed?
             'commitment-score opp-score
@@ -6988,9 +7254,13 @@
             'closed-by-opportunity-cost? (not (not (memq 'closed-by-opportunity-cost
                                                          (zero-sum-exclusion-reading-excluded-tech-branches zs-reading))))
             'chosen-depth active-d
-            'recommended-counter-unit chosen-counter-unit
-            'mirror-preemptive-unit chosen-counter-unit
+            'recommended-counter-unit effective-continuous-counter
+            'mirror-preemptive-unit effective-continuous-counter
             'mirror-predicted-enemy-unit pred-enemy-unit
+            'mirror-tech-pivot-alert? (hash-ref dual-regime-ht 'tech-pivot-alert? #f)
+            'mirror-pivot-safety-unlock (hash-ref dual-regime-ht 'pivot-safety-unlock #f)
+            'mirror-pivot-predicted-enemy-unit (hash-ref dual-regime-ht 'pivot-predicted-enemy-unit #f)
+            'mirror-off-cone-kinematic-fallback? (hash-ref dual-regime-ht 'off-cone-kinematic-fallback? #f)
             'mirror-recommended-min-bases rec-min-bases
             'mirror-macro-verdict macro-verdict
             'mirror-requires-detection? (enemy-tech-observation-requires-detection? tech-obs)

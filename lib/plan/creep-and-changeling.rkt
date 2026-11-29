@@ -24,11 +24,14 @@
 (module dyn-hash-ops racket/base
   (provide dyn-hash-ref
            dyn-hash-has-key?
+           dyn-call-pathable?
            fast-units-have-any-type?
            fast-units-have-changeling?
            fast-scan-ally-ov-or-ch
            fast-units-have-dropper-or-queen?
            fast-units-have-overseer?)
+  (define (dyn-call-pathable? fn x y)
+    (if (procedure? fn) (not (not (fn x y))) #t))
   (define (dyn-hash-ref h k default)
     (if (hash? h)
         (if (procedure? default)
@@ -85,6 +88,7 @@
 (unsafe-require/typed (submod "." dyn-hash-ops)
   [dyn-hash-ref (-> Any Any Any Any)]
   [dyn-hash-has-key? (-> Any Any Boolean)]
+  [dyn-call-pathable? (-> Any Flonum Flonum Boolean)]
   [fast-units-have-any-type? (-> (Listof Any) (Listof Symbol) Boolean)]
   [fast-units-have-changeling? (-> (Listof Any) (Listof Symbol) Boolean)]
   [fast-scan-ally-ov-or-ch (-> (Listof Any) (Listof Symbol) (Values Boolean Boolean))]
@@ -98,7 +102,10 @@
  CREEP-TUMOR-FALLBACK-ANGLES-DEG
  (struct-out creep-spread-tracker)
  make-creep-spread-tracker
+ compute-base-connection-arc-waypoints
  compute-multi-highway-waypoints
+ compute-forward-creep-consume-anchor
+ plan-forward-creep-consume-anchor
  plan-multi-highway-creep-spread
  plan-counter-creep-clearing
  plan-changeling-free-unit-tactics
@@ -254,21 +261,87 @@
       (units-have-any-type? units syms)))
 
 ;; =============================================================================
-;; 1. Multi-Highway Creep Spread (3 Highways + Queen-Local Anchor Fix)
+;; 1. Multi-Highway Creep Spread (Base-Connection Arcs + Forward Consume Anchor)
 ;; =============================================================================
 
+;; Computes ground-walkable intermediate arc waypoints connecting Main -> Nat -> 3rd -> 4th
+;; mineral/base corridors first (`~7.5t` chord steps clear of `4.4t` expansion pad footprints),
+;; deflecting around cliff chasms when an optional `pathable?` predicate is supplied.
+(: segment-ground-arc-waypoints
+   (-> Flonum Flonum Flonum Flonum (Option (-> Flonum Flonum Boolean))
+       (Listof (Pairof Flonum Flonum))))
+(define (segment-ground-arc-waypoints x0 y0 x1 y1 pathable?)
+  (define dx (- x1 x0))
+  (define dy (- y1 y0))
+  (define dist (dist2d 0.0 0.0 dx dy))
+  (cond
+    [(<= dist 10.5)
+     (define mx (clamp-map-coord (* 0.5 (+ x0 x1))))
+     (define my (clamp-map-coord (* 0.5 (+ y0 y1))))
+     (list (cons mx my))]
+    [else
+     (define ux (/ dx dist))
+     (define uy (/ dy dist))
+     (define px (- uy))
+     (define py ux)
+     (define steps (max 1 (min 5 (exact-floor (/ (- dist 9.0) 7.0)))))
+     (for/list : (Listof (Pairof Flonum Flonum)) ([k (in-range 1 (add1 steps))])
+       (define frac (/ (->float k) (->float (add1 steps))))
+       (define raw-x (clamp-map-coord (+ x0 (* (* dist frac) ux))))
+       (define raw-y (clamp-map-coord (+ y0 (* (* dist frac) uy))))
+       (cond
+         [(not pathable?)
+          (cons raw-x raw-y)]
+         [(pathable? raw-x raw-y)
+          (cons raw-x raw-y)]
+         [else
+          (define found : (Option (Pairof Flonum Flonum))
+            (let lloop ([lats : (Listof Flonum) '(4.5 -4.5 8.5 -8.5 12.5 -12.5)])
+              (cond
+                [(null? lats) #f]
+                [else
+                 (define lat (car lats))
+                 (define lx (clamp-map-coord (+ raw-x (* lat px))))
+                 (define ly (clamp-map-coord (+ raw-y (* lat py))))
+                 (if (pathable? lx ly)
+                     (cons lx ly)
+                     (lloop (cdr lats)))])))
+          (or found (cons raw-x raw-y))]))]))
+
+(: compute-base-connection-arc-waypoints
+   (->* (Real Real Real Real Real Real)
+        ((Option Real) (Option Real) #:pathable? (Option (-> Flonum Flonum Boolean)))
+        (Listof (Pairof Flonum Flonum))))
+(define (compute-base-connection-arc-waypoints
+         base-x base-y nat-x nat-y third-x third-y
+         [fourth-x-opt #f] [fourth-y-opt #f]
+         #:pathable? [pathable? #f])
+  (define bx (->float base-x))
+  (define by (->float base-y))
+  (define nx (->float nat-x))
+  (define ny (->float nat-y))
+  (define tx (->float third-x))
+  (define ty (->float third-y))
+  (append
+   (segment-ground-arc-waypoints bx by nx ny pathable?)
+   (segment-ground-arc-waypoints nx ny tx ty pathable?)
+   (if (and (real? fourth-x-opt) (real? fourth-y-opt))
+       (segment-ground-arc-waypoints tx ty (->float fourth-x-opt) (->float fourth-y-opt) pathable?)
+       '())))
+
 ;; Builds 3 distinct creep highway waypoint chains:
-;;   - `'primary`: Main -> Natural -> 3rd -> Map Center -> Enemy Natural
-;;   - `'flank-a`: 3rd -> 4th -> Enemy 3rd (+90 deg flank corridor)
+;;   - `'primary`: Main -> Natural -> 3rd -> 4th ground-walkable base-link arcs -> Map Center -> Enemy Natural
+;;   - `'flank-a`: 3rd -> 4th ground arc -> Enemy 3rd (+90 deg flank corridor)
 ;;   - `'flank-b`: Natural -> Counter-Corridor -> Enemy Flank (-90 deg corridor)
 (: compute-multi-highway-waypoints
    (->* (Real Real Real Real Real Real Real Real Real Real)
-        ((Option Real) (Option Real))
+        ((Option Real) (Option Real) #:pathable? (Option (-> Flonum Flonum Boolean)))
         (Listof (Pairof Symbol (Listof (Pairof Flonum Flonum))))))
 (define (compute-multi-highway-waypoints
          base-x base-y nat-x nat-y third-x third-y
          enemy-x enemy-y enemy-nat-x enemy-nat-y
-         [fourth-x-opt #f] [fourth-y-opt #f])
+         [fourth-x-opt #f] [fourth-y-opt #f]
+         #:pathable? [pathable? #f])
   (define bx (->float base-x))
   (define by (->float base-y))
   (define nx (->float nat-x))
@@ -297,10 +370,138 @@
   (define corr-by (clamp-map-coord (+ cy (* -20.0 py))))
   (define eflank-x (clamp-map-coord (+ enx (* -18.0 px))))
   (define eflank-y (clamp-map-coord (+ eny (* -18.0 py))))
+  (define base-arcs
+    (compute-base-connection-arc-waypoints bx by nx ny tx ty fx4 fy4 #:pathable? pathable?))
+  (define third-to-fourth-arcs
+    (segment-ground-arc-waypoints tx ty fx4 fy4 pathable?))
   (list
-   (cons 'primary (list (cons nx ny) (cons tx ty) (cons cx cy) (cons enx eny)))
-   (cons 'flank-a (list (cons tx ty) (cons fx4 fy4) (cons e3x e3y)))
-   (cons 'flank-b (list (cons nx ny) (cons corr-bx corr-by) (cons eflank-x eflank-y)))))
+   (cons 'primary (append base-arcs (list (cons nx ny) (cons tx ty) (cons cx cy) (cons enx eny))))
+   (cons 'flank-a (append third-to-fourth-arcs (list (cons tx ty) (cons fx4 fy4) (cons e3x e3y))))
+   (cons 'flank-b (append (segment-ground-arc-waypoints bx by nx ny pathable?)
+                          (list (cons nx ny) (cons corr-bx corr-by) (cons eflank-x eflank-y))))))
+
+;; Computes the leading safe forward creep anchor (`3.0t` behind the furthest safe
+;; forward tumor toward home, clear of expansion pads and enemy AA/siege) for a
+;; forward Spore Crawler / Evolution Chamber Viper-Consume & anti-air anchor.
+(: compute-forward-creep-consume-anchor
+   (->* (Any) (#:tumors (Option (Listof Any))) (Option (Pairof Flonum Flonum))))
+(define (compute-forward-creep-consume-anchor obs #:tumors [opt-tumors #f])
+  (define sanitized-obs : Any (if (hash? obs) obs (hash)))
+  (define base-x (safe-real (dyn-hash-ref sanitized-obs 'base-x SC2-DEFAULT-HOME-BASE-X) 32.0))
+  (define base-y (safe-real (dyn-hash-ref sanitized-obs 'base-y SC2-DEFAULT-HOME-BASE-Y) 32.0))
+  (define default-eb (default-reflected-enemy-xy sanitized-obs base-x base-y))
+  (define enemy-x (safe-real (dyn-hash-ref sanitized-obs 'enemy-x (car default-eb)) (car default-eb)))
+  (define enemy-y (safe-real (dyn-hash-ref sanitized-obs 'enemy-y (cdr default-eb)) (cdr default-eb)))
+  (define ally-units (dyn-list (dyn-hash-ref sanitized-obs 'ally-units '())))
+  (define ally-bldgs (dyn-list (dyn-hash-ref sanitized-obs 'ally-buildings '())))
+  (define enemy-units (dyn-list (dyn-hash-ref sanitized-obs 'enemy-units '())))
+  (define enemy-bldgs (dyn-list (dyn-hash-ref sanitized-obs 'enemy-buildings '())))
+  (define pads : (Listof (Pairof Flonum Flonum))
+    (filter-map (lambda ([p : Any]) (point->pair p base-x base-y))
+                (dyn-list (dyn-hash-ref sanitized-obs 'expansion-pads '()))))
+  (define tumors : (Listof Any)
+    (or opt-tumors
+        (append
+         (filter (lambda ([u : Any])
+                   (and (hash? u)
+                        (not (not (memq (dyn-symbol (dyn-hash-ref u 'type 'unknown) 'unknown)
+                                        CREEP-TUMOR-TYPE-SYMS)))))
+                 ally-units)
+         (filter (lambda ([u : Any])
+                   (and (hash? u)
+                        (not (not (memq (dyn-symbol (dyn-hash-ref u 'type 'unknown) 'unknown)
+                                        CREEP-TUMOR-TYPE-SYMS)))))
+                 ally-bldgs))))
+  (define vx (- enemy-x base-x))
+  (define vy (- enemy-y base-y))
+  (define vlen (max 1.0 (dist2d 0.0 0.0 vx vy)))
+  (define ux (/ vx vlen))
+  (define uy (/ vy vlen))
+  (define-values (best-pt _best-proj)
+    (for/fold ([best : (Option (Pairof Flonum Flonum)) #f]
+               [best-p : Flonum 18.0]) ; physics: must be > 18t forward of main base
+              ([t (in-list tumors)]
+               #:when (hash? t))
+      (define tx (safe-real (dyn-hash-ref t 'x base-x) base-x))
+      (define ty (safe-real (dyn-hash-ref t 'y base-y) base-y))
+      (define proj (+ (* (- tx base-x) ux) (* (- ty base-y) uy)))
+      (define ax (clamp-map-coord (- tx (* 3.0 ux))))
+      (define ay (clamp-map-coord (- ty (* 3.0 uy))))
+      (define enemy-near?
+        (for/or : Boolean ([e (in-list (append enemy-units enemy-bldgs))])
+          (and (hash? e)
+               (<= (dist2d ax ay
+                           (safe-real (dyn-hash-ref e 'x 9999.0) 9999.0)
+                           (safe-real (dyn-hash-ref e 'y 9999.0) 9999.0))
+                   14.0))))
+      (if (and (> proj best-p)
+               (not enemy-near?)
+               (not (point-blocked-by-pads-or-bldgs? ax ay pads ally-bldgs)))
+          (values (cons ax ay) proj)
+          (values best best-p))))
+  best-pt)
+
+;; Repositions a surplus/uprooted Spore Crawler onto the forward creep Viper-Consume
+;; and anti-air anchor when Hive/Viper tech is active (zero unescrowed L4 build spend).
+(: plan-forward-creep-consume-anchor (-> Any (Listof (Listof Any))))
+(define (plan-forward-creep-consume-anchor obs)
+  (define sanitized-obs : Any (if (hash? obs) obs (hash)))
+  (define ally-units (dyn-list (dyn-hash-ref sanitized-obs 'ally-units '())))
+  (define ally-bldgs (dyn-list (dyn-hash-ref sanitized-obs 'ally-buildings '())))
+  (define has-viper-or-hive? : Boolean
+    (or (units-have-any-type? ally-units '(viper))
+        (units-have-any-type? ally-bldgs '(hive))))
+  (define anchor (and has-viper-or-hive? (compute-forward-creep-consume-anchor sanitized-obs)))
+  (cond
+    [(not anchor) '()]
+    [else
+     (define ax (car anchor))
+     (define ay (cdr anchor))
+     (define already-anchored? : Boolean
+       (for/or : Boolean ([b (in-list (append ally-bldgs ally-units))])
+         (and (hash? b)
+              (memq (dyn-symbol (dyn-hash-ref b 'type 'unknown) 'unknown)
+                    '(spore-crawler spore-crawler-uprooted evolution-chamber))
+              (<= (dist2d ax ay
+                          (safe-real (dyn-hash-ref b 'x -999.0) -999.0)
+                          (safe-real (dyn-hash-ref b 'y -999.0) -999.0))
+                  10.0))))
+     (cond
+       [already-anchored? '()]
+       [else
+        (define uprooted-spore
+          (findf (lambda ([u : Any])
+                   (and (hash? u)
+                        (eq? (dyn-symbol (dyn-hash-ref u 'type 'unknown) 'unknown)
+                             'spore-crawler-uprooted)))
+                 (append ally-units ally-bldgs)))
+        (cond
+          [(hash? uprooted-spore)
+           (define sid (dyn-hash-ref uprooted-spore 'id 0))
+           (define sx (safe-real (dyn-hash-ref uprooted-spore 'x ax) ax))
+           (define sy (safe-real (dyn-hash-ref uprooted-spore 'y ay) ay))
+           (if (<= (dist2d sx sy ax ay) 3.5)
+               (list (list 'cast-spell sid 'spore-crawler-root ax ay))
+               (list (list 'move sid ax ay)))]
+          [else
+           (define spores : (Listof Any)
+             (filter (lambda ([b : Any])
+                       (and (hash? b)
+                            (eq? (dyn-symbol (dyn-hash-ref b 'type 'unknown) 'unknown)
+                                 'spore-crawler)
+                            (>= (safe-real (dyn-hash-ref b 'build-progress 1.0) 1.0)
+                                SC2-BUILD-COMPLETE-PROGRESS)))
+                     ally-bldgs))
+           (define th-cnt : Integer
+             (length (filter (lambda ([b : Any])
+                               (and (hash? b)
+                                    (memq (dyn-symbol (dyn-hash-ref b 'type 'unknown) 'unknown)
+                                          '(hatchery lair hive))))
+                             ally-bldgs)))
+           (if (> (length spores) (max 1 th-cnt))
+               (let ([s (car spores)])
+                 (list (list 'cast-spell (dyn-hash-ref s 'id 0) 'spore-crawler-uproot)))
+               '())])])]))
 
 (: point-blocked-by-pads-or-bldgs?
    (-> Flonum Flonum (Listof (Pairof Flonum Flonum)) (Listof Any) Boolean))
@@ -430,11 +631,21 @@
                (filter-map (lambda ([p : Any]) (point->pair p third-x third-y))
                            (dyn-list (dyn-hash-ref sanitized-obs 'expansion-pads '())))))
 
+     (define raw-pathable-fn (dyn-hash-ref sanitized-obs 'pathable? #f))
+     (define opt-pathable? : (Option (-> Flonum Flonum Boolean))
+       (if (procedure? raw-pathable-fn)
+           (lambda ([x : Flonum] [y : Flonum]) (dyn-call-pathable? raw-pathable-fn x y))
+           #f))
+     (define base-link-arcs
+       (compute-base-connection-arc-waypoints
+        base-x base-y nat-x nat-y third-x third-y fourth-x-opt fourth-y-opt
+        #:pathable? opt-pathable?))
      (define highways
        (compute-multi-highway-waypoints
         base-x base-y nat-x nat-y third-x third-y
         enemy-x enemy-y enemy-nat-x enemy-nat-y
-        fourth-x-opt fourth-y-opt))
+        fourth-x-opt fourth-y-opt
+        #:pathable? opt-pathable?))
      (define nhw (length highways))
 
      (define existing-tumors : (Listof Any)
@@ -449,6 +660,33 @@
                        (not (not (memq (dyn-symbol (dyn-hash-ref u 'type 'unknown) 'unknown)
                                        CREEP-TUMOR-TYPE-SYMS)))))
                 ally-bldgs)))
+     (define existing-creep-sources : (Listof Any)
+       (append existing-tumors
+               (filter (lambda ([b : Any])
+                         (and (hash? b)
+                              (not (not (memq (dyn-symbol (dyn-hash-ref b 'type 'unknown) 'unknown)
+                                              '(hatchery lair hive))))))
+                       ally-bldgs)))
+     (define uncrept-base-links : (Listof (Pairof Flonum Flonum))
+       (filter (lambda ([wp : (Pairof Flonum Flonum)])
+                 (not (ormap (lambda ([src : Any])
+                               (and (hash? src)
+                                    (<= (dist2d (car wp) (cdr wp)
+                                                (safe-real (dyn-hash-ref src 'x -999.0) -999.0)
+                                                (safe-real (dyn-hash-ref src 'y -999.0) -999.0))
+                                        6.5)))
+                             existing-creep-sources)))
+               base-link-arcs))
+     (: select-priority-creep-wp (-> Flonum Flonum Integer (Pairof Flonum Flonum)))
+     (define (select-priority-creep-wp ux uy idx)
+       (define near-base-link : (Option (Pairof Flonum Flonum))
+         (findf (lambda ([wp : (Pairof Flonum Flonum)])
+                  (and (> (dist2d ux uy (car wp) (cdr wp)) 4.0)
+                       (<= (dist2d ux uy (car wp) (cdr wp)) 26.0)))
+                uncrept-base-links))
+       (or near-base-link
+           (let ([hw-entry (list-ref highways (modulo idx nhw))])
+             (nearest-uncrept-highway-wp ux uy (cdr hw-entry) existing-tumors))))
 
   (define actions : (Listof (Listof Any)) '())
   (: emit! (-> (Listof Any) Void))
@@ -478,8 +716,7 @@
     (define qid (safe-exact-int raw-qid 0))
     (define qx (safe-real (dyn-hash-ref q 'x base-x) base-x))
     (define qy (safe-real (dyn-hash-ref q 'y base-y) base-y))
-    (define hw-entry (list-ref highways (modulo qi nhw)))
-    (define wp (nearest-uncrept-highway-wp qx qy (cdr hw-entry) existing-tumors))
+    (define wp (select-priority-creep-wp qx qy qi))
     (define dx (- (car wp) qx))
     (define dy (- (cdr wp) qy))
     (define base-ang (if (< (+ (* dx dx) (* dy dy)) 0.04) 0.0 (->float (atan dy dx))))
@@ -530,8 +767,7 @@
     (define tid (safe-exact-int raw-tid 0))
     (define tx (safe-real (dyn-hash-ref t 'x base-x) base-x))
     (define ty (safe-real (dyn-hash-ref t 'y base-y) base-y))
-    (define hw-entry (list-ref highways (modulo ti nhw)))
-    (define wp (nearest-uncrept-highway-wp tx ty (cdr hw-entry) existing-tumors))
+    (define wp (select-priority-creep-wp tx ty ti))
     (define dx (- (car wp) tx))
     (define dy (- (cdr wp) ty))
     (define base-ang (if (< (+ (* dx dx) (* dy dy)) 0.04) 0.0 (->float (atan dy dx))))
@@ -546,6 +782,9 @@
                                     0 existing-tumors raw-tid 0.0 pads ally-bldgs)))
     (when ring-pt
       (emit! (list 'cast-spell raw-tid 'spread-creep-tumor (car ring-pt) (cdr ring-pt)))))
+
+  (for ([anc-act (in-list (plan-forward-creep-consume-anchor sanitized-obs))])
+    (emit! anc-act))
 
   (reverse actions)]))
 

@@ -57,6 +57,8 @@ DEFAULT_INFRA_CIRCUIT_BREAKER_THRESHOLD = 4
 DEFAULT_INFRA_CIRCUIT_BREAKER_BACKOFF_SEC = 45.0
 DEFAULT_TMP_WARN_THROTTLE_SEC = 30.0
 DEFAULT_MEM_WARN_THROTTLE_SEC = 30.0
+DEFAULT_BENCH_LOCK_WARN_THROTTLE_SEC = 30.0
+ACTIVE_BENCH_LOCK_FILENAME = "active_bench.lock"
 TACTICS_TRADE_COMPARE_CAP = 10.0
 TACTICS_CRUSHING_WIN_TRADE = 3.0
 
@@ -144,6 +146,122 @@ def atomic_write_json(path: Path, payload: Any) -> None:
     tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
     tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp, path)
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def read_active_bench_lock(lock_path: Path | str, clean_stale: bool = True) -> dict[str, Any] | None:
+    """Return active lock metadata if held by a live PID; clean stale dead-PID lockfiles."""
+    lp = Path(lock_path)
+    if not lp.is_file():
+        return None
+    try:
+        raw = json.loads(lp.read_text(encoding="utf-8"))
+    except Exception:
+        if clean_stale:
+            try:
+                lp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return None
+    if not isinstance(raw, dict):
+        if clean_stale:
+            try:
+                lp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return None
+    try:
+        pid = int(raw["pid"])
+    except Exception:
+        if clean_stale:
+            try:
+                lp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return None
+    if not _is_pid_alive(pid):
+        if clean_stale:
+            try:
+                lp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return None
+    return {
+        "pid": pid,
+        "started_at": str(raw.get("started_at") or ""),
+        "tag": str(raw.get("tag") or ""),
+    }
+
+
+def is_active_bench_locked(lock_path: Path | str) -> bool:
+    """Verify active_bench.lock PID liveness via os.kill(pid, 0) and clean stale lockfiles."""
+    return read_active_bench_lock(lock_path, clean_stale=True) is not None
+
+
+def acquire_active_bench_lock(
+    lock_path: Path | str,
+    tag: str = "",
+    pid: int | None = None,
+    started_at: str | None = None,
+) -> dict[str, Any]:
+    """Write active_bench.lock JSON atomically so background daemons yield cleanly."""
+    lp = Path(lock_path)
+    eff_pid = os.getpid() if pid is None else int(pid)
+    eff_started = started_at or utc_now_iso()
+    payload: dict[str, Any] = {
+        "pid": eff_pid,
+        "started_at": eff_started,
+        "tag": str(tag or ""),
+    }
+    atomic_write_json(lp, payload)
+    return payload
+
+
+def release_active_bench_lock(lock_path: Path | str, expected_pid: int | None = None) -> bool:
+    """Release active_bench.lock (optionally checking expected_pid ownership)."""
+    lp = Path(lock_path)
+    if not lp.is_file():
+        return False
+    if expected_pid is not None:
+        info = read_active_bench_lock(lp, clean_stale=True)
+        if info is None:
+            return False
+        if info.get("pid") != int(expected_pid):
+            return False
+    try:
+        lp.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+_ARENA_NO_BENCH_LOCK_CACHE: dict[str, bool] = {}
+
+
+def _arena_supports_no_bench_lock(script_path: Path) -> bool:
+    key = str(script_path)
+    if key in _ARENA_NO_BENCH_LOCK_CACHE:
+        return _ARENA_NO_BENCH_LOCK_CACHE[key]
+    supported = False
+    try:
+        supported = "--no-bench-lock" in script_path.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        supported = False
+    _ARENA_NO_BENCH_LOCK_CACHE[key] = supported
+    return supported
 
 
 def wrap_with_nice(cmd: list[str], nice_level: int = DEFAULT_NICE_LEVEL) -> list[str]:
@@ -3115,6 +3233,7 @@ class EvalDaemon:
         loadavg_getter: Callable[[], float] | None = None,
         tmp_free_gb_getter: Callable[[], float] | None = None,
         mem_available_gb_getter: Callable[[], float] | None = None,
+        bench_lock_warn_throttle_sec: float = DEFAULT_BENCH_LOCK_WARN_THROTTLE_SEC,
     ) -> None:
         self.repo_dir = repo_dir.resolve()
         self.arena_dir = arena_dir.resolve()
@@ -3147,6 +3266,7 @@ class EvalDaemon:
         self.loadavg_getter = loadavg_getter or (lambda: float(os.getloadavg()[0]))
         self.tmp_free_gb_getter = tmp_free_gb_getter or get_tmp_free_gb
         self.mem_available_gb_getter = mem_available_gb_getter or get_mem_available_gb
+        self.bench_lock_warn_throttle_sec = max(0.0, float(bench_lock_warn_throttle_sec))
 
         self.shutdown_event = threading.Event()
         self._db_lock = threading.Lock()
@@ -3159,6 +3279,7 @@ class EvalDaemon:
         self._circuit_breaker_trips = 0
         self._last_tmp_warn_ts = 0.0
         self._last_mem_warn_ts = 0.0
+        self._last_bench_lock_warn_ts = 0.0
 
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.conn = open_db(self.db_path)
@@ -3171,6 +3292,52 @@ class EvalDaemon:
 
     def is_paused(self) -> bool:
         return (self.state_dir / "daemon.pause").is_file()
+
+    def _active_bench_lock_paths(self) -> list[Path]:
+        candidates = (
+            self.state_dir / ACTIVE_BENCH_LOCK_FILENAME,
+            self.arena_dir / "continuous_eval" / ACTIVE_BENCH_LOCK_FILENAME,
+        )
+        out: list[Path] = []
+        seen: set[Path] = set()
+        for p in candidates:
+            rp = p.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                out.append(p)
+        return out
+
+    def active_bench_lock_info(self) -> dict[str, Any] | None:
+        for lp in self._active_bench_lock_paths():
+            if is_active_bench_locked(lp):
+                info = read_active_bench_lock(lp, clean_stale=True)
+                if info is not None:
+                    return info
+        return None
+
+    def _check_active_bench_unlocked(self, now_mono: float | None = None) -> bool:
+        info = self.active_bench_lock_info()
+        if info is None:
+            with self._spawn_lock:
+                self._last_bench_lock_warn_ts = 0.0
+            return True
+        now_m = time.monotonic() if now_mono is None else now_mono
+        should_warn = False
+        with self._spawn_lock:
+            if (
+                self._last_bench_lock_warn_ts == 0.0
+                or (now_m - self._last_bench_lock_warn_ts) >= self.bench_lock_warn_throttle_sec
+            ):
+                self._last_bench_lock_warn_ts = now_m
+                should_warn = True
+        if should_warn:
+            print(
+                f"[daemon] Yielding to active interactive bench "
+                f"(pid={info.get('pid')}, tag={info.get('tag') or 'interactive'})",
+                file=sys.stderr,
+                flush=True,
+            )
+        return False
 
     def _recover_stale_running(self) -> None:
         with self._db_lock, self.conn:
@@ -3239,6 +3406,8 @@ class EvalDaemon:
         if self.shutdown_event.is_set() or self.is_paused():
             return False
         now_m = time.monotonic()
+        if not self._check_active_bench_unlocked(now_m):
+            return False
         with self._spawn_lock:
             if self._circuit_open_until > now_m:
                 return False
@@ -3437,6 +3606,8 @@ class EvalDaemon:
             "--max-game-time",
             str(mgt),
         ]
+        if _arena_supports_no_bench_lock(arena_script):
+            cmd.append("--no-bench-lock")
         try:
             load_start = float(self.loadavg_getter())
         except Exception:

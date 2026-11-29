@@ -261,7 +261,15 @@
 
 (define SC2-MINERAL-FLOW-PER-WORKER 58.0) ; physics: SC2 2/patch mineral harvest rate (M/min/worker)
 (define SC2-GAS-FLOW-PER-WORKER 54.0)     ; physics: SC2 3/geyser gas harvest rate (G/min/worker)
+(define SC2-RICH-GAS-FLOW-MULT 2.0)       ; physics: Rich Vespene (`tid=344` / `*-rich`) yields 2.0x gas/worker
 (define SC2-FLOW-HORIZON-MIN 0.5)         ; physics: 30s flow-balance horizon
+
+(define (sat-gas-info-rich? gb)
+  (and (sat-gas-info? gb)
+       (or (memq (sat-gas-info-unit-type gb)
+                 '(extractor-rich assimilator-rich refinery-rich rich-vespene-geyser))
+           (memv (sat-gas-info-unit-type gb) '(1943 1994 1995 344)))
+       #t))
 
 (define (compute-flow-balanced-gas-target
          total-workers
@@ -272,10 +280,24 @@
          #:gas-demand-rate [g-dem #f]
          #:desired-gas-workers [desired-gas-w #f]
          #:gas-starvation-boost? [gas-boost? #f]
-         #:owned-mineral-count [owned-mins 8])
+         #:owned-mineral-count [owned-mins 8]
+         #:rich-gas-count [rich-gas-count 0])
   (define n-w (max 0 (safe-int total-workers 0)))
   (define n-g (max 0 (safe-int ready-gas-count 0)))
-  (define max-slots (* SC2-IDEAL-WORKERS-PER-GEYSER n-g))
+  (define n-rich (min n-g (max 0 (safe-int rich-gas-count 0))))
+  (define n-std (max 0 (- n-g n-rich)))
+  (define max-slots
+    (if (and (> n-rich 0) (not gas-boost?))
+        (+ (* SC2-IDEAL-WORKERS-PER-GEYSER n-std)
+           (inexact->exact (ceiling (* 0.5 SC2-IDEAL-WORKERS-PER-GEYSER n-rich))))
+        (* SC2-IDEAL-WORKERS-PER-GEYSER n-g)))
+  (define eff-gas-flow-per-w
+    (if (> n-g 0)
+        (fl* SC2-GAS-FLOW-PER-WORKER
+             (fl/ (fl+ (exact->inexact n-std)
+                       (fl* SC2-RICH-GAS-FLOW-MULT (exact->inexact n-rich)))
+                  (exact->inexact n-g)))
+        SC2-GAS-FLOW-PER-WORKER))
   (define m-bank (exact->inexact (max 0 (safe-int cur-min 0))))
   (define g-bank (exact->inexact (max 0 (safe-int cur-gas 0))))
   (define min-backbone-cap
@@ -318,13 +340,13 @@
      (define m-need (flmax 0.0 (fl- (fl* eff-m-dem horizon-min) excess-min)))
      (define g-need (flmax 0.0 (fl- (fl* eff-g-dem horizon-min) excess-gas)))
      (define m-we (fl/ m-need SC2-MINERAL-FLOW-PER-WORKER))
-     (define g-we (fl/ g-need SC2-GAS-FLOW-PER-WORKER))
+     (define g-we (fl/ g-need eff-gas-flow-per-w))
      (define denom (fl+ m-we g-we))
      (define raw-g-frac
        (if (fl> denom 0.0)
            (fl/ g-we denom)
            (let ([fm (fl/ eff-m-dem SC2-MINERAL-FLOW-PER-WORKER)]
-                 [fg (fl/ eff-g-dem SC2-GAS-FLOW-PER-WORKER)])
+                 [fg (fl/ eff-g-dem eff-gas-flow-per-w)])
              (if (fl> (fl+ fm fg) 0.0) (fl/ fg (fl+ fm fg)) 0.0))))
      (define raw-target
        (inexact->exact (round (fl* (exact->inexact n-w) raw-g-frac))))
@@ -956,6 +978,7 @@
   ;; Loop 88A: Single closed-form flow-balanced gas worker target `G*` driven by
   ;; Layer 3 `(mineral-demand-rate, gas-demand-rate, desired-gas-workers)` & SC2 physics!
   (define gas-boost-active? (and gas-starvation-boost? (< cur-gas 300)))
+  (define ready-rich-gas-cnt (count sat-gas-info-rich? ready-gas-bldgs))
   (define flow-gas-target
     (compute-flow-balanced-gas-target
      (length workers)
@@ -966,7 +989,8 @@
      #:gas-demand-rate gas-demand-rate
      #:desired-gas-workers desired-gas-workers
      #:gas-starvation-boost? gas-boost-active?
-     #:owned-mineral-count (length owned-base-minerals)))
+     #:owned-mineral-count (length owned-base-minerals)
+     #:rich-gas-count ready-rich-gas-cnt))
   (define eff-m-dem-rate ; physics: expected mineral consumption rate (M/min)
     (cond
       [(and (real? mineral-demand-rate) (rational? mineral-demand-rate)

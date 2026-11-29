@@ -91,7 +91,13 @@
  fp-nearest-enemy-to-own-th-dist
  fp-ally-army-supply
  fp-ally-army-val
- fp-enemy-visible-army-val)
+ fp-enemy-visible-army-val
+ fp-ally-combat-centroid
+ fp-ally-rich-geyser-count
+ fp-base-half-depletion-horizon-sec
+ fp-ally-remaining-mining-value
+ fp-active-mining-defense-centroid
+ fp-active-mining-frontier-anchor)
 
 ;; =============================================================================
 ;; 1. Constants & Single-Lookup Bitmask Classification / Physics Table
@@ -107,6 +113,17 @@
 (define FP-PERIM-38-SQ 1444.0) ; physics: 38.0t^2 outer own-territory defense perimeter
 (define FP-PERIM-40-SQ 1600.0) ; physics: 40.0t^2 early-warning home threat radius
 (define FP-SOFTEST-BASE-DEF-RADIUS 14.0) ; physics: local defender scan radius around enemy TownHall
+(define FP-MINERAL-LINE-RADIUS-SQ 144.0) ; physics: 12.0t^2 LotV mineral/geyser radius around TownHall
+(define FP-WORKER-MINING-RADIUS-SQ 169.0) ; physics: 13.0t^2 active mineral-worker radius around TownHall
+(define FP-MACRO-TH-DEDUP-RADIUS-SQ 100.0) ; physics: 10.0t^2 co-located Macro Hatchery dedup radius
+(define FP-SMALL-PATCH-CAP 900.0) ; physics: LotV small mineral patch initial capacity (900M vs 1800M large)
+(define FP-WORKER-MINERAL-RATE-SEC 0.94) ; physics: ~0.94 M/sec per LotV mineral worker
+(define FP-MIN-HARVEST-RATE-SEC 3.5) ; physics: minimum live harvest rate floor (~4 workers)
+(define FP-HALF-DEPLETE-LEAD-SEC 85.0) ; physics: 71s CC/Nexus build + 14s worker transfer
+(define FP-FALLBACK-VAL-PER-WORKER 1800.0) ; physics: fallback remaining mineral value per worker (capped 16)
+(define FP-DEPLETED-BASE-MIN-VAL 150.0) ; physics: < 150 remaining resource value marks mined-out base
+(define FP-FRONTIER-ACTIVE-MIN-VAL 600.0) ; physics: >= 600 remaining resource value marks live frontier base
+(define FP-FRONTIER-ANCHOR-STEP 7.0) ; physics: 7.0t forward defense buffer toward enemy
 
 ;; Pure fixnum spatial bucket indexing (collision-free across [-4096 .. +4095] tiles).
 (define (fp-coord->cell v)
@@ -196,21 +213,21 @@
 (define FP-ID->SYM
   (hasheqv
    18 'command-center 132 'orbital-command 130 'planetary-fortress
-   19 'supply-depot 47 'supply-depot 20 'refinery 21 'barracks 27 'factory 28 'starport
+   19 'supply-depot 47 'supply-depot 20 'refinery 1943 'refinery-rich 21 'barracks 27 'factory 28 'starport
    24 'bunker 23 'missile-turret 22 'engineering-bay 29 'armory 30 'fusion-core 26 'ghost-academy
    45 'scv 268 'mule 48 'marine 51 'marauder 49 'reaper 50 'ghost
    53 'hellion 484 'hellbat 498 'widow-mine 500 'widow-mine-burrowed 692 'cyclone
    33 'siege-tank 32 'siege-tank-sieged 52 'thor 691 'thor-ap
    34 'viking 35 'viking-assault 54 'medivac 689 'liberator 734 'liberator-ag
    56 'raven 55 'banshee 57 'battlecruiser
-   59 'nexus 60 'pylon 61 'assimilator 62 'gateway 133 'warp-gate 63 'forge 72 'cybernetics-core
+   59 'nexus 60 'pylon 61 'assimilator 1994 'assimilator-rich 62 'gateway 133 'warp-gate 63 'forge 72 'cybernetics-core
    66 'photon-cannon 1910 'shield-battery 65 'twilight-council 71 'robotics-facility 70 'robotics-bay
    67 'stargate 68 'fleet-beacon 64 'templar-archive 69 'dark-shrine
    84 'probe 73 'zealot 74 'stalker 77 'sentry 311 'adept 75 'high-templar 76 'dark-templar 141 'archon
    83 'immortal 4 'colossus 694 'disruptor 82 'observer 1911 'observer-siege-mode
    81 'warp-prism 136 'warp-prism-phasing
    78 'phoenix 80 'void-ray 495 'oracle 79 'carrier 85 'interceptor 496 'tempest 10 'mothership
-   86 'hatchery 100 'lair 101 'hive 88 'extractor 89 'spawning-pool 90 'evolution-chamber
+   86 'hatchery 100 'lair 101 'hive 88 'extractor 1995 'extractor-rich 89 'spawning-pool 90 'evolution-chamber
    97 'roach-warren 96 'baneling-nest 91 'hydralisk-den 504 'lurker-den-mp 94 'infestation-pit
    92 'spire 102 'greater-spire 93 'ultralisk-cavern 95 'nydus-network 142 'nydus-canal
    98 'spine-crawler 99 'spore-crawler
@@ -1809,3 +1826,492 @@
 
 (define (fp-enemy-visible-army-val fp)
   (frame-perception-enemy-visible-army-val fp))
+
+;; Pure Layer 1 supply-weighted mobile ally combat centroid `(values cx cy count)`.
+;; Excludes base-bound Queens within 26t of owned TownHalls when non-Queen mobile
+;; combat units exist so home inject Queens never drag forward army centroid back.
+(define (fp-ally-combat-centroid fp [fallback-x 32.5] [fallback-y 32.5])
+  (define fbx (fast-fl fallback-x 32.5))
+  (define fby (fast-fl fallback-y 32.5))
+  (if (not (frame-perception? fp))
+      (values fbx fby 0)
+      (let* ([ths (frame-perception-ally-ths fp)]
+             [near-th-26?
+              (lambda (ux uy)
+                (let loop-th ([ts ths])
+                  (cond
+                    [(null? ts) #f]
+                    [else
+                     (define t (car ts))
+                     (define tx (and (hash? t) (hash-ref t 'x #f)))
+                     (define ty (and (hash? t) (hash-ref t 'y #f)))
+                     (if (and (real? tx) (real? ty))
+                         (let* ([dx (fl- ux (fast-fl tx 0.0))]
+                                [dy (fl- uy (fast-fl ty 0.0))])
+                           (if (fl<= (fl+ (fl* dx dx) (fl* dy dy)) FP-PERIM-26-SQ)
+                               #t
+                               (loop-th (cdr ts))))
+                         (loop-th (cdr ts)))])))]
+             [accumulate
+              (lambda (skip-home-queens?)
+                (let loop ([us (frame-perception-ally-combat-units fp)]
+                           [wx 0.0] [wy 0.0] [ws 0.0] [cnt 0])
+                  (cond
+                    [(null? us) (values wx wy ws cnt)]
+                    [else
+                     (define u (car us))
+                     (define rx (and (hash? u) (hash-ref u 'x #f)))
+                     (define ry (and (hash? u) (hash-ref u 'y #f)))
+                     (if (and (real? rx) (real? ry))
+                         (let* ([ux (fast-fl rx fbx)]
+                                [uy (fast-fl ry fby)]
+                                [meta (extract-meta u)]
+                                [sym (fp-sym-meta-canon meta)]
+                                [w (flmax 0.5 (fast-fl (or (fp-sym-meta-sup meta) 1.0) 1.0))])
+                           (if (and skip-home-queens?
+                                    (eq? sym 'queen)
+                                    (near-th-26? ux uy))
+                               (loop (cdr us) wx wy ws cnt)
+                               (loop (cdr us)
+                                     (fl+ wx (fl* w ux))
+                                     (fl+ wy (fl* w uy))
+                                     (fl+ ws w)
+                                     (fx+ cnt 1))))
+                         (loop (cdr us) wx wy ws cnt))])))]
+             [res-mob
+              (let-values ([(wx wy ws cnt) (accumulate #t)])
+                (if (and (fx> cnt 0) (fl> ws 0.0))
+                    (vector (fl/ wx ws) (fl/ wy ws) cnt)
+                    #f))])
+        (if res-mob
+            (values (vector-ref res-mob 0) (vector-ref res-mob 1) (vector-ref res-mob 2))
+            (let-values ([(wx wy ws cnt) (accumulate #f)])
+              (if (and (fx> cnt 0) (fl> ws 0.0))
+                  (values (fl/ wx ws) (fl/ wy ws) cnt)
+                  (values fbx fby 0)))))))
+
+;; Count completed ally Rich Vespene geyser structures (`extractor-rich`,
+;; `assimilator-rich`, `refinery-rich`, plus `is-rich?` / `tid=344` metadata).
+(define (fp-ally-rich-geyser-count fp)
+  (if (not (frame-perception? fp))
+      0
+      (let ([by-sym (+ (fp-ally-count fp 'extractor-rich)
+                       (fp-ally-count fp 'assimilator-rich)
+                       (fp-ally-count fp 'refinery-rich))])
+        (if (> by-sym 0)
+            by-sym
+            (let loop ([gs (frame-perception-ally-gas-bldgs fp)] [c 0])
+              (cond
+                [(null? gs) c]
+                [else
+                 (define g (car gs))
+                 (define rich?
+                   (and (hash? g)
+                        (or (memq (hash-ref g 'type #f) '(extractor-rich assimilator-rich refinery-rich))
+                            (memv (hash-ref g 'unit-type-id #f) '(1943 1994 1995 344))
+                            (eq? (hash-ref g 'rich-vespene? #f) #t))))
+                 (loop (cdr gs) (if rich? (fx+ c 1) c))]))))))
+
+;; =============================================================================
+;; 8. Base Patch-Halving Depletion Horizon & Remaining-Resource Defense Spine
+;; =============================================================================
+
+(define (fl-insert-asc v sorted)
+  (cond
+    [(null? sorted) (list v)]
+    [(fl<= v (car sorted)) (cons v sorted)]
+    [else (cons (car sorted) (fl-insert-asc v (cdr sorted)))]))
+
+(define (extract-patch-minerals mp)
+  (if (not (hash? mp))
+      0.0
+      (let ([mc (hash-ref mp 'mineral-contents #f)])
+        (cond
+          [(real? mc) (flmax 0.0 (fast-fl mc 0.0))]
+          [else
+           (define m2 (hash-ref mp 'minerals #f))
+           (cond
+             [(real? m2) (flmax 0.0 (fast-fl m2 0.0))]
+             [else
+              (define c (hash-ref mp 'contents #f))
+              (if (and (real? c)
+                       (not (real? (hash-ref mp 'vespene-contents #f)))
+                       (not (memq (hash-ref mp 'type #f)
+                                  '(vespene-geyser rich-vespene-geyser space-platform-geyser
+                                    protoss-vespene-geyser purifier-vespene-geyser shakuras-vespene-geyser
+                                    extractor assimilator refinery
+                                    extractor-rich assimilator-rich refinery-rich))))
+                  (flmax 0.0 (fast-fl c 0.0))
+                  0.0)])]))))
+
+(define (has-explicit-vespene-key? g)
+  (and (hash? g)
+       (or (real? (hash-ref g 'vespene-contents #f))
+           (real? (hash-ref g 'gas-contents #f))
+           (real? (hash-ref g 'vespene #f))
+           (and (real? (hash-ref g 'contents #f))
+                (not (real? (hash-ref g 'mineral-contents #f)))
+                (not (real? (hash-ref g 'minerals #f)))))))
+
+(define (extract-geyser-vespene g)
+  (if (not (hash? g))
+      0.0
+      (let ([vc (hash-ref g 'vespene-contents #f)])
+        (cond
+          [(real? vc) (flmax 0.0 (fast-fl vc 0.0))]
+          [else
+           (define gc (or (hash-ref g 'gas-contents #f)
+                          (hash-ref g 'vespene #f)))
+           (cond
+             [(real? gc) (flmax 0.0 (fast-fl gc 0.0))]
+             [else
+              (define c (hash-ref g 'contents #f))
+              (if (and (real? c)
+                       (not (real? (hash-ref g 'mineral-contents #f)))
+                       (not (real? (hash-ref g 'minerals #f))))
+                  (flmax 0.0 (fast-fl c 0.0))
+                  0.0)])]))))
+
+(define (th-nearby-workers-13 fp th tx ty)
+  (define ws (frame-perception-ally-workers fp))
+  (if (pair? ws)
+      (let loop ([rem ws] [cnt 0])
+        (if (null? rem)
+            cnt
+            (let* ([w (car rem)]
+                   [rx (and (hash? w) (hash-ref w 'x #f))]
+                   [ry (and (hash? w) (hash-ref w 'y #f))])
+              (if (and (real? rx) (real? ry))
+                  (let* ([dx (fl- (fast-fl rx 0.0) tx)]
+                         [dy (fl- (fast-fl ry 0.0) ty)])
+                    (loop (cdr rem)
+                          (if (fl<= (fl+ (fl* dx dx) (fl* dy dy)) FP-WORKER-MINING-RADIUS-SQ)
+                              (fx+ cnt 1)
+                              cnt)))
+                  (loop (cdr rem) cnt)))))
+      (fxmax 0 (fast-int (and (hash? th) (hash-ref th 'assigned-harvesters 0)) 0))))
+
+(define (co-located-th? tx ty seen-pts)
+  (let loop ([pts seen-pts])
+    (cond
+      [(null? pts) #f]
+      [else
+       (define p (car pts))
+       (define dx (fl- tx (car p)))
+       (define dy (fl- ty (cdr p)))
+       (if (fl<= (fl+ (fl* dx dx) (fl* dy dy)) FP-MACRO-TH-DEDUP-RADIUS-SQ)
+           #t
+           (loop (cdr pts)))])))
+
+;; Sum the lower-half / small (`<= 900M`) patches from an ascending patch list.
+(define (sum-small-or-lower-half-patches sorted-asc)
+  (let loop ([ps sorted-asc] [idx 0] [le900-sum 0.0] [le900-cnt 0] [low4-sum 0.0])
+    (if (or (null? ps) (fx>= idx 4))
+        (if (fx> le900-cnt 0) le900-sum low4-sum)
+        (let ([c (car ps)])
+          (loop (cdr ps)
+                (fx+ idx 1)
+                (if (fl<= c FP-SMALL-PATCH-CAP) (fl+ le900-sum c) le900-sum)
+                (if (fl<= c FP-SMALL-PATCH-CAP) (fx+ le900-cnt 1) le900-cnt)
+                (fl+ low4-sum c))))))
+
+;; Exact `900M/1800M` patch-halving depletion horizon across owned bases:
+;; Returns `(values min-half-deplete-sec expiring-base-count total-remaining-minerals)`.
+(define (fp-base-half-depletion-horizon-sec fp [mineral-patches '()])
+  (if (or (not (frame-perception? fp))
+          (not (list? mineral-patches))
+          (null? mineral-patches))
+      (values +inf.0 0 0.0)
+      (let ([counted-mp (make-hasheq)])
+        (let loop-th ([ths (frame-perception-ally-ths fp)]
+                      [seen-pts '()]
+                      [min-tau +inf.0]
+                      [expiring-cnt 0]
+                      [tot-min 0.0])
+          (if (null? ths)
+              (values min-tau expiring-cnt tot-min)
+              (let* ([th (car ths)]
+                     [rx (and (hash? th) (hash-ref th 'x #f))]
+                     [ry (and (hash? th) (hash-ref th 'y #f))])
+                (if (not (and (real? rx) (real? ry)))
+                    (loop-th (cdr ths) seen-pts min-tau expiring-cnt tot-min)
+                    (let ([tx (fast-fl rx 0.0)]
+                          [ty (fast-fl ry 0.0)])
+                      (if (co-located-th? tx ty seen-pts)
+                          (loop-th (cdr ths) seen-pts min-tau expiring-cnt tot-min)
+                          (let-values ([(sorted-cs added-min)
+                                        (let loop-mp ([mps mineral-patches]
+                                                      [acc-sorted '()]
+                                                      [acc-add 0.0])
+                                          (if (null? mps)
+                                              (values acc-sorted acc-add)
+                                              (let* ([mp (car mps)]
+                                                     [mx (and (hash? mp) (hash-ref mp 'x #f))]
+                                                     [my (and (hash? mp) (hash-ref mp 'y #f))]
+                                                     [mc (extract-patch-minerals mp)])
+                                                (if (and (fl> mc 0.0) (real? mx) (real? my))
+                                                    (let* ([dx (fl- (fast-fl mx 0.0) tx)]
+                                                           [dy (fl- (fast-fl my 0.0) ty)])
+                                                      (if (fl<= (fl+ (fl* dx dx) (fl* dy dy))
+                                                                FP-MINERAL-LINE-RADIUS-SQ)
+                                                          (let ([fresh? (not (hash-ref counted-mp mp #f))])
+                                                            (when fresh?
+                                                              (hash-set! counted-mp mp #t))
+                                                            (loop-mp (cdr mps)
+                                                                     (fl-insert-asc mc acc-sorted)
+                                                                     (if fresh? (fl+ acc-add mc) acc-add)))
+                                                          (loop-mp (cdr mps) acc-sorted acc-add)))
+                                                    (loop-mp (cdr mps) acc-sorted acc-add)))))])
+                            (define near-w (th-nearby-workers-13 fp th tx ty))
+                            (define active-mining?
+                              (and (pair? sorted-cs)
+                                   (fx>= near-w 4))) ; physics: >= 4 nearby workers marks active mining base
+                            (define tau-b
+                              (if active-mining?
+                                  (let* ([small-sum (sum-small-or-lower-half-patches sorted-cs)]
+                                         [capped-w (exact->inexact (fxmin 16 near-w))] ; physics: 16 optimal mineral workers/base
+                                         [rate (flmax FP-MIN-HARVEST-RATE-SEC
+                                                      (fl* FP-WORKER-MINERAL-RATE-SEC capped-w))]) ; physics: ~0.94 M/sec per LotV mineral worker
+                                    (fl/ small-sum rate))
+                                  +inf.0))
+                            (loop-th (cdr ths)
+                                     (cons (cons tx ty) seen-pts)
+                                     (if (fl< tau-b min-tau) tau-b min-tau)
+                                     (if (fl<= tau-b FP-HALF-DEPLETE-LEAD-SEC) ; physics: 71s CC/Nexus build + 14s worker transfer
+                                         (fx+ expiring-cnt 1)
+                                         expiring-cnt)
+                                     (fl+ tot-min added-min))))))))))))
+
+;; Per-TownHall remaining mining value (`remaining_minerals + 2.0 * remaining_gas`),
+;; optionally deduplicating patches/geysers across owned bases when `counted-obj` is given.
+(define (compute-th-remaining-mining-val fp th tx ty mineral-patches geysers counted-obj)
+  (define has-patches? (and (list? mineral-patches) (pair? mineral-patches)))
+  (define rem-min
+    (if has-patches?
+        (let loop-mp ([mps mineral-patches] [acc 0.0])
+          (if (null? mps)
+              acc
+              (let* ([mp (car mps)]
+                     [mx (and (hash? mp) (hash-ref mp 'x #f))]
+                     [my (and (hash? mp) (hash-ref mp 'y #f))]
+                     [mc (extract-patch-minerals mp)])
+                (if (and (fl> mc 0.0) (real? mx) (real? my))
+                    (let* ([dx (fl- (fast-fl mx 0.0) tx)]
+                           [dy (fl- (fast-fl my 0.0) ty)])
+                      (if (fl<= (fl+ (fl* dx dx) (fl* dy dy)) FP-MINERAL-LINE-RADIUS-SQ)
+                          (if counted-obj
+                              (if (hash-ref counted-obj mp #f)
+                                  (loop-mp (cdr mps) acc)
+                                  (begin
+                                    (hash-set! counted-obj mp #t)
+                                    (loop-mp (cdr mps) (fl+ acc mc))))
+                              (loop-mp (cdr mps) (fl+ acc mc)))
+                          (loop-mp (cdr mps) acc)))
+                    (loop-mp (cdr mps) acc)))))
+        (let ([capped-w (exact->inexact (fxmin 16 (th-nearby-workers-13 fp th tx ty)))]) ; physics: 16 worker saturation cap
+          (fl* FP-FALLBACK-VAL-PER-WORKER capped-w))))
+  (define-values (ally-gas-sum covered-gas-pts)
+    (let loop-gb ([gbs (frame-perception-ally-gas-bldgs fp)] [acc 0.0] [pts '()])
+      (if (null? gbs)
+          (values acc pts)
+          (let* ([gb (car gbs)]
+                 [gx (and (hash? gb) (hash-ref gb 'x #f))]
+                 [gy (and (hash? gb) (hash-ref gb 'y #f))])
+            (if (and (real? gx) (real? gy))
+                (let* ([fgx (fast-fl gx 0.0)]
+                       [fgy (fast-fl gy 0.0)]
+                       [dx (fl- fgx tx)]
+                       [dy (fl- fgy ty)])
+                  (if (fl<= (fl+ (fl* dx dx) (fl* dy dy)) FP-MINERAL-LINE-RADIUS-SQ)
+                      (let ([has-v? (has-explicit-vespene-key? gb)]
+                            [vc (extract-geyser-vespene gb)])
+                        (if counted-obj
+                            (if (hash-ref counted-obj gb #f)
+                                (loop-gb (cdr gbs) acc (if has-v? (cons (cons fgx fgy) pts) pts))
+                                (begin
+                                  (hash-set! counted-obj gb #t)
+                                  (loop-gb (cdr gbs)
+                                           (fl+ acc vc)
+                                           (if has-v? (cons (cons fgx fgy) pts) pts))))
+                            (loop-gb (cdr gbs)
+                                     (fl+ acc vc)
+                                     (if has-v? (cons (cons fgx fgy) pts) pts))))
+                      (loop-gb (cdr gbs) acc pts)))
+                (loop-gb (cdr gbs) acc pts))))))
+  (define extra-geyser-sum
+    (if (not (and (list? geysers) (pair? geysers)))
+        0.0
+        (let loop-g ([gs geysers] [acc 0.0])
+          (if (null? gs)
+              acc
+              (let* ([g (car gs)]
+                     [gx (and (hash? g) (hash-ref g 'x #f))]
+                     [gy (and (hash? g) (hash-ref g 'y #f))]
+                     [vc (extract-geyser-vespene g)])
+                (if (and (fl> vc 0.0) (real? gx) (real? gy))
+                    (let* ([fgx (fast-fl gx 0.0)]
+                           [fgy (fast-fl gy 0.0)]
+                           [dx (fl- fgx tx)]
+                           [dy (fl- fgy ty)]
+                           [already-bldg?
+                            (let loop-p ([ps covered-gas-pts])
+                              (cond
+                                [(null? ps) #f]
+                                [else
+                                 (define p (car ps))
+                                 (define pdx (fl- fgx (car p)))
+                                 (define pdy (fl- fgy (cdr p)))
+                                 (if (fl<= (fl+ (fl* pdx pdx) (fl* pdy pdy)) 4.0) ; physics: 2.0t^2 same-geyser overlap
+                                     #t
+                                     (loop-p (cdr ps)))]))])
+                      (if (and (not already-bldg?)
+                               (fl<= (fl+ (fl* dx dx) (fl* dy dy)) FP-MINERAL-LINE-RADIUS-SQ))
+                          (if counted-obj
+                              (if (hash-ref counted-obj g #f)
+                                  (loop-g (cdr gs) acc)
+                                  (begin
+                                    (hash-set! counted-obj g #t)
+                                    (loop-g (cdr gs) (fl+ acc vc))))
+                              (loop-g (cdr gs) (fl+ acc vc)))
+                          (loop-g (cdr gs) acc)))
+                    (loop-g (cdr gs) acc)))))))
+  (fl+ rem-min (fl* 2.0 (fl+ ally-gas-sum extra-geyser-sum))))
+
+;; Total `remaining_minerals + 2.0 * remaining_gas` across owned bases.
+(define (fp-ally-remaining-mining-value fp [mineral-patches '()] [geysers '()])
+  (if (not (frame-perception? fp))
+      0.0
+      (let ([counted-obj (make-hasheq)])
+        (let loop ([ths (frame-perception-ally-ths fp)]
+                   [seen-pts '()]
+                   [tot 0.0])
+          (if (null? ths)
+              tot
+              (let* ([th (car ths)]
+                     [rx (and (hash? th) (hash-ref th 'x #f))]
+                     [ry (and (hash? th) (hash-ref th 'y #f))])
+                (if (not (and (real? rx) (real? ry)))
+                    (loop (cdr ths) seen-pts tot)
+                    (let ([tx (fast-fl rx 0.0)]
+                          [ty (fast-fl ry 0.0)])
+                      (if (co-located-th? tx ty seen-pts)
+                          (loop (cdr ths) seen-pts tot)
+                          (let ([v (compute-th-remaining-mining-val
+                                    fp th tx ty mineral-patches geysers counted-obj)])
+                            (loop (cdr ths)
+                                  (cons (cons tx ty) seen-pts)
+                                  (fl+ tot v))))))))))))
+
+;; Remaining-resource-weighted defense centroid `(values cx cy active-mining-base-count)`,
+;; ignoring mined-out `< 150` value bases whenever `>= 1` non-depleted base exists.
+(define (fp-active-mining-defense-centroid fp [mineral-patches '()]
+                                           #:fallback-x [fbx 32.5]
+                                           #:fallback-y [fby 32.5])
+  (define fx0 (fast-fl fbx 32.5))
+  (define fy0 (fast-fl fby 32.5))
+  (if (not (frame-perception? fp))
+      (values fx0 fy0 0)
+      (let loop-th ([ths (frame-perception-ally-ths fp)]
+                    [seen-pts '()]
+                    [act-wx 0.0] [act-wy 0.0] [act-w 0.0] [act-cnt 0]
+                    [all-sx 0.0] [all-sy 0.0] [all-cnt 0])
+        (if (null? ths)
+            (cond
+              [(and (fx> act-cnt 0) (fl> act-w 0.0))
+               (values (fl/ act-wx act-w) (fl/ act-wy act-w) act-cnt)]
+              [(fx> all-cnt 0)
+               (define fc (exact->inexact all-cnt))
+               (values (fl/ all-sx fc) (fl/ all-sy fc) 0)]
+              [else
+               (values fx0 fy0 0)])
+            (let* ([th (car ths)]
+                   [rx (and (hash? th) (hash-ref th 'x #f))]
+                   [ry (and (hash? th) (hash-ref th 'y #f))])
+              (if (not (and (real? rx) (real? ry)))
+                  (loop-th (cdr ths) seen-pts act-wx act-wy act-w act-cnt all-sx all-sy all-cnt)
+                  (let ([tx (fast-fl rx fx0)]
+                        [ty (fast-fl ry fy0)])
+                    (if (co-located-th? tx ty seen-pts)
+                        (loop-th (cdr ths) seen-pts act-wx act-wy act-w act-cnt all-sx all-sy all-cnt)
+                        (let ([val (compute-th-remaining-mining-val
+                                    fp th tx ty mineral-patches '() #f)])
+                          (if (fl>= val FP-DEPLETED-BASE-MIN-VAL) ; physics: >= 150 remaining value = non-depleted
+                              (loop-th (cdr ths)
+                                       (cons (cons tx ty) seen-pts)
+                                       (fl+ act-wx (fl* val tx))
+                                       (fl+ act-wy (fl* val ty))
+                                       (fl+ act-w val)
+                                       (fx+ act-cnt 1)
+                                       (fl+ all-sx tx)
+                                       (fl+ all-sy ty)
+                                       (fx+ all-cnt 1))
+                              (loop-th (cdr ths)
+                                       (cons (cons tx ty) seen-pts)
+                                       act-wx act-wy act-w act-cnt
+                                       (fl+ all-sx tx)
+                                       (fl+ all-sy ty)
+                                       (fx+ all-cnt 1))))))))))))
+
+;; Active-mining frontier anchor `(cons fx fy)`: picks the owned TownHall with `>= 600`
+;; remaining value (or highest remaining value when all `< 600`) closest to `(enemy-x, enemy-y)`
+;; and steps `7.0t` toward `(enemy-x, enemy-y)`.
+(define (fp-active-mining-frontier-anchor fp enemy-x enemy-y [mineral-patches '()])
+  (define ex (fast-fl enemy-x 167.5))
+  (define ey (fast-fl enemy-y 167.5))
+  (if (not (frame-perception? fp))
+      (cons 32.5 32.5)
+      (let loop-th ([ths (frame-perception-ally-ths fp)]
+                    [seen-pts '()]
+                    [best-act-x 0.0] [best-act-y 0.0] [best-act-d2 +inf.0] [has-act? #f]
+                    [best-val-x 0.0] [best-val-y 0.0] [best-val -1.0] [best-val-d2 +inf.0])
+        (if (null? ths)
+            (cond
+              [(and (not has-act?) (fl< best-val 0.0))
+               (let-values ([(cx cy _cnt) (fp-ally-combat-centroid fp 32.5 32.5)])
+                 (cons cx cy))]
+              [else
+               (define bx (if has-act? best-act-x best-val-x))
+               (define by (if has-act? best-act-y best-val-y))
+               (define dx (fl- ex bx))
+               (define dy (fl- ey by))
+               (define d (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))
+               (if (fl<= d 1e-6)
+                   (cons bx by)
+                   (let ([step (flmin FP-FRONTIER-ANCHOR-STEP d)]) ; physics: 7.0t forward defense buffer
+                     (cons (fl+ bx (fl* step (fl/ dx d)))
+                           (fl+ by (fl* step (fl/ dy d))))))])
+            (let* ([th (car ths)]
+                   [rx (and (hash? th) (hash-ref th 'x #f))]
+                   [ry (and (hash? th) (hash-ref th 'y #f))])
+              (if (not (and (real? rx) (real? ry)))
+                  (loop-th (cdr ths) seen-pts
+                           best-act-x best-act-y best-act-d2 has-act?
+                           best-val-x best-val-y best-val best-val-d2)
+                  (let ([tx (fast-fl rx 32.5)]
+                        [ty (fast-fl ry 32.5)])
+                    (if (co-located-th? tx ty seen-pts)
+                        (loop-th (cdr ths) seen-pts
+                                 best-act-x best-act-y best-act-d2 has-act?
+                                 best-val-x best-val-y best-val best-val-d2)
+                        (let* ([val (compute-th-remaining-mining-val
+                                     fp th tx ty mineral-patches '() #f)]
+                               [dx (fl- ex tx)]
+                               [dy (fl- ey ty)]
+                               [d2 (fl+ (fl* dx dx) (fl* dy dy))]
+                               [upd-act?
+                                (and (fl>= val FP-FRONTIER-ACTIVE-MIN-VAL) ; physics: >= 600 remaining value = active frontier base
+                                     (fl< d2 best-act-d2))]
+                               [upd-val?
+                                (or (fl> val (fl+ best-val 1e-6))
+                                    (and (fl<= (flabs (fl- val best-val)) 1e-6)
+                                         (fl< d2 best-val-d2)))])
+                          (loop-th (cdr ths)
+                                   (cons (cons tx ty) seen-pts)
+                                   (if upd-act? tx best-act-x)
+                                   (if upd-act? ty best-act-y)
+                                   (if upd-act? d2 best-act-d2)
+                                   (or has-act? upd-act?)
+                                   (if upd-val? tx best-val-x)
+                                   (if upd-val? ty best-val-y)
+                                   (if upd-val? val best-val)
+                                   (if upd-val? d2 best-val-d2)))))))))))

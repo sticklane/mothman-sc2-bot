@@ -18,13 +18,16 @@
 (require racket/list
          racket/math
          racket/set
-         "../sc2-game-constants.rkt")
+         "../sc2-game-constants.rkt"
+         "../perception/frame-perception.rkt")
 
 (provide (struct-out macro-oc-info)
          (struct-out macro-depot-info)
          (struct-out macro-nexus-info)
          (struct-out macro-chrono-candidate-info)
          (struct-out macro-caster-info)
+         (struct-out macro-queen-info)
+         (struct-out macro-hatchery-info)
          (struct-out macro-th-info)
          (struct-out macro-mineral-info)
          (struct-out macro-enemy-info)
@@ -32,19 +35,30 @@
          (struct-out macro-policy-latch)
          (struct-out terran-mule-policy-result)
          (struct-out terran-supply-drop-decision)
+         (struct-out terran-scanner-sweep-decision)
          (struct-out protoss-nexus-recharge-decision)
+         (struct-out zerg-queen-ability-decision)
          make-macro-policy-latch
          reset-macro-policy-latch!
          reset-macro-policy-latch-for-new-match!
          evaluate-terran-mule-policy
          terran-oc-mule-allowed?
          evaluate-terran-supply-drop-policy
+         evaluate-terran-proactive-scan-policy
          SC2-MULE-HARMLESS-ENEMY-SYMS
          select-safe-mule-mineral-patch-tag
+         select-recall-reserve-nexus-tag
+         nexus-tactical-energy-reserve?
+         score-protoss-caster-recharge-priority
          evaluate-protoss-nexus-recharge-policy
          select-early-probe-chrono-pairs
          score-protoss-chrono-target-policy
-         select-protoss-chrono-target-policy)
+         select-protoss-chrono-target-policy
+         SC2-LOTV-MAX-LARVA-PER-HATCHERY
+         SC2-ZERG-RESERVOIR-MIN-SUPPLY
+         SC2-ZERG-RESERVOIR-LARVA-PER-HATCH
+         plan-zerg-queen-macro-abilities
+         zerg-queen-ability-decision->inject-sexps)
 
 ;; -----------------------------------------------------------------------------
 ;; 1. Lightweight Transport-Agnostic Descriptor Structs & Per-Match Latch
@@ -64,6 +78,12 @@
 
 (struct macro-caster-info
   (tag sym x y energy hallucination?) #:transparent)
+
+(struct macro-queen-info
+  (tag x y energy protected-order? close-combat?) #:transparent)
+
+(struct macro-hatchery-info
+  (tag x y completed? needs-inject?) #:transparent)
 
 (struct macro-th-info
   (tag sym x y completed? flying?) #:transparent)
@@ -110,13 +130,28 @@
 
 (struct terran-supply-drop-decision
   (oc-tag                     ;; #f | Integer (OC tag casting Calldown: Extra Supplies / 255)
-   depot-tag)                 ;; #f | Integer (completed non-upgraded Supply Depot tag)
+    depot-tag)                 ;; #f | Integer (completed non-upgraded Supply Depot tag)
+  #:transparent)
+
+(struct terran-scanner-sweep-decision
+  (oc-tag                     ;; #f | Integer (OC tag casting Scanner Sweep / 399)
+   target-x                   ;; #f | Flonum
+   target-y                   ;; #f | Flonum
+   reason)                    ;; #f | Symbol ('proactive-army-advance-scan | 'owm-entropy-tech-scan)
   #:transparent)
 
 (struct protoss-nexus-recharge-decision
   (cast-nexus-tag             ;; #f | Integer (Nexus tag casting 4126 this tick)
    cast-target-tag            ;; #f | Integer (dry caster tag receiving 4126)
-   hold-nexus-tags)           ;; (Seteqv Integer): Nexus tags holding 50..99e for approaching caster <= 14t
+   hold-nexus-tags)           ;; (Seteqv Integer): Nexus tags holding 50..99e for caster or Recall reserve
+  #:transparent)
+
+(struct zerg-queen-ability-decision
+  (inject-pairs               ;; (Listof (Pairof Integer Integer)): (queen-tag . hatch-tag)
+   guard-pairs                ;; (Listof (Pairof Integer Integer)): (queen-tag . hatch-tag) <50e base guard
+   creep-queen-tags           ;; (Listof Integer): mobile/surplus Queens eligible to plant Creep Tumor
+   pinned-queen-tags          ;; (Seteqv Integer): 1 pinned Inject Queen per completed Hatchery
+   transfuse-hold-queen-tags) ;; (Seteqv Integer): >=50e Queens holding energy for acute local Transfuse
   #:transparent)
 
 ;; -----------------------------------------------------------------------------
@@ -260,8 +295,11 @@
          #:cloak-threat-known? [cloak-threat-known? #f]
          #:active-bases [active-bases #f]
          #:mineral-override-pressure? [mineral-override-pressure? #f]
-         #:gas-override-pressure? [gas-override-pressure? #f])
-  (void gas-override-pressure?)
+         #:gas-override-pressure? [gas-override-pressure? #f]
+         #:owm-tech-entropy [owm-tech-entropy 0.0]
+         #:entropy-threshold [entropy-threshold 0.85]
+         #:perception [fp #f])
+  (void gas-override-pressure? fp)
   (define seen-enemy-race-now (infer-enemy-race-from-infos enemy-units))
   (when (and (macro-policy-latch? latch) seen-enemy-race-now)
     (set-macro-policy-latch-observed-enemy-race! latch seen-enemy-race-now))
@@ -415,12 +453,17 @@
                   (and (macro-oc-info? oc)
                        (>= (exact->inexact (macro-oc-info-energy oc)) 100.0)))
                 ready-ocs)))
+  (define entropy-tech-scan-reserve?
+    (and (not isolated-arena-skirmish?)
+         (<= (SC2-SECONDS->FRAMES 200.0) cur-loop (SC2-SECONDS->FRAMES 270.0))
+         (>= (exact->inexact owm-tech-entropy) (exact->inexact entropy-threshold))))
   (define phase-proactive-oc-limit
-    ;; Loop 64 A5 (`#1755`): At >= 8:00 (10752f) OR under pressure on >= 2 bases, top-1 OC holds
-    ;; 100.0e for proactive map/army/creep Scans (closing -17.4pp 8-12m Scan gap vs Pro 46.4%).
+    ;; Loop 64 A5 (`#1755`) + Loop 91: At >= 8:00 (480s), under pressure on >= 2 bases, OR during
+    ;; high OWM hidden-tech entropy in the 3:20-4:30 window, top-1 OC holds 100.0e for proactive Scans.
     (if (and (not isolated-arena-skirmish?)
              (not mineral-override-relax-phase-oc?)
-             (or (>= cur-loop 10752)
+             (or (>= cur-loop (SC2-SECONDS->FRAMES 480.0))
+                 entropy-tech-scan-reserve?
                  (and under-pressure? (>= eff-active-bases 2))))
         1
         0))
@@ -643,6 +686,150 @@
         (terran-supply-drop-decision (macro-oc-info-tag chosen-oc)
                                      (macro-depot-info-tag chosen-depot))])]))
 
+;; OWM Entropy-Gated Tech Scan (3:35-4:30) + Proactive Bio Creep/Splash Advance Scan.
+(define BIO-ADVANCE-SELF-SYMS
+  (seteq 'marine 'marauder 'ghost 'medivac))
+
+(define FOG-SPLASH-THREAT-ENEMY-SYMS
+  (seteq 'lurker 'lurker-mp 'lurker-burrowed 'lurker-mp-burrowed
+         'high-templar 'baneling 'baneling-burrowed 'widow-mine-burrowed))
+
+(define (self-unit-supply-weight sym)
+  (case sym
+    [(marine) 1.0]
+    [(marauder medivac) 2.0]
+    [(ghost) 3.0] ; sc2-constant: SC2 5.0.14 Ghost supply = 3
+    [else 0.0]))
+
+(define (evaluate-terran-proactive-scan-policy
+         #:loop cur-loop
+         #:ready-ocs ready-ocs
+         #:self-units [self-units '()]
+         #:enemy-units [enemy-units '()]
+         #:owm-tech-entropy [owm-tech-entropy 0.0]
+         #:entropy-threshold [entropy-threshold 0.85]
+         #:enemy-tech-x [enemy-tech-x #f]
+         #:enemy-tech-y [enemy-tech-y #f]
+         #:cloak-seen? [cloak-seen? #f]
+         #:mule-policy [mule-policy #f]
+         #:bio-on-creep-xy [bio-on-creep-xy #f]
+         #:fog-splash-threat-xy [fog-splash-threat-xy #f]
+         #:bio-squad-supply [bio-squad-supply 'auto]
+         #:last-proactive-scan-loop [last-proactive-scan-loop -9999]
+         #:perception [fp #f])
+  (define valid-ocs
+    (sort
+     (filter (lambda (oc)
+               (and (macro-oc-info? oc)
+                    (exact-integer? (macro-oc-info-tag oc))
+                    (> (macro-oc-info-tag oc) 0)))
+             ready-ocs)
+     (lambda (a b)
+       (define ea (exact->inexact (macro-oc-info-energy a)))
+       (define eb (exact->inexact (macro-oc-info-energy b)))
+       (if (= ea eb)
+           (< (macro-oc-info-tag a) (macro-oc-info-tag b))
+           (> ea eb)))))
+  (cond
+    [(null? valid-ocs)
+     (terran-scanner-sweep-decision #f #f #f #f)]
+    [else
+     (define uphill-reserve?
+       (and (terran-mule-policy-result? mule-policy)
+            (terran-mule-policy-result-uphill-scan-reserve? mule-policy)))
+     (define has-raven?
+       (or (and (frame-perception? fp) (> (fp-ally-count fp 'raven) 0))
+           (ormap (lambda (u)
+                    (and (macro-self-unit-info? u)
+                         (or (equal? (macro-self-unit-info-type-id u) 56)
+                             (eq? (macro-self-unit-info-sym u) 'raven))))
+                  self-units)))
+     (define-values (calc-bio-sup bio-sx bio-sy bio-cnt)
+       (for/fold ([sup 0.0] [sx 0.0] [sy 0.0] [cnt 0])
+                 ([u (in-list self-units)]
+                  #:when (and (macro-self-unit-info? u)
+                              (set-member? BIO-ADVANCE-SELF-SYMS (macro-self-unit-info-sym u))))
+         (values (+ sup (self-unit-supply-weight (macro-self-unit-info-sym u)))
+                 (+ sx (exact->inexact (macro-self-unit-info-x u)))
+                 (+ sy (exact->inexact (macro-self-unit-info-y u)))
+                 (add1 cnt))))
+     (define eff-bio-sup
+       (cond
+         [(real? bio-squad-supply) (exact->inexact bio-squad-supply)]
+         [(> calc-bio-sup 0.0) calc-bio-sup]
+         [(frame-perception? fp)
+          (+ (* 1.0 (fp-ally-count fp 'marine))
+             (* 2.0 (+ (fp-ally-count fp 'marauder) (fp-ally-count fp 'medivac)))
+             (* 3.0 (fp-ally-count fp 'ghost)))]
+         [else 0.0]))
+     (define bio-cx (if (> bio-cnt 0) (/ bio-sx (exact->inexact bio-cnt)) #f))
+     (define bio-cy (if (> bio-cnt 0) (/ bio-sy (exact->inexact bio-cnt)) #f))
+     (define detected-splash-xy
+       (cond
+         [(and (pair? fog-splash-threat-xy)
+               (real? (car fog-splash-threat-xy))
+               (real? (cdr fog-splash-threat-xy)))
+          (cons (exact->inexact (car fog-splash-threat-xy))
+                (exact->inexact (cdr fog-splash-threat-xy)))]
+         [(and bio-cx bio-cy (not has-raven?))
+          (for/or ([e (in-list enemy-units)])
+            (and (macro-enemy-info? e)
+                 (set-member? FOG-SPLASH-THREAT-ENEMY-SYMS (macro-enemy-info-sym e))
+                 (<= (dist2d bio-cx bio-cy (macro-enemy-info-x e) (macro-enemy-info-y e)) 13.0) ; physics: 13.0t Lurker/Storm/Bane threat horizon
+                 (cons (exact->inexact (macro-enemy-info-x e))
+                       (exact->inexact (macro-enemy-info-y e)))))]
+         [else #f]))
+     (define detected-creep-xy
+       (cond
+         [(and (pair? bio-on-creep-xy)
+               (real? (car bio-on-creep-xy))
+               (real? (cdr bio-on-creep-xy)))
+          (cons (exact->inexact (car bio-on-creep-xy))
+                (exact->inexact (cdr bio-on-creep-xy)))]
+         [(and bio-cx bio-cy (not has-raven?))
+          (for/or ([e (in-list enemy-units)])
+            (and (macro-enemy-info? e)
+                 (set-member? CLOAK-THREAT-EXCLUDED-ENEMY-SYMS (macro-enemy-info-sym e))
+                 (<= (dist2d bio-cx bio-cy (macro-enemy-info-x e) (macro-enemy-info-y e)) 11.0) ; physics: 11.0t active creep tumor radius
+                 (cons (exact->inexact (macro-enemy-info-x e))
+                       (exact->inexact (macro-enemy-info-y e)))))]
+         [else #f]))
+     (define advance-target-xy (or detected-splash-xy detected-creep-xy))
+     (define oc-125
+       (findf (lambda (oc) (>= (exact->inexact (macro-oc-info-energy oc)) 125.0)) ; sc2-constant: >= 125e leaves >= 75e post-scan buffer
+              valid-ocs))
+     (define tech-scan-min-energy
+       (cond
+         [uphill-reserve? 150.0] ; sc2-constant: 100e uphill reserve + 50e Scan
+         [cloak-seen? 100.0]     ; sc2-constant: 50e cloak reserve + 50e Scan
+         [else 50.0]))           ; sc2-constant: 50e Scanner Sweep cost
+     (define oc-tech
+       (findf (lambda (oc) (>= (exact->inexact (macro-oc-info-energy oc)) tech-scan-min-energy))
+              valid-ocs))
+     (cond
+       ;; 1. Proactive Army-Advance Scan: >= 125e OC + >= 20-supply Bio stepping onto creep or <= 13t fog splash
+       [(and oc-125
+             advance-target-xy
+             (>= eff-bio-sup 20.0) ; pro-data: >= 20-supply Bio advance squad
+             (>= (- cur-loop last-proactive-scan-loop) (SC2-SECONDS->FRAMES 12.0)))
+        (terran-scanner-sweep-decision (macro-oc-info-tag oc-125)
+                                       (car advance-target-xy)
+                                       (cdr advance-target-xy)
+                                       'proactive-army-advance-scan)]
+       ;; 2. OWM Entropy-Gated Midgame Tech Scan (3:35-4:30)
+       [(and oc-tech
+             (real? enemy-tech-x)
+             (real? enemy-tech-y)
+             (<= (SC2-SECONDS->FRAMES 215.0) cur-loop (SC2-SECONDS->FRAMES 270.0))
+             (>= (exact->inexact owm-tech-entropy) (exact->inexact entropy-threshold))
+             (>= (- cur-loop last-proactive-scan-loop) (SC2-SECONDS->FRAMES 45.0)))
+        (terran-scanner-sweep-decision (macro-oc-info-tag oc-tech)
+                                       (exact->inexact enemy-tech-x)
+                                       (exact->inexact enemy-tech-y)
+                                       'owm-entropy-tech-scan)]
+       [else
+        (terran-scanner-sweep-decision #f #f #f #f)])]))
+
 ;; -----------------------------------------------------------------------------
 ;; 4. Safe MULE Mineral Patch Selector
 ;; -----------------------------------------------------------------------------
@@ -746,11 +933,119 @@
          (and (memq sym '(high-templar oracle sentry mothership))
               (< en 100.0)))))
 
-(define (caster-recharge-priority sym)
-  (case sym
-    [(high-templar) 3]
-    [(oracle mothership) 2]
-    [else           1]))
+(define (score-protoss-caster-recharge-priority
+         sym
+         #:loop [cur-loop 0]
+         #:caster-energy [caster-energy 40.0]
+         #:oracle-count [oracle-count 0]
+         #:recharge-available? [recharge-available? (sc2-ability-live-available? 4126)])
+  (define en (exact->inexact caster-energy))
+  (cond
+    [(eq? sym 'high-templar) 910.0]
+    ;; SC2 5.0.14 (`4126`) Spawn Overcharge (`885.0`): proactively boost a newly spawned
+    ;; first `oracle` (`< 50e`) or pre-3:30 (`<= 210s`) `sentry` (`< 50e`).
+    [(and recharge-available?
+          (< en 50.0) ; sc2-constant: < 50e freshly spawned caster below Stasis/Hallucination threshold
+          (or (and (eq? sym 'oracle) (= oracle-count 1))
+              (and (eq? sym 'sentry)
+                   (> cur-loop 0)
+                   (<= cur-loop (SC2-SECONDS->FRAMES 210.0)))))
+     (if (eq? sym 'oracle) 885.5 885.0)]
+    [(memq sym '(oracle mothership)) 800.0]
+    [else 740.0]))
+
+;; Selects the single safest home Nexus tag holding a 50e Strategic Recall (`3757`) reserve
+;; when our main combat army (`>= 24` supply) is `> 45.0t` from our nearest Nexus and
+;; `(recall-cooldown == 0)` on at least one Nexus.
+(define (select-recall-reserve-nexus-tag
+         ready-nexuses
+         #:army-supply [army-supply 0.0]
+         #:army-dist-from-nexus [army-dist-from-nexus 0.0]
+         #:recall-off-cooldown? [recall-off-cooldown? #t]
+         #:enemy-x [enemy-x #f]
+         #:enemy-y [enemy-y #f]
+         #:perception [fp #f])
+  (define valid-nxs
+    (filter (lambda (nx)
+              (and (macro-nexus-info? nx)
+                   (exact-integer? (macro-nexus-info-tag nx))
+                   (> (macro-nexus-info-tag nx) 0)))
+            ready-nexuses))
+  (cond
+    [(or (null? valid-nxs) (not recall-off-cooldown?)) #f]
+    [else
+     (define eff-army-sup
+       (cond
+         [(and (real? army-supply) (> army-supply 0.0)) (exact->inexact army-supply)]
+         [(frame-perception? fp) (exact->inexact (fp-ally-army-supply fp))]
+         [else 0.0]))
+     (define eff-army-dist
+       (cond
+         [(and (real? army-dist-from-nexus) (> army-dist-from-nexus 0.0))
+          (exact->inexact army-dist-from-nexus)]
+         [(and (frame-perception? fp) (pair? (frame-perception-ally-combat-units fp)))
+          (define c-units (frame-perception-ally-combat-units fp))
+          (define-values (sx sy cnt)
+            (for/fold ([ax 0.0] [ay 0.0] [n 0]) ([u (in-list c-units)])
+              (if (and (hash? u) (real? (hash-ref u 'x #f)) (real? (hash-ref u 'y #f)))
+                  (values (+ ax (exact->inexact (hash-ref u 'x 0.0)))
+                          (+ ay (exact->inexact (hash-ref u 'y 0.0)))
+                          (add1 n))
+                  (values ax ay n))))
+          (if (> cnt 0)
+              (let ([cx (/ sx (exact->inexact cnt))]
+                    [cy (/ sy (exact->inexact cnt))])
+                (apply min
+                       (for/list ([nx (in-list valid-nxs)])
+                         (dist2d cx cy (macro-nexus-info-x nx) (macro-nexus-info-y nx)))))
+              0.0)]
+         [else 0.0]))
+     (cond
+       [(or (< eff-army-sup 24.0) ; pro-data: >= 24-supply committed push army
+            (<= eff-army-dist 45.0)) ; physics: > 45.0t deep territory beyond walk-back rescue
+        #f]
+       [else
+        (define (nexus-safety-score nx)
+          (define en (exact->inexact (macro-nexus-info-energy nx)))
+          (define ready-bonus (if (>= en 50.0) 1000.0 0.0)) ; sc2-constant: >= 50e Recall ready
+          (define enemy-dist
+            (if (and (real? enemy-x) (real? enemy-y))
+                (dist2d (macro-nexus-info-x nx) (macro-nexus-info-y nx) enemy-x enemy-y)
+                0.0))
+          (+ ready-bonus enemy-dist))
+        (define safest-nx
+          (first (sort valid-nxs
+                       (lambda (a b)
+                         (define sa (nexus-safety-score a))
+                         (define sb (nexus-safety-score b))
+                         (if (= sa sb)
+                             (< (macro-nexus-info-tag a) (macro-nexus-info-tag b))
+                             (> sa sb))))))
+        (macro-nexus-info-tag safest-nx)])]))
+
+;; Generalized Nexus tactical energy reserve predicate: returns `#t` when a Nexus has `< 100.0e`
+;; and must hold `50e` unspent by Chrono either for an approaching dry caster (`4126`) OR as the
+;; single safest home Strategic Recall (`3757`) reserve Nexus.
+(define (nexus-tactical-energy-reserve?
+         nx-or-tag
+         #:nexus-energy [nexus-energy #f]
+         #:recall-reserve-nexus-tag [recall-reserve-nexus-tag #f]
+         #:dry-caster-near? [dry-caster-near? #f])
+  (define nx-tag
+    (cond
+      [(macro-nexus-info? nx-or-tag) (macro-nexus-info-tag nx-or-tag)]
+      [(exact-integer? nx-or-tag) nx-or-tag]
+      [else #f]))
+  (define nx-en
+    (cond
+      [(real? nexus-energy) (exact->inexact nexus-energy)]
+      [(macro-nexus-info? nx-or-tag) (exact->inexact (macro-nexus-info-energy nx-or-tag))]
+      [else 50.0]))
+  (and (< nx-en 100.0) ; sc2-constant: < 100e cannot spend 50e Chrono and retain 50e tactical reserve
+       (or dry-caster-near?
+           (and (exact-integer? recall-reserve-nexus-tag)
+                (exact-integer? nx-tag)
+                (= nx-tag recall-reserve-nexus-tag)))))
 
 (define (evaluate-protoss-nexus-recharge-policy
          #:ready-nexuses ready-nexuses
@@ -758,44 +1053,78 @@
          #:enemy-units-present? enemy-units-present?
          #:recharge-available? recharge-available?
          #:recharge-off-cooldown? recharge-off-cooldown?
+         #:loop [cur-loop 0]
+         #:army-supply [army-supply 0.0]
+         #:army-dist-from-nexus [army-dist-from-nexus 0.0]
+         #:recall-off-cooldown? [recall-off-cooldown? #t]
+         #:enemy-x [enemy-x #f]
+         #:enemy-y [enemy-y #f]
+         #:perception [fp #f]
          #:cast-range [cast-range (sc2-spell-cast-range 'nexus-energy-recharge 14.5)]
          #:approach-hold-range [approach-hold-range (+ (exact->inexact cast-range) 4.0)])
+  (void enemy-units-present?)
   (define eff-cast-range (exact->inexact cast-range))
   (define eff-hold-range (max eff-cast-range (exact->inexact approach-hold-range)))
-  ;; L63B (`#1752` Bug #2A): Always scan up to `eff-hold-range` (`<= 22.0t`) BOTH in combat
-  ;; and out of combat (`enemy-units-present? = #f`) so `hold-nexus-tags` preserves `50..99e`
-  ;; Nexus energy while a dry caster approaches; always prefer any in-range (`<= eff-cast-range`)
-  ;; dry caster for immediate `4126` emission!
+  (define recall-reserve-tag
+    (select-recall-reserve-nexus-tag
+     ready-nexuses
+     #:army-supply army-supply
+     #:army-dist-from-nexus army-dist-from-nexus
+     #:recall-off-cooldown? recall-off-cooldown?
+     #:enemy-x enemy-x
+     #:enemy-y enemy-y
+     #:perception fp))
+  (define recall-hold-set
+    (if recall-reserve-tag
+        (let ([rnx (findf (lambda (nx)
+                            (and (macro-nexus-info? nx)
+                                 (= (macro-nexus-info-tag nx) recall-reserve-tag)
+                                 (< (exact->inexact (macro-nexus-info-energy nx)) 100.0))) ; sc2-constant: 100e = 50e Chrono + 50e Recall
+                          ready-nexuses)])
+          (if rnx (seteqv recall-reserve-tag) (seteqv)))
+        (seteqv)))
   (cond
     [(or (not recharge-available?)
          (not recharge-off-cooldown?)
          (null? ready-nexuses)
          (null? ally-casters))
-     (protoss-nexus-recharge-decision #f #f (seteqv))]
+     (protoss-nexus-recharge-decision #f #f recall-hold-set)]
     [else
+     (define total-oracles
+       (count (lambda (c)
+                (and (macro-caster-info? c)
+                     (not (macro-caster-info-hallucination? c))
+                     (eq? (macro-caster-info-sym c) 'oracle)))
+              ally-casters))
      (define dry-casters (filter caster-dry-for-recharge? ally-casters))
      (cond
        [(null? dry-casters)
-        (protoss-nexus-recharge-decision #f #f (seteqv))]
+        (protoss-nexus-recharge-decision #f #f recall-hold-set)]
        [else
         (define cast-nx-tag #f)
         (define cast-tgt-tag #f)
         (define hold-tags (mutable-seteqv))
+        (for ([rt (in-set recall-hold-set)]) (set-add! hold-tags rt))
         (for ([nx (in-list ready-nexuses)]
               #:when (and (macro-nexus-info? nx)
                           (exact-integer? (macro-nexus-info-tag nx))
                           (> (macro-nexus-info-tag nx) 0)
-                          (>= (exact->inexact (macro-nexus-info-energy nx)) 50.0)))
+                          (>= (exact->inexact (macro-nexus-info-energy nx)) 50.0))) ; sc2-constant: 50e Recharge cost
           (define nx-tag (macro-nexus-info-tag nx))
           (define nx-en (exact->inexact (macro-nexus-info-energy nx)))
           (define nxx (macro-nexus-info-x nx))
           (define nxy (macro-nexus-info-y nx))
           (define-values (best-cast-c _cast-prio _cast-d any-hold?)
-            (for/fold ([bc #f] [bp -1] [bd +inf.0] [hold? #f]) ([c (in-list dry-casters)])
+            (for/fold ([bc #f] [bp -1.0] [bd +inf.0] [hold? #f]) ([c (in-list dry-casters)])
               (define d (dist2d nxx nxy (macro-caster-info-x c) (macro-caster-info-y c)))
               (cond
                 [(<= d eff-cast-range)
-                 (let ([p (caster-recharge-priority (macro-caster-info-sym c))])
+                 (let ([p (score-protoss-caster-recharge-priority
+                           (macro-caster-info-sym c)
+                           #:loop cur-loop
+                           #:caster-energy (macro-caster-info-energy c)
+                           #:oracle-count total-oracles
+                           #:recharge-available? recharge-available?)])
                    (if (or (> p bp) (and (= p bp) (< d bd)))
                        (values c p d #t)
                        (values bc bp bd #t)))]
@@ -810,8 +1139,10 @@
                   (> (macro-caster-info-tag best-cast-c) 0))
              (set! cast-nx-tag nx-tag)
              (set! cast-tgt-tag (macro-caster-info-tag best-cast-c))]
-            [(and (not cast-nx-tag) any-hold? (< nx-en 100.0))
+            [(and (not cast-nx-tag) any-hold? (< nx-en 100.0)) ; sc2-constant: < 100e hold for Recharge
              (set-add! hold-tags nx-tag)]))
+        (when (and cast-nx-tag (not (set-member? recall-hold-set cast-nx-tag)))
+          (set-remove! hold-tags cast-nx-tag))
         (protoss-nexus-recharge-decision
          cast-nx-tag
          cast-tgt-tag
@@ -914,6 +1245,7 @@
          #:nexus-energy [nexus-energy 50.0]
          #:has-busy-tech-or-robo? [has-busy-tech-or-robo? #f]
          #:dry-caster-near? [dry-caster-near? #f]
+         #:tactical-energy-reserve? [tactical-energy-reserve? #f]
          #:has-ally-caster? [has-ally-caster? #f]
          #:early-ling-or-worker-rush? [early-ling-or-worker-rush? #f]
          #:early-gate-defenders [early-gate-defenders 0]
@@ -922,13 +1254,19 @@
          #:army-supply [army-supply 0.0]
          #:facility-override-pressure? [facility-override-pressure? #f]
          #:mineral-override-pressure? [mineral-override-pressure? #f])
+  (void has-ally-caster?)
   (define sym (if (symbol? target-sym) target-sym 'unknown))
   (define nx-en (exact->inexact nexus-energy))
   (define army-sup (exact->inexact army-supply))
+  (define reserve-hold-active?
+    (and tactical-energy-reserve?
+         (< nx-en 100.0) ; sc2-constant: 50e Chrono + 50e Recall reserve = 100e
+         (not main-base-breach?)))
   (define post-4m-pivot?
     (or (>= cur-loop 5376)
         (>= worker-count 34)))
   (cond
+    [reserve-hold-active? -1.0]
     [(not post-4m-pivot?)
      ;; Phase 0-4m (`< 5376f` & `< 34w`)
      (cond
@@ -995,6 +1333,7 @@
          #:nexus-energy [nexus-energy 50.0]
          #:has-busy-tech-or-robo? [has-busy-tech-or-robo? 'auto]
          #:dry-caster-near? [dry-caster-near? #f]
+         #:tactical-energy-reserve? [tactical-energy-reserve? #f]
          #:has-ally-caster? [has-ally-caster? #f]
          #:early-ling-or-worker-rush? [early-ling-or-worker-rush? #f]
          #:early-gate-defenders [early-gate-defenders 0]
@@ -1025,6 +1364,7 @@
             #:nexus-energy nexus-energy
             #:has-busy-tech-or-robo? eff-busy-tech-or-robo?
             #:dry-caster-near? dry-caster-near?
+            #:tactical-energy-reserve? tactical-energy-reserve?
             #:has-ally-caster? has-ally-caster?
             #:early-ling-or-worker-rush? early-ling-or-worker-rush?
             #:early-gate-defenders early-gate-defenders
@@ -1042,3 +1382,446 @@
              (values c sc)
              (values bc bs))))
      best-cand]))
+
+;; -----------------------------------------------------------------------------
+;; 7. Zerg Queen Macro Energy Policy (Inject Larva 251 vs Creep 1694 vs Transfuse Hold)
+;; -----------------------------------------------------------------------------
+;; Completes the 3-Race Layer-2 Macro Energy Triad:
+;;   - Partitions 1 pinned Inject Queen per completed Hatchery (`25e` Inject priority,
+;;     holding `50e` only on acute local injury threat for Transfuse) + mobile Creep/Defense Queens.
+;;   - Accepts either transport-agnostic `macro-queen-info` / `macro-hatchery-info` descriptors
+;;     or raw unit/building hashes, plus optional Layer 1 `#:perception fp`.
+
+(define (queen-hash-protected-order? q)
+  (define q-ab-id (hash-ref q 'order-ability-id 0))
+  (define q-ab-sym (hash-ref q 'order-ability-sym #f))
+  (or (memv q-ab-id '(251 1694 3691))
+      (memq q-ab-sym '(inject-larva spawn-creep-tumor spread-creep-tumor))))
+
+(define (hatch-hash-needs-inject? h)
+  (define timer0 (hash-ref h 'queen-spawn-larva-timer 0))
+  (define timer (if (real? timer0) timer0 0))
+  (define bs (hash-ref h 'buffs '()))
+  (and (<= timer 0)
+       (not (and (list? bs)
+                 (or (memq 'inject-larva bs)
+                     (memq 'queen-spawn-larva bs)
+                     (memq 'queen-spawn-larva-timer bs)
+                     (memv 11 bs))))))
+
+(define (normalize-queen-info q enemy-units live-game?)
+  (cond
+    [(macro-queen-info? q) q]
+    [(hash? q)
+     (define qid (or (hash-ref q 'id #f) (hash-ref q 'tag 0)))
+     (define qx (exact->inexact (hash-ref q 'x 0.0)))
+     (define qy (exact->inexact (hash-ref q 'y 0.0)))
+     (define qen (exact->inexact (hash-ref q 'energy (if live-game? 0.0 SC2-QUEEN-INJECT-ENERGY))))
+     (define prot? (queen-hash-protected-order? q))
+     (define close-combat?
+       (or (eq? (hash-ref q 'close-combat? #f) #t)
+           (ormap (lambda (e)
+                    (cond
+                      [(macro-enemy-info? e)
+                       (and (not (set-member? SC2-MULE-HARMLESS-ENEMY-SYMS (macro-enemy-info-sym e)))
+                            (<= (dist2d qx qy (macro-enemy-info-x e) (macro-enemy-info-y e)) 10.0))] ; physics: <= 10.0t sole-defender combat lock guard
+                      [(hash? e)
+                       (define esym (or (hash-ref e 'type #f) (hash-ref e 'unit-type #f) 'unknown))
+                       (and (not (and (symbol? esym) (set-member? SC2-MULE-HARMLESS-ENEMY-SYMS esym)))
+                            (real? (hash-ref e 'x #f))
+                            (real? (hash-ref e 'y #f))
+                            (<= (dist2d qx qy (hash-ref e 'x 9999.0) (hash-ref e 'y 9999.0)) 10.0))]
+                      [else #f]))
+                  enemy-units)))
+     (and (exact-integer? qid) (> qid 0)
+          (macro-queen-info qid qx qy qen prot? close-combat?))]
+    [else #f]))
+
+(define (normalize-hatchery-info h)
+  (cond
+    [(macro-hatchery-info? h) h]
+    [(hash? h)
+     (define hid (or (hash-ref h 'id #f) (hash-ref h 'tag 0)))
+     (define hx (exact->inexact (hash-ref h 'x 0.0)))
+     (define hy (exact->inexact (hash-ref h 'y 0.0)))
+     (define comp? (>= (exact->inexact (hash-ref h 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS))
+     (define needs? (hatch-hash-needs-inject? h))
+     (and (exact-integer? hid) (> hid 0)
+          (macro-hatchery-info hid hx hy comp? needs?))]
+    [else #f]))
+
+(define (collect-queen-transfuse-targets fp ally-units ally-buildings)
+  (define unit-candidates
+    (cond
+      [(frame-perception? fp) (frame-perception-ally-injured-transfuse fp)]
+      [else ally-units]))
+  (define u-pts
+    (filter-map
+     (lambda (a)
+       (and (hash? a)
+            (let* ([aid (or (hash-ref a 'id #f) (hash-ref a 'tag -1))]
+                   [hp (hash-ref a 'hp #f)]
+                   [mhp (or (hash-ref a 'max-hp #f) (hash-ref a 'hp-max #f))]
+                   [ax (hash-ref a 'x #f)]
+                   [ay (hash-ref a 'y #f)])
+              (and (real? hp) (real? mhp) (>= mhp 85.0) ; sc2-constant: >= 85 max-HP includes 90-HP Hydralisks
+                   (or (< hp (* 0.70 mhp)) (>= (- mhp hp) 60.0))
+                   (>= (- mhp hp) 35.0)
+                   (real? ax) (real? ay)
+                   (vector aid (exact->inexact ax) (exact->inexact ay))))))
+     unit-candidates))
+  (define b-sources
+    (cond
+      [(and (pair? ally-buildings)) ally-buildings]
+      [(frame-perception? fp)
+       (append (frame-perception-ally-ths fp)
+               (frame-perception-ally-static-def fp))]
+      [else '()]))
+  (define b-pts
+    (filter-map
+     (lambda (b)
+       (and (hash? b)
+            (let* ([bid (or (hash-ref b 'id #f) (hash-ref b 'tag -1))]
+                   [bsym (or (hash-ref b 'type #f) (hash-ref b 'unit-type #f) 'unknown)]
+                   [hp (hash-ref b 'hp #f)]
+                   [mhp (or (hash-ref b 'max-hp #f) (hash-ref b 'hp-max #f))]
+                   [bx (hash-ref b 'x #f)]
+                   [by (hash-ref b 'y #f)])
+              (and (memq bsym '(hatchery lair hive spine-crawler spore-crawler))
+                   (real? hp) (real? mhp) (> mhp 0.0)
+                   (< hp (* 0.70 mhp))
+                   (>= (- mhp hp) 60.0)
+                   (real? bx) (real? by)
+                   (vector bid (exact->inexact bx) (exact->inexact by))))))
+     b-sources))
+  (append u-pts b-pts))
+
+(define SC2-LOTV-MAX-LARVA-PER-HATCHERY    19)    ; sc2-constant: LotV max 19 Larva cap per Hatchery/Lair/Hive
+(define SC2-ZERG-RESERVOIR-MIN-SUPPLY      175.0) ; pro-data: >= 175 supply Zerg maxout Larva reservoir window
+(define SC2-ZERG-RESERVOIR-LARVA-PER-HATCH 12)    ; pro-data: 12 Larva/Hatchery target -> 48-60 Larva across 4-5 Hatches
+(define SC2-ZERG-HATCH-LARVA-RADIUS        10.0)  ; physics: <= 10.0t Hatchery larva spawn/leash radius
+
+(define (larva-entity-xy u)
+  (cond
+    [(fp-entry? u)
+     (and (eq? (fp-entry-sym u) 'larva)
+          (cons (fp-entry-x u) (fp-entry-y u)))]
+    [(hash? u)
+     (define sym (or (hash-ref u 'type #f) (hash-ref u 'unit-type #f)))
+     (define tid (or (hash-ref u 'type-id #f) (hash-ref u 'unit_type #f)))
+     (define ux (hash-ref u 'x #f))
+     (define uy (hash-ref u 'y #f))
+     (and (or (eq? sym 'larva) (equal? tid 151))
+          (real? ux) (real? uy)
+          (cons (exact->inexact ux) (exact->inexact uy)))]
+    [else #f]))
+
+(define (compute-hatchery-larva-counts raw-hatcheries h-infos larva-units ally-units fp kw-total-larva)
+  (define explicit-ht (make-hasheqv))
+  (for ([rh (in-list raw-hatcheries)] #:when (hash? rh))
+    (define hid (or (hash-ref rh 'id #f) (hash-ref rh 'tag 0)))
+    (define lv (or (hash-ref rh 'larva-count #f)
+                   (hash-ref rh 'nearby-larva #f)
+                   (hash-ref rh 'assigned-larva #f)))
+    (when (and (exact-integer? hid) (> hid 0) (real? lv) (>= lv 0))
+      (hash-set! explicit-ht hid (inexact->exact (floor (exact->inexact lv))))))
+  (define spatial-ht (make-hasheqv))
+  (define larva-pts
+    (append (filter-map larva-entity-xy larva-units)
+            (if (null? larva-units)
+                (filter-map larva-entity-xy ally-units)
+                '())))
+  (when (and (pair? larva-pts) (pair? h-infos))
+    (for ([lpt (in-list larva-pts)])
+      (define lx (car lpt))
+      (define ly (cdr lpt))
+      (define-values (best-hid best-d)
+        (for/fold ([bhid #f] [bd +inf.0]) ([h (in-list h-infos)])
+          (define d (dist2d lx ly (macro-hatchery-info-x h) (macro-hatchery-info-y h)))
+          (if (and (<= d SC2-ZERG-HATCH-LARVA-RADIUS) (< d bd))
+              (values (macro-hatchery-info-tag h) d)
+              (values bhid bd))))
+      (when best-hid
+        (hash-set! spatial-ht best-hid (add1 (hash-ref spatial-ht best-hid 0))))))
+  (define per-hatch-ht (make-hasheqv))
+  (define sum-hatch-larva 0)
+  (for ([h (in-list h-infos)])
+    (define hid (macro-hatchery-info-tag h))
+    (define cnt
+      (if (hash-has-key? explicit-ht hid)
+          (hash-ref explicit-ht hid 0)
+          (hash-ref spatial-ht hid 0)))
+    (hash-set! per-hatch-ht hid cnt)
+    (set! sum-hatch-larva (+ sum-hatch-larva cnt)))
+  (define fp-larva (if (frame-perception? fp) (fp-ally-count fp 'larva) 0))
+  (define tot-larva
+    (if (real? kw-total-larva)
+        (max 0 (inexact->exact (floor (exact->inexact kw-total-larva))))
+        (max sum-hatch-larva (length larva-pts) fp-larva)))
+  (values per-hatch-ht tot-larva))
+
+(define (plan-zerg-queen-macro-abilities
+         #:queens queens
+         #:hatcheries hatcheries
+         #:loop [cur-loop 0]
+         #:perception [fp #f]
+         #:ally-units [ally-units '()]
+         #:ally-buildings [ally-buildings '()]
+         #:enemy-units [enemy-units '()]
+         #:active-tumor-count [active-tumor-count 0]
+         #:creep-self-sustaining? [creep-self-sustaining? #f]
+         #:larva-override-pressure? [larva-override-pressure? #f]
+         #:under-pressure? [under-pressure? #f]
+         #:supply-used [supply-used #f]
+         #:larva-units [larva-units '()]
+         #:total-larva-count [total-larva-count #f]
+         #:live-game? [live-game? #t])
+  (define q-infos
+    (filter-map (lambda (q) (normalize-queen-info q enemy-units live-game?)) queens))
+  (define h-infos
+    (filter-map normalize-hatchery-info hatcheries))
+  (cond
+    [(null? q-infos)
+     (zerg-queen-ability-decision '() '() '() (seteqv) (seteqv))]
+    [else
+     (define ready-hs (filter macro-hatchery-info-completed? h-infos))
+     (define inject-target-hs (if (pair? ready-hs) ready-hs h-infos))
+     (define-values (hatch-larva-ht eff-total-larva)
+       (compute-hatchery-larva-counts hatcheries inject-target-hs larva-units ally-units fp total-larva-count))
+     (define eff-supply-used
+       (cond
+         [(real? supply-used) (exact->inexact supply-used)]
+         [(frame-perception? fp) (exact->inexact (frame-perception-supply-used fp))]
+         [else 0.0]))
+     ;; Maxout Larva Reservoir: inject-larva NEVER pauses at 190-200/200 across all Hatcheries
+     ;; (including Macro Hatcheries), skips >= 19 capped Hatcheries, sorts by lowest nearby larva,
+     ;; and preempts 25e Creep Tumor spend whenever supply-used >= 175 and larva < 12 * hatcheries.
+     (define raw-uninjected-hs (filter macro-hatchery-info-needs-inject? inject-target-hs))
+     (define eligible-uninjected-hs
+       (filter (lambda (h)
+                 (< (hash-ref hatch-larva-ht (macro-hatchery-info-tag h) 0)
+                    SC2-LOTV-MAX-LARVA-PER-HATCHERY))
+               raw-uninjected-hs))
+     (define uninjected-hs
+       (sort eligible-uninjected-hs
+             <
+             #:key (lambda (h) (hash-ref hatch-larva-ht (macro-hatchery-info-tag h) 0))))
+     (define ready-hatch-cnt (length ready-hs))
+     (define reservoir-hatch-cnt (max 1 (length inject-target-hs)))
+     (define reservoir-active?
+       (and (>= eff-supply-used SC2-ZERG-RESERVOIR-MIN-SUPPLY)
+            (< eff-total-larva (* SC2-ZERG-RESERVOIR-LARVA-PER-HATCH reservoir-hatch-cnt))))
+     (define eff-larva-priority?
+       (or larva-override-pressure? reservoir-active?))
+     (define all-ready-injected? (null? uninjected-hs))
+     (define eff-under-pressure?
+       (or under-pressure?
+           (and (frame-perception? fp) (fp-enemy-near-th-26? fp))))
+     (define transfuse-r
+       (if (or (>= cur-loop (SC2-SECONDS->FRAMES 240.0)) eff-under-pressure?)
+           14.0  ; physics: 14.0t combat transfuse hold radius
+           10.0)) ; physics: 10.0t early base transfuse hold radius
+     (define transfuse-targets
+       (collect-queen-transfuse-targets fp ally-units ally-buildings))
+     (define transfuse-hold-set (mutable-seteqv))
+     (for ([q (in-list q-infos)]
+           #:when (and (pair? transfuse-targets)
+                       (>= (macro-queen-info-energy q) 50.0))) ; sc2-constant: 50e Transfuse energy cost
+       (define qid (macro-queen-info-tag q))
+       (define qx (macro-queen-info-x q))
+       (define qy (macro-queen-info-y q))
+       (when (ormap (lambda (tv)
+                      (and (not (= (vector-ref tv 0) qid))
+                           (<= (dist2d qx qy (vector-ref tv 1) (vector-ref tv 2)) transfuse-r)))
+                    transfuse-targets)
+         (set-add! transfuse-hold-set qid)))
+
+     ;; Step 1: Partition 1 pinned Inject Queen per completed Hatchery (lowest-larva uninjected hatches claim first)
+     (define pinned-qids (mutable-seteqv))
+     (define claimed-pin-hids (mutable-seteqv))
+     (define (pin-nearest-queen-for-hatch! h)
+       (when (< (set-count pinned-qids) ready-hatch-cnt)
+         (define hid (macro-hatchery-info-tag h))
+         (unless (set-member? claimed-pin-hids hid)
+           (define hx (macro-hatchery-info-x h))
+           (define hy (macro-hatchery-info-y h))
+           (define-values (best-q _bd)
+             (for/fold ([bq #f] [bd +inf.0]) ([q (in-list q-infos)])
+               (define qid (macro-queen-info-tag q))
+               (if (set-member? pinned-qids qid)
+                   (values bq bd)
+                   (let ([d (dist2d hx hy (macro-queen-info-x q) (macro-queen-info-y q))])
+                     (if (< d bd) (values q d) (values bq bd))))))
+           (when best-q
+             (set-add! claimed-pin-hids hid)
+             (set-add! pinned-qids (macro-queen-info-tag best-q))))))
+     (when (> ready-hatch-cnt 0)
+       (for ([h (in-list uninjected-hs)]) (pin-nearest-queen-for-hatch! h))
+       (for ([h (in-list ready-hs)]) (pin-nearest-queen-for-hatch! h)))
+
+     (define dedicated-creep-qids (mutable-seteqv))
+     (for ([q (in-list q-infos)])
+       (define qid (macro-queen-info-tag q))
+       (unless (set-member? pinned-qids qid)
+         (set-add! dedicated-creep-qids qid)))
+     (define suppress-non-ded-creep-25?
+       (and eff-larva-priority? (pair? uninjected-hs)))
+     (define bootstrap-creep-qid
+       (cond
+         [(and (= (set-count dedicated-creep-qids) 0)
+               (not creep-self-sustaining?)
+               (or all-ready-injected?
+                   (and (not suppress-non-ded-creep-25?)
+                        (= active-tumor-count 0)
+                        (>= cur-loop (SC2-SECONDS->FRAMES 107.0))
+                        (>= (length q-infos) 2))))
+          (define promo-q
+            (or (findf (lambda (q)
+                         (and (not (macro-queen-info-protected-order? q))
+                              (not (macro-queen-info-close-combat? q))
+                              (not (set-member? transfuse-hold-set (macro-queen-info-tag q)))
+                              (>= (macro-queen-info-energy q) (exact->inexact SC2-QUEEN-INJECT-ENERGY))))
+                       q-infos)
+                (first q-infos)))
+          (define pqid (macro-queen-info-tag promo-q))
+          (set-add! dedicated-creep-qids pqid)
+          pqid]
+         [(and suppress-non-ded-creep-25?
+               (not creep-self-sustaining?)
+               (= active-tumor-count 0)
+               (>= (length q-infos) 2))
+          (define surp-q
+            (findf (lambda (q)
+                     (and (not (macro-queen-info-protected-order? q))
+                          (not (macro-queen-info-close-combat? q))
+                          (not (set-member? transfuse-hold-set (macro-queen-info-tag q)))
+                          (>= (macro-queen-info-energy q)
+                              (exact->inexact SC2-QUEEN-TUMOR-SURPLUS-ENERGY))))
+                   q-infos))
+          (and surp-q (macro-queen-info-tag surp-q))]
+         [else #f]))
+
+     ;; Step 2: Assign Inject Larva (`251`, >= 25e) to uninjected <19-larva Hatcheries ordered by lowest larva
+     (define used-qids (mutable-seteqv))
+     (for ([q (in-list q-infos)] #:when (macro-queen-info-protected-order? q))
+       (set-add! used-qids (macro-queen-info-tag q)))
+     (define claimed-inject-hids (mutable-seteqv))
+     (define inject-pairs-rev '())
+     (define max-inj-reach
+       (if reservoir-active?
+           28.0  ; physics: <= 28.0t maxout reservoir macro-hatchery assist reach
+           18.0)) ; physics: <= 18.0t local base inject reach
+
+     ;; Pinned Inject Queens cast `inject-larva` before any surplus creep; dedicated creepers also
+     ;; assist on uninjected hatches within reach (and unconditionally during >=175-supply reservoir build).
+     (let loop-inj ()
+       (define-values (best-q best-h _best-sc)
+         (for*/fold ([bq #f] [bh #f] [bsc +inf.0])
+                    ([q (in-list q-infos)]
+                     #:when (let ([qid (macro-queen-info-tag q)])
+                              (and (not (set-member? used-qids qid))
+                                   (not (equal? qid bootstrap-creep-qid))
+                                   (not (macro-queen-info-close-combat? q))
+                                   (not (set-member? transfuse-hold-set qid))
+                                   (>= (macro-queen-info-energy q)
+                                       (exact->inexact SC2-QUEEN-INJECT-ENERGY))
+                                   (or (set-member? pinned-qids qid)
+                                       (> active-tumor-count 0)
+                                       eff-larva-priority?)))
+                     [h (in-list uninjected-hs)]
+                     #:when (not (set-member? claimed-inject-hids (macro-hatchery-info-tag h))))
+           (define hid (macro-hatchery-info-tag h))
+           (define h-larva (hash-ref hatch-larva-ht hid 0))
+           (define d (dist2d (macro-queen-info-x q) (macro-queen-info-y q)
+                             (macro-hatchery-info-x h) (macro-hatchery-info-y h)))
+           (define prio-d (- d (if (set-member? pinned-qids (macro-queen-info-tag q)) 4.0 0.0)))
+           (define cand-sc (+ (* 100.0 h-larva) prio-d)) ; physics: lowest nearby larva Hatchery first, then nearest Queen
+           (if (and (or (not live-game?) (<= d max-inj-reach))
+                    (< cand-sc bsc))
+               (values q h cand-sc)
+               (values bq bh bsc))))
+       (when (and best-q best-h)
+         (set-add! used-qids (macro-queen-info-tag best-q))
+         (set-add! claimed-inject-hids (macro-hatchery-info-tag best-h))
+         (set! inject-pairs-rev
+               (cons (cons (macro-queen-info-tag best-q)
+                           (macro-hatchery-info-tag best-h))
+                     inject-pairs-rev))
+         (loop-inj)))
+
+     ;; Step 3: Guard uninjected Hatcheries with nearest < 50e pinned Queen within 14.0t
+     (define guard-pairs-rev '())
+     (for ([h (in-list uninjected-hs)]
+           #:when (not (set-member? claimed-inject-hids (macro-hatchery-info-tag h))))
+       (define hx (macro-hatchery-info-x h))
+       (define hy (macro-hatchery-info-y h))
+       (define-values (guard-q _gd)
+         (for/fold ([gq #f] [gd +inf.0]) ([q (in-list q-infos)])
+           (define qid (macro-queen-info-tag q))
+           (if (and (not (set-member? used-qids qid))
+                    (not (equal? qid bootstrap-creep-qid))
+                    (not (set-member? transfuse-hold-set qid))
+                    (or (set-member? pinned-qids qid)
+                        (<= (length q-infos) ready-hatch-cnt))
+                    (< (macro-queen-info-energy q)
+                       (exact->inexact SC2-QUEEN-TUMOR-SURPLUS-ENERGY)))
+               (let ([d (dist2d hx hy (macro-queen-info-x q) (macro-queen-info-y q))])
+                 (if (and (<= d 14.0) (< d gd)) ; physics: <= 14.0t base guard radius
+                     (values q d)
+                     (values gq gd)))
+               (values gq gd))))
+       (when guard-q
+         (set-add! used-qids (macro-queen-info-tag guard-q))
+         (set-add! claimed-inject-hids (macro-hatchery-info-tag h))
+         (set! guard-pairs-rev
+               (cons (cons (macro-queen-info-tag guard-q)
+                           (macro-hatchery-info-tag h))
+                     guard-pairs-rev))))
+
+     ;; Step 4: Mobile Creep Queens (>= 25e) and Surplus Base Queens (>= 50e, or >= 25e when all hatches injected)
+     ;; When `reservoir-active?` holds and uninjected <19-larva Hatcheries still lack an inject cast,
+     ;; hold 25..49e Queens off Creep Tumors so `inject-larva` strictly leads creep-tumor spend.
+     (define all-hatches-injected-now?
+       (= (length inject-pairs-rev) (length uninjected-hs)))
+     (define all-hatches-covered?
+       (= (set-count claimed-inject-hids) (length uninjected-hs)))
+     (define reservoir-blocks-25e-creep?
+       (and reservoir-active? (not all-hatches-injected-now?)))
+     (define zero-tumor-catchup?
+       (and (not creep-self-sustaining?)
+            (= active-tumor-count 0)
+            (>= cur-loop (SC2-SECONDS->FRAMES 98.0))
+            (or all-hatches-covered? (>= (length q-infos) (length inject-target-hs)))))
+     (define creep-tags-rev '())
+     (for ([q (in-list q-infos)])
+       (define qid (macro-queen-info-tag q))
+       (when (and (not (set-member? used-qids qid))
+                  (not (macro-queen-info-close-combat? q))
+                  (not (set-member? transfuse-hold-set qid)))
+         (define dedicated? (set-member? dedicated-creep-qids qid))
+         (define allow-25?
+           (and (not reservoir-blocks-25e-creep?)
+                (or dedicated?
+                    (and (not suppress-non-ded-creep-25?)
+                         (or (and (not creep-self-sustaining?) all-hatches-covered?)
+                             zero-tumor-catchup?)))))
+         (define req-en
+           (exact->inexact
+            (if allow-25?
+                SC2-QUEEN-INJECT-ENERGY
+                SC2-QUEEN-TUMOR-SURPLUS-ENERGY)))
+         (when (>= (macro-queen-info-energy q) req-en)
+           (set! creep-tags-rev (cons qid creep-tags-rev)))))
+
+     (zerg-queen-ability-decision
+      (reverse inject-pairs-rev)
+      (reverse guard-pairs-rev)
+      (reverse creep-tags-rev)
+      (for/seteqv ([t (in-set pinned-qids)]) t)
+      (for/seteqv ([t (in-set transfuse-hold-set)]) t))]))
+
+(define (zerg-queen-ability-decision->inject-sexps dec)
+  (if (zerg-queen-ability-decision? dec)
+      (for/list ([p (in-list (zerg-queen-ability-decision-inject-pairs dec))])
+        (list 'cast-spell (car p) 'inject-larva (cdr p)))
+      '()))
