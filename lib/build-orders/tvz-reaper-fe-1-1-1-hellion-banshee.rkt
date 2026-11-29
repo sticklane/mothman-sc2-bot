@@ -40,11 +40,13 @@
     (pro-bo-goal 'research 'stimpack                 1 42 'barracks-techlab 273.2) ;; 4:33
     (pro-bo-goal 'build    'barracks                 3 44 'barracks         285.0) ;; 4:45
     (pro-bo-goal 'build    'engineering-bay          1 46 'barracks         289.4) ;; 4:49
+    (pro-bo-goal 'build    'engineering-bay          2 48 'barracks         294.0) ;; 4:54 (2nd E-Bay for parallel +1/+1!)
     (pro-bo-goal 'build    'refinery                 3 48 'factory          298.0) ;; 4:58 (Pro Gas #3 @ 38w)
     (pro-bo-goal 'build    'starport-reactor         1 50 'starport         312.0) ;; 5:12
     ;; 52-104 Double Upgrades, Tank/Mine Tech, 4th CC & 5-Rax Macro
     (pro-bo-goal 'research 'terran-infantry-weapons-1 1 52 'engineering-bay 317.0) ;; 5:17
-    (pro-bo-goal 'build    'factory-techlab          1 54 'factory          322.0) ;; 5:22
+    (pro-bo-goal 'research 'terran-infantry-armor-1   1 54 'engineering-bay 320.0) ;; 5:20
+    (pro-bo-goal 'build    'factory-techlab          1 56 'factory          324.0) ;; 5:24
     (pro-bo-goal 'build    'armory                   1 58 'factory          340.0) ;; 5:40
     (pro-bo-goal 'build    'refinery                 4 60 'factory          352.0) ;; 5:52 (Pro Gas #4 @ 41w)
     (pro-bo-goal 'research 'combat-shield            1 64 'barracks-techlab 366.5) ;; 6:07

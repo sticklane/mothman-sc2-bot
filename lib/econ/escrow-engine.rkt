@@ -17,13 +17,23 @@
 (require racket/list
          racket/match
          "../sc2-game-constants.rkt"
-         "../plan/macro-game-plan.rkt")
+         "../plan/macro-game-plan.rkt"
+         (only-in "../plan/endgame-supply-cycling.rkt"
+                  SC2-ENDGAME-HALF-DEPLETE-EXPAND-PRIO
+                  race-townhall-half-deplete-lead-sec)
+         (only-in "../opponent-world-model.rkt"
+                  owm-offensive-map-pin?)
+         (only-in "../perception/frame-perception.rkt"
+                  frame-perception?
+                  fp-ally-rich-geyser-count))
 
 (provide (struct-out escrow-slack-result)
          (struct-out escrow-flow-report)
          SC2-MINERAL-RATE-PER-WORKER-MIN
          SC2-GAS-RATE-PER-WORKER-MIN
+         SC2-RICH-GAS-YIELD-MULT
          SC2-MULE-MIN-RATE-PER-ORBITAL-MIN
+         BIMODAL-COMBAT-WAVE-UPGRADE-ESCROW-CAP
          DEFAULT-ESCROW-HORIZON-SEC
          DEFAULT-T0-PROTECT-SEC
          DEFAULT-FORWARD-TECH-LOOKAHEAD-SEC
@@ -31,6 +41,8 @@
          refusal-active?
          compute-escrow-slack
          escrow-allows-disjoint-spend?
+         cap-bimodal-combat-wave-upgrade-priority
+         compute-expansion-escrow-priority
          compute-forward-tech-demand
          compute-flow-balance
          escrow-flow-report->sat-kwargs
@@ -38,11 +50,14 @@
 
 ;; LotV SC2 engine steady-state harvesting physics constants:
 ;;   - Saturated mineral worker: ~58 minerals/min (~0.967 M/sec)
-;;   - Gas worker: ~54 gas/min (~0.90 G/sec)
+;;   - Standard gas worker: ~54 gas/min (~0.90 G/sec)
+;;   - Rich Vespene (`tid=344` / `*-rich`) gas worker: 2.0x yield (~108 gas/min)
 ;;   - Orbital Command MULE (225M / 64s ~ 210 M/min steady state per active OC)
 (define SC2-MINERAL-RATE-PER-WORKER-MIN 58.0)
 (define SC2-GAS-RATE-PER-WORKER-MIN     54.0)
+(define SC2-RICH-GAS-YIELD-MULT         2.0) ; physics: Rich Vespene Geyser yields 8 gas/trip vs 4 (2.0x)
 (define SC2-MULE-MIN-RATE-PER-ORBITAL-MIN 210.0)
+(define BIMODAL-COMBAT-WAVE-UPGRADE-ESCROW-CAP 515.0) ; governor-param: strictly below 520.0 single-winner escrow lock
 
 (define DEFAULT-ESCROW-HORIZON-SEC 26.0) ; governor-param: covers 150G upgrade on 2 geysers (~24s)
 (define DEFAULT-CORE-ESCROW-HORIZON-SEC 36.0)
@@ -87,30 +102,61 @@
       0))
 
 ;; 1. Live Income Rate Estimation (returns m-rate-per-sec, g-rate-per-sec)
-(define (compute-live-income-rates mineral-harvesters gas-harvesters workers ready-bldg-counts race)
-  (define g-bldgs
+;; Accounts for Rich Vespene (`extractor-rich` / `assimilator-rich` / `refinery-rich`
+;; or explicit `#:rich-geyser-count`), modeling 2.0x gas yield per worker on rich geysers.
+(define (count-rich-geysers-in-ht ready-bldg-counts [kw-rich #f])
+  (define ht-rich
+    (+ (safe-count ready-bldg-counts 'extractor-rich)
+       (safe-count ready-bldg-counts 'assimilator-rich)
+       (safe-count ready-bldg-counts 'refinery-rich)))
+  (if (and (exact-integer? kw-rich) (>= kw-rich 0))
+      (max ht-rich kw-rich)
+      ht-rich))
+
+(define (compute-live-income-rates mineral-harvesters gas-harvesters workers ready-bldg-counts race
+                                   #:rich-geyser-count [kw-rich-cnt #f])
+  (define std-g-bldgs
     (+ (safe-count ready-bldg-counts 'extractor)
        (safe-count ready-bldg-counts 'assimilator)
        (safe-count ready-bldg-counts 'refinery)))
+  (define ht-rich-bldgs
+    (+ (safe-count ready-bldg-counts 'extractor-rich)
+       (safe-count ready-bldg-counts 'assimilator-rich)
+       (safe-count ready-bldg-counts 'refinery-rich)))
+  (define g-bldgs (+ std-g-bldgs ht-rich-bldgs))
+  (define rich-g-bldgs
+    (min g-bldgs (count-rich-geysers-in-ht ready-bldg-counts kw-rich-cnt)))
+  (define eff-g-bldgs
+    (if (and (= g-bldgs 0) (exact-integer? kw-rich-cnt) (> kw-rich-cnt 0))
+        kw-rich-cnt
+        g-bldgs))
+  (define eff-rich-bldgs
+    (if (and (= g-bldgs 0) (exact-integer? kw-rich-cnt) (> kw-rich-cnt 0))
+        kw-rich-cnt
+        rich-g-bldgs))
   (define harv-explicit?
     (or (and (exact-integer? mineral-harvesters) (> mineral-harvesters 0))
         (and (exact-integer? gas-harvesters) (> gas-harvesters 0))))
   (define est-g-harv
     (if harv-explicit?
-        (min (max 0 (if (exact-integer? gas-harvesters) gas-harvesters 0)) (* 3 g-bldgs))
-        (min (max 0 (quotient workers 4)) (* 3 g-bldgs))))
+        (min (max 0 (if (exact-integer? gas-harvesters) gas-harvesters 0)) (* 3 eff-g-bldgs))
+        (min (max 0 (quotient workers 4)) (* 3 eff-g-bldgs))))
   (define est-m-harv
     (if (and (exact-integer? mineral-harvesters) (> mineral-harvesters 0))
         (if (> workers 0)
             (min mineral-harvesters (max 0 (- workers est-g-harv)))
             mineral-harvesters)
         (max 0 (- workers est-g-harv))))
+  (define rich-g-harv (min est-g-harv (* 3 eff-rich-bldgs)))
+  (define std-g-harv (max 0 (- est-g-harv rich-g-harv)))
   (define oc-cnt (if (eq? race 'Terran) (safe-count ready-bldg-counts 'orbital-command) 0))
   (define m-per-min
     (+ (* (exact->inexact est-m-harv) SC2-MINERAL-RATE-PER-WORKER-MIN)
        (* (exact->inexact oc-cnt) SC2-MULE-MIN-RATE-PER-ORBITAL-MIN)))
   (define g-per-min
-    (* (exact->inexact est-g-harv) SC2-GAS-RATE-PER-WORKER-MIN))
+    (* (+ (exact->inexact std-g-harv)
+          (* SC2-RICH-GAS-YIELD-MULT (exact->inexact rich-g-harv)))
+       SC2-GAS-RATE-PER-WORKER-MIN))
   (values (/ m-per-min 60.0) (/ g-per-min 60.0)))
 
 ;; 2. Closed-Loop Physical Refusal Check
@@ -294,7 +340,65 @@
           (>= (- rem-min bm) 0)
           (>= (- rem-gas bg) 0))
      #t]
+    ;; Bimodal Combat-Wave Disjoint Spend Guard:
+    ;; Non-emergency (`not T0/T1`) facility research (`not worker` structure build) holding escrow
+    ;; outside the 2.5s funding lock NEVER freezes active combat waves on disjoint Larva / facility slots!
+    [(and (eq? b-cat 'combat-unit)
+          (eq? a-cat 'tech-upgrade)
+          (not (memq a-tier '(T0 T1)))
+          (not (eq? a-slot 'worker))
+          (not (escrow-slack-result-near-ready? slack-res))
+          (or (>= open-larva-cnt 2) (>= open-slot-cnt 2))
+          (>= (- rem-min bm) 0)
+          (>= (- rem-gas bg) 0))
+     #t]
     [else #f]))
+
+;; General Bimodal Combat-Wave Escrow Priority Guard:
+;; Caps non-emergency (`not T0`) `'tech-upgrade` candidate priority below `520.0`
+;; (`BIMODAL-COMBAT-WAVE-UPGRADE-ESCROW-CAP = 515.0`) during an active combat-deficit
+;; wave (`army-deficit?` or `< 85%` of target standing army with ready larva/facilities)
+;; so upgrades never lock out Larva/Barracks/Gateway combat bursts.
+(define (cap-bimodal-combat-wave-upgrade-priority
+         raw-prio
+         #:category cat
+         #:tier [tier 'T2]
+         #:army-deficit? [army-def? #f]
+         #:standing-army-supply [ally-sup 0.0]
+         #:target-army-supply [target-sup 0.0]
+         #:ready-larva-or-slots [ready-slots 1])
+  (define p (exact->inexact raw-prio))
+  (define below-85-target?
+    (and (> (exact->inexact target-sup) 0.0)
+         (< (exact->inexact ally-sup) (* 0.85 (exact->inexact target-sup)))))
+  (if (and (eq? cat 'tech-upgrade)
+           (not (eq? tier 'T0))
+           (> ready-slots 0)
+           (or army-def? below-85-target?))
+      (min p BIMODAL-COMBAT-WAVE-UPGRADE-ESCROW-CAP)
+      p))
+
+;; Exact Patch-Halving Expansion Escrow Priority Elevation:
+;; Elevates expansion candidate/escrow priority to `SC2-ENDGAME-HALF-DEPLETE-EXPAND-PRIO` (488.0)
+;; as soon as `min-base-half-deplete-sec <= race-th-lead-sec` (83.0s P/T, 79.0s Zerg) so
+;; expansion k+1 completes at the exact second the 900M half-patches expire.
+(define (compute-expansion-escrow-priority
+         raw-prio
+         #:race [race 'Terran]
+         #:min-base-half-deplete-sec [min-half-deplete-sec +inf.0]
+         #:expiring-base-count [expiring-bases 0]
+         #:depleting-bases [depleting-bases 0])
+  (define p (exact->inexact raw-prio))
+  (define lead-sec (race-townhall-half-deplete-lead-sec race))
+  (define mh-sec
+    (if (real? min-half-deplete-sec) (exact->inexact min-half-deplete-sec) +inf.0))
+  (define half-deplete-due?
+    (or (and (>= mh-sec 0.0) (<= mh-sec lead-sec))
+        (and (= mh-sec +inf.0) (real? expiring-bases) (> expiring-bases 0))))
+  (cond
+    [half-deplete-due? (max p SC2-ENDGAME-HALF-DEPLETE-EXPAND-PRIO)]
+    [(and (real? depleting-bases) (> depleting-bases 0)) (max p 476.0)]
+    [else p]))
 
 ;; 4. Forward In-Progress Tech Lookahead (<= 25s to completion)
 ;; `in-progress-tech-etas` is either #f or a hash mapping tech-bldg-sym -> eta-sec.
@@ -365,10 +469,19 @@
          #:ready-bldg-counts ready-bldg-counts
          #:total-bldg-counts total-bldg-counts
          #:depleting-bases [depleting-bases 0]
+         #:min-base-half-deplete-sec [min-half-deplete-sec +inf.0]
+         #:expiring-base-count [expiring-bases 0]
          #:in-progress-tech-etas [in-progress-tech-etas #f]
-         #:active-escrow-gas-floor [active-escrow-gas-floor 0])
+         #:active-escrow-gas-floor [active-escrow-gas-floor 0]
+         #:rich-geyser-count [kw-rich-geysers #f]
+         #:perception [fp #f]
+         #:owm [owm #f])
+  (define eff-rich-cnt
+    (max (count-rich-geysers-in-ht ready-bldg-counts kw-rich-geysers)
+         (if (frame-perception? fp) (fp-ally-rich-geyser-count fp) 0)))
   (define-values (m-rate-sec g-rate-sec)
-    (compute-live-income-rates mineral-harvesters gas-harvesters workers ready-bldg-counts race))
+    (compute-live-income-rates mineral-harvesters gas-harvesters workers ready-bldg-counts race
+                               #:rich-geyser-count eff-rich-cnt))
   (define m-rate-min (* 60.0 m-rate-sec))
   (define g-rate-min (* 60.0 g-rate-sec))
 
@@ -477,9 +590,11 @@
   ;; Also account for pending upgrade / tech demand if plan wants catch-up upgrades
   (define upg-g-add (if (and (macro-game-plan? plan) (macro-game-plan-upgrade-catchup-urgent? plan)) 100.0 0.0))
   (define ready-geysers
-    (+ (rc 'extractor) (rc 'assimilator) (rc 'refinery)))
+    (+ (rc 'extractor) (rc 'assimilator) (rc 'refinery)
+       (rc 'extractor-rich) (rc 'assimilator-rich) (rc 'refinery-rich)))
   (define total-geysers
-    (+ (tc 'extractor) (tc 'assimilator) (tc 'refinery)))
+    (+ (tc 'extractor) (tc 'assimilator) (tc 'refinery)
+       (tc 'extractor-rich) (tc 'assimilator-rich) (tc 'refinery-rich)))
   (define-values (plan-gas-ratio unbuilt-tech-g-min)
     (compute-plan-gas-stoichiometry plan total-bldg-counts))
   (define actual-facility-g-demand (+ g-drain-min fwd-g-min upg-g-add))
@@ -522,17 +637,31 @@
     (if gas-rich-min-starved?
         0.0
         (max 0.0 (- target-g-H cur-gas-fl))))
+  ;; Effective gas yield per worker accounts for 2.0x Rich Vespene geysers,
+  ;; naturally halving `g-star` per rich geyser (`ceil(1.5 * rich + 3 * std)` cap).
+  (define active-rich-geysers (min ready-geysers eff-rich-cnt))
+  (define std-ready-geysers (max 0 (- ready-geysers active-rich-geysers)))
+  (define eff-gas-rate-per-w
+    (if (> ready-geysers 0)
+        (* SC2-GAS-RATE-PER-WORKER-MIN
+           (/ (+ (exact->inexact std-ready-geysers)
+                 (* SC2-RICH-GAS-YIELD-MULT (exact->inexact active-rich-geysers)))
+              (exact->inexact ready-geysers)))
+        SC2-GAS-RATE-PER-WORKER-MIN))
+  (define max-gas-worker-slots
+    (+ (* 3 std-ready-geysers)
+       (inexact->exact (ceiling (* 1.5 (exact->inexact active-rich-geysers)))))) ; physics: half worker cap per 2x rich geyser
   (define denom (+ (/ m-need SC2-MINERAL-RATE-PER-WORKER-MIN)
-                   (/ g-need SC2-GAS-RATE-PER-WORKER-MIN)))
+                   (/ g-need eff-gas-rate-per-w)))
   (define g-star
     (cond
       [(= ready-geysers 0) 0]
       [(<= g-need 0.0) 0]
       [(<= denom 0.01) 0]
       [else
-       (min (* 3 ready-geysers)
+       (min max-gas-worker-slots
             (max 0 (inexact->exact (round (* (exact->inexact workers)
-                                             (/ (/ g-need SC2-GAS-RATE-PER-WORKER-MIN) denom))))))]))
+                                             (/ (/ g-need eff-gas-rate-per-w) denom))))))]))
 
   (define need-more-prod?
     (and (> m-rate-min (* 1.15 (max 250.0 m-drain-min)))
@@ -540,7 +669,7 @@
   (define need-more-gas?
     (and (> actual-facility-g-demand (* 1.15 (max 60.0 g-rate-min)))
          (< total-geysers (* 2 (max 1 total-bases)))
-         (>= workers 15)
+         (>= workers 15) ; physics: minimum 1-base worker count before extra geyser
          (< cur-gas-fl (max one-geyser-min-gas (+ (exact->inexact active-escrow-gas-floor)
                                                   (exact->inexact fwd-g-res))))
          (not gas-rich-min-starved?)))
@@ -549,11 +678,24 @@
   (define target-bases (if (macro-game-plan? plan) (macro-game-plan-target-bases plan) 2))
   (define army-def? (and (macro-game-plan? plan) (macro-game-plan-army-deficit? plan)))
   (define cheese-on? (and (macro-game-plan? plan) (macro-game-plan-cheese-active? plan)))
+  ;; Pure downward L1 + L1.5 -> L2 Geometric Map-Pin Expansion Unlock:
+  ;; When `(owm-offensive-map-pin? fp owm)` holds (`ally-centroid < 42t` of enemy nat,
+  ;; zero enemy near our THs within 38t, and `ally/owm-army >= 0.85`), unlock expansions
+  ;; at `0.72` saturation and bypass minor `army-def?` suppression!
+  (define map-pin-active? (owm-offensive-map-pin? fp owm))
+  (define exp-sat-thresh (if map-pin-active? 0.72 0.85))
+  (define mh-sec
+    (if (real? min-half-deplete-sec) (exact->inexact min-half-deplete-sec) +inf.0))
+  (define half-deplete-imminent?
+    (or (and (>= mh-sec 0.0) (<= mh-sec (race-townhall-half-deplete-lead-sec race)))
+        (and (= mh-sec +inf.0) (real? expiring-bases) (> expiring-bases 0))))
   (define need-exp?
     (and (not cheese-on?)
-         (or (>= sat-ratio 0.85)
+         (or (>= sat-ratio exp-sat-thresh)
              (> depleting-bases 0)
-             (and (> target-bases total-bases) (not army-def?)))))
+             half-deplete-imminent?
+             (and (> target-bases total-bases)
+                  (or (not army-def?) map-pin-active?)))))
 
   (escrow-flow-report
    m-rate-min g-rate-min m-drain-min g-drain-min

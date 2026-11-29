@@ -55,6 +55,7 @@
  make-staging-group-manager
  staging-group-manager-reset!
  staging-live-full-match-eligible?
+ compute-active-mining-spine-anchor
  pick-safe-staging-point
  pick-safe-fallback-point
  step-staging-groups!
@@ -98,6 +99,12 @@
 (define STAGE-PROTOSS-NO-PROD-MAX-WAIT-FRAMES 180)
 (define STAGE-LEASE-TTL-FRAMES 44)
 (define STAGE-STRIKE-LEASE-TTL-FRAMES 112)
+(define STAGE-SPINE-PATCH-RADIUS 12.0)       ; physics: 12.0t mineral line radius around Town Hall
+(define STAGE-SPINE-ACTIVE-MINERALS 600.0)   ; physics: >= 600M active mineral reserve at outer base
+(define STAGE-SPINE-DEPLETED-MINERALS 150.0) ; physics: < 150M depleted home mineral threshold
+(define STAGE-SPINE-ACTIVE-HARVESTERS 6)     ; physics: >= 6 assigned/ideal harvesters active mining floor
+(define STAGE-SPINE-DEPLETED-HARVESTERS 2)   ; physics: <= 2 harvesters depleted home base ceiling
+(define STAGE-SPINE-FORWARD-BUFFER 6.5)      ; physics: 6.5t forward siege/concave buffer in front of live outer Nexus/CC/Hatch
 
 (define TOWNHALL-SYMS
   '(command-center orbital-command planetary-fortress
@@ -118,6 +125,13 @@
 
 (define WORKER-SYMS '(scv probe drone mule))
 
+;; Loop 91 Item 5b: High-value / fast cross-race reinforcements that batch into >= 8-supply
+;; waves when rallying > 35t across the map (while remaining excluded from home-pocket-hold?
+;; so home defense at <= 35t is never delayed, and keeping sieged/burrowed defensive anchors
+;; in NON-REINFORCE-STAGING-SYMS).
+(define CROSS-MAP-COHORT-REINFORCE-SYMS
+  '(siege-tank colossus lurker lurker-mp viking viking-fighter liberator corruptor zergling))
+
 (define NON-REINFORCE-STAGING-SYMS
   '(scv probe drone mule larva egg
     overlord overlord-cocoon overlord-transport overlord-transport-cocoon
@@ -125,10 +139,10 @@
     warp-prism warp-prism-phasing medivac queen
     high-templar infestor infestor-burrowed viper disruptor disruptor-phased raven
     carrier tempest battlecruiser mothership brood-lord broodlord swarm-host swarm-host-mp
-    siege-tank siege-tank-sieged widow-mine widow-mine-burrowed
-    lurker lurker-mp lurker-burrowed lurker-mp-burrowed liberator liberator-ag
-    corruptor phoenix mutalisk oracle banshee viking viking-fighter
-    zergling hellion adept reaper colossus))
+    siege-tank-sieged widow-mine widow-mine-burrowed
+    lurker-burrowed lurker-mp-burrowed liberator-ag
+    phoenix mutalisk oracle banshee
+    hellion adept reaper))
 
 ;; Timed / free summoned enemy units (never bait piecemeal trades into free timed waves!)
 (define FREE-SUMMON-UNIT-SYMS
@@ -338,11 +352,148 @@
       (let ([d (bfs-dist-fn px py)])
         (and (real? d) (not (nan? d)) (not (infinite? d)) (< d 9000.0)))))
 
+(define (rec-complete? r)
+  (or (not (hash? r))
+      (fl>= (fl->safe (hash-ref r 'build-progress 1.0) 1.0) 0.999)))
+
+;; =============================================================================
+;; Active-Mining-Weighted Defense Spine Anchor
+;; =============================================================================
+
+(define (patch-mineral-contents mp)
+  (if (not (hash? mp))
+      0.0
+      (let ([v (or (hash-ref mp 'mineral-contents #f)
+                   (hash-ref mp 'contents #f)
+                   (hash-ref mp 'minerals #f)
+                   0)])
+        (flmax 0.0 (fl->safe v 0.0)))))
+
+(define (patch-list-has-mineral-data? mineral-patches)
+  (and (list? mineral-patches)
+       (pair? mineral-patches)
+       (ormap (lambda (mp)
+                (and (hash? mp)
+                     (or (hash-has-key? mp 'mineral-contents)
+                         (hash-has-key? mp 'contents)
+                         (hash-has-key? mp 'minerals))))
+              mineral-patches)))
+
+(define (th-harvester-count th)
+  (cond
+    [(not (hash? th)) #f]
+    [(hash-has-key? th 'assigned-harvesters)
+     (flmax 0.0 (fl->safe (hash-ref th 'assigned-harvesters 0) 0.0))]
+    [(hash-has-key? th 'ideal-harvesters)
+     (flmax 0.0 (fl->safe (hash-ref th 'ideal-harvesters 0) 0.0))]
+    [else #f]))
+
+(define (compute-active-mining-spine-anchor
+         ally-ths enemy-x enemy-y
+         #:mineral-patches [mineral-patches '()]
+         #:explicit-anchor [explicit-anchor #f]
+         #:fallback-pt [fallback-pt #f])
+  (define norm-fb
+    (and (pair? fallback-pt)
+         (real? (car fallback-pt))
+         (real? (cdr fallback-pt))
+         (cons (exact->inexact (car fallback-pt))
+               (exact->inexact (cdr fallback-pt)))))
+  (cond
+    [(and (pair? explicit-anchor)
+          (real? (car explicit-anchor))
+          (real? (cdr explicit-anchor)))
+     (cons (exact->inexact (car explicit-anchor))
+           (exact->inexact (cdr explicit-anchor)))]
+    [else
+     (define valid-ths
+       (for/list ([th (in-list (if (list? ally-ths) ally-ths '()))]
+                  #:when (and (rec-xy? th) (not (rec-snapshot? th)) (rec-complete? th)))
+         th))
+     (cond
+       [(< (length valid-ths) 3)
+        norm-fb]
+       [else
+        (define fex (fl->safe enemy-x 160.5))
+        (define fey (fl->safe enemy-y 160.5))
+        (define use-patches? (patch-list-has-mineral-data? mineral-patches))
+        (define any-harv-meta?
+          (and (not use-patches?)
+               (ormap (lambda (th)
+                        (or (number? (th-harvester-count th))
+                            (and (hash? th) (hash-has-key? th 'remaining-minerals))))
+                      valid-ths)))
+        (cond
+          [(and (not use-patches?) (not any-harv-meta?))
+           norm-fb]
+          [else
+           (define scored-ths
+             (for/list ([th (in-list valid-ths)])
+               (define thx (rec-x th 0.0))
+               (define thy (rec-y th 0.0))
+               (define d-en (dist2d-fl thx thy fex fey))
+               (define rem-min
+                 (cond
+                   [use-patches?
+                    (for/fold ([s 0.0]) ([mp (in-list mineral-patches)])
+                      (if (and (rec-xy? mp)
+                               (fl<= (dist2d-fl thx thy (rec-x mp 9999.0) (rec-y mp 9999.0))
+                                     STAGE-SPINE-PATCH-RADIUS))
+                          (fl+ s (patch-mineral-contents mp))
+                          s))]
+                   [(hash-has-key? th 'remaining-minerals)
+                    (flmax 0.0 (fl->safe (hash-ref th 'remaining-minerals 0.0) 0.0))]
+                   [else #f]))
+               (define harv (th-harvester-count th))
+               (define active?
+                 (or (and rem-min (fl>= rem-min STAGE-SPINE-ACTIVE-MINERALS))
+                     (and (not use-patches?) harv
+                          (fl>= harv (exact->inexact STAGE-SPINE-ACTIVE-HARVESTERS)))))
+               (define depleted?
+                 (cond
+                   [rem-min (fl< rem-min STAGE-SPINE-DEPLETED-MINERALS)]
+                   [harv (fl<= harv (exact->inexact STAGE-SPINE-DEPLETED-HARVESTERS))]
+                   [else #f]))
+               (vector th thx thy d-en active? depleted?)))
+           ;; Sort farthest from enemy first: oldest home bases (Main, Natural) sit at indices 0..1
+           (define sorted-home-first
+             (sort scored-ths (lambda (a b) (fl> (vector-ref a 3) (vector-ref b 3)))))
+           (define home-two (take sorted-home-first 2))
+           (define outer-ths (drop sorted-home-first 2))
+           (define total-depleted-cnt
+             (for/sum ([v (in-list sorted-home-first)])
+               (if (vector-ref v 5) 1 0)))
+           (define home-bases-depleted?
+             (or (>= total-depleted-cnt 2)
+                 (and (ormap (lambda (v) (vector-ref v 5)) home-two)
+                      (not (ormap (lambda (v) (vector-ref v 4)) home-two)))))
+           (define active-outer-ths
+             (filter (lambda (v) (vector-ref v 4)) outer-ths))
+           (cond
+             [(and home-bases-depleted? (pair? active-outer-ths))
+              (define best-v
+                (for/fold ([bv (car active-outer-ths)])
+                          ([v (in-list (cdr active-outer-ths))])
+                  (if (fl< (vector-ref v 3) (vector-ref bv 3)) v bv)))
+              (define bthx (vector-ref best-v 1))
+              (define bthy (vector-ref best-v 2))
+              (define vx (fl- fex bthx))
+              (define vy (fl- fey bthy))
+              (define vd (flsqrt (fl+ (fl* vx vx) (fl* vy vy))))
+              ; physics: 6.5t forward siege/concave buffer in front of live outer Nexus/CC/Hatch
+              (if (fl> vd 0.1)
+                  (cons (fl+ bthx (fl* STAGE-SPINE-FORWARD-BUFFER (fl/ vx vd)))
+                        (fl+ bthy (fl* STAGE-SPINE-FORWARD-BUFFER (fl/ vy vd))))
+                  (cons bthx bthy))]
+             [else norm-fb])])])]))
+
 (define (pick-safe-staging-point
          #:domain domain
          #:ally-townhalls [ally-townhalls '()]
+         #:ally-ths [ally-ths '()]
          #:ally-buildings [ally-buildings '()]
          #:mineral-patches [mineral-patches '()]
+         #:mining-frontier-anchor [mining-frontier-anchor #f]
          #:enemy-units [enemy-units '()]
          #:enemy-anchor-x enemy-anchor-x
          #:enemy-anchor-y enemy-anchor-y
@@ -371,8 +522,9 @@
   (define fex (fl->safe enemy-anchor-x (fl- mw fbx)))
   (define fey (fl->safe enemy-anchor-y (fl- mh fby)))
 
+  (define eff-ally-ths (if (pair? ally-townhalls) ally-townhalls ally-ths))
   (define th-pts
-    (let ([pts (extract-xy-pts ally-townhalls)])
+    (let ([pts (extract-xy-pts eff-ally-ths)])
       (if (pair? pts) pts (list (cons fbx fby)))))
   (define enemy-pts
     (extract-xy-pts enemy-units
@@ -446,45 +598,81 @@
                '(12.0 15.0 9.0)
                '(0.0 0.38 -0.38 0.76 -0.76))]
       [else ;; 'ground-front
-       ;; Frontline safe expansion closest to enemy that is NOT besieged (> 14t from enemy)
-       (define safe-ths
-         (filter (lambda (p) (fl> (min-dist-to-pts (car p) (cdr p) enemy-pts) 14.0)) th-pts))
-       (define front-pt
-         (cond
-           [(pair? safe-ths)
-            (for/fold ([best (car safe-ths)]
-                       [best-d (dist2d-fl (caar safe-ths) (cdar safe-ths) fex fey)]
-                       #:result best)
-                      ([p (in-list (cdr safe-ths))])
-              (define d (dist2d-fl (car p) (cdr p) fex fey))
-              (if (fl< d best-d) (values p d) (values best best-d)))]
-           [(and (>= (length th-pts) 3) (fl> (min-dist-to-pts f3x f3y enemy-pts) 14.0))
-            (cons f3x f3y)]
-           [(fl> (min-dist-to-pts fnx fny enemy-pts) 14.0)
-            (cons fnx fny)]
-           [else
-            (cons fbx fby)]))
-       (define ax (car front-pt))
-       (define ay (cdr front-pt))
-       ;; If Natural/front is camped and we fell back to Main, aim toward Nat; else aim toward enemy
-       (define aim-x (if (and (fl<= (dist2d-fl ax ay fbx fby) 4.0)
-                              (fl<= (min-dist-to-pts fnx fny enemy-pts) 14.0))
-                         fnx
-                         fex))
-       (define aim-y (if (and (fl<= (dist2d-fl ax ay fbx fby) 4.0)
-                              (fl<= (min-dist-to-pts fnx fny enemy-pts) 14.0))
-                         fny
-                         fey))
-       (define vx (fl- aim-x ax))
-       (define vy (fl- aim-y ay))
-       (define vd (flmax 1.0 (flsqrt (fl+ (fl* vx vx) (fl* vy vy)))))
-       (define near-enemy-anchor?
-         (and (pair? enemy-pts) (fl<= (min-dist-to-pts ax ay enemy-pts) 26.0)))
-       (values ax ay (fl/ vx vd) (fl/ vy vd)
-               '(7.5 10.0 5.0)
-               (if near-enemy-anchor?
-                   '(0.0 0.44 -0.44 0.88 -0.88 1.57 -1.57 2.40 -2.40 3.14)
-                   '(0.0 0.44 -0.44 0.88 -0.88)))]))
+       ;; Frontline safe expansion closest to enemy that is NOT besieged (> 14t from enemy),
+       ;; preferring the active-mining spine anchor when older home bases have mined out!
+       (define safe-th-recs
+         (filter (lambda (th)
+                   (and (rec-xy? th)
+                        (not (rec-snapshot? th))
+                        (fl> (min-dist-to-pts (rec-x th fbx) (rec-y th fby) enemy-pts) 14.0)))
+                 eff-ally-ths))
+       (define safe-explicit-anchor
+         (and (pair? mining-frontier-anchor)
+              (real? (car mining-frontier-anchor))
+              (real? (cdr mining-frontier-anchor))
+              (let ([mx (exact->inexact (car mining-frontier-anchor))]
+                    [my (exact->inexact (cdr mining-frontier-anchor))])
+                (and (fl> (min-dist-to-pts mx my enemy-pts) 14.0)
+                     (cons mx my)))))
+       (define spine-pt
+         (compute-active-mining-spine-anchor
+          safe-th-recs fex fey
+          #:mineral-patches mineral-patches
+          #:explicit-anchor safe-explicit-anchor
+          #:fallback-pt #f))
+       (cond
+         [spine-pt
+          (define ax (car spine-pt))
+          (define ay (cdr spine-pt))
+          (define vx (fl- fex ax))
+          (define vy (fl- fey ay))
+          (define vd (flmax 1.0 (flsqrt (fl+ (fl* vx vx) (fl* vy vy)))))
+          (define near-enemy-anchor?
+            (and (pair? enemy-pts) (fl<= (min-dist-to-pts ax ay enemy-pts) 26.0)))
+          (values ax ay (fl/ vx vd) (fl/ vy vd)
+                  '(0.0 3.0 5.5)
+                  (if near-enemy-anchor?
+                      '(0.0 0.44 -0.44 0.88 -0.88 1.57 -1.57 2.40 -2.40 3.14)
+                      '(0.0 0.44 -0.44 0.88 -0.88)))]
+         [else
+          (define safe-ths
+            (filter (lambda (p) (fl> (min-dist-to-pts (car p) (cdr p) enemy-pts) 14.0)) th-pts))
+          (define front-pt
+            (cond
+              [(pair? safe-ths)
+               (for/fold ([best (car safe-ths)]
+                          [best-d (dist2d-fl (caar safe-ths) (cdar safe-ths) fex fey)]
+                          #:result best)
+                         ([p (in-list (cdr safe-ths))])
+                 (define d (dist2d-fl (car p) (cdr p) fex fey))
+                 (if (fl< d best-d) (values p d) (values best best-d)))]
+              [(and (>= (length th-pts) 3) (fl> (min-dist-to-pts f3x f3y enemy-pts) 14.0))
+               (cons f3x f3y)]
+              [(fl> (min-dist-to-pts fnx fny enemy-pts) 14.0)
+               (cons fnx fny)]
+              [else
+               (cons fbx fby)]))
+          (define ax (car front-pt))
+          (define ay (cdr front-pt))
+          ;; If Natural/front is camped and we fell back to Main, aim toward Nat; else aim toward enemy
+          (define aim-x (if (and (fl<= (dist2d-fl ax ay fbx fby) 4.0)
+                                 (fl<= (min-dist-to-pts fnx fny enemy-pts) 14.0))
+                            fnx
+                            fex))
+          (define aim-y (if (and (fl<= (dist2d-fl ax ay fbx fby) 4.0)
+                                 (fl<= (min-dist-to-pts fnx fny enemy-pts) 14.0))
+                            fny
+                            fey))
+          (define vx (fl- aim-x ax))
+          (define vy (fl- aim-y ay))
+          (define vd (flmax 1.0 (flsqrt (fl+ (fl* vx vx) (fl* vy vy)))))
+          (define near-enemy-anchor?
+            (and (pair? enemy-pts) (fl<= (min-dist-to-pts ax ay enemy-pts) 26.0)))
+          (values ax ay (fl/ vx vd) (fl/ vy vd)
+                  '(7.5 10.0 5.0)
+                  (if near-enemy-anchor?
+                      '(0.0 0.44 -0.44 0.88 -0.88 1.57 -1.57 2.40 -2.40 3.14)
+                      '(0.0 0.44 -0.44 0.88 -0.88)))])]))
 
   ;; Score 5-ray x 3-radius fan
   (define-values (best-x best-y _best-sc)
@@ -546,10 +734,6 @@
 ;; reinforcement centroids, local mid-map disengage offsets, and interior chokes.
 ;; =============================================================================
 
-(define (rec-complete? r)
-  (or (not (hash? r))
-      (fl>= (fl->safe (hash-ref r 'build-progress 1.0) 1.0) 0.999)))
-
 (define (rec-z-opt r)
   (and (hash? r)
        (let ([z (hash-ref r 'z #f)])
@@ -584,9 +768,11 @@
          #:threat-y threat-y
          #:severity [severity 'muster]
          #:ally-townhalls [ally-townhalls '()]
+         #:ally-ths [ally-ths '()]
          #:ally-buildings [ally-buildings '()]
          #:ally-units [ally-units '()]
          #:mineral-patches [mineral-patches '()]
+         #:mining-frontier-anchor [mining-frontier-anchor #f]
          #:enemy-units [enemy-units '()]
          #:base-x base-x
          #:base-y base-y
@@ -612,11 +798,12 @@
   (define fnx (fl->safe nat-x fbx))
   (define fny (fl->safe nat-y fby))
 
+  (define eff-ally-ths (if (pair? ally-townhalls) ally-townhalls ally-ths))
   (define th-recs
     (if (not has-home-base?)
         '()
-        (if (pair? ally-townhalls)
-            (filter (lambda (b) (and (rec-xy? b) (not (rec-snapshot? b)))) ally-townhalls)
+        (if (pair? eff-ally-ths)
+            (filter (lambda (b) (and (rec-xy? b) (not (rec-snapshot? b)))) eff-ally-ths)
             (filter (lambda (b) (and (rec-xy? b) (not (rec-snapshot? b)) (memq (rec-type-sym b) TOWNHALL-SYMS)))
                     (or ally-buildings '())))))
   (define has-owned-th? (and has-home-base? (pair? th-recs)))
@@ -821,6 +1008,29 @@
         (define-values (rx ry) (rotate-vec bux buy ang))
         (add-cand! (fl+ fgx (fl* r rx)) (fl+ fgy (fl* r ry)) #f))))
 
+  ;; Active-mining spine anchor when older home bases have mined out
+  (define fb-spine-pt
+    (and has-owned-th?
+         (not (eq? severity 'severe))
+         (let ([sp (compute-active-mining-spine-anchor
+                    th-recs ftx fty
+                    #:mineral-patches mineral-patches
+                    #:explicit-anchor mining-frontier-anchor
+                    #:fallback-pt #f)])
+           (and sp
+                (fl> (min-dist-to-pts (car sp) (cdr sp) enemy-pts) 14.0)
+                sp))))
+  (when fb-spine-pt
+    (define spx (car fb-spine-pt))
+    (define spy (cdr fb-spine-pt))
+    (add-cand! spx spy #f)
+    (define vx (fl- spx ftx))
+    (define vy (fl- spy fty))
+    (define vd (flmax 1.0 (flsqrt (fl+ (fl* vx vx) (fl* vy vy)))))
+    (for ([ang (in-list '(0.0 0.50 -0.50))])
+      (define-values (rx ry) (rotate-vec (fl/ vx vd) (fl/ vy vd) ang))
+      (add-cand! (fl+ spx (fl* 3.5 rx)) (fl+ spy (fl* 3.5 ry)) #f)))
+
   ;; Pool 5: Interior high-ground / main ramp choke (5.0t from base toward nat, 0 / +/- 0.45 rad)
   (when has-owned-th?
     (let* ([dx (fl- fnx fbx)]
@@ -847,6 +1057,11 @@
     (define ally-cnt
       (for/sum ([ap (in-list safe-ally-pts)])
         (if (fl<= (dist2d-fl cx cy (car ap) (cdr ap)) 10.0) 1 0)))
+    (define spine-bonus
+      (if (and fb-spine-pt
+               (fl<= (dist2d-fl cx cy (car fb-spine-pt) (cdr fb-spine-pt)) 8.0))
+          28.0
+          0.0))
     (define travel-d (dist2d-fl fgx fgy cx cy))
     (fl+ clamp-pen
          (fl+ (if path-ok? 0.0 -500.0)
@@ -859,8 +1074,9 @@
                         (fl+ (fl* -90.0 (exact->inexact blk-cnt))
                              (fl+ (flmin 66.0 (fl* 22.0 (exact->inexact def-cnt)))
                                   (fl+ (flmin 32.0 (fl* 4.0 (exact->inexact ally-cnt)))
-                                       (fl+ (if hg? 18.0 0.0)
-                                            (fl* (fl- travel-w) travel-d))))))))))
+                                       (fl+ spine-bonus
+                                            (fl+ (if hg? 18.0 0.0)
+                                                 (fl* (fl- travel-w) travel-d)))))))))))
 
   (define init-bx (if has-owned-th? (clamp-fl fbx margin (fl- mw margin)) (car zero-th-pt)))
   (define init-by (if has-owned-th? (clamp-fl fby margin (fl- mh margin)) (cdr zero-th-pt)))
@@ -954,8 +1170,13 @@
            (exact->inexact n))))
 
 (define (group-total-supply members)
-  (for/sum ([u (in-list members)])
-    (max 1 (sc2-supply-cost (rec-type-sym u) 1))))
+  (inexact->exact
+   (ceiling
+    (for/fold ([s 0.0]) ([u (in-list members)])
+      (define sym (rec-type-sym u))
+      (fl+ s (if (eq? sym 'zergling)
+                 0.5
+                 (exact->inexact (max 1 (sc2-supply-cost sym 1)))))))))
 
 (define (group-max-enemy-proximity members enemy-combat-recs)
   (for/fold ([md +inf.0]) ([u (in-list members)])
@@ -988,8 +1209,10 @@
          #:ally-units ally-units
          #:combat-units combat-units
          #:ally-buildings ally-buildings
+         #:ally-ths [ally-ths '()]
          #:enemy-units enemy-units
          #:mineral-patches [mineral-patches '()]
+         #:mining-frontier-anchor [mining-frontier-anchor #f]
          #:mineral-harvesters [mineral-harvesters 0]
          #:vespene-harvesters [vespene-harvesters 0]
          #:base-x base-x
@@ -1048,8 +1271,10 @@
      (define fey (fl->safe enemy-anchor-y (fl- mh fby)))
 
      (define ally-townhalls
-       (filter (lambda (b) (and (hash? b) (memq (rec-type-sym b) TOWNHALL-SYMS)))
-               (or ally-buildings '())))
+       (if (and (list? ally-ths) (pair? ally-ths))
+           ally-ths
+           (filter (lambda (b) (and (hash? b) (memq (rec-type-sym b) TOWNHALL-SYMS)))
+                   (or ally-buildings '()))))
 
      ;; Loop 65F/65H (`#1920`/`#1948`): Detect Zerg/Protoss via existing `ally-townhalls` (zero new kwargs)
      ;; so Zerg keeps `96f/64f`, Terran keeps `168f/112f`, and Protoss gets warp-in staging (`268f/180f`)!
@@ -1119,24 +1344,35 @@
      (for ([uid (in-list dead-fs)])
        (hash-remove! first-seen uid))
 
-     ;; Compute frontline ground army cluster (non-home units > 26t from Main)
+     ;; Compute frontline ground/cohort army cluster (non-home units > 26t from Main)
      (define-values (front-cnt front-sup front-sx front-sy)
-       (for/fold ([fc 0] [fs 0] [sx 0.0] [sy 0.0]) ([u (in-list combat-units)])
+       (for/fold ([fc 0] [fs 0.0] [sx 0.0] [sy 0.0]
+                  #:result (values fc (inexact->exact (ceiling fs)) sx sy))
+                 ([u (in-list combat-units)])
          (define sym (rec-type-sym u))
          (if (and (rec-xy? u)
                   (or (not protoss-race?) (rec-complete? u))
                   (not (memq sym NON-REINFORCE-STAGING-SYMS)))
              (let ([ux (rec-x u fbx)] [uy (rec-y u fby)])
                (if (fl> (dist2d-fl ux uy fbx fby) 26.0)
-                   (values (add1 fc) (+ fs (max 1 (sc2-supply-cost sym 1))) (fl+ sx ux) (fl+ sy uy))
+                   (values (add1 fc)
+                           (fl+ fs (if (eq? sym 'zergling)
+                                       0.5
+                                       (exact->inexact (max 1 (sc2-supply-cost sym 1)))))
+                           (fl+ sx ux)
+                           (fl+ sy uy))
                    (values fc fs sx sy)))
              (values fc fs sx sy))))
      (define front-cx (if (> front-cnt 0) (fl/ front-sx (exact->inexact front-cnt)) fbx))
      (define front-cy (if (> front-cnt 0) (fl/ front-sy (exact->inexact front-cnt)) fby))
+     (define front-dist-from-home
+       (if (> front-cnt 0) (dist2d-fl front-cx front-cy fbx fby) 0.0))
      (define has-distant-frontline?
        (and (>= front-cnt 4)
-            (fl> (dist2d-fl front-cx front-cy fbx fby)
-                 STAGE-FRONTLINE-SEPARATION-RADIUS)))
+            (fl> front-dist-from-home STAGE-FRONTLINE-SEPARATION-RADIUS)))
+     (define cross-map-rally-far?
+       (and (>= front-cnt 4)
+            (fl> front-dist-from-home 35.0)))
      (define front-far-from-nat?
        (and (> front-cnt 0)
             (fl> (dist2d-fl front-cx front-cy fnx fny) 28.0)))
@@ -1408,9 +1644,13 @@
                (not (reinf-graduated? uid))
                (let ([d-home (dist2d-fl ux uy fbx fby)]
                      [d-nat (dist2d-fl ux uy fnx fny)]
-                     [in-reinf? (eq? (hash-ref u2g uid #f) 'main-reinforce)])
+                     [in-reinf? (eq? (hash-ref u2g uid #f) 'main-reinforce)]
+                     [cohort-only-sym?
+                      (or (memq sym CROSS-MAP-COHORT-REINFORCE-SYMS)
+                          (memq raw-sym CROSS-MAP-COHORT-REINFORCE-SYMS))])
                  (if home-pocket-hold?
-                     (and (not enemy-near-main?)
+                     (and (not cohort-only-sym?)
+                          (not enemy-near-main?)
                           (fl> (unit-min-enemy-dist ux uy) 14.0)
                           (or (fl<= d-home 18.0)
                               (and has-main-combat-prod?
@@ -1424,7 +1664,9 @@
                           (not enemy-near-main?)
                           (not defensive-muster-active?)
                           (not enemy-near-main-or-nat?)
-                          has-distant-frontline?
+                          (if cohort-only-sym?
+                              cross-map-rally-far?
+                              has-distant-frontline?)
                           (or (and (fl<= d-home 26.0)
                                    (or (fl<= d-home STAGE-HOME-REINFORCE-RADIUS)
                                        in-reinf?))
@@ -1509,7 +1751,10 @@
                   (if (> pc 0) 140 84)
                   64 pc #f)]
          [else ;; 'main-reinforce
-          (define min-s (max 6 (if (> front-sup 0) (max 6 (quotient front-sup 4)) 6)))
+          (define min-s
+            (if (and (not home-pocket-hold?) cross-map-rally-far?)
+                (max 8 (if (> front-sup 0) (max 8 (quotient front-sup 4)) 8))
+                (max 6 (if (> front-sup 0) (max 6 (quotient front-sup 4)) 6))))
           (define reinf-wait
             (cond [zerg-race? STAGE-ZERG-REINFORCE-MAX-WAIT-FRAMES]
                   [protoss-race? STAGE-PROTOSS-REINFORCE-MAX-WAIT-FRAMES]
@@ -1566,6 +1811,7 @@
           #:ally-townhalls pocket-safe-ths
           #:ally-buildings ally-buildings
           #:mineral-patches mineral-patches
+          #:mining-frontier-anchor (if reinf-pocket-active? #f mining-frontier-anchor)
           #:enemy-units enemy-combat-recs
           #:enemy-anchor-x fex
           #:enemy-anchor-y fey
@@ -1685,7 +1931,9 @@
        (define pack-threshold-met?
          (cond
            [(eq? gid 'main-reinforce)
-            (or (>= n-members min-cnt) (>= tot-sup min-sup))]
+            (if (and (not home-pocket-hold?) cross-map-rally-far?)
+                (and (>= n-members 2) (>= tot-sup min-sup))
+                (or (>= n-members min-cnt) (>= tot-sup min-sup)))]
            [else
             (and (>= n-members min-cnt) (>= tot-sup min-sup))]))
 

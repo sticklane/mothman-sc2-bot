@@ -2168,27 +2168,16 @@
 
 (define (plan-planetary-fortress-tactics/idx idx)
   (define ab-ht (sd-index-ally-b-by-type idx))
-  (define ccs (bucket-pos-ids ab-ht '(command-center)))
   (define pfs (bucket-pos-ids ab-ht '(planetary-fortress planetary)))
-  (if (and (null? ccs) (null? pfs))
+  (if (null? pfs)
       '()
       (let ()
-        (define frame (sd-index-frame idx))
         (define bx (sd-index-bx idx))
         (define by (sd-index-by idx))
         (define eu-cld (ensure-eu-cloud! idx))
         (define scvs (bucket-pos-ids (sd-index-ally-u-by-type idx) '(scv)))
         (define actions '())
         (define (emit! a) (set! actions (cons a actions)))
-
-        (for ([cc (in-list ccs)]
-              #:when (u-complete? cc))
-          (define ccx (u-x cc bx))
-          (define ccy (u-y cc by))
-          (when (and (> (fast-dist2 ccx ccy bx by) 484.0)
-                     (or (>= frame 4500)
-                         (cloud-any-within? eu-cld ccx ccy 18.0)))
-            (emit! (list 'morph (u-id cc) 'planetary-fortress))))
 
         (for ([pf (in-list pfs)])
           (define pfid (u-id pf))
@@ -2369,7 +2358,8 @@
                 (for ([nex (in-list ready-nexuses)])
                   (define nid (u-id nex))
                   (define overcharge-target-id
-                    (and any-d65?
+                    (and (sc2-ability-live-available? 4107)
+                         any-d65?
                          (let ([nxx (exact->inexact (u-x nex bx))]
                                [nxy (exact->inexact (u-y nex by))]
                                [eu-cld #f])

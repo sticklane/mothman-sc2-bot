@@ -43,6 +43,7 @@
          racket/math
          racket/set
          (only-in "../sc2-game-constants.rkt"
+                  SC2-SECONDS->FRAMES
                   sc2-canonical-unit-sym
                   sc2-canonical-structure-sym
                   sc2-supply-cost
@@ -97,6 +98,7 @@
  compute-liberator-deadspace-spot
  plan-liberator-multiprong-harass
  select-minimal-liberator-aa-peel
+ plan-terran-medivac-drop-prong
  step-multiprong-coordinator!)
 
 ;; =============================================================================
@@ -214,8 +216,18 @@
    (make-hash)
    (make-arbiter-ledger #:ring-cap 32)))
 
+;; ABI-preserving side-table for Terran Medivac Drop Prong state per `multiprong-state`
+(define multiprong-medivac-drop-table (make-weak-hasheq))
+
+(define (get-medivac-drop-state! st)
+  (or (hash-ref multiprong-medivac-drop-table st #f)
+      (let ([ht (make-hasheq)])
+        (hash-set! multiprong-medivac-drop-table st ht)
+        ht)))
+
 (define (multiprong-state-reset! st)
   (when (multiprong-state? st)
+    (hash-remove! multiprong-medivac-drop-table st)
     (set-multiprong-state-last-frame! st -1)
     (set-multiprong-state-active-mode! st 'inactive)
     (set-multiprong-state-active-target! st #f)
@@ -755,6 +767,29 @@
        (let ([p (hash-ref u 'passengers '())])
          (or (not (list? p)) (null? p)))))
 
+(define (unit-is-medivac? u)
+  (and (hash? u)
+       (let ([rt (rec-raw-type u)])
+         (or (eq? rt 'medivac)
+             (eqv? rt 54)
+             (eq? (rec-sym u) 'medivac)))))
+
+(define (medivac-cargo-used u)
+  (if (hash? u)
+      (let* ([c0 (hash-ref u 'cargo-space-taken (lambda () (hash-ref u 'cargo 0)))]
+             [c (if (and (real? c0) (>= c0 0)) (exact-round c0) 0)]
+             [ps (hash-ref u 'passengers '())]
+             [pcnt (if (list? ps) (length ps) 0)])
+        (max c pcnt))
+      0))
+
+(define (terran-drop-unit-cargo-size sym)
+  (case sym
+    [(marine reaper scv) 1]
+    [(marauder ghost hellion widow-mine) 2]
+    [(hellbat siege-tank cyclone) 4]
+    [else 99]))
+
 (define (min-dist-to-xy-vecs x y vecs)
   (define best2
     (for/fold ([best 99999999.0]) ([v (in-list vecs)])
@@ -893,7 +928,10 @@
          #:supply-left [supply-left 0]
          #:charge-researched? [charge-researched? #f]
          #:extra-enemy-base-pts [extra-eb-pts '()]
-         #:choke-blacklist-fn [choke-bl-fn #f])
+         #:choke-blacklist-fn [choke-bl-fn #f]
+         #:imminent-enemy-supply [imminent-enemy-supply 0.0]
+         #:owm-imminent-supply [owm-control-signals-imminent-supply 0.0]
+         #:owm-home-prod-count [owm-home-prod-count 0])
   (define cur-frame (if (exact-integer? frame) frame 0))
   ;; Automatic rewind / cross-test state reset
   (define prev-f (multiprong-state-last-frame st))
@@ -966,6 +1004,22 @@
                 (not (eq? role-leases ledger-leases))
                 (unit-leased-above? role-leases tid caller-role cur-frame))))
 
+     (define ally-medivacs
+       (if (eq? race 'Terran)
+           (let ([seen (make-hasheqv)]
+                 [acc '()])
+             (for ([lst (in-list (list (if (list? ally-units) ally-units '())
+                                       safe-combat-units))])
+               (for ([u (in-list lst)])
+                 (define tid (rec-id u))
+                 (when (and tid
+                            (not (hash-has-key? seen tid))
+                            (unit-is-medivac? u))
+                   (hash-set! seen tid #t)
+                   (set! acc (cons u acc)))))
+             (reverse acc))
+           '()))
+
      (define enemy-combat-recs
        (filter enemy-combat-entity? (if (list? enemy-units) enemy-units '())))
      ;; Pre-extract lightweight flonum vectors once per step -> < 0.10 ms/step even uncompiled!
@@ -973,7 +1027,7 @@
        (for/list ([e (in-list enemy-combat-recs)])
          (vector (rec-x e 0.0) (rec-y e 0.0) (unit-supply e) (unit-resource-value e) (unit-is-air? e))))
      (define enemy-aa-xy-vecs
-       (if (null? ally-empty-prisms)
+       (if (and (null? ally-empty-prisms) (null? ally-medivacs))
            '()
            (append
             (for/list ([e (in-list enemy-combat-recs)]
@@ -1131,6 +1185,25 @@
      ;; =========================================================================
      (define enemy-army-sup
        (for/fold ([s 0.0]) ([ev (in-list enemy-xy-vecs)]) (fl+ s (vector-ref ev 2))))
+     (define raw-imminent-sup
+       (let ([a (if (and (real? imminent-enemy-supply)
+                         (not (nan? imminent-enemy-supply))
+                         (not (infinite? imminent-enemy-supply)))
+                    (flmax 0.0 (exact->inexact imminent-enemy-supply))
+                    0.0)]
+             [b (if (and (real? owm-control-signals-imminent-supply)
+                         (not (nan? owm-control-signals-imminent-supply))
+                         (not (infinite? owm-control-signals-imminent-supply)))
+                    (flmax 0.0 (exact->inexact owm-control-signals-imminent-supply))
+                    0.0)]
+             [prod-floor
+              (if (and (exact-integer? owm-home-prod-count) (> owm-home-prod-count 0))
+                  (fl* 2.0 (exact->inexact owm-home-prod-count))
+                  0.0)])
+         (flmax (flmax a b) prod-floor)))
+     (define eff-imminent-enemy-sup raw-imminent-sup)
+     (define eff-enemy-army-sup
+       (flmax enemy-army-sup (fl* 0.85 eff-imminent-enemy-sup)))
      (define-values (en-cx en-cy)
        (if (null? enemy-xy-vecs)
            (values (exact->inexact enemy-x) (exact->inexact enemy-y))
@@ -1420,21 +1493,52 @@
               #:rationale (list 'counter-backstab existing-tgt (if strike-now? 'strike 'flank)))])]
          [(and (>= (- cur-frame (multiprong-state-last-backstab-frame st))
                    MULTIPRONG-BACKSTAB-COOLDOWN-FRAMES)
-               (if delay-harass-mode?
-                   (fl>= total-combat-sup 16.0)
-                   (and (fl>= total-combat-sup 32.0)
-                        (not (and (fl> enemy-army-sup 0.0)
-                                  (fl< total-combat-sup (fl* 0.90 enemy-army-sup))))
-                        (or forced-target
-                            (and (>= (length enemy-combat-recs) 4)
-                                 (fl>= enemy-army-sup 10.0))))))
+               (let* ([enat-pt
+                       (for/fold ([best #f] [bd 9999.0] #:result best)
+                                 ([bpt (in-list enemy-base-pts)])
+                         (define d (dist2d-fl (car bpt) (cdr bpt) (car em-xy-pair) (cdr em-xy-pair)))
+                         (if (and (fl>= d 10.0) (fl<= d 50.0) (fl< d bd))
+                             (values bpt d)
+                             (values best bd)))]
+                      [enemy-moved-out-28?
+                       (and enat-pt
+                            (pair? enemy-xy-vecs)
+                            (fl> (dist2d-fl en-cx en-cy (car enat-pt) (cdr enat-pt)) 28.0)
+                            (fl> (dist2d-fl en-cx en-cy (car em-xy-pair) (cdr em-xy-pair)) 28.0))]
+                      [fast-counter-avail
+                       (filter (lambda (u)
+                                 (define tid (rec-id u))
+                                 (and tid
+                                      (memq (rec-sym u) '(zergling zealot))
+                                      (not (tag-externally-blocked? tid 'strike-group))
+                                      (fl> (uvec-min-d-en u) 14.0)))
+                               all-mobile-combat)]
+                      [moveout-fast-counter-ok?
+                       (and enemy-moved-out-28?
+                            (fl>= total-combat-sup 14.0)
+                            (>= (length fast-counter-avail) 2))]
+                      [std-backstab-ok?
+                       (and (fl>= total-combat-sup 32.0)
+                            (not (and (fl> enemy-army-sup 0.0)
+                                      (fl< total-combat-sup (fl* 0.90 enemy-army-sup))))
+                            (or forced-target
+                                (and (>= (length enemy-combat-recs) 4)
+                                     (fl>= enemy-army-sup 10.0))))])
+                 (if delay-harass-mode?
+                     (fl>= total-combat-sup 16.0)
+                     (or std-backstab-ok? moveout-fast-counter-ok?))))
+          (define std-ratio-vetoed?
+            (and (not delay-harass-mode?)
+                 (or (fl< total-combat-sup 32.0)
+                     (and (fl> enemy-army-sup 0.0)
+                          (fl< total-combat-sup (fl* 0.90 enemy-army-sup))))))
           (define exposed-bases
             (if forced-target
                 (list (cons forced-target 0.0))
                 (for/list ([bpt (in-list enemy-base-pts)]
                            #:when (or (and delay-harass-mode? (null? enemy-xy-vecs))
                                       (fl>= (dist2d-fl en-cx en-cy (car bpt) (cdr bpt))
-                                            MULTIPRONG-BACKSTAB-ENEMY-DIST)))
+                                            (if std-ratio-vetoed? 28.0 MULTIPRONG-BACKSTAB-ENEMY-DIST))))
                   (define-values (ec _ev _sv tot-v) (enemy-base-defense-info bpt))
                   (and (<= ec 4)
                        (not (and (procedure? choke-bl-fn) (choke-bl-fn bpt)))
@@ -1451,16 +1555,42 @@
                                                              (exact->inexact base-x) (exact->inexact base-y)))
                                              (fl< (cdr a) (cdr b)))))))]
                       [pack-and-sup
-                       (call-with-values
-                        (lambda ()
-                          (if delay-harass-mode?
-                              (select-mobile-pack (seteqv) best-b
-                                                  (flmin 8.0 (fl* 0.15 total-combat-sup))
-                                                  #:max-frac 0.15
-                                                  #:min-cap 2.0)
-                              (select-mobile-pack (seteqv) best-b
-                                                  (flmin 10.0 (fl* 0.25 total-combat-sup)))))
-                        cons)]
+                       (cond
+                         [std-ratio-vetoed?
+                          ;; Outnumbered / pre-32s move-out counter: cap strictly at <= 8.0 supply of fast Lings/Zealots!
+                          (define fast-sorted
+                            (sort (filter (lambda (u)
+                                            (define tid (rec-id u))
+                                            (and tid
+                                                 (memq (rec-sym u) '(zergling zealot))
+                                                 (not (tag-externally-blocked? tid 'strike-group))
+                                                 (fl> (uvec-min-d-en u) 14.0)))
+                                          all-mobile-combat)
+                                  (lambda (a b)
+                                    (fl< (dist2d-fl (uvec-x a) (uvec-y a) (car best-b) (cdr best-b))
+                                         (dist2d-fl (uvec-x b) (uvec-y b) (car best-b) (cdr best-b))))))
+                          (define cap-8 (flmin 8.0 (flmax 2.0 (fl* 0.35 total-combat-sup))))
+                          (define-values (rev-p psup)
+                            (for/fold ([acc '()] [sup 0.0]) ([u (in-list fast-sorted)])
+                              (define us (uvec-sup u))
+                              (if (fl<= (fl+ sup us) (fl+ cap-8 1e-6))
+                                  (values (cons u acc) (fl+ sup us))
+                                  (values acc sup))))
+                          (cons (reverse rev-p) psup)]
+                         [delay-harass-mode?
+                          (call-with-values
+                           (lambda ()
+                             (select-mobile-pack (seteqv) best-b
+                                                 (flmin 8.0 (fl* 0.15 total-combat-sup))
+                                                 #:max-frac 0.15
+                                                 #:min-cap 2.0))
+                           cons)]
+                         [else
+                          (call-with-values
+                           (lambda ()
+                             (select-mobile-pack (seteqv) best-b
+                                                 (flmin 10.0 (fl* 0.25 total-combat-sup))))
+                           cons)])]
                       [pack (car pack-and-sup)]
                       [min-req (if (ormap (lambda (u) (memq (rec-sym u) '(dark-templar banshee oracle))) pack)
                                    1
@@ -1685,8 +1815,8 @@
               (< (length enemy-base-pts) 2)
               ;; Loop 65D (`#1891`/`#1892`): Require >= 36 sup & >= 1.05x visible enemy army!
               (fl< total-combat-sup 36.0)
-              (and (pair? enemy-combat-recs)
-                   (fl< total-combat-sup (fl* 1.05 enemy-army-sup))))
+              (and (or (pair? enemy-combat-recs) (fl> eff-enemy-army-sup 0.0))
+                   (fl< total-combat-sup (fl* 1.05 eff-enemy-army-sup))))
           #f]
          [else
           ;; Identify Base A where our main core (>= 50% combat supply) is closing (<= 55t)
@@ -2076,6 +2206,84 @@
                  (and phasing-at-enemy-pocket? (not dwell-expired?)
                       (make-hold-phased-prop (and warp-ready? (cons px py)))))])]))
 
+     ;; --- Mode 2C: Terran Loaded Medivac Multi-Drop Prong ---
+     (define medivac-drop-evac-now? #f)
+     (define medivac-drop-deployed-forward? #f)
+     (define (build-medivac-drop-backstab-proposal)
+       (cond
+         [(or (not (eq? race 'Terran))
+              (null? ally-medivacs)
+              (null? enemy-base-pts))
+          #f]
+         [else
+          (define drop-st (get-medivac-drop-state! st))
+          (define Bio-engaged-cnt
+            (for/sum ([u (in-list safe-combat-units)]
+                      #:when (and (memq (rec-sym u) '(marine marauder ghost))
+                                  (fl<= (uvec-min-d-en u) 14.0)))
+              1))
+          (define block-new-home-drop?
+            (or home-defense-deficit?
+                major-home-push?
+                active-home-defense-engaged?
+                (and ground-eligible? mode1-proposal #t)
+                (and (or defensive-muster-active? combat-suppress-attack?)
+                     (not delay-harass-mode?))
+                (>= Bio-engaged-cnt 3)
+                (and (fl> eff-enemy-army-sup 0.0)
+                     (fl< total-combat-sup (fl* 0.85 eff-enemy-army-sup))
+                     (not delay-harass-mode?))))
+          (define plan-ht
+            (plan-terran-medivac-drop-prong
+             #:medivacs (filter (lambda (m)
+                                  (define tid (rec-id m))
+                                  (and tid (not (tag-externally-blocked? tid 'strike-group))))
+                                ally-medivacs)
+             #:combat-units (filter (lambda (u)
+                                      (define tid (rec-id u))
+                                      (and tid (not (tag-externally-blocked? tid 'strike-group))))
+                                    safe-combat-units)
+             #:enemy-units (if (list? enemy-units) enemy-units '())
+             #:enemy-base-pts enemy-base-pts
+             #:enemy-army-cx en-cx
+             #:enemy-army-cy en-cy
+             #:enemy-aa-vecs enemy-aa-xy-vecs
+             #:base-x base-x
+             #:base-y base-y
+             #:map-width map-w
+             #:map-height map-h
+             #:frame cur-frame
+             #:block-new-home-drop? block-new-home-drop?
+             #:drop-state drop-st))
+          (and (hash? plan-ht)
+               (let* ([stage (hash-ref plan-ht 'stage 'inactive)]
+                      [mtag (hash-ref plan-ht 'medivac-tag #f)]
+                      [claim-tags (hash-ref plan-ht 'claim-tags '())]
+                      [acts (hash-ref plan-ht 'actions '())]
+                      [tgt-b (hash-ref plan-ht 'target-base #f)])
+                 (and mtag
+                      (pair? claim-tags)
+                      (not (eq? stage 'inactive))
+                      (begin
+                        (when (eq? stage 'evac)
+                          (set! medivac-drop-evac-now? #t))
+                        (when (memq stage '(dead-space-edge-flight boost-unload evac))
+                          (set! medivac-drop-deployed-forward? #t))
+                        (make-proposal
+                         (if (eq? stage 'evac) 'mp-medivac-drop-evac 'mp-medivac-drop-backstab)
+                         'multiprong-coordinator
+                         'ops
+                         (if (eq? stage 'evac) 565.0 515.0)
+                         (lambda (chosen)
+                           (if (memv mtag chosen) acts '()))
+                         #:claim (make-proposal-claim claim-tags
+                                                      #:role 'strike-group
+                                                      #:lease-ttl MULTIPRONG-STRIKE-LEASE-TTL
+                                                      #:allow-partial? #t
+                                                      #:min-units 1)
+                         #:attention-tier 2
+                         #:rationale (list 'medivac-drop-backstab mtag tgt-b stage))))))]))
+
      ;; =========================================================================
      ;; Assemble Proposals & Resolve Atomically via `arbiter-resolve!`
      ;; =========================================================================
@@ -2088,6 +2296,7 @@
                (if bs-prop (list bs-prop) '())))
      (define two-prong-prop (and ground-eligible? (build-two-prong-proposal two-prong-alts)))
      (define prism-prop (build-prism-warp-backstab-proposal))
+     (define medivac-drop-prop (and ground-eligible? (build-medivac-drop-backstab-proposal)))
 
      ;; Primary offensive candidate hierarchy (active rotation dwell or continuing backstab
      ;; stays locked until completion/abort; otherwise Mode 3 fortified rotation > Mode 4 2-prong
@@ -2108,6 +2317,7 @@
      (define submitted-proposals
        (append (if (and ground-eligible? mode1-proposal) (list mode1-proposal) '())
                (if prism-prop (list prism-prop) '())
+               (if medivac-drop-prop (list medivac-drop-prop) '())
                (if offensive-prop (list offensive-prop) '())))
 
      ;; Threat-veto callback enforced by `arbiter-resolve!` (logs structured `'threat-veto`
@@ -2118,6 +2328,8 @@
        (define is-def? (memq pid '(mp-defensive-full-rotate mp-defensive-split)))
        (cond
          [is-def? #f]
+         [(eq? pid 'mp-medivac-drop-evac) #f]
+         [(and (eq? pid 'mp-medivac-drop-backstab) medivac-drop-deployed-forward?) #f]
          [(eq? pid 'mp-prism-warp-retreat)
           ;; Allow Prism retreat ONLY when under AA/defender threat OR >448f dwell unphase
           ;; (never fire retreat fallback when home defense simply vetoes launching a safe Prism!)
@@ -2250,6 +2462,9 @@
              (values 'prism-warp-backstab warp-tgt 'strike-group MULTIPRONG-STRIKE-LEASE-TTL)]
             [(eq? pid 'mp-prism-warp-retreat)
              (values 'prism-warp-backstab #f 'strike-group MULTIPRONG-STRIKE-LEASE-TTL)]
+            [(memq pid '(mp-medivac-drop-backstab mp-medivac-drop-evac))
+             (define dtgt (and (list? rat) (>= (length rat) 3) (third rat)))
+             (values 'medivac-drop-backstab dtgt 'strike-group MULTIPRONG-STRIKE-LEASE-TTL)]
             [(memq pid '(mp-offensive-rotate mp-offensive-rotate-alt mp-offensive-rotate-dwell))
              (define to-pt (and (list? rat) (>= (length rat) 2) (second rat)))
              (define from-pt (and (list? rat) (>= (length rat) 3) (third rat)))
@@ -2312,6 +2527,9 @@
                         delay-harass-mode?
                         (not (eq? p-role 'strike-group))
                         (eq? pid 'mp-prism-warp-retreat)
+                        (eq? pid 'mp-medivac-drop-evac)
+                        (and (eq? pid 'mp-medivac-drop-backstab)
+                             medivac-drop-deployed-forward?)
                         (and (eq? pid 'mp-prism-warp-backstab)
                              prism-deployed-forward-hold?)))
            (for ([tid (in-list p-tags)]
@@ -2740,3 +2958,298 @@
                      (< cnt 3))
                  (loop (cdr rem) (cons u picked) (+ cnt 1) (fl+ sup usup))
                  (loop (cdr rem) picked cnt sup))]))])]))
+
+
+;; =============================================================================
+;; Terran Loaded Medivac Multi-Drop Prong State Machine
+;; (`stage-at-home -> load-transport (3668) -> dead-space-edge-flight -> boost-unload -> evac`)
+;; =============================================================================
+(define (plan-terran-medivac-drop-prong
+         #:medivacs medivacs
+         #:combat-units combat-units
+         #:enemy-units [enemy-units '()]
+         #:enemy-base-pts enemy-base-pts
+         #:enemy-army-cx enemy-army-cx
+         #:enemy-army-cy enemy-army-cy
+         #:enemy-aa-vecs [enemy-aa-vecs '()]
+         #:base-x base-x
+         #:base-y base-y
+         #:map-width [map-w 200.0]
+         #:map-height [map-h 200.0]
+         #:frame [frame 0]
+         #:block-new-home-drop? [block-new-home-drop? #f]
+         #:drop-state [drop-st (make-hasheq)])
+  (define mw (flmax 40.0 (exact->inexact map-w)))
+  (define mh (flmax 40.0 (exact->inexact map-h)))
+  (define hx (exact->inexact base-x))
+  (define hy (exact->inexact base-y))
+  (define ecx (exact->inexact enemy-army-cx))
+  (define ecy (exact->inexact enemy-army-cy))
+  (define valid-meds
+    (filter (lambda (m)
+              (and (unit-is-medivac? m)
+                   (rec-id m)
+                   (real? (hash-ref m 'x #f))
+                   (real? (hash-ref m 'y #f))))
+            (or medivacs '())))
+  (define valid-bases
+    (filter (lambda (bp) (and (pair? bp) (real? (car bp)) (real? (cdr bp))))
+            (or enemy-base-pts '())))
+  (cond
+    [(or (null? valid-meds) (null? valid-bases))
+     #f]
+    [else
+     (define tracked-mtag (hash-ref drop-st 'medivac-tag #f))
+     (define tracked-med
+       (and tracked-mtag
+            (findf (lambda (m) (eqv? (rec-id m) tracked-mtag)) valid-meds)))
+     (define loaded-med
+       (or (and tracked-med (> (medivac-cargo-used tracked-med) 0) tracked-med)
+           (findf (lambda (m) (> (medivac-cargo-used m) 0)) valid-meds)))
+     (define enemy-c-recs (filter enemy-combat-entity? (or enemy-units '())))
+     (define home-mines
+       (filter (lambda (u)
+                 (and (hash? u)
+                      (rec-id u)
+                      (eq? (rec-sym u) 'widow-mine)
+                      (not (eq? (rec-raw-type u) 'widow-mine-burrowed))
+                      (not (eq? (hash-ref u 'burrowed #f) #t))
+                      (fl<= (dist2d-fl (rec-x u hx) (rec-y u hy) hx hy) 28.0)
+                      (fl> (min-dist-to-recs (rec-x u hx) (rec-y u hy) enemy-c-recs) 14.0)))
+               (or combat-units '())))
+     (define home-bio
+       (filter (lambda (u)
+                 (and (hash? u)
+                      (rec-id u)
+                      (memq (rec-sym u) '(marine marauder))
+                      (fl<= (dist2d-fl (rec-x u hx) (rec-y u hy) hx hy) 28.0)
+                      (fl> (min-dist-to-recs (rec-x u hx) (rec-y u hy) enemy-c-recs) 14.0)))
+               (or combat-units '())))
+     (define total-meds (length valid-meds))
+     ;; Preserve >= 2 healing Medivacs with main Bio unless running an early >= 2 Widow Mine drop
+     (define allow-new-raid-med?
+       (and (not block-new-home-drop?)
+            (or (>= (length home-mines) 2)
+                (and (>= total-meds 3)
+                     (>= (+ (* 2 (length home-mines)) (length home-bio)) 6)))))
+     (define healthy-meds (filter (lambda (m) (fl>= (lib-hp-ratio m) 0.55)) valid-meds))
+     (define chosen-med
+       (or loaded-med
+           (and tracked-med
+                (fl> (dist2d-fl (rec-x tracked-med hx) (rec-y tracked-med hy) hx hy) 32.0)
+                tracked-med)
+           (and allow-new-raid-med?
+                (or tracked-med
+                    (and (pair? healthy-meds)
+                         (car (sort healthy-meds
+                                    (lambda (a b)
+                                      (fl< (dist2d-fl (rec-x a hx) (rec-y a hy) hx hy)
+                                           (dist2d-fl (rec-x b hx) (rec-y b hy) hx hy))))))))))
+     (cond
+       [(not chosen-med)
+        (hash-remove! drop-st 'medivac-tag)
+        (hash-remove! drop-st 'stage)
+        #f]
+       [else
+        (define mtag (rec-id chosen-med))
+        (define mx (rec-x chosen-med hx))
+        (define my (rec-y chosen-med hy))
+        (define mhp-r (lib-hp-ratio chosen-med))
+        (define cargo (medivac-cargo-used chosen-med))
+        (define d-home (dist2d-fl mx my hx hy))
+        (define-values (naa-x naa-y d-aa) (nearest-xy-vec mx my enemy-aa-vecs ecx ecy))
+        (define close-aa-cnt
+          (for/sum ([v (in-list enemy-aa-vecs)]
+                    #:when (fl<= (dist2d-fl mx my (vector-ref v 0) (vector-ref v 1)) 9.5))
+            1))
+        (define best-b
+          (let* ([prev-b (hash-ref drop-st 'target-base #f)]
+                 [prev-ok
+                  (and prev-b
+                       (findf (lambda (bp)
+                                (and (fl<= (dist2d-fl (car bp) (cdr bp) (car prev-b) (cdr prev-b)) 8.0)
+                                     (fl>= (dist2d-fl ecx ecy (car bp) (cdr bp)) 22.0)))
+                              valid-bases))])
+            (or prev-ok
+                (car (sort valid-bases
+                           (lambda (a b)
+                             (fl> (dist2d-fl ecx ecy (car a) (cdr a))
+                                  (dist2d-fl ecx ecy (car b) (cdr b)))))))))
+        (define bx (exact->inexact (car best-b)))
+        (define by (exact->inexact (cdr best-b)))
+        (define out-dx (if (fl< bx (fl* 0.5 mw)) -1.0 1.0))
+        (define out-dy (if (fl< by (fl* 0.5 mh)) -1.0 1.0))
+        (define out-dn (flsqrt (fl+ (fl* out-dx out-dx) (fl* out-dy out-dy))))
+        (define drop-x (clamp-fl (fl+ bx (fl* 3.5 (fl/ out-dx out-dn))) 6.0 (fl- mw 6.0)))
+        (define drop-y (clamp-fl (fl+ by (fl* 3.5 (fl/ out-dy out-dn))) 6.0 (fl- mh 6.0)))
+        (define d-drop (dist2d-fl mx my drop-x drop-y))
+        (define last-boost-f (hash-ref drop-st 'last-boost-frame -9999))
+        (define boost-ready? (or (< frame last-boost-f) (>= (- frame last-boost-f) (SC2-SECONDS->FRAMES 14.3))))
+        (define local-raid-allies
+          (filter (lambda (u)
+                    (and (hash? u)
+                         (rec-id u)
+                         (memq (rec-sym u) '(marine marauder widow-mine))
+                         (fl<= (dist2d-fl mx my (rec-x u mx) (rec-y u my)) 8.0)))
+                  (or combat-units '())))
+        (define local-en-val
+          (for/fold ([v 0.0]) ([e (in-list enemy-c-recs)])
+            (if (fl<= (dist2d-fl mx my (rec-x e 9999.0) (rec-y e 9999.0)) 12.0)
+                (fl+ v (unit-resource-value e))
+                v)))
+        (define local-ally-val
+          (for/fold ([v 0.0]) ([u (in-list local-raid-allies)])
+            (fl+ v (unit-resource-value u))))
+        (define need-evac?
+          (and (fl> d-home 30.0)
+               (or (fl< mhp-r 0.42)
+                   (>= close-aa-cnt 3)
+                   (and (= cargo 0)
+                        (eq? (hash-ref drop-st 'unloaded-at-target? #f) #t)
+                        (fl> local-en-val (flmax 150.0 (fl* 1.25 local-ally-val)))))))
+        (hash-set! drop-st 'medivac-tag mtag)
+        (hash-set! drop-st 'target-base best-b)
+        (cond
+          [need-evac?
+           (hash-set! drop-st 'stage 'evac)
+           (define-values (esc-x esc-y)
+             (compute-prism-escape-point mx my naa-x naa-y hx hy mw mh))
+           (define boost-acts
+             (if (and boost-ready? (fl<= d-aa 11.0))
+                 (begin
+                   (hash-set! drop-st 'last-boost-frame frame)
+                   (list (list 'cast-spell mtag 'medivac-boost mtag)))
+                 '()))
+           (define evac-cands
+             (if (and (< cargo 8) (fl>= mhp-r 0.45))
+                 (filter (lambda (u) (fl<= (dist2d-fl mx my (rec-x u mx) (rec-y u my)) 6.5))
+                         local-raid-allies)
+                 '()))
+           (cond
+             [(pair? evac-cands)
+              (define ptags (map rec-id (take evac-cands (min 4 (length evac-cands)))))
+              (hasheq 'stage 'evac
+                      'medivac-tag mtag
+                      'target-base best-b
+                      'claim-tags (cons mtag ptags)
+                      'actions (append boost-acts
+                                       (for/list ([pt (in-list ptags)])
+                                         (list 'load-transport mtag pt))))]
+             [else
+              (hash-set! drop-st 'unloaded-at-target? #f)
+              (hasheq 'stage 'evac
+                      'medivac-tag mtag
+                      'target-base best-b
+                      'claim-tags (list mtag)
+                      'actions (append boost-acts (list (list 'move mtag esc-x esc-y))))])]
+          [(and (> cargo 0) (fl<= d-drop 14.0))
+           (hash-set! drop-st 'stage 'boost-unload)
+           (define vis-target-near?
+             (or (for/or ([e (in-list (or enemy-units '()))])
+                   (and (hash? e)
+                        (real? (hash-ref e 'x #f)) (real? (hash-ref e 'y #f))
+                        (fl<= (dist2d-fl drop-x drop-y
+                                         (exact->inexact (hash-ref e 'x 9999.0))
+                                         (exact->inexact (hash-ref e 'y 9999.0)))
+                              16.0)))
+                 (fl<= d-drop 6.0)))
+           (define boost-acts
+             (if (and boost-ready? vis-target-near? (fl> d-drop 1.0))
+                 (begin
+                   (hash-set! drop-st 'last-boost-frame frame)
+                   (list (list 'cast-spell mtag 'medivac-boost mtag)))
+                 '()))
+           (define drop-act
+             (if (fl<= d-drop 5.5)
+                 (begin
+                   (hash-set! drop-st 'unloaded-at-target? #t)
+                   (list 'unload-all-at mtag drop-x drop-y))
+                 (list 'move mtag drop-x drop-y)))
+           (hasheq 'stage 'boost-unload
+                   'medivac-tag mtag
+                   'target-base best-b
+                   'claim-tags (list mtag)
+                   'actions (append boost-acts (list drop-act)))]
+          [(>= cargo 4)
+           (hash-set! drop-st 'stage 'dead-space-edge-flight)
+           (hash-set! drop-st 'unloaded-at-target? #f)
+           (define-values (raw-wx raw-wy)
+             (compute-flank-waypoint mx my drop-x drop-y ecx ecy mw mh #:clearance 20.0))
+           (define-values (wx wy)
+             (if (fl>= (dist2d-fl raw-wx raw-wy ecx ecy) 20.0)
+                 (values raw-wx raw-wy)
+                 (let* ([edge-cands
+                         (list (cons 6.0 drop-y) (cons (fl- mw 6.0) drop-y)
+                               (cons drop-x 6.0) (cons drop-x (fl- mh 6.0)))]
+                        [best-e
+                         (car (sort edge-cands
+                                    (lambda (p1 p2)
+                                      (fl> (dist2d-fl (car p1) (cdr p1) ecx ecy)
+                                           (dist2d-fl (car p2) (cdr p2) ecx ecy)))))])
+                   (values (car best-e) (cdr best-e)))))
+           (define seg-clear? (fl>= (point-to-segment-dist-fl ecx ecy mx my drop-x drop-y) 20.0))
+           (define fly-x (if (or seg-clear? (fl<= d-drop 20.0)) drop-x wx))
+           (define fly-y (if (or seg-clear? (fl<= d-drop 20.0)) drop-y wy))
+           (hasheq 'stage 'dead-space-edge-flight
+                   'medivac-tag mtag
+                   'target-base best-b
+                   'claim-tags (list mtag)
+                   'actions (list (list 'move mtag fly-x fly-y)))]
+          [allow-new-raid-med?
+           (define pool
+             (sort (append home-mines home-bio)
+                   (lambda (a b)
+                     (define ma (eq? (rec-sym a) 'widow-mine))
+                     (define mb (eq? (rec-sym b) 'widow-mine))
+                     (cond
+                       [(and ma (not mb)) #t]
+                       [(and mb (not ma)) #f]
+                       [else
+                        (fl< (dist2d-fl mx my (rec-x a mx) (rec-y a my))
+                             (dist2d-fl mx my (rec-x b mx) (rec-y b my)))]))))
+           (define free-cap (max 0 (- 8 cargo)))
+           (define-values (picked-rev _used-cap)
+             (for/fold ([acc '()] [used 0]) ([u (in-list pool)])
+               (define sz (terran-drop-unit-cargo-size (rec-sym u)))
+               (if (<= (+ used sz) free-cap)
+                   (values (cons u acc) (+ used sz))
+                   (values acc used))))
+           (define picked (reverse picked-rev))
+           (cond
+             [(null? picked)
+              (if (> cargo 0)
+                  (begin
+                    (hash-set! drop-st 'stage 'dead-space-edge-flight)
+                    (hasheq 'stage 'dead-space-edge-flight
+                            'medivac-tag mtag
+                            'target-base best-b
+                            'claim-tags (list mtag)
+                            'actions (list (list 'move mtag drop-x drop-y))))
+                  #f)]
+             [else
+              (define max-pd
+                (for/fold ([md 0.0]) ([u (in-list picked)])
+                  (flmax md (dist2d-fl mx my (rec-x u mx) (rec-y u my)))))
+              (define ptags (map rec-id picked))
+              (cond
+                [(fl<= max-pd 7.0)
+                 (hash-set! drop-st 'stage 'load-transport)
+                 (hasheq 'stage 'load-transport
+                         'medivac-tag mtag
+                         'target-base best-b
+                         'claim-tags (cons mtag ptags)
+                         'actions (for/list ([pt (in-list ptags)])
+                                    (list 'load-transport mtag pt)))]
+                [else
+                 (hash-set! drop-st 'stage 'stage-at-home)
+                 (define-values (pcx pcy) (centroid-of picked hx hy))
+                 (define sx (fl* 0.5 (fl+ mx pcx)))
+                 (define sy (fl* 0.5 (fl+ my pcy)))
+                 (hasheq 'stage 'stage-at-home
+                         'medivac-tag mtag
+                         'target-base best-b
+                         'claim-tags (cons mtag ptags)
+                         'actions (cons (list 'move mtag sx sy)
+                                        (for/list ([pt (in-list ptags)])
+                                          (list 'move pt sx sy))))])])]
+          [else #f])])]))

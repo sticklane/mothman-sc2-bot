@@ -99,9 +99,12 @@
 
 ;; Continuous production-and-build-coupled supply lead-time buffer:
 ;; Estimates expected supply consumption during one supply-provider build cycle (~18s)
-;; directly from active bases (worker production) and active production structures
-;; (combat unit production), scaled smoothly by worker economy saturation without
-;; arbitrary supply-cap breakpoints.
+;; directly from active bases (worker production), active production structures
+;; (combat unit production), and optional 18s cycle-predictive completions across Z/T/P
+;; (morphing eggs, ready Warp Gates, Reactor slots, and completing facilities),
+;; scaled smoothly by worker economy saturation without arbitrary supply-cap breakpoints.
+(define SC2-SUPPLY-PROVIDER-CYCLE-FRAMES : Integer (SC2-SECONDS->FRAMES 18.0))
+
 (: compute-production-coupled-supply-buffer
    (->* ()
         (#:active-bases Real
@@ -109,7 +112,13 @@
          #:workers Real
          #:target-workers Real
          #:min-buffer Integer
-         #:max-buffer Integer)
+         #:max-buffer Integer
+         #:race (Option Symbol)
+         #:in-progress-egg-supply Real
+         #:ready-warp-gates Real
+         #:reactor-facilities Real
+         #:completing-facilities Real
+         #:cycle-window-frames Real)
         Integer))
 (define (compute-production-coupled-supply-buffer
          #:active-bases [raw-bases 1]
@@ -117,11 +126,24 @@
          #:workers [raw-workers 12]
          #:target-workers [raw-target-workers 44]
          #:min-buffer [min-buf 2]
-         #:max-buffer [max-buf 18])
+         #:max-buffer [max-buf 18]
+         #:race [race #f]
+         #:in-progress-egg-supply [raw-egg-supply 0]
+         #:ready-warp-gates [raw-warp-gates 0]
+         #:reactor-facilities [raw-reactors 0]
+         #:completing-facilities [raw-completing-facs 0]
+         #:cycle-window-frames [raw-window-frames SC2-SUPPLY-PROVIDER-CYCLE-FRAMES])
   (define bases (max 1 (exact-round raw-bases)))
   (define facilities (max 0 (exact-round raw-facilities)))
   (define workers (max 0 (exact-round raw-workers)))
   (define target-workers (max 12 (exact-round raw-target-workers)))
+  (define egg-supply (max 0.0 (->float raw-egg-supply)))
+  (define warp-gates (max 0 (exact-round raw-warp-gates)))
+  (define reactors (max 0 (exact-round raw-reactors)))
+  (define completing-facs (max 0 (exact-round raw-completing-facs)))
+  (define cycle-scale
+    (/ (->float (max 1 (exact-round raw-window-frames)))
+       (->float (max 1 SC2-SUPPLY-PROVIDER-CYCLE-FRAMES))))
   (define econ-ramp
     (min 1.0 (max 0.0 (/ (->float (- workers 13)) 15.0))))
   (define worker-sat-factor
@@ -133,8 +155,26 @@
   (define facility-burn
     (* 1.15 (->float (+ (* 0.5 (min 1 facilities)) effective-combat-facilities))
        (+ 0.20 (* 0.80 econ-ramp))))
+  (define reactor-burn
+    (* 1.15 (->float reactors) (+ 0.25 (* 0.75 econ-ramp))))
+  (define completing-fac-burn
+    (* 1.15 (->float completing-facs) (+ 0.30 (* 0.70 econ-ramp))))
+  (define zerg-inject-cycle-burn
+    (if (and (eq? race 'Zerg) (>= bases 3))
+        (* 1.5 (->float (- bases 2)) econ-ramp)
+        0.0))
+  (define wg-cycle-burst
+    (* 1.5 (->float warp-gates)))
   (define raw-buf
-    (exact-round (+ 0.65 townhall-burn facility-burn)))
+    (exact-round (+ 0.65
+                    (* cycle-scale
+                       (+ townhall-burn
+                          facility-burn
+                          reactor-burn
+                          completing-fac-burn
+                          zerg-inject-cycle-burn))
+                    egg-supply
+                    wg-cycle-burst)))
   (max min-buf (min max-buf raw-buf)))
 
 ;; -----------------------------------------------------------------------------
@@ -412,6 +452,7 @@
    'centrifugal-hooks        '(150 150 0)
    'grooved-spines           '(100 100 0)
    'muscular-augments        '(100 100 0)
+   'hydralisk-frenzy         '(100 100 0)
    'adaptive-talons          '(150 150 0)
    'lurker-range             '(150 150 0)
    'seismic-spines           '(150 150 0)
@@ -3296,6 +3337,7 @@
    'parasitic-bomb        (sc2-spell-spec 'parasitic-bomb        2542 'viper               'unit  125.0 0    8.0   3.0  3.0  36   157 0  120.0 0.0   0                     #f)
    'corrosive-bile        (sc2-spell-spec 'corrosive-bile        2338 'ravager             'point 0.0   157  9.0   0.5  0.55 36   56  0  60.0  0.0   0                     #f)
    'caustic-spray         (sc2-spell-spec 'caustic-spray         2324 'corruptor           'unit  0.0   1008 6.0   0.0  0.0  36   0   0  0.0   0.0   0                     #f)
+   'hydralisk-frenzy      (sc2-spell-spec 'hydralisk-frenzy      4109 'hydralisk           'none  0.0   (max 0 (SC2-SECONDS->FRAMES 0.71)) 0.0 0.0 0.0 (max 0 (SC2-SECONDS->FRAMES 0.71)) (max 0 (SC2-SECONDS->FRAMES 0.71)) 0 0.0 0.0 0 'hydralisk-frenzy)
    'transfusion           (sc2-spell-spec 'transfusion           1664 'queen               'unit  50.0  0    7.0   0.0  0.0  16   0   0  0.0   0.0   0                     #f)))
 
 (: normalize-sc2-spell-sym (-> Symbol Symbol))
@@ -3306,6 +3348,7 @@
     [(snipe)                  'steady-targeting]
     [(energy-recharge)        'nexus-energy-recharge]
     [(amorphous-armorcloud)   'microbial-shroud]
+    [(lunge frenzy)           'hydralisk-frenzy]
     [(disruptor-nova)         'purification-nova]
     [(oracle-revelation)      'revelation]
     [(anti-armor)             'anti-armor-missile]

@@ -14,6 +14,13 @@
          "plan/situational-counter.rkt"
          "plan/pro-curves.rkt"
          "plan/macro-game-plan.rkt"
+         (only-in "plan/endgame-supply-cycling.rkt"
+                  SC2-ENDGAME-MAX-SUPPLY
+                  SC2-ENDGAME-SUPPLY-PINCH-LO
+                  SC2-ENDGAME-GAS-RICH-MAX-MINERALS
+                  SC2-ENDGAME-GAS-RICH-MIN-GAS
+                  SC2-ENDGAME-ORTHO-HINT-MIN-SUPPLY
+                  score-unit-endgame-lagrangian)
          "econ/escrow-engine.rkt"
          "perception/frame-perception.rkt")
 
@@ -265,6 +272,7 @@
    (sc2-tech-node 'zerg-flyer-armor-3   'Zerg 'research 'tech-upgrade      300 300 0 0 3520 'spire             '(spire hive)                       #t)
    (sc2-tech-node 'grooved-spines      'Zerg 'research 'tech-upgrade       100 100 0 0 1120 'hydralisk-den     '(hydralisk-den)                    #t)
    (sc2-tech-node 'muscular-augments   'Zerg 'research 'tech-upgrade       100 100 0 0 1120 'hydralisk-den     '(hydralisk-den lair)               #t)
+   (sc2-tech-node 'hydralisk-frenzy    'Zerg 'research 'tech-upgrade       100 100 0 0 1440 'hydralisk-den     '(hydralisk-den hive)               #t) ; physics: Hive Lunge/Frenzy upgrade
    (sc2-tech-node 'adaptive-talons     'Zerg 'research 'tech-upgrade       150 150 0 0 1120 'lurker-den        '(lurker-den hive)                  #t)
    (sc2-tech-node 'seismic-spines      'Zerg 'research 'tech-upgrade       150 150 0 0 1280 'lurker-den        '(lurker-den hive)                  #t)
    (sc2-tech-node 'neural-parasite     'Zerg 'research 'tech-upgrade       150 150 0 0 1760 'infestation-pit   '(infestation-pit)                  #t)
@@ -310,6 +318,7 @@
    (sc2-tech-node 'engineering-bay     'Terran 'build    'counter-tech       125   0 0  0  560 'worker            '(command-center)                   #t)
    (sc2-tech-node 'bunker              'Terran 'build    'counter-tech       100   0 0  0  640 'worker            '(barracks)                         #f)
    (sc2-tech-node 'missile-turret      'Terran 'build    'counter-tech       100   0 0  0  400 'worker            '(engineering-bay)                  #f)
+   (sc2-tech-node 'sensor-tower        'Terran 'build    'counter-tech       100  50 0  0  400 'worker            '(engineering-bay)                  #f) ; physics: Sensor Tower 100M/50G
    (sc2-tech-node 'armory              'Terran 'build    'tech-upgrade       150 100 0  0 1040 'worker            '(factory)                          #t)
    (sc2-tech-node 'stimpack            'Terran 'research 'tech-upgrade       100 100 0  0 2240 'barracks-techlab  '(barracks-techlab)                 #t)
    (sc2-tech-node 'combat-shield       'Terran 'research 'tech-upgrade       100 100 0  0 1760 'barracks-techlab  '(barracks-techlab)                 #t)
@@ -367,6 +376,7 @@
    (sc2-tech-node 'fleet-beacon        'Protoss 'build    'tech-upgrade       300 200 0  0  960 'worker            '(pylon stargate)                   #t)
    (sc2-tech-node 'carrier             'Protoss 'train    'combat-unit        350 250 6  0 1440 'stargate          '(stargate fleet-beacon)            #f)
    (sc2-tech-node 'tempest             'Protoss 'train    'combat-unit        250 175 4  0  960 'stargate          '(stargate fleet-beacon)            #f)
+   (sc2-tech-node 'mothership          'Protoss 'train    'combat-unit        400 400 8  0 1994 'townhall          '(nexus fleet-beacon)               #f) ; physics: Mothership 400M/400G/8sup
    (sc2-tech-node 'twilight-council    'Protoss 'build    'tech-upgrade       150 100 0  0  800 'worker            '(pylon cybernetics-core)           #t)
    (sc2-tech-node 'templar-archive     'Protoss 'build    'tech-upgrade       150 200 0  0  800 'worker            '(pylon twilight-council)           #t)
    (sc2-tech-node 'dark-shrine         'Protoss 'build    'tech-upgrade       150 150 0  0 1600 'worker            '(pylon twilight-council)           #t)
@@ -1021,9 +1031,9 @@
     [(t3-plan-intent-matches? nsym steps-so-far post-bo-goals raw-mirror-signals
                               effective-phase-supply workers active-bases)
      'tier-a-plan-intent]
-    ;; Tier B1: Standard 3-Base Foundation
+    ;; Tier B1: Standard 3-Base Foundation (including worker-trimmed maxed endgame)
     [(and (>= active-bases 3)
-          (>= workers 44)
+          (or (>= workers 44) (>= effective-phase-supply SC2-ENDGAME-ORTHO-HINT-MIN-SUPPLY)) ; pro-data: 3-base foundation or post-maxout worker-trimmed T3 unlock
           (>= army-supply 22))
      'tier-b-3base-foundation]
     ;; Tier B2: Saturated 2-Base Gas-Throughput Opportunity-Cost Gate
@@ -2713,7 +2723,10 @@
                                          #:enemy-wall-assessment [override-enemy-wall-assessment #f]
                                          #:total-adepts-produced [override-total-adepts-produced #f]
                                          #:total-zerglings-produced [override-total-zerglings-produced #f]
-                                         #:cheese-spec [cheese-spec #f])
+                                         #:cheese-spec [cheese-spec #f]
+                                         #:min-base-half-deplete-sec [override-min-half-deplete-sec #f]
+                                         #:expiring-base-count [override-expiring-bases #f]
+                                         #:enemy-anti-counter-hint [override-anti-counter-hint #f])
   (define enemy-u-counts
     (or (and (hash? override-enemy-unit-counts) override-enemy-unit-counts)
         (macro-world-state-enemy-unit-counts state)))
@@ -2873,7 +2886,20 @@
   (define sg-desired-bases (hash-ref post-bo-goals 'desired-bases active-bases))
   (define sg-upg-escalation? (eq? (hash-ref post-bo-goals 'upgrade-escalation-active? #f) #t))
   (define sg-upg-mult (exact->inexact (hash-ref post-bo-goals 'upgrade-priority-multiplier 1.0)))
-  (define sg-desired-upg-bays (hash-ref post-bo-goals 'desired-upgrade-bays 1))
+  (define sg-scenario-weights
+    (and (hash? raw-mirror-signals)
+         (let ([sw (hash-ref raw-mirror-signals 'scenario-weights #f)])
+           (and (pair? sw) sw))))
+  (define sg-threat-covered?
+    (if (and (hash? raw-mirror-signals)
+             (boolean? (hash-ref raw-mirror-signals 'threat-covered? 'unset)))
+        (hash-ref raw-mirror-signals 'threat-covered?)
+        #t))
+  (define sg-desired-upg-bays
+    (max (hash-ref post-bo-goals 'desired-upgrade-bays 1)
+         (pro-desired-upgrade-bays race active-bases workers
+                                   #:scenario-weights sg-scenario-weights
+                                   #:threat-covered? sg-threat-covered?)))
   (define sg-desired-upg-bay-sym (hash-ref post-bo-goals 'desired-upgrade-bay-sym #f))
   (define sg-high-bank-inject? (eq? (hash-ref post-bo-goals 'high-bank-macro-inject? #f) #t))
   (define sg-macro-inject-structs (hash-ref post-bo-goals 'macro-inject-structures '()))
@@ -3219,7 +3245,10 @@
       plan-believed-opp-army
       zerg-t3-on?
       repaired-prereqs
-      terran-medivac-bio-cap-plan)))
+      terran-medivac-bio-cap-plan)
+     #:min-base-half-deplete-sec override-min-half-deplete-sec
+     #:expiring-base-count override-expiring-bases
+     #:enemy-anti-counter-hint override-anti-counter-hint))
   (define all-nodes
     (for/list ([spec (in-list (reverse raw-goal-specs))])
       (match-define (list id track kind tgt-cnt w reason) spec)
@@ -3356,7 +3385,10 @@
 (define (synthesize-dynamic-macro-plan state
                                      #:enemy-unit-counts [override-enemy-unit-counts #f]
                                      #:enemy-building-counts [override-enemy-building-counts #f]
-                                     #:cheese-spec [cheese-spec #f])
+                                     #:cheese-spec [cheese-spec #f]
+                                     #:min-base-half-deplete-sec [override-min-half-deplete-sec #f]
+                                     #:expiring-base-count [override-expiring-bases #f]
+                                     #:enemy-anti-counter-hint [override-anti-counter-hint #f])
   (define rbc (macro-world-state-ready-building-counts state))
   (define tbc (macro-world-state-total-building-counts state))
   (define uc (macro-world-state-unit-counts state))
@@ -3365,14 +3397,20 @@
         (synthesize-dynamic-macro-plan/ctx state
                                            #:enemy-unit-counts override-enemy-unit-counts
                                            #:enemy-building-counts override-enemy-building-counts
-                                           #:cheese-spec cheese-spec)
+                                           #:cheese-spec cheese-spec
+                                           #:min-base-half-deplete-sec override-min-half-deplete-sec
+                                           #:expiring-base-count override-expiring-bases
+                                           #:enemy-anti-counter-hint override-anti-counter-hint)
         (parameterize ([current-ready-bldg-cache (cons rbc (make-hasheq))]
                        [current-total-bldg-cache (cons tbc (make-hasheq))]
                        [current-unit-count-cache (cons uc (make-hasheq))])
           (synthesize-dynamic-macro-plan/ctx state
                                              #:enemy-unit-counts override-enemy-unit-counts
                                              #:enemy-building-counts override-enemy-building-counts
-                                             #:cheese-spec cheese-spec))))
+                                             #:cheese-spec cheese-spec
+                                             #:min-base-half-deplete-sec override-min-half-deplete-sec
+                                             #:expiring-base-count override-expiring-bases
+                                             #:enemy-anti-counter-hint override-anti-counter-hint))))
   dp)
 
 (define (macro-brain-decision-dynamic-plan decision)
@@ -3491,11 +3529,14 @@
 (define (build-brain-situational-weights race enemy-race frame minerals gas workers active-bases
                                          ready-bldg-counts unit-counts enemy-u-counts enemy-b-counts
                                          researched-upgrades pending-upgrades
-                                         eff-req-aa? enemy-cap-air? enemy-threat-supply)
+                                         eff-req-aa? enemy-cap-air? enemy-threat-supply
+                                         #:owm-est-workers [owm-est-workers #f]
+                                         #:owm-est-bases [owm-est-bases #f]
+                                         #:enemy-wall-open? [enemy-wall-open? 'unset])
   (define ready-th-cnt
     (for/sum ([th-sym (in-list '(hatchery lair hive nexus command-center orbital-command planetary-fortress))])
       (bldg-count-equivalent ready-bldg-counts th-sym)))
-  (define base-obs
+  (define base-obs0
     (hasheq 'race race
             'enemy-race enemy-race
             'frame frame
@@ -3510,6 +3551,18 @@
             'enemy-buildings (counts-ht->obs-pairs enemy-b-counts)
             'researched-upgrades (if (list? researched-upgrades) researched-upgrades '())
             'pending-upgrades (if (list? pending-upgrades) pending-upgrades '())))
+  (define base-obs1
+    (if (and (real? owm-est-workers) (> owm-est-workers 0))
+        (hash-set base-obs0 'owm-est-workers owm-est-workers)
+        base-obs0))
+  (define base-obs2
+    (if (and (real? owm-est-bases) (> owm-est-bases 0))
+        (hash-set base-obs1 'owm-est-bases owm-est-bases)
+        base-obs1))
+  (define base-obs
+    (if (boolean? enemy-wall-open?)
+        (hash-set base-obs2 'enemy-wall-open? enemy-wall-open?)
+        base-obs2))
   ;; Only fall back to heuristic enemy-air-supply when the caller flagged requires-anti-air?
   ;; without populating enemy-u-counts (legacy unit tests); preserve exact 1.25x caps when units exist.
   (define sit-obs
@@ -3537,7 +3590,12 @@
                                    #:cheese-phase [raw-cheese-phase #f]
                                    #:owm-summary [override-owm-summary #f]
                                    #:physical-refusals [override-physical-refusals #f]
-                                   #:in-progress-tech-etas [override-in-progress-tech-etas #f])
+                                   #:in-progress-tech-etas [override-in-progress-tech-etas #f]
+                                   #:min-base-half-deplete-sec [override-min-half-deplete-sec #f]
+                                   #:expiring-base-count [override-expiring-bases #f]
+                                   #:enemy-anti-counter-hint [override-anti-counter-hint #f]
+                                   #:scenario-weights [override-scenario-weights #f]
+                                   #:threat-covered? [override-threat-covered? 'unset])
   (define enemy-u-counts
     (or (and (hash? override-enemy-unit-counts) override-enemy-unit-counts)
         (macro-world-state-enemy-unit-counts state)))
@@ -3677,7 +3735,10 @@
                                          #:enemy-wall-assessment ws-enemy-wall-assessment
                                          #:total-adepts-produced ws-total-adepts-produced
                                          #:total-zerglings-produced ws-total-zerglings-produced
-                                         #:cheese-spec eff-cheese-spec))
+                                         #:cheese-spec eff-cheese-spec
+                                         #:min-base-half-deplete-sec override-min-half-deplete-sec
+                                         #:expiring-base-count override-expiring-bases
+                                         #:enemy-anti-counter-hint override-anti-counter-hint))
     (define plan-active-nodes (dynamic-macro-plan-active-goals dyn-plan))
     (define plan-actionable-nodes (dynamic-macro-plan-actionable-goals dyn-plan))
     (define plan-next-actions-ht (dynamic-macro-plan-translated-next-actions dyn-plan))
@@ -3752,6 +3813,34 @@
                  (and (hash? v) v)))))
     (define-values (live-m-rate-sec live-g-rate-sec)
       (compute-live-income-rates mineral-harvesters gas-harvesters workers ready-bldg-counts race))
+    (define ws-min-half-deplete-sec
+      (cond
+        [(real? override-min-half-deplete-sec) (exact->inexact override-min-half-deplete-sec)]
+        [(and (hash? raw-mirror-signals) (real? (hash-ref raw-mirror-signals 'min-base-half-deplete-sec #f)))
+         (exact->inexact (hash-ref raw-mirror-signals 'min-base-half-deplete-sec +inf.0))]
+        [else +inf.0]))
+    (define ws-expiring-bases
+      (cond
+        [(real? override-expiring-bases) (max 0 (inexact->exact (floor (exact->inexact override-expiring-bases))))]
+        [(and (hash? raw-mirror-signals) (real? (hash-ref raw-mirror-signals 'expiring-base-count #f)))
+         (max 0 (inexact->exact (floor (exact->inexact (hash-ref raw-mirror-signals 'expiring-base-count 0)))))]
+        [else 0]))
+    (define ws-anti-counter-hint
+      (or override-anti-counter-hint
+          (and (hash? raw-mirror-signals) (hash-ref raw-mirror-signals 'enemy-anti-counter-hint #f))))
+    (define ws-scenario-weights
+      (cond
+        [(and (list? override-scenario-weights) (pair? override-scenario-weights))
+         override-scenario-weights]
+        [(and (hash? raw-mirror-signals) (pair? (hash-ref raw-mirror-signals 'scenario-weights #f)))
+         (hash-ref raw-mirror-signals 'scenario-weights)]
+        [else #f]))
+    (define ws-threat-covered?
+      (cond
+        [(boolean? override-threat-covered?) override-threat-covered?]
+        [(and (hash? raw-mirror-signals) (boolean? (hash-ref raw-mirror-signals 'threat-covered? 'unset)))
+         (hash-ref raw-mirror-signals 'threat-covered?)]
+        [else #t]))
     (define game-plan
       (build-macro-game-plan
        #:race race
@@ -3770,7 +3859,15 @@
        #:unit-counts unit-counts
        #:owm-summary ws-owm-summary
        #:mirror-signals raw-mirror-signals
-       #:cheese-spec (and cheese-active? eff-cheese-spec)))
+       #:cheese-spec (and cheese-active? eff-cheese-spec)
+       #:supply-used supply-used
+       #:minerals minerals
+       #:gas gas
+       #:min-base-half-deplete-sec ws-min-half-deplete-sec
+       #:expiring-base-count ws-expiring-bases
+       #:enemy-anti-counter-hint ws-anti-counter-hint
+       #:scenario-weights ws-scenario-weights
+       #:threat-covered? ws-threat-covered?))
     (define flow-report
       (compute-flow-balance
        #:plan game-plan
@@ -3785,6 +3882,8 @@
        #:ready-bldg-counts ready-bldg-counts
        #:total-bldg-counts total-bldg-counts
        #:depleting-bases ws-depleting-bases
+       #:min-base-half-deplete-sec ws-min-half-deplete-sec
+       #:expiring-base-count ws-expiring-bases
        #:in-progress-tech-etas ws-in-progress-tech-etas))
     (define desired-addons-ht (macro-game-plan-desired-addons game-plan))
     (define fwd-tech-gas-reserve (escrow-flow-report-forward-tech-gas-reserve flow-report))
@@ -3831,7 +3930,11 @@
     (define sg-desired-bases (hash-ref post-bo-goals 'desired-bases active-bases))
     (define sg-upg-escalation? (eq? (hash-ref post-bo-goals 'upgrade-escalation-active? #f) #t))
     (define sg-upg-mult (exact->inexact (hash-ref post-bo-goals 'upgrade-priority-multiplier 1.0)))
-    (define sg-desired-upg-bays (hash-ref post-bo-goals 'desired-upgrade-bays 1))
+    (define sg-desired-upg-bays
+      (max (hash-ref post-bo-goals 'desired-upgrade-bays 1)
+           (pro-desired-upgrade-bays race active-bases workers
+                                     #:scenario-weights ws-scenario-weights
+                                     #:threat-covered? ws-threat-covered?)))
     (define sg-desired-upg-bay-sym (hash-ref post-bo-goals 'desired-upgrade-bay-sym #f))
     (define sg-high-bank-inject? (eq? (hash-ref post-bo-goals 'high-bank-macro-inject? #f) #t))
     (define sg-macro-inject-structs (hash-ref post-bo-goals 'macro-inject-structures '()))
@@ -3887,12 +3990,33 @@
                      [have (+ (or cur-cnt (u# nsym)) add-sched)])
                  (< have cap)))))
 
+    (define gp-owm-ht (macro-game-plan-owm-signals-used game-plan))
+    (define gp-has-owm? (eq? (hash-ref gp-owm-ht 'has-owm? #f) #t))
+    (define sit-owm-est-workers
+      (cond
+        [gp-has-owm? (hash-ref gp-owm-ht 'estimated-workers #f)]
+        [(and (hash? raw-mirror-signals) (hash-has-key? raw-mirror-signals 'owm-est-workers))
+         (hash-ref raw-mirror-signals 'owm-est-workers #f)]
+        [(and (hash? raw-mirror-signals) (hash-has-key? raw-mirror-signals 'enemy-workers))
+         (hash-ref raw-mirror-signals 'enemy-workers #f)]
+        [else #f]))
+    (define sit-owm-est-bases
+      (cond
+        [gp-has-owm? (hash-ref gp-owm-ht 'estimated-bases #f)]
+        [(and (hash? raw-mirror-signals) (hash-has-key? raw-mirror-signals 'owm-est-bases))
+         (hash-ref raw-mirror-signals 'owm-est-bases #f)]
+        [(and (hash? raw-mirror-signals) (hash-has-key? raw-mirror-signals 'enemy-bases))
+         (hash-ref raw-mirror-signals 'enemy-bases #f)]
+        [else #f]))
     (define sit-weights
       (build-brain-situational-weights
        race enemy-race frame minerals gas workers active-bases
        ready-bldg-counts unit-counts enemy-u-counts enemy-b-counts
        researched-upgrades pending-upgrades
-       eff-req-aa? enemy-cap-air? enemy-threat-supply))
+       eff-req-aa? enemy-cap-air? enemy-threat-supply
+       #:owm-est-workers sit-owm-est-workers
+       #:owm-est-bases sit-owm-est-bases
+       #:enemy-wall-open? ws-enemy-wall-open?))
     (define sit-recommended-units (hash-ref sit-weights 'recommended-units '()))
     (define sit-suppressed-units (hash-ref sit-weights 'suppressed-units '()))
     (define sit-unit-caps (hash-ref sit-weights 'unit-caps (hasheq)))
@@ -4543,40 +4667,52 @@
                   (>= believed-opp-army-sup
                       (* 1.10 (max 20.0 (exact->inexact army-supply))))))))
 
+  ;; Loop 91 Continuous OWM Arrival-Weighted Zerg Safety Controller:
+  ;; Replaces static 5:00 30-35-supply peaceful army brakes with continuous
+  ;; `max(16.0, k * owm_enemy_army * p_arrival)` + volatile ZvZ mirror army prior.
+  (define zerg-owm-rush-p
+    (hash-ref (macro-game-plan-owm-signals-used game-plan) 'rush-prob 0.0))
+  (define zerg-owm-proxy-p
+    (hash-ref (macro-game-plan-owm-signals-used game-plan) 'proxy-prob 0.0))
+  (define zerg-zvz-mirror-prior-army
+    (if (and (eq? race 'Zerg)
+             (eq? enemy-race 'Zerg)
+             (hash? open-facility-slots)
+             (>= workers 44)) ; pro-data: 2-base ZvZ saturation threshold
+        (pro-target-army-supply-at 'Zerg 'Zerg frame)
+        0.0))
+  (define zerg-continuous-arrival-floor
+    (compute-owm-arrival-safety-floor
+     #:race race
+     #:enemy-race enemy-race
+     #:frame frame
+     #:nat-frame (pro-natural-frame race enemy-race)
+     #:workers workers
+     #:believed-army-supply (max believed-opp-army-sup zerg-zvz-mirror-prior-army)
+     #:enemy-threat-supply enemy-threat-supply
+     #:under-attack? under-attack?
+     #:stopped-expanding? opp-stopped-expanding?
+     #:rush-prob (max zerg-owm-rush-p (if (> zerg-zvz-mirror-prior-army 0.0) 0.95 0.0))
+     #:proxy-prob zerg-owm-proxy-p))
   (define zerg-wave-safety-floor
     (cond
       [(not (eq? race 'Zerg)) 0.0]
       [(<= (rb# 'spawning-pool) 0) 0.0]
       [(or under-attack? (> enemy-threat-supply 0))
        (max belief-army-floor
-            (exact->inexact (max 6 (exact-ceiling (* 1.15 enemy-threat-supply))))
-            (if (and (hash? open-facility-slots) (>= workers 55) (>= frame 7392))
-                (max (* 0.87 zerg-known-or-believed-enemy-sup) 48.0)
-                0.0))]
-      [(and (hash? open-facility-slots)
-            (>= workers 55)
-            (>= frame 7392)
-            (or (> enemy-threat-supply 0) (> believed-opp-army-sup 0.0)))
-       (max belief-army-floor (* 0.87 zerg-known-or-believed-enemy-sup) 48.0)]
-      [(and (hash? open-facility-slots)
-            (or (and (eq? enemy-race 'Zerg) (>= workers 44))
-                (and (>= workers 48)
-                     (>= frame 4480)
-                     (or (hash? raw-mirror-signals)
-                         (>= frame 6720)))
-                (and (>= workers 46)
-                     (or (>= frame 6720)
-                         (> believed-opp-army-sup 0.0)))))
-       (max belief-army-floor (if (>= frame 6720) 35.0 30.0))]
+            zerg-continuous-arrival-floor
+            (exact->inexact (max 6 (exact-ceiling (* 1.15 enemy-threat-supply)))))]
+      [(> zerg-continuous-arrival-floor 0.0)
+       (max belief-army-floor zerg-continuous-arrival-floor)]
       [(> belief-army-floor 0.0)
        (max belief-army-floor
-            (cond [(>= workers 58) 12.0]
-                  [(>= workers 44)  6.0]
-                  [(>= workers 24)  2.0]
+            (cond [(>= workers PRO-INFRA-WORKERS-KNOT-2) 10.0]
+                  [(>= workers 44)  6.0] ; pro-data: 2-base minimal safety lings
+                  [(>= workers 24)  2.0] ; pro-data: natural minimal scouting pair
                   [else 0.0]))]
-      [(>= workers 58) 10.0]
-      [(>= workers 44)  6.0]
-      [(>= workers 24)  2.0]
+      [(>= workers PRO-INFRA-WORKERS-KNOT-2) 10.0]
+      [(>= workers 44)  6.0] ; pro-data: 2-base minimal safety lings
+      [(>= workers 24)  2.0] ; pro-data: natural minimal scouting pair
       [else 0.0]))
   (define zerg-army-step-ok?
     (or (not (eq? race 'Zerg))
@@ -6268,7 +6404,7 @@
              (not (and zerg-mass-banshee-escalation? (eq? nsym 'baneling) (>= (eu# 'marine) 12)))
              (memq nsym '(baneling roach ravager evolution-chamber
                           zerg-melee-weapons-1 zerg-missile-weapons-1 zerg-ground-armor-1
-                          centrifugical-hooks glial-reconstitution)))
+                          centrifical-hooks glial-reconstitution)))
         (and zerg-mass-banshee-escalation?
              (< cur-zerg-aa-units zerg-banshee-hydra-target)
              (memq nsym '(baneling-nest roach-warren roach ravager burrow))
@@ -6278,7 +6414,7 @@
              (< cur-zerg-aa-units 8)
              (memq nsym '(roach ravager roach-warren baneling baneling-nest burrow
                           evolution-chamber zerg-melee-weapons-1 zerg-missile-weapons-1
-                          zerg-ground-armor-1 centrifugical-hooks glial-reconstitution)))
+                          zerg-ground-armor-1 centrifical-hooks glial-reconstitution)))
         (and zerg-zvt-banshee-aa-rush?
              (< cur-zerg-aa-units zerg-banshee-hydra-target)
              (or (and (memq nsym '(baneling baneling-nest roach-warren))
@@ -6650,7 +6786,7 @@
              (and has-lair-or-hive-ready? (= (u# 'overseer) 0) (< gas 75)))
          (memq nsym '(baneling roach ravager hydralisk evolution-chamber
                       metabolic-boost zerg-melee-weapons-1 zerg-missile-weapons-1
-                      zerg-ground-armor-1 glial-reconstitution centrifugical-hooks))))
+                      zerg-ground-armor-1 glial-reconstitution centrifical-hooks))))
   (define ready-protoss-gateways (if (eq? race 'Protoss) (rb# 'gateway) 0))
   (define terran-total-depots (if (eq? race 'Terran) (tb# 'supply-depot) 0))
   (define terran-early-tvt-mass-reaper-stabilized?
@@ -8661,7 +8797,9 @@
          (not opp-cap-air-override?)
          (not enemy-air-dominated-now?)))
   (define protoss-pvt-anti-bio-colossus-target
-    (if (>= active-bases 3) 5 3))
+    (if (>= (eu# 'viking-fighter) 5)
+        1
+        (if (>= active-bases 3) 4 3)))
   (define protoss-pvt-anti-bio-colossus-due?
     (and protoss-enemy-heavy-bio?
          (rb? 'robotics-facility)
@@ -8806,7 +8944,7 @@
          (= (tb# 'templar-archive) 0)
          (>= gas 125) ; physics: TemplarArchive costs 150M/200G
          (or (and protoss-mandatory-splash-due?
-                  (or (= (rb# 'robotics-facility) 0) (and (>= (eu# 'viking-fighter) 6) (= (u# 'colossus) 0))))
+                  (or (= (rb# 'robotics-facility) 0) (and (>= (eu# 'viking-fighter) 5) (= (u# 'colossus) 0))))
              (and (eq? race 'Protoss)
                   (eq? enemy-race 'Protoss)
                   (>= active-bases 2)
@@ -8824,19 +8962,19 @@
          (rb? 'robotics-facility)
          (rb? 'robotics-bay)
          (or (not (hash? open-facility-slots)) (> open-robo-slots 0))
-         (< (u# 'disruptor) 3)
-         (>= gas 125)
+         (< (u# 'disruptor) (if (eq? enemy-race 'Protoss) 4 3))
+         (>= gas 125) ; physics: Disruptor costs 150M/150G
          (not enemy-air-dominant?)
          (not protoss-cloaked-air-crisis?)
          (not protoss-anti-tempest-pvp-due?)
          (not supply-preempt-now?)
-         (or (and (>= (eu# 'viking-fighter) 6)
+         (or (and (>= (eu# 'viking-fighter) 5)
                   (>= (u# 'colossus) 1)
                   (or (< enemy-siege-tank-cnt 4) (>= (u# 'immortal) 3)))
              (and protoss-pvp-mass-stalker-no-air? (>= (u# 'colossus) 1))
              (and (= (u# 'colossus) 0)
-                  (< gas 200)
-                  (>= frame 9408)))))
+                  (< gas 200) ; physics: Colossus costs 200G
+                  (>= frame (SC2-SECONDS->FRAMES 420.0))))))
   (define (protoss-pvt-anti-bio-demote-sym? nsym)
     (and protoss-enemy-heavy-bio?
          (rb? 'robotics-bay)
@@ -8848,12 +8986,12 @@
          (rb? 'robotics-facility)
          (rb? 'robotics-bay)
          (or (not (hash? open-facility-slots)) (> open-robo-slots 0))
-         (not (and (>= (eu# 'viking-fighter) 6) (>= (u# 'colossus) 1)))
+         (not (and (>= (eu# 'viking-fighter) 5) (>= (u# 'colossus) 1)))
          (or protoss-enemy-heavy-bio?
              protoss-pvt-bio-tank-observed?
              (and (not enemy-air-dominant?)
                   (not protoss-cloaked-air-crisis?)))
-         (< (u# 'colossus) 5)))
+         (< (u# 'colossus) (if (>= (eu# 'viking-fighter) 5) 1 4))))
   (define protoss-midgame-warp-prism-due?
     (and (eq? race 'Protoss)
          (> protoss-warp-prism-cap 0)
@@ -9238,7 +9376,7 @@
          (rb? 'robotics-facility)
          (rb? 'robotics-bay)
          (not protoss-anti-tempest-pvp-due?)
-         (not (and (>= (eu# 'viking-fighter) 6) (>= (u# 'colossus) 1)))
+         (not (and (>= (eu# 'viking-fighter) 5) (>= (u# 'colossus) 1)))
          (or protoss-enemy-heavy-bio?
              protoss-pvt-bio-tank-observed?
              (and (not enemy-air-dominant?)
@@ -9258,7 +9396,7 @@
                     [else (= enemy-air-combat-cnt 0)])))
          (not early-proxy-marauder-rush-active?)
          (not supply-preempt-now?)
-         (< (u# 'colossus) 2)
+         (< (u# 'colossus) (if (>= (eu# 'viking-fighter) 5) 1 2))
          (not (and (>= active-bases 3)
                    (>= (u# 'colossus) 1)
                    (= (tb# 'robotics-facility) 1)
@@ -10176,7 +10314,7 @@
              early-ling-rush-defense-active?)))
   (define zerg-2base-defer-baneling-nest?
     (and (eq? race 'Zerg)
-         (memq enemy-race '(Protoss Terran))
+         (memq enemy-race '(Protoss Terran Random Unknown))
          (not zerg-early-light-ground-pressure?)
          (not zerg-anti-bio-baneling-nest-due?)
          (or (< frame 6048)
@@ -11562,8 +11700,13 @@
                   (>= (plan-goal-node-priority-weight pnode) 440.0)))
          #t))
   (define step-terran-proactive-ebay-u
-    (if (and (eq? enemy-race 'Terran) terran-midgame-rax-scale-due? (< (tb# 'barracks) 3))
-        539.0 574.0))
+    (cond
+      [(and (eq? enemy-race 'Terran) terran-midgame-rax-scale-due? (< (tb# 'barracks) 3))
+       539.0] ; governor-param: defer EBay behind TvT 3rd Barracks
+      [(and (= (tb# 'barracks-techlab) 0) (= (tb# 'factory-techlab) 0))
+       620.0] ; governor-param: outrank simultaneous secondary Factory TechLab when 1st Rax TechLab also due
+      [else
+       574.0])) ; governor-param: standard proactive 3:45 TvP/TvT EBay priority
   (define step-zerg-aa-lair-survival? (and keep-lair-aa? (rb? 'spawning-pool) (rb? 'hatchery)))
   (define zerg-any-lair-due?
     (and (eq? race 'Zerg)
@@ -12045,7 +12188,7 @@
                               (not (and l86-protoss-peaceful-3rd-yield? (>= (u# 'observer) 1))))
                #:band 'b2b #:u (if (= (u# 'observer) 0) 640.0 585.0) #:esc? (>= gas 50))
          (reg! 'colossus (and robo-open? (not protoss-colossus-core2-due?) (not enemy-air-dominated-now?) (not l86-pvz-needs-immortals-first?)
-                              (rb? 'robotics-bay) (< (u# 'colossus) 3))
+                              (rb? 'robotics-bay) (< (u# 'colossus) (if (>= (eu# 'viking-fighter) 5) 1 3)))
                #:band 'b2b #:u 620.0 #:esc? (>= gas 150)) ; physics: Colossus 200G near-ready
          (reg! 'robotics-bay (and (not enemy-air-dominated-now?) (not l86-protoss-peaceful-3rd-yield?) (not l86-pvz-needs-immortals-first?)
                                   (not (and protoss-anti-turtle-mech-active? (tb? 'stargate) (>= (u# 'immortal) 2)))
@@ -13055,11 +13198,17 @@
                (or (= cur-gas-bldgs 0) (< gas (if (>= workers 42) 450 250)))] ; governor-param: gas ceiling on additional geysers
               [else blk0])]
            [(eq? cat 'combat-unit)
+            (define c-sup-cost (if node (sc2-tech-node-supply-cost node) 2))
+            (define c-gas-cost (if node (sc2-tech-node-gas-cost node) 0))
             (and (or blk0
                      (and emergency-army-before-workers?
                           (step-prereqs-ready? id)
                           (slot-available? (if node (sc2-tech-node-producer-slot node) 'worker))))
-                 (< supply-used 196)
+                 (<= (+ supply-used c-sup-cost) SC2-ENDGAME-MAX-SUPPLY)
+                 (or (< supply-used 196) ; sc2-constant: reserve final 4 supply for 0-sup morphs or high-gas units
+                     (= c-sup-cost 0)
+                     (>= gas SC2-ENDGAME-GAS-RICH-MIN-GAS)
+                     (>= c-gas-cost 100)) ; physics: >= 100G caster/T3 unit allowed into 196-200 supply
                  (or (not (eq? csym 'overlord-transport))
                      (< (unit-count-for-goal unit-counts 'overlord-transport) desired-dropper-cnt))
                  (or (not (hash? open-facility-slots))
@@ -13968,10 +14117,15 @@
            (and (hash? open-facility-slots)
                 (not under-attack?)
                 (<= enemy-threat-supply 0)
-                (>= gas 80)
-                (or (and (eq? sym 'roach-warren) (= (tb# 'roach-warren) 0) (rb? 'spawning-pool))
+                (>= gas 80) ; physics: 80G near-ready tech unlock floor
+                (or (and (eq? sym 'roach-warren)
+                         (= (tb# 'roach-warren) 0)
+                         (rb? 'spawning-pool)
+                         (or (>= workers 22) ; pro-data: matchup worker milestone for Roach Warren
+                             (eq? enemy-race 'Zerg)
+                             (>= gas 150))) ; physics: surplus gas bank override
                     (and (eq? sym 'lair)
-                         (>= gas 100)
+                         (>= gas 100) ; physics: Lair 100G cost
                          (= (tb# 'lair) 0)
                          (= (tb# 'hive) 0)
                          (tb? 'roach-warren))
@@ -14200,6 +14354,21 @@
                 (= (u# sym) 0)
                 (or (and bo-goal-sym (same-brain-sym? sym bo-goal-sym))
                     colossus-unlock-needed?)))
+         (define core-100g-tech-ready?
+           (and (hash? open-facility-slots)
+                (not under-attack?)
+                (<= enemy-threat-supply 0)
+                (>= gas 100) ; physics: 100G exact cost for Metabolic Boost and Lair
+                (< gas 150) ; physics: below 150G surplus-gas Roach Warren override
+                (rb? 'spawning-pool)
+                (not (zerg-2base-3rd-hatch-deferred-sym? nsym))
+                (>= minerals (priority-candidate-min-cost c))
+                (or (and (eq? sym 'metabolic-boost)
+                         (not (memq 'metabolic-boost all-upgs)))
+                    (and (eq? sym 'lair)
+                         (= (tb# 'lair) 0)
+                         (= (tb# 'hive) 0)
+                         (memq 'metabolic-boost all-upgs)))))
          (define defer-for-worker-recovery?
            (and (hash? open-facility-slots)
                 (not under-attack?)
@@ -14211,6 +14380,7 @@
                 (>= army-supply 6)
                 (< workers worker-recovery-target)
                 (not (and gas-unlock-tech-boost? (>= gas 150)))
+                (not core-100g-tech-ready?)
                 (not (and (eq? cat 'tech-upgrade) (> sg-upg-mult 1.25) (>= workers 20)))
                 (or (and (memq cat '(combat-unit tech-upgrade))
                          (not is-repaired?)
@@ -14854,7 +15024,7 @@
                           [(escrow-flow-report-need-more-gas-geysers? flow-report) 520.0]
                           [else 490.0])
                         u0)]
-                  [(and gas-unlock-tech-boost? (>= gas 150)) (max plan-weight 492.0 u0)] ; physics: T2 tech gas cost (100-150G) ready
+                  [(or (and gas-unlock-tech-boost? (>= gas 150)) core-100g-tech-ready?) (max plan-weight 492.0 u0)] ; physics: T1/T2 tech gas cost (100-150G) ready
                   [defer-for-worker-recovery? (min 425.0 u-after-gas-lock)]
                   [proactive-overseer-boost? (max 475.0 (+ 140.0 u0))]
                   [colossus-unlock-needed? (max plan-weight 496.0 u0)]
@@ -14965,7 +15135,44 @@
                  (min u-base 440.0)]
                 [early-nat-exp-window? (min u-base 460.0)]
                 [else u-base])]))
-         (values boosted-u can-esc?)]))
+         (define endgame-lagrangian-delta
+           (if (and (>= supply-used SC2-ENDGAME-SUPPLY-PINCH-LO)
+                    is-combat-unit-cand?
+                    (not cheese-active?))
+               (score-unit-endgame-lagrangian
+                nsym
+                #:supply-used supply-used
+                #:minerals minerals
+                #:gas gas
+                #:mineral-rate live-m-rate-sec
+                #:gas-rate live-g-rate-sec)
+               0.0))
+         (define gas-rich-min-poor-unafford-heavy?
+           (and (>= supply-used SC2-ENDGAME-SUPPLY-PINCH-LO)
+                (< minerals SC2-ENDGAME-GAS-RICH-MAX-MINERALS)
+                (>= gas SC2-ENDGAME-GAS-RICH-MIN-GAS)
+                is-combat-unit-cand?
+                (not affordable-now?)
+                (>= (priority-candidate-min-cost c) 250))) ; physics: >= 250M mineral-heavy unit yields to gas-dense morphs
+         (define final-boosted-u
+           (cond
+             [(and (eq? cat 'expansion)
+                   (>= active-bases 2)
+                   (not under-attack?)
+                   (not under-early-rush-crisis?)
+                   (not early-rush-override-active?))
+              (compute-expansion-escrow-priority
+               boosted-u
+               #:race race
+               #:min-base-half-deplete-sec ws-min-half-deplete-sec
+               #:expiring-base-count ws-expiring-bases
+               #:depleting-bases ws-depleting-bases)]
+             [(not (= endgame-lagrangian-delta 0.0))
+              (max 10.0 (+ boosted-u endgame-lagrangian-delta))]
+             [else boosted-u]))
+         (define final-can-esc?
+           (and can-esc? (not gas-rich-min-poor-unafford-heavy?)))
+         (values final-boosted-u final-can-esc?)]))
          (cond
            [(wd-sym-on-cooldown? nsym)
             (struct-copy priority-candidate c
@@ -15559,6 +15766,7 @@
                            [(or eff-req-aa? eff-req-det? enemy-cap-air? enemy-cloaked-threat-active?) (min 3 (max 1 active-bases))]
                            [else 1])))]
         [(eq? csym 'missile-turret) (tcap? terran-missile-turret-cap)]
+        [(eq? csym 'sensor-tower) (tcap? (if (>= active-bases 4) 2 1))]
         [else #t]))
     (define unit-cap-ok?
       (and
@@ -15583,6 +15791,10 @@
          [(phoenix) (< (+ protoss-phoenix-cnt (hash-ref seen-unit-counts 'phoenix 0)) protoss-phoenix-cap)]
          [(raven) (ucap? 'raven (if (or eff-req-det? enemy-cloaked-threat-active? (>= active-bases 2)) 2 1))]
          [(warp-prism) (ucap? 'warp-prism protoss-warp-prism-cap)]
+         [(colossus) (ucap? 'colossus (if (>= (eu# 'viking-fighter) 5) 1 4))]
+         [(disruptor) (ucap? 'disruptor (if (eq? enemy-race 'Protoss) 4 3))]
+         [(mothership) (ucap? 'mothership 1)]
+         [(viper) (ucap? 'viper 4)]
          [(zealot)
           (and (not (and protoss-gas-rich-suppress-zealot? (< minerals 225))) ; physics: Stalker(125M) + Zealot(100M)
                (not protoss-anti-roach-hydra-suppress-zealot?)
@@ -16073,6 +16285,8 @@
          #:ready-bldg-counts ready-bldg-counts
          #:total-bldg-counts total-bldg-counts
          #:depleting-bases ws-depleting-bases
+         #:min-base-half-deplete-sec ws-min-half-deplete-sec
+         #:expiring-base-count ws-expiring-bases
          #:in-progress-tech-etas ws-in-progress-tech-etas
          #:active-escrow-gas-floor active-escrow-gas-floor-only)
         flow-report))
