@@ -2952,230 +2952,526 @@ def _svg_tile_grid_lines(ox: int, oy: int, cols: int, rows: int, tile: int) -> s
     for c in range(1, cols):
         x = ox + c * tile
         parts.append(
-            f'<line x1="{x}" y1="{oy}" x2="{x}" y2="{oy + h}" stroke="#EFEAE0" stroke-width="0.75" />'
+            f'<line x1="{x}" y1="{oy}" x2="{x}" y2="{oy + h}" stroke="#EFEAE0" stroke-width="0.7" />'
         )
     for r in range(1, rows):
         y = oy + r * tile
         parts.append(
-            f'<line x1="{ox}" y1="{y}" x2="{ox + w}" y2="{y}" stroke="#EFEAE0" stroke-width="0.75" />'
+            f'<line x1="{ox}" y1="{y}" x2="{ox + w}" y2="{y}" stroke="#EFEAE0" stroke-width="0.7" />'
         )
     return "\n  ".join(parts)
+
+
+def _svg_cliff_cells(
+    ox: int,
+    oy: int,
+    cols: int,
+    rows: int,
+    tile: int,
+    cells: List[Tuple[int, int]],
+) -> str:
+    """Render stepped integer-tile cliff faces with seamless fill and sharp outer edges."""
+    cell_set = {(c, r) for (c, r) in cells if 0 <= c < cols and 0 <= r < rows}
+    parts: List[str] = []
+    for c, r in sorted(cell_set):
+        x = ox + c * tile
+        y = oy + r * tile
+        parts.append(
+            f'<rect x="{x}" y="{y}" width="{tile + 0.35:.2f}" height="{tile + 0.35:.2f}" fill="#DED7C8" />'
+        )
+    for c, r in sorted(cell_set):
+        x = ox + c * tile
+        y = oy + r * tile
+        if (c, r - 1) not in cell_set and r > 0:
+            parts.append(f'<line x1="{x}" y1="{y}" x2="{x + tile}" y2="{y}" stroke="#9B9486" stroke-width="1.4" />')
+        if (c, r + 1) not in cell_set and r < rows - 1:
+            parts.append(f'<line x1="{x}" y1="{y + tile}" x2="{x + tile}" y2="{y + tile}" stroke="#9B9486" stroke-width="1.4" />')
+        if (c - 1, r) not in cell_set and c > 0:
+            parts.append(f'<line x1="{x}" y1="{y}" x2="{x}" y2="{y + tile}" stroke="#9B9486" stroke-width="1.4" />')
+        if (c + 1, r) not in cell_set and c < cols - 1:
+            parts.append(f'<line x1="{x + tile}" y1="{y}" x2="{x + tile}" y2="{y + tile}" stroke="#9B9486" stroke-width="1.4" />')
+    return "\n  ".join(parts)
+
+
+def _svg_tile_bldg(
+    ox: int,
+    oy: int,
+    tile: int,
+    c: int,
+    r: int,
+    wt: int,
+    ht: int,
+    fill: str,
+    stroke: str,
+    title: str,
+    sub: str = "",
+    *,
+    title_color: str = "#1F1F1D",
+    sub_color: str = "#5E5D59",
+    title_size: float = 8.4,
+    sub_size: float = 7.4,
+    dashed: bool = False,
+    inner_gate: bool = False,
+) -> str:
+    """Render an exact integer-tile SC2 structure box with crisp centered labels."""
+    x = ox + c * tile
+    y = oy + r * tile
+    w = wt * tile
+    h = ht * tile
+    cx = x + w / 2.0
+    cy = y + h / 2.0
+    dash_attr = ' stroke-dasharray="3.5,2.2"' if dashed else ""
+    sw = "1.45" if dashed else "1.7"
+    out = [
+        f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="3" fill="{fill}" stroke="{stroke}" stroke-width="{sw}"{dash_attr} />'
+    ]
+    if inner_gate:
+        out.append(
+            f'<rect x="{x + 3}" y="{y + 3}" width="{w - 6}" height="{h - 6}" rx="2" fill="none" stroke="{stroke}" stroke-width="0.9" stroke-dasharray="2.5,2" />'
+        )
+    if sub:
+        out.append(
+            f'<text x="{cx:.1f}" y="{cy - 2.2:.1f}" text-anchor="middle" fill="{title_color}" font-size="{title_size}" font-weight="700">{title}</text>'
+        )
+        out.append(
+            f'<text x="{cx:.1f}" y="{cy + 8.6:.1f}" text-anchor="middle" fill="{sub_color}" font-size="{sub_size}" font-weight="600">{sub}</text>'
+        )
+    else:
+        out.append(
+            f'<text x="{cx:.1f}" y="{cy + 3.0:.1f}" text-anchor="middle" fill="{title_color}" font-size="{title_size}" font-weight="700">{title}</text>'
+        )
+    return "\n  ".join(out)
 
 
 def _render_walling_blueprints_and_clips(
     staged_mp4_map: Optional[Dict[str, str]] = None,
     staged_poster_map: Optional[Dict[str, str]] = None,
 ) -> str:
-    """Render the 3 inline SVG tile-grid wall blueprints + 2-row 6-clip wall/punish showcase."""
+    """Render 6 pro SC2 tile-grid wall blueprints + 2-row 6-clip wall/punish showcase."""
     mp4_map = staged_mp4_map or {}
     poster_map = staged_poster_map or {}
 
-    grid_14x9 = _svg_tile_grid_lines(30, 38, 14, 9, 20)
-    grid_17x12 = _svg_tile_grid_lines(42, 38, 17, 12, 15)
+    # Main-ramp blueprints use 16x11 tiles at 18px (288x198, ox=36, oy=40).
+    # Natural-choke blueprints use 19x13 tiles at 15px (285x195, ox=37, oy=41).
+    grid_ramp = _svg_tile_grid_lines(36, 40, 16, 11, 18)
+    grid_nat = _svg_tile_grid_lines(37, 41, 19, 13, 15)
 
-    svg_terran_ramp = f"""<svg viewBox="0 0 340 272" width="100%" role="img" aria-label="Tile-grid diagram of Mothman's Terran main-ramp wall with two Supply Depots, a Barracks, and an interior east-side add-on pad" xmlns="http://www.w3.org/2000/svg" style="display:block;font-family:system-ui,-apple-system,sans-serif;">
-  <rect x="4" y="4" width="332" height="264" rx="10" fill="#FAF6F0" stroke="#DDD6C8" stroke-width="1.2" />
-  <text x="170" y="25" text-anchor="middle" fill="#1F1F1D" font-size="11.5" font-weight="700">Terran Main-Ramp Gate (3-Piece)</text>
-  {grid_14x9}
+    # ------------------------------------------------------------------
+    # 1. Terran Main Ramp: West-Facing Spawn (45-deg SW ramp, NE main)
+    # ------------------------------------------------------------------
+    t_west_cliffs = [
+        (2, 0), (3, 0), (4, 0),
+        (3, 1), (4, 1),
+        (4, 2),
+        (7, 7),
+        (7, 8), (8, 8),
+        (8, 9), (9, 9),
+        (9, 10), (10, 10),
+    ]
+    svg_terran_west = f"""<svg viewBox="0 0 360 288" width="100%" role="img" aria-label="45-degree tile-grid diagram of a west-facing Terran main-ramp wall with two Supply Depots, Barracks, and interior east-side add-on" xmlns="http://www.w3.org/2000/svg" style="display:block;font-family:system-ui,-apple-system,sans-serif;">
+  <defs>
+    <clipPath id="clip-wall-t-west"><rect x="36" y="40" width="288" height="198" /></clipPath>
+  </defs>
+  <rect x="4" y="4" width="352" height="280" rx="10" fill="#FAF6F0" stroke="#DDD6C8" stroke-width="1.2" />
+  <text x="150" y="25" text-anchor="middle" fill="#1F1F1D" font-size="11.2" font-weight="700">Terran Main Ramp: West-Facing</text>
+  <rect x="274" y="13" width="66" height="17" rx="4" fill="#EFECE2" stroke="#D5CCB9" stroke-width="0.9" />
+  <text x="307" y="24.5" text-anchor="middle" fill="#4E4C46" font-size="7.8" font-weight="700">East (+x) &#8594;</text>
+  {grid_ramp}
 
-  <!-- Ramp lane sloping uphill left to right -->
-  <rect x="30" y="78" width="120" height="80" fill="#F2ECE1" opacity="0.85" />
-  <line x1="90" y1="80" x2="90" y2="156" stroke="#D5CCB9" stroke-width="1" stroke-dasharray="2,3" />
-  <line x1="110" y1="80" x2="110" y2="156" stroke="#D5CCB9" stroke-width="1" stroke-dasharray="2,3" />
-  <text x="60" y="122" text-anchor="middle" fill="#767168" font-size="8.8" font-weight="700" letter-spacing="0.06em">RAMP</text>
-  <text x="262" y="53" text-anchor="middle" fill="#6E6B64" font-size="8.8" font-weight="600">Main Base</text>
+  <!-- Low-ground SW approach & 45-degree diagonal ramp slope -->
+  <polygon points="36,112 108,76 162,130 144,184 90,238 36,238" fill="#F2ECE1" opacity="0.88" clip-path="url(#clip-wall-t-west)" />
+  <g stroke="#D2C8B4" stroke-width="1.1" stroke-dasharray="3,2.5" clip-path="url(#clip-wall-t-west)">
+    <line x1="76" y1="130" x2="122" y2="176" />
+    <line x1="92" y1="114" x2="138" y2="160" />
+    <line x1="108" y1="98" x2="154" y2="144" />
+  </g>
+  <text x="76" y="198" text-anchor="middle" fill="#767168" font-size="8.2" font-weight="700" letter-spacing="0.05em">45&#176; RAMP</text>
+  <text x="76" y="210" text-anchor="middle" fill="#7D786E" font-size="7.4" font-weight="600">Low ground &#8599;</text>
+  <text x="275" y="56" text-anchor="middle" fill="#6E6B64" font-size="8.4" font-weight="700">Main Base (NE)</text>
 
-  <!-- Cliff edges framing the main ramp -->
-  <path d="M 30 38 H 190 V 58 H 110 V 78 H 30 Z" fill="#DED7C8" stroke="#9B9486" stroke-width="1.4" />
-  <path d="M 30 178 H 130 V 198 H 170 V 218 H 30 Z" fill="#DED7C8" stroke="#9B9486" stroke-width="1.4" />
-  <text x="72" y="52" text-anchor="middle" fill="#6D685E" font-size="8.2" font-weight="600">Cliff edge</text>
-  <text x="78" y="211" text-anchor="middle" fill="#6D685E" font-size="8.2" font-weight="600">Cliff edge</text>
+  {_svg_cliff_cells(36, 40, 16, 11, 18, t_west_cliffs)}
+  <text x="99" y="52" text-anchor="middle" fill="#6D685E" font-size="7.2" font-weight="600">Cliff</text>
+  <text x="216" y="231" text-anchor="middle" fill="#6D685E" font-size="7.2" font-weight="600">Cliff</text>
 
-  <!-- Top 2x2 Supply Depot (raise/lower gate) -->
-  <rect x="150" y="58" width="40" height="40" rx="3" fill="#E4F3E9" stroke="#2E6F4E" stroke-width="1.8" />
-  <rect x="154" y="62" width="32" height="32" rx="2" fill="none" stroke="#2E6F4E" stroke-width="0.9" stroke-dasharray="3,2" />
-  <text x="170" y="75" text-anchor="middle" fill="#1E4D35" font-size="8.8" font-weight="700">Depot</text>
-  <text x="170" y="88" text-anchor="middle" fill="#235B3D" font-size="8" font-weight="700">Gate</text>
+  <!-- 3-piece airtight diagonal wall: Depot Gate + Barracks + Depot -->
+  {_svg_tile_bldg(36, 40, 18, 5, 1, 2, 2, "#E4F3E9", "#2E6F4E", "Depot", "Gate", title_color="#1E4D35", sub_color="#235B3D", title_size=8.2, sub_size=7.4, inner_gate=True)}
+  {_svg_tile_bldg(36, 40, 18, 6, 3, 3, 3, "#DCE8F0", "#35556B", "Barracks", "3&#215;3", title_color="#243E50", sub_color="#4A6B82", title_size=9.0, sub_size=7.8)}
+  {_svg_tile_bldg(36, 40, 18, 8, 6, 2, 2, "#DCE8F0", "#4A6B82", "Depot", "2&#215;2", title_color="#243E50", sub_color="#4A6B82", title_size=8.2, sub_size=7.4)}
 
-  <!-- Center 3x3 Barracks -->
-  <rect x="150" y="98" width="60" height="60" rx="3" fill="#DCE8F0" stroke="#35556B" stroke-width="1.8" />
-  <text x="180" y="125" text-anchor="middle" fill="#243E50" font-size="9.6" font-weight="700">Barracks</text>
-  <text x="180" y="139" text-anchor="middle" fill="#4A6B82" font-size="8.4" font-weight="600">3&#215;3</text>
+  <!-- East (+x) 2x2 Add-on sits safely INSIDE NE main base -->
+  {_svg_tile_bldg(36, 40, 18, 9, 4, 2, 2, "#EEF6F1", "#2E6F4E", "Add-on", "Safe +x", title_color="#1E4D35", sub_color="#2E6F4E", title_size=7.8, sub_size=7.0, dashed=True)}
 
-  <!-- Interior east-side 2x2 Add-on pad -->
-  <rect x="210" y="118" width="40" height="40" rx="3" fill="#EEF6F1" stroke="#2E6F4E" stroke-width="1.5" stroke-dasharray="4,2.5" />
-  <text x="230" y="135" text-anchor="middle" fill="#235B3D" font-size="8.4" font-weight="700">Add-on</text>
-  <text x="230" y="147" text-anchor="middle" fill="#2E6F4E" font-size="7.8" font-weight="600">Inside</text>
+  <!-- Zerglings blocked on low ground vs Marines on high ground -->
+  <circle cx="110" cy="140" r="4.4" fill="#C4633E" stroke="#8C3D20" stroke-width="1" />
+  <circle cx="122" cy="154" r="4.4" fill="#C4633E" stroke="#8C3D20" stroke-width="1" />
+  <circle cx="134" cy="168" r="4.4" fill="#C4633E" stroke="#8C3D20" stroke-width="1" />
+  <line x1="126" y1="112" x2="174" y2="160" stroke="#B43C2E" stroke-width="1.9" stroke-dasharray="3.5,2" />
 
-  <!-- Bottom 2x2 Supply Depot -->
-  <rect x="130" y="158" width="40" height="40" rx="3" fill="#DCE8F0" stroke="#4A6B82" stroke-width="1.8" />
-  <text x="150" y="176" text-anchor="middle" fill="#243E50" font-size="8.8" font-weight="700">Depot</text>
-  <text x="150" y="189" text-anchor="middle" fill="#4A6B82" font-size="8.2" font-weight="600">2&#215;2</text>
+  <circle cx="252" cy="84" r="4.4" fill="#35556B" stroke="#1E3444" stroke-width="1" />
+  <circle cx="268" cy="92" r="4.4" fill="#35556B" stroke="#1E3444" stroke-width="1" />
+  <circle cx="282" cy="82" r="4.4" fill="#35556B" stroke="#1E3444" stroke-width="1" />
+  <text x="268" y="108" text-anchor="middle" fill="#35556B" font-size="7.8" font-weight="600">Marines</text>
 
-  <!-- Blocked attackers outside vs Marines behind the high-ground wall -->
-  <circle cx="112" cy="108" r="4.8" fill="#C4633E" stroke="#8C3D20" stroke-width="1" />
-  <circle cx="122" cy="126" r="4.8" fill="#C4633E" stroke="#8C3D20" stroke-width="1" />
-  <circle cx="110" cy="142" r="4.8" fill="#C4633E" stroke="#8C3D20" stroke-width="1" />
-  <line x1="144" y1="100" x2="144" y2="154" stroke="#B43C2E" stroke-width="2" stroke-dasharray="4,2" />
-
-  <circle cx="242" cy="76" r="4.8" fill="#35556B" stroke="#1E3444" stroke-width="1" />
-  <circle cx="258" cy="84" r="4.8" fill="#35556B" stroke="#1E3444" stroke-width="1" />
-  <circle cx="272" cy="74" r="4.8" fill="#35556B" stroke="#1E3444" stroke-width="1" />
-  <text x="258" y="100" text-anchor="middle" fill="#35556B" font-size="8.2" font-weight="600">Marines</text>
-
-  <!-- Bottom summary pill -->
-  <rect x="18" y="230" width="304" height="26" rx="6" fill="#E6EEF4" stroke="#BACEDB" stroke-width="1" />
-  <text x="170" y="247" text-anchor="middle" fill="#243E50" font-size="9.6" font-weight="700">Sealed to Zerglings &#183; Front Depot lowers for troops</text>
+  <rect x="18" y="248" width="324" height="26" rx="6" fill="#E6EEF4" stroke="#BACEDB" stroke-width="1" />
+  <text x="180" y="264.5" text-anchor="middle" fill="#243E50" font-size="9.0" font-weight="700">Bare 3-piece seal &#183; East (+x) add-on tucked safely inside</text>
 </svg>"""
 
-    svg_protoss_ramp = f"""<svg viewBox="0 0 340 272" width="100%" role="img" aria-label="Tile-grid diagram of Mothman's Protoss main-ramp wall with Gateway, Cybernetics Core, one-tile doorway, and interior Pylon power field" xmlns="http://www.w3.org/2000/svg" style="display:block;font-family:system-ui,-apple-system,sans-serif;">
+    # ------------------------------------------------------------------
+    # 2. Terran Main Ramp: East-Facing Spawn (45-deg SE ramp, NW main)
+    # ------------------------------------------------------------------
+    t_east_cliffs = [
+        (11, 0), (12, 0), (13, 0),
+        (11, 1), (12, 1),
+        (11, 2),
+        (7, 8), (6, 8),
+        (6, 9), (5, 9),
+        (5, 10), (4, 10),
+    ]
+    svg_terran_east = f"""<svg viewBox="0 0 360 288" width="100%" role="img" aria-label="45-degree tile-grid diagram of an east-facing Terran main-ramp wall showing why SC2 east-only add-ons stay off the exposed ramp face and swap from an interior Barracks" xmlns="http://www.w3.org/2000/svg" style="display:block;font-family:system-ui,-apple-system,sans-serif;">
   <defs>
-    <clipPath id="clip-wall-p-ramp"><rect x="30" y="38" width="280" height="180" /></clipPath>
+    <clipPath id="clip-wall-t-east"><rect x="36" y="40" width="288" height="198" /></clipPath>
   </defs>
-  <rect x="4" y="4" width="332" height="264" rx="10" fill="#FAF6F0" stroke="#DDD6C8" stroke-width="1.2" />
-  <text x="170" y="25" text-anchor="middle" fill="#1F1F1D" font-size="11.5" font-weight="700">Protoss Main-Ramp Wall (1-Tile Door)</text>
-  {grid_14x9}
+  <rect x="4" y="4" width="352" height="280" rx="10" fill="#FAF6F0" stroke="#DDD6C8" stroke-width="1.2" />
+  <text x="150" y="25" text-anchor="middle" fill="#1F1F1D" font-size="11.2" font-weight="700">Terran Main Ramp: East-Facing</text>
+  <rect x="274" y="13" width="66" height="17" rx="4" fill="#EFECE2" stroke="#D5CCB9" stroke-width="0.9" />
+  <text x="307" y="24.5" text-anchor="middle" fill="#4E4C46" font-size="7.8" font-weight="700">East (+x) &#8594;</text>
+  {grid_ramp}
 
-  <!-- Ramp lane -->
-  <rect x="30" y="58" width="120" height="140" fill="#F2ECE1" opacity="0.82" />
-  <line x1="90" y1="62" x2="90" y2="194" stroke="#D5CCB9" stroke-width="1" stroke-dasharray="2,3" />
-  <line x1="110" y1="62" x2="110" y2="194" stroke="#D5CCB9" stroke-width="1" stroke-dasharray="2,3" />
-  <text x="60" y="131" text-anchor="middle" fill="#767168" font-size="8.8" font-weight="700" letter-spacing="0.06em">RAMP</text>
-  <text x="262" y="53" text-anchor="middle" fill="#6E6B64" font-size="8.8" font-weight="600">Main Base</text>
+  <!-- Low-ground SE approach & 45-degree diagonal ramp slope -->
+  <polygon points="324,112 252,76 180,148 162,184 216,238 324,238" fill="#F2ECE1" opacity="0.88" clip-path="url(#clip-wall-t-east)" />
+  <g stroke="#D2C8B4" stroke-width="1.1" stroke-dasharray="3,2.5" clip-path="url(#clip-wall-t-east)">
+    <line x1="274" y1="126" x2="226" y2="174" />
+    <line x1="258" y1="110" x2="210" y2="158" />
+    <line x1="242" y1="94" x2="194" y2="142" />
+  </g>
+  <text x="282" y="202" text-anchor="middle" fill="#767168" font-size="8.2" font-weight="700" letter-spacing="0.05em">45&#176; RAMP</text>
+  <text x="282" y="214" text-anchor="middle" fill="#7D786E" font-size="7.4" font-weight="600">&#8598; High ground</text>
+  <text x="86" y="56" text-anchor="middle" fill="#6E6B64" font-size="8.4" font-weight="700">Main Base (NW)</text>
 
-  <!-- 6.5-tile interior Pylon power field -->
-  <circle cx="250" cy="118" r="126" fill="rgba(59,119,168,0.08)" stroke="#4A87BA" stroke-width="1.35" stroke-dasharray="4,3" clip-path="url(#clip-wall-p-ramp)" />
+  {_svg_cliff_cells(36, 40, 16, 11, 18, t_east_cliffs)}
+  <text x="261" y="52" text-anchor="middle" fill="#6D685E" font-size="7.2" font-weight="600">Cliff</text>
+  <text x="126" y="231" text-anchor="middle" fill="#6D685E" font-size="7.2" font-weight="600">Cliff</text>
 
-  <!-- Cliff edges -->
-  <rect x="30" y="38" width="180" height="20" fill="#DED7C8" stroke="#9B9486" stroke-width="1.4" />
-  <rect x="30" y="198" width="180" height="20" fill="#DED7C8" stroke="#9B9486" stroke-width="1.4" />
-  <text x="86" y="51" text-anchor="middle" fill="#6D685E" font-size="8.2" font-weight="600">Cliff edge</text>
-  <text x="86" y="211" text-anchor="middle" fill="#6D685E" font-size="8.2" font-weight="600">Cliff edge</text>
+  <!-- Bare 3-piece airtight diagonal wall: Depot Gate + Barracks + Depot -->
+  {_svg_tile_bldg(36, 40, 18, 9, 1, 2, 2, "#E4F3E9", "#2E6F4E", "Depot", "Gate", title_color="#1E4D35", sub_color="#235B3D", title_size=8.2, sub_size=7.4, inner_gate=True)}
+  {_svg_tile_bldg(36, 40, 18, 7, 3, 3, 3, "#DCE8F0", "#35556B", "Barracks", "Bare 3&#215;3", title_color="#243E50", sub_color="#4A6B82", title_size=8.8, sub_size=7.4)}
+  {_svg_tile_bldg(36, 40, 18, 6, 6, 2, 2, "#DCE8F0", "#4A6B82", "Depot", "2&#215;2", title_color="#243E50", sub_color="#4A6B82", title_size=8.2, sub_size=7.4)}
 
-  <!-- Top 3x3 Gateway -->
-  <rect x="150" y="58" width="60" height="60" rx="3" fill="#FAF1DC" stroke="#B57C2A" stroke-width="1.8" />
-  <text x="180" y="85" text-anchor="middle" fill="#6E470D" font-size="9.6" font-weight="700">Gateway</text>
-  <text x="180" y="99" text-anchor="middle" fill="#9A6820" font-size="8.4" font-weight="600">3&#215;3</text>
+  <!-- Exposed +x Add-on Warning Ghost on OUTSIDE ramp face -->
+  {_svg_tile_bldg(36, 40, 18, 10, 4, 2, 2, "#FBECE8", "#B43C2E", "No +x!", "400 HP", title_color="#9A2C20", sub_color="#B43C2E", title_size=7.8, sub_size=7.0, dashed=True)}
+  <line x1="219" y1="115" x2="249" y2="145" stroke="#B43C2E" stroke-width="1.2" opacity="0.5" />
+  <line x1="249" y1="115" x2="219" y2="145" stroke="#B43C2E" stroke-width="1.2" opacity="0.5" />
 
-  <!-- 1-Tile Doorway with Hold Position Zealot / emergency plug -->
-  <rect x="150" y="118" width="20" height="20" fill="#E4F3E9" stroke="#2E6F4E" stroke-width="1.4" stroke-dasharray="3,2" />
-  <circle cx="160" cy="128" r="5.6" fill="#C4633E" stroke="#8C3D20" stroke-width="1.1" />
-  <text x="175" y="131" fill="#235B3D" font-size="8.4" font-weight="700">1t door</text>
+  <!-- Interior swap Barracks + safe +x Add-on deep inside NW main -->
+  {_svg_tile_bldg(36, 40, 18, 1, 2, 3, 3, "#EBF1F6", "#4A6B82", "Interior", "Barracks", title_color="#243E50", sub_color="#4A6B82", title_size=8.0, sub_size=7.4)}
+  {_svg_tile_bldg(36, 40, 18, 4, 3, 2, 2, "#EEF6F1", "#2E6F4E", "Swap", "Add-on", title_color="#1E4D35", sub_color="#2E6F4E", title_size=7.8, sub_size=7.0, dashed=True)}
+  <text x="90" y="143" text-anchor="middle" fill="#235B3D" font-size="7.4" font-weight="700">Safe +x inside</text>
 
-  <!-- Bottom 3x3 Cybernetics Core -->
-  <rect x="150" y="138" width="60" height="60" rx="3" fill="#FAF1DC" stroke="#B57C2A" stroke-width="1.8" />
-  <text x="180" y="165" text-anchor="middle" fill="#6E470D" font-size="9.3" font-weight="700">Cyber Core</text>
-  <text x="180" y="179" text-anchor="middle" fill="#9A6820" font-size="8.4" font-weight="600">3&#215;3</text>
+  <!-- Attackers outside SE ramp -->
+  <circle cx="242" cy="176" r="4.4" fill="#C4633E" stroke="#8C3D20" stroke-width="1" />
+  <circle cx="256" cy="162" r="4.4" fill="#C4633E" stroke="#8C3D20" stroke-width="1" />
+  <circle cx="270" cy="148" r="4.4" fill="#C4633E" stroke="#8C3D20" stroke-width="1" />
 
-  <!-- Rear Interior 2x2 Pylon -->
-  <rect x="230" y="98" width="40" height="40" rx="3" fill="#E2EEF8" stroke="#3B77A8" stroke-width="1.8" />
-  <text x="250" y="116" text-anchor="middle" fill="#244F74" font-size="8.8" font-weight="700">Pylon</text>
-  <text x="250" y="129" text-anchor="middle" fill="#3B77A8" font-size="8" font-weight="600">2&#215;2</text>
-  <text x="256" y="153" text-anchor="middle" fill="#3B77A8" font-size="8.2" font-weight="600">6.5t power</text>
-  <text x="256" y="182" text-anchor="middle" fill="#8C3D20" font-size="8" font-weight="600">Cancelable plug</text>
-  <text x="256" y="193" text-anchor="middle" fill="#8C3D20" font-size="8" font-weight="600">if rushed</text>
-
-  <!-- Blocked attackers outside -->
-  <circle cx="114" cy="112" r="4.6" fill="#4A6B82" stroke="#243E50" stroke-width="1" />
-  <circle cx="124" cy="128" r="4.6" fill="#4A6B82" stroke="#243E50" stroke-width="1" />
-  <circle cx="114" cy="144" r="4.6" fill="#4A6B82" stroke="#243E50" stroke-width="1" />
-
-  <!-- Bottom summary pill -->
-  <rect x="18" y="230" width="304" height="26" rx="6" fill="#FAF1DC" stroke="#DFC48C" stroke-width="1" />
-  <text x="170" y="247" text-anchor="middle" fill="#6E470D" font-size="9.6" font-weight="700">1-tile unit door &#183; Protected rear Pylon (6.5t field)</text>
+  <rect x="18" y="248" width="324" height="26" rx="6" fill="#FBECE8" stroke="#E0B6AC" stroke-width="1" />
+  <text x="180" y="264.5" text-anchor="middle" fill="#8C2B20" font-size="9.0" font-weight="700">Bare 3-piece seal &#183; Swap add-on off interior Barracks</text>
 </svg>"""
 
-    svg_protoss_nat = f"""<svg viewBox="0 0 340 272" width="100%" role="img" aria-label="Tile-grid diagram of Mothman's Protoss natural-choke wall with three 3x3 structures, interior Pylon, reserved doorway corridor, Hold Position Zealot, and natural Nexus" xmlns="http://www.w3.org/2000/svg" style="display:block;font-family:system-ui,-apple-system,sans-serif;">
+    # ------------------------------------------------------------------
+    # 3. Terran Natural Wall (TvZ): 5x5 CC + Bunker + 2x Supply Depots
+    # ------------------------------------------------------------------
+    t_nat_cliffs = (
+        [(c, 0) for c in range(0, 9)]
+        + [(c, 1) for c in range(0, 5)]
+        + [(c, 2) for c in range(0, 3)]
+        + [(c, 11) for c in range(0, 12)]
+        + [(c, 12) for c in range(0, 12)]
+        + [(0, 10), (1, 10), (2, 10), (3, 10)]
+    )
+    svg_terran_nat = f"""<svg viewBox="0 0 360 288" width="100%" role="img" aria-label="Tile-grid diagram of a TvZ Terran natural choke wall built with a 5x5 Natural Command Center, 3x3 Bunker, and two 2x2 Supply Depots" xmlns="http://www.w3.org/2000/svg" style="display:block;font-family:system-ui,-apple-system,sans-serif;">
   <defs>
-    <clipPath id="clip-wall-p-nat"><rect x="42" y="38" width="255" height="180" /></clipPath>
+    <clipPath id="clip-wall-t-nat"><rect x="37" y="41" width="285" height="195" /></clipPath>
   </defs>
-  <rect x="4" y="4" width="332" height="264" rx="10" fill="#FAF6F0" stroke="#DDD6C8" stroke-width="1.2" />
-  <text x="170" y="25" text-anchor="middle" fill="#1F1F1D" font-size="11.5" font-weight="700">Protoss Natural-Choke Wall (Wide)</text>
-  {grid_17x12}
+  <rect x="4" y="4" width="352" height="280" rx="10" fill="#FAF6F0" stroke="#DDD6C8" stroke-width="1.2" />
+  <text x="180" y="26" text-anchor="middle" fill="#1F1F1D" font-size="11.2" font-weight="700">Terran Natural Wall (TvZ)</text>
+  {grid_nat}
 
-  <!-- 6.5-tile Pylon power circle covering all 3 front wall buildings -->
-  <circle cx="177" cy="113" r="97.5" fill="rgba(59,119,168,0.08)" stroke="#4A87BA" stroke-width="1.3" stroke-dasharray="4,3" clip-path="url(#clip-wall-p-nat)" />
+  <!-- Bunker 6-tile firing arc covering outside choke -->
+  <circle cx="134.5" cy="108.5" r="88" fill="rgba(53,85,107,0.07)" stroke="#4A6B82" stroke-width="1.2" stroke-dasharray="4,3" clip-path="url(#clip-wall-t-nat)" />
 
-  <!-- Reserved permanent doorway corridor (zero self-traps) -->
-  <rect x="117" y="135" width="88" height="31" rx="3" fill="rgba(46,111,78,0.13)" stroke="#2E6F4E" stroke-width="1.1" stroke-dasharray="3,2.5" />
-  <text x="161" y="153" text-anchor="middle" fill="#235B3D" font-size="8.2" font-weight="700">Door corridor</text>
+  {_svg_cliff_cells(37, 41, 19, 13, 15, t_nat_cliffs)}
+  <text x="82" y="51.5" text-anchor="middle" fill="#6D685E" font-size="7.2" font-weight="600">Choke cliff</text>
+  <text x="82" y="226" text-anchor="middle" fill="#6D685E" font-size="7.2" font-weight="600">Choke cliff</text>
+  <text x="64" y="102" text-anchor="middle" fill="#767168" font-size="7.6" font-weight="700" letter-spacing="0.04em">OUTSIDE</text>
 
-  <!-- Top & bottom choke cliffs -->
-  <rect x="42" y="38" width="105" height="15" fill="#DED7C8" stroke="#9B9486" stroke-width="1.3" />
-  <rect x="42" y="203" width="105" height="15" fill="#DED7C8" stroke="#9B9486" stroke-width="1.3" />
-  <text x="68" y="72" text-anchor="middle" fill="#767168" font-size="8.2" font-weight="700" letter-spacing="0.05em">OUTSIDE</text>
+  <!-- Airtight Natural Wall: Depot Gate + 3x3 Bunker + Depot + 5x5 Natural CC -->
+  {_svg_tile_bldg(37, 41, 15, 6, 1, 2, 2, "#E4F3E9", "#2E6F4E", "Depot", "Gate", title_color="#1E4D35", sub_color="#235B3D", title_size=7.6, sub_size=6.8, inner_gate=True)}
+  {_svg_tile_bldg(37, 41, 15, 5, 3, 3, 3, "#D6E3EC", "#2B4B61", "Bunker", "3&#215;3", title_color="#1D3648", sub_color="#35556B", title_size=8.4, sub_size=7.2)}
+  {_svg_tile_bldg(37, 41, 15, 7, 6, 2, 2, "#DCE8F0", "#4A6B82", "Depot", "2&#215;2", title_color="#243E50", sub_color="#4A6B82", title_size=7.6, sub_size=6.8)}
+  {_svg_tile_bldg(37, 41, 15, 9, 6, 5, 5, "#CEE0EC", "#2B4B61", "Natural CC", "5&#215;5", title_color="#1D3648", sub_color="#35556B", title_size=9.0, sub_size=7.8)}
 
-  <!-- 3 front 3x3 structures spanning wide natural choke -->
-  <rect x="102" y="53" width="45" height="45" rx="3" fill="#FAF1DC" stroke="#B57C2A" stroke-width="1.7" />
-  <text x="124.5" y="74" text-anchor="middle" fill="#6E470D" font-size="8.6" font-weight="700">Gateway</text>
-  <text x="124.5" y="86" text-anchor="middle" fill="#9A6820" font-size="7.8" font-weight="600">3&#215;3</text>
+  <!-- Natural mineral line behind CC -->
+  <rect x="292" y="114" width="9" height="12" rx="2" fill="#4A87BA" />
+  <rect x="292" y="132" width="9" height="12" rx="2" fill="#4A87BA" />
+  <rect x="292" y="150" width="9" height="12" rx="2" fill="#4A87BA" />
+  <rect x="292" y="168" width="9" height="12" rx="2" fill="#4A87BA" />
+  <rect x="292" y="186" width="9" height="12" rx="2" fill="#4A87BA" />
+  <text x="296" y="106" text-anchor="middle" fill="#3B77A8" font-size="7.2" font-weight="600">Minerals</text>
 
-  <rect x="87" y="98" width="45" height="45" rx="3" fill="#FAF1DC" stroke="#B57C2A" stroke-width="1.7" />
-  <text x="109.5" y="119" text-anchor="middle" fill="#6E470D" font-size="8.6" font-weight="700">Cyber</text>
-  <text x="109.5" y="131" text-anchor="middle" fill="#6E470D" font-size="8.6" font-weight="700">Core</text>
+  <!-- Repairing SCVs behind Bunker -->
+  <circle cx="174" cy="100" r="4.0" fill="#2E6F4E" stroke="#1B4630" stroke-width="1" />
+  <circle cx="182" cy="114" r="4.0" fill="#2E6F4E" stroke="#1B4630" stroke-width="1" />
+  <text x="218" y="99" text-anchor="middle" fill="#235B3D" font-size="7.6" font-weight="700">SCV repair</text>
+  <text x="218" y="110" text-anchor="middle" fill="#4A6B82" font-size="7.2" font-weight="600">6t Bunker arc</text>
 
-  <!-- 1-tile door + Hold Position Zealot -->
-  <rect x="102" y="143" width="15" height="15" fill="#E4F3E9" stroke="#2E6F4E" stroke-width="1.3" />
-  <circle cx="109.5" cy="150.5" r="5" fill="#C4633E" stroke="#8C3D20" stroke-width="1.1" />
+  <!-- Blocked Ling/Bane/Hellion runby outside -->
+  <circle cx="80" cy="118" r="4.0" fill="#C4633E" stroke="#8C3D20" stroke-width="0.9" />
+  <circle cx="92" cy="130" r="4.0" fill="#C4633E" stroke="#8C3D20" stroke-width="0.9" />
+  <circle cx="76" cy="141" r="4.0" fill="#C4633E" stroke="#8C3D20" stroke-width="0.9" />
+  <circle cx="94" cy="150" r="4.0" fill="#C4633E" stroke="#8C3D20" stroke-width="0.9" />
+  <text x="74" y="168" text-anchor="middle" fill="#8C3D20" font-size="7.2" font-weight="600">Ling/Bane</text>
+  <text x="74" y="178" text-anchor="middle" fill="#8C3D20" font-size="7.2" font-weight="600">stopped</text>
 
-  <rect x="102" y="158" width="45" height="45" rx="3" fill="#FAF1DC" stroke="#B57C2A" stroke-width="1.7" />
-  <text x="124.5" y="179" text-anchor="middle" fill="#6E470D" font-size="8.6" font-weight="700">Gateway</text>
-  <text x="124.5" y="191" text-anchor="middle" fill="#9A6820" font-size="7.8" font-weight="600">3&#215;3</text>
+  <rect x="18" y="248" width="324" height="26" rx="6" fill="#E6EEF4" stroke="#BACEDB" stroke-width="1" />
+  <text x="180" y="264.5" text-anchor="middle" fill="#243E50" font-size="9.0" font-weight="700">5&#215;5 CC + Bunker + 2 Depots &#183; SCV repair behind wall</text>
+</svg>"""
 
-  <!-- Interior 2x2 Pylon -->
-  <rect x="162" y="98" width="30" height="30" rx="3" fill="#E2EEF8" stroke="#3B77A8" stroke-width="1.7" />
-  <text x="177" y="116" text-anchor="middle" fill="#244F74" font-size="8.2" font-weight="700">Pylon</text>
-  <text x="177" y="91" text-anchor="middle" fill="#3B77A8" font-size="8" font-weight="600">6.5t field</text>
+    # ------------------------------------------------------------------
+    # 4. Protoss Natural Wall (PvZ): GW + Cyber + Nexus + Corner 1t Door
+    # ------------------------------------------------------------------
+    p_nat_cliffs = (
+        [(c, 0) for c in range(0, 9)]
+        + [(c, 1) for c in range(0, 4)]
+        + [(c, 2) for c in range(0, 3)]
+        + [(c, 8) for c in range(0, 8)]
+        + [(c, 9) for c in range(0, 8)]
+        + [(c, 10) for c in range(0, 8)]
+        + [(c, 11) for c in range(0, 8)]
+        + [(c, 12) for c in range(0, 8)]
+    )
+    svg_protoss_nat = f"""<svg viewBox="0 0 360 288" width="100%" role="img" aria-label="Tile-grid diagram of a PvZ Protoss natural wall with Gateway, Cybernetics Core, Natural Nexus, corner one-tile Zealot door, Shield Battery, two deep Pylons, and dotted emergency plug" xmlns="http://www.w3.org/2000/svg" style="display:block;font-family:system-ui,-apple-system,sans-serif;">
+  <defs>
+    <clipPath id="clip-wall-p-nat"><rect x="37" y="41" width="285" height="195" /></clipPath>
+  </defs>
+  <rect x="4" y="4" width="352" height="280" rx="10" fill="#FAF6F0" stroke="#DDD6C8" stroke-width="1.2" />
+  <text x="180" y="26" text-anchor="middle" fill="#1F1F1D" font-size="11.2" font-weight="700">Protoss Natural Wall (PvZ)</text>
+  {grid_nat}
 
-  <!-- Natural 5x5 Nexus + Mineral Patches -->
-  <rect x="207" y="83" width="75" height="75" rx="4" fill="#F4E4BE" stroke="#A36B1E" stroke-width="1.8" />
-  <text x="244.5" y="117" text-anchor="middle" fill="#5D3B09" font-size="9.5" font-weight="700">Natural</text>
-  <text x="244.5" y="131" text-anchor="middle" fill="#7C5214" font-size="8.4" font-weight="600">Nexus 5&#215;5</text>
+  <!-- Dual 6.5-tile Pylon power fields (anti-Artosis redundancy) -->
+  <circle cx="187" cy="101" r="97.5" fill="rgba(59,119,168,0.07)" stroke="#4A87BA" stroke-width="1.2" stroke-dasharray="4,3" clip-path="url(#clip-wall-p-nat)" />
+  <circle cx="217" cy="71" r="97.5" fill="none" stroke="#6B9DC8" stroke-width="1.0" stroke-dasharray="2.5,3" clip-path="url(#clip-wall-p-nat)" />
 
-  <rect x="285" y="87" width="9" height="11" rx="2" fill="#4A87BA" />
-  <rect x="285" y="105" width="9" height="11" rx="2" fill="#4A87BA" />
-  <rect x="285" y="123" width="9" height="11" rx="2" fill="#4A87BA" />
-  <rect x="285" y="141" width="9" height="11" rx="2" fill="#4A87BA" />
+  {_svg_cliff_cells(37, 41, 19, 13, 15, p_nat_cliffs)}
+  <text x="82" y="51.5" text-anchor="middle" fill="#6D685E" font-size="7.2" font-weight="600">Choke cliff</text>
+  <text x="95" y="196" text-anchor="middle" fill="#6D685E" font-size="7.4" font-weight="600">Choke cliff</text>
 
-  <!-- Zerglings held outside -->
-  <circle cx="66" cy="138" r="4" fill="#C4633E" stroke="#8C3D20" stroke-width="0.9" />
-  <circle cx="76" cy="151" r="4" fill="#C4633E" stroke="#8C3D20" stroke-width="0.9" />
-  <circle cx="66" cy="164" r="4" fill="#C4633E" stroke="#8C3D20" stroke-width="0.9" />
-  <circle cx="84" cy="159" r="4" fill="#C4633E" stroke="#8C3D20" stroke-width="0.9" />
-  <text x="69" y="182" text-anchor="middle" fill="#8C3D20" font-size="7.8" font-weight="600">Zealot</text>
-  <text x="69" y="192" text-anchor="middle" fill="#8C3D20" font-size="7.8" font-weight="600">1t door</text>
+  <!-- Wall: Gateway (3x3) + Cyber Core (3x3) + Natural Nexus (5x5) -->
+  {_svg_tile_bldg(37, 41, 15, 5, 1, 3, 3, "#FAF1DC", "#B57C2A", "Gateway", "3&#215;3", title_color="#6E470D", sub_color="#9A6820", title_size=8.2, sub_size=7.2)}
+  {_svg_tile_bldg(37, 41, 15, 6, 4, 3, 3, "#FAF1DC", "#B57C2A", "Cyber", "Core", title_color="#6E470D", sub_color="#6E470D", title_size=8.2, sub_size=8.0)}
+  {_svg_tile_bldg(37, 41, 15, 8, 8, 5, 5, "#F4E4BE", "#A36B1E", "Natural", "Nexus 5&#215;5", title_color="#5D3B09", sub_color="#7C5214", title_size=8.8, sub_size=7.6)}
 
-  <!-- Bottom summary pill -->
-  <rect x="18" y="230" width="304" height="26" rx="6" fill="#E4F3E9" stroke="#B4D7BF" stroke-width="1" />
-  <text x="170" y="247" text-anchor="middle" fill="#235B3D" font-size="9.6" font-weight="700">Reserved corridor &#183; Zero self-traps &#183; Zealot plug</text>
+  <!-- 1-Tile Zealot Hold Position Door tucked at Nexus NW corner -->
+  <rect x="157" y="146" width="15" height="15" fill="#E4F3E9" stroke="#2E6F4E" stroke-width="1.4" />
+  <circle cx="164.5" cy="153.5" r="4.8" fill="#C4633E" stroke="#8C3D20" stroke-width="1.1" />
+
+  <!-- Dotted 2nd-layer emergency plug directly behind 1-tile door -->
+  {_svg_tile_bldg(37, 41, 15, 9, 6, 2, 2, "#FBECE8", "#B43C2E", "2nd", "Plug", title_color="#9A2C20", sub_color="#B43C2E", title_size=7.2, sub_size=6.8, dashed=True)}
+
+  <!-- Shield Battery directly behind gap + Deep Pylon #1 + Backup Pylon #2 -->
+  {_svg_tile_bldg(37, 41, 15, 11, 5, 2, 2, "#D4E8F6", "#286494", "Battery", "2&#215;2", title_color="#1D4B70", sub_color="#286494", title_size=7.4, sub_size=6.8)}
+  {_svg_tile_bldg(37, 41, 15, 9, 3, 2, 2, "#E2EEF8", "#3B77A8", "Pylon", "#1", title_color="#244F74", sub_color="#3B77A8", title_size=7.4, sub_size=6.8)}
+  {_svg_tile_bldg(37, 41, 15, 11, 1, 2, 2, "#E2EEF8", "#3B77A8", "Pylon", "#2", title_color="#244F74", sub_color="#3B77A8", title_size=7.4, sub_size=6.8)}
+  <text x="275" y="70" text-anchor="middle" fill="#3B77A8" font-size="7.2" font-weight="600">Anti-Artosis</text>
+  <text x="275" y="80" text-anchor="middle" fill="#3B77A8" font-size="7.2" font-weight="600">6.5t backup</text>
+
+  <!-- Natural mineral line -->
+  <rect x="292" y="144" width="9" height="12" rx="2" fill="#4A87BA" />
+  <rect x="292" y="162" width="9" height="12" rx="2" fill="#4A87BA" />
+  <rect x="292" y="180" width="9" height="12" rx="2" fill="#4A87BA" />
+  <rect x="292" y="198" width="9" height="12" rx="2" fill="#4A87BA" />
+  <rect x="292" y="216" width="9" height="12" rx="2" fill="#4A87BA" />
+  <text x="294" y="136" text-anchor="middle" fill="#3B77A8" font-size="7.2" font-weight="600">Minerals</text>
+
+  <!-- At most 2 Zerglings can bite Hold Position Zealot at Nexus corner -->
+  <circle cx="147" cy="150" r="3.6" fill="#C4633E" stroke="#8C3D20" stroke-width="0.9" />
+  <circle cx="147" cy="157" r="3.6" fill="#C4633E" stroke="#8C3D20" stroke-width="0.9" />
+  <circle cx="131" cy="153" r="3.6" fill="#C4633E" stroke="#8C3D20" stroke-width="0.9" opacity="0.7" />
+  <text x="74" y="130" text-anchor="middle" fill="#235B3D" font-size="7.4" font-weight="700">1t Zealot door</text>
+  <text x="74" y="141" text-anchor="middle" fill="#8C3D20" font-size="7.2" font-weight="600">Max 2 Lings hit</text>
+
+  <rect x="18" y="248" width="324" height="26" rx="6" fill="#FAF1DC" stroke="#DFC48C" stroke-width="1" />
+  <text x="180" y="264.5" text-anchor="middle" fill="#6E470D" font-size="9.0" font-weight="700">Corner 1t Zealot door (&#8804;2 Lings) &#183; Dual Pylons &#183; Battery</text>
+</svg>"""
+
+    # ------------------------------------------------------------------
+    # 5. Protoss Main Ramp (PvP / PvT / vs. Random): 45-deg top-corner door
+    # ------------------------------------------------------------------
+    p_ramp_cliffs = [
+        (2, 0), (3, 0), (4, 0),
+        (3, 1), (4, 1),
+        (4, 2),
+        (6, 7),
+        (7, 8), (8, 8),
+        (8, 9), (9, 9),
+        (9, 10), (10, 10),
+    ]
+    svg_protoss_ramp = f"""<svg viewBox="0 0 360 288" width="100%" role="img" aria-label="45-degree tile-grid diagram of a Protoss main-ramp wall for PvP, PvT, and versus Random with Gateway, Cybernetics Core, top-corner one-tile door, rear Pylon, and Shield Battery" xmlns="http://www.w3.org/2000/svg" style="display:block;font-family:system-ui,-apple-system,sans-serif;">
+  <defs>
+    <clipPath id="clip-wall-p-ramp"><rect x="36" y="40" width="288" height="198" /></clipPath>
+  </defs>
+  <rect x="4" y="4" width="352" height="280" rx="10" fill="#FAF6F0" stroke="#DDD6C8" stroke-width="1.2" />
+  <text x="180" y="26" text-anchor="middle" fill="#1F1F1D" font-size="11.2" font-weight="700">Protoss Main Ramp (PvP / PvT / Random)</text>
+  {grid_ramp}
+
+  <!-- 6.5-tile rear Pylon power field covering Gateway, Cyber Core & Battery -->
+  <circle cx="252" cy="130" r="117" fill="rgba(59,119,168,0.08)" stroke="#4A87BA" stroke-width="1.25" stroke-dasharray="4,3" clip-path="url(#clip-wall-p-ramp)" />
+
+  <!-- 45-degree SW ramp approach -->
+  <polygon points="36,112 108,76 162,130 144,184 90,238 36,238" fill="#F2ECE1" opacity="0.86" clip-path="url(#clip-wall-p-ramp)" />
+  <g stroke="#D2C8B4" stroke-width="1.1" stroke-dasharray="3,2.5" clip-path="url(#clip-wall-p-ramp)">
+    <line x1="76" y1="130" x2="122" y2="176" />
+    <line x1="92" y1="114" x2="138" y2="160" />
+    <line x1="108" y1="98" x2="154" y2="144" />
+  </g>
+  <text x="76" y="198" text-anchor="middle" fill="#767168" font-size="8.2" font-weight="700" letter-spacing="0.05em">45&#176; RAMP</text>
+  <text x="76" y="210" text-anchor="middle" fill="#7D786E" font-size="7.4" font-weight="600">Low ground &#8599;</text>
+  <text x="278" y="56" text-anchor="middle" fill="#6E6B64" font-size="8.4" font-weight="700">Main Base</text>
+
+  {_svg_cliff_cells(36, 40, 16, 11, 18, p_ramp_cliffs)}
+  <text x="99" y="52" text-anchor="middle" fill="#6D685E" font-size="7.2" font-weight="600">Cliff</text>
+  <text x="216" y="231" text-anchor="middle" fill="#6D685E" font-size="7.2" font-weight="600">Cliff</text>
+
+  <!-- 1-Tile Top-Corner Door tucked cleanly against NW cliff edge -->
+  <rect x="126" y="76" width="18" height="18" fill="#E4F3E9" stroke="#2E6F4E" stroke-width="1.4" stroke-dasharray="3,2" />
+  <circle cx="135" cy="85" r="5.0" fill="#C4633E" stroke="#8C3D20" stroke-width="1.1" />
+  <text x="150" y="67" text-anchor="middle" fill="#235B3D" font-size="7.8" font-weight="700">1t corner door</text>
+
+  <!-- Gateway + Cyber Core (or 2-Gate) spanning 45-deg crest -->
+  {_svg_tile_bldg(36, 40, 18, 6, 2, 3, 3, "#FAF1DC", "#B57C2A", "Gateway", "3&#215;3", title_color="#6E470D", sub_color="#9A6820", title_size=8.8, sub_size=7.6)}
+  {_svg_tile_bldg(36, 40, 18, 7, 5, 3, 3, "#FAF1DC", "#B57C2A", "Cyber Core", "or Gate #2", title_color="#6E470D", sub_color="#9A6820", title_size=8.4, sub_size=7.2)}
+
+  <!-- Shield Battery + Deep Rear Pylon inside high-ground Main -->
+  {_svg_tile_bldg(36, 40, 18, 9, 1, 2, 2, "#D4E8F6", "#286494", "Battery", "2&#215;2", title_color="#1D4B70", sub_color="#286494", title_size=7.8, sub_size=7.0)}
+  {_svg_tile_bldg(36, 40, 18, 11, 4, 2, 2, "#E2EEF8", "#3B77A8", "Pylon", "Rear", title_color="#244F74", sub_color="#3B77A8", title_size=8.0, sub_size=7.2)}
+  <text x="275" y="164" text-anchor="middle" fill="#3B77A8" font-size="7.6" font-weight="600">6.5t field</text>
+
+  <!-- Enemy units held at bottom of high-ground ramp -->
+  <circle cx="110" cy="136" r="4.3" fill="#4A6B82" stroke="#243E50" stroke-width="1" />
+  <circle cx="122" cy="150" r="4.3" fill="#4A6B82" stroke="#243E50" stroke-width="1" />
+  <circle cx="134" cy="164" r="4.3" fill="#4A6B82" stroke="#243E50" stroke-width="1" />
+
+  <rect x="18" y="248" width="324" height="26" rx="6" fill="#FAF1DC" stroke="#DFC48C" stroke-width="1" />
+  <text x="180" y="264.5" text-anchor="middle" fill="#6E470D" font-size="9.0" font-weight="700">45-degree 2-building seal &#183; Top-corner 1t door &#183; Battery</text>
+</svg>"""
+
+    # ------------------------------------------------------------------
+    # 6. Zerg Natural Wall (ZvZ / ZvT): Hatch + 2 Evos + RW + Queen + Spine
+    # ------------------------------------------------------------------
+    z_nat_cliffs = (
+        [(c, 0) for c in range(0, 9)]
+        + [(c, 1) for c in range(0, 4)]
+        + [(c, 2) for c in range(0, 3)]
+        + [(c, 11) for c in range(0, 11)]
+        + [(c, 12) for c in range(0, 11)]
+        + [(c, 10) for c in range(0, 7)]
+        + [(0, 9), (1, 9), (2, 9), (3, 9)]
+    )
+    svg_zerg_nat = f"""<svg viewBox="0 0 360 288" width="100%" role="img" aria-label="Tile-grid diagram of a Zerg natural wall with Natural Hatchery, two Evolution Chambers, Roach Warren, one-tile Queen Hold Position door, and rear Spine Crawler" xmlns="http://www.w3.org/2000/svg" style="display:block;font-family:system-ui,-apple-system,sans-serif;">
+  <defs>
+    <clipPath id="clip-wall-z-nat"><rect x="37" y="41" width="285" height="195" /></clipPath>
+  </defs>
+  <rect x="4" y="4" width="352" height="280" rx="10" fill="#FAF6F0" stroke="#DDD6C8" stroke-width="1.2" />
+  <text x="180" y="26" text-anchor="middle" fill="#1F1F1D" font-size="11.2" font-weight="700">Zerg Natural Wall (ZvZ / ZvT)</text>
+  {grid_nat}
+
+  <!-- Natural Hatchery creep radius supporting Spine & Evos -->
+  <circle cx="224.5" cy="168.5" r="126" fill="rgba(125,84,132,0.08)" stroke="#9A74A1" stroke-width="1.15" stroke-dasharray="4,3" clip-path="url(#clip-wall-z-nat)" />
+
+  {_svg_cliff_cells(37, 41, 19, 13, 15, z_nat_cliffs)}
+  <text x="82" y="51.5" text-anchor="middle" fill="#6D685E" font-size="7.2" font-weight="600">Choke cliff</text>
+  <text x="84" y="225" text-anchor="middle" fill="#6D685E" font-size="7.2" font-weight="600">Choke cliff</text>
+  <text x="64" y="108" text-anchor="middle" fill="#767168" font-size="7.6" font-weight="700" letter-spacing="0.04em">OUTSIDE</text>
+
+  <!-- Zerg wall: Evo #1 + Roach Warren + 1t Queen door + Evo #2 + Natural Hatchery -->
+  {_svg_tile_bldg(37, 41, 15, 5, 1, 3, 3, "#F1E8F4", "#7C5285", "Evo #1", "3&#215;3", title_color="#503157", sub_color="#7C5285", title_size=8.2, sub_size=7.2)}
+  {_svg_tile_bldg(37, 41, 15, 6, 4, 3, 3, "#F1E8F4", "#7C5285", "Roach", "Warren", title_color="#503157", sub_color="#503157", title_size=8.2, sub_size=7.8)}
+  {_svg_tile_bldg(37, 41, 15, 7, 8, 3, 3, "#F1E8F4", "#7C5285", "Evo #2", "3&#215;3", title_color="#503157", sub_color="#7C5285", title_size=8.2, sub_size=7.2)}
+  {_svg_tile_bldg(37, 41, 15, 10, 6, 5, 5, "#E9DFEC", "#6F4778", "Natural", "Hatch 5&#215;5", title_color="#4B2C52", sub_color="#6F4778", title_size=8.8, sub_size=7.6)}
+
+  <!-- 1-Tile Queen Hold Position Door between Roach Warren & Evo #2 -->
+  <rect x="157" y="146" width="15" height="15" fill="#E4F3E9" stroke="#2E6F4E" stroke-width="1.4" />
+  <circle cx="164.5" cy="153.5" r="4.8" fill="#6F4778" stroke="#3E2245" stroke-width="1.1" />
+
+  <!-- Spine Crawler tucked behind the 1-tile door (7t range covers choke) -->
+  {_svg_tile_bldg(37, 41, 15, 10, 4, 2, 2, "#E5D7EA", "#663E70", "Spine", "2&#215;2", title_color="#44264C", sub_color="#663E70", title_size=7.6, sub_size=6.8)}
+  <line x1="187" y1="116" x2="146" y2="152" stroke="#7C5285" stroke-width="1.2" stroke-dasharray="3,2" />
+  <text x="256" y="102" text-anchor="middle" fill="#663E70" font-size="7.4" font-weight="700">7t Spine cover</text>
+  <text x="256" y="113" text-anchor="middle" fill="#7C5285" font-size="7.2" font-weight="600">on Hatch creep</text>
+
+  <!-- Natural mineral line -->
+  <rect x="296" y="124" width="9" height="12" rx="2" fill="#4A87BA" />
+  <rect x="296" y="142" width="9" height="12" rx="2" fill="#4A87BA" />
+  <rect x="296" y="160" width="9" height="12" rx="2" fill="#4A87BA" />
+  <rect x="296" y="178" width="9" height="12" rx="2" fill="#4A87BA" />
+  <rect x="296" y="196" width="9" height="12" rx="2" fill="#4A87BA" />
+
+  <!-- Enemy Lings/Hellions blocked by Queen at 1t gap -->
+  <circle cx="147" cy="150" r="3.6" fill="#C4633E" stroke="#8C3D20" stroke-width="0.9" />
+  <circle cx="147" cy="157" r="3.6" fill="#C4633E" stroke="#8C3D20" stroke-width="0.9" />
+  <circle cx="133" cy="154" r="3.6" fill="#C4633E" stroke="#8C3D20" stroke-width="0.9" opacity="0.75" />
+  <text x="82" y="152" text-anchor="middle" fill="#235B3D" font-size="7.4" font-weight="700">1t Queen</text>
+  <text x="82" y="163" text-anchor="middle" fill="#235B3D" font-size="7.2" font-weight="600">Hold door</text>
+
+  <rect x="18" y="248" width="324" height="26" rx="6" fill="#EFE7F2" stroke="#CDBAD4" stroke-width="1" />
+  <text x="180" y="264.5" text-anchor="middle" fill="#4B2C52" font-size="9.0" font-weight="700">Hatchery + 2 Evos + Roach Warren &#183; 1t Queen door &#183; Spine</text>
 </svg>"""
 
     blueprints_html = f"""
     <div class="visual-explainer-card">
       <div class="ve-header">
         <h4>Wall Blueprints</h4>
-        <span class="wall-bp-sub">Tile-grid layouts solved dynamically per map spawn</span>
+        <span class="wall-bp-sub">45-degree tile-grid layouts across matchups and spawn orientations</span>
       </div>
       <div class="wall-blueprint-grid">
         <div class="wall-bp-card">
-          <div class="ve-svg-wrap">{svg_terran_ramp}</div>
+          <div class="ve-svg-wrap">{svg_terran_west}</div>
           <p class="ve-cap">
-            A 3&#215;3 Barracks and two 2&#215;2 Supply Depots seal the top of the main ramp.
-            The Barracks add-on stays inside the base while either Depot drops on command for friendly troops.
+            On west-facing ramps, two 2&#215;2 Supply Depots and a 3&#215;3 Barracks seal the 45-degree diagonal crest.
+            Because StarCraft II always attaches Terran add-ons to the east (+x) side, the Tech Lab or Reactor sits safely inside the main base while the front Depot lowers for troops.
           </p>
         </div>
         <div class="wall-bp-card">
-          <div class="ve-svg-wrap">{svg_protoss_ramp}</div>
+          <div class="ve-svg-wrap">{svg_terran_east}</div>
           <p class="ve-cap">
-            Two 3&#215;3 buildings anchor to the cliff edges around a one-tile door.
-            A rear Pylon powers the wall from inside, and an emergency Pylon or Shield Battery plugs the door against early floods.
+            On east-facing ramps, an add-on on the wall Barracks hangs outside the ramp face where its 400 HP melts to early fire.
+            Mothman seals the diagonal crest with a bare Depot, Barracks, and Depot wall, then builds add-ons safely on an interior Barracks to swap later.
+          </p>
+        </div>
+        <div class="wall-bp-card">
+          <div class="ve-svg-wrap">{svg_terran_nat}</div>
+          <p class="ve-cap">
+            Against Zergling, Baneling, and Hellion runbys, the 5&#215;5 Natural Command Center anchors one side of the natural choke while a 3&#215;3 Bunker and two 2&#215;2 Supply Depots seal the rest.
+            SCVs repair the Bunker from behind while the upper Depot drops to move out.
           </p>
         </div>
         <div class="wall-bp-card">
           <div class="ve-svg-wrap">{svg_protoss_nat}</div>
           <p class="ve-cap">
-            Wide natural chokes use three 3&#215;3 structures powered by an interior Pylon.
-            A reserved doorway corridor keeps worker and army pathing open while one Hold Position Zealot seals the entrance.
+            A 3&#215;3 Gateway, 3&#215;3 Cybernetics Core, and the 5&#215;5 Natural Nexus seal the choke around a one-tile Zealot door tucked at the Nexus corner so at most two Zerglings can fight at once.
+            A Shield Battery heals from behind, two deep rear Pylons prevent single-Pylon unpowering, and a dotted backup plug seals emergency floods.
+          </p>
+        </div>
+        <div class="wall-bp-card">
+          <div class="ve-svg-wrap">{svg_protoss_ramp}</div>
+          <p class="ve-cap">
+            On standard 45-degree main ramps, a Gateway and Cybernetics Core (or two Gateways) anchor to the lower cliff and leave a single-tile top-corner doorway against the upper cliff edge.
+            A deep rear Pylon powers both buildings and a nearby Shield Battery behind the choke.
+          </p>
+        </div>
+        <div class="wall-bp-card">
+          <div class="ve-svg-wrap">{svg_zerg_nat}</div>
+          <p class="ve-cap">
+            Two 3&#215;3 Evolution Chambers, a 3&#215;3 Roach Warren, and the 5&#215;5 Natural Hatchery close the natural entrance to a single one-tile gap held by a Queen on Hold Position.
+            A Spine Crawler roots behind the gap out of melee reach while covering the doorway.
           </p>
         </div>
       </div>

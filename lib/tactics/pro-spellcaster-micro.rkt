@@ -4729,25 +4729,66 @@
                     danger-near?
                     (let-values ([(rx ry) (safe-retreat-point ux uy all-enemies home-x home-y 9.0)])
                       (spell-directive tag 'medivac 'move 'kite 0 rx ry 'medivac-retreat-low-hp-empty)))
-               ;; W5-TAC-4: SC2 permits strictly 1 Medivac heal beam per target (`#:max-casters 1`)
-               (let-values ([(ok? tgt _w)
-                             (best-unit-target
-                              ux uy 5.5 ally-units
-                              (lambda ([a : Any])
-                                (and (not (= (uh-tag a) tag))
-                                     (not (uh-hallucination? a))
-                                     (spell-valid-for-target-attrs? 'heal (uh-type a))
-                                     (memq (uh-type a) '(marine marauder reaper ghost hellbat scv))
-                                     (< (uh-hp-ratio a) 0.92)
-                                     (= (spell-unit-claim-count claims 'heal (uh-tag a) current-frame) 0)))
-                              (lambda ([a : Any])
-                                (+ (* 100.0 (- 1.0 (uh-hp-ratio a)))
-                                   (case (uh-type a) [(ghost) 25.0] [(marauder) 15.0] [(marine) 12.0] [else 5.0]))))])
-                 (and ok?
-                      (let ([ttag (uh-tag tgt)])
-                        (and (spell-claim-unit?! claims 'heal ttag current-frame 16 #:caster-tag tag #:max-casters 1)
-                             (spell-directive tag 'medivac 'heal 'unit ttag
-                                              (uh-x tgt) (uh-y tgt) 'medivac-heal-injured-bio))))))]
+               ;; Loop 93: Prevent unloaded Medivacs from drifting ahead over enemy AA (`<= 7.5t`)
+               ;; and tether them 3.0-4.5t behind friendly Bio centroid; cap heal scan to true 4.2t
+               ;; heal beam range when enemy AA is nearby so Heal never drags Medivacs over Stalkers!
+               (let-values ([(bio-cnt bio-sx bio-sy)
+                             (if (= cargo-cnt 0)
+                                 (for/fold ([bc : Integer 0] [bsx : Float 0.0] [bsy : Float 0.0])
+                                           ([a (in-list ally-units)]
+                                            #:when (and (hash? a)
+                                                        (memq (uh-type a) '(marine marauder ghost reaper hellbat))
+                                                        (<= (dist2 ux uy (uh-x a) (uh-y a)) 16.0)))
+                                   (values (add1 bc) (+ bsx (uh-x a)) (+ bsy (uh-y a))))
+                                 (values 0 0.0 0.0))])
+                 (define-values (near-aa? aa-x aa-y)
+                   (if (and (= cargo-cnt 0) (>= bio-cnt 2))
+                       (for/fold ([hit? : Boolean #f] [bx : Float 0.0] [by : Float 0.0] [bd : Float 7.51]
+                                  #:result (values hit? bx by))
+                                 ([e (in-list all-enemies)]
+                                  #:when (and (hash? e)
+                                              (not (dyn-u-snapshot-flag e))
+                                              (enemy-anti-air-or-air-threat? e)))
+                         (define d (dist2 ux uy (uh-x e) (uh-y e)))
+                         (if (< d bd) (values #t (uh-x e) (uh-y e) d) (values hit? bx by bd)))
+                       (values #f 0.0 0.0)))
+                 (define pull-dir : (Option spell-directive)
+                   (if (and near-aa? (>= bio-cnt 2))
+                       (let* ([bcx (/ bio-sx (exact->inexact bio-cnt))]
+                              [bcy (/ bio-sy (exact->inexact bio-cnt))]
+                              [dx (- aa-x bcx)]
+                              [dy (- aa-y bcy)]
+                              [dn (max 0.1 (flsqrt (+ (* dx dx) (* dy dy))))]
+                              [fux (/ dx dn)]
+                              [fuy (/ dy dn)]
+                              [proj (+ (* (- ux bcx) fux) (* (- uy bcy) fuy))])
+                         (if (> proj -2.5)
+                             (let ([tx (clamp-coord (- bcx (* 3.8 fux)))]
+                                   [ty (clamp-coord (- bcy (* 3.8 fuy)))])
+                               (spell-directive tag 'medivac 'move 'move 0 tx ty 'medivac-rear-tether-pull))
+                             #f))
+                       #f))
+                 (or pull-dir
+                     ;; W5-TAC-4: SC2 permits strictly 1 Medivac heal beam per target (`#:max-casters 1`)
+                     (let ([heal-scan-r : Float (if danger-near? 4.2 5.5)])
+                       (let-values ([(ok? tgt _w)
+                                     (best-unit-target
+                                      ux uy heal-scan-r ally-units
+                                      (lambda ([a : Any])
+                                        (and (not (= (uh-tag a) tag))
+                                             (not (uh-hallucination? a))
+                                             (spell-valid-for-target-attrs? 'heal (uh-type a))
+                                             (memq (uh-type a) '(marine marauder reaper ghost hellbat scv))
+                                             (< (uh-hp-ratio a) 0.92)
+                                             (= (spell-unit-claim-count claims 'heal (uh-tag a) current-frame) 0)))
+                                      (lambda ([a : Any])
+                                        (+ (* 100.0 (- 1.0 (uh-hp-ratio a)))
+                                           (case (uh-type a) [(ghost) 25.0] [(marauder) 15.0] [(marine) 12.0] [else 5.0]))))])
+                         (and ok?
+                              (let ([ttag (uh-tag tgt)])
+                                (and (spell-claim-unit?! claims 'heal ttag current-frame 16 #:caster-tag tag #:max-casters 1)
+                                     (spell-directive tag 'medivac 'heal 'unit ttag
+                                                      (uh-x tgt) (uh-y tgt) 'medivac-heal-injured-bio)))))))))]
 
              ;; --- CYCLONE (Lock-On 2350) ---
              [(cyclone)
@@ -4759,25 +4800,33 @@
                      (>= current-frame lock-unlock)))
               (: cyclone-lock-weight (-> Any Float))
               (define (cyclone-lock-weight e)
-                (case (uh-type e)
-                  [(oracle warp-prism warp-prism-phasing medivac banshee liberator) 140.0]
-                  [(void-ray phoenix tempest battlecruiser carrier corruptor overlord-transport overseer) 130.0]
-                  [(stalker immortal ravager roach siege-tank colossus cyclone) 110.0]
-                  [else (if (sc2-enemy-unit-targetable? e) 60.0 0.0)]))
+                (define base-w : Float
+                  (case (uh-type e)
+                    [(oracle warp-prism warp-prism-phasing medivac banshee liberator) 140.0]
+                    [(void-ray phoenix tempest battlecruiser carrier corruptor overlord-transport overseer) 130.0]
+                    [(stalker immortal ravager roach siege-tank colossus cyclone) 110.0]
+                    [else (if (sc2-enemy-unit-targetable? e) 60.0 0.0)]))
+                ;; Strictly spread 1 Lock-On per distinct target first; only stack a 2nd Lock-On
+                ;; onto >=200-EHP armored targets when no unclaimed target remains in 8.2t range.
+                (if (> (spell-unit-claim-count claims 'lock-on (uh-tag e) current-frame) 0)
+                    (* 0.1 base-w)
+                    base-w))
               (and lock-ready?
                    (let-values ([(ok? tgt _w)
                                  (best-unit-target
-                                  ux uy 7.5 enemy-units
+                                  ux uy 8.2 enemy-units
                                   (lambda ([e : Any])
+                                    (define max-c (if (>= (uh-total-hp e) 200.0) 2 1))
                                     (and (sc2-enemy-unit-targetable? e)
                                          (not (uh-hallucination? e))
                                          (not (uh-has-buff? e 'lock-on))
-                                         (= (spell-unit-claim-count claims 'lock-on (uh-tag e) current-frame) 0)
+                                         (< (spell-unit-claim-count claims 'lock-on (uh-tag e) current-frame) max-c)
                                          (> (cyclone-lock-weight e) 0.0)))
                                   cyclone-lock-weight)])
                      (and ok?
-                          (let ([ttag (uh-tag tgt)])
-                            (and (spell-claim-unit?! claims 'lock-on ttag current-frame 36 #:caster-tag tag #:max-casters 1)
+                          (let* ([ttag (uh-tag tgt)]
+                                 [max-c (if (>= (uh-total-hp tgt) 200.0) 2 1)])
+                            (and (spell-claim-unit?! claims 'lock-on ttag current-frame 36 #:caster-tag tag #:max-casters max-c)
                                  (begin
                                    (hash-set! (spell-claims-cyclone-lock-on-ready-frame claims)
                                               tag
@@ -5087,6 +5136,163 @@
               v))
         (uh-total-hp e)))
 
+  ;; Resource value for Psi Storm friendly-fire vs enemy-value trade checks
+  ;; (minerals + 1.5 * gas so gas-heavy Archons/HTs/Immortals are strictly protected).
+  (: storm-unit-resource-value (-> Symbol Float))
+  (define (storm-unit-resource-value sym)
+    (case sym
+      [(archon) 550.0]
+      [(high-templar) 275.0]
+      [(dark-templar) 312.5]
+      [(immortal) 425.0]
+      [(colossus) 600.0]
+      [(disruptor disruptor-phased) 375.0]
+      [else (+ (exact->inexact (sc2-min-cost sym 50))
+               (* 1.5 (exact->inexact (sc2-gas-cost sym 0))))]))
+
+  ;; Fast O(1)-grid spatial query returning `(values cnt val high-val-hit? ax-sum ay-sum)`
+  ;; for non-hallucinated friendly units within `radius` of `(cx, cy)`.
+  (: storm-ally-ff-stats (-> Float Float Float (Values Integer Float Boolean Float Float)))
+  (define (storm-ally-ff-stats cx cy radius)
+    (define r2 (* radius radius))
+    (define-values (fp-grid fp-inc-bldgs?) (lookup-fp-grid ally-units))
+    (define cnt : Integer 0)
+    (define val : Float 0.0)
+    (define hv? : Boolean #f)
+    (define sx : Float 0.0)
+    (define sy : Float 0.0)
+    (: add-ally! (-> Any Float Float Void))
+    (define (add-ally! a ax ay)
+      (unless (uh-hallucination? a)
+        (define asym (uh-type a))
+        (set! cnt (add1 cnt))
+        (set! val (+ val (storm-unit-resource-value asym)))
+        (when (memq asym '(archon high-templar dark-templar immortal colossus disruptor))
+          (set! hv? #t))
+        (set! sx (+ sx ax))
+        (set! sy (+ sy ay))))
+    (cond
+      [fp-grid
+       (dyn-fp-for-each-within
+        fp-grid cx cy radius fp-inc-bldgs?
+        (lambda ([a : Any] [ax : Float] [ay : Float] [_d2 : Float])
+          (add-ally! a ax ay)))]
+      [else
+       (define idx (get-spell-xy-index ally-units))
+       (if idx
+           (let ([xs (spell-xy-index-xs idx)]
+                 [ys (spell-xy-index-ys idx)]
+                 [us (spell-xy-index-us idx)]
+                 [n (spell-xy-index-n idx)]
+                 [g (spell-xy-index-grid idx)])
+             (if (and g (<= radius 18.0))
+                 (let ([gx0 (spell-coord->cell (- cx radius))]
+                       [gx1 (spell-coord->cell (+ cx radius))]
+                       [gy0 (spell-coord->cell (- cy radius))]
+                       [gy1 (spell-coord->cell (+ cy radius))])
+                   (for* ([gx (in-range gx0 (+ gx1 1))]
+                          [gy (in-range gy0 (+ gy1 1))])
+                     (for ([i (in-list (hash-ref g (spell-grid-key gx gy) (lambda () '())))])
+                       (define ax (flvector-ref xs i))
+                       (define dx (- cx ax))
+                       (when (<= (flabs dx) radius)
+                         (define ay (flvector-ref ys i))
+                         (define dy (- cy ay))
+                         (when (and (<= (flabs dy) radius)
+                                    (<= (+ (* dx dx) (* dy dy)) r2))
+                           (add-ally! (vector-ref us i) ax ay))))))
+                 (for ([i (in-range n)])
+                   (define ax (flvector-ref xs i))
+                   (define dx (- cx ax))
+                   (when (<= (flabs dx) radius)
+                     (define ay (flvector-ref ys i))
+                     (define dy (- cy ay))
+                     (when (and (<= (flabs dy) radius)
+                                (<= (+ (* dx dx) (* dy dy)) r2))
+                       (add-ally! (vector-ref us i) ax ay))))))
+           (for ([a (in-list ally-units)] #:when (hash? a))
+             (define ax (uh-x a))
+             (define dx (- cx ax))
+             (when (<= (flabs dx) radius)
+               (define ay (uh-y a))
+               (define dy (- cy ay))
+               (when (and (<= (flabs dy) radius)
+                          (<= (+ (* dx dx) (* dy dy)) r2))
+                 (add-ally! a ax ay)))))])
+    (values cnt val hv? sx sy))
+
+  ;; Fast O(1)-grid spatial query returning `(values non-int-cnt int-cnt enemy-val raw-score)`
+  ;; for living targetable enemies strictly within `storm-rad` of `(cx, cy)`.
+  (: storm-enemy-point-score (-> Float Float Float (Values Integer Integer Float Float)))
+  (define (storm-enemy-point-score cx cy storm-rad)
+    (define r2 (* storm-rad storm-rad))
+    (define-values (fp-grid fp-inc-bldgs?) (lookup-fp-grid enemy-units))
+    (define ni-cnt : Integer 0)
+    (define int-cnt : Integer 0)
+    (define eval-sum : Float 0.0)
+    (define raw-sc : Float 0.0)
+    (: add-enemy! (-> Any Void))
+    (define (add-enemy! e)
+      (when (sc2-enemy-unit-targetable? e)
+        (define esym (uh-type e))
+        (cond
+          [(eq? esym 'interceptor)
+           (set! int-cnt (add1 int-cnt))]
+          [else
+           (set! ni-cnt (add1 ni-cnt))
+           (set! eval-sum (+ eval-sum (storm-unit-resource-value esym)))
+           (define pack (aoe-radius-packing-multiplier (unit-collision-radius esym) storm-rad))
+           (set! raw-sc (+ raw-sc (* 35.0 pack) (* 0.08 (protoss-cached-hp e))))])))
+    (cond
+      [fp-grid
+       (dyn-fp-for-each-within
+        fp-grid cx cy storm-rad fp-inc-bldgs?
+        (lambda ([e : Any] [_ex : Float] [_ey : Float] [_d2 : Float])
+          (add-enemy! e)))]
+      [else
+       (define idx (get-spell-xy-index enemy-units))
+       (if idx
+           (let ([xs (spell-xy-index-xs idx)]
+                 [ys (spell-xy-index-ys idx)]
+                 [us (spell-xy-index-us idx)]
+                 [n (spell-xy-index-n idx)]
+                 [g (spell-xy-index-grid idx)])
+             (if (and g (<= storm-rad 18.0))
+                 (let ([gx0 (spell-coord->cell (- cx storm-rad))]
+                       [gx1 (spell-coord->cell (+ cx storm-rad))]
+                       [gy0 (spell-coord->cell (- cy storm-rad))]
+                       [gy1 (spell-coord->cell (+ cy storm-rad))])
+                   (for* ([gx (in-range gx0 (+ gx1 1))]
+                          [gy (in-range gy0 (+ gy1 1))])
+                     (for ([i (in-list (hash-ref g (spell-grid-key gx gy) (lambda () '())))])
+                       (define ex (flvector-ref xs i))
+                       (define dx (- cx ex))
+                       (when (<= (flabs dx) storm-rad)
+                         (define ey (flvector-ref ys i))
+                         (define dy (- cy ey))
+                         (when (and (<= (flabs dy) storm-rad)
+                                    (<= (+ (* dx dx) (* dy dy)) r2))
+                           (add-enemy! (vector-ref us i)))))))
+                 (for ([i (in-range n)])
+                   (define ex (flvector-ref xs i))
+                   (define dx (- cx ex))
+                   (when (<= (flabs dx) storm-rad)
+                     (define ey (flvector-ref ys i))
+                     (define dy (- cy ey))
+                     (when (and (<= (flabs dy) storm-rad)
+                                (<= (+ (* dx dx) (* dy dy)) r2))
+                       (add-enemy! (vector-ref us i)))))))
+           (for ([e (in-list enemy-units)] #:when (hash? e))
+             (define ex (uh-x e))
+             (define dx (- cx ex))
+             (when (<= (flabs dx) storm-rad)
+               (define ey (uh-y e))
+               (define dy (- cy ey))
+               (when (and (<= (flabs dy) storm-rad)
+                          (<= (+ (* dx dx) (* dy dy)) r2))
+                 (add-enemy! e)))))])
+    (values ni-cnt int-cnt eval-sum raw-sc))
+
   ;; Phase A: Per-unit primary spell actions (`sentry`, `high-templar` Storm/Feedback, `oracle`)
   (define sentry-gs-ht (get-sentry-gs-table claims))
   (define disruptor-nova-ht (get-disruptor-nova-ready-table claims))
@@ -5206,46 +5412,112 @@
                 [(spellcaster-channel-protected? u) #f]
                 [else
                  (or
-                  ;; 1. Psi Storm (live-hydrated range, effect radius, claim radius, energy; `<= 1` ally within `storm-rad`)
-                  ;;    Loop 79 A3: Allow Storming dense Interceptor clouds (`>= 4`) ONLY in `'interceptor-burn` mode;
-                  ;;    exclude Interceptors during `'carrier-snipe` or `< 4` counts!
-                  (let ([storm-rng (sc2-spell-cast-range 'psi-storm 9.0)]
-                        [storm-rad (sc2-spell-effect-radius 'psi-storm 1.5)]
-                        [storm-claim-r (sc2-spell-claim-radius 'psi-storm PSI-STORM-CLAIM-RADIUS)]
-                        [storm-en (sc2-spell-energy 'psi-storm 75.0)])
+                  ;; 1. Psi Storm (friendly-value guard inside 1.75t + 1.85t back-shift onto enemy
+                  ;;    ranged units behind melee contact edge + 3.0t non-stacking claim radius so
+                  ;;    two HTs never double-stack overlapping Storms on the same cluster on the same frame!)
+                  (let* ([storm-rng (sc2-spell-cast-range 'psi-storm 9.0)]
+                         [storm-rad (sc2-spell-effect-radius 'psi-storm 1.5)]
+                         [storm-claim-r (sc2-spell-claim-radius 'psi-storm PSI-STORM-CLAIM-RADIUS)]
+                         ;; Non-stacking SC2 Psi Storm diameter is 2 * 1.5t = 3.0t
+                         [eff-storm-claim-r (max 3.0 (+ storm-claim-r 1.0))]
+                         [ff-rad (max 1.75 (+ storm-rad 0.25))]
+                         [storm-en (sc2-spell-energy 'psi-storm 75.0)])
                     (and storm-ok?
                          (>= en storm-en)
-                         (let-values ([(ok? sx sy _s)
-                                       (best-enemy-cluster
-                                        ux uy storm-rng enemy-units storm-claim-r 0.25
-                                        (lambda ([cx : Float] [cy : Float] [cl : (Listof Any)])
-                                          (define-values (non-int int-cnt)
-                                            (for/fold ([ni : (Listof Any) '()] [ic : Integer 0])
-                                                      ([e (in-list cl)])
-                                              (if (eq? (uh-type e) 'interceptor)
-                                                  (values ni (add1 ic))
-                                                  (values (cons e ni) ic))))
-                                          (define burn-int-ok? (and interceptor-burn-mode? (>= int-cnt 4)))
-                                          (if (and (or (>= (length non-int) 2) burn-int-ok?)
-                                                   (not (spell-point-claimed? claims 'psi-storm cx cy storm-claim-r current-frame))
-                                                   (count-within-at-most?
-                                                    ally-units cx cy storm-rad 1
-                                                    (lambda ([a : Any]) (not (uh-hallucination? a)))))
-                                              (+ (sum-units-fl
-                                                  non-int
-                                                  (lambda ([e : Any])
-                                                    (define pack
-                                                      (aoe-radius-packing-multiplier
-                                                       (unit-collision-radius (uh-type e)) storm-rad))
-                                                    (+ (* 35.0 pack)
-                                                       (* 0.08 (protoss-cached-hp e)))))
-                                                 (if burn-int-ok? (* 28.0 (->float int-cnt)) 0.0))
-                                              0.0)))])
-                           (and ok?
-                                (spell-claim-point?! claims 'psi-storm sx sy storm-claim-r current-frame PSI-STORM-CLAIM-TTL)
-                                (begin
-                                  (hash-set! (spell-claims-ht-storm-frame claims) tag current-frame)
-                                  (spell-directive tag 'high-templar 'psi-storm 'point 0 sx sy 'ht-psi-storm))))))
+                         (let ([shift-best-ok? : Boolean #f]
+                               [shift-best-x : Float 0.0]
+                               [shift-best-y : Float 0.0]
+                               [shift-best-s : Float 0.0])
+                           (let-values ([(ok? sx sy raw-s)
+                                         (best-enemy-cluster
+                                          ux uy storm-rng enemy-units storm-claim-r 0.25
+                                          (lambda ([cx : Float] [cy : Float] [cl : (Listof Any)])
+                                            (define-values (non-int int-cnt e-val)
+                                              (for/fold ([ni : (Listof Any) '()] [ic : Integer 0] [ev : Float 0.0])
+                                                        ([e (in-list cl)])
+                                                (define esym (uh-type e))
+                                                (if (eq? esym 'interceptor)
+                                                    (values ni (add1 ic) ev)
+                                                    (values (cons e ni) ic (+ ev (storm-unit-resource-value esym))))))
+                                            (define burn-int-ok? (and interceptor-burn-mode? (>= int-cnt 4)))
+                                            (cond
+                                              [(not (or (>= (length non-int) 2) burn-int-ok?))
+                                               0.0]
+                                              [else
+                                               (define-values (acnt aval ahv? asx asy)
+                                                 (storm-ally-ff-stats cx cy ff-rad))
+                                               (define eff-ev (+ e-val (if burn-int-ok? (* 25.0 (->float int-cnt)) 0.0)))
+                                               (define direct-ff-ok?
+                                                 (and (<= acnt 1)
+                                                      (not ahv?)
+                                                      (<= aval (* 0.50 eff-ev))))
+                                               (define direct-unclaimed?
+                                                 (and (not (spell-point-claimed? claims 'psi-storm cx cy eff-storm-claim-r current-frame))
+                                                      (not (any-effect-within? effects 'psi-storm cx cy eff-storm-claim-r
+                                                                               (lambda ([_ef : Any]) #t)))))
+                                               (cond
+                                                 [(and direct-ff-ok? direct-unclaimed?)
+                                                  (+ (sum-units-fl
+                                                      non-int
+                                                      (lambda ([e : Any])
+                                                        (define pack
+                                                          (aoe-radius-packing-multiplier
+                                                           (unit-collision-radius (uh-type e)) storm-rad))
+                                                        (+ (* 35.0 pack)
+                                                           (* 0.08 (protoss-cached-hp e)))))
+                                                     (if burn-int-ok? (* 28.0 (->float int-cnt)) 0.0))]
+                                                 [(> acnt 0)
+                                                  ;; Friendly melee/Archons sit inside 1.75t -> try shifting Storm 1.85t
+                                                  ;; (1.5-2.0t) away from friendly centroid onto backline enemy ranged units!
+                                                  (define acx (/ asx (exact->inexact acnt)))
+                                                  (define acy (/ asy (exact->inexact acnt)))
+                                                  (define sdx0 (- cx acx))
+                                                  (define sdy0 (- cy acy))
+                                                  (define sdn0 (flsqrt (+ (* sdx0 sdx0) (* sdy0 sdy0))))
+                                                  (define-values (sux suy)
+                                                    (if (> sdn0 0.1)
+                                                        (values (/ sdx0 sdn0) (/ sdy0 sdn0))
+                                                        (let* ([fdx (- cx ux)]
+                                                               [fdy (- cy uy)]
+                                                               [fdn (max 0.1 (flsqrt (+ (* fdx fdx) (* fdy fdy))))])
+                                                          (values (/ fdx fdn) (/ fdy fdn)))))
+                                                  (define sx2 (clamp-coord (+ cx (* 1.85 sux))))
+                                                  (define sy2 (clamp-coord (+ cy (* 1.85 suy))))
+                                                  (when (and (<= (dist2 ux uy sx2 sy2) storm-rng)
+                                                             (not (spell-point-claimed? claims 'psi-storm sx2 sy2 eff-storm-claim-r current-frame))
+                                                             (not (any-effect-within? effects 'psi-storm sx2 sy2 eff-storm-claim-r
+                                                                                      (lambda ([_ef : Any]) #t))))
+                                                    (define-values (ni2 ic2 ev2 sc2)
+                                                      (storm-enemy-point-score sx2 sy2 storm-rad))
+                                                    (define burn2? (and interceptor-burn-mode? (>= ic2 4)))
+                                                    (when (or (>= ni2 2) burn2?)
+                                                      (define-values (ac2 av2 ahv2? _asx2 _asy2)
+                                                        (storm-ally-ff-stats sx2 sy2 ff-rad))
+                                                      (define eff-ev2 (+ ev2 (if burn2? (* 25.0 (->float ic2)) 0.0)))
+                                                      (when (and (<= ac2 1)
+                                                                 (not ahv2?)
+                                                                 (<= av2 (* 0.50 eff-ev2)))
+                                                        (define tot-sc2 (+ sc2 (if burn2? (* 28.0 (->float ic2)) 0.0)))
+                                                        (when (> tot-sc2 shift-best-s)
+                                                          (set! shift-best-ok? #t)
+                                                          (set! shift-best-x sx2)
+                                                          (set! shift-best-y sy2)
+                                                          (set! shift-best-s tot-sc2)))))
+                                                  0.0]
+                                                 [else 0.0])])))])
+                             (define-values (pick-ok? pick-x pick-y)
+                               (cond
+                                 [(and ok? (or (not shift-best-ok?) (>= raw-s shift-best-s)))
+                                  (values #t sx sy)]
+                                 [shift-best-ok?
+                                  (values #t shift-best-x shift-best-y)]
+                                 [else
+                                  (values #f 0.0 0.0)]))
+                             (and pick-ok?
+                                  (spell-claim-point?! claims 'psi-storm pick-x pick-y eff-storm-claim-r current-frame PSI-STORM-CLAIM-TTL)
+                                  (begin
+                                    (hash-set! (spell-claims-ht-storm-frame claims) tag current-frame)
+                                    (spell-directive tag 'high-templar 'psi-storm 'point 0 pick-x pick-y 'ht-psi-storm)))))))
                   ;; 2. Feedback (`Infestor -> Viper -> Ghost -> Medivac -> HT -> Raven -> Oracle`, 1/target)
                   ;; L58-P3 (`sc2-ab-p03`): Scan up to `feedback-rng + 3.0` (`13.0t` on 5.0.14) so HTs step 1..3t
                   ;; forward to Feedback backline Vipers/Infestors behind front Roaches instead of rear-leashing away!
@@ -6686,15 +6958,20 @@
      (define n-mutas (exact->inexact (length mutas)))
      (define mcx (/ (for/fold ([s : Float 0.0]) ([u (in-list mutas)]) (+ s (uh-x u))) n-mutas))
      (define mcy (/ (for/fold ([s : Float 0.0]) ([u (in-list mutas)]) (+ s (uh-y u))) n-mutas))
-     (define-values (best-thor _best-td)
-       (for/fold ([bt : Any #f] [bd : Float 16.51])
+     (define-values (best-thor _best-td _best-sc)
+       (for/fold ([bt : Any #f] [bd : Float 16.51] [bsc : Float +inf.0])
                  ([e (in-list enemy-units)]
                   #:when (and (hash? e)
                               (memq (uh-type e) '(thor thor-ap))
                               (not (dyn-u-snapshot-flag e))
                               (> (uh-tag e) 0)))
          (define d (dist2 mcx mcy (uh-x e) (uh-y e)))
-         (if (< d bd) (values e d) (values bt bd))))
+         (if (<= d 16.5)
+             ;; Focus one Explosive-Payload Thor down cleanly first (lowest HP among nearby Thors)
+             (let* ([expl-bonus (if (eq? (uh-raw-type e) 'thor) -4.0 0.0)]
+                    [sc (+ d expl-bonus (* 0.015 (uh-total-hp e)))])
+               (if (< sc bsc) (values e d sc) (values bt bd bsc)))
+             (values bt bd bsc))))
      (cond
        [(not best-thor) '()]
        [else
@@ -6702,17 +6979,22 @@
         (define ty0 (uh-y best-thor))
         (define n (length mutas))
         (define two-pi (* 2.0 (exact->inexact pi)))
+        ;; Splash-proof Magic-Box lattice strictly inside 3.0t Muta weapon range (`<= 2.95t`)
+        ;; and outside Thor 0.5t Javelin splash + 0.5t Muta radius (`>= 1.50t` pairwise sep):
+        ;; Ring 1 (r=1.35t, up to 5 slots -> chord 1.59t >= 1.48t),
+        ;; Ring 2 (r=2.90t, up to 11 slots staggered -> chord 1.63t & inter-ring >= 1.55t),
+        ;; Ring 3 (r=4.35t outer wrap for >16 Mutas). Zero attack-move boid-clumping!
         (define m1 (min n 5))
-        (define m2 (min (max 0 (- n 5)) 12))
-        (define m3 (max 0 (- n 17)))
+        (define m2 (min (max 0 (- n 5)) 11))
+        (define m3 (max 0 (- n 16)))
         (define slots-r1 : (Listof (Pairof Float Float))
           (for/list : (Listof (Pairof Float Float)) ([k (in-range m1)])
             (define ang (* two-pi (/ (exact->inexact k) (exact->inexact (max 1 m1)))))
-            (cons (clamp-coord (+ tx0 (* 1.40 (flcos ang))))
-                  (clamp-coord (+ ty0 (* 1.40 (flsin ang)))))))
+            (cons (clamp-coord (+ tx0 (* 1.35 (flcos ang))))
+                  (clamp-coord (+ ty0 (* 1.35 (flsin ang)))))))
         (define slots-r2 : (Listof (Pairof Float Float))
           (for/list : (Listof (Pairof Float Float)) ([k (in-range m2)])
-            (define ang (+ 0.26 (* two-pi (/ (exact->inexact k) (exact->inexact (max 1 m2))))))
+            (define ang (+ 0.2856 (* two-pi (/ (exact->inexact k) (exact->inexact (max 1 m2))))))
             (cons (clamp-coord (+ tx0 (* 2.90 (flcos ang))))
                   (clamp-coord (+ ty0 (* 2.90 (flsin ang)))))))
         (define slots-r3 : (Listof (Pairof Float Float))
@@ -6772,28 +7054,21 @@
               (if (= (uh-tag other) tag)
                   m
                   (min m (dist2 ux uy (uh-x other) (uh-y other))))))
-          ;; L42-P0-1c + L43-P0-1d + L47-P0-1a + L58-P2 (`z16` Muta Magic-Box):
-          ;; Require `>= 1.25t` pairwise clearance (outside Thor Javelin 0.5t splash radius / 1.0t diameter)
-          ;; and trigger `HOLD_POSITION (18)` as soon as within shooting range of the Thor (`<= 4.25t`) OR
-          ;; screening enemy AA (`<= 3.6t`, e.g., Marines in front of Thors) so Mutas fire immediately!
-          (define near-aa-in-range?
-            (for/or : Boolean ([e (in-list enemy-units)])
-              (and (hash? e)
-                   (not (dyn-u-snapshot-flag e))
-                   (enemy-anti-air-or-air-threat? e)
-                   (<= (dist2 ux uy (uh-x e) (uh-y e)) 3.6))))
+          ;; Splash-proof Mutalisk Magic-Box spread gate: require >= 1.35t pairwise clearance
+          ;; (strictly outside Thor 0.5t Javelin splash + 0.5t Muta radius) and tight <= 3.60t
+          ;; distance to focus Thor (well inside 4.31t Muta-vs-Thor center-to-center reach!)
+          ;; so outer-ring Mutalisks never freeze out of 3.0t weapon range!
           (define ready-to-hold?
-            (and (>= min-ally-sep 1.25)
-                 (or (<= d-thor 4.25)
-                     near-aa-in-range?
-                     (and (<= d-slot 1.05) (<= d-thor 4.35)))))
+            (and (>= min-ally-sep 1.35)
+                 (<= d-thor 3.60)))
           (cond
             [(and (< (uh-total-hp u) 32.0) (>= healthy-cnt 4))
+             ;; Pull wounded Mutalisk cleanly to a bounded 7.2t regen ring (never flying 40t off-screen!)
              (define dx (- ux tx0))
              (define dy (- uy ty0))
              (define d (max 0.01 (flsqrt (+ (* dx dx) (* dy dy)))))
-             (define kx (clamp-coord (+ ux (* 5.5 (/ dx d)))))
-             (define ky (clamp-coord (+ uy (* 5.5 (/ dy d)))))
+             (define kx (clamp-coord (+ tx0 (* 7.2 (/ dx d)))))
+             (define ky (clamp-coord (+ ty0 (* 7.2 (/ dy d)))))
              (spell-directive tag 'mutalisk 'move 'kite 0 kx ky 'muta-magicbox-wounded-pull)]
             [ready-to-hold?
              (spell-directive tag 'mutalisk 'hold-position 'hold-position 0 sx sy 'muta-magicbox-hold-fire)]
@@ -6891,10 +7166,9 @@
             s))
         (define out : (Listof spell-directive) '())
         (define handled-tags : (HashTable Integer Boolean) (make-hasheqv))
-        ;; L49-W2 (`b06` 1-Shot Tank Abort Fix): Check if a coordinated forward-blink strike squad
-        ;; (`>= 7` ready Stalkers with `total-hp >= 85.0`) is within strike reach (`<= 11.6t`) of
-        ;; a Sieged Tank or Colossus so Pass 1 Blink-Back does not peel a `90`-EHP Stalker (hit once
-        ;; by Tank splash: `80 -> 10` shields, `80` hull) backward before Pass 2 blinks forward!
+        ;; Check if a coordinated forward-blink strike squad (`>= 5` ready Stalkers with `total-hp >= 70.0`)
+        ;; is within strike reach (`<= 11.6t`) of a Sieged Tank or Colossus so Pass 1 Blink-Back does not
+        ;; peel lightly-splashed Stalkers backward right as Pass 2 blinks the whole squad forward!
         (define forward-strike-imminent? : Boolean
           (and allow-forward?
                (for/or : Boolean ([e (in-list vis-enemies)])
@@ -6902,13 +7176,14 @@
                       (let ([ex (uh-x e)] [ey (uh-y e)])
                         (>= (for/sum : Integer
                                      ([s (in-list stalkers)]
-                                      #:when (and (>= (uh-total-hp s) 85.0)
+                                      #:when (and (>= (uh-total-hp s) 70.0)
                                                   (>= current-frame (hash-ref blink-ht (uh-tag s) (lambda () -10000)))
                                                   (<= (dist2 (uh-x s) (uh-y s) ex ey) 11.6)))
                               1)
-                            7))))))
+                            5))))))
         ;; Pass 1: Injured Stalker Blink-Back (`shields < 25.0` OR `hull-hp < 44.0` OR `total-hp-ratio < 0.55`)
-        ;; Blinks `5.5t` back behind healthy friendly Stalkers (or away from nearest enemy threat)
+        ;; Cap defensive Blink-back strictly to 2.5-3.8t behind our healthy back rank (just enough to drop
+        ;; aggro without blinking 8t off-screen!) so Stalkers immediately re-engage into 6.0t firing range.
         (for ([s (in-list stalkers)])
           (define tag (uh-tag s))
           (define ready-f (hash-ref blink-ht tag (lambda () -10000)))
@@ -6916,7 +7191,7 @@
             (define sh (uh-shields s))
             (define hull-hp (max 0.0 (- (uh-total-hp s) sh)))
             (define injured?
-              (and (not (and forward-strike-imminent? (>= (uh-total-hp s) 85.0)))
+              (and (not (and forward-strike-imminent? (>= (uh-total-hp s) 70.0)))
                    (or (< sh 25.0) (< hull-hp 44.0) (< (uh-hp-ratio s) 0.55))))
             (when injured?
               (define ux (uh-x s))
@@ -6928,48 +7203,47 @@
               (when near-e
                 (define ex (uh-x near-e))
                 (define ey (uh-y near-e))
-                ;; Compute retreat vector away from threat, biased toward healthy friendly Stalkers behind us
+                ;; Compute retreat vector away from threat and locate our healthy back rank behind us
                 (define raw-dx (- ux ex))
                 (define raw-dy (- uy ey))
                 (define raw-d (max 0.01 (flsqrt (+ (* raw-dx raw-dx) (* raw-dy raw-dy)))))
                 (define away-x (/ raw-dx raw-d))
                 (define away-y (/ raw-dy raw-d))
-                (define-values (h-sx h-sy h-cnt)
-                  (for/fold ([sx : Float 0.0] [sy : Float 0.0] [cnt : Integer 0])
+                (define-values (h-sx h-sy h-cnt max-back-off)
+                  (for/fold ([sx : Float 0.0] [sy : Float 0.0] [cnt : Integer 0] [mbo : Float 0.0])
                             ([hs (in-list healthy-stalkers)]
                              #:when (and (not (= (uh-tag hs) tag))
-                                         (<= (dist2 ux uy (uh-x hs) (uh-y hs)) 10.0)
+                                         (<= (dist2 ux uy (uh-x hs) (uh-y hs)) 8.0)
                                          ;; Healthy ally is farther from enemy than we are (behind us!)
                                          (>= (dist2 (uh-x hs) (uh-y hs) ex ey) (- near-d 0.5))))
-                    (values (+ sx (uh-x hs)) (+ sy (uh-y hs)) (add1 cnt))))
+                    (define back-proj (+ (* (- (uh-x hs) ux) away-x) (* (- (uh-y hs) uy) away-y)))
+                    (values (+ sx (uh-x hs)) (+ sy (uh-y hs)) (add1 cnt)
+                            (max mbo (max 0.0 (min 3.0 back-proj))))))
                 (define-values (dir-x dir-y)
                   (if (> h-cnt 0)
                       (let* ([hcx (/ h-sx (exact->inexact h-cnt))]
                              [hcy (/ h-sy (exact->inexact h-cnt))]
-                             ;; Aim 2.0t behind healthy Stalker cluster centroid along away vector
-                             [tx (+ hcx (* 2.0 away-x))]
-                             [ty (+ hcy (* 2.0 away-y))]
+                             [tx (+ hcx (* 2.8 away-x))]
+                             [ty (+ hcy (* 2.8 away-y))]
                              [vx (- tx ux)]
                              [vy (- ty uy)]
                              [vd (max 0.01 (flsqrt (+ (* vx vx) (* vy vy))))])
-                        ;; Ensure we actually move away from the threat (`dot > 0.25`)
                         (if (> (+ (* (/ vx vd) away-x) (* (/ vy vd) away-y)) 0.25)
                             (values (/ vx vd) (/ vy vd))
                             (values away-x away-y)))
                       (values away-x away-y)))
-                ;; L59-P2 (`#1481` Waterfall Blink-Back): When a front-rank Stalker is close (`near-d <= 4.5t`)
-                ;; with healthy Stalkers behind it (`h-cnt >= 1`) and survivable hull (`>= 36`), step back
-                ;; `2.2..3.0t` behind the healthy rank while staying `<= 5.8t` from `(ex, ey)` so it keeps firing
-                ;; with ZERO DPS break! When already at max range (`near-d > 4.5t`), solo, or critical hull,
-                ;; Blink full `5.5t` back to escape focus-fire cleanly!
-                (define waterfall-arc?
-                  (and (<= near-d 4.5)
-                       (> h-cnt 0)
-                       (>= hull-hp 36.0)))
+                ;; Cap landing strictly to 2.5-3.8t behind our back rank (never 8t off-screen!).
+                ;; Waterfall Blink: when close (`near-d <= 4.5t`) with healthy allies behind us and
+                ;; survivable hull (`>= 36 HP`), step tightly `2.2-3.0t` staying `<= 5.8t` from enemy
+                ;; for zero DPS break; otherwise land `2.7-3.4t` behind back rank (`3.4-3.8t` solo).
                 (define step-dist : Float
-                  (if waterfall-arc?
-                      (max 2.2 (min 3.0 (max 2.2 (- 5.8 near-d))))
-                      5.5))
+                  (cond
+                    [(and (> h-cnt 0) (<= near-d 4.5) (>= hull-hp 36.0))
+                     (max 2.2 (min 3.0 (max 2.2 (- 5.8 near-d))))]
+                    [(> h-cnt 0)
+                     (min 6.0 (+ max-back-off (if (< hull-hp 36.0) 3.4 2.7)))]
+                    [else
+                     (if (< hull-hp 36.0) 3.8 3.4)]))
                 (define bx (clamp-coord (+ ux (* step-dist dir-x))))
                 (define by (clamp-coord (+ uy (* step-dist dir-y))))
                 (hash-set! blink-ht tag (+ current-frame STALKER-BLINK-COOLDOWN-FRAMES))
@@ -7046,25 +7320,31 @@
             (define hv-y (uh-y best-hv))
             (define hv-tag (uh-tag best-hv))
             (define hv-type (uh-raw-type best-hv))
-            ;; L44-P0-1a + L49-W1 + L49-W2: Trigger `siege-tank-sieged` forward Blink at
-            ;; `hv-centroid-d <= 10.6` (`strike-max-d <= 11.6`) BEFORE Tank splash lands, with
-            ;; `total-hp >= 85.0` and `tank-overlap-safe?` `n-strike >= 7` (`local-enemy-cnt <= 2 * n-strike`)!
-            (define hv-centroid-d (dist2 scx scy hv-x hv-y))
-            (define centroid-in-range?
-              (cond [(eq? hv-type 'siege-tank-sieged) (<= hv-centroid-d 10.6)]
-                    [(eq? hv-type 'colossus) (<= hv-centroid-d 10.15)]
-                    [else (<= hv-centroid-d 11.5)]))
+            ;; Evaluate centroid reach on the core strike Stalkers (`<= strike-max-d`) so trailing
+            ;; back-row Stalkers (`11.6..15.5t`) NEVER drag the squad centroid out of strike range
+            ;; and abort the whole squad's forward Tank snipe!
             (define strike-max-d : Float
               (cond [(eq? hv-type 'siege-tank-sieged) 11.6]
                     [(eq? hv-type 'colossus) 11.2]
                     [else 11.5]))
+            (define core-in-strike : (Listof Any)
+              (for/list : (Listof Any)
+                        ([s (in-list ready-healthy)]
+                         #:when (<= (dist2 (uh-x s) (uh-y s) hv-x hv-y) strike-max-d))
+                s))
+            (define hv-centroid-d : Float
+              (if (pair? core-in-strike)
+                  (let* ([cn (exact->inexact (length core-in-strike))]
+                         [ccx (/ (for/fold ([s : Float 0.0]) ([u (in-list core-in-strike)]) (+ s (uh-x u))) cn)]
+                         [ccy (/ (for/fold ([s : Float 0.0]) ([u (in-list core-in-strike)]) (+ s (uh-y u))) cn)])
+                    (dist2 ccx ccy hv-x hv-y))
+                  (dist2 scx scy hv-x hv-y)))
+            (define centroid-in-range?
+              (cond [(eq? hv-type 'siege-tank-sieged) (<= hv-centroid-d 10.6)]
+                    [(eq? hv-type 'colossus) (<= hv-centroid-d 10.15)]
+                    [else (<= hv-centroid-d 11.5)]))
             (define strike-stalkers
-              (if centroid-in-range?
-                  (for/list : (Listof Any)
-                            ([s (in-list ready-healthy)]
-                             #:when (<= (dist2 (uh-x s) (uh-y s) hv-x hv-y) strike-max-d))
-                    s)
-                  '()))
+              (if centroid-in-range? core-in-strike '()))
             (define local-enemy-cnt
               (for/sum : Integer ([e (in-list vis-enemies)]
                                   #:when (and (not (memq (uh-type e)
@@ -7086,9 +7366,21 @@
             (when (and (>= n-strike 5)
                        (<= local-enemy-cnt (* n-strike 2))
                        tank-overlap-safe?)
-              ;; Loop 76 P2: Fan forward-blinking Stalkers across a [-0.65, +0.65] rad surround arc
-              ;; around the centroid ray (sorted laterally to prevent path crossings and branch-cut
-              ;; inversions), landing at 1.25t Tank deadzone or 2.6t wide anti-splash arc on Colossus!
+              ;; Once core strike squad approves the forward snipe, bring ALL remaining Blink-ready
+              ;; Stalkers in the same squad (`total-hp >= 70.0`, `<= 15.5t` of HV target) into the
+              ;; forward Blink so trailing back-row Stalkers never get left behind out of range!
+              (define all-join-stalkers : (Listof Any)
+                (for/list : (Listof Any)
+                          ([s (in-list stalkers)]
+                           #:when (and (not (hash-has-key? handled-tags (uh-tag s)))
+                                       (>= (uh-total-hp s) 70.0)
+                                       (>= current-frame (hash-ref blink-ht (uh-tag s) (lambda () -10000)))
+                                       (<= (dist2 (uh-x s) (uh-y s) hv-x hv-y) 15.5)))
+                  s))
+              (define n-join (length all-join-stalkers))
+              ;; Fan forward-blinking Stalkers across a surround arc around the centroid ray
+              ;; (sorted laterally to prevent path crossings), landing at 1.25t Tank deadzone
+              ;; or 2.6t wide anti-splash arc on Colossus!
               (define land-r : Float
                 (cond [(eq? hv-type 'siege-tank-sieged) 1.25]
                       [(eq? hv-type 'colossus) 2.6]
@@ -7100,21 +7392,21 @@
               (define ray-px : Float (- ray-uy))
               (define ray-py : Float ray-ux)
               (define sorted-blinkers : (Listof Any)
-                (sort strike-stalkers
+                (sort all-join-stalkers
                       (lambda ([a : Any] [b : Any])
                         (define la : Float (+ (* (- (uh-x a) hv-x) ray-px) (* (- (uh-y a) hv-y) ray-py)))
                         (define lb : Float (+ (* (- (uh-x b) hv-x) ray-px) (* (- (uh-y b) hv-y) ray-py)))
                         (or (< la lb) (and (= la lb) (< (uh-tag a) (uh-tag b)))))))
               (define fan-half-ang : Float
                 (if (eq? hv-type 'siege-tank-sieged) 0.38 0.65))
-              (define n-blinkers-denom : Float (exact->inexact (max 1 (sub1 n-strike))))
+              (define n-blinkers-denom : Float (exact->inexact (max 1 (sub1 n-join))))
               (for ([s (in-list sorted-blinkers)]
                     [idx (in-naturals)])
                 (define tag (uh-tag s))
                 (define ux (uh-x s))
                 (define uy (uh-y s))
                 (define angle-off : Float
-                  (if (> n-strike 1)
+                  (if (> n-join 1)
                       (+ (- fan-half-ang) (* (* 2.0 fan-half-ang) (/ (exact->inexact idx) n-blinkers-denom)))
                       0.0))
                 (define ang : Float (+ base-ray-th angle-off))

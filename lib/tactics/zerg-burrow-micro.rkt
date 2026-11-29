@@ -2201,10 +2201,26 @@
         (or (pair? v) (and (real? v) (> v 0))))
       (units-have-any-type? units syms)))
 
+;; Physics: 11.0t mobile/static detector aura + 2.0t safety margin & 13.0t Scanner Sweep radius.
+(: ROACH-BURROW-DETECTOR-RADIUS Flonum)
+(define ROACH-BURROW-DETECTOR-RADIUS 13.0)
+
+(struct roach-tunnel-hp-tracker
+  ([last-frame : Integer]
+   [prev-hp-by-uid : (HashTable Integer Flonum)])
+  #:mutable #:transparent)
+
+(: DEFAULT-ROACH-TUNNEL-HP-TRACKER roach-tunnel-hp-tracker)
+(define DEFAULT-ROACH-TUNNEL-HP-TRACKER
+  (roach-tunnel-hp-tracker -1 (make-hasheqv)))
+
 ;; Burrowed Roach (`TunnelingClaws`) movement & regeneration micro:
-;; - When Roach HP ratio <= `SC2-ROACH-BURROW-HP-PCT-THRESH` (0.38) and Burrow is
-;;   researched: burrow down (`burrow-down`) and tunnel-move toward `base-x, base-y`
+;; - When Roach HP ratio <= `SC2-ROACH-BURROW-HP-PCT-THRESH` (0.38), Burrow is researched,
+;;   and NO enemy detector (Overseer/Observer/Raven/Turret/Cannon/Spore/ScannerSweep) is
+;;   within `13.0t`: burrow down (`burrow-down`) and tunnel-move toward `base-x, base-y`
 ;;   (`roach-tunnel-move`) if `tunneling-claws` is researched.
+;; - If detected within `13.0t` OR actively taking damage while burrowed: suppress burrow-down
+;;   and immediately unburrow (`1388`) so Roaches fight or kite instead of dying underground.
 ;; - When Burrowed Roach HP ratio >= `SC2-ROACH-UNBURROW-HP-PCT-THRESH` (0.82):
 ;;   unburrow (`burrow-up`) to re-engage.
 (: execute-roach-tunneling-burrow-micro (-> Any (Listof (Listof Any))))
@@ -2216,17 +2232,38 @@
     [(not (obs-has-unit-type? sanitized-obs 'ally-by-type ally-units '(roach roach-burrowed)))
      '()]
     [else
-     (define upgrades-raw (dyn-hash-ref sanitized-obs 'researched-upgrades '()))
-     (define upgrades : (Listof Any) (if (list? upgrades-raw) upgrades-raw '()))
-     (define has-burrow? : Boolean
-       (zerg-burrow-upgrade-researched? sanitized-obs))
-     (define has-tunneling? : Boolean
-       (or (not (not (dyn-hash-ref sanitized-obs 'tunneling-claws? #f)))
-           (not (not (memq 'tunneling-claws upgrades)))))
-     (define base-x (safe-exact-int (dyn-hash-ref sanitized-obs 'base-x SC2-DEFAULT-HOME-BASE-X) 32))
-     (define base-y (safe-exact-int (dyn-hash-ref sanitized-obs 'base-y SC2-DEFAULT-HOME-BASE-Y) 32))
-     (define enemy-raw (dyn-hash-ref sanitized-obs 'enemy-units '()))
-     (define enemy-units : (Listof Any) (if (list? enemy-raw) enemy-raw '()))
+     (define-values (frame _upgrades has-burrow? has-tunneling? bx-fl by-fl
+                           enemy-units enemy-bldgs eff1 eff2 eff3)
+       (fast-dodge-obs-header sanitized-obs
+                              (->float SC2-DEFAULT-HOME-BASE-X)
+                              (->float SC2-DEFAULT-HOME-BASE-Y)))
+     (define base-x (exact-round bx-fl))
+     (define base-y (exact-round by-fl))
+     (define prev-f (roach-tunnel-hp-tracker-last-frame DEFAULT-ROACH-TUNNEL-HP-TRACKER))
+     (define hp-tbl (roach-tunnel-hp-tracker-prev-hp-by-uid DEFAULT-ROACH-TUNNEL-HP-TRACKER))
+     (when (or (<= frame 0) (< frame prev-f) (> (- frame prev-f) 1200))
+       (hash-clear! hp-tbl))
+     (define same-frame? : Boolean (and (> frame 0) (= frame prev-f)))
+
+     (define det-ready? : Boolean #f)
+     (define det-fv : FlVector (flvector))
+     (define det-len : Fixnum 0)
+     (: det-within? (-> Any Flonum Flonum Flonum Boolean))
+     (define (det-within? self-u ux uy radius)
+       (or (fast-unit-revealed? self-u)
+           (begin
+             (unless det-ready?
+               (define-values (fv flen)
+                 (fast-build-enemy-detectors enemy-units enemy-bldgs eff1 eff2 eff3
+                                             SC2-MOBILE-DETECTOR-SYMS SC2-STATIC-DETECTOR-SYMS
+                                             BURROW-DETECTOR-EFFECT-SYMS
+                                             (->float SC2-BUILD-COMPLETE-PROGRESS)))
+               (set! det-fv fv)
+               (set! det-len flen)
+               (set! det-ready? #t))
+             (and (fx> det-len 0)
+                  (fast-flvec-det-within? det-fv det-len ux uy radius)))))
+
      (define actions : (Listof (Listof Any)) '())
      (: emit! (-> (Listof Any) Void))
      (define (emit! a) (set! actions (cons a actions)))
@@ -2236,6 +2273,7 @@
              #:when (and (hash? u)
                          (memq (dyn-hash-ref u 'type 'unknown) '(roach roach-burrowed))))
          (define uid (dyn-hash-ref u 'id 0))
+         (define uid-int (safe-exact-int uid 0))
          (define burrowed? (zerg-unit-burrowed? u 'roach-burrowed))
          (define cur-ab (safe-exact-int (dyn-hash-ref u 'order-ability-id 0) 0))
          (define mid-burrow-transition?
@@ -2243,14 +2281,30 @@
          (define hp (max 1.0 (safe-real (dyn-hash-ref u 'hp 145.0) 145.0)))
          (define max-hp (max 1.0 (safe-real (dyn-hash-ref u 'max-hp 145.0) 145.0)))
          (define hp-pct (/ hp max-hp))
-         (define ux (safe-real (dyn-hash-ref u 'x base-x) base-x))
-         (define uy (safe-real (dyn-hash-ref u 'y base-y) base-y))
+         (define ux (safe-real (dyn-hash-ref u 'x bx-fl) bx-fl))
+         (define uy (safe-real (dyn-hash-ref u 'y by-fl) by-fl))
+         (define explicit-prev-hp (dyn-hash-ref u 'prev-hp #f))
+         (define prev-hp : Flonum
+           (cond
+             [(real? explicit-prev-hp) (safe-real explicit-prev-hp hp)]
+             [(and (> frame 0) (hash-has-key? hp-tbl uid-int))
+              (hash-ref hp-tbl uid-int (lambda () hp))]
+             [else hp]))
+         (define detected-near? (det-within? u ux uy ROACH-BURROW-DETECTOR-RADIUS))
+         (define burrowed-taking-damage? : Boolean
+           (and burrowed?
+                (or (eq? (dyn-hash-ref u 'under-attack? #f) #t)
+                    (eq? (dyn-hash-ref u 'taking-damage? #f) #t)
+                    (< hp (- prev-hp 0.5)))))
+         (when (and (> frame 0) (not same-frame?))
+           (hash-set! hp-tbl uid-int hp))
          (define-values (nearest-e dist-e) (nearest-enemy-and-dist ux uy enemy-units))
          (cond
            [mid-burrow-transition? (void)]
            [(and (not burrowed?)
                  (<= hp-pct SC2-ROACH-BURROW-HP-PCT-THRESH)
-                 (<= dist-e 12.0))
+                 (<= dist-e 12.0)
+                 (not detected-near?))
             (emit! (list 'burrow-down uid 'roach-regen-escape 1386))
             (when has-tunneling?
               (define-values (kx ky)
@@ -2261,6 +2315,8 @@
                                          5)
                     (values base-x base-y)))
               (emit! (list 'roach-tunnel-move uid kx ky)))]
+           [(and burrowed? (or detected-near? burrowed-taking-damage?))
+            (emit! (list 'burrow-up uid 'roach-detected-emergency-unburrow 1388))]
            [(and burrowed? (< hp-pct SC2-ROACH-UNBURROW-HP-PCT-THRESH))
             (when has-tunneling?
               (define-values (kx ky)
@@ -2273,6 +2329,8 @@
               (emit! (list 'roach-tunnel-move uid kx ky)))]
            [(and burrowed? (>= hp-pct SC2-ROACH-UNBURROW-HP-PCT-THRESH))
             (emit! (list 'burrow-up uid 'roach-healed-reengage 1388))])))
+     (when (> frame 0)
+       (set-roach-tunnel-hp-tracker-last-frame! DEFAULT-ROACH-TUNNEL-HP-TRACKER frame))
      (reverse actions)]))
 
 ;; Burrowed Infestor movement, cast & escape micro:
@@ -2621,14 +2679,19 @@
                         (or took-damage?
                             (and (<= hp-pct 0.65)
                                  (ranged-within? ux uy 8.5)))
-                        (not (det-within? u ux uy 11.0)))
+                        (not (det-within? u ux uy ROACH-BURROW-DETECTOR-RADIUS)))
                (set! new-last-burrow frame)
                (emit! (list 'burrow-down raw-uid 'reactive-attack-dodge ab-id)))]
             [else
              (define dwell (- frame last-burrow))
+             (define burrowed-under-fire? : Boolean
+               (or took-damage?
+                   (eq? (dyn-hash-ref u 'under-attack? #f) #t)
+                   (eq? (dyn-hash-ref u 'taking-damage? #f) #t)))
              (define should-pop-up? : Boolean
                (cond
-                 [(det-within? u ux uy 11.0) #t]
+                 [(det-within? u ux uy ROACH-BURROW-DETECTOR-RADIUS) #t]
+                 [burrowed-under-fire? #t]
                  [(>= hp-pct 0.80) #t]
                  [(and (>= dwell 48)
                        (>= hp-pct 0.65)

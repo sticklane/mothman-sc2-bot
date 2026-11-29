@@ -30,6 +30,8 @@
  find-main-ramp-geometry
  solve-terran-ramp-wall-analytical
  solve-terran-ramp-wall
+ solve-terran-natural-wall-analytical
+ solve-terran-natural-wall
  terran-wall-barracks-slot?
  terran-wall-barracks-addon-clear?
  terran-wall-seal-coord?
@@ -721,10 +723,20 @@
                                           (strict-hg-footprint? dx0 dy0 1.0 1.0)))
                     (list dx0 dy0 (tangent-proj dx0 dy0))))
 
-                (define best-score -1e9)
-                (define best-sol #f)
+                (define best-bare-score -1e9)
+                (define best-bare-sol #f)
+                (define best-addon-score -1e9)
+                (define best-addon-sol #f)
+                (define addon-out-delta
+                  (+ (* SC2-TERRAN-ADDON-OFFSET-X rdx)
+                     (* SC2-TERRAN-ADDON-OFFSET-Y rdy)))
                 (for ([rc (in-list rax-cands)])
                   (match-define (list bx by ax ay addon-hg? r-proj) rc)
+                  (define addon-out-proj (+ (* (- ax rx) rdx) (* (- ay ry) rdy)))
+                  (define addon-exposed-front?
+                    (and (>= rdx 0.0)
+                         (> addon-out-delta 0.15)
+                         (> addon-out-proj -1.25)))
                   (define left-depots
                     (filter (lambda (dc)
                               (match-define (list d1x d1y d1-proj) dc)
@@ -748,6 +760,7 @@
                         (and addon-hg?
                              (footprints-disjoint? d1x d1y 1.0 1.0 ax ay 1.0 1.0)
                              (footprints-disjoint? d2x d2y 1.0 1.0 ax ay 1.0 1.0)))
+                      (define addon-safe-inside? (and addon-clear? (not addon-exposed-front?)))
                       (define d1-touches-rax?
                         (<= (footprints-touch-gap d1x d1y 1.0 1.0 bx by 1.5 1.5) 0.05))
                       (define d2-touches-rax?
@@ -766,37 +779,52 @@
                         (and d1-touches-rax?
                              d2-touches-rax?
                              (seals-cleanly? bare-rects)))
-                      (define seals-with-addon?
-                        (and (not seals-bare?)
-                             addon-clear?
-                             (>= rdx 0.0)
-                             (or d1-touches-rax? d1-touches-addon?)
-                             (or d2-touches-rax? d2-touches-addon?)
-                             (seals-cleanly? (cons (list ax ay 1.0 1.0) bare-rects))))
-                      (when (or seals-bare? seals-with-addon?)
-                        (define edge-bonus
-                          (+ (if (footprints-share-edge? d1x d1y 1.0 1.0 bx by 1.5 1.5) 60.0 0.0)
-                             (if (footprints-share-edge? d2x d2y 1.0 1.0 bx by 1.5 1.5) 60.0 0.0)))
-                        (define dist-pen
-                          (+ (dist2d bx by rx ry)
-                             (* 0.65 (dist2d d1x d1y rx ry))
-                             (* 0.65 (dist2d d2x d2y rx ry))))
-                        (define tier-bonus
-                          (cond
-                            [(and seals-bare? addon-clear?) 2000.0]
-                            [seals-bare?                    1200.0]
-                            [else                            400.0]))
-                        (define sc
-                          (+ tier-bonus
-                             edge-bonus
-                             (- (* 10.0 dist-pen))))
-                        (when (> sc best-score)
-                          (set! best-score sc)
-                          (set! best-sol (list d1x d1y d2x d2y bx by ax ay addon-clear? seals-with-addon?)))))))
+                      (define edge-bonus
+                        (+ (if (footprints-share-edge? d1x d1y 1.0 1.0 bx by 1.5 1.5) 60.0 0.0)
+                           (if (footprints-share-edge? d2x d2y 1.0 1.0 bx by 1.5 1.5) 60.0 0.0)))
+                      (define dist-pen
+                        (+ (dist2d bx by rx ry)
+                           (* 0.65 (dist2d d1x d1y rx ry))
+                           (* 0.65 (dist2d d2x d2y rx ry))))
+                      (cond
+                        [seals-bare?
+                         ;; On east-facing ramps (`rdx >= 0`), heavily prefer bare 3-piece
+                         ;; Depot + Barracks + Depot seals where the fragile 400 HP add-on
+                         ;; is NOT exposed on the outer front face of the wall.
+                         (define tier-bonus
+                           (cond
+                             [(< rdx 0.0)
+                              (if addon-clear? 2000.0 1200.0)]
+                             [addon-safe-inside? 2000.0]
+                             [(not addon-clear?) 1800.0]
+                             [else               1100.0]))
+                         (define sc (+ tier-bonus edge-bonus (- (* 10.0 dist-pen))))
+                         (when (> sc best-bare-score)
+                           (set! best-bare-score sc)
+                           (set! best-bare-sol
+                                 (list d1x d1y d2x d2y bx by ax ay
+                                       addon-clear? #f addon-safe-inside? addon-exposed-front?)))]
+                        [(and (not best-bare-sol)
+                              addon-clear?
+                              (>= rdx 0.0)
+                              (or d1-touches-rax? d1-touches-addon?)
+                              (or d2-touches-rax? d2-touches-addon?)
+                              (seals-cleanly? (cons (list ax ay 1.0 1.0) bare-rects)))
+                         ;; Strictly last-resort fallback ONLY when zero bare 3-piece seal exists.
+                         (define sc (+ 400.0 edge-bonus (- (* 10.0 dist-pen))))
+                         (when (> sc best-addon-score)
+                           (set! best-addon-score sc)
+                           (set! best-addon-sol
+                                 (list d1x d1y d2x d2y bx by ax ay
+                                       addon-clear? #t addon-safe-inside? addon-exposed-front?)))]))))
 
+                (define best-sol (or best-bare-sol best-addon-sol))
                 (cond
                   [best-sol
-                   (match-define (list d1x d1y d2x d2y bx by ax ay addon-clear? seals-with-addon?) best-sol)
+                   (match-define (list d1x d1y d2x d2y bx by ax ay
+                                       addon-clear? seals-with-addon?
+                                       addon-safe-inside? addon-exposed-front?)
+                     best-sol)
                    (define east-facing? (or (>= rdx 0.0) seals-with-addon?))
                    (define dy-tot (exact->inexact (- nat-y base-y)))
                    (define prod-x (snap-3x3-coord (if east-facing? (- base-x 7.5) (+ base-x 4.5))))
@@ -806,6 +834,8 @@
                                           'west-facing-ramp-addon-inside)
                          'east-facing-ramp? east-facing?
                          'addon-clear? addon-clear?
+                         'addon-safe-inside? addon-safe-inside?
+                         'addon-exposed-front? addon-exposed-front?
                          'seals-with-addon? seals-with-addon?
                          'ramp-x rx
                          'ramp-y ry
@@ -938,6 +968,10 @@
         (define s2 (cons (+ door-x 2.0) door-y))
         (define px (snap-2x2-coord (+ door-x 0.5)))
         (define py (snap-2x2-coord (- door-y (* 3.5 sy))))
+        (define sbx (snap-2x2-coord (- door-x 1.5)))
+        (define sby (snap-2x2-coord (- door-y (* 2.5 sy))))
+        (define bpx (snap-2x2-coord (- door-x 1.5)))
+        (define bpy (snap-2x2-coord (- door-y (* 4.5 sy))))
         (define park-x (- door-x (* 2.2 out-ux)))
         (define park-y (- door-y (* 2.2 sy)))
         (hash 'locus 'natural-choke
@@ -946,6 +980,8 @@
               'door-y door-y
               'door-park (cons park-x park-y)
               'pylon (cons px py)
+              'shield-battery (cons sbx sby)
+              'backup-pylon (cons bpx bpy)
               'slot-1 s1
               'slot-2 s2
               'slot-3 #f
@@ -958,6 +994,10 @@
         (define s2 (cons door-x (+ door-y 2.0)))
         (define px (snap-2x2-coord (- door-x (* 3.5 sx))))
         (define py (snap-2x2-coord (+ door-y 0.5)))
+        (define sbx (snap-2x2-coord (- door-x (* 2.5 sx))))
+        (define sby (snap-2x2-coord (- door-y 1.5)))
+        (define bpx (snap-2x2-coord (- door-x (* 4.5 sx))))
+        (define bpy (snap-2x2-coord (- door-y 1.5)))
         (define park-x (- door-x (* 2.2 sx)))
         (define park-y (- door-y (* 2.2 out-uy)))
         (hash 'locus 'natural-choke
@@ -966,6 +1006,8 @@
               'door-y door-y
               'door-park (cons park-x park-y)
               'pylon (cons px py)
+              'shield-battery (cons sbx sby)
+              'backup-pylon (cons bpx bpy)
               'slot-1 s1
               'slot-2 s2
               'slot-3 #f
@@ -987,12 +1029,18 @@
         (define s2 (cons (+ door-x 2.0) door-y))
         (define px (snap-2x2-coord (- door-x 0.5)))
         (define py (snap-2x2-coord (- door-y (* 3.5 sy))))
+        (define sbx (snap-2x2-coord (+ door-x 1.5)))
+        (define sby (snap-2x2-coord (- door-y (* 2.5 sy))))
+        (define bpx (snap-2x2-coord (+ door-x 1.5)))
+        (define bpy (snap-2x2-coord (- door-y (* 4.5 sy))))
         (hash 'locus 'main-ramp
               'door (cons door-x door-y)
               'door-x door-x
               'door-y door-y
               'door-park (cons (- door-x (* 2.2 ux)) (- door-y (* 2.2 uy)))
               'pylon (cons px py)
+              'shield-battery (cons sbx sby)
+              'backup-pylon (cons bpx bpy)
               'slot-1 s1
               'slot-2 s2
               'slot-3 #f
@@ -1003,12 +1051,18 @@
         (define s2 (cons door-x (+ door-y 2.0)))
         (define px (snap-2x2-coord (- door-x (* 3.5 sx))))
         (define py (snap-2x2-coord (- door-y 0.5)))
+        (define sbx (snap-2x2-coord (- door-x (* 2.5 sx))))
+        (define sby (snap-2x2-coord (+ door-y 1.5)))
+        (define bpx (snap-2x2-coord (- door-x (* 4.5 sx))))
+        (define bpy (snap-2x2-coord (+ door-y 1.5)))
         (hash 'locus 'main-ramp
               'door (cons door-x door-y)
               'door-x door-x
               'door-y door-y
               'door-park (cons (- door-x (* 2.2 ux)) (- door-y (* 2.2 uy)))
               'pylon (cons px py)
+              'shield-battery (cons sbx sby)
+              'backup-pylon (cons bpx bpy)
               'slot-1 s1
               'slot-2 s2
               'slot-3 #f
@@ -1567,7 +1621,138 @@
        (sort door-cands-raw <
              #:key (lambda (dc) (dist2d (first dc) (second dc) center-x center-y))))
 
-     (define (build-and-validate-wall s1 s2 s3 door-x door-y pyl w-rects [sealed? #t])
+     (define (find-door-shield-battery door-x door-y dlx dly pyl w-rects)
+       (and pyl
+            (let ()
+              (define best-prim #f)
+              (define best-prim-sc -1e9)
+              (define best-fb #f)
+              (define best-fb-sc -1e9)
+              (define base-rects (append nat-base-rects (cons (list (car pyl) (cdr pyl) 1.0 1.0) w-rects)))
+              (for* ([dy-i (in-range -5 6)]
+                     [dx-i (in-range -5 6)])
+                (define sbx (exact->inexact (+ (exact-round door-x) dx-i)))
+                (define sby (exact->inexact (+ (exact-round door-y) dy-i)))
+                (define d-door (dist2d sbx sby door-x door-y))
+                (define sb-rear (- (+ (* (- sbx door-x) out-dx) (* (- sby door-y) out-dy))))
+                (define lat (abs (+ (* (- sbx door-x) (- out-dy)) (* (- sby door-y) out-dx))))
+                (define prim? (and (>= d-door 2.0) (<= d-door 3.2) (>= sb-rear 1.4)))
+                (define fb? (and (not prim?) (>= d-door 1.6) (<= d-door 4.5) (>= sb-rear 1.0)))
+                (when (and (or prim? (and (not best-prim) fb?))
+                           (<= (dist2d sbx sby (car pyl) (cdr pyl)) 6.4)
+                           (outside-nexus-pads? sbx sby 1.0 1.0)
+                           (footprints-disjoint? sbx sby 1.0 1.0 door-x door-y 0.5 0.5)
+                           (footprints-disjoint? sbx sby 1.0 1.0 (car pyl) (cdr pyl) 1.0 1.0)
+                           (andmap (lambda (r)
+                                     (footprints-disjoint? sbx sby 1.0 1.0
+                                                           (first r) (second r) (third r) (fourth r)))
+                                   w-rects)
+                           (strict-slot-buildable? sbx sby 1.0 1.0))
+                  (define sc
+                    (+ (if (>= sb-rear 1.8) 50.0 0.0)
+                       (* 10.0 sb-rear)
+                       (- (* 14.0 lat))
+                       (- (* 12.0 (abs (- d-door 2.6))))))
+                  (when (or (and prim? (> sc best-prim-sc))
+                            (and (not prim?) (not best-prim) (> sc best-fb-sc)))
+                    (define rects-with-sb (cons (list sbx sby 1.0 1.0) base-rects))
+                    (when (bfs-reach? rects-with-sb (car src-pt) (cdr src-pt) dlx dly)
+                      (if prim?
+                          (begin (set! best-prim-sc sc) (set! best-prim (cons sbx sby)))
+                          (begin (set! best-fb-sc sc) (set! best-fb (cons sbx sby))))))))
+              (or best-prim best-fb))))
+
+     (define (find-backup-pylon wall-slots door-x door-y dlx dly pyl sb w-rects)
+       (and pyl
+            (let ()
+              (define wcx (/ (for/sum ([s (in-list wall-slots)]) (car s)) (max 1 (length wall-slots))))
+              (define wcy (/ (for/sum ([s (in-list wall-slots)]) (cdr s)) (max 1 (length wall-slots))))
+              (define best-all #f)
+              (define best-all-sc -1e9)
+              (define best-part #f)
+              (define best-part-sc -1e9)
+              (define extra-rects
+                (append nat-base-rects
+                        (cons (list (car pyl) (cdr pyl) 1.0 1.0)
+                              (if sb (cons (list (car sb) (cdr sb) 1.0 1.0) w-rects) w-rects))))
+              (for* ([dy-i (in-range -7 8)]
+                     [dx-i (in-range -7 8)])
+                (define bpx (exact->inexact (+ (exact-round wcx) dx-i)))
+                (define bpy (exact->inexact (+ (exact-round wcy) dy-i)))
+                (define bp-rear (- (+ (* (- bpx wcx) out-dx) (* (- bpy wcy) out-dy))))
+                (define d-pyl (dist2d bpx bpy (car pyl) (cdr pyl)))
+                (when (and (>= bp-rear 1.0)
+                           (<= (dist2d bpx bpy wcx wcy) 6.5)
+                           (outside-nexus-pads? bpx bpy 1.0 1.0)
+                           (footprints-disjoint? bpx bpy 1.0 1.0 door-x door-y 0.5 0.5)
+                           (footprints-disjoint? bpx bpy 1.0 1.0 (car pyl) (cdr pyl) 1.0 1.0)
+                           (or (not sb) (footprints-disjoint? bpx bpy 1.0 1.0 (car sb) (cdr sb) 1.0 1.0))
+                           (andmap (lambda (s)
+                                     (footprints-disjoint? bpx bpy 1.0 1.0 (car s) (cdr s) 1.5 1.5))
+                                   wall-slots)
+                           (strict-slot-buildable? bpx bpy 1.0 1.0))
+                  (define pow-cnt
+                    (count (lambda (s) (<= (dist2d bpx bpy (car s) (cdr s)) 6.25)) wall-slots))
+                  (define pow-all? (= pow-cnt (length wall-slots)))
+                  (define pow-sb? (and sb (<= (dist2d bpx bpy (car sb) (cdr sb)) 6.4)))
+                  (when (> pow-cnt 0)
+                    (define sc
+                      (+ (* 100.0 pow-cnt)
+                         (if pow-sb? 120.0 0.0)
+                         (if (>= bp-rear 2.0) 80.0 (if (>= bp-rear 1.4) 35.0 0.0))
+                         (if (>= d-pyl 3.0) 45.0 (if (>= d-pyl 2.2) 15.0 0.0))
+                         (* 8.0 bp-rear)
+                         (- (* 3.0 (abs (- (dist2d bpx bpy wcx wcy) 4.2))))))
+                    (when (or (and pow-all? (> sc best-all-sc))
+                              (and (not pow-all?) (not best-all) (> sc best-part-sc)))
+                      (define rects-with-bp (cons (list bpx bpy 1.0 1.0) extra-rects))
+                      (when (bfs-reach? rects-with-bp (car src-pt) (cdr src-pt) dlx dly)
+                        (if pow-all?
+                            (begin (set! best-all-sc sc) (set! best-all (cons bpx bpy)))
+                            (begin (set! best-part-sc sc) (set! best-part (cons bpx bpy)))))))))
+              (or best-all best-part))))
+
+     (define (find-door-spine-anchor door-x door-y dlx dly w-rects)
+       (define best-prim #f)
+       (define best-prim-sc -1e9)
+       (define best-fb #f)
+       (define best-fb-sc -1e9)
+       (define base-rects (append nat-base-rects w-rects))
+       (for* ([dy-i (in-range -6 7)]
+              [dx-i (in-range -6 7)])
+         (define spx (exact->inexact (+ (exact-round door-x) dx-i)))
+         (define spy (exact->inexact (+ (exact-round door-y) dy-i)))
+         (define d-door (dist2d spx spy door-x door-y))
+         (define sp-rear (- (+ (* (- spx door-x) out-dx) (* (- spy door-y) out-dy))))
+         (define lat (abs (+ (* (- spx door-x) (- out-dy)) (* (- spy door-y) out-dx))))
+         (define prim? (and (>= d-door 2.0) (<= d-door 3.8) (>= sp-rear 1.6)))
+         (define fb? (and (not prim?) (>= d-door 1.6) (<= d-door 5.5) (>= sp-rear 1.0)))
+         (when (and (or prim? (and (not best-prim) fb?))
+                    (outside-nexus-pads? spx spy 1.0 1.0)
+                    (footprints-disjoint? spx spy 1.0 1.0 door-x door-y 0.5 0.5)
+                    (andmap (lambda (r)
+                              (footprints-disjoint? spx spy 1.0 1.0
+                                                    (first r) (second r) (third r) (fourth r)))
+                            w-rects)
+                    (strict-slot-buildable? spx spy 1.0 1.0))
+           (define sc
+             (+ (if (>= sp-rear 2.0) 50.0 0.0)
+                (* 10.0 sp-rear)
+                (- (* 12.0 lat))
+                (- (* 10.0 (abs (- d-door 2.7))))))
+           (when (or (and prim? (> sc best-prim-sc))
+                     (and (not prim?) (not best-prim) (> sc best-fb-sc)))
+             (define rects-with-sp (cons (list spx spy 1.0 1.0) base-rects))
+             (when (bfs-reach? rects-with-sp (car src-pt) (cdr src-pt) dlx dly)
+               (if prim?
+                   (begin (set! best-prim-sc sc) (set! best-prim (cons spx spy)))
+                   (begin (set! best-fb-sc sc) (set! best-fb (cons spx spy))))))))
+       (or best-prim best-fb))
+
+     (define (build-and-validate-wall s1 s2 s3 door-x door-y pyl w-rects [sealed? #t]
+                                      #:enrich? [enrich? #f]
+                                      #:dlx [dlx (- (exact-floor door-x) win-x0)]
+                                      #:dly [dly (- (exact-floor door-y) win-y0)])
        (define all-rects
          (if pyl
              (cons (list (car pyl) (cdr pyl) 1.0 1.0) w-rects)
@@ -1579,7 +1764,14 @@
                 (wide-seal-ok? eff-all-rects (cons door-rect eff-all-rects)))
             (let ()
               (define park (compute-door-park door-x door-y eff-all-rects))
-              (define cand-ht
+              (define slot-pts (append (list s1 s2) (if s3 (list s3) '())))
+              (define sb (and enrich? require-pylon?
+                              (find-door-shield-battery door-x door-y dlx dly pyl w-rects)))
+              (define bp (and enrich? require-pylon?
+                              (find-backup-pylon slot-pts door-x door-y dlx dly pyl sb w-rects)))
+              (define spine (and enrich? (not require-pylon?)
+                                 (find-door-spine-anchor door-x door-y dlx dly w-rects)))
+              (define base-ht
                 (hash 'locus target-locus
                       'door (cons door-x door-y)
                       'door-x door-x
@@ -1591,6 +1783,13 @@
                       'slot-3 s3
                       'sealed? sealed?
                       'grid-solved? #t))
+              (define cand-ht
+                (cond
+                  [(and enrich? require-pylon?)
+                   (hash-set (hash-set base-ht 'shield-battery sb) 'backup-pylon bp)]
+                  [(and enrich? (not require-pylon?))
+                   (hash-set base-ht 'spine-anchor spine)]
+                  [else base-ht]))
               (if require-pylon?
                   (and (protoss-wall-valid-on-grids? cand-ht bx-f by-f nx-f ny-f map-grids)
                        cand-ht)
@@ -1599,37 +1798,47 @@
      (define (find-rear-pylon wall-slots door-x door-y dlx dly w-rects)
        (define wcx (/ (for/sum ([s (in-list wall-slots)]) (car s)) (max 1 (length wall-slots))))
        (define wcy (/ (for/sum ([s (in-list wall-slots)]) (cdr s)) (max 1 (length wall-slots))))
-       (define best-p #f)
-       (define best-psc -1e9)
+       (define sb-ideal-x (- door-x (* 2.4 out-dx)))
+       (define sb-ideal-y (- door-y (* 2.4 out-dy)))
+       (define best-deep #f)
+       (define best-deep-sc -1e9)
+       (define best-fb #f)
+       (define best-fb-sc -1e9)
        (for* ([dy-i (in-range -6 7)]
               [dx-i (in-range -6 7)])
          (define px (exact->inexact (+ (exact-round wcx) dx-i)))
          (define py (exact->inexact (+ (exact-round wcy) dy-i)))
          (define rear-proj (- (+ (* (- px wcx) out-dx) (* (- py wcy) out-dy))))
          (define rear-dist (dist2d px py wcx wcy))
-         (define ideal-band? (and (>= rear-proj 1.5) (>= rear-dist 3.2) (<= rear-dist 5.0)))
-         (define psc
-           (+ (if ideal-band? 200.0 0.0)
-              (if (>= rear-proj 1.5) 40.0 0.0)
-              (* 10.0 rear-proj)
-              (- (* 4.0 (abs (- rear-dist 4.0))))))
-         (when (and (> psc best-psc)
-                    (>= rear-proj 0.75)
+         (define deep? (>= rear-proj 2.0))
+         (define fb? (and (not deep?) (>= rear-proj 1.4)))
+         (when (and (or deep? (and (not best-deep) fb?))
                     (>= rear-dist 2.0)
-                    (<= rear-dist 5.8)
-                    (outside-nexus-pads? px py 1.0 1.0)
-                    (footprints-disjoint? px py 1.0 1.0 door-x door-y 0.5 0.5)
-                    (andmap (lambda (s)
-                              (and (footprints-disjoint? px py 1.0 1.0 (car s) (cdr s) 1.5 1.5)
-                                   (<= (dist2d px py (car s) (cdr s)) 6.25)))
-                            wall-slots)
-                    (strict-slot-buildable? px py 1.0 1.0)
-                    (let ([rects-with-pyl (append nat-base-rects (cons (list px py 1.0 1.0) w-rects))])
-                      (and (bfs-reach? rects-with-pyl (car src-pt) (cdr src-pt) dlx dly)
-                           (bfs-reach? rects-with-pyl dlx dly (car dst-pt) (cdr dst-pt)))))
-           (set! best-psc psc)
-           (set! best-p (cons px py))))
-       best-p)
+                    (<= rear-dist 6.0))
+           (define ideal-band? (and (>= rear-proj 2.2) (>= rear-dist 3.0) (<= rear-dist 5.2)))
+           (define blocks-sb-spot? (< (dist2d px py sb-ideal-x sb-ideal-y) 1.5))
+           (define psc
+             (+ (if ideal-band? 240.0 0.0)
+                (if deep? 80.0 0.0)
+                (* 12.0 rear-proj)
+                (- (* 3.5 (abs (- rear-dist 4.0))))
+                (if blocks-sb-spot? -25.0 0.0)))
+           (when (and (or (and deep? (> psc best-deep-sc))
+                          (and (not deep?) (not best-deep) (> psc best-fb-sc)))
+                      (outside-nexus-pads? px py 1.0 1.0)
+                      (footprints-disjoint? px py 1.0 1.0 door-x door-y 0.5 0.5)
+                      (andmap (lambda (s)
+                                (and (footprints-disjoint? px py 1.0 1.0 (car s) (cdr s) 1.5 1.5)
+                                     (<= (dist2d px py (car s) (cdr s)) 6.25)))
+                              wall-slots)
+                      (strict-slot-buildable? px py 1.0 1.0)
+                      (let ([rects-with-pyl (append nat-base-rects (cons (list px py 1.0 1.0) w-rects))])
+                        (and (bfs-reach? rects-with-pyl (car src-pt) (cdr src-pt) dlx dly)
+                             (bfs-reach? rects-with-pyl dlx dly (car dst-pt) (cdr dst-pt)))))
+             (if deep?
+                 (begin (set! best-deep-sc psc) (set! best-deep (cons px py)))
+                 (begin (set! best-fb-sc psc) (set! best-fb (cons px py)))))))
+       (or best-deep best-fb))
 
      (define (compute-door-park door-x door-y all-rects)
        (define raw-px (- door-x (* 2.2 out-dx)))
@@ -1691,6 +1900,35 @@
              (hash-set! s-touch-s si (cons sj (hash-ref s-touch-s si '())))
              (hash-set! s-touch-s sj (cons si (hash-ref s-touch-s sj '())))))))
 
+     ;; 1-tile door tuck helpers: prefer tucking the Hold Position gap against the
+     ;; Natural Nexus corner/edge or cliff edge (limiting Zergling surround arc to <= 2 Lings)
+     ;; over an exposed mid-wall gap.
+     (define (door-tucked-nexus-edge? dx dy)
+       (and (pair? nat-base-rects)
+            (footprints-share-edge? dx dy 0.5 0.5 nx-f ny-f 2.5 2.5)))
+     (define (door-tucked-nexus? dx dy)
+       (and (pair? nat-base-rects)
+            (<= (footprints-touch-gap dx dy 0.5 0.5 nx-f ny-f 2.5 2.5) 0.05)))
+     (define (door-tucked-cliff? dx dy)
+       (define ix (exact-floor dx))
+       (define iy (exact-floor dy))
+       (define (cliff-cell? cx cy)
+         (or (< cx 0) (>= cx w) (< cy 0) (>= cy h)
+             (not (grid-cell-positive? (pref cx cy)))))
+       (or (cliff-cell? (add1 ix) iy)
+           (cliff-cell? (sub1 ix) iy)
+           (cliff-cell? ix (add1 iy))
+           (cliff-cell? ix (sub1 iy))))
+     (define (door-tucked-anchor? dx dy)
+       (or (door-tucked-nexus? dx dy) (door-tucked-cliff? dx dy)))
+     (define (door-tuck-bonus dx dy [sandwiched? #f])
+       (cond
+         [(door-tucked-nexus-edge? dx dy) 185.0]
+         [(door-tucked-nexus? dx dy)      165.0]
+         [(door-tucked-cliff? dx dy)      155.0]
+         [sandwiched?                     100.0]
+         [else                              0.0]))
+
      ;; 1a. Try 2x 3x3 slots + 1x1 doorway (with rear 2x2 Pylon when `require-pylon?` is #t)
      (define best-wall #f)
      (define best-wsc -1e9)
@@ -1698,21 +1936,32 @@
      (define a1-deadline (min cand-deadline (+ start-ms (if main-ramp? 60.0 10.0))))
      (when (not skip-1ab?)
      (define door-cands-1a
-       (let ([filtered
-              (filter (lambda (dc)
-                        (define dx0 (first dc))
-                        (define dy0 (second dc))
-                        (ormap (lambda (s)
-                                 (and (<= (abs (- (car s) dx0)) 2.1)
-                                      (<= (abs (- (cdr s) dy0)) 2.1)
-                                      (footprints-disjoint? (car s) (cdr s) 1.5 1.5 dx0 dy0 0.5 0.5)
-                                      (footprints-share-edge? (car s) (cdr s) 1.5 1.5 dx0 dy0 0.5 0.5)))
-                               slot3x3-cands))
-                      door-cands)])
-         (if (> (length filtered) 40) (take filtered 40) filtered)))
+       (let* ([filtered
+               (filter (lambda (dc)
+                         (define dx0 (first dc))
+                         (define dy0 (second dc))
+                         (ormap (lambda (s)
+                                  (and (<= (abs (- (car s) dx0)) 2.1)
+                                       (<= (abs (- (cdr s) dy0)) 2.1)
+                                       (footprints-disjoint? (car s) (cdr s) 1.5 1.5 dx0 dy0 0.5 0.5)
+                                       (footprints-share-edge? (car s) (cdr s) 1.5 1.5 dx0 dy0 0.5 0.5)))
+                                slot3x3-cands))
+                       door-cands)]
+              [ordered
+               (sort filtered <
+                     #:key (lambda (dc)
+                             (define dx0 (first dc))
+                             (define dy0 (second dc))
+                             (define d (dist2d dx0 dy0 center-x center-y))
+                             (cond
+                               [(door-tucked-nexus? dx0 dy0) (- d 4.0)]
+                               [(door-tucked-cliff? dx0 dy0) (- d 3.0)]
+                               [else d])))])
+         (if (> (length ordered) 40) (take ordered 40) ordered)))
      (for ([dc (in-list door-cands-1a)]
            #:break (or (>= (current-inexact-milliseconds) a1-deadline)
-                       (<= (+ 620.0 (* -8.0 (dist2d (first dc) (second dc) center-x center-y))) best-wsc)))
+                       (and (not (door-tucked-anchor? (first dc) (second dc)))
+                            (<= (+ 600.0 (* -8.0 (dist2d (first dc) (second dc) center-x center-y))) best-wsc))))
        (match-define (list door-x door-y dlx dly) dc)
        (define adj-door-s
          (for/list ([s (in-list slot3x3-cands)]
@@ -1742,10 +1991,10 @@
            (unless (hash-has-key? seen-pairs pk)
              (hash-set! seen-pairs pk #t)
              (define s2-edge-door? (set-member? edge-door-set s2))
-             (define sandwich-bonus (if s2-edge-door? 120.0 0.0))
+             (define tuck-b (door-tuck-bonus door-x door-y s2-edge-door?))
              (define sc
                (+ 500.0
-                  sandwich-bonus
+                  tuck-b
                   (- (* 8.0 (+ (dist2d (car s1) (cdr s1) center-x center-y)
                                (dist2d (car s2) (cdr s2) center-x center-y)
                                (dist2d door-x door-y center-x center-y))))))
@@ -1822,8 +2071,18 @@
                                      (<= (footprints-touch-gap (car p) (cdr p) 1.0 1.0 dx0 dy0 0.5 0.5) 0.05)))
                               pylon2x2-cands)))
                  door-cands))
+       (define door-cands-1b-ordered
+         (sort door-cands-1b-all <
+               #:key (lambda (dc)
+                       (define dx0 (first dc))
+                       (define dy0 (second dc))
+                       (define d (dist2d dx0 dy0 center-x center-y))
+                       (cond
+                         [(door-tucked-nexus? dx0 dy0) (- d 4.0)]
+                         [(door-tucked-cliff? dx0 dy0) (- d 3.0)]
+                         [else d]))))
        (define door-cands-1b
-         (if (> (length door-cands-1b-all) 24) (take door-cands-1b-all 24) door-cands-1b-all))
+         (if (> (length door-cands-1b-ordered) 24) (take door-cands-1b-ordered 24) door-cands-1b-ordered))
        ;; Two-phase 1b scan: Phase 0 tests fast door-touching s1 across all <=24 doors first
        ;; (~4ms total) so non-touching s1 scans on early doors can never starve later doors.
        (for ([phase (in-list '(0 1))]
@@ -1836,7 +2095,8 @@
          (for ([dc (in-list doors-phase)]
                #:break (or (b1-timed-out?)
                            (>= doors-after-hit 2)
-                           (<= (+ 516.0 (* -7.0 (dist2d (first dc) (second dc) center-x center-y))) best-wsc)))
+                           (and (not (door-tucked-anchor? (first dc) (second dc)))
+                                (<= (+ 536.0 (* -7.0 (dist2d (first dc) (second dc) center-x center-y))) best-wsc))))
            (when best-wall (set! doors-after-hit (add1 doors-after-hit)))
            (match-define (list door-x door-y dlx dly) dc)
            (define door-anch (if (rect-anchored-to-obstacle? door-x door-y 0.5 0.5) 1 0))
@@ -1932,6 +2192,11 @@
                            (+ 420.0
                               (if (>= rear-proj 0.5) 20.0 0.0)
                               (* 12.0 (min 3.0 rear-proj))
+                              (cond
+                                [(door-tucked-nexus-edge? door-x door-y) 55.0]
+                                [(door-tucked-nexus? door-x door-y)      45.0]
+                                [(door-tucked-cliff? door-x door-y)      35.0]
+                                [else 0.0])
                               (if s1-touch-door? 30.0 0.0)
                               (if s2-touch-door? 30.0 0.0)
                               (- (* 7.0 (+ d-s1-c
@@ -1968,10 +2233,15 @@
          (unless (hash-has-key? seen-ht key)
            (hash-set! seen-ht key #t)
            (define sc
-             (- 350.0
-                (* 6.0 (+ (dist2d (car s1) (cdr s1) center-x center-y)
-                          (dist2d (car s2) (cdr s2) center-x center-y)
-                          (dist2d (car s3) (cdr s3) center-x center-y)))))
+             (+ 350.0
+                (cond
+                  [(door-tucked-nexus-edge? door-x door-y) 60.0]
+                  [(door-tucked-nexus? door-x door-y)      48.0]
+                  [(door-tucked-cliff? door-x door-y)      40.0]
+                  [else 0.0])
+                (- (* 6.0 (+ (dist2d (car s1) (cdr s1) center-x center-y)
+                             (dist2d (car s2) (cdr s2) center-x center-y)
+                             (dist2d (car s3) (cdr s3) center-x center-y))))))
            (when (> sc best-wsc)
              (define w-rects
                (list (list (car s1) (cdr s1) 1.5 1.5)
@@ -2006,9 +2276,21 @@
                                 (<= (footprints-touch-gap (car s) (cdr s) 1.5 1.5 dx dy 0.5 0.5) 0.05)))
            s))
 
-       ;; Family A: Obstacle-anchored doors (`door-anch = 1`, up to 24 doors)
+       ;; Family A: Obstacle-anchored doors (`door-anch = 1`, up to 24 doors),
+       ;; prioritized by choke-mouth normal alignment + Nexus tuck so true choke-mouth
+       ;; corners are solved in < 5ms before deeper interior cliff doors!
+       (define anch-doors-sorted
+         (sort anch-doors <
+               #:key (lambda (dc)
+                       (define dx0 (first dc))
+                       (define dy0 (second dc))
+                       (define norm-off (abs (+ (* (- dx0 center-x) out-dx)
+                                                (* (- dy0 center-y) out-dy))))
+                       (+ (* 2.5 norm-off)
+                          (dist2d dx0 dy0 center-x center-y)
+                          (if (door-tucked-nexus? dx0 dy0) -3.0 0.0)))))
        (define anch-doors-capped
-         (if (> (length anch-doors) 24) (take anch-doors 24) anch-doors))
+         (if (> (length anch-doors-sorted) 24) (take anch-doors-sorted 24) anch-doors-sorted))
        (define fam-a-after-hit 0)
        (for ([dc (in-list anch-doors-capped)]
              #:break (or (timed-out?) (>= fam-a-after-hit 2)))
@@ -2177,7 +2459,7 @@
      (and best-wall
           (let ()
             (match-define (list s1 s2 s3 door-x door-y pyl w-rects) best-wall)
-            (build-and-validate-wall s1 s2 s3 door-x door-y pyl w-rects best-sealed?)))]))
+            (build-and-validate-wall s1 s2 s3 door-x door-y pyl w-rects best-sealed? #:enrich? #t)))]))
 
 ;; Solves a Protoss main-ramp wall on map grids with analytical and local high-ground fallbacks.
 (define (solve-protoss-main-ramp-on-grids bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href map-grids)
@@ -2230,6 +2512,10 @@
                                                    'door-park (cons (- door-x (* 2.0 ux)) (- door-y (* 2.0 sy)))
                                                    'pylon (cons (snap-2x2-coord (- door-x 0.5))
                                                                 (snap-2x2-coord (- door-y (* 3.5 sy))))
+                                                   'shield-battery (cons (snap-2x2-coord (+ door-x 1.5))
+                                                                         (snap-2x2-coord (- door-y (* 2.5 sy))))
+                                                   'backup-pylon (cons (snap-2x2-coord (+ door-x 1.5))
+                                                                       (snap-2x2-coord (- door-y (* 4.5 sy))))
                                                    'slot-1 (cons (- door-x 2.0) door-y)
                                                    'slot-2 (cons (+ door-x 2.0) door-y)
                                                    'slot-3 #f
@@ -2242,6 +2528,10 @@
                                                    'door-park (cons (- door-x (* 2.0 sx)) (- door-y (* 2.0 uy)))
                                                    'pylon (cons (snap-2x2-coord (- door-x (* 3.5 sx)))
                                                                 (snap-2x2-coord (- door-y 0.5)))
+                                                   'shield-battery (cons (snap-2x2-coord (- door-x (* 2.5 sx)))
+                                                                         (snap-2x2-coord (+ door-y 1.5)))
+                                                   'backup-pylon (cons (snap-2x2-coord (- door-x (* 4.5 sx)))
+                                                                       (snap-2x2-coord (+ door-y 1.5)))
                                                    'slot-1 (cons door-x (- door-y 2.0))
                                                    'slot-2 (cons door-x (+ door-y 2.0))
                                                    'slot-3 #f
@@ -2264,6 +2554,89 @@
        (or (random-or-unknown? enemy-race)
            (random-or-unknown? initial-enemy-race))
        #t))
+
+;; Precomputed full-map `main -> outer/enemy` 4-connected reachability verifier
+;; rejecting false-positive 44x44 local pocket seals (e.g., flank wrap-around leaks)
+;; in < 0.3ms per candidate; shared by Protoss, Zerg, and Terran natural wall solvers.
+(define (make-full-map-wide-seal-verifier bx-f by-f nx-f ny-f ex-f ey-f w h pref)
+  (let* ([n-cells (* w h)]
+         [base-pass (make-bytes n-cells 0)]
+         [_fill
+          (for* ([yy (in-range h)] [xx (in-range w)])
+            (when (grid-cell-positive? (pref xx yy))
+              (bytes-set! base-pass (+ (* yy w) xx) 1)))]
+         [vis (make-bytes n-cells 0)]
+         [qbuf (make-vector n-cells 0)]
+         [snap-walk
+          (lambda (fx fy)
+            (define x0 (max 0 (min (sub1 w) (exact-floor fx))))
+            (define y0 (max 0 (min (sub1 h) (exact-floor fy))))
+            (for*/first ([r (in-range 0 8)]
+                         [dy (in-range (- r) (add1 r))]
+                         [dx (in-range (- r) (add1 r))]
+                         #:do [(define xx (+ x0 dx)) (define yy (+ y0 dy))]
+                         #:when (and (>= xx 0) (< xx w) (>= yy 0) (< yy h)
+                                     (= (bytes-ref base-pass (+ (* yy w) xx)) 1)))
+              (+ (* yy w) xx)))]
+         [s-idx (snap-walk bx-f by-f)]
+         [e-idx (and (real? ex-f) (real? ey-f)
+                     (>= ex-f 0.0) (< ex-f w) (>= ey-f 0.0) (< ey-f h)
+                     (snap-walk ex-f ey-f))]
+         [far-enemy?
+          (and e-idx
+               (>= (dist2d ex-f ey-f bx-f by-f) 56.0)
+               (>= (dist2d ex-f ey-f nx-f ny-f) 56.0))]
+         [reaches-outer?
+          (lambda (rects)
+            (and s-idx
+                 (let ()
+                   (bytes-copy! vis 0 base-pass)
+                   (for ([r (in-list rects)])
+                     (match-define (list rcx rcy rhw rhh) r)
+                     (define rx0 (max 0 (exact-round (- rcx rhw))))
+                     (define rx1 (min w (exact-round (+ rcx rhw))))
+                     (define ry0 (max 0 (exact-round (- rcy rhh))))
+                     (define ry1 (min h (exact-round (+ rcy rhh))))
+                     (for* ([ly (in-range ry0 ry1)] [lx (in-range rx0 rx1)])
+                       (bytes-set! vis (+ (* ly w) lx) 0)))
+                   (cond
+                     [(= (bytes-ref vis s-idx) 0) #f]
+                     [(and e-idx (= s-idx e-idx)) #t]
+                     [else
+                      (bytes-set! vis s-idx 0)
+                      (vector-set! qbuf 0 s-idx)
+                      (let loop ([head 0] [tail 1])
+                        (cond
+                          [(>= head tail) #f]
+                          [else
+                           (define cur (vector-ref qbuf head))
+                           (define cy (quotient cur w))
+                           (define cx (remainder cur w))
+                           (define tail1 tail)
+                           (define hit? #f)
+                           (define (step! nx ny)
+                             (when (and (not hit?) (>= nx 0) (< nx w) (>= ny 0) (< ny h))
+                               (define ni (+ (* ny w) nx))
+                               (when (= (bytes-ref vis ni) 1)
+                                 (if (or (and e-idx (= ni e-idx))
+                                         (and (or (not e-idx) far-enemy?)
+                                              (>= (dist2d (+ nx 0.5) (+ ny 0.5) bx-f by-f) 52.0)
+                                              (>= (dist2d (+ nx 0.5) (+ ny 0.5) nx-f ny-f) 52.0)))
+                                     (set! hit? #t)
+                                     (begin
+                                       (bytes-set! vis ni 0)
+                                       (vector-set! qbuf tail1 ni)
+                                       (set! tail1 (add1 tail1)))))))
+                           (step! (add1 cx) cy)
+                           (step! (sub1 cx) cy)
+                           (step! cx (add1 cy))
+                           (step! cx (sub1 cy))
+                           (if hit? #t (loop (add1 head) tail1))]))]))))]
+         [base-open? (reaches-outer? (list (list nx-f ny-f 2.5 2.5)))])
+    (and base-open?
+         (lambda (open-rects plugged-rects)
+           (and (not (reaches-outer? plugged-rects))
+                (reaches-outer? open-rects))))))
 
 ;; Selects and caches a matchup-specific Protoss wall (natural choke vs non-Random Zerg,
 ;; main ramp vs Terran/Protoss/Random or when `initial-enemy-race` was Random/`force-main-ramp?` is set).
@@ -2328,84 +2701,7 @@
              (define rgeom (find-main-ramp-geometry bx-f by-f nx-f ny-f map-grids))
              (define ramp-lg-src (and (hash-ref rgeom 'grid-solved? #f) (hash-ref rgeom 'lg-dst #f)))
              (define wide-seal-ok?
-               (let* ([n-cells (* w h)]
-                      [base-pass (make-bytes n-cells 0)]
-                      [_fill
-                       (for* ([yy (in-range h)] [xx (in-range w)])
-                         (when (grid-cell-positive? (pref xx yy))
-                           (bytes-set! base-pass (+ (* yy w) xx) 1)))]
-                      [vis (make-bytes n-cells 0)]
-                      [qbuf (make-vector n-cells 0)]
-                      [snap-walk
-                       (lambda (fx fy)
-                         (define x0 (max 0 (min (sub1 w) (exact-floor fx))))
-                         (define y0 (max 0 (min (sub1 h) (exact-floor fy))))
-                         (for*/first ([r (in-range 0 8)]
-                                      [dy (in-range (- r) (add1 r))]
-                                      [dx (in-range (- r) (add1 r))]
-                                      #:do [(define xx (+ x0 dx)) (define yy (+ y0 dy))]
-                                      #:when (and (>= xx 0) (< xx w) (>= yy 0) (< yy h)
-                                                  (= (bytes-ref base-pass (+ (* yy w) xx)) 1)))
-                           (+ (* yy w) xx)))]
-                      [s-idx (snap-walk bx-f by-f)]
-                      [e-idx (and (real? ex-f) (real? ey-f)
-                                  (>= ex-f 0.0) (< ex-f w) (>= ey-f 0.0) (< ey-f h)
-                                  (snap-walk ex-f ey-f))]
-                      [far-enemy?
-                       (and e-idx
-                            (>= (dist2d ex-f ey-f bx-f by-f) 56.0)
-                            (>= (dist2d ex-f ey-f nx-f ny-f) 56.0))]
-                      [reaches-outer?
-                       (lambda (rects)
-                         (and s-idx
-                              (let ()
-                                (bytes-copy! vis 0 base-pass)
-                                (for ([r (in-list rects)])
-                                  (match-define (list rcx rcy rhw rhh) r)
-                                  (define rx0 (max 0 (exact-round (- rcx rhw))))
-                                  (define rx1 (min w (exact-round (+ rcx rhw))))
-                                  (define ry0 (max 0 (exact-round (- rcy rhh))))
-                                  (define ry1 (min h (exact-round (+ rcy rhh))))
-                                  (for* ([ly (in-range ry0 ry1)] [lx (in-range rx0 rx1)])
-                                    (bytes-set! vis (+ (* ly w) lx) 0)))
-                                (cond
-                                  [(= (bytes-ref vis s-idx) 0) #f]
-                                  [(and e-idx (= s-idx e-idx)) #t]
-                                  [else
-                                   (bytes-set! vis s-idx 0)
-                                   (vector-set! qbuf 0 s-idx)
-                                   (let loop ([head 0] [tail 1])
-                                     (cond
-                                       [(>= head tail) #f]
-                                       [else
-                                        (define cur (vector-ref qbuf head))
-                                        (define cy (quotient cur w))
-                                        (define cx (remainder cur w))
-                                        (define tail1 tail)
-                                        (define hit? #f)
-                                        (define (step! nx ny)
-                                          (when (and (not hit?) (>= nx 0) (< nx w) (>= ny 0) (< ny h))
-                                            (define ni (+ (* ny w) nx))
-                                            (when (= (bytes-ref vis ni) 1)
-                                              (if (or (and e-idx (= ni e-idx))
-                                                      (and (or (not e-idx) far-enemy?)
-                                                           (>= (dist2d (+ nx 0.5) (+ ny 0.5) bx-f by-f) 52.0)
-                                                           (>= (dist2d (+ nx 0.5) (+ ny 0.5) nx-f ny-f) 52.0)))
-                                                  (set! hit? #t)
-                                                  (begin
-                                                    (bytes-set! vis ni 0)
-                                                    (vector-set! qbuf tail1 ni)
-                                                    (set! tail1 (add1 tail1)))))))
-                                        (step! (add1 cx) cy)
-                                        (step! (sub1 cx) cy)
-                                        (step! cx (add1 cy))
-                                        (step! cx (sub1 cy))
-                                        (if hit? #t (loop (add1 head) tail1))]))]))))]
-                      [base-open? (reaches-outer? (list (list nx-f ny-f 2.5 2.5)))])
-                 (and base-open?
-                      (lambda (open-rects plugged-rects)
-                        (and (not (reaches-outer? plugged-rects))
-                             (reaches-outer? open-rects))))))
+               (make-full-map-wide-seal-verifier bx-f by-f nx-f ny-f ex-f ey-f w h pref))
              (define nat-cands-raw
                (find-natural-choke-candidates bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href))
              (define nat-cands
@@ -2441,21 +2737,23 @@
                     #:allow-slot3-nat? #f
                     #:wide-seal-ok? wide-seal-ok?))
                  ;; Pass 1B: Dedicated pruned Step 2 (`slot-3`) across top-3 choke cands up to 130ms
+                 ;; (guarantee at least 18ms for Pass 1B if cold JIT/GC consumed setup budget)
                  (and eff-allow-slot3-nat?
-                      (for/or ([nc (in-list (if (> (length nat-cands) 3) (take nat-cands 3) nat-cands))]
-                               #:break (>= (current-inexact-milliseconds) nat-sealed-deadline))
-                        (match-define (list cx cy out-dx out-dy dst-x dst-y h-nat) nc)
-                        (define-values (sx sy) (nat-src-xy out-dx out-dy))
-                        (solve-protoss-wall-candidate-on-grids
-                         bx-f by-f nx-f ny-f 'natural-choke
-                         cx cy out-dx out-dy
-                         sx sy dst-x dst-y h-nat
-                         w h pref bref href map-grids
-                         (set) nat-sealed-deadline
-                         #:allow-unsealed-1c? #f
-                         #:allow-slot3-nat? #t
-                         #:skip-1ab? #t
-                         #:wide-seal-ok? wide-seal-ok?)))
+                      (let ([p1b-dl (max nat-sealed-deadline (+ (current-inexact-milliseconds) 18.0))])
+                        (for/or ([nc (in-list (if (> (length nat-cands) 3) (take nat-cands 3) nat-cands))]
+                                 #:break (>= (current-inexact-milliseconds) p1b-dl))
+                          (match-define (list cx cy out-dx out-dy dst-x dst-y h-nat) nc)
+                          (define-values (sx sy) (nat-src-xy out-dx out-dy))
+                          (solve-protoss-wall-candidate-on-grids
+                           bx-f by-f nx-f ny-f 'natural-choke
+                           cx cy out-dx out-dy
+                           sx sy dst-x dst-y h-nat
+                           w h pref bref href map-grids
+                           (set) p1b-dl
+                           #:allow-unsealed-1c? #f
+                           #:allow-slot3-nat? #t
+                           #:skip-1ab? #t
+                           #:wide-seal-ok? wide-seal-ok?))))
                  ;; Pass 1C: On real elevated maps where no 2-slot or 3-slot natural wall seals the full map,
                  ;; promote cleanly to a sealed main-ramp wall instead of returning an unsealed 1c natural wall.
                  (and (not force-natural-choke?)
@@ -2533,16 +2831,27 @@
      (define ex-f (exact->inexact enemy-x))
      (define ey-f (exact->inexact enemy-y))
      (define (format-zerg-wall wht)
+       (define door-pt (hash-ref wht 'door))
+       (define spine-pt
+         (or (hash-ref wht 'spine-anchor #f)
+             (let-values ([(out-ux out-uy)
+                           (compute-natural-exit-direction bx-f by-f nx-f ny-f ex-f ey-f
+                                                           (if grids-ok? w 200.0)
+                                                           (if grids-ok? h 200.0))])
+               (cons (snap-2x2-coord (- (car door-pt) (* 2.6 out-ux)))
+                     (snap-2x2-coord (- (cdr door-pt) (* 2.6 out-uy)))))))
        (hash 'locus 'natural-choke
+             'hatchery (cons nx-f ny-f)
              'roach-warren (hash-ref wht 'slot-1)
              'evolution-chamber (hash-ref wht 'slot-2)
              'slot-1 (hash-ref wht 'slot-1)
              'slot-2 (hash-ref wht 'slot-2)
              'slot-3 (hash-ref wht 'slot-3 #f)
-             'door (hash-ref wht 'door)
+             'door door-pt
              'door-x (hash-ref wht 'door-x)
              'door-y (hash-ref wht 'door-y)
              'door-park (hash-ref wht 'door-park)
+             'spine-anchor spine-pt
              'sealed? (hash-ref wht 'sealed? #f)
              'grid-solved? (hash-ref wht 'grid-solved? #f)))
      (define result
@@ -2556,6 +2865,8 @@
           (define nat-total-deadline (+ nat-start-ms 115.0))
           (define rgeom (find-main-ramp-geometry bx-f by-f nx-f ny-f map-grids))
           (define ramp-lg-src (and (hash-ref rgeom 'grid-solved? #f) (hash-ref rgeom 'lg-dst #f)))
+          (define wide-seal-ok?
+            (make-full-map-wide-seal-verifier bx-f by-f nx-f ny-f ex-f ey-f w h pref))
           (define nat-cands-raw
             (find-natural-choke-candidates bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href))
           (define nat-cands
@@ -2577,7 +2888,8 @@
                    w h pref bref href map-grids
                    (set) nat-sealed-deadline
                    #:allow-unsealed-1c? #f
-                   #:require-pylon? #f))
+                   #:require-pylon? #f
+                   #:wide-seal-ok? wide-seal-ok?))
                 (for/or ([nc (in-list (if (pair? nat-cands) (list (car nat-cands)) '()))]
                          #:break (>= (current-inexact-milliseconds) nat-total-deadline))
                   (match-define (list cx cy out-dx out-dy dst-x dst-y h-nat) nc)
@@ -2589,10 +2901,504 @@
                    w h pref bref href map-grids
                    (set) nat-total-deadline
                    #:allow-unsealed-1c? #t
-                   #:require-pylon? #f))
+                   #:require-pylon? #f
+                   #:wide-seal-ok? wide-seal-ok?))
                 (solve-protoss-matchup-wall-analytical bx-f by-f nx-f ny-f 'natural-choke ex-f ey-f w h)))
           (format-zerg-wall solved)]))
      (hash-set! ZERG-NATURAL-WALL-CACHE cache-key result)
+     result]))
+
+(define TERRAN-NATURAL-WALL-CACHE (make-hash))
+
+;; Computes an analytical TvZ natural choke wall (5x5 Natural CC + 3x3 Bunker + 2x Supply Depots)
+;; when map grids are absent.
+(define (solve-terran-natural-wall-analytical base-x base-y nat-x nat-y
+                                              [enemy-x 160.5] [enemy-y 160.5]
+                                              [map-w 200.0] [map-h 200.0])
+  (define bx-f (exact->inexact base-x))
+  (define by-f (exact->inexact base-y))
+  (define nx-f (exact->inexact nat-x))
+  (define ny-f (exact->inexact nat-y))
+  (define ex-f (exact->inexact enemy-x))
+  (define ey-f (exact->inexact enemy-y))
+  (define-values (out-ux out-uy)
+    (compute-natural-exit-direction bx-f by-f nx-f ny-f ex-f ey-f map-w map-h))
+  (define cx (+ nx-f (* 8.5 out-ux)))
+  (define cy (+ ny-f (* 8.5 out-uy)))
+  (define bkx (snap-3x3-coord cx))
+  (define bky (snap-3x3-coord cy))
+  (define-values (d1 d2)
+    (if (>= (abs out-uy) (abs out-ux))
+        (values (cons (snap-2x2-coord (- bkx 2.5)) (snap-2x2-coord bky))
+                (cons (snap-2x2-coord (+ bkx 2.5)) (snap-2x2-coord bky)))
+        (values (cons (snap-2x2-coord bkx) (snap-2x2-coord (- bky 2.5)))
+                (cons (snap-2x2-coord bkx) (snap-2x2-coord (+ bky 2.5))))))
+  (define bk-pt (cons bkx bky))
+  (hash 'locus 'natural-choke
+        'command-center (cons nx-f ny-f)
+        'bunker bk-pt
+        'depot-1 d1
+        'depot-2 d2
+        'barracks #f
+        'wall-structure-coords (list d1 bk-pt d2)
+        'choke-x cx
+        'choke-y cy
+        'out-dx out-ux
+        'out-dy out-uy
+        'lowered-passable? #t
+        'sealed? #f
+        'grid-solved? #f))
+
+;; Solves a grid-verified 4-connected BFS Terran TvZ natural choke wall candidate using
+;; the 5x5 Natural Command Center + 2x Supply Depots + 3x3 Bunker (and optional 3x3 Barracks
+;; on wide natural chokes), verifying both full-seal raised and passable lowered states.
+(define (solve-terran-natural-wall-candidate-on-grids bx-f by-f nx-f ny-f
+                                                      center-x center-y out-dx out-dy
+                                                      src-fx src-fy dst-fx dst-fy target-h
+                                                      w h pref bref href
+                                                      [deadline-ms #f]
+                                                      #:allow-barracks? [allow-barracks? #t]
+                                                      #:skip-pass-a? [skip-pass-a? #f]
+                                                      #:allow-unsealed? [allow-unsealed? #f]
+                                                      #:wide-seal-ok? [wide-seal-ok? #f])
+  (define start-ms (current-inexact-milliseconds))
+  (define cand-budget (if skip-pass-a? 45.0 22.0))
+  (define cand-deadline
+    (if (real? deadline-ms)
+        (min deadline-ms (+ start-ms cand-budget))
+        (+ start-ms cand-budget)))
+  (define (timed-out?) (>= (current-inexact-milliseconds) cand-deadline))
+  (define (outside-cc-pads? cx cy hw hh)
+    (and (footprints-disjoint? cx cy hw hh bx-f by-f 2.5 2.5)
+         (footprints-disjoint? cx cy hw hh nx-f ny-f 2.5 2.5)))
+  (define (strict-nat-buildable? cx cy hw hh)
+    (footprint-buildable-at-height? cx cy hw hh w h bref href target-h #t pref))
+  (define (src-cell-ok? ix iy)
+    (and (footprints-disjoint? (+ ix 0.5) (+ iy 0.5) 0.5 0.5 nx-f ny-f 2.5 2.5)
+         (or (not (procedure? href))
+             (and (cell-resolved-height-at href ix iy w h target-h 2.0) #t))))
+  (define (dst-cell-ok? ix iy)
+    (footprints-disjoint? (+ ix 0.5) (+ iy 0.5) 0.5 0.5 nx-f ny-f 2.5 2.5))
+  (define bfs-ctx
+    (make-local-4conn-bfs center-x center-y src-fx src-fy dst-fx dst-fy w h pref
+                          #:snap-src-pred src-cell-ok?
+                          #:snap-dst-pred dst-cell-ok?))
+  (cond
+    [(not (hash-ref bfs-ctx 'valid? #f)) #f]
+    [else
+     (define seals-cleanly? (hash-ref bfs-ctx 'seals-cleanly?))
+     (define win-x0 (hash-ref bfs-ctx 'win-x0))
+     (define win-y0 (hash-ref bfs-ctx 'win-y0))
+     (define src-pt (hash-ref bfs-ctx 'src-pt))
+     (define dst-pt (hash-ref bfs-ctx 'dst-pt))
+     (define nat-cc-rects
+       (if (and (footprints-disjoint? (+ win-x0 (car src-pt) 0.5) (+ win-y0 (cdr src-pt) 0.5) 0.5 0.5 nx-f ny-f 2.5 2.5)
+                (footprints-disjoint? (+ win-x0 (car dst-pt) 0.5) (+ win-y0 (cdr dst-pt) 0.5) 0.5 0.5 nx-f ny-f 2.5 2.5))
+           (list (list nx-f ny-f 2.5 2.5))
+           '()))
+     (define (rect-anchored-to-obstacle? cx cy hw hh)
+       (define x0 (exact-round (- cx hw)))
+       (define x1 (exact-round (+ cx hw)))
+       (define y0 (exact-round (- cy hh)))
+       (define y1 (exact-round (+ cy hh)))
+       (define (obs? ix iy)
+         (or (< ix 0) (>= ix w) (< iy 0) (>= iy h)
+             (not (grid-cell-positive? (pref ix iy)))
+             (and (pair? nat-cc-rects)
+                  (not (footprints-disjoint? (+ ix 0.5) (+ iy 0.5) 0.5 0.5 nx-f ny-f 2.5 2.5)))))
+       (or (for/or ([ix (in-range (sub1 x0) (add1 x1))])
+             (or (obs? ix (sub1 y0)) (obs? ix y1)))
+           (for/or ([iy (in-range y0 y1)])
+             (or (obs? (sub1 x0) iy) (obs? x1 iy)))))
+     (define bunker3x3-cands
+       (sort
+        (for*/list ([dy-i (in-range -7 8)]
+                    [dx-i (in-range -7 8)]
+                    #:do [(define sx (+ (floor center-x) dx-i 0.5))
+                          (define sy (+ (floor center-y) dy-i 0.5))]
+                    #:when (and (<= (dist2d sx sy center-x center-y) 7.5)
+                                (outside-cc-pads? sx sy 1.5 1.5)
+                                (strict-nat-buildable? sx sy 1.5 1.5)))
+          (cons sx sy))
+        < #:key (lambda (p) (dist2d (car p) (cdr p) center-x center-y))))
+     (define depot2x2-cands
+       (sort
+        (for*/list ([dy-i (in-range -7 8)]
+                    [dx-i (in-range -7 8)]
+                    #:do [(define dx0 (exact->inexact (+ (exact-round center-x) dx-i)))
+                          (define dy0 (exact->inexact (+ (exact-round center-y) dy-i)))]
+                    #:when (and (<= (dist2d dx0 dy0 center-x center-y) 7.5)
+                                (outside-cc-pads? dx0 dy0 1.0 1.0)
+                                (strict-nat-buildable? dx0 dy0 1.0 1.0)))
+          (cons dx0 dy0))
+        < #:key (lambda (p) (dist2d (car p) (cdr p) center-x center-y))))
+     (define anchored-b3
+       (for/set ([b (in-list bunker3x3-cands)]
+                 #:when (rect-anchored-to-obstacle? (car b) (cdr b) 1.5 1.5))
+         b))
+     (define anchored-d2
+       (for/set ([d (in-list depot2x2-cands)]
+                 #:when (rect-anchored-to-obstacle? (car d) (cdr d) 1.0 1.0))
+         d))
+     (define b-touch-d (make-hash))
+     (define d-touch-b (make-hash))
+     (for ([b (in-list bunker3x3-cands)])
+       (define bx (car b)) (define by (cdr b))
+       (for ([d (in-list depot2x2-cands)])
+         (when (and (<= (abs (- bx (car d))) 2.6)
+                    (<= (abs (- by (cdr d))) 2.6)
+                    (footprints-disjoint? bx by 1.5 1.5 (car d) (cdr d) 1.0 1.0)
+                    (<= (footprints-touch-gap bx by 1.5 1.5 (car d) (cdr d) 1.0 1.0) 0.05))
+           (hash-set! b-touch-d b (cons d (hash-ref b-touch-d b '())))
+           (hash-set! d-touch-b d (cons b (hash-ref d-touch-b d '()))))))
+     (define d-touch-d (make-hash))
+     (let* ([nd (length depot2x2-cands)]
+            [dvec (list->vector depot2x2-cands)])
+       (for ([i (in-range nd)])
+         (define di (vector-ref dvec i))
+         (for ([j (in-range (add1 i) nd)])
+           (define dj (vector-ref dvec j))
+           (when (and (<= (abs (- (car di) (car dj))) 2.1)
+                      (<= (abs (- (cdr di) (cdr dj))) 2.1)
+                      (footprints-disjoint? (car di) (cdr di) 1.0 1.0 (car dj) (cdr dj) 1.0 1.0)
+                      (<= (footprints-touch-gap (car di) (cdr di) 1.0 1.0 (car dj) (cdr dj) 1.0 1.0) 0.05))
+             (hash-set! d-touch-d di (cons dj (hash-ref d-touch-d di '())))
+             (hash-set! d-touch-d dj (cons di (hash-ref d-touch-d dj '())))))))
+     (define b-touch-b (make-hash))
+     (when allow-barracks?
+       (let* ([nb (length bunker3x3-cands)]
+              [bvec (list->vector bunker3x3-cands)])
+         (for ([i (in-range nb)])
+           (define bi (vector-ref bvec i))
+           (for ([j (in-range (add1 i) nb)])
+             (define bj (vector-ref bvec j))
+             (when (and (<= (abs (- (car bi) (car bj))) 3.1)
+                        (<= (abs (- (cdr bi) (cdr bj))) 3.1)
+                        (footprints-disjoint? (car bi) (cdr bi) 1.5 1.5 (car bj) (cdr bj) 1.5 1.5)
+                        (<= (footprints-touch-gap (car bi) (cdr bi) 1.5 1.5 (car bj) (cdr bj) 1.5 1.5) 0.05))
+               (hash-set! b-touch-b bi (cons bj (hash-ref b-touch-b bi '())))
+               (hash-set! b-touch-b bj (cons bi (hash-ref b-touch-b bj '()))))))))
+
+     (define best-sol #f)
+     (define best-sc -1e9)
+     (define (pair-key a b)
+       (if (or (< (car a) (car b)) (and (= (car a) (car b)) (< (cdr a) (cdr b))))
+           (cons a b)
+           (cons b a)))
+     (define (seal-and-lower-ok? lowered-rects raised-rects)
+       (and (seals-cleanly? raised-rects)
+            (not (seals-cleanly? lowered-rects))
+            (or (not (procedure? wide-seal-ok?))
+                (wide-seal-ok? lowered-rects raised-rects))))
+
+     ;; Pass A: 5x5 Natural CC + 3x3 Bunker + 2x 2x2 Supply Depots
+     (when (not skip-pass-a?)
+       (define pass-a-deadline (min cand-deadline (+ start-ms 22.0)))
+       (define seen-a (make-hash))
+       (for ([bk (in-list bunker3x3-cands)]
+             #:break (>= (current-inexact-milliseconds) pass-a-deadline))
+         (define bkx (car bk)) (define bky (cdr bk))
+         (define bk-anch (if (set-member? anchored-b3 bk) 1 0))
+         (define bk-out-proj (+ (* (- bkx center-x) out-dx) (* (- bky center-y) out-dy)))
+         (define d-bk-c (dist2d bkx bky center-x center-y))
+         (define touch-d (hash-ref b-touch-d bk '()))
+         (for ([d1 (in-list touch-d)]
+               #:break (>= (current-inexact-milliseconds) pass-a-deadline))
+           (define d1-anch (if (set-member? anchored-d2 d1) 1 0))
+           (define d2-pool (remove-duplicates (append touch-d (hash-ref d-touch-d d1 '()))))
+           (for ([d2 (in-list d2-pool)]
+                 #:when (and (not (equal? d1 d2))
+                             (footprints-disjoint? (car d1) (cdr d1) 1.0 1.0 (car d2) (cdr d2) 1.0 1.0)
+                             (footprints-disjoint? bkx bky 1.5 1.5 (car d2) (cdr d2) 1.0 1.0)))
+             (define d2-anch (if (set-member? anchored-d2 d2) 1 0))
+             (when (>= (+ bk-anch d1-anch d2-anch) 2)
+               (define key (cons bk (pair-key d1 d2)))
+               (unless (hash-has-key? seen-a key)
+                 (hash-set! seen-a key #t)
+                 (define edge-b
+                   (+ (if (footprints-share-edge? bkx bky 1.5 1.5 (car d1) (cdr d1) 1.0 1.0) 60.0 0.0)
+                      (if (footprints-share-edge? bkx bky 1.5 1.5 (car d2) (cdr d2) 1.0 1.0) 60.0 0.0)
+                      (if (footprints-share-edge? (car d1) (cdr d1) 1.0 1.0 (car d2) (cdr d2) 1.0 1.0) 40.0 0.0)))
+                 (define front-b (* 16.0 (max -2.0 (min 2.5 bk-out-proj))))
+                 (define sc
+                   (+ 1000.0
+                      edge-b
+                      front-b
+                      (- (* 8.0 d-bk-c))
+                      (- (* 5.0 (+ (dist2d (car d1) (cdr d1) center-x center-y)
+                                   (dist2d (car d2) (cdr d2) center-x center-y))))))
+                 (when (> sc best-sc)
+                   (define bk-rect (list bkx bky 1.5 1.5))
+                   (define d1-rect (list (car d1) (cdr d1) 1.0 1.0))
+                   (define d2-rect (list (car d2) (cdr d2) 1.0 1.0))
+                   (define lowered-rects (cons bk-rect nat-cc-rects))
+                   (define raised-rects (list* d1-rect d2-rect lowered-rects))
+                   (when (seal-and-lower-ok? lowered-rects raised-rects)
+                     (define one-depot-opens?
+                       (or (not (seals-cleanly? (cons d2-rect lowered-rects)))
+                           (not (seals-cleanly? (cons d1-rect lowered-rects)))))
+                     (define eff-sc (+ sc (if one-depot-opens? 40.0 0.0)))
+                     (when (> eff-sc best-sc)
+                       (set! best-sc eff-sc)
+                       (set! best-sol (list bk d1 d2 #f #t #t)))))))))))
+
+     ;; Pass B (wide natural choke fallback): 5x5 Nat CC + 3x3 Bunker + 3x3 Barracks + 2x Depots
+     ;; Covers both chained `b1-d1-d2-b2` (up to 10-11t chokes) and `b1-b2-d1-d2` topologies!
+     (when (and allow-barracks? (not best-sol) (not (timed-out?)))
+       (define seen-b (make-hash))
+       (define (eval-pass-b! b1 b2 d1 d2)
+         (define key (cons (pair-key b1 b2) (pair-key d1 d2)))
+         (unless (hash-has-key? seen-b key)
+           (hash-set! seen-b key #t)
+           ;; Assign the more front-facing 3x3 slot to Bunker, the other to Barracks
+           (define p1 (+ (* (- (car b1) center-x) out-dx) (* (- (cdr b1) center-y) out-dy)))
+           (define p2 (+ (* (- (car b2) center-x) out-dx) (* (- (cdr b2) center-y) out-dy)))
+           (define-values (bk rax) (if (>= p1 p2) (values b1 b2) (values b2 b1)))
+           (define sc
+             (+ 600.0
+                (- (* 6.0 (+ (dist2d (car bk) (cdr bk) center-x center-y)
+                             (dist2d (car rax) (cdr rax) center-x center-y)
+                             (dist2d (car d1) (cdr d1) center-x center-y)
+                             (dist2d (car d2) (cdr d2) center-x center-y))))))
+           (when (> sc best-sc)
+             (define lowered-rects
+               (list* (list (car bk) (cdr bk) 1.5 1.5)
+                      (list (car rax) (cdr rax) 1.5 1.5)
+                      nat-cc-rects))
+             (define raised-rects
+               (list* (list (car d1) (cdr d1) 1.0 1.0)
+                      (list (car d2) (cdr d2) 1.0 1.0)
+                      lowered-rects))
+             (when (seal-and-lower-ok? lowered-rects raised-rects)
+               (set! best-sc sc)
+               (set! best-sol (list bk d1 d2 rax #t #t))))))
+       (define (choke-align-key pt)
+         (define px (car pt))
+         (define py (cdr pt))
+         (+ (* 3.0 (abs (+ (* (- px center-x) out-dx) (* (- py center-y) out-dy))))
+            (dist2d px py center-x center-y)))
+       (define (align-sort lst) (sort lst < #:key choke-align-key))
+       (define (align-take lst cap)
+         (define s (align-sort lst))
+         (if (> (length s) cap) (take s cap) s))
+       (define anch-b-list (align-sort (filter (lambda (b) (set-member? anchored-b3 b)) bunker3x3-cands)))
+       (define b1-pool (if (pair? anch-b-list) anch-b-list (align-sort bunker3x3-cands)))
+       (define b1-hits 0)
+       (for ([b1 (in-list b1-pool)]
+             #:break (or (timed-out?) (>= b1-hits 2)))
+         (when best-sol (set! b1-hits (add1 b1-hits)))
+         (define b1-anch (if (set-member? anchored-b3 b1) 1 0))
+         (define b1-td (align-take (hash-ref b-touch-d b1 '()) 8))
+         ;; Topology 1: `b1 -- d1 -- d2 -- b2` (and `b1 -- d1 -- b2` with `d2` touching `d1`/`b1`/`b2`)
+         (for ([d1 (in-list b1-td)]
+               #:break (timed-out?))
+           (define d1-anch (if (set-member? anchored-d2 d1) 1 0))
+           (define d2-cands (align-take (remove-duplicates (append (hash-ref d-touch-d d1 '()) b1-td)) 8))
+           (for ([d2 (in-list d2-cands)]
+                 #:when (and (not (equal? d1 d2))
+                             (footprints-disjoint? (car d1) (cdr d1) 1.0 1.0 (car d2) (cdr d2) 1.0 1.0)
+                             (footprints-disjoint? (car b1) (cdr b1) 1.5 1.5 (car d2) (cdr d2) 1.0 1.0))
+                 #:break (timed-out?))
+             (define d2-anch (if (set-member? anchored-d2 d2) 1 0))
+             (define need-b2-anch? (< (+ b1-anch d1-anch d2-anch) 2))
+             (define b2-raw
+               (remove-duplicates (append (hash-ref d-touch-b d2 '())
+                                          (hash-ref d-touch-b d1 '())
+                                          (hash-ref b-touch-b b1 '()))))
+             (define b2-cands
+               (align-take
+                (if need-b2-anch?
+                    (filter (lambda (b) (set-member? anchored-b3 b)) b2-raw)
+                    b2-raw)
+                10))
+             (for ([b2 (in-list b2-cands)]
+                   #:when (and (not (equal? b1 b2))
+                               (footprints-disjoint? (car b1) (cdr b1) 1.5 1.5 (car b2) (cdr b2) 1.5 1.5)
+                               (footprints-disjoint? (car d1) (cdr d1) 1.0 1.0 (car b2) (cdr b2) 1.5 1.5)
+                               (footprints-disjoint? (car d2) (cdr d2) 1.0 1.0 (car b2) (cdr b2) 1.5 1.5)))
+               (eval-pass-b! b1 b2 d1 d2))))
+         ;; Topology 2: `b1 -- b2 -- d1 -- d2` (only if Topology 1 has not sealed yet)
+         (when (and (not best-sol) (not (timed-out?)))
+           (for ([b2 (in-list (hash-ref b-touch-b b1 '()))]
+                 #:when (footprints-disjoint? (car b1) (cdr b1) 1.5 1.5 (car b2) (cdr b2) 1.5 1.5)
+                 #:break (timed-out?))
+             (define b2-anch (if (set-member? anchored-b3 b2) 1 0))
+             (define d-pool (remove-duplicates (append (hash-ref b-touch-d b2 '()) b1-td)))
+             (for ([d1 (in-list d-pool)]
+                   #:when (and (footprints-disjoint? (car d1) (cdr d1) 1.0 1.0 (car b1) (cdr b1) 1.5 1.5)
+                               (footprints-disjoint? (car d1) (cdr d1) 1.0 1.0 (car b2) (cdr b2) 1.5 1.5))
+                   #:break (timed-out?))
+               (define d1-anch (if (set-member? anchored-d2 d1) 1 0))
+               (define need-d2-anch? (< (+ b1-anch b2-anch d1-anch) 2))
+               (define d2-raw (remove-duplicates (append (hash-ref d-touch-d d1 '()) d-pool)))
+               (define d2-cands
+                 (if need-d2-anch?
+                     (filter (lambda (d) (set-member? anchored-d2 d)) d2-raw)
+                     d2-raw))
+               (for ([d2 (in-list d2-cands)]
+                     #:when (and (not (equal? d1 d2))
+                                 (footprints-disjoint? (car d2) (cdr d2) 1.0 1.0 (car d1) (cdr d1) 1.0 1.0)
+                                 (footprints-disjoint? (car d2) (cdr d2) 1.0 1.0 (car b1) (cdr b1) 1.5 1.5)
+                                 (footprints-disjoint? (car d2) (cdr d2) 1.0 1.0 (car b2) (cdr b2) 1.5 1.5)))
+                 (eval-pass-b! b1 b2 d1 d2))))))
+       ;; Topology 3 (Depot-anchored ends: `d1(anch) -- b1 -- b2 -- d2(anch)` for wide chokes
+       ;; where both 2x2 Depots touch the cliff/Natural CC flanks instead of the 3x3 Bunker/Barracks)
+       (when (and (not best-sol) (not (timed-out?)))
+         (define anch-d-list
+           (sort (filter (lambda (d) (set-member? anchored-d2 d)) depot2x2-cands)
+                 < #:key choke-align-key))
+         (define d1-hits 0)
+         (for ([d1 (in-list anch-d-list)]
+               #:break (or (timed-out?) (>= d1-hits 2)))
+           (when best-sol (set! d1-hits (add1 d1-hits)))
+           (for ([b1 (in-list (hash-ref d-touch-b d1 '()))]
+                 #:when (footprints-disjoint? (car d1) (cdr d1) 1.0 1.0 (car b1) (cdr b1) 1.5 1.5)
+                 #:break (timed-out?))
+             (for ([b2 (in-list (hash-ref b-touch-b b1 '()))]
+                   #:when (and (not (equal? b1 b2))
+                               (footprints-disjoint? (car d1) (cdr d1) 1.0 1.0 (car b2) (cdr b2) 1.5 1.5))
+                   #:break (timed-out?))
+               (define b-anch (+ (if (set-member? anchored-b3 b1) 1 0)
+                                 (if (set-member? anchored-b3 b2) 1 0)))
+               (define d2-raw (remove-duplicates (append (hash-ref b-touch-d b2 '())
+                                                         (hash-ref b-touch-d b1 '()))))
+               (define d2-cands
+                 (if (= b-anch 0)
+                     (filter (lambda (d) (set-member? anchored-d2 d)) d2-raw)
+                     d2-raw))
+               (for ([d2 (in-list d2-cands)]
+                     #:when (and (not (equal? d1 d2))
+                                 (footprints-disjoint? (car d2) (cdr d2) 1.0 1.0 (car d1) (cdr d1) 1.0 1.0)
+                                 (footprints-disjoint? (car d2) (cdr d2) 1.0 1.0 (car b1) (cdr b1) 1.5 1.5)
+                                 (footprints-disjoint? (car d2) (cdr d2) 1.0 1.0 (car b2) (cdr b2) 1.5 1.5)))
+                 (eval-pass-b! b1 b2 d1 d2)))))))
+
+     ;; Pass C (open-grid unsealed fallback when allow-unsealed? is #t)
+     (when (and allow-unsealed? (not best-sol))
+       (for/or ([bk (in-list (if (> (length bunker3x3-cands) 16) (take bunker3x3-cands 16) bunker3x3-cands))])
+         (define touch-d (hash-ref b-touch-d bk '()))
+         (for*/or ([i (in-range (length touch-d))]
+                   [j (in-range (add1 i) (length touch-d))])
+           (define d1 (list-ref touch-d i))
+           (define d2 (list-ref touch-d j))
+           (and (footprints-disjoint? (car d1) (cdr d1) 1.0 1.0 (car d2) (cdr d2) 1.0 1.0)
+                (let* ([d1x (- (car d1) (car bk))] [d1y (- (cdr d1) (cdr bk))]
+                       [d2x (- (car d2) (car bk))] [d2y (- (cdr d2) (cdr bk))]
+                       [dot (+ (* d1x d2x) (* d1y d2y))])
+                  (and (< dot 0.0)
+                       (not (seals-cleanly? (cons (list (car bk) (cdr bk) 1.5 1.5) nat-cc-rects)))
+                       (begin
+                         (set! best-sol (list bk d1 d2 #f #t #f))
+                         #t)))))))
+
+     (and best-sol
+          (let ()
+            (match-define (list bk d1 d2 rax lowered-ok? sealed?) best-sol)
+            (hash 'locus 'natural-choke
+                  'command-center (cons nx-f ny-f)
+                  'bunker bk
+                  'depot-1 d1
+                  'depot-2 d2
+                  'barracks rax
+                  'wall-structure-coords (append (list d1 bk d2) (if rax (list rax) '()))
+                  'choke-x center-x
+                  'choke-y center-y
+                  'out-dx out-dx
+                  'out-dy out-dy
+                  'lowered-passable? lowered-ok?
+                  'sealed? sealed?
+                  'grid-solved? #t)))]))
+
+;; Solves and caches a TvZ Terran natural-choke wall (5x5 Natural CC + 2x Supply Depots +
+;; 3x3 Bunker, with optional 3x3 Barracks on wide chokes) with analytical fallback.
+(define (solve-terran-natural-wall base-x base-y nat-x nat-y
+                                   #:map-grids [map-grids #f]
+                                   #:enemy-x [enemy-x 160.5]
+                                   #:enemy-y [enemy-y 160.5])
+  (define cache-key
+    (list 'terran-nat
+          (round base-x) (round base-y)
+          (round nat-x) (round nat-y)
+          (round enemy-x) (round enemy-y)
+          (wall-grid-fingerprint map-grids base-x base-y nat-x nat-y)))
+  (cond
+    [(hash-ref TERRAN-NATURAL-WALL-CACHE cache-key #f) => values]
+    [else
+     (define-values (grids-ok? w h pref bref href) (extract-map-grid-accessors map-grids))
+     (define bx-f (exact->inexact base-x))
+     (define by-f (exact->inexact base-y))
+     (define nx-f (exact->inexact nat-x))
+     (define ny-f (exact->inexact nat-y))
+     (define ex-f (exact->inexact enemy-x))
+     (define ey-f (exact->inexact enemy-y))
+     (define result
+       (cond
+         [(not grids-ok?)
+          (solve-terran-natural-wall-analytical bx-f by-f nx-f ny-f ex-f ey-f)]
+         [else
+          (define nat-start-ms (current-inexact-milliseconds))
+          (define nat-pass-a-deadline (+ nat-start-ms 55.0))
+          (define nat-sealed-deadline (+ nat-start-ms 110.0))
+          (define nat-total-deadline (+ nat-start-ms 130.0))
+          (define rgeom (find-main-ramp-geometry bx-f by-f nx-f ny-f map-grids))
+          (define ramp-lg-src (and (hash-ref rgeom 'grid-solved? #f) (hash-ref rgeom 'lg-dst #f)))
+          (define wide-seal-ok?
+            (make-full-map-wide-seal-verifier bx-f by-f nx-f ny-f ex-f ey-f w h pref))
+          (define nat-cands-raw
+            (find-natural-choke-candidates bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href))
+          (define nat-cands
+            (if (> (length nat-cands-raw) 6) (take nat-cands-raw 6) nat-cands-raw))
+          (define (nat-src-xy out-dx out-dy)
+            (if (and (pair? ramp-lg-src)
+                     (<= (dist2d (car ramp-lg-src) (cdr ramp-lg-src) nx-f ny-f) 18.0))
+                (values (car ramp-lg-src) (cdr ramp-lg-src))
+                (values (- nx-f (* 3.5 out-dx)) (- ny-f (* 3.5 out-dy)))))
+          (or ;; Pass 1: Strict 3-piece sealed (`CC + Bunker + 2x Depots`) across top-6 choke cands
+              (for/or ([nc (in-list nat-cands)]
+                       #:break (>= (current-inexact-milliseconds) nat-pass-a-deadline))
+                (match-define (list cx cy out-dx out-dy dst-x dst-y h-nat) nc)
+                (define-values (sx sy) (nat-src-xy out-dx out-dy))
+                (solve-terran-natural-wall-candidate-on-grids
+                 bx-f by-f nx-f ny-f
+                 cx cy out-dx out-dy
+                 sx sy dst-x dst-y h-nat
+                 w h pref bref href
+                 nat-pass-a-deadline
+                 #:allow-barracks? #f
+                 #:allow-unsealed? #f
+                 #:wide-seal-ok? wide-seal-ok?))
+              ;; Pass 2: Wide choke 4-piece sealed (`CC + Bunker + Barracks + 2x Depots`)
+              (for/or ([nc (in-list (if (> (length nat-cands) 4) (take nat-cands 4) nat-cands))]
+                       #:break (>= (current-inexact-milliseconds) nat-sealed-deadline))
+                (match-define (list cx cy out-dx out-dy dst-x dst-y h-nat) nc)
+                (define-values (sx sy) (nat-src-xy out-dx out-dy))
+                (solve-terran-natural-wall-candidate-on-grids
+                 bx-f by-f nx-f ny-f
+                 cx cy out-dx out-dy
+                 sx sy dst-x dst-y h-nat
+                 w h pref bref href
+                 nat-sealed-deadline
+                 #:allow-barracks? #t
+                 #:skip-pass-a? #t
+                 #:allow-unsealed? #f
+                 #:wide-seal-ok? wide-seal-ok?))
+              ;; Pass 3: Open-grid fallback on top choke candidate
+              (for/or ([nc (in-list (if (pair? nat-cands) (list (car nat-cands)) '()))]
+                       #:break (>= (current-inexact-milliseconds) nat-total-deadline))
+                (match-define (list cx cy out-dx out-dy dst-x dst-y h-nat) nc)
+                (define-values (sx sy) (nat-src-xy out-dx out-dy))
+                (solve-terran-natural-wall-candidate-on-grids
+                 bx-f by-f nx-f ny-f
+                 cx cy out-dx out-dy
+                 sx sy dst-x dst-y h-nat
+                 w h pref bref href
+                 nat-total-deadline
+                 #:allow-barracks? #f
+                 #:skip-pass-a? #t
+                 #:allow-unsealed? #t
+                 #:wide-seal-ok? wide-seal-ok?))
+              (solve-terran-natural-wall-analytical bx-f by-f nx-f ny-f ex-f ey-f w h))]))
+     (hash-set! TERRAN-NATURAL-WALL-CACHE cache-key result)
      result]))
 
 ;; Solves a generic CSP choke wall-in for Terran or Protoss building presets.

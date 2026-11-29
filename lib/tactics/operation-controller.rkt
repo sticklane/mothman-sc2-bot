@@ -53,10 +53,12 @@
          (only-in "../opponent-world-model.rkt"
                   opponent-world-summary?
                   opponent-world-model?
+                  opponent-world-model-last-summary
                   opponent-world-summary-believed-total-army-value
                   opponent-world-summary-locust-wave-active?
                   opponent-world-summary-confirmed-bases
                   opponent-world-summary-confirmed-early-greed?
+                  opponent-world-summary-known-unit-counts
                   free-summon-unit-sym?
                   owm-control-signals
                   owm-control-signals?
@@ -247,6 +249,8 @@
 ;; Physics standoff outside Siege Tank 13.0t range (+2.0t safety margin) for ground siege contain.
 (define OP-GROUND-SIEGE-CONTAIN-STANDOFF 15.0)
 (define OP-GROUND-SIEGE-CONTAIN-MIN-SAFE 14.5)
+;; Physics: 43s Spawn Locusts cooldown - 18s Locust lifespan = 25s (560f) vulnerable punish window.
+(define OP-SH-COOLDOWN-PUNISH-FRAMES 560)
 
 ;; True heavy ground-siege-wall breaker weights (excludes short-range 6t Ravagers alone):
 ;; Viper Blinding Cloud/Abduct neutralizes ~3 Tanks per Viper; long-range capitals/Brood Lords
@@ -322,6 +326,9 @@
 ;; Weak side-table on `tactical-op-state` tracking outer-base defensive-muster hysteresis
 ;; (`#(active? start-frame cd-until)`, zero struct ABI change).
 (define op-state-def-muster-table (make-weak-hasheq))
+;; Weak side-table on `tactical-op-state` tracking Swarm Host count & last live Locust frame
+;; (`#(peak-sh-cnt last-locust-frame)`, zero struct ABI change) for 43s cooldown counter-push.
+(define op-state-sh-cooldown-table (make-weak-hasheq))
 
 ;; =============================================================================
 ;; Structs
@@ -366,7 +373,8 @@
     (set-tactical-op-state-mode-entered-frame! st 0)
     (hash-remove! op-state-upgrade-table st)
     (hash-remove! op-state-home-threat-table st)
-    (hash-remove! op-state-def-muster-table st)))
+    (hash-remove! op-state-def-muster-table st)
+    (hash-remove! op-state-sh-cooldown-table st)))
 
 (define (tactical-op-state-defensive-muster-active? st)
   (and (tactical-op-state? st)
@@ -882,6 +890,59 @@
               (if deployed-ground-siege? (cons e sgu) sgu))))
   (define vis-enemy-sieged-ground-wall-cnt (length vis-enemy-sieged-ground-units))
   (define vis-enemy-siege-cnt (+ vis-enemy-ground-siege-cnt vis-enemy-air-siege-cnt))
+  ;; Track visible Swarm Hosts & live Locusts across `enemy-src` (including free-summon Locusts
+  ;; excluded from `vis-enemy-combat`) plus OWM known counts / stateful wave drop-to-zero tracking
+  ;; on `op-state` for immediate 43s Locust-cooldown counter-pushing!
+  (define-values (vis-sh-cnt vis-locust-cnt)
+    (for/fold ([shc 0] [lc 0]) ([e (in-list enemy-src)])
+      (if (and (hash? e) (not (rec-snapshot? e)))
+          (let ([raw (rec-raw-sym e)])
+            (cond
+              [(hash-has-key? OP-SWARM-HOST-SET raw) (values (add1 shc) lc)]
+              [(hash-has-key? OP-LOCUST-SET raw) (values shc (add1 lc))]
+              [else (values shc lc)]))
+          (values shc lc))))
+  (define owm-raw-summary
+    (cond
+      [(opponent-world-summary? raw-owm-signals) raw-owm-signals]
+      [(opponent-world-model? raw-owm-signals) (opponent-world-model-last-summary raw-owm-signals)]
+      [else #f]))
+  (define owm-known-sh-cnt
+    (cond
+      [(opponent-world-summary? owm-raw-summary)
+       (define kc (opponent-world-summary-known-unit-counts owm-raw-summary))
+       (if (hash? kc)
+           (+ (hash-ref kc 'swarm-host 0)
+              (hash-ref kc 'swarm-host-burrowed 0)
+              (hash-ref kc 'swarm-host-mp 0)
+              (hash-ref kc 'swarm-host-burrowed-mp 0))
+           0)]
+      [(and (or owm-sh-cooldown? owm-locust-wave?)
+            (= vis-enemy-sieged-ground-wall-cnt 0)
+            (= vis-enemy-air-siege-cnt 0))
+       owm-siege-cnt]
+      [else 0]))
+  (define any-live-locust-now?
+    (or (> vis-locust-cnt 0)
+        owm-locust-wave?
+        (> owm-summon-cnt 0)
+        locust-kite-override?))
+  (define-values (state-sh-cnt recent-locust-drop-to-zero?)
+    (let ([inferred-wave-sh (quotient (max vis-locust-cnt owm-summon-cnt) 2)])
+      (if (tactical-op-state? op-state)
+          (let* ([prev (hash-ref op-state-sh-cooldown-table op-state #f)]
+                 [prev-sh (if (vector? prev) (vector-ref prev 0) 0)]
+                 [prev-lf (if (vector? prev) (vector-ref prev 1) -1)]
+                 [next-sh (max prev-sh vis-sh-cnt owm-known-sh-cnt inferred-wave-sh)]
+                 [next-lf (if any-live-locust-now? cur-frame prev-lf)]
+                 [dropped? (and (not any-live-locust-now?)
+                                (>= next-lf 0)
+                                (> cur-frame next-lf)
+                                (<= (- cur-frame next-lf) OP-SH-COOLDOWN-PUNISH-FRAMES))])
+            (hash-set! op-state-sh-cooldown-table op-state (vector next-sh next-lf))
+            (values next-sh dropped?))
+          (values (max vis-sh-cnt owm-known-sh-cnt inferred-wave-sh) #f))))
+  (define eff-known-sh-cnt (max state-sh-cnt vis-sh-cnt owm-known-sh-cnt))
   (define slow-nonretreatable-army?
     (for/or ([u (in-list vis-ally-combat)])
       (and (memq (rec-canon-sym u) SLOW-FOG-COMMIT-SYMS) #t)))
@@ -1134,12 +1195,29 @@
   (define unanswered-air-siege-wall?
     (and (>= eff-air-siege-cnt 3)
          (not air-siege-parity-met?)))
+  ;; Locust-cooldown counter-push (`>= 4` known Swarm Hosts, live enemy Locusts dropped to `0`
+  ;; during the 43s Spawn Locusts cooldown window): trigger immediate counter-push or flanking
+  ;; strike while Swarm Hosts have 0 DPS rather than holding passively at home!
+  (define sh-cooldown-counter-push?
+    (and live-obs?
+         (>= eff-known-sh-cnt 4)
+         (not any-live-locust-now?)
+         (or owm-sh-cooldown?
+             recent-locust-drop-to-zero?
+             (>= vis-sh-cnt 4))
+         (pair? main-cluster)
+         (fl>= total-ally-sup 12.0)
+         (not home-threat-active?)
+         (not unanswered-air-siege-wall?)
+         (< vis-enemy-sieged-ground-wall-cnt 4)
+         (fl>= eff-power-ratio 0.45)))
   (define unanswered-ground-siege-wall?
     (and (not air-siege-dominant?)
          (not ground-siege-parity-met?)
          (or (>= vis-enemy-sieged-ground-wall-cnt 4)
-             (and (>= eff-ground-siege-cnt 4) low-win-prob-siege?)
-             (and (>= eff-ground-siege-cnt 8) (fl< eff-power-ratio 1.18)))))
+             (and (not sh-cooldown-counter-push?)
+                  (or (and (>= eff-ground-siege-cnt 4) low-win-prob-siege?)
+                      (and (>= eff-ground-siege-cnt 8) (fl< eff-power-ratio 1.18)))))))
   (define heavy-unanswered-siege?
     (or unanswered-air-siege-wall?
         unanswered-ground-siege-wall?
@@ -1320,6 +1398,13 @@
                 (fl< eff-power-ratio retreat-thresh)))
        (cons 'retreat-regroup
              (if locust-kite-now? 'locust-wave-kite 'outgunned-retreat))]
+      ;; 3a. Locust-cooldown counter-push (`>= 4` known Swarm Hosts, 0 live Locusts -> 43s CD):
+      ;;     Immediately counter-push or flank-strike while Swarm Hosts are defenseless rather
+      ;;     than holding passively at home (pullback / dispersion / choke / inflated OWM value).
+      [sh-cooldown-counter-push?
+       (if (and valid-redirect-pt (or choke-hold-active? uphill-brake-active?))
+           (cons 'flank-rotate 'swarm-host-cooldown-flank)
+           (cons 'commit-push 'swarm-host-cooldown-counter-push))]
       ;; 3b. Wave-loss rebuild stages cleanly in `'regroup-stage` (not when winning a live clash)
       [(and pullback-active?
             (not own-territory-clash?)
@@ -1390,6 +1475,7 @@
                enemy-near-main?
                active-home-defense-engaged?
                owm-sh-cooldown?
+               sh-cooldown-counter-push?
                eff-power-spike?
                (fl>= eff-power-ratio (fl+ base-commit-thresh 0.20))))
          (define eff-mode
@@ -1469,6 +1555,7 @@
     (and (not cheese-committed?)
          (or (memq final-mode '(regroup-stage pre-arc-hold retreat-regroup))
              (and (not pred-engage?)
+                  (not sh-cooldown-counter-push?)
                   (not under-home-attack?)
                   (not (eq? final-mode 'defend-home))))
          #t))
@@ -1526,7 +1613,7 @@
     (or cheese-committed?
         (and (not locust-kite-any?)
              (not unanswered-ground-siege-hold?)
-             (or pred-engage? (eq? final-mode 'defend-home))
+             (or pred-engage? sh-cooldown-counter-push? (eq? final-mode 'defend-home))
              (or (memq final-mode '(defend-home commit-push flank-rotate))
                  (and (eq? final-mode 'pre-arc-hold) (pair? local-enemy-cluster))
                  (and enemy-within-22-of-any-combat?

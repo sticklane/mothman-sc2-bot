@@ -27,6 +27,7 @@
  compute-zerg-surround-wing-pt
  zerg-uphill-ramp-hold-pt
  all-race-uphill-ramp-hold-pt
+ compute-highground-tank-hold-pt
  compute-lateral-concave-spread-pt
  compute-in-combat-concave-step-pt
  compute-defensive-pre-arc-pt
@@ -42,6 +43,7 @@
 (define PROTOSS-HEAVY-BACK-SYMS '(immortal colossus sentry high-templar))
 (define PROTOSS-CORE-SYMS  '(zealot archon stalker adept immortal))
 (define PROTOSS-CASTER-SYMS '(high-templar sentry disruptor colossus))
+(define FRIENDLY-MELEE-ENGAGE-SYMS '(zealot archon zergling ultralisk hellbat dark-templar baneling))
 
 (define TERRAN-FRONT-SYMS  '(marauder hellbat))
 (define TERRAN-MID-SYMS    '(marine))
@@ -552,6 +554,22 @@
           (if (>= ahead-cnt 2) (set-add s uid) s))
         (seteqv)))
 
+  ;; Track friendly melee units actively engaging enemies (`<= 6.5t` of an enemy
+  ;; combat unit or swinging) so ranged backline units step forward into weapon
+  ;; range synchronously instead of freezing behind a pre-contact concave anchor!
+  (define engaged-melee-pts
+    (if (null? e-vecs)
+        '()
+        (for/list ([u (in-list (or combat-units '()))]
+                   #:when (and (rec-xy? u)
+                               (memq (rec-canon-sym u) FRIENDLY-MELEE-ENGAGE-SYMS)
+                               (let ([ux (rec-x u 0.0)]
+                                     [uy (rec-y u 0.0)])
+                                 (or (fl> (rec-weapon-cooldown u) 0.0)
+                                     (for/or ([ev (in-list e-vecs)])
+                                       (fl<= (dist2d-fl ux uy (vector-ref ev 0) (vector-ref ev 1)) 6.5))))))
+          (cons (rec-x u 0.0) (rec-y u 0.0)))))
+
   (define ctx-out
     (combat-pos-ctx
      ecnt ecx ecy fwd-ux fwd-uy perp-ux perp-uy
@@ -571,8 +589,18 @@
                      'cluster-ranged-ht cluster-ranged-ht
                      'blocked-back-row-set blocked-back-row-set
                      'all-elev-enemies all-elev-enemies
-                     'ally-has-all-race-breaker? has-all-race-breaker?))
+                     'ally-has-all-race-breaker? has-all-race-breaker?
+                     'engaged-melee-pts engaged-melee-pts))
   ctx-out)
+
+;; True when a friendly melee unit within `max-r` (e.g. `14.0t`) of `(ux, uy)`
+;; is already engaged in combat (`<= 6.5t` of enemy or actively swinging).
+(define (friendly-melee-engaged-within? pos-ctx ux uy max-r)
+  (define ex (pos-ctx-extra pos-ctx))
+  (define mpts (and (hash? ex) (hash-ref ex 'engaged-melee-pts '())))
+  (and (pair? mpts)
+       (for/or ([mp (in-list mpts)])
+         (fl<= (dist2d-fl ux uy (car mp) (cdr mp)) max-r))))
 
 ;; Per-cluster combat axis lookup: returns `(values ecx ecy fwd-ux fwd-uy perp-ux perp-uy)`
 ;; oriented to the nearest active enemy cluster to `(ux, uy)` (falls back to global axis).
@@ -660,7 +688,10 @@
        [(or (= fcnt 0)
             (fl< d-tgt min-app-d)
             (fl> d-tgt max-app-d)
-            (fl<= d-tgt (fl+ wr 1.0)))
+            (fl<= d-tgt (fl+ wr 1.0))
+            ;; Release ranged units synchronously once our race frontline anchor
+            ;; itself is already engaged inside `<= 6.5t` of the enemy target!
+            (fl<= (dist2d-fl fcx fcy ftx fty) 6.5))
         (values #f #f)]
        [else
         (define fux (combat-pos-ctx-fwd-ux pos-ctx))
@@ -768,13 +799,16 @@
            (define tol
              (fl->safe (or max-ahead-tol
                            (cond
-                             [(eq? sym 'medivac) -0.8]
+                             [(eq? sym 'medivac) -2.5]
                              [(memq sym '(raven high-templar disruptor infestor viper)) -0.5]
                              [(eq? sym 'colossus) 0.0]
                              [(memq sym '(sentry lurker lurker-mp)) 0.2]
                              [else 1.0]))
                        0.5))
-           (define rdist (clamp-fl (fl->safe rear-dist 2.5) 2.0 3.5))
+           (define rdist
+             (if (eq? sym 'medivac)
+                 (clamp-fl (fl->safe rear-dist 3.8) 3.0 4.5)
+                 (clamp-fl (fl->safe rear-dist 2.5) 2.0 3.5)))
            (define lx (clamp-fl (fl- bcx (fl* rdist fux)) 4.0 (fl- (combat-pos-ctx-map-w pos-ctx) 4.0)))
            (define ly (clamp-fl (fl- bcy (fl* rdist fuy)) 4.0 (fl- (combat-pos-ctx-map-h pos-ctx) 4.0)))
            (define needs-leash?
@@ -784,9 +818,9 @@
                 (and (fl> caster-proj tol)
                      (fl> d-enemy 6.5))]
                [(eq? sym 'medivac)
-                ;; Medivacs always hold -2.5t behind Bio when ahead of tol or > 4.5t off leash
+                ;; Tether Medivacs strictly 3.0-4.5t behind Bio centroid so they never drift forward over enemy AA
                 (or (fl> caster-proj tol)
-                    (fl> (dist2d-fl ux uy lx ly) 4.5))]
+                    (fl> (dist2d-fl ux uy lx ly) 2.2))]
                [(eq? sym 'raven)
                 (fl> caster-proj tol)]
                [(memq sym '(high-templar disruptor))
@@ -1029,6 +1063,92 @@
           [else (values #f #f)])])]))
 
 ;; =============================================================================
+;; 3d. High-Ground Friendly Sieged Tank Ramp Hold
+;; =============================================================================
+;; Keeps ground screen units (`marine`, `marauder`, `hellbat`, `ghost`) on high
+;; ground behind/beside friendly `siege-tank-sieged` units (`|tz - uz| < 1.2`)
+;; when visible ground enemies sit on lower elevation (`uz - ez >= 1.5`) inside
+;; our Tanks' shelling zone (`<= 14.5t`) and ZERO enemies have climbed onto our
+;; high ground (`|ez - uz| < 1.2` within `<= 8.5t`). Prevents Bio from running
+;; downhill into low-ground enemy Tank splash while our Tanks shell for free!
+;; Returns `(values hold-x hold-y)` or `(values #f #f)`.
+
+(define HIGHGROUND-TANK-SCREEN-SYMS '(marine marauder hellbat ghost))
+
+(define (compute-highground-tank-hold-pt pos-ctx u ally-units enemy-units
+                                         #:weapon-range [weapon-range 5.0])
+  (cond
+    [(or (not (hash? u))
+         (not (rec-xy? u))
+         (rec-flying? u)
+         (not (memq (rec-canon-sym u) HIGHGROUND-TANK-SCREEN-SYMS)))
+     (values #f #f)]
+    [else
+     (define uz (rec-z u))
+     (cond
+       [(not uz) (values #f #f)]
+       [else
+        (define ux (rec-x u 0.0))
+        (define uy (rec-y u 0.0))
+        (define wr (fl->safe weapon-range 5.0))
+        (define-values (tcnt tsx tsy)
+          (for/fold ([c 0] [sx 0.0] [sy 0.0])
+                    ([a (in-list (or ally-units '()))]
+                     #:when (and (hash? a) (rec-xy? a)))
+            (define raw-a (rec-raw-sym a))
+            (define az (rec-z a))
+            (if (and (or (eq? raw-a 'siege-tank-sieged)
+                         (and (eq? (sc2-canonical-unit-sym raw-a) 'siege-tank)
+                              (eq? (hash-ref a 'sieged #f) #t)))
+                     az
+                     (fl< (flabs (fl- az uz)) 1.2)
+                     (fl<= (dist2d-fl ux uy (rec-x a 0.0) (rec-y a 0.0)) 10.0))
+                (values (add1 c) (fl+ sx (rec-x a 0.0)) (fl+ sy (rec-y a 0.0)))
+                (values c sx sy))))
+        (cond
+          [(= tcnt 0) (values #f #f)]
+          [else
+           (define tcx (fl/ tsx (exact->inexact tcnt)))
+           (define tcy (fl/ tsy (exact->inexact tcnt)))
+           (define-values (low-cnt low-sx low-sy high-breach? in-range-enemy?)
+             (for/fold ([lc 0] [lsx 0.0] [lsy 0.0] [hb? #f] [ir? #f])
+                       ([e (in-list (or enemy-units '()))]
+                        #:when (and (hash? e)
+                                    (rec-xy? e)
+                                    (not (rec-snapshot? e))
+                                    (not (memq (rec-canon-sym e) NON-COMBAT-IGNORE-SYMS))))
+               (define ex0 (rec-x e 0.0))
+               (define ey0 (rec-y e 0.0))
+               (define ez (rec-z e))
+               (define du (dist2d-fl ux uy ex0 ey0))
+               (define dt (dist2d-fl tcx tcy ex0 ey0))
+               (define e-fly? (rec-flying? e))
+               (define same-hg? (and (not e-fly?) ez (fl< (flabs (fl- ez uz)) 1.2) (fl<= du 8.5)))
+               (define low-gnd? (and (not e-fly?) ez (fl>= (fl- uz ez) 1.5) (fl<= dt 14.5)))
+               (values (if low-gnd? (add1 lc) lc)
+                       (if low-gnd? (fl+ lsx ex0) lsx)
+                       (if low-gnd? (fl+ lsy ey0) lsy)
+                       (or hb? same-hg?)
+                       (or ir? (fl<= du (fl+ wr 0.25))))))
+           (cond
+             [(or (= low-cnt 0) high-breach? in-range-enemy?)
+              (values #f #f)]
+             [else
+              (define ecx (fl/ low-sx (exact->inexact low-cnt)))
+              (define ecy (fl/ low-sy (exact->inexact low-cnt)))
+              (define dx (fl- ecx tcx))
+              (define dy (fl- ecy tcy))
+              (define dn (flmax 0.1 (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
+              (define fux (fl/ dx dn))
+              (define fuy (fl/ dy dn))
+              (define mw (if (combat-pos-ctx? pos-ctx) (combat-pos-ctx-map-w pos-ctx) 200.0))
+              (define mh (if (combat-pos-ctx? pos-ctx) (combat-pos-ctx-map-h pos-ctx) 200.0))
+              ;; Hold 1.2t behind our friendly sieged Tanks on high ground!
+              (define hx (clamp-fl (fl- tcx (fl* 1.2 fux)) 4.0 (fl- mw 4.0)))
+              (define hy (clamp-fl (fl- tcy (fl* 1.2 fuy)) 4.0 (fl- mh 4.0)))
+              (values hx hy)])])])]))
+
+;; =============================================================================
 ;; 4. Pre-Contact & In-Combat Lateral Concave Widening (Per-Cluster Axis)
 ;; =============================================================================
 ;; For ranged squads (`>= 4` units) approaching OR actively fighting (`3.5..16.5t`):
@@ -1077,6 +1197,9 @@
                  (for/or ([sp (in-list spts)])
                    (fl<= (dist2d-fl ux uy (car sp) (cdr sp)) 18.0)))))
         (define outside-range? (fl> d-tgt (fl+ wr 1.0)))
+        (define melee-engaged-near?
+          (and outside-range?
+               (friendly-melee-engaged-within? pos-ctx ux uy 14.0)))
         (define in-combat-between-shots?
           (and in-combat-step?
                (not outside-range?)
@@ -1087,6 +1210,9 @@
           [(or (fl< d-ec min-ec-d)
                (fl> d-ec 16.5)
                (and (not outside-range?) (not in-combat-between-shots?))
+               ;; When friendly melee is actively engaged within 14t and no enemy splash
+               ;; requires pre-fanning, release ranged units straight into weapon range!
+               (and melee-engaged-near? (not splash-near?))
                (and (eq? (rec-canon-sym u) 'roach) (not splash-near?)))
            (values #f #f)]
           [else
@@ -1106,10 +1232,17 @@
            (define lat-deadband (if in-combat-between-shots? 1.5 1.0))
            (if (fl< (flabs (fl- cur-lat lat-target)) lat-deadband)
                (values #f #f)
-               (let* ([standoff
-                       (if in-combat-between-shots?
-                           (flmax 3.5 (flmin (fl+ wr 0.25) (flmax (fl- wr 0.5) d-ec)))
-                           (flmax (fl+ wr 0.25) (fl- d-ec 2.0)))]
+               (let* ([fire-standoff (flmax 3.0 (fl- wr 0.5))]
+                      [standoff
+                       (cond
+                         [in-combat-between-shots?
+                          (flmax 3.5 (flmin (fl+ wr 0.25) (flmax fire-standoff d-ec)))]
+                         [melee-engaged-near?
+                          ;; Friendly melee engaged: step synchronously INTO weapon range (<= wr - 0.5)!
+                          fire-standoff]
+                         [else
+                          ;; Step forward into firing envelope instead of parking out of weapon range
+                          (flmax fire-standoff (fl- d-ec 2.5))])]
                       ;; Outer wings curve forward into a concave arc (`1.4t` natural / `1.2t` splash)
                       [arc-fwd (fl* (if splash-near? 1.2 1.4) (fl* t t))]
                       [base-x (fl- ecx (fl* (fl- standoff arc-fwd) fux))]

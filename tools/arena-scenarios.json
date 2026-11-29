@@ -15110,7 +15110,7 @@
       "id": "sc2-nc-11-terran-depot-wall-raise-and-lower-march",
       "our_race": "Terran",
       "enemy_race": "Zerg",
-      "map": "PersephoneAIE_v4.SC2Map",
+      "map": "AcropolisAIE.SC2Map",
       "tier": "non-combat",
       "category": "non-combat",
       "fast_core": false,
@@ -15130,49 +15130,55 @@
         "target_exit": 6,
         "pass_score_min": 75.0
       },
-      "description": "Non-Combat TvZ (Terran Depot Ramp Wall): 2 Lowered Supply Depots + 8 Marines raising (`558`) to seal out 8 Speedlings, then lowering (`556`) to march out",
+      "description": "Non-Combat TvZ (Terran Depot Ramp Wall): Airtight 45-deg main-ramp wall (2 Lowered Supply Depots + Barracks) + 8 Marines raising (`558`) to block 8 Speedlings, then lowering (`556`) to march out",
       "p1_units": [
         [
           "supply-depot-lowered",
           1,
-          -0.5,
-          -1.6
+          0.9,
+          1.8
+        ],
+        [
+          "barracks",
+          1,
+          -1.2,
+          2.6
         ],
         [
           "supply-depot-lowered",
           1,
-          -0.5,
-          1.6
+          -2.5,
+          0.4
         ],
         [
           "marine",
           8,
-          -3.5,
-          0.0
+          -5.5,
+          2.2
         ]
       ],
       "p2_units": [
         [
           "zergling",
           8,
-          7.5,
-          0.0
+          8.0,
+          -3.5
         ],
         [
           "evolution-chamber",
           1,
           11.5,
-          0.0
+          -3.5
         ]
       ],
-      "max_loops": 896,
+      "max_loops": 560,
       "allow_macro": true
     },
     {
       "id": "sc2-nc-12-protoss-natural-wall-door-hold-and-open",
       "our_race": "Protoss",
       "enemy_race": "Zerg",
-      "map": "PersephoneAIE_v4.SC2Map",
+      "map": "AcropolisAIE.SC2Map",
       "tier": "non-combat",
       "category": "non-combat",
       "fast_core": false,
@@ -15192,54 +15198,72 @@
         "target_exit": 4,
         "pass_score_min": 75.0
       },
-      "description": "Non-Combat PvZ (Protoss Natural Wall Door): Gateway + Cyber Core + Zealot door holding (`18`) against 10 Speedlings with 4 Stalkers, then opening to advance",
+      "description": "Non-Combat PvZ (Protoss Natural Wall Door): Natural Nexus + 2 Gateways + Cyber Core cliff-anchored choke wall with 1-tile Zealot door (`18`), deep rear Pylon, Shield Battery, and 4 Stalkers holding 10 Speedlings then opening to advance",
       "p1_units": [
+        [
+          "nexus",
+          1,
+          0.0,
+          -0.6
+        ],
         [
           "gateway",
           1,
-          1.0,
-          -2.5
+          10.0,
+          -5.5
         ],
         [
           "cybernetics-core",
           1,
-          1.0,
-          2.5
+          5.0,
+          -11.5
+        ],
+        [
+          "gateway",
+          1,
+          9.25,
+          -10.0
         ],
         [
           "pylon",
           1,
-          -1.8,
-          0.0
+          6.2,
+          -6.2
+        ],
+        [
+          "shield-battery",
+          1,
+          5.2,
+          -8.5
         ],
         [
           "zealot",
           1,
-          0.8,
-          0.0
+          7.6,
+          -8.4
         ],
         [
           "stalker",
           4,
-          -2.5,
-          0.0
+          3.0,
+          -4.5
         ]
       ],
       "p2_units": [
         [
           "zergling",
           10,
-          8.0,
-          0.0
+          12.5,
+          -14.0
         ],
         [
           "evolution-chamber",
           1,
-          11.5,
-          0.0
+          14.5,
+          -16.5
         ]
       ],
-      "max_loops": 784,
+      "max_loops": 560,
       "allow_macro": true
     },
     {

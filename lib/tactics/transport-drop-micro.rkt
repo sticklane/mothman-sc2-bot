@@ -130,6 +130,8 @@
  SAVE-HIGH-VALUE-SYMS
  SAFE-DROP-REAR-OFFSET-MIN
  SAFE-DROP-REAR-OFFSET-MAX
+ STATIC-AA-AVOID-RADIUS
+ ACTIVE-FIGHT-HEALTHY-CARGO-MAX-HOLD-FRAMES
  MIN-CARRY-DWELL-FRAMES
  MEDIVAC-BOOST-UNLOAD-MIN-FRAMES
  MEDIVAC-BOOST-UNLOAD-MAX-FRAMES
@@ -178,6 +180,7 @@
  count-attackers-in-range
  save-pickup-candidate-priority
  compute-safe-rear-drop-point
+ compute-safe-raid-drop-waypoint
  overlord-drop-combat-supply
  overlord-transport-eligible?
  should-morph-overlord-transport?
@@ -311,6 +314,14 @@
 
 (: SAFE-DROP-REAR-OFFSET-MAX Float)
 (define SAFE-DROP-REAR-OFFSET-MAX 5.0)
+
+;; Hard static-AA avoidance ring (Spore Crawler / Missile Turret / Photon Cannon 7.0t range + 0.5t margin)
+(: STATIC-AA-AVOID-RADIUS Float)
+(define STATIC-AA-AVOID-RADIUS 7.5)
+
+;; Max cargo hold duration for healthy combat units during an active fight (2.5s = 56f at 22.4 fps)
+(: ACTIVE-FIGHT-HEALTHY-CARGO-MAX-HOLD-FRAMES Integer)
+(define ACTIVE-FIGHT-HEALTHY-CARGO-MAX-HOLD-FRAMES 56) ; SC2 physics: 2.5s at 22.4 fps
 
 (: MIN-CARRY-DWELL-FRAMES Integer)
 (define MIN-CARRY-DWELL-FRAMES 18)
@@ -1616,8 +1627,361 @@
       (values (car anchor) (cdr anchor))
       (values (->float fallback-x) (->float fallback-y))))
 
+;; =============================================================================
+;; Static-AA (Spore / Turret / Cannon) 7.5t Avoidance & Active-Fight Cargo Cap
+;; =============================================================================
+
+(: static-aa-structure-sym? (-> Symbol Boolean))
+(define (static-aa-structure-sym? sym)
+  (not (not (memq sym '(spore-crawler missile-turret photon-cannon)))))
+
+(: collect-static-aa-pts (-> (Listof Any) (Listof (Pairof Float Float))))
+(define (collect-static-aa-pts enemy-units)
+  (for/list : (Listof (Pairof Float Float))
+            ([e (in-list enemy-units)]
+             #:when (and (u-alive? e)
+                         (not (eq? (dyn-hash-ref e 'snapshot? #f) #t))
+                         (static-aa-structure-sym? (exact-unit-type e))))
+    (cons (u-x e) (u-y e))))
+
+(: point-safe-from-static-aa? (->* (Real Real (Listof (Pairof Float Float))) (Real) Boolean))
+(define (point-safe-from-static-aa? x y static-aa-pts [avoid-r STATIC-AA-AVOID-RADIUS])
+  (define fx (->float x))
+  (define fy (->float y))
+  (define fr (->float avoid-r))
+  (for/and : Boolean ([p (in-list static-aa-pts)])
+    (>= (dist-2d fx fy (car p) (cdr p)) fr)))
+
+;; Finds a drop point outside `7.5t` of all static-AA structures, preferring the
+;; safe side of the mineral line (closest to safe workers / original drop target).
+(: compute-safe-static-aa-drop-pt
+   (-> Float Float Float Float (Listof Any) (Listof (Pairof Float Float)) (Values Float Float)))
+(define (compute-safe-static-aa-drop-pt raw-x raw-y tr-x tr-y workers static-aa-pts)
+  (cond
+    [(or (null? static-aa-pts)
+         (point-safe-from-static-aa? raw-x raw-y static-aa-pts STATIC-AA-AVOID-RADIUS))
+     (values raw-x raw-y)]
+    [else
+     (define safe-workers : (Listof Any)
+       (for/list : (Listof Any)
+                 ([w (in-list workers)]
+                  #:when (point-safe-from-static-aa? (u-x w) (u-y w) static-aa-pts STATIC-AA-AVOID-RADIUS))
+         w))
+     (define safe-w-pt : (Option point2d)
+       (if (pair? safe-workers)
+           (let* ([nw (exact->inexact (length safe-workers))]
+                  [wx (/ (for/fold ([s : Float 0.0]) ([w (in-list safe-workers)]) (+ s (u-x w))) nw)]
+                  [wy (/ (for/fold ([s : Float 0.0]) ([w (in-list safe-workers)]) (+ s (u-y w))) nw)]
+                  [pt (clamp-playable-pt wx wy)])
+             (if (point-safe-from-static-aa? (point2d-x pt) (point2d-y pt) static-aa-pts STATIC-AA-AVOID-RADIUS)
+                 pt
+                 #f))
+           #f))
+     (cond
+       [safe-w-pt
+        (values (point2d-x safe-w-pt) (point2d-y safe-w-pt))]
+       [else
+        ;; Find the blocking static-AA turret closest to `(raw-x, raw-y)` and sample a
+        ;; 16-angle ring at `7.9t` clearance (strictly >= 7.5t from ALL static-AA),
+        ;; picking the safe mineral-line side closest to `(raw-x, raw-y)` (biased toward
+        ;; the worker farthest from static AA if workers are present).
+        (define blocking-aa
+          (argmin (lambda ([p : (Pairof Float Float)]) (dist-2d raw-x raw-y (car p) (cdr p)))
+                  static-aa-pts))
+        (define ax (car blocking-aa))
+        (define ay (cdr blocking-aa))
+        (define pref-w : (Option Any)
+          (if (pair? workers)
+              (argmax (lambda ([w : Any])
+                        (for/fold ([md : Float +inf.0]) ([p (in-list static-aa-pts)])
+                          (min md (dist-2d (u-x w) (u-y w) (car p) (cdr p)))))
+                      workers)
+              #f))
+        (define goal-x (if pref-w (u-x pref-w) raw-x))
+        (define goal-y (if pref-w (u-y pref-w) raw-y))
+        (define two-pi (* 2.0 (exact->inexact pi)))
+        (define-values (best-pt _best-sc)
+          (for/fold ([bp : (Option point2d) #f] [bsc : Float +inf.0])
+                    ([k (in-range 16)])
+            (define ang (* two-pi (/ (exact->inexact k) 16.0)))
+            (define pt (clamp-playable-pt (+ ax (* 7.95 (->float (cos ang))))
+                                          (+ ay (* 7.95 (->float (sin ang))))))
+            (define px (point2d-x pt))
+            (define py (point2d-y pt))
+            (if (point-safe-from-static-aa? px py static-aa-pts STATIC-AA-AVOID-RADIUS)
+                (let ([sc (+ (dist-2d px py goal-x goal-y)
+                             (* 0.15 (dist-2d px py tr-x tr-y)))])
+                  (if (< sc bsc) (values pt sc) (values bp bsc)))
+                (values bp bsc))))
+        (if best-pt
+            (values (point2d-x best-pt) (point2d-y best-pt))
+            ;; Ultimate radial push away from blocking static-AA
+            (let* ([dx (- goal-x ax)]
+                   [dy (- goal-y ay)]
+                   [dn (dist-2d 0.0 0.0 dx dy)]
+                   [ux (if (> dn 0.1) (/ dx dn) (let ([d2 (max 0.1 (dist-2d tr-x tr-y ax ay))]) (/ (- tr-x ax) d2)))]
+                   [uy (if (> dn 0.1) (/ dy dn) (let ([d2 (max 0.1 (dist-2d tr-x tr-y ax ay))]) (/ (- tr-y ay) d2)))]
+                   [pt (clamp-playable-pt (+ ax (* 8.2 ux)) (+ ay (* 8.2 uy)))])
+              (values (point2d-x pt) (point2d-y pt))))])]))
+
+;; Routes transport transit around any static-AA turret blocking the segment `(tx, ty) -> (gx, gy)`
+;; (or exits radially if currently inside `< 7.5t` of a Spore/Turret/Cannon).
+(: compute-static-aa-detour-pt
+   (-> Float Float Float Float (Listof (Pairof Float Float)) (Values Float Float)))
+(define (compute-static-aa-detour-pt tx ty gx gy static-aa-pts)
+  (cond
+    [(null? static-aa-pts) (values gx gy)]
+    [else
+     (define blocking : (Option (Pairof Float Float))
+       (for/fold ([best : (Option (Pairof Float Float)) #f] [bd : Float +inf.0] #:result best)
+                 ([p (in-list static-aa-pts)])
+         (define ax (car p))
+         (define ay (cdr p))
+         (define d-tr (dist-2d tx ty ax ay))
+         (define vx (- gx tx))
+         (define vy (- gy ty))
+         (define vlen2 (+ (* vx vx) (* vy vy)))
+         (define clips?
+           (or (< d-tr STATIC-AA-AVOID-RADIUS)
+               (and (> vlen2 1.0)
+                    (let* ([t (max 0.0 (min 1.0 (/ (+ (* (- ax tx) vx) (* (- ay ty) vy)) vlen2)))]
+                           [cx (+ tx (* t vx))]
+                           [cy (+ ty (* t vy))])
+                      (< (dist-2d ax ay cx cy) STATIC-AA-AVOID-RADIUS)))))
+         (if (and clips? (< d-tr bd))
+             (values p d-tr)
+             (values best bd))))
+     (cond
+       [(not blocking) (values gx gy)]
+       [else
+        (define ax (car blocking))
+        (define ay (cdr blocking))
+        (define d-tr (dist-2d tx ty ax ay))
+        (cond
+          ;; Currently inside `< 7.5t` static-AA danger ring -> exit radially to `8.2t` biased toward goal!
+          [(< d-tr STATIC-AA-AVOID-RADIUS)
+           (define rdx (- tx ax))
+           (define rdy (- ty ay))
+           (define rdn (max 0.1 (dist-2d 0.0 0.0 rdx rdy)))
+           (define gdx (- gx ax))
+           (define gdy (- gy ay))
+           (define gdn (max 0.1 (dist-2d 0.0 0.0 gdx gdy)))
+           (define bx (+ (* 0.70 (/ rdx rdn)) (* 0.30 (/ gdx gdn))))
+           (define by (+ (* 0.70 (/ rdy rdn)) (* 0.30 (/ gdy gdn))))
+           (define bn (max 0.1 (dist-2d 0.0 0.0 bx by)))
+           (define pt (clamp-playable-pt (+ ax (* 8.2 (/ bx bn))) (+ ay (* 8.2 (/ by bn)))))
+           (values (point2d-x pt) (point2d-y pt))]
+          [else
+           ;; Outside ring, but chord clips static-AA -> pick shorter safe `8.2t` perpendicular tangent
+           (define vx (- gx tx))
+           (define vy (- gy ty))
+           (define vn (max 0.1 (dist-2d 0.0 0.0 vx vy)))
+           (define nx (/ (- vy) vn))
+           (define ny (/ vx vn))
+           (define p1 (clamp-playable-pt (+ ax (* 8.2 nx)) (+ ay (* 8.2 ny))))
+           (define p2 (clamp-playable-pt (- ax (* 8.2 nx)) (- ay (* 8.2 ny))))
+           (define ok1? (point-safe-from-static-aa? (point2d-x p1) (point2d-y p1) static-aa-pts STATIC-AA-AVOID-RADIUS))
+           (define ok2? (point-safe-from-static-aa? (point2d-x p2) (point2d-y p2) static-aa-pts STATIC-AA-AVOID-RADIUS))
+           (define c1 (+ (dist-2d tx ty (point2d-x p1) (point2d-y p1))
+                         (dist-2d (point2d-x p1) (point2d-y p1) gx gy)))
+           (define c2 (+ (dist-2d tx ty (point2d-x p2) (point2d-y p2))
+                         (dist-2d (point2d-x p2) (point2d-y p2) gx gy)))
+           (define chosen
+             (cond
+               [(and ok1? (not ok2?)) p1]
+               [(and ok2? (not ok1?)) p2]
+               [(<= c1 c2) p1]
+               [else p2]))
+           (values (point2d-x chosen) (point2d-y chosen))])])]))
+
+;; Detours a raiding transport around dense mobile AA clusters (e.g. >= 2 Queens/Hydralisks)
+;; blocking the direct chord `(tx, ty) -> (gx, gy)` when heading to a mineral-line drop.
+(: compute-mobile-aa-flank-detour-pt
+   (-> Float Float Float Float (Listof Any) (Listof (Pairof Float Float)) (Values Float Float)))
+(define (compute-mobile-aa-flank-detour-pt tx ty gx gy enemy-units static-aa-pts)
+  (define vx (- gx tx))
+  (define vy (- gy ty))
+  (define vlen2 (+ (* vx vx) (* vy vy)))
+  (cond
+    [(<= vlen2 9.0) (values gx gy)]
+    [else
+     (define blocking-aa : (Listof (Pairof Float Float))
+       (for/list : (Listof (Pairof Float Float))
+                 ([e (in-list enemy-units)]
+                  #:when (and (u-alive? e)
+                              (not (static-aa-structure-sym? (exact-unit-type e)))
+                              (anti-air-defender-sym? (exact-unit-type e))))
+         (cons (u-x e) (u-y e))))
+     (define-values (cx-sum cy-sum bcnt)
+       (for/fold ([sx : Float 0.0] [sy : Float 0.0] [cnt : Integer 0])
+                 ([p (in-list blocking-aa)])
+         (define ax (car p))
+         (define ay (cdr p))
+         (define t (max 0.12 (min 0.88 (/ (+ (* (- ax tx) vx) (* (- ay ty) vy)) vlen2))))
+         (define px (+ tx (* t vx)))
+         (define py (+ ty (* t vy)))
+         (if (< (dist-2d ax ay px py) 5.5)
+             (values (+ sx ax) (+ sy ay) (add1 cnt))
+             (values sx sy cnt))))
+     (if (< bcnt 2)
+         (values gx gy)
+         (let* ([ax (/ cx-sum (exact->inexact bcnt))]
+                [ay (/ cy-sum (exact->inexact bcnt))]
+                [vn (max 0.1 (dist-2d 0.0 0.0 vx vy))]
+                [nx (/ (- vy) vn)]
+                [ny (/ vx vn)]
+                [p1 (clamp-playable-pt (+ ax (* 8.0 nx)) (+ ay (* 8.0 ny)))]
+                [p2 (clamp-playable-pt (- ax (* 8.0 nx)) (- ay (* 8.0 ny)))]
+                [ok1? (point-safe-from-static-aa? (point2d-x p1) (point2d-y p1) static-aa-pts STATIC-AA-AVOID-RADIUS)]
+                [ok2? (point-safe-from-static-aa? (point2d-x p2) (point2d-y p2) static-aa-pts STATIC-AA-AVOID-RADIUS)]
+                [c1 (+ (dist-2d tx ty (point2d-x p1) (point2d-y p1))
+                       (dist-2d (point2d-x p1) (point2d-y p1) gx gy))]
+                [c2 (+ (dist-2d tx ty (point2d-x p2) (point2d-y p2))
+                       (dist-2d (point2d-x p2) (point2d-y p2) gx gy))]
+                [chosen (cond
+                          [(and ok1? (not ok2?)) p1]
+                          [(and ok2? (not ok1?)) p2]
+                          [(<= c1 c2) p1]
+                          [else p2])])
+           (values (point2d-x chosen) (point2d-y chosen))))]))
+
+;; Unified safe raid-drop waypoint planner for runtime & fleet callers:
+;; enforces hard 7.5t static-AA exclusion (Spore/Turret/Cannon across BOTH enemy-units and
+;; enemy-buildings) plus mobile-AA cluster flanking when approaching a mineral line.
+;; Returns `(values nav-x nav-y safe-to-unload-now?)`.
+(: compute-safe-raid-drop-waypoint
+   (-> Real Real Real Real (Listof Any) (Listof Any) (Listof Any) (Values Float Float Boolean)))
+(define (compute-safe-raid-drop-waypoint tx-r ty-r raw-dx-r raw-dy-r workers enemy-units enemy-buildings)
+  (define tx (->float tx-r))
+  (define ty (->float ty-r))
+  (define raw-dx (->float raw-dx-r))
+  (define raw-dy (->float raw-dy-r))
+  (define all-enemies (if (null? enemy-buildings) enemy-units (append enemy-units enemy-buildings)))
+  (define static-aa-pts (collect-static-aa-pts all-enemies))
+  (define safe-now? (point-safe-from-static-aa? tx ty static-aa-pts STATIC-AA-AVOID-RADIUS))
+  (define-values (sdx sdy)
+    (if (pair? static-aa-pts)
+        (compute-safe-static-aa-drop-pt raw-dx raw-dy tx ty workers static-aa-pts)
+        (values raw-dx raw-dy)))
+  (define-values (det-x det-y)
+    (if (pair? static-aa-pts)
+        (compute-static-aa-detour-pt tx ty sdx sdy static-aa-pts)
+        (values sdx sdy)))
+  (define-values (nav-x nav-y)
+    (if (and (= det-x sdx) (= det-y sdy))
+        (compute-mobile-aa-flank-detour-pt tx ty sdx sdy enemy-units static-aa-pts)
+        (values det-x det-y)))
+  (values nav-x nav-y safe-now?))
+
+;; True when transport carries healthy combat passenger(s) (`hp-ratio >= 0.45` if detailed,
+;; or combat unit cargo with `cargo-space-taken > 0`).
+(: transport-has-healthy-combat-cargo? (-> Any Boolean))
+(define (transport-has-healthy-combat-cargo? tr-u)
+  (cond
+    [(not (hash? tr-u)) (> (u-cargo-space-taken tr-u) 0)]
+    [else
+     (define raw (or (dyn-hash-ref tr-u 'passengers #f) (dyn-hash-ref tr-u 'cargo #f)))
+     (define has-hash-pass?
+       (and (list? raw)
+            (for/or : Boolean ([p (in-list raw)]) (hash? p))))
+     (cond
+       [has-hash-pass?
+        (for/or : Boolean ([p (in-list (if (list? raw) raw '()))])
+          (and (hash? p)
+               (not (memq (exact-unit-type p) '(scv probe drone mule)))
+               (>= (u-hp-ratio p) 0.45)))]
+       [else
+        (define ptypes (extract-passenger-types tr-u))
+        (if (pair? ptypes)
+            (for/or : Boolean ([sym (in-list ptypes)])
+              (not (memq sym '(scv probe drone mule))))
+            (or (> (u-cargo-space-taken tr-u) 0)
+                (pair? (extract-passenger-tags tr-u))))])]))
+
+;; True when friendly ground combat allies and living enemy combat units are actively fighting near `(tx, ty)`.
+(: active-combat-fight-near? (-> Float Float (Listof Any) (Listof Any) Boolean))
+(define (active-combat-fight-near? tx ty ally-units enemy-units)
+  (define-values (acnt asx asy)
+    (for/fold ([c : Integer 0] [sx : Float 0.0] [sy : Float 0.0])
+              ([a (in-list ally-units)]
+               #:when (and (u-alive? a)
+                           (not (u-flying? a))
+                           (not (u-structure? a))
+                           (not (memq (exact-unit-type a) '(scv probe drone mule)))
+                           (<= (dist-2d tx ty (u-x a) (u-y a)) 16.0)))
+      (values (add1 c) (+ sx (u-x a)) (+ sy (u-y a)))))
+  (and (> acnt 0)
+       (let ([acx (/ asx (exact->inexact acnt))]
+             [acy (/ asy (exact->inexact acnt))])
+         (for/or : Boolean ([e (in-list enemy-units)])
+           (and (u-alive? e)
+                (not (eq? (dyn-hash-ref e 'snapshot? #f) #t))
+                (not (u-structure? e))
+                (not (memq (exact-unit-type e) '(scv probe drone mule larva egg overlord observer changeling)))
+                (or (<= (dist-2d tx ty (u-x e) (u-y e)) 18.0)
+                    (<= (dist-2d acx acy (u-x e) (u-y e)) 12.0)))))))
+
+;; Computes an immediate active-fight support drop point at safe ~6.0t firing range
+;; behind friendly ground combat units (e.g., behind Stalkers so an Immortal fires
+;; immediately on drop instead of flying off-screen!), strictly outside AoE & 7.5t static AA.
+(: compute-active-fight-support-drop-pt
+   (-> (Listof Any) (Listof Any) Float Float Float Float
+       (Listof danger-zone) (Listof (Pairof Float Float)) point2d))
+(define (compute-active-fight-support-drop-pt ally-units enemy-units tx ty home-x home-y zones static-aa-pts)
+  (define-values (acnt asx asy)
+    (for/fold ([c : Integer 0] [sx : Float 0.0] [sy : Float 0.0])
+              ([a (in-list ally-units)]
+               #:when (and (u-alive? a)
+                           (not (u-flying? a))
+                           (not (u-structure? a))
+                           (not (memq (exact-unit-type a) '(scv probe drone mule)))
+                           (<= (dist-2d tx ty (u-x a) (u-y a)) 18.0)))
+      (values (add1 c) (+ sx (u-x a)) (+ sy (u-y a)))))
+  (define acx (if (> acnt 0) (/ asx (exact->inexact acnt)) tx))
+  (define acy (if (> acnt 0) (/ asy (exact->inexact acnt)) ty))
+  (define-values (ecnt esx esy)
+    (for/fold ([c : Integer 0] [sx : Float 0.0] [sy : Float 0.0])
+              ([e (in-list enemy-units)]
+               #:when (and (u-alive? e)
+                           (not (eq? (dyn-hash-ref e 'snapshot? #f) #t))
+                           (not (u-structure? e))
+                           (not (memq (exact-unit-type e) '(scv probe drone mule larva egg overlord observer changeling)))
+                           (<= (dist-2d acx acy (u-x e) (u-y e)) 16.0)))
+      (values (add1 c) (+ sx (u-x e)) (+ sy (u-y e)))))
+  (define ecx (if (> ecnt 0) (/ esx (exact->inexact ecnt)) (+ acx 8.0)))
+  (define ecy (if (> ecnt 0) (/ esy (exact->inexact ecnt)) acy))
+  (define dx (- acx ecx))
+  (define dy (- acy ecy))
+  (define d-ae (dist-2d acx acy ecx ecy))
+  (define base-ang
+    (if (> d-ae 0.1)
+        (atan dy dx)
+        (atan (- home-y acy) (- home-x acx))))
+  ;; Place drop 1.5t behind friendly ground centroid and at ~6.0t range from enemy cluster
+  ;; (clamped to [5.8..7.8t] from enemy so cargo enters immediate 6.0t firing range!)
+  (define base-r (max 5.8 (min 7.8 (max 6.0 (+ d-ae 1.5)))))
+  (define cands : (Listof point2d)
+    (for*/list : (Listof point2d)
+               ([r (in-list (list base-r 6.0 (+ base-r 1.0)))]
+                [aoff (in-list '(0.0 0.30 -0.30 0.65 -0.65 1.0 -1.0))])
+      (define ang (+ base-ang aoff))
+      (clamp-playable-pt (+ ecx (* r (->float (cos ang))))
+                         (+ ecy (* r (->float (sin ang)))))))
+  (define best-pt : (Option point2d)
+    (for/or : (Option point2d) ([pt (in-list cands)])
+      (and (not (point-in-danger-zones? (point2d-x pt) (point2d-y pt) zones 0.55))
+           (point-safe-from-static-aa? (point2d-x pt) (point2d-y pt) static-aa-pts STATIC-AA-AVOID-RADIUS)
+           (> (nearest-enemy-combat-dist (point2d-x pt) (point2d-y pt) enemy-units) 3.5)
+           pt)))
+  (or best-pt
+      (for/or : (Option point2d) ([pt (in-list cands)])
+        (and (not (point-in-danger-zones? (point2d-x pt) (point2d-y pt) zones 0.35))
+             (point-safe-from-static-aa? (point2d-x pt) (point2d-y pt) static-aa-pts STATIC-AA-AVOID-RADIUS)
+             pt))
+      (first cands)))
+
 ;; Computes a safe drop point `3.5..5.0` tiles behind `front` toward `(home-x, home-y)`
-;; strictly outside all active Nova/Bile/Storm/Cloud danger zones.
+;; strictly outside all active Nova/Bile/Storm/Cloud danger zones and `7.5t` static AA.
 (: compute-safe-rear-drop-point
    (->* (Real Real Real Real)
         ((Listof danger-zone) (Listof Any))
@@ -1629,6 +1993,7 @@
   (define fy (->float front-y))
   (define hx (->float home-x))
   (define hy (->float home-y))
+  (define static-aa-pts (collect-static-aa-pts enemy-units))
   (define dx (- hx fx))
   (define dy (- hy fy))
   (define d (dist-2d fx fy hx hy))
@@ -1650,6 +2015,7 @@
         [(null? pts) #f]
         [(let ([pt (car pts)])
            (and (not (point-in-danger-zones? (point2d-x pt) (point2d-y pt) danger-zones 0.75))
+                (point-safe-from-static-aa? (point2d-x pt) (point2d-y pt) static-aa-pts STATIC-AA-AVOID-RADIUS)
                 (> (nearest-enemy-combat-dist (point2d-x pt) (point2d-y pt) enemy-units) 3.5)))
          (car pts)]
         [else (loop (cdr pts))])))
@@ -1658,10 +2024,20 @@
       (cond
         [(null? pts) #f]
         [(let ([pt (car pts)])
-           (not (point-in-danger-zones? (point2d-x pt) (point2d-y pt) danger-zones 0.5)))
+           (and (not (point-in-danger-zones? (point2d-x pt) (point2d-y pt) danger-zones 0.5))
+                (point-safe-from-static-aa? (point2d-x pt) (point2d-y pt) static-aa-pts STATIC-AA-AVOID-RADIUS)))
          (car pts)]
         [else (loop (cdr pts))])))
-  (or best-safe fallback-safe (first candidate-points)))
+  (or best-safe
+      fallback-safe
+      (if (pair? static-aa-pts)
+          (let-values ([(sx sy)
+                        (compute-safe-static-aa-drop-pt
+                         (point2d-x (first candidate-points))
+                         (point2d-y (first candidate-points))
+                         fx fy '() static-aa-pts)])
+            (point2d sx sy))
+          (first candidate-points))))
 
 (: evaluate-transport-drop/zones
    (-> Any (Listof Any) (Listof Any) (Option transport-tracker) Integer Real Real
@@ -1742,9 +2118,11 @@
                 (and (< (length nearby-enemy-workers) 2)
                      (pair? nearby-enemy-ths)))
             (not ally-ground-near?)))
+     (define static-aa-pts (collect-static-aa-pts enemy-units))
+     (define tr-safe-from-static-aa? (point-safe-from-static-aa? tx ty static-aa-pts STATIC-AA-AVOID-RADIUS))
      (define ptypes-now (extract-passenger-types tr-u))
      (define has-bane-cargo? (not (not (memq 'baneling ptypes-now))))
-     (define-values (sx sy)
+     (define-values (raw-sx raw-sy)
        (cond
          [(and offensive-mineral-drop? (>= (length nearby-enemy-workers) 2))
           (let ([nw (exact->inexact (length nearby-enemy-workers))])
@@ -1765,6 +2143,19 @@
             (values (point2d-x pt) (point2d-y pt)))]
          [else
           (values (point2d-x safe-pt) (point2d-y safe-pt))]))
+     ;; Enforce hard 7.5t static-AA avoidance ring (Spore Crawler / Missile Turret / Photon Cannon)
+     ;; on drop coordinates so transports drop on the safe mineral-line side instead of over Spores!
+     (define-values (sx sy)
+       (if (pair? static-aa-pts)
+           (compute-safe-static-aa-drop-pt raw-sx raw-sy tx ty nearby-enemy-workers static-aa-pts)
+           (values raw-sx raw-sy)))
+     (define active-fight?
+       (and (not offensive-mineral-drop?)
+            (active-combat-fight-near? tx ty ally-units enemy-units)))
+     (define active-fight-cargo-cap?
+       (and active-fight?
+            (transport-has-healthy-combat-cargo? tr-u)
+            (>= carry-dwell ACTIVE-FIGHT-HEALTHY-CARGO-MAX-HOLD-FRAMES)))
      (define unload-ab-id (transport-unload-ability-id tr-sym))
      ;; Loop 89: Active SC2 unload-channel lock (`44f` / active cargo drain / active unload order)
      ;; so `396`/`913`/`1408` NEVER resets SC2's unload channel mid-drop!
@@ -1800,29 +2191,41 @@
             (or (= unload-cd 0) (>= carry-dwell STUCK-CARGO-CEILING-FRAMES))))
 
      (cond
-       ;; 0. L59-P3 (`n19`/`ro28`/`ro26`/`n05`/`n18` fix): Offensive mineral-line drop transit &
-       ;;    reliable unload! Unload cleanly once within `<= 6.5t` (or `<= 2.8t` for Banelings) OR
-       ;;    immediately when taking fire (`hp < 92%`, `< 72%` Banelings) or facing AA defenders
-       ;;    within `<= 8.0t` — NEVER fly over Stalkers/Marines and die with `0` unloads!
+       ;; 0. Offensive mineral-line drop transit & reliable unload with hard 7.5t static-AA
+       ;;    (Spore Crawler / Missile Turret / Photon Cannon) avoidance ring!
+       ;;    Never fly over or unload inside 7.5t of static AA (except <25% emergency dump);
+       ;;    detour around static AA and drop cleanly on the safe mineral-line side!
        [offensive-mineral-drop?
         (define d-ml (dist-2d tx ty sx sy))
         (define aa-threat-near? : Boolean
           (for/or : Boolean ([e (in-list enemy-units)])
             (and (u-alive? e)
+                 (not (static-aa-structure-sym? (exact-unit-type e)))
                  (anti-air-defender-sym? (exact-unit-type e))
                  (<= (dist-2d tx ty (u-x e) (u-y e)) 8.0))))
         (define drop-r : Float (if has-bane-cargo? 2.8 6.5))
         (define urgent-drop? : Boolean
-          (or (<= d-ml drop-r)
-              (< hp-rat (if has-bane-cargo? 0.72 0.92))
-              (and aa-threat-near? (<= d-ml (if has-bane-cargo? 6.0 9.5)))))
+          (or (and can-unload? (< hp-rat EMERGENCY-DUMP-HP-RATIO))
+              (and tr-safe-from-static-aa?
+                   (or (<= d-ml drop-r)
+                       (< hp-rat (if has-bane-cargo? 0.72 0.92))
+                       (and aa-threat-near? (<= d-ml (if has-bane-cargo? 6.0 9.5)))))))
+        (define-values (det-x det-y)
+          (if (pair? static-aa-pts)
+              (compute-static-aa-detour-pt tx ty sx sy static-aa-pts)
+              (values sx sy)))
+        (define-values (nav-x nav-y)
+          (if (and (= det-x sx) (= det-y sy) (> d-ml drop-r))
+              (compute-mobile-aa-flank-detour-pt tx ty sx sy enemy-units static-aa-pts)
+              (values det-x det-y)))
         (cond
           [already-unloading? #f]
           [(and can-unload? urgent-drop?)
            (when tr (transport-tracker-record-unload! tr tr-tag current-frame))
-           ;; Use moving self-drop when over-flying (`d-ml > 3.5` or Banelings/Medivac) so cargo pours
-           ;; out cleanly while gliding toward workers; use point unload at worker center when right on top!
-           (if (or has-bane-cargo? (eq? tr-sym 'medivac) (> d-ml 3.5))
+           ;; Use moving self-drop when over-flying (`d-ml > 3.5` or Banelings/Medivac) and clear of static AA;
+           ;; otherwise point-unload at the safe mineral-line side `(sx, sy)` outside 7.5t static AA!
+           (if (and tr-safe-from-static-aa?
+                    (or has-bane-cargo? (eq? tr-sym 'medivac) (> d-ml 3.5)))
                (transport-directive tr-tag tr-sym 'transport-drop-moving 'transport-drop-moving
                                     unload-ab-id tr-tag ptags sx sy 'offensive-mineral-line-moving-drop)
                (transport-directive tr-tag tr-sym 'transport-drop-point 'unload-all-at
@@ -1830,10 +2233,13 @@
           [(and boost-available? (> d-ml 5.0))
            (when tr (transport-tracker-record-boost! tr tr-tag current-frame))
            (transport-directive tr-tag tr-sym 'medivac-boost 'medivac-boost
-                                MEDIVAC-BOOST-ABILITY-ID tr-tag ptags sx sy 'offensive-drop-medivac-boost)]
+                                MEDIVAC-BOOST-ABILITY-ID tr-tag ptags nav-x nav-y 'offensive-drop-medivac-boost)]
           [else
            (transport-directive tr-tag tr-sym 'move-to-drop 'move
-                                16 tr-tag ptags sx sy 'offensive-drop-transit-mineral-line)])]
+                                16 tr-tag ptags nav-x nav-y
+                                (if (and (pair? static-aa-pts) (not tr-safe-from-static-aa?))
+                                    'offensive-drop-avoid-static-aa-7.5t
+                                    'offensive-drop-transit-mineral-line))])]
 
        ;; 0b. If already executing an unload order, do NOT stomp the unload channel with a fresh move/unload!
        [already-unloading? #f]
@@ -1841,11 +2247,39 @@
        ;; 1. `< 25%` HP+shields emergency dump (only when per-profile Load->UnloadAt cooldown satisfied)
        [(and can-unload? (< hp-rat EMERGENCY-DUMP-HP-RATIO))
         (when tr (transport-tracker-record-unload! tr tr-tag current-frame))
-        (if pos-safe?
+        (if (and pos-safe? tr-safe-from-static-aa?)
             (transport-directive tr-tag tr-sym 'transport-drop-moving 'transport-drop-moving
                                  unload-ab-id tr-tag ptags tx ty 'emergency-low-hp-dump)
             (transport-directive tr-tag tr-sym 'transport-drop-point 'unload-all-at
                                  unload-ab-id 0 ptags sx sy 'emergency-low-hp-offset-dump))]
+
+       ;; 1b. Active-fight healthy combat cargo hold cap (`<= 56f` / `2.5s`):
+       ;;     Drop healthy Immortals/combat cargo immediately at safe ~6.0t range behind friendly
+       ;;     ground units (e.g. Stalkers) instead of flying off-screen holding cargo!
+       [active-fight-cargo-cap?
+        (define sup-pt
+          (compute-active-fight-support-drop-pt ally-units enemy-units tx ty
+                                                (->float home-x) (->float home-y) zones static-aa-pts))
+        (define sup-x (point2d-x sup-pt))
+        (define sup-y (point2d-y sup-pt))
+        (define d-sup (dist-2d tx ty sup-x sup-y))
+        (cond
+          [(and can-unload?
+                (or (<= d-sup 4.5)
+                    (and pos-safe? tr-safe-from-static-aa? (<= (dist-2d tx ty front-x front-y) 7.5))))
+           (when tr (transport-tracker-record-unload! tr tr-tag current-frame))
+           (if (and (<= d-sup 2.2) pos-safe? tr-safe-from-static-aa?)
+               (transport-directive tr-tag tr-sym 'transport-drop-moving 'transport-drop-moving
+                                    unload-ab-id tr-tag ptags sup-x sup-y 'active-fight-cargo-56f-cap-drop)
+               (transport-directive tr-tag tr-sym 'transport-drop-point 'unload-all-at
+                                    unload-ab-id 0 ptags sup-x sup-y 'active-fight-cargo-56f-cap-drop))]
+          [else
+           (define-values (nav-x nav-y)
+             (if (pair? static-aa-pts)
+                 (compute-static-aa-detour-pt tx ty sup-x sup-y static-aa-pts)
+                 (values sup-x sup-y)))
+           (transport-directive tr-tag tr-sym 'move-to-drop 'move
+                                16 tr-tag ptags nav-x nav-y 'active-fight-cargo-56f-reposition)])]
 
        ;; 2. `672f` (30s) stuck-cargo safety unload ceiling
        [(>= carry-dwell STUCK-CARGO-CEILING-FRAMES)
@@ -1858,33 +2292,38 @@
 
        ;; 3. `< eff-min-dwell` carry dwell or `< eff-load-cd` Load->UnloadAt cooldown -> hold/reposition safely
        [(or (< carry-dwell eff-min-dwell) (not can-unload?))
-        (if (and boost-available? (> (dist-2d tx ty sx sy) 4.0))
+        (define-values (hnav-x hnav-y)
+          (if (pair? static-aa-pts)
+              (compute-static-aa-detour-pt tx ty sx sy static-aa-pts)
+              (values sx sy)))
+        (if (and boost-available? (> (dist-2d tx ty hnav-x hnav-y) 4.0))
             (begin
               (when tr (transport-tracker-record-boost! tr tr-tag current-frame))
               (transport-directive tr-tag tr-sym 'medivac-boost 'medivac-boost
-                                   MEDIVAC-BOOST-ABILITY-ID tr-tag ptags sx sy 'medivac-boost-escape-hold))
+                                   MEDIVAC-BOOST-ABILITY-ID tr-tag ptags hnav-x hnav-y 'medivac-boost-escape-hold))
             (transport-directive tr-tag tr-sym 'hold-and-reposition 'move
-                                 16 tr-tag ptags sx sy
+                                 16 tr-tag ptags hnav-x hnav-y
                                  (if (< carry-dwell eff-min-dwell)
                                      'carry-dwell-protect-hold
                                      'load-unload-cooldown-44f-hold)))]
 
        ;; 4. `>= 18f` (and `>= 44f` after Load) Medivac Boost -> Unload `16f-36f` moving self-drop cadence
-       [(and in-boost-unload-window? pos-safe?)
+       [(and in-boost-unload-window? pos-safe? tr-safe-from-static-aa?)
         (when tr (transport-tracker-record-unload! tr tr-tag current-frame))
         (transport-directive tr-tag tr-sym 'transport-drop-moving 'transport-drop-moving
                              unload-ab-id tr-tag ptags tx ty 'medivac-boost-moving-self-drop)]
 
        ;; 5. Active moving self-drop (`'transport-drop-moving` targeting transport's own tag)
        [(and pos-safe?
+             tr-safe-from-static-aa?
              (or prefer-moving-drop? (u-moving? tr-u))
              (<= (dist-2d tx ty sx sy) 6.5))
         (when tr (transport-tracker-record-unload! tr tr-tag current-frame))
         (transport-directive tr-tag tr-sym 'transport-drop-moving 'transport-drop-moving
                              unload-ab-id tr-tag ptags tx ty 'transport-moving-self-drop)]
 
-       ;; 6. Arrived at safe rear-offset drop point `[3.5..5.0]` outside AoE zones
-       [(<= (dist-2d tx ty sx sy) 3.0)
+       ;; 6. Arrived at safe rear-offset drop point `[3.5..5.0]` outside AoE zones & 7.5t static AA
+       [(and tr-safe-from-static-aa? (<= (dist-2d tx ty sx sy) 3.0))
         (when tr (transport-tracker-record-unload! tr tr-tag current-frame))
         (if prefer-moving-drop?
             (transport-directive tr-tag tr-sym 'transport-drop-moving 'transport-drop-moving
@@ -1892,14 +2331,22 @@
             (transport-directive tr-tag tr-sym 'transport-drop-point 'unload-all-at
                                  unload-ab-id 0 ptags sx sy 'safe-rear-offset-drop))]
 
-       ;; 7. Still transiting to safe drop zone (optionally trigger Medivac Boost first)
+       ;; 7. Still transiting to safe drop zone (detouring around any 7.5t static-AA ring)
        [(and boost-available? prefer-moving-drop?)
+        (define-values (tnav-x tnav-y)
+          (if (pair? static-aa-pts)
+              (compute-static-aa-detour-pt tx ty sx sy static-aa-pts)
+              (values sx sy)))
         (when tr (transport-tracker-record-boost! tr tr-tag current-frame))
         (transport-directive tr-tag tr-sym 'medivac-boost 'medivac-boost
-                             MEDIVAC-BOOST-ABILITY-ID tr-tag ptags sx sy 'medivac-boost-prep-moving-drop)]
+                             MEDIVAC-BOOST-ABILITY-ID tr-tag ptags tnav-x tnav-y 'medivac-boost-prep-moving-drop)]
        [else
+        (define-values (tnav-x tnav-y)
+          (if (pair? static-aa-pts)
+              (compute-static-aa-detour-pt tx ty sx sy static-aa-pts)
+              (values sx sy)))
         (transport-directive tr-tag tr-sym 'move-to-drop 'move
-                             16 tr-tag ptags sx sy 'transit-safe-rear-drop)])]))
+                             16 tr-tag ptags tnav-x tnav-y 'transit-safe-rear-drop)])]))
 
 ;; Evaluates cargo dwell, `<25%` dump, `672f` ceiling, Medivac Boost->Unload (`16f-36f`),
 ;; moving self-drops (`'transport-drop-moving`), and safe `[3.5..5.0]`-tile rear-offset drops.
@@ -1914,7 +2361,8 @@
          #:danger-zones (Listof danger-zone)
          #:effects (Listof Any)
          #:prefer-moving-drop? Boolean
-         #:drop-profile (Option drop-profile))
+         #:drop-profile (Option drop-profile)
+         #:enemy-buildings (Listof Any))
         (Option transport-directive)))
 (define (evaluate-transport-drop tr-u ally-units enemy-units
                                  #:tracker [tr #f]
@@ -1926,7 +2374,8 @@
                                  #:danger-zones [explicit-zones '()]
                                  #:effects [effects '()]
                                  #:prefer-moving-drop? [prefer-moving-drop? #f]
-                                 #:drop-profile [prof #f])
+                                 #:drop-profile [prof #f]
+                                 #:enemy-buildings [enemy-buildings '()])
   (define tr-sym (exact-unit-type tr-u))
   (define tr-tag (u-tag tr-u))
   (define ptags (extract-passenger-tags tr-u))
@@ -1938,10 +2387,20 @@
          (and (null? ptags) (<= cargo-used 0)))
      #f]
     [else
-     (define zones (append explicit-zones (collect-active-danger-zones enemy-units effects current-frame)))
+     (define merged-enemies
+       (if (null? enemy-buildings)
+           enemy-units
+           (append enemy-units
+                   (for/list : (Listof Any)
+                             ([eb (in-list enemy-buildings)]
+                              #:when (and (u-alive? eb)
+                                          (or (static-aa-structure-sym? (exact-unit-type eb))
+                                              (enemy-townhall-sym? (exact-unit-type eb)))))
+                     eb))))
+     (define zones (append explicit-zones (collect-active-danger-zones merged-enemies effects current-frame)))
      (define eff-moving? (or prefer-moving-drop? (and prof (drop-profile-moving-drop? prof))))
      (parameterize ([current-active-drop-profile prof])
-       (evaluate-transport-drop/zones tr-u ally-units enemy-units tr current-frame
+       (evaluate-transport-drop/zones tr-u ally-units merged-enemies tr current-frame
                                       home-x home-y front-x-arg front-y-arg zones eff-moving?))]))
 
 ;; =============================================================================
@@ -3115,8 +3574,13 @@
                                      uid (list uid) ux uy 'raid-evac-approach))])]
         ;; Priority 2: Loaded with evacuated squad -> Boost / rotate to next base (Archon shield regen) or escape home!
         [(> cargo-used 0)
-         (define dest-x (if next-rotate-base (car next-rotate-base) hx))
-         (define dest-y (if next-rotate-base (cdr next-rotate-base) hy))
+         (define raw-dx (if next-rotate-base (car next-rotate-base) hx))
+         (define raw-dy (if next-rotate-base (cdr next-rotate-base) hy))
+         (define evac-aa-pts (collect-static-aa-pts enemy-units))
+         (define-values (dest-x dest-y)
+           (if (pair? evac-aa-pts)
+               (compute-static-aa-detour-pt tx ty raw-dx raw-dy evac-aa-pts)
+               (values raw-dx raw-dy)))
          (define reason (if next-rotate-base 'raid-rotate-next-base-regen 'raid-evac-escape-home))
          (define last-boost
            (if tr (hash-ref (transport-tracker-medivac-last-boost tr) tr-tag (lambda () -1000)) -1000))
@@ -3382,7 +3846,8 @@
          #:warp-in-requested? Boolean
          #:lair-or-hive-ready? (U Boolean 'auto)
          #:combat-supply (Option Real)
-         #:active-dropperlords (Option Integer))
+         #:active-dropperlords (Option Integer)
+         #:enemy-buildings (Listof Any))
         (Listof transport-directive)))
 (define (plan-transport-fleet-micro ally-units enemy-units
                                     #:tracker [tr-arg #f]
@@ -3396,10 +3861,21 @@
                                     #:warp-in-requested? [warp-in-requested? #t]
                                     #:lair-or-hive-ready? [kw-lair 'auto]
                                     #:combat-supply [kw-supply #f]
-                                    #:active-dropperlords [kw-active #f])
+                                    #:active-dropperlords [kw-active #f]
+                                    #:enemy-buildings [enemy-buildings '()])
   (define tr (or tr-arg (make-transport-tracker)))
   (sync-transport-tracker! tr ally-units current-frame)
-  (plan-transport-fleet-micro/synced ally-units enemy-units tr current-frame
+  (define merged-enemies
+    (if (null? enemy-buildings)
+        enemy-units
+        (append enemy-units
+                (for/list : (Listof Any)
+                          ([eb (in-list enemy-buildings)]
+                           #:when (and (u-alive? eb)
+                                       (or (static-aa-structure-sym? (exact-unit-type eb))
+                                           (enemy-townhall-sym? (exact-unit-type eb)))))
+                  eb))))
+  (plan-transport-fleet-micro/synced ally-units merged-enemies tr current-frame
                                      home-x home-y explicit-zones effects
                                      prefer-moving-drop? warp-in-complete? warp-in-requested?
                                      kw-lair kw-supply kw-active))
