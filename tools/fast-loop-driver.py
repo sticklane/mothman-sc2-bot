@@ -9,7 +9,7 @@ with per-stage wall-clock timing and structured JSON reporting:
   - Stage 1   : warm shared base `.zo` cache + `tools/racket-lane-test.sh` (`run-all-tests.rkt`)
   - Stage 1.5 : parallel subprocesses for `headless-macro-sim.rkt`,
                 `closed-loop-stability-audit.rkt`, and `behavioral-diff-gate.rkt`
-  - Stage 2   : optional (`--canary`) `tools/run-local-sc2-arena.py --opponents canary -j 14 --schedule-order lpt --early-stop-sprt`
+  - Stage 2   : optional (`--canary`) `tools/run-local-sc2-arena.py --opponents canary -j 12 --schedule-order lpt --early-stop-sprt`
 
 Pure Python 3 stdlib only.
 """
@@ -241,6 +241,8 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         str(args.sprt_max_net_loss),
         "--sprt-gs-ucb",
         str(args.sprt_gs_ucb),
+        "--timeout-sec",
+        str(args.canary_timeout_sec),
     ]
     if args.baseline_results:
         canary_cmd.extend(["--baseline-results", str(Path(args.baseline_results).resolve())])
@@ -629,7 +631,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--canary", action="store_true", help="Enable Stage 2 real-SC2 LPT canary with SPRT early-stop")
     parser.add_argument("--bots", default="Mothman-Z,Mothman-T,Mothman-P", help="Mothman bots for Stage 2 canary")
     parser.add_argument("--canary-opponents", default="canary", help="Opponent selection for Stage 2 (default: canary)")
-    parser.add_argument("-j", "--canary-concurrency", type=int, default=14, help="Stage 2 concurrency (default: 14)")
+    parser.add_argument("-j", "--canary-concurrency", type=int, default=12, help="Stage 2 concurrency (default: 12)")
+    parser.add_argument("--canary-timeout-sec", type=int, default=660, help="Stage 2 per-match wall-clock timeout in seconds (default: 660)")
     parser.add_argument("--mothman-mode", choices=["zip", "elf", "source"], default="source", help="Stage 2 Mothman mode (default: source)")
     parser.add_argument("--baseline-results", type=Path, default=None, help="Baseline results/score path for Stage 2 SPRT")
     parser.add_argument("--sprt-min-matches", type=int, default=10, help="Stage 2 SPRT minimum matches (default: 10)")

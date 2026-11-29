@@ -740,7 +740,8 @@ class TestFastLoopDriver(unittest.TestCase):
             self.assertEqual(s2["status"], "planned")
             shell_cmd = s2["commands"][0]["shell"]
             self.assertIn("--opponents canary", shell_cmd)
-            self.assertIn("-j 14", shell_cmd)
+            self.assertIn("-j 12", shell_cmd)
+            self.assertIn("--timeout-sec 660", shell_cmd)
             self.assertIn("--schedule-order lpt", shell_cmd)
             self.assertIn("--early-stop-sprt", shell_cmd)
             self.assertIn(str(base_json.resolve()), shell_cmd)

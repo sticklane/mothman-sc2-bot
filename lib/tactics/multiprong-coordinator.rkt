@@ -49,6 +49,7 @@
                   sc2-supply-cost
                   sc2-min-cost
                   sc2-gas-cost
+                  sc2-unit-combat-stats
                   acquire-unit-lease!
                   unit-leased-above?
                   unit-role-lease?
@@ -90,6 +91,7 @@
  make-multiprong-state
  multiprong-state-reset!
  (struct-out multiprong-result)
+ (struct-out qrf-rotation-plan)
  multiprong-live-eligible?
  compute-flank-waypoint
  score-enemy-base-fortification
@@ -99,6 +101,8 @@
  plan-liberator-multiprong-harass
  select-minimal-liberator-aa-peel
  plan-terran-medivac-drop-prong
+ plan-outer-base-qrf-rotation
+ plan-out-of-position-backstab
  step-multiprong-coordinator!)
 
 ;; =============================================================================
@@ -113,12 +117,26 @@
 (define MULTIPRONG-SYNC-MAX-HOLD-FRAMES 180)      ;; 8s anti-stall hold for 2-prong sync
 (define MULTIPRONG-DEF-COOLDOWN-FRAMES 168)       ;; 7.5s offensive pause after >=3 vetoes
 (define MULTIPRONG-BASE-MIN-SEP 25.0)             ;; distinct enemy base separation
-(define MULTIPRONG-DEF-THREAT-RADIUS 18.0)        ;; enemy near owned TH
-(define MULTIPRONG-DEF-ARMY-FAR-DIST 25.0)        ;; main army far from threatened TH
-(define MULTIPRONG-HARASS-MAX-SUPPLY 12.0)        ;; <= 12 sup -> proportional split
-(define MULTIPRONG-HARASS-MAX-VALUE 1200.0)       ;; < 1200 res val -> proportional split
-(define MULTIPRONG-BACKSTAB-ENEMY-DIST 30.0)      ;; enemy army >= 30t from exposed base
-(define MULTIPRONG-FLANK-CLEARANCE 20.0)          ;; >= 20t clear of enemy main centroid
+(define MULTIPRONG-DEF-THREAT-RADIUS 20.0)        ; pro-data: 18t..20t outer-base harass detection radius
+(define MULTIPRONG-DEF-ARMY-FAR-DIST 25.0)        ; pro-data: >=25t def_opportunity separation
+(define MULTIPRONG-HARASS-MAX-SUPPLY 18.0)        ; pro-data: 1..18 sup QRF peel, >18 sup full invasion deferred to L3
+(define MULTIPRONG-HARASS-MAX-VALUE 1850.0)       ; pro-data: >18 sup resource equivalent for full-invasion rotation
+(define MULTIPRONG-BACKSTAB-ENEMY-DIST 30.0)      ; pro-data: >=30t backstab_enemy_away_tiles
+(define MULTIPRONG-FLANK-CLEARANCE 20.0)          ; pro-data: >=20t lateral flank clearance from enemy main centroid
+(define QRF-PROPORTIONAL-RATIO 1.45)              ; pro-data: 1.45x proportional QRF intercept squad
+(define QRF-MIN-SQUAD-SUPPLY 6.0)                 ; pro-data: 6.0..18.0 supply QRF intercept floor
+(define QRF-MAX-SQUAD-SUPPLY 18.0)                ; pro-data: 6.0..18.0 supply QRF intercept ceiling
+(define QRF-ENGAGED-LOCK-DIST 14.0)               ; physics: never peel units actively fighting within <=14.0t
+(define BACKSTAB-MIN-ONSET-SECONDS 315.0)         ; pro-data: >=5:15 midgame backstab onset
+(define BACKSTAB-REFRACTORY-SECONDS 48.0)         ; pro-data: 48s ~1.0/10m pro backstab refractory
+(define BACKSTAB-MIN-ALLY-SUPPLY 76.0)            ; pro-data: >=76.0 supply midgame backstab floor
+(define BACKSTAB-ESTABLISHED-3BASE-SUPPLY 118.0)  ; pro-data: >=118.0 supply 3+ base mid/lategame backstab posture
+(define BACKSTAB-ACTIVE-CLASH-RADIUS 24.0)        ; pro-data: <=24.0t active close clash guard radius
+(define BACKSTAB-ACTIVE-CLASH-ENEMY-SUP 12.0)     ; pro-data: >=12.0 enemy supply active clash negative guard
+(define BACKSTAB-VIS-ENEMY-ARMY-MIN-SUP 14.0)     ; pro-data: >=14.0 visible enemy main army supply trigger
+(define BACKSTAB-MIN-RAID-SUPPLY 6.0)             ; pro-data: 12-24 Zerglings / 3-6 Chargelots-Adepts / 4-6 Hellions-Marines
+(define BACKSTAB-MAX-RAID-SUPPLY 12.0)            ; pro-data: 6.0..12.0 supply raid pack ceiling
+(define BACKSTAB-MARINE-MIN-POOL 18)              ; pro-data: peel Marines only when >=18 Marines exist
 (define MULTIPRONG-CONTACT-NO-MOVE-DIST 18.0)     ;; zero passive 'move within 18t of enemies
 (define MULTIPRONG-ENGAGE-LOCK-DIST 12.0)         ;; Loop 65B (`#1861`/`#1862`): never pull units <= 12t off combat/Phase 5 micro!
 (define MULTIPRONG-DEF-LEASE-TTL 20)
@@ -211,7 +229,7 @@
 
 (define (make-multiprong-state)
   (multiprong-state
-   -1 'inactive #f -9999 -9999 #f #f -1 -9999 (seteqv) #f -9999 'flank -1 #f -1
+   -1 'inactive #f -9999 -9999 #f #f -1 -99999 (seteqv) #f -9999 'flank -1 #f -1
    #f #f #f -9999 -1 -9999 -1
    (make-hash)
    (make-arbiter-ledger #:ring-cap 32)))
@@ -236,7 +254,7 @@
     (set-multiprong-state-rotation-from-xy! st #f)
     (set-multiprong-state-rotation-to-xy! st #f)
     (set-multiprong-state-rotation-dwell-until! st -1)
-    (set-multiprong-state-last-backstab-frame! st -9999)
+    (set-multiprong-state-last-backstab-frame! st -99999)
     (set-multiprong-state-backstab-tags! st (seteqv))
     (set-multiprong-state-backstab-target! st #f)
     (set-multiprong-state-backstab-start-frame! st -9999)
@@ -265,6 +283,19 @@
 (define (empty-multiprong-result [props '()])
   (multiprong-result '() props (seteqv) 'inactive #f))
 
+;; Outer-Base Quick-Reaction Force (`plan-outer-base-qrf-rotation`) structured plan
+(struct qrf-rotation-plan
+  (active?             ;; boolean
+   threatened-th-xy    ;; (cons thx thy) or #f
+   threat-centroid-xy  ;; (cons ex ey) or #f
+   enemy-harass-supply ;; flonum
+   target-qrf-supply   ;; flonum
+   assigned-supply     ;; flonum
+   unit-tags           ;; (listof exact-integer)
+   actions             ;; (listof action-sexp)
+   reason)             ;; symbol
+  #:transparent)
+
 ;; =============================================================================
 ;; Fast Flonum Geometry & Entity Helpers
 ;; =============================================================================
@@ -288,6 +319,18 @@
 (define CANON-STRUCT-CACHE (make-hasheq))
 (define UNIT-SUP-CACHE (make-hasheq))
 (define UNIT-VAL-CACHE (make-hasheq))
+(define UNIT-SPD-CACHE (make-hasheq))
+
+(define (fast-sym-speed s)
+  (hash-ref UNIT-SPD-CACHE s
+            (lambda ()
+              (define stats (sc2-unit-combat-stats s))
+              (define raw-spd (and (hash? stats) (hash-ref stats 'speed 3.15)))
+              (define spd (if (and (real? raw-spd) (> raw-spd 0.0))
+                              (exact->inexact raw-spd)
+                              3.15))
+              (hash-set! UNIT-SPD-CACHE s spd)
+              spd)))
 
 (define (fast-canon-unit sym)
   (hash-ref CANON-UNIT-CACHE sym
@@ -893,6 +936,551 @@
           (clamp-fl (fl+ fpy (fl* 18.0 (fl/ vy vlen))) 12.0 (fl- mh 12.0))))
 
 ;; =============================================================================
+;; Outer-Base Quick-Reaction Force (`plan-outer-base-qrf-rotation`) &
+;; Out-of-Position Enemy Backstab (`plan-out-of-position-backstab`)
+;; =============================================================================
+
+(define QRF-ALLOWED-MOBILE-SYMS
+  (seteq 'zergling 'baneling 'roach 'hydralisk 'mutalisk 'corruptor
+         'stalker 'zealot 'adept 'phoenix 'void-ray 'voidray
+         'marine 'marauder 'hellion 'cyclone 'banshee 'viking-fighter 'viking))
+
+(define QRF-EXCLUDED-RAW-SYMS
+  (seteq 'siege-tank 'siege-tank-sieged 'colossus 'brood-lord 'broodlord 'brood-lord-cocoon
+         'lurker 'lurker-mp 'lurker-burrowed 'lurker-mp-burrowed
+         'liberator 'liberator-ag 'carrier 'tempest 'medivac
+         'warp-prism 'warp-prism-phasing 'viking-assault
+         'zergling-burrowed 'baneling-burrowed 'baneling-cocoon
+         'roach-burrowed 'hydralisk-burrowed 'widow-mine 'widow-mine-burrowed))
+
+(define QRF-AIR-ONLY-ATTACK-SYMS
+  (seteq 'corruptor 'phoenix 'viking-fighter 'viking))
+
+(define QRF-GROUND-ONLY-ATTACK-SYMS
+  (seteq 'zergling 'baneling 'roach 'zealot 'adept 'marauder 'hellion 'banshee))
+
+(define (unit-rec-alive? u)
+  (and (hash? u)
+       (not (eq? (hash-ref u 'snapshot? #f) #t))
+       (let ([hp (hash-ref u 'hp (lambda () (hash-ref u 'health #f)))]
+             [sh (hash-ref u 'shield (lambda () (hash-ref u 'shields 0.0)))])
+         (or (not (real? hp))
+             (> (+ (exact->inexact hp) (if (real? sh) (flmax 0.0 (exact->inexact sh)) 0.0)) 0.0)))))
+
+(define (armed-enemy-unit? e)
+  (and (unit-rec-alive? e)
+       (real? (hash-ref e 'x #f))
+       (real? (hash-ref e 'y #f))
+       (not (eq? (hash-ref e 'is-building #f) #t))
+       (not (eq? (hash-ref e 'is-structure #f) #t))
+       (let ([rt (rec-raw-type e)]
+             [s (rec-sym e)]
+             [bs (rec-struct-sym e)])
+         (and (not (set-member? NON-COMBAT-SYMS s))
+              (not (set-member? TOWNHALL-SYMS bs))
+              (not (memq rt '(medivac warp-prism warp-prism-phasing adept-phase-shift disruptor-phased
+                              pylon barracks factory starport gateway robotics-facility stargate
+                              spawning-pool roach-warren hydralisk-den supply-depot supply-depot-lowered
+                              refinery assimilator extractor)))
+              (not (memq s '(medivac warp-prism adept-phase-shift disruptor-phased)))))))
+
+(define (ally-combat-unit-for-centroid? u)
+  (and (unit-rec-alive? u)
+       (real? (hash-ref u 'x #f))
+       (real? (hash-ref u 'y #f))
+       (not (eq? (hash-ref u 'is-building #f) #t))
+       (not (eq? (hash-ref u 'is-structure #f) #t))
+       (let ([s (rec-sym u)]
+             [bs (rec-struct-sym u)])
+         (and (not (set-member? NON-COMBAT-SYMS s))
+              (not (set-member? TOWNHALL-SYMS bs))))))
+
+(define (qrf-mobile-candidate? u exclude-tags)
+  (and (unit-rec-alive? u)
+       (real? (hash-ref u 'x #f))
+       (real? (hash-ref u 'y #f))
+       (not (eq? (hash-ref u 'sieged #f) #t))
+       (not (eq? (hash-ref u 'burrowed #f) #t))
+       (not (eq? (hash-ref u 'is-burrowed #f) #t))
+       (let ([tid (rec-id u)]
+             [rt (rec-raw-type u)]
+             [sym (rec-sym u)])
+         (and tid
+              (not (and (set? exclude-tags) (set-member? exclude-tags tid)))
+              (not (and (symbol? rt) (set-member? QRF-EXCLUDED-RAW-SYMS rt)))
+              (not (set-member? QRF-EXCLUDED-RAW-SYMS sym))
+              (or (and (symbol? rt) (set-member? QRF-ALLOWED-MOBILE-SYMS rt))
+                  (set-member? QRF-ALLOWED-MOBILE-SYMS sym))))))
+
+(define (plan-outer-base-qrf-rotation ally-units enemy-units ally-ths
+                                      #:army-centroid-x [acx #f]
+                                      #:army-centroid-y [acy #f]
+                                      #:frame [frame 0]
+                                      #:army-sep-min [army-sep-min MULTIPRONG-DEF-ARMY-FAR-DIST]
+                                      #:exclude-tags [exclude-tags (seteqv)])
+  (define _cur-frame (if (exact-integer? frame) frame 0))
+  (define th-pts (extract-base-points ally-ths '() #f #f))
+  (define safe-allies (if (list? ally-units) ally-units '()))
+  (define armed-enemies (filter armed-enemy-unit? (if (list? enemy-units) enemy-units '())))
+  (cond
+    [(or (null? th-pts) (null? armed-enemies))
+     (qrf-rotation-plan #f #f #f 0.0 0.0 0.0 '() '() 'no-harass)]
+    [else
+     (define combat-allies (filter ally-combat-unit-for-centroid? safe-allies))
+     (define-values (mcx mcy)
+       (if (and (real? acx) (real? acy))
+           (values (exact->inexact acx) (exact->inexact acy))
+           (centroid-of combat-allies
+                        (car (car th-pts))
+                        (cdr (car th-pts)))))
+     (define sep-floor (exact->inexact army-sep-min))
+     (define r2-harass (fl* MULTIPRONG-DEF-THREAT-RADIUS MULTIPRONG-DEF-THREAT-RADIUS)) ; pro-data: 18t..20t outer-base harass detection radius
+     (define full-inv-vec #f)
+     (define saw-army-close? #f)
+     (define best-harass-vec #f) ;; #(thx thy en-sup ex ey has-air? all-air?)
+     (for ([th (in-list th-pts)])
+       (define thx (car th))
+       (define thy (cdr th))
+       (define near-en
+         (for/list ([e (in-list armed-enemies)]
+                    #:when (let ([dx (fl- (rec-x e 0.0) thx)]
+                                 [dy (fl- (rec-y e 0.0) thy)])
+                             (fl<= (fl+ (fl* dx dx) (fl* dy dy)) r2-harass)))
+           e))
+       (when (pair? near-en)
+         (define en-sup
+           (for/fold ([s 0.0]) ([e (in-list near-en)])
+             (fl+ s (unit-supply e))))
+         (define-values (ex ey) (centroid-of near-en thx thy))
+         (cond
+           [(fl> en-sup QRF-MAX-SQUAD-SUPPLY) ; pro-data: >18 supply full invasion handled by L3 operation-controller
+            (when (or (not full-inv-vec) (fl> en-sup (vector-ref full-inv-vec 2)))
+              (set! full-inv-vec (vector thx thy en-sup ex ey)))]
+           [(fl>= en-sup 1.0) ; pro-data: 1..18 supply armed outer-base harass window
+            (define d-army (dist2d-fl mcx mcy thx thy))
+            (cond
+              [(fl< d-army sep-floor) ; pro-data: >=25t def_opportunity separation
+               (set! saw-army-close? #t)]
+              [else
+               (define has-air? (ormap unit-is-air? near-en))
+               (define all-air? (andmap unit-is-air? near-en))
+               (when (or (not best-harass-vec)
+                         (fl> en-sup (vector-ref best-harass-vec 2)))
+                 (set! best-harass-vec
+                       (vector thx thy en-sup ex ey has-air? all-air?)))])])))
+     (cond
+       [full-inv-vec
+        (qrf-rotation-plan #f
+                           (cons (vector-ref full-inv-vec 0) (vector-ref full-inv-vec 1))
+                           (cons (vector-ref full-inv-vec 3) (vector-ref full-inv-vec 4))
+                           (vector-ref full-inv-vec 2)
+                           0.0 0.0 '() '()
+                           'full-invasion-defer-l3)]
+       [(not best-harass-vec)
+        (qrf-rotation-plan #f #f #f 0.0 0.0 0.0 '() '()
+                           (if saw-army-close? 'army-already-close 'no-harass))]
+       [else
+        (define thx (vector-ref best-harass-vec 0))
+        (define thy (vector-ref best-harass-vec 1))
+        (define en-sup (vector-ref best-harass-vec 2))
+        (define ex (vector-ref best-harass-vec 3))
+        (define ey (vector-ref best-harass-vec 4))
+        (define has-air? (vector-ref best-harass-vec 5))
+        (define all-air? (vector-ref best-harass-vec 6))
+        (define target-qrf-sup
+          (clamp-fl (fl* QRF-PROPORTIONAL-RATIO en-sup) ; pro-data: 1.45x proportional QRF intercept squad
+                    QRF-MIN-SQUAD-SUPPLY
+                    QRF-MAX-SQUAD-SUPPLY))
+        (define lock-r2 (fl* QRF-ENGAGED-LOCK-DIST QRF-ENGAGED-LOCK-DIST)) ; physics: <=14.0t engaged combat lock
+        (define enemy-coords
+          (for/list ([e (in-list armed-enemies)])
+            (cons (rec-x e 0.0) (rec-y e 0.0))))
+        (define raw-cands
+          (for/list ([u (in-list safe-allies)]
+                     #:when (and (qrf-mobile-candidate? u exclude-tags)
+                                 (let ([ux (rec-x u 0.0)]
+                                       [uy (rec-y u 0.0)])
+                                   (not (for/or ([ec (in-list enemy-coords)])
+                                          (define dx (fl- ux (car ec)))
+                                          (define dy (fl- uy (cdr ec)))
+                                          (fl<= (fl+ (fl* dx dx) (fl* dy dy)) lock-r2))))))
+            u))
+        (define domain-cands
+          (filter (lambda (u)
+                    (define s (rec-sym u))
+                    (cond
+                      [all-air? (set-member? ANTI-AIR-UNIT-SYMS s)]
+                      [(not has-air?) (not (set-member? QRF-AIR-ONLY-ATTACK-SYMS s))]
+                      [else #t]))
+                  raw-cands))
+        (cond
+          [(null? domain-cands)
+           (qrf-rotation-plan #f (cons thx thy) (cons ex ey) en-sup target-qrf-sup 0.0 '() '()
+                              'no-mobile-responders)]
+          [else
+           (define keyed
+             (for/list ([u (in-list domain-cands)])
+               (define tid (rec-id u))
+               (define sym (rec-sym u))
+               (define ux (rec-x u ex))
+               (define uy (rec-y u ey))
+               (define spd (fast-sym-speed sym))
+               (define eta (fl/ (dist2d-fl ux uy ex ey) spd))
+               (define aa-ok? (and has-air? (set-member? ANTI-AIR-UNIT-SYMS sym)))
+               (vector u tid (fast-sym-supply sym) eta aa-ok?)))
+           (define sorted-cands
+             (sort keyed
+                   (lambda (a b)
+                     (define aa-a (vector-ref a 4))
+                     (define aa-b (vector-ref b 4))
+                     (cond
+                       [(and aa-a (not aa-b)) #t]
+                       [(and aa-b (not aa-a)) #f]
+                       [(fl= (vector-ref a 3) (vector-ref b 3))
+                        (< (vector-ref a 1) (vector-ref b 1))]
+                       [else
+                        (fl< (vector-ref a 3) (vector-ref b 3))]))))
+           (define-values (rev-tags acc-sup)
+             (for/fold ([tags '()] [sup 0.0]) ([kv (in-list sorted-cands)])
+               (define usup (vector-ref kv 2))
+               (cond
+                 [(fl>= sup target-qrf-sup)
+                  (values tags sup)]
+                 [(fl> (fl+ sup usup) (fl+ QRF-MAX-SQUAD-SUPPLY 1e-6))
+                  (values tags sup)]
+                 [else
+                  (values (cons (vector-ref kv 1) tags) (fl+ sup usup))])))
+           (define chosen-tags (reverse rev-tags))
+           (cond
+             [(null? chosen-tags)
+              (qrf-rotation-plan #f (cons thx thy) (cons ex ey) en-sup target-qrf-sup 0.0 '() '()
+                                 'no-mobile-responders)]
+             [else
+              (define acts
+                (for/list ([tid (in-list chosen-tags)])
+                  (list 'attack-pos tid ex ey)))
+              (qrf-rotation-plan #t
+                                 (cons thx thy)
+                                 (cons ex ey)
+                                 en-sup
+                                 target-qrf-sup
+                                 acc-sup
+                                 chosen-tags
+                                 acts
+                                 'qrf-intercept)])])])]))
+
+;; Compute a lateral map-edge waypoint guaranteed >= `clearance` tiles offset from `(avoid-x, avoid-y)`
+;; when geometrically feasible inside `[8.0, mw - 8.0] x [8.0, mh - 8.0]`.
+(define (compute-lateral-edge-backstab-waypoint sx sy tx ty avoid-x avoid-y map-w map-h
+                                                #:clearance [clearance MULTIPRONG-FLANK-CLEARANCE]
+                                                #:bfs-dist-fn [bfs-dist-fn #f])
+  (define fsx (exact->inexact sx))
+  (define fsy (exact->inexact sy))
+  (define ftx (exact->inexact tx))
+  (define fty (exact->inexact ty))
+  (define fax (exact->inexact avoid-x))
+  (define fay (exact->inexact avoid-y))
+  (define mw (flmax 40.0 (exact->inexact map-w)))
+  (define mh (flmax 40.0 (exact->inexact map-h)))
+  (define cl (flmax 20.0 (exact->inexact clearance))) ; pro-data: >=20.0t lateral offset from enemy centroid
+  (define margin 8.0)
+  (define dx (fl- ftx fsx))
+  (define dy (fl- fty fsy))
+  (define len (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
+  (define px (fl/ (fl- 0.0 dy) len))
+  (define py (fl/ dx len))
+  (define mx (fl* 0.5 (fl+ fsx ftx)))
+  (define my (fl* 0.5 (fl+ fsy fty)))
+  (define perp-cands
+    (for*/list ([origin (in-list (list (cons mx my) (cons fax fay)))]
+                [side (in-list '(1.0 -1.0))]
+                [sc (in-list (list (fl+ cl 2.0) (fl+ cl 10.0) (fl+ cl 20.0)))])
+      (cons (clamp-fl (fl+ (car origin) (fl* side (fl* sc px))) margin (fl- mw margin))
+            (clamp-fl (fl+ (cdr origin) (fl* side (fl* sc py))) margin (fl- mh margin)))))
+  (define edge-cands
+    (list (cons margin my)
+          (cons (fl- mw margin) my)
+          (cons mx margin)
+          (cons mx (fl- mh margin))
+          (cons margin fty)
+          (cons (fl- mw margin) fty)
+          (cons ftx margin)
+          (cons ftx (fl- mh margin))))
+  (define scored
+    (for/list ([pt (in-list (append perp-cands edge-cands))])
+      (define cx (car pt))
+      (define cy (cdr pt))
+      (define bfs-ok?
+        (or (not (procedure? bfs-dist-fn))
+            (let ([d (bfs-dist-fn cx cy)])
+              (and (real? d) (< d 900.0)))))
+      (define d-av (dist2d-fl cx cy fax fay))
+      (define seg1-d (point-to-segment-dist-fl fax fay fsx fsy cx cy))
+      (define seg2-d (point-to-segment-dist-fl fax fay cx cy ftx fty))
+      (define min-seg (flmin seg1-d seg2-d))
+      (define edge-d (flmin (flmin cx (fl- mw cx)) (flmin cy (fl- mh cy))))
+      (define cost (fl+ (dist2d-fl fsx fsy cx cy)
+                        (fl+ (dist2d-fl cx cy ftx fty)
+                             (fl* 0.20 edge-d))))
+      (vector cx cy d-av min-seg cost bfs-ok?)))
+  (define reachable (filter (lambda (v) (vector-ref v 5)) scored))
+  (define pool (if (pair? reachable) reachable scored))
+  (define full-clear
+    (filter (lambda (v)
+              (and (fl>= (vector-ref v 2) cl)
+                   (fl>= (vector-ref v 3) (fl- cl 2.0))))
+            pool))
+  (define point-clear
+    (filter (lambda (v) (fl>= (vector-ref v 2) cl)) pool))
+  (define winner
+    (cond
+      [(pair? full-clear)
+       (car (sort full-clear (lambda (a b) (fl< (vector-ref a 4) (vector-ref b 4)))))]
+      [(pair? point-clear)
+       (car (sort point-clear (lambda (a b) (fl< (vector-ref a 4) (vector-ref b 4)))))]
+      [else
+       (car (sort pool (lambda (a b) (fl> (vector-ref a 2) (vector-ref b 2)))))]))
+  (values (vector-ref winner 0) (vector-ref winner 1)))
+
+(define (infer-total-ally-supply ally-units explicit-sup)
+  (define fsup (if (real? explicit-sup) (exact->inexact explicit-sup) 0.0))
+  (if (fl> fsup 0.0)
+      fsup
+      (for/fold ([acc 0.0]) ([u (in-list (if (list? ally-units) ally-units '()))])
+        (cond
+          [(not (unit-rec-alive? u)) acc]
+          [(or (eq? (hash-ref u 'is-building #f) #t)
+               (eq? (hash-ref u 'is-structure #f) #t))
+           acc]
+          [else
+           (define s (rec-sym u))
+           (cond
+             [(memq s '(scv probe drone)) (fl+ acc 1.0)]
+             [(set-member? NON-COMBAT-SYMS s) acc]
+             [(set-member? TOWNHALL-SYMS (rec-struct-sym u)) acc]
+             [else (fl+ acc (fast-sym-supply s))])]))))
+
+(define (plan-out-of-position-backstab ally-units enemy-units
+                                       #:ally-ths [ally-ths '()]
+                                       #:enemy-ths [enemy-ths '()]
+                                       #:enemy-base-pts [enemy-base-pts '()]
+                                       #:enemy-main-x [emx #f]
+                                       #:enemy-main-y [emy #f]
+                                       #:frame [frame 0]
+                                       #:ally-supply [ally-sup 0.0]
+                                       #:under-home-attack? [home-atk? #f]
+                                       #:last-backstab-frame [last-f -99999]
+                                       #:map-width [map-w 200.0]
+                                       #:map-height [map-h 200.0]
+                                       #:bfs-dist-fn [bfs-dist-fn #f]
+                                       #:exclude-tags [exclude-tags (seteqv)])
+  (define cur-frame (if (exact-integer? frame) frame (exact-round frame)))
+  (define prev-f (if (exact-integer? last-f) last-f (exact-round last-f)))
+  (define onset-frames (SC2-SECONDS->FRAMES BACKSTAB-MIN-ONSET-SECONDS))       ; pro-data: >=5:15 midgame backstab onset
+  (define refrac-frames (SC2-SECONDS->FRAMES BACKSTAB-REFRACTORY-SECONDS))     ; pro-data: 48s ~1.0/10m pro backstab refractory
+  (cond
+    [(or (eq? home-atk? #t)
+         (< cur-frame onset-frames)
+         (< (- cur-frame prev-f) refrac-frames))
+     #f]
+    [else
+     (define safe-allies (if (list? ally-units) ally-units '()))
+     (define eff-ally-sup (infer-total-ally-supply safe-allies ally-sup))
+     (cond
+       [(fl< eff-ally-sup BACKSTAB-MIN-ALLY-SUPPLY) ; pro-data: >=76.0 supply midgame backstab floor
+        #f]
+       [else
+        (define combat-allies (filter ally-combat-unit-for-centroid? safe-allies))
+        (define armed-enemies (filter armed-enemy-unit? (if (list? enemy-units) enemy-units '())))
+        (cond
+          [(null? combat-allies) #f]
+          [else
+           (define-values (acx acy) (centroid-of combat-allies 0.0 0.0))
+           (define clash-r2 (fl* BACKSTAB-ACTIVE-CLASH-RADIUS BACKSTAB-ACTIVE-CLASH-RADIUS)) ; pro-data: <=24.0t active clash guard
+           (define close-clash-enemy-sup
+             (for/fold ([s 0.0]) ([e (in-list armed-enemies)])
+               (define dx (fl- (rec-x e 0.0) acx))
+               (define dy (fl- (rec-y e 0.0) acy))
+               (if (fl<= (fl+ (fl* dx dx) (fl* dy dy)) clash-r2)
+                   (fl+ s (unit-supply e))
+                   s)))
+           (cond
+             [(fl>= close-clash-enemy-sup BACKSTAB-ACTIVE-CLASH-ENEMY-SUP) ; pro-data: >=12.0 enemy supply active clash block
+              #f]
+             [else
+              (define ally-th-pts (extract-base-points ally-ths '() #f #f))
+              (define merged-enemy-bases
+                (extract-base-points
+                 (append (if (list? enemy-ths) enemy-ths '())
+                         (if (list? enemy-base-pts) enemy-base-pts '()))
+                 '() emx emy))
+              (cond
+                [(null? merged-enemy-bases) #f]
+                [else
+                 (define-values (em-x em-y)
+                   (cond
+                     [(and (real? emx) (real? emy))
+                      (values (exact->inexact emx) (exact->inexact emy))]
+                     [else
+                      (define furthest
+                        (car (sort merged-enemy-bases
+                                   (lambda (a b)
+                                     (fl> (dist2d-fl acx acy (car a) (cdr a))
+                                          (dist2d-fl acx acy (car b) (cdr b)))))))
+                      (values (car furthest) (cdr furthest))]))
+                 (define vis-enemy-sup
+                   (for/fold ([s 0.0]) ([e (in-list armed-enemies)])
+                     (fl+ s (unit-supply e))))
+                 (define-values (ecx ecy)
+                   (if (pair? armed-enemies)
+                       (centroid-of armed-enemies em-x em-y)
+                       (values (fl* 0.5 (fl+ acx em-x))
+                               (fl* 0.5 (fl+ acy em-y)))))
+                 (define outer-bases
+                   (let ([non-main
+                          (filter (lambda (bp)
+                                    (fl>= (dist2d-fl (car bp) (cdr bp) em-x em-y) 12.0))
+                                  merged-enemy-bases)])
+                     (if (pair? non-main) non-main merged-enemy-bases)))
+                 (define away-outer-bases
+                   (filter (lambda (bp)
+                             (fl>= (dist2d-fl ecx ecy (car bp) (cdr bp))
+                                   MULTIPRONG-BACKSTAB-ENEMY-DIST)) ; pro-data: >=30t backstab_enemy_away_tiles
+                           outer-bases))
+                 (define trig-oop?
+                   (and (fl>= vis-enemy-sup BACKSTAB-VIS-ENEMY-ARMY-MIN-SUP) ; pro-data: >=14.0 visible enemy army supply
+                        (pair? away-outer-bases)))
+                 (define trig-posture?
+                   (and (fl>= eff-ally-sup BACKSTAB-ESTABLISHED-3BASE-SUPPLY) ; pro-data: >=118.0 supply & >=3 bases posture
+                        (>= (length ally-th-pts) 3)))
+                 (cond
+                   [(not (or trig-oop? trig-posture?))
+                    #f]
+                   [else
+                    (define cand-pool
+                      (cond
+                        [trig-oop? away-outer-bases]
+                        [(pair? away-outer-bases) away-outer-bases]
+                        [else outer-bases]))
+                    ;; Outermost enemy expansion: maximize distance from enemy main, plus clearance from enemy centroid
+                    (define target-base
+                      (car (sort cand-pool
+                                 (lambda (a b)
+                                   (define da (fl+ (dist2d-fl (car a) (cdr a) em-x em-y)
+                                                   (fl* 0.35 (dist2d-fl (car a) (cdr a) ecx ecy))))
+                                   (define db (fl+ (dist2d-fl (car b) (cdr b) em-x em-y)
+                                                   (fl* 0.35 (dist2d-fl (car b) (cdr b) ecx ecy))))
+                                   (fl> da db)))))
+                    (define bx (car target-base))
+                    (define by (cdr target-base))
+                    (define total-marines
+                      (for/sum ([u (in-list combat-allies)]
+                                #:when (eq? (rec-sym u) 'marine))
+                        1))
+                    (define allow-marine-peel?
+                      (>= total-marines BACKSTAB-MARINE-MIN-POOL)) ; pro-data: peel Marines only when >=18 Marines exist
+                    (define lock-r2 (fl* QRF-ENGAGED-LOCK-DIST QRF-ENGAGED-LOCK-DIST))
+                    (define enemy-coords
+                      (for/list ([e (in-list armed-enemies)])
+                        (cons (rec-x e 0.0) (rec-y e 0.0))))
+                    (define raid-cands
+                      (for/list ([u (in-list combat-allies)]
+                                 #:when (let ([tid (rec-id u)]
+                                              [rt (rec-raw-type u)]
+                                              [sym (rec-sym u)]
+                                              [ux (rec-x u 0.0)]
+                                              [uy (rec-y u 0.0)])
+                                          (and tid
+                                               (not (and (set? exclude-tags) (set-member? exclude-tags tid)))
+                                               (not (eq? (hash-ref u 'burrowed #f) #t))
+                                               (not (eq? (hash-ref u 'is-burrowed #f) #t))
+                                               (not (memq rt '(zergling-burrowed hellbat)))
+                                               (or (memq sym '(zergling zealot adept hellion))
+                                                   (and allow-marine-peel? (eq? sym 'marine)))
+                                               (not (for/or ([ec (in-list enemy-coords)])
+                                                      (define dx (fl- ux (car ec)))
+                                                      (define dy (fl- uy (cdr ec)))
+                                                      (fl<= (fl+ (fl* dx dx) (fl* dy dy)) lock-r2))))))
+                        u))
+                    (define keyed-raiders
+                      (for/list ([u (in-list raid-cands)])
+                        (define tid (rec-id u))
+                        (define sym (rec-sym u))
+                        (define spd (fast-sym-speed sym))
+                        (define eta (fl/ (dist2d-fl (rec-x u bx) (rec-y u by) bx by) spd))
+                        (vector u tid (fast-sym-supply sym) spd eta)))
+                    (define sorted-raiders
+                      (sort keyed-raiders
+                            (lambda (a b)
+                              (cond
+                                [(fl= (vector-ref a 4) (vector-ref b 4))
+                                 (< (vector-ref a 1) (vector-ref b 1))]
+                                [else
+                                 (fl< (vector-ref a 4) (vector-ref b 4))]))))
+                    (define target-raid-sup
+                      (clamp-fl (fl* 0.09 eff-ally-sup)
+                                6.8
+                                BACKSTAB-MAX-RAID-SUPPLY)) ; pro-data: 6.0..12.0 supply raid pack
+                    (define-values (rev-units rev-tags acc-sup)
+                      (for/fold ([us '()] [ts '()] [sup 0.0]) ([kv (in-list sorted-raiders)])
+                        (define usup (vector-ref kv 2))
+                        (cond
+                          [(fl>= sup target-raid-sup)
+                           (values us ts sup)]
+                          [(fl> (fl+ sup usup) (fl+ BACKSTAB-MAX-RAID-SUPPLY 1e-6))
+                           (values us ts sup)]
+                          [else
+                           (values (cons (vector-ref kv 0) us)
+                                   (cons (vector-ref kv 1) ts)
+                                   (fl+ sup usup))])))
+                    (cond
+                      [(fl< acc-sup BACKSTAB-MIN-RAID-SUPPLY) ; pro-data: minimum 6.0 supply raid pack
+                       #f]
+                      [else
+                       (define chosen-units (reverse rev-units))
+                       (define chosen-tags (reverse rev-tags))
+                       (define-values (px py) (centroid-of chosen-units acx acy))
+                       (define mw (flmax 40.0 (exact->inexact map-w)))
+                       (define mh (flmax 40.0 (exact->inexact map-h)))
+                       (define out-dx (if (fl< bx (fl* 0.5 mw)) -1.0 1.0))
+                       (define out-dy (if (fl< by (fl* 0.5 mh)) -1.0 1.0))
+                       (define out-dn (flsqrt (fl+ (fl* out-dx out-dx) (fl* out-dy out-dy))))
+                       (define min-x (clamp-fl (fl+ bx (fl* 3.0 (fl/ out-dx out-dn))) 6.0 (fl- mw 6.0)))
+                       (define min-y (clamp-fl (fl+ by (fl* 3.0 (fl/ out-dy out-dn))) 6.0 (fl- mh 6.0)))
+                       (define-values (wx wy)
+                         (compute-lateral-edge-backstab-waypoint
+                          px py min-x min-y ecx ecy mw mh
+                          #:clearance MULTIPRONG-FLANK-CLEARANCE
+                          #:bfs-dist-fn bfs-dist-fn))
+                       (define d-tgt (dist2d-fl px py min-x min-y))
+                       (define d-wp (dist2d-fl px py wx wy))
+                       (define strike-now? (or (fl<= d-tgt 22.0) (fl<= d-wp 10.0)))
+                       (define cmd-x (if strike-now? min-x wx))
+                       (define cmd-y (if strike-now? min-y wy))
+                       (define acts
+                         (for/list ([u (in-list chosen-units)]
+                                    [tid (in-list chosen-tags)])
+                           (define ux (rec-x u cmd-x))
+                           (define uy (rec-y u cmd-y))
+                           (define d-en (min-dist-to-recs ux uy armed-enemies))
+                           (define cmd
+                             (if (and (not strike-now?)
+                                      (fl> d-en MULTIPRONG-CONTACT-NO-MOVE-DIST))
+                                 'move
+                                 'attack-pos))
+                           (list cmd tid cmd-x cmd-y)))
+                       (hasheq 'target-base (cons bx by)
+                               'mineral-target (cons min-x min-y)
+                               'waypoint (cons wx wy)
+                               'enemy-centroid (cons ecx ecy)
+                               'unit-tags chosen-tags
+                               'supply acc-sup
+                               'stage (if strike-now? 'strike 'flank)
+                               'trigger (if trig-oop? 'enemy-out-of-position 'established-3base-posture)
+                               'actions acts)])])])])])])])
+  )
+
+;; =============================================================================
 ;; Main Step Function (`step-multiprong-coordinator!`, Frozen `#1828` Contract)
 ;; =============================================================================
 
@@ -1155,7 +1743,7 @@
          (define def-sup (for/fold ([s 0.0]) ([u (in-list near-allies)]) (fl+ s (unit-supply u))))
          (define major? (or (fl> t-sup MULTIPRONG-HARASS-MAX-SUPPLY)
                             (fl>= t-val MULTIPRONG-HARASS-MAX-VALUE)))
-         (define substantive-threat? (or (fl> t-sup 4.0) (>= n-en 4)))
+         (define substantive-threat? (or (fl>= t-sup 1.5) (>= n-en 3))) ; pro-data: >=1.5 supply outer harass triggers QRF
          (define d-army-th (dist2d-fl main-ax main-ay thx thy))
          (define is-main-th?
            (fl<= (dist2d-fl thx thy (exact->inexact base-x) (exact->inexact base-y)) 12.0))
@@ -1285,29 +1873,56 @@
                                                        #:min-units 1)
                           #:attention-tier 0
                           #:rationale (cons 'defensive-full-rotate (cons tx ty))))
-                       ;; Mode 1A: Proportional nearby response squad (~1.5x threat, leaves main army forward!)
-                       (let* ([need-sup (flmin 20.0 (flmax 6.0 (fl* 1.5 (flmax 1.0 (fl- t-sup def-sup)))))]
-                              [max-peel (if (fl>= total-combat-sup 24.0)
-                                            (fl* 0.45 total-combat-sup)
-                                            need-sup)]
-                              [cap-sup (flmin need-sup (flmax 6.0 max-peel))]
-                              [sorted-def
-                               (sort eligible
-                                     (lambda (a b)
-                                       (define aa-a (and has-air? (uvec-aa? a)))
-                                       (define aa-b (and has-air? (uvec-aa? b)))
-                                       (cond
-                                         [(and aa-a (not aa-b)) #t]
-                                         [(and aa-b (not aa-a)) #f]
-                                         [else
-                                          (fl< (dist2d-fl (uvec-x a) (uvec-y a) thx thy)
-                                               (dist2d-fl (uvec-x b) (uvec-y b) thx thy))])))])
-                         (define-values (picked-rev _acc-sup)
-                           (for/fold ([acc '()] [sup 0.0]) ([u (in-list sorted-def)])
-                             (if (and (pair? acc) (fl>= sup cap-sup))
-                                 (values acc sup)
-                                 (values (cons (rec-id u) acc) (fl+ sup (uvec-sup u))))))
-                         (define req-tags (reverse picked-rev))
+                       ;; Mode 1A: Outer-Base Quick-Reaction Force (`plan-outer-base-qrf-rotation`,
+                       ;; `clamp(1.45 * enemy_harass_supply, 6.0, 18.0)` sorted by fastest travel ETA!)
+                       (let* ([def-blocked-tags
+                               (for/seteqv ([u (in-list safe-combat-units)]
+                                            #:do [(define tid (rec-id u))]
+                                            #:when (and tid (tag-externally-blocked? tid 'home-defense)))
+                                 tid)]
+                              [qrf-plan
+                               (plan-outer-base-qrf-rotation
+                                safe-combat-units
+                                enemy-combat-recs
+                                (list (cons thx thy))
+                                #:army-centroid-x main-ax
+                                #:army-centroid-y main-ay
+                                #:frame cur-frame
+                                #:army-sep-min 12.0
+                                #:exclude-tags def-blocked-tags)]
+                              [qrf-tags
+                               (if (qrf-rotation-plan-active? qrf-plan)
+                                   (qrf-rotation-plan-unit-tags qrf-plan)
+                                   '())]
+                              [req-tags
+                               (if (pair? qrf-tags)
+                                   qrf-tags
+                                   (let* ([need-sup (clamp-fl (fl* QRF-PROPORTIONAL-RATIO (flmax 1.0 (fl- t-sup def-sup)))
+                                                              QRF-MIN-SQUAD-SUPPLY
+                                                              QRF-MAX-SQUAD-SUPPLY)]
+                                          [sorted-def
+                                           (sort eligible
+                                                 (lambda (a b)
+                                                   (define aa-a (and has-air? (uvec-aa? a)))
+                                                   (define aa-b (and has-air? (uvec-aa? b)))
+                                                   (cond
+                                                     [(and aa-a (not aa-b)) #t]
+                                                     [(and aa-b (not aa-a)) #f]
+                                                     [else
+                                                      (fl< (fl/ (dist2d-fl (uvec-x a) (uvec-y a) ex ey)
+                                                                (fast-sym-speed (rec-sym a)))
+                                                           (fl/ (dist2d-fl (uvec-x b) (uvec-y b) ex ey)
+                                                                (fast-sym-speed (rec-sym b))))])))])
+                                     (define-values (picked-rev _acc-sup)
+                                       (for/fold ([acc '()] [sup 0.0]) ([u (in-list sorted-def)])
+                                         (if (or (fl>= sup need-sup)
+                                                 (fl> (fl+ sup (uvec-sup u)) (fl+ QRF-MAX-SQUAD-SUPPLY 1e-6)))
+                                             (values acc sup)
+                                             (values (cons (rec-id u) acc) (fl+ sup (uvec-sup u))))))
+                                     (reverse picked-rev)))]
+                              [qrf-tgt (or (qrf-rotation-plan-threat-centroid-xy qrf-plan) (cons ex ey))]
+                              [qtx (car qrf-tgt)]
+                              [qty (cdr qrf-tgt)])
                          (and (pair? req-tags)
                               (make-proposal
                                'mp-defensive-split
@@ -1315,14 +1930,14 @@
                                'ops
                                860.0
                                (lambda (chosen)
-                                 (fast-build-squad-actions chosen ex ey #:style 'attack))
+                                 (fast-build-squad-actions chosen qtx qty #:style 'attack))
                                #:claim (make-proposal-claim req-tags
                                                             #:role 'home-defense
                                                             #:lease-ttl MULTIPRONG-DEF-LEASE-TTL
                                                             #:allow-partial? #t
                                                             #:min-units 1)
                                #:attention-tier 0
-                               #:rationale (cons 'defensive-split (cons ex ey))))))))))
+                               #:rationale (cons 'defensive-split (cons qtx qty))))))))))
 
      ;; Bounded (`<= 15%`) delay harass decoupled from main-army `'regroup-stage` / `'pre-arc-hold`
      ;; holds: strictly blocked during losing home-breach defense (`home-defense-deficit?`,
@@ -1423,7 +2038,9 @@
           (when continuing?
             (set-multiprong-state-backstab-tags! st (seteqv))
             (set-multiprong-state-backstab-target! st #f)
-            (set-multiprong-state-last-backstab-frame! st cur-frame))
+            (when (< (multiprong-state-last-backstab-frame st)
+                     (multiprong-state-backstab-start-frame st))
+              (set-multiprong-state-last-backstab-frame! st cur-frame)))
           #f]
          [continuing?
           (define alive-recs
@@ -1453,20 +2070,25 @@
              (set! backstab-aborted-this-step? #t)
              (set-multiprong-state-backstab-tags! st (seteqv))
              (set-multiprong-state-backstab-target! st #f)
-             (set-multiprong-state-last-backstab-frame! st cur-frame)
+             (when (< (multiprong-state-last-backstab-frame st)
+                      (multiprong-state-backstab-start-frame st))
+               (set-multiprong-state-last-backstab-frame! st cur-frame))
              #f]
             [(null? claimable-recs)
              ;; Entire pack made <= 12t combat contact: hand off cleanly to Phase 5 micro/disengage!
              (set-multiprong-state-backstab-tags! st (seteqv))
              (set-multiprong-state-backstab-target! st #f)
-             (set-multiprong-state-last-backstab-frame! st cur-frame)
+             (when (< (multiprong-state-last-backstab-frame st)
+                      (multiprong-state-backstab-start-frame st))
+               (set-multiprong-state-last-backstab-frame! st cur-frame))
              #f]
             [else
              (define-values (wx wy)
-               (compute-flank-waypoint px py (car existing-tgt) (cdr existing-tgt)
-                                       en-cx en-cy map-w map-h
-                                       #:clearance MULTIPRONG-FLANK-CLEARANCE
-                                       #:bfs-dist-fn bfs-dist-fn))
+               (compute-lateral-edge-backstab-waypoint
+                px py (car existing-tgt) (cdr existing-tgt)
+                en-cx en-cy map-w map-h
+                #:clearance MULTIPRONG-FLANK-CLEARANCE
+                #:bfs-dist-fn bfs-dist-fn))
              (define d-wp (dist2d-fl px py wx wy))
              (define d-tgt (dist2d-fl px py (car existing-tgt) (cdr existing-tgt)))
              (define strike-now?
@@ -1491,6 +2113,79 @@
                                            #:min-units 1)
               #:attention-tier 2
               #:rationale (list 'counter-backstab existing-tgt (if strike-now? 'strike 'flank)))])]
+         [(let ()
+            ;; Part B: Pro-Cadence Out-of-Position Enemy Backstab (`>=5:15`, `48s` refractory,
+            ;; `>=76` supply, no `<=24t` active clash, Trigger (i) >=30t away OR Trigger (ii) >=118s & >=3 THs)
+            (when (not (set-empty? existing-tags))
+              (set-multiprong-state-backstab-tags! st (seteqv))
+              (set-multiprong-state-backstab-target! st #f))
+            (and (not forced-target)
+                 (>= cur-frame (SC2-SECONDS->FRAMES BACKSTAB-MIN-ONSET-SECONDS))
+                 (>= (- cur-frame (multiprong-state-last-backstab-frame st))
+                     (SC2-SECONDS->FRAMES BACKSTAB-REFRACTORY-SECONDS))
+                 (let* ([blocked-strike
+                         (for/seteqv ([u (in-list safe-combat-units)]
+                                      #:do [(define tid (rec-id u))]
+                                      #:when (and tid (tag-externally-blocked? tid 'strike-group)))
+                           tid)]
+                        [merged-allies
+                         (if (or (not (list? ally-units)) (eq? ally-units safe-combat-units))
+                             safe-combat-units
+                             (let ([seen (make-hasheqv)]
+                                   [acc '()])
+                               (for ([lst (in-list (list ally-units safe-combat-units))])
+                                 (for ([u (in-list lst)])
+                                   (define tid (rec-id u))
+                                   (when (and tid (not (hash-has-key? seen tid)))
+                                     (hash-set! seen tid #t)
+                                     (set! acc (cons u acc)))))
+                               (reverse acc)))]
+                        [oop-plan
+                         (plan-out-of-position-backstab
+                          merged-allies
+                          enemy-combat-recs
+                          #:ally-ths ally-th-pts
+                          #:enemy-ths enemy-townhalls
+                          #:enemy-base-pts enemy-base-pts
+                          #:enemy-main-x enemy-x
+                          #:enemy-main-y enemy-y
+                          #:frame cur-frame
+                          #:under-home-attack? (or home-defense-deficit?
+                                                   major-home-push?
+                                                   active-home-defense-engaged?
+                                                   (and ground-eligible? mode1-proposal #t))
+                          #:last-backstab-frame (multiprong-state-last-backstab-frame st)
+                          #:map-width map-w
+                          #:map-height map-h
+                          #:bfs-dist-fn bfs-dist-fn
+                          #:exclude-tags blocked-strike)])
+                   (and (hash? oop-plan)
+                        (let* ([tags (hash-ref oop-plan 'unit-tags '())]
+                               [bpt (hash-ref oop-plan 'target-base #f)]
+                               [min-tgt (hash-ref oop-plan 'mineral-target bpt)]
+                               [wp (hash-ref oop-plan 'waypoint bpt)]
+                               [stg (hash-ref oop-plan 'stage 'flank)]
+                               [strike-now? (eq? stg 'strike)]
+                               [cmd-pt (if strike-now? min-tgt wp)]
+                               [style (if strike-now? 'attack 'flank)])
+                          (and (pair? tags)
+                               (pair? bpt)
+                               (pair? cmd-pt)
+                               (make-proposal
+                                'mp-counter-backstab
+                                'multiprong-coordinator
+                                'ops
+                                prio
+                                (lambda (chosen)
+                                  (fast-build-squad-actions chosen (car cmd-pt) (cdr cmd-pt) #:style style))
+                                #:claim (make-proposal-claim tags
+                                                             #:role 'strike-group
+                                                             #:lease-ttl MULTIPRONG-STRIKE-LEASE-TTL
+                                                             #:allow-partial? #t
+                                                             #:min-units 2)
+                                #:attention-tier 2
+                                #:rationale (list 'counter-backstab bpt stg))))))))
+          => values]
          [(and (>= (- cur-frame (multiprong-state-last-backstab-frame st))
                    MULTIPRONG-BACKSTAB-COOLDOWN-FRAMES)
                (let* ([enat-pt
@@ -2495,7 +3190,8 @@
                             #:when (hash-has-key? unit-by-tag tid))
                  tid))
              (when (set-empty? (multiprong-state-backstab-tags st))
-               (set-multiprong-state-backstab-start-frame! st cur-frame))
+               (set-multiprong-state-backstab-start-frame! st cur-frame)
+               (set-multiprong-state-last-backstab-frame! st cur-frame))
              (set-multiprong-state-backstab-tags! st ground-claimed)
              (set-multiprong-state-backstab-target! st bpt)
              (set-multiprong-state-backstab-phase! st (or ph 'flank))

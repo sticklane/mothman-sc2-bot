@@ -37,6 +37,7 @@
          racket/math
          racket/set
          (only-in "../sc2-game-constants.rkt"
+                  SC2-SECONDS->FRAMES
                   SC2-IDEAL-WORKERS-PER-MINERAL-LINE
                   SC2-IDEAL-WORKERS-PER-GEYSER
                   SC2-BASE-RESOURCE-RADIUS
@@ -470,6 +471,10 @@
   (define online-townhalls (append online-ready-townhalls coming-online-townhalls))
   (define safe-online-townhalls
     (sort online-townhalls fl< #:key th-safety-score))
+  (define post-hold-3rd-sat-window?
+    (and (>= (length online-townhalls) 3)
+         (>= cur-loop (SC2-SECONDS->FRAMES (if (eq? race-sym 'Zerg) 175.0 245.0))) ; pro-data: Zerg 2:55 / P-T 4:05 post-hold 3rd-base window
+         (>= (length safe-workers) (if (eq? race-sym 'Zerg) 28 34)))) ; pro-data: ~0.68 2-base saturation rebound threshold
 
   ;; Gas buildings: filter out depleted `vespene-contents <= 0` when live contents exist
   (define all-ready-gas-bldgs (filter sat-gas-info-ready? safe-gas))
@@ -852,7 +857,7 @@
            (or sticky-under-th best-under-for-th)]
           ;; Loop 72 A2: After 4:30 (> 6048f), rally saturated (>= ideal) TH straight onto a safe
           ;; under-saturated 3rd/4th base (deficit >= 4) instead of waiting for +2 oversaturation!
-          [(and (> cur-loop 6048)
+          [(and (or (> cur-loop 6048) post-hold-3rd-sat-window?) ; pro-data: 4:30 or post-hold 3rd-base rally window
                 (>= th-asgn th-idl)
                 (let ([u (or sticky-under-th best-under-for-th)])
                   (and u (>= (- (th-effective-ideal u) (th-effective-assigned u)) 4))))
@@ -1473,8 +1478,11 @@
            (< (th-effective-assigned dst-th) 8)))
     ;; Loop 72 A2: Post-4:30 (> 6048f) safe 3rd/4th-base kickstart (never drop any donor < 12!)
     (define midgame-newbase-kickstart?
-      (and (> cur-loop 6048)
-           (>= (length online-ready-townhalls) 3)
+      (and (or (> cur-loop 6048) post-hold-3rd-sat-window?) ; pro-data: 4:30 or post-hold 3rd-base kickstart window
+           (>= (if post-hold-3rd-sat-window?
+                   (length online-townhalls)
+                   (length online-ready-townhalls))
+               3)
            (>= (length dst-mins) 6)
            (< (th-effective-assigned dst-th) 6)))
     (define midgame-donors
@@ -1502,7 +1510,7 @@
          (define rem-surp (max 0 (- sth-surp in-flight-to-dst)))
          (define rem-def (max 0 (- dst-deficit in-flight-to-dst)))
          (define lim (min (cond
-                            [(and (> cur-loop 6048) (>= rem-surp 4) (>= rem-def 4)) 4]
+                            [(and (or (> cur-loop 6048) post-hold-3rd-sat-window?) (>= rem-surp 4) (>= rem-def 4)) 4] ; pro-data: 4-worker transfer batch
                             [(or early-natural-split? (>= rem-surp 2)) 2]
                             [else 1])
                           rem-surp rem-def))
@@ -1510,7 +1518,7 @@
                  sth-surp
                  lim
                  (and (not (= (sat-base-info-tag sth) dst-tag))
-                      (if (> cur-loop 6048)
+                      (if (or (> cur-loop 6048) post-hold-3rd-sat-window?) ; pro-data: 4:30 or post-hold 3rd-base transfer gate
                           (or (>= sth-surp 2)
                               (and (>= sth-surp 1) (< (th-effective-assigned dst-th) 8)))
                           (>= (+ sth-surp dst-deficit) 2))

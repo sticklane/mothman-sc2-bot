@@ -34,6 +34,7 @@
  order-ledger-facility-busy?
  order-ledger-unit-in-attack-swing?
  order-ledger-order-equivalent?
+ order-ledger-redundant-p2-reissue?
  order-ledger-reserve-build-site!
  order-ledger-resolve-build-coords!
  select-focus-fire-target
@@ -1016,3 +1017,62 @@
                        (search (+ r 3.0))))))))
      (order-ledger-reserve-build-site! ledger canon-bldg chosen-x chosen-y builder-id frame)
      (values chosen-x chosen-y)]))
+
+;; O(1) sub-tile P2 move/attack re-issue deduplication helper.
+;; physics: 8f = 0.36s command latch & 0.75t^2 = 0.5625 sub-tile jitter threshold
+(define (order-ledger-redundant-p2-reissue? ledger tag ability-id target-tag tx ty frame
+                                            #:window-frames [win-f (SC2-SECONDS->FRAMES 0.36)]
+                                            #:pos-eps-sq [eps-sq 0.5625])
+  (and (exact-integer? frame)
+       (> frame 0)
+       (exact-integer? tag)
+       (> tag 0)
+       (or (eqv? ability-id 16)
+           (eqv? ability-id 23)
+           (memq ability-id '(move kite retreat attack attack-unit attack-pos)))
+       (let ([want-ab (if (or (eqv? ability-id 16)
+                              (memq ability-id '(move kite retreat)))
+                          16
+                          23)]
+             [eff-tt (if (and (exact-integer? target-tag) (> target-tag 0)) target-tag 0)])
+         (cond
+           [(hash? ledger)
+            (define prev (hash-ref ledger tag #f))
+            (and (vector? prev)
+                 (= (vector-ref prev 0) want-ab)
+                 (let ([dt (- frame (vector-ref prev 4))])
+                   (and (> dt 0) (<= dt win-f))) ; physics: <=8f ~0.36s inter-step duplicate window
+                 (let ([prev-tt (vector-ref prev 1)])
+                   (cond
+                     [(> eff-tt 0) (= prev-tt eff-tt)]
+                     [(> prev-tt 0) #f]
+                     [else
+                      (define px (vector-ref prev 2))
+                      (define py (vector-ref prev 3))
+                      (and (real? tx) (real? ty) (real? px) (real? py)
+                           (<= (fast-ledger-dist2d-sq tx ty px py) eps-sq))])))]
+           [(in-progress-order-ledger? ledger)
+            (define tord (hash-ref (in-progress-order-ledger-unit-orders ledger) tag #f))
+            (and tord
+                 (let* ([tk (tracked-order-kind tord)]
+                        [prev-ab (cond
+                                   [(memq tk '(move kite retreat)) 16]
+                                   [(memq tk '(attack attack-unit attack-pos)) 23]
+                                   [else 0])]
+                        [dt (- frame (tracked-order-issued-frame tord))]
+                        [dt-seen (- frame (tracked-order-last-seen-frame tord))])
+                   (and (= prev-ab want-ab)
+                        (or (and (> dt 0) (<= dt win-f))
+                            (and (eq? (tracked-order-source tord) 'engine)
+                                 (>= dt-seen 0)
+                                 (<= dt-seen win-f)))
+                        (let ([prev-tt (tracked-order-target-id tord)])
+                          (cond
+                            [(> eff-tt 0) (= prev-tt eff-tt)]
+                            [(> prev-tt 0) #f]
+                            [else
+                             (define px (tracked-order-target-x tord))
+                             (define py (tracked-order-target-y tord))
+                             (and (real? tx) (real? ty) (real? px) (real? py)
+                                  (<= (fast-ledger-dist2d-sq tx ty px py) eps-sq))])))))]
+           [else #f]))))

@@ -116,7 +116,11 @@
  plan-counter-widow-mine-drop
  plan-widow-mine-retarget-and-bait
 
- ;; Cross-Race Coordinated Runby Catalog & Counter
+ ;; Cross-Race Coordinated Runby Catalog, Out-of-Position Backstab & Counter
+ OUT-OF-POSITION-BACKSTAB-ONSET-FRAMES
+ OUT-OF-POSITION-BACKSTAB-REFRACTORY-FRAMES
+ reset-out-of-position-backstab-state!
+ plan-multitask-out-of-position-backstab
  plan-coordinated-runby-tactics
  plan-counter-runby-defense
 
@@ -176,6 +180,20 @@
 (define (reset-adept-shade-birth-table!)
   (hash-clear! *adept-shade-birth-frames*)
   (set! *last-adept-shade-frame* 0))
+
+(: OUT-OF-POSITION-BACKSTAB-ONSET-FRAMES Integer)
+(define OUT-OF-POSITION-BACKSTAB-ONSET-FRAMES (SC2-SECONDS->FRAMES 315.0)) ; pro-data: >=5:15 midgame backstab onset
+
+(: OUT-OF-POSITION-BACKSTAB-REFRACTORY-FRAMES Integer)
+(define OUT-OF-POSITION-BACKSTAB-REFRACTORY-FRAMES (SC2-SECONDS->FRAMES 48.0)) ; pro-data: 48s ~1.0/10m pro backstab refractory
+
+(define *last-oop-backstab-frame* : Integer -99999)
+(define *last-oop-seen-frame* : Integer 0)
+
+(: reset-out-of-position-backstab-state! (-> Void))
+(define (reset-out-of-position-backstab-state!)
+  (set! *last-oop-backstab-frame* -99999)
+  (set! *last-oop-seen-frame* 0))
 
 (: WIDOW-MINE-BURROW-ABILITY-ID Integer)
 (define WIDOW-MINE-BURROW-ABILITY-ID 2095)
@@ -1717,12 +1735,320 @@
   (append offense-dirs counter-dirs))
 
 ;; =============================================================================
-;; 3. Cross-Race Coordinated Runby Catalog & Counter
+;; 3. Cross-Race Coordinated Runby Catalog, Out-of-Position Backstab & Counter
 ;; =============================================================================
 
-;; Dispatches `4-10` fast raiders (`zergling`/`hellion`/`zealot`) into the opposite exposed
-;; flank mineral line via off-axis `>= 20.0t` flank waypoints when enemy army moves out `> 22.0`
-;; tiles or air harass is active, morphing `4-6` forward Banelings out of vision (`14-18t`).
+(: harass-unit-supply (-> Symbol Float))
+(define (harass-unit-supply ut)
+  (case ut
+    [(scv probe drone) 1.0]
+    [(mule larva egg overlord overlord-cocoon observer observer-siege-mode
+      overseer overseer-siege-mode changeling adept-phase-shift
+      creep-tumor creep-tumor-burrowed creep-tumor-queen
+      interceptor locust broodling) 0.0]
+    [(zergling baneling baneling-burrowed) 0.5]
+    [else (max 0.5 (->float (sc2-supply-cost ut 1)))]))
+
+(: harass-unit-speed (-> Symbol Float))
+(define (harass-unit-speed ut)
+  (case ut
+    [(hellion phoenix) 5.95]
+    [(mutalisk oracle) 5.60]
+    [(reaper) 5.25]
+    [(corruptor liberator) 4.72]
+    [(zergling stalker cyclone lurker ultralisk warp-prism) 4.13]
+    [(dark-templar archon ghost widow-mine) 3.94]
+    [(viking viking-fighter banshee void-ray voidray ravager) 3.85]
+    [(adept baneling medivac) 3.50]
+    [else 3.15]))
+
+(: compute-lateral-edge-runby-waypoint (-> Float Float Float Float Float Float Float (Pair Float Float)))
+(define (compute-lateral-edge-runby-waypoint sx sy tx ty avoid-x avoid-y clearance)
+  (define cl (max 20.0 clearance)) ; pro-data: >=20.0t lateral offset from enemy army centroid
+  (define margin 8.0)
+  (define mw 200.0)
+  (define mh 200.0)
+  (define dx (- tx sx))
+  (define dy (- ty sy))
+  (define len (max 1.0 (dist2 0.0 0.0 dx dy)))
+  (define px (/ (- dy) len))
+  (define py (/ dx len))
+  (define mx (* 0.5 (+ sx tx)))
+  (define my (* 0.5 (+ sy ty)))
+  (define cands : (Listof (Pair Float Float))
+    (append
+     (for*/list : (Listof (Pair Float Float))
+                ([orig (in-list (list (cons mx my) (cons avoid-x avoid-y)))]
+                 [side (in-list '(1.0 -1.0))]
+                 [sc (in-list (list (+ cl 2.0) (+ cl 10.0) (+ cl 20.0)))])
+       (clamp-pt (+ (car orig) (* side (* sc px)))
+                 (+ (cdr orig) (* side (* sc py)))
+                 mw mh))
+     (list (cons margin my)
+           (cons (- mw margin) my)
+           (cons mx margin)
+           (cons mx (- mh margin))
+           (cons margin ty)
+           (cons (- mw margin) ty)
+           (cons tx margin)
+           (cons tx (- mh margin)))))
+  (define best-pt : (Pair Float Float) (clamp-pt tx ty mw mh))
+  (define best-tier : Integer -1)
+  (define best-cost : Float 1e12)
+  (define best-av : Float -1.0)
+  (for ([c (in-list cands)])
+    (define cx (car c))
+    (define cy (cdr c))
+    (define d-av (dist2 cx cy avoid-x avoid-y))
+    (define s1 (point-to-segment-dist avoid-x avoid-y sx sy cx cy))
+    (define s2 (point-to-segment-dist avoid-x avoid-y cx cy tx ty))
+    (define min-seg (min s1 s2))
+    (define edge-d (min (min cx (- mw cx)) (min cy (- mh cy))))
+    (define cost (+ (dist2 sx sy cx cy) (dist2 cx cy tx ty) (* 0.20 edge-d)))
+    (define tier : Integer
+      (cond
+        [(and (>= d-av cl) (>= min-seg (- cl 2.0))) 2]
+        [(>= d-av cl) 1]
+        [else 0]))
+    (cond
+      [(> tier best-tier)
+       (set! best-tier tier)
+       (set! best-cost cost)
+       (set! best-av d-av)
+       (set! best-pt c)]
+      [(and (= tier best-tier) (>= tier 1) (< cost best-cost))
+       (set! best-cost cost)
+       (set! best-av d-av)
+       (set! best-pt c)]
+      [(and (= tier 0) (= best-tier 0) (> d-av best-av))
+       (set! best-av d-av)
+       (set! best-cost cost)
+       (set! best-pt c)]))
+  best-pt)
+
+(: extract-any-xy-pts (-> (Listof Any) (Listof (Pair Float Float))))
+(define (extract-any-xy-pts items)
+  (define rev : (Listof (Pair Float Float)) '())
+  (for ([it (in-list items)])
+    (define pt : (Option (Pair Float Float))
+      (cond
+        [(and (pair? it) (real? (car it)) (real? (cdr it)))
+         (cons (->float (car it)) (->float (cdr it)))]
+        [(and (pair? it) (pair? (cdr it)))
+         (let ([x0 (car it)]
+               [y0 (car (cdr it))])
+           (if (and (real? x0) (real? y0))
+               (cons (->float x0) (->float y0))
+               #f))]
+        [(and (hash? it) (real? (dyn-hash-ref it 'x #f)) (real? (dyn-hash-ref it 'y #f)))
+         (cons (u-x it) (u-y it))]
+        [else #f]))
+    (when (and pt
+               (not (for/or : Boolean ([q (in-list rev)])
+                      (< (dist2 (car pt) (cdr pt) (car q) (cdr q)) 10.0))))
+      (set! rev (cons pt rev))))
+  (reverse rev))
+
+(: active-close-clash-12sup? (-> (Listof Any) (Listof Any) Boolean))
+(define (active-close-clash-12sup? combat-allies armed-enemies)
+  (cond
+    [(or (null? combat-allies) (null? armed-enemies)) #f]
+    [else
+     (define-values (n sx sy)
+       (for/fold ([c : Integer 0] [ax : Float 0.0] [ay : Float 0.0])
+                 ([u (in-list combat-allies)])
+         (values (add1 c) (+ ax (u-x u)) (+ ay (u-y u)))))
+     (define acx (/ sx (->float (max 1 n))))
+     (define acy (/ sy (->float (max 1 n))))
+     (define close-sup
+       (for/fold ([s : Float 0.0]) ([e (in-list armed-enemies)])
+         (if (<= (dist2 acx acy (u-x e) (u-y e)) 24.0) ; pro-data: <=24.0t active close clash guard
+             (+ s (harass-unit-supply (u-type e)))
+             s)))
+     (>= close-sup 12.0)])) ; pro-data: >=12.0 enemy supply active clash block
+
+;; Typed companion planner for Out-of-Position Enemy Backstab (`harass-directive` output).
+(: plan-multitask-out-of-position-backstab
+   (->* ((Listof Any) (Listof Any))
+        (#:ally-ths (Listof Any)
+         #:enemy-ths (Listof Any)
+         #:enemy-base-pts (Listof (Pair Real Real))
+         #:enemy-main-x (Option Real)
+         #:enemy-main-y (Option Real)
+         #:frame Integer
+         #:ally-supply Real
+         #:under-home-attack? Boolean
+         #:last-backstab-frame Integer)
+        (Listof harass-directive)))
+(define (plan-multitask-out-of-position-backstab ally-units enemy-units
+                                                 #:ally-ths [ally-ths '()]
+                                                 #:enemy-ths [enemy-ths '()]
+                                                 #:enemy-base-pts [enemy-base-pts '()]
+                                                 #:enemy-main-x [emx #f]
+                                                 #:enemy-main-y [emy #f]
+                                                 #:frame [frame 0]
+                                                 #:ally-supply [ally-sup 0.0]
+                                                 #:under-home-attack? [home-atk? #f]
+                                                 #:last-backstab-frame [last-f -99999])
+  (cond
+    [(or home-atk?
+         (< frame OUT-OF-POSITION-BACKSTAB-ONSET-FRAMES)
+         (< (- frame last-f) OUT-OF-POSITION-BACKSTAB-REFRACTORY-FRAMES))
+     '()]
+    [else
+     (define eff-sup : Float
+       (if (> (->float ally-sup) 0.0)
+           (->float ally-sup)
+           (for/fold ([s : Float 0.0]) ([a (in-list ally-units)])
+             (if (and (u-alive? a) (not (u-structure? a)))
+                 (+ s (harass-unit-supply (u-type a)))
+                 s))))
+     (cond
+       [(< eff-sup 76.0) '()] ; pro-data: >=76.0 supply midgame backstab floor
+       [else
+        (define combat-allies : (Listof Any)
+          (for/list : (Listof Any)
+                    ([a (in-list ally-units)]
+                     #:when (and (> (u-tag a) 0)
+                                 (u-alive? a)
+                                 (not (u-structure? a))
+                                 (not (u-worker? (u-type a)))
+                                 (not (memq (u-type a) '(larva egg overlord observer overseer changeling adept-phase-shift)))))
+            a))
+        (define armed-enemies : (Listof Any)
+          (for/list : (Listof Any)
+                    ([e (in-list enemy-units)]
+                     #:when (and (u-alive? e)
+                                 (not (u-structure? e))
+                                 (not (u-worker? (u-type e)))
+                                 (not (memq (u-type e) '(larva egg overlord observer overseer changeling
+                                                         medivac warp-prism warp-prism-phasing adept-phase-shift)))))
+            e))
+        (cond
+          [(or (null? combat-allies)
+               (active-close-clash-12sup? combat-allies armed-enemies))
+           '()]
+          [else
+           (define ally-th-pts
+             (let ([explicit-aths (extract-any-xy-pts ally-ths)])
+               (if (pair? explicit-aths)
+                   explicit-aths
+                   (for/list : (Listof (Pair Float Float))
+                             ([a (in-list ally-units)]
+                              #:when (and (u-alive? a)
+                                          (memq (u-type a) '(nexus command-center orbital-command
+                                                             planetary-fortress hatchery lair hive))))
+                     (cons (u-x a) (u-y a))))))
+           (define raw-eb-pts
+             (extract-any-xy-pts
+              (append enemy-ths
+                      (for/list : (Listof Any) ([p (in-list enemy-base-pts)]) p))))
+           (define eb-pts : (Listof (Pair Float Float))
+             (cond
+               [(pair? raw-eb-pts) raw-eb-pts]
+               [(and emx emy) (list (cons (->float emx) (->float emy)))]
+               [else '()]))
+           (cond
+             [(null? eb-pts) '()]
+             [else
+              (define-values (acnt asx asy)
+                (for/fold ([c : Integer 0] [sx : Float 0.0] [sy : Float 0.0])
+                          ([u (in-list combat-allies)])
+                  (values (add1 c) (+ sx (u-x u)) (+ sy (u-y u)))))
+              (define acx (/ asx (->float (max 1 acnt))))
+              (define acy (/ asy (->float (max 1 acnt))))
+              (define em-pt : (Pair Float Float)
+                (if (and emx emy)
+                    (cons (->float emx) (->float emy))
+                    (car (sort eb-pts
+                               (lambda ([p1 : (Pair Float Float)] [p2 : (Pair Float Float)])
+                                 (> (dist2 acx acy (car p1) (cdr p1))
+                                    (dist2 acx acy (car p2) (cdr p2))))))))
+              (define-values (ecnt esx esy vis-esup)
+                (for/fold ([c : Integer 0] [sx : Float 0.0] [sy : Float 0.0] [sup : Float 0.0])
+                          ([e (in-list armed-enemies)])
+                  (values (add1 c) (+ sx (u-x e)) (+ sy (u-y e)) (+ sup (harass-unit-supply (u-type e))))))
+              (define ecx (if (> ecnt 0) (/ esx (->float ecnt)) (* 0.5 (+ acx (car em-pt)))))
+              (define ecy (if (> ecnt 0) (/ esy (->float ecnt)) (* 0.5 (+ acy (cdr em-pt)))))
+              (define outer-eb-pts
+                (let ([non-main
+                       (filter (lambda ([p : (Pair Float Float)])
+                                 (>= (dist2 (car p) (cdr p) (car em-pt) (cdr em-pt)) 12.0))
+                               eb-pts)])
+                  (if (pair? non-main) non-main eb-pts)))
+              (define away-outer
+                (filter (lambda ([p : (Pair Float Float)])
+                          (>= (dist2 ecx ecy (car p) (cdr p)) 30.0)) ; pro-data: >=30t backstab_enemy_away_tiles
+                        outer-eb-pts))
+              (define trig-oop? (and (>= vis-esup 14.0) (pair? away-outer))) ; pro-data: >=14.0 visible enemy army supply
+              (define trig-posture? (and (>= eff-sup 118.0) (>= (length ally-th-pts) 3))) ; pro-data: >=118.0 sup & >=3 THs
+              (cond
+                [(not (or trig-oop? trig-posture?)) '()]
+                [else
+                 (define pool (if (pair? away-outer) away-outer outer-eb-pts))
+                 (define best-b
+                   (car (sort pool
+                              (lambda ([a : (Pair Float Float)] [b : (Pair Float Float)])
+                                (> (+ (dist2 (car a) (cdr a) (car em-pt) (cdr em-pt))
+                                      (* 0.35 (dist2 (car a) (cdr a) ecx ecy)))
+                                   (+ (dist2 (car b) (cdr b) (car em-pt) (cdr em-pt))
+                                      (* 0.35 (dist2 (car b) (cdr b) ecx ecy))))))))
+                 (define bx (car best-b))
+                 (define by (cdr best-b))
+                 (define marine-cnt
+                   (for/sum : Integer ([u (in-list combat-allies)] #:when (eq? (u-type u) 'marine)) 1))
+                 (define allow-marines? (>= marine-cnt 18)) ; pro-data: peel Marines only when >=18 Marines exist
+                 (define eligible-raiders
+                   (for/list : (Listof (Pair Any Float))
+                             ([u (in-list combat-allies)]
+                              #:when (and (or (memq (u-type u) '(zergling zealot adept hellion))
+                                              (and allow-marines? (eq? (u-type u) 'marine)))
+                                          (not (eq? (dyn-hash-ref u 'burrowed #f) #t))
+                                          (not (for/or : Boolean ([e (in-list armed-enemies)])
+                                                 (<= (dist2 (u-x u) (u-y u) (u-x e) (u-y e)) 14.0)))))
+                     (cons u (/ (dist2 (u-x u) (u-y u) bx by)
+                                (harass-unit-speed (u-type u))))))
+                 (define sorted-raiders
+                   (sort eligible-raiders
+                         (lambda ([a : (Pair Any Float)] [b : (Pair Any Float)])
+                           (< (cdr a) (cdr b)))))
+                 (define target-sup (clamp-coord (* 0.09 eff-sup) 6.8 12.0)) ; pro-data: 6.0..12.0 supply raid pack
+                 (define-values (rev-picked acc-sup)
+                   (for/fold ([us : (Listof Any) '()] [sup : Float 0.0])
+                             ([pr (in-list sorted-raiders)])
+                     (define u (car pr))
+                     (define usup (harass-unit-supply (u-type u)))
+                     (cond
+                       [(>= sup target-sup) (values us sup)]
+                       [(> (+ sup usup) 12.0001) (values us sup)]
+                       [else (values (cons u us) (+ sup usup))])))
+                 (cond
+                   [(< acc-sup 6.0) '()]
+                   [else
+                    (define squad (reverse rev-picked))
+                    (define worker-tgt (find-nearest-worker bx by enemy-units 9.5))
+                    (for/list : (Listof harass-directive) ([u (in-list squad)])
+                      (define utag (u-tag u))
+                      (define ut (u-type u))
+                      (define ux (u-x u))
+                      (define uy (u-y u))
+                      (define d-tgt (dist2 ux uy bx by))
+                      (cond
+                        [(> d-tgt 20.0)
+                         (define wp (compute-lateral-edge-runby-waypoint ux uy bx by ecx ecy 20.0))
+                         (harass-directive utag ut 'move #f 16 0 (car wp) (cdr wp)
+                                           84.0 'out-of-position-backstab-flank-waypoint 'out-of-position-backstab)]
+                        [worker-tgt
+                         (harass-directive utag ut 'focus-fire #f 0 (u-tag worker-tgt)
+                                           (u-x worker-tgt) (u-y worker-tgt)
+                                           86.0 'out-of-position-backstab-workers 'out-of-position-backstab)]
+                        [else
+                         (harass-directive utag ut 'attack-pos #f 0 0 bx by
+                                           83.0 'out-of-position-backstab-strike 'out-of-position-backstab)]))])])])])])]))
+
+;; Dispatches `4-10` fast raiders (`zergling`/`hellion`/`zealot`/`adept` or `marine` when >=18 Marines)
+;; into the opposite exposed flank mineral line via off-axis `>= 20.0t` flank waypoints when enemy army
+;; moves out `> 22.0` tiles or air harass is active, morphing `4-6` forward Banelings out of vision (`14-18t`).
 (: plan-coordinated-runby-tactics
    (->* ((Listof Any) (Listof Any))
         (#:home-x Real
@@ -1757,6 +2083,24 @@
                                (not (u-structure? e))
                                (not (memq (u-type e) '(larva egg overlord observer overseer changeling)))))
           e)))
+  (define total-ally-marines : Integer
+    (for/sum : Integer ([a (in-list ally-units)]
+                        #:when (and (eq? (u-type a) 'marine) (> (u-tag a) 0) (u-alive? a)))
+      1))
+  (define allow-marine-runby? (>= total-ally-marines 18)) ; pro-data: peel Marines only when >=18 Marines exist
+  (define ally-combat-all : (Listof Any)
+    (if force-commit?
+        '()
+        (for/list : (Listof Any)
+                  ([a (in-list ally-units)]
+                   #:when (and (> (u-tag a) 0)
+                               (u-alive? a)
+                               (not (u-structure? a))
+                               (not (u-worker? (u-type a)))))
+          a)))
+  (define in-active-clash?
+    (and (not force-commit?)
+         (active-close-clash-12sup? ally-combat-all enemy-combat-units)))
   (define-values (rev-runby rcnt rev-air-harass has-ally-bnest?)
     (for/fold ([rs : (Listof Any) '()] [n : Integer 0] [as : (Listof Any) '()] [bn? : Boolean baneling-nest-ready?])
               ([a (in-list ally-units)])
@@ -1764,13 +2108,14 @@
       (cond
         [(and (eq? ut 'baneling-nest) (u-alive? a))
          (values rs n as #t)]
-        [(and (memq ut '(zergling hellion zealot))
+        [(and (or (memq ut '(zergling hellion zealot adept))
+                  (and allow-marine-runby? (eq? ut 'marine)))
               (> (u-tag a) 0)
               (u-alive? a)
               (or force-commit?
                   (let ([ax (u-x a)] [ay (u-y a)])
                     (not (for/or : Boolean ([ec (in-list enemy-combat-units)])
-                           (<= (dist2 ax ay (u-x ec) (u-y ec)) 10.0))))))
+                           (<= (dist2 ax ay (u-x ec) (u-y ec)) 14.0))))))
          (values (cons a rs) (add1 n) as bn?)]
         [(and (not force-commit?)
               (memq ut '(oracle raven banshee mutalisk medivac liberator overlord-transport warp-prism))
@@ -1778,7 +2123,7 @@
          (values rs n (cons a as) bn?)]
         [else (values rs n as bn?)])))
   (cond
-    [(< rcnt 4) '()]
+    [(or in-active-clash? (< rcnt 4)) '()]
     [else
      (define runby-units (reverse rev-runby))
      (define targets
@@ -1861,7 +2206,7 @@
                                utag ux uy
                                89.0 'runby-forward-morph-baneling-out-of-vision 'coordinated-runby)]
             [(and (> d-tgt 18.0) (> ecnt 0))
-             (define wp (compute-runby-flank-waypoint ux uy tx ty ecx ecy 20.0))
+             (define wp (compute-lateral-edge-runby-waypoint ux uy tx ty ecx ecy 20.0))
              (harass-directive utag ut 'attack-pos #f 0 0 (car wp) (cdr wp)
                                82.0 'coordinated-opposite-flank-runby-waypoint 'coordinated-runby)]
             [worker-tgt
@@ -3588,7 +3933,12 @@
              (values bane? wm? airh? adept? runby? ths))]
         [else (values bane? wm? airh? adept? runby? ths)])))
   ;; Precompute shared enemy base targets and ally base points lazily from extracted THs.
-  (define need-enemy-targets? (or a-has-adept? a-has-wm-runby? (>= a-runby-cnt 4) a-has-air-harass?))
+  (define need-enemy-targets?
+    (or a-has-adept?
+        a-has-wm-runby?
+        (>= a-runby-cnt 4)
+        a-has-air-harass?
+        (>= current-frame OUT-OF-POSITION-BACKSTAB-ONSET-FRAMES)))
   (define cached-enemy-targets : (Listof (Pair Float Float))
     (if need-enemy-targets?
         (infer-base-targets (reverse rev-enemy-ths) hx-f hy-f emx emy)
@@ -3647,6 +3997,32 @@
          '())
      (if (>= a-runby-cnt 4)
          (plan-coordinated-runby-tactics ally-units enemy-units #:home-x hx #:home-y hy #:enemy-main-x emx #:enemy-main-y emy #:enemy-targets cached-enemy-targets)
+         '())
+     (if (>= current-frame OUT-OF-POSITION-BACKSTAB-ONSET-FRAMES)
+         (begin
+           (when (< current-frame *last-oop-seen-frame*)
+             (set! *last-oop-backstab-frame* -99999))
+           (set! *last-oop-seen-frame* current-frame)
+           (let* ([home-under-atk?
+                   (for/or : Boolean ([e (in-list enemy-units)])
+                     (and (u-alive? e)
+                          (not (u-structure? e))
+                          (not (u-worker? (u-type e)))
+                          (for/or : Boolean ([ab (in-list cached-ally-bases)])
+                            (<= (dist2 (u-x e) (u-y e) (car ab) (cdr ab)) 20.0))))]
+                  [oop-dirs
+                   (plan-multitask-out-of-position-backstab
+                    ally-units enemy-units
+                    #:ally-ths (for/list : (Listof Any) ([ab (in-list cached-ally-bases)]) ab)
+                    #:enemy-ths (reverse rev-enemy-ths)
+                    #:enemy-base-pts (for/list : (Listof (Pair Real Real)) ([ep (in-list cached-enemy-targets)]) ep)
+                    #:enemy-main-x emx #:enemy-main-y emy
+                    #:frame current-frame
+                    #:under-home-attack? home-under-atk?
+                    #:last-backstab-frame *last-oop-backstab-frame*)])
+             (when (pair? oop-dirs)
+               (set! *last-oop-backstab-frame* current-frame))
+             oop-dirs))
          '())
      (if a-has-air-harass?
          (plan-air-worker-harass-tactics ally-units enemy-units #:home-x hx #:home-y hy #:enemy-main-x emx #:enemy-main-y emy #:enemy-targets cached-enemy-targets #:current-frame current-frame)

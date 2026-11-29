@@ -183,6 +183,16 @@
 (define OP-ECO-BEHIND-HORIZON-RATIO 0.82)    ; pro-data: <=0.82x map-resource deficit threshold
 (define OP-ECO-BEHIND-MIN-SUPPLY 180.0)      ; pro-data: >=180 supply anti-starvation floor
 (define OP-ECO-BEHIND-COMMIT-RATIO 0.92)     ; pro-data: >=0.92x EHP outer-base pressure threshold
+(define OP-VANGUARD-MIN-DIST-TO-TARGET 32.0) ; physics: >32t mid-map transit distance outside enemy base
+(define OP-VANGUARD-MIN-ALLY-SUPPLY 36.0)    ; pro-data: >=36 supply midgame army convergence floor
+(define OP-VANGUARD-COHESION-FLOOR 0.58)     ; pro-data: 58% vanguard cohesion floor before mid-map commit
+(define OP-VANGUARD-COHESION-RELEASE 0.66)   ; governor-param: 66% Schmitt-trigger release band preventing flip oscillation
+(define OP-VANGUARD-ENEMY-SCAN-RADIUS 26.0)  ; pro-data: 26t enemy contact horizon ahead of vanguard
+(define OP-VANGUARD-MIN-ENEMY-VAL 400.0)     ; pro-data: >=400 resource armed enemy force ahead of vanguard
+(define OP-VANGUARD-LOCAL-PARITY-CAP 0.85)   ; pro-data: <0.85x vanguard local deficit triggers convergence hold
+(define OP-VANGUARD-LOCAL-RELEASE-CAP 0.92)  ; governor-param: >=0.92x vanguard local parity releases convergence hold
+(define OP-VANGUARD-COMMIT-REFRACTORY-FRAMES (SC2-SECONDS->FRAMES 4.0)) ; governor-param: 4.0s post-release commit dwell (<=3 flips/15s)
+(define OP-VANGUARD-SAFE-STANDOFF 28.0)      ; physics: 28t safe mid-map convergence standoff outside enemy vanguard
 
 ;; LotV Faster-speed build/morph durations (seconds) for Tier-3 tech roots and power morphs.
 (define OP-T3-TECH-ROOT-DURATION-HT
@@ -442,6 +452,9 @@
 ;; Weak side-table on `tactical-op-state` tracking rolling 6s cost-loss attrition
 ;; (`#(samples prev-ally-tags prev-owm-dest latch-until prev-frame)`, zero struct ABI change).
 (define op-state-attrition-table (make-weak-hasheq))
+;; Weak side-table on `tactical-op-state` tracking mid-map vanguard convergence hysteresis
+;; (`#(latched? commit-refractory-until)`, zero struct ABI change).
+(define op-state-vanguard-conv-table (make-weak-hasheq))
 
 ;; =============================================================================
 ;; Structs
@@ -488,7 +501,8 @@
     (hash-remove! op-state-home-threat-table st)
     (hash-remove! op-state-def-muster-table st)
     (hash-remove! op-state-sh-cooldown-table st)
-    (hash-remove! op-state-attrition-table st)))
+    (hash-remove! op-state-attrition-table st)
+    (hash-remove! op-state-vanguard-conv-table st)))
 
 (define (tactical-op-state-defensive-muster-active? st)
   (and (tactical-op-state? st)
@@ -1928,6 +1942,149 @@
          (cons (exact->inexact (car choke-redirect-xy))
                (exact->inexact (cdr choke-redirect-xy)))))
 
+  ;; Mid-Map Vanguard Convergence signals: measure 22t mobile combat value cohesion around
+  ;; the ally combat centroid, forward vanguard 22t force, and visible enemies within 26t.
+  (define-values (mob-wx mob-wy mob-tot-val)
+    (for/fold ([wx 0.0] [wy 0.0] [tv 0.0]) ([u (in-list mobile-ally-combat)])
+      (define v (unit-res-val u))
+      (values (fl+ wx (fl* v (rec-x u bx)))
+              (fl+ wy (fl* v (rec-y u by)))
+              (fl+ tv v))))
+  (define ally-combat-cx
+    (if (fl> mob-tot-val 0.0) (fl/ mob-wx mob-tot-val) main-cx))
+  (define ally-combat-cy
+    (if (fl> mob-tot-val 0.0) (fl/ mob-wy mob-tot-val) main-cy))
+  (define centroid-22t-val
+    (if (fl> mob-tot-val 0.0)
+        (for/fold ([s 0.0]) ([u (in-list mobile-ally-combat)])
+          (if (fl<= (dist2d-fl (rec-x u 0.0) (rec-y u 0.0) ally-combat-cx ally-combat-cy)
+                    OP-LOCAL-CLASH-RADIUS) ; pro-data: 22t local clash force radius
+              (fl+ s (unit-res-val u))
+              s))
+        0.0))
+  (define main-cluster-22t-val
+    (if (and (pair? main-cluster) (fl> mob-tot-val 0.0))
+        (for/fold ([s 0.0]) ([u (in-list mobile-ally-combat)])
+          (if (fl<= (dist2d-fl (rec-x u 0.0) (rec-y u 0.0) main-cx main-cy)
+                    OP-LOCAL-CLASH-RADIUS)
+              (fl+ s (unit-res-val u))
+              s))
+        centroid-22t-val))
+  (define vanguard-cohesion-22t-ratio
+    (if (fl> mob-tot-val 0.0)
+        (flmin (fl/ centroid-22t-val mob-tot-val)
+               (fl/ main-cluster-22t-val mob-tot-val))
+        1.0))
+  (define push-target-x (if valid-redirect-pt (car valid-redirect-pt) ex0))
+  (define push-target-y (if valid-redirect-pt (cdr valid-redirect-pt) ey0))
+  (define dist-to-push-target
+    (dist2d-fl ally-combat-cx ally-combat-cy push-target-x push-target-y))
+  (define-values (vanguard-cx vanguard-cy vanguard-22t-val nearby-vanguard-enemies nearby-vanguard-enemy-val)
+    (if (and (pair? mobile-ally-combat) (pair? vis-enemy-combat))
+        (let* ([lead-u
+                (argmin (lambda (u)
+                          (define ux0 (rec-x u bx))
+                          (define uy0 (rec-y u by))
+                          (for/fold ([md (dist2d-fl ux0 uy0 push-target-x push-target-y)])
+                                    ([e (in-list vis-enemy-combat)])
+                            (flmin md (dist2d-fl ux0 uy0 (rec-x e ex0) (rec-y e ey0)))))
+                        mobile-ally-combat)]
+               [lx (rec-x lead-u ally-combat-cx)]
+               [ly (rec-y lead-u ally-combat-cy)]
+               [vg-seed
+                (let-values ([(swx swy sw)
+                              (for/fold ([wx 0.0] [wy 0.0] [tw 0.0]) ([u (in-list mobile-ally-combat)])
+                                (define ux0 (rec-x u lx))
+                                (define uy0 (rec-y u ly))
+                                (if (fl<= (dist2d-fl ux0 uy0 lx ly) 14.0)
+                                    (let ([v (unit-res-val u)])
+                                      (values (fl+ wx (fl* v ux0)) (fl+ wy (fl* v uy0)) (fl+ tw v)))
+                                    (values wx wy tw)))])
+                  (if (fl> sw 0.0)
+                      (cons (fl/ swx sw) (fl/ swy sw))
+                      (cons lx ly)))]
+               [vcx (car vg-seed)]
+               [vcy (cdr vg-seed)]
+               [vg-val
+                (for/fold ([s 0.0]) ([u (in-list mobile-ally-combat)])
+                  (if (fl<= (dist2d-fl (rec-x u 0.0) (rec-y u 0.0) vcx vcy)
+                            OP-LOCAL-CLASH-RADIUS)
+                      (fl+ s (unit-res-val u))
+                      s))]
+               [near-es
+                (for/list ([e (in-list vis-enemy-combat)]
+                           #:when (fl<= (dist2d-fl (rec-x e 9999.0) (rec-y e 9999.0) vcx vcy)
+                                        OP-VANGUARD-ENEMY-SCAN-RADIUS))
+                  e)]
+               [near-eval
+                (for/fold ([s 0.0]) ([e (in-list near-es)])
+                  (fl+ s (unit-res-val e)))])
+          (values vcx vcy vg-val near-es near-eval))
+        (values ally-combat-cx ally-combat-cy mob-tot-val '() 0.0)))
+  (define total-army-val-ratio
+    (if (fl> eff-enemy-threat-val 1.0)
+        (fl* (fl/ mob-tot-val eff-enemy-threat-val) upg-ratio-factor)
+        2.5))
+  (define non-crush-total-ratio?
+    (fl< (flmin ally-enemy-ehp-ratio total-army-val-ratio)
+         OP-T3-CONVERGENCE-CRUSH-RATIO))
+  (define total-army-would-commit?
+    (or critical-mass-fortified-bypass?
+        (fl<= eff-enemy-threat-val 200.0)
+        (fl>= total-army-val-ratio base-commit-thresh)))
+  (define vanguard-conv-eligible?
+    (and live-obs?
+         (not skip-build-order?)
+         (not cheese-committed?)
+         has-home-base?
+         (not enemy-main-cleared?)
+         (not decisive-victory?)
+         (not home-38t-under-attack?)
+         (not pullback-active?)
+         (not sh-cooldown-counter-push?)
+         (not t3-convergence-hold?)
+         (not split-map-anti-starvation-commit?)
+         (not split-map-eco-lead-hold?)
+         (not choke-hold-active?)
+         (not uphill-brake-active?)
+         (not waiting-for-spike?)
+         (not (and unanswered-air-siege-wall? (not critical-mass-fortified-bypass?)))
+         (not (and unanswered-ground-siege-wall?
+                   (not critical-mass-fortified-bypass?)
+                   (fl< eff-power-ratio 2.20)))
+         total-army-would-commit?
+         non-crush-total-ratio?
+         (fl> dist-to-push-target OP-VANGUARD-MIN-DIST-TO-TARGET)
+         (fl>= eff-ally-supply OP-VANGUARD-MIN-ALLY-SUPPLY)
+         (fl>= nearby-vanguard-enemy-val OP-VANGUARD-MIN-ENEMY-VAL)))
+  (define vanguard-cohesion-converge?
+    (cond
+      [(not (tactical-op-state? op-state))
+       (and vanguard-conv-eligible?
+            (fl< vanguard-cohesion-22t-ratio OP-VANGUARD-COHESION-FLOOR) ; pro-data: 58% vanguard cohesion floor before mid-map commit
+            (fl< vanguard-22t-val (fl* OP-VANGUARD-LOCAL-PARITY-CAP nearby-vanguard-enemy-val)))]
+      [else
+       (define prev-vc (hash-ref op-state-vanguard-conv-table op-state #f))
+       (define prev-latched? (and (vector? prev-vc) (vector-ref prev-vc 0)))
+       (define prev-refrac-until (if (vector? prev-vc) (vector-ref prev-vc 1) -99999))
+       (define in-commit-refrac? (< cur-frame prev-refrac-until))
+       (define hold-now?
+         (and vanguard-conv-eligible?
+              (if prev-latched?
+                  (and (fl< vanguard-cohesion-22t-ratio OP-VANGUARD-COHESION-RELEASE)
+                       (fl< vanguard-22t-val
+                            (fl* OP-VANGUARD-LOCAL-RELEASE-CAP nearby-vanguard-enemy-val)))
+                  (and (not in-commit-refrac?)
+                       (fl< vanguard-cohesion-22t-ratio OP-VANGUARD-COHESION-FLOOR)
+                       (fl< vanguard-22t-val
+                            (fl* OP-VANGUARD-LOCAL-PARITY-CAP nearby-vanguard-enemy-val))))))
+       (define next-refrac
+         (if (and prev-latched? (not hold-now?))
+             (+ cur-frame OP-VANGUARD-COMMIT-REFRACTORY-FRAMES)
+             prev-refrac-until))
+       (hash-set! op-state-vanguard-conv-table op-state (vector hold-now? next-refrac))
+       hold-now?]))
+
   ;; Safe regroup / pre-arc anchor points (prefer active-mining spine anchor when older home bases mine out)
   (define default-regroup-pt
     (cond
@@ -2012,6 +2169,7 @@
            (and (not own-territory-or-recent-home?)
                 (pair? local-enemy-cluster)
                 (not split-map-anti-starvation-commit?)
+                (not vanguard-cohesion-converge?)
                 (fl< eff-power-ratio retreat-thresh)))
        (cons 'retreat-regroup
              (cond
@@ -2061,6 +2219,10 @@
       ;; 6. Imminent upgrade/tech timing spike (`<= 25s`)
       [waiting-for-spike?
        (cons 'pre-arc-hold 'timing-spike-hold)]
+      ;; 6b. Mid-map vanguard convergence gate (< 58% within 22t of ally combat centroid
+      ;;     while visible enemies >= 400 val lie within 26t of an under-strength vanguard)
+      [vanguard-cohesion-converge?
+       (cons 'regroup-stage 'vanguard-cohesion-converge)]
       ;; 7. Dispersed army link-up before crossing the map
       [dispersed-army?
        (cons 'regroup-stage 'cohesion-link-up)]
@@ -2238,10 +2400,49 @@
               safe-pt
               default-regroup-pt))
         default-regroup-pt))
-  (define eff-pre-arc-anchor-pt
-    (if unanswered-ground-siege-hold?
-        ground-siege-contain-pt
+  (define vanguard-converge-anchor-pt
+    (if (and (eq? final-mode 'regroup-stage)
+             (eq? final-rationale 'vanguard-cohesion-converge)
+             (pair? nearby-vanguard-enemies))
+        (let* ([rgx (car default-regroup-pt)]
+               [rgy (cdr default-regroup-pt)]
+               [en-cnt (exact->inexact (length nearby-vanguard-enemies))]
+               [ecx (fl/ (for/fold ([s 0.0]) ([e (in-list nearby-vanguard-enemies)])
+                           (fl+ s (rec-x e ex0)))
+                         en-cnt)]
+               [ecy (fl/ (for/fold ([s 0.0]) ([e (in-list nearby-vanguard-enemies)])
+                           (fl+ s (rec-y e ey0)))
+                         en-cnt)]
+               [vx (fl- rgx ecx)]
+               [vy (fl- rgy ecy)]
+               [vd (flmax 1.0 (dist2d-fl rgx rgy ecx ecy))]
+               [ux (fl/ vx vd)]
+               [uy (fl/ vy vd)]
+               [safe-pt
+                (let loop ([ax ally-combat-cx] [ay ally-combat-cy] [step 0])
+                  (define min-d
+                    (for/fold ([md +inf.0]) ([e (in-list nearby-vanguard-enemies)])
+                      (flmin md (dist2d-fl ax ay (rec-x e ex0) (rec-y e ey0)))))
+                  (cond
+                    [(or (fl>= min-d OP-VANGUARD-SAFE-STANDOFF) (>= step 4))
+                     (cons ax ay)]
+                    [else
+                     (define push (fl+ (fl- OP-VANGUARD-SAFE-STANDOFF min-d) 1.0))
+                     (loop (fl+ ax (fl* push ux)) (fl+ ay (fl* push uy)) (add1 step))]))]
+               [sx (car safe-pt)]
+               [sy (cdr safe-pt)])
+          (if (or (not (procedure? pathable-fn))
+                  (pathable-fn sx sy))
+              safe-pt
+              default-regroup-pt))
         default-regroup-pt))
+  (define eff-pre-arc-anchor-pt
+    (cond
+      [unanswered-ground-siege-hold? ground-siege-contain-pt]
+      [(and (eq? final-mode 'regroup-stage)
+            (eq? final-rationale 'vanguard-cohesion-converge))
+       vanguard-converge-anchor-pt]
+      [else default-regroup-pt]))
   (define should-engage-local?
     (or cheese-committed?
         (and (not locust-kite-any?)

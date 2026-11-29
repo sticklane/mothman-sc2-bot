@@ -387,7 +387,8 @@
          #:race [race 'Terran]
          #:min-base-half-deplete-sec [min-half-deplete-sec +inf.0]
          #:expiring-base-count [expiring-bases 0]
-         #:depleting-bases [depleting-bases 0])
+         #:depleting-bases [depleting-bases 0]
+         #:post-pressure-rebound? [post-pressure-rebound? #f])
   (define p (exact->inexact raw-prio))
   (define lead-sec (race-townhall-half-deplete-lead-sec race))
   (define mh-sec
@@ -396,6 +397,7 @@
     (or (and (>= mh-sec 0.0) (<= mh-sec lead-sec))
         (and (= mh-sec +inf.0) (real? expiring-bases) (> expiring-bases 0))))
   (cond
+    [post-pressure-rebound? (max p 565.0)]
     [half-deplete-due? (max p SC2-ENDGAME-HALF-DEPLETE-EXPAND-PRIO)]
     [(and (real? depleting-bases) (> depleting-bases 0)) (max p 476.0)]
     [else p]))
@@ -666,16 +668,24 @@
   (define need-more-prod?
     (and (> m-rate-min (* 1.15 (max 250.0 m-drain-min)))
          (>= cur-min 150))) ; physics: 1 production facility cost (Rax/Gateway = 150M)
+  (define plan-vespene-ramp-5-6?
+    (and (macro-game-plan? plan)
+         (>= (macro-game-plan-target-gas-geysers plan) 6)
+         (< total-geysers 6)
+         (>= cur-min-fl 150.0) ; physics: 2x geyser mineral floor (150M)
+         (< cur-gas-fl 350.0))) ; governor-param: suppress 5th-6th gas ramp when floating >=350G
   (define need-more-gas?
-    (and (> actual-facility-g-demand (* 1.15 (max 60.0 g-rate-min)))
-         (< total-geysers (* 2 (max 1 total-bases)))
-         (>= workers 15) ; physics: minimum 1-base worker count before extra geyser
-         (< cur-gas-fl (max one-geyser-min-gas (+ (exact->inexact active-escrow-gas-floor)
-                                                  (exact->inexact fwd-g-res))))
-         (not gas-rich-min-starved?)))
+    (or plan-vespene-ramp-5-6?
+        (and (> actual-facility-g-demand (* 1.15 (max 60.0 g-rate-min)))
+             (< total-geysers (* 2 (max 1 total-bases)))
+             (>= workers 15) ; physics: minimum 1-base worker count before extra geyser
+             (< cur-gas-fl (max one-geyser-min-gas (+ (exact->inexact active-escrow-gas-floor)
+                                                      (exact->inexact fwd-g-res))))
+             (not gas-rich-min-starved?))))
   (define sat-ratio (/ (exact->inexact (max 0 workers))
                        (exact->inexact (max 1 (* 16 (max 1 active-bases))))))
   (define target-bases (if (macro-game-plan? plan) (macro-game-plan-target-bases plan) 2))
+  (define plan-exp-urgency (if (macro-game-plan? plan) (macro-game-plan-expand-urgency plan) 0.0))
   (define army-def? (and (macro-game-plan? plan) (macro-game-plan-army-deficit? plan)))
   (define cheese-on? (and (macro-game-plan? plan) (macro-game-plan-cheese-active? plan)))
   ;; Pure downward L1 + L1.5 -> L2 Geometric Map-Pin Expansion Unlock:
@@ -683,7 +693,9 @@
   ;; zero enemy near our THs within 38t, and `ally/owm-army >= 0.85`), unlock expansions
   ;; at `0.72` saturation and bypass minor `army-def?` suppression!
   (define map-pin-active? (owm-offensive-map-pin? fp owm))
-  (define exp-sat-thresh (if map-pin-active? 0.72 0.85))
+  (define post-hold-rebound-exp?
+    (and (= active-bases 2) (= total-bases 2) (>= target-bases 3) (>= plan-exp-urgency 1.2)))
+  (define exp-sat-thresh (if (or map-pin-active? post-hold-rebound-exp?) 0.68 0.85))
   (define mh-sec
     (if (real? min-half-deplete-sec) (exact->inexact min-half-deplete-sec) +inf.0))
   (define half-deplete-imminent?
@@ -695,7 +707,7 @@
              (> depleting-bases 0)
              half-deplete-imminent?
              (and (> target-bases total-bases)
-                  (or (not army-def?) map-pin-active?)))))
+                  (or (not army-def?) map-pin-active? post-hold-rebound-exp?)))))
 
   (escrow-flow-report
    m-rate-min g-rate-min m-drain-min g-drain-min

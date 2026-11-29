@@ -40,6 +40,8 @@
                   SC2-DUAL-CAP-TECH-BUILDINGS)
          "plan/macro-ability-policy.rkt"
          "plan/worker-saturation-policy.rkt"
+         (only-in "tactics/order-ledger.rkt"
+                  order-ledger-redundant-p2-reissue?)
          "tactics/mode-and-stealth-safety.rkt")
 
 (provide
@@ -5457,7 +5459,16 @@
 (define (pro-camera-jump-cmd? cmd)
   (and (sc2-raw-camera-move? cmd)
        (not (not (hash-ref SC2-PRO-CAM-JUMP-CMDS cmd #f)))))
+(define SC2-TRANSLATED-CAM-CMDS (make-weak-hasheq))
+(define (mark-translated-camera-cmd! cmd)
+  (when (sc2-raw-camera-move? cmd)
+    (hash-set! SC2-TRANSLATED-CAM-CMDS cmd #t))
+  cmd)
+(define (translated-camera-cmd? cmd)
+  (and (sc2-raw-camera-move? cmd)
+       (eq? (hash-ref SC2-TRANSLATED-CAM-CMDS cmd #f) #t)))
 (define SC2-CMD-FRAMING-CAM (make-weak-hasheq))
+(define SC2-FRAMING-CAM-AUTO-LINKED (make-weak-hasheq))
 
 ;; Structural 3-Base Proxy Invariant:
 ;; An observed enemy building is a proxy iff it is a real structure (excluding creep tumors / traps / turrets)
@@ -13383,8 +13394,12 @@
        (if (<= (pt-dist fx fy bx by) 16.0)
            (values bx by #t)
            (values fx fy #f))]))
+  (define step-explicit-pro-cam? #f)
+  (define suppress-auto-framing-cam? #f)
   (define (maybe-emit-framing-cam-before! cmd)
-    (when (sc2-raw-unit-command? cmd)
+    (when (and (sc2-raw-unit-command? cmd)
+               (not suppress-auto-framing-cam?)
+               (not step-explicit-pro-cam?))
       (define ab (sc2-raw-unit-command-ability-id cmd))
       (define macro-ab?
         (memv ab '(314 556 558 1216 1218 1450 1452 1518 1520 1768 3678 3679)))
@@ -13444,7 +13459,9 @@
                   (pt-dist fx fy (unbox SC2-GOV-LAST-CAM-X) (unbox SC2-GOV-LAST-CAM-Y))
                   (pt-dist fx fy ref-cam-x ref-cam-y)))
             (define cam-cmd
-              (mark-framing-camera-cmd! (sc2-raw-camera-move fx fy 0.0) jump-from-gov))
+              (mark-translated-camera-cmd!
+               (mark-framing-camera-cmd! (sc2-raw-camera-move fx fy 0.0) jump-from-gov)))
+            (hash-set! SC2-FRAMING-CAM-AUTO-LINKED cam-cmd #t)
             (hash-set! SC2-CMD-FRAMING-CAM cmd cam-cmd)
             (set! last-cam-pt (cons fx fy))
             (set-box! SC2-TRANS-LAST-CAM-X fx)
@@ -14375,15 +14392,15 @@
                (or (not last-cam-pt)
                    (> (pt-dist cx cy (car last-cam-pt) (cdr last-cam-pt)) step-dedup-r)))
       (define est-jump (or gov-dist obs-dist 99.0))
-      (define crisis-jump?
-        (or (eq? kind 'crisis)
-            (and (eq? kind 'minimap) (> est-jump 14.0))))
+      (define crisis-jump? (eq? kind 'crisis))
       (define cam-cmd
-        (mark-pro-camera-jump-cmd!
-         (sc2-raw-camera-move cx cy 0.0)
-         est-jump
-         #:base-snapped? (or base-snapped? (eq? kind 'bookmark))
-         #:crisis? crisis-jump?))
+        (mark-translated-camera-cmd!
+         (mark-pro-camera-jump-cmd!
+          (sc2-raw-camera-move cx cy 0.0)
+          est-jump
+          #:base-snapped? (or base-snapped? (eq? kind 'bookmark))
+          #:crisis? crisis-jump?)))
+      (set! step-explicit-pro-cam? #t)
       (set! last-cam-pt (cons cx cy))
       (set-box! SC2-TRANS-LAST-CAM-X cx)
       (set-box! SC2-TRANS-LAST-CAM-Y cy)
@@ -21065,7 +21082,9 @@
        (define cam-kind
          (cond
            [(memq zone '(crisis base-defense under-attack emergency-defense defense-alert)) 'crisis]
-           [(memq zone '(minimap-jump battle combat active-front harass drop active-army-front)) 'minimap]
+           [(memq zone '(minimap-jump battle combat active-front harass drop
+                         active-army-front outer-mining-townhall active-harass-squad))
+            'minimap]
            [else 'routine]))
        (emit-camera-move! raw-x raw-y #:kind cam-kind)]
       [(list 'camera-focus raw-x raw-y)
@@ -21240,6 +21259,7 @@
           (emit! (sc2-raw-unit-command 23
                                        (sc2-point2d (sc2-point3d-x fl-ep) (sc2-point3d-y fl-ep))
                                        0 (list (sc2-unit-tag fl-u)) #f)))))
+    (set! suppress-auto-framing-cam? (not base-threat))
     (cond
       [base-threat
        (define ep (sc2-unit-pos base-threat))
@@ -21513,14 +21533,22 @@
     (if (real? burst-cap)
         (exact->inexact burst-cap)
         (max 8.0 (* damper-rate (/ 5.0 60.0)))))
-  (wire-apm-governor damper-rate
-                     cap-apm
-                     eff-burst
-                     eff-burst
-                     -1
-                     -1000
+  (define g
+    (wire-apm-governor damper-rate
+                       cap-apm
+                       eff-burst
+                       eff-burst
+                       -1
+                       -1000
+                       #f
+                       '()))
+  (hash-set! SC2-GOV-CAM-STATE
+             g
+             (vector #f
                      #f
-                     '()))
+                     (and (real? max-apm) #t)
+                     #f))
+  g)
 
 (define (wire-cmd-priority-tier cmd)
   (define (ab-tier ab)
@@ -21573,6 +21601,8 @@
 ;; Per-governor weak state tables (zero struct ABI change, auto-reset on frame rewind)
 (define SC2-GOV-LAST-CLASS-LOOP (make-weak-hasheq))   ; gov -> #(p1-macro p1-train p2-combat p3-harvest)
 (define SC2-GOV-UNIT-REFRACTORY (make-weak-hasheq))   ; gov -> hash of (unit-tag . ab-class) -> (loop . tgt-sig)
+(define SC2-GOV-LAST-P2-UNIT-CMD (make-weak-hasheq))  ; gov -> hasheqv of tag -> #(ab target-tag x y loop)
+(define SC2-GOV-CAM-STATE (make-weak-hasheq))         ; gov -> #(last-cx last-cy pro-mode? custom-dwell)
 (define SC2-GOV-UNCHANGED-REPEAT (make-weak-hasheq))  ; gov -> hash of (ab . stags) -> #(streak loop obs-sig)
 (define SC2-GOV-HIGH-EMA (make-weak-hasheq))          ; gov -> #(mu-high var-high last-loop high-ev-list)
 (define SC2-GOV-APM-DROP-STATS (make-weak-hasheq))
@@ -21709,13 +21739,28 @@
     (set-wire-apm-governor-rolling-events! gov '())
     (set-box! SC2-GOV-LAST-CAM-X #f)
     (set-box! SC2-GOV-LAST-CAM-Y #f)
+    (let ([cs (hash-ref SC2-GOV-CAM-STATE gov #f)])
+      (when cs
+        (vector-set! cs 0 #f)
+        (vector-set! cs 1 #f)))
     (hash-set! SC2-GOV-LAST-CLASS-LOOP gov (vector -1000 -1000 -1000 -1000))
     (hash-set! SC2-GOV-UNIT-REFRACTORY gov (make-hash))
+    (hash-set! SC2-GOV-LAST-P2-UNIT-CMD gov (make-hasheqv))
     (hash-set! SC2-GOV-UNCHANGED-REPEAT gov (make-hash))
     (hash-set! SC2-GOV-HIGH-EMA gov (vector 0.0 0.0 -1 '()))
     (hash-remove! SC2-GOV-APM-DROP-STATS gov))
   (define cap-apm (wire-apm-governor-hard-cap-apm gov))
   (define damper-rate (wire-apm-governor-target-apm gov))
+  (define last-p2-unit-cmd
+    (or (hash-ref SC2-GOV-LAST-P2-UNIT-CMD gov #f)
+        (let ([ht (make-hasheqv)])
+          (hash-set! SC2-GOV-LAST-P2-UNIT-CMD gov ht)
+          ht)))
+  (define gov-cam-st
+    (or (hash-ref SC2-GOV-CAM-STATE gov #f)
+        (let ([v (vector #f #f #f #f)])
+          (hash-set! SC2-GOV-CAM-STATE gov v)
+          v)))
   (define class-loops
     (or (hash-ref SC2-GOV-LAST-CLASS-LOOP gov #f)
         (let ([v (vector -1000 -1000 -1000 -1000)])
@@ -21804,19 +21849,28 @@
   ;; ===========================================================================
   (define (cam-cmd-cooldown-ok? c)
     (define dloop (- cur-loop (wire-apm-governor-last-cam-loop gov)))
-    (define gov-cx (unbox SC2-GOV-LAST-CAM-X))
-    (define gov-cy (unbox SC2-GOV-LAST-CAM-Y))
+    (define gov-cx (vector-ref gov-cam-st 0))
+    (define gov-cy (vector-ref gov-cam-st 1))
     (define has-gov-cam? (and (>= (wire-apm-governor-last-cam-loop gov) 0)
                               (real? gov-cx)
                               (real? gov-cy)))
+    (define cam-dx
+      (and has-gov-cam?
+           (- (exact->inexact (sc2-raw-camera-move-x c)) (exact->inexact gov-cx))))
+    (define cam-dy
+      (and has-gov-cam?
+           (- (exact->inexact (sc2-raw-camera-move-y c)) (exact->inexact gov-cy))))
+    (define cam-dist-sq
+      (and has-gov-cam?
+           (+ (* cam-dx cam-dx) (* cam-dy cam-dy))))
+    (define micro-pan-suppress?
+      (and (> cur-loop 0)
+           has-gov-cam?
+           (<= cam-dist-sq 36.0))) ; physics: <=6t camera pan stays on same SC2 screen
     (define pro-meta (hash-ref SC2-PRO-CAM-JUMP-CMDS c #f))
     (define jump-dist
       (cond
-        [has-gov-cam?
-         (pt-dist (sc2-raw-camera-move-x c)
-                  (sc2-raw-camera-move-y c)
-                  gov-cx
-                  gov-cy)]
+        [has-gov-cam? (sqrt cam-dist-sq)]
         [(real? (hash-ref SC2-FRAMING-CAMERA-CMDS c #f))
          (hash-ref SC2-FRAMING-CAMERA-CMDS c)]
         [(and (vector? pro-meta) (real? (vector-ref pro-meta 2)))
@@ -21829,13 +21883,24 @@
            pro-meta
            (not base-snap?)
            (<= jump-dist SC2-CAMERA-MOVE-DEDUP-DIST)))
+    (define pro-cadence-cam-mode?
+      (and (> cur-loop 0)
+           (or (vector-ref gov-cam-st 2)
+               (translated-camera-cmd? c)
+               (and (sc2-observation? _obs)
+                    (= (sc2-observation-game-loop _obs) cur-loop)))))
     (define needed-cd
-      (cond
-        [(and (framing-camera-cmd? c) (> jump-dist 14.0)) 6]
-        [(and crisis-jump? (> jump-dist 14.0)) 6]
-        [(or (framing-camera-cmd? c) pro-meta) 18]
-        [else 28]))
-    (and (not short-non-base-scroll?)
+      (if pro-cadence-cam-mode?
+          (if (or (framing-camera-cmd? c) crisis-jump?)
+              16 ; pro-data: 16f ~0.71s crisis/framing camera minimum dwell
+              (or (vector-ref gov-cam-st 3) 36)) ; pro-data: 36f ~37 SPM pro screen-shift cadence
+          (cond
+            [(and (framing-camera-cmd? c) (> jump-dist 14.0)) 6]
+            [(and crisis-jump? (> jump-dist 14.0)) 6]
+            [(or (framing-camera-cmd? c) pro-meta) 18]
+            [else 28])))
+    (and (not micro-pan-suppress?)
+         (not short-non-base-scroll?)
          (>= dloop needed-cd)))
 
   (define obs-minerals
@@ -21847,22 +21912,13 @@
     (and (real? obs-minerals) (< obs-minerals 5))) ; physics: SC2 rejects SCV repair with <5 minerals
 
   (define raw-cmd-list (if (list? raw-cmds) raw-cmds '()))
-  (define has-allowed-framing-cam?
-    (for/or ([c (in-list raw-cmd-list)])
-      (and (framing-camera-cmd? c) (cam-cmd-cooldown-ok? c))))
-  (define cam-seen? #f)
   (define filtered0
     (for/list ([c (in-list raw-cmd-list)]
                #:when (cond
                         [(sc2-ui-control-group? c) #f]
                         [(sc2-chat-action? c) #t]
                         [(sc2-raw-camera-move? c)
-                         (define framing? (framing-camera-cmd? c))
-                         (if (and (not cam-seen?)
-                                  (cam-cmd-cooldown-ok? c)
-                                  (or framing? (not has-allowed-framing-cam?)))
-                             (begin (set! cam-seen? #t) #t)
-                             #f)]
+                         (cam-cmd-cooldown-ok? c)]
                         [(sc2-raw-unit-command? c)
                          (and (pair? (sc2-raw-unit-command-unit-tags c))
                               (not (and low-mineral-suppress-repair?
@@ -21919,6 +21975,7 @@
                   (and (real? hp) (real? hp-max)
                        (> hp 0.0) (> hp-max 0.0) (< hp hp-max)))))))
 
+  (define p2-obs-u-by-tag #f)
   (define filtered-noops
     (if (and (sc2-observation? _obs)
              (list? (sc2-observation-units _obs))
@@ -21941,7 +21998,8 @@
                       #:when (and (sc2-unit? u)
                                   (set-member? check-tags (sc2-unit-tag u))))
                   (hash-set! obs-u-by-tag (sc2-unit-tag u) u))
-                (define (unit-already-has-order? u ab tp tu)
+                (set! p2-obs-u-by-tag obs-u-by-tag)
+                (define (unit-already-has-order? u ab tp tu [urgent? #f])
                   (cond
                     [(= ab 556) (= (sc2-unit-unit-type u) 47)]
                     [(= ab 558) (= (sc2-unit-unit-type u) 19)]
@@ -21978,7 +22036,8 @@
                                           [oy (any-point-y o-tp)])
                                       (and (rational? tx) (rational? ty)
                                            (rational? ox) (rational? oy)
-                                           (<= (pt-dist tx ty ox oy) 1.0))))]
+                                           (<= (pt-dist tx ty ox oy)
+                                               (if (or (= ab 17) urgent?) 1.0 0.75)))))] ; physics: 0.75t sub-tile jitter threshold
                               [else #f])))]))
                 (for/fold ([acc '()] #:result (reverse acc)) ([c (in-list filtered0)])
                   (cond
@@ -21989,11 +22048,12 @@
                      (define ab (sc2-raw-unit-command-ability-id c))
                      (define tp (sc2-raw-unit-command-target-pos c))
                      (define tu (sc2-raw-unit-command-target-unit-tag c))
+                     (define urg? (urgent-survival-cmd? c))
                      (define orig-tags (sc2-raw-unit-command-unit-tags c))
                      (define kept-tags
                        (filter (lambda (t)
                                  (define u (hash-ref obs-u-by-tag t #f))
-                                 (not (and u (unit-already-has-order? u ab tp tu))))
+                                 (not (and u (unit-already-has-order? u ab tp tu urg?))))
                                orig-tags))
                      (cond
                        [(null? kept-tags) acc]
@@ -22002,8 +22062,72 @@
                     [else (cons c acc)])))))
         filtered0))
 
+  ;; Stage 1a-p2: O(1) sub-tile P2 move/attack redundant re-issue pruning across advancing frames.
+  (define filtered-p2-dedup
+    (if (and (> cur-loop 0) (> (hash-count last-p2-unit-cmd) 0))
+        (for/fold ([acc '()] #:result (reverse acc)) ([c (in-list filtered-noops)])
+          (cond
+            [(and (sc2-raw-unit-command? c)
+                  (not (sc2-raw-unit-command-queue? c))
+                  (not (urgent-survival-cmd? c))
+                  (not (macro-econ-cmd? c))
+                  (memv (sc2-raw-unit-command-ability-id c) '(16 23))
+                  (= (wire-cmd-priority-tier c) 2))
+             (define ab (sc2-raw-unit-command-ability-id c))
+             (define raw-tu (sc2-raw-unit-command-target-unit-tag c))
+             (define tu (if (and (exact-integer? raw-tu) (> raw-tu 0)) raw-tu 0))
+             (define tp (sc2-raw-unit-command-target-pos c))
+             (define tx (and (any-point? tp) (rational? (any-point-x tp)) (exact->inexact (any-point-x tp))))
+             (define ty (and (any-point? tp) (rational? (any-point-y tp)) (exact->inexact (any-point-y tp))))
+             (define orig-tags (sc2-raw-unit-command-unit-tags c))
+             (define kept-tags
+               (filter (lambda (t)
+                         (define ou (and p2-obs-u-by-tag (hash-ref p2-obs-u-by-tag t #f)))
+                         (or (and ou (null? (sc2-unit-orders ou)))
+                             (not (order-ledger-redundant-p2-reissue?
+                                   last-p2-unit-cmd t ab tu tx ty cur-loop)))) ; physics: <=8f ~0.36s inter-step duplicate window
+                       orig-tags))
+             (cond
+               [(null? kept-tags) acc]
+               [(= (length kept-tags) (length orig-tags)) (cons c acc)]
+               [else (cons (clone-trimmed-cmd c kept-tags) acc)])]
+            [else (cons c acc)]))
+        filtered-noops))
+
+  ;; Drop auto-generated framing camera moves orphaned by unit-command pruning, then keep at most 1 camera move
+  (define live-fcam-ht #f)
+  (for ([c (in-list filtered-p2-dedup)]
+        #:when (sc2-raw-unit-command? c))
+    (define fc (hash-ref SC2-CMD-FRAMING-CAM c #f))
+    (when fc
+      (unless live-fcam-ht (set! live-fcam-ht (make-hasheq)))
+      (hash-set! live-fcam-ht fc #t)))
+  (define (non-orphan-cam? c)
+    (or (not (hash-ref SC2-FRAMING-CAM-AUTO-LINKED c #f))
+        (and live-fcam-ht (hash-ref live-fcam-ht c #f))))
+  (define has-allowed-framing-cam?
+    (for/or ([c (in-list filtered-p2-dedup)])
+      (and (framing-camera-cmd? c) (non-orphan-cam? c))))
+  (define has-allowed-pro-cam?
+    (and (not has-allowed-framing-cam?)
+         (for/or ([c (in-list filtered-p2-dedup)])
+           (pro-camera-jump-cmd? c))))
+  (define cam-seen? #f)
+  (define filtered-cam-clean
+    (for/list ([c (in-list filtered-p2-dedup)]
+               #:when (if (sc2-raw-camera-move? c)
+                          (and (not cam-seen?)
+                               (non-orphan-cam? c)
+                               (cond
+                                 [has-allowed-framing-cam? (framing-camera-cmd? c)]
+                                 [has-allowed-pro-cam? (pro-camera-jump-cmd? c)]
+                                 [else #t])
+                               (begin (set! cam-seen? #t) #t))
+                          #t))
+      c))
+
   (define coalesced0
-    (coalesce-sc2-raw-commands filtered-noops
+    (coalesce-sc2-raw-commands filtered-cam-clean
                                SC2-WIRE-COALESCABLE-ABILITIES
                                chunk-tag-list
                                #:quantize-move-grid (and (>= cap-apm 500.0) 1.0)))
@@ -22022,7 +22146,8 @@
          [(= ab 386)
           (values 'heal 12 (sc2-raw-unit-command-target-unit-tag c))]
          [(and (not (sc2-raw-unit-command-queue? c))
-               (memv ab '(16 17 18 23)))
+               (or (memv ab '(17 18))
+                   (and (urgent-survival-cmd? c) (memv ab '(16 23)))))
           (define tp (sc2-raw-unit-command-target-pos c))
           (define tu (sc2-raw-unit-command-target-unit-tag c))
           (define tgt-sig
@@ -22421,6 +22546,7 @@
   (define p1-damper-bypass-cnt 0)
   (define p2-stale-bypass-cnt 0)
   (define urgent-23-bypass-cnt 0)
+  (define cam-damper-bypass-cnt 0)
   (define (record-step-apm-fail! cmd reason)
     (unless apm-fail-ht (set! apm-fail-ht (make-hasheq)))
     (hash-set! apm-fail-ht cmd reason))
@@ -22473,9 +22599,22 @@
       (define ev-cost best-cost)
       (define cost-fl (exact->inexact ev-cost))
       (define r-high-now (min cap-apm (max (exact->inexact rem-q-high) ema-reserve)))
+      (define due-pro-cam?
+        (and (sc2-raw-camera-move? chosen)
+             (> cur-loop 0)
+             (or (framing-camera-cmd? chosen)
+                 (pro-camera-jump-cmd? chosen)
+                 (vector-ref gov-cam-st 2))
+             (let ([pm (hash-ref SC2-PRO-CAM-JUMP-CMDS chosen #f)])
+               (>= dt-cam
+                   (if (or (framing-camera-cmd? chosen)
+                           (and (vector? pm) (vector-ref pm 1)))
+                       16.0
+                       36.0))))) ; pro-data: 36f ~37 SPM pro screen-shift cadence
       (define req-reserve
         (cond
           [high? 0.0]
+          [due-pro-cam? (exact->inexact rem-q-high)]
           [urgent-23-16?
            (* r-high-now (max 0.0 (- 1.0 (/ (min val SC2-GOV-V-MACRO) SC2-GOV-V-MACRO))))]
           [else
@@ -22498,6 +22637,8 @@
           [(and high? (= tier 1)) (< p1-damper-bypass-cnt 2)]
           ;; Stale multi-unit combat squads (>=4 tags, dt>=8) get 2-squad bypass (supports 2-prong!)
           [stale-squad? (< p2-stale-bypass-cnt 2)]
+          ;; Due pro/framing camera shift (<=1 per 36f = <=37 SPM) never starves behind combat micro on 5s damper
+          [due-pro-cam? (< cam-damper-bypass-cnt 1)]
           [else #f]))
       (define tok-fail?
         (and (> ev-cost 0)
@@ -22535,6 +22676,8 @@
            (set! p1-damper-bypass-cnt (add1 p1-damper-bypass-cnt)))
          (when (and under-damper? stale-squad?)
            (set! p2-stale-bypass-cnt (add1 p2-stale-bypass-cnt)))
+         (when (and under-damper? due-pro-cam?)
+           (set! cam-damper-bypass-cnt (add1 cam-damper-bypass-cnt)))
          ;; Record per-unit refractory on actual emission
          (define rmeta (and refract-meta-ht (hash-ref refract-meta-ht chosen #f)))
          (when (and rmeta (sc2-raw-unit-command? chosen))
@@ -22566,11 +22709,37 @@
          (cond
            [(sc2-raw-camera-move? chosen)
             (set-wire-apm-governor-last-cam-loop! gov cur-loop)
-            (set-box! SC2-GOV-LAST-CAM-X (sc2-raw-camera-move-x chosen))
-            (set-box! SC2-GOV-LAST-CAM-Y (sc2-raw-camera-move-y chosen))]
+            (define cm-x (sc2-raw-camera-move-x chosen))
+            (define cm-y (sc2-raw-camera-move-y chosen))
+            (vector-set! gov-cam-st 0 cm-x)
+            (vector-set! gov-cam-st 1 cm-y)
+            (set-box! SC2-GOV-LAST-CAM-X cm-x)
+            (set-box! SC2-GOV-LAST-CAM-Y cm-y)]
            [(sc2-raw-unit-command? chosen)
             (set! cur-sel (sc2-raw-unit-command-unit-tags chosen))
-            (set-wire-apm-governor-last-selected-tags! gov cur-sel)])
+            (set-wire-apm-governor-last-selected-tags! gov cur-sel)
+            (when (> cur-loop 0)
+              (when (> (hash-count last-p2-unit-cmd) 4096)
+                (hash-clear! last-p2-unit-cmd))
+              (define c-ab (sc2-raw-unit-command-ability-id chosen))
+              (define raw-tu (sc2-raw-unit-command-target-unit-tag chosen))
+              (define c-tu (if (and (exact-integer? raw-tu) (> raw-tu 0)) raw-tu 0))
+              (define c-tp (sc2-raw-unit-command-target-pos chosen))
+              (define c-tx
+                (and (any-point? c-tp)
+                     (rational? (any-point-x c-tp))
+                     (exact->inexact (any-point-x c-tp))))
+              (define c-ty
+                (and (any-point? c-tp)
+                     (rational? (any-point-y c-tp))
+                     (exact->inexact (any-point-y c-tp))))
+              (define p2-rec
+                (if (sc2-raw-unit-command-queue? chosen)
+                    (vector -1 0 #f #f cur-loop)
+                    (vector c-ab c-tu c-tx c-ty cur-loop)))
+              (for ([t (in-list cur-sel)]
+                    #:when (exact-integer? t))
+                (hash-set! last-p2-unit-cmd t p2-rec)))])
          (when (and (= tier 1)
                     (not (sc2-raw-camera-move? chosen))
                     (not (unchanged-demoted-cmd? chosen))

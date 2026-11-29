@@ -75,6 +75,7 @@
  (struct-out combat-micro-ctx)
  make-combat-micro-ctx
  run-unit-combat-micro!
+ compute-local-outnumbered-disengage-pt
  l34-emit-engage-or-rally!
  l34-emit-caster-rear-leash!
  l34-ranged-squad-clumped?
@@ -794,6 +795,337 @@
   (define kx (flmax 8.0 (flmin (fl- map-w 8.0) (fl+ fux (fl* fstep (fl/ bx bd))))))
   (define ky (flmax 8.0 (flmin (fl- map-h 8.0) (fl+ fuy (fl* fstep (fl/ by bd))))))
   (values kx ky))
+
+;; =============================================================================
+;; Local Mobile Outnumbered Peel-Back Vector (Zero Home/Siege Death Spiral)
+;; =============================================================================
+
+(define UCM-STRUCT-SYM-CACHE (make-hasheq))
+(define UCM-TOTAL-COMBAT-VAL-CACHE (make-hasheq))
+
+(define (fast-is-structure-sym? sym)
+  (if (not (symbol? sym))
+      #f
+      (let ([v (hash-ref UCM-STRUCT-SYM-CACHE sym 'miss)])
+        (if (eq? v 'miss)
+            (let ([c (and (sc2-unit-attr-has-any? sym SC2-UNIT-ATTR-STRUCTURE) #t)])
+              (hash-set! UCM-STRUCT-SYM-CACHE sym c)
+              c)
+            v))))
+
+(define (fast-total-unit-res-val sym)
+  (or (hash-ref UCM-TOTAL-COMBAT-VAL-CACHE sym #f)
+      (let* ([p (sc2-unit-total-cost-pair sym '(50 . 0))]
+             [m (exact->inexact (max 0 (car p)))]
+             [g (exact->inexact (max 0 (cdr p)))]
+             [v (flmax 25.0 (fl+ m (fl* 1.5 g)))])
+        (hash-set! UCM-TOTAL-COMBAT-VAL-CACHE sym v)
+        v)))
+
+(define DISENGAGE-IMMOBILE-OR-NONCOMBAT-SET
+  (hasheq
+   'siege-tank-sieged #t 'liberator-ag #t
+   'lurker-burrowed #t 'lurker-mp-burrowed #t 'widow-mine-burrowed #t
+   'medivac #t 'warp-prism #t 'warp-prism-phasing #t
+   'observer #t 'observer-siege-mode #t
+   'overseer #t 'overseer-siege-mode #t
+   'queen #t 'queen-burrowed #t
+   'broodling #t 'broodling-escort #t
+   'locust #t 'locust-mp #t 'locustmp #t 'locust-flying #t 'locust-mp-flying #t
+   'locust-precursor #t 'locustmpprecursor #t
+   'adept-phase-shift #t 'disruptor-phased #t
+   'drone #t 'drone-burrowed #t 'probe #t 'scv #t 'mule #t
+   'overlord #t 'overlord-cocoon #t 'overlord-transport #t 'transport-overlord-cocoon #t
+   'larva #t 'egg #t 'cocoon #t 'baneling-cocoon #t 'ravager-cocoon #t
+   'lurker-egg #t 'lurker-mp-egg #t 'brood-lord-cocoon #t
+   'swarm-host-burrowed #t 'swarm-host-burrowed-mp #t
+   'infestor-burrowed #t 'roach-burrowed #t 'baneling-burrowed #t
+   'zergling-burrowed #t 'ultralisk-burrowed #t
+   'changeling #t 'changeling-zealot #t 'changeling-marine #t
+   'changeling-marine-shield #t 'changeling-zergling #t 'changeling-zergling-wings #t
+   'auto-turret #t 'autoturret #t 'point-defense-drone #t 'raven-repair-drone #t
+   'oracle-stasis-trap #t 'stasis-ward #t 'force-field #t 'interceptor #t
+   'kd8-charge #t 'creep-tumor #t 'creep-tumor-burrowed #t 'creep-tumor-queen #t))
+
+(define DISENGAGE-SIEGE-ANCHOR-SET
+  (hasheq
+   'siege-tank-sieged #t 'lurker-burrowed #t 'lurker-mp-burrowed #t
+   'liberator-ag #t 'planetary-fortress #t 'photon-cannon #t
+   'spine-crawler #t 'bunker #t))
+
+(define DISENGAGE-ENEMY-EXCLUDED-SET
+  (hasheq
+   'scv #t 'probe #t 'drone #t 'drone-burrowed #t 'mule #t
+   'overlord #t 'overlord-cocoon #t 'overlord-transport #t 'transport-overlord-cocoon #t
+   'overseer #t 'overseer-siege-mode #t 'observer #t 'observer-siege-mode #t
+   'medivac #t 'warp-prism #t 'warp-prism-phasing #t 'raven #t
+   'larva #t 'egg #t 'cocoon #t 'baneling-cocoon #t 'ravager-cocoon #t
+   'lurker-egg #t 'lurker-mp-egg #t 'brood-lord-cocoon #t
+   'adept-phase-shift #t 'disruptor-phased #t 'interceptor #t
+   'broodling #t 'broodling-escort #t
+   'locust #t 'locust-mp #t 'locustmp #t 'locust-flying #t 'locust-mp-flying #t
+   'locust-precursor #t 'locustmpprecursor #t
+   'changeling #t 'changeling-zealot #t 'changeling-marine #t
+   'changeling-marine-shield #t 'changeling-zergling #t 'changeling-zergling-wings #t
+   'auto-turret #t 'autoturret #t 'point-defense-drone #t 'raven-repair-drone #t
+   'oracle-stasis-trap #t 'stasis-ward #t 'force-field #t 'kd8-charge #t
+   'creep-tumor #t 'creep-tumor-burrowed #t 'creep-tumor-queen #t))
+
+(define (disengage-ehp-scale u)
+  (define raw-hp (hash-ref u 'hp (hash-ref u 'health #f)))
+  (define raw-mhp (hash-ref u 'max-hp (hash-ref u 'health-max #f)))
+  (if (and (real? raw-hp) (real? raw-mhp) (> raw-mhp 0))
+      (let* ([sh (exact->inexact (max 0.0 (safe-finite-real (hash-ref u 'shields (hash-ref u 'shield 0.0)) 0.0)))]
+             [msh (exact->inexact (max sh (safe-finite-real (hash-ref u 'max-shields (hash-ref u 'max-shield (hash-ref u 'shield-max 0.0))) 0.0)))]
+             [cur (flmax 0.0 (fl+ (exact->inexact raw-hp) sh))]
+             [tot (flmax 1.0 (fl+ (exact->inexact raw-mhp) msh))]
+             [rat (flmin 1.0 (fl/ cur tot))])
+        (fl+ 0.50 (fl* 0.50 rat)))
+      1.0))
+
+(define (disengage-tag-in-set? s uid)
+  (and s
+       (exact-integer? uid)
+       (> uid 0)
+       (cond
+         [(generic-set? s) (set-member? s uid)]
+         [(hash? s) (hash-has-key? s uid)]
+         [else #f])))
+
+(define (disengage-siege-anchor-sym? u raw-sym csym)
+  (define s-canon (fast-canonical-structure-sym raw-sym))
+  (or (hash-has-key? DISENGAGE-SIEGE-ANCHOR-SET raw-sym)
+      (hash-has-key? DISENGAGE-SIEGE-ANCHOR-SET csym)
+      (hash-has-key? DISENGAGE-SIEGE-ANCHOR-SET s-canon)
+      (and (eq? csym 'siege-tank) (eq? (hash-ref u 'sieged #f) #t))
+      (and (memq csym '(lurker lurker-mp))
+           (or (eq? (hash-ref u 'burrowed #f) #t)
+               (eq? (hash-ref u 'is-burrowed #f) #t)))))
+
+(define (disengage-siege-anchor-val u raw-sym csym)
+  (define s-canon (fast-canonical-structure-sym raw-sym))
+  (define scale (disengage-ehp-scale u))
+  (define base
+    (cond
+      [(or (eq? raw-sym 'planetary-fortress) (eq? s-canon 'planetary-fortress)) 1000.0]
+      [(or (eq? raw-sym 'bunker) (eq? s-canon 'bunker))
+       (let ([cspace (exact->inexact (safe-nonneg-int (hash-ref u 'cargo-space-taken 0) 0))])
+         (fl+ 320.0 (fl* 50.0 cspace)))]
+      [(or (eq? raw-sym 'photon-cannon) (eq? s-canon 'photon-cannon)) 250.0]
+      [(or (eq? raw-sym 'spine-crawler) (eq? s-canon 'spine-crawler)) 220.0]
+      [else (fl* 1.35 (fast-total-unit-res-val raw-sym))]))
+  (fl* scale base))
+
+(define (disengage-armed-enemy-record? e)
+  (and (hash? e)
+       (real? (hash-ref e 'x #f))
+       (real? (hash-ref e 'y #f))
+       (not (eq? (hash-ref e 'snapshot? #f) #t))
+       (eqv? (hash-ref e 'display-type 1) 1)
+       (not (eq? (hash-ref e 'hallucination #f) #t))
+       (not (eq? (hash-ref e 'is-hallucination #f) #t))
+       (not (eq? (hash-ref e 'hallucination? #f) #t))
+       (not (eq? (hash-ref e 'structure? #f) #t))
+       (let* ([raw-sym (unit-type-sym e)]
+              [csym (fast-canonical-unit-sym raw-sym)])
+         (and (not (eq? raw-sym 'unknown))
+              (not (hash-has-key? DISENGAGE-ENEMY-EXCLUDED-SET raw-sym))
+              (not (hash-has-key? DISENGAGE-ENEMY-EXCLUDED-SET csym))
+              (not (fast-is-structure-sym? raw-sym))
+              (not (fast-is-structure-sym? csym))
+              (or (memq csym '(high-templar infestor viper disruptor swarm-host
+                               carrier baneling widow-mine widow-mine-burrowed
+                               lurker lurker-burrowed sentry))
+                  (let ([est (or (fast-unit-combat-stats raw-sym)
+                                 (fast-unit-combat-stats csym))])
+                    (and (hash? est)
+                         (or (> (hash-ref est 'ground-dps 0.0) 0.0)
+                             (> (hash-ref est 'air-dps 0.0) 0.0)))))))))
+
+(define (compute-local-outnumbered-disengage-pt
+         ux uy local-allies local-enemies anchor-x anchor-y
+         #:owned-th-pts [owned-th-pts '()]
+         #:home-guard-radius [home-r 28.0]
+         #:outnumbered-ratio [ratio-cap 0.68]
+         #:min-enemy-val [min-eval 350.0]
+         #:step-dist [step-d 9.5]
+         #:unit [unit-rec #f]
+         #:ally-buildings [ally-buildings '()]
+         #:defending-home? [defending-home? #f]
+         #:reserved-tags [reserved-tags #f]
+         #:reserved-punish-tags [reserved-punish-tags #f]
+         #:map-width [map-w 200.0]
+         #:map-height [map-h 200.0])
+  (define fux (safe-finite-real ux 0.0))
+  (define fuy (safe-finite-real uy 0.0))
+  (define fanx (safe-finite-real anchor-x fux))
+  (define fany (safe-finite-real anchor-y fuy))
+  (define fhome-r (flmax 0.0 (safe-finite-real home-r 28.0))) ; physics: 28t own-territory defense perimeter
+  (define fratio-cap (flmax 0.05 (safe-finite-real ratio-cap 0.68))) ; pro-data: 0.68x local outnumbered peel-back cap
+  (define fmin-eval (flmax 1.0 (safe-finite-real min-eval 350.0))) ; pro-data: 350 resource minimum armed clash threat
+  (define fstep-d (flmax 1.0 (safe-finite-real step-d 9.5))) ; pro-data: >=8t pro disengage pullback threshold + 1.5t margin
+  (define fmap-w (flmax 32.0 (safe-finite-real map-w 200.0)))
+  (define fmap-h (flmax 32.0 (safe-finite-real map-h 200.0)))
+  (define clash-r 22.0) ; pro-data: 22t local clash force radius
+  (define clash-r2 (fl* clash-r clash-r))
+  (define siege-cover-r 15.0) ; physics: 15t friendly siege/static-D cover radius
+  (define siege-cover-r2 (fl* siege-cover-r siege-cover-r))
+  (define siege-parity-cap 0.88) ; pro-data: 0.88x combined local parity with siege anchor
+
+  ;; Hard Negative Guard (a): within <= 28.0t of ANY owned Town Hall or defending home / breach
+  (define near-owned-th?
+    (or defending-home?
+        (for/or ([tp (in-list (if (list? owned-th-pts) owned-th-pts '()))])
+          (cond
+            [(and (pair? tp) (real? (car tp)) (real? (cdr tp)))
+             (fl<= (fast-dist2d fux fuy (exact->inexact (car tp)) (exact->inexact (cdr tp)))
+                   fhome-r)]
+            [(and (hash? tp) (real? (hash-ref tp 'x #f)) (real? (hash-ref tp 'y #f)))
+             (fl<= (fast-dist2d fux fuy
+                                (exact->inexact (hash-ref tp 'x 9999.0))
+                                (exact->inexact (hash-ref tp 'y 9999.0)))
+                   fhome-r)]
+            [else #f]))))
+
+  ;; Infer unit record at (ux, uy) when caller passes positional arguments only
+  (define self-u
+    (cond
+      [(hash? unit-rec) unit-rec]
+      [(list? local-allies)
+       (for/first ([au (in-list local-allies)]
+                   #:when (and (hash? au)
+                               (real? (hash-ref au 'x #f))
+                               (real? (hash-ref au 'y #f))
+                               (fl<= (fast-dist2d fux fuy
+                                                  (exact->inexact (hash-ref au 'x 9999.0))
+                                                  (exact->inexact (hash-ref au 'y 9999.0)))
+                                     0.05)))
+         au)]
+      [else #f]))
+
+  ;; Hard Negative Guard (b): immobile, sieged, burrowed, non-combat, or reserved harass/punish
+  (define immobile-or-exempt?
+    (and (hash? self-u)
+         (let* ([uid (hash-ref self-u 'id (hash-ref self-u 'tag -1))]
+                [raw-sym (unit-type-sym self-u)]
+                [csym (fast-canonical-unit-sym raw-sym)])
+           (or (disengage-tag-in-set? reserved-tags uid)
+               (disengage-tag-in-set? reserved-punish-tags uid)
+               (hash-has-key? DISENGAGE-IMMOBILE-OR-NONCOMBAT-SET raw-sym)
+               (hash-has-key? DISENGAGE-IMMOBILE-OR-NONCOMBAT-SET csym)
+               (eq? (hash-ref self-u 'sieged #f) #t)
+               (eq? (hash-ref self-u 'burrowed #f) #t)
+               (eq? (hash-ref self-u 'is-burrowed #f) #t)
+               (eq? (hash-ref self-u 'structure? #f) #t)
+               (fast-is-structure-sym? raw-sym)))))
+
+  (cond
+    [(or (not (real? ux)) (not (real? uy))
+         (not (real? anchor-x)) (not (real? anchor-y))
+         near-owned-th?
+         immobile-or-exempt?)
+     #f]
+    [else
+     (define-values (local-enemy-val ewx ewy)
+       (for/fold ([ev 0.0] [wx 0.0] [wy 0.0])
+                 ([e (in-list (if (list? local-enemies) local-enemies '()))]
+                  #:when (disengage-armed-enemy-record? e))
+         (define ex0 (exact->inexact (hash-ref e 'x 9999.0)))
+         (define ey0 (exact->inexact (hash-ref e 'y 9999.0)))
+         (define dx (fl- fux ex0))
+         (define dy (fl- fuy ey0))
+         (if (fl<= (fl+ (fl* dx dx) (fl* dy dy)) clash-r2)
+             (let ([v (fl* (disengage-ehp-scale e)
+                           (fast-total-unit-res-val (unit-type-sym e)))])
+               (values (fl+ ev v) (fl+ wx (fl* v ex0)) (fl+ wy (fl* v ey0))))
+             (values ev wx wy))))
+     (cond
+       [(fl< local-enemy-val fmin-eval) #f]
+       [else
+        (define seen-ally-ids (make-hasheqv))
+        (define mobile-ally-val 0.0)
+        (define siege-anchor-22t-val 0.0)
+        (define siege-anchor-15t? #f)
+        (define (accum-ally! a)
+          (when (and (hash? a)
+                     (real? (hash-ref a 'x #f))
+                     (real? (hash-ref a 'y #f))
+                     (not (eq? (hash-ref a 'snapshot? #f) #t))
+                     (eqv? (hash-ref a 'display-type 1) 1)
+                     (not (eq? (hash-ref a 'hallucination #f) #t))
+                     (not (eq? (hash-ref a 'is-hallucination #f) #t))
+                     (not (eq? (hash-ref a 'hallucination? #f) #t))
+                     (>= (safe-finite-real (hash-ref a 'build-progress 1.0) 1.0) 0.99))
+            (define aid (hash-ref a 'id (hash-ref a 'tag 0)))
+            (unless (and (exact-integer? aid) (> aid 0) (hash-has-key? seen-ally-ids aid))
+              (when (and (exact-integer? aid) (> aid 0))
+                (hash-set! seen-ally-ids aid #t))
+              (define ax0 (exact->inexact (hash-ref a 'x 9999.0)))
+              (define ay0 (exact->inexact (hash-ref a 'y 9999.0)))
+              (define dx (fl- fux ax0))
+              (define dy (fl- fuy ay0))
+              (define d2 (fl+ (fl* dx dx) (fl* dy dy)))
+              (when (fl<= d2 clash-r2)
+                (define raw-sym (unit-type-sym a))
+                (define csym (fast-canonical-unit-sym raw-sym))
+                (cond
+                  [(disengage-siege-anchor-sym? a raw-sym csym)
+                   (when (fl<= d2 siege-cover-r2)
+                     (set! siege-anchor-15t? #t))
+                   (set! siege-anchor-22t-val
+                         (fl+ siege-anchor-22t-val
+                              (disengage-siege-anchor-val a raw-sym csym)))]
+                  [(and (not (eq? raw-sym 'unknown))
+                        (not (hash-has-key? DISENGAGE-IMMOBILE-OR-NONCOMBAT-SET raw-sym))
+                        (not (hash-has-key? DISENGAGE-IMMOBILE-OR-NONCOMBAT-SET csym))
+                        (not (eq? (hash-ref a 'structure? #f) #t))
+                        (not (fast-is-structure-sym? raw-sym)))
+                   (set! mobile-ally-val
+                         (fl+ mobile-ally-val
+                              (fl* (disengage-ehp-scale a)
+                                   (fast-total-unit-res-val raw-sym))))])))))
+        (for ([a (in-list (if (list? local-allies) local-allies '()))]) (accum-ally! a))
+        (for ([b (in-list (if (list? ally-buildings) ally-buildings '()))]) (accum-ally! b))
+        ;; Hard Negative Guard (c): friendly sieged/burrowed/static-D anchor within <= 15.0t
+        ;; brings combined local 22.0t EHP/value to >= 0.88x of local enemy value!
+        (cond
+          [(and siege-anchor-15t?
+                (fl>= (fl+ mobile-ally-val siege-anchor-22t-val)
+                      (fl* siege-parity-cap local-enemy-val)))
+           #f]
+          [(fl>= mobile-ally-val (fl* fratio-cap local-enemy-val))
+           #f]
+          [else
+           (define ecx (fl/ ewx local-enemy-val))
+           (define ecy (fl/ ewy local-enemy-val))
+           (define adx (fl- fux ecx))
+           (define ady (fl- fuy ecy))
+           (define ad (flsqrt (fl+ (fl* adx adx) (fl* ady ady))))
+           (define ndx (fl- fanx fux))
+           (define ndy (fl- fany fuy))
+           (define nd (flsqrt (fl+ (fl* ndx ndx) (fl* ndy ndy))))
+           (define-values (awx awy)
+             (cond
+               [(fl> ad 1e-4) (values (fl/ adx ad) (fl/ ady ad))]
+               [(fl> nd 1e-4) (values (fl/ ndx nd) (fl/ ndy nd))]
+               [else (values -1.0 0.0)]))
+           (define-values (anx any)
+             (if (fl> nd 1e-4)
+                 (values (fl/ ndx nd) (fl/ ndy nd))
+                 (values awx awy)))
+           (define bx (fl+ (fl* 0.65 awx) (fl* 0.35 anx)))
+           (define by (fl+ (fl* 0.65 awy) (fl* 0.35 any)))
+           (define bn (flsqrt (fl+ (fl* bx bx) (fl* by by))))
+           (define-values (ux-dir uy-dir)
+             (if (fl> bn 1e-4)
+                 (values (fl/ bx bn) (fl/ by bn))
+                 (values awx awy)))
+           (define lo-b 4.0)
+           (define hi-x (flmax 8.0 (fl- fmap-w lo-b)))
+           (define hi-y (flmax 8.0 (fl- fmap-h lo-b)))
+           (define dx (flmax lo-b (flmin hi-x (fl+ fux (fl* fstep-d ux-dir)))))
+           (define dy (flmax lo-b (flmin hi-y (fl+ fuy (fl* fstep-d uy-dir)))))
+           (cons dx dy)])])]))
 
 (define L93-FRIENDLY-MELEE-SYMS
   '(zealot archon zergling ultralisk hellbat dark-templar baneling))
@@ -3241,6 +3573,32 @@
     (define p5-p7-reserved-punish-set
       (let ([s (and (hash? l34-sc) (hash-ref l34-sc 'l82-p7-reserved-punish-tags #f))])
         (and (generic-set? s) (not (set-empty? s)) s)))
+    (define p5-eff-owned-th-pts
+      (cond
+        [(pair? p5-owned-th-pts) p5-owned-th-pts]
+        [(>= live-owned-townhalls 2)
+         (list (cons fbase-x fbase-y) (cons fnat-x fnat-y))]
+        [(= live-owned-townhalls 1)
+         (list (cons fbase-x fbase-y))]
+        [else '()]))
+    (define-values (p5-disengage-anchor-x p5-disengage-anchor-y)
+      (let ([pre-arc (and (hash? l34-sc) (hash-ref l34-sc 'l88-pre-arc-anchor-pt #f))]
+            [fbx (and (hash? l34-sc) (hash-ref l34-sc 'l64-fallback-x #f))]
+            [fby (and (hash? l34-sc) (hash-ref l34-sc 'l64-fallback-y #f))]
+            [mfa (and (hash? l34-sc) (hash-ref l34-sc 'mining-frontier-anchor #f))])
+        (cond
+          [(and (pair? pre-arc) (real? (car pre-arc)) (real? (cdr pre-arc)))
+           (values (exact->inexact (car pre-arc)) (exact->inexact (cdr pre-arc)))]
+          [(and (real? fbx) (real? fby))
+           (values (exact->inexact fbx) (exact->inexact fby))]
+          [(and (pair? mfa) (real? (car mfa)) (real? (cdr mfa)))
+           (values (exact->inexact (car mfa)) (exact->inexact (cdr mfa)))]
+          [(>= (length p5-eff-owned-th-pts) 2)
+           (values fnat-x fnat-y)]
+          [(pair? p5-eff-owned-th-pts)
+           (values (caar p5-eff-owned-th-pts) (cdar p5-eff-owned-th-pts))]
+          [else
+           (values fnat-x fnat-y)])))
     (for ([u (in-list (if endgame-harmless-only-sweep? '() combat-units))])
       (define uid (hash-ref u 'id 101))
       (define u-ab-id (if live-obs? (hash-ref u 'order-ability-id 0) 0))
@@ -3924,6 +4282,171 @@
                      (l34-emit! ctx (list 'attack-pos uid p5-iso-regroup-x p5-iso-regroup-y)))
                    #t]
                   [else #f])]
+               ;; Local mobile outnumbered peel-back (< 0.68x within 22t, outside 28t home perimeter
+               ;; and own Voronoi territory, without >= 0.88x siege-anchor cover): allow instant
+               ;; zero-loss stutter shot when weapon is ready and unit strictly outranges nearest
+               ;; armed enemy by >= 1.0t; preserve cohesive squads (>= 4 units, or >= 2 AA flyers)
+               ;; already trapped inside Tank/Colossus/Capital-Air shell arcs or firing ready-weapon
+               ;; close-combat volleys; otherwise peel back 9.5t toward friendly staging anchor.
+               [(and live-obs?
+                     (not suppress-attack?)
+                     (not (combat-micro-ctx-skip-build-order? ctx))
+                     (pair? p5-eff-owned-th-pts)
+                     (not under-tactics-base-attack?)
+                     (not (combat-micro-ctx-enemy-within-14-of-th? ctx))
+                     (null? p5-home-nydus-targets)
+                     (not unit-in-counter-wave?)
+                     (real? ux) (real? uy)
+                     (let* ([defending-own-voronoi?
+                             (or (l34-point-in-owned-territory? ctx ux uy)
+                                 (and (hash? target-enemy)
+                                      (real? (hash-ref target-enemy 'x #f))
+                                      (real? (hash-ref target-enemy 'y #f))
+                                      (l34-fast-enemy-near-territory?
+                                       ctx target-enemy
+                                       (hash-ref target-enemy 'x 0.0)
+                                       (hash-ref target-enemy 'y 0.0))))]
+                            [dpt (compute-local-outnumbered-disengage-pt
+                                  ux uy combat-units enemy-units
+                                  p5-disengage-anchor-x p5-disengage-anchor-y
+                                  #:unit u
+                                  #:ally-buildings (or (combat-micro-ctx-ally-bldgs ctx) '())
+                                  #:owned-th-pts p5-eff-owned-th-pts
+                                  #:defending-home? defending-own-voronoi?
+                                  #:reserved-tags p5-p7-reserved-harass-set
+                                  #:reserved-punish-tags p5-p7-reserved-punish-set
+                                  #:map-width p5-corr-map-w
+                                  #:map-height p5-corr-map-h)])
+                       (and dpt
+                            (let* ([fux0 (exact->inexact ux)]
+                                   [fuy0 (exact->inexact uy)]
+                                   [u-csym (fast-canonical-unit-sym ut)]
+                                   [ust (or (fast-unit-combat-stats ut)
+                                            (fast-unit-combat-stats u-csym))]
+                                   [u-gr (exact->inexact
+                                          (or (hash-ref u 'ground-range #f)
+                                              (and (hash? ust) (hash-ref ust 'ground-range 0.0))
+                                              0.0))]
+                                   [u-ar0 (exact->inexact
+                                           (or (hash-ref u 'air-range #f)
+                                               (and (hash? ust) (hash-ref ust 'air-range 0.0))
+                                               0.0))]
+                                   [u-has-aa? (fl> u-ar0 0.0)]
+                                   [u-aa-flyer?
+                                    (and (memq u-csym '(viking-fighter corruptor void-ray voidray phoenix tempest)) #t)]
+                                   [u-w-period
+                                    (flmax 0.16
+                                           (exact->inexact
+                                            (or (and (hash? ust) (hash-ref ust 'weapon-period #f))
+                                                1.0)))]
+                                   [raw-wcd-f (hash-ref u 'weapon-cooldown-frames #f)]
+                                   [raw-wcd (hash-ref u 'weapon-cooldown (hash-ref u 'weapon_cooldown 0.0))]
+                                   [fw-cd (if (real? raw-wcd) (exact->inexact raw-wcd) 0.0)]
+                                   [w-ready?
+                                    (if (real? raw-wcd-f)
+                                        (fl<= (exact->inexact raw-wcd-f) 1.0) ; physics: <=1.0f weapon-ready window
+                                        (fl<= fw-cd 0.05))] ; physics: 1.0f / 22.4fps = 0.045s weapon-ready window
+                                   [w-nearly-ready?
+                                    (if (real? raw-wcd-f)
+                                        (fl<= (exact->inexact raw-wcd-f) 1.0)
+                                        (fl< fw-cd (flmax 0.22 (fl* 0.45 u-w-period))))] ; physics: <45% weapon-period pre-swing hold window
+                                   [local-12t-ally-cnt
+                                    (for/sum ([au (in-list combat-units)]
+                                              #:when (and (hash? au)
+                                                          (real? (hash-ref au 'x #f))
+                                                          (real? (hash-ref au 'y #f))
+                                                          (fl<= (fast-dist2d fux0 fuy0
+                                                                             (exact->inexact (hash-ref au 'x 0.0))
+                                                                             (exact->inexact (hash-ref au 'y 0.0)))
+                                                                12.0))) ; pro-data: 12t local squad cohesion cluster radius
+                                      1)]
+                                   [trapped-in-shell-zone?
+                                    (and (>= local-12t-ally-cnt (if u-aa-flyer? 2 4)) ; pro-data: >=4 ground squad / >=2 AA flyer anti-0DPS shell-dive floor
+                                         (for/or ([e (in-list enemy-units)])
+                                           (and (disengage-armed-enemy-record? e)
+                                                (let* ([raw-es (unit-type-sym e)]
+                                                       [es (fast-canonical-unit-sym raw-es)]
+                                                       [ed (fast-dist2d fux0 fuy0
+                                                                        (exact->inexact (hash-ref e 'x 0.0))
+                                                                        (exact->inexact (hash-ref e 'y 0.0)))])
+                                                  (cond
+                                                    [(or (eq? raw-es 'siege-tank-sieged)
+                                                         (and (eq? es 'siege-tank) (eq? (hash-ref e 'sieged #f) #t)))
+                                                     (and (fl<= ed 14.5) ; physics: 13t Sieged Tank range + 1.5t splash margin
+                                                          (l34-no-local-enemy-pf? (combat-micro-ctx-enemy-pf-list ctx) ux uy 14.0))]
+                                                    [(eq? es 'colossus)
+                                                     (fl<= ed 12.0)] ; physics: 9t Extended Thermal Lance + 3t sweep margin
+                                                    [(memq es '(tempest carrier brood-lord broodlord battlecruiser))
+                                                     (fl<= ed (if u-has-aa? 22.0 18.5))] ; physics: 14-16.9t capital air shell envelope + AA dive margin
+                                                    [else #f])))))]
+                                   [near-pair
+                                    (for/fold ([be #f] [bd +inf.0] #:result (cons be bd))
+                                              ([e (in-list enemy-units)]
+                                               #:when (disengage-armed-enemy-record? e))
+                                      (define d (fast-dist2d fux0 fuy0
+                                                             (exact->inexact (hash-ref e 'x 0.0))
+                                                             (exact->inexact (hash-ref e 'y 0.0))))
+                                      (if (fl< d bd) (values e d) (values be bd)))]
+                                   [near-e (car near-pair)]
+                                   [near-d (cdr near-pair)]
+                                   [cohesive-close-combat-fallthrough?
+                                    (and (>= local-12t-ally-cnt 4) ; pro-data: >=4 cohesive squad close-combat volley guard
+                                         (fl<= near-d 9.5) ; physics: 9.5t active close-fire clash envelope
+                                         (or (and (fl<= u-gr 1.5) (fl<= u-ar0 0.0)) ; physics: <=1.5t melee squad never 0-DPS turns back in close fire
+                                             w-nearly-ready?))])
+                              (and (not trapped-in-shell-zone?)
+                                   (not cohesive-close-combat-fallthrough?)
+                                   (let ([stutter-eid
+                                          (and w-ready?
+                                               (hash? near-e)
+                                               (let* ([ne-id (hash-ref near-e 'id (hash-ref near-e 'tag 0))]
+                                                      [ne-clk (hash-ref near-e 'cloak #f)]
+                                                      [ne-raw (unit-type-sym near-e)]
+                                                      [ne-csym (fast-canonical-unit-sym ne-raw)]
+                                                      [u-fly? (or (eq? (hash-ref u 'flying #f) #t)
+                                                                  (eq? (hash-ref u 'flying? #f) #t)
+                                                                  (eq? (hash-ref u 'is-flying #f) #t)
+                                                                  (fast-unit-is-flying-sym? u-csym))]
+                                                      [ne-fly? (or (eq? (hash-ref near-e 'flying #f) #t)
+                                                                   (eq? (hash-ref near-e 'flying? #f) #t)
+                                                                   (eq? (hash-ref near-e 'is-flying #f) #t)
+                                                                   (fast-unit-is-flying-sym? ne-csym))]
+                                                      [est (or (fast-unit-combat-stats ne-raw)
+                                                               (fast-unit-combat-stats ne-csym))]
+                                                      [u-ar (if (and (eq? u-csym 'phoenix)
+                                                                     (l34-has-upgrade? ctx 'anion-pulse-crystals)
+                                                                     (fl<= u-ar0 5.5))
+                                                                (fl+ u-ar0 2.0)
+                                                                u-ar0)]
+                                                      [u-rng (cond
+                                                               [ne-fly? u-ar]
+                                                               [(eq? ne-csym 'colossus) (flmax u-gr u-ar)]
+                                                               [else u-gr])]
+                                                      [ne-gr (exact->inexact
+                                                              (or (hash-ref near-e 'ground-range #f)
+                                                                  (and (hash? est) (hash-ref est 'ground-range 0.0))
+                                                                  0.0))]
+                                                      [ne-ar (exact->inexact
+                                                              (or (hash-ref near-e 'air-range #f)
+                                                                  (and (hash? est) (hash-ref est 'air-range 0.0))
+                                                                  0.0))]
+                                                      [ne-max-rng (cond
+                                                                    [u-fly? ne-ar]
+                                                                    [(eq? u-csym 'colossus) (flmax ne-gr ne-ar)]
+                                                                    [else ne-gr])])
+                                                 (and (exact-integer? ne-id)
+                                                      (> ne-id 0)
+                                                      (not (or (eqv? ne-clk 1) (eq? ne-clk 'cloaked)))
+                                                      (fl> u-rng 0.0)
+                                                      (fl<= near-d u-rng)
+                                                      (fl>= u-rng (fl+ ne-max-rng 1.0))
+                                                      ne-id)))])
+                                     (set-add! wave3-handled-tags uid)
+                                     (if stutter-eid
+                                         (l34-emit-preserved! ctx (list 'attack-unit uid stutter-eid))
+                                         (l34-emit-preserved! ctx (list 'move uid (car dpt) (cdr dpt))))
+                                     #t))))))
+                #t]
                [else #f])))
 
       ;; Respect weapon-swing lock, splash evasion, Wave 3 handled/snipe-locked units, Queen casts, and channel/morph orders

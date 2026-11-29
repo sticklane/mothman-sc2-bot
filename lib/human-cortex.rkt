@@ -33,10 +33,16 @@
  cortex-production-group-capacity
  cortex-idle-facilities-in-group
 
- ;; Camera Location Bookmarks (F1..F8)
+ ;; Camera Location Bookmarks (F1..F8) & Pro Multi-Front Camera Fixation
+ PRO-CAMERA-MIN-DWELL-FRAMES
+ PRO-CAMERA-CRISIS-DWELL-FRAMES
+ PRO-CAMERA-ROTATION-CADENCE-FRAMES
+ PRO-CAMERA-MICRO-PAN-EPS-SQ
  cortex-save-camera-bookmark!
  cortex-get-camera-bookmark
  cortex-jump-camera-bookmark!
+ cortex-select-late-game-fixation-targets
+ cortex-step-pro-camera-fixation!
  cortex-sync-camera-bookmarks!
 
  ;; Optimal Human Selection & Control-Group Compiler (On-Screen Box, Ctrl-Click, Control Group)
@@ -842,7 +848,34 @@
            (cortex-save-camera-bookmark! cortex slot x y)
            (set! actions (cons (list 'camera-bookmark-save slot x y) actions))))]
       [_ (void)]))
-  (reverse actions))
+  (define saved-actions (reverse actions))
+  (if (hash? obs-or-alist)
+      (let* ([obs obs-or-alist]
+             [bmarks (human-cortex-camera-bookmarks cortex)]
+             [raw-f (hash-ref obs 'frame 0)]
+             [frame (if (exact-integer? raw-f) (max 0 raw-f) 0)])
+        (hash-set! bmarks 'last-obs-frame frame)
+        (cond
+          [(> frame 12096) ; pro-data: 9:00 (12096f) late-game multi-front rotation
+           (define rot-act (cortex-step-pro-camera-fixation! cortex obs))
+           (cond
+             [rot-act
+              (hash-set! bmarks 'last-camera-focus-frame frame)
+              (hash-set! bmarks 'last-camera-focus-x (third rot-act))
+              (hash-set! bmarks 'last-camera-focus-y (fourth rot-act))
+              (hash-set! bmarks 'last-saccade-frame frame)
+              (cons rot-act saved-actions)]
+             [else
+              (define prev-cf (hash-ref bmarks 'last-camera-focus-frame #f))
+              (hash-set! bmarks
+                         'last-camera-focus-frame
+                         (max (if (exact-integer? prev-cf) prev-cf 0) (- frame 8)))
+              saved-actions])]
+          [else
+           (hash-remove! bmarks 'pro-late-fixation-frame)
+           (hash-remove! bmarks 'pro-late-last-was-crisis?)
+           saved-actions]))
+      saved-actions))
 
 ;; =============================================================================
 ;; Optimal Human Selection & Control-Group Compiler
@@ -1392,20 +1425,24 @@
      (define cur-cam-y (human-cortex-cam-y cortex))
      (define on-screen-desired-now
        (units-in-camera-viewport desired-records cur-cam-x cur-cam-y))
-     (define need-camera-move?
+     (define need-camera-move-raw?
        (and allow-camera-move?
             (< (length on-screen-desired-now)
                (max 1 (exact-ceiling (* 0.50 desired-len))))))
      (define-values (eff-cam-x eff-cam-y cam-prefix cam-cost)
-       (if need-camera-move?
+       (if need-camera-move-raw?
            (let* ([cx (/ (for/sum ([u (in-list desired-records)])
                            (exact->inexact (hash-ref u 'x cur-cam-x)))
                          (max 1.0 (exact->inexact desired-len)))]
                   [cy (/ (for/sum ([u (in-list desired-records)])
                            (exact->inexact (hash-ref u 'y cur-cam-y)))
                          (max 1.0 (exact->inexact desired-len)))])
-             (values cx cy (list (list 'move-camera cx cy)) 1))
+             (if (> (cortex-cam-dist-sq cx cy cur-cam-x cur-cam-y)
+                    PRO-CAMERA-MICRO-PAN-EPS-SQ) ; physics: <=6t camera pan stays on same SC2 screen
+                 (values cx cy (list (list 'move-camera cx cy)) 1)
+                 (values cur-cam-x cur-cam-y '() 0)))
            (values cur-cam-x cur-cam-y '() 0)))
+     (define need-camera-move? (> cam-cost 0))
 
      (define screen-desired
        (if need-camera-move?
@@ -2308,6 +2345,39 @@
 ;; `expand`, `research`, `train`, `inject-larva`, `chrono-boost`, `calldown-mule`, `cast-spell`)
 ;; are NEVER dropped when combat micro bursts exceed the step token budget.
 (define (cortex-filter-actions! cortex candidate-actions #:budget [budget #f])
+  (define bmarks (human-cortex-camera-bookmarks cortex))
+  (define late-rot-focus
+    (findf (lambda (a)
+             (and (pair? a)
+                  (eq? (car a) 'camera-focus)
+                  (= (length a) 4)
+                  (memq (second a)
+                        '(active-army-front outer-mining-townhall active-harass-squad crisis))))
+           candidate-actions))
+  (define obs-f (let ([f (hash-ref bmarks 'last-obs-frame 0)]) (if (exact-integer? f) f 0)))
+  (define late-rot-f (hash-ref bmarks 'pro-late-fixation-frame #f))
+  (define in-late-dwell?
+    (and (not late-rot-focus)
+         (> obs-f 12096) ; pro-data: 9:00 (12096f) late-game multi-front rotation
+         (exact-integer? late-rot-f)
+         (>= obs-f late-rot-f)
+         (< (- obs-f late-rot-f) PRO-CAMERA-ROTATION-CADENCE-FRAMES))) ; pro-data: 44f ~30.5 SPM pro multi-front cadence
+  (define eff-candidates
+    (cond
+      [late-rot-focus
+       (set-human-cortex-cam-x! cortex (exact->inexact (third late-rot-focus)))
+       (set-human-cortex-cam-y! cortex (exact->inexact (fourth late-rot-focus)))
+       (filter (lambda (a) (not (and (pair? a) (eq? (car a) 'move-camera))))
+               candidate-actions)]
+      [in-late-dwell?
+       (define lfx (hash-ref bmarks 'pro-late-fixation-x #f))
+       (define lfy (hash-ref bmarks 'pro-late-fixation-y #f))
+       (when (and (real? lfx) (real? lfy))
+         (set-human-cortex-cam-x! cortex (exact->inexact lfx))
+         (set-human-cortex-cam-y! cortex (exact->inexact lfy)))
+       (filter (lambda (a) (not (and (pair? a) (eq? (car a) 'move-camera))))
+               candidate-actions)]
+      [else candidate-actions]))
   (define step-replenish
     (max 4 (exact-ceiling (/ (exact->inexact (max 60 (human-cortex-epm-cap cortex))) 45.0))))
   (define replenished-tokens
@@ -2315,17 +2385,17 @@
          (+ (human-cortex-tokens cortex) step-replenish)))
   (define cap (max 0 (or budget replenished-tokens)))
   (define total-unit
-    (for/sum ([a (in-list candidate-actions)]
+    (for/sum ([a (in-list eff-candidates)]
               #:unless (ui-or-framing-action? a))
       1))
   (define-values (accepted accepted-unit-len)
     (cond
       [(<= total-unit cap)
-       (values candidate-actions total-unit)]
+       (values eff-candidates total-unit)]
       [else
        (define-values (ui-rev crit-rev low-rev crit-len low-len)
          (for/fold ([ui '()] [crit '()] [low '()] [cl 0] [ll 0])
-                   ([a (in-list candidate-actions)]
+                   ([a (in-list eff-candidates)]
                     [i (in-naturals)])
            (if (ui-or-framing-action? a)
                (values (cons (vector i 0 a) ui) crit low cl ll)
@@ -2405,3 +2475,284 @@
         (sqr (/ (- saccade-ms (hash-ref prof 'saccade-a)) 5.0))
         (sqr (/ (- screen-jumps (hash-ref prof 'screen-jumps-per-min)) 5.0))))
    (hash-keys PRO-CORTEX-PROFILES)))
+
+(define PRO-CAMERA-MIN-DWELL-FRAMES 36) ; pro-data: 36f ~37 SPM pro screen-shift cadence
+(define PRO-CAMERA-CRISIS-DWELL-FRAMES 16) ; pro-data: 16f ~0.71s crisis camera dwell
+(define PRO-CAMERA-ROTATION-CADENCE-FRAMES 44) ; pro-data: 44f ~30.5 SPM pro multi-front cadence
+(define PRO-CAMERA-MICRO-PAN-EPS-SQ 36.0) ; physics: <=6t camera pan stays on same SC2 screen
+
+(define (clamp-cortex-cam-coord v fallback)
+  (define fv
+    (if (and (real? v) (rational? v))
+        (exact->inexact v)
+        (exact->inexact fallback)))
+  (max SC2-MAP-SAFE-MIN-COORD (min SC2-MAP-SAFE-MAX-COORD fv)))
+
+(define (cortex-cam-dist-sq x1 y1 x2 y2)
+  (define dx (- (exact->inexact x1) (exact->inexact x2)))
+  (define dy (- (exact->inexact y1) (exact->inexact y2)))
+  (+ (* dx dx) (* dy dy)))
+
+;; Compute 3 spatially distinct (> 6.0t apart) late-game fixation anchors:
+;;   1. `active-army-front`
+;;   2. `outer-mining-townhall` (newest outer actively mining Town Hall)
+;;   3. `active-harass-squad` (active harass/drop/flank squad or enemy expansion flank)
+(define (cortex-select-late-game-fixation-targets cortex-or-obs [maybe-obs #f])
+  (define cortex (if (human-cortex? cortex-or-obs) cortex-or-obs #f))
+  (define obs (if maybe-obs maybe-obs (if (hash? cortex-or-obs) cortex-or-obs (hasheq))))
+  (define bx (clamp-cortex-cam-coord (hash-ref obs 'base-x SC2-DEFAULT-HOME-BASE-X) SC2-DEFAULT-HOME-BASE-X))
+  (define by (clamp-cortex-cam-coord (hash-ref obs 'base-y SC2-DEFAULT-HOME-BASE-Y) SC2-DEFAULT-HOME-BASE-Y))
+  (define nx (clamp-cortex-cam-coord (hash-ref obs 'natural-x SC2-DEFAULT-NATURAL-X) SC2-DEFAULT-NATURAL-X))
+  (define ny (clamp-cortex-cam-coord (hash-ref obs 'natural-y SC2-DEFAULT-NATURAL-Y) SC2-DEFAULT-NATURAL-Y))
+  (define ex (clamp-cortex-cam-coord (hash-ref obs 'enemy-x SC2-DEFAULT-ENEMY-BASE-X) SC2-DEFAULT-ENEMY-BASE-X))
+  (define ey (clamp-cortex-cam-coord (hash-ref obs 'enemy-y SC2-DEFAULT-ENEMY-BASE-Y) SC2-DEFAULT-ENEMY-BASE-Y))
+  (define eex (clamp-cortex-cam-coord (hash-ref obs 'enemy-expand-x SC2-DEFAULT-ENEMY-EXPAND-X) SC2-DEFAULT-ENEMY-EXPAND-X))
+  (define eey (clamp-cortex-cam-coord (hash-ref obs 'enemy-expand-y SC2-DEFAULT-ENEMY-EXPAND-Y) SC2-DEFAULT-ENEMY-EXPAND-Y))
+  (define ally-units (let ([us (hash-ref obs 'ally-units '())]) (if (list? us) us '())))
+  (define ally-bldgs (let ([bs (hash-ref obs 'ally-buildings '())]) (if (list? bs) bs '())))
+  (define enemy-units (let ([es (hash-ref obs 'enemy-units '())]) (if (list? es) es '())))
+  (define neutral-units (let ([ns (hash-ref obs 'neutral-units '())]) (if (list? ns) ns '())))
+  (define cg2-ht
+    (if cortex
+        (list->hasheqv-opt (cortex-get-control-group cortex 2))
+        #f))
+
+  ;; 1. Active Army Front
+  (define-values (c-sum-x c-sum-y c-cnt any-sum-x any-sum-y any-cnt)
+    (for/fold ([sx 0.0] [sy 0.0] [cnt 0] [asx 0.0] [asy 0.0] [acnt 0])
+              ([u (in-list ally-units)]
+               #:when (and (hash? u)
+                           (real? (hash-ref u 'x #f))
+                           (real? (hash-ref u 'y #f))
+                           (not (eq? (hash-ref u 'is-hallucination #f) #t))
+                           (not (eq? (hash-ref u 'hallucination #f) #t))))
+      (define ut (hash-ref u 'type 'unknown))
+      (define uid (hash-ref u 'id 0))
+      (define ux (clamp-cortex-cam-coord (hash-ref u 'x bx) bx))
+      (define uy (clamp-cortex-cam-coord (hash-ref u 'y by) by))
+      (define noncombat?
+        (or (fast-noncombat-sym? ut)
+            (hash-ref NON-COMBAT-SELECTION-INTRUDER-SET ut #f)
+            (eq? ut 'queen)
+            (eq? ut 'queen-burrowed)))
+      (define harass-u?
+        (or (hash-ref CORTEX-HARASS-UNIT-SET ut #f)
+            (eq? ut 'dark-templar)
+            (and cg2-ht (hash-ref cg2-ht uid #f))))
+      (cond
+        [noncombat? (values sx sy cnt asx asy acnt)]
+        [harass-u? (values sx sy cnt (+ asx ux) (+ asy uy) (add1 acnt))]
+        [else (values (+ sx ux) (+ sy uy) (add1 cnt) (+ asx ux) (+ asy uy) (add1 acnt))])))
+
+  (define-values (army-x army-y)
+    (cond
+      [(> c-cnt 0)
+       (define acx (/ c-sum-x (exact->inexact c-cnt)))
+       (define acy (/ c-sum-y (exact->inexact c-cnt)))
+       (define near-e
+         (and (pair? enemy-units)
+              (for/fold ([best-e #f] [best-d2 576.0] #:result best-e)
+                        ([e (in-list enemy-units)]
+                         #:when (and (hash? e) (real? (hash-ref e 'x #f)) (real? (hash-ref e 'y #f))))
+                (define d2 (cortex-cam-dist-sq acx acy (hash-ref e 'x acx) (hash-ref e 'y acy)))
+                (if (<= d2 best-d2) (values e d2) (values best-e best-d2)))))
+       (if near-e
+           (values (clamp-cortex-cam-coord (* 0.5 (+ acx (exact->inexact (hash-ref near-e 'x acx)))) acx)
+                   (clamp-cortex-cam-coord (* 0.5 (+ acy (exact->inexact (hash-ref near-e 'y acy)))) acy))
+           (values (clamp-cortex-cam-coord acx nx)
+                   (clamp-cortex-cam-coord acy ny)))]
+      [(> any-cnt 0)
+       (values (clamp-cortex-cam-coord (/ any-sum-x (exact->inexact any-cnt)) nx)
+               (clamp-cortex-cam-coord (/ any-sum-y (exact->inexact any-cnt)) ny))]
+      [(and (pair? enemy-units) (hash? (car enemy-units)))
+       (values (clamp-cortex-cam-coord (hash-ref (car enemy-units) 'x nx) nx)
+               (clamp-cortex-cam-coord (hash-ref (car enemy-units) 'y ny) ny))]
+      [else
+       (values (clamp-cortex-cam-coord (* 0.5 (+ nx ex)) nx)
+               (clamp-cortex-cam-coord (* 0.5 (+ ny ey)) ny))]))
+
+  ;; 2. Newest Outer Mining Town Hall
+  (define any-harvester-meta?
+    (for/or ([b (in-list ally-bldgs)])
+      (and (hash? b)
+           (or (hash-has-key? b 'ideal-harvesters)
+               (hash-has-key? b 'ideal)
+               (hash-has-key? b 'assigned-harvesters)
+               (hash-has-key? b 'assigned)))))
+  (define live-mineral-pts
+    (for/list ([n (in-list neutral-units)]
+               #:when (and (hash? n)
+                           (> (hash-ref n 'mineral-contents 0) 0)
+                           (real? (hash-ref n 'x #f))
+                           (real? (hash-ref n 'y #f))))
+      (cons (exact->inexact (hash-ref n 'x))
+            (exact->inexact (hash-ref n 'y)))))
+  (define grounded-ths
+    (for/list ([b (in-list ally-bldgs)]
+               #:when (and (hash? b)
+                           (let ([t (hash-ref b 'type #f)])
+                             (memq t '(nexus command-center orbital-command planetary-fortress
+                                       hatchery lair hive)))
+                           (not (eq? (hash-ref b 'flying? #f) #t))
+                           (let ([hp (hash-ref b 'hp 100.0)])
+                             (or (not (real? hp)) (> hp 0.0)))
+                           (real? (hash-ref b 'x #f))
+                           (real? (hash-ref b 'y #f))))
+      b))
+  (define mining-ths
+    (filter (lambda (b)
+              (define tx (exact->inexact (hash-ref b 'x bx)))
+              (define ty (exact->inexact (hash-ref b 'y by)))
+              (define idl (max (hash-ref b 'ideal-harvesters 0) (hash-ref b 'ideal 0)))
+              (define asg (max (hash-ref b 'assigned-harvesters 0) (hash-ref b 'assigned 0)))
+              (or (> idl 0)
+                  (> asg 0)
+                  (and (pair? live-mineral-pts)
+                       (for/or ([mp (in-list live-mineral-pts)])
+                         (<= (cortex-cam-dist-sq tx ty (car mp) (cdr mp)) 144.0)))
+                  (and (not any-harvester-meta?) (null? live-mineral-pts))))
+            grounded-ths))
+  (define candidate-ths (if (pair? mining-ths) mining-ths grounded-ths))
+  (define-values (outer-th-x outer-th-y)
+    (if (pair? candidate-ths)
+        (let ([best-b
+               (argmax (lambda (b)
+                         (cortex-cam-dist-sq (hash-ref b 'x bx) (hash-ref b 'y by) bx by))
+                       candidate-ths)])
+          (values (clamp-cortex-cam-coord (hash-ref best-b 'x nx) nx)
+                  (clamp-cortex-cam-coord (hash-ref best-b 'y ny) ny)))
+        (values nx ny)))
+
+  ;; 3. Active Harass Squad
+  (define-values (harass-x harass-y has-harass?)
+    (for/fold ([hx eex] [hy eey] [best-d2 -1.0] #:result (values hx hy (> best-d2 0.0)))
+              ([u (in-list ally-units)]
+               #:when (and (hash? u)
+                           (real? (hash-ref u 'x #f))
+                           (real? (hash-ref u 'y #f))))
+      (define ut (hash-ref u 'type 'unknown))
+      (define uid (hash-ref u 'id 0))
+      (define ux (clamp-cortex-cam-coord (hash-ref u 'x bx) bx))
+      (define uy (clamp-cortex-cam-coord (hash-ref u 'y by) by))
+      (define d2-home (cortex-cam-dist-sq ux uy bx by))
+      (define d2-army (cortex-cam-dist-sq ux uy army-x army-y))
+      (define eligible-harass?
+        (and (>= d2-home 324.0)
+             (> d2-army 64.0)
+             (or (hash-ref CORTEX-HARASS-UNIT-SET ut #f)
+                 (eq? ut 'dark-templar)
+                 (eq? ut 'overlord-transport)
+                 (and cg2-ht (hash-ref cg2-ht uid #f))
+                 (and (hash-ref CORTEX-WORKER-SET ut #f) (>= d2-home 1024.0)))))
+      (if (and eligible-harass? (> d2-home best-d2))
+          (values ux uy d2-home)
+          (values hx hy best-d2))))
+
+  (define raw-anchors
+    (list (list 'active-army-front army-x army-y)
+          (list 'outer-mining-townhall outer-th-x outer-th-y)
+          (list 'active-harass-squad
+                (if has-harass? harass-x eex)
+                (if has-harass? harass-y eey))))
+  (define fallback-anchors
+    (list (list 'outer-mining-townhall bx by)
+          (list 'outer-mining-townhall nx ny)
+          (list 'active-harass-squad eex eey)
+          (list 'active-army-front ex ey)))
+  (define (far-from-selected? acc x y)
+    (for/and ([prev (in-list acc)])
+      (> (cortex-cam-dist-sq x y (second prev) (third prev))
+         PRO-CAMERA-MICRO-PAN-EPS-SQ))) ; physics: <=6t camera pan stays on same SC2 screen
+  (define distinct-rev
+    (for/fold ([acc '()]) ([cand (in-list (append raw-anchors fallback-anchors))])
+      (cond
+        [(>= (length acc) 3) acc]
+        [(far-from-selected? acc (second cand) (third cand)) (cons cand acc)]
+        [else acc])))
+  (if (pair? distinct-rev)
+      (reverse distinct-rev)
+      (list (list 'active-army-front army-x army-y))))
+
+;; Advance late-game Pro multi-front camera fixation when dwell window is satisfied.
+(define (cortex-step-pro-camera-fixation! cortex obs
+                                          #:dwell-frames [dwell-f PRO-CAMERA-ROTATION-CADENCE-FRAMES]
+                                          #:crisis-dwell-frames [crisis-f PRO-CAMERA-CRISIS-DWELL-FRAMES])
+  (define frame
+    (let ([f (and (hash? obs) (hash-ref obs 'frame 0))])
+      (if (exact-integer? f) (max 0 f) 0)))
+  (define bmarks (human-cortex-camera-bookmarks cortex))
+  (define prev-f0 (hash-ref bmarks 'pro-late-fixation-frame #f))
+  (when (and (exact-integer? prev-f0) (< frame prev-f0))
+    (hash-remove! bmarks 'pro-late-fixation-frame)
+    (hash-remove! bmarks 'pro-late-last-was-crisis?))
+  (define prev-f (hash-ref bmarks 'pro-late-fixation-frame #f))
+  (define cur-idx (let ([i (hash-ref bmarks 'pro-late-fixation-idx 0)]) (if (exact-integer? i) (max 0 i) 0)))
+  (define cur-cx (exact->inexact (human-cortex-cam-x cortex)))
+  (define cur-cy (exact->inexact (human-cortex-cam-y cortex)))
+  (define bx (clamp-cortex-cam-coord (hash-ref obs 'base-x SC2-DEFAULT-HOME-BASE-X) SC2-DEFAULT-HOME-BASE-X))
+  (define by (clamp-cortex-cam-coord (hash-ref obs 'base-y SC2-DEFAULT-HOME-BASE-Y) SC2-DEFAULT-HOME-BASE-Y))
+  (define th-pts (cortex-extract-owned-townhall-pts obs bx by))
+  (define enemy-units (let ([es (hash-ref obs 'enemy-units '())]) (if (list? es) es '())))
+  (define crisis-pt
+    (and (or (eq? (hash-ref obs 'under-attack #f) #t)
+             (eq? (hash-ref obs 'under-cheese-rush #f) #t))
+         (pair? enemy-units)
+         (for/first ([e (in-list enemy-units)]
+                     #:when (and (hash? e)
+                                 (real? (hash-ref e 'x #f))
+                                 (real? (hash-ref e 'y #f))
+                                 (let ([ex (exact->inexact (hash-ref e 'x))]
+                                       [ey (exact->inexact (hash-ref e 'y))])
+                                   (or (<= (cortex-cam-dist-sq ex ey bx by) 625.0)
+                                       (for/or ([tp (in-list th-pts)])
+                                         (<= (cortex-cam-dist-sq ex ey (car tp) (cdr tp)) 625.0))))))
+           (cons (clamp-cortex-cam-coord (hash-ref e 'x bx) bx)
+                 (clamp-cortex-cam-coord (hash-ref e 'y by) by)))))
+  (define allow-crisis-step?
+    (and crisis-pt
+         (not (eq? (hash-ref bmarks 'pro-late-last-was-crisis? #f) #t))
+         (> (cortex-cam-dist-sq (car crisis-pt) (cdr crisis-pt) cur-cx cur-cy)
+            PRO-CAMERA-MICRO-PAN-EPS-SQ))) ; physics: <=6t camera pan stays on same SC2 screen
+  (define eff-min-dwell
+    (if allow-crisis-step?
+        (max PRO-CAMERA-CRISIS-DWELL-FRAMES crisis-f)
+        (max PRO-CAMERA-MIN-DWELL-FRAMES dwell-f))) ; pro-data: 36f ~37 SPM pro screen-shift cadence
+  (cond
+    [(or (<= frame 0)
+         (and (exact-integer? prev-f) (< (- frame prev-f) eff-min-dwell)))
+     #f]
+    [allow-crisis-step?
+     (define cx (car crisis-pt))
+     (define cy (cdr crisis-pt))
+     (hash-set! bmarks 'pro-late-fixation-frame frame)
+     (hash-set! bmarks 'pro-late-fixation-x cx)
+     (hash-set! bmarks 'pro-late-fixation-y cy)
+     (hash-set! bmarks 'pro-late-last-was-crisis? #t)
+     (cortex-move-camera! cortex cx cy)
+     (list 'camera-focus 'crisis cx cy)]
+    [else
+     (hash-set! bmarks 'pro-late-last-was-crisis? #f)
+     (define targets (cortex-select-late-game-fixation-targets cortex obs))
+     (define n (max 1 (length targets)))
+     (define start-idx (if (exact-integer? prev-f) (modulo (add1 cur-idx) n) 0))
+     (define chosen-pair
+       (for/first ([off (in-range n)]
+                   #:do [(define idx (modulo (+ start-idx off) n))
+                         (define entry (list-ref targets idx))]
+                   #:when (> (cortex-cam-dist-sq (second entry) (third entry) cur-cx cur-cy)
+                             PRO-CAMERA-MICRO-PAN-EPS-SQ)) ; physics: <=6t camera pan stays on same SC2 screen
+         (cons idx entry)))
+     (cond
+       [(not chosen-pair) #f]
+       [else
+        (define chosen-idx (car chosen-pair))
+        (define entry (cdr chosen-pair))
+        (define zsym (first entry))
+        (define tx (second entry))
+        (define ty (third entry))
+        (hash-set! bmarks 'pro-late-fixation-frame frame)
+        (hash-set! bmarks 'pro-late-fixation-idx chosen-idx)
+        (hash-set! bmarks 'pro-late-fixation-x tx)
+        (hash-set! bmarks 'pro-late-fixation-y ty)
+        (cortex-move-camera! cortex tx ty)
+        (list 'camera-focus zsym tx ty)])]))

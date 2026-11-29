@@ -48,6 +48,12 @@
          compute-target-comp-mix
          comp-mix->tech-roots
          compute-owm-arrival-safety-floor
+         post-pressure-third-base-rebound-ready?
+         scenario-weights-has-defensive-lock?
+         derive-post-pressure-third-base-rebound?
+         extract-third-base-progress
+         third-base-vespene-ramp-ready?
+         third-base-vespene-ramp-target-geysers
          macro-game-plan-desired-addons
          macro-game-plan-comp-weight
          macro-game-plan-tier-for-category
@@ -697,6 +703,235 @@
          0.0
          (max 16.0 (* k eff-enemy-army p-arrival)))]))
 
+(define NON-COMBAT-EHP-EXCLUDED-SYMS
+  '(drone drone-burrowed probe scv mule larva egg cocoon
+    overlord overlord-cocoon overlord-transport transport-overlord-cocoon dropperlord
+    overseer overseer-siege-mode observer observer-siege-mode
+    warp-prism warp-prism-phasing medivac
+    changeling changeling-zealot changeling-marine changeling-marine-shield
+    changeling-zergling changeling-zergling-wings
+    creep-tumor creep-tumor-burrowed creep-tumor-queen point-defense-drone))
+
+(define (compute-unit-counts-combat-ehp u-counts [fallback-army-supply 0.0])
+  (define raw-ehp
+    (if (hash? u-counts)
+        (for/fold ([acc 0.0]) ([(sym cnt) (in-hash u-counts)])
+          (if (or (not (symbol? sym))
+                  (not (real? cnt))
+                  (<= cnt 0)
+                  (memq sym NON-COMBAT-EHP-EXCLUDED-SYMS))
+              acc
+              (let* ([st (sc2-unit-combat-stats sym)]
+                     [hp (hash-ref st 'max-hp 80)]
+                     [sh (hash-ref st 'max-shield 0)]
+                     [u-ehp (+ (exact->inexact (if (real? hp) hp 80))
+                               (exact->inexact (if (real? sh) sh 0)))])
+                (+ acc (* (exact->inexact cnt) u-ehp)))))
+        0.0))
+  (if (> raw-ehp 0.0)
+      raw-ehp
+      (* 55.0 (max 0.0 (exact->inexact fallback-army-supply))))) ; physics: ~55 EHP per LotV army supply
+
+(define (post-pressure-third-base-rebound-ready?
+         race
+         #:frame [frame 0]
+         #:active-bases [active-bases 1]
+         #:total-bases [total-bases 1]
+         #:workers [workers 12]
+         #:ally-army-ehp [ally-ehp 0.0]
+         #:imminent-enemy-ehp [imm-ehp 0.0]
+         #:defender-bonus [def-bonus 150.0]
+         #:under-immediate-attack? [under-atk? #f]
+         #:early-crisis? [crisis? #f]
+         #:enemy-one-base-allin? [one-base-allin? #f])
+  (and (= active-bases 2)
+       (= total-bases 2)
+       (not under-atk?)
+       (not crisis?)
+       (not one-base-allin?)
+       (>= frame (SC2-SECONDS->FRAMES (if (eq? race 'Zerg) 175.0 245.0))) ; pro-data: Zerg 2:55 / P-T 4:05 post-hold 3rd-base window
+       (>= workers (if (eq? race 'Zerg) 28 34)) ; pro-data: ~0.68 2-base saturation rebound threshold
+       (>= (+ (exact->inexact ally-ehp) (exact->inexact def-bonus))
+           (* 1.05 (max 0.0 (exact->inexact imm-ehp)))))) ; physics: defender EHP covers imminent OWM arrival wave with 5% margin
+
+(define (scenario-weights-has-defensive-lock? scenario-weights [mirror-signals #f])
+  (define sw
+    (cond
+      [(and (list? scenario-weights) (pair? scenario-weights)) scenario-weights]
+      [(and (hash? mirror-signals) (pair? (hash-ref mirror-signals 'scenario-weights #f)))
+       (hash-ref mirror-signals 'scenario-weights)]
+      [else #f]))
+  (and (list? sw)
+       (ormap (lambda (p)
+                (and (pair? p)
+                     (memq (car p) '(defensive-anti-allin two-base-timing one-base-allin))
+                     (real? (cdr p))
+                     (>= (cdr p) 0.20))) ; governor-param: >=20% anti-allin or 2-base scenario weight
+              sw)))
+
+(define (derive-post-pressure-third-base-rebound?
+         race
+         #:frame [frame 0]
+         #:active-bases [active-bases 1]
+         #:total-bases [total-bases 1]
+         #:workers [workers 12]
+         #:army-supply [army-supply 0]
+         #:enemy-threat-supply [enemy-threat-supply 0]
+         #:under-attack? [under-atk? #f]
+         #:early-crisis? [crisis? #f]
+         #:unit-counts [unit-counts (hasheq)]
+         #:ready-bldg-counts [ready-bldg-counts (hasheq)]
+         #:enemy-unit-counts [enemy-u-counts (hasheq)]
+         #:enemy-building-counts [enemy-b-counts (hasheq)]
+         #:owm-summary [owm-summary #f]
+         #:mirror-signals [mirror-signals #f]
+         #:scenario-weights [scenario-weights #f])
+  (define has-owm? (opponent-world-summary? owm-summary))
+  (define ally-ehp
+    (if (and (hash? mirror-signals) (real? (hash-ref mirror-signals 'ally-army-ehp #f)))
+        (exact->inexact (hash-ref mirror-signals 'ally-army-ehp 0.0))
+        (compute-unit-counts-combat-ehp unit-counts army-supply)))
+  (define ready-def-cnt
+    (safe-ht-sum ready-bldg-counts '(bunker shield-battery photon-cannon spine-crawler planetary-fortress)))
+  (define def-bonus
+    (if (and (hash? mirror-signals) (real? (hash-ref mirror-signals 'defender-bonus #f)))
+        (exact->inexact (hash-ref mirror-signals 'defender-bonus 150.0))
+        (+ 150.0 (* 100.0 (exact->inexact (min 3 ready-def-cnt)))))) ; physics: ramp/wall + static defense EHP bonus
+  (define rush-prob (safe-sig-real mirror-signals 'rush-prob 0.0))
+  (define proxy-prob (safe-sig-real mirror-signals 'proxy-all-in-posterior 0.0))
+  (define stopped-exp?
+    (if has-owm?
+        (and (opponent-world-summary-stopped-expanding? owm-summary) #t)
+        (safe-sig-bool mirror-signals 'opp-stopped-expanding? #f)))
+  (define p-arr
+    (if (> enemy-threat-supply 0)
+        1.0
+        (min 0.90 (+ 0.45 (* 0.35 (max rush-prob proxy-prob)) (if stopped-exp? 0.15 0.0)))))
+  (define believed-sup
+    (max (if has-owm? (exact->inexact (opponent-world-summary-believed-total-army-supply owm-summary)) 0.0)
+         (safe-sig-real mirror-signals 'believed-enemy-army-supply 0.0)))
+  (define vis-enemy-ehp (compute-unit-counts-combat-ehp enemy-u-counts 0.0))
+  (define threat-ehp (* 55.0 (max 0.0 (exact->inexact enemy-threat-supply)))) ; physics: ~55 EHP per threat supply
+  (define imm-ehp
+    (if (and (hash? mirror-signals) (real? (hash-ref mirror-signals 'imminent-enemy-ehp #f)))
+        (exact->inexact (hash-ref mirror-signals 'imminent-enemy-ehp 0.0))
+        (max threat-ehp (* p-arr vis-enemy-ehp) (* 55.0 believed-sup p-arr)))) ; physics: arrival-weighted enemy wave EHP
+  (define has-pressure-context?
+    (or (> ready-def-cnt 0)
+        (> vis-enemy-ehp 0.0)
+        (> believed-sup 0.0)
+        (> enemy-threat-supply 0)
+        (> rush-prob 0.05) ; governor-param: non-zero early rush posterior
+        (> proxy-prob 0.05) ; governor-param: non-zero proxy posterior
+        stopped-exp?
+        (scenario-weights-has-defensive-lock? scenario-weights mirror-signals)
+        (and (hash? mirror-signals)
+             (or (real? (hash-ref mirror-signals 'imminent-enemy-ehp #f))
+                 (real? (hash-ref mirror-signals 'ally-army-ehp #f))))))
+  (define enemy-th-cnt
+    (safe-ht-sum enemy-b-counts
+                 '(hatchery lair hive nexus command-center command-center-flying
+                   orbital-command orbital-command-flying planetary-fortress)))
+  (define est-enemy-bases
+    (max enemy-th-cnt
+         (if has-owm?
+             (max (opponent-world-summary-confirmed-bases owm-summary)
+                  (owm-estimated-enemy-bases owm-summary))
+             (inexact->exact (floor (max (safe-sig-real mirror-signals 'enemy-bases 0.0)
+                                         (safe-sig-real mirror-signals 'enemy-estimated-bases 0.0)))))))
+  (define explicit-1b-allin
+    (and (hash? mirror-signals)
+         (boolean? (hash-ref mirror-signals 'enemy-one-base-allin? 'unset))
+         (hash-ref mirror-signals 'enemy-one-base-allin? #f)))
+  (define inferred-1b-allin?
+    (and (<= est-enemy-bases 1)
+         (< frame (SC2-SECONDS->FRAMES 330.0)) ; pro-data: 1-base all-in window (< 5:30)
+         (< (+ ally-ehp def-bonus) (+ (* 1.35 (max imm-ehp vis-enemy-ehp)) 250.0)) ; physics: uncrushed 1-base wave
+         (or (>= proxy-prob 0.50)
+             (safe-sig-bool mirror-signals 'enemy-missing-main-prod? #f)
+             (>= (safe-ht-count enemy-b-counts 'photon-cannon) 1)
+             (and (safe-sig-bool mirror-signals 'enemy-1base-double-gas? #f)
+                  (>= rush-prob 0.45))
+             (and (or (safe-sig-bool mirror-signals 'enemy-early-pool? #f)
+                      (>= rush-prob 0.55))
+                  (or (>= (safe-ht-count enemy-u-counts 'zergling) 8)
+                      (>= (safe-ht-count enemy-u-counts 'baneling) 2)
+                      (>= (safe-ht-count enemy-u-counts 'roach) 5)
+                      (>= (safe-ht-count enemy-u-counts 'marauder) 3)
+                      (>= (safe-ht-count enemy-u-counts 'zealot) 4))))))
+  (define one-base-allin?
+    (if (and (hash? mirror-signals) (boolean? (hash-ref mirror-signals 'enemy-one-base-allin? 'unset)))
+        explicit-1b-allin
+        inferred-1b-allin?))
+  (and has-pressure-context?
+       (post-pressure-third-base-rebound-ready?
+        race
+        #:frame frame
+        #:active-bases active-bases
+        #:total-bases total-bases
+        #:workers workers
+        #:ally-army-ehp ally-ehp
+        #:imminent-enemy-ehp imm-ehp
+        #:defender-bonus def-bonus
+        #:under-immediate-attack? under-atk?
+        #:early-crisis? crisis?
+        #:enemy-one-base-allin? one-base-allin?)))
+
+(define (extract-third-base-progress mirror-signals [in-progress-tech-etas #f] [race 'Terran])
+  (define sig-bp (safe-sig-real mirror-signals 'third-base-progress -1.0))
+  (cond
+    [(>= sig-bp 0.0) sig-bp]
+    [(hash? in-progress-tech-etas)
+     (define th-sym (case race [(Zerg) 'hatchery] [(Terran) 'command-center] [else 'nexus]))
+     (define eta (hash-ref in-progress-tech-etas th-sym #f))
+     (define build-sec (case race [(Zerg) 71.0] [(Terran) 71.0] [else 71.0]))
+     (if (and (real? eta) (>= eta 0.0))
+         (max 0.0 (min 1.0 (- 1.0 (/ (exact->inexact eta) build-sec))))
+         0.0)]
+    [else 0.0]))
+
+(define (third-base-vespene-ramp-ready?
+         race
+         #:active-bases [active-bases 1]
+         #:total-bases [total-bases 1]
+         #:third-base-progress [third-bp 0.0]
+         #:workers [workers 12]
+         #:minerals [minerals 50]
+         #:gas [gas 0]
+         #:under-immediate-attack? [under-atk? #f]
+         #:early-crisis? [crisis? #f])
+  (and (>= total-bases 3)
+       (or (>= active-bases 3)
+           (>= (exact->inexact third-bp) 0.65)) ; pro-data: 3rd Town Hall completed or >=65% progress
+       (not under-atk?)
+       (not crisis?)
+       (>= workers (if (eq? race 'Zerg) 40 42)) ; pro-data: 3-base 5th-6th gas worker ramp (40Z / 42P-T)
+       (>= minerals 150) ; physics: 2x geyser mineral floor (150M)
+       (< gas 350))) ; governor-param: suppress 5th-6th gas ramp when floating >=350G
+
+(define (third-base-vespene-ramp-target-geysers
+         race
+         #:active-bases [active-bases 1]
+         #:total-bases [total-bases 1]
+         #:third-base-progress [third-bp 0.0]
+         #:workers [workers 12]
+         #:minerals [minerals 50]
+         #:gas [gas 0]
+         #:under-immediate-attack? [under-atk? #f]
+         #:early-crisis? [crisis? #f])
+  (if (third-base-vespene-ramp-ready?
+       race
+       #:active-bases active-bases
+       #:total-bases total-bases
+       #:third-base-progress third-bp
+       #:workers workers
+       #:minerals minerals
+       #:gas gas
+       #:under-immediate-attack? under-atk?
+       #:early-crisis? crisis?)
+      6
+      0))
+
 (define (build-macro-game-plan
          #:race race
          #:enemy-race enemy-race
@@ -805,15 +1040,35 @@
       [else 'macro-expand]))
 
   ;; Target bases: Pro-curve + OWM enemy-base lead (Zerg +1 base lead; anti-turtle +1)
+  (define post-pressure-rebound-3rd?
+    (and (not cheese-active?)
+         (derive-post-pressure-third-base-rebound?
+          race
+          #:frame frame
+          #:active-bases active-bases
+          #:total-bases total-bases
+          #:workers workers
+          #:army-supply army-supply
+          #:enemy-threat-supply enemy-threat-supply
+          #:under-attack? under-attack?
+          #:early-crisis? (and (eq? posture 'defend-rush) under-attack?)
+          #:unit-counts unit-counts
+          #:ready-bldg-counts ready-bldg-counts
+          #:enemy-unit-counts enemy-u-counts
+          #:enemy-building-counts enemy-b-counts
+          #:owm-summary owm-summary
+          #:mirror-signals mirror-signals
+          #:scenario-weights eff-scenario-weights)))
   (define matchup-base-lead (if (eq? race 'Zerg) 1 0))
   (define raw-target-bases
     (if cheese-active?
         (cheese-build-spec-max-bases cheese-spec)
-        (let ([base-tgt
-               (min 6
-                    (max pro-bases
-                         (+ enemy-bases matchup-base-lead
-                            (if (eq? posture 'anti-turtle) 1 0))))])
+        (let* ([base-tgt
+                (min 6
+                     (max pro-bases
+                          (if post-pressure-rebound-3rd? 3 0)
+                          (+ enemy-bases matchup-base-lead
+                             (if (eq? posture 'anti-turtle) 1 0))))])
           (if (and half-deplete-lead-due? (not (eq? posture 'defend-rush)))
               (min 7 (max base-tgt (add1 total-bases)))
               base-tgt))))
@@ -891,11 +1146,14 @@
                (if (eq? posture 'anti-turtle) 0.4 0.0)
                (if army-deficit? -0.5 0.0)))]))
   (define expand-urgency
-    (if (and half-deplete-lead-due?
-             (not cheese-active?)
-             (not (eq? posture 'defend-rush)))
-        (min 2.0 (max expand-urgency0 1.35))
-        expand-urgency0))
+    (cond
+      [(and half-deplete-lead-due?
+            (not cheese-active?)
+            (not (eq? posture 'defend-rush)))
+       (min 2.0 (max expand-urgency0 1.35))]
+      [post-pressure-rebound-3rd?
+       (min 2.0 (max expand-urgency0 1.25))]
+      [else expand-urgency0]))
 
   ;; Target composition & derived Terran addon goals (fixes Reactor-locked Factory!)
   (define comp-mix
@@ -922,19 +1180,41 @@
   (define desired-fac-tl-cnt (if need-fac-tl? fac-cnt 0))
   (define desired-sp-tl-cnt  (if need-sp-tl? (min 1 sp-cnt) 0))
 
-  ;; Target geysers from Pro worker thresholds + gas-heavy comp tilt
+  ;; Target geysers from Pro worker thresholds + gas-heavy comp tilt + 3rd-base 5th-6th gas ramp
   (define g-thresh (pro-matchup-curve-gas-worker-thresholds curve))
   (define base-geysers
     (for/sum ([wt (in-list g-thresh)])
       (if (>= workers wt) 1 0)))
-  (define target-gas-geysers
+  (define plan-third-bp
+    (extract-third-base-progress
+     mirror-signals
+     (and (hash? mirror-signals) (hash-ref mirror-signals 'in-progress-tech-etas #f))
+     race))
+  (define ramp-5th-6th-geysers
+    (third-base-vespene-ramp-target-geysers
+     race
+     #:active-bases active-bases
+     #:total-bases total-bases
+     #:third-base-progress plan-third-bp
+     #:workers workers
+     #:minerals minerals
+     #:gas gas
+     #:under-immediate-attack? under-attack?
+     #:early-crisis? (and (eq? posture 'defend-rush) under-attack?)))
+  (define raw-target-gas-geysers
     (min (* 2 (max 1 total-bases))
          (max base-geysers
+              ramp-5th-6th-geysers
               (if (or need-fac-tl?
                       (>= (hash-ref comp-mix 'corruptor 0.0) 0.15)
                       (>= (hash-ref comp-mix 'colossus 0.0) 0.10))
                   (min (* 2 (max 1 active-bases)) 2)
                   0))))
+  (define target-gas-geysers
+    (if (and (>= gas SC2-GAS-FLOAT-PULL-THRESHOLD)
+             (< active-bases 4))
+        (min raw-target-gas-geysers 4)
+        raw-target-gas-geysers))
 
   (macro-game-plan
    race enemy-race frame posture
@@ -1492,15 +1772,30 @@
       (define extra-geyser-deferred-by-gas-bank?
         (and (memq sym '(extractor refinery assimilator))
              (let* ([cur-gb (bldg-count-equivalent total-bldg-counts sym)]
+                    [synth-third-bp (extract-third-base-progress raw-mirror-signals #f race)]
+                    [vespene-ramp-5-6?
+                     (and (< cur-gb 6)
+                          (third-base-vespene-ramp-ready?
+                           race
+                           #:active-bases active-bases
+                           #:total-bases plan-total-townhalls
+                           #:third-base-progress synth-third-bp
+                           #:workers workers
+                           #:minerals minerals
+                           #:gas gas
+                           #:under-immediate-attack? under-attack?
+                           #:early-crisis? under-early-rush-crisis?))]
                     [zerg-cap-air-gas-needed?
                      (and (eq? race 'Zerg)
                           (eq? sym 'extractor)
                           (or enemy-cap-air? opp-cap-air-override?)
                           (< gas 200) ; physics: resource bank plan threshold
                           (< cur-gb 4)
-                          (>= workers 14))])
-               (or (not (gas-building-cap-ok? cur-gb active-bases))
+                          (>= workers 14))]) ; pro-data: minimum 1-base gas worker floor
+               (or (and (not vespene-ramp-5-6?)
+                        (not (gas-building-cap-ok? cur-gb active-bases)))
                    (and (not zerg-cap-air-gas-needed?)
+                        (not vespene-ramp-5-6?)
                         (< workers (pro-min-workers-for-next-gas-bldg race enemy-race cur-gb)))
                    early-zero-army-attack?
                    (and supply-lockout-active?
@@ -1522,7 +1817,8 @@
                         (not under-early-rush-crisis?))
                    (and (> cur-gb 0)
                         (>= gas (cond
-                                  [(>= active-bases 4) 650]
+                                  [vespene-ramp-5-6? 350]
+                                  [(>= active-bases 4) SC2-GAS-FLOAT-PULL-THRESHOLD]
                                   [(and (>= cur-gb 2) (>= workers 42)) 450] ; pro-data: matchup worker/supply milestone
                                   [else 250])))))))
       (define late-tech-deferred-by-low-army?
@@ -2086,6 +2382,88 @@
                   (add-goal-spec! 'tempest 'army-production 'train 8 545.0 'protoss-aa-response)
                   (add-goal-spec! 'void-ray 'army-production 'train 8 540.0 'protoss-aa-response))
               (add-goal-spec! 'phoenix 'army-production 'train 6 540.0 'protoss-aa-response)))))
+
+    ;; Post-hold 3rd-base rebound + Zerg Pro 3rd Hatchery timing
+    (define synth-post-hold-3rd?
+      (derive-post-pressure-third-base-rebound?
+       race
+       #:frame frame
+       #:active-bases active-bases
+       #:total-bases plan-total-townhalls
+       #:workers workers
+       #:army-supply army-supply
+       #:enemy-threat-supply enemy-threat-supply
+       #:under-attack? under-attack?
+       #:early-crisis? under-early-rush-crisis?
+       #:unit-counts unit-counts
+       #:ready-bldg-counts ready-bldg-counts
+       #:enemy-unit-counts enemy-u-counts
+       #:enemy-building-counts enemy-b-counts
+       #:owm-summary (and (hash? raw-mirror-signals) (hash-ref raw-mirror-signals 'owm-summary #f))
+       #:mirror-signals raw-mirror-signals))
+    (when (and synth-post-hold-3rd?
+               (or (not eff-req-aa?) (<= enemy-threat-supply 0) (>= minerals 400))) ; physics: avoid <400M expansion escrow lock while AA counter drains bank
+      (case race
+        [(Zerg)
+         (when (> (bldg-count-equivalent total-bldg-counts 'spawning-pool) 0)
+           (add-goal-spec! 'hatchery 'economy-expansion 'build 3 565.0 'post-pressure-3rd-rebound))]
+        [(Protoss)
+         (define robo-bay-colossus-yield?
+           (and (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0)
+                (>= gas 150) ; physics: RoboBay 150G / Colossus 200G escrow window
+                (or (and (> (bldg-count-equivalent ready-bldg-counts 'robotics-bay) 0)
+                         (< (unit-count-equivalent unit-counts 'colossus) 2)
+                         (< minerals 700)) ; physics: Nexus(400M)+Colossus(300M) core-2 yield
+                    (and (memq enemy-race '(Protoss Terran))
+                         (= (bldg-count-equivalent total-bldg-counts 'robotics-bay) 0)
+                         (< minerals 300))))) ; physics: RoboBay(150M)+GW/Probe floor yield
+         (when (and (> (bldg-count-equivalent total-bldg-counts 'gateway) 0)
+                    (not robo-bay-colossus-yield?))
+           (add-goal-spec! 'nexus 'economy-expansion 'build 3 565.0 'post-pressure-3rd-rebound))]
+        [(Terran)
+         (define terran-5m-scv-first?
+           (and (>= frame (SC2-SECONDS->FRAMES 300.0)) ; pro-data: 5:00 peaceful 3rd CC window
+                (< frame (SC2-SECONDS->FRAMES 390.0)) ; pro-data: 6:30 peaceful 3rd CC ceiling
+                (>= workers 36) ; pro-data: 36w 2-base Terran saturation
+                (< workers 42) ; pro-data: 42w 2-base Terran full saturation
+                (< minerals 400) ; physics: 400M CC cash-ready threshold
+                (not (scenario-weights-has-defensive-lock? #f raw-mirror-signals))))
+         (when (> (bldg-count-equivalent total-bldg-counts 'barracks) 0)
+           (add-goal-spec! 'command-center 'economy-expansion 'expand 3
+                           (if terran-5m-scv-first? 560.0 565.0)
+                           'post-pressure-3rd-rebound))]))
+    (define synth-3rd-bp (extract-third-base-progress raw-mirror-signals #f race))
+    (when (third-base-vespene-ramp-ready?
+           race
+           #:active-bases active-bases
+           #:total-bases plan-total-townhalls
+           #:third-base-progress synth-3rd-bp
+           #:workers workers
+           #:minerals minerals
+           #:gas gas
+           #:under-immediate-attack? under-attack?
+           #:early-crisis? (or under-early-rush-crisis? crisis-defer?))
+      (define ramp-gb-sym (case race [(Zerg) 'extractor] [(Terran) 'refinery] [else 'assimilator]))
+      (define yield-to-zerg-4th-hatch?
+        (and (eq? race 'Zerg)
+             (= active-bases 3)
+             (= plan-total-townhalls 3)
+             (>= workers 44) ; pro-data: 3-base Zerg 4th Hatchery saturation threshold
+             (>= army-supply 20) ; pro-data: >=20 army supply 4th Hatchery unlock
+             (>= minerals 275))) ; physics: 275M Hatchery cash-ready threshold
+      (define spire-floor-hold?
+        (and (eq? race 'Zerg)
+             enemy-cap-air?
+             (= (bldg-count-equivalent total-bldg-counts 'spire) 0)
+             (= (bldg-count-equivalent total-bldg-counts 'greater-spire) 0)
+             (>= (bldg-count-equivalent total-bldg-counts 'extractor) 4)
+             (>= gas 140) ; physics: Spire 200G escrow window
+             (< minerals 225))) ; physics: Spire(200M)+Extractor(25M)=225M
+      (when (and (< (bldg-count-equivalent total-bldg-counts ramp-gb-sym) 6)
+                 (not spire-floor-hold?))
+        (add-goal-spec! ramp-gb-sym 'production-scaling 'build 6
+                        (if yield-to-zerg-4th-hatch? 464.0 538.0)
+                        'third-base-vespene-ramp)))
 
     ;; W7-P0-4-belief: Zerg Pro 3rd Hatchery timing (~28-32W / ~190-220s) ahead of secondary 2-base tech
     (when (and (eq? race 'Zerg)
