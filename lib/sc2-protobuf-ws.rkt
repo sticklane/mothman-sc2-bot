@@ -17712,7 +17712,8 @@
             (define place-pt0
               (or repower-place-pt
                   (and (memq norm '(command-center nexus hatchery))
-                       (> (pt-dist home-x home-y req-x req-y) SC2-BASE-RESOURCE-RADIUS)
+                       (> (pt-dist home-x home-y req-x req-y)
+                          (if (eq? norm 'command-center) 16.0 SC2-BASE-RESOURCE-RADIUS)) ; physics: 16.0t in-main high-ground CC plateau radius
                        (find-best-expansion-placement ws-conn ab-id home-x home-y units
                                                       #:req-x req-x
                                                       #:req-y req-y
@@ -17741,7 +17742,9 @@
                                                     #:cur-loop cur-loop
                                                     #:prefer-3x3-fallback? terran-5x3-missed?
                                                     #:min-pylon-spacing pylon-spacing-target
-                                                    #:target-terrain-height (and pylon-supply-blocked-or-stalled?
+                                                    #:target-terrain-height (and (or pylon-supply-blocked-or-stalled?
+                                                                                     (and (eq? norm 'command-center)
+                                                                                          (<= (pt-dist home-x home-y req-x req-y) 16.0))) ; physics: keep <= 16.0t in-main CC on Main high ground
                                                                                  (sc2-image-grid? main-th-grid)
                                                                                  main-home-h))))
             (define std-ws-open? (and (sc2-ws-conn? ws-conn) (not (sc2-ws-conn-closed? ws-conn))))
@@ -21926,14 +21929,19 @@
                         [else #f]))
       c))
 
+  (define linked-fcam-ht #f)
   ;; Link any immediately preceding framing camera move to its target unit command if unlinked
   (let link-loop ([rem filtered0] [prev #f])
     (unless (null? rem)
       (define cur (car rem))
-      (when (and (sc2-raw-unit-command? cur)
-                 (framing-camera-cmd? prev)
-                 (not (hash-ref SC2-CMD-FRAMING-CAM cur #f)))
-        (hash-set! SC2-CMD-FRAMING-CAM cur prev))
+      (when (sc2-raw-unit-command? cur)
+        (when (and (framing-camera-cmd? prev)
+                   (not (hash-ref SC2-CMD-FRAMING-CAM cur #f)))
+          (hash-set! SC2-CMD-FRAMING-CAM cur prev))
+        (define fc (hash-ref SC2-CMD-FRAMING-CAM cur #f))
+        (when fc
+          (unless linked-fcam-ht (set! linked-fcam-ht (make-hasheq)))
+          (hash-set! linked-fcam-ht fc #t)))
       (link-loop (cdr rem) cur)))
 
   (define (clone-trimmed-cmd orig kept-tags)
@@ -21949,20 +21957,57 @@
     (when fcam (hash-set! SC2-CMD-FRAMING-CAM nc fcam))
     nc)
 
+  ;; Intra-step per-tag P2 coalescing: keep only the last non-queued, non-urgent P2 (16/23)
+  ;; command for each unit-tag in the step before noop checks and APM charging.
+  (define (coalescable-p2-move-atk-cmd? c)
+    (and (sc2-raw-unit-command? c)
+         (not (sc2-raw-unit-command-queue? c))
+         (not (urgent-survival-cmd? c))
+         (not (macro-econ-cmd? c))
+         (memv (sc2-raw-unit-command-ability-id c) '(16 23)) ; physics: SC2 Move (16) and Attack (23) ability IDs
+         (= (wire-cmd-priority-tier c) 2))) ; governor-param: Tier P2 tactical micro commands
+
+  (define filtered-intra-p2
+    (if (> cur-loop 0) ; physics: live in-game steps (> 0) coalesce intra-step P2 per-tag duplicates
+        (let ([seen-p2-tags (mutable-seteqv)])
+          (let rev-loop ([rem (reverse filtered0)] [acc '()])
+            (if (null? rem)
+                acc
+                (let ([c (car rem)])
+                  (if (not (coalescable-p2-move-atk-cmd? c))
+                      (rev-loop (cdr rem) (cons c acc))
+                      (let* ([orig-tags (sc2-raw-unit-command-unit-tags c)]
+                             [kept-rev '()])
+                        (for ([t (in-list orig-tags)])
+                          (when (or (not (exact-integer? t))
+                                    (not (set-member? seen-p2-tags t)))
+                            (when (exact-integer? t)
+                              (set-add! seen-p2-tags t))
+                            (set! kept-rev (cons t kept-rev))))
+                        (define kept-tags (reverse kept-rev))
+                        (cond
+                          [(null? kept-tags)
+                           (rev-loop (cdr rem) acc)]
+                          [(= (length kept-tags) (length orig-tags))
+                           (rev-loop (cdr rem) (cons c acc))]
+                          [else
+                           (rev-loop (cdr rem) (cons (clone-trimmed-cmd c kept-tags) acc))])))))))
+        filtered0))
+
   ;; Stage 1a: Tag-level obs noop stripping on ALL commands (INCLUDING urgent-survival 23/16,
   ;; 316/3685 repair target-flip suppression on live damaged allies, & 556/558 already-morphed depots)
   (define has-repair-cmd?
     (ormap (lambda (c)
              (and (sc2-raw-unit-command? c)
-                  (memv (sc2-raw-unit-command-ability-id c) '(316 3685))))
-           filtered0))
+                  (memv (sc2-raw-unit-command-ability-id c) '(316 3685)))) ; physics: SC2 Repair ability IDs
+           filtered-intra-p2))
   (define ally-u-by-tag
     (and has-repair-cmd?
          (sc2-observation? _obs)
          (list? (sc2-observation-units _obs))
          (let ([ht (make-hasheqv)])
            (for ([u (in-list (sc2-observation-units _obs))]
-                 #:when (and (sc2-unit? u) (= (sc2-unit-alliance u) 1)))
+                 #:when (and (sc2-unit? u) (= (sc2-unit-alliance u) 1))) ; physics: alliance 1 = Self
              (hash-set! ht (sc2-unit-tag u) u))
            ht)))
   (define (live-damaged-ally? tag)
@@ -21982,16 +22027,16 @@
              (pair? (sc2-observation-units _obs)))
         (let ()
           (define check-tags (mutable-seteqv))
-          (for ([c (in-list filtered0)]
+          (for ([c (in-list filtered-intra-p2)]
                 #:when (and (sc2-raw-unit-command? c)
                             (not (sc2-raw-unit-command-queue? c))
                             (memv (sc2-raw-unit-command-ability-id c)
-                                  '(16 17 18 23 295 298 316 386 556 558 1183 3666 3685))))
+                                  '(16 17 18 23 295 298 316 386 556 558 1183 3666 3685)))) ; physics: SC2 non-stacking unit order IDs
             (for ([t (in-list (sc2-raw-unit-command-unit-tags c))]
                   #:when (exact-integer? t))
               (set-add! check-tags t)))
           (if (zero? (set-count check-tags))
-              filtered0
+              filtered-intra-p2
               (let ()
                 (define obs-u-by-tag (make-hasheqv))
                 (for ([u (in-list (sc2-observation-units _obs))]
@@ -22039,12 +22084,12 @@
                                            (<= (pt-dist tx ty ox oy)
                                                (if (or (= ab 17) urgent?) 1.0 0.75)))))] ; physics: 0.75t sub-tile jitter threshold
                               [else #f])))]))
-                (for/fold ([acc '()] #:result (reverse acc)) ([c (in-list filtered0)])
+                (for/fold ([acc '()] #:result (reverse acc)) ([c (in-list filtered-intra-p2)])
                   (cond
                     [(and (sc2-raw-unit-command? c)
                           (not (sc2-raw-unit-command-queue? c))
                           (memv (sc2-raw-unit-command-ability-id c)
-                                '(16 17 18 23 295 298 316 386 556 558 1183 3666 3685)))
+                                '(16 17 18 23 295 298 316 386 556 558 1183 3666 3685))) ; physics: SC2 non-stacking unit order IDs
                      (define ab (sc2-raw-unit-command-ability-id c))
                      (define tp (sc2-raw-unit-command-target-pos c))
                      (define tu (sc2-raw-unit-command-target-unit-tag c))
@@ -22060,22 +22105,17 @@
                        [(= (length kept-tags) (length orig-tags)) (cons c acc)]
                        [else (cons (clone-trimmed-cmd c kept-tags) acc)])]
                     [else (cons c acc)])))))
-        filtered0))
+        filtered-intra-p2))
 
-  ;; Stage 1a-p2: O(1) sub-tile P2 move/attack redundant re-issue pruning across advancing frames.
+  ;; Stage 1a-p2: O(1) sub-tile & distance-scaled P2 move/attack redundant re-issue pruning across advancing frames.
   (define filtered-p2-dedup
-    (if (and (> cur-loop 0) (> (hash-count last-p2-unit-cmd) 0))
+    (if (and (> cur-loop 0) (> (hash-count last-p2-unit-cmd) 0)) ; physics: live loop > 0 with prior P2 ledger
         (for/fold ([acc '()] #:result (reverse acc)) ([c (in-list filtered-noops)])
           (cond
-            [(and (sc2-raw-unit-command? c)
-                  (not (sc2-raw-unit-command-queue? c))
-                  (not (urgent-survival-cmd? c))
-                  (not (macro-econ-cmd? c))
-                  (memv (sc2-raw-unit-command-ability-id c) '(16 23))
-                  (= (wire-cmd-priority-tier c) 2))
+            [(coalescable-p2-move-atk-cmd? c)
              (define ab (sc2-raw-unit-command-ability-id c))
              (define raw-tu (sc2-raw-unit-command-target-unit-tag c))
-             (define tu (if (and (exact-integer? raw-tu) (> raw-tu 0)) raw-tu 0))
+             (define tu (if (and (exact-integer? raw-tu) (> raw-tu 0)) raw-tu 0)) ; physics: positive SC2 unit tag
              (define tp (sc2-raw-unit-command-target-pos c))
              (define tx (and (any-point? tp) (rational? (any-point-x tp)) (exact->inexact (any-point-x tp))))
              (define ty (and (any-point? tp) (rational? (any-point-y tp)) (exact->inexact (any-point-y tp))))
@@ -22083,9 +22123,33 @@
              (define kept-tags
                (filter (lambda (t)
                          (define ou (and p2-obs-u-by-tag (hash-ref p2-obs-u-by-tag t #f)))
-                         (or (and ou (null? (sc2-unit-orders ou)))
-                             (not (order-ledger-redundant-p2-reissue?
-                                   last-p2-unit-cmd t ab tu tx ty cur-loop)))) ; physics: <=8f ~0.36s inter-step duplicate window
+                         (define u-ords (and ou (sc2-unit-orders ou)))
+                         (cond
+                           [(and ou (not (pair? u-ords))) #t]
+                           [else
+                            (define-values (eff-win eff-eps-sq)
+                              (if (and ou (pair? u-ords) (= tu 0) tx ty) ; physics: point-target order on non-idle unit
+                                  (let* ([up (sc2-unit-pos ou)]
+                                         [ux (and (any-point? up) (rational? (any-point-x up)) (exact->inexact (any-point-x up)))]
+                                         [uy (and (any-point? up) (rational? (any-point-y up)) (exact->inexact (any-point-y up)))])
+                                    (if (and ux uy)
+                                        (let* ([dx (- tx ux)]
+                                               [dy (- ty uy)]
+                                               [dist-to-target (sqrt (+ (* dx dx) (* dy dy)))]
+                                               [win-f (if (> dist-to-target 16.0) ; physics: > 16.0t long cross-map march horizon
+                                                          12 ; governor-param: 12f (0.54s) cross-map march window
+                                                          8)] ; physics: 8f (0.36s) tactical inter-step duplicate window
+                                               [eps-sq (if (<= dist-to-target 10.0) ; physics: <= 10.0t tactical micro envelope
+                                                           0.5625 ; physics: 0.75t^2 sharp sub-tile jitter threshold
+                                                           (let ([eff-eps (min 3.2 (* 0.14 dist-to-target))]) ; governor-param: 14% angular march tolerance capped at 3.2t
+                                                             (* eff-eps eff-eps)))])
+                                          (values win-f eps-sq))
+                                        (values 8 0.5625))) ; physics: 8f window and 0.75t^2 default tolerance
+                                  (values 8 0.5625))) ; physics: 8f window and 0.75t^2 default tolerance
+                            (not (order-ledger-redundant-p2-reissue?
+                                  last-p2-unit-cmd t ab tu tx ty cur-loop
+                                  #:window-frames eff-win
+                                  #:pos-eps-sq eff-eps-sq))]))
                        orig-tags))
              (cond
                [(null? kept-tags) acc]
@@ -22094,7 +22158,7 @@
             [else (cons c acc)]))
         filtered-noops))
 
-  ;; Drop auto-generated framing camera moves orphaned by unit-command pruning, then keep at most 1 camera move
+  ;; Drop auto-generated or command-linked framing camera moves orphaned by unit-command pruning, then keep at most 1 camera move
   (define live-fcam-ht #f)
   (for ([c (in-list filtered-p2-dedup)]
         #:when (sc2-raw-unit-command? c))
@@ -22103,7 +22167,8 @@
       (unless live-fcam-ht (set! live-fcam-ht (make-hasheq)))
       (hash-set! live-fcam-ht fc #t)))
   (define (non-orphan-cam? c)
-    (or (not (hash-ref SC2-FRAMING-CAM-AUTO-LINKED c #f))
+    (or (and (not (hash-ref SC2-FRAMING-CAM-AUTO-LINKED c #f))
+             (not (and linked-fcam-ht (hash-ref linked-fcam-ht c #f))))
         (and live-fcam-ht (hash-ref live-fcam-ht c #f))))
   (define has-allowed-framing-cam?
     (for/or ([c (in-list filtered-p2-dedup)])

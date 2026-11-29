@@ -911,8 +911,20 @@
                 (or (> cur-worker-cnt-sync 0)
                     (> (hash-ref cst 'peak-worker-cnt 0) 0)
                     (hash-has-key? obs 'mineral-harvesters)))))
+     (define stalled-cheese-macro-abort?
+       (and (not prism-wave-bank?)
+            (or (and (fl>= elapsed-sec 245.0) ; pro-data: 4:05 1-base cheese stall horizon
+                     (<= cur-th-cnt-sync 1) ; physics: still on <= 1 townhall
+                     (>= enemy-confirmed-bases 2) ; pro-data: opponent established >= 2 bases
+                     (< enemy-workers-killed 4) ; pro-data: < 4 worker kills indicates held opening
+                     (fl< my-army-val (flmax 250.0 (fl* 0.85 enemy-army-val)))) ; pro-data: < 0.85x enemy army or < 250M+G floor
+                (and (fl>= elapsed-sec 285.0) ; pro-data: 4:45 held follow-up army deficit horizon
+                     (<= cur-th-cnt-sync 2) ; physics: <= 2 townhalls in held follow-up
+                     (fl>= enemy-army-val 550.0) ; pro-data: >= 550M+G defending enemy army
+                     (fl< my-army-val (fl* 0.65 enemy-army-val)))))) ; pro-data: < 0.65x army value deficit
      (when (or followup-graduated? legacy-timeout-fallback? proxy-destroyed-fallback?
-               no-fplan-float-fallback? cannon-deadlock-fallback? enemy-home-cheese-abort?)
+               no-fplan-float-fallback? cannon-deadlock-fallback? enemy-home-cheese-abort?
+               stalled-cheese-macro-abort?)
        (hash-set! cst 'fallback-triggered? #t)
        (hash-set! cst 'cheese-phase 'fallback)
        (hash-set! cst 'proxy-worker-tags '())
@@ -13269,20 +13281,23 @@
           (set! blocked-nat-expanded-early? #t)
           (set-l2-ctx-blocked-nat-expanded-early?! ctx #t)
           (if live-obs-harvesters?
-              (let*-values ([(in-cc-x in-cc-y) (l2-interior-offset ctx 6.0 -2.0)]
-                            [(ccx ccy)
-                             (order-ledger-resolve-build-coords!
-                              oledger-early 'command-center
-                              in-cc-x in-cc-y
-                              ally-bldgs frame 2.5
-                              #:expansion-pads expansion-pads)])
-                (define sx (safe-coord ccx in-cc-x))
-                (define sy (safe-coord ccy in-cc-y))
+              (let ([hg-pt (l2-find-terran-1base-inmain-cc-spot ctx)])
+                (define-values (sx sy)
+                  (if hg-pt
+                      (values (car hg-pt) (cdr hg-pt))
+                      (let*-values ([(in-cc-x in-cc-y) (l2-interior-offset ctx 6.0 -2.0)] ; physics: interior high-ground fallback offset
+                                    [(ccx ccy)
+                                     (order-ledger-resolve-build-coords!
+                                      oledger-early 'command-center
+                                      in-cc-x in-cc-y
+                                      ally-bldgs frame 2.5 ; physics: 5x5 CC half-size
+                                      #:expansion-pads expansion-pads)])
+                        (values (safe-coord ccx in-cc-x) (safe-coord ccy in-cc-y)))))
                 (l2-emit! ctx (list 'build 'command-center sx sy))
-                (order-ledger-record-issued! oledger-early (+ 820000 (modulo frame 10000))
+                (order-ledger-record-issued! oledger-early (+ 820000 (modulo frame 10000)) ; governor-param: synthetic early-CC ledger ID
                                              'build 'command-center sx sy frame)
                 (set-l2-ctx-bldg-types! ctx (cons 'command-center (l2-ctx-bldg-types ctx))))
-              (let-values ([(in-cc-x in-cc-y) (l2-interior-offset ctx 4.0 0.0)])
+              (let-values ([(in-cc-x in-cc-y) (l2-interior-offset ctx 4.0 0.0)]) ; physics: synthetic non-live interior CC offset
                 (l2-emit! ctx (list 'build 'command-center in-cc-x in-cc-y))))
           (set-l2-ctx-minerals! ctx (max 0 (- (l2-ctx-minerals ctx) (sc2-min-cost 'command-center)))))
         (when (and (>= (l2-ctx-minerals ctx) (sc2-race-townhall-min-cost race))
@@ -23443,19 +23458,20 @@
              (<= (dist2d nat-x nat-y (exact->inexact (hash-ref cc 'x 9999.0)) (exact->inexact (hash-ref cc 'y 9999.0))) 8.0))))
     (define nat-clear-for-float?
       (and (not nat-th-occupied?)
-           (> (dist2d base-x base-y nat-x nat-y) 10.0)
+           (> (dist2d base-x base-y nat-x nat-y) 10.0) ; physics: > 10.0t distinct natural base
            (not natural-blocked?)
-           (not (l2-pad-camped-by-enemy? ctx nat-x nat-y 11.5))))
+           (not (l2-pad-camped-by-enemy? ctx nat-x nat-y 11.5)) ; physics: 11.5t pad-camped check
+           (not (terran-natural-contested-18t? nat-x nat-y base-x base-y enemy-units enemy-bldgs fp natural-blocked? #f))))
     (for ([fb (in-list ally-bldgs)]
           #:when (and (hash? fb)
                       (memq (unit-type-sym fb) '(command-center-flying orbital-command-flying))
                       (<= (hash-ref fb 'order-count 0) 0) (= (hash-ref fb 'order-ability-id 0) 0)))
       (define fid (hash-ref fb 'id 0))
       (when (and (> fid 0)
-                 (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt) (list 'terran-float-cc-land fid) frame 48))
+                 (refractory-allow-action?! (live-bot-runtime-cooldown-tracker rt) (list 'terran-float-cc-land fid) frame 48)) ; governor-param: 48f land retry cooldown
         (define-values (lx ly) (if nat-clear-for-float? (values nat-x nat-y) (l2-select-uncamped-expansion-pad ctx #f)))
         (when (and (real? lx) (real? ly)) (l2-emit! ctx (list 'land-building fid lx ly)))))
-    (when (and nat-clear-for-float? (< frame (SC2-SECONDS->FRAMES 360.0)) (>= (length ccs) 2)
+    (when (and nat-clear-for-float? (< frame (SC2-SECONDS->FRAMES 720.0)) (>= (length ccs) 2) ; pro-data: <= 12:00 float high-ground CC#2 once contain clears
                (for/or ([cc (in-list ccs)])
                  (<= (dist2d base-x base-y (exact->inexact (hash-ref cc 'x 9999.0)) (exact->inexact (hash-ref cc 'y 9999.0))) 6.0)))
       (define high-ground-2nd-cc
@@ -23786,30 +23802,80 @@
         #f))
   (define cc-fail-frames-now (if (hash? cc-retry-st) (hash-ref cc-retry-st 'fail-frames '()) '()))
   (define cc-fails-total (length cc-fail-frames-now))
-  (define terran-nat-cc-in-base-fallback? (and live-game? (= (length ccs) 1) (>= cc-fails-total 2)))
+  (define terran-nat-cc-in-base-fallback? (and live-game? (= (length ccs) 1) (>= cc-fails-total 2))) ; governor-param: >= 2 rejected expand attempts
+  (define flying-extra-ccs
+    (for/sum ([b (in-list ally-bldgs)]
+              #:when (and (hash? b)
+                          (memq (unit-type-sym b) '(command-center-flying orbital-command-flying))
+                          (not (memq b ccs))))
+      1)) ; physics: count lifted Town Halls not in grounded TH partition
+  (define total-owned-ccs (+ (length ccs) flying-extra-ccs))
+  (define terran-1base-zero-pending-cc?
+    (and (= total-owned-ccs 1) ; physics: exactly 1 owned Town Hall
+         (= pend-cc-pre 0) ; physics: zero pending command-center in order ledger
+         (not (l2-worker-carrying-build-ability? ctx 318 'command-center)))) ; physics: SC2 TERRANBUILD_COMMANDCENTER = 318
+  (define terran-nat-contested-18t?
+    (and terran-1base-zero-pending-cc?
+         (terran-natural-contested-18t? nat-x nat-y base-x base-y enemy-units enemy-bldgs fp
+                                        natural-blocked? natural-pad-camped?)))
+  (define terran-main-safe-for-hg-cc?
+    (and terran-1base-zero-pending-cc?
+         (memq 'barracks (l2-ctx-bldg-types ctx))
+         (not (l2-ctx-worker-rush-active? ctx))
+         (or (>= live-army-supply 6.0) ; physics: >= 6.0 army supply stabilizes Main interior
+             (not (fp-grid-ormap-within
+                   (frame-perception-enemy-all-grid fp) base-x base-y 14.0 ; physics: 14.0t Main base breach check
+                   (lambda (e _d2)
+                     (or (fp-entry-bldg? e)
+                         (not (memq (fp-entry-sym e) NON-COMBAT-AND-SCOUT-ENEMY-SYMS))))
+                   #:include-bldgs? #t)))))
+  (define terran-1base-hg-cc-fallback?
+    (and terran-main-safe-for-hg-cc?
+         (>= (l2-ctx-minerals ctx) (sc2-min-cost 'command-center))
+         (or terran-nat-contested-18t?
+             terran-nat-cc-in-base-fallback?
+             (let-values ([(nx0 ny0) (l2-select-uncamped-expansion-pad ctx #t)])
+               (or (not (and nx0 ny0))
+                   (> (fast-dist2d nx0 ny0 nat-x nat-y) 8.0)))) ; physics: > 8.0t means natural pad was unavailable
+         (or (l2-brain-scheduled-now? ctx 'command-center)
+             (eq? (l2-ctx-prio-saving-for-sym ctx) 'command-center)
+             (eq? (l2-ctx-bo-goal-sym ctx) 'command-center)
+             (not live-game?)
+             (and (not under-early-cheese?) (not early-survival-crisis?) (not under-base-attack?)
+                  (>= total-workers 16)) ; pro-data: 16 SCV optimal 1-base mineral saturation
+             (>= (l2-ctx-minerals ctx) 500) ; pro-data: >= 500M contained mineral bank breakout
+             (and (>= total-workers 17) ; pro-data: >= 17 SCV 1-base FE worker count
+                  (or (>= live-army-supply 4.0) ; physics: >= 4.0 defending army supply
+                      (> (+ (fp-ally-total-count fp 'bunker)
+                            (order-ledger-pending-count-for-type oledger 'bunker frame))
+                         0)))))) ; physics: >= 1 ramp Bunker started/completed
   (define terran-nat-cc-fast-retry?
     (and live-game? (= (length ccs) 1) (= cc-fails-total 1) (hash? cc-retry-st)
-         (>= (- frame (hash-ref cc-retry-st 'last-exp-f -9999)) 24)))
+         (>= (- frame (hash-ref cc-retry-st 'last-exp-f -9999)) 24))) ; governor-param: 24f fast retry after single failure
   (define terran-cc-expand-cd
-    (cond [terran-nat-cc-in-base-fallback? 8]
-          [terran-nat-cc-fast-retry? 24]
-          [(and live-game? (< (length ccs) 2)) 196]
+    (cond [(or terran-nat-cc-in-base-fallback? terran-1base-hg-cc-fallback?) 8] ; governor-param: 8f high-ground CC fallback cooldown
+          [terran-nat-cc-fast-retry? 24] ; governor-param: 24f fast retry cooldown
+          [(and live-game? (< (length ccs) 2)) 196] ; governor-param: 196f 1-base natural expand cooldown
           [else SC2-EXPANSION-COOLDOWN-FRAMES]))
-  (define cc-retry-bypass? (or terran-nat-cc-in-base-fallback? terran-nat-cc-fast-retry?))
+  (define cc-retry-bypass? (or terran-nat-cc-in-base-fallback? terran-nat-cc-fast-retry? terran-1base-hg-cc-fallback?))
   (when (and (>= (l2-ctx-minerals ctx) (sc2-min-cost 'command-center))
-             (or terran-contained-bank-breakout? terran-3rd-cc-overdue-override?
+             (or terran-1base-hg-cc-fallback? terran-contained-bank-breakout? terran-3rd-cc-overdue-override?
                  brain-sched-t-nat-cc? brain-sched-t-late-cc? terran-nat-cc-in-base-fallback?
                  (l2-non-combat-min-ok? ctx (sc2-min-cost 'command-center) 'command-center))
-             (or brain-sched-t-nat-cc? brain-sched-t-late-cc? terran-nat-cc-in-base-fallback?
+             (or terran-1base-hg-cc-fallback? brain-sched-t-nat-cc? brain-sched-t-late-cc? terran-nat-cc-in-base-fallback?
                  (not (l2-ctx-blocked-nat-expanded-early? ctx)))
-             (not under-early-cheese?) (not early-survival-crisis?)
-             (or terran-contained-bank-breakout? (and brain-sched-t-nat-cc? terran-light-poke-ok?)
+             (or terran-1base-hg-cc-fallback?
+                 (and (not under-early-cheese?) (not early-survival-crisis?)))
+             (or terran-1base-hg-cc-fallback? terran-contained-bank-breakout?
+                 (and brain-sched-t-nat-cc? terran-light-poke-ok?)
                  brain-sched-t-late-cc? (not (l2-ctx-crisis-freeze-expand-or-gas? ctx)))
-             (or terran-contained-bank-breakout? brain-sched-t-nat-cc? brain-sched-t-late-cc? (not under-base-attack?))
+             (or terran-1base-hg-cc-fallback? terran-contained-bank-breakout?
+                 brain-sched-t-nat-cc? brain-sched-t-late-cc? (not under-base-attack?))
              (< (length ccs) SC2-MAX-ACTIVE-BASES)
              (= pend-cc-pre 0)
              (or cc-retry-bypass? (not (l2-terran-cc-walk-pending-now? ctx)))
-             (or terran-contained-bank-breakout? terran-3rd-cc-overdue-override? brain-sched-t-late-cc?
+             (or terran-1base-hg-cc-fallback? terran-contained-bank-breakout?
+                 terran-3rd-cc-overdue-override? brain-sched-t-late-cc?
                  (< (length ccs) SC2-MIN-DESIRED-BASES)
                  (and (= (length ccs) 2) (>= eff-phase-supply 42)
                       (or (not live-game?) (>= live-army-supply 10) (>= (l2-ctx-minerals ctx) 550)) ; pro-data: 3rd CC bank threshold
@@ -23827,7 +23893,9 @@
                           (>= frame SC2-MACRO-EXPAND-FRAME-THRESHOLD))))
              (or cc-retry-bypass? (not (l2-build-issue-blocked? ctx 'command-center)))
              (or cc-retry-bypass? (refractory-ready? cd-tracker '(macro-expand Terran) frame terran-cc-expand-cd))
-             (or (and live-game? (= (length ccs) 1) (or natural-blocked? natural-pad-camped? terran-nat-cc-in-base-fallback?))
+             (or (and (= total-owned-ccs 1)
+                      (or terran-1base-hg-cc-fallback?
+                          (and live-game? (or natural-blocked? natural-pad-camped? terran-nat-cc-in-base-fallback?))))
                  (let-values ([(cand-ex cand-ey)
                                (if (and live-game? (= (length ccs) 1) forward-proxy-detected?
                                         (< live-army-supply 10) (< (l2-ctx-minerals ctx) 550)) ; pro-data: proxy hold before natural CC
@@ -23842,16 +23910,22 @@
                        (and brain-sched-t-late-cc? (>= (length ccs) 3) (>= (l2-ctx-minerals ctx) 450))))) ; pro-data: 4th+ CC in-base bank
              (or cc-retry-bypass? (refractory-allow-action?! cd-tracker '(macro-expand Terran) frame terran-cc-expand-cd)))
     (cond
-      [(and live-game? (= (length ccs) 1)
-            (or natural-blocked? natural-pad-camped? terran-nat-cc-in-base-fallback?
-                (l2-enemy-early-pool-detected? ctx) (not (and terran-exp-x terran-exp-y))))
-       (when terran-nat-cc-in-base-fallback?
-         (hash-set! door-st-swap 'terran-cc-needs-depot-lower-until (+ frame 160))
+      [(and (= total-owned-ccs 1)
+            (or terran-1base-hg-cc-fallback?
+                (and live-game?
+                     (or natural-blocked? natural-pad-camped? terran-nat-cc-in-base-fallback?
+                         (l2-enemy-early-pool-detected? ctx) (not (and terran-exp-x terran-exp-y))))))
+       (when (or terran-nat-cc-in-base-fallback? terran-1base-hg-cc-fallback?)
+         (hash-set! door-st-swap 'terran-cc-needs-depot-lower-until (+ frame 160)) ; governor-param: 160f ramp depot lower window
          (hash-remove! door-st-swap 'terran-cc-nat-retry-st)
          (when (and (refractory-cooldown-tracker? cd-tracker) (hash? (refractory-cooldown-tracker-table cd-tracker)))
            (hash-remove! (refractory-cooldown-tracker-table cd-tracker) (fast-build-issue-lock-key 'command-center))))
-       (let-values ([(in-ccx in-ccy) (l2-interior-offset ctx 5.0 0.0)])
-         (l2-emit-build-verified! ctx 'command-center in-ccx in-ccy))]
+       (define hg-pt (l2-find-terran-1base-inmain-cc-spot ctx))
+       (define-values (in-ccx in-ccy)
+         (if hg-pt
+             (values (car hg-pt) (cdr hg-pt))
+             (l2-interior-offset ctx 5.0 0.0))) ; physics: 5.0t interior fallback offset
+       (l2-emit-build-verified! ctx 'command-center in-ccx in-ccy #:waive-worker-reserve? #t)]
       [(and terran-exp-x terran-exp-y
             (l2-arbiter-authorize-spend! ctx 'command-center 'macro 820.0
                                          #:minerals (sc2-min-cost 'command-center) #:gas 0 #:essential? #t))
@@ -28037,14 +28111,29 @@
          (case kind
            [(expand)
             (when (and (< (cur-th-cnt) max-bases)
-                       (not (l2-build-issue-blocked? ctx sym 48)))
-              (let-values ([(ex ey) (l2-select-uncamped-expansion-pad ctx (< (cur-th-cnt) 2))])
-                (define tx (or ex nat-x))
-                (define ty (or ey nat-y))
-                (l2-emit! ctx (list 'expand tx ty))
-                (l2-record-build-issue-lock! ctx sym)
-                (order-ledger-record-issued! oledger (+ 811000 (modulo frame 10000)) 'expand sym tx ty frame)
-                (l2-spend-resources-and-supply! ctx m-cost g-cost 0)))]
+                       (not (l2-build-issue-blocked? ctx sym 48))) ; governor-param: 48f cheese expand issue lock
+              (let-values ([(ex ey) (l2-select-uncamped-expansion-pad ctx (< (cur-th-cnt) 2))]) ; physics: prefer natural on 1st expand
+                (if (and (eq? race 'Terran)
+                         (= (cur-th-cnt) 1) ; physics: 1 owned Town Hall
+                         (= (order-ledger-pending-count-for-type oledger 'command-center frame) 0) ; physics: 0 pending CC
+                         (or (not (and ex ey))
+                             (> (fast-dist2d ex ey nat-x nat-y) 8.0) ; physics: > 8.0t means natural pad unavailable
+                             (terran-natural-contested-18t? nat-x nat-y base-x base-y
+                                                            (or (l2-ctx-enemy-units ctx) '())
+                                                            (or (l2-ctx-enemy-bldgs ctx) '())
+                                                            fp-ch (l2-ctx-natural-blocked? ctx) #f)))
+                    (let ([hg-pt (l2-find-terran-1base-inmain-cc-spot ctx)])
+                      (define-values (hx hy)
+                        (if hg-pt
+                            (values (car hg-pt) (cdr hg-pt))
+                            (l2-interior-offset ctx 5.0 0.0))) ; physics: 5.0t interior fallback offset
+                      (l2-emit-build-verified! ctx 'command-center hx hy #:waive-worker-reserve? #t))
+                    (let ([tx (or ex nat-x)]
+                          [ty (or ey nat-y)])
+                      (l2-emit! ctx (list 'expand tx ty))
+                      (l2-record-build-issue-lock! ctx sym)
+                      (order-ledger-record-issued! oledger (+ 811000 (modulo frame 10000)) 'expand sym tx ty frame) ; governor-param: cheese expand ledger ID
+                      (l2-spend-resources-and-supply! ctx m-cost g-cost 0)))))]
            [(build)
             (cond
               [(memq sym '(extractor refinery assimilator))
@@ -42975,3 +43064,290 @@
   (define res (step-live-bot-runtime! rt sexp))
   (append (hash-ref res 'mirror-actions '())
           (hash-ref res 'actions '())))
+
+(define (terran-natural-contested-18t? nat-x nat-y base-x base-y
+                                       [enemy-units '()]
+                                       [enemy-bldgs '()]
+                                       [fp #f]
+                                       [natural-blocked? #f]
+                                       [natural-pad-camped? #f])
+  (define nx (exact->inexact nat-x))
+  (define ny (exact->inexact nat-y))
+  (define bx (exact->inexact base-x))
+  (define by (exact->inexact base-y))
+  (or (and natural-blocked? #t)
+      (and natural-pad-camped? #t)
+      (and (fl> (fast-dist2d bx by nx ny) 8.0) ; physics: distinct natural expansion (> 8.0t from Main)
+           (or (and (frame-perception? fp)
+                    (fp-grid-ormap-within
+                     (frame-perception-enemy-all-grid fp) nx ny 18.0 ; physics: 18.0t natural cannon-rush / proxy-contain radius
+                     (lambda (e d2)
+                       (define sym (fp-entry-sym e))
+                       (cond
+                         [(fp-entry-bldg? e)
+                          (not (memq sym '(creep-tumor creep-tumor-burrowed creep-tumor-queen)))]
+                         [(memq sym '(scv probe drone))
+                          (fl<= d2 42.25)] ; physics: 6.5t^2 = 42.25 direct worker pad block
+                         [(memq sym NON-COMBAT-AND-SCOUT-ENEMY-SYMS) #f]
+                         [else #t]))
+                     #:include-bldgs? #t))
+               (for/or ([eb (in-list (if (list? enemy-bldgs) enemy-bldgs '()))])
+                 (and (hash? eb)
+                      (let ([sym (fast-canonical-structure-sym (unit-type-sym eb))]
+                            [ex (hash-ref eb 'x #f)]
+                            [ey (hash-ref eb 'y #f)])
+                        (and (real? ex) (real? ey)
+                             (not (memq sym '(creep-tumor creep-tumor-burrowed creep-tumor-queen)))
+                             (fl<= (fast-dist2d nx ny (exact->inexact ex) (exact->inexact ey)) 18.0))))) ; physics: 18.0t natural structure contest radius
+               (for/or ([eu (in-list (if (list? enemy-units) enemy-units '()))])
+                 (and (hash? eu)
+                      (not (eq? (hash-ref eu 'snapshot? #f) #t))
+                      (let ([sym (fast-canonical-unit-sym (unit-type-sym eu))]
+                            [ex (hash-ref eu 'x #f)]
+                            [ey (hash-ref eu 'y #f)])
+                        (and (real? ex) (real? ey)
+                             (cond
+                               [(memq sym '(scv probe drone))
+                                (fl<= (fast-dist2d nx ny (exact->inexact ex) (exact->inexact ey)) 6.5)] ; physics: 6.5t worker pad block
+                               [(memq sym NON-COMBAT-AND-SCOUT-ENEMY-SYMS) #f]
+                               [(combat-unit-record? eu)
+                                (fl<= (fast-dist2d nx ny (exact->inexact ex) (exact->inexact ey)) 18.0)] ; physics: 18.0t natural threat radius
+                               [else #f])))))))))
+
+(define (find-terran-1base-inmain-cc-spot base-x base-y nat-x nat-y
+                                          #:ally-bldgs [ally-bldgs '()]
+                                          #:ramp-wall-pts [ramp-wall-pts '()]
+                                          #:geysers [geysers '()]
+                                          #:mineral-patches [mineral-patches '()]
+                                          #:reserved-aabbs [reserved-aabbs '()]
+                                          #:enemy-units [enemy-units '()]
+                                          #:enemy-bldgs [enemy-bldgs '()]
+                                          #:map-grids [map-grids #f])
+  (define bx (exact->inexact base-x))
+  (define by (exact->inexact base-y))
+  (define nx (exact->inexact nat-x))
+  (define ny (exact->inexact nat-y))
+  (define bx0 (+ (exact->inexact (floor bx)) 0.5)) ; physics: 5x5 TownHall half-tile grid center
+  (define by0 (+ (exact->inexact (floor by)) 0.5)) ; physics: 5x5 TownHall half-tile grid center
+  (define-values (grids-ok? gw gh _pref bref href)
+    (pathing:extract-map-grid-accessors map-grids))
+  (define main-h
+    (and grids-ok?
+         (procedure? href)
+         (pathing:grid-height-val href
+                                  (max 0 (min (sub1 gw) (exact-floor bx)))
+                                  (max 0 (min (sub1 gh) (exact-floor by)))
+                                  0.0)))
+  (define h-tol (if (and main-h (> main-h 32.0)) 4.0 1.75)) ; physics: 0.5 world height = 4 byte units or 1.75 float
+  (define (high-ground-5x5-grid-ok? cx cy)
+    (if (not grids-ok?)
+        #t
+        (let ([x0 (exact-round (- cx 2.5))] ; physics: 5x5 CC half-width = 2.5t
+              [x1 (exact-round (+ cx 2.5))]
+              [y0 (exact-round (- cy 2.5))]
+              [y1 (exact-round (+ cy 2.5))])
+          (and (>= x0 0) (<= x1 gw) (>= y0 0) (<= y1 gh)
+               (for*/and ([ix (in-range x0 x1)]
+                          [iy (in-range y0 y1)])
+                 (and (pathing:grid-cell-positive? (bref ix iy))
+                      (or (not main-h)
+                          (<= (abs (- (pathing:grid-height-val href ix iy main-h) main-h)) h-tol))))))))
+  (define valid-reserved-aabbs (filter reserved-aabb? (if (list? reserved-aabbs) reserved-aabbs '())))
+  (define wpts
+    (append
+     (for/list ([p (in-list (if (list? ramp-wall-pts) ramp-wall-pts '()))]
+                #:when (and (pair? p) (real? (car p)) (real? (cdr p))))
+       (cons (exact->inexact (car p)) (exact->inexact (cdr p))))
+     (for/list ([b (in-list valid-reserved-aabbs)]
+                #:when (memq (reserved-aabb-kind b) '(wall-slot doorway-corridor)))
+       (cons (exact->inexact (reserved-aabb-cx b)) (exact->inexact (reserved-aabb-cy b))))))
+  (define has-ramp-pts? (pair? wpts))
+  (define-values (ramp-cx ramp-cy)
+    (if has-ramp-pts?
+        (let ([n (exact->inexact (length wpts))])
+          (values (/ (for/sum ([p (in-list wpts)]) (car p)) n)
+                  (/ (for/sum ([p (in-list wpts)]) (cdr p)) n)))
+        (values nx ny)))
+  (define (item->xy r)
+    (cond
+      [(and (hash? r) (real? (hash-ref r 'x #f)) (real? (hash-ref r 'y #f)))
+       (cons (exact->inexact (hash-ref r 'x 0.0)) (exact->inexact (hash-ref r 'y 0.0)))]
+      [(and (pair? r) (real? (car r)) (real? (cdr r)))
+       (cons (exact->inexact (car r)) (exact->inexact (cdr r)))]
+      [else #f]))
+  (define local-geyser-pts
+    (append
+     (for/list ([g (in-list (if (list? geysers) geysers '()))]
+                #:do [(define pt (item->xy g))]
+                #:when (and pt (<= (fast-dist2d bx by (car pt) (cdr pt)) 22.0))) ; physics: 22.0t Main base resource radius
+       pt)
+     (for/list ([b (in-list (if (list? ally-bldgs) ally-bldgs '()))]
+                #:when (and (hash? b)
+                            (memq (fast-canonical-structure-sym (unit-type-sym b))
+                                  '(refinery refinery-rich assimilator extractor))
+                            (real? (hash-ref b 'x #f))
+                            (real? (hash-ref b 'y #f))
+                            (<= (fast-dist2d bx by (exact->inexact (hash-ref b 'x 0.0))
+                                             (exact->inexact (hash-ref b 'y 0.0)))
+                                22.0))) ; physics: 22.0t Main base resource radius
+       (cons (exact->inexact (hash-ref b 'x 0.0)) (exact->inexact (hash-ref b 'y 0.0))))))
+  (define local-min-pts
+    (for/list ([m (in-list (if (list? mineral-patches) mineral-patches '()))]
+               #:do [(define pt (item->xy m))]
+               #:when (and pt (<= (fast-dist2d bx by (car pt) (cdr pt)) 22.0))) ; physics: 22.0t Main base resource radius
+      pt))
+  (define raw-ally-structs
+    (for/list ([b (in-list (if (list? ally-bldgs) ally-bldgs '()))]
+               #:when (and (hash? b)
+                           (real? (hash-ref b 'x #f))
+                           (real? (hash-ref b 'y #f))
+                           (not (eq? (hash-ref b 'flying #f) #t))
+                           (not (eq? (hash-ref b 'is-flying #f) #t))
+                           (not (memq (unit-type-sym b)
+                                      '(command-center-flying orbital-command-flying
+                                        barracks-flying factory-flying starport-flying)))))
+      (define sx (exact->inexact (hash-ref b 'x 0.0)))
+      (define sy (exact->inexact (hash-ref b 'y 0.0)))
+      (define csym (fast-canonical-structure-sym (unit-type-sym b)))
+      (define-values (shw shh) (sc2-structure-half-dims csym))
+      (define is-th?
+        (and (memq csym '(command-center orbital-command planetary-fortress nexus hatchery lair hive)) #t))
+      (define is-addon-prod?
+        (and (memq csym '(barracks factory starport))
+             (not (for/or ([wp (in-list wpts)])
+                    (<= (fast-dist2d sx sy (car wp) (cdr wp)) 1.5))))) ; physics: non-wall Terran addon facility
+      (vector sx sy shw shh is-th? is-addon-prod?)))
+  (define ally-structs
+    (if (for/or ([sr (in-list raw-ally-structs)])
+          (and (vector-ref sr 4)
+               (<= (fast-dist2d bx by (vector-ref sr 0) (vector-ref sr 1)) 2.0)))
+        raw-ally-structs
+        (cons (vector bx by 2.5 2.5 #t #f) raw-ally-structs))) ; physics: 5x5 Main TownHall half-dims
+  (define hostile-pts
+    (append
+     (for/list ([eb (in-list (if (list? enemy-bldgs) enemy-bldgs '()))]
+                #:do [(define pt (item->xy eb))]
+                #:when pt)
+       pt)
+     (for/list ([eu (in-list (if (list? enemy-units) enemy-units '()))]
+                #:when (and (hash? eu) (combat-unit-record? eu))
+                #:do [(define pt (item->xy eu))]
+                #:when pt)
+       pt)))
+  (define (th-res-octagon-ok? cx cy rx ry rhw rhh)
+    (define raw-dx (- (abs (- cx rx)) (+ 2.5 rhw))) ; physics: 2.5t CC half-size + resource half-width
+    (define raw-dy (- (abs (- cy ry)) (+ 2.5 rhh))) ; physics: 2.5t CC half-size + resource half-height
+    (and (not (and (< raw-dx -1e-4) (< raw-dy -1e-4)))
+         (let ([dx (max 0.0 raw-dx)]
+               [dy (max 0.0 raw-dy)])
+           (or (>= dx 2.999) ; physics: >= 3.0t orthogonal resource exclusion standoff
+               (>= dy 2.999)
+               (and (>= dx 0.999) (>= dy 0.999) (>= (+ dx dy) 3.999)))))) ; physics: beveled octagon corner
+  (define nat-dist-sq (+ (sqr (- nx bx)) (sqr (- ny by))))
+  (define best-pt #f)
+  (define best-score +inf.0)
+  (for* ([dx (in-range -14.0 14.1 1.0)] ; physics: 14.0t Main high-ground plateau search window
+         [dy (in-range -14.0 14.1 1.0)])
+    (define cx (+ bx0 dx))
+    (define cy (+ by0 dy))
+    (define d-base (fast-dist2d cx cy bx by))
+    (when (and (>= d-base 5.0) ; physics: >= 5.0t from Main 5x5 TownHall (>= 4.5t requirement)
+               (<= d-base 14.5) ; physics: <= 14.5t inside Main plateau
+               (>= cx SC2-MAP-PLAYABLE-MIN-COORD) (<= cx SC2-MAP-PLAYABLE-MAX-COORD)
+               (>= cy SC2-MAP-PLAYABLE-MIN-COORD) (<= cy SC2-MAP-PLAYABLE-MAX-COORD)
+               ;; Stay on Main interior side of ramp wall (or <= 65% toward natural when wall unsolved)
+               (if has-ramp-pts?
+                   (<= (+ (* (- cx ramp-cx) (- ramp-cx bx))
+                          (* (- cy ramp-cy) (- ramp-cy by)))
+                       0.0)
+                   (or (<= nat-dist-sq 64.0) ; physics: 8.0t^2 distinct natural check
+                       (<= (+ (* (- cx bx) (- nx bx)) (* (- cy by) (- ny by)))
+                           (* 0.65 nat-dist-sq)))) ; physics: interior side of Main->Natural axis
+               ;; >= 4.5t clear of ramp wall slots & doorway
+               (for/and ([wp (in-list wpts)])
+                 (>= (fast-dist2d cx cy (car wp) (cdr wp)) 4.5)) ; physics: >= 4.5t clear of ramp wall
+               ;; >= 4.5t clear of geysers & 5x5+3x3 non-overlap
+               (for/and ([gp (in-list local-geyser-pts)])
+                 (and (>= (fast-dist2d cx cy (car gp) (cdr gp)) 4.5) ; physics: >= 4.5t clear of geysers
+                      (not (and (< (abs (- cx (car gp))) 3.95)
+                                (< (abs (- cy (cdr gp))) 3.95)))))
+               ;; >= 4.5t clear of mineral patches & 5x5+2x1 non-overlap
+               (for/and ([mp (in-list local-min-pts)])
+                 (and (>= (fast-dist2d cx cy (car mp) (cdr mp)) 4.5) ; physics: >= 4.5t clear of minerals
+                      (not (and (< (abs (- cx (car mp))) 3.45)
+                                (< (abs (- cy (cdr mp))) 2.95)))))
+               ;; Non-overlap with all grounded structures & >= 4.5t / 5.0t Chebyshev clear of TownHalls
+               (for/and ([sr (in-list ally-structs)])
+                 (define sx (vector-ref sr 0))
+                 (define sy (vector-ref sr 1))
+                 (define shw (vector-ref sr 2))
+                 (define shh (vector-ref sr 3))
+                 (and (not (and (< (abs (- cx sx)) (- (+ 2.5 shw) 0.05))
+                                (< (abs (- cy sy)) (- (+ 2.5 shh) 0.05))))
+                      (or (not (vector-ref sr 4))
+                          (and (>= (fast-dist2d cx cy sx sy) 4.5) ; physics: >= 4.5t clear of Town Hall
+                               (or (>= (abs (- cx sx)) 4.95)
+                                   (>= (abs (- cy sy)) 4.95))))))
+               ;; Non-overlap with reserved wall/site AABBs
+               (for/and ([ab (in-list valid-reserved-aabbs)])
+                 (not (aabb-overlaps? cx cy 2.5 2.5 ab))) ; physics: 2.5t CC half-size
+               ;; Uncontested by enemy structures/combat threats within 10.0t
+               (for/and ([hp (in-list hostile-pts)])
+                 (> (fast-dist2d cx cy (car hp) (cdr hp)) 10.0)) ; physics: > 10.0t safe interior margin
+               (high-ground-5x5-grid-ok? cx cy))
+      (define dropoff-legal?
+        (and (for/and ([gp (in-list local-geyser-pts)])
+               (th-res-octagon-ok? cx cy (car gp) (cdr gp) 1.5 1.5)) ; physics: 3x3 geyser half-dims
+             (for/and ([mp (in-list local-min-pts)])
+               (th-res-octagon-ok? cx cy (car mp) (cdr mp) 1.0 0.5)))) ; physics: 2x1 mineral half-dims
+      (when (or dropoff-legal? (not grids-ok?))
+        (define addon-clear?
+          (for/and ([sr (in-list ally-structs)] #:when (vector-ref sr 5))
+            (define ax (+ (vector-ref sr 0) SC2-TERRAN-ADDON-OFFSET-X))
+            (define ay (+ (vector-ref sr 1) SC2-TERRAN-ADDON-OFFSET-Y))
+            (not (and (< (abs (- cx ax)) 3.45) (< (abs (- cy ay)) 3.45))))) ; physics: 2.5t CC + 1.0t addon clearance
+        (define nat-proj
+          (if (> nat-dist-sq 64.0)
+              (/ (+ (* (- cx bx) (- nx bx)) (* (- cy by) (- ny by))) (sqrt nat-dist-sq))
+              0.0))
+        (define score
+          (+ (if dropoff-legal? 0.0 1000.0) ; physics: strongly prefer SC2 engine resource-octagon legality
+             (if addon-clear? 0.0 200.0) ; physics: preserve Terran East 2x2 addon slots when possible
+             (abs (- d-base 8.5)) ; physics: ~8.5t ideal Main plateau placement ring
+             (* 0.25 (max 0.0 nat-proj)))) ; physics: prefer sheltered rear/lateral Main plateau
+        (when (< score best-score)
+          (set! best-score score)
+          (set! best-pt (cons cx cy))))))
+  best-pt)
+
+(define (l2-find-terran-1base-inmain-cc-spot ctx)
+  (define oledger (or (l2-ctx-oledger ctx) (l2-ctx-oledger-early ctx)))
+  (define frame (l2-ctx-frame ctx))
+  (define site-aabbs
+    (if (in-progress-order-ledger? oledger)
+        (for/list ([rs (in-list (in-progress-order-ledger-reserved-sites oledger))]
+                   #:when (<= frame (reserved-build-site-expires-frame rs)))
+          (define-values (rhw rhh) (sc2-structure-half-dims (reserved-build-site-bldg-sym rs)))
+          (reserved-aabb (reserved-build-site-x rs) (reserved-build-site-y rs)
+                         rhw rhh 'reserved-site (reserved-build-site-builder-id rs)
+                         (reserved-build-site-expires-frame rs)))
+        '()))
+  (find-terran-1base-inmain-cc-spot
+   (l2-ctx-base-x ctx) (l2-ctx-base-y ctx)
+   (l2-ctx-nat-x ctx) (l2-ctx-nat-y ctx)
+   #:ally-bldgs (or (l2-ctx-ally-bldgs ctx) '())
+   #:ramp-wall-pts (l2-terran-ramp-wall-pts ctx)
+   #:geysers (or (l2-ctx-step-geysers ctx)
+                 (let ([obs (l2-ctx-obs ctx)]) (and (hash? obs) (hash-ref obs 'geysers '())))
+                 '())
+   #:mineral-patches (or (l2-ctx-step-mineral-patches ctx)
+                         (let ([obs (l2-ctx-obs ctx)]) (and (hash? obs) (hash-ref obs 'mineral-patches '())))
+                         '())
+   #:reserved-aabbs (append (or (l2-wall-aabbs-for-build ctx #f) '()) site-aabbs)
+   #:enemy-units (or (l2-ctx-enemy-units ctx) '())
+   #:enemy-bldgs (or (l2-ctx-enemy-bldgs ctx) '())
+   #:map-grids (l2-ctx-map-grids ctx)))
+
+(module+ test-helpers
+  (provide terran-natural-contested-18t?
+           find-terran-1base-inmain-cc-spot))

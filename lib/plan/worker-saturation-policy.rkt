@@ -58,7 +58,9 @@
  (struct-out sat-directive)
  compute-flow-balanced-gas-target
  evaluate-worker-saturation-policy!
- worker-sat-gas-pull-latch-box)
+ worker-sat-gas-pull-latch-box
+ mineral-starved-gas-pull-active?
+ mineral-starved-gas-target-harvesters)
 
 ;; =============================================================================
 ;; 1. Frozen Descriptor Structs & Per-Match Mutable State (`worker-sat-state`)
@@ -352,6 +354,19 @@
      (define raw-target
        (inexact->exact (round (fl* (exact->inexact n-w) raw-g-frac))))
      (max 0 (min hard-cap-slots raw-target))]))
+
+;; Proportional mineral-starved gas-harvester Schmitt trigger (pure L0):
+;; Pulls surplus gas workers onto minerals on >= 2 geysers when minerals < 115
+;; and gas >= 260 (keeping 1 worker/geyser, min 3 total) while never pulling
+;; when saving for >= 150G core tech/units.
+(define SC2-MIN-STARVED-PULL-ENTER-GEYSERS  2)    ; pro-data: >=2 active geysers multi-gas mineral starvation
+(define SC2-MIN-STARVED-PULL-ENTER-MIN      115)  ; pro-data: <115M enter mineral-starved gas pull
+(define SC2-MIN-STARVED-PULL-ENTER-GAS      260)  ; pro-data: >=260G surplus gas ceiling while <115M
+(define SC2-MIN-STARVED-PULL-ENTER-RATIO    2.25) ; pro-data: gas >= 2.25 * max(1, minerals) skew gate
+(define SC2-MIN-STARVED-PULL-STAY-MIN       185)  ; governor-param: <185M Schmitt recovery ceiling
+(define SC2-MIN-STARVED-PULL-STAY-GAS       195)  ; governor-param: >=195G Schmitt gas floor
+(define SC2-MIN-STARVED-TECH-PROTECT-GAS    150)  ; physics: >=150G core tech/unit save floor
+(define SC2-MIN-STARVED-MIN-GAS-WORKERS     3)    ; physics: >=3 total gas workers floor (1 full geyser minimum)
 
 ;; =============================================================================
 ;; 3. Main Pure Policy Evaluator (`evaluate-worker-saturation-policy!`)
@@ -982,12 +997,13 @@
 
   ;; Loop 88A: Single closed-form flow-balanced gas worker target `G*` driven by
   ;; Layer 3 `(mineral-demand-rate, gas-demand-rate, desired-gas-workers)` & SC2 physics!
-  (define gas-boost-active? (and gas-starvation-boost? (< cur-gas 300)))
+  (define gas-boost-active? (and gas-starvation-boost? (< cur-gas 300))) ; governor-param: <300G arbiter gas-boost window
   (define ready-rich-gas-cnt (count sat-gas-info-rich? ready-gas-bldgs))
-  (define flow-gas-target
+  (define active-geyser-cnt (length ready-gas-bldgs))
+  (define raw-flow-gas-target
     (compute-flow-balanced-gas-target
      (length workers)
-     (length ready-gas-bldgs)
+     active-geyser-cnt
      cur-min
      cur-gas
      #:mineral-demand-rate mineral-demand-rate
@@ -996,6 +1012,42 @@
      #:gas-starvation-boost? gas-boost-active?
      #:owned-mineral-count (length owned-base-minerals)
      #:rich-gas-count ready-rich-gas-cnt))
+  (define explicit-des-gas-w?
+    (and (real? desired-gas-workers) (rational? desired-gas-workers)))
+  (define min-starved-harv-cap (max SC2-MIN-STARVED-MIN-GAS-WORKERS active-geyser-cnt)) ; physics: 1w/geyser, min 3 total
+  (define eff-saving-gas-cost
+    (if (or gas-boost-active?
+            (and explicit-des-gas-w? (> raw-flow-gas-target min-starved-harv-cap)))
+        SC2-MIN-STARVED-TECH-PROTECT-GAS
+        0))
+  (define prev-min-starved-pull? (eq? (hash-ref xfer-cd-ht -99 #f) #t)) ; governor-param: -99 sentinel key for mineral-starved latch
+  (define min-starved-pull-now?
+    (mineral-starved-gas-pull-active?
+     active-geyser-cnt
+     cur-min
+     cur-gas
+     #:saving-gas-cost eff-saving-gas-cost
+     #:currently-pulled? prev-min-starved-pull?))
+  (unless (eq? prev-min-starved-pull? min-starved-pull-now?)
+    (hash-set! xfer-cd-ht -99 min-starved-pull-now?)) ; governor-param: -99 sentinel key for mineral-starved latch
+  (define flow-gas-target
+    (if explicit-des-gas-w?
+        raw-flow-gas-target
+        (mineral-starved-gas-target-harvesters
+         active-geyser-cnt
+         raw-flow-gas-target
+         cur-min
+         cur-gas
+         #:saving-gas-cost eff-saving-gas-cost
+         #:currently-pulled? prev-min-starved-pull?)))
+  (define min-starved-surplus-pull?
+    (and (or min-starved-pull-now?
+             (and explicit-des-gas-w?
+                  (<= flow-gas-target min-starved-harv-cap)
+                  (>= active-geyser-cnt SC2-MIN-STARVED-PULL-ENTER-GEYSERS)
+                  (< cur-min SC2-MIN-STARVED-PULL-STAY-MIN)
+                  (>= cur-gas SC2-MIN-STARVED-PULL-STAY-GAS)))
+         (> eff-active-gas-workers min-starved-harv-cap)))
   (define eff-m-dem-rate ; physics: expected mineral consumption rate (M/min)
     (cond
       [(and (real? mineral-demand-rate) (rational? mineral-demand-rate)
@@ -1034,7 +1086,8 @@
   ;; Loop 88B/88D: Always honor +-1w hysteresis deadband (no hard `(= flow-gas-target 0)` bypass)
   ;; unless local minerals are physically mined out or cur-gas genuinely overflows horizon demand!
   (define gas-pull-needed?
-    (or (> eff-active-gas-workers (+ flow-gas-target 1))
+    (or min-starved-surplus-pull?
+        (> eff-active-gas-workers (+ flow-gas-target 1))
         (and (= flow-gas-target 0)
              (> eff-active-gas-workers 0)
              (or (null? owned-base-minerals)
@@ -1615,16 +1668,20 @@
   (define gas-surplus (max 0 (- eff-active-gas-workers flow-gas-target)))
   (define grms-urgent-pull?
     (and gas-pull-needed?
-         (or genuine-gas-overflow?
+         (or min-starved-surplus-pull?
+             genuine-gas-overflow?
              mined-out-gas-evac?)))
-  ;; Loop 88B: Smooth pullback cap (<= 2 workers per 112f cooldown unless cur-gas genuinely
-  ;; exceeds 2x horizon gas demand or local base minerals are physically mined out).
+  ;; Smooth pullback cap (<= 2 workers per 112f cooldown unless cur-gas genuinely
+  ;; exceeds 2x horizon gas demand, mineral-starved pull is active, or local minerals are mined out).
   (define max-gas-pulls-this-step
     (if (and (not gas-zero-freeze-rescue?)
              gas-pull-needed?)
-        (let ([per-step-cap (if (or genuine-gas-overflow? mined-out-gas-evac?)
-                                (if (and (= flow-gas-target 0) (>= gas-surplus 4)) 4 3)
-                                2)])
+        (let* ([base-cap (if (or genuine-gas-overflow? mined-out-gas-evac?)
+                             (if (and (= flow-gas-target 0) (>= gas-surplus 4)) 4 3) ; governor-param: overflow pull batch
+                             2)] ; governor-param: routine pull batch
+               [per-step-cap (if min-starved-surplus-pull?
+                                 (min 8 (max base-cap (- eff-active-gas-workers min-starved-harv-cap))) ; governor-param: <=8w mineral-starved surplus transfer
+                                 base-cap)])
           (min per-step-cap gas-surplus))
         0))
   (define gas-pull-cand-mins
@@ -1636,9 +1693,9 @@
       [else '()]))
   (define prev-pull-state (unbox gas-pull-last-box))
   (define pull-retry-throttled?
-    (and (< (- cur-loop (car prev-pull-state)) 32)
+    (and (< (- cur-loop (car prev-pull-state)) 32) ; governor-param: 32f retry guard
          (>= eff-active-gas-workers (cdr prev-pull-state))))
-  (define pull-same-cd (if (or genuine-gas-overflow? mined-out-gas-evac?) 48 112))
+  (define pull-same-cd (if (or min-starved-surplus-pull? genuine-gas-overflow? mined-out-gas-evac?) 48 112)) ; governor-param: 48f urgent vs 112f routine pull cd
   (define pull-same-cd-throttled?
     (and (< (- cur-loop (unbox gas-last-pull-box)) pull-same-cd)
          (not mined-out-gas-evac?)))
@@ -1755,3 +1812,38 @@
                    'mule-idle-retask))))
 
   (reverse directives-rev))
+
+(define (mineral-starved-gas-pull-active?
+         active-geysers
+         minerals
+         gas
+         #:saving-gas-cost [saving-gas 0]
+         #:currently-pulled? [pulled? #f])
+  (and (real? active-geysers) (>= active-geysers SC2-MIN-STARVED-PULL-ENTER-GEYSERS) ; pro-data: >=2 active geysers
+       (or (not (real? saving-gas)) (< saving-gas SC2-MIN-STARVED-TECH-PROTECT-GAS)) ; physics: protect >=150G tech saves
+       (let ([cur-m (flmax 0.0 (exact->inexact (safe-real minerals 0.0)))]
+             [cur-g (flmax 0.0 (exact->inexact (safe-real gas 0.0)))])
+         (if pulled?
+             (and (fl< cur-m (exact->inexact SC2-MIN-STARVED-PULL-STAY-MIN)) ; governor-param: stay pulled <185M
+                  (fl>= cur-g (exact->inexact SC2-MIN-STARVED-PULL-STAY-GAS))) ; governor-param: stay pulled >=195G
+             (and (fl< cur-m (exact->inexact SC2-MIN-STARVED-PULL-ENTER-MIN)) ; pro-data: enter <115M
+                  (fl>= cur-g (exact->inexact SC2-MIN-STARVED-PULL-ENTER-GAS)) ; pro-data: enter >=260G
+                  (fl>= cur-g (fl* SC2-MIN-STARVED-PULL-ENTER-RATIO (flmax 1.0 cur-m)))))))) ; pro-data: >=2.25x gas/min skew
+
+(define (mineral-starved-gas-target-harvesters
+         active-geysers
+         normal-target
+         minerals
+         gas
+         #:saving-gas-cost [saving-gas 0]
+         #:currently-pulled? [pulled? #f])
+  (define n-geysers (max 0 (safe-int active-geysers 0)))
+  (define norm-tgt (max 0 (safe-int normal-target 0)))
+  (if (mineral-starved-gas-pull-active?
+       n-geysers
+       minerals
+       gas
+       #:saving-gas-cost saving-gas
+       #:currently-pulled? pulled?)
+      (min norm-tgt (max SC2-MIN-STARVED-MIN-GAS-WORKERS n-geysers)) ; physics: 1 worker/geyser, min 3 total
+      norm-tgt))

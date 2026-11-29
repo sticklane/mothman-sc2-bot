@@ -76,6 +76,8 @@
  make-combat-micro-ctx
  run-unit-combat-micro!
  compute-local-outnumbered-disengage-pt
+ should-fire-ready-shot-before-disengage?
+ compute-enemy-siege-standoff-clearance-pt
  l34-emit-engage-or-rally!
  l34-emit-caster-rear-leash!
  l34-ranged-squad-clumped?
@@ -1127,6 +1129,355 @@
            (define dy (flmax lo-b (flmin hi-y (fl+ fuy (fl* fstep-d uy-dir)))))
            (cons dx dy)])])]))
 
+(define STUTTER-DISENGAGE-EXEMPT-SET
+  (hasheq
+   'baneling #t 'baneling-burrowed #t 'baneling-cocoon #t
+   'medivac #t 'warp-prism #t 'warp-prism-phasing #t
+   'observer #t 'observer-siege-mode #t
+   'overseer #t 'overseer-siege-mode #t
+   'raven #t 'viper #t 'infestor #t 'infestor-burrowed #t
+   'queen #t 'queen-burrowed #t
+   'scv #t 'probe #t 'drone #t 'drone-burrowed #t 'mule #t
+   'overlord #t 'overlord-cocoon #t 'overlord-transport #t 'transport-overlord-cocoon #t
+   'larva #t 'egg #t 'cocoon #t 'disruptor #t 'disruptor-phased #t
+   'adept-phase-shift #t 'changeling #t))
+
+(define SIEGE-STANDOFF-SUPPORT-EXEMPT-SET
+  (hasheq
+   'raven #t 'viper #t 'infestor #t 'infestor-burrowed #t
+   'high-templar #t 'sentry #t 'disruptor #t 'disruptor-phased #t))
+
+(define (enemy-siege-standoff-range e u-fly?)
+  (and (hash? e)
+       (real? (hash-ref e 'x #f))
+       (real? (hash-ref e 'y #f))
+       (not (eq? (hash-ref e 'snapshot? #f) #t))
+       (eqv? (hash-ref e 'display-type 1) 1) ; physics: visible live unit display-type=1
+       (not (eq? (hash-ref e 'hallucination #f) #t))
+       (not (eq? (hash-ref e 'is-hallucination #f) #t))
+       (not (eq? (hash-ref e 'hallucination? #f) #t))
+       (let* ([raw-sym (unit-type-sym e)]
+              [csym (fast-canonical-unit-sym raw-sym)])
+         (cond
+           [(eq? csym 'tempest)
+            14.0] ; physics: Tempest 14.0t air/cliff shell range
+           [u-fly?
+            #f]
+           [(or (eq? raw-sym 'siege-tank-sieged)
+                (and (eq? csym 'siege-tank) (eq? (hash-ref e 'sieged #f) #t)))
+            13.0] ; physics: Sieged Tank 13.0t shell range
+           [(eq? csym 'colossus)
+            9.0] ; physics: Colossus Extended Thermal Lance 9.0t sweep range
+           [(or (memq raw-sym '(lurker-burrowed lurker-mp-burrowed))
+                (and (memq csym '(lurker lurker-mp))
+                     (or (eq? (hash-ref e 'burrowed #f) #t)
+                         (eq? (hash-ref e 'is-burrowed #f) #t))))
+            9.0] ; physics: Burrowed Lurker 9.0t spine range
+           [else #f]))))
+
+(define (stutter-candidate-match-score
+         raw-u-sym u-csym u-fly? u-can-gnd? u-can-air?
+         fux fuy fwcd furng pursuer-spd-floor e)
+  (and (disengage-armed-enemy-record? e)
+       (let ([cv (hash-ref e 'cloak #f)])
+         (not (or (eqv? cv 1) (eq? cv 'cloaked)))) ; physics: cloak=1 undetected enemy cannot be targeted
+       (let* ([raw-esym (unit-type-sym e)]
+              [e-csym (fast-canonical-unit-sym raw-esym)]
+              [e-fly? (and (not (eq? e-csym 'colossus))
+                           (or (eq? (hash-ref e 'flying #f) #t)
+                               (eq? (hash-ref e 'flying? #f) #t)
+                               (eq? (hash-ref e 'is-flying #f) #t)
+                               (fast-unit-is-flying-sym? raw-esym)
+                               (fast-unit-is-flying-sym? e-csym)))]
+              [u-hits-e?
+               (cond
+                 [(eq? e-csym 'colossus) (or u-can-gnd? u-can-air?)]
+                 [e-fly? u-can-air?]
+                 [else u-can-gnd?])])
+         (and u-hits-e?
+              (let* ([ex0 (exact->inexact (hash-ref e 'x 9999.0))] ; physics: off-map sentinel coord
+                     [ey0 (exact->inexact (hash-ref e 'y 9999.0))] ; physics: off-map sentinel coord
+                     [d (fast-dist2d fux fuy ex0 ey0)]
+                     [in-ready-rng?
+                      (and (fl<= fwcd 0.05) ; physics: ready weapon <= 0.05s
+                           (fl<= d furng))]
+                     [in-pursuer-rng?
+                      (and (not in-ready-rng?)
+                           (fl<= fwcd 0.08) ; physics: <= 0.08s near-ready shot vs pursuing threat
+                           (let* ([est (or (fast-unit-combat-stats raw-esym)
+                                           (fast-unit-combat-stats e-csym))]
+                                  [e-gr (exact->inexact
+                                         (or (hash-ref e 'ground-range #f)
+                                             (and (hash? est) (hash-ref est 'ground-range 0.0))
+                                             0.0))]
+                                  [e-ar (exact->inexact
+                                         (or (hash-ref e 'air-range #f)
+                                             (and (hash? est) (hash-ref est 'air-range 0.0))
+                                             0.0))]
+                                  [e-gdps (exact->inexact (if (hash? est) (hash-ref est 'ground-dps 0.0) 0.0))]
+                                  [e-adps (exact->inexact (if (hash? est) (hash-ref est 'air-dps 0.0) 0.0))]
+                                  [e-rng-vs-u
+                                   (cond
+                                     [(eq? u-csym 'colossus)
+                                      (flmax (if (fl> e-gdps 0.0) e-gr 0.0)
+                                             (if (fl> e-adps 0.0) e-ar 0.0))]
+                                     [u-fly? (if (fl> e-adps 0.0) e-ar 0.0)]
+                                     [else (if (fl> e-gdps 0.0) e-gr 0.0)])]
+                                  [raw-espd (hash-ref e 'movement-speed (hash-ref e 'speed #f))]
+                                  [base-espd
+                                   (if (real? raw-espd)
+                                       (exact->inexact raw-espd)
+                                       (exact->inexact (if (hash? est) (hash-ref est 'speed 3.15) 3.15)))] ; physics: 3.15 LotV standard combat speed
+                                  [ebuffs (hash-ref e 'buffs '())]
+                                  [estim?
+                                   (and (not (real? raw-espd))
+                                        (list? ebuffs)
+                                        (or (memq 'stimpack ebuffs)
+                                            (memq 'stimpack-marauder ebuffs)
+                                            (memv 24 ebuffs) ; physics: SC2 buff-id 24 stimpack
+                                            (memv 27 ebuffs)))] ; physics: SC2 buff-id 27 marauder stimpack
+                                  [espd (if estim? (fl* 1.5 base-espd) base-espd)] ; physics: LotV Stimpack +50% speed
+                                  [long-siege? (and (enemy-siege-standoff-range e u-fly?) #t)])
+                             (and (fl> e-rng-vs-u 0.0)
+                                  (fl<= d (fl+ e-rng-vs-u 1.0)) ; physics: enemy_range + 1.0t pursuit envelope
+                                  (fl>= espd pursuer-spd-floor)
+                                  (or (fl<= d furng)
+                                      (and (not long-siege?)
+                                           (or (fl> furng 1.5) (fl<= d 2.5)))))))]) ; physics: melee <= 2.5t close pursuit guard
+                (and (or in-ready-rng? in-pursuer-rng?)
+                     (let ([ehp (exact->inexact (max 1.0 (unit-total-hp-and-shield e 50.0)))]) ; physics: >= 1.0 EHP scoring floor
+                       (fl+ (if (fl<= d furng) -100.0 0.0) ; governor-param: prioritize enemies already inside weapon range
+                            (fl+ d (fl* 0.03 ehp)))))))))) ; governor-param: closest + lowest-EHP tiebreak
+
+(define (should-fire-ready-shot-before-disengage?
+         unit-sym ux uy weapon-cooldown-sec unit-range unit-speed local-enemies
+         #:urgent-aoe-or-survival? [urgent-survival? #f])
+  (define raw-u-sym (unit-type-sym unit-sym))
+  (define u-csym (fast-canonical-unit-sym raw-u-sym))
+  (cond
+    [(or urgent-survival?
+         (eq? raw-u-sym 'unknown)
+         (hash-has-key? STUTTER-DISENGAGE-EXEMPT-SET raw-u-sym)
+         (hash-has-key? STUTTER-DISENGAGE-EXEMPT-SET u-csym)
+         (not (real? ux)) (not (real? uy))
+         (not (real? weapon-cooldown-sec))
+         (nan? weapon-cooldown-sec) (infinite? weapon-cooldown-sec)
+         (not (real? unit-range)) (not (real? unit-speed))
+         (not (list? local-enemies)) (null? local-enemies))
+     #f]
+    [else
+     (define fux (safe-finite-real ux 0.0))
+     (define fuy (safe-finite-real uy 0.0))
+     (define fwcd (exact->inexact weapon-cooldown-sec))
+     (define furng (safe-finite-real unit-range 0.0))
+     (define fuspd (flmax 0.0 (safe-finite-real unit-speed 3.15))) ; physics: 3.15 LotV base movement speed
+     (cond
+       [(or (fl<= furng 0.0)
+            (fl> fwcd 0.08)) ; physics: > 0.08s cooldown peels back cleanly
+        #f]
+       [else
+        (define u-fly?
+          (and (not (eq? u-csym 'colossus))
+               (or (fast-unit-is-flying-sym? raw-u-sym)
+                   (fast-unit-is-flying-sym? u-csym))))
+        (define u-can-air? (or (fast-can-attack-air? raw-u-sym) (fast-can-attack-air? u-csym)))
+        (define u-can-gnd? (or (fast-can-attack-ground? raw-u-sym) (fast-can-attack-ground? u-csym)))
+        (define pursuer-spd-floor (fl* 0.98 fuspd)) ; physics: cannot outrun equal/faster pursuer without firing
+        (and (or u-can-gnd? u-can-air?)
+             (for/or ([e (in-list local-enemies)])
+               (and (stutter-candidate-match-score
+                     raw-u-sym u-csym u-fly? u-can-gnd? u-can-air?
+                     fux fuy fwcd furng pursuer-spd-floor e)
+                    #t)))])]))
+
+(define (select-ready-disengage-shot-enemy-id
+         unit-sym ux uy weapon-cooldown-sec unit-range unit-speed local-enemies
+         #:urgent-aoe-or-survival? [urgent-survival? #f])
+  (and (should-fire-ready-shot-before-disengage?
+        unit-sym ux uy weapon-cooldown-sec unit-range unit-speed local-enemies
+        #:urgent-aoe-or-survival? urgent-survival?)
+       (let* ([raw-u-sym (unit-type-sym unit-sym)]
+              [u-csym (fast-canonical-unit-sym raw-u-sym)]
+              [fux (safe-finite-real ux 0.0)]
+              [fuy (safe-finite-real uy 0.0)]
+              [fwcd (exact->inexact weapon-cooldown-sec)]
+              [furng (safe-finite-real unit-range 0.0)]
+              [fuspd (flmax 0.0 (safe-finite-real unit-speed 3.15))] ; physics: 3.15 LotV base movement speed
+              [u-fly?
+               (and (not (eq? u-csym 'colossus))
+                    (or (fast-unit-is-flying-sym? raw-u-sym)
+                        (fast-unit-is-flying-sym? u-csym)))]
+              [u-can-air? (or (fast-can-attack-air? raw-u-sym) (fast-can-attack-air? u-csym))]
+              [u-can-gnd? (or (fast-can-attack-ground? raw-u-sym) (fast-can-attack-ground? u-csym))]
+              [pursuer-spd-floor (fl* 0.98 fuspd)]) ; physics: cannot outrun equal/faster pursuer without firing
+         (for/fold ([best-id #f] [best-sc +inf.0] #:result best-id)
+                   ([e (in-list local-enemies)])
+           (define eid0 (and (hash? e) (hash-ref e 'id (hash-ref e 'tag 0))))
+           (define sc
+             (and (exact-integer? eid0)
+                  (> eid0 0)
+                  (stutter-candidate-match-score
+                   raw-u-sym u-csym u-fly? u-can-gnd? u-can-air?
+                   fux fuy fwcd furng pursuer-spd-floor e)))
+           (if (and sc (fl< sc best-sc))
+               (values eid0 sc)
+               (values best-id best-sc))))))
+
+(define (compute-enemy-siege-standoff-clearance-pt
+         ux uy unit-sym unit-range local-enemies anchor-x anchor-y
+         #:committing? [committing? #f]
+         #:owned-th-pts [owned-th-pts '()]
+         #:unit [unit-rec #f]
+         #:map-width [map-w 200.0]
+         #:map-height [map-h 200.0])
+  (define raw-u-sym (unit-type-sym (or unit-rec unit-sym)))
+  (define u-csym (fast-canonical-unit-sym raw-u-sym))
+  (cond
+    [(or committing?
+         (not (real? ux)) (not (real? uy))
+         (not (real? unit-range))
+         (not (real? anchor-x)) (not (real? anchor-y))
+         (not (list? local-enemies)) (null? local-enemies)
+         (eq? raw-u-sym 'unknown)
+         (hash-has-key? DISENGAGE-IMMOBILE-OR-NONCOMBAT-SET raw-u-sym)
+         (hash-has-key? DISENGAGE-IMMOBILE-OR-NONCOMBAT-SET u-csym)
+         (hash-has-key? SIEGE-STANDOFF-SUPPORT-EXEMPT-SET raw-u-sym)
+         (hash-has-key? SIEGE-STANDOFF-SUPPORT-EXEMPT-SET u-csym)
+         (and (hash? unit-rec)
+              (or (eq? (hash-ref unit-rec 'sieged #f) #t)
+                  (eq? (hash-ref unit-rec 'burrowed #f) #t)
+                  (eq? (hash-ref unit-rec 'is-burrowed #f) #t)
+                  (eq? (hash-ref unit-rec 'structure? #f) #t))))
+     #f]
+    [else
+     (define fux (safe-finite-real ux 0.0))
+     (define fuy (safe-finite-real uy 0.0))
+     (define fanx (safe-finite-real anchor-x fux))
+     (define fany (safe-finite-real anchor-y fuy))
+     (define furng (flmax 0.0 (safe-finite-real unit-range 0.0)))
+     (define fmap-w (flmax 32.0 (safe-finite-real map-w 200.0))) ; physics: >= 32t playable map width
+     (define fmap-h (flmax 32.0 (safe-finite-real map-h 200.0))) ; physics: >= 32t playable map height
+     (define home-r 28.0) ; physics: 28.0t own-TH defense perimeter
+     (define dive-r (flmax 6.5 (fl+ furng 1.0))) ; physics: <= max(6.5t, unit-range + 1.0t) committed point-blank dive range
+     (define near-owned-th?
+       (for/or ([tp (in-list (if (list? owned-th-pts) owned-th-pts '()))])
+         (cond
+           [(and (pair? tp) (real? (car tp)) (real? (cdr tp)))
+            (fl<= (fast-dist2d fux fuy (exact->inexact (car tp)) (exact->inexact (cdr tp)))
+                  home-r)]
+           [(and (hash? tp) (real? (hash-ref tp 'x #f)) (real? (hash-ref tp 'y #f)))
+            (fl<= (fast-dist2d fux fuy
+                               (exact->inexact (hash-ref tp 'x 9999.0)) ; physics: off-map sentinel coord
+                               (exact->inexact (hash-ref tp 'y 9999.0))) ; physics: off-map sentinel coord
+                  home-r)]
+           [else #f])))
+     (cond
+       [near-owned-th? #f]
+       [else
+        (define u-fly?
+          (and (not (eq? u-csym 'colossus))
+               (or (and (hash? unit-rec)
+                        (or (eq? (hash-ref unit-rec 'flying #f) #t)
+                            (eq? (hash-ref unit-rec 'flying? #f) #t)
+                            (eq? (hash-ref unit-rec 'is-flying #f) #t)))
+                   (fast-unit-is-flying-sym? raw-u-sym)
+                   (fast-unit-is-flying-sym? u-csym))))
+        (define-values (already-diving? threats)
+          (for/fold ([div? #f] [acc '()])
+                    ([e (in-list local-enemies)])
+            (define sr (enemy-siege-standoff-range e u-fly?))
+            (if (not sr)
+                (values div? acc)
+                (let* ([ex0 (exact->inexact (hash-ref e 'x 9999.0))] ; physics: off-map sentinel coord
+                       [ey0 (exact->inexact (hash-ref e 'y 9999.0))] ; physics: off-map sentinel coord
+                       [d (fast-dist2d fux fuy ex0 ey0)])
+                  (cond
+                    [(fl<= d dive-r)
+                     (values #t acc)]
+                    [(fl>= furng sr)
+                     (values div? acc)]
+                    [(fl<= d (fl+ sr 2.0)) ; physics: siege_range + 2.0t non-commit loiter danger band
+                     (values div? (cons (vector ex0 ey0 sr (fl+ sr 2.5) d) acc))] ; physics: siege_range + 2.5t clearance standoff
+                    [else
+                     (values div? acc)])))))
+        (cond
+          [(or already-diving? (null? threats))
+           #f]
+          [else
+           (define worst-v
+             (for/fold ([bv (car threats)]
+                        [bgap (fl- (vector-ref (car threats) 3) (vector-ref (car threats) 4))]
+                        #:result bv)
+                       ([v (in-list (cdr threats))])
+               (define gap (fl- (vector-ref v 3) (vector-ref v 4)))
+               (if (fl> gap bgap) (values v gap) (values bv bgap))))
+           (define sx (vector-ref worst-v 0))
+           (define sy (vector-ref worst-v 1))
+           (define target-r (fl+ (vector-ref worst-v 3) 0.02)) ; physics: +0.02t IEEE rounding guard above siege_range + 2.5t
+           (define udx (fl- fux sx))
+           (define udy (fl- fuy sy))
+           (define ud (flsqrt (fl+ (fl* udx udx) (fl* udy udy))))
+           (define adx (fl- fanx sx))
+           (define ady (fl- fany sy))
+           (define ad (flsqrt (fl+ (fl* adx adx) (fl* ady ady))))
+           (define-values (urx ury)
+             (cond
+               [(fl> ud 1e-4) (values (fl/ udx ud) (fl/ udy ud))]
+               [(fl> ad 1e-4) (values (fl/ adx ad) (fl/ ady ad))]
+               [else (values -1.0 0.0)]))
+           (define-values (arx ary)
+             (if (fl> ad 1e-4)
+                 (values (fl/ adx ad) (fl/ ady ad))
+                 (values urx ury)))
+           (define dot-ua (fl+ (fl* urx arx) (fl* ury ary)))
+           (define-values (bx by)
+             (if (fl>= dot-ua -0.15) ; governor-param: forward-hemisphere anchor blend threshold
+                 (values (fl+ (fl* 0.60 urx) (fl* 0.40 arx)) ; governor-param: 60% radial-away + 40% anchor-pull blend
+                         (fl+ (fl* 0.60 ury) (fl* 0.40 ary))) ; governor-param: 60% radial-away + 40% anchor-pull blend
+                 (let* ([t1x (fl- ury)]
+                        [t1y urx]
+                        [t2x ury]
+                        [t2y (fl- urx)]
+                        [d1 (fl+ (fl* t1x arx) (fl* t1y ary))]
+                        [tx (if (fl>= d1 0.0) t1x t2x)]
+                        [ty (if (fl>= d1 0.0) t1y t2y)])
+                   (values (fl+ urx (fl* 0.45 tx)) ; governor-param: 45% tangential arc around siege threat
+                           (fl+ ury (fl* 0.45 ty)))))) ; governor-param: 45% tangential arc around siege threat
+           (define bn (flsqrt (fl+ (fl* bx bx) (fl* by by))))
+           (define-values (rx ry)
+             (if (fl> bn 1e-4)
+                 (values (fl/ bx bn) (fl/ by bn))
+                 (values urx ury)))
+           (define-values (cx0 cy0)
+             (let loop ([cx (fl+ sx (fl* target-r rx))]
+                        [cy (fl+ sy (fl* target-r ry))]
+                        [step 0])
+               (if (>= step 4) ; governor-param: max 4 multi-siege clearance iterations
+                   (values cx cy)
+                   (let ([viol
+                          (for/first ([v (in-list threats)]
+                                      #:when (fl< (fast-dist2d cx cy (vector-ref v 0) (vector-ref v 1))
+                                                  (vector-ref v 3)))
+                            v)])
+                     (if (not viol)
+                         (values cx cy)
+                         (let* ([vx (vector-ref viol 0)]
+                                [vy (vector-ref viol 1)]
+                                [vr (fl+ (vector-ref viol 3) 0.02)] ; physics: +0.02t IEEE rounding guard
+                                [pdx (fl- cx vx)]
+                                [pdy (fl- cy vy)]
+                                [pd (flsqrt (fl+ (fl* pdx pdx) (fl* pdy pdy)))]
+                                [px (if (fl> pd 1e-4) (fl/ pdx pd) rx)]
+                                [py (if (fl> pd 1e-4) (fl/ pdy pd) ry)])
+                           (loop (fl+ vx (fl* vr px))
+                                 (fl+ vy (fl* vr py))
+                                 (add1 step))))))))
+           (define lo-b 4.0) ; physics: 4.0t playable map border margin
+           (define hi-x (flmax 8.0 (fl- fmap-w lo-b))) ; physics: 4.0t playable map border margin
+           (define hi-y (flmax 8.0 (fl- fmap-h lo-b))) ; physics: 4.0t playable map border margin
+           (cons (flmax lo-b (flmin hi-x cx0))
+                 (flmax lo-b (flmin hi-y cy0)))])])]))
+
 (define L93-FRIENDLY-MELEE-SYMS
   '(zealot archon zergling ultralisk hellbat dark-templar baneling))
 
@@ -1189,6 +1540,90 @@
            (define dx (fl- fux (car mp)))
            (define dy (fl- fuy (cdr mp)))
            (fl<= (fl+ (fl* dx dx) (fl* dy dy)) r2)))))
+
+(define (l34-unit-wcd-sec u)
+  (if (not (hash? u))
+      0.0
+      (let ([raw-f (hash-ref u 'weapon-cooldown-frames #f)])
+        (if (real? raw-f)
+            (fl/ (exact->inexact raw-f) 22.4) ; physics: 22.4 LotV Faster frames/sec
+            (let ([raw-cd (hash-ref u 'weapon-cooldown (hash-ref u 'weapon_cooldown 0.0))])
+              (if (real? raw-cd) (exact->inexact raw-cd) 0.0))))))
+
+(define (l34-unit-effective-speed ctx u ut stats)
+  (define raw-spd (and (hash? u) (hash-ref u 'movement-speed (hash-ref u 'speed #f))))
+  (cond
+    [(real? raw-spd) (exact->inexact raw-spd)]
+    [else
+     (define csym (fast-canonical-unit-sym ut))
+     (define base-spd (exact->inexact (if (hash? stats) (hash-ref stats 'speed 3.15) 3.15))) ; physics: 3.15 LotV base speed
+     (define u-buffs (if (hash? u) (hash-ref u 'buffs '()) '()))
+     (define stim?
+       (and (list? u-buffs)
+            (or (memq 'stimpack u-buffs)
+                (memq 'stimpack-marauder u-buffs)
+                (memv 24 u-buffs) ; physics: SC2 buff-id 24 stimpack
+                (memv 27 u-buffs)))) ; physics: SC2 buff-id 27 marauder stimpack
+     (cond
+       [stim? (fl* 1.5 base-spd)] ; physics: LotV Stimpack +50% movement speed
+       [(and (eq? csym 'roach) (l34-has-upgrade? ctx 'glial-reconstitution))
+        4.20] ; physics: LotV Glial Reconstitution Roach speed
+       [(and (eq? csym 'zergling) (l34-has-upgrade? ctx 'metabolic-boost))
+        6.58] ; physics: LotV Metabolic Boost Zergling speed
+       [(and (eq? csym 'hydralisk) (l34-has-upgrade? ctx 'muscular-augments))
+        3.94] ; physics: LotV Muscular Augments Hydralisk speed
+       [else base-spd])]))
+
+(define (l34-unit-urgent-survival? ctx u uid ux uy)
+  (define sp-ev (combat-micro-ctx-splash-evading-tags ctx))
+  (define d-ev (combat-micro-ctx-disruptor-handled-tags ctx))
+  (define fux (safe-finite-real ux 0.0))
+  (define fuy (safe-finite-real uy 0.0))
+  (define u-ab-id (if (hash? u) (hash-ref u 'order-ability-id 0) 0))
+  (define csym (if (hash? u) (fast-canonical-unit-sym (unit-type-sym u)) 'unknown))
+  (define low-hp-save?
+    (and (hash? u)
+         (let* ([hp0 (exact->inexact (+ (hash-ref u 'hp (hash-ref u 'health 50.0))
+                                        (hash-ref u 'shields (hash-ref u 'shield 0.0))))]
+                [mhp0 (exact->inexact (max 1.0 (+ (hash-ref u 'max-hp (hash-ref u 'health-max 50.0))
+                                                  (hash-ref u 'max-shields (hash-ref u 'max-shield (hash-ref u 'shield-max 0.0))))))])
+           (and (fl< (fl/ hp0 mhp0) 0.25) ; pro-data: < 25% EHP Blink/burrow survival save threshold
+                (or (and (eq? csym 'stalker) (l34-has-upgrade? ctx 'blink))
+                    (and (memq csym '(roach zergling hydralisk infestor))
+                         (l34-has-upgrade? ctx 'burrow)))))))
+  (define transport-evac?
+    (or (and (exact-integer? u-ab-id)
+             (memv u-ab-id '(3668 394 911 1408))) ; physics: SC2 Load/Medivac/Prism/Overlord pickup ability IDs
+        (and (hash? u) (eq? (hash-ref u 'evacuating? #f) #t))))
+  (define aoe-hazard?
+    (or (for/or ([eu (in-list (or (combat-micro-ctx-enemy-units ctx) '()))])
+          (and (hash? eu)
+               (real? (hash-ref eu 'x #f))
+               (real? (hash-ref eu 'y #f))
+               (let ([et (fast-canonical-unit-sym (unit-type-sym eu))]
+                     [d (fast-dist2d fux fuy
+                                     (exact->inexact (hash-ref eu 'x 9999.0)) ; physics: off-map sentinel coord
+                                     (exact->inexact (hash-ref eu 'y 9999.0)))]) ; physics: off-map sentinel coord
+                 (or (and (memq (unit-type-sym eu) '(disruptor-phased purification-nova))
+                          (fl<= d 3.8)) ; physics: 1.5t Nova radius + 2.3t escape margin
+                     (and (eq? et 'baneling)
+                          (fl<= d 3.2)))))) ; physics: 2.2t Baneling splash + 1.0t margin
+        (for/or ([ef (in-list (or (combat-micro-ctx-effects ctx) '()))])
+          (and (hash? ef)
+               (let ([et (hash-ref ef 'type (hash-ref ef 'effect-id #f))])
+                 (or (memq et '(psi-storm psionic-storm corrosive-bile purification-nova nuke-persistent))
+                     (memv et '(1 7 10 11)))) ; physics: SC2 PsiStorm/Nuke/Nova/Bile effect IDs
+               (real? (hash-ref ef 'x #f))
+               (real? (hash-ref ef 'y #f))
+               (fl<= (fast-dist2d fux fuy
+                                  (exact->inexact (hash-ref ef 'x 9999.0)) ; physics: off-map sentinel coord
+                                  (exact->inexact (hash-ref ef 'y 9999.0))) ; physics: off-map sentinel coord
+                     (fl+ (exact->inexact (hash-ref ef 'radius 1.75)) 1.25)))))) ; physics: AoE radius + 1.25t step-out margin
+  (or (and sp-ev (exact-integer? uid) (set-member? sp-ev uid))
+      (and d-ev (exact-integer? uid) (set-member? d-ev uid))
+      low-hp-save?
+      transport-evac?
+      aoe-hazard?))
 
 (define (l34-emit-engage-or-rally! ctx uid ux uy ex ey eid
                                nearest-enemy-tank
@@ -1322,14 +1757,27 @@
                (let ([fire-r (fl+ eff-range-st 2.0)])
                  (and (fl<= fedist2-st (fl* fire-r fire-r))
                       (fl< fw-cd-st kite-cd-min-st)))])))
-     (if stutter-fire-ok?
-         (emit-home-safe-atk! (list 'attack-unit uid eid))
-         (let-values ([(kx ky)
-                       (compute-kite-vector ux uy
-                                            (hash-ref nearest-enemy-tank 'x ex)
-                                            (hash-ref nearest-enemy-tank 'y ey)
-                                            3.0)])
-           (l34-emit! ctx (list 'kite uid (l34-quantize-cell-2.5 ctx kx ux) (l34-quantize-cell-2.5 ctx ky uy)))))]
+     (define ready-st-eid
+       (and (not stutter-fire-ok?)
+            has-weapon-st?
+            (select-ready-disengage-shot-enemy-id
+             u-sym-st ux uy (l34-unit-wcd-sec u)
+             (if (and (fl> eff-range-st 0.0) (fl<= eff-range-st 0.5)) 1.15 eff-range-st) ; physics: melee center-to-center contact envelope
+             (l34-unit-effective-speed ctx u u-sym-st stats-st)
+             (or (combat-micro-ctx-enemy-units ctx) '())
+             #:urgent-aoe-or-survival? (l34-unit-urgent-survival? ctx u uid ux uy))))
+     (cond
+       [stutter-fire-ok?
+        (emit-home-safe-atk! (list 'attack-unit uid eid))]
+       [ready-st-eid
+        (emit-home-safe-atk! (list 'attack-unit uid ready-st-eid))]
+       [else
+        (let-values ([(kx ky)
+                      (compute-kite-vector ux uy
+                                           (hash-ref nearest-enemy-tank 'x ex)
+                                           (hash-ref nearest-enemy-tank 'y ey)
+                                           3.0)])
+          (l34-emit! ctx (list 'kite uid (l34-quantize-cell-2.5 ctx kx ux) (l34-quantize-cell-2.5 ctx ky uy))))])]
     [zergling-hold-off-pf-siege?
      (define-values (kx ky)
        (compute-kite-vector ux uy
@@ -1506,6 +1954,14 @@
                                     (fl> local-enemy-combat-val 0.0)
                                     (fl>= local-ally-combat-val
                                           (fl* 0.72 local-enemy-combat-val)))))))))))
+     (define sup-ready-shot-eid
+       (and has-weapon?
+            (select-ready-disengage-shot-enemy-id
+             u-sym ux uy (l34-unit-wcd-sec u)
+             (if (and (fl> eff-range 0.0) (fl<= eff-range 0.5)) 1.15 eff-range) ; physics: melee center-to-center contact envelope
+             (l34-unit-effective-speed ctx u u-sym stats)
+             (or (combat-micro-ctx-enemy-units ctx) '())
+             #:urgent-aoe-or-survival? (l34-unit-urgent-survival? ctx u uid ux uy))))
      (cond
        ;; Melee armed unit: fight within <= 8.5 tiles (or <= 14.0t inside owned territory or
        ;; active mid-fight clash, or <= 14.5t inside active Tank shell zone with >= 4 units & no PF!), stage/regroup beyond
@@ -1538,6 +1994,8 @@
                (and can-hit-target? eid non-free-target?
                     (fl<= fedist2 (if unit-in-owned-territory? 196.0 72.25))))
            (emit-home-safe-atk! (list 'attack-unit uid eid))]
+          [sup-ready-shot-eid
+           (emit-home-safe-atk! (list 'attack-unit uid sup-ready-shot-eid))]
           [(and unit-in-owned-territory? (not (l34-within-r2? ux uy fregroup-x fregroup-y 100.0 10.0)))
            (l34-emit! ctx (list 'attack-pos uid regroup-x regroup-y))]
           [unit-in-owned-territory?
@@ -1743,6 +2201,8 @@
                     (fl<= fedist2 fire-r2)
                     (fl< fw-cd kite-cd-min)))
            (emit-home-safe-atk! (list 'attack-unit uid eid))]
+          [sup-ready-shot-eid
+           (emit-home-safe-atk! (list 'attack-unit uid sup-ready-shot-eid))]
           ;; L20-P0-3 (`OBRet` / `SuicideKite`): Inside owned territory, hold firing line or stage
           ;; at choke instead of kiting backward out of range in infinite 0-DPS loops!
           [(and unit-in-owned-territory?
@@ -4377,7 +4837,16 @@
                                                     [(eq? es 'colossus)
                                                      (fl<= ed 12.0)] ; physics: 9t Extended Thermal Lance + 3t sweep margin
                                                     [(memq es '(tempest carrier brood-lord broodlord battlecruiser))
-                                                     (fl<= ed (if u-has-aa? 22.0 18.5))] ; physics: 14-16.9t capital air shell envelope + AA dive margin
+                                                     (and (or u-has-aa?
+                                                              (for/or ([ge (in-list enemy-units)])
+                                                                (and (disengage-armed-enemy-record? ge)
+                                                                     (not (fast-unit-is-flying-sym?
+                                                                           (fast-canonical-unit-sym (unit-type-sym ge))))
+                                                                     (fl<= (fast-dist2d fux0 fuy0
+                                                                                        (exact->inexact (hash-ref ge 'x 0.0))
+                                                                                        (exact->inexact (hash-ref ge 'y 0.0)))
+                                                                           14.5)))) ; physics: 14.5t hittable ground target screen radius
+                                                          (fl<= ed (if u-has-aa? 22.0 18.5)))] ; physics: 14-16.9t capital air shell envelope + AA dive margin
                                                     [else #f])))))]
                                    [near-pair
                                     (for/fold ([be #f] [bd +inf.0] #:result (cons be bd))
@@ -4387,7 +4856,6 @@
                                                              (exact->inexact (hash-ref e 'x 0.0))
                                                              (exact->inexact (hash-ref e 'y 0.0))))
                                       (if (fl< d bd) (values e d) (values be bd)))]
-                                   [near-e (car near-pair)]
                                    [near-d (cdr near-pair)]
                                    [cohesive-close-combat-fallthrough?
                                     (and (>= local-12t-ally-cnt 4) ; pro-data: >=4 cohesive squad close-combat volley guard
@@ -4396,56 +4864,161 @@
                                              w-nearly-ready?))])
                               (and (not trapped-in-shell-zone?)
                                    (not cohesive-close-combat-fallthrough?)
-                                   (let ([stutter-eid
-                                          (and w-ready?
-                                               (hash? near-e)
-                                               (let* ([ne-id (hash-ref near-e 'id (hash-ref near-e 'tag 0))]
-                                                      [ne-clk (hash-ref near-e 'cloak #f)]
-                                                      [ne-raw (unit-type-sym near-e)]
-                                                      [ne-csym (fast-canonical-unit-sym ne-raw)]
-                                                      [u-fly? (or (eq? (hash-ref u 'flying #f) #t)
-                                                                  (eq? (hash-ref u 'flying? #f) #t)
-                                                                  (eq? (hash-ref u 'is-flying #f) #t)
-                                                                  (fast-unit-is-flying-sym? u-csym))]
-                                                      [ne-fly? (or (eq? (hash-ref near-e 'flying #f) #t)
-                                                                   (eq? (hash-ref near-e 'flying? #f) #t)
-                                                                   (eq? (hash-ref near-e 'is-flying #f) #t)
-                                                                   (fast-unit-is-flying-sym? ne-csym))]
-                                                      [est (or (fast-unit-combat-stats ne-raw)
-                                                               (fast-unit-combat-stats ne-csym))]
-                                                      [u-ar (if (and (eq? u-csym 'phoenix)
-                                                                     (l34-has-upgrade? ctx 'anion-pulse-crystals)
-                                                                     (fl<= u-ar0 5.5))
-                                                                (fl+ u-ar0 2.0)
-                                                                u-ar0)]
-                                                      [u-rng (cond
-                                                               [ne-fly? u-ar]
-                                                               [(eq? ne-csym 'colossus) (flmax u-gr u-ar)]
-                                                               [else u-gr])]
-                                                      [ne-gr (exact->inexact
-                                                              (or (hash-ref near-e 'ground-range #f)
-                                                                  (and (hash? est) (hash-ref est 'ground-range 0.0))
-                                                                  0.0))]
-                                                      [ne-ar (exact->inexact
-                                                              (or (hash-ref near-e 'air-range #f)
-                                                                  (and (hash? est) (hash-ref est 'air-range 0.0))
-                                                                  0.0))]
-                                                      [ne-max-rng (cond
-                                                                    [u-fly? ne-ar]
-                                                                    [(eq? u-csym 'colossus) (flmax ne-gr ne-ar)]
-                                                                    [else ne-gr])])
-                                                 (and (exact-integer? ne-id)
-                                                      (> ne-id 0)
-                                                      (not (or (eqv? ne-clk 1) (eq? ne-clk 'cloaked)))
-                                                      (fl> u-rng 0.0)
-                                                      (fl<= near-d u-rng)
-                                                      (fl>= u-rng (fl+ ne-max-rng 1.0))
-                                                      ne-id)))])
-                                     (set-add! wave3-handled-tags uid)
-                                     (if stutter-eid
-                                         (l34-emit-preserved! ctx (list 'attack-unit uid stutter-eid))
-                                         (l34-emit-preserved! ctx (list 'move uid (car dpt) (cdr dpt))))
-                                     #t))))))
+                                   (let* ([u-ar (if (and (eq? u-csym 'phoenix)
+                                                         (l34-has-upgrade? ctx 'anion-pulse-crystals)
+                                                         (fl<= u-ar0 5.5)) ; physics: base 5.0t Phoenix air range before +2.0t upgrade
+                                                    (fl+ u-ar0 2.0) ; physics: +2.0t Anion Pulse-Crystals upgrade
+                                                    u-ar0)]
+                                          [u-gr-eff
+                                           (fl+ u-gr
+                                                (cond
+                                                  [(and (eq? u-csym 'hydralisk) (l34-has-upgrade? ctx 'grooved-spines)) 1.0] ; physics: +1.0t Grooved Spines
+                                                  [(and (eq? u-csym 'colossus) (l34-has-upgrade? ctx 'extended-thermal-lance)) 2.0] ; physics: +2.0t Thermal Lance
+                                                  [else 0.0]))]
+                                          [u-ar-eff
+                                           (fl+ u-ar
+                                                (if (and (eq? u-csym 'hydralisk) (l34-has-upgrade? ctx 'grooved-spines)) 1.0 0.0))] ; physics: +1.0t Grooved Spines
+                                          [u-eff-rng
+                                           (let ([rm (flmax u-gr-eff u-ar-eff)])
+                                             (if (and (fl> rm 0.0) (fl<= rm 0.5)) 1.15 rm))] ; physics: melee center-to-center contact envelope
+                                          [eff-wcd-sec (l34-unit-wcd-sec u)]
+                                          [u-eff-spd (l34-unit-effective-speed ctx u ut ust)]
+                                          [u-urgent? (l34-unit-urgent-survival? ctx u uid ux uy)]
+                                          [fire-first?
+                                           (should-fire-ready-shot-before-disengage?
+                                            ut fux0 fuy0 eff-wcd-sec u-eff-rng u-eff-spd enemy-units
+                                            #:urgent-aoe-or-survival? u-urgent?)])
+                                     (cond
+                                       [fire-first?
+                                        (define stutter-eid
+                                          (select-ready-disengage-shot-enemy-id
+                                           ut fux0 fuy0 eff-wcd-sec u-eff-rng u-eff-spd enemy-units
+                                           #:urgent-aoe-or-survival? u-urgent?))
+                                        (cond
+                                          [stutter-eid
+                                           (set-add! wave3-handled-tags uid)
+                                           (l34-emit-preserved! ctx (list 'attack-unit uid stutter-eid))
+                                           #t]
+                                          [else #f])]
+                                       [else
+                                        (set-add! wave3-handled-tags uid)
+                                        (l34-emit-preserved! ctx (list 'move uid (car dpt) (cdr dpt)))
+                                        #t])))))))
+                #t]
+               ;; Non-commit siege-arc standoff clearance: outside commit-push / defend-home, step
+               ;; short-range or ground-only units loitering inside (max 6.5, range+1) .. siege_range+2
+               ;; cleanly out to siege_range + 2.5 toward friendly anchor instead of eating free shells.
+               [(and live-obs?
+                     (not (combat-micro-ctx-skip-build-order? ctx))
+                     (not under-tactics-base-attack?)
+                     (not (combat-micro-ctx-enemy-within-14-of-th? ctx))
+                     (null? p5-home-nydus-targets)
+                     (not unit-in-counter-wave?)
+                     (real? ux) (real? uy)
+                     (let* ([op-mode-sc (and (hash? l34-sc) (hash-ref l34-sc 'l88-op-mode #f))]
+                            [near-maxed-breakthrough?
+                             (or (combat-micro-ctx-endgame-hunt-active? ctx)
+                                 (and (>= p5-supply-used 185) ; pro-data: >= 185 near-maxed supply cap breakthrough
+                                      (fl>= (exact->inexact local-val-ratio) 1.25)))] ; pro-data: >= 1.25x local Lanchester breakthrough ratio
+                            [committing-push?
+                             (or near-maxed-breakthrough?
+                                 (and (not suppress-attack?)
+                                      (not siege-line-hold?)
+                                      (not l58-staging-active?)
+                                      (not bo-contain-active?)
+                                      (not bo-prepos-active?)
+                                      eff-wave-commit?
+                                      (if op-mode-sc
+                                          (and (memq op-mode-sc '(commit-push defend-home)) #t)
+                                          (not (memq p5-posture
+                                                     '(regroup-stage pre-arc-hold hold stage regroup contain retreat))))))]
+                            [defending-own-voronoi?
+                             (and (pair? p5-eff-owned-th-pts)
+                                  (l34-point-in-owned-territory? ctx ux uy))])
+                       (and (not committing-push?)
+                            (not defending-own-voronoi?)
+                            (let* ([fux0 (exact->inexact ux)]
+                                   [fuy0 (exact->inexact uy)]
+                                   [u-csym (fast-canonical-unit-sym ut)]
+                                   [ust (or (fast-unit-combat-stats ut)
+                                            (fast-unit-combat-stats u-csym))]
+                                   [u-gr (fl+ (exact->inexact
+                                               (or (hash-ref u 'ground-range #f)
+                                                   (and (hash? ust) (hash-ref ust 'ground-range 0.0))
+                                                   0.0))
+                                              (cond
+                                                [(and (eq? u-csym 'hydralisk) (l34-has-upgrade? ctx 'grooved-spines)) 1.0] ; physics: +1.0t Grooved Spines
+                                                [(and (eq? u-csym 'colossus) (l34-has-upgrade? ctx 'extended-thermal-lance)) 2.0] ; physics: +2.0t Thermal Lance
+                                                [else 0.0]))]
+                                   [u-ar (fl+ (exact->inexact
+                                               (or (hash-ref u 'air-range #f)
+                                                   (and (hash? ust) (hash-ref ust 'air-range 0.0))
+                                                   0.0))
+                                              (cond
+                                                [(and (eq? u-csym 'hydralisk) (l34-has-upgrade? ctx 'grooved-spines)) 1.0] ; physics: +1.0t Grooved Spines
+                                                [(and (eq? u-csym 'phoenix) (l34-has-upgrade? ctx 'anion-pulse-crystals)) 2.0] ; physics: +2.0t Pulse-Crystals
+                                                [else 0.0]))]
+                                   [u-has-aa? (fl> u-ar 0.0)]
+                                   [u-aa-flyer?
+                                    (and (memq u-csym '(viking-fighter corruptor void-ray voidray phoenix tempest)) #t)]
+                                   [u-eff-rng (flmax u-gr u-ar)]
+                                   [local-12t-ally-cnt
+                                    (for/sum ([au (in-list combat-units)]
+                                              #:when (and (hash? au)
+                                                          (real? (hash-ref au 'x #f))
+                                                          (real? (hash-ref au 'y #f))
+                                                          (fl<= (fast-dist2d fux0 fuy0
+                                                                             (exact->inexact (hash-ref au 'x 0.0))
+                                                                             (exact->inexact (hash-ref au 'y 0.0)))
+                                                                12.0))) ; pro-data: 12t local squad cohesion cluster radius
+                                      1)]
+                                   [cohesive-hittable-shell-dive?
+                                    (and (>= local-12t-ally-cnt (if u-aa-flyer? 2 4)) ; pro-data: >=4 ground squad / >=2 AA flyer shell-dive floor
+                                         (for/or ([e (in-list enemy-units)])
+                                           (and (hash? e)
+                                                (not (p5-snapshot-entity? e))
+                                                (real? (hash-ref e 'x #f))
+                                                (real? (hash-ref e 'y #f))
+                                                (let* ([raw-es (unit-type-sym e)]
+                                                       [es (fast-canonical-unit-sym raw-es)]
+                                                       [ed (fast-dist2d fux0 fuy0
+                                                                        (exact->inexact (hash-ref e 'x 9999.0)) ; physics: off-map sentinel coord
+                                                                        (exact->inexact (hash-ref e 'y 9999.0)))]) ; physics: off-map sentinel coord
+                                                  (cond
+                                                    [(or (eq? raw-es 'siege-tank-sieged)
+                                                         (and (eq? es 'siege-tank) (eq? (hash-ref e 'sieged #f) #t)))
+                                                     (and (fl> u-gr 0.0)
+                                                          (fl<= ed 13.5) ; physics: <= 13.5t active Tank shell-dive zone
+                                                          (l34-no-local-enemy-pf? (combat-micro-ctx-enemy-pf-list ctx) ux uy 14.0))] ; physics: 14.0t PF zone
+                                                    [(eq? es 'colossus)
+                                                     (fl<= ed 11.5)] ; physics: <= 11.5t active Colossus shell-dive zone
+                                                    [(eq? es 'tempest)
+                                                     (and u-has-aa? (fl<= ed 16.5))] ; physics: <= 16.5t AA-capable Tempest dive zone
+                                                    [else #f])))))])
+                              (and (not cohesive-hittable-shell-dive?)
+                                   (let ([cpt (compute-enemy-siege-standoff-clearance-pt
+                                               ux uy ut u-eff-rng enemy-units
+                                               p5-disengage-anchor-x p5-disengage-anchor-y
+                                               #:committing? committing-push?
+                                               #:owned-th-pts p5-eff-owned-th-pts
+                                               #:unit u
+                                               #:map-width p5-corr-map-w
+                                               #:map-height p5-corr-map-h)])
+                                     (and cpt
+                                          (let* ([eff-wcd-sec (l34-unit-wcd-sec u)]
+                                                 [u-eff-spd (l34-unit-effective-speed ctx u ut ust)]
+                                                 [u-urgent? (l34-unit-urgent-survival? ctx u uid ux uy)]
+                                                 [st-eid
+                                                  (select-ready-disengage-shot-enemy-id
+                                                   ut fux0 fuy0 eff-wcd-sec
+                                                   (if (and (fl> u-eff-rng 0.0) (fl<= u-eff-rng 0.5)) 1.15 u-eff-rng) ; physics: melee contact envelope
+                                                   u-eff-spd enemy-units
+                                                   #:urgent-aoe-or-survival? u-urgent?)])
+                                            (set-add! wave3-handled-tags uid)
+                                            (if st-eid
+                                                (l34-emit-preserved! ctx (list 'attack-unit uid st-eid))
+                                                (l34-emit-preserved! ctx (list 'move uid (car cpt) (cdr cpt))))
+                                            #t))))))))
                 #t]
                [else #f])))
 
@@ -7258,10 +7831,15 @@
                (and bio-melee-sym (memq bio-melee-sym '(ultralisk baneling)) #t))
              (define bio-melee-prekite-kite?
                (and bio-melee-prekite-active?
-                    (or (and bio-melee-aoe? (fl<= bio-melee-d 3.2))
+                    (or (and bio-melee-aoe? (fl<= bio-melee-d 3.2)) ; physics: <= 3.2t immediate AoE splash dodge
                         (fl>= m-wcd bio-kite-cd-min)
                         (and (fl> bio-melee-d bio-wr)
-                             (not bio-under-outranging-fire?)))))
+                             (not bio-under-outranging-fire?)
+                             (not (should-fire-ready-shot-before-disengage?
+                                   ut fux-bio fuy-bio (l34-unit-wcd-sec u) bio-wr
+                                   (l34-unit-effective-speed ctx u ut bio-stats)
+                                   enemy-units
+                                   #:urgent-aoe-or-survival? (and bio-melee-aoe? (fl<= bio-melee-d 3.2)))))))) ; physics: <= 3.2t AoE override
              (define (bio-fan-split-kite-xy mx my step-d aoe-threat?)
                (define dx (fl- fux-bio mx))
                (define dy (fl- fuy-bio my))

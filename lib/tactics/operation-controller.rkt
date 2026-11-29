@@ -366,9 +366,11 @@
 (define ENEMY-DEPLOYED-GROUND-SIEGE-SYMS
   '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed liberator-ag))
 
-;; Physics standoff outside Siege Tank 13.0t range (+2.0t safety margin) for ground siege contain.
-(define OP-GROUND-SIEGE-CONTAIN-STANDOFF 15.0)
-(define OP-GROUND-SIEGE-CONTAIN-MIN-SAFE 14.5)
+;; Physics standoff outside Siege Tank 13.0t / Tempest 14.0t arcs (>= 16.5t non-commit staging clearance).
+(define OP-GROUND-SIEGE-CONTAIN-STANDOFF 16.5) ; physics: >= 16.5t non-commit standoff outside 13-14t siege arcs
+(define OP-GROUND-SIEGE-CONTAIN-MIN-SAFE 16.5) ; physics: >= 16.5t minimum safe clearance from 13-14t siege arcs
+(define OP-SIEGE-ARC-STANDOFF-CLEARANCE 16.5)  ; physics: 14.0t Tempest / 13.0t Tank range + >= 2.5t staging clearance
+(define OP-SIEGE-ARC-HOME-GUARD-RADIUS 28.0)   ; physics: 28.0t own-TH defense perimeter
 ;; Physics: 43s Spawn Locusts cooldown - 18s Locust lifespan = 25s (560f) vulnerable punish window.
 (define OP-SH-COOLDOWN-PUNISH-FRAMES 560)
 
@@ -2436,13 +2438,24 @@
               safe-pt
               default-regroup-pt))
         default-regroup-pt))
-  (define eff-pre-arc-anchor-pt
+  (define base-pre-arc-anchor-pt
     (cond
       [unanswered-ground-siege-hold? ground-siege-contain-pt]
       [(and (eq? final-mode 'regroup-stage)
             (eq? final-rationale 'vanguard-cohesion-converge))
        vanguard-converge-anchor-pt]
       [else default-regroup-pt]))
+  (define eff-pre-arc-anchor-pt
+    (if (and (memq final-mode '(regroup-stage pre-arc-hold retreat-regroup))
+             (not home-threat-active?))
+        (enforce-staging-siege-arc-clearance
+         (car base-pre-arc-anchor-pt)
+         (cdr base-pre-arc-anchor-pt)
+         vis-enemy-combat
+         own-th-pts
+         bx by
+         #:pathable-fn pathable-fn)
+        base-pre-arc-anchor-pt))
   (define should-engage-local?
     (or cheese-committed?
         (and (not locust-kite-any?)
@@ -3560,6 +3573,96 @@
                   '()))
             '()))))
 
+;; Pushes a non-commit staging / pre-arc / vanguard-convergence anchor cleanly out to >= 16.5t
+;; from any visible enemy `tempest` or `siege-tank-sieged` when the anchor lies outside 28.0t
+;; of owned Town Halls, preventing staging balls from parking inside 13-14t siege arcs.
+(define (enforce-staging-siege-arc-clearance
+         ax0 ay0 vis-enemies own-th-pts home-x home-y
+         #:pathable-fn [pathable-fn #f])
+  (define fax0 (fl->safe ax0 home-x))
+  (define fay0 (fl->safe ay0 home-y))
+  (define fhx (fl->safe home-x fax0))
+  (define fhy (fl->safe home-y fay0))
+  (define near-own-th?
+    (and (pair? own-th-pts)
+         (for/or ([tp (in-list own-th-pts)])
+           (fl<= (dist2d-fl fax0 fay0 (car tp) (cdr tp))
+                 OP-SIEGE-ARC-HOME-GUARD-RADIUS))))
+  (define siege-threats
+    (if near-own-th?
+        '()
+        (for/list ([e (in-list (or vis-enemies '()))]
+                   #:when (and (hash? e)
+                               (not (rec-snapshot? e))
+                               (rec-xy? e)
+                               (let ([raw (rec-raw-sym e)]
+                                     [cs (rec-canon-sym e)])
+                                 (or (eq? cs 'tempest)
+                                     (eq? raw 'siege-tank-sieged)
+                                     (and (eq? cs 'siege-tank)
+                                          (eq? (hash-ref e 'sieged #f) #t))))))
+          (cons (rec-x e 9999.0) (rec-y e 9999.0))))) ; physics: off-map sentinel coord
+  (define (min-siege-dist px py)
+    (for/fold ([md +inf.0]) ([sp (in-list siege-threats)])
+      (flmin md (dist2d-fl px py (car sp) (cdr sp)))))
+  (cond
+    [(or near-own-th?
+         (null? siege-threats)
+         (fl>= (min-siege-dist fax0 fay0) OP-SIEGE-ARC-STANDOFF-CLEARANCE))
+     (cons fax0 fay0)]
+    [else
+     (define target-r (fl+ OP-SIEGE-ARC-STANDOFF-CLEARANCE 0.05)) ; physics: +0.05t IEEE safety margin above 16.5t
+     (define (push-out start-x start-y home-wt)
+       (let loop ([cx start-x] [cy start-y] [step 0])
+         (if (>= step 8) ; governor-param: max 8 multi-siege clearance iterations
+             (cons cx cy)
+             (let ([viol
+                    (for/fold ([bsp #f] [bd OP-SIEGE-ARC-STANDOFF-CLEARANCE] #:result bsp)
+                              ([sp (in-list siege-threats)])
+                      (define d (dist2d-fl cx cy (car sp) (cdr sp)))
+                      (if (fl< d bd) (values sp d) (values bsp bd)))])
+               (if (not viol)
+                   (cons cx cy)
+                   (let* ([sx (car viol)]
+                          [sy (cdr viol)]
+                          [udx (fl- cx sx)]
+                          [udy (fl- cy sy)]
+                          [ud (flsqrt (fl+ (fl* udx udx) (fl* udy udy)))]
+                          [hdx (fl- fhx sx)]
+                          [hdy (fl- fhy sy)]
+                          [hd (flsqrt (fl+ (fl* hdx hdx) (fl* hdy hdy)))]
+                          [urx (if (fl> ud 1e-4) (fl/ udx ud) (if (fl> hd 1e-4) (fl/ hdx hd) -1.0))]
+                          [ury (if (fl> ud 1e-4) (fl/ udy ud) (if (fl> hd 1e-4) (fl/ hdy hd) 0.0))]
+                          [hrx (if (fl> hd 1e-4) (fl/ hdx hd) urx)]
+                          [hry (if (fl> hd 1e-4) (fl/ hdy hd) ury)]
+                          [dot-uh (fl+ (fl* urx hrx) (fl* ury hry))]
+                          [w-u (fl- 1.0 home-wt)]
+                          [bx (if (fl>= dot-uh -0.15) ; governor-param: forward-hemisphere blend threshold
+                                  (fl+ (fl* w-u urx) (fl* home-wt hrx))
+                                  hrx)]
+                          [by (if (fl>= dot-uh -0.15) ; governor-param: forward-hemisphere blend threshold
+                                  (fl+ (fl* w-u ury) (fl* home-wt hry))
+                                  hry)]
+                          [bn (flsqrt (fl+ (fl* bx bx) (fl* by by)))]
+                          [rx (if (fl> bn 1e-4) (fl/ bx bn) hrx)]
+                          [ry (if (fl> bn 1e-4) (fl/ by bn) hry)]
+                          [nx0 (flmax 4.0 (fl+ sx (fl* target-r rx)))] ; physics: >= 4.0t playable map border margin
+                          [ny0 (flmax 4.0 (fl+ sy (fl* target-r ry)))]) ; physics: >= 4.0t playable map border margin
+                     (loop nx0 ny0 (add1 step))))))))
+     (define cand1 (push-out fax0 fay0 0.40)) ; governor-param: 60% radial-away + 40% homeward blend
+     (cond
+       [(and (fl>= (min-siege-dist (car cand1) (cdr cand1)) OP-SIEGE-ARC-STANDOFF-CLEARANCE)
+             (or (not (procedure? pathable-fn))
+                 (pathable-fn (car cand1) (cdr cand1))))
+        cand1]
+       [else
+        (define cand2 (push-out fax0 fay0 1.0)) ; governor-param: 100% homeward axis fallback
+        (if (and (fl>= (min-siege-dist (car cand2) (cdr cand2)) OP-SIEGE-ARC-STANDOFF-CLEARANCE)
+                 (or (not (procedure? pathable-fn))
+                     (pathable-fn (car cand2) (cdr cand2))))
+            cand2
+            (cons fhx fhy))])]))
+
 ;; Computes cohesive rally point, command (`'move` vs `'attack-pos`), and eligible
 ;; staging reinforcements using `FramePerception` spatial prefiltering.
 ;; Returns `(values stage-x stage-y stg-cmd stage-cands)`.
@@ -3639,6 +3742,16 @@
        (values (fl->safe third-x fnx) (fl->safe third-y fny))]
       [else
        (values fnx fny)]))
+  (define stage-th-pts
+    (for/list ([th (in-list eff-ths)] #:when (rec-xy? th))
+      (cons (rec-x th fbx) (rec-y th fby))))
+  (define cleared-stage-pt
+    (if enemy-within-14-of-th?
+        (cons stage-x stage-y)
+        (enforce-staging-siege-arc-clearance
+         stage-x stage-y vis-ec stage-th-pts fbx fby)))
+  (define eff-stage-x (car cleared-stage-pt))
+  (define eff-stage-y (cdr cleared-stage-pt))
   (define e-grid (and fp-ok? (frame-perception-enemy-all-grid fp)))
   (define stage-cands
     (for/list ([u (in-list (or combat-units '()))]
@@ -3646,8 +3759,8 @@
                              [ut (rec-raw-sym u)]
                              [ux (rec-x u fbx)]
                              [uy (rec-y u fby)]
-                             [dx (fl- ux stage-x)]
-                             [dy (fl- uy stage-y)])
+                             [dx (fl- ux eff-stage-x)]
+                             [dy (fl- uy eff-stage-y)])
                         (and (exact-integer? uid) (> uid 0)
                              (not (for/or ([st (in-list excluded-sets)]) (set-member? st uid)))
                              (not (and (procedure? solo-exempt-fn) (solo-exempt-fn u)))
@@ -3662,4 +3775,4 @@
                                          (fl<= (dist2d-fl ux uy (rec-x e 9999.0) (rec-y e 9999.0)) 14.0))))
                              (fl> (fl+ (fl* dx dx) (fl* dy dy)) 100.0))))
       u))
-  (values stage-x stage-y (if (null? vis-ec) 'move 'attack-pos) stage-cands))
+  (values eff-stage-x eff-stage-y (if (null? vis-ec) 'move 'attack-pos) stage-cands))

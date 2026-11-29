@@ -333,17 +333,22 @@
                    (>= (pt-dist 95.0 95.0 (caddr st-cd-mv) (cadddr st-cd-mv)) 8.0))
               (format "acts=~a" acts-st-cd))
 
-  ;; T3d: Equal-range negative guard on stutter shot: 1 Stalker (range 6.0, wcd 0.0) vs 5 Stalkers (range 6.0)
-  ;;      does NOT trade at 0.20x; immediately peels back >= 8t!
+  ;; T3d: Equal-range stutter-back physics: 1 Stalker (range 6.0) at 5.5t <= 6.0t from 5 Stalkers
+  ;;      fires instant ready shot at wcd=0.0 (`(attack-unit 410 470)`), then peels back >= 8t at wcd=0.20!
   (define eq-rng-stalkers
     (for/list ([i (in-range 5)])
       (mk-u (+ 470 i) 'stalker (+ 100.5 (* 0.4 i)) 95.0 #:hp 80.0 #:shield 80.0)))
-  (define-values (acts-eq-rng _w3-eq) (run-ucm st-ready eq-rng-stalkers #:use-fp? #t))
-  (define eq-mv (findf (lambda (a) (and (pair? a) (eq? (car a) 'move) (= (cadr a) 410))) acts-eq-rng))
-  (check-test "T3d: Equal-range outnumbered unit (u_range < enemy_max_range + 1.0) skips shot and peels back >= 8t"
-              (and eq-mv
+  (define-values (acts-eq-ready _w3-eqr) (run-ucm st-ready eq-rng-stalkers #:use-fp? #t))
+  (define eq-shot (findf (lambda (a) (and (pair? a) (eq? (car a) 'attack-unit) (= (cadr a) 410))) acts-eq-ready))
+  (define st-cd-020 (list (mk-u 410 'stalker 95.0 95.0 #:hp 80.0 #:shield 80.0 #:wcd 0.20)))
+  (define-values (acts-eq-cd _w3-eqc) (run-ucm st-cd-020 eq-rng-stalkers #:use-fp? #t))
+  (define eq-mv (findf (lambda (a) (and (pair? a) (eq? (car a) 'move) (= (cadr a) 410))) acts-eq-cd))
+  (check-test "T3d: Equal-range outnumbered unit fires ready shot at wcd=0.0, then peels back >= 8t at wcd=0.20"
+              (and eq-shot
+                   (= (caddr eq-shot) 470)
+                   eq-mv
                    (>= (pt-dist 95.0 95.0 (caddr eq-mv) (cadddr eq-mv)) 8.0))
-              (format "acts=~a" acts-eq-rng))
+              (format "ready=~a cd020=~a" acts-eq-ready acts-eq-cd))
 
   ;; T3e: Home-defense & base-breach negative guards inside live `run-unit-combat-micro!`:
   ;;      (1) Defenders at (62, 34) (<= 28t of Nat) NEVER peel back,
