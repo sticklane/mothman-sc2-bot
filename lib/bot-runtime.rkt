@@ -5981,9 +5981,15 @@
              (l2-ctx-early-survival-crisis? ctx))
          (< (l2-ctx-minerals ctx) 400)
          (not (l2-ctx-enemy-cloaked-or-air? ctx))
+         (not (l2-ctx-enemy-capital-air? ctx))
          (not (and tech-obs-cb (enemy-tech-observation-requires-anti-air? tech-obs-cb)))
          (= (fp-enemy-count fp-cd 'reaper) 0)
          (not (not (memq csym '(cybernetics-core robotics-facility stargate twilight-council forge))))))
+  (define escrow-or-cap-air-exempt?
+    (or (eq? csym (l2-ctx-active-escrow-sym ctx))
+        (eq? csym (l2-ctx-prio-saving-for-sym ctx))
+        (and (memq csym '(fleet-beacon stargate))
+             (or (l2-ctx-enemy-capital-air? ctx) (l2-ctx-enemy-cloaked-or-air? ctx)))))
   (define cloak-det-bldg-exempt?
     (and (memq csym '(robotics-facility engineering-bay))
          (or (l2-ctx-enemy-cloaked-or-air? ctx)
@@ -5991,7 +5997,8 @@
              (pair? (frame-perception-enemy-cloaked-or-burrowed fp-cd))
              (> (+ (fp-enemy-count fp-cd 'banshee) (fp-enemy-count fp-cd 'dark-templar) (fp-enemy-count fp-cd 'ghost)) 0))))
   (or protoss-early-breach-tech-defer?
-      (and (not cloak-det-bldg-exempt?)
+      (and (not escrow-or-cap-air-exempt?)
+           (not cloak-det-bldg-exempt?)
            (not (and (l2-ctx-zerg-real-anti-air-threat? ctx)
                      (memq csym '(lair hydralisk-den spire))))
            (not brain-sched-spire?)
@@ -6828,19 +6835,12 @@
       (define keep-offmain-static-det?
         (and (memq canon-sym '(spore-crawler missile-turret photon-cannon))
              (> (fast-dist2d raw-x raw-y base-x base-y) 14.0)))
-      ;; L22-P0-3 (`#36 PvZ`): During <4:00 early survival crisis / base attack, NEVER let
-      ;; `solve-pro-simcity-layout-placement` relocate an emergency Protoss Gateway out to the
-      ;; breached natural wall — keep it strictly in-main near Main Nexus!
+      ;; Route <4:00 Protoss crisis Gateways through SimCity using in-main-only 3x3 layout
+      ;; (`'twilight-council`: `allow-flank?=#f`, `min-bldg-gap=2.0`, `egress-corridors` enforced).
       (define keep-protoss-crisis-inmain-gate?
-        (and (eq? race 'Protoss)
-             (eq? canon-sym 'gateway)
-             live-game-obs?
-             (< frame 5400)
-             (or (l2-ctx-early-survival-crisis? ctx)
-                 (l2-ctx-under-base-attack? ctx))))
-      ;; L19-P0-3 / L20-P0-3 (`#43 ZvP` & `#16 ZvT` Spire/RoachWarren): Honor verified
-      ;; creep-ring fallback coordinates for Zerg creep tech buildings on Spire, off-main anchor,
-      ;; contested main, or retry (`fail-streak > 0`) instead of overwriting with stale `sc-cache`!
+        (and (eq? race 'Protoss) (eq? canon-sym 'gateway) live-game-obs? (< frame 5400) ; pro-data: <4m Protoss crisis window
+             (or (l2-ctx-early-survival-crisis? ctx) (l2-ctx-under-base-attack? ctx))))
+      ;; Honor creep-ring fallback for Zerg creep tech on Spire/off-main/retry.
       (define zerg-creep-tech-bldg?
         (and (eq? race 'Zerg)
              (not (not (memq canon-sym '(spire roach-warren baneling-nest hydralisk-den
@@ -6860,7 +6860,6 @@
         (and (not exact-wall-slot?)
              (not keep-1base-inmain-sd?)
              (not keep-offmain-static-det?)
-             (not keep-protoss-crisis-inmain-gate?)
              (not zerg-spire-creep-ring-bypass?)
              (not (memq canon-sym SIMCITY-EXCLUDED-BLDG-SYMS))
              (or static-def?
@@ -6869,6 +6868,7 @@
                  (pair? step-geysers)
                  map-grids)
              (or static-def?
+                 keep-protoss-crisis-inmain-gate?
                  (let ([d-base (fast-dist2d raw-x raw-y base-x base-y)]
                        [d-nat (fast-dist2d raw-x raw-y nat-x nat-y)])
                    (and (<= d-base 25.0)
@@ -6877,15 +6877,16 @@
       (define-values (target-x target-y)
         (if use-simcity?
             (let* ([sc-cache (rt-simcity-cache rt)]
+                   [sc-key-sym (if keep-protoss-crisis-inmain-gate? 'crisis-inmain-gateway canon-sym)]
                    [sc-key (if (or static-def?
                                    (> (fast-dist2d raw-x raw-y base-x base-y) 25.0))
-                               (list canon-sym
+                               (list sc-key-sym
                                      (inexact->exact (round base-x))
                                      (inexact->exact (round base-y))
                                      (quotient (inexact->exact (round raw-x)) 8)
                                      (quotient (inexact->exact (round raw-y)) 8)
                                      (length (l2-ctx-bldg-types ctx)))
-                               (list canon-sym
+                               (list sc-key-sym
                                      (inexact->exact (round base-x))
                                      (inexact->exact (round base-y))
                                      (length (l2-ctx-bldg-types ctx))))]
@@ -6903,7 +6904,8 @@
                         [wall-bbs (l2-wall-aabbs-for-build ctx #f)])
                     (define-values (sx sy)
                       (placement:solve-pro-simcity-layout-placement
-                       canon-sym race base-x base-y nat-x nat-y
+                       (if keep-protoss-crisis-inmain-gate? 'twilight-council canon-sym)
+                       race base-x base-y nat-x nat-y
                        #:enemy-x enemy-x
                        #:enemy-y enemy-y
                        #:ally-bldgs ally-bldgs
@@ -9277,13 +9279,7 @@
         pre-345-early-rush-active?
         (and under-early-cheese? (< ally-combat-supply-early 6))))
   (set-l2-ctx-early-survival-crisis?! ctx early-survival-crisis?)
-  ;; Cancel in-progress expansion Town Hall ONLY when facing real combat pressure
-  ;; (>= 8.0 enemy combat supply within 14 tiles, > 1.5x ally supply within 18 tiles)
-  ;; and below construction-adjusted threshold, OR (L25-P0-3 `#36 PvZ`) when an exposed
-  ;; < 40% Protoss Natural Nexus faces a < 3:00 Zergling rush (>= 6 enemy Zerglings)
-  ;; with < 4.0 friendly defending combat supply, OR (L48-W2 Worker-Rush) when >= 6 enemy
-  ;; rush workers hit < 3360f with < 4.0 combat supply -> immediately cancel any < 85%
-  ;; natural expansion OR gas building for an instant +75% mineral refund into defense!
+  ;; Cancel in-progress expansion TH / gas only under heavy combat pressure, early PvZ ling rush, or >=6 worker rush.
   (let* ([in-prog-bldgs (fp-ally-in-prog-bldgs fp)]
          [heavy-early-worker-rush-cancel?
           (and worker-rush-active?
@@ -9962,13 +9958,7 @@
         [(>= (length enemy-rush-workers) 6)
          (max 1 (min 2 (- (length non-builder-defense-workers) (length enemy-rush-workers) -2)))]
         [else 999]))
-    ;; L42-P0-1a + L48-P0-1b + L48-W2 + L48-W3d (Two-Mode Worker-Rush Disengage):
-    ;; - Static non-kiting pure `>= 11`-worker brawls (`not kiting-or-breakout-rush?`):
-    ;;   ALWAYS keep `max-total-dis-heavy-rush = 0` all the way down until `< 3` enemy workers remain
-    ;;   (even when we pull ahead by `+3` workers mid-fight — prevents mid-fight `3666` throw!).
-    ;; - Live kiting rushes (`enemy-kiting-rush-detected?`) OR tech-breakout defenses (`has-breakout-prod-bldg?`):
-    ;;   restore wounded-worker mineral-walk disengage (`<= 14` EHP or Probe `sh <= 2 & hp < 20`, up to
-    ;;   `5` workers simultaneously so focus-fire whiffs and workers survive to Marine/Zealot breakout!).
+    ;; Two-mode worker-rush disengage: 0 disengages in static >=11-worker brawls; up to 5 under kiting/breakout.
     (define max-total-dis-heavy-rush
       (cond
         [(and kiting-or-breakout-rush? worker-rush-active?) kiting-breakout-max-dis]
@@ -10999,13 +10989,7 @@
                        focus-amove-x
                        focus-amove-y))))
 
-      ;; L48-W2 (Zero-Trickle `< 6` Zergling Perimeter Hold + Marine Ranged-Kite Exclusion):
-      ;; - Hold `< 6` Zerglings tightly inside main/natural defensive perimeter behind Hatchery
-      ;;   whenever facing `>= 6` pure enemy workers or a kiting worker rush (unless a ready Spine
-      ;;   Crawler is actively covering Probes inside `<= 7.0t` of TownHall) so Zerg NEVER trickles
-      ;;   `2`-by-`2` up the ramp into 14 stacked kiting Probes (`r14` / `#5140006`)!
-      ;; - Exclude `marine` from static melee `attack-unit` so L3/L4 `5.0`-range kiting shreds Probes!
-      ;; - Never chase `fleeing-away?` workers outside `<= 1.6t`!
+      ;; Worker-rush combat guard: hold <6 Zerglings behind Hatchery, exclude kiting Marines, never chase fleeing workers >1.6t.
       (when worker-rush-active?
         (define ol-early (l2-ctx-oledger-early ctx))
         (define all-ally-combat (or (l2-ctx-ally-combat-units ctx) '()))
@@ -12700,13 +12684,7 @@
            (argmax (lambda (mp)
                      (dist2d h-cx h-cy (hash-ref mp 'x base-x) (hash-ref mp 'y base-y)))
                    safe-harass-mps)))
-    ;; L43-P0-1c + L44-P0-1c + L47-P0-1b (`rd01` Multi-Mine Drop Defense in Mineral Lines):
-    ;; Whenever 1+ ARMED enemy Widow Mines (`weapon-cooldown <= 0.9s`, burrowed OR unburrowed)
-    ;; are within `<= 7.0t` of our mineral-line workers, pull the single targeted/closest worker
-    ;; away from the pack centroid AND scatter every neighboring worker within `<= 3.6t` of `sac-w`
-    ;; OR `<= 3.6t` of ANY armed mine onto safe mineral patches strictly `> 4.5t` from ALL armed
-    ;; mines simultaneously (falling back to fleeing away from the multi-mine centroid via `move`
-    ;; when 2 mines blanket every patch `<= 3.8t` instead of mineral-walking from Mine #1 into Mine #2!).
+    ;; Mineral-line armed Widow Mine defense: peel targeted worker and scatter nearby workers >4.5t from all mines.
     (when (and live-obs-harvesters? (pair? non-builder-defense-workers) (pair? enemy-units))
       (define near-mineral-wms
         (for/list ([e (in-list enemy-units)]
@@ -13609,15 +13587,7 @@
     (and (< frame 3600)
          (eq? (hash-ref scout-st 'aborted-rush? #f) #t)))
   (set-l2-ctx-scout-rush-aborted-latch?! ctx scout-rush-aborted-latch?)
-  ;; W6-P0-4-rt: Pro-calibrated opening worker scout timings (288-replay Pro Corpus):
-  ;; - Zerg (live): NEVER pull a 14-Drone scout (saves ~130M eco; Overlord #1->enemy nat,
-  ;;   Overlord #2->own nat/ramp watch, then fast Zerglings on Pool completion).
-  ;; - Protoss (live vs known race): Probe scout AFTER Gateway #1 (~16-17 supply / ~45-55s,
-  ;;   not 13.4s/14-supply); vs Random/unknown keeps 14-supply Pylon scout.
-  ;; - Terran (live vs known race): SCV scout AFTER Barracks #1 (~17 supply / ~48-55s) in
-  ;;   TvP/TvZ; skip early SCV scout in TvT where Reaper #1 scouts; vs Random/unknown keeps 14-supply.
-  ;; W8-P0-3-rt / W8-TAC-5(a): Never dispatch a fresh worker scout when our base is under attack
-  ;; or live enemy combat units are within <= 24.0t of our main or natural (#35 16-Ling rush).
+  ;; Pro opening worker scout timings (Zerg Overlord-only, Protoss post-Gate, Terran post-Rax; skip if enemy <=24t).
   (define early-rush-enemy-near-home?
     (or (eq? (hash-ref obs 'under-attack? #f) #t)
         (eq? (hash-ref obs 'under-attack #f) #t)
@@ -22265,7 +22235,7 @@
              (l2-protoss-afford-sym? ctx 'fleet-beacon)
              (or protoss-enemy-capital-air? (l2-protoss-non-combat-ok? ctx 'fleet-beacon)))
     (let-values ([(fbx fby) (l2-interior-offset ctx 6.5 -5.5)])
-      (l2-emit-build-verified! ctx 'fleet-beacon fbx fby)))
+      (l2-emit-build-verified! ctx 'fleet-beacon fbx fby #:bypass-escrow? protoss-enemy-capital-air?)))
   ;; Gateway #2+ Scaling & Natural Nexus Escrow Guard
   (define pvp-2gate-open? (and (eq? effective-enemy-race 'Protoss) (= nx-cnt 1) (>= total-workers 16) (>= gw-cnt 1)))
   (define protoss-worker-rush-cap-gate1? (and live-game? worker-rush-active? (< (l2-unit-count ctx 'zealot) 3)))
@@ -22395,13 +22365,24 @@
     (define crisis-inmain-gate? (and live-game? (< frame 5400) (or early-survival-crisis? under-base-attack?))) ; pro-data: <4m in-main gate
     (define crisis-inmain-pyl
       (and crisis-inmain-gate?
-           (or (and first-ready-pylon
-                    (<= (dist2d base-x base-y (hash-ref first-ready-pylon 'x -999.0) (hash-ref first-ready-pylon 'y -999.0)) 18.0)
-                    first-ready-pylon)
-               (findf (lambda (b)
-                        (and (hash? b) (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'pylon)
-                             (<= (dist2d base-x base-y (hash-ref b 'x -999.0) (hash-ref b 'y -999.0)) 18.0)))
-                      (l2-ctx-ready-bldgs ctx)))))
+           (let* ([pmw (l2-ctx-protoss-matchup-wall ctx)]
+                  [wpyl (and (hash? pmw) (hash-ref pmw 'pylon #f))]
+                  [inmain-pyls
+                   (filter (lambda (b)
+                             (and (hash? b) (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'pylon)
+                                  (<= (dist2d base-x base-y (hash-ref b 'x -999.0) (hash-ref b 'y -999.0)) 18.0))) ; pro-data: in-main Pylon radius
+                           (l2-ctx-ready-bldgs ctx))]
+                  [non-wall-pyl
+                   (findf (lambda (b)
+                            (define px (hash-ref b 'x -999.0)) (define py (hash-ref b 'y -999.0))
+                            (and (or (not (pair? wpyl)) (> (dist2d px py (car wpyl) (cdr wpyl)) 4.5)) ; pro-data: prefer non-ramp-wall Pylon
+                                 (or (not (pair? wall-slot-3)) (> (dist2d px py (car wall-slot-3) (cdr wall-slot-3)) 5.5)))) ; pro-data: clear of ramp wall slot
+                          inmain-pyls)])
+             (or non-wall-pyl
+                 (and first-ready-pylon
+                      (<= (dist2d base-x base-y (hash-ref first-ready-pylon 'x -999.0) (hash-ref first-ready-pylon 'y -999.0)) 18.0) ; pro-data: in-main Pylon radius
+                      first-ready-pylon)
+                 (and (pair? inmain-pyls) (car inmain-pyls))))))
     (cond
       [(and allow-exact-wall-slot? (not worker-rush-active?) (not in-base-proxy-detected?) (not crisis-inmain-gate?)
             (< frame 4800) (<= nx-cnt 2) (= gw-idx 1) (l2-wall-slot-powered? ctx wall-slot-3)) ; pro-data: wall-slot-3 window
@@ -22411,11 +22392,11 @@
       [crisis-inmain-gate?
        (define-values (cgx cgy)
          (if crisis-inmain-pyl
-             (let* ([off (list-ref '((2.5 . 0.5) (-2.5 . 0.5) (0.5 . 2.5) (0.5 . -2.5)) (modulo gw-idx 4))])
-               (values (safe-coord (+ (hash-ref crisis-inmain-pyl 'x base-x) (car off)) (+ base-x 3.5))
+             (let* ([off (list-ref '((4.5 . 0.5) (-4.5 . 0.5) (0.5 . 4.5) (0.5 . -4.5)) (modulo gw-idx 4))]) ; pro-data: >=2.0t building gap fallback
+               (values (safe-coord (+ (hash-ref crisis-inmain-pyl 'x base-x) (car off)) (+ base-x 4.5))
                        (safe-coord (+ (hash-ref crisis-inmain-pyl 'y base-y) (cdr off)) (+ base-y 2.5))))
-             (values (safe-coord (+ base-x (if (even? gw-idx) 3.5 -3.5)))
-                     (safe-coord (+ base-y (if (< gw-idx 2) 2.5 -2.5))))))
+             (values (safe-coord (+ base-x (if (even? gw-idx) 4.5 -4.5)))
+                     (safe-coord (+ base-y (if (< gw-idx 2) 3.5 -3.5))))))
           (l2-emit-build-verified! ctx 'gateway cgx cgy #:bypass-escrow? #t)]
       [else
        (let-values ([(gwx gwy) (l2-interior-offset ctx (+ 5.0 (* 3.5 (modulo gw-idx 3))) (* 3.5 (- (quotient gw-idx 3) 0.5)))])
@@ -23047,9 +23028,9 @@
              [banshee-cnt (max (fp-enemy-count fp 'banshee) (if (hash? kc) (hash-ref kc 'banshee 0) 0))]
              [vis-air-cnt (threat-summary-air-combat-cnt ts)]
              [combat-air-cnt (max vis-air-cnt (l2-owm-sum-syms kc TERRAN-OWM-COMBAT-AIR-SYMS))]
-             [cap-air? (or (threat-summary-capital-air? ts)
-                           (> (l2-owm-sum-syms kc TERRAN-OWM-CAPITAL-AIR-SYMS) 0)
-                           (> (l2-owm-sum-syms bc TERRAN-OWM-CAPITAL-AIR-BLDGS) 0))]
+             [cap-air-cnt (max (l2-fp-enemy-sum fp TERRAN-OWM-CAPITAL-AIR-SYMS) (l2-owm-sum-syms kc TERRAN-OWM-CAPITAL-AIR-SYMS))]
+             [cap-air? (or (threat-summary-capital-air? ts) (> cap-air-cnt 0) (> (l2-owm-sum-syms bc TERRAN-OWM-CAPITAL-AIR-BLDGS) 0))]
+             [cap-air-vik-floor (if cap-air? (min 12 (max 2 (* 2 cap-air-cnt))) 0)] ; pro-data: 2:1 Vikings (2..12) before Medivac #1-2 vs cap air
              [owm-cloak? (and live-game?
                               (or (> (l2-owm-sum-syms kc TERRAN-OWM-CLOAK-UNIT-SYMS) 0)
                                   (> (l2-owm-sum-syms bc TERRAN-OWM-CLOAK-BLDG-SYMS) 0)))]
@@ -23075,14 +23056,32 @@
              [robo-bay? (or (> (fp-enemy-count fp 'robotics-bay) 0)
                             (> (l2-owm-sum-syms bc '(robotics-bay robotics-support-bay)) 0))]
              [e-tank-cnt (+ (fp-enemy-count fp 'siege-tank) (fp-enemy-count fp 'siege-tank-sieged))]
+             [enemy-tank-cnt (max e-tank-cnt (l2-owm-sum-syms kc '(siege-tank siege-tank-sieged)))]
+             [enemy-viking-cnt (max (+ (fp-enemy-count fp 'viking) (fp-enemy-count fp 'viking-fighter))
+                                    (l2-owm-sum-syms kc '(viking viking-fighter)))]
+             [tvt-air-control-need?
+              (and (eq? erace 'Terran)
+                   (or (> (fp-enemy-count fp 'factory) 0)
+                       (> (l2-owm-sum-syms bc '(factory factory-flying factory-techlab factory-tech-lab)) 0)
+                       (>= enemy-tank-cnt 1) (>= enemy-viking-cnt 1)))] ; pro-data: TvT Factory/Tank/Viking requires Viking air control
+             [real-air-bldg? (or (> (l2-fp-enemy-sum fp '(spire greater-spire stargate fleet-beacon fusion-core)) 0)
+                                 (> (l2-owm-sum-syms bc '(spire greater-spire stargate fleet-beacon fusion-core)) 0))]
              [e-bio-cnt (+ (fp-enemy-count fp 'marine) (fp-enemy-count fp 'marauder))]
              [tvt-tank-core? (and (eq? erace 'Terran) (not cap-air?) (>= e-tank-cnt 4) (>= e-bio-cnt 4))]
              [wall-st (l2-ctx-wall-st ctx)]
              [rush-prob (exact->inexact (safe-finite-real (hash-ref wall-st 'l85-rush-prob 0.0) 0.0))]
              [one-b-2g? (and (hash-ref wall-st 'l85-1base-double-gas? #f) #t)]
              [miss-prod? (and (hash-ref wall-st 'l85-missing-main-prod? #f) #t)]
+             [tvp-ground-cannon-no-air?
+              (and (eq? erace 'Protoss) (= combat-air-cnt 0) (not cap-air?)
+                   (= (fp-enemy-count fp 'stargate) 0) (= (l2-owm-sum-syms bc '(stargate)) 0)
+                   (or (> (fp-enemy-count fp 'photon-cannon) 0) (> (l2-owm-sum-syms bc '(photon-cannon)) 0)))]
              [tvp-proxy? (and live-game? (eq? erace 'Protoss) (< frame (SC2-SECONDS->FRAMES 330.0))
+                              (not tvp-ground-cannon-no-air?)
                               (or (>= rush-prob 0.60) (l2-ctx-forward-proxy-detected? ctx) one-b-2g? miss-prod?))]
+             [no-air-or-siege-viking-need?
+              (and (not cap-air?) (not tvp-proxy?) (not tvt-air-control-need?) (= combat-air-cnt 0) (= colossus-cnt 0)
+                   (not robo-bay?) (< enemy-tank-cnt 3) (not real-air-bldg?))] ; pro-data: no Viking spam vs 0 combat air / 0 Colossus / <3 Tanks
              [tvz-rush-tank? (and live-game? (eq? erace 'Zerg) (< frame (SC2-SECONDS->FRAMES 330.0))
                                   (or (>= rush-prob 0.55) one-b-2g? (l2-ctx-forward-proxy-detected? ctx)))]
              [roach-cnt (max (fp-enemy-count fp 'roach) (if (hash? kc) (hash-ref kc 'roach 0) 0))]
@@ -23112,12 +23111,13 @@
                           'banshee-cnt banshee-cnt 'vis-air-cnt vis-air-cnt
                           'combat-air-cnt combat-air-cnt
                           'vis-ground-atk-air-cnt (threat-summary-ground-atk-air-cnt ts)
-                          'enemy-capital-air? cap-air?
+                          'enemy-capital-air? cap-air? 'cap-air-vik-floor cap-air-vik-floor
                           'real-combat-air-urgent? (or cap-air? (>= banshee-cnt 2) (>= combat-air-cnt 3))
                           'owm-cloak? owm-cloak? 'confirmed-cloak? confirmed-cloak?
                           'raven-cloak-sp-tl? raven-cloak-sp-tl?
-                          'colossus-cnt colossus-cnt 'robo-bay? robo-bay?
-                          'tvt-tank-core? tvt-tank-core?
+                          'colossus-cnt colossus-cnt 'robo-bay? robo-bay? 'enemy-tank-cnt enemy-tank-cnt
+                          'enemy-viking-cnt enemy-viking-cnt 'tvt-air-control-need? tvt-air-control-need?
+                          'tvt-tank-core? tvt-tank-core? 'no-air-or-siege-viking-need? no-air-or-siege-viking-need?
                           'tvp-proxy? tvp-proxy? 'tvz-rush-tank? tvz-rush-tank?
                           'tvz-roach-bunker? tvz-roach-bunker?
                           'proactive-bunker? (or tvz-roach-bunker? tvp-proxy-bunker?)
@@ -23155,21 +23155,21 @@
        (let* ([intel (or intel-arg (l2-terran-frame-intel ctx))]
               [sf (l2-ctx-prio-saving-for-sym ctx)]
               [bo (l2-ctx-bo-goal-sym ctx)]
-              [gas-prio? (or (memq bo '(ghost siege-tank liberator))
-                             (l2-brain-scheduled-now? ctx 'ghost)
-                             (l2-brain-scheduled-now? ctx 'siege-tank)
-                             (l2-brain-scheduled-now? ctx 'liberator)
-                             (and (symbol? sf)
-                                  (or (memq sf '(ghost siege-tank liberator))
-                                      (let ([nd (lookup-sc2-tech-node sf)])
-                                        (and nd (eq? (sc2-tech-node-category nd) 'tech-upgrade))))))])
-         (and (>= (hash-ref intel 'enemy-aa-cnt 0) 10) gas-prio?))))
+              [ghost-prio? (or (eq? bo 'ghost) (eq? sf 'ghost) (l2-brain-scheduled-now? ctx 'ghost))]
+              [real-air? (or (hash-ref intel 'enemy-capital-air? #f)
+                             (>= (hash-ref intel 'combat-air-cnt 0) 2))] ; pro-data: real enemy combat air threat
+              [air-gas-prio? (or ghost-prio? (l2-brain-scheduled-now? ctx 'liberator)
+                                 (and (symbol? sf)
+                                      (or (eq? sf 'liberator)
+                                          (let ([nd (lookup-sc2-tech-node sf)])
+                                            (and nd (eq? (sc2-tech-node-category nd) 'tech-upgrade))))))])
+         (and (>= (hash-ref intel 'enemy-aa-cnt 0) 10) ; pro-data: heavy enemy AA count
+              (or ghost-prio? (and real-air? air-gas-prio?))))))
 
 (define (l2-terran-aa-block-medivac? ctx [intel-arg #f])
   (and (l2-terran-aa-cap-medivac? ctx intel-arg)
        (let* ([sf (l2-ctx-prio-saving-for-sym ctx)]
               [tgt-g (cond [(or (eq? sf 'ghost) (l2-brain-scheduled-now? ctx 'ghost)) (sc2-gas-cost 'ghost)]
-                           [(or (eq? sf 'siege-tank) (l2-brain-scheduled-now? ctx 'siege-tank)) (sc2-gas-cost 'siege-tank)]
                            [(or (eq? sf 'liberator) (l2-brain-scheduled-now? ctx 'liberator)) (sc2-gas-cost 'liberator)]
                            [else (max (sc2-gas-cost 'medivac) (sc2-gas-cost sf))])])
          (< (l2-ctx-gas ctx) (+ (sc2-gas-cost 'medivac) tgt-g)))))
@@ -23633,12 +23633,15 @@
                          (l2-brain-wants-sym? ctx 'siege-tank '(train siege-tank)))))
           (>= (- (l2-ctx-gas ctx) (sc2-gas-cost unit-sym)) (sc2-gas-cost 'siege-tank))))
     (define p1-tvp-proxy? (hash-ref intel 'tvp-proxy? #f))
-    (define p1-req-aa? (enemy-tech-observation-requires-anti-air? tech-obs))
+    (define p1-req-aa?
+      (and (enemy-tech-observation-requires-anti-air? tech-obs)
+           (or endgame-corner-hunt? (not (hash-ref intel 'no-air-or-siege-viking-need? #f)))))
     (when (and live-game? p1-cap-air? (memq 'starport-techlab ready-bldg-types)
                (< (l2-unit-count ctx 'raven) 2) (l2-can-spend-supply? ctx (sc2-supply-cost 'raven)))
       (l2-try-train-unit! ctx 'raven 'starport 6 #:respect-bo-reserve? #f))
     (define p1-vik-target
       (cond
+        [(and live-game? p1-cap-air?) (if (>= (l2-unit-count ctx 'medivac) 2) 12 (hash-ref intel 'cap-air-vik-floor 2))] ; pro-data: Vikings before Medivac/Thor vs cap air
         [endgame-corner-hunt? 2]
         [(and live-game? p1-tvp-proxy?) 3]
         [(and live-game? p1-req-aa? (p1-tank-gas-ok? 'viking)
@@ -23658,7 +23661,7 @@
            (not (hash-ref intel 'real-combat-air-urgent? #f))
            (l2-grounded-bare-facility ctx 'starport 'starport-techlab)
            (<= (hash-ref open-prod-slots 'starport 0) 1)))
-    (when (and live-game? (not endgame-corner-hunt?) (not p1-cloak-needs-sp-tl?)
+    (when (and live-game? (>= (l2-unit-count ctx 'viking) (hash-ref intel 'cap-air-vik-floor 0)) (not endgame-corner-hunt?) (not p1-cloak-needs-sp-tl?)
                (not (l2-terran-aa-block-medivac? ctx intel))
                (not (l2-terran-2base-cc-escrow-ok? ctx (length ccs)))
                (not (and (memq 'ghost-academy ready-bldg-types) (memq 'barracks-techlab ready-bldg-types)
@@ -24787,8 +24790,9 @@
              (not defer-fac-tl-for-sp1?)
              (or (not p2-reaper-or-ling-swarm-override?) tvt-reaper-fac-tl-unlock?)
              (not l85-tvp-proxy-defer-fac-tl?)
-             (not (l2-terran-protect-oc1-min? ctx))
-             (not (and p2-fast-rush-override? (not fac-tl-urgent-any?)
+             (or (not (l2-terran-protect-oc1-min? ctx)) terran-cannon-breakout-mode?
+                 (l2-brain-scheduled-now? ctx 'factory-techlab))
+             (not (and p2-fast-rush-override? (not fac-tl-urgent-any?) (not terran-cannon-breakout-mode?)
                        (<= (length factories-list) 1) (< (l2-ctx-gas ctx) (sc2-gas-cost 'factory))))
              (or (not terran-saving-for-expand?) terran-cannon-breakout-mode?
                  l85-tvp-proxy-fac-tl-urgent? l85-tvz-rush-fac-tl-urgent?
@@ -24806,7 +24810,7 @@
                              (> (hash-ref open-prod-slots 'barracks 0) 0))
                         (sc2-min-cost 'marine) 0)))
              (>= (l2-ctx-gas ctx) (sc2-gas-cost 'factory-techlab))
-             (or terran-cannon-breakout-mode? fac-tl-urgent-any?
+             (or terran-cannon-breakout-mode? fac-tl-urgent-any? (l2-brain-scheduled-now? ctx 'factory-techlab)
                  (and (or first-fac-tl-priority-now? tvt-second-fac-tl-priority-now?) (>= total-workers 22)) ; pro-data: Factory TL worker threshold
                  (and (l2-non-combat-min-ok? ctx (sc2-min-cost 'factory-techlab) 'factory-techlab)
                       (l2-non-combat-gas-ok? ctx (sc2-gas-cost 'factory-techlab) 'factory-techlab)))
@@ -25312,13 +25316,19 @@
   (define enemy-air-dominated-p3?
     (and (not p3-tvt-enemy-tank-ground-core?) (>= p3-enemy-air-cnt 4)
          (>= p3-enemy-air-cnt (length (frame-perception-enemy-ground-combat fp)))))
+  (define p3-no-air-or-siege-viking-need?
+    (and (not endgame-corner-hunt?) (hash-ref intel 'no-air-or-siege-viking-need? #f)))
+  (define p3-tvt-air-control? (hash-ref intel 'tvt-air-control-need? #f))
+  (define p3-enemy-viking-cnt (hash-ref intel 'enemy-viking-cnt 0))
   (define desired-viking-cap
     (max tvp-colossus-viking-target
          (cond [enemy-capital-air? 24]
-               [p3-tvt-enemy-tank-ground-core? 8]
+               [p3-tvt-enemy-tank-ground-core? (max 8 (+ p3-enemy-viking-cnt 2))] ; pro-data: TvT tank-core Viking air superiority
                [enemy-air-dominated-p3? 20]
+               [p3-tvt-air-control? (max 6 (+ p3-enemy-viking-cnt 2))] ; pro-data: TvT air control >= max(6, enemy+2) Vikings
+               [p3-no-air-or-siege-viking-need? (if (>= (l2-unit-count ctx 'medivac) 4) 2 0)] ; pro-data: <=2 Vikings only after 4 Medivacs vs ground/Medivac
                [(or (enemy-tech-observation-requires-anti-air? tech-obs) endgame-corner-hunt?) 12]
-               [else 10])))
+               [else 6]))) ; pro-data: baseline air-contest Viking cap
   (define p3-real-combat-air-urgent? (or (hash-ref intel 'real-combat-air-urgent? #f) enemy-air-dominated-p3?))
   (define terran-raven-cloak-urgent?
     (and live-game? (= (l2-unit-count ctx 'raven) 0)
@@ -25454,7 +25464,9 @@
              (if (and live-game? (not endgame-corner-hunt?)
                       (or (not terran-prod-save-hold?) crisis-tech-upgrade-deferral? (> tvp-colossus-viking-target 0)))
                  (max tvp-colossus-viking-target
-                      (if (and (enemy-tech-observation-requires-anti-air? tech-obs) (sp-tank-gas-ok? 'viking)) 2 0))
+                      (if (and (not p3-no-air-or-siege-viking-need?)
+                               (enemy-tech-observation-requires-anti-air? tech-obs)
+                               (sp-tank-gas-ok? 'viking)) 2 0))
                  0)))
       (when (and (< (l2-unit-count ctx 'viking) pre-thor-vik-tgt) (l2-can-spend-supply? ctx (sc2-supply-cost 'viking)))
         (l2-try-train-unit! ctx 'viking 'starport 6 #:respect-bo-reserve? #f)))
@@ -25499,7 +25511,7 @@
                (or (not enemy-capital-air?) (>= (l2-unit-count ctx 'viking) 8))
                (or (not enemy-air-dominated-p3?) (>= (l2-unit-count ctx 'viking) (max 6 (+ 2 p3-enemy-air-cnt))))
                (or (= tvp-colossus-viking-target 0) (>= (l2-unit-count ctx 'viking) (min 6 tvp-colossus-viking-target)))
-               (or (not (enemy-tech-observation-requires-anti-air? tech-obs)) (>= (l2-unit-count ctx 'viking) 2))
+               (or p3-no-air-or-siege-viking-need? (not (enemy-tech-observation-requires-anti-air? tech-obs)) (>= (l2-unit-count ctx 'viking) 2))
                (>= (+ (l2-unit-count ctx 'marine) (l2-unit-count ctx 'marauder)) (if priority-medivac1-after-tanks? 4 6))
                (< (l2-unit-count ctx 'medivac) (min (if enemy-capital-air? 1 2) prop-medivac-cap-p3))
                (l2-can-spend-supply? ctx (sc2-supply-cost 'medivac)))
@@ -25593,17 +25605,18 @@
                      endgame-corner-hunt? (l2-plan-wants-now? ctx 'raven) (and live-game? (>= live-army-supply 30))))
         (l2-try-train-unit! ctx 'raven 'starport 6
                             #:respect-bo-reserve? (and (not enemy-capital-air?) (not terran-raven-cloak-urgent?) bo-res-sp?)))
-      (define req-aa? (enemy-tech-observation-requires-anti-air? tech-obs))
+      (define req-aa?
+        (and (enemy-tech-observation-requires-anti-air? tech-obs) (not p3-no-air-or-siege-viking-need?)))
       (define desired-medivac-cap
         (min prop-medivac-cap-p3
              (cond [(or enemy-capital-air? p3-aa-cap-medivac?) 2]
-                   [req-aa? (if (>= (l2-unit-count ctx 'viking) 8) 4 2)]
+                   [(or req-aa? p3-tvt-air-control?) (if (>= (l2-unit-count ctx 'viking) (if p3-tvt-air-control? 6 8)) 4 2)] ; pro-data: 6 Vikings before Medivac #3 in TvT air-control
                    [(or (>= (length ccs) 4) (>= eff-phase-supply 130)) 6]
                    [else 4])))
       (when (and (not p3-aa-block-medivac-now?)
                  (not (and terran-brain-wants-ghost-p3? (< (- (l2-ctx-gas ctx) (sc2-gas-cost 'medivac)) (sc2-gas-cost 'ghost))))
                  (or (not l85-tvp-proxy-p3?) (>= (l2-unit-count ctx 'viking) 2))
-                 (or (not enemy-capital-air?) (>= (l2-unit-count ctx 'viking) 12))
+                 (or (not enemy-capital-air?) (>= (l2-unit-count ctx 'viking) (hash-ref intel 'cap-air-vik-floor 0)))
                  (or (not live-game?) (not req-aa?) (>= (l2-unit-count ctx 'viking) 2))
                  (sp-tank-gas-ok? 'medivac)
                  (or (not live-game?)
@@ -25618,17 +25631,20 @@
               (fp-enemy-count fp 'ultralisk)) 0))
       (define desired-liberator-cap
         (cond [(>= (length ccs) 4) 8] [enemy-ground-siege-for-lib? 6] [else 4]))
-      (when (and (not (and (not enemy-capital-air?) (not p3-real-combat-air-urgent?) (< (l2-unit-count ctx 'liberator) desired-liberator-cap)
+      (when (and (not (and (not enemy-capital-air?) (not p3-real-combat-air-urgent?)
+                           (not (and p3-tvt-air-control? (< (l2-unit-count ctx 'viking) 6))) ; pro-data: secure 6 TvT air-control Vikings before Liberators
+                           (< (l2-unit-count ctx 'liberator) desired-liberator-cap)
                            (or (eq? (l2-ctx-prio-saving-for-sym ctx) 'liberator) (eq? (l2-ctx-bo-goal-sym ctx) 'liberator) (l2-brain-wants-sym? ctx 'liberator '(train liberator)))))
                  (sp-tank-gas-ok? 'viking)
                  (or (not live-game?)
-                     (and (or enemy-capital-air? req-aa?) (< (l2-unit-count ctx 'viking) desired-viking-cap))
+                     (and (or enemy-capital-air? req-aa? (and p3-tvt-air-control? (>= (l2-unit-count ctx 'medivac) 2))) (< (l2-unit-count ctx 'viking) desired-viking-cap)) ; pro-data: TvT air-control Vikings after 2 Medivacs
                      (and endgame-corner-hunt? (< (l2-unit-count ctx 'viking) 10))
-                     (and (< (l2-unit-count ctx 'viking) desired-viking-cap) (>= (l2-unit-count ctx 'medivac) 2)
+                     (and (< (l2-unit-count ctx 'viking) desired-viking-cap)
+                          (>= (l2-unit-count ctx 'medivac) (if p3-no-air-or-siege-viking-need? 4 2)) ; pro-data: 4 Medivacs before utility Vikings
                           (or (l2-plan-wants-now? ctx 'viking) (not terran-bo-escrow-imminent?)
                               (>= (l2-unit-count ctx 'liberator) desired-liberator-cap))
                           (or (not terran-bo-escrow-imminent?) (l2-can-spend-by-priority? ctx 'viking 'combat-unit)))))
-        (l2-try-train-unit! ctx 'viking 'starport 6 #:respect-bo-reserve? (and (not enemy-capital-air?) (not req-aa?) bo-res-sp?)))
+        (l2-try-train-unit! ctx 'viking 'starport 6 #:respect-bo-reserve? (and (not enemy-capital-air?) (not req-aa?) (not (and p3-tvt-air-control? (>= (l2-unit-count ctx 'medivac) 2) (< (l2-unit-count ctx 'viking) 6))) bo-res-sp?))) ; pro-data: 6 TvT Vikings ahead of BO reserve
       (when (and (< (l2-unit-count ctx 'liberator) desired-liberator-cap) (sp-tank-gas-ok? 'liberator)
                  (or (l2-plan-wants-now? ctx 'liberator)
                      (l2-brain-wants-sym? ctx 'liberator '(train liberator))
@@ -25644,7 +25660,7 @@
             (l2-try-train-unit! ctx u 'starport 6 #:respect-bo-reserve? #f)))
         (when (and (not p3-aa-block-medivac-now?) (or (not l85-tvp-proxy-p3?) (>= (l2-unit-count ctx 'viking) 2)))
           (fill-sp! 'medivac desired-medivac-cap))
-        (if (and (not enemy-capital-air?) (not req-aa?))
+        (if (and (not enemy-capital-air?) (not req-aa?) (not p3-tvt-air-control?))
             (begin (fill-sp! 'liberator desired-liberator-cap) (fill-sp! 'viking desired-viking-cap))
             (begin (fill-sp! 'viking desired-viking-cap) (fill-sp! 'liberator desired-liberator-cap)))))
     ;; 7. Barracks Production (Group 5): Reaper -> Ghost -> Marauder -> Marine
@@ -25811,13 +25827,23 @@
         (if (eq? (unit-type-sym d) 'supply-depot) (values (cons d r-rev) l-rev) (values r-rev (cons d l-rev)))))
     (define eg-grid (frame-perception-enemy-ground-grid fp))
     (define ag-grid (frame-perception-ally-ground-grid fp))
+    (define depot-worker-rush? (l2-ctx-worker-rush-active? ctx))
     (define (depot-ground-enemy-within? dx dy norm-r2 fast-r2 max-r)
-      (fp-grid-ormap-within eg-grid dx dy max-r
-                            (lambda (e d2)
-                              (and (not (fp-entry-non-combat-scout? e))
-                                   (fl<= d2 (if (memq (fp-entry-sym e) '(zergling baneling reaper adept hellion hellbat cyclone))
-                                                fast-r2 norm-r2))))
-                            #:include-bldgs? #f))
+      (define w-cnt 0)
+      (fp-grid-ormap-within
+       eg-grid dx dy max-r
+       (lambda (e d2)
+         (cond
+           [(fp-entry-non-combat-scout? e) #f]
+           [(fp-entry-true-worker? e)
+            (and (fl<= d2 norm-r2)
+                 (or depot-worker-rush?
+                     (begin (set! w-cnt (add1 w-cnt))
+                            (>= w-cnt 3))))] ; pro-data: ignore <3 scout workers at Depot wall unless worker rush
+           [else
+            (fl<= d2 (if (memq (fp-entry-sym e) '(zergling baneling reaper adept hellion hellbat cyclone))
+                         fast-r2 norm-r2))]))
+       #:include-bldgs? #f))
     (define raised-enemy-near-ht (pooled-hasheq! (rt-l2-scratch rt) 'door-raised-enemy-near))
     (define (raised-depot-enemy-near? d dx dy)
       (define cached (hash-ref raised-enemy-near-ht d 'miss))
@@ -25889,6 +25915,8 @@
                                            (lambda (e _d2) (memq (fp-entry-sym e) '(zergling baneling zealot)))
                                            #:include-bldgs? #f))
                    under-early-cheese? (l2-ctx-early-survival-crisis? ctx) (l2-enemy-early-pool-detected? ctx)))))
+    (define depot-hold-tags (mutable-seteqv))
+    (define depot-moved-tags (mutable-seteqv))
     (for ([d (in-list lowered-depots)]
           #:when (>= (hash-ref d 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS))
       (define did (hash-ref d 'id 0))
@@ -25897,19 +25925,34 @@
       (when (or early-melee-wall-lock? (depot-ground-enemy-within? dx dy 196.0 256.0 16.0))
         (define vdx (fl- base-x-fl dx)) (define vdy (fl- base-y-fl dy))
         (define vd (flmax 1.0 (flsqrt (fl+ (fl* vdx vdx) (fl* vdy vdy)))))
-        (define move-tx (safe-coord (+ dx (* 3.5 (/ vdx vd))) base-x))
-        (define move-ty (safe-coord (+ dy (* 3.5 (/ vdy vd))) base-y))
+        (define move-tx (safe-coord (+ dx (* 4.0 (/ vdx vd))) base-x)) ; pro-data: pull off raising Depot onto home side
+        (define move-ty (safe-coord (+ dy (* 4.0 (/ vdy vd))) base-y)) ; pro-data: pull off raising Depot onto home side
         (define any-blocking? #f)
-        (fp-grid-for-each-within ag-grid dx dy 1.55
-                                 (lambda (e _d2)
+        (fp-grid-for-each-within ag-grid dx dy 5.5 ; pro-data: hold/pull ground allies off raising Depot
+                                 (lambda (e d2)
                                    (define uid (fp-entry-tag e))
                                    (when (> uid 0)
-                                     (set! any-blocking? #t)
-                                     (l2-emit! ctx (list 'move uid move-tx move-ty))))
+                                     (define ux (fp-entry-x e)) (define uy (fp-entry-y e))
+                                     (define on-depot? (and (fl<= (flabs (fl- ux dx)) 1.45) (fl<= (flabs (fl- uy dy)) 1.45))) ; physics: 2x2 Depot Chebyshev overlap
+                                     (define in-range? (and (not on-depot?) (fp-grid-ormap-within eg-grid ux uy 5.0 (lambda (_e _d) #t) #:include-bldgs? #f))) ; physics: 5.0t Marine firing range
+                                     (cond
+                                       [on-depot?
+                                        (set! any-blocking? #t) (set-add! depot-hold-tags uid) (set-add! depot-moved-tags uid)
+                                        (l2-emit! ctx (list 'move uid move-tx move-ty))]
+                                       [(or in-range? (eq? (fp-entry-sym e) 'scv)) (void)]
+                                       [(fl<= d2 16.0) ; pro-data: <=4.0t out-of-range combat pull to home side
+                                        (set-add! depot-hold-tags uid)
+                                        (unless (set-member? depot-moved-tags uid)
+                                          (set-add! depot-moved-tags uid) (l2-emit! ctx (list 'move uid move-tx move-ty)))]
+                                       [else
+                                        (unless (set-member? depot-hold-tags uid) (l2-emit! ctx (list 'hold-position uid)))
+                                        (set-add! depot-hold-tags uid)])))
                                  #:include-bldgs? #f)
         (when (and (not any-blocking?) (> did 0)
                    (refractory-allow-action?! cd-tracker (list 'depot-raise did) frame 12))
           (l2-emit! ctx (list 'cast-spell did 'morph-supply-depot-raise)))))
+    (when (not (set-empty? depot-hold-tags))
+      (hash-set! door-st 'depot-raise-hold-frame frame) (hash-set! door-st 'depot-raise-hold-tags depot-hold-tags))
     (define terran-cc-depot-lower-req?
       (let ([until-f (hash-ref door-st 'terran-cc-needs-depot-lower-until -1)])
         (and live-game? (exact-integer? until-f) (>= until-f frame))))
@@ -26457,47 +26500,43 @@
                        (define ddx (fl- (exact->inexact (hash-ref e 'x 9999.0)) fx))
                        (define ddy (fl- (exact->inexact (hash-ref e 'y 9999.0)) fy))
                        (fl<= (fl+ (fl* ddx ddx) (fl* ddy ddy)) 484.0))))))
+       (define depot-hold-tags (mutable-seteqv)) (define depot-moved-tags (mutable-seteqv))
        (for ([d (in-list lowered-depots)])
          (define did (hash-ref d 'id 0))
-         (define dx (exact->inexact (hash-ref d 'x base-x)))
-         (define dy (exact->inexact (hash-ref d 'y base-y)))
-         (define breach-threat?
-           (or early-melee-wall-lock?
-               (for/or ([ep (in-list ground-enemy-pts)])
-                 (define ddx (fl- dx (vector-ref ep 0)))
-                 (define ddy (fl- dy (vector-ref ep 1)))
-                 (fl<= (fl+ (fl* ddx ddx) (fl* ddy ddy)) (vector-ref ep 2)))))
-         (when breach-threat?
-           (define vdx (fl- base-x-fl dx))
-           (define vdy (fl- base-y-fl dy))
+         (define dx (exact->inexact (hash-ref d 'x base-x))) (define dy (exact->inexact (hash-ref d 'y base-y)))
+         (when (or early-melee-wall-lock?
+                   (for/or ([ep (in-list ground-enemy-pts)])
+                     (define ddx (fl- dx (vector-ref ep 0))) (define ddy (fl- dy (vector-ref ep 1)))
+                     (fl<= (fl+ (fl* ddx ddx) (fl* ddy ddy)) (vector-ref ep 2))))
+           (define vdx (fl- base-x-fl dx)) (define vdy (fl- base-y-fl dy))
            (define vd (flmax 1.0 (flsqrt (fl+ (fl* vdx vdx) (fl* vdy vdy)))))
-           (define move-tx (safe-coord (+ dx (* 3.5 (/ vdx vd))) base-x))
-           (define move-ty (safe-coord (+ dy (* 3.5 (/ vdy vd))) base-y))
+           (define move-tx (safe-coord (+ dx (* 4.0 (/ vdx vd))) base-x)) ; pro-data: pull off raising Depot onto home side
+           (define move-ty (safe-coord (+ dy (* 4.0 (/ vdy vd))) base-y)) ; pro-data: pull off raising Depot onto home side
            (define any-blocking? #f)
            (for ([u (in-list ally-units)])
              (define uid (hash-ref u 'id #f))
-             (when (and (exact-integer? uid)
-                        (> uid 0)
-                        (not (or (eq? (hash-ref u 'is-flying #f) #t)
-                                 (eq? (hash-ref u 'flying? #f) #t))))
-               (define ddx (fl- (exact->inexact (hash-ref u 'x base-x)) dx))
-               (define ddy (fl- (exact->inexact (hash-ref u 'y base-y)) dy))
-               (when (fl<= (fl+ (fl* ddx ddx) (fl* ddy ddy)) 2.4025)
-                 (set! any-blocking? #t)
-                 (l2-emit! ctx (list 'move uid move-tx move-ty)))))
-           (when (and (not any-blocking?)
-                      (> did 0)
-                      (refractory-allow-action?! cd-tracker (list 'depot-raise did) frame 12))
+             (when (and (exact-integer? uid) (> uid 0) (not (eq? (hash-ref u 'is-flying #f) #t)) (not (eq? (hash-ref u 'flying? #f) #t)))
+               (define ux (exact->inexact (hash-ref u 'x base-x))) (define uy (exact->inexact (hash-ref u 'y base-y)))
+               (define ddx (fl- ux dx)) (define ddy (fl- uy dy)) (define d2 (fl+ (fl* ddx ddx) (fl* ddy ddy)))
+               (define on-depot? (and (fl<= (flabs ddx) 1.45) (fl<= (flabs ddy) 1.45))) ; physics: 2x2 Depot Chebyshev overlap
+               (define in-range?
+                 (and (not on-depot?) (fl<= d2 30.25) ; physics: 5.5t check band
+                      (for/or ([ep (in-list ground-enemy-pts)])
+                        (fl<= (fl+ (fl* (fl- ux (vector-ref ep 0)) (fl- ux (vector-ref ep 0))) (fl* (fl- uy (vector-ref ep 1)) (fl- uy (vector-ref ep 1)))) 25.0)))) ; physics: 5.0t firing range
+               (cond
+                 [on-depot? (set! any-blocking? #t) (set-add! depot-hold-tags uid) (set-add! depot-moved-tags uid) (l2-emit! ctx (list 'move uid move-tx move-ty))]
+                 [(or in-range? (eq? (unit-type-sym u) 'scv)) (void)]
+                 [(fl<= d2 16.0) (set-add! depot-hold-tags uid) (unless (set-member? depot-moved-tags uid) (set-add! depot-moved-tags uid) (l2-emit! ctx (list 'move uid move-tx move-ty)))] ; pro-data: <=4.0t pull
+                 [(fl<= d2 30.25) (unless (set-member? depot-hold-tags uid) (l2-emit! ctx (list 'hold-position uid))) (set-add! depot-hold-tags uid)]))) ; pro-data: <=5.5t hold
+           (when (and (not any-blocking?) (> did 0) (refractory-allow-action?! cd-tracker (list 'depot-raise did) frame 12))
              (l2-emit! ctx (list 'cast-spell did 'morph-supply-depot-raise)))))
-       (when (and (not (null? transiting-tags))
-                  (not early-melee-wall-lock?))
+       (when (not (set-empty? depot-hold-tags))
+         (hash-set! door-st 'depot-raise-hold-frame frame) (hash-set! door-st 'depot-raise-hold-tags depot-hold-tags))
+       (when (and (not (null? transiting-tags)) (not early-melee-wall-lock?))
          (for ([rd (in-list raised-depots)])
            (define did (hash-ref rd 'id 0))
-           (define dx (exact->inexact (hash-ref rd 'x base-x)))
-           (define dy (exact->inexact (hash-ref rd 'y base-y)))
-           (when (and (not (raised-depot-enemy-near? dx dy))
-                      (> did 0)
-                      (refractory-allow-action?! cd-tracker (list 'depot-lower did) frame 24))
+           (define dx (exact->inexact (hash-ref rd 'x base-x))) (define dy (exact->inexact (hash-ref rd 'y base-y)))
+           (when (and (not (raised-depot-enemy-near? dx dy)) (> did 0) (refractory-allow-action?! cd-tracker (list 'depot-lower did) frame 24))
              (l2-emit! ctx (list 'cast-spell did 'morph-supply-depot-lower)))))
        (when (positive? (hash-count stuck-tbl))
          (for ([k (in-list (hash-keys stuck-tbl))])
@@ -28442,10 +28481,13 @@
                    (l2-interior-offset ctx 5.0 3.0))))
            (when (l2-emit-build-verified! ctx csym ax ay) (set! executed-syms (cons csym executed-syms))))]
         [(and (or (and (eq? raw-sym 'medivac) (not defer-med-for-im?)
+                       (not (< (l2-unit-count ctx 'viking) (hash-ref (l2-terran-frame-intel ctx) 'cap-air-vik-floor 0))) ; pro-data: Viking floor vs cap air
+                       (not (and (hash-ref (l2-terran-frame-intel ctx) 'tvt-air-control-need? #f) (>= (l2-unit-count ctx 'medivac) 2) (< (l2-unit-count ctx 'viking) 6))) ; pro-data: 6 Vikings before Medivac #3 in TvT
                        (not (l2-terran-aa-block-medivac? ctx))
                        (or (< (l2-unit-count ctx 'medivac) 2)
                            (l2-terran-tank-gas-ok? ctx (sc2-gas-cost 'medivac) 'medivac)))
                   (and (eq? raw-sym 'liberator)
+                       (not (and (hash-ref (l2-terran-frame-intel ctx) 'tvt-air-control-need? #f) (< (l2-unit-count ctx 'viking) 6))) ; pro-data: 6 Vikings before Liberator in TvT
                        (or (memq 'starport-reactor rtypes) (memq 'starport-techlab rtypes)
                            (eq? (l2-ctx-prio-saving-for-sym ctx) 'liberator))))
               (memq 'starport rtypes))
@@ -29155,15 +29197,7 @@
   (or (not (l34-ctx-live-upgrades-tracked? ctx))
       (and (memq upg-sym (l34-ctx-researched-upgs ctx)) #t)))
 
-;; Loop 79 Pass 2 + Pass 3 (Zero `ability 23` Rejects for Liberator / Liberator-AG / SiegeTankSieged):
-;; 1) SC2 rejects `attack`/`attack-unit`/`attack-pos` (`ability 23`) on sieged `liberator-ag`
-;;    (auto-fires inside its Defender Zone) AND ground-target `attack`/`attack-pos` on fighter-mode
-;;    `liberator` (air-to-air weapon only).
-;; 2) SC2 rejects `attack-unit`/`attack-pos` (`ability 23`) from rooted `siege-tank-sieged` onto
-;;    flying enemies (e.g. `locust-mp-flying`), targets inside minimum firing range (`< 3.25t`
-;;    center-to-center = `< 2.0t` edge-to-edge), or targets outside `16.5t` max range (covers
-;;    `13.0` range + `0.875` tank radius + `2.75` `5x5` TownHall/Ultralisk radius!).
-;; Cached O(1) per-step lookup; zero-alloc bypass whenever no Liberators or sieged Tanks exist.
+;; Sanitize invalid `ability 23` attack orders on sieged Liberators, air-only Liberators, and out-of-arc sieged Tanks.
 (define (l34-get-liberator-sanitize-info ctx)
   (define l34-sc (l34-ctx-l34-sc ctx))
   (define au (l34-ctx-ally-units ctx))
@@ -31258,13 +31292,7 @@
       (hash-set! tbrain-unit-actions uid
                  (append (hash-ref tbrain-unit-actions uid '()) (list ta)))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Scenario 9 + L59-P2 (`#5143533 Aether2040` 17 Nukes -> 103 Probes):
-  ;; Multi-Nuke Radial Evacuation (`'nuke-points` + `'nuke-alert` + EffectId=7)!
-  ;; Evacuates ALL workers & army within `<= 10.5t` radially outward to `>= 12.0t`
-  ;; away from every active nuke center, marking `wave3-handled-tags` + `'survival`
-  ;; lease so harvest & Phase 5 never pull evacuating units back into the blast!
-  ;; ---------------------------------------------------------------------------
+  ;; Multi-Nuke radial evacuation: evacuate all units <=10.5t outward to >=12.0t under survival lease.
   (define active-nuke-pts
     (let ([nps (hash-ref obs 'nuke-points '())]
           [na (hash-ref obs 'nuke-alert #f)])
@@ -31324,13 +31352,7 @@
               (l34-emit-preserved! ctx (list 'move uid sx sy)))
             (l34-emit! ctx (list 'kite uid sx sy))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Loop 79 B2: Anti-Liberator Worker Evacuation (All 3 Races)
-  ;; Whenever an enemy `liberator-ag` (or active `liberator-defender-zone` /
-  ;; `liberator-defender-zone-setup` effect) threatens an owned mineral line,
-  ;; immediately pull workers within `<= 5.8t` of the Defender Zone center to a
-  ;; safe mineral patch or base edge `>= 7.5t` away from every active Freedom Zone!
-  ;; ---------------------------------------------------------------------------
+  ;; Anti-Liberator worker evacuation: pull workers <=5.8t of Defender Zone to >=7.5t safe patches/edges.
   (define enemy-lib-zone-pts
     (let* ([ally-lib-pts
             (for/list ([u (in-list ally-units)]
@@ -32328,15 +32350,7 @@
                     SC2-ANTI-KITE-LEASH-RADIUS))
         (l34-emit! ctx (list 'kite (hash-ref u 'id 101) nat-x nat-y)))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Pro Splash & Micro Countermeasures:
-  ;;   1. Coalesced Hostile Ground Effects (`psi-storm`, `corrosive-bile`, `blinding-cloud`) &
-  ;;      Enemy `disruptor-phased` (Purification Nova) Lateral Wing Evasion
-  ;;   2. Enemy `widow-mine` / `widow-mine-burrowed` Out-Range Snipe, Lock Pull-Back & Bait
-  ;;   3. Enemy `baneling` Light-Unit Radial Pre-Split (2.5x2.5 Bucketed)
-  ;;   4. Enemy `hellion` & `lurker-burrowed` Collinear Lateral Scatter (+/- n-hat)
-  ;;   5. Enemy `siege-tank-sieged` Line Discipline, Ravager Bile Stagger & 3-Flank Break
-  ;; ---------------------------------------------------------------------------
+  ;; Pro splash & micro countermeasures (Storm/Bile/Nova, Widow Mine, Baneling, Hellion/Lurker, Siege Tank).
   (define splash-evading-tags (pooled-mutable-seteqv! l34-sc 'splash-evading-tags))
   ;; L45-P0-1b (`ro01`): Propagate Phase-2 active drop transport claims into `splash-evading-tags`
   ;; so Phase 3/4a/4b/5a/5b/7 hazard/kite/spellcaster logic NEVER overwrites a loaded drop ship!
@@ -33856,14 +33870,7 @@
           (set-add! splash-evading-tags uid)
           (l34-emit! ctx (list 'move uid (safe-coord tx base-x) (safe-coord ty base-y)))))))
 
-  ;; 2. Enemy Widow Mine Out-Range Snipe, Lock Pull-Back, Bait & Cooldown Tracking
-  ;; L38-P0-1b (`p13` Burrowed Widow Mine Range-6 Snipe):
-  ;;   - Verify per-mine detection via `widow-mine-detected-targetable?` (`cloak != 1`)
-  ;;   - Assign every range-6+ sniper (`stalker`/`colossus`/etc.) to the nearest/lowest-HP
-  ;;     detected burrowed mine safely out of the `5.0t` trigger radius (`> 5.3t` kite guard)
-  ;;   - Hold short-range/melee ground units (`zealot`/`zergling`/`adept` with `gr < 5.5`)
-  ;;     strictly `> 5.5t` away from un-cleared burrowed mines while snipers clear them
-  ;;     (releasing immediately once mines die, or allowing safe melee on enemies > 5.6t from mines!)
+  ;; 2. Enemy Widow Mine out-range snipe (>5.3t kite), melee hold (>5.5t), lock pull-back & bait.
   (when (pair? enemy-widow-mines)
     (define ally-all-wm (frame-perception-ally-detectors fp))
     (define ally-grid-wm (frame-perception-ally-all-grid fp))
@@ -37199,12 +37206,7 @@
                              (exact->inexact (hash-ref e 'y 9999.0)))
                 rad)))
 
-      ;; -----------------------------------------------------------------------
-      ;; Loop 87C (Item #2): Dedicated Version C Warp Prism Controller
-      ;; Handles both 1-base (pvp-proxy-robo-immortal) and 2-base (pvz-32p-8gate-chargelot-prism):
-      ;; perimeter flank -> safe 12..18t pocket -> immediate phasing -> full-wave warp-in across
-      ;; ALL ready Warp Gates (no 6-cap, no <= 16t distance gate!).
-      ;; -----------------------------------------------------------------------
+      ;; Dedicated Version C Warp Prism controller: flank to safe pocket, phase, and warp across all ready Warp Gates.
       (when (eq? (live-bot-runtime-actual-race rt-ch) 'Protoss)
         (define ch-prisms
           (filter (lambda (u)
@@ -37368,12 +37370,7 @@
                   (when (refractory-allow-action?! cd-ch (list 'cheese-prism-fly ptag) fr-ch 12)
                     (l34-emit-preserved! ctx (list 'move ptag mtx mty)))])]))))
 
-      ;; -----------------------------------------------------------------------
-      ;; Loop 87C (Item #7): Home-Raid Survival Peel for Version C
-      ;; When enemy combat units breach <= 18t of Main/Nat and local-def-sup < 1.2 * raid-sup:
-      ;; exempt home-side defenders (<= 28t) from commit march and defend home; if 0 local
-      ;; defenders vs small raid (<= 6 sup), peel 1-2 nearest units back to defend home!
-      ;; -----------------------------------------------------------------------
+      ;; Version C home-raid survival peel: hold local defenders or peel 1-2 nearest units when enemy breaches <=18t.
       (define home-raiders-ch
         (filter (lambda (e)
                   (and (combat-unit-record? e)
@@ -38088,12 +38085,7 @@
     (when (hash? sc-r)
       (hash-set! sc-r 'l59-p7-reserved-harass-tags res-set)
       (hash-set! sc-r 'l82-p7-reserved-punish-tags punish-res-set)))
-  ;; L59-P3 + L59C (`#1566` Fix #1) + L60 (`sc2-nc-09` restore): Pre-Phase-5b Destructible Rock
-  ;; Breach (`nc-09`), Collapsible Rockslide Seal (`nc-10`), & Post-Clear Follow-Through (`nc-07`/`nc-08`).
-  ;; Strictly gated to `(not has-th-rk?)` where `has-th-rk?` means a LIVE-ECONOMY base (`>= 2` ally
-  ;; buildings OR `>= 2` townhalls OR `>= 3` workers within `16.0t` of our townhall — true from frame `0`
-  ;; in live full matches with 12 starting workers, while `#f` in 0-TH unit tests AND isolated Arena
-  ;; drills that keep 1 hidden starting TownHall far away at spawn with `0..1` nearby workers!).
+  ;; Destructible rock breach & collapsible rockslide seal (gated strictly to non-economy drill mode).
   (let* ([obs-rk (l34-ctx-obs ctx)]
          [neutrals-rk (let ([v (and (hash? obs-rk) (hash-ref obs-rk 'neutral-units '()))])
                         (if (list? v) v '()))]
@@ -39894,17 +39886,7 @@
                                                               (list 'wm-retarget wmid)
                                                               frame
                                                               40))))))))
-          ;; L58-P3 (`sc2-det-d04`, `sc2-blk-b06`, `sc2-blk-b07`, `sc2-trn-n05`): Authoritative full-army
-          ;; emergency-only Nexus Mass Recall (`3757`) gate across ALL direct tactics (#6 & #7).
-          ;; Because direct planners receive `free-allies` (not full `ally-units`), they dramatically
-          ;; underestimated friendly army strength and yanked healthy full-HP armies back to the Nexus!
-          ;; Allow `3757` ONLY on:
-          ;;  (a) Genuine home-defense recall (>= 3 enemy combat within 18t of a Nexus, home defense
-          ;;      outnumbered, and recalled cluster > 42t from that Nexus), OR
-          ;;  (b) Genuine survival emergency on FULL `ally-units`: NOT Warp Prism squad, NOT healthy
-          ;;      worker raid, NOT stealth detector-snipe squad, local cluster ACTUALLY TAKING HEAVY
-          ;;      DAMAGE (`avg-hp < 0.75` AND (`avg-hp < 0.50` OR `>= 3` units `< 45%` HP)) AND genuinely
-          ;;      outgunned (`enemy-power-16t > 1.75 * ally-power-12t`).
+          ;; Emergency-only Nexus Mass Recall (`3757`) gate on full `ally-units` (home defense or heavy-damage outgunned survival).
           (define skip-premature-mass-recall?
             (and (list? filtered-act)
                  (memq (car filtered-act) '(cast cast-spell))
@@ -41845,8 +41827,20 @@
   ;; Layer 2
   (define econ-acts (step-layer2-economy! rt obs-with-mirror #:raw-obs raw-obs #:sanitized? #t))
   ;; Layer 3 & 4
-  (define-values (tactic-acts vanguard-cnt reserve-cnt)
+  (define-values (tactic-acts-raw vanguard-cnt reserve-cnt)
     (step-layer3-and-4-tactics! rt obs-with-mirror fap-score #:sanitized? #t))
+  (define depot-hold-tags
+    (let ([dst (rt-door-state rt)])
+      (and (hash? dst) (equal? (hash-ref dst 'depot-raise-hold-frame #f) step-frame-early)
+           (let ([s (hash-ref dst 'depot-raise-hold-tags #f)]) (and (set? s) (not (set-empty? s)) s)))))
+  (define tactic-acts
+    (if depot-hold-tags
+        (filter (lambda (a)
+                  (not (and (pair? a) (pair? (cdr a)) (exact-integer? (cadr a))
+                            (set-member? depot-hold-tags (cadr a))
+                            (memq (car a) '(move attack attack-unit attack-pos kite retreat follow hold-position)))))
+                tactic-acts-raw)
+        tactic-acts-raw))
 
   (define has-drill-head-passthrough?
     (and (hash? raw-obs)
@@ -41954,6 +41948,8 @@
                               (pair? (cdr a))
                               (pair? (cddr a))
                               (hash-ref PRESERVED-ECON-CAST-SET (caddr a) #f))
+                         (and depot-hold-tags (memq h '(move hold-position))
+                              (pair? (cdr a)) (exact-integer? (cadr a)) (set-member? depot-hold-tags (cadr a)))
                          (and msp-action-ht (hash-ref msp-action-ht a #f))))
                    (not (action-already-in-accepted? a)))
           (set! acc-rev (cons a acc-rev))))

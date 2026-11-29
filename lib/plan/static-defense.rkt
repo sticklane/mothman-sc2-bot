@@ -39,6 +39,9 @@
  SWARM-HOST-COOLDOWN-FRAMES
  SWARM-HOST-STAGGER-MODULO
  BATTERY-OVERCHARGE-WINDOW-FRAMES
+ BUNKER-LOAD-THREAT-RADIUS
+ BUNKER-UNLOAD-HYSTERESIS-FRAMES
+ reset-bunker-hysteresis-state!
  ;; 8 Symmetric Static-Defense & Swarm-Host Tactic <-> Counter Pairs
  plan-spread-burrowed-swarm-host-harass
  plan-counter-spread-swarm-host-harass
@@ -73,6 +76,16 @@
 (define SWARM-HOST-COOLDOWN-FRAMES          963)  ;; 43s Swarm Host cooldown @ 22.4 fps
 (define SWARM-HOST-STAGGER-MODULO           112)  ;; 5s stagger modulus
 (define BATTERY-OVERCHARGE-WINDOW-FRAMES    314)  ;; 14s Battery Overcharge window
+(define BUNKER-LOAD-THREAT-RADIUS           9.5)  ; physics: 6t Marine + 1t Bunker + 2.5t approach margin (aligned with situational-counter)
+(define BUNKER-LOAD-THREAT-RADIUS-SQ        90.25) ; physics: 9.5t^2
+(define BUNKER-UNLOAD-HYSTERESIS-FRAMES     48)   ; physics: >= 2.14s dwell @ 22.4 fps to eliminate load/unload oscillation
+
+(define *bunker-last-active-frame* (make-hasheqv))
+(define *bunker-last-seen-frame* -1)
+
+(define (reset-bunker-hysteresis-state!)
+  (hash-clear! *bunker-last-active-frame*)
+  (set! *bunker-last-seen-frame* -1))
 
 ;; -----------------------------------------------------------------------------
 ;; 2. Fast Cached Observation, Index & Geometry Helpers (Zero Contract Churn)
@@ -1899,6 +1912,11 @@
       '()
       (let ()
         (define frame (sd-index-frame idx))
+        (when (< frame *bunker-last-seen-frame*)
+          (hash-clear! *bunker-last-active-frame*))
+        (set! *bunker-last-seen-frame* frame)
+        (when (> (hash-count *bunker-last-active-frame*) 128)
+          (hash-clear! *bunker-last-active-frame*))
         (define bx (sd-index-bx idx))
         (define by (sd-index-by idx))
         (define au-ht (sd-index-ally-u-by-type idx))
@@ -1925,11 +1943,17 @@
           (define bkx (u-x bk bx))
           (define bky (u-y bk by))
           (define is-proxy-bunker? (> (fast-dist2 bkx bky bx by) 900.0))
-          (define-values (near8? near20?)
-            (cloud-near-flags eu-cld bkx bky 8.0 20.0))
+          (define-values (near-load-u? near20?)
+            (cloud-near-flags eu-cld bkx bky BUNKER-LOAD-THREAT-RADIUS 20.0))
+          (define near-load-b?
+            (and (pair? e-bldgs)
+                 (for/or ([eb (in-list e-bldgs)])
+                   (<= (fast-dist2 bkx bky (u-x eb 9999.0) (u-y eb 9999.0))
+                       BUNKER-LOAD-THREAT-RADIUS-SQ))))
+          (define near-load? (or near-load-u? near-load-b?))
           (define proxy-engage11?
             (and is-proxy-bunker?
-                 (or near8?
+                 (or near-load?
                      (> (cloud-count-within? eu-cld bkx bky 11.0 1) 0)
                      (for/or ([eb (in-list e-bldgs)])
                        (<= (fast-dist2 bkx bky (u-x eb 9999.0) (u-y eb 9999.0)) 121.0)))))
@@ -1937,7 +1961,7 @@
             [(not (u-complete? bk))
              ;; Loop 87C: Repair damaged/under-fire incomplete proxy Bunkers (and swap low-HP builder SCV)
              (when (and is-proxy-bunker?
-                        (or (< (u-hp-frac bk) 0.95) near8?))
+                        (or (< (u-hp-frac bk) 0.95) near-load?))
                (define repairers (k-nearest-to bkx bky 4 scvs 18.0))
                (for ([s (in-list repairers)])
                  (emit! (list 'repair (u-id s) bid))))]
@@ -1948,21 +1972,33 @@
                (and (pair? aoe-pts)
                     (for/or ([pt (in-list aoe-pts)])
                       (<= (fast-dist2 bkx bky (car pt) (cdr pt)) 6.25))))
-             (define load-active? (or near8? proxy-engage11?))
+             (define load-active? (or near-load? proxy-engage11?))
 
              (cond
                [near-aoe?
+                (hash-remove! *bunker-last-active-frame* bid)
                 (emit! (list 'bunker-unload bid))]
-               [(and load-active? (< cargo cap))
-                (for ([inf (in-list (k-nearest-to bkx bky (- cap cargo) bio (if is-proxy-bunker? 12.0 10.0)))])
-                  (emit! (list 'bunker-load bid (u-id inf))))]
-               [(and (not load-active?) (> cargo 0) near20?)
-                (emit! (list 'bunker-unload bid))]
+               [load-active?
+                (hash-set! *bunker-last-active-frame* bid frame)
+                (when (< cargo cap)
+                  (for ([inf (in-list (k-nearest-to bkx bky (- cap cargo) bio (if is-proxy-bunker? 12.0 10.0)))])
+                    (emit! (list 'bunker-load bid (u-id inf)))))]
+               [(and (> cargo 0) near20?)
+                (define last-act (hash-ref *bunker-last-active-frame* bid #f))
+                (cond
+                  [(not last-act)
+                   (hash-set! *bunker-last-active-frame* bid frame)]
+                  [(>= (- frame last-act) BUNKER-UNLOAD-HYSTERESIS-FRAMES)
+                   (hash-remove! *bunker-last-active-frame* bid)
+                   (emit! (list 'bunker-unload bid))])]
                [(and (not near20?)
                      (not proxy-engage11?)
                      (= cargo 0)
                      (or (> frame 4200) (eq? (obs-ref bk 'abandoned? #f) #t)))
-                (emit! (list 'salvage bid))])
+                (hash-remove! *bunker-last-active-frame* bid)
+                (emit! (list 'salvage bid))]
+               [(= cargo 0)
+                (hash-remove! *bunker-last-active-frame* bid)])
 
              ;; Pull 3-6 SCVs auto-repair (`316`) when Bunker < 90% HP or under fire
              (when (and (not (and (not near20?) (not proxy-engage11?) (> frame 4200)))

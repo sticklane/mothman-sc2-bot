@@ -2979,6 +2979,101 @@
                    (l34-emit-preserved! ctx (unit-mode-directive->sexp std))))
                handled))))
 
+    ;; Precompute visible enemy Nydus Worms (`nydus-canal`/`nydus-worm` <= 32t of own TH)
+    ;; so nearby defenders immediately focus-fire emerging worms before units unload!
+    (define p5-home-nydus-targets
+      (let* ([owned-th-pts
+              (for/list ([b (in-list (if has-fp?
+                                         (frame-perception-ally-ths fp)
+                                         (or (combat-micro-ctx-ally-bldgs ctx) '())))]
+                         #:when (and (hash? b)
+                                     (real? (hash-ref b 'x #f))
+                                     (real? (hash-ref b 'y #f))
+                                     (or has-fp?
+                                         (memq (fast-canonical-structure-sym (unit-type-sym b))
+                                               '(nexus hatchery lair hive command-center orbital-command planetary-fortress)))))
+                (cons (exact->inexact (hash-ref b 'x fbase-x))
+                      (exact->inexact (hash-ref b 'y fbase-y))))]
+             [th-anchors
+              (cond
+                [(pair? owned-th-pts) owned-th-pts]
+                [(not (combat-micro-ctx-skip-build-order? ctx))
+                 (list (cons fbase-x fbase-y) (cons fnat-x fnat-y))]
+                [else '()])])
+        (if (null? th-anchors)
+            '()
+            (let ([seen (make-hasheqv)]
+                  [out '()])
+              (define (maybe-add-nydus! rec)
+                (when (and (hash? rec)
+                           (not (p5-snapshot-entity? rec))
+                           (real? (hash-ref rec 'x #f))
+                           (real? (hash-ref rec 'y #f)))
+                  (define nid (hash-ref rec 'id 0))
+                  (define raw-t (unit-type-sym rec))
+                  (define cs (fast-canonical-structure-sym raw-t))
+                  (when (and (exact-integer? nid) (> nid 0)
+                             (not (hash-has-key? seen nid))
+                             (or (memq raw-t '(nydus-canal nydus-worm))
+                                 (memq cs '(nydus-canal nydus-worm))))
+                    (define nx0 (exact->inexact (hash-ref rec 'x 9999.0)))
+                    (define ny0 (exact->inexact (hash-ref rec 'y 9999.0)))
+                    (when (for/or ([tp (in-list th-anchors)])
+                            (fl<= (fast-dist2d nx0 ny0 (car tp) (cdr tp)) 32.0))
+                      (hash-set! seen nid #t)
+                      (set! out (cons rec out))))))
+              (for ([b (in-list (or (combat-micro-ctx-enemy-bldgs ctx) '()))]) (maybe-add-nydus! b))
+              (for ([e (in-list enemy-units)]) (maybe-add-nydus! e))
+              (for ([e (in-list engagement-enemies)]) (maybe-add-nydus! e))
+              out))))
+
+    ;; Precompute friendly lowered Supply Depots that need raising right now because enemy
+    ;; ground rushers are within <= 12.0t (or >= 3 enemy workers), storing `#(dx dy rx ry)`
+    ;; so nearby friendly ground defenders hold/step off the Depot footprint until it raises!
+    (define p5-raising-wall-depots
+      (let ([ab (or (combat-micro-ctx-ally-bldgs ctx) '())])
+        (if (or (null? ab) (null? enemy-units))
+            '()
+            (for/fold ([acc '()])
+                      ([b (in-list ab)]
+                       #:when (and (hash? b)
+                                   (eq? (unit-type-sym b) 'supply-depot-lowered)
+                                   (>= (exact->inexact (hash-ref b 'build-progress 1.0)) 0.99)
+                                   (real? (hash-ref b 'x #f))
+                                   (real? (hash-ref b 'y #f))))
+              (define dx (exact->inexact (hash-ref b 'x 0.0)))
+              (define dy (exact->inexact (hash-ref b 'y 0.0)))
+              (define-values (best-rx best-ry best-d2 w-cnt)
+                (for/fold ([brx #f] [bry #f] [bd2 144.01] [wc 0])
+                          ([e (in-list enemy-units)]
+                           #:when (and (hash? e)
+                                       (not (p5-snapshot-entity? e))
+                                       (not (eq? (hash-ref e 'flying #f) #t))
+                                       (not (eq? (hash-ref e 'flying? #f) #t))
+                                       (not (eq? (hash-ref e 'is-flying #f) #t))
+                                       (not (hash-ref e 'structure? #f))
+                                       (real? (hash-ref e 'x #f))
+                                       (real? (hash-ref e 'y #f))))
+                  (define et (unit-type-sym e))
+                  (define ex0 (exact->inexact (hash-ref e 'x 9999.0)))
+                  (define ey0 (exact->inexact (hash-ref e 'y 9999.0)))
+                  (define ddx (fl- ex0 dx))
+                  (define ddy (fl- ey0 dy))
+                  (define d2 (fl+ (fl* ddx ddx) (fl* ddy ddy)))
+                  (cond
+                    [(fl> d2 144.0) (values brx bry bd2 wc)]
+                    [(memq et '(scv probe drone mule))
+                     (define nwc (add1 wc))
+                     (if (and (>= nwc 3) (fl< d2 bd2))
+                         (values ex0 ey0 d2 nwc)
+                         (values brx bry bd2 nwc))]
+                    [(combat-unit-excluded-sym? et) (values brx bry bd2 wc)]
+                    [(fl< d2 bd2) (values ex0 ey0 d2 wc)]
+                    [else (values brx bry bd2 wc)])))
+              (if best-rx
+                  (cons (vector dx dy best-rx best-ry) acc)
+                  acc)))))
+
     (define p5-p7-reserved-harass-set
       (let ([s (and (hash? l34-sc) (hash-ref l34-sc 'l59-p7-reserved-harass-tags #f))])
         (and (generic-set? s) (not (set-empty? s)) s)))
@@ -3345,6 +3440,110 @@
                            [tx (safe-coord (fl+ p5-muta-anchor-x (fl* tether-r (fl/ dx dn))) p5-muta-anchor-x)]
                            [ty (safe-coord (fl+ p5-muta-anchor-y (fl* tether-r (fl/ dy dn))) p5-muta-anchor-y)])
                       (l34-emit-preserved! ctx (list 'move uid tx ty))))
+                #t]
+               ;; Raising wall Depot forward-attack guard: when a friendly lowered wall Depot is
+               ;; about to raise against rushing ground enemies (<= 12t), step ground allies off
+               ;; the 2x2 Depot footprint (<= 1.45t Chebyshev) and hold out-of-range defenders
+               ;; whose path crosses the Depot (<= 7.5t) so they never block Raise (`558`)!
+               [(and (pair? p5-raising-wall-depots)
+                     (not (eq? (hash-ref u 'flying #f) #t))
+                     (not (eq? (hash-ref u 'flying? #f) #t))
+                     (not (eq? (hash-ref u 'is-flying #f) #t))
+                     (not (memq ut '(siege-tank-sieged liberator-ag lurker-burrowed lurker-mp-burrowed
+                                     widow-mine-burrowed)))
+                     (let* ([fux (exact->inexact ux)]
+                            [fuy (exact->inexact uy)]
+                            [ust (fast-unit-combat-stats ut)]
+                            [u-gr (if (hash? ust) (exact->inexact (hash-ref ust 'ground-range 5.0)) 5.0)]
+                            [t-x (and (hash? target-enemy)
+                                      (let ([v (hash-ref target-enemy 'x #f)])
+                                        (and (real? v) (exact->inexact v))))]
+                            [t-y (and (hash? target-enemy)
+                                      (let ([v (hash-ref target-enemy 'y #f)])
+                                        (and (real? v) (exact->inexact v))))])
+                       (for/or ([dv (in-list p5-raising-wall-depots)])
+                         (define dx (vector-ref dv 0))
+                         (define dy (vector-ref dv 1))
+                         (define rx (vector-ref dv 2))
+                         (define ry (vector-ref dv 3))
+                         (define d-dep (fast-dist2d fux fuy dx dy))
+                         ;; Exact SC2 2x2 Supply Depot footprint is [dx-1.0, dx+1.0] x [dy-1.0, dy+1.0];
+                         ;; only units within <= 1.45t Chebyshev overlap/block Raise (`558`).
+                         (define on-depot-footprint?
+                           (and (fl<= (flabs (fl- fux dx)) 1.45)
+                                (fl<= (flabs (fl- fuy dy)) 1.45)))
+                         (cond
+                           [on-depot-footprint?
+                            (define ax (fl- dx rx))
+                            (define ay (fl- dy ry))
+                            (define an (flmax 0.1 (flsqrt (fl+ (fl* ax ax) (fl* ay ay)))))
+                            (define px (safe-coord (fl+ dx (fl* 3.2 (fl/ ax an))) fbase-x))
+                            (define py (safe-coord (fl+ dy (fl* 3.2 (fl/ ay an))) fbase-y))
+                            (set-add! wave3-handled-tags uid)
+                            (l34-emit-preserved! ctx (list 'move uid px py))
+                            #t]
+                           [(fl<= d-dep 7.5)
+                            (define d-rush (fast-dist2d fux fuy rx ry))
+                            (define gx (or t-x rx))
+                            (define gy (or t-y ry))
+                            (define vx (fl- gx fux))
+                            (define vy (fl- gy fuy))
+                            (define vlen2 (fl+ (fl* vx vx) (fl* vy vy)))
+                            (define crosses-depot?
+                              (and (fl> vlen2 0.01)
+                                   (let* ([t (fl/ (fl+ (fl* (fl- dx fux) vx) (fl* (fl- dy fuy) vy)) vlen2)])
+                                     (and (fl> t 0.0) (fl< t 1.0)
+                                          (fl<= (fast-dist2d dx dy
+                                                             (fl+ fux (fl* t vx))
+                                                             (fl+ fuy (fl* t vy)))
+                                                2.6)))))
+                            (if (and (fl> d-rush (fl- u-gr 0.15)) crosses-depot?)
+                                (begin
+                                  (set-add! wave3-handled-tags uid)
+                                  (l34-emit-preserved! ctx (list 'hold-position uid))
+                                  #t)
+                                #f)]
+                           [else #f]))))
+                #t]
+               ;; Home Nydus Worm priority focus-fire: nearby ground-hitting defenders (<= 26t)
+               ;; immediately focus-fire emerging or active Nydus Worms inside our 32t base perimeter!
+               [(and (pair? p5-home-nydus-targets)
+                     (fast-can-attack-ground? ut)
+                     (not (memq ut '(siege-tank-sieged liberator-ag lurker-burrowed lurker-mp-burrowed
+                                     widow-mine-burrowed medivac warp-prism warp-prism-phasing
+                                     observer overseer overseer-siege-mode)))
+                     (let* ([fux (exact->inexact ux)]
+                            [fuy (exact->inexact uy)]
+                            [best-nw
+                             (for/fold ([bnw #f] [bsc +inf.0] #:result bnw)
+                                       ([nw (in-list p5-home-nydus-targets)])
+                               (define nwx (exact->inexact (hash-ref nw 'x 9999.0)))
+                               (define nwy (exact->inexact (hash-ref nw 'y 9999.0)))
+                               (define d (fast-dist2d fux fuy nwx nwy))
+                               (if (fl<= d 26.0)
+                                   (let* ([bp (exact->inexact (hash-ref nw 'build-progress 1.0))]
+                                          [em-bonus (if (fl< bp 0.99) -100.0 0.0)]
+                                          [sc (fl+ em-bonus (fl+ d (fl* 0.01 (exact->inexact (unit-total-hp-and-shield nw)))))])
+                                     (if (fl< sc bsc) (values nw sc) (values bnw bsc)))
+                                   (values bnw bsc)))]
+                            [nw-emerging?
+                             (and best-nw (fl< (exact->inexact (hash-ref best-nw 'build-progress 1.0)) 0.99))]
+                            [point-blank-combat?
+                             (and best-nw (not nw-emerging?)
+                                  (for/or ([e (in-list enemy-units)])
+                                    (and (combat-unit-record? e)
+                                         (not (hash-ref e 'structure? #f))
+                                         (real? (hash-ref e 'x #f)) (real? (hash-ref e 'y #f))
+                                         (fl<= (fast-dist2d fux fuy
+                                                            (exact->inexact (hash-ref e 'x 9999.0))
+                                                            (exact->inexact (hash-ref e 'y 9999.0)))
+                                               3.0))))])
+                       (and best-nw
+                            (not point-blank-combat?)
+                            (begin
+                              (set-add! wave3-handled-tags uid)
+                              (l34-emit-preserved! ctx (list 'attack-unit uid (hash-ref best-nw 'id)))
+                              #t))))
                 #t]
                ;; Loop 63 + Loop 79 Pass 2 (`sh-d02`/`sh-d03`): Snipe genuinely exposed Swarm Hosts
                ;; (`<= 8.0t` point-blank, OR `<= 12.0t` with `0` Locusts `<= 9.0t`, OR `<= 14.5t`

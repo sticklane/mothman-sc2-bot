@@ -1868,7 +1868,10 @@
         (compute-static-aa-detour-pt tx ty sdx sdy static-aa-pts)
         (values sdx sdy)))
   (define-values (nav-x nav-y)
-    (if (and (= det-x sdx) (= det-y sdy))
+    ;; Gate mobile-AA flanking detour on an actual base/mineral-line target (`workers` or
+    ;; `enemy-buildings`); pure open-field combat drops without static AA unload directly!
+    (if (and (= det-x sdx) (= det-y sdy)
+             (or (pair? workers) (pair? enemy-buildings)))
         (compute-mobile-aa-flank-detour-pt tx ty sdx sdy enemy-units static-aa-pts)
         (values det-x det-y)))
   (values nav-x nav-y safe-now?))
