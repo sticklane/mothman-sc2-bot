@@ -174,6 +174,10 @@
 (define MS-RAVEN-DT-ANCHOR-STANDOFF 8.0)  ; physics: 7-9t rear anchor behind Marines inside 11.0t Raven detection
 (define MS-RAVEN-DT-ANCHOR-MIN 6.8)       ; physics: minimum safe Raven rear standoff vs DT raids
 (define MS-RAVEN-DT-ANCHOR-MAX 9.2)       ; physics: maximum Raven anchor distance keeping DTs inside 11.0t detection
+(define MS-RAVEN-MINERAL-BREACH-RADIUS 7.5) ; physics: cloaked threat distance inside mineral-line worker cluster needing close detection
+(define MS-RAVEN-MINERAL-CLOSE-MAX 5.0)     ; physics: <= 5.0t direct Raven closure keeps entire 6-7t mineral line inside 11.0t detection
+(define MS-RAVEN-MINERAL-CLOSE-TARGET 3.5)  ; physics: nominal 3.5t closure standoff over breached mineral line (0 AA)
+(define MS-RAVEN-UNSEEN-ENEMY-CLEAR 10.0)   ; physics: no visible non-cloaked combat enemy within 10.0t implies unseen cloak damage
 
 ;; Ground-attacking combat unit type IDs eligible for active-scan DT focus-fire lock
 ;; (never includes workers, structures, detectors, sieged/burrowed units, or weaponless casters).
@@ -189,10 +193,30 @@
 (define (ms-active-raven-spell-order? ab)
   (and (exact-integer? ab) (memv ab '(3747 3753 1764 349)) #t))
 
-;; Computes a safe defensive Raven anchor point `7-9t` (`8.0t` nominal) from enemy DT(s),
-;; positioned behind defending Marines over the threatened mineral line while keeping every
-;; local DT inside Raven's `11.0t` detection aura (`<= 10.0t`) and maintaining `>= 9.5t` AA standoff.
-;; Returns `(values tx ty rx ry)`.
+(define (ms-hash-raven-active-spell? u)
+  (and (hash? u)
+       (or (ms-active-raven-spell-order? (hash-ref u 'order-ability-id 0))
+           (and (memq (hash-ref u 'order-ability-sym #f)
+                      '(interference-matrix anti-armor-missile auto-turret))
+                #t)
+           (let ([ords (hash-ref u 'orders '())])
+             (and (list? ords) (pair? ords) (hash? (car ords))
+                  (let ([o0 (car ords)])
+                    (or (ms-active-raven-spell-order?
+                         (hash-ref o0 'ability-id (lambda () (hash-ref o0 'ability_id 0))))
+                        (and (memq (hash-ref o0 'ability-sym (lambda () (hash-ref o0 'ability #f)))
+                                   '(interference-matrix anti-armor-missile auto-turret))
+                             #t))))))))
+
+;; Computes a safe defensive Raven anchor point from enemy cloaked threat(s):
+;;   - Screened frontline approach (defenders screening in front of unbreached mineral line):
+;;     holds 7-9t (8.0t nominal) behind defending Marines over the mineral line while keeping
+;;     every local DT inside 11.0t detection (<= 10.0t).
+;;   - Mineral-line breach / unscreened raid (DT <= 7.5t from mineral-line workers, OR zero
+;;     screening defenders ahead of the mineral line): closes to <= 5.0t (0..3.5t nominal)
+;;     directly over the threatened mineral line so moving DTs never slip outside 11.0t detection.
+;; Always enforces >= 9.5t standoff from visible enemy anti-air threats.
+;; Returns `(values tx ty rx ry close-mode?)`.
 (define (compute-raven-dt-mineral-anchor-pt
          dt-x dt-y cluster-dt-pts defender-pts mineral-pts aa-pts fmin fmax)
   (define (pts-centroid pts)
@@ -204,12 +228,26 @@
           (values (fl/ sx (exact->inexact n)) (fl/ sy (exact->inexact n))))))
   (define-values (dcx dcy) (pts-centroid defender-pts))
   (define-values (mcx mcy) (pts-centroid mineral-pts))
+  (define d-min-cent (if (and mcx mcy) (dist2d-fl dt-x dt-y mcx mcy) +inf.0))
+  (define d-def-cent (if (and dcx dcy) (dist2d-fl dt-x dt-y dcx dcy) +inf.0))
+  (define min-worker-dist
+    (if (null? mineral-pts)
+        +inf.0
+        (let ([check-dts (if (pair? cluster-dt-pts) cluster-dt-pts (list (cons dt-x dt-y)))])
+          (for/fold ([md +inf.0]) ([dp (in-list check-dts)])
+            (for/fold ([md2 md]) ([mp (in-list mineral-pts)])
+              (flmin md2 (dist2d-fl (car dp) (cdr dp) (car mp) (cdr mp))))))))
+  (define mineral-breach-close?
+    (and (pair? mineral-pts)
+         (or (fl<= min-worker-dist MS-RAVEN-MINERAL-BREACH-RADIUS)
+             (null? defender-pts)
+             (fl> d-def-cent d-min-cent))))
   (define-values (ref-x ref-y)
     (cond
+      [(and mineral-breach-close? mcx mcy)
+       (values mcx mcy)]
       [(and dcx dcy mcx mcy)
-       (define d-min (dist2d-fl dt-x dt-y mcx mcy))
-       (define d-def (dist2d-fl dt-x dt-y dcx dcy))
-       (if (fl>= d-min d-def)
+       (if (fl>= d-min-cent d-def-cent)
            (values (fl+ (fl* 0.65 mcx) (fl* 0.35 dcx))
                    (fl+ (fl* 0.65 mcy) (fl* 0.35 dcy)))
            (values dcx dcy))]
@@ -223,17 +261,23 @@
     (if (fl> vd 0.1)
         (values (fl/ vdx vd) (fl/ vdy vd))
         (values -1.0 0.0)))
-  (define raw-tx (clamp-fl (fl+ dt-x (fl* MS-RAVEN-DT-ANCHOR-STANDOFF rx)) fmin fmax))
-  (define raw-ty (clamp-fl (fl+ dt-y (fl* MS-RAVEN-DT-ANCHOR-STANDOFF ry)) fmin fmax))
-  ;; Keep every local DT in `cluster-dt-pts` within `<= 10.0t` (strictly inside 11.0t detection).
+  (define eff-standoff
+    (if mineral-breach-close?
+        (flmin MS-RAVEN-MINERAL-CLOSE-TARGET vd)
+        MS-RAVEN-DT-ANCHOR-STANDOFF))
+  (define raw-tx (clamp-fl (fl+ dt-x (fl* eff-standoff rx)) fmin fmax))
+  (define raw-ty (clamp-fl (fl+ dt-y (fl* eff-standoff ry)) fmin fmax))
+  ;; Keep every local DT in `cluster-dt-pts` strictly inside 11.0t detection
+  ;; (<= 7.5t in close mineral-line mode, <= 10.0t in rear-anchor mode).
+  (define cluster-cover-lim (if mineral-breach-close? 7.5 10.0))
   (define-values (cx0 cy0)
     (if (> (length cluster-dt-pts) 1)
         (let-values ([(clx cly) (pts-centroid cluster-dt-pts)])
           (define max-dt-d
             (for/fold ([md 0.0]) ([p (in-list cluster-dt-pts)])
               (flmax md (dist2d-fl raw-tx raw-ty (car p) (cdr p)))))
-          (if (and clx cly (fl> max-dt-d 10.0))
-              (let* ([pull (flmin 3.5 (fl- max-dt-d 9.8))]
+          (if (and clx cly (fl> max-dt-d cluster-cover-lim))
+              (let* ([pull (flmin 3.5 (fl- max-dt-d (fl- cluster-cover-lim 0.2)))]
                      [pdx (fl- clx raw-tx)]
                      [pdy (fl- cly raw-ty)]
                      [pd (flmax 0.1 (dist2d-fl raw-tx raw-ty clx cly))])
@@ -263,7 +307,7 @@
                     (loop (clamp-fl (fl+ ax px) fmin fmax)
                           (clamp-fl (fl+ ay py) fmin fmax)
                           (add1 iter))))))))
-  (values tx ty rx ry))
+  (values tx ty rx ry mineral-breach-close?))
 
 ;; Fast-breach ground threats: Zergling(105), Baneling(9), Reaper(49), Hellion(53),
 ;; Hellbat(484), Adept(311), Zealot(73), DarkTemplar(76)
@@ -796,7 +840,7 @@
                                                                  (to-fl (ms-unit-info-y u)))
                                                       24.0))
                                 (cons (to-fl (ms-unit-info-x u)) (to-fl (ms-unit-info-y u)))))
-                            (let-values ([(ax ay _rx _ry)
+                            (let-values ([(ax ay _rx _ry _close?)
                                           (compute-raven-dt-mineral-anchor-pt
                                            aim-x aim-y dt-pts def-pts min-pts enemy-aa-pts-ms fmin fmax)])
                               (values ax ay))]
@@ -1042,17 +1086,26 @@
                           (define ey (to-fl (ms-unit-info-y dt)))
                           (or (fl<= (dist2d-fl rvx rvy ex ey) 26.0)
                               (for/or ([th (in-list townhalls)])
-                                (fl<= (dist2d-fl ex ey (to-fl (ms-unit-info-x th)) (to-fl (ms-unit-info-y th))) 24.0))))
+                                (fl<= (dist2d-fl ex ey (to-fl (ms-unit-info-x th)) (to-fl (ms-unit-info-y th))) 24.0))
+                              (for/or ([w (in-list workers)])
+                                (fl<= (dist2d-fl ex ey (to-fl (ms-unit-info-x w)) (to-fl (ms-unit-info-y w))) 14.0))))
                         enemy-dts))
               (when (pair? near-dts)
                 (define primary-dt
                   (argmin (lambda (dt)
                             (define ex (to-fl (ms-unit-info-x dt)))
                             (define ey (to-fl (ms-unit-info-y dt)))
-                            (if (pair? townhalls)
-                                (for/fold ([md +inf.0]) ([th (in-list townhalls)])
-                                  (flmin md (dist2d-fl ex ey (to-fl (ms-unit-info-x th)) (to-fl (ms-unit-info-y th)))))
-                                (dist2d-fl rvx rvy ex ey)))
+                            (define w-d
+                              (for/fold ([md +inf.0]) ([w (in-list workers)])
+                                (flmin md (dist2d-fl ex ey (to-fl (ms-unit-info-x w)) (to-fl (ms-unit-info-y w))))))
+                            (define th-d
+                              (for/fold ([md +inf.0]) ([th (in-list townhalls)])
+                                (flmin md (dist2d-fl ex ey (to-fl (ms-unit-info-x th)) (to-fl (ms-unit-info-y th))))))
+                            (cond
+                              [(fl<= w-d MS-RAVEN-MINERAL-BREACH-RADIUS) (fl- w-d 20.0)]
+                              [(pair? townhalls) th-d]
+                              [(pair? workers) w-d]
+                              [else (dist2d-fl rvx rvy ex ey)]))
                           near-dts))
                 (define dtx (to-fl (ms-unit-info-x primary-dt)))
                 (define dty (to-fl (ms-unit-info-y primary-dt)))
@@ -1071,10 +1124,10 @@
                              #:when (fl<= (dist2d-fl dtx dty (to-fl (ms-unit-info-x u)) (to-fl (ms-unit-info-y u))) 24.0))
                     (cons (to-fl (ms-unit-info-x u)) (to-fl (ms-unit-info-y u)))))
                 (when (or (pair? def-pts) (pair? min-pts))
-                  (define-values (ax ay rx ry)
+                  (define-values (ax ay rx ry close-mode?)
                     (compute-raven-dt-mineral-anchor-pt
                      dtx dty local-dt-pts def-pts min-pts enemy-aa-pts-ms fmin fmax))
-                  ;; Always claim `rtag` so downstream runtime moves never drift Raven forward!
+                  ;; Always claim `rtag` so downstream runtime moves never drift Raven away from anchor!
                   (set-add! det-tags-acc rtag)
                   (define d-rv-dt (dist2d-fl rvx rvy dtx dty))
                   (define rear-proj (fl+ (fl* (fl- rvx dtx) rx) (fl* (fl- rvy dty) ry)))
@@ -1085,12 +1138,19 @@
                     (for/and ([p (in-list local-dt-pts)])
                       (fl<= (dist2d-fl rvx rvy (car p) (cdr p)) 10.0)))
                   (define already-anchored?
-                    (and rv-aa-safe?
-                         all-dts-detected?
-                         (fl>= d-rv-dt MS-RAVEN-DT-ANCHOR-MIN)
-                         (fl<= d-rv-dt MS-RAVEN-DT-ANCHOR-MAX)
-                         (fl> rear-proj 0.0)
-                         (fl<= (dist2d-fl rvx rvy ax ay) 2.2)))
+                    (if close-mode?
+                        (and rv-aa-safe?
+                             all-dts-detected?
+                             (or (fl<= d-rv-dt MS-RAVEN-MINERAL-CLOSE-MAX)
+                                 (and (pair? enemy-aa-pts-ms)
+                                      (fl<= (dist2d-fl rvx rvy ax ay) 2.0)))
+                             (fl<= (dist2d-fl rvx rvy ax ay) 2.0))
+                        (and rv-aa-safe?
+                             all-dts-detected?
+                             (fl>= d-rv-dt MS-RAVEN-DT-ANCHOR-MIN)
+                             (fl<= d-rv-dt MS-RAVEN-DT-ANCHOR-MAX)
+                             (fl> rear-proj 0.0)
+                             (fl<= (dist2d-fl rvx rvy ax ay) 2.2))))
                   (define otx (ms-unit-info-order-target-x rv))
                   (define oty (ms-unit-info-order-target-y rv))
                   (define already-moving-to-anchor?
@@ -1654,6 +1714,12 @@
         (pair? (frame-perception-ally-queens fp))
         (for/or ([u (in-list safe-ally-units)])
           (and (hash? u) (eq? (ms-hash-unit-type-sym u) 'queen)))))
+  (define has-ally-raven?
+    (if has-fp?
+        (for/or ([d (in-list (frame-perception-ally-detectors fp))])
+          (and (hash? d) (eq? (sc2-canonical-unit-sym (ms-hash-unit-type-sym d)) 'raven)))
+        (for/or ([u (in-list safe-ally-units)])
+          (and (hash? u) (eq? (sc2-canonical-unit-sym (ms-hash-unit-type-sym u)) 'raven)))))
   (define any-cloak-or-wm-candidate?
     (if has-fp?
         (or (pair? (frame-perception-enemy-cloaked-or-burrowed fp))
@@ -1662,7 +1728,7 @@
         (pair? safe-enemy-units)))
   (define undetected-cloak-enemies
     (if (and any-cloak-or-wm-candidate?
-             (or (pair? safe-combat-units) has-ally-queen?))
+             (or (pair? safe-combat-units) has-ally-queen? has-ally-raven?))
         (for/list ([e (in-list safe-enemy-units)]
                    #:when (and (hash? e)
                                (real? (hash-ref e 'x #f))
@@ -1754,7 +1820,9 @@
                  #:when (and (hash? u)
                              (ms-mobile-detector-sym? (ms-hash-unit-type-sym u))
                              (real? (hash-ref u 'x #f))
-                             (real? (hash-ref u 'y #f))))
+                             (real? (hash-ref u 'y #f))
+                             (not (and (eq? (sc2-canonical-unit-sym (ms-hash-unit-type-sym u)) 'raven)
+                                       (ms-hash-raven-active-spell? u)))))
         u))
     (define obs-split-active?
       (and spread-multi-base?
@@ -1805,8 +1873,8 @@
                       (values ex0 ey0 d2 is-wm? is-dt? #t)
                       (values bx by bd2 twm? tdt? found?))))))
         (define-values (cx cy bd2 target-is-wm? target-is-dt? found-cloak?)
-          (let ([undet-max-d2 (if is-obs-u? 3600.0 576.0)]
-                [other-max-d2 (if is-obs-u? 784.0 576.0)])
+          (let ([undet-max-d2 (if (or is-obs-u? is-raven-u?) 3600.0 576.0)]
+                [other-max-d2 (if is-obs-u? 784.0 (if is-raven-u? 2500.0 576.0))])
             (let-values ([(ux1 uy1 ud2 uwm? udt? ufound?)
                           (scan-cloak-pool true-undet-cloaks undet-max-d2)])
               (if ufound?
@@ -1840,16 +1908,19 @@
                    [eff-non-wm-aa-near? (and det-needs-aa-standoff? non-wm-aa-near?)]
                    [eff-aa-near-cloak? (and det-needs-aa-standoff? aa-near-cloak?)]
                    ;; Uncloaked Overseer/Raven (or detected Observer within 14t of enemy detector)
-                   ;; holds 9.5t (standoff-r2=96.04, lim2=67.24) vs non-WM AA; permanently-
-                   ;; cloaked Observer without enemy detectors holds 5.5t (or 6.8t vs Mines).
+                   ;; holds 9.5t (standoff-r2=96.04, lim2=67.24) vs non-WM AA; Raven with 0 AA
+                   ;; closes to <= 5.0t (3.5t nominal); cloaked Observer without enemy detectors
+                   ;; holds 5.5t (or 6.8t vs Mines).
                    [wm-only-drop? (and target-is-wm? (not eff-non-wm-aa-near?))]
                    [standoff-r (cond [eff-non-wm-aa-near? 9.5]
                                      [wm-only-drop? 6.8]
                                      [eff-aa-near-cloak? 9.5]
+                                     [is-raven-u? MS-RAVEN-MINERAL-CLOSE-TARGET]
                                      [else 5.5])]
                    [standoff-r2 (cond [eff-non-wm-aa-near? 96.04]
                                       [wm-only-drop? 56.25]
                                       [eff-aa-near-cloak? 96.04]
+                                      [is-raven-u? 25.0] ; physics: 5.0t^2 closure threshold
                                       [else 36.0])]
                    [closest-violating-aa
                     (and eff-aa-near-cloak?
@@ -1907,10 +1978,10 @@
                                              owned-th-coords))]
                                 [aa-xy-pts (map (lambda (ap) (cons (first ap) (second ap))) enemy-aa-pts)])
                            (and (or (pair? def-pts) (pair? min-pts))
-                                (let-values ([(ax ay rx ry)
+                                (let-values ([(ax ay rx ry close-mode?)
                                               (compute-raven-dt-mineral-anchor-pt
                                                cx cy dt-pts def-pts min-pts aa-xy-pts 4.0 (fl- (flmin eff-map-w eff-map-h) 4.0))])
-                                  (vector ax ay rx ry dt-pts aa-xy-pts)))))]
+                                  (vector ax ay rx ry dt-pts aa-xy-pts close-mode?)))))]
                    ;; Shelter Observer +1.5t behind friendly AA defenders when all cloaked threats
                    ;; are already revealed and defenders sit within 9.0t of target.
                    [behind-aa-pt
@@ -1960,15 +2031,27 @@
                  (define ry (vector-ref raven-dt-anchor 3))
                  (define dt-pts (vector-ref raven-dt-anchor 4))
                  (define aa-xy (vector-ref raven-dt-anchor 5))
+                 (define close-mode? (vector-ref raven-dt-anchor 6))
                  (define d-rv-dt (flsqrt bd2))
                  (define rear-proj (fl+ (fl* (fl- dx0 cx) rx) (fl* (fl- dy0 cy) ry)))
+                 (define rv-aa-safe?
+                   (not (for/or ([ap (in-list aa-xy)]) (fl< (dist2d-fl dx0 dy0 (car ap) (cdr ap)) 9.5))))
+                 (define all-dts-det?
+                   (for/and ([p (in-list dt-pts)]) (fl<= (dist2d-fl dx0 dy0 (car p) (cdr p)) 10.0)))
                  (define rv-safe-here?
-                   (and (fl>= d-rv-dt MS-RAVEN-DT-ANCHOR-MIN)
-                        (fl<= d-rv-dt MS-RAVEN-DT-ANCHOR-MAX)
-                        (fl> rear-proj 0.0)
-                        (fl<= (dist2d-fl dx0 dy0 ax ay) 2.2)
-                        (for/and ([p (in-list dt-pts)]) (fl<= (dist2d-fl dx0 dy0 (car p) (cdr p)) 10.0))
-                        (not (for/or ([ap (in-list aa-xy)]) (fl< (dist2d-fl dx0 dy0 (car ap) (cdr ap)) 9.5)))))
+                   (if close-mode?
+                       (and rv-aa-safe?
+                            all-dts-det?
+                            (or (fl<= d-rv-dt MS-RAVEN-MINERAL-CLOSE-MAX)
+                                (and (pair? aa-xy)
+                                     (fl<= (dist2d-fl dx0 dy0 ax ay) 2.0)))
+                            (fl<= (dist2d-fl dx0 dy0 ax ay) 2.0))
+                       (and rv-aa-safe?
+                            all-dts-det?
+                            (fl>= d-rv-dt MS-RAVEN-DT-ANCHOR-MIN)
+                            (fl<= d-rv-dt MS-RAVEN-DT-ANCHOR-MAX)
+                            (fl> rear-proj 0.0)
+                            (fl<= (dist2d-fl dx0 dy0 ax ay) 2.2))))
                  (if rv-safe-here?
                      (values acc (cons did cids) next-obs-pts)
                      (values (cons (list 'move did (safe-tile-coord ax dx0) (safe-tile-coord ay dy0)) acc)
@@ -2085,8 +2168,72 @@
                    (pair? undetected-cloak-enemies)
                    any-enemy-stealth-unit?
                    any-enemy-stealth-bldg?))]
+         [ally-raven-list
+          (filter (lambda (u)
+                    (and (eq? (sc2-canonical-unit-sym (ms-hash-unit-type-sym u)) 'raven)
+                         (not (ms-hash-raven-active-spell? u))))
+                  ally-all-dets)]
+         [raven-unseen-mineral-pts
+          (if (null? ally-raven-list)
+              '()
+              (let* ([vis-noncloak-pts
+                      (append
+                       (for/list ([e (in-list safe-enemy-units)]
+                                  #:when (and (hash? e)
+                                              (real? (hash-ref e 'x #f))
+                                              (real? (hash-ref e 'y #f))
+                                              (not (= (hash-ref e 'display-type 1) 4))
+                                              (ms-combat-unit-record? e)
+                                              (let ([cv (hash-ref e 'cloak #f)])
+                                                (and (not (eqv? cv 1)) (not (eqv? cv 2))
+                                                     (not (eq? cv 'cloaked)) (not (eq? cv 'cloaked-detected))
+                                                     (not (eq? (hash-ref e 'cloaked #f) #t))
+                                                     (not (eq? (hash-ref e 'burrowed #f) #t))))))
+                         (cons (exact->inexact (hash-ref e 'x 9999.0))
+                               (exact->inexact (hash-ref e 'y 9999.0))))
+                       (for/list ([eb (in-list safe-enemy-bldgs)]
+                                  #:when (and (hash? eb)
+                                              (real? (hash-ref eb 'x #f))
+                                              (real? (hash-ref eb 'y #f))
+                                              (not (= (hash-ref eb 'display-type 1) 4))
+                                              (memq (sc2-canonical-structure-sym (ms-hash-unit-type-sym eb))
+                                                    '(photon-cannon bunker spine-crawler planetary-fortress))))
+                         (cons (exact->inexact (hash-ref eb 'x 9999.0))
+                               (exact->inexact (hash-ref eb 'y 9999.0)))))]
+                     [dmg-workers
+                      (for/list ([u (in-list safe-ally-units)]
+                                 #:when (and (hash? u)
+                                             (real? (hash-ref u 'x #f))
+                                             (real? (hash-ref u 'y #f))
+                                             (memq (sc2-canonical-unit-sym (ms-hash-unit-type-sym u))
+                                                   '(scv probe drone))
+                                             (let ([wx (exact->inexact (hash-ref u 'x fbx))]
+                                                   [wy (exact->inexact (hash-ref u 'y fby))]
+                                                   [ua? (or (eq? (hash-ref u 'under-attack? #f) #t)
+                                                            (eq? (hash-ref u 'under-attack #f) #t))]
+                                                   [hp (or (hash-ref u 'hp #f) (hash-ref u 'health #f))]
+                                                   [mhp (or (hash-ref u 'max-hp #f) (hash-ref u 'health-max #f))])
+                                               (and (or ua?
+                                                        (and (real? hp) (real? mhp)
+                                                             (> mhp 0)
+                                                             (< (exact->inexact hp) (- (exact->inexact mhp) 0.5))))
+                                                    (for/or ([th (in-list eff-th-coords-obs)])
+                                                      (fl<= (dist2d-fl wx wy (car th) (cdr th)) 12.0))
+                                                    (not (for/or ([ep (in-list vis-noncloak-pts)])
+                                                           (fl<= (dist2d-fl wx wy (car ep) (cdr ep))
+                                                                 MS-RAVEN-UNSEEN-ENEMY-CLEAR)))))))
+                        (cons (exact->inexact (hash-ref u 'x fbx))
+                              (exact->inexact (hash-ref u 'y fby))))])
+                (if (null? dmg-workers)
+                    '()
+                    (let ([n (exact->inexact (length dmg-workers))])
+                      (list (cons (/ (for/sum ([p (in-list dmg-workers)]) (car p)) n)
+                                  (/ (for/sum ([p (in-list dmg-workers)]) (cdr p)) n)))))))]
          [home-stealth-active?
-          (and (or (pair? home-cloak-or-drop-enemies) home-shimmer-near?) #t)]
+          (and (or (pair? home-cloak-or-drop-enemies)
+                   home-shimmer-near?
+                   (pair? raven-unseen-mineral-pts))
+               #t)]
          [escort-required?
           (and (pair? ally-all-dets)
                (or (>= turtle-post 0.45)
@@ -2378,6 +2525,91 @@
                                          (safe-tile-coord ax2 o2x)
                                          (safe-tile-coord ay2 o2y)))))
                 (set! cloak-det-ids (cons hoid2 cloak-det-ids))))))))
+    ;; Living Raven shimmer-ripple & unseen-mineral-line-damage closure (<= 5.0t over
+    ;; threatened mineral line / shimmer with >= 9.5t enemy AA standoff and active-spell guard).
+    (when (and (pair? ally-raven-list)
+               (or (pair? obs-shimmer-ripples) (pair? raven-unseen-mineral-pts)))
+      (define free-ravens
+        (filter (lambda (rv)
+                  (define rid (hash-ref rv 'id -1))
+                  (and (exact-integer? rid) (> rid 0)
+                       (not (memv rid cloak-det-ids))
+                       (not (set-member? safe-already-claimed rid))))
+                ally-raven-list))
+      (when (pair? free-ravens)
+        (define target-pt
+          (cond
+            [(pair? obs-shimmer-ripples)
+             (define sr0
+               (argmin (lambda (r)
+                         (for/fold ([m +inf.0]) ([th (in-list eff-th-coords-obs)])
+                           (flmin m (dist2d-fl (exact->inexact (hash-ref r 'x fbx))
+                                               (exact->inexact (hash-ref r 'y fby))
+                                               (car th) (cdr th)))))
+                       obs-shimmer-ripples))
+             (cons (exact->inexact (hash-ref sr0 'x fbx))
+                   (exact->inexact (hash-ref sr0 'y fby)))]
+            [else (car raven-unseen-mineral-pts)]))
+        (define stx (car target-pt))
+        (define sty (cdr target-pt))
+        (define chosen-rv
+          (argmin (lambda (rv)
+                    (dist2d-fl (exact->inexact (hash-ref rv 'x fbx))
+                               (exact->inexact (hash-ref rv 'y fby))
+                               stx sty))
+                  free-ravens))
+        (define rid (hash-ref chosen-rv 'id -1))
+        (define rvx (exact->inexact (hash-ref chosen-rv 'x fbx)))
+        (define rvy (exact->inexact (hash-ref chosen-rv 'y fby)))
+        (define aa-xy-all
+          (append
+           (for/list ([e (in-list safe-enemy-units)]
+                      #:when (and (hash? e)
+                                  (ms-combat-unit-record? e)
+                                  (real? (hash-ref e 'x #f))
+                                  (real? (hash-ref e 'y #f))
+                                  (not (= (hash-ref e 'display-type 1) 4))
+                                  (sc2-unit-can-attack-air?
+                                   (sc2-canonical-unit-sym (ms-hash-unit-type-sym e)))))
+             (cons (exact->inexact (hash-ref e 'x 9999.0))
+                   (exact->inexact (hash-ref e 'y 9999.0))))
+           (for/list ([eb (in-list safe-enemy-bldgs)]
+                      #:when (and (hash? eb)
+                                  (real? (hash-ref eb 'x #f))
+                                  (real? (hash-ref eb 'y #f))
+                                  (not (= (hash-ref eb 'display-type 1) 4))
+                                  (memq (sc2-canonical-structure-sym (ms-hash-unit-type-sym eb))
+                                        '(missile-turret photon-cannon spore-crawler bunker))))
+             (cons (exact->inexact (hash-ref eb 'x 9999.0))
+                   (exact->inexact (hash-ref eb 'y 9999.0))))))
+        (define min-pts-rv
+          (let ([wrks (for/list ([au (in-list safe-ally-units)]
+                                 #:when (and (hash? au)
+                                             (memq (sc2-canonical-unit-sym (ms-hash-unit-type-sym au)) '(scv probe drone))
+                                             (real? (hash-ref au 'x #f)) (real? (hash-ref au 'y #f))
+                                             (fl<= (dist2d-fl stx sty
+                                                              (exact->inexact (hash-ref au 'x fbx))
+                                                              (exact->inexact (hash-ref au 'y fby)))
+                                                   24.0)))
+                        (cons (exact->inexact (hash-ref au 'x fbx))
+                              (exact->inexact (hash-ref au 'y fby))))])
+            (if (pair? wrks) wrks (list (cons stx sty)))))
+        (define-values (ax ay _rx _ry _close?)
+          (compute-raven-dt-mineral-anchor-pt
+           stx sty (list (cons stx sty)) '() min-pts-rv aa-xy-all
+           4.0 (fl- (flmin eff-map-w eff-map-h) 4.0)))
+        (define rv-aa-safe?
+          (not (for/or ([ap (in-list aa-xy-all)])
+                 (fl< (dist2d-fl rvx rvy (car ap) (cdr ap)) 9.5))))
+        (define already-close?
+          (and rv-aa-safe?
+               (or (fl<= (dist2d-fl rvx rvy stx sty) MS-RAVEN-MINERAL-CLOSE-MAX)
+                   (and (pair? aa-xy-all)
+                        (fl<= (dist2d-fl rvx rvy ax ay) 2.0)))
+               (fl<= (dist2d-fl rvx rvy ax ay) 2.0)))
+        (unless already-close?
+          (emit-all! (list (list 'move rid (safe-tile-coord ax rvx) (safe-tile-coord ay rvy)))))
+        (set! cloak-det-ids (cons rid cloak-det-ids))))
     ;; Non-Observer races (Terran Raven / Zerg Overseer) under active home stealth
     (when (not escort-ran?)
       (run-army-escort! home-stealth-active?)))

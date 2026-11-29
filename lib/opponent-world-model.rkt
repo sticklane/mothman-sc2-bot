@@ -2413,12 +2413,21 @@
   (define tot-destroyed-gas (+ (opponent-world-model-confirmed-destroyed-gas owm)
                                (opponent-world-model-expired-sunk-gas owm)))
 
+  ;; Track peak confirmed base count in `ring-st` (zero ABI change!): if the enemy previously had
+  ;; more confirmed bases than now (`enemy-lost-expansion?`), WE destroyed their expansion -- they
+  ;; did NOT stop expanding to launch an all-in!
+  (define max-confirmed-bases
+    (max (hash-ref ring-st 'max-confirmed-bases 1) confirmed-bases))
+  (hash-set! ring-st 'max-confirmed-bases max-confirmed-bases)
+  (define enemy-lost-expansion? (> max-confirmed-bases confirmed-bases))
+
   ;; Realistic natural mineral/gas bank + in-progress construction/training queue (~20s cycle).
   ;; Tighten to `0.72x` only on corroborated `stopped-expanding-strong?`: on >= 2 bases, a single
   ;; empty-3rd flyby before 6:30 without a production surge is often just a slightly delayed or
-  ;; in-main 3rd TownHall, NOT an all-in!
+  ;; in-main 3rd TownHall, NOT an all-in; and NEVER fire after we destroy an enemy expansion!
   (define stopped-expanding-strong?
     (and stopped-expanding?
+         (not enemy-lost-expansion?)
          (or early-worker-rush-active?
              prod-surge-blocks-expand?
              (and (= confirmed-bases 1) (>= confirmed-geyser-cnt 2) (>= frame 3584)) ; pro-data: confirmed 1-base 2-gas all-in
@@ -2442,29 +2451,40 @@
     (max 0 (- cum-min (+ sunk-econ-min sunk-tech-min known-army-min known-support-min tot-destroyed-min transient-bank-min))))
   ;; Physical multi-base standing-army mineral conservation envelope (`eff-bases = 1, 2, 3+`):
   ;; Bounds phantom unseen mineral attribution by empirically calibrated Pro-corpus standing-army
-  ;; capacity per base minus already-seen `known-army-min` (preventing raw worker/tech/bank lag
-  ;; from creating 1400M-2500M phantom unseen armies on 1-3 bases at 4-8m!).
+  ;; capacity per base minus already-seen `known-army-min`. Keeps pure unscouted 0-known fog
+  ;; (`pure-unscouted-fog?`) conservative while tightening observed midgame 2-3 base games and
+  ;; discounting economies that just lost an expansion (`enemy-lost-expansion?`).
   (define eff-bases-clamped (max 1 eff-bases))
   (define pure-unscouted-fog?
     (and unscouted-expansion-ambiguity?
          (= known-army-min 0)))
+  (define lost-exp-scale (if enemy-lost-expansion? 0.78 1.0)) ; physics: lost TH + mining downtime reduces standing army pool
   (define standing-army-min-envelope
-    (cond
-      [(= eff-bases-clamped 1)
-       (min 1350.0 (* 7.2 (max 0.0 (- f-sec 65.0))))] ; pro-data: 1-base standing-army mineral envelope
-      [(= eff-bases-clamped 2)
-       (min (if stopped-expanding-strong? 1950.0 1750.0)
-            (* (if stopped-expanding-strong? 6.6 5.8) (max 0.0 (- f-sec 90.0))))] ; pro-data: 2-base standing-army mineral envelope
-      [else
-       (define extra-b (min 4.0 (exact->inexact (- eff-bases-clamped 2))))
-       ;; Base 1+2 standing army (mining since ~90s) + Base 3+ marginal army (mining since ~220s).
-       ;; Once expansions or army units are observed, tighten the 3rd+ base ramp so 3-base midgames
-       ;; never double-count visible armies with phantom fog; keep pure unscouted 0-known fog conservative.
-       (define base12-env (min 1850.0 (* 6.0 (max 0.0 (- f-sec 90.0)))))
-       (define extra-rate (if pure-unscouted-fog? 6.8 2.8)) ; pro-data: pure-fog vs observed 3rd+ base army ramp
-       (define extra-cap  (if pure-unscouted-fog? 1350.0 1150.0)) ; pro-data: 3rd+ base standing-army ceiling
-       (min (+ 1950.0 (* extra-cap extra-b))
-            (+ base12-env (* (* extra-rate extra-b) (max 0.0 (- f-sec 220.0)))))])) ; pro-data: 3+ base standing-army mineral envelope
+    (* lost-exp-scale
+       (cond
+         [(= eff-bases-clamped 1)
+          (min 1350.0 (* 7.2 (max 0.0 (- f-sec 65.0))))] ; pro-data: 1-base standing-army mineral envelope
+         [(= eff-bases-clamped 2)
+          (cond
+            [stopped-expanding-strong?
+             (min 1800.0 (* 6.4 (max 0.0 (- f-sec 90.0))))] ; pro-data: corroborated 2-base all-in standing-army envelope
+            [pure-unscouted-fog?
+             (min 1750.0 (* 5.8 (max 0.0 (- f-sec 90.0))))] ; pro-data: pure unscouted 2-base fog envelope
+            [else
+             (min 1500.0 (* 5.0 (max 0.0 (- f-sec 90.0))))])] ; pro-data: observed 2-base macro standing-army envelope
+         [else
+          (define extra-b (min 4.0 (exact->inexact (- eff-bases-clamped 2))))
+          ;; Base 1+2 standing army (mining since ~90s) + Base 3+ marginal army (mining since ~220s)
+          ;; + post-8:00 worker-saturation shift into army production on mature 3-4+ base economies.
+          (define base12-env
+            (if pure-unscouted-fog?
+                (min 1850.0 (* 6.0 (max 0.0 (- f-sec 90.0))))
+                (min 1400.0 (* 5.0 (max 0.0 (- f-sec 90.0))))))
+          (define extra-rate (if pure-unscouted-fog? 6.8 2.6)) ; pro-data: pure-fog vs observed 3rd+ base army ramp
+          (define extra-cap  (if pure-unscouted-fog? 1350.0 1450.0)) ; pro-data: 3rd+ base standing-army ceiling
+          (define post-sat-bonus (if pure-unscouted-fog? 0.0 (* 5.5 (max 0.0 (- f-sec 480.0))))) ; pro-data: post-8:00 worker-saturation army spend
+          (min (+ (if pure-unscouted-fog? 1950.0 1500.0) (* extra-cap extra-b))
+               (+ base12-env (* (* extra-rate extra-b) (max 0.0 (- f-sec 220.0))) post-sat-bonus))]))) ; pro-data: 3+ base standing-army mineral envelope
   (define unaccounted-min
     (let ([unseen-min-cap
            (if (= eff-bases-clamped 1)
@@ -2479,15 +2499,21 @@
     (max unaccounted-gas
          (max 0 (- total-est-gas (+ tot-sunk-tech-gas known-army-gas known-support-gas tot-destroyed-gas transient-bank-gas)))))
   (define standing-unobs-gas-envelope
-    (cond
-      [(= eff-bases-clamped 1)
-       (min 500.0 (* 2.6 (max 0.0 (- f-sec 85.0))))] ; pro-data: 1-base unobserved gas army envelope
-      [(= eff-bases-clamped 2)
-       (min 950.0 (* 3.4 (max 0.0 (- f-sec 110.0))))] ; pro-data: 2-base unobserved gas army envelope
-      [else
-       (define extra-b (min 4.0 (exact->inexact (- eff-bases-clamped 2))))
-       (min (+ 950.0 (* 650.0 extra-b)) ; pro-data: 3+ base unobserved gas ceiling
-            (* (+ 3.4 (* 2.2 extra-b)) (max 0.0 (- f-sec 140.0))))])) ; pro-data: 3+ base gas ramp
+    (* lost-exp-scale
+       (cond
+         [(= eff-bases-clamped 1)
+          (min 500.0 (* 2.6 (max 0.0 (- f-sec 85.0))))] ; pro-data: 1-base unobserved gas army envelope
+         [(= eff-bases-clamped 2)
+          (if (or pure-unscouted-fog? stopped-expanding-strong?)
+              (min 950.0 (* 3.4 (max 0.0 (- f-sec 110.0))))
+              (min 780.0 (* 2.9 (max 0.0 (- f-sec 110.0)))))] ; pro-data: observed vs fog 2-base unobserved gas army envelope
+         [else
+          (define extra-b (min 4.0 (exact->inexact (- eff-bases-clamped 2))))
+          (if pure-unscouted-fog?
+              (min (+ 950.0 (* 650.0 extra-b)) ; pro-data: pure-fog 3+ base unobserved gas ceiling
+                   (* (+ 3.4 (* 2.2 extra-b)) (max 0.0 (- f-sec 140.0))))
+              (min (+ 780.0 (* 550.0 extra-b)) ; pro-data: observed 3+ base unobserved gas ceiling
+                   (* (+ 2.9 (* 1.9 extra-b)) (max 0.0 (- f-sec 140.0)))))]))) ; pro-data: 3+ base gas ramp
   (define unaccounted-tot-gas
     (let ([unseen-gas-cap
            (max unaccounted-gas
