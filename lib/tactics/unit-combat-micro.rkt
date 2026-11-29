@@ -1239,11 +1239,9 @@
                                   [espd (if estim? (fl* 1.5 base-espd) base-espd)] ; physics: LotV Stimpack +50% speed
                                   [long-siege? (and (enemy-siege-standoff-range e u-fly?) #t)])
                              (and (fl> e-rng-vs-u 0.0)
-                                  (fl<= d (fl+ e-rng-vs-u 1.0)) ; physics: enemy_range + 1.0t pursuit envelope
+                                  (fl<= d (if (fl<= furng 1.5) 1.55 furng)) ; physics: target must already lie inside unit weapon range (zero forward steps)
                                   (fl>= espd pursuer-spd-floor)
-                                  (or (fl<= d furng)
-                                      (and (not long-siege?)
-                                           (or (fl> furng 1.5) (fl<= d 2.5)))))))]) ; physics: melee <= 2.5t close pursuit guard
+                                  (not long-siege?))))])
                 (and (or in-ready-rng? in-pursuer-rng?)
                      (let ([ehp (exact->inexact (max 1.0 (unit-total-hp-and-shield e 50.0)))]) ; physics: >= 1.0 EHP scoring floor
                        (fl+ (if (fl<= d furng) -100.0 0.0) ; governor-param: prioritize enemies already inside weapon range
@@ -1956,9 +1954,11 @@
                                           (fl* 0.72 local-enemy-combat-val)))))))))))
      (define sup-ready-shot-eid
        (and has-weapon?
+            (not cv-staging-here?)
             (select-ready-disengage-shot-enemy-id
              u-sym ux uy (l34-unit-wcd-sec u)
-             (if (and (fl> eff-range 0.0) (fl<= eff-range 0.5)) 1.15 eff-range) ; physics: melee center-to-center contact envelope
+             (let ([base-r (if (and (fl> eff-range 0.0) (fl<= eff-range 0.5)) 1.15 eff-range)]) ; physics: melee center-to-center contact envelope
+               (if outside-regroup? (flmin base-r 2.5) base-r)) ; physics: <= 2.5t point-blank contact only while rallying to regroup
              (l34-unit-effective-speed ctx u u-sym stats)
              (or (combat-micro-ctx-enemy-units ctx) '())
              #:urgent-aoe-or-survival? (l34-unit-urgent-survival? ctx u uid ux uy))))

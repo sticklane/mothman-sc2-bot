@@ -3305,9 +3305,13 @@
                    (>= gas 75)) ; physics: near-cash 100G Factory unlock vs mass Reapers
           (add-goal-spec! 'factory 'survival-supply 'build 1 615.0 'tvt-anti-mass-reaper)) ; governor-param: Factory #1 anti-Reaper unlock
         (when (> (bldg-count-equivalent ready-bldg-counts 'factory) 0)
-          (add-goal-spec! 'hellion 'survival-supply 'train
-                          (min 8 (max 4 reaper-counter-need)) ; pro-data: 4..8 Hellions to match Reaper speed
-                          625.0 'tvt-anti-mass-reaper)) ; governor-param: Hellion anti-Reaper priority
+          (if (and (= (bldg-count-equivalent total-bldg-counts 'factory-techlab) 0)
+                   (>= (unit-count-equivalent unit-counts 'hellion) 2) ; pro-data: attach TechLab after 2 Hellions for SiegeTank #1
+                   (>= gas 50)) ; physics: 25G TechLab + 25G buffer
+              (add-goal-spec! 'factory-techlab 'survival-supply 'addon 1 638.0 'tvt-anti-mass-reaper) ; governor-param: TechLab #1 anti-Reaper unlock
+              (add-goal-spec! 'hellion 'survival-supply 'train
+                              (min 8 (max 4 reaper-counter-need)) ; pro-data: 4..8 Hellions to match Reaper speed
+                              625.0 'tvt-anti-mass-reaper))) ; governor-param: Hellion anti-Reaper priority
         (when (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0)
           (add-goal-spec! 'siege-tank 'survival-supply 'train
                           (max 2 (quotient (add1 reaper-counter-need) 2)) ; physics: 1 Tank = 2x Reaper counter weight

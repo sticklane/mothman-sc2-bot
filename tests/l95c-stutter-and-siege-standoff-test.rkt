@@ -98,15 +98,21 @@
                                                             (mk-u 208 'roach 104.8 100.0 #:hp 145.0))))
               "expected #t for wcd <= 0.05s inside unit-range")
 
-  ;; T1b: Near-ready (wcd <= 0.08s) vs faster/equal pursuer (Reaper, Zergling, Stim Bio) within enemy_range + 1.0t returns #t
-  (check-test "T1b: wcd <= 0.08s vs faster/equal pursuers (Reaper, Zergling, Stim Bio) in enemy_range+1.0t returns #t"
+  ;; T1b: Near-ready (wcd <= 0.08s) vs faster/equal pursuer already inside unit-range returns #t,
+  ;; while out-of-range enemy (5.8t > 4.0t Roach range) returns #f so unit NEVER walks forward into enemy ball!
+  (define stim-marine-3.9 (mk-u 209 'marine 103.9 100.0 #:hp 35.0 #:buffs '(stimpack)))
+  (check-test "T1b: wcd <= 0.08s vs in-range faster/equal pursuers returns #t while out-of-range (5.8t > 4.0t) returns #f"
               (and (should-fire-ready-shot-before-disengage?
-                    'roach 100.0 100.0 0.07 4.0 3.15 (list reaper-pursuing-5.8))
+                    'roach 100.0 100.0 0.07 4.0 3.15 (list reaper-in-rng))
                    (should-fire-ready-shot-before-disengage?
                     'marine 100.0 100.0 0.08 5.0 3.15 (list zergling-pursuing-1.0))
                    (should-fire-ready-shot-before-disengage?
-                    'roach 100.0 100.0 0.06 4.0 3.15 (list stim-marine-5.8)))
-              "expected #t against Reaper/Zergling/Stim Bio pursuers")
+                    'roach 100.0 100.0 0.06 4.0 3.15 (list stim-marine-3.9))
+                   (not (should-fire-ready-shot-before-disengage?
+                         'roach 100.0 100.0 0.0 4.0 3.15 (list reaper-pursuing-5.8)))
+                   (not (should-fire-ready-shot-before-disengage?
+                         'roach 100.0 100.0 0.0 4.0 3.15 (list stim-marine-5.8))))
+              "expected #t for in-range pursuers and #f for out-of-range 5.8t > 4.0t anti-drip-feed guard")
 
   ;; T1c: Slower enemy outside unit-range (Thor speed 2.62 < 0.98 * 3.15) does NOT force turnaround shot
   (check-test "T1c: Slower enemy outside unit-range (enemy_speed < 0.98 * unit_speed) returns #f so unit outruns cleanly"

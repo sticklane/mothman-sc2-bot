@@ -2,7 +2,7 @@
 
 ;; =============================================================================
 ;; `lib/plan/worker-saturation-policy.rkt`
-;; Architecture Phase C2 (Loop 66) — Pure L2a Worker, Gas, Rally & MULE
+;; Architecture Phase C2 (Loop 66) -- Pure L2a Worker, Gas, Rally & MULE
 ;; Saturation Policy Leaf (L0-Only)
 ;;
 ;; Architectural Purity (Guard `9h`):
@@ -1820,15 +1820,17 @@
          #:saving-gas-cost [saving-gas 0]
          #:currently-pulled? [pulled? #f])
   (and (real? active-geysers) (>= active-geysers SC2-MIN-STARVED-PULL-ENTER-GEYSERS) ; pro-data: >=2 active geysers
-       (or (not (real? saving-gas)) (< saving-gas SC2-MIN-STARVED-TECH-PROTECT-GAS)) ; physics: protect >=150G tech saves
        (let ([cur-m (flmax 0.0 (exact->inexact (safe-real minerals 0.0)))]
              [cur-g (flmax 0.0 (exact->inexact (safe-real gas 0.0)))])
-         (if pulled?
-             (and (fl< cur-m (exact->inexact SC2-MIN-STARVED-PULL-STAY-MIN)) ; governor-param: stay pulled <185M
-                  (fl>= cur-g (exact->inexact SC2-MIN-STARVED-PULL-STAY-GAS))) ; governor-param: stay pulled >=195G
-             (and (fl< cur-m (exact->inexact SC2-MIN-STARVED-PULL-ENTER-MIN)) ; pro-data: enter <115M
-                  (fl>= cur-g (exact->inexact SC2-MIN-STARVED-PULL-ENTER-GAS)) ; pro-data: enter >=260G
-                  (fl>= cur-g (fl* SC2-MIN-STARVED-PULL-ENTER-RATIO (flmax 1.0 cur-m)))))))) ; pro-data: >=2.25x gas/min skew
+         (and (or (not (real? saving-gas))
+                  (< saving-gas SC2-MIN-STARVED-TECH-PROTECT-GAS) ; physics: protect >=150G tech saves until gas banked
+                  (fl>= cur-g (fl+ (exact->inexact saving-gas) 160.0))) ; physics: >= saving_gas + 160G surplus means mineral-bottlenecked
+              (if pulled?
+                  (and (fl< cur-m (exact->inexact SC2-MIN-STARVED-PULL-STAY-MIN)) ; governor-param: stay pulled <185M
+                       (fl>= cur-g (exact->inexact SC2-MIN-STARVED-PULL-STAY-GAS))) ; governor-param: stay pulled >=195G
+                  (and (fl< cur-m (exact->inexact SC2-MIN-STARVED-PULL-ENTER-MIN)) ; pro-data: enter <115M
+                       (fl>= cur-g (exact->inexact SC2-MIN-STARVED-PULL-ENTER-GAS)) ; pro-data: enter >=260G
+                       (fl>= cur-g (fl* SC2-MIN-STARVED-PULL-ENTER-RATIO (flmax 1.0 cur-m))))))))) ; pro-data: >=2.25x gas/min skew
 
 (define (mineral-starved-gas-target-harvesters
          active-geysers

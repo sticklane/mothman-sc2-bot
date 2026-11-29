@@ -156,7 +156,28 @@
   (check! (and (eq? (macro-brain-decision-saving-for dec-robobay) 'robotics-bay)
                (> des-w-robobay 4))
           (format "A6b. Live PMB saving for RoboticsBay (150G) at 95M/275G protects gas harvesters (sav=~a des-gas-w=~a)"
-                  (macro-brain-decision-saving-for dec-robobay) des-w-robobay)))
+                  (macro-brain-decision-saving-for dec-robobay) des-w-robobay))
+
+  ;; 5) Once surplus gas >= saving_gas + 160G (e.g. 95M / 420G saving for 200G Colossus), bottleneck is 100% minerals -> pull to 4!
+  (reset-macro-escrow-tracker!)
+  (define dec-colossus-420g
+    (step-priority-macro-brain
+     (make-macro-world-state
+      #:race 'Protoss #:enemy-race 'Terran #:frame 7200
+      #:minerals 95 #:gas 420 #:supply-used 72 #:supply-cap 86
+      #:workers 42 #:active-bases 2 #:gas-harvesters 12 #:mineral-harvesters 30
+      #:ready-building-counts (hasheq 'nexus 2 'pylon 6 'gateway 4 'warp-gate 4 'cybernetics-core 1
+                                      'robotics-facility 1 'robotics-bay 1 'assimilator 4)
+      #:total-building-counts (hasheq 'nexus 2 'pylon 6 'gateway 4 'warp-gate 4 'cybernetics-core 1
+                                      'robotics-facility 1 'robotics-bay 1 'assimilator 4)
+      #:unit-counts (hasheq 'probe 42 'stalker 8 'sentry 2 'immortal 2)
+      #:enemy-unit-counts (hasheq 'marine 18 'marauder 6)
+      #:open-facility-slots (hasheq 'townhall 2 'warp-gate 4 'robotics-facility 1)
+      #:army-supply 30)))
+  (define des-w-col-420g (hash-ref (macro-brain-decision-flow-demand dec-colossus-420g) 'desired-gas-workers 0))
+  (check! (= des-w-col-420g 4)
+          (format "A6c. Live PMB saving for Colossus (200G) at 95M/420G (>=360G surplus) pulls gas harvesters to 4 (got ~a)"
+                  des-w-col-420g)))
 
 ;; -----------------------------------------------------------------------------
 ;; Part A.3: Schmitt hysteresis + physical worker-saturation-policy transfer
@@ -527,8 +548,30 @@
   (check! (and (memq 'hellion sids-h5)
                (not (memq 'barracks sids-h5))
                (not (memq 'command-center sids-h5)))
-          (format "B11. TvT vs 12 Reapers lifts 4-Hellion cap & blocks 3rd Rax/CC while 4 < 0.65*12 (sched=~a)"
+          (format "B11. TvT vs 12 Reapers at <50G lifts 4-Hellion cap & blocks 3rd Rax/CC while 4 < 0.65*12 (sched=~a)"
                   sids-h5))
+
+  ;; Bare Factory + 2 Hellions + >=50G vs 12 Reapers attaches FactoryTechLab for Siege Tank #1 (no TVT_ZERO_TANK)!
+  (reset-macro-escrow-tracker!)
+  (define dec-reaper-ftl
+    (step-priority-macro-brain
+     (make-macro-world-state
+      #:race 'Terran #:enemy-race 'Terran #:frame 6200
+      #:minerals 120 #:gas 65 #:supply-used 42 #:supply-cap 54
+      #:workers 26 #:active-bases 2 #:gas-harvesters 6 #:mineral-harvesters 20
+      #:ready-building-counts (hasheq 'orbital-command 2 'supply-depot 4
+                                      'barracks 2 'barracks-reactor 1 'factory 1 'bunker 1 'refinery 2)
+      #:total-building-counts (hasheq 'orbital-command 2 'supply-depot 4
+                                      'barracks 2 'barracks-reactor 1 'factory 1 'bunker 1 'refinery 2)
+      #:unit-counts (hasheq 'scv 26 'marine 8 'hellion 2)
+      #:enemy-unit-counts (hasheq 'reaper 12)
+      #:open-facility-slots (hasheq 'townhall 2 'barracks 2 'factory 1)
+      #:army-supply 12 #:enemy-threat-supply 12 #:under-attack? #f)))
+  (define sids-ftl (macro-brain-decision-scheduled-ids dec-reaper-ftl))
+  (check! (and (memq 'factory-techlab sids-ftl)
+               (not (memq 'hellion sids-ftl)))
+          (format "B11b. TvT vs 12 Reapers w/ 2 Hellions & >=50G attaches FactoryTechLab for SiegeTank #1 (sched=~a)"
+                  sids-ftl))
 
   ;; Defensive Bunker #1 when bunkers == 0 and under-attack? vs >= 4 Reapers (ahead of unescorted CC)
   (reset-macro-escrow-tracker!)

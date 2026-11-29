@@ -5869,7 +5869,7 @@
     (and (<= total-townhalls-incl-pending 1)
          (not terran-1base-cc-lock-broken?)
          (not terran-early-reaper2-defer-oc-cc?)
-         (not (and raw-terran-anti-mass-reaper-deficit? (< minerals 600))) ; physics: hold unescorted CC <600M under mass Reapers
+         (not (and raw-terran-anti-mass-reaper-deficit? (or under-attack? (< army-supply 8)) (< minerals 600))) ; physics: hold 1-base CC2 <600M only under Reaper attack or <8 army supply
          (not active-1base-t3-rush-pending?)
          (or pvp-nat-escrow-committed? (not early-rush-override-active?))
          (not early-ling-rush-defense-active?)
@@ -5927,7 +5927,7 @@
          (>= workers 20)
          (not terran-1base-cc-lock-broken?)
          (not terran-early-reaper2-defer-oc-cc?)
-         (not (and raw-terran-anti-mass-reaper-deficit? (< minerals 600))) ; physics: hold unescorted CC <600M under mass Reapers
+         (not (and raw-terran-anti-mass-reaper-deficit? (or under-attack? (< army-supply 8)) (< minerals 600))) ; physics: hold 1-base CC2 <600M only under Reaper attack or <8 army supply
          (not terran-tvt-1base-tank-core-due?)
          (not (and l85-terran-ground-static-proxy? (< (u# 'siege-tank) 2)))
          (not under-attack?)
@@ -5948,7 +5948,7 @@
          (not zvz-hatchery-nonblocking-now?)
          (not terran-1base-cc-lock-broken?)
          (not terran-early-reaper2-defer-oc-cc?)
-         (not (and raw-terran-anti-mass-reaper-deficit? (< minerals 600))) ; physics: hold unescorted CC <600M under mass Reapers
+         (not (and raw-terran-anti-mass-reaper-deficit? (or under-attack? (< army-supply 8)) (< minerals 600))) ; physics: hold 1-base CC2 <600M only under Reaper attack or <8 army supply
          (not (and ws-natural-blocked? (not (eq? race 'Zerg)) (< minerals 350)))
          (not terran-tvt-1base-tank-core-due?)
          (not under-attack?)
@@ -5967,7 +5967,7 @@
          (< minerals 400)))
   (define midgame-1base-natural-due?
     (and (>= workers 18) ; pro-data: require >=18 workers before 910.0 1-base CC/Nexus escrow
-         (not (and raw-terran-anti-mass-reaper-deficit? (< minerals 600))) ; physics: hold unescorted CC <600M under mass Reapers
+         (not (and raw-terran-anti-mass-reaper-deficit? (or under-attack? (< army-supply 8)) (< minerals 600))) ; physics: hold 1-base CC2 <600M only under Reaper attack or <8 army supply
          (not (and l85-terran-ground-static-proxy? (< (u# 'siege-tank) 2)))
          (or late-1base-commit-expand-due?
              (and (or l85-tvp-post-hold-expand-ok? l85-protoss-post-hold-expand-ok?)
@@ -6750,6 +6750,9 @@
                            (or (>= enemy-reaper-cnt 3)
                                (>= (- enemy-ground-combat-cnt enemy-reaper-cnt) 4)))
                       (and (= (tb# 'factory) 0) (>= enemy-reaper-cnt 2)))))))
+  (define terran-anti-reaper-factl1-ready?
+    (and terran-anti-mass-reaper-active? (rb? 'factory) (= (tb# 'factory-techlab) 0) (>= (u# 'hellion) 2) (>= gas 50)
+         (or terran-early-tvt-mass-reaper-stabilized? (>= (tb# 'bunker) 1)))) ; physics: unlock TechLab #1 after 2 Hellions + 50G
   (define terran-rush-survival-hellion-due?
     (and terran-early-ground-rush-survival-due?
          (rb? 'factory)
@@ -6757,6 +6760,7 @@
          (< (u# 'hellion)
             (cond [terran-pure-ling-flood-reactor-mode? 8]
                   [(and (eq? enemy-race 'Terran) (= (tb# 'factory-techlab) 0) (< enemy-reaper-cnt 3)) 1]
+                  [terran-anti-reaper-factl1-ready? 2] ; pro-data: pause bare-Factory Hellion #3 so TechLab #1 attaches
                   [else 4]))
          (>= supply-left 2)))
   (define enemy-early-protoss-rush-cnt (eu#sum 'zealot 'stalker 'adept))
@@ -6848,6 +6852,7 @@
                   (and l85-tvp-proxy-viking-due? (eq? nsym 'viking-fighter))
                   (and l85-tvp-proxy-factl-due? (eq? nsym 'factory-techlab))
                   (and l85-terran-ground-static-proxy-tank-due? (eq? nsym 'siege-tank))
+                  (and terran-anti-reaper-factl1-ready? (eq? nsym 'factory-techlab))
                   (and terran-anti-mass-reaper-active? (rb? 'factory-techlab) (eq? nsym 'siege-tank))
                   (and terran-anti-mass-reaper-active? (rb? 'barracks-techlab) (eq? nsym 'marauder))
                   (and l85-tvp-proxy-cyclone-due? (eq? nsym 'cyclone))
@@ -7996,7 +8001,8 @@
          (>= (tb# 'barracks) 1)
          (not terran-1base-cc-lock-broken?)
          (not terran-early-reaper2-defer-oc-cc?)
-         (not (and terran-anti-mass-reaper-active? (< minerals 600))) ; physics: hold unescorted CC <600M under mass Reapers
+         (not (and terran-anti-mass-reaper-active? (< minerals 600) ; physics: hold 2nd CC only under attack or <8 army supply or 0 bunkers
+                   (or under-attack? (< army-supply 8) (= (tb# 'bunker) 0))))
          (not terran-tvt-1base-tank-core-due?)
          (not (and l85-terran-ground-static-proxy? (< (u# 'siege-tank) 2)))
          (not under-attack?)
@@ -8143,7 +8149,7 @@
   (define terran-mass-reaper-hold-bare-fac?
     (and terran-anti-mass-reaper-active?
          (<= (rb# 'factory) 1) ; physics: lone ready Factory cannot build TechLab and Hellion simultaneously
-         (or (< gas 150) (< (u# 'hellion) 2)))) ; physics: TechLab(25G)+Tank(125G)=150G and >=2 Hellion screen
+         (or (< gas 50) (< (u# 'hellion) 2)))) ; physics: TechLab(25G)+25G buffer (mines 90G during 18s build) and >=2 Hellions
   (define terran-factory-techlab-due?
     (and (eq? race 'Terran)
          (not terran-early-tvt-mass-reaper-defer-tech?)
@@ -12153,10 +12159,18 @@
                   642.0) ; governor-param: outrank 3rd Rax/CC while preserving 160M Hellion+Marine bundle
           #:esc? (and (>= gas 125) ; physics: Siege Tank 125G cost
                       (or (>= (u# 'hellion) 2) (>= minerals 200) (>= enemy-reaper-cnt 6)))) ; pro-data: anti-Reaper Tank escrow gate
+    (reg! 'factory-techlab (and terran-anti-mass-reaper-active?
+                                (rb? 'factory)
+                                (= (tb# 'factory-techlab) 0)
+                                (slot-open? 'factory)
+                                (>= (u# 'hellion) 2) ; pro-data: attach FactoryTechLab after 2 Hellions for Siege Tank #1
+                                (>= gas 50)) ; physics: 50M/25G TechLab + 25G buffer
+          #:band 'b2a #:u 742.0 #:esc? (>= minerals 50)) ; governor-param: outrank Hellion #3 so Tank #1 unlocks
     (reg! 'hellion (or terran-rush-survival-hellion-due?
                        (and terran-anti-mass-reaper-active?
                             (rb? 'factory)
                             (slot-open? 'factory)
+                            (not (and (= (tb# 'factory-techlab) 0) (>= (u# 'hellion) 2) (>= gas 50))) ; physics: yield bare Factory to TechLab
                             (>= supply-left 2))) ; physics: Hellion 2-supply cost
           #:band 'b2a
           #:u (cond [early-ling-rush-defense-active? 970.0]
@@ -12623,16 +12637,17 @@
                   (min 2 (max 1 active-bases)) 0))))
   (define step-forge-cap (if (or (< active-bases 3) enemy-air-dominant? (< army-supply 30)) 1 2))
   (define (step-terran-reaper-defer-tech? s #:include-ground-rush? [inc-gr? #t])
-    (or (and terran-anti-mass-reaper-active?
-             (or (memq s '(engineering-bay armory))
-                 (and terran-mass-reaper-hold-bare-fac? (eq? s 'factory-techlab))))
-        (and (or (and inc-gr? terran-early-ground-rush-survival-due? (>= enemy-reaper-cnt 3))
-                 terran-early-tvt-mass-reaper-defer-tech?)
-             (or (memq s '(engineering-bay factory-techlab barracks-techlab armory))
-                 (and terran-early-tvt-mass-reaper-defer-tech?
-                      (or (and (eq? s 'factory) (>= (tb# 'factory) 1))
-                          (and (eq? s 'barracks-reactor)
-                               (not (and terran-rush-survival-rax-reactor-due? (>= minerals 150)))))))))) ; physics: Reactor(50M) + reserve
+    (and (not (and terran-anti-reaper-factl1-ready? (eq? s 'factory-techlab)))
+         (or (and terran-anti-mass-reaper-active?
+                  (or (memq s '(engineering-bay armory))
+                      (and terran-mass-reaper-hold-bare-fac? (eq? s 'factory-techlab))))
+             (and (or (and inc-gr? terran-early-ground-rush-survival-due? (>= enemy-reaper-cnt 3))
+                      terran-early-tvt-mass-reaper-defer-tech?)
+                  (or (memq s '(engineering-bay factory-techlab barracks-techlab armory))
+                      (and terran-early-tvt-mass-reaper-defer-tech?
+                           (or (and (eq? s 'factory) (>= (tb# 'factory) 1))
+                               (and (eq? s 'barracks-reactor)
+                                    (not (and terran-rush-survival-rax-reactor-due? (>= minerals 150))))))))))) ; physics: Reactor(50M) + reserve
   (define (step-shared-defer-blocked? s)
     (or (zerg-zvz-heavy-roach-deferred-sym? s)
         (terran-early-reaper2-deferred-sym? s)
@@ -13170,8 +13185,9 @@
                 (and terran-block-premature-ghost-academy? (eq? csym 'ghost-academy))
                 (and terran-tvt-defer-4th-cc? (eq? csym 'command-center))
              (and terran-anti-mass-reaper-active?
-                  (< minerals 600) ; physics: 600M surplus bank floor before unescorted CommandCenter
-                  (>= total-townhalls-incl-pending 1) ; physics: preserve 0-TownHall emergency rebuild
+                  (< minerals 600) ; physics: 600M surplus bank floor before unescorted 3rd+ CommandCenter
+                  (or (>= total-townhalls-incl-pending 2)
+                      (and (= total-townhalls-incl-pending 1) (or under-attack? (< army-supply 8) (= (tb# 'bunker) 0)))) ; physics: unlock 2nd CC once stabilized
                   (eq? csym 'command-center))
                 (early-ling-rush-suppressed-sym? csym)
                 (protoss-early-breach-suppressed-sym? csym)) #f]
@@ -15953,8 +15969,9 @@
              (and (eq? race 'Protoss) (eq? csym 'robotics-bay) (= active-bases 2) (not protoss-2base-robo-bay-timing-ok?) (< minerals 500)) ; governor-param: 2-base RoboBay mineral gate
              (and terran-tvt-defer-4th-cc? (eq? csym 'command-center))
              (and terran-anti-mass-reaper-active?
-                  (< minerals 600) ; physics: 600M surplus bank floor before unescorted CommandCenter
-                  (>= total-townhalls-incl-pending 1) ; physics: preserve 0-TownHall emergency rebuild
+                  (< minerals 600) ; physics: 600M surplus bank floor before unescorted 3rd+ CommandCenter
+                  (or (>= total-townhalls-incl-pending 2)
+                      (and (= total-townhalls-incl-pending 1) (or under-attack? (< army-supply 8) (= (tb# 'bunker) 0)))) ; physics: unlock 2nd CC once stabilized
                   (eq? csym 'command-center))
              (and (memq csym '(nexus command-center)) (>= total-townhalls-incl-pending 3) (< minerals 1000) ; governor-param: 3+ base concurrent expand gate
                   (or (> pending-townhalls-cnt 0)
@@ -16084,6 +16101,7 @@
          [(reaper) (not terran-suppress-reaper-now?)]
          [(hellion)
           (and (not terran-tvt-no-hellion-wm?)
+               (not (and terran-anti-mass-reaper-active? (= (tb# 'factory-techlab) 0) (>= (u# 'hellion) 2) (>= gas 50))) ; physics: yield bare Factory to TechLab
                (or (not (or (eq? enemy-race 'Terran) (and (rb? 'factory-techlab) (< (u# 'siege-tank) 4))))
                    (ucap? 'hellion
                           (if terran-anti-mass-reaper-active?
@@ -16616,7 +16634,7 @@
                       #:saving-gas-cost pmb-saving-gas-cost
                       #:currently-pulled? prev-pmb-gas-pull?)]
                     [need-more-gas-geysers? #f])]
-      [(and (>= pmb-saving-gas-cost 150) (> pmb-active-geysers 0)) ; physics: >=150G tech/unit save never pulls gas workers
+      [(and (>= pmb-saving-gas-cost 150) (< gas (+ pmb-saving-gas-cost 160)) (> pmb-active-geysers 0)) ; physics: >=150G save protects gas workers until +160G surplus banked
        (struct-copy escrow-flow-report raw-final-flow-report
                     [desired-gas-workers
                      (min pmb-max-geyser-slots
@@ -16806,7 +16824,8 @@
         (and terran-anti-mass-reaper-active?
              (< minerals 600) ; physics: 600M surplus bank floor under mass Reapers
              (or (and (eq? gsym 'barracks) (>= (tb# 'barracks) 2)) ; pro-data: suppress naked 3rd+ Rax BO escrow
-                 (and (eq? gsym 'command-center) (>= total-townhalls-incl-pending 1)))) ; physics: suppress unescorted CC BO escrow
+                 (and (eq? gsym 'command-center)
+                      (or (>= total-townhalls-incl-pending 2) under-attack? (< army-supply 8))))) ; physics: hold 2nd CC only under attack or <8 army supply
         (and (eq? gsym 'barracks)
              (or terran-rax-hard-cap-reached? (and terran-tvt-rax-cap-for-tanks? (>= (tb# 'barracks) 2))))
         (and (memq gsym '(hatchery nexus command-center))
@@ -16816,6 +16835,7 @@
                  (and (hash? open-facility-slots) (>= active-bases 2) (not (eq? race 'Zerg))
                       (< army-supply (if (eq? race 'Protoss) 14 10)) (< rem-min 550)))) ; governor-param: 2-base expansion army guard
         (and (eq? race 'Terran) (eq? gsym 'factory-techlab)
+             (not (and terran-anti-mass-reaper-active? (= (tb# 'factory-techlab) 0) (>= (u# 'hellion) 2) (>= gas 50))) ; physics: allow TechLab #1 for SiegeTank vs Reapers
              (or under-attack? (> enemy-threat-supply 0) (< army-supply 12) early-proxy-marauder-rush-active?))
         (step-zerg-2base-t15-blocked? gsym)
         (and protoss-aa-priority-active?
