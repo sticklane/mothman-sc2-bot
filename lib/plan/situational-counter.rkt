@@ -229,9 +229,28 @@
          (+ (dyn-int (hash-ref obs 'mineral-harvesters 0) 0)
             (dyn-int (hash-ref obs 'vespene-harvesters 0) 0))]
         [else 20]))
-    (define est-enemy-workers (dyn-int (hash-ref obs 'estimated-enemy-workers 20) 20))
-    (define enemy-bases (dyn-int (hash-ref obs 'enemy-known-bases 1) 1))
-    (define wall-sealed? (dyn-bool (hash-ref obs 'opponent-walled? #t) #t))
+    (define default-est-enemy-workers (max 12 our-workers))
+    (define est-enemy-workers
+      (cond
+        [(hash-has-key? obs 'estimated-enemy-workers)
+         (dyn-int (hash-ref obs 'estimated-enemy-workers default-est-enemy-workers) default-est-enemy-workers)]
+        [(hash-has-key? obs 'owm-est-workers)
+         (dyn-int (hash-ref obs 'owm-est-workers default-est-enemy-workers) default-est-enemy-workers)]
+        [else default-est-enemy-workers]))
+    (define enemy-bases
+      (cond
+        [(hash-has-key? obs 'enemy-known-bases)
+         (dyn-int (hash-ref obs 'enemy-known-bases 1) 1)]
+        [(hash-has-key? obs 'owm-est-bases)
+         (dyn-int (hash-ref obs 'owm-est-bases 1) 1)]
+        [else 1]))
+    (define wall-sealed?
+      (cond
+        [(hash-has-key? obs 'opponent-walled?)
+         (dyn-bool (hash-ref obs 'opponent-walled? #t) #t)]
+        [(hash-has-key? obs 'enemy-wall-open?)
+         (not (dyn-bool (hash-ref obs 'enemy-wall-open? #f) #f))]
+        [else #t]))
     (define enemy-wall-count (dyn-int (hash-ref obs 'opponent-wall-building-count 2) 2))
     (define proxy-flag? (dyn-bool (hash-ref obs 'proxy-detected? #f) #f))
     (define trapped? (dyn-bool (hash-ref obs 'our-army-trapped? #f) #f))
@@ -299,6 +318,7 @@
  (struct-out ability-catalog-entry)
  (struct-out upgrade-catalog-entry)
  (struct-out unit-counter-entry)
+ (struct-out phase-matrix-entry)
  (struct-out situational-counter-plan)
  ALL-OPERATIONAL-SITUATIONS
  ;; Catalogs
@@ -309,12 +329,15 @@
  COMPLETE-UNIT-COUNTER-LIST
  COMPLETE-UNIT-COUNTER-MATRIX
  COMPLETE-STRUCTURE-COUNTER-MATRIX
+ PRO-PHASE-COUNTER-TABLE
+ PRO-SITUATION-OVERRIDES
  ;; Selectors & Evaluators
  loop->game-phase
  matchup-key
  lookup-ability-entry
  lookup-upgrade-entry
  lookup-unit-counter-entry
+ lookup-phase-matrix-entry
  lookup-situational-counter-matrix
  situational-unit-weight
  evaluate-situational-unit-weights

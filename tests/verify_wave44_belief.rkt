@@ -180,11 +180,11 @@
              (>= (cand-u p-5140062-tempest-sg1-escrow 'stargate) 885.0)
              (not (memq 'stalker (macro-brain-decision-scheduled-ids p-5140062-tempest-sg1-escrow)))
              (not (memq 'void-ray (macro-brain-decision-scheduled-ids p-5140062-tempest-vr-blink-sg2)))
-             (not (not (memq 'carrier (macro-brain-decision-scheduled-ids p-5140062-tempest-vr-blink-sg2))))
+             (not (not (memq 'tempest (macro-brain-decision-scheduled-ids p-5140062-tempest-vr-blink-sg2))))
              (not (not (memq 'stargate (macro-brain-decision-scheduled-ids p-5140062-tempest-vr-blink-sg2))))
              (not (not (memq 'blink (macro-brain-decision-scheduled-ids p-5140062-tempest-vr-blink-sg2))))
              (>= (cand-u p-5140062-tempest-vr-blink-sg2 'blink) 848.0))
-        (format "L44-P0-2a(5) #5140062 Anti-Tempest MUST escrow SG#1@115G(u>=885) & cap VoidRay<=2 into Carrier+SG#2+Blink(u>=848): sg1=~a(u=~a,sc=~s) combo=~s(bu=~a)"
+        (format "L44-P0-2a(5) #5140062 Anti-Tempest MUST escrow SG#1@115G(u>=885) & cap VoidRay<=2 into Tempest+SG#2+Blink(u>=848): sg1=~a(u=~a,sc=~s) combo=~s(bu=~a)"
                 (macro-brain-decision-saving-for p-5140062-tempest-sg1-escrow)
                 (cand-u p-5140062-tempest-sg1-escrow 'stargate)
                 (macro-brain-decision-scheduled-ids p-5140062-tempest-sg1-escrow)

@@ -34,12 +34,12 @@
     (pro-bo-goal 'morph    'orbital-command          2 26 'barracks         178.0) ;; 2:58
     (pro-bo-goal 'build    'starport                 1 28 'factory          158.6) ;; 2:39
     (pro-bo-goal 'build    'factory-techlab          1 30 'factory          195.0) ;; 3:15
-    (pro-bo-goal 'build    'barracks                 2 32 'barracks         217.1) ;; 3:37
-    (pro-bo-goal 'build    'barracks-techlab         1 34 'barracks         242.0) ;; 4:02
-    (pro-bo-goal 'build    'barracks                 3 38 'barracks         275.0) ;; 4:35
+    (pro-bo-goal 'build    'barracks                 2 32 'barracks         208.0) ;; 3:28
+    (pro-bo-goal 'build    'barracks-techlab         1 34 'barracks         228.0) ;; 3:48
+    (pro-bo-goal 'research 'stimpack                 1 36 'barracks-techlab 245.0) ;; 4:05 (Pro TvP Stim timing!)
+    (pro-bo-goal 'build    'barracks                 3 40 'barracks         275.0) ;; 4:35
     (pro-bo-goal 'build    'engineering-bay          1 42 'barracks         284.3) ;; 4:44
     (pro-bo-goal 'build    'refinery                 3 44 'factory          290.0) ;; 4:50 (Pro Gas #3 @ 34w)
-    (pro-bo-goal 'research 'stimpack                 1 46 'barracks-techlab 308.0) ;; 5:08
     (pro-bo-goal 'build    'starport-reactor         1 48 'starport         313.3) ;; 5:13
     ;; 50-100 +1 Bio, 3rd CC, Ghost Academy, 4th CC & 5-Rax Macro
     (pro-bo-goal 'research 'terran-infantry-weapons-1 1 50 'engineering-bay 327.5) ;; 5:28
@@ -76,8 +76,8 @@
     (pro-unit-timing 'siege-tank  4 84 354.8 'factory-techlab)) ;; 5:55
    ;; Empirical pro upgrade start -> complete timings (Faster LotV sec)
    (list
+    (pro-upgrade-timing 'stimpack                  245.0 345.0  42 'barracks-techlab) ;; 4:05 -> 5:45
     (pro-upgrade-timing 'banshee-cloak             259.1 338.1  49 'starport-techlab) ;; 4:19 -> 5:38
-    (pro-upgrade-timing 'stimpack                  308.0 408.0  65 'barracks-techlab) ;; 5:08 -> 6:48
     (pro-upgrade-timing 'terran-infantry-weapons-1 327.5 441.5  68 'engineering-bay)  ;; 5:28 -> 7:22
     (pro-upgrade-timing 'combat-shield             356.5 435.5  70 'barracks-techlab) ;; 5:57 -> 7:16
     (pro-upgrade-timing 'concussive-shells         367.9 410.9  88 'barracks-techlab) ;; 6:08 -> 6:51

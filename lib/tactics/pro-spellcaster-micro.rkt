@@ -633,6 +633,17 @@
         (hash-set! disruptor-nova-ready-table claims ht)
         ht)))
 
+(define oracle-rev-retreat-table : (HashTable spell-claims (HashTable Integer (Vector Integer Float Float)))
+  ((inst make-weak-hasheq spell-claims (HashTable Integer (Vector Integer Float Float)))))
+
+(: get-oracle-rev-retreat-table (-> spell-claims (HashTable Integer (Vector Integer Float Float))))
+(define (get-oracle-rev-retreat-table claims)
+  (or (hash-ref oracle-rev-retreat-table claims (lambda () #f))
+      (let ([ht : (HashTable Integer (Vector Integer Float Float))
+                  ((inst make-hasheqv Integer (Vector Integer Float Float)))])
+        (hash-set! oracle-rev-retreat-table claims ht)
+        ht)))
+
 ;; SC2 4.10 (`Base75689`) lacks 5.0.14-only abilities such as Microbial Shroud (`4111`):
 ;; when live ResponseData is loaded, require the ability to be explicitly present and `#t`.
 (: live-ability-explicitly-present? (-> Integer Boolean))
@@ -5096,7 +5107,7 @@
    (->* ((Listof Any) (Listof Any) (Listof Any) (Listof Any)
          spell-claims Integer (Listof Any) (Listof Any) (Listof Any) (Listof Any)
          Boolean Float Float Float Float Float Float (Listof (Pairof Real Real)) (Listof Integer))
-        (Symbol #:perception Any)
+        (Symbol #:perception Any #:owm-tech-entropy Real)
         (Listof spell-directive)))
 (define (run-protoss-spellcaster-micro
          caster-units friendly-hts ally-units enemy-units
@@ -5105,7 +5116,8 @@
          home-x home-y natural-x natural-y enemy-base-x enemy-base-y
          choke-points exclude-tags
          [carrier-mode-arg 'auto]
-         #:perception [fp #f])
+         #:perception [fp #f]
+         #:owm-tech-entropy [owm-tech-entropy 0.0])
   (define all-enemies (if (null? enemy-buildings) enemy-units (append enemy-units enemy-buildings)))
   (define all-allies (if (null? ally-buildings) ally-units (append ally-units ally-buildings)))
   (parameterize ([current-spell-fp-ctx
@@ -5296,6 +5308,19 @@
   ;; Phase A: Per-unit primary spell actions (`sentry`, `high-templar` Storm/Feedback, `oracle`)
   (define sentry-gs-ht (get-sentry-gs-table claims))
   (define disruptor-nova-ht (get-disruptor-nova-ready-table claims))
+  (define oracle-rev-ht (get-oracle-rev-retreat-table claims))
+  (define high-tech-entropy? : Boolean (>= (real->double-flonum owm-tech-entropy) 0.85))
+  (define own-ready-nexuses : (Listof Any)
+    (for/list : (Listof Any)
+              ([b (in-list ally-buildings)]
+               #:when (and (hash? b)
+                           (eq? (uh-type b) 'nexus)
+                           (>= (safe-fl (dyn-hash-ref b 'build-progress 1.0) 1.0) 0.99)))
+      b))
+  (define under-home-nexus-attack? : Boolean
+    (and (pair? own-ready-nexuses)
+         (for/or : Boolean ([nx (in-list own-ready-nexuses)])
+           (any-unit-within? enemy-units (uh-x nx) (uh-y nx) 22.0 unit-combat-relevant?))))
   (define disruptor-nova-cd-frames : Integer
     (sc2-spell-cooldown-frames 'purification-nova 480))
   (define-values (dirs-rev used-tags)
@@ -5368,6 +5393,10 @@
                     (let* ([scout-window? (and (>= current-frame 4480) (<= current-frame 7000))]
                            [no-recent-phoenix?
                             (> (- current-frame (spell-claims-last-hallucination-phoenix-frame claims)) 900)]
+                           [entropy-phoenix-ready?
+                            (and high-tech-entropy?
+                                 (> (- current-frame (spell-claims-last-hallucination-phoenix-frame claims))
+                                    (SC2-SECONDS->FRAMES 25.0)))]
                            [enemy-combat-16?
                             (any-unit-within? enemy-units ux uy 16.0
                                               (lambda ([e : Any])
@@ -5390,6 +5419,10 @@
                                   (>= en 125.0))
                               (spell-claim-unit?! claims 'hallucination-archon tag current-frame 24 #:caster-tag tag))
                          (spell-directive tag 'sentry 'hallucination-archon 'none 0 ux uy 'sentry-hallucination-archon-tank)]
+                        [(and entropy-phoenix-ready?
+                              (not enemy-combat-18?))
+                         (set-spell-claims-last-hallucination-phoenix-frame! claims current-frame)
+                         (spell-directive tag 'sentry 'hallucination-phoenix 'none 0 ux uy 'sentry-owm-entropy-hallucination-scout)]
                         [(and scout-window?
                               no-recent-phoenix?
                               (not enemy-combat-18?))
@@ -5597,7 +5630,7 @@
                                               (for/or : Boolean ([e (in-list cl)])
                                                 (and (not (uh-has-buff? e 'oracle-revelation))
                                                      (memq (uh-type e)
-                                                           '(siege-tank-sieged colossus disruptor high-templar ghost immortal tempest liberator-ag lurker lurker-mp))
+                                                           '(siege-tank-sieged colossus disruptor high-templar ghost immortal tempest liberator-ag lurker lurker-mp corruptor viper brood-lord broodlord))
                                                      #t)))
                                             (define ht-near?
                                               (any-unit-within? friendly-hts cx cy 16.0 (lambda ([_h : Any]) #t)))
@@ -5624,8 +5657,39 @@
                                                        ORACLE-REVELATION-CLAIM-RADIUS current-frame ORACLE-REVELATION-CLAIM-TTL)
                                   (spell-directive tag 'oracle 'oracle-revelation 'point 0 rx ry
                                                    'oracle-revelation-army)))))))
+              (define post-rev-retreat-dir : (Option spell-directive)
+                (and (not rev-dir)
+                     (not beam-on?)
+                     (let ([rec (hash-ref oracle-rev-ht tag (lambda () #f))])
+                       (and rec
+                            (let* ([rf (vector-ref rec 0)]
+                                   [rx (vector-ref rec 1)]
+                                   [ry (vector-ref rec 2)]
+                                   [dt (- current-frame rf)]
+                                   [d-rev (dist2 ux uy rx ry)])
+                              (and (>= dt 1)
+                                   (<= dt (SC2-SECONDS->FRAMES 1.07))
+                                   (<= d-rev 12.0) ; physics: 12.0t post-Revelation stand-off outside Abduct/AA
+                                   (let* ([vx0 (- ux rx)]
+                                          [vy0 (- uy ry)]
+                                          [vn0 (flsqrt (+ (* vx0 vx0) (* vy0 vy0)))]
+                                          [hx0 (- home-x rx)]
+                                          [hy0 (- home-y ry)]
+                                          [hn0 (max 0.01 (flsqrt (+ (* hx0 hx0) (* hy0 hy0))))]
+                                          [ax (if (> vn0 0.25) (/ vx0 vn0) (/ hx0 hn0))]
+                                          [ay (if (> vn0 0.25) (/ vy0 vn0) (/ hy0 hn0))]
+                                          [px (clamp-coord (+ rx (* 12.5 ax)))]
+                                          [py (clamp-coord (+ ry (* 12.5 ay)))])
+                                     (spell-directive tag 'oracle 'move 'kite 0 px py
+                                                      'oracle-post-revelation-retreat-12t))))))))
               (cond
-                [rev-dir rev-dir]
+                [rev-dir
+                 (hash-set! oracle-rev-ht tag
+                            (vector current-frame
+                                    (spell-directive-target-x rev-dir)
+                                    (spell-directive-target-y rev-dir)))
+                 rev-dir]
+                [post-rev-retreat-dir post-rev-retreat-dir]
                 ;; When Pulsar Beam is ON: ONLY permit OFF after >= 60f minimum dwell.
                 ;; Hold Pulsar Beam ON while near a visible enemy TownHall (`beam-enemy-th-near-22?`)
                 ;; so fogged mineral-line workers (`> 8.0t`) NEVER trigger premature beam-off!
@@ -5827,16 +5891,89 @@
                                               [wx (clamp-coord (+ bx0 rox))]
                                               [wy (clamp-coord (+ by0 roy))])
                                          (and (safe-site? wx wy) (cons wx wy))))]
-                                 [chosen (or mineral-trap-pt choke-pt default-pt)])
-                            (and chosen
-                                 (not (memv 2505 (uh-order-ids u)))
-                                 (= (spell-unit-claim-count claims 'oracle-stasis-cd tag current-frame) 0)
-                                 (spell-claim-point?! claims 'stasis-ward (car chosen) (cdr chosen)
-                                                      STASIS-WARD-CLAIM-RADIUS current-frame STASIS-WARD-CLAIM-TTL)
-                                 (begin
-                                   (spell-claim-unit?! claims 'oracle-stasis-cd tag current-frame 20 #:caster-tag tag)
-                                   (spell-directive tag 'oracle 'stasis-ward 'point 0
-                                                    (car chosen) (cdr chosen) 'oracle-stasis-ward))))))])]
+                                 [proactive-home-macro? : Boolean
+                                  (and (>= (length own-ready-nexuses) 2)
+                                       (not under-home-nexus-attack?)
+                                       (not save-for-pulsar-raid?)
+                                       (not aa-in-lethal-range?)
+                                       (not under-fire-low-sh?)
+                                       (= ew-14 0)
+                                       (not (any-unit-within? enemy-units ux uy 18.0 unit-combat-relevant?))
+                                       (for/or : Boolean ([nx (in-list own-ready-nexuses)])
+                                         (<= (dist2 ux uy (uh-x nx) (uh-y nx)) 34.0)))]
+                                 [proactive-unwarded-site : (Option (Pairof Float Float))
+                                  (and proactive-home-macro?
+                                       (let* ([third-site : (Listof (Pairof Float Float))
+                                               (if (>= (length own-ready-nexuses) 3)
+                                                   (let* ([nx3
+                                                           (for/fold ([bn : Any (car own-ready-nexuses)]
+                                                                      [bd : Float -1.0]
+                                                                      #:result bn)
+                                                                     ([nx (in-list own-ready-nexuses)])
+                                                             (define d (dist2 home-x home-y (uh-x nx) (uh-y nx)))
+                                                             (if (> d bd) (values nx d) (values bn bd)))]
+                                                          [n3x (uh-x nx3)]
+                                                          [n3y (uh-y nx3)]
+                                                          [vdx (- enemy-base-x n3x)]
+                                                          [vdy (- enemy-base-y n3y)]
+                                                          [vd (max 0.01 (flsqrt (+ (* vdx vdx) (* vdy vdy))))])
+                                                     (list (cons (clamp-coord (+ n3x (* 3.2 (/ vdx vd))))
+                                                                 (clamp-coord (+ n3y (* 3.2 (/ vdy vd)))))))
+                                                   '())]
+                                              [choke-site : (Pairof Float Float)
+                                               (if (pair? choke-points)
+                                                   (cons (safe-fl (car (car choke-points)) natural-x)
+                                                         (safe-fl (cdr (car choke-points)) natural-y))
+                                                   (let* ([vdx (- enemy-base-x natural-x)]
+                                                          [vdy (- enemy-base-y natural-y)]
+                                                          [vd (max 0.01 (flsqrt (+ (* vdx vdx) (* vdy vdy))))])
+                                                     (cons (clamp-coord (+ natural-x (* 5.5 (/ vdx vd))))
+                                                           (clamp-coord (+ natural-y (* 5.5 (/ vdy vd)))))))]
+                                              [sites (append third-site (list choke-site))])
+                                         (for/or : (Option (Pairof Float Float)) ([st (in-list sites)])
+                                           (define sx0 (car st))
+                                           (define sy0 (cdr st))
+                                           (and (not (any-unit-within?
+                                                      all-allies sx0 sy0 7.0
+                                                      (lambda ([a : Any])
+                                                        (and (memq (uh-type a) '(oracle-stasis-trap stasis-ward)) #t))))
+                                                (not (spell-point-claimed? claims 'stasis-ward sx0 sy0 STASIS-WARD-CLAIM-RADIUS current-frame))
+                                                st))))]
+                                 [proactive-cast-pt : (Option (Pairof Float Float))
+                                  (and proactive-unwarded-site
+                                       (let* ([sx0 (car proactive-unwarded-site)]
+                                              [sy0 (cdr proactive-unwarded-site)])
+                                         (and (<= (dist2 ux uy sx0 sy0) 6.5)
+                                              (let* ([rot (modulo (quotient (max 0 current-frame) 16) 4)]
+                                                     [ox (case rot [(0) 0.0] [(1) 1.6] [(2) -1.6] [else 0.0])]
+                                                     [oy (case rot [(0) 0.0] [(1) 0.0] [(2) 0.0] [else 1.6])]
+                                                     [wx (clamp-coord (+ sx0 ox))]
+                                                     [wy (clamp-coord (+ sy0 oy))])
+                                                (cond
+                                                  [(safe-site? sx0 sy0) (cons sx0 sy0)]
+                                                  [(safe-site? wx wy) (cons wx wy)]
+                                                  [else #f])))))]
+                                 [chosen
+                                  (if proactive-home-macro?
+                                      (or mineral-trap-pt proactive-cast-pt choke-pt)
+                                      (or mineral-trap-pt choke-pt default-pt))])
+                            (cond
+                              [(and chosen
+                                    (not (memv 2505 (uh-order-ids u)))
+                                    (= (spell-unit-claim-count claims 'oracle-stasis-cd tag current-frame) 0)
+                                    (spell-claim-point?! claims 'stasis-ward (car chosen) (cdr chosen)
+                                                         STASIS-WARD-CLAIM-RADIUS current-frame STASIS-WARD-CLAIM-TTL))
+                               (spell-claim-unit?! claims 'oracle-stasis-cd tag current-frame 20 #:caster-tag tag)
+                               (spell-directive tag 'oracle 'stasis-ward 'point 0
+                                                (car chosen) (cdr chosen) 'oracle-stasis-ward)]
+                              [(and proactive-unwarded-site
+                                    (> (dist2 ux uy (car proactive-unwarded-site) (cdr proactive-unwarded-site)) 6.5)
+                                    (not (memv 2505 (uh-order-ids u))))
+                               (spell-directive tag 'oracle 'move 'move 0
+                                                (car proactive-unwarded-site)
+                                                (cdr proactive-unwarded-site)
+                                                'oracle-route-proactive-stasis-ward)]
+                              [else #f]))))])]
 
              ;; --- PHOENIX (Graviton Beam 173/176) ---
              [(phoenix)
@@ -6074,7 +6211,8 @@
          #:choke-points (Listof (Pairof Real Real))
          #:exclude-tags (Listof Integer)
          #:carrier-mode Symbol
-         #:perception Any)
+         #:perception Any
+         #:owm-tech-entropy Real)
         (Listof spell-directive)))
 (define (plan-protoss-spellcaster-micro
          ally-units enemy-units
@@ -6094,7 +6232,8 @@
          #:choke-points [choke-points '()]
          #:exclude-tags [exclude-tags '()]
          #:carrier-mode [carrier-mode 'auto]
-         #:perception [fp #f])
+         #:perception [fp #f]
+         #:owm-tech-entropy [owm-tech-entropy 0.0])
   (define-values (casters friendly-hts)
     (for/fold ([cs : (Listof Any) '()]
                [hts : (Listof Any) '()]
@@ -6115,7 +6254,8 @@
        ally-buildings enemy-buildings effects researched-upgrades psi-storm-researched?
        home-x home-y natural-x natural-y enemy-base-x enemy-base-y
        choke-points exclude-tags carrier-mode
-       #:perception fp)))
+       #:perception fp
+       #:owm-tech-entropy owm-tech-entropy)))
 
 ;; -----------------------------------------------------------------------------
 ;; 9. Unified Multi-Race Spellcaster Entrypoints
@@ -6148,7 +6288,8 @@
          #:choke-points (Listof (Pairof Real Real))
          #:exclude-tags (Listof Integer)
          #:carrier-mode Symbol
-         #:perception Any)
+         #:perception Any
+         #:owm-tech-entropy Real)
         (Listof spell-directive)))
 (define (step-pro-spellcaster-micro!
          ally-units enemy-units
@@ -6175,7 +6316,8 @@
          #:choke-points [choke-points '()]
          #:exclude-tags [exclude-tags '()]
          #:carrier-mode [carrier-mode 'auto]
-         #:perception [fp #f])
+         #:perception [fp #f]
+         #:owm-tech-entropy [owm-tech-entropy 0.0])
   (prune-spell-claims! claims current-frame)
   (define-values (z-casters t-casters t-scvs dmg-units p-casters p-hts)
     (for/fold ([zs : (Listof Any) '()]
@@ -6249,7 +6391,8 @@
                  ally-buildings enemy-buildings effects researched-upgrades psi-storm-researched?
                  home-x home-y natural-x natural-y enemy-base-x enemy-base-y
                  choke-points exclude-tags carrier-mode
-                 #:perception fp)))))
+                 #:perception fp
+                 #:owm-tech-entropy owm-tech-entropy)))))
        (cond
          [(and (null? z-dirs) (null? t-dirs)) p-dirs]
          [(and (null? t-dirs) (null? p-dirs)) z-dirs]
@@ -6282,7 +6425,8 @@
          #:choke-points (Listof (Pairof Real Real))
          #:exclude-tags (Listof Integer)
          #:carrier-mode Symbol
-         #:perception Any)
+         #:perception Any
+         #:owm-tech-entropy Real)
         (Listof (Listof Any))))
 (define (step-pro-spellcaster-sexps!
          ally-units enemy-units
@@ -6309,7 +6453,8 @@
          #:choke-points [choke-points '()]
          #:exclude-tags [exclude-tags '()]
          #:carrier-mode [carrier-mode 'auto]
-         #:perception [fp #f])
+         #:perception [fp #f]
+         #:owm-tech-entropy [owm-tech-entropy 0.0])
   (map spell-directive->sexp
        (step-pro-spellcaster-micro!
         ally-units enemy-units
@@ -6336,7 +6481,8 @@
         #:inject-queen-tags inject-queen-tags
         #:choke-points choke-points
         #:exclude-tags exclude-tags
-        #:perception fp)))
+        #:perception fp
+        #:owm-tech-entropy owm-tech-entropy)))
 
 ;; -----------------------------------------------------------------------------
 ;; 9. L38-P0-1a / 1b: DT ShadowStride PF Snipe & Burrowed Widow Mine Helpers

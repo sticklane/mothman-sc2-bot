@@ -50,7 +50,8 @@
     (pro-bo-goal 'build    'infestation-pit        1 90 'lair              440.0) ;; 7:20
     (pro-bo-goal 'morph    'hive                   1 98 'infestation-pit   470.0) ;; 7:50
     (pro-bo-goal 'expand   'hatchery               5 106 'lair             485.0) ;; 8:05 (5th Base Macro!)
-    (pro-bo-goal 'research 'adaptive-talons        1 112 'hive             515.0)) ;; 8:35
+    (pro-bo-goal 'research 'adaptive-talons        1 112 'hive             515.0) ;; 8:35
+    (pro-bo-goal 'research 'seismic-spines         1 116 'hive             525.0)) ;; 8:45 (10t Lurker range vs Tempest/Colossus!)
    ;; Empirical pro 4+ base macro supply checkpoints: (minute . (workers . army-supply))
    '((1 . (15.0 .  2.0))
      (2 . (20.0 .  2.0))
@@ -79,7 +80,8 @@
     (pro-upgrade-timing 'zerg-ground-armor-1    341.0 455.0 78 'evolution-chamber) ;; 5:41 -> 7:35
     (pro-upgrade-timing 'glial-reconstitution   341.7 420.7 86 'roach-warren)      ;; 5:42 -> 7:01
     (pro-upgrade-timing 'zerg-missile-weapons-1 365.6 479.6 94 'evolution-chamber) ;; 6:06 -> 8:00
-    (pro-upgrade-timing 'grooved-spines         388.8 438.8 96 'hydralisk-den))))    ;; 6:29 -> 7:19
+    (pro-upgrade-timing 'grooved-spines         388.8 438.8 96 'hydralisk-den)     ;; 6:29 -> 7:19
+    (pro-upgrade-timing 'seismic-spines         525.0 582.0 116 'lurker-den))))     ;; 8:45 -> 9:42
 
 ;; Full 1..8+ min pro unit composition benchmarks (ZvP) covering core, harass, drops & casters.
 (: ZvP-UNIT-BENCHMARKS (Listof pro-unit-timing))

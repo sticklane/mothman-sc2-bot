@@ -15,8 +15,11 @@
          racket/math
          racket/set
          (only-in "../sc2-game-constants.rkt"
+                  SC2-SECONDS->FRAMES
                   sc2-canonical-unit-sym
-                  sc2-supply-cost))
+                  sc2-supply-cost)
+         (only-in "staging-groups.rkt"
+                  compute-active-mining-spine-anchor))
 
 (provide
  (struct-out combat-pos-ctx)
@@ -25,6 +28,9 @@
  compute-front-to-back-advance-pt
  compute-caster-rear-leash-pt
  compute-zerg-surround-wing-pt
+ compute-ling-bane-two-corridor-flank-pt
+ compute-pre-contact-splash-arc-pt
+ plan-fractional-siege-leapfrog
  zerg-uphill-ramp-hold-pt
  all-race-uphill-ramp-hold-pt
  compute-highground-tank-hold-pt
@@ -234,7 +240,10 @@
          #:map-width [map-w 200.0]
          #:map-height [map-h 200.0]
          #:enemy-fallback-x [efx 100.0]
-         #:enemy-fallback-y [efy 100.0])
+         #:enemy-fallback-y [efy 100.0]
+         #:mining-frontier-anchor [mining-frontier-anchor #f]
+         #:ally-ths [ally-ths '()]
+         #:mineral-patches [mineral-patches '()])
   (define mw (flmax 64.0 (fl->safe map-w 200.0)))
   (define mh (flmax 64.0 (fl->safe map-h 200.0)))
 
@@ -567,9 +576,69 @@
                                      [uy (rec-y u 0.0)])
                                  (or (fl> (rec-weapon-cooldown u) 0.0)
                                      (for/or ([ev (in-list e-vecs)])
-                                       (fl<= (dist2d-fl ux uy (vector-ref ev 0) (vector-ref ev 1)) 6.5))))))
+                                       (fl<= (dist2d-fl ux uy (vector-ref ev 0) (vector-ref ev 1)) 6.5)))))) ; physics: 6.5t melee contact radius
           (cons (rec-x u 0.0) (rec-y u 0.0)))))
 
+  (define enemy-detector-pts
+    (for/fold ([acc '()])
+              ([e (in-list (or enemy-units '()))]
+               #:when (and (rec-xy? e) (not (rec-snapshot? e))))
+      (define canon (rec-canon-sym e))
+      (if (memq canon '(observer observer-siege-mode overseer overseer-siege-mode raven
+                        missile-turret photon-cannon spore-crawler))
+          (cons (cons (rec-x e efx) (rec-y e efy)) acc)
+          acc)))
+
+  (define-values (lurker-cnt lurker-sx lurker-sy ling-bane-sup ling-bane-list light-splash-list)
+    (for/fold ([lc 0] [lsx 0.0] [lsy 0.0] [lbs 0.0] [lbl '()] [lsl '()])
+              ([u (in-list (or combat-units '()))]
+               #:when (rec-xy? u))
+      (define raw (rec-raw-sym u))
+      (define canon (sc2-canonical-unit-sym raw))
+      (define ux (rec-x u 0.0))
+      (define uy (rec-y u 0.0))
+      (define d-ec (dist2d-fl ux uy ecx ecy))
+      (define near-f? (or (= ecnt 0) (fl<= d-ec 26.0)))
+      (define is-lurk?
+        ;; Only burrowed Lurkers anchor a firing spine arc for rear-leashed Vipers;
+        ;; mobile unburrowed Lurkers cannot shoot and must not pull Vipers past frontline units.
+        (and near-f?
+             (or (memq raw '(lurker-burrowed lurker-mp-burrowed))
+                 (and (eq? canon 'lurker)
+                      (hash? u)
+                      (or (eq? (hash-ref u 'burrowed #f) #t)
+                          (eq? (hash-ref u 'is-burrowed #f) #t))))))
+      (define is-lb? (and (memq canon '(zergling baneling)) #t))
+      (define lb-unit-sup (if (memq canon '(zergling baneling)) 0.5 0.0))
+      (define is-light-sp?
+        (and (> ecnt 0)
+             (fl>= d-ec 3.5)
+             (fl<= d-ec 14.0)
+             (memq canon '(marine zergling zealot adept hydralisk reaper ghost sentry))))
+      (values (if is-lurk? (add1 lc) lc)
+              (if is-lurk? (fl+ lsx ux) lsx)
+              (if is-lurk? (fl+ lsy uy) lsy)
+              (if is-lb? (fl+ lbs lb-unit-sup) lbs)
+              (if (and is-lb? (> ecnt 0) (fl>= d-ec 5.5) (fl<= d-ec 19.0)) (cons u lbl) lbl)
+              (if is-light-sp? (cons u lsl) lsl))))
+
+  (define lurker-cx (if (> lurker-cnt 0) (fl/ lurker-sx (exact->inexact lurker-cnt)) acx))
+  (define lurker-cy (if (> lurker-cnt 0) (fl/ lurker-sy (exact->inexact lurker-cnt)) acy))
+  (define ling-bane-slot-ht
+    (if (and (fl>= ling-bane-sup 24.0) (>= (length ling-bane-list) 6))
+        (build-lateral-slot-table ling-bane-list ecx ecy perp-ux perp-uy)
+        (hasheqv)))
+  (define light-splash-slot-ht
+    (if (>= (length light-splash-list) 3)
+        (build-lateral-slot-table light-splash-list ecx ecy perp-ux perp-uy)
+        (hasheqv)))
+
+  (define ctx-spine-pt
+    (compute-active-mining-spine-anchor
+     ally-ths ecx ecy
+     #:mineral-patches mineral-patches
+     #:explicit-anchor mining-frontier-anchor
+     #:fallback-pt #f))
   (define ctx-out
     (combat-pos-ctx
      ecnt ecx ecy fwd-ux fwd-uy perp-ux perp-uy
@@ -590,7 +659,15 @@
                      'blocked-back-row-set blocked-back-row-set
                      'all-elev-enemies all-elev-enemies
                      'ally-has-all-race-breaker? has-all-race-breaker?
-                     'engaged-melee-pts engaged-melee-pts))
+                     'engaged-melee-pts engaged-melee-pts
+                     'enemy-detector-pts enemy-detector-pts
+                     'lurker-cnt lurker-cnt
+                     'lurker-cx lurker-cx
+                     'lurker-cy lurker-cy
+                     'ling-bane-supply ling-bane-sup
+                     'ling-bane-slot-ht ling-bane-slot-ht
+                     'light-splash-slot-ht light-splash-slot-ht
+                     'mining-spine-anchor ctx-spine-pt))
   ctx-out)
 
 ;; True when a friendly melee unit within `max-r` (e.g. `14.0t`) of `(ux, uy)`
@@ -744,6 +821,8 @@
             (or (memq raw-sym '(lurker-burrowed lurker-mp-burrowed infestor-burrowed))
                 (eq? (hash-ref u 'burrowed #f) #t)
                 (eq? (hash-ref u 'is-burrowed #f) #t))))
+     (define ex-meta (pos-ctx-extra pos-ctx))
+     (define lurk-cnt (if (hash? ex-meta) (hash-ref ex-meta 'lurker-cnt 0) 0))
      (define-values (anchor-cnt bcx bcy)
        (cond
          [(memq sym TERRAN-CASTER-SYMS)
@@ -762,6 +841,11 @@
               (values (combat-pos-ctx-p-core-cnt pos-ctx)
                       (combat-pos-ctx-p-core-cx pos-ctx)
                       (combat-pos-ctx-p-core-cy pos-ctx)))]
+         [(and (eq? sym 'viper) (>= lurk-cnt 2) (hash? ex-meta))
+          ;; Tether Vipers 2.5t behind the Lurker arc when >= 2 Lurkers anchor the front
+          (values lurk-cnt
+                  (hash-ref ex-meta 'lurker-cx 0.0)
+                  (hash-ref ex-meta 'lurker-cy 0.0))]
          [(and (not burrowed?) (memq sym ZERG-CASTER-SYMS))
           (if (>= (combat-pos-ctx-z-front-cnt pos-ctx) 2)
               (values (combat-pos-ctx-z-front-cnt pos-ctx)
@@ -796,6 +880,30 @@
            (define fuy (fl/ dy dn))
            (define caster-proj (fl+ (fl* (fl- ux bcx) fux) (fl* (fl- uy bcy) fuy)))
            (define d-enemy (dist2d-fl ux uy ecx ecy))
+           (define ghost-cloaked-emp-lead?
+             (and (eq? sym 'ghost)
+                  (hash? u)
+                  (fl>= d-enemy 7.0)
+                  (fl<= d-enemy 13.5)
+                  (fl>= (fl->safe (hash-ref u 'energy 0.0) 0.0) 75.0)
+                  (let ([clk (hash-ref u 'cloak #f)]
+                        [bs (hash-ref u 'buffs '())])
+                    (and (not (eqv? clk 2))
+                         (not (eq? clk 'cloaked-detected))
+                         (or (eq? (hash-ref u 'cloaked? #f) #t)
+                             (eq? (hash-ref u 'cloaked #f) #t)
+                             (memv clk '(1 3))
+                             (memq clk '(cloaked cloaked-allied))
+                             (and (list? bs)
+                                  (ormap (lambda (b)
+                                           (or (eq? b 'ghost-cloak)
+                                               (eq? b 'personal-cloaking)
+                                               (eq? b 'cloaked)
+                                               (eqv? b 8)))
+                                         bs)))))
+                  (let ([dets (if (hash? ex-meta) (hash-ref ex-meta 'enemy-detector-pts '()) '())])
+                    (not (for/or ([dp (in-list dets)])
+                           (fl<= (dist2d-fl ux uy (car dp) (cdr dp)) 11.5))))))
            (define tol
              (fl->safe (or max-ahead-tol
                            (cond
@@ -803,12 +911,16 @@
                              [(memq sym '(raven high-templar disruptor infestor viper)) -0.5]
                              [(eq? sym 'colossus) 0.0]
                              [(memq sym '(sentry lurker lurker-mp)) 0.2]
+                             [ghost-cloaked-emp-lead?
+                              (if (fl>= (fl->safe (hash-ref u 'energy 0.0) 0.0) 125.0) 3.5 3.0)]
                              [else 1.0]))
                        0.5))
+           (define eff-rdist
+             (if (and (eq? sym 'viper) (>= lurk-cnt 2)) 2.5 rear-dist))
            (define rdist
              (if (eq? sym 'medivac)
-                 (clamp-fl (fl->safe rear-dist 3.8) 3.0 4.5)
-                 (clamp-fl (fl->safe rear-dist 2.5) 2.0 3.5)))
+                 (clamp-fl (fl->safe eff-rdist 3.8) 3.0 4.5) ; physics: 3.0-4.5t Medivac rear tether behind Bio
+                 (clamp-fl (fl->safe eff-rdist 2.5) 2.0 3.5)))
            (define lx (clamp-fl (fl- bcx (fl* rdist fux)) 4.0 (fl- (combat-pos-ctx-map-w pos-ctx) 4.0)))
            (define ly (clamp-fl (fl- bcy (fl* rdist fuy)) 4.0 (fl- (combat-pos-ctx-map-h pos-ctx) 4.0)))
            (define needs-leash?
@@ -835,7 +947,13 @@
                          (and (fl> caster-proj tol)
                               (or (fl> d-enemy 11.5)
                                   (fl< s-en 50.0)))))]
-               [(memq sym '(infestor viper))
+               [(eq? sym 'viper)
+                (if (>= lurk-cnt 2)
+                    (or (fl> caster-proj tol)
+                        (fl> (dist2d-fl ux uy lx ly) 3.5))
+                    (and (fl> caster-proj tol)
+                         (fl> d-enemy 6.5)))]
+               [(eq? sym 'infestor)
                 (and (fl> caster-proj tol)
                      (fl> d-enemy 6.5))]
                [(eq? sym 'colossus)
@@ -1279,16 +1397,19 @@
 ;; Returns `(values ax ay)` or `(values #f #f)` when already within `1.2t` of slot.
 
 (define (compute-defensive-pre-arc-pt pos-ctx u
-                                      #:anchor-x anchor-x
-                                      #:anchor-y anchor-y
-                                      #:facing-x facing-x
-                                      #:facing-y facing-y
+                                      #:anchor-x [anchor-x #f]
+                                      #:anchor-y [anchor-y #f]
+                                      #:facing-x [facing-x #f]
+                                      #:facing-y [facing-y #f]
                                       #:arc-radius [arc-r 6.5]
                                       #:slot-index [slot-idx #f]
                                       #:slot-total [slot-tot #f]
                                       #:map-width [mw-arg #f]
                                       #:map-height [mh-arg #f]
-                                      #:pathable? [pathable? #f])
+                                      #:pathable? [pathable? #f]
+                                      #:mining-frontier-anchor [mining-frontier-anchor #f]
+                                      #:ally-ths [ally-ths '()]
+                                      #:mineral-patches [mineral-patches '()])
   (cond
     [(not (and (hash? u) (rec-xy? u)))
      (values #f #f)]
@@ -1297,10 +1418,63 @@
      (define uid (rec-id u))
      (define ux (rec-x u 0.0))
      (define uy (rec-y u 0.0))
-     (define ax0 (fl->safe anchor-x ux))
-     (define ay0 (fl->safe anchor-y uy))
-     (define fx0 (fl->safe facing-x (fl+ ax0 10.0)))
-     (define fy0 (fl->safe facing-y ay0))
+     (define raw-fx
+       (cond
+         [(and (real? facing-x) (not (nan? facing-x)) (not (infinite? facing-x)))
+          (exact->inexact facing-x)]
+         [(and (combat-pos-ctx? pos-ctx) (> (combat-pos-ctx-enemy-cnt pos-ctx) 0))
+          (combat-pos-ctx-enemy-cx pos-ctx)]
+         [else #f]))
+     (define raw-fy
+       (cond
+         [(and (real? facing-y) (not (nan? facing-y)) (not (infinite? facing-y)))
+          (exact->inexact facing-y)]
+         [(and (combat-pos-ctx? pos-ctx) (> (combat-pos-ctx-enemy-cnt pos-ctx) 0))
+          (combat-pos-ctx-enemy-cy pos-ctx)]
+         [else #f]))
+     (define spine-pt
+       (or (compute-active-mining-spine-anchor
+            ally-ths (or raw-fx (fl+ ux 10.0)) (or raw-fy uy)
+            #:mineral-patches mineral-patches
+            #:explicit-anchor mining-frontier-anchor
+            #:fallback-pt #f)
+           (let ([ex-m (pos-ctx-extra pos-ctx)])
+             (and (hash? ex-m) (hash-ref ex-m 'mining-spine-anchor #f)))))
+     (define has-explicit-anchor-xy?
+       (and (real? anchor-x) (not (nan? anchor-x)) (not (infinite? anchor-x))
+            (real? anchor-y) (not (nan? anchor-y)) (not (infinite? anchor-y))))
+     (define anchor-on-depleted-home?
+       (and has-explicit-anchor-xy?
+            spine-pt
+            (list? ally-ths)
+            (>= (length ally-ths) 3)
+            (let* ([eax (exact->inexact anchor-x)]
+                   [eay (exact->inexact anchor-y)]
+                   [efx (or raw-fx (fl+ eax 10.0))]
+                   [efy (or raw-fy eay)]
+                   [valid-ths (filter rec-xy? ally-ths)]
+                   [sorted-home
+                    (sort valid-ths
+                          (lambda (a b)
+                            (fl> (dist2d-fl (rec-x a 0.0) (rec-y a 0.0) efx efy)
+                                 (dist2d-fl (rec-x b 0.0) (rec-y b 0.0) efx efy))))]
+                   [home-two (if (>= (length sorted-home) 2) (take sorted-home 2) sorted-home)])
+              (and (fl> (dist2d-fl eax eay (car spine-pt) (cdr spine-pt)) 16.0)
+                   (ormap (lambda (th)
+                            (fl<= (dist2d-fl eax eay (rec-x th 0.0) (rec-y th 0.0)) 14.0))
+                          home-two)))))
+     (define ax0
+       (cond
+         [(and spine-pt (or (not has-explicit-anchor-xy?) anchor-on-depleted-home?))
+          (car spine-pt)]
+         [else (fl->safe anchor-x ux)]))
+     (define ay0
+       (cond
+         [(and spine-pt (or (not has-explicit-anchor-xy?) anchor-on-depleted-home?))
+          (cdr spine-pt)]
+         [else (fl->safe anchor-y uy)]))
+     (define fx0 (or raw-fx (fl+ ax0 10.0)))
+     (define fy0 (or raw-fy ay0))
      (define dx (fl- fx0 ax0))
      (define dy (fl- fy0 ay0))
      (define dn (flmax 0.1 (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
@@ -1580,3 +1754,250 @@
             (list (list 'cast-spell (rec-id ready-oc) 'scanner-sweep ux uy))
             '())]
        [else '()])]))
+
+
+;; =============================================================================
+;; 6. Pre-Contact Splash Micro-Arc (`<= 11.0t`, `3.0t` `attack-pos` slots, Marauders in front)
+;; =============================================================================
+(define (compute-pre-contact-splash-arc-pt pos-ctx u target-x target-y weapon-range)
+  (cond
+    [(or (not (combat-pos-ctx? pos-ctx))
+         (= (combat-pos-ctx-enemy-cnt pos-ctx) 0)
+         (null? (combat-pos-ctx-enemy-splash-pts pos-ctx)))
+     (values #f #f)]
+    [else
+     (define sym (rec-canon-sym u))
+     (define uid (rec-id u))
+     (define ex-meta (pos-ctx-extra pos-ctx))
+     (define slot-ht (and (hash? ex-meta) (hash-ref ex-meta 'light-splash-slot-ht #f)))
+     (define slot (and (hash? slot-ht) (hash-ref slot-ht uid #f)))
+     (cond
+       [(or (not (memq sym '(marine zergling zealot adept hydralisk reaper ghost sentry)))
+            (not (pair? slot)))
+        (values #f #f)]
+       [else
+        (define ux (rec-x u 0.0))
+        (define uy (rec-y u 0.0))
+        (define min-splash-d
+          (for/fold ([md 9999.0]) ([sp (in-list (combat-pos-ctx-enemy-splash-pts pos-ctx))])
+            (flmin md (dist2d-fl ux uy (car sp) (cdr sp)))))
+        (define-values (ecx ecy fux fuy pux puy) (compute-local-cluster-axis pos-ctx ux uy))
+        (define ftx (fl->safe target-x ecx))
+        (define fty (fl->safe target-y ecy))
+        (define d-tgt (dist2d-fl ux uy ftx fty))
+        (define wr (fl->safe weapon-range 5.0))
+        (define wcd (if (hash? u) (fl->safe (hash-ref u 'weapon-cooldown (hash-ref u 'weapon_cooldown 0.0)) 0.0) 0.0))
+        (define ready-in-range? (and (fl<= d-tgt (fl+ wr 0.25)) (fl<= wcd 0.08)))
+        (cond
+          [(or (fl> min-splash-d 11.0)
+               (fl< min-splash-d 4.2)
+               ready-in-range?)
+           (values #f #f)]
+          [else
+           (define idx (car slot))
+           (define tot (max 1 (cdr slot)))
+           (define mid (fl* 0.5 (exact->inexact (- tot 1))))
+           ;; 3.0t spacing per slot along perpendicular axis + checkerboard depth behind Marauders/Hellbats
+           (define lat-target (clamp-fl (fl* 3.0 (fl- (exact->inexact idx) mid)) -12.0 12.0))
+           (define cur-lat (fl+ (fl* (fl- ux ecx) pux) (fl* (fl- uy ecy) puy)))
+           (if (fl< (flabs (fl- cur-lat lat-target)) 1.1)
+               (values #f #f)
+               (let* ([has-t-front? (and (memq sym '(marine ghost reaper))
+                                         (>= (combat-pos-ctx-t-front-cnt pos-ctx) 1))]
+                      [anchor-x (if has-t-front?
+                                    (fl- (combat-pos-ctx-t-front-cx pos-ctx) (fl* 1.6 fux))
+                                    (fl- ecx (fl* (flmax (fl+ wr 1.0) (fl- min-splash-d 1.0)) fux)))]
+                      [anchor-y (if has-t-front?
+                                    (fl- (combat-pos-ctx-t-front-cy pos-ctx) (fl* 1.6 fuy))
+                                    (fl- ecy (fl* (flmax (fl+ wr 1.0) (fl- min-splash-d 1.0)) fuy)))]
+                      [depth-stagger (if (odd? idx) -1.5 0.0)]
+                      [ax (clamp-fl (fl+ anchor-x (fl+ (fl* depth-stagger fux) (fl* lat-target pux)))
+                                    4.0 (fl- (combat-pos-ctx-map-w pos-ctx) 4.0))]
+                      [ay (clamp-fl (fl+ anchor-y (fl+ (fl* depth-stagger fuy) (fl* lat-target puy)))
+                                    4.0 (fl- (combat-pos-ctx-map-h pos-ctx) 4.0))])
+                 (values ax ay)))])])]))
+
+;; =============================================================================
+;; 7. 2-Corridor Ling-Bane Flank Split (`>= 24` supply -> `65%` primary / `35%` `>= 60 deg` flank)
+;; =============================================================================
+(define (compute-ling-bane-two-corridor-flank-pt pos-ctx u enemy-units
+                                                 #:pathable? [pathable? #f])
+  (cond
+    [(or (not (combat-pos-ctx? pos-ctx))
+         (= (combat-pos-ctx-enemy-cnt pos-ctx) 0))
+     (values #f #f #f)]
+    [else
+     (define sym (rec-canon-sym u))
+     (define uid (rec-id u))
+     (define ex-meta (pos-ctx-extra pos-ctx))
+     (define lb-sup (if (hash? ex-meta) (hash-ref ex-meta 'ling-bane-supply 0.0) 0.0))
+     (define slot-ht (and (hash? ex-meta) (hash-ref ex-meta 'ling-bane-slot-ht #f)))
+     (define slot (and (hash? slot-ht) (hash-ref slot-ht uid #f)))
+     (cond
+       [(or (not (memq sym '(zergling baneling)))
+            (fl< lb-sup 24.0)
+            (not (pair? slot)))
+        (values #f #f #f)]
+       [else
+        (define ux (rec-x u 0.0))
+        (define uy (rec-y u 0.0))
+        (define ecx (combat-pos-ctx-enemy-cx pos-ctx))
+        (define ecy (combat-pos-ctx-enemy-cy pos-ctx))
+        (define d-ec (dist2d-fl ux uy ecx ecy))
+        (define close-interceptor?
+          (for/or ([e (in-list (or enemy-units '()))]
+                   #:when (and (rec-xy? e) (not (rec-snapshot? e))))
+            (fl<= (dist2d-fl ux uy (rec-x e 9999.0) (rec-y e 9999.0)) 4.8)))
+        (cond
+          [(or (fl< d-ec 6.5) (fl> d-ec 18.5) close-interceptor?)
+           (values #f #f #f)]
+          [else
+           (define idx (car slot))
+           (define tot (max 1 (cdr slot)))
+           (define split-idx (max 1 (inexact->exact (round (* 0.65 tot)))))
+           ;; Approach vector FROM enemy TO our army `(-fwd-ux, -fwd-uy)`
+           (define bax (fl- (combat-pos-ctx-fwd-ux pos-ctx)))
+           (define bay (fl- (combat-pos-ctx-fwd-uy pos-ctx)))
+           (define mw (combat-pos-ctx-map-w pos-ctx))
+           (define mh (combat-pos-ctx-map-h pos-ctx))
+           (define r-approach (flmax 5.5 (fl- d-ec 2.5)))
+           (define (pt-at-deg deg)
+             (define rad (fl* deg (fl/ pi 180.0)))
+             (define ca (flcos rad))
+             (define sa (flsin rad))
+             (define rx (fl- (fl* bax ca) (fl* bay sa)))
+             (define ry (fl+ (fl* bax sa) (fl* bay ca)))
+             (cons (clamp-fl (fl+ ecx (fl* r-approach rx)) 4.0 (fl- mw 4.0))
+                   (clamp-fl (fl+ ecy (fl* r-approach ry)) 4.0 (fl- mh 4.0))))
+           (define (ok-pt? pt)
+             (or (not (procedure? pathable?))
+                 (pathable? (car pt) (cdr pt))))
+           ;; Primary 65% corridor at -15 deg; Secondary 35% flank at +55 deg (70 deg separation >= 60 deg!)
+           ;; or -75 deg if +55 deg is blocked by terrain/walls.
+           (define chosen-pt
+             (if (< idx split-idx)
+                 (let ([p0 (pt-at-deg -15.0)])
+                   (and (ok-pt? p0) p0))
+                 (let ([f1 (pt-at-deg 55.0)]
+                       [f2 (pt-at-deg -75.0)])
+                   (cond
+                     [(ok-pt? f1) f1]
+                     [(ok-pt? f2) f2]
+                     [else #f]))))
+           (if chosen-pt
+               (values (car chosen-pt) (cdr chosen-pt) #f)
+               (values #f #f #f))])])]))
+
+;; =============================================================================
+;; 8. General Fractional Siege Leapfrog Controller (Siege Tanks `2/3` & Lurkers `1/2`)
+;; =============================================================================
+;; Returns a hash mapping `unit-tag -> directive`:
+;;   - `'hold-sieged`                 : stay sieged/burrowed (or siege/burrow now to cover!)
+;;   - `'unsiege`                     : unsiege/unburrow rear unit on cadence while front covers
+;;   - `(cons 'step-forward (cons x y))` : mobile rear unit steps `+step-dist` ahead of front anchor
+(define (plan-fractional-siege-leapfrog
+         units target-x target-y frame
+         #:sieged-pred sieged-pred
+         #:anchor-fraction [anchor-fraction (/ 2.0 3.0)]
+         #:step-dist [step-dist 4.5]
+         #:min-leapfrog-dist [min-lf-d 10.0]
+         #:max-leapfrog-dist [max-lf-d 22.0]
+         #:cadence-frames [cadence-frames (SC2-SECONDS->FRAMES 4.0)]
+         #:defending-home? [defending-home? #f]
+         #:outnumbered? [outnumbered? #f]
+         #:map-width [map-w 200.0]
+         #:map-height [map-h 200.0]
+         #:state-ht [state-ht #f])
+  (define valid
+    (filter (lambda (u) (and (hash? u) (> (rec-id u) 0) (rec-xy? u)))
+            (or units '())))
+  (define n (length valid))
+  (cond
+    [(or (< n 2) defending-home? outnumbered?)
+     (hasheqv)]
+    [else
+     (define mw (flmax 64.0 (fl->safe map-w 200.0)))
+     (define mh (flmax 64.0 (fl->safe map-h 200.0)))
+     (define ftx (fl->safe target-x 100.0))
+     (define fty (fl->safe target-y 100.0))
+     (define nf (exact->inexact n))
+     (define gcx (fl/ (for/fold ([s 0.0]) ([u (in-list valid)]) (fl+ s (rec-x u ftx))) nf))
+     (define gcy (fl/ (for/fold ([s 0.0]) ([u (in-list valid)]) (fl+ s (rec-y u fty))) nf))
+     ;; Require cohesive local siege battery (filter stragglers > 20t from centroid)
+     (define local-units
+       (filter (lambda (u) (fl<= (dist2d-fl (rec-x u gcx) (rec-y u gcy) gcx gcy) 20.0)) valid))
+     (define ln (length local-units))
+     (define d-group (dist2d-fl gcx gcy ftx fty))
+     (cond
+       [(or (< ln 2)
+            (fl< d-group (exact->inexact min-lf-d))
+            (fl> d-group (exact->inexact max-lf-d)))
+        (hasheqv)]
+       [else
+        (define dx (fl- ftx gcx))
+        (define dy (fl- fty gcy))
+        (define dn (flmax 0.1 (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
+        (define fux (fl/ dx dn))
+        (define fuy (fl/ dy dn))
+        (define pux (fl- fuy))
+        (define puy fux)
+        (define (u-proj u)
+          (fl+ (fl* (fl- (rec-x u gcx) gcx) fux)
+               (fl* (fl- (rec-y u gcy) gcy) fuy)))
+        ;; Sort from rearmost (smallest projection) to forwardmost (largest projection)
+        (define sorted-rear-first
+          (sort local-units
+                (lambda (a b)
+                  (define pa (u-proj a))
+                  (define pb (u-proj b))
+                  (if (fl= pa pb) (< (rec-id a) (rec-id b)) (fl< pa pb)))))
+        (define raw-anchors (inexact->exact (ceiling (* (exact->inexact anchor-fraction) ln))))
+        (define anchor-cnt
+          (if (= ln 2)
+              1
+              (max 1 (min (- ln 1) raw-anchors))))
+        (define mover-cnt (max 1 (- ln anchor-cnt)))
+        (define movers (take sorted-rear-first mover-cnt))
+        (define anchors (drop sorted-rear-first mover-cnt))
+        (define sieged-total
+          (for/sum ([u (in-list local-units)])
+            (if (sieged-pred u) 1 0)))
+        (define front-anchor-proj
+          (for/fold ([mp -9999.0]) ([a (in-list anchors)])
+            (flmax mp (u-proj a))))
+        (define cad (max 16 (if (exact-integer? cadence-frames) cadence-frames 90)))
+        (define unsiege-ready?
+          (if (hash? state-ht)
+              (let ([last-f (hash-ref state-ht 'last-leapfrog-unsiege-frame -9999)])
+                (or (< frame last-f) (>= (- frame last-f) cad)))
+              #t))
+        (define out (make-hasheqv))
+        (for ([a (in-list anchors)])
+          (hash-set! out (rec-id a) 'hold-sieged))
+        (define fstep (exact->inexact step-dist))
+        (define stamped-unsiege? #f)
+        (for ([m (in-list movers)])
+          (define mid (rec-id m))
+          (define mx (rec-x m gcx))
+          (define my (rec-y m gcy))
+          (define mproj (u-proj m))
+          (define mlat (fl+ (fl* (fl- mx gcx) pux) (fl* (fl- my gcy) puy)))
+          (define tgt-proj (fl+ front-anchor-proj fstep))
+          (define lx (clamp-fl (fl+ gcx (fl+ (fl* tgt-proj fux) (fl* mlat pux))) 4.0 (fl- mw 4.0)))
+          (define ly (clamp-fl (fl+ gcy (fl+ (fl* tgt-proj fuy) (fl* mlat puy))) 4.0 (fl- mh 4.0)))
+          (cond
+            [(sieged-pred m)
+             ;; Only unsiege rear movers once >= anchor-cnt cover units are ALREADY sieged and cadence permits!
+             (if (and (>= sieged-total anchor-cnt) unsiege-ready?)
+                 (begin
+                   (when (and (hash? state-ht) (not stamped-unsiege?))
+                     (set! stamped-unsiege? #t)
+                     (hash-set! state-ht 'last-leapfrog-unsiege-frame frame))
+                   (hash-set! out mid 'unsiege))
+                 (hash-set! out mid 'hold-sieged))]
+            [else
+             ;; Mobile mover advances +step-dist past front anchor, then re-sieges as new front!
+             (if (fl< mproj (fl+ front-anchor-proj (fl* 0.65 fstep)))
+                 (hash-set! out mid (cons 'step-forward (cons lx ly)))
+                 (hash-set! out mid 'hold-sieged))]))
+        out])]))

@@ -1207,7 +1207,7 @@
                    #:enemy-units (list (hash 'id 901 'type 'probe 'x 110.0 'y 110.0 'hp 20 'shields 20))))
   (define cid-xc-scouted (cheese-build-spec-id (rt-cheese-active-spec rt-xc-rnd)))
   (check-test "l84c-11c-mothman-xc-vs-random-fast-f0-and-rescout-random-advantage"
-              (and (eq? cid-xc-f0 'tvz-proxy-2rax-bunker)
+              (and (eq? cid-xc-f0 'tvr-1base-111-reaper-cyclone)
                    (not (not (memq cid-xc-scouted '(tvp-proxy-2rax-marauder tvp-1base-2gas-cyclone)))))
               (format "f0=~a scouted=~a" cid-xc-f0 cid-xc-scouted))
 

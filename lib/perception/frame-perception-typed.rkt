@@ -90,6 +90,7 @@
   [frame-perception-ally-injured-transfuse (-> FramePerception (Listof Any))]
   [frame-perception-ally-ths (-> FramePerception (Listof Any))]
   [frame-perception-ally-completed-ths (-> FramePerception (Listof Any))]
+  [frame-perception-ally-gas-bldgs (-> FramePerception (Listof Any))]
   [frame-perception-ally-in-prog-bldgs (-> FramePerception (Listof Any))]
   [frame-perception-dying-in-progress-bldgs (-> FramePerception (Listof Any))]
   [fp-ally-in-prog-bldgs (-> FramePerception (Listof Any))]
@@ -153,6 +154,18 @@
   [fp-ally-army-supply (-> FramePerception Float)]
   [fp-ally-army-val (-> FramePerception Float)]
   [fp-enemy-visible-army-val (-> FramePerception Float)]
+  [fp-ally-combat-centroid (->* (FramePerception) (Real Real) (Values Float Float Integer))]
+  [fp-ally-rich-geyser-count (-> FramePerception Integer)]
+  [fp-base-half-depletion-horizon-sec
+   (->* (FramePerception) ((Listof Any)) (Values Float Integer Float))]
+  [fp-ally-remaining-mining-value
+   (->* (FramePerception) ((Listof Any) (Listof Any)) Float)]
+  [fp-active-mining-defense-centroid
+   (->* (FramePerception)
+        ((Listof Any) #:fallback-x Real #:fallback-y Real)
+        (Values Float Float Integer))]
+  [fp-active-mining-frontier-anchor
+   (->* (FramePerception Real Real) ((Listof Any)) (Pairof Float Float))]
 
   ;; Builder (when constructed directly from Typed Racket tests/callers)
   [build-frame-perception

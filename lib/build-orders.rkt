@@ -67,6 +67,8 @@
  PvZ-ANTI-EARLY-POOL-BUILD-ORDER
  TvZ-ANTI-EARLY-POOL-BUILD-ORDER
  ZvX-ANTI-EARLY-RUSH-BUILD-ORDER
+ PvT-ANTI-1BASE-PROXY-OR-MINE-DROP
+ PvP-ANTI-1BASE-ALLIN
  TvP-2BASE-STIM-TIMING-BUILD-ORDER
  ZvP-2BASE-ROACH-RAVAGER-TIMING-BUILD-ORDER
  REACTIVE-BUILD-ORDER-VARIANTS
@@ -455,11 +457,96 @@
    (build-order-spec-unit-timings ZvP-BUILD-ORDER)
    (build-order-spec-upgrade-timings ZvP-BUILD-ORDER)))
 
+(: PvT-ANTI-1BASE-PROXY-OR-MINE-DROP build-order-spec)
+(define PvT-ANTI-1BASE-PROXY-OR-MINE-DROP
+  (build-order-spec
+   'PvT
+   'Protoss
+   "PvT Reactive Core-Stalker-Battery-Robo vs 1-Base Proxy or Mine Drop"
+   'blink-colossus
+   "Scouted 1-base Terran proxy Rax/Factory or fast Starport Mine drop response: early Stalkers, Shield Battery, Robotics Facility Observer + Immortal, then 3-base Blink/Colossus."
+   (list
+    (pro-bo-goal 'build    'pylon                  1 14 #f                 17.5)
+    (pro-bo-goal 'build    'gateway                1 16 'pylon             38.0)
+    (pro-bo-goal 'build    'assimilator            1 16 'pylon             44.0)
+    (pro-bo-goal 'build    'cybernetics-core       1 18 'gateway           72.0)
+    (pro-bo-goal 'build    'assimilator            2 19 'gateway           82.0)
+    (pro-bo-goal 'build    'pylon                  2 19 'gateway           88.0)
+    (pro-bo-goal 'train    'stalker                2 20 'cybernetics-core 102.0)
+    (pro-bo-goal 'research 'warp-gate-research     1 22 'cybernetics-core 112.0)
+    (pro-bo-goal 'build    'gateway                2 23 'cybernetics-core 120.0)
+    (pro-bo-goal 'build    'robotics-facility      1 24 'cybernetics-core 130.0)
+    (pro-bo-goal 'build    'shield-battery         1 26 'cybernetics-core 138.0)
+    (pro-bo-goal 'expand   'nexus                  2 28 'cybernetics-core 152.0)
+    (pro-bo-goal 'train    'observer               1 30 'robotics-facility 175.0)
+    (pro-bo-goal 'train    'immortal               2 34 'robotics-facility 198.0)
+    (pro-bo-goal 'build    'twilight-council       1 40 'cybernetics-core  225.0)
+    (pro-bo-goal 'build    'gateway                3 44 'cybernetics-core  240.0)
+    (pro-bo-goal 'research 'blink                  1 48 'twilight-council  255.0)
+    (pro-bo-goal 'expand   'nexus                  3 56 'robotics-facility 295.0)
+    (pro-bo-goal 'build    'robotics-bay           1 64 'robotics-facility 335.0)
+    (pro-bo-goal 'expand   'nexus                  4 92 'robotics-bay      445.0))
+   '((1 . (16.0 .  1.0))
+     (2 . (19.0 .  4.0))
+     (3 . (24.0 . 10.0))
+     (4 . (34.0 . 18.0))
+     (5 . (45.0 . 26.0))
+     (6 . (56.0 . 36.0))
+     (7 . (64.0 . 48.0))
+     (8 . (68.0 . 64.0))
+     (9 . (70.0 . 80.0))
+     (10 . (70.0 . 96.0)))
+   (build-order-spec-unit-timings PvT-BUILD-ORDER)
+   (build-order-spec-upgrade-timings PvT-BUILD-ORDER)))
+
+(: PvP-ANTI-1BASE-ALLIN build-order-spec)
+(define PvP-ANTI-1BASE-ALLIN
+  (build-order-spec
+   'PvP
+   'Protoss
+   "PvP Reactive 2-Gate Stalker-Sentry-Battery-Robo Hold vs 1-Base All-In"
+   'stalker-disruptor
+   "Scouted 1-base 3/4-Gate, Proxy Robo, or Cannon/Stargate all-in response: 2-Gate Stalkers + Sentry ramp hold + Shield Battery + Robotics Facility Immortal before Natural Nexus."
+   (list
+    (pro-bo-goal 'build    'pylon                  1 14 #f                 17.5)
+    (pro-bo-goal 'build    'gateway                1 16 'pylon             39.0)
+    (pro-bo-goal 'build    'assimilator            1 16 'pylon             45.0)
+    (pro-bo-goal 'build    'gateway                2 17 'pylon             54.0)
+    (pro-bo-goal 'build    'assimilator            2 18 'pylon             62.0)
+    (pro-bo-goal 'build    'cybernetics-core       1 19 'gateway           76.0)
+    (pro-bo-goal 'build    'pylon                  2 20 'gateway           86.0)
+    (pro-bo-goal 'train    'stalker                2 21 'cybernetics-core 104.0)
+    (pro-bo-goal 'research 'warp-gate-research     1 23 'cybernetics-core 112.0)
+    (pro-bo-goal 'train    'sentry                 1 24 'cybernetics-core 118.0)
+    (pro-bo-goal 'build    'shield-battery         2 25 'cybernetics-core 126.0)
+    (pro-bo-goal 'build    'robotics-facility      1 27 'cybernetics-core 136.0)
+    (pro-bo-goal 'train    'stalker                6 30 'cybernetics-core 160.0)
+    (pro-bo-goal 'train    'immortal               2 34 'robotics-facility 188.0)
+    (pro-bo-goal 'expand   'nexus                  2 40 'robotics-facility 215.0)
+    (pro-bo-goal 'build    'twilight-council       1 46 'cybernetics-core  245.0)
+    (pro-bo-goal 'research 'blink                  1 50 'twilight-council  268.0)
+    (pro-bo-goal 'build    'robotics-bay           1 60 'robotics-facility 315.0)
+    (pro-bo-goal 'expand   'nexus                  3 72 'robotics-bay      365.0))
+   '((1 . (16.0 .  1.0))
+     (2 . (20.0 .  6.0))
+     (3 . (22.0 . 14.0))
+     (4 . (30.0 . 22.0))
+     (5 . (40.0 . 30.0))
+     (6 . (48.0 . 40.0))
+     (7 . (56.0 . 52.0))
+     (8 . (64.0 . 66.0))
+     (9 . (68.0 . 80.0))
+     (10 . (70.0 . 94.0)))
+   (build-order-spec-unit-timings PvP-BUILD-ORDER)
+   (build-order-spec-upgrade-timings PvP-BUILD-ORDER)))
+
 (: REACTIVE-BUILD-ORDER-VARIANTS (Listof build-order-spec))
 (define REACTIVE-BUILD-ORDER-VARIANTS
   (list PvZ-ANTI-EARLY-POOL-BUILD-ORDER
         TvZ-ANTI-EARLY-POOL-BUILD-ORDER
         ZvX-ANTI-EARLY-RUSH-BUILD-ORDER
+        PvT-ANTI-1BASE-PROXY-OR-MINE-DROP
+        PvP-ANTI-1BASE-ALLIN
         TvP-2BASE-STIM-TIMING-BUILD-ORDER
         ZvP-2BASE-ROACH-RAVAGER-TIMING-BUILD-ORDER))
 
@@ -478,9 +565,11 @@
        [(TvP) TvP-2BASE-STIM-TIMING-BUILD-ORDER]
        [(ZvP) ZvP-2BASE-ROACH-RAVAGER-TIMING-BUILD-ORDER]
        [else (lookup-build-order-for-matchup race enemy-race)])]
-    [early-pool-or-rush?
+    [(or early-pool-or-rush? (eq? variant 'defensive-anti-allin))
      (case m-sym
        [(PvZ) PvZ-ANTI-EARLY-POOL-BUILD-ORDER]
+       [(PvT) PvT-ANTI-1BASE-PROXY-OR-MINE-DROP]
+       [(PvP) PvP-ANTI-1BASE-ALLIN]
        [(TvZ) TvZ-ANTI-EARLY-POOL-BUILD-ORDER]
        [(ZvZ ZvT ZvP) ZvX-ANTI-EARLY-RUSH-BUILD-ORDER]
        [else (lookup-build-order-for-matchup race enemy-race)])]

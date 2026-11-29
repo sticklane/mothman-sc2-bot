@@ -1247,8 +1247,65 @@
 ;; 2. Widow Mine Drop Timed with Ground Runby & Counter
 ;; =============================================================================
 
+(: u-cargo-used (-> Any Integer))
+(define (u-cargo-used u)
+  (define c0 (or (dyn-hash-ref u 'cargo-space-taken #f)
+                 (dyn-hash-ref u 'cargo 0)))
+  (define c (safe-int c0 0))
+  (define ps (dyn-hash-ref u 'passengers '()))
+  (define pcnt (if (list? ps) (length ps) 0))
+  (max 0 (max c pcnt)))
+
+(: compute-runby-flank-waypoint (-> Float Float Float Float Float Float Float (Pair Float Float)))
+(define (compute-runby-flank-waypoint sx sy tx ty avoid-x avoid-y clearance)
+  (define dx (- tx sx))
+  (define dy (- ty sy))
+  (define len2 (+ (* dx dx) (* dy dy)))
+  (cond
+    [(<= len2 1.0)
+     (clamp-pt tx ty 200.0 200.0)]
+    [else
+     (define t-raw (/ (+ (* (- avoid-x sx) dx) (* (- avoid-y sy) dy)) len2))
+     (define t (max 0.0 (min 1.0 t-raw)))
+     (define cx (+ sx (* t dx)))
+     (define cy (+ sy (* t dy)))
+     (define seg-d (dist2 avoid-x avoid-y cx cy))
+     (cond
+       [(>= seg-d clearance)
+        (clamp-pt tx ty 200.0 200.0)]
+       [else
+        (define len (max 1e-4 (dist2 0.0 0.0 dx dy)))
+        (define px (/ (- dy) len))
+        (define py (/ dx len))
+        (define mx (* 0.5 (+ sx tx)))
+        (define my (* 0.5 (+ sy ty)))
+        (define best-pt : (Pair Float Float) (clamp-pt tx ty 200.0 200.0))
+        (define best-cost : Float 1e12)
+        (define best-clear : Float -1.0)
+        (for ([side (in-list '(1.0 -1.0))])
+          (for ([sc (in-list (list clearance (+ clearance 8.0) (+ clearance 16.0)))])
+            (define cand (clamp-pt (+ mx (* side (* sc px))) (+ my (* side (* sc py))) 200.0 200.0))
+            (define d-av (dist2 (car cand) (cdr cand) avoid-x avoid-y))
+            (define cost (+ (dist2 sx sy (car cand) (cdr cand))
+                            (dist2 (car cand) (cdr cand) tx ty)))
+            (cond
+              [(and (>= d-av clearance) (< best-clear clearance))
+               (set! best-clear d-av)
+               (set! best-cost cost)
+               (set! best-pt cand)]
+              [(and (>= d-av clearance) (< cost best-cost))
+               (set! best-clear d-av)
+               (set! best-cost cost)
+               (set! best-pt cand)]
+              [(and (< best-clear clearance) (> d-av best-clear))
+               (set! best-clear d-av)
+               (set! best-cost cost)
+               (set! best-pt cand)])))
+        best-pt])]))
+
 ;; Syncs `medivac` + `widow-mine` burrow (`2095`) in enemy Main mineral line within `<= 48`
-;; frames of a `hellion`/`marine` natural or 3rd mineral-line runby.
+;; frames of a `hellion`/`marine` natural or 3rd mineral-line runby, loading home Widow Mines
+;; via `load-transport` (`3668`) instead of walking them across the map.
 (: plan-widow-mine-drop-and-runby
    (->* ((Listof Any) (Listof Any))
         (#:home-x Real
@@ -1301,32 +1358,83 @@
         medivac-eta))
   (define delta-frames (abs (- medivac-eta runby-eta)))
   (define synced? (or (null? medivacs) (null? runby-squad) (<= delta-frames WIDOW-MINE-SYNC-MAX-DELTA-FRAMES)))
+  (define-values (ecnt esx esy)
+    (for/fold ([n : Integer 0] [sx : Float 0.0] [sy : Float 0.0])
+              ([e (in-list enemy-units)]
+               #:when (and (u-alive? e) (not (u-worker? (u-type e))) (not (u-structure? e))))
+      (values (add1 n) (+ sx (u-x e)) (+ sy (u-y e)))))
+  (define ecx (if (> ecnt 0) (/ esx (->float ecnt)) (* 0.5 (+ hx (car main-pt)))))
+  (define ecy (if (> ecnt 0) (/ esy (->float ecnt)) (* 0.5 (+ hy (cdr main-pt)))))
+  (define-values (dropped-mines home-unloaded-mines)
+    (partition (lambda ([wm : Any]) (<= (dist2 (u-x wm) (u-y wm) (car main-pt) (cdr main-pt)) 18.0))
+               mines))
+  (define board-med
+    (findf (lambda ([m : Any])
+             (and (> (dist2 (u-x m) (u-y m) (car main-pt) (cdr main-pt)) 18.0)
+                  (< (u-cargo-used m) 8)))
+           medivacs))
+  (define free-slots
+    (if board-med (quotient (max 0 (- 8 (u-cargo-used board-med))) 2) 0))
+  (define mines-to-board
+    (if (and board-med (> free-slots 0) (pair? home-unloaded-mines))
+        (take home-unloaded-mines (min free-slots (length home-unloaded-mines)))
+        '()))
+  (define board-med-tag (if (and board-med (pair? mines-to-board)) (u-tag board-med) -1))
   (define med-dirs
     (for/fold ([acc : (Listof harass-directive) '()]
                #:result (reverse acc))
               ([m (in-list medivacs)])
       (define mtag (u-tag m))
-      (define d (dist2 (u-x m) (u-y m) (car main-pt) (cdr main-pt)))
+      (define mx (u-x m))
+      (define my (u-y m))
+      (define d (dist2 mx my (car main-pt) (cdr main-pt)))
       (cond
+        [(= mtag board-med-tag)
+         (define close-wms
+           (filter (lambda ([wm : Any]) (<= (dist2 mx my (u-x wm) (u-y wm)) 7.0))
+                   mines-to-board))
+         (if (pair? close-wms)
+             (append (reverse
+                      (for/list : (Listof harass-directive) ([wm (in-list close-wms)])
+                        (harass-directive mtag 'medivac 'load-transport 'load-transport 3668
+                                          (u-tag wm) (u-x wm) (u-y wm)
+                                          94.0 'widow-mine-drop-load-home 'widow-mine-runby)))
+                     acc)
+             (let ([wm0 (car mines-to-board)])
+               (cons (harass-directive mtag 'medivac 'move #f 16 0
+                                       (* 0.5 (+ mx (u-x wm0))) (* 0.5 (+ my (u-y wm0)))
+                                       88.0 'widow-mine-drop-stage-pickup 'widow-mine-runby)
+                     acc)))]
         [(<= d 5.5)
          (cons (harass-directive mtag 'medivac 'transport-drop-point 'unload-all-at 396
                                  mtag (car main-pt) (cdr main-pt)
                                  95.0 'widow-mine-drop-unload-main 'widow-mine-runby)
                acc)]
         [else
-         (cons (harass-directive mtag 'medivac 'move #f 16 0 (car main-pt) (cdr main-pt)
+         (define wp
+           (if (and (> ecnt 0) (> d 18.0))
+               (compute-runby-flank-waypoint mx my (car main-pt) (cdr main-pt) ecx ecy 20.0)
+               main-pt))
+         (cons (harass-directive mtag 'medivac 'move #f 16 0 (car wp) (cdr wp)
                                  85.0 'widow-mine-drop-fly-main 'widow-mine-runby)
                acc)])))
   (define mine-dirs
-    (for/list : (Listof harass-directive) ([wm (in-list mines)])
-      (define wtag (u-tag wm))
-      (define d (dist2 (u-x wm) (u-y wm) (car main-pt) (cdr main-pt)))
-      (if (<= d 10.0)
-          (harass-directive wtag 'widow-mine 'cast-spell 'widow-mine-burrow
-                            WIDOW-MINE-BURROW-ABILITY-ID wtag (u-x wm) (u-y wm)
-                            100.0 'widow-mine-burrow-mineral-line 'widow-mine-runby)
-          (harass-directive wtag 'widow-mine 'move #f 16 0 (car main-pt) (cdr main-pt)
-                            60.0 'widow-mine-advance-to-drop 'widow-mine-runby))))
+    (append
+     (for/list : (Listof harass-directive) ([wm (in-list dropped-mines)])
+       (define wtag (u-tag wm))
+       (define d (dist2 (u-x wm) (u-y wm) (car main-pt) (cdr main-pt)))
+       (if (<= d 10.0)
+           (harass-directive wtag 'widow-mine 'cast-spell 'widow-mine-burrow
+                             WIDOW-MINE-BURROW-ABILITY-ID wtag (u-x wm) (u-y wm)
+                             100.0 'widow-mine-burrow-mineral-line 'widow-mine-runby)
+           (harass-directive wtag 'widow-mine 'move #f 16 0 (car main-pt) (cdr main-pt)
+                             80.0 'widow-mine-step-into-mineral-line 'widow-mine-runby)))
+     (if (and board-med (pair? mines-to-board))
+         (let ([mx (u-x board-med)] [my (u-y board-med)])
+           (for/list : (Listof harass-directive) ([wm (in-list mines-to-board)])
+             (harass-directive (u-tag wm) 'widow-mine 'move #f 16 (u-tag board-med) mx my
+                               86.0 'widow-mine-board-medivac-at-home 'widow-mine-runby)))
+         '())))
   ;; Hold ground runby slightly if arriving > 48 frames ahead of Medivac drop; else simultaneous attack!
   (define runby-hold? (and (pair? medivacs) (> (- medivac-eta runby-eta) WIDOW-MINE-SYNC-MAX-DELTA-FRAMES)))
   (define runby-worker-tgt
@@ -1612,8 +1720,9 @@
 ;; 3. Cross-Race Coordinated Runby Catalog & Counter
 ;; =============================================================================
 
-;; Dispatches `4–10` fast raiders (`zergling`/`baneling`/`hellion`/`zealot`/`roach`) into the
-;; opposite exposed flank mineral line when enemy army moves out `> 22.0` tiles or air harass is active.
+;; Dispatches `4-10` fast raiders (`zergling`/`hellion`/`zealot`) into the opposite exposed
+;; flank mineral line via off-axis `>= 20.0t` flank waypoints when enemy army moves out `> 22.0`
+;; tiles or air harass is active, morphing `4-6` forward Banelings out of vision (`14-18t`).
 (: plan-coordinated-runby-tactics
    (->* ((Listof Any) (Listof Any))
         (#:home-x Real
@@ -1621,7 +1730,10 @@
          #:enemy-main-x (Option Real)
          #:enemy-main-y (Option Real)
          #:enemy-targets (Listof (Pair Real Real))
-         #:force-commit? Boolean)
+         #:force-commit? Boolean
+         #:baneling-nest-ready? Boolean
+         #:minerals Integer
+         #:gas Integer)
         (Listof harass-directive)))
 (define (plan-coordinated-runby-tactics ally-units enemy-units
                                         #:home-x [home-x SC2-DEFAULT-HOME-BASE-X]
@@ -1629,7 +1741,10 @@
                                         #:enemy-main-x [emx #f]
                                         #:enemy-main-y [emy #f]
                                         #:enemy-targets [explicit-targets '()]
-                                        #:force-commit? [force-commit? #f])
+                                        #:force-commit? [force-commit? #f]
+                                        #:baneling-nest-ready? [baneling-nest-ready? #f]
+                                        #:minerals [minerals -1]
+                                        #:gas [gas -1])
   (define hx (->float home-x))
   (define hy (->float home-y))
   (define enemy-combat-units : (Listof Any)
@@ -1642,26 +1757,26 @@
                                (not (u-structure? e))
                                (not (memq (u-type e) '(larva egg overlord observer overseer changeling)))))
           e)))
-  (define-values (rev-runby rcnt rev-air-harass)
-    (for/fold ([rs : (Listof Any) '()] [n : Integer 0] [as : (Listof Any) '()])
+  (define-values (rev-runby rcnt rev-air-harass has-ally-bnest?)
+    (for/fold ([rs : (Listof Any) '()] [n : Integer 0] [as : (Listof Any) '()] [bn? : Boolean baneling-nest-ready?])
               ([a (in-list ally-units)])
       (define ut (u-type a))
       (cond
-        [(and (memq ut '(zergling baneling hellion zealot roach))
+        [(and (eq? ut 'baneling-nest) (u-alive? a))
+         (values rs n as #t)]
+        [(and (memq ut '(zergling hellion zealot))
               (> (u-tag a) 0)
               (u-alive? a)
-              ;; L59-P2 (`novel-109` guard): NEVER steal a unit already engaged in active combat
-              ;; (`<= 10.0t` from enemy combat units) for a cross-map runby!
               (or force-commit?
                   (let ([ax (u-x a)] [ay (u-y a)])
                     (not (for/or : Boolean ([ec (in-list enemy-combat-units)])
                            (<= (dist2 ax ay (u-x ec) (u-y ec)) 10.0))))))
-         (values (cons a rs) (add1 n) as)]
+         (values (cons a rs) (add1 n) as bn?)]
         [(and (not force-commit?)
               (memq ut '(oracle raven banshee mutalisk medivac liberator overlord-transport warp-prism))
               (u-alive? a))
-         (values rs n (cons a as))]
-        [else (values rs n as)])))
+         (values rs n (cons a as) bn?)]
+        [else (values rs n as bn?)])))
   (cond
     [(< rcnt 4) '()]
     [else
@@ -1714,15 +1829,48 @@
         (define tx (car best-target))
         (define ty (cdr best-target))
         (define worker-tgt (find-nearest-worker tx ty enemy-units 9.5))
+        (define zling-cnt
+          (for/sum : Integer ([u (in-list squad)] #:when (eq? (u-type u) 'zergling)) 1))
+        (define afford-banes : Integer
+          (if (and (>= minerals 0) (>= gas 0))
+              (min (quotient minerals 25) (quotient gas 25))
+              6))
+        (define max-fwd-banes : Integer
+          (if (and has-ally-bnest? (>= zling-cnt 4) (>= afford-banes 4))
+              (min 6 (min afford-banes (max 4 (quotient (+ zling-cnt 2) 2))))
+              0))
+        (define morphed-so-far : Integer 0)
         (for/list : (Listof harass-directive) ([u (in-list squad)])
           (define utag (u-tag u))
           (define ut (u-type u))
-          (if worker-tgt
-              (harass-directive utag ut 'focus-fire #f 0 (u-tag worker-tgt)
-                                (u-x worker-tgt) (u-y worker-tgt)
-                                84.0 'coordinated-opposite-flank-runby-workers 'coordinated-runby)
-              (harass-directive utag ut 'attack-pos #f 0 0 tx ty
-                                80.0 'coordinated-opposite-flank-runby 'coordinated-runby)))])]))
+          (define ux (u-x u))
+          (define uy (u-y u))
+          (define d-tgt (dist2 ux uy tx ty))
+          (define out-of-enemy-vision?
+            (not (for/or : Boolean ([e (in-list enemy-units)])
+                   (and (u-alive? e)
+                        (<= (dist2 ux uy (u-x e) (u-y e)) 11.5)))))
+          (cond
+            [(and (eq? ut 'zergling)
+                  (< morphed-so-far max-fwd-banes)
+                  (>= d-tgt 14.0)
+                  (<= d-tgt 18.0)
+                  out-of-enemy-vision?)
+             (set! morphed-so-far (add1 morphed-so-far))
+             (harass-directive utag 'zergling 'cast-spell 'morph-baneling 80
+                               utag ux uy
+                               89.0 'runby-forward-morph-baneling-out-of-vision 'coordinated-runby)]
+            [(and (> d-tgt 18.0) (> ecnt 0))
+             (define wp (compute-runby-flank-waypoint ux uy tx ty ecx ecy 20.0))
+             (harass-directive utag ut 'attack-pos #f 0 0 (car wp) (cdr wp)
+                               82.0 'coordinated-opposite-flank-runby-waypoint 'coordinated-runby)]
+            [worker-tgt
+             (harass-directive utag ut 'focus-fire #f 0 (u-tag worker-tgt)
+                               (u-x worker-tgt) (u-y worker-tgt)
+                               84.0 'coordinated-opposite-flank-runby-workers 'coordinated-runby)]
+            [else
+             (harass-directive utag ut 'attack-pos #f 0 0 tx ty
+                               80.0 'coordinated-opposite-flank-runby 'coordinated-runby)]))])]))
 
 ;; Defends against enemy fast runbys (`zergling`, `baneling`, `hellion`, `zealot`, `adept`, `reaper`)
 ;; with proportional local intercept + mineral-walk worker shelter without pulling whole front line.
@@ -3325,10 +3473,12 @@
      (list 'attack-pos utag tx ty)]
     [(transport-drop-point)
      (list 'transport-juggle utag tx ty)]
+    [(load-transport load-unit)
+     (list 'load-transport utag tgt)]
     [(cast-spell)
      (cond
        [(memq ab '(cancel-adept-phase-shift widow-mine-burrow widow-mine-unburrow
-                   morph-viking-assault morph-viking-fighter pulsar-beam))
+                   morph-viking-assault morph-viking-fighter pulsar-beam morph-baneling))
         (list 'cast-spell utag (or ab 'unknown))]
        [(eq? ab 'anti-armor-missile)
         (list 'cast-spell utag 'anti-armor-missile tgt)]
@@ -3361,15 +3511,11 @@
               ([a (in-list ally-units)])
       (define ut (u-type a))
       (case ut
-        [(baneling)
-         (if (and (> (u-tag a) 0) (u-alive? a))
-             (values #t adept? wmr? (add1 rcnt) airh? ths)
-             (values bane? adept? wmr? rcnt airh? ths))]
-        [(baneling-burrowed)
+        [(baneling baneling-burrowed)
          (if (and (> (u-tag a) 0) (u-alive? a))
              (values #t adept? wmr? rcnt airh? ths)
              (values bane? adept? wmr? rcnt airh? ths))]
-        [(zergling zealot roach)
+        [(zergling zealot)
          (if (and (> (u-tag a) 0) (u-alive? a))
              (values bane? adept? wmr? (add1 rcnt) airh? ths)
              (values bane? adept? wmr? rcnt airh? ths))]
@@ -3377,7 +3523,7 @@
          (if (and (> (u-tag a) 0) (u-alive? a))
              (values bane? adept? #t (add1 rcnt) airh? ths)
              (values bane? adept? wmr? rcnt airh? ths))]
-        [(medivac widow-mine marine)
+        [(medivac widow-mine widow-mine-burrowed marine)
          (if (and (> (u-tag a) 0) (u-alive? a))
              (values bane? adept? #t rcnt airh? ths)
              (values bane? adept? wmr? rcnt airh? ths))]
@@ -3461,6 +3607,9 @@
          '())
      (if e-has-wm?
          (plan-counter-widow-mine-drop ally-units enemy-units #:home-x hx #:home-y hy)
+         '())
+     (if (or e-has-wm? a-has-wm-runby?)
+         (plan-widow-mine-retarget-and-bait ally-units enemy-units #:home-x hx #:home-y hy)
          '())
      (if e-has-air-harass?
          (plan-counter-air-worker-harass ally-units enemy-units #:home-x hx #:home-y hy)

@@ -2812,23 +2812,23 @@
      (make-macro-world-state
       #:race 'Zerg
       #:enemy-race 'Terran
-      #:frame 3600
+      #:frame 5800
       #:minerals 150
       #:gas 100
-      #:supply-used 38
-      #:supply-cap 46
-      #:workers 28
+      #:supply-used 46
+      #:supply-cap 54
+      #:workers 32
       #:active-bases 3
-      #:ready-building-counts (hasheq 'hatchery 3 'spawning-pool 1 'extractor 1)
-      #:total-building-counts (hasheq 'hatchery 3 'spawning-pool 1 'extractor 1 'roach-warren 1)
-      #:unit-counts (hasheq 'drone 28 'queen 2 'zergling 4 'overlord 4)
+      #:ready-building-counts (hasheq 'hatchery 3 'spawning-pool 1 'extractor 2)
+      #:total-building-counts (hasheq 'hatchery 3 'spawning-pool 1 'extractor 2 'baneling-nest 1)
+      #:unit-counts (hasheq 'drone 32 'queen 2 'zergling 4 'overlord 5)
       #:researched-upgrades '(metabolic-boost))))
-  (assert-true! (memq 'roach-warren (dynamic-macro-plan-in-progress-syms z-parallel-plan))
-                "synthesize-dynamic-macro-plan must track in-progress Roach Warren in in-progress-syms")
-  (assert-true! (hash-has-key? (dynamic-macro-plan-translated-next-actions z-parallel-plan) 'baneling-nest)
-                "While Roach Warren is in-progress, parallel Baneling Nest goal must be actionable in translated-next-actions")
+  (assert-true! (memq 'baneling-nest (dynamic-macro-plan-in-progress-syms z-parallel-plan))
+                "synthesize-dynamic-macro-plan must track in-progress Baneling Nest in in-progress-syms")
+  (assert-true! (hash-has-key? (dynamic-macro-plan-translated-next-actions z-parallel-plan) 'lair)
+                "While Baneling Nest is in-progress, parallel Lair goal must be actionable in translated-next-actions")
   (assert-true! (hash-has-key? (dynamic-macro-plan-translated-next-actions z-parallel-plan) 'queen)
-                "While Roach Warren is in-progress, parallel 3rd Queen goal must be actionable in translated-next-actions")
+                "While Baneling Nest is in-progress, parallel 3rd Queen goal must be actionable in translated-next-actions")
   (define t-detect-plan
     (synthesize-dynamic-macro-plan
      (make-macro-world-state
@@ -9721,7 +9721,7 @@
   (assert-true! (and (pro-bo-goal? brain-clock-bo-g)
                      (> (pro-bo-goal-target-sec brain-clock-bo-g) 0.0)))
 
-  ;; Minute 5 of ZvT uses fractional SupplyCurvePoint (44.5 . 23.5) -> rounds 23.5 army to 24
+  ;; Minute 5 of ZvT uses SupplyCurvePoint (44.5 . 23.5) -> 24 army supply
   (define-values (zvt-m5-w zvt-m5-a)
     (pro-supply-curve-target 'Zerg 'Terran (exact-round (* 270.0 22.4)) 3))
   (assert-eq! zvt-m5-w 66)
@@ -16564,8 +16564,8 @@
                      (not (memq 'probe (macro-brain-decision-scheduled-ids l44-p-60-pvp-nat))))
                 "L44-P0-2a(1) #03 PvP holds GW#5+ before Immortal#4 & #60 PvP natural locks Nexus over Robo/Probe")
 
-  ;; L44-P0-2a(2) + L89P-Prod (4h): Anti-Tempest PvP escrows Stargate #1 @115G; once Fleet Beacon is ready
-  ;; with 2 Void Rays already built (VR cap <= 2), unlocks Carrier (350M/250G) + Stargate #2 (150M/150G) + Blink (150M/150G)!
+  ;; L44-P0-2a(2) + L94B P1-2: Anti-Tempest PvP escrows Stargate #1 @115G; once Fleet Beacon is ready
+  ;; with 2 Void Rays already built (VR cap <= 2), unlocks Tempest (250M/175G) + Stargate #2 (150M/150G) + Blink (150M/150G)!
   (reset-macro-escrow-tracker!)
   (define l44-p-tempest-sg1
     (step-priority-macro-brain
@@ -16599,10 +16599,10 @@
       #:enemy-building-counts (hasheq 'stargate 2 'fleet-beacon 1)
       #:open-facility-slots (hasheq 'townhall 3 'gateway 4 'stargate 1 'twilight-council 1))))
   (assert-true! (and (eq? (macro-brain-decision-saving-for l44-p-tempest-sg1) 'stargate)
-                     (not (not (memq 'carrier (macro-brain-decision-scheduled-ids l44-p-tempest-combo))))
+                     (not (not (memq 'tempest (macro-brain-decision-scheduled-ids l44-p-tempest-combo))))
                      (not (not (memq 'stargate (macro-brain-decision-scheduled-ids l44-p-tempest-combo))))
                      (not (not (memq 'blink (macro-brain-decision-scheduled-ids l44-p-tempest-combo)))))
-                "L44-P0-2a(2) #5140062 Anti-Tempest PvP escrows Stargate#1@115G & unlocks Carrier(VR<=2)+SG#2+Blink")
+                "L44-P0-2a(2) #5140062 Anti-Tempest PvP escrows Stargate#1@115G & unlocks Tempest(VR<=2)+SG#2+Blink")
 
   ;; L44-P0-2b(1): #62 SmoothBrain Turrets+1 Viking unlocks FactoryTechLab#1 & SiegeTank#1 + #72 12Pool blocks Nexus#2
   (reset-macro-escrow-tracker!)

@@ -25,6 +25,7 @@
          (only-in "../perception/frame-perception.rkt"
                   frame-perception?
                   frame-perception-ally-combat-units
+                  frame-perception-ally-transports
                   frame-perception-ally-ths
                   frame-perception-ally-in-prog-counts
                   frame-perception-ally-all-grid
@@ -37,6 +38,7 @@
                   frame-perception-enemies-within-38-of-th
                   fp-ally-count
                   fp-ally-total-count
+                  fp-ally-unit-by-tag
                   fp-enemy-count
                   fp-grid-count-within)
          (only-in "../sc2-game-constants.rkt"
@@ -102,7 +104,9 @@
                   owm-control-signals-enemy-upgrade-advantage
                   owm-control-signals-enemy-posture)
          (only-in "../sc2-combat-eval.rkt"
-                  predict-engagement-outcome))
+                  predict-engagement-outcome)
+         (only-in "staging-groups.rkt"
+                  compute-active-mining-spine-anchor))
 
 (provide
  (struct-out tactical-op-plan)
@@ -114,6 +118,9 @@
  compute-clash-elevation-and-choke
  evaluate-tactical-operation
  OP-POWER-SPIKE-UPGRADE-SET
+ OP-T3-TECH-ROOT-DURATION-HT
+ compute-in-progress-upgrade-spike-eta-sec
+ compute-t3-convergence-eta-sec
  (struct-out home-contact-signals)
  evaluate-home-and-contact-signals
  (struct-out locust-wave-posture)
@@ -144,6 +151,14 @@
 (define OP-HOME-APPROACH-RADIUS 40.0)
 (define OP-HOME-ENGAGED-RADIUS 12.0)
 (define OP-SPIKE-WINDOW-SEC 25.0)
+(define OP-UPGRADE-SPIKE-HOLD-SEC 20.0) ; pro-data: stage <= 20s for completing power-spike upgrades
+(define OP-ATTRITION-WINDOW-FRAMES (SC2-SECONDS->FRAMES 6.0)) ;; 6.0s rolling cost-loss window
+(define OP-ATTRITION-LATCH-FRAMES (SC2-SECONDS->FRAMES 6.0))  ;; 6.0s regroup latch on > 2.0x bleed
+(define OP-ATTRITION-REFRACTORY-FRAMES (SC2-SECONDS->FRAMES 9.0)) ; physics: >= 180f post-latch refractory prevents fleeing-loss re-latch spiral
+(define OP-ATTRITION-MIN-LOSS-VAL 350.0) ; physics: >= 350 resource loss floor (~2 Stalkers / 7 Marines)
+(define OP-ATTRITION-LOSS-RATIO 2.0)     ; physics: > 2.0x cost-loss circuit-breaker threshold
+(define OP-ATTRITION-MAX-POWER-RATIO 1.05) ; physics: never trip attrition retreat during winning pushes (>= 1.05x power unless unanswered siege wall)
+(define OP-ATTRITION-CARGO-UNIT-VAL 100.0) ; physics: resource value per untagged transport cargo space (~1.5 Marines / 0.5 Stalker)
 (define OP-POWER-SPIKE-DWELL-FRAMES (SC2-SECONDS->FRAMES 20.0)) ;; 20.0s upgrade power-spike window
 (define OP-HYSTERESIS-DWELL-FRAMES 67)   ;; ~3.0s anti-flicker dwell
 (define OP-HOME-THREAT-HOLDOVER-FRAMES (SC2-SECONDS->FRAMES 5.0)) ;; 5.0s recent home-threat holdover vs fast harass flickers
@@ -156,6 +171,34 @@
 (define OP-WORKER-RUSH-COUNTER-END-FRAMES (SC2-SECONDS->FRAMES 300.0))
 (define OP-MIN-TIMING-COMBAT-SUPPLY (fl* 0.09 (exact->inexact SC2-MAX-SUPPLY))) ;; 18.0 supply (9% of max supply)
 (define OP-WARP-GATE-MIN-COST (sc2-min-cost 'zealot 100))
+(define OP-T3-CONVERGENCE-WINDOW-SEC 30.0)   ; pro-data: <=30s T3 tech-root convergence window
+(define OP-T3-CONVERGENCE-MIN-SUPPLY 135.0)  ; pro-data: pre-200 135-190 supply T3 valley floor
+(define OP-T3-CONVERGENCE-MAX-SUPPLY 190.0)  ; pro-data: pre-200 135-190 supply T3 valley ceiling
+(define OP-T3-CONVERGENCE-CRUSH-RATIO 1.45)  ; pro-data: >=1.45x EHP crush override
+(define OP-SPLIT-MAP-MIN-FRAME (SC2-SECONDS->FRAMES 600.0)) ; pro-data: 10:00 split-map endgame horizon
+(define OP-SPLIT-MAP-MIN-BASES 4)            ; pro-data: >=4 active bases split-map horizon
+(define OP-ECO-LEAD-HORIZON-RATIO 1.25)      ; pro-data: >=1.25x map-resource lead threshold
+(define OP-ECO-LEAD-COMMIT-SURCHARGE 0.18)   ; pro-data: split-map resource-leader choke discipline
+(define OP-ECO-LEAD-SUPERIORITY-RATIO 1.35)  ; pro-data: >=1.35x decisive army superiority override
+(define OP-ECO-BEHIND-HORIZON-RATIO 0.82)    ; pro-data: <=0.82x map-resource deficit threshold
+(define OP-ECO-BEHIND-MIN-SUPPLY 180.0)      ; pro-data: >=180 supply anti-starvation floor
+(define OP-ECO-BEHIND-COMMIT-RATIO 0.92)     ; pro-data: >=0.92x EHP outer-base pressure threshold
+
+;; LotV Faster-speed build/morph durations (seconds) for Tier-3 tech roots and power morphs.
+(define OP-T3-TECH-ROOT-DURATION-HT
+  (hasheq
+   'hive                 71.0 ; physics: LotV Faster Lair->Hive morph duration
+   'ultralisk-cavern     46.0 ; physics: LotV Faster Ultralisk Cavern build duration
+   'lurker-den           57.0 ; physics: LotV Faster Lurker Den build duration
+   'lurker-den-mp        57.0 ; physics: LotV Faster Lurker Den MP build duration
+   'greater-spire        71.0 ; physics: LotV Faster Spire->Greater Spire morph duration
+   'fleet-beacon         43.0 ; physics: LotV Faster Fleet Beacon build duration
+   'robotics-bay         46.0 ; physics: LotV Faster Robotics Bay build duration
+   'robotics-support-bay 46.0 ; physics: LotV Faster Robotics Bay alias duration
+   'templar-archive      36.0 ; physics: LotV Faster Templar Archive build duration
+   'templar-archives     36.0 ; physics: LotV Faster Templar Archive alias duration
+   'ghost-academy        29.0 ; physics: LotV Faster Ghost Academy build duration
+   'fusion-core          46.0)) ; physics: LotV Faster Fusion Core build duration
 
 (define TOWNHALL-SYMS
   '(hatchery lair hive nexus command-center orbital-command planetary-fortress))
@@ -203,10 +246,13 @@
 
 (define OP-POWER-SPIKE-UPGRADE-SET
   (hasheq 'stimpack #t 'combat-shield #t 'combat-shields #t 'shieldwall #t
+          'concussive-shells #t
           'blink #t 'blink-tech #t 'charge #t
           'glaives #t 'resonating-glaives #t 'adept-piercing-attack #t
+          'extended-thermal-lance #t 'psi-storm #t 'psistorm #t
           'glial-reconstitution #t 'roach-speed #t
           'centrifical-hooks #t 'centrifugal-hooks #t 'grooved-spines #t
+          'muscular-augments #t 'adaptive-talons #t 'seismic-spines #t 'lurker-range #t
           'terran-infantry-weapons-1 #t 'terran-infantry-weapons-level1 #t
           'terran-infantry-armor-1 #t 'terran-infantry-armors-1 #t 'terran-infantry-armors-level1 #t
           'terran-infantry-weapons-2 #t 'terran-infantry-weapons-level2 #t
@@ -218,6 +264,67 @@
           'zerg-melee-weapons-1 #t 'zerg-melee-weapons-level1 #t
           'zerg-ground-armor-1 #t 'zerg-ground-armors-1 #t 'zerg-ground-armors-level1 #t
           'zerg-missile-weapons-2 #t 'zerg-melee-weapons-2 #t))
+
+;; Exact SC2 LotV Faster-speed research durations (seconds) & ability IDs for
+;; `OP-POWER-SPIKE-UPGRADE-SET` so in-progress upgrades <= 20s hold `'pre-arc-hold`
+;; and launch a synchronized `'commit-push` on completion.
+(define OP-RESEARCH-ABILITY-DURATION-HT
+  (hasheqv
+   730  100.0 ;; research-stimpack
+   731   79.0 ;; research-combat-shield
+   732   43.0 ;; research-concussive-shells
+   1592 100.0 ;; research-charge
+   1593 121.0 ;; research-blink
+   1594 100.0 ;; research-resonating-glaives
+   1097 100.0 ;; research-extended-thermal-lance
+   1126  79.0 ;; research-psi-storm
+   216   79.0 ;; research-glial-reconstitution
+   1482  79.0 ;; research-centrifugal-hooks
+   1282  50.0 ;; research-grooved-spines
+   1283  64.0 ;; research-muscular-augments
+   3709  54.0 ;; research-adaptive-talons
+   3710  57.0 ;; research-seismic-spines
+   652  114.0 ;; terran-infantry-weapons-1
+   653  136.0 ;; terran-infantry-weapons-2
+   656  114.0 ;; terran-infantry-armor-1
+   657  136.0 ;; terran-infantry-armor-2
+   1062 121.0 ;; protoss-ground-weapons-1
+   1063 145.0 ;; protoss-ground-weapons-2
+   1065 121.0 ;; protoss-ground-armor-1
+   1186 114.0 ;; zerg-melee-weapons-1
+   1187 136.0 ;; zerg-melee-weapons-2
+   1192 114.0 ;; zerg-missile-weapons-1
+   1193 136.0 ;; zerg-missile-weapons-2
+   1189 114.0)) ;; zerg-ground-armor-1
+
+(define OP-UPGRADE-SYM-DURATION-HT
+  (hasheq
+   'stimpack 100.0 'research-stimpack 100.0
+   'combat-shield 79.0 'combat-shields 79.0 'research-combat-shield 79.0 'research-combat-shields 79.0
+   'concussive-shells 43.0 'research-concussive-shells 43.0
+   'charge 100.0 'research-charge 100.0
+   'blink 121.0 'blink-tech 121.0 'research-blink 121.0
+   'glaives 100.0 'resonating-glaives 100.0 'research-resonating-glaives 100.0
+   'extended-thermal-lance 100.0 'research-extended-thermal-lance 100.0
+   'psi-storm 79.0 'psistorm 79.0 'research-psi-storm 79.0
+   'glial-reconstitution 79.0 'roach-speed 79.0 'research-glial-reconstitution 79.0
+   'centrifical-hooks 79.0 'centrifugal-hooks 79.0 'research-centrifugal-hooks 79.0 'research-centrifical-hooks 79.0
+   'grooved-spines 50.0 'research-grooved-spines 50.0
+   'muscular-augments 64.0 'research-muscular-augments 64.0
+   'adaptive-talons 54.0 'research-adaptive-talons 54.0
+   'seismic-spines 57.0 'lurker-range 57.0 'research-seismic-spines 57.0 'research-lurker-range 57.0
+   'terran-infantry-weapons-1 114.0 'research-terran-infantry-weapons-1 114.0
+   'terran-infantry-armor-1 114.0 'research-terran-infantry-armor-1 114.0
+   'terran-infantry-weapons-2 136.0 'research-terran-infantry-weapons-2 136.0
+   'terran-infantry-armor-2 136.0 'research-terran-infantry-armor-2 136.0
+   'protoss-ground-weapons-1 121.0 'research-protoss-ground-weapons-1 121.0
+   'protoss-ground-armor-1 121.0 'research-protoss-ground-armor-1 121.0
+   'protoss-ground-weapons-2 145.0 'research-protoss-ground-weapons-2 145.0
+   'zerg-missile-weapons-1 114.0 'research-zerg-missile-weapons-1 114.0
+   'zerg-melee-weapons-1 114.0 'research-zerg-melee-weapons-1 114.0
+   'zerg-ground-armor-1 114.0 'research-zerg-ground-armor-1 114.0
+   'zerg-missile-weapons-2 136.0 'research-zerg-missile-weapons-2 136.0
+   'zerg-melee-weapons-2 136.0 'research-zerg-melee-weapons-2 136.0))
 
 (define WORKER-OR-NONCOMBAT-SYMS
   '(scv probe drone mule larva egg overlord overlord-cocoon
@@ -332,6 +439,9 @@
 ;; Weak side-table on `tactical-op-state` tracking Swarm Host count & last live Locust frame
 ;; (`#(peak-sh-cnt last-locust-frame)`, zero struct ABI change) for 43s cooldown counter-push.
 (define op-state-sh-cooldown-table (make-weak-hasheq))
+;; Weak side-table on `tactical-op-state` tracking rolling 6s cost-loss attrition
+;; (`#(samples prev-ally-tags prev-owm-dest latch-until prev-frame)`, zero struct ABI change).
+(define op-state-attrition-table (make-weak-hasheq))
 
 ;; =============================================================================
 ;; Structs
@@ -377,7 +487,8 @@
     (hash-remove! op-state-upgrade-table st)
     (hash-remove! op-state-home-threat-table st)
     (hash-remove! op-state-def-muster-table st)
-    (hash-remove! op-state-sh-cooldown-table st)))
+    (hash-remove! op-state-sh-cooldown-table st)
+    (hash-remove! op-state-attrition-table st)))
 
 (define (tactical-op-state-defensive-muster-active? st)
   (and (tactical-op-state? st)
@@ -609,6 +720,139 @@
 ;; 3. Unified Per-Step Tactical Operation Evaluator
 ;; =============================================================================
 
+;; Compute minimum remaining seconds (`(0.0 .. OP-UPGRADE-SPIKE-HOLD-SEC]`, or `0.0`
+;; if none) across all in-progress `OP-POWER-SPIKE-UPGRADE-SET` upgrades on completed
+;; friendly structures (`orders`, `order-ability-id`, `order-ability-sym`, or `research-upgrade`).
+(define (compute-in-progress-upgrade-spike-eta-sec ally-bldgs)
+  (define (order-eta ab-id ab-sym prog)
+    (define p (fl->safe prog -1.0))
+    (cond
+      [(or (fl<= p 0.0) (fl>= p SC2-BUILD-COMPLETE-PROGRESS)) 0.0]
+      [else
+       (define dur
+         (or (and (exact-integer? ab-id)
+                  (hash-ref OP-RESEARCH-ABILITY-DURATION-HT ab-id #f))
+             (and (symbol? ab-sym)
+                  (or (hash-ref OP-UPGRADE-SYM-DURATION-HT ab-sym #f)
+                      (and (hash-has-key? OP-POWER-SPIKE-UPGRADE-SET ab-sym) 90.0)))
+             #f))
+       (if (and dur (fl> dur 0.0))
+           (let ([eta (fl* (fl- 1.0 p) dur)])
+             (if (and (fl> eta 0.0) (fl<= eta OP-UPGRADE-SPIKE-HOLD-SEC)) eta 0.0))
+           0.0)]))
+  (for/fold ([best 0.0]) ([b (in-list (or ally-bldgs '()))] #:when (hash? b))
+    (define bp (fl->safe (hash-ref b 'build-progress 1.0) 1.0))
+    (if (fl< bp SC2-BUILD-COMPLETE-PROGRESS)
+        best
+        (let* ([explicit-eta (fl->safe (hash-ref b 'upgrade-eta-sec 0.0) 0.0)]
+               [e0 (if (and (fl> explicit-eta 0.0) (fl<= explicit-eta OP-UPGRADE-SPIKE-HOLD-SEC))
+                       explicit-eta
+                       0.0)]
+               [ab-id (hash-ref b 'order-ability-id 0)]
+               [ab-sym (or (hash-ref b 'research-upgrade #f)
+                           (hash-ref b 'order-ability-sym #f))]
+               [prog0 (hash-ref b 'research-progress
+                                (hash-ref b 'order-progress -1.0))]
+               [e1 (order-eta ab-id ab-sym prog0)]
+               [ords (let ([os (hash-ref b 'orders '())]) (if (list? os) os '()))]
+               [e2 (for/fold ([bo 0.0]) ([o (in-list ords)] #:when (hash? o))
+                     (define oe (order-eta (hash-ref o 'ability-id 0)
+                                           (hash-ref o 'ability-sym ab-sym)
+                                           (hash-ref o 'progress -1.0)))
+                     (if (and (fl> oe 0.0) (or (fl<= bo 0.0) (fl< oe bo))) oe bo))])
+          (for/fold ([cur best]) ([cand (in-list (list e0 e1 e2))])
+            (if (and (fl> cand 0.0) (or (fl<= cur 0.0) (fl< cand cur))) cand cur))))))
+
+;; Compute minimum positive remaining seconds across in-progress Tier-3 tech roots
+;; and morphs (`hive`, `ultralisk-cavern`, `lurker-den`, `greater-spire`,
+;; `fleet-beacon`, `robotics-bay`, `templar-archive`, `ghost-academy`, `fusion-core`).
+;; Returns `+inf.0` when no Tier-3 tech root is currently in progress.
+(define (compute-t3-convergence-eta-sec ally-in-prog-bldgs #:frame [frame 0])
+  (define _unused-frame frame)
+  (define (morph-order-dur ab-id ab-sym)
+    (cond
+      [(or (eqv? ab-id 1218)
+           (memq ab-sym '(hive morph-hive upgrade-to-hive)))
+       71.0]
+      [(or (eqv? ab-id 1220)
+           (memq ab-sym '(greater-spire morph-greater-spire upgrade-to-greater-spire)))
+       71.0]
+      [else #f]))
+  (for/fold ([best +inf.0]) ([b (in-list (if (list? ally-in-prog-bldgs) ally-in-prog-bldgs '()))]
+                             #:when (hash? b))
+    (define raw-sym (rec-raw-sym b))
+    (define csym (op-canon-struct-sym raw-sym))
+    (define dur (or (hash-ref OP-T3-TECH-ROOT-DURATION-HT raw-sym #f)
+                    (hash-ref OP-T3-TECH-ROOT-DURATION-HT csym #f)))
+    (define explicit-eta
+      (let ([ev (or (hash-ref b 't3-eta-sec #f)
+                    (hash-ref b 'eta-sec #f))])
+        (and (real? ev) (not (nan? ev)) (not (infinite? ev))
+             (let ([ef (exact->inexact ev)])
+               (and (fl> ef 0.0) ef)))))
+    (define bp (fl->safe (hash-ref b 'build-progress 1.0) 1.0))
+    (define bp-eta
+      (and dur
+           (fl> bp 0.0)
+           (fl< bp SC2-BUILD-COMPLETE-PROGRESS)
+           (fl* (fl- 1.0 bp) dur)))
+    (define morph-eta
+      (let* ([ab-id (hash-ref b 'order-ability-id 0)]
+             [ab-sym (hash-ref b 'order-ability-sym #f)]
+             [prog0 (fl->safe (hash-ref b 'order-progress -1.0) -1.0)]
+             [md0 (morph-order-dur ab-id ab-sym)]
+             [e0 (if (and md0 (fl> prog0 0.0) (fl< prog0 SC2-BUILD-COMPLETE-PROGRESS))
+                     (fl* (fl- 1.0 prog0) md0)
+                     +inf.0)]
+             [ords (let ([os (hash-ref b 'orders '())]) (if (list? os) os '()))])
+        (for/fold ([mb e0]) ([o (in-list ords)] #:when (hash? o))
+          (define md (morph-order-dur (hash-ref o 'ability-id 0)
+                                      (hash-ref o 'ability-sym ab-sym)))
+          (define op (fl->safe (hash-ref o 'progress -1.0) -1.0))
+          (if (and md (fl> op 0.0) (fl< op SC2-BUILD-COMPLETE-PROGRESS))
+              (flmin mb (fl* (fl- 1.0 op) md))
+              mb))))
+    (for/fold ([cur best]) ([c (in-list (list explicit-eta bp-eta morph-eta))]
+                            #:when (and c (real? c) (fl> c 0.0) (fl< c +inf.0)))
+      (flmin cur c))))
+
+;; Selects the softest/least-fortified outer enemy expansion (`> 16t` from enemy main)
+;; from `enemy-buildings` when no explicit `choke-redirect-xy` was provided.
+(define (pick-softest-outer-enemy-expansion enemy-buildings vis-enemy-combat ex0 ey0)
+  (define bldgs (if (list? enemy-buildings) enemy-buildings '()))
+  (define outer-ths
+    (for/list ([eb (in-list bldgs)]
+               #:when (and (rec-xy? eb)
+                           (memq (op-canon-struct-sym (rec-raw-sym eb)) TOWNHALL-SYMS)
+                           (fl> (dist2d-fl (rec-x eb ex0) (rec-y eb ey0) ex0 ey0) 16.0)))
+      eb))
+  (if (null? outer-ths)
+      #f
+      (let-values ([(best-pt _best-sc)
+                    (for/fold ([bpt #f] [bsc +inf.0]) ([th (in-list outer-ths)])
+                      (define tx (rec-x th ex0))
+                      (define ty (rec-y th ey0))
+                      (define bldg-fort
+                        (for/fold ([s 0.0]) ([eb (in-list bldgs)] #:when (rec-xy? eb))
+                          (define csym (op-canon-struct-sym (rec-raw-sym eb)))
+                          (if (and (memq csym ENEMY-STATIC-DEF-SYMS)
+                                   (fl<= (dist2d-fl tx ty (rec-x eb 9999.0) (rec-y eb 9999.0)) 20.0))
+                              (fl+ s (if (eq? csym 'planetary-fortress) 550.0 220.0))
+                              s)))
+                      (define siege-fort
+                        (for/fold ([s 0.0]) ([e (in-list (or vis-enemy-combat '()))])
+                          (define esym (rec-canon-sym e))
+                          (if (and (or (memq esym ENEMY-GROUND-SIEGE-WALL-SYMS)
+                                       (memq esym ENEMY-AIR-SIEGE-WALL-SYMS))
+                                   (fl<= (dist2d-fl tx ty (rec-x e 9999.0) (rec-y e 9999.0)) 20.0))
+                              (fl+ s 280.0)
+                              s)))
+                      (define exposure-bonus
+                        (fl* -0.5 (dist2d-fl tx ty ex0 ey0)))
+                      (define sc (fl+ (fl+ bldg-fort siege-fort) exposure-bonus))
+                      (if (fl< sc bsc) (values (cons tx ty) sc) (values bpt bsc)))])
+        best-pt)))
+
 (define (normalize-owm-signals raw upg-adv-override)
   (define sig
     (cond
@@ -666,6 +910,12 @@
          #:enemy-within-22-of-any-combat? [enemy-within-22-of-any-combat? #f]
          #:pathable-fn [pathable-fn #f]
          #:fallback-pt [fallback-pt #f]
+         #:mining-frontier-anchor [mining-frontier-anchor #f]
+         #:ally-ths [ally-ths '()]
+         #:mineral-patches [mineral-patches '()]
+         #:t3-convergence-eta-sec [t3-eta-sec +inf.0]
+         #:eco-horizon-ratio [eco-horizon-ratio 1.0]
+         #:active-bases [active-bases 2]
          #:perception [fp #f]
          #:state [op-state #f])
   (define cur-frame (if (exact-integer? frame) frame 0))
@@ -737,8 +987,27 @@
   (define ex0 (fl->safe enemy-x 160.5))
   (define ey0 (fl->safe enemy-y 160.5))
   (define fp-ok? (frame-perception? fp))
+  (define eff-ally-th-recs
+    (cond
+      [(and (list? ally-ths) (pair? ally-ths)) ally-ths]
+      [fp-ok? (frame-perception-ally-ths fp)]
+      [else
+       (for/list ([b (in-list (if (list? ally-buildings) ally-buildings '()))]
+                  #:when (and (rec-xy? b)
+                              (memq (sc2-canonical-structure-sym (rec-raw-sym b)) TOWNHALL-SYMS)))
+         b)]))
   (define own-th-pts
-    (extract-owned-th-pts (if fp-ok? (frame-perception-ally-ths fp) ally-buildings) bx by))
+    (let ([src (cond
+                 [fp-ok? (frame-perception-ally-ths fp)]
+                 [(and (list? ally-buildings) (pair? ally-buildings)) ally-buildings]
+                 [else eff-ally-th-recs])])
+      (extract-owned-th-pts src bx by)))
+  (define spine-anchor-pt
+    (compute-active-mining-spine-anchor
+     eff-ally-th-recs ex0 ey0
+     #:mineral-patches mineral-patches
+     #:explicit-anchor mining-frontier-anchor
+     #:fallback-pt #f))
   (define eff-our-bases
     (if (and (exact-integer? our-bases) (> our-bases 0))
         our-bases
@@ -1288,6 +1557,103 @@
                 (fl>= total-ally-sup (fl* 0.525 (exact->inexact SC2-MAX-SUPPLY)))
                 (fl>= eff-power-ratio 1.18))])))
 
+  (define home-38t-under-attack?
+    (or home-threat-active?
+        own-territory-or-recent-home?
+        (pair? own-territory-enemies)))
+
+  (define (unit-ehp-val u)
+    (define raw-hp (and (hash? u) (hash-ref u 'hp (hash-ref u 'health #f))))
+    (if (and (real? raw-hp) (not (nan? raw-hp)) (not (infinite? raw-hp)))
+        (let ([sh (fl->safe (hash-ref u 'shields (hash-ref u 'shield 0.0)) 0.0)])
+          (flmax 1.0 (fl+ (exact->inexact raw-hp) (flmax 0.0 sh))))
+        (unit-res-val u)))
+
+  (define total-ally-ehp
+    (for/fold ([s 0.0]) ([u (in-list vis-ally-combat)])
+      (fl+ s (unit-ehp-val u))))
+  (define vis-enemy-ehp
+    (for/fold ([s 0.0]) ([e (in-list vis-enemy-combat)])
+      (fl+ s (unit-ehp-val e))))
+  (define ally-enemy-ehp-ratio
+    (cond
+      [(and (pair? vis-enemy-combat)
+            (fl> vis-enemy-ehp 0.0)
+            (fl<= eff-enemy-threat-val (fl* 1.25 (flmax 1.0 total-vis-enemy-val))))
+       (fl* (fl/ total-ally-ehp vis-enemy-ehp) upg-ratio-factor)]
+      [(fl> eff-enemy-threat-val 1.0)
+       (fl* (fl/ total-ally-val eff-enemy-threat-val) upg-ratio-factor)]
+      [(and (hash? combat-pred-ht)
+            (real? (hash-ref combat-pred-ht 'ally-ehp #f))
+            (real? (hash-ref combat-pred-ht 'enemy-ehp #f))
+            (fl> (fl->safe (hash-ref combat-pred-ht 'enemy-ehp 0.0) 0.0) 0.0))
+       (fl/ (fl->safe (hash-ref combat-pred-ht 'ally-ehp 1.0) 1.0)
+            (fl->safe (hash-ref combat-pred-ht 'enemy-ehp 1.0) 1.0))]
+      [(pair? vis-ally-combat) 2.5]
+      [else 0.0]))
+
+  (define raw-sup-fl (fl->safe supply-used 0.0))
+  (define est-worker-sup
+    (if (and (real? our-workers) (fl> (fl->safe our-workers 0.0) 0.0))
+        (fl->safe our-workers 0.0)
+        0.0))
+  (define eff-ally-supply
+    (if (fl> raw-sup-fl 0.0)
+        raw-sup-fl
+        (fl+ total-ally-sup est-worker-sup)))
+
+  (define eff-t3-eta-sec
+    (cond
+      [(not t3-eta-sec) +inf.0]
+      [(and (real? t3-eta-sec) (not (nan? t3-eta-sec)) (not (infinite? t3-eta-sec)))
+       (exact->inexact t3-eta-sec)]
+      [else
+       (compute-t3-convergence-eta-sec ally-buildings #:frame cur-frame)]))
+
+  (define t3-convergence-hold?
+    (and live-obs?
+         (not skip-build-order?)
+         (not cheese-committed?)
+         has-home-base?
+         (not enemy-main-cleared?)
+         (not decisive-victory?)
+         (fl>= eff-ally-supply OP-T3-CONVERGENCE-MIN-SUPPLY) ; pro-data: 135-190 supply T3 valley
+         (fl<= eff-ally-supply OP-T3-CONVERGENCE-MAX-SUPPLY) ; pro-data: 135-190 supply T3 valley
+         (fl> eff-t3-eta-sec 0.0)
+         (fl<= eff-t3-eta-sec OP-T3-CONVERGENCE-WINDOW-SEC) ; pro-data: <=30s T3 tech-root convergence window
+         (not home-38t-under-attack?)
+         (fl< ally-enemy-ehp-ratio OP-T3-CONVERGENCE-CRUSH-RATIO)))
+
+  (define eff-eco-ratio (fl->safe eco-horizon-ratio 1.0))
+  (define eff-active-bases
+    (max 0 (inexact->exact (round (fl->safe active-bases 2.0)))))
+  (define split-map-endgame?
+    (and live-obs?
+         (not skip-build-order?)
+         (not cheese-committed?)
+         has-home-base?
+         (not enemy-main-cleared?)
+         (not decisive-victory?)
+         (or (>= eff-active-bases OP-SPLIT-MAP-MIN-BASES)
+             (>= cur-frame OP-SPLIT-MAP-MIN-FRAME)))) ; pro-data: >=4 bases or >=10:00 split-map
+  (define split-map-eco-ahead?
+    (and split-map-endgame?
+         (fl>= eff-eco-ratio OP-ECO-LEAD-HORIZON-RATIO)))
+  (define split-map-eco-lead-hold?
+    (and split-map-eco-ahead?
+         (not home-38t-under-attack?)
+         (or (pair? vis-enemy-combat) (fl> eff-enemy-threat-val 200.0))
+         (fl< ally-enemy-ehp-ratio OP-ECO-LEAD-SUPERIORITY-RATIO)))
+  (define split-map-eco-behind?
+    (and split-map-endgame?
+         (fl<= eff-eco-ratio OP-ECO-BEHIND-HORIZON-RATIO)
+         (fl>= eff-ally-supply OP-ECO-BEHIND-MIN-SUPPLY)))
+  (define split-map-anti-starvation-commit?
+    (and split-map-eco-behind?
+         (not home-38t-under-attack?)
+         (not t3-convergence-hold?)
+         (fl>= ally-enemy-ehp-ratio OP-ECO-BEHIND-COMMIT-RATIO)))
+
   (define base-commit-thresh
     (let* ([t0 0.95]
            ;; Dim 1: Stopped expanding -> expect all-in; greed/exposed/frontline -> contest
@@ -1329,20 +1695,43 @@
                                [(<= ally-upg-delta -1) 0.12]
                                [else 0.0])
                          (if enemy-aggressive-posture? 0.06 0.0)))]
+           ;; Split-map economic-horizon asymmetry adjustment
+           [t6 (cond
+                 [split-map-eco-ahead?
+                  (fl+ t5 OP-ECO-LEAD-COMMIT-SURCHARGE)] ; pro-data: split-map resource-leader choke discipline
+                 [split-map-eco-behind?
+                  (flmin t5 OP-ECO-BEHIND-COMMIT-RATIO)]
+                 [else t5])]
            ;; Prevent penalty stacking from locking midgame armies in passive hold:
-           ;; non-fortified (or siege-parity / critical-mass bypass) capped at 1.12; fortified at 1.22.
-           [max-thresh (if (and enemy-fortified?
-                                (not critical-mass-fortified-bypass?)
-                                (not siege-parity-met?))
-                           1.22
-                           1.12)])
-      (flmax 0.65 (flmin max-thresh t5))))
+           ;; non-fortified (or siege-parity / critical-mass bypass) capped at 1.12; fortified at 1.22;
+           ;; split-map resource leader raises ceiling to 1.35.
+           [raw-max-thresh (if (and enemy-fortified?
+                                    (not critical-mass-fortified-bypass?)
+                                    (not siege-parity-met?))
+                               1.22
+                               1.12)]
+           [max-thresh (if split-map-eco-ahead?
+                           (flmax raw-max-thresh OP-ECO-LEAD-SUPERIORITY-RATIO)
+                           raw-max-thresh)])
+      (flmax 0.65 (flmin max-thresh t6))))
 
   ;; Cap retreat threshold cleanly at 0.78 so even/winning fights never trigger `'retreat-regroup`
   (define retreat-thresh (flmax 0.50 (flmin 0.78 (fl- base-commit-thresh 0.25))))
-  (define spike-eta (flmax 0.0 (fl->safe raw-spike-eta 0.0)))
+  (define bldg-upg-spike-eta (compute-in-progress-upgrade-spike-eta-sec ally-buildings))
+  (define raw-eta-fl (flmax 0.0 (fl->safe raw-spike-eta 0.0)))
+  (define spike-eta
+    (cond
+      [(and (fl> raw-eta-fl 0.0) (fl> bldg-upg-spike-eta 0.0))
+       (flmin raw-eta-fl bldg-upg-spike-eta)]
+      [(fl> raw-eta-fl 0.0) raw-eta-fl]
+      [else bldg-upg-spike-eta]))
+  (define upgrade-spike-imminent?
+    (and (fl> bldg-upg-spike-eta 0.0)
+         (fl<= bldg-upg-spike-eta OP-UPGRADE-SPIKE-HOLD-SEC)))
   ;; Only small early 2-base flagship tech timings (`< 12%` max supply, empty local map)
-  ;; wait above parity; midgame armies (`>= 1.05x`) NEVER stall on secondary tech addons!
+  ;; wait above parity on building addons; completing `OP-POWER-SPIKE-UPGRADE-SET` upgrades
+  ;; (`<= 20s` remaining on Stim/Shield/Charge/Blink/Lance/+1) stage cleanly in `'pre-arc-hold`
+  ;; below 1.35x before launching a synchronized `'commit-push` on completion!
   (define early-flagship-spike-wait?
     (and (null? local-enemy-cluster)
          (<= eff-our-bases 2)
@@ -1352,7 +1741,10 @@
          (fl<= spike-eta OP-SPIKE-WINDOW-SEC)
          (not home-threat-active?)
          (not owm-sh-cooldown?)
-         (fl< eff-power-ratio (if early-flagship-spike-wait? 2.50 1.05))))
+         (or (and upgrade-spike-imminent?
+                  (null? local-enemy-cluster)
+                  (fl< eff-power-ratio 1.35))
+             (fl< eff-power-ratio (if early-flagship-spike-wait? 2.50 1.05)))))
   (define uphill-brake-active?
     (and uphill-disadv?
          (not th-threat-active?)
@@ -1375,6 +1767,152 @@
     (and (pair? own-th-pts)
          (pair? main-cluster)
          (pt-within-owned-th-radius? main-cx main-cy OP-OWN-TERRITORY-CLASH-RADIUS)))
+  ;; Rolling 6s (`134f`) > 2.0x cost-loss `'retreat-regroup` circuit-breaker:
+  ;; Halts single-file mid-map drip-feed attrition when losing >= 350 value at > 2.0x
+  ;; enemy losses over 6.0s. Strictly NEVER fires on winning pushes (`>= 1.05x` unless
+  ;; bleeding into an unanswered siege wall), never re-latches on fleeing losses
+  ;; (`not already-latched?` + 9.0s post-latch refractory), excludes morphing cocoons /
+  ;; burrowed units / loaded transport cargo from `raw-ally-died`, and never fires on
+  ;; own-territory (`<= 38t`) defense, home threats, routed enemies, or 0-TH arenas!
+  (define attrition-circuit-breaker-active?
+    (and (tactical-op-state? op-state)
+         live-obs?
+         (not skip-build-order?)
+         (not cheese-committed?)
+         has-home-base?
+         (pair? own-th-pts)
+         (let* ([cur-ally-tags
+                 (for/hasheqv ([u (in-list vis-ally-combat)]
+                               #:when (and (hash? u)
+                                           (exact-integer? (hash-ref u 'id #f))
+                                           (> (hash-ref u 'id) 0)
+                                           (not (free-summon-unit-sym? (rec-canon-sym u)))))
+                   (values (hash-ref u 'id) (unit-res-val u)))]
+                ;; Collect all living ally IDs (incl. morphing cocoons, burrowed units, buildings,
+                ;; and explicit loaded transport passengers) plus untagged transport cargo space
+                ;; so morphs (`ravager-cocoon`, `baneling-cocoon`, `lurker-egg`) and Medivac/Prism
+                ;; pickups are NEVER miscounted as combat deaths!
+                [all-live-ally-ids (make-hasheqv)]
+                [seen-transport-ids (make-hasheqv)]
+                [cur-untagged-cargo-space 0.0]
+                [_scan-live
+                 (let ([record-transport-cargo!
+                        (lambda (u)
+                          (when (hash? u)
+                            (define tid (hash-ref u 'id (hash-ref u 'tag 0)))
+                            (when (and (exact-integer? tid) (> tid 0))
+                              (hash-set! all-live-ally-ids tid #t))
+                            (define raw-pax (or (hash-ref u 'passengers #f) (hash-ref u 'cargo-tags #f)))
+                            (define tagged-pax-cnt 0)
+                            (when (list? raw-pax)
+                              (for ([p (in-list raw-pax)])
+                                (define pid
+                                  (cond
+                                    [(exact-integer? p) p]
+                                    [(hash? p) (hash-ref p 'id (hash-ref p 'tag 0))]
+                                    [else 0]))
+                                (when (and (exact-integer? pid) (> pid 0))
+                                  (hash-set! all-live-ally-ids pid #t)
+                                  (set! tagged-pax-cnt (add1 tagged-pax-cnt)))))
+                            (define cspace (fl->safe (hash-ref u 'cargo-space-taken 0.0) 0.0))
+                            (when (and (fl> cspace 0.0)
+                                       (= tagged-pax-cnt 0)
+                                       (or (not (exact-integer? tid))
+                                           (<= tid 0)
+                                           (not (hash-has-key? seen-transport-ids tid))))
+                              (when (and (exact-integer? tid) (> tid 0))
+                                (hash-set! seen-transport-ids tid #t))
+                              (set! cur-untagged-cargo-space (fl+ cur-untagged-cargo-space cspace)))))])
+                   (for ([u (in-list ally-src)]) (record-transport-cargo! u))
+                   (for ([b (in-list ally-buildings)]) (record-transport-cargo! b))
+                   (when fp-ok?
+                     (for ([tr (in-list (frame-perception-ally-transports fp))])
+                       (record-transport-cargo! tr))))]
+                [prev-rec (hash-ref op-state-attrition-table op-state #f)]
+                [prev-samples (if (vector? prev-rec) (vector-ref prev-rec 0) '())]
+                [prev-tags (if (vector? prev-rec) (vector-ref prev-rec 1) #f)]
+                [prev-dest (if (vector? prev-rec) (vector-ref prev-rec 2) owm-destroyed-val)]
+                [prev-latch (if (vector? prev-rec) (vector-ref prev-rec 3) -99999)]
+                [prev-f (if (vector? prev-rec) (vector-ref prev-rec 4) -1)]
+                [prev-refractory
+                 (if (and (vector? prev-rec) (>= (vector-length prev-rec) 6))
+                     (vector-ref prev-rec 5)
+                     -99999)]
+                [prev-untagged-cargo
+                 (if (and (vector? prev-rec) (>= (vector-length prev-rec) 7))
+                     (vector-ref prev-rec 6)
+                     cur-untagged-cargo-space)]
+                [already-latched? (< cur-frame prev-latch)]
+                [in-refractory? (< cur-frame prev-refractory)]
+                [step-valid? (and (hash? prev-tags)
+                                  (>= prev-f 0)
+                                  (> cur-frame prev-f)
+                                  (<= (- cur-frame prev-f) OP-ATTRITION-WINDOW-FRAMES))]
+                [cargo-val-delta
+                 (if step-valid?
+                     (fl* OP-ATTRITION-CARGO-UNIT-VAL
+                          (flmax 0.0 (fl- cur-untagged-cargo-space prev-untagged-cargo)))
+                     0.0)]
+                [raw-ally-died
+                 (if (and step-valid? (not already-latched?))
+                     (flmax 0.0
+                            (fl- (for/fold ([s 0.0]) ([(tid tval) (in-hash prev-tags)])
+                                   (if (or (hash-has-key? cur-ally-tags tid)
+                                           (hash-has-key? all-live-ally-ids tid)
+                                           (and fp-ok? (fp-ally-unit-by-tag fp tid)))
+                                       s
+                                       (fl+ s tval)))
+                                 cargo-val-delta))
+                     0.0)]
+                [enemy-died
+                 (if step-valid?
+                     (flmax 0.0 (fl- owm-destroyed-val prev-dest))
+                     0.0)]
+                [pruned
+                 (if already-latched?
+                     '()
+                     (for/list ([smp (in-list prev-samples)]
+                                #:when (and (vector? smp)
+                                            (<= (- cur-frame (vector-ref smp 0)) OP-ATTRITION-WINDOW-FRAMES)))
+                       smp))]
+                [samples
+                 (if (and (not already-latched?)
+                          (or (fl> raw-ally-died 0.0) (fl> enemy-died 0.0)))
+                     (cons (vector cur-frame raw-ally-died enemy-died) pruned)
+                     pruned)]
+                [win-ally-lost
+                 (for/fold ([s 0.0]) ([smp (in-list samples)]) (fl+ s (vector-ref smp 1)))]
+                [win-enemy-lost
+                 (for/fold ([s 0.0]) ([smp (in-list samples)]) (fl+ s (vector-ref smp 2)))]
+                [trip-now?
+                 (and (not already-latched?)
+                      (not in-refractory?)
+                      (pair? local-enemy-cluster)
+                      (fl>= local-enemy-val 200.0)
+                      (or (fl< eff-power-ratio OP-ATTRITION-MAX-POWER-RATIO)
+                          unanswered-ground-siege-wall?
+                          unanswered-air-siege-wall?)
+                      (fl>= win-ally-lost OP-ATTRITION-MIN-LOSS-VAL)
+                      (fl> win-ally-lost (fl* OP-ATTRITION-LOSS-RATIO (flmax 50.0 win-enemy-lost))))]
+                [next-latch
+                 (if trip-now?
+                     (+ cur-frame OP-ATTRITION-LATCH-FRAMES)
+                     prev-latch)]
+                [next-refractory
+                 (if trip-now?
+                     (+ cur-frame OP-ATTRITION-LATCH-FRAMES OP-ATTRITION-REFRACTORY-FRAMES)
+                     prev-refractory)]
+                [stored-samples (if trip-now? '() samples)])
+           (hash-set! op-state-attrition-table op-state
+                      (vector stored-samples cur-ally-tags owm-destroyed-val next-latch cur-frame
+                              next-refractory cur-untagged-cargo-space))
+           (and (< cur-frame next-latch)
+                (pair? local-enemy-cluster)
+                (fl>= local-enemy-val 200.0)
+                (not enemy-near-main?)
+                (not home-threat-active?)
+                (not own-territory-or-recent-home?)
+                (not main-in-own-territory?)))))
   (define locust-kite-now?
     (and owm-locust-wave?
          (>= owm-summon-cnt 6)
@@ -1390,14 +1928,31 @@
          (cons (exact->inexact (car choke-redirect-xy))
                (exact->inexact (cdr choke-redirect-xy)))))
 
-  ;; Safe regroup / pre-arc anchor points
+  ;; Safe regroup / pre-arc anchor points (prefer active-mining spine anchor when older home bases mine out)
   (define default-regroup-pt
     (cond
       [home-breach-detected?
        (cons (rec-x (car home-breach-threats) bx)
              (rec-y (car home-breach-threats) by))]
+      [(and spine-anchor-pt
+            (not eff-enemy-near-main?)
+            (or (pair? mining-frontier-anchor)
+                (not (and (pair? fallback-pt) (real? (car fallback-pt)) (real? (cdr fallback-pt))))
+                (not home-threat-active?)))
+       spine-anchor-pt]
       [(and (pair? fallback-pt) (real? (car fallback-pt)) (real? (cdr fallback-pt)))
        (cons (exact->inexact (car fallback-pt)) (exact->inexact (cdr fallback-pt)))]
+      [(and home-threat-active? (pair? home-enemy-units) (pair? own-th-pts))
+       (let* ([hx (rec-x (car home-enemy-units) nx)]
+              [hy (rec-y (car home-enemy-units) ny)]
+              [near-th
+               (for/fold ([bt (car own-th-pts)]
+                          [bd (dist2d-fl (caar own-th-pts) (cdar own-th-pts) hx hy)]
+                          #:result bt)
+                         ([tp (in-list (cdr own-th-pts))])
+                 (define d (dist2d-fl (car tp) (cdr tp) hx hy))
+                 (if (fl< d bd) (values tp d) (values bt bd)))])
+         near-th)]
       [(>= eff-our-bases 2)
        (cons nx ny)]
       [else
@@ -1433,7 +1988,11 @@
            (not has-home-base?)
            enemy-main-cleared?
            decisive-victory?
-           (>= supply-used (inexact->exact (floor (* 0.90 SC2-MAX-SUPPLY)))))
+           (and (>= supply-used (inexact->exact (floor (* 0.90 SC2-MAX-SUPPLY))))
+                (not home-threat-active?)
+                (not t3-convergence-hold?)
+                (not split-map-eco-lead-hold?)
+                (not split-map-eco-behind?)))
        (cons 'commit-push 'all-in-or-endgame)]
       ;; 2. Home defense: NEVER split an active home fight (`active-home-defense-engaged?`)
       [home-threat-active?
@@ -1445,15 +2004,20 @@
        (if (or eff-enemy-near-main? active-home-defense-engaged? local-home-ok?)
            (cons 'defend-home 'home-defense-commit)
            (cons 'pre-arc-hold 'home-outer-base-pre-arc))]
-      ;; 3. Free-summon anti-bait or genuinely outgunned mid-map fight
+      ;; 3. Free-summon anti-bait, rolling 6s > 2.0x attrition circuit-breaker, or genuinely outgunned mid-map fight
       ;;    (NEVER triggers `'retreat-regroup` inside our own 38t TH perimeter, during the 112f
-      ;;     post-home-contact holdover, or on stale pullback!)
+      ;;     post-home-contact holdover, on 0-TH Arenas, or on stale pullback!)
       [(or locust-kite-now?
+           attrition-circuit-breaker-active?
            (and (not own-territory-or-recent-home?)
                 (pair? local-enemy-cluster)
+                (not split-map-anti-starvation-commit?)
                 (fl< eff-power-ratio retreat-thresh)))
        (cons 'retreat-regroup
-             (if locust-kite-now? 'locust-wave-kite 'outgunned-retreat))]
+             (cond
+               [locust-kite-now? 'locust-wave-kite]
+               [attrition-circuit-breaker-active? 'attrition-circuit-breaker]
+               [else 'outgunned-retreat]))]
       ;; 3a. Locust-cooldown counter-push (`>= 4` known Swarm Hosts, 0 live Locusts -> 43s CD):
       ;;     Immediately counter-push or flank-strike while Swarm Hosts are defenseless rather
       ;;     than holding passively at home (pullback / dispersion / choke / inflated OWM value).
@@ -1464,9 +2028,19 @@
       ;; 3b. Wave-loss rebuild stages cleanly in `'regroup-stage` (not when winning a live clash)
       [(and pullback-active?
             (not own-territory-clash?)
+            (not split-map-anti-starvation-commit?)
             (not (and (pair? local-enemy-cluster)
                       (fl>= eff-power-ratio base-commit-thresh))))
        (cons 'regroup-stage 'wave-loss-regroup-stage)]
+      ;; 3c. Pre-200 Tier-3 convergence hold (135..190 supply, <= 30s T3 ETA, clear 38t, < 1.45x EHP)
+      [t3-convergence-hold?
+       (cons 'pre-arc-hold 't3-convergence-hold)]
+      ;; 3d. Split-map anti-starvation pressure (eco-horizon-ratio <= 0.82, >= 180 supply, >= 0.92x EHP)
+      [split-map-anti-starvation-commit?
+       (cons 'commit-push 'split-map-anti-starvation-push)]
+      ;; 3e. Split-map resource-leader choke discipline (eco-horizon-ratio >= 1.25, < 1.35x EHP)
+      [split-map-eco-lead-hold?
+       (cons 'pre-arc-hold 'split-map-eco-lead-contain)]
       ;; 4. Flank / soft-outer-base rotation around fortified chokes, uphill sieges,
       ;;    unanswered air-siege walls, or unanswered ground siege-walls (`>= 4` sieged Tanks)
       [(and valid-redirect-pt
@@ -1530,9 +2104,12 @@
                (eq? cand-mode 'retreat-regroup)
                eff-enemy-near-main?
                active-home-defense-engaged?
+               home-38t-under-attack?
                owm-sh-cooldown?
                sh-cooldown-counter-push?
                eff-power-spike?
+               split-map-anti-starvation-commit?
+               (fl>= ally-enemy-ehp-ratio OP-T3-CONVERGENCE-CRUSH-RATIO)
                (fl>= eff-power-ratio (fl+ base-commit-thresh 0.20))))
          (define eff-mode
            (if (and dwell-active?
@@ -1682,6 +2259,18 @@
   (define reserve-home-detector?
     (and (or owm-req-det? owm-hidden-gas-tech? owm-1base-2gas?) #t))
 
+  (define eff-spike-eta-out
+    (if (and (fl> eff-t3-eta-sec 0.0) (fl<= eff-t3-eta-sec OP-T3-CONVERGENCE-WINDOW-SEC))
+        (if (fl> spike-eta 0.0) (flmin spike-eta eff-t3-eta-sec) eff-t3-eta-sec)
+        spike-eta))
+  (define eff-redirect-target-pt
+    (cond
+      [(eq? final-mode 'flank-rotate) valid-redirect-pt]
+      [(eq? final-rationale 'split-map-anti-starvation-push)
+       (or valid-redirect-pt
+           (pick-softest-outer-enemy-expansion enemy-buildings vis-enemy-combat ex0 ey0))]
+      [else #f]))
+
   (tactical-op-plan
    final-mode
    delay-harass-allowed?
@@ -1690,10 +2279,10 @@
    eff-pre-arc-anchor-pt
    (if (memq final-mode '(pre-arc-hold regroup-stage)) eff-pre-arc-anchor-pt #f)
    (if (memq final-mode '(pre-arc-hold regroup-stage)) facing-pt #f)
-   (if (eq? final-mode 'flank-rotate) valid-redirect-pt #f)
+   eff-redirect-target-pt
    scout-ambiguous-pad
    reserve-home-detector?
-   spike-eta
+   eff-spike-eta-out
    local-cohesion
    local-cluster-val
    eff-enemy-threat-val
@@ -2353,26 +2942,32 @@
         1.0))
 
   (define active-spike-eta-sec
-    (let ([has-col? (and fp-ok? (> (fp-ally-count fp 'colossus) 0))]
-          [has-robo? (and fp-ok? (> (fp-ally-total-count fp 'robotics-facility) 0))])
-      (if (and fp-ok?
-               (zero? (hash-count (frame-perception-ally-in-prog-counts fp)))
-               (or (not has-robo?) has-col?))
-          0.0
-          (for/fold ([best 0.0]) ([b (in-list (or ally-bldgs '()))] #:when (hash? b))
-            (define bp (fl->safe (hash-ref b 'build-progress 1.0) 1.0))
-            (define cs (op-canon-struct-sym (rec-raw-sym b)))
-            (cond
-              [(and (fl< bp SC2-BUILD-COMPLETE-PROGRESS)
-                    (memq cs '(robotics-bay spire factory-techlab starport-techlab templar-archive)))
-               (let ([eta (fl* (fl- 1.0 bp) 36.0)])
-                 (if (and (fl> eta 0.0) (or (fl<= best 0.0) (fl< eta best))) eta best))]
-              [(and (eq? cs 'robotics-bay)
-                    (fl>= bp SC2-BUILD-COMPLETE-PROGRESS)
-                    has-robo?
-                    (not has-col?))
-               (if (or (fl<= best 0.0) (fl< 15.0 best)) 15.0 best)]
-              [else best])))))
+    (let* ([has-col? (and fp-ok? (> (fp-ally-count fp 'colossus) 0))]
+           [has-robo? (and fp-ok? (> (fp-ally-total-count fp 'robotics-facility) 0))]
+           [upg-eta (compute-in-progress-upgrade-spike-eta-sec ally-bldgs)]
+           [bldg-eta
+            (if (and fp-ok?
+                     (zero? (hash-count (frame-perception-ally-in-prog-counts fp)))
+                     (or (not has-robo?) has-col?))
+                0.0
+                (for/fold ([best 0.0]) ([b (in-list (or ally-bldgs '()))] #:when (hash? b))
+                  (define bp (fl->safe (hash-ref b 'build-progress 1.0) 1.0))
+                  (define cs (op-canon-struct-sym (rec-raw-sym b)))
+                  (cond
+                    [(and (fl< bp SC2-BUILD-COMPLETE-PROGRESS)
+                          (memq cs '(robotics-bay spire factory-techlab starport-techlab templar-archive)))
+                     (let ([eta (fl* (fl- 1.0 bp) 36.0)])
+                       (if (and (fl> eta 0.0) (or (fl<= best 0.0) (fl< eta best))) eta best))]
+                    [(and (eq? cs 'robotics-bay)
+                          (fl>= bp SC2-BUILD-COMPLETE-PROGRESS)
+                          has-robo?
+                          (not has-col?))
+                     (if (or (fl<= best 0.0) (fl< 15.0 best)) 15.0 best)]
+                    [else best])))])
+      (cond
+        [(and (fl> upg-eta 0.0) (fl> bldg-eta 0.0)) (flmin upg-eta bldg-eta)]
+        [(fl> upg-eta 0.0) upg-eta]
+        [else bldg-eta])))
 
   (op-context-signals
    our-combat-val
@@ -2778,6 +3373,11 @@
          #:nat-y [nat-y base-y]
          #:third-x [third-x nat-x]
          #:third-y [third-y nat-y]
+         #:enemy-x [enemy-x 160.5]
+         #:enemy-y [enemy-y 160.5]
+         #:mining-frontier-anchor [mining-frontier-anchor #f]
+         #:ally-ths [ally-ths '()]
+         #:mineral-patches [mineral-patches '()]
          #:excluded-tag-sets [excluded-sets '()]
          #:solo-harass-exempt-fn [solo-exempt-fn #f]
          #:perception [fp #f])
@@ -2785,23 +3385,60 @@
   (define fby (fl->safe base-y 32.5))
   (define fnx (fl->safe nat-x fbx))
   (define fny (fl->safe nat-y fby))
-  (define-values (stage-x stage-y)
-    (if enemy-within-14-of-th?
-        (let* ([dx (fl- fnx fbx)]
-               [dy (fl- fny fby)]
-               [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))]
-               [step (flmin 5.0 (fl* 0.35 d))])
-          (values (fl+ fbx (fl* step (fl/ dx d)))
-                  (fl+ fby (fl* step (fl/ dy d)))))
-        (if (>= (or live-ths 1) 3)
-            (values (fl->safe third-x fnx) (fl->safe third-y fny))
-            (values fnx fny))))
+  (define fex (fl->safe enemy-x 160.5))
+  (define fey (fl->safe enemy-y 160.5))
   (define fp-ok? (frame-perception? fp))
-  (define e-grid (and fp-ok? (frame-perception-enemy-all-grid fp)))
+  (define eff-ths
+    (cond
+      [(and (list? ally-ths) (pair? ally-ths)) ally-ths]
+      [fp-ok? (frame-perception-ally-ths fp)]
+      [else '()]))
   (define vis-ec
     (for/list ([e (in-list (if fp-ok? (frame-perception-enemy-combat-units fp) (or enemy-units '())))]
                #:when (and (rec-vis-live? e) (rec-live-combat-record? e)))
       e))
+  (define spine-pt
+    (compute-active-mining-spine-anchor
+     eff-ths fex fey
+     #:mineral-patches mineral-patches
+     #:explicit-anchor mining-frontier-anchor
+     #:fallback-pt #f))
+  (define enemy-at-main?
+    (for/or ([e (in-list vis-ec)])
+      (fl<= (dist2d-fl (rec-x e 9999.0) (rec-y e 9999.0) fbx fby) 20.0)))
+  (define-values (stage-x stage-y)
+    (cond
+      [enemy-within-14-of-th?
+       (cond
+         [(and spine-pt (not enemy-at-main?))
+          (if (and (pair? vis-ec) (pair? eff-ths))
+              (let* ([ex-1 (rec-x (car vis-ec) (car spine-pt))]
+                     [ey-1 (rec-y (car vis-ec) (cdr spine-pt))]
+                     [best-th
+                      (for/fold ([bt #f] [bd +inf.0] #:result bt)
+                                ([th (in-list eff-ths)] #:when (rec-xy? th))
+                        (define thx (rec-x th fbx))
+                        (define thy (rec-y th fby))
+                        (define d (dist2d-fl thx thy ex-1 ey-1))
+                        (if (fl< d bd) (values (cons thx thy) d) (values bt bd)))])
+                (if best-th
+                    (values (car best-th) (cdr best-th))
+                    (values (car spine-pt) (cdr spine-pt))))
+              (values (car spine-pt) (cdr spine-pt)))]
+         [else
+          (let* ([dx (fl- fnx fbx)]
+                 [dy (fl- fny fby)]
+                 [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))]
+                 [step (flmin 5.0 (fl* 0.35 d))])
+            (values (fl+ fbx (fl* step (fl/ dx d)))
+                    (fl+ fby (fl* step (fl/ dy d)))))])]
+      [spine-pt
+       (values (car spine-pt) (cdr spine-pt))]
+      [(>= (or live-ths 1) 3)
+       (values (fl->safe third-x fnx) (fl->safe third-y fny))]
+      [else
+       (values fnx fny)]))
+  (define e-grid (and fp-ok? (frame-perception-enemy-all-grid fp)))
   (define stage-cands
     (for/list ([u (in-list (or combat-units '()))]
                #:when (let* ([uid (hash-ref u 'id -1)]

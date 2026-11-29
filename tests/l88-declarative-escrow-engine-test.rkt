@@ -967,8 +967,8 @@
                (not (not (memq 'templar-archive (macro-game-plan-desired-tech-roots pvp-ht-plan))))
                (not (not (memq 'fleet-beacon (macro-brain-decision-scheduled-ids pvp-vr2-unlock-fb))))
                (not (memq 'void-ray (macro-brain-decision-scheduled-ids pvp-vr2-unlock-fb)))
-               (not (not (memq 'carrier (macro-brain-decision-scheduled-ids pvp-fb-ready-carrier)))))
-          (format "4h. PvP anti-Tempest FleetBeacon/Carrier & HT Archon failed: vr2Sched=~s fbSched=~s"
+               (not (not (memq 'tempest (macro-brain-decision-scheduled-ids pvp-fb-ready-carrier)))))
+          (format "4h. PvP anti-Tempest FleetBeacon/Tempest & HT Archon failed: vr2Sched=~s fbSched=~s"
                   (macro-brain-decision-scheduled-ids pvp-vr2-unlock-fb)
                   (macro-brain-decision-scheduled-ids pvp-fb-ready-carrier)))
 
