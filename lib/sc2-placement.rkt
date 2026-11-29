@@ -4590,7 +4590,10 @@
   (define-values (ax ay) (terran-addon-pad-pos cx cy))
   (and (placement-site-free? free-canon cx cy phys-aabbs eff-addon-aabbs exp-pads #f)
        (or (<= min-bldg-gap 0.0)
-           (not (ormap (lambda (b) (aabb-edge-gap-lt? cx cy hw hh b min-bldg-gap)) phys-aabbs)))
+           (and (not (ormap (lambda (b) (aabb-edge-gap-lt? cx cy hw hh b min-bldg-gap)) phys-aabbs))
+                (not (ormap (lambda (b) (aabb-edge-gap-lt? cx cy hw hh b min-bldg-gap)) eff-addon-aabbs))
+                (or (not addon-fac?)
+                    (not (ormap (lambda (b) (aabb-edge-gap-lt? ax ay 1.0 1.0 b min-bldg-gap)) phys-aabbs)))))
        (not (ormap (lambda (b) (aabb-overlaps? cx cy hw hh b)) res-aabbs))
        (not (ormap (lambda (b) (aabb-overlaps? cx cy hw hh b)) disallow-aabbs))
        (or (not addon-fac?)
@@ -4758,7 +4761,8 @@
 ;; Selects Terran `2x5` Production Matrix origin `(values ox oy col-step row-step)` (`dx=7.0`, `dy=5.0`).
 (define (resolve-terran-2x5-matrix-frame bx-f by-f away-ux away-uy rampx rampy ramp-wall
                                          ally-bldgs phys-aabbs addon-aabbs res-aabbs exp-pads
-                                         grids-ok? w h pref bref href main-h corridors)
+                                         grids-ok? w h pref bref href main-h corridors
+                                         [egress-corridors '()])
   (define wall-bx (and (hash? ramp-wall) (pair? (hash-ref ramp-wall 'barracks #f))
                        (car (hash-ref ramp-wall 'barracks #f))))
   (define wall-by (and (hash? ramp-wall) (pair? (hash-ref ramp-wall 'barracks #f))
@@ -4768,8 +4772,9 @@
               (define x (exact->inexact (hash-ref b 'x bx-f)))
               (define y (exact->inexact (hash-ref b 'y by-f)))
               (and (<= (dist2d x y bx-f by-f) 28.0)
-                   (or (not (real? wall-bx)) (> (dist2d x y wall-bx wall-by) 3.5))
-                   (> (dist2d x y rampx rampy) 4.0)))
+                   (or (not (real? wall-bx)) (> (dist2d x y wall-bx wall-by) 4.5))
+                   (> (dist2d x y rampx rampy) 6.5)
+                   (>= (point-to-segment-dist2d x y bx-f by-f rampx rampy) 3.0)))
             (filter-ally-structures-by-syms ally-bldgs '(barracks factory starport))))
   (define perp-ux (- away-uy))
   (define perp-uy away-ux)
@@ -4807,7 +4812,7 @@
      (values ax ay best-cd best-rd)]
     [else
      ;; Exact branch-and-bound in descending geometric-score order: max valid-cnt is 10 (+250.0),
-     ;; with per-call half-tile memoization and inner remaining-slot pruning.
+     ;; with per-call half-tile memoization, >= 2.0t Tank-safe avenues, and egress-corridor clearance.
      (define slot-cache (make-hasheq))
      (define (matrix-slot-valid? sx sy)
        (and (placement-in-playable-bounds? sx sy)
@@ -4820,7 +4825,10 @@
                   (let ([v (simcity-site-valid? 'barracks sx sy phys-aabbs addon-aabbs res-aabbs exp-pads
                                                 grids-ok? w h pref bref href main-h
                                                 #:corridors corridors
-                                                #:corridor-min-dist 2.3)])
+                                                #:corridor-min-dist 2.3
+                                                #:egress-corridors egress-corridors
+                                                #:egress-min-dist 3.0
+                                                #:min-bldg-gap 2.0)])
                     (hash-set! slot-cache k v)
                     v)))))
      (define slot-coords
@@ -5033,13 +5041,17 @@
   (define ramp-pt (and (hash? ramp-wall) (hash-ref ramp-wall 'barracks #f)))
   (define rampx (if (pair? ramp-pt) (car ramp-pt) (+ bx-f (* 0.35 (- nx-f bx-f)))))
   (define rampy (if (pair? ramp-pt) (cdr ramp-pt) (+ by-f (* 0.35 (- ny-f by-f)))))
+  (define terran-egress-corridors (list (list bx-f by-f rampx rampy)))
   (define-values (mx0 my0 cd rd)
     (resolve-terran-2x5-matrix-frame bx-f by-f away-ux away-uy rampx rampy ramp-wall
                                      ally-bldgs phys-aabbs addon-aabbs res-aabbs exp-pads
-                                     grids-ok? w h pref bref href main-h corridors))
+                                     grids-ok? w h pref bref href main-h corridors terran-egress-corridors))
   (define matrix-aabb (make-terran-matrix-exclusion-aabb mx0 my0 cd rd))
   (define snap-fn (if (sc2-odd-footprint-structure? canon) snap-3x3-coord snap-2x2-coord))
-  (define (first-valid cands [tgt-h main-h] [disallow '()] [req-terr? #t])
+  (define (first-valid cands [tgt-h main-h] [disallow '()] [req-terr? #t]
+                       #:min-gap [min-gap 0.0]
+                       #:egress [egress '()]
+                       #:egress-min-dist [egress-min-dist 3.0])
     (for/first ([pt (in-list cands)]
                 #:do [(define sx (snap-fn (car pt)))
                       (define sy (snap-fn (cdr pt)))]
@@ -5047,11 +5059,14 @@
                                             grids-ok? w h pref bref href tgt-h
                                             #:disallow-aabbs disallow
                                             #:corridors corridors
+                                            #:egress-corridors egress
+                                            #:egress-min-dist egress-min-dist
+                                            #:min-bldg-gap min-gap
                                             #:require-terrain? req-terr?))
       (cons sx sy)))
   (define picked
     (cond
-      ;; 1. 2x5 Production Matrix (`dx=7.0`, `dy=5.0` aligned, AddOns & 2-tile egress guaranteed)
+      ;; 1. 2x5 Production Matrix (`dx=7.0`, `dy=5.0` aligned, AddOns & >= 2.0t Tank-safe egress guaranteed!)
       [(memq canon '(barracks factory starport))
        (define (slot-in-base-or-nat? pt)
          (or (<= (dist2d (car pt) (cdr pt) bx-f by-f) 22.0)
@@ -5066,22 +5081,29 @@
                  (for*/list ([c (in-list '(-1 5 -2 6))]
                              [r (in-list '(0 1 -1 2))])
                    (cons (+ mx0 (* c cd)) (+ my0 (* r rd))))))
-       (or (first-valid primary-slots main-h)
-           (first-valid overflow-slots main-h)
-           (first-valid (append primary-slots overflow-slots) nat-h)
-           (for*/first ([allow-addon? (in-list '(#f #t))]
-                        [pt (in-list (append primary-slots overflow-slots))]
+       (define all-matrix-slots (append primary-slots overflow-slots))
+       (or (first-valid primary-slots main-h '() #t #:min-gap 2.0 #:egress terran-egress-corridors)
+           (first-valid overflow-slots main-h '() #t #:min-gap 2.0 #:egress terran-egress-corridors)
+           (first-valid all-matrix-slots main-h '() #t #:min-gap 1.75 #:egress terran-egress-corridors)
+           (first-valid all-matrix-slots nat-h '() #t #:min-gap 2.0 #:egress terran-egress-corridors)
+           (first-valid all-matrix-slots nat-h '() #t #:min-gap 1.75 #:egress terran-egress-corridors)
+           (for*/first ([gap-v (in-list '(2.0 1.75 0.0))]
+                        [allow-addon? (in-list '(#f #t))]
+                        [pt (in-list all-matrix-slots)]
                         #:do [(define sx (snap-fn (car pt)))
                               (define sy (snap-fn (cdr pt)))]
                         #:when (simcity-site-valid? canon sx sy phys-aabbs addon-aabbs res-aabbs exp-pads
                                                     grids-ok? w h pref bref href
                                                     (if (<= (dist2d sx sy bx-f by-f) 22.0) main-h nat-h)
                                                     #:disallow-aabbs '()
-                                                    #:corridors '()
+                                                    #:corridors (if (> gap-v 0.0) corridors '())
+                                                    #:egress-corridors (if (> gap-v 0.0) terran-egress-corridors '())
+                                                    #:min-bldg-gap gap-v
                                                     #:require-terrain? grids-ok?
                                                     #:allow-addon-overlap? allow-addon?))
              (cons sx sy)))]
-      ;; 2. SupplyDepot: ramp wall slots first, then outer cliff perimeter vision ring (never inside matrix)
+      ;; 2. SupplyDepot: ramp wall slots first (exact 0.0t wall seal), then outer cliff perimeter vision ring
+      ;;    with >= 2.0t clearance from non-wall structures (never jamming Tanks behind Factory/Barracks!)
       [(eq? canon 'supply-depot)
        (define wall-depots
          (filter pair?
@@ -5091,7 +5113,7 @@
            (let ()
              (define existing-depots (filter-ally-structures-by-syms ally-bldgs '(supply-depot)))
              (define base-ang (atan away-uy away-ux))
-             (define ring-cands
+             (define (build-ring-cands gap-v eg-corr)
                (sort
                 (for*/list ([rad (in-list '(13.0 15.0 11.5 17.5 9.5))]
                             [k (in-range 0 16)])
@@ -5102,7 +5124,9 @@
                     (simcity-site-valid? 'supply-depot rx ry phys-aabbs addon-aabbs res-aabbs exp-pads
                                          grids-ok? w h pref bref href main-h
                                          #:disallow-aabbs (list matrix-aabb)
-                                         #:corridors corridors))
+                                         #:corridors corridors
+                                         #:egress-corridors eg-corr
+                                         #:min-bldg-gap gap-v))
                   (define sc
                     (if (not valid?)
                         -99999.0
@@ -5117,9 +5141,13 @@
                              (if (and has-mins? (> (dist2d rx ry min-cx min-cy) 4.0)) 6.0 0.0)))))
                   (list sc rx ry))
                 > #:key first))
-             (or (let ([best-ring (findf (lambda (c) (> (first c) -9000.0)) ring-cands)])
-                   (and best-ring (cons (second best-ring) (third best-ring))))
-                 (first-valid (map (lambda (c) (cons (second c) (third c))) ring-cands) #f (list matrix-aabb) #f))))]
+             (define ring-2t (build-ring-cands 2.0 terran-egress-corridors))
+             (define best-2t (findf (lambda (c) (> (first c) -9000.0)) ring-2t))
+             (or (and best-2t (cons (second best-2t) (third best-2t)))
+                 (let* ([ring-0t (build-ring-cands 0.0 '())]
+                        [best-0t (findf (lambda (c) (> (first c) -9000.0)) ring-0t)])
+                   (or (and best-0t (cons (second best-0t) (third best-0t)))
+                       (first-valid (map (lambda (c) (cons (second c) (third c))) ring-0t) #f (list matrix-aabb) #f))))))]
       ;; 3. Bunkers at Natural/3rd choke
       [(eq? canon 'bunker)
        (define existing-bunkers (filter-ally-structures-by-syms ally-bldgs '(bunker)))
@@ -5215,10 +5243,12 @@
                      [r (in-list '(6.5 9.0 11.5))])
            (define ang (* k (/ (* 2.0 pi) 8.0)))
            (cons (+ nx-f (* r (cos ang))) (+ ny-f (* r (sin ang))))))
-       (or (first-valid cands main-h (list matrix-aabb))
-           (first-valid cands #f (list matrix-aabb) grids-ok?)
+       (or (first-valid cands main-h (list matrix-aabb) #t #:min-gap 2.0 #:egress terran-egress-corridors)
+           (first-valid cands main-h (list matrix-aabb) #t #:min-gap 1.75 #:egress terran-egress-corridors)
+           (first-valid cands #f (list matrix-aabb) grids-ok? #:min-gap 2.0 #:egress terran-egress-corridors)
+           (first-valid cands #f '() grids-ok? #:min-gap 2.0 #:egress terran-egress-corridors)
+           (first-valid nat-cands nat-h '() grids-ok? #:min-gap 2.0 #:egress terran-egress-corridors)
            (first-valid cands #f '() grids-ok?)
-           (first-valid nat-cands nat-h '() grids-ok?)
            (first-valid nat-cands #f '() grids-ok?))]))
   (if picked
       (values (car picked) (cdr picked))
@@ -5226,12 +5256,17 @@
                             (list (cons nx-f ny-f)
                                   (cons bx-f by-f)
                                   (cons (+ bx-f (* 8.0 away-ux)) (+ by-f (* 8.0 away-uy))))
-                            (list (cons (+ bx-f (* 8.0 away-ux)) (+ by-f (* 8.0 away-uy)))
+                            (list (cons mx0 my0)
+                                  (cons (+ bx-f (* 8.0 away-ux)) (+ by-f (* 8.0 away-uy)))
                                   (cons bx-f by-f)
                                   (cons nx-f ny-f)))])
         (simcity-buildable-spiral-fallback
          canon fb-anchors phys-aabbs addon-aabbs res-aabbs exp-pads
          grids-ok? w h pref bref href
+         #:corridors corridors
+         #:egress-corridors (if (memq canon '(bunker missile-turret)) '() terran-egress-corridors)
+         #:egress-min-dist 3.0
+         #:min-bldg-gap (if (memq canon '(bunker missile-turret)) 0.0 2.0)
          #:fallback-pt (cons (+ bx-f (* 8.0 away-ux)) (+ by-f (* 8.0 away-uy)))))))
 
 (define PROTOSS-SIMCITY-RAMP-CACHE (make-hash))

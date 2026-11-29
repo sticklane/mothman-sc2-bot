@@ -514,6 +514,7 @@
          #:prev-pt [prev-pt #f]
          #:bfs-dist-fn [bfs-dist-fn #f]
          #:enemy-capital-air? [enemy-cap-air? #f]
+         #:prefer-natural-choke? [prefer-natural-choke? #f]
          #:flank-sign [flank-sign 1.0])
   (define mw (flmax 64.0 (fl->safe map-w 200.0)))
   (define mh (flmax 64.0 (fl->safe map-h 200.0)))
@@ -645,6 +646,10 @@
             (filter (lambda (p) (fl> (min-dist-to-pts (car p) (cdr p) enemy-pts) 14.0)) th-pts))
           (define front-pt
             (cond
+              [(and prefer-natural-choke?
+                    (= (length th-pts) 2)
+                    (fl> (min-dist-to-pts fnx fny enemy-pts) 8.0))
+               (cons fnx fny)]
               [(pair? safe-ths)
                (for/fold ([best (car safe-ths)]
                           [best-d (dist2d-fl (caar safe-ths) (cdar safe-ths) fex fey)]
@@ -1590,6 +1595,26 @@
      (define (unit-min-enemy-dist ux uy)
        (for/fold ([md +inf.0]) ([e (in-list enemy-combat-recs)])
          (flmin md (dist2d-fl ux uy (rec-x e 9999.0) (rec-y e 9999.0)))))
+     ;; True when >= 1 non-graduated slow/capital ground unit (Colossus/Immortal/Siege Tank/Thor)
+     ;; is staging at home/nat under hold/regroup (`combat-suppress-attack?`), so non-graduated
+     ;; Bio/Gateway escorts batch WITH the slow/capital core instead of marching out alone!
+     (define home-slow-cap-present?
+       (and combat-suppress-attack?
+            (not home-pocket-hold?)
+            (not under-home-attack?)
+            (not enemy-near-main?)
+            (not defensive-muster-active?)
+            (not enemy-near-main-or-nat?)
+            (for/or ([u (in-list combat-units)])
+              (and (unit-eligible-for-staging? u)
+                   (not (reinf-graduated? (rec-id u)))
+                   (or (memq (rec-type-sym u) SLOW-CAPITAL-GROUND-SYMS)
+                       (memq (rec-raw-type-sym u) SLOW-CAPITAL-GROUND-SYMS))
+                   (let ([ux (rec-x u fbx)] [uy (rec-y u fby)])
+                     (and (fl> (unit-min-enemy-dist ux uy) 14.0)
+                          (or (fl<= (dist2d-fl ux uy fbx fby) 26.0)
+                              (and has-nat-combat-prod?
+                                   (fl<= (dist2d-fl ux uy fnx fny) 18.0)))))))))
 
      (for ([u (in-list combat-units)]
            #:when (unit-eligible-for-staging? u))
@@ -1675,9 +1700,10 @@
                           (not defensive-muster-active?)
                           (not enemy-near-main-or-nat?)
                           (let ([hold-slow-cap?
-                                 (and slow-cap-ground?
-                                      combat-suppress-attack?
-                                      (fl> (unit-min-enemy-dist ux uy) 14.0))])
+                                 (and combat-suppress-attack?
+                                      (fl> (unit-min-enemy-dist ux uy) 14.0)
+                                      (or slow-cap-ground?
+                                          (and home-slow-cap-present? (not cohort-only-sym?))))])
                             (if cohort-only-sym?
                                 (or cross-map-rally-far? hold-slow-cap?)
                                 (or has-distant-frontline? hold-slow-cap?)))
@@ -1686,7 +1712,8 @@
                                        in-reinf?))
                               (and has-nat-combat-prod?
                                    (or front-far-from-nat?
-                                       (and slow-cap-ground? combat-suppress-attack?))
+                                       (and combat-suppress-attack?
+                                            (or slow-cap-ground? home-slow-cap-present?)))
                                    (or (fl<= d-nat 16.0)
                                        (and (fl<= d-nat 18.0) in-reinf?))))))))
           (bucket-add! 'main-reinforce u)]))
@@ -1840,7 +1867,12 @@
           #:map-height mh
           #:prev-pt prev-pt
           #:bfs-dist-fn bfs-dist-fn
-          #:enemy-capital-air? (or protect-vs-cap-air? (>= enemy-cap-air-cnt 1))))
+          #:enemy-capital-air? (or protect-vs-cap-air? (>= enemy-cap-air-cnt 1))
+          #:prefer-natural-choke? (and protoss-race?
+                                       (eq? gid 'main-reinforce)
+                                       (not reinf-pocket-active?)
+                                       (not enemy-near-main?)
+                                       (= (length ally-townhalls) 2))))
        (define sx (car stage-pt))
        (define sy (cdr stage-pt))
        (hash-set! anchors-ht gid stage-pt)
@@ -1977,22 +2009,33 @@
 
        ;; Prevent unescorted slow/capital ground units (`colossus`/`immortal`/`siege-tank`/`thor`)
        ;; from advancing cross-map alone while operational posture is hold/regroup (`combat-suppress-attack?`)
-       ;; unless at least 3 escort units accompany them (emergency home scramble / endgame still override).
+       ;; unless at least 3 escort units accompany them (counting both staged members AND nearby
+       ;; graduated escorts within <= 16t of the staging anchor, and never pinning Tanks behind an
+       ;; already-advancing >= 6-unit frontline escort army when not in `reinf-pocket-active?`).
        (define unescorted-slow-cap-hold?
          (and (eq? gid 'main-reinforce)
               combat-suppress-attack?
               (not under-home-attack?)
               (not enemy-near-main?)
+              (or reinf-pocket-active? (< front-cnt 6))
               (ormap (lambda (u)
                        (or (memq (rec-type-sym u) SLOW-CAPITAL-GROUND-SYMS)
                            (memq (rec-raw-type-sym u) SLOW-CAPITAL-GROUND-SYMS)))
                      members)
-              (< (for/sum ([u (in-list members)])
-                   (if (or (memq (rec-type-sym u) SLOW-CAPITAL-GROUND-SYMS)
-                           (memq (rec-raw-type-sym u) SLOW-CAPITAL-GROUND-SYMS))
-                       0
-                       1))
-                 3)))
+              (let ([escort-ids (mutable-seteqv)])
+                (for ([u (in-list members)])
+                  (unless (or (memq (rec-type-sym u) SLOW-CAPITAL-GROUND-SYMS)
+                              (memq (rec-raw-type-sym u) SLOW-CAPITAL-GROUND-SYMS))
+                    (set-add! escort-ids (rec-id u))))
+                (for ([u (in-list combat-units)]
+                      #:when (and (rec-xy? u)
+                                  (or (not protoss-race?) (rec-complete? u))
+                                  (not (memq (rec-type-sym u) NON-REINFORCE-STAGING-SYMS))
+                                  (not (memq (rec-type-sym u) SLOW-CAPITAL-GROUND-SYMS))
+                                  (not (memq (rec-raw-type-sym u) SLOW-CAPITAL-GROUND-SYMS))
+                                  (fl<= (dist2d-fl (rec-x u 9999.0) (rec-y u 9999.0) sx sy) 16.0)))
+                  (set-add! escort-ids (rec-id u)))
+                (< (set-count escort-ids) 3))))
 
        ;; State transitions with hysteresis
        (define cur-state (staging-group-state grp))

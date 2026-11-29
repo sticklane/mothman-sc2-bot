@@ -33,6 +33,7 @@
            dyn-obs-live?
            dyn-unit-id-energy
            dyn-unit-dist2
+           dyn-bunker-has-enemy-within?
            dyn-unit-stealth?
            dyn-unit-snapshot
            dyn-extract-plan-scalars)
@@ -148,6 +149,33 @@
         (let ([dx (fl- def bx)]
               [dy (fl- def by)])
           (fl+ (fl* dx dx) (fl* dy dy)))))
+  (define (dyn-bunker-has-enemy-within? bid ally-bldgs enemy-units enemy-bldgs max-dist2)
+    (define bk
+      (for/or ([b (in-list ally-bldgs)])
+        (and (hash? b)
+             (= (dyn-int (hash-ref b 'id 0) 0) bid)
+             b)))
+    (cond
+      [(not bk) #f]
+      [(< (dyn-unit-build-progress bk) 0.99) #f]
+      [(>= (dyn-int (hash-ref bk 'cargo-space-taken (hash-ref bk 'cargo-used 0)) 0)
+           (max 4 (dyn-int (hash-ref bk 'cargo-space-max (hash-ref bk 'cargo-max 4)) 4)))
+       #f]
+      [(not (and (hash-has-key? bk 'x) (hash-has-key? bk 'y))) #f]
+      [else
+       (define bkx (dyn-real (hash-ref bk 'x 0.0) 0.0))
+       (define bky (dyn-real (hash-ref bk 'y 0.0) 0.0))
+       (and (or (for/or ([eu (in-list enemy-units)])
+                  (and (hash? eu)
+                       (hash-has-key? eu 'x)
+                       (hash-has-key? eu 'y)
+                       (fl<= (dyn-unit-dist2 eu bkx bky 9999.0) max-dist2)))
+                (for/or ([eb (in-list enemy-bldgs)])
+                  (and (hash? eb)
+                       (hash-has-key? eb 'x)
+                       (hash-has-key? eb 'y)
+                       (fl<= (dyn-unit-dist2 eb bkx bky 9999.0) max-dist2))))
+            #t)]))
   (define (dyn-unit-stealth? u)
     (and (hash? u)
          (or (dyn-bool (hash-ref u 'burrowed #f) #f)
@@ -253,6 +281,7 @@
   [dyn-obs-live? (-> Any Boolean)]
   [dyn-unit-id-energy (-> Any (Values Integer Float))]
   [dyn-unit-dist2 (-> Any Float Float Float Float)]
+  [dyn-bunker-has-enemy-within? (-> Integer (Listof Any) (Listof Any) (Listof Any) Float Boolean)]
   [dyn-unit-stealth? (-> Any Boolean)]
   [dyn-unit-snapshot (-> Any Real Real (Values Symbol Integer Float Float Boolean Boolean Float))]
   [dyn-extract-plan-scalars
@@ -1338,11 +1367,16 @@
 (: maybe-push-actor! (-> (HashTable Symbol (Listof actor-entry)) Symbol Float Integer Any Void))
 (define (maybe-push-actor! actor-ht c max-req seq u)
   (define cur-bucket (hash-ref actor-ht c #f))
-  (unless (and cur-bucket (>= (actor-entry-energy (car cur-bucket)) max-req))
-    (define-values (id energy) (dyn-unit-id-energy u))
-    (when (> id 0)
-      (when (or (not cur-bucket) (> energy (actor-entry-energy (car cur-bucket))))
-        (hash-set! actor-ht c (cons (actor-entry seq id energy) (or cur-bucket '())))))))
+  (cond
+    [(eq? c 'bunker)
+     (define-values (id energy) (dyn-unit-id-energy u))
+     (when (> id 0)
+       (hash-set! actor-ht c (cons (actor-entry seq id energy) (or cur-bucket '()))))]
+    [(not (and cur-bucket (>= (actor-entry-energy (car cur-bucket)) max-req)))
+     (define-values (id energy) (dyn-unit-id-energy u))
+     (when (> id 0)
+       (when (or (not cur-bucket) (> energy (actor-entry-energy (car cur-bucket))))
+         (hash-set! actor-ht c (cons (actor-entry seq id energy) (or cur-bucket '())))))]))
 
 (: finalize-actor-ht! (-> (HashTable Symbol (Listof actor-entry)) Void))
 (define (finalize-actor-ht! actor-ht)
@@ -1357,11 +1391,17 @@
        (memq (fast-canon-unit-sym (unit-type-sym u)) syms)
        #t))
 
+(define BUNKER-LOAD-THREAT-RANGE-SQ : Float 90.25) ; physics: 9.5t^2 matching static-defense.rkt bunker load range
+
 (: select-ability-actions-from-ht
    (->* (Symbol (Listof Symbol) (HashTable Symbol (Listof actor-entry)) Integer)
-        (Boolean)
+        (Boolean (Listof Any) (Listof Any) (Listof Any))
         (Listof (Listof Any))))
-(define (select-ability-actions-from-ht situation enemy-comp actor-ht frame [live-obs? #f])
+(define (select-ability-actions-from-ht situation enemy-comp actor-ht frame
+                                        [live-obs? #f]
+                                        [ally-bldgs '()]
+                                        [enemy-units '()]
+                                        [enemy-bldgs '()])
   (define actions : (Listof (Listof Any)) '())
   (: emit! (-> (Listof Any) Void))
   (define (emit! a) (set! actions (cons a actions)))
@@ -1373,6 +1413,19 @@
          (for/or : (Option Integer) ([e (in-list bucket)])
            (and (>= (actor-entry-energy e) min-energy)
                 (actor-entry-id e)))))
+
+  (: find-threatened-bunker (-> (Option Integer)))
+  (define (find-threatened-bunker)
+    (define bucket (hash-ref actor-ht 'bunker #f))
+    (define has-spatial? (or live-obs? (pair? ally-bldgs) (pair? enemy-units) (pair? enemy-bldgs)))
+    (and bucket
+         (for/or : (Option Integer) ([e (in-list bucket)])
+           (define bid (actor-entry-id e))
+           (and (if has-spatial?
+                    (dyn-bunker-has-enemy-within?
+                     bid ally-bldgs enemy-units enemy-bldgs BUNKER-LOAD-THREAT-RANGE-SQ)
+                    #t)
+                bid))))
 
   (: find-unit-any (-> (Listof Symbol) Float (Option Integer)))
   (define (find-unit-any types min-energy)
@@ -1432,7 +1485,7 @@
         => (lambda ([nid : Integer])
              (define bat (find-unit1 'shield-battery 0.0))
              (when bat (emit! (list 'cast-spell nid 'battery-overcharge bat))))]
-       [(find-unit1 'bunker 0.0)
+       [(find-threatened-bunker)
         => (lambda ([bid : Integer])
              (define bio (find-unit-any '(marine marauder) 0.0))
              (when bio (emit! (list 'bunker-load bid bio))))])]
@@ -1451,7 +1504,7 @@
            [bat (find-unit1 'shield-battery 0.0)])
        (when (and nid bat)
          (emit! (list 'cast-spell nid 'battery-overcharge bat))))
-     (let ([bid (find-unit1 'bunker 0.0)]
+     (let ([bid (find-threatened-bunker)]
            [bio (find-unit-any '(marine marauder) 0.0)])
        (when (and bid bio)
          (emit! (list 'bunker-load bid bio))))
@@ -2593,7 +2646,9 @@
                                        #:siege-tank-count ally-siege-tank-count))
 
         (define ab-recs
-          (select-ability-actions-from-ht primary-sit enemy-syms actor-ht frame (dyn-obs-live? raw-obs)))
+          (select-ability-actions-from-ht
+           primary-sit enemy-syms actor-ht frame (dyn-obs-live? raw-obs)
+           ally-bldgs enemy-units enemy-bldgs))
 
         (define posture : Symbol
           (case primary-sit

@@ -9721,11 +9721,11 @@
   (assert-true! (and (pro-bo-goal? brain-clock-bo-g)
                      (> (pro-bo-goal-target-sec brain-clock-bo-g) 0.0)))
 
-  ;; Minute 5 of ZvT uses SupplyCurvePoint (46.0 . 22.0) -> 22 army supply
+  ;; Minute 5 of ZvT uses SupplyCurvePoint (44.5 . 23.5) -> 24 army supply
   (define-values (zvt-m5-w zvt-m5-a)
     (pro-supply-curve-target 'Zerg 'Terran (exact-round (* 270.0 22.4)) 3))
   (assert-eq! zvt-m5-w 66)
-  (assert-eq! zvt-m5-a 22)
+  (assert-eq! zvt-m5-a 24)
   (define-values (zvt-m7-w zvt-m7-a)
     (pro-supply-curve-target 'Zerg 'Terran (exact-round (* 390.0 22.4)) 3))
   (assert-true! (>= zvt-m7-w 66))

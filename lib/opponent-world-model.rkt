@@ -2414,14 +2414,15 @@
                                (opponent-world-model-expired-sunk-gas owm)))
 
   ;; Realistic natural mineral/gas bank + in-progress construction/training queue (~20s cycle).
-  ;; Tighten to `0.72x` only on corroborated `stopped-expanding?` (never slash bank on 1-base
-  ;; unconfirmed expansions where an in-main TownHall / banked CC is common!).
+  ;; Tighten to `0.72x` only on corroborated `stopped-expanding-strong?`: on >= 2 bases, a single
+  ;; empty-3rd flyby before 6:30 without a production surge is often just a slightly delayed or
+  ;; in-main 3rd TownHall, NOT an all-in!
   (define stopped-expanding-strong?
     (and stopped-expanding?
          (or early-worker-rush-active?
              prod-surge-blocks-expand?
              (and (= confirmed-bases 1) (>= confirmed-geyser-cnt 2) (>= frame 3584)) ; pro-data: confirmed 1-base 2-gas all-in
-             (and overdue-pad-clear-verified? (>= confirmed-bases 2)))))
+             (and overdue-pad-clear-verified? (>= confirmed-bases 2) (>= f-sec 390.0))))) ; pro-data: confirmed no-3rd past 6:30
   (define bank-raw-min
     (+ 125
        (* 70 ready-base-cnt-now)
@@ -2439,16 +2440,37 @@
 
   (define raw-unaccounted-min
     (max 0 (- cum-min (+ sunk-econ-min sunk-tech-min known-army-min known-support-min tot-destroyed-min transient-bank-min))))
-  ;; Physical 1-base standing-army mineral envelope: 1-base mineral harvest (~950 M/min gross minus
-  ;; workers, supply, tech, addons, bank, and hidden-CC risk) cannot sustain 2600M phantom unseen army
-  ;; at 4-6m (pro 1-base all-in standing army saturates <= ~1350M total across all 9 matchups).
+  ;; Physical multi-base standing-army mineral conservation envelope (`eff-bases = 1, 2, 3+`):
+  ;; Bounds phantom unseen mineral attribution by empirically calibrated Pro-corpus standing-army
+  ;; capacity per base minus already-seen `known-army-min` (preventing raw worker/tech/bank lag
+  ;; from creating 1400M-2500M phantom unseen armies on 1-3 bases at 4-8m!).
+  (define eff-bases-clamped (max 1 eff-bases))
+  (define pure-unscouted-fog?
+    (and unscouted-expansion-ambiguity?
+         (= known-army-min 0)))
+  (define standing-army-min-envelope
+    (cond
+      [(= eff-bases-clamped 1)
+       (min 1350.0 (* 7.2 (max 0.0 (- f-sec 65.0))))] ; pro-data: 1-base standing-army mineral envelope
+      [(= eff-bases-clamped 2)
+       (min (if stopped-expanding-strong? 1950.0 1750.0)
+            (* (if stopped-expanding-strong? 6.6 5.8) (max 0.0 (- f-sec 90.0))))] ; pro-data: 2-base standing-army mineral envelope
+      [else
+       (define extra-b (min 4.0 (exact->inexact (- eff-bases-clamped 2))))
+       ;; Base 1+2 standing army (mining since ~90s) + Base 3+ marginal army (mining since ~220s).
+       ;; Once expansions or army units are observed, tighten the 3rd+ base ramp so 3-base midgames
+       ;; never double-count visible armies with phantom fog; keep pure unscouted 0-known fog conservative.
+       (define base12-env (min 1850.0 (* 6.0 (max 0.0 (- f-sec 90.0)))))
+       (define extra-rate (if pure-unscouted-fog? 6.8 2.8)) ; pro-data: pure-fog vs observed 3rd+ base army ramp
+       (define extra-cap  (if pure-unscouted-fog? 1350.0 1150.0)) ; pro-data: 3rd+ base standing-army ceiling
+       (min (+ 1950.0 (* extra-cap extra-b))
+            (+ base12-env (* (* extra-rate extra-b) (max 0.0 (- f-sec 220.0)))))])) ; pro-data: 3+ base standing-army mineral envelope
   (define unaccounted-min
-    (if (<= eff-bases 1)
-        (let ([one-base-army-min-cap
-               (max 0 (- (exact-round (min 1350.0 (* 7.2 (max 0.0 (- f-sec 65.0))))) ; pro-data: 1-base standing-army mineral cap
-                         known-army-min tot-destroyed-min))])
-          (min raw-unaccounted-min one-base-army-min-cap))
-        raw-unaccounted-min))
+    (let ([unseen-min-cap
+           (if (= eff-bases-clamped 1)
+               (max 0 (- (exact-round standing-army-min-envelope) known-army-min tot-destroyed-min))
+               (max 0 (- (exact-round standing-army-min-envelope) known-army-min)))])
+      (min raw-unaccounted-min unseen-min-cap)))
   (define unaccounted-gas
     (max 0 (- cum-gas (+ sunk-tech-gas known-army-gas known-support-gas tot-destroyed-gas transient-bank-gas))))
   ;; Conserved total unaccounted gas (including baseline unobserved gas workers) used ONLY for
@@ -2456,25 +2478,34 @@
   (define raw-unaccounted-tot-gas
     (max unaccounted-gas
          (max 0 (- total-est-gas (+ tot-sunk-tech-gas known-army-gas known-support-gas tot-destroyed-gas transient-bank-gas)))))
+  (define standing-unobs-gas-envelope
+    (cond
+      [(= eff-bases-clamped 1)
+       (min 500.0 (* 2.6 (max 0.0 (- f-sec 85.0))))] ; pro-data: 1-base unobserved gas army envelope
+      [(= eff-bases-clamped 2)
+       (min 950.0 (* 3.4 (max 0.0 (- f-sec 110.0))))] ; pro-data: 2-base unobserved gas army envelope
+      [else
+       (define extra-b (min 4.0 (exact->inexact (- eff-bases-clamped 2))))
+       (min (+ 950.0 (* 650.0 extra-b)) ; pro-data: 3+ base unobserved gas ceiling
+            (* (+ 3.4 (* 2.2 extra-b)) (max 0.0 (- f-sec 140.0))))])) ; pro-data: 3+ base gas ramp
   (define unaccounted-tot-gas
-    (if (<= eff-bases 1)
-        (let ([one-base-unobs-gas-cap
-               (max unaccounted-gas
-                    (max 0 (- (exact-round (min 500.0 (* 2.6 (max 0.0 (- f-sec 85.0))))) ; pro-data: 1-base unobserved gas army cap
-                              known-army-gas tot-destroyed-gas)))])
-          (min raw-unaccounted-tot-gas one-base-unobs-gas-cap))
-        raw-unaccounted-tot-gas))
+    (let ([unseen-gas-cap
+           (max unaccounted-gas
+                (if (= eff-bases-clamped 1)
+                    (max 0 (- (exact-round standing-unobs-gas-envelope) known-army-gas tot-destroyed-gas))
+                    (max 0 (- (exact-round standing-unobs-gas-envelope) known-army-gas))))])
+      (min raw-unaccounted-tot-gas unseen-gas-cap)))
 
   ;; Rational-Opponent Threat Weighting (post macro-overhead deduction):
   ;;   - Corroborated `stopped-expanding-strong?`: 85% of unaccounted M/G is Army!
-  ;;   - Uncorroborated `stopped-expanding?` or `unscouted-expansion-ambiguity?`: 68%.
-  ;;   - Scouted happy-path macro: 65%.
+  ;;   - Pure unscouted fog (`unscouted-expansion-ambiguity?`): 68%.
+  ;;   - Uncorroborated `stopped-expanding?` or scouted happy-path macro: 65%.
   (define unseen-threat-weight
     (cond
       [(< frame 1568) 0.35] ; pro-data: before 1:10 opening noise is tiny
       [stopped-expanding-strong? 0.85] ; pro-data: corroborated stopped-expanding army attribution
-      [stopped-expanding? 0.68] ; pro-data: uncorroborated single-signal natural check
-      [unscouted-expansion-ambiguity? 0.68]
+      [pure-unscouted-fog? 0.68] ; pro-data: pure unscouted 0-known fog threat attribution
+      [stopped-expanding? 0.65] ; pro-data: uncorroborated single-signal expansion check
       [else 0.65]))
 
   ;; Also respect production-facility floor: `k` observed production structures past 3:30 imply active army output!
@@ -2491,37 +2522,59 @@
                        (* 1.0 unaccounted-tot-gas)))))
 
   ;; 2) Physical production-throughput & rolling standing-army window cap:
-  ;;    Prevents early opening noise (< 2:00), bounds 1-base production by actual 1-base economy
-  ;;    (building count alone cannot spend resources a 1-base economy does not mine!), and prevents
-  ;;    unbounded lifetime cumulative drift (10:00-45:00+).
+  ;;    Caps TOTAL standing army (`known + unseen`) by economy-funded & corroborated production capacity
+  ;;    over the rolling window, subtracting `known-army-val` so visible units are NEVER double-counted
+  ;;    with an identical phantom invisible army in fog!
   (define combat-onset-sec (if stopped-expanding-strong? 55.0 68.0))
   (define t-combat (max 0.0 (- f-sec combat-onset-sec)))
   (define eff-prod-bases
     (if stopped-expanding?
         confirmed-bases
         (max eff-bases happy-bases)))
-  (define prod-window-max-sec (if (<= eff-prod-bases 1) 115.0 190.0)) ; pro-data: 1-base standing-army saturation horizon
+  (define prod-window-max-sec
+    (cond
+      [(<= eff-prod-bases 1) 125.0] ; pro-data: 1-base standing-army saturation horizon
+      [(= eff-prod-bases 2)  145.0] ; pro-data: 2-base standing-army saturation horizon
+      [else                  175.0])) ; pro-data: 3+ base standing-army saturation horizon
   (define eff-prod-window-sec
     (if (<= t-combat 110.0)
         (* 0.5 (/ (* t-combat t-combat) 110.0))
         (min prod-window-max-sec (+ 55.0 (- t-combat 110.0)))))
   (define econ-funded-army-rate-cap
-    (* (if stopped-expanding-strong? 1.15 1.0) ; pro-data: 1-base/2-base all-in shifts at most +15% net income into army
-       (+ 8.5 (* 9.0 (min 4.0 (exact->inexact (max 0 (- eff-prod-bases 1)))))))) ; physics: per-base net army spend rate/sec
+    (cond
+      [(<= eff-prod-bases 1)
+       (if stopped-expanding-strong? 11.0 9.5)] ; pro-data: 1-base net army spend rate/sec
+      [(= eff-prod-bases 2)
+       (if stopped-expanding-strong? 15.0 13.0)] ; pro-data: 2-base net army spend rate/sec
+      [else
+       (* (if stopped-expanding-strong? 1.12 1.0)
+          (+ 13.0 (* 7.5 (min 3.5 (exact->inexact (- eff-prod-bases 2))))))])) ; physics: 3+ base net army spend rate/sec
+  ;; When enemy main/production is scouted (non-Zerg) and no unscouted bases are ambiguous,
+  ;; also bound rate by corroborated observed production infrastructure headroom.
+  (define corroborated-prod-rate-cap
+    (if (and scouted-enemy-main?
+             (> prod-bldg-cnt 0)
+             (not (eq? erace 'Zerg))
+             (not unscouted-expansion-ambiguity?))
+        (min econ-funded-army-rate-cap
+             (+ 5.5 (* 3.2 (exact->inexact prod-bldg-cnt)))) ; physics: observed production building throughput ceiling
+        econ-funded-army-rate-cap))
   (define prod-rate-per-sec
-    (min econ-funded-army-rate-cap
+    (min corroborated-prod-rate-cap
          (max (* 4.5 (exact->inexact prod-bldg-cnt))
               (* (if stopped-expanding-strong? 1.15 1.0)
-                 (+ 7.5 (* 9.0 (min 3.5 (exact->inexact (max 0 (- eff-prod-bases 1))))))))))
+                 (+ 9.5 (* 5.5 (min 3.5 (exact->inexact (max 0 (- eff-prod-bases 1))))))))))
   (define prod-window-cap-val
     (exact-round (* prod-rate-per-sec eff-prod-window-sec)))
+  (define unseen-prod-headroom-val
+    (max 0 (- prod-window-cap-val known-army-val)))
 
   ;; 3) Physical supply-cap headroom (`200 - est-workers` max total army supply)
   (define max-army-sup (max known-army-sup (max 0 (- 200 est-workers))))
   (define sup-headroom-val (* (max 0 (- max-army-sup known-army-sup)) 95))
 
   (define unseen-army-val
-    (min conservation-unseen-val prod-window-cap-val sup-headroom-val))
+    (min conservation-unseen-val unseen-prod-headroom-val sup-headroom-val))
 
   ;; Convert believed unseen value to supply (~78 weighted resource/supply in LotV),
   ;; then strictly enforce `believed-total-army-val <= (* believed-total-army-sup 105)`!
@@ -2813,23 +2866,26 @@
   (define unseen-gas-unweighted (max 0 (- unaccounted-tot-gas inferred-extra-prod-gas)))
   (define u-wt-unweighted
     (cond
-      [(< frame 1568) 0.25]
-      [stopped-expanding? 0.70]
+      [(< frame 1568) 0.25] ; pro-data: opening noise < 1:10
+      [stopped-expanding-strong? 0.65] ; pro-data: corroborated all-in unweighted attribution
       [(eq? erace 'Zerg) 0.44]
-      [unscouted-expansion-ambiguity? 0.50]
-      [else 0.48]))
+      [stopped-expanding? 0.48]
+      [unscouted-expansion-ambiguity? 0.48]
+      [else 0.46]))
   (define cons-unseen-unweighted
     (exact-round (* u-wt-unweighted
                     (+ (* 0.85 (exact->inexact unseen-min-unweighted))
                        (exact->inexact unseen-gas-unweighted)))))
   (define prod-window-cap-unweighted
-    (exact-round (* 0.85 (exact->inexact prod-window-cap-val))))
+    (max 0 (- (exact-round (* 0.85 (exact->inexact prod-window-cap-val)))
+              known-army-unweighted)))
   (define sup-headroom-unweighted
     (* (max 0 (- max-army-sup known-army-sup)) 80))
   (define unseen-army-unweighted
     (min cons-unseen-unweighted prod-window-cap-unweighted sup-headroom-unweighted))
   (define believed-army-val-unweighted
-    (+ known-army-unweighted unseen-army-unweighted))
+    (min believed-total-army-val
+         (+ known-army-unweighted unseen-army-unweighted)))
 
   ;; L87B Calibration 6: Baseline Zerg Queens + fog-retained econ-proportional unit count projection
   (define combat-unit-counts-ht

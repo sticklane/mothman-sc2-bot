@@ -266,7 +266,7 @@
            (build-order-spec-steps TvP-BUILD-ORDER)))
   (check! (and (not (not (memq 'stargate pvz-syms)))
                (not (not (memq 'oracle pvz-syms)))
-               (not (memq 'roach-warren zvt-syms))
+               (not (not (memq 'roach-warren zvt-syms)))
                (not (not (memq 'zerg-melee-weapons-1 zvt-syms)))
                (not (not (memq 'seismic-spines zvt-syms)))
                (not (not (memq 'seismic-spines zvp-syms)))

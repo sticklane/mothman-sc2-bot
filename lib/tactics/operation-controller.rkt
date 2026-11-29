@@ -144,6 +144,9 @@
 (define OP-CLUSTER-RADIUS 18.0)
 (define OP-LOCAL-CLASH-RADIUS 22.0)
 (define OP-HOME-THREAT-RADIUS 26.0)
+(define OP-HOME-BREACH-STRUCTURE-RADIUS 32.0) ; physics: <= 32t of owned TH catches emerging Nydus Worm, phasing Warp Prism, or proxy static defense
+(define OP-HOME-BREACH-IMMEDIATE-SYMS '(nydus-canal nydus-worm warp-prism-phasing))
+(define OP-HOME-BREACH-PROXY-DEF-SYMS '(photon-cannon bunker spine-crawler spore-crawler))
 (define OP-OWN-TERRITORY-CLASH-RADIUS 38.0)
 (define OP-HOME-APPROACH-RADIUS 40.0)
 (define OP-HOME-ENGAGED-RADIUS 12.0)
@@ -1104,9 +1107,56 @@
                  (for/or ([e (in-list vis-enemy-combat)])
                    (fl<= (dist2d-fl ux uy (rec-x e 9999.0) (rec-y e 9999.0))
                          OP-LOCAL-CLASH-RADIUS)))))))
-  (define home-enemy-units th-perimeter-enemies)
+  ;; Immediate home-breach threat scan (<= 32t of any owned TH): emerging Nydus Worm /
+  ;; Nydus Canal, phasing Warp Prism, or hostile proxy static defense (strictly closer to
+  ;; our own TH than to enemy main) triggers immediate `defend-home` recall even before
+  ;; combat units unload!
+  (define home-breach-threats
+    (if (and (pair? own-th-pts) has-home-base? (not skip-build-order?))
+        (let ([seen-ids (make-hasheqv)]
+              [out '()])
+          (define (check-breach-rec! rec)
+            (when (and (hash? rec) (not (rec-snapshot? rec)) (rec-xy? rec))
+              (define rid (hash-ref rec 'id (hash-ref rec 'tag 0)))
+              (define raw (rec-raw-sym rec))
+              (define canon (rec-canon-sym rec))
+              (define s-canon (sc2-canonical-structure-sym raw))
+              (define immediate?
+                (or (memq raw OP-HOME-BREACH-IMMEDIATE-SYMS)
+                    (memq canon OP-HOME-BREACH-IMMEDIATE-SYMS)
+                    (memq s-canon OP-HOME-BREACH-IMMEDIATE-SYMS)))
+              (define proxy-def?
+                (and (not immediate?)
+                     (or (memq raw OP-HOME-BREACH-PROXY-DEF-SYMS)
+                         (memq canon OP-HOME-BREACH-PROXY-DEF-SYMS)
+                         (memq s-canon OP-HOME-BREACH-PROXY-DEF-SYMS))))
+              (when (or immediate? proxy-def?)
+                (define rx (rec-x rec 9999.0))
+                (define ry (rec-y rec 9999.0))
+                (define d-own
+                  (for/fold ([md +inf.0]) ([tp (in-list own-th-pts)])
+                    (flmin md (dist2d-fl rx ry (car tp) (cdr tp)))))
+                (when (and (fl<= d-own OP-HOME-BREACH-STRUCTURE-RADIUS)
+                           (or immediate?
+                               (fl< d-own (dist2d-fl rx ry ex0 ey0)))
+                           (or (not (exact-integer? rid))
+                               (<= rid 0)
+                               (not (hash-has-key? seen-ids rid))))
+                  (when (and (exact-integer? rid) (> rid 0))
+                    (hash-set! seen-ids rid #t))
+                  (set! out (cons rec out))))))
+          (for ([b (in-list enemy-buildings)]) (check-breach-rec! b))
+          (for ([e (in-list enemy-src)]) (check-breach-rec! e))
+          (reverse out))
+        '()))
+  (define home-breach-detected? (pair? home-breach-threats))
+  (define eff-enemy-near-main? (or enemy-near-main? home-breach-detected?))
+  (define home-enemy-units
+    (if home-breach-detected?
+        (append home-breach-threats th-perimeter-enemies)
+        th-perimeter-enemies))
   (define th-threat-active?
-    (or enemy-near-main? under-home-attack? (pair? home-enemy-units)))
+    (or eff-enemy-near-main? under-home-attack? (pair? home-enemy-units)))
   (define home-threat-active? th-threat-active?)
 
   ;; Keep base-bound macro/defense units (e.g. Queens) in `main-cluster` / `local-cluster-val`
@@ -1881,8 +1931,11 @@
   ;; Safe regroup / pre-arc anchor points (prefer active-mining spine anchor when older home bases mine out)
   (define default-regroup-pt
     (cond
+      [home-breach-detected?
+       (cons (rec-x (car home-breach-threats) bx)
+             (rec-y (car home-breach-threats) by))]
       [(and spine-anchor-pt
-            (not enemy-near-main?)
+            (not eff-enemy-near-main?)
             (or (pair? mining-frontier-anchor)
                 (not (and (pair? fallback-pt) (real? (car fallback-pt)) (real? (cdr fallback-pt))))
                 (not home-threat-active?)))
@@ -1906,6 +1959,9 @@
        (cons bx by)]))
   (define facing-pt
     (cond
+      [home-breach-detected?
+       (cons (rec-x (car home-breach-threats) bx)
+             (rec-y (car home-breach-threats) by))]
       [(pair? local-enemy-cluster)
        (cons (rec-x (car local-enemy-cluster) ex0) (rec-y (car local-enemy-cluster) ey0))]
       [(pair? home-enemy-units)
@@ -1921,7 +1977,7 @@
       ;; 0. Live Locust-wave kite override (mid-map + 0-TH arena -> `'retreat-regroup`;
       ;;    inside own 38t perimeter -> `'pre-arc-hold` `'locust-wave-kite-home` so telemetry
       ;;    never logs `'retreat` in owned territory!)
-      [(and locust-kite-override? (not cheese-committed?) (not enemy-near-main?))
+      [(and locust-kite-override? (not cheese-committed?) (not eff-enemy-near-main?))
        (if (or own-territory-or-recent-home? main-in-own-territory?)
            (cons 'pre-arc-hold 'locust-wave-kite-home)
            (cons 'retreat-regroup 'locust-wave-kite))]
@@ -1945,7 +2001,7 @@
              (fl>= local-cluster-val (fl* 0.72 home-enemy-val))
              (fl>= total-ally-val (fl* 0.72 home-enemy-val))
              (fl>= eff-power-ratio 1.15)))
-       (if (or enemy-near-main? active-home-defense-engaged? local-home-ok?)
+       (if (or eff-enemy-near-main? active-home-defense-engaged? local-home-ok?)
            (cons 'defend-home 'home-defense-commit)
            (cons 'pre-arc-hold 'home-outer-base-pre-arc))]
       ;; 3. Free-summon anti-bait, rolling 6s > 2.0x attrition circuit-breaker, or genuinely outgunned mid-map fight
@@ -2046,7 +2102,7 @@
          (define emergency-override?
            (or (eq? cand-mode 'defend-home)
                (eq? cand-mode 'retreat-regroup)
-               enemy-near-main?
+               eff-enemy-near-main?
                active-home-defense-engaged?
                home-38t-under-attack?
                owm-sh-cooldown?
@@ -2083,7 +2139,7 @@
     (and live-obs?
          (not cheese-committed?)
          (not skip-build-order?)
-         (not enemy-near-main?)
+         (not eff-enemy-near-main?)
          (not home-defense-deficit?)
          (not active-home-defense-engaged?)
          (>= eff-our-bases 2)
@@ -2097,7 +2153,7 @@
            (>= cur-frame OP-DEF-MUSTER-MIN-FRAME)
            (not cheese-committed?)
            (not active-home-defense-engaged?)
-           (not enemy-near-main?)
+           (not eff-enemy-near-main?)
            (eq? final-mode 'pre-arc-hold)
            (eq? final-rationale 'home-outer-base-pre-arc)))
     (define dm-prev (hash-ref op-state-def-muster-table op-state #f))

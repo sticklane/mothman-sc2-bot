@@ -2790,7 +2790,9 @@
       (and (eq? race 'Protoss)
            (eq? nsym 'phoenix)
            (not enemy-heavy-cap-air-plan?)
-           (or (>= (eu# 'banshee) 1) (>= (eu#sum 'phoenix 'mutalisk 'oracle) 4) (and eff-req-det? eff-req-aa?))))
+           (or (>= (eu# 'banshee) 1) (>= (eu#sum 'phoenix 'mutalisk 'oracle) 4)
+               (and (eq? enemy-race 'Protoss) (or (>= (eu# 'phoenix) 1) (eb? 'stargate)))
+               (and eff-req-det? eff-req-aa?))))
     (and (not (and (eq? race 'Protoss) (eq? nsym 'phoenix) enemy-heavy-cap-air-plan?))
          (or phoenix-vs-banshee-exempt?
              (not (memq nsym sg-suppressed-units)))
@@ -3823,7 +3825,9 @@
       (define phoenix-vs-banshee-exempt?
         (and (eq? race 'Protoss)
              (eq? nsym 'phoenix)
-             (or (>= (eu# 'banshee) 1) (>= (eu#sum 'phoenix 'mutalisk 'oracle) 4) (and eff-req-det? eff-req-aa?))))
+             (or (>= (eu# 'banshee) 1) (>= (eu#sum 'phoenix 'mutalisk 'oracle) 4)
+                 (and (eq? enemy-race 'Protoss) (or (>= (eu# 'phoenix) 1) (eb? 'stargate)))
+                 (and eff-req-det? eff-req-aa?))))
       (define zerg-high-bank-no-aa-exempt?
         (and (eq? race 'Zerg)
              (memq nsym '(roach ravager baneling zergling))
@@ -5605,7 +5609,8 @@
   ;; Terran breaks ground static defense from 13 range via FactoryTechLab + Siege Tank BEFORE Starport.
   (define l85-terran-ground-static-proxy?
     (and (eq? race 'Terran)
-         (< frame (SC2-SECONDS->FRAMES 330.0))
+         (or (< frame (SC2-SECONDS->FRAMES 330.0))
+             (and (= active-bases 1) (< (u# 'siege-tank) 2) (< frame (SC2-SECONDS->FRAMES 480.0))))
          (not early-worker-rush-active?)
          (< army-supply 26) ; governor-param: early proxy breakout supply cap
          (= enemy-air-combat-cnt 0)
@@ -6136,6 +6141,7 @@
          (not terran-1base-cc-lock-broken?)
          (not terran-early-reaper2-defer-oc-cc?)
          (not terran-tvt-1base-tank-core-due?)
+         (not (and l85-terran-ground-static-proxy? (< (u# 'siege-tank) 2)))
          (not under-attack?)
          (not under-early-rush-crisis?)
          (not early-ling-rush-defense-active?)
@@ -6148,7 +6154,8 @@
     (and (= active-bases 1)
          (<= total-townhalls-incl-pending 1)
          (>= frame 6048)
-         (>= workers 16)
+         (>= workers 18) ; pro-data: prevent 400M CC escrow starving <18w crippled recovery
+         (not (and l85-terran-ground-static-proxy? (< (u# 'siege-tank) 2)))
          (not zero-townhall-rebuild-due?)
          (not zvz-hatchery-nonblocking-now?)
          (not terran-1base-cc-lock-broken?)
@@ -6170,39 +6177,41 @@
          (>= army-supply 16)
          (< minerals 400)))
   (define midgame-1base-natural-due?
-    (or late-1base-commit-expand-due?
-        (and (or l85-tvp-post-hold-expand-ok? l85-protoss-post-hold-expand-ok?)
-             (= active-bases 1)
-             (<= total-townhalls-incl-pending 1)
-             (>= minerals 175)
-             (not terran-1base-cc-lock-broken?)
-             (not terran-sustained-1base-ling-flood?)
-             (not (and ws-natural-blocked? (< minerals 350)))
-             (not supply-preempt-now?))
-        (and (memq race '(Protoss Terran))
-             (= active-bases 1)
-             (<= total-townhalls-incl-pending 1)
-             (or (and (>= frame 4480)
-                      (>= minerals 175)
-                      (>= army-supply (if (eq? race 'Protoss) 8 10)))
-                 (and (eq? race 'Protoss)
-                      (>= frame 4032)
-                      (>= minerals 250)
-                      (>= army-supply 8)))
-             (not terran-1base-cc-lock-broken?)
-             (not terran-sustained-1base-ling-flood?)
-             (not (and ws-natural-blocked? (< minerals 350)))
-             (not terran-tvt-1base-tank-core-due?)
-             (or (not under-attack?)
-                 (and (eq? race 'Protoss)
-                      (>= minerals 275)
-                      (<= enemy-threat-supply (* 0.75 (max 4 army-supply)))))
-             (not under-early-rush-crisis?)
-             (not early-ling-rush-defense-active?)
-             (not early-proxy-marauder-rush-active?)
-             (not terran-early-rush-hold?)
-             (not active-1base-t3-rush-pending?)
-             (<= enemy-threat-supply (* 1.25 (max 10 army-supply))))))
+    (and (>= workers 18) ; pro-data: require >=18 workers before 910.0 1-base CC/Nexus escrow
+         (not (and l85-terran-ground-static-proxy? (< (u# 'siege-tank) 2)))
+         (or late-1base-commit-expand-due?
+             (and (or l85-tvp-post-hold-expand-ok? l85-protoss-post-hold-expand-ok?)
+                  (= active-bases 1)
+                  (<= total-townhalls-incl-pending 1)
+                  (>= minerals 175) ; physics: 400M expansion near-ready mineral escrow threshold
+                  (not terran-1base-cc-lock-broken?)
+                  (not terran-sustained-1base-ling-flood?)
+                  (not (and ws-natural-blocked? (< minerals 350))) ; physics: 400M CC/Nexus near-ready when natural blocked
+                  (not supply-preempt-now?))
+             (and (memq race '(Protoss Terran))
+                  (= active-bases 1)
+                  (<= total-townhalls-incl-pending 1)
+                  (or (and (>= frame (SC2-SECONDS->FRAMES 200.0))
+                           (>= minerals 175) ; physics: 400M expansion near-ready mineral escrow threshold
+                           (>= army-supply (if (eq? race 'Protoss) 8 10)))
+                      (and (eq? race 'Protoss)
+                           (>= frame (SC2-SECONDS->FRAMES 180.0))
+                           (>= minerals 250) ; physics: 400M Nexus >60% mineral bank ready
+                           (>= army-supply 8)))
+                  (not terran-1base-cc-lock-broken?)
+                  (not terran-sustained-1base-ling-flood?)
+                  (not (and ws-natural-blocked? (< minerals 350))) ; physics: 400M CC/Nexus near-ready when natural blocked
+                  (not terran-tvt-1base-tank-core-due?)
+                  (or (not under-attack?)
+                      (and (eq? race 'Protoss)
+                           (>= minerals 275) ; physics: 400M Nexus ~70% bank under light harass
+                           (<= enemy-threat-supply (* 0.75 (max 4 army-supply)))))
+                  (not under-early-rush-crisis?)
+                  (not early-ling-rush-defense-active?)
+                  (not early-proxy-marauder-rush-active?)
+                  (not terran-early-rush-hold?)
+                  (not active-1base-t3-rush-pending?)
+                  (<= enemy-threat-supply (* 1.25 (max 10 army-supply)))))))
   (define has-protoss-mid-tech? (or (tb? 'robotics-facility) (tb? 'twilight-council) (tb? 'stargate)))
   (define enemy-armored-air-cnt
     (for/sum ([u (in-list '(void-ray voidray carrier tempest battlecruiser corruptor brood-lord mothership))])
@@ -8102,6 +8111,7 @@
          (not terran-1base-cc-lock-broken?)
          (not terran-early-reaper2-defer-oc-cc?)
          (not terran-tvt-1base-tank-core-due?)
+         (not (and l85-terran-ground-static-proxy? (< (u# 'siege-tank) 2)))
          (not under-attack?)
          (not under-early-rush-crisis?)
          (not early-ling-rush-defense-active?)
@@ -8616,9 +8626,13 @@
   (define protoss-pvp-anti-phoenix-active?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Protoss)
-         (>= enemy-phoenix-cnt 2)
+         (or (>= enemy-phoenix-cnt 2)
+             (and (eb? 'stargate)
+                  (or (>= enemy-phoenix-cnt 1)
+                      (>= total-townhalls-incl-pending 2))))
          (not enemy-heavy-cap-air?)
-         (< (u# 'stalker) (min 18 (max 10 (* 2 enemy-phoenix-cnt))))))
+         (not protoss-anti-tempest-pvp-due?)
+         (< (u# 'stalker) (min 18 (max 10 (* 2 (max 2 enemy-phoenix-cnt)))))))
   (define protoss-pvp-anti-phoenix-battery-due?
     (and protoss-pvp-anti-phoenix-active?
          (rb? 'cybernetics-core)
@@ -8633,11 +8647,29 @@
          (or (and (hash? open-facility-slots) (<= open-gw-slots-live 0) (>= minerals 150))
              (>= minerals 275))
          (not supply-preempt-now?)))
+  (define protoss-pvp-anti-phoenix-stargate-due?
+    (and protoss-pvp-anti-phoenix-active?
+         (rb? 'cybernetics-core)
+         (= (tb# 'stargate) 0)
+         (>= (u# 'stalker) 4)
+         (or (>= gas 150) (and (tb? 'twilight-council) (>= gas 100))) ; physics: Stargate 150G cost
+         (not supply-preempt-now?)))
+  (define protoss-pvp-anti-phoenix-phoenix-due?
+    (and protoss-pvp-anti-phoenix-active?
+         (rb? 'stargate)
+         (or (not (hash? open-facility-slots)) (> open-stargate-slots 0))
+         (< protoss-phoenix-cnt (min protoss-phoenix-cap (max 4 (+ enemy-phoenix-cnt 2))))
+         (>= gas 75) ; physics: Phoenix 100G near-ready
+         (not supply-preempt-now?)))
   (define (protoss-pvp-anti-phoenix-deferred-sym? nsym)
     (and protoss-pvp-anti-phoenix-active?
          (not (emergency-cloak-det-boost-info nsym))
          (or (memq nsym '(zealot adept immortal colossus disruptor robotics-bay
                           charge dark-shrine templar-archive archon))
+             (and (eq? nsym 'forge)
+                  (not protoss-dt-shrine-prism-threat?)
+                  (not enemy-cloaked-threat-active?)
+                  (not eff-req-det?))
              (and (eq? nsym 'robotics-facility)
                   (not protoss-dt-shrine-prism-threat?)
                   (not enemy-cloaked-threat-active?)
@@ -8901,23 +8933,23 @@
   (define protoss-pvp-twilight-for-blink-due?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Protoss)
-         (>= active-bases 2)
+         (or (>= active-bases 2) protoss-pvp-anti-phoenix-active?)
          (= (tb# 'twilight-council) 0)
          (rb? 'cybernetics-core)
-         (>= workers 28)
-         (or (>= frame 5376) (>= workers 30))
-         (>= (tb# 'gateway) 2)
-         (>= (u# 'stalker) 2)
+         (or (and protoss-pvp-anti-phoenix-active? (>= (u# 'stalker) 4))
+             (and (>= workers 28) ; pro-data: 2-base PvP Twilight worker floor
+                  (or (>= frame (SC2-SECONDS->FRAMES 240.0)) (>= workers 30)) ; pro-data: 4:00 or 30w Twilight unlock
+                  (>= (tb# 'gateway) 2)
+                  (>= (u# 'stalker) 2)
+                  (not under-attack?)
+                  (<= enemy-threat-supply (* 0.85 (max 1.0 army-supply)))))
          (>= gas 75)
          (not supply-preempt-now?)
-         (not under-attack?)
-         (<= enemy-threat-supply (* 0.85 (max 1.0 army-supply)))
          (not under-early-rush-crisis?)
          (not early-rush-override-active?)
          (not protoss-early-breach-no-tech?)
          (not protoss-anti-dt-or-prism-obs1-urgent?)
-         (not protoss-cloaked-air-crisis?)
-         (or (not protoss-pvp-anti-phoenix-active?) (>= (u# 'stalker) 6))))
+         (not protoss-cloaked-air-crisis?)))
   (define protoss-pvp-blink-priority-due?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Protoss)
@@ -9926,6 +9958,7 @@
          (>= supply-left 4)))
   (define (protoss-idle-robo-immortal-defer-sym? nsym)
     (and protoss-idle-robo-immortal-cadence-due?
+         (not protoss-pvp-anti-phoenix-active?)
          (not (emergency-cloak-det-boost-info nsym))
          (or (< minerals 350) (< gas 150))
          (or (eq? nsym 'twilight-council)
@@ -10590,6 +10623,7 @@
     (and (eq? race 'Terran)
          (eq? enemy-race 'Protoss)
          (not terran-early-ground-rush-survival-due?)
+         (not (and l85-terran-ground-static-proxy? (< (u# 'siege-tank) 2)))
          (= (tb# 'starport) 0)
          (rb? 'factory)
          (>= workers 20)
@@ -12014,6 +12048,8 @@
     (reg! 'fleet-beacon protoss-anti-tempest-fleet-beacon-due? #:band 'b2a
           #:u (if (>= (u# 'stalker) 4) 1660.0 910.0) #:esc? #t)
     (reg! 'gateway protoss-banshee-gate3-due? #:band 'b2a #:u 845.0 #:esc? #t)
+    (reg! 'phoenix protoss-pvp-anti-phoenix-phoenix-due? #:band 'b2a #:u 846.0 #:esc? (>= gas 100)) ; physics: Phoenix 100G cost
+    (reg! 'stargate protoss-pvp-anti-phoenix-stargate-due? #:band 'b2a #:u 843.0 #:esc? (>= gas 150)) ; physics: Stargate 150G cost
     (reg! 'shield-battery protoss-pvp-anti-phoenix-battery-due? #:band 'b2a #:u 842.0
           #:esc? (and (= (bldg-count-equivalent total-bldg-counts 'shield-battery) 0) (>= minerals 100))) ; physics: Shield Battery 100M
     (reg! 'gateway protoss-pvp-anti-phoenix-gate-due? #:band 'b2a #:u 838.0 #:esc? (>= minerals 150)) ; physics: Gateway 150M
@@ -12488,7 +12524,8 @@
     ;; Band b2c1 (below PvP upgrade demote, above emergency-rush-root-boost?)
     (reg! 'factory terran-overdue-first-factory-unlock? #:band 'b2c1 #:u 925.0 #:esc? (and (>= minerals 100) (>= gas 100))) ; physics: Factory 150M/100G near-ready
     (reg! 'blink protoss-pvp-blink-priority-due? #:band 'b2c1
-          #:u (cond [(and (>= enemy-threat-supply 30.0) (> enemy-threat-supply (* 0.65 (max 1.0 army-supply)))) 530.0]
+          #:u (cond [(and protoss-pvp-anti-phoenix-active? (>= (u# 'stalker) 4)) 845.0]
+                    [(and (>= enemy-threat-supply 30.0) (> enemy-threat-supply (* 0.65 (max 1.0 army-supply)))) 530.0]
                     [(and protoss-pvp-immortal-cadence-due? (< (u# 'immortal) 3)
                           (= (u# 'colossus) 0) (>= minerals 275) (>= gas 100)) 608.0] ; physics: Immortal 275M/100G
                     [else 630.0])
@@ -15168,9 +15205,10 @@
              [(protoss-pvp-upgrade-demoted-now? nsym)
               (min (if (protoss-pvp-upgrade-blocked-now? nsym) 180.0 410.0) u-after-gas-lock)]
              [(and protoss-pvp-twilight-for-blink-due? (eq? nsym 'twilight-council))
-              (if (and protoss-pvp-immortal-cadence-due? (>= minerals 250) (>= gas 100)) ; physics: Immortal 275M/100G near-ready
-                  (min 580.0 (max 580.0 plan-weight u0))
-                  (max 595.0 plan-weight u0))]
+              (cond [protoss-pvp-anti-phoenix-active? (max 844.0 plan-weight u0)]
+                    [(and protoss-pvp-immortal-cadence-due? (>= minerals 250) (>= gas 100)) ; physics: Immortal 275M/100G near-ready
+                     (min 580.0 (max 580.0 plan-weight u0))]
+                    [else (max 595.0 plan-weight u0)])]
              [(and protoss-midgame-robo-bay-due? (eq? nsym 'robotics-bay))
               (cond
                 [(and protoss-peaceful-3rd-nexus-priority-now?
