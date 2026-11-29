@@ -490,10 +490,11 @@
   (define canceled-pvz-pylon?
     (has-act? acts-pvz-cancel
               (lambda (a) (and (pair? a) (eq? (car a) 'cancel-building) (= (second a) 82655)))))
-  ;; TvP: Scouting SCV within 6t of empty enemy natural at f=1750 -> drops Engineering Bay!
+  ;; TvP: Scouting SCV within 6t of empty enemy natural once 2nd CC started -> drops Engineering Bay!
   (define rt-tvp-blk (make-live-bot-runtime #:bot-name 'Mothman-T #:race 'Terran))
   (define t-bldgs-blk
     (list (mk-u 82661 'command-center 32.5 32.5 #:hp 1500.0 #:order-count 1)
+          (mk-u 82664 'command-center 62.5 32.5 #:hp 1500.0 #:build-progress 0.3)
           (mk-u 82662 'supply-depot 42.0 34.0 #:hp 400.0)
           (mk-u 82663 'barracks 45.0 36.0 #:hp 1000.0 #:build-progress 0.6)))
   (define t-units-blk
@@ -502,7 +503,7 @@
   (define acts-tvp-drop
     (step-layer2-economy!
      rt-tvp-blk
-     (mk-live-obs 'Terran 'Protoss 1750 #:minerals 180 #:gas 20 #:supply-used 18 #:supply-cap 23
+     (mk-live-obs 'Terran 'Protoss 1750 #:minerals 280 #:gas 20 #:supply-used 18 #:supply-cap 31
                   #:mineral-harvesters 15 #:vespene-harvesters 3 #:expansion-locations exps-3
                   #:ally-units t-units-blk #:ally-buildings t-bldgs-blk
                   #:extra (hasheq 'enemy-natural-x e-nat-x 'enemy-natural-y e-nat-y))))

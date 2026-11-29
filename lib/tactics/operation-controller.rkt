@@ -241,6 +241,25 @@
   '(siege-tank siege-tank-sieged lurker lurker-burrowed lurker-mp-burrowed
     liberator-ag))
 
+(define ENEMY-DEPLOYED-GROUND-SIEGE-SYMS
+  '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed liberator-ag))
+
+;; Physics standoff outside Siege Tank 13.0t range (+2.0t safety margin) for ground siege contain.
+(define OP-GROUND-SIEGE-CONTAIN-STANDOFF 15.0)
+(define OP-GROUND-SIEGE-CONTAIN-MIN-SAFE 14.5)
+
+;; True heavy ground-siege-wall breaker weights (excludes short-range 6t Ravagers alone):
+;; Viper Blinding Cloud/Abduct neutralizes ~3 Tanks per Viper; long-range capitals/Brood Lords
+;; outrange Tanks; Disruptors/Swarm Hosts chip safely; Tanks/Immortals/Colossi/Lurkers trade 1:1.
+(define (heavy-ground-siege-breaker-weight sym)
+  (case sym
+    [(viper) 3.0]
+    [(brood-lord broodlord tempest carrier battlecruiser) 2.0]
+    [(disruptor swarm-host swarm-host-mp) 1.5]
+    [(siege-tank siege-tank-sieged immortal colossus liberator liberator-ag
+      lurker lurker-burrowed lurker-mp-burrowed) 1.0]
+    [else 0.0]))
+
 (define SLOW-FOG-COMMIT-SYMS
   '(siege-tank siege-tank-sieged thor thor-ap immortal colossus disruptor
     roach lurker lurker-burrowed lurker-mp-burrowed brood-lord broodlord ultralisk))
@@ -735,11 +754,12 @@
   (define total-ally-sup
     (for/fold ([s 0.0]) ([u (in-list vis-ally-combat)])
       (fl+ s (unit-sup-val u))))
-  (define-values (our-ground-siege-breaker-cnt our-air-siege-breaker-cnt)
-    (for/fold ([gc 0] [ac 0]) ([u (in-list vis-ally-combat)])
+  (define-values (our-ground-siege-breaker-cnt our-air-siege-breaker-cnt our-heavy-ground-breaker-wt)
+    (for/fold ([gc 0] [ac 0] [hwt 0.0]) ([u (in-list vis-ally-combat)])
       (define sym (rec-canon-sym u))
       (values (if (memq sym GROUND-SIEGE-BREAKER-SYMS) (add1 gc) gc)
-              (if (memq sym AIR-SIEGE-BREAKER-SYMS) (add1 ac) ac))))
+              (if (memq sym AIR-SIEGE-BREAKER-SYMS) (add1 ac) ac)
+              (fl+ hwt (heavy-ground-siege-breaker-weight sym)))))
 
   ;; Owned-base defense perimeter (`<= 26t` immediate TH threat, `<= 38t` own-territory
   ;; clash guard, `<= 40t` home-approach Queen retention; strictly requires `(pair? own-th-pts)`
@@ -848,13 +868,19 @@
   (define local-enemy-val
     (for/fold ([v 0.0]) ([e (in-list local-enemy-cluster)])
       (fl+ v (unit-res-val e))))
-  ;; Include all visible enemy combat units (splitting ground-siege vs air-siege walls)
-  (define-values (total-vis-enemy-val vis-enemy-ground-siege-cnt vis-enemy-air-siege-cnt)
-    (for/fold ([tv 0.0] [gsc 0] [asc 0]) ([e (in-list vis-enemy-combat)])
+  ;; Include all visible enemy combat units (splitting ground-siege, deployed sieged ground-wall, vs air-siege)
+  (define-values (total-vis-enemy-val vis-enemy-ground-siege-cnt vis-enemy-air-siege-cnt vis-enemy-sieged-ground-units)
+    (for/fold ([tv 0.0] [gsc 0] [asc 0] [sgu '()]) ([e (in-list vis-enemy-combat)])
+      (define raw-sym (rec-raw-sym e))
       (define sym (rec-canon-sym e))
+      (define deployed-ground-siege?
+        (or (memq raw-sym ENEMY-DEPLOYED-GROUND-SIEGE-SYMS)
+            (and (eq? sym 'siege-tank) (eq? (hash-ref e 'sieged #f) #t))))
       (values (fl+ tv (unit-res-val e))
-              (if (memq sym ENEMY-GROUND-SIEGE-WALL-SYMS) (add1 gsc) gsc)
-              (if (memq sym ENEMY-AIR-SIEGE-WALL-SYMS) (add1 asc) asc))))
+              (if (or deployed-ground-siege? (memq sym ENEMY-GROUND-SIEGE-WALL-SYMS)) (add1 gsc) gsc)
+              (if (memq sym ENEMY-AIR-SIEGE-WALL-SYMS) (add1 asc) asc)
+              (if deployed-ground-siege? (cons e sgu) sgu))))
+  (define vis-enemy-sieged-ground-wall-cnt (length vis-enemy-sieged-ground-units))
   (define vis-enemy-siege-cnt (+ vis-enemy-ground-siege-cnt vis-enemy-air-siege-cnt))
   (define slow-nonretreatable-army?
     (for/or ([u (in-list vis-ally-combat)])
@@ -1087,12 +1113,36 @@
                 (inexact->exact (ceiling (fl* 0.65 (exact->inexact eff-enemy-siege-cnt))))))]))
   ;; Air-siege walls (`>= 3` Tempests/Brood Lords without true air-siege breaker parity)
   ;; always hold/rotate to stage a massed anti-air volley instead of trickling ground units
-  ;; into 14-range cliff fire; ground-siege walls remain gated at `>= 6` so 4-Tank timings push.
+  ;; into 14-range cliff fire; deployed ground siege-walls (`>= 4` live `siege-tank-sieged`/
+  ;; `lurker-burrowed`/`liberator-ag`, `>= 4` at low win prob `< 0.45`, or `>= 8` known siege)
+  ;; hold/contain outside Tank `13t` range unless heavy siege-breaker parity is met or our
+  ;; force holds an overwhelming `>= 2.20x` advantage!
+  (define combat-win-prob
+    (and (hash? combat-pred-ht)
+         (real? (hash-ref combat-pred-ht 'win-prob #f))
+         (exact->inexact (hash-ref combat-pred-ht 'win-prob 1.0))))
+  (define low-win-prob-siege?
+    (and (flonum? combat-win-prob) (fl< combat-win-prob 0.45)))
+  (define eff-ground-siege-cnt
+    (if air-siege-dominant?
+        vis-enemy-ground-siege-cnt
+        (max vis-enemy-sieged-ground-wall-cnt eff-enemy-siege-cnt)))
+  (define ground-siege-parity-met?
+    (and (fl>= our-heavy-ground-breaker-wt 3.0)
+         (fl>= our-heavy-ground-breaker-wt
+               (fl* 0.65 (exact->inexact (max 1 eff-ground-siege-cnt))))))
   (define unanswered-air-siege-wall?
     (and (>= eff-air-siege-cnt 3)
          (not air-siege-parity-met?)))
+  (define unanswered-ground-siege-wall?
+    (and (not air-siege-dominant?)
+         (not ground-siege-parity-met?)
+         (or (>= vis-enemy-sieged-ground-wall-cnt 4)
+             (and (>= eff-ground-siege-cnt 4) low-win-prob-siege?)
+             (and (>= eff-ground-siege-cnt 8) (fl< eff-power-ratio 1.18)))))
   (define heavy-unanswered-siege?
     (or unanswered-air-siege-wall?
+        unanswered-ground-siege-wall?
         (and (>= eff-enemy-siege-cnt 6)
              (not siege-parity-met?))))
   (define critical-mass-fortified-bypass?
@@ -1101,6 +1151,10 @@
            [unanswered-air-siege-wall?
             (and (> our-air-siege-breaker-cnt 0)
                  (fl>= total-ally-sup (fl* 0.525 (exact->inexact SC2-MAX-SUPPLY))))]
+           [unanswered-ground-siege-wall?
+            ;; Never frontal-charge `>= 4` unanswered sieged Tanks on raw supply or `1.18x` alone;
+            ;; require overwhelming `>= 2.20x` advantage!
+            (fl>= eff-power-ratio 2.20)]
            [else
             (or (not heavy-unanswered-siege?)
                 (fl>= total-ally-sup (fl* 0.525 (exact->inexact SC2-MAX-SUPPLY)))
@@ -1273,11 +1327,14 @@
                       (fl>= eff-power-ratio base-commit-thresh))))
        (cons 'regroup-stage 'wave-loss-regroup-stage)]
       ;; 4. Flank / soft-outer-base rotation around fortified chokes, uphill sieges,
-      ;;    or unanswered air-siege walls
+      ;;    unanswered air-siege walls, or unanswered ground siege-walls (`>= 4` sieged Tanks)
       [(and valid-redirect-pt
             (or choke-hold-active?
                 uphill-brake-active?
                 (and unanswered-air-siege-wall? (not critical-mass-fortified-bypass?))
+                (and unanswered-ground-siege-wall?
+                     (not critical-mass-fortified-bypass?)
+                     (fl< eff-power-ratio 2.20))
                 (and enemy-fortified?
                      (not critical-mass-fortified-bypass?)
                      (not siege-parity-met?)
@@ -1293,18 +1350,24 @@
       [dispersed-army?
        (cons 'regroup-stage 'cohesion-link-up)]
       ;; 8. Insufficient local cohesive force vs believed/imminent enemy threat,
-      ;;    fortified choke, or unanswered air-siege wall (`>= 3` Tempests/Brood Lords)
+      ;;    fortified choke, unanswered air-siege wall (`>= 3` Tempests/Brood Lords),
+      ;;    or unanswered ground siege-wall (`>= 4` sieged Tanks)
       [(or choke-hold-active?
            (and unanswered-air-siege-wall? (not critical-mass-fortified-bypass?))
+           (and unanswered-ground-siege-wall?
+                (not critical-mass-fortified-bypass?)
+                (fl< eff-power-ratio 2.20))
            (and (not critical-mass-fortified-bypass?)
                 (fl> eff-enemy-threat-val 200.0)
                 (fl< eff-power-ratio base-commit-thresh)))
-       (cons (if (or enemy-fortified? unanswered-air-siege-wall? (pair? local-enemy-cluster) enemy-stopped-behind-happy?)
+       (cons (if (or enemy-fortified? unanswered-air-siege-wall? unanswered-ground-siege-wall?
+                     (pair? local-enemy-cluster) enemy-stopped-behind-happy?)
                  'pre-arc-hold
                  'regroup-stage)
              (cond
                [choke-hold-active? 'choke-attrition-hold]
                [unanswered-air-siege-wall? 'unanswered-air-siege-wall]
+               [unanswered-ground-siege-wall? 'unanswered-ground-siege-wall]
                [else 'below-commit-threshold]))]
       ;; 9. Ready to commit!
       [else
@@ -1409,9 +1472,60 @@
                   (not under-home-attack?)
                   (not (eq? final-mode 'defend-home))))
          #t))
+  (define unanswered-ground-siege-hold?
+    (and (eq? final-mode 'pre-arc-hold)
+         (eq? final-rationale 'unanswered-ground-siege-wall)
+         (not home-threat-active?)))
+  ;; Compute safe contain anchor `>= 15.0t` outside every visible deployed ground siege unit
+  ;; (`siege-tank-sieged`/`lurker-burrowed`/`liberator-ag`) along the axis toward our base.
+  (define ground-siege-contain-pt
+    (if (and unanswered-ground-siege-hold? (pair? vis-enemy-sieged-ground-units))
+        (let* ([rgx (car default-regroup-pt)]
+               [rgy (cdr default-regroup-pt)]
+               [nearest-sg
+                (argmin (lambda (e)
+                          (dist2d-fl rgx rgy (rec-x e ex0) (rec-y e ey0)))
+                        vis-enemy-sieged-ground-units)]
+               [sgx (rec-x nearest-sg ex0)]
+               [sgy (rec-y nearest-sg ey0)]
+               [vx (fl- rgx sgx)]
+               [vy (fl- rgy sgy)]
+               [vd (flmax 1.0 (dist2d-fl rgx rgy sgx sgy))]
+               [ux (fl/ vx vd)]
+               [uy (fl/ vy vd)]
+               [cand-x (if (fl> vd OP-GROUND-SIEGE-CONTAIN-STANDOFF)
+                           (fl+ sgx (fl* OP-GROUND-SIEGE-CONTAIN-STANDOFF ux))
+                           rgx)]
+               [cand-y (if (fl> vd OP-GROUND-SIEGE-CONTAIN-STANDOFF)
+                           (fl+ sgy (fl* OP-GROUND-SIEGE-CONTAIN-STANDOFF uy))
+                           rgy)]
+               ;; Verify `>= 14.5t` standoff from ALL visible deployed siege units (pull back if needed)
+               [safe-pt
+                (let loop ([ax cand-x] [ay cand-y] [step 0])
+                  (define min-d
+                    (for/fold ([md +inf.0]) ([e (in-list vis-enemy-sieged-ground-units)])
+                      (flmin md (dist2d-fl ax ay (rec-x e ex0) (rec-y e ey0)))))
+                  (cond
+                    [(or (fl>= min-d OP-GROUND-SIEGE-CONTAIN-MIN-SAFE) (>= step 4))
+                     (cons ax ay)]
+                    [else
+                     (define push (fl+ (fl- OP-GROUND-SIEGE-CONTAIN-STANDOFF min-d) 0.5))
+                     (loop (fl+ ax (fl* push ux)) (fl+ ay (fl* push uy)) (add1 step))]))]
+               [sx (car safe-pt)]
+               [sy (cdr safe-pt)])
+          (if (or (not (procedure? pathable-fn))
+                  (pathable-fn sx sy))
+              safe-pt
+              default-regroup-pt))
+        default-regroup-pt))
+  (define eff-pre-arc-anchor-pt
+    (if unanswered-ground-siege-hold?
+        ground-siege-contain-pt
+        default-regroup-pt))
   (define should-engage-local?
     (or cheese-committed?
         (and (not locust-kite-any?)
+             (not unanswered-ground-siege-hold?)
              (or pred-engage? (eq? final-mode 'defend-home))
              (or (memq final-mode '(defend-home commit-push flank-rotate))
                  (and (eq? final-mode 'pre-arc-hold) (pair? local-enemy-cluster))
@@ -1430,8 +1544,8 @@
    delay-harass-allowed?
    suppress-main-attack?
    should-engage-local?
-   default-regroup-pt
-   (if (memq final-mode '(pre-arc-hold regroup-stage)) default-regroup-pt #f)
+   eff-pre-arc-anchor-pt
+   (if (memq final-mode '(pre-arc-hold regroup-stage)) eff-pre-arc-anchor-pt #f)
    (if (memq final-mode '(pre-arc-hold regroup-stage)) facing-pt #f)
    (if (eq? final-mode 'flank-rotate) valid-redirect-pt #f)
    scout-ambiguous-pad

@@ -1279,6 +1279,18 @@
 (define (uh-raw-type u)
   (dyn-u-raw-type u))
 
+(: uh-mode-sym (-> Any Symbol))
+(define (uh-mode-sym u)
+  (define raw (uh-raw-type u))
+  (case raw
+    [(siege-tank-sieged liberator-ag lurker-burrowed lurker-mp-burrowed warp-prism-phasing)
+     raw]
+    [else
+     (define canon (uh-type u))
+     (if (and (eq? canon 'siege-tank) (eq? (dyn-hash-ref u 'sieged #f) #t))
+         'siege-tank-sieged
+         canon)]))
+
 (: uh-x (-> Any Float))
 (define (uh-x u)
   (dyn-u-x u))
@@ -2795,6 +2807,15 @@
                              changeling-marine changeling-marine-shield)))))
        (>= (uh-total-hp e) 120.0)))
 
+(: count-active-bile-claims-near (-> spell-claims Float Float Integer Integer))
+(define (count-active-bile-claims-near claims bx by current-frame)
+  (for/sum : Integer ([c (in-list (spell-claims-point-claims claims))])
+    (if (and (eq? (point-claim-ability c) 'corrosive-bile)
+             (> (point-claim-expires-frame c) current-frame)
+             (<= (dist2 bx by (point-claim-x c) (point-claim-y c)) 1.6))
+        1
+        0)))
+
 (: ravager-try-bile-point!
    (->* (spell-claims Integer Float Float Float Float Float Boolean Integer Symbol)
         (#:allies (Listof Any) #:ignore-expendable-lings? Boolean)
@@ -2806,13 +2827,7 @@
     (if force-field?
         1
         (min 3 (max 1 (safe-ceil-div (max 60.0 cluster-hp) 60.0)))))
-  (define existing-near
-    (for/sum : Integer ([c (in-list (spell-claims-point-claims claims))])
-      (if (and (eq? (point-claim-ability c) 'corrosive-bile)
-               (> (point-claim-expires-frame c) current-frame)
-               (<= (dist2 bx by (point-claim-x c) (point-claim-y c)) 1.6))
-          1
-          0)))
+  (define existing-near (count-active-bile-claims-near claims bx by current-frame))
   (cond
     [(or (>= existing-near max-biles)
          (not (corrosive-bile-target-safe? bx by allies #:ignore-expendable-lings? ignore-lings?)))
@@ -3200,27 +3215,48 @@
                               (ravager-try-bile-point! claims tag ux uy (uh-x eff) (uh-y eff) 60.0 #t current-frame
                                                        'ravager-force-field-shatter)))
                        ;; Priority 2b: Enemy Siege / Static Defense targets
+                       ;; Preserves raw siege mode (`uh-mode-sym`), skips already-saturated
+                       ;; targets (`>= max-biles`, so Ravager #4+ cleanly kills Tank #2 instead
+                       ;; of falling through to moving bio!), focus-fires in-progress 3-Bile
+                       ;; (`180` dmg) instant kills, and ignores expendable Zerglings next to
+                       ;; high-value stationary siege units.
                        (let-values ([(ok? tgt _w)
                                      (best-unit-target
                                       ux uy bile-rng all-enemies
                                       (lambda ([e : Any])
                                         (and (zerg-bile-siege-or-static? e)
-                                             (corrosive-bile-target-safe?
-                                              (uh-x e) (uh-y e) all-allies
-                                              #:ignore-expendable-lings?
-                                              (>= (count-units-within all-enemies (uh-x e) (uh-y e) 1.6 bile-high-value-enemy?) 2))))
+                                             (let* ([ex0 (uh-x e)]
+                                                    [ey0 (uh-y e)]
+                                                    [msym (uh-mode-sym e)]
+                                                    [hv-siege? (and (memq msym '(siege-tank-sieged liberator-ag lurker-burrowed lurker-mp-burrowed)) #t)]
+                                                    [max-b (min 3 (max 1 (safe-ceil-div (max 60.0 (uh-total-hp e)) 60.0)))]
+                                                    [cur-b (count-active-bile-claims-near claims ex0 ey0 current-frame)])
+                                               (and (< cur-b max-b)
+                                                    (corrosive-bile-target-safe?
+                                                     ex0 ey0 all-allies
+                                                     #:ignore-expendable-lings?
+                                                     (or hv-siege?
+                                                         (>= (count-units-within all-enemies ex0 ey0 1.6 bile-high-value-enemy?) 2)))))))
                                       (lambda ([e : Any])
-                                        (case (uh-type e)
-                                          [(siege-tank-sieged) 130.0]
-                                          [(liberator-ag) 125.0]
-                                          [(lurker-burrowed lurker-mp-burrowed) 120.0]
-                                          [(warp-prism-phasing) 115.0]
-                                          [(bunker photon-cannon shield-battery) 100.0]
-                                          [else 85.0])))])
+                                        (define msym (uh-mode-sym e))
+                                        (define base-w
+                                          (case msym
+                                            [(siege-tank-sieged) 140.0]
+                                            [(liberator-ag) 132.0]
+                                            [(lurker-burrowed lurker-mp-burrowed) 128.0]
+                                            [(warp-prism-phasing) 115.0]
+                                            [(bunker photon-cannon shield-battery) 100.0]
+                                            [else 85.0]))
+                                        (define cur-b (count-active-bile-claims-near claims (uh-x e) (uh-y e) current-frame))
+                                        (define finish-bonus (if (> cur-b 0) 18.0 0.0))
+                                        (+ base-w finish-bonus (- (* 0.25 (dist2 ux uy (uh-x e) (uh-y e)))))))])
                          (and ok?
                               (let* ([tx (uh-x tgt)]
                                      [ty (uh-y tgt)]
-                                     [ign-lings? (>= (count-units-within all-enemies tx ty 1.6 bile-high-value-enemy?) 2)])
+                                     [msym (uh-mode-sym tgt)]
+                                     [hv-siege? (and (memq msym '(siege-tank-sieged liberator-ag lurker-burrowed lurker-mp-burrowed)) #t)]
+                                     [ign-lings? (or hv-siege?
+                                                     (>= (count-units-within all-enemies tx ty 1.6 bile-high-value-enemy?) 2))])
                                 (ravager-try-bile-point! claims tag ux uy tx ty (uh-total-hp tgt) #f
                                                          current-frame 'ravager-siege-static-bile
                                                          #:ignore-expendable-lings? ign-lings?))))
@@ -3533,34 +3569,93 @@
                                                   #:caster-tag tag)
                               (spell-directive tag 'viper 'viper-consume 'unit (uh-tag bldg)
                                                (uh-x bldg) (uh-y bldg) 'viper-safe-consume))))
-                  ;; 1. Blinding Cloud on >= 2 ground ranged clumps, prioritizing 'armored/'mechanical lines
+                  ;; 1. Blinding Cloud on >= 2 ground ranged clumps, strictly prioritizing stationary
+                  ;;    `siege-tank-sieged` / `lurker-burrowed` lines (including Tanks spaced up to
+                  ;;    `4.2t` apart whose midpoint covers both radii inside `2.0t + 0.875t`) above
+                  ;;    moving bio balls!
                   (let ([bc-rng (sc2-spell-cast-range 'blinding-cloud 11.0)]
                         [bc-rad (sc2-spell-effect-radius 'blinding-cloud 2.0)]
                         [bc-claim-r (sc2-spell-claim-radius 'blinding-cloud BLINDING-CLOUD-CLAIM-RADIUS)]
                         [bc-en (sc2-spell-energy 'blinding-cloud 100.0)])
                     (and (>= en bc-en)
-                         (let-values ([(ok? cx cy _s)
-                                       (best-enemy-cluster
-                                        ux uy (+ bc-rng 1.5) enemy-units bc-rad 0.0
-                                        (lambda ([px : Float] [py : Float] [cl : (Listof Any)])
-                                          (define-values (rcnt score)
-                                            (for/fold ([cnt : Integer 0] [sc : Float 0.0])
-                                                      ([e (in-list cl)])
-                                              (if (and (viper-ranged-ground? e)
-                                                       (not (uh-has-buff? e 'blinding-cloud)))
-                                                  (let* ([esym (uh-type e)]
-                                                         [pack (aoe-radius-packing-multiplier
-                                                                (unit-collision-radius esym) bc-rad)]
-                                                         [w (* pack
-                                                               (+ 1.0
-                                                                  (if (unit-attr-has-any? esym SC2-UNIT-ATTR-ARMORED) 0.40 0.0)
-                                                                  (if (unit-attr-has-any? esym SC2-UNIT-ATTR-MECHANICAL) 0.40 0.0)))])
-                                                    (values (+ cnt 1) (+ sc w)))
-                                                  (values cnt sc))))
-                                          (if (and (>= rcnt 2)
-                                                   (not (spell-point-claimed? claims 'blinding-cloud px py bc-claim-r current-frame)))
-                                              score
-                                              0.0)))])
+                         (let* ([bc-approach (+ bc-rng 1.5)]
+                                [siege-cands
+                                 (filter (lambda ([e : Any])
+                                           (and (hash? e)
+                                                (sc2-enemy-unit-targetable? e)
+                                                (not (uh-has-buff? e 'blinding-cloud))
+                                                (memq (uh-mode-sym e) '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed))
+                                                (<= (dist2 ux uy (uh-x e) (uh-y e)) (+ bc-approach 2.5))))
+                                         enemy-units)])
+                           (define-values (s-ok? scx scy s-sc)
+                             (if (< (length siege-cands) 2)
+                                 (values #f 0.0 0.0 0.0)
+                                 (for/fold ([bok? : Boolean #f]
+                                            [bx : Float 0.0]
+                                            [by : Float 0.0]
+                                            [bsc : Float 0.0])
+                                           ([s (in-list siege-cands)])
+                                   (define sx (uh-x s))
+                                   (define sy (uh-y s))
+                                   (define members
+                                     (filter (lambda ([o : Any])
+                                               (<= (dist2 sx sy (uh-x o) (uh-y o)) 4.2))
+                                             siege-cands))
+                                   (if (< (length members) 2)
+                                       (values bok? bx by bsc)
+                                       (let* ([n (->float (length members))]
+                                              [mx (/ (for/fold ([ax : Float 0.0]) ([m (in-list members)]) (+ ax (uh-x m))) n)]
+                                              [my (/ (for/fold ([ay : Float 0.0]) ([m (in-list members)]) (+ ay (uh-y m))) n)]
+                                              [covered
+                                               (filter (lambda ([m : Any])
+                                                         (<= (dist2 mx my (uh-x m) (uh-y m)) 2.75))
+                                                       members)])
+                                         (if (and (>= (length covered) 2)
+                                                  (<= (dist2 ux uy mx my) bc-approach)
+                                                  (not (spell-point-claimed? claims 'blinding-cloud mx my bc-claim-r current-frame)))
+                                             (let ([sc (for/fold ([acc : Float 0.0]) ([m (in-list covered)])
+                                                         (+ acc (if (eq? (uh-mode-sym m) 'siege-tank-sieged) 6.3 5.4)))])
+                                               (if (> sc bsc)
+                                                   (values #t mx my sc)
+                                                   (values bok? bx by bsc)))
+                                             (values bok? bx by bsc)))))))
+                           (define-values (g-ok? gcx gcy g-sc)
+                             (best-enemy-cluster
+                              ux uy bc-approach enemy-units bc-rad 0.0
+                              (lambda ([px : Float] [py : Float] [cl : (Listof Any)])
+                                (define-values (rcnt score)
+                                  (for/fold ([cnt : Integer 0] [sc : Float 0.0])
+                                            ([e (in-list cl)])
+                                    (if (and (viper-ranged-ground? e)
+                                             (not (uh-has-buff? e 'blinding-cloud)))
+                                        (let* ([esym (uh-type e)]
+                                               [msym (uh-mode-sym e)]
+                                               [pack (aoe-radius-packing-multiplier
+                                                      (unit-collision-radius esym) bc-rad)]
+                                               [siege-bonus
+                                                (case msym
+                                                  [(siege-tank-sieged) 4.5]
+                                                  [(lurker-burrowed lurker-mp-burrowed) 3.8]
+                                                  [else 0.0])]
+                                               [w (+ siege-bonus
+                                                     (* pack
+                                                        (+ 1.0
+                                                           (if (unit-attr-has-any? esym SC2-UNIT-ATTR-ARMORED) 0.40 0.0)
+                                                           (if (unit-attr-has-any? esym SC2-UNIT-ATTR-MECHANICAL) 0.40 0.0))))])
+                                          (values (+ cnt 1) (+ sc w)))
+                                        (values cnt sc))))
+                                (if (and (>= rcnt 2)
+                                         (not (spell-point-claimed? claims 'blinding-cloud px py bc-claim-r current-frame)))
+                                    score
+                                    0.0))))
+                           (define-values (ok? cx cy)
+                             (cond
+                               [(and s-ok? (or (not g-ok?) (>= s-sc g-sc)))
+                                (values #t scx scy)]
+                               [g-ok?
+                                (values #t gcx gcy)]
+                               [else
+                                (values #f 0.0 0.0)]))
                            (and ok?
                                 (spell-claim-point?! claims 'blinding-cloud cx cy bc-claim-r current-frame BLINDING-CLOUD-CLAIM-TTL)
                                 (spell-directive tag 'viper 'blinding-cloud 'point 0 cx cy 'viper-blinding-cloud)))))
@@ -3630,13 +3725,21 @@
                                  (any-unit-within?
                                   enemy-units ux uy 15.0
                                   (lambda ([e : Any])
+                                    (define ems (uh-mode-sym e))
+                                    (define is-st-siege? (and (memq ems '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed)) #t))
                                     (and (viper-ranged-ground? e)
                                          (not (uh-has-buff? e 'blinding-cloud))
-                                         (>= (count-units-within enemy-units (uh-x e) (uh-y e) 2.5
-                                                                 (lambda ([o : Any])
-                                                                   (and (viper-ranged-ground? o)
-                                                                        (not (uh-has-buff? o 'blinding-cloud)))))
-                                             2)
+                                         (or (>= (count-units-within enemy-units (uh-x e) (uh-y e) 2.5
+                                                                     (lambda ([o : Any])
+                                                                       (and (viper-ranged-ground? o)
+                                                                            (not (uh-has-buff? o 'blinding-cloud)))))
+                                                 2)
+                                             (and is-st-siege?
+                                                  (>= (count-units-within enemy-units (uh-x e) (uh-y e) 4.2
+                                                                          (lambda ([o : Any])
+                                                                            (and (memq (uh-mode-sym o) '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed))
+                                                                                 (not (uh-has-buff? o 'blinding-cloud)))))
+                                                      2)))
                                          (not (spell-point-claimed? claims 'blinding-cloud (uh-x e) (uh-y e)
                                                                     (sc2-spell-claim-radius 'blinding-cloud BLINDING-CLOUD-CLAIM-RADIUS)
                                                                     current-frame))))))])
@@ -3654,18 +3757,18 @@
                                               (best-unit-target
                                                ux uy (+ abduct-rng 4.0) enemy-units
                                                (lambda ([e : Any])
-                                                 (define et (uh-type e))
+                                                 (define ms (uh-mode-sym e))
                                                  (define d-e (dist2 ux uy (uh-x e) (uh-y e)))
-                                                 (and (not (unit-attr-has-any? et SC2-UNIT-ATTR-HEROIC))
-                                                      (> (viper-abduct-weight et) 0.0)
+                                                 (and (not (unit-attr-has-any? ms SC2-UNIT-ATTR-HEROIC))
+                                                      (> (viper-abduct-weight ms) 0.0)
                                                       ;; Keep `abduct-rng + 4.0` Abduct approach for capital targets, and allow
                                                       ;; `abduct-rng + 2.5` Sieged Tank approach when `75 <= en < 100` (cannot cast
                                                       ;; Blinding Cloud yet), keeping `<= abduct-rng` at `>= 100e` so Blinding Cloud wins!
                                                       (or (<= d-e (if en-below-100? (+ abduct-rng 2.5) abduct-rng))
-                                                          (not (memq et '(siege-tank siege-tank-sieged))))
+                                                          (not (memq ms '(siege-tank siege-tank-sieged))))
                                                       (not (uh-has-buff? e 'blinding-cloud))
                                                       (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))
-                                               (lambda ([e : Any]) (viper-abduct-weight (uh-type e))))])
+                                               (lambda ([e : Any]) (viper-abduct-weight (uh-mode-sym e))))])
                                   (and ok?
                                        (spell-claim-unit?! claims 'abduct (uh-tag tgt) current-frame UNIT-SPELL-CLAIM-TTL
                                                            #:caster-tag tag)

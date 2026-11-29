@@ -195,7 +195,7 @@
                   (protoss-nexus-recharge-decision-hold-nexus-tags d-20))))
 
 ;; =============================================================================
-;; 5. Terran 1-OC `4:00-5:00` Non-Cloak MULE Release (`5376..6719f`)
+;; 5. Terran 1-OC TvP/TvR Proactive Anti-DT Scan Reserve (>= 5152f / 3:50, Loop 92)
 ;; =============================================================================
 (let ()
   (define scvs16
@@ -207,29 +207,37 @@
   (define th1 (list (mk-th 101 'orbital-command)))
   (define th2 (list (mk-th 101 'orbital-command) (mk-th 102 'orbital-command 52.0 34.0)))
 
-  ;; 5a: 1 OC vs Protoss at 5800f, cloak-seen?=#f -> allows MULE at 55e (no proactive scan hold!)
+  ;; 5a: 1 OC vs Protoss BEFORE 3:50 (4800f) allows MULE at 55e; AT/AFTER 3:50 (5152f / 5800f) holds '(101)!
+  (define p-1oc-4800
+    (evaluate-terran-mule-policy
+     #:latch (make-macro-policy-latch) #:loop 4800 #:ready-ocs (list oc1-55)
+     #:self-units self-units #:enemy-units '() #:townhalls th1 #:worker-count 20
+     #:known-enemy-race 'Protoss))
   (define p-1oc-5800
     (evaluate-terran-mule-policy
      #:latch (make-macro-policy-latch) #:loop 5800 #:ready-ocs (list oc1-55)
      #:self-units self-units #:enemy-units '() #:townhalls th1 #:worker-count 22
      #:known-enemy-race 'Protoss))
-  ;; 5b: 2 OCs vs Protoss at 5800f -> still holds 1 OC '(101)
+  ;; 5b: 2 OCs vs Protoss at 5800f -> holds 1 OC '(101)
   (define p-2oc-5800
     (evaluate-terran-mule-policy
      #:latch (make-macro-policy-latch) #:loop 5800 #:ready-ocs (list oc1-55 oc2-55)
      #:self-units self-units #:enemy-units '() #:townhalls th2 #:worker-count 32
      #:known-enemy-race 'Protoss))
-  ;; 5c: 1 OC vs Protoss at 7000f (>= 5:00) -> still holds '(101)
+  ;; 5c: 1 OC vs Protoss at 7000f (>= 5:00) -> holds '(101)
   (define p-1oc-7000
     (evaluate-terran-mule-policy
      #:latch (make-macro-policy-latch) #:loop 7000 #:ready-ocs (list oc1-55)
      #:self-units self-units #:enemy-units '() #:townhalls th1 #:worker-count 24
      #:known-enemy-race 'Protoss))
-  (check! (and (null? (terran-mule-policy-result-proactive-scan-oc-tags p-1oc-5800))
-               (terran-oc-mule-allowed? p-1oc-5800 101 55.0)
+  (check! (and (null? (terran-mule-policy-result-proactive-scan-oc-tags p-1oc-4800))
+               (terran-oc-mule-allowed? p-1oc-4800 101 55.0)
+               (equal? (terran-mule-policy-result-proactive-scan-oc-tags p-1oc-5800) '(101))
+               (not (terran-oc-mule-allowed? p-1oc-5800 101 55.0))
                (equal? (terran-mule-policy-result-proactive-scan-oc-tags p-2oc-5800) '(101))
                (equal? (terran-mule-policy-result-proactive-scan-oc-tags p-1oc-7000) '(101)))
-          (format "5. 1-OC TvP@5800 non-cloak must allow MULE@55e while 2-OC@5800 & 1-OC@7000 still hold '(101); 1oc58=~s 2oc58=~s 1oc70=~s"
+          (format "5. 1-OC TvP<5152f allows MULE@55e while 1-OC@5800, 2-OC@5800 & 1-OC@7000 hold '(101); 1oc48=~s 1oc58=~s 2oc58=~s 1oc70=~s"
+                  (terran-mule-policy-result-proactive-scan-oc-tags p-1oc-4800)
                   (terran-mule-policy-result-proactive-scan-oc-tags p-1oc-5800)
                   (terran-mule-policy-result-proactive-scan-oc-tags p-2oc-5800)
                   (terran-mule-policy-result-proactive-scan-oc-tags p-1oc-7000))))

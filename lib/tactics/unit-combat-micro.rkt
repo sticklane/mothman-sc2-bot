@@ -5974,6 +5974,24 @@
                                               (values wc cc)))
                                       (values wc cc)))])
                     (and (>= ew-cnt 6) (= ec-cnt 0)))))
+           (define z-solo-melee-flood-hold?
+             (and live-obs?
+                  p5-has-owned-home-th?
+                  (< (length combat-units) 2)
+                  (not z-pocket-latched?)
+                  (not z-pocket-local?)
+                  (>= (for/sum ([e (in-list enemy-units)]
+                                #:when (and (hash? e)
+                                            (eq? (fast-canonical-unit-sym (unit-type-sym e)) 'zergling)
+                                            (not (p5-snapshot-entity? e))
+                                            (not (eq? (hash-ref e 'hallucination #f) #t))
+                                            (real? (hash-ref e 'x #f)) (real? (hash-ref e 'y #f))
+                                            (<= (fast-dist2d fbase-x fbase-y
+                                                             (exact->inexact (hash-ref e 'x 9999.0))
+                                                             (exact->inexact (hash-ref e 'y 9999.0)))
+                                                32.0)))
+                        1)
+                      4)))
            (cond
              [(or z-pocket-latched? z-pocket-local?)
               ;; L49-W1: Match Phase 2 -- defend ANY enemy worker inside `<= 7.5t` of our Nexus so
@@ -6007,6 +6025,87 @@
                          (values (safe-coord (fl+ fbase-x (fl* 3.5 (fl/ dx d))) fbase-x)
                                  (safe-coord (fl+ fbase-y (fl* 3.5 (fl/ dy d))) fbase-y)))))
                  (l34-emit-preserved! ctx (list 'move uid zx zy))])]
+             [z-solo-melee-flood-hold?
+              ;; Solo early melee defender tether: NEVER push a lone Zealot (`< 2` defenders)
+              ;; out past the mineral line / choke into `>= 4` enemy Zerglings to die solo!
+              ;; Engage ONLY Zerglings inside the mineral-line pocket (`<= 7.5t` of Nexus) or
+              ;; where `>= 4` friendly workers are already assisting (`<= 4.5t`); otherwise tether
+              ;; and hold inside the mineral-line pocket until reinforced (`>= 2` defenders).
+              (define home-workers
+                (for/list ([au (in-list (combat-micro-ctx-ally-units ctx))]
+                           #:when (and (hash? au)
+                                       (memq (fast-canonical-unit-sym (unit-type-sym au)) '(probe scv drone))
+                                       (real? (hash-ref au 'x #f)) (real? (hash-ref au 'y #f))
+                                       (<= (fast-dist2d fbase-x fbase-y
+                                                        (exact->inexact (hash-ref au 'x 9999.0))
+                                                        (exact->inexact (hash-ref au 'y 9999.0)))
+                                           16.0)))
+                  au))
+              (define-values (best-ling _bld)
+                (for/fold ([best #f] [best-d +inf.0]) ([e (in-list enemy-units)])
+                  (if (and (hash? e)
+                           (> (hash-ref e 'id 0) 0)
+                           (combat-unit-record? e)
+                           (not (p5-snapshot-entity? e))
+                           (not (eq? (hash-ref e 'hallucination #f) #t))
+                           (real? (hash-ref e 'x #f)) (real? (hash-ref e 'y #f)))
+                      (let* ([eex (exact->inexact (hash-ref e 'x 9999.0))]
+                             [eey (exact->inexact (hash-ref e 'y 9999.0))]
+                             [d-b (fast-dist2d fbase-x fbase-y eex eey)]
+                             [workers-assisting?
+                              (>= (for/sum ([w (in-list home-workers)]
+                                            #:when (<= (fast-dist2d eex eey
+                                                                    (exact->inexact (hash-ref w 'x 9999.0))
+                                                                    (exact->inexact (hash-ref w 'y 9999.0)))
+                                                       4.5))
+                                    1)
+                                  4)]
+                             [d-u (fast-dist2d (exact->inexact ux) (exact->inexact uy) eex eey)])
+                        (if (and (or (<= d-b 7.5) workers-assisting?)
+                                 (< d-u best-d))
+                            (values e d-u)
+                            (values best best-d)))
+                      (values best best-d))))
+              (set-add! wave3-handled-tags uid)
+              (cond
+                [best-ling
+                 (l34-emit-preserved! ctx (list 'attack-unit uid (hash-ref best-ling 'id 0)))]
+                [else
+                 (define zpt (and (hash? z-rush-st) (hash-ref z-rush-st 'zealot-pocket-pt #f)))
+                 (define near-min-workers
+                   (filter (lambda (w)
+                             (<= (fast-dist2d fbase-x fbase-y
+                                              (exact->inexact (hash-ref w 'x 9999.0))
+                                              (exact->inexact (hash-ref w 'y 9999.0)))
+                                 10.0))
+                           home-workers))
+                 (define-values (zx zy)
+                   (cond
+                     [(pair? zpt)
+                      (values (safe-coord (car zpt) fbase-x) (safe-coord (cdr zpt) fbase-y))]
+                     [(pair? near-min-workers)
+                      (define wn (exact->inexact (length near-min-workers)))
+                      (define wcx (/ (for/fold ([sx 0.0]) ([w (in-list near-min-workers)])
+                                       (fl+ sx (exact->inexact (hash-ref w 'x fbase-x))))
+                                     wn))
+                      (define wcy (/ (for/fold ([sy 0.0]) ([w (in-list near-min-workers)])
+                                       (fl+ sy (exact->inexact (hash-ref w 'y fbase-y))))
+                                     wn))
+                      (define dw (fast-dist2d fbase-x fbase-y wcx wcy))
+                      (if (fl<= dw 5.5)
+                          (values (safe-coord wcx fbase-x) (safe-coord wcy fbase-y))
+                          (let ([sc (fl/ 5.5 (flmax 1.0 dw))])
+                            (values (safe-coord (fl+ fbase-x (fl* sc (fl- wcx fbase-x))) fbase-x)
+                                    (safe-coord (fl+ fbase-y (fl* sc (fl- wcy fbase-y))) fbase-y))))]
+                     [else
+                      (let* ([dx (fl- fbase-x (exact->inexact ex))]
+                             [dy (fl- fbase-y (exact->inexact ey))]
+                             [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))])
+                        (values (safe-coord (fl+ fbase-x (fl* 3.5 (fl/ dx d))) fbase-x)
+                                (safe-coord (fl+ fbase-y (fl* 3.5 (fl/ dy d))) fbase-y)))]))
+                 (if (fl<= (fast-dist2d (exact->inexact ux) (exact->inexact uy) zx zy) 1.5)
+                     (l34-emit-preserved! ctx (list 'hold-position uid))
+                     (l34-emit-preserved! ctx (list 'move uid zx zy)))])]
              [else
               (l34-emit-engage-or-rally! ctx uid ux uy ex ey eid nearest-enemy-tank zergling-hold-off-pf-siege? tank-supporting-vs-static? unit-should-engage-target? u ut can-hit-target? edist2 target-enemy)])]
           [else

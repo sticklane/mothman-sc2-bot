@@ -323,8 +323,8 @@
                   (or (equal? (macro-self-unit-info-type-id u) 56)
                       (eq? (macro-self-unit-info-sym u) 'raven))))
            self-units))
-  (define has-ready-turret-now?
-    (ormap (lambda (u)
+  (define ready-turret-cnt
+    (count (lambda (u)
              (and (macro-self-unit-info? u)
                   (macro-self-unit-info-completed? u)
                   (or (equal? (macro-self-unit-info-type-id u) 23)
@@ -370,10 +370,16 @@
         (and cloak-threat-known? #t)))
   (define cloak-proactive-oc-limit
     (cond
-      [(or has-raven-now? has-ready-turret-now?)
-       ;; Loop 64 A4: >= 2 enemy Widow Mines (498/500) still require mobile field Scan reserve
-       ;; on 1 OC unless a Raven provides mobile detection (static Turret at home does not).
-       (if (and (>= enemy-widow-mine-cnt 2) (not has-raven-now?)) 1 0)]
+      [has-raven-now? 0]
+      [(and (>= ready-turret-cnt 2) (not cloak-seen?))
+       ;; Loop 64 A4 / Loop 92: Drop non-cloak Scan reserve on >=2 Turrets unless >=2 enemy Widow Mines need 1 field Scan.
+       (if (>= enemy-widow-mine-cnt 2) 1 0)]
+      [(and (>= ready-turret-cnt 1)
+            (>= enemy-widow-mine-cnt 2)
+            (eq? eff-enemy-race 'Terran)
+            (not seen-terran-cloak-latched?))
+       ;; Loop 64 A4: Home Turret covers base vs Widow Mines while 1 OC keeps field Scan reserve (OC #2 can MULE).
+       1]
       [(and (memq eff-enemy-race '(Protoss Random))
             seen-dt-prism-latched?)
        (if (>= (length ready-ocs) 2) 2 1)]
@@ -382,8 +388,7 @@
        ;; holds 100.0e (>= 1 Scan) on top-2 OCs (lifting `cloak_seen` Scan share toward Pro 50.7%).
        (if (>= (length ready-ocs) 2) 2 1)]
       [(and (memq eff-enemy-race '(Protoss Random))
-            (or (>= cur-loop 6720)
-                (and (>= cur-loop 5376) (>= (length ready-ocs) 2))))
+            (>= cur-loop 5152)) ; pro-data: 3:50 TvP/TvR proactive anti-DT Scan reserve (even on 1 OC)
        (if (>= (length ready-ocs) 3) 2 1)]
       [(and isolated-arena-skirmish?
             (>= friendly-combat-cnt 6))

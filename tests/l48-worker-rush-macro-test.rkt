@@ -843,10 +843,26 @@
 ;; 9. Loop 65H Lane 3 (`#1947`/`#1950`, Strictly Protoss-Only Macro Fixes)
 ;; ============================================================================
 
-;; (25) Anti-Tempest PvP: `protoss-aa-air-unit-post?` fires `1520.0` VoidRay boost on 2 Tempests
-;;      (< 3 enemy air) and defers `fleet-beacon` (`<= 495.0`) while Stargate open & < 3 Void Rays!
+;; (25) Anti-Tempest PvP (updated Loop 92 #3245): VoidRay stays at 1520.0 on 2 Tempests;
+;;      while < 4 Stalkers & < 2 VoidRays, VoidRay defers fleet-beacon (<= 495.0);
+;;      once >= 4 Stalkers exist, fleet-beacon@1660.0 outbids void-ray@1520.0 to unlock Carriers/Tempests.
 (reset-macro-escrow-tracker!)
 (define p-l65h-anti-tempest-vr-over-beacon
+  (step-priority-macro-brain
+   (make-macro-world-state
+    #:race 'Protoss #:enemy-race 'Protoss #:frame 11000
+    #:minerals 300 #:gas 200 #:supply-used 72 #:supply-cap 110 #:supply-left 38 #:pending-supply 0
+    #:workers 50 #:active-bases 3 #:mineral-harvesters 38 #:gas-harvesters 12
+    #:army-supply 10 #:enemy-threat-supply 18 #:under-attack? #f #:requires-anti-air? #t
+    #:ready-building-counts (hasheq 'nexus 3 'pylon 14 'warp-gate 6 'cybernetics-core 1
+                                    'twilight-council 1 'stargate 2 'assimilator 6)
+    #:total-building-counts (hasheq 'nexus 3 'pylon 14 'warp-gate 6 'cybernetics-core 1
+                                    'twilight-council 1 'stargate 2 'assimilator 6)
+    #:unit-counts (hasheq 'probe 50 'stalker 2 'void-ray 1)
+    #:enemy-unit-counts (hasheq 'tempest 2 'stalker 8)
+    #:open-facility-slots (hasheq 'townhall 3 'warp-gate 4 'stargate 1))))
+(reset-macro-escrow-tracker!)
+(define p-l92-anti-tempest-fb-over-vr
   (step-priority-macro-brain
    (make-macro-world-state
     #:race 'Protoss #:enemy-race 'Protoss #:frame 11000
@@ -863,11 +879,16 @@
 (check! (and (not (not (memq 'void-ray (macro-brain-decision-scheduled-ids p-l65h-anti-tempest-vr-over-beacon))))
              (>= (cand-u p-l65h-anti-tempest-vr-over-beacon 'void-ray) 1520.0)
              (<= (cand-u p-l65h-anti-tempest-vr-over-beacon 'fleet-beacon) 495.0)
-             (not (memq 'fleet-beacon (macro-brain-decision-scheduled-ids p-l65h-anti-tempest-vr-over-beacon))))
-        (format "L65H(25) Anti-Tempest PvP MUST fire VoidRay@1520 & defer FleetBeacon<=495 while <3 VoidRays: sched=~s u_vr=~a u_fb=~a"
+             (not (memq 'fleet-beacon (macro-brain-decision-scheduled-ids p-l65h-anti-tempest-vr-over-beacon)))
+             (not (not (memq 'fleet-beacon (macro-brain-decision-scheduled-ids p-l92-anti-tempest-fb-over-vr))))
+             (>= (cand-u p-l92-anti-tempest-fb-over-vr 'fleet-beacon) 1660.0)
+             (>= (cand-u p-l92-anti-tempest-fb-over-vr 'void-ray) 1520.0))
+        (format "L65H(25)/L92 Anti-Tempest PvP (<4 Stalkers -> VR@1520 defers FB<=495; >=4 Stalkers -> FB@1660 beats VR@1520): sched_vr=~s u_vr=~a u_fb_lo=~a sched_fb=~s u_fb_hi=~a"
                 (macro-brain-decision-scheduled-ids p-l65h-anti-tempest-vr-over-beacon)
                 (cand-u p-l65h-anti-tempest-vr-over-beacon 'void-ray)
-                (cand-u p-l65h-anti-tempest-vr-over-beacon 'fleet-beacon)))
+                (cand-u p-l65h-anti-tempest-vr-over-beacon 'fleet-beacon)
+                (macro-brain-decision-scheduled-ids p-l92-anti-tempest-fb-over-vr)
+                (cand-u p-l92-anti-tempest-fb-over-vr 'fleet-beacon)))
 
 ;; (26) PvT Phoenix Cap (`<= 2` vs >= 4 Siege Tanks & < 3 Banshees, `<= 4` vs ground>=10 & < 4 Banshees)
 ;;      + midgame PvT Chargelot floor (`>= 2` bases, Charge, `< 10` Zealots -> `zealot >= 555.0`)!

@@ -198,7 +198,7 @@
   (check-eq "raven-clears-proactive-scan" (terran-mule-policy-result-proactive-scan-oc-tags p-with-raven) '())
   (check-true "raven-allows-50e-mule" (terran-oc-mule-allowed? p-with-raven 101 60.0))
 
-  (define p-with-turret
+  (define p-with-1-turret
     (evaluate-terran-mule-policy
      #:latch latch #:loop 4940
      #:ready-ocs (list (mk-oc 101 60.0) (mk-oc 102 60.0 56.0 30.0))
@@ -208,8 +208,22 @@
      #:townhalls (list (mk-th 101 'orbital-command 30.0 30.0) (mk-th 102 'orbital-command 56.0 30.0))
      #:worker-count 16
      #:known-enemy-race 'Protoss))
-  (check-eq "ready-turret-clears-proactive-scan" (terran-mule-policy-result-proactive-scan-oc-tags p-with-turret) '())
-  (check-true "ready-turret-allows-50e-mule" (terran-oc-mule-allowed? p-with-turret 101 60.0)))
+  (check-eq "single-turret-keeps-proactive-scan" (terran-mule-policy-result-proactive-scan-oc-tags p-with-1-turret) '(101 102))
+
+  (define p-with-2-turrets
+    (evaluate-terran-mule-policy
+     #:latch latch #:loop 4960
+     #:ready-ocs (list (mk-oc 101 60.0) (mk-oc 102 60.0 56.0 30.0))
+     #:self-units (append (list std-oc-self std-rax
+                                (mk-self 'missile-turret 23 32.0 32.0 #:structure? #t #:completed? #t)
+                                (mk-self 'missile-turret 23 56.0 32.0 #:structure? #t #:completed? #t))
+                          std-scvs std-marines6)
+     #:enemy-units '()
+     #:townhalls (list (mk-th 101 'orbital-command 30.0 30.0) (mk-th 102 'orbital-command 56.0 30.0))
+     #:worker-count 16
+     #:known-enemy-race 'Protoss))
+  (check-eq "two-ready-turrets-clear-noncloak-proactive-scan" (terran-mule-policy-result-proactive-scan-oc-tags p-with-2-turrets) '())
+  (check-true "two-ready-turrets-allow-50e-mule" (terran-oc-mule-allowed? p-with-2-turrets 101 60.0)))
 
 ;; 1d. TvT Banshee/StarportTL scouted -> top-1 OC holds 100.0e (OC#2 MULEs at 50e)
 (let ()

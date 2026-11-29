@@ -2809,7 +2809,7 @@
                    (= (length tvt-2oc-pre415) 2)
                    (= (length tvt-2oc-post415) 2)
                    (equal? tvp-330 '(55001))
-                   (equal? tvp-415 '(55001))
+                   (null? tvp-415)
                    (= (length tvp-2oc-415) 1)
                    (null? tvp-1oc-500))
               (format "1oc-415=~a sptl=~a 2oc-pre=~a 2oc-post=~a tvp330=~a tvp415=~a tvp2oc415=~a tvp500=~a"
