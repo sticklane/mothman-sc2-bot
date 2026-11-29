@@ -16564,8 +16564,8 @@
                      (not (memq 'probe (macro-brain-decision-scheduled-ids l44-p-60-pvp-nat))))
                 "L44-P0-2a(1) #03 PvP holds GW#5+ before Immortal#4 & #60 PvP natural locks Nexus over Robo/Probe")
 
-  ;; L44-P0-2a(2) + L89P-Prod (4h): Anti-Tempest PvP escrows Stargate #1 @115G; once Fleet Beacon is ready
-  ;; with 2 Void Rays already built (VR cap <= 2), unlocks Carrier (350M/250G) + Stargate #2 (150M/150G) + Blink (150M/150G)!
+  ;; L44-P0-2a(2) + L94B P1-2: Anti-Tempest PvP escrows Stargate #1 @115G; once Fleet Beacon is ready
+  ;; with 2 Void Rays already built (VR cap <= 2), unlocks Tempest (250M/175G) + Stargate #2 (150M/150G) + Blink (150M/150G)!
   (reset-macro-escrow-tracker!)
   (define l44-p-tempest-sg1
     (step-priority-macro-brain
@@ -16599,10 +16599,10 @@
       #:enemy-building-counts (hasheq 'stargate 2 'fleet-beacon 1)
       #:open-facility-slots (hasheq 'townhall 3 'gateway 4 'stargate 1 'twilight-council 1))))
   (assert-true! (and (eq? (macro-brain-decision-saving-for l44-p-tempest-sg1) 'stargate)
-                     (not (not (memq 'carrier (macro-brain-decision-scheduled-ids l44-p-tempest-combo))))
+                     (not (not (memq 'tempest (macro-brain-decision-scheduled-ids l44-p-tempest-combo))))
                      (not (not (memq 'stargate (macro-brain-decision-scheduled-ids l44-p-tempest-combo))))
                      (not (not (memq 'blink (macro-brain-decision-scheduled-ids l44-p-tempest-combo)))))
-                "L44-P0-2a(2) #5140062 Anti-Tempest PvP escrows Stargate#1@115G & unlocks Carrier(VR<=2)+SG#2+Blink")
+                "L44-P0-2a(2) #5140062 Anti-Tempest PvP escrows Stargate#1@115G & unlocks Tempest(VR<=2)+SG#2+Blink")
 
   ;; L44-P0-2b(1): #62 SmoothBrain Turrets+1 Viking unlocks FactoryTechLab#1 & SiegeTank#1 + #72 12Pool blocks Nexus#2
   (reset-macro-escrow-tracker!)

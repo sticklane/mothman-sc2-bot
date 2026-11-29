@@ -3095,9 +3095,9 @@
                   #:when (and (u-alive? e)
                               (not (eq? (dyn-hash-ref e 'is-hallucination? #f) #t))))
          (min best (dist-2d wx wy (u-x e) (u-y e)))))
+     (define hold-def? (widow-mine-holding-defense? wx wy wm-u ally-units anchors))
      (cond
        [(not burrowed?)
-        (define hold-def? (widow-mine-holding-defense? wx wy wm-u ally-units anchors))
         (define enemy-close? (<= near-enemy-dist WIDOW-MINE-BURROW-ENEMY-RANGE))
         (cond
           [(and cooldown-ok? (or enemy-close? hold-def?))
@@ -3116,7 +3116,9 @@
                (> (dist-2d wx wy acx acy) WIDOW-MINE-UNBURROW-ARMY-DIST)))
         (define clear-15.5? (> near-enemy-dist WIDOW-MINE-UNBURROW-CLEAR-RADIUS))
         (cond
-          [(and cooldown-ok? clear-15.5? army-far?)
+          ;; Keep home/choke defensive Widow Mines burrowed cleanly (`not hold-def?`)
+          ;; to prevent 44f burrow/unburrow oscillation when the main army pushes out!
+          [(and cooldown-ok? clear-15.5? army-far? (not hold-def?))
            (when (and wm-tbl (> wtag 0))
              (record-mode-switch! wm-tbl wtag current-frame 'mobile))
            (unit-mode-directive wtag wt 'cast-spell 'widow-mine-unburrow

@@ -21647,7 +21647,8 @@
              (>= (l2-ctx-gas ctx) (+ (sc2-gas-cost 'robotics-facility) (sc2-gas-cost 'colossus))))))
   (define protoss-2nd-robo-priority-now?
     (and live-game? (memq 'robotics-facility ready-bldg-types) (>= nx-cnt 3) robo2-colossus-safe?
-         (not (l2-brain-scheduled-now? ctx 'tempest))
+         (not (l2-brain-wants-sym? ctx 'tempest))
+         (not (l2-brain-wants-sym? ctx 'carrier))
          (not (and (> (hash-ref open-prod-slots 'robotics-facility 0) 0)
                    (or (l2-brain-scheduled-now? ctx 'immortal) (l2-brain-scheduled-now? ctx 'disruptor))
                    (< (l2-ctx-minerals ctx) (+ (sc2-min-cost 'robotics-facility) (sc2-min-cost 'immortal)))))
@@ -21884,22 +21885,33 @@
   (define protoss-corner-flyers-needed?
     (and endgame-corner-hunt? (< (+ (l2-unit-count ctx 'phoenix) (l2-unit-count ctx 'void-ray)) 2)))
   (define brain-sched-tempest? (l2-brain-scheduled-now? ctx 'tempest))
+  (define brain-wants-tempest? (l2-brain-wants-sym? ctx 'tempest))
+  (define brain-sched-carrier? (l2-brain-scheduled-now? ctx 'carrier))
+  (define brain-wants-carrier? (l2-brain-wants-sym? ctx 'carrier))
+  (define enemy-tempest-counter?
+    (> (max (fp-enemy-count fp 'tempest) (l2-owm-sum-syms (hash-ref pint 'owm-kc #f) '(tempest))) 0))
   (when (and (or (not protoss-saving-for-expand?) protoss-corner-flyers-needed? protoss-enemy-capital-air?
-                 protoss-air-dom-need-ground-closure? protoss-aa-needed? brain-sched-tempest?)
+                 protoss-air-dom-need-ground-closure? protoss-aa-needed? brain-sched-tempest?
+                 (and brain-sched-carrier? (not enemy-tempest-counter?)))
              (memq 'stargate ready-bldg-types))
     (when (and (or (not protoss-saving-for-expand?) protoss-enemy-capital-air? protoss-air-dom-need-ground-closure? brain-sched-tempest?)
                (memq 'fleet-beacon ready-bldg-types)
+               (or enemy-tempest-counter? (not brain-wants-carrier?) brain-wants-tempest?)
                (or protoss-enemy-capital-air? protoss-air-dom-need-ground-closure?
-                   brain-sched-tempest? (l2-plan-wants-now? ctx 'tempest) enemy-heavy-ground-siege?)
+                   brain-wants-tempest? (l2-plan-wants-now? ctx 'tempest) enemy-heavy-ground-siege?)
                (< (l2-unit-count ctx 'tempest) (if protoss-enemy-capital-air? 12 4))
-               (or protoss-enemy-capital-air? protoss-air-dom-need-ground-closure? brain-sched-tempest? (l2-protoss-escrow-sym-ok? ctx 'tempest))
+               (or protoss-enemy-capital-air? protoss-air-dom-need-ground-closure? brain-wants-tempest? (l2-protoss-escrow-sym-ok? ctx 'tempest))
                (l2-can-spend-supply? ctx (sc2-supply-cost 'tempest)))
       (l2-try-train-unit! ctx 'tempest 'stargate 6
-                          #:respect-bo-reserve? (not (or protoss-enemy-capital-air? protoss-air-dom-need-ground-closure? brain-sched-tempest?))))
-    (when (and (not protoss-saving-for-expand?) (not protoss-enemy-capital-air?)
-               (memq 'fleet-beacon ready-bldg-types) (l2-protoss-escrow-sym-ok? ctx 'carrier)
+                          #:respect-bo-reserve? (not (or protoss-enemy-capital-air? protoss-air-dom-need-ground-closure? brain-wants-tempest?))))
+    (when (and (memq 'fleet-beacon ready-bldg-types)
+               (not enemy-tempest-counter?)
+               (or (and brain-wants-carrier? (or (not protoss-saving-for-expand?) brain-sched-carrier?))
+                   (and (not protoss-saving-for-expand?) (not protoss-enemy-capital-air?)
+                        (l2-protoss-escrow-sym-ok? ctx 'carrier)))
                (l2-can-spend-supply? ctx (sc2-supply-cost 'carrier)))
-      (l2-try-train-unit! ctx 'carrier 'stargate 6))
+      (l2-try-train-unit! ctx 'carrier 'stargate 6
+                          #:respect-bo-reserve? (not brain-wants-carrier?)))
     (define enemy-banshee-cnt-p (hash-ref pint 'banshee-cnt))
     (define protoss-terran-ground-phoenix-limit?
       (and (eq? effective-enemy-race 'Terran) (>= (hash-ref pint 'terran-gnd-sup) 10) (< enemy-banshee-cnt-p 4)))
@@ -22838,7 +22850,15 @@
              [rush-prob (exact->inexact (safe-finite-real (hash-ref wall-st 'l85-rush-prob 0.0) 0.0))]
              [one-b-2g? (and (hash-ref wall-st 'l85-1base-double-gas? #f) #t)]
              [miss-prod? (and (hash-ref wall-st 'l85-missing-main-prod? #f) #t)]
+             [tvp-ground-cannon-no-air?
+              (and (eq? erace 'Protoss)
+                   (= combat-air-cnt 0) (not cap-air?)
+                   (= (fp-enemy-count fp 'stargate) 0)
+                   (= (l2-owm-sum-syms bc '(stargate)) 0)
+                   (or (> (fp-enemy-count fp 'photon-cannon) 0)
+                       (> (l2-owm-sum-syms bc '(photon-cannon)) 0)))]
              [tvp-proxy? (and live-game? (eq? erace 'Protoss) (< frame (SC2-SECONDS->FRAMES 330.0))
+                              (not tvp-ground-cannon-no-air?)
                               (or (>= rush-prob 0.60) (l2-ctx-forward-proxy-detected? ctx) one-b-2g? miss-prod?))]
              [tvz-rush-tank? (and live-game? (eq? erace 'Zerg) (< frame (SC2-SECONDS->FRAMES 330.0))
                                   (or (>= rush-prob 0.55) one-b-2g? (l2-ctx-forward-proxy-detected? ctx)))]
@@ -25597,13 +25617,23 @@
         (if (eq? (unit-type-sym d) 'supply-depot) (values (cons d r-rev) l-rev) (values r-rev (cons d l-rev)))))
     (define eg-grid (frame-perception-enemy-ground-grid fp))
     (define ag-grid (frame-perception-ally-ground-grid fp))
+    (define depot-worker-rush? (l2-ctx-worker-rush-active? ctx))
     (define (depot-ground-enemy-within? dx dy norm-r2 fast-r2 max-r)
-      (fp-grid-ormap-within eg-grid dx dy max-r
-                            (lambda (e d2)
-                              (and (not (fp-entry-non-combat-scout? e))
-                                   (fl<= d2 (if (memq (fp-entry-sym e) '(zergling baneling reaper adept hellion hellbat cyclone))
-                                                fast-r2 norm-r2))))
-                            #:include-bldgs? #f))
+      (define w-cnt 0)
+      (fp-grid-ormap-within
+       eg-grid dx dy max-r
+       (lambda (e d2)
+         (cond
+           [(fp-entry-non-combat-scout? e) #f]
+           [(fp-entry-true-worker? e)
+            (and (fl<= d2 norm-r2)
+                 (or depot-worker-rush?
+                     (begin (set! w-cnt (add1 w-cnt))
+                            (>= w-cnt 3))))] ; pro-data: ignore <3 scout workers at Depot wall unless worker rush
+           [else
+            (fl<= d2 (if (memq (fp-entry-sym e) '(zergling baneling reaper adept hellion hellbat cyclone))
+                         fast-r2 norm-r2))]))
+       #:include-bldgs? #f))
     (define raised-enemy-near-ht (pooled-hasheq! (rt-l2-scratch rt) 'door-raised-enemy-near))
     (define (raised-depot-enemy-near? d dx dy)
       (define cached (hash-ref raised-enemy-near-ht d 'miss))

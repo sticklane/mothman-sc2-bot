@@ -132,6 +132,12 @@
 (define CROSS-MAP-COHORT-REINFORCE-SYMS
   '(siege-tank colossus lurker lurker-mp viking viking-fighter liberator corruptor zergling))
 
+;; Slow / capital ground units that MUST hold with their escort cohort whenever
+;; operational posture is hold/regroup (`combat-suppress-attack?`) so they never
+;; trickle cross-map unescorted.
+(define SLOW-CAPITAL-GROUND-SYMS
+  '(colossus immortal siege-tank thor))
+
 (define NON-REINFORCE-STAGING-SYMS
   '(scv probe drone mule larva egg
     overlord overlord-cocoon overlord-transport overlord-transport-cocoon
@@ -1647,9 +1653,13 @@
                      [in-reinf? (eq? (hash-ref u2g uid #f) 'main-reinforce)]
                      [cohort-only-sym?
                       (or (memq sym CROSS-MAP-COHORT-REINFORCE-SYMS)
-                          (memq raw-sym CROSS-MAP-COHORT-REINFORCE-SYMS))])
+                          (memq raw-sym CROSS-MAP-COHORT-REINFORCE-SYMS))]
+                     [slow-cap-ground?
+                      (or (memq sym SLOW-CAPITAL-GROUND-SYMS)
+                          (memq raw-sym SLOW-CAPITAL-GROUND-SYMS))])
                  (if home-pocket-hold?
-                     (and (not cohort-only-sym?)
+                     (and (or (not cohort-only-sym?)
+                              (and slow-cap-ground? combat-suppress-attack?))
                           (not enemy-near-main?)
                           (fl> (unit-min-enemy-dist ux uy) 14.0)
                           (or (fl<= d-home 18.0)
@@ -1664,14 +1674,19 @@
                           (not enemy-near-main?)
                           (not defensive-muster-active?)
                           (not enemy-near-main-or-nat?)
-                          (if cohort-only-sym?
-                              cross-map-rally-far?
-                              has-distant-frontline?)
+                          (let ([hold-slow-cap?
+                                 (and slow-cap-ground?
+                                      combat-suppress-attack?
+                                      (fl> (unit-min-enemy-dist ux uy) 14.0))])
+                            (if cohort-only-sym?
+                                (or cross-map-rally-far? hold-slow-cap?)
+                                (or has-distant-frontline? hold-slow-cap?)))
                           (or (and (fl<= d-home 26.0)
                                    (or (fl<= d-home STAGE-HOME-REINFORCE-RADIUS)
                                        in-reinf?))
                               (and has-nat-combat-prod?
-                                   front-far-from-nat?
+                                   (or front-far-from-nat?
+                                       (and slow-cap-ground? combat-suppress-attack?))
                                    (or (fl<= d-nat 16.0)
                                        (and (fl<= d-nat 18.0) in-reinf?))))))))
           (bucket-add! 'main-reinforce u)]))
@@ -1960,6 +1975,25 @@
                   (or enemy-main-cleared?
                       (not (and protect-vs-cap-air? (< n-members 6)))))))
 
+       ;; Prevent unescorted slow/capital ground units (`colossus`/`immortal`/`siege-tank`/`thor`)
+       ;; from advancing cross-map alone while operational posture is hold/regroup (`combat-suppress-attack?`)
+       ;; unless at least 3 escort units accompany them (emergency home scramble / endgame still override).
+       (define unescorted-slow-cap-hold?
+         (and (eq? gid 'main-reinforce)
+              combat-suppress-attack?
+              (not under-home-attack?)
+              (not enemy-near-main?)
+              (ormap (lambda (u)
+                       (or (memq (rec-type-sym u) SLOW-CAPITAL-GROUND-SYMS)
+                           (memq (rec-raw-type-sym u) SLOW-CAPITAL-GROUND-SYMS)))
+                     members)
+              (< (for/sum ([u (in-list members)])
+                   (if (or (memq (rec-type-sym u) SLOW-CAPITAL-GROUND-SYMS)
+                           (memq (rec-raw-type-sym u) SLOW-CAPITAL-GROUND-SYMS))
+                       0
+                       1))
+                 3)))
+
        ;; State transitions with hysteresis
        (define cur-state (staging-group-state grp))
        (define next-state
@@ -1968,6 +2002,7 @@
             'dispatched]
            [(eq? cur-state 'staging)
             (cond
+              [unescorted-slow-cap-hold? 'staging]
               [reinf-pocket-active?
                (if (or pocket-parity-ready? pocket-anti-stall-ready?)
                    'dispatched

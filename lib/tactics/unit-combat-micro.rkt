@@ -3027,32 +3027,75 @@
           suppress-attack?))
     (define p5-leapfrog-outnumbered?
       (< (exact->inexact local-val-ratio) 0.90))
+    ;; Strictly require actual enemy combat units or static defensive structures (exclude
+    ;; workers/scouts/harmless buildings) AND exclude freshly spawned unsieged Tanks/Lurkers
+    ;; still sitting inside own main/natural with zero nearby enemy combat threat (`<= 16t`)
+    ;; so a lone scouting worker or distant enemy NEVER sieges home reinforcements!
+    (define (p5-lf-threat-enemy? e)
+      (and (hash? e)
+           (not (p5-snapshot-entity? e))
+           (real? (hash-ref e 'x #f))
+           (real? (hash-ref e 'y #f))
+           (let* ([et (unit-type-sym e)]
+                  [cs (fast-canonical-structure-sym et)])
+             (or (hash-has-key? RUNTIME-STATIC-DEFENSE-SET et)
+                 (hash-has-key? RUNTIME-STATIC-DEFENSE-SET cs)
+                 (eq? et 'queen)
+                 (and (not (hash-ref e 'structure? #f))
+                      (combat-unit-record? e))))))
+    (define p5-lf-combat-enemies
+      (if live-obs?
+          (let ([from-eng (filter p5-lf-threat-enemy? engagement-enemies)])
+            (if (pair? from-eng)
+                from-eng
+                (filter (lambda (b)
+                          (and (hash? b)
+                               (not (p5-snapshot-entity? b))
+                               (real? (hash-ref b 'x #f))
+                               (real? (hash-ref b 'y #f))
+                               (let* ([bt (unit-type-sym b)]
+                                      [cs (fast-canonical-structure-sym bt)])
+                                 (or (hash-has-key? RUNTIME-STATIC-DEFENSE-SET bt)
+                                     (hash-has-key? RUNTIME-STATIC-DEFENSE-SET cs)))))
+                        (or (combat-micro-ctx-enemy-bldgs ctx) '()))))
+          '()))
     (define-values (p5-lf-target-x p5-lf-target-y)
-      (if (and live-obs? (pair? engagement-enemies))
+      (if (pair? p5-lf-combat-enemies)
           (let-values ([(sx sy cnt)
                         (for/fold ([sx 0.0] [sy 0.0] [cnt 0])
-                                  ([e (in-list engagement-enemies)]
-                                   #:when (and (hash? e)
-                                               (not (p5-snapshot-entity? e))
-                                               (real? (hash-ref e 'x #f))
-                                               (real? (hash-ref e 'y #f))))
+                                  ([e (in-list p5-lf-combat-enemies)])
                           (values (fl+ sx (exact->inexact (hash-ref e 'x 0.0)))
                                   (fl+ sy (exact->inexact (hash-ref e 'y 0.0)))
                                   (add1 cnt)))])
-            (if (> cnt 0)
-                (values (fl/ sx (exact->inexact cnt))
-                        (fl/ sy (exact->inexact cnt)))
-                (values p5-ex0 p5-ey0)))
+            (values (fl/ sx (exact->inexact cnt))
+                    (fl/ sy (exact->inexact cnt))))
           (values p5-ex0 p5-ey0)))
+    (define (p5-lf-unit-advancing-eligible? cu sieged?)
+      (define cx (exact->inexact (hash-ref cu 'x fbase-x)))
+      (define cy (exact->inexact (hash-ref cu 'y fbase-y)))
+      (define in-home-spawn-zone?
+        (and (not sieged?)
+             (or (fl<= (fast-dist2d cx cy fbase-x fbase-y) 24.0)
+                 (fl<= (fast-dist2d cx cy fnat-x fnat-y) 20.0))))
+      (or (not in-home-spawn-zone?)
+          (for/or ([e (in-list p5-lf-combat-enemies)])
+            (fl<= (fast-dist2d cx cy
+                               (exact->inexact (hash-ref e 'x 9999.0))
+                               (exact->inexact (hash-ref e 'y 9999.0)))
+                  16.0))))
     (define p5-splash-st-root (combat-micro-ctx-splash-st ctx))
     (define p5-tank-leapfrog-ht
       (if (and live-obs?
                (not p5-leapfrog-defending-home?)
                (not p5-leapfrog-outnumbered?)
-               (pair? engagement-enemies))
+               (pair? p5-lf-combat-enemies))
           (let ([tanks (filter (lambda (cu)
                                  (and (hash? cu)
-                                      (memq (unit-type-sym cu) '(siege-tank siege-tank-sieged))))
+                                      (memq (unit-type-sym cu) '(siege-tank siege-tank-sieged))
+                                      (p5-lf-unit-advancing-eligible?
+                                       cu
+                                       (or (eq? (unit-type-sym cu) 'siege-tank-sieged)
+                                           (eq? (hash-ref cu 'sieged #f) #t)))))
                                combat-units)])
             (if (>= (length tanks) 2)
                 (plan-fractional-siege-leapfrog
@@ -3077,11 +3120,16 @@
       (if (and live-obs?
                (not p5-leapfrog-defending-home?)
                (not p5-leapfrog-outnumbered?)
-               (pair? engagement-enemies))
+               (pair? p5-lf-combat-enemies))
           (let ([lurkers (filter (lambda (cu)
                                    (and (hash? cu)
                                         (memq (unit-type-sym cu)
-                                              '(lurker lurker-mp lurker-burrowed lurker-mp-burrowed))))
+                                              '(lurker lurker-mp lurker-burrowed lurker-mp-burrowed))
+                                        (p5-lf-unit-advancing-eligible?
+                                         cu
+                                         (or (memq (unit-type-sym cu) '(lurker-burrowed lurker-mp-burrowed))
+                                             (eq? (hash-ref cu 'burrowed #f) #t)
+                                             (eq? (hash-ref cu 'is-burrowed #f) #t)))))
                                  combat-units)])
             (if (>= (length lurkers) 2)
                 (plan-fractional-siege-leapfrog

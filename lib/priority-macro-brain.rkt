@@ -1535,8 +1535,8 @@
              'missile-turret 495.0
              'raven 490.0)]
     [else
-     (hasheq 'carrier 516.0
-             'tempest 514.0
+     (hasheq 'tempest 516.0
+             'carrier 514.0
              'blink 512.0
              'fleet-beacon 510.0
              'void-ray 508.0
@@ -4822,11 +4822,6 @@
          (>= army-supply (* 0.9 enemy-threat-supply))
          (or (not under-attack?)
              (>= army-supply (max 12 (* 1.1 enemy-threat-supply))))))
-  (define l85-tvp-proxy-hold-cc?
-    (and l85-tvp-proxy-def-active?
-         (not l85-tvp-post-hold-expand-ok?)
-         (<= total-townhalls-incl-pending 1)
-         (or (= (tb# 'bunker) 0) (= (tb# 'starport) 0) (< (+ (u# 'viking-fighter) (u# 'cyclone)) 1))))
   (define early-enemy-combat-seen?
     (or (eu? 'zergling)
         (eu? 'zealot)
@@ -5606,6 +5601,34 @@
       (eu# u)))
   (define enemy-stargate-air-cnt
     (eu#sum 'phoenix 'oracle 'void-ray 'voidray 'carrier 'tempest 'mothership))
+  ;; Ground static-defense proxy (Cannon Rush / Bunker / Spine) with zero air threat:
+  ;; Terran breaks ground static defense from 13 range via FactoryTechLab + Siege Tank BEFORE Starport.
+  (define l85-terran-ground-static-proxy?
+    (and (eq? race 'Terran)
+         (< frame (SC2-SECONDS->FRAMES 330.0))
+         (not early-worker-rush-active?)
+         (< army-supply 26) ; governor-param: early proxy breakout supply cap
+         (= enemy-air-combat-cnt 0)
+         (= (eb# 'stargate) 0)
+         (= (eb# 'starport) 0)
+         (= (eb# 'spire) 0)
+         (not enemy-cap-air?)
+         (not eff-req-aa?)
+         (or l85-proxy-or-1base-aggro-active?
+             under-attack?
+             (> enemy-threat-supply 0)
+             (and (eq? enemy-race 'Protoss) (< frame (SC2-SECONDS->FRAMES 165.0)) (>= (eb# 'photon-cannon) 1)))
+         (or (>= (eb# 'photon-cannon) 1)
+             (and (eq? enemy-race 'Protoss) (eb? 'forge) (>= (eb# 'pylon) 1))
+             (and (eq? enemy-race 'Terran) (>= (eb# 'bunker) 1))
+             (and (eq? enemy-race 'Zerg) (>= (eb# 'spine-crawler) 1)))))
+  (define l85-tvp-proxy-hold-cc?
+    (and l85-tvp-proxy-def-active?
+         (not l85-tvp-post-hold-expand-ok?)
+         (<= total-townhalls-incl-pending 1)
+         (if l85-terran-ground-static-proxy?
+             (or (= (tb# 'bunker) 0) (< (u# 'siege-tank) 2)) ; pro-data: 2 Siege Tanks break Cannon Rush before Nat CC
+             (or (= (tb# 'bunker) 0) (= (tb# 'starport) 0) (< (+ (u# 'viking-fighter) (u# 'cyclone)) 1)))))
   (define zerg-stargate-mass-air-active?
     (and (eq? race 'Zerg)
          (or (>= enemy-stargate-air-cnt 6)
@@ -6594,7 +6617,7 @@
              (>= minerals 150))
          (not supply-preempt-now?)))
   (define l85-tvp-proxy-factory-due?
-    (and l85-tvp-proxy-def-active?
+    (and (or l85-tvp-proxy-def-active? l85-terran-ground-static-proxy?)
          (rb? 'barracks)
          (= (tb# 'factory) 0)
          (or (>= (tb# 'bunker) 1)
@@ -6605,6 +6628,10 @@
     (and l85-tvp-proxy-def-active?
          (rb? 'factory)
          (= (tb# 'starport) 0)
+         (or (not l85-terran-ground-static-proxy?)
+             (and (tb? 'factory-techlab)
+                  (or (>= (u# 'siege-tank) 1)
+                      (>= gas 225)))) ; physics: Starport(100G) + SiegeTank(125G) gas budget
          (or (>= gas 50) has-gas-income?)
          (not supply-preempt-now?)))
   (define l85-tvp-proxy-viking-due?
@@ -6616,12 +6643,19 @@
          (>= supply-left 2)
          (not supply-preempt-now?)))
   (define l85-tvp-proxy-factl-due?
-    (and l85-tvp-proxy-def-active?
-         l85-cyclone-needs-techlab?
-         (tb? 'starport)
+    (and (or (and l85-tvp-proxy-def-active? l85-cyclone-needs-techlab? (tb? 'starport))
+             l85-terran-ground-static-proxy?)
          (rb? 'factory)
          (= (tb# 'factory-techlab) 0)
-         (>= gas 25)
+         (>= gas 25) ; physics: Factory TechLab 25G cost
+         (not supply-preempt-now?)))
+  (define l85-terran-ground-static-proxy-tank-due?
+    (and l85-terran-ground-static-proxy?
+         (rb? 'factory-techlab)
+         (slot-open? 'factory)
+         (< (u# 'siege-tank) 3) ; pro-data: 2-3 Siege Tanks break ground static-defense proxy
+         (>= gas 75) ; physics: Siege Tank 125G near-ready escrow
+         (>= supply-left 3) ; physics: Siege Tank 3 supply
          (not supply-preempt-now?)))
   (define l85-tvp-proxy-cyclone-due?
     (and l85-tvp-proxy-def-active?
@@ -6643,8 +6677,10 @@
     (and l85-tvp-proxy-def-active?
          (or (= (tb# 'starport) 0) (< (u# 'viking-fighter) 1) (< (u# 'cyclone) 1))
          (or (and (eq? nsym 'engineering-bay) (not enemy-cloaked-threat-active?))
-             (and (eq? nsym 'factory-techlab) (or (= (tb# 'starport) 0) (not l85-cyclone-needs-techlab?)))
-             (memq nsym '(siege-tank armory barracks-techlab barracks-reactor
+             (and (eq? nsym 'starport) l85-terran-ground-static-proxy? (< (u# 'siege-tank) 1) (< gas 225)) ; physics: reserve gas for Tank #1 before Starport
+             (and (eq? nsym 'factory-techlab) (not l85-terran-ground-static-proxy?) (or (= (tb# 'starport) 0) (not l85-cyclone-needs-techlab?)))
+             (and (eq? nsym 'siege-tank) (not l85-terran-ground-static-proxy?))
+             (memq nsym '(armory barracks-techlab barracks-reactor
                           stimpack combat-shield concussive-shells
                           medivac widow-mine hellion))
              (and (eq? nsym 'marauder)
@@ -6930,6 +6966,7 @@
                   (and l85-tvp-proxy-starport-due? (eq? nsym 'starport))
                   (and l85-tvp-proxy-viking-due? (eq? nsym 'viking-fighter))
                   (and l85-tvp-proxy-factl-due? (eq? nsym 'factory-techlab))
+                  (and l85-terran-ground-static-proxy-tank-due? (eq? nsym 'siege-tank))
                   (and l85-tvp-proxy-cyclone-due? (eq? nsym 'cyclone))
                   (and l85-tvz-roach-factl-due? (eq? nsym 'factory-techlab))
                   (and terran-tvz-roach-bust-detected?
@@ -9269,9 +9306,7 @@
   (define protoss-aa-air-unit-sym
     (cond
       [(and (or protoss-anti-tempest-pvp-due? protoss-cap-air-6stalker-tech-due?) (rb? 'fleet-beacon))
-       (if (<= (u# 'carrier) (u# 'tempest))
-           'carrier
-           'tempest)]
+       'tempest] ; physics: Tempest (+22 vs Massive air, 14 range) counters capital air without Carrier/Tempest escrow deadlock
       [(and (or enemy-heavy-cap-air? protoss-phoenix-closure-needed? protoss-phoenix-capped?)
             (rb? 'fleet-beacon)
             (>= (u# 'void-ray) 3))
@@ -12163,14 +12198,21 @@
                    (not protoss-anti-muta-battery-due?) (not protoss-early-reaper-battery-due?) 660.0) #:esc? #t)
     (reg! 'robotics-facility l85-protoss-proxy-robo-due? #:band 'b1 #:u (if l85-protoss-proxy-ready-for-robo? 735.0 640.0) #:esc? #t)
     (reg! 'gateway l85-protoss-pvt-proxy-gate2-due? #:band 'b1 #:u 635.0 #:esc? #t)
+    (reg! 'siege-tank l85-terran-ground-static-proxy-tank-due? #:band 'b1 #:u 755.0 #:esc? #t)
     (reg! 'viking-fighter l85-tvp-proxy-viking-due? #:band 'b1 #:u (and (not terran-det-viking-due?) 755.0) #:esc? #t)
     (reg! 'starport l85-tvp-proxy-starport-due? #:band 'b1
-          #:u (if (and (>= (tb# 'bunker) 1) (>= (u# 'marine) 4)) 745.0 665.0) #:esc? #t)
+          #:u (cond [l85-terran-ground-static-proxy? 635.0]
+                    [(and (>= (tb# 'bunker) 1) (>= (u# 'marine) 4)) 745.0]
+                    [else 665.0])
+          #:esc? (or (not l85-terran-ground-static-proxy?) (>= (u# 'siege-tank) 2)))
     (reg! 'cyclone l85-tvp-proxy-cyclone-due? #:band 'b1 #:u 742.0 #:esc? #t)
     (reg! 'bunker l85-tvp-proxy-bunker-due? #:band 'b1 #:u (and (not terran-early-proxy-bunker1-due?) 650.0) #:esc? #t)
     (reg! 'factory l85-tvp-proxy-factory-due? #:band 'b1 #:u (and (not terran-early-reaper-fac1-unlock?) (not terran-overdue-first-factory-unlock?) 645.0) #:esc? #t)
     (reg! 'factory-techlab l85-tvp-proxy-factl-due? #:band 'b1
-          #:u (and (not (and terran-first-factl-priority-due? (>= (tb# 'barracks-techlab) 1))) 642.0) #:esc? #t)
+          #:u (cond [l85-terran-ground-static-proxy? 750.0]
+                    [(and terran-first-factl-priority-due? (>= (tb# 'barracks-techlab) 1)) #f]
+                    [else 642.0])
+          #:esc? #t)
     (reg! 'missile-turret l85-tvp-proxy-turret-due? #:band 'b1 #:u (and (not terran-det-turret-due?) 640.0) #:esc? #t)
     (reg! 'factory-techlab l85-tvz-roach-factl-due? #:band 'b1
           #:u (and (not (and terran-first-factl-priority-due? (>= (tb# 'barracks-techlab) 1))) 655.0) #:esc? #t)
@@ -15230,6 +15272,7 @@
                   [(and effective-bo-goal?
                         (memq plan-reason '(anti-capital-air opp-cap-air-override))
                         (not (and (eq? nsym 'stalker) protoss-cap-air-6stalker-tech-due?))
+                        (not (and (eq? nsym 'carrier) protoss-cap-air-tech-active?))
                         (not (memq nsym
                                    '(shield-battery photon-cannon spine-crawler spore-crawler missile-turret))))
                    (max plan-weight (+ 650.0 u0) 930.0)]
@@ -15925,7 +15968,7 @@
                   (or (memq csym '(twilight-council robotics-bay templar-archive dark-shrine))
                       (and (eq? csym 'forge) (not l85-protoss-confirmed-cloak-or-mine?))))
              (and (l85-tvp-proxy-defer-sym? csym)
-                  (memq csym '(engineering-bay factory-techlab barracks-techlab barracks-reactor armory stimpack combat-shield concussive-shells)))
+                  (memq csym '(engineering-bay starport factory-techlab barracks-techlab barracks-reactor armory stimpack combat-shield concussive-shells)))
              (and (l85-tvz-roach-tank-defer-sym? csym) (memq csym '(armory barracks-reactor starport-reactor stimpack)))
              (home-crisis-suppressed-tech-or-exp-sym? csym)
              (and terran-defer-ghost-acad-any? (eq? csym 'ghost-academy))

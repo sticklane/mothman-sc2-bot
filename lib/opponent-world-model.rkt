@@ -606,8 +606,10 @@
     (cond
       [matchup-known?
        (define c (lookup-pro-matchup-curve enemy-race our-race))
-       (define raw-3rd (+ (pro-matchup-curve-third-sec c) 15.0)) ; pro-data: median 3rd + 15s variance
-       (values (+ (pro-matchup-curve-nat-sec c) 5.0) ; pro-data: median nat + 5s variance
+       (define base-nat (pro-matchup-curve-nat-sec c))
+       (define nat-margin (if (> base-nat 170.0) 10.0 20.0)) ; pro-data: realistic ladder variance above pro median natural (preserves PvP 204.2s)
+       (define raw-3rd (+ (pro-matchup-curve-third-sec c) 35.0)) ; pro-data: median 3rd + 35s ladder variance
+       (values (+ base-nat nat-margin)
                (case enemy-race
                  [(Protoss) (min 355.0 raw-3rd)]
                  [(Terran)  (min 375.0 raw-3rd)]
@@ -836,6 +838,15 @@
       (eq? (hash-ref u 'is-flying? #f) #t)
       (sc2-unit-is-flying-sym? (unit-type-sym u))))
 
+(define (ally-unit-default-sight-r2 u fly?)
+  (cond
+    [fly? 121.0] ; physics: standard flying scout sight 11.0t^2
+    [else
+     (case (unit-type-sym u)
+       [(probe scv drone zergling zealot adept baneling roach) 64.0] ; physics: 8.0t^2 worker/melee ground sight
+       [(stalker immortal colossus ghost siege-tank siege-tank-sieged thor) 100.0] ; physics: 10.0t^2
+       [else 81.0])])) ; physics: 9.0t^2 standard ground sight
+
 (define (ally-sees-point? ally-units px py [r2 81.0] [pad-z #f])
   (define max-r2 (exact->inexact r2))
   (for/or ([u (in-list ally-units)])
@@ -851,7 +862,7 @@
                 [eff-r2
                  (if (and (real? sr) (> sr 0.0))
                      (min max-r2 (* (exact->inexact sr) (exact->inexact sr)))
-                     max-r2)])
+                     (min max-r2 (ally-unit-default-sight-r2 u fly?)))])
            (and elev-ok?
                 (<= (dist2 (hash-ref u 'x -999.0) (hash-ref u 'y -999.0) px py) eff-r2))))))
 
@@ -1530,7 +1541,39 @@
   (define pad-elev-ht
     (let ([ht (hash-ref obs 'pad-elevations #f)])
       (and (hash? ht) ht)))
-  (define enemy-main-z (hash-ref obs 'enemy-z (hash-ref obs 'enemy-main-z #f)))
+  ;; Optional map-grids terrain-height lookup when `terrain-height-fn` is not explicitly provided
+  (define obs-map-grids (let ([mg (hash-ref obs 'map-grids #f)]) (and (hash? mg) mg)))
+  (define obs-mg-w (if obs-map-grids (hash-ref obs-map-grids 'width 0) 0))
+  (define obs-mg-h (if obs-map-grids (hash-ref obs-map-grids 'height 0) 0))
+  (define obs-mg-hgrid
+    (and obs-map-grids (> obs-mg-w 0) (> obs-mg-h 0)
+         (let ([hg (hash-ref obs-map-grids 'terrain-height #f)])
+           (and (bytes? hg) (>= (bytes-length hg) (* obs-mg-w obs-mg-h)) hg))))
+  (define obs-mg-href
+    (and obs-map-grids
+         (let ([hf (or (hash-ref obs-map-grids 'height-ref #f)
+                       (hash-ref obs-map-grids 'height-pred #f))])
+           (and (procedure? hf) (procedure-arity-includes? hf 2) hf))))
+  (define (map-grids-pad-z px py)
+    (let ([ix (exact-floor (exact->inexact px))]
+          [iy (exact-floor (exact->inexact py))])
+      (cond
+        [(and obs-mg-href (>= ix 0) (< ix obs-mg-w) (>= iy 0) (< iy obs-mg-h))
+         (define hv (obs-mg-href ix iy))
+         (and (real? hv) (/ (- (exact->inexact hv) 127.0) 8.0))]
+        [(and obs-mg-hgrid (>= ix 0) (< ix obs-mg-w) (>= iy 0) (< iy obs-mg-h))
+         ;; Convert SC2 terrain height byte to world-Z (`(b - 127) / 8.0` -> standard SC2 Z units)
+         (/ (- (exact->inexact (bytes-ref obs-mg-hgrid (+ (* iy obs-mg-w) ix))) 127.0) 8.0)]
+        [else #f])))
+  (define enemy-main-z
+    (or (hash-ref obs 'enemy-z (hash-ref obs 'enemy-main-z #f))
+        (for/first ([b (in-list enemy-bldgs)]
+                    #:when (and (hash? b)
+                                (real? (hash-ref b 'z #f))
+                                (real? (hash-ref b 'x #f))
+                                (real? (hash-ref b 'y #f))
+                                (<= (dist2 (hash-ref b 'x) (hash-ref b 'y) enemy-x enemy-y) 144.0)))
+          (exact->inexact (hash-ref b 'z)))))
   (define (resolve-pad-z px py [label #f])
     (cond
       [(and label pad-elev-ht (real? (hash-ref pad-elev-ht label #f)))
@@ -1540,12 +1583,31 @@
       [terrain-height-fn
        (let ([hz (terrain-height-fn px py)])
          (and (real? hz) (exact->inexact hz)))]
+      [(map-grids-pad-z px py) => values]
       [else #f]))
   (define th-bldgs
     (for/list ([rec (in-hash-values known-bldgs)]
                #:when (and (hash-has-key? TOWNHALL-SYM-SET (tracked-enemy-bldg-canon-type rec))
                            (not (tracked-enemy-bldg-is-proxy? rec))))
       rec))
+  (define flying-ally-units (filter (lambda (u) (and (hash? u) (ally-unit-flying-for-sight? u))) ally-units))
+  (define pad-clear-verified-ht
+    (let ([ht (hash-ref ring-st 'pad-clear-verified #f)])
+      (if (hash? ht)
+          ht
+          (let ([m (make-hasheq)])
+            (hash-set! ring-st 'pad-clear-verified m)
+            m))))
+  ;; Verify whether an expansion pad center is genuinely sight-cleared empty:
+  ;; flyers confirm within 9.0t (`81.0`), elevation-verified ground units confirm within 7.5t (`56.25`),
+  ;; and unverified-elevation ground units only confirm direct on-pad vision (`<= 5.0t` = `25.0`).
+  (define (pad-sight-clear-status px py pz)
+    (define fly-clears? (ally-sees-point? flying-ally-units px py 81.0 pz))
+    (define elev-gnd-clears? (and (real? pz) (ally-sees-point? ally-units px py 56.25 pz)))
+    (define close-gnd-clears? (ally-sees-point? ally-units px py 25.0 pz))
+    (define loose-gnd-clears? (ally-sees-point? ally-units px py 56.25 pz))
+    (values (or fly-clears? elev-gnd-clears? loose-gnd-clears?)
+            (or fly-clears? elev-gnd-clears? close-gnd-clears?)))
 
   (for ([pd (in-list (opponent-world-model-pads owm))])
     (define px (pad-belief-entry-x pd))
@@ -1560,20 +1622,25 @@
       [matching-th
        (set-pad-belief-entry-state! pd 'confirmed-base)
        (set-pad-belief-entry-base-tag! pd (tracked-enemy-bldg-tag matching-th))
-       (set-pad-belief-entry-last-seen-frame! pd frame)]
+       (set-pad-belief-entry-last-seen-frame! pd frame)
+       (hash-set! pad-clear-verified-ht plabel #f)]
       [(eq? plabel 'enemy-main)
        ;; Enemy main TownHall exists at frame 0 unless sight-cleared empty!
-       (if (ally-sees-point? ally-units px py 90.25 pz)
+       (define-values (cleared? verified?) (pad-sight-clear-status px py pz))
+       (if cleared?
            (begin
              (set-pad-belief-entry-state! pd 'confirmed-empty)
-             (set-pad-belief-entry-last-cleared-frame! pd frame))
+             (set-pad-belief-entry-last-cleared-frame! pd frame)
+             (hash-set! pad-clear-verified-ht plabel verified?))
            (when (not (eq? (pad-belief-entry-state pd) 'confirmed-empty))
              (set-pad-belief-entry-state! pd 'confirmed-base)))]
-      [(ally-sees-point? ally-units px py 90.25 pz)
-       (set-pad-belief-entry-state! pd 'confirmed-empty)
-       (set-pad-belief-entry-base-tag! pd #f)
-       (set-pad-belief-entry-last-cleared-frame! pd frame)]
-      [else (void)]))
+      [else
+       (define-values (cleared? verified?) (pad-sight-clear-status px py pz))
+       (when cleared?
+         (set-pad-belief-entry-state! pd 'confirmed-empty)
+         (set-pad-belief-entry-base-tag! pd #f)
+         (set-pad-belief-entry-last-cleared-frame! pd frame)
+         (hash-set! pad-clear-verified-ht plabel verified?))]))
 
   ;; L86 Track 1: Update full expansion-ring pad vision & enemy TownHall presence
   (define visible-enemy-th-pts
@@ -1967,11 +2034,14 @@
   (define overdue-pad-confirmed-empty?
     (and next-overdue-pad
          (eq? (pad-belief-entry-state next-overdue-pad) 'confirmed-empty)
-         (<= (- frame (pad-belief-entry-last-cleared-frame next-overdue-pad)) 1680))) ; cleared within 75s
+         (<= (- frame (pad-belief-entry-last-cleared-frame next-overdue-pad)) 1680))) ; physics: cleared within 75s
+  (define overdue-pad-clear-verified?
+    (and overdue-pad-confirmed-empty?
+         (hash-ref pad-clear-verified-ht (pad-belief-entry-label next-overdue-pad) #f)))
 
   ;; L86C Track A: Past 6:00 (`8064f`), do NOT let main/nat production density (`>= 3 * confirmed-bases`)
   ;; freeze `eff-bases` when `>= 3` outer ring pads are stale/unscouted! Keep `stopped-expanding?`
-  ;; active `< 6:00` OR when `overdue-pad-confirmed-empty?` is genuinely true.
+  ;; active `< 6:00` OR when `overdue-pad-clear-verified?` is genuinely true.
   (define stale-ring-pads-now
     (let ([own-ref-pts (list (cons base-x base-y) (cons nat-x nat-y))])
       (for/sum ([rp (in-list cur-ring-pads)])
@@ -1982,14 +2052,17 @@
             1 0))))
   (define prod-surge-blocks-expand?
     (and (>= prod-bldg-cnt (* 3 confirmed-bases))
-         (or (< frame 8064)
+         (or (< frame 8064) ; pro-data: pre-6:00 1/2-base production surge window
              (< stale-ring-pads-now 3))))
+  ;; Do NOT collapse `eff-bases` or trigger `0.85` all-in unseen weight purely from unverified
+  ;; natural/3rd sight-cliff checks (`overdue-pad-clear-verified?` requires flyer, verified elevation,
+  ;; or direct on-pad vision <= 5.0t).
   (define stopped-expanding?
     (or early-worker-rush-active?
         (and (< confirmed-bases happy-bases)
-             (or overdue-pad-confirmed-empty?
+             (or overdue-pad-clear-verified?
                  prod-surge-blocks-expand?
-                 (and (= confirmed-bases 1) (>= confirmed-geyser-cnt 2) (>= frame 3584))))))
+                 (and (= confirmed-bases 1) (>= confirmed-geyser-cnt 2) (>= frame 3584)))))) ; pro-data: 1-base 2-gas cutoff 2:40
 
   (define unscouted-expansion-ambiguity?
     (and (< confirmed-bases happy-bases)
@@ -2341,15 +2414,22 @@
                                (opponent-world-model-expired-sunk-gas owm)))
 
   ;; Realistic natural mineral/gas bank + in-progress construction/training queue (~20s cycle).
-  ;; Tighter (`0.60x`) when `stopped-expanding?` is confirmed (all-in spending rather than saving for bases).
+  ;; Tighten to `0.72x` only on corroborated `stopped-expanding?` (never slash bank on 1-base
+  ;; unconfirmed expansions where an in-main TownHall / banked CC is common!).
+  (define stopped-expanding-strong?
+    (and stopped-expanding?
+         (or early-worker-rush-active?
+             prod-surge-blocks-expand?
+             (and (= confirmed-bases 1) (>= confirmed-geyser-cnt 2) (>= frame 3584)) ; pro-data: confirmed 1-base 2-gas all-in
+             (and overdue-pad-clear-verified? (>= confirmed-bases 2)))))
   (define bank-raw-min
     (+ 125
        (* 70 ready-base-cnt-now)
        (exact-round (* 1.50 (max 0.0 (- f-sec 240.0))))))
   (define transient-bank-min
     (min 2600
-         (if stopped-expanding?
-             (exact-round (* 0.60 bank-raw-min))
+         (if stopped-expanding-strong?
+             (exact-round (* 0.72 bank-raw-min))
              bank-raw-min)))
   (define transient-bank-gas
     (min 450
@@ -2357,30 +2437,49 @@
                          (* 25 ready-base-cnt-now)
                          (* 0.25 (max 0.0 (- f-sec 240.0)))))))
 
-  (define unaccounted-min
+  (define raw-unaccounted-min
     (max 0 (- cum-min (+ sunk-econ-min sunk-tech-min known-army-min known-support-min tot-destroyed-min transient-bank-min))))
+  ;; Physical 1-base standing-army mineral envelope: 1-base mineral harvest (~950 M/min gross minus
+  ;; workers, supply, tech, addons, bank, and hidden-CC risk) cannot sustain 2600M phantom unseen army
+  ;; at 4-6m (pro 1-base all-in standing army saturates <= ~1350M total across all 9 matchups).
+  (define unaccounted-min
+    (if (<= eff-bases 1)
+        (let ([one-base-army-min-cap
+               (max 0 (- (exact-round (min 1350.0 (* 7.2 (max 0.0 (- f-sec 65.0))))) ; pro-data: 1-base standing-army mineral cap
+                         known-army-min tot-destroyed-min))])
+          (min raw-unaccounted-min one-base-army-min-cap))
+        raw-unaccounted-min))
   (define unaccounted-gas
     (max 0 (- cum-gas (+ sunk-tech-gas known-army-gas known-support-gas tot-destroyed-gas transient-bank-gas))))
   ;; Conserved total unaccounted gas (including baseline unobserved gas workers) used ONLY for
-  ;; army-value conservation — `unaccounted-gas` above remains strictly anchored to confirmed/implied geysers!
-  (define unaccounted-tot-gas
+  ;; army-value conservation -- `unaccounted-gas` above remains strictly anchored to confirmed/implied geysers!
+  (define raw-unaccounted-tot-gas
     (max unaccounted-gas
          (max 0 (- total-est-gas (+ tot-sunk-tech-gas known-army-gas known-support-gas tot-destroyed-gas transient-bank-gas)))))
+  (define unaccounted-tot-gas
+    (if (<= eff-bases 1)
+        (let ([one-base-unobs-gas-cap
+               (max unaccounted-gas
+                    (max 0 (- (exact-round (min 500.0 (* 2.6 (max 0.0 (- f-sec 85.0))))) ; pro-data: 1-base unobserved gas army cap
+                              known-army-gas tot-destroyed-gas)))])
+          (min raw-unaccounted-tot-gas one-base-unobs-gas-cap))
+        raw-unaccounted-tot-gas))
 
   ;; Rational-Opponent Threat Weighting (post macro-overhead deduction):
-  ;;   - If `stopped-expanding?` is confirmed (`B_opp < B*_happy(t)`): 85% of unaccounted M/G is Army!
-  ;;   - If `unscouted-expansion-ambiguity?`: 72% of unaccounted M/G is treated as potential Army!
-  ;;   - If opponent bases ARE on/ahead of happy path and scouted: 65%.
+  ;;   - Corroborated `stopped-expanding-strong?`: 85% of unaccounted M/G is Army!
+  ;;   - Uncorroborated `stopped-expanding?` or `unscouted-expansion-ambiguity?`: 68%.
+  ;;   - Scouted happy-path macro: 65%.
   (define unseen-threat-weight
     (cond
-      [(< frame 1568) 0.35] ; before 1:10 opening noise is tiny
-      [stopped-expanding? 0.85]
-      [unscouted-expansion-ambiguity? 0.72]
+      [(< frame 1568) 0.35] ; pro-data: before 1:10 opening noise is tiny
+      [stopped-expanding-strong? 0.85] ; pro-data: corroborated stopped-expanding army attribution
+      [stopped-expanding? 0.68] ; pro-data: uncorroborated single-signal natural check
+      [unscouted-expansion-ambiguity? 0.68]
       [else 0.65]))
 
   ;; Also respect production-facility floor: `k` observed production structures past 3:30 imply active army output!
   (define prod-implied-army-val
-    (if (>= frame 4480)
+    (if (>= frame 4480) ; pro-data: 3:20 active production output floor
         (* 275 (max 0 (- prod-bldg-cnt 1)))
         0))
 
@@ -2392,22 +2491,28 @@
                        (* 1.0 unaccounted-tot-gas)))))
 
   ;; 2) Physical production-throughput & rolling standing-army window cap:
-  ;;    Prevents early opening noise (< 2:00) AND prevents unbounded lifetime cumulative drift (10:00–45:00+)
-  ;;    when off-screen attrition, expansions, or max-out banks occur.
-  (define combat-onset-sec (if stopped-expanding? 55.0 68.0))
+  ;;    Prevents early opening noise (< 2:00), bounds 1-base production by actual 1-base economy
+  ;;    (building count alone cannot spend resources a 1-base economy does not mine!), and prevents
+  ;;    unbounded lifetime cumulative drift (10:00-45:00+).
+  (define combat-onset-sec (if stopped-expanding-strong? 55.0 68.0))
   (define t-combat (max 0.0 (- f-sec combat-onset-sec)))
-  (define eff-prod-window-sec
-    (if (<= t-combat 110.0)
-        (* 0.5 (/ (* t-combat t-combat) 110.0))
-        (+ 55.0 (min (- t-combat 110.0) 190.0))))
   (define eff-prod-bases
     (if stopped-expanding?
         confirmed-bases
         (max eff-bases happy-bases)))
+  (define prod-window-max-sec (if (<= eff-prod-bases 1) 115.0 190.0)) ; pro-data: 1-base standing-army saturation horizon
+  (define eff-prod-window-sec
+    (if (<= t-combat 110.0)
+        (* 0.5 (/ (* t-combat t-combat) 110.0))
+        (min prod-window-max-sec (+ 55.0 (- t-combat 110.0)))))
+  (define econ-funded-army-rate-cap
+    (* (if stopped-expanding-strong? 1.15 1.0) ; pro-data: 1-base/2-base all-in shifts at most +15% net income into army
+       (+ 8.5 (* 9.0 (min 4.0 (exact->inexact (max 0 (- eff-prod-bases 1)))))))) ; physics: per-base net army spend rate/sec
   (define prod-rate-per-sec
-    (max (* 4.5 (exact->inexact prod-bldg-cnt))
-         (* (if stopped-expanding? 1.45 1.0)
-            (+ 7.5 (* 9.5 (min 3.5 (exact->inexact (max 0 (- eff-prod-bases 1)))))))))
+    (min econ-funded-army-rate-cap
+         (max (* 4.5 (exact->inexact prod-bldg-cnt))
+              (* (if stopped-expanding-strong? 1.15 1.0)
+                 (+ 7.5 (* 9.0 (min 3.5 (exact->inexact (max 0 (- eff-prod-bases 1))))))))))
   (define prod-window-cap-val
     (exact-round (* prod-rate-per-sec eff-prod-window-sec)))
 

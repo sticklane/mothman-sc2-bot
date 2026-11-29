@@ -25,6 +25,7 @@
          (only-in "../perception/frame-perception.rkt"
                   frame-perception?
                   frame-perception-ally-combat-units
+                  frame-perception-ally-transports
                   frame-perception-ally-ths
                   frame-perception-ally-in-prog-counts
                   frame-perception-ally-all-grid
@@ -37,6 +38,7 @@
                   frame-perception-enemies-within-38-of-th
                   fp-ally-count
                   fp-ally-total-count
+                  fp-ally-unit-by-tag
                   fp-enemy-count
                   fp-grid-count-within)
          (only-in "../sc2-game-constants.rkt"
@@ -149,8 +151,11 @@
 (define OP-UPGRADE-SPIKE-HOLD-SEC 20.0) ; pro-data: stage <= 20s for completing power-spike upgrades
 (define OP-ATTRITION-WINDOW-FRAMES (SC2-SECONDS->FRAMES 6.0)) ;; 6.0s rolling cost-loss window
 (define OP-ATTRITION-LATCH-FRAMES (SC2-SECONDS->FRAMES 6.0))  ;; 6.0s regroup latch on > 2.0x bleed
+(define OP-ATTRITION-REFRACTORY-FRAMES (SC2-SECONDS->FRAMES 9.0)) ; physics: >= 180f post-latch refractory prevents fleeing-loss re-latch spiral
 (define OP-ATTRITION-MIN-LOSS-VAL 350.0) ; physics: >= 350 resource loss floor (~2 Stalkers / 7 Marines)
 (define OP-ATTRITION-LOSS-RATIO 2.0)     ; physics: > 2.0x cost-loss circuit-breaker threshold
+(define OP-ATTRITION-MAX-POWER-RATIO 1.05) ; physics: never trip attrition retreat during winning pushes (>= 1.05x power unless unanswered siege wall)
+(define OP-ATTRITION-CARGO-UNIT-VAL 100.0) ; physics: resource value per untagged transport cargo space (~1.5 Marines / 0.5 Stalker)
 (define OP-POWER-SPIKE-DWELL-FRAMES (SC2-SECONDS->FRAMES 20.0)) ;; 20.0s upgrade power-spike window
 (define OP-HYSTERESIS-DWELL-FRAMES 67)   ;; ~3.0s anti-flicker dwell
 (define OP-HOME-THREAT-HOLDOVER-FRAMES (SC2-SECONDS->FRAMES 5.0)) ;; 5.0s recent home-threat holdover vs fast harass flickers
@@ -1714,8 +1719,11 @@
          (pt-within-owned-th-radius? main-cx main-cy OP-OWN-TERRITORY-CLASH-RADIUS)))
   ;; Rolling 6s (`134f`) > 2.0x cost-loss `'retreat-regroup` circuit-breaker:
   ;; Halts single-file mid-map drip-feed attrition when losing >= 350 value at > 2.0x
-  ;; enemy losses over 6.0s. Strictly NEVER fires on own-territory (`<= 38t`) defense,
-  ;; home threats, or 0-TH Arena scenarios (`(pair? own-th-pts)` + `has-home-base?`)!
+  ;; enemy losses over 6.0s. Strictly NEVER fires on winning pushes (`>= 1.05x` unless
+  ;; bleeding into an unanswered siege wall), never re-latches on fleeing losses
+  ;; (`not already-latched?` + 9.0s post-latch refractory), excludes morphing cocoons /
+  ;; burrowed units / loaded transport cargo from `raw-ally-died`, and never fires on
+  ;; own-territory (`<= 38t`) defense, home threats, routed enemies, or 0-TH arenas!
   (define attrition-circuit-breaker-active?
     (and (tactical-op-state? op-state)
          live-obs?
@@ -1730,32 +1738,96 @@
                                            (> (hash-ref u 'id) 0)
                                            (not (free-summon-unit-sym? (rec-canon-sym u)))))
                    (values (hash-ref u 'id) (unit-res-val u)))]
+                ;; Collect all living ally IDs (incl. morphing cocoons, burrowed units, buildings,
+                ;; and explicit loaded transport passengers) plus untagged transport cargo space
+                ;; so morphs (`ravager-cocoon`, `baneling-cocoon`, `lurker-egg`) and Medivac/Prism
+                ;; pickups are NEVER miscounted as combat deaths!
+                [all-live-ally-ids (make-hasheqv)]
+                [seen-transport-ids (make-hasheqv)]
+                [cur-untagged-cargo-space 0.0]
+                [_scan-live
+                 (let ([record-transport-cargo!
+                        (lambda (u)
+                          (when (hash? u)
+                            (define tid (hash-ref u 'id (hash-ref u 'tag 0)))
+                            (when (and (exact-integer? tid) (> tid 0))
+                              (hash-set! all-live-ally-ids tid #t))
+                            (define raw-pax (or (hash-ref u 'passengers #f) (hash-ref u 'cargo-tags #f)))
+                            (define tagged-pax-cnt 0)
+                            (when (list? raw-pax)
+                              (for ([p (in-list raw-pax)])
+                                (define pid
+                                  (cond
+                                    [(exact-integer? p) p]
+                                    [(hash? p) (hash-ref p 'id (hash-ref p 'tag 0))]
+                                    [else 0]))
+                                (when (and (exact-integer? pid) (> pid 0))
+                                  (hash-set! all-live-ally-ids pid #t)
+                                  (set! tagged-pax-cnt (add1 tagged-pax-cnt)))))
+                            (define cspace (fl->safe (hash-ref u 'cargo-space-taken 0.0) 0.0))
+                            (when (and (fl> cspace 0.0)
+                                       (= tagged-pax-cnt 0)
+                                       (or (not (exact-integer? tid))
+                                           (<= tid 0)
+                                           (not (hash-has-key? seen-transport-ids tid))))
+                              (when (and (exact-integer? tid) (> tid 0))
+                                (hash-set! seen-transport-ids tid #t))
+                              (set! cur-untagged-cargo-space (fl+ cur-untagged-cargo-space cspace)))))])
+                   (for ([u (in-list ally-src)]) (record-transport-cargo! u))
+                   (for ([b (in-list ally-buildings)]) (record-transport-cargo! b))
+                   (when fp-ok?
+                     (for ([tr (in-list (frame-perception-ally-transports fp))])
+                       (record-transport-cargo! tr))))]
                 [prev-rec (hash-ref op-state-attrition-table op-state #f)]
                 [prev-samples (if (vector? prev-rec) (vector-ref prev-rec 0) '())]
                 [prev-tags (if (vector? prev-rec) (vector-ref prev-rec 1) #f)]
                 [prev-dest (if (vector? prev-rec) (vector-ref prev-rec 2) owm-destroyed-val)]
                 [prev-latch (if (vector? prev-rec) (vector-ref prev-rec 3) -99999)]
                 [prev-f (if (vector? prev-rec) (vector-ref prev-rec 4) -1)]
+                [prev-refractory
+                 (if (and (vector? prev-rec) (>= (vector-length prev-rec) 6))
+                     (vector-ref prev-rec 5)
+                     -99999)]
+                [prev-untagged-cargo
+                 (if (and (vector? prev-rec) (>= (vector-length prev-rec) 7))
+                     (vector-ref prev-rec 6)
+                     cur-untagged-cargo-space)]
+                [already-latched? (< cur-frame prev-latch)]
+                [in-refractory? (< cur-frame prev-refractory)]
                 [step-valid? (and (hash? prev-tags)
                                   (>= prev-f 0)
                                   (> cur-frame prev-f)
                                   (<= (- cur-frame prev-f) OP-ATTRITION-WINDOW-FRAMES))]
-                [raw-ally-died
+                [cargo-val-delta
                  (if step-valid?
-                     (for/fold ([s 0.0]) ([(tid tval) (in-hash prev-tags)])
-                       (if (hash-has-key? cur-ally-tags tid) s (fl+ s tval)))
+                     (fl* OP-ATTRITION-CARGO-UNIT-VAL
+                          (flmax 0.0 (fl- cur-untagged-cargo-space prev-untagged-cargo)))
+                     0.0)]
+                [raw-ally-died
+                 (if (and step-valid? (not already-latched?))
+                     (flmax 0.0
+                            (fl- (for/fold ([s 0.0]) ([(tid tval) (in-hash prev-tags)])
+                                   (if (or (hash-has-key? cur-ally-tags tid)
+                                           (hash-has-key? all-live-ally-ids tid)
+                                           (and fp-ok? (fp-ally-unit-by-tag fp tid)))
+                                       s
+                                       (fl+ s tval)))
+                                 cargo-val-delta))
                      0.0)]
                 [enemy-died
                  (if step-valid?
                      (flmax 0.0 (fl- owm-destroyed-val prev-dest))
                      0.0)]
                 [pruned
-                 (for/list ([smp (in-list prev-samples)]
-                            #:when (and (vector? smp)
-                                        (<= (- cur-frame (vector-ref smp 0)) OP-ATTRITION-WINDOW-FRAMES)))
-                   smp)]
+                 (if already-latched?
+                     '()
+                     (for/list ([smp (in-list prev-samples)]
+                                #:when (and (vector? smp)
+                                            (<= (- cur-frame (vector-ref smp 0)) OP-ATTRITION-WINDOW-FRAMES)))
+                       smp))]
                 [samples
-                 (if (or (fl> raw-ally-died 0.0) (fl> enemy-died 0.0))
+                 (if (and (not already-latched?)
+                          (or (fl> raw-ally-died 0.0) (fl> enemy-died 0.0)))
                      (cons (vector cur-frame raw-ally-died enemy-died) pruned)
                      pruned)]
                 [win-ally-lost
@@ -1763,15 +1835,30 @@
                 [win-enemy-lost
                  (for/fold ([s 0.0]) ([smp (in-list samples)]) (fl+ s (vector-ref smp 2)))]
                 [trip-now?
-                 (and (fl>= win-ally-lost OP-ATTRITION-MIN-LOSS-VAL)
+                 (and (not already-latched?)
+                      (not in-refractory?)
+                      (pair? local-enemy-cluster)
+                      (fl>= local-enemy-val 200.0)
+                      (or (fl< eff-power-ratio OP-ATTRITION-MAX-POWER-RATIO)
+                          unanswered-ground-siege-wall?
+                          unanswered-air-siege-wall?)
+                      (fl>= win-ally-lost OP-ATTRITION-MIN-LOSS-VAL)
                       (fl> win-ally-lost (fl* OP-ATTRITION-LOSS-RATIO (flmax 50.0 win-enemy-lost))))]
                 [next-latch
                  (if trip-now?
                      (+ cur-frame OP-ATTRITION-LATCH-FRAMES)
-                     prev-latch)])
+                     prev-latch)]
+                [next-refractory
+                 (if trip-now?
+                     (+ cur-frame OP-ATTRITION-LATCH-FRAMES OP-ATTRITION-REFRACTORY-FRAMES)
+                     prev-refractory)]
+                [stored-samples (if trip-now? '() samples)])
            (hash-set! op-state-attrition-table op-state
-                      (vector samples cur-ally-tags owm-destroyed-val next-latch cur-frame))
+                      (vector stored-samples cur-ally-tags owm-destroyed-val next-latch cur-frame
+                              next-refractory cur-untagged-cargo-space))
            (and (< cur-frame next-latch)
+                (pair? local-enemy-cluster)
+                (fl>= local-enemy-val 200.0)
                 (not enemy-near-main?)
                 (not home-threat-active?)
                 (not own-territory-or-recent-home?)
