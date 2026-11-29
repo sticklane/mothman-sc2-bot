@@ -27,6 +27,7 @@ import concurrent.futures
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -203,11 +204,535 @@ ACTIVE_CONTAINERS: set[str] = set()
 ACTIVE_LOCK = threading.Lock()
 PRINT_LOCK = threading.Lock()
 SHUTDOWN_EVENT = threading.Event()
+ACTIVE_BENCH_LOCK_RELPATH = Path("continuous_eval") / "active_bench.lock"
 
 
 def log(msg: str) -> None:
     with PRINT_LOCK:
         print(msg, flush=True)
+
+
+def default_active_bench_lock_path(arena_dir: Path | str) -> Path:
+    return Path(arena_dir) / ACTIVE_BENCH_LOCK_RELPATH
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def read_active_bench_lock(lock_path: Path | str, clean_stale: bool = True) -> dict[str, Any] | None:
+    """Return active lock metadata if held by a live PID; clean stale dead-PID lockfiles."""
+    lp = Path(lock_path)
+    if not lp.is_file():
+        return None
+    try:
+        raw = json.loads(lp.read_text(encoding="utf-8"))
+    except Exception:
+        if clean_stale:
+            try:
+                lp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return None
+    if not isinstance(raw, dict):
+        if clean_stale:
+            try:
+                lp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return None
+    try:
+        pid = int(raw["pid"])
+    except Exception:
+        if clean_stale:
+            try:
+                lp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return None
+    if not _is_pid_alive(pid):
+        if clean_stale:
+            try:
+                lp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return None
+    return {
+        "pid": pid,
+        "started_at": str(raw.get("started_at") or ""),
+        "tag": str(raw.get("tag") or ""),
+    }
+
+
+def is_active_bench_locked(lock_path: Path | str) -> bool:
+    """Verify active_bench.lock PID liveness via os.kill(pid, 0) and clean stale lockfiles."""
+    return read_active_bench_lock(lock_path, clean_stale=True) is not None
+
+
+def acquire_active_bench_lock(
+    lock_path: Path | str,
+    tag: str = "",
+    pid: int | None = None,
+    started_at: str | None = None,
+) -> dict[str, Any]:
+    """Write active_bench.lock JSON atomically so background daemons yield cleanly."""
+    lp = Path(lock_path)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    eff_pid = os.getpid() if pid is None else int(pid)
+    eff_started = started_at or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    payload: dict[str, Any] = {
+        "pid": eff_pid,
+        "started_at": eff_started,
+        "tag": str(tag or ""),
+    }
+    tmp = lp.parent / f".{lp.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, lp)
+    return payload
+
+
+def release_active_bench_lock(lock_path: Path | str, expected_pid: int | None = None) -> bool:
+    """Release active_bench.lock (optionally checking expected_pid ownership)."""
+    lp = Path(lock_path)
+    if not lp.is_file():
+        return False
+    if expected_pid is not None:
+        info = read_active_bench_lock(lp, clean_stale=True)
+        if info is None:
+            return False
+        if info.get("pid") != int(expected_pid):
+            return False
+    try:
+        lp.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def normalize_sprt_outcome(raw: Any) -> str | None:
+    tok = str(raw or "").strip().upper()
+    if tok in ("W", "WIN", "VICTORY", "PLAYER1WIN", "PLAYER2CRASH", "PLAYER2TIMEOUT"):
+        return "W"
+    if tok in ("L", "LOSS", "DEFEAT", "PLAYER2WIN", "PLAYER1CRASH", "PLAYER1TIMEOUT"):
+        return "L"
+    if tok in ("T", "TIE", "DRAW"):
+        return "T"
+    return None
+
+
+def _outcome_win_points(code: str) -> float:
+    if code == "W":
+        return 1.0
+    if code == "T":
+        return 0.5
+    return 0.0
+
+
+def _coerce_finite_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _normalize_gs_pair(cand_gs: float | None, base_gs: float | None) -> tuple[float, float] | None:
+    if cand_gs is None or base_gs is None:
+        return None
+    if not (math.isfinite(cand_gs) and math.isfinite(base_gs)):
+        return None
+    if 0.0 <= cand_gs <= 1.0 and 0.0 <= base_gs <= 1.0:
+        return (cand_gs * 100.0, base_gs * 100.0)
+    return (float(cand_gs), float(base_gs))
+
+
+def _canonical_sprt_key(bot: Any, opponent: Any, map_name: Any = "") -> tuple[str, str, str]:
+    b = str(bot or "").strip().lower()
+    o = str(opponent or "").strip().lower()
+    m = str(map_name or "").strip()
+    if m.lower().endswith(".sc2map"):
+        m = m[:-7]
+    if m == "*":
+        m = ""
+    return (b, o, m.lower())
+
+
+def _parse_sprt_key_string(raw_key: str) -> tuple[str, str, str] | None:
+    s = raw_key.strip()
+    if s.startswith("(") and s.endswith(")"):
+        s = s[1:-1].strip()
+    for sep in ("|", "/", ","):
+        if sep in s:
+            parts = [p.strip().strip("'\"") for p in s.split(sep)]
+            if len(parts) >= 3:
+                return _canonical_sprt_key(parts[0], parts[1], parts[2])
+            if len(parts) == 2:
+                return _canonical_sprt_key(parts[0], parts[1], "")
+    return None
+
+
+def _extract_baseline_entry(rec: dict[str, Any]) -> dict[str, Any]:
+    out = normalize_sprt_outcome(
+        rec.get("outcome")
+        or rec.get("state_outcome")
+        or rec.get("adjudicated_outcome")
+        or rec.get("result")
+        or rec.get("raw_result")
+    )
+    gs = _coerce_finite_float(
+        rec.get("game_state_score")
+        if rec.get("game_state_score") is not None
+        else rec.get("game_score")
+    )
+    return {"outcome": out, "game_state_score": gs}
+
+
+def _ingest_baseline_matches_list(
+    matches: list[Any],
+    store: dict[tuple[str, str, str], list[dict[str, Any]]],
+) -> None:
+    for item in matches:
+        if not isinstance(item, dict):
+            continue
+        bot = item.get("bot1") or item.get("our_bot") or item.get("bot")
+        opp = item.get("bot2") or item.get("opp_bot") or item.get("opponent")
+        mp = item.get("map") or item.get("map_canon") or item.get("map_name") or ""
+        if not bot or not opp:
+            continue
+        key = _canonical_sprt_key(bot, opp, mp)
+        entry = _extract_baseline_entry(item)
+        store.setdefault(key, []).append(entry)
+
+
+def _merge_score_into_baseline_store(
+    score_matches: list[Any],
+    store: dict[tuple[str, str, str], list[dict[str, Any]]],
+) -> None:
+    by_key_idx: dict[tuple[str, str, str], int] = {}
+    by_bo_idx: dict[tuple[str, str], int] = {}
+    for item in score_matches:
+        if not isinstance(item, dict):
+            continue
+        bot = item.get("our_bot") or item.get("bot1") or item.get("bot")
+        opp = item.get("opp_bot") or item.get("bot2") or item.get("opponent")
+        mp = item.get("map_canon") or item.get("map_name") or item.get("map") or ""
+        if not bot or not opp:
+            continue
+        key = _canonical_sprt_key(bot, opp, mp)
+        entry = _extract_baseline_entry(item)
+        if key in store:
+            idx = by_key_idx.get(key, 0)
+            by_key_idx[key] = idx + 1
+            if idx < len(store[key]):
+                if entry["game_state_score"] is not None:
+                    store[key][idx]["game_state_score"] = entry["game_state_score"]
+                if store[key][idx].get("outcome") is None and entry["outcome"] is not None:
+                    store[key][idx]["outcome"] = entry["outcome"]
+            else:
+                store[key].append(entry)
+        else:
+            bo = (key[0], key[1])
+            matched_keys = [k for k in store if k[0] == bo[0] and k[1] == bo[1]]
+            if len(matched_keys) == 1:
+                mk = matched_keys[0]
+                idx = by_bo_idx.get(bo, 0)
+                by_bo_idx[bo] = idx + 1
+                if idx < len(store[mk]) and entry["game_state_score"] is not None:
+                    store[mk][idx]["game_state_score"] = entry["game_state_score"]
+            else:
+                store.setdefault(key, []).append(entry)
+
+
+def load_sprt_baseline(
+    source: Path | str | dict[Any, Any] | list[dict[str, Any]] | None,
+) -> dict[tuple[str, str, str], list[dict[str, Any]]]:
+    """Load baseline match outcomes & game_state_score from run dir, summary/score JSON, or mapping."""
+    store: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    if source is None:
+        return store
+
+    if isinstance(source, list):
+        _ingest_baseline_matches_list(source, store)
+        return store
+
+    if isinstance(source, dict):
+        if isinstance(source.get("matches"), list):
+            _ingest_baseline_matches_list(source["matches"], store)
+            return store
+        for k, v in source.items():
+            if isinstance(k, tuple):
+                if len(k) >= 3 and isinstance(v, dict):
+                    ck = _canonical_sprt_key(k[0], k[1], k[2])
+                    store.setdefault(ck, []).append(_extract_baseline_entry(v))
+                elif len(k) == 2 and isinstance(v, dict):
+                    ck = _canonical_sprt_key(k[0], k[1], "")
+                    store.setdefault(ck, []).append(_extract_baseline_entry(v))
+            elif isinstance(k, str):
+                parsed = _parse_sprt_key_string(k)
+                if parsed is not None and isinstance(v, dict):
+                    store.setdefault(parsed, []).append(_extract_baseline_entry(v))
+                elif isinstance(v, dict):
+                    for opp_k, opp_v in v.items():
+                        if isinstance(opp_v, dict) and ("outcome" in opp_v or "result" in opp_v or "game_state_score" in opp_v or "game_score" in opp_v):
+                            ck = _canonical_sprt_key(k, opp_k, opp_v.get("map") or opp_v.get("map_name") or "")
+                            store.setdefault(ck, []).append(_extract_baseline_entry(opp_v))
+                        elif isinstance(opp_v, dict):
+                            for map_k, map_v in opp_v.items():
+                                if isinstance(map_v, dict):
+                                    ck = _canonical_sprt_key(k, opp_k, map_k)
+                                    store.setdefault(ck, []).append(_extract_baseline_entry(map_v))
+        return store
+
+    p = Path(source)
+    if p.is_dir():
+        summary_file = p / "summary.json"
+        if not summary_file.is_file():
+            summary_file = p / "results.json"
+        score_file = p / "score.json"
+        if summary_file.is_file():
+            doc = json.loads(summary_file.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and isinstance(doc.get("matches"), list):
+                _ingest_baseline_matches_list(doc["matches"], store)
+        if score_file.is_file():
+            sdoc = json.loads(score_file.read_text(encoding="utf-8"))
+            if isinstance(sdoc, dict) and isinstance(sdoc.get("matches"), list):
+                if store:
+                    _merge_score_into_baseline_store(sdoc["matches"], store)
+                else:
+                    _ingest_baseline_matches_list(sdoc["matches"], store)
+        return store
+
+    if not p.is_file():
+        raise FileNotFoundError(f"Baseline results path not found: {p}")
+
+    raw_doc = json.loads(p.read_text(encoding="utf-8"))
+    store = load_sprt_baseline(raw_doc)
+    sib_score = p.parent / "score.json"
+    if p.name in ("results.json", "summary.json") and sib_score.is_file():
+        try:
+            sdoc = json.loads(sib_score.read_text(encoding="utf-8"))
+            if isinstance(sdoc, dict) and isinstance(sdoc.get("matches"), list):
+                _merge_score_into_baseline_store(sdoc["matches"], store)
+        except Exception:
+            pass
+    return store
+
+
+class MatchedPairEarlyStopper:
+    """Matched-pair sequential / SPRT-style early-stop gate for local SC2 arena runs."""
+
+    def __init__(
+        self,
+        baseline: Path | str | dict[Any, Any] | list[dict[str, Any]] | None = None,
+        min_matches: int = 10,
+        max_net_loss: float = 3.0,
+        gs_ucb_threshold: float = -1.5,
+        standalone_max_net_loss: int | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._baseline_store = load_sprt_baseline(baseline)
+        self._consumed_counts: dict[tuple[str, str, str], int] = {}
+        self.has_baseline = bool(self._baseline_store)
+        self.min_matches = max(1, int(min_matches))
+        self.max_net_loss = abs(float(max_net_loss))
+        self.gs_ucb_threshold = float(gs_ucb_threshold)
+        self.standalone_max_net_loss = (
+            max(1, int(standalone_max_net_loss))
+            if standalone_max_net_loss is not None
+            else max(1, int(round(2.0 * self.max_net_loss)))
+        )
+
+        self.completed_matches = 0
+        self.wins = 0
+        self.losses = 0
+        self.ties = 0
+        self.paired_matches = 0
+        self.paired_outcome_matches = 0
+        self.paired_net_wins = 0.0
+        self.delta_gs_samples: list[float] = []
+        self.triggered = False
+        self.trigger_reason: str | None = None
+
+    def _lookup_baseline(self, bot: str, opponent: str, map_name: str) -> dict[str, Any] | None:
+        if not self._baseline_store:
+            return None
+        exact = _canonical_sprt_key(bot, opponent, map_name)
+        wildcard = (exact[0], exact[1], "")
+        chosen_key: tuple[str, str, str] | None = None
+        if exact in self._baseline_store:
+            chosen_key = exact
+        elif wildcard in self._baseline_store:
+            chosen_key = wildcard
+        else:
+            candidates = [k for k in self._baseline_store if k[0] == exact[0] and k[1] == exact[1]]
+            if len(candidates) == 1:
+                chosen_key = candidates[0]
+        if chosen_key is None:
+            return None
+        entries = self._baseline_store[chosen_key]
+        if not entries:
+            return None
+        idx = self._consumed_counts.get(chosen_key, 0)
+        self._consumed_counts[chosen_key] = idx + 1
+        return entries[idx] if idx < len(entries) else entries[-1]
+
+    def _compute_gs_stats_unlocked(self) -> tuple[float | None, float | None, float | None]:
+        n = len(self.delta_gs_samples)
+        if n == 0:
+            return (None, None, None)
+        mean_dgs = sum(self.delta_gs_samples) / float(n)
+        if n >= 2:
+            var = sum((x - mean_dgs) ** 2 for x in self.delta_gs_samples) / float(n - 1)
+            se_dgs = math.sqrt(max(0.0, var)) / math.sqrt(float(n))
+        else:
+            se_dgs = 0.0
+        gs_ucb = mean_dgs + 1.96 * se_dgs
+        return (mean_dgs, se_dgs, gs_ucb)
+
+    def _status_unlocked(self, skipped_matches: int = 0) -> dict[str, Any]:
+        mean_dgs, se_dgs, gs_ucb = self._compute_gs_stats_unlocked()
+        paired_nw: float | None
+        if self.paired_outcome_matches > 0:
+            paired_nw = round(self.paired_net_wins, 2)
+        elif self.has_baseline:
+            paired_nw = 0.0
+        else:
+            paired_nw = None
+        return {
+            "triggered": self.triggered,
+            "verdict": "HOLD-ZIP" if self.triggered else "CONTINUE",
+            "reason": self.trigger_reason,
+            "completed_matches": self.completed_matches,
+            "paired_matches": self.paired_matches,
+            "paired_net_wins": paired_nw,
+            "standalone_net_losses": self.losses - self.wins,
+            "mean_delta_gs": round(mean_dgs, 3) if mean_dgs is not None else None,
+            "std_err_delta_gs": round(se_dgs, 3) if se_dgs is not None else None,
+            "gs_ucb": round(gs_ucb, 3) if gs_ucb is not None else None,
+            "skipped_matches": int(skipped_matches),
+        }
+
+    def status(self, skipped_matches: int = 0) -> dict[str, Any]:
+        with self._lock:
+            return self._status_unlocked(skipped_matches=skipped_matches)
+
+    def observe(
+        self,
+        bot: str,
+        opponent: str,
+        map_name: str = "",
+        outcome: str = "T",
+        game_state_score: float | None = None,
+    ) -> dict[str, Any]:
+        return self.update(
+            {
+                "bot1": bot,
+                "bot2": opponent,
+                "map": map_name,
+                "outcome": outcome,
+                "game_state_score": game_state_score,
+            }
+        )
+
+    def update(self, record: dict[str, Any]) -> dict[str, Any]:
+        if record.get("skipped_early_stop"):
+            return self.status()
+        norm_out = normalize_sprt_outcome(
+            record.get("outcome")
+            or record.get("state_outcome")
+            or record.get("result")
+            or record.get("raw_result")
+        )
+        if norm_out is None:
+            return self.status()
+
+        bot = str(record.get("bot1") or record.get("our_bot") or record.get("bot") or "").strip()
+        opp = str(record.get("bot2") or record.get("opp_bot") or record.get("opponent") or "").strip()
+        mp = str(record.get("map") or record.get("map_canon") or record.get("map_name") or "").strip()
+        cand_gs = _coerce_finite_float(
+            record.get("game_state_score")
+            if record.get("game_state_score") is not None
+            else record.get("game_score")
+        )
+
+        with self._lock:
+            self.completed_matches += 1
+            if norm_out == "W":
+                self.wins += 1
+            elif norm_out == "L":
+                self.losses += 1
+            else:
+                self.ties += 1
+
+            base_entry = self._lookup_baseline(bot, opp, mp) if (bot and opp) else None
+            if base_entry is not None:
+                self.paired_matches += 1
+                base_out = base_entry.get("outcome")
+                if base_out in ("W", "L", "T"):
+                    self.paired_outcome_matches += 1
+                    self.paired_net_wins += _outcome_win_points(norm_out) - _outcome_win_points(base_out)
+                norm_gs = _normalize_gs_pair(cand_gs, base_entry.get("game_state_score"))
+                if norm_gs is not None:
+                    self.delta_gs_samples.append(norm_gs[0] - norm_gs[1])
+
+            if not self.triggered and self.completed_matches >= self.min_matches:
+                if (
+                    self.paired_outcome_matches >= self.min_matches
+                    and self.paired_net_wins <= (-self.max_net_loss + 1e-9)
+                ):
+                    self.triggered = True
+                    self.trigger_reason = (
+                        f"paired_net_wins={self.paired_net_wins:+.1f} <= -{self.max_net_loss:.1f} "
+                        f"across n={self.paired_outcome_matches} paired matches"
+                    )
+                elif len(self.delta_gs_samples) >= self.min_matches:
+                    mean_dgs, se_dgs, gs_ucb = self._compute_gs_stats_unlocked()
+                    if gs_ucb is not None and gs_ucb < self.gs_ucb_threshold:
+                        assert mean_dgs is not None and se_dgs is not None
+                        self.triggered = True
+                        self.trigger_reason = (
+                            f"gs_ucb={gs_ucb:+.2f} < {self.gs_ucb_threshold:+.2f} "
+                            f"(mean_delta_gs={mean_dgs:+.2f}, se={se_dgs:.2f}, n={len(self.delta_gs_samples)})"
+                        )
+                if (
+                    not self.triggered
+                    and (not self.has_baseline or self.paired_matches == 0)
+                    and (self.losses - self.wins) >= self.standalone_max_net_loss
+                ):
+                    net_loss = self.losses - self.wins
+                    self.triggered = True
+                    self.trigger_reason = (
+                        f"standalone losses-wins={net_loss} >= {self.standalone_max_net_loss} "
+                        f"({self.wins}W-{self.losses}L-{self.ties}T across n={self.completed_matches})"
+                    )
+
+            return self._status_unlocked()
+
+
+def format_sprt_banner(sprt_info: dict[str, Any]) -> str:
+    pnw = sprt_info.get("paired_net_wins")
+    pnw_s = f"{pnw:+.1f}" if isinstance(pnw, (int, float)) else "n/a"
+    ucb = sprt_info.get("gs_ucb")
+    ucb_s = f"{ucb:+.2f}" if isinstance(ucb, (int, float)) else "n/a"
+    skipped = int(sprt_info.get("skipped_matches") or 0)
+    skip_s = f" | skipped={skipped}" if skipped > 0 else ""
+    return (
+        f"[SPRT EARLY-STOP] HOLD-ZIP | {sprt_info.get('reason') or 'threshold breached'} | "
+        f"completed={sprt_info.get('completed_matches', 0)} | "
+        f"paired_net_wins={pnw_s} | gs_ucb={ucb_s}{skip_s}"
+    )
 
 
 def normalize_race(raw: str) -> str:
@@ -926,6 +1451,62 @@ def force_rm_container(runtime: str, cname: str) -> None:
         pass
 
 
+def _score_single_replay_gs(
+    replay_path: Path,
+    our_log_path: Path | None,
+    repo_dir: Path,
+    scratch_root: Path,
+    slug: str,
+) -> float | None:
+    """Score a single replay via score-replay-batch.rkt when SPRT early-stop needs live GS."""
+    score_rkt = repo_dir / "tools" / "score-replay-batch.rkt"
+    if not replay_path.is_file() or not score_rkt.is_file() or not shutil.which("racket"):
+        return None
+    tmp_dir = scratch_root / f".sprt_score_{slug}"
+    tmp_replays = tmp_dir / "replays"
+    tmp_logs = tmp_dir / "logs"
+    out_json = tmp_dir / "score.json"
+    try:
+        tmp_replays.mkdir(parents=True, exist_ok=True)
+        tmp_logs.mkdir(parents=True, exist_ok=True)
+        copy_file_cow(replay_path, tmp_replays / replay_path.name)
+        if our_log_path is not None and our_log_path.is_file():
+            copy_file_cow(our_log_path, tmp_logs / our_log_path.name)
+        subprocess.run(
+            ["racket", str(score_rkt), "-j", "1", "--json", str(out_json), str(tmp_dir)],
+            cwd=repo_dir,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+            check=False,
+        )
+        if out_json.is_file():
+            doc = json.loads(out_json.read_text(encoding="utf-8"))
+            matches = doc.get("matches") if isinstance(doc, dict) else None
+            if isinstance(matches, list) and matches and isinstance(matches[0], dict):
+                return _coerce_finite_float(matches[0].get("game_state_score"))
+    except Exception:
+        return None
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return None
+
+
+def _wait_with_stop_events(
+    delay_sec: float,
+    stop_event: threading.Event | None,
+) -> bool:
+    """Wait up to delay_sec, returning True immediately if SHUTDOWN_EVENT or stop_event fires."""
+    deadline = time.monotonic() + max(0.0, delay_sec)
+    while True:
+        if SHUTDOWN_EVENT.is_set() or (stop_event is not None and stop_event.is_set()):
+            return True
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            return False
+        SHUTDOWN_EVENT.wait(timeout=min(0.05, rem))
+
+
 def run_single_match(
     task: MatchTask,
     total_matches: int,
@@ -944,9 +1525,30 @@ def run_single_match(
     run_id_short: str,
     network_mode: str = "none",
     launch_delay_sec: float = 0.0,
+    stop_event: threading.Event | None = None,
+    score_single_replay: bool = False,
 ) -> dict[str, Any]:
-    if launch_delay_sec > 0.0 and not SHUTDOWN_EVENT.is_set():
-        SHUTDOWN_EVENT.wait(timeout=launch_delay_sec)
+    if launch_delay_sec > 0.0:
+        _wait_with_stop_events(launch_delay_sec, stop_event)
+    if stop_event is not None and stop_event.is_set() and not SHUTDOWN_EVENT.is_set():
+        return {
+            "index": task.index,
+            "slug": task.slug,
+            "cohort": task.cohort,
+            "bot1": task.bot1.name,
+            "bot1_race": task.bot1.race,
+            "bot2": task.bot2.name,
+            "bot2_race": task.bot2.race,
+            "bot2_type": task.bot2.bot_type,
+            "bot2_elo": task.bot2.elo,
+            "map": task.map_name,
+            "raw_result": "SkippedEarlyStop",
+            "outcome": "Skipped",
+            "skipped_early_stop": True,
+            "game_steps": 0,
+            "game_minutes": 0.0,
+            "wall_sec": 0.0,
+        }
     if SHUTDOWN_EVENT.is_set():
         return {
             "index": task.index,
@@ -1233,6 +1835,16 @@ def run_single_match(
         rec["opp_telemetry"] = opp_telemetry
     if opp_apm_cap_drops is not None:
         rec["opp_apm_cap_drops"] = opp_apm_cap_drops
+    if score_single_replay and replay_saved:
+        gs_val = _score_single_replay_gs(
+            replay_dest,
+            our_log_dest if our_log_saved else None,
+            repo_dir,
+            run_dir,
+            task.slug,
+        )
+        if gs_val is not None:
+            rec["game_state_score"] = gs_val
     return rec
 
 
@@ -1379,6 +1991,9 @@ def format_summary_text(summary: dict[str, Any]) -> str:
         f"oppFault={t['opp_crash_or_timeout_wins']} | ourFault={t['our_crash_or_timeout_losses']} | "
         f"avgGame={t['avg_game_minutes']}m | avgStep={t['avg_bot1_step_ms']}ms",
     ]
+    sprt_info = summary.get("sprt_early_stop")
+    if isinstance(sprt_info, dict) and sprt_info.get("triggered"):
+        lines.append(format_sprt_banner(sprt_info))
     apm_drops = summary.get("apm_cap_drops")
     if isinstance(apm_drops, dict) and apm_drops.get("matches_parsed", 0) > 0:
         bt = apm_drops.get("by_tier") or {}
@@ -1957,6 +2572,49 @@ def build_match_tasks(
     return tasks
 
 
+def execute_arena_matches(
+    tasks: list[MatchTask],
+    concurrency: int,
+    match_runner: Any,
+    stagger_sec: float = 0.0,
+    stopper: MatchedPairEarlyStopper | None = None,
+    stop_event: threading.Event | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Run match tasks in ThreadPoolExecutor with optional SPRT early-stop gating."""
+    eff_concurrency = max(1, min(int(concurrency), max(1, len(tasks))))
+    eff_stop = stop_event if stop_event is not None else threading.Event()
+    results: list[dict[str, Any]] = []
+    skipped_count = 0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=eff_concurrency) as pool:
+        futs = [
+            pool.submit(
+                match_runner,
+                task,
+                len(tasks),
+                (idx * stagger_sec) if idx < eff_concurrency else 0.0,
+                eff_stop,
+            )
+            for idx, task in enumerate(tasks)
+        ]
+        for fut in concurrent.futures.as_completed(futs):
+            rec = fut.result()
+            if rec.get("skipped_early_stop"):
+                skipped_count += 1
+                continue
+            results.append(rec)
+            if stopper is not None:
+                was_triggered = stopper.triggered
+                st = stopper.update(rec)
+                if st["triggered"] and not was_triggered:
+                    eff_stop.set()
+                    log("\n" + "=" * 96 + "\n" + format_sprt_banner(st) + "\n" + "=" * 96)
+
+    results.sort(key=lambda r: r["index"])
+    sprt_summary = stopper.status(skipped_matches=skipped_count) if stopper is not None else None
+    return results, sprt_summary
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Parallel Local Real-SC2 Match Runner (AI Arena Combined Container)")
     parser.add_argument("--bots", default="Mothman-Z,Mothman-T,Mothman-P",
@@ -2023,6 +2681,18 @@ def main() -> int:
                         help="Container network mode (default: 'none' for zero-overhead loopback isolation; pass '' for runtime default)")
     parser.add_argument("--stagger-sec", type=float, default=0.25,
                         help="Delay in seconds between initial concurrent container spawns to prevent podman startup spikes (default: 0.25)")
+    parser.add_argument("--no-bench-lock", action="store_true",
+                        help="Do not acquire <arena-dir>/continuous_eval/active_bench.lock during match execution")
+    parser.add_argument("--early-stop-sprt", action="store_true",
+                        help="Enable matched-pair sequential / SPRT early-stop gate (default: off)")
+    parser.add_argument("--baseline-results", type=Path, default=None,
+                        help="Baseline run directory, summary.json/results.json, or score.json for paired SPRT deltas")
+    parser.add_argument("--sprt-min-matches", type=int, default=10,
+                        help="Minimum completed matches before SPRT early-stop can trigger (default: 10)")
+    parser.add_argument("--sprt-max-net-loss", type=float, default=3.0,
+                        help="Abort HOLD-ZIP when paired net win delta <= -N (or standalone losses-wins >= 2*N without baseline; default: 3)")
+    parser.add_argument("--sprt-gs-ucb", type=float, default=-1.5,
+                        help="Abort HOLD-ZIP when mean(delta_gs) + 1.96 * std_err(delta_gs) < threshold (default: -1.5)")
     parser.add_argument("--keep-workdirs", action="store_true",
                         help="Keep per-match cloned /bots workdirs after match finishes")
     parser.add_argument("--list", action="store_true",
@@ -2118,6 +2788,20 @@ def main() -> int:
 
     t_start = time.monotonic()
     results: list[dict[str, Any]] = []
+    sprt_summary: dict[str, Any] | None = None
+    stopper: MatchedPairEarlyStopper | None = None
+    if args.early_stop_sprt:
+        stopper = MatchedPairEarlyStopper(
+            baseline=args.baseline_results,
+            min_matches=args.sprt_min_matches,
+            max_net_loss=args.sprt_max_net_loss,
+            gs_ucb_threshold=args.sprt_gs_ucb,
+        )
+    need_live_gs_score = bool(
+        stopper is not None
+        and stopper.has_baseline
+    )
+
     dash_stop = threading.Event()
     dash_script = repo_dir / "tools" / "update-dashboard-state.py"
 
@@ -2134,40 +2818,56 @@ def main() -> int:
                 except Exception:
                     pass
 
+    def _runner(
+        task: MatchTask,
+        total_n: int,
+        launch_delay: float,
+        stop_ev: threading.Event,
+    ) -> dict[str, Any]:
+        return run_single_match(
+            task,
+            total_n,
+            run_dir,
+            arena_dir,
+            repo_dir,
+            args.mothman_mode,
+            args.image,
+            runtime,
+            args.timeout_sec,
+            args.max_game_time,
+            args.max_frame_time,
+            args.strikes,
+            args.realtime,
+            args.keep_workdirs,
+            run_id_short,
+            args.network,
+            launch_delay,
+            stop_event=stop_ev,
+            score_single_replay=need_live_gs_score,
+        )
+
+    bench_lock_path = default_active_bench_lock_path(arena_dir)
+    bench_lock_acquired = False
+    if not args.no_bench_lock:
+        acquire_active_bench_lock(bench_lock_path, tag=args.tag or run_id)
+        bench_lock_acquired = True
+
     dash_thread = threading.Thread(target=_dash_pulse, daemon=True)
     dash_thread.start()
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
-            futs = [
-                pool.submit(
-                    run_single_match,
-                    task,
-                    len(tasks),
-                    run_dir,
-                    arena_dir,
-                    repo_dir,
-                    args.mothman_mode,
-                    args.image,
-                    runtime,
-                    args.timeout_sec,
-                    args.max_game_time,
-                    args.max_frame_time,
-                    args.strikes,
-                    args.realtime,
-                    args.keep_workdirs,
-                    run_id_short,
-                    args.network,
-                    (idx * args.stagger_sec) if idx < concurrency else 0.0,
-                )
-                for idx, task in enumerate(tasks)
-            ]
-            for fut in concurrent.futures.as_completed(futs):
-                results.append(fut.result())
+        results, sprt_summary = execute_arena_matches(
+            tasks=tasks,
+            concurrency=concurrency,
+            match_runner=_runner,
+            stagger_sec=args.stagger_sec,
+            stopper=stopper,
+        )
     finally:
+        if bench_lock_acquired:
+            release_active_bench_lock(bench_lock_path, expected_pid=os.getpid())
         dash_stop.set()
         dash_thread.join(timeout=2.0)
 
-    results.sort(key=lambda r: r["index"])
     wall_elapsed = round(time.monotonic() - t_start, 2)
 
     if not args.keep_workdirs:
@@ -2229,6 +2929,7 @@ def main() -> int:
         "by_opponent": by_opponent,
         "by_matchup": by_matchup,
         "cheese_vulnerability": cheese_vuln,
+        "sprt_early_stop": sprt_summary,
         "matches": results,
     }
 
@@ -2245,6 +2946,8 @@ def main() -> int:
     print(f"Summary JSON : {summary_json_path}")
     print(f"Replays dir  : {run_dir / 'replays'}")
     print(f"Logs dir     : {run_dir / 'logs'}")
+    if isinstance(sprt_summary, dict) and sprt_summary.get("triggered"):
+        return 2
     return 0
 
 

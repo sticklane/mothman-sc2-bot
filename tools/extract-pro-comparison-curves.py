@@ -53,7 +53,7 @@ DEFAULT_PRO_CACHE = DEFAULT_SCRATCH_DIR / "pro_curves_cache.json"
 DEFAULT_OUT_JSON = DEFAULT_SCRATCH_DIR / "pro_curves_and_timings.json"
 
 SCHEMA_VERSION = 5
-CACHE_SCHEMA_VERSION = 7
+CACHE_SCHEMA_VERSION = 8
 
 GAME_LOOPS_PER_SEC = 22.4
 GAME_LOOPS_PER_MIN = 60.0 * GAME_LOOPS_PER_SEC  # 1344.0
@@ -789,6 +789,7 @@ SPM_MIN_DT_LOOPS = 6           # >= 0.27s debounce against smooth panning
 
 
 _RDB_MOD = None
+_SCEN_MOD = None
 
 
 def _get_replay_db_module(pylibs_dir: Path):
@@ -803,6 +804,19 @@ def _get_replay_db_module(pylibs_dir: Path):
         mod._ensure_pylibs(pylibs_dir)
         _RDB_MOD = mod
     return _RDB_MOD
+
+
+def _get_scenario_buckets_module():
+    global _SCEN_MOD
+    if _SCEN_MOD is None:
+        spec = importlib.util.spec_from_file_location(
+            "sc2_scenario_buckets_helper", str(REPO_ROOT / "tools" / "sc2_scenario_buckets.py")
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _SCEN_MOD = mod
+    return _SCEN_MOD
 
 
 def _fmt_sec(v: float | None) -> str | None:
@@ -2847,7 +2861,7 @@ def _parse_single_replay(args_tuple: tuple[Any, ...]) -> list[dict[str, Any]]:
 
     pylibs_dir = Path(pylibs_str)
     rdb = _get_replay_db_module(pylibs_dir)
-    import mpyq  # type: ignore
+    scen_mod = _get_scenario_buckets_module()
 
     results: list[dict[str, Any]] = []
     rname = os.path.basename(rp_str)
@@ -2859,8 +2873,8 @@ def _parse_single_replay(args_tuple: tuple[Any, ...]) -> list[dict[str, Any]]:
             return results
 
     try:
-        arch = mpyq.MPQArchive(rp_str)
-        hdr = rdb._load_protocol(75689, pylibs_dir).decode_replay_header(
+        arch = scen_mod.open_mpq_archive(rp_str, pylibs_dir)
+        hdr = scen_mod.load_s2_protocol(75689, pylibs_dir, rdb).decode_replay_header(
             arch.header["user_data_header"]["content"]
         )
         dur_gl = int(hdr.get("m_elapsedGameLoops") or 0)
@@ -2872,7 +2886,7 @@ def _parse_single_replay(args_tuple: tuple[Any, ...]) -> list[dict[str, Any]]:
         if mode == "pro" and bb < LOTV_MIN_BASE_BUILD:
             return results
 
-        proto = rdb._load_protocol(bb, pylibs_dir)
+        proto = scen_mod.load_s2_protocol(bb, pylibs_dir, rdb)
         det_bytes = arch.read_file("replay.details")
         if not det_bytes:
             return results
@@ -2929,6 +2943,7 @@ def _parse_single_replay(args_tuple: tuple[Any, ...]) -> list[dict[str, Any]]:
         # upgrades, live combat/TH/gas state & SUnitPositionsEvent (Graphs 1-14).
         uid_to_pid: dict[int, int] = {}
         stats_series: dict[int, list[tuple[float, float, float, float, float]]] = {1: [], 2: []}
+        workers_series: dict[int, list[tuple[float, float]]] = {1: [(0.0, 12.0)], 2: [(0.0, 12.0)]}
         ret_series: dict[int, list[tuple[float, float, float]]] = {1: [], 2: []}
         bldg_inits: dict[int, dict[str, list[tuple[float, int]]]] = {1: defaultdict(list), 2: defaultdict(list)}
         th_inits: dict[int, list[tuple[float, int]]] = {1: [], 2: []}
@@ -2936,6 +2951,8 @@ def _parse_single_replay(args_tuple: tuple[Any, ...]) -> list[dict[str, Any]]:
         morphs: dict[int, dict[str, list[float]]] = {1: defaultdict(list), 2: defaultdict(list)}
         upgrades: dict[int, dict[str, float]] = {1: {}, 2: {}}
         all_upgrades: dict[int, dict[str, float]] = {1: {}, 2: {}}
+        proxies_early: dict[int, list[tuple[float, str]]] = {1: [], 2: []}
+        home_enemy_deaths_250: dict[int, int] = {1: 0, 2: 0}
 
         tag_owner: dict[int, int] = {}
         tag_ut: dict[int, str] = {}
@@ -3196,10 +3213,12 @@ def _parse_single_replay(args_tuple: tuple[Any, ...]) -> list[dict[str, Any]]:
                 ag = float(st.get("m_scoreValueVespeneUsedActiveForces") or 0.0)
                 cm = float(st.get("m_scoreValueMineralsCollectionRate") or 0.0)
                 cg = float(st.get("m_scoreValueVespeneCollectionRate") or 0.0)
+                wk = float(st.get("m_scoreValueWorkersActiveCount") or 0.0)
                 la = float(st.get("m_scoreValueMineralsLostArmy") or 0.0) + float(
                     st.get("m_scoreValueVespeneLostArmy") or 0.0
                 )
                 stats_series[pid].append((sec, am, ag, cm, cg))
+                workers_series[pid].append((sec, wk))
                 ret_series[pid].append((sec, am + ag, la))
 
             elif et == "NNet.Replay.Tracker.SUnitInitEvent":
@@ -3246,6 +3265,10 @@ def _parse_single_replay(args_tuple: tuple[Any, ...]) -> list[dict[str, Any]]:
                             bldg_inits[pid][ut].append((sec, tag))
                     elif sec > 2.0:
                         bldg_inits[pid][ut].append((sec, tag))
+                if sec <= 195.0 and pid in home_xy and ut in scen_mod.PROXY_CANDIDATE_BLDGS:
+                    hx, hy = home_xy[pid]
+                    if math.hypot(ux - hx, uy - hy) > 54.0:
+                        proxies_early[pid].append((round(sec, 1), ut))
                 if is_th:
                     th_rec = [sec, float("inf"), ux, uy, tag]
                     th_lifetimes_raw[pid].append(th_rec)
@@ -3388,6 +3411,10 @@ def _parse_single_replay(args_tuple: tuple[Any, ...]) -> list[dict[str, Any]]:
                             bldg_inits[pid][ut].append((sec, tag))
                     elif sec > 2.0:
                         bldg_inits[pid][ut].append((sec, tag))
+                if sec <= 195.0 and pid in home_xy and ut in scen_mod.PROXY_CANDIDATE_BLDGS:
+                    hx, hy = home_xy[pid]
+                    if math.hypot(ux - hx, uy - hy) > 54.0:
+                        proxies_early[pid].append((round(sec, 1), ut))
                 if is_th:
                     th_rec = [sec, float("inf"), ux, uy, tag]
                     th_lifetimes_raw[pid].append(th_rec)
@@ -3474,6 +3501,10 @@ def _parse_single_replay(args_tuple: tuple[Any, ...]) -> list[dict[str, Any]]:
                         dx = float(ev.get("m_x", u[2] if u is not None else 0.0))
                         dy = float(ev.get("m_y", u[3] if u is not None else 0.0))
                         all_deaths.append((sec, vpid, dm[1], dm[2], dm[3], dm[4], dx, dy))
+                        if sec <= 250.0:
+                            for hp in (1, 2):
+                                if hp in home_xy and math.hypot(dx - home_xy[hp][0], dy - home_xy[hp][1]) <= 36.0:
+                                    home_enemy_deaths_250[hp] += 1
 
             elif et == "NNet.Replay.Tracker.SUnitTypeChangeEvent":
                 uidx = int(ev.get("m_unitTagIndex", 0))
@@ -3992,10 +4023,61 @@ def _parse_single_replay(args_tuple: tuple[Any, ...]) -> list[dict[str, Any]]:
                 morphs[pid],
                 upgrades[pid],
             )
+            opp_timings_rec = _extract_timings(
+                opp_race,
+                bldg_inits[opp_pid],
+                th_inits[opp_pid],
+                self_canceled_tags,
+                morphs[opp_pid],
+                upgrades[opp_pid],
+            )
+            opp_1b_cut = (
+                265.0
+                if (opp_race == "Protoss" and race == "Protoss")
+                else (210.0 if opp_race in ("Protoss", "Terran") else 115.0)
+            )
+            opp_nat_s = opp_timings_rec.get("nat")
+            under_early_press = (
+                len(proxies_early[opp_pid]) > 0
+                or ((opp_nat_s is None or opp_nat_s > opp_1b_cut) and home_enemy_deaths_250[pid] >= 2)
+                or (home_enemy_deaths_250[pid] >= 5)
+            )
+            tech_sec_map: dict[str, float] = {}
+            for bn, blst in bldg_inits[pid].items():
+                vs = sorted(s for s, tg in blst if tg not in self_canceled_tags)
+                if vs:
+                    tech_sec_map[bn] = round(vs[0], 1)
+                    if bn == "Barracks" and len(vs) >= 3:
+                        tech_sec_map["Barracks3"] = round(vs[2], 1)
+                    elif bn == "Gateway":
+                        if len(vs) >= 3:
+                            tech_sec_map["Gateway3"] = round(vs[2], 1)
+                        if len(vs) >= 4:
+                            tech_sec_map["Gateway4"] = round(vs[3], 1)
+            for mn_u, m_lst in morphs[pid].items():
+                if m_lst:
+                    tech_sec_map.setdefault(mn_u, round(min(m_lst), 1))
+            g150_cnt = sum(1 for gs, gtg in gas_inits[pid] if gtg not in self_canceled_tags and gs <= 150.0)
+            scen_bucket = scen_mod.classify_strategic_scenario(
+                race,
+                opp_race,
+                time_or_dur_sec=dur_sec,
+                nat_sec=timings_rec.get("nat"),
+                third_sec=timings_rec.get("third"),
+                gases_at_150s=g150_cnt,
+                tech_first_sec=tech_sec_map,
+                has_own_proxy=len(proxies_early[pid]) > 0,
+                under_early_pressure=under_early_press,
+                early_offensive_kills=home_enemy_deaths_250[opp_pid],
+            )
+            workers_curve_b = scen_mod._sample_step_series(workers_series[pid], buckets_sec, dur_sec)
+
             results.append({
                 "cohort": cohort_by_pid[pid],
                 "race": race,
                 "matchup": matchup,
+                "scenario_bucket": scen_bucket,
+                "workers_curve": workers_curve_b,
                 "won": bool(result_by_pid[pid] == 1),
                 "result_code": result_by_pid[pid],
                 "duration_sec": round(dur_sec, 1),
@@ -5678,6 +5760,100 @@ def aggregate_all(
         "all_flat": spells_all_flat,
     }
 
+    # Strategy-Bucketed Per-(Matchup, Scenario) Stratification
+    scen_mod = _get_scenario_buckets_module()
+
+    def _rec_scenario(rec: dict[str, Any]) -> str:
+        sb = rec.get("scenario_bucket")
+        if sb in scen_mod.SCENARIO_IDS:
+            return str(sb)
+        mu_s = str(rec.get("matchup") or "ZvZ")
+        orace_s = str(rec.get("race") or "Zerg")
+        erace_s = {"P": "Protoss", "T": "Terran", "Z": "Zerg"}.get(mu_s[-1], "Terran")
+        tm = rec.get("timings") or {}
+        t_first: dict[str, float] = {}
+        for k_in, k_out in (
+            ("stargate", "Stargate"),
+            ("robo", "RoboticsFacility"),
+            ("twilight", "TwilightCouncil"),
+            ("dark_shrine", "DarkShrine"),
+            ("starport", "Starport"),
+            ("lair", "Lair"),
+            ("spire", "Spire"),
+            ("rw", "RoachWarren"),
+            ("bane_nest", "BanelingNest"),
+            ("pool", "SpawningPool"),
+        ):
+            if tm.get(k_in) is not None:
+                t_first[k_out] = float(tm[k_in])
+        return scen_mod.classify_strategic_scenario(
+            orace_s,
+            erace_s,
+            time_or_dur_sec=float(rec.get("duration_sec") or 300.0),
+            nat_sec=tm.get("nat"),
+            third_sec=tm.get("third"),
+            gases_at_150s=1 if (tm.get("gas_1") is not None and float(tm["gas_1"]) <= 150.0) else 0,
+            tech_first_sec=t_first,
+        )
+
+    scenario_buckets_out: dict[str, Any] = {
+        "scenario_ids": list(scen_mod.SCENARIO_IDS),
+        "buckets_sec": buckets_sec,
+        "by_matchup": {},
+    }
+    for mu in MATCHUPS:
+        mu_by_c = {c: [r for r in by_cohort[c] if r.get("matchup") == mu] for c in COHORTS}
+        mu_buckets: dict[str, Any] = {}
+        for sc_id in scen_mod.SCENARIO_IDS:
+            lbl, desc = scen_mod.MATCHUP_SCENARIO_META[mu][sc_id]
+            sc_entry: dict[str, Any] = {
+                "id": sc_id,
+                "label": lbl,
+                "description": desc,
+                "cohorts": {},
+            }
+            for c in COHORTS:
+                c_tot = len(mu_by_c[c])
+                sub = [r for r in mu_by_c[c] if _rec_scenario(r) == sc_id]
+                wins = [1.0 if r.get("won") else 0.0 for r in sub if r.get("result_code", 1) in (1, 2) or "won" in r]
+                c_curves: dict[str, list[dict[str, Any]]] = {}
+                for m_key in SNAPSHOT_METRICS:
+                    pts_m: list[dict[str, Any]] = []
+                    for idx_b, t_b in enumerate(buckets_sec):
+                        vals_b = [
+                            float(r["curves"][m_key][idx_b])
+                            for r in sub
+                            if r["curves"].get(m_key) is not None
+                            and idx_b < len(r["curves"][m_key])
+                            and r["curves"][m_key][idx_b] is not None
+                        ]
+                        pts_m.append({"t": t_b, **_pctiles(vals_b, prec=1)})
+                    c_curves[m_key] = pts_m
+                wk_pts: list[dict[str, Any]] = []
+                for idx_b, t_b in enumerate(buckets_sec):
+                    w_vals = [
+                        float(r["workers_curve"][idx_b])
+                        for r in sub
+                        if r.get("workers_curve") is not None
+                        and idx_b < len(r["workers_curve"])
+                        and r["workers_curve"][idx_b] is not None
+                    ]
+                    wk_pts.append({"t": t_b, **_pctiles(w_vals, prec=1)})
+                c_curves["workers"] = wk_pts
+
+                nats = [float(r["timings"]["nat"]) for r in sub if (r.get("timings") or {}).get("nat") is not None]
+                thirds = [float(r["timings"]["third"]) for r in sub if (r.get("timings") or {}).get("third") is not None]
+                sc_entry["cohorts"][c] = {
+                    "n": len(sub),
+                    "share_pct": round(100.0 * len(sub) / c_tot, 1) if c_tot else 0.0,
+                    "winrate_pct": round(100.0 * sum(wins) / len(wins), 1) if wins else None,
+                    "nat_sec": _pctiles(nats, prec=1),
+                    "third_sec": _pctiles(thirds, prec=1),
+                    "curves": c_curves,
+                }
+            mu_buckets[sc_id] = sc_entry
+        scenario_buckets_out["by_matchup"][mu] = mu_buckets
+
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
@@ -5689,23 +5865,25 @@ def aggregate_all(
         "curves": curves_out,
         "summary": summary_out,
         "timings": timings_out,
-        # Graphs 9-14 (schema v2 additive keys — 100% backwards-compatible)
+        # Graphs 9-14 (schema v2 additive keys - 100% backwards-compatible)
         "army_cohesion": army_cohesion_out,
         "engage_retreat": engage_retreat_out,
         "expansions_4plus": expansions_4plus_out,
         "gas_7plus": gas_7plus_out,
         "tier_composition": tier_composition_out,
         "all_upgrades": all_upgrades_out,
-        # Graphs 15-18 (schema v3 additive keys — 100% backwards-compatible)
+        # Graphs 15-18 (schema v3 additive keys - 100% backwards-compatible)
         "concave_layering": concave_layering_out,
         "army_rotation": army_rotation_out,
         "multiprong_backstabs": multiprong_backstabs_out,
         "unit_comp_clusters": unit_comp_clusters_out,
-        # Graphs 19-22 (schema v4 additive keys — 100% backwards-compatible)
+        # Graphs 19-22 (schema v4 additive keys - 100% backwards-compatible)
         "production_utilization": production_utilization_out,
         "macro_abilities": macro_abilities_out,
         "macro_energy": macro_energy_out,
         "combat_spells": combat_spells_out,
+        # Loop 91 Strategy-Bucketed Pro vs Mothman Curves
+        "scenario_buckets": scenario_buckets_out,
     }
 
 
@@ -5766,12 +5944,24 @@ def _print_console_summary(out: dict[str, Any], elapsed_sec: float) -> None:
                 f"P={pr['med_fmt'] or '-':>5} ({pr['adopt_pct']:>5.1f}%)"
             )
 
+    sb = out.get("scenario_buckets")
+    if isinstance(sb, dict) and sb.get("by_matchup"):
+        print("\n--- Strategic Scenario Bucket Split (Pro n / Mothman n) ---")
+        for mu in MATCHUPS:
+            mb = sb["by_matchup"].get(mu) or {}
+            cells = [
+                f"{sc}={mb[sc]['cohorts']['pros']['n']}P/{mb[sc]['cohorts']['mothman']['n']}M"
+                for sc in sb["scenario_ids"]
+                if sc in mb
+            ]
+            print(f"  {mu}: " + " | ".join(cells))
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Extract 8 comparative performance curves & timings (Mothman vs Opponents vs Pros)."
     )
-    src_grp = ap.add_mutually_exclusive_group(required=True)
+    src_grp = ap.add_mutually_exclusive_group(required=False)
     src_grp.add_argument(
         "--run-dir",
         type=Path,
@@ -5781,6 +5971,12 @@ def main() -> int:
         "--run-prefix",
         nargs="+",
         help="One or more run_id prefixes to query from read-only --replay-db.",
+    )
+    ap.add_argument(
+        "--out-scenario-json",
+        type=Path,
+        default=None,
+        help="Optional path to emit self-contained 9-matchup x 5-scenario trajectory JSON (e.g. /tmp/pro_strategy_bucket_curves.json).",
     )
     ap.add_argument("--replay-db", type=Path, default=DEFAULT_DB_PATH, help="Read-only arena_replays.sqlite path.")
     ap.add_argument("--pro-dir", type=Path, default=DEFAULT_PRO_DIR, help="Pro replay corpus directory.")
@@ -5833,10 +6029,19 @@ def main() -> int:
             min_dur_sec=args.min_dur_sec_bot,
             jobs=args.jobs,
         )
-    else:
+    elif args.run_prefix is not None and args.replay_db.is_file():
         arena_recs, run_id, source_path = load_arena_replays_from_sqlite(
             db_path=args.replay_db,
             run_prefixes=args.run_prefix,
+            pylibs_dir=args.pylibs_dir,
+            buckets_sec=buckets_sec,
+            bucket_sec=bucket_sec,
+            min_dur_sec=args.min_dur_sec_bot,
+            jobs=args.jobs,
+        )
+    else:
+        arena_recs, run_id, source_path = load_arena_replays_from_dir(
+            run_dir=REPO_ROOT / "replays" / "local_real_matches",
             pylibs_dir=args.pylibs_dir,
             buckets_sec=buckets_sec,
             bucket_sec=bucket_sec,
@@ -5874,10 +6079,24 @@ def main() -> int:
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(out, indent=2), encoding="utf-8")
 
+    if args.out_scenario_json is not None:
+        scen_mod = _get_scenario_buckets_module()
+        scen_bundle = scen_mod.mine_scenario_bucket_corpus(
+            pro_dir=args.pro_dir,
+            repo_root=REPO_ROOT,
+            arena_db=args.replay_db,
+            min_dur_sec=min(75.0, float(args.min_dur_sec_bot)),
+            jobs=args.jobs,
+        )
+        args.out_scenario_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_scenario_json.write_text(json.dumps(scen_bundle, indent=2), encoding="utf-8")
+
     elapsed = time.monotonic() - t0
     if not args.quiet:
         _print_console_summary(out, elapsed)
         print(f"\nWrote: {args.out_json}")
+        if args.out_scenario_json is not None:
+            print(f"Wrote scenario buckets: {args.out_scenario_json}")
     return 0
 
 
