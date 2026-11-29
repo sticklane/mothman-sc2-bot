@@ -75,7 +75,16 @@
          cheese-spec-allowed-sym-hash
          mineral-starved-extra-geyser-suppressed?
          zerg-anti-tank-ravager-target
-         terran-anti-mass-reaper-deficit?)
+         terran-anti-mass-reaper-deficit?
+         counter-role-exempt-from-suppression?
+         enemy-surplus-queen-combat-cnt
+         enemy-psionic-or-sustain-caster-cnt
+         enemy-sustained-bio-caster-ground?
+         enemy-high-sustain-ground-mass?
+         terran-anti-sustain-ghost-target
+         protoss-anti-armored-rush-robo-ready?
+         enemy-pure-outranging-kiter-air?
+         one-base-oversaturated-hold-release?)
 
 (struct macro-game-plan
   (race                        ;; 'Protoss | 'Terran | 'Zerg
@@ -247,6 +256,110 @@
   (if (hash? ht)
       (eq? (hash-ref ht key default) #t)
       default))
+
+(define (enemy-surplus-queen-combat-cnt enemy-u-counts)
+  (max 0 (- (safe-ht-sum enemy-u-counts '(queen queen-burrowed creeping-queen)) 3))) ; pro-data: >3 enemy Queens exceed macro Hatchery injectors
+
+(define (enemy-psionic-or-sustain-caster-cnt enemy-u-counts)
+  (safe-ht-sum enemy-u-counts '(queen queen-burrowed creeping-queen infestor high-templar archon viper ghost sentry)))
+
+(define (enemy-sustain-and-total-ground-supply enemy-u-counts)
+  (define sustain-sup
+    (+ (* 2.0 (safe-ht-sum enemy-u-counts '(queen queen-burrowed creeping-queen infestor high-templar))) ; physics: 2-supply sustain/psionic casters
+       (* 3.0 (safe-ht-count enemy-u-counts 'viper)) ; physics: 3-supply Viper
+       (* 4.0 (safe-ht-count enemy-u-counts 'archon)))) ; physics: 4-supply Archon
+  (define other-gnd-sup
+    (+ (* 0.5 (safe-ht-sum enemy-u-counts '(zergling baneling))) ; physics: 0.5-supply light swarm
+       (* 1.0 (safe-ht-sum enemy-u-counts '(marine reaper))) ; physics: 1-supply Terran infantry
+       (* 2.0 (safe-ht-sum enemy-u-counts '(roach marauder zealot stalker adept hydralisk sentry
+                                            hellion hellbat widow-mine widow-mine-burrowed cyclone lurker-mp))) ; physics: 2-supply core ground
+       (* 3.0 (safe-ht-sum enemy-u-counts '(ravager siege-tank siege-tank-sieged lurker lurker-burrowed))) ; physics: 3-supply siege/bile ground
+       (* 4.0 (safe-ht-count enemy-u-counts 'immortal)) ; physics: 4-supply Immortal
+       (* 6.0 (safe-ht-sum enemy-u-counts '(colossus ultralisk thor thor-ap))))) ; physics: 6-supply heavy ground
+  (values sustain-sup (+ sustain-sup other-gnd-sup)))
+
+(define (enemy-sustained-bio-caster-ground? enemy-u-counts)
+  (define sustain-casters
+    (safe-ht-sum enemy-u-counts '(queen queen-burrowed creeping-queen infestor high-templar viper archon)))
+  (define casters (enemy-psionic-or-sustain-caster-cnt enemy-u-counts))
+  (define-values (sustain-sup tot-gnd-sup) (enemy-sustain-and-total-ground-supply enemy-u-counts))
+  (or (>= sustain-casters 10) ; pro-data: >=10 Queens/casters mass sustain army
+      (and (>= sustain-casters 6) ; pro-data: >=6 Queens/casters with >=50% caster ground supply share
+           (>= sustain-sup (* 0.50 (max 1.0 tot-gnd-sup)))) ; physics: >=50% sustain supply share separates mass Queens from Ling/Roach macro
+      (and (>= (safe-ht-sum enemy-u-counts '(infestor high-templar viper ghost sentry)) 4) ; pro-data: >=4 dedicated spellcasters
+           (>= (+ casters (safe-ht-sum enemy-u-counts '(ravager roach marauder))) 8)))) ; pro-data: >=8 spellcasters + heavy ground
+
+(define (enemy-high-sustain-ground-mass? enemy-u-counts)
+  (define sustain-casters
+    (safe-ht-sum enemy-u-counts '(queen queen-burrowed creeping-queen infestor high-templar viper archon)))
+  (define-values (sustain-sup tot-gnd-sup) (enemy-sustain-and-total-ground-supply enemy-u-counts))
+  (or (>= sustain-casters 10) ; pro-data: >=10 Queens/casters out-transfuse trickle & require splash/EMP
+      (and (>= sustain-casters 8) ; pro-data: >=8 Queens/casters with >=60% caster ground supply dominance
+           (>= sustain-sup (* 0.60 (max 1.0 tot-gnd-sup)))))) ; physics: >=60% sustain supply excludes standard 8-Queen Ling/Roach ZvT
+
+(define (terran-anti-sustain-ghost-target enemy-u-counts [base-desired-ghosts 0]) ; governor-param: default 0 base Ghost cap
+  (if (enemy-high-sustain-ground-mass? enemy-u-counts)
+      (max base-desired-ghosts
+           (min 10 ; governor-param: <=10 Ghost ceiling vs sustain ground
+                (max 4 ; physics: >=4 Ghosts EMP 100 energy/shield in 1.5t AoE across clumped casters
+                     (quotient (+ (enemy-psionic-or-sustain-caster-cnt enemy-u-counts) 2) 3)))) ; physics: ~1 Ghost per 3 sustain casters
+      base-desired-ghosts))
+
+(define (counter-role-exempt-from-suppression?
+         race unit-sym enemy-u-counts
+         #:opp-cap-air-override? [opp-cap-air-override? #f]
+         #:total-bldg-counts [total-bldg-counts (hasheq)]
+         #:minerals [minerals 0] ; governor-param: default 0 minerals
+         #:gas [gas 0]) ; governor-param: default 0 gas
+  (define nsym (normalize-brain-sym unit-sym))
+  (define aa-root-safe?
+    (or (not opp-cap-air-override?)
+        (case race
+          [(Zerg) (or (> (safe-ht-sum total-bldg-counts '(spire greater-spire)) 0) ; physics: Spire/GreaterSpire AA root started
+                      (and (>= minerals 225) (>= gas 275)))] ; physics: 200M/200G Spire + 25M/75G morph floor
+          [(Terran) (or (> (safe-ht-sum total-bldg-counts '(starport starport-flying)) 0) ; physics: Starport AA root started
+                        (and (>= minerals 250) (>= gas 225)))] ; physics: 150M/100G Starport + counter unit floor
+          [else (or (> (safe-ht-count total-bldg-counts 'stargate) 0) ; physics: Stargate AA root started
+                    (and (>= minerals 275) (>= gas 275)))]))) ; physics: 150M/150G Stargate + counter unit floor
+  (and aa-root-safe?
+       (let ([light-gnd (safe-ht-sum enemy-u-counts '(marine zergling zealot adept hydralisk baneling reaper))]
+             [tanks (safe-ht-sum enemy-u-counts '(siege-tank siege-tank-sieged))]
+             [armored-gnd (safe-ht-sum enemy-u-counts
+                                       '(marauder stalker immortal colossus roach ravager
+                                         siege-tank siege-tank-sieged thor thor-ap lurker lurker-mp lurker-burrowed ultralisk))]
+             [sustain-casters (safe-ht-sum enemy-u-counts
+                                           '(queen queen-burrowed creeping-queen infestor high-templar archon viper ghost sentry medivac))])
+         (or (and (>= light-gnd 8) ; pro-data: >=8 Light ground units exempt AoE anti-Light splash
+                  (memq nsym '(baneling hellbat colossus archon high-templar)))
+             (and (or (>= armored-gnd 4) (>= tanks 2)) ; pro-data: >=4 Armored ground or >=2 Siege Tanks exempt anti-Armored/bile/spines
+                  (memq nsym '(immortal marauder siege-tank roach ravager lurker)))
+             (and (>= sustain-casters 4) ; pro-data: >=4 Psionic/Bio sustain casters/Queens exempt anti-energy + long-range splash
+                  (memq nsym '(ghost high-templar archon lurker colossus siege-tank)))))))
+
+(define (protoss-anti-armored-rush-robo-ready? ready-bldg-counts total-bldg-counts unit-counts)
+  (and (> (safe-ht-count ready-bldg-counts 'cybernetics-core) 0) ; physics: Cybernetics Core tech prerequisite for Robotics Facility
+       (or (>= (safe-ht-sum unit-counts '(stalker zealot adept sentry)) 2) ; pro-data: >=2 gateway units screen Robotics Facility warp-in
+           (>= (safe-ht-count total-bldg-counts 'shield-battery) 1)))) ; physics: >=1 Shield Battery anchors defensive hold for Robo
+
+(define (enemy-pure-outranging-kiter-air? enemy-u-counts [min-tempests 1]) ; physics: >=1 Tempest minimum kiter check
+  (and (>= (safe-ht-count enemy-u-counts 'tempest) min-tempests)
+       (= (safe-ht-sum enemy-u-counts '(carrier battlecruiser brood-lord broodlord)) 0))) ; physics: zero slow capital fleet escorts
+
+(define (one-base-oversaturated-hold-release?
+         #:active-bases active-bases
+         #:total-bases total-bases
+         #:workers workers
+         #:army-supply army-supply
+         #:enemy-threat-supply [enemy-threat-supply 0] ; governor-param: default 0 threat supply
+         #:under-attack? [under-attack? #f]
+         #:min-workers [min-workers 24] ; pro-data: >=24 workers exceeds 1-base saturation (16M+6G=22w)
+         #:min-army-supply [min-army-supply 12]) ; physics: >=12 army supply defended 1-base breakout floor
+  (and (<= active-bases 1) ; physics: single active Town Hall
+       (<= total-bases 1) ; physics: zero pending natural expansion
+       (not under-attack?)
+       (>= workers min-workers)
+       (>= army-supply min-army-supply)
+       (>= (exact->inexact army-supply) (* 0.90 (exact->inexact (max 0 enemy-threat-supply)))))) ; physics: >=0.9x threat coverage
 
 ;; Extract all 7 calibrated OWM dimensions cleanly from `owm-summary` struct (if
 ;; present) with graceful fallback to `mirror-signals` hash for unit tests.
@@ -458,7 +571,10 @@
        (+ (safe-ht-sum enemy-u-counts '(banshee dark-templar lurker lurker-burrowed ghost widow-mine-burrowed))
           (safe-ht-sum enemy-b-counts '(dark-shrine lurker-den))))
      (define hidden-gas? (hash-ref owm-ht 'hidden-gas-tech-risk? #f))
-     (define turtle? (>= (hash-ref owm-ht 'turtle-prob 0.0) 0.45))
+     (define turtle? (>= (hash-ref owm-ht 'turtle-prob 0.0) 0.45)) ; pro-data: >=0.45 OWM turtle posterior
+     (define sustain-gnd? (enemy-sustained-bio-caster-ground? enemy-u-counts))
+     (define high-sustain-gnd? (enemy-high-sustain-ground-mass? enemy-u-counts))
+     (define pure-tempest3? (enemy-pure-outranging-kiter-air? enemy-u-counts 3)) ; pro-data: >=3 pure Tempests shred Void Rays
 
      ;; Query empirical Pro phase matrix + situation override from `situational-counter.rkt`
      (define phase (loop->game-phase frame))
@@ -507,6 +623,7 @@
                                                   [else 0.12]))) ; pro-data: baseline Marauder share
         (define w-tank0     (max (if (>= enemy-armored 3) 0.16 0.0) ; pro-data: anti-armored Tank floor
                                  (if tvt-mass-reaper-window? 0.28 0.0) ; pro-data: Siege Tank anti-Reaper anchor share
+                                 (if sustain-gnd? 0.24 0.0) ; physics: 13t Siege Tank splash outranges 5t sustain ground
                                  (apply-matrix-prior 'siege-tank
                                                      (cond
                                                        [(eq? enemy-race 'Terran) 0.26] ; pro-data: TvT Siege Tank share
@@ -516,16 +633,19 @@
         (define w-tank      (if (and ortho-remax-air? (or fc-ready? sp-ready?)) (* w-tank0 0.45) w-tank0)) ; governor-param: air-remax Tank decay
         (define w-medivac   0.13) ; pro-data: Medivac bio support share
         (define w-viking    (cond
-                              [(or (>= enemy-cap-air 1) (>= enemy-colossi 1)) 0.26]
-                              [(>= enemy-air 2) 0.18]
-                              [(eq? enemy-race 'Terran) 0.08]
-                              [else 0.0]))
-        (define w-ghost0    (if (or (and (memq enemy-race '(Protoss Zerg))
-                                         (memq phase '(mid-game late-game))
-                                         (or (memq 'ghost eff-primary) (memq 'ghost eff-secondary)))
-                                    (>= enemy-ht-cnt 2))
-                                0.10
-                                0.0))
+                              [(or (>= enemy-cap-air 1) (>= enemy-colossi 1)) 0.26] ; pro-data: anti-capital/Colossus Viking share
+                              [(>= enemy-air 2) 0.18] ; pro-data: anti-air Viking share
+                              [(eq? enemy-race 'Terran) 0.08] ; pro-data: TvT air control Viking share
+                              [else 0.0])) ; governor-param: zero baseline Viking share
+        (define w-ghost0    (cond
+                              [high-sustain-gnd? 0.20] ; physics: Ghost EMP strips 100 energy across clumped Transfuse/casters
+                              [sustain-gnd? 0.12] ; physics: Ghost EMP/Snipe vs sustained bio-caster ground
+                              [(or (and (memq enemy-race '(Protoss Zerg))
+                                        (memq phase '(mid-game late-game))
+                                        (or (memq 'ghost eff-primary) (memq 'ghost eff-secondary)))
+                                   (>= enemy-ht-cnt 2)) ; pro-data: >=2 High Templar Ghost counter trigger
+                               0.10] ; pro-data: mid/late Ghost counter share
+                              [else 0.0])) ; governor-param: zero baseline Ghost share
         (define w-ghost     (+ w-ghost0 (if (and ortho-remax-gnd? ga-ready?) 0.30 0.0)))
         (define w-thor      (if (and ortho-remax-gnd? arm-ready?) 0.30 0.0))
         (define w-raven     (if (or (> enemy-cloak 0) hidden-gas? turtle?) 0.07 0.0))
@@ -557,54 +677,61 @@
         (define air-t3-rdy? (or fb-ready? sg-ready?))
         (define w-stalker   (apply-matrix-prior 'stalker
                                                 (cond
-                                                  [(>= enemy-air 2) 0.40]
-                                                  [(eq? enemy-race 'Protoss) 0.30]
-                                                  [else 0.26])))
-        (define w-zealot    (apply-matrix-prior 'zealot (if (>= enemy-air 4) 0.08 0.22)))
+                                                  [pure-tempest3? 0.44] ; physics: Blink Stalkers gap-close under 10t Tempest ground range
+                                                  [(>= enemy-air 2) 0.40] ; pro-data: anti-air Stalker share
+                                                  [(eq? enemy-race 'Protoss) 0.30] ; pro-data: PvP Stalker core share
+                                                  [else 0.26]))) ; pro-data: baseline Stalker share
+        (define w-zealot    (if high-sustain-gnd?
+                                0.03 ; physics: melee Zealots kited on creep & out-healed by sustain casters
+                                (apply-matrix-prior 'zealot (if (>= enemy-air 4) 0.08 0.22)))) ; pro-data: Zealot share
         (define w-immortal  (apply-matrix-prior 'immortal
-                                                (if (or (>= enemy-armored 3) (eq? enemy-race 'Protoss) (eq? enemy-race 'Zerg))
-                                                    0.20
-                                                    0.12)))
+                                                (if (or sustain-gnd? (>= enemy-armored 3) (eq? enemy-race 'Protoss) (eq? enemy-race 'Zerg)) ; pro-data: anti-armored/sustain Immortal trigger
+                                                    0.22 ; pro-data: Immortal ranged anchor share
+                                                    0.12))) ; pro-data: baseline Immortal share
         ;; Decay Colossus weight heavily when >= 5 enemy Vikings are on the field (`4 -> 1` cap)
         (define w-colossus0
           (cond
-            [(>= enemy-vikings 5) 0.02]
-            [(and (>= enemy-bio-light 6) (<= enemy-cap-air 0)) 0.16]
-            [(memq 'colossus eff-primary) 0.12]
-            [else 0.04]))
+            [(>= enemy-vikings 5) 0.02] ; physics: >=5 Vikings snipe Colossi from 9t air range
+            [(and high-sustain-gnd? (<= enemy-cap-air 0)) 0.24] ; physics: 9t Extended Thermal Lance splash outranges 5t Queens
+            [(and (>= enemy-bio-light 6) (<= enemy-cap-air 0)) 0.16] ; pro-data: anti-light-bio Colossus share
+            [(memq 'colossus eff-primary) 0.12] ; pro-data: primary Colossus share
+            [else 0.04])) ; governor-param: baseline Colossus share
         (define w-colossus
           (cond
-            [(and ortho-remax-gnd? rbay-ready?) (+ w-colossus0 0.26)]
-            [(and ortho-remax-air? air-t3-rdy?) (* w-colossus0 0.35)]
+            [(and ortho-remax-gnd? rbay-ready?) (+ w-colossus0 0.26)] ; governor-param: ground-remax Colossus boost
+            [(and ortho-remax-air? air-t3-rdy?) (* w-colossus0 0.35)] ; governor-param: air-remax Colossus decay
             [else w-colossus0]))
         (define w-disruptor0
           (cond
-            [(and (eq? enemy-race 'Protoss) (memq phase '(mid-game late-game))) 0.16]
-            [(or (>= enemy-vikings 5) (memq 'disruptor eff-primary)) 0.12]
-            [(memq 'disruptor eff-secondary) 0.06]
-            [else 0.0]))
+            [(and (eq? enemy-race 'Protoss) (memq phase '(mid-game late-game))) 0.16] ; pro-data: PvP mid/late Disruptor share
+            [(or (>= enemy-vikings 5) (memq 'disruptor eff-primary)) 0.12] ; pro-data: anti-Viking/primary Disruptor share
+            [(memq 'disruptor eff-secondary) 0.06] ; pro-data: secondary Disruptor share
+            [else 0.0])) ; governor-param: zero baseline Disruptor share
         (define w-disruptor
           (cond
-            [(and ortho-remax-gnd? rbay-ready?) (+ w-disruptor0 0.22)]
-            [(and ortho-remax-air? air-t3-rdy?) (* w-disruptor0 0.35)]
+            [(and ortho-remax-gnd? rbay-ready?) (+ w-disruptor0 0.22)] ; governor-param: ground-remax Disruptor boost
+            [(and ortho-remax-air? air-t3-rdy?) (* w-disruptor0 0.35)] ; governor-param: air-remax Disruptor decay
             [else w-disruptor0]))
         (define w-ht0
           (cond
+            [(and high-sustain-gnd? (<= enemy-cap-air 0)) 0.18] ; physics: High Templar Feedback + Storm vs sustain casters
             [(or (memq 'high-templar eff-primary)
-                 (and (>= enemy-bio-light 8) (memq phase '(mid-game late-game))))
-             0.12]
-            [(memq 'high-templar eff-secondary) 0.07]
-            [else 0.0]))
-        (define w-ht (+ w-ht0 (if (and ortho-remax-gnd? ta-ready?) 0.18 0.0)))
-        (define w-dt (if (and ortho-remax-gnd? ds-ready?) 0.16 0.0))
+                 (and (>= enemy-bio-light 8) (memq phase '(mid-game late-game)))) ; pro-data: >=8 bio-light Storm trigger
+             0.12] ; pro-data: primary High Templar share
+            [(memq 'high-templar eff-secondary) 0.07] ; pro-data: secondary High Templar share
+            [else 0.0])) ; governor-param: zero baseline High Templar share
+        (define w-ht (+ w-ht0 (if (and ortho-remax-gnd? ta-ready?) 0.18 0.0))) ; governor-param: ground-remax HT boost
+        (define w-dt (if (and ortho-remax-gnd? ds-ready?) 0.16 0.0)) ; governor-param: ground-remax DT boost
         (define w-vr0 (cond
-                        [enemy-tempest-threat? 0.05]
-                        [(>= enemy-cap-air 1) 0.22]
-                        [else 0.0]))
+                        [pure-tempest3? 0.0] ; physics: Tempests deal 52 anti-Massive air dmg at 14t and shred Void Rays
+                        [enemy-tempest-threat? 0.05] ; pro-data: capped Void Ray share vs <3 Tempests
+                        [(>= enemy-cap-air 1) 0.22] ; pro-data: anti-capital-air Void Ray share
+                        [else 0.0])) ; governor-param: zero baseline Void Ray share
         (define w-void-ray
           (cond
-            [(and ortho-remax-air? sg-ready? (not fb-ready?)) (+ w-vr0 0.26)]
-            [(and ortho-remax-gnd? gnd-t3-rdy?) (* w-vr0 0.35)]
+            [(and pure-tempest3? (not ortho-remax-air?)) 0.0] ; physics: zero Void Ray weight vs >=3 pure Tempests
+            [(and ortho-remax-air? sg-ready? (not fb-ready?)) (+ w-vr0 0.26)] ; governor-param: pre-FB air-remax Void Ray boost
+            [(and ortho-remax-gnd? gnd-t3-rdy?) (* w-vr0 0.35)] ; governor-param: ground-remax Void Ray decay
             [else w-vr0]))
         (define w-car0      (if (or enemy-tempest-threat? (memq 'carrier eff-primary)) 0.20 0.0))
         (define w-carrier   (cond
@@ -622,12 +749,13 @@
               0.04
               0.0))
         (define w-archon0   (if (and (not enemy-tempest-threat?)
-                                     (or (memq 'archon eff-primary)
-                                         (>= enemy-ht-cnt 2)
-                                         (and (eq? enemy-race 'Protoss) (>= enemy-gw-or-ht 8))
-                                         (and (eq? enemy-race 'Protoss) (>= frame (SC2-SECONDS->FRAMES 360.0)))))
-                                0.12
-                                0.0))
+                                     (or high-sustain-gnd?
+                                         (memq 'archon eff-primary)
+                                         (>= enemy-ht-cnt 2) ; pro-data: >=2 High Templar Archon counter trigger
+                                         (and (eq? enemy-race 'Protoss) (>= enemy-gw-or-ht 8)) ; pro-data: >=8 PvP Gateway/HT Archon trigger
+                                         (and (eq? enemy-race 'Protoss) (>= frame (SC2-SECONDS->FRAMES 360.0))))) ; pro-data: >=6:00 PvP Archon window
+                                (if high-sustain-gnd? 0.16 0.12) ; physics: Archon 35 biological splash vs Queens/casters
+                                0.0)) ; governor-param: zero baseline Archon share
         (define w-archon    (+ w-archon0 (if (and ortho-remax-gnd? (or ta-ready? ds-ready?)) 0.24 0.0)))
         (define w-observer  (if (or (> enemy-cloak 0) hidden-gas?) 0.06 0.03))
         (define w-prism     0.04)
@@ -668,44 +796,49 @@
                               [(and ortho-remax-gnd? gnd-t3-rdy?) (* w-corr0 0.35)]
                               [else w-corr0]))
         (define w-muta      (if (and ortho-remax-air? sp-ready? (not gs-ready?)) 0.28 0.0))
-        (define w-hydra     (max (if (and ortho-remax-gnd? ld-ready?) 0.14 0.0)
+        (define hd-ready?   (> (safe-ht-count ready-bldg-counts 'hydralisk-den) 0)) ; physics: ready Hydralisk Den check
+        (define w-hydra     (max (if (and ortho-remax-gnd? ld-ready?) 0.14 0.0) ; governor-param: ground-remax Hydra floor
+                                 (if sustain-gnd? (if high-sustain-gnd? 0.34 0.28) 0.0) ; physics: 6t Hydralisk high-DPS ranged core + Lurker feedstock
                                  (apply-matrix-prior 'hydralisk
                                                      (cond
-                                                       [(>= enemy-air 2) 0.30]
-                                                       [(eq? enemy-race 'Protoss) 0.22]
-                                                       [(memq phase '(mid-game late-game)) 0.16]
-                                                       [else 0.08]))))
+                                                       [(>= enemy-air 2) 0.30] ; pro-data: anti-air Hydralisk share
+                                                       [(eq? enemy-race 'Protoss) 0.22] ; pro-data: ZvP Hydralisk share
+                                                       [(memq phase '(mid-game late-game)) 0.16] ; pro-data: mid/late Hydralisk share
+                                                       [else 0.08])))) ; pro-data: baseline Hydralisk share
         ;; General Roach weight derived from Pro phase/situation tables (eliminates blind 0.28 Roach in ZvT vs Bio!)
         (define w-roach
           (cond
-            [(>= enemy-cap-air 2) 0.0]
-            [(memq 'roach eff-traps) 0.0]
-            [(memq 'roach eff-primary) 0.22]
-            [(or (memq 'roach eff-secondary) (>= enemy-tanks 2)) 0.12]
-            [else 0.0]))
+            [(>= enemy-cap-air 2) 0.0] ; physics: Roaches cannot shoot air
+            [(and high-sustain-gnd? hd-ready?) 0.0] ; pro-data: stop Roach trickle once HydraDen ready vs >=8 Queens/casters
+            [high-sustain-gnd? 0.05] ; governor-param: minimal early Roach buffer before HydraDen vs high-sustain ground
+            [(memq 'roach eff-traps) 0.0] ; pro-data: situational trap suppression
+            [(memq 'roach eff-primary) 0.22] ; pro-data: primary Roach share
+            [(or (memq 'roach eff-secondary) (>= enemy-tanks 2)) 0.12] ; pro-data: secondary/anti-Tank Roach share
+            [else 0.0])) ; governor-param: zero baseline Roach share
         (define w-ravager0
           (cond
-            [(or (>= enemy-tanks 2) turtle? (memq 'ravager eff-primary)) 0.18] ; pro-data: Ravager primary share
+            [(or (>= enemy-tanks 2) sustain-gnd? turtle? (memq 'ravager eff-primary)) 0.18] ; pro-data: Ravager Corrosive Bile primary share
             [(memq 'ravager eff-secondary) 0.10] ; pro-data: Ravager secondary share
             [else 0.0])) ; governor-param: zero baseline Ravager share
         (define w-zergling
-          (apply-matrix-prior 'zergling (if (>= enemy-cap-air 2) 0.06 0.24)))
+          (apply-matrix-prior 'zergling (if (or (>= enemy-cap-air 2) high-sustain-gnd?) 0.06 0.24))) ; pro-data: Zergling share
         (define w-baneling
           (cond
-            [(and (>= enemy-bio-light 6) (<= enemy-cap-air 0)) 0.18]
-            [(memq 'baneling eff-primary) 0.14]
-            [(memq 'baneling eff-secondary) 0.08]
-            [else 0.0]))
+            [(and (>= enemy-bio-light 6) (<= enemy-cap-air 0)) 0.18] ; pro-data: >=6 Light bio Baneling share
+            [(memq 'baneling eff-primary) 0.14] ; pro-data: primary Baneling share
+            [(memq 'baneling eff-secondary) 0.08] ; pro-data: secondary Baneling share
+            [else 0.0])) ; governor-param: zero baseline Baneling share
         (define w-lurker0
           (cond
-            [(>= enemy-cap-air 2) 0.0]
+            [(>= enemy-cap-air 2) 0.0] ; physics: Lurkers cannot shoot air
+            [(and sustain-gnd? (< enemy-cap-air 2)) (if high-sustain-gnd? 0.28 0.20)] ; physics: 9-10t 20-dmg linear AoE spines outrange 5t Queens
             [(or (memq 'lurker eff-primary)
-                 (and (memq phase '(mid-game late-game)) (>= enemy-armored 4) (not (eq? enemy-race 'Terran))))
-             0.16]
+                 (and (memq phase '(mid-game late-game)) (>= enemy-armored 4) (not (eq? enemy-race 'Terran)))) ; pro-data: >=4 armored mid/late Lurker trigger
+             0.16] ; pro-data: primary Lurker share
             [(or (memq 'lurker eff-secondary)
-                 (and zerg-anti-siege-t3? (<= enemy-cap-air 0)))
-             0.10]
-            [else 0.0]))
+                 (and zerg-anti-siege-t3? (<= enemy-cap-air 0))) ; pro-data: anti-siege Lurker trigger
+             0.10] ; pro-data: secondary Lurker share
+            [else 0.0])) ; governor-param: zero baseline Lurker share
         (define w-lurker
           (cond
             [(and ortho-remax-gnd? ld-ready?) (+ w-lurker0 0.28)]
@@ -797,7 +930,10 @@
       (if (or (want? 'carrier 0.08) (want? 'tempest 0.08) (want? 'mothership 0.02))
           '(fleet-beacon)
           '())
-      (if (or (want? 'archon 0.08) (want? 'high-templar 0.06))
+      (if (and (want? 'stalker 0.30) (or (want? 'tempest 0.08) (want? 'carrier 0.08))) ; pro-data: Blink Stalker gap-close root vs capital/kiter air
+          '(twilight-council)
+          '())
+      (if (or (want? 'archon 0.08) (want? 'high-templar 0.06)) ; pro-data: Templar splash tech root threshold
           '(twilight-council templar-archive)
           '())
       (if (want? 'dark-templar 0.06)
@@ -2594,12 +2730,15 @@
                       (unit-count-equivalent enemy-u-counts 'corruptor))
                    0)))
           (if armored-air?
-              (if (and enemy-cap-air?
-                       (> (bldg-count-equivalent ready-bldg-counts 'fleet-beacon) 0)
-                       (>= (unit-count-equivalent unit-counts 'void-ray) 3))
-                  (add-goal-spec! 'tempest 'army-production 'train 8 545.0 'protoss-aa-response)
-                  (add-goal-spec! 'void-ray 'army-production 'train 8 540.0 'protoss-aa-response))
-              (add-goal-spec! 'phoenix 'army-production 'train 6 540.0 'protoss-aa-response)))))
+              (cond
+                [(and enemy-cap-air?
+                      (> (bldg-count-equivalent ready-bldg-counts 'fleet-beacon) 0) ; physics: ready Fleet Beacon for Tempests
+                      (or (>= (unit-count-equivalent unit-counts 'void-ray) 3) ; pro-data: >=3 Void Rays transition to Tempests
+                          (enemy-pure-outranging-kiter-air? enemy-u-counts 2))) ; physics: skip Void Rays directly to Tempests vs pure Tempests
+                 (add-goal-spec! 'tempest 'army-production 'train 8 545.0 'protoss-aa-response)] ; pro-data: 8 Tempests counter-fleet target
+                [(not (enemy-pure-outranging-kiter-air? enemy-u-counts 3)) ; physics: >=3 pure Tempests shred Massive Void Rays at 14t
+                 (add-goal-spec! 'void-ray 'army-production 'train 8 540.0 'protoss-aa-response)]) ; pro-data: 8 Void Rays vs armored air
+              (add-goal-spec! 'phoenix 'army-production 'train 6 540.0 'protoss-aa-response))))) ; pro-data: 6 Phoenixes vs light air
 
     ;; Post-hold 3rd-base rebound + Zerg Pro 3rd Hatchery timing
     (define synth-post-hold-3rd?
@@ -2918,15 +3057,20 @@
                 (and (not eff-req-aa?) (= air-combat-cnt 0))))
           (not eff-req-aa?)))
 
-    (define terran-need-ghost? (terran-enemy-needs-ghost? enemy-u-counts))
+    (define plan-sustain-gnd? (enemy-sustained-bio-caster-ground? enemy-u-counts))
+    (define plan-high-sustain-gnd? (enemy-high-sustain-ground-mass? enemy-u-counts))
+    (define terran-need-ghost? (or (terran-enemy-needs-ghost? enemy-u-counts) plan-high-sustain-gnd?))
     (define terran-need-lib? (terran-enemy-needs-liberator? enemy-u-counts))
     (define desired-rax-tl
-      (terran-desired-barracks-techlabs race enemy-race (bldg-count-equivalent total-bldg-counts 'barracks)))
+      (max (if plan-high-sustain-gnd? 1 0) ; physics: >=1 Barracks TechLab required to train EMP Ghosts
+           (terran-desired-barracks-techlabs race enemy-race (bldg-count-equivalent total-bldg-counts 'barracks))))
     (define desired-factories
       (terran-effective-desired-factories
        race enemy-race active-bases effective-phase-supply ready-bldg-counts enemy-u-counts gas))
     (define desired-ghosts
-      (terran-desired-ghost-cap active-bases supply-used enemy-race enemy-u-counts))
+      (terran-anti-sustain-ghost-target
+       enemy-u-counts
+       (terran-desired-ghost-cap active-bases supply-used enemy-race enemy-u-counts)))
     (define desired-libs
       (terran-desired-liberator-cap active-bases enemy-u-counts))
 
@@ -2984,12 +3128,30 @@
                         'proactive-baneling-morph))
       (define cur-hydras (unit-count-equivalent unit-counts 'hydralisk))
       (define cur-lurkers (unit-count-equivalent unit-counts 'lurker))
-      (when (and (> (bldg-count-equivalent ready-bldg-counts 'lurker-den) 0)
-                 (>= cur-hydras 2)
-                 (< cur-lurkers 10))
-        (add-goal-spec! 'lurker 'army-production 'morph 10
-                        (if (< cur-lurkers 4) 476.0 456.0)
+      (when (and (> (bldg-count-equivalent ready-bldg-counts 'lurker-den) 0) ; physics: ready Lurker Den morph prereq
+                 (>= cur-hydras 2) ; pro-data: >=2 Hydralisks morph feedstock
+                 (< cur-lurkers 10)) ; pro-data: 10-Lurker mid/late pack cap
+        (add-goal-spec! 'lurker 'army-production 'morph 10 ; pro-data: 10-Lurker target
+                        (if (< cur-lurkers 4) 476.0 456.0) ; governor-param: first-4 Lurker morph boost
                         'proactive-lurker-morph))
+      (when (and plan-sustain-gnd? (not enemy-cap-air?))
+        (when (and (>= active-bases 2) ; pro-data: >=2 bases before Lair escalation
+                   (> (bldg-count-equivalent ready-bldg-counts 'spawning-pool) 0) ; physics: Spawning Pool Lair prereq
+                   (= (bldg-count-equivalent total-bldg-counts 'lair) 0) ; physics: unstarted Lair
+                   (= (bldg-count-equivalent total-bldg-counts 'hive) 0)) ; physics: unstarted Hive
+          (add-goal-spec! 'lair 'tech-infrastructure 'morph 1 524.0 'anti-sustain-ground)) ; governor-param: Lair unlock vs sustain ground
+        (when has-lair-or-hive-ready?
+          (when (= (bldg-count-equivalent total-bldg-counts 'hydralisk-den) 0) ; physics: singleton Hydralisk Den check
+            (add-goal-spec! 'hydralisk-den 'tech-infrastructure 'build 1 528.0 'anti-sustain-ground)) ; governor-param: HydraDen unlock vs sustain ground
+          (when (> (bldg-count-equivalent ready-bldg-counts 'hydralisk-den) 0) ; physics: ready Hydralisk Den check
+            (add-goal-spec! 'hydralisk 'army-production 'train 16 522.0 'anti-sustain-ground) ; pro-data: 16 Hydralisks ranged DPS + Lurker feedstock
+            (when (= (bldg-count-equivalent total-bldg-counts 'lurker-den) 0) ; physics: singleton Lurker Den check
+              (add-goal-spec! 'lurker-den 'tech-infrastructure 'build 1 532.0 'anti-sustain-ground))) ; governor-param: LurkerDen 9-10t spine unlock
+          (when (and (> (bldg-count-equivalent ready-bldg-counts 'lurker-den) 0) (>= cur-hydras 1)) ; physics: >=1 Hydralisk morph source
+            (add-goal-spec! 'lurker 'army-production 'morph 10 538.0 'anti-sustain-ground))) ; physics: 9-10t 20-dmg linear AoE spines outrange 5t Queens
+        (when (and (> (bldg-count-equivalent ready-bldg-counts 'roach-warren) 0) ; physics: ready Roach Warren check
+                   (>= (unit-count-equivalent unit-counts 'roach) 2)) ; pro-data: >=2 Roaches morph source
+          (add-goal-spec! 'ravager 'army-production 'morph 6 520.0 'anti-sustain-ground))) ; physics: Corrosive Bile breaks clumped Transfuse ground
       ;; Proactive Zerg burrow (delayed per Loop 64 A3 Graph 14 past 7:00/Glial unless Lurker/Infestor),
       ;; tunneling-claws, and centrifical-hooks timings.
       (define has-t3-hive-tech?
@@ -3418,45 +3580,55 @@
         (or (> dyn-enemy-ht-archon-cnt 0)
             (> (bldg-count-equivalent enemy-b-counts 'templar-archive) 0)))
       (define dyn-ht-archon-ghost-need?
-        (or (>= dyn-enemy-ht-archon-cnt 4)
-            (and (>= (unit-count-equivalent enemy-u-counts 'high-templar) 2)
-                 (> (bldg-count-equivalent enemy-b-counts 'templar-archive) 0))))
+        (or plan-high-sustain-gnd?
+            (>= dyn-enemy-ht-archon-cnt 4) ; pro-data: >=4 HT/Archon urgent Ghost EMP trigger
+            (and (>= (unit-count-equivalent enemy-u-counts 'high-templar) 2) ; pro-data: >=2 High Templar + TA trigger
+                 (> (bldg-count-equivalent enemy-b-counts 'templar-archive) 0)))) ; physics: scouted Templar Archive
       (define dyn-tvz-late-ghost-target?
         (and (eq? enemy-race 'Zerg)
-             (>= frame (SC2-SECONDS->FRAMES PRO-TVZ-GHOST-ACADEMY-SEC))
-             (or (>= active-bases 3) (>= army-supply 34))
-             (or (> plan-believed-opp-army 24.0)
-                 (> (bldg-count-equivalent enemy-b-counts 'hive) 0)
-                 (> (bldg-count-equivalent enemy-b-counts 'infestation-pit) 0)
-                 (> (bldg-count-equivalent enemy-b-counts 'lurker-den) 0)
-                 (> (unit-count-equivalent enemy-u-counts 'lurker) 0)
-                 (> (unit-count-equivalent enemy-u-counts 'infestor) 0)
-                 (> (unit-count-equivalent enemy-u-counts 'viper) 0)
-                 (> (unit-count-equivalent enemy-u-counts 'ultralisk) 0)
-                 (> (unit-count-equivalent enemy-u-counts 'brood-lord) 0))))
+             (or plan-high-sustain-gnd?
+                 (and (>= frame (SC2-SECONDS->FRAMES PRO-TVZ-GHOST-ACADEMY-SEC))
+                      (or (>= active-bases 3) (>= army-supply 34)) ; pro-data: 3-base or 34-army late TvZ Ghost floor
+                      (or (> plan-believed-opp-army 24.0) ; pro-data: >24 enemy army supply late TvZ check
+                          (> (bldg-count-equivalent enemy-b-counts 'hive) 0) ; physics: Hive tech
+                          (> (bldg-count-equivalent enemy-b-counts 'infestation-pit) 0) ; physics: Infestation Pit tech
+                          (> (bldg-count-equivalent enemy-b-counts 'lurker-den) 0) ; physics: Lurker Den tech
+                          (> (unit-count-equivalent enemy-u-counts 'lurker) 0) ; physics: Lurker unit
+                          (> (unit-count-equivalent enemy-u-counts 'infestor) 0) ; physics: Infestor caster
+                          (> (unit-count-equivalent enemy-u-counts 'viper) 0) ; physics: Viper caster
+                          (> (unit-count-equivalent enemy-u-counts 'ultralisk) 0) ; physics: Ultralisk T3
+                          (> (unit-count-equivalent enemy-u-counts 'brood-lord) 0)))))) ; physics: Brood Lord T3
       (when (if (eq? enemy-race 'Zerg)
                 dyn-tvz-late-ghost-target?
-                (and (or (>= active-bases 3)
-                         (>= frame (SC2-SECONDS->FRAMES 420.0))
+                (and (or (>= active-bases 3) ; pro-data: 3-base Ghost Academy window
+                         plan-high-sustain-gnd?
+                         (>= frame (SC2-SECONDS->FRAMES 420.0)) ; pro-data: 7:00 Ghost Academy fallback
                          dyn-scouted-ht-archon-or-ta?)
                      (or terran-need-ghost? dyn-ht-archon-ghost-need?)))
-        (add-goal-spec! 'ghost-academy 'tech-infrastructure 'build 1
+        (add-goal-spec! 'ghost-academy 'tech-infrastructure 'build 1 ; physics: singleton Ghost Academy
                         (cond
-                          [dyn-ht-archon-ghost-need? 520.0]
-                          [(>= active-bases 2) 478.0]
-                          [else 474.0])
+                          [dyn-ht-archon-ghost-need? 524.0] ; governor-param: urgent Ghost Academy EMP unlock
+                          [(>= active-bases 2) 478.0] ; governor-param: 2+ base Ghost Academy priority
+                          [else 474.0]) ; governor-param: 1-base Ghost Academy fallback
                         't3-ghost-counter))
+      (when (and plan-high-sustain-gnd?
+                 (> (bldg-count-equivalent ready-bldg-counts 'barracks) 0) ; physics: ready Barracks addon parent
+                 (= (bldg-count-equivalent total-bldg-counts 'barracks-techlab) 0) ; physics: missing Barracks TechLab for Ghosts
+                 (not (facility-addon-slot-occupied? 'barracks-techlab ready-bldg-counts total-bldg-counts #:min-ready-floor 1))) ; physics: open addon slot
+        (add-goal-spec! 'barracks-techlab 'tech-infrastructure 'addon 1 518.0 't3-ghost-counter)) ; governor-param: TechLab unlock for EMP Ghosts
+      (when (and plan-high-sustain-gnd? (> (bldg-count-equivalent ready-bldg-counts 'factory-techlab) 0)) ; physics: ready Factory TechLab for Tanks
+        (add-goal-spec! 'siege-tank 'army-production 'train 8 526.0 'anti-sustain-ground)) ; physics: 13t Siege Tank splash outranges 5t Queens
       (define eff-desired-ghosts
         (if dyn-ht-archon-ghost-need?
-            (max desired-ghosts (min 10 (max 4 (inexact->exact (ceiling (* 0.5 dyn-enemy-ht-archon-cnt))))))
+            (max desired-ghosts (min 10 (max 4 (inexact->exact (ceiling (* 0.5 dyn-enemy-ht-archon-cnt)))))) ; pro-data: 4..10 Ghosts vs psionic/sustain casters
             desired-ghosts))
-      (when (and (> (bldg-count-equivalent ready-bldg-counts 'ghost-academy) 0)
+      (when (and (> (bldg-count-equivalent ready-bldg-counts 'ghost-academy) 0) ; physics: ready Ghost Academy prereq
                  (< (unit-count-equivalent unit-counts 'ghost) eff-desired-ghosts))
         (add-goal-spec! 'ghost 'army-production 'train eff-desired-ghosts
                         (cond
-                          [dyn-ht-archon-ghost-need? 515.0]
-                          [terran-need-ghost? 480.0]
-                          [else 465.0])
+                          [dyn-ht-archon-ghost-need? 522.0] ; governor-param: urgent Ghost EMP priority
+                          [terran-need-ghost? 480.0] ; governor-param: standard Ghost counter priority
+                          [else 465.0]) ; governor-param: proactive Ghost priority
                         't3-ghost-counter))
       (when (and (>= active-bases 3)
                  terran-need-lib?
@@ -3758,14 +3930,43 @@
                  (< (unit-count-equivalent unit-counts 'oracle) 1))
         (add-goal-spec! 'oracle 'army-production 'train 1
                         466.0 'proactive-oracle-harass))
+      (when (and plan-high-sustain-gnd? (not enemy-cap-air?) (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)) ; physics: CyberCore prereq
+        (when (= (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0) ; physics: singleton first Robo check
+          (add-goal-spec! 'robotics-facility 'tech-infrastructure 'build 1 522.0 'anti-sustain-ground)) ; governor-param: Robo unlock vs sustain ground
+        (when (> (bldg-count-equivalent ready-bldg-counts 'robotics-facility) 0) ; physics: ready Robotics Facility check
+          (add-goal-spec! 'immortal 'army-production 'train 6 520.0 'anti-sustain-ground) ; pro-data: 6 Immortals ranged DPS vs Queens/Roaches
+          (when (= (bldg-count-equivalent total-bldg-counts 'robotics-bay) 0) ; physics: singleton Robotics Bay check
+            (add-goal-spec! 'robotics-bay 'tech-infrastructure 'build 1 528.0 'anti-sustain-ground))) ; governor-param: RoboBay unlock for 9t Colossi
+        (when (> (bldg-count-equivalent ready-bldg-counts 'robotics-bay) 0) ; physics: ready Robotics Bay check
+          (add-goal-spec! 'colossus 'army-production 'train 4 534.0 'anti-sustain-ground) ; physics: 4 Colossi 9t splash > 5t Queens
+          (when (>= (unit-count-equivalent unit-counts 'colossus) 1) ; physics: >=1 Colossus on field for range upgrade
+            (add-goal-spec! 'extended-thermal-lance 'tech-infrastructure 'research 1 536.0 'anti-sustain-ground))) ; physics: +2t range -> 9t Colossus splash
+        (when (= (bldg-count-equivalent total-bldg-counts 'twilight-council) 0) ; physics: singleton Twilight Council check
+          (add-goal-spec! 'twilight-council 'tech-infrastructure 'build 1 518.0 'anti-sustain-ground)) ; governor-param: Twilight unlock for Templar Archive
+        (when (and (> (bldg-count-equivalent ready-bldg-counts 'twilight-council) 0) ; physics: ready Twilight Council check
+                   (= (bldg-count-equivalent total-bldg-counts 'templar-archive) 0)) ; physics: singleton Templar Archive check
+          (add-goal-spec! 'templar-archive 'tech-infrastructure 'build 1 524.0 'anti-sustain-ground)) ; governor-param: Templar Archive Feedback+Archon unlock
+        (when (> (bldg-count-equivalent ready-bldg-counts 'templar-archive) 0) ; physics: ready Templar Archive check
+          (add-goal-spec! 'high-templar 'army-production 'train 6 526.0 'anti-sustain-ground) ; physics: Feedback strips Transfuse energy
+          (when (>= (unit-count-equivalent unit-counts 'high-templar) 2) ; physics: 2 High Templar morph into 1 Archon
+            (add-goal-spec! 'archon 'army-production 'morph 4 530.0 'anti-sustain-ground)))) ; physics: Archon 35 biological splash
       (when enemy-cap-air?
-        (add-goal-spec! 'stalker 'army-production 'train 12 494.0 'anti-capital-air)
-        (add-goal-spec! 'stargate 'tech-infrastructure 'build (if (>= active-bases 2) 2 1) 495.0 'anti-capital-air)
-        (when (> (bldg-count-equivalent ready-bldg-counts 'stargate) 0)
-          (add-goal-spec! 'void-ray 'army-production 'train 8 495.0 'anti-capital-air)
-          (add-goal-spec! 'fleet-beacon 'tech-infrastructure 'build 1 496.0 'anti-capital-air))
-        (when (> (bldg-count-equivalent ready-bldg-counts 'fleet-beacon) 0)
-          (add-goal-spec! 'tempest 'army-production 'train 10 498.0 'anti-capital-air)))
+        (define pure-tempest-kiter? (enemy-pure-outranging-kiter-air? enemy-u-counts 1)) ; physics: pure Tempest kiter air check
+        (define pure-tempest3-plan? (enemy-pure-outranging-kiter-air? enemy-u-counts 3)) ; pro-data: >=3 pure Tempests shred Void Rays
+        (add-goal-spec! 'stalker 'army-production 'train (if pure-tempest-kiter? 16 12) 494.0 'anti-capital-air) ; pro-data: Blink Stalker target vs cap air
+        (when (and pure-tempest-kiter?
+                   (> (bldg-count-equivalent total-bldg-counts 'stargate) 0) ; physics: Stargate #1 started before Twilight Council
+                   (= (bldg-count-equivalent total-bldg-counts 'twilight-council) 0)) ; physics: unstarted Twilight Council
+          (add-goal-spec! 'twilight-council 'tech-infrastructure 'build 1 502.0 'anti-capital-air)) ; governor-param: Blink prereq vs pure Tempests
+        (add-goal-spec! 'stargate 'tech-infrastructure 'build (if (>= active-bases 2) 2 1) 495.0 'anti-capital-air) ; pro-data: 1-2 Stargate anti-cap-air scaling
+        (when (> (bldg-count-equivalent ready-bldg-counts 'stargate) 0) ; physics: ready Stargate check
+          (unless pure-tempest3-plan?
+            (add-goal-spec! 'void-ray 'army-production 'train 8 495.0 'anti-capital-air)) ; pro-data: 8 Void Rays vs non-Tempest capital air
+          (when (or (not pure-tempest-kiter?)
+                    (and (>= active-bases 3) (>= (unit-count-equivalent unit-counts 'stalker) 12))) ; pro-data: 3b + 12 Stalkers before FleetBeacon vs pure Tempests
+            (add-goal-spec! 'fleet-beacon 'tech-infrastructure 'build 1 496.0 'anti-capital-air))) ; governor-param: Fleet Beacon unlock
+        (when (> (bldg-count-equivalent ready-bldg-counts 'fleet-beacon) 0) ; physics: ready Fleet Beacon check
+          (add-goal-spec! 'tempest 'army-production 'train 10 498.0 'anti-capital-air))) ; pro-data: 10 Tempests counter-fleet target
       (define plan-has-protoss-mid-tech?
         (or (> (bldg-count-equivalent total-bldg-counts 'robotics-facility) 0)
             (> (bldg-count-equivalent total-bldg-counts 'twilight-council) 0)
@@ -4527,20 +4728,25 @@
          (when (> (bldg-count-equivalent ready-bldg-counts 'engineering-bay) 0)
            (add-goal-spec! 'missile-turret 'intel-recon 'build (max 1 active-bases) 495.0 'opp-cap-air-override))]
         [else
-         (define protoss-stalkers-ready? (>= (unit-count-equivalent unit-counts 'stalker) 6))
-         (when (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0)
-           (add-goal-spec! 'stargate 'tech-infrastructure 'build (if (>= active-bases 2) 2 1) 504.0 'opp-cap-air-override)
-           (add-goal-spec! 'stalker 'army-production 'train 14 498.0 'opp-cap-air-override)
-           (add-goal-spec! 'shield-battery 'survival-supply 'build (min 4 (max 1 active-bases)) 492.0 'opp-cap-air-override))
-         (when (and protoss-stalkers-ready?
-                    (> (bldg-count-equivalent ready-bldg-counts 'twilight-council) 0)
-                    (> (bldg-count-equivalent total-bldg-counts 'stargate) 0)
-                    (not (sc2-tech-already-satisfied? 'blink total-bldg-counts researched-upgrades pending-upgrades 1)))
-           (add-goal-spec! 'blink 'tech-infrastructure 'research 1 512.0 'opp-cap-air-override))
-         (when (> (bldg-count-equivalent ready-bldg-counts 'stargate) 0)
-           (add-goal-spec! 'void-ray 'army-production 'train 8 508.0 'opp-cap-air-override)
-           (add-goal-spec! 'fleet-beacon 'tech-infrastructure 'build 1
-                           (if protoss-stalkers-ready? 510.0 506.0) 'opp-cap-air-override))
+         (define protoss-stalkers-ready? (>= (unit-count-equivalent unit-counts 'stalker) 6)) ; pro-data: >=6 Stalkers anti-air core floor
+         (define opp-pure-tempest? (enemy-pure-outranging-kiter-air? enemy-u-counts 1)) ; physics: pure Tempest kiter check
+         (define opp-pure-tempest3? (enemy-pure-outranging-kiter-air? enemy-u-counts 3)) ; pro-data: >=3 pure Tempests shred Void Rays
+         (when (> (bldg-count-equivalent ready-bldg-counts 'cybernetics-core) 0) ; physics: ready Cybernetics Core check
+           (add-goal-spec! 'stargate 'tech-infrastructure 'build (if (>= active-bases 2) 2 1) 504.0 'opp-cap-air-override) ; pro-data: 1-2 Stargates vs cap air
+           (add-goal-spec! 'stalker 'army-production 'train 14 498.0 'opp-cap-air-override) ; pro-data: 14 Stalkers vs cap air
+           (add-goal-spec! 'shield-battery 'survival-supply 'build (min 4 (max 1 active-bases)) 492.0 'opp-cap-air-override)) ; pro-data: 1..4 Batteries
+         (when (and (or protoss-stalkers-ready? opp-pure-tempest?)
+                    (> (bldg-count-equivalent ready-bldg-counts 'twilight-council) 0) ; physics: ready Twilight Council check
+                    (> (bldg-count-equivalent total-bldg-counts 'stargate) 0) ; physics: Stargate #1 started before Blink
+                    (not (sc2-tech-already-satisfied? 'blink total-bldg-counts researched-upgrades pending-upgrades 1))) ; physics: singleton Blink upgrade
+           (add-goal-spec! 'blink 'tech-infrastructure 'research 1 516.0 'opp-cap-air-override)) ; governor-param: Blink priority above FleetBeacon
+         (when (> (bldg-count-equivalent ready-bldg-counts 'stargate) 0) ; physics: ready Stargate check
+           (unless opp-pure-tempest3?
+             (add-goal-spec! 'void-ray 'army-production 'train 8 508.0 'opp-cap-air-override)) ; pro-data: 8 Void Rays vs non-Tempest cap air
+           (when (or (not opp-pure-tempest?)
+                     (and (>= active-bases 3) (>= (unit-count-equivalent unit-counts 'stalker) 12))) ; pro-data: 3b + 12 Stalkers before FleetBeacon vs pure Tempests
+             (add-goal-spec! 'fleet-beacon 'tech-infrastructure 'build 1 ; physics: singleton Fleet Beacon
+                             (if protoss-stalkers-ready? 510.0 506.0) 'opp-cap-air-override))) ; governor-param: FleetBeacon priority
          (when (> (bldg-count-equivalent ready-bldg-counts 'fleet-beacon) 0)
            (add-goal-spec! 'carrier 'army-production 'train 6 516.0 'opp-cap-air-override)
            (add-goal-spec! 'tempest 'army-production 'train 10 514.0 'opp-cap-air-override))

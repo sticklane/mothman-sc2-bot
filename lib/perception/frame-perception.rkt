@@ -163,18 +163,19 @@
 (define FLAG-CAMP-BLDG          #x04000000) ;; pad-camping TH or static defense bldg
 (define FLAG-DROP-THREAT        #x08000000) ;; medivac/warp-prism/dropperlord/nydus
 (define FLAG-ENEMY-PROD-BLDG    #x10000000) ;; enemy production/unit-tech buildings
-(define FLAG-COMBAT-EXCLUDED    #x20000000) ;; combat-unit-excluded-sym? (workers/scouts/transports/queens)
+(define FLAG-COMBAT-EXCLUDED    #x20000000) ;; workers/scouts/transports/dummies
 (define FLAG-CREEP-TUMOR        #x40000000) ;; creep-tumor* (excluded from offensive cloak threat)
 (define FLAG-CASTER-NONQUEEN    #x80000000) ;; infestor/viper/ht/archon/lurker/brood-lord
 (define FLAG-HALLUCINATION    #x0100000000) ;; per-instance dynamic flag set on fp-entry
 (define FLAG-IN-PROGRESS      #x0200000000) ;; per-instance dynamic flag for incomplete ally units
+(define FLAG-ALLY-BASE-SUPPORT #x0400000000) ; sc2-constant: ally base-support unit excluded from offensive army count
 
 ;; Combined masks for single-instruction spatial query checks
 (define MASK-ENEMY-COMBAT-EXCL     (fxior FLAG-COMBAT-EXCLUDED FLAG-HALLUCINATION))
-(define MASK-ALLY-DONE-COMBAT-EXCL (fxior FLAG-COMBAT-EXCLUDED FLAG-HALLUCINATION FLAG-IN-PROGRESS))
+(define MASK-ALLY-DONE-COMBAT-EXCL (fxior FLAG-COMBAT-EXCLUDED FLAG-ALLY-BASE-SUPPORT FLAG-HALLUCINATION FLAG-IN-PROGRESS))
 (define MASK-HOSTILE-COMBAT-EXCL   (fxior FLAG-COMBAT-EXCLUDED FLAG-HALLUCINATION FLAG-UNTARGETABLE))
 (define MASK-WEAPON-ATK-EXCL       (fxior FLAG-UNTARGETABLE FLAG-NON-COMBAT-SCOUT FLAG-NO-WEAPON))
-(define MASK-ENEMY-SUP-EXCL        (fxior FLAG-UNTARGETABLE FLAG-NON-COMBAT-SCOUT FLAG-COMBAT-EXCLUDED))
+(define MASK-ENEMY-SUP-EXCL        (fxior FLAG-UNTARGETABLE FLAG-NON-COMBAT-SCOUT FLAG-COMBAT-EXCLUDED FLAG-HALLUCINATION))
 
 (struct fp-sym-meta (canon flags sup val))
 
@@ -373,10 +374,12 @@
       (hasheq 'barracks #t 'factory #t 'starport #t
               'gateway #t 'warp-gate #t 'robotics-facility #t 'stargate #t
               'roach-warren #t 'hydralisk-den #t 'baneling-nest #t 'spire #t 'greater-spire #t))
+    (define ally-base-support-s
+      (hasheq 'queen #t 'queen-burrowed #t))
     (define combat-excluded-s
       (hasheq 'drone #t 'probe #t 'scv #t 'drone-burrowed #t 'mule #t
               'overlord #t 'overseer #t 'overseer-siege-mode #t 'overlord-transport #t
-              'queen #t 'queen-burrowed #t 'observer #t 'observer-siege-mode #t
+              'observer #t 'observer-siege-mode #t
               'warp-prism #t 'warp-prism-phasing #t 'medivac #t
               'larva #t 'egg #t 'cocoon #t 'overlord-cocoon #t 'transport-overlord-cocoon #t
               'baneling-cocoon #t 'ravager-cocoon #t 'brood-lord-cocoon #t 'lurker-egg #t
@@ -479,7 +482,8 @@
                (if (hash-ref camp-bldg-s canon #f) FLAG-CAMP-BLDG 0)
                (if (hash-ref drop-threat-s canon #f) FLAG-DROP-THREAT 0)
                (if (hash-ref enemy-prod-bldg-s canon #f) FLAG-ENEMY-PROD-BLDG 0)
-               (if (hash-ref combat-excluded-s canon #f) FLAG-COMBAT-EXCLUDED 0)
+                (if (hash-ref combat-excluded-s canon #f) FLAG-COMBAT-EXCLUDED 0)
+               (if (hash-ref ally-base-support-s canon #f) FLAG-ALLY-BASE-SUPPORT 0)
                (if (hash-ref creep-tumor-s canon #f) FLAG-CREEP-TUMOR 0)
                (if (hash-ref caster-nonqueen-s canon #f) FLAG-CASTER-NONQUEEN 0)))
       (fp-sym-meta canon fl
@@ -902,8 +906,7 @@
      (define fl (fp-entry-flags e))
      (when (if enemy?
                (fx= (fxand fl MASK-ENEMY-SUP-EXCL) 0)
-               (or (fx> (fxand fl FLAG-QUEEN) 0)
-                   (fx= (fxand fl MASK-ENEMY-COMBAT-EXCL) 0)))
+               (fx= (fxand fl MASK-ENEMY-COMBAT-EXCL) 0))
        (set! sup (fl+ sup (flmax 0.5 (fp-entry-sup e))))))
    #:include-bldgs? #f)
   sup)
