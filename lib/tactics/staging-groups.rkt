@@ -1984,9 +1984,12 @@
            [else
             (and (>= n-members min-cnt) (>= tot-sup min-sup))]))
 
-       ;; Anti-stall: never stall forever! Only hold `< 6` Corruptors vs enemy capital air
-       ;; (`<= 48t` or cap-air active) so late-game newly hatched Corruptors NEVER trickle 1-by-1
-       ;; into Tempests; NEVER block anti-stall past `336f` (`15s`) once `>= 6` Corruptors are alive!
+       ;; Anti-stall: never stall forever! Hold `< 6` Corruptors vs enemy capital air
+       ;; (`<= 48t` or cap-air active) so late-game newly hatched Corruptors never trickle 1-by-1
+       ;; into Tempests; never block anti-stall past `336f` (`15s`) once `>= 6` Corruptors are alive!
+       ;; When operational posture suppresses main-army attack (`combat-suppress-attack?`) and active
+       ;; combat production is queued, batch sub-threshold (`< min-sup`) cross-map reinforcements for
+       ;; 2 production cycles (`2 * max-wait`) instead of trickling 1-2 units every 4-7s.
        (define anti-stall-release?
          (cond
            [(and protect-vs-cap-air? (>= n-members 6))
@@ -1994,6 +1997,14 @@
            [(and protect-vs-cap-air? (< n-members 6)
                  (or (>= enemy-cap-air-cnt 1) (fl<= min-e-dist 48.0)))
             #f]
+           [(and (eq? gid 'main-reinforce)
+                 combat-suppress-attack?
+                 (not reinf-pocket-active?)
+                 (not under-home-attack?)
+                 front-far-from-nat?
+                 (> total-combat-in-prod 0) ; physics: active spawn/warp/morph cycle in progress
+                 (< tot-sup min-sup))
+            (>= wait-elapsed (* 2 max-wait))] ; governor-param: 2-cycle batching cap under hold/regroup
            [else
             (>= wait-elapsed max-wait)]))
 

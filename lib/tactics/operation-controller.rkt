@@ -254,6 +254,14 @@
 (define OP-SWARM-HOST-SET
   (hasheq 'swarm-host #t 'swarm-host-mp #t 'swarm-host-burrowed #t 'swarm-host-burrowed-mp #t))
 
+(define ENEMY-SUSTAIN-CASTER-SYMS
+  '(queen queen-burrowed infestor infestor-burrowed viper))
+
+(define SUSTAIN-BREAKER-SYMS
+  '(siege-tank siege-tank-sieged ghost liberator liberator-ag
+    colossus disruptor high-templar archon
+    lurker lurker-mp lurker-burrowed viper ultralisk))
+
 (define OP-POWER-SPIKE-UPGRADE-SET
   (hasheq 'stimpack #t 'combat-shield #t 'combat-shields #t 'shieldwall #t
           'concussive-shells #t
@@ -1050,12 +1058,16 @@
   (define total-ally-sup
     (for/fold ([s 0.0]) ([u (in-list vis-ally-combat)])
       (fl+ s (unit-sup-val u))))
-  (define-values (our-ground-siege-breaker-cnt our-air-siege-breaker-cnt our-heavy-ground-breaker-wt)
-    (for/fold ([gc 0] [ac 0] [hwt 0.0]) ([u (in-list vis-ally-combat)])
+  (define-values (our-ground-siege-breaker-cnt our-air-siege-breaker-cnt our-heavy-ground-breaker-wt our-sustain-breaker-cnt)
+    (for/fold ([gc 0] [ac 0] [hwt 0.0] [sbc 0]) ([u (in-list vis-ally-combat)])
+      (define raw-sym (rec-raw-sym u))
       (define sym (rec-canon-sym u))
       (values (if (memq sym GROUND-SIEGE-BREAKER-SYMS) (add1 gc) gc)
               (if (memq sym AIR-SIEGE-BREAKER-SYMS) (add1 ac) ac)
-              (fl+ hwt (heavy-ground-siege-breaker-weight sym)))))
+              (fl+ hwt (heavy-ground-siege-breaker-weight sym))
+              (if (or (memq sym SUSTAIN-BREAKER-SYMS) (memq raw-sym SUSTAIN-BREAKER-SYMS))
+                  (add1 sbc)
+                  sbc))))
 
   ;; Owned-base defense perimeter (`<= 26t` immediate TH threat, `<= 38t` own-territory
   ;; clash guard, `<= 40t` home-approach Queen retention; strictly requires `(pair? own-th-pts)`
@@ -1308,13 +1320,33 @@
           (and (> next-until 0) (<= cur-frame next-until))])]))
   (define eff-power-spike? (or power-spike-arg? auto-upgrade-spike?))
 
-  ;; Detect exposed outer enemy expansion (> 26t from enemy main anchor)
+  (define vis-enemy-sustain-caster-cnt
+    (for/fold ([sc 0]) ([e (in-list vis-enemy-combat)])
+      (if (or (memq (rec-canon-sym e) ENEMY-SUSTAIN-CASTER-SYMS)
+              (memq (rec-raw-sym e) ENEMY-SUSTAIN-CASTER-SYMS))
+          (add1 sc)
+          sc)))
+  (define owm-known-sustain-caster-cnt
+    (if (opponent-world-summary? owm-raw-summary)
+        (let ([kc (opponent-world-summary-known-unit-counts owm-raw-summary)])
+          (if (hash? kc)
+              (for/sum ([s (in-list ENEMY-SUSTAIN-CASTER-SYMS)])
+                (hash-ref kc s 0))
+              0))
+        0))
+  (define eff-enemy-sustain-caster-cnt
+    (max vis-enemy-sustain-caster-cnt owm-known-sustain-caster-cnt))
+  ;; Detect exposed outer enemy expansion: only early greed or live under-construction
+  ;; outer Town Hall (> 32t from enemy main, excluding completed standard Naturals/3rds).
   (define exposed-enemy-expand?
     (or owm-early-greed?
         (for/or ([eb (in-list (if (list? enemy-buildings) enemy-buildings '()))])
           (and (rec-xy? eb)
+               (not (rec-snapshot? eb))
                (memq (sc2-canonical-structure-sym (rec-raw-sym eb)) TOWNHALL-SYMS)
-               (fl> (dist2d-fl (rec-x eb ex0) (rec-y eb ey0) ex0 ey0) 26.0)))))
+               (let ([bp (hash-ref eb 'build-progress 1.0)]) ; governor-param: default complete 1.0
+                 (and (real? bp) (< (exact->inexact bp) 0.99))) ; physics: incomplete Town Hall under construction
+               (fl> (dist2d-fl (rec-x eb ex0) (rec-y eb ey0) ex0 ey0) 32.0))))) ; physics: >32t outer pad beyond standard natural
 
   ;; Detect contested-frontline enemy structure within `<= 26t` of our main cluster
   ;; on our half / midline (not deep enemy territory -> zero deep-fog surcharge!)
@@ -1670,6 +1702,11 @@
          (not t3-convergence-hold?)
          (fl>= ally-enemy-ehp-ratio OP-ECO-BEHIND-COMMIT-RATIO)))
 
+  (define enemy-high-sustain-ball?
+    (and (>= eff-enemy-sustain-caster-cnt 8) ; pro-data: >=8 Queens/Infestors/Vipers mass sustain ball
+         (< vis-enemy-air-siege-cnt 2) ; physics: ground sustain ball rather than capital-air fleet
+         (< our-sustain-breaker-cnt 3))) ; physics: <3 splash/EMP/burst breakers to out-DPS Transfuse
+
   (define base-commit-thresh
     (let* ([t0 0.95]
            ;; Dim 1: Stopped expanding -> expect all-in; greed/exposed/frontline -> contest
@@ -1695,15 +1732,16 @@
                                        (not frontline-contest-target?))
                                   0.08
                                   0.0))))]
-           ;; Dim 6: Siege/turtle requires breaker parity or critical mass (blocked vs >=4 unanswered siege);
+           ;; Dim 6: Siege/turtle or high-sustain caster ball requires breaker parity or critical mass;
            ;;        SH cooldown opens punish
            [t4 (fl+ t3
-                    (cond [owm-sh-cooldown? -0.20]
-                          [critical-mass-fortified-bypass? 0.0]
-                          [(and enemy-fortified? siege-parity-met?) 0.0]
-                          [(and enemy-fortified? (< our-siege-breaker-cnt 2)) 0.18]
-                          [enemy-fortified? 0.06]
-                          [else 0.0]))]
+                    (fl+ (if enemy-high-sustain-ball? 0.18 0.0) ; physics: +0.18 Transfuse/sustain heal surcharge without splash/EMP
+                         (cond [owm-sh-cooldown? -0.20]
+                               [critical-mass-fortified-bypass? 0.0]
+                               [(and enemy-fortified? siege-parity-met?) 0.0]
+                               [(and enemy-fortified? (< our-siege-breaker-cnt 2)) 0.18]
+                               [enemy-fortified? 0.06]
+                               [else 0.0])))]
            ;; Dim 7: Upgrade timing / active power spike & aggressive enemy posture
            [t5 (fl+ t4
                     (fl+ (cond [eff-power-spike? -0.14]
@@ -1719,17 +1757,27 @@
                   (flmin t5 OP-ECO-BEHIND-COMMIT-RATIO)]
                  [else t5])]
            ;; Prevent penalty stacking from locking midgame armies in passive hold:
-           ;; non-fortified (or siege-parity / critical-mass bypass) capped at 1.12; fortified at 1.22;
+           ;; non-fortified capped at 1.12; fortified or unanswered high-sustain ball at 1.22;
            ;; split-map resource leader raises ceiling to 1.35.
-           [raw-max-thresh (if (and enemy-fortified?
-                                    (not critical-mass-fortified-bypass?)
-                                    (not siege-parity-met?))
+           [raw-max-thresh (if (or enemy-high-sustain-ball?
+                                   (and enemy-fortified?
+                                        (not critical-mass-fortified-bypass?)
+                                        (not siege-parity-met?)))
                                1.22
                                1.12)]
            [max-thresh (if split-map-eco-ahead?
                            (flmax raw-max-thresh OP-ECO-LEAD-SUPERIORITY-RATIO)
-                           raw-max-thresh)])
-      (flmax 0.65 (flmin max-thresh t6))))
+                           raw-max-thresh)]
+           ;; Prevent negative discount stacking from suiciding sub-parity armies into >=1200 standing forces
+           [min-commit-floor
+            (if (and (fl>= standing-enemy-val 1200.0) ; pro-data: >=1200 midgame standing enemy army floor
+                     (not owm-sh-cooldown?)
+                     (not sh-cooldown-counter-push?)
+                     (not split-map-anti-starvation-commit?)
+                     (not frontline-contest-target?))
+                (if eff-power-spike? 0.84 0.90) ; physics: Lanchester parity floor (0.84 active spike / 0.90 standard)
+                0.65)]) ; governor-param: baseline empty/small-skirmish commit floor
+      (flmax min-commit-floor (flmin max-thresh t6))))
 
   ;; Cap retreat threshold cleanly at 0.78 so even/winning fights never trigger `'retreat-regroup`
   (define retreat-thresh (flmax 0.50 (flmin 0.78 (fl- base-commit-thresh 0.25))))
@@ -2128,6 +2176,20 @@
       [else
        (cons ex0 ey0)]))
 
+  ;; Once already in `'commit-push` and actively inside `<= 22t` local combat contact
+  ;; (`(pair? local-enemy-cluster)`) against a non-siege-walled, non-mass-sustain force,
+  ;; maintain commit down to `retreat-thresh` so the `>22t` linear-fog to `<=22t` Lanchester
+  ;; boundary never snaps an engaged army backward into `'pre-arc-hold` (`zero_fire_retreat`).
+  (define already-committed-local-clash?
+    (and (tactical-op-state? op-state)
+         (eq? (tactical-op-state-last-mode op-state) 'commit-push)
+         (pair? local-enemy-cluster)
+         (not enemy-fortified?)
+         (not unanswered-air-siege-wall?)
+         (not unanswered-ground-siege-wall?)
+         (not enemy-high-sustain-ball?)
+         (fl>= eff-power-ratio retreat-thresh)))
+
   ;; ---------------------------------------------------------------------------
   ;; D. Resolve Single Canonical `op-mode`
   ;; ---------------------------------------------------------------------------
@@ -2237,6 +2299,7 @@
                 (not critical-mass-fortified-bypass?)
                 (fl< eff-power-ratio 2.20))
            (and (not critical-mass-fortified-bypass?)
+                (not already-committed-local-clash?)
                 (fl> eff-enemy-threat-val 200.0)
                 (fl< eff-power-ratio base-commit-thresh)))
        (cons (if (or enemy-fortified? unanswered-air-siege-wall? unanswered-ground-siege-wall?

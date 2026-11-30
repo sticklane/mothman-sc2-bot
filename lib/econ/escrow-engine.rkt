@@ -388,7 +388,8 @@
          #:min-base-half-deplete-sec [min-half-deplete-sec +inf.0]
          #:expiring-base-count [expiring-bases 0]
          #:depleting-bases [depleting-bases 0]
-         #:post-pressure-rebound? [post-pressure-rebound? #f])
+         #:post-pressure-rebound? [post-pressure-rebound? #f]
+         #:two-base-oversaturated? [two-base-oversaturated? #f])
   (define p (exact->inexact raw-prio))
   (define lead-sec (race-townhall-half-deplete-lead-sec race))
   (define mh-sec
@@ -397,6 +398,7 @@
     (or (and (>= mh-sec 0.0) (<= mh-sec lead-sec))
         (and (= mh-sec +inf.0) (real? expiring-bases) (> expiring-bases 0))))
   (cond
+    [two-base-oversaturated? (max p 645.0)] ; physics: >=95% 2-base worker oversaturation 3rd-base escrow priority
     [post-pressure-rebound? (max p 565.0)]
     [half-deplete-due? (max p SC2-ENDGAME-HALF-DEPLETE-EXPAND-PRIO)]
     [(and (real? depleting-bases) (> depleting-bases 0)) (max p 476.0)]

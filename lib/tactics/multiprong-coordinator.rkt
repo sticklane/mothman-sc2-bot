@@ -2212,6 +2212,10 @@
                        (and enemy-moved-out-28?
                             (fl>= total-combat-sup 14.0)
                             (>= (length fast-counter-avail) 2))]
+                      [greedy-outer-base-punish-ok?
+                       (and (>= (length enemy-base-pts) 4) ; pro-data: >=4 enemy canonical bases
+                            (>= (- (length enemy-base-pts) (max 1 (length ally-th-pts))) 2) ; pro-data: >=2-base enemy greed lead
+                            (fl>= total-combat-sup 24.0))] ; physics: >=24 combat supply floor before detaching outer-base raid
                       [std-backstab-ok?
                        (and (fl>= total-combat-sup 32.0)
                             (not (and (fl> enemy-army-sup 0.0)
@@ -2221,9 +2225,14 @@
                                      (fl>= enemy-army-sup 10.0))))])
                  (if delay-harass-mode?
                      (fl>= total-combat-sup 16.0)
-                     (or std-backstab-ok? moveout-fast-counter-ok?))))
+                     (or std-backstab-ok? greedy-outer-base-punish-ok? moveout-fast-counter-ok?))))
+          (define greedy-outer-mode?
+            (and (>= (length enemy-base-pts) 4) ; pro-data: >=4 enemy canonical bases
+                 (>= (- (length enemy-base-pts) (max 1 (length ally-th-pts))) 2) ; pro-data: >=2-base enemy greed lead
+                 (fl>= total-combat-sup 24.0))) ; physics: >=24 combat supply floor
           (define std-ratio-vetoed?
             (and (not delay-harass-mode?)
+                 (not greedy-outer-mode?)
                  (or (fl< total-combat-sup 32.0)
                      (and (fl> enemy-army-sup 0.0)
                           (fl< total-combat-sup (fl* 0.90 enemy-army-sup))))))
@@ -2231,11 +2240,16 @@
             (if forced-target
                 (list (cons forced-target 0.0))
                 (for/list ([bpt (in-list enemy-base-pts)]
-                           #:when (or (and delay-harass-mode? (null? enemy-xy-vecs))
-                                      (fl>= (dist2d-fl en-cx en-cy (car bpt) (cdr bpt))
-                                            (if std-ratio-vetoed? 28.0 MULTIPRONG-BACKSTAB-ENEMY-DIST))))
+                           #:when (and (or (not greedy-outer-mode?)
+                                           (fl>= (dist2d-fl (car bpt) (cdr bpt) (car em-xy-pair) (cdr em-xy-pair))
+                                                 30.0)) ; physics: >=30t outer expansion beyond enemy main
+                                       (or (and (or delay-harass-mode? greedy-outer-mode?) (null? enemy-xy-vecs))
+                                           (fl>= (dist2d-fl en-cx en-cy (car bpt) (cdr bpt))
+                                                 (if (or std-ratio-vetoed? greedy-outer-mode?)
+                                                     28.0 ; physics: >=28t away from enemy main army centroid
+                                                     MULTIPRONG-BACKSTAB-ENEMY-DIST)))))
                   (define-values (ec _ev _sv tot-v) (enemy-base-defense-info bpt))
-                  (and (<= ec 4)
+                  (and (<= ec (if greedy-outer-mode? 3 4)) ; pro-data: <=3 defenders on unguarded outer expansion
                        (not (and (procedure? choke-bl-fn) (choke-bl-fn bpt)))
                        (cons bpt (enemy-base-target-rank bpt tot-v))))))
           (define clean-exposed (filter pair? exposed-bases))
@@ -2278,6 +2292,16 @@
                              (select-mobile-pack (seteqv) best-b
                                                  (flmin 8.0 (fl* 0.15 total-combat-sup))
                                                  #:max-frac 0.15
+                                                 #:min-cap 2.0))
+                           cons)]
+                         [(and greedy-outer-mode?
+                               (fl> enemy-army-sup 0.0)
+                               (fl< total-combat-sup (fl* 0.90 enemy-army-sup)))
+                          (call-with-values
+                           (lambda ()
+                             (select-mobile-pack (seteqv) best-b
+                                                 (flmin 8.0 (fl* 0.18 total-combat-sup)) ; governor-param: <=8.0 sup / 18% bounded outer-base raid
+                                                 #:max-frac 0.18
                                                  #:min-cap 2.0))
                            cons)]
                          [else

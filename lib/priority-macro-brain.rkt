@@ -4759,28 +4759,24 @@
     (and post-pressure-rebound-3rd?
          (not rebound-3rd-yields-to-core-tech?)
          (or (not eff-req-aa?) (<= enemy-threat-supply 0) (>= minerals 400)))) ; physics: avoid <400M expansion escrow lock while AA counter drains bank
+  (define two-base-oversat-3rd?
+    (and (not early-rush-override-active?) (not terran-early-rush-hold?) (not under-early-rush-crisis?)
+         (two-base-oversaturated-third-due?
+          race #:active-bases active-bases #:total-bases total-townhalls-incl-pending
+          #:workers workers #:army-supply army-supply #:enemy-threat-supply enemy-threat-supply
+          #:under-attack? under-attack? #:cheese-active? cheese-active?)))
   (define enemy-marauder-cnt (eu# 'marauder))
   (define enemy-early-rax-cnt (eb# 'barracks))
   (define enemy-early-rax-tl-cnt (eb# 'barracks-techlab))
   (define terran-tvt-early-mass-marauder-hold?
-    (and (eq? race 'Terran)
-         (eq? enemy-race 'Terran)
-         (< frame 8736)
-         (not eff-req-det?)
-         (not opp-cap-air-override?)
-         (not (and (>= active-bases 2)
-                   (>= workers 36)
-                   (>= army-supply 20)
-                   (not under-attack?)
-                   (<= enemy-threat-supply army-supply)
-                   (>= (eu# 'marine) (* 2 (max 1 enemy-marauder-cnt)))))
+    (and (eq? race 'Terran) (eq? enemy-race 'Terran) (< frame 8736) ; pro-data: pre-6:30 TvT Marauder rush hold
+         (not eff-req-det?) (not opp-cap-air-override?)
+         (not (and (>= active-bases 2) (>= workers 36) (>= army-supply 20) (not under-attack?) ; pro-data: 36w/20sup stabilized 2-base
+                   (<= enemy-threat-supply army-supply) (>= (eu# 'marine) (* 2 (max 1 enemy-marauder-cnt)))))
          (or (>= enemy-marauder-cnt 4)
-             (and (< frame 6048)
-                  (>= enemy-marauder-cnt 2)
-                  (>= enemy-early-rax-tl-cnt 2)
-                  (<= (eb# 'command-center) 1)
-                  (< army-supply 20)))
-         (< army-supply (max 28 (+ (* 2 enemy-marauder-cnt) enemy-threat-supply 6)))))
+             (and (< frame 6048) (>= enemy-marauder-cnt 2) (>= enemy-early-rax-tl-cnt 2) ; pro-data: pre-4:30 2-TechLab proxy/rush
+                  (<= (eb# 'command-center) 1) (< army-supply 20))) ; pro-data: <20 army supply 1-base alert
+         (< army-supply (max 28 (+ (* 2 enemy-marauder-cnt) enemy-threat-supply 6))))) ; pro-data: 28 army supply Marauder hold cap
   (define terran-tvt-marauder-concussive-due?
     (and terran-tvt-early-mass-marauder-hold?
          (rb? 'barracks-techlab)
@@ -8290,38 +8286,23 @@
                 (if (>= active-bases 3) 10 8)
                 (if (>= active-bases 3) 8 5)))))
   (define protoss-pvz-mass-roach-immortal-lock?
-    (and (eq? race 'Protoss)
-         (eq? enemy-race 'Zerg)
-         (>= enemy-roach-ravager-cnt 6)
-         (< (u# 'immortal) 4)
-         (not enemy-air-dominant?)
-         (not enemy-heavy-cap-air?)
-         (not protoss-cloaked-air-crisis?)
-         (not supply-preempt-now?)))
+    (and (eq? race 'Protoss) (eq? enemy-race 'Zerg) (>= enemy-roach-ravager-cnt 6) (< (u# 'immortal) 4)
+         (not enemy-air-dominant?) (not enemy-heavy-cap-air?) (not protoss-cloaked-air-crisis?) (not supply-preempt-now?)))
   (define protoss-pvz-mass-roach-robo-due?
     (and protoss-pvz-mass-roach-immortal-lock? (rb? 'cybernetics-core) (= (tb# 'robotics-facility) 0)))
   (define protoss-pvz-mass-roach-immortal-due?
     (and protoss-pvz-mass-roach-immortal-lock?
-         (not (and enemy-swarm-host-active?
-                   (>= (u# 'immortal) 2)
-                   (rb? 'stargate)
-                   (slot-open? 'stargate)
+         (not (and enemy-swarm-host-active? (>= (u# 'immortal) 2) (rb? 'stargate) (slot-open? 'stargate)
                    (< (+ (u# 'oracle) (u# 'void-ray) (u# 'phoenix)) 4)))
-         (rb? 'robotics-facility)
-         (or (not (hash? open-facility-slots)) (> open-robo-slots 0))
-         (>= supply-left 4)
-         (or (>= gas 50) has-gas-income?)))
+         (rb? 'robotics-facility) (or (not (hash? open-facility-slots)) (> open-robo-slots 0))
+         (>= supply-left 4) (or (>= gas 50) has-gas-income?)))
   (define (protoss-pvz-mass-roach-defer-sym? nsym)
     (and protoss-pvz-mass-roach-immortal-lock?
          (not (and enemy-swarm-host-active? (memq nsym '(stargate zealot))))
          (not (and (>= (+ (eu# 'queen) (eu# 'infestor) (eu# 'ravager)) 8) (memq nsym '(twilight-council templar-archive))))
          (or (memq nsym '(twilight-council charge blink forge robotics-bay templar-archive dark-shrine stargate))
-             (and (eq? nsym 'nexus)
-                  (>= total-townhalls-incl-pending 2)
-                  (< minerals 550))
-             (and (eq? nsym 'zealot)
-                  (>= (u# 'zealot) 2)
-                  (< minerals 350))
+             (and (eq? nsym 'nexus) (>= total-townhalls-incl-pending 2) (< workers 42) (< minerals 550)) ; physics: >=42w saturates 2 bases; unlock 3rd Nexus
+             (and (eq? nsym 'zealot) (>= (u# 'zealot) 2) (< minerals 350)) ; physics: Immortal(275M) + 75M reserve
              (and (eq? nsym 'shield-battery)
                   (>= (tb# 'shield-battery) 1)
                   (< minerals 350))
@@ -9675,56 +9656,44 @@
              (not protoss-pvz-mass-roach-immortal-lock?) (not (and (>= (eu# 'mutalisk) 2) (< (u# 'phoenix) 3)))
              (<= enemy-threat-supply (* 1.25 (max 10 army-supply)))
              (>= frame 6048) (>= workers 34) (>= army-supply 12) (>= (tb# 'gateway) 3) ; pro-data: 4:30 / 34w Protoss 3rd Nexus curve
-             (>= minerals (if (and (>= (tb# 'gateway) 4) (>= workers (if (eq? enemy-race 'Protoss) 48 40)) ; pro-data: 4-GW 40/48w 3rd Nexus discount
+             (>= minerals (if (and (>= (tb# 'gateway) 4) (>= workers 40) ; pro-data: 4-GW 40w 3rd Nexus discount across all matchups
                                    (not protoss-midgame-warp-prism-due?)
                                    (or (>= (u# 'immortal) 1) (>= (u# 'colossus) 1) (>= frame 8064))) ; pro-data: 6:00 fallback timing
                               250 275))))) ; physics: Nexus escrow bank floor
   (define protoss-3rd-nexus-yields-to-robo?
-    (or protoss-colossus-core2-due?
-        protoss-midgame-colossus-due?
-        (and protoss-pvp-immortal-cadence-due?
-             (or (< (u# 'immortal) 2)
-                 (< (tb# 'gateway) 4)
-                 (< workers 48)))
+    (or protoss-colossus-core2-due? protoss-midgame-colossus-due?
+        (and protoss-pvp-immortal-cadence-due? (or (< (u# 'immortal) 2) (< (tb# 'gateway) 4) (< workers 42))) ; pro-data: 42w 2-base saturation cap
         (and (memq enemy-race '(Protoss Terran))
-             (or protoss-midgame-robo-bay-due?
-                 protoss-pvt-robo-bay-gas-reserve-due?)
-             (rb? 'robotics-facility)
-             (= (tb# 'robotics-bay) 0)
-             (>= gas 150)
-             (< minerals 300))
+             (or protoss-midgame-robo-bay-due? protoss-pvt-robo-bay-gas-reserve-due?)
+             (rb? 'robotics-facility) (= (tb# 'robotics-bay) 0) (>= gas 150) (< minerals 300)) ; physics: RoboBay 150M/150G reserve floor
         (and protoss-robo-immortal-due?
              (or protoss-heavy-armored-ground-immortal-needed?
-                 (and (not protoss-pvz-peaceful-3rd-nexus-due?)
-                      (= (u# 'immortal) 0)
-                      (>= gas 100))))))
+                 (and (not protoss-pvz-peaceful-3rd-nexus-due?) (= (u# 'immortal) 0) (>= gas 100)))))) ; physics: Immortal 100G cost
   (define protoss-peaceful-3rd-nexus-priority-now?
-    (and protoss-3rd-nexus-pro-due?
-         (not protoss-3rd-nexus-yields-to-robo?)
+    (and protoss-3rd-nexus-pro-due? (not protoss-3rd-nexus-yields-to-robo?)
          (or protoss-pvz-peaceful-3rd-nexus-due?
-             (and (>= (tb# 'gateway) 4)
-                  (>= workers (if (eq? enemy-race 'Protoss) 48 40))
-                  (>= minerals 250)
-                  (not (and protoss-midgame-warp-prism-due? (< frame 7392)))
-                  (or (>= (u# 'immortal) 1)
-                      (>= (u# 'colossus) 1)
-                      (>= frame 8064))))))
+             (and (>= (tb# 'gateway) 4) (>= workers 40) (>= minerals 250) ; pro-data: 40w 4-GW 3rd Nexus priority
+                  (not (and protoss-midgame-warp-prism-due? (< frame 7392))) ; pro-data: pre-5:30 Warp Prism window
+                  (or (>= (u# 'immortal) 1) (>= (u# 'colossus) 1) (>= frame 8064)))))) ; pro-data: 6:00 fallback timing
   (define protoss-3rd-nexus-oversat-urgent?
     (and (eq? race 'Protoss) (= active-bases 2) (= total-townhalls-incl-pending 2)
-         (or (>= workers 48) ; pro-data: 2-base heavy oversaturation urgent 3rd Nexus
-             (and (>= workers 44) (>= minerals 400) ; physics: 2-base full 44w saturation + 400M cash-ready Nexus
+         (or (>= workers 45) ; physics: >=45 Probes exceeds 44-slot 2-base physical capacity (32M+12G)
+             (and (>= workers 44) (>= minerals 275) ; physics: 44w full 2-base saturation + >=275M near-ready Nexus
                   (not (and (>= (eu# 'mutalisk) 2) (< (u# 'phoenix) 3)))))
-         (>= army-supply 20) (not severe-home-army-deficit?) ; pro-data: 20 army supply midgame floor
-         (not (and protoss-colossus-core2-gas-guard? (= (u# 'colossus) 0) (>= gas 60)))
+         (>= army-supply 16) (not severe-home-army-deficit?) ; pro-data: 16 army supply defended 2-base floor
+         (not (and protoss-colossus-core2-gas-guard? (= (u# 'colossus) 0) (>= gas 60) (< workers 46))) ; physics: yield only <46w for Colossus #1
          (not under-attack?) (not under-early-rush-crisis?) (not early-rush-override-active?)
          (not early-ling-rush-defense-active?) (not early-proxy-marauder-rush-active?)
          (or (not protoss-cloaked-air-crisis?)
-             (and (not enemy-cloaked-threat-active?) (= enemy-banshee-cnt 0) (not enemy-heavy-cap-air?) (>= (u# 'stalker) 10)))
-         (not protoss-confirmed-banshee-or-sptl?) (not protoss-anti-tempest-pvp-due?)
+             (and (not enemy-cloaked-threat-active?) (= enemy-banshee-cnt 0) (>= (u# 'stalker) 8))) ; pro-data: >=8 Stalkers AA cover
+         (not protoss-confirmed-banshee-or-sptl?)
          (not (and enemy-cloaked-threat-active? (= (u# 'observer) 0)))
-         (or (not enemy-air-dominated-now?) (and (>= (u# 'stalker) 10) (not enemy-heavy-cap-air?)))
-         (not enemy-heavy-cap-air?) (not protoss-pvz-mass-roach-immortal-lock?)
-         (<= enemy-threat-supply (* 1.25 (max 20 army-supply)))))
+         (or (>= workers 44) ; physics: at >=44w 2-base hard cap, 3rd Nexus economy is mandatory even vs Skytoss/Roach
+             (and (not protoss-anti-tempest-pvp-due?)
+                  (or (not enemy-air-dominated-now?) (and (>= (u# 'stalker) 10) (not enemy-heavy-cap-air?)))
+                  (not enemy-heavy-cap-air?)
+                  (or (not protoss-pvz-mass-roach-immortal-lock?) (>= (u# 'immortal) 2)))) ; pro-data: >=2 Immortals anchor vs Roach
+         (<= enemy-threat-supply (* 1.25 (max 16 army-supply)))))
   (define protoss-twilight-upg-count
     (if (eq? race 'Protoss)
         (+ (if (or (has-upgrade-sym? 'blink researched-upgrades) (has-upgrade-sym? 'blink pending-upgrades)) 1 0)
@@ -9732,30 +9701,15 @@
            (if (or (has-upgrade-sym? 'resonating-glaives researched-upgrades) (has-upgrade-sym? 'resonating-glaives pending-upgrades)) 1 0))
         0))
   (define protoss-idle-robo-immortal-cadence-due?
-    (and (eq? race 'Protoss)
-         protoss-robo-immortal-due?
-         (< (u# 'immortal) 3)
-         (not supply-preempt-now?)
-         (not early-worker-rush-active?)
-         (not early-ling-rush-defense-active?)
-         (not protoss-early-breach-zealot-due?)
-         (not protoss-anti-dt-or-prism-obs1-urgent?)
-         (not (and (eq? enemy-race 'Terran)
-                   (= (u# 'observer) 0)
-                   (or enemy-cloaked-threat-active?
-                       (> enemy-widow-mine-cnt-now 0))))
-         (not enemy-air-dominant?)
-         (not enemy-heavy-cap-air?)
-         (not protoss-cloaked-air-crisis?)
-         (not (and (or protoss-peaceful-3rd-nexus-priority-now?
-                       protoss-3rd-nexus-oversat-urgent?)
-                   (not protoss-3rd-nexus-yields-to-robo?)
-                   (>= (u# 'immortal) 1)
-                   (>= minerals 250)))
-         (>= minerals 100)
-         (or (>= gas 75)
-             (and (>= gas 50) has-gas-income?))
-         (>= supply-left 4)))
+    (and (eq? race 'Protoss) protoss-robo-immortal-due? (< (u# 'immortal) 3)
+         (not supply-preempt-now?) (not early-worker-rush-active?) (not early-ling-rush-defense-active?)
+         (not protoss-early-breach-zealot-due?) (not protoss-anti-dt-or-prism-obs1-urgent?)
+         (not (and (eq? enemy-race 'Terran) (= (u# 'observer) 0)
+                   (or enemy-cloaked-threat-active? (> enemy-widow-mine-cnt-now 0))))
+         (not enemy-air-dominant?) (not enemy-heavy-cap-air?) (not protoss-cloaked-air-crisis?)
+         (not (and (or protoss-peaceful-3rd-nexus-priority-now? protoss-3rd-nexus-oversat-urgent?)
+                   (not protoss-3rd-nexus-yields-to-robo?) (>= (u# 'immortal) 1) (>= minerals 250))) ; physics: 250M 3rd Nexus escrow yield
+         (>= minerals 100) (or (>= gas 75) (and (>= gas 50) has-gas-income?)) (>= supply-left 4))) ; physics: Immortal 275M/100G/4sup pre-bank
   (define (protoss-idle-robo-immortal-defer-sym? nsym)
     (and protoss-idle-robo-immortal-cadence-due?
          (not protoss-pvp-anti-phoenix-active?)
@@ -10172,32 +10126,17 @@
              (or (>= workers 24) (and (>= frame 3808) (>= workers 22))) ; pro-data: ZvP/ZvT 2:50 3rd Hatchery curve
              (or (>= workers 28) (and (>= frame 4032) (>= workers 24)))))) ; pro-data: ZvZ 3:00 3rd Hatchery curve
   (define zerg-4th-hatch-pro-due?
-    (and (eq? race 'Zerg)
-         (= active-bases 3)
-         (= total-townhalls-incl-pending 3)
-         (not under-attack?)
-         (not under-early-rush-crisis?)
-         (not early-rush-override-active?)
-         (not zerg-midgame-enemy-army-drone-brake?)
-         (not zerg-4base-hatch-capped?)
-         (or (not zerg-midgame-floor-defer-hatch4?)
-             (and l86-anti-turtle-expand-pressure? (>= workers 54)))
-         (<= enemy-threat-supply (* 0.85 (max 10 army-supply)))
-         (>= frame 9072)
-         (>= workers 54)
-         (>= army-supply (if l86-anti-turtle-expand-pressure? 22 28))))
+    (and (eq? race 'Zerg) (= active-bases 3) (= total-townhalls-incl-pending 3)
+         (not under-attack?) (not under-early-rush-crisis?) (not early-rush-override-active?)
+         (not zerg-midgame-enemy-army-drone-brake?) (not zerg-4base-hatch-capped?)
+         (or (not zerg-midgame-floor-defer-hatch4?) (and l86-anti-turtle-expand-pressure? (>= workers 54))) ; pro-data: 54w 3-base saturation
+         (<= enemy-threat-supply (* 0.85 (max 10 army-supply))) (>= frame 9072) (>= workers 54) ; pro-data: 6:45 / 54w 4th Hatchery curve
+         (>= army-supply (if l86-anti-turtle-expand-pressure? 22 28)))) ; pro-data: 4th Hatchery army floor
   (define zerg-zvp-peaceful-3rd-hatch-ready?
-    (and (eq? race 'Zerg)
-         (eq? enemy-race 'Protoss)
-         zerg-3rd-hatch-pro-due?
-         (not under-attack?)
-         (not under-early-rush-crisis?)
-         (not early-rush-override-active?)
-         (>= frame 4368)
-         (>= workers 28)
-         (<= enemy-threat-supply (* 0.75 army-supply))
-         (or (tb? 'roach-warren)
-             (and (>= frame 4704) (>= minerals 180)))))
+    (and (eq? race 'Zerg) (eq? enemy-race 'Protoss) zerg-3rd-hatch-pro-due?
+         (not under-attack?) (not under-early-rush-crisis?) (not early-rush-override-active?)
+         (>= frame 4368) (>= workers 28) (<= enemy-threat-supply (* 0.75 army-supply)) ; pro-data: 3:15 / 28w peaceful ZvP 3rd Hatch
+         (or (tb? 'roach-warren) (and (>= frame 4704) (>= minerals 180))))) ; pro-data: 3:30 / 180M ZvP 3rd Hatch unlock
   (define zerg-zvt-peaceful-3rd-hatch-ready?
     (and (eq? race 'Zerg) (eq? enemy-race 'Terran) zerg-3rd-hatch-pro-due?
          (not under-attack?) (not under-early-rush-crisis?) (not early-rush-override-active?)
@@ -10205,6 +10144,7 @@
          (>= frame (SC2-SECONDS->FRAMES 165.0)))) ; pro-data: 2:45 peaceful ZvT 3rd Hatch
   (define zerg-3rd-hatch-rw-ready-or-early?
     (or (eq? enemy-race 'Zerg) (< frame 2688) (tb? 'roach-warren) (tb? 'hydralisk-den) ; pro-data: pre-2:00 hatch-first window
+        (>= workers 36) ; physics: >=36 Drones exceeds 32-Drone 2-base mineral saturation
         active-rebound-3rd? zerg-zvp-peaceful-3rd-hatch-ready? zerg-zvt-peaceful-3rd-hatch-ready?))
   (define zerg-3rd-hatch-pro-u
     (if (and zerg-3rd-hatch-pro-due? zerg-3rd-hatch-rw-ready-or-early?
@@ -13848,7 +13788,7 @@
                     (and step-post-t3-tech-expand-due? (>= minerals (if (eq? race 'Zerg) 150 200)))
                     (and zerg-3rd-hatch-pro-due?
                          zerg-3rd-hatch-rw-ready-or-early?
-                         (>= minerals (if (or active-rebound-3rd? zerg-zvp-peaceful-3rd-hatch-ready?) 180 185))) ; physics: Hatchery escrow floor
+                         (>= minerals (if (>= workers 36) 100 (if (or active-rebound-3rd? zerg-zvp-peaceful-3rd-hatch-ready?) 180 185)))) ; physics: 100M escrow lock at >=36w prevents Zergling drain starving 3rd Hatch
                     (and zerg-4th-hatch-pro-due? (>= minerals 200)) ; physics: 4th Hatchery escrow floor
                     (and zerg-5th-6th-hatch-anti-turtle-due? (>= minerals 220)) ; physics: 5th-6th Hatchery escrow floor
                     (and terran-3rd-cc-due? (>= minerals terran-3rd-cc-min-floor))
@@ -15397,11 +15337,10 @@
                    (not under-early-rush-crisis?)
                    (not early-rush-override-active?))
               (compute-expansion-escrow-priority
-               boosted-u
-               #:race race
+               boosted-u #:race race
                #:min-base-half-deplete-sec ws-min-half-deplete-sec
-               #:expiring-base-count ws-expiring-bases
-               #:depleting-bases ws-depleting-bases
+               #:expiring-base-count ws-expiring-bases #:depleting-bases ws-depleting-bases
+               #:two-base-oversaturated? two-base-oversat-3rd?
                #:post-pressure-rebound? (and active-rebound-3rd? (not terran-2base-rax3-before-3rd-cc?) (not terran-peaceful-5m-scv-first?)
                                              (not (and (eq? race 'Protoss) protoss-3rd-nexus-yields-to-robo?))))]
              [(not (= endgame-lagrangian-delta 0.0))
@@ -15825,9 +15764,9 @@
                      (or terran-1base-nat-cc-lock?
                          late-1base-commit-expand-due?
                          (and (not under-attack?)
-                              (>= army-supply 20)
+                              (>= army-supply 16) ; pro-data: 16 army supply defended 2-base floor
                               (or terran-4th-cc-due?
-                                  (and terran-3rd-cc-due? (>= workers 48) (>= rem-min terran-3rd-cc-min-floor)))))))) ; physics: 3-base mineral saturation (3*16w)
+                                  (and terran-3rd-cc-due? (>= workers 42) (>= rem-min terran-3rd-cc-min-floor)))))))) ; physics: >=42 SCVs saturates 2 bases (32M+10G)
        'T0]
       [(and (eq? race 'Protoss)
             (or (and (eq? csym 'gateway)
