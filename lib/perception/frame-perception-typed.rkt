@@ -12,14 +12,24 @@
 ;; overhead!
 ;; =============================================================================
 
-(require typed/racket/base)
+(require typed/racket/base
+         typed/racket/unsafe)
 
-(require/typed/provide "frame-perception.rkt"
-  ;; Opaque Layer 1 types (zero chaperone wrappers)
-  [#:opaque FramePerception frame-perception?]
-  [#:opaque SpatialGrid spatial-grid?]
-  [#:opaque FpEntry fp-entry?]
-  [#:opaque ThreatSummary threat-summary?]
+(struct FramePerception-Opaque ())
+(struct SpatialGrid-Opaque ())
+(struct FpEntry-Opaque ())
+(struct ThreatSummary-Opaque ())
+(define-type FramePerception FramePerception-Opaque)
+(define-type SpatialGrid SpatialGrid-Opaque)
+(define-type FpEntry FpEntry-Opaque)
+(define-type ThreatSummary ThreatSummary-Opaque)
+
+(unsafe-require/typed "frame-perception.rkt"
+  ;; Opaque Layer 1 types (zero chaperone wrappers & zero srcloc path leaks)
+  [frame-perception? (-> Any Boolean : FramePerception)]
+  [spatial-grid? (-> Any Boolean : SpatialGrid)]
+  [fp-entry? (-> Any Boolean : FpEntry)]
+  [threat-summary? (-> Any Boolean : ThreatSummary)]
 
   ;; Constants & grid math
   [FP-GRID-CELL-SIZE Float]
@@ -177,3 +187,125 @@
          #:race Symbol
          #:skip-build-order? Boolean)
         FramePerception)])
+
+(provide FramePerception
+         SpatialGrid
+         FpEntry
+         ThreatSummary)
+
+(unsafe-provide frame-perception?
+                spatial-grid?
+                fp-entry?
+                threat-summary?
+         FP-GRID-CELL-SIZE
+         FP-DEFAULT-SPLASH-CHECK-RADIUS
+         fp-coord->cell
+         fp-grid-cell-key
+         fp-entry-tag
+         fp-entry-x
+         fp-entry-y
+         fp-entry-val
+         fp-entry-sup
+         fp-entry-air?
+         fp-entry-bldg?
+         fp-entry-sym
+         fp-entry-unit
+         fp-entry-flags
+         fp-entry-combat?
+         fp-entry-true-worker?
+         fp-entry-anti-air?
+         fp-entry-non-combat-scout?
+         fp-threat-summary
+         threat-summary-cloak?
+         threat-summary-cloak-unit-cnt
+         threat-summary-cloak-bldg-cnt
+         threat-summary-air-combat-cnt
+         threat-summary-ground-atk-air-cnt
+         threat-summary-capital-air-cnt
+         threat-summary-capital-air?
+         threat-summary-siege-cnt
+         threat-summary-siege?
+         threat-summary-worker-rush-cnt
+         threat-summary-worker-rush?
+         threat-summary-drop-cnt
+         threat-summary-drop?
+         threat-summary-proxy-bldg-cnt
+         threat-summary-proxy?
+         threat-summary-enemy-prod-bldg-cnt
+         threat-summary-enemy-gas-bldg-cnt
+         threat-summary-enemy-aa-cnt
+         threat-summary-enemy-caster-nonqueen?
+         threat-summary-ally-bldg-under-attack?
+         frame-perception-frame
+         frame-perception-race
+         frame-perception-minerals
+         frame-perception-vespene
+         frame-perception-supply-used
+         frame-perception-supply-cap
+         frame-perception-ally-ground-grid
+         frame-perception-ally-all-grid
+         frame-perception-enemy-ground-grid
+         frame-perception-enemy-all-grid
+         frame-perception-ally-combat-units
+         frame-perception-ally-ground-combat
+         frame-perception-ally-air-combat
+         frame-perception-ally-workers
+         frame-perception-ally-queens
+         frame-perception-ally-spellcasters
+         frame-perception-ally-detectors
+         frame-perception-ally-transports
+         frame-perception-ally-injured-transfuse
+         frame-perception-ally-ths
+         frame-perception-ally-completed-ths
+         frame-perception-ally-gas-bldgs
+         frame-perception-ally-in-prog-bldgs
+         frame-perception-dying-in-progress-bldgs
+         fp-ally-in-prog-bldgs
+         fp-dying-in-progress-bldgs
+         frame-perception-enemy-combat-units
+         frame-perception-enemy-ground-combat
+         frame-perception-enemy-air-combat
+         frame-perception-enemy-workers
+         frame-perception-enemy-detectors
+         frame-perception-enemy-cloaked-or-burrowed
+         frame-perception-enemy-ths
+         frame-perception-enemies-within-38-of-th
+         fp-grid-count
+         fp-grid-query-radius
+         fp-grid-count-within
+         fp-grid-nearest
+         fp-grid-cluster-score
+         fp-best-enemy-cluster-values
+         fp-enemy-hostile-near?
+         fp-enemy-weapon-attacker-within?
+         fp-combat-supply-within
+         fp-active-enemy-combat-within?
+         fp-pad-contested?
+         fp-pad-contest-metrics
+         fp-enemy-aa-within?
+         fp-ally-within?
+         fp-enemy-within?
+         fp-enemy-splash-safe?
+         fp-enemy-splash-safe-at?
+         fp-ally-count
+         fp-ally-in-prog-count
+         fp-ally-total-count
+         fp-enemy-count
+         fp-ally-unit-by-tag
+         fp-enemy-unit-by-tag
+         fp-has-home-economy-base?
+         fp-enemy-near-th-14?
+         fp-enemy-near-th-26?
+         fp-enemy-near-th-38?
+         fp-enemy-near-th-40?
+         fp-nearest-enemy-to-own-th-dist
+         fp-ally-army-supply
+         fp-ally-army-val
+         fp-enemy-visible-army-val
+         fp-ally-combat-centroid
+         fp-ally-rich-geyser-count
+         fp-base-half-depletion-horizon-sec
+         fp-ally-remaining-mining-value
+         fp-active-mining-defense-centroid
+         fp-active-mining-frontier-anchor
+         build-frame-perception)

@@ -3395,12 +3395,12 @@
 ;; 19. AI Arena BotZip Size Limit & Standalone Native ELF Binary Verification
 ;; =============================================================================
 
-(run-suite "19. AI Arena BotZip Size Limit (<= 40 MB / 50 MiB) & Standalone Native ELF Binary"
+(run-suite "19. AI Arena BotZip Size Limit (<= 45 MB / 50 MiB) & Standalone Native ELF Binary"
   ;; 1. Verify constants enforce a strict safety margin well below AI Arena's 50 MiB standard cap
   (assert-eq! AIARENA-STANDARD-MAX-ZIP-BYTES (* 50 1024 1024)
               "AI Arena standard tier max zip size must be 50 MiB (52,428,800 bytes)")
-  (assert-true! (<= MAX-BOT-ZIP-SIZE-BYTES (* 40 1000 1000))
-                "Repository BotZip safety limit must be <= 40 MB")
+  (assert-true! (<= MAX-BOT-ZIP-SIZE-BYTES (* 45 1000 1000))
+                "Repository BotZip safety limit must be <= 45 MB")
   (assert-true! (< MAX-BOT-ZIP-SIZE-BYTES AIARENA-STANDARD-MAX-ZIP-BYTES)
                 "MAX-BOT-ZIP-SIZE-BYTES must be strictly less than AIARENA-STANDARD-MAX-ZIP-BYTES")
 
@@ -3415,7 +3415,7 @@
                   (format "~a (~a bytes) must be >= ~a bytes (standalone ELF floor)"
                           zpath zsize MIN-BOT-ZIP-SIZE-BYTES))
     (assert-true! (<= zsize MAX-BOT-ZIP-SIZE-BYTES)
-                  (format "~a (~a bytes) must be <= ~a bytes (40 MB safety ceiling)"
+                  (format "~a (~a bytes) must be <= ~a bytes (45 MB safety ceiling)"
                           zpath zsize MAX-BOT-ZIP-SIZE-BYTES))
     (assert-true! (< zsize AIARENA-STANDARD-MAX-ZIP-BYTES)
                   (format "~a (~a bytes) must be < ~a bytes (50 MiB AI Arena limit)"

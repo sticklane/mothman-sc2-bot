@@ -482,7 +482,7 @@
   (define s : Symbol
     (cond
       [(symbol? sym) sym]
-      [(hash? (cast sym Any)) (symbol-or-default (dyn-hash-ref sym 'type 'unknown) 'unknown)]
+      [(hash? (ann sym Any)) (symbol-or-default (dyn-hash-ref sym 'type 'unknown) 'unknown)]
       [else 'unknown]))
   (case s
     [(robotics-support-bay) 'robotics-bay]

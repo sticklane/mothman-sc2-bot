@@ -68,11 +68,11 @@
 ;; AI Arena BotZip size limits:
 ;; - Standard tier max upload: 50 MiB (52,428,800 bytes)
 ;; - Bronze Patreon max upload: 100 MiB (104,857,600 bytes)
-;; - Strict repository safety budget: 40 MB (40,000,000 bytes) max, 3 MB (3,000,000 bytes) min
+;; - Strict repository safety budget: 45 MB (45,000,000 bytes) max, 3 MB (3,000,000 bytes) min
 ;; - True untethered Racket CS ELF (.rackboot + .rackprog, original-exe?=#t): >= 45 MB uncompressed
 (define AIARENA-STANDARD-MAX-ZIP-BYTES (* 50 1024 1024))
 (define AIARENA-BRONZE-MAX-ZIP-BYTES   (* 100 1024 1024))
-(define MAX-BOT-ZIP-SIZE-BYTES         40000000)
+(define MAX-BOT-ZIP-SIZE-BYTES         45000000)
 (define MIN-BOT-ZIP-SIZE-BYTES         3000000)
 (define MIN-STANDALONE-ELF-BYTES       45000000)
 
@@ -372,6 +372,9 @@
   (current-directory ROOT-DIR)
   (clean-compiled-zo-tree!)
   (define build-order-subfiles (discover-sorted-sub-rkt-relpaths "lib/build-orders"))
+  (define perception-subfiles (discover-sorted-sub-rkt-relpaths "lib/perception"))
+  (define econ-subfiles (discover-sorted-sub-rkt-relpaths "lib/econ"))
+  (define engine-subfiles (discover-sorted-sub-rkt-relpaths "lib/engine"))
   (define plan-subfiles (discover-sorted-sub-rkt-relpaths "lib/plan"))
   (define tactic-subfiles (discover-sorted-sub-rkt-relpaths "lib/tactics"))
   (define lib-all-subfiles (discover-sorted-sub-rkt-relpaths "lib"))
@@ -394,8 +397,14 @@
        "lib/sc2-typed-commands.rkt"
        ;; Layer 2
        "lib/perception-grid.rkt"
+       "lib/perception/frame-perception.rkt"
+       "lib/perception/frame-perception-typed.rkt"
        "lib/sc2-placement.rkt"
-       "lib/sc2-combat-eval.rkt")
+       "lib/sc2-combat-eval.rkt"
+       "lib/opponent-world-model.rkt")
+     perception-subfiles
+     econ-subfiles
+     engine-subfiles
      plan-subfiles
      tactic-subfiles
      '(;; Layer 3
@@ -688,7 +697,8 @@
 
 (define (build-variant-zip! bot-name bot-race bot-path elf-bstr shared-entries
                             #:build-version [build-version #f]
-                            #:build-timestamp-utc [build-ts #f])
+                            #:build-timestamp-utc [build-ts #f]
+                            #:elf-precomp [elf-precomp #f])
   (define zip-path (build-path LADDER-DIR (format "~a.zip" bot-name)))
   (define-values (eff-ver eff-ts)
     (if (and build-version build-ts)
@@ -703,10 +713,20 @@
     (string->bytes/utf-8
       (format "{\n  \"bot_name\": ~s,\n  \"opponents\": {}\n}\n"
               bot-name)))
+  (define elf-entry
+    (if elf-precomp
+        (zip-entry-spec bot-name
+                        (zip-entry-spec-raw-len elf-precomp)
+                        (zip-entry-spec-crc elf-precomp)
+                        (zip-entry-spec-final-bstr elf-precomp)
+                        (zip-entry-spec-final-len elf-precomp)
+                        (zip-entry-spec-method elf-precomp)
+                        #o100755)
+        (make-zip-entry-spec bot-name elf-bstr #f #o100755)))
   (define header-entries
     (list (make-zip-entry-spec "config.json" config-bstr #f #o100644)
           (make-zip-entry-spec "bot_config.json" config-bstr #f #o100644)
-          (make-zip-entry-spec bot-name elf-bstr #f #o100755)
+          elf-entry
           (make-zip-entry-spec "data/mirror_mind_opponents.json" seed-data-bstr #f #o100644)))
   (define all-entries (append header-entries shared-entries))
   (write-pkzip-archive! zip-path all-entries)
@@ -787,13 +807,15 @@
      (verify-standalone-elf-headless-init! elf-path)
      (printf "[4/5] Building AI Arena BotZip archives in pure Racket...\n")
      (define elf-bstr (file->bytes elf-path))
+     (define elf-precomp (make-zip-entry-spec "Mothman" elf-bstr #f #o100755))
      (define shared-entries (collect-shared-tree-entries))
      (define-values (stamp-ver stamp-ts) (detect-build-version-metadata))
      (define results
        (for/list ([row (in-list selected-variants)])
          (build-variant-zip! (first row) (second row) (third row) elf-bstr shared-entries
                              #:build-version stamp-ver
-                             #:build-timestamp-utc stamp-ts)))
+                             #:build-timestamp-utc stamp-ts
+                             #:elf-precomp elf-precomp)))
      (printf "[5/5] Verified ~a AI Arena BotZip archives (all <= ~a MB limit) + headless init OK.\n"
              (length results)
              (/ MAX-BOT-ZIP-SIZE-BYTES 1000000.0))

@@ -68,6 +68,90 @@ TOWNHALL_NAMES = frozenset({
     "Hatchery", "Lair", "Hive",
 })
 
+FLYING_TOWNHALL_NAMES = frozenset({
+    "CommandCenterFlying",
+    "OrbitalCommandFlying",
+})
+
+
+def _is_neutral_mineral_field(unit_type: str) -> bool:
+    return (
+        "Mineral" in unit_type
+        and "Vespene" not in unit_type
+        and "Shield" not in unit_type
+        and "Crystal" not in unit_type
+    )
+
+
+def _cluster_mineral_fields(
+    mineral_pts: list[tuple[float, float]],
+    link_dist: float = 5.5,
+    min_patches: int = 4,
+) -> list[tuple[int, float, float, list[tuple[float, float]]]]:
+    n = len(mineral_pts)
+    if n < min_patches:
+        return []
+    r2 = link_dist * link_dist
+    visited = [False] * n
+    raw: list[tuple[float, float, list[tuple[float, float]]]] = []
+    for i in range(n):
+        if visited[i]:
+            continue
+        visited[i] = True
+        queue = [i]
+        head = 0
+        comp: list[tuple[float, float]] = []
+        while head < len(queue):
+            cur = queue[head]
+            head += 1
+            cx_p, cy_p = mineral_pts[cur]
+            comp.append((float(cx_p), float(cy_p)))
+            for j in range(n):
+                if not visited[j]:
+                    dx = cx_p - mineral_pts[j][0]
+                    dy = cy_p - mineral_pts[j][1]
+                    if dx * dx + dy * dy <= r2:
+                        visited[j] = True
+                        queue.append(j)
+        if len(comp) >= min_patches:
+            mx = sum(p[0] for p in comp) / len(comp)
+            my = sum(p[1] for p in comp) / len(comp)
+            raw.append((mx, my, comp))
+    raw.sort(key=lambda c: (round(c[0], 3), round(c[1], 3)))
+    return [(idx, c[0], c[1], c[2]) for idx, c in enumerate(raw)]
+
+
+def _match_townhall_cluster(
+    x: float | None,
+    y: float | None,
+    clusters: list[tuple[int, float, float, list[tuple[float, float]]]],
+    synth_clusters: list[tuple[int, float, float]],
+) -> int | None:
+    if x is None or y is None:
+        return None
+    if clusters:
+        best_key: tuple[float, float, int] | None = None
+        best_id: int | None = None
+        for cid, cx, cy, patches in clusters:
+            dc = math.hypot(x - cx, y - cy)
+            if dc > 10.5:
+                continue
+            dists = [math.hypot(x - px, y - py) for px, py in patches]
+            dp = min(dists)
+            dp_max = max(dists)
+            if dp <= 8.0 and dp_max <= 9.2:
+                key = (dc, dp, cid)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_id = cid
+        return best_id
+    for cid, sx, sy in synth_clusters:
+        if math.hypot(x - sx, y - sy) <= 14.0:
+            return cid
+    cid = len(synth_clusters)
+    synth_clusters.append((cid, x, y))
+    return cid
+
 # Noisy transient tokens excluded from match_build_events (still tracked cleanly where relevant)
 BUILD_EVENT_SKIP_UNITS = frozenset({
     "Larva", "Egg", "Interceptor", "Broodling", "BroodlingEscort",
@@ -827,14 +911,36 @@ def extract_single_replay(
         # Track map bounds at loop 0, start townhalls, live units, stats, build events, totals
         loop0_xs: list[float] = []
         loop0_ys: list[float] = []
+        loop0_minerals: list[tuple[float, float]] = []
+        mineral_clusters: list[tuple[int, float, float, list[tuple[float, float]]]] = []
+        synth_clusters: list[tuple[int, float, float]] = []
+        clusters_ready = False
         start_pos: dict[int, tuple[float, float]] = {}
 
-        # unit_key=(idx, recycle) -> [pid, unit_type, is_completed]
+        # unit_key=(idx, recycle) -> [pid, utype, is_completed, x, y, flew]
         live_units: dict[tuple[int, int], list[Any]] = {}
-        bases_alive: dict[int, int] = {1: 0, 2: 0}
-        # Track minute-level bases_alive snapshots alongside SPlayerStatsEvent
+        flying_th_idx: dict[int, tuple[int, int]] = {}
+        # Track minute-level canonical bases_alive snapshots alongside SPlayerStatsEvent
         # stats_best[(pid, minute)] = (abs_loop_err, loop, stats_dict, bases_cnt)
         stats_best: dict[tuple[int, int], tuple[int, int, dict[str, Any], int]] = {}
+
+        def _canonical_bases_alive(pid_q: int) -> int:
+            nonlocal clusters_ready, mineral_clusters
+            if not clusters_ready:
+                clusters_ready = True
+                mineral_clusters = _cluster_mineral_fields(loop0_minerals)
+            cids: set[int] = set()
+            for info_u in live_units.values():
+                if (
+                    info_u[0] == pid_q
+                    and info_u[2]
+                    and info_u[1] in TOWNHALL_NAMES
+                    and info_u[1] not in FLYING_TOWNHALL_NAMES
+                ):
+                    cid = _match_townhall_cluster(info_u[3], info_u[4], mineral_clusters, synth_clusters)
+                    if cid is not None:
+                        cids.add(cid)
+            return len(cids)
 
         # unit totals: (pid, unit_type) -> [created, died, first_sec, cur_alive, peak_alive]
         unit_totals: dict[tuple[int, int | str], list[Any]] = {}
@@ -883,12 +989,17 @@ def extract_single_replay(
                 if gl == 0 and x is not None and y is not None:
                     loop0_xs.append(x)
                     loop0_ys.append(y)
+                    if _is_neutral_mineral_field(utype):
+                        loop0_minerals.append((x, y))
                     if pid in (1, 2) and utype in TOWNHALL_NAMES and pid not in start_pos:
                         start_pos[pid] = (x, y)
                 if pid in (1, 2):
-                    live_units[(idx, rec)] = [pid, utype, True]
-                    if utype in TOWNHALL_NAMES:
-                        bases_alive[pid] = bases_alive.get(pid, 0) + 1
+                    is_fly = utype in FLYING_TOWNHALL_NAMES
+                    live_units[(idx, rec)] = [pid, utype, True, x, y, is_fly]
+                    if is_fly:
+                        flying_th_idx[idx] = (idx, rec)
+                    else:
+                        flying_th_idx.pop(idx, None)
                     _rec_unit_born(pid, utype, sec)
                     if gl > 0 and _should_keep_build_event(utype):
                         build_events.append((replay_id, pid, gl, sec, "born", utype, x, y, tag))
@@ -902,7 +1013,8 @@ def extract_single_replay(
                 rec = int(ev.get("m_unitTagRecycle") or 0)
                 tag = (idx << 18) | rec
                 if pid in (1, 2):
-                    live_units[(idx, rec)] = [pid, utype, False]
+                    live_units[(idx, rec)] = [pid, utype, False, x, y, False]
+                    flying_th_idx.pop(idx, None)
                     if _should_keep_build_event(utype):
                         build_events.append((replay_id, pid, gl, sec, "init", utype, x, y, tag))
 
@@ -912,11 +1024,9 @@ def extract_single_replay(
                 tag = (idx << 18) | rec
                 info = live_units.get((idx, rec))
                 if info is not None:
-                    pid, utype, was_done = info
+                    pid, utype, was_done = info[0], info[1], info[2]
                     if not was_done:
                         info[2] = True
-                        if utype in TOWNHALL_NAMES:
-                            bases_alive[pid] = bases_alive.get(pid, 0) + 1
                         _rec_unit_born(pid, utype, sec)
                         if _should_keep_build_event(utype):
                             build_events.append((replay_id, pid, gl, sec, "done", utype, None, None, tag))
@@ -928,15 +1038,14 @@ def extract_single_replay(
                 new_type = _decode_str(ev.get("m_unitTypeName"))
                 info = live_units.get((idx, rec))
                 if info is not None and new_type:
-                    pid, old_type, was_done = info
+                    pid, old_type, was_done = info[0], info[1], info[2]
+                    if new_type in FLYING_TOWNHALL_NAMES:
+                        info[5] = True
+                        flying_th_idx[idx] = (idx, rec)
+                    elif new_type == "PlanetaryFortress":
+                        flying_th_idx.pop(idx, None)
                     if old_type != new_type:
                         if was_done:
-                            old_th = old_type in TOWNHALL_NAMES
-                            new_th = new_type in TOWNHALL_NAMES
-                            if old_th and not new_th:
-                                bases_alive[pid] = max(0, bases_alive.get(pid, 0) - 1)
-                            elif new_th and not old_th:
-                                bases_alive[pid] = bases_alive.get(pid, 0) + 1
                             # Decrement old alive count, record morph into new type
                             old_rec = unit_totals.get((pid, old_type))
                             if old_rec is not None and old_rec[3] > 0:
@@ -964,18 +1073,34 @@ def extract_single_replay(
                         ):
                             build_events.append((replay_id, pid, gl, sec, "morph", new_type, None, None, tag))
 
+            elif et == "NNet.Replay.Tracker.SUnitPositionsEvent":
+                if flying_th_idx:
+                    idx_cur = int(ev.get("m_firstUnitIndex") or 0)
+                    items = ev.get("m_items") or ()
+                    n_it = len(items)
+                    k = 0
+                    while k + 2 < n_it:
+                        idx_cur += int(items[k])
+                        ukey = flying_th_idx.get(idx_cur)
+                        if ukey is not None:
+                            uinfo = live_units.get(ukey)
+                            if uinfo is not None and uinfo[5]:
+                                uinfo[3] = float(items[k + 1])
+                                uinfo[4] = float(items[k + 2])
+                        k += 3
+
             elif et == "NNet.Replay.Tracker.SUnitDiedEvent":
                 idx = int(ev.get("m_unitTagIndex") or 0)
                 rec = int(ev.get("m_unitTagRecycle") or 0)
                 tag = (idx << 18) | rec
                 x = _safe_float(ev.get("m_x"))
                 y = _safe_float(ev.get("m_y"))
+                if flying_th_idx.get(idx) == (idx, rec):
+                    flying_th_idx.pop(idx, None)
                 info = live_units.pop((idx, rec), None)
                 if info is not None:
-                    pid, utype, was_done = info
+                    pid, utype, was_done = info[0], info[1], info[2]
                     if was_done:
-                        if utype in TOWNHALL_NAMES:
-                            bases_alive[pid] = max(0, bases_alive.get(pid, 0) - 1)
                         _rec_unit_died(pid, utype)
                     if _should_keep_build_event(utype):
                         build_events.append((replay_id, pid, gl, sec, "died", utype, x, y, tag))
@@ -997,7 +1122,7 @@ def extract_single_replay(
                 if err <= 450:
                     prev = stats_best.get((pid, minute))
                     if prev is None or err < prev[0]:
-                        stats_best[(pid, minute)] = (err, gl, st, bases_alive.get(pid, 0))
+                        stats_best[(pid, minute)] = (err, gl, st, _canonical_bases_alive(pid))
 
         # Compute map center and spawn corner
         if loop0_xs and loop0_ys:

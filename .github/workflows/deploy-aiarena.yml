@@ -225,7 +225,7 @@ jobs:
               return resolved
 
           def repack_named_zip(src_zip: str, base_name: str, target_name: str, out_zip: str, cheese_mode: bool = False, cheese_profile: str = "auto"):
-              with zipfile.ZipFile(src_zip, "r") as zin, zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+              with zipfile.ZipFile(src_zip, "r") as zin, zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
                   for info in zin.infolist():
                       data = zin.read(info.filename)
                       new_name = target_name if info.filename == base_name else info.filename

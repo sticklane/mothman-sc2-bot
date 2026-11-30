@@ -147,6 +147,8 @@
  enemy-combat-unit-excluded-sym?
  combat-unit-record?
  l1b-enemy-army-supply-and-workers
+ obs-canonical-townhall-coords
+ count-canonical-townhalls
  l2-combat-supply-within?
  l2-brain-authorized-research-or-tech?
  l2-protoss-contested-natural?
@@ -3310,6 +3312,115 @@
           (thread-cell-set! filter-rush-threat-cache-cell (vector enemy-units bx by nx ny res)))
         res)))
 
+;; L96B: First-principles canonical expansion base clustering & Town Hall placement filter.
+;; Excludes flying Town Halls, hallucinations, off-pad/mid-map Town Halls (when map expansion
+;; pads or mineral patches are present on `obs`), and duplicate Town Halls within the same
+;; expansion cluster (`<= 14.0t`, such as Zerg macro Hatcheries or Terran in-main CCs).
+(define (grounded-townhall-hash? b)
+  (and (hash? b)
+       (not (eq? (hash-ref b 'flying #f) #t))
+       (not (eq? (hash-ref b 'flying? #f) #t))
+       (not (eq? (hash-ref b 'is-flying #f) #t))
+       (not (eq? (hash-ref b 'is-hallucination #f) #t))
+       (not (eq? (hash-ref b 'hallucination #f) #t))
+       (not (eq? (hash-ref b 'hallucination? #f) #t))
+       (let ([raw-t (unit-type-sym b)])
+         (and (not (memq raw-t '(command-center-flying orbital-command-flying)))
+              (not (not (memq (fast-canonical-structure-sym raw-t)
+                              '(command-center orbital-command planetary-fortress
+                                nexus hatchery lair hive))))))))
+
+(define (extract-pad-coord-pair p)
+  (cond
+    [(and (pair? p) (real? (car p)) (real? (cdr p)))
+     (cons (exact->inexact (car p)) (exact->inexact (cdr p)))]
+    [(and (pair? p) (real? (car p)) (pair? (cdr p)) (real? (cadr p)))
+     (cons (exact->inexact (car p)) (exact->inexact (cadr p)))]
+    [(and (hash? p) (real? (hash-ref p 'x #f)) (real? (hash-ref p 'y #f)))
+     (cons (exact->inexact (hash-ref p 'x)) (exact->inexact (hash-ref p 'y)))]
+    [else #f]))
+
+(define (obs-canonical-townhall-coords-and-coordless obs bldg-list)
+  (define raw-pads
+    (let ([p1 (hash-ref obs 'expansion-pads #f)])
+      (if (and (list? p1) (pair? p1)) p1 '())))
+  (define raw-mps
+    (let ([m1 (hash-ref obs 'mineral-patches #f)])
+      (if (and (list? m1) (>= (length m1) 4)) m1 '()))) ; physics: >=4 mineral patches form a canonical base cluster
+  (define raw-geysers
+    (let ([g1 (hash-ref obs 'geysers (hash-ref obs 'vespene-geysers #f))])
+      (if (and (list? g1) (>= (length g1) 2)) g1 '()))) ; physics: >=2 geysers indicate map resource geometry
+  (define has-map-geometry? (or (pair? raw-pads) (pair? raw-mps) (pair? raw-geysers)))
+  (define known-anchor-pts
+    (if (not has-map-geometry?)
+        '()
+        (let* ([push-xy!
+                (lambda (kx ky acc)
+                  (define vx (hash-ref obs kx #f))
+                  (define vy (hash-ref obs ky #f))
+                  (if (and (real? vx) (real? vy))
+                      (cons (cons (exact->inexact vx) (exact->inexact vy)) acc)
+                      acc))]
+               [a0 (push-xy! 'base-x 'base-y '())]
+               [a1 (push-xy! 'natural-x 'natural-y (push-xy! 'nat-x 'nat-y a0))]
+               [a2 (push-xy! 'third-x 'third-y a1)]
+               [a3 (push-xy! 'fourth-x 'fourth-y a2)]
+               [a4 (push-xy! 'enemy-x 'enemy-y a3)]
+               [a5 (push-xy! 'enemy-natural-x 'enemy-natural-y
+                             (push-xy! 'enemy-expand-x 'enemy-expand-y
+                                       (push-xy! 'enemy-exp-x 'enemy-exp-y a4)))]
+               [a6 (push-xy! 'enemy-third-x 'enemy-third-y a5)]
+               [a7 (push-xy! 'enemy-fourth-x 'enemy-fourth-y a6)])
+          (for/fold ([acc a7]) ([rp (in-list raw-pads)])
+            (define pt (extract-pad-coord-pair rp))
+            (if pt (cons pt acc) acc)))))
+  (define (canonical-pt? bx by)
+    (or (not has-map-geometry?)
+        (for/or ([ap (in-list known-anchor-pts)])
+          (define dx (- bx (car ap)))
+          (define dy (- by (cdr ap)))
+          (<= (+ (* dx dx) (* dy dy)) 49.0)) ; physics: 7.0t^2 canonical expansion pad center tolerance
+        (for/or ([mp (in-list raw-mps)])
+          (and (hash? mp)
+               (real? (hash-ref mp 'x #f))
+               (real? (hash-ref mp 'y #f))
+               (let ([dx (- bx (exact->inexact (hash-ref mp 'x)))]
+                     [dy (- by (exact->inexact (hash-ref mp 'y)))])
+                 (<= (+ (* dx dx) (* dy dy)) 64.0)))) ; physics: 8.0t^2 canonical mineral patch proximity
+        (for/or ([gy (in-list raw-geysers)])
+          (and (hash? gy)
+               (real? (hash-ref gy 'x #f))
+               (real? (hash-ref gy 'y #f))
+               (let ([dx (- bx (exact->inexact (hash-ref gy 'x)))]
+                     [dy (- by (exact->inexact (hash-ref gy 'y)))])
+                 (<= (+ (* dx dx) (* dy dy)) 90.25)))))) ; physics: 9.5t^2 canonical vespene geyser proximity
+  (define-values (rev-coords coordless-cnt)
+    (for/fold ([dedup '()] [cless 0]) ([b (in-list (if (list? bldg-list) bldg-list '()))])
+      (cond
+        [(not (grounded-townhall-hash? b))
+         (values dedup cless)]
+        [(and (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f)))
+         (define bx (exact->inexact (hash-ref b 'x)))
+         (define by (exact->inexact (hash-ref b 'y)))
+         (if (and (canonical-pt? bx by)
+                  (not (for/or ([ex (in-list dedup)])
+                         (define dx (- bx (car ex)))
+                         (define dy (- by (cdr ex)))
+                         (<= (+ (* dx dx) (* dy dy)) 196.0)))) ; physics: 14.0t^2 distinct canonical base cluster separation
+             (values (cons (cons bx by) dedup) cless)
+             (values dedup cless))]
+        [else
+         (values dedup (add1 cless))])))
+  (values (reverse rev-coords) coordless-cnt))
+
+(define (obs-canonical-townhall-coords obs bldg-list)
+  (define-values (coords _cless) (obs-canonical-townhall-coords-and-coordless obs bldg-list))
+  coords)
+
+(define (count-canonical-townhalls obs bldg-list)
+  (define-values (coords cless) (obs-canonical-townhall-coords-and-coordless obs bldg-list))
+  (+ (length coords) cless))
+
 (define (l1b-enemy-army-supply-and-workers obs rt frame)
   (define enemy-units (hash-ref obs 'enemy-units '()))
   (define enemy-bldgs (hash-ref obs 'enemy-buildings '()))
@@ -3346,12 +3457,7 @@
           1
           0)))
   (define vis-enemy-ths
-    (for/sum ([eb (in-list enemy-bldgs)])
-      (if (and (hash? eb)
-               (memq (fast-canonical-structure-sym (unit-type-sym eb))
-                     '(command-center orbital-command planetary-fortress nexus hatchery lair hive)))
-          1
-          0)))
+    (count-canonical-townhalls obs enemy-bldgs))
   (define remembered-sup (exact->inexact (hash-ref wstate 'recent-enemy-army-supply 0.0)))
   (define remembered-frame (hash-ref wstate 'recent-enemy-army-frame -9999))
   (define decayed-remembered
@@ -3679,13 +3785,11 @@
                    vis-enemy-army-sup
                    (hash-ref wstate 'recent-enemy-army-supply 0.0)))
     (hash-set! wstate 'recent-enemy-army-frame frame))
-  ;; Detect enemy Town Hall destruction when a previously seen enemy TH vanishes under friendly vision
+  ;; Detect enemy Town Hall destruction when a previously seen grounded enemy TH vanishes under friendly vision
   (define seen-th-coords (hash-ref wstate 'seen-enemy-ths (hash)))
   (define cur-th-coords
     (for/fold ([acc (hash)]) ([eb (in-list enemy-bldgs)])
-      (if (and (hash? eb)
-               (memq (fast-canonical-structure-sym (unit-type-sym eb))
-                     '(command-center orbital-command planetary-fortress nexus hatchery lair hive)))
+      (if (grounded-townhall-hash? eb)
           (let ([tid (hash-ref eb 'id #f)]
                 [ex (hash-ref eb 'x #f)]
                 [ey (hash-ref eb 'y #f)])
@@ -5291,16 +5395,13 @@
 (define (l2-enemy-base-and-gas-counts enemy-bldgs obs)
   (define eb-from-obs (hash-ref obs 'enemy-bases #f))
   (define eg-from-obs (hash-ref obs 'enemy-gas-count #f))
-  (define th-cnt 0)
+  (define th-cnt (count-canonical-townhalls obs enemy-bldgs))
   (define gas-cnt 0)
   (for ([b (in-list enemy-bldgs)]
         #:when (hash? b))
     (define cs (fast-canonical-structure-sym (unit-type-sym b)))
-    (cond
-      [(memq cs '(hatchery lair hive nexus command-center orbital-command planetary-fortress))
-       (set! th-cnt (add1 th-cnt))]
-      [(memq cs '(extractor extractor-rich assimilator assimilator-rich refinery refinery-rich))
-       (set! gas-cnt (add1 gas-cnt))]))
+    (when (memq cs '(extractor extractor-rich assimilator assimilator-rich refinery refinery-rich))
+      (set! gas-cnt (add1 gas-cnt))))
   (values (max 1
                th-cnt
                (if (real? eb-from-obs) (inexact->exact (floor eb-from-obs)) 0))
@@ -9079,7 +9180,9 @@
   (set-l2-ctx-prev-tel-early! ctx prev-tel-early)
   (define townhalls (frame-perception-ally-ths fp))
   (set-l2-ctx-townhalls! ctx townhalls)
-  (define active-bases (max 1 (length townhalls)))
+  (define-values (canonical-ally-th-coords coordless-ally-ths)
+    (obs-canonical-townhall-coords-and-coordless obs townhalls))
+  (define active-bases (max 1 (+ (length canonical-ally-th-coords) coordless-ally-ths)))
   (set-l2-ctx-active-bases! ctx active-bases)
   (define early-race-th-sym
     (case race
@@ -9091,15 +9194,24 @@
     (for/list ([b (in-list townhalls)] #:when (and (hash? b) (hash-has-key? b 'x) (hash-has-key? b 'y)))
       (cons (hash-ref b 'x base-x) (hash-ref b 'y base-y))))
   (define owned-base-coords
-    (cons (cons base-x base-y)
-          (if (>= active-bases 2)
-              (cons (cons nat-x nat-y)
-                    (if (>= active-bases 3)
-                        (cons (cons third-x third-y) th-coords)
-                        th-coords))
-              (if (>= active-bases 3)
-                  (cons (cons third-x third-y) th-coords)
-                  th-coords))))
+    (cond
+      [(> coordless-ally-ths 0)
+       (cons (cons base-x base-y)
+             (if (>= active-bases 2)
+                 (cons (cons nat-x nat-y)
+                       (if (>= active-bases 3)
+                           (cons (cons third-x third-y) th-coords)
+                           th-coords))
+                 th-coords))]
+      [(pair? canonical-ally-th-coords)
+       (if (for/or ([pt (in-list canonical-ally-th-coords)])
+             (define dx (- base-x (car pt)))
+             (define dy (- base-y (cdr pt)))
+             (<= (+ (* dx dx) (* dy dy)) 196.0)) ; physics: 14.0t^2 main base cluster match
+           canonical-ally-th-coords
+           (cons (cons base-x base-y) canonical-ally-th-coords))]
+      [else
+       (list (cons base-x base-y))]))
   (set-l2-ctx-owned-base-coords! ctx owned-base-coords)
   (define ally-combat-units
     (for/list ([u (in-list (frame-perception-ally-combat-units fp))]
@@ -17281,7 +17393,7 @@
             (hash-set! m ksym kcnt))))
       (reuse-or-freeze-hasheq! l2-sc 'enemy-u-counts-immut m)))
   (set-l2-ctx-enemy-u-counts! ctx enemy-u-counts)
-  (define l85-vis-enemy-th-cnt (length (frame-perception-enemy-ths fp-p8)))
+  (define l85-vis-enemy-th-cnt (count-canonical-townhalls obs (l2-ctx-enemy-bldgs ctx)))
   (define l85-vis-enemy-gas-cnt
     (+ (fp-enemy-count fp-p8 'extractor) (fp-enemy-count fp-p8 'extractor-rich)
        (fp-enemy-count fp-p8 'refinery) (fp-enemy-count fp-p8 'refinery-rich)
@@ -21514,7 +21626,8 @@
   (define in-base-proxy-detected? (l2-ctx-in-base-proxy-detected? ctx))
   (define live-army-supply (l2-ctx-live-army-supply ctx)) (define live-enemy-threat-supply (l2-ctx-live-enemy-threat-supply ctx))
   (define live-game? (l2-ctx-live-obs-harvesters? ctx)) (define max-escrow-timeout-frames (l2-ctx-max-escrow-timeout-frames ctx))
-  (define natural-blocked? (l2-ctx-natural-blocked? ctx)) (define nexuses (l2-ctx-nexuses ctx)) (define nx-cnt (length nexuses))
+  (define natural-blocked? (l2-ctx-natural-blocked? ctx)) (define nexuses (l2-ctx-nexuses ctx))
+  (define nx-cnt (if (> (length nexuses) 0) active-bases 0))
   (define oledger (l2-ctx-oledger ctx)) (define open-prod-slots (l2-ctx-open-prod-slots ctx))
   (define orphaned-prereqs (l2-ctx-orphaned-prereqs ctx)) (define prio-saving-for-sym (l2-ctx-prio-saving-for-sym ctx))
   (define prio-scheduled-actions (l2-ctx-prio-scheduled-actions ctx)) (define protoss-aa-needed? (l2-ctx-protoss-aa-needed? ctx))
@@ -23334,8 +23447,7 @@
                                   (exact->inexact (hash-ref mp 'y base-y))
                                   (hash-ref mp 'mineral-contents 1500)
                                   (not (eqv? (hash-ref mp 'display-type 1) 2)))))
-          (define active-bases
-            (max 1 (count (lambda (th) (and (macro-th-info-completed? th) (not (macro-th-info-flying? th)))) th-infos)))
+          (define active-bases (max 1 (l2-ctx-active-bases ctx)))
           (define pol
             (evaluate-terran-mule-policy
              #:latch mule-policy-latch
@@ -24180,11 +24292,11 @@
   (define desired-refineries
     (if (and early-survival-crisis? (not terran-cannon-breakout-mode?) (null? active-refineries))
         0
-        (min (* SC2-GEYSERS-PER-BASE (length ccs))
+        (min (* SC2-GEYSERS-PER-BASE (l2-ctx-active-bases ctx))
              (if live-game?
                  (cond
-                   [(and (>= (length ccs) 4) (>= total-workers 62) (< (l2-ctx-gas ctx) 600)) 8] ; pro-data: 4-base gas scaling
-                   [(and (>= (length ccs) 3) (>= total-workers 50) (< (l2-ctx-gas ctx) 450)) 6] ; pro-data: 3-base gas scaling
+                   [(and (>= (l2-ctx-active-bases ctx) 4) (>= total-workers 62) (< (l2-ctx-gas ctx) 600)) 8] ; pro-data: 4-base gas scaling
+                   [(and (>= (l2-ctx-active-bases ctx) 3) (>= total-workers 50) (< (l2-ctx-gas ctx) 450)) 6] ; pro-data: 3-base gas scaling
                    [(and (>= eff-phase-supply 56) (>= total-workers 42) (< (l2-ctx-gas ctx) 350)) 4] ; pro-data: 2-base 4-gas
                    [(and (>= eff-phase-supply 44) (>= total-workers 34) (< (l2-ctx-gas ctx) 300)) 3] ; pro-data: 2-base 3-gas
                    [(and (or (memq 'factory (l2-ctx-bldg-types ctx)) (>= eff-phase-supply 22))
@@ -26199,6 +26311,8 @@
   (set-live-bot-runtime-last-telemetry!
    rt
    (hash-set* (if (hash? prev-tel) prev-tel (hash))
+              'active-bases (l2-ctx-active-bases ctx)
+              'owned-base-coords (l2-ctx-owned-base-coords ctx)
               'priority-summary prio-summary
               'priority-log-line prio-log-line
               'effective-enemy-race effective-enemy-race
@@ -31008,7 +31122,7 @@
   (define geysers-eval
     (let ([v (hash-ref obs 'vespene-geysers '())])
       (if (list? v) v '())))
-  (define eval-active-bases (max 1 (length l64-live-th-recs)))
+  (define eval-active-bases (max 1 (count-canonical-townhalls obs ally-bldgs)))
   (define eval-frontier-anchor
     (and (frame-perception? fp-eval)
          (>= eval-active-bases 3)
@@ -40849,12 +40963,7 @@
     (define eff-block-acts
       (if (not live-block-obs?)
           raw-block-acts
-          (let ([active-bases-now
-                 (count (lambda (b)
-                          (and (hash? b)
-                               (memq (fast-canonical-structure-sym (unit-type-sym b))
-                                     '(hatchery lair hive nexus command-center orbital-command planetary-fortress))))
-                        ally-bldgs)]
+          (let ([active-bases-now (count-canonical-townhalls obs ally-bldgs)]
                 [mins-now (exact->inexact (fast-finite-real (hash-ref obs 'minerals 0.0) 0.0))])
             (if (and (>= active-bases-now 2) (>= mins-now 450.0) (>= frame 3360))
                 raw-block-acts

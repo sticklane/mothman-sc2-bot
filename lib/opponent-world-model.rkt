@@ -1588,8 +1588,43 @@
   (define th-bldgs
     (for/list ([rec (in-hash-values known-bldgs)]
                #:when (and (hash-has-key? TOWNHALL-SYM-SET (tracked-enemy-bldg-canon-type rec))
+                           (not (memq (tracked-enemy-bldg-type rec)
+                                      '(command-center-flying orbital-command-flying)))
                            (not (tracked-enemy-bldg-is-proxy? rec))))
       rec))
+  (define obs-mineral-pts
+    (let ([raw-m (hash-ref obs 'mineral-patches #f)])
+      (if (and (list? raw-m) (>= (length raw-m) 4)) ; physics: >=4 patches form a canonical base mineral line
+          (for/list ([mp (in-list raw-m)]
+                     #:when (and (hash? mp) (real? (hash-ref mp 'x #f)) (real? (hash-ref mp 'y #f))))
+            (cons (exact->inexact (hash-ref mp 'x)) (exact->inexact (hash-ref mp 'y))))
+          '())))
+  (define obs-geyser-pts
+    (let ([raw-g (hash-ref obs 'geysers (hash-ref obs 'vespene-geysers #f))])
+      (if (and (list? raw-g) (>= (length raw-g) 2)) ; physics: >=2 geysers indicate map resource geometry
+          (for/list ([gy (in-list raw-g)]
+                     #:when (and (hash? gy) (real? (hash-ref gy 'x #f)) (real? (hash-ref gy 'y #f))))
+            (cons (exact->inexact (hash-ref gy 'x)) (exact->inexact (hash-ref gy 'y))))
+          '())))
+  (define has-explicit-exp-pads?
+    (let ([p1 (hash-ref obs 'expansion-pads #f)])
+      (and (list? p1) (pair? p1))))
+  (define has-map-pad-geometry?
+    (or (and has-explicit-exp-pads? (pair? cur-ring-pads))
+        (>= (length obs-mineral-pts) 4) ; physics: >=4 mineral patches define map resource geometry
+        (>= (length obs-geyser-pts) 2))) ; physics: >=2 vespene geysers define map resource geometry
+  (define (canonical-enemy-th-pt? tx ty)
+    (or (not has-map-pad-geometry?)
+        (<= (dist2 tx ty enemy-x enemy-y) 49.0) ; physics: 7.0t^2 canonical expansion pad footprint tolerance
+        (<= (dist2 tx ty base-x base-y) 49.0) ; physics: 7.0t^2 canonical expansion pad footprint tolerance
+        (for/or ([pd (in-list (opponent-world-model-pads owm))])
+          (<= (dist2 tx ty (pad-belief-entry-x pd) (pad-belief-entry-y pd)) 49.0)) ; physics: 7.0t^2 pad tolerance
+        (for/or ([rp (in-list cur-ring-pads)])
+          (<= (dist2 tx ty (vector-ref rp 0) (vector-ref rp 1)) 49.0)) ; physics: 7.0t^2 ring pad tolerance
+        (for/or ([mp (in-list obs-mineral-pts)])
+          (<= (dist2 tx ty (car mp) (cdr mp)) 64.0)) ; physics: 8.0t^2 canonical mineral patch proximity
+        (for/or ([gp (in-list obs-geyser-pts)])
+          (<= (dist2 tx ty (car gp) (cdr gp)) 90.25)))) ; physics: 9.5t^2 canonical vespene geyser proximity
   (define flying-ally-units (filter (lambda (u) (and (hash? u) (ally-unit-flying-for-sight? u))) ally-units))
   (define pad-clear-verified-ht
     (let ([ht (hash-ref ring-st 'pad-clear-verified #f)])
@@ -1642,10 +1677,14 @@
          (set-pad-belief-entry-last-cleared-frame! pd frame)
          (hash-set! pad-clear-verified-ht plabel verified?))]))
 
-  ;; L86 Track 1: Update full expansion-ring pad vision & enemy TownHall presence
+  ;; L86 Track 1 + L96B: Update full expansion-ring pad vision & canonical enemy TownHall presence
   (define visible-enemy-th-pts
     (for/list ([b (in-list enemy-bldgs)]
                #:when (and (hash? b)
+                           (not (eq? (hash-ref b 'flying? #f) #t))
+                           (not (eq? (hash-ref b 'flying #f) #t))
+                           (not (eq? (hash-ref b 'is-flying #f) #t))
+                           (not (memq (unit-type-sym b) '(command-center-flying orbital-command-flying)))
                            (hash-has-key? TOWNHALL-SYM-SET (sc2-canonical-structure-sym (unit-type-sym b)))
                            (not (hash-ref b 'is-proxy? #f))
                            (real? (hash-ref b 'x #f))
@@ -1702,34 +1741,38 @@
     (let* ([raw-pts
             (append
              (if main-pad-empty? '() (list (cons enemy-x enemy-y)))
-             (for/list ([th (in-list th-bldgs)])
+             (for/list ([th (in-list th-bldgs)]
+                        #:when (canonical-enemy-th-pt? (tracked-enemy-bldg-x th) (tracked-enemy-bldg-y th)))
                (cons (tracked-enemy-bldg-x th) (tracked-enemy-bldg-y th)))
-             visible-enemy-th-pts
+             (for/list ([pt (in-list visible-enemy-th-pts)]
+                        #:when (canonical-enemy-th-pt? (car pt) (cdr pt)))
+               pt)
              (for/list ([rp (in-list cur-ring-pads)]
                         #:when (vector-ref rp 3))
                (cons (vector-ref rp 0) (vector-ref rp 1))))]
            [pruned
             (for/list ([pt (in-list raw-pts)]
-                       #:when (or (visible-enemy-th-near? (car pt) (cdr pt) 100.0)
-                                  (not (ally-or-scan-sees-point? (car pt) (cdr pt) 100.0))))
+                       #:when (or (visible-enemy-th-near? (car pt) (cdr pt) 100.0) ; physics: 10.0t^2 visible TH confirmation
+                                  (not (ally-or-scan-sees-point? (car pt) (cdr pt) 100.0)))) ; physics: 10.0t^2 sight clear check
               pt)])
       (reverse
        (for/fold ([dedup '()]) ([pt (in-list pruned)])
          (if (for/or ([ex (in-list dedup)])
-               (< (dist2 (car pt) (cdr pt) (car ex) (cdr ex)) 64.0))
+               (<= (dist2 (car pt) (cdr pt) (car ex) (cdr ex)) 196.0)) ; physics: 14.0t^2 distinct canonical base separation
              dedup
              (cons pt dedup))))))
   (hash-set! ring-st 'confirmed-enemy-base-pts confirmed-enemy-base-pts)
 
   ;; Step F: Reconstruct Base & Geyser Timelines + Happy-Path Deviation
-  ;; L86D: Spatially deduplicate `confirmed-base-ready-frames` (`<= 4.0t` -> `dist2 <= 16.0`)
-  ;; and compute `confirmed-bases` STRICTLY from spatially deduped `confirmed-enemy-base-pts`
-  ;; (NEVER un-deduped `(length th-bldgs)`!).
+  ;; L86D + L96B: Filter to canonically placed enemy TownHalls and spatially deduplicate
+  ;; expansion clusters (`<= 14.0t` -> `dist2 <= 196.0`) so macro Hatcheries, off-pad
+  ;; TownHalls, and same-base rebuilds never inflate `confirmed-bases`.
   (define dedup-exp-th-ready-frames
     (let ([clusters
            (for/fold ([acc '()])
                      ([th (in-list th-bldgs)]
-                      #:when (> (dist2 (tracked-enemy-bldg-x th) (tracked-enemy-bldg-y th) enemy-x enemy-y) 100.0))
+                      #:when (and (> (dist2 (tracked-enemy-bldg-x th) (tracked-enemy-bldg-y th) enemy-x enemy-y) 196.0) ; physics: >14.0t from enemy main
+                                  (canonical-enemy-th-pt? (tracked-enemy-bldg-x th) (tracked-enemy-bldg-y th))))
              (define tx (tracked-enemy-bldg-x th))
              (define ty (tracked-enemy-bldg-y th))
              (define trf (tracked-enemy-bldg-ready-frame th))
@@ -1737,7 +1780,7 @@
              (define next-acc
                (for/list ([cl (in-list acc)])
                  (if (and (not matched?)
-                          (<= (dist2 tx ty (vector-ref cl 0) (vector-ref cl 1)) 16.0))
+                          (<= (dist2 tx ty (vector-ref cl 0) (vector-ref cl 1)) 196.0)) ; physics: 14.0t^2 canonical base cluster dedup
                      (begin
                        (set! matched? #t)
                        (vector (vector-ref cl 0) (vector-ref cl 1) (min trf (vector-ref cl 2))))

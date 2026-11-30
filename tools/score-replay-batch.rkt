@@ -38,7 +38,9 @@
          json
          "../lib/sc2-mpq-replay-parser.rkt")
 
-(provide score-batch-worker-main)
+(provide score-batch-worker-main
+         cluster-mineral-fields
+         match-th-canonical-cluster)
 
 (define-runtime-path THIS-MODULE "score-replay-batch.rkt")
 
@@ -129,6 +131,103 @@
 (define TOWNHALL-SET
   (set "Hatchery" "Lair" "Hive" "CommandCenter" "OrbitalCommand" "PlanetaryFortress"
        "CommandCenterFlying" "OrbitalCommandFlying" "Nexus"))
+
+(define FLYING-TOWNHALL-SET
+  (set "CommandCenterFlying" "OrbitalCommandFlying"))
+
+(define (neutral-mineral-field-name? ut)
+  (and (string-contains? ut "Mineral")
+       (not (string-contains? ut "Vespene"))
+       (not (string-contains? ut "Shield"))
+       (not (string-contains? ut "Crystal"))))
+
+;; Cluster loop-0 neutral mineral fields into canonical expansion mineral lines
+;; (`link-dist <= 5.5t` -> `r2 <= 30.25`, `min-patches >= 4` to exclude 1-3 patch walls).
+;; Returns list of `#(cid cx cy patches-list)`.
+(define (cluster-mineral-fields mineral-pts [link-dist 5.5] [min-patches 4])
+  (define pts (list->vector mineral-pts))
+  (define n (vector-length pts))
+  (if (< n min-patches)
+      '()
+      (let ([visited (make-vector n #f)]
+            [r2 (* link-dist link-dist)]
+            [raw '()])
+        (for ([i (in-range n)] #:when (not (vector-ref visited i)))
+          (vector-set! visited i #t)
+          (define comp
+            (let bfs ([q (list i)] [acc '()])
+              (if (null? q)
+                  acc
+                  (let* ([cur (car q)]
+                         [pcur (vector-ref pts cur)]
+                         [px (car pcur)]
+                         [py (cdr pcur)])
+                    (define next-q
+                      (for/fold ([nq (cdr q)]) ([j (in-range n)] #:when (not (vector-ref visited j)))
+                        (define pj (vector-ref pts j))
+                        (define dx (- px (car pj)))
+                        (define dy (- py (cdr pj)))
+                        (if (<= (+ (* dx dx) (* dy dy)) r2)
+                            (begin (vector-set! visited j #t) (cons j nq))
+                            nq)))
+                    (bfs next-q (cons pcur acc))))))
+          (when (>= (length comp) min-patches)
+            (define cnt (exact->inexact (length comp)))
+            (define cx (/ (for/sum ([p (in-list comp)]) (car p)) cnt))
+            (define cy (/ (for/sum ([p (in-list comp)]) (cdr p)) cnt))
+            (set! raw (cons (list cx cy comp) raw))))
+        (define sorted
+          (sort raw (lambda (a b)
+                      (or (< (first a) (- (first b) 1e-3))
+                          (and (<= (abs (- (first a) (first b))) 1e-3)
+                               (< (second a) (second b)))))))
+        (for/list ([c (in-list sorted)] [idx (in-naturals)])
+          (vector idx (first c) (second c) (third c))))))
+
+;; Match TownHall `(x, y)` to a canonical mineral cluster iff nearest patch `<= 8.0t`,
+;; farthest patch `<= 9.2t` (verifies `(x, y)` sits at the center of curvature of the
+;; mineral arc rather than beside/behind the mineral line), and cluster centroid `<= 10.5t`.
+(define (match-th-canonical-cluster x y clusters [synth-box #f])
+  (define fx (exact->inexact x))
+  (define fy (exact->inexact y))
+  (cond
+    [(pair? clusters)
+     (define best-cid #f)
+     (define best-dc +inf.0)
+     (define best-dp +inf.0)
+     (for ([cl (in-list clusters)])
+       (define dx (- fx (vector-ref cl 1)))
+       (define dy (- fy (vector-ref cl 2)))
+       (define dc2 (+ (* dx dx) (* dy dy)))
+       (when (<= dc2 110.25) ; <= 10.5t to cluster centroid
+         (define-values (dp2 dp-max2)
+           (for/fold ([m +inf.0] [mx 0.0]) ([pt (in-list (vector-ref cl 3))])
+             (define pdx (- fx (car pt)))
+             (define pdy (- fy (cdr pt)))
+             (define d2 (+ (* pdx pdx) (* pdy pdy)))
+             (values (min m d2) (max mx d2))))
+         (when (and (<= dp2 64.0) (<= dp-max2 84.64)) ; <= 8.0t min & <= 9.2t max patch dist (canonical pad center)
+           (define dc (sqrt dc2))
+           (define dp (sqrt dp2))
+           (when (or (< dc (- best-dc 1e-6))
+                     (and (<= (abs (- dc best-dc)) 1e-6) (< dp best-dp)))
+             (set! best-dc dc)
+             (set! best-dp dp)
+             (set! best-cid (vector-ref cl 0))))))
+     best-cid]
+    [synth-box
+     (define cur (unbox synth-box))
+     (define hit
+       (for/first ([sc (in-list cur)]
+                   #:when (let ([dx (- fx (vector-ref sc 1))]
+                                [dy (- fy (vector-ref sc 2))])
+                            (<= (+ (* dx dx) (* dy dy)) 196.0))) ; <= 14.0t synthetic cluster
+         (vector-ref sc 0)))
+     (or hit
+         (let ([nid (length cur)])
+           (set-box! synth-box (cons (vector nid fx fy) cur))
+           nid))]
+    [else #f]))
 
 (define GAS-BLDG-SET
   (set "Extractor" "ExtractorRich" "Refinery" "RefineryRich" "Assimilator" "AssimilatorRich"))
@@ -1105,8 +1204,76 @@
           (define roach-warren-sec (make-hasheqv))
           (define aa-tech-first-sec (make-hasheqv))
           ;; W15-LOOP-2: Frame-0 neutral mineral bounds for map_symmetry_kind inference
+          ;; + L96B canonical mineral-cluster TownHall tracker (excludes macro Hatcheries,
+          ;; off-pad Hatcheries, in-base CCs before landing, and duplicate/rebuilt same-pad THs)
           (define min-x0 +inf.0) (define max-x0 -inf.0)
           (define min-y0 +inf.0) (define max-y0 -inf.0)
+          (define loop0-mineral-pts '())
+                  (define starting-th-list '()) ; (list tag u-idx p fx fy)
+          (define canonical-clusters-ready? #f)
+          (define canonical-clusters '())
+          (define synth-clusters-box (box '()))
+          (define ever-claimed-cids-by-p
+            (hasheqv 1 (mutable-seteqv) 2 (mutable-seteqv)))
+          (define live-cluster-tags (make-hash)) ; (cons p cid) -> mutable-seteqv of alive grounded TH tags
+          (define cluster-active-spans
+            (make-hasheqv (list (cons 1 '()) (cons 2 '())))) ; p -> list of #(cid start-sec end-sec tag)
+          (define th-live-recs (make-hasheqv)) ; tag -> #(p cur-x cur-y flying? cur-cid last-land-sec cur-span claimed-new-sec flew?)
+          (define th-idx->tag (make-hasheqv))  ; u-idx -> tag
+          (define (cluster-tag-set p cid)
+            (define k (cons p cid))
+            (or (hash-ref live-cluster-tags k #f)
+                (let ([s (mutable-seteqv)])
+                  (hash-set! live-cluster-tags k s)
+                  s)))
+          (define (ensure-canonical-clusters!)
+            (unless canonical-clusters-ready?
+              (set! canonical-clusters-ready? #t)
+              (set! canonical-clusters (cluster-mineral-fields loop0-mineral-pts))
+              (for ([st-th (in-list (reverse starting-th-list))])
+                (match-define (list stag suidx sp sfx sfy) st-th)
+                (define raw-cid (match-th-canonical-cluster sfx sfy canonical-clusters synth-clusters-box))
+                (define eff-cid (or raw-cid (- sp)))
+                (set-add! (hash-ref ever-claimed-cids-by-p sp) eff-cid)
+                (set-add! (cluster-tag-set sp eff-cid) stag)
+                (define sp-vec (vector eff-cid 0.0 +inf.0 stag))
+                (hash-update! cluster-active-spans sp (lambda (xs) (cons sp-vec xs)))
+                (hash-set! th-idx->tag suidx stag)
+                (hash-set! th-live-recs stag (vector sp sfx sfy #f eff-cid 0.0 sp-vec #f #f)))))
+          (define (try-claim-th-cluster! tag rec claim-sec)
+            (when (and (not (vector-ref rec 3)) (not (vector-ref rec 4)))
+              (define p (vector-ref rec 0))
+              (define cid (match-th-canonical-cluster (vector-ref rec 1) (vector-ref rec 2)
+                                                      canonical-clusters synth-clusters-box))
+              (when cid
+                (define lset (cluster-tag-set p cid))
+                (when (= (set-count lset) 0)
+                  (set-add! lset tag)
+                  (define sp-vec (vector cid claim-sec +inf.0 tag))
+                  (hash-update! cluster-active-spans p (lambda (xs) (cons sp-vec xs)))
+                  (vector-set! rec 4 cid)
+                  (vector-set! rec 6 sp-vec)
+                  (define ec-set (hash-ref ever-claimed-cids-by-p p #f))
+                  (when (and ec-set (not (set-member? ec-set cid)))
+                    (set-add! ec-set cid)
+                    (define rsec (round1 claim-sec))
+                    (vector-set! rec 7 rsec)
+                    (hash-update! th-timings p (lambda (lst) (cons rsec lst))))))))
+          (define (release-th-cluster! tag rec end-sec self-canceled?)
+            (define cur-cid (vector-ref rec 4))
+            (when cur-cid
+              (define p (vector-ref rec 0))
+              (set-remove! (cluster-tag-set p cur-cid) tag)
+              (define sp-vec (vector-ref rec 6))
+              (when sp-vec (vector-set! sp-vec 2 end-sec))
+              (vector-set! rec 4 #f)
+              (vector-set! rec 6 #f)
+              (define csec (vector-ref rec 7))
+              (when (and self-canceled? csec)
+                (define ec-set (hash-ref ever-claimed-cids-by-p p #f))
+                (when ec-set (set-remove! ec-set cur-cid))
+                (hash-update! th-timings p (lambda (lst) (remove csec lst)))
+                (vector-set! rec 7 #f))))
           ;; Pro-benchmarking trackers: opening BO, production lifecycles, upgrades, early scout
           (define opening-bo-rev '())
           (define opening-bldg5-rev '())
@@ -1200,6 +1367,8 @@
             (define pl (caddr ev))
             (when (> gl max-tracker-loop) (set! max-tracker-loop gl))
             (when (hash? pl)
+              (when (> gl 0)
+                (ensure-canonical-clusters!))
               (define sec (/ gl 22.4))
               (case eid
                 [(0) ; SPlayerStatsEvent
@@ -1379,16 +1548,21 @@
                    (hash-set! unit-init-sec tag sec))
                  (when (= p opp-pid)
                    (hash-set! alive-opp tag (list ut ux uy)))
-                 ;; Frame-0 neutral mineral bounds for symmetry inference (zero map-name checks)
-                 (when (and (= gl 0) (= eid 1) (string-contains? ut "MineralField"))
+                 ;; Frame-0 neutral mineral bounds for symmetry + canonical cluster inference (zero map-name checks)
+                 (when (and (= gl 0) (= eid 1) (neutral-mineral-field-name? ut))
                    (define fx0 (exact->inexact ux))
                    (define fy0 (exact->inexact uy))
+                   (set! loop0-mineral-pts (cons (cons fx0 fy0) loop0-mineral-pts))
                    (when (< fx0 min-x0) (set! min-x0 fx0))
                    (when (> fx0 max-x0) (set! max-x0 fx0))
                    (when (< fy0 min-y0) (set! min-y0 fy0))
                    (when (> fy0 max-y0) (set! max-y0 fy0)))
                  ;; Frame-0 main base coordinates & starting townhall lifecycle
                  (when (and (= gl 0) (set-member? TOWNHALL-SET ut))
+                   (when (memv p '(1 2))
+                     (set! starting-th-list
+                           (cons (list tag u-idx p (exact->inexact ux) (exact->inexact uy))
+                                 starting-th-list)))
                    (cond
                      [(= p our-pid)
                       (unless our-main-xy (set! our-main-xy (cons (exact->inexact ux) (exact->inexact uy))))
@@ -1423,9 +1597,16 @@
                        [(and (= eid 1) (string=? ut "Overlord") (< opening-ol-cnt 2))
                         (set! opening-ol-cnt (add1 opening-ol-cnt))
                         (set! opening-bo-rev (cons (list ut (round1 sec)) opening-bo-rev))]))
-                   ;; Macro structure timing captures
-                   (when (set-member? TOWNHALL-SET ut)
-                     (hash-update! th-timings p (lambda (lst) (cons (round1 sec) lst))))
+                   ;; Macro structure timing captures (L96B: canonical mineral-cluster expansions only)
+                   (if (set-member? TOWNHALL-SET ut)
+                       (let* ([fx (exact->inexact ux)]
+                              [fy (exact->inexact uy)]
+                              [fly? (set-member? FLYING-TOWNHALL-SET ut)]
+                              [trec (vector p fx fy fly? #f #f #f #f fly?)])
+                         (hash-set! th-live-recs tag trec)
+                         (hash-set! th-idx->tag u-idx tag)
+                         (try-claim-th-cluster! tag trec sec))
+                       (hash-remove! th-idx->tag u-idx))
                    (when (and (= eid 6) (set-member? GAS-BLDG-SET ut))
                      (hash-update! gas-timings p (lambda (lst) (cons (round1 sec) lst))))
                    (when (and (set-member? SUPPLY-BLDG-SET ut)
@@ -1445,7 +1626,7 @@
                    (when (and (= p our-pid) (not t3-first-sec) (set-member? TECH3-BLDG-SET ut))
                      (set! t3-first-sec (round1 sec))
                      (set! t3-first-bldg ut)
-                     (set! t3-bases-at-start (add1 (length (hash-ref th-timings our-pid '())))))
+                     (set! t3-bases-at-start (max 1 (set-count (hash-ref ever-claimed-cids-by-p our-pid)))))
                    (when (and (set-member? AA-TECH-BLDG-SET ut) (not (hash-has-key? aa-tech-first-sec p)))
                      (hash-set! aa-tech-first-sec p (round1 sec)))
                    ;; Unit & building production counts
@@ -1530,6 +1711,19 @@
                    (when (= p opp-pid)
                      (define xy (hash-ref unit-xy tag '(0 . 0)))
                      (hash-set! alive-opp tag (list ut (car xy) (cdr xy))))
+                   (define trec-m (hash-ref th-live-recs tag #f))
+                   (when trec-m
+                     (define now-fly? (set-member? FLYING-TOWNHALL-SET ut))
+                     (define was-fly? (vector-ref trec-m 3))
+                     (cond
+                       [(and now-fly? (not was-fly?))
+                        (release-th-cluster! tag trec-m sec #f)
+                        (vector-set! trec-m 3 #t)
+                        (vector-set! trec-m 8 #t)]
+                       [(and (not now-fly?) was-fly? (set-member? TOWNHALL-SET ut))
+                        (vector-set! trec-m 3 #f)
+                        (vector-set! trec-m 5 sec)
+                        (try-claim-th-cluster! tag trec-m sec)]))
                    (when (and (> gl 0) (memv p '(1 2)))
                      (when (and (= p our-pid) (< (length opening-bo-rev) 8)
                                 (or (string=? ut "OrbitalCommand") (string=? ut "Lair")))
@@ -1545,8 +1739,8 @@
                      (when (and (= p our-pid) (not t3-first-sec) (set-member? TECH3-BLDG-SET ut))
                        (set! t3-first-sec (round1 sec))
                        (set! t3-first-bldg ut)
-                       (set! t3-bases-at-start (add1 (length (hash-ref th-timings our-pid '())))))))]
-                [(8) ; SUnitPositionsEvent — early scout crossing + away-from-home + own-base threat
+                       (set! t3-bases-at-start (max 1 (set-count (hash-ref ever-claimed-cids-by-p our-pid)))))))]
+                [(8) ; SUnitPositionsEvent -- early scout crossing + away-from-home + own-base threat + flying TH landing
                  (when our-main-xy
                    (define fidx (hash-ref pl 0 0))
                    (define items (hash-ref pl 1 '()))
@@ -1562,6 +1756,18 @@
                        (define nidx (+ cidx (first rem)))
                        (define px (exact->inexact (second rem)))
                        (define py (exact->inexact (third rem)))
+                       (define ttag (hash-ref th-idx->tag nidx #f))
+                       (when ttag
+                         (define trec-p (hash-ref th-live-recs ttag #f))
+                         ;; Only Terran CCs/OCs that lifted off (`flew? = #t`) can move; stationary Nexus/Hatchery never move
+                         (when (and trec-p (vector-ref trec-p 8))
+                           (hash-set! unit-xy ttag (cons (exact-round px) (exact-round py)))
+                           (vector-set! trec-p 1 px)
+                           (vector-set! trec-p 2 py)
+                           (when (= (vector-ref trec-p 0) our-pid)
+                             (set! our-th-coords (cons (cons px py) our-th-coords)))
+                           (when (and (not (vector-ref trec-p 3)) (not (vector-ref trec-p 4)))
+                             (try-claim-th-cluster! ttag trec-p (or (vector-ref trec-p 5) sec)))))
                        (when (and check-scout? (not first-scout-cross-sec))
                          (define ut (hash-ref idx->owner-type nidx #f))
                          (when ut
@@ -1588,7 +1794,8 @@
                                 (hash-set! own-base-attack-buckets atk-bkt #t)))]))
                        (loop (cdddr rem) nidx))))]
                 [(2) ; SUnitDiedEvent
-                 (define tag (bitwise-ior (arithmetic-shift (hash-ref pl 0 0) 18)
+                 (define u-idx-d (hash-ref pl 0 0))
+                 (define tag (bitwise-ior (arithmetic-shift u-idx-d 18)
                                           (hash-ref pl 1 0)))
                  (define p (hash-ref unit-owner tag 0))
                  (define ut (hash-ref unit-type tag "?"))
@@ -1598,6 +1805,16 @@
                  (hash-remove! our-ready-gas-tags tag)
                  (define ls (hash-ref prod-lifespans tag #f))
                  (when ls (vector-set! ls 2 sec))
+                 (define trec-d (hash-ref th-live-recs tag #f))
+                 (when (and trec-d (not (is-morph-death? ut killer-pid)))
+                   (define self-canc-th?
+                     (and (equal? killer-pid p)
+                          (hash-has-key? unit-init-sec tag)
+                          (not (hash-ref unit-done tag #f))))
+                   (release-th-cluster! tag trec-d sec self-canc-th?)
+                   (hash-remove! th-live-recs tag)
+                   (when (equal? (hash-ref th-idx->tag u-idx-d #f) tag)
+                     (hash-remove! th-idx->tag u-idx-d)))
                  (when our-zerg?
                    (define zold (hash-ref zerg-combat-live tag #f))
                    (when zold
@@ -1758,12 +1975,13 @@
                               (safe-num (hash-ref opp-last 'killed_gas 0))))
           (define trade-ratio (round2 (/ (+ killed-val 100.0) (+ lost-val 100.0))))
 
-          (define our-ths-list (reverse (hash-ref th-timings our-pid '())))
-          (define opp-ths-list (reverse (hash-ref th-timings opp-pid '())))
+          (ensure-canonical-clusters!)
+          (define our-ths-list (sort (hash-ref th-timings our-pid '()) <))
+          (define opp-ths-list (sort (hash-ref th-timings opp-pid '()) <))
           (define our-gas-list (reverse (hash-ref gas-timings our-pid '())))
           (define our-sup-list (reverse (hash-ref sup-timings our-pid '())))
-          (define our-bases (add1 (length our-ths-list)))
-          (define opp-bases (add1 (length opp-ths-list)))
+          (define our-bases (max 1 (set-count (hash-ref ever-claimed-cids-by-p our-pid))))
+          (define opp-bases (max 1 (set-count (hash-ref ever-claimed-cids-by-p opp-pid))))
 
           (define (w-at sbm-p t)
             (define h (stat-near-sec sbm-p t))
@@ -1838,15 +2056,22 @@
                                        (< t (vector-ref vec 2))
                                        (pred (vector-ref vec 0))))
                    1)))
-          (define (is-th? ut) (set-member? TOWNHALL-SET ut))
+          (define (canonical-bases-alive-at p t)
+            (and (>= dur (- t 15.0))
+                 (let ([seen-cids (mutable-seteqv)])
+                   (for ([sp (in-list (hash-ref cluster-active-spans p '()))]
+                         #:when (and (<= (vector-ref sp 1) t)
+                                     (< t (vector-ref sp 2))))
+                     (set-add! seen-cids (vector-ref sp 0)))
+                   (set-count seen-cids))))
           (define (is-prod? ut) (set-member? PROD-FACILITY-SET ut))
           (define (is-pprod? ut) (set-member? PRIMARY-PROD-SET ut))
           (define (is-tprod? ut) (set-member? TECH-PROD-SET ut))
           (define (is-queen? ut) (string=? ut "Queen"))
-          (define bases-4m (alive-cnt-at 240.0 is-th?))
-          (define bases-6m (alive-cnt-at 360.0 is-th?))
-          (define bases-8m (alive-cnt-at 480.0 is-th?))
-          (define bases-10m (alive-cnt-at 600.0 is-th?))
+          (define bases-4m (canonical-bases-alive-at our-pid 240.0))
+          (define bases-6m (canonical-bases-alive-at our-pid 360.0))
+          (define bases-8m (canonical-bases-alive-at our-pid 480.0))
+          (define bases-10m (canonical-bases-alive-at our-pid 600.0))
           (define prod-4m (alive-cnt-at 240.0 is-prod?))
           (define prod-6m (alive-cnt-at 360.0 is-prod?))
           (define prod-8m (alive-cnt-at 480.0 is-prod?))
