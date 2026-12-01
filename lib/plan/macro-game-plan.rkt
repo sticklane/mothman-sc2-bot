@@ -651,12 +651,14 @@
                                                        [else 0.14])))) ; pro-data: baseline Tank share
         (define w-tank      (cond
                               [(and (>= enemy-cap-air 4) (< enemy-armored 3)) (* w-tank0 0.40)] ; physics: Siege Tanks cannot hit air vs mass capital fleet
+                              [(and (>= enemy-colossi 3) (< enemy-tanks 2)) (* w-tank0 0.65)] ; pro-data: shift gas from Siege Tanks to Vikings vs >=3 Colossi
                               [(and ortho-remax-air? (or fc-ready? sp-ready?)) (* w-tank0 0.45)] ; governor-param: air-remax Tank decay
                               [else w-tank0]))
         (define w-medivac   0.13) ; pro-data: Medivac bio support share
         (define w-viking    (cond
                               [(>= enemy-cap-air 3) 0.38] ; pro-data: >=3 enemy capital air scales 9t Viking anti-armored air share
-                              [(or (>= enemy-cap-air 1) (>= enemy-colossi 1)) 0.26] ; pro-data: anti-capital/Colossus Viking share
+                              [(>= enemy-colossi 3) 0.34] ; physics: 9t Vikings deal 28 anti-Armored air volleys to >=3 Colossi with zero return fire
+                              [(or (>= enemy-cap-air 1) (>= enemy-colossi 1)) 0.24] ; pro-data: anti-capital/Colossus Viking share preserving ground bio/tank core
                               [(>= enemy-air 2) 0.18] ; pro-data: anti-air Viking share
                               [(eq? enemy-race 'Terran) 0.08] ; pro-data: TvT air control Viking share
                               [else 0.0])) ; governor-param: zero baseline Viking share
@@ -704,21 +706,24 @@
                                                   [(>= enemy-air 2) 0.40] ; pro-data: anti-air Stalker share
                                                   [(eq? enemy-race 'Protoss) 0.30] ; pro-data: PvP Stalker core share
                                                   [else 0.26]))) ; pro-data: baseline Stalker share
-        (define w-zealot    (if high-sustain-gnd?
-                                0.03 ; physics: melee Zealots kited on creep & out-healed by sustain casters
-                                (apply-matrix-prior 'zealot (if (>= enemy-air 4) 0.05 0.22)))) ; pro-data: Zealot share (decayed vs mass air)
-        (define w-immortal  (if (and (>= enemy-cap-air 3) (< enemy-armored 4))
-                                0.05 ; physics: ground-only Immortals cannot hit mass Skytoss/capital air
-                                (apply-matrix-prior 'immortal
-                                                    (if (or sustain-gnd? (>= enemy-armored 3) (eq? enemy-race 'Protoss) (eq? enemy-race 'Zerg)) ; pro-data: anti-armored/sustain Immortal trigger
-                                                        0.22 ; pro-data: Immortal ranged anchor share
-                                                        0.12)))) ; pro-data: baseline Immortal share
+        (define w-zealot    (cond
+                              [high-sustain-gnd? 0.03] ; physics: melee Zealots kited on creep & out-healed by sustain casters
+                              [(>= enemy-colossi 2) 0.04] ; physics: 9t Colossus anti-Light linear splash vaporizes melee Zealots
+                              [else (apply-matrix-prior 'zealot (if (>= enemy-air 4) 0.05 0.22))])) ; pro-data: Zealot share (decayed vs mass air)
+        (define w-immortal  (cond
+                              [(and (>= enemy-cap-air 3) (< enemy-armored 4)) 0.05] ; physics: ground-only Immortals cannot hit mass Skytoss/capital air
+                              [(>= enemy-colossi 2) (apply-matrix-prior 'immortal 0.28)] ; physics: Immortal 50 anti-Armored DPS + Barrier counters Stalker/Colossus
+                              [else (apply-matrix-prior 'immortal
+                                                        (if (or sustain-gnd? (>= enemy-armored 3) (eq? enemy-race 'Protoss) (eq? enemy-race 'Zerg)) ; pro-data: anti-armored/sustain Immortal trigger
+                                                            0.22 ; pro-data: Immortal ranged anchor share
+                                                            0.12))])) ; pro-data: baseline Immortal share
         ;; Decay Colossus weight heavily when >= 5 enemy Vikings or >= 3 capital air are on the field
         (define w-colossus0
           (cond
             [(>= enemy-cap-air 3) 0.0] ; physics: Colossi cannot hit air and get sniped by Tempests/Carriers
             [(>= enemy-vikings 5) 0.02] ; physics: >=5 Vikings snipe Colossi from 9t air range
             [(and high-sustain-gnd? (<= enemy-cap-air 0)) 0.24] ; physics: 9t Extended Thermal Lance splash outranges 5t Queens
+            [(and (>= enemy-colossi 2) (<= enemy-cap-air 0)) 0.22] ; physics: match 9t Extended Thermal Lance range vs enemy Colossi
             [(and (>= enemy-bio-light 6) (<= enemy-cap-air 0)) 0.16] ; pro-data: anti-light-bio Colossus share
             [(memq 'colossus eff-primary) 0.12] ; pro-data: primary Colossus share
             [else 0.04])) ; governor-param: baseline Colossus share
@@ -730,6 +735,7 @@
         (define w-disruptor0
           (cond
             [(and (>= enemy-cap-air 3) (< enemy-armored 4)) 0.0] ; physics: Purification Nova hits ground units only
+            [(>= enemy-colossi 2) 0.20] ; physics: 13.5t Purification Nova outranges 9t Colossus/Stalker ball
             [(and (eq? enemy-race 'Protoss) (memq phase '(mid-game late-game))) 0.16] ; pro-data: PvP mid/late Disruptor share
             [(or (>= enemy-vikings 5) (memq 'disruptor eff-primary)) 0.12] ; pro-data: anti-Viking/primary Disruptor share
             [(memq 'disruptor eff-secondary) 0.06] ; pro-data: secondary Disruptor share
@@ -767,6 +773,7 @@
                               [else w-car0]))
         (define w-tmp0      (cond
                               [(or pure-tempest3? (>= enemy-cap-air 4)) 0.24] ; pro-data: counter-Tempest share vs >=3 Tempests / mass capital fleet
+                              [(>= enemy-colossi 3) 0.18] ; physics: 14t Tempest air weapon snipes tall Colossi outside Stalker range
                               [(or enemy-tempest-threat? (>= enemy-cap-air 2) (memq 'tempest eff-primary)) 0.14] ; pro-data: baseline Tempest share
                               [else 0.0])) ; governor-param: zero baseline Tempest share
         (define w-tempest   (cond

@@ -5938,16 +5938,22 @@
                   (<= total-townhalls-incl-pending 1)
                   (or (and (>= frame (SC2-SECONDS->FRAMES 200.0))
                            (>= minerals 175) ; physics: 400M expansion near-ready mineral escrow threshold
-                           (>= army-supply (if (eq? race 'Protoss) 8 10)))
+                           (>= army-supply (if (eq? race 'Protoss) 8 10))) ; pro-data: 1-base defended natural army floor
                       (and (eq? race 'Protoss)
                            (>= frame (SC2-SECONDS->FRAMES 180.0))
                            (>= minerals 250) ; physics: 400M Nexus >60% mineral bank ready
-                           (>= army-supply 8)))
+                           (>= army-supply 8)) ; pro-data: 8 army supply 3:00 Protoss natural floor
+                      (and (>= frame (SC2-SECONDS->FRAMES 270.0)) ; pro-data: >=4:30 late 1-base oversaturation breakout window
+                           (>= workers 28) ; physics: >=28w nears 29-slot 1-base serial cap
+                           (>= minerals 125) ; physics: lock 1-base natural escrow once core army established
+                           (>= army-supply 16))) ; pro-data: 16 army supply defended 1-base breakout floor
                   (not terran-1base-cc-lock-broken?)
                   (not terran-sustained-1base-ling-flood?)
                   (not (and ws-natural-blocked? (< minerals 350))) ; physics: 400M CC/Nexus near-ready when natural blocked
                   (not terran-tvt-1base-tank-core-due?)
                   (or (not under-attack?)
+                      (and (>= frame (SC2-SECONDS->FRAMES 270.0)) (>= workers 28) (>= army-supply 18) ; physics: >=4:30 1-base capped breakout under light poke
+                           (<= enemy-threat-supply (* 0.50 (max 12 army-supply))))
                       (and (eq? race 'Protoss)
                            (>= minerals 275) ; physics: 400M Nexus ~70% bank under light harass
                            (<= enemy-threat-supply (* 0.75 (max 4 army-supply)))))
@@ -7493,14 +7499,16 @@
              terran-enemy-banshee-starport-tl?
              terran-confirmed-cloak-threat?)
          (or (= (tb# 'engineering-bay) 0) (rb? 'engineering-bay))))
+  (define terran-enemy-mineral-air-raider-threat?
+    (and (eq? race 'Terran)
+         (or (>= (eu# 'oracle) 1) ; physics: 25-DPS Pulsar Beam Oracle melts SCV mineral lines
+             (eb? 'stargate)
+             (>= (eu# 'mutalisk) 2)))) ; pro-data: >=2 Mutalisks mineral-line air-raid trigger
   (define terran-banshee-marine-aa-urgent?
-    (and terran-cloaked-det-crisis?
-         (>= enemy-banshee-cnt 1)
-         (< (u# 'marine) 8)
-         (rb? 'barracks)
-         (slot-open? 'barracks)
-         (>= supply-left 1)
-         (not supply-preempt-now?)))
+    (and (eq? race 'Terran)
+         (or (and terran-cloaked-det-crisis? (>= enemy-banshee-cnt 1) (< (u# 'marine) 8)) ; pro-data: 8 Marines vs Banshee
+             (and (>= (eu# 'oracle) 1) (or (rb? 'orbital-command) (>= (eu# 'oracle) 2)) (< (u# 'marine) 6))) ; physics: 6 Marines counter Oracle mineral raid while preserving Orbital #1
+         (rb? 'barracks) (slot-open? 'barracks) (>= supply-left 1) (not supply-preempt-now?)))
   (define terran-cloak-turret-target-now
     (cond
       [(>= enemy-banshee-cnt 2)
@@ -7581,12 +7589,23 @@
                           starport-techlab starport-reactor
                           stimpack combat-shield concussive-shells)))))
   (define terran-det-ebay-due?
-    (and terran-cloaked-det-crisis? (= (tb# 'engineering-bay) 0) (rb? 'barracks)))
+    (and (= (tb# 'engineering-bay) 0) (rb? 'barracks)
+         (or terran-cloaked-det-crisis?
+             (and terran-enemy-mineral-air-raider-threat?
+                  (not terran-early-ground-rush-survival-due?)
+                  (or (>= (eu# 'oracle) 2) ; physics: >=2 Oracles 50-DPS emergency EBay even before Orbital finishes
+                      (and (rb? 'orbital-command) ; pro-data: complete Orbital Command #1 before speculative Stargate EBay
+                           (or (>= (eu# 'oracle) 1) (>= (eu# 'mutalisk) 2)
+                               (and (>= total-townhalls-incl-pending 2) (>= workers 22))))))))) ; pro-data: 22w 2-base proactive EBay when Stargate scouted
   (define terran-det-turret-due?
-    (and terran-cloaked-det-crisis?
-         (not terran-tvt-protect-tank-over-spec-turret?)
-         (rb? 'engineering-bay)
-         (< (tb# 'missile-turret) (max terran-cloak-turret-target-now (min 3 (max 1 active-bases))))))
+    (and (not terran-tvt-protect-tank-over-spec-turret?) (rb? 'engineering-bay)
+         (or (and terran-cloaked-det-crisis?
+                  (< (tb# 'missile-turret) (max terran-cloak-turret-target-now (min 3 (max 1 active-bases))))) ; pro-data: 1-3 cloak Turrets
+             (and terran-enemy-mineral-air-raider-threat?
+                  (not terran-early-ground-rush-survival-due?)
+                  (or (>= (eu# 'oracle) 1) (>= (eu# 'mutalisk) 2)
+                      (and (rb? 'orbital-command) (>= total-townhalls-incl-pending 2) (>= workers 24))) ; pro-data: 24w 2-base proactive Turret when Stargate scouted
+                  (< (tb# 'missile-turret) (min 3 (max 1 active-bases))))))) ; physics: 1 Missile Turret per mineral line (up to 3)
   (define terran-enemy-air-tech-scouted?
     (or (eb? 'stargate)
         (eb? 'fleet-beacon)
@@ -8767,11 +8786,13 @@
          (or (>= active-bases 2) protoss-pvp-anti-phoenix-active?)
          (= (tb# 'twilight-council) 0)
          (rb? 'cybernetics-core)
-         (or (and protoss-pvp-anti-phoenix-active? (>= (u# 'stalker) 4))
+         (or (and protoss-pvp-anti-phoenix-active? (>= (u# 'stalker) 4)) ; pro-data: >=4 Stalkers anti-Phoenix Blink unlock
+             (and (or (>= (eu# 'colossus) 1) (eb? 'robotics-bay)) (>= (u# 'stalker) 4) ; physics: Blink gap-close vs 9t Colossus
+                  (<= enemy-threat-supply (* 1.25 (max 8.0 army-supply)))) ; pro-data: allow Twilight under Stalker poke
              (and (>= workers 28) ; pro-data: 2-base PvP Twilight worker floor
                   (or (>= frame (SC2-SECONDS->FRAMES 240.0)) (>= workers 30)) ; pro-data: 4:00 or 30w Twilight unlock
-                  (>= (tb# 'gateway) 2)
-                  (>= (u# 'stalker) 2)
+                  (>= (tb# 'gateway) 2) ; pro-data: 2-Gateway core floor
+                  (>= (u# 'stalker) 2) ; pro-data: 2-Stalker ranged floor
                   (not under-attack?)
                   (<= enemy-threat-supply (* 0.85 (max 1.0 army-supply)))))
          (>= gas 75)
@@ -9682,7 +9703,9 @@
                   (not (and (>= (eu# 'mutalisk) 2) (< (u# 'phoenix) 3)))))
          (>= army-supply 16) (not severe-home-army-deficit?) ; pro-data: 16 army supply defended 2-base floor
          (not (and protoss-colossus-core2-gas-guard? (= (u# 'colossus) 0) (>= gas 60) (< workers 46))) ; physics: yield only <46w for Colossus #1
-         (not under-attack?) (not under-early-rush-crisis?) (not early-rush-override-active?)
+         (or (not under-attack?)
+             (and (>= workers 45) (<= enemy-threat-supply (* 0.50 (max 16 army-supply))))) ; physics: light poke cannot freeze >=45w 2-base oversat
+         (not under-early-rush-crisis?) (not early-rush-override-active?)
          (not early-ling-rush-defense-active?) (not early-proxy-marauder-rush-active?)
          (or (not protoss-cloaked-air-crisis?)
              (and (not enemy-cloaked-threat-active?) (= enemy-banshee-cnt 0) (>= (u# 'stalker) 8))) ; pro-data: >=8 Stalkers AA cover
@@ -10364,6 +10387,10 @@
          (or (not (hash? open-facility-slots)) (> open-starport-slots 0))
          (< (u# 'viking-fighter) terran-tvp-anti-colossus-viking-target)
          (not supply-preempt-now?)))
+  (define terran-tvp-heavy-colossus-viking-urgent?
+    (and terran-tvp-anti-colossus-viking-due?
+         (>= enemy-colossus-cnt 2) ; physics: >=2 live Colossi splash bio; never starve Bio/Tanks on 0-1 Colossus
+         (< (u# 'viking-fighter) (min 8 (* 2 enemy-colossus-cnt))))) ; pro-data: 2 Vikings per live Colossus urgent floor
   (define terran-tvp-starport-priority-due?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Protoss)
@@ -10400,19 +10427,21 @@
          (not supply-preempt-now?)))
   (define terran-tvp-starport-medivac-gas-protect?
     (and (or terran-tvp-starport-priority-due?
-             terran-tvp-medivac1-priority-due?)
-         (< gas 175)
+             terran-tvp-medivac1-priority-due?
+             terran-tvp-heavy-colossus-viking-urgent?)
+         (< gas 175) ; physics: protect Starport(100G) / Medivac(100G) / heavy-Colossus Viking(75G) gas
          (not terran-early-ground-rush-survival-due?)
-         (not terran-cloaked-det-crisis?)
-         (not terran-tvp-anti-colossus-viking-due?)))
+         (not terran-cloaked-det-crisis?)))
   (define (terran-tvp-starport-medivac-defer-sym? nsym)
     (and terran-tvp-starport-medivac-gas-protect?
          (or (memq nsym '(widow-mine cyclone hellion))
+             (and (eq? nsym 'marauder) terran-tvp-heavy-colossus-viking-urgent? (< gas 75) (>= (u# 'marauder) 2)) ; physics: save 75G for urgent Viking over 25G Marauders vs >=2 Colossi
              (and (memq nsym '(barracks-techlab factory-techlab starport-techlab))
-                  (< gas 125))
+                  (< gas 125)) ; physics: TechLab 25G + 100G reserve
              (and (eq? nsym 'siege-tank)
-                  (< gas 225)
-                  (not under-attack?)
+                  (< gas 225) ; physics: Siege Tank 125G + 100G Starport/Viking reserve
+                  (or (and terran-tvp-heavy-colossus-viking-urgent? (>= (u# 'siege-tank) 2)) ; pro-data: keep >=2 Siege Tanks vs Stalker/Immortal ground before deferring
+                      (not under-attack?))
                   (not early-proxy-marauder-rush-active?)
                   (not (and terran-tvp-anti-stalker-tank-train-due? (= (u# 'siege-tank) 0)))))))
   (define terran-core-tank-floor-target
@@ -11030,12 +11059,16 @@
     (max 0 (- (max eff-th-total-cnt total-townhalls-incl-pending) active-bases)))
   (define zerg-2base-hard-drone-cap
     (cond
-      [(not (eq? race 'Zerg)) 80]
-      [(and (= active-bases 2) (= pending-townhalls-cnt 0)) 40]
-      [(and (= active-bases 1) (= pending-townhalls-cnt 0)) 22]
+      [(not (eq? race 'Zerg))
+       (cond
+         [(and (= active-bases 1) (= pending-townhalls-cnt 0)) 30] ; physics: 1-base 24M (3/patch) + 6G = 30 max active slots (stops 34w bloat)
+         [(and (= active-bases 2) (= pending-townhalls-cnt 0)) 50] ; physics: 2-base 44 optimal + 6 transfer = 50 (stops 57w bloat)
+         [else 80])] ; governor-param: 3+ base / pending-expand P/T ceiling deferred to race-max-workers / endgame trim
+      [(and (= active-bases 2) (= pending-townhalls-cnt 0)) 40] ; pro-data: Zerg 2-base Drone cap
+      [(and (= active-bases 1) (= pending-townhalls-cnt 0)) 22] ; pro-data: Zerg 1-base Drone cap
       [(and (<= active-bases 2) (> pending-townhalls-cnt 0))
-       (min 44 (+ (* 20 active-bases) (* 10 pending-townhalls-cnt)))]
-      [else 80]))
+       (min 44 (+ (* 20 active-bases) (* 10 pending-townhalls-cnt)))] ; pro-data: Zerg pending-hatch Drone cap
+      [else 80])) ; governor-param: Zerg 3+ base ceiling deferred to race-max-workers / endgame trim
   (define zerg-live-low-army-drone-cap
     (if (and (eq? race 'Zerg) (hash? open-facility-slots) (< army-supply 40)) 66 80))
   (define zerg-midgame-drone-brake-cap
@@ -11717,10 +11750,16 @@
                      (or step-zerg-aa-lair-survival? zerg-banshee-lair-rush-due? zerg-anti-muta-lair-due? zerg-anti-lib-banshee-lair-due?))
           #:band 'b2a #:u (if (or (>= step-cur-queens active-bases) (>= gas 100) zerg-banshee-lair-rush-due? zerg-anti-muta-lair-due? zerg-anti-lib-banshee-lair-due?) 1260.0 920.0) #:esc? zerg-townhall-morph-slot-open?) ; physics: Lair 100G cost
     (reg! 'lair (and zerg-townhall-morph-slot-open? keep-lair-aa?) #:extra? #f)
-    (reg! 'engineering-bay terran-det-ebay-due? #:band 'b2a #:u (if terran-confirmed-cloak-ebay-lock? 1255.0 1080.0) #:esc? #t)
+    (reg! 'engineering-bay terran-det-ebay-due? #:band 'b2a
+          #:u (if (or terran-confirmed-cloak-ebay-lock? (and terran-det-ebay-due? (or (>= (eu# 'oracle) 1) (>= (eu# 'mutalisk) 2)))) 1255.0 1080.0) #:esc? #t) ; governor-param: active Oracle/Muta mineral raid EBay priority above Marine@1100
     (reg! 'missile-turret terran-det-turret-due? #:band 'b2a
-          #:u (cond [terran-confirmed-cloak-turret-lock? 1260.0] [(static-det-repeat-nonblk? 'missile-turret) 860.0] [else 1060.0])
-          #:esc? (and (not terran-turret-low-econ-nonblocking?) (or terran-confirmed-cloak-turret-lock? (not (static-det-repeat-nonblk? 'missile-turret)))))
+          #:u (cond [(or terran-confirmed-cloak-turret-lock?
+                         (and terran-det-turret-due? (or (>= (eu# 'oracle) 1) (>= (eu# 'mutalisk) 2))
+                              (< (tb# 'missile-turret) (min 3 (max 1 active-bases))))) ; physics: 1 Missile Turret per mineral line (up to 3)
+                     1260.0] ; governor-param: active Oracle/Muta mineral raid Turret priority above Marine@1100
+                    [(static-det-repeat-nonblk? 'missile-turret) 860.0] ; governor-param: repeat turret non-blocking priority
+                    [else 1060.0]) ; governor-param: proactive Stargate/cloak turret priority
+          #:esc? (and (not terran-turret-low-econ-nonblocking?) (or terran-confirmed-cloak-turret-lock? (or (>= (eu# 'oracle) 1) (>= (eu# 'mutalisk) 2)) (not (static-det-repeat-nonblk? 'missile-turret))))) ; pro-data: >=1 Oracle or >=2 Mutas keeps Turret escrow active
     (reg! 'marine terran-banshee-marine-aa-urgent? #:band 'b2a #:u 1100.0 #:esc? #t #:wanted? #f)
     (reg! 'spore-crawler zerg-cloak-air-spore-due? #:band 'b2a
           #:u (cond [(and zerg-banshee-spore-floor-needed? (or has-lair-or-hive-ready? (> (bldg-count-equivalent total-bldg-counts 'lair) 0) (< gas 100))) 1640.0] ; physics: Lair 100G gas budget
@@ -12119,7 +12158,11 @@
   (define (register-siege-t3-counter-regime!)
     (reg! 'immortal protoss-pvt-anti-tank-immortal-due? #:band 'b1
           #:u (and (not (early-proxy-marauder-boost-info 'immortal)) (not (early-ling-rush-boost-info 'immortal)) 635.0) #:esc? #t)
-    (reg! 'viking-fighter terran-tvp-anti-colossus-viking-due? #:band 'b2b #:u (if (> enemy-colossus-cnt 0) 645.0 615.0) #:esc? (>= gas 50))
+    (reg! 'viking-fighter terran-tvp-anti-colossus-viking-due? #:band 'b2b
+          #:u (cond [(>= enemy-colossus-cnt 2) 760.0] [(> enemy-colossus-cnt 0) 685.0] [else 615.0]) ; pro-data: scale Viking urgency by live Colossus count
+          #:esc? (if terran-tvp-heavy-colossus-viking-urgent?
+                     (or (>= gas 25) has-gas-income?) ; physics: lock 75G Viking escrow before 25G Marauders drain gas vs >=2 Colossi
+                     (>= gas 50))) ; physics: require 50G near-ready on 0-1 Colossus so Bio/Tanks are never mineral-locked
     (reg! 'siege-tank terran-tvt-tank4-lock-due? #:band 'b2b #:u 660.0 #:esc? #t)
     (reg! 'viking-fighter terran-tvt-viking-control-due? #:band 'b2b #:u 635.0 #:esc? (>= gas 75))
     (reg! 'siege-tank terran-core-tank-floor-due? #:band 'b2b
@@ -13797,20 +13840,20 @@
                          (or (>= minerals (if (or active-rebound-3rd? protoss-peaceful-3rd-nexus-priority-now?)
                                               (if active-rebound-3rd? protoss-rebound-min-floor 250) 275)) ; physics: 3rd Nexus escrow floor
                              (and protoss-pvz-peaceful-3rd-nexus-due? (>= frame 7392) (>= workers 40) (>= minerals 150)))) ; pro-data: 5:30 40w PvZ 3rd Nexus
-                    (and protoss-3rd-nexus-oversat-urgent? (or (>= minerals 125) (> ws-depleting-bases 0)))
+                    (and protoss-3rd-nexus-oversat-urgent? (or (>= minerals 50) (> ws-depleting-bases 0))) ; physics: lock T0 3rd Nexus escrow at >=50M before 100M Zealot warp-in drains bank
                     (and protoss-l86-late-nexus-due?
-                         (or (>= minerals 250) (> ws-depleting-bases 0) (and (>= gas 500) (< minerals 250))))
+                         (or (>= minerals 250) (> ws-depleting-bases 0) (and (>= gas 500) (< minerals 250)))) ; pro-data: late Nexus mineral/gas unlock
                     (can-fund-within-frames?
                      minerals gas (priority-candidate-min-cost c) (priority-candidate-gas-cost c)
                      mineral-harvesters gas-harvesters workers ready-bldg-counts race
-                     #:frames (if (>= workers (* 16 active-bases)) 224 90)))
+                     #:frames (if (>= workers (* 16 active-bases)) 224 90))) ; physics: 16w/base saturation funding horizon
                 (or slice15-base-loss-expand-now?
                     midgame-1base-natural-due?
                     terran-1base-past-315-nat-cc-due?
                     zerg-late-low-min-high-gas-3rd-hatch-due?
-                    (and (or (not ws-natural-blocked?) (eq? race 'Zerg) (>= minerals 350))
+                    (and (or (not ws-natural-blocked?) (eq? race 'Zerg) (>= minerals 350)) ; physics: 350M near-ready when natural blocked
                          (or blk0 is-bo-goal? is-repaired? natural-exp-window? terran-1base-nat-cc-lock? overdue-1base-expand? step-post-t3-tech-expand-due? protoss-3rd-nexus-due? protoss-3rd-nexus-pro-boost-now? protoss-3rd-nexus-oversat-urgent? protoss-4th-nexus-ready? protoss-l86-late-nexus-due? zerg-3rd-hatch-pro-due? zerg-4th-hatch-pro-due? zerg-5th-6th-hatch-anti-turtle-due? terran-3rd-cc-due? terran-4th-cc-due? terran-contained-breakout-cc? depletion-or-mirror-exp? high-bank-exp?)
-                         (or terran-contained-breakout-cc? terran-3rd-cc-due? terran-4th-cc-due? pvp-nat-escrow-committed? (not under-attack?))
+                         (or terran-contained-breakout-cc? terran-3rd-cc-due? terran-4th-cc-due? protoss-3rd-nexus-oversat-urgent? pvp-nat-escrow-committed? (not under-attack?))
                          (or natural-exp-window? terran-1base-nat-cc-lock? step-post-t3-tech-expand-due? zerg-3rd-hatch-pro-due? zerg-4th-hatch-pro-due? zerg-5th-6th-hatch-anti-turtle-due? terran-3rd-cc-due? terran-4th-cc-due? protoss-3rd-nexus-pro-boost-now? protoss-3rd-nexus-oversat-urgent? protoss-l86-late-nexus-due? light-expand-threat-ok?)
                          (not premature-3rd-base-starving-army?)
                          (or overdue-1base-expand?
@@ -13837,6 +13880,7 @@
              [(and (not terran-contained-breakout-cc?)
                    (not terran-3rd-cc-due?)
                    (not terran-4th-cc-due?)
+                   (not protoss-3rd-nexus-oversat-urgent?)
                    (not slice15-base-loss-expand-now?)
                    (not pvp-nat-escrow-committed?)
                    (or under-attack?
@@ -14134,7 +14178,7 @@
                                (and (not enemy-cap-air?)
                                     (not (and (eq? s 'viking-fighter) enemy-air-dominated-now?))
                                     (not (and (eq? s 'viking-fighter) l85-tvp-proxy-viking-due?))
-                                    (not (and (eq? s 'viking-fighter) terran-tvp-anti-colossus-viking-due? (>= gas 50)))
+                                    (not (and (eq? s 'viking-fighter) terran-tvp-anti-colossus-viking-due? (or (>= gas 25) has-gas-income?))) ; physics: protect anti-Colossus Viking escrow
                                     (not (and (eq? s 'viking-fighter) terran-tvt-viking-control-due? (>= gas 75)))
                                     (not (and (eq? s 'viking-fighter)
                                               terran-det-viking-due?
@@ -14411,6 +14455,7 @@
                (and zerg-cloak-air-spore-due? (eq? nsym 'spore-crawler))
                zerg-cloak-air-aa-unit-boost?
                (and zerg-cloak-air-queen-due? (eq? nsym 'queen))
+               (and terran-det-ebay-due? (eq? nsym 'engineering-bay))
                (and terran-det-turret-due? (eq? nsym 'missile-turret))
                (and terran-det-viking-due? (eq? nsym 'viking-fighter))
                (and terran-air-dom-viking-due? (eq? nsym 'viking-fighter))

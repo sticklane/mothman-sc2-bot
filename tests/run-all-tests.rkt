@@ -156,6 +156,7 @@
 (define-runtime-path mode-stealth-safety-test-path "l66-mode-and-stealth-safety-test.rkt")
 (define-runtime-path l96b-canon-base-test-path "l96b-canonical-base-counting-test.rkt")
 (define-runtime-path l97-wave-cohesion-test-path "l97-wave-cohesion-and-3rd-base-test.rkt")
+(define-runtime-path l98-worker-colossus-oracle-test-path "l98-worker-cap-colossus-and-oracle-test.rkt")
 
 (define total-assertions 0)
 (define suite-start-total-ms (current-inexact-monotonic-milliseconds))
@@ -19661,7 +19662,10 @@
     (assert-true! #t "L96B: tests/l96b-canonical-base-counting-test.rkt sub-suite passed"))
   (when (file-exists? l97-wave-cohesion-test-path)
     (dynamic-require l97-wave-cohesion-test-path #f)
-    (assert-true! #t "L97: tests/l97-wave-cohesion-and-3rd-base-test.rkt sub-suite passed")))
+    (assert-true! #t "L97: tests/l97-wave-cohesion-and-3rd-base-test.rkt sub-suite passed"))
+  (when (file-exists? l98-worker-colossus-oracle-test-path)
+    (dynamic-require l98-worker-colossus-oracle-test-path #f)
+    (assert-true! #t "L98: tests/l98-worker-cap-colossus-and-oracle-test.rkt sub-suite passed")))
 
 (define total-elapsed-ms
   (inexact->exact (round (- (current-inexact-monotonic-milliseconds) suite-start-total-ms))))

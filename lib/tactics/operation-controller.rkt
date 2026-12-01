@@ -369,7 +369,7 @@
 
 (define ENEMY-GROUND-SIEGE-WALL-SYMS
   '(siege-tank siege-tank-sieged lurker lurker-burrowed lurker-mp-burrowed
-    liberator-ag))
+    liberator-ag colossus))
 
 (define ENEMY-DEPLOYED-GROUND-SIEGE-SYMS
   '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed liberator-ag))
@@ -1223,9 +1223,9 @@
   (define local-enemy-val
     (for/fold ([v 0.0]) ([e (in-list local-enemy-cluster)])
       (fl+ v (unit-res-val e))))
-  ;; Include all visible enemy combat units (splitting ground-siege, deployed sieged ground-wall, vs air-siege)
-  (define-values (total-vis-enemy-val vis-enemy-ground-siege-cnt vis-enemy-air-siege-cnt vis-enemy-sieged-ground-units)
-    (for/fold ([tv 0.0] [gsc 0] [asc 0] [sgu '()]) ([e (in-list vis-enemy-combat)])
+  ;; Include all visible enemy combat units (splitting ground-siege, deployed sieged ground-wall, Colossi, vs air-siege)
+  (define-values (total-vis-enemy-val vis-enemy-ground-siege-cnt vis-enemy-air-siege-cnt vis-enemy-sieged-ground-units vis-enemy-colossus-cnt)
+    (for/fold ([tv 0.0] [gsc 0] [asc 0] [sgu '()] [colc 0]) ([e (in-list vis-enemy-combat)])
       (define raw-sym (rec-raw-sym e))
       (define sym (rec-canon-sym e))
       (define deployed-ground-siege?
@@ -1234,7 +1234,8 @@
       (values (fl+ tv (unit-res-val e))
               (if (or deployed-ground-siege? (memq sym ENEMY-GROUND-SIEGE-WALL-SYMS)) (add1 gsc) gsc)
               (if (memq sym ENEMY-AIR-SIEGE-WALL-SYMS) (add1 asc) asc)
-              (if deployed-ground-siege? (cons e sgu) sgu))))
+              (if deployed-ground-siege? (cons e sgu) sgu)
+              (if (eq? sym 'colossus) (add1 colc) colc))))
   (define vis-enemy-sieged-ground-wall-cnt (length vis-enemy-sieged-ground-units))
   (define vis-enemy-siege-cnt (+ vis-enemy-ground-siege-cnt vis-enemy-air-siege-cnt))
   ;; Track visible Swarm Hosts & live Locusts across `enemy-src` (including free-summon Locusts
@@ -1512,6 +1513,16 @@
   (define air-siege-dominant?
     (or (and (> vis-enemy-air-siege-cnt 0) (= vis-enemy-ground-siege-cnt 0))
         (and (= vis-enemy-siege-cnt 0) owm-req-aa?)))
+  ;; Tall Colossi are targetable by anti-air siege breakers (`Viking`/`Corruptor`/`VoidRay`/`Tempest`)
+  (define eff-ground-breaker-cnt
+    (if (> vis-enemy-colossus-cnt 0)
+        (+ our-ground-siege-breaker-cnt our-air-siege-breaker-cnt)
+        our-ground-siege-breaker-cnt))
+  (define eff-heavy-ground-breaker-wt
+    (if (> vis-enemy-colossus-cnt 0)
+        (fl+ our-heavy-ground-breaker-wt
+             (fl* 1.25 (exact->inexact our-air-siege-breaker-cnt))) ; physics: air-to-air weapons outrange/snipe tall Colossi
+        our-heavy-ground-breaker-wt))
   (define our-siege-breaker-cnt
     (cond
       [(and (> vis-enemy-air-siege-cnt 0) (> vis-enemy-ground-siege-cnt 0))
@@ -1519,7 +1530,7 @@
       [air-siege-dominant?
        our-air-siege-breaker-cnt]
       [else
-       our-ground-siege-breaker-cnt]))
+       eff-ground-breaker-cnt]))
   (define eff-air-siege-cnt
     (if air-siege-dominant? eff-enemy-siege-cnt vis-enemy-air-siege-cnt))
   (define air-siege-parity-met?
@@ -1529,7 +1540,7 @@
   (define siege-parity-met?
     (cond
       [(and (> vis-enemy-air-siege-cnt 0) (> vis-enemy-ground-siege-cnt 0))
-       (and (>= our-ground-siege-breaker-cnt
+       (and (>= eff-ground-breaker-cnt
                 (inexact->exact (ceiling (fl* 0.65 (exact->inexact vis-enemy-ground-siege-cnt)))))
             (>= our-air-siege-breaker-cnt
                 (inexact->exact (ceiling (fl* 0.65 (exact->inexact vis-enemy-air-siege-cnt))))))]
@@ -1556,8 +1567,8 @@
         vis-enemy-ground-siege-cnt
         (max vis-enemy-sieged-ground-wall-cnt eff-enemy-siege-cnt)))
   (define ground-siege-parity-met?
-    (and (fl>= our-heavy-ground-breaker-wt 3.0)
-         (fl>= our-heavy-ground-breaker-wt
+    (and (fl>= eff-heavy-ground-breaker-wt 3.0)
+         (fl>= eff-heavy-ground-breaker-wt
                (fl* 0.65 (exact->inexact (max 1 eff-ground-siege-cnt))))))
   (define unanswered-air-siege-wall?
     (and (>= eff-air-siege-cnt 3)
@@ -3476,7 +3487,11 @@
              (procedure? select-peel-fn)
              (procedure? can-attack-air-fn)
              (or (not fp-ok?)
-                 (> (+ (fp-enemy-count fp 'liberator) (fp-enemy-count fp 'liberator-ag)) 0)))
+                 (> (+ (fp-enemy-count fp 'liberator)
+                       (fp-enemy-count fp 'liberator-ag)
+                       (fp-enemy-count fp 'oracle)
+                       (fp-enemy-count fp 'banshee))
+                    0))) ; physics: O(1) perception guard for mineral-line air raiders
     (define th-pts
       (for/list ([b (in-list (if fp-ok? (frame-perception-ally-ths fp) '()))]
                  #:when (rec-xy? b))
@@ -3486,7 +3501,7 @@
         (for/list ([e (in-list (or enemy-units '()))]
                    #:when (and (hash? e)
                                (not (rec-snapshot? e))
-                               (memq (rec-canon-sym e) '(liberator liberator-ag))
+                               (memq (rec-canon-sym e) '(liberator liberator-ag oracle banshee))
                                (exact-integer? (hash-ref e 'id #f)) (> (hash-ref e 'id 0) 0)
                                (rec-xy? e)
                                (let ([ex0 (rec-x e 9999.0)] [ey0 (rec-y e 9999.0)])
