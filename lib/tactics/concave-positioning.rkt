@@ -17,12 +17,11 @@
          (only-in "../sc2-game-constants.rkt"
                   SC2-SECONDS->FRAMES
                   sc2-canonical-unit-sym
-                  sc2-supply-cost)
-         (only-in "staging-groups.rkt"
-                  compute-active-mining-spine-anchor))
+                  sc2-supply-cost))
 
 (provide
  (struct-out combat-pos-ctx)
+ compute-active-mining-spine-anchor
  build-combat-positioning-context
  compute-local-cluster-axis
  compute-front-to-back-advance-pt
@@ -229,6 +228,146 @@
           [i (in-naturals)])
       (hash-set! ht (car p) (cons i n))))
   ht)
+
+;; =============================================================================
+;; Active-Mining-Weighted Defense Spine Anchor
+;; =============================================================================
+
+(define STAGE-SPINE-PATCH-RADIUS 12.0)       ; physics: 12.0t mineral line radius around Town Hall
+(define STAGE-SPINE-ACTIVE-MINERALS 600.0)   ; physics: >= 600M active mineral reserve at outer base
+(define STAGE-SPINE-DEPLETED-MINERALS 150.0) ; physics: < 150M depleted home mineral threshold
+(define STAGE-SPINE-ACTIVE-HARVESTERS 6)     ; physics: >= 6 assigned/ideal harvesters active mining floor
+(define STAGE-SPINE-DEPLETED-HARVESTERS 2)   ; physics: <= 2 harvesters depleted home base ceiling
+(define STAGE-SPINE-FORWARD-BUFFER 6.5)      ; physics: 6.5t forward siege/concave buffer in front of live outer base
+
+(define (spine-rec-complete? r)
+  (or (not (hash? r))
+      (fl>= (fl->safe (hash-ref r 'build-progress 1.0) 1.0) 0.999))) ; physics: completed structure build-progress threshold
+
+(define (patch-mineral-contents mp)
+  (if (not (hash? mp))
+      0.0
+      (let ([v (or (hash-ref mp 'mineral-contents #f)
+                   (hash-ref mp 'contents #f)
+                   (hash-ref mp 'minerals #f)
+                   0)])
+        (flmax 0.0 (fl->safe v 0.0)))))
+
+(define (patch-list-has-mineral-data? mineral-patches)
+  (and (list? mineral-patches)
+       (pair? mineral-patches)
+       (ormap (lambda (mp)
+                (and (hash? mp)
+                     (or (hash-has-key? mp 'mineral-contents)
+                         (hash-has-key? mp 'contents)
+                         (hash-has-key? mp 'minerals))))
+              mineral-patches)))
+
+(define (th-harvester-count th)
+  (cond
+    [(not (hash? th)) #f]
+    [(hash-has-key? th 'assigned-harvesters)
+     (flmax 0.0 (fl->safe (hash-ref th 'assigned-harvesters 0) 0.0))]
+    [(hash-has-key? th 'ideal-harvesters)
+     (flmax 0.0 (fl->safe (hash-ref th 'ideal-harvesters 0) 0.0))]
+    [else #f]))
+
+(define (compute-active-mining-spine-anchor
+         ally-ths enemy-x enemy-y
+         #:mineral-patches [mineral-patches '()]
+         #:explicit-anchor [explicit-anchor #f]
+         #:fallback-pt [fallback-pt #f])
+  (define norm-fb
+    (and (pair? fallback-pt)
+         (real? (car fallback-pt))
+         (real? (cdr fallback-pt))
+         (cons (exact->inexact (car fallback-pt))
+               (exact->inexact (cdr fallback-pt)))))
+  (cond
+    [(and (pair? explicit-anchor)
+          (real? (car explicit-anchor))
+          (real? (cdr explicit-anchor)))
+     (cons (exact->inexact (car explicit-anchor))
+           (exact->inexact (cdr explicit-anchor)))]
+    [else
+     (define valid-ths
+       (for/list ([th (in-list (if (list? ally-ths) ally-ths '()))]
+                  #:when (and (rec-xy? th) (not (rec-snapshot? th)) (spine-rec-complete? th)))
+         th))
+     (cond
+       [(< (length valid-ths) 3) ; physics: >= 3 bases required to shift defense spine forward from home pair
+        norm-fb]
+       [else
+        (define fex (fl->safe enemy-x 160.5))
+        (define fey (fl->safe enemy-y 160.5))
+        (define use-patches? (patch-list-has-mineral-data? mineral-patches))
+        (define any-harv-meta?
+          (and (not use-patches?)
+               (ormap (lambda (th)
+                        (or (number? (th-harvester-count th))
+                            (and (hash? th) (hash-has-key? th 'remaining-minerals))))
+                      valid-ths)))
+        (cond
+          [(and (not use-patches?) (not any-harv-meta?))
+           norm-fb]
+          [else
+           (define scored-ths
+             (for/list ([th (in-list valid-ths)])
+               (define thx (rec-x th 0.0))
+               (define thy (rec-y th 0.0))
+               (define d-en (dist2d-fl thx thy fex fey))
+               (define rem-min
+                 (cond
+                   [use-patches?
+                    (for/fold ([s 0.0]) ([mp (in-list mineral-patches)])
+                      (if (and (rec-xy? mp)
+                               (fl<= (dist2d-fl thx thy (rec-x mp 9999.0) (rec-y mp 9999.0))
+                                     STAGE-SPINE-PATCH-RADIUS))
+                          (fl+ s (patch-mineral-contents mp))
+                          s))]
+                   [(hash-has-key? th 'remaining-minerals)
+                    (flmax 0.0 (fl->safe (hash-ref th 'remaining-minerals 0.0) 0.0))]
+                   [else #f]))
+               (define harv (th-harvester-count th))
+               (define active?
+                 (or (and rem-min (fl>= rem-min STAGE-SPINE-ACTIVE-MINERALS))
+                     (and (not use-patches?) harv
+                          (fl>= harv (exact->inexact STAGE-SPINE-ACTIVE-HARVESTERS)))))
+               (define depleted?
+                 (cond
+                   [rem-min (fl< rem-min STAGE-SPINE-DEPLETED-MINERALS)]
+                   [harv (fl<= harv (exact->inexact STAGE-SPINE-DEPLETED-HARVESTERS))]
+                   [else #f]))
+               (vector th thx thy d-en active? depleted?)))
+           (define sorted-home-first
+             (sort scored-ths (lambda (a b) (fl> (vector-ref a 3) (vector-ref b 3)))))
+           (define home-two (take sorted-home-first 2))
+           (define outer-ths (drop sorted-home-first 2))
+           (define total-depleted-cnt
+             (for/sum ([v (in-list sorted-home-first)])
+               (if (vector-ref v 5) 1 0)))
+           (define home-bases-depleted?
+             (or (>= total-depleted-cnt 2)
+                 (and (ormap (lambda (v) (vector-ref v 5)) home-two)
+                      (not (ormap (lambda (v) (vector-ref v 4)) home-two)))))
+           (define active-outer-ths
+             (filter (lambda (v) (vector-ref v 4)) outer-ths))
+           (cond
+             [(and home-bases-depleted? (pair? active-outer-ths))
+              (define best-v
+                (for/fold ([bv (car active-outer-ths)])
+                          ([v (in-list (cdr active-outer-ths))])
+                  (if (fl< (vector-ref v 3) (vector-ref bv 3)) v bv)))
+              (define bthx (vector-ref best-v 1))
+              (define bthy (vector-ref best-v 2))
+              (define vx (fl- fex bthx))
+              (define vy (fl- fey bthy))
+              (define vd (flsqrt (fl+ (fl* vx vx) (fl* vy vy))))
+              (if (fl> vd 0.1)
+                  (cons (fl+ bthx (fl* STAGE-SPINE-FORWARD-BUFFER (fl/ vx vd)))
+                        (fl+ bthy (fl* STAGE-SPINE-FORWARD-BUFFER (fl/ vy vd))))
+                  (cons bthx bthy))]
+             [else norm-fb])])])]))
 
 ;; =============================================================================
 ;; Context Builder (`O(N log N)` once per step)
@@ -1602,7 +1741,7 @@
      (define uphill-gap?
        (and uz (real? uphill-z) (fl>= (fl- (fl->safe uphill-z uz) uz) 1.5)))
      (cond
-       ;; Loop 65C (`#1874`/`#1875`): STRICT `(and took-damage? uphill-gap?)` — NEVER fire on flat ground!
+       ;; Loop 65C (`#1874`/`#1875`): STRICT `(and took-damage? uphill-gap?)` - NEVER fire on flat ground!
        [(not (and took-damage? uphill-gap?))
         (values #f #f)]
        [else
@@ -1616,7 +1755,7 @@
           (and (real? uphill-tx)
                (real? uphill-ty)
                (fl> (dist2d-fl ux uy (fl->safe uphill-tx ux) (fl->safe uphill-ty uy)) 16.0)))
-        ;; If ANY visible non-snapshot enemy is already within firing sightline, fight — NEVER pull back!
+        ;; If ANY visible non-snapshot enemy is already within firing sightline, fight - NEVER pull back!
         (define visible-in-range?
           (for/or ([e (in-list (if (list? enemy-units) enemy-units '()))])
             (and (rec-xy? e)
@@ -1654,7 +1793,7 @@
            (define ry (clamp-fl (fl+ uy (fl* rdist back-uy)) 4.0 (fl- mh 4.0)))
            (values rx ry)])])]))
 
-;; Multi-race High-Ground Vision Dispatcher (Loop 65C `#1874`/`#1875` — dedicated vision units ONLY):
+;; Multi-race High-Ground Vision Dispatcher (Loop 65C `#1874`/`#1875` - dedicated vision units ONLY):
 ;;   - Protoss: cliff-edge `observer` / `observer-siege-mode`, or Sentry `hallucination-phoenix` (154, >= 75E)
 ;;   - Terran : cliff-edge `viking-fighter` / `raven`, or OC `scanner-sweep` (399, >= 50E)
 ;;   - Zerg   : cliff-edge `changeling*` / `overlord` / `overseer`

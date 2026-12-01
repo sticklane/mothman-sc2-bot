@@ -1,0 +1,48 @@
+#lang racket/base
+(require "../dsl.rkt")
+(provide tvp-proxy-2rax-marauder)
+
+(define-build tvp-proxy-2rax-marauder
+  #:matchup TvP
+  #:archetype one-base-all-in
+  #:summary "Dual-SCV proxy 2-Barracks TechLab Concussive Marauder all-in with 19-SCV cutoff and SCV pull at 3:15"
+
+  #:steps
+  ([13  supply-depot]
+   [15  barracks         #:placement proxy]
+   [15  refinery]
+   [15  barracks         #:placement proxy]
+   [@rax barracks-techlab]
+   [17  barracks-techlab]
+   [17  supply-depot]
+   [17  orbital-command]
+   [@barracks-techlab marauder 2]
+   [@barracks-techlab concussive-shells]
+   [23  supply-depot]
+   [25  marauder 8])
+
+  #:energy
+  (#:mule-policy immediate #:scan-reserve-sec 300.0)
+
+  #:branches ()
+
+  #:handoff
+  (#:at (all-steps-started?)
+   #:worker-cap 19
+   #:release-at 390.0
+   #:max-bases 1
+   #:comp ([marauder 0.85] [marine 0.15])
+   #:tech-chain ()
+   #:upgrades (stimpack combat-shield))
+
+  #:cheese
+  (#:worker-cap 19
+   #:max-bases 1
+   #:proxy-kind off-path-mid
+   #:proxy-dispatch-sec 4.0
+   #:proxy-workers 2
+   #:proxy-buildings (barracks barracks barracks-techlab barracks-techlab)
+   #:hit-trigger (#:min-combat-supply 12 #:min-sec 195.0 #:unit marauder #:upgrade concussive-shells)
+   #:pull-workers 8
+   #:fallback-sec 390.0
+   #:followup TvP-REAPER-FE-3RAX-STIM))

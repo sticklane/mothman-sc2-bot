@@ -5,7 +5,6 @@
          racket/file
          "../compiler/syntax.rkt"
          "../lib/econ-ledger.rkt"
-         "../lib/human-cortex.rkt"
          "../lib/bot-runtime.rkt")
 
 (provide

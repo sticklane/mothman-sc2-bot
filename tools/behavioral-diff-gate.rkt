@@ -30,13 +30,10 @@
          racket/runtime-path
          racket/string
          "../lib/sc2-game-constants.rkt"
-         "../lib/econ-ledger.rkt"
          "../lib/perception/frame-perception.rkt"
-         "../lib/econ/escrow-engine.rkt"
          (except-in "../lib/plan/pro-scenario-buckets.rkt" SC2-SECONDS->FRAMES)
-         "../lib/plan/macro-game-plan.rkt"
-         "../lib/tactics/operation-controller.rkt"
-         "../lib/priority-macro-brain.rkt")
+         "../lib/macro/engine.rkt"
+         "../lib/tactics/tactics-engine.rkt")
 
 (provide
  BDG-RACES
@@ -343,40 +340,8 @@
       [else     (hasheq 'nexus active-bases 'gateway 3)]))
 
   (define depleting-cnt (if (>= sec 720.0) (min 2 (quotient (- idx 16) 5)) 0))
-  (define wstate
-    (make-macro-world-state
-     #:race race
-     #:enemy-race enemy-race
-     #:frame frame
-     #:minerals minerals
-     #:gas gas
-     #:supply-used sup-used
-     #:supply-cap sup-cap
-     #:supply-left sup-left
-     #:pending-supply (if (<= sup-left 2) 1 0)
-     #:workers workers
-     #:active-bases active-bases
-     #:gas-harvesters gas-w
-     #:mineral-harvesters min-w
-     #:ready-building-counts (for/hasheq ([(k v) (in-hash ready-b)] #:when (> v 0)) (values k v))
-     #:total-building-counts (for/hasheq ([(k v) (in-hash ready-b)] #:when (> v 0)) (values k v))
-     #:unit-counts (for/hasheq ([(k v) (in-hash units)] #:when (> v 0)) (values k v))
-     #:researched-upgrades upgs
-     #:pending-upgrades '()
-     #:open-facility-slots (for/hasheq ([(k v) (in-hash open-slots)]) (values k v))
-     #:army-supply army-sup
-     #:enemy-threat-supply threat-sup
-     #:under-attack? under-attack?
-     #:requires-anti-air? req-aa?
-     #:requires-detection? req-det?
-     #:supply-at-risk? (<= sup-left 2)
-     #:peak-supply-reached sup-used
-     #:enemy-unit-counts enemy-u-cnts
-     #:enemy-building-counts enemy-b-cnts
-     #:depleting-bases depleting-cnt
-     #:natural-blocked? (and (eq? scenario 'one-base-pressure-or-cheese) (< sec 180.0))))
-
-  ;; Synthesize compact tactical entities for L3 `evaluate-tactical-operation`
+  (void depleting-cnt enemy-u-cnts enemy-b-cnts req-aa? req-det? sup-left)
+  ;; Synthesize compact tactical entities for FramePerception + TacticsEngine
   (define th-sym (case race [(Zerg) 'hatchery] [(Terran) 'orbital-command] [else 'nexus]))
   (define ally-bldgs
     (for/list ([bi (in-range (min 3 active-bases))])
@@ -395,68 +360,63 @@
       (mk-bdg-ent (+ 200 ei) e-sym (+ ex (* 0.5 ei)) ey 100.0)))
   (define enemy-bldgs (list (mk-bdg-ent 800 'nexus 148.0 148.0 1500.0)))
 
-  (values wstate ally-combat ally-bldgs enemy-combat enemy-bldgs upgs sup-used under-attack?))
-
-(define (evaluate-bdg-state race scenario frame idx #:perturber [perturber #f])
-  (reset-macro-escrow-tracker!)
-  (define-values (wstate ally-combat ally-bldgs enemy-combat enemy-bldgs upgs sup-used under-attack?)
-    (synthesize-bdg-state-inputs race scenario frame idx))
-  (define dec (step-priority-macro-brain wstate))
-  (define psched (macro-brain-decision-priority-schedule dec))
-  (define dtrace
-    (if (priority-schedule-result? psched)
-        (hash-ref (priority-schedule-result-category-utilities psched) 'decision-trace '())
-        '()))
-  (define sorted-trace
-    (sort (filter priority-decision-entry? dtrace)
-          <
-          #:key priority-decision-entry-rank))
-  (define top3-pmb
-    (let ([from-trace (map priority-decision-entry-id
-                           (take sorted-trace (min 3 (length sorted-trace))))])
-      (if (pair? from-trace)
-          from-trace
-          (let ([sched (macro-brain-decision-scheduled-ids dec)])
-            (take sched (min 3 (length sched)))))))
-  (define saving-id (macro-brain-decision-saving-for dec))
-  (define blocked-escrow-ids
-    (for/list ([ent (in-list sorted-trace)]
-               #:when (eq? (priority-decision-entry-outcome ent) 'blocked-by-escrow))
-      (priority-decision-entry-id ent)))
-  (define escrow-locked
-    (remove-duplicates
-     (append (if (eq? saving-id 'none) '() (list saving-id))
-             blocked-escrow-ids)
-     eq?))
-  (define gplan (macro-brain-decision-game-plan dec))
-  (define worker-cap
-    (if (macro-game-plan? gplan)
-        (macro-game-plan-worker-target-cap gplan)
-        0))
-
   (define fp
     (build-frame-perception
      frame ally-combat ally-bldgs enemy-combat enemy-bldgs
      #:supply-used sup-used
      #:supply-cap SC2-MAX-SUPPLY
      #:race race))
-  (define op-plan
-    (evaluate-tactical-operation
-     #:frame frame
-     #:race race
-     #:live-obs? #t
-     #:combat-units ally-combat
-     #:enemy-units enemy-combat
-     #:ally-buildings ally-bldgs
-     #:enemy-buildings enemy-bldgs
-     #:base-x 32.5 #:base-y 32.5
-     #:nat-x 52.5 #:nat-y 34.5
-     #:enemy-x 148.0 #:enemy-y 148.0
-     #:ally-upgrades upgs
-     #:supply-used sup-used
-     #:under-home-attack? under-attack?
-     #:perception fp))
-  (define l3-posture (tactical-op-plan-op-mode op-plan))
+
+  (define m-input
+    (macro-step-input
+     frame
+     race
+     enemy-race
+     minerals
+     gas
+     sup-used
+     sup-cap
+     (if (<= (- sup-cap sup-used) 2) 8 0)
+     (hash-ref open-slots 'larva 0)
+     min-w
+     gas-w
+     (for/hasheq ([(k v) (in-hash ready-b)] #:when (> v 0)) (values k v))
+     (for/hasheq ([(k v) (in-hash ready-b)] #:when (> v 0)) (values k v))
+     (for/hasheq ([(k v) (in-hash units)] #:when (> v 0)) (values k v))
+     #f
+     upgs
+     '()
+     (for/hasheq ([(k v) (in-hash open-slots)]) (values k v))
+     (hasheq)
+     (hasheq)
+     (hasheq)
+     fp
+     #f
+     #f
+     (hasheq 'main (cons 32.5 32.5) 'natural (cons 52.5 34.5) 'enemy-main (cons 148.0 148.0))))
+
+  (values m-input fp upgs))
+
+(define (evaluate-bdg-state race scenario frame idx #:perturber [perturber #f])
+  (define-values (m-input fp upgs)
+    (synthesize-bdg-state-inputs race scenario frame idx))
+  (define mst (make-macro-engine-state))
+  (define mout (step-macro-engine! mst m-input))
+  (define leg (macro-step-output->legacy-decision mout))
+  (define sched (legacy-macro-decision-scheduled-ids leg))
+  (define top3-pmb (take sched (min 3 (length sched))))
+  (define saving-id (legacy-macro-decision-saving-for leg))
+  (define escrow-locked
+    (if (eq? saving-id 'none) '() (list saving-id)))
+  (define worker-cap (macro-step-output-worker-target mout))
+
+  (define tst (make-tactics-engine-state))
+  (define tout (step-tactics-engine! tst fp #f #:ally-upgrades upgs))
+  (define main-sv
+    (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army))
+           (tactics-step-result-squad-views tout)))
+  (define l3-posture
+    (if main-sv (squad-view-state main-sv) (macro-step-output-posture mout)))
 
   (define base-entry
     (bdg-entry race scenario frame top3-pmb escrow-locked l3-posture worker-cap))

@@ -1,0 +1,305 @@
+#lang racket/base
+
+;; =============================================================================
+;; Stage 1 Controller: Supply Lead-Time Governor (`lib/macro/supply-governor.rkt`)
+;;
+;; Computes supply required over one provider construction cycle (`20.5s` P/T,
+;; `18.0s` Zerg) from active/completing producer burn rates clamped by live
+;; economy throughput plus Warp-Gate/Larva burst headroom (`< 2.0%` supply block).
+;; =============================================================================
+
+(require racket/list
+         racket/math
+         "../sc2-game-constants.rkt"
+         "macro-types.rkt"
+         "tech-dag.rkt"
+         "resource-ledger.rkt")
+
+(provide MACRO-SUPPLY-LEAD-PT-SEC
+         MACRO-SUPPLY-LEAD-ZERG-SEC
+         compute-supply-burn-and-headroom
+         run-supply-governor!)
+
+(define MACRO-SUPPLY-LEAD-PT-SEC     20.5) ; physics: 18.0s Depot/Pylon build + 2.5s worker walk
+(define MACRO-SUPPLY-LEAD-ZERG-SEC   18.0) ; physics: 17.9s Overlord morph from Larva (0s walk)
+(define MACRO-WORKER-CYCLE-SEC       12.0) ; physics: 12.0s LotV SCV/Probe/Drone cycle
+(define MACRO-PRE16-OPENING-CUTOFF   15)   ; pro-data: <= 15 supply yields to 14-Depot/Pylon/Overlord BO step
+(define MACRO-CONCURRENT-CAP-EARLY   54)   ; governor-param: < 54 cap -> max 1 concurrent provider
+(define MACRO-CONCURRENT-CAP-MID     120)  ; governor-param: 54..119 cap -> max 2 concurrent providers
+(define MACRO-ECON-CLAMP-FLOOR       0.30) ; governor-param: 0.30 floor prevents zero-headroom on low harvesters
+(define MACRO-ZERG-AVG-LARVA-SUP     1.65) ; physics: weighted Roach/Hydra/Drone/Ling supply per Larva
+(define MACRO-TERRAN-BURST-BANK      300)  ; physics: >= 300M bank enables simultaneous multi-queue cycle rollover
+
+(define (ht-int ht k [d 0])
+  (if (hash? ht)
+      (let ([v (hash-ref ht k d)])
+        (if (real? v) (max 0 (inexact->exact (floor v))) d))
+      d))
+
+(define (ht-fl ht k [d 0.0])
+  (if (hash? ht)
+      (let ([v (hash-ref ht k d)])
+        (if (and (real? v) (< v +inf.0) (> v -inf.0))
+            (max 0.0 (exact->inexact v))
+            d))
+      d))
+
+(define (clamp-fl v lo hi)
+  (max lo (min hi (exact->inexact v))))
+
+(define (lead-time-for-race race)
+  (if (eq? race 'Zerg)
+      MACRO-SUPPLY-LEAD-ZERG-SEC
+      MACRO-SUPPLY-LEAD-PT-SEC))
+
+;; Effective facility count including completing facilities weighted by `(T_sup - t_rem) / T_sup`.
+(define (completing-weighted-count rdy tot etas sym t-sup)
+  (define rc (count-equivalent-structures rdy sym))
+  (define tc (count-equivalent-structures tot sym))
+  (define pend (max 0 (- tc rc)))
+  (define t-rem (ht-fl etas sym (* 0.65 t-sup)))
+  (define w-pend
+    (if (and (> pend 0) (< t-rem t-sup))
+        (* (exact->inexact pend) (/ (- t-sup t-rem) t-sup))
+        0.0))
+  (+ (exact->inexact rc) w-pend))
+
+;; Returns `(values s-req-int burn-per-sec burst-sup)` for diagnostic & test inspection.
+(define (compute-supply-burn-and-headroom ledger input
+                                          #:worker-target [worker-target 44])
+  (define race (macro-step-input-race input))
+  (define t-sup (lead-time-for-race race))
+  (define rdy (macro-step-input-ready-bldg-counts input))
+  (define tot (macro-step-input-total-bldg-counts input))
+  (define etas (macro-step-input-in-progress-etas-sec input))
+  (define units (macro-step-input-unit-counts input))
+  (define workers (+ (macro-step-input-mineral-harvesters input)
+                     (macro-step-input-gas-harvesters input)))
+  (define r-bases
+    (max 1
+         (case race
+           [(Zerg)    (count-equivalent-structures rdy 'hatchery)]
+           [(Protoss) (count-equivalent-structures rdy 'nexus)]
+           [else      (count-equivalent-structures rdy 'command-center)])))
+
+  ;; 1. TownHall worker supply burn (`0.0` for Zerg since Larva burn covers Drones + combat;
+  ;; exclude Terran CCs currently morphing into Orbital/PF since morphing CCs cannot train SCVs)
+  (define morphing-terr-ths
+    (if (eq? race 'Terran)
+        (+ (max 0 (- (ht-int tot 'orbital-command) (ht-int rdy 'orbital-command)))
+           (max 0 (- (ht-int tot 'planetary-fortress) (ht-int rdy 'planetary-fortress))))
+        0))
+  (define active-worker-ths (max 0 (- r-bases morphing-terr-ths)))
+  (define s-th-sec
+    (if (and (not (eq? race 'Zerg)) (< workers worker-target) (> active-worker-ths 0))
+        (/ (exact->inexact active-worker-ths) MACRO-WORKER-CYCLE-SEC)
+        0.0))
+
+  ;; 2. Combat facility supply burn + max full-utilization resource drain `(m-max, g-max)`
+  (define-values (s-combat-sec m-max-sec g-max-sec)
+    (case race
+      [(Terran)
+       (define n-rax (completing-weighted-count rdy tot etas 'barracks t-sup))
+       (define n-rtl (min n-rax (completing-weighted-count rdy tot etas 'barracks-techlab t-sup)))
+       (define n-rrx (min (max 0.0 (- n-rax n-rtl))
+                          (completing-weighted-count rdy tot etas 'barracks-reactor t-sup)))
+       (define n-rnk (max 0.0 (- n-rax n-rtl n-rrx)))
+
+       (define n-fac (completing-weighted-count rdy tot etas 'factory t-sup))
+       (define n-ftl (min n-fac (completing-weighted-count rdy tot etas 'factory-techlab t-sup)))
+       (define n-frx (min (max 0.0 (- n-fac n-ftl))
+                          (completing-weighted-count rdy tot etas 'factory-reactor t-sup)))
+       (define n-fnk (max 0.0 (- n-fac n-ftl n-frx)))
+
+       (define n-sp (completing-weighted-count rdy tot etas 'starport t-sup))
+       (define n-stl (min n-sp (completing-weighted-count rdy tot etas 'starport-techlab t-sup)))
+       (define n-srx (min (max 0.0 (- n-sp n-stl))
+                          (completing-weighted-count rdy tot etas 'starport-reactor t-sup)))
+       (define n-snk (max 0.0 (- n-sp n-stl n-srx)))
+
+       (define sb
+         (+ (* n-rnk (/ 1.0 18.0))  ; physics: Marine 1 sup / 18s
+            (* n-rrx (/ 2.0 18.0))  ; physics: Reactor 2 Marines / 18s
+            (* n-rtl (/ 2.0 21.0))  ; physics: Marauder 2 sup / 21s
+            (* n-fnk (/ 2.0 21.0))  ; physics: Hellion/Mine 2 sup / 21s
+            (* n-frx (/ 4.0 21.0))  ; physics: Reactor Factory 4 sup / 21s
+            (* n-ftl (/ 3.0 32.0))  ; physics: Siege Tank 3 sup / 32s
+            (* n-snk (/ 2.0 30.0))  ; physics: Medivac/Viking 2 sup / 30s
+            (* n-srx (/ 4.0 30.0))  ; physics: Reactor Starport 4 sup / 30s
+            (* n-stl (/ 3.0 38.0)))); physics: Banshee/Raven/BC ~3 sup / 38s
+       (define mm
+         (+ (* (+ n-rnk (* 2.0 n-rrx)) 2.78)
+            (* n-rtl 4.76)
+            (* (+ n-fnk (* 2.0 n-frx)) 4.50)
+            (* n-ftl 4.69)
+            (* (+ n-snk (* 2.0 n-srx)) 4.15)
+            (* n-stl 3.95)))
+       (define gm
+         (+ (* n-rtl 1.19)
+            (* n-ftl 3.91)
+            (* (+ n-snk (* 2.0 n-srx)) 3.10)
+            (* n-stl 3.60)))
+       (values sb mm gm)]
+
+      [(Protoss)
+       (define n-gw (completing-weighted-count rdy tot etas 'gateway t-sup))
+       (define n-rb (completing-weighted-count rdy tot etas 'robotics-facility t-sup))
+       (define n-sg (completing-weighted-count rdy tot etas 'stargate t-sup))
+       (define sb
+         (+ (* n-gw (/ 2.0 23.0))   ; physics: Gateway/WarpGate 2 sup / ~23s cooldown
+            (* n-rb (/ 3.8 36.0))   ; physics: Immortal(4)/Colossus(6)/Disruptor(3) / ~36s
+            (* n-sg (/ 3.8 38.0)))) ; physics: VoidRay(4)/Tempest(4)/Carrier(6) / ~38s
+       (define mm (+ (* n-gw 4.35) (* n-rb 6.50) (* n-sg 5.80)))
+       (define gm (+ (* n-gw 1.65) (* n-rb 3.80) (* n-sg 4.10)))
+       (values sb mm gm)]
+
+      [else
+       (define n-h (completing-weighted-count rdy tot etas 'hatchery t-sup))
+       (define queens (count-equivalent-units units 'queen))
+       (define inj-hatches (min n-h (exact->inexact queens)))
+       (define larva-sec
+         (+ (* n-h (/ 1.0 11.0))          ; physics: 1 natural Larva / 11s per Hatchery
+            (* inj-hatches (/ 3.0 29.0)))); physics: 3 injected Larva / 29s per Queen-covered Hatchery
+       (define sb (* larva-sec MACRO-ZERG-AVG-LARVA-SUP))
+       (define mm (* larva-sec 72.0))
+       (define gm (* larva-sec 24.0))
+       (values sb mm gm)]))
+
+  ;; 3. Income feasibility clamp on combat facility burn
+  (define r-m (resource-ledger-m-rate-sec ledger))
+  (define r-g (resource-ledger-g-rate-sec ledger))
+  (define avail-m (resource-ledger-avail-min ledger))
+  (define bank-boost-sec (/ (exact->inexact (max 0 (- avail-m 200))) 30.0)) ; physics: banked minerals fund immediate cycles
+  (define eta-econ
+    (clamp-fl (/ (+ r-m bank-boost-sec (* 1.5 r-g))
+                 (max 1.0 (+ m-max-sec (* 1.5 g-max-sec))))
+              MACRO-ECON-CLAMP-FLOOR
+              1.0))
+
+  ;; 4. Instantaneous burst headroom (Warp-Gate uncooled wave / standing Larva)
+  (define s-burst
+    (case race
+      [(Protoss)
+       (define open-wg (ledger-open-slot-count ledger 'warp-gate))
+       (* 2.0 (exact->inexact (min open-wg (quotient avail-m 100))))] ; physics: 2 sup / 100M Zealot warp-in
+      [(Zerg)
+       (define open-lv (ledger-open-slot-count ledger 'larva))
+       (exact->inexact (min open-lv (quotient avail-m 50)))] ; physics: 1 sup / 50M Drone/Ling pair
+      [else
+       (if (and (>= (macro-step-input-supply-cap input) 38) ; pro-data: >= 2-base multi-queue rollover
+                (>= avail-m MACRO-TERRAN-BURST-BANK))       ; physics: >= 300M bank burst buffer
+           2.0
+           0.0)]))
+
+  ;; Minimum safety buffer once past opening 15-supply so transitions never clip 0 free supply
+  (define cap (macro-step-input-supply-cap input))
+  (define safety-floor
+    (cond
+      [(< cap 23) 2] ; physics: 1-base early opening 2-supply margin
+      [(< cap 46) 4] ; physics: 2-base transition 4-supply margin
+      [else 6]))     ; physics: mid/late multi-facility 6-supply margin
+
+  (define eff-burn-sec (+ s-th-sec (* eta-econ s-combat-sec)))
+  (define raw-req (inexact->exact (ceiling (+ (* t-sup eff-burn-sec) s-burst))))
+  (values (max safety-floor raw-req) eff-burn-sec s-burst))
+
+;; Runs Stage 1 Supply Governor, committing or reserving `supply-depot`/`pylon`/`overlord`
+;; into `ledger`. Returns count of providers committed or reserved this step.
+(define (run-supply-governor! ledger input
+                              #:bo-owns-pre16-supply? [bo-owns-pre16-supply? #f]
+                              #:worker-target [worker-target 44])
+  (define race (macro-step-input-race input))
+  (define sup-used (macro-step-input-supply-used input))
+  (define sup-cap (macro-step-input-supply-cap input))
+  (define pend-sup (max 0 (macro-step-input-pending-supply input)))
+  (define hard-blocked?
+    (and (<= (- sup-cap sup-used) 0) (= pend-sup 0) (< sup-cap SC2-MAX-SUPPLY)))
+
+  (cond
+    ;; At 200 max cap (including pending supply), zero providers ever needed
+    [(>= (+ sup-cap pend-sup) SC2-MAX-SUPPLY) 0]
+    ;; Yield pre-16 supply to `bo-executor` for exact 14-Depot / 14-Pylon / 14-Overlord openings
+    [(and (<= sup-used MACRO-PRE16-OPENING-CUTOFF) ; pro-data: <= 15 supply opening yield
+          bo-owns-pre16-supply?
+          (not hard-blocked?))
+     0]
+    [else
+     (define t-sup (lead-time-for-race race))
+     (define rdy (macro-step-input-ready-bldg-counts input))
+     (define tot (macro-step-input-total-bldg-counts input))
+     (define etas (macro-step-input-in-progress-etas-sec input))
+     (define th-sym (race-expand-sym race))
+     (define pend-ths
+       (max 0 (- (count-equivalent-structures tot th-sym)
+                 (count-equivalent-structures rdy th-sym))))
+     (define th-eta (ht-fl etas th-sym 50.0)) ; physics: > 20.5s default TownHall build remaining time
+     (define th-sup-per
+       (if (eq? race 'Zerg) SC2-HATCHERY-SUPPLY-PROVIDED SC2-TOWN-HALL-SUPPLY-PROVIDED))
+     (define distant-th-sup
+       (if (and (> pend-ths 0) (> th-eta t-sup))
+           (* pend-ths th-sup-per)
+           0))
+     (define eff-pend-sup (max 0 (- pend-sup distant-th-sup)))
+
+     (define-values (s-req _burn _burst)
+       (compute-supply-burn-and-headroom ledger input #:worker-target worker-target))
+     (define s-eff-free (- (min SC2-MAX-SUPPLY (+ sup-cap eff-pend-sup)) sup-used))
+     (define raw-need
+       (if (>= s-eff-free s-req)
+           0
+           (inexact->exact (ceiling (/ (exact->inexact (- s-req s-eff-free))
+                                       (exact->inexact SC2-SUPPLY-PER-PROVIDER))))))
+
+     ;; Concurrency cap on in-progress supply providers (excluding slow 71s TownHalls)
+     (define prov-sym (race-supply-sym race))
+     (define bldg-pend-providers
+       (max 0 (- (count-equivalent-structures tot prov-sym)
+                 (count-equivalent-structures rdy prov-sym))))
+     (define in-prog-providers
+       (if (eq? race 'Zerg)
+           (quotient eff-pend-sup SC2-SUPPLY-PER-PROVIDER)
+           (if (> bldg-pend-providers 0)
+               bldg-pend-providers
+               (quotient eff-pend-sup SC2-SUPPLY-PER-PROVIDER))))
+     (define max-concurrent
+       (+ (cond
+            [(< sup-cap MACRO-CONCURRENT-CAP-EARLY) 1]
+            [(< sup-cap MACRO-CONCURRENT-CAP-MID)   2]
+            [else                                   3])
+          (if hard-blocked? 1 0)))
+     (define allowed-new (max 0 (- max-concurrent in-prog-providers)))
+     (define n-to-schedule (min raw-need allowed-new))
+
+     (cond
+       [(<= n-to-schedule 0) 0]
+       [else
+        (define node (lookup-sc2-tech-node prov-sym))
+        (define slot (resolve-producer-slot-for-node ledger prov-sym))
+        (define tier (if (<= s-eff-free SC2-CRITICAL-LOW-SUPPLY) 'T0-survival 'T1-core))
+        (define dur (tech-node-slot-duration-sec node))
+        (define m-cost (sc2-tech-node-min-cost node))
+        (define g-cost (sc2-tech-node-gas-cost node))
+
+        (let loop ([rem n-to-schedule] [scheduled 0])
+          (if (<= rem 0)
+              scheduled
+              (let* ([req (ledger-request prov-sym
+                                          'supply
+                                          tier
+                                          (tech-node-action-kind node)
+                                          m-cost
+                                          g-cost
+                                          0
+                                          slot
+                                          dur
+                                          1
+                                          #f
+                                          (if hard-blocked? 'supply-unblock 'supply-lead-time))]
+                     [committed (ledger-try-commit! ledger req)])
+                (cond
+                  [committed
+                   (loop (sub1 rem) (add1 scheduled))]
+                  [(ledger-reserve! ledger req)
+                   ;; Reserve at most 1 provider ahead when waiting on minerals/larva
+                   (add1 scheduled)]
+                  [else scheduled]))))])]))

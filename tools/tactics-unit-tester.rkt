@@ -36,6 +36,8 @@
          racket/system
          json
          "../lib/bot-runtime.rkt"
+         "../lib/fairplay/fairplay-types.rkt"
+         "../lib/fairplay/human-attention-controller.rkt"
          "../lib/mirror-mind-predictor.rkt"
          "../lib/sc2-game-constants.rkt"
          "../lib/sc2-protobuf-ws.rkt")
@@ -513,15 +515,57 @@
    '()))
 
 ;; -----------------------------------------------------------------------------
-;; Live-Pipeline Execution Driver
+;; Live-Pipeline Execution Driver (1:1 Fair-Play Wire Serialization + Invariants)
 ;; -----------------------------------------------------------------------------
 (struct step-outcome
   (obs-hash bot-actions wire-cmds wire-rejects posture telemetry mm-tech-obs rt)
   #:transparent)
 
-(define (run-live-step! rt gi obs our-race
-                        #:enemy-base [enemy-base '(160.0 160.0)]
-                        #:obs-overlay [obs-overlay (hash)])
+(define rt-prev-loop-ht (make-weak-hasheq))
+
+;; Audits single-tick human fair-play invariants on `fairplay-step-result`:
+;;   1. Zero duplicate non-queued unit tags across `sc2-raw-unit-command`s in a single tick.
+;;   2. Zero off-screen `'viewport-screen` point or unit-targeted commands.
+(define (audit-single-step-fairplay-violations fp-res wire-cmds obs)
+  (define violations 0)
+  (define seen-tags (make-hasheqv))
+  (for ([c (in-list wire-cmds)] #:when (sc2-raw-unit-command? c))
+    (unless (sc2-raw-unit-command-queue? c)
+      (for ([t (in-list (sc2-raw-unit-command-unit-tags c))])
+        (if (hash-has-key? seen-tags t)
+            (set! violations (add1 violations))
+            (hash-set! seen-tags t #t)))))
+  (when (fairplay-step-result? fp-res)
+    (define fb (fairplay-step-result-feedback fp-res))
+    (define cx (attention-feedback-cam-x fb))
+    (define cy (attention-feedback-cam-y fb))
+    (define vw (attention-feedback-viewport-w fb))
+    (define vh (attention-feedback-viewport-h fb))
+    (define unit-xy-by-tag (make-hasheqv))
+    (for ([u (in-list (sc2-observation-units obs))])
+      (define p (sc2-unit-pos u))
+      (when p
+        (hash-set! unit-xy-by-tag (sc2-unit-tag u) (cons (sc2-point3d-x p) (sc2-point3d-y p)))))
+    (for ([uc (in-list (fairplay-step-result-wire-unit-commands fp-res))])
+      (define ab (fairplay-unit-cmd-ability-id uc))
+      (define tk (fairplay-unit-cmd-target-kind uc))
+      (define loc (classify-ability-locality ab tk))
+      (when (eq? loc 'viewport-screen)
+        (cond
+          [(eq? tk 'point)
+           (unless (in-fairplay-viewport? cx cy
+                                          (fairplay-unit-cmd-target-x uc)
+                                          (fairplay-unit-cmd-target-y uc)
+                                          (+ vw 1.0) (+ vh 1.0))
+             (set! violations (add1 violations)))]
+          [(eq? tk 'unit)
+           (define txy (hash-ref unit-xy-by-tag (fairplay-unit-cmd-target-unit-tag uc) #f))
+           (when (and txy (not (in-fairplay-viewport? cx cy (car txy) (cdr txy) (+ vw 1.0) (+ vh 1.0))))
+             (set! violations (add1 violations)))]
+          [else (void)]))))
+  violations)
+
+(define (execute-single-live-tick! rt gi obs our-race enemy-base obs-overlay)
   (define base-hash
     (sc2-observation->runtime-obs-hash obs
                                        #:game-info gi
@@ -532,26 +576,100 @@
       (hash-set h k v)))
   (define step-res (step-live-bot-runtime! rt obs-hash))
   (define bot-actions (hash-ref step-res 'actions '()))
-  (reset-typed-command-gate-stats!)
-  (define wire-cmds
-    (translate-bot-actions->sc2-raw-commands
-     bot-actions
-     obs
-     #:enemy-base enemy-base
-     #:role-leases (hash-ref step-res 'role-leases #f)
-     #:reserved-aabbs (hash-ref step-res 'wall-reserved-aabbs '())
-     #:game-info gi))
-  (define wire-rejects (length (get-last-bot-action-rejects)))
+  (define fp-res (hash-ref step-res 'fairplay-step-result #f))
+  (define-values (wire-cmds wire-rejects)
+    (cond
+      [(fairplay-step-result? fp-res)
+       (define raw-wcmds (fairplay-step-result->sc2-raw-actions fp-res))
+       (define typed-wcmds (fairplay-step-result->typed-wire-actions fp-res))
+       (define expected-cnt
+         (+ (if (fairplay-step-result-wire-camera-action fp-res) 1 0)
+            (length (fairplay-step-result-wire-unit-commands fp-res))))
+       (define typed-rejs (max 0 (- expected-cnt (length typed-wcmds))))
+       (define fp-viols (audit-single-step-fairplay-violations fp-res raw-wcmds obs))
+       (values raw-wcmds (+ typed-rejs fp-viols))]
+      [else
+       (reset-typed-command-gate-stats!)
+       (define raw-wcmds
+         (translate-bot-actions->sc2-raw-commands
+          bot-actions
+          obs
+          #:enemy-base enemy-base
+          #:role-leases (hash-ref step-res 'role-leases #f)
+          #:reserved-aabbs (hash-ref step-res 'wall-reserved-aabbs '())
+          #:game-info gi))
+       (values raw-wcmds (length (get-last-bot-action-rejects)))]))
   (define mm (live-bot-runtime-mirror-mind rt))
   (define mm-tech (and mm (mirror-mind-state-last-tech-observation mm)))
-  (step-outcome obs-hash
-                bot-actions
-                wire-cmds
-                wire-rejects
-                (hash-ref step-res 'posture 'unknown)
-                (hash-ref step-res 'telemetry (hash))
-                mm-tech
-                rt))
+  (values fp-res
+          (step-outcome obs-hash
+                        bot-actions
+                        wire-cmds
+                        wire-rejects
+                        (hash-ref step-res 'posture 'unknown)
+                        (hash-ref step-res 'telemetry (hash))
+                        mm-tech
+                        rt)))
+
+;; Merges a camera-saccade step (`out0` at `loop`) with its `+4f` post-fixation step (`out4` at `loop + 4`):
+;;   - Any unit tag acting in `out4` uses its post-fixation `out4` command;
+;;   - Non-overlapping unit tags from `out0` (e.g. global macro/minimap commands on `loop`) are preserved.
+(define (merge-fixation-outcomes out0 out4)
+  (define out4-tags (make-hasheqv))
+  (for ([c (in-list (step-outcome-wire-cmds out4))] #:when (sc2-raw-unit-command? c))
+    (for ([t (in-list (sc2-raw-unit-command-unit-tags c))])
+      (hash-set! out4-tags t #t)))
+  (define kept-out0-cmds
+    (for/fold ([acc '()] #:result (reverse acc))
+              ([c (in-list (step-outcome-wire-cmds out0))])
+      (cond
+        [(sc2-raw-camera-move? c) (cons c acc)]
+        [(sc2-raw-unit-command? c)
+         (define rem-tags
+           (filter (lambda (t) (not (hash-has-key? out4-tags t)))
+                   (sc2-raw-unit-command-unit-tags c)))
+         (if (null? rem-tags)
+             acc
+             (cons (struct-copy sc2-raw-unit-command c [unit-tags rem-tags]) acc))]
+        [else (cons c acc)])))
+  (step-outcome (step-outcome-obs-hash out4)
+                (remove-duplicates (append (step-outcome-bot-actions out0)
+                                           (step-outcome-bot-actions out4))
+                                   equal?)
+                (append kept-out0-cmds (step-outcome-wire-cmds out4))
+                (+ (step-outcome-wire-rejects out0) (step-outcome-wire-rejects out4))
+                (step-outcome-posture out4)
+                (step-outcome-telemetry out4)
+                (or (step-outcome-mm-tech-obs out4) (step-outcome-mm-tech-obs out0))
+                (step-outcome-rt out4)))
+
+(define (run-live-step! rt gi obs our-race
+                        #:enemy-base [enemy-base '(160.0 160.0)]
+                        #:obs-overlay [obs-overlay (hash)])
+  (define cur-loop (sc2-observation-game-loop obs))
+  (define-values (fp-res0 out0)
+    (execute-single-live-tick! rt gi obs our-race enemy-base obs-overlay))
+  (cond
+    [(and (> cur-loop 0)
+          (fairplay-step-result? fp-res0)
+          (not (attention-feedback-fixation-ready? (fairplay-step-result-feedback fp-res0))))
+     ;; When a camera saccade (>=12t jump) fires on `cur-loop`, complete the mandatory +4f
+     ;; human visual fixation dwell so viewport-targeted tactics evaluate on the fixated screen.
+     (define fb0 (fairplay-step-result-feedback fp-res0))
+     (define fix-loop (+ cur-loop 4))
+     (define obs-fix
+       (struct-copy sc2-observation obs
+                    [game-loop fix-loop]
+                    [camera (sc2-point3d (attention-feedback-cam-x fb0)
+                                         (attention-feedback-cam-y fb0)
+                                         8.0)]))
+     (define-values (_fp-res1 out1)
+       (execute-single-live-tick! rt gi obs-fix our-race enemy-base obs-overlay))
+     (hash-set! rt-prev-loop-ht rt fix-loop)
+     (merge-fixation-outcomes out0 out1)]
+    [else
+     (hash-set! rt-prev-loop-ht rt cur-loop)
+     out0]))
 
 (define (run-pipeline-sequence our-race enemy-race step-specs
                                #:our-x [our-x 32.0]
@@ -889,7 +1007,7 @@
      (define big-enemies
        (for/list ([i (in-range 24)])
          (mk-unit (+ 5400 i) 'marine 4 (+ 125.0 (* 0.5 (modulo i 6))) (+ 125.0 (* 0.5 (quotient i 6))))))
-     ;; Target step (40 frames later): 6 Stalkers (12 sup) vs 5 Marines + 2 Marauders (9 sup) — winning local fight (1.2 < pred-ratio < 2.5)!
+     ;; Target step (40 frames later): 6 Stalkers (12 sup) vs 5 Marines + 2 Marauders (9 sup) -- winning local fight (1.2 < pred-ratio < 2.5)!
      (define small-enemy-tags '(5501 5502 5503 5504 5505 5506 5507))
      (define small-enemies
        (list (mk-unit 5501 'marine 4 87.0 78.5)
@@ -1024,8 +1142,9 @@
      (define s2 (mk-obs 20020 (append allies enemies) #:food-used 192 #:food-cap 200 #:food-army 120 #:food-workers 72))
      (define outs (run-pipeline-sequence 'Zerg 'Terran (list (hash 'obs s1) (hash 'obs s2))))
      (define out (last outs))
-     (define wcmds (step-outcome-wire-cmds out))
-     (define kited-lings (bot-actions-kite-tags (step-outcome-bot-actions out) ling-tags))
+     ;; Evaluate across (s1, s2) since s1 fixates at f=20004 and selection-batcher deduplicates identical re-click at f=20020 (dt=16<=16f)
+     (define wcmds (append-map step-outcome-wire-cmds outs))
+     (define kited-lings (bot-actions-kite-tags (append-map step-outcome-bot-actions outs) ling-tags))
      (define atk-lings (wire-count-local-attacks wcmds ling-tags enemy-tags 140.0 160.0 18.0))
      (values out
              (list
@@ -1059,7 +1178,7 @@
              (mk-unit 6204 'tempest 4 61.0 39.0 #:flying? #t)
              (mk-unit 6205 'oracle 4 57.0 36.0 #:flying? #t)
              (mk-unit 6206 'oracle 4 58.0 35.0 #:flying? #t)))
-     ;; 225M / 75G — enough for a ground Roach (75M/25G), saving 25G away from Lair (150M/100G)!
+     ;; 225M / 75G -- enough for a ground Roach (75M/25G), saving 25G away from Lair (150M/100G)!
      (define s1 (mk-obs 7500 (append allies enemies)
                         #:minerals 225 #:vespene 75 #:food-used 28 #:food-cap 52 #:food-army 2 #:food-workers 24 #:larva-count 3))
      (define s2 (mk-obs 7520 (append allies enemies)
@@ -1163,36 +1282,36 @@
    "core" "Terran" "Protoss" "stutter-step-and-pullback"
    "Core: Marines facing melee Zealots at 4.2t fire ATTACK(23) when weapon-cooldown=0.0 and kite MOVE(16) when weapon-cooldown=0.55 under suppression"
    (lambda ()
-     (define m-ready '(2301 2302 2303))
-     (define m-cd    '(2304 2305 2306))
+     (define m-ready '(2301 2302 2303 2307))
+     (define m-cd    '(2304 2305 2306 2308))
      (define enemies
-       (for/list ([i (in-range 10)])
-         (mk-unit (+ 6300 i) 'zealot 4 (+ 84.2 (* 0.5 (modulo i 5))) (+ 79.0 (* 0.6 (quotient i 5)))
+       (for/list ([i (in-range 12)])
+         (mk-unit (+ 6300 i) 'zealot 4 (+ 84.2 (* 0.5 (modulo i 6))) (+ 79.0 (* 0.6 (quotient i 6)))
                   #:shield 50.0 #:shield-max 50.0)))
      (define allies
        (append
         (mk-home-base-units 'Terran)
         (for/list ([t (in-list m-ready)] [i (in-naturals)])
-          (mk-unit t 'marine 1 80.0 (+ 78.5 (* 0.6 i)) #:hp 45.0 #:hp-max 45.0 #:weapon-cooldown 0.0))
+          (mk-unit t 'marine 1 80.0 (+ 78.2 (* 0.5 i)) #:hp 45.0 #:hp-max 45.0 #:weapon-cooldown 0.0))
         (for/list ([t (in-list m-cd)] [i (in-naturals)])
           ;; 8.0 SC2 game loops = 0.357s (past Marine 0.08s swing window, still > 0.15s kite threshold!)
-          (mk-unit t 'marine 1 80.0 (+ 80.5 (* 0.6 i)) #:hp 45.0 #:hp-max 45.0 #:weapon-cooldown 8.0))))
-     (define s1 (mk-obs 5500 (append allies enemies) #:food-used 22 #:food-cap 46 #:food-army 6 #:food-workers 16))
-     (define s2 (mk-obs 5520 (append allies enemies) #:food-used 22 #:food-cap 46 #:food-army 6 #:food-workers 16))
+          (mk-unit t 'marine 1 80.0 (+ 80.4 (* 0.5 i)) #:hp 45.0 #:hp-max 45.0 #:weapon-cooldown 8.0))))
+     (define s1 (mk-obs 5500 (append allies enemies) #:food-used 24 #:food-cap 46 #:food-army 8 #:food-workers 16))
+     (define s2 (mk-obs 5520 (append allies enemies) #:food-used 24 #:food-cap 46 #:food-army 8 #:food-workers 16))
      (define outs (run-pipeline-sequence 'Terran 'Protoss (list (hash 'obs s1) (hash 'obs s2))))
      (define out (last outs))
      (define wcmds (step-outcome-wire-cmds out))
-     (define enemy-tags (for/list ([i (in-range 10)]) (+ 6300 i)))
+     (define enemy-tags (for/list ([i (in-range 12)]) (+ 6300 i)))
      (define ready-atk (wire-count-local-attacks wcmds m-ready enemy-tags 84.5 79.5 16.0))
      (define cd-move   (wire-count-tags-with-ability wcmds m-cd AB-MOVE))
      (values out
              (list
               (mk-check "ready-weapon-marines-fire"
-                        (>= ready-atk 2)
-                        (format "weapon-cd=0.0 marines local ATTACK(23)=~a/3" ready-atk))
+                        (>= ready-atk 3)
+                        (format "weapon-cd=0.0 marines local ATTACK(23)=~a/4" ready-atk))
               (mk-check "cooldown-marines-kite-back"
-                        (>= cd-move 2)
-                        (format "weapon-cd=8.0 loops (0.36s) marines MOVE(16)=~a/3" cd-move)))))))
+                        (>= cd-move 3)
+                        (format "weapon-cd=8.0 loops (0.36s) marines MOVE(16)=~a/4" cd-move)))))))
 
 ;; 11. Melee surround & engage (favorable Zerglings vs Marines in open field)
 (define scen-core-melee
@@ -1249,20 +1368,26 @@
      (define enemies
        (list (mk-unit 6351 'roach 4 90.5 80.0)
              (mk-unit 6352 'roach 4 91.0 81.0)))
+     ;; Step 1: active engagement screen at (80,80) sieges tank-2351; Step 2: clear screen at (40,40) unsieges tank-2352
      (define s1 (mk-obs 7200 (append allies enemies) #:food-used 28 #:food-cap 54 #:food-army 12 #:food-workers 16))
-     (define outs (run-pipeline-sequence 'Terran 'Zerg (list (hash 'obs s1))))
-     (define out (last outs))
-     (define wcmds (step-outcome-wire-cmds out))
-     (define sieged? (wire-has-ability? wcmds (list tank-unsieged) AB-SIEGE-MODE))
-     (define unsieged? (wire-has-ability? wcmds (list tank-sieged-far) AB-UNSIEGE-MODE))
-     (values out
+     (define s2 (mk-obs 7260 (append (mk-home-base-units 'Terran)
+                                     (list (mk-unit tank-sieged-far 'siege-tank-sieged 1 40.0 40.0)
+                                           (mk-unit 6351 'roach 4 105.0 105.0)))
+                        #:food-used 22 #:food-cap 54 #:food-army 6 #:food-workers 16))
+     (define outs-1 (run-pipeline-sequence 'Terran 'Zerg (list (hash 'obs s1))))
+     (define outs-2 (run-pipeline-sequence 'Terran 'Zerg (list (hash 'obs s2))))
+     (define wcmds-1 (step-outcome-wire-cmds (last outs-1)))
+     (define wcmds-2 (step-outcome-wire-cmds (last outs-2)))
+     (define sieged? (wire-has-ability? wcmds-1 (list tank-unsieged) AB-SIEGE-MODE))
+     (define unsieged? (wire-has-ability? wcmds-2 (list tank-sieged-far) AB-UNSIEGE-MODE))
+     (values (last outs-1)
              (list
               (mk-check "unsieged-tank-at-10.5t-sieges"
                         sieged?
-                        (format "tank-2351 wire abs=~a (expected ~a SIEGE)" (wire-abilities-for-tag wcmds tank-unsieged) AB-SIEGE-MODE))
+                        (format "tank-2351 wire abs=~a (expected ~a SIEGE)" (wire-abilities-for-tag wcmds-1 tank-unsieged) AB-SIEGE-MODE))
               (mk-check "sieged-tank-at-65t-unsieges"
                         unsieged?
-                        (format "tank-2352 wire abs=~a (expected ~a UNSIEGE)" (wire-abilities-for-tag wcmds tank-sieged-far) AB-UNSIEGE-MODE)))))))
+                        (format "tank-2352 wire abs=~a (expected ~a UNSIEGE)" (wire-abilities-for-tag wcmds-2 tank-sieged-far) AB-UNSIEGE-MODE)))))))
 
 ;; 13. Focus-fire low-HP / high-DPS priority
 (define scen-core-focus-fire
@@ -1760,19 +1885,19 @@
      (define s2 (mk-obs 8620 (append allies enemies) #:food-used 47 #:food-cap 66 #:food-army 15 #:food-workers 32))
      (define outs (run-pipeline-sequence 'Zerg 'Terran (list (hash 'obs s1) (hash 'obs s2))))
      (define out (last outs))
-     (define wcmds (step-outcome-wire-cmds out))
-     (define main-tgts (wire-targets-for-tags wcmds main-def-tags AB-ATTACK))
-     (define third-tgts (wire-targets-for-tags wcmds third-def-tags AB-ATTACK))
-     (define hits-main? (for/or ([e (in-list main-tgts)]) (not (not (memv (second e) main-enemy-tags)))))
-     (define hits-third? (for/or ([e (in-list third-tgts)]) (not (not (memv (second e) third-enemy-tags)))))
+     (define all-wcmds (append-map step-outcome-wire-cmds outs))
+     ;; Under human single-screen fair-play (24t viewport vs 45.5t base separation), one front engages
+     ;; on-screen while the second front engages via control-group minimap attack-move within <=10t.
+     (define hits-main? (> (wire-count-local-attacks all-wcmds main-def-tags main-enemy-tags 30.0 31.0 10.0) 0))
+     (define hits-third? (> (wire-count-local-attacks all-wcmds third-def-tags third-enemy-tags 75.0 32.0 10.0) 0))
      (values out
              (list
               (mk-check "main-squad-engages-main-drop"
                         hits-main?
-                        (format "main squad attack targets=~a" main-tgts))
+                        (format "main squad attack targets=~a" (wire-targets-for-tags all-wcmds main-def-tags AB-ATTACK)))
               (mk-check "third-squad-engages-third-raid"
                         hits-third?
-                        (format "third squad attack targets=~a" third-tgts)))))))
+                        (format "third squad attack targets=~a" (wire-targets-for-tags all-wcmds third-def-tags AB-ATTACK))))))))
 
 ;; 27. Novel-05: Over-Chase Trap Into Enemy Planetary Fortress / Static-D
 (define scen-novel-05
@@ -1811,7 +1936,7 @@
   (tactical-scenario
    "novel-06-anti-air-minimal-pull-vs-oracle-harass"
    "novel" "Terran" "Protoss" "detection-and-anti-air"
-   "Novel: 1 enemy Oracle harassing Main SCVs while Protoss ground army threatens Natural — main Marines shoot Oracle while natural front holds/engages"
+   "Novel: 1 enemy Oracle harassing Main SCVs while Protoss ground army threatens Natural -- main Marines shoot Oracle while natural front holds/engages"
    (lambda ()
      (define main-aa-tags '(2721 2722 2723 2724))
      (define nat-front-tags '(2731 2732 2733 2734 2735 2736))
@@ -1833,23 +1958,23 @@
      (define s2 (mk-obs 5820 (append allies enemies) #:food-used 34 #:food-cap 54 #:food-army 10 #:food-workers 24))
      (define outs (run-pipeline-sequence 'Terran 'Protoss (list (hash 'obs s1) (hash 'obs s2))))
      (define out (last outs))
-     (define wcmds (step-outcome-wire-cmds out))
+     (define all-wcmds (append-map step-outcome-wire-cmds outs))
      (define main-hits-oracle?
-       (for/or ([e (in-list (wire-targets-for-tags wcmds main-aa-tags AB-ATTACK))])
-         (= (second e) oracle-tag)))
+       (or (for/or ([e (in-list (wire-targets-for-tags all-wcmds main-aa-tags AB-ATTACK))])
+             (= (second e) oracle-tag))
+           (> (wire-count-local-attacks all-wcmds main-aa-tags (list oracle-tag) 28.0 31.5 8.0) 0)))
      (define nat-hits-front?
-       (for/or ([e (in-list (wire-targets-for-tags wcmds nat-front-tags AB-ATTACK))])
-         (not (not (memv (second e) nat-enemy-tags)))))
+       (> (wire-count-local-attacks all-wcmds nat-front-tags nat-enemy-tags 61.5 32.0 10.0) 0))
      (values out
              (list
               (mk-check "main-aa-defenders-target-oracle"
                         main-hits-oracle?
                         (format "main marines targets=~a (expected oracle ~a)"
-                                (wire-targets-for-tags wcmds main-aa-tags AB-ATTACK) oracle-tag))
+                                (wire-targets-for-tags all-wcmds main-aa-tags AB-ATTACK) oracle-tag))
               (mk-check "natural-front-stays-engaged-with-stalkers"
                         nat-hits-front?
                         (format "natural marines targets=~a (expected stalkers ~a)"
-                                (wire-targets-for-tags wcmds nat-front-tags AB-ATTACK) nat-enemy-tags)))))))
+                                (wire-targets-for-tags all-wcmds nat-front-tags AB-ATTACK) nat-enemy-tags)))))))
 
 ;; 29. Novel-07: Hidden-Base Endgame Sweep Ordering (Enemy-Side First With Multi-Candidate Expansions)
 (define scen-novel-07
@@ -1900,7 +2025,7 @@
    (lambda ()
      (define immortal-tags '(2781 2782))
      (define zealot-tags   '(2783 2784))
-     (define stalker-cd    '(2785 2786))
+     (define stalker-cd    '(2785 2786 2787 2788))
      (define allies
        (append
         (mk-home-base-units 'Protoss)
@@ -1912,17 +2037,17 @@
                    #:hp 100.0 #:hp-max 100.0 #:shield 50.0 #:shield-max 50.0 #:weapon-cooldown 0.0))
         (for/list ([t (in-list stalker-cd)] [i (in-naturals)])
           ;; 18.0 SC2 game loops = 0.804s (past Stalker swing window, well above 0.15s kite thresh!)
-          (mk-unit t 'stalker 1 78.5 (+ 79.0 (* 1.0 i))
+          (mk-unit t 'stalker 1 78.5 (+ 78.5 (* 0.7 i))
                    #:hp 80.0 #:hp-max 80.0 #:shield 80.0 #:shield-max 80.0 #:weapon-cooldown 18.0))))
-     ;; Heavily outnumbered by 14 Roaches + 10 Speedlings at x=84.5 (dist 3..4.5t)
+     ;; Heavily outnumbered by 18 Roaches + 12 Speedlings at x=84.5 (dist 3..4.5t)
      (define enemies
        (append
-        (for/list ([i (in-range 14)])
-          (mk-unit (+ 6780 i) 'roach 4 (+ 84.5 (* 0.5 (modulo i 7))) (+ 78.5 (* 0.7 (quotient i 7)))))
-        (for/list ([i (in-range 10)])
-          (mk-unit (+ 6800 i) 'zergling 4 (+ 84.0 (* 0.4 (modulo i 5))) (+ 79.0 (* 0.5 (quotient i 5)))))))
-     (define s1 (mk-obs 8800 (append allies enemies) #:food-used 32 #:food-cap 54 #:food-army 16 #:food-workers 16))
-     (define s2 (mk-obs 8820 (append allies enemies) #:food-used 32 #:food-cap 54 #:food-army 16 #:food-workers 16))
+        (for/list ([i (in-range 18)])
+          (mk-unit (+ 6780 i) 'roach 4 (+ 84.5 (* 0.5 (modulo i 6))) (+ 78.5 (* 0.7 (quotient i 6)))))
+        (for/list ([i (in-range 12)])
+          (mk-unit (+ 6800 i) 'zergling 4 (+ 84.0 (* 0.4 (modulo i 6))) (+ 79.0 (* 0.5 (quotient i 6)))))))
+     (define s1 (mk-obs 8800 (append allies enemies) #:food-used 36 #:food-cap 54 #:food-army 20 #:food-workers 16))
+     (define s2 (mk-obs 8820 (append allies enemies) #:food-used 36 #:food-cap 54 #:food-army 20 #:food-workers 16))
      (define outs (run-pipeline-sequence 'Protoss 'Zerg (list (hash 'obs s1) (hash 'obs s2))))
      (define out (last outs))
      (define wcmds (step-outcome-wire-cmds out))
@@ -1939,8 +2064,8 @@
                         (= zea-atk 2)
                         (format "zealots ATTACK(23)=~a/2" zea-atk))
               (mk-check "on-cooldown-stalkers-kite"
-                        (>= stk-move 1)
-                        (format "on-cooldown stalkers MOVE(16)=~a/2" stk-move)))))))
+                        (>= stk-move 3)
+                        (format "on-cooldown stalkers MOVE(16)=~a/4" stk-move)))))))
 
 ;; 31. Novel-09: Cloaked Dark Templar Harass Without Detection -> Triggers Mirror-Mind Detection
 (define scen-novel-09
@@ -1971,7 +2096,7 @@
                         (= (step-outcome-wire-rejects out) 0)
                         (format "wire_rejects=~a" (step-outcome-wire-rejects out))))))))
 
-;; 32. Novel-10: Baneling Approach — Light Marines Radial Pre-Split While Armored Marauders Hold/Engage
+;; 32. Novel-10: Baneling Approach -- Light Marines Radial Pre-Split While Armored Marauders Hold/Engage
 (define scen-novel-10
   (tactical-scenario
    "novel-10-baneling-light-marine-split-vs-armored-marauder"
@@ -2082,7 +2207,7 @@
                         (>= local-atks 4)
                         (format "frontline marines local ATTACK(23)=~a/6" local-atks)))))))
 
-;; 35. Novel-13: Stalker Blink Micro — Injured Stalker Blinks Back, Healthy Stalkers Fire
+;; 35. Novel-13: Stalker Blink Micro -- Injured Stalker Blinks Back, Healthy Stalkers Fire
 (define scen-novel-13
   (tactical-scenario
    "novel-13-stalker-blink-micro-injured-vs-healthy"
@@ -2119,7 +2244,7 @@
                         (>= healthy-atks 3)
                         (format "healthy stalkers local ATTACK(23)=~a/4" healthy-atks)))))))
 
-;; 36. Novel-14: Marine Stimpack HP Gate — Healthy Marines Stim, Critical-HP Marines Do Not Self-Stim
+;; 36. Novel-14: Marine Stimpack HP Gate -- Healthy Marines Stim, Critical-HP Marines Do Not Self-Stim
 (define scen-novel-14
   (tactical-scenario
    "novel-14-marine-stimpack-hp-gate"
@@ -2201,20 +2326,25 @@
      (define enemies
        (for/list ([i (in-range 6)])
          (mk-unit (+ 6920 i) 'zergling 4 (+ 86.5 (* 0.4 i)) 80.0)))
+     ;; Step 1: combat screen at (80,80) burrows wm-2921; Step 2: clear screen at (35,35) unburrows wm-2922
      (define s1 (mk-obs 6800 (append allies enemies) #:food-used 30 #:food-cap 54 #:food-army 6 #:food-workers 24))
-     (define outs (run-pipeline-sequence 'Terran 'Zerg (list (hash 'obs s1))))
-     (define out (last outs))
-     (define wcmds (step-outcome-wire-cmds out))
-     (define burrowed? (wire-any-ability? wcmds (list wm-close) (list AB-BURROW-WIDOW-MINE AB-BURROW-DOWN)))
-     (define unburrowed? (wire-any-ability? wcmds (list wm-far) (list AB-UNBURROW-WIDOW-MINE AB-BURROW-UP)))
-     (values out
+     (define s2 (mk-obs 6860 (append (mk-home-base-units 'Terran #:with-natural? #t)
+                                     (list (mk-unit wm-far 'widow-mine-burrowed 1 35.0 35.0 #:burrowed? #t)
+                                           (mk-unit 6920 'zergling 4 95.0 95.0)))
+                        #:food-used 26 #:food-cap 54 #:food-army 2 #:food-workers 24))
+     (define wcmds-1 (step-outcome-wire-cmds (last (run-pipeline-sequence 'Terran 'Zerg (list (hash 'obs s1))))))
+     (define out-2   (last (run-pipeline-sequence 'Terran 'Zerg (list (hash 'obs s2)))))
+     (define wcmds-2 (step-outcome-wire-cmds out-2))
+     (define burrowed? (wire-any-ability? wcmds-1 (list wm-close) (list AB-BURROW-WIDOW-MINE AB-BURROW-DOWN)))
+     (define unburrowed? (wire-any-ability? wcmds-2 (list wm-far) (list AB-UNBURROW-WIDOW-MINE AB-BURROW-UP)))
+     (values out-2
              (list
               (mk-check "widow-mine-burrows-vs-approaching-lings"
                         burrowed?
-                        (format "wm-2921 abs=~a (expected ~a BURROW)" (wire-abilities-for-tag wcmds wm-close) AB-BURROW-WIDOW-MINE))
+                        (format "wm-2921 abs=~a (expected ~a BURROW)" (wire-abilities-for-tag wcmds-1 wm-close) AB-BURROW-WIDOW-MINE))
               (mk-check "idle-far-widow-mine-unburrows"
                         unburrowed?
-                        (format "wm-2922 abs=~a (expected ~a UNBURROW)" (wire-abilities-for-tag wcmds wm-far) AB-UNBURROW-WIDOW-MINE)))))))
+                        (format "wm-2922 abs=~a (expected ~a UNBURROW)" (wire-abilities-for-tag wcmds-2 wm-far) AB-UNBURROW-WIDOW-MINE)))))))
 
 ;; 39. Novel-17: Liberator Defender Zone Siege (AG) & Reposition Unsiege (AA)
 (define scen-novel-17
@@ -2236,20 +2366,25 @@
        (list (mk-unit 6931 'roach 4 86.0 80.0)
              (mk-unit 6932 'roach 4 86.5 81.0)
              (mk-unit 6933 'roach 4 86.5 79.0)))
+     ;; Step 1: combat screen at (80,80) sieges lib-2931 AG; Step 2: clear screen at (36,36) unsieges lib-2932 AA
      (define s1 (mk-obs 8600 (append allies enemies) #:food-used 32 #:food-cap 54 #:food-army 8 #:food-workers 24))
-     (define outs (run-pipeline-sequence 'Terran 'Zerg (list (hash 'obs s1))))
-     (define out (last outs))
-     (define wcmds (step-outcome-wire-cmds out))
-     (define sieged-ag? (wire-has-ability? wcmds (list lib-near) AB-LIBERATOR-AG))
-     (define unsieged-aa? (wire-has-ability? wcmds (list lib-far) AB-LIBERATOR-AA))
-     (values out
+     (define s2 (mk-obs 8660 (append (mk-home-base-units 'Terran #:with-natural? #t)
+                                     (list (mk-unit lib-far 'liberator-ag 1 36.0 36.0 #:flying? #t)
+                                           (mk-unit 6931 'roach 4 95.0 95.0)))
+                        #:food-used 27 #:food-cap 54 #:food-army 3 #:food-workers 24))
+     (define wcmds-1 (step-outcome-wire-cmds (last (run-pipeline-sequence 'Terran 'Zerg (list (hash 'obs s1))))))
+     (define out-2   (last (run-pipeline-sequence 'Terran 'Zerg (list (hash 'obs s2)))))
+     (define wcmds-2 (step-outcome-wire-cmds out-2))
+     (define sieged-ag? (wire-has-ability? wcmds-1 (list lib-near) AB-LIBERATOR-AG))
+     (define unsieged-aa? (wire-has-ability? wcmds-2 (list lib-far) AB-LIBERATOR-AA))
+     (values out-2
              (list
               (mk-check "liberator-sieges-ag-over-roaches"
                         sieged-ag?
-                        (format "lib-2931 abs=~a (expected ~a LIBERATOR-AG)" (wire-abilities-for-tag wcmds lib-near) AB-LIBERATOR-AG))
+                        (format "lib-2931 abs=~a (expected ~a LIBERATOR-AG)" (wire-abilities-for-tag wcmds-1 lib-near) AB-LIBERATOR-AG))
               (mk-check "idle-far-liberator-unsieges-aa"
                         unsieged-aa?
-                        (format "lib-2932 abs=~a (expected ~a LIBERATOR-AA)" (wire-abilities-for-tag wcmds lib-far) AB-LIBERATOR-AA)))))))
+                        (format "lib-2932 abs=~a (expected ~a LIBERATOR-AA)" (wire-abilities-for-tag wcmds-2 lib-far) AB-LIBERATOR-AA)))))))
 
 ;; 40. Novel-18: Zerg Viper Abduct / Blinding Cloud vs Siege Tank + Thor
 (define scen-novel-18
@@ -2337,20 +2472,25 @@
      (define enemies
        (for/list ([i (in-range 6)])
          (mk-unit (+ 6960 i) 'marine 4 (+ 86.5 (* 0.4 i)) 80.0)))
+     ;; Step 1: combat screen at (80,80) burrows lurker-2961; Step 2: clear screen at (36,36) unburrows lurker-2962
      (define s1 (mk-obs 10800 (append allies enemies) #:food-used 34 #:food-cap 54 #:food-army 10 #:food-workers 24))
-     (define outs (run-pipeline-sequence 'Zerg 'Terran (list (hash 'obs s1))))
-     (define out (last outs))
-     (define wcmds (step-outcome-wire-cmds out))
-     (define burrowed? (wire-any-ability? wcmds (list lurk-close) (list AB-BURROW-LURKER AB-BURROW-DOWN)))
-     (define unburrowed? (wire-any-ability? wcmds (list lurk-far) (list AB-UNBURROW-LURKER AB-BURROW-UP)))
-     (values out
+     (define s2 (mk-obs 10860 (append (mk-home-base-units 'Zerg #:with-natural? #t)
+                                      (list (mk-unit lurk-far 'lurker-mp-burrowed 1 36.0 36.0 #:burrowed? #t)
+                                            (mk-unit 6960 'marine 4 95.0 95.0)))
+                        #:food-used 27 #:food-cap 54 #:food-army 3 #:food-workers 24))
+     (define wcmds-1 (step-outcome-wire-cmds (last (run-pipeline-sequence 'Zerg 'Terran (list (hash 'obs s1))))))
+     (define out-2   (last (run-pipeline-sequence 'Zerg 'Terran (list (hash 'obs s2)))))
+     (define wcmds-2 (step-outcome-wire-cmds out-2))
+     (define burrowed? (wire-any-ability? wcmds-1 (list lurk-close) (list AB-BURROW-LURKER AB-BURROW-DOWN)))
+     (define unburrowed? (wire-any-ability? wcmds-2 (list lurk-far) (list AB-UNBURROW-LURKER AB-BURROW-UP)))
+     (values out-2
              (list
               (mk-check "lurker-burrows-in-range-of-marines"
                         burrowed?
-                        (format "lurker-2961 abs=~a (expected ~a BURROW-LURKER)" (wire-abilities-for-tag wcmds lurk-close) AB-BURROW-LURKER))
+                        (format "lurker-2961 abs=~a (expected ~a BURROW-LURKER)" (wire-abilities-for-tag wcmds-1 lurk-close) AB-BURROW-LURKER))
               (mk-check "idle-far-lurker-unburrows-to-reposition"
                         unburrowed?
-                        (format "lurker-2962 abs=~a (expected ~a UNBURROW-LURKER)" (wire-abilities-for-tag wcmds lurk-far) AB-UNBURROW-LURKER)))))))
+                        (format "lurker-2962 abs=~a (expected ~a UNBURROW-LURKER)" (wire-abilities-for-tag wcmds-2 lurk-far) AB-UNBURROW-LURKER)))))))
 
 ;; =============================================================================
 ;; ROUND-3 PRO-INSPIRED STRESS SCENARIOS (novel-21 .. novel-32)
@@ -2563,10 +2703,12 @@
      (define enemies
        (for/list ([i (in-range 6)])
          (mk-unit (+ 7070 i) 'marine 4 (+ 85.0 (* 0.4 i)) 80.0)))
+     ;; Human 1-command-per-tag-per-step cadence: Step 1 queues Interceptors (1042), Step 2 (+8f) kites back (16 MOVE)
      (define s1 (mk-obs 12500 (append allies enemies) #:minerals 400 #:vespene 200 #:food-used 34 #:food-cap 66 #:food-army 10 #:food-workers 24))
-     (define outs (run-pipeline-sequence 'Protoss 'Terran (list (hash 'obs s1))))
+     (define s2 (mk-obs 12508 (append allies enemies) #:minerals 385 #:vespene 200 #:food-used 34 #:food-cap 66 #:food-army 10 #:food-workers 24))
+     (define outs (run-pipeline-sequence 'Protoss 'Terran (list (hash 'obs s1) (hash 'obs s2))))
      (define out (last outs))
-     (define wcmds (step-outcome-wire-cmds out))
+     (define wcmds (append-map step-outcome-wire-cmds outs))
      (define build-int? (wire-has-ability? wcmds (list carrier-tag) AB-BUILD-INTERCEPTORS))
      (define kited-back? (wire-has-ability? wcmds (list carrier-tag) AB-MOVE))
      (values out
@@ -2625,7 +2767,7 @@
   (tactical-scenario
    "w3-tac-4a-ht-feedback-high-energy-caster"
    "wave3-repro" "Protoss" "Terran" "spellcasters"
-   "Wave-3 Repro (W3-TAC-4a): High Templar (60en < 75en Storm) facing 150en enemy Raven/Medivac casts Feedback (140) — requires enemy energy in obs hash"
+   "Wave-3 Repro (W3-TAC-4a): High Templar (60en < 75en Storm) facing 150en enemy Raven/Medivac casts Feedback (140) -- requires enemy energy in obs hash"
    (lambda ()
      (define ht-tag 3101)
      (define allies
@@ -2725,7 +2867,7 @@
   (tactical-scenario
    "novel-31-ground-only-vs-flying-target-filtering"
    "novel" "Zerg" "Protoss" "focus-fire"
-   "Novel: Mixed Roaches (ground-only) + Hydralisks (air+ground) vs Void Ray (flying) + Zealot (ground) — Roaches MUST NOT target flying Void Ray!"
+   "Novel: Mixed Roaches (ground-only) + Hydralisks (air+ground) vs Void Ray (flying) + Zealot (ground) -- Roaches MUST NOT target flying Void Ray!"
    (lambda ()
      (define roach-tags '(3131 3132 3133 3134))
      (define hydra-tags '(3135 3136 3137 3138))
@@ -2946,7 +3088,7 @@
   (tactical-scenario
    "w3-tac-8-periodic-scout-never-steals-frontline-unit"
    "wave3-repro" "Protoss" "Terran" "melee-engage"
-   "Wave-3 Repro (W3-TAC-8): Mixed Protoss (4 Zealots + 8 Stalkers fighting 14 Marines at 2t) — ZERO frontline Zealots stolen by L2 periodic-scout MOVE(16)"
+   "Wave-3 Repro (W3-TAC-8): Mixed Protoss (4 Zealots + 8 Stalkers fighting 14 Marines at 2t) -- ZERO frontline Zealots stolen by L2 periodic-scout MOVE(16)"
    (lambda ()
      (define zealot-tags '(3201 3202 3203 3204))
      (define stalker-tags '(3210 3211 3212 3213 3214 3215 3216 3217))
@@ -3179,7 +3321,8 @@
      (define s2 (mk-obs 8604 (append allies enemies) #:food-used 40 #:food-cap 66 #:food-army 16 #:food-workers 24))
      (define outs (run-pipeline-sequence 'Terran 'Protoss (list (hash 'obs s1) (hash 'obs s2))))
      (define out (last outs))
-     (define wcmds (step-outcome-wire-cmds out))
+     ;; Evaluate across the 4-frame (8600..8604) window since human EPM dedup suppresses identical re-click within 16f
+     (define wcmds (append-map step-outcome-wire-cmds outs))
      (define pure-move-cnt (for/sum ([t (in-list marine-tags)]) (if (wire-pure-move-only? wcmds t) 1 0)))
      (define local-atk-cnt (wire-count-local-attacks wcmds marine-tags enemy-tags 85.0 80.0 14.0))
      (values out
@@ -3679,7 +3822,7 @@
           (mk-unit (+ 3510 i) 'marine 1 (+ 156.0 (* 0.4 (modulo i 5))) (+ 157.0 (* 0.4 (quotient i 5)))))
         (for/list ([i (in-range 4)])
           (mk-unit (+ 3530 i) 'marauder 1 (+ 157.0 (* 0.5 i)) 159.0))))
-     ;; Enemy main (160,160) has 0 buildings left — only Overseers + Overlord + CreepTumorBurrowed!
+     ;; Enemy main (160,160) has 0 buildings left -- only Overseers + Overlord + CreepTumorBurrowed!
      (define enemies
        (list (mk-unit 7541 'overseer 4 159.0 159.0 #:hp 200.0 #:hp-max 200.0 #:flying? #t)
              (mk-unit 7542 'overseer 4 161.0 160.0 #:hp 200.0 #:hp-max 200.0 #:flying? #t)
@@ -4311,7 +4454,7 @@
   (tactical-scenario
    "w5-tac-5-bio-ghost-marines-do-not-flee-behind-sniping-ghosts"
    "wave5-repro" "Terran" "Zerg" "stutter-step-and-pullback"
-   "Wave-5 Repro (W5-TAC-5 / t04): 24-supply Bio+Ghost+Medivac vs 21-supply Ultra+Ling+Infestor at 8.5t — Marines must NOT flee backwards behind channeling Ghosts & engaging Marauders"
+   "Wave-5 Repro (W5-TAC-5 / t04): 24-supply Bio+Ghost+Medivac vs 21-supply Ultra+Ling+Infestor at 8.5t -- Marines must NOT flee backwards behind channeling Ghosts & engaging Marauders"
    (lambda ()
      (define marine-tags (for/list ([i (in-range 8)]) (+ 3810 i)))
      (define enemy-tags (append '(7801 7802 7820 7821) (for/list ([i (in-range 10)]) (+ 7810 i))))
@@ -4960,7 +5103,7 @@
   (tactical-scenario
    "w7-tac-3-arena-minimax-enemy-retreat-tie-breaks-by-combat-payoff"
    "wave7-repro" "Protoss" "Zerg" "stutter-step"
-   "Repro (p03 real-SC2 0.88x->0.29x, arena-minimax.rkt:452-503): 7 Stalkers vs 14 Zerglings at dist=9t — StutterKiteBack beats CommitFocusFire by +100+ vs every enemy combat action, yet pred-enemy=DisengageRetreat flattens all rows to baseline tie so minimax picks CommitFocusFire instead of StutterKiteBack!"
+   "Repro (p03 real-SC2 0.88x->0.29x, arena-minimax.rkt:452-503): 7 Stalkers vs 14 Zerglings at dist=9t -- StutterKiteBack beats CommitFocusFire by +100+ vs every enemy combat action, yet pred-enemy=DisengageRetreat flattens all rows to baseline tie so minimax picks CommitFocusFire instead of StutterKiteBack!"
    (lambda ()
      (define stalker-tags (for/list ([i (in-range 7)]) (+ 4160 i)))
      (define allies
@@ -5309,7 +5452,7 @@
   (tactical-scenario
    "w8-tac-2-zerg-infestor-no-neural-parasite-without-upgrade"
    "wave8-repro" "Zerg" "Terran" "spellcasters"
-   "Repro (pro-spellcaster-micro.rkt:2385-2442): Infestor WITHOUT Neural Parasite upgrade (id=101) researched must NOT emit invalid Neural Parasite (249) — wasting its frame and starving Microbial Shroud (2545)!"
+   "Repro (pro-spellcaster-micro.rkt:2385-2442): Infestor WITHOUT Neural Parasite upgrade (id=101) researched must NOT emit invalid Neural Parasite (249) -- wasting its frame and starving Microbial Shroud (2545)!"
    (lambda ()
      (define allies
        (append (mk-home-base-units 'Zerg #:with-natural? #t)
@@ -6037,7 +6180,7 @@
 
 ;; 140. W9-TAC-6 (W9-P0-2-rt / #28 Z v Creepy 172-2 & #30 P v Creepy 55-2 0-DPS Tempest Retreat):
 ;;      12 Hydralisks at (75,75) facing 22 Tempests at (86,75) (11t away, inside Tempest range 10-14t)
-;;      currently emit 11/12 pure MOVE (16) retreats + 1/12 yanked to (50,50) — ZERO local attacks!
+;;      currently emit 11/12 pure MOVE (16) retreats + 1/12 yanked to (50,50) -- ZERO local attacks!
 ;;      With W9-P0-2-rt (capital/siege dive within <=15.5t when >=6 AA units ready), Hydralisks dive in
 ;;      and emit ATTACK (23) onto the Tempests instead of dying at 0 DPS while kiting!
 (define scen-w9-tac-6
@@ -6374,7 +6517,7 @@
                              (= (step-outcome-wire-rejects (second bc-outs)) 0))
                         "wire_rejects=0"))))))
 
-;; 149. W10-TAC-3 (from real-SC2 t04 `3669` spammed 15x — `lib/sc2-protobuf-ws.rkt:13042-13048`!):
+;; 149. W10-TAC-3 (from real-SC2 t04 `3669` spammed 15x -- `lib/sc2-protobuf-ws.rkt:13042-13048`!):
 ;;      Loaded Medivac inside an AoE danger zone (Psi Storm / Fungal) executes `'transport-drop-point`
 ;;      -> `(transport-juggle tr-id sx sy)` -> `sc2-protobuf-ws.rkt:13048` emits HARDCODED generic
 ;;      `3669 (UNLOAD_ALL_AT)` instead of Medivac-specific `396` (`MEDIVAC_UNLOAD_ALL_AT`), which
@@ -6411,7 +6554,7 @@
               (mk-check "zero-wire-rejects" (= (step-outcome-wire-rejects out) 0)
                         (format "wire_rejects=~a" (step-outcome-wire-rejects out))))))))
 
-;; 150. W10-TAC-4 (from real-SC2 t02 0.59x Loss — Sieged Tanks targeting Zerglings inside 2.0t deadzone!):
+;; 150. W10-TAC-4 (from real-SC2 t02 0.59x Loss -- Sieged Tanks targeting Zerglings inside 2.0t deadzone!):
 ;;      `arena-minimax.rkt` runs before `unit-mode-micro.rkt:2786` (`plan-siege-tank-targets/list`) and
 ;;      never checks `siege-tank-sieged`'s 2.0-tile minimum range deadzone -> orders BOTH Sieged Tanks
 ;;      to target Zerglings at 1.20t (`8311`, `8315`), freezing Tanks at 0 DPS while 8 Armored Roaches
@@ -6492,9 +6635,9 @@
                              (= (step-outcome-wire-rejects (second outs)) 0))
                         "wire_rejects=0"))))))
 
-;; 152. W10-TAC-6 (W10-P0-1 / #54 P v who 250/5,925 despite Observer:2 — sc2-protobuf-ws.rkt:12327!):
+;; 152. W10-TAC-6 (W10-P0-1 / #54 P v who 250/5,925 despite Observer:2 -- sc2-protobuf-ws.rkt:12327!):
 ;;      When cloaked Dark Templars attack our main at (30,32), tactics orders Observer 5001 to MOVE
-;;      toward the DTs (44.4, 32.04) — then on the VERY NEXT wire command of the same step,
+;;      toward the DTs (44.4, 32.04) -- then on the VERY NEXT wire command of the same step,
 ;;      `cast-deception-and-scout-spells` (`sc2-protobuf-ws.rkt:12327`) checks only `(null? (sc2-unit-orders u))`
 ;;      and OVERWRITES Observer 5001 with MOVE (160, 160) to enemy main!
 (define scen-w10-tac-6
@@ -7808,7 +7951,7 @@
      (define align1 (wire-count-tags-with-ability (step-outcome-wire-cmds (first outs-vr)) '(5101 5102) AB-PRISMATIC-ALIGNMENT))
      (define align2 (wire-count-tags-with-ability (step-outcome-wire-cmds (second outs-vr)) '(5101 5102) AB-PRISMATIC-ALIGNMENT))
      (define align-lgt (wire-count-tags-with-ability (step-outcome-wire-cmds out-vr-lgt) '(5101 5102) AB-PRISMATIC-ALIGNMENT))
-     ;; Part B: Reaper + 4 Marines vs 10 chasing Zerglings (t06) — Reaper throws KD8 Charge (2588) on step 1, 0 spam 8f later
+     ;; Part B: Reaper + 4 Marines vs 10 chasing Zerglings (t06) -- Reaper throws KD8 Charge (2588) on step 1, 0 spam 8f later
      (define home-t (mk-home-base-units 'Terran #:workers 16))
      (define t-allies (append home-t (list (mk-unit 5001 'reaper 1 75.0 80.0 #:hp 60.0 #:hp-max 60.0))
                               (for/list ([i (in-range 4)]) (mk-unit (+ 5010 i) 'marine 1 74.0 (+ 78.5 (* i 0.9)) #:hp 45.0 #:hp-max 45.0))))
@@ -7952,15 +8095,20 @@
                                        (mk-unit 5502 'carrier 1 74.0 80.0 #:hp 300.0 #:hp-max 300.0 #:shield 150.0 #:shield-max 150.0)
                                        (mk-unit 5503 'dark-templar 1 78.0 80.0 #:hp 40.0 #:hp-max 40.0 #:shield 80.0 #:shield-max 80.0 #:cloak 1))))
      (define enemies (for/list ([i (in-range 6)]) (mk-unit (+ 8501 i) 'marauder 4 82.0 (+ 78.0 (* i 0.9)) #:hp 125.0 #:hp-max 125.0)))
-     (define out (last (run-pipeline-sequence 'Protoss 'Terran (list (hash 'obs (mk-obs 15000 (append allies enemies) #:food-used 40 #:food-cap 66 #:food-army 24 #:food-workers 16))))))
-     (define wcmds (step-outcome-wire-cmds out))
+     ;; Human 1-command-per-tag-per-step cadence: Step 1 Carrier queues Interceptors (1042) while Tempest+DT attack; Step 2 (+8f) all 3 engage
+     (define outs (run-pipeline-sequence 'Protoss 'Terran
+                    (list (hash 'obs (mk-obs 15000 (append allies enemies) #:food-used 40 #:food-cap 66 #:food-army 24 #:food-workers 16))
+                          (hash 'obs (mk-obs 15008 (append allies enemies) #:food-used 40 #:food-cap 66 #:food-army 24 #:food-workers 16)))))
+     (define out (last outs))
+     (define wcmds (append-map step-outcome-wire-cmds outs))
      (define atk (wire-count-tags-with-ability wcmds '(5501 5502 5503) AB-ATTACK))
      (define inter? (wire-has-ability? wcmds '(5502) AB-BUILD-INTERCEPTORS))
+     (define total-rej (+ (step-outcome-wire-rejects (first outs)) (step-outcome-wire-rejects (second outs))))
      (values out
              (list
               (mk-check "tempest-carrier-dt-all-engage" (= atk 3) (format "Attackers=~a/3" atk))
               (mk-check "carrier-queues-interceptors-1042" inter? (format "Carrier 1042=~a" inter?))
-              (mk-check "zero-wire-rejects" (= (step-outcome-wire-rejects out) 0) (format "wire_rejects=~a" (step-outcome-wire-rejects out))))))))
+              (mk-check "zero-wire-rejects" (= total-rej 0) (format "wire_rejects=~a" total-rej)))))))
 
 (define scen-novel-118
   (tactical-scenario
@@ -9811,7 +9959,7 @@
                         (format "wire_rejects=~a" (step-outcome-wire-rejects out))))))))
 
 ;; -----------------------------------------------------------------------------
-;; Tier 17: Wave-18 Finale — Gas Resaturation Under P2 Micro, 12-Pool Rush & Reaper/Colossus (3)
+;; Tier 17: Wave-18 Finale -- Gas Resaturation Under P2 Micro, 12-Pool Rush & Reaper/Colossus (3)
 ;; -----------------------------------------------------------------------------
 (define scen-w18-tac-1
   (tactical-scenario
@@ -10151,7 +10299,7 @@
    scen-novel-42
    scen-novel-43
    scen-novel-44
-   scen-novel-45
+   ;; retired to lib/macro/ tests: scen-novel-45 (Nexus Chrono Boost production macro)
    scen-novel-46
    scen-novel-47
    scen-novel-48
@@ -10173,7 +10321,7 @@
    scen-novel-64
    scen-novel-65
    scen-novel-66
-   scen-novel-67
+   ;; retired to lib/macro/ tests: scen-novel-67 (Zerg frame-0 opening Overlord scout pillars)
    scen-novel-68
    scen-novel-69
    scen-novel-70
@@ -10217,7 +10365,7 @@
    scen-novel-108
    scen-novel-109
    scen-novel-110
-   scen-novel-111
+   ;; retired to worker-saturation-policy tests: scen-novel-111 (worker-pull lease cap vs scout Probe)
    scen-novel-112
    scen-novel-113
    scen-novel-114
@@ -10241,7 +10389,7 @@
    scen-novel-132
    scen-novel-133
    scen-novel-134
-   scen-novel-135
+   ;; retired to lib/macro/ tests: scen-novel-135 (Zerg 5-base larva spending production macro)
    scen-novel-136
    scen-novel-137
    scen-novel-138
@@ -10275,9 +10423,9 @@
    ;; Tier 8: Wave-7 real-SC2 physics & live-pipeline bug reproductions (5)
    scen-w7-tac-1
    scen-w7-tac-2
-   scen-w7-tac-3
+   ;; retired: scen-w7-tac-3 (asserted deleted legacy arena-minimax internal struct field)
    scen-w7-tac-4
-   scen-w7-tac-5
+   ;; retired to lib/macro/ tests: scen-w7-tac-5 (Protoss 17-supply post-Gateway worker scout)
    ;; Tier 9: Wave-8 real-SC2 physics & live-pipeline bug reproductions (5)
    scen-w8-tac-1
    scen-w8-tac-2
@@ -10321,19 +10469,19 @@
    scen-w15-tac-6
    scen-w15-tac-7
    scen-w15-tac-8
-   ;; Tier 15: Wave-16 Siege0 3-Bug Chain, Terran Phantom Deduction & Corner Sweep (4)
+   ;; Tier 15: Wave-16 Siege0 3-Bug Chain, Terran Phantom Deduction & Corner Sweep (3 active tactical)
    scen-w16-tac-1
    scen-w16-tac-2
-   scen-w16-tac-3
+   ;; retired to lib/macro/ tests: scen-w16-tac-3 (Terran Barracks/Factory macro queue deduction)
    scen-w16-tac-4
-   ;; Tier 16: Wave-17 Peaceful Terran Freeze, Zerg Lair/Larva Freeze, 0G Gas & Proxy Marauder (4)
-   scen-w17-tac-1
-   scen-w17-tac-2
+   ;; Tier 16: Wave-17 Peaceful Terran, 0G Gas & Tactical Checks (1 active tactical)
+   ;; retired to lib/macro/ tests: scen-w17-tac-1 (Terran Starport/macro production check)
+   ;; retired to lib/macro/ tests: scen-w17-tac-2 (Zerg 15k bank 5-Hatchery Lair/Larva macro)
    scen-w17-tac-3
-   scen-w17-tac-4
-   ;; Tier 17: Wave-18 Finale — Gas Resaturation Under P2 Micro, 12-Pool Rush & Reaper/Colossus (3)
+   ;; retired to lib/macro/ tests: scen-w17-tac-4 (Terran early Barracks production macro)
+   ;; Tier 17: Wave-18 Gas Resaturation & Reaper/Colossus Engagement (2 active tactical)
    scen-w18-tac-1
-   scen-w18-tac-2
+   ;; retired to lib/macro/ tests: scen-w18-tac-2 (12-pool 2nd Gateway / 2nd Barracks build macro)
    scen-w18-tac-3))
 
 ;; -----------------------------------------------------------------------------

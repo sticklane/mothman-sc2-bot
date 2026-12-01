@@ -1,0 +1,764 @@
+#lang racket/base
+
+;; =============================================================================
+;; `tests/fairplay-controller-test.rkt`
+;; Comprehensive Unit, Property & MPQ Replay Suite for `lib/fairplay/*` and
+;; `tools/audit-human-fairplay.rkt`.
+;; =============================================================================
+
+(require rackunit
+         rackunit/text-ui
+         racket/list
+         racket/math
+         racket/path
+         racket/runtime-path
+         racket/set
+         "../lib/fairplay/fairplay-types.rkt"
+         "../lib/fairplay/camera-scheduler.rkt"
+         "../lib/fairplay/selection-batcher.rkt"
+         "../lib/fairplay/human-attention-controller.rkt"
+         "../lib/macro/macro-types.rkt"
+         "../lib/plan/worker-saturation-policy.rkt"
+         "../lib/tactics/tactics-types.rkt"
+         "../lib/perception/frame-perception.rkt"
+         "../lib/sc2-game-constants.rkt"
+         "../lib/sc2-tech-graph.rkt"
+         "../lib/sc2-typed-commands.rkt"
+         (only-in "../lib/bot-runtime.rkt"
+                  make-live-bot-runtime
+                  step-live-bot-runtime!
+                  set-rt-skip-build-order?!
+                  mothman-engine-v2-mode?)
+         (only-in "../lib/sc2-protobuf-ws.rkt"
+                  sc2-raw-camera-move?
+                  sc2-raw-unit-command?
+                  sc2-raw-unit-command-ability-id
+                  sc2-raw-unit-command-unit-tags
+                  fairplay-step-result->sc2-raw-actions)
+         "../tools/audit-human-fairplay.rkt")
+
+(define-runtime-path REPO-ROOT "..")
+
+(define-simple-check (check-null v) (null? v))
+
+;; =============================================================================
+;; 1. Locality Classification & Cross-Module Adapter Contract Tests
+;; =============================================================================
+
+(define fairplay-suite
+  (test-suite
+   "Human Fair-Play & Attention Controller Suite"
+
+(test-case "Immutable ability locality classification across Macro, Minimap & Viewport"
+  ;; Global hotkeys
+  (check-equal? (classify-ability-locality 560 'none) 'global-hotkey)   ; TRAIN_MARINE
+  (check-equal? (classify-ability-locality 1343 'none) 'global-hotkey)  ; LARVATRAIN_ZERGLING
+  (check-equal? (classify-ability-locality 730 'none) 'global-hotkey)   ; RESEARCH_STIMPACK
+  (check-equal? (classify-ability-locality 1516 'none) 'global-hotkey)  ; MORPH_ORBITAL
+  (check-equal? (classify-ability-locality 399 'point) 'global-hotkey)  ; SCANNER_SWEEP
+  ;; Minimap coarse (TargetPoint ONLY!)
+  (check-equal? (classify-ability-locality 16 'point) 'minimap-coarse)  ; MOVE point
+  (check-equal? (classify-ability-locality 23 'point) 'minimap-coarse)  ; ATTACK-MOVE point
+  (check-equal? (classify-ability-locality 17 'point) 'minimap-coarse)  ; PATROL point
+  ;; Viewport required (ALL unit-targets, builds, Warp-Ins, spells, Siege/Burrow, Archon)
+  (check-equal? (classify-ability-locality 23 'unit) 'viewport-screen)  ; ATTACK focus-fire!
+  (check-equal? (classify-ability-locality 3666 'unit) 'viewport-screen); HARVEST_GATHER
+  (check-equal? (classify-ability-locality 321 'point) 'viewport-screen); BUILD_BARRACKS
+  (check-equal? (classify-ability-locality 1414 'point) 'viewport-screen); WARP_IN_STALKER
+  (check-equal? (classify-ability-locality 251 'unit) 'viewport-screen) ; INJECT_LARVA
+  (check-equal? (classify-ability-locality 171 'unit) 'viewport-screen) ; CALLDOWN_MULE
+  (check-equal? (classify-ability-locality 3755 'unit) 'viewport-screen); CHRONO_BOOST
+  (check-equal? (classify-ability-locality 1036 'point) 'viewport-screen); PSI_STORM
+  (check-equal? (classify-ability-locality 388 'none) 'viewport-screen) ; SIEGE_MODE
+  (check-equal? (classify-ability-locality 1766 'none) 'viewport-screen)); MORPH_ARCHON
+
+(test-case "Cross-module bridges: macro-order, sat-directive, and tactical-command-batch"
+  ;; 1. Batched Marine training from 3 Reactored Barracks -> 1 intent with 3 tags
+  (define m-ord
+    (macro-order 'train-batch 'marine 6 'barracks-reactor 'auto #f #f 'T1-core 'bio-prod))
+  (define m-intents (macro-order->intent-cmds m-ord '(101 102 103)))
+  (check-equal? (length m-intents) 1)
+  (check-equal? (intent-cmd-ability-id (car m-intents)) 560)
+  (check-equal? (intent-cmd-unit-tags (car m-intents)) '(101 102 103))
+
+  ;; 2. Gas Assimilator build -> UnitTarget (882) on geyser tag
+  (define g-ord
+    (macro-order 'build 'assimilator 1 'worker 'main #f '(34.0 . 36.0) 'T1-core 'gas-1))
+  (define g-intents
+    (macro-order->intent-cmds g-ord '(201) #:target-unit-tag 9001))
+  (check-equal? (length g-intents) 1)
+  (check-equal? (intent-cmd-ability-id (car g-intents)) 882)
+  (check-equal? (intent-cmd-target-kind (car g-intents)) 'unit)
+  (check-equal? (intent-cmd-target-unit-tag (car g-intents)) 9001)
+
+  ;; 3. Saturation directive -> 3666 viewport-screen intent
+  (define sc (sat-directive 'harvest-gather '(301 302 303) 9001 #f 'gas-fill))
+  (define s-it (sat-cmd->intent-cmd sc 32.0 32.0 #:base-id 'base-main))
+  (check-true (intent-cmd? s-it))
+  (check-equal? (intent-cmd-ability-id s-it) 3666)
+  (check-equal? (intent-cmd-unit-tags s-it) '(301 302 303))
+
+  ;; 4. Tactical batch & camera salience request -> intent-cmd & camera-bid
+  (define tb
+    (tactical-command-batch 'main-army 'viewport-box #t 'batch-attack-unit 'attack
+                            '(401 402 403 404 405) 8888 80.0 80.0 #f))
+  (define t-it (tactical-batch->intent-cmd tb))
+  (check-true (intent-cmd? t-it))
+  (check-equal? (intent-cmd-source t-it) 'tactical-viewport)
+  (check-equal? (intent-cmd-target-unit-tag t-it) 8888)
+
+  (define creq (camera-salience-request 'home-defense 32.0 32.0 0.95 #t 24))
+  (define cbid (salience-req->camera-bid creq))
+  (check-true (camera-bid-urgent-crisis? cbid))
+  (check-equal? (camera-bid-min-dwell-loops cbid) 24))
+
+;; =============================================================================
+;; 2. Post-Jump 4-Frame Visual Fixation Lock & P0..P4 Locality Coupling
+;; =============================================================================
+
+(test-case "P0 off-screen viewport command withholds execution until jump + 4-loop fixation"
+  (define ctrl (make-human-attention-controller #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+  (attention-controller-bind-control-group! ctrl 5 '(101 102)) ; bound Barracks in CG 5
+
+  ;; At frame 100, a P0 crisis focus-fire (ability 23, target-kind 'unit) arrives at (120, 120)
+  ;; alongside a global-hotkey Marine train on CG 5.
+  (define p0-focus
+    (make-intent-cmd #:source 'tactical-viewport
+                     #:priority 0
+                     #:squad-or-group-id 'home-defense
+                     #:unit-tags '(401 402 403 404)
+                     #:ability-id 23
+                     #:target-kind 'unit
+                     #:target-x 120.0
+                     #:target-y 120.0
+                     #:target-unit-tag 9999))
+  (define macro-train
+    (make-intent-cmd #:source 'macro-train
+                     #:priority 1
+                     #:squad-or-group-id 'cg-macro-prod
+                     #:unit-tags '(101 102)
+                     #:ability-id 560
+                     #:target-kind 'none))
+
+  ;; Step at frame 100: camera MUST jump to (120, 120), fixation-ready? MUST become #f,
+  ;; P0 focus-fire MUST be withheld (0 offscreen/0ms clicks!), while global-hotkey train fires!
+  (define r100 (step-human-attention-controller! ctrl #f 100 (list p0-focus macro-train)))
+  (check-true (fairplay-camera-move? (fairplay-step-result-wire-camera-action r100)))
+  (check-equal? (fairplay-camera-move-cam-x (fairplay-step-result-wire-camera-action r100)) 120.0)
+  (check-false (attention-feedback-fixation-ready? (fairplay-step-result-feedback r100)))
+  (check-equal? (map fairplay-unit-cmd-ability-id (fairplay-step-result-wire-unit-commands r100))
+                '(560))
+
+  ;; Frames 101, 102, 103 (dt = 1, 2, 3 < 4): P0 viewport action STILL withheld during eye fixation!
+  (for ([f (in-list '(101 102 103))])
+    (define rf (step-human-attention-controller! ctrl #f f (list p0-focus)))
+    (check-false (attention-feedback-fixation-ready? (fairplay-step-result-feedback rf)))
+    (check-null (fairplay-step-result-wire-unit-commands rf)))
+
+  ;; Frame 104 (dt = 4 == 178ms): fixation completes -> batched P0 focus-fire executes cleanly!
+  (define r104 (step-human-attention-controller! ctrl #f 104 (list p0-focus)))
+  (check-true (attention-feedback-fixation-ready? (fairplay-step-result-feedback r104)))
+  (check-equal? (length (fairplay-step-result-wire-unit-commands r104)) 1)
+  (define emitted (car (fairplay-step-result-wire-unit-commands r104)))
+  (check-equal? (fairplay-unit-cmd-ability-id emitted) 23)
+  (check-equal? (fairplay-unit-cmd-unit-tags emitted) '(401 402 403 404))
+  (check-equal? (fairplay-unit-cmd-target-unit-tag emitted) 9999))
+
+;; =============================================================================
+;; 3. Archon Morph (1766) Exact 2-Tag Pair Chunking & Typed Wire Codec
+;; =============================================================================
+
+(test-case "Archon morph (1766) chunks into exact 2-tag Templar pairs and drops odd singleton"
+  (define ctrl (make-human-attention-controller #:initial-cam-x 50.0 #:initial-cam-y 50.0))
+  (define archon-it
+    (make-intent-cmd #:source 'tactical-viewport
+                     #:priority 1
+                     #:squad-or-group-id 'main-army
+                     #:unit-tags '(501 502 503 504 505) ; 5 Templars -> 2 pairs + 1 dropped odd tag
+                     #:ability-id 1766
+                     #:target-kind 'none
+                     #:target-x 50.0
+                     #:target-y 50.0))
+  (define res (step-human-attention-controller! ctrl #f 40 (list archon-it)))
+  (define cmds (fairplay-step-result-wire-unit-commands res))
+  (check-equal? (length cmds) 2)
+  (for ([c (in-list cmds)])
+    (check-equal? (fairplay-unit-cmd-ability-id c) 1766)
+    (check-equal? (length (fairplay-unit-cmd-unit-tags c)) 2))
+  (check-equal? (sort (append-map fairplay-unit-cmd-unit-tags cmds) <)
+                '(501 502 503 504))
+  ;; Verify Layer-1 TypedSc2WireAction conversion emits WireCmdArchon structs
+  (define typed-acts (fairplay-step-result->typed-wire-actions res))
+  (check-equal? (length typed-acts) 2)
+  (check-true (andmap WireCmdArchon? typed-acts)))
+
+(test-case "fairplay-step-result->typed-wire-actions encodes camera, none, point, unit, and 1766"
+  (define synth-res
+    (fairplay-step-result
+     (fairplay-camera-move 64.0 72.0 #f)
+     (list (fairplay-unit-cmd 560 'none 0.0 0.0 0 '(101 102) #f)
+           (fairplay-unit-cmd 23 'point 80.0 84.0 0 '(401 402 403) #f)
+           (fairplay-unit-cmd 23 'unit 80.0 84.0 9001 '(401 402 403) #f)
+           (fairplay-unit-cmd 1766 'none 0.0 0.0 0 '(501 502) #t))
+     (attention-controller-feedback (make-human-attention-controller))
+     (attention-controller-telemetry (make-human-attention-controller))))
+  (define typed-list (fairplay-step-result->typed-wire-actions synth-res))
+  (check-equal? (length typed-list) 5)
+  (check-true (WireCameraMove? (list-ref typed-list 0)))
+  (check-true (WireCmdNone? (list-ref typed-list 1)))
+  (check-true (WireCmdPoint? (list-ref typed-list 2)))
+  (check-true (WireCmdUnit? (list-ref typed-list 3)))
+  (check-true (WireCmdArchon? (list-ref typed-list 4))))
+
+(test-case "Offline research table covers all 85 SC2-TECH-GRAPH upgrades + tactical ability aliases"
+  ;; Ensure offline mode (SC2-LIVE-DATA-ACTIVE? = #f) resolves every single SC2-TECH-GRAPH research node
+  (define prev-live (unbox SC2-LIVE-DATA-ACTIVE?))
+  (dynamic-wind
+    (lambda () (set-box! SC2-LIVE-DATA-ACTIVE? #f))
+    (lambda ()
+      (define research-nodes
+        (filter (lambda (n) (eq? (sc2-tech-node-kind n) 'research))
+                SC2-TECH-NODES-LIST))
+      (check-true (>= (length research-nodes) 85))
+      (for ([n (in-list research-nodes)])
+        (define usym (sc2-tech-node-id n))
+        (define ab-id (resolve-symbol-ability-id 'research usym))
+        (check-true (and (exact-positive-integer? ab-id) (> ab-id 0))
+                    (format "Missing offline research ability ID for ~a" usym))
+        (check-equal? (classify-ability-locality ab-id 'none) 'global-hotkey
+                      (format "Research ~a (~a) must classify as global-hotkey" usym ab-id))
+        (define r-ord
+          (macro-order 'research usym 1 (sc2-tech-node-producer-slot n) 'auto #f #f 'T2-macro 'upg))
+        (define r-its (macro-order->intent-cmds r-ord '(888)))
+        (check-equal? (length r-its) 1 (format "macro-order->intent-cmds dropped research ~a" usym))
+        (check-equal? (intent-cmd-ability-id (car r-its)) ab-id)))
+    (lambda () (set-box! SC2-LIVE-DATA-ACTIVE? prev-live)))
+
+  ;; Verify tactical ability aliases (archon-warp, 13 Sentry hallucinations, burrow-lurker, etc.)
+  (check-equal? (resolve-symbol-ability-id 'ability 'archon-warp) 1766)
+  (define tb-archon
+    (tactical-command-batch 'main-army 'viewport-box #t 'batch-ability-no-target 'archon-warp
+                            '(601 602) 0 50.0 50.0 #f))
+  (define it-archon (tactical-batch->intent-cmd tb-archon))
+  (check-true (intent-cmd? it-archon))
+  (check-equal? (intent-cmd-ability-id it-archon) 1766)
+
+  (for ([hsym '(hallucination-archon
+                hallucination-colossus
+                hallucination-high-templar
+                hallucination-immortal
+                hallucination-phoenix
+                hallucination-probe
+                hallucination-stalker
+                hallucination-void-ray
+                hallucination-warp-prism
+                hallucination-zealot
+                hallucination-oracle
+                hallucination-disruptor
+                hallucination-adept)])
+    (define hid (resolve-symbol-ability-id 'ability hsym))
+    (check-true (exact-positive-integer? hid) (format "Missing hallucination ~a" hsym))
+    (check-equal? (classify-ability-locality hid 'none) 'global-hotkey))
+
+  (check-equal? (resolve-symbol-ability-id 'ability 'burrow-lurker) 2108)
+  (check-equal? (resolve-symbol-ability-id 'ability 'unburrow-lurker) 2110)
+  (check-equal? (resolve-symbol-ability-id 'ability 'burrow-widow-mine) 2095)
+  (check-equal? (resolve-symbol-ability-id 'ability 'unburrow-widow-mine) 2097)
+  (check-equal? (resolve-symbol-ability-id 'ability 'attack-unit) 23)
+  (check-equal? (resolve-symbol-ability-id 'ability 'baneling-explode) 42)
+  (check-equal? (resolve-symbol-ability-id 'spell 'viper-consume-structure) 2073)
+  (check-equal? (resolve-symbol-ability-id 'spell 'effect-repair) 3685)
+  (check-equal? (resolve-symbol-ability-id 'ability 'bunker-unload) 408)
+  (check-equal? (resolve-symbol-ability-id 'ability 'nydus-unload) 1438)
+  (check-equal? (resolve-symbol-ability-id 'ability 'nydus-worm-unload) 2371))
+
+;; =============================================================================
+;; 4. Harvest Fair-Play Guards: Loop-0 Split, 3667 Return, 32f Decel-Skip & Drill Ban
+;; =============================================================================
+
+(test-case "Blocks loop-0 splits, explicit 3667 return, <=31f Move->Gather decel skips, and enemy-TH drills"
+  (define ctrl (make-human-attention-controller #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+
+  ;; 1. Loop 0 gather split & explicit 3667 return are suppressed
+  (define r0
+    (step-human-attention-controller!
+     ctrl #f 0
+     (list (make-intent-cmd #:source 'macro-sat #:unit-tags '(701 702) #:ability-id 3666
+                            #:target-kind 'unit #:target-x 32.0 #:target-y 32.0 #:target-unit-tag 8001)
+           (make-intent-cmd #:source 'macro-sat #:unit-tags '(701) #:ability-id 3667
+                            #:target-kind 'none #:target-x 32.0 #:target-y 32.0))))
+  (check-null (fairplay-step-result-wire-unit-commands r0))
+
+  ;; 2. Worker 701 moves at frame 200 -> 3666 blocked at frames 204, 212, 228, 231; allowed at 232!
+  (define r-move
+    (step-human-attention-controller!
+     ctrl #f 200
+     (list (make-intent-cmd #:source 'tactical-viewport #:unit-tags '(701) #:ability-id 16
+                            #:target-kind 'point #:target-x 34.0 #:target-y 34.0))))
+  (check-equal? (length (fairplay-step-result-wire-unit-commands r-move)) 1)
+
+  (for ([f (in-list '(204 212 228 231))])
+    (define rf
+      (step-human-attention-controller!
+       ctrl #f f
+       (list (make-intent-cmd #:source 'worker-retreat #:unit-tags '(701) #:ability-id 3666
+                              #:target-kind 'unit #:target-x 30.0 #:target-y 30.0 #:target-unit-tag 8001))))
+    (check-null (fairplay-step-result-wire-unit-commands rf)))
+
+  (define r232
+    (step-human-attention-controller!
+     ctrl #f 232
+     (list (make-intent-cmd #:source 'worker-retreat #:unit-tags '(701) #:ability-id 3666
+                            #:target-kind 'unit #:target-x 30.0 #:target-y 30.0 #:target-unit-tag 8001))))
+  (check-equal? (length (fairplay-step-result-wire-unit-commands r232)) 1)
+  (check-equal? (fairplay-unit-cmd-ability-id (car (fairplay-step-result-wire-unit-commands r232))) 3666)
+
+  ;; 3. Enemy-TownHall mineral-walk phase-drill blocked via FramePerception
+  (define fp-enemy-base
+    (build-frame-perception
+     300
+     (list (hash 'id 701 'type 'scv 'x 135.0 'y 135.0))
+     '()
+     '()
+     (list (hash 'id 9500 'type 'nexus 'x 140.0 'y 140.0))
+     #:race 'Terran))
+  (define ctrl-enemy (make-human-attention-controller #:initial-cam-x 138.0 #:initial-cam-y 138.0))
+  (define r-drill
+    (step-human-attention-controller!
+     ctrl-enemy fp-enemy-base 300
+     (list (make-intent-cmd #:source 'tactical-viewport #:unit-tags '(701 702 703 704)
+                            #:ability-id 3666 #:target-kind 'unit
+                            #:target-x 142.0 #:target-y 142.0 #:target-unit-tag 8999))))
+  (check-null (fairplay-step-result-wire-unit-commands r-drill))
+
+  ;; 4. Legal on-screen control-group binding: off-screen Barracks NOT bound until camera visits
+  (define fp-two-bases
+    (build-frame-perception
+     400
+     '()
+     (list (hash 'id 10 'type 'command-center 'x 32.0 'y 32.0)
+           (hash 'id 99 'type 'barracks 'x 110.0 'y 110.0))
+     '()
+     '()
+     #:race 'Terran))
+  (define ctrl-cg (make-human-attention-controller #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+  (define r-cg1
+    (step-human-attention-controller!
+     ctrl-cg fp-two-bases 400
+     (list (make-intent-cmd #:source 'macro-train #:unit-tags '(99) #:ability-id 560 #:target-kind 'none))))
+  ;; Off-screen unbound Barracks (99) is withheld; on-screen CC (10) IS bound into CG 4!
+  (check-null (fairplay-step-result-wire-unit-commands r-cg1))
+  (check-equal? (hash-ref (attention-feedback-bound-control-group-tags (fairplay-step-result-feedback r-cg1)) 4 '())
+                '(10)))
+
+;; =============================================================================
+;; 5. High-Load Stress Simulation: 3-Minute Full Match & FP-2..FP-8 Audit Gate
+;; =============================================================================
+
+(test-case "3-minute 50-unit stress test obeys 380 APM / 320 EPM / 44 SPM caps and passes FP-2..FP-8"
+  (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                #:initial-cam-x 32.0
+                                                #:initial-cam-y 32.0))
+  (define squad-tags (for/list ([i (in-range 1 31)]) (+ 1000 i))) ; 30 Marines
+  (define harass-tags '(2001 2002 2003 2004))
+  (define rax-tags '(301 302 303))
+  (attention-controller-bind-control-group! ctrl 1 squad-tags)
+  (attention-controller-bind-control-group! ctrl 2 harass-tags)
+  (attention-controller-bind-control-group! ctrl 5 rax-tags)
+
+  ;; Simulate 4,032 loops (3.0 minutes at 4-frame step = 1,008 steps) under heavy demand:
+  ;; - Unbatched 30-unit per-unit concave/kite flood every step (tests mandatory squad coalescing!)
+  ;; - Periodic camera transitions between Main Base (32, 32), Natural (60, 48), and Front (96, 88)
+  ;; - Off-screen harass prong attempting minimap moves every step (tests 45f/3.0t throttle!)
+  ;; - Continuous macro production on CG 5
+  (define recorded '())
+  (for ([frame (in-range 4 4036 4)])
+    (define phase (modulo (quotient frame 48) 3))
+    (define-values (focus-x focus-y focus-reg)
+      (case phase
+        [(0) (values 96.0 88.0 'main-army)]
+        [(1) (values 32.0 32.0 'base-main)]
+        [else (values 60.0 48.0 'base-nat)]))
+
+    ;; Generate 30 per-unit radial offset intents to verify selection-batcher collapses them into 1-2 batches!
+    (define ab-now (if (even? (quotient frame 12)) 23 16))
+    (define per-unit-flood
+      (for/list ([u (in-list squad-tags)] [k (in-naturals)])
+        (make-intent-cmd #:source 'tactical-viewport
+                         #:priority 2
+                         #:squad-or-group-id 'main-army
+                         #:unit-tags (list u)
+                         #:ability-id ab-now
+                         #:target-kind 'point
+                         #:target-x (+ 96.0 (* 0.25 (- k 15)))
+                         #:target-y (+ 88.0 (* 0.15 (modulo k 5)))
+                         #:allow-2box-split? (= (modulo frame 72) 0))))
+
+    (define offscreen-harass
+      (make-intent-cmd #:source 'tactical-squad
+                       #:priority 3
+                       #:squad-or-group-id 'harass-prong-a
+                       #:unit-tags harass-tags
+                       #:ability-id 23
+                       #:target-kind 'point
+                       #:target-x (+ 140.5 (* 0.1 (modulo frame 16)))
+                       #:target-y 44.3))
+
+    (define macro-intents
+      (if (= (modulo frame 24) 0)
+          (list (make-intent-cmd #:source 'macro-train
+                                 #:priority 1
+                                 #:squad-or-group-id 'cg-macro-prod
+                                 #:unit-tags rax-tags
+                                 #:ability-id 560
+                                 #:target-kind 'none))
+          '()))
+
+    (define explicit-bid
+      (list (make-camera-bid #:region-id focus-reg
+                             #:focus-x focus-x
+                             #:focus-y focus-y
+                             #:salience 0.85
+                             #:urgent-crisis? #f
+                             #:min-dwell-loops 40)))
+
+    (define res
+      (step-human-attention-controller!
+       ctrl #f frame
+       (append macro-intents per-unit-flood (list offscreen-harass))
+       explicit-bid))
+    (set! recorded (cons (cons frame res) recorded)))
+
+  (define tel (attention-controller-telemetry ctrl))
+  (check-true (<= (fairplay-telemetry-rolling-60s-apm-peak tel) 380.0))
+  (check-true (<= (fairplay-telemetry-rolling-60s-epm-peak tel) 320.0))
+  (check-true (<= (fairplay-telemetry-rolling-60s-spm-peak tel) 44.0))
+
+  ;; Convert full 3-minute trace into exact SC2 replay events and run FP-2..FP-8 gate!
+  (define trace-evs
+    (controller-step-results->trace-events (reverse recorded)
+                                           #:initial-cam-xy '(32.0 . 32.0)))
+  (define audit
+    (audit-event-trace-fairplay trace-evs 4032
+                                #:initial-cam-xy '(32.0 . 32.0)
+                                #:combat-army-count 34
+                                #:strict-bot? #t))
+  (define gates (hash-ref audit 'gates))
+  (define metrics (hash-ref audit 'metrics))
+  (for ([gk '(FP2_MINERAL_DECEL_SKIPS
+              FP3_OPENING_SPLIT_AND_BOUNCE_LOCK
+              FP4_MINERAL_DRILL_STACKS
+              FP5_HUMAN_APM_AND_BURST
+              FP6_HUMAN_EPM_AND_SPAM_RATIO
+              FP7_HUMAN_SPM_AND_FIXATION_DWELL
+              FP8_VIEWPORT_LOCALITY_AND_BATCHING)])
+    (check-true (hash-ref gates gk) (format "Expected ~a to PASS; metrics=~s" gk metrics)))
+  (check-true (hash-ref audit 'pass))
+  (check-true (>= (hash-ref metrics 'avg_combat_batch_tags) 4.0)))
+
+;; =============================================================================
+;; 6. Negative Adversarial Replay Audit Tests & Static + MPQ Corpus Verification
+;; =============================================================================
+
+(test-case "Adversarial trace injections trigger each FP-2..FP-8 failure mode accurately"
+  ;; FP-2 failure: worker Move at f=100 -> Gather at f=112 (dt=12f decel skip)
+  (define bad-decel
+    (audit-event-trace-fairplay
+     (list (fairplay-trace-ev 100 0 'cmd '(move point 34.0 34.0 0 (701) 16))
+           (fairplay-trace-ev 112 0 'cmd '(worker-gather unit 32.0 32.0 8001 (701) 3666)))
+     1500
+     #:worker-tags (seteqv 701)
+     #:strict-bot? #t))
+  (check-false (hash-ref (hash-ref bad-decel 'gates) 'FP2_MINERAL_DECEL_SKIPS))
+
+  ;; FP-3 failure: loop-0 worker split
+  (define bad-f0
+    (audit-event-trace-fairplay
+     (list (fairplay-trace-ev 0 0 'cmd '(worker-gather unit 32.0 32.0 8001 (701 702) 3666)))
+     1500
+     #:strict-bot? #t))
+  (check-false (hash-ref (hash-ref bad-f0 'gates) 'FP3_OPENING_SPLIT_AND_BOUNCE_LOCK))
+
+  ;; FP-4 failure: 4 workers mineral-drilling (3666 at f=400 -> 23 at f=404)
+  (define bad-drill
+    (audit-event-trace-fairplay
+     (list (fairplay-trace-ev 400 0 'cmd '(worker-gather unit 32.0 32.0 8001 (701 702 703 704) 3666))
+           (fairplay-trace-ev 404 0 'cmd '(attack unit 33.0 33.0 9001 (701 702 703 704) 23)))
+     1500
+     #:strict-bot? #t))
+  (check-false (hash-ref (hash-ref bad-drill 'gates) 'FP4_MINERAL_DRILL_STACKS))
+
+  ;; FP-7 & FP-8 failure: camera jump at f=200 + viewport click 1 loop later, plus offscreen click
+  (define bad-vp
+    (audit-event-trace-fairplay
+     (list (fairplay-trace-ev 0 0 'cam-update '(32.0 32.0))
+           (fairplay-trace-ev 200 0 'cam-update '(100.0 100.0))
+           (fairplay-trace-ev 201 0 'cmd '(viewport-action point 100.0 100.0 0 (501) 1036))
+           (fairplay-trace-ev 220 0 'cmd '(attack unit 30.0 30.0 9999 (501 502 503 504) 23)))
+     1500
+     #:strict-bot? #t))
+  (check-false (hash-ref (hash-ref bad-vp 'gates) 'FP7_HUMAN_SPM_AND_FIXATION_DWELL))
+  (check-false (hash-ref (hash-ref bad-vp 'gates) 'FP8_VIEWPORT_LOCALITY_AND_BATCHING)))
+
+(test-case "FP-1 static scanner & real MPQ pro_corpus .SC2Replay decoding pass"
+  ;; Static check on owned fairplay files, tool, and test
+  (define owned-paths
+    (list (build-path REPO-ROOT "lib" "fairplay")
+          (build-path REPO-ROOT "tools" "audit-human-fairplay.rkt")
+          (build-path REPO-ROOT "tests" "fairplay-controller-test.rkt")))
+  (define st (audit-static-fairplay owned-paths))
+  (check-true (hash-ref st 'pass) (format "Static audit failed: ~s" st))
+  (check-equal? (hash-ref st 'em_dash_hits) 0)
+  (check-equal? (hash-ref st 'en_dash_hits) 0)
+  (check-equal? (hash-ref st 'fairplay_layering_hits) 0)
+
+  ;; Real MPQ .SC2Replay decoding on replays/pro_corpus/
+  (define pro-dir (build-path REPO-ROOT "replays" "pro_corpus"))
+  (when (directory-exists? pro-dir)
+    (define rep (audit-replay-path-or-dir pro-dir #:limit 3))
+    (check-true (hash-ref rep 'pass) (format "MPQ replay audit failed: ~s" rep))
+    (check-equal? (hash-ref rep 'replays_passed) 3)
+    (for ([r (in-list (hash-ref rep 'reports))])
+      (check-true (> (hash-ref r 'events_decoded 0) 200)))))
+
+  (test-case "Wave 2.2A full-repo static fairplay audit and v2 step-live-bot-runtime! cutover"
+    ;; 1. Full-repo static audit across builds/, lib/, bots/, sim/ passes with 0 banned exploits
+    (define full-st (audit-static-fairplay))
+    (check-true (hash-ref full-st 'pass))
+    (check-equal? (hash-ref full-st 'banned_exploit_hits) 0)
+    (check-equal? (hash-ref full-st 'fairplay_layering_hits) 0)
+    (check-equal? (hash-ref full-st 'em_dash_hits) 0)
+    (check-equal? (hash-ref full-st 'en_dash_hits) 0)
+
+    ;; 2. Default engine mode is v2 and emits fairplay-step-result on Terran opening tick 1
+    (check-true (mothman-engine-v2-mode? (hash)))
+    (define rt-macro (make-live-bot-runtime #:race 'Terran))
+    (define res-m1
+      (step-live-bot-runtime!
+       rt-macro
+       (hash 'frame 4
+             'race 'Terran
+             'enemy-race 'Zerg
+             'minerals 50
+             'gas 0
+             'supply-used 12
+             'supply-cap 15
+             'mineral-harvesters 12
+             'vespene-harvesters 0
+             'base-x 32.0
+             'base-y 32.0
+             'natural-x 48.0
+             'natural-y 40.0
+             'enemy-x 160.0
+             'enemy-y 160.0
+             'ally-buildings (list (hash 'id 501 'type 'command-center 'x 32.0 'y 32.0
+                                         'hp 1500 'max-hp 1500 'build-progress 1.0
+                                         'assigned-harvesters 12 'ideal-harvesters 16))
+             'ally-units (for/list ([i (in-range 12)])
+                           (hash 'id (+ 601 i) 'type 'scv 'x 30.0 'y 32.0 'hp 45 'max-hp 45
+                                 'order-ability-id 295 'order-target-id 901))
+             'mineral-patches (list (hash 'id 901 'type 'mineral-field 'x 26.0 'y 32.0 'mineral-contents 1500)))))
+    (define fp-m1 (hash-ref res-m1 'fairplay-step-result #f))
+    (check-true (fairplay-step-result? fp-m1))
+    (define wire-m1 (fairplay-step-result->sc2-raw-actions fp-m1))
+    ;; SCV (524) trained immediately on tick 1 because CC at (32, 32) is centered & fixated!
+    (check-true (ormap (lambda (c)
+                         (and (sc2-raw-unit-command? c)
+                              (= (sc2-raw-unit-command-ability-id c) 524)))
+                       wire-m1))
+
+    ;; 3. Mid-fight tactical unit test at (100, 100) centers camera on combat squad on tick 1
+    ;;    with fixation-ready? = #t and emits 1 batched squad command!
+    (define rt-fight (make-live-bot-runtime #:race 'Terran #:skip-build-order? #t))
+    (set-rt-skip-build-order?! rt-fight #t)
+    (define res-f1
+      (step-live-bot-runtime!
+       rt-fight
+       (hash 'frame 0
+             'race 'Terran
+             'enemy-race 'Zerg
+             'base-x 32.0
+             'base-y 32.0
+             'enemy-x 110.0
+             'enemy-y 100.0
+             'ally-units (for/list ([i (in-range 8)])
+                           (hash 'id (+ 1001 i) 'type 'marine
+                                 'x (+ 99.0 (* 0.4 i)) 'y 100.0
+                                 'hp 45 'max-hp 45))
+             'enemy-units (for/list ([i (in-range 6)])
+                            (hash 'id (+ 2001 i) 'type 'zergling
+                                  'x (+ 103.5 (* 0.4 i)) 'y 100.0
+                                  'hp 35 'max-hp 35)))))
+    (define fp-f1 (hash-ref res-f1 'fairplay-step-result #f))
+    (check-true (fairplay-step-result? fp-f1))
+    (define fb-f1 (fairplay-step-result-feedback fp-f1))
+    (check-true (attention-feedback-fixation-ready? fb-f1))
+    (check-true (< (abs (- (attention-feedback-cam-x fb-f1) 100.4)) 3.0))
+    (define wire-f1 (fairplay-step-result->sc2-raw-actions fp-f1))
+    (check-true (ormap sc2-raw-camera-move? wire-f1))
+    (check-false (ormap sc2-raw-camera-move? wire-m1))
+    (check-true (ormap (lambda (c)
+                         (and (sc2-raw-unit-command? c)
+                              (>= (length (sc2-raw-unit-command-unit-tags c)) 4)))
+                       wire-f1))
+    ;; Verify 0 BotActionRejects on projected S-expressions
+    (for ([a (in-list (hash-ref res-f1 'actions '()))])
+      (check-false (BotActionReject? (parse-bot-action-sexp a))))
+
+    ;; 4. Synthetic frame-0 warmup -> midgame (frame 12000) snapshot jump re-centers camera,
+    ;;    binds all 5 ready Hatcheries in CG 4, and produces 0 BotActionRejects!
+    (define rt-snap (make-live-bot-runtime #:race 'Zerg))
+    (void (step-live-bot-runtime! rt-snap (hash 'frame 0 'race 'Zerg 'base-x 32.0 'base-y 32.0)))
+    (define res-snap
+      (step-live-bot-runtime!
+       rt-snap
+       (hash 'frame 12000
+             'race 'Zerg
+             'enemy-race 'Terran
+             'minerals 800
+             'gas 400
+             'supply-used 110
+             'supply-cap 160
+             'larva-count 10
+             'base-x 32.0
+             'base-y 32.0
+             'enemy-x 160.0
+             'enemy-y 160.0
+             'ally-buildings (for/list ([i (in-range 5)])
+                               (hash 'id (+ 3001 i) 'type 'hatchery
+                                     'x (+ 32.0 (* 22.0 i)) 'y 32.0
+                                     'hp 1500 'max-hp 1500 'build-progress 1.0))
+             'ally-units (append
+                          (for/list ([i (in-range 8)])
+                            (hash 'id (+ 3101 i) 'type 'roach
+                                  'x (+ 95.0 (* 0.5 i)) 'y 96.0
+                                  'hp 145 'max-hp 145))
+                          (for/list ([i (in-range 5)])
+                            (hash 'id (+ 3201 i) 'type 'larva
+                                  'x (+ 33.0 (* 22.0 i)) 'y 33.0
+                                  'hp 25 'max-hp 25)))
+             'enemy-units (list (hash 'id 4001 'type 'marine 'x 100.0 'y 96.0 'hp 45 'max-hp 45)))))
+    (define fb-snap (fairplay-step-result-feedback (hash-ref res-snap 'fairplay-step-result)))
+    (check-true (attention-feedback-fixation-ready? fb-snap))
+    (check-true (< (abs (- (attention-feedback-cam-x fb-snap) 96.75)) 4.0))
+    (check-equal? (length (hash-ref (attention-feedback-bound-control-group-tags fb-snap) 4 '())) 5)
+    (for ([a (in-list (hash-ref res-snap 'actions '()))])
+      (check-false (BotActionReject? (parse-bot-action-sexp a))))
+
+    ;; 5. Terran OC MULE positional call + geometric factory-techlab fallback (add-on-tag = 0)
+    (define rt-tmid (make-live-bot-runtime #:race 'Terran))
+    (define res-tmid
+      (step-live-bot-runtime!
+       rt-tmid
+       (hash 'frame 9000
+             'race 'Terran
+             'enemy-race 'Zerg
+             'minerals 1600
+             'gas 700
+             'supply-used 90
+             'supply-cap 140
+             'mineral-harvesters 48
+             'vespene-harvesters 12
+             'researched-upgrades '(stimpack combat-shield drilling-claws)
+             'base-x 32.0
+             'base-y 32.0
+             'ally-buildings (list (hash 'id 5001 'type 'orbital-command 'x 32.0 'y 32.0
+                                         'hp 1500 'max-hp 1500 'energy 120.0 'build-progress 1.0 'order-count 1)
+                                   (hash 'id 5011 'type 'orbital-command 'x 52.0 'y 32.0
+                                         'hp 1500 'max-hp 1500 'energy 20.0 'build-progress 1.0 'order-count 1)
+                                   (hash 'id 5012 'type 'orbital-command 'x 72.0 'y 32.0
+                                         'hp 1500 'max-hp 1500 'energy 20.0 'build-progress 1.0 'order-count 1)
+                                   (hash 'id 5002 'type 'barracks 'x 38.0 'y 32.0
+                                         'hp 1000 'max-hp 1000 'build-progress 1.0 'order-count 1)
+                                   (hash 'id 5003 'type 'factory 'x 38.0 'y 36.0
+                                         'hp 1250 'max-hp 1250 'build-progress 1.0 'add-on-tag 0)
+                                   (hash 'id 5004 'type 'factory-techlab 'x 40.5 'y 35.5
+                                         'hp 400 'max-hp 400 'build-progress 1.0))
+             'ally-units (for/list ([i (in-range 16)])
+                           (hash 'id (+ 5101 i) 'type 'scv 'x 30.0 'y 32.0 'hp 45 'max-hp 45))
+             'enemy-units (for/list ([i (in-range 10)])
+                            (hash 'id (+ 6001 i) 'type 'roach 'x 120.0 'y 120.0 'hp 145 'max-hp 145))
+             'mineral-patches (list (hash 'id 5901 'type 'mineral-field 'x 26.0 'y 32.0 'mineral-contents 1500)))))
+    (define wire-tmid (fairplay-step-result->sc2-raw-actions (hash-ref res-tmid 'fairplay-step-result)))
+    ;; MULE (171) + Siege Tank (591) on geometric factory-techlab, and 0 orders on busy Barracks 5002!
+    (check-true (ormap (lambda (c) (and (sc2-raw-unit-command? c) (= (sc2-raw-unit-command-ability-id c) 171))) wire-tmid))
+    (check-true (ormap (lambda (c) (and (sc2-raw-unit-command? c) (= (sc2-raw-unit-command-ability-id c) 591))) wire-tmid))
+    (check-false (ormap (lambda (c) (and (sc2-raw-unit-command? c) (memv 5002 (sc2-raw-unit-command-unit-tags c)))) wire-tmid))
+    (for ([a (in-list (hash-ref res-tmid 'actions '()))])
+      (check-false (BotActionReject? (parse-bot-action-sexp a))))
+
+    ;; 6. Pass 4 regressions: 'addon with target-xy emits 'point ('base-build viewport-screen)
+    ;;    while coordinate-less 'addon keeps 'none fallback; smooth-pan holds obs+1 pre-pan
+    ;;    viewport locality; live Zerg 0-Larva observation never sends LARVATRAIN_* to Hatchery!
+    (define addon-ord
+      (macro-order 'addon 'barracks-techlab 1 'barracks 'main #f '(48.5 . 43.5) 'T1-core 'addon-tl))
+    (define addon-its (macro-order->intent-cmds addon-ord '(5002) #:target-xy '(48.5 . 43.5)))
+    (check-equal? (length addon-its) 1)
+    (check-equal? (intent-cmd-squad-or-group-id (car addon-its)) 'base-build)
+    (check-equal? (intent-cmd-target-kind (car addon-its)) 'point)
+    (check-equal? (intent-cmd-target-x (car addon-its)) 48.5)
+    (check-equal? (intent-cmd-target-y (car addon-its)) 43.5)
+    (check-equal? (classify-ability-locality 421 'point) 'viewport-screen)
+    (define addon-its-notgt (macro-order->intent-cmds addon-ord '(5002)))
+    (check-equal? (intent-cmd-target-kind (car addon-its-notgt)) 'none)
+
+    (define ctrl-pan (make-human-attention-controller #:initial-cam-x 30.0 #:initial-cam-y 44.0))
+    (define pan-edge-it
+      (make-intent-cmd #:source 'tactical-viewport
+                       #:priority 1
+                       #:squad-or-group-id 'main-army
+                       #:unit-tags '(701 702 703 704)
+                       #:ability-id 23
+                       #:target-kind 'unit
+                       #:target-x 47.0 ; outside cam-x0=30.0 (+-12 -> <=42), inside panned cam-x=39.0 (+-12 -> <=51)
+                       #:target-y 44.0
+                       #:target-unit-tag 9901))
+    (define r-pan1
+      (step-human-attention-controller!
+       ctrl-pan #f 40
+       (list pan-edge-it)
+       (list (make-camera-bid #:region-id 'main-army #:focus-x 39.0 #:focus-y 44.0 #:salience 0.90))))
+    (check-true (fairplay-camera-move? (fairplay-step-result-wire-camera-action r-pan1)))
+    ;; At frame 40 (obs+1 before ECameraUpdate at obs+2), (47, 44) is still off-screen from (30, 44)!
+    (check-null (fairplay-step-result-wire-unit-commands r-pan1))
+    ;; At frame 44 (+4 loops later), cam-x0 IS 39.0 and no new wire-cam fires -> (47, 44) executes!
+    (define r-pan2
+      (step-human-attention-controller! ctrl-pan #f 44 (list pan-edge-it)))
+    (check-equal? (length (fairplay-step-result-wire-unit-commands r-pan2)) 1)
+
+    (define rt-z0l (make-live-bot-runtime #:race 'Zerg))
+    (define res-z0l
+      (step-live-bot-runtime!
+       rt-z0l
+       (hash 'frame 200
+             'race 'Zerg
+             'enemy-race 'Terran
+             'minerals 200
+             'gas 0
+             'supply-used 13
+             'supply-cap 14
+             'mineral-harvesters 12
+             'vespene-harvesters 0
+             'base-x 32.0
+             'base-y 32.0
+             'ally-buildings (list (hash 'id 7001 'type 'hatchery 'x 32.0 'y 32.0
+                                         'hp 1500 'max-hp 1500 'build-progress 1.0))
+             'ally-units (append
+                          (for/list ([i (in-range 12)])
+                            (hash 'id (+ 7101 i) 'type 'drone 'x 30.0 'y 32.0 'hp 40 'max-hp 40
+                                  'order-ability-id 1183 'order-target-id 7901))
+                          (list (hash 'id 7201 'type 'egg 'x 33.0 'y 32.0 'hp 200 'max-hp 200
+                                      'order-ability-id 1344))) ; Overlord egg already morphing!
+             'mineral-patches (list (hash 'id 7901 'type 'mineral-field 'x 26.0 'y 32.0 'mineral-contents 1500)))))
+    (define wire-z0l (fairplay-step-result->sc2-raw-actions (hash-ref res-z0l 'fairplay-step-result)))
+    ;; Zero Larva in live obs -> MUST NOT send LARVATRAIN_* (1342..1356) to Hatchery tag 7001!
+    (check-false (ormap (lambda (c)
+                          (and (sc2-raw-unit-command? c)
+                               (memv 7001 (sc2-raw-unit-command-unit-tags c))
+                               (memv (sc2-raw-unit-command-ability-id c)
+                                     '(1342 1343 1344 1345 1346 1348 1351 1352 1353 1354 1356))))
+                        wire-z0l)))))
+
+(unless (= (run-tests fairplay-suite) 0)
+  (exit 1))
+(printf "[FAIRPLAY_CONTROLLER_TESTS] ALL PASSED\n")

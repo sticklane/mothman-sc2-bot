@@ -1,0 +1,54 @@
+#lang racket/base
+(require "../dsl.rkt")
+(provide pvz-32p-8gate-chargelot-prism)
+
+(define-build pvz-32p-8gate-chargelot-prism
+  #:matchup PvZ
+  #:archetype two-base-timing
+  #:summary "19-Nexus into Twilight Charge, Robotics Warp Prism, 32-Probe cutoff, and 8-Gateway Chargelot flood at 5:00"
+
+  #:steps
+  ([13  pylon]
+   [15  gateway]
+   [16  assimilator]
+   [19  expand]
+   [20  cybernetics-core]
+   [20  assimilator      #:total 2]
+   [21  pylon]
+   [@cyber warp-gate-research]
+   [23  twilight-council]
+   [26  robotics-facility]
+   [@twilight charge    #:chrono #t]
+   [31  gateway]
+   [35  gateway +2]
+   [36  gateway +2]
+   [@robo warp-prism    #:chrono #t]
+   [38  gateway +2]
+   [40  zealot 16])
+
+  #:energy
+  (#:chrono-targets (charge warp-gate-research warp-prism)
+   #:recall-reserve-under-attack? #f)
+
+  #:branches ()
+
+  #:handoff
+  (#:at (all-steps-started?)
+   #:worker-cap 32
+   #:release-at 405.0
+   #:max-bases 2
+   #:comp ([zealot 0.70] [stalker 0.15] [adept 0.10] [warp-prism 0.05])
+   #:tech-chain (templar-archive)
+   #:upgrades ())
+
+  #:cheese
+  (#:worker-cap 32
+   #:max-bases 2
+   #:proxy-kind none
+   #:proxy-dispatch-sec 0.0
+   #:proxy-workers 0
+   #:proxy-buildings ()
+   #:hit-trigger (#:min-combat-supply 18 #:min-sec 285.0 #:unit zealot #:upgrade charge)
+   #:pull-workers 0
+   #:fallback-sec 405.0
+   #:followup PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON))

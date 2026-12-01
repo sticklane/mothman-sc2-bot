@@ -39,7 +39,10 @@
          PRO-TVZ-GHOST-ACADEMY-SEC
          pro-terran-target-barracks
          pro-protoss-target-gateways
-         pro-desired-upgrade-bays)
+         pro-desired-upgrade-bays
+         (struct-out pro-curve-checkpoint)
+         pro-benchmark-at
+         pro-target-geysers-at)
 
 (define (frame->sec frame)
   (/ (max 0.0 (exact->inexact frame)) SC2-FRAMES-PER-SEC))
@@ -272,3 +275,49 @@
 
 (define (pro-gas-worker-thresholds race enemy-race)
   (pro-matchup-curve-gas-worker-thresholds (lookup-pro-matchup-curve race enemy-race)))
+
+(struct pro-curve-checkpoint
+  (sec
+   target-workers
+   target-started-bases
+   target-completed-bases
+   target-geysers
+   target-army-supply
+   target-army-value
+   target-upgrades-p50
+   max-supply-block-ratio)
+  #:transparent)
+
+(define (pro-target-geysers-at race enemy-race frame workers total-bases)
+  (define c (lookup-pro-matchup-curve race enemy-race))
+  (define sec (frame->sec frame))
+  (define thresh (pro-matchup-curve-gas-worker-thresholds c))
+  (define w (exact->inexact (max 0 workers)))
+  (define knot-g
+    (for/sum ([kw (in-list thresh)])
+      (if (>= w (exact->inexact kw)) 1 0)))
+  (define time-g
+    (+ (if (>= sec (pro-matchup-curve-gas1-sec c)) 1 0)
+       (if (>= sec (pro-matchup-curve-gas2-sec c)) 1 0)))
+  (define late-g
+    (cond
+      [(and (>= total-bases 3) (or (>= w 55.0) (>= sec 540.0))) 6] ; pro-data: 8m-10m 6-geyser saturation
+      [(and (>= total-bases 3) (>= w 50.0) (>= sec 420.0)) 5]      ; pro-data: >7m 5th geyser ramp
+      [else 0]))
+  (min (* 2 (max 1 total-bases))
+       (max knot-g time-g late-g)))
+
+(define (pro-benchmark-at race enemy-race sec #:scenario [scenario #f])
+  (define s (max 0.0 (exact->inexact sec)))
+  (define fr (inexact->exact (round (* s SC2-FRAMES-PER-SEC))))
+  (define eff-sc (or scenario 'macro-3base))
+  (define mu (pro-matchup-key race enemy-race))
+  (define tw (pro-target-workers-at race enemy-race fr #:scenario scenario))
+  (define tb-start (pro-target-bases-at race enemy-race fr #:scenario scenario))
+  (define tb-rdy
+    (max 1 (inexact->exact (floor (pro-scenario-expected-bases-at mu eff-sc s)))))
+  (define tg (pro-target-geysers-at race enemy-race fr tw tb-start))
+  (define tas (pro-target-army-supply-at race enemy-race fr #:scenario scenario))
+  (define tav (pro-target-army-value-at race enemy-race fr #:scenario scenario))
+  (define tupg (pro-scenario-metric-at mu eff-sc 'tech-upgrades s))
+  (pro-curve-checkpoint s tw tb-start tb-rdy tg tas tav tupg 0.020)) ; governor-param: < 2.0% supply block target

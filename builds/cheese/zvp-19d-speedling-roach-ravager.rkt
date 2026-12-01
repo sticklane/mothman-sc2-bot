@@ -1,0 +1,50 @@
+#lang racket/base
+(require "../dsl.rkt")
+(provide zvp-19d-speedling-roach-ravager)
+
+(define-build zvp-19d-speedling-roach-ravager
+  #:matchup ZvP
+  #:archetype roach-ravager-timing
+  #:summary "16 Gas, 17 Pool, 18 Natural Hatch, 19-Drone cutoff into Roach Warren, Ling Speed, 7 Roaches, 3 Ravagers, and Speedling flood"
+
+  #:steps
+  ([14  overlord]
+   [16  extractor]
+   [17  spawning-pool]
+   [18  expand]
+   [@pool metabolic-boost]
+   [@pool zergling 4]
+   [21  overlord]
+   [@pool queen]
+   [21  roach-warren]
+   [23  overlord]
+   [@roach-warren roach 7]
+   [36  zergling 24]
+   [38  overlord]
+   [42  ravager 3])
+
+  #:energy
+  (#:queen-policy inject-first-then-creep)
+
+  #:branches ()
+
+  #:handoff
+  (#:at (all-steps-started?)
+   #:worker-cap 19
+   #:release-at 390.0
+   #:max-bases 2
+   #:comp ([ravager 0.40] [roach 0.35] [zergling 0.25])
+   #:tech-chain ()
+   #:upgrades ())
+
+  #:cheese
+  (#:worker-cap 19
+   #:max-bases 2
+   #:proxy-kind none
+   #:proxy-dispatch-sec 0.0
+   #:proxy-workers 0
+   #:proxy-buildings ()
+   #:hit-trigger (#:min-combat-supply 24 #:min-sec 225.0 #:unit roach #:upgrade metabolic-boost)
+   #:pull-workers 0
+   #:fallback-sec 390.0
+   #:followup ZvP-16-HATCH-ROACH-HYDRA))

@@ -40,6 +40,7 @@
                   SC2-DUAL-CAP-TECH-BUILDINGS)
          "plan/macro-ability-policy.rkt"
          "plan/worker-saturation-policy.rkt"
+         "fairplay/fairplay-types.rkt"
          (only-in "tactics/order-ledger.rkt"
                   order-ledger-redundant-p2-reissue?)
          "tactics/mode-and-stealth-safety.rkt")
@@ -238,14 +239,13 @@
  SC2-LAST-KNOWN-ENEMY-NON-CAMPERS
  SC2-LAST-KNOWN-ENEMY-META
  select-producer-tags-for-unit
- frame0-pro-worker-split-commands
- compute-initial-worker-split-commands
  classify-townhall-mineral-patches
  townhall-offline?
  pick-safe-mule-mineral-patch
  worker-carrying-cargo?
  pick-far-patch-scout-worker
  saturate-workers-and-gas-commands
+ fairplay-step-result->sc2-raw-actions
  translate-bot-actions->sc2-raw-commands
  drain-wire-placement-refusals!
  get-last-wire-placement-refusals
@@ -5637,6 +5637,7 @@
                       [else
                        (values mf lru)]))])
       (values (reverse mf) (reverse lru))))
+  (set-box! SC2-LAST-OBS-GAME-INFO-BOX (and (sc2-game-info? game-info) game-info))
   (define solved-bases
     (if defer-expansions?
         '()
@@ -6019,12 +6020,11 @@
               'engaged-target-tag (sc2-unit-engaged-target-tag u)
               'buffs '())))
 
-  ;; Convert ally mobile units (plus ready unused mature creep tumors for tumor spread!)
+  ;; Convert ally mobile units (including Zerg Larva 151 and Egg 103 plus mature creep tumors!)
   (define ally-unit-records
     (append
      (for/list ([u (in-list self-units)]
-                #:when (and (not (sc2-unit-is-structure? u))
-                            (not (memv (sc2-unit-unit-type u) '(151 103)))))
+                #:when (not (sc2-unit-is-structure? u)))
        (define p (sc2-unit-pos u))
        (define utype-sym (sc2-id->unit-symbol (sc2-unit-unit-type u)))
        (define ords (sc2-unit-orders u))
@@ -6928,12 +6928,84 @@
 ;; 7. Spiral Placement Finder, Worker Saturation & S-Expression Actuator
 ;; =============================================================================
 
+(define SC2-LAST-OBS-GAME-INFO-BOX (box #f))
+(define SC2-WIRE-PLAYABLE-BOUNDS-BOX (box #f))
+
+(define (compute-live-playable-coord-bounds gi)
+  (cond
+    [(not (sc2-game-info? gi)) #f]
+    [else
+     (define pa (sc2-game-info-playable-area gi))
+     (define ms (sc2-game-info-map-size gi))
+     (define plg (sc2-game-info-placement-grid gi))
+     (define-values (x0 x1 y0 y1)
+       (cond
+         [(hash? pa)
+          (values (+ (exact->inexact (hash-ref pa 'x0 4)) 2.0) ; physics: 2.0t interior playable inset
+                  (- (exact->inexact (hash-ref pa 'x1 248)) 2.0) ; physics: 2.0t interior playable inset
+                  (+ (exact->inexact (hash-ref pa 'y0 4)) 2.0) ; physics: 2.0t interior playable inset
+                  (- (exact->inexact (hash-ref pa 'y1 248)) 2.0))] ; physics: 2.0t interior playable inset
+         [(and (list? pa) (>= (length pa) 4)) ; physics: 4-tuple (x0 y0 x1 y1)
+          (values (+ (exact->inexact (first pa)) 2.0) ; physics: 2.0t interior playable inset
+                  (- (exact->inexact (third pa)) 2.0) ; physics: 2.0t interior playable inset
+                  (+ (exact->inexact (second pa)) 2.0) ; physics: 2.0t interior playable inset
+                  (- (exact->inexact (fourth pa)) 2.0))] ; physics: 2.0t interior playable inset
+         [(and (pair? ms)
+               (real? (car ms))
+               (real? (if (list? ms) (cadr ms) (cdr ms))))
+          (define gw (exact->inexact (car ms)))
+          (define gh (exact->inexact (if (list? ms) (cadr ms) (cdr ms))))
+          (values 4.0 (max 16.0 (- gw 4.0)) 4.0 (max 16.0 (- gh 4.0)))] ; physics: 4.0t grid edge inset
+         [(sc2-image-grid? plg)
+          (values 4.0
+                  (max 16.0 (- (exact->inexact (sc2-image-grid-width plg)) 4.0)) ; physics: 4.0t grid edge inset
+                  4.0
+                  (max 16.0 (- (exact->inexact (sc2-image-grid-height plg)) 4.0)))] ; physics: 4.0t grid edge inset
+         [else
+          (values SC2-MAP-SAFE-MIN-COORD SC2-MAP-SAFE-MAX-COORD
+                  SC2-MAP-SAFE-MIN-COORD SC2-MAP-SAFE-MAX-COORD)]))
+     (vector (max 2.0 x0) (max (+ x0 4.0) x1) ; physics: positive interior span
+             (max 2.0 y0) (max (+ y0 4.0) y1))])) ; physics: positive interior span
+
+(define (grid-aligned-build-ability? ab-id)
+  (or (<= 318 ab-id 333) ; physics: Terran BUILD_* abilities
+      (<= 421 ab-id 488) ; physics: Terran BUILD_TECHLAB/REACTOR_* abilities
+      (<= 880 ab-id 895) ; physics: Protoss BUILD_* abilities
+      (<= 1152 ab-id 1167) ; physics: Zerg BUILD_* abilities
+      (memv ab-id '(1768 3678 3682 3683 3691)))) ; physics: Nydus/Land/Addon/Tumor grid abilities
+
+(define (clamp-sc2-point2d-to-bounds pt ab-id bvec)
+  (cond
+    [(or (not bvec) (not (sc2-point2d? pt))) pt]
+    [else
+     (define px (sc2-point2d-x pt))
+     (define py (sc2-point2d-y pt))
+     (define x0 (vector-ref bvec 0))
+     (define x1 (vector-ref bvec 1))
+     (define y0 (vector-ref bvec 2))
+     (define y1 (vector-ref bvec 3))
+     (cond
+       [(and (grid-aligned-build-ability? ab-id)
+             (>= px (- x0 2.0)) (<= px (+ x1 2.0)) ; physics: preserve valid .0/.5 grid centers inside playable rect
+             (>= py (- y0 2.0)) (<= py (+ y1 2.0))) ; physics: preserve valid .0/.5 grid centers inside playable rect
+        pt]
+       [else
+        (define cx (max x0 (min x1 px)))
+        (define cy (max y0 (min y1 py)))
+        (if (and (= cx px) (= cy py))
+            pt
+            (sc2-point2d cx cy))])]))
+
 (define (scale-bot-coord-to-world c anchor-world-coord)
   (define v (if (and (number? c) (real? c) (not (nan? c)) (not (infinite? c)))
                 (exact->inexact c)
                 anchor-world-coord))
-  ;; All bot coordinates live in SC2 world space (0.0..256.0); clamp to playable bounds.
-  (max SC2-MAP-SAFE-MIN-COORD (min SC2-MAP-SAFE-MAX-COORD v)))
+  (define bvec (unbox SC2-WIRE-PLAYABLE-BOUNDS-BOX))
+  (if bvec
+      (max (min (vector-ref bvec 0) (vector-ref bvec 2))
+           (min (max (vector-ref bvec 1) (vector-ref bvec 3)) v))
+      ;; Reset to [4.0 .. 248.0] when eff-game-info is #f
+      (max SC2-MAP-SAFE-MIN-COORD (min SC2-MAP-SAFE-MAX-COORD v))))
 
 (define (footprint-tile-bounds cx cy hw hh)
   (define-values (x0 x1)
@@ -10098,14 +10170,7 @@
                                 14.0)])]))))
              (sc2-unit-orders u))))
 
-;; Exact Frame-0 Pro Worker Split (`4x2` close patches + `4x1` far patches):
-;; Solves exact minimum-sum-Euclidean-distance worker-to-mineral-slot bipartite matching
-;; and emits `<= 8` coalesced `HARVEST_GATHER (3666)` wire commands on the opening frame.
-(define SC2-WORKER-ASSIGN-LAST-LOOP (box 0))
-(define SC2-WORKER-PATCH-ASSIGNMENT (make-hasheqv))
-(define SC2-WORKER-ANTIBOUNCE-COOLDOWN (make-hasheqv))
-
-(define (classify-townhall-mineral-patches th mineral-fields [radius 11.5] [max-patches 8])
+(define (classify-townhall-mineral-patches th mineral-fields [radius 11.5] [max-patches 8]) ; physics: 11.5t resource radius, 8 patches/base
   (define tp (sc2-unit-pos th))
   (define hx (sc2-point3d-x tp))
   (define hy (sc2-point3d-y tp))
@@ -10221,149 +10286,6 @@
   (or (null? local-mins)
       (townhall-combat-unsafe-eval? th enemy-combat-units ally-combat-units)))
 
-(define (frame0-pro-worker-split-commands obs)
-  (cond
-    [(not (sc2-observation? obs)) '()]
-    [else
-     (define obs-loop (sc2-observation-game-loop obs))
-     (when (or (<= obs-loop 8) (< obs-loop (unbox SC2-WORKER-ASSIGN-LAST-LOOP)))
-       (hash-clear! SC2-WORKER-PATCH-ASSIGNMENT)
-       (hash-clear! SC2-WORKER-ANTIBOUNCE-COOLDOWN))
-     (set-box! SC2-WORKER-ASSIGN-LAST-LOOP obs-loop)
-     (define units (sc2-observation-units obs))
-     (define self-units
-       (filter (lambda (u) (and (= (sc2-unit-alliance u) 1)
-                                (not (= (sc2-unit-display-type u) 4))))
-               units))
-     (define neutral-units (filter (lambda (u) (= (sc2-unit-alliance u) 3)) units))
-     (define townhalls (sort-townhalls-main-first (filter sc2-unit-is-townhall? self-units)))
-     (define workers
-       (sort (filter (lambda (w)
-                       (and (sc2-unit-is-worker? w)
-                            (not (memv 57 (sc2-unit-buff-ids w)))))
-                     self-units)
-             <
-             #:key sc2-unit-tag))
-     (define mineral-fields
-       (filter (lambda (m)
-                 (and (sc2-unit-is-mineral-field? m)
-                      (= (sc2-unit-display-type m) 1)
-                      (not (eq? (sc2-id->unit-symbol (sc2-unit-unit-type m)) 'mineral-field-450))
-                      (let ([mc (sc2-unit-mineral-contents m)])
-                        (or (= mc 0) (>= mc 500)))))
-               neutral-units))
-     (cond
-       [(or (null? townhalls) (null? workers) (> (length workers) 16) (null? mineral-fields))
-        '()]
-       [else
-        (define th0 (first townhalls))
-        (define-values (near-mins far-mins base-mins)
-          (classify-townhall-mineral-patches th0 mineral-fields 11.5 8))
-        (cond
-          [(null? base-mins) '()]
-          [else
-           (define n (length workers))
-           (define n-mins (length base-mins))
-           (define near-cnt (length near-mins))
-           ;; Build `n` target slots: 1st Near -> 1st Far -> 2nd Near -> 2nd Far
-           ;; For 12 workers on 8 patches: 4 Near Patches x2 (8) + 4 Far Patches x1 (4).
-           (define slots-list
-             (cond
-               [(<= n n-mins)
-                (take base-mins n)]
-               [else
-                (define extra (- n n-mins))
-                (define near-extra (min near-cnt extra))
-                (define far-extra (- extra near-extra))
-                (append base-mins
-                        (take near-mins near-extra)
-                        (if (and (> far-extra 0) (pair? far-mins))
-                            (for/list ([k (in-range far-extra)])
-                              (list-ref far-mins (modulo k (length far-mins))))
-                            '()))]))
-           (define workers-vec (list->vector workers))
-           (define slots-vec (list->vector slots-list))
-           (define dist-mat (make-vector (* n n) 0.0))
-           (for* ([i (in-range n)]
-                  [j (in-range n)])
-             (define wp (sc2-unit-pos (vector-ref workers-vec i)))
-             (define mp (sc2-unit-pos (vector-ref slots-vec j)))
-             (vector-set! dist-mat (+ (* i n) j)
-                          (pt-dist (sc2-point3d-x wp) (sc2-point3d-y wp)
-                                   (sc2-point3d-x mp) (sc2-point3d-y mp))))
-           (define (d-ref i j) (vector-ref dist-mat (+ (* i n) j)))
-           (define assign-vec (make-vector n 0))
-           (cond
-             [(<= n 14)
-              ;; Exact O(n * 2^n) bitmask DP (4,096 states for n=12, < 0.1ms)
-              (define (popcount m)
-                (let lp ([x m] [c 0])
-                  (if (zero? x) c (lp (bitwise-and x (sub1 x)) (add1 c)))))
-              (define num-masks (arithmetic-shift 1 n))
-              (define dp (make-vector num-masks +inf.0))
-              (define choice (make-vector num-masks -1))
-              (vector-set! dp 0 0.0)
-              (for ([mask (in-range 0 (sub1 num-masks))])
-                (define cur-c (vector-ref dp mask))
-                (when (< cur-c +inf.0)
-                  (define w-idx (popcount mask))
-                  (for ([j (in-range n)]
-                        #:when (not (bitwise-bit-set? mask j)))
-                    (define nxt (bitwise-ior mask (arithmetic-shift 1 j)))
-                    (define cand (+ cur-c (d-ref w-idx j)))
-                    (when (< cand (vector-ref dp nxt))
-                      (vector-set! dp nxt cand)
-                      (vector-set! choice nxt j)))))
-              (let bt ([w-idx (sub1 n)]
-                       [mask (sub1 num-masks)])
-                (when (>= w-idx 0)
-                  (define j (max 0 (vector-ref choice mask)))
-                  (vector-set! assign-vec w-idx j)
-                  (bt (sub1 w-idx) (bitwise-xor mask (arithmetic-shift 1 j)))))]
-             [else
-              ;; Greedy closest-pair + 2-opt swap refinement for n = 15..16
-              (define used-s (make-vector n #f))
-              (for ([i (in-range n)])
-                (define best-j 0)
-                (define best-d +inf.0)
-                (for ([j (in-range n)]
-                      #:when (not (vector-ref used-s j)))
-                  (when (< (d-ref i j) best-d)
-                    (set! best-d (d-ref i j))
-                    (set! best-j j)))
-                (vector-set! used-s best-j #t)
-                (vector-set! assign-vec i best-j))
-              (let opt-lp ([iter 0])
-                (when (< iter 24)
-                  (define improved? #f)
-                  (for* ([i (in-range n)]
-                         [k (in-range (add1 i) n)])
-                    (define ji (vector-ref assign-vec i))
-                    (define jk (vector-ref assign-vec k))
-                    (when (< (+ (d-ref i jk) (d-ref k ji) 1e-9)
-                             (+ (d-ref i ji) (d-ref k jk)))
-                      (vector-set! assign-vec i jk)
-                      (vector-set! assign-vec k ji)
-                      (set! improved? #t)))
-                  (when improved? (opt-lp (add1 iter)))))])
-           ;; Coalesce assigned workers per target mineral patch tag (<= 8 commands)
-           (define by-patch (make-hasheqv))
-           (for ([i (in-range n)])
-             (define wtag (sc2-unit-tag (vector-ref workers-vec i)))
-             (define ptag (sc2-unit-tag (vector-ref slots-vec (vector-ref assign-vec i))))
-             (hash-set! SC2-WORKER-PATCH-ASSIGNMENT wtag ptag)
-             (hash-set! by-patch ptag (cons wtag (hash-ref by-patch ptag '()))))
-           (filter-map
-            (lambda (m)
-              (define ptag (sc2-unit-tag m))
-              (define wtags (reverse (hash-ref by-patch ptag '())))
-              (and (pair? wtags)
-                   (mark-urgent-survival-cmd!
-                    (sc2-raw-unit-command 3666 #f ptag wtags #f))))
-            base-mins)])])]))
-
-(define compute-initial-worker-split-commands frame0-pro-worker-split-commands)
-
 (define SC2-DEFAULT-WORKER-SAT-STATE (make-worker-sat-state))
 ;; Legacy compatibility aliases backed directly by `SC2-DEFAULT-WORKER-SAT-STATE`
 (define SC2-GAS-PULL-HYSTERESIS-LATCH
@@ -10422,12 +10344,8 @@
     (reset-macro-policy-latch! SC2-MACRO-POLICY-LATCH)
     (reset-sc2-nexus-recharge-cooldown!)
     (hash-clear! SC2-SUPPLY-DROP-USED-DEPOTS))
-  (when (> (- cur-loop prev-sat-loop) 64)
+  (when (> (- cur-loop prev-sat-loop) 64) ; physics: 64f (~2.86s) stale latch expiry
     (set-box! SC2-HEAVY-WORKER-RUSH-LATCH #f))
-  (when (< cur-loop (unbox SC2-WORKER-ASSIGN-LAST-LOOP))
-    (hash-clear! SC2-WORKER-PATCH-ASSIGNMENT)
-    (hash-clear! SC2-WORKER-ANTIBOUNCE-COOLDOWN))
-  (set-box! SC2-WORKER-ASSIGN-LAST-LOOP cur-loop)
 
   (define pc (sc2-observation-player-common obs))
   (define cur-min (sc2-player-common-minerals pc))
@@ -10886,70 +10804,13 @@
          (set! cmds (cons (sc2-raw-unit-command 3690 #f tgt tags #f) cmds))]
         [(harvest-gather)
          (for ([wt (in-list tags)])
-           (set-add! commanded-this-frame wt)
-           (when (hash-has-key? owned-min-by-tag tgt)
-             (hash-set! SC2-WORKER-PATCH-ASSIGNMENT wt tgt)))
+           (set-add! commanded-this-frame wt))
          (define fog-pt (hash-ref fog-mineral-pos-by-tag tgt #f))
          (define raw-c
            (if fog-pt
-               (sc2-raw-unit-command 16 (sc2-point2d (car fog-pt) (cdr fog-pt)) 0 tags #f)
-               (sc2-raw-unit-command 3666 #f tgt tags #f)))
+               (sc2-raw-unit-command 16 (sc2-point2d (car fog-pt) (cdr fog-pt)) 0 tags #f) ; physics: 16 MOVE to fog mineral
+               (sc2-raw-unit-command 3666 #f tgt tags #f))) ; physics: 3666 HARVEST_GATHER
          (set! cmds (cons (if urg? (mark-macro-econ-cmd! raw-c) raw-c) cmds))])))
-
-  ;; 1b. Opening Anti-Bounce Close-Patch Lock (`cur-loop <= 336`):
-  ;;     Preserves Frame-0 close-patch pairing assigned by `frame0-pro-worker-split-commands`.
-  (when (and (not heavy-worker-rush-at-base?) (> cur-loop 4) (<= cur-loop 336) (pair? owned-base-minerals))
-    (define min-th-dist
-      (for/hasheqv ([m (in-list owned-base-minerals)])
-        (define mp (sc2-unit-pos m))
-        (define mx (sc2-point3d-x mp))
-        (define my (sc2-point3d-y mp))
-        (define th-d
-          (if (null? ready-townhalls)
-              0.0
-              (for/fold ([best +inf.0]) ([th (in-list ready-townhalls)])
-                (define tp (sc2-unit-pos th))
-                (min best (pt-dist (sc2-point3d-x tp) (sc2-point3d-y tp) mx my)))))
-        (values (sc2-unit-tag m) th-d)))
-    (define patch-worker-counts (make-hasheqv))
-    (for ([w (in-list workers)])
-      (define wtag (sc2-unit-tag w))
-      (define ord-tgt
-        (for/first ([o (in-list (sc2-unit-orders w))]
-                    #:when (and (memv (sc2-unit-order-ability-id o) '(166 295 298 1183 3666))
-                                (hash-has-key? owned-min-by-tag (sc2-unit-order-target-unit-tag o))))
-          (sc2-unit-order-target-unit-tag o)))
-      (define eff-tgt
-        (or ord-tgt
-            (let ([a (hash-ref SC2-WORKER-PATCH-ASSIGNMENT wtag #f)])
-              (and a (hash-has-key? owned-min-by-tag a) a))))
-      (when eff-tgt
-        (hash-set! patch-worker-counts eff-tgt (add1 (hash-ref patch-worker-counts eff-tgt 0)))))
-    (for ([w (in-list workers)]
-          #:when (let ([wtag (sc2-unit-tag w)])
-                   (and (not (set-member? commanded-this-frame wtag))
-                        (not (worker-carrying-cargo? w))
-                        (>= cur-loop (hash-ref SC2-WORKER-ANTIBOUNCE-COOLDOWN wtag 0)))))
-      (define wtag (sc2-unit-tag w))
-      (define assigned-ptag (hash-ref SC2-WORKER-PATCH-ASSIGNMENT wtag #f))
-      (when (and assigned-ptag (hash-has-key? owned-min-by-tag assigned-ptag))
-        (define active-tgt
-          (for/first ([o (in-list (sc2-unit-orders w))]
-                      #:when (memv (sc2-unit-order-ability-id o) '(166 295 298 1183 3666)))
-            (sc2-unit-order-target-unit-tag o)))
-        (when (and active-tgt
-                   (> active-tgt 0)
-                   (not (= active-tgt assigned-ptag))
-                   (hash-has-key? owned-min-by-tag active-tgt)
-                   (or (< (hash-ref min-th-dist assigned-ptag 999.0)
-                          (- (hash-ref min-th-dist active-tgt 0.0) 0.25))
-                       (> (hash-ref patch-worker-counts active-tgt 0) 2)))
-          (hash-set! SC2-WORKER-ANTIBOUNCE-COOLDOWN wtag (+ cur-loop 12))
-          (set-add! commanded-this-frame wtag)
-          (set! cmds
-                (cons (mark-urgent-survival-cmd!
-                       (sc2-raw-unit-command 3666 #f assigned-ptag (list wtag) #f))
-                      cmds))))))
 
   ;; 6. Phase 2 (`#1662`): Thin Tier-P1 Macro-Energy Wire Safety Net delegating ALL Terran MULE
   ;;    vs Scan and Protoss Early ChronoBoost vs Energy Recharge policy to
@@ -11448,6 +11309,8 @@
                            (and (>= (sc2-point3d-x p) 0.0) (<= (sc2-point3d-x p) (car ms))
                                 (>= (sc2-point3d-y p) 0.0) (<= (sc2-point3d-y p) (cdr ms)))))))
                cached-gi))))
+  (define step-wire-bounds (compute-live-playable-coord-bounds game-info))
+  (set-box! SC2-WIRE-PLAYABLE-BOUNDS-BOX step-wire-bounds)
   (let ([prev-wire-loop (unbox SC2-WIRE-LAST-LOOP-BOX)])
     (when (and (>= prev-wire-loop 0)
                (or (< cur-loop prev-wire-loop)
@@ -12949,9 +12812,9 @@
     (define wy (sc2-point3d-y wp))
     (define ord-tgt
       (for/first ([o (in-list (sc2-unit-orders w))]
-                  #:when (memv (sc2-unit-order-ability-id o) '(166 295 298 1183 3666)))
+                  #:when (memv (sc2-unit-order-ability-id o) '(166 295 298 1183 3666))) ; physics: LotV gather abilities
         (sc2-unit-order-target-unit-tag o)))
-    (define eff-tgt (or ord-tgt (hash-ref SC2-WORKER-PATCH-ASSIGNMENT wtag #f)))
+    (define eff-tgt ord-tgt)
     (cond
       [(and eff-tgt (hash-ref step-patch-role-ht eff-tgt #f))
        => values]
@@ -13568,7 +13431,8 @@
                    [raw-tpos (sc2-raw-unit-command-target-pos cmd)]
                    [raw-ttag (sc2-raw-unit-command-target-unit-tag cmd)]
                    [untargetable-pt (and (= ab 23) (> raw-ttag 0) (untargetable-attack-target-pt raw-ttag))]
-                   [eff-tpos (if untargetable-pt untargetable-pt raw-tpos)]
+                   [eff-tpos0 (if untargetable-pt untargetable-pt raw-tpos)]
+                   [eff-tpos (clamp-sc2-point2d-to-bounds eff-tpos0 ab step-wire-bounds)]
                    [eff-ttag (if untargetable-pt 0 raw-ttag)]
                    [tags (sc2-raw-unit-command-unit-tags cmd)]
                    [filtered
@@ -13584,6 +13448,7 @@
               (cond
                 [(null? filtered) #f]
                 [(and (not untargetable-pt)
+                      (eq? eff-tpos raw-tpos)
                       (or (eq? filtered tags) (= (length filtered) (length tags))))
                  cmd]
                 [else
@@ -14408,22 +14273,17 @@
       (emit! cam-cmd)))
 
   ;; Partition actions so that:
-  ;;   1. Emergency/macro structure builds, cancels, and bunker-loads execute FIRST (W12-P0-3-wire:
-  ;;      STRICTLY before `pull-workers-attack` / `worker-drill-stack-attack` / `mineral-walk`, so an
-  ;;      active 12-Pool worker pull NEVER starves an emergency Pylon/SupplyDepot/Bunker/Battery/Spine
-  ;;      of a builder worker while leaving all remaining N-1 workers free to fight!),
+  ;;   1. Emergency/macro structure builds, cancels, and bunker-loads execute FIRST
+  ;;      (strictly before `pull-workers-attack`, so an active worker pull never starves
+  ;;      an emergency Pylon/SupplyDepot/Bunker/Battery/Spine of a builder worker),
   ;;   2. Worker defense pulls, harass, and priority tactical actions execute second,
-  ;;   3. Morphs and standard production, upgrade, micro, and spatial maneuvers execute third,
+  ;;   3. Morphs and standard production, upgrade, and micro orders execute third,
   ;;   4. Post-combat recon/patrol executes fourth, and routine harvest executes last.
-  ;; W16-P1-2-wire: Sub-order `build-priority-action?` so urgent control (`cancel`/`bunker-load`),
-  ;; supply (`pylon`/`supply-depot`), TownHalls (`expand`), and core production (`barracks`/`gateway`/
-  ;; `factory`/`starport`/`spawning-pool`) ALWAYS claim the 2-RPC/step placement budget ahead of
-  ;; secondary structures (`bunker`/`engineering-bay`/`missile-turret`/addons/tech buildings).
   (define (build-urgent-control-action? a)
     (and (pair? a)
          (memq (car a)
                '(cancel cancel-building salvage salvage-bunker bunker-load
-                 resume-halted-building push-probe-with-building))))
+                 resume-halted-building))))
   (define (build-core-macro-action? a)
     (and (pair? a)
          (or (eq? (car a) 'expand)
@@ -14435,16 +14295,13 @@
                                 command-center nexus hatchery
                                 orbital-command planetary-fortress lair hive
                                 barracks gateway factory starport spawning-pool))
-                        ;; L47-P0-3a + L48-P0-3a: First Cybernetics Core, Robotics Bay, & Spire (`cnt = 0`)
-                        ;; are core macro tech gates — promote them into core-macro priority so secondary
-                        ;; structures & combat/worker-pull orders never starve their placement!
                         (and (memq bsym '(cybernetics-core robotics-bay spire))
                              (null? (hash-ref self-units-by-sym bsym '())))))))))
   (define (build-priority-action? a)
     (and (pair? a)
          (memq (car a)
                '(build build-nydus-worm expand resume-halted-building
-                 push-probe-with-building cancel cancel-building salvage salvage-bunker bunker-load))))
+                 cancel cancel-building salvage salvage-bunker bunker-load))))
   (define (build-secondary-action? a)
     (and (build-priority-action? a)
          (not (build-urgent-control-action? a))
@@ -14457,7 +14314,7 @@
                  overlord-scout
                  mineral-harass worker-harass
                  burrow-block clear-expansion-block
-                 pull-workers-attack worker-drill-stack-attack mineral-walk))))
+                 pull-workers-attack))))
   (define (morph-action? a)
     (and (pair? a) (eq? (car a) 'morph)))
   ;; W6-TAC-4-wire / W8-P0-4-wire: Expansion patrol, cross-map scouting, harass, and deception spells
@@ -15710,14 +15567,18 @@
                             [(not (= (second a) (second b))) (< (second a) (second b))]
                             [(not (= (third a) (third b))) (< (third a) (third b))]
                             [else (< (fourth a) (fourth b))]))))))
+              (define clamped-th-anchors
+                (for/list ([tp (in-list th-anchors)])
+                  (cons (max (- fx 10.0) (min (+ fx 10.0) (car tp))) ; physics: clamp anchor within +-10t X of facility
+                        (max (- fy 8.0) (min (+ fy 8.0) (cdr tp)))))) ; physics: clamp anchor within +-8t Y of facility
               (define reloc-anchors
-                (remove-duplicates (append (list (cons fx fy)) th-anchors (list (cons home-x home-y)))))
+                (remove-duplicates (cons (cons fx fy) clamped-th-anchors)))
               (define bud-before (unbox step-placement-rpc-budget))
-              (define pt
+              (define raw-pt
                 (find-verified-building-placement ws-conn base-fac-ab fx fy (remq fac0 units)
-                                                  #:min-spacing 2.0
-                                                  #:max-radius 18.0
-                                                  #:step 1.0
+                                                  #:min-spacing 2.0 ; physics: 2.0t clearance
+                                                  #:max-radius 14.0 ; physics: 14.0t covers full 11x9 viewport box
+                                                  #:step 1.0 ; physics: 1.0t tile step
                                                   #:extra-reserved-points step-reserved-build-pts
                                                   #:anchor-points reloc-anchors
                                                   #:reserved-aabbs reserved-aabbs
@@ -15728,7 +15589,12 @@
                                                   #:cur-loop cur-loop
                                                   #:require-addon-clear? #t
                                                   #:creep-grid step-creep-grid))
-              (values base-fac-ab pt (and (not pt) (<= bud-before 0))))
+              (define pt
+                (and (sc2-point2d? raw-pt)
+                     (<= (abs (- (sc2-point2d-x raw-pt) fx)) 11.0) ; physics: dx <= 11.0t inside 28x22 viewport
+                     (<= (abs (- (sc2-point2d-y raw-pt) fy)) 9.0) ; physics: dy <= 9.0t inside 28x22 viewport
+                     raw-pt))
+              (values base-fac-ab pt (and (not raw-pt) (<= bud-before 0))))
             (define (mark-addon-tag-backoff! fac0)
               (when (> cur-loop 0)
                 (hash-set! SC2-ADDON-SLOT-BLOCKED-CACHE (fac-addon-block-key fac0) cur-loop)
@@ -18419,116 +18285,6 @@
               (when (not (null? tag-list))
                 (emit! (sc2-raw-unit-command 23 fallback-pt 0 tag-list #f)))))])]
 
-      [(list 'mineral-walk uid patch-id raw-x raw-y)
-       (define tx (scale-bot-coord-to-world raw-x home-x))
-       (define ty (scale-bot-coord-to-world raw-y home-y))
-       (define (worker-already-harvesting-near? wt ptag)
-         (define wu (hash-ref self-unit-by-tag wt #f))
-         (and wu
-              (let* ([wp (sc2-unit-pos wu)]
-                     [wx (sc2-point3d-x wp)]
-                     [wy (sc2-point3d-y wp)]
-                     [m-u (for/first ([m (in-list mineral-fields)]
-                                      #:when (= (sc2-unit-tag m) ptag))
-                            m)]
-                     [px (if m-u (sc2-point3d-x (sc2-unit-pos m-u)) tx)]
-                     [py (if m-u (sc2-point3d-y (sc2-unit-pos m-u)) ty)])
-                (and (<= (pt-dist wx wy px py) 9.0)
-                     (ormap (lambda (o)
-                              (memv (sc2-unit-order-ability-id o)
-                                    '(166 167 295 296 298 299 1183 1184 3666 3667)))
-                            (sc2-unit-orders wu))))))
-       (define wlist (valid-non-builder-worker-tags uid))
-       (when (not (null? wlist))
-         (for ([wt (in-list wlist)])
-           (record-worker-used! wt)
-           (set-add! commanded-combat-tags wt))
-         (cond
-           [(and (exact-integer? patch-id) (> patch-id 0))
-            (define need-cmd
-              (filter (lambda (wt)
-                        (and (not (unit-already-executing-order? wt 3666 #f patch-id))
-                             (not (worker-already-harvesting-near? wt patch-id))))
-                      wlist))
-            (when (not (null? need-cmd))
-              (emit! (mark-urgent-survival-cmd!
-                      (sc2-raw-unit-command 3666 #f patch-id need-cmd #f))))]
-           [else
-            (define target-pt (sc2-point2d tx ty))
-            (define need-cmd
-              (filter (lambda (wt)
-                        (not (unit-already-executing-order? wt 16 target-pt 0)))
-                      wlist))
-            (when (not (null? need-cmd))
-              (emit! (mark-urgent-survival-cmd!
-                      (sc2-raw-unit-command 16 target-pt 0 need-cmd #f))))]))]
-
-      [(list 'mineral-walk uid raw-x raw-y)
-       (define tx (scale-bot-coord-to-world raw-x home-x))
-       (define ty (scale-bot-coord-to-world raw-y home-y))
-       (define best-min-tag
-         (cond
-           [(not (null? mineral-fields))
-            (sc2-unit-tag
-             (argmin (lambda (m)
-                       (define mp (sc2-unit-pos m))
-                       (pt-dist tx ty (sc2-point3d-x mp) (sc2-point3d-y mp)))
-                     mineral-fields))]
-           [(not (null? hash-mineral-patches))
-            (hash-ref
-             (argmin (lambda (m)
-                       (pt-dist tx ty
-                                (exact->inexact (hash-ref m 'x home-x))
-                                (exact->inexact (hash-ref m 'y home-y))))
-                     hash-mineral-patches)
-             'id 0)]
-           [else 0]))
-       (define (worker-already-harvesting-near? wt ptag)
-         (define wu (hash-ref self-unit-by-tag wt #f))
-         (and wu
-              (let* ([wp (sc2-unit-pos wu)]
-                     [wx (sc2-point3d-x wp)]
-                     [wy (sc2-point3d-y wp)]
-                     [m-u (for/first ([m (in-list mineral-fields)]
-                                      #:when (= (sc2-unit-tag m) ptag))
-                            m)]
-                     [px (if m-u (sc2-point3d-x (sc2-unit-pos m-u)) tx)]
-                     [py (if m-u (sc2-point3d-y (sc2-unit-pos m-u)) ty)])
-                (and (<= (pt-dist wx wy px py) 9.0)
-                     (ormap (lambda (o)
-                              (memv (sc2-unit-order-ability-id o)
-                                    '(166 167 295 296 298 299 1183 1184 3666 3667)))
-                            (sc2-unit-orders wu))))))
-       (cond
-         [(> best-min-tag 0)
-          (define wlist (valid-non-builder-worker-tags uid))
-          (when (not (null? wlist))
-            (for ([wt (in-list wlist)])
-              (record-worker-used! wt)
-              (set-add! commanded-combat-tags wt))
-            (define need-cmd
-              (filter (lambda (wt)
-                        (and (not (unit-already-executing-order? wt 3666 #f best-min-tag))
-                             (not (worker-already-harvesting-near? wt best-min-tag))))
-                      wlist))
-            (when (not (null? need-cmd))
-              (emit! (mark-urgent-survival-cmd!
-                      (sc2-raw-unit-command 3666 #f best-min-tag need-cmd #f)))))]
-         [else
-          (define target-pt (sc2-point2d tx ty))
-          (define wlist (valid-non-builder-worker-tags uid))
-          (when (not (null? wlist))
-            (for ([wt (in-list wlist)])
-              (record-worker-used! wt)
-              (set-add! commanded-combat-tags wt))
-            (define need-cmd
-              (filter (lambda (wt)
-                        (not (unit-already-executing-order? wt 16 target-pt 0)))
-                      wlist))
-            (when (not (null? need-cmd))
-              (emit! (mark-urgent-survival-cmd!
-                      (sc2-raw-unit-command 16 target-pt 0 need-cmd #f)))))])]
-
       [(list (or 'move 'kite 'retreat 'worker-harass 'multi-prong-drop) uid raw-x raw-y)
        (define tx (scale-bot-coord-to-world raw-x home-x))
        (define ty (scale-bot-coord-to-world raw-y home-y))
@@ -18819,37 +18575,6 @@
                  (sc2-point2d (scale-bot-coord-to-world raw-x home-x)
                               (scale-bot-coord-to-world raw-y home-y))
                  0 (list uid) #f)))]
-
-      [(list 'push-probe-with-building pid bldg-sym raw-wx raw-wy raw-sx raw-sy)
-       (when (and (exact-integer? pid) (> pid 0)
-                  (real? raw-wx) (real? raw-wy) (real? raw-sx) (real? raw-sy))
-         (define norm (normalize-sc2-name->symbol bldg-sym))
-         (define ab-id (or (build-symbol->ability-id norm) 881))
-         (define wx (scale-bot-coord-to-world raw-wx home-x))
-         (define wy (scale-bot-coord-to-world raw-wy home-y))
-         (define sx (scale-bot-coord-to-world raw-sx home-x))
-         (define sy (scale-bot-coord-to-world raw-sy home-y))
-         (define u (hash-ref self-unit-by-tag pid #f))
-         (unless (or (set-member? used-worker-tags pid)
-                     (set-member? builder-worker-tags pid)
-                     (and u (worker-has-build-order? u cur-loop self-structures)))
-           (record-worker-used! pid)
-           (set-add! builder-worker-tags pid)
-           (record-step-built-structure! norm)
-           (define bpt (sc2-point2d wx wy))
-           (reserve-step-build-pt! bpt ab-id)
-           (define d-bldg
-             (if u
-                 (let ([up (sc2-unit-pos u)])
-                   (pt-dist wx wy (sc2-point3d-x up) (sc2-point3d-y up)))
-                 0.0))
-           (cond
-             [(< d-bldg 1.5)
-              (emit! (mark-urgent-survival-cmd!
-                      (sc2-raw-unit-command 16 (sc2-point2d sx sy) 0 (list pid) #f)))
-              (emit! (sc2-raw-unit-command ab-id bpt 0 (list pid) #t))]
-             [else
-              (emit! (sc2-raw-unit-command ab-id bpt 0 (list pid) #f))])))]
 
       ;; 7. Queen Inject Larva: `(inject-larva <queen-id> <hatch-id>)`
       [(list 'inject-larva queen-id hatch-id)
@@ -19645,99 +19370,7 @@
            (emit! (mark-urgent-survival-cmd!
                    (sc2-raw-unit-command 23 target-pt 0 need-cmd #f)))))]
 
-      [(list 'worker-drill-stack-attack worker-ids patch-id target-id raw-x raw-y)
-       (define tx (scale-bot-coord-to-world raw-x home-x))
-       (define ty (scale-bot-coord-to-world raw-y home-y))
-       (define wlist
-         (filter (lambda (t)
-                   (and (not (set-member? commanded-combat-tags t))
-                        (not (set-member? used-producer-tags t))))
-                 (valid-non-builder-worker-tags worker-ids)))
-       (when (not (null? wlist))
-         (define eff-patch-id
-           (cond
-             [(and (exact-integer? patch-id) (> patch-id 0))
-              (if (and (not (null? mineral-fields))
-                       (not (ormap (lambda (m) (= (sc2-unit-tag m) patch-id)) mineral-fields)))
-                  (sc2-unit-tag
-                   (argmin (lambda (m)
-                             (define mp (sc2-unit-pos m))
-                             (pt-dist tx ty (sc2-point3d-x mp) (sc2-point3d-y mp)))
-                           mineral-fields))
-                  patch-id)]
-             [else 0]))
-         (define patch-u
-           (and (> eff-patch-id 0)
-                (for/first ([m (in-list mineral-fields)]
-                            #:when (= (sc2-unit-tag m) eff-patch-id))
-                  m)))
-         (define-values (px py patch-known?)
-           (if patch-u
-               (let ([pp (sc2-unit-pos patch-u)])
-                 (values (sc2-point3d-x pp) (sc2-point3d-y pp) #t))
-               (values tx ty #f)))
-         ;; Never mineral-walk workers when enemy stack is near TownHall / far from `drill-patch-id`!
-         (define target-near-patch?
-           (or (not patch-known?)
-               (<= (pt-dist tx ty px py) 4.0)))
-         (define enemy-combat-pts
-           (for/list ([eu (in-list enemy-units)]
-                      #:when (not (sc2-unit-is-structure? eu)))
-             (define ep (sc2-unit-pos eu))
-             (cons (sc2-point3d-x ep) (sc2-point3d-y ep))))
-         (define drill-wids '())
-         (define strike-wids '())
-         (for ([wid (in-list wlist)])
-           (record-worker-used! wid)
-           (set-add! commanded-combat-tags wid)
-           (define-values (wx wy)
-             (cond
-               [(hash-ref self-unit-by-tag wid #f)
-                => (lambda (u)
-                     (define p (sc2-unit-pos u))
-                     (values (sc2-point3d-x p) (sc2-point3d-y p)))]
-               [(hash-ref hash-ally-by-id wid #f)
-                => (lambda (u)
-                     (values (exact->inexact (hash-ref u 'x home-x))
-                             (exact->inexact (hash-ref u 'y home-y))))]
-               [else (values home-x home-y)]))
-           (define worker-near-patch?
-             (or (not patch-known?)
-                 (<= (pt-dist wx wy px py) 6.5)))
-           (define in-melee-range?
-             (or (<= (pt-dist wx wy tx ty) 2.0)
-                 (for/or ([ep (in-list enemy-combat-pts)])
-                   (<= (pt-dist wx wy (car ep) (cdr ep)) 2.0))))
-           (if (and (> eff-patch-id 0)
-                    target-near-patch?
-                    worker-near-patch?
-                    (not in-melee-range?)
-                    (> (pt-dist wx wy tx ty) 2.0))
-               (set! drill-wids (cons wid drill-wids))
-               (set! strike-wids (cons wid strike-wids))))
-         (define need-drill
-           (filter (lambda (wid)
-                     (not (unit-already-executing-order? wid 3666 #f eff-patch-id)))
-                   (reverse drill-wids)))
-         (when (not (null? need-drill))
-           (emit! (mark-urgent-survival-cmd!
-                   (sc2-raw-unit-command 3666 #f eff-patch-id need-drill #f))))
-         (define valid-unit-tgt?
-           (and (exact-integer? target-id)
-                (> target-id 0)
-                (or (not enforce-live-enemy-tag-filter?)
-                    (set-member? live-visible-enemy-tags target-id))))
-         (define eff-tgt-id (if valid-unit-tgt? target-id 0))
-         (define target-pt (if valid-unit-tgt? #f (sc2-point2d tx ty)))
-         (define need-strike
-           (filter (lambda (wid)
-                     (not (unit-already-executing-order? wid 23 target-pt eff-tgt-id)))
-                   (reverse strike-wids)))
-         (when (not (null? need-strike))
-           (emit! (mark-urgent-survival-cmd!
-                   (sc2-raw-unit-command 23 target-pt eff-tgt-id need-strike #f)))))]
-
-      ;; L59-W1/P2: Generic `(harvest wid tid)` — routes cleanly to gas or mineral `HARVEST_GATHER (3666)`
+      ;; Generic `(harvest wid tid)`: routes cleanly to gas or mineral `HARVEST_GATHER (3666)`
       ;; and reserves workers already excavating a thin mineral wall (`<= 150M`) without re-issuing `3666`!
       [(list 'harvest wid tid)
        (define is-gas-tgt?
@@ -19979,67 +19612,29 @@
                            (exact->inexact (hash-ref uh 'y ey))
                            (exact->inexact (hash-ref uh 'hp 40.0)))]
                [else (values ex ey 40.0)]))
-           ;; Find enemy mineral patch near enemy base for pro mineral-walk worker phasing & mining disruption
-           (define enemy-min-patch
-             (and (not (null? mineral-fields))
-                  (let ([near-mins
-                         (filter (lambda (m)
-                                   (define mp (sc2-unit-pos m))
-                                   (<= (pt-dist ex ey (sc2-point3d-x mp) (sc2-point3d-y mp)) 18.0))
-                                 mineral-fields)])
-                    (and (not (null? near-mins))
-                         (argmax (lambda (m)
-                                   (define mp (sc2-unit-pos m))
-                                   (pt-dist wx wy (sc2-point3d-x mp) (sc2-point3d-y mp)))
-                                 near-mins)))))
-           ;; Find exposed enemy buildingSCV / worker near enemy base
            (define exposed-enemy-worker
              (for/first ([e (in-list enemy-units)]
                          #:when (and (sc2-unit-is-worker? e)
                                      (let ([ep (sc2-unit-pos e)])
-                                       (<= (pt-dist wx wy (sc2-point3d-x ep) (sc2-point3d-y ep)) 8.0))))
+                                       (<= (pt-dist wx wy (sc2-point3d-x ep) (sc2-point3d-y ep)) 8.0)))) ; physics: 8.0t scout poke radius
                e))
-           (define home-min-patch
-             (and (not (null? mineral-fields))
-                  (let ([h-mins
-                         (filter (lambda (m)
-                                   (define mp (sc2-unit-pos m))
-                                   (<= (pt-dist home-x home-y (sc2-point3d-x mp) (sc2-point3d-y mp)) 12.0))
-                                 mineral-fields)])
-                    (and (not (null? h-mins))
-                         (argmin (lambda (m)
-                                   (define mp (sc2-unit-pos m))
-                                   (pt-dist home-x home-y (sc2-point3d-x mp) (sc2-point3d-y mp)))
-                                 h-mins)))))
            (when (or (not already-used-nonbuilder?)
-                     (< whp 25.0)
-                     exposed-enemy-worker
-                     (and enemy-min-patch (<= (pt-dist wx wy ex ey) 22.0)))
+                     (< whp 25.0) ; physics: < 25 HP low-health scout retreat threshold
+                     exposed-enemy-worker)
              (record-worker-used! wid)
              (cond
-               ;; Low HP scout (< 25 HP): mineral-walk HOME to our own mineral patch (never into enemy mineral line!)
+               ;; Fair-play (X5): retreat via standard Move (16), never 3666 mineral-walk phasing
                [(< whp 25.0)
-                (if home-min-patch
-                    (let ([hmtag (sc2-unit-tag home-min-patch)])
-                      (unless (unit-already-executing-order? wid 3666 #f hmtag)
-                        (emit! (sc2-raw-unit-command 3666 #f hmtag (list wid) #f))))
-                    (let ([hpt (sc2-point2d home-x home-y)])
-                      (unless (unit-already-executing-order? wid 16 hpt 0)
-                        (emit! (sc2-raw-unit-command 16 hpt 0 (list wid) #f)))))]
-               ;; Otherwise if an exposed enemy worker/builder is within 8 tiles and our scout is healthy, poke it!
+                (define hpt (sc2-point2d home-x home-y))
+                (unless (unit-already-executing-order? wid 16 hpt 0)
+                  (emit! (sc2-raw-unit-command 16 hpt 0 (list wid) #f)))]
                [exposed-enemy-worker
                 (define etag (sc2-unit-tag exposed-enemy-worker))
                 (unless (unit-already-executing-order? wid 23 #f etag)
                   (emit! (sc2-raw-unit-command 23 #f etag (list wid) #f)))]
-               ;; Otherwise if enemy mineral patch is visible, mineral-walk to disrupt mineral line!
-               [enemy-min-patch
-                (define mtag (sc2-unit-tag enemy-min-patch))
-                (unless (unit-already-executing-order? wid 3666 #f mtag)
-                  (emit! (sc2-raw-unit-command 3666 #f mtag (list wid) #f)))]
-               ;; Otherwise orbit between enemy main and enemy natural expansion
                [else
                 (define dest-pt
-                  (if (<= (pt-dist wx wy ex ey) 7.0)
+                  (if (<= (pt-dist wx wy ex ey) 7.0) ; physics: 7.0t waypoint arrival radius
                       (sc2-point2d exp-x exp-y)
                       (sc2-point2d ex ey)))
                 (unless (unit-already-executing-order? wid 16 dest-pt 0)
@@ -20157,7 +19752,6 @@
 
       [(list (or 'evacuate-workers-from-stasis-ward
                  'trigger-stasis-ward-single-unit
-                 'counter-enemy-worker-drill
                  'stasis-worker-stoppage-compensation
                  'return-workers-to-gather
                  'printf-high-ground-vision-probe
@@ -20182,9 +19776,8 @@
          (record-worker-used! fresh-scv)
          (emit! (sc2-raw-unit-command 1 #f bnk-id (list fresh-scv) #f)))]
 
-      ;; L48-W3: Mark resuming Terran builder SCV in `builder-worker-tags` + `commanded-combat-tags`
-      ;; AND promote to P0 urgent survival so same-frame `pull-workers-attack`/`mineral-walk`/
-      ;; `worker-drill-stack-attack` NEVER clobber a resuming Barracks/Depot/Bunker builder!
+      ;; Mark resuming Terran builder SCV in `builder-worker-tags` + `commanded-combat-tags`
+      ;; and promote to urgent survival so same-frame `pull-workers-attack` never clobbers a builder!
       [(list 'resume-halted-building scv-id bldg-id)
        (when (and (exact-integer? scv-id) (> scv-id 0)
                   (exact-integer? bldg-id) (> bldg-id 0))
@@ -21144,246 +20737,61 @@
       (unless (unit-already-executing-order? utag 16 clear-pt 0)
         (emit! (sc2-raw-unit-command 16 clear-pt 0 (list utag) #f)))))
 
-  ;; 12 & 12a: Delegated pre-translation to `lib/tactics/mode-and-stealth-safety.rkt` (`plan-mode-and-stealth-safety!`).
-
-  (define idle-combat-units
-    (filter (lambda (u)
-              (and (null? (sc2-unit-orders u))
-                   (not (set-member? commanded-combat-tags (sc2-unit-tag u)))
-                   (not (memv (sc2-unit-unit-type u) '(32 500 503 694 733)))
-                   (not (unit-burrowed-non-attacker? u))
-                   (not (unit-weaponless-non-attacker? u))
-                   (not (unit-immobile-burrowed-or-sieged? u))
-                   (not (eq? (sc2-id->unit-symbol (sc2-unit-unit-type u)) 'queen))))
-            combat-units))
-  (when (and (>= cur-loop 6000) (null? enemy-units) sweep-context-active?)
-    (define-values (_tw _fw corner-wps-now)
-      (compute-endgame-sweep-plan default-eb-x default-eb-y))
-    (maybe-emit-corner-scan! corner-wps-now))
-  (when (not (null? idle-combat-units))
-    (define idle-tags (map sc2-unit-tag idle-combat-units))
-    (define aa-idle-combat-units
-      (filter unit-can-attack-air? idle-combat-units))
-    (define path-grid-bt
-      (and (sc2-game-info? eff-game-info)
-           (sc2-game-info-pathing-grid eff-game-info)))
-    (define (flying-over-unpathable-airspace? e)
-      (and (sc2-unit-is-flying e)
-           (sc2-image-grid? path-grid-bt)
-           (let* ([ep (sc2-unit-pos e)]
-                  [ix (inexact->exact (floor (sc2-point3d-x ep)))]
-                  [iy (inexact->exact (floor (sc2-point3d-y ep)))])
-             (= (sc2-grid-ref path-grid-bt ix iy) 0))))
-    ;; L34-P0-1: Exclude harmless non-combat scouts (`overlord`, `overseer`, `observer`,
-    ;; `changeling*`, `creep-tumor*`) from `base-threat`; NEVER select a flying threat when
-    ;; 0 AA-capable idle combat units exist; prefer grounded/pathable threats over flyers
-    ;; hovering in unpathable cliff-edge dead airspace!
-    (define base-threat-cands
-      (filter (lambda (e)
-                (and (not (unit-is-non-combat-base-scout? e))
-                     (or (not (sc2-unit-is-flying e))
-                         (pair? aa-idle-combat-units))
-                     (let ([ep (sc2-unit-pos e)])
-                       (ormap (lambda (th)
-                                (define tp (sc2-unit-pos th))
-                                (<= (pt-dist (sc2-point3d-x ep) (sc2-point3d-y ep)
-                                             (sc2-point3d-x tp) (sc2-point3d-y tp))
-                                    SC2-BASE-DEFENSE-RADIUS))
-                              townhalls))))
-              targetable-enemy-units))
-    (define base-threat
-      (and (pair? base-threat-cands)
-           (or (findf (lambda (e) (not (sc2-unit-is-flying e))) base-threat-cands)
-               (findf (lambda (e) (not (flying-over-unpathable-airspace? e))) base-threat-cands)
-               (first base-threat-cands))))
-    (define-values (att-x att-y)
-      (cond
-        [(not (null? targetable-enemy-units))
-         (define nearest-e
-           (argmin (lambda (e)
-                     (define ep (sc2-unit-pos e))
-                     (pt-dist home-x home-y (sc2-point3d-x ep) (sc2-point3d-y ep)))
-                   targetable-enemy-units))
-         (define ep (sc2-unit-pos nearest-e))
-         (values (sc2-point3d-x ep) (sc2-point3d-y ep))]
-        [sweep-context-active?
-         (define-values (top-wps _fw _cw)
-           (compute-endgame-sweep-plan default-eb-x default-eb-y))
-         (if (pair? top-wps)
-             (values (caar top-wps) (cdar top-wps))
-             (values default-eb-x default-eb-y))]
-        [else
-         (values default-eb-x default-eb-y)]))
-    (define-values (stage-x stage-y)
-      (compute-home-staging-point att-x att-y))
-    (define home-staged-combat
-      (filter (lambda (u)
-                (define up (sc2-unit-pos u))
-                (<= (pt-dist home-x home-y (sc2-point3d-x up) (sc2-point3d-y up)) 48.0))
-              combat-units))
-    (define home-staged-supply
-      (for/sum ([u (in-list home-staged-combat)])
-        (max 1 (sc2-supply-cost (sc2-id->unit-symbol (sc2-unit-unit-type u))))))
-    (define home-wave-ready?
-      (or (>= (length home-staged-combat) SC2-ATTACK-WAVE-MIN-COMBAT-UNITS)
-          (>= home-staged-supply 16)
-          (and (>= cur-loop 6000)
-               (null? enemy-units)
-               verified-endgame-map-state?
-               (>= (length home-staged-combat) 2))
-          (null? townhalls)))
-    ;; W9-TAC-1: Shared helper so NO idle rally fallback (`tactical-hold-posture?`, `can-push-or-sweep?`,
-    ;; or below-push-threshold `[else]`) EVER yanks a frontline unit within <= 16.0t of live enemy combat
-    ;; 40+ tiles backward to home staging!
-    (define idle-enemy-combat
-      (if (null? enemy-units) '() (filter sc2-unit-targetable-enemy-combat? enemy-units)))
-    (define (nearest-enemy-combat-within-16 u)
-      (and (pair? idle-enemy-combat)
-           (let* ([up (sc2-unit-pos u)]
-                  [ux (sc2-point3d-x up)]
-                  [uy (sc2-point3d-y up)])
-             (for/fold ([best-e #f] [best-d2 256.01] #:result best-e)
-                       ([e (in-list idle-enemy-combat)])
-               (define ep (sc2-unit-pos e))
-               (define dx (- ux (sc2-point3d-x ep)))
-               (define dy (- uy (sc2-point3d-y ep)))
-               (if (and (<= (abs dx) 16.0) (<= (abs dy) 16.0))
-                   (let ([d2 (+ (* dx dx) (* dy dy))])
-                     (if (< d2 best-d2) (values e d2) (values best-e best-d2)))
-                   (values best-e best-d2))))))
-    (define (emit-frontline-local-engage! fl-pairs)
-      (for ([p (in-list fl-pairs)])
-        (define fl-u (car p))
-        (define fl-sym (sc2-id->unit-symbol (sc2-unit-unit-type fl-u)))
-        (unless (or (memq fl-sym '(high-templar disruptor infestor viper raven medivac
-                                   warp-prism warp-prism-phasing observer overseer swarm-host))
-                    (weaponless-beam-off-oracle-tag? (sc2-unit-tag fl-u)))
-          (define fl-ep (sc2-unit-pos (cdr p)))
-          (emit! (sc2-raw-unit-command 23
-                                       (sc2-point2d (sc2-point3d-x fl-ep) (sc2-point3d-y fl-ep))
-                                       0 (list (sc2-unit-tag fl-u)) #f)))))
-    (set! suppress-auto-framing-cam? (not base-threat))
-    (cond
-      [base-threat
-       (define ep (sc2-unit-pos base-threat))
-       (define ex (sc2-point3d-x ep))
-       (define ey (sc2-point3d-y ep))
-       (define flying-bt? (sc2-unit-is-flying base-threat))
-       (define dead-air-bt? (flying-over-unpathable-airspace? base-threat))
-       (define dispatch-units
-         (cond
-           [(not flying-bt?) idle-combat-units]
-           [dead-air-bt?
-            ;; Over unpathable dead airspace: prefer flying AA; only send ground AA if close enough
-            ;; to engage from the cliff edge (<= 10.0t), never paralyzing distant ground armies!
-            (define fly-aa (filter sc2-unit-is-flying aa-idle-combat-units))
-            (if (pair? fly-aa)
-                fly-aa
-                (filter (lambda (u)
-                          (define up (sc2-unit-pos u))
-                          (<= (pt-dist ex ey (sc2-point3d-x up) (sc2-point3d-y up)) 10.0))
-                        aa-idle-combat-units))]
-           [else aa-idle-combat-units]))
-       (define dispatch-tags (map sc2-unit-tag dispatch-units))
-       (when (and (pair? dispatch-tags)
-                  (or (not dead-air-bt?)
-                      (wire-nonstack-allow?!
-                       (list 'base-threat-dead-air
-                             (inexact->exact (round (* 0.5 ex)))
-                             (inexact->exact (round (* 0.5 ey))))
-                       16)))
-         (define raw-bt-cmd (sc2-raw-unit-command 23 (sc2-point2d ex ey) 0 dispatch-tags #f))
-         (emit! (if dead-air-bt?
-                    raw-bt-cmd
-                    (mark-urgent-survival-cmd! raw-bt-cmd))))]
-      [tactical-hold-posture?
-       ;; Layer 3/4 hold / defend / suppress-attack posture: never scatter or push cross-map;
-       ;; cohesively rally any idle combat units (> 8 tiles from defensive hold point) to `(eff-hold-x, eff-hold-y)`.
-       (define-values (frontline-idle-pairs rally-idle-tags)
-         (for/fold ([fl '()] [rl '()] #:result (values (reverse fl) (reverse rl)))
-                   ([u (in-list idle-combat-units)])
-           (define near-enemy (nearest-enemy-combat-within-16 u))
-           (cond
-             [near-enemy (values (cons (cons u near-enemy) fl) rl)]
-             [(let ([up (sc2-unit-pos u)])
-                (> (pt-dist eff-hold-x eff-hold-y (sc2-point3d-x up) (sc2-point3d-y up)) 8.0))
-              (values fl (cons (sc2-unit-tag u) rl))]
-             [else (values fl rl)])))
-       (emit-frontline-local-engage! frontline-idle-pairs)
-       (when (and (not (null? rally-idle-tags)) (not (null? townhalls)))
-         (emit! (sc2-raw-unit-command 23 (sc2-point2d eff-hold-x eff-hold-y) 0 rally-idle-tags #f)))]
-      [(and can-push-or-sweep?
-            (null? targetable-enemy-units)
-            sweep-context-active?)
-       (define sweepable-idle
-         (if home-wave-ready?
-             idle-combat-units
-             (filter (lambda (u)
-                       (define up (sc2-unit-pos u))
-                       (> (pt-dist home-x home-y (sc2-point3d-x up) (sc2-point3d-y up)) 48.0))
-                     idle-combat-units)))
-       (when (not (null? sweepable-idle))
-         (emit-fan-out-sweep! sweepable-idle default-eb-x default-eb-y))
-       (unless home-wave-ready?
-         (define home-idle-tags
-           (for/list ([u (in-list idle-combat-units)]
-                      #:when (let ([up (sc2-unit-pos u)])
-                               (and (not (nearest-enemy-combat-within-16 u))
-                                    (<= (pt-dist home-x home-y (sc2-point3d-x up) (sc2-point3d-y up)) 48.0)
-                                    (> (pt-dist stage-x stage-y (sc2-point3d-x up) (sc2-point3d-y up)) 8.0))))
-             (sc2-unit-tag u)))
-         (when (not (null? home-idle-tags))
-           (emit! (sc2-raw-unit-command 23 (sc2-point2d stage-x stage-y) 0 home-idle-tags #f))))]
-      [(and can-push-or-sweep? home-wave-ready?)
-       (emit! (sc2-raw-unit-command 23
-                                    (sc2-point2d att-x att-y)
-                                    0 idle-tags #f))]
-      [can-push-or-sweep?
-       ;; Forward units (> 48 tiles from home) continue cohesively toward single target `(att-x, att-y)`;
-       ;; newly spawned home units stage cohesively at natural choke (never yanking units actively in combat!)
-       (define-values (fl-pairs forward-idle-tags home-idle-tags)
-         (for/fold ([fl '()] [fwd '()] [hm '()]
-                    #:result (values (reverse fl) (reverse fwd) (reverse hm)))
-                   ([u (in-list idle-combat-units)])
-           (define near-enemy (nearest-enemy-combat-within-16 u))
-           (define up (sc2-unit-pos u))
-           (define ux (sc2-point3d-x up))
-           (define uy (sc2-point3d-y up))
-           (cond
-             [near-enemy (values (cons (cons u near-enemy) fl) fwd hm)]
-             [(> (pt-dist home-x home-y ux uy) 48.0)
-              (values fl (cons (sc2-unit-tag u) fwd) hm)]
-             [(> (pt-dist stage-x stage-y ux uy) 8.0)
-              (values fl fwd (cons (sc2-unit-tag u) hm))]
-             [else (values fl fwd hm)])))
-       (emit-frontline-local-engage! fl-pairs)
-       (when (not (null? forward-idle-tags))
-         (emit! (sc2-raw-unit-command 23 (sc2-point2d att-x att-y) 0 forward-idle-tags #f)))
-       (when (not (null? home-idle-tags))
-         (emit! (sc2-raw-unit-command 23 (sc2-point2d stage-x stage-y) 0 home-idle-tags #f)))]
-      [else
-       ;; Army below push threshold: rally idle units that spawned at main base (> 8 tiles from front stage)
-       ;; to natural choke; frontline units within <= 16.0t of enemy combat engage locally instead!
-       (define-values (fl-pairs unplaced-home-tags)
-         (for/fold ([fl '()] [rl '()] #:result (values (reverse fl) (reverse rl)))
-                   ([u (in-list idle-combat-units)])
-           (define near-enemy (nearest-enemy-combat-within-16 u))
-           (cond
-             [near-enemy (values (cons (cons u near-enemy) fl) rl)]
-             [(let ([up (sc2-unit-pos u)])
-                (and (<= (pt-dist home-x home-y (sc2-point3d-x up) (sc2-point3d-y up)) 48.0)
-                     (> (pt-dist stage-x stage-y (sc2-point3d-x up) (sc2-point3d-y up)) 8.0)))
-              (values fl (cons (sc2-unit-tag u) rl))]
-             [else (values fl rl)])))
-       (emit-frontline-local-engage! fl-pairs)
-       (when (and (not (null? unplaced-home-tags)) (not (null? townhalls)))
-         (emit! (sc2-raw-unit-command 23 (sc2-point2d stage-x stage-y) 0 unplaced-home-tags #f)))]))
-
   ;; 13. Multi-Tag Wire Command Coalescing:
   ;;     Merge compatible combat/stance/spell/depot/unburrow `sc2-raw-unit-command` packets
   ;;     that share `(ability-id, target-pos, target-unit-tag, queue?)` into a single multi-tag packet
   ;;     to eliminate per-unit command duplication while preserving Reactor multi-slot train queues.
   (coalesce-sc2-raw-commands (reverse raw-cmds) SC2-COALESCABLE-ABILITIES #f))
+
+;; 1:1 Wire Serialization for Layer 4.5 `fairplay-step-result` (`lib/fairplay/fairplay-types.rkt`).
+;; Translates `fairplay-camera-move` -> `sc2-raw-camera-move` and `fairplay-unit-cmd` -> `sc2-raw-unit-command`
+;; directly with zero S-expression round-trip loss and zero secondary wire governor.
+(define (fairplay-step-result->sc2-raw-actions fp-res
+                                               #:game-info [game-info (unbox SC2-LAST-OBS-GAME-INFO-BOX)])
+  (cond
+    [(not (fairplay-step-result? fp-res)) '()]
+    [else
+     (define bvec (compute-live-playable-coord-bounds game-info))
+     (define cam (fairplay-step-result-wire-camera-action fp-res))
+     (define ucmds (fairplay-step-result-wire-unit-commands fp-res))
+     (define raw-cam-list
+       (if (fairplay-camera-move? cam)
+           (let* ([rx (exact->inexact (fairplay-camera-move-cam-x cam))]
+                  [ry (exact->inexact (fairplay-camera-move-cam-y cam))]
+                  [cx (if bvec (max (vector-ref bvec 0) (min (vector-ref bvec 1) rx)) rx)]
+                  [cy (if bvec (max (vector-ref bvec 2) (min (vector-ref bvec 3) ry)) ry)])
+             (list (sc2-raw-camera-move cx cy (exact->inexact (or (fairplay-camera-move-z cam) 0.0)))))
+           '()))
+     (define raw-unit-list
+       (for/fold ([acc '()] #:result (reverse acc))
+                 ([uc (in-list ucmds)])
+         (cond
+           [(not (fairplay-unit-cmd? uc)) acc]
+           [else
+            (define tags
+              (filter (lambda (t) (and (exact-integer? t) (> t 0)))
+                      (fairplay-unit-cmd-unit-tags uc)))
+            (cond
+              [(null? tags) acc]
+              [else
+               (define ab-id (fairplay-unit-cmd-ability-id uc))
+               (define tkind (fairplay-unit-cmd-target-kind uc))
+               (define q? (and (fairplay-unit-cmd-queue? uc) #t))
+               (define tp
+                 (if (eq? tkind 'point)
+                     (clamp-sc2-point2d-to-bounds
+                      (sc2-point2d (exact->inexact (or (fairplay-unit-cmd-target-x uc) 0.0))
+                                   (exact->inexact (or (fairplay-unit-cmd-target-y uc) 0.0)))
+                      ab-id
+                      bvec)
+                     #f))
+               (define tu
+                 (if (eq? tkind 'unit)
+                     (let ([ut (fairplay-unit-cmd-target-unit-tag uc)])
+                       (if (and (exact-integer? ut) (> ut 0)) ut 0))
+                     0))
+               (cons (sc2-raw-unit-command ab-id tp tu tags q?) acc)])])))
+     (append raw-cam-list raw-unit-list)]))
 
 (define SC2-COALESCABLE-ABILITIES
   (seteqv 16 17 18 23 76 171 380 388 390 403 405 556 558 1036 1042 1442 1526 2095 2097 2108 2110 2328 2338 2346 2375 2393 3661 3662 3665 3666 3667 3674 3675 3687))
@@ -21517,15 +20925,14 @@
                                 #:target-apm [target-apm #f]
                                 #:hard-cap-apm [hard-cap-apm #f]
                                 #:burst-capacity [burst-cap #f])
-  ;; Single configurable rolling 60s replay-event cap C (governor-param: 595.0 default, 760.0 ladder).
-  ;; Legacy #:target-apm / #:hard-cap-apm / #:burst-capacity remain ABI-compatible for existing tests.
-  (define cap-apm ; governor-param: single rolling 60s replay-event cap C
+  ;; Legacy compatibility governor (not invoked on v2 live wire path; capped at human 380 APM default).
+  (define cap-apm ; pro-data: Spec 03 Section 3.1 human mean APM cap <= 380.0
     (exact->inexact
      (cond
        [(real? max-apm) max-apm]
        [(real? hard-cap-apm) hard-cap-apm]
        [(real? target-apm) target-apm]
-       [else 595.0])))
+       [else 380.0]))) ; pro-data: Spec 03 Section 3.1 human APM cap
   (define damper-rate ; governor-param: smooth 5s burst pacing rate for V < V_macro
     (exact->inexact
      (cond
@@ -22435,13 +21842,8 @@
   ;;   ZERO overdue-rescue band-aid loops.
   ;; ===========================================================================
   (define cur-sel (wire-apm-governor-last-selected-tags gov))
-  (define (opening-worker-split-cmd? c)
-    (and (<= cur-loop 12)
-         (sc2-raw-unit-command? c)
-         (= (sc2-raw-unit-command-ability-id c) 3666)))
   (define (eff-cmd-tier c)
     (cond
-      [(opening-worker-split-cmd? c) 0]
       ;; Keep Tier 0 strictly for spells/lifts/cancels/mode-switches; defensive 23/16 combat
       ;; ranks as high-priority combat (V=1500 < V_macro) so its drops never inflate P0/P1!
       [(and (urgent-survival-cmd? c)
@@ -22476,8 +21878,7 @@
 
   (define (cmd-marginal-value c tier)
     (cond
-      [(sc2-chat-action? c) 10000.0]
-      [(opening-worker-split-cmd? c) 4000.0]
+      [(sc2-chat-action? c) 10000.0] ; governor-param: chat action pass-through
       [(sc2-raw-camera-move? c)
        ;; Camera moves strictly below combat micro (V_cam < V_micro)
        (if (or (framing-camera-cmd? c) (pro-camera-jump-cmd? c))

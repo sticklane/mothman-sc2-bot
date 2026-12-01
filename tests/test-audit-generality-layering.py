@@ -46,6 +46,7 @@ def make_struct_def(name: str, arity: int) -> str:
 
 def build_clean_mini_repo(root: Path) -> None:
     """Populate a minimal valid synthetic repo with clean ABI arities, 7-dim OWM, and L1 perception wiring."""
+    (root / "builds").mkdir(parents=True, exist_ok=True)
     (root / "lib" / "perception").mkdir(parents=True, exist_ok=True)
     (root / "lib" / "plan").mkdir(parents=True, exist_ok=True)
     (root / "lib" / "econ").mkdir(parents=True, exist_ok=True)
@@ -82,6 +83,12 @@ def build_clean_mini_repo(root: Path) -> None:
         "#lang racket\n" + make_struct_def("bot-mind-log-snapshot", 14),
         encoding="utf-8",
     )
+    (root / "builds" / "registry.rkt").write_text(
+        "#lang racket\n"
+        ";; Exemplar: Classic vs Bunny (Ultralove)\n"
+        + make_struct_def("cheese-build-spec", 15),
+        encoding="utf-8",
+    )
     (root / "lib" / "build-orders" / "cheese.rkt").write_text(
         "#lang racket\n"
         ";; Exemplar: Classic vs Bunny (Ultralove)\n"
@@ -108,7 +115,7 @@ def build_clean_mini_repo(root: Path) -> None:
         "  cmds)\n",
         encoding="utf-8",
     )
-    (root / "lib" / "tactics" / "operation-controller.rkt").write_text(
+    (root / "lib" / "tactics" / "squad-registry.rkt").write_text(
         "#lang racket\n"
         "(define (compute-tactical-op owm #:perception [fp #f])\n"
         "  (define near? (and fp (frame-perception-enemy-near-th-38? fp)))\n"
@@ -348,7 +355,7 @@ class TestAuditGeneralityLayering(unittest.TestCase):
                 "        (opponent-world-summary-believed-total-army-value owm)))\n",
                 encoding="utf-8",
             )
-            (root / "lib" / "tactics" / "operation-controller.rkt").write_text(
+            (root / "lib" / "tactics" / "squad-registry.rkt").write_text(
                 "#lang racket\n"
                 "(define (compute-tactical-op owm)\n"
                 "  (opponent-world-summary-believed-total-army-value owm))\n",
@@ -376,7 +383,7 @@ class TestAuditGeneralityLayering(unittest.TestCase):
                 encoding="utf-8",
             )
             # 2. Replace L3 consumer with require + predicate-only + logging (not real consumption)
-            (root / "lib" / "tactics" / "operation-controller.rkt").write_text(
+            (root / "lib" / "tactics" / "squad-registry.rkt").write_text(
                 "#lang racket\n"
                 '(require "../perception/frame-perception.rkt")\n'
                 "(define (compute-tactical-op owm #:perception [fp #f])\n"

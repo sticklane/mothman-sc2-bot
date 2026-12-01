@@ -1329,7 +1329,7 @@
                 (define-values (rx ry) (step-from-to bkx bky back-x back-y 1.5))
                 (emit! (list 'printf-rewall-1hex-back 'pylon rx ry))))))
 
-        ;; 2. Forward Probe scan: `push-probe-with-building` + Printf `printf-two-probe-tandem` / `printf-lg-pylon-hg-cannon`
+        ;; 2. Forward Probe scan: Printf `printf-two-probe-tandem` / `printf-lg-pylon-hg-cannon`
         (define-values (forward-probes near-enemy-probes)
           (let loop-pr ([rem probes] [fp '()] [np '()])
             (if (null? rem)
@@ -1341,15 +1341,6 @@
                   (if (> d2-home 676.0)
                       (begin
                         (emit-assimilator-wedge-if-flagged! pr ex ey emit!)
-                        (when (> d2-home 784.0)
-                          (define seam-blocked?
-                            (or (eq? (obs-ref pr 'seam-blocked? #f) #t)
-                                (>= (cloud-count-within? (get-eu-cld) ppx ppy 1.6 2) 2)))
-                          (when seam-blocked?
-                            (define pid (u-id pr))
-                            (define-values (sx sy) (step-from-to ppx ppy ex ey 1.25))
-                            (define-values (wx wy) (step-from-to ex ey ppx ppy 1.0))
-                            (emit! (list 'push-probe-with-building pid 'pylon wx wy sx sy))))
                         (loop-pr (cdr rem)
                                  (cons pr fp)
                                  (if (<= (fast-dist2 ppx ppy ex ey) 1296.0) (cons pr np) np)))

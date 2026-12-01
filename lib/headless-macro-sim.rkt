@@ -2,28 +2,23 @@
 
 ;; =============================================================================
 ;; `lib/headless-macro-sim.rkt`
-;; Gate 1.5 Pillar 1: Deterministic Closed-Loop Headless Macro & Escrow Physics
-;; Simulator (`0:00..20:00`, `< 4s` across all `3 Races x 9 Scripts = 27` runs).
+;; Gate 1.5 Pillar 1: Deterministic 33-Trajectory Closed-Loop Headless Macro,
+;; Escrow, Reactive-Branch & 9-Matchup Pro-Curve Physics Simulator.
 ;;
-;; Steps the REAL Mothman macro control pipeline without launching `SC2_x64`:
-;;   FramePerception -> OpponentWorldModel -> PriorityMacroBrain / MacroGamePlan
-;;   / EscrowEngine -> MacroAbilityPolicy / WorkerSaturationPolicy -> Arbiter /
-;;   Runtime Action Scheduler -> LotV Depletion & Build-Progress Physics!
+;; Steps the clean-sheet Layer-1/Layer-2 Mothman macro pipeline without `SC2_x64`:
+;;   FramePerception -> OpponentWorldModel -> step-macro-engine! (builds/registry
+;;   + lib/macro/engine + lib/plan/pro-curves) -> LotV Depletion & Build Physics.
 ;;
-;; Enforces 4 hard zero-failure closed-loop invariants:
-;;   1. `escrow-starvation-failures == 0`:
-;;      No top-priority escrowed tech/expansion/counter remains blocked `> 55s`
-;;      while lower-priority spend repeatedly drains its bottleneck resource.
-;;   2. `cloak-detection-failures == 0`:
-;;      Under `cloaked-dt-3m50`, Mothman completes mobile/static detection OR
-;;      retains `>= 50` Orbital Command scan energy by `4:05`.
-;;   3. `peaceful-expansion-failures == 0`:
-;;      Reaches `>= 2` bases by `3:30` and `>= 3` bases by `7:00` in
-;;      `peaceful-macro-3base`, and `>= 4` bases by `12:00` in
-;;      `split-map-200-14m00`.
-;;   4. `supply-deadlock-failures == 0`:
-;;      Maintains `supply-blocked-ratio < 0.08` and zero prolonged unmitigated
-;;      supply deadlocks across all 27 trajectories.
+;; Zero legacy dependencies (`priority-macro-brain`, `econ-ledger`, `escrow-engine`,
+;; `macro-game-plan`, and `lib/build-orders*` are completely retired here).
+;;
+;; Enforces all Section 6.2 hard zero-failure closed-loop invariants across
+;; 33 trajectories (9 peaceful pro-curve matchups + 24 reactive pressure scripts):
+;;   1. `supply_blocked_ratio < 0.020` peaceful / `< 0.040` crisis, `0` blocks `> 12.0s`.
+;;   2. `escrow_starvation_failures == 0` (`0` items starved `> 45.0s`).
+;;   3. `cloak_detection_failures == 0` (detector or `>= 50` OC scan energy by `4:05`).
+;;   4. `< 2.0s` deterministic reactive branch switch on rush/proxy/block scripts.
+;;   5. `pro_curve_failures == 0` across all 9 matchups (`ZvZ..PvP`, `2m..10m`).
 ;; =============================================================================
 
 (require racket/flonum
@@ -35,19 +30,22 @@
          racket/runtime-path
          racket/string
          "sc2-game-constants.rkt"
+         "sc2-tech-graph.rkt"
          "perception/frame-perception.rkt"
          "opponent-world-model.rkt"
-         "econ-ledger.rkt"
-         "econ/escrow-engine.rkt"
-         "plan/macro-game-plan.rkt"
+         "plan/pro-curves.rkt"
          "plan/macro-ability-policy.rkt"
-         "plan/worker-saturation-policy.rkt"
-         "engine/arbiter.rkt"
-         "priority-macro-brain.rkt")
+         "../builds/schema.rkt"
+         "../builds/registry.rkt"
+         "macro/macro-types.rkt"
+         "macro/tech-dag.rkt"
+         "macro/resource-ledger.rkt"
+         "macro/engine.rkt")
 
 (provide
  CANONICAL-MACRO-SIM-RACES
  CANONICAL-MACRO-SIM-SCRIPTS
+ PEACEFUL-PRO-CURVE-SCRIPTS
  HMS-DEFAULT-HORIZON-FRAMES
  HMS-DEFAULT-DT-FRAMES
  (struct-out hms-base-site)
@@ -65,14 +63,24 @@
 (define-runtime-path HMS-SELF-MODULE-PATH "headless-macro-sim.rkt")
 
 ;; =============================================================================
-;; 1. Canonical LotV Physics & Gate 1.5 Invariant Constants
+;; 1. Canonical LotV Physics & Gate 1.5 Section 6.2 Constants
 ;; =============================================================================
 
 (define CANONICAL-MACRO-SIM-RACES
   '(Protoss Terran Zerg))
 
+(define PEACEFUL-PRO-CURVE-SCRIPTS
+  '(peaceful-macro-3base
+    peaceful-macro-mirror
+    peaceful-macro-cross))
+
+;; 3 Races x 11 Scripts = 33 trajectories:
+;;   - 3 x 3 = 9 peaceful pro-curve matchups (ZvZ, ZvT, ZvP, TvZ, TvT, TvP, PvZ, PvT, PvP)
+;;   - 3 x 8 = 24 reactive / adversarial pressure trajectories
 (define CANONICAL-MACRO-SIM-SCRIPTS
   '(peaceful-macro-3base
+    peaceful-macro-mirror
+    peaceful-macro-cross
     cloaked-dt-3m50
     blocked-nat-2m10
     two-base-siege-tank-push-4m30
@@ -82,37 +90,41 @@
     split-map-200-14m00
     proxy-rax-bunker-2m00))
 
-(define HMS-DEFAULT-HORIZON-FRAMES (SC2-SECONDS->FRAMES 1200.0)) ; physics: 20:00 LotV game horizon
-(define HMS-DEFAULT-DT-FRAMES      (SC2-SECONDS->FRAMES 2.0))    ; physics: 2.0s (45 frames at 22.4 fps) closed-loop step
-(define HMS-OPENING-REFRESH-FRAMES (SC2-SECONDS->FRAMES 22.0))   ; governor-param: 22s opening brain cadence (< 4:15)
-(define HMS-BRAIN-REFRESH-FRAMES   (SC2-SECONDS->FRAMES 34.0))   ; governor-param: 34s midgame cadence (+ event triggers)
-(define HMS-MAXOUT-REFRESH-FRAMES  (SC2-SECONDS->FRAMES 105.0))  ; governor-param: 105s steady 200/200 plateau cadence
-(define HMS-MAX-PLAYER-BASES       7)      ; sc2-constant: max 7 player expansions on standard 8-base symmetric map
-(define HMS-SMALL-PATCH-MINERALS   900.0)  ; sc2-constant: 4 small mineral patches per LotV base = 900M each
-(define HMS-LARGE-PATCH-MINERALS   1800.0) ; sc2-constant: 4 large mineral patches per LotV base = 1800M each
-(define HMS-GEYSER-VESPENE         2250.0) ; sc2-constant: standard LotV vespene geyser = 2250G
-(define HMS-ENERGY-REGEN-PER-SEC   0.7875) ; physics: LotV Faster energy regeneration (+0.7875 energy/sec)
-(define HMS-MAX-CASTER-ENERGY      200.0)  ; sc2-constant: Nexus / Orbital / Queen max energy = 200
-(define HMS-QUEEN-START-ENERGY     25.0)   ; sc2-constant: Queen spawns with 25 energy
-(define HMS-TH-START-ENERGY        50.0)   ; sc2-constant: Nexus / Orbital Command starts with 50 energy
-(define HMS-MULE-DURATION-SEC      64.0)   ; physics: LotV MULE lifespan = 64s
-(define HMS-CHRONO-DURATION-SEC    20.0)   ; physics: LotV Chrono Boost duration = 20s (+50% rate)
-(define HMS-CHRONO-SPEED-MULT      1.5)    ; physics: LotV Chrono Boost +50% speed multiplier
-(define HMS-INJECT-DURATION-SEC    29.0)   ; physics: LotV Spawn Larva cycle = 29s (+3 larva)
-(define HMS-INJECT-LARVA-YIELD     3)      ; sc2-constant: Spawn Larva yields 3 larva
-(define HMS-NATURAL-LARVA-SEC      11.0)   ; physics: Hatchery passive larva spawn interval = 11s
-(define HMS-NATURAL-LARVA-CAP      3)      ; sc2-constant: passive larva cap per Hatchery = 3
-(define HMS-MAX-LARVA-PER-HATCH    19)     ; sc2-constant: total larva cap per Hatchery = 19
+(define HMS-DEFAULT-HORIZON-FRAMES   (SC2-SECONDS->FRAMES 1200.0)) ; physics: 20:00 LotV game horizon
+(define HMS-DEFAULT-DT-FRAMES        (SC2-SECONDS->FRAMES 1.8))    ; physics: 1.8s (40 frames at 22.4 fps, < 2.0s branch gate) closed-loop step
+(define HMS-MAX-PLAYER-BASES         7)      ; sc2-constant: max 7 player expansions on standard 8-base map
+(define HMS-SMALL-PATCH-MINERALS     900.0)  ; sc2-constant: 4 small mineral patches per LotV base = 900M each
+(define HMS-LARGE-PATCH-MINERALS     1800.0) ; sc2-constant: 4 large mineral patches per LotV base = 1800M each
+(define HMS-GEYSER-VESPENE           2250.0) ; sc2-constant: standard LotV vespene geyser = 2250G
+(define HMS-MIN-RATE-PER-WORKER-MIN  58.0)   ; physics: LotV smart-gather mineral rate per 2x-saturated worker/min
+(define HMS-MULE-MIN-RATE-MIN        210.0)  ; physics: LotV active MULE mineral rate per min
+(define HMS-GAS-RATE-PER-WORKER-MIN  54.0)   ; physics: LotV standard geyser vespene rate per worker/min
+(define HMS-ENERGY-REGEN-PER-SEC     0.7875) ; physics: LotV Faster energy regeneration (+0.7875 energy/sec)
+(define HMS-MAX-CASTER-ENERGY        200.0)  ; sc2-constant: Nexus / Orbital / Queen max energy = 200
+(define HMS-QUEEN-START-ENERGY       25.0)   ; sc2-constant: Queen spawns with 25 energy
+(define HMS-TH-START-ENERGY          50.0)   ; sc2-constant: Nexus / Orbital Command starts with 50 energy
+(define HMS-MULE-DURATION-SEC        64.0)   ; physics: LotV MULE lifespan = 64s
+(define HMS-CHRONO-DURATION-SEC      20.0)   ; physics: LotV Chrono Boost duration = 20s (+50% rate)
+(define HMS-CHRONO-SPEED-MULT        1.5)    ; physics: LotV Chrono Boost +50% speed multiplier
+(define HMS-INJECT-DURATION-SEC      29.0)   ; physics: LotV Spawn Larva cycle = 29s (+3 larva)
+(define HMS-INJECT-LARVA-YIELD       3)      ; sc2-constant: Spawn Larva yields 3 larva
+(define HMS-NATURAL-LARVA-SEC        11.0)   ; physics: Hatchery passive larva spawn interval = 11s
+(define HMS-NATURAL-LARVA-CAP        3)      ; sc2-constant: passive larva cap per Hatchery = 3
+(define HMS-MAX-LARVA-PER-HATCH      19)     ; sc2-constant: total larva cap per Hatchery = 19
+(define HMS-WARPGATE-MORPHTIME-FR    157)    ; physics: 7.0s Gateway -> Warp Gate transform at 22.4 fps
 
-;; Invariant thresholds
-(define HMS-ESCROW-STARVE-MAX-FRAMES (SC2-SECONDS->FRAMES 55.0))  ; governor-param: > 55s escrow starvation ceiling
+;; Section 6.2 Hard Gate Thresholds
+(define HMS-ESCROW-STARVE-MAX-FRAMES (SC2-SECONDS->FRAMES 45.0))  ; governor-param: <= 45.0s escrow starvation ceiling
 (define HMS-CLOAK-CHECK-FRAME        (SC2-SECONDS->FRAMES 245.0)) ; pro-data: 4:05 detection deadline vs 3:50 DT arrival
-(define HMS-NAT-DEADLINE-FRAME       (SC2-SECONDS->FRAMES 210.0)) ; pro-data: 3:30 peaceful natural expansion deadline
-(define HMS-THIRD-DEADLINE-FRAME     (SC2-SECONDS->FRAMES 420.0)) ; pro-data: 7:00 peaceful 3rd base deadline
 (define HMS-FOURTH-DEADLINE-FRAME    (SC2-SECONDS->FRAMES 720.0)) ; pro-data: 12:00 split-map 4th base deadline
 (define HMS-SUPPLY-EVAL-MIN-FRAME    (SC2-SECONDS->FRAMES 30.0))  ; physics: evaluate supply-block ratio after 0:30 opening
-(define HMS-SUPPLY-DEADLOCK-FRAMES   (SC2-SECONDS->FRAMES 24.0))  ; physics: > 24s unmitigated hard supply block ceiling
-(define HMS-MAX-SUPPLY-BLOCK-RATIO   0.08)                        ; governor-param: < 8% supply-blocked step fraction
+(define HMS-SUPPLY-DEADLOCK-FRAMES   (SC2-SECONDS->FRAMES 12.0))  ; physics: <= 12.0s max single supply-block duration
+(define HMS-PEACEFUL-SUPPLY-MAX      0.020)                       ; governor-param: < 2.0% peaceful supply-blocked ratio
+(define HMS-CRISIS-SUPPLY-MAX        0.040)                       ; governor-param: < 4.0% crisis supply-blocked ratio
+(define HMS-BRANCH-SWITCH-MAX-SEC    2.0)                         ; governor-param: < 2.0s reactive branch switch limit
+(define HMS-NAT-START-TOLERANCE-SEC  8.0)                         ; pro-data: natural started <= nat_sec + 8.0s
+(define HMS-THIRD-START-TOL-SEC      15.0)                        ; pro-data: 3rd base started <= third_sec + 15.0s
+(define HMS-OPENING-UPG-TOL-SEC      10.0)                        ; pro-data: opening upgrade done <= milestone + 10.0s
 
 (define HMS-BASE-COORDS
   '((32.5 . 32.5)
@@ -133,26 +145,18 @@
 (define HMS-ESCROW-WATCH-CATEGORIES
   '(expansion tech-upgrade counter-tech production-scaling))
 
-;; Multi-instance production, addon, and upgrade structures whose SC2-TECH-GRAPH
-;; `unique?` flag marks opening milestone satisfaction rather than a 1-on-map cap.
-(define HMS-MULTI-INSTANCE-TECH-BLDG-SYMS
-  '(factory
-    factory-techlab
-    starport
-    starport-reactor
-    starport-techlab
-    engineering-bay
-    armory
-    cybernetics-core
-    robotics-facility
-    stargate
-    forge
-    evolution-chamber
-    spire))
-
-(define (hms-true-singleton-tech-node? node sym)
-  (and (sc2-tech-node-unique? node)
-       (not (memq sym HMS-MULTI-INSTANCE-TECH-BLDG-SYMS))))
+;; Primary opening upgrade completion milestones (Faster seconds, Spec 01 Table 4.1)
+(define HMS-PRIMARY-UPG-MILESTONE
+  (hasheq
+   'ZvZ (cons 'metabolic-boost 208.0)     ; pro-data: ZvZ Ling Speed p50 completion 208s
+   'ZvT (cons 'metabolic-boost 212.0)     ; pro-data: ZvT Ling Speed p50 completion 212s
+   'ZvP (cons 'metabolic-boost 212.0)     ; pro-data: ZvP Ling Speed p50 completion 212s
+   'TvZ (cons 'stimpack 375.0)            ; pro-data: TvZ Stimpack p50 completion 375s
+   'TvT (cons 'stimpack 377.0)            ; pro-data: TvT Stimpack p50 completion 377s
+   'TvP (cons 'stimpack 437.0)            ; pro-data: TvP Stimpack p50 completion 437s
+   'PvZ (cons 'warp-gate-research 241.0)  ; pro-data: PvZ Warp Gate p50 completion 241s
+   'PvT (cons 'warp-gate-research 224.0)  ; pro-data: PvT Warp Gate p50 completion 224s
+   'PvP (cons 'warp-gate-research 255.0))); pro-data: PvP Warp Gate p50 completion 255s
 
 ;; =============================================================================
 ;; 2. Data Structures
@@ -193,8 +197,11 @@
    ready-buildings       ;; mutable hasheq: sym -> count
    units                 ;; mutable hasheq: sym -> count
    researched-upgrades   ;; listof symbol
+   upgrade-done-sec      ;; mutable hasheq: upg-sym -> completion-sec
    in-progress           ;; listof hms-in-progress
+   warpgate-cooldowns    ;; listof remaining seconds on cooling Warp Gates
    bases                 ;; listof hms-base-site (ready mining bases)
+   base-start-sec        ;; mutable hasheq: base-num (2, 3, 4...) -> start-sec
    larva                 ;; exact nonnegative integer (Zerg)
    larva-frac            ;; flonum passive larva accumulator
    inject-timers         ;; listof remaining seconds for active Queen injects
@@ -204,18 +211,16 @@
    mule-timers           ;; listof remaining seconds for active MULEs
    chrono-timers         ;; listof remaining seconds for active Chrono Boosts
    peak-supply
-   desired-gas-workers   ;; closed-loop carry from EscrowFlowReport
-   last-m-demand-rate
-   last-g-demand-rate
-   physical-refusals     ;; mutable hasheq: sym -> (list reason issued-frame expires-frame)
+   desired-gas-workers   ;; closed-loop carry from flow-stoichiometry-report
+   active-gas-pull       ;; active BO gas-pull count
+   physical-refusals     ;; mutable hasheq: sym -> expires-frame
    owm                   ;; opponent-world-model
    policy-latch          ;; macro-policy-latch
-   arbiter-ledger        ;; arbiter-ledger
+   engine-state          ;; macro-engine-state (`lib/macro/engine.rkt`)
+   default-build-id      ;; initial opening playbook id
+   first-branch-sec      ;; #f or flonum seconds when playbook branched / rush posture engaged
+   checkpoints-checked   ;; mutable hasheq: checkpoint-sec -> #t
    next-tag              ;; monotonic entity tag counter
-   cached-decision       ;; macro-brain-decision or #f (matches rt-macro-bundle-cache)
-   last-brain-frame      ;; frame of last full L1->OWM->PMB evaluation
-   last-brain-sig        ;; vector of regime triggers for immediate cache invalidation
-   started-since-brain   ;; listof structural/upgrade symbols started since last brain refresh
    ;; Invariant & diagnostic trackers
    escrow-target-sym
    escrow-start-frame
@@ -223,14 +228,14 @@
    escrow-starvation-failures
    cloak-checked?
    cloak-detection-failures
-   nat-by-deadline?
-   third-by-deadline?
    fourth-by-deadline?
    peaceful-expansion-failures
    supply-eligible-steps
    supply-blocked-steps
    consec-hard-supply-frames
    supply-deadlock-failures
+   pro-curve-failures
+   reactive-branch-failures
    diagnostics)          ;; reverse list of diagnostic strings
   #:mutable
   #:transparent)
@@ -255,7 +260,9 @@
    cloak-detection-failures
    peaceful-expansion-failures
    supply-deadlock-failures
-   diagnostics)
+   diagnostics
+   pro-curve-failures
+   reactive-branch-failures)
   #:transparent)
 
 (struct hms-suite-report
@@ -268,25 +275,43 @@
    peaceful-expansion-failures
    supply-deadlock-failures
    results
-   failure-diagnostics)
+   failure-diagnostics
+   pro-curve-failures
+   reactive-branch-failures)
   #:transparent)
 
 ;; =============================================================================
-;; 3. Opponent Pressure & Macro Script Generator (9 Canonical Scripts)
+;; 3. Opponent Pressure & Peaceful Pro-Curve Script Generator (33 Trajectories)
 ;; =============================================================================
+
+(define (peaceful-script? script)
+  (not (not (memq script PEACEFUL-PRO-CURVE-SCRIPTS))))
 
 (define (script-enemy-race our-race script)
   (case script
-    [(cloaked-dt-3m50 capital-air-skytoss-8m00) 'Protoss]
-    [(two-base-siege-tank-push-4m30 proxy-rax-bunker-2m00) 'Terran]
-    [(early-ling-flood-2m15 passive-air-zvz) 'Zerg]
-    [(blocked-nat-2m10) 'Protoss]
     [(peaceful-macro-3base split-map-200-14m00)
      (case our-race
        [(Protoss) 'Terran]
        [(Terran)  'Zerg]
        [else      'Protoss])]
+    [(peaceful-macro-mirror)
+     our-race]
+    [(peaceful-macro-cross)
+     (case our-race
+       [(Protoss) 'Zerg]
+       [(Terran)  'Protoss]
+       [else      'Terran])]
+    [(cloaked-dt-3m50 capital-air-skytoss-8m00 blocked-nat-2m10) 'Protoss]
+    [(two-base-siege-tank-push-4m30 proxy-rax-bunker-2m00) 'Terran]
+    [(early-ling-flood-2m15 passive-air-zvz) 'Zerg]
     [else 'Terran]))
+
+(define (reactive-trigger-onset-sec script)
+  (case script
+    [(blocked-nat-2m10)      85.0]  ; pro-data: 1:25 natural-pad Pylon block
+    [(proxy-rax-bunker-2m00) 105.0] ; pro-data: 1:45 proxy Barracks + Bunker scouted
+    [(early-ling-flood-2m15) 120.0] ; pro-data: 2:00 early Zergling flood spotted
+    [else #f]))
 
 (define (mk-sim-entity tag sym x y
                        #:hp [hp 100.0]
@@ -310,7 +335,7 @@
   (if vesp (hash-set h0 'vespene-contents (exact-round vesp)) h0))
 
 (define (evaluate-opponent-script script enemy-race frame ally-army-sup has-detection?)
-  (define sec (/ (exact->inexact frame) SC2-FASTER-FPS)) ; physics: seconds from 22.4 fps frame
+  (define sec (/ (exact->inexact frame) SC2-FASTER-FPS)) ; physics: Faster seconds from 22.4 fps frame
   (define ex SC2-DEFAULT-ENEMY-BASE-X)
   (define ey SC2-DEFAULT-ENEMY-BASE-Y)
   (define enx SC2-DEFAULT-ENEMY-EXPAND-X)
@@ -324,213 +349,233 @@
   (define unit-sym
     (case enemy-race [(Zerg) 'roach] [(Terran) 'marine] [else 'stalker]))
 
-  (case script
-    [(peaceful-macro-3base)
+  (cond
+    [(peaceful-script? script)
      (define b-cnt
-       (cond [(>= sec 510.0) 4] ; pro-data: 8:30 4th base
-             [(>= sec 270.0) 3] ; pro-data: 4:30 3rd base
-             [(>= sec 105.0) 2] ; pro-data: 1:45 natural base
+       (cond [(>= sec 480.0) 4] ; pro-data: 8:00 4th base
+             [(>= sec 250.0) 3] ; pro-data: 4:10 3rd base
+             [(>= sec 95.0)  2] ; pro-data: 1:35 natural base
              [else 1]))
+     (define prod-start-sec (if (eq? enemy-race 'Zerg) 72.0 40.0)) ; pro-data: 17-Pool @72s, 16-Rax/Gate @40s
+     (define g-cnt
+       (cond [(>= sec 300.0) (min (* 2 b-cnt) 4)] ; pro-data: 5:00 4 geysers
+             [(>= sec 115.0) 2]                   ; pro-data: 1:55 2nd geyser
+             [(>= sec 48.0)  1]                   ; pro-data: 0:48 1st geyser
+             [else 0]))
      (define ebldgs
        (append
         (for/list ([i (in-range b-cnt)])
           (mk-sim-entity (+ 9000 i) th-sym (- ex (* i 14.0)) (- ey (* i 10.0)) #:hp 1500.0))
-        (for/list ([g (in-range (min (* 2 b-cnt) (exact-floor (/ sec 75.0))))])
+        (for/list ([g (in-range g-cnt)])
           (mk-sim-entity (+ 9020 g) gas-sym (- ex 3.0 g) ey #:hp 500.0))
-        (list (mk-sim-entity 9040 prod-sym (- ex 6.0) (- ey 6.0) #:hp 1000.0))))
+        (if (>= sec prod-start-sec)
+            (list (mk-sim-entity 9040 prod-sym (- ex 6.0) (- ey 6.0) #:hp 1000.0
+                                 #:bp (min 1.0 (max 0.05 (/ (- sec prod-start-sec) 46.4))))) ; physics: 46.4s Pool/Rax/Gate build
+            '())))
      (define eunits
        (for/list ([u (in-range (min 8 (exact-floor (/ (max 0.0 (- sec 140.0)) 40.0))))])
          (mk-sim-entity (+ 9100 u) unit-sym (- enx 4.0) (- eny 4.0) #:hp 100.0)))
      (values eunits ebldgs #f 0 #f #f #f)]
 
-    [(cloaked-dt-3m50)
-     (define shrine-scouted? (>= sec 165.0)) ; pro-data: Dark Shrine scouted at 2:45 on 1-2 base DT build
-     (define dt-arrived? (and (>= sec 230.0) (<= sec 340.0))) ; pro-data: 3:50 Dark Templar arrival window
-     (define dt-active? (and dt-arrived? (not (and has-detection? (>= ally-army-sup 6)))))
-     (define ebldgs
-       (append
-        (list (mk-sim-entity 9000 'nexus ex ey #:hp 1000.0 #:shield 1000.0)
-              (mk-sim-entity 9001 'assimilator (- ex 3.0) ey #:hp 450.0 #:shield 450.0)
-              (mk-sim-entity 9002 'assimilator ex (- ey 3.0) #:hp 450.0 #:shield 450.0)
-              (mk-sim-entity 9003 'gateway (- ex 6.0) (- ey 5.0) #:hp 500.0 #:shield 500.0)
-              (mk-sim-entity 9004 'cybernetics-core (- ex 9.0) (- ey 5.0) #:hp 550.0 #:shield 550.0))
-        (if (>= sec 135.0)
-            (list (mk-sim-entity 9005 'twilight-council (- ex 12.0) (- ey 5.0) #:hp 500.0 #:shield 500.0))
-            '())
-        (if shrine-scouted?
-            (list (mk-sim-entity 9006 'dark-shrine (- ex 15.0) (- ey 8.0) #:hp 500.0 #:shield 500.0
-                                 #:bp (if (>= sec 210.0) 1.0 0.65)))
-            '())
-        (if (>= sec 200.0)
-            (list (mk-sim-entity 9007 'nexus enx eny #:hp 1000.0 #:shield 1000.0))
-            '())))
-     (define eunits
-       (if dt-active?
-           (list (mk-sim-entity 9201 'dark-templar 50.0 36.0 #:hp 40.0 #:shield 80.0
-                                #:cloak (if has-detection? 2 1))
-                 (mk-sim-entity 9202 'dark-templar 51.5 36.5 #:hp 40.0 #:shield 80.0
-                                #:cloak (if has-detection? 2 1)))
-           (list (mk-sim-entity 9203 'stalker enx eny #:hp 80.0 #:shield 80.0))))
-     (values eunits ebldgs dt-active? (if dt-active? 8 0) #f shrine-scouted? #f)]
-
-    [(blocked-nat-2m10)
-     (define block-active?
-       (and (>= sec 85.0)
-            (<= sec 175.0)
-            (< ally-army-sup 6))) ; physics: 3 combat units clear a 400 EHP blocking Pylon
-     (define ebldgs
-       (append
-        (list (mk-sim-entity 9000 'nexus ex ey #:hp 1000.0 #:shield 1000.0)
-              (mk-sim-entity 9001 'gateway (- ex 6.0) (- ey 5.0) #:hp 500.0 #:shield 500.0))
-        (if (>= sec 115.0)
-            (list (mk-sim-entity 9002 'nexus enx eny #:hp 1000.0 #:shield 1000.0))
-            '())
-        (if block-active?
-            (list (mk-sim-entity 9099 'pylon 52.5 34.5 #:hp 200.0 #:shield 200.0))
-            '())))
-     (values '() ebldgs #f 0 #f #f block-active?)]
-
-    [(two-base-siege-tank-push-4m30)
-     (define push-window? (and (>= sec 270.0) (<= sec 350.0))) ; pro-data: 4:30..5:50 2-base tank/bio timing
-     (define ebldgs
-       (append
-        (list (mk-sim-entity 9000 'orbital-command ex ey #:hp 1500.0)
-              (mk-sim-entity 9001 'barracks (- ex 6.0) (- ey 5.0) #:hp 1000.0)
-              (mk-sim-entity 9002 'refinery (- ex 3.0) ey #:hp 500.0))
-        (if (>= sec 110.0)
-            (list (mk-sim-entity 9003 'orbital-command enx eny #:hp 1500.0)
-                  (mk-sim-entity 9004 'factory (- ex 9.0) (- ey 5.0) #:hp 1250.0)
-                  (mk-sim-entity 9005 'factory-techlab (- ex 7.0) (- ey 5.0) #:hp 400.0))
-            '())))
-     (define px (if push-window? 64.0 enx))
-     (define py (if push-window? 42.0 eny))
-     (define eunits
-       (if (>= sec 210.0)
-           (append
-            (list (mk-sim-entity 9300 'siege-tank-sieged px py #:hp 175.0)
-                  (mk-sim-entity 9301 'siege-tank px (+ py 1.5) #:hp 175.0))
-            (for/list ([m (in-range 8)])
-              (mk-sim-entity (+ 9310 m) 'marine (+ px 2.0) (+ py (* 0.4 m)) #:hp 45.0)))
-           '()))
-     (values eunits ebldgs push-window? (if push-window? 14 0) #f #f #f)]
-
-    [(early-ling-flood-2m15)
-     (define flood-window? (and (>= sec 135.0) (<= sec 205.0))) ; pro-data: 2:15..3:25 early ling flood
-     (define ebldgs
-       (append
-        (list (mk-sim-entity 9000 'hatchery ex ey #:hp 1500.0)
-              (mk-sim-entity 9001 'spawning-pool (- ex 5.0) (- ey 4.0) #:hp 1000.0)
-              (mk-sim-entity 9002 'extractor (- ex 3.0) ey #:hp 500.0))
-        (if (>= sec 210.0)
-            (list (mk-sim-entity 9003 'hatchery enx eny #:hp 1500.0))
-            '())))
-     (define lx (if flood-window? 54.0 enx))
-     (define ly (if flood-window? 36.0 eny))
-     (define eunits
-       (if (>= sec 120.0)
-           (for/list ([i (in-range 12)])
-             (mk-sim-entity (+ 9400 i) 'zergling (+ lx (* 0.3 i)) ly #:hp 35.0))
-           '()))
-     (values eunits ebldgs flood-window? (if flood-window? 8 0) #f #f #f)]
-
-    [(capital-air-skytoss-8m00)
-     (define sg-up? (>= sec 210.0))
-     (define fb-up? (>= sec 370.0))
-     (define cap-air-up? (>= sec 480.0)) ; pro-data: 8:00 Skytoss Carrier/Tempest transition
-     (define ebldgs
-       (append
-        (list (mk-sim-entity 9000 'nexus ex ey #:hp 1000.0 #:shield 1000.0)
-              (mk-sim-entity 9001 'gateway (- ex 5.0) (- ey 5.0) #:hp 500.0 #:shield 500.0)
-              (mk-sim-entity 9002 'cybernetics-core (- ex 8.0) (- ey 5.0) #:hp 550.0 #:shield 550.0))
-        (if (>= sec 105.0)
-            (list (mk-sim-entity 9003 'nexus enx eny #:hp 1000.0 #:shield 1000.0)
-                  (mk-sim-entity 9004 'photon-cannon (- enx 3.0) (- eny 3.0) #:hp 150.0 #:shield 150.0)
-                  (mk-sim-entity 9005 'shield-battery (- enx 4.0) (- eny 2.0) #:hp 150.0 #:shield 150.0))
-            '())
-        (if sg-up?
-            (list (mk-sim-entity 9006 'stargate (- ex 10.0) (- ey 6.0) #:hp 600.0 #:shield 600.0))
-            '())
-        (if fb-up?
-            (list (mk-sim-entity 9007 'fleet-beacon (- ex 13.0) (- ey 6.0) #:hp 500.0 #:shield 500.0)
-                  (mk-sim-entity 9008 'nexus (- enx 16.0) (- eny 12.0) #:hp 1000.0 #:shield 1000.0))
-            '())))
-     (define eunits
-       (cond
-         [cap-air-up?
-          (list (mk-sim-entity 9500 'carrier enx eny #:hp 300.0 #:shield 150.0 #:flying? #t)
-                (mk-sim-entity 9501 'carrier (+ enx 2.0) eny #:hp 300.0 #:shield 150.0 #:flying? #t)
-                (mk-sim-entity 9502 'tempest (+ enx 4.0) eny #:hp 200.0 #:shield 100.0 #:flying? #t)
-                (mk-sim-entity 9503 'void-ray (+ enx 1.0) (+ eny 2.0) #:hp 150.0 #:shield 100.0 #:flying? #t))]
-         [sg-up?
-          (list (mk-sim-entity 9504 'oracle enx eny #:hp 100.0 #:shield 60.0 #:flying? #t)
-                (mk-sim-entity 9505 'void-ray (+ enx 2.0) eny #:hp 150.0 #:shield 100.0 #:flying? #t))]
-         [else '()]))
-     (values eunits ebldgs #f (if cap-air-up? 18 0) sg-up? #f #f)]
-
-    [(passive-air-zvz)
-     (define spire-up? (>= sec 280.0)) ; pro-data: 4:40 ZvZ 2-base Lair -> Spire Mutalisk flock
-     (define ebldgs
-       (append
-        (list (mk-sim-entity 9000 'lair ex ey #:hp 2000.0)
-              (mk-sim-entity 9001 'spawning-pool (- ex 5.0) (- ey 4.0) #:hp 1000.0)
-              (mk-sim-entity 9002 'extractor (- ex 3.0) ey #:hp 500.0)
-              (mk-sim-entity 9003 'extractor ex (- ey 3.0) #:hp 500.0))
-        (if (>= sec 100.0)
-            (list (mk-sim-entity 9004 'hatchery enx eny #:hp 1500.0)
-                  (mk-sim-entity 9005 'spine-crawler (- enx 3.0) (- eny 3.0) #:hp 300.0))
-            '())
-        (if spire-up?
-            (list (mk-sim-entity 9006 'spire (- ex 8.0) (- ey 6.0) #:hp 850.0))
-            '())))
-     (define eunits
-       (if (>= sec 320.0)
-           (for/list ([i (in-range 6)])
-             (mk-sim-entity (+ 9600 i) 'mutalisk (+ enx (* 0.5 i)) eny #:hp 120.0 #:flying? #t))
-           '()))
-     (values eunits ebldgs #f (if (>= sec 320.0) 8 0) spire-up? #f #f)]
-
-    [(split-map-200-14m00)
-     (define b-cnt
-       (cond [(>= sec 660.0) 5] ; pro-data: 11:00 5th base on split map
-             [(>= sec 450.0) 4] ; pro-data: 7:30 4th base
-             [(>= sec 260.0) 3] ; pro-data: 4:20 3rd base
-             [(>= sec 100.0) 2] ; pro-data: 1:40 natural
-             [else 1]))
-     (define ebldgs
-       (append
-        (for/list ([i (in-range b-cnt)])
-          (mk-sim-entity (+ 9000 i) th-sym (- ex (* i 12.0)) (- ey (* i 9.0)) #:hp 1500.0))
-        (for/list ([g (in-range (* 2 (min 4 b-cnt)))])
-          (mk-sim-entity (+ 9020 g) gas-sym (- ex 3.0 g) ey #:hp 500.0))
-        (list (mk-sim-entity 9040 prod-sym (- ex 6.0) (- ey 6.0) #:hp 1000.0))))
-     (define army-cnt (min 14 (exact-floor (/ (max 0.0 (- sec 180.0)) 35.0))))
-     (define eunits
-       (for/list ([u (in-range army-cnt)])
-         (mk-sim-entity (+ 9700 u) unit-sym (- enx 6.0 (* 0.3 u)) (- eny 6.0) #:hp 120.0)))
-     (values eunits ebldgs #f 0 #f #f #f)]
-
-    [(proxy-rax-bunker-2m00)
-     (define proxy-window? (and (>= sec 105.0) (<= sec 195.0))) ; pro-data: 1:45..3:15 proxy Barracks Bunker rush
-     (define ebldgs
-       (append
-        (list (mk-sim-entity 9000 'command-center ex ey #:hp 1500.0))
-        (if proxy-window?
-            (list (mk-sim-entity 9080 'barracks 62.0 42.0 #:hp 1000.0)
-                  (mk-sim-entity 9081 'bunker 57.5 38.5 #:hp 400.0))
-            (list (mk-sim-entity 9082 'orbital-command enx eny #:hp 1500.0)
-                  (mk-sim-entity 9083 'barracks (- ex 6.0) (- ey 5.0) #:hp 1000.0)))))
-     (define eunits
-       (if proxy-window?
-           (for/list ([i (in-range 5)])
-             (mk-sim-entity (+ 9800 i) 'marine (+ 56.0 (* 0.4 i)) 38.0 #:hp 45.0))
-           '()))
-     (values eunits ebldgs proxy-window? (if proxy-window? 7 0) #f #f #f)]
-
     [else
-     (values '() (list (mk-sim-entity 9000 th-sym ex ey #:hp 1500.0)) #f 0 #f #f #f)]))
+     (case script
+       [(cloaked-dt-3m50)
+        (define shrine-scouted? (>= sec 165.0)) ; pro-data: Dark Shrine scouted at 2:45 on DT build
+        (define dt-arrived? (and (>= sec 230.0) (<= sec 340.0))) ; pro-data: 3:50 Dark Templar window
+        (define dt-active? (and dt-arrived? (not (and has-detection? (>= ally-army-sup 6)))))
+        (define ebldgs
+          (append
+           (list (mk-sim-entity 9000 'nexus ex ey #:hp 1000.0 #:shield 1000.0)
+                 (mk-sim-entity 9001 'assimilator (- ex 3.0) ey #:hp 450.0 #:shield 450.0)
+                 (mk-sim-entity 9002 'assimilator ex (- ey 3.0) #:hp 450.0 #:shield 450.0)
+                 (mk-sim-entity 9003 'gateway (- ex 6.0) (- ey 5.0) #:hp 500.0 #:shield 500.0)
+                 (mk-sim-entity 9004 'cybernetics-core (- ex 9.0) (- ey 5.0) #:hp 550.0 #:shield 550.0))
+           (if (>= sec 135.0)
+               (list (mk-sim-entity 9005 'twilight-council (- ex 12.0) (- ey 5.0) #:hp 500.0 #:shield 500.0))
+               '())
+           (if shrine-scouted?
+               (list (mk-sim-entity 9006 'dark-shrine (- ex 15.0) (- ey 8.0) #:hp 500.0 #:shield 500.0
+                                    #:bp (if (>= sec 210.0) 1.0 0.65)))
+               '())
+           (if (>= sec 200.0)
+               (list (mk-sim-entity 9007 'nexus enx eny #:hp 1000.0 #:shield 1000.0))
+               '())))
+        (define eunits
+          (if dt-active?
+              (list (mk-sim-entity 9201 'dark-templar 50.0 36.0 #:hp 40.0 #:shield 80.0
+                                   #:cloak (if has-detection? 2 1))
+                    (mk-sim-entity 9202 'dark-templar 51.5 36.5 #:hp 40.0 #:shield 80.0
+                                   #:cloak (if has-detection? 2 1)))
+              (list (mk-sim-entity 9203 'stalker enx eny #:hp 80.0 #:shield 80.0))))
+        (values eunits ebldgs dt-active? (if dt-active? 8 0) #f shrine-scouted? #f)]
+
+       [(blocked-nat-2m10)
+        (define block-active?
+          (and (>= sec 85.0)
+               (<= sec 175.0)
+               (< ally-army-sup 6))) ; physics: 3 combat units clear a 400 EHP blocking Pylon
+        (define ebldgs
+          (append
+           (list (mk-sim-entity 9000 'nexus ex ey #:hp 1000.0 #:shield 1000.0)
+                 (mk-sim-entity 9001 'gateway (- ex 6.0) (- ey 5.0) #:hp 500.0 #:shield 500.0))
+           (if (>= sec 115.0)
+               (list (mk-sim-entity 9002 'nexus enx eny #:hp 1000.0 #:shield 1000.0))
+               '())
+           (if block-active?
+               (list (mk-sim-entity 9099 'pylon 52.5 34.5 #:hp 200.0 #:shield 200.0))
+               '())))
+        (values '() ebldgs #f 0 #f #f block-active?)]
+
+       [(two-base-siege-tank-push-4m30)
+        (define push-window? (and (>= sec 270.0) (<= sec 350.0))) ; pro-data: 4:30..5:50 2-base tank/bio timing
+        (define ebldgs
+          (append
+           (list (mk-sim-entity 9000 'orbital-command ex ey #:hp 1500.0)
+                 (mk-sim-entity 9001 'barracks (- ex 6.0) (- ey 5.0) #:hp 1000.0)
+                 (mk-sim-entity 9002 'refinery (- ex 3.0) ey #:hp 500.0))
+           (if (>= sec 110.0)
+               (list (mk-sim-entity 9003 'orbital-command enx eny #:hp 1500.0)
+                     (mk-sim-entity 9004 'factory (- ex 9.0) (- ey 5.0) #:hp 1250.0)
+                     (mk-sim-entity 9005 'factory-techlab (- ex 7.0) (- ey 5.0) #:hp 400.0))
+               '())))
+        (define px (if push-window? 64.0 enx))
+        (define py (if push-window? 42.0 eny))
+        (define eunits
+          (if (>= sec 210.0)
+              (append
+               (list (mk-sim-entity 9300 'siege-tank-sieged px py #:hp 175.0)
+                     (mk-sim-entity 9301 'siege-tank px (+ py 1.5) #:hp 175.0))
+               (for/list ([m (in-range 8)])
+                 (mk-sim-entity (+ 9310 m) 'marine (+ px 2.0) (+ py (* 0.4 m)) #:hp 45.0)))
+              '()))
+        (values eunits ebldgs push-window? (if push-window? 14 0) #f #f #f)]
+
+       [(early-ling-flood-2m15)
+        (define flood-window? (and (>= sec 135.0) (<= sec 205.0))) ; pro-data: 2:15..3:25 early ling flood
+        (define ebldgs
+          (append
+           (list (mk-sim-entity 9000 'hatchery ex ey #:hp 1500.0)
+                 (mk-sim-entity 9001 'spawning-pool (- ex 5.0) (- ey 4.0) #:hp 1000.0)
+                 (mk-sim-entity 9002 'extractor (- ex 3.0) ey #:hp 500.0))
+           (if (>= sec 210.0)
+               (list (mk-sim-entity 9003 'hatchery enx eny #:hp 1500.0))
+               '())))
+        (define lx (if flood-window? 54.0 enx))
+        (define ly (if flood-window? 36.0 eny))
+        (define eunits
+          (if (>= sec 120.0)
+              (for/list ([i (in-range 12)])
+                (mk-sim-entity (+ 9400 i) 'zergling (+ lx (* 0.3 i)) ly #:hp 35.0))
+              '()))
+        (values eunits ebldgs flood-window? (if flood-window? 8 0) #f #f #f)]
+
+       [(capital-air-skytoss-8m00)
+        (define sg-up? (>= sec 210.0))
+        (define fb-up? (>= sec 370.0))
+        (define cap-air-up? (>= sec 480.0)) ; pro-data: 8:00 Skytoss Carrier/Tempest transition
+        (define ebldgs
+          (append
+           (list (mk-sim-entity 9000 'nexus ex ey #:hp 1000.0 #:shield 1000.0)
+                 (mk-sim-entity 9001 'gateway (- ex 5.0) (- ey 5.0) #:hp 500.0 #:shield 500.0)
+                 (mk-sim-entity 9002 'cybernetics-core (- ex 8.0) (- ey 5.0) #:hp 550.0 #:shield 550.0))
+           (if (>= sec 105.0)
+               (list (mk-sim-entity 9003 'nexus enx eny #:hp 1000.0 #:shield 1000.0)
+                     (mk-sim-entity 9004 'photon-cannon (- enx 3.0) (- eny 3.0) #:hp 150.0 #:shield 150.0)
+                     (mk-sim-entity 9005 'shield-battery (- enx 4.0) (- eny 2.0) #:hp 150.0 #:shield 150.0))
+               '())
+           (if sg-up?
+               (list (mk-sim-entity 9006 'stargate (- ex 10.0) (- ey 6.0) #:hp 600.0 #:shield 600.0))
+               '())
+           (if fb-up?
+               (list (mk-sim-entity 9007 'fleet-beacon (- ex 13.0) (- ey 6.0) #:hp 500.0 #:shield 500.0)
+                     (mk-sim-entity 9008 'nexus (- enx 16.0) (- eny 12.0) #:hp 1000.0 #:shield 1000.0))
+               '())))
+        (define eunits
+          (cond
+            [cap-air-up?
+             (list (mk-sim-entity 9500 'carrier enx eny #:hp 300.0 #:shield 150.0 #:flying? #t)
+                   (mk-sim-entity 9501 'carrier (+ enx 2.0) eny #:hp 300.0 #:shield 150.0 #:flying? #t)
+                   (mk-sim-entity 9502 'tempest (+ enx 4.0) eny #:hp 200.0 #:shield 100.0 #:flying? #t)
+                   (mk-sim-entity 9503 'void-ray (+ enx 1.0) (+ eny 2.0) #:hp 150.0 #:shield 100.0 #:flying? #t))]
+            [sg-up?
+             (list (mk-sim-entity 9504 'oracle enx eny #:hp 100.0 #:shield 60.0 #:flying? #t)
+                   (mk-sim-entity 9505 'void-ray (+ enx 2.0) eny #:hp 150.0 #:shield 100.0 #:flying? #t))]
+            [else '()]))
+        (values eunits ebldgs #f (if cap-air-up? 18 0) sg-up? #f #f)]
+
+       [(passive-air-zvz)
+        (define spire-up? (>= sec 280.0)) ; pro-data: 4:40 ZvZ 2-base Lair -> Spire Mutalisk flock
+        (define ebldgs
+          (append
+           (list (mk-sim-entity 9000 'lair ex ey #:hp 2000.0)
+                 (mk-sim-entity 9001 'spawning-pool (- ex 5.0) (- ey 4.0) #:hp 1000.0)
+                 (mk-sim-entity 9002 'extractor (- ex 3.0) ey #:hp 500.0)
+                 (mk-sim-entity 9003 'extractor ex (- ey 3.0) #:hp 500.0))
+           (if (>= sec 100.0)
+               (list (mk-sim-entity 9004 'hatchery enx eny #:hp 1500.0)
+                     (mk-sim-entity 9005 'spine-crawler (- enx 3.0) (- eny 3.0) #:hp 300.0))
+               '())
+           (if spire-up?
+               (list (mk-sim-entity 9006 'spire (- ex 8.0) (- ey 6.0) #:hp 850.0))
+               '())))
+        (define eunits
+          (if (>= sec 320.0)
+              (for/list ([i (in-range 6)])
+                (mk-sim-entity (+ 9600 i) 'mutalisk (+ enx (* 0.5 i)) eny #:hp 120.0 #:flying? #t))
+              '()))
+        (values eunits ebldgs #f (if (>= sec 320.0) 8 0) spire-up? #f #f)]
+
+       [(split-map-200-14m00)
+        (define b-cnt
+          (cond [(>= sec 660.0) 5] ; pro-data: 11:00 5th base on split map
+                [(>= sec 450.0) 4] ; pro-data: 7:30 4th base
+                [(>= sec 260.0) 3] ; pro-data: 4:20 3rd base
+                [(>= sec 100.0) 2] ; pro-data: 1:40 natural
+                [else 1]))
+        (define prod-start-sec (if (eq? enemy-race 'Zerg) 72.0 40.0)) ; pro-data: standard macro opening
+        (define g-cnt
+          (cond [(>= sec 260.0) (* 2 (min 4 b-cnt))]
+                [(>= sec 115.0) 2]
+                [(>= sec 48.0)  1]
+                [else 0]))
+        (define ebldgs
+          (append
+           (for/list ([i (in-range b-cnt)])
+             (mk-sim-entity (+ 9000 i) th-sym (- ex (* i 12.0)) (- ey (* i 9.0)) #:hp 1500.0))
+           (for/list ([g (in-range g-cnt)])
+             (mk-sim-entity (+ 9020 g) gas-sym (- ex 3.0 g) ey #:hp 500.0))
+           (if (>= sec prod-start-sec)
+               (list (mk-sim-entity 9040 prod-sym (- ex 6.0) (- ey 6.0) #:hp 1000.0
+                                    #:bp (min 1.0 (max 0.05 (/ (- sec prod-start-sec) 46.4))))) ; physics: 46.4s build
+               '())))
+        (define army-cnt (min 14 (exact-floor (/ (max 0.0 (- sec 180.0)) 35.0))))
+        (define eunits
+          (for/list ([u (in-range army-cnt)])
+            (mk-sim-entity (+ 9700 u) unit-sym (- enx 6.0 (* 0.3 u)) (- eny 6.0) #:hp 120.0)))
+        (values eunits ebldgs #f 0 #f #f #f)]
+
+       [(proxy-rax-bunker-2m00)
+        (define proxy-window? (and (>= sec 105.0) (<= sec 195.0))) ; pro-data: 1:45..3:15 proxy Barracks Bunker rush
+        (define ebldgs
+          (append
+           (list (mk-sim-entity 9000 'command-center ex ey #:hp 1500.0))
+           (if proxy-window?
+               (list (mk-sim-entity 9080 'barracks 62.0 42.0 #:hp 1000.0)
+                     (mk-sim-entity 9081 'bunker 57.5 38.5 #:hp 400.0))
+               (list (mk-sim-entity 9082 'orbital-command enx eny #:hp 1500.0)
+                     (mk-sim-entity 9083 'barracks (- ex 6.0) (- ey 5.0) #:hp 1000.0)))))
+        (define eunits
+          (if proxy-window?
+              (for/list ([i (in-range 5)])
+                (mk-sim-entity (+ 9800 i) 'marine (+ 56.0 (* 0.4 i)) 38.0 #:hp 45.0))
+              '()))
+        (values eunits ebldgs proxy-window? (if proxy-window? 7 0) #f #f #f)]
+
+       [else
+        (values '() (list (mk-sim-entity 9000 th-sym ex ey #:hp 1500.0)) #f 0 #f #f #f)])]))
 
 ;; =============================================================================
-;; 4. Simulated State Helpers, Supply, Depletion & Entity Materialization
+;; 4. Simulated State Helpers, Supply, Army Value, Depletion & Materialization
 ;; =============================================================================
 
 (define (make-fresh-lotv-base idx)
@@ -591,21 +636,19 @@
       1)))
 
 (define (hms-bldg-equiv ht sym)
+  (count-equivalent-structures ht sym))
+
+;; Standing supply of 1 alive or morphing unit (accounting for 0.5 Zergling/Baneling
+;; and consumed morph parents for Ravager, Lurker, Archon, and Brood Lord).
+(define (hms-unit-standing-supply sym)
   (case sym
-    [(hatchery)
-     (+ (hash-ref ht 'hatchery 0) (hash-ref ht 'lair 0) (hash-ref ht 'hive 0))]
-    [(lair)
-     (+ (hash-ref ht 'lair 0) (hash-ref ht 'hive 0))]
-    [(spire)
-     (+ (hash-ref ht 'spire 0) (hash-ref ht 'greater-spire 0))]
-    [(command-center)
-     (+ (hash-ref ht 'command-center 0)
-        (hash-ref ht 'orbital-command 0)
-        (hash-ref ht 'planetary-fortress 0))]
-    [(gateway)
-     (+ (hash-ref ht 'gateway 0) (hash-ref ht 'warp-gate 0))]
+    [(zergling baneling) 0.5] ; physics: 2 Zerglings / Banelings = 1 supply
+    [(ravager lurker)    3.0] ; physics: 2 parent + 1 morph = 3 supply
+    [(archon brood-lord) 4.0] ; physics: 2x2 HT or 2+2 Corruptor = 4 supply
+    [(overlord overseer overseer-siege-mode overlord-transport) 0.0]
     [else
-     (hash-ref ht sym 0)]))
+     (define node (lookup-sc2-tech-node sym))
+     (if node (exact->inexact (sc2-tech-node-supply-cost node)) 0.0)]))
 
 (define (hms-recompute-supply st)
   (define rb (hms-state-ready-buildings st))
@@ -626,27 +669,53 @@
           (+ (hash-ref rb 'supply-depot 0) (hash-ref rb 'supply-depot-lowered 0)))
        (* SC2-SUPPLY-PER-PYLON (hash-ref rb 'pylon 0))))
   (define supply-cap (min SC2-MAX-SUPPLY cap-raw))
-  (define used-alive
-    (for/sum ([(sym cnt) (in-hash un)])
-      (define node (lookup-sc2-tech-node sym))
-      (* cnt (if node (sc2-tech-node-supply-cost node) 0))))
-  (define used-pending
-    (for/sum ([t (in-list tasks)])
-      (define node (lookup-sc2-tech-node (hms-in-progress-id t)))
-      (if (and node
-               (or (eq? (sc2-tech-node-kind node) 'train)
-                   (and (eq? (sc2-tech-node-kind node) 'morph)
-                        (memq (sc2-tech-node-producer-slot node)
-                              '(roach zergling hydralisk corruptor)))))
-          (sc2-tech-node-supply-cost node)
-          0)))
-  (define supply-used (+ used-alive used-pending))
-  (define army-sup
-    (for/sum ([(sym cnt) (in-hash un)]
-              #:when (not (memq sym '(drone scv probe overlord))))
-      (define node (lookup-sc2-tech-node sym))
-      (* cnt (if node (sc2-tech-node-supply-cost node) 0))))
+  (define used-alive-fl
+    (for/fold ([s 0.0]) ([(sym cnt) (in-hash un)])
+      (+ s (* (exact->inexact cnt) (hms-unit-standing-supply sym)))))
+  (define used-pending-fl
+    (for/fold ([s 0.0]) ([t (in-list tasks)])
+      (define tid (hms-in-progress-id t))
+      (define tkind (hms-in-progress-kind t))
+      (cond
+        [(eq? tkind 'train)
+         (define node (lookup-sc2-tech-node tid))
+         (+ s (if node (exact->inexact (sc2-tech-node-supply-cost node)) 0.0))]
+        [(and (eq? tkind 'morph)
+              (memq tid '(baneling ravager lurker archon brood-lord)))
+         (+ s (hms-unit-standing-supply tid))]
+        [else s])))
+  (define supply-used (inexact->exact (ceiling (- (+ used-alive-fl used-pending-fl) 1e-9))))
+  (define army-sup-fl
+    (for/fold ([s 0.0]) ([(sym cnt) (in-hash un)]
+                         #:when (not (memq sym '(drone scv probe overlord))))
+      (+ s (* (exact->inexact cnt) (hms-unit-standing-supply sym)))))
+  (define morph-army-sup-fl
+    (for/fold ([s 0.0]) ([t (in-list tasks)]
+                         #:when (and (eq? (hms-in-progress-kind t) 'morph)
+                                     (memq (hms-in-progress-id t) '(baneling ravager lurker archon brood-lord))))
+      (+ s (hms-unit-standing-supply (hms-in-progress-id t)))))
+  (define army-sup (inexact->exact (round (+ army-sup-fl morph-army-sup-fl))))
   (values supply-used supply-cap (- supply-cap supply-used) army-sup))
+
+;; Standing cumulative ActiveForces mineral+gas value across alive + morphing units,
+;; matching Blizzard `SPlayerStatsEvent` (`MineralsUsedActiveForces + VespeneUsedActiveForces`)
+;; in `tools/sc2_scenario_buckets.py` (includes Queens; excludes Workers, Overlords, and Overseers).
+(define (hms-active-force-unit-value sym)
+  (if (eq? sym 'queen)
+      (sc2-tech-node-min-cost (lookup-sc2-tech-node 'queen))
+      (sc2-combat-unit-resource-value sym)))
+
+(define (hms-compute-army-value st)
+  (define alive-val
+    (for/sum ([(sym cnt) (in-hash (hms-state-units st))]
+              #:when (> cnt 0))
+      (* cnt (hms-active-force-unit-value sym))))
+  (define morph-val
+    (for/sum ([t (in-list (hms-state-in-progress st))]
+              #:when (and (eq? (hms-in-progress-kind t) 'morph)
+                          (memq (hms-in-progress-id t) '(baneling ravager lurker archon brood-lord))))
+      (hms-active-force-unit-value (hms-in-progress-id t))))
+  (+ alive-val morph-val))
 
 (define (hms-has-detection? st)
   (define rb (hms-state-ready-buildings st))
@@ -658,7 +727,6 @@
              (>= (cdr p) (exact->inexact SC2-ORBITAL-SCAN-ENERGY))))))
 
 (define (make-initial-hms-state race script)
-  (reset-macro-escrow-tracker!)
   (define enemy-race (script-enemy-race race script))
   (define rb (make-hasheq))
   (define un (make-hasheq))
@@ -676,6 +744,8 @@
      (hash-set! rb 'nexus 1)
      (hash-set! un 'probe SC2-STARTING-WORKERS)
      (set! nx-en (list (cons 100 HMS-TH-START-ENERGY)))])
+  (define default-pb (lookup-default-playbook race enemy-race))
+  (define default-pb-id (if default-pb (bo-playbook-id default-pb) 'none))
   (hms-state
    race
    enemy-race
@@ -688,8 +758,11 @@
    rb
    un
    '()
+   (make-hasheq)
+   '()
    '()
    (list (make-fresh-lotv-base 0))
+   (make-hasheq)
    (if (eq? race 'Zerg) HMS-NATURAL-LARVA-CAP 0)
    0.0
    '()
@@ -700,17 +773,15 @@
    '()
    SC2-STARTING-WORKERS
    #f
-   #f
-   #f
+   0
    (make-hasheq)
    (make-opponent-world-model enemy-race)
    (make-macro-policy-latch)
-   (make-arbiter-ledger)
+   (make-macro-engine-state)
+   default-pb-id
+   #f
+   (make-hasheq)
    200
-   #f
-   -9999
-   #f
-   '()
    'none
    0
    0
@@ -718,8 +789,8 @@
    #f
    0
    #f
-   #f
-   #f
+   0
+   0
    0
    0
    0
@@ -728,12 +799,12 @@
    '()))
 
 (define (hms-record-diag! st msg)
-  (when (< (length (hms-state-diagnostics st)) 16) ; governor-param: bounded diagnostic trace per trajectory
+  (when (< (length (hms-state-diagnostics st)) 24) ; governor-param: bounded diagnostic trace per trajectory
     (set-hms-state-diagnostics! st (cons msg (hms-state-diagnostics st)))))
 
-(define (hms-record-refusal! st sym reason ttl-frames)
+(define (hms-record-refusal! st sym ttl-frames)
   (define f (hms-state-frame st))
-  (hash-set! (hms-state-physical-refusals st) sym (list reason f (+ f ttl-frames))))
+  (hash-set! (hms-state-physical-refusals st) sym (+ f ttl-frames)))
 
 (define (hms-materialize-ally-entities st)
   (define race (hms-state-race st))
@@ -772,6 +843,14 @@
          (cdr (list-ref (hms-state-nexus-energies st) idx))]
         [else 0.0]))
     (set! bldgs (cons (mk-sim-entity (bump-id!) tsym bx by #:hp 1500.0 #:energy en) bldgs))
+    ;; Materialize live mineral patches so `fp-base-half-depletion-horizon-sec` sees real contents
+    (define pv (hms-base-site-mineral-patches b))
+    (for ([pi (in-range (vector-length pv))]
+          #:when (fl> (vector-ref pv pi) 0.5))
+      (set! bldgs
+            (cons (hash-set (mk-sim-entity (bump-id!) 'mineral-field (+ bx 2.0 (* 0.3 pi)) (+ by 2.0))
+                            'mineral-contents (exact-round (vector-ref pv pi)))
+                  bldgs)))
     (define gv (hms-base-site-geyser-vespene b))
     (for ([gi (in-range (hms-base-site-claimed-geysers b))])
       (set! bldgs
@@ -783,9 +862,9 @@
         #:when (and (> cnt 0)
                     (not (memq bsym '(hatchery lair hive command-center orbital-command
                                       planetary-fortress nexus extractor refinery assimilator)))))
-    (for ([k (in-range (min cnt 8))]) ; physics: cap 8 representative structures per type
+    (for ([k (in-range (min cnt 12))]) ; physics: representative structures per type
       (set! bldgs
-            (cons (mk-sim-entity (bump-id!) bsym (+ 36.0 (* 2.0 k)) 36.0 #:hp 800.0)
+            (cons (mk-sim-entity (bump-id!) bsym (+ 36.0 (* 1.5 k)) 36.0 #:hp 800.0)
                   bldgs))))
 
   (for ([t (in-list tasks)]
@@ -797,7 +876,7 @@
                                #:hp 500.0 #:bp (max 0.05 (hms-in-progress-progress t)))
                 bldgs)))
 
-  (define w-sym (case race [(Zerg) 'drone] [(Terran) 'scv] [else 'probe]))
+  (define w-sym (race-worker-sym race))
   (define total-w (hash-ref un w-sym 0))
   (define n-bases (max 1 (length bases)))
   (for ([wi (in-range (min total-w 24))]) ; physics: >=3 workers per base satisfies FP-HOME-ECON-MIN-WORKERS
@@ -820,15 +899,235 @@
   (values units bldgs))
 
 ;; =============================================================================
-;; 5. Single Closed-Loop Physics + Brain + Arbiter/Runtime Step
+;; 5. Disjoint Facility-Slot Accounting & Pro-Curve Checkpoint Evaluator
+;; =============================================================================
+
+(define (hms-build-slots-and-etas st ready-ht total-ht pend-upgs min-w gas-w)
+  (define race (hms-state-race st))
+  (define tasks (hms-state-in-progress st))
+  (define un (hms-state-units st))
+  (define wg-cools (hms-state-warpgate-cooldowns st))
+
+  (define busy-slots (make-hasheq))
+  (define min-rem-sec (make-hasheq))
+  (define in-prog-etas (make-hasheq))
+
+  (for ([t (in-list tasks)])
+    (define rem-sec
+      (/ (* (- 1.0 (hms-in-progress-progress t))
+            (exact->inexact (hms-in-progress-build-frames t)))
+         SC2-FASTER-FPS))
+    (define pslot (hms-in-progress-producer-slot t))
+    (hash-update! busy-slots pslot add1 0)
+    (define prev-s (hash-ref min-rem-sec pslot +inf.0))
+    (when (< rem-sec prev-s)
+      (hash-set! min-rem-sec pslot rem-sec))
+    (define tid (hms-in-progress-id t))
+    (when (memq (hms-in-progress-kind t) '(build expand morph addon))
+      (define prev-e (hash-ref in-prog-etas tid +inf.0))
+      (when (< rem-sec prev-e)
+        (hash-set! in-prog-etas tid rem-sec))))
+
+  (when (pair? wg-cools)
+    (hash-set! min-rem-sec 'warp-gate (apply min wg-cools)))
+
+  (define open-slots (make-hasheq))
+  (hash-set! open-slots 'worker (max 0 (+ min-w gas-w)))
+  (hash-set! open-slots 'larva (max 0 (hms-state-larva st)))
+
+  (define rdy-ths
+    (case race
+      [(Zerg)    (hms-bldg-equiv ready-ht 'hatchery)]
+      [(Protoss) (hash-ref ready-ht 'nexus 0)]
+      [else      (hms-bldg-equiv ready-ht 'command-center)]))
+  (define busy-th
+    (+ (hash-ref busy-slots 'townhall 0)
+       (hash-ref busy-slots 'townhall-any 0)
+       (hash-ref busy-slots 'townhall-bare 0)
+       (hash-ref busy-slots 'townhall-hatch 0)
+       (hash-ref busy-slots 'townhall-lair 0)))
+  (define open-th-any (max 0 (- rdy-ths busy-th)))
+  (hash-set! open-slots 'townhall-any open-th-any)
+  (hash-set! open-slots 'townhall open-th-any)
+
+  (case race
+    [(Terran)
+     (define bare-cc
+       (max 0 (- (hash-ref ready-ht 'command-center 0)
+                 (hash-ref busy-slots 'townhall-bare 0))))
+     (hash-set! open-slots 'townhall-bare (min open-th-any bare-cc))]
+    [(Zerg)
+     (hash-set! open-slots 'townhall-hatch
+                (min open-th-any
+                     (max 0 (- (hash-ref ready-ht 'hatchery 0)
+                               (hash-ref busy-slots 'townhall-hatch 0)))))
+     (hash-set! open-slots 'townhall-lair
+                (min open-th-any
+                     (max 0 (- (hash-ref ready-ht 'lair 0)
+                               (hash-ref busy-slots 'townhall-lair 0)))))]
+    [else
+     (hash-set! open-slots 'townhall-bare 0)])
+
+  ;; Terran addon-aware facility slots
+  (for ([fac (in-list '(barracks factory starport))])
+    (define tl-sym (string->symbol (format "~a-techlab" fac)))
+    (define rx-sym (string->symbol (format "~a-reactor" fac)))
+    (define tlr-sym (string->symbol (format "~a-techlab-research" fac)))
+    (define nk-sym (string->symbol (format "~a-naked" fac)))
+    (define bare-sym (string->symbol (format "~a-bare" fac)))
+
+    (define n-fac (hash-ref ready-ht fac 0))
+    (define n-tl (min n-fac (hash-ref ready-ht tl-sym 0)))
+    (define n-rx (min (max 0 (- n-fac n-tl)) (hash-ref ready-ht rx-sym 0)))
+    (define tot-addons (+ (hash-ref total-ht tl-sym 0) (hash-ref total-ht rx-sym 0)))
+    (define n-bare (max 0 (- n-fac tot-addons (hash-ref busy-slots bare-sym 0))))
+    (define n-naked (max 0 (- n-fac n-tl n-rx (hash-ref busy-slots bare-sym 0))))
+
+    (define open-tl (max 0 (- n-tl (hash-ref busy-slots tl-sym 0))))
+    (define open-tlr (max 0 (- n-tl (hash-ref busy-slots tlr-sym 0))))
+    (define open-rx (max 0 (- (* 2 n-rx) (hash-ref busy-slots rx-sym 0))))
+    (define open-nk (max 0 (- n-naked (hash-ref busy-slots nk-sym 0))))
+    (hash-set! open-slots tl-sym open-tl)
+    (hash-set! open-slots tlr-sym open-tlr)
+    (hash-set! open-slots rx-sym open-rx)
+    (hash-set! open-slots nk-sym open-nk)
+    (hash-set! open-slots bare-sym n-bare)
+    (hash-set! open-slots fac (+ open-tl open-rx open-nk)))
+
+  ;; Protoss Gateways, cooling/ready Warp Gates, Robo, Stargate
+  (define rdy-wg (hash-ref ready-ht 'warp-gate 0))
+  (define open-wg (max 0 (- rdy-wg (length wg-cools))))
+  (define open-gw (max 0 (- (hash-ref ready-ht 'gateway 0) (hash-ref busy-slots 'gateway 0))))
+  (hash-set! open-slots 'warp-gate open-wg)
+  (hash-set! open-slots 'gateway (+ open-gw open-wg))
+  (hash-set! open-slots 'robotics-facility
+             (max 0 (- (hash-ref ready-ht 'robotics-facility 0)
+                       (hash-ref busy-slots 'robotics-facility 0))))
+  (hash-set! open-slots 'stargate
+             (max 0 (- (hash-ref ready-ht 'stargate 0)
+                       (hash-ref busy-slots 'stargate 0))))
+
+  ;; Upgrade researcher bays
+  (for ([bay (in-list '(spawning-pool roach-warren baneling-nest evolution-chamber
+                        hydralisk-den lurker-den infestation-pit spire ultralisk-cavern
+                        engineering-bay armory ghost-academy fusion-core
+                        forge cybernetics-core twilight-council robotics-bay
+                        fleet-beacon templar-archive dark-shrine))])
+    (hash-set! open-slots bay
+               (max 0 (- (hms-bldg-equiv ready-ht bay)
+                         (hash-ref busy-slots bay 0)))))
+
+  ;; Morph parent unit pools
+  (for ([msrc (in-list '(roach zergling hydralisk corruptor overlord high-templar))])
+    (hash-set! open-slots msrc (max 0 (hash-ref un msrc 0))))
+
+  (values open-slots
+          (for/hasheq ([(k v) (in-hash min-rem-sec)] #:when (< v +inf.0)) (values k v))
+          (for/hasheq ([(k v) (in-hash in-prog-etas)] #:when (< v +inf.0)) (values k v))))
+
+(define (hms-race-macro-worker-ceiling race)
+  (case race
+    [(Zerg)    78] ; pro-data: 76 Zerg macro cap + 2 tolerance
+    [(Protoss) 72] ; pro-data: 70 Protoss macro cap + 2 tolerance
+    [else      68])) ; pro-data: 66 Terran macro cap + 2 tolerance
+
+(define (hms-verify-pro-checkpoint! st cp-sec)
+  (define race (hms-state-race st))
+  (define enemy-race (hms-state-enemy-race st))
+  (define mu (pro-matchup-key race enemy-race))
+  (define cp (pro-benchmark-at race enemy-race cp-sec))
+  (define rb (hms-state-ready-buildings st))
+  (define un (hms-state-units st))
+  (define tasks (hms-state-in-progress st))
+  (define w-sym (race-worker-sym race))
+  (define g-sym (race-geyser-sym race))
+
+  (define live-w
+    (+ (hash-ref un w-sym 0)
+       (for/sum ([t (in-list tasks)] #:when (eq? (hms-in-progress-id t) w-sym)) 1)))
+  (define rdy-bases (length (hms-state-bases st)))
+  (define tot-bases
+    (+ rdy-bases
+       (for/sum ([t (in-list tasks)] #:when (eq? (hms-in-progress-kind t) 'expand)) 1)))
+  (define tot-geysers
+    (+ (hash-ref rb g-sym 0)
+       (for/sum ([t (in-list tasks)] #:when (eq? (hms-in-progress-id t) g-sym)) 1)))
+  (define army-val (hms-compute-army-value st))
+  ;; Match `tools/sc2_scenario_buckets.py` `tech_upgrades`, which counts completed
+  ;; research upgrades plus Zerg Lair (+1) and Hive (+1) tech-tier morphs.
+  (define zerg-tier-done
+    (if (eq? race 'Zerg)
+        (+ (if (> (+ (hash-ref rb 'lair 0) (hash-ref rb 'hive 0)) 0) 1 0)
+           (if (> (hash-ref rb 'hive 0) 0) 1 0))
+        0))
+  (define zerg-tier-pend
+    (if (eq? race 'Zerg)
+        (for/sum ([t (in-list tasks)]
+                  #:when (and (eq? (hms-in-progress-kind t) 'morph)
+                              (memq (hms-in-progress-id t) '(lair hive))))
+          1)
+        0))
+  (define done-upgs (+ (length (hms-state-researched-upgrades st)) zerg-tier-done))
+  (define pend-upgs
+    (+ zerg-tier-pend
+       (for/sum ([t (in-list tasks)] #:when (eq? (hms-in-progress-kind t) 'research)) 1)))
+  (define eff-upgs (+ (exact->inexact done-upgs) (* 0.5 (exact->inexact pend-upgs))))
+
+  (define w-ratio (if (<= cp-sec 240.0) 0.96 0.98)) ; pro-data: 0.96 at 2m/4m, 0.98 at 6m/8m/10m
+  (define min-w (inexact->exact (floor (* w-ratio (pro-curve-checkpoint-target-workers cp)))))
+  (define max-w (hms-race-macro-worker-ceiling race))
+  (define min-b-start (pro-curve-checkpoint-target-started-bases cp))
+  (define min-b-rdy (pro-curve-checkpoint-target-completed-bases cp))
+  (define min-g (pro-curve-checkpoint-target-geysers cp))
+  (define army-mult (if (<= cp-sec 240.0) 0.90 1.00)) ; pro-data: 0.90x at 4m, 1.00x at 6m..10m
+  (define min-army-val
+    (if (<= cp-sec 120.0)
+        0
+        (inexact->exact (floor (* army-mult (pro-curve-checkpoint-target-army-value cp))))))
+  (define min-upgs
+    (if (<= cp-sec 120.0)
+        0
+        (inexact->exact (floor (pro-curve-checkpoint-target-upgrades-p50 cp)))))
+
+  (define (fail-cp! msg)
+    (set-hms-state-pro-curve-failures! st (add1 (hms-state-pro-curve-failures st)))
+    (hms-record-diag! st msg))
+
+  (when (< live-w min-w)
+    (fail-cp! (format "[PRO-CURVE] ~a @~as: workers ~a < ~a (pro=~a)"
+                      mu (exact-round cp-sec) live-w min-w
+                      (~r (pro-curve-checkpoint-target-workers cp) #:precision 1))))
+  (when (> live-w max-w)
+    (fail-cp! (format "[PRO-CURVE] ~a @~as: workers ~a > ceiling ~a"
+                      mu (exact-round cp-sec) live-w max-w)))
+  (when (< tot-bases min-b-start)
+    (fail-cp! (format "[PRO-CURVE] ~a @~as: started_bases ~a < ~a"
+                      mu (exact-round cp-sec) tot-bases min-b-start)))
+  (when (< rdy-bases min-b-rdy)
+    (fail-cp! (format "[PRO-CURVE] ~a @~as: ready_bases ~a < ~a"
+                      mu (exact-round cp-sec) rdy-bases min-b-rdy)))
+  (when (< tot-geysers min-g)
+    (fail-cp! (format "[PRO-CURVE] ~a @~as: geysers ~a < ~a"
+                      mu (exact-round cp-sec) tot-geysers min-g)))
+  (when (< army-val min-army-val)
+    (fail-cp! (format "[PRO-CURVE] ~a @~as: army_val ~a < ~a"
+                      mu (exact-round cp-sec) army-val min-army-val)))
+  (when (< eff-upgs (exact->inexact min-upgs))
+    (fail-cp! (format "[PRO-CURVE] ~a @~as: upgrades ~a (+0.5*~a) < ~a"
+                      mu (exact-round cp-sec) done-upgs pend-upgs min-upgs))))
+
+;; =============================================================================
+;; 6. Single Closed-Loop Physics + `step-macro-engine!` Execution Step
 ;; =============================================================================
 
 (define (step-hms! st dt-frames #:fault-injector [fault-injector #f])
   (define race (hms-state-race st))
+  (define enemy-race (hms-state-enemy-race st))
   (define script (hms-state-script st))
   (define prev-frame (hms-state-frame st))
   (define frame (+ prev-frame dt-frames))
   (set-hms-state-frame! st frame)
+  (define sec (/ (exact->inexact frame) SC2-FASTER-FPS))
   (define dt-sec (/ (exact->inexact dt-frames) SC2-FASTER-FPS))
   (define rb (hms-state-ready-buildings st))
   (define un (hms-state-units st))
@@ -837,15 +1136,27 @@
   ;; A. Advance in-progress tasks (with Protoss Chrono Boost 1.5x multiplier)
   ;; ---------------------------------------------------------------------------
   (define active-chronos (length (hms-state-chrono-timers st)))
-  (define chrono-rem active-chronos)
+  ;; Prioritize Probes + Research + Robo/Stargate for Chrono Boost; never boost Pylon warp-ins!
+  (define chrono-eligible-tags
+    (if (and (eq? race 'Protoss) (> active-chronos 0))
+        (let* ([cands (filter (lambda (t)
+                                (and (memq (hms-in-progress-kind t) '(train research))
+                                     (not (eq? (hms-in-progress-producer-slot t) 'warp-gate))))
+                              (hms-state-in-progress st))]
+               [ranked (sort cands <
+                             #:key (lambda (t)
+                                     (cond
+                                       [(eq? (hms-in-progress-id t) 'probe) 0]
+                                       [(eq? (hms-in-progress-kind t) 'research) 1]
+                                       [else 2])))])
+          (map hms-in-progress-tag (take ranked (min active-chronos (length ranked)))))
+        '()))
   (define still-running '())
   (define completed '())
   (for ([t (in-list (hms-state-in-progress st))])
     (define boost-mult
-      (if (and (eq? race 'Protoss)
-               (> chrono-rem 0)
-               (memq (hms-in-progress-kind t) '(train research)))
-          (begin (set! chrono-rem (sub1 chrono-rem)) HMS-CHRONO-SPEED-MULT)
+      (if (memv (hms-in-progress-tag t) chrono-eligible-tags)
+          HMS-CHRONO-SPEED-MULT
           1.0))
     (define dp
       (/ (* boost-mult (exact->inexact dt-frames))
@@ -857,18 +1168,9 @@
         (set! still-running (cons t still-running))))
   (set-hms-state-in-progress! st (reverse still-running))
 
-  (define structural-completed? #f)
   (for ([t (in-list (reverse completed))])
     (define tid (hms-in-progress-id t))
     (define tkind (hms-in-progress-kind t))
-    (when (or (eq? tkind 'expand)
-              (and (eq? tkind 'addon) (= (hash-ref rb tid 0) 0))
-              (and (eq? tkind 'morph)
-                   (memq tid '(lair hive greater-spire orbital-command planetary-fortress)))
-              (and (eq? tkind 'build)
-                   (= (hash-ref rb tid 0) 0)
-                   (not (memq tid '(pylon supply-depot extractor refinery assimilator)))))
-      (set! structural-completed? #t))
     (case tkind
       [(expand)
        (hash-update! rb tid add1 0)
@@ -902,22 +1204,42 @@
          [(planetary-fortress)
           (when (> (hash-ref rb 'command-center 0) 0) (hash-update! rb 'command-center sub1 0))
           (hash-update! rb 'planetary-fortress add1 0)]
+         [(warp-gate)
+          (hash-update! rb 'warp-gate add1 0)]
          [else
           (hash-update! un tid add1 0)])]
       [(train)
-       (hash-update! un tid add1 0)
-       (when (memq tid HMS-DETECTOR-UNIT-SYMS)
-         (set! structural-completed? #t))
+       ;; Task (a) Physics Fix #1: Zergling spawns 2 units per Larva (`sc2-unit-spawn-count`)!
+       (define spawn-cnt (sc2-unit-spawn-count tid))
+       (hash-update! un tid (lambda (c) (+ c spawn-cnt)) 0)
        (when (eq? tid 'queen)
          (set-hms-state-queen-energies!
           st (cons HMS-QUEEN-START-ENERGY (hms-state-queen-energies st))))]
       [(research)
        (unless (memq tid (hms-state-researched-upgrades st))
          (set-hms-state-researched-upgrades!
-          st (cons tid (hms-state-researched-upgrades st))))]))
+          st (cons tid (hms-state-researched-upgrades st)))
+         (hash-set! (hms-state-upgrade-done-sec st) tid sec))]))
+
+  ;; Automatic Protoss Gateway -> Warp Gate transformation once `warp-gate-research` is done
+  (when (and (eq? race 'Protoss)
+             (memq 'warp-gate-research (hms-state-researched-upgrades st))
+             (> (hash-ref rb 'gateway 0) 0))
+    (define busy-gw
+      (for/sum ([t (in-list (hms-state-in-progress st))]
+                #:when (eq? (hms-in-progress-producer-slot t) 'gateway))
+        1))
+    (define idle-gw (max 0 (- (hash-ref rb 'gateway 0) busy-gw)))
+    (when (> idle-gw 0)
+      (hash-update! rb 'gateway (lambda (v) (max 0 (- v idle-gw))) 0)
+      (for ([_i (in-range idle-gw)])
+        (set-hms-state-in-progress!
+         st (cons (hms-in-progress (hms-alloc-tag! st) 'warp-gate 'morph 'production-scaling
+                                   'gateway-transform frame HMS-WARPGATE-MORPHTIME-FR 0.0 0)
+                  (hms-state-in-progress st))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; B. Caster Energy Regen (+0.7875/s) + Queen Inject / OC MULE-Scan / Chrono
+  ;; B. Caster Energy Regen, Warp-Gate Cooldowns, Larva, MULE, and Chrono
   ;; ---------------------------------------------------------------------------
   (define d-energy (* HMS-ENERGY-REGEN-PER-SEC dt-sec))
   (set-hms-state-queen-energies!
@@ -936,6 +1258,10 @@
         (- rem dt-sec)))
   (set-hms-state-chrono-timers!
    st (for/list ([rem (in-list (hms-state-chrono-timers st))]
+                 #:when (> (- rem dt-sec) 0.0))
+        (- rem dt-sec)))
+  (set-hms-state-warpgate-cooldowns!
+   st (for/list ([rem (in-list (hms-state-warpgate-cooldowns st))]
                  #:when (> (- rem dt-sec) 0.0))
         (- rem dt-sec)))
 
@@ -969,8 +1295,8 @@
 
   (define-values (_su0 _sc0 _sl0 cur-army-sup) (hms-recompute-supply st))
   (define det-before? (hms-has-detection? st))
-  (define-values (enemy-units enemy-bldgs under-attack? threat-sup req-aa-script? req-det-script? nat-blocked?)
-    (evaluate-opponent-script script (hms-state-enemy-race st) frame cur-army-sup det-before?))
+  (define-values (enemy-units enemy-bldgs under-attack? _threat-sup _req-aa-script? req-det-script? _nat-blocked?)
+    (evaluate-opponent-script script enemy-race frame cur-army-sup det-before?))
 
   ;; Terran Orbital Command MULE policy via REAL `evaluate-terran-mule-policy`
   (when (and (eq? race 'Terran) (pair? (hms-state-oc-energies st)))
@@ -1011,7 +1337,7 @@
        #:enemy-units enemy-infos
        #:townhalls th-infos
        #:worker-count (hash-ref un 'scv 0)
-       #:known-enemy-race (hms-state-enemy-race st)
+       #:known-enemy-race enemy-race
        #:under-pressure? under-attack?
        #:cloak-threat-known? req-det-script?
        #:active-bases (length (hms-state-bases st))))
@@ -1039,7 +1365,7 @@
       (define en (cdr p))
       (define floor-e
         (if (and reserve-one? (= idx 0))
-            (exact->inexact (* 2 SC2-NEXUS-CHRONO-BOOST-ENERGY)) ; physics: retain 50e recall reserve after 50e cast
+            (exact->inexact (* 2 SC2-NEXUS-CHRONO-BOOST-ENERGY)) ; physics: retain 50e recall reserve
             (exact->inexact SC2-NEXUS-CHRONO-BOOST-ENERGY)))
       (if (>= en floor-e)
           (begin
@@ -1050,23 +1376,35 @@
     (set-hms-state-nexus-energies! st (reverse new-nxs)))
 
   ;; ---------------------------------------------------------------------------
-  ;; C. LotV 900M/1800M Patch Depletion & 2250G Vespene Harvesting Physics
+  ;; C. Standard LotV Harvesting Physics (with Constructing-SCV Deduction!)
   ;; ---------------------------------------------------------------------------
-  (define w-sym (case race [(Zerg) 'drone] [(Terran) 'scv] [else 'probe]))
+  (define w-sym (race-worker-sym race))
   (define alive-w (hash-ref un w-sym 0))
   (define active-geysers (hms-active-ready-geysers st))
+
+  ;; Task (a) Physics Fix #2: Constructing Terran SCVs cannot mine while building!
+  (define active-terran-builders
+    (if (eq? race 'Terran)
+        (for/sum ([t (in-list (hms-state-in-progress st))]
+                  #:when (memq (hms-in-progress-kind t) '(build expand)))
+          1)
+        0))
+  (define harvestable-w (max 0 (- alive-w active-terran-builders)))
+  (define max-phys-gas-w (* SC2-IDEAL-WORKERS-PER-GEYSER active-geysers))
+  (define desired-gw (hms-state-desired-gas-workers st))
+  (define raw-gas-w
+    (if (> active-geysers 0)
+        (min max-phys-gas-w
+             (max 0 (- (if desired-gw desired-gw max-phys-gas-w)
+                       (hms-state-active-gas-pull st))))
+        0))
+  ;; Keep >= 4 mineral workers alive unless all patches are depleted
   (define live-patch-total (hms-count-live-patches st))
   (define gas-w
-    (compute-flow-balanced-gas-target
-     alive-w
-     active-geysers
-     (hms-state-minerals st)
-     (hms-state-gas st)
-     #:mineral-demand-rate (hms-state-last-m-demand-rate st)
-     #:gas-demand-rate (hms-state-last-g-demand-rate st)
-     #:desired-gas-workers (hms-state-desired-gas-workers st)
-     #:owned-mineral-count live-patch-total))
-  (define min-w (max 0 (- alive-w gas-w)))
+    (if (> live-patch-total 0)
+        (min raw-gas-w (max 0 (- harvestable-w 4))) ; physics: >= 4 mineral harvesters floor
+        (min raw-gas-w harvestable-w)))
+  (define min-w (max 0 (- harvestable-w gas-w)))
 
   (define rem-min-w min-w)
   (define rem-mules (length (hms-state-mule-timers st)))
@@ -1083,8 +1421,8 @@
       (define b-mules (if (> rem-mules 0) (let ([m (min rem-mules 2)]) (set! rem-mules (- rem-mules m)) m) 0))
       (define raw-m-step
         (* dt-sec
-           (+ (* eff-w (/ SC2-MINERAL-RATE-PER-WORKER-MIN 60.0))
-              (* (exact->inexact b-mules) (/ SC2-MULE-MIN-RATE-PER-ORBITAL-MIN 60.0)))))
+           (+ (* eff-w (/ HMS-MIN-RATE-PER-WORKER-MIN 60.0))
+              (* (exact->inexact b-mules) (/ HMS-MULE-MIN-RATE-MIN 60.0)))))
       (when (> raw-m-step 0.0)
         (define pv (hms-base-site-mineral-patches b))
         (define per-patch (/ raw-m-step (exact->inexact lpatches)))
@@ -1107,7 +1445,7 @@
       (when (> cur-g 0.5)
         (define gw (min rem-gas-w SC2-IDEAL-WORKERS-PER-GEYSER))
         (set! rem-gas-w (- rem-gas-w gw))
-        (define raw-g (* (exact->inexact gw) (/ SC2-GAS-RATE-PER-WORKER-MIN 60.0) dt-sec))
+        (define raw-g (* (exact->inexact gw) (/ HMS-GAS-RATE-PER-WORKER-MIN 60.0) dt-sec))
         (define mined-g (min cur-g raw-g))
         (vector-set! gv gi (- cur-g mined-g))
         (set! total-gas-harvested (+ total-gas-harvested mined-g)))))
@@ -1121,6 +1459,7 @@
   (set-hms-state-min-frac! st (- m-acc m-int))
   (set-hms-state-gas-frac! st (- g-acc g-int))
 
+  ;; Uncovered Dark Templar worker losses under `cloaked-dt-3m50`
   (define det-now? (hms-has-detection? st))
   (when (and (eq? script 'cloaked-dt-3m50)
              (>= frame (SC2-SECONDS->FRAMES 230.0)) ; pro-data: 3:50 DT arrival
@@ -1129,14 +1468,12 @@
     (when (> (hash-ref un w-sym 0) 2)
       (hash-update! un w-sym (lambda (c) (max 1 (- c 2))) 0)))
 
-  (define-values (pre-su pre-sc _pre-sl _pre-army) (hms-recompute-supply st))
+  (define-values (pre-su _pre-sc _pre-sl _pre-army) (hms-recompute-supply st))
   (when (> pre-su (hms-state-peak-supply st))
     (set-hms-state-peak-supply! st pre-su))
-  (define skirmish-traded? #f)
   (when (and (eq? script 'split-map-200-14m00)
              (>= pre-su (- SC2-MAX-SUPPLY 20)) ; physics: >= 180 supply split-map trade
              (< (modulo frame (SC2-SECONDS->FRAMES 90.0)) dt-frames))
-    (set! skirmish-traded? #t)
     (define shed-budget 14) ; physics: ~14 supply skirmish trade
     (for ([csym (in-list '(zergling marine zealot roach stalker marauder hydralisk))]
           #:when (> shed-budget 0))
@@ -1147,458 +1484,355 @@
         (set! shed-budget (- shed-budget drop-n)))))
 
   ;; ---------------------------------------------------------------------------
-  ;; D. World-State Slots, Event-Driven + Cadence Brain Refresh (`rt-macro-bundle-cache`)
+  ;; D. Layer 1 (`FramePerception` + `OWM`) -> Layer 2 (`step-macro-engine!`)
   ;; ---------------------------------------------------------------------------
-  (define-values (sup-used sup-cap sup-left army-sup) (hms-recompute-supply st))
+  (define-values (sup-used sup-cap sup-left _army-sup) (hms-recompute-supply st))
   (define ready-ht (for/hasheq ([(k v) (in-hash rb)] #:when (> v 0)) (values k v)))
   (define tasks (hms-state-in-progress st))
   (define total-ht
     (for/fold ([ht ready-ht]) ([t (in-list tasks)])
-      (if (memq (hms-in-progress-kind t) '(build expand morph addon))
-          (hash-update ht (hms-in-progress-id t) add1 0)
-          ht)))
-  (define pend-sup
-    (for/sum ([t (in-list tasks)] #:when (> (hms-in-progress-supply-provided t) 0)) 1))
+      (define tid (hms-in-progress-id t))
+      (define tkind (hms-in-progress-kind t))
+      (cond
+        [(memq tkind '(build expand addon))
+         (hash-update ht tid add1 0)]
+        [(and (eq? tkind 'morph)
+              (memq tid '(orbital-command planetary-fortress lair hive greater-spire warp-gate)))
+         (define parent-b
+           (case tid
+             [(orbital-command planetary-fortress) 'command-center]
+             [(lair) 'hatchery]
+             [(hive) 'lair]
+             [(greater-spire) 'spire]
+             [else #f]))
+         (define ht1
+           (if parent-b
+               (hash-update ht parent-b (lambda (v) (max 0 (sub1 v))) 0)
+               ht))
+         (hash-update ht1 tid add1 0)]
+        [else ht])))
+  ;; Exact pending supply points (`8` per depot/pylon/overlord, `15` per CC/Nexus, `6` per Hatchery)
+  (define pend-sup-points
+    (for/sum ([t (in-list tasks)])
+      (hms-in-progress-supply-provided t)))
 
-  (define busy-by-slot
-    (for/fold ([ht (hasheq)]) ([t (in-list tasks)])
-      (hash-update ht (hms-in-progress-producer-slot t) add1 0)))
-  (define open-slots (make-hasheq))
-  (define ready-th-cnt
-    (+ (hms-bldg-equiv ready-ht 'hatchery)
-       (hms-bldg-equiv ready-ht 'command-center)
-       (hash-ref ready-ht 'nexus 0)))
-  (hash-set! open-slots 'townhall (max 0 (- ready-th-cnt (hash-ref busy-by-slot 'townhall 0))))
-  (hash-set! open-slots 'larva (hms-state-larva st))
-  (for ([fac-sym (in-list '(barracks barracks-techlab factory factory-techlab starport starport-techlab
-                            gateway robotics-facility robotics-bay stargate fleet-beacon
-                            cybernetics-core twilight-council templar-archive dark-shrine forge
-                            spawning-pool roach-warren baneling-nest hydralisk-den lurker-den
-                            infestation-pit spire greater-spire ultralisk-cavern evolution-chamber
-                            engineering-bay armory ghost-academy fusion-core))])
-    (define cap
-      (case fac-sym
-        [(barracks) (+ (hms-bldg-equiv ready-ht 'barracks) (hash-ref ready-ht 'barracks-reactor 0))]
-        [(factory)  (+ (hms-bldg-equiv ready-ht 'factory)  (hash-ref ready-ht 'factory-reactor 0))]
-        [(starport) (+ (hms-bldg-equiv ready-ht 'starport) (hash-ref ready-ht 'starport-reactor 0))]
-        [else       (hms-bldg-equiv ready-ht fac-sym)]))
-    (hash-set! open-slots fac-sym (max 0 (- cap (hash-ref busy-by-slot fac-sym 0)))))
-  (for ([msrc (in-list '(roach zergling hydralisk corruptor overlord high-templar))])
-    (hash-set! open-slots msrc (hash-ref un msrc 0)))
-
+  ;; Physical map pad & geyser caps
   (define total-bases
     (max 1 (+ (hms-bldg-equiv total-ht 'hatchery)
               (hms-bldg-equiv total-ht 'command-center)
               (hash-ref total-ht 'nexus 0))))
-  (define exp-sym (case race [(Zerg) 'hatchery] [(Terran) 'command-center] [else 'nexus]))
+  (define exp-sym (race-expand-sym race))
   (when (>= total-bases HMS-MAX-PLAYER-BASES)
-    (hms-record-refusal! st exp-sym 'no-open-expansion-pad (SC2-SECONDS->FRAMES 20.0)))
-  (define g-sym (case race [(Zerg) 'extractor] [(Terran) 'refinery] [else 'assimilator]))
+    (hms-record-refusal! st exp-sym (SC2-SECONDS->FRAMES 20.0)))
+  (define g-sym (race-geyser-sym race))
   (when (>= (hash-ref total-ht g-sym 0) (* SC2-GEYSERS-PER-BASE (length (hms-state-bases st))))
-    (hms-record-refusal! st g-sym 'no-open-geyser (SC2-SECONDS->FRAMES 4.0)))
-  (when (eq? race 'Terran)
-    (define rax-addons (+ (hash-ref total-ht 'barracks-techlab 0) (hash-ref total-ht 'barracks-reactor 0)))
-    (define fac-addons (+ (hash-ref total-ht 'factory-techlab 0) (hash-ref total-ht 'factory-reactor 0)))
-    (define sp-addons  (+ (hash-ref total-ht 'starport-techlab 0) (hash-ref total-ht 'starport-reactor 0)))
-    (when (>= rax-addons (hash-ref ready-ht 'barracks 0))
-      (hms-record-refusal! st 'barracks-techlab 'no-bare-parent (SC2-SECONDS->FRAMES 3.0))
-      (hms-record-refusal! st 'barracks-reactor 'no-bare-parent (SC2-SECONDS->FRAMES 3.0)))
-    (when (>= fac-addons (hash-ref ready-ht 'factory 0))
-      (hms-record-refusal! st 'factory-techlab 'no-bare-parent (SC2-SECONDS->FRAMES 3.0))
-      (hms-record-refusal! st 'factory-reactor 'no-bare-parent (SC2-SECONDS->FRAMES 3.0)))
-    (when (>= sp-addons (hash-ref ready-ht 'starport 0))
-      (hms-record-refusal! st 'starport-techlab 'no-bare-parent (SC2-SECONDS->FRAMES 3.0))
-      (hms-record-refusal! st 'starport-reactor 'no-bare-parent (SC2-SECONDS->FRAMES 3.0)))
-    (when (= (hash-ref ready-ht 'command-center 0) 0)
-      (hms-record-refusal! st 'orbital-command 'no-bare-cc (SC2-SECONDS->FRAMES 3.0))
-      (hms-record-refusal! st 'planetary-fortress 'no-bare-cc (SC2-SECONDS->FRAMES 3.0))))
-  (when (eq? race 'Zerg)
-    (when (= (hash-ref ready-ht 'hatchery 0) 0)
-      (hms-record-refusal! st 'lair 'no-bare-hatchery (SC2-SECONDS->FRAMES 3.0)))
-    (when (= (hash-ref ready-ht 'lair 0) 0)
-      (hms-record-refusal! st 'hive 'no-bare-lair (SC2-SECONDS->FRAMES 3.0))))
+    (hms-record-refusal! st g-sym (SC2-SECONDS->FRAMES 4.0)))
 
-  (define depleting-cnt (hms-count-depleting-bases st))
-  (define arb-led (hms-state-arbiter-ledger st))
-  (define cached-dec (hms-state-cached-decision st))
-  (define started-prev (hms-state-started-since-brain st))
-  (define prev-saving (if cached-dec (macro-brain-decision-saving-for cached-dec) 'none))
-  (define prev-saving-node
-    (and (not (eq? prev-saving 'none))
-         (not (memq prev-saving started-prev))
-         (lookup-sc2-tech-node prev-saving)))
-  (define saving-became-affordable?
-    (and prev-saving-node
-         (>= (hms-state-minerals st) (sc2-tech-node-min-cost prev-saving-node))
-         (>= (hms-state-gas st) (sc2-tech-node-gas-cost prev-saving-node))
-         (> (if (eq? (sc2-tech-node-producer-slot prev-saving-node) 'worker)
-                1
-                (hash-ref open-slots (sc2-tech-node-producer-slot prev-saving-node) 0))
-            0)))
-  (define regime-sig
-    (vector under-attack? req-aa-script? req-det-script? nat-blocked? (> depleting-cnt 0)))
-  (define refresh-limit
-    (cond
-      [(>= sup-used (- SC2-MAX-SUPPLY 15)) HMS-MAXOUT-REFRESH-FRAMES] ; physics: >= 185 supply plateau
-      [(<= frame HMS-CLOAK-CHECK-FRAME)    HMS-OPENING-REFRESH-FRAMES]
-      [else                                HMS-BRAIN-REFRESH-FRAMES]))
-  (define need-brain-refresh?
-    (or (not cached-dec)
-        structural-completed?
-        saving-became-affordable?
-        (not (equal? regime-sig (hms-state-last-brain-sig st)))
-        (>= (- frame (hms-state-last-brain-frame st)) refresh-limit)))
+  (define pend-upgs
+    (for/list ([t (in-list tasks)] #:when (eq? (hms-in-progress-kind t) 'research))
+      (hms-in-progress-id t)))
+  (define unit-ht
+    (for/fold ([ht (for/hasheq ([(k v) (in-hash un)] #:when (> v 0)) (values k v))])
+              ([t (in-list tasks)])
+      (define tid (hms-in-progress-id t))
+      (define tkind (hms-in-progress-kind t))
+      (cond
+        [(eq? tkind 'train)
+         ;; Task (a) Physics Fix #3: Zergling egg represents 2 pending Zerglings
+         (hash-update ht tid (lambda (c) (+ c (sc2-unit-spawn-count tid))) 0)]
+        [(and (eq? tkind 'morph)
+              (memq tid '(baneling ravager lurker archon brood-lord overseer overlord-transport)))
+         (hash-update ht tid add1 0)]
+        [else ht])))
 
-  (define dec
-    (cond
-      [(not need-brain-refresh?)
-       cached-dec]
-      [else
-       (define-values (ally-units ally-bldgs) (hms-materialize-ally-entities st))
-       (define fp
-         (build-frame-perception
-          frame ally-units ally-bldgs enemy-units enemy-bldgs
-          #:minerals (hms-state-minerals st)
-          #:vespene (hms-state-gas st)
-          #:supply-used sup-used
-          #:supply-cap sup-cap
-          #:race race))
-       (define obs-ht
-         (hasheq 'frame frame
-                 'race race
-                 'enemy-race (hms-state-enemy-race st)
-                 'minerals (hms-state-minerals st)
-                 'gas (hms-state-gas st)
-                 'supply-used sup-used
-                 'supply-cap sup-cap
-                 'ally-units ally-units
-                 'ally-buildings ally-bldgs
-                 'enemy-units enemy-units
-                 'enemy-buildings enemy-bldgs
-                 'under-attack under-attack?
-                 'base-x 32.5 'base-y 32.5
-                 'natural-x 52.5 'natural-y 34.5
-                 'enemy-x SC2-DEFAULT-ENEMY-BASE-X
-                 'enemy-y SC2-DEFAULT-ENEMY-BASE-Y
-                 'enemy-expand-x SC2-DEFAULT-ENEMY-EXPAND-X
-                 'enemy-expand-y SC2-DEFAULT-ENEMY-EXPAND-Y))
-       (define owm-sum (step-opponent-world-model! (hms-state-owm st) obs-ht))
-       (define unit-ht
-         (for/fold ([ht (for/hasheq ([(k v) (in-hash un)] #:when (> v 0)) (values k v))])
-                   ([t (in-list tasks)])
-           (define tid (hms-in-progress-id t))
-           (define tkind (hms-in-progress-kind t))
-           (if (or (eq? tkind 'train)
-                   (and (eq? tkind 'morph)
-                        (not (memq tid '(lair hive greater-spire orbital-command planetary-fortress)))))
-               (hash-update ht tid add1 0)
-               ht)))
-       (define pend-upgs
-         (for/list ([t (in-list tasks)] #:when (eq? (hms-in-progress-kind t) 'research))
-           (hms-in-progress-id t)))
-       (define tech-etas
-         (for/hasheq ([t (in-list tasks)]
-                      #:when (memq (hms-in-progress-kind t) '(build morph addon)))
-           (define rem-f (* (- 1.0 (hms-in-progress-progress t))
-                            (exact->inexact (hms-in-progress-build-frames t))))
-           (values (hms-in-progress-id t) (/ (max 0.0 rem-f) SC2-FASTER-FPS))))
-       (define enemy-u-cnts
-         (for/fold ([ht (if owm-sum (opponent-world-summary-known-unit-counts owm-sum) (hasheq))])
-                   ([eu (in-list enemy-units)])
-           (define et (hash-ref eu 'type 'unknown))
-           (hash-set ht et (max (hash-ref ht et 0) 1))))
-       (define enemy-b-cnts
-         (for/fold ([ht (if owm-sum (opponent-world-summary-known-bldg-counts owm-sum) (hasheq))])
-                   ([eb (in-list enemy-bldgs)])
-           (define bt (hash-ref eb 'type 'unknown))
-           (hash-set ht bt (max (hash-ref ht bt 0) 1))))
-       (define req-aa?
-         (or req-aa-script?
-             (and owm-sum (opponent-world-summary-requires-anti-air? owm-sum))
-             (> (fp-enemy-count fp 'mutalisk) 0)
-             (> (fp-enemy-count fp 'carrier) 0)))
-       (define req-det?
-         (or req-det-script?
-             (and owm-sum (opponent-world-summary-requires-detection? owm-sum))
-             (> (fp-enemy-count fp 'dark-templar) 0)))
-       (define arb-gas-ov
-         (arbiter-recent-override-count arb-led 'l2-macro-runtime 'budget-gas frame
-                                        #:window-frames (SC2-SECONDS->FRAMES 10.0)))
-       (define arb-fac-ov
-         (arbiter-recent-override-count arb-led 'l2-macro-runtime 'facility-busy frame
-                                        #:window-frames (SC2-SECONDS->FRAMES 15.0)))
-       (define wstate
-         (make-macro-world-state
-          #:race race
-          #:enemy-race (hms-state-enemy-race st)
-          #:frame frame
-          #:minerals (hms-state-minerals st)
-          #:gas (hms-state-gas st)
-          #:supply-used sup-used
-          #:supply-cap sup-cap
-          #:supply-left sup-left
-          #:pending-supply pend-sup
-          #:workers (hash-ref unit-ht w-sym 0)
-          #:active-bases (max 1 (length (hms-state-bases st)))
-          #:gas-harvesters gas-w
-          #:mineral-harvesters min-w
-          #:ready-building-counts ready-ht
-          #:total-building-counts total-ht
-          #:unit-counts unit-ht
-          #:researched-upgrades (hms-state-researched-upgrades st)
-          #:pending-upgrades pend-upgs
-          #:open-facility-slots (for/hasheq ([(k v) (in-hash open-slots)]) (values k v))
-          #:army-supply army-sup
-          #:enemy-threat-supply threat-sup
-          #:under-attack? under-attack?
-          #:requires-anti-air? req-aa?
-          #:requires-detection? req-det?
-          #:supply-at-risk? (<= sup-left 0)
-          #:peak-supply-reached (hms-state-peak-supply st)
-          #:enemy-unit-counts enemy-u-cnts
-          #:enemy-building-counts enemy-b-cnts
-          #:depleting-bases depleting-cnt
-          #:natural-blocked? nat-blocked?))
-       (define fresh-dec
-         (step-priority-macro-brain
-          wstate
-          #:owm-summary owm-sum
-          #:physical-refusals (hms-state-physical-refusals st)
-          #:in-progress-tech-etas tech-etas
-          #:arbiter-gas-override-count arb-gas-ov
-          #:arbiter-facility-override-count arb-fac-ov))
-       (define flow-rep (macro-brain-decision-flow-report fresh-dec))
-       (when (escrow-flow-report? flow-rep)
-         (set-hms-state-desired-gas-workers! st (escrow-flow-report-desired-gas-workers flow-rep))
-         (set-hms-state-last-m-demand-rate! st (escrow-flow-report-mineral-demand-rate flow-rep))
-         (set-hms-state-last-g-demand-rate! st (escrow-flow-report-gas-demand-rate flow-rep)))
-       (set-hms-state-cached-decision! st fresh-dec)
-       (set-hms-state-last-brain-frame! st frame)
-       (set-hms-state-last-brain-sig! st regime-sig)
-       (set-hms-state-started-since-brain! st '())
-       fresh-dec]))
+  (define-values (open-slots slot-next-free in-prog-etas)
+    (hms-build-slots-and-etas st ready-ht total-ht pend-upgs min-w gas-w))
+
+  (define-values (ally-units ally-bldgs) (hms-materialize-ally-entities st))
+  (define fp
+    (build-frame-perception
+     frame ally-units ally-bldgs enemy-units enemy-bldgs
+     #:minerals (hms-state-minerals st)
+     #:vespene (hms-state-gas st)
+     #:supply-used sup-used
+     #:supply-cap sup-cap
+     #:race race))
+  (define obs-ht
+    (hasheq 'frame frame
+            'race race
+            'enemy-race enemy-race
+            'minerals (hms-state-minerals st)
+            'gas (hms-state-gas st)
+            'supply-used sup-used
+            'supply-cap sup-cap
+            'ally-units ally-units
+            'ally-buildings ally-bldgs
+            'enemy-units enemy-units
+            'enemy-buildings enemy-bldgs
+            'under-attack under-attack?
+            'base-x 32.5 'base-y 32.5
+            'natural-x 52.5 'natural-y 34.5
+            'enemy-x SC2-DEFAULT-ENEMY-BASE-X
+            'enemy-y SC2-DEFAULT-ENEMY-BASE-Y
+            'enemy-expand-x SC2-DEFAULT-ENEMY-EXPAND-X
+            'enemy-expand-y SC2-DEFAULT-ENEMY-EXPAND-Y))
+  (step-opponent-world-model! (hms-state-owm st) obs-ht)
+
+  (define anchors-xy
+    (hasheq 'main    (cons 32.5 32.5)
+            'natural (cons 52.5 34.5)
+            'wall    (cons 46.0 34.0)
+            'third   (cons 36.5 58.5)))
+
+  (define step-inp
+    (macro-step-input
+     frame
+     race
+     enemy-race
+     (hms-state-minerals st)
+     (hms-state-gas st)
+     sup-used
+     sup-cap
+     pend-sup-points
+     (hms-state-larva st)
+     min-w
+     gas-w
+     ready-ht
+     total-ht
+     unit-ht
+     #f
+     (hms-state-researched-upgrades st)
+     pend-upgs
+     open-slots
+     slot-next-free
+     in-prog-etas
+     (hms-state-physical-refusals st)
+     fp
+     (hms-state-owm st)
+     #f
+     anchors-xy))
+
+  (define out (step-macro-engine! (hms-state-engine-state st) step-inp))
+  (define flow-rep (macro-step-output-flow-report out))
+  (set-hms-state-desired-gas-workers!
+   st (flow-stoichiometry-report-target-gas-workers flow-rep))
+
+  ;; Track reactive branch / posture transition timestamp
+  (define cur-pb (macro-engine-state-active-playbook (hms-state-engine-state st)))
+  (define cur-pb-id (if (bo-playbook? cur-pb) (bo-playbook-id cur-pb) (hms-state-default-build-id st)))
+  (when (and (not (hms-state-first-branch-sec st))
+             (or (not (eq? cur-pb-id (hms-state-default-build-id st)))
+                 (not (not (macro-engine-state-bo-branched-reason (hms-state-engine-state st))))
+                 (memq (macro-step-output-posture out)
+                       '(defend-worker-rush defend-rush defend-proxy defend-allin))))
+    (set-hms-state-first-branch-sec! st sec))
 
   ;; ---------------------------------------------------------------------------
-  ;; E. Optional Synthetic Fault Injector + Runtime / Arbiter Spend Execution
+  ;; E. Optional Fault Injector + Direct Order Execution
   ;; ---------------------------------------------------------------------------
   (define min-before-exec (hms-state-minerals st))
   (define gas-before-exec (hms-state-gas st))
 
   (when (procedure? fault-injector)
-    (fault-injector st dec frame))
+    (fault-injector st out frame))
 
   (define fault-min-leaked (max 0 (- min-before-exec (hms-state-minerals st))))
   (define fault-gas-leaked (max 0 (- gas-before-exec (hms-state-gas st))))
 
-  (define saving-id (macro-brain-decision-saving-for dec))
-  (define psched (macro-brain-decision-priority-schedule dec))
-  (define dtrace
-    (if (priority-schedule-result? psched)
-        (hash-ref (priority-schedule-result-category-utilities psched) 'decision-trace '())
-        '()))
-  (define rank-ht
-    (for/hasheq ([ent (in-list dtrace)]
-                 #:when (priority-decision-entry? ent))
-      (values (priority-decision-entry-id ent)
-              (priority-decision-entry-rank ent))))
-  (define saving-rank (hash-ref rank-ht saving-id 1))
-  (define saving-node (and (not (eq? saving-id 'none)) (lookup-sc2-tech-node saving-id)))
-  (define raw-min-flr (macro-brain-decision-reserved-min-floor dec))
-  (define raw-gas-flr (macro-brain-decision-reserved-gas-floor dec))
-  (define min-flr
-    (if (and (not need-brain-refresh?)
-             saving-node
-             (not (memq saving-id (hms-state-started-since-brain st)))
-             (> (sc2-tech-node-min-cost saving-node) 0)
-             (or (> raw-min-flr 0) (> raw-gas-flr 0)))
-        (min (sc2-tech-node-min-cost saving-node) min-before-exec)
-        raw-min-flr))
-  (define gas-flr
-    (if (and (not need-brain-refresh?)
-             saving-node
-             (not (memq saving-id (hms-state-started-since-brain st)))
-             (> (sc2-tech-node-gas-cost saving-node) 0)
-             (or (> raw-min-flr 0) (> raw-gas-flr 0)))
-        (min (sc2-tech-node-gas-cost saving-node) gas-before-exec)
-        raw-gas-flr))
-  (define raw-sched-ids (macro-brain-decision-scheduled-ids dec))
-  (define sup-sym (case race [(Zerg) 'overlord] [(Terran) 'supply-depot] [else 'pylon]))
-  (define urgent-sup-ids
-    (if (and (<= sup-left SC2-BASE-SUPPLY-BUFFER)
-             (= pend-sup 0)
-             (< sup-cap SC2-MAX-SUPPLY)
-             (not (memq sup-sym raw-sched-ids)))
-        (list sup-sym)
-        '()))
-  (define urgent-det-ids
-    (cond
-      [(not req-det-script?) '()]
-      [(hms-has-detection? st) '()]
-      [(for/or ([t (in-list tasks)]
-                #:when (or (memq (hms-in-progress-id t) HMS-DETECTOR-UNIT-SYMS)
-                           (memq (hms-in-progress-id t) HMS-DETECTOR-BLDG-SYMS)))
-         #t)
-       '()]
-      [(and (eq? race 'Protoss) (> (hash-ref ready-ht 'robotics-facility 0) 0)) '(observer)]
-      [(and (eq? race 'Protoss) (> (hash-ref ready-ht 'forge 0) 0)) '(photon-cannon)]
-      [(and (eq? race 'Zerg) (> (hash-ref ready-ht 'spawning-pool 0) 0)) '(spore-crawler)]
-      [else '()]))
-  (define already-started-struct (hms-state-started-since-brain st))
-  (define sched-ids
-    (remove-duplicates
-     (append urgent-sup-ids
-             urgent-det-ids
-             (filter (lambda (s)
-                       (define n (lookup-sc2-tech-node s))
-                       (and n
-                            (not (and (eq? (sc2-tech-node-category n) 'supply)
-                                      (or (>= sup-cap SC2-MAX-SUPPLY)
-                                          (and (not need-brain-refresh?)
-                                               (>= pend-sup (if (>= sup-cap 60) 2 1)))))) ; physics: cap 1..2 pending supply on cached ticks
-                            (not (and (memq (sc2-tech-node-kind n) '(expand build morph addon research))
-                                      (not (eq? (sc2-tech-node-category n) 'supply))
-                                      (memq s already-started-struct)))
-                            (not (and (hms-true-singleton-tech-node? n s)
-                                      (or (> (hash-ref total-ht s 0) 0)
-                                          (memq s (hms-state-researched-upgrades st)))))))
-                     raw-sched-ids))
-     eq?))
+  ;; Execute Terran Calldown Extra Supplies when midgame hard supply block occurs
+  (when (and (eq? race 'Terran)
+             (pair? (hms-state-oc-energies st))
+             (> (+ (hash-ref rb 'supply-depot 0) (hash-ref rb 'supply-depot-lowered 0)) 0)
+             (<= sup-left 0)
+             (= pend-sup-points 0))
+    (define sdrop
+      (evaluate-terran-supply-drop-policy
+       #:loop frame
+       #:supply-used sup-used
+       #:supply-cap sup-cap
+       #:ready-ocs (for/list ([p (in-list (hms-state-oc-energies st))])
+                     (macro-oc-info (car p) 32.5 32.5 (cdr p)))
+       #:depots (list (macro-depot-info 601 'supply-depot 36.0 32.0 #t #f))
+       #:cloak-seen? req-det-script?))
+    (when (and sdrop (terran-supply-drop-decision-oc-tag sdrop))
+      (define oc-t (terran-supply-drop-decision-oc-tag sdrop))
+      (set-hms-state-oc-energies!
+       st (for/list ([p (in-list (hms-state-oc-energies st))])
+            (if (= (car p) oc-t)
+                (cons (car p) (- (cdr p) (exact->inexact SC2-ORBITAL-MULE-ENERGY))) ; physics: 50e Calldown Extra Supplies
+                p)))
+      (hash-update! rb 'supply-depot-lowered add1 0)))
+
+  (define reservations (macro-step-output-reservations out))
+  (define-values (top-res saving-rank)
+    (let loop ([rs reservations] [idx 1])
+      (cond
+        [(null? rs) (values #f 999)]
+        [else
+         (define r (car rs))
+         (define rsym (ledger-request-id (ledger-reservation-req r)))
+         (define n (lookup-sc2-tech-node rsym))
+         (if (and n (memq (sc2-tech-node-category n) HMS-ESCROW-WATCH-CATEGORIES))
+             (values r idx)
+             (loop (cdr rs) (add1 idx)))])))
+  (define saving-id (if top-res (ledger-request-id (ledger-reservation-req top-res)) 'none))
+
   (define rem-sup-exec sup-left)
   (define started-syms '())
-  (define started-structural '())
   (define lower-prio-min-spent 0)
   (define lower-prio-gas-spent 0)
 
-  (define budget-snap
-    (make-arbiter-budget-snapshot
-     #:minerals (hms-state-minerals st)
-     #:gas (hms-state-gas st)
-     #:supply-left rem-sup-exec
-     #:larva-count (hms-state-larva st)
-     #:open-facility-slots (for/hasheq ([(k v) (in-hash open-slots)]) (values k v))))
-  (define proposals
-    (for/list ([sym (in-list sched-ids)]
-               [rk (in-naturals 0)]
-               #:when (lookup-sc2-tech-node sym))
-      (define n (lookup-sc2-tech-node sym))
-      (define pslot (sc2-tech-node-producer-slot n))
-      (make-proposal
-       sym 'l2-macro-runtime 'macro (- 600.0 (* 10.0 rk)) sym
-       #:cost (make-proposal-cost
-               #:minerals (sc2-tech-node-min-cost n)
-               #:gas (sc2-tech-node-gas-cost n)
-               #:supply (sc2-tech-node-supply-cost n)
-               #:larva (if (eq? pslot 'larva) 1 0)
-               #:facility-slot (if (memq pslot '(worker larva)) #f pslot)))))
-  (arbiter-resolve! arb-led frame budget-snap proposals)
+  (for ([ord (in-list (macro-step-output-orders out))]
+        [ord-idx (in-naturals 1)])
+    (define kind (macro-order-kind ord))
+    (define sym (macro-order-sym ord))
+    (define cnt (max 1 (macro-order-count ord)))
+    (define pslot (macro-order-producer-slot ord))
 
-  (for ([sym (in-list sched-ids)])
-    (define node (lookup-sc2-tech-node sym))
-    (when node
-      (define kind (sc2-tech-node-kind node))
-      (define cat (sc2-tech-node-category node))
-      (define pslot (sc2-tech-node-producer-slot node))
-      (define m-cost (sc2-tech-node-min-cost node))
-      (define g-cost (sc2-tech-node-gas-cost node))
-      (define s-cost (sc2-tech-node-supply-cost node))
-      (define max-iters
-        (cond
-          [(memq cat '(worker combat-unit))
-           (min 6 (max 1 (hash-ref open-slots pslot 1)))] ; physics: batch across ready facilities over 2s tick
-          [(and (eq? cat 'supply) (<= rem-sup-exec 4) (>= sup-cap 44)) ; physics: multi-depot/overlord scaling >44 cap
-           2]
-          [else 1]))
-      (for ([iter (in-range max-iters)])
-        (define slot-avail
-          (cond
-            [(eq? pslot 'worker) (max 0 (sub1 (hash-ref un w-sym 0)))]
-            [(eq? sym 'archon) (quotient (hash-ref open-slots 'high-templar 0) 2)]
-            [else (hash-ref open-slots pslot 0)]))
-        (define morph-parent-ok?
-          (case sym
-            [(orbital-command planetary-fortress) (> (hash-ref rb 'command-center 0) 0)]
-            [(lair) (> (hash-ref rb 'hatchery 0) 0)]
-            [(hive) (> (hash-ref rb 'lair 0) 0)]
-            [(greater-spire) (> (hash-ref rb 'spire 0) 0)]
-            [else #t]))
-        (define cap-ok?
-          (or (not (eq? kind 'expand))
-              (< (+ total-bases (count (lambda (x) (eq? x exp-sym)) started-syms))
-                 HMS-MAX-PLAYER-BASES)))
-        (define floor-ok?
-          (or (and (= iter 0) need-brain-refresh?)
-              (eq? sym saving-id)
-              (eq? cat 'supply)
-              (memq sym urgent-det-ids)
-              (and (or (= m-cost 0) (>= (- (hms-state-minerals st) m-cost) min-flr))
-                   (or (= g-cost 0) (>= (- (hms-state-gas st) g-cost) gas-flr)))))
-        (define supply-ok? (or (<= s-cost 0) (>= rem-sup-exec s-cost)))
-        (when (and (> slot-avail 0)
-                   morph-parent-ok?
-                   cap-ok?
-                   supply-ok?
-                   floor-ok?
-                   (>= (hms-state-minerals st) m-cost)
-                   (>= (hms-state-gas st) g-cost))
-          (set-hms-state-minerals! st (- (hms-state-minerals st) m-cost))
-          (set-hms-state-gas! st (- (hms-state-gas st) g-cost))
-          (when (and (not (eq? sym saving-id))
-                     (not (eq? cat 'supply))
-                     (not (memq sym urgent-det-ids))
-                     (> (hash-ref rank-ht sym 999) saving-rank))
-            (when (< (hms-state-minerals st) raw-min-flr)
-              (set! lower-prio-min-spent (+ lower-prio-min-spent m-cost)))
-            (when (< (hms-state-gas st) raw-gas-flr)
-              (set! lower-prio-gas-spent (+ lower-prio-gas-spent g-cost))))
-          (set! rem-sup-exec (- rem-sup-exec s-cost))
-          (set! started-syms (cons sym started-syms))
-          (when (memq kind '(expand build morph addon research))
-            (set! started-structural (cons sym started-structural)))
-          (unless (eq? pslot 'worker)
-            (hash-update! open-slots pslot (lambda (v) (max 0 (- v (if (eq? sym 'archon) 2 1)))) 0))
-          (when (and (eq? race 'Zerg) (memq kind '(build expand)))
-            (when (> (hash-ref un 'drone 0) 1)
-              (hash-update! un 'drone sub1 0)))
-          (when (eq? pslot 'larva)
-            (set-hms-state-larva! st (max 0 (sub1 (hms-state-larva st)))))
-          (when (and (eq? kind 'morph)
-                     (memq pslot '(roach zergling hydralisk corruptor overlord high-templar)))
-            (define consume-n (if (eq? sym 'archon) 2 1))
-            (hash-update! un pslot (lambda (v) (max 0 (- v consume-n))) 0))
-          (define task
-            (hms-in-progress
-             (hms-alloc-tag! st)
-             sym kind cat pslot frame
-             (max 1 (sc2-tech-node-build-frames node))
-             0.0
-             (sc2-tech-node-supply-provided node)))
-          (set-hms-state-in-progress! st (cons task (hms-state-in-progress st)))))))
+    (cond
+      ;; Terran Addon Swap (`barracks-reactor` -> `factory-reactor`, etc.)
+      [(eq? kind 'swap-addon)
+       (define addon-suffix
+         (cond
+           [(string-suffix? (symbol->string sym) "-techlab") "techlab"]
+           [(string-suffix? (symbol->string sym) "-reactor") "reactor"]
+           [else "reactor"]))
+       (define dst-addon (string->symbol (format "~a-~a" pslot addon-suffix)))
+       (when (= (hash-ref rb dst-addon 0) 0)
+         (for/first ([src-fac (in-list '(barracks factory starport))]
+                     #:when (and (not (eq? src-fac pslot))
+                                 (> (hash-ref rb (string->symbol (format "~a-~a" src-fac addon-suffix)) 0) 0)))
+           (define src-addon (string->symbol (format "~a-~a" src-fac addon-suffix)))
+           (hash-update! rb src-addon sub1 0)
+           (hash-update! rb dst-addon add1 0)
+           #t))]
 
-  (unless (null? started-structural)
-    (set-hms-state-started-since-brain!
-     st (append started-structural (hms-state-started-since-brain st))))
+      [else
+       (define node (lookup-sc2-tech-node sym))
+       (when node
+         (define nkind (sc2-tech-node-kind node))
+         (define cat (sc2-tech-node-category node))
+         (define m-cost (sc2-tech-node-min-cost node))
+         (define g-cost (sc2-tech-node-gas-cost node))
+         (define s-cost (sc2-tech-node-supply-cost node))
+
+         (for ([_i (in-range cnt)])
+           (define slot-avail
+             (cond
+               [(eq? pslot 'worker)
+                (max 0 (- (hash-ref un w-sym 0)
+                          (if (eq? race 'Terran)
+                              (for/sum ([t (in-list (hms-state-in-progress st))]
+                                        #:when (memq (hms-in-progress-kind t) '(build expand)))
+                                1)
+                              1)))]
+               [(eq? sym 'archon)
+                (quotient (hash-ref open-slots 'high-templar 0) 2)]
+               [else
+                (hash-ref open-slots pslot 0)]))
+           (define morph-parent-ok?
+             (case sym
+               [(orbital-command planetary-fortress) (> (hash-ref rb 'command-center 0) 0)]
+               [(lair) (> (hash-ref rb 'hatchery 0) 0)]
+               [(hive) (> (hash-ref rb 'lair 0) 0)]
+               [(greater-spire) (> (hash-ref rb 'spire 0) 0)]
+               [else #t]))
+           (define cap-ok?
+             (or (not (eq? nkind 'expand))
+                 (< (+ total-bases (count (lambda (x) (eq? x exp-sym)) started-syms))
+                    HMS-MAX-PLAYER-BASES)))
+           (define supply-ok? (or (<= s-cost 0) (>= rem-sup-exec s-cost)))
+
+           (when (and (> slot-avail 0)
+                      morph-parent-ok?
+                      cap-ok?
+                      supply-ok?
+                      (>= (hms-state-minerals st) m-cost)
+                      (>= (hms-state-gas st) g-cost))
+             (set-hms-state-minerals! st (- (hms-state-minerals st) m-cost))
+             (set-hms-state-gas! st (- (hms-state-gas st) g-cost))
+             (when (and (not (eq? sym saving-id))
+                        (not (eq? cat 'supply))
+                        (> ord-idx saving-rank))
+               (set! lower-prio-min-spent (+ lower-prio-min-spent m-cost))
+               (set! lower-prio-gas-spent (+ lower-prio-gas-spent g-cost)))
+             (set! rem-sup-exec (- rem-sup-exec s-cost))
+             (set! started-syms (cons sym started-syms))
+
+             ;; Record exact expansion start timestamps for Base #2, #3, #4...
+             (when (eq? nkind 'expand)
+               (define next-base-num
+                 (+ (length (hms-state-bases st))
+                    (for/sum ([t (in-list (hms-state-in-progress st))]
+                              #:when (eq? (hms-in-progress-kind t) 'expand))
+                      1)
+                    1))
+               (unless (hash-has-key? (hms-state-base-start-sec st) next-base-num)
+                 (hash-set! (hms-state-base-start-sec st) next-base-num sec)))
+
+             (unless (eq? pslot 'worker)
+               (hash-update! open-slots pslot
+                             (lambda (v) (max 0 (- v (if (eq? sym 'archon) 2 1))))
+                             0))
+             (when (and (eq? race 'Zerg) (memq nkind '(build expand)))
+               (when (> (hash-ref un 'drone 0) 1)
+                 (hash-update! un 'drone sub1 0)))
+             (when (eq? pslot 'larva)
+               (set-hms-state-larva! st (max 0 (sub1 (hms-state-larva st)))))
+             (when (and (eq? nkind 'morph)
+                        (memq pslot '(roach zergling hydralisk corruptor overlord high-templar)))
+               (define consume-n (if (eq? sym 'archon) 2 1))
+               (hash-update! un pslot (lambda (v) (max 0 (- v consume-n))) 0))
+
+             ;; Protoss Warp-Gate warp-in: 3.6s (80f) warp-in + 20-32s Warp Gate cooldown!
+             (define eff-build-frames
+               (if (eq? pslot 'warp-gate)
+                   (let ([wg-cd (case sym
+                                  [(zealot) 20.0] ; physics: 20s Zealot Warp Gate cooldown
+                                  [(high-templar dark-templar) 32.0] ; physics: 32s Templar Warp Gate cooldown
+                                  [else 23.0])]) ; physics: 23s Stalker/Sentry/Adept Warp Gate cooldown
+                     (set-hms-state-warpgate-cooldowns!
+                      st (cons wg-cd (hms-state-warpgate-cooldowns st)))
+                     80) ; physics: 3.6s (80 frames) Pylon field warp-in
+                   (max 1 (sc2-tech-node-build-frames node))))
+
+             (define task
+               (hms-in-progress
+                (hms-alloc-tag! st)
+                sym nkind cat pslot frame
+                eff-build-frames
+                0.0
+                (sc2-tech-node-supply-provided node)))
+             (set-hms-state-in-progress! st (cons task (hms-state-in-progress st))))))]))
 
   ;; ---------------------------------------------------------------------------
-  ;; F. Closed-Loop Invariant Verification
+  ;; F. Closed-Loop Section 6.2 Invariant Verification
   ;; ---------------------------------------------------------------------------
-  (define min-spent-total (+ fault-min-leaked lower-prio-min-spent))
-  (define gas-spent-total (+ fault-gas-leaked lower-prio-gas-spent))
+  ;; Check whether non-supply spend or synthetic fault leak delayed `top-res` ETA:
+  (define m-rate-sec (max 0.1 (flow-stoichiometry-report-m-rate-sec flow-rep)))
+  (define g-rate-sec (max 0.0 (flow-stoichiometry-report-g-rate-sec flow-rep)))
+  (define (reservation-delayed-by-spend? enode)
+    (and enode
+         (let* ([req-m (exact->inexact (sc2-tech-node-min-cost enode))]
+                [req-g (exact->inexact (sc2-tech-node-gas-cost enode))]
+                [m-b (exact->inexact min-before-exec)]
+                [g-b (exact->inexact gas-before-exec)]
+                [wm-b (if (> req-m m-b) (/ (- req-m m-b) m-rate-sec) 0.0)]
+                [wg-b (if (> req-g g-b)
+                          (if (> g-rate-sec 1e-6) (/ (- req-g g-b) g-rate-sec) 999.0)
+                          0.0)]
+                [eta-b (max wm-b wg-b)]
+                [m-slack (max 0.0 (- (+ m-b (* m-rate-sec eta-b)) req-m))]
+                [g-slack (max 0.0 (- (+ g-b (* g-rate-sec eta-b)) req-g))]
+                [tot-m-drain (+ fault-min-leaked lower-prio-min-spent)]
+                [tot-g-drain (+ fault-gas-leaked lower-prio-gas-spent)])
+           (or (and (> req-m 0.0) (> tot-m-drain (+ m-slack 1.0)))
+               (and (> req-g 0.0) (> tot-g-drain (+ g-slack 1.0)))))))
+
   (define cur-escrow-target (hms-state-escrow-target-sym st))
   (cond
     [(or (eq? saving-id 'none)
-         (memq saving-id started-syms)
-         (let ([enode (lookup-sc2-tech-node saving-id)])
-           (or (not enode)
-               (and (<= min-flr 0)
-                    (<= gas-flr 0)
-                    (= fault-min-leaked 0)
-                    (= fault-gas-leaked 0)
-                    (not (and (> (sc2-tech-node-gas-cost enode) 0)
-                              (< (hms-state-gas st) (sc2-tech-node-gas-cost enode)))))
-               (not (memq (sc2-tech-node-category enode) HMS-ESCROW-WATCH-CATEGORIES))
-               (and (hms-true-singleton-tech-node? enode saving-id)
-                    (or (> (hash-ref total-ht saving-id 0) 0)
-                        (memq saving-id (hms-state-researched-upgrades st)))))))
+         (memq saving-id started-syms))
      (set-hms-state-escrow-target-sym! st 'none)
      (set-hms-state-escrow-start-frame! st frame)
      (set-hms-state-escrow-drain-events! st 0)]
@@ -1606,18 +1840,11 @@
      (set-hms-state-escrow-target-sym! st saving-id)
      (set-hms-state-escrow-start-frame! st frame)
      (define enode (lookup-sc2-tech-node saving-id))
-     (define need-m? (and enode (< (hms-state-minerals st) (sc2-tech-node-min-cost enode))))
-     (define need-g? (and enode (< (hms-state-gas st) (sc2-tech-node-gas-cost enode))))
-     (define drained-now?
-       (or (and need-m? (> min-spent-total 0))
-           (and need-g? (> gas-spent-total 0))))
+     (define drained-now? (reservation-delayed-by-spend? enode))
      (set-hms-state-escrow-drain-events! st (if drained-now? 1 0))]
     [else
      (define enode (lookup-sc2-tech-node saving-id))
-     (define need-m? (and enode (< (hms-state-minerals st) (sc2-tech-node-min-cost enode))))
-     (define need-g? (and enode (< (hms-state-gas st) (sc2-tech-node-gas-cost enode))))
-     (when (or (and need-m? (> min-spent-total 0))
-               (and need-g? (> gas-spent-total 0)))
+     (when (reservation-delayed-by-spend? enode)
        (set-hms-state-escrow-drain-events! st (add1 (hms-state-escrow-drain-events st))))
      (define blocked-frames (- frame (hms-state-escrow-start-frame st)))
      (when (and (> blocked-frames HMS-ESCROW-STARVE-MAX-FRAMES)
@@ -1626,14 +1853,15 @@
         st (add1 (hms-state-escrow-starvation-failures st)))
        (hms-record-diag!
         st
-        (format "[ESCROW-STARVATION] ~a/~a f=~a (~as): saving-for=~a blocked ~as with ~a bottleneck drains (bank=~aM/~aG)"
-                race script frame (exact-round (/ frame SC2-FASTER-FPS))
+        (format "[ESCROW-STARVATION] ~a/~a f=~a (~as): saving-for=~a blocked ~as (>45s) with ~a drains (bank=~aM/~aG)"
+                race script frame (exact-round sec)
                 saving-id (exact-round (/ blocked-frames SC2-FASTER-FPS))
                 (hms-state-escrow-drain-events st)
                 (hms-state-minerals st) (hms-state-gas st)))
        (set-hms-state-escrow-start-frame! st frame)
        (set-hms-state-escrow-drain-events! st 0))])
 
+  ;; Cloak Detection Deadline (4:05 vs `cloaked-dt-3m50`)
   (when (and (eq? script 'cloaked-dt-3m50)
              (not (hms-state-cloak-checked? st))
              (>= frame HMS-CLOAK-CHECK-FRAME))
@@ -1646,20 +1874,24 @@
        (format "[CLOAK-DETECTION] ~a/~a f=~a (4:05): zero completed detectors and OC scan energy < 50"
                race script frame))))
 
+  ;; Split-map 4th base deadline (12:00)
   (define post-total-bases
-    (+ (hms-bldg-equiv rb 'hatchery)
-       (hms-bldg-equiv rb 'command-center)
-       (hash-ref rb 'nexus 0)
+    (+ (length (hms-state-bases st))
        (for/sum ([t (in-list (hms-state-in-progress st))]
                  #:when (eq? (hms-in-progress-kind t) 'expand))
          1)))
-  (when (and (<= frame HMS-NAT-DEADLINE-FRAME) (>= post-total-bases 2))
-    (set-hms-state-nat-by-deadline?! st #t))
-  (when (and (<= frame HMS-THIRD-DEADLINE-FRAME) (>= post-total-bases 3))
-    (set-hms-state-third-by-deadline?! st #t))
   (when (and (<= frame HMS-FOURTH-DEADLINE-FRAME) (>= post-total-bases 4))
     (set-hms-state-fourth-by-deadline?! st #t))
 
+  ;; Peaceful 9-Matchup Pro-Curve Checkpoints at 120s, 240s, 360s, 480s, 600s
+  (when (peaceful-script? script)
+    (for ([cp-sec (in-list '(120.0 240.0 360.0 480.0 600.0))])
+      (when (and (>= sec cp-sec)
+                 (not (hash-ref (hms-state-checkpoints-checked st) cp-sec #f)))
+        (hash-set! (hms-state-checkpoints-checked st) cp-sec #t)
+        (hms-verify-pro-checkpoint! st cp-sec))))
+
+  ;; Supply-block ratio & >12.0s hard-block ceiling
   (define-values (post-su post-sc post-sl _post-as) (hms-recompute-supply st))
   (define post-pend-sup
     (for/sum ([t (in-list (hms-state-in-progress st))]
@@ -1672,8 +1904,7 @@
       (and (<= post-sl 0) (= post-pend-sup 0)))
     (when hard-blocked-now?
       (set-hms-state-supply-blocked-steps! st (add1 (hms-state-supply-blocked-steps st))))
-    (if (and hard-blocked-now?
-             (>= (hms-state-minerals st) (sc2-min-cost 'pylon 100))) ; sc2-constant: 100M supply provider cost
+    (if hard-blocked-now?
         (begin
           (set-hms-state-consec-hard-supply-frames!
            st (+ (hms-state-consec-hard-supply-frames st) dt-frames))
@@ -1682,15 +1913,15 @@
              st (add1 (hms-state-supply-deadlock-failures st)))
             (hms-record-diag!
              st
-             (format "[SUPPLY-DEADLOCK] ~a/~a f=~a: supply ~a/~a with ~aM and 0 pending supply for >24s"
-                     race script frame post-su post-sc (hms-state-minerals st)))
+             (format "[SUPPLY-BLOCK>12S] ~a/~a f=~a (~as): supply ~a/~a hard-blocked > 12.0s (bank=~aM)"
+                     race script frame (exact-round sec) post-su post-sc (hms-state-minerals st)))
             (set-hms-state-consec-hard-supply-frames! st 0)))
         (set-hms-state-consec-hard-supply-frames! st 0)))
 
-  dec)
+  out)
 
 ;; =============================================================================
-;; 6. Trajectory & Full 27-Scenario Suite Runners + CLI Formatting
+;; 7. Trajectory & Full 33-Trajectory Suite Runners + CLI Formatting
 ;; =============================================================================
 
 (define (run-headless-macro-trajectory
@@ -1701,26 +1932,74 @@
          #:fault-injector [fault-injector #f])
   (define t0 (current-inexact-monotonic-milliseconds))
   (define st (make-initial-hms-state race script))
+  (define enemy-race (hms-state-enemy-race st))
+  (define mu (pro-matchup-key race enemy-race))
   (define step-dt (max 1 dt-frames))
+
   (let loop ()
     (when (< (hms-state-frame st) horizon-frames)
       (step-hms! st step-dt #:fault-injector fault-injector)
       (loop)))
 
-  (when (eq? script 'peaceful-macro-3base)
-    (when (and (>= horizon-frames HMS-NAT-DEADLINE-FRAME)
-               (not (hms-state-nat-by-deadline? st)))
-      (set-hms-state-peaceful-expansion-failures!
-       st (add1 (hms-state-peaceful-expansion-failures st)))
-      (hms-record-diag!
-       st (format "[EXPANSION-DEADLINE] ~a/~a failed >= 2 bases by 3:30" race script)))
-    (when (and (>= horizon-frames HMS-THIRD-DEADLINE-FRAME)
-               (not (hms-state-third-by-deadline? st)))
-      (set-hms-state-peaceful-expansion-failures!
-       st (add1 (hms-state-peaceful-expansion-failures st)))
-      (hms-record-diag!
-       st (format "[EXPANSION-DEADLINE] ~a/~a failed >= 3 bases by 7:00" race script))))
+  ;; 1. Peaceful Opening Expansion + Primary Upgrade Completion Gates
+  (when (and (peaceful-script? script)
+             (>= horizon-frames (SC2-SECONDS->FRAMES 600.0)))
+    (define curve (lookup-pro-matchup-curve race enemy-race))
+    (define nat-limit (+ (pro-matchup-curve-nat-sec curve) HMS-NAT-START-TOLERANCE-SEC))
+    (define third-limit (+ (pro-matchup-curve-third-sec curve) HMS-THIRD-START-TOL-SEC))
+    (define nat-started-at (hash-ref (hms-state-base-start-sec st) 2 #f))
+    (define third-started-at (hash-ref (hms-state-base-start-sec st) 3 #f))
 
+    (when (or (not nat-started-at) (> nat-started-at nat-limit))
+      (set-hms-state-peaceful-expansion-failures!
+       st (add1 (hms-state-peaceful-expansion-failures st)))
+      (set-hms-state-pro-curve-failures!
+       st (add1 (hms-state-pro-curve-failures st)))
+      (hms-record-diag!
+       st (format "[PRO-EXPAND] ~a (~a): natural started at ~a > limit ~as"
+                  mu script
+                  (if nat-started-at (~r nat-started-at #:precision 1) "never")
+                  (~r nat-limit #:precision 1))))
+
+    (when (or (not third-started-at) (> third-started-at third-limit))
+      (set-hms-state-peaceful-expansion-failures!
+       st (add1 (hms-state-peaceful-expansion-failures st)))
+      (set-hms-state-pro-curve-failures!
+       st (add1 (hms-state-pro-curve-failures st)))
+      (hms-record-diag!
+       st (format "[PRO-EXPAND] ~a (~a): 3rd base started at ~a > limit ~as"
+                  mu script
+                  (if third-started-at (~r third-started-at #:precision 1) "never")
+                  (~r third-limit #:precision 1))))
+
+    (define upg-pair (hash-ref HMS-PRIMARY-UPG-MILESTONE mu #f))
+    (when upg-pair
+      (define upg-sym (car upg-pair))
+      (define upg-limit (+ (cdr upg-pair) HMS-OPENING-UPG-TOL-SEC))
+      (define done-at (hash-ref (hms-state-upgrade-done-sec st) upg-sym #f))
+      (when (or (not done-at) (> done-at upg-limit))
+        (set-hms-state-pro-curve-failures!
+         st (add1 (hms-state-pro-curve-failures st)))
+        (hms-record-diag!
+         st (format "[PRO-UPGRADE] ~a (~a): ~a completed at ~a > limit ~as"
+                    mu script upg-sym
+                    (if done-at (~r done-at #:precision 1) "never")
+                    (~r upg-limit #:precision 1))))))
+
+  ;; 2. Reactive Branch Switch Gate (`< 2.0s` on rush/proxy/block scripts)
+  (define onset-sec (reactive-trigger-onset-sec script))
+  (when (and onset-sec (>= horizon-frames (SC2-SECONDS->FRAMES (+ onset-sec 10.0))))
+    (define branch-sec (hms-state-first-branch-sec st))
+    (when (or (not branch-sec) (> (- branch-sec onset-sec) HMS-BRANCH-SWITCH-MAX-SEC))
+      (set-hms-state-reactive-branch-failures!
+       st (add1 (hms-state-reactive-branch-failures st)))
+      (hms-record-diag!
+       st (format "[REACTIVE-BRANCH] ~a/~a: branched at ~a vs onset ~as (> 2.0s limit)"
+                  race script
+                  (if branch-sec (~r branch-sec #:precision 1) "never")
+                  (~r onset-sec #:precision 1)))))
+
+  ;; 3. Split-map 4th base deadline
   (when (and (eq? script 'split-map-200-14m00)
              (>= horizon-frames HMS-FOURTH-DEADLINE-FRAME)
              (not (hms-state-fourth-by-deadline? st)))
@@ -1729,31 +2008,38 @@
     (hms-record-diag!
      st (format "[EXPANSION-DEADLINE] ~a/~a failed >= 4 bases by 12:00" race script)))
 
+  ;; 4. Supply-Blocked Ratio Gate (`< 2.0%` peaceful, `< 4.0%` crisis)
   (define elig (hms-state-supply-eligible-steps st))
   (define blk (hms-state-supply-blocked-steps st))
   (define sb-ratio
     (if (> elig 0)
         (/ (exact->inexact blk) (exact->inexact elig))
         0.0))
-  (when (>= sb-ratio HMS-MAX-SUPPLY-BLOCK-RATIO)
+  (define max-sb-ratio
+    (if (peaceful-script? script) HMS-PEACEFUL-SUPPLY-MAX HMS-CRISIS-SUPPLY-MAX))
+  (when (>= sb-ratio max-sb-ratio)
     (set-hms-state-supply-deadlock-failures!
      st (add1 (hms-state-supply-deadlock-failures st)))
     (hms-record-diag!
-     st (format "[SUPPLY-RATIO] ~a/~a supply_blocked_ratio=~a >= 0.08"
-                race script (~r sb-ratio #:precision '(= 3)))))
+     st (format "[SUPPLY-RATIO] ~a/~a supply_blocked_ratio=~a >= ~a"
+                race script
+                (~r sb-ratio #:precision '(= 3))
+                (~r max-sb-ratio #:precision '(= 3)))))
 
   (define-values (f-su f-sc _f-sl f-army) (hms-recompute-supply st))
-  (define w-sym (case race [(Zerg) 'drone] [(Terran) 'scv] [else 'probe]))
+  (define w-sym (race-worker-sym race))
   (define total-fails
     (+ (hms-state-escrow-starvation-failures st)
        (hms-state-cloak-detection-failures st)
        (hms-state-peaceful-expansion-failures st)
-       (hms-state-supply-deadlock-failures st)))
+       (hms-state-supply-deadlock-failures st)
+       (hms-state-pro-curve-failures st)
+       (hms-state-reactive-branch-failures st)))
   (define elapsed (- (current-inexact-monotonic-milliseconds) t0))
 
   (hms-trajectory-result
    race
-   (hms-state-enemy-race st)
+   enemy-race
    script
    (hms-state-frame st)
    elapsed
@@ -1771,7 +2057,9 @@
    (hms-state-cloak-detection-failures st)
    (hms-state-peaceful-expansion-failures st)
    (hms-state-supply-deadlock-failures st)
-   (reverse (hms-state-diagnostics st))))
+   (reverse (hms-state-diagnostics st))
+   (hms-state-pro-curve-failures st)
+   (hms-state-reactive-branch-failures st)))
 
 (define (parse-hms-races raw)
   (cond
@@ -1814,7 +2102,9 @@
           (hms-trajectory-result-cloak-detection-failures r)
           (hms-trajectory-result-peaceful-expansion-failures r)
           (hms-trajectory-result-supply-deadlock-failures r)
-          (hms-trajectory-result-diagnostics r)))
+          (hms-trajectory-result-diagnostics r)
+          (hms-trajectory-result-pro-curve-failures r)
+          (hms-trajectory-result-reactive-branch-failures r)))
 
 (define (vec->hms-result v)
   (hms-trajectory-result
@@ -1822,7 +2112,8 @@
    (vector-ref v 4) (vector-ref v 5) (vector-ref v 6) (vector-ref v 7)
    (vector-ref v 8) (vector-ref v 9) (vector-ref v 10) (vector-ref v 11)
    (vector-ref v 12) (vector-ref v 13) (vector-ref v 14) (vector-ref v 15)
-   (vector-ref v 16) (vector-ref v 17) (vector-ref v 18) (vector-ref v 19)))
+   (vector-ref v 16) (vector-ref v 17) (vector-ref v 18) (vector-ref v 19)
+   (vector-ref v 20) (vector-ref v 21)))
 
 (define (hms-place-worker pch)
   (with-handlers ([exn:fail?
@@ -1865,7 +2156,7 @@
              (not fault-injector)
              (place-enabled?)
              (>= (length job-pairs) 6))
-        (let* ([worker-cnt (min 9 (max 2 (processor-count)) (length job-pairs))]
+        (let* ([worker-cnt (min 16 (max 2 (processor-count)) (length job-pairs))] ; governor-param: <= 16 places parallelizes 33 trajectories cleanly
                [shards (partition-into-buckets job-pairs worker-cnt)]
                [places
                 (for/list ([sh (in-list shards)])
@@ -1902,6 +2193,8 @@
   (define clk-f (for/sum ([x (in-list results)]) (hms-trajectory-result-cloak-detection-failures x)))
   (define exp-f (for/sum ([x (in-list results)]) (hms-trajectory-result-peaceful-expansion-failures x)))
   (define sup-f (for/sum ([x (in-list results)]) (hms-trajectory-result-supply-deadlock-failures x)))
+  (define pro-f (for/sum ([x (in-list results)]) (hms-trajectory-result-pro-curve-failures x)))
+  (define brn-f (for/sum ([x (in-list results)]) (hms-trajectory-result-reactive-branch-failures x)))
   (define all-diags
     (apply append (map hms-trajectory-result-diagnostics results)))
   (hms-suite-report
@@ -1914,14 +2207,13 @@
    exp-f
    sup-f
    results
-   all-diags))
+   all-diags
+   pro-f
+   brn-f))
 
 (define (hms-suite-report->jsexpr rep)
   (hasheq
-   'passed (zero? (+ (hms-suite-report-escrow-starvation-failures rep)
-                     (hms-suite-report-cloak-detection-failures rep)
-                     (hms-suite-report-peaceful-expansion-failures rep)
-                     (hms-suite-report-supply-deadlock-failures rep)))
+   'passed (= (hms-suite-report-trajectories-failed rep) 0)
    'trajectories_run (hms-suite-report-trajectories-run rep)
    'trajectories_passed (hms-suite-report-trajectories-passed rep)
    'trajectories_failed (hms-suite-report-trajectories-failed rep)
@@ -1930,6 +2222,8 @@
    'cloak_detection_failures (hms-suite-report-cloak-detection-failures rep)
    'peaceful_expansion_failures (hms-suite-report-peaceful-expansion-failures rep)
    'supply_deadlock_failures (hms-suite-report-supply-deadlock-failures rep)
+   'pro_curve_failures (hms-suite-report-pro-curve-failures rep)
+   'reactive_branch_failures (hms-suite-report-reactive-branch-failures rep)
    'diagnostics (hms-suite-report-failure-diagnostics rep)
    'trajectories
    (for/list ([r (in-list (hms-suite-report-results rep))])
@@ -1950,20 +2244,20 @@
       'cloak_detection_failures (hms-trajectory-result-cloak-detection-failures r)
       'peaceful_expansion_failures (hms-trajectory-result-peaceful-expansion-failures r)
       'supply_deadlock_failures (hms-trajectory-result-supply-deadlock-failures r)
+      'pro_curve_failures (hms-trajectory-result-pro-curve-failures r)
+      'reactive_branch_failures (hms-trajectory-result-reactive-branch-failures r)
       'diagnostics (hms-trajectory-result-diagnostics r)))))
 
 (define (format-hms-suite-report rep)
   (define out (open-output-string))
-  (define ok?
-    (and (= (hms-suite-report-escrow-starvation-failures rep) 0)
-         (= (hms-suite-report-cloak-detection-failures rep) 0)
-         (= (hms-suite-report-peaceful-expansion-failures rep) 0)
-         (= (hms-suite-report-supply-deadlock-failures rep) 0)))
-  (fprintf out "=== GATE 1.5 HEADLESS MACRO & ESCROW PHYSICS SIMULATOR: ~a (~a/~a trajectories, ~a ms) ===\n"
+  (define ok? (= (hms-suite-report-trajectories-failed rep) 0))
+  (fprintf out "=== GATE 1.5 HEADLESS MACRO & PRO-CURVE SIMULATOR: ~a (~a/~a trajectories, ~a ms) ===\n"
            (if ok? "PASS" "FAIL")
            (hms-suite-report-trajectories-passed rep)
            (hms-suite-report-trajectories-run rep)
            (exact-round (hms-suite-report-elapsed-ms rep)))
+  (fprintf out "  pro-curve-failures          : ~a\n" (hms-suite-report-pro-curve-failures rep))
+  (fprintf out "  reactive-branch-failures    : ~a\n" (hms-suite-report-reactive-branch-failures rep))
   (fprintf out "  escrow-starvation-failures  : ~a\n" (hms-suite-report-escrow-starvation-failures rep))
   (fprintf out "  cloak-detection-failures    : ~a\n" (hms-suite-report-cloak-detection-failures rep))
   (fprintf out "  peaceful-expansion-failures : ~a\n" (hms-suite-report-peaceful-expansion-failures rep))

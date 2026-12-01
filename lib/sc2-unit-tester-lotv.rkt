@@ -14,7 +14,6 @@
 ;;      `evaluate-disruptor-snipe-and-cooldowns`, `should-commit-through-splash?`,
 ;;      `plan-avoid-siege-tank-and-lurker-splash-zones`,
 ;;      `step-pro-spellcaster-micro!`, `plan-own-wall-integrity-defense`,
-;;      `select-worker-drill-stack-mineral-patch`,
 ;;      `translate-bot-actions->sc2-raw-commands`,
 ;;      `evaluate-build-order-tactical-plan`, `plan-multi-base-adept-harass`).
 ;; =============================================================================
@@ -27,7 +26,6 @@
          "sc2-game-constants.rkt"
          "sc2-placement.rkt"
          "sc2-protobuf-ws.rkt"
-         "econ-ledger.rkt"
          "tactics/zerg-burrow-micro.rkt"
          "tactics/disruptor-micro.rkt"
          "plan/wall-and-block.rkt"
@@ -1404,7 +1402,6 @@
                                    #:scv-repair? [scv-repair? #f]
                                    #:kite-ranged? [kite-ranged? #f]
                                    #:proxy-snipe? [proxy-snipe? #f])
-  (record-planner! w 'select-worker-drill-stack-mineral-patch)
   (record-planner! w 'translate-bot-actions->sc2-raw-commands)
   (define patches (sim-world-mineral-patches w))
   (define ths (sim-world-townhalls w))
@@ -1420,10 +1417,7 @@
         (values thx thy)
         (values (/ (for/sum ([e (in-list combat-enemies)]) (sim-unit-x e)) (fl (length combat-enemies)))
                 (/ (for/sum ([e (in-list combat-enemies)]) (sim-unit-y e)) (fl (length combat-enemies))))))
-  (when (and (pair? workers) (pair? patches))
-    (define patch (select-worker-drill-stack-mineral-patch ecx ecy thx thy patches))
-    (when (and patch (zero? (sim-world-frame w)))
-      (define patch-id (hash-ref patch 'id 901))
+  (when (and (pair? workers) (pair? patches) (zero? (sim-world-frame w)))
       (define sc2-allies
         (for/list ([u (in-list workers)])
           (sc2-unit 1 1 (sim-unit-id u) 104 2
@@ -1452,16 +1446,15 @@
                          (cons sc2-th (append sc2-allies sc2-patches sc2-enemies))
                          '() '() (sc2-point3d thx thy 0.0) '() '() '() '() '() '()))
       (define first-e (and (pair? combat-enemies) (car combat-enemies)))
-      (define act (list 'worker-drill-stack-attack
+      (define act (list 'pull-workers-attack
                         (map sim-unit-id workers)
-                        patch-id
                         (if first-e (sim-unit-id first-e) 0)
                         ecx ecy))
       (define cmds (translate-bot-actions->sc2-raw-commands (list act) obs))
       (when (and (pair? cmds)
                  (for/and ([c (in-list cmds)])
                    (= (sc2-raw-unit-command-ability-id c) 23)))
-        (record-tactic! w 'note-r4-c-suppressed-far-mineral-walk-emitted-attack-23))))
+        (record-tactic! w 'note-r4-c-suppressed-far-mineral-walk-emitted-attack-23)))
   ;; Non-worker ranged defender kiting (e.g. early Marine vs Zealot+Workers)
   (when kite-ranged?
     (for ([u (in-list non-workers)])
@@ -1914,7 +1907,6 @@
     ;; 6. Worker Rush vs TownHall-Adjacent Stacked Enemy Probes (`[NOTE-R4-C]`)
     ;; -------------------------------------------------------------------------
     [(worker-rush-townhall-stack-mineral-drill)
-     (record-planner! w 'select-worker-drill-stack-mineral-patch)
      (record-planner! w 'translate-bot-actions->sc2-raw-commands)
      (define patches (sim-world-mineral-patches w))
      (define ths (sim-world-townhalls w))
@@ -1926,11 +1918,7 @@
            (values thx thy)
            (values (/ (for/sum ([e (in-list enemies)]) (sim-unit-x e)) (fl (length enemies)))
                    (/ (for/sum ([e (in-list enemies)]) (sim-unit-y e)) (fl (length enemies))))))
-     (define patch
-       (select-worker-drill-stack-mineral-patch ecx ecy thx thy patches))
-     ;; Exercise real `sc2-protobuf-ws.rkt` [NOTE-R4-C] distance guard on frame 0
-     (when (and patch (zero? (sim-world-frame w)))
-       (define patch-id (hash-ref patch 'id 901))
+     (when (and (pair? patches) (zero? (sim-world-frame w)))
        (define sc2-allies
          (for/list ([u (in-list allies)])
            (sc2-unit 1 1 (sim-unit-id u) 104 1
@@ -1959,13 +1947,12 @@
                           (cons sc2-th (append sc2-allies sc2-patches sc2-enemies))
                           '() '() (sc2-point3d thx thy 0.0) '() '() '() '() '() '()))
        (define first-e (and (pair? enemies) (car enemies)))
-       (define act (list 'worker-drill-stack-attack
+       (define act (list 'pull-workers-attack
                          (map sim-unit-id allies)
-                         patch-id
                          (if first-e (sim-unit-id first-e) 0)
                          ecx ecy))
        (define cmds (translate-bot-actions->sc2-raw-commands (list act) obs))
-       ;; Verify [NOTE-R4-C]: must emit `23` (attack), never `3666` (mineral-walk away from TH)!
+       ;; Verify [NOTE-R4-C]: must emit `23` (attack), never `3666`!
        (when (and (pair? cmds)
                   (for/and ([c (in-list cmds)])
                     (= (sc2-raw-unit-command-ability-id c) 23)))
@@ -2041,17 +2028,6 @@
     [(glaive-adept-shade-bypass-fortified-choke)
      (record-planner! w 'evaluate-build-order-tactical-plan)
      (record-planner! w 'plan-multi-base-adept-harass)
-     ;; Consult strategic timing planner (choke fortified vs exposed mineral line)
-     (void (evaluate-build-order-tactical-plan
-            #:race 'Protoss
-            #:enemy-race 'Terran
-            #:frame (inexact->exact (round (* 360.0 SC2-FASTER-FPS)))
-            #:supply-used 52
-            #:unit-counts (hasheq 'adept (length allies))
-            #:researched-upgrades '(resonating-glaives)
-            #:enemy-unit-counts (hasheq 'siege-tank-sieged 1 'scv 16)
-            #:enemy-building-counts (hasheq 'bunker 1)
-            #:lanchester-ratio 1.15))
      (define scv-targets (filter (lambda (u) (eq? (sim-unit-type u) 'scv)) enemies))
      (define ready-adepts
        (filter (lambda (u) (and (not (sim-unit-shade-active? u))
@@ -2580,7 +2556,7 @@
     "Worker Rush vs TownHall-Adjacent Stacked Enemy Probes ([NOTE-R4-C])"
     "12 Drones vs 12 stacked enemy Probes <= 4.0t from TownHall"
     'standard 650 'enemy 'ally
-    '(select-worker-drill-stack-mineral-patch translate-bot-actions->sc2-raw-commands)
+    '(translate-bot-actions->sc2-raw-commands)
     setup-worker-drill)
    (lotv-scenario-spec
     'protoss-natural-wall-doorway-hold-vs-ling-flood
@@ -2639,41 +2615,41 @@
     'standard 750 'enemy 'ally
     '(step-pro-spellcaster-micro! spell-valid-for-target-attrs?)
     setup-sentry-queen-scv-defense)
-   ;; 15–19: Worker Rush Matrix
+   ;; 15-19: Worker Rush Matrix
    (lotv-scenario-spec
     'worker-rush-terran-scv-repair-pocket-vs-12-worker
     "Worker Rush: Terran SCV Mutual Repair Pocket vs 12 Stacked Probes"
     "12 SCVs + CC vs 12 mineral-stacked enemy Probes"
     'standard 650 'enemy 'ally
-    '(select-worker-drill-stack-mineral-patch translate-bot-actions->sc2-raw-commands spell-valid-for-target-attrs?)
+    '(translate-bot-actions->sc2-raw-commands spell-valid-for-target-attrs?)
     setup-worker-terran-repair-pocket)
    (lotv-scenario-spec
     'worker-rush-protoss-probe-shield-regen-kite-vs-12-worker
     "Worker Rush: Protoss Probe Shield Kite/Regen vs 12 Stacked Drones"
     "12 Probes + Nexus vs 12 mineral-stacked enemy Drones"
     'standard 650 'enemy 'ally
-    '(select-worker-drill-stack-mineral-patch translate-bot-actions->sc2-raw-commands)
+    '(translate-bot-actions->sc2-raw-commands)
     setup-worker-protoss-shield-kite)
    (lotv-scenario-spec
     'worker-rush-townhall-focus-mineral-stack-breaker
     "Worker Rush: TownHall Focus & 60 dmg/frame Mineral-Walk Stack Breaker (#222)"
     "12 Drones + Hatchery vs 12 tight mineral-stacked Probes (60 dmg/frame volleys)"
     'standard 650 'enemy 'ally
-    '(select-worker-drill-stack-mineral-patch translate-bot-actions->sc2-raw-commands)
+    '(translate-bot-actions->sc2-raw-commands)
     setup-worker-townhall-stack-breaker)
    (lotv-scenario-spec
     'worker-rush-mixed-workers-plus-early-zealot-or-marine
     "Worker Rush: Mixed 12 SCVs + Early Marine Kite vs 11 Stacked Probes + Zealot"
     "12 SCVs + 1 Marine + CC vs 11 stacked Probes + 1 Zealot"
     'standard 700 'enemy 'ally
-    '(select-worker-drill-stack-mineral-patch translate-bot-actions->sc2-raw-commands)
+    '(translate-bot-actions->sc2-raw-commands)
     setup-worker-mixed-early-unit)
    (lotv-scenario-spec
     'worker-rush-proxy-cannon-or-bunker-builder-snipe
     "Worker Rush: Proxy Cannon + Builder Snipe Squad vs 8 Stacked Probes"
     "12 Probes vs Proxy Pylon + Incomplete Photon Cannon + Builder + 8 stacked Probes"
     'standard 700 'enemy 'ally
-    '(select-worker-drill-stack-mineral-patch translate-bot-actions->sc2-raw-commands)
+    '(translate-bot-actions->sc2-raw-commands)
     setup-worker-proxy-builder-snipe)))
 
 (define LOTV-UNIT-TESTER-SCENARIO-IDS

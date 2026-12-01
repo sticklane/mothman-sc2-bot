@@ -1,0 +1,46 @@
+#lang racket/base
+(require "../dsl.rkt")
+(provide tvz-proxy-2rax-bunker)
+
+(define-build tvz-proxy-2rax-bunker
+  #:matchup TvZ
+  #:archetype one-base-all-in
+  #:summary "17-SCV gasless off-path proxy 2-Barracks Marine + forward Bunker rush denying Zerg natural"
+
+  #:steps
+  ([13  supply-depot]
+   [15  barracks         #:placement proxy]
+   [15  barracks         #:placement proxy]
+   [@rax marine 4]
+   [17  supply-depot]
+   [17  orbital-command]
+   [18  bunker           #:placement proxy]
+   [20  marine 12]
+   [24  supply-depot]
+   [25  refinery])
+
+  #:energy
+  (#:mule-policy immediate #:scan-reserve-sec 300.0)
+
+  #:branches ()
+
+  #:handoff
+  (#:at (all-steps-started?)
+   #:worker-cap 17
+   #:release-at 360.0
+   #:max-bases 1
+   #:comp ([marine 0.80] [marauder 0.20])
+   #:tech-chain (barracks-techlab factory)
+   #:upgrades ())
+
+  #:cheese
+  (#:worker-cap 17
+   #:max-bases 1
+   #:proxy-kind off-path-mid
+   #:proxy-dispatch-sec 4.0
+   #:proxy-workers 2
+   #:proxy-buildings (barracks barracks bunker)
+   #:hit-trigger (#:min-combat-supply 4 #:min-sec 115.0 #:unit marine #:upgrade #f)
+   #:pull-workers 4
+   #:fallback-sec 360.0
+   #:followup TvZ-REAPER-FE-111-BIO-TANK))

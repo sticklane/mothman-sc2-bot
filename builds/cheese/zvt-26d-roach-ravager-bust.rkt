@@ -1,0 +1,51 @@
+#lang racket/base
+(require "../dsl.rkt")
+(provide zvt-26d-roach-ravager-bust)
+
+(define-build zvt-26d-roach-ravager-bust
+  #:matchup ZvT
+  #:archetype roach-ravager-timing
+  #:summary "16 Hatch, 18 Gas, 17 Pool, 22 2nd Gas, 26-Drone cutoff into 12 Roaches, 4 Ravagers, and Speedling bunker bust"
+
+  #:steps
+  ([13  overlord]
+   [16  expand]
+   [18  extractor]
+   [17  spawning-pool]
+   [19  overlord]
+   [@pool queen 2]
+   [@pool zergling 4]
+   [@gas>=100 metabolic-boost]
+   [22  extractor        #:total 2]
+   [24  roach-warren]
+   [26  overlord]
+   [30  overlord]
+   [@roach-warren roach 12]
+   [44  ravager 4]
+   [48  zergling 24])
+
+  #:energy
+  (#:queen-policy inject-first-then-creep)
+
+  #:branches ()
+
+  #:handoff
+  (#:at (all-steps-started?)
+   #:worker-cap 26
+   #:release-at 390.0
+   #:max-bases 2
+   #:comp ([ravager 0.40] [roach 0.35] [zergling 0.25])
+   #:tech-chain ()
+   #:upgrades ())
+
+  #:cheese
+  (#:worker-cap 26
+   #:max-bases 2
+   #:proxy-kind none
+   #:proxy-dispatch-sec 0.0
+   #:proxy-workers 0
+   #:proxy-buildings ()
+   #:hit-trigger (#:min-combat-supply 28 #:min-sec 280.0 #:unit ravager #:upgrade #f)
+   #:pull-workers 0
+   #:fallback-sec 390.0
+   #:followup ZvT-16-HATCH-MACRO))

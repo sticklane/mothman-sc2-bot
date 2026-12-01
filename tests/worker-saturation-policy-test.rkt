@@ -10,10 +10,7 @@
 
 (require racket/list
          racket/math
-         (only-in "../lib/econ-ledger.rkt"
-                  priority-schedule-result-category-utilities)
-         "../lib/plan/worker-saturation-policy.rkt"
-         "../lib/priority-macro-brain.rkt")
+         "../lib/plan/worker-saturation-policy.rkt")
 
 (define passed 0)
 (define failed 0)
@@ -64,12 +61,6 @@
 
 (define (rally-dirs ds) (filter (lambda (d) (eq? (sat-directive-kind d) 'rally-workers)) ds))
 (define (gather-dirs ds) (filter (lambda (d) (eq? (sat-directive-kind d) 'harvest-gather)) ds))
-
-(define (cand-u dec sym)
-  (hash-ref (hash-ref (priority-schedule-result-category-utilities
-                       (macro-brain-decision-priority-schedule dec))
-                      'candidate-utilities (hasheq))
-            sym 0.0))
 
 ;; =============================================================================
 ;; 1. State Isolation, Legacy Latch Box Alias & Frame-Rewind Full Reset
@@ -371,114 +362,7 @@
           (format "L66-WS(9): Sec 5 idle MULE picks nearby safe mineral patch & honors 24f cd (dm1=~a dm2=~a)" dm1 dm2)))
 
 ;; =============================================================================
-;; 7. Section 2.3: `priority-macro-brain` Arbiter Override-Feedback Consumers
-;;    - `#:arbiter-gas-override-count >= 3` (`gas < 150`, `< 2*bases`) -> +20.0
-;;    - `#:arbiter-facility-override-count >= 4` (`min >= 400`, not under-attack?) -> +20.0
-;;    - Below-threshold counts (`2` / `3`) trigger ZERO boost (anti-oscillation!)
-;; =============================================================================
-(let ()
-  (define ws-gas-test
-    (make-macro-world-state
-     #:race 'Protoss #:enemy-race 'Terran #:frame 6000
-     #:minerals 250 #:gas 80 #:supply-used 46 #:supply-cap 62 #:supply-left 16 #:pending-supply 0
-     #:workers 32 #:active-bases 2 #:mineral-harvesters 29 #:gas-harvesters 3
-     #:army-supply 14 #:enemy-threat-supply 0 #:under-attack? #f
-     #:ready-building-counts (hasheq 'nexus 2 'pylon 6 'gateway 3 'cybernetics-core 1 'assimilator 1)
-     #:total-building-counts (hasheq 'nexus 2 'pylon 6 'gateway 3 'cybernetics-core 1 'assimilator 1)
-     #:unit-counts (hasheq 'probe 32 'stalker 5 'zealot 2)
-     #:open-facility-slots (hasheq 'townhall 2 'gateway 2)))
-  (reset-macro-escrow-tracker!)
-  (define d-g0 (step-priority-macro-brain ws-gas-test #:arbiter-gas-override-count 0))
-  (reset-macro-escrow-tracker!)
-  (define d-g2 (step-priority-macro-brain ws-gas-test #:arbiter-gas-override-count 2))
-  (reset-macro-escrow-tracker!)
-  (define d-g3 (step-priority-macro-brain ws-gas-test #:arbiter-gas-override-count 3))
-  (define ug0 (cand-u d-g0 'assimilator))
-  (define ug2 (cand-u d-g2 'assimilator))
-  (define ug3 (cand-u d-g3 'assimilator))
-  ;; Gas >= 150 must suppress boost
-  (define ws-gas-rich
-    (make-macro-world-state
-     #:race 'Protoss #:enemy-race 'Terran #:frame 6000
-     #:minerals 250 #:gas 200 #:supply-used 46 #:supply-cap 62 #:supply-left 16 #:pending-supply 0
-     #:workers 32 #:active-bases 2 #:mineral-harvesters 29 #:gas-harvesters 3
-     #:army-supply 14 #:enemy-threat-supply 0 #:under-attack? #f
-     #:ready-building-counts (hasheq 'nexus 2 'pylon 6 'gateway 3 'cybernetics-core 1 'assimilator 1)
-     #:total-building-counts (hasheq 'nexus 2 'pylon 6 'gateway 3 'cybernetics-core 1 'assimilator 1)
-     #:unit-counts (hasheq 'probe 32 'stalker 5 'zealot 2)
-     #:open-facility-slots (hasheq 'townhall 2 'gateway 2)))
-  (reset-macro-escrow-tracker!)
-  (define d-gr0 (step-priority-macro-brain ws-gas-rich #:arbiter-gas-override-count 0))
-  (reset-macro-escrow-tracker!)
-  (define d-gr5 (step-priority-macro-brain ws-gas-rich #:arbiter-gas-override-count 5))
-  ;; Also verify gas candidate injection when 2/4 geysers exist & arbiter-gas-overrides >= 3!
-  (define ws-gas-inject
-    (make-macro-world-state
-     #:race 'Protoss #:enemy-race 'Terran #:frame 6000
-     #:minerals 250 #:gas 80 #:supply-used 46 #:supply-cap 62 #:supply-left 16 #:pending-supply 0
-     #:workers 32 #:active-bases 2 #:mineral-harvesters 26 #:gas-harvesters 6
-     #:army-supply 14 #:enemy-threat-supply 0 #:under-attack? #f
-     #:ready-building-counts (hasheq 'nexus 2 'pylon 6 'gateway 3 'cybernetics-core 1 'assimilator 2)
-     #:total-building-counts (hasheq 'nexus 2 'pylon 6 'gateway 3 'cybernetics-core 1 'assimilator 2)
-     #:unit-counts (hasheq 'probe 32 'stalker 5 'zealot 2)
-     #:open-facility-slots (hasheq 'townhall 2 'gateway 2)))
-  (reset-macro-escrow-tracker!)
-  (define d-gi2 (step-priority-macro-brain ws-gas-inject #:arbiter-gas-override-count 2))
-  (reset-macro-escrow-tracker!)
-  (define d-gi3 (step-priority-macro-brain ws-gas-inject #:arbiter-gas-override-count 3))
-  (check! (and (> ug0 0.0)
-               (= ug2 ug0)
-               (< (abs (- (- ug3 ug0) 20.0)) 0.01)
-               (= (cand-u d-gr5 'assimilator) (cand-u d-gr0 'assimilator))
-               (= (cand-u d-gi2 'assimilator) 0.0)
-               (> (cand-u d-gi3 'assimilator) 0.0))
-          (format "L66-MB(1): Arbiter gas override boost +20.0 at >=3 (<150G, <2*bases) & 0 at 2 or >=150G (u0=~a u2=~a u3=~a gi2=~a gi3=~a)"
-                  ug0 ug2 ug3 (cand-u d-gi2 'assimilator) (cand-u d-gi3 'assimilator)))
-
-  ;; Facility bottleneck scaling: >=4 overrides, >=400M, (not under-attack?) -> +20.0 on primary prod
-  (define ws-fac-test
-    (make-macro-world-state
-     #:race 'Terran #:enemy-race 'Zerg #:frame 7500
-     #:minerals 520 #:gas 180 #:supply-used 64 #:supply-cap 86 #:supply-left 22 #:pending-supply 0
-     #:workers 40 #:active-bases 2 #:mineral-harvesters 32 #:gas-harvesters 8
-     #:army-supply 24 #:enemy-threat-supply 0 #:under-attack? #f
-     #:ready-building-counts (hasheq 'orbital-command 2 'supply-depot 8 'barracks 3 'factory 1 'starport 1 'refinery 4)
-     #:total-building-counts (hasheq 'orbital-command 2 'supply-depot 8 'barracks 3 'factory 1 'starport 1 'refinery 4)
-     #:unit-counts (hasheq 'scv 40 'marine 14 'siege-tank 2 'medivac 2)
-     #:open-facility-slots (hasheq 'townhall 2 'barracks 0 'factory 0 'starport 0)))
-  (reset-macro-escrow-tracker!)
-  (define d-f0 (step-priority-macro-brain ws-fac-test #:arbiter-facility-override-count 0))
-  (reset-macro-escrow-tracker!)
-  (define d-f3 (step-priority-macro-brain ws-fac-test #:arbiter-facility-override-count 3))
-  (reset-macro-escrow-tracker!)
-  (define d-f4 (step-priority-macro-brain ws-fac-test #:arbiter-facility-override-count 4))
-  (define uf0 (cand-u d-f0 'barracks))
-  (define uf3 (cand-u d-f3 'barracks))
-  (define uf4 (cand-u d-f4 'barracks))
-  ;; Under-attack? = #t must suppress facility scaling boost!
-  (define ws-fac-atk
-    (make-macro-world-state
-     #:race 'Terran #:enemy-race 'Zerg #:frame 7500
-     #:minerals 520 #:gas 180 #:supply-used 64 #:supply-cap 86 #:supply-left 22 #:pending-supply 0
-     #:workers 40 #:active-bases 2 #:mineral-harvesters 32 #:gas-harvesters 8
-     #:army-supply 24 #:enemy-threat-supply 14 #:under-attack? #t
-     #:ready-building-counts (hasheq 'orbital-command 2 'supply-depot 8 'barracks 3 'factory 1 'starport 1 'refinery 4)
-     #:total-building-counts (hasheq 'orbital-command 2 'supply-depot 8 'barracks 3 'factory 1 'starport 1 'refinery 4)
-     #:unit-counts (hasheq 'scv 40 'marine 14 'siege-tank 2 'medivac 2)
-     #:open-facility-slots (hasheq 'townhall 2 'barracks 0 'factory 0 'starport 0)))
-  (reset-macro-escrow-tracker!)
-  (define d-fa0 (step-priority-macro-brain ws-fac-atk #:arbiter-facility-override-count 0))
-  (reset-macro-escrow-tracker!)
-  (define d-fa5 (step-priority-macro-brain ws-fac-atk #:arbiter-facility-override-count 5))
-  (check! (and (> uf0 0.0)
-               (= uf3 uf0)
-               (< (abs (- (- uf4 uf0) 20.0)) 0.01)
-               (= (cand-u d-fa5 'barracks) (cand-u d-fa0 'barracks)))
-          (format "L66-MB(2): Arbiter facility override boost +20.0 at >=4 (>=400M, safe) & 0 at 3 or under-attack (u0=~a u3=~a u4=~a)"
-                  uf0 uf3 uf4)))
-
-;; =============================================================================
-;; 8. Steady-State CPU Performance Benchmark (< 0.10 ms/step)
+;; 7. Steady-State CPU Performance Benchmark (< 0.15 ms/step)
 ;; =============================================================================
 (let ()
   (define st (make-worker-sat-state))

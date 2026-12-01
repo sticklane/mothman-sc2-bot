@@ -24,7 +24,7 @@
          racket/runtime-path
          "sc2-common.rkt"
          "bot-runtime.rkt"
-         "econ-ledger.rkt"
+         "macro/engine.rkt"
          "mirror-mind-predictor.rkt"
          "sc2-combat-eval.rkt")
 
@@ -236,8 +236,6 @@
     mirror-spatial-maneuver
     mirror-bo-tree-prediction
     mirror-horizon-curve
-    worker-drill-stack-attack
-    counter-enemy-worker-drill
     evacuate-workers-from-stasis-ward
     trigger-stasis-ward-single-unit
     stasis-worker-stoppage-compensation
@@ -1428,135 +1426,66 @@
 
   (values crashes contract-violations checks))
 
-;; Target 4: `evaluate-coupled-macro-governor`, `evaluate-adaptive-build-and-tech-plan`,
-;;           `evaluate-guns-vs-butter-ppf`, `compute-optimal-gas-workers` (`lib/econ-ledger.rkt`)
+;; Target 4: Clean-sheet v2 macro engine (`step-macro-engine!` in `lib/macro/engine.rkt`)
 (define (fuzz-econ-ledger-suite! obs prng)
   (define crashes '())
   (define contract-violations '())
   (define checks 0)
 
-  (define race (hash-ref obs 'actual-race (hash-ref obs 'race 'Zerg)))
-  (define frame (hash-ref obs 'frame 0))
-  (define minerals (hash-ref obs 'minerals 200))
-  (define gas (hash-ref obs 'gas 100))
-  (define supply-left (hash-ref obs 'supply-left 4))
-  (define supply-cap (hash-ref obs 'supply-cap 22))
-  (define depleting-bases (hash-ref obs 'depleting-bases 0))
-  (define ally-units (hash-ref obs 'ally-units '()))
-  (define ally-bldgs (hash-ref obs 'ally-buildings '()))
-  (define bldg-syms
-    (if (list? ally-bldgs)
-        (map extract-unit-type-sym ally-bldgs)
-        '()))
-  (define unit-syms
-    (if (list? ally-units)
-        (map extract-unit-type-sym ally-units)
-        '()))
+  (define raw-race (hash-ref obs 'actual-race (hash-ref obs 'race 'Zerg)))
+  (define race (if (memq raw-race '(Zerg Terran Protoss)) raw-race 'Zerg))
+  (define frame (let ([f (hash-ref obs 'frame 0)]) (if (and (exact-integer? f) (>= f 0)) f 0)))
+  (define min-v (let ([m (hash-ref obs 'minerals 200)]) (if (and (real? m) (not (nan? m)) (not (infinite? m))) (max 0 (inexact->exact (floor m))) 0)))
+  (define gas-v (let ([g (hash-ref obs 'gas 100)]) (if (and (real? g) (not (nan? g)) (not (infinite? g))) (max 0 (inexact->exact (floor g))) 0)))
+  (define sup-u (max 0 (min 200 (+ 12 (prng 120))))) ; physics: LotV max supply 200
+  (define sup-c (max sup-u (min 200 (+ sup-u (prng 24))))) ; physics: LotV max supply 200
 
-  ;; 4a. `evaluate-coupled-macro-governor`
   (with-handlers ([exn:fail?
                    (lambda (e)
-                     (set! crashes (cons (list 'evaluate-coupled-macro-governor (exn-message e) obs) crashes)))])
+                     (set! crashes (cons (list 'step-macro-engine! (exn-message e) obs) crashes)))])
     (set! checks (add1 checks))
-    (evaluate-coupled-macro-governor
-     #:race race
-     #:frame frame
-     #:minerals minerals
-     #:gas gas
-     #:supply-left supply-left
-     #:active-bases (if (list? ally-bldgs) (length ally-bldgs) 1)
-     #:depleting-bases depleting-bases
-     #:workers (if (list? ally-units) (length ally-units) 12)
-     #:pending-workers (prng 4)
-     #:production-facilities (max 1 (prng 6))
-     #:busy-facilities (prng 6)
-     #:busy-townhalls (prng 4)
-     #:under-crisis? (= (prng 5) 0)
-     #:recommended-min-bases (add1 (prng 5))))
-
-  ;; 4b. `evaluate-adaptive-build-and-tech-plan`
-  (define tech-plan
-    (with-handlers ([exn:fail?
-                     (lambda (e)
-                       (set! crashes (cons (list 'evaluate-adaptive-build-and-tech-plan (exn-message e) obs) crashes))
-                       #f)])
-      (set! checks (add1 checks))
-      (evaluate-adaptive-build-and-tech-plan
+    (define mst (make-macro-engine-state))
+    (define minp
+      (macro-step-input
+       frame
        race
-       #:ally-buildings bldg-syms
-       #:ally-units unit-syms
-       #:researched-upgrades '()
-       #:enemy-archetype (prng-pick prng '(standard-macro bio-ball mech-siege air-fleet sky-toss muta-flock stalker-colossus roach-ravager lurker-contain early-rush))
-       #:mirror-predicted-unit (prng-pick prng SAMPLE-ENEMY-UNITS)
-       #:mirror-macro-verdict (prng-pick prng '(punish-And-Deny-Greedy-Expand out-Expand-Passive-Turtle defend-All-In-Then-Counter-Expand pace-Macro-And-Disrupt))
-       #:requires-detection? (= (prng 3) 0)
-       #:requires-anti-air? (= (prng 3) 0)
-       #:enemy-upgrade-advantage (- (prng 4) 1)
-       #:minerals minerals
-       #:gas gas)))
-
-  (when (adaptive-tech-plan? tech-plan)
-    ;; Validate every priority upgrade & emitted next-action in `adaptive-tech-plan`
-    (for ([u (in-list (adaptive-tech-plan-priority-upgrades tech-plan))])
-      (set! checks (add1 checks))
-      (define chk (check-emitted-action-sexp (list 'research u) obs))
-      (unless (action-contract-result-valid? chk)
-        (set! contract-violations
-              (append (action-contract-result-violations chk) contract-violations))))
-    (for ([act (in-list (adaptive-tech-plan-next-actions tech-plan))])
+       (prng-pick prng '(Zerg Terran Protoss Unknown))
+       min-v
+       gas-v
+       sup-u
+       sup-c
+       (prng 8)
+       (add1 (prng 6))
+       (+ 12 (prng 40))
+       (* 3 (prng 4))
+       (case race
+         [(Terran) (hasheq 'command-center 1 'supply-depot 2 'barracks 1)]
+         [(Protoss) (hasheq 'nexus 1 'pylon 2 'gateway 1)]
+         [else (hasheq 'hatchery 1 'spawning-pool 1)])
+       (case race
+         [(Terran) (hasheq 'command-center 1 'supply-depot 2 'barracks 1)]
+         [(Protoss) (hasheq 'nexus 1 'pylon 2 'gateway 1)]
+         [else (hasheq 'hatchery 1 'spawning-pool 1)])
+       (hasheq)
+       #f
+       '()
+       '()
+       (hasheq 'townhall 1 'larva 3 'barracks 1 'gateway 1)
+       (hasheq)
+       (hasheq)
+       (hasheq)
+       #f
+       #f
+       #f
+       (hasheq)))
+    (define mout (step-macro-engine! mst minp))
+    (define leg (macro-step-output->legacy-decision mout))
+    (for ([act (in-list (legacy-macro-decision-scheduled-actions leg))])
       (set! checks (add1 checks))
       (define chk (check-emitted-action-sexp act obs))
       (unless (action-contract-result-valid? chk)
         (set! contract-violations
               (append (action-contract-result-violations chk) contract-violations)))))
-
-  ;; 4c. `compute-optimal-gas-workers`
-  (with-handlers ([exn:fail?
-                   (lambda (e)
-                     (set! crashes (cons (list 'compute-optimal-gas-workers (exn-message e) obs) crashes)))])
-    (set! checks (add1 checks))
-    (compute-optimal-gas-workers
-     #:race race
-     #:frame frame
-     #:minerals minerals
-     #:gas gas
-     #:workers (if (list? ally-units) (length ally-units) 16)
-     #:active-bases (max 1 (prng 5))
-     #:active-geysers (prng 6)
-     #:current-gas-workers (prng 12)
-     #:should-expand? (= (prng 2) 0)
-     #:tech-gas-demand (* 50 (prng 6))
-     #:under-crisis? (= (prng 5) 0)))
-
-  ;; 4d. `evaluate-guns-vs-butter-ppf`
-  (with-handlers ([exn:fail?
-                   (lambda (e)
-                     (set! crashes (cons (list 'evaluate-guns-vs-butter-ppf (exn-message e) obs) crashes)))])
-    (set! checks (add1 checks))
-    (evaluate-guns-vs-butter-ppf
-     #:race race
-     #:frame frame
-     #:minerals minerals
-     #:gas gas
-     #:supply-left supply-left
-     #:supply-cap supply-cap
-     #:workers (if (list? ally-units) (length ally-units) 16)
-     #:target-workers 44
-     #:active-bases (max 1 (prng 5))
-     #:depleting-bases depleting-bases
-     #:active-geysers (prng 6)
-     #:current-gas-workers (prng 12)
-     #:production-facilities (max 1 (prng 6))
-     #:busy-facilities (prng 6)
-     #:army-count (if (list? ally-units) (length ally-units) 4)
-     #:missing-synergy-count (prng 5)
-     #:fap-score (- (prng 80) 40)
-     #:under-crisis? (= (prng 5) 0)
-     #:mirror-macro-verdict (prng-pick prng '(punish-And-Deny-Greedy-Expand out-Expand-Passive-Turtle defend-All-In-Then-Counter-Expand pace-Macro-And-Disrupt))
-     #:enemy-upgrade-advantage (- (prng 4) 1)
-     #:enemy-active-research-count (prng 3)
-     #:requires-detection? (= (prng 3) 0)
-     #:requires-anti-air? (= (prng 3) 0)))
 
   (values crashes contract-violations checks))
 
@@ -1868,16 +1797,8 @@
   (cons passed total))
 
 (module+ main
-  (require "state-machine-verifier.rkt")
   (printf "============================================================================\n")
-  (printf "  Part 1: Formal State-Machine & Invariant Verifier (`state-machine-verifier.rkt`)\n")
-  (printf "============================================================================\n")
-  (printf "  [EXEC] Invoking `run-all-formal-verifications` from `lib/state-machine-verifier.rkt` ...\n")
-  (define sm-res (run-all-formal-verifications))
-  (printf "  [DONE] `run-all-formal-verifications` completed: ~v\n\n" sm-res)
-
-  (printf "============================================================================\n")
-  (printf "  Part 2: SC2 LotV Actuator & Symbol Contract Self-Verification\n")
+  (printf "  SC2 LotV Actuator & Symbol Contract Self-Verification\n")
   (printf "============================================================================\n")
   (void (run-contract-self-checks! #:print-report? #t))
   (printf "\n")

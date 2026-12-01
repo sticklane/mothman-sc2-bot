@@ -1,0 +1,1130 @@
+#lang racket/base
+
+;; =============================================================================
+;; Layer 4.5 Single Authoritative Human Fair-Play & Attention Controller
+;; (`lib/fairplay/human-attention-controller.rkt`)
+;;
+;; Single chokepoint between Layer 2 (`lib/macro/` + `worker-saturation-policy.rkt`)
+;; and Layer 3-4 (`lib/tactics/`) above, and thin wire serialization below.
+;; Zero imports of `lib/bot-runtime.rkt` or `lib/sc2-protobuf-ws.rkt`.
+;; =============================================================================
+
+(require racket/flonum
+         racket/list
+         racket/math
+         racket/set
+         "fairplay-types.rkt"
+         "camera-scheduler.rkt"
+         "selection-batcher.rkt"
+         "../sc2-game-constants.rkt"
+         "../sc2-typed-commands.rkt"
+         "../perception/frame-perception.rkt"
+         "../macro/macro-types.rkt"
+         "../plan/worker-saturation-policy.rkt"
+         "../tactics/tactics-types.rkt")
+
+(provide (all-from-out "fairplay-types.rkt")
+         attention-controller?
+         make-human-attention-controller
+         reset-human-attention-controller!
+         attention-controller-profile
+         attention-controller-feedback
+         attention-controller-telemetry
+         attention-controller-bind-control-group!
+         classify-ability-locality
+         point-in-active-viewport?
+         resolve-symbol-ability-id
+         macro-order->intent-cmds
+         sat-cmd->intent-cmd
+         tactical-batch->intent-cmd
+         salience-req->camera-bid
+         attention-feedback->tactical-budget
+         step-human-attention-controller!
+         fairplay-step-result->typed-wire-actions)
+
+(define ENEMY-TH-DRILL-BAN-RADIUS 18.0) ; physics: forbid 3666 gather phase-stacking within 18t of enemy TH
+
+;; =============================================================================
+;; 1. Canonical Symbol -> SC2 Ability ID Resolution (L0/L1 Parity)
+;; =============================================================================
+
+(define BUILD-ABILITY-BY-SYM
+  (make-immutable-hasheq
+   '((hatchery . 1152) (spawning-pool . 1155) (evolution-chamber . 1156)
+     (hydralisk-den . 1157) (spire . 1158) (ultralisk-cavern . 1159)
+     (infestation-pit . 1160) (nydus-network . 1161) (baneling-nest . 1162)
+     (lurker-den . 1163) (lurker-den-mp . 1163) (roach-warren . 1165)
+     (spine-crawler . 1166) (spore-crawler . 1167) (nydus-worm . 1768)
+     (extractor . 1154)
+     (command-center . 318) (supply-depot . 319) (refinery . 320)
+     (barracks . 321) (engineering-bay . 322) (missile-turret . 323)
+     (bunker . 324) (sensor-tower . 326) (ghost-academy . 327)
+     (factory . 328) (starport . 329) (armory . 331) (fusion-core . 333)
+     (nexus . 880) (pylon . 881) (assimilator . 882) (gateway . 883)
+     (forge . 884) (fleet-beacon . 885) (twilight-council . 886)
+     (photon-cannon . 887) (stargate . 889) (templar-archive . 890)
+     (templar-archives . 890) (dark-shrine . 891) (robotics-bay . 892)
+     (robotics-support-bay . 892) (robotics-facility . 893)
+     (cybernetics-core . 894) (shield-battery . 895))))
+
+(define ADDON-ABILITY-BY-SYM
+  (make-immutable-hasheq
+   '((tech-lab . 3682) (techlab . 3682) (reactor . 3683)
+     (barracks-tech-lab . 421) (barracks-techlab . 421) (barracks-reactor . 422)
+     (factory-tech-lab . 454) (factory-techlab . 454) (factory-reactor . 455)
+     (starport-tech-lab . 487) (starport-techlab . 487) (starport-reactor . 488))))
+
+(define TRAIN-ABILITY-BY-SYM
+  (make-immutable-hasheq
+   '((drone . 1342) (zergling . 1343) (overlord . 1344) (hydralisk . 1345)
+     (mutalisk . 1346) (ultralisk . 1348) (roach . 1351) (infestor . 1352)
+     (corruptor . 1353) (viper . 1354) (swarm-host . 1356) (swarmhost . 1356)
+     (queen . 1632) (baneling . 4121) (ravager . 2330) (lurker . 2332)
+     (brood-lord . 1372) (broodlord . 1372) (overseer . 1448)
+     (scv . 524) (marine . 560) (reaper . 561) (ghost . 562) (marauder . 563)
+     (siege-tank . 591) (thor . 594) (hellion . 595) (hellbat . 596)
+     (cyclone . 597) (widow-mine . 614) (medivac . 620) (banshee . 621)
+     (raven . 622) (battlecruiser . 623) (viking . 624) (viking-fighter . 624)
+     (liberator . 626)
+     (probe . 1006) (zealot . 916) (stalker . 917) (high-templar . 919)
+     (dark-templar . 920) (sentry . 921) (adept . 922)
+     (warp-prism . 976) (observer . 977) (colossus . 978) (immortal . 979)
+     (disruptor . 994) (phoenix . 946) (carrier . 948) (void-ray . 950)
+     (voidray . 950) (oracle . 954) (tempest . 955) (mothership . 110))))
+
+(define WARP-IN-ABILITY-BY-SYM
+  (make-immutable-hasheq
+   '((zealot . 1413) (warp-in-zealot . 1413)
+     (stalker . 1414) (warp-in-stalker . 1414)
+     (high-templar . 1416) (warp-in-high-templar . 1416)
+     (dark-templar . 1417) (warp-in-dark-templar . 1417)
+     (sentry . 1418) (warp-in-sentry . 1418)
+     (adept . 1419) (warp-in-adept . 1419))))
+
+(define MORPH-ABILITY-BY-SYM
+  (make-immutable-hasheq
+   '((baneling . 4121) (morph-baneling . 4121)
+     (ravager . 2330) (morph-ravager . 2330)
+     (lurker . 2332) (lurker-mp . 2332) (morph-lurker . 2332)
+     (brood-lord . 1372) (broodlord . 1372)
+     (overseer . 1448) (morph-overseer . 1448)
+     (overlord-transport . 2708) (dropperlord . 2708)
+     (archon . 1766) (morph-archon . 1766) (archon-warp . 1766)
+     (lair . 1216) (hive . 1218) (greater-spire . 1220)
+     (orbital-command . 1516) (planetary-fortress . 1450)
+     (warp-gate . 1518) (warpgate . 1518) (gateway . 1520)
+     (siege-mode . 388) (morph-siege-mode . 388)
+     (unsiege . 390) (unsiege-mode . 390) (morph-unsiege . 390)
+     (hellbat . 1998) (morph-hellbat . 1998)
+     (hellion . 1978) (morph-hellion . 1978)
+     (viking-assault . 403) (morph-viking-assault . 403)
+     (viking-fighter . 405) (morph-viking-fighter . 405)
+     (liberator-ag . 2558) (morph-liberator-ag . 2558)
+     (liberator-aa . 2560) (morph-liberator-aa . 2560)
+     (thor-high-impact . 2362) (morph-thor-high-impact . 2362)
+     (thor-explosive . 2364) (morph-thor-explosive . 2364)
+     (supply-depot-lower . 556) (morph-supply-depot-lower . 556)
+     (supply-depot-raise . 558) (morph-supply-depot-raise . 558)
+     (warp-prism-phasing . 1528) (morph-warp-prism-phasing . 1528)
+     (warp-prism-transport . 1530) (morph-warp-prism-transport . 1530)
+     (observer-mode . 3739) (morph-observer-mode . 3739)
+     (observer-siege-mode . 3741) (morph-observer-siege-mode . 3741)
+     (oversight-mode . 3743) (morph-oversight-mode . 3743)
+     (overseer-mode . 3745) (morph-overseer-mode . 3745)
+     (burrow . 3661) (burrow-down . 3661)
+     (widow-mine-burrow . 2095) (burrow-widow-mine . 2095)
+     (lurker-burrow . 2108) (burrow-lurker . 2108)
+     (unburrow . 3662) (burrow-up . 3662)
+     (widow-mine-unburrow . 2097) (unburrow-widow-mine . 2097)
+     (lurker-unburrow . 2110) (unburrow-lurker . 2110)
+     (spine-crawler-uproot . 1725) (spore-crawler-uproot . 1727) (uproot . 3681)
+     (spine-crawler-root . 1729) (spore-crawler-root . 1731) (root . 3680)
+     (lift . 3679) (land . 3678))))
+
+;; Static offline-safe research ability table covering all 85 SC2-TECH-GRAPH
+;; 'research nodes plus canonical aliases (used whenever SC2-LIVE-DATA-ACTIVE? is #f).
+(define RESEARCH-ABILITY-BY-SYM
+  (make-immutable-hasheq
+   '(;; Zerg
+     (zergling-movementspeed . 1253) (metabolic-boost . 1253)
+     (zergling-attackspeed . 1252) (adrenal-glands . 1252)
+     (glial-reconstitution . 216) (tunneling-claws . 217)
+     (centrifugal-hooks . 1482) (centrifical-hooks . 1482)
+     (grooved-spines . 1282) (muscular-augments . 1283)
+     (hydralisk-frenzy . 1284) (frenzy . 1284)
+     (adaptive-talons . 3709) (lurker-range . 3710) (seismic-spines . 3710)
+     (chitinous-plating . 265) (anabolic-synthesis . 263)
+     (burrow . 1225)
+     (pneumatized-carapace . 1223) (overlord-speed . 1223) (overlordspeed . 1223)
+     (neural-parasite . 1455)
+     (zerg-melee-weapons-1 . 1186) (melee-attacks-1 . 1186)
+     (zerg-melee-weapons-2 . 1187) (melee-attacks-2 . 1187)
+     (zerg-melee-weapons-3 . 1188) (melee-attacks-3 . 1188)
+     (zerg-missile-weapons-1 . 1192) (missile-attacks-1 . 1192)
+     (zerg-missile-weapons-2 . 1193) (missile-attacks-2 . 1193)
+     (zerg-missile-weapons-3 . 1194) (missile-attacks-3 . 1194)
+     (zerg-ground-armor-1 . 1189) (ground-carapace-1 . 1189) (zerg-ground-carapace-1 . 1189)
+     (zerg-ground-armor-2 . 1190) (ground-carapace-2 . 1190) (zerg-ground-carapace-2 . 1190)
+     (zerg-ground-armor-3 . 1191) (ground-carapace-3 . 1191) (zerg-ground-carapace-3 . 1191)
+     (zerg-flyer-weapons-1 . 1312) (flyer-attacks-1 . 1312)
+     (zerg-flyer-weapons-2 . 1313) (flyer-attacks-2 . 1313)
+     (zerg-flyer-weapons-3 . 1314) (flyer-attacks-3 . 1314)
+     (zerg-flyer-armor-1 . 1315) (flyer-carapace-1 . 1315)
+     (zerg-flyer-armor-2 . 1316) (flyer-carapace-2 . 1316)
+     (zerg-flyer-armor-3 . 1317) (flyer-carapace-3 . 1317)
+     ;; Terran
+     (stimpack . 730) (combat-shield . 731) (combat-shields . 731)
+     (concussive-shells . 732)
+     (infernal-preigniter . 761) (infernal-pre-igniter . 761)
+     (drilling-claws . 764) (lock-on-range . 765) (smart-servos . 766)
+     (cyclone-lock-on-damage . 769) (mag-field-accelerator . 769)
+     (hurricane-thrusters . 770)
+     (hi-sec-auto-tracking . 650)
+     (banshee-cloak . 790) (cloaking-field . 790)
+     (hyperflight-rotors . 799) (interference-matrix . 807)
+     (advanced-ballistics . 1533)
+     (caduceus-reactor . 1535) (medivac-caduceus-reactor . 1535)
+     (personal-cloaking . 820) (weapon-refit . 1532)
+     (terran-infantry-weapons-1 . 652) (infantry-weapons-1 . 652)
+     (terran-infantry-weapons-2 . 653) (infantry-weapons-2 . 653)
+     (terran-infantry-weapons-3 . 654) (infantry-weapons-3 . 654)
+     (terran-infantry-armor-1 . 656) (infantry-armor-1 . 656)
+     (terran-infantry-armor-2 . 657) (infantry-armor-2 . 657)
+     (terran-infantry-armor-3 . 658) (infantry-armor-3 . 658)
+     (terran-vehicle-weapons-1 . 855) (vehicle-weapons-1 . 855)
+     (terran-vehicle-weapons-2 . 856) (vehicle-weapons-2 . 856)
+     (terran-vehicle-weapons-3 . 857) (vehicle-weapons-3 . 857)
+     (terran-vehicle-plating-1 . 864) (terran-vehicle-and-ship-plating-1 . 864) (vehicle-and-ship-plating-1 . 864)
+     (terran-vehicle-plating-2 . 865) (terran-vehicle-and-ship-plating-2 . 865) (vehicle-and-ship-plating-2 . 865)
+     (terran-vehicle-plating-3 . 866) (terran-vehicle-and-ship-plating-3 . 866) (vehicle-and-ship-plating-3 . 866)
+     (terran-ship-weapons-1 . 861) (ship-weapons-1 . 861)
+     (terran-ship-weapons-2 . 862) (ship-weapons-2 . 862)
+     (terran-ship-weapons-3 . 863) (ship-weapons-3 . 863)
+     ;; Protoss
+     (warpgate . 1568) (warp-gate . 1568) (warp-gate-research . 1568) (warpgate-research . 1568)
+     (hallucination . 1571)
+     (charge . 1592) (blink . 1593) (blink-tech . 1593)
+     (resonating-glaives . 1594) (adept-piercing-attack . 1594)
+     (psi-storm . 1126) (psistorm . 1126) (psi-storm-tech . 1126) (psistorm-tech . 1126)
+     (shadow-strike . 2720) (shadow-stride . 2720)
+     (extended-thermal-lance . 1097)
+     (gravitic-booster . 1093) (gravitic-boosters . 1093)
+     (gravitic-drive . 1094)
+     (anion-pulse-crystals . 46) (flux-vanes . 48) (tectonic-destabilizers . 49)
+     (protoss-ground-weapons-1 . 1062) (ground-weapons-1 . 1062)
+     (protoss-ground-weapons-2 . 1063) (ground-weapons-2 . 1063)
+     (protoss-ground-weapons-3 . 1064) (ground-weapons-3 . 1064)
+     (protoss-ground-armor-1 . 1065) (ground-armor-1 . 1065)
+     (protoss-ground-armor-2 . 1066) (ground-armor-2 . 1066)
+     (protoss-ground-armor-3 . 1067) (ground-armor-3 . 1067)
+     (protoss-shields-1 . 1068) (shields-1 . 1068)
+     (protoss-shields-2 . 1069) (shields-2 . 1069)
+     (protoss-shields-3 . 1070) (shields-3 . 1070)
+     (protoss-air-weapons-1 . 1562) (air-weapons-1 . 1562)
+     (protoss-air-weapons-2 . 1563) (air-weapons-2 . 1563)
+     (protoss-air-weapons-3 . 1564) (air-weapons-3 . 1564)
+     (protoss-air-armor-1 . 1565) (air-armor-1 . 1565)
+     (protoss-air-armor-2 . 1566) (air-armor-2 . 1566)
+     (protoss-air-armor-3 . 1567) (air-armor-3 . 1567))))
+
+(define (lookup-static-research-ability-id sym)
+  (or (hash-ref RESEARCH-ABILITY-BY-SYM sym #f)
+      (let ([s (symbol->string sym)])
+        (and (> (string-length s) 9) ; physics: strip "research-" prefix alias
+             (string=? (substring s 0 9) "research-")
+             (hash-ref RESEARCH-ABILITY-BY-SYM (string->symbol (substring s 9)) #f)))))
+
+(define SPELL-OR-ABILITY-BY-SYM
+  (make-immutable-hasheq
+   '((move . 16) (patrol . 17) (hold-position . 18) (stop . 3665)
+     (attack . 23) (attack-unit . 23)
+     (harvest-gather . 3666) (rally-workers . 3690) (rally-units . 3673)
+     (cancel-build . 314) (salvage . 32) (baneling-explode . 42)
+     (bunker-unload . 408) (nydus-unload . 1438) (nydus-worm-unload . 2371)
+     (stim . 3675) (stimpack . 3675) (stim-marine . 380) (stim-marauder . 253)
+     (guardian-shield . 76) (cloak-banshee . 392) (decloak-banshee . 393)
+     (cloak-ghost . 382) (decloak-ghost . 383)
+     (hallucination-archon . 146) (hallucination-colossus . 148)
+     (hallucination-high-templar . 150) (hallucination-immortal . 152)
+     (hallucination-phoenix . 154) (hallucination-probe . 156)
+     (hallucination-stalker . 158) (hallucination-void-ray . 160)
+     (hallucination-warp-prism . 162) (hallucination-zealot . 164)
+     (hallucination-oracle . 2114) (hallucination-disruptor . 2389)
+     (hallucination-adept . 2391)
+     (medivac-boost . 2116) (ignite-afterburners . 2116)
+     (immortal-barrier . 2328) (prismatic-alignment . 2393)
+     (pulsar-beam . 2375) (pulsar-beam-on . 2375) (pulsar-beam-off . 2376)
+     (build-interceptors . 1042) (hydralisk-frenzy . 4109)
+     (spawn-changeling . 181) (overlord-generate-creep . 1692)
+     (cancel-adept-phase-shift . 2594) (cancel-adept-shade . 2596)
+     (emp-round . 1628) (emp . 1628) (psi-storm . 1036) (psistorm . 1036)
+     (force-field . 1526) (forcefield . 1526)
+     (blink . 3687) (blink-stalker . 1442) (shadow-stride . 2700)
+     (adept-phase-shift . 2544) (purification-nova . 2346)
+     (oracle-revelation . 2146) (revelation . 2146) (stasis-ward . 2505)
+     (time-warp . 2244) (mass-recall . 3757) (mothership-mass-recall . 142)
+     (fungal-growth . 74) (microbial-shroud . 4111) (corrosive-bile . 2338)
+     (blinding-cloud . 2063) (spawn-locusts . 2704) (locust-swoop . 2387)
+     (spawn-creep-tumor . 1694) (spread-creep-tumor . 1733) (build-creep-tumor . 3691)
+     (scanner-sweep . 399) (scan . 399) (tactical-jump . 2358)
+     (kd8-charge . 2588) (auto-turret . 1764) (nuke-calldown . 1622)
+     (unload-all-at . 3669) (medivac-unload-all-at . 396)
+     (warp-prism-unload-all-at . 913) (overlord-unload-all-at . 1408)
+     (inject-larva . 251) (transfusion . 1664) (transfuse . 1664)
+     (neural-parasite . 249) (abduct . 2067) (parasitic-bomb . 2542)
+     (viper-consume . 2073) (consume . 2073) (viper-consume-structure . 2073)
+     (contaminate . 1825) (caustic-spray . 2324)
+     (calldown-mule . 171) (mule-drop . 171)
+     (supply-drop . 255) (heal . 386) (repair . 3685) (effect-repair . 3685)
+     (load . 3668) (bunker-load . 407) (nydus-load . 1437) (nydus-worm-load . 2370)
+     (steady-targeting . 2714) (snipe . 2714) (yamato-cannon . 401) (yamato . 401)
+     (interference-matrix . 3747) (anti-armor-missile . 3753) (lock-on . 2350)
+     (widow-mine-attack . 2099) (widow-mine-retarget . 2099)
+     (chrono-boost . 3755) (chronoboost . 3755) (battery-overcharge . 4107)
+     (energy-recharge . 4126) (nexus-energy-recharge . 4126)
+     (shield-battery-recharge . 4113) (feedback . 140) (graviton-beam . 173))))
+
+(define (resolve-symbol-ability-id kind sym)
+  (case kind
+    [(train train-batch)
+     (or (hash-ref TRAIN-ABILITY-BY-SYM sym #f)
+         (hash-ref MORPH-ABILITY-BY-SYM sym #f))]
+    [(warp-in warp-in-batch)
+     (hash-ref WARP-IN-ABILITY-BY-SYM sym #f)]
+    [(morph-unit-batch morph-bldg morph)
+     (or (hash-ref MORPH-ABILITY-BY-SYM sym #f)
+         (hash-ref TRAIN-ABILITY-BY-SYM sym #f))]
+    [(build expand)
+     (or (hash-ref BUILD-ABILITY-BY-SYM sym #f)
+         (hash-ref ADDON-ABILITY-BY-SYM sym #f)
+         (hash-ref MORPH-ABILITY-BY-SYM sym #f))]
+    [(addon)
+     (hash-ref ADDON-ABILITY-BY-SYM sym #f)]
+    [(research)
+     (or (sc2-upgrade-research-ability-id sym)
+         (lookup-static-research-ability-id sym))]
+    [else
+     (or (hash-ref SPELL-OR-ABILITY-BY-SYM sym #f)
+         (hash-ref MORPH-ABILITY-BY-SYM sym #f)
+         (let ([sp-id (sc2-spell-ability-id sym 0)])
+           (and (> sp-id 0) sp-id))
+         (sc2-upgrade-research-ability-id sym)
+         (lookup-static-research-ability-id sym)
+         (hash-ref TRAIN-ABILITY-BY-SYM sym #f)
+         (hash-ref BUILD-ABILITY-BY-SYM sym #f))]))
+
+;; =============================================================================
+;; 2. Immutable Ability Locality Classifier (Enforced Across P0..P4)
+;; =============================================================================
+
+;; Global hotkey NoTarget ability IDs: production, larva/bldg morphs, research,
+;; in-place addons, cancel/stop/hold, and global Orbital Scanner Sweep (399).
+(define GLOBAL-HOTKEY-NONE-IDS
+  (list->seteqv
+   '(;; Stop / Hold / Cancel
+     4 18 314 3665 3793
+     ;; Zerg Train & Larva/Structure Morphs (excludes Archon 1766 which is viewport)
+     1342 1343 1344 1345 1346 1348 1351 1352 1353 1354 1356 1632
+     80 4121 1216 1218 1220 1372 1448 2330 2332 2708
+     ;; Terran Train, Structure Morphs, In-Place Addons
+     524 560 561 562 563 591 594 595 596 597 614 620 621 622 623 624 626
+     1450 1516 421 422 454 455 487 488 3682 3683
+     ;; Protoss Train & WarpGate/Gateway Morph + Interceptors
+     110 916 917 919 920 921 922 946 948 950 954 955 976 977 978 979 994 1006
+     1042 1518 1520
+     ;; Self-cast squad buffs & Sentry hallucinations usable via control group
+     76 146 148 150 152 154 156 158 160 162 164 181 253 380 382 383 392 393
+     1692 2114 2116 2328 2375 2376 2389 2391 2393 3675 4109
+     ;; Research abilities (Zerg, Terran, Protoss + generic 3692..3710)
+     44 46 48 49 216 217 263 265
+     650 652 653 654 656 657 658
+     730 731 732 761 764 765 766 769 770 790 799 805 807 820
+     855 856 857 861 862 863 864 865 866
+     1062 1063 1064 1065 1066 1067 1068 1069 1070
+     1093 1094 1097 1126
+     1186 1187 1188 1189 1190 1191 1192 1193 1194
+     1223 1225 1252 1253 1282 1283 1284
+     1312 1313 1314 1315 1316 1317
+     1455 1456 1482 1532 1533 1535
+     1562 1563 1564 1565 1566 1567 1568 1571 1592 1593 1594
+     2720
+     3692 3693 3694 3695 3696 3697 3698 3699 3700 3701 3702 3703 3704 3705 3706
+     3709 3710)))
+
+(define MINIMAP-COARSE-POINT-IDS
+  (list->seteqv
+   '(16 17 23 195 199 203 207 211 212 3673 3674 3794 3795)))
+
+;; Maps `(ability-id, target-kind)` to its mandatory human locality class:
+;;   - 'global-hotkey   : bound CG 4..8 train/morph/research or global Orbital Scan (399)
+;;   - 'minimap-coarse  : bound CG 1..3 coarse Move/Patrol/Attack-Move/Rally (TargetPoint ONLY!)
+;;   - 'viewport-screen : ALL builds, Warp-Ins, Inject/MULE/Chrono, Gather 3666,
+;;                        target_unit_tag focus-fire/spells, AoE spells, Siege/Burrow, Archon 1766!
+(define (classify-ability-locality ability-id target-kind)
+  (cond
+    ;; Orbital Scanner Sweep (399) can target minimap/fog globally from CG 4
+    [(and (= ability-id 399) (eq? target-kind 'point)) 'global-hotkey]
+    ;; Archon morph (1766) requires on-screen Templar pairing
+    [(= ability-id 1766) 'viewport-screen]
+    ;; Every unit-targeted command (focus-fire 23, Gather 3666, Gas build 320/882/1154,
+    ;; Inject 251, MULE 171, Chrono 3755, Snipe, Yamato, Abduct, Repair) requires viewport!
+    [(eq? target-kind 'unit) 'viewport-screen]
+    ;; No-target commands in GLOBAL-HOTKEY-NONE-IDS use global hotkeys; mode switches
+    ;; (Siege 388/390, Burrow 3661/3662/2095/2108, Viking/Hellbat/Depot/Uproot) require viewport!
+    [(eq? target-kind 'none)
+     (if (set-member? GLOBAL-HOTKEY-NONE-IDS ability-id)
+         'global-hotkey
+         'viewport-screen)]
+    ;; Point-target Move/Patrol/Attack-Move/Rally can execute via coarse minimap click when off-screen
+    [(and (eq? target-kind 'point)
+          (set-member? MINIMAP-COARSE-POINT-IDS ability-id))
+     'minimap-coarse]
+    ;; All remaining point-target commands (builds, Warp-Ins, Blink, Storm, EMP, Bile, Fungal, FF, etc.)
+    [else 'viewport-screen]))
+
+;; =============================================================================
+;; 3. Cross-Module Zero-Cycle Bridge Helpers (`lib/macro/` & `lib/tactics/`)
+;; =============================================================================
+
+(define (tier->intent-priority tier)
+  (case tier
+    [(T0-survival) 0]
+    [(T1-core) 1]
+    [(T2-macro) 2]
+    [(T3-scaling) 3]
+    [else 2]))
+
+;; Translates a `macro-order` (`lib/macro/macro-types.rkt`) plus resolved producer/builder
+;; unit tags and optional placement/target coordinates into normalized `intent-cmd` structs.
+(define (macro-order->intent-cmds ord resolved-tags
+                                  #:target-xy [target-xy #f]
+                                  #:target-unit-tag [target-unit-tag 0]
+                                  #:warp-points [warp-points '()])
+  (define clean-tags
+    (filter (lambda (t) (and (exact-integer? t) (> t 0))) resolved-tags))
+  (cond
+    [(null? clean-tags) '()]
+    [else
+     (define kind (macro-order-kind ord))
+     (define sym (macro-order-sym ord))
+     (define prio (tier->intent-priority (macro-order-tier ord)))
+     (define hint (or target-xy (macro-order-hint-xy ord)))
+     (define tx (if (pair? hint) (exact->inexact (car hint)) 0.0))
+     (define ty (if (pair? hint) (exact->inexact (cdr hint)) 0.0))
+     (case kind
+       [(warp-in-batch)
+        (define wid (resolve-symbol-ability-id 'warp-in-batch sym))
+        (cond
+          [(not wid) '()]
+          [(pair? warp-points)
+           (for/list ([wg-tag (in-list clean-tags)]
+                      [pt (in-list warp-points)])
+             (make-intent-cmd #:source 'macro-warp
+                              #:priority prio
+                              #:squad-or-group-id 'cg-macro-prod
+                              #:unit-tags (list wg-tag)
+                              #:ability-id wid
+                              #:target-kind 'point
+                              #:target-x (car pt)
+                              #:target-y (cdr pt)))]
+          [else
+           (list (make-intent-cmd #:source 'macro-warp
+                                  #:priority prio
+                                  #:squad-or-group-id 'cg-macro-prod
+                                  #:unit-tags clean-tags
+                                  #:ability-id wid
+                                  #:target-kind 'point
+                                  #:target-x tx
+                                  #:target-y ty))])]
+       [(build expand)
+        (define bid (resolve-symbol-ability-id kind sym))
+        (cond
+          [(not bid) '()]
+          ;; Gas structures (320 Refinery, 882 Assimilator, 1154 Extractor) target geyser UnitTag!
+          [(memv bid '(320 882 1154))
+           (if (> target-unit-tag 0)
+               (list (make-intent-cmd #:source 'macro-build-gas
+                                      #:priority prio
+                                      #:squad-or-group-id 'base-build-gas
+                                      #:unit-tags (list (car clean-tags))
+                                      #:ability-id bid
+                                      #:target-kind 'unit
+                                      #:target-x tx
+                                      #:target-y ty
+                                      #:target-unit-tag target-unit-tag))
+               '())]
+          ;; Structure morphs routed through build (Lair/Hive/OC/PF/GreaterSpire)
+          [(memv bid '(1216 1218 1220 1450 1516))
+           (list (make-intent-cmd #:source 'macro-morph-bldg
+                                  #:priority prio
+                                  #:squad-or-group-id 'cg-macro-th
+                                  #:unit-tags clean-tags
+                                  #:ability-id bid
+                                  #:target-kind 'none
+                                  #:target-x 0.0 ; physics: stationary NoTarget structure morph
+                                  #:target-y 0.0))] ; physics: stationary NoTarget structure morph
+          ;; Addons routed through build: require viewport fixation at `(bx, by)` when `target-xy` provided
+          [(memv bid '(421 422 454 455 487 488 3682 3683))
+           (if (pair? target-xy)
+               (list (make-intent-cmd #:source 'macro-addon
+                                      #:priority prio
+                                      #:squad-or-group-id 'base-build
+                                      #:unit-tags clean-tags
+                                      #:ability-id bid
+                                      #:target-kind 'point
+                                      #:target-x (exact->inexact (car target-xy))
+                                      #:target-y (exact->inexact (cdr target-xy))))
+               (list (make-intent-cmd #:source 'macro-addon
+                                      #:priority prio
+                                      #:squad-or-group-id 'cg-macro-prod
+                                      #:unit-tags clean-tags
+                                      #:ability-id bid
+                                      #:target-kind 'none
+                                      #:target-x 0.0 ; physics: coordinate-less unit-test fallback
+                                      #:target-y 0.0)))] ; physics: coordinate-less unit-test fallback
+          [else
+           (list (make-intent-cmd #:source 'macro-build
+                                  #:priority prio
+                                  #:squad-or-group-id (if (eq? kind 'expand) 'base-expand 'base-build)
+                                  #:unit-tags (list (car clean-tags))
+                                  #:ability-id bid
+                                  #:target-kind 'point
+                                  #:target-x tx
+                                  #:target-y ty))])]
+       [(addon)
+        (define aid (resolve-symbol-ability-id 'addon sym))
+        (cond
+          [(not aid) '()]
+          [(pair? target-xy)
+           (list (make-intent-cmd #:source 'macro-addon
+                                  #:priority prio
+                                  #:squad-or-group-id 'base-build
+                                  #:unit-tags clean-tags
+                                  #:ability-id aid
+                                  #:target-kind 'point
+                                  #:target-x (exact->inexact (car target-xy))
+                                  #:target-y (exact->inexact (cdr target-xy))))]
+          [else
+           (list (make-intent-cmd #:source 'macro-addon
+                                  #:priority prio
+                                  #:squad-or-group-id 'cg-macro-prod
+                                  #:unit-tags clean-tags
+                                  #:ability-id aid
+                                  #:target-kind 'none
+                                  #:target-x 0.0 ; physics: coordinate-less unit-test fallback
+                                  #:target-y 0.0))])] ; physics: coordinate-less unit-test fallback
+       [(swap-addon)
+        (if target-xy
+            (list (make-intent-cmd #:source 'macro-swap-addon
+                                   #:priority prio
+                                   #:squad-or-group-id 'base-build
+                                   #:unit-tags (list (car clean-tags))
+                                   #:ability-id 3678 ; physics: LAND ability for flying Terran facility
+                                   #:target-kind 'point
+                                   #:target-x tx
+                                   #:target-y ty))
+            '())]
+       [(macro-ability)
+        (define ab-id (resolve-symbol-ability-id 'macro-ability sym))
+        (cond
+          [(not ab-id) '()]
+          [(> target-unit-tag 0)
+           (list (make-intent-cmd #:source 'macro-ability
+                                  #:priority prio
+                                  #:squad-or-group-id 'base-macro
+                                  #:unit-tags clean-tags
+                                  #:ability-id ab-id
+                                  #:target-kind 'unit
+                                  #:target-x tx
+                                  #:target-y ty
+                                  #:target-unit-tag target-unit-tag))]
+          [hint
+           (list (make-intent-cmd #:source 'macro-ability
+                                  #:priority prio
+                                  #:squad-or-group-id 'base-macro
+                                  #:unit-tags clean-tags
+                                  #:ability-id ab-id
+                                  #:target-kind 'point
+                                  #:target-x tx
+                                  #:target-y ty))]
+          [else
+           (list (make-intent-cmd #:source 'macro-ability
+                                  #:priority prio
+                                  #:squad-or-group-id 'cg-macro-th
+                                  #:unit-tags clean-tags
+                                  #:ability-id ab-id
+                                  #:target-kind 'none))])]
+       [else
+        ;; 'train-batch, 'morph-unit-batch, 'morph-bldg, 'research
+        (define ab-id (resolve-symbol-ability-id kind sym))
+        (if ab-id
+            (let ([cap-n (max 1 (macro-order-count ord))])
+              (define use-tags
+                (if (= ab-id 1766)
+                    ;; Archon morph: 2 Templars per requested Archon
+                    (take clean-tags (min (length clean-tags) (* 2 cap-n)))
+                    (take clean-tags (min (length clean-tags) cap-n))))
+              (list (make-intent-cmd #:source 'macro-train
+                                     #:priority prio
+                                     #:squad-or-group-id 'cg-macro-prod
+                                     #:unit-tags use-tags
+                                     #:ability-id ab-id
+                                     #:target-kind 'none
+                                     #:target-x tx
+                                     #:target-y ty)))
+            '())])]))
+
+;; Maps `sat-directive` (`lib/plan/worker-saturation-policy.rkt`) into an `'viewport-screen`
+;; `intent-cmd` anchored at `(base-x, base-y)` with >= 48-loop human check cadence.
+(define (sat-cmd->intent-cmd sc base-x base-y #:base-id [base-id 'base-main])
+  (define tags
+    (filter (lambda (t) (and (exact-integer? t) (> t 0)))
+            (sat-directive-unit-tags sc)))
+  (define ttag (sat-directive-target-tag sc))
+  (cond
+    [(or (null? tags) (not (exact-integer? ttag)) (<= ttag 0)) #f]
+    [else
+     (define kind (sat-directive-kind sc))
+     (define ab-id (if (eq? kind 'rally-workers) 3690 3666)) ; physics: 3690 RALLY_WORKERS, 3666 HARVEST_GATHER
+     (define prio (if (sat-directive-urgent? sc) 1 2))
+     (make-intent-cmd #:source (if (eq? kind 'rally-workers) 'macro-rally 'macro-sat)
+                      #:priority prio
+                      #:squad-or-group-id base-id
+                      #:unit-tags tags
+                      #:ability-id ab-id
+                      #:target-kind 'unit
+                      #:target-x base-x
+                      #:target-y base-y
+                      #:target-unit-tag ttag)]))
+
+;; Maps `tactical-command-batch` (`lib/tactics/tactics-types.rkt`) into `intent-cmd`.
+(define (tactical-batch->intent-cmd batch)
+  (define tags
+    (filter (lambda (t) (and (exact-integer? t) (> t 0)))
+            (tactical-command-batch-unit-tags batch)))
+  (cond
+    [(null? tags) #f]
+    [else
+     (define kind (tactical-command-batch-kind batch))
+     (define asym (tactical-command-batch-ability-sym batch))
+     (define req-vp? (tactical-command-batch-requires-viewport? batch))
+     (define src (if req-vp? 'tactical-viewport 'tactical-squad))
+     (define prio
+       (cond
+         [(memq kind '(cast-point cast-unit)) 1]
+         [(eq? (tactical-command-batch-squad-id batch) 'home-defense) 1]
+         [else 2]))
+     (define tx (or (tactical-command-batch-target-x batch) 0.0))
+     (define ty (or (tactical-command-batch-target-y batch) 0.0))
+     (define ttag (tactical-command-batch-target-tag batch))
+     (define q? (tactical-command-batch-queue? batch))
+     (define split2?
+       (eq? (tactical-command-batch-selection-mode batch) 'viewport-box))
+     (case kind
+       [(batch-attack-pos)
+        (make-intent-cmd #:source src
+                         #:priority prio
+                         #:squad-or-group-id (tactical-command-batch-squad-id batch)
+                         #:unit-tags tags
+                         #:ability-id 23 ; physics: SC2 ATTACK
+                         #:target-kind 'point
+                         #:target-x tx
+                         #:target-y ty
+                         #:queue? q?
+                         #:allow-2box-split? split2?)]
+       [(batch-move)
+        (make-intent-cmd #:source src
+                         #:priority prio
+                         #:squad-or-group-id (tactical-command-batch-squad-id batch)
+                         #:unit-tags tags
+                         #:ability-id (if (eq? asym 'patrol) 17 16) ; physics: 17 PATROL, 16 MOVE
+                         #:target-kind 'point
+                         #:target-x tx
+                         #:target-y ty
+                         #:queue? q?
+                         #:allow-2box-split? split2?)]
+       [(batch-attack-unit)
+        (and (> ttag 0)
+             (make-intent-cmd #:source 'tactical-viewport
+                              #:priority prio
+                              #:squad-or-group-id (tactical-command-batch-squad-id batch)
+                              #:unit-tags tags
+                              #:ability-id 23 ; physics: SC2 ATTACK unit focus-fire
+                              #:target-kind 'unit
+                              #:target-x tx
+                              #:target-y ty
+                              #:target-unit-tag ttag
+                              #:queue? q?))]
+       [(batch-hold)
+        (make-intent-cmd #:source src
+                         #:priority prio
+                         #:squad-or-group-id (tactical-command-batch-squad-id batch)
+                         #:unit-tags tags
+                         #:ability-id 18 ; physics: SC2 HOLD_POSITION
+                         #:target-kind 'none
+                         #:target-x tx
+                         #:target-y ty
+                         #:queue? q?)]
+       [(batch-ability-no-target)
+        (define ab-id (resolve-symbol-ability-id 'ability asym))
+        (and ab-id
+             (make-intent-cmd #:source src
+                              #:priority prio
+                              #:squad-or-group-id (tactical-command-batch-squad-id batch)
+                              #:unit-tags tags
+                              #:ability-id ab-id
+                              #:target-kind 'none
+                              #:target-x tx
+                              #:target-y ty
+                              #:queue? q?))]
+       [(cast-point)
+        (define ab-id (resolve-symbol-ability-id 'spell asym))
+        (and ab-id
+             (make-intent-cmd #:source 'tactical-viewport
+                              #:priority 1
+                              #:squad-or-group-id (tactical-command-batch-squad-id batch)
+                              #:unit-tags tags
+                              #:ability-id ab-id
+                              #:target-kind 'point
+                              #:target-x tx
+                              #:target-y ty
+                              #:queue? q?))]
+       [(cast-unit)
+        (define ab-id (resolve-symbol-ability-id 'spell asym))
+        (and ab-id (> ttag 0)
+             (make-intent-cmd #:source 'tactical-viewport
+                              #:priority 1
+                              #:squad-or-group-id (tactical-command-batch-squad-id batch)
+                              #:unit-tags tags
+                              #:ability-id ab-id
+                              #:target-kind 'unit
+                              #:target-x tx
+                              #:target-y ty
+                              #:target-unit-tag ttag
+                              #:queue? q?))]
+       [else #f])]))
+
+(define (salience-req->camera-bid req)
+  (camera-bid
+   (camera-salience-request-squad-id req)
+   (exact->inexact (camera-salience-request-focus-x req))
+   (exact->inexact (camera-salience-request-focus-y req))
+   (exact->inexact (camera-salience-request-salience req))
+   (and (camera-salience-request-urgent-crisis? req) #t)
+   (max 1 (camera-salience-request-min-dwell-frames req))))
+
+(define (attention-feedback->tactical-budget fb [assigned-cgs (hasheq)])
+  (define fix? (attention-feedback-fixation-ready? fb))
+  (define step-ev (attention-feedback-apm-step-budget-events fb))
+  (define max-on (if fix? (min 6 (quotient step-ev 2)) 0)) ; governor-param: <= 6 batched squad cmds/step
+  (define max-off (min 2 (quotient step-ev 4))) ; governor-param: <= 2 coarse minimap cmds/step
+  (fairplay-tactical-budget
+   (attention-feedback-frame fb)
+   (attention-feedback-cam-x fb)
+   (attention-feedback-cam-y fb)
+   (attention-feedback-viewport-w fb)
+   (attention-feedback-viewport-h fb)
+   fix?
+   (attention-feedback-focused-region-id fb)
+   max-on
+   max-off
+   assigned-cgs))
+
+;; =============================================================================
+;; 4. Main Human Attention Controller State & Step Pipeline
+;; =============================================================================
+
+(struct attention-controller
+  (profile
+   cam-sched
+   sel-batcher
+   offscreen-queued-count
+   last-feedback
+   last-telemetry)
+  #:mutable
+  #:transparent)
+
+(define (build-feedback-snapshot prof sched sb frame)
+  (attention-feedback
+   frame
+   (camera-scheduler-cam-x sched)
+   (camera-scheduler-cam-y sched)
+   FAIRPLAY-VIEWPORT-WIDTH
+   FAIRPLAY-VIEWPORT-HEIGHT
+   (camera-scheduler-fixation-ready? sched prof frame)
+   (camera-scheduler-focused-region-id sched)
+   (camera-scheduler-dwell-remaining-loops sched frame)
+   (selection-batcher-rolling-60s-apm sb frame)
+   (selection-batcher-rolling-60s-epm sb frame)
+   (camera-scheduler-rolling-60s-spm sched frame)
+   (selection-batcher-step-budget-events sb prof frame)
+   (selection-batcher-control-groups-hash sb)))
+
+(define (build-telemetry-snapshot sched sb offscreen-queued)
+  (fairplay-telemetry
+   (selection-batcher-total-cmds sb)
+   (camera-scheduler-total-moves sched)
+   (selection-batcher-total-apm-events sb)
+   (selection-batcher-total-epm-events sb)
+   (selection-batcher-noop-suppressed sb)
+   offscreen-queued
+   (selection-batcher-budget-deferred sb)
+   (selection-batcher-apm-peak sb)
+   (selection-batcher-epm-peak sb)
+   (camera-scheduler-spm-peak sched)))
+
+(define (make-human-attention-controller
+         #:profile [profile (make-pro-fairplay-profile 'Terran)]
+         #:initial-cam-x [cam-x 32.0] ; physics: default main-base spawn X
+         #:initial-cam-y [cam-y 32.0]) ; physics: default main-base spawn Y
+  (define sched (make-camera-scheduler #:initial-x cam-x #:initial-y cam-y))
+  (define sb (make-selection-batcher))
+  (define fb (build-feedback-snapshot profile sched sb 0))
+  (define tel (build-telemetry-snapshot sched sb 0))
+  (attention-controller profile sched sb 0 fb tel))
+
+(define (reset-human-attention-controller! ctrl
+                                           #:initial-cam-x [cam-x 32.0] ; physics: default spawn X
+                                           #:initial-cam-y [cam-y 32.0] ; physics: default spawn Y
+                                           #:sync-wire-cam? [sync-wire? #f])
+  (define prof (attention-controller-profile ctrl))
+  (define sched (attention-controller-cam-sched ctrl))
+  (define sb (attention-controller-sel-batcher ctrl))
+  (reset-camera-scheduler! sched #:initial-x cam-x #:initial-y cam-y #:sync-wire-cam? sync-wire?)
+  (reset-selection-batcher! sb)
+  (set-attention-controller-offscreen-queued-count! ctrl 0)
+  (set-attention-controller-last-feedback! ctrl (build-feedback-snapshot prof sched sb 0))
+  (set-attention-controller-last-telemetry! ctrl (build-telemetry-snapshot sched sb 0))
+  (void))
+
+(define (attention-controller-feedback ctrl)
+  (attention-controller-last-feedback ctrl))
+
+(define (attention-controller-telemetry ctrl)
+  (attention-controller-last-telemetry ctrl))
+
+(define (attention-controller-bind-control-group! ctrl idx tags #:append? [append? #t])
+  (selection-batcher-bind-group! (attention-controller-sel-batcher ctrl)
+                                 idx tags #:append? append?)
+  (define prof (attention-controller-profile ctrl))
+  (define sched (attention-controller-cam-sched ctrl))
+  (define sb (attention-controller-sel-batcher ctrl))
+  (define f (attention-feedback-frame (attention-controller-last-feedback ctrl)))
+  (set-attention-controller-last-feedback! ctrl (build-feedback-snapshot prof sched sb f))
+  (void))
+
+(define (point-in-active-viewport? fb x y)
+  (and (attention-feedback-fixation-ready? fb)
+       (in-fairplay-viewport? (attention-feedback-cam-x fb)
+                              (attention-feedback-cam-y fb)
+                              x y
+                              (attention-feedback-viewport-w fb)
+                              (attention-feedback-viewport-h fb))))
+
+(define (fp-rec-xy r)
+  (cond
+    [(fp-entry? r) (values (fp-entry-x r) (fp-entry-y r) #t)]
+    [(hash? r)
+     (define rx (hash-ref r 'x #f))
+     (define ry (hash-ref r 'y #f))
+     (if (and (real? rx) (real? ry))
+         (values (exact->inexact rx) (exact->inexact ry) #t)
+         (values 0.0 0.0 #f))]
+    [else (values 0.0 0.0 #f)]))
+
+;; Resolves the world anchor `(ax, ay)` of an intent for viewport locality checks.
+(define (resolve-intent-viewport-anchor fp it fallback-x fallback-y)
+  (define tx (intent-cmd-target-x it))
+  (define ty (intent-cmd-target-y it))
+  (cond
+    [(or (not (= tx 0.0)) (not (= ty 0.0)))
+     (values tx ty #t)]
+    [(not (frame-perception? fp))
+     (values fallback-x fallback-y #f)]
+    [else
+     (define ttag (intent-cmd-target-unit-tag it))
+     (define enemy-by-tag (frame-perception-enemy-by-tag fp))
+     (define ally-by-tag (frame-perception-ally-by-tag fp))
+     (define tgt-e
+       (and (> ttag 0)
+            (or (and (hash? enemy-by-tag) (hash-ref enemy-by-tag ttag #f))
+                (and (hash? ally-by-tag) (hash-ref ally-by-tag ttag #f)))))
+     (define-values (ex ey eok?) (fp-rec-xy tgt-e))
+     (cond
+       [eok?
+        (values ex ey #t)]
+       [else
+        (define tags (intent-cmd-unit-tags it))
+        (define actor-e
+          (and (pair? tags) (hash? ally-by-tag) (hash-ref ally-by-tag (car tags) #f)))
+        (define-values (ax ay aok?) (fp-rec-xy actor-e))
+        (if aok?
+            (values ax ay #t)
+            (values fallback-x fallback-y #f))])]))
+
+(define (priority->camera-salience prio)
+  (case prio
+    [(0) 0.98] ; governor-param: P0 survival crisis bid
+    [(1) 0.80] ; governor-param: P1 core macro / key spell bid
+    [(2) 0.62] ; governor-param: P2 squad combat / base saturation bid
+    [(3) 0.40] ; governor-param: P3 harass / staging bid
+    [else 0.22])) ; governor-param: P4 housekeeping bid
+
+;; Rejects HARVEST_GATHER (3666) targeting a mineral patch within 18.0t of any
+;; visible enemy TownHall (prevents enemy-base mineral-walk drill-stack exploits).
+(define (enemy-base-mineral-drill-exploit? fp it)
+  (and (memv (intent-cmd-ability-id it) '(166 295 298 1183 3666))
+       (frame-perception? fp)
+       (list? (frame-perception-enemy-ths fp))
+       (pair? (frame-perception-enemy-ths fp))
+       (let-values ([(ax ay has-xy?) (resolve-intent-viewport-anchor fp it 0.0 0.0)])
+         (and has-xy?
+              (for/or ([eth (in-list (frame-perception-enemy-ths fp))])
+                (define-values (tx ty ok?) (fp-rec-xy eth))
+                (and ok? (<= (fairplay-dist2d ax ay tx ty) ENEMY-TH-DRILL-BAN-RADIUS)))))))
+
+(define (effective-intent-locality it)
+  (cond
+    [(or (eq? (intent-cmd-source it) 'tactical-viewport)
+         (intent-cmd-allow-2box-split? it))
+     'viewport-screen]
+    [else
+     (classify-ability-locality (intent-cmd-ability-id it)
+                                (intent-cmd-target-kind it))]))
+
+;; Extracts owned TownHall `(cons base-id (cons x y))` list from FramePerception
+;; for periodic human macro/saturation base-tour scheduling.
+(define (extract-owned-base-tour-targets fp)
+  (if (and (frame-perception? fp) (list? (frame-perception-ally-ths fp)))
+      (for/fold ([acc '()]) ([e (in-list (frame-perception-ally-ths fp))]
+                             [idx (in-naturals 1)])
+        (define-values (bx by ok?) (fp-rec-xy e))
+        (if ok?
+            (cons (cons (string->symbol (format "base-~a" idx))
+                        (cons bx by))
+                  acc)
+            acc))
+      '()))
+
+;; Executes one 4-frame step of the Layer 4.5 Fair-Play & Attention Controller.
+(define (step-human-attention-controller! ctrl fp frame intents [explicit-cam-bids '()])
+  (define prof (attention-controller-profile ctrl))
+  (define sched (attention-controller-cam-sched ctrl))
+  (define sb (attention-controller-sel-batcher ctrl))
+  (define routine-dwell (fairplay-profile-min-routine-dwell-loops prof))
+
+  ;; 1. Sync legal on-screen control groups at pre-step camera when fixated
+  (define cam-x0 (camera-scheduler-cam-x sched))
+  (define cam-y0 (camera-scheduler-cam-y sched))
+  (define fix0? (camera-scheduler-fixation-ready? sched prof frame))
+  (selection-batcher-sync-onscreen-groups! sb fp cam-x0 cam-y0 fix0?)
+
+  ;; Determine whether FramePerception has live unit map populated for strict CG 4..8 checks
+  (define fp-live-units?
+    (and (frame-perception? fp)
+         (hash? (frame-perception-ally-by-tag fp))
+         (> (hash-count (frame-perception-ally-by-tag fp)) 0)))
+
+  (define (larva-at-cg4-hatchery? tags)
+    (and fp-live-units?
+         (pair? tags)
+         (let* ([cgs-ht (selection-batcher-control-groups-hash sb)]
+                [cg4-tags (hash-ref cgs-ht 4 '())] ; governor-param: CG 4 TownHalls
+                [ally-bt (frame-perception-ally-by-tag fp)])
+           (and (pair? cg4-tags)
+                (for/and ([lt (in-list tags)])
+                  (define u (hash-ref ally-bt lt #f))
+                  (and (hash? u)
+                       (eq? (hash-ref u 'type (hash-ref u 'unit-type #f)) 'larva)
+                       (let-values ([(lx ly lok?) (fp-rec-xy u)])
+                         (and lok?
+                              (for/or ([htag (in-list cg4-tags)])
+                                (define hu (hash-ref ally-bt htag #f))
+                                (define-values (hx hy hok?) (fp-rec-xy hu))
+                                (and hok?
+                                     (<= (fairplay-dist2d lx ly hx hy) 7.5))))))))))) ; physics: SC2 Hatchery larva spawn ring radius
+
+  ;; 2. Synthesize camera bids from viewport-requiring intents + unbound global producers + base tour
+  (define intent-bids
+    (for/fold ([acc '()]) ([it (in-list intents)])
+      (define loc (effective-intent-locality it))
+      (cond
+        [(enemy-base-mineral-drill-exploit? fp it) acc]
+        [(eq? loc 'viewport-screen)
+         (define-values (ax ay has-xy?)
+           (resolve-intent-viewport-anchor fp it cam-x0 cam-y0))
+         (if has-xy?
+             (let ([prio (intent-cmd-priority it)])
+               (cons (camera-bid (intent-cmd-squad-or-group-id it)
+                                 ax ay
+                                 (priority->camera-salience prio)
+                                 (= prio 0)
+                                 (if (= prio 0)
+                                     (fairplay-profile-min-crisis-dwell-loops prof)
+                                     routine-dwell))
+                     acc))
+             acc)]
+        [(and (eq? loc 'global-hotkey)
+              fp-live-units?
+              (not (selection-batcher-group-contains-all? sb '(0 1 2 3 4 5 6 7 8 9) (intent-cmd-unit-tags it))) ; physics: SC2 10 control groups 0..9
+              (not (larva-at-cg4-hatchery? (intent-cmd-unit-tags it))))
+         (define-values (ax ay has-xy?)
+           (resolve-intent-viewport-anchor fp it cam-x0 cam-y0))
+         (if (and has-xy? (not (and fix0? (in-fairplay-viewport? cam-x0 cam-y0 ax ay))))
+             (cons (camera-bid 'unbound-macro-sync ax ay
+                               0.62 ; governor-param: P2 macro bind glance salience
+                               #f routine-dwell)
+                   acc)
+             acc)]
+        [else acc])))
+
+  (define tour-bids
+    (synthesize-base-tour-bids sched (extract-owned-base-tour-targets fp) frame routine-dwell))
+
+  ;; 3. Advance camera scheduler (at most 1 camera move; >= 12t jump resets 4f fixation!)
+  (define wire-cam
+    (step-camera-scheduler! sched prof frame
+                            (append explicit-cam-bids intent-bids tour-bids)))
+
+  ;; 4. Re-read post-camera state (if a >= 12t jump just fired, fix-now? is #f for 4 loops!).
+  ;;    When `wire-cam` is non-#f (including < 12t smooth local edge-pans), SC2_x64 stamps
+  ;;    same-tick ECmd at obs+1 and ECameraUpdate at obs+2, so the server viewport at obs+1 is
+  ;;    still anchored at pre-step `(cam-x0, cam-y0)`!
+  (define cam-x (camera-scheduler-cam-x sched))
+  (define cam-y (camera-scheduler-cam-y sched))
+  (define eff-cam-x (if wire-cam cam-x0 cam-x))
+  (define eff-cam-y (if wire-cam cam-y0 cam-y))
+  (define fix-now?
+    (and (camera-scheduler-fixation-ready? sched prof frame)
+         (or (not wire-cam) fix0?)))
+  (when fix-now?
+    (selection-batcher-sync-onscreen-groups! sb fp eff-cam-x eff-cam-y #t))
+
+  ;; 5. Gate every intent by strict locality across ALL priorities (P0..P4)
+  (define locality-admitted '())
+  (define offscreen-withheld 0)
+
+  (for ([it (in-list intents)])
+    (unless (enemy-base-mineral-drill-exploit? fp it)
+      (define loc (effective-intent-locality it))
+      (case loc
+        [(global-hotkey)
+         ;; Global hotkey macro requires producer structures to be bound in CG 0..9
+         ;; (or Zerg Larva spawned at a Hatchery/Lair/Hive bound in CG 4 via standard
+         ;; 4 -> S Select Larva CommandCard hotkey, or currently visible on the fixated screen).
+         (define tags (intent-cmd-unit-tags it))
+         (define bound-ok?
+           (or (not fp-live-units?)
+               (selection-batcher-group-contains-all? sb '(0 1 2 3 4 5 6 7 8 9) tags) ; physics: SC2 10 control groups 0..9
+               (larva-at-cg4-hatchery? tags)
+               (let-values ([(ax ay has-xy?) (resolve-intent-viewport-anchor fp it eff-cam-x eff-cam-y)])
+                 (and fix-now? has-xy? (in-fairplay-viewport? eff-cam-x eff-cam-y ax ay)))))
+         (cond
+           [bound-ok?
+            (set! locality-admitted (cons it locality-admitted))]
+           [else
+            (set! offscreen-withheld (add1 offscreen-withheld))])]
+
+        [(minimap-coarse)
+         (define tx (intent-cmd-target-x it))
+         (define ty (intent-cmd-target-y it))
+         (cond
+           ;; On-screen & fixated: execute at full viewport precision
+           [(and fix-now? (in-fairplay-viewport? eff-cam-x eff-cam-y tx ty))
+            (set! locality-admitted (cons it locality-admitted))]
+           ;; Off-screen (or during post-jump fixation): coarse 3.0t minimap click at >= 45f cadence
+           [(selection-batcher-minimap-ready? sb (intent-cmd-squad-or-group-id it) prof frame)
+            (define qx (quantize-fairplay-grid tx FAIRPLAY-MINIMAP-GRID-TILES))
+            (define qy (quantize-fairplay-grid ty FAIRPLAY-MINIMAP-GRID-TILES))
+            (selection-batcher-mark-minimap-used! sb (intent-cmd-squad-or-group-id it) frame)
+            (set! locality-admitted
+                  (cons (struct-copy intent-cmd it
+                                     [target-x qx]
+                                     [target-y qy]
+                                     [allow-2box-split? #f])
+                        locality-admitted))]
+           [else
+            (void)])]
+
+        [(viewport-screen)
+         (define-values (ax ay has-xy?)
+           (resolve-intent-viewport-anchor fp it eff-cam-x eff-cam-y))
+         (define in-vp?
+           (and fix-now?
+                has-xy?
+                (in-fairplay-viewport? eff-cam-x eff-cam-y ax ay)))
+         (cond
+           [(not in-vp?)
+            ;; NEVER execute off-screen or before 4-frame visual fixation completes!
+            (set! offscreen-withheld (add1 offscreen-withheld))]
+           [(eq? (intent-cmd-source it) 'macro-sat)
+            ;; Enforce >= 48-loop human base saturation cadence
+            (define grp (intent-cmd-squad-or-group-id it))
+            (when (selection-batcher-base-sat-ready? sb grp frame)
+              (selection-batcher-mark-base-sat-used! sb grp frame)
+              (set! locality-admitted (cons it locality-admitted)))]
+           [else
+            (set! locality-admitted (cons it locality-admitted))])])))
+
+  (set-attention-controller-offscreen-queued-count!
+   ctrl (+ (attention-controller-offscreen-queued-count ctrl) offscreen-withheld))
+
+  ;; 6. Coalesce into squad/box batches & enforce rolling 60s APM/EPM + 5s burst caps
+  (define wire-cmds
+    (step-selection-batcher! sb prof fp frame (reverse locality-admitted)))
+
+  ;; 7. Snapshot feedback & telemetry
+  (define fb (build-feedback-snapshot prof sched sb frame))
+  (define tel
+    (build-telemetry-snapshot sched sb (attention-controller-offscreen-queued-count ctrl)))
+  (set-attention-controller-last-feedback! ctrl fb)
+  (set-attention-controller-last-telemetry! ctrl tel)
+
+  (fairplay-step-result wire-cam wire-cmds fb tel))
+
+;; =============================================================================
+;; 5. Optional Layer-1 Typed Wire Action Bridge (Zero sc2-protobuf-ws.rkt Import)
+;; =============================================================================
+
+(define (fairplay-unit-cmd->typed-wire cmd)
+  (define ab-id (fairplay-unit-cmd-ability-id cmd))
+  (define raw-tags (fairplay-unit-cmd-unit-tags cmd))
+  (define q? (fairplay-unit-cmd-queue? cmd))
+  (cond
+    [(= ab-id 1766)
+     (and (= (length raw-tags) 2)
+          (let ([ta (make-unit-tag (car raw-tags))]
+                [tb (make-unit-tag (cadr raw-tags))])
+            (and ta tb (make-wire-cmd-archon ta tb q?))))]
+    [else
+     (define tags (make-non-empty-unit-tags raw-tags))
+     (and tags
+          (case (fairplay-unit-cmd-target-kind cmd)
+            [(none)
+             (define nab (lookup-no-target-ability ab-id))
+             (and nab (WireCmdNone nab tags q?))]
+            [(point)
+             (define pab (lookup-point-target-ability ab-id))
+             (define pt (make-world-point2d (fairplay-unit-cmd-target-x cmd)
+                                            (fairplay-unit-cmd-target-y cmd)))
+             (and pab pt (WireCmdPoint pab tags pt q?))]
+            [(unit)
+             (define uab (lookup-unit-target-ability ab-id))
+             (define ut (make-unit-tag (fairplay-unit-cmd-target-unit-tag cmd)))
+             (and uab ut (make-wire-cmd-unit uab tags ut q?))]
+            [else #f]))]))
+
+(define (fairplay-step-result->typed-wire-actions res)
+  (define cam (fairplay-step-result-wire-camera-action res))
+  (define cam-list
+    (if (fairplay-camera-move? cam)
+        (let* ([pt (make-world-point2d (fairplay-camera-move-cam-x cam)
+                                       (fairplay-camera-move-cam-y cam))]
+               [z (or (fairplay-camera-move-z cam) 0.0)]
+               [wcam (and pt (make-wire-camera-move pt z))])
+          (if wcam (list wcam) '()))
+        '()))
+  (define unit-list
+    (filter values (map fairplay-unit-cmd->typed-wire
+                        (fairplay-step-result-wire-unit-commands res))))
+  (append cam-list unit-list))

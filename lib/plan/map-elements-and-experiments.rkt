@@ -1492,48 +1492,6 @@
                    'open-mineral-wall-after-5min
                    (list 'harvest-mineral wid sid))))))
 
-     ;; 2. Worker-only mineral-walk backdoor slip through 1-tile mineral seams (`nc-13`).
-     ;;    NEVER run when `ultra-thin-seams` exist (`nc-07`/`nc-08` want excavation!) or in
-     ;;    mid-combat skirmishes with no free scout worker near the seam!
-     (when (null? ultra-thin-seams)
-       (let ([seam (findf (lambda ([s : Any])
-                            (pair? (filter (lambda ([w : Any])
-                                             (and (not (hash-has-key? used-workers (u-tag w)))
-                                                  (<= (dist-2d (u-x w) (u-y w) (u-x s) (u-y s)) 18.0)))
-                                           avail-workers)))
-                          sorted-seams)])
-         (when seam
-           (define sx (u-x seam))
-           (define sy (u-y seam))
-           (define sid (u-tag seam))
-           (define scout-worker
-             (argmin (lambda ([w : Any]) (dist-2d (u-x w) (u-y w) sx sy))
-                     (filter (lambda ([w : Any])
-                               (and (not (hash-has-key? used-workers (u-tag w)))
-                                    (<= (dist-2d (u-x w) (u-y w) sx sy) 18.0)))
-                             avail-workers)))
-           ;; Skip if worker has already crossed past the seam along home -> enemy axis
-           (define h2e-dx (- ex hx))
-           (define h2e-dy (- ey hy))
-           (define h2e-len (max 1.0 (dist-2d 0.0 0.0 h2e-dx h2e-dy)))
-           (define past-seam-proj
-             (+ (* (- (u-x scout-worker) sx) (/ h2e-dx h2e-len))
-                (* (- (u-y scout-worker) sy) (/ h2e-dy h2e-len))))
-           (when (< past-seam-proj 2.0)
-             (define far-patch
-               (or (find-far-mineral-patch sx sy (u-x scout-worker) (u-y scout-worker) neutral-units sid)
-                   (find-far-mineral-patch sx sy hx hy neutral-units sid)))
-             (define target-patch (or far-patch seam))
-             (define tid (u-tag target-patch))
-             (define tx (u-x target-patch))
-             (define ty (u-y target-patch))
-             (define wid (u-tag scout-worker))
-             (hash-set! used-workers wid #t)
-             (emit! (MapElementDirective
-                     'worker-mineral-walk-backdoor wid tid tx ty 52.0
-                     (if far-patch 'mineral-walk-far-side-seam 'mineral-walk-wall-seam)
-                     (list 'mineral-walk wid tid tx ty)))))))
-
      ;; 3. Symmetric counter: guard mineral-wall seams ONLY when enemies actively threaten an
      ;;    isolated backdoor seam (`enemy-near?` within `<= 18.0t`) — NEVER passively pull
      ;;    combat units into our own Main mineral line with `HOLD_POSITION` (`#1553` Fix #2A)!
@@ -3287,33 +3245,15 @@
                          (pair? chasers)))
                    (cond
                      [low-or-chased?
-                      ;; Prefer mineral-walk (`3666`) onto a far enemy mineral patch to glide through SCVs!
-                      (define near-mins
-                        (filter (lambda ([n : Any])
-                                  (and (mineral-unit? n) (> (u-tag n) 0) (> (u-contents n) 0)
-                                       (<= (dist-2d wx wy (u-x n) (u-y n)) 12.0)
-                                       (>= (dist-2d wx wy (u-x n) (u-y n)) 4.0)))
-                                neutral-units))
                       (define ref-x (if (pair? chasers) (u-x (car chasers)) (u-x (car near-ews))))
                       (define ref-y (if (pair? chasers) (u-y (car chasers)) (u-y (car near-ews))))
-                      (define best-min
-                        (and (pair? near-mins)
-                             (argmax (lambda ([n : Any]) (dist-2d ref-x ref-y (u-x n) (u-y n)))
-                                     near-mins)))
-                      (if best-min
-                          (cons (MapElementDirective
-                                 'early-worker-mineral-walk-kite wid (u-tag best-min)
-                                 (u-x best-min) (u-y best-min) 90.0
-                                 'probe-harass-mineral-walk-escape
-                                 (list 'mineral-walk wid (u-tag best-min) (u-x best-min) (u-y best-min)))
-                                acc)
-                          (let ([kpt (clamp-point-to-map (step-away-2d wx wy ref-x ref-y 6.0) 4.0 248.0)])
-                            (cons (MapElementDirective
-                                   'early-worker-mineral-walk-kite wid 0
-                                   (point2d-x kpt) (point2d-y kpt) 90.0
-                                   'probe-harass-kite-escape
-                                   (list 'move wid (point2d-x kpt) (point2d-y kpt)))
-                                  acc)))]
+                      (define kpt (clamp-point-to-map (step-away-2d wx wy ref-x ref-y 6.0) 4.0 248.0)) ; physics: 6.0t kite step within 4..248 map bounds
+                      (cons (MapElementDirective
+                             'early-worker-harass-kite wid 0
+                             (point2d-x kpt) (point2d-y kpt) 90.0 ; governor-param: high-priority scout survival
+                             'probe-harass-kite-escape
+                             (list 'move wid (point2d-x kpt) (point2d-y kpt)))
+                            acc)]
                      [else
                       (define target-ew
                         (argmin (lambda ([ew : Any]) (dist-2d wx wy (u-x ew) (u-y ew))) near-ews))

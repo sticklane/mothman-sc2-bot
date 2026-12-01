@@ -43,7 +43,7 @@
          racket/set
          (except-in (rename-in "sc2-common.rkt" [dist2d common-dist2d]) unit-type-sym)
          (only-in "sc2-types.rkt" normalize-known-race)
-         "build-orders.rkt"
+         "sc2-tech-graph.rkt"
          "sc2-bayesian.rkt"
          "sc2-game-constants.rkt"
          "sc2-combat-eval.rkt")

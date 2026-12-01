@@ -1,0 +1,239 @@
+#lang racket/base
+
+;; =============================================================================
+;; Layer 4.5 Human Fair-Play Contracts (`lib/fairplay/fairplay-types.rkt`)
+;; Zero dependency on `lib/bot-runtime.rkt` or `lib/sc2-protobuf-ws.rkt`.
+;; =============================================================================
+
+(require racket/flonum
+         racket/math)
+
+(provide FAIRPLAY-VIEWPORT-WIDTH
+         FAIRPLAY-VIEWPORT-HEIGHT
+         FAIRPLAY-LOOPS-PER-SEC
+         FAIRPLAY-LOOPS-PER-MIN
+         FAIRPLAY-LOOPS-PER-5S
+         FAIRPLAY-SPM-MIN-JUMP-TILES
+         FAIRPLAY-SPM-MIN-DT-LOOPS
+         FAIRPLAY-MINIMAP-GRID-TILES
+         FAIRPLAY-EPM-POINT-BUCKET-TILES
+         FAIRPLAY-DECEL-GUARD-LOOPS
+         FAIRPLAY-SAT-BASE-CADENCE-LOOPS
+         FAIRPLAY-2BOX-SPLIT-CD-LOOPS
+         FAIRPLAY-2BOX-MIN-SEP-TILES
+         FAIRPLAY-SMOOTH-PAN-CD-LOOPS
+         (struct-out fairplay-profile)
+         (struct-out intent-cmd)
+         (struct-out camera-bid)
+         (struct-out fairplay-camera-move)
+         (struct-out fairplay-unit-cmd)
+         (struct-out attention-feedback)
+         (struct-out fairplay-telemetry)
+         (struct-out fairplay-step-result)
+         make-pro-fairplay-profile
+         make-intent-cmd
+         make-camera-bid
+         locality-class?
+         intent-priority?
+         fairplay-dist2d
+         in-fairplay-viewport?
+         quantize-fairplay-grid)
+
+;; Canonical SC2 LotV Faster viewport & clock constants
+(define FAIRPLAY-VIEWPORT-WIDTH 24.0) ; physics: standard 16:9 SC2 camera ground width in tiles
+(define FAIRPLAY-VIEWPORT-HEIGHT 18.0) ; physics: standard 16:9 SC2 camera ground height in tiles
+(define FAIRPLAY-LOOPS-PER-SEC 22.4) ; physics: SC2 Faster game loops per real second
+(define FAIRPLAY-LOOPS-PER-MIN 1344) ; physics: 60s * 22.4 loops/sec = 1344 loops/min
+(define FAIRPLAY-LOOPS-PER-5S 112) ; physics: 5s * 22.4 loops/sec = 112 loops
+(define FAIRPLAY-SPM-MIN-JUMP-TILES 12.0) ; pro-data: >= 12.0t camera shift counts as new screen focus
+(define FAIRPLAY-SPM-MIN-DT-LOOPS 6) ; pro-data: >= 0.27s debounce against continuous drag/pan
+(define FAIRPLAY-MINIMAP-GRID-TILES 3.0) ; physics: coarse human minimap click resolution in tiles
+(define FAIRPLAY-EPM-POINT-BUCKET-TILES 2.0) ; pro-data: 2.0t spatial bucket for EPM command dedup
+(define FAIRPLAY-DECEL-GUARD-LOOPS 32) ; physics: 1.43s (> 28f) post-move/build gather decel-skip blocker
+(define FAIRPLAY-SAT-BASE-CADENCE-LOOPS 48) ; pro-data: 2.14s minimum per-base human saturation check cadence
+(define FAIRPLAY-2BOX-SPLIT-CD-LOOPS 18) ; pro-data: 0.80s minimum human 2-box wing split interval
+(define FAIRPLAY-2BOX-MIN-SEP-TILES 4.5) ; physics: minimum spatial separation for 2-box splash split
+(define FAIRPLAY-SMOOTH-PAN-CD-LOOPS 12) ; pro-data: 0.54s local camera tracking pan interval
+
+(define (intent-priority? v)
+  (and (exact-integer? v) (<= 0 v 4)))
+
+(define (locality-class? v)
+  (and (memq v '(global-hotkey minimap-coarse viewport-screen)) #t))
+
+(define (fairplay-dist2d x1 y1 x2 y2)
+  (define dx (fl- (exact->inexact x1) (exact->inexact x2)))
+  (define dy (fl- (exact->inexact y1) (exact->inexact y2)))
+  (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))
+
+(define (in-fairplay-viewport? cx cy x y
+                               [w FAIRPLAY-VIEWPORT-WIDTH]
+                               [h FAIRPLAY-VIEWPORT-HEIGHT])
+  (define fcx (exact->inexact cx))
+  (define fcy (exact->inexact cy))
+  (define fx (exact->inexact x))
+  (define fy (exact->inexact y))
+  (define hw (fl* 0.5 (exact->inexact w))) ; physics: half viewport width
+  (define hh (fl* 0.5 (exact->inexact h))) ; physics: half viewport height
+  (and (fl>= fx (fl- fcx hw))
+       (fl<= fx (fl+ fcx hw))
+       (fl>= fy (fl- fcy hh))
+       (fl<= fy (fl+ fcy hh))))
+
+(define (quantize-fairplay-grid v grid-tiles)
+  (define g (exact->inexact grid-tiles))
+  (fl* (flround (fl/ (exact->inexact v) g)) g))
+
+(struct fairplay-profile
+  (name                        ;; Symbol
+   race                        ;; 'Protoss | 'Terran | 'Zerg
+   rolling-60s-apm-cap         ;; Flonum
+   rolling-5s-burst-apm-cap    ;; Flonum
+   rolling-60s-epm-cap         ;; Flonum
+   rolling-60s-spm-cap         ;; Flonum
+   min-routine-dwell-loops     ;; Exact-Positive-Integer
+   min-crisis-dwell-loops      ;; Exact-Positive-Integer
+   crisis-override-cd-loops    ;; Exact-Positive-Integer
+   post-jump-fixation-loops    ;; Exact-Positive-Integer
+   epm-dedup-loops             ;; Exact-Positive-Integer
+   minimap-cmd-cd-loops)       ;; Exact-Positive-Integer
+  #:transparent)
+
+(struct intent-cmd
+  (source                      ;; Symbol
+   priority                    ;; 0..4
+   squad-or-group-id           ;; Symbol
+   unit-tags                   ;; (Listof Exact-Positive-Integer)
+   ability-id                  ;; Exact-Positive-Integer
+   target-kind                 ;; 'none | 'point | 'unit
+   target-x                    ;; Flonum
+   target-y                    ;; Flonum
+   target-unit-tag             ;; Exact-Nonnegative-Integer
+   queue?                      ;; Boolean
+   allow-2box-split?)          ;; Boolean
+  #:transparent)
+
+(struct camera-bid
+  (region-id                   ;; Symbol
+   focus-x                     ;; Flonum
+   focus-y                     ;; Flonum
+   salience                    ;; Flonum
+   urgent-crisis?              ;; Boolean
+   min-dwell-loops)            ;; Exact-Positive-Integer
+  #:transparent)
+
+(struct fairplay-camera-move
+  (cam-x                       ;; Flonum
+   cam-y                       ;; Flonum
+   z)                          ;; #f or Flonum
+  #:transparent)
+
+(struct fairplay-unit-cmd
+  (ability-id                  ;; Exact-Positive-Integer
+   target-kind                 ;; 'none | 'point | 'unit
+   target-x                    ;; Flonum
+   target-y                    ;; Flonum
+   target-unit-tag             ;; Exact-Nonnegative-Integer
+   unit-tags                   ;; Non-empty (Listof Exact-Positive-Integer); exact length 2 when ability-id = 1766
+   queue?)                     ;; Boolean
+  #:transparent)
+
+(struct attention-feedback
+  (frame                       ;; Exact-Nonnegative-Integer
+   cam-x                       ;; Flonum
+   cam-y                       ;; Flonum
+   viewport-w                  ;; Flonum (24.0)
+   viewport-h                  ;; Flonum (18.0)
+   fixation-ready?             ;; Boolean
+   focused-region-id           ;; Symbol
+   dwell-remaining-loops       ;; Exact-Nonnegative-Integer
+   apm-rolling-60s             ;; Flonum
+   epm-rolling-60s             ;; Flonum
+   spm-rolling-60s             ;; Flonum
+   apm-step-budget-events      ;; Exact-Nonnegative-Integer
+   bound-control-group-tags)   ;; Immutable-HashTable: Exact-Nonnegative-Integer -> (Listof Exact-Positive-Integer)
+  #:transparent)
+
+(struct fairplay-telemetry
+  (total-emitted-cmds
+   total-emitted-cam-moves
+   total-replay-apm-events
+   total-estimated-epm-events
+   redundant-noop-suppressed
+   offscreen-queued-for-cam
+   budget-deferred-count
+   rolling-60s-apm-peak
+   rolling-60s-epm-peak
+   rolling-60s-spm-peak)
+  #:transparent)
+
+(struct fairplay-step-result
+  (wire-camera-action          ;; #f or fairplay-camera-move
+   wire-unit-commands          ;; (Listof fairplay-unit-cmd)
+   feedback                    ;; attention-feedback
+   telemetry)                  ;; fairplay-telemetry
+  #:transparent)
+
+(define (make-pro-fairplay-profile [race 'Terran]
+                                   #:name [name 'pro-balanced-2026]
+                                   #:rolling-60s-apm-cap [apm-cap 380.0] ; governor-param: pro p75 rolling 60s APM cap
+                                   #:rolling-5s-burst-apm-cap [burst-cap 375.0] ; pro-data: 375 APM 5s cap keeps <= 31 budgeted events per 112f well below 500
+                                   #:rolling-60s-epm-cap [epm-cap 320.0] ; governor-param: pro EPM ceiling
+                                   #:rolling-60s-spm-cap [spm-cap 44.0] ; governor-param: pro SPM ceiling
+                                   #:min-routine-dwell-loops [routine-dwell 32] ; pro-data: 1.43s routine dwell
+                                   #:min-crisis-dwell-loops [crisis-dwell 18] ; pro-data: 0.80s crisis dwell
+                                   #:crisis-override-cd-loops [crisis-cd 90] ; governor-param: 4.02s crisis override cd
+                                   #:post-jump-fixation-loops [fixation 4] ; physics: 178ms post-jump visual fixation
+                                   #:epm-dedup-loops [epm-dedup 16] ; pro-data: 0.71s EPM dedup window
+                                   #:minimap-cmd-cd-loops [minimap-cd 45]) ; pro-data: 2.01s minimap coarse cd
+  (fairplay-profile
+   name
+   (if (memq race '(Protoss Terran Zerg)) race 'Terran)
+   (exact->inexact apm-cap)
+   (exact->inexact burst-cap)
+   (exact->inexact epm-cap)
+   (exact->inexact spm-cap)
+   routine-dwell
+   crisis-dwell
+   crisis-cd
+   fixation
+   epm-dedup
+   minimap-cd))
+
+(define (make-intent-cmd #:source source
+                         #:priority [priority 2]
+                         #:squad-or-group-id [squad-or-group-id 'default]
+                         #:unit-tags unit-tags
+                         #:ability-id ability-id
+                         #:target-kind [target-kind 'none]
+                         #:target-x [target-x 0.0]
+                         #:target-y [target-y 0.0]
+                         #:target-unit-tag [target-unit-tag 0]
+                         #:queue? [queue? #f]
+                         #:allow-2box-split? [allow-2box-split? #f])
+  (intent-cmd
+   source
+   priority
+   squad-or-group-id
+   unit-tags
+   ability-id
+   target-kind
+   (exact->inexact target-x)
+   (exact->inexact target-y)
+   target-unit-tag
+   (and queue? #t)
+   (and allow-2box-split? #t)))
+
+(define (make-camera-bid #:region-id region-id
+                         #:focus-x focus-x
+                         #:focus-y focus-y
+                         #:salience [salience 0.5]
+                         #:urgent-crisis? [urgent-crisis? #f]
+                         #:min-dwell-loops [min-dwell-loops 32]) ; pro-data: default 32-loop human dwell
+  (camera-bid
+   region-id
+   (exact->inexact focus-x)
+   (exact->inexact focus-y)
+   (exact->inexact salience)
+   (and urgent-crisis? #t)
+   (max 1 min-dwell-loops)))

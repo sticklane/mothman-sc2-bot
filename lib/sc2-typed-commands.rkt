@@ -1909,7 +1909,6 @@
      (mirror-horizon-curve . #t)
      (evacuate-workers-from-stasis-ward . #t)
      (trigger-stasis-ward-single-unit . #t)
-     (counter-enemy-worker-drill . #t)
      (stasis-worker-stoppage-compensation . #t)
      (return-workers-to-gather . #t)
      (emergency-detector-response . #t)
@@ -2384,27 +2383,7 @@
              [(not tid) (BotActionReject 'invalid-target-unit-tag raw)]
              [else (BotHarvest head workers tid)])])]
 
-       ;; 12. Worker Micro Mechanics (`mineral-walk`, `pull-workers-attack`, `worker-drill-stack-attack`, `mineral-harass`)
-       [(eq? head 'mineral-walk)
-        (cond
-          [(= nargs 3)
-           (define workers (extract-actor-tags (car args)))
-           (define pt (extract-world-point2d (cadr args) (caddr args)))
-           (cond
-             [(not workers) (BotActionReject 'invalid-actor-tags raw)]
-             [(not pt) (BotActionReject 'invalid-world-point raw)]
-             [else (BotWorkerMechanic 'mineral-walk workers #f #f pt #f)])]
-          [(= nargs 4)
-           (define workers (extract-actor-tags (car args)))
-           (define-values (patch-ok? patch-id) (extract-optional-unit-tag (cadr args)))
-           (define pt (extract-world-point2d (caddr args) (cadddr args)))
-           (cond
-             [(not workers) (BotActionReject 'invalid-actor-tags raw)]
-             [(not patch-ok?) (BotActionReject 'invalid-target-unit-tag raw)]
-             [(not pt) (BotActionReject 'invalid-world-point raw)]
-             [else (BotWorkerMechanic 'mineral-walk workers patch-id #f pt #f)])]
-          [else (BotActionReject 'invalid-mineral-walk-arity raw)])]
-
+       ;; 12. Worker Micro Mechanics (`pull-workers-attack`, `mineral-harass`)
        [(eq? head 'pull-workers-attack)
         (cond
           [(= nargs 3)
@@ -2424,20 +2403,6 @@
              [(not pt) (BotActionReject 'invalid-world-point raw)]
              [else (BotWorkerMechanic 'pull-workers-attack workers #f tgt-id pt #f)])]
           [else (BotActionReject 'invalid-pull-workers-arity raw)])]
-
-       [(eq? head 'worker-drill-stack-attack)
-        (cond
-          [(not (= nargs 5)) (BotActionReject 'invalid-worker-drill-arity raw)]
-          [else
-           (define workers (extract-actor-tags (car args)))
-           (define-values (patch-ok? patch-id) (extract-optional-unit-tag (cadr args)))
-           (define-values (tgt-ok? tgt-id) (extract-optional-unit-tag (caddr args)))
-           (define pt (extract-world-point2d (cadddr args) (car (cddddr args))))
-           (cond
-             [(not workers) (BotActionReject 'invalid-actor-tags raw)]
-             [(or (not patch-ok?) (not tgt-ok?)) (BotActionReject 'invalid-target-unit-tag raw)]
-             [(not pt) (BotActionReject 'invalid-world-point raw)]
-             [else (BotWorkerMechanic 'worker-drill-stack-attack workers patch-id tgt-id pt #f)])])]
 
        [(eq? head 'mineral-harass)
         (cond
@@ -2519,7 +2484,7 @@
 
        ;; 13b. Standalone Self/Point/Unit Tactical Abilities (`baneling-explode`, `salvage`,
        ;;      `purification-nova`, `locust-swoop`, `repair`, `widow-mine-retarget`,
-       ;;      `shield-battery-restore`, `uproot`/`root`, `push-probe-with-building`)
+       ;;      `shield-battery-restore`, `uproot`/`root`)
        [(memq head '(baneling-explode salvage salvage-bunker spine-crawler-uproot spore-crawler-uproot uproot))
         (cond
           [(not (= nargs 1)) (BotActionReject 'invalid-mode-arity raw)]
@@ -2582,21 +2547,6 @@
              [(not tgt) (BotActionReject 'invalid-target-unit-tag raw)]
              [(not uab) (BotActionReject 'internal-ability-missing raw)]
              [else (BotCastUnit actors head uab tgt)])])]
-
-       [(eq? head 'push-probe-with-building)
-        (cond
-          [(not (= nargs 6)) (BotActionReject 'invalid-maneuver-arity raw)]
-          [else
-           (define pid (extract-unit-tag (car args)))
-           (define bsym (extract-norm-symbol (cadr args)))
-           (define wpt (extract-world-point2d (caddr args) (cadddr args)))
-           (define rest4 (cddddr args))
-           (define spt (extract-world-point2d (car rest4) (cadr rest4)))
-           (cond
-             [(not pid) (BotActionReject 'invalid-actor-tags raw)]
-             [(not bsym) (BotActionReject 'invalid-build-symbol raw)]
-             [(not (and wpt spt)) (BotActionReject 'invalid-world-point raw)]
-             [else (BotTacticalManeuver 'push-probe-with-building wpt args)])])]
 
        ;; 14. Terran Addon Swap (`terran-addon-swap` & legacy `swap-addon`)
        [(eq? head 'terran-addon-swap)
@@ -2907,7 +2857,6 @@
     [(BotWorkerMechanic? act)
      (define k (BotWorkerMechanic-kind act))
      (define w (actors->sexp-arg (BotWorkerMechanic-workers act)))
-     (define p (BotWorkerMechanic-patch-id act))
      (define t (BotWorkerMechanic-target-id act))
      (define pt (BotWorkerMechanic-target act))
      (define pt2 (BotWorkerMechanic-secondary act))
@@ -2915,17 +2864,10 @@
        [(and (eq? k 'mineral-harass) pt2)
         (list 'mineral-harass w (WorldPoint2D-x pt) (WorldPoint2D-y pt)
               (WorldPoint2D-x pt2) (WorldPoint2D-y pt2))]
-       [(eq? k 'worker-drill-stack-attack)
-        (list 'worker-drill-stack-attack w (or p 0) (or t 0)
-              (WorldPoint2D-x pt) (WorldPoint2D-y pt))]
-       [(eq? k 'pull-workers-attack)
+       [else
         (if t
             (list 'pull-workers-attack w t (WorldPoint2D-x pt) (WorldPoint2D-y pt))
-            (list 'pull-workers-attack w (WorldPoint2D-x pt) (WorldPoint2D-y pt)))]
-       [else
-        (if p
-            (list 'mineral-walk w p (WorldPoint2D-x pt) (WorldPoint2D-y pt))
-            (list 'mineral-walk w (WorldPoint2D-x pt) (WorldPoint2D-y pt)))])]
+            (list 'pull-workers-attack w (WorldPoint2D-x pt) (WorldPoint2D-y pt)))])]
     [(BotTransportAction? act)
      (define pass (BotTransportAction-passengers act))
      (define pt (BotTransportAction-target act))

@@ -17,7 +17,7 @@
          (only-in "../lib/sc2-game-constants.rkt"
                   sc2-spell-cast-range)
          "../lib/plan/macro-ability-policy.rkt"
-         "../lib/priority-macro-brain.rkt"
+         "../lib/sc2-tech-graph.rkt"
          (only-in "../lib/plan/static-defense.rkt"
                   plan-shield-battery-and-nexus-overcharge-tactics)
          (only-in "../lib/plan/situational-counter.rkt"
@@ -614,8 +614,6 @@
 (define expected-upgrade-slots
   (list
    ;; Terran Engineering Bay
-   (cons 'infantry-weapons-1 'engineering-bay)
-   (cons 'infantry-armor-1 'engineering-bay)
    (cons 'terran-infantry-weapons-1 'engineering-bay)
    (cons 'terran-infantry-weapons-2 'engineering-bay)
    (cons 'terran-infantry-weapons-3 'engineering-bay)
@@ -624,7 +622,6 @@
    (cons 'terran-infantry-armor-3 'engineering-bay)
    (cons 'hi-sec-auto-tracking 'engineering-bay)
    ;; Terran Armory
-   (cons 'vehicle-weapons-1 'armory)
    (cons 'terran-vehicle-weapons-1 'armory)
    (cons 'terran-vehicle-weapons-2 'armory)
    (cons 'terran-vehicle-weapons-3 'armory)
@@ -649,8 +646,6 @@
    (cons 'weapon-refit 'fusion-core)
    (cons 'advanced-ballistics 'fusion-core)
    ;; Protoss Forge, CyberCore, Twilight, RoboBay, Templar, DarkShrine, FleetBeacon
-   (cons 'ground-weapons-1 'forge)
-   (cons 'ground-armor-1 'forge)
    (cons 'protoss-ground-weapons-1 'forge)
    (cons 'protoss-ground-weapons-2 'forge)
    (cons 'protoss-ground-weapons-3 'forge)
@@ -660,9 +655,6 @@
    (cons 'protoss-shields-1 'forge)
    (cons 'protoss-shields-2 'forge)
    (cons 'protoss-shields-3 'forge)
-   (cons 'warpgate 'cybernetics-core)
-   (cons 'warpgate-research 'cybernetics-core)
-   (cons 'warp-gate 'cybernetics-core)
    (cons 'warp-gate-research 'cybernetics-core)
    (cons 'protoss-air-weapons-1 'cybernetics-core)
    (cons 'protoss-air-weapons-2 'cybernetics-core)
@@ -677,14 +669,10 @@
    (cons 'gravitic-booster 'robotics-bay)
    (cons 'gravitic-drive 'robotics-bay)
    (cons 'psi-storm 'templar-archive)
-   (cons 'psionic-storm 'templar-archive)
-   (cons 'shadow-stride 'dark-shrine)
    (cons 'shadow-strike 'dark-shrine)
    (cons 'flux-vanes 'fleet-beacon)
    (cons 'anion-pulse-crystals 'fleet-beacon)
    ;; Zerg Evo, Pool, Townhall, RW, BN, HydraDen, LurkerDen, InfPit, UltraCavern, Spire
-   (cons 'missile-attacks-1 'evolution-chamber)
-   (cons 'ground-carapace-1 'evolution-chamber)
    (cons 'zerg-missile-weapons-1 'evolution-chamber)
    (cons 'zerg-missile-weapons-2 'evolution-chamber)
    (cons 'zerg-missile-weapons-3 'evolution-chamber)
@@ -694,20 +682,15 @@
    (cons 'zerg-melee-weapons-1 'evolution-chamber)
    (cons 'zerg-melee-weapons-2 'evolution-chamber)
    (cons 'zerg-melee-weapons-3 'evolution-chamber)
-   (cons 'zergling-movementspeed 'spawning-pool)
    (cons 'metabolic-boost 'spawning-pool)
    (cons 'zergling-attackspeed 'spawning-pool)
-   (cons 'adrenal-glands 'spawning-pool)
-   (cons 'overlord-speed 'townhall)
    (cons 'pneumatized-carapace 'townhall)
    (cons 'burrow 'townhall)
    (cons 'glial-reconstitution 'roach-warren)
    (cons 'tunneling-claws 'roach-warren)
    (cons 'centrifical-hooks 'baneling-nest)
-   (cons 'centrifugal-hooks 'baneling-nest)
    (cons 'grooved-spines 'hydralisk-den)
    (cons 'muscular-augments 'hydralisk-den)
-   (cons 'lurker-range 'lurker-den)
    (cons 'seismic-spines 'lurker-den)
    (cons 'adaptive-talons 'lurker-den)
    (cons 'neural-parasite 'infestation-pit)

@@ -364,6 +364,8 @@ def _log_has_mothman_marker(path: Path) -> bool:
             for i, ln in enumerate(fh):
                 if (
                     "[SCBOT_BUILD]" in ln
+                    or "[SCBOT_FAIRPLAY]" in ln
+                    or "[SCBOT_MACRO]" in ln
                     or "[APM_CAP_DROPS]" in ln
                     or "[SCBOT_ARBITER]" in ln
                     or "[SCBOT_PRIORITY]" in ln
@@ -376,7 +378,12 @@ def _log_has_mothman_marker(path: Path) -> bool:
             size = fh.tell()
             fh.seek(max(0, size - 8192))
             tail = fh.read()
-            return "[APM_CAP_DROPS]" in tail or "[SCBOT_ARBITER]" in tail or "[SCBOT_BUILD]" in tail
+            return (
+                "[APM_CAP_DROPS]" in tail
+                or "[SCBOT_FAIRPLAY]" in tail
+                or "[SCBOT_ARBITER]" in tail
+                or "[SCBOT_BUILD]" in tail
+            )
     except Exception:
         return False
 
@@ -770,6 +777,7 @@ def _render_board_summary(summary: dict[str, Any]) -> str:
     blt = summary.get("bot_log_telemetry")
     sc_ties = (sc or {}).get("ties") or {}
     sc_health = (sc or {}).get("health") or {}
+    sc_fp = (sc or {}).get("fairplay") or {}
     if blt or sc_ties or sc_health:
         # Line 1: Health, Builds & Tie Causes (cap25 vs wallTies)
         bvers = (blt or {}).get("build_versions") or {}
@@ -778,6 +786,7 @@ def _render_board_summary(summary: dict[str, Any]) -> str:
         crashes = max(int(sc_health.get("crashes", 0) or 0), int(log_h.get("crash_games", 0) or 0))
         wire_rej = max(int(sc_health.get("wire_rejects", 0) or 0), int(log_h.get("wire_rejects", 0) or 0))
         self_can = int(sc_health.get("self_cancel", 0) or 0)
+        fp_viol = int(sc_health.get("fairplay_violations", 0) or 0)
         t_tot = int(sc_ties.get("total", 0) or 0)
         t_cap25 = int(sc_ties.get("cap25", 0) or 0)
         t_wall = int(sc_ties.get("wall_ties", 0) or 0)
@@ -789,8 +798,28 @@ def _render_board_summary(summary: dict[str, Any]) -> str:
             )
         lines.append(
             f"- **Health & Ties:** builds=`{b_str}` | crashes=`{crashes}` | wire_rejects=`{wire_rej}` | "
-            f"self_cancel=`{self_can}` | ties=`{t_tot}` (`cap25={t_cap25}`, `wallTies={t_wall}`){step_part}"
+            f"fairplay_viol=`{fp_viol}` | self_cancel=`{self_can}` | "
+            f"ties=`{t_tot}` (`cap25={t_cap25}`, `wallTies={t_wall}`){step_part}"
         )
+
+        if sc_fp.get("checked", 0) > 0:
+            fp_tag = "PASS" if sc_fp.get("gate_ok", True) else "FAIL"
+            fp_apm = f"{sc_fp['mean_apm']:.1f}" if sc_fp.get("mean_apm") is not None else "-"
+            fp_pk_apm = f"{sc_fp['max_peak_60s_apm']:.1f}" if sc_fp.get("max_peak_60s_apm") is not None else "-"
+            fp_epm = f"{sc_fp['mean_epm']:.1f}" if sc_fp.get("mean_epm") is not None else "-"
+            fp_spm = f"{sc_fp['mean_spm']:.1f}" if sc_fp.get("mean_spm") is not None else "-"
+            fp_pk_spm = f"{sc_fp['max_peak_60s_spm']:.1f}" if sc_fp.get("max_peak_60s_spm") is not None else "-"
+            fail_tail = (
+                f" | failed=`{','.join(sc_fp['failed_matches'])}`"
+                if sc_fp.get("failed_matches")
+                else ""
+            )
+            lines.append(
+                f"- **Fair-Play Gate (`{fp_tag}`, `{sc_fp.get('passed', 0)}/{sc_fp.get('checked', 0)}`g):** "
+                f"APM=`{fp_apm}` (pk60 `{fp_pk_apm}`) | EPM=`{fp_epm}` | SPM=`{fp_spm}` (pk60 `{fp_pk_spm}`) | "
+                f"decel=`{sc_fp.get('decel_skips', 0)}` | drill=`{sc_fp.get('drill_stack_violations', 0)}` | "
+                f"offscreen=`{sc_fp.get('offscreen_viewport_violations', 0)}`{fail_tail}"
+            )
 
         # Line 2: [APM_CAP_DROPS]
         if blt:
@@ -931,6 +960,18 @@ def _extract_score_overview(score_json: Path) -> dict[str, Any] | None:
         crash_matches = 0
         wire_rejects_total = 0
         self_cancel_cnt = 0
+        fp_checked = 0
+        fp_passed = 0
+        fp_violations = 0
+        fp_failed_matches: list[str] = []
+        fp_mean_apms: list[float] = []
+        fp_peak60_apms: list[float] = []
+        fp_mean_epms: list[float] = []
+        fp_mean_spms: list[float] = []
+        fp_peak60_spms: list[float] = []
+        fp_decel_skips = 0
+        fp_drill_stacks = 0
+        fp_offscreen_cmds = 0
         avg_steps: list[float] = []
         p95_steps: list[float] = []
         max_steps: list[float] = []
@@ -950,6 +991,41 @@ def _extract_score_overview(score_json: Path) -> dict[str, Any] | None:
             an = m.get("anomalies")
             if isinstance(an, dict) and an.get("self_cancel_loops"):
                 self_cancel_cnt += 1
+            fp = m.get("fairplay")
+            p2_an = m.get("p2_anomalies")
+            p2_fp_v = isinstance(p2_an, dict) and bool(p2_an.get("fairplay_violation"))
+            if isinstance(fp, dict):
+                fp_checked += 1
+                is_fp_v = (
+                    bool(m.get("fairplay_violation"))
+                    or (isinstance(an, dict) and bool(an.get("fairplay_violation")))
+                    or p2_fp_v
+                )
+                if is_fp_v:
+                    fp_violations += 1
+                    fg = fp.get("failed_gates") or []
+                    fp_failed_matches.append(f"{m.get('id', '?')}:{'+'.join(fg) if fg else 'FAIL'}")
+                else:
+                    fp_passed += 1
+                fpm = fp.get("metrics") if isinstance(fp.get("metrics"), dict) else {}
+                ma = m.get("mean_apm") if isinstance(m.get("mean_apm"), (int, float)) else fpm.get("mean_apm")
+                p60a = m.get("peak_60s_apm") if isinstance(m.get("peak_60s_apm"), (int, float)) else fpm.get("peak_60s_apm")
+                me = m.get("mean_epm") if isinstance(m.get("mean_epm"), (int, float)) else fpm.get("mean_epm")
+                ms_val = m.get("mean_spm") if isinstance(m.get("mean_spm"), (int, float)) else fpm.get("mean_spm")
+                p60s = m.get("peak_60s_spm") if isinstance(m.get("peak_60s_spm"), (int, float)) else fpm.get("peak_60s_spm")
+                if isinstance(ma, (int, float)) and float(ma) > 0:
+                    fp_mean_apms.append(float(ma))
+                if isinstance(p60a, (int, float)) and float(p60a) > 0:
+                    fp_peak60_apms.append(float(p60a))
+                if isinstance(me, (int, float)) and float(me) > 0:
+                    fp_mean_epms.append(float(me))
+                if isinstance(ms_val, (int, float)) and float(ms_val) > 0:
+                    fp_mean_spms.append(float(ms_val))
+                if isinstance(p60s, (int, float)) and float(p60s) > 0:
+                    fp_peak60_spms.append(float(p60s))
+                fp_decel_skips += int(m.get("decel_skips") or fpm.get("decel_skips") or 0)
+                fp_drill_stacks += int(m.get("drill_stack_violations") or fpm.get("drill_stack_violations") or 0)
+                fp_offscreen_cmds += int(m.get("offscreen_viewport_violations") or fpm.get("offscreen_viewport_violations") or 0)
             if isinstance(m.get("avg_step_ms"), (int, float)) and float(m["avg_step_ms"]) > 0:
                 avg_steps.append(float(m["avg_step_ms"]))
             if isinstance(m.get("p95_step_ms"), (int, float)) and float(m["p95_step_ms"]) > 0:
@@ -969,10 +1045,26 @@ def _extract_score_overview(score_json: Path) -> dict[str, Any] | None:
             "health": {
                 "crashes": crash_matches,
                 "wire_rejects": wire_rejects_total,
+                "fairplay_violations": fp_violations,
                 "self_cancel": self_cancel_cnt,
                 "avg_step_ms": round(sum(avg_steps) / len(avg_steps), 2) if avg_steps else None,
                 "p95_step_ms": round(sum(p95_steps) / len(p95_steps), 2) if p95_steps else None,
                 "max_step_ms": round(max(max_steps), 1) if max_steps else None,
+            },
+            "fairplay": {
+                "checked": fp_checked,
+                "passed": fp_passed,
+                "violations": fp_violations,
+                "gate_ok": fp_violations == 0,
+                "mean_apm": round(sum(fp_mean_apms) / len(fp_mean_apms), 1) if fp_mean_apms else None,
+                "max_peak_60s_apm": round(max(fp_peak60_apms), 1) if fp_peak60_apms else None,
+                "mean_epm": round(sum(fp_mean_epms) / len(fp_mean_epms), 1) if fp_mean_epms else None,
+                "mean_spm": round(sum(fp_mean_spms) / len(fp_mean_spms), 1) if fp_mean_spms else None,
+                "max_peak_60s_spm": round(max(fp_peak60_spms), 1) if fp_peak60_spms else None,
+                "decel_skips": fp_decel_skips,
+                "drill_stack_violations": fp_drill_stacks,
+                "offscreen_viewport_violations": fp_offscreen_cmds,
+                "failed_matches": fp_failed_matches[:10],
             },
         }
     except Exception:
@@ -1312,8 +1404,11 @@ def run_pipeline(
         except Exception:
             fd_overview = None
 
+    score_ov = _extract_score_overview(score_json)
+    fp_ov = (score_ov or {}).get("fairplay")
+    fp_gate_ok = True if fp_ov is None else bool(fp_ov.get("gate_ok", True))
     clean_steps = [{k: v for k, v in s.items() if k != "payload"} for s in steps_log]
-    all_ok = all(s["ok"] or s.get("non_fatal") for s in clean_steps)
+    all_ok = all(s["ok"] or s.get("non_fatal") for s in clean_steps) and fp_gate_ok
     summary = {
         "label": eff_label,
         "run_dir": str(run_dir),
@@ -1321,8 +1416,10 @@ def run_pipeline(
         "loop_dir": str(loop_dir),
         "total_elapsed_sec": round(time.monotonic() - t_total, 3),
         "all_ok": all_ok,
+        "fairplay_gate_ok": fp_gate_ok,
         "steps": clean_steps,
-        "score_overview": _extract_score_overview(score_json),
+        "score_overview": score_ov,
+        "fairplay_overview": fp_ov,
         "bot_log_telemetry": logs_payload,
         "s2_summary": {
             "replays_total": s2_payload.get("replays_total", 0),

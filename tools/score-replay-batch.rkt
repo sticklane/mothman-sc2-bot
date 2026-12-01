@@ -1,13 +1,14 @@
 #lang racket/base
 
 ;; =============================================================================
-;; `tools/score-replay-batch.rkt` — Fast Parallel Single-Pass Replay & Log Scorer
+;; `tools/score-replay-batch.rkt` - Fast Parallel Single-Pass Replay & Log Scorer
 ;;
-;; Single-pass MPQ/tracker + streaming log forensic scorer for AI Arena and local
-;; parallel SC2 arena runs (`tools/run-local-sc2-arena.py`). Parallelizes across
-;; CPU cores via `racket/place`, runs 5 automatic anomaly detectors, computes
-;; per-race and per-matchup macro timing distributions for pro-data comparison,
-;; and supports `--compare <baseline.json>` side-by-side deltas.
+;; Single-pass MPQ/tracker/game-events + streaming log forensic scorer for AI Arena
+;; and local parallel SC2 arena runs (`tools/run-local-sc2-arena.py`). Parallelizes
+;; across CPU cores via `racket/place`, runs automatic anomaly detectors (including
+;; #6 `FAIRPLAY_VIOLATION` via `audit-replay-fairplay`), computes per-race and
+;; per-matchup macro timing distributions for pro-data comparison, and supports
+;; `--compare <baseline.json>` side-by-side deltas.
 ;;
 ;; Usage:
 ;;   raco make tools/score-replay-batch.rkt
@@ -36,7 +37,8 @@
          racket/runtime-path
          file/unzip
          json
-         "../lib/sc2-mpq-replay-parser.rkt")
+         "../lib/sc2-mpq-replay-parser.rkt"
+         (only-in "audit-human-fairplay.rkt" audit-replay-fairplay))
 
 (provide score-batch-worker-main
          cluster-mineral-fields
@@ -1054,8 +1056,10 @@
 (define (parse-and-score-single-pass replay-path meta bot-prefix)
   (define bn (path->string (file-name-from-path replay-path)))
   (with-handlers ([exn:fail? (lambda (e) (hasheq 'file bn 'error (exn-message e)))])
-    ;; Single MPQ read + single tracker decode!
-    (define mpq (read-mpq-files replay-path #:filenames '("replay.details" "replay.tracker.events")))
+    ;; Single MPQ read (details + tracker + game.events for single-pass fairplay audit)!
+    (define mpq
+      (read-mpq-files replay-path
+                      #:filenames '("replay.details" "replay.tracker.events" "replay.game.events")))
     (unless (and mpq
                  (hash-has-key? mpq "replay.details")
                  (hash-has-key? mpq "replay.tracker.events"))
@@ -2819,7 +2823,7 @@
                                             'min_rate (third s)
                                             'gas_rate (fourth s))))))
 
-          ;; L27-LOOP-2: Detector 20 — Late-Game 30:00 Stalemate Ties (`tie` w/ `dur >= 1780s`)
+          ;; L27-LOOP-2: Detector 20 - Late-Game 30:00 Stalemate Ties (`tie` w/ `dur >= 1780s`)
           (define late-game-stalemate-tie? (and (eq? res 'tie) (>= dur 1780.0)))
           (define late-game-stalemate-tie-anomaly
             (and late-game-stalemate-tie?
@@ -2835,12 +2839,83 @@
                          'our_last_supply (safe-num (hash-ref our-last 'food_used 0) 0)
                          'opp_last_supply (safe-num (hash-ref opp-last 'food_used 0) 0))))
 
+          ;; Classify 0-combat opponent disconnects (e.g., mid-early client drop) separately from real combat wins
+          (define opp-zero-combat-dc?
+            (and (eq? res 'win)
+                 (not opp-early-crash?)
+                 (<= dur 300.0)
+                 (= killed-val 0)
+                 (= lost-val 0)
+                 (= our-pk-army 0)
+                 (= opp-pk-army 0)))
+          (define opp-fault? (or opp-early-crash? opp-zero-combat-dc?))
+
+          ;; Anomaly #6: Single-Pass Human Fair-Play Physics Audit (FP-2..FP-8 via `#:mpq-files`)
+          (define our-is-bot?
+            (or m1? m2?
+                (and (> (string-length bp-low) 0)
+                     (string-contains? (string-downcase our-bot) bp-low))))
+          (define eff-fp-prefix
+            (if (and our-is-bot? (not (or m1? m2?)))
+                (let ([rn (format "~a" (hash-ref our-p 'name ""))])
+                  (if (> (string-length rn) 0) rn bot-prefix))
+                bot-prefix))
+          (define fp-audit
+            (audit-replay-fairplay replay-path
+                                   #:mpq-files mpq
+                                   #:bot-prefix eff-fp-prefix))
+          (define fp-players
+            (if (hash? fp-audit) (hash-ref fp-audit 'players '()) '()))
+          (define our-fp-rep
+            (findf (lambda (pr) (and (hash? pr) (= (hash-ref pr 'pid -1) our-pid)))
+                   fp-players))
+          (define opp-fp-rep
+            (findf (lambda (pr) (and (hash? pr) (= (hash-ref pr 'pid -1) opp-pid)))
+                   fp-players))
+          (define fp-metrics
+            (if (hash? our-fp-rep) (hash-ref our-fp-rep 'metrics (hasheq)) (hasheq)))
+          (define fp-gates
+            (if (hash? our-fp-rep) (hash-ref our-fp-rep 'gates (hasheq)) (hasheq)))
+          (define fp-strict?
+            (and (hash? our-fp-rep) (eq? (hash-ref our-fp-rep 'strict_bot #f) #t)))
+          (define fp-failed-gates
+            (sort (for/list ([(gk gv) (in-hash fp-gates)] #:when (not gv))
+                    (symbol->string gk))
+                  string<?))
+          (define fairplay-violation?
+            (and (not opp-fault?)
+                 fp-strict?
+                 (or (not (hash-ref our-fp-rep 'pass #t))
+                     (pair? fp-failed-gates))))
+          (define fairplay-violation-anomaly
+            (and fairplay-violation?
+                 (hasheq 'failed_gates fp-failed-gates
+                         'mean_apm (hash-ref fp-metrics 'mean_apm 0.0)
+                         'peak_60s_apm (hash-ref fp-metrics 'peak_60s_apm 0.0)
+                         'peak_5s_apm (hash-ref fp-metrics 'peak_5s_apm 0.0)
+                         'mean_epm (hash-ref fp-metrics 'mean_epm 0.0)
+                         'peak_60s_epm (hash-ref fp-metrics 'peak_60s_epm 0.0)
+                         'mean_spm (hash-ref fp-metrics 'mean_spm 0.0)
+                         'peak_60s_spm (hash-ref fp-metrics 'peak_60s_spm 0.0)
+                         'decel_skips (hash-ref fp-metrics 'decel_skips 0)
+                         'drill_stack_violations (hash-ref fp-metrics 'drill_stack_violations 0)
+                         'offscreen_viewport_violations (hash-ref fp-metrics 'offscreen_viewport_violations 0)
+                         'fixation_lock_violations (hash-ref fp-metrics 'fixation_lock_violations 0)
+                         'avg_combat_batch_tags (hash-ref fp-metrics 'avg_combat_batch_tags 0.0))))
+          (define our-fairplay-summary
+            (hasheq 'pass (if (hash? our-fp-rep) (hash-ref our-fp-rep 'pass #t) #f)
+                    'strict_bot fp-strict?
+                    'failed_gates fp-failed-gates
+                    'metrics fp-metrics
+                    'gates fp-gates))
+
           (define anomalies
             (hasheq 'zero_fire_retreat zero-fire-retreat-anomaly
                     'escrow_lockouts escrow-lockouts
                     'self_cancel_loops self-cancel-loops
                     'endgame_stall endgame-stall-anomaly
                     'endgame_home_stall endgame-home-stall-anomaly
+                    'fairplay_violation fairplay-violation-anomaly
                     'own_base_retreat own-base-retreat-anomaly
                     'own_territory_retreat own-terr-retreat-anomaly
                     'early_rush_idle_bank_3m early-rush-idle-bank-3m-anomaly
@@ -2862,17 +2937,6 @@
                     'econ_eff_collapse econ-eff-collapse-anomaly
                     'late_game_stalemate_tie late-game-stalemate-tie-anomaly
                     'air_aa_starvation air-aa-starvation))
-
-          ;; Classify 0-combat opponent disconnects (e.g., mid-early client drop) separately from real combat wins
-          (define opp-zero-combat-dc?
-            (and (eq? res 'win)
-                 (not opp-early-crash?)
-                 (<= dur 300.0)
-                 (= killed-val 0)
-                 (= lost-val 0)
-                 (= our-pk-army 0)
-                 (= opp-pk-army 0)))
-          (define opp-fault? (or opp-early-crash? opp-zero-combat-dc?))
 
           ;; Distinguish CPU wall-timeout ties vs 30m loop-cap ties vs combat stalls
           (define loop-cap-tie? late-game-stalemate-tie?)
@@ -3022,9 +3086,26 @@
                 (for/list ([p (in-list (top-k-pairs (hash-ref p2-log-acc 'blocked-counts) 5))])
                   (list (car p) (cdr p)))
                 '()))
+          (define p2-fp-gates
+            (if (and is-selfplay-match? (hash? opp-fp-rep))
+                (hash-ref opp-fp-rep 'gates (hasheq))
+                (hasheq)))
+          (define p2-fp-failed
+            (sort (for/list ([(gk gv) (in-hash p2-fp-gates)] #:when (not gv))
+                    (symbol->string gk))
+                  string<?))
+          (define p2-fairplay-anomaly
+            (and is-selfplay-match?
+                 (hash? opp-fp-rep)
+                 (eq? (hash-ref opp-fp-rep 'strict_bot #f) #t)
+                 (or (not (hash-ref opp-fp-rep 'pass #t))
+                     (pair? p2-fp-failed))
+                 (hasheq 'failed_gates p2-fp-failed
+                         'metrics (hash-ref opp-fp-rep 'metrics (hasheq)))))
           (define p2-anomalies-ht
             (and is-selfplay-match?
                  (hasheq 'escrow_lockouts p2-escrow-lockouts
+                         'fairplay_violation p2-fairplay-anomaly
                          'gas_rich_min_starved p2-gas-rich-anomaly
                          'prod_placement_stall p2-prod-stall-anomaly
                          'drip_feed_collapse p2-drip-feed-anomaly
@@ -3036,6 +3117,11 @@
           (define (add-sig! s) (set! sigs (cons s sigs)))
           (when opp-early-crash? (add-sig! "OPP_EARLY_CRASH"))
           (when opp-zero-combat-dc? (add-sig! "OPP_ZERO_COMBAT_DC"))
+          (when fairplay-violation-anomaly
+            (add-sig! (format "FAIRPLAY_VIOLATION(~a)"
+                              (if (pair? fp-failed-gates)
+                                  (string-join fp-failed-gates "+")
+                                  "FAIL"))))
           (when loop-cap-tie? (add-sig! "STALEMATE_TIE"))
           (when wall-timeout-tie?
             (add-sig! (format "WALL_TIMEOUT_TIE(~as,rt=~a/tr=~ams)"
@@ -3266,6 +3352,18 @@
                   'surviving_enemy_nonwin (for/list ([p (in-list (top-k-pairs surv-nonwin-ht 5))])
                                             (format "~a:~a" (car p) (cdr p)))
                   'anomalies anomalies
+                  'fairplay our-fairplay-summary
+                  'fairplay_violation fairplay-violation?
+                  'mean_apm (hash-ref fp-metrics 'mean_apm #f)
+                  'peak_60s_apm (hash-ref fp-metrics 'peak_60s_apm #f)
+                  'peak_5s_apm (hash-ref fp-metrics 'peak_5s_apm #f)
+                  'mean_epm (hash-ref fp-metrics 'mean_epm #f)
+                  'peak_60s_epm (hash-ref fp-metrics 'peak_60s_epm #f)
+                  'mean_spm (hash-ref fp-metrics 'mean_spm #f)
+                  'peak_60s_spm (hash-ref fp-metrics 'peak_60s_spm #f)
+                  'decel_skips (hash-ref fp-metrics 'decel_skips 0)
+                  'drill_stack_violations (hash-ref fp-metrics 'drill_stack_violations 0)
+                  'offscreen_viewport_violations (hash-ref fp-metrics 'offscreen_viewport_violations 0)
                   'has_logs (hash-ref log-acc 'has-logs? #f)
                   'action_rejects (hash-ref log-acc 'action-err-total 0)
                   'action_err_top (for/list ([p (in-list (top-k-pairs (hash-ref log-acc 'action-err-counts) 4))])
@@ -3577,6 +3675,17 @@
                 'terran_111_opening_stall_matches (count (lambda (r) (eq? (hash-ref r 'terran_111_opening_stall #f) #t)) rows)
                 'econ_eff_collapse_matches (count (lambda (r) (eq? (hash-ref r 'econ_eff_collapse #f) #t)) rows)
                 'late_game_stalemate_tie_matches (count (lambda (r) (eq? (hash-ref r 'late_game_stalemate_tie #f) #t)) rows)
+                'fairplay_violation_matches (count (lambda (r) (eq? (hash-ref r 'fairplay_violation #f) #t)) rows)
+                'mean_apm (avg-opt2 'mean_apm)
+                'max_peak_60s_apm (max-opt2 'peak_60s_apm)
+                'max_peak_5s_apm (max-opt2 'peak_5s_apm)
+                'mean_epm (avg-opt2 'mean_epm)
+                'max_peak_60s_epm (max-opt2 'peak_60s_epm)
+                'mean_spm (avg-opt2 'mean_spm)
+                'max_peak_60s_spm (max-opt2 'peak_60s_spm)
+                'total_decel_skips (for/sum ([r (in-list rows)]) (safe-num (hash-ref r 'decel_skips 0) 0))
+                'total_drill_stack_violations (for/sum ([r (in-list rows)]) (safe-num (hash-ref r 'drill_stack_violations 0) 0))
+                'total_offscreen_viewport_violations (for/sum ([r (in-list rows)]) (safe-num (hash-ref r 'offscreen_viewport_violations 0) 0))
                 't3_started_matches (count (lambda (r) (real? (hash-ref r 't3_first_sec #f))) rows)
                 't3_early_2base_matches (count (lambda (r) (let ([b (hash-ref r 't3_bases_at_start #f)]) (and (exact-integer? b) (<= b 2)))) rows)
                 't3_premature_starve_matches (count (lambda (r) (eq? (hash-ref r 't3_premature_starve #f) #t)) rows)
@@ -3734,6 +3843,7 @@
                         'terran_111_opening_stall (anom-cnt (lambda (a) (and (hash? (hash-ref a 'terran_111_opening_stall #f)) #t)))
                         'econ_eff_collapse (anom-cnt (lambda (a) (and (hash? (hash-ref a 'econ_eff_collapse #f)) #t)))
                         'late_game_stalemate_tie (anom-cnt (lambda (a) (and (hash? (hash-ref a 'late_game_stalemate_tie #f)) #t)))
+                        'fairplay_violation (anom-cnt (lambda (a) (and (hash? (hash-ref a 'fairplay_violation #f)) #t)))
                         'air_aa_starvation (anom-cnt (lambda (a) (and (hash? (hash-ref a 'air_aa_starvation #f)) #t)))
                         'wall_timeout_tie wall-timeout-ties
                         'wall_timeout_winning_tie wall-timeout-winning-ties
@@ -3845,7 +3955,15 @@
                   (hash-ref agg 'wall_timeout_winning_ties 0)
                   (hash-ref agg 'step_spike_500ms_count 0))
           ""))
-    (printf "    Anomalies: SuicideKite=~a(Collapse=~a) | EscrowLock=~a | SelfCancel=~a | EndgameStall=~a | AirAAStarve=~a | 1BaseLock=~a | SpireDrop=~a | DripFeed=~a | TvT0Tank=~a | ZeroKill=~a | OpenFault=~a | T111Stall=~a | EconEffCol=~a | StaleTie=~a~a\n"
+    (define fp-str
+      (let ([ma (hash-ref agg 'mean_apm #f)]
+            [me (hash-ref agg 'mean_epm #f)]
+            [ms (hash-ref agg 'mean_spm #f)])
+        (if (and (real? ma) (real? me) (real? ms))
+            (format " | APM/EPM/SPM=~a/~a/~a" (r0 ma) (r0 me) (r1 ms))
+            "")))
+    (printf "    Anomalies: FairPlay=~a | SuicideKite=~a(Collapse=~a) | EscrowLock=~a | SelfCancel=~a | EndgameStall=~a | AirAAStarve=~a | 1BaseLock=~a | SpireDrop=~a | DripFeed=~a | TvT0Tank=~a | ZeroKill=~a | OpenFault=~a | T111Stall=~a | EconEffCol=~a | StaleTie=~a~a~a\n"
+            (hash-ref ac 'fairplay_violation 0)
             (hash-ref ac 'suicide_kite_retreat 0)
             (hash-ref ac 'zero_fire_retreat 0)
             (hash-ref ac 'escrow_lockout 0)
@@ -3861,6 +3979,7 @@
             (hash-ref ac 'terran_111_opening_stall 0)
             (hash-ref ac 'econ_eff_collapse 0)
             (hash-ref ac 'late_game_stalemate_tie 0)
+            fp-str
             lat-str)))
 
 ;; -----------------------------------------------------------------------------
@@ -4056,7 +4175,22 @@
                      (or (hash-ref a 'our_aa_tech_sec) "NONE")
                      (or (hash-ref a 'our_lair_sec) "NONE"))))
 
-  (section "6. CPU Wall-Timeout Ties, Step Spikes (>=500ms), Wire tr_p95 (>=30ms) & Opp Zero-Combat DCs"
+  (section "6. Human Fair-Play Physics Violations (FP-2..FP-8: FAIRPLAY_VIOLATION)"
+           (filter (lambda (r) (hash? (hash-ref (hash-ref r 'anomalies) 'fairplay_violation #f))) rows)
+           (lambda (r)
+             (define fv (hash-ref (hash-ref r 'anomalies) 'fairplay_violation))
+             (printf "  #~a ~a(~a) v ~a(~a) ~a(~a): failed=~a | APM=~a(pk60=~a) EPM=~a SPM=~a(pk60=~a) | decel=~a drill=~a offscreen=~a fix=~a\n"
+                     (hash-ref r 'id) (hash-ref r 'our_bot) (race-initial (hash-ref r 'our_race))
+                     (hash-ref r 'opp_bot) (race-initial (hash-ref r 'opp_race))
+                     (string-upcase (substring (hash-ref r 'result) 0 1)) (fmt-mmss (hash-ref r 'duration_sec))
+                     (hash-ref fv 'failed_gates '())
+                     (r1 (hash-ref fv 'mean_apm 0.0)) (r1 (hash-ref fv 'peak_60s_apm 0.0))
+                     (r1 (hash-ref fv 'mean_epm 0.0))
+                     (r1 (hash-ref fv 'mean_spm 0.0)) (r1 (hash-ref fv 'peak_60s_spm 0.0))
+                     (hash-ref fv 'decel_skips 0) (hash-ref fv 'drill_stack_violations 0)
+                     (hash-ref fv 'offscreen_viewport_violations 0) (hash-ref fv 'fixation_lock_violations 0))))
+
+  (section "6b. CPU Wall-Timeout Ties, Step Spikes (>=500ms), Wire tr_p95 (>=30ms) & Opp Zero-Combat DCs"
            (filter (lambda (r)
                      (or (eq? (hash-ref r 'wall_timeout_tie #f) #t)
                          (let ([mx (hash-ref r 'step_max #f)]) (and (real? mx) (>= mx 500.0)))

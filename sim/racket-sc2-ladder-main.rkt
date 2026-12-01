@@ -32,7 +32,8 @@
          "../lib/sc2-common.rkt"
          "../lib/bot-runtime.rkt"
          "../lib/sc2-protobuf-ws.rkt"
-         (only-in "../lib/build-orders/cheese.rkt"
+         (only-in "../builds/registry.rkt"
+                  cheese-build-spec?
                   cheese-build-spec-id)
          (only-in "../lib/engine/arbiter.rkt"
                   arbiter-telemetry-summary))
@@ -978,12 +979,11 @@
       (define sum-runtime-ms 0.0)
       (define sum-translate-ms 0.0)
       (define match-result "Undecided")
-      (define wire-apm-gov (make-wire-apm-governor #:max-apm 760.0))
+      (define wire-apm-gov (make-wire-apm-governor))
       (define pending-wire-placement-refusals '())
       (define start-bot-action-reject-count (get-total-bot-action-reject-count))
       (define start-bot-action-reject-counts (get-total-bot-action-reject-counts))
       (define start-wire-action-drop-count (get-total-wire-action-drop-count))
-      (define frame0-split-done? #f)
 
       ;; 5. Main WebSocket Match Loop (catch SIGINT/SIGTERM break and clean LadderServer socket close at 45m tie cap)
       (with-handlers ([exn:break? (lambda (_e)
@@ -1188,11 +1188,10 @@
                      (define now-ms (current-inexact-monotonic-milliseconds))
                      (values (reverse cmds) "" 'none "" #f now-ms now-ms)]
                     [else
-                     ;; Step cognitive architecture (primary actions first so individual unit micro
-                     ;; populates commanded-combat-tags before any global spatial maneuver)
+                     ;; Step clean-sheet v2 cognitive architecture
                      (define step-res (step-live-bot-runtime! runtime obs-hash))
                      (when (and skip-build-order? (hash-ref step-res 'arena-reset? #f))
-                       (set! wire-apm-gov (make-wire-apm-governor #:max-apm 760.0)))
+                       (set! wire-apm-gov (make-wire-apm-governor)))
                      (define rt1 (current-inexact-monotonic-milliseconds))
                      (define step-tel (hash-ref step-res 'telemetry (hash)))
                      (define prio-sum (hash-ref step-tel 'priority-summary (hash)))
@@ -1219,84 +1218,16 @@
                            [(mineral-harass harass-workers worker-harass harass)
                             (set! harass-cmds-emitted (add1 harass-cmds-emitted))])))
 
-                     ;; Translate S-expression actions + frame-0 pro worker split + automatic worker/gas saturation
-                     (define commanded-workers (mutable-seteqv))
-                     (define split-cmds
-                       (if (and (not frame0-split-done?) (<= last-game-loop 8))
-                           (let ([sc (frame0-pro-worker-split-commands obs)])
-                             (when (pair? sc)
-                               (set! frame0-split-done? #t)
-                               (for ([c (in-list sc)]
-                                     #:when (sc2-raw-unit-command? c))
-                                 (for ([wt (in-list (sc2-raw-unit-command-unit-tags c))])
-                                   (set-add! commanded-workers wt))))
-                             sc)
-                           '()))
-                     (define step-role-leases (hash-ref step-res 'role-leases #f))
-                     (define step-reserved-aabbs (hash-ref step-res 'wall-reserved-aabbs '()))
-                     (define step-watchdog-expand-ring-syms
-                       (hash-ref step-res 'watchdog-expand-ring-syms '()))
-                     (define step-arbiter-ledger (hash-ref step-res 'arbiter-ledger #f))
-                     (define step-gas-boost? (hash-ref step-res 'gas-starvation-boost? #f))
-                     (define step-apm-backoff? (hash-ref step-res 'apm-pressure-backoff? #f))
-                     (define step-min-override-pressure?
-                       (hash-ref step-res 'mineral-override-pressure? #f))
-                     (define action-cmds
-                       (translate-bot-actions->sc2-raw-commands
-                        bot-actions
-                        obs
-                        #:used-creep-tumors (live-bot-runtime-used-creep-tumors runtime)
-                        #:ws-conn conn
-                        #:enemy-base (hash-ref obs-hash 'enemy-base #f)
-                        #:commanded-workers commanded-workers
-                        #:role-leases step-role-leases
-                        #:reserved-aabbs step-reserved-aabbs
-                        #:game-info game-info
-                        #:watchdog-expand-ring-syms step-watchdog-expand-ring-syms
-                        #:arbiter-ledger step-arbiter-ledger
-                        #:mineral-override-pressure? step-min-override-pressure?))
-                     (set! pending-wire-placement-refusals (drain-wire-placement-refusals!))
-                     (define cheese-excluded-workers
-                       (if (rt-cheese-mode? runtime)
-                           (rt-cheese-proxy-worker-tags runtime)
-                           (seteqv)))
-                     (define step-min-demand-rate
-                       (or (hash-ref step-res 'mineral-demand-rate #f)
-                           (hash-ref step-tel 'mineral-demand-rate #f)))
-                     (define step-gas-demand-rate
-                       (or (hash-ref step-res 'gas-demand-rate #f)
-                           (hash-ref step-tel 'gas-demand-rate #f)))
-                     (define step-desired-gas-workers
-                       (or (hash-ref step-res 'desired-gas-workers #f)
-                           (hash-ref step-tel 'desired-gas-workers #f)))
-                     (define sat-cmds0
-                       (saturate-workers-and-gas-commands
-                        obs
-                        #:excluded-worker-tags commanded-workers
-                        #:exclude-worker-tags cheese-excluded-workers
-                        #:role-leases step-role-leases
-                        #:reserved-aabbs step-reserved-aabbs
-                        #:game-info game-info
-                        #:gas-starvation-boost? step-gas-boost?
-                        #:apm-pressure-backoff? step-apm-backoff?
-                        #:mineral-override-pressure? step-min-override-pressure?
-                        #:mineral-demand-rate step-min-demand-rate
-                        #:gas-demand-rate step-gas-demand-rate
-                        #:desired-gas-workers step-desired-gas-workers))
-                     ;; Loop 83 (`--no-macro`): Keep worker mineral/gas saturation active while
-                     ;; stripping wire-layer autonomous macro casts (MULE 171, Supply Drop 255,
-                     ;; Chrono 3755, Rally Workers 3690).
-                     (define sat-cmds
-                       (if skip-build-order?
-                           (filter (lambda (c)
-                                     (not (and (sc2-raw-unit-command? c)
-                                               (memv (sc2-raw-unit-command-ability-id c)
-                                                     '(171 255 3755 3690)))))
-                                   sat-cmds0)
-                           sat-cmds0))
-                     (define raw-cmds0 (append split-cmds action-cmds sat-cmds))
+                     ;; Layer 6 1:1 Wire Serialization:
+                     ;; `fairplay-camera-move` -> `sc2-raw-camera-move` and
+                     ;; `fairplay-unit-cmd` -> `sc2-raw-unit-command` with ZERO secondary wire governor
+                     ;; and ZERO unbudgeted wire saturation / frame-0 split bypass.
+                     (define fp-res (hash-ref step-res 'fairplay-step-result #f))
+                     (set! pending-wire-placement-refusals '())
                      (define rcmds
-                       (govern-sc2-wire-actions! wire-apm-gov raw-cmds0 last-game-loop obs))
+                       (if fp-res
+                           (fairplay-step-result->sc2-raw-actions fp-res)
+                           '()))
                      (define tr1 (current-inexact-monotonic-milliseconds))
                      (values rcmds pline csaving sline slog rt1 tr1)]))
 
@@ -1471,7 +1402,7 @@
                 'cheese_mode (rt-cheese-mode? runtime)
                 'cheese_profile (if (rt-cheese-mode? runtime)
                                     (let ([cs (rt-cheese-active-spec runtime)])
-                                      (if cs
+                                      (if (and cs (cheese-build-spec? cs))
                                           (symbol->string (cheese-build-spec-id cs))
                                           (symbol->string (rt-cheese-profile runtime))))
                                     "none")

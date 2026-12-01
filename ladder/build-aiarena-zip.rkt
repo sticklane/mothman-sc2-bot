@@ -63,7 +63,7 @@
 (define PORTABLE-RUNTIME-TAR (build-path CACHE-DIR "racket_runtime.tar.xz"))
 (define PORTABLE-ETC-DIR     (build-path CACHE-DIR "portable-etc"))
 (define WORKSPACE-CODE-DIRS
-  '("compiled" "sc-bot" "compiler" "lib" "sim" "bots" "ffi" "ladder" "tools"))
+  '("compiled" "sc-bot" "compiler" "builds" "lib" "sim" "bots" "ffi" "ladder" "tools"))
 
 ;; AI Arena BotZip size limits:
 ;; - Standard tier max upload: 50 MiB (52,428,800 bytes)
@@ -371,12 +371,15 @@
           (version))
   (current-directory ROOT-DIR)
   (clean-compiled-zo-tree!)
-  (define build-order-subfiles (discover-sorted-sub-rkt-relpaths "lib/build-orders"))
+  (define builds-subfiles
+    (filter (lambda (s) (not (string=? s "builds/registry.rkt")))
+            (discover-sorted-sub-rkt-relpaths "builds")))
   (define perception-subfiles (discover-sorted-sub-rkt-relpaths "lib/perception"))
-  (define econ-subfiles (discover-sorted-sub-rkt-relpaths "lib/econ"))
   (define engine-subfiles (discover-sorted-sub-rkt-relpaths "lib/engine"))
   (define plan-subfiles (discover-sorted-sub-rkt-relpaths "lib/plan"))
+  (define macro-subfiles (discover-sorted-sub-rkt-relpaths "lib/macro"))
   (define tactic-subfiles (discover-sorted-sub-rkt-relpaths "lib/tactics"))
+  (define fairplay-subfiles (discover-sorted-sub-rkt-relpaths "lib/fairplay"))
   (define lib-all-subfiles (discover-sorted-sub-rkt-relpaths "lib"))
   (define ordered-core-targets
     (append
@@ -385,17 +388,25 @@
        ;; Layer 0
        "lib/sc2-types.rkt"
        "lib/sc2-common.rkt"
-       "lib/sc2-game-constants.rkt")
-     ;; Layer 1
-     build-order-subfiles
-     '("lib/build-orders.rkt"
+       "lib/sc2-game-constants.rkt"
+       "lib/sc2-tech-graph.rkt"
+       "lib/pro-corpus-data.rkt"
+       ;; Layer 1A: Declarative Build-Order DSL, Playbooks, & Static Registry
+       "builds/schema.rkt"
+       "builds/validator.rkt"
+       "builds/dsl.rkt"
+       "builds/evaluator.rkt")
+     builds-subfiles
+     '("builds/registry.rkt"
+       ;; Layer 1B: Pro Curves, Geometry, Pathing, Logging, & Typed Wire Codecs
+       "lib/plan/pro-curves.rkt"
        "lib/sc2-bayesian.rkt"
        "lib/sc2-geometry.rkt"
        "lib/sc2-pathing.rkt"
        "lib/sc2-logging.rkt"
        "lib/sc2-proto-wire-verifier.rkt"
        "lib/sc2-typed-commands.rkt"
-       ;; Layer 2
+       ;; Layer 1.5 / 2a: Perception, Placement, Combat Eval, OWM, & Pure Policies
        "lib/perception-grid.rkt"
        "lib/perception/frame-perception.rkt"
        "lib/perception/frame-perception-typed.rkt"
@@ -403,22 +414,48 @@
        "lib/sc2-combat-eval.rkt"
        "lib/opponent-world-model.rkt")
      perception-subfiles
-     econ-subfiles
      engine-subfiles
      plan-subfiles
+     ;; Layer 2/3 Macro Engine (strict topological order)
+     '("lib/macro/macro-types.rkt"
+       "lib/macro/tech-dag.rkt"
+       "lib/macro/resource-ledger.rkt"
+       "lib/macro/supply-governor.rkt"
+       "lib/macro/bo-executor.rkt"
+       "lib/macro/worker-and-expand-governor.rkt"
+       "lib/macro/counter-comp-solver.rkt"
+       "lib/macro/infra-scaler.rkt"
+       "lib/macro/engine.rkt")
+     macro-subfiles
+     ;; Layer 3/4 Tactics Engine (leaf helpers -> topological squad/sim pipeline)
+     '("lib/tactics/order-ledger.rkt"
+       "lib/tactics/concave-positioning.rkt"
+       "lib/tactics/pro-spellcaster-micro.rkt"
+       "lib/tactics/unit-mode-micro.rkt"
+       "lib/tactics/zerg-burrow-micro.rkt"
+       "lib/tactics/disruptor-micro.rkt"
+       "lib/tactics/transport-drop-micro.rkt"
+       "lib/tactics/overlord-vision-network.rkt"
+       "lib/tactics/tactics-types.rkt"
+       "lib/tactics/combat-sim.rkt"
+       "lib/tactics/squad-registry.rkt"
+       "lib/tactics/squad-abilities.rkt"
+       "lib/tactics/squad-micro.rkt"
+       "lib/tactics/tactics-engine.rkt")
      tactic-subfiles
-     '(;; Layer 3
+     ;; Layer 4.5 Fair-Play Attention & Squad Batching Chokepoint (topological)
+     '("lib/fairplay/fairplay-types.rkt"
+       "lib/fairplay/camera-scheduler.rkt"
+       "lib/fairplay/selection-batcher.rkt"
+       "lib/fairplay/human-attention-controller.rkt")
+     fairplay-subfiles
+     '(;; Layer 5/6 Runtime, Wire, Sim & Bots
        "lib/econ-ledger.rkt"
-       "lib/priority-macro-brain.rkt"
        "lib/mirror-mind-predictor.rkt"
-       "lib/human-cortex.rkt"
        "lib/plan-sim.rkt"
        "lib/tactics-sim.rkt"
-       ;; Layer 4 + tooling/runtime libraries
        "lib/sc2-mpq-replay-parser.rkt"
-       "lib/pro-replay-starvation-audit.rkt"
        "lib/bot-runtime.rkt"
-       "lib/state-machine-verifier.rkt"
        "lib/bot-crash-fuzzer.rkt"
        "lib/sc2-protobuf-ws.rkt")
      ;; Ensure any future lib/ submodules are also compiled

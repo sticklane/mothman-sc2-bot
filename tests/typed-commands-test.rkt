@@ -447,6 +447,15 @@
               "parse-bot-action-sexp rejects 1-tag (morph 101 'archon)")
   (check-true (BotActionReject? (parse-bot-action-sexp (list 'orbital-laser-strike 1 2)))
               "parse-bot-action-sexp rejects unknown head")
+  ;; 4. Wave 2.2A Fair-Play X3..X6: Banned exploit action heads are rejected as unknown
+  (check-true (BotActionReject? (parse-bot-action-sexp (list 'mineral-walk 101 32.0 32.0)))
+              "parse-bot-action-sexp rejects deleted mineral-walk exploit")
+  (check-true (BotActionReject? (parse-bot-action-sexp (list 'worker-drill-stack-attack '(101 102) 500 999 40.0 40.0)))
+              "parse-bot-action-sexp rejects deleted worker-drill-stack-attack exploit")
+  (check-true (BotActionReject? (parse-bot-action-sexp (list 'push-probe-with-building 101 'pylon 36.0 36.0)))
+              "parse-bot-action-sexp rejects deleted push-probe-with-building exploit")
+  (check-true (BotActionReject? (parse-bot-action-sexp (list 'counter-enemy-worker-drill '(101 102) 999 40.0 40.0)))
+              "parse-bot-action-sexp rejects deleted counter-enemy-worker-drill exploit")
 
   ;; Positive high-level classifications across ADT variants:
   (define b-pylon (parse-bot-action-sexp (list 'build 'pylon 50.0 60.0)))

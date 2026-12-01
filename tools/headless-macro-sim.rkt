@@ -2,10 +2,11 @@
 
 ;; =============================================================================
 ;; `tools/headless-macro-sim.rkt`
-;; CLI Entrypoint for Gate 1.5 Headless Closed-Loop Macro & Escrow Simulator.
+;; CLI Entrypoint for Gate 1.5 33-Trajectory Headless Closed-Loop Macro &
+;; 9-Matchup Pro-Curve Simulator.
 ;;
 ;; Usage:
-;;   racket tools/headless-macro-sim.rkt [--races P,T,Z] [--json <out.json>]
+;;   racket tools/headless-macro-sim.rkt [--races P,T,Z] [--scripts ...] [--json <out.json>]
 ;; =============================================================================
 
 (require json
@@ -57,12 +58,7 @@
         (newline out))
       #:exists 'replace))
 
-  (define total-failures
-    (+ (hms-suite-report-escrow-starvation-failures rep)
-       (hms-suite-report-cloak-detection-failures rep)
-       (hms-suite-report-peaceful-expansion-failures rep)
-       (hms-suite-report-supply-deadlock-failures rep)))
-  (unless (= total-failures 0)
+  (unless (= (hms-suite-report-trajectories-failed rep) 0)
     (for ([d (in-list (hms-suite-report-failure-diagnostics rep))])
       (eprintf "  FAIL: ~a\n" d))
     (exit 1)))

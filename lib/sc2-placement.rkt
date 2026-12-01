@@ -74,7 +74,6 @@
  placement-site-free?
  solve-spiral-placement
  solve-pro-simcity-layout-placement
- select-worker-drill-stack-mineral-patch
 
  ;; Pylon Power & Protoss Placement Anchors
  pylon-powers-point?
@@ -6076,27 +6075,6 @@
      (solve-zerg-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
                              ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads
                              min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors)]))
-
-;; Selects the mineral patch record/hash closest to `(enemy-cx, enemy-cy)` within 14.0 tiles
-;; of `(townhall-x, townhall-y)` for mineral-walk drill-stacking defenders onto an enemy worker stack.
-(define (select-worker-drill-stack-mineral-patch enemy-cx enemy-cy townhall-x townhall-y mineral-patches)
-  (define ecx (exact->inexact enemy-cx))
-  (define ecy (exact->inexact enemy-cy))
-  (define tx (exact->inexact townhall-x))
-  (define ty (exact->inexact townhall-y))
-  (define candidates
-    (filter (lambda (mp)
-              (define-values (ok? mx my) (simcity-record->xy mp))
-              (and ok?
-                   (or (not (hash? mp))
-                       (> (hash-ref mp 'mineral-contents 1) 0))
-                   (<= (dist2d mx my tx ty) 14.0)))
-            (if (list? mineral-patches) mineral-patches '())))
-  (and (not (null? candidates))
-       (argmin (lambda (mp)
-                 (define-values (_ok? mx my) (simcity-record->xy mp))
-                 (dist2d mx my ecx ecy))
-               candidates)))
 
 ;; =============================================================================
 ;; W15-P0-2: Map-Symmetry Inference & O(1) Dual Ground-BFS Voronoi Territory

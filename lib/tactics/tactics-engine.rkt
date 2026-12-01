@@ -1,0 +1,189 @@
+#lang racket/base
+
+;; =============================================================================
+;; `lib/tactics/tactics-engine.rkt`
+;; Clean-Sheet Layer 3/4 Squad & Combat Simulation Engine Top-Level Entry Point
+;;
+;; Orchestrates:
+;;   1. Single-owner squad partition & Schmitt-trigger FSM (`squad-registry.rkt`)
+;;   2. 16-step physics combat simulation (`combat-sim.rkt`)
+;;   3. Camera-coupled squad abilities & cohort micro (`squad-abilities.rkt`, `squad-micro.rkt`)
+;;   4. Hard runtime disjointness & fair-play invariants (`assert-disjoint-squad-commands!`)
+;; =============================================================================
+
+(require racket/list
+         "../perception/frame-perception.rkt"
+         "tactics-types.rkt"
+         "combat-sim.rkt"
+         "squad-registry.rkt"
+         "squad-abilities.rkt"
+         "squad-micro.rkt"
+         "order-ledger.rkt")
+
+(provide
+ (all-from-out "tactics-types.rkt")
+ (struct-out tactics-engine-state)
+ make-tactics-engine-state
+ reset-tactics-engine-state!
+ assert-disjoint-squad-commands!
+ step-tactics-engine!)
+
+;; -----------------------------------------------------------------------------
+;; 1. Per-Instance Engine State (Zero Module-Global Mutable State)
+;; -----------------------------------------------------------------------------
+
+(struct tactics-engine-state
+  (registry
+   ability-state)
+  #:mutable
+  #:transparent)
+
+(define (make-tactics-engine-state)
+  (tactics-engine-state
+   (make-squad-registry)
+   (make-squad-ability-state)))
+
+(define (reset-tactics-engine-state! st)
+  (reset-squad-registry! (tactics-engine-state-registry st))
+  (reset-squad-ability-state! (tactics-engine-state-ability-state st)))
+
+;; -----------------------------------------------------------------------------
+;; 2. Hard Runtime Invariant Gate (`assert-disjoint-squad-commands!`)
+;; -----------------------------------------------------------------------------
+
+(define (assert-disjoint-squad-commands! reg batches)
+  (define acted-tags (make-hasheqv))
+  (for ([b (in-list batches)])
+    (unless (tactical-command-batch? b)
+      (error 'assert-disjoint-squad-commands! "expected tactical-command-batch, got ~v" b))
+    (define sid (tactical-command-batch-squad-id b))
+    (define tags (tactical-command-batch-unit-tags b))
+    (when (null? tags)
+      (error 'assert-disjoint-squad-commands!
+             "empty unit-tags in batch for squad ~a" sid))
+    ;; Off-screen fair-play invariant: only coarse move/attack-pos, global Orbital Scan (399), or global no-target toggle allowed off-camera
+    (unless (tactical-command-batch-requires-viewport? b)
+      (unless (or (and (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-move))
+                       (zero? (tactical-command-batch-target-tag b)))
+                  (eq? (tactical-command-batch-ability-sym b) 'scanner-sweep)
+                  (eq? (tactical-command-batch-kind b) 'batch-ability-no-target))
+        (error 'assert-disjoint-squad-commands!
+               "illegal off-screen targeted command ~a in squad ~a"
+               (tactical-command-batch-kind b) sid)))
+    ;; Archon pair invariant: ability 'archon-warp must carry exact 2 tags
+    (when (eq? (tactical-command-batch-ability-sym b) 'archon-warp)
+      (unless (= (length tags) 2)
+        (error 'assert-disjoint-squad-commands!
+               "archon-warp requires exact 2 Templar tags, got ~a" (length tags))))
+    ;; Single-owner & zero same-tick duplicate tag invariant
+    (for ([t (in-list tags)])
+      (unless (exact-positive-integer? t)
+        (error 'assert-disjoint-squad-commands! "invalid unit tag ~v" t))
+      (when reg
+        (define owner (squad-registry-owner-of reg t))
+        (when (and owner (not (eq? owner sid)))
+          (error 'assert-disjoint-squad-commands!
+                 "squad ~a emitted command for tag ~a owned by ~a"
+                 sid t owner)))
+      (when (hash-has-key? acted-tags t)
+        (error 'assert-disjoint-squad-commands!
+               "duplicate same-tick command for unit tag ~a (~a vs ~a)"
+               t (hash-ref acted-tags t) sid))
+      (hash-set! acted-tags t sid)))
+  #t)
+
+;; -----------------------------------------------------------------------------
+;; 3. Control-Group Sync & Order-Ledger Recording
+;; -----------------------------------------------------------------------------
+
+(define (build-control-group-sync squad-views budget)
+  (define cg-map (fairplay-tactical-budget-assigned-control-groups budget))
+  (for/fold ([out (hasheqv)]) ([sv (in-list squad-views)])
+    (define sid (squad-view-id sv))
+    (define cg-slot (and (hash? cg-map) (hash-ref cg-map sid #f)))
+    (if (and (exact-nonnegative-integer? cg-slot) (<= cg-slot 9))
+        (hash-set out cg-slot (squad-view-unit-tags sv))
+        out)))
+
+(define (record-batches-in-order-ledger! oledger batches frame)
+  (when (in-progress-order-ledger? oledger)
+    (for ([b (in-list batches)])
+      (define kind
+        (case (tactical-command-batch-kind b)
+          [(batch-move) 'move]
+          [(batch-attack-pos) 'attack-pos]
+          [(batch-attack-unit) 'attack-unit]
+          [(batch-hold) 'hold-position]
+          [else 'cast-spell]))
+      (define ab (tactical-command-batch-ability-sym b))
+      (define tt (tactical-command-batch-target-tag b))
+      (define tx (tactical-command-batch-target-x b))
+      (define ty (tactical-command-batch-target-y b))
+      (for ([uid (in-list (tactical-command-batch-unit-tags b))])
+        (order-ledger-record-issued! oledger uid kind ab
+                                     #:target-id tt
+                                     #:target-x tx
+                                     #:target-y ty
+                                     #:frame frame)))))
+
+;; Keep combat-sim export linked for re-use in callers.
+(define _sim-ref simulate-squad-engagement)
+(void _sim-ref)
+
+;; -----------------------------------------------------------------------------
+;; 4. Single Deterministic Step Entry Point
+;; -----------------------------------------------------------------------------
+
+(define (step-tactics-engine! state fp owm [intent-arg #f] [budget-arg #f] [oledger #f]
+                              #:ally-upgrades [ally-upgrades '()]
+                              #:effects [effects '()]
+                              #:chokes [chokes '()])
+  (define st (or state (make-tactics-engine-state)))
+  (define frame (if (frame-perception? fp) (frame-perception-frame fp) 0))
+  (define intent (or intent-arg (make-default-macro-tactical-intent)))
+  (define raw-budget (or budget-arg (make-default-fairplay-tactical-budget #:frame frame)))
+  (define prev-b-frame (fairplay-tactical-budget-frame raw-budget))
+  (define eff-fixated?
+    (or (fairplay-tactical-budget-camera-fixated? raw-budget)
+        (and (> prev-b-frame 0) (>= (- frame prev-b-frame) 4)))) ; physics: 4-loop post-saccade visual fixation window
+  (define eff-max-on
+    (if (and eff-fixated? (zero? (fairplay-tactical-budget-max-onscreen-batches raw-budget)))
+        4 ; governor-param: restore standard 4-batch screen allowance once 4f visual fixation completes
+        (fairplay-tactical-budget-max-onscreen-batches raw-budget)))
+  (define budget
+    (if (and (frame-perception? fp)
+             (or (not (= prev-b-frame frame))
+                 (not (eq? (fairplay-tactical-budget-camera-fixated? raw-budget) eff-fixated?))
+                 (not (= (fairplay-tactical-budget-max-onscreen-batches raw-budget) eff-max-on))))
+        (struct-copy fairplay-tactical-budget raw-budget
+                     [frame frame]
+                     [camera-fixated? eff-fixated?]
+                     [max-onscreen-batches eff-max-on])
+        raw-budget))
+  (define reg (tactics-engine-state-registry st))
+  (define ab-st (tactics-engine-state-ability-state st))
+
+  (cond
+    [(not (frame-perception? fp))
+     (tactics-step-result st '() '() '() (hasheqv) #f #f)]
+    [else
+     (define-values (squad-views needs-det? home-breach?)
+       (step-squad-registry! reg fp owm intent
+                             #:ally-upgrades ally-upgrades
+                             #:chokes chokes))
+     (define cam-reqs
+       (compute-squad-camera-requests fp squad-views home-breach? effects))
+     (define batches
+       (step-squad-micro! reg ab-st fp squad-views budget oledger
+                          #:ally-upgrades ally-upgrades
+                          #:effects effects))
+     (assert-disjoint-squad-commands! reg batches)
+     (record-batches-in-order-ledger! oledger batches (fairplay-tactical-budget-frame budget))
+     (define cg-sync (build-control-group-sync squad-views budget))
+     (tactics-step-result st
+                          batches
+                          cam-reqs
+                          squad-views
+                          cg-sync
+                          needs-det?
+                          home-breach?)]))

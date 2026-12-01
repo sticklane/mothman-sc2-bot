@@ -1,0 +1,467 @@
+#lang racket/base
+
+;; =============================================================================
+;; Layer 1 Pure Stateless Build-Order Frontier & Branch Evaluator
+;; (`builds/evaluator.rkt`)
+;;
+;; Consumed by `lib/macro/bo-executor.rkt` on every macro step. Evaluates
+;; reactive `#:branches` (projecting world state onto switched playbooks with
+;; zero duplicate structures), `#:handoff` completion, gas-pull directives, and
+;; the active sequential + disjoint-slot step frontier.
+;; =============================================================================
+
+(require racket/list
+         racket/match
+         racket/math
+         racket/set
+         racket/string
+         "../lib/sc2-tech-graph.rkt"
+         "schema.rkt")
+
+(provide bo-step-satisfied?
+         bo-step-trigger-ready?
+         bo-step-prereqs-ready?
+         evaluate-bo-step-front
+         register-bo-playbook-lookup!)
+
+;; Populated statically by `builds/registry.rkt` on module load (static require only).
+(define *playbook-lookup-proc* (box (lambda (_id) #f)))
+
+(define (register-bo-playbook-lookup! proc)
+  (set-box! *playbook-lookup-proc* proc))
+
+;; -----------------------------------------------------------------------------
+;; 1. Equivalence-Aware World Count Accessors
+;; -----------------------------------------------------------------------------
+
+(define (ht-nat ht k)
+  (if (hash? ht)
+      (let ([v (hash-ref ht k 0)])
+        (if (and (real? v) (> v 0)) (inexact->exact (floor v)) 0))
+      0))
+
+(define (equiv-bldg-count ht sym)
+  (case sym
+    [(hatchery)
+     (+ (ht-nat ht 'hatchery) (ht-nat ht 'lair) (ht-nat ht 'hive))]
+    [(lair)
+     (max (ht-nat ht 'lair) (ht-nat ht 'hive))]
+    [(spire)
+     (+ (ht-nat ht 'spire) (ht-nat ht 'greater-spire))]
+    [(command-center)
+     (+ (ht-nat ht 'command-center)
+        (ht-nat ht 'command-center-flying)
+        (ht-nat ht 'orbital-command)
+        (ht-nat ht 'orbital-command-flying)
+        (ht-nat ht 'planetary-fortress))]
+    [(orbital-command)
+     (+ (ht-nat ht 'orbital-command) (ht-nat ht 'orbital-command-flying))]
+    [(barracks)
+     (+ (ht-nat ht 'barracks) (ht-nat ht 'barracks-flying))]
+    [(factory)
+     (+ (ht-nat ht 'factory) (ht-nat ht 'factory-flying))]
+    [(starport)
+     (+ (ht-nat ht 'starport) (ht-nat ht 'starport-flying))]
+    [(gateway)
+     (+ (ht-nat ht 'gateway) (ht-nat ht 'warp-gate))]
+    [(barracks-reactor factory-reactor starport-reactor)
+     (+ (ht-nat ht sym) (ht-nat ht 'reactor))]
+    [(barracks-techlab factory-techlab starport-techlab)
+     (+ (ht-nat ht sym) (ht-nat ht 'tech-lab) (ht-nat ht 'techlab))]
+    [(nydus-worm)
+     (+ (ht-nat ht 'nydus-worm) (ht-nat ht 'nydus-canal))]
+    [else
+     (ht-nat ht sym)]))
+
+(define (equiv-unit-count ht sym)
+  (case sym
+    [(siege-tank)
+     (+ (ht-nat ht 'siege-tank) (ht-nat ht 'siege-tank-sieged))]
+    [(viking-fighter)
+     (+ (ht-nat ht 'viking-fighter) (ht-nat ht 'viking-assault) (ht-nat ht 'viking))]
+    [(liberator)
+     (+ (ht-nat ht 'liberator) (ht-nat ht 'liberator-ag))]
+    [(widow-mine)
+     (+ (ht-nat ht 'widow-mine) (ht-nat ht 'widow-mine-burrowed))]
+    [(thor)
+     (+ (ht-nat ht 'thor) (ht-nat ht 'thor-ap))]
+    [(hellion)
+     (+ (ht-nat ht 'hellion) (ht-nat ht 'hellbat) (ht-nat ht 'hellion-tank))]
+    [(lurker)
+     (+ (ht-nat ht 'lurker) (ht-nat ht 'lurker-mp)
+        (ht-nat ht 'lurker-burrowed) (ht-nat ht 'lurker-mp-burrowed))]
+    [(overseer)
+     (+ (ht-nat ht 'overseer) (ht-nat ht 'overseer-siege-mode) (ht-nat ht 'overlord-cocoon))]
+    [(overlord-transport)
+     (+ (ht-nat ht 'overlord-transport) (ht-nat ht 'transport-overlord-cocoon))]
+    [(overlord)
+     (+ (ht-nat ht 'overlord)
+        (ht-nat ht 'overseer) (ht-nat ht 'overseer-siege-mode)
+        (ht-nat ht 'overlord-transport))]
+    [(warp-prism)
+     (+ (ht-nat ht 'warp-prism) (ht-nat ht 'warp-prism-phasing))]
+    [(observer)
+     (+ (ht-nat ht 'observer) (ht-nat ht 'observer-siege-mode))]
+    [else
+     (ht-nat ht sym)]))
+
+(define UNIT-MORPH-SYMS
+  '(baneling ravager lurker archon brood-lord overseer overlord-transport))
+
+;; -----------------------------------------------------------------------------
+;; 2. Declarative Guard, Handoff, & Branch Expression Evaluators
+;; -----------------------------------------------------------------------------
+
+(define (parse-time-sec v)
+  (cond
+    [(real? v) (exact->inexact v)]
+    [(symbol? v)
+     (define m (regexp-match #rx"^([0-9]+):([0-5][0-9])$" (symbol->string v)))
+     (if m
+         (+ (* 60.0 (string->number (cadr m)))
+            (exact->inexact (string->number (caddr m))))
+         0.0)]
+    [else 0.0]))
+
+(define (world-num-var world var)
+  (case var
+    [(workers)     (bo-eval-world-workers world)]
+    [(minerals)    (bo-eval-world-minerals world)]
+    [(gas)         (bo-eval-world-gas world)]
+    [(supply-used) (bo-eval-world-supply-used world)]
+    [(supply-cap)  (bo-eval-world-supply-cap world)]
+    [(ready-bases) (bo-eval-world-ready-bases world)]
+    [(total-bases) (bo-eval-world-total-bases world)]
+    [(elapsed-sec) (/ (exact->inexact (bo-eval-world-frame world)) 22.4)] ; physics: 22.4 fps Faster
+    [else 0]))
+
+(define (sym-ready-in-world? sym world)
+  (or (> (equiv-bldg-count (bo-eval-world-ready-buildings world) sym) 0)
+      (> (equiv-unit-count (bo-eval-world-live-units world) sym) 0)
+      (not (not (memq sym (bo-eval-world-researched-upgrades world))))))
+
+(define (sym-started-in-world? sym world)
+  (or (> (equiv-bldg-count (bo-eval-world-total-buildings world) sym) 0)
+      (> (equiv-unit-count (bo-eval-world-produced-units world) sym) 0)
+      (> (equiv-unit-count (bo-eval-world-live-units world) sym) 0)
+      (not (not (memq sym (bo-eval-world-researched-upgrades world))))
+      (not (not (memq sym (bo-eval-world-pending-upgrades world))))))
+
+(define (eval-world-guard expr world [all-steps-started? #f] [all-steps-done? #f])
+  (define elapsed-sec (/ (exact->inexact (bo-eval-world-frame world)) 22.4))
+  (match expr
+    [#f #t]
+    [#t #t]
+    ['(natural-safe?) (bo-eval-world-natural-safe? world)]
+    ['(all-steps-started?) all-steps-started?]
+    ['(all-steps-done?) all-steps-done?]
+    [(list (or 'done? 'ready?) (? symbol? s))
+     (sym-ready-in-world? s world)]
+    [(list 'started? (? symbol? s))
+     (sym-started-in-world? s world)]
+    [(list 'time>= t)
+     (>= elapsed-sec (parse-time-sec t))]
+    [(list op (? symbol? var) (? real? rhs))
+     (define lhs (world-num-var world var))
+     (case op
+       [(>=) (>= lhs rhs)]
+       [(<=) (<= lhs rhs)]
+       [(>)  (> lhs rhs)]
+       [(<)  (< lhs rhs)]
+       [(=)  (= lhs rhs)]
+       [else #f])]
+    [(cons 'and args)
+     (for/and ([a (in-list args)])
+       (eval-world-guard a world all-steps-started? all-steps-done?))]
+    [(cons 'or args)
+     (for/or ([a (in-list args)])
+       (eval-world-guard a world all-steps-started? all-steps-done?))]
+    [(list 'not sub)
+     (not (eval-world-guard sub world all-steps-started? all-steps-done?))]
+    [_ #f]))
+
+(define (eval-branch-pred expr world scouts)
+  (define elapsed-sec (/ (exact->inexact (bo-eval-world-frame world)) 22.4))
+  (if (not (bo-scout-signals? scouts))
+      #f
+      (match expr
+        ['(enemy-worker-rush?) (bo-scout-signals-enemy-worker-rush? scouts)]
+        ['(enemy-early-pool?)  (bo-scout-signals-enemy-early-pool? scouts)]
+        ['(enemy-early-pool-or-proxy?)
+         (or (bo-scout-signals-enemy-early-pool? scouts)
+             (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))]
+        ['(enemy-proxy-or-missing-prod?)
+         (bo-scout-signals-enemy-proxy-or-missing-prod? scouts)]
+        ['(enemy-cannon-rush?) (bo-scout-signals-enemy-cannon-rush? scouts)]
+        ['(enemy-1base-allin?) (bo-scout-signals-enemy-1base-allin? scouts)]
+        [(list 'enemy-1base-allin? '#:by t)
+         (and (bo-scout-signals-enemy-1base-allin? scouts)
+              (<= elapsed-sec (parse-time-sec t)))]
+        [(list 'enemy-1base-allin-at? t)
+         (and (bo-scout-signals-enemy-1base-allin? scouts)
+              (>= elapsed-sec (parse-time-sec t)))]
+        ['(enemy-1base-double-gas?) (bo-scout-signals-enemy-1base-double-gas? scouts)]
+        ['(natural-blocked?) (bo-scout-signals-natural-blocked? scouts)]
+        [(cons 'and args)
+         (for/and ([a (in-list args)]) (eval-branch-pred a world scouts))]
+        [(cons 'or args)
+         (for/or ([a (in-list args)]) (eval-branch-pred a world scouts))]
+        [(list 'not sub)
+         (not (eval-branch-pred sub world scouts))]
+        [_ (eval-world-guard expr world #f #f)])))
+
+(define (branch-pred->reason-sym expr)
+  (match expr
+    [(cons (? symbol? head) _) head]
+    [(? symbol? s) s]
+    [_ 'reactive-branch]))
+
+;; -----------------------------------------------------------------------------
+;; 3. Step Satisfaction, Trigger Readiness, & Prerequisite Readiness
+;; -----------------------------------------------------------------------------
+
+(define (bo-step-satisfied? step world [playbook-has-swap-reactor? #f] [playbook-has-swap-techlab? #f])
+  (define sym (bo-step-target-sym step))
+  (define tgt (bo-step-target-count step))
+  (define kind (bo-step-kind step))
+  (define basis (bo-step-count-basis step))
+  (define tr (bo-step-trigger step))
+  (define total-bldgs (bo-eval-world-total-buildings world))
+  (define live-units  (bo-eval-world-live-units world))
+  (define prod-units  (bo-eval-world-produced-units world))
+
+  (case kind
+    [(expand)
+     (>= (bo-eval-world-total-bases world) tgt)]
+    [(build)
+     (define have
+       (if (eq? sym 'nydus-worm)
+           (max (equiv-bldg-count total-bldgs sym)
+                (equiv-unit-count prod-units sym)
+                (equiv-unit-count live-units sym))
+           (equiv-bldg-count total-bldgs sym)))
+     (>= have tgt)]
+    [(addon)
+     (define direct (equiv-bldg-count total-bldgs sym))
+     (define swapped-total
+       (cond
+         [(and playbook-has-swap-reactor?
+               (memq sym '(barracks-reactor factory-reactor starport-reactor)))
+          (+ (ht-nat total-bldgs 'barracks-reactor)
+             (ht-nat total-bldgs 'factory-reactor)
+             (ht-nat total-bldgs 'starport-reactor)
+             (ht-nat total-bldgs 'reactor))]
+         [(and playbook-has-swap-techlab?
+               (memq sym '(barracks-techlab factory-techlab starport-techlab)))
+          (+ (ht-nat total-bldgs 'barracks-techlab)
+             (ht-nat total-bldgs 'factory-techlab)
+             (ht-nat total-bldgs 'starport-techlab)
+             (ht-nat total-bldgs 'tech-lab)
+             (ht-nat total-bldgs 'techlab))]
+         [else direct]))
+     (>= (max direct swapped-total) tgt)]
+    [(morph)
+     (if (memq sym UNIT-MORPH-SYMS)
+         (let ([cnt (if (eq? basis 'produced-or-retire)
+                        (max (equiv-unit-count prod-units sym)
+                             (equiv-unit-count live-units sym))
+                        (equiv-unit-count live-units sym))])
+           (or (>= cnt tgt)
+               (and (eq? basis 'produced-or-retire)
+                    (eq? (bo-trigger-kind tr) 'supply)
+                    (>= (bo-eval-world-supply-used world) (+ (bo-trigger-threshold tr) 18)))))
+         (>= (equiv-bldg-count total-bldgs sym) tgt))]
+    [(research)
+     (or (not (not (memq sym (bo-eval-world-researched-upgrades world))))
+         (not (not (memq sym (bo-eval-world-pending-upgrades world)))))]
+    [(train)
+     (cond
+       [(eq? sym 'overlord)
+        (or (>= (equiv-unit-count live-units 'overlord) tgt)
+            (>= (equiv-unit-count prod-units 'overlord) tgt)
+            (and (eq? (bo-trigger-kind tr) 'supply)
+                 (>= (bo-eval-world-supply-cap world) (+ (bo-trigger-threshold tr) 10))))]
+       [(eq? basis 'produced-or-retire)
+        (or (>= (max (equiv-unit-count prod-units sym)
+                     (equiv-unit-count live-units sym))
+                tgt)
+            (and (eq? (bo-trigger-kind tr) 'supply)
+                 (>= (bo-eval-world-supply-used world) (+ (bo-trigger-threshold tr) 18))))]
+       [else
+        (>= (equiv-unit-count live-units sym) tgt)])]
+    [else #t]))
+
+(define (bo-step-trigger-ready? step world)
+  (define tr (bo-step-trigger step))
+  (define primary-ok?
+    (case (bo-trigger-kind tr)
+      [(supply)
+       (>= (bo-eval-world-supply-used world) (bo-trigger-threshold tr))]
+      [(milestone-ready)
+       (define m (bo-trigger-milestone-sym tr))
+       (or (not m) (sym-ready-in-world? m world))]
+      [(milestone-started)
+       (define m (bo-trigger-milestone-sym tr))
+       (or (not m) (sym-started-in-world? m world))]
+      [(gas-at-least)
+       (>= (bo-eval-world-gas world) (bo-trigger-threshold tr))]
+      [(min-at-least)
+       (>= (bo-eval-world-minerals world) (bo-trigger-threshold tr))]
+      [(time-at-least)
+       (>= (/ (exact->inexact (bo-eval-world-frame world)) 22.4)
+           (bo-trigger-threshold tr))]
+      [else #t]))
+  (and primary-ok?
+       (eval-world-guard (bo-trigger-guard-sexp tr) world #f #f)))
+
+(define (bo-step-prereqs-ready? step world)
+  (define rdy (bo-eval-world-ready-buildings world))
+  (define live (bo-eval-world-live-units world))
+  (define upgs (bo-eval-world-researched-upgrades world))
+  (define sym (bo-step-target-sym step))
+  (define dirs (bo-step-directives step))
+  (define swap-kind (bo-step-directives-swap-addon dirs))
+
+  (define base-prereqs-ok?
+    (for/and ([p (in-list (bo-step-prereqs step))])
+      (or (> (equiv-bldg-count rdy p) 0)
+          (not (not (memq p upgs)))
+          (and (eq? swap-kind 'techlab)
+               (memq p '(barracks-techlab factory-techlab starport-techlab))
+               (> (+ (ht-nat rdy 'barracks-techlab)
+                     (ht-nat rdy 'factory-techlab)
+                     (ht-nat rdy 'starport-techlab)
+                     (ht-nat rdy 'tech-lab)
+                     (ht-nat rdy 'techlab))
+                  0)))))
+
+  (define morph-parent-ok?
+    (if (eq? (bo-step-kind step) 'morph)
+        (case sym
+          [(orbital-command planetary-fortress)
+           (> (+ (ht-nat rdy 'command-center) (ht-nat rdy 'command-center-flying)) 0)]
+          [(lair)
+           (> (ht-nat rdy 'hatchery) 0)]
+          [(hive)
+           (> (ht-nat rdy 'lair) 0)]
+          [(greater-spire)
+           (> (ht-nat rdy 'spire) 0)]
+          [(archon)
+           (>= (+ (ht-nat live 'high-templar) (ht-nat live 'dark-templar)) 2)]
+          [else
+           (> (equiv-unit-count live (bo-step-producer-slot step)) 0)])
+        #t))
+
+  (and base-prereqs-ok? morph-parent-ok?))
+
+;; -----------------------------------------------------------------------------
+;; 4. Full Playbook Frontier & Reactive Branch Evaluation
+;; -----------------------------------------------------------------------------
+
+(define MAX-FRONTIER-STEPS 3)
+
+(define (compute-active-gas-pull steps world swap-rx? swap-tl?)
+  (define elapsed-sec (/ (exact->inexact (bo-eval-world-frame world)) 22.4))
+  (if (>= elapsed-sec 210.0)
+      0
+      (let loop ([rem steps] [pull 0])
+        (cond
+          [(null? rem) pull]
+          [else
+           (define s (car rem))
+           (define dirs (bo-step-directives s))
+           (define sat? (bo-step-satisfied? s world swap-rx? swap-tl?))
+           (define rdy? (bo-step-trigger-ready? s world))
+           (cond
+             [(and (bo-step-directives-resaturate-gas? dirs) (or sat? rdy?))
+              (loop (cdr rem) 0)]
+             [(and (> (bo-step-directives-pull-off-gas dirs) 0) sat?)
+              (loop (cdr rem) (bo-step-directives-pull-off-gas dirs))]
+             [else
+              (loop (cdr rem) pull)])]))))
+
+(define (collect-frontier pending world)
+  (cond
+    [(null? pending) '()]
+    [else
+     (define s0 (car pending))
+     (define used-slots (mutable-seteq (bo-step-producer-slot s0)))
+     (let loop ([rem (cdr pending)]
+                [prev s0]
+                [acc (list s0)])
+       (cond
+         [(or (null? rem) (>= (length acc) MAX-FRONTIER-STEPS))
+          (reverse acc)]
+         [else
+          (define cur (car rem))
+          (define prev-par? (bo-step-directives-parallel? (bo-step-directives prev)))
+          (define slot (bo-step-producer-slot cur))
+          (define disjoint-ready?
+            (and (not (set-member? used-slots slot))
+                 (bo-step-trigger-ready? cur world)
+                 (bo-step-prereqs-ready? cur world)))
+          (if (or prev-par? disjoint-ready?)
+              (begin
+                (set-add! used-slots slot)
+                (loop (cdr rem) cur (cons cur acc)))
+              (reverse acc))]))]))
+
+(define (evaluate-bo-step-front current-playbook world scouts)
+  ;; 1. Check reactive branches before handoff (maximum 1 hop per tick; DAG verified at load time)
+  (define-values (eff-pb branch-reason forced-posture aborted?)
+    (let check-branches ([rem (bo-playbook-branches current-playbook)])
+      (cond
+        [(null? rem) (values current-playbook #f #f #f)]
+        [else
+         (define br (car rem))
+         (if (eval-branch-pred (bo-branch-rule-predicate-sexp br) world scouts)
+             (let ([rsym (branch-pred->reason-sym (bo-branch-rule-predicate-sexp br))])
+               (case (bo-branch-rule-action-kind br)
+                 [(abort-to-handoff)
+                  (values current-playbook rsym (bo-branch-rule-posture br) #t)]
+                 [(switch-playbook)
+                  (define lookup-fn (unbox *playbook-lookup-proc*))
+                  (define next-pb (lookup-fn (bo-branch-rule-target-build-id br)))
+                  (if (and (bo-playbook? next-pb)
+                           (not (eq? (bo-playbook-id next-pb) (bo-playbook-id current-playbook))))
+                      (values next-pb rsym (bo-branch-rule-posture br) #f)
+                      (values current-playbook #f #f #f))]
+                 [else
+                  (check-branches (cdr rem))]))
+             (check-branches (cdr rem)))])))
+
+  (define steps (bo-playbook-steps eff-pb))
+  (define handoff (bo-playbook-handoff eff-pb))
+  (define energy (bo-playbook-energy-hints eff-pb))
+
+  (define swap-rx?
+    (for/or ([s (in-list steps)])
+      (eq? (bo-step-directives-swap-addon (bo-step-directives s)) 'reactor)))
+  (define swap-tl?
+    (for/or ([s (in-list steps)])
+      (eq? (bo-step-directives-swap-addon (bo-step-directives s)) 'techlab)))
+
+  (define pending
+    (filter (lambda (s) (not (bo-step-satisfied? s world swap-rx? swap-tl?)))
+            steps))
+  (define all-started? (null? pending))
+  (define all-done?
+    (and all-started?
+         (for/and ([s (in-list steps)])
+           (sym-ready-in-world? (bo-step-target-sym s) world))))
+
+  (define handoff-now?
+    (or aborted?
+        all-started?
+        (eval-world-guard (bo-handoff-spec-at-sexp handoff) world all-started? all-done?)))
+
+  (if handoff-now?
+      (bo-front-result eff-pb branch-reason #t forced-posture '() 0 energy handoff)
+      (bo-front-result eff-pb
+                       branch-reason
+                       #f
+                       forced-posture
+                       (collect-frontier pending world)
+                       (compute-active-gas-pull steps world swap-rx? swap-tl?)
+                       energy
+                       handoff)))

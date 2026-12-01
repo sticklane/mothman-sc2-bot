@@ -62,6 +62,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -74,12 +75,11 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 REPO_ROOT_DEFAULT = Path(__file__).resolve().parent.parent
 
 # Canonical production Racket roots (exclude tests/ and tools/)
-PROD_RKT_ROOTS = ("lib", "sim", "bots")
+PROD_RKT_ROOTS = ("builds", "lib", "sim", "bots")
 
 # Monoliths tracked for complexity & deletion budget
 MONOLITH_PATHS = (
     "lib/bot-runtime.rkt",
-    "lib/priority-macro-brain.rkt",
     "lib/sc2-protobuf-ws.rkt",
 )
 
@@ -88,7 +88,7 @@ EXPECTED_STRUCT_ARITIES: Dict[str, Tuple[str, int]] = {
     "live-bot-runtime": ("lib/bot-runtime.rkt", 19),
     "opponent-world-summary": ("lib/opponent-world-model.rkt", 35),
     "bot-mind-log-snapshot": ("lib/sc2-logging.rkt", 14),
-    "cheese-build-spec": ("lib/build-orders/cheese.rkt", 15),
+    "cheese-build-spec": ("builds/registry.rkt", 15),
 }
 
 # Opponent bot names (distinctive tokens safe for full-code + diff-comment scans)
@@ -217,6 +217,8 @@ RATCHET_RULES: Tuple[Tuple[str, re.Pattern[str], Tuple[str, ...]], ...] = (
 
 # Pro-data / physics backing patterns for newly added lines in lib/**/*.rkt
 PRO_DATA_EXEMPT_PREFIXES = (
+    "builds/",
+    "lib/sc2-tech-graph.rkt",
     "lib/plan/pro-curves.rkt",
     "lib/sc2-game-constants.rkt",
     "lib/build-orders/",
@@ -522,7 +524,7 @@ def audit_generality(
     for rel, ch in sorted(diff_changes.items()):
         if not is_prod_rkt(rel):
             continue
-        allow_pro_exemplar_comment = rel.startswith("lib/build-orders/")
+        allow_pro_exemplar_comment = rel.startswith(("lib/build-orders/", "builds/"))
         for lineno, line in ch.added:
             code_part, comment_part = strip_racket_comment(line)
             scan_targets: List[Tuple[str, str]] = [("code", code_part)]
@@ -707,6 +709,124 @@ def audit_layering_ratchet(
     return violations, removed_counts
 
 
+RKT_MOD_PATH_RE = re.compile(r'"([^"\s]+\.rkt)"')
+DYN_REQUIRE_RE = re.compile(r"\b(?:dynamic-require|define-runtime-path)\b")
+REGISTRY_RUNTIME_IO_RE = re.compile(
+    r"\b(?:call-with-input-file|open-input-file|file->string|file->bytes|directory-list)\b"
+)
+BUILDS_ALLOWED_LIB_IMPORTS = frozenset(
+    {
+        "lib/sc2-types.rkt",
+        "lib/sc2-game-constants.rkt",
+        "lib/sc2-tech-graph.rkt",
+    }
+)
+
+
+def audit_clean_module_boundaries(repo_root: Path) -> List[Dict[str, object]]:
+    """Enforce the Hard Non-Import Invariants across builds/, lib/macro/, lib/tactics/, lib/fairplay/."""
+    violations: List[Dict[str, object]] = []
+    registry_imported_builds: set[str] = set()
+
+    for subdir in ("builds", "lib/macro", "lib/tactics", "lib/fairplay"):
+        sdir = repo_root / subdir
+        if not sdir.is_dir():
+            continue
+        for path in sorted(sdir.rglob("*.rkt")):
+            if "compiled" in path.parts:
+                continue
+            rel = path.relative_to(repo_root).as_posix()
+            parent_posix = posixpath.dirname(rel)
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for lineno, line in enumerate(text.splitlines(), 1):
+                code_part, _ = strip_racket_comment(line)
+                if not code_part.strip():
+                    continue
+                if DYN_REQUIRE_RE.search(code_part):
+                    violations.append(
+                        {
+                            "rule": f"{subdir.replace('/', '-')}-no-dynamic-require",
+                            "file": rel,
+                            "line": lineno,
+                            "match": "dynamic-require",
+                            "snippet": line.strip()[:140],
+                        }
+                    )
+                if rel == "builds/registry.rkt" and REGISTRY_RUNTIME_IO_RE.search(code_part):
+                    violations.append(
+                        {
+                            "rule": "builds-registry-no-runtime-io",
+                            "file": rel,
+                            "line": lineno,
+                            "match": "runtime-io",
+                            "snippet": line.strip()[:140],
+                        }
+                    )
+                for m in RKT_MOD_PATH_RE.finditer(code_part):
+                    raw_mod = m.group(1)
+                    target = posixpath.normpath(posixpath.join(parent_posix, raw_mod))
+                    if rel == "builds/registry.rkt" and target.startswith("builds/"):
+                        registry_imported_builds.add(target)
+
+                    bad_rule: Optional[str] = None
+                    if subdir == "builds":
+                        if not (
+                            target.startswith("builds/")
+                            or target in BUILDS_ALLOWED_LIB_IMPORTS
+                        ):
+                            bad_rule = "builds-non-import-invariant"
+                    elif subdir == "lib/macro":
+                        if target.startswith(("lib/tactics/", "lib/fairplay/")) or target in (
+                            "lib/bot-runtime.rkt",
+                            "lib/sc2-protobuf-ws.rkt",
+                        ):
+                            bad_rule = "macro-non-import-invariant"
+                    elif subdir == "lib/tactics":
+                        if target.startswith(("builds/", "lib/macro/", "lib/fairplay/")) or target in (
+                            "lib/bot-runtime.rkt",
+                            "lib/sc2-protobuf-ws.rkt",
+                        ):
+                            bad_rule = "tactics-non-import-invariant"
+                    elif subdir == "lib/fairplay":
+                        if target in ("lib/bot-runtime.rkt", "lib/sc2-protobuf-ws.rkt"):
+                            bad_rule = "fairplay-non-import-invariant"
+
+                    if bad_rule is not None:
+                        violations.append(
+                            {
+                                "rule": bad_rule,
+                                "file": rel,
+                                "line": lineno,
+                                "match": target,
+                                "snippet": line.strip()[:140],
+                            }
+                        )
+
+    # Verify builds/registry.rkt statically requires every playbook under builds/{zerg,terran,protoss,reactive,cheese}/
+    reg_path = repo_root / "builds/registry.rkt"
+    if reg_path.is_file():
+        for psub in ("builds/zerg", "builds/terran", "builds/protoss", "builds/reactive", "builds/cheese"):
+            pdir = repo_root / psub
+            if not pdir.is_dir():
+                continue
+            for pb_file in sorted(pdir.rglob("*.rkt")):
+                if "compiled" in pb_file.parts:
+                    continue
+                pb_rel = pb_file.relative_to(repo_root).as_posix()
+                if pb_rel not in registry_imported_builds:
+                    violations.append(
+                        {
+                            "rule": "builds-unregistered-playbook",
+                            "file": "builds/registry.rkt",
+                            "line": 1,
+                            "match": pb_rel,
+                            "snippet": f"Playbook {pb_rel} is not statically required by builds/registry.rkt",
+                        }
+                    )
+
+    return violations
+
+
 def audit_pmb_post_pred_count(repo_root: Path) -> List[Dict[str, object]]:
     """Permanent Loop 90 Wave 2 ratchet: zero `post-adjust-candidate` or `*-post?` defs in Brain."""
     hits: List[Dict[str, object]] = []
@@ -743,6 +863,7 @@ def audit_owm_7dim_wiring(
 ) -> Dict[str, Dict[str, object]]:
     """Check 5: Verify all 7 calibrated OWM dimensions have control-loop consumers."""
     l2_prefixes = (
+        "lib/macro/",
         "lib/plan/",
         "lib/econ/",
         "lib/priority-macro-brain.rkt",
@@ -810,12 +931,13 @@ def audit_perception_wiring(
     typed_bridge_present = (repo_root / PERCEPTION_TYPED_REL).is_file()
 
     l2_prefixes = (
+        "lib/macro/",
         "lib/plan/",
         "lib/econ/",
         "lib/priority-macro-brain.rkt",
         "lib/bot-runtime.rkt",
     )
-    l3_rel = "lib/tactics/operation-controller.rkt"
+    l3_rel = "lib/tactics/squad-registry.rkt"
 
     runtime_build_hits = 0
     l2_hits = 0
@@ -1046,7 +1168,7 @@ def audit_hygiene_and_abi(
     stray_zo: List[str] = []
     for p in repo_root.glob("*.zo"):
         stray_zo.append(p.relative_to(repo_root).as_posix())
-    zo_roots = ("lib", "sim", "bots", "tests", "tools", "specs")
+    zo_roots = ("builds", "lib", "sim", "bots", "tests", "tools", "specs")
     for rname in zo_roots:
         rdir = repo_root / rname
         if not rdir.exists():
@@ -1064,6 +1186,13 @@ def audit_hygiene_and_abi(
     for sname, (rel, expected) in EXPECTED_STRUCT_ARITIES.items():
         actual = parse_racket_struct_arity(repo_root / rel, sname)
         ok = actual == expected
+        if sname == "cheese-build-spec":
+            legacy_cheese = repo_root / "lib/build-orders/cheese.rkt"
+            if legacy_cheese.is_file():
+                leg_arity = parse_racket_struct_arity(legacy_cheese, sname)
+                if leg_arity != expected:
+                    ok = False
+                    actual = leg_arity
         if not ok:
             abi_mismatches += 1
         abi_results[sname] = {
@@ -1100,6 +1229,8 @@ def run_audit(
     apm_hits = audit_apm_hardcoded_tiers(repo_root, diff_changes, check_full_tree=check_apm_full)
     pro_flags = audit_pro_data_constants(diff_changes)
     ratchet_violations, ratchet_removed = audit_layering_ratchet(diff_changes)
+    boundary_violations = audit_clean_module_boundaries(repo_root)
+    ratchet_violations = ratchet_violations + boundary_violations
     pmb_post_preds = audit_pmb_post_pred_count(repo_root)
     owm_wiring = audit_owm_7dim_wiring(repo_root, prod_files)
     perception_wiring = audit_perception_wiring(repo_root, prod_files)

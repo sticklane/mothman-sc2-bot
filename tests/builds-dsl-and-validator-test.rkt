@@ -1,0 +1,714 @@
+#lang racket/base
+
+;; =============================================================================
+;; `tests/builds-dsl-and-validator-test.rkt`
+;; Comprehensive Unit & Mutation Verification Suite for Layer 0/1 Build Orders:
+;;   - `lib/sc2-tech-graph.rkt` & `lib/plan/pro-curves.rkt`
+;;   - `builds/schema.rkt`, `builds/validator.rkt`, `builds/dsl.rkt`
+;;   - `builds/evaluator.rkt`, `builds/registry.rkt`
+;;   - All 33 Playbooks (9 macro + 6 reactive + 18 cheese)
+;; =============================================================================
+
+(require racket/file
+         racket/list
+         racket/math
+         racket/string
+         "../lib/sc2-types.rkt"
+         "../lib/sc2-tech-graph.rkt"
+         "../lib/plan/pro-curves.rkt"
+         "../builds/schema.rkt"
+         "../builds/validator.rkt"
+         "../builds/dsl.rkt"
+         "../builds/evaluator.rkt"
+         "../builds/registry.rkt")
+
+(define pass-count 0)
+(define fail-count 0)
+
+(define (check-true cond? label)
+  (if cond?
+      (set! pass-count (add1 pass-count))
+      (begin
+        (set! fail-count (add1 fail-count))
+        (fprintf (current-error-port) "FAIL [check-true]: ~a\n" label))))
+
+(define (check-false v label)
+  (check-true (not v) label))
+
+(define (check-eq actual expected label)
+  (if (equal? actual expected)
+      (set! pass-count (add1 pass-count))
+      (begin
+        (set! fail-count (add1 fail-count))
+        (fprintf (current-error-port)
+                 "FAIL [check-eq]: ~a\n  actual:   ~s\n  expected: ~s\n"
+                 label actual expected))))
+
+(define (check-exn-contract thunk expected-substr label)
+  (with-handlers ([exn:fail:contract?
+                   (lambda (e)
+                     (define msg (exn-message e))
+                     (if (or (not expected-substr)
+                             (string-contains? (string-downcase msg)
+                                               (string-downcase expected-substr)))
+                         (set! pass-count (add1 pass-count))
+                         (begin
+                           (set! fail-count (add1 fail-count))
+                           (fprintf (current-error-port)
+                                    "FAIL [check-exn-contract substr]: ~a\n  expected substr: ~s\n  actual message:  ~a\n"
+                                    label expected-substr msg))))]
+                  [exn:fail?
+                   (lambda (e)
+                     (set! fail-count (add1 fail-count))
+                     (fprintf (current-error-port)
+                              "FAIL [wrong exn type]: ~a\n  got: ~a\n"
+                              label (exn-message e)))])
+    (thunk)
+    (set! fail-count (add1 fail-count))
+    (fprintf (current-error-port)
+             "FAIL [expected exn:fail:contract, but succeeded]: ~a\n"
+             label)))
+
+;; =============================================================================
+;; 1. Layer 0 Tech Graph & Pro Curves Contract Checks
+;; =============================================================================
+
+(check-true (> (hash-count SC2-TECH-GRAPH) 120)
+            "SC2-TECH-GRAPH contains full 3-race LotV catalog")
+
+(for ([(sym node) (in-hash SC2-TECH-GRAPH)])
+  (check-eq (sc2-tech-node-id node) sym (format "node id matches key for ~a" sym))
+  (check-true (not (not (memq (sc2-tech-node-race node) '(Zerg Terran Protoss))))
+              (format "valid race on ~a" sym))
+  (check-true (> (sc2-tech-node-build-frames node) 0)
+              (format "positive build-frames on ~a" sym))
+  (for ([p (in-list (sc2-tech-node-prereqs node))])
+    (define pnode (lookup-sc2-tech-node p))
+    (check-true (sc2-tech-node? pnode)
+                (format "prereq ~a of ~a exists in SC2-TECH-GRAPH" p sym))
+    (when pnode
+      (check-eq (sc2-tech-node-race pnode) (sc2-tech-node-race node)
+                (format "prereq ~a matches race of ~a" p sym)))))
+
+(check-eq (sc2-unit-spawn-count 'zergling) 2 "zergling spawns 2 units per larva")
+(check-eq (sc2-unit-spawn-count 'marine) 1 "marine spawns 1 unit")
+(check-eq (sc2-combat-unit-resource-value 'drone) 0 "worker has 0 combat army value")
+(check-eq (sc2-combat-unit-resource-value 'queen) 0 "queen excluded from pro_baselines army value")
+(check-eq (sc2-combat-unit-resource-value 'overlord) 0 "overlord has 0 combat army value")
+(check-eq (sc2-combat-unit-resource-value 'zergling) 25 "1 zergling = 25 resources")
+(check-eq (sc2-combat-unit-resource-value 'baneling) 75 "baneling includes 25M zergling parent = 75")
+(check-eq (sc2-combat-unit-resource-value 'ravager) 200 "ravager includes 100 roach parent = 200")
+(check-eq (sc2-combat-unit-resource-value 'lurker) 300 "lurker includes 150 hydra parent = 300")
+(check-eq (sc2-combat-unit-resource-value 'archon) 400 "archon = 400 resources")
+(check-eq (sc2-combat-unit-resource-value 'brood-lord) 550 "brood-lord = 550 resources")
+(check-eq (sc2-combat-unit-resource-value 'siege-tank-sieged) 275 "sieged tank = 275 resources")
+(check-eq (sc2-upgrade-researcher-slot 'stimpack) 'barracks-techlab "stimpack researcher slot")
+(check-eq (sc2-addon-parent-facility 'factory-reactor) 'factory "factory-reactor parent")
+
+(define ALL-9-MATCHUPS
+  '((Zerg Zerg ZvZ)
+    (Zerg Terran ZvT)
+    (Zerg Protoss ZvP)
+    (Terran Zerg TvZ)
+    (Terran Terran TvT)
+    (Terran Protoss TvP)
+    (Protoss Zerg PvZ)
+    (Protoss Terran PvT)
+    (Protoss Protoss PvP)))
+
+(for ([m (in-list ALL-9-MATCHUPS)])
+  (define r (first m))
+  (define er (second m))
+  (define mu (third m))
+  (define cp2  (pro-benchmark-at r er 120.0))
+  (define cp4  (pro-benchmark-at r er 240.0))
+  (define cp6  (pro-benchmark-at r er 360.0))
+  (define cp8  (pro-benchmark-at r er 480.0))
+  (define cp10 (pro-benchmark-at r er 600.0))
+  (check-true (pro-curve-checkpoint? cp6) (format "~a 6m checkpoint struct" mu))
+  (check-true (<= (pro-curve-checkpoint-target-workers cp2)
+                  (pro-curve-checkpoint-target-workers cp6)
+                  (pro-curve-checkpoint-target-workers cp10))
+              (format "~a monotonic pro workers 2m <= 6m <= 10m" mu))
+  (check-true (< (pro-curve-checkpoint-target-army-value cp4)
+                 (pro-curve-checkpoint-target-army-value cp10))
+              (format "~a increasing pro army value 4m < 10m" mu))
+  (check-eq (pro-curve-checkpoint-max-supply-block-ratio cp6) 0.02
+            (format "~a 2% supply-block ceiling" mu))
+  (check-true (<= 1 (pro-target-geysers-at r er 5376 34 3) 6)
+              (format "~a bounded geyser target at 4:00" mu)))
+
+;; =============================================================================
+;; 2. Registry & All 33 Playbooks Validation
+;; =============================================================================
+
+(check-eq (length MACRO-PLAYBOOKS) 9 "exact 9 macro playbooks")
+(check-eq (length REACTIVE-PLAYBOOKS) 6 "exact 6 reactive playbooks")
+(check-eq (length CHEESE-PLAYBOOKS) 18 "exact 18 cheese playbooks")
+(check-eq (length ALL-PLAYBOOKS) 33 "exact 33 total playbooks")
+(check-true (validate-bo-registry-dag! PLAYBOOKS-BY-ID) "registry branch/followup graph is a valid DAG")
+
+(define EM-DASH-STR (string (integer->char #x2014)))
+(define EN-DASH-STR (string (integer->char #x2013)))
+
+(for ([pb (in-list ALL-PLAYBOOKS)])
+  (define id (bo-playbook-id pb))
+  (check-eq (validate-bo-playbook! pb) pb (format "playbook ~a passes 10-rule validator" id))
+  (check-eq (lookup-playbook-by-id id) pb (format "lookup-playbook-by-id symbol ~a" id))
+  (check-eq (lookup-playbook-by-id (string-upcase (symbol->string id))) pb
+            (format "lookup-playbook-by-id case-insensitive string ~a" id))
+  (check-false (string-contains? (bo-playbook-summary pb) EM-DASH-STR)
+               (format "zero em-dash in ~a summary" id))
+  (check-false (string-contains? (bo-playbook-summary pb) EN-DASH-STR)
+               (format "zero en-dash in ~a summary" id)))
+
+(for ([m (in-list ALL-9-MATCHUPS)])
+  (define r (first m))
+  (define er (second m))
+  (define mu (third m))
+  (define def-pb (lookup-default-playbook r er))
+  (check-eq (bo-playbook-matchup def-pb) mu (format "default playbook matchup for ~a" mu))
+  (check-false (bo-playbook-cheese-meta def-pb) (format "default playbook ~a is non-cheese" mu))
+  (define macro-list (list-playbooks-for-matchup mu #:cheese? #f))
+  (check-true (and (pair? macro-list) (eq? (car macro-list) def-pb))
+              (format "list-playbooks-for-matchup ~a starts with default macro" mu))
+  (define cheese-list (list-playbooks-for-matchup mu #:cheese? #t))
+  (check-eq (length cheese-list) 2 (format "exact 2 cheese playbooks for ~a" mu)))
+
+;; Verify incremental `+K` vs `#:total N` compilation on real playbooks
+(let* ([tvz (lookup-playbook-by-id 'TvZ-REAPER-FE-111-BIO-TANK)]
+       [rax-steps (filter (lambda (s) (eq? (bo-step-target-sym s) 'barracks))
+                          (bo-playbook-steps tvz))])
+  (check-eq (map bo-step-target-count rax-steps) '(1 3)
+            "TvZ [16 barracks] -> [34 barracks +2] compiles to cumulative '(1 3)"))
+
+(let* ([pvz8 (lookup-playbook-by-id 'pvz-32p-8gate-chargelot-prism)]
+       [gate-steps (filter (lambda (s) (eq? (bo-step-target-sym s) 'gateway))
+                           (bo-playbook-steps pvz8))])
+  (check-eq (map bo-step-target-count gate-steps) '(1 2 4 6 8)
+            "PvZ 8-Gate incremental +2 steps compile to '(1 2 4 6 8)"))
+
+;; External `.sexp` file roundtrip via `load-build-sexp-file`
+(let ([tmp-sexp (make-temporary-file "mothman-bo-test-~a.sexp" #:base-dir "/tmp")])
+  (dynamic-wind
+    void
+    (lambda ()
+      (display-to-file
+       (string-join
+        '("(build TEST-SEXP-PVT"
+          "  #:matchup PvT"
+          "  #:archetype macro-3base"
+          "  #:summary \"External sexp build loader smoke test\""
+          "  #:steps ([14 pylon] [16 gateway] [16 assimilator] [20 expand] [20 cybernetics-core] [@cyber warp-gate-research])"
+          "  #:handoff (#:at (all-steps-started?) #:comp ([stalker 0.60] [zealot 0.40]) #:tech-chain (twilight-council) #:upgrades (blink charge)))")
+        "\n")
+       tmp-sexp
+       #:exists 'replace)
+      (define loaded (load-build-sexp-file tmp-sexp))
+      (check-true (bo-playbook? loaded) "load-build-sexp-file returns valid bo-playbook")
+      (check-eq (bo-playbook-id loaded) 'TEST-SEXP-PVT "loaded sexp playbook id")
+      (check-eq (length (bo-playbook-steps loaded)) 6 "loaded sexp step count"))
+    (lambda ()
+      (when (file-exists? tmp-sexp)
+        (delete-file tmp-sexp)))))
+
+;; =============================================================================
+;; 3. Negative / Mutation Tests Across All 10 Validator Rules (R1..R10)
+;; =============================================================================
+
+;; R1: Unknown tech symbol + Levenshtein suggestion
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R1-TYPO
+       #:matchup PvZ
+       #:steps ([14 pylon] [16 gateway] [19 cybernetics-core] [@cyber warpgate])
+       #:handoff (#:comp ([zealot 1.0])))))
+ "warp-gate-research"
+ "R1 typo 'warpgate suggests 'warp-gate-research")
+
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R1-ADDON-HYPHEN
+       #:matchup TvP
+       #:steps ([14 supply-depot] [15 barracks] [17 barracks-tech-lab])
+       #:handoff (#:comp ([marine 1.0])))))
+ "barracks-techlab"
+ "R1 typo 'barracks-tech-lab suggests 'barracks-techlab")
+
+;; R2: Cross-race item in steps and in #:comp
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R2-CROSS-RACE-STEP
+       #:matchup PvT
+       #:steps ([14 pylon] [16 barracks])
+       #:handoff (#:comp ([zealot 1.0])))))
+ "r2-wrong-race"
+ "R2 rejects Terran barracks in Protoss build")
+
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R2-CROSS-RACE-COMP
+       #:matchup TvZ
+       #:steps ([14 supply-depot] [16 barracks])
+       #:handoff (#:comp ([zergling 1.0])))))
+ "r2-wrong-race"
+ "R2 rejects Zerg unit in Terran #:comp")
+
+;; R3: Missing prerequisites in steps, milestones, #:comp, and #:upgrades
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R3-ROACH-WITHOUT-WARREN
+       #:matchup ZvZ
+       #:steps ([13 overlord] [14 spawning-pool] [16 roach 4])
+       #:handoff (#:comp ([zergling 1.0])))))
+ "roach-warren"
+ "R3 rejects roach before roach-warren")
+
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R3-UNBUILT-MILESTONE
+       #:matchup PvZ
+       #:steps ([14 pylon] [16 gateway] [19 cybernetics-core] [@stargate oracle])
+       #:handoff (#:comp ([zealot 1.0])))))
+ "r3-missing-milestone-prereq"
+ "R3 rejects @stargate milestone when stargate was never built")
+
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R3-COMP-MISSING-ROBO-BAY
+       #:matchup PvT
+       #:steps ([14 pylon] [16 gateway] [19 cybernetics-core] [24 robotics-facility])
+       #:handoff (#:comp ([colossus 0.50] [stalker 0.50])))))
+ "robotics-bay"
+ "R3 rejects colossus in #:comp without robotics-bay in steps or tech-chain")
+
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R3-UPG-MISSING-TECHLAB
+       #:matchup TvZ
+       #:steps ([14 supply-depot] [16 barracks])
+       #:handoff (#:comp ([marine 1.0]) #:upgrades (stimpack)))))
+ "barracks-techlab"
+ "R3 rejects stimpack in #:upgrades without barracks-techlab")
+
+;; R4: Morph-parent & addon-parent capacity overflow
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R4-TWO-ORBITALS-ONE-CC
+       #:matchup TvZ
+       #:steps ([14 supply-depot] [16 barracks] [@rax orbital-command] [20 orbital-command])
+       #:handoff (#:comp ([marine 1.0])))))
+ "r4-morph-exceeds-townhall"
+ "R4 rejects 2 Orbital Commands with only 1 Command Center")
+
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R4-BANELING-WITHOUT-LINGS
+       #:matchup ZvZ
+       #:steps ([13 extractor] [14 spawning-pool] [16 zergling 2] [17 baneling-nest] [@baneling-nest baneling 4])
+       #:handoff (#:comp ([zergling 1.0])))))
+ "r4-missing-morph-unit"
+ "R4 rejects morphing 4 banelings when only 2 zerglings were trained")
+
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R4-ADDON-OVERFLOW
+       #:matchup TvP
+       #:steps ([14 supply-depot] [16 barracks] [16 refinery] [18 barracks-reactor] [20 barracks-techlab])
+       #:handoff (#:comp ([marine 1.0])))))
+ "r4-addon-exceeds-parent"
+ "R4 rejects 2 addons on 1 barracks")
+
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R4-SWAP-WITHOUT-DONOR
+       #:matchup TvZ
+       #:steps ([14 supply-depot] [16 barracks] [16 refinery] [20 factory] [@fac hellion 2 #:swap-addon reactor])
+       #:handoff (#:comp ([marine 1.0])))))
+ "r4-swap-no-donor"
+ "R4 rejects #:swap-addon reactor when no donor facility built a reactor")
+
+;; R5: Geyser-per-base physical cap (max 2 geysers per base)
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R5-THREE-GASES-ONE-BASE
+       #:matchup ZvT
+       #:steps ([13 overlord] [14 extractor] [15 extractor #:total 2] [16 extractor #:total 3])
+       #:handoff (#:comp ([zergling 1.0]) #:tech-chain (spawning-pool)))))
+ "r5-geyser-cap-exceeded"
+ "R5 rejects 3 extractors on 1 hatchery")
+
+;; R6: Singleton tech building & duplicate upgrade rejection
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R6-DUP-POOL
+       #:matchup ZvZ
+       #:steps ([14 spawning-pool] [18 spawning-pool])
+       #:handoff (#:comp ([zergling 1.0])))))
+ "r6-"
+ "R6 rejects duplicate spawning-pool singleton")
+
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R6-DUP-UPGRADE
+       #:matchup ZvZ
+       #:steps ([14 extractor] [14 spawning-pool] [@pool metabolic-boost])
+       #:handoff (#:comp ([zergling 1.0]) #:upgrades (metabolic-boost)))))
+ "r6-duplicate-upgrade"
+ "R6 rejects upgrade repeated in both #:steps and #:upgrades")
+
+;; R7: Upgrade tier inversion (+2 before +1)
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R7-TIER2-BEFORE-TIER1
+       #:matchup TvZ
+       #:steps ([14 supply-depot] [16 barracks] [16 refinery] [20 factory] [22 armory] [24 engineering-bay])
+       #:handoff (#:comp ([marine 1.0]) #:upgrades (terran-infantry-weapons-2 terran-infantry-weapons-1)))))
+ "r7-upgrade-tier-order"
+ "R7 rejects +2 weapons before +1 weapons")
+
+;; R8: Supply regression & odd zergling count (while allowing Zerg drone-consumption dip!)
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R8-SUPPLY-REGRESSION
+       #:matchup PvZ
+       #:steps ([14 pylon] [30 gateway] [18 assimilator])
+       #:handoff (#:comp ([zealot 1.0])))))
+ "r8-supply-regression"
+ "R8 rejects supply regression 30 -> 18")
+
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R8-ODD-ZERGLINGS
+       #:matchup ZvZ
+       #:steps ([14 spawning-pool] [@pool zergling 3])
+       #:handoff (#:comp ([zergling 1.0])))))
+ "r8-odd-zergling-count"
+ "R8 rejects odd zergling target-count = 3")
+
+;; R9: Invalid guard, self-branch, unresolved branch, & registry cycle
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R9-GUARD
+       #:matchup PvZ
+       #:steps ([14 pylon #:when (arbitrary-racket-code 42)] [16 gateway])
+       #:handoff (#:comp ([zealot 1.0])))))
+ "r9-invalid-guard"
+ "R9 rejects arbitrary unvalidated #:when guard sexp")
+
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R9-SELF-BRANCH
+       #:matchup PvZ
+       #:steps ([14 pylon] [16 gateway])
+       #:branches ([(enemy-early-pool?) -> BAD-R9-SELF-BRANCH])
+       #:handoff (#:comp ([zealot 1.0])))))
+ "r9-self-branch"
+ "R9 rejects self-branching playbook")
+
+(check-exn-contract
+ (lambda ()
+   (define pb-a
+     (compile-build-sexp
+      '(build CYCLE-A
+         #:matchup ZvZ
+         #:steps ([14 spawning-pool])
+         #:branches ([(enemy-early-pool?) -> CYCLE-B])
+         #:handoff (#:comp ([zergling 1.0])))))
+   (define pb-b
+     (compile-build-sexp
+      '(build CYCLE-B
+         #:matchup ZvZ
+         #:steps ([14 spawning-pool])
+         #:branches ([(enemy-1base-allin?) -> CYCLE-A])
+         #:handoff (#:comp ([zergling 1.0])))))
+   (validate-bo-registry-dag! (hasheq 'CYCLE-A pb-a 'CYCLE-B pb-b)))
+ "r9-branch-cycle"
+ "R9 detects 2-playbook cycle in validate-bo-registry-dag!")
+
+;; R10: Comp weight sum, worker in comp, step bloat, & dash gate
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R10-WEIGHTS
+       #:matchup TvZ
+       #:steps ([14 supply-depot] [16 barracks])
+       #:handoff (#:comp ([marine 0.40])))))
+ "r10-comp-weight-sum"
+ "R10 rejects #:comp weights not summing to 1.0")
+
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R10-WORKER-COMP
+       #:matchup ZvZ
+       #:steps ([14 spawning-pool])
+       #:handoff (#:comp ([drone 0.50] [zergling 0.50])))))
+ "r10-worker-in-comp"
+ "R10 rejects worker unit in combat #:comp")
+
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    `(build BAD-R10-EM-DASH
+       #:matchup PvZ
+       #:summary ,(string-append "Forbidden " EM-DASH-STR " em dash")
+       #:steps ([14 pylon] [16 gateway])
+       #:handoff (#:comp ([zealot 1.0])))))
+ "r10-dash-gate"
+ "R10 rejects em-dash in summary")
+
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    `(build BAD-R10-EN-DASH
+       #:matchup PvZ
+       #:summary ,(string-append "Forbidden " EN-DASH-STR " en dash")
+       #:steps ([14 pylon] [16 gateway])
+       #:handoff (#:comp ([zealot 1.0])))))
+ "r10-dash-gate"
+ "R10 rejects en-dash in summary")
+
+(check-exn-contract
+ (lambda ()
+   (define thirty-steps
+     (for/list ([i (in-range 30)])
+       (list (+ 14 (* i 2)) 'pylon)))
+   (compile-build-sexp
+    `(build BAD-R10-STEP-BLOAT
+       #:matchup PvT
+       #:steps ,thirty-steps
+       #:handoff (#:comp ([zealot 1.0]) #:tech-chain (gateway)))))
+ "r10-step-bloat"
+ "R10 rejects >28 opening steps on standard macro playbook")
+
+(check-exn-contract
+ (lambda ()
+   (define pb-missing
+     (compile-build-sexp
+      '(build UNRESOLVED-BRANCH-PB
+         #:matchup ZvZ
+         #:steps ([14 spawning-pool])
+         #:branches ([(enemy-early-pool?) -> NON-EXISTENT-TARGET-ID])
+         #:handoff (#:comp ([zergling 1.0])))))
+   (validate-bo-registry-dag! (hasheq 'UNRESOLVED-BRANCH-PB pb-missing)))
+ "r9-unresolved-branch-target"
+ "R9 rejects unresolved branch target in validate-bo-registry-dag!")
+
+;; =============================================================================
+;; 4. Pure Frontier, Equivalence, Gas-Pull, & Reactive Branch Evaluator Tests
+;; =============================================================================
+
+(define CALM-SCOUTS
+  (bo-scout-signals #f #f #f #f #f #f #f))
+
+;; 4a. Disjoint-slot parallel sibling frontier (`[@pool queen 2]` + `[@pool zergling 4]`) + gas pull
+(let* ([zvt (lookup-default-playbook 'Zerg 'Terran)]
+       [w1 (bo-eval-world 'Zerg 'Terran
+                          (* 120 22) ; ~118s
+                          350 105 20 28 19
+                          2 2
+                          (hasheq 'hatchery 2 'extractor 1 'spawning-pool 1)
+                          (hasheq 'hatchery 2 'extractor 1 'spawning-pool 1)
+                          (hasheq 'drone 19 'overlord 3)
+                          (hasheq 'drone 21 'overlord 3)
+                          '() '() #t)]
+       [res1 (evaluate-bo-step-front zvt w1 CALM-SCOUTS)]
+       [f-syms (map bo-step-target-sym (bo-front-result-frontier-steps res1))])
+  (check-false (bo-front-result-handoff-active? res1) "ZvT opening still active at 2:00")
+  (check-true (and (not (not (memq 'queen f-syms)))
+                   (not (not (memq 'zergling f-syms)))
+                   (not (not (memq 'metabolic-boost f-syms))))
+              "ZvT @pool frontier batches disjoint-slot queen ('townhall), zergling ('larva), and metabolic-boost ('spawning-pool)")
+  (check-eq (bo-front-result-active-gas-pull-count res1) 0 "gas pull is 0 before metabolic-boost starts"))
+
+;; 4b. Zerg post-Ling-Speed gas pull activates (`2`) then clears (`0`) once resaturate-gas step triggers
+(let* ([zvt (lookup-default-playbook 'Zerg 'Terran)]
+       [w-pull (bo-eval-world 'Zerg 'Terran
+                              (* 140 22)
+                              200 10 26 36 24
+                              2 2
+                              (hasheq 'hatchery 2 'extractor 1 'spawning-pool 1)
+                              (hasheq 'hatchery 2 'extractor 1 'spawning-pool 1)
+                              (hasheq 'drone 24 'overlord 3 'queen 2 'zergling 4)
+                              (hasheq 'drone 26 'overlord 3 'queen 2 'zergling 4)
+                              '() '(metabolic-boost) #t)]
+       [res-pull (evaluate-bo-step-front zvt w-pull CALM-SCOUTS)]
+       [w-resat (bo-eval-world 'Zerg 'Terran
+                               (* 195 22)
+                               250 40 36 44 31
+                               3 3
+                               (hasheq 'hatchery 3 'extractor 1 'spawning-pool 1)
+                               (hasheq 'hatchery 3 'extractor 1 'spawning-pool 1)
+                               (hasheq 'drone 31 'overlord 4 'queen 3 'zergling 4)
+                               (hasheq 'drone 34 'overlord 4 'queen 3 'zergling 4)
+                               '(metabolic-boost) '() #t)]
+       [res-resat (evaluate-bo-step-front zvt w-resat CALM-SCOUTS)])
+  (check-eq (bo-front-result-active-gas-pull-count res-pull) 2
+            "ZvT pulls 2 drones off gas once metabolic-boost is started")
+  (check-eq (bo-front-result-active-gas-pull-count res-resat) 0
+            "ZvT clears gas pull once 36-supply workers>=30 #:resaturate-gas step triggers"))
+
+;; 4c. Terran Reactor swap & dead-Reaper `'produced-or-retire` non-stall
+(let* ([tvz (lookup-default-playbook 'Terran 'Zerg)]
+       [w-tvz (bo-eval-world 'Terran 'Zerg
+                             (* 175 22)
+                             220 80 28 39 24
+                             2 2
+                             (hasheq 'orbital-command 2 'supply-depot 2 'barracks 1
+                                     'refinery 2 'factory 1 'factory-reactor 1 'starport 1)
+                             (hasheq 'orbital-command 2 'supply-depot 2 'barracks 1
+                                     'refinery 2 'factory 1 'factory-reactor 1 'starport 1)
+                             (hasheq 'scv 24 'reaper 0 'hellion 4) ; reaper died scouting, produced=1!
+                             (hasheq 'scv 24 'reaper 1 'hellion 4)
+                             '() '() #t)]
+       [res-tvz (evaluate-bo-step-front tvz w-tvz CALM-SCOUTS)]
+       [next-sym (bo-step-target-sym (car (bo-front-result-frontier-steps res-tvz)))])
+  (check-eq next-sym 'barracks
+            "TvZ does not re-queue dead scouting Reaper or swapped barracks-reactor; advances to [34 barracks +2]"))
+
+;; 4d. Reactive branch switch (`PvZ` -> `PvZ-ANTI-EARLY-POOL`) projects existing structures cleanly
+(let* ([pvz (lookup-default-playbook 'Protoss 'Zerg)]
+       [rush-scouts (bo-scout-signals #f #t #f #f #f #f #f)] ; enemy-early-pool? = #t
+       [w-pvz (bo-eval-world 'Protoss 'Zerg
+                             (* 68 22)
+                             210 40 17 23 17
+                             1 1
+                             (hasheq 'nexus 1 'pylon 1 'gateway 1 'assimilator 1)
+                             (hasheq 'nexus 1 'pylon 1 'gateway 1 'assimilator 1)
+                             (hasheq 'probe 17)
+                             (hasheq 'probe 17)
+                             '() '() #f)]
+       [res-rush (evaluate-bo-step-front pvz w-pvz rush-scouts)]
+       [first-step (car (bo-front-result-frontier-steps res-rush))])
+  (check-eq (bo-playbook-id (bo-front-result-active-playbook res-rush))
+            'PvZ-ANTI-EARLY-POOL
+            "PvZ switches to PvZ-ANTI-EARLY-POOL on enemy-early-pool?")
+  (check-eq (bo-front-result-branched-reason res-rush)
+            'enemy-early-pool?
+            "branched-reason records triggering predicate")
+  (check-eq (bo-step-target-sym first-step)
+            'cybernetics-core
+            "switched playbook skips already-built pylon/gateway/assimilator and orders 17 cybernetics-core before Nexus"))
+
+;; 4e. Worker-rush `abort-to-handoff`
+(let* ([pvz (lookup-default-playbook 'Protoss 'Zerg)]
+       [wr-scouts (bo-scout-signals #t #f #f #f #f #f #f)]
+       [w0 (bo-eval-world 'Protoss 'Zerg 448 150 0 14 15 14 1 1
+                          (hasheq 'nexus 1) (hasheq 'nexus 1 'pylon 1)
+                          (hasheq 'probe 14) (hasheq 'probe 14) '() '() #t)]
+       [res-wr (evaluate-bo-step-front pvz w0 wr-scouts)])
+  (check-true (bo-front-result-handoff-active? res-wr) "worker rush aborts opening into immediate handoff")
+  (check-eq (bo-front-result-forced-posture res-wr) 'defend-worker-rush "worker rush sets defend-worker-rush posture")
+  (check-eq (bo-front-result-frontier-steps res-wr) '() "aborted opening emits empty BO frontier"))
+
+;; =============================================================================
+;; 5. Legacy `build-order-spec` & 15-Field `cheese-build-spec` Projection Parity
+;; =============================================================================
+
+(for ([pb (in-list (append MACRO-PLAYBOOKS REACTIVE-PLAYBOOKS))])
+  (check-false (playbook->legacy-cheese-build-spec pb)
+               (format "non-cheese playbook ~a projects to #f cheese-build-spec" (bo-playbook-id pb)))
+  (define leg (playbook->legacy-build-order-spec pb))
+  (check-true (build-order-spec? leg)
+              (format "playbook->legacy-build-order-spec valid on ~a" (bo-playbook-id pb)))
+  (check-eq (length (build-order-spec-steps leg))
+            (length (bo-playbook-steps pb))
+            (format "legacy step count parity on ~a" (bo-playbook-id pb))))
+
+(define EXPECTED-18-CHEESE-IDS
+  '(zvz-13-12-ling-bane
+    zvz-12pool-proxy-spine
+    zvp-19d-speedling-roach-ravager
+    zvp-12pool-ling-flood
+    zvt-26d-roach-ravager-bust
+    zvt-42d-queen-ling-nydus
+    tvp-proxy-2rax-marauder
+    tvp-1base-2gas-cyclone
+    tvt-proxy-2rax-reaper
+    tvt-1base-111-tank-bunker
+    tvz-proxy-2rax-bunker
+    tvz-reaper-fe-hellion-banshee
+    pvz-32p-8gate-chargelot-prism
+    pvz-cannon-rush
+    pvt-proxy-4gate-zealot-stalker
+    pvt-proxy-stargate-voidray
+    pvp-proxy-robo-immortal
+    pvp-cannon-rush))
+
+(check-eq (map bo-playbook-id CHEESE-PLAYBOOKS) EXPECTED-18-CHEESE-IDS
+          "all 18 canonical cheese profile IDs preserved in exact order")
+
+(for ([pb (in-list CHEESE-PLAYBOOKS)])
+  (define cs (playbook->legacy-cheese-build-spec pb))
+  (define id (bo-playbook-id pb))
+  (check-true (cheese-build-spec? cs) (format "cheese-build-spec struct for ~a" id))
+  ;; struct->vector has length 1 + field-count => 1 + 15 = 16
+  (check-eq (vector-length (struct->vector cs)) 16
+            (format "exact 15-field cheese-build-spec ABI on ~a" id))
+  (check-eq (cheese-build-spec-id cs) id (format "cheese id ~a" id))
+  (check-true (build-order-spec? (cheese-build-spec-bo-spec cs))
+              (format "cheese bo-spec valid on ~a" id))
+  (check-true (pair? (cheese-build-spec-army-comp cs))
+              (format "non-empty cheese army-comp on ~a" id)))
+
+(let* ([maru-pb (lookup-playbook-by-id 'tvp-proxy-2rax-marauder)]
+       [maru-cs (playbook->legacy-cheese-build-spec maru-pb)])
+  (check-eq (cheese-build-spec-worker-cap maru-cs) 19 "tvp-proxy-2rax-marauder worker-cap = 19")
+  (check-eq (cheese-build-spec-max-bases maru-cs) 1 "tvp-proxy-2rax-marauder max-bases = 1")
+  (check-eq (cheese-build-spec-proxy-kind maru-cs) 'off-path-mid "tvp-proxy-2rax-marauder proxy-kind")
+  (check-eq (cheese-build-spec-proxy-worker-count maru-cs) 2 "tvp-proxy-2rax-marauder proxy-worker-count = 2")
+  (check-eq (cheese-build-spec-proxy-buildings maru-cs)
+            '(barracks barracks barracks-techlab barracks-techlab)
+            "tvp-proxy-2rax-marauder canonical proxy-buildings")
+  (check-eq (cheese-build-spec-pull-workers-at-hit maru-cs) 8 "tvp-proxy-2rax-marauder pull-workers-at-hit = 8")
+  (check-eq (car (cheese-build-spec-army-comp maru-cs)) 'marauder "tvp-proxy-2rax-marauder top army unit")
+  (check-true (not (not (memq 'concussive-shells (cheese-build-spec-key-upgrades maru-cs))))
+              "tvp-proxy-2rax-marauder includes concussive-shells in key-upgrades"))
+
+;; Normal #:handoff completion once `#:at` condition holds
+(let* ([zvz (lookup-default-playbook 'Zerg 'Zerg)]
+       [w-handoff (bo-eval-world 'Zerg 'Zerg
+                                 (* 260 22)
+                                 400 150 56 68 42
+                                 3 3
+                                 (hasheq 'hatchery 3 'extractor 2 'spawning-pool 1
+                                         'baneling-nest 1 'roach-warren 1 'evolution-chamber 1)
+                                 (hasheq 'hatchery 2 'lair 1 'extractor 3 'spawning-pool 1
+                                         'baneling-nest 1 'roach-warren 1 'evolution-chamber 1)
+                                 (hasheq 'drone 42 'overlord 6 'queen 3 'zergling 6)
+                                 (hasheq 'drone 45 'overlord 6 'queen 3 'zergling 6)
+                                 '(metabolic-boost) '() #t)]
+       [res-ho (evaluate-bo-step-front zvz w-handoff CALM-SCOUTS)])
+  (check-true (bo-front-result-handoff-active? res-ho)
+              "ZvZ transitions cleanly to handoff-active? = #t once Lair started & >=3 bases")
+  (check-eq (bo-front-result-frontier-steps res-ho) '()
+            "handoff-active? = #t clears BO frontier-steps"))
+
+;; =============================================================================
+;; Summary & Exit Gate
+;; =============================================================================
+
+(printf "builds-dsl-and-validator-test: ~a passed, ~a failed\n" pass-count fail-count)
+(when (> fail-count 0)
+  (exit 1))

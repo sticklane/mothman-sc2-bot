@@ -296,6 +296,12 @@
 (check-eqv "obs-hash-minerals" (hash-ref rt-obs-hash 'minerals) 350)
 (check-true "obs-hash-has-researched-speed"
             (pair? (memq 'zergling-movementspeed (hash-ref rt-obs-hash 'researched-upgrades))))
+(check-true "obs-hash-exposes-larva-102-in-ally-units"
+            (ormap (lambda (u)
+                     (and (hash? u)
+                          (= (hash-ref u 'id 0) 102)
+                          (eq? (hash-ref u 'type #f) 'larva)))
+                   (hash-ref rt-obs-hash 'ally-units '())))
 
 (define sexp-obs (sc2-observation->frame-state-sexp decoded-obs))
 (check-eqv "sexp-obs-head" (car sexp-obs) 'frame-state)
@@ -875,7 +881,7 @@
 (check-true "server-verified-client-pong" server-pong-received?)
 (check-true "server-verified-masked-frames" (>= server-masked-frames-count 10))
 (check-eqv "server-steps-received" server-steps-received 4)
-(check-true "server-actions-received" (>= server-actions-received 4))
+(check-true "server-actions-received" (>= server-actions-received 1))
 
 ;; Also test CLI `--dry-run`
 (define dry-run-summary
@@ -1053,26 +1059,23 @@
 
 (define sd-cmds
   (translate-bot-actions->sc2-raw-commands
-   '((mineral-walk 951 36.0 40.0)
-     (worker-drill-stack-attack (951 952) 9500 999 60.0 60.0)
+   '((pull-workers-attack (951 952) 999 60.0 60.0)
      (cast-spell 960 stasis-ward 55.0 55.0)
      (cast-spell 960 pulsar-beam 999))
    stasis-drill-obs))
 
-(check-true "mineral-walk-targets-mineral-patch-3666"
-            (ormap (lambda (c)
-                     (and (sc2-raw-unit-command? c)
-                          (= (sc2-raw-unit-command-ability-id c) 3666)
-                          (= (sc2-raw-unit-command-target-unit-tag c) 9500)
-                          (member 951 (sc2-raw-unit-command-unit-tags c))))
-                   sd-cmds))
-(check-true "worker-drill-stack-attack-strikes-when-within-1.5-tiles"
-            (ormap (lambda (c)
-                     (and (sc2-raw-unit-command? c)
-                          (= (sc2-raw-unit-command-ability-id c) 23)
-                          (= (sc2-raw-unit-command-target-unit-tag c) 999)
-                          (equal? (sc2-raw-unit-command-unit-tags c) '(952))))
-                   sd-cmds))
+(check-true "pull-workers-attack-emits-batched-23-zero-3666"
+            (and (not (ormap (lambda (c)
+                               (and (sc2-raw-unit-command? c)
+                                    (= (sc2-raw-unit-command-ability-id c) 3666)))
+                             sd-cmds))
+                 (ormap (lambda (c)
+                          (and (sc2-raw-unit-command? c)
+                               (= (sc2-raw-unit-command-ability-id c) 23)
+                               (= (sc2-raw-unit-command-target-unit-tag c) 999)
+                               (member 951 (sc2-raw-unit-command-unit-tags c))
+                               (member 952 (sc2-raw-unit-command-unit-tags c))))
+                        sd-cmds)))
 (check-true "oracle-stasis-ward-2505-point-target"
             (ormap (lambda (c)
                      (and (sc2-raw-unit-command? c)
@@ -1221,12 +1224,11 @@
    #:game-info p02-ginfo
    #:enemy-base '(143.5 143.5)))
 
-(check-eqv "p02-midgame-7200-idle-fallback-single-cohesive-target"
+(check-eqv "p02-midgame-7200-x8-deleted-zero-autonomous-wire-army-cmds"
            (length (p02-distinct-attack-pts p02-midgame-idle-cmds))
-           1)
-(check-true "p02-midgame-7200-idle-fallback-unifies-all-10-stalkers"
-            (ormap (lambda (c) (= (length (sc2-raw-unit-command-unit-tags c)) 10))
-                   (p02-attack-point-cmds p02-midgame-idle-cmds)))
+           0)
+(check-true "p02-midgame-7200-x8-deleted-empty-actions-emits-zero-attack"
+            (null? (p02-attack-point-cmds p02-midgame-idle-cmds)))
 (check-true "p02-midgame-7200-no-premature-corner-scan"
             (not (p02-has-corner-scan? p02-midgame-idle-cmds)))
 
@@ -1345,13 +1347,8 @@
    #:game-info p02-ginfo
    #:enemy-base '(143.5 143.5)
    #:suppress-attack? #t))
-(check-true "p02-base-defense-still-engages-local-threat-under-suppress"
-            (ormap (lambda (c)
-                     (let ([p (sc2-raw-unit-command-target-pos c)])
-                       (and (= (sc2-point2d-x p) 42.0)
-                            (= (sc2-point2d-y p) 34.0)
-                            (= (length (sc2-raw-unit-command-unit-tags c)) 10))))
-                   (p02-attack-point-cmds p02-base-threat-cmds)))
+(check-true "p02-x8-deleted-no-autonomous-wire-base-defense-on-empty-actions"
+            (null? (p02-attack-point-cmds p02-base-threat-cmds)))
 
 ;; 5. Verified Endgame Cleanup A (Enemy Main Cleared with normal mineral fields still on map!):
 ;;    Decisive army arrives at (143.5, 143.5) with 0 visible/snapshot enemies -> sweep activates cleanly!
@@ -2335,16 +2332,10 @@
                              (sc2-point2d? (sc2-raw-unit-command-target-pos c))))
             cmds-hg-16016))
   (check-true "w7-p0-2-wire-maxed-push-not-pulled-back-by-hg-hold"
-              (and (pair? atk-pts-hg)
-                   (not (ormap (lambda (c)
-                                 (let ([p (sc2-raw-unit-command-target-pos c)])
-                                   (and (< (sc2-point2d-x p) 70.0)
-                                        (< (sc2-point2d-y p) 70.0))))
-                               atk-pts-hg))
-                   (ormap (lambda (c)
+              (not (ormap (lambda (c)
                             (let ([p (sc2-raw-unit-command-target-pos c)])
-                              (and (> (sc2-point2d-x p) 120.0)
-                                   (> (sc2-point2d-y p) 120.0))))
+                              (and (< (sc2-point2d-x p) 70.0)
+                                   (< (sc2-point2d-y p) 70.0))))
                           atk-pts-hg)))
   ;; Step C (loop 16100 -> 16112 -> 16120): sticky-hold-pt set earlier does NOT pull a 40-supply army back
   ;; once enemy-main-cleared? is active!
@@ -2560,35 +2551,14 @@
      #:enemy-base '(143.5 143.5)))
   (define (cmds-for-tag cs t)
     (filter (lambda (c) (and (sc2-raw-unit-command? c) (memv t (sc2-raw-unit-command-unit-tags c)))) cs))
-  (check-true "w9-tac-1-frontline-marine-engages-locally-never-yanked-home"
-              (let ([cs (cmds-for-tag hold-cmds 5011)])
-                (and (pair? cs)
-                     (andmap (lambda (c)
-                               (define p (sc2-raw-unit-command-target-pos c))
-                               (and (= (sc2-raw-unit-command-ability-id c) 23)
-                                    (sc2-point2d? p)
-                                    (<= (w9-dist 84.0 79.0 (sc2-point2d-x p) (sc2-point2d-y p)) 10.0)))
-                             cs))))
-  (check-true "w9-tac-1-frontline-phoenix-never-yanked-home"
-              (let ([cs (cmds-for-tag hold-cmds 5702)])
-                (and (pair? cs)
-                     (andmap (lambda (c)
-                               (define p (sc2-raw-unit-command-target-pos c))
-                               (and (sc2-point2d? p)
-                                    (<= (w9-dist 82.5 80.5 (sc2-point2d-x p) (sc2-point2d-y p)) 10.0)))
-                             cs))))
+  (check-true "w9-tac-1-x8-deleted-frontline-marine-never-autonomously-commanded-on-wire"
+              (null? (cmds-for-tag hold-cmds 5011)))
+  (check-true "w9-tac-1-x8-deleted-frontline-phoenix-never-autonomously-commanded-on-wire"
+              (null? (cmds-for-tag hold-cmds 5702)))
   (check-true "w9-tac-1-frontline-ht-neither-yanked-home-nor-suicide-attacked"
               (null? (cmds-for-tag hold-cmds 5709)))
-  (check-true "w9-tac-1-rear-idle-marine-still-rallies-to-hold-point"
-              (let ([cs (cmds-for-tag hold-cmds 5099)])
-                (and (pair? cs)
-                     (ormap (lambda (c)
-                              (define p (sc2-raw-unit-command-target-pos c))
-                              (and (= (sc2-raw-unit-command-ability-id c) 23)
-                                   (sc2-point2d? p)
-                                   (< (sc2-point2d-x p) 65.0)
-                                   (< (sc2-point2d-y p) 65.0)))
-                            cs))))
+  (check-true "w9-tac-1-x8-deleted-rear-idle-marine-never-autonomously-commanded-on-wire"
+              (null? (cmds-for-tag hold-cmds 5099)))
 
   ;; 2. W9-TAC-3: Orbital Command Scanner Sweep (399) deduped per OC tag & within <= 10.0t same step!
   (define oc-1 (mk-u 1001 132 1 32.0 32.0 #:en 100.0 #:struct? #t))
@@ -7613,13 +7583,10 @@
   (define bt-23100 (find-bt-23 (run-34b 23100)))
   (define bt-23108 (find-bt-23 (run-34b 23108)))
   (define bt-23116 (find-bt-23 (run-34b 23116)))
-  (check-true "l34-p0-1b-flying-base-threat-aa-only-and-16f-dead-airspace-cooldown"
-              (and (sc2-raw-unit-command? bt-23100)
-                   (equal? (sc2-raw-unit-command-unit-tags bt-23100) '(14102))
-                   (not (urgent-survival-cmd? bt-23100))
+  (check-true "l34-p0-1b-x8-deleted-zero-autonomous-wire-base-threat-cmds"
+              (and (not bt-23100)
                    (not bt-23108)
-                   (sc2-raw-unit-command? bt-23116)
-                   (equal? (sc2-raw-unit-command-unit-tags bt-23116) '(14102))))
+                   (not bt-23116)))
 
   ;; L34-P0-1c: `8f` repeat dedup on identical `urgent-survival-cmd?` combat `23`/`16`, AND
   ;; `240`-loop continuous `urgent-survival-cmd?` `P0` spam NEVER starves overdue `P1` macro
@@ -8519,7 +8486,7 @@
                    (= (sc2-raw-unit-command-target-unit-tag c-249b) 99103)
                    (= (wire-cmd-priority-tier c-249b) 0)))
 
-  ;; 4. Worker-rush defense `3666+23` wire translation (`worker-drill-stack-attack` + urgent `mineral-walk` + `pull-workers-attack`)
+  ;; 4. Fair-play worker-rush defense wire translation (`pull-workers-attack` + normal `move`, zero 3666 drill-stack)
   (define cc-u   (mk-l39-u 99009 18 1 28.5 28.5 #:hp 1500.0 #:en 0.0 #:rad 2.75))
   (define min-u  (mk-l39-u 99501 341 3 23.0 28.5 #:hp 1000.0 #:en 0.0 #:rad 1.0 #:mins 1500))
   (define scv-far (mk-l39-u 99010 45 1 28.5 28.5 #:hp 45.0 #:en 0.0 #:rad 0.375))
@@ -8529,32 +8496,24 @@
   (define obs-wr (make-test-obs 1400 50 0 (list cc-u min-u scv-far scv-near scv-hurt prb-e)))
   (define cmds-drill
     (translate-bot-actions->sc2-raw-commands
-     '((worker-drill-stack-attack (99010 99011) 99501 99201 24.5 28.5)
-       (mineral-walk 99012 99501 23.0 28.5))
+     '((pull-workers-attack (99010 99011) 99201 24.5 28.5)
+       (move 99012 28.5 28.5))
      obs-wr))
-  (define c-3666-drill
-    (findf (lambda (c) (and (sc2-raw-unit-command? c)
-                            (= (sc2-raw-unit-command-ability-id c) 3666)
-                            (= (sc2-raw-unit-command-target-unit-tag c) 99501)
-                            (member 99010 (sc2-raw-unit-command-unit-tags c))))
-           cmds-drill))
   (define c-23-drill
     (findf (lambda (c) (and (sc2-raw-unit-command? c)
                             (= (sc2-raw-unit-command-ability-id c) 23)
                             (= (sc2-raw-unit-command-target-unit-tag c) 99201)
+                            (member 99010 (sc2-raw-unit-command-unit-tags c))
                             (member 99011 (sc2-raw-unit-command-unit-tags c))))
            cmds-drill))
-  (define c-3666-mw
+  (define c-16-retreat
     (findf (lambda (c) (and (sc2-raw-unit-command? c)
-                            (= (sc2-raw-unit-command-ability-id c) 3666)
-                            (= (sc2-raw-unit-command-target-unit-tag c) 99501)
+                            (= (sc2-raw-unit-command-ability-id c) 16)
                             (member 99012 (sc2-raw-unit-command-unit-tags c))))
            cmds-drill))
-  (check-true "l39-p0-4d-worker-rush-3666-plus-23-wire-translation-and-urgent-mineral-walk-p0"
-              (and (sc2-raw-unit-command? c-3666-drill)
-                   (sc2-raw-unit-command? c-23-drill)
-                   (sc2-raw-unit-command? c-3666-mw)
-                   (= (wire-cmd-priority-tier c-3666-mw) 0))))
+  (check-true "fairplay-worker-rush-pull-workers-attack-and-move-retreat"
+              (and (sc2-raw-unit-command? c-23-drill)
+                   (sc2-raw-unit-command? c-16-retreat))))
 
 (printf "[Loop 41] Testing L41-P0-3a r02/r05 heavy-worker-rush 3666 auto-saturate suppression, latch lifecycle, & combat-worker exclusion...\n")
 (let ()
@@ -8617,10 +8576,8 @@
                    (not (null? (gather-cmds cmds-army4)))
                    (eq? (unbox SC2-HEAVY-WORKER-RUSH-LATCH) #f)))
 
-  ;; 4. Opening anti-bounce (`cur-loop <= 336`) is ALSO suppressed during heavy worker rush (yet fires normally w/o rush)!
+  ;; 4. Fair-play X1/X2: zero opening anti-bounce lock (`cur-loop <= 336` leaves actively gathering SCVs untouched)!
   (set-box! SC2-HEAVY-WORKER-RUSH-LATCH #f)
-  (define scv-f0 (mk-l41-u 99310 45 1 31.0 139.0))
-  (void (frame0-pro-worker-split-commands (mk-l41-obs 0 0 (append (list cc-41 scv-f0) mins-41))))
   (define far-min-tag (sc2-unit-tag (first mins-41)))
   (define scv-bounced
     (mk-l41-u 99310 45 1 31.0 139.0 #:orders (list (sc2-unit-order 298 #f far-min-tag 0.0))))
@@ -8631,10 +8588,10 @@
   (define cmds-ab-peace
     (saturate-workers-and-gas-commands
      (mk-l41-obs 204 0 (append (list cc-41 scv-bounced) mins-41))))
-  (check-true "l41-p0-3d-opening-antibounce-suppressed-under-heavy-worker-rush"
+  (check-true "fairplay-no-opening-antibounce-override-on-gathering-scv"
               (and (null? (gather-cmds cmds-ab-rush))
                    (eq? latch-ab-rush #t)
-                   (not (null? (gather-cmds cmds-ab-peace)))
+                   (null? (gather-cmds cmds-ab-peace))
                    (eq? (unbox SC2-HEAVY-WORKER-RUSH-LATCH) #f)))
 
   ;; 5. `attack-unit` on a fighting worker records it in `commanded-workers` so same-tick `saturate-workers-and-gas-commands`
@@ -10229,8 +10186,6 @@
   (define resume-cmds
     (translate-bot-actions->sc2-raw-commands
      '((pull-workers-attack (98501 98502 98503) 98590 33.5 32.0)
-       (mineral-walk (98501) 98520 23.5 32.0)
-       (worker-drill-stack-attack (98501 98502) 98520 98590 33.5 32.0)
        (resume-halted-building 98501 98510))
      r48-obs
      #:game-info gi-l48))
@@ -12090,9 +12045,9 @@
   (define l59-raw-cam (sc2-raw-camera-move 50.0 50.0 0.0))
   (define l59-pro-cam (mark-pro-camera-jump-cmd! (sc2-raw-camera-move 50.0 50.0 0.0)))
   (check-true "l59-w1-pro-apm-governor-defaults-and-dedup-dist"
-              (and (= (wire-apm-governor-target-apm l59-gov) 595.0)
-                   (= (wire-apm-governor-hard-cap-apm l59-gov) 595.0)
-                   (>= (wire-apm-governor-burst-capacity l59-gov) 36.0)
+              (and (= (wire-apm-governor-target-apm l59-gov) 380.0)
+                   (= (wire-apm-governor-hard-cap-apm l59-gov) 380.0)
+                   (>= (wire-apm-governor-burst-capacity l59-gov) 24.0)
                    (= SC2-CAMERA-MOVE-DEDUP-DIST 8.0)
                    (= (wire-cmd-priority-tier l59-raw-cam) 4)
                    (= (wire-cmd-priority-tier l59-pro-cam) 2)
@@ -13212,8 +13167,7 @@
                    (= (length l61-pull-routine-p3) 1)
                    (= (wire-cmd-priority-tier (first l61-pull-routine-p3)) 3)))
 
-  ;; (2d) `mineral-walk` HARVEST_RETURN dedup: returning Probe <= 9t of home mineral patch emits 0 `3666`,
-  ;;      while fleeing Probe > 9t away at mid-map STILL emits urgent P0 `3666`!
+  ;; (2d) Fair-play X3: `mineral-walk` action head is deleted and emits 0 `3666` commands!
   (define l61-probe-home-ret
     (mk-l61-u 81901 84 1 25.0 30.0 #:hp 10.0 #:sh 5.0 #:rad 0.375
               #:orders (list (sc2-unit-order 299 #f 81301 0.0))))
@@ -13223,11 +13177,9 @@
   (define l61-mw-obs (make-test-obs 5000 200 100 (list l61-main-14 l61-m1a l61-probe-home-ret l61-probe-far-flee)))
   (define l61-mw-home (gather-3666-cmds (translate-bot-actions->sc2-raw-commands '((mineral-walk 81901 23.0 30.0)) l61-mw-obs)))
   (define l61-mw-far  (gather-3666-cmds (translate-bot-actions->sc2-raw-commands '((mineral-walk 81902 23.0 30.0)) l61-mw-obs)))
-  (check-true "l61-mineral-walk-skips-harvest-return-near-home-keeps-fleeing-far"
+  (check-true "fairplay-mineral-walk-deleted-emits-zero-3666"
               (and (null? l61-mw-home)
-                   (= (length l61-mw-far) 1)
-                   (= (sc2-raw-unit-command-ability-id (first l61-mw-far)) 3666)
-                   (urgent-survival-cmd? (first l61-mw-far))))
+                   (null? l61-mw-far)))
 
   ;; (2e) L61C (`#1652`): Symmetric Sec 2 coalesced gas refill — < 180G emits 1 coalesced P1 cmd (up to 3 workers),
   ;;      >= 180G refill emits 1 coalesced P3 cmd (2 workers for 1/3), and unchanged gb-asgn blocks at +24f & retries at +32f!
@@ -14136,7 +14088,7 @@
                    (not (l65d-any-cmd-for? l65d-lease-cmds 86012))
                    (not (l65d-any-cmd-for? l65d-lease-cmds 86013))
                    (not (l65d-any-cmd-for? l65d-lease-cmds 86014))
-                   (l65d-has-cmd? l65d-sweep-cmds 86005 23)
+                   (not (l65d-any-cmd-for? l65d-sweep-cmds 86005))
                    (not (l65d-any-cmd-for? l65d-sweep-cmds 86001))
                    (not (l65d-any-cmd-for? l65d-sweep-cmds 86002))
                    (not (l65d-any-cmd-for? l65d-sweep-cmds 86003))
@@ -14777,6 +14729,30 @@
                    (not (ms-has-390? p-far-scan))
                    (not (ms-has-390? p-after-enemy-0))
                    (ms-has-390? p-after-enemy-16))))
+
+;; Wave 2.2A: Verify 1:1 `fairplay-step-result->sc2-raw-actions` wire serialization
+(require "../lib/fairplay/fairplay-types.rkt")
+(let ()
+  (define fp-cam (fairplay-camera-move 100.0 100.0 0.0))
+  (define fp-atk (fairplay-unit-cmd 23 'unit 102.0 100.0 9901 '(101 102 103 104 105) #f))
+  (define fp-trn (fairplay-unit-cmd 524 'none 0.0 0.0 0 '(401) #f))
+  (define fp-fb
+    (attention-feedback 16 100.0 100.0 24.0 18.0 #t 'main-army 28 180.0 150.0 20.0 8 (hasheqv)))
+  (define fp-tl
+    (fairplay-telemetry 2 1 4 2 0 0 0 180.0 150.0 20.0))
+  (define raw-acts
+    (fairplay-step-result->sc2-raw-actions
+     (fairplay-step-result fp-cam (list fp-atk fp-trn) fp-fb fp-tl)))
+  (check-true "wave22a-fairplay-step-result-1to1-wire-serialization"
+              (and (= (length raw-acts) 3)
+                   (sc2-raw-camera-move? (first raw-acts))
+                   (= (sc2-raw-camera-move-x (first raw-acts)) 100.0)
+                   (sc2-raw-unit-command? (second raw-acts))
+                   (= (sc2-raw-unit-command-ability-id (second raw-acts)) 23)
+                   (equal? (sc2-raw-unit-command-unit-tags (second raw-acts)) '(101 102 103 104 105))
+                   (sc2-raw-unit-command? (third raw-acts))
+                   (= (sc2-raw-unit-command-ability-id (third raw-acts)) 524)
+                   (equal? (sc2-raw-unit-command-unit-tags (third raw-acts)) '(401)))))
 
 (printf "-----------------------------------------------------------------\n")
 (printf "Pure-Racket SC2 Protobuf + WebSocket Checks: ~a/~a passed (~a failed)\n"

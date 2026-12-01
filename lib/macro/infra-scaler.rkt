@@ -1,0 +1,385 @@
+#lang racket/base
+
+;; =============================================================================
+;; Stage 5 Controller: Steady-State Infrastructure Scaler
+;; (`lib/macro/infra-scaler.rkt`)
+;;
+;; Scales production facilities, Terran TechLab/Reactor stoichiometry, Zerg Queens
+;; & Macro Hatcheries, and upgrade bays strictly from resource flow conservation:
+;;   1. `N*_F` matches combat mineral flow (+ smooth bank-flush above 600M) to
+;;      per-facility mineral throughput weighted by `comp-mix`.
+;;   2. Terran TechLab/Reactor ratio `rho_TL(F)` matches TechLab unit build-time
+;;      share on Barracks, Factory, and Starport.
+;;   3. Zerg Queens scale on `'townhall-any` (`Q* <= 8`) and Macro Hatcheries trigger
+;;      when mineral flow exceeds Larva spending capacity by > 20%.
+;;   4. Upgrade bays scale `1 -> 2` on >= 3 bases with safe army coverage.
+;; =============================================================================
+
+(require racket/list
+         racket/math
+         "../../builds/schema.rkt"
+         "../sc2-game-constants.rkt"
+         "../plan/pro-curves.rkt"
+         "macro-types.rkt"
+         "tech-dag.rkt"
+         "resource-ledger.rkt"
+         "worker-and-expand-governor.rkt")
+
+(provide run-infra-scaler!)
+
+(define INFRA-BANK-FLUSH-PIVOT-MIN   600.0) ; physics: > 600M bank flushes into extra facilities over 45s
+(define INFRA-BANK-FLUSH-WINDOW-SEC  45.0)  ; governor-param: 45s bank-flush amortization window
+(define INFRA-THROUGHPUT-HEADROOM    1.10)  ; governor-param: 1.10x facility capacity margin prevents float
+(define INFRA-MAX-PENDING-PER-FAMILY 2)     ; governor-param: cap 2 concurrent builds per facility family
+(define INFRA-ZERG-MACRO-HATCH-MIN   500)   ; physics: >= 500M required before adding Macro Hatchery
+(define INFRA-ZERG-LARVA-OVERFLOW    1.20)  ; governor-param: > 1.20x income/larva-drain triggers Macro Hatch
+(define INFRA-SINGLE-BAY-MIN-WORKERS 28)    ; pro-data: >= 28 workers on >= 2 bases unlocks 1st upgrade bay
+(define INFRA-DUAL-BAY-MIN-WORKERS   42)    ; pro-data: >= 42 workers on >= 3 bases unlocks 2nd upgrade bay
+(define INFRA-RUSH-DEFENSE-2ND-MIN   250)   ; physics: >= 250M under early rush adds 2nd Gateway/Barracks
+
+(define (ht-int ht k [d 0])
+  (if (hash? ht)
+      (let ([v (hash-ref ht k d)])
+        (if (real? v) (max 0 (inexact->exact (floor v))) d))
+      d))
+
+(define (ht-fl ht k [d 0.0])
+  (if (hash? ht)
+      (let ([v (hash-ref ht k d)])
+        (if (and (real? v) (< v +inf.0) (> v -inf.0))
+            (exact->inexact v)
+            d))
+      d))
+
+(define (clamp-int v lo hi)
+  (max lo (min hi v)))
+
+(define (single-facility-mineral-drain-sec family)
+  (case family
+    [(barracks)          3.80] ; physics: blended Marine/Marauder/Reactor per-Rax mineral burn/sec
+    [(factory)           4.80] ; physics: Siege Tank / Hellion / Mine mineral burn/sec
+    [(starport)          4.50] ; physics: Medivac / Viking / Liberator mineral burn/sec
+    [(gateway)           4.20] ; physics: Zealot / Stalker / Adept mineral burn/sec
+    [(robotics-facility) 6.20] ; physics: Immortal / Colossus / Disruptor mineral burn/sec
+    [(stargate)          5.60] ; physics: VoidRay / Tempest / Carrier / Oracle mineral burn/sec
+    [else                4.50]))
+
+;; Computes Terran `desired-addons` hash and schedules missing addons on bare facilities.
+(define (plan-terran-addons! ledger input comp-mix handoff-active?)
+  (define rdy (macro-step-input-ready-bldg-counts input))
+  (define tot (macro-step-input-total-bldg-counts input))
+  (define r-upgs (macro-step-input-researched-upgrades input))
+  (define p-upgs (macro-step-input-pending-upgrades input))
+  (define out (make-hasheq))
+
+  (for ([fac (in-list '(barracks factory starport))])
+    (define tl-sym (string->symbol (string-append (symbol->string fac) "-techlab")))
+    (define rx-sym (string->symbol (string-append (symbol->string fac) "-reactor")))
+    (define bare-slot (string->symbol (string-append (symbol->string fac) "-bare")))
+
+    (define n-rdy (ht-int rdy fac))
+    (define have-tl (count-equivalent-structures tot tl-sym))
+    (define have-rx (ht-int tot rx-sym))
+
+    ;; Build-time weighted TechLab share across `comp-mix` units on `fac`
+    (define-values (tl-time tot-time)
+      (for/fold ([tlt 0.0] [tt 0.0]) ([(u w) (in-hash comp-mix)])
+        (define node (lookup-sc2-tech-node u))
+        (if (and node (> w 0.01) (eq? (sc2-tech-node-producer-slot node) fac))
+            (let* ([bf (/ (exact->inexact (sc2-tech-node-build-frames node)) SC2-FASTER-FPS)]
+                   [req-tl? (memq tl-sym (sc2-tech-node-prereqs node))]
+                   [eff-t (* w (if req-tl? bf (* 0.5 bf)))]) ; physics: Reactor halves per-unit facility time
+              (values (if req-tl? (+ tlt eff-t) tlt) (+ tt eff-t)))
+            (values tlt tt))))
+
+    (define need-bio-tl-upg?
+      (and (eq? fac 'barracks)
+           (or (not (or (memq 'stimpack r-upgs) (memq 'stimpack p-upgs)))
+               (not (or (memq 'combat-shield r-upgs) (memq 'combat-shield p-upgs))))
+           (> (+ (ht-fl comp-mix 'marine 0.0) (ht-fl comp-mix 'marauder 0.0)) 0.20)))
+    (define rho-tl (if (> tot-time 1e-6) (/ tl-time tot-time) 0.0))
+    (define target-tl
+      (min n-rdy
+           (max (if (or (> tl-time 0.02) need-bio-tl-upg?) 1 0)
+                (inexact->exact (round (* (exact->inexact n-rdy) rho-tl))))))
+    (define target-rx (max 0 (- n-rdy target-tl)))
+
+    (hash-set! out tl-sym target-tl)
+    (hash-set! out rx-sym target-rx)
+
+    (when (and handoff-active? (> (ledger-open-slot-count ledger bare-slot) 0))
+      (define want-sym
+        (cond
+          [(< have-tl target-tl) tl-sym]
+          [(< have-rx target-rx) rx-sym]
+          [else #f]))
+      (when want-sym
+        (define anode (lookup-sc2-tech-node want-sym))
+        (define areq
+          (ledger-request want-sym
+                          'infra
+                          'T2-macro
+                          'addon
+                          (sc2-tech-node-min-cost anode)
+                          (sc2-tech-node-gas-cost anode)
+                          0
+                          bare-slot
+                          (tech-node-slot-duration-sec anode)
+                          1
+                          #f
+                          'terran-addon-stoichiometry))
+        (ledger-try-commit! ledger areq))))
+
+  (for/hasheq ([(k v) (in-hash out)]) (values k v)))
+
+(define (run-infra-scaler! ledger input bo-front we-plan comp-mix)
+  (define race (macro-step-input-race input))
+  (define enemy-race (macro-step-input-enemy-race input))
+  (define frame (macro-step-input-frame input))
+  (define sec (/ (exact->inexact frame) SC2-FASTER-FPS))
+  (define rdy (macro-step-input-ready-bldg-counts input))
+  (define tot (macro-step-input-total-bldg-counts input))
+  (define units (macro-step-input-unit-counts input))
+  (define r-upgs (macro-step-input-researched-upgrades input))
+
+  (define posture (worker-expand-plan-posture we-plan))
+  (define s-safe (worker-expand-plan-army-safety-floor we-plan))
+  (define ally-sup (worker-expand-plan-ally-army-supply we-plan))
+  (define handoff-active?
+    (or (not (bo-front-result? bo-front))
+        (bo-front-result-handoff-active? bo-front)))
+
+  (define workers (+ (macro-step-input-mineral-harvesters input)
+                     (macro-step-input-gas-harvesters input)))
+  (define r-bases
+    (max 1
+         (case race
+           [(Zerg)    (count-equivalent-structures rdy 'hatchery)]
+           [(Protoss) (count-equivalent-structures rdy 'nexus)]
+           [else      (count-equivalent-structures rdy 'command-center)])))
+  (define t-bases
+    (max r-bases
+         (case race
+           [(Zerg)    (count-equivalent-structures tot 'hatchery)]
+           [(Protoss) (count-equivalent-structures tot 'nexus)]
+           [else      (count-equivalent-structures tot 'command-center)])))
+
+  ;; 1. Emergency 2nd Primary Production under early rush (`w18-tac-2`: 12-Pool at 320-340M)
+  (when (and (eq? posture 'defend-rush)
+             (memq race '(Terran Protoss))
+             (>= (resource-ledger-avail-min ledger) INFRA-RUSH-DEFENSE-2ND-MIN))
+    (define prim-sym (if (eq? race 'Terran) 'barracks 'gateway))
+    (when (and (< (count-equivalent-structures tot prim-sym) 2)
+               (tech-prereqs-ready? prim-sym rdy units r-upgs))
+      (define pnode (lookup-sc2-tech-node prim-sym))
+      (define preq
+        (ledger-request prim-sym
+                        'infra
+                        'T0-survival
+                        'build
+                        (sc2-tech-node-min-cost pnode)
+                        0
+                        0
+                        'worker
+                        0.0
+                        1
+                        #f
+                        'rush-defense-2nd-prod))
+      (ledger-try-commit! ledger preq)))
+
+  ;; 2. Zerg Queen Scaling on `'townhall-any` (`Q* <= 8`)
+  (when (and (eq? race 'Zerg)
+             (> (count-equivalent-structures rdy 'spawning-pool) 0)
+             (> (ledger-open-slot-count ledger 'townhall-any) 0))
+    (define pro-q (inexact->exact (round (pro-target-queens-at 'Zerg enemy-race frame))))
+    (define formula-q (min SC2-MAX-QUEENS-CAP (+ t-bases (min 3 r-bases))))
+    (define q-star
+      (if handoff-active?
+          (min SC2-MAX-QUEENS-CAP (max formula-q pro-q))
+          (min 3 (max 1 r-bases)))) ; pro-data: pre-handoff 1 Queen per ready Hatchery
+    (define have-q (count-equivalent-units units 'queen))
+    (define larva-abundant-low-min?
+      (and (>= have-q 4) ; pro-data: >= 4 core inject/creep Queens already active
+           (>= (ledger-open-slot-count ledger 'larva) 8) ; physics: >= 8 open Larvae waiting for minerals
+           (< (resource-ledger-avail-min ledger)
+              (* 75 (ledger-open-slot-count ledger 'larva))))) ; physics: 75M/Larva Roach-equivalent morph budget first
+    (when (and (< have-q q-star) (not larva-abundant-low-min?))
+      (define qnode (lookup-sc2-tech-node 'queen))
+      (define qreq
+        (ledger-request 'queen
+                        'infra
+                        'T2-macro
+                        'train
+                        (sc2-tech-node-min-cost qnode)
+                        0
+                        (sc2-tech-node-supply-cost qnode)
+                        'townhall-any
+                        (tech-node-slot-duration-sec qnode)
+                        1
+                        #f
+                        'zerg-queen-target))
+      (ledger-try-commit! ledger qreq)))
+
+  ;; 3. Steady-State Production Facility Throughput Scaling (`N*_F`)
+  (define r-m (resource-ledger-m-rate-sec ledger))
+  (define avail-m (exact->inexact (resource-ledger-avail-min ledger)))
+  (define phys-w-def (max 0 (- (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE r-bases) workers)))
+  (define m-worker-sec
+    (* (/ 50.0 12.0) (min (exact->inexact r-bases) (/ (exact->inexact phys-w-def) 2.5))))
+  (define bank-flush-sec
+    (/ (max 0.0 (- avail-m INFRA-BANK-FLUSH-PIVOT-MIN)) INFRA-BANK-FLUSH-WINDOW-SEC))
+  (define m-combat-avail (max 0.0 (+ (- r-m m-worker-sec) bank-flush-sec)))
+
+  (when (and handoff-active? (not (eq? posture 'defend-worker-rush)))
+    (case race
+      [(Terran Protoss)
+       (define families
+         (if (eq? race 'Terran)
+             '(barracks factory starport)
+             '(gateway robotics-facility stargate)))
+       (define family-min-weights
+         (for/hasheq ([f (in-list families)])
+           (define fw
+             (for/fold ([s 0.0]) ([(u w) (in-hash comp-mix)])
+               (define node (lookup-sc2-tech-node u))
+               (cond
+                 [(and (eq? f 'gateway) (eq? u 'archon))
+                  (+ s (* w (/ 100.0 32.0)))] ; physics: 2x 50M High Templar / 32s Warp Gate cycle
+                 [(and node (eq? (sc2-tech-node-producer-slot node) f))
+                  (define cyc-sec
+                    (if (and (eq? f 'gateway) (memq 'warp-gate-research r-upgs))
+                        23.0 ; physics: ~23s Warp Gate cooldown cycle
+                        (max 12.0 (/ (exact->inexact (sc2-tech-node-build-frames node))
+                                     SC2-FASTER-FPS))))
+                  (+ s (* w (/ (exact->inexact (max 50 (sc2-tech-node-min-cost node))) cyc-sec)))]
+                 [else s])))
+           (values f fw)))
+       (define tot-fw
+         (max 1e-6 (for/fold ([s 0.0]) ([v (in-hash-values family-min-weights)]) (+ s v))))
+       (define pro-prim-cap
+         (if (eq? race 'Terran)
+             (pro-terran-target-barracks r-bases workers sec)
+             (pro-protoss-target-gateways r-bases workers sec)))
+
+       (for ([f (in-list families)])
+         (define phi (/ (ht-fl family-min-weights f 0.0) tot-fw))
+         (define m-single (single-facility-mineral-drain-sec f))
+         (define raw-n
+           (inexact->exact
+            (ceiling (/ (* INFRA-THROUGHPUT-HEADROOM phi m-combat-avail) m-single))))
+         (define f-max
+           (cond
+             [(memq f '(barracks gateway)) (max pro-prim-cap (* 4 r-bases))]
+             [else (min 3 (max 2 r-bases))])) ; physics: cap Robo/Stargate/Factory/Starport at <=3 unless bank surge
+         (define f-min
+           (cond
+             [(and (memq f '(barracks gateway)) (> phi 0.10))
+              (if (>= r-bases 2) (min pro-prim-cap (+ 1 (* 2 r-bases))) 1)] ; pro-data: >= 2x Gate/Rax per base backbone
+             [else 0]))
+         (define n-star (clamp-int raw-n f-min (min 14 f-max))) ; pro-data: <= 14 max primary gates/rax
+         (define have-tot (count-equivalent-structures tot f))
+         (define have-rdy (count-equivalent-structures rdy f))
+         (define pend (max 0 (- have-tot have-rdy)))
+         (define max-pend
+           (if (>= avail-m INFRA-BANK-FLUSH-PIVOT-MIN) INFRA-MAX-PENDING-PER-FAMILY 1))
+         (when (and (< have-tot n-star)
+                    (< pend max-pend)
+                    (tech-prereqs-ready? f rdy units r-upgs))
+           (define fnode (lookup-sc2-tech-node f))
+           (define tier (if (> bank-flush-sec 4.0) 'T3-scaling 'T2-macro))
+           (define freq
+             (ledger-request f
+                             'infra
+                             tier
+                             'build
+                             (sc2-tech-node-min-cost fnode)
+                             (sc2-tech-node-gas-cost fnode)
+                             0
+                             'worker
+                             0.0
+                             1
+                             #f
+                             'facility-throughput-scale))
+           (ledger-try-commit! ledger freq)))]
+
+      [(Zerg)
+       ;; Zerg Macro Hatchery when income + bank flush exceeds total Hatchery Larva spending rate
+       (define n-h (max 1 (count-equivalent-structures tot 'hatchery)))
+       (define queens (count-equivalent-units units 'queen))
+       (define larva-sec
+         (+ (* (exact->inexact n-h) (/ 1.0 11.0))
+            (* (exact->inexact (min n-h queens)) (/ 3.0 29.0))))
+       (define larva-min-cap-sec (* larva-sec 70.0)) ; physics: ~70M average mineral spend per Larva
+       (define pend-h (max 0 (- n-h (count-equivalent-structures rdy 'hatchery))))
+       (when (and (>= (resource-ledger-avail-min ledger) INFRA-ZERG-MACRO-HATCH-MIN)
+                  (< pend-h 2)
+                  (> (+ r-m bank-flush-sec) (* INFRA-ZERG-LARVA-OVERFLOW larva-min-cap-sec)))
+         (define hnode (lookup-sc2-tech-node 'hatchery))
+         (define hreq
+           (ledger-request 'hatchery
+                           'infra
+                           'T2-macro
+                           'build
+                           (sc2-tech-node-min-cost hnode)
+                           0
+                           0
+                           'worker
+                           0.0
+                           1
+                           #f
+                           'zerg-macro-hatchery))
+         (ledger-try-commit! ledger hreq))]))
+
+  ;; 4. Upgrade Bay Scaling (`1` bay at >= 28w & 2b; `2` bays at >= 42w & 3b when safe)
+  (when (and handoff-active?
+             (not (memq posture '(defend-worker-rush defend-rush)))
+             (>= r-bases 2)
+             (>= workers INFRA-SINGLE-BAY-MIN-WORKERS))
+    (define safe? (>= ally-sup s-safe))
+    (define pro-bays (pro-desired-upgrade-bays race r-bases workers #:threat-covered? safe?))
+    (define want-bays
+      (if (and (>= r-bases 3) (>= workers INFRA-DUAL-BAY-MIN-WORKERS) safe?)
+          (max 2 pro-bays)
+          1))
+    (define bay-sym
+      (case race
+        [(Zerg)    'evolution-chamber]
+        [(Protoss) 'forge]
+        [else
+         (define mech-w (+ (ht-fl comp-mix 'siege-tank 0.0)
+                           (ht-fl comp-mix 'thor 0.0)
+                           (ht-fl comp-mix 'hellbat 0.0)
+                           (ht-fl comp-mix 'viking-fighter 0.0)
+                           (ht-fl comp-mix 'battlecruiser 0.0)))
+         (if (> mech-w 0.55) 'armory 'engineering-bay)]))
+    (define same-step-bays
+      (for/sum ([r (in-list (ledger-committed-requests ledger))]
+                #:when (eq? (ledger-request-id r) bay-sym))
+        (ledger-request-count r)))
+    (define have-bays (+ (count-equivalent-structures tot bay-sym) same-step-bays))
+    (define eff-want-bays
+      (if (= (count-equivalent-structures rdy bay-sym) 0)
+          1 ; physics: finish 1st upgrade bay before starting a 2nd bay
+          (min 2 want-bays)))
+    (when (and (< have-bays eff-want-bays)
+               (tech-prereqs-ready? bay-sym rdy units r-upgs))
+      (define bnode (lookup-sc2-tech-node bay-sym))
+      (define breq
+        (ledger-request bay-sym
+                        'infra
+                        'T2-macro
+                        'build
+                        (sc2-tech-node-min-cost bnode)
+                        (sc2-tech-node-gas-cost bnode)
+                        0
+                        'worker
+                        0.0
+                        1
+                        #f
+                        'upgrade-bay-scaling))
+      (ledger-try-commit! ledger breq)))
+
+  ;; 5. Terran Addon Stoichiometry
+  (if (eq? race 'Terran)
+      (plan-terran-addons! ledger input comp-mix handoff-active?)
+      (hasheq)))
