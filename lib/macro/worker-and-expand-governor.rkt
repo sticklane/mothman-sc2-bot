@@ -24,7 +24,12 @@
          "../plan/endgame-supply-cycling.rkt"
          "macro-types.rkt"
          "tech-dag.rkt"
-         "resource-ledger.rkt")
+         "resource-ledger.rkt"
+         (only-in "bo-executor.rkt"
+                  BO-HOME-THREAT-VAL-34
+                  fp-home-threat-values
+                  verified-proxy-or-missing-prod?
+                  verified-enemy-stopped-expanding?))
 
 (provide (struct-out worker-expand-plan)
          plan-worker-and-expand!
@@ -141,22 +146,26 @@
     (exact->inexact
      (max (owm-control-signals-imminent-reachable-supply sig)
           (if sum (opponent-world-summary-imminent-reachable-supply sum) 0))))
+  (define-values (home-val-34 _home-val-18 home-sup-34 real-home-threat?)
+    (fp-home-threat-values fp))
   (define vis-near-sup
-    (if (and (frame-perception? fp) (fp-enemy-near-th-38? fp))
-        (max 4.0 (/ (fp-enemy-visible-army-val fp) 75.0)) ; physics: ~75 val/supply visible perimeter threat
+    (if real-home-threat?
+        (max home-sup-34 (/ home-val-34 75.0)) ; physics: ~75 val/supply visible perimeter threat
         0.0))
-  (define under-attack?
-    (or (> vis-near-sup 0.0)
-        (and (frame-perception? fp) (fp-enemy-near-th-26? fp))))
+  (define under-attack? real-home-threat?)
   (define nat-pro-sec
     (/ (exact->inexact (pro-natural-frame enemy-race race)) SC2-FASTER-FPS))
   (define enemy-stopped-exp?
     (and (>= sec nat-pro-sec)
          (or (owm-control-signals-stopped-expanding? sig)
-             (and sum (opponent-world-summary-stopped-expanding? sum)))))
+             (and sum (opponent-world-summary-stopped-expanding? sum)))
+         (verified-enemy-stopped-expanding? owm fp race enemy-race frame)))
   (define proxy-p
-    (max (owm-inferred-proxy-rush-floor owm)
-         (owm-control-signals-inferred-proxy-rush-floor sig)))
+    (if (verified-proxy-or-missing-prod? owm fp enemy-race frame)
+        (max 0.70 ; pro-data: >= 0.70 arrival probability on verified physical/scouted proxy
+             (owm-inferred-proxy-rush-floor owm)
+             (owm-control-signals-inferred-proxy-rush-floor sig))
+        0.0))
   (define sat-ramp (clamp-fl (/ (exact->inexact (- workers 20)) 40.0) 0.15 0.85)) ; pro-data: 20->60 worker safety ramp
   (define p-arrival
     (max (if under-attack? 1.0 0.0)
@@ -189,13 +198,15 @@
     (cond
       [(eq? forced-p 'defend-worker-rush) 'defend-worker-rush]
       [(or (eq? forced-p 'defend-rush)
-           (and under-attack? (< ally-army-sup (max 6.0 s-safe))))
+           (and under-attack?
+                (>= home-val-34 BO-HOME-THREAT-VAL-34)
+                (< ally-army-sup (max 4.0 s-safe)))) ; physics: >= 175 val rush outnumbering local defenders
        'defend-rush]
       [(and cheese-meta (< sec (bo-cheese-meta-fallback-macro-sec cheese-meta)))
        'cheese-commit]
       [(and (>= turtle-cnt 3) (>= t-bases enemy-est-bases) (not under-attack?)) ; pro-data: >= 3 static/siege = turtle
        'anti-turtle]
-      [(or (>= ally-army-sup (max 16.0 (* 1.25 (max 4.0 bel-enemy-sup)))) ; pro-data: >= 1.25x army advantage timing
+      [(or (>= ally-army-sup (max 28.0 (* 1.25 (max 14.0 bel-enemy-sup)))) ; pro-data: >= 28 supply & >= 1.25x army advantage timing
            (and (>= enemy-workers-killed 8) (>= ally-army-sup s-safe))     ; pro-data: >= 8 worker kills punish window
            (owm-control-signals-swarm-host-cooldown-window? sig))
        'counter-timing]
@@ -269,10 +280,12 @@
     (if (>= (resource-ledger-avail-min ledger) WE-DUAL-EXPAND-BANK-MIN) 2 1))
   (define expand-safe?
     (and (not (memq posture '(defend-worker-rush defend-rush cheese-commit)))
-         (or (and threat-covered? (>= ally-army-sup (* 0.55 s-safe))) ; governor-param: avoid T0-survival vs T1-core sandwich
+         (or (= t-bases 0)
+             (and (= t-bases 1) (not under-attack?)) ; pro-data: never lock peaceful 1-base macro out of natural
+             threat-covered?
+             (and (not under-attack?) (>= ally-army-sup (* 0.50 s-safe))) ; governor-param: peaceful map allows >= 0.50x s-safe expand
              map-pinned?
-             bank-surge-due?
-             (= t-bases 0))))
+             bank-surge-due?)))
 
   (when (or (= t-bases 0)
             (and handoff-active?

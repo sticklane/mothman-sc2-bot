@@ -1370,11 +1370,13 @@
             [(not in-enemy-range?)
              ;; Pre-contact outside static/siege range: holding standoff costs 0 escape losses!
              'standoff]
-            ;; Mid-contact: only retreat if turning around preserves strictly more net value
-            ;; than continuing to fight (prevents ZERO_KILL_COLLAPSE)!
+            ;; Mid-contact: retreat when losing badly (< 0.65x) with positive net retreat savings,
+            ;; or when turning around preserves strictly more net value than continuing to fight!
             [(and can-mobile-retreat?
-                  (fl> retreat-net (fl+ commit-net (fl* SIM-RETREAT-ADV-MARGIN a-val0)))
-                  (fl>= escape-frac SIM-RETREAT-SURVIVE-MIN))
+                  (fl>= escape-frac SIM-RETREAT-SURVIVE-MIN)
+                  (or (and (fl< trade-ratio 0.65) ; governor-param: decisive losing local trade ratio threshold
+                           (fl> retreat-net commit-net))
+                      (fl> retreat-net (fl+ commit-net (fl* SIM-RETREAT-ADV-MARGIN a-val0)))))
              'retreat]
             [else
              'commit]))

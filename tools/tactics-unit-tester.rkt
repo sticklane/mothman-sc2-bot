@@ -8812,15 +8812,15 @@
              (list
               (mk-check "mobile-retreatable-classifier-exact-across-ptz" cls-ok?
                         (format "classifier_ok=~a" cls-ok?))
-              (mk-check "protoss-oracles-and-pure-blink-stalkers-cross-while-immortals-hold"
-                        (and (>= p-ora-go 1) (= p-slow-deep 0) (>= p-blink-go 3))
-                        (format "P Oracles deep=~a/2, slow Immortals deep=~a/2, pure Blink-Stalkers deep=~a/4" p-ora-go p-slow-deep p-blink-go))
+              (mk-check "protoss-oracles-cross-while-immortals-and-small-blink-main-army-hold"
+                        (and (>= p-ora-go 1) (= p-slow-deep 0) (= p-blink-go 0))
+                        (format "P Oracles deep=~a/2, slow Immortals deep=~a/2, 8-sup Blink main-army deep=~a/4 (anti-drip-feed)" p-ora-go p-slow-deep p-blink-go))
               (mk-check "terran-reapers-banshee-cross-while-tanks-hold"
                         (and (>= t-mob-go 2) (= t-slow-deep 0))
                         (format "T mobile heading-deep=~a/3, slow Tanks deep=~a/2" t-mob-go t-slow-deep))
-              (mk-check "zerg-mutas-and-pure-ling-runby-cross-while-roaches-hold"
-                        (and (= z-muta-go 2) (= z-slow-deep 0) (>= z-ling-go 4))
-                        (format "Z Mutas deep=~a/2, slow Roaches deep=~a/3, pure Ling runby deep=~a/6" z-muta-go z-slow-deep z-ling-go))
+              (mk-check "zerg-mutas-cross-while-roaches-and-small-ling-main-army-hold"
+                        (and (= z-muta-go 2) (= z-slow-deep 0) (= z-ling-go 0))
+                        (format "Z Mutas deep=~a/2, slow Roaches deep=~a/3, 3-sup Ling main-army deep=~a/6 (anti-drip-feed)" z-muta-go z-slow-deep z-ling-go))
               (mk-check "zero-wire-rejects" (= total-rej 0)
                         (format "wire_rejects=~a" total-rej)))))))
 
@@ -10230,6 +10230,71 @@
               (mk-check "zero-wire-rejects" (= total-rej 0)
                         (format "wire_rejects=~a" total-rej)))))))
 
+(define scen-w24-tac-1
+  (tactical-scenario
+   "w24-tac-1-no-premature-330-sweep-anti-dripfeed-and-reaper-home-intercept"
+   "wave18-repro" "Zerg" "Terran" "macro-tactics"
+   "Wave-24 Canary Postmortem (#4/#5/#6/#11/#12 DripFeed, #14/#16 Reaper, #15 EndgameStall): (a) 14-sup army at 3:30 with enemy main in fog does NOT trigger endgame-sweep-go?; (b) 16-sup Speedling-Bane main-army holds against fog belief instead of drip-feeding; (c) 24t cliff Reaper at home is intercepted immediately"
+   (lambda ()
+     ;; Part A & B: 7 Roaches (14 sup) at f=4704 (3:30) and 28 Zerglings + 4 Banelings (16 sup) at f=8500
+     ;; with 0 visible enemies (enemy main (160,160) in fog) MUST hold at natural front, NOT march into (160,160)!
+     (define home-z (mk-home-base-units 'Zerg #:base-x 32.0 #:base-y 32.0 #:with-natural? #t #:nat-x 52.0 #:nat-y 32.0 #:workers 28))
+     (define r7-tags (for/list ([i (in-range 7)]) (+ 7601 i)))
+     (define roaches-7
+       (for/list ([i (in-range 7)])
+         (mk-unit (+ 7601 i) 'roach 1 (+ 56.0 (* 0.5 i)) 35.0 #:hp 145.0 #:hp-max 145.0)))
+     (define o-330
+       (last (run-pipeline-sequence 'Zerg 'Terran
+               (list (hash 'obs (mk-obs 4704 (append home-z roaches-7)
+                                        #:food-used 42 #:food-cap 66 #:food-army 14 #:food-workers 28
+                                        #:camera-x 52.0 #:camera-y 32.0))))))
+     (define sweep-330-deep
+       (wire-count-tags-heading-deep (step-outcome-wire-cmds o-330) r7-tags 160.0 160.0))
+
+     (define lb-tags (append (for/list ([i (in-range 24)]) (+ 7621 i)) '(7651 7652 7653 7654)))
+     (define ling-bane-14
+       (append (for/list ([i (in-range 24)])
+                 (mk-unit (+ 7621 i) 'zergling 1 (+ 56.0 (* 0.3 (modulo i 8))) (+ 34.0 (* 0.4 (quotient i 8))) #:hp 35.0 #:hp-max 35.0))
+               (for/list ([i (in-range 4)])
+                 (mk-unit (+ 7651 i) 'baneling 1 (+ 57.0 (* 0.5 i)) 36.0 #:hp 35.0 #:hp-max 35.0))))
+     (define o-fast-fog
+       (last (run-pipeline-sequence 'Zerg 'Terran
+               (list (hash 'obs (mk-obs 8500 (append home-z ling-bane-14)
+                                        #:upgrades '(metabolic-boost centrifugal-hooks)
+                                        #:food-used 56 #:food-cap 84 #:food-army 14 #:food-workers 42
+                                        #:camera-x 52.0 #:camera-y 32.0))))))
+     (define fast-drip-deep
+       (wire-count-tags-heading-deep (step-outcome-wire-cmds o-fast-fog) lb-tags 160.0 160.0))
+
+     ;; Part C: Cliff-jumping Reaper at (22, 12) (22.4t <= 26t from main (32,32)) intercepted promptly by home defenders
+     (define def-tags '(7681 7682 7683 7684 7685 7686))
+     (define home-defs
+       (for/list ([i (in-range 6)])
+         (mk-unit (+ 7681 i) 'zergling 1 (+ 36.0 (* 0.4 i)) 28.0 #:hp 35.0 #:hp-max 35.0)))
+     (define cliff-reaper
+       (list (mk-unit 9991 'reaper 4 22.0 12.0 #:hp 60.0 #:hp-max 60.0)))
+     (define o-reaper
+       (last (run-pipeline-sequence 'Zerg 'Terran
+               (list (hash 'obs (mk-obs 3200 (append home-z home-defs cliff-reaper)
+                                        #:upgrades '(metabolic-boost)
+                                        #:food-used 31 #:food-cap 44 #:food-army 3 #:food-workers 28
+                                        #:camera-x 32.0 #:camera-y 32.0))))))
+     (define reaper-intercept
+       (wire-count-local-attacks (step-outcome-wire-cmds o-reaper) def-tags '(9991) 22.0 12.0 12.0))
+     (define total-rej (+ (step-outcome-wire-rejects o-330)
+                          (step-outcome-wire-rejects o-fast-fog)
+                          (step-outcome-wire-rejects o-reaper)))
+     (values o-330
+             (list
+              (mk-check "no-premature-endgame-sweep-at-330-under-fog" (= sweep-330-deep 0)
+                        (format "7 Roaches heading deep at 3:30 with unvisited fog main=~a/7 (expected 0)" sweep-330-deep))
+              (mk-check "fast-ling-bane-main-army-holds-under-fog-belief" (= fast-drip-deep 0)
+                        (format "14-sup Speedling-Bane heading deep into fog=~a/28 (expected 0)" fast-drip-deep))
+              (mk-check "cliff-reaper-within-26t-intercepted-by-home-defense" (>= reaper-intercept 4)
+                        (format "Home Zerglings intercepting 22.4t cliff Reaper=~a/6 (expected >=4)" reaper-intercept))
+              (mk-check "zero-wire-rejects" (= total-rej 0)
+                        (format "wire_rejects=~a" total-rej)))))))
+
 ;; -----------------------------------------------------------------------------
 ;; Full Scenario Catalog (231 Scenarios)
 ;; -----------------------------------------------------------------------------
@@ -10479,10 +10544,11 @@
    ;; retired to lib/macro/ tests: scen-w17-tac-2 (Zerg 15k bank 5-Hatchery Lair/Larva macro)
    scen-w17-tac-3
    ;; retired to lib/macro/ tests: scen-w17-tac-4 (Terran early Barracks production macro)
-   ;; Tier 17: Wave-18 Gas Resaturation & Reaper/Colossus Engagement (2 active tactical)
+   ;; Tier 17: Wave-18 & Wave-24 Tactical Regression Shields (3 active tactical)
    scen-w18-tac-1
    ;; retired to lib/macro/ tests: scen-w18-tac-2 (12-pool 2nd Gateway / 2nd Barracks build macro)
-   scen-w18-tac-3))
+   scen-w18-tac-3
+   scen-w24-tac-1))
 
 ;; -----------------------------------------------------------------------------
 ;; Runner & Aggregator

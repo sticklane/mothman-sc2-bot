@@ -10,7 +10,7 @@
   #:steps
   ([14  pylon]
    [16  gateway]                                      ; 0:36 Gateway #1
-   [16  assimilator]                                  ; 0:47 Assimilator #1
+   [@started:gateway assimilator]                     ; 0:47 Assimilator #1
    [20  expand]                                       ; 1:33 20-Nexus (#2)
    [20  cybernetics-core]                             ; 1:36 Cybernetics Core
    [21  assimilator #:total 2]                        ; 1:48 Assimilator #2

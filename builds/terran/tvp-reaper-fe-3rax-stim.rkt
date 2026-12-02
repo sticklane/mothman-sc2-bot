@@ -13,9 +13,9 @@
    [16  refinery]                                     ; 0:43 Refinery #1
    [@rax reaper]                                      ; 1:27 Scouting Reaper
    [@rax orbital-command]                             ; 1:28 Orbital Command #1
-   [19  refinery #:total 2]                           ; 1:35 Refinery #2 before 2:00
-   [20  expand]                                       ; 1:46 Natural Command Center (#2)
-   [21  factory]                                      ; 1:56 Factory
+   [@started:orbital-command expand]                  ; 1:41 Natural Command Center (#2)
+   [19  refinery #:total 2]                           ; 1:47 Refinery #2 before 2:00
+   [20  factory]                                      ; 1:56 Factory
    [21  supply-depot]
    [22  barracks-reactor]                             ; 2:06 Reactor Marines vs Adept/Oracle
    [@command-center orbital-command #:total 2]

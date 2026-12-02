@@ -13,8 +13,8 @@
    [16  refinery]                                     ; 0:44 Refinery #1
    [@rax reaper]                                      ; 1:27 Scouting Reaper
    [@rax orbital-command]                             ; 1:28 Orbital Command #1
-   [19  expand]                                       ; 1:41 Natural Command Center (#2)
-   [21  factory]                                      ; 1:54 Factory
+   [@started:orbital-command expand]                  ; 1:41 Natural Command Center (#2)
+   [20  factory]                                      ; 1:54 Factory
    [21  barracks-reactor]                             ; 1:58 Reactor on Rax for Factory swap
    [22  supply-depot #:placement natural-wall]
    [23  refinery #:total 2]                           ; 2:15 Refinery #2 (@20 workers, after CC #2)

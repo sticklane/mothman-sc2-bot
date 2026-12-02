@@ -39,10 +39,12 @@
          tactical-batch->intent-cmd
          salience-req->camera-bid
          attention-feedback->tactical-budget
+         enemy-base-mineral-drill-exploit?
          step-human-attention-controller!
          fairplay-step-result->typed-wire-actions)
 
-(define ENEMY-TH-DRILL-BAN-RADIUS 18.0) ; physics: forbid 3666 gather phase-stacking within 18t of enemy TH
+(define ENEMY-TH-DRILL-BAN-RADIUS 19.0) ; physics: forbid 3666/298 gather within 19.0t of visible enemy TH
+(define OWN-READY-TH-SAFE-GATHER-RADIUS 14.0) ; physics: allow mining within 14.0t of own completed landed TH
 
 ;; =============================================================================
 ;; 1. Canonical Symbol -> SC2 Ability ID Resolution (L0/L1 Parity)
@@ -421,7 +423,7 @@
                       [pt (in-list warp-points)])
              (make-intent-cmd #:source 'macro-warp
                               #:priority prio
-                              #:squad-or-group-id 'cg-macro-prod
+                              #:squad-or-group-id 'base-warp
                               #:unit-tags (list wg-tag)
                               #:ability-id wid
                               #:target-kind 'point
@@ -430,7 +432,7 @@
           [else
            (list (make-intent-cmd #:source 'macro-warp
                                   #:priority prio
-                                  #:squad-or-group-id 'cg-macro-prod
+                                  #:squad-or-group-id 'base-warp
                                   #:unit-tags clean-tags
                                   #:ability-id wid
                                   #:target-kind 'point
@@ -870,18 +872,66 @@
     [(3) 0.40] ; governor-param: P3 harass / staging bid
     [else 0.22])) ; governor-param: P4 housekeeping bid
 
-;; Rejects HARVEST_GATHER (3666) targeting a mineral patch within 18.0t of any
-;; visible enemy TownHall (prevents enemy-base mineral-walk drill-stack exploits).
+(define (landed-ready-th? r)
+  (cond
+    [(fp-entry? r)
+     (define u (fp-entry-unit r))
+     (not (and (hash? u)
+               (or (eq? (hash-ref u 'flying? #f) #t)
+                   (eq? (hash-ref u 'is-flying #f) #t)
+                   (eq? (hash-ref u 'flying #f) #t))))]
+    [(hash? r)
+     (and (not (eq? (hash-ref r 'flying? #f) #t))
+          (not (eq? (hash-ref r 'is-flying #f) #t))
+          (not (eq? (hash-ref r 'flying #f) #t)))]
+    [else #f]))
+
+(define (point-near-own-ready-th? fp px py)
+  (define own-ths (frame-perception-ally-completed-ths fp))
+  (and (list? own-ths)
+       (for/or ([pth (in-list own-ths)]
+                #:when (landed-ready-th? pth))
+         (define-values (ox oy ok?) (fp-rec-xy pth))
+         (and ok? (<= (fairplay-dist2d px py ox oy) OWN-READY-TH-SAFE-GATHER-RADIUS)))))
+
+(define (point-near-visible-enemy-th? fp px py)
+  (define eths (frame-perception-enemy-ths fp))
+  (and (list? eths)
+       (for/or ([eth (in-list eths)])
+         (define-values (ex ey ok?) (fp-rec-xy eth))
+         (and ok? (<= (fairplay-dist2d px py ex ey) ENEMY-TH-DRILL-BAN-RADIUS)))))
+
+(define (point-in-enemy-th-drill-ban? fp px py)
+  (and (point-near-visible-enemy-th? fp px py)
+       (not (point-near-own-ready-th? fp px py))))
+
+;; Rejects worker gather (3666 / 298 / 295 / 166 / 1183) whenever target (tx, ty),
+;; target resource unit, OR acting worker lies within 19.0t of any visible enemy
+;; TownHall and NOT within 14.0t of an own ready landed TownHall.
 (define (enemy-base-mineral-drill-exploit? fp it)
   (and (memv (intent-cmd-ability-id it) '(166 295 298 1183 3666))
        (frame-perception? fp)
        (list? (frame-perception-enemy-ths fp))
        (pair? (frame-perception-enemy-ths fp))
-       (let-values ([(ax ay has-xy?) (resolve-intent-viewport-anchor fp it 0.0 0.0)])
-         (and has-xy?
-              (for/or ([eth (in-list (frame-perception-enemy-ths fp))])
-                (define-values (tx ty ok?) (fp-rec-xy eth))
-                (and ok? (<= (fairplay-dist2d ax ay tx ty) ENEMY-TH-DRILL-BAN-RADIUS)))))))
+       (let ([tx (intent-cmd-target-x it)]
+             [ty (intent-cmd-target-y it)]
+             [ttag (intent-cmd-target-unit-tag it)]
+             [ally-bt (frame-perception-ally-by-tag fp)]
+             [enemy-bt (frame-perception-enemy-by-tag fp)])
+         (or (and (or (not (= tx 0.0)) (not (= ty 0.0)))
+                  (point-in-enemy-th-drill-ban? fp tx ty))
+             (and (> ttag 0)
+                  (let ([res-e (or (and (hash? ally-bt) (hash-ref ally-bt ttag #f))
+                                   (and (hash? enemy-bt) (hash-ref enemy-bt ttag #f)))])
+                    (and res-e
+                         (let-values ([(rx ry rok?) (fp-rec-xy res-e)])
+                           (and rok? (point-in-enemy-th-drill-ban? fp rx ry))))))
+             (and (hash? ally-bt)
+                  (for/or ([wtag (in-list (intent-cmd-unit-tags it))])
+                    (define w-e (hash-ref ally-bt wtag #f))
+                    (and w-e
+                         (let-values ([(wx wy wok?) (fp-rec-xy w-e)])
+                           (and wok? (point-in-enemy-th-drill-ban? fp wx wy))))))))))
 
 (define (effective-intent-locality it)
   (cond
@@ -954,8 +1004,18 @@
          (define-values (ax ay has-xy?)
            (resolve-intent-viewport-anchor fp it cam-x0 cam-y0))
          (if has-xy?
-             (let ([prio (intent-cmd-priority it)])
-               (cons (camera-bid (intent-cmd-squad-or-group-id it)
+             (let* ([prio (intent-cmd-priority it)]
+                    [raw-reg (intent-cmd-squad-or-group-id it)]
+                    [src (intent-cmd-source it)]
+                    [reg (cond
+                           [(eq? src 'macro-warp) 'base-warp]
+                           [(and (eq? raw-reg 'default)
+                                 (memq src
+                                       '(macro-build macro-build-gas macro-addon macro-swap-addon
+                                         macro-ability macro-sat macro-rally)))
+                            'base-macro]
+                           [else raw-reg])])
+               (cons (camera-bid reg
                                  ax ay
                                  (priority->camera-salience prio)
                                  (= prio 0)

@@ -21,23 +21,37 @@
          "../sc2-game-constants.rkt"
          "../perception/frame-perception.rkt"
          "../opponent-world-model.rkt"
+         "../plan/pro-curves.rkt"
          "macro-types.rkt"
          "tech-dag.rkt"
          "resource-ledger.rkt")
 
 (provide (struct-out bo-exec-outcome)
+         BO-HOME-THREAT-VAL-34
+         BO-HOME-THREAT-VAL-18
+         fp-home-threat-values
+         fp-in-progress-th-morph-counts
+         verified-proxy-or-missing-prod?
+         verified-enemy-stopped-expanding?
          update-monotonic-produced-units!
          build-bo-eval-world-and-scouts
          playbook-owns-pre16-supply?
          run-bo-executor!)
 
-(define BO-PROXY-FLOOR-THRESH      0.55) ; pro-data: >= 0.55 OWM proxy posterior triggers anti-proxy branch
-(define BO-EARLY-POOL-MAX-FRAME    3800) ; pro-data: <= 2:50 early Zergling sighting marks early pool
-(define BO-CANNON-RUSH-MAX-FRAME   4500) ; pro-data: <= 3:20 enemy Pylon/Cannon/Bunker near home marks rush
-(define BO-ALLIN-DETECT-MIN-FRAME  3136) ; pro-data: >= 2:20 1-base non-expanding aggression window
-(define BO-LATE-SCOUT-RETIRE-FRAME 3360) ; pro-data: >= 2:30 retire unproduced opening Reaper under attack
-(define BO-BREACH-CONTESTED-RATIO  0.85) ; governor-param: >= 0.85x defender value inside 26t = contested breach
+(define BO-PROXY-FLOOR-THRESH      0.55)  ; pro-data: >= 0.55 OWM proxy posterior triggers anti-proxy branch
+(define BO-EARLY-POOL-MAX-FRAME    3800)  ; pro-data: <= 2:50 early Zergling sighting marks early pool
+(define BO-CANNON-RUSH-MAX-FRAME   4500)  ; pro-data: <= 3:20 enemy Pylon/Cannon/Bunker near home marks rush
+(define BO-ALLIN-DETECT-MIN-FRAME  3136)  ; pro-data: >= 2:20 1-base non-expanding aggression window
+(define BO-EARLY-ATTACK-MAX-FRAME  5376)  ; pro-data: <= 4:00 multi-unit early attack confirmation window
+(define BO-EARLY-ATTACK-MIN-VAL    300.0) ; physics: >= 300.0 visible enemy army value = real multi-unit attack
+(define BO-LATE-SCOUT-RETIRE-FRAME 3360)  ; pro-data: >= 2:30 retire unproduced opening Reaper under attack
+(define BO-BREACH-CONTESTED-RATIO  0.85)  ; governor-param: >= 0.85x defender value inside 26t = contested breach
 (define BO-BREACH-MIN-DEFENDER-VAL 100.0) ; physics: 100.0 (2 Marines / 1 Zealot) minimum defender floor
+(define BO-HOME-THREAT-VAL-34      175.0) ; physics: >= 175.0 enemy combat value within 34t = real home threat
+(define BO-HOME-THREAT-VAL-18      100.0) ; physics: >= 100.0 enemy combat value within 18t = mineral-line poke
+(define BO-HOME-PERIM-34-SQ        1156.0); physics: 34.0t^2 outer home combat-threat radius squared
+(define BO-HOME-PERIM-18-SQ        324.0) ; physics: 18.0t^2 inner mineral-line / TH threat radius squared
+(define BO-PAD-CLEAR-FRESH-FRAMES  1680)  ; physics: 75s fresh pad-clear verification horizon at 22.4 fps
 
 (define BO-BREACH-COMBAT-UNIT-SYMS
   '(marine marauder hellion cyclone siege-tank widow-mine viking-fighter viking
@@ -113,6 +127,196 @@
     [(opponent-world-model? owm) (opponent-world-model-last-summary owm)]
     [else #f]))
 
+(define BO-OBS-PROD-SYMS
+  (hasheq 'barracks #t 'factory #t 'starport #t
+          'gateway #t 'warp-gate #t 'robotics-facility #t 'stargate #t
+          'roach-warren #t 'baneling-nest #t 'hydralisk-den #t 'spire #t 'greater-spire #t))
+
+;; Computes `(values val-34 val-18 sup-34 real-home-threat?)` around owned TownHalls.
+;; Requires real combat threat (`>= 175.0` within 34t, OR `>= 100.0` within 18t, OR worker rush)
+;; so a single scouting worker or lone perimeter poke at 19..38t never triggers rush panic.
+(define (fp-home-threat-values fp)
+  (if (not (frame-perception? fp))
+      (values 0.0 0.0 0.0 #f)
+      (let* ([ts (frame-perception-threat-summary fp)]
+             [worker-rush? (and ts (threat-summary-worker-rush? ts))]
+             [proxy-near? (and ts (threat-summary-proxy? ts))])
+        (if (and (not (fp-enemy-near-th-38? fp))
+                 (not worker-rush?)
+                 (not proxy-near?))
+            (values 0.0 0.0 0.0 #f)
+            (let ([th-pts
+                   (filter-map
+                    (lambda (th)
+                      (and (hash? th)
+                           (real? (hash-ref th 'x #f))
+                           (real? (hash-ref th 'y #f))
+                           (cons (exact->inexact (hash-ref th 'x))
+                                 (exact->inexact (hash-ref th 'y)))))
+                    (frame-perception-ally-ths fp))])
+              (if (null? th-pts)
+                  (values 0.0 0.0 0.0 #f)
+                  (let* ([grid (frame-perception-enemy-all-grid fp)]
+                         [entries (spatial-grid-entries grid)]
+                         [n (spatial-grid-count grid)]
+                         [val-34 (if worker-rush? 250.0 0.0)] ; physics: >= 5 rushing workers >= 250 val
+                         [val-18 0.0]
+                         [sup-34 (if worker-rush? 5.0 0.0)])  ; physics: >= 5 rushing workers >= 5 supply
+                    (for ([i (in-range n)])
+                      (define e (vector-ref entries i))
+                      (define combat-unit? (fp-entry-combat? e))
+                      (define rush-bldg?
+                        (and (fp-entry-bldg? e)
+                             (memq (fp-entry-sym e)
+                                   '(photon-cannon bunker spine-crawler planetary-fortress nydus-canal))))
+                      (when (or combat-unit? rush-bldg?)
+                        (define ex (fp-entry-x e))
+                        (define ey (fp-entry-y e))
+                        (define min-d2
+                          (for/fold ([best +inf.0]) ([pt (in-list th-pts)])
+                            (define dx (- ex (car pt)))
+                            (define dy (- ey (cdr pt)))
+                            (min best (+ (* dx dx) (* dy dy)))))
+                        (when (<= min-d2 BO-HOME-PERIM-34-SQ)
+                          (define v (if rush-bldg?
+                                        (max BO-HOME-THREAT-VAL-34 (fp-entry-val e))
+                                        (fp-entry-val e)))
+                          (define s (if rush-bldg? 3.0 (max 0.5 (fp-entry-sup e)))) ; physics: rush structure ~3 supply equiv
+                          (set! val-34 (+ val-34 v))
+                          (set! sup-34 (+ sup-34 s))
+                          (when (<= min-d2 BO-HOME-PERIM-18-SQ)
+                            (set! val-18 (+ val-18 v))))))
+                    (define real-threat?
+                      (or worker-rush?
+                          (>= val-34 BO-HOME-THREAT-VAL-34)
+                          (>= val-18 BO-HOME-THREAT-VAL-18)))
+                    (values val-34 val-18 sup-34 real-threat?))))))))
+
+;; Scans `(frame-perception-ally-ths fp)` for active TownHall morph orders that retain their
+;; base `unit-type` in live SC2 protobuf until morph completion (`1516 -> orbital-command`,
+;; `1450 -> planetary-fortress`, `1216 -> lair`, `1218 -> hive`).
+(define (fp-in-progress-th-morph-counts fp)
+  (if (not (frame-perception? fp))
+      (hasheq)
+      (let ([acc (make-hasheq)])
+        (for ([th (in-list (frame-perception-ally-ths fp))]
+              #:when (hash? th))
+          (define raw-ty (or (hash-ref th 'type #f) (hash-ref th 'unit-type #f)))
+          (define ords (hash-ref th 'orders #f))
+          (define top-ab
+            (let ([v (hash-ref th 'order-ability-id 0)])
+              (if (real? v) (inexact->exact (truncate v)) 0)))
+          (define aids
+            (let ([from-ords
+                   (if (and (list? ords) (pair? ords))
+                       (for/fold ([ids '()]) ([o (in-list ords)])
+                         (define aid
+                           (cond
+                             [(exact-integer? o) o]
+                             [(hash? o)
+                              (let ([av (hash-ref o 'ability-id (hash-ref o 'ability_id 0))])
+                                (if (real? av) (inexact->exact (truncate av)) 0))]
+                             [else 0]))
+                         (if (> aid 0) (cons aid ids) ids))
+                       '())])
+              (if (> top-ab 0) (cons top-ab from-ords) from-ords)))
+          (define morph-sym
+            (cond
+              [(and (memv 1516 aids) ; physics: 1516 = UpgradeToOrbital
+                    (not (memq raw-ty '(orbital-command orbital-command-flying))))
+               'orbital-command]
+              [(and (memv 1450 aids) ; physics: 1450 = UpgradeToPlanetaryFortress
+                    (not (eq? raw-ty 'planetary-fortress)))
+               'planetary-fortress]
+              [(and (memv 1216 aids) ; physics: 1216 = MorphToLair
+                    (not (memq raw-ty '(lair hive))))
+               'lair]
+              [(and (memv 1218 aids) ; physics: 1218 = MorphToHive
+                    (not (eq? raw-ty 'hive)))
+               'hive]
+              [else #f]))
+          (when morph-sym
+            (hash-set! acc morph-sym (add1 (hash-ref acc morph-sym 0)))))
+        (for/hasheq ([(k v) (in-hash acc)]) (values k v)))))
+
+;; True ONLY on `<= 1` confirmed enemy base with verified physical proxy or scouted empty P/T main:
+;;   1. `(and ts (threat-summary-proxy? ts))`, OR
+;;   2. observed `tracked-enemy-bldg-is-proxy?` (excluding `'pylon` / `'engineering-bay`) in `owm`, OR
+;;   3. `(and (not (eq? enemy-race 'Zerg)) (owm-scouted-enemy-main? owm) (= (owm-home-prod-count owm) 0) (>= frame 1680))`
+(define (verified-proxy-or-missing-prod? owm fp enemy-race frame)
+  (define sum (resolve-owm-summary owm))
+  (define sig (owm-build-control-signals owm))
+  (define ts (and (frame-perception? fp) (frame-perception-threat-summary fp)))
+  (define conf-enemy-bases
+    (max 1
+         (owm-control-signals-confirmed-bases sig)
+         (if sum (opponent-world-summary-confirmed-bases sum) 1)))
+  (and (<= conf-enemy-bases 1)
+       (not (not (or (and ts (threat-summary-proxy? ts))
+                     (and (opponent-world-model? owm)
+                          (for/or ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+                            (and (tracked-enemy-bldg-is-proxy? rec)
+                                 (not (memq (tracked-enemy-bldg-canon-type rec)
+                                            '(pylon engineering-bay))))))
+                     (and (not (eq? enemy-race 'Zerg)) ; physics: Zerg trains from Hatcheries, so 0 Rax/Gate in main is normal
+                          (owm-scouted-enemy-main? owm)
+                          (= (owm-home-prod-count owm) 0)
+                          (>= frame 1680))))))) ; pro-data: >= 1:15 scouted empty P/T main = proxy
+
+;; True ONLY when verified scouting / combat evidence confirms the opponent skipped expanding:
+;;   1. Overdue expansion pad was actually inspected after `nat-pro-frame` / `third-pro-frame`
+;;      and confirmed empty within the last 75s, OR
+;;   2. >= 3 enemy production structures or an offensive proxy structure observed on 1 base, OR
+;;   3. Real multi-unit enemy attack (`visible-army-val >= 300.0`) arrived before 4:00.
+(define (verified-enemy-stopped-expanding? owm fp our-race enemy-race frame)
+  (define sum (resolve-owm-summary owm))
+  (define conf-b
+    (max 1 (if sum (opponent-world-summary-confirmed-bases sum) 1)))
+  (define est-g
+    (max (owm-estimated-enemy-gases owm)
+         (if sum (opponent-world-summary-confirmed-geysers sum) 0)))
+  (void est-g)
+  (define nat-pro-fr (pro-natural-frame enemy-race our-race))
+  (define third-pro-fr (pro-third-frame enemy-race our-race))
+
+  (define pad-inspected-empty?
+    (cond
+      [(opponent-world-model? owm)
+       (define pads (opponent-world-model-pads owm))
+       (define target-label (if (<= conf-b 1) 'enemy-natural 'enemy-third))
+       (define min-clear-fr (if (<= conf-b 1) nat-pro-fr third-pro-fr))
+       (define pad
+         (or (findf (lambda (p) (eq? (pad-belief-entry-label p) target-label)) pads)
+             (and (<= conf-b 1) (>= (length pads) 2) (second pads))))
+       (and pad
+            (eq? (pad-belief-entry-state pad) 'confirmed-empty)
+            (>= (pad-belief-entry-last-cleared-frame pad) min-clear-fr)
+            (<= (- frame (pad-belief-entry-last-cleared-frame pad)) BO-PAD-CLEAR-FRESH-FRAMES))]
+      [(opponent-world-summary? owm)
+       (and (opponent-world-summary-stopped-expanding? owm)
+            (not (opponent-world-summary-unscouted-expansion-ambiguity? owm)))]
+      [else #f]))
+
+  (define obs-prod-cnt
+    (cond
+      [(opponent-world-model? owm)
+       (for/sum ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+         (if (hash-ref BO-OBS-PROD-SYMS (tracked-enemy-bldg-canon-type rec) #f) 1 0))]
+      [sum (opponent-world-summary-production-facility-count sum)]
+      [else 0]))
+
+  (define proxy-bldg-1b?
+    (verified-proxy-or-missing-prod? owm fp enemy-race frame))
+
+  (define early-multi-unit-attack?
+    (and (<= frame BO-EARLY-ATTACK-MAX-FRAME) ; pro-data: <= 4:00 early multi-unit pressure arrival
+         (frame-perception? fp)
+         (>= (fp-enemy-visible-army-val fp) BO-EARLY-ATTACK-MIN-VAL)))
+
+  (not (not (or pad-inspected-empty?
+                (and (<= conf-b 1) (or (>= obs-prod-cnt 3) proxy-bldg-1b?)) ; pro-data: >= 3 1-base prod = all-in
+                early-multi-unit-attack?))))
+
 (define (build-bo-eval-world-and-scouts st input)
   (define race (macro-step-input-race input))
   (define enemy-race (macro-step-input-enemy-race input))
@@ -139,7 +343,18 @@
       [else      (count-equivalent-structures tot 'command-center)]))
 
   ;; Equivalence-augmented building maps so `lair` satisfies `hatchery`, `orbital-command`
-  ;; satisfies `command-center`, and `warp-gate` satisfies `gateway` inside `builds/evaluator.rkt`
+  ;; satisfies `command-center`, and `warp-gate` satisfies `gateway` inside `builds/evaluator.rkt`,
+  ;; including live-SC2 in-progress TownHall morph orders (`1516`/`1450`/`1216`/`1218`) without double-counting.
+  (define fp-th-morphs (fp-in-progress-th-morph-counts fp))
+  (define (uncounted-th-morph msym)
+    (define fp-m (ht-int fp-th-morphs msym 0))
+    (define tot-in-prog (max 0 (- (ht-int tot msym 0) (ht-int rdy msym 0))))
+    (max 0 (- fp-m tot-in-prog)))
+  (define extra-oc   (uncounted-th-morph 'orbital-command))
+  (define extra-pf   (uncounted-th-morph 'planetary-fortress))
+  (define extra-lair (uncounted-th-morph 'lair))
+  (define extra-hive (uncounted-th-morph 'hive))
+
   (define rdy-aug
     (let* ([h0 (if (hash? rdy) rdy (hasheq))]
            [h1 (hash-set h0 'hatchery (count-equivalent-structures h0 'hatchery))]
@@ -149,8 +364,27 @@
            [h5 (hash-set h4 'gateway (count-equivalent-structures h4 'gateway))])
       h5))
   (define tot-aug
-    (let* ([h0 (if (hash? tot) tot (hasheq))]
-           [h1 (hash-set h0 'hatchery (count-equivalent-structures h0 'hatchery))]
+    (let* ([base0 (if (hash? tot) tot (hasheq))]
+           [m1 (if (> (+ extra-oc extra-pf) 0)
+                   (hash-set (hash-set (hash-set base0
+                                                 'orbital-command
+                                                 (+ (ht-int base0 'orbital-command 0) extra-oc))
+                                       'planetary-fortress
+                                       (+ (ht-int base0 'planetary-fortress 0) extra-pf))
+                             'command-center
+                             (max 0 (- (ht-int base0 'command-center 0) extra-oc extra-pf)))
+                   base0)]
+           [m2 (if (> extra-lair 0)
+                   (hash-set (hash-set m1 'lair (+ (ht-int m1 'lair 0) extra-lair))
+                             'hatchery
+                             (max 0 (- (ht-int m1 'hatchery 0) extra-lair)))
+                   m1)]
+           [m3 (if (> extra-hive 0)
+                   (hash-set (hash-set m2 'hive (+ (ht-int m2 'hive 0) extra-hive))
+                             'lair
+                             (max 0 (- (ht-int m2 'lair 0) extra-hive)))
+                   m2)]
+           [h1 (hash-set m3 'hatchery (count-equivalent-structures m3 'hatchery))]
            [h2 (hash-set h1 'lair (count-equivalent-structures h1 'lair))]
            [h3 (hash-set h2 'spire (count-equivalent-structures h2 'spire))]
            [h4 (hash-set h3 'command-center (count-equivalent-structures h3 'command-center))]
@@ -161,6 +395,8 @@
     (and (frame-perception? fp) (fp-enemy-near-th-26? fp)))
   (define near-home-38?
     (and (frame-perception? fp) (fp-enemy-near-th-38? fp)))
+  (define-values (home-val-34 _home-val-18 _home-sup-34 real-home-threat?)
+    (fp-home-threat-values fp))
   (define anchors (macro-step-input-anchors-xy input))
   (define nat-xy (and (hash? anchors) (hash-ref anchors 'natural #f)))
   (define nat-blocked?
@@ -173,7 +409,9 @@
                         frame)
        #t]
       [else #f]))
-  (define nat-safe? (and (not nat-blocked?) (not near-home-26?)))
+  (define nat-safe?
+    (and (not nat-blocked?)
+         (not (and near-home-26? real-home-threat? (>= home-val-34 BO-HOME-THREAT-VAL-34)))))
 
   (define workers
     (+ (macro-step-input-mineral-harvesters input)
@@ -208,14 +446,18 @@
         (and (<= frame BO-EARLY-POOL-MAX-FRAME) ; pro-data: <= 2:50 early pool window
              (or (and (frame-perception? fp) (> (fp-enemy-count fp 'zergling) 0))
                  (and sum (> (ht-int (opponent-world-summary-known-unit-counts sum) 'zergling) 0))))))
+  (define conf-enemy-bases
+    (max 1
+         (owm-control-signals-confirmed-bases sig)
+         (if sum (opponent-world-summary-confirmed-bases sum) 1)))
+  (define verified-1base-ev?
+    (and (<= conf-enemy-bases 1)
+         (verified-enemy-stopped-expanding? owm fp race enemy-race frame)))
+  ;; Gate `proxy-or-missing-prod?` strictly on `<= 1` confirmed enemy base AND verified
+  ;; physical proxy or scouted empty P/T main (never firing on unverified `inferred-proxy-rush-floor`
+  ;; when enemy main is unscouted or when `conf-enemy-bases >= 2`).
   (define proxy-or-missing-prod?
-    (or (and ts (threat-summary-proxy? ts))
-        (>= (owm-inferred-proxy-rush-floor owm) BO-PROXY-FLOOR-THRESH)
-        (>= (owm-control-signals-inferred-proxy-rush-floor sig) BO-PROXY-FLOOR-THRESH)
-        (and (not (eq? enemy-race 'Zerg)) ; physics: Zerg trains from Hatcheries, so 0 Rax/Gate in main is normal
-             (owm-scouted-enemy-main? owm)
-             (= (owm-home-prod-count owm) 0)
-             (>= frame 1568)))) ; pro-data: >= 1:10 scouted empty P/T main = proxy
+    (verified-proxy-or-missing-prod? owm fp enemy-race frame))
   (define cannon-rush?
     (and (<= frame BO-CANNON-RUSH-MAX-FRAME) ; pro-data: <= 3:20 cannon/bunker rush window
          near-home-38?
@@ -227,16 +469,16 @@
                   (or (> (ht-int (opponent-world-summary-known-bldg-counts sum) 'photon-cannon) 0)
                       (> (ht-int (opponent-world-summary-known-bldg-counts sum) 'bunker) 0))))))
   (define one-base-allin?
-    (or (eq? (owm-scenario-anomaly owm race) 'allin-base-deficit)
-        (and (>= frame BO-ALLIN-DETECT-MIN-FRAME) ; pro-data: >= 2:20 1-base pressure check
-             (or (owm-control-signals-stopped-expanding? sig)
-                 (and sum (opponent-world-summary-stopped-expanding? sum)))
-             (<= (owm-estimated-enemy-bases owm) 1))))
+    (and verified-1base-ev?
+         (or (>= frame BO-ALLIN-DETECT-MIN-FRAME) ; pro-data: >= 2:20 verified 1-base non-expanding all-in
+             (eq? (owm-scenario-anomaly owm race) 'allin-base-deficit)
+             (and (frame-perception? fp)
+                  (>= (fp-enemy-visible-army-val fp) BO-EARLY-ATTACK-MIN-VAL)))))
   (define one-base-2gas?
-    (or (owm-enemy-1base-double-gas? owm)
-        (owm-control-signals-enemy-1base-double-gas? sig)
-        (and (<= (owm-estimated-enemy-bases owm) 1)
-             (>= (owm-estimated-enemy-gases owm) 2))))
+    (and (or (owm-enemy-1base-double-gas? owm)
+             (owm-control-signals-enemy-1base-double-gas? sig))
+         (or proxy-or-missing-prod?
+             verified-1base-ev?)))
 
   (define scouts
     (bo-scout-signals
@@ -336,12 +578,14 @@
   (set-macro-engine-state-bo-handoff-active?! st eff-handoff?)
 
   ;; Acute home rush override if playbook lacks explicit reactive branch
+  (define-values (home-val-34 _home-val-18 _home-sup-34 real-home-threat?)
+    (fp-home-threat-values fp))
   (define under-home-pressure?
     (and (frame-perception? fp)
-         (or (fp-enemy-near-th-26? fp)
-             (and (fp-enemy-near-th-38? fp)
-                  (> (fp-enemy-visible-army-val fp)
-                     (max 150.0 (* 1.10 (fp-ally-army-val fp)))))))) ; physics: enemy value exceeds defender value near home
+         real-home-threat?
+         (>= home-val-34 BO-HOME-THREAT-VAL-34)
+         (> home-val-34
+            (max 150.0 (* BO-BREACH-CONTESTED-RATIO (fp-ally-army-val fp)))))) ; physics: real multi-unit home threat exceeds defender floor
   (define eff-forced-posture
     (or (bo-front-result-forced-posture raw-front)
         (cond
@@ -410,10 +654,13 @@
         ;; `refinery`), and when contested/outnumbered inside 26t of our base (`contested-base-breach?`),
         ;; skip non-essential tech/air steps (such as `starport` / `raven`) even on reactive playbooks!
         (define active-base-breach?
-          (and (frame-perception? fp) (fp-enemy-near-th-26? fp)))
+          (and (frame-perception? fp)
+               (fp-enemy-near-th-26? fp)
+               real-home-threat?
+               (>= home-val-34 BO-HOME-THREAT-VAL-34)))
         (define contested-base-breach?
           (and active-base-breach?
-               (>= (fp-enemy-visible-army-val fp)
+               (>= home-val-34
                    (* BO-BREACH-CONTESTED-RATIO
                       (max BO-BREACH-MIN-DEFENDER-VAL (fp-ally-army-val fp))))))
         (define reactive-defense-pb?
@@ -543,12 +790,28 @@
               (define gas-deadlocked-step?
                 (and (> (sc2-tech-node-gas-cost node) (resource-ledger-avail-gas ledger))
                      no-active-gas-harvesters?))
+              ;; Contested-breach Bunker escrow guard (`#15`): commit `bunker` when `>= 100M`
+              ;; is available right now, but skip `ledger-reserve!` when `< 150M` is available
+              ;; and open `barracks`/`factory` slots can immediately train active defenders!
+              (define open-defender-prod-slots?
+                (> (+ (ledger-open-slot-count ledger 'barracks)
+                      (ledger-open-slot-count ledger 'barracks-reactor)
+                      (ledger-open-slot-count ledger 'barracks-techlab)
+                      (ledger-open-slot-count ledger 'factory)
+                      (ledger-open-slot-count ledger 'factory-reactor)
+                      (ledger-open-slot-count ledger 'factory-techlab))
+                   0))
+              (define bunker-breach-skip-reserve?
+                (and contested-base-breach?
+                     (eq? eff-sym 'bunker)
+                     (< (resource-ledger-avail-min ledger) 150) ; physics: < 150M leaves < 50M for Marine after 100M Bunker escrow
+                     open-defender-prod-slots?))
 
               (cond
                 [committed
                  (when (pair? (cdr steps))
                    (loop-steps (cdr steps) blocked-slots))]
-                [gas-deadlocked-step?
+                [(or gas-deadlocked-step? bunker-breach-skip-reserve?)
                  (when (pair? (cdr steps))
                    (loop-steps (cdr steps) blocked-slots))]
                 [else

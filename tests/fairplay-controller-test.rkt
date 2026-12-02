@@ -757,7 +757,688 @@
                                (memv 7001 (sc2-raw-unit-command-unit-tags c))
                                (memv (sc2-raw-unit-command-ability-id c)
                                      '(1342 1343 1344 1345 1346 1348 1351 1352 1353 1354 1356))))
-                        wire-z0l)))))
+                        wire-z0l)))
+
+  (test-case "Wave 2.4 (a): Overdue off-screen base-expand & worker-saturation win 18f home glance <= 4.5s under continuous main-army crisis"
+    (check-equal? BASE-TOUR-INTERVAL-LOOPS 96)
+    (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Protoss)
+                                                  #:initial-cam-x 32.0
+                                                  #:initial-cam-y 32.0))
+    (define fp-mid
+      (build-frame-perception
+       4
+       (append
+        (for/list ([i (in-range 10)])
+          (hash 'id (+ 8101 i) 'type 'stalker 'x 120.0 'y 120.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80))
+        (list (hash 'id 8201 'type 'probe 'x 58.0 'y 48.0 'hp 20 'max-hp 20 'shield 20 'max-shield 20)
+              (hash 'id 8202 'type 'probe 'x 30.0 'y 32.0 'hp 20 'max-hp 20 'shield 20 'max-shield 20)
+              (hash 'id 8203 'type 'probe 'x 31.0 'y 32.0 'hp 20 'max-hp 20 'shield 20 'max-shield 20)))
+       (list (hash 'id 8001 'type 'nexus 'x 32.0 'y 32.0 'hp 1000 'max-hp 1000 'build-progress 1.0)
+             (hash 'id 8002 'type 'nexus 'x 60.0 'y 48.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+       (list (hash 'id 9101 'type 'roach 'x 123.0 'y 120.0 'hp 145 'max-hp 145))
+       '()
+       #:race 'Protoss))
+
+    ;; Continuous distant main-army crisis at (120, 120) across 1,600 frames (~71s)
+    (define expand-placed-frame #f)
+    (define sat-transferred-frame #f)
+    (define glance-jump-frame #f)
+    (define army-return-frame #f)
+    (define recorded '())
+
+    (for ([frame (in-range 4 1604 4)])
+      (define army-crisis-bid
+        (list (make-camera-bid #:region-id 'main-army
+                               #:focus-x 120.0
+                               #:focus-y 120.0
+                               #:salience 0.95
+                               #:urgent-crisis? #t
+                               #:min-dwell-loops 24)))
+      ;; Off-screen 3rd-base Nexus expand at (60, 48) starting at frame 8 until placed
+      (define exp-intents
+        (if (and (>= frame 8) (not expand-placed-frame))
+            (list (make-intent-cmd #:source 'macro-build
+                                   #:priority 1
+                                   #:squad-or-group-id 'base-expand
+                                   #:unit-tags '(8201)
+                                   #:ability-id 880
+                                   #:target-kind 'point
+                                   #:target-x 60.0
+                                   #:target-y 48.0))
+            '()))
+      ;; Off-screen worker saturation transfer (3666) at (32, 32) starting at frame 8 until executed
+      (define sat-dir (sat-directive 'harvest-gather '(8202 8203) 9901 #f 'mineral-balance))
+      (define sat-intents
+        (if (and (>= frame 8) (not sat-transferred-frame))
+            (list (sat-cmd->intent-cmd sat-dir 32.0 32.0 #:base-id 'base-1))
+            '()))
+      ;; Ongoing distant army combat commands (varied target to stay active)
+      (define army-it
+        (make-intent-cmd #:source 'tactical-squad
+                         #:priority 2
+                         #:squad-or-group-id 'main-army
+                         #:unit-tags '(8101 8102 8103 8104 8105 8106 8107 8108)
+                         #:ability-id 23
+                         #:target-kind 'point
+                         #:target-x (+ 120.0 (* 2.5 (modulo (quotient frame 24) 3)))
+                         #:target-y 120.0))
+
+      (define res
+        (step-human-attention-controller!
+         ctrl fp-mid frame
+         (append exp-intents sat-intents (list army-it))
+         army-crisis-bid))
+      (set! recorded (cons (cons frame res) recorded))
+
+      (define wcam (fairplay-step-result-wire-camera-action res))
+      (define fb (fairplay-step-result-feedback res))
+      (define wcmds (fairplay-step-result-wire-unit-commands res))
+
+      ;; On ANY >= 12t jump, 4-frame post-jump visual fixation MUST lock immediately
+      (when (fairplay-camera-move? wcam)
+        (when (and (not glance-jump-frame)
+                   (> frame 4)
+                   (< (fairplay-dist2d (fairplay-camera-move-cam-x wcam)
+                                       (fairplay-camera-move-cam-y wcam)
+                                       60.0 48.0)
+                      2.0))
+          (set! glance-jump-frame frame)
+          ;; Verify brief 18-loop macro glance dwell!
+          (check-equal? (attention-feedback-dwell-remaining-loops fb) 18)
+          (check-false (attention-feedback-fixation-ready? fb)))
+        (when (and glance-jump-frame
+                   (not army-return-frame)
+                   (> frame glance-jump-frame)
+                   (< (fairplay-dist2d (fairplay-camera-move-cam-x wcam)
+                                       (fairplay-camera-move-cam-y wcam)
+                                       120.0 120.0)
+                      2.0))
+          (set! army-return-frame frame)))
+
+      (for ([c (in-list wcmds)])
+        (when (= (fairplay-unit-cmd-ability-id c) 880)
+          (set! expand-placed-frame frame))
+        (when (= (fairplay-unit-cmd-ability-id c) 3666)
+          (set! sat-transferred-frame frame))))
+
+    ;; 1. base-expand won a home glance and executed within <= 4.5s (<= 100 loops from frame 8)
+    (check-true (integer? glance-jump-frame))
+    (check-true (integer? expand-placed-frame))
+    (check-true (<= (- expand-placed-frame 8) 100)
+                (format "Expected base-expand within <= 100 loops (4.5s), got ~a" (- expand-placed-frame 8)))
+    ;; 4-loop fixation lock honored between jump and placement
+    (check-true (>= (- expand-placed-frame glance-jump-frame) 4))
+    ;; Camera returned cleanly to main-army right after >= 18f glance dwell!
+    (check-true (integer? army-return-frame))
+    (check-true (<= 18 (- army-return-frame glance-jump-frame) 24))
+    ;; 2. Next home glance serviced worker-saturation (3666) at base-1 cleanly!
+    (check-true (integer? sat-transferred-frame))
+    (check-true (<= (- sat-transferred-frame army-return-frame) 104))
+    ;; 3. Rolling 60s SPM strictly <= 42 (peak <= 44) and full FP-7 / FP-8a trace audit PASS!
+    (define tel (attention-controller-telemetry ctrl))
+    (check-true (<= (fairplay-telemetry-rolling-60s-spm-peak tel) 42.0))
+    (define trace-evs
+      (controller-step-results->trace-events (reverse recorded) #:initial-cam-xy '(32.0 . 32.0)))
+    (define audit
+      (audit-event-trace-fairplay trace-evs 1600
+                                  #:initial-cam-xy '(32.0 . 32.0)
+                                  #:combat-army-count 10
+                                  #:strict-bot? #t))
+    (check-true (hash-ref (hash-ref audit 'gates) 'FP7_HUMAN_SPM_AND_FIXATION_DWELL))
+    (check-true (hash-ref (hash-ref audit 'gates) 'FP8_VIEWPORT_LOCALITY_AND_BATCHING))
+
+    ;; 4. Active on-screen home-defense crisis is NEVER interrupted by routine worker-saturation/tour!
+    (define ctrl-hd (make-human-attention-controller #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+    (for ([frame (in-range 4 220 4)])
+      (define hd-res
+        (step-human-attention-controller!
+         ctrl-hd #f frame
+         (list (make-intent-cmd #:source 'macro-sat
+                                #:priority 2
+                                #:squad-or-group-id 'base-3
+                                #:unit-tags '(8202 8203)
+                                #:ability-id 3666
+                                #:target-kind 'unit
+                                #:target-x 84.0
+                                #:target-y 48.0
+                                #:target-unit-tag 9901))
+         (list (make-camera-bid #:region-id 'home-defense
+                                #:focus-x 32.0
+                                #:focus-y 32.0
+                                #:salience 0.96
+                                #:urgent-crisis? #t
+                                #:min-dwell-loops 24))))
+      (check-equal? (attention-feedback-cam-x (fairplay-step-result-feedback hd-res)) 32.0)))
+
+  (test-case "Wave 2.4 (b): FP-4 19.0t enemy-TH gather suppression (3666/298) across target, resource & worker with 14.0t own-ready-TH safe zone"
+    ;; 1. All 7 enemy TownHall types block 3666 and 298 at 18.6t (<= 19.0t) when no own ready TH is within 14.0t
+    (for ([eth-sym '(hatchery lair hive nexus command-center orbital-command planetary-fortress)]
+          [ab-id '(3666 298 3666 298 3666 298 3666)])
+      (define fp-eth
+        (build-frame-perception
+         300
+         (list (hash 'id 701 'type 'scv 'x 90.0 'y 140.0))
+         (list (hash 'id 10 'type 'command-center 'x 32.0 'y 32.0 'build-progress 1.0)
+               ;; Own IN-PROGRESS CC at (120, 140) is NOT ready -> must NOT exempt enemy TH!
+               (hash 'id 11 'type 'command-center 'x 120.0 'y 140.0 'build-progress 0.5))
+         '()
+         (list (hash 'id 9500 'type eth-sym 'x 140.0 'y 140.0))
+         #:race 'Terran))
+      (define ctrl-e (make-human-attention-controller #:initial-cam-x 122.0 #:initial-cam-y 140.0))
+      ;; Target at (121.4, 140.0) -> distance 18.6t <= 19.0t from enemy TH at (140, 140)
+      (define r-tgt
+        (step-human-attention-controller!
+         ctrl-e fp-eth 300
+         (list (make-intent-cmd #:source 'macro-sat
+                                #:squad-or-group-id 'base-2
+                                #:unit-tags '(701)
+                                #:ability-id ab-id
+                                #:target-kind 'unit
+                                #:target-x 121.4
+                                #:target-y 140.0
+                                #:target-unit-tag 8999))))
+      (check-null (fairplay-step-result-wire-unit-commands r-tgt)
+                  (format "Expected ~a at 18.6t from ~a to be suppressed" ab-id eth-sym)))
+
+    ;; 2. Target (tx, ty) is safe at (32, 32), BUT target resource unit (8800) is 18.5t from enemy Hatchery
+    (define fp-res-unit
+      (build-frame-perception
+       320
+       (list (hash 'id 702 'type 'scv 'x 32.0 'y 32.0))
+       (list (hash 'id 10 'type 'command-center 'x 32.0 'y 32.0 'build-progress 1.0)
+             (hash 'id 8800 'type 'refinery 'x 121.5 'y 140.0 'build-progress 1.0))
+       '()
+       (list (hash 'id 9501 'type 'hatchery 'x 140.0 'y 140.0))
+       #:race 'Terran))
+    (define ctrl-ru (make-human-attention-controller #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+    (define r-ru
+      (step-human-attention-controller!
+       ctrl-ru fp-res-unit 320
+       (list (make-intent-cmd #:source 'macro-sat
+                              #:squad-or-group-id 'base-1
+                              #:unit-tags '(702)
+                              #:ability-id 3666
+                              #:target-kind 'unit
+                              #:target-x 32.0
+                              #:target-y 32.0
+                              #:target-unit-tag 8800))))
+    (check-null (fairplay-step-result-wire-unit-commands r-ru))
+
+    ;; 3. Target (tx, ty) is safe at home (30, 32), BUT acting worker (703) is 18.5t from enemy Hatchery (not <= 14t of own TH)
+    (define fp-actor
+      (build-frame-perception
+       340
+       (list (hash 'id 703 'type 'scv 'x 121.5 'y 140.0))
+       (list (hash 'id 10 'type 'command-center 'x 32.0 'y 32.0 'build-progress 1.0))
+       '()
+       (list (hash 'id 9502 'type 'hatchery 'x 140.0 'y 140.0))
+       #:race 'Terran))
+    (define ctrl-ac (make-human-attention-controller #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+    (define r-ac
+      (step-human-attention-controller!
+       ctrl-ac fp-actor 340
+       (list (make-intent-cmd #:source 'worker-retreat
+                              #:squad-or-group-id 'base-1
+                              #:unit-tags '(703)
+                              #:ability-id 3666
+                              #:target-kind 'unit
+                              #:target-x 30.0
+                              #:target-y 32.0
+                              #:target-unit-tag 8001))))
+    (check-null (fairplay-step-result-wire-unit-commands r-ac))
+
+    ;; 4. Enemy proxy Hatchery at (47.0, 32.0) (17.0t from patch at (30, 32)), while own READY CC is at (32, 32) (<= 14.0t): ALLOWED!
+    (define fp-own-safe
+      (build-frame-perception
+       360
+       (list (hash 'id 704 'type 'scv 'x 31.0 'y 32.0))
+       (list (hash 'id 10 'type 'command-center 'x 32.0 'y 32.0 'build-progress 1.0))
+       '()
+       (list (hash 'id 9503 'type 'hatchery 'x 47.0 'y 32.0))
+       #:race 'Terran))
+    (define ctrl-safe (make-human-attention-controller #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+    (define r-safe
+      (step-human-attention-controller!
+       ctrl-safe fp-own-safe 360
+       (list (make-intent-cmd #:source 'macro-sat
+                              #:squad-or-group-id 'base-1
+                              #:unit-tags '(704)
+                              #:ability-id 3666
+                              #:target-kind 'unit
+                              #:target-x 30.0
+                              #:target-y 32.0
+                              #:target-unit-tag 8001))))
+    (check-equal? (length (fairplay-step-result-wire-unit-commands r-safe)) 1))
+
+  (test-case "Wave 2.4 (c): FP-8b <= 8.0t straggler coalescing, <= 12% standalone straggler rate-limit, and caster/scout/<4-army exemptions"
+    ;; 1. Small < 4-unit early-game army (3 Marines): 1-unit combat commands pass 100% unimpeded
+    (define fp-small
+      (build-frame-perception
+       200
+       (list (hash 'id 901 'type 'marine 'x 40.0 'y 40.0)
+             (hash 'id 902 'type 'marine 'x 41.0 'y 40.0)
+             (hash 'id 903 'type 'marine 'x 42.0 'y 40.0))
+       '() '() '() #:race 'Terran))
+    (define ctrl-sm (make-human-attention-controller #:initial-cam-x 40.0 #:initial-cam-y 40.0))
+    (define r-sm
+      (step-human-attention-controller!
+       ctrl-sm fp-small 200
+       (list (make-intent-cmd #:source 'tactical-viewport
+                              #:squad-or-group-id 'main-army
+                              #:unit-tags '(901)
+                              #:ability-id 23
+                              #:target-kind 'point
+                              #:target-x 44.0
+                              #:target-y 40.0))))
+    (check-equal? (length (fairplay-step-result-wire-unit-commands r-sm)) 1)
+
+    ;; 2. >= 4 live combat units: caster spells & scouts (1st Reaper, 1st Adept, Oracle, Observer, Overseer) pass unimpeded!
+    (define fp-scouts
+      (build-frame-perception
+       400
+       (list (hash 'id 1101 'type 'stalker 'x 50.0 'y 50.0)
+             (hash 'id 1102 'type 'stalker 'x 51.0 'y 50.0)
+             (hash 'id 1103 'type 'stalker 'x 52.0 'y 50.0)
+             (hash 'id 1104 'type 'stalker 'x 53.0 'y 50.0)
+             (hash 'id 1201 'type 'adept 'x 54.0 'y 50.0)
+             (hash 'id 1202 'type 'oracle 'x 55.0 'y 50.0)
+             (hash 'id 1203 'type 'observer 'x 56.0 'y 50.0)
+             (hash 'id 1204 'type 'high-templar 'x 52.0 'y 51.0))
+       '() '() '() #:race 'Protoss))
+    (define ctrl-sc (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Protoss)
+                                                     #:initial-cam-x 52.0
+                                                     #:initial-cam-y 50.0))
+    (define r-sc
+      (step-human-attention-controller!
+       ctrl-sc fp-scouts 400
+       (list ;; 1st Adept scout Move
+             (make-intent-cmd #:source 'tactical-viewport #:squad-or-group-id 'harass-prong-a
+                              #:unit-tags '(1201) #:ability-id 16 #:target-kind 'point #:target-x 58.0 #:target-y 50.0)
+             ;; Oracle scout Move
+             (make-intent-cmd #:source 'tactical-viewport #:squad-or-group-id 'harass-prong-b
+                              #:unit-tags '(1202) #:ability-id 16 #:target-kind 'point #:target-x 59.0 #:target-y 52.0)
+             ;; Observer detector Move
+             (make-intent-cmd #:source 'tactical-viewport #:squad-or-group-id 'detectors-support
+                              #:unit-tags '(1203) #:ability-id 16 #:target-kind 'point #:target-x 57.0 #:target-y 53.0)
+             ;; Single-caster Psi Storm (1036)
+             (make-intent-cmd #:source 'tactical-viewport #:squad-or-group-id 'main-army
+                              #:unit-tags '(1204) #:ability-id 1036 #:target-kind 'point #:target-x 56.0 #:target-y 50.0)
+             ;; Single-unit Stalker Blink (3687)
+             (make-intent-cmd #:source 'tactical-viewport #:squad-or-group-id 'main-army
+                              #:unit-tags '(1101) #:ability-id 3687 #:target-kind 'point #:target-x 48.0 #:target-y 50.0))))
+    (check-equal? (length (fairplay-step-result-wire-unit-commands r-sc)) 5)
+
+    ;; 3. Same-step <= 8.0t straggler coalescing + heavy lone-straggler spam rate-limited <= 12.0%!
+    (define squad8 '(2101 2102 2103 2104 2105 2106 2107 2108))
+    (define near-strag 2109)
+    (define far-strags '(2110 2111 2112))
+    (define fp-spam
+      (build-frame-perception
+       4
+       (for/list ([t (in-list (append squad8 (list near-strag) far-strags))])
+         (hash 'id t 'type 'marine 'x 96.0 'y 88.0 'hp 45 'max-hp 45))
+       '() '() '() #:race 'Terran))
+    (define ctrl-sp (make-human-attention-controller #:initial-cam-x 96.0 #:initial-cam-y 88.0))
+    (attention-controller-bind-control-group! ctrl-sp 1 squad8)
+    (attention-controller-bind-control-group! ctrl-sp 2 far-strags)
+
+    ;; Verify on first combat step that `near-strag` (targeting 5.0t <= 8.0t from squad8) coalesces into 9-unit batch!
+    (define r-coal
+      (step-human-attention-controller!
+       ctrl-sp fp-spam 4
+       (list (make-intent-cmd #:source 'tactical-viewport
+                              #:squad-or-group-id 'main-army
+                              #:unit-tags squad8
+                              #:ability-id 23
+                              #:target-kind 'point
+                              #:target-x 96.0
+                              #:target-y 88.0)
+             (make-intent-cmd #:source 'tactical-viewport
+                              #:squad-or-group-id 'reinforce-staging
+                              #:unit-tags (list near-strag)
+                              #:ability-id 16
+                              #:target-kind 'point
+                              #:target-x 100.0
+                              #:target-y 91.0))))
+    (define coal-cmds (fairplay-step-result-wire-unit-commands r-coal))
+    (check-equal? (length coal-cmds) 1)
+    (check-equal? (length (fairplay-unit-cmd-unit-tags (car coal-cmds))) 9)
+    (check-true (and (memv near-strag (fairplay-unit-cmd-unit-tags (car coal-cmds))) #t))
+
+    ;; Now flood 2,400 frames of continuous lone-straggler spam (> 8.0t away) alongside periodic squad batches!
+    (define spam-recorded (list (cons 4 r-coal)))
+    (for ([frame (in-range 8 2404 4)])
+      (define squad-intents
+        (if (zero? (modulo frame 28))
+            (list (make-intent-cmd #:source 'tactical-viewport
+                                   #:priority 2
+                                   #:squad-or-group-id 'main-army
+                                   #:unit-tags squad8
+                                   #:ability-id (if (even? (quotient frame 28)) 23 16)
+                                   #:target-kind 'point
+                                   #:target-x (+ 92.0 (* 3.0 (modulo (quotient frame 28) 5)))
+                                   #:target-y (+ 84.0 (* 2.5 (modulo (quotient frame 56) 4)))))
+            '()))
+      ;; Every single step, 3 lone stragglers spam distinct > 8.0t off-squad Move/Patrol/Attack commands!
+      (define straggler-flood
+        (list (make-intent-cmd #:source 'tactical-squad
+                               #:priority 2
+                               #:squad-or-group-id 'strag-a
+                               #:unit-tags '(2110)
+                               #:ability-id 23
+                               #:target-kind 'point
+                               #:target-x (+ 24.0 (* 3.0 (modulo frame 7)))
+                               #:target-y 24.0)
+              (make-intent-cmd #:source 'tactical-squad
+                               #:priority 2
+                               #:squad-or-group-id 'strag-b
+                               #:unit-tags '(2111)
+                               #:ability-id 16
+                               #:target-kind 'point
+                               #:target-x 24.0
+                               #:target-y (+ 140.0 (* 3.0 (modulo frame 5))))
+              (make-intent-cmd #:source 'tactical-squad
+                               #:priority 2
+                               #:squad-or-group-id 'strag-c
+                               #:unit-tags '(2112)
+                               #:ability-id 17
+                               #:target-kind 'point
+                               #:target-x 150.0
+                               #:target-y (+ 24.0 (* 3.0 (modulo frame 9))))))
+      (define rf
+        (step-human-attention-controller!
+         ctrl-sp fp-spam frame
+         (append squad-intents straggler-flood)))
+      (set! spam-recorded (cons (cons frame rf) spam-recorded)))
+
+    (define spam-trace
+      (controller-step-results->trace-events (reverse spam-recorded) #:initial-cam-xy '(96.0 . 88.0)))
+    (define spam-audit
+      (audit-event-trace-fairplay spam-trace 2400
+                                  #:initial-cam-xy '(96.0 . 88.0)
+                                  #:combat-army-count 12
+                                  #:strict-bot? #t))
+    (define spam-metrics (hash-ref spam-audit 'metrics))
+    (check-true (<= (hash-ref spam-metrics 'single_unit_combat_pct) 12.0)
+                (format "Expected single_unit_combat_pct <= 12.0%, got ~a%"
+                        (hash-ref spam-metrics 'single_unit_combat_pct)))
+    (check-true (>= (hash-ref spam-metrics 'avg_combat_batch_tags) 4.0))
+    (check-true (hash-ref spam-audit 'pass)
+                (format "Expected full FP-2..FP-8 audit PASS under straggler spam: ~s" spam-audit)))
+
+  (test-case "Wave 2.4 Pass 2 (1): FP-6 epm-dedup=20, move-alias canonicalization & pinned-border Overlord Move suppression"
+    (define prof (make-pro-fairplay-profile 'Zerg))
+    (check-equal? (fairplay-profile-epm-dedup-loops prof) 20)
+
+    (define ctrl (make-human-attention-controller #:profile prof
+                                                  #:initial-cam-x 140.0
+                                                  #:initial-cam-y 172.0))
+    ;; Overlord 3001 pinned at map edge (140.0, 172.0), receiving oscillating Move (16) / Scan-Move (19)
+    ;; commands across (140.9, 172.0) and (141.9, 172.6) (`round(tx/2)` = 70 vs 71 bucket boundary!)
+    (define fp-ov
+      (build-frame-perception
+       4
+       (list (hash 'id 3001 'type 'overlord 'x 140.0 'y 172.0 'hp 200 'max-hp 200))
+       '() '() '() #:race 'Zerg))
+    (define ov-recorded '())
+    (define emitted-ov-moves 0)
+    (for ([frame (in-range 4 704 4)])
+      (define odd-step? (odd? (quotient frame 4)))
+      (define tx (if odd-step? 141.9 140.9))
+      (define ty (if odd-step? 172.6 172.0))
+      (define ab (if (= (modulo frame 12) 0) 19 16))
+      (define rf
+        (step-human-attention-controller!
+         ctrl fp-ov frame
+         (list (make-intent-cmd #:source 'tactical-viewport
+                                #:priority 2
+                                #:squad-or-group-id 'detectors-support
+                                #:unit-tags '(3001)
+                                #:ability-id ab
+                                #:target-kind 'point
+                                #:target-x tx
+                                #:target-y ty))))
+      (set! emitted-ov-moves (+ emitted-ov-moves (length (fairplay-step-result-wire-unit-commands rf))))
+      (set! ov-recorded (cons (cons frame rf) ov-recorded)))
+
+    ;; Pinned flyer 64-loop backoff + 3.5t Euclidean dedup cuts 175 attempts down to <= 12 spaced moves (> 64f apart)!
+    (check-true (<= emitted-ov-moves 12)
+                (format "Expected <= 12 spaced moves on pinned Overlord, got ~a" emitted-ov-moves))
+    ;; Even if SC2_x64 clamps wire coordinates to (140.0, 172.0), spacing > 64f (> 16f) yields 0.0% dup_spam_pct!
+    (define clamped-evs
+      (for/list ([ev (in-list (controller-step-results->trace-events (reverse ov-recorded)
+                                                                     #:initial-cam-xy '(140.0 . 172.0)))])
+        (if (eq? (fairplay-trace-ev-kind ev) 'cmd)
+            (let ([d (fairplay-trace-ev-data ev)])
+              (fairplay-trace-ev (fairplay-trace-ev-gl ev)
+                                 (fairplay-trace-ev-uid ev)
+                                 'cmd
+                                 (list (list-ref d 0) (list-ref d 1) 140.0 172.0
+                                       (list-ref d 4) (list-ref d 5) 16)))
+            ev)))
+    (define ov-audit
+      (audit-event-trace-fairplay clamped-evs 700
+                                  #:initial-cam-xy '(140.0 . 172.0)
+                                  #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref ov-audit 'metrics) 'dup_spam_pct) 0.0)
+    (check-true (hash-ref (hash-ref ov-audit 'gates) 'FP6_HUMAN_EPM_AND_SPAM_RATIO)))
+
+  (test-case "Wave 2.4 Pass 2 (2): FP-7 perimeter-watch maintains mean_spm >= 7.0 on long 1-surviving-base siege"
+    (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                  #:initial-cam-x 32.0
+                                                  #:initial-cam-y 32.0))
+    ;; Player built 2 bases early (`distinct-player-th-cnt = 2`), lost natural at frame 5400,
+    ;; and sits under a 1-base siege until frame 16128 (12m total)!
+    (define recorded '())
+    (for ([frame (in-range 4 16132 4)])
+      (define th-list
+        (if (< frame 5400)
+            (list (hash 'id 10 'type 'command-center 'x 32.0 'y 32.0 'build-progress 1.0)
+                  (hash 'id 11 'type 'command-center 'x 60.0 'y 48.0 'build-progress 1.0))
+            (list (hash 'id 10 'type 'command-center 'x 32.0 'y 32.0 'build-progress 1.0))))
+      (define fp-siege
+        (build-frame-perception
+         frame
+         (for/list ([i (in-range 6)])
+           (hash 'id (+ 4101 i) 'type 'marine 'x 35.0 'y 35.0 'hp 45 'max-hp 45))
+         th-list
+         (list (hash 'id 9901 'type 'siege-tank-sieged 'x 54.0 'y 54.0 'hp 175 'max-hp 175))
+         '()
+         #:race 'Terran))
+      ;; Continuous home-defense siege bid at surviving main base (32, 32)
+      (define siege-bids
+        (list (make-camera-bid #:region-id 'home-defense
+                               #:focus-x 34.0
+                               #:focus-y 34.0
+                               #:salience 0.92
+                               #:urgent-crisis? #t
+                               #:min-dwell-loops 24)))
+      (define rf (step-human-attention-controller! ctrl fp-siege frame '() siege-bids))
+      (set! recorded (cons (cons frame rf) recorded)))
+
+    (define trace-evs
+      (controller-step-results->trace-events (reverse recorded) #:initial-cam-xy '(32.0 . 32.0)))
+    (define siege-audit
+      (audit-event-trace-fairplay trace-evs 16128
+                                  #:initial-cam-xy '(32.0 . 32.0)
+                                  #:player-th-coords (list (vector 0 16128 32.0 32.0)
+                                                           (vector 800 5400 60.0 48.0))
+                                  #:combat-army-count 6
+                                  #:strict-bot? #t))
+    (define sm (hash-ref siege-audit 'metrics))
+    (check-true (>= (hash-ref sm 'mean_spm) 7.0)
+                (format "Expected mean_spm >= 7.0 on 1-surviving-base siege, got ~a" (hash-ref sm 'mean_spm)))
+    (check-true (<= (hash-ref sm 'mean_spm) 42.0))
+    (check-true (hash-ref (hash-ref siege-audit 'gates) 'FP7_HUMAN_SPM_AND_FIXATION_DWELL)))
+
+  (test-case "Wave 2.4 Pass 2 (3): FP-8b >= 4-tag 2-box wing floor, <= 12.0t 2..3-tag coalescing & >= 4.5 running mean guard"
+    (define all10 '(5101 5102 5103 5104 5105 5106 5107 5108 5109 5110))
+    (define fp-10
+      (build-frame-perception
+       4
+       (for/list ([t (in-list all10)])
+         (hash 'id t 'type 'roach 'x 80.0 'y 80.0 'hp 145 'max-hp 145))
+       '() '() '() #:race 'Zerg))
+    (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Zerg)
+                                                 #:initial-cam-x 80.0
+                                                 #:initial-cam-y 80.0))
+
+    ;; 1. Before any >= 4-tag combat batch is emitted (`emitted-combat-8plus == 0`), a lone 3-tag batch MUST be withheld!
+    (define r-pre
+      (step-human-attention-controller!
+       ctrl fp-10 4
+       (list (make-intent-cmd #:source 'tactical-viewport
+                              #:squad-or-group-id 'harass-prong-a
+                              #:unit-tags '(5108 5109 5110)
+                              #:ability-id 23
+                              #:target-kind 'point
+                              #:target-x 82.0
+                              #:target-y 80.0))))
+    (check-null (fairplay-step-result-wire-unit-commands r-pre))
+
+    ;; 2. 2-box split on 6 units (4 vs 2 with >= 4.5t span) when army >= 8 collapses to 1 single 6-tag batch (no < 4 wing!)
+    (define r-wing
+      (step-human-attention-controller!
+       ctrl fp-10 8
+       (append
+        (for/list ([t '(5101 5102 5103 5104)])
+          (make-intent-cmd #:source 'tactical-viewport
+                           #:squad-or-group-id 'main-army
+                           #:unit-tags (list t)
+                           #:ability-id 23
+                           #:target-kind 'point
+                           #:target-x 77.0
+                           #:target-y 80.0
+                           #:allow-2box-split? #t))
+        (for/list ([t '(5105 5106)])
+          (make-intent-cmd #:source 'tactical-viewport
+                           #:squad-or-group-id 'main-army
+                           #:unit-tags (list t)
+                           #:ability-id 23
+                           #:target-kind 'point
+                           #:target-x 84.0
+                           #:target-y 80.0
+                           #:allow-2box-split? #t)))))
+    (check-equal? (length (fairplay-step-result-wire-unit-commands r-wing)) 1)
+    (check-equal? (length (fairplay-unit-cmd-unit-tags (car (fairplay-step-result-wire-unit-commands r-wing)))) 6)
+
+    ;; 3. Same-step 2-tag + 3-tag combat batches within <= 12.0t coalesce into a single 5-tag batch!
+    (define r-merge23
+      (step-human-attention-controller!
+       ctrl fp-10 36
+       (list (make-intent-cmd #:source 'tactical-viewport
+                              #:squad-or-group-id 'harass-prong-a
+                              #:unit-tags '(5106 5107)
+                              #:ability-id 16
+                              #:target-kind 'point
+                              #:target-x 76.0
+                              #:target-y 76.0)
+             (make-intent-cmd #:source 'tactical-viewport
+                              #:squad-or-group-id 'harass-prong-b
+                              #:unit-tags '(5108 5109 5110)
+                              #:ability-id 16
+                              #:target-kind 'point
+                              #:target-x 85.0
+                              #:target-y 82.0)))) ; dist = sqrt(81+36) = 10.82t <= 12.0t!
+    (check-equal? (length (fairplay-step-result-wire-unit-commands r-merge23)) 1)
+    (check-equal? (length (fairplay-unit-cmd-unit-tags (car (fairplay-step-result-wire-unit-commands r-merge23)))) 5)
+
+    ;; 4. Flood distant (> 12.0t) 2-tag and 3-tag batches every 4 frames alongside occasional 5-tag main-army batches:
+    ;;    running mean combat batch size MUST stay >= 4.3 (>= 4.0 FP-8b gate)!
+    (define sub4-recorded (list (cons 8 r-wing) (cons 36 r-merge23)))
+    (attention-controller-bind-control-group! ctrl 1 '(5101 5102 5103 5104 5105))
+    (attention-controller-bind-control-group! ctrl 2 '(5106 5107))
+    (attention-controller-bind-control-group! ctrl 0 '(5108 5109 5110))
+    (for ([frame (in-range 40 1640 4)])
+      (define main5
+        (if (zero? (modulo frame 64))
+            (list (make-intent-cmd #:source 'tactical-viewport
+                                   #:squad-or-group-id 'main-army
+                                   #:unit-tags '(5101 5102 5103 5104 5105)
+                                   #:ability-id 23
+                                   #:target-kind 'point
+                                   #:target-x (+ 78.0 (* 4.0 (modulo (quotient frame 64) 3)))
+                                   #:target-y 80.0))
+            '()))
+      (define flood23
+        (list (make-intent-cmd #:source 'tactical-squad
+                               #:squad-or-group-id 'harass-prong-a
+                               #:unit-tags '(5106 5107)
+                               #:ability-id 23
+                               #:target-kind 'point
+                               #:target-x (+ 24.0 (* 4.0 (modulo frame 5)))
+                               #:target-y 24.0)
+              (make-intent-cmd #:source 'tactical-squad
+                               #:squad-or-group-id 'harass-prong-b
+                               #:unit-tags '(5108 5109 5110)
+                               #:ability-id 16
+                               #:target-kind 'point
+                               #:target-x 144.0
+                               #:target-y (+ 140.0 (* 4.0 (modulo frame 7))))))
+      (define rf (step-human-attention-controller! ctrl fp-10 frame (append main5 flood23)))
+      (set! sub4-recorded (cons (cons frame rf) sub4-recorded)))
+
+    (define sub4-trace
+      (controller-step-results->trace-events (reverse sub4-recorded) #:initial-cam-xy '(80.0 . 80.0)))
+    (define sub4-audit
+      (audit-event-trace-fairplay sub4-trace 1640
+                                  #:initial-cam-xy '(80.0 . 80.0)
+                                  #:combat-army-count 10
+                                  #:strict-bot? #t))
+    (define m23 (hash-ref sub4-audit 'metrics))
+    (check-true (>= (hash-ref m23 'avg_combat_batch_tags) 4.3)
+                (format "Expected avg_combat_batch_tags >= 4.3 under 2..3-tag flood, got ~a"
+                        (hash-ref m23 'avg_combat_batch_tags)))
+    (check-true (hash-ref (hash-ref sub4-audit 'gates) 'FP8_VIEWPORT_LOCALITY_AND_BATCHING)))
+
+  (test-case "Wave 2.4 Pass 2 (4): Protoss base-warp glances to Main Pylon after >= 48f home-defense dwell and returns cleanly"
+    (define w-ord
+      (macro-order 'warp-in-batch 'stalker 3 'warp-gate 'auto #f '(34.0 . 34.0) 'T1-core 'warp-def))
+    (define w-its
+      (macro-order->intent-cmds w-ord '(6001 6002 6003)
+                                #:warp-points '((34.0 . 34.0) (35.5 . 34.0) (34.0 . 35.5))))
+    (check-equal? (length w-its) 3)
+    (check-true (andmap (lambda (it) (eq? (intent-cmd-squad-or-group-id it) 'base-warp)) w-its))
+
+    ;; Protoss camera is defending Pylon-less 3rd base at (88, 48) (`home-defense`), while WarpGates
+    ;; need Main Pylon at (34, 34) (`macro-warp` -> `'base-warp`, wait >= 60f, hd-dwell >= 48f)!
+    (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Protoss)
+                                                  #:initial-cam-x 88.0
+                                                  #:initial-cam-y 48.0))
+    (define warped-frame #f)
+    (define returned-hd-frame #f)
+    (for ([frame (in-range 4 200 4)])
+      (define cur-w-its (if warped-frame '() w-its))
+      (define hd-bid
+        (list (make-camera-bid #:region-id 'home-defense
+                               #:focus-x 88.0
+                               #:focus-y 48.0
+                               #:salience 0.96
+                               #:urgent-crisis? #t
+                               #:min-dwell-loops 24)))
+      (define res (step-human-attention-controller! ctrl #f frame cur-w-its hd-bid))
+      (define fb (fairplay-step-result-feedback res))
+      ;; During the first < 48 loops of home-defense (frames 4..48), camera MUST remain on (88, 48)!
+      (when (< (- frame 4) 48)
+        (check-equal? (attention-feedback-cam-x fb) 88.0))
+      (when (pair? (fairplay-step-result-wire-unit-commands res))
+        (define cids (map fairplay-unit-cmd-ability-id (fairplay-step-result-wire-unit-commands res)))
+        (when (memv 1414 cids)
+          (set! warped-frame frame)
+          (check-equal? (count (lambda (id) (= id 1414)) cids) 3)))
+      (when (and warped-frame
+                 (not returned-hd-frame)
+                 (> frame warped-frame)
+                 (< (abs (- (attention-feedback-cam-x fb) 88.0)) 1.0))
+        (set! returned-hd-frame frame)))
+
+    ;; Warp-In succeeded shortly after 60f wait (>= 48f hd-dwell + 60f warp wait + 4f fixation = frame 68)!
+    (check-true (integer? warped-frame))
+    (check-true (<= warped-frame 84)
+                (format "Expected Protoss Warp-In during extended home-defense by frame <= 84, got ~a" warped-frame))
+    ;; Camera snapped cleanly back to home-defense at (88, 48) after the 18f Pylon glance!
+    (check-true (integer? returned-hd-frame))
+    (check-true (<= (- returned-hd-frame warped-frame) 24)))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

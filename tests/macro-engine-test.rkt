@@ -24,6 +24,7 @@
          racket/math
          racket/set
          "../builds/schema.rkt"
+         "../builds/registry.rkt"
          "../lib/sc2-game-constants.rkt"
          "../lib/perception/frame-perception.rkt"
          "../lib/opponent-world-model.rkt"
@@ -1400,6 +1401,513 @@
                "sim-04a: Injected escrow bleed rejects trajectory")
   (check-true (> (hms-trajectory-result-escrow-starvation-failures t-bled) 0)
               "sim-04b: Injected escrow bleed records > 0 escrow-starvation-failures"))
+
+;; =============================================================================
+;; 8. Wave 2.4 Canary Postmortem Regression Suite (Tech/Upgrades, Fog All-In, Gate>Gas)
+;; =============================================================================
+(printf "[8/8] Running Wave 2.4 Canary Postmortem regressions (T2/Upg under s-safe, Fog 1-base, Gate-before-Gas)...\n")
+
+;; (a) Zerg reaches Lair + T2 units + +1 upgrades even when `ally-sup < s-safe` with `home-under-attack? = #f`,
+;;     and floating minerals scale production facilities (`0` bank freeze)!
+(let ()
+  ;; Distant enemy army across the map (`x=152, y=152`) -> `believed-army-sup = 54` (`s-safe ~ 33.0`),
+  ;; while Zerg starts with only `ally-sup = 8.0` (`< 0.25 * s-safe`!), `home-under-attack? = #f`.
+  (define st (make-macro-engine-state))
+  (define rdy (make-hasheq (list (cons 'hatchery 3) (cons 'extractor 3)
+                                 (cons 'spawning-pool 1) (cons 'roach-warren 1)
+                                 (cons 'evolution-chamber 1))))
+  (define units (make-hasheq (list (cons 'drone 42) (cons 'queen 3)
+                                   (cons 'roach 4) (cons 'overlord 8))))
+  (define r-upgs (list 'metabolic-boost))
+  (define p-upgs '())
+  (define saw-lair? #f)
+  (define saw-t2-tech? #f)
+  (define saw-t2-unit? #f)
+  (define saw-plus1-upg? #f)
+
+  (for ([step-i (in-range 12)])
+    (define frame (+ 6800 (* step-i 224)))
+    (define fp
+      (build-frame-perception
+       frame
+       (list (mk-fp-unit 11 'roach 52.0 34.0) (mk-fp-unit 12 'roach 53.0 34.0)
+             (mk-fp-unit 13 'roach 54.0 34.0) (mk-fp-unit 14 'roach 55.0 34.0))
+       (list (mk-fp-unit 21 'hatchery 32.0 32.0)
+             (mk-fp-unit 22 'hatchery 52.0 32.0)
+             (mk-fp-unit 23 'hatchery 72.0 32.0))
+       (list (mk-fp-unit 901 'tempest 152.0 152.0 #:flying? #t)
+             (mk-fp-unit 902 'tempest 154.0 152.0 #:flying? #t)
+             (mk-fp-unit 903 'stalker 150.0 150.0))
+       '()
+       #:race 'Zerg #:minerals 340 #:vespene 220 #:supply-used 62 #:supply-cap 92))
+    (define owm-far
+      (mk-owm-summary #:frame frame #:enemy-race 'Protoss
+                      #:confirmed-bases 3 #:confirmed-geysers 5
+                      #:believed-army-sup 54 #:believed-army-val 4200 #:imminent-sup 38
+                      #:req-aa? #t
+                      #:known-units (hasheq 'tempest 4 'stalker 10)))
+    (define cur-drones (hash-ref units 'drone 42))
+    (define out
+      (step-macro-engine!
+       st
+       (mk-step-input #:frame frame #:race 'Zerg #:enemy-race 'Protoss
+                      #:minerals 340 #:gas 220
+                      #:supply-used 62 #:supply-cap 92 #:larva-count 6
+                      #:mineral-harvesters (max 16 (- cur-drones 9)) #:gas-harvesters 9
+                      #:ready-bldgs (for/hasheq ([(k v) (in-hash rdy)]) (values k v))
+                      #:total-bldgs (for/hasheq ([(k v) (in-hash rdy)]) (values k v))
+                      #:units (for/hasheq ([(k v) (in-hash units)]) (values k v))
+                      #:researched-upgrades r-upgs
+                      #:pending-upgrades p-upgs
+                      #:perception fp
+                      #:owm owm-far)))
+    ;; Confirm `ally-sup < s-safe` holds on this step while `posture` is NOT `'defend-rush`
+    (check-true (< 8.0 (macro-step-output-army-safety-floor out))
+                "w24-a1: Distant enemy army sets high s-safe (> ally-sup)")
+    (check-false (eq? (macro-step-output-posture out) 'defend-rush)
+                 "w24-a2: Distant enemy army across map does NOT set defend-rush")
+
+    (for ([o (in-list (macro-step-output-orders out))])
+      (define sym (macro-order-sym o))
+      (define okind (macro-order-kind o))
+      ;; Verify filler combat units never escalate to 'T0-survival when home is safe
+      (when (memq sym '(zergling roach hydralisk corruptor))
+        (check-false (eq? (macro-order-tier o) 'T0-survival)
+                     "w24-a3: Combat units stay at T2-macro when home-under-attack? is #f"))
+      (when (memq okind '(build expand))
+        (hash-update! rdy sym (lambda (c) (+ c (macro-order-count o))) 0))
+      (when (eq? sym 'lair)
+        (set! saw-lair? #t)
+        (hash-set! rdy 'hatchery (max 1 (sub1 (hash-ref rdy 'hatchery 3))))
+        (hash-set! rdy 'lair 1))
+      (when (memq sym '(hydralisk-den spire))
+        (set! saw-t2-tech? #t))
+      (when (memq okind '(train-batch morph-unit-batch))
+        (hash-update! units sym
+                      (lambda (c) (+ c (* (sc2-unit-spawn-count sym) (macro-order-count o))))
+                      0))
+      (when (memq sym '(hydralisk corruptor mutalisk))
+        (set! saw-t2-unit? #t))
+      (when (eq? okind 'research)
+        (set! r-upgs (cons sym r-upgs))
+        (when (memq sym '(zerg-missile-weapons-1 zerg-ground-armor-1 zerg-melee-weapons-1
+                          zerg-flyer-weapons-1 zerg-flyer-armor-1))
+          (set! saw-plus1-upg? #t)))))
+
+  (check-true saw-lair? "w24-a4: Zerg morphs Lair even when ally-sup < s-safe and home is safe")
+  (check-true saw-t2-tech? "w24-a5: Zerg builds Spire / Hydralisk Den vs distant Tempests under s-safe")
+  (check-true saw-t2-unit? "w24-a6: Zerg trains T2 Corruptors / Hydralisks vs distant Tempests under s-safe")
+  (check-true saw-plus1-upg? "w24-a7: Zerg researches +1 weapons/armor even when ally-sup < s-safe")
+
+  ;; Also verify floating 764M 3-base Terran under `ally-sup < s-safe` with `home-under-attack? = #f` scales production!
+  (define st-t (make-macro-engine-state))
+  (define out-t
+    (step-macro-engine!
+     st-t
+     (mk-step-input #:frame 7200 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 764 #:gas 260
+                    #:supply-used 62 #:supply-cap 92
+                    #:mineral-harvesters 36 #:gas-harvesters 8
+                    #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 6 'refinery 4
+                                          'barracks 1 'barracks-techlab 1 'factory 1 'starport 1 'armory 1)
+                    #:units (hasheq 'scv 44 'marine 6 'marauder 2)
+                    #:owm (mk-owm-summary #:frame 7200 #:enemy-race 'Protoss
+                                          #:confirmed-bases 3 #:believed-army-sup 46 #:imminent-sup 32))))
+  (check-true (orders-have-sym? (macro-step-output-orders out-t) 'barracks)
+              "w24-a8: Terran floating 764M below s-safe immediately builds extra Barracks (0 bank freeze)"))
+
+;; (b) Unscouted fog enemy natural at 2:30 (`frame = 3360`) and lone scouting Probe / perimeter Reaper (`37t`)
+;;     do NOT trigger `one-base-allin?`, `one-base-2gas?`, or `'defend-rush`; verified empty natural DOES!
+(let ()
+  ;; Step real OWM where Probe saw enemy PvP main (1 Nexus + 2 Assimilators + 2 Gateways) at 1:10,
+  ;; then left without ever scouting enemy natural (`state = 'unscouted`) through 2:42 (`frame = 3630`).
+  (define owm-fog (make-opponent-world-model 'Protoss))
+  (step-opponent-world-model!
+   owm-fog
+   (hasheq 'frame 1568 'race 'Protoss 'enemy-race 'Protoss
+           'ally-units (list (mk-fp-unit 1 'probe 158.0 158.0))
+           'ally-buildings (list (mk-fp-unit 2 'nexus 32.0 32.0))
+           'enemy-units '()
+           'enemy-buildings (list (mk-fp-unit 901 'nexus 160.0 160.0)
+                                  (mk-fp-unit 902 'assimilator 157.0 160.0)
+                                  (mk-fp-unit 903 'assimilator 160.0 157.0)
+                                  (mk-fp-unit 904 'gateway 154.0 155.0)
+                                  (mk-fp-unit 905 'gateway 151.0 155.0))
+           'base-x 32.0 'base-y 32.0 'natural-x 52.0 'natural-y 32.0
+           'enemy-x 160.0 'enemy-y 160.0 'enemy-expand-x 140.0 'enemy-expand-y 156.0))
+  ;; At 2:30 (`frame = 3360`) and 2:42 (`frame = 3630`), Probe is back home; enemy natural `(140, 156)` is unscouted,
+  ;; plus an enemy scouting Probe at 10t AND a lone perimeter Reaper at 36t (`> 34t` / `< 175` val)!
+  (step-opponent-world-model!
+   owm-fog
+   (hasheq 'frame 3630 'race 'Protoss 'enemy-race 'Protoss
+           'ally-units (list (mk-fp-unit 1 'probe 32.0 32.0)
+                             (mk-fp-unit 3 'stalker 48.0 32.0)
+                             (mk-fp-unit 4 'stalker 49.0 32.0))
+           'ally-buildings (list (mk-fp-unit 2 'nexus 32.0 32.0))
+           'enemy-units (list (mk-fp-unit 910 'probe 40.0 32.0))
+           'enemy-buildings '()
+           'base-x 32.0 'base-y 32.0 'natural-x 52.0 'natural-y 32.0
+           'enemy-x 160.0 'enemy-y 160.0 'enemy-expand-x 140.0 'enemy-expand-y 156.0))
+
+  (define fp-lone-scout
+    (build-frame-perception
+     3630
+     (list (mk-fp-unit 3 'stalker 48.0 32.0) (mk-fp-unit 4 'stalker 49.0 32.0))
+     (list (mk-fp-unit 2 'nexus 32.0 32.0) (mk-fp-unit 5 'gateway 38.0 36.0)
+           (mk-fp-unit 6 'gateway 41.0 36.0) (mk-fp-unit 7 'cybernetics-core 38.0 39.0))
+     (list (mk-fp-unit 910 'probe 40.0 32.0)   ;; scouting worker 8t away
+           (mk-fp-unit 911 'reaper 67.0 32.0)) ;; lone Reaper 35t away
+     '()
+     #:race 'Protoss #:minerals 420 #:vespene 120 #:supply-used 29 #:supply-cap 39))
+
+  (define st-pvp (make-macro-engine-state))
+  (define inp-pvp
+    (mk-step-input #:frame 3630 #:race 'Protoss #:enemy-race 'Protoss
+                   #:minerals 420 #:gas 120
+                   #:supply-used 29 #:supply-cap 39
+                   #:mineral-harvesters 19 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'nexus 1 'pylon 3 'gateway 2 'cybernetics-core 1 'assimilator 2)
+                   #:units (hasheq 'probe 25 'stalker 2 'sentry 1)
+                   #:produced-units (hasheq 'stalker 2 'sentry 1)
+                   #:pending-upgrades '(warp-gate-research)
+                   #:perception fp-lone-scout
+                   #:owm owm-fog))
+  (define-values (_w-fog scouts-fog) (build-bo-eval-world-and-scouts st-pvp inp-pvp))
+  (check-false (bo-scout-signals-enemy-1base-allin? scouts-fog)
+               "w24-b1: Unscouted enemy natural at 2:42 MUST NOT trigger enemy-1base-allin?")
+  (check-false (bo-scout-signals-enemy-1base-double-gas? scouts-fog)
+               "w24-b2: Unscouted enemy natural at 2:42 MUST NOT trigger enemy-1base-double-gas?")
+
+  (define out-pvp (step-macro-engine! st-pvp inp-pvp))
+  (check-equal? (bo-playbook-id (bo-front-result-active-playbook (macro-step-output-bo-front out-pvp)))
+                'PvP-2GATE-EXPAND-BLINK-IMMORTAL
+                "w24-b3: PvP stays on macro playbook instead of falsely branching to PvP-ANTI-1BASE-ALLIN")
+  (check-equal? (macro-step-output-posture out-pvp) 'macro-expand
+                "w24-b4: Lone scouting Probe + 35t Reaper keep posture in macro-expand (never defend-rush)")
+  (check-true (orders-have-sym? (macro-step-output-orders out-pvp) 'nexus)
+              "w24-b5: PvP immediately starts [29 expand] Natural Nexus without 522s delay")
+
+  ;; Also verify 18 army supply vs `bel-enemy-sup = 0` stays in `'macro-expand` (< 28.0 counter-timing floor)
+  (define out-18sup
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 4700 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 300 #:gas 100 #:supply-used 52 #:supply-cap 66
+                    #:mineral-harvesters 30 #:gas-harvesters 4
+                    #:ready-bldgs (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'roach-warren 1 'extractor 2)
+                    #:units (hasheq 'drone 34 'queen 3 'roach 6))))
+  (check-equal? (macro-step-output-posture out-18sup) 'macro-expand
+                "w24-b6: 18 army supply vs unscouted enemy stays in macro-expand (floor raised to 28.0)")
+
+  ;; Positive control: once our scout ACTUALLY inspects enemy natural `(140, 156)` after `nat-pro-frame`
+  ;; (`4400f` > PvP `pro-natural-frame = 4350`) and confirms it empty (`'confirmed-empty`), `enemy-1base-allin?` DOES fire!
+  (step-opponent-world-model!
+   owm-fog
+   (hasheq 'frame 4400 'race 'Protoss 'enemy-race 'Protoss
+           'ally-units (list (mk-fp-unit 99 'adept 140.0 156.0)) ;; directly on enemy natural pad!
+           'ally-buildings (list (mk-fp-unit 2 'nexus 32.0 32.0))
+           'enemy-units '()
+           'enemy-buildings '()
+           'base-x 32.0 'base-y 32.0 'natural-x 52.0 'natural-y 32.0
+           'enemy-x 160.0 'enemy-y 160.0 'enemy-expand-x 140.0 'enemy-expand-y 156.0))
+  (define-values (_w-ver scouts-ver)
+    (build-bo-eval-world-and-scouts
+     (make-macro-engine-state)
+     (struct-copy macro-step-input inp-pvp [frame 4400] [owm owm-fog])))
+  (check-true (bo-scout-signals-enemy-1base-allin? scouts-ver)
+              "w24-b7: Verified empty enemy natural pad past pro-nat timing triggers enemy-1base-allin?"))
+
+;; (c) PvZ starts Gateway strictly before Assimilator (even during Probe walk to natural-wall),
+;;     and Terran starts Natural Command Center < 145s!
+(let ()
+  (define st-pvz (make-macro-engine-state))
+  ;; Tick 1: 16 supply, Pylon ready, 160M, Probe walking to natural-wall (`gateway = 0` in `total-bldgs`)
+  (define out-walk1
+    (step-macro-engine!
+     st-pvz
+     (mk-step-input #:frame 896 #:race 'Protoss #:enemy-race 'Zerg
+                    #:minerals 160 #:gas 0 #:supply-used 16 #:supply-cap 23
+                    #:mineral-harvesters 16 #:gas-harvesters 0
+                    #:ready-bldgs (hasheq 'nexus 1 'pylon 1)
+                    #:total-bldgs (hasheq 'nexus 1 'pylon 1)
+                    #:units (hasheq 'probe 16))))
+  (check-true (orders-have-sym? (macro-step-output-orders out-walk1) 'gateway)
+              "w24-c1: PvZ at 16 supply commits Gateway first")
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-walk1) 'assimilator)
+                   (reservations-have-sym? (macro-step-output-reservations out-walk1) 'assimilator))
+               "w24-c2: PvZ does NOT commit or reserve Assimilator before Gateway is placed")
+
+  ;; Tick 2: Probe still walking to natural-wall (`gateway = 0` in `total-bldgs`), minerals at 95M (>= 75M Assimilator!)
+  (define out-walk2
+    (step-macro-engine!
+     st-pvz
+     (mk-step-input #:frame 940 #:race 'Protoss #:enemy-race 'Zerg
+                    #:minerals 95 #:gas 0 #:supply-used 16 #:supply-cap 23
+                    #:mineral-harvesters 16 #:gas-harvesters 0
+                    #:ready-bldgs (hasheq 'nexus 1 'pylon 1)
+                    #:total-bldgs (hasheq 'nexus 1 'pylon 1)
+                    #:units (hasheq 'probe 16))))
+  (check-false (orders-have-sym? (macro-step-output-orders out-walk2) 'assimilator)
+               "w24-c3: At 95M while Probe walks to wall, Assimilator still waits for @started:gateway")
+
+  ;; Tick 3: Gateway is placed (`gateway = 1` in `total-bldgs`), minerals = 80M -> Assimilator starts!
+  (define out-placed
+    (step-macro-engine!
+     st-pvz
+     (mk-step-input #:frame 1030 #:race 'Protoss #:enemy-race 'Zerg
+                    #:minerals 80 #:gas 0 #:supply-used 16 #:supply-cap 23
+                    #:mineral-harvesters 16 #:gas-harvesters 0
+                    #:ready-bldgs (hasheq 'nexus 1 'pylon 1)
+                    #:total-bldgs (hasheq 'nexus 1 'pylon 1 'gateway 1)
+                    #:units (hasheq 'probe 16))))
+  (check-true (orders-have-sym? (macro-step-output-orders out-placed) 'assimilator)
+              "w24-c4: Once Gateway is started in total-bldgs, Assimilator #1 commits cleanly")
+
+  ;; Verify Terran natural CC starts < 145s across TvZ, TvT, and TvP closed-loop openings
+  (for ([sc (in-list PEACEFUL-PRO-CURVE-SCRIPTS)])
+    (define nat-start-sec #f)
+    (define res-t
+      (run-headless-macro-trajectory
+       'Terran sc
+       #:horizon-frames (SC2-SECONDS->FRAMES 160.0)
+       #:fault-injector
+       (lambda (hst out f)
+         (when (and (not nat-start-sec)
+                    (or (>= (length (hms-state-bases hst)) 2)
+                        (ormap (lambda (o) (eq? (macro-order-kind o) 'expand))
+                               (macro-step-output-orders out))))
+           (set! nat-start-sec (/ (exact->inexact f) SC2-FASTER-FPS))))))
+    (check-true (hms-trajectory-result-passed? res-t)
+                (format "w24-c5: Terran ~a opening trajectory passes" sc))
+    (check-true (and nat-start-sec (< nat-start-sec 145.0))
+                (format "w24-c6: Terran ~a natural CC starts at ~as (< 145s)" sc nat-start-sec))))
+
+;; =============================================================================
+;; 9. Wave 2.4 Surgical Pass 2 Regression Suite (`#199`)
+;; =============================================================================
+
+;; (p2-a) Strict `proxy-or-missing-prod?` gating (`<= 1` base + physical proxy OR scouted empty main >= 1680)
+(let ()
+  ;; 1. Unscouted enemy main (`scouted-enemy-main? = #f`) at 2:35 with early Zergling/1-base inference:
+  ;;    even if `inferred-proxy-rush-floor >= 0.55`, `proxy-or-missing-prod?` MUST stay `#f`!
+  (define owm-unscouted (make-opponent-world-model 'Protoss))
+  (step-opponent-world-model!
+   owm-unscouted
+   (hasheq 'frame 3500 'race 'Terran 'enemy-race 'Protoss
+           'ally-units (list (mk-fp-unit 1 'scv 32.0 32.0))
+           'ally-buildings (list (mk-fp-unit 2 'orbital-command 32.0 32.0))
+           'enemy-units (list (mk-fp-unit 901 'adept 85.0 85.0)
+                              (mk-fp-unit 902 'stalker 86.0 85.0))
+           'enemy-buildings (list (mk-fp-unit 910 'assimilator 156.0 163.0)
+                                  (mk-fp-unit 911 'assimilator 163.0 156.0))
+           'base-x 32.0 'base-y 32.0 'natural-x 52.0 'natural-y 32.0
+           'enemy-x 160.0 'enemy-y 160.0 'enemy-expand-x 140.0 'enemy-expand-y 156.0))
+  (define fp-calm
+    (build-frame-perception
+     3500
+     (list (mk-fp-unit 1 'scv 32.0 32.0))
+     (list (mk-fp-unit 2 'orbital-command 32.0 32.0))
+     '()
+     '()
+     #:race 'Terran #:minerals 410 #:vespene 50 #:supply-used 20 #:supply-cap 23))
+  (check-false (verified-proxy-or-missing-prod? owm-unscouted fp-calm 'Protoss 3500)
+               "w24-p2-1: Unscouted enemy main (only edge Assimilators seen) NEVER fires proxy-or-missing-prod?")
+
+  ;; 2. Actually scouted empty Protoss main at `f = 1750 >= 1680` on 1 base -> `#t`!
+  (define owm-empty-main (make-opponent-world-model 'Protoss))
+  (step-opponent-world-model!
+   owm-empty-main
+   (hasheq 'frame 1750 'race 'Terran 'enemy-race 'Protoss
+           'ally-units (list (mk-fp-unit 10 'reaper 160.0 160.0)) ;; inside enemy main!
+           'ally-buildings (list (mk-fp-unit 2 'command-center 32.0 32.0))
+           'enemy-units '()
+           'enemy-buildings (list (mk-fp-unit 920 'nexus 160.0 160.0)
+                                  (mk-fp-unit 921 'pylon 157.0 157.0)) ;; 0 Gateway/Forge!
+           'base-x 32.0 'base-y 32.0 'natural-x 52.0 'natural-y 32.0
+           'enemy-x 160.0 'enemy-y 160.0 'enemy-expand-x 140.0 'enemy-expand-y 156.0))
+  (check-true (verified-proxy-or-missing-prod? owm-empty-main fp-calm 'Protoss 1750)
+              "w24-p2-2: Scouted empty Protoss main at f=1750 (>=1680) on 1 base fires proxy-or-missing-prod?")
+
+  ;; 3. `#10` (`b=1/2`) regression: once `conf-enemy-bases == 2`, `proxy-or-missing-prod?` MUST be `#f`!
+  (step-opponent-world-model!
+   owm-empty-main
+   (hasheq 'frame 2400 'race 'Terran 'enemy-race 'Protoss
+           'ally-units (list (mk-fp-unit 10 'reaper 140.0 156.0))
+           'ally-buildings (list (mk-fp-unit 2 'orbital-command 32.0 32.0))
+           'enemy-units '()
+           'enemy-buildings (list (mk-fp-unit 922 'nexus 140.0 156.0)) ;; 2nd base confirmed!
+           'base-x 32.0 'base-y 32.0 'natural-x 52.0 'natural-y 32.0
+           'enemy-x 160.0 'enemy-y 160.0 'enemy-expand-x 140.0 'enemy-expand-y 156.0))
+  (check-false (verified-proxy-or-missing-prod? owm-empty-main fp-calm 'Protoss 2400)
+               "w24-p2-3: Confirmed 2nd enemy base (conf-enemy-bases=2) immediately clears proxy-or-missing-prod?"))
+
+;; (p2-b) Live-SC2 `UpgradeToOrbital` (`1516`) detection, TvT Factory-before-CC, & `sav=bunker` breach guard
+(let ()
+  ;; 1. Live-SC2 CC morphing to Orbital (`order-ability-id = 1516`, `type = 'command-center`, `tot['orbital-command'] = 0`)
+  (define morphing-cc
+    (hash-set (hash-set (mk-fp-unit 2 'command-center 32.0 32.0) 'order-ability-id 1516)
+              'orders (list (hasheq 'ability-id 1516))))
+  (define fp-oc-morph
+    (build-frame-perception
+     2016
+     (list (mk-fp-unit 1 'scv 32.0 32.0) (mk-fp-unit 3 'reaper 50.0 50.0))
+     (list morphing-cc
+           (mk-fp-unit 4 'supply-depot 36.0 32.0)
+           (mk-fp-unit 5 'barracks 38.0 34.0)
+           (mk-fp-unit 6 'refinery 30.0 36.0))
+     '()
+     '()
+     #:race 'Terran #:minerals 405 #:vespene 40 #:supply-used 19 #:supply-cap 23))
+  (define st-tvp (make-macro-engine-state))
+  (define inp-tvp-oc
+    (mk-step-input #:frame 2016 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 405 #:gas 40 #:supply-used 19 #:supply-cap 23
+                   #:mineral-harvesters 15 #:gas-harvesters 3
+                   #:ready-bldgs (hasheq 'command-center 1 'supply-depot 1 'barracks 1 'refinery 1)
+                   #:total-bldgs (hasheq 'command-center 1 'supply-depot 1 'barracks 1 'refinery 1)
+                   #:units (hasheq 'scv 18 'reaper 1)
+                   #:perception fp-oc-morph))
+  (define-values (w-oc _sc-oc) (build-bo-eval-world-and-scouts st-tvp inp-tvp-oc))
+  (check-equal? (hash-ref (bo-eval-world-total-buildings w-oc) 'orbital-command 0) 1
+                "w24-p2-4: Live-SC2 CC with order 1516 + matching orders list counts as exactly 1 orbital-command (zero double-count)")
+  (check-equal? (hash-ref (bo-eval-world-total-buildings w-oc) 'command-center 0) 1
+                "w24-p2-5: Parent command-center equivalence stays 1 (not inflated to 2) during 1516 morph")
+  (define out-tvp-oc (step-macro-engine! (make-macro-engine-state) inp-tvp-oc))
+  (check-true (orders-have-sym? (macro-step-output-orders out-tvp-oc) 'command-center)
+              "w24-p2-6: TvP [@started:orbital-command expand] commits Natural CC immediately at 1:30 during 1516 morph")
+
+  ;; Also check no double-count when `tot` ALREADY counted `orbital-command = 1`
+  (define-values (w-oc-dup _sc-oc2)
+    (build-bo-eval-world-and-scouts
+     (make-macro-engine-state)
+     (struct-copy macro-step-input inp-tvp-oc
+                  [total-bldg-counts (hasheq 'command-center 1 'orbital-command 1 'supply-depot 1 'barracks 1 'refinery 1)])))
+  (check-equal? (hash-ref (bo-eval-world-total-buildings w-oc-dup) 'orbital-command 0) 1
+                "w24-p2-7: When tot already includes in-progress orbital-command=1, tot-aug does not double-count to 2")
+
+  ;; 2. Verify TvT orders `[18 factory]` and `[19 refinery #:total 2]` strictly BEFORE `[20 expand]`
+  (define tvt-pb (lookup-playbook-by-id 'TvT-DOUBLE-GAS-111-RAVEN-TANK))
+  (define tvt-step-syms (map bo-step-target-sym (bo-playbook-steps tvt-pb)))
+  (define fac-idx (index-of tvt-step-syms 'factory))
+  (define exp-idx (index-of tvt-step-syms 'command-center))
+  (check-true (and (integer? fac-idx) (integer? exp-idx) (< fac-idx exp-idx))
+              "w24-p2-8: TvT-DOUBLE-GAS-111-RAVEN-TANK places [18 factory] strictly before [20 expand]")
+
+  ;; 3. `#15` Contested base breach `sav=bunker` starvation guard (`< 150M` + open `barracks`/`factory` slots)
+  (define anti-proxy-pb (lookup-playbook-by-id 'TvX-ANTI-PROXY-BUNKER-TANK))
+  (define fp-reaper-breach
+    (build-frame-perception
+     4100
+     (list (mk-fp-unit 1 'scv 32.0 32.0) (mk-fp-unit 2 'marine 34.0 32.0) (mk-fp-unit 3 'marine 34.5 32.5))
+     (list (mk-fp-unit 10 'orbital-command 32.0 32.0)
+           (mk-fp-unit 11 'supply-depot 36.0 32.0)
+           (mk-fp-unit 12 'supply-depot 36.0 34.0)
+           (mk-fp-unit 13 'barracks 38.0 34.0)
+           (mk-fp-unit 14 'refinery 30.0 36.0)
+           (mk-fp-unit 15 'refinery 34.0 36.0))
+     ;; 4 enemy Reapers (`4 * 100 = 400 >= 175` val) right inside our main (`14t` away)!
+     (list (mk-fp-unit 901 'reaper 40.0 32.0)
+           (mk-fp-unit 902 'reaper 40.5 32.5)
+           (mk-fp-unit 903 'reaper 41.0 32.0)
+           (mk-fp-unit 904 'reaper 41.5 32.5))
+     '()
+     #:race 'Terran #:minerals 75 #:vespene 80 #:supply-used 22 #:supply-cap 31))
+  (define st-breach (make-macro-engine-state))
+  (define out-breach-75m
+    (step-macro-engine!
+     st-breach
+     (mk-step-input #:frame 4100 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 75 #:gas 80 #:supply-used 22 #:supply-cap 31
+                    #:mineral-harvesters 14 #:gas-harvesters 4
+                    #:ready-bldgs (hasheq 'orbital-command 1 'supply-depot 2 'barracks 1 'refinery 2)
+                    #:total-bldgs (hasheq 'orbital-command 1 'supply-depot 2 'barracks 1 'refinery 2)
+                    #:units (hasheq 'scv 18 'marine 2)
+                    #:produced-units (hasheq 'marine 4)
+                    #:open-slots (hasheq 'barracks 1 'barracks-naked 1 'townhall-any 1 'worker 14)
+                    #:perception fp-reaper-breach
+                    #:override-playbook anti-proxy-pb)))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-breach-75m) 'bunker)
+               "w24-p2-9: Under contested Reaper breach at 75M (<150M), Bunker does NOT lock mineral escrow")
+  (check-true (orders-have-sym? (macro-step-output-orders out-breach-75m) 'marine)
+              "w24-p2-10: Freed 75M immediately trains an active Marine defender from open Barracks"))
+
+;; (p2-c) `#17` Anti-Air Starvation Fix Under `imminent-home-danger?` / `'defend-rush` (`Tempests` vs Zerg)
+(let ()
+  ;; 6 enemy Tempests (`6 * 425 = 2550` air val) inside `22t` of Natural Hatchery (`52, 32`) -> `'defend-rush`!
+  (define fp-tempests
+    (build-frame-perception
+     14000
+     (list (mk-fp-unit 1 'drone 32.0 32.0) (mk-fp-unit 2 'queen 52.0 33.0))
+     (list (mk-fp-unit 10 'lair 32.0 32.0)
+           (mk-fp-unit 11 'hatchery 52.0 32.0)
+           (mk-fp-unit 12 'hatchery 32.0 56.0)
+           (mk-fp-unit 13 'spawning-pool 35.0 30.0)
+           (mk-fp-unit 14 'spire 29.0 30.0)
+           (mk-fp-unit 15 'hydralisk-den 30.0 28.0))
+     (for/list ([i (in-range 6)])
+       (mk-fp-unit (+ 950 i) 'tempest (+ 68.0 (* 0.5 i)) 34.0)) ;; 16..18t from Natural Hatchery!
+     '()
+     #:race 'Zerg #:minerals 300 #:vespene 436 #:supply-used 90 #:supply-cap 130))
+  ;; Even with stale ground units in OWM (`10` Stalkers + `6` Tempests), visible enemy force is 100% Tempests
+  (define owm-skytoss
+    (mk-owm-summary #:frame 14000 #:enemy-race 'Protoss
+                    #:confirmed-bases 3 #:believed-army-sup 50 #:imminent-sup 42
+                    #:req-aa? #t
+                    #:known-units (hasheq 'tempest 6 'stalker 8 'zealot 6)))
+
+  ;; 1. At `300M / 436G` with `4` Larvae: morphs `corruptor` / `hydralisk` and ZERO `zergling`!
+  (define out-300m
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 14000 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 300 #:gas 436 #:supply-used 90 #:supply-cap 130
+                    #:larva-count 4 #:mineral-harvesters 44 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'lair 1 'hatchery 2 'spawning-pool 1 'spire 1
+                                          'hydralisk-den 1 'extractor 4 'spore-crawler 4)
+                    #:units (hasheq 'drone 56 'queen 3 'overlord 14 'zergling 10)
+                    #:perception fp-tempests
+                    #:owm owm-skytoss)))
+  (check-equal? (macro-step-output-posture out-300m) 'defend-rush
+                "w24-p2-11: 6 Tempests within 18t trigger defend-rush posture")
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-300m) 'corruptor)
+                  (orders-have-sym? (macro-step-output-orders out-300m) 'hydralisk))
+              "w24-p2-12: At 300M/436G under defend-rush, Zerg immediately morphs Corruptor/Hydralisk")
+  (check-false (orders-have-sym? (macro-step-output-orders out-300m) 'zergling)
+               "w24-p2-13: Zerg commits ZERO ground-only Zerglings underneath 6 Tempests")
+
+  ;; 2. At `75M / 436G` with `3` Larvae: reserves `corruptor` at `'T1-core` and commits ZERO `zergling`!
+  (define out-75m
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 14020 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 75 #:gas 436 #:supply-used 90 #:supply-cap 130
+                    #:larva-count 3 #:mineral-harvesters 44 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'lair 1 'hatchery 2 'spawning-pool 1 'spire 1
+                                          'hydralisk-den 1 'extractor 4 'spore-crawler 4)
+                    #:units (hasheq 'drone 56 'queen 3 'overlord 14 'zergling 10)
+                    #:perception fp-tempests
+                    #:owm owm-skytoss)))
+  (check-true (or (reservations-have-sym? (macro-step-output-reservations out-75m) 'corruptor)
+                  (reservations-have-sym? (macro-step-output-reservations out-75m) 'hydralisk))
+              "w24-p2-14: At 75M/436G under defend-rush, Zerg reserves 1 Corruptor/Hydralisk instead of Zeno-draining 50M")
+  (check-false (orders-have-sym? (macro-step-output-orders out-75m) 'zergling)
+               "w24-p2-15: At 75M/436G under defend-rush, Zergling does NOT eat the 75M needed for Corruptor")
+
+  ;; 3. Pre-Spire Zerg under `'defend-rush` vs Tempests (`lair` ready, `spire = 0`, `250M / 250G`):
+  ;;    still unlocks `'spire` at `'T1-core` even while `imminent-home-danger? = #t`!
+  (define out-prespire
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 11000 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 250 #:gas 250 #:supply-used 74 #:supply-cap 106
+                    #:larva-count 3 #:mineral-harvesters 38 #:gas-harvesters 8
+                    #:ready-bldgs (hasheq 'lair 1 'hatchery 2 'spawning-pool 1 'extractor 3 'spore-crawler 4)
+                    #:units (hasheq 'drone 46 'queen 3 'overlord 12)
+                    #:perception fp-tempests
+                    #:owm owm-skytoss)))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-prespire) 'spire)
+                  (reservations-have-sym? (macro-step-output-reservations out-prespire) 'spire))
+              "w24-p2-16: Core anti-air Spire stays unlocked at T1-core even under imminent-home-danger?"))
 
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)

@@ -608,6 +608,258 @@
     (when (memq (tactical-command-batch-kind b) '(batch-move batch-attack-pos batch-attack-unit))
       (check-true (>= (length (tactical-command-batch-unit-tags b)) 4)))))
 
+(test-case "Wave-24 Smoking Gun #1: endgame-sweep-go? stays #f under fog-of-war until enemy main & confirmed bases are cleared"
+  (define reg (make-squad-registry))
+  (define owm (make-opponent-world-model 'Terran))
+  (define home-ths
+    (list (mk-bldg 5001 'hatchery 32.5 32.5)
+          (mk-bldg 5002 'hatchery 52.0 32.0)))
+  ;; 7 Roaches (14 supply) at natural front while enemy main (160, 160) is unseen in fog-of-war
+  (define roaches-7
+    (for/list ([i (in-range 7)])
+      (mk-unit (+ 5101 i) 'roach (+ 56.0 (* 0.5 i)) 36.0)))
+  (define intent
+    (make-default-macro-tactical-intent
+     #:posture 'counter-timing
+     #:timing-attack-ready? #t
+     #:primary-objective-xy (cons 160.0 160.0)
+     #:defend-bases-xy '((32.5 . 32.5) (52.0 . 32.0))))
+  ;; Step across minute 3:30 (f=4704), 4:10 (f=5600, +896f > 672f timeout), and 6:30 (f=8736 >= 8064f):
+  ;; enemy main (160, 160) has NOT been visited, so endgame-sweep-go? MUST stay #f and squad MUST NOT commit!
+  (for ([fr (in-list '(4704 5600 8736))])
+    (step-opponent-world-model!
+     owm
+     (hasheq 'frame fr 'race 'Zerg 'enemy-race 'Terran
+             'ally-units roaches-7 'ally-buildings home-ths
+             'enemy-units '() 'enemy-buildings '()
+             'base-x 32.5 'base-y 32.5 'natural-x 52.0 'natural-y 32.0
+             'enemy-x 160.0 'enemy-y 160.0))
+    (define fp (build-frame-perception fr roaches-7 home-ths '() '()
+                                       #:supply-used 44.0 #:supply-cap 66.0 #:race 'Zerg))
+    (step-squad-registry! reg fp owm intent)
+    (define main-sq (hash-ref (squad-registry-squads reg) 'main-army))
+    (check-not-equal? (squad-record-state main-sq) 'commit
+                      (format "Premature endgame-sweep commit at frame ~a with unvisited fog enemy main!" fr))
+    ;; Staging anchor must hold near natural pocket, NOT march across map to enemy main
+    (check-true (< (squad-record-anchor-x main-sq) 85.0)))
+
+  ;; Once army physically reaches and clears enemy main (160, 160) with 0 enemy structures/units left,
+  ;; endgame-sweep-go? unlocks cleanly and commits to sweep hidden expansions!
+  (define roaches-at-enemy-main
+    (for/list ([i (in-range 8)])
+      (mk-unit (+ 5101 i) 'roach (+ 157.0 (* 0.4 i)) 158.0)))
+  (step-opponent-world-model!
+   owm
+   (hasheq 'frame 9500 'race 'Zerg 'enemy-race 'Terran
+           'ally-units roaches-at-enemy-main 'ally-buildings home-ths
+           'enemy-units '() 'enemy-buildings '()
+           'base-x 32.5 'base-y 32.5 'natural-x 52.0 'natural-y 32.0
+           'enemy-x 160.0 'enemy-y 160.0))
+  (define fp-cleared (build-frame-perception 9500 roaches-at-enemy-main home-ths '() '()
+                                             #:supply-used 48.0 #:supply-cap 66.0 #:race 'Zerg))
+  (step-squad-registry! reg fp-cleared owm intent)
+  (define main-sq-cleared (hash-ref (squad-registry-squads reg) 'main-army))
+  (check-equal? (squad-record-state main-sq-cleared) 'commit))
+
+(test-case "Wave-24 Smoking Gun #2a: Fast main-army compositions obey unseen-caution? anti-drip-feed until cohesive >=26 sup & >=1.10x parity"
+  (define home-ths
+    (list (mk-bldg 6001 'nexus 32.5 32.5)
+          (mk-bldg 6002 'nexus 52.0 32.0)))
+  (define intent
+    (make-default-macro-tactical-intent
+     #:posture 'counter-timing
+     #:timing-attack-ready? #t
+     #:primary-objective-xy (cons 160.0 160.0)
+     #:defend-bases-xy '((32.5 . 32.5) (52.0 . 32.0))
+     #:harass-enabled? #f))
+  ;; Construct OWM summary with 4,200 believed enemy army value in fog
+  (define high-fog-owm
+    (opponent-world-summary
+     9000 'Terran 2 4 2 44 0 #f #f #f #f
+     9000 3000 1800 1200 800 0 0
+     36.0 3200.0 1000.0 400.0 48.0 4200.0 20.0 5 #f #f #f #f #f 0 0
+     (hasheq) (hasheq 'orbital-command 2 'barracks 4)))
+
+  ;; 1. 8 Blink Stalkers (16 sup, 1400 val vs 4200 fog) MUST hold at stage-anchor (NOT march deep!)
+  (define reg-blink (make-squad-registry))
+  (define blink-8
+    (for/list ([i (in-range 8)])
+      (mk-unit (+ 6101 i) 'stalker (+ 56.0 (* 0.4 i)) 36.0)))
+  (for ([f (in-list '(9000 9040))])
+    (define fp-bl (build-frame-perception f blink-8 home-ths '() '()
+                                          #:supply-used 60.0 #:supply-cap 86.0 #:race 'Protoss))
+    (step-squad-registry! reg-blink fp-bl high-fog-owm intent #:ally-upgrades '(blink)))
+  (define sq-bl (hash-ref (squad-registry-squads reg-blink) 'main-army))
+  (check-not-equal? (squad-record-state sq-bl) 'commit)
+  (check-true (< (squad-record-anchor-x sq-bl) 85.0))
+
+  ;; 2. 28 Speedlings + 6 Banelings (17 sup, 1150 val vs 4200 fog) MUST hold at stage-anchor
+  (define reg-ling (make-squad-registry))
+  (define ling-bane
+    (append (for/list ([i (in-range 28)])
+              (mk-unit (+ 6201 i) 'zergling (+ 56.0 (* 0.25 i)) 36.0))
+            (for/list ([i (in-range 6)])
+              (mk-unit (+ 6241 i) 'baneling (+ 56.0 (* 0.4 i)) 37.0))))
+  (for ([f (in-list '(9000 9040))])
+    (define fp-lb (build-frame-perception f ling-bane home-ths '() '()
+                                          #:supply-used 62.0 #:supply-cap 86.0 #:race 'Zerg))
+    (step-squad-registry! reg-ling fp-lb high-fog-owm intent #:ally-upgrades '(metabolic-boost centrifugal-hooks)))
+  (define sq-lb (hash-ref (squad-registry-squads reg-ling) 'main-army))
+  (check-not-equal? (squad-record-state sq-lb) 'commit)
+  (check-true (< (squad-record-anchor-x sq-lb) 85.0))
+
+  ;; 3. Cohesive >=26 sup & >=1.10x parity Blink-Immortal-Archon army (4,900 val >= 1.10 * 4,200) commits cleanly!
+  (define massed-protoss
+    (append (for/list ([i (in-range 12)])
+              (mk-unit (+ 6301 i) 'stalker (+ 56.0 (* 0.4 i)) 36.0))
+            (for/list ([i (in-range 4)])
+              (mk-unit (+ 6321 i) 'immortal (+ 57.0 (* 0.6 i)) 35.0))
+            (for/list ([i (in-range 3)])
+              (mk-unit (+ 6331 i) 'archon (+ 58.0 (* 0.8 i)) 37.0))))
+  (for ([f (in-list '(9080 9120))])
+    (define fp-mass (build-frame-perception f massed-protoss home-ths '() '()
+                                            #:supply-used 110.0 #:supply-cap 134.0 #:race 'Protoss))
+    (step-squad-registry! reg-blink fp-mass high-fog-owm intent #:ally-upgrades '(blink)))
+  (check-equal? (squad-record-state (hash-ref (squad-registry-squads reg-blink) 'main-army)) 'commit))
+
+(test-case "Wave-24 Smoking Gun #2b: Outnumbered & fog-overhang deep-zone contact transitions commit -> retreat within <=8f dwell"
+  (define reg (make-squad-registry))
+  (define home-ths
+    (list (mk-bldg 7001 'nexus 32.5 32.5)
+          (mk-bldg 7002 'nexus 52.0 32.0)))
+  (define intent
+    (make-default-macro-tactical-intent
+     #:posture 'counter-timing
+     #:timing-attack-ready? #t
+     #:primary-objective-xy (cons 160.0 160.0)
+     #:defend-bases-xy '((32.5 . 32.5) (52.0 . 32.0))))
+  ;; Seed main-army in 'commit at frame 10000 in deep-enemy-zone (132, 132)
+  (define stalkers-8
+    (for/list ([i (in-range 8)])
+      (mk-unit (+ 7101 i) 'stalker (+ 132.0 (* 0.4 i)) 132.0)))
+  (for ([u (in-list stalkers-8)])
+    (hash-set! (squad-registry-tag-owner reg) (hash-ref u 'id) 'main-army)
+    (hash-set! (squad-registry-tag-assigned-frame reg) (hash-ref u 'id) 9800))
+  (define main-sq (hash-ref (squad-registry-squads reg) 'main-army))
+  (set-squad-record-state! main-sq 'commit)
+  (set-squad-record-state-entered-frame! main-sq 10000)
+
+  ;; Subcase A: Edge-of-fog contact with 2 front Marines (100 vis-val) in front of 6,000 believed fog army!
+  ;; Overhang = 100 + 0.5*(6000 - 100) = 3050 > 2.0 * 1400 -> must transition to 'retreat at frame 10008 (dwell=8 <= 8f)!
+  (define front-screen (list (mk-unit 7901 'marine 138.0 132.0)
+                             (mk-unit 7902 'marine 138.5 132.5)))
+  (define fog-6k-owm
+    (opponent-world-summary
+     10008 'Terran 3 6 3 56 0 #f #f #f #f
+     12000 4500 2200 1500 1000 0 0
+     60.0 6000.0 800.0 300.0 60.0 6000.0 30.0 6 #f #f #f #f #f 0 0
+     (hasheq 'marine 2) (hasheq 'orbital-command 3)))
+  (define fp-overhang
+    (build-frame-perception 10008 stalkers-8 home-ths front-screen '()
+                            #:supply-used 60.0 #:supply-cap 90.0 #:race 'Protoss))
+  (step-squad-registry! reg fp-overhang fog-6k-owm intent #:ally-upgrades '(blink))
+  (check-equal? (squad-record-state main-sq) 'retreat)
+  (check-equal? (sim-verdict-recommended-action (squad-record-verdict main-sq)) 'retreat)
+
+  ;; Subcase B: Heavily losing local combat-sim trade (< 0.65x) in deep-enemy-zone -> retreats within 8 frames!
+  (set-squad-record-state! main-sq 'commit)
+  (set-squad-record-state-entered-frame! main-sq 10100)
+  (define heavy-marauders
+    (for/list ([i (in-range 14)])
+      (mk-unit (+ 7920 i) 'marauder (+ 137.5 (* 0.35 i)) 132.0)))
+  (define fp-losing
+    (build-frame-perception 10108 stalkers-8 home-ths heavy-marauders '()
+                            #:supply-used 60.0 #:supply-cap 90.0 #:race 'Protoss))
+  (step-squad-registry! reg fp-losing #f intent #:ally-upgrades '(blink))
+  (check-equal? (squad-record-state main-sq) 'retreat))
+
+(test-case "Wave-24 Item 3: Nearest visible structure priority (#15), <=26t Reaper home intercept (#14/#16), & zero 1-unit straggler spam (FP-8b)"
+  ;; 1. Visible enemy structures (supply-depot-lowered, barracks) targeted nearest-first & committed when enemy THs are cleared
+  (define reg-s (make-squad-registry))
+  (define owm-s (make-opponent-world-model 'Terran))
+  (define home-t (list (mk-bldg 8001 'orbital-command 32.5 32.5)
+                       (mk-bldg 8002 'orbital-command 52.0 32.0)))
+  (define bio-army
+    (append (for/list ([i (in-range 12)])
+              (mk-unit (+ 8101 i) 'marine (+ 110.0 (* 0.4 i)) 110.0))
+            (for/list ([i (in-range 4)])
+              (mk-unit (+ 8121 i) 'marauder (+ 111.0 (* 0.5 i)) 111.0))
+            ;; Viking at cleared enemy main (160, 160) confirms enemy main TownHall is gone
+            (list (mk-unit 8131 'viking 160.0 160.0 #:z 10.0))))
+  ;; Put distant barracks first in list (155, 35) and nearby supply-depot-lowered second (118, 114)
+  (define rem-bldgs
+    (list (mk-bldg 8801 'barracks 155.0 35.0)
+          (mk-bldg 8802 'supply-depot-lowered 118.0 114.0)))
+  (step-opponent-world-model!
+   owm-s
+   (hasheq 'frame 16000 'race 'Terran 'enemy-race 'Terran
+           'ally-units bio-army 'ally-buildings home-t
+           'enemy-units '() 'enemy-buildings rem-bldgs
+           'base-x 32.5 'base-y 32.5 'natural-x 52.0 'natural-y 32.0
+           'enemy-x 160.0 'enemy-y 160.0))
+  (define fp-s (build-frame-perception 16000 bio-army home-t '() rem-bldgs
+                                       #:supply-used 90.0 #:supply-cap 130.0 #:race 'Terran))
+  (define intent-s
+    (make-default-macro-tactical-intent
+     #:posture 'macro-expand
+     #:primary-objective-xy (cons 160.0 160.0)
+     #:defend-bases-xy '((32.5 . 32.5) (52.0 . 32.0))))
+  (step-squad-registry! reg-s fp-s owm-s intent-s)
+  (define main-sq-s (hash-ref (squad-registry-squads reg-s) 'main-army))
+  (check-equal? (squad-record-state main-sq-s) 'commit)
+  ;; Objective must be the NEAREST visible structure (118, 114), NOT vec[0] (155, 35) or sweep corner!
+  (check-true (< (abs (- (squad-record-objective-x main-sq-s) 118.0)) 1.0))
+  (check-true (< (abs (- (squad-record-objective-y main-sq-s) 114.0)) 1.0))
+
+  ;; 2. Cliff-jumping Reaper at 24.0t from main CC is prioritized ahead of a scouting Probe at 34.0t and intercepted immediately
+  (define reg-r (make-squad-registry))
+  (define home-defs
+    (for/list ([i (in-range 4)])
+      (mk-unit (+ 8201 i) 'marine (+ 45.0 (* 0.4 i)) 33.0)))
+  (define probe-and-reaper
+    (list (mk-unit 8901 'probe 65.0 34.0)   ;; 13t from natural, harmless worker first in list
+          (mk-unit 8902 'reaper 22.0 11.5))) ;; 23.5t <= 26t from main (32.5, 32.5), cliff-jumping raider!
+  (define fp-r (build-frame-perception 3200 home-defs home-t probe-and-reaper '()
+                                       #:supply-used 24.0 #:supply-cap 38.0 #:race 'Terran))
+  (step-squad-registry! reg-r fp-r #f intent-s)
+  (define hd-sq (hash-ref (squad-registry-squads reg-r) 'home-defense))
+  (check-equal? (squad-record-state hd-sq) 'commit)
+  (check-true (< (abs (- (squad-record-objective-x hd-sq) 22.0)) 1.0))
+  (check-true (< (abs (- (squad-record-objective-y hd-sq) 11.5)) 1.0))
+
+  ;; 3. FP-8b Straggler Hold: 10 Marines off-screen at (100,100) + 1 reinforce-staging Marine at (40,34)
+  ;;    + 1 trailing main-army straggler at (42,34) inside home camera viewport -> 0 single-unit Move/Attack batches!
+  (define eng-fp8 (make-tactics-engine-state))
+  (define reg-fp8 (tactics-engine-state-registry eng-fp8))
+  (define front-10
+    (for/list ([i (in-range 10)])
+      (mk-unit (+ 8301 i) 'marine (+ 100.0 (* 0.4 i)) 100.0)))
+  (define home-straggler (mk-unit 8391 'marine 42.0 34.0))
+  (define newly-spawned  (mk-unit 8392 'marine 40.0 34.0))
+  (for ([u (in-list (cons home-straggler front-10))])
+    (hash-set! (squad-registry-tag-owner reg-fp8) (hash-ref u 'id) 'main-army)
+    (hash-set! (squad-registry-tag-assigned-frame reg-fp8) (hash-ref u 'id) 100))
+  (define fp-fp8
+    (build-frame-perception 500 (append front-10 (list home-straggler newly-spawned)) home-t
+                            (list (mk-unit 8950 'roach 108.0 100.0)) '()
+                            #:supply-used 36.0 #:supply-cap 54.0 #:race 'Terran))
+  ;; Camera is fixated at home (41, 34) seeing ONLY the 1 trailing main-army straggler and 1 reinforce-staging unit!
+  (define bud-fp8
+    (make-default-fairplay-tactical-budget
+     #:frame 500 #:cam-x 41.0 #:cam-y 34.0 #:camera-fixated? #t
+     #:focused-squad-id #f #:max-onscreen-batches 4 #:max-offscreen-batches 2))
+  (define res-fp8 (step-tactics-engine! eng-fp8 fp-fp8 #f intent-s bud-fp8 (make-order-ledger)))
+  (define batches-fp8 (tactics-step-result-command-batches res-fp8))
+  (for ([b (in-list batches-fp8)])
+    (when (memq (tactical-command-batch-kind b) '(batch-move batch-attack-pos batch-attack-unit))
+      (check-true (> (length (tactical-command-batch-unit-tags b)) 1)
+                  (format "Emitted forbidden 1-unit Move/Attack straggler batch: ~v" b))))
+  ;; Furthermore, the 11-unit main-army STILL received its cohesive control-group batch off-screen!
+  (check-true (ormap (lambda (b)
+                       (and (eq? (tactical-command-batch-squad-id b) 'main-army)
+                            (= (length (tactical-command-batch-unit-tags b)) 11)))
+                     batches-fp8)))
+
 ))
 
 (define failures (run-tests tactics-wave21-suite))

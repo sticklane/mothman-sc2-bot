@@ -510,7 +510,28 @@
                  (values ee sc)
                  (values best-entry best-score))])]))]))
 
-(define (step-offscreen-squad! sq sv fp budget oledger rem-offscreen)
+(define (unit-caster-or-scout-exempt? u sid)
+  (or (memq sid '(detectors-support harass-prong-a harass-prong-b))
+      (memq (uh-sym u)
+            '(high-templar sentry oracle viper infestor infestor-burrowed
+              ghost raven overseer overseer-siege-mode observer observer-siege-mode
+              medivac warp-prism warp-prism-phasing overlord-transport
+              disruptor swarm-host swarm-host-mp swarm-host-burrowed
+              queen siege-tank-sieged))))
+
+(define (straggler-batch-suppressed? fp sid kind tags total-combat-cnt)
+  (and (>= total-combat-cnt 4) ; pro-data: >=4 total combat units activates FP-8b straggler hold
+       (memq sid '(reinforce-staging main-army))
+       (memq kind '(batch-move batch-attack-pos batch-attack-unit))
+       (cond
+         [(eq? sid 'reinforce-staging)
+          (< (length tags) 4)] ; pro-data: <4 newly spawned units hold at rally until >=4 cohort forms
+         [else
+          (and (= (length tags) 1)
+               (let ([u0 (and fp (fp-ally-unit-by-tag fp (car tags)))])
+                 (and u0 (not (unit-caster-or-scout-exempt? u0 sid)))))])))
+
+(define (step-offscreen-squad! sq sv fp budget oledger rem-offscreen [total-combat-cnt 0])
   (define frame (fairplay-tactical-budget-frame budget))
   (define sid (squad-view-id sv))
   (define tags
@@ -527,6 +548,9 @@
   (cond
     [(or (<= rem-offscreen 0)
          (null? tags)
+         (and (>= total-combat-cnt 4) ; pro-data: >=4 total combat units holds <4 reinforcement at rally
+              (eq? sid 'reinforce-staging)
+              (< (length tags) 4)) ; pro-data: wait for >=4 reinforcement cohort or convoy merge
          (< (- frame (squad-record-last-offscreen-frame sq))
             eff-cadence))
      '()]
@@ -547,8 +571,14 @@
                      (squad-record-last-offscreen-x sq)
                      (squad-record-last-offscreen-y sq))
              OFFSCREEN-MINIMAP-GRID-TILES))
+     (define idle-in-commit?
+       (and (eq? st 'commit)
+            fp
+            (>= (for/sum ([t (in-list tags)])
+                  (if (unit-busy-in-fp? fp t) 0 1))
+                (max 1 (quotient (length tags) 2))))) ; governor-param: >=50% idle off-screen commit quorum reissues
      (cond
-       [(not (or state-just-changed? moved-enough?)) '()]
+       [(not (or state-just-changed? moved-enough? idle-in-commit?)) '()]
        [else
         (define v (squad-record-verdict sq))
         (define all-unarmed-transports?
@@ -571,14 +601,16 @@
           (tactical-command-batch sid 'control-group #f
                                   kind ab-sym tags 0 qx qy #f))
         (cond
-          [(batch-redundant-in-ledger? oledger fp batch frame) '()]
+          [(or (straggler-batch-suppressed? fp sid kind tags total-combat-cnt)
+               (batch-redundant-in-ledger? oledger fp batch frame))
+           '()]
           [else
            (set-squad-record-last-offscreen-frame! sq frame)
            (set-squad-record-last-offscreen-x! sq qx)
            (set-squad-record-last-offscreen-y! sq qy)
            (list batch)])])]))
 
-(define (step-onscreen-squad! sq sv fp budget oledger acted-tags effects rem-onscreen)
+(define (step-onscreen-squad! sq sv fp budget oledger acted-tags effects rem-onscreen [total-combat-cnt 0])
   (define frame (fairplay-tactical-budget-frame budget))
   (define sid (squad-view-id sv))
   (define st (squad-view-state sv))
@@ -622,6 +654,9 @@
 
   (cond
     [(or (null? vis-units)
+         (and (>= total-combat-cnt 4) ; pro-data: >=4 total combat units suppresses <4 reinforcement micro
+              (eq? sid 'reinforce-staging)
+              (< (length vis-units) 4)) ; pro-data: let <4 newly spawned units hold at rally
          (not (fairplay-tactical-budget-camera-fixated? budget))
          (<= rem-onscreen 0)
          (not beat-ready?))
@@ -632,10 +667,12 @@
      (define local-acted (make-hasheqv))
 
      (define (try-emit! b)
+       (define btags (tactical-command-batch-unit-tags b))
        (when (and (> rem 0)
-                  (pair? (tactical-command-batch-unit-tags b))
+                  (pair? btags)
+                  (not (straggler-batch-suppressed? fp sid (tactical-command-batch-kind b) btags total-combat-cnt))
                   (not (batch-redundant-in-ledger? oledger fp b frame)))
-         (for ([t (in-list (tactical-command-batch-unit-tags b))])
+         (for ([t (in-list btags)])
            (hash-set! local-acted t #t))
          (set! batches-rev (cons b batches-rev))
          (set! rem (- rem 1))))
@@ -1132,16 +1169,29 @@
              (emit-stutter-engage! rem-units)]
             [else
              ;; Any unit already within weapon range + 2.0t fights via two-cohort stutter-step (never walks with weapons off)
-             (define engaged-in-stage '())
-             (define reposition-units '())
+             (define raw-engaged-in-stage '())
+             (define raw-reposition-units '())
              (for ([u (in-list rem-units)])
                (define rng (unit-max-range u))
                (define-values (ux uy) (uh-xy u scx scy))
                (if (for/or ([ee (in-list enemy-entries)] #:when (not (fp-entry-bldg? ee)))
                      (fl<= (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee))
                            (fl+ rng 2.0))) ; physics: weapon range + 2.0t active fire envelope
-                   (set! engaged-in-stage (cons u engaged-in-stage))
-                   (set! reposition-units (cons u reposition-units))))
+                   (set! raw-engaged-in-stage (cons u raw-engaged-in-stage))
+                   (set! raw-reposition-units (cons u raw-reposition-units))))
+             ;; FP-8b Cohort Rule in stage: avoid peeling 1..3 edge units away from a >=4-unit squad
+             (define-values (engaged-in-stage reposition-units)
+               (cond
+                 [(or (< (length rem-units) 4) ; pro-data: <4-unit small skirmish keeps natural split
+                      (null? raw-engaged-in-stage)
+                      (null? raw-reposition-units)
+                      (and (>= (length raw-engaged-in-stage) 4)
+                           (>= (length raw-reposition-units) 4)))
+                  (values raw-engaged-in-stage raw-reposition-units)]
+                 [(>= (* 2 (length raw-engaged-in-stage)) (length rem-units))
+                  (values rem-units '())]
+                 [else
+                  (values '() rem-units)]))
              (when (pair? engaged-in-stage)
                (emit-stutter-engage! engaged-in-stage))
              (when (and (> rem 0) (pair? reposition-units))
@@ -1207,20 +1257,48 @@
       (and (eq? (squad-view-id sv) 'detectors-support) sv)))
   (define det-tags
     (if det-view (squad-view-unit-tags det-view) '()))
+  (define total-combat-cnt
+    (for/sum ([sv (in-list squad-views)]
+              #:when (not (eq? (squad-view-id sv) 'detectors-support)))
+      (length (squad-view-unit-tags sv))))
 
-  ;; Determine which single combat squad (if any) has units inside the active viewport
+  (define (squad-qualifies-onscreen? sv)
+    (define sid (squad-view-id sv))
+    (define stags (squad-view-unit-tags sv))
+    (define cx0 (squad-view-centroid-x sv))
+    (define cy0 (squad-view-centroid-y sv))
+    (define vis-u
+      (for/fold ([acc '()]) ([t (in-list stags)])
+        (define u (fp-ally-unit-by-tag fp t))
+        (if (and u (let-values ([(ux uy) (uh-xy u cx0 cy0)])
+                     (point-in-budget-viewport? budget ux uy)))
+            (cons u acc)
+            acc)))
+    (define on-cnt (length vis-u))
+    (cond
+      [(zero? on-cnt) #f]
+      [(< total-combat-cnt 4) #t] ; pro-data: <4 total combat units permits small early-game micro
+      [(and (eq? sid 'reinforce-staging) (< (length stags) 4)) #f] ; pro-data: <4 reinforcement holds at rally
+      [(and (eq? sid 'main-army)
+            (= on-cnt 1)
+            (> (length stags) 1)
+            (not (unit-caster-or-scout-exempt? (car vis-u) sid)))
+       #f]
+      [else #t]))
+
+  ;; Determine which single combat squad (if any) has a valid cohort inside the active viewport
   (define active-onscreen-sid
     (or (and focus-hint
              (for/or ([sv (in-list squad-views)])
                (and (eq? (squad-view-id sv) focus-hint)
                     (not (eq? focus-hint 'detectors-support))
-                    (squad-has-onscreen-unit? fp sv budget)
+                    (squad-qualifies-onscreen? sv)
                     focus-hint)))
         (for/or ([sv (in-list squad-views)])
           (define sid (squad-view-id sv))
           (and (not (eq? sid 'detectors-support))
                (pair? (squad-view-unit-tags sv))
-               (squad-has-onscreen-unit? fp sv budget)
+               (squad-qualifies-onscreen? sv)
                sid))))
 
   (define all-batches '())
@@ -1258,7 +1336,7 @@
       (set! all-batches (append all-batches ab-batches))
       (when (> rem-on 0)
         (define m-batches
-          (step-onscreen-squad! sq sv fp budget oledger acted-tags effects rem-on))
+          (step-onscreen-squad! sq sv fp budget oledger acted-tags effects rem-on total-combat-cnt))
         (set! rem-on (- rem-on (length m-batches)))
         (set! all-batches (append all-batches m-batches)))))
 
@@ -1298,7 +1376,7 @@
         (define sq (hash-ref (squad-registry-squads reg) sid))
         (define off-b
           (step-offscreen-squad! sq (struct-copy squad-view sv [unit-tags unacted-tags])
-                                 fp budget oledger rem-off))
+                                 fp budget oledger rem-off total-combat-cnt))
         (set! rem-off (- rem-off (length off-b)))
         (set! all-batches (append all-batches off-b)))))
 

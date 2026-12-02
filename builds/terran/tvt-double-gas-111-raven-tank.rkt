@@ -9,15 +9,15 @@
 
   #:steps
   ([14  supply-depot #:placement main]
+   [15  refinery]                                     ; 0:28 Gas-First Refinery #1 for fast 1:47 Factory
    [16  barracks]                                     ; 0:41 Barracks #1
-   [16  refinery]                                     ; 0:44 Refinery #1
    [@rax reaper]
    [@rax orbital-command]                             ; 1:28 Orbital Command #1
-   [19  expand]                                       ; 1:42 Natural Command Center (#2)
-   [20  factory]                                      ; 1:52 Fast Factory
-   [20  refinery #:total 2]                           ; 1:55 Refinery #2 for Factory + Starport
+   [18  factory #:pull-off-gas 3]                     ; 1:47 Fast Factory before CC (TvT Reaper safety)
+   [19  expand]                                       ; 1:54 Natural Command Center (#2 < 116.6s)
+   [20  refinery #:total 2]                           ; 1:59 Refinery #2 (completes 2:20 before Factory @ 2:23!)
    [22  supply-depot]
-   [@fac factory-techlab]
+   [@fac factory-techlab #:resaturate-gas #t]
    [@fac starport]                                    ; 2:45 1-1-1 Starport
    [@factory-techlab siege-tank]                      ; 3:05 Defensive Siege Tank #1
    [@starport viking-fighter]                         ; 3:10 Air control Viking #1

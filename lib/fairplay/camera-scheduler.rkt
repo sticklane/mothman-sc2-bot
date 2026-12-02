@@ -32,12 +32,47 @@
          camera-scheduler-spm-peak
          camera-scheduler-mark-base-visited!
          synthesize-base-tour-bids
-         step-camera-scheduler!)
+         step-camera-scheduler!
+         BASE-TOUR-INTERVAL-LOOPS
+         OVERDUE-WARP-WAIT-LOOPS
+         OVERDUE-MACRO-WAIT-LOOPS
+         OVERDUE-MACRO-GLANCE-DWELL-LOOPS
+         OVERDUE-MACRO-MAX-SPM)
 
-(define BASE-TOUR-INTERVAL-LOOPS 135) ; pro-data: ~6.0s periodic human base macro glance cadence
+(define BASE-TOUR-INTERVAL-LOOPS 96) ; pro-data: ~4.3s periodic human base macro glance cadence
 (define BASE-TOUR-BASE-SALIENCE 0.36) ; governor-param: baseline salience for due macro base tour
+(define OVERDUE-WARP-WAIT-LOOPS 60) ; pro-data: ~2.7s max off-screen Protoss Warp-In wait before Pylon glance
+(define OVERDUE-MACRO-WAIT-LOOPS 80) ; pro-data: ~3.6s max off-screen macro/saturation wait before home glance
+(define OVERDUE-MACRO-GLANCE-DWELL-LOOPS 18) ; pro-data: 0.80s brief human macro/saturation glance dwell
+(define OVERDUE-MACRO-GLANCE-CD-LOOPS 80) ; governor-param: ~3.6s min interval between crisis-interrupting macro glances
+(define OVERDUE-MACRO-MAX-SPM 36.0) ; governor-param: require <= 36.0 rolling SPM headroom for macro glance
+(define OVERDUE-MACRO-SALIENCE-FLOOR 1.08) ; governor-param: beats on-screen P0/P1 distant army + 0.08 hysteresis
+(define HOME-DEFENSE-ACTIVE-SALIENCE 0.75) ; governor-param: active on-screen home-defense salience floor
+(define HOME-DEFENSE-GLANCE-ALLOW-LOOPS 48) ; pro-data: 2.14s active home-defense dwell before brief Warp/Build glance
+(define PERIMETER-WATCH-MIN-FRAME 5376) ; pro-data: >= 4.0m match duration before 1-base perimeter scout checks
+(define PERIMETER-WATCH-INTERVAL-LOOPS 160) ; pro-data: ~7.1s (~8.4 SPM) routine 1-base perimeter check interval
+(define PERIMETER-WATCH-FORCE-LOOPS 224) ; governor-param: ~10.0s max 0-jump siege lock before brief perimeter glance
+(define PERIMETER-WATCH-MAX-SPM 12.0) ; governor-param: only emit perimeter-watch when rolling 60s SPM < 12.0
+(define PERIMETER-WATCH-STEP-TILES 18.0) ; physics: >= 12.0t camera shift toward map center (72, 72)
+(define PERIMETER-WATCH-DWELL-LOOPS 24) ; pro-data: 1.07s perimeter scout dwell
+(define PERIMETER-WATCH-SALIENCE 0.94) ; governor-param: beats non-crisis 1-base staging salience + hysteresis
+(define MAP-CENTER-COORD 72.0) ; physics: canonical mid-map reference coordinate
+(define PERIMETER-COORD-MIN 20.0) ; physics: safe camera margin inside map bounds
+(define PERIMETER-COORD-MAX 140.0) ; physics: safe camera margin inside map bounds
+(define SNAPSHOT-GAP-RESET-LOOPS 64) ; physics: > 64f step jump marks synthetic scenario/snapshot teleport
 (define LOCAL-PAN-MIN-DIST 4.5) ; physics: ignore sub-4.5t jitter when target is already centered
 (define SWITCH-HYSTERESIS-MARGIN 0.08) ; governor-param: salience margin required to leave active screen
+
+(define (home-macro-or-base-region? reg)
+  (and (symbol? reg)
+       (or (memq reg '(base-warp base-expand base-build base-build-gas base-macro
+                       cg-macro-prod unbound-macro-sync))
+           (let ([s (symbol->string reg)])
+             (and (>= (string-length s) 5) ; governor-param: "base-" region prefix length
+                  (string=? (substring s 0 5) "base-"))))))
+
+(define (urgent-infra-or-warp-region? reg)
+  (and (memq reg '(base-warp base-expand base-build base-build-gas)) #t))
 
 (struct camera-scheduler
   (cam-x
@@ -46,9 +81,14 @@
    last-jump-frame
    dwell-until-frame
    last-crisis-override-frame
+   last-macro-glance-frame
    last-pan-frame
+   home-defense-since-frame
+   continuous-since-frame
+   last-step-frame
    spm-jump-frames
    base-last-visited-ht
+   base-xy-ht
    offscreen-wait-since-ht
    total-emitted-cam-moves
    rolling-60s-spm-peak
@@ -66,8 +106,13 @@
    -100 ; physics: initialized fixated on starting main base at frame 0
    0
    -1000 ; governor-param: crisis override ready at match start
+   -1000 ; governor-param: macro glance ready at match start
    -100 ; physics: local pan ready at match start
+   -1 ; governor-param: not in home-defense at match start
+   0
+   -1
    '()
+   (make-hasheq)
    (make-hasheq)
    (make-hasheq)
    0
@@ -85,9 +130,14 @@
   (set-camera-scheduler-last-jump-frame! sched -100) ; physics: fixated at frame 0
   (set-camera-scheduler-dwell-until-frame! sched 0)
   (set-camera-scheduler-last-crisis-override-frame! sched -1000) ; governor-param: reset cd
+  (set-camera-scheduler-last-macro-glance-frame! sched -1000) ; governor-param: reset macro glance cd
   (set-camera-scheduler-last-pan-frame! sched -100) ; physics: reset pan cd
+  (set-camera-scheduler-home-defense-since-frame! sched -1) ; governor-param: reset home-defense timer
+  (set-camera-scheduler-continuous-since-frame! sched 0)
+  (set-camera-scheduler-last-step-frame! sched -1)
   (set-camera-scheduler-spm-jump-frames! sched '())
   (hash-clear! (camera-scheduler-base-last-visited-ht sched))
+  (hash-clear! (camera-scheduler-base-xy-ht sched))
   (hash-clear! (camera-scheduler-offscreen-wait-since-ht sched))
   (set-camera-scheduler-total-emitted-cam-moves! sched 0)
   (set-camera-scheduler-rolling-60s-spm-peak! sched 0.0)
@@ -122,48 +172,137 @@
 (define (camera-scheduler-mark-base-visited! sched base-id frame)
   (hash-set! (camera-scheduler-base-last-visited-ht sched) base-id frame))
 
+(define (mark-bases-in-viewport-visited! sched cx cy frame)
+  (define visited-ht (camera-scheduler-base-last-visited-ht sched))
+  (for ([(bsym bpt) (in-hash (camera-scheduler-base-xy-ht sched))])
+    (when (in-fairplay-viewport? cx cy (car bpt) (cdr bpt))
+      (hash-set! visited-ht bsym frame))))
+
 ;; Generates low-priority human base-check camera bids for owned TownHalls that
-;; have not been looked at in >= BASE-TOUR-INTERVAL-LOOPS (~6.0s).
+;; have not been looked at in >= BASE-TOUR-INTERVAL-LOOPS (~4.3s).
 (define (synthesize-base-tour-bids sched base-id-xy-list frame routine-dwell)
   (define visited-ht (camera-scheduler-base-last-visited-ht sched))
-  (for/fold ([acc '()]) ([entry (in-list base-id-xy-list)])
-    (define bid-sym (car entry))
-    (define bx (cadr entry))
-    (define by (cddr entry))
-    (cond
-      [(in-fairplay-viewport? (camera-scheduler-cam-x sched)
-                              (camera-scheduler-cam-y sched)
-                              bx by)
-       (hash-set! visited-ht bid-sym frame)
-       acc]
-      [else
-       (define last-v (hash-ref visited-ht bid-sym -1000)) ; pro-data: unvisited base sentinel
-       (define age (- frame last-v))
-       (if (>= age BASE-TOUR-INTERVAL-LOOPS) ; pro-data: base due for macro/saturation glance
-           (let ([age-bonus (min 0.25 (* 0.0008 (exact->inexact (- age BASE-TOUR-INTERVAL-LOOPS))))]) ; governor-param: starvation boost
-             (cons (camera-bid bid-sym
-                               (exact->inexact bx)
-                               (exact->inexact by)
-                               (+ BASE-TOUR-BASE-SALIENCE age-bonus)
-                               #f
-                               routine-dwell)
-                   acc))
-           acc)])))
+  (define xy-ht (camera-scheduler-base-xy-ht sched))
+  (define live-syms (make-hasheq))
+  (define bids
+    (for/fold ([acc '()]) ([entry (in-list base-id-xy-list)])
+      (define bid-sym (car entry))
+      (define bx (exact->inexact (cadr entry)))
+      (define by (exact->inexact (cddr entry)))
+      (hash-set! live-syms bid-sym #t)
+      (hash-set! xy-ht bid-sym (cons bx by))
+      (cond
+        [(in-fairplay-viewport? (camera-scheduler-cam-x sched)
+                                (camera-scheduler-cam-y sched)
+                                bx by)
+         (hash-set! visited-ht bid-sym frame)
+         acc]
+        [else
+         (define last-v (hash-ref! visited-ht bid-sym (lambda () frame)))
+         (define age (max 0 (- frame last-v)))
+         (if (>= age BASE-TOUR-INTERVAL-LOOPS) ; pro-data: base due for macro/saturation glance
+             (let ([age-bonus (min 0.25 (* 0.0008 (exact->inexact (- age BASE-TOUR-INTERVAL-LOOPS))))]) ; governor-param: starvation boost
+               (cons (camera-bid bid-sym
+                                 bx
+                                 by
+                                 (+ BASE-TOUR-BASE-SALIENCE age-bonus)
+                                 #f
+                                 routine-dwell)
+                     acc))
+             acc)])))
+  ;; Prune destroyed TownHalls so 1-surviving-base sieges accurately reflect <= 1 live base
+  (for ([k (in-list (hash-keys xy-ht))])
+    (unless (hash-has-key? live-syms k)
+      (hash-remove! xy-ht k)
+      (hash-remove! visited-ht k)))
+  bids)
+
+;; Synthesizes a 18.0t perimeter scout bid toward (72, 72) when frame >= 5376,
+;; > 160 loops elapsed since the last >= 12.0t jump, and rolling 60s SPM < 12.0
+;; (prevents sub-6.0 SPM camera freeze during long 1-surviving-base sieges).
+(define (maybe-synthesize-perimeter-watch-bid sched frame spm-now)
+  (define eff-last-jump
+    (max (camera-scheduler-last-jump-frame sched)
+         (camera-scheduler-continuous-since-frame sched)))
+  (define dt-no-jump (- frame eff-last-jump))
+  (cond
+    [(and (>= frame PERIMETER-WATCH-MIN-FRAME)
+          (> dt-no-jump PERIMETER-WATCH-INTERVAL-LOOPS)
+          (< spm-now PERIMETER-WATCH-MAX-SPM))
+     (define cx (camera-scheduler-cam-x sched))
+     (define cy (camera-scheduler-cam-y sched))
+     (define-values (tx0 ty0)
+       (if (>= (fairplay-dist2d cx cy MAP-CENTER-COORD MAP-CENTER-COORD) 14.0) ; physics: >= 14t clear of center
+           (values MAP-CENTER-COORD MAP-CENTER-COORD)
+           (let ([bpts (hash-values (camera-scheduler-base-xy-ht sched))])
+             (if (and (pair? bpts)
+                      (>= (fairplay-dist2d cx cy (caar bpts) (cdar bpts)) 14.0)) ; physics: >= 14t clear of base
+                 (values (caar bpts) (cdar bpts))
+                 (values 32.0 32.0))))) ; physics: fallback spawn corner reference
+     (define dx (- tx0 cx))
+     (define dy (- ty0 cy))
+     (define d (max 1e-6 (fairplay-dist2d cx cy tx0 ty0)))
+     (define wx
+       (max PERIMETER-COORD-MIN
+            (min PERIMETER-COORD-MAX
+                 (+ cx (* PERIMETER-WATCH-STEP-TILES (/ dx d))))))
+     (define wy
+       (max PERIMETER-COORD-MIN
+            (min PERIMETER-COORD-MAX
+                 (+ cy (* PERIMETER-WATCH-STEP-TILES (/ dy d))))))
+     (list (camera-bid 'perimeter-watch wx wy
+                       PERIMETER-WATCH-SALIENCE
+                       #f
+                       PERIMETER-WATCH-DWELL-LOOPS))]
+    [else '()]))
 
 ;; Deduplicate bids by region-id, keeping the highest-salience bid per region
-;; and applying an aging boost to off-screen intents waiting for camera service.
-(define (coalesce-camera-bids sched bids frame)
+;; and promoting overdue home-base macro/warp/saturation/tour bids when
+;; rolling SPM <= 36.0 (allowing base-warp/expand/build glances during extended
+;; home-defense once home-defense has dwelt >= 48 loops).
+(define (coalesce-camera-bids sched bids frame spm-now)
   (define by-reg (make-hasheq))
+  (define overdue-regs (make-hasheq))
   (define wait-ht (camera-scheduler-offscreen-wait-since-ht sched))
+  (define visited-ht (camera-scheduler-base-last-visited-ht sched))
   (define seen-offscreen (make-hasheq))
+  (define cx0 (camera-scheduler-cam-x sched))
+  (define cy0 (camera-scheduler-cam-y sched))
+  (define defending-home-crisis?
+    (or (and (eq? (camera-scheduler-focused-region-id sched) 'home-defense)
+             (< frame (camera-scheduler-dwell-until-frame sched)))
+        (for/or ([b (in-list bids)])
+          (and (eq? (camera-bid-region-id b) 'home-defense)
+               (in-fairplay-viewport? cx0 cy0
+                                      (camera-bid-focus-x b)
+                                      (camera-bid-focus-y b))
+               (or (camera-bid-urgent-crisis? b)
+                   (>= (camera-bid-salience b) HOME-DEFENSE-ACTIVE-SALIENCE))))))
+  (cond
+    [defending-home-crisis?
+     (when (< (camera-scheduler-home-defense-since-frame sched) 0)
+       (set-camera-scheduler-home-defense-since-frame! sched frame))]
+    [else
+     (set-camera-scheduler-home-defense-since-frame! sched -1)])
+  (define hd-elapsed
+    (if (and defending-home-crisis? (>= (camera-scheduler-home-defense-since-frame sched) 0))
+        (max 0 (- frame (camera-scheduler-home-defense-since-frame sched)))
+        0))
+  (define glance-cd-ready?
+    (and (<= spm-now OVERDUE-MACRO-MAX-SPM)
+         (>= (- frame (camera-scheduler-last-macro-glance-frame sched))
+             OVERDUE-MACRO-GLANCE-CD-LOOPS)))
+  (define eff-last-jump
+    (max (camera-scheduler-last-jump-frame sched)
+         (camera-scheduler-continuous-since-frame sched)))
+  (define dt-no-jump (- frame eff-last-jump))
+
   (for ([b (in-list bids)])
     (define reg (camera-bid-region-id b))
     (define bx (camera-bid-focus-x b))
     (define by (camera-bid-focus-y b))
     (define onscreen?
-      (in-fairplay-viewport? (camera-scheduler-cam-x sched)
-                             (camera-scheduler-cam-y sched)
-                             bx by))
+      (in-fairplay-viewport? cx0 cy0 bx by))
     (define-values (age-boost wait-loops)
       (cond
         [onscreen?
@@ -175,17 +314,50 @@
          (define waited (max 0 (- frame since)))
          (values (min 0.55 (* 0.004 (exact->inexact waited))) ; governor-param: anti-starvation boost beats non-crisis hysteresis
                  waited)]))
+    (define unvisited-loops
+      (if (and (not onscreen?) (hash-has-key? visited-ht reg))
+          (max 0 (- frame (hash-ref visited-ht reg frame)))
+          0))
+    (define eff-wait-loops (max wait-loops unvisited-loops))
+    (define req-wait-loops
+      (if (eq? reg 'base-warp) OVERDUE-WARP-WAIT-LOOPS OVERDUE-MACRO-WAIT-LOOPS))
+    (define hd-permits-reg?
+      (or (not defending-home-crisis?)
+          (and (>= hd-elapsed HOME-DEFENSE-GLANCE-ALLOW-LOOPS)
+               (or (urgent-infra-or-warp-region? reg)
+                   (eq? reg 'perimeter-watch)))))
+    (define force-perim-watch?
+      (and (eq? reg 'perimeter-watch)
+           (not onscreen?)
+           glance-cd-ready?
+           hd-permits-reg?
+           (>= dt-no-jump PERIMETER-WATCH-FORCE-LOOPS)
+           (< spm-now PERIMETER-WATCH-MAX-SPM)))
     (define overdue-macro?
-      (and (not onscreen?)
-           (memq reg '(base-expand base-build base-build-gas cg-macro-prod unbound-macro-sync base-macro))
-           (>= wait-loops 112))) ; pro-data: >=5.0s overdue macro/expansion triggers brief crisis-eligible glance
-    (define eff-sal (+ (camera-bid-salience b) age-boost))
+      (or force-perim-watch?
+          (and (not onscreen?)
+               glance-cd-ready?
+               hd-permits-reg?
+               (not (camera-bid-urgent-crisis? b))
+               (home-macro-or-base-region? reg)
+               (or (>= wait-loops req-wait-loops)
+                   (and (not defending-home-crisis?)
+                        (>= unvisited-loops BASE-TOUR-INTERVAL-LOOPS))))))
+    (define raw-sal (+ (camera-bid-salience b) age-boost))
+    (define eff-sal
+      (if overdue-macro?
+          (max raw-sal
+               (+ OVERDUE-MACRO-SALIENCE-FLOOR
+                  (* 0.15 (camera-bid-salience b)) ; governor-param: preserve P1 warp/expand > P2 sat > tour ordering
+                  (min 0.08 (* 0.0005 (exact->inexact (max 0 (- eff-wait-loops req-wait-loops))))))) ; governor-param: tie-break oldest overdue base
+          raw-sal))
     (define eff-crisis?
       (or (camera-bid-urgent-crisis? b) overdue-macro?))
     (define eff-dwell
-      (if (and overdue-macro? (not (camera-bid-urgent-crisis? b)))
-          18 ; pro-data: 18f brief crisis macro glance
-          (camera-bid-min-dwell-loops b)))
+      (cond
+        [force-perim-watch? PERIMETER-WATCH-DWELL-LOOPS]
+        [overdue-macro? OVERDUE-MACRO-GLANCE-DWELL-LOOPS]
+        [else (camera-bid-min-dwell-loops b)]))
     (define eff-bid
       (camera-bid reg bx by eff-sal eff-crisis? eff-dwell))
     (define prev (hash-ref by-reg reg #f))
@@ -193,17 +365,32 @@
               (> eff-sal (camera-bid-salience prev))
               (and (camera-bid-urgent-crisis? eff-bid)
                    (not (camera-bid-urgent-crisis? prev))))
-      (hash-set! by-reg reg eff-bid)))
+      (hash-set! by-reg reg eff-bid)
+      (if (and overdue-macro? (not (camera-bid-urgent-crisis? b)))
+          (hash-set! overdue-regs reg #t)
+          (hash-remove! overdue-regs reg))))
   ;; Clean stale wait entries for regions that no longer request camera
   (for ([k (in-list (hash-keys wait-ht))])
     (unless (hash-has-key? seen-offscreen k)
       (hash-remove! wait-ht k)))
-  (sort (hash-values by-reg)
-        (lambda (a b)
-          (cond
-            [(not (eq? (camera-bid-urgent-crisis? a) (camera-bid-urgent-crisis? b)))
-             (camera-bid-urgent-crisis? a)]
-            [else (> (camera-bid-salience a) (camera-bid-salience b))]))))
+  (define (offscreen-hd-crisis? b)
+    (and (camera-bid-urgent-crisis? b)
+         (eq? (camera-bid-region-id b) 'home-defense)
+         (not (in-fairplay-viewport? cx0 cy0
+                                     (camera-bid-focus-x b)
+                                     (camera-bid-focus-y b)))))
+  (define sorted-bids
+    (sort (hash-values by-reg)
+          (lambda (a b)
+            (define ca? (camera-bid-urgent-crisis? a))
+            (define cb? (camera-bid-urgent-crisis? b))
+            (define hda? (offscreen-hd-crisis? a))
+            (define hdb? (offscreen-hd-crisis? b))
+            (cond
+              [(not (eq? ca? cb?)) ca?]
+              [(not (eq? hda? hdb?)) hda?]
+              [else (> (camera-bid-salience a) (camera-bid-salience b))]))))
+  (values sorted-bids overdue-regs))
 
 ;; Evaluates all camera bids for the current step and returns either `#f` or a
 ;; single `fairplay-camera-move`. Never violates rolling SPM or dwell locks.
@@ -216,7 +403,13 @@
                              #:initial-y (camera-scheduler-cam-y sched)
                              #:initial-region (camera-scheduler-focused-region-id sched)))
 
+  (define prev-step-f (camera-scheduler-last-step-frame sched))
   (define sync-needed? (camera-scheduler-needs-wire-sync? sched))
+  (when (or sync-needed?
+            (< prev-step-f 0)
+            (> (- frame prev-step-f) SNAPSHOT-GAP-RESET-LOOPS))
+    (set-camera-scheduler-continuous-since-frame! sched frame))
+  (set-camera-scheduler-last-step-frame! sched frame)
   (when sync-needed?
     (set-camera-scheduler-needs-wire-sync?! sched #f))
 
@@ -224,7 +417,9 @@
   (when (> spm-now (camera-scheduler-rolling-60s-spm-peak sched))
     (set-camera-scheduler-rolling-60s-spm-peak! sched spm-now))
 
-  (define ranked (coalesce-camera-bids sched all-bids frame))
+  (define perim-bids (maybe-synthesize-perimeter-watch-bid sched frame spm-now))
+  (define-values (ranked overdue-regs)
+    (coalesce-camera-bids sched (append all-bids perim-bids) frame spm-now))
   (define cam-mv
     (cond
       [(null? ranked) #f]
@@ -257,6 +452,7 @@
              (set-camera-scheduler-cam-x! sched bx)
              (set-camera-scheduler-cam-y! sched by)
              (set-camera-scheduler-last-pan-frame! sched frame)
+             (mark-bases-in-viewport-visited! sched bx by frame)
              (set-camera-scheduler-total-emitted-cam-moves!
               sched (add1 (camera-scheduler-total-emitted-cam-moves sched)))
              (fairplay-camera-move bx by #f)]
@@ -285,16 +481,29 @@
                   debounce-ok?
                   (or routine-dwell-done? crisis-override-ok?)
                   beats-onscreen?)
+             (define is-macro-glance?
+               (hash-ref overdue-regs (camera-bid-region-id best-overall) #f))
              (define req-dwell
-               (max (if (and (not routine-dwell-done?) crisis-override-ok?)
-                        (fairplay-profile-min-crisis-dwell-loops profile)
-                        (fairplay-profile-min-routine-dwell-loops profile))
-                    (camera-bid-min-dwell-loops best-overall)))
+               (cond
+                 [is-macro-glance?
+                  (max (fairplay-profile-min-crisis-dwell-loops profile)
+                       (camera-bid-min-dwell-loops best-overall))]
+                 [(and (not routine-dwell-done?) crisis-override-ok?)
+                  (max (fairplay-profile-min-crisis-dwell-loops profile)
+                       (camera-bid-min-dwell-loops best-overall))]
+                 [else
+                  (max (fairplay-profile-min-routine-dwell-loops profile)
+                       (camera-bid-min-dwell-loops best-overall))]))
              (set-camera-scheduler-cam-x! sched bx)
              (set-camera-scheduler-cam-y! sched by)
              (set-camera-scheduler-focused-region-id! sched (camera-bid-region-id best-overall))
+             (if (eq? (camera-bid-region-id best-overall) 'home-defense)
+                 (set-camera-scheduler-home-defense-since-frame! sched frame)
+                 (set-camera-scheduler-home-defense-since-frame! sched -1))
              (set-camera-scheduler-last-jump-frame! sched frame)
              (set-camera-scheduler-dwell-until-frame! sched (+ frame req-dwell))
+             (when is-macro-glance?
+               (set-camera-scheduler-last-macro-glance-frame! sched frame))
              (when (and (not routine-dwell-done?) crisis-override-ok?)
                (set-camera-scheduler-last-crisis-override-frame! sched frame))
              (define new-jumps (cons frame (camera-scheduler-spm-jump-frames sched)))
@@ -304,6 +513,12 @@
                (set-camera-scheduler-rolling-60s-spm-peak! sched new-spm))
              (hash-remove! (camera-scheduler-offscreen-wait-since-ht sched)
                            (camera-bid-region-id best-overall))
+             (when (hash-has-key? (camera-scheduler-base-last-visited-ht sched)
+                                  (camera-bid-region-id best-overall))
+               (hash-set! (camera-scheduler-base-last-visited-ht sched)
+                          (camera-bid-region-id best-overall)
+                          frame))
+             (mark-bases-in-viewport-visited! sched bx by frame)
              (set-camera-scheduler-total-emitted-cam-moves!
               sched (add1 (camera-scheduler-total-emitted-cam-moves sched)))
              (fairplay-camera-move bx by #f)]

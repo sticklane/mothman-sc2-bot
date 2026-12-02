@@ -408,13 +408,26 @@
 (define (pad-bucket-key x y)
   (cons (exact-round (fl/ x 6.0)) (exact-round (fl/ y 6.0)))) ; physics: 6.0t spatial hash bucket for expansion pads
 
+(define REAL-ENEMY-BLDG-EXTRA-SYMS
+  (hasheq 'supply-depot #t 'supply-depot-lowered #t
+          'barracks #t 'barracks-flying #t
+          'factory #t 'factory-flying #t
+          'starport #t 'starport-flying #t
+          'command-center-flying #t 'orbital-command-flying #t
+          'spine-crawler-uprooted #t 'spore-crawler-uprooted #t
+          'pylon #t 'pylon-overcharged #t))
+
+(define (entry-is-real-enemy-bldg? ee)
+  (define sym (fp-entry-sym ee))
+  (and (not (hash-ref ENDGAME-NOISE-SYMS sym #f))
+       (or (fp-entry-bldg? ee)
+           (hash-ref REAL-ENEMY-BLDG-EXTRA-SYMS sym #f))))
+
 (define (enemy-grid-has-real-buildings? fp)
   (define g (frame-perception-enemy-all-grid fp))
   (define vec (spatial-grid-entries g))
   (for/or ([i (in-range (spatial-grid-count g))])
-    (define ee (vector-ref vec i))
-    (and (fp-entry-bldg? ee)
-         (not (hash-ref ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f)))))
+    (entry-is-real-enemy-bldg? (vector-ref vec i))))
 
 (define (enemy-grid-has-real-combat-or-buildings? fp)
   (define g (frame-perception-enemy-all-grid fp))
@@ -423,7 +436,7 @@
     (define ee (vector-ref vec i))
     (define sym (fp-entry-sym ee))
     (and (not (hash-ref ENDGAME-NOISE-SYMS sym #f))
-         (or (fp-entry-bldg? ee)
+         (or (entry-is-real-enemy-bldg? ee)
              (not (memq sym '(scv probe drone drone-burrowed)))))))
 
 (define (enemy-grid-has-real-targets? fp)
@@ -439,24 +452,36 @@
     (define sym (fp-entry-sym ee))
     (cond
       [(hash-ref ENDGAME-NOISE-SYMS sym #f) (values best bd)]
-      [(and bldg-hunt? (not (fp-entry-bldg? ee)) (memq sym '(scv probe drone drone-burrowed)))
+      [(and bldg-hunt?
+            (not (entry-is-real-enemy-bldg? ee))
+            (memq sym '(scv probe drone drone-burrowed)))
        (values best bd)]
       [else
        (define d (dist2d cx cy (fp-entry-x ee) (fp-entry-y ee)))
        (if (fl< d bd) (values ee d) (values best bd))])))
 
-(define (find-any-real-enemy-target-xy fp)
+(define (find-nearest-real-enemy-target-xy fp ref-x ref-y #:ally-has-aa? [ally-has-aa? #t])
   (define g (frame-perception-enemy-all-grid fp))
   (define vec (spatial-grid-entries g))
-  (or (for/or ([i (in-range (spatial-grid-count g))])
-        (define ee (vector-ref vec i))
-        (and (fp-entry-bldg? ee)
-             (not (hash-ref ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f))
-             (cons (fp-entry-x ee) (fp-entry-y ee))))
-      (for/or ([i (in-range (spatial-grid-count g))])
-        (define ee (vector-ref vec i))
-        (and (not (hash-ref ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f))
-             (cons (fp-entry-x ee) (fp-entry-y ee))))))
+  (define cnt (spatial-grid-count g))
+  (define (best-matching pred)
+    (for/fold ([best-pt #f] [bd 1e9] #:result best-pt) ([i (in-range cnt)])
+      (define ee (vector-ref vec i))
+      (define sym (fp-entry-sym ee))
+      (if (and (not (hash-ref ENDGAME-NOISE-SYMS sym #f))
+               (or ally-has-aa? (not (fp-entry-air? ee)))
+               (pred ee sym))
+          (let ([d (dist2d ref-x ref-y (fp-entry-x ee) (fp-entry-y ee))])
+            (if (fl< d bd)
+                (values (cons (fp-entry-x ee) (fp-entry-y ee)) d)
+                (values best-pt bd)))
+          (values best-pt bd))))
+  (or (best-matching (lambda (ee sym)
+                       (or (entry-is-real-enemy-bldg? ee)
+                           (not (memq sym '(scv probe drone drone-burrowed))))))
+      (best-matching (lambda (_ee _sym) #t))
+      (and (not ally-has-aa?)
+           (find-nearest-real-enemy-target-xy fp ref-x ref-y #:ally-has-aa? #t))))
 
 (define (dedup-sweep-pts pts)
   (for/fold ([acc '()] #:result (reverse acc)) ([pt (in-list pts)])
@@ -469,20 +494,55 @@
               (cons (cons px py) acc)))
         acc)))
 
+(define (mark-currently-visible-pads-cleared! reg fp candidate-pts frame)
+  (define v-ht (squad-registry-visited-sweep-pads reg))
+  (define ally-g (frame-perception-ally-all-grid fp))
+  (define ally-v (spatial-grid-entries ally-g))
+  (define ally-n (spatial-grid-count ally-g))
+  (define enemy-g (frame-perception-enemy-all-grid fp))
+  (for ([pt (in-list candidate-pts)]
+        #:when (and (pair? pt) (real? (car pt)) (real? (cdr pt))))
+    (define px (to-fl (car pt) SC2-DEFAULT-ENEMY-BASE-X))
+    (define py (to-fl (cdr pt) SC2-DEFAULT-ENEMY-BASE-Y))
+    (define bk (pad-bucket-key px py))
+    (define has-vis-bldg-here?
+      (fp-grid-ormap-within enemy-g px py 10.0 ; physics: 10.0t base structure presence radius
+                            (lambda (ee _d2) (entry-is-real-enemy-bldg? ee))))
+    (cond
+      [has-vis-bldg-here?
+       (hash-remove! v-ht (cons 'cleared bk))]
+      [else
+       (define seen-by-ally?
+         (for/or ([ae-i (in-range ally-n)])
+           (define ae (vector-ref ally-v ae-i))
+           (fl<= (dist2d (fp-entry-x ae) (fp-entry-y ae) px py)
+                 SWEEP-CLEAR-RADIUS-TILES)))
+       (when seen-by-ally?
+         (hash-set! v-ht bk frame)
+         (hash-set! v-ht (cons 'cleared bk) frame))])))
+
 (define (update-and-select-endgame-sweep-pad! reg fp owm owm-ctx base-pts ref-x ref-y explicit-pt frame)
   (define v-ht (squad-registry-visited-sweep-pads reg))
-  ;; Prune expired spatial bucket marks while keeping active-waypoint timeout tracker keys
+  (define main-sq-rec (hash-ref (squad-registry-squads reg) 'main-army #f))
+  (define main-actively-sweeping?
+    (and main-sq-rec (eq? (squad-record-state main-sq-rec) 'commit)))
+  ;; Prune expired spatial bucket marks while keeping active-waypoint timeout & permanent 'cleared keys
   (for ([k (in-list (hash-keys v-ht))])
     (when (and (pair? k) (exact-integer? (car k))
                (> (- frame (hash-ref v-ht k -9999)) SWEEP-VISIT-TTL-FRAMES))
       (hash-remove! v-ht k)))
-  ;; Rotate timed-out active sweep target (>672f = 30s without arrival) into visited set
+  ;; Rotate timed-out active sweep target (>672f = 30s without arrival) ONLY when MainArmy is actively committing
   (define prev-target (hash-ref v-ht 'active-sweep-pt #f))
   (define prev-since  (hash-ref v-ht 'active-sweep-since -9999))
-  (when (and (pair? prev-target)
-             (> (- frame prev-since) SWEEP-WAYPOINT-TIMEOUT-FRAMES))
-    (hash-set! v-ht (pad-bucket-key (car prev-target) (cdr prev-target)) frame)
-    (hash-remove! v-ht 'active-sweep-pt))
+  (cond
+    [(not main-actively-sweeping?)
+     (when (pair? prev-target)
+       (hash-set! v-ht 'active-sweep-since frame))]
+    [(and (pair? prev-target)
+          (> (- frame prev-since) SWEEP-WAYPOINT-TIMEOUT-FRAMES))
+     (hash-set! v-ht (pad-bucket-key (car prev-target) (cdr prev-target)) frame)
+     (hash-remove! v-ht 'active-sweep-pt)]
+    [else (void)])
 
   (define ally-g (frame-perception-ally-all-grid fp))
   (define ally-v (spatial-grid-entries ally-g))
@@ -556,7 +616,9 @@
     ;; Mark candidate pads only when a friendly unit actually enters <=9.0t sight clearance radius
     (for ([pt (in-list all-cands)])
       (when (ally-clears-pad? (car pt) (cdr pt))
-        (hash-set! v-ht (pad-bucket-key (car pt) (cdr pt)) frame))))
+        (define bk (pad-bucket-key (car pt) (cdr pt)))
+        (hash-set! v-ht bk frame)
+        (hash-set! v-ht (cons 'cleared bk) frame))))
 
   (mark-own-and-cleared-pads!)
 
@@ -613,12 +675,18 @@
 
 (define (resolve-primary-objective reg fp intent owm owm-ctx base-pts stage-pt army-ref-x army-ref-y frame)
   (define explicit (macro-tactical-intent-primary-objective-xy intent))
+  (define ally-g (frame-perception-ally-all-grid fp))
+  (define ally-v (spatial-grid-entries ally-g))
+  (define ally-has-aa?
+    (for/or ([i (in-range (spatial-grid-count ally-g))])
+      (fp-entry-anti-air? (vector-ref ally-v i))))
   (define dominating-bldg-hunt?
     (and (not (enemy-grid-has-real-combat-or-buildings? fp))
          (fl>= (fp-ally-army-supply fp) 24.0))) ; pro-data: >=24 supply with 0 enemy buildings/combat hunts hidden bases
   (define has-real-enemies?
-    (and (not dominating-bldg-hunt?)
-         (enemy-grid-has-real-targets? fp)))
+    (or (enemy-grid-has-real-combat-or-buildings? fp)
+        (and (not dominating-bldg-hunt?)
+             (enemy-grid-has-real-targets? fp))))
   (define in-prog-eths
     (if has-real-enemies?
         (filter (lambda (ee)
@@ -651,7 +719,7 @@
                          (rec-y b SC2-DEFAULT-ENEMY-BASE-Y)))
                (frame-perception-enemy-ths fp)))
      (cons (rec-x eth SC2-DEFAULT-ENEMY-BASE-X) (rec-y eth SC2-DEFAULT-ENEMY-BASE-Y))]
-    [(find-any-real-enemy-target-xy fp)
+    [(find-nearest-real-enemy-target-xy fp army-ref-x army-ref-y #:ally-has-aa? ally-has-aa?)
      => (lambda (pt) pt)]
     [(and (pair? explicit) (real? (car explicit)) (real? (cdr explicit)))
      (cons (to-fl (car explicit) SC2-DEFAULT-ENEMY-BASE-X)
@@ -697,9 +765,60 @@
   (define base-pts (resolve-base-anchors fp intent))
   (define skirmish-mode? (and (null? base-pts) (not (fp-has-home-economy-base? fp))))
 
-  (define home-enemies (frame-perception-enemies-within-38-of-th fp))
+  (define raw-home-enemies (frame-perception-enemies-within-38-of-th fp))
+  ;; Include cliff-jumping Reapers/Adepts or raiders within 26.0t of any defended base/mineral-line anchor
+  (define extra-base-raiders
+    (if (null? base-pts)
+        '()
+        (let ([seen-he (make-hasheqv)]
+              [eg (frame-perception-enemy-all-grid fp)])
+          (for ([he (in-list raw-home-enemies)])
+            (define ht (if (fp-entry? he) (fp-entry-tag he) (if (hash? he) (hash-ref he 'id 0) 0)))
+            (when (exact-positive-integer? ht) (hash-set! seen-he ht #t)))
+          (for*/fold ([acc '()])
+                     ([bp (in-list base-pts)]
+                      [ee (in-list (fp-grid-query-radius eg (car bp) (cdr bp) 26.0))]) ; physics: 26.0t owned-base + mineral-line intercept radius
+            (define et (fp-entry-tag ee))
+            (define es (fp-entry-sym ee))
+            (if (or (hash-has-key? seen-he et)
+                    (hash-ref ENDGAME-NOISE-SYMS es #f))
+                acc
+                (begin
+                  (when (> et 0) (hash-set! seen-he et #t))
+                  (cons ee acc)))))))
+  (define (min-dist-to-own-bases x y)
+    (if (null? base-pts)
+        (dist2d x y SC2-DEFAULT-HOME-BASE-X SC2-DEFAULT-HOME-BASE-Y)
+        (for/fold ([md 9999.0]) ([bp (in-list base-pts)])
+          (flmin md (dist2d x y (car bp) (cdr bp))))))
+  (define (home-threat-sort-key he)
+    (define s (rec-sym he))
+    (define d (min-dist-to-own-bases (rec-x he SC2-DEFAULT-HOME-BASE-X)
+                                     (rec-y he SC2-DEFAULT-HOME-BASE-Y)))
+    (cond
+      [(and (memq s '(reaper adept banshee oracle dark-templar mutalisk hellion))
+            (fl<= d 26.0)) ; physics: 26.0t cliff-jumping Reaper/Adept mineral-line priority
+       (fl- d 200.0)] ; governor-param: top intercept priority for cliff/mineral-line raiders
+      [(not (or (hash-ref ENDGAME-NOISE-SYMS s #f)
+                (memq s '(scv probe drone drone-burrowed))))
+       (fl- d 100.0)] ; governor-param: real combat invaders ahead of scouting workers
+      [else d]))
+  (define home-enemies
+    (sort (append raw-home-enemies (reverse extra-base-raiders))
+          fl<
+          #:key home-threat-sort-key))
+  (define home-raider-within-26?
+    (or (fp-enemy-near-th-26? fp)
+        (for/or ([he (in-list home-enemies)])
+          (define s (rec-sym he))
+          (and (not (hash-ref ENDGAME-NOISE-SYMS s #f))
+               (not (memq s '(scv probe drone drone-burrowed)))
+               (fl<= (min-dist-to-own-bases (rec-x he SC2-DEFAULT-HOME-BASE-X)
+                                            (rec-y he SC2-DEFAULT-HOME-BASE-Y))
+                     26.0))))) ; physics: 26.0t owned-base + mineral-line intercept perimeter
   (define home-breach?
     (or (fp-enemy-near-th-38? fp)
+        home-raider-within-26?
         (pair? home-enemies)
         (let ([ts (fp-threat-summary fp)])
           (and (threat-summary? ts) (threat-summary-ally-bldg-under-attack? ts)))))
@@ -825,13 +944,19 @@
 
   (define secondary-home-breach-pt
     (and (pair? home-enemies)
-         (let ([hx1 (rec-x (car home-enemies) SC2-DEFAULT-HOME-BASE-X)]
+         (let ([s1 (rec-sym (car home-enemies))]
+               [hx1 (rec-x (car home-enemies) SC2-DEFAULT-HOME-BASE-X)]
                [hy1 (rec-y (car home-enemies) SC2-DEFAULT-HOME-BASE-Y)])
-           (for/or ([he (in-list (cdr home-enemies))])
-             (define hx2 (rec-x he hx1))
-             (define hy2 (rec-y he hy1))
-             (and (fl> (dist2d hx1 hy1 hx2 hy2) 24.0) ; physics: >= 24.0t separates distinct base drop/raid fronts
-                  (cons hx2 hy2))))))
+           (and (not (memq s1 '(scv probe drone drone-burrowed)))
+                (not (hash-ref ENDGAME-NOISE-SYMS s1 #f))
+                (for/or ([he (in-list (cdr home-enemies))])
+                  (define s2 (rec-sym he))
+                  (define hx2 (rec-x he hx1))
+                  (define hy2 (rec-y he hy1))
+                  (and (not (memq s2 '(scv probe drone drone-burrowed)))
+                       (not (hash-ref ENDGAME-NOISE-SYMS s2 #f))
+                       (fl> (dist2d hx1 hy1 hx2 hy2) 24.0) ; physics: >= 24.0t separates distinct base drop/raid fronts
+                       (cons hx2 hy2)))))))
 
   (when home-breach?
     ;; Pull all ReinforceStaging units immediately into HomeDefense
@@ -855,7 +980,7 @@
       (unless (eq? (macro-tactical-intent-posture intent) 'cheese-commit)
         (for ([ee (in-list (entries-for 'main-army))])
           (assign-tag! reg (fp-entry-tag ee) 'home-defense frame))))
-    ;; When two own bases are breached > 24t apart, split defenders closer to the second base into MainArmy
+    ;; When two own bases are breached > 24t apart by real combat raiders, split closer defenders into MainArmy
     (when secondary-home-breach-pt
       (define hx2 (car secondary-home-breach-pt))
       (define hy2 (cdr secondary-home-breach-pt))
@@ -955,6 +1080,9 @@
        (define convoy-ready?
          (and (fl>= sup (flmax CONVOY-MIN-SUPPLY (fl* CONVOY-MAIN-FRAC msup)))
               (not corridor-blocked?)))
+       (define squad-in-own-terr?
+         (or (eq? sid 'home-defense)
+             (and (not skirmish-mode?) (point-in-own-territory? cx cy base-pts))))
        (define squad-obj
          (cond
            [(eq? sid 'home-defense)
@@ -971,14 +1099,24 @@
             (owm-tactical-context-urgent-scout-xy owm-ctx)]
            [(and (eq? sid 'main-army) secondary-home-breach-pt)
             secondary-home-breach-pt]
+           [(and (eq? sid 'main-army)
+                 squad-in-own-terr?
+                 home-raider-within-26?
+                 (pair? home-enemies))
+            (cons (rec-x (car home-enemies) (car stage-anchor))
+                  (rec-y (car home-enemies) (cdr stage-anchor)))]
            [else obj-xy]))
 
        ;; Query local combat simulation around nearest real threat (ignoring noise tumors/overlords/lone workers in sweep)
        (define bldg-hunt-mode?
          (and (not (enemy-grid-has-real-combat-or-buildings? fp))
               (fl>= sup 24.0))) ; pro-data: >=24 supply endgame building hunt ignores lone fleeing workers
+       (define skip-worker-distraction?
+         (or bldg-hunt-mode?
+             (and home-raider-within-26?
+                  (memq sid '(home-defense main-army)))))
        (define near-e
-         (nearest-real-enemy-entry fp cx cy SIM-ENGAGE-HORIZON-TILES #:building-hunt-only? bldg-hunt-mode?))
+         (nearest-real-enemy-entry fp cx cy SIM-ENGAGE-HORIZON-TILES #:building-hunt-only? skip-worker-distraction?))
        (define best-clus
          (and (not near-e)
               (not bldg-hunt-mode?)
@@ -1075,33 +1213,151 @@
        (define-values (obj-voronoi-margin _obj-d-ours)
          (point-territory-voronoi-margin eval-x eval-y base-pts enemy-main-x enemy-main-y))
        (define deep-enemy-zone? (fl< obj-voronoi-margin -10.0)) ; physics: >10t closer to enemy main than any owned base
+       (void slow-non-retreatable?)
+
+       ;; Verify whether known enemy main & confirmed OWM bases have actually been cleared before sweeping
+       (define owm-known-real-bldg-cnt
+         (cond
+           [(opponent-world-model? owm)
+            (for/sum ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+              (if (hash-ref ENDGAME-NOISE-SYMS (tracked-enemy-bldg-canon-type rec) #f) 0 1))]
+           [(opponent-world-summary? owm)
+            (for/sum ([(sym cnt) (in-hash (opponent-world-summary-known-bldg-counts owm))])
+              (if (hash-ref ENDGAME-NOISE-SYMS sym #f) 0 cnt))]
+           [else 0]))
+       (define owm-confirmed-th-pts
+         (if (opponent-world-model? owm)
+             (dedup-sweep-pts
+              (append
+               (for/list ([p (in-list (opponent-world-model-pads owm))]
+                          #:when (eq? (pad-belief-entry-state p) 'confirmed-base))
+                 (cons (pad-belief-entry-x p) (pad-belief-entry-y p)))
+               (owm-confirmed-enemy-base-pts owm)))
+             '()))
+       (mark-currently-visible-pads-cleared!
+        reg fp (cons (cons enemy-main-x enemy-main-y) owm-confirmed-th-pts) frame)
+       (define (pad-cleared-in-reg? px py)
+         (define bk (pad-bucket-key px py))
+         (define v-ht (squad-registry-visited-sweep-pads reg))
+         (or (hash-has-key? v-ht (cons 'cleared bk))
+             (hash-has-key? v-ht bk)))
+       (define all-known-enemy-bases-cleared?
+         (cond
+           [(or (null? base-pts) skirmish-mode?)
+            #t]
+           [(opponent-world-model? owm)
+            (and (= owm-known-real-bldg-cnt 0)
+                 (or (and (pad-cleared-in-reg? enemy-main-x enemy-main-y)
+                          (for/and ([pt (in-list owm-confirmed-th-pts)])
+                            (pad-cleared-in-reg? (car pt) (cdr pt))))
+                     (and (>= frame 8064) ; pro-data: 6:00 (8064f) fallback when OWM confirms 0 enemy bases & 0 buildings
+                          (or (not (opponent-world-model-pads-initialized? owm))
+                              (null? owm-confirmed-th-pts)))))]
+           [(opponent-world-summary? owm)
+            (and (= owm-known-real-bldg-cnt 0)
+                 (or (= (opponent-world-summary-confirmed-bases owm) 0)
+                     (pad-cleared-in-reg? enemy-main-x enemy-main-y)))]
+           [else
+            (or (pad-cleared-in-reg? enemy-main-x enemy-main-y)
+                (>= frame 8064))])) ; pro-data: 6:00 (8064f) synthetic owm=#f endgame sweep clock
+
+       (define endgame-sweep-go?
+         (and (not (enemy-grid-has-real-combat-or-buildings? fp))
+              (or (not (enemy-grid-has-real-targets? fp))
+                  bldg-hunt-mode?)
+              all-known-enemy-bases-cleared?
+              (fl>= sup 14.0))) ; pro-data: >=14 army supply sweeps hidden expansions once known bases are cleared
+
+       ;; Finish undefended remnant enemy structures promptly once all enemy TownHalls are gone (#15 EndgameStall)
+       (define owm-has-known-th?
+         (and (opponent-world-model? owm)
+              (for/or ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+                (memq (tracked-enemy-bldg-canon-type rec)
+                      '(nexus command-center orbital-command planetary-fortress hatchery lair hive)))))
+       (define undefended-remnant-bldg-cleanup?
+         (and (enemy-grid-has-real-buildings? fp)
+              (null? eths)
+              (opponent-world-model? owm)
+              (opponent-world-model-pads-initialized? owm)
+              (null? owm-confirmed-th-pts)
+              (not owm-has-known-th?)
+              (not (fp-active-enemy-combat-within? fp eval-x eval-y 22.0)) ; physics: 22.0t undefended remnant structure check
+              (fl>= sup 14.0))) ; pro-data: >=14 supply cleanup squad finishes undefended structures
+
+       ;; Universal anti-drip-feed fog caution for ALL main-army compositions (fast & slow)
+       (define power-spike-push-ok?
+         (and active-power-spike?
+              (fl>= sup 18.0) ; pro-data: >=18.0 army supply cohesive timing push floor
+              (or (fl<= fog-believed-val 500.0) ; governor-param: non-trivial fog army belief threshold
+                  (fl>= squad-est-val (fl* 0.78 fog-believed-val))))) ; governor-param: >=0.78x parity floor during upgrade spike
+       (define cohesive-deep-push-ready?
+         (or (>= (frame-perception-supply-used fp) 168) ; pro-data: >=168 total supply late-game push
+             exposed-expand-override?
+             desperation-eco-override?
+             undefended-remnant-bldg-cleanup?
+             power-spike-push-ok?
+             (and (fl>= sup 26.0) ; pro-data: >=26.0 army supply cohesive staging threshold
+                  (or (fl<= fog-believed-val 500.0) ; governor-param: non-trivial fog army belief threshold
+                      (fl>= squad-est-val (fl* 1.10 fog-believed-val)))))) ; governor-param: >=1.10x parity required for deep push
        (define unseen-caution?
          (and (eq? sid 'main-army)
-              slow-non-retreatable?
-              (not active-power-spike?)
-              (not exposed-expand-override?)
-              (not desperation-eco-override?)
-              (not (>= (frame-perception-supply-used fp) 184))
+              (pair? base-pts)
+              (not skirmish-mode?)
               (not (eq? posture 'cheese-commit))
+              (not endgame-sweep-go?)
+              (not undefended-remnant-bldg-cleanup?)
               (not active-combat-contact?)
-              (fl> fog-believed-val 450.0) ; governor-param: non-trivial fog army/bank estimate
               (if deep-enemy-zone?
-                  (fl< squad-est-val (fl* 1.25 fog-believed-val)) ; governor-param: >=1.25x parity required for slow deep push
-                  (fl< squad-est-val (fl* 0.80 fog-believed-val))))) ; governor-param: >=0.80x parity contests midline frontline
-       (define endgame-sweep-go?
-         (and (or (not (enemy-grid-has-real-targets? fp))
-                  bldg-hunt-mode?)
-              (fl>= sup 14.0))) ; pro-data: >=14 army supply sweeps hidden expansions when enemy structures are cleared
+                  (not cohesive-deep-push-ready?)
+                  (and (not power-spike-push-ok?)
+                       (not (>= (frame-perception-supply-used fp) 168)) ; pro-data: >=168 total supply contests midline freely
+                       (fl> fog-believed-val 500.0) ; governor-param: non-trivial fog army belief threshold
+                       (fl< squad-est-val (fl* 0.80 fog-believed-val)))))) ; governor-param: >=0.80x parity contests midline frontline
+
+       (define own-terr? squad-in-own-terr?)
+       (define local-vis-enemy-val
+         (for/fold ([vv 0.0])
+                   ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
+                                                       eval-x eval-y SIM-ENGAGE-HORIZON-TILES))])
+           (define esym (fp-entry-sym ee))
+           (if (or (hash-ref ENDGAME-NOISE-SYMS esym #f)
+                   (memq esym '(scv probe drone drone-burrowed))
+                   (and (entry-is-real-enemy-bldg? ee)
+                        (not (memq esym '(bunker planetary-fortress photon-cannon spine-crawler
+                                          spore-crawler missile-turret auto-turret)))))
+               vv
+               (fl+ vv (sim-unit-profile-value (lookup-sim-unit-profile esym))))))
+       (define vis-val (flmax (fp-enemy-visible-army-val fp) local-vis-enemy-val))
+       (define fog-overhang-enemy-val
+         (fl+ vis-val (fl* 0.50 (flmax 0.0 (fl- fog-believed-val vis-val))))) ; governor-param: 50% unseen fog overhang weight
+       (define sim-trade-ratio (sim-verdict-trade-ratio verdict0))
+       (define raw-rec (sim-verdict-recommended-action verdict0))
+       (define fog-overhang-retreat?
+         (and (not own-terr?)
+              (not skirmish-mode?)
+              (not (eq? posture 'cheese-commit))
+              (not (>= (frame-perception-supply-used fp) 188)) ; pro-data: >=188 maxed supply breaks PF/Tank turtle stalemates
+              active-combat-contact?
+              deep-enemy-zone?
+              (or (fl< sim-trade-ratio 0.65) ; governor-param: <0.65x losing local trade in deep zone triggers retreat
+                  (and (fl> fog-overhang-enemy-val (fl* 1.40 squad-est-val)) ; governor-param: >1.40x local+overhang enemy advantage
+                       (or (not (eq? raw-rec 'commit))
+                           (and (< (frame-perception-supply-used fp) 180) ; pro-data: <180 supply respects massive fog overhang
+                                (fl< vis-val squad-est-val)
+                                (fl> fog-overhang-enemy-val (fl* 2.00 squad-est-val)))))))) ; governor-param: >2.0x overhang vs front screen
+
        (define fast-commit-override?
          (or endgame-sweep-go?
-             active-power-spike?
+             undefended-remnant-bldg-cleanup?
+             power-spike-push-ok?
              exposed-expand-override?
              desperation-eco-override?
              (>= (frame-perception-supply-used fp) 168))) ; pro-data: >=168 supply late-game dominating army commits cleanly
-       (define raw-rec (sim-verdict-recommended-action verdict0))
        (define eff-rec
          (cond
            [endgame-sweep-go? 'commit]
+           [undefended-remnant-bldg-cleanup? 'commit]
+           [fog-overhang-retreat? 'retreat]
            [(and (memq sid '(harass-prong-a harass-prong-b))
                  (not active-combat-contact?))
             ;; Mobile harass prongs cross deep fog territory freely until actual defender contact
@@ -1112,9 +1368,6 @@
             'retreat]
            [else raw-rec]))
 
-       (define own-terr?
-         (or (eq? sid 'home-defense)
-             (and (not skirmish-mode?) (point-in-own-territory? cx cy base-pts))))
        (define prev-state (squad-record-state sq))
        (define dwell (- frame (squad-record-state-entered-frame sq)))
        (define standoff-r (sim-verdict-standoff-radius verdict0))
@@ -1133,6 +1386,14 @@
                   (define ae (vector-ref av i))
                   (and (fp-entry-bldg? ae)
                        (pair? (fp-grid-query-radius eg (fp-entry-x ae) (fp-entry-y ae) 16.0))))))) ; physics: 16.0t structure defense perimeter
+       (define emergency-retreat-dwell?
+         (and (not own-terr?)
+              (or fog-overhang-retreat?
+                  (fl< sim-trade-ratio 0.65)))) ; governor-param: heavily outgunned <0.65x uses <=8f emergency retreat dwell
+       (define req-commit-dwell
+         (if emergency-retreat-dwell?
+             8 ; governor-param: 8-frame (0.36s) emergency retreat dwell outside own territory
+             SQUAD-COMMIT-DWELL-FRAMES))
 
        (define next-state
          (cond
@@ -1147,11 +1408,12 @@
                'stage]
               [else 'regroup])]
            [(eq? sid 'home-defense)
-            ;; Own-Territory Non-Retreat Law: defend structures, wall, and in-range home breaches
+            ;; Own-Territory Non-Retreat Law: defend structures, mineral lines, wall, and <=26t home breaches
             (if (or (and (pair? home-enemies) (eq? eff-rec 'commit))
-                    (fp-enemy-near-th-14? fp)
+                    home-raider-within-26?
+                    (fp-enemy-near-th-26? fp)
                     enemy-near-any-bldg?
-                    (fl<= enemy-dist 22.0)) ; physics: engage invaders within 22t of home defenders
+                    (fl<= enemy-dist 26.0)) ; physics: 26.0t base/mineral-line cliff-jump intercept radius
                 'commit
                 'stage)]
            [skirmish-mode?
@@ -1167,7 +1429,9 @@
                            (or fast-commit-override?
                                (memq sid '(harass-prong-a harass-prong-b))
                                (fl<= enemy-dist 18.0))) ; physics: immediate combat contact skips pre-march stage dwell
-                      (and own-terr? (fl<= enemy-dist 14.0))) ; physics: defend own Voronoi territory against invaders
+                      (and own-terr?
+                           (or home-raider-within-26?
+                               (fl<= enemy-dist 26.0)))) ; physics: 26.0t own-territory Reaper/Adept/invader intercept
                   'commit]
                  [(and (eq? eff-rec 'retreat) (not own-terr?)) 'retreat]
                  [(or (fl<= sp80 cohere-r) (fl<= enemy-dist 20.0)) ; physics: never yank frontline units home in regroup
@@ -1175,7 +1439,9 @@
                  [else 'regroup])]
               [(stage)
                (cond
-                 [(or (and own-terr? (fl<= enemy-dist 14.0))
+                 [(or (and own-terr?
+                           (or home-raider-within-26?
+                               (fl<= enemy-dist 26.0))) ; physics: 26.0t own-territory Reaper/Adept/invader intercept
                       (and (eq? eff-rec 'commit)
                            (or (>= dwell SQUAD-STAGE-DWELL-FRAMES)
                                fast-commit-override?
@@ -1194,7 +1460,7 @@
                (cond
                  [(and (eq? eff-rec 'retreat)
                        (not own-terr?)
-                       (>= dwell SQUAD-COMMIT-DWELL-FRAMES))
+                       (>= dwell req-commit-dwell))
                   'retreat]
                  [(and (not (eq? eff-rec 'commit))
                        (fl> enemy-dist standoff-r)
@@ -1227,13 +1493,14 @@
          (set-squad-record-state! sq next-state)
          (set-squad-record-state-entered-frame! sq frame))
 
-       ;; Compute standoff or retreat anchor coordinates
+       ;; Compute standoff or retreat anchor coordinates (never stage across map into deep fog!)
        (define hold-home-pocket?
          (and (not skirmish-mode?)
-              (not timing-go?)
-              (not (memq posture '(counter-timing cheese-commit)))
               (not (eq? eff-rec 'commit))
-              (fl> enemy-dist SIM-ENGAGE-HORIZON-TILES)))
+              (fl> enemy-dist SIM-ENGAGE-HORIZON-TILES)
+              (or (and unseen-caution? deep-enemy-zone?)
+                  (and (not timing-go?)
+                       (not (memq posture '(counter-timing cheese-commit)))))))
        (define-values (ax ay)
          (case next-state
            [(regroup retreat)
@@ -1262,9 +1529,12 @@
        (set-squad-record-objective-x! sq (if (eq? next-state 'commit) eval-x (car squad-obj)))
        (set-squad-record-objective-y! sq (if (eq? next-state 'commit) eval-y (cdr squad-obj)))
        (define eff-verdict
-         (if (and unseen-caution? (eq? raw-rec 'commit))
-             (struct-copy sim-verdict verdict0 [recommended-action 'standoff])
-             verdict0))
+         (cond
+           [fog-overhang-retreat?
+            (struct-copy sim-verdict verdict0 [recommended-action 'retreat])]
+           [(and unseen-caution? (eq? raw-rec 'commit))
+            (struct-copy sim-verdict verdict0 [recommended-action 'standoff])]
+           [else verdict0]))
        (set-squad-record-verdict! sq eff-verdict)
        (set! views-rev (cons (squad-view sid next-state tags #f cx cy sup eff-verdict) views-rev))]))
 

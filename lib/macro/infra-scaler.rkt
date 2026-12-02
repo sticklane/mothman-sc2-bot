@@ -27,14 +27,16 @@
 
 (provide run-infra-scaler!)
 
-(define INFRA-BANK-FLUSH-PIVOT-MIN   600.0) ; physics: > 600M bank flushes into extra facilities over 45s
-(define INFRA-BANK-FLUSH-WINDOW-SEC  45.0)  ; governor-param: 45s bank-flush amortization window
+(define INFRA-BANK-FLUSH-PIVOT-MIN   500.0) ; physics: > 500M bank flushes into extra facilities over 42s
+(define INFRA-BANK-FLUSH-WINDOW-SEC  42.0)  ; governor-param: 42s bank-flush amortization window
 (define INFRA-THROUGHPUT-HEADROOM    1.10)  ; governor-param: 1.10x facility capacity margin prevents float
 (define INFRA-MAX-PENDING-PER-FAMILY 2)     ; governor-param: cap 2 concurrent builds per facility family
 (define INFRA-ZERG-MACRO-HATCH-MIN   500)   ; physics: >= 500M required before adding Macro Hatchery
+(define INFRA-ZERG-BANK-STARVED-MIN  700)   ; physics: >= 700M with <= 3 Larvae forces Macro Hatchery
 (define INFRA-ZERG-LARVA-OVERFLOW    1.20)  ; governor-param: > 1.20x income/larva-drain triggers Macro Hatch
 (define INFRA-SINGLE-BAY-MIN-WORKERS 28)    ; pro-data: >= 28 workers on >= 2 bases unlocks 1st upgrade bay
-(define INFRA-DUAL-BAY-MIN-WORKERS   42)    ; pro-data: >= 42 workers on >= 3 bases unlocks 2nd upgrade bay
+(define INFRA-DUAL-BAY-MIN-WORKERS   42)    ; pro-data: >= 42 workers on >= 3 bases unlocks 2nd P/T upgrade bay
+(define INFRA-DUAL-BAY-MATURE-W      50)    ; pro-data: >= 50 workers unlocks Zerg 2nd bay & unsafe-army dual bay
 (define INFRA-RUSH-DEFENSE-2ND-MIN   250)   ; physics: >= 250M under early rush adds 2nd Gateway/Barracks
 
 (define (ht-int ht k [d 0])
@@ -286,24 +288,33 @@
                     (< pend max-pend)
                     (tech-prereqs-ready? f rdy units r-upgs))
            (define fnode (lookup-sc2-tech-node f))
-           (define tier (if (> bank-flush-sec 4.0) 'T3-scaling 'T2-macro))
-           (define freq
-             (ledger-request f
-                             'infra
-                             tier
-                             'build
-                             (sc2-tech-node-min-cost fnode)
-                             (sc2-tech-node-gas-cost fnode)
-                             0
-                             'worker
-                             0.0
-                             1
-                             #f
-                             'facility-throughput-scale))
-           (ledger-try-commit! ledger freq)))]
+           ;; Preserve >= 150G gas liquidity for already-open ready combat slots before scaling
+           ;; 2nd+ gas-costing facilities (`econ-14`: never starve ready Siege Tank for extra Fac/Starport!)
+           (define gas-cost (sc2-tech-node-gas-cost fnode))
+           (define gas-liquidity-ok?
+             (or (= gas-cost 0)
+                 (= have-tot 0)
+                 (>= (resource-ledger-avail-gas ledger) (+ gas-cost 150)))) ; physics: 150G reserve keeps ready TechLab/Stargate fed
+           (when gas-liquidity-ok?
+             (define tier (if (> bank-flush-sec 4.0) 'T3-scaling 'T2-macro))
+             (define freq
+               (ledger-request f
+                               'infra
+                               tier
+                               'build
+                               (sc2-tech-node-min-cost fnode)
+                               gas-cost
+                               0
+                               'worker
+                               0.0
+                               1
+                               #f
+                               'facility-throughput-scale))
+             (ledger-try-commit! ledger freq))))]
 
       [(Zerg)
        ;; Zerg Macro Hatchery when income + bank flush exceeds total Hatchery Larva spending rate
+       ;; (Wait until within 3 workers of w* unless bank >= 750M so 3rd-base Drone saturation stays crisp!)
        (define n-h (max 1 (count-equivalent-structures tot 'hatchery)))
        (define queens (count-equivalent-units units 'queen))
        (define larva-sec
@@ -311,9 +322,15 @@
             (* (exact->inexact (min n-h queens)) (/ 3.0 29.0))))
        (define larva-min-cap-sec (* larva-sec 70.0)) ; physics: ~70M average mineral spend per Larva
        (define pend-h (max 0 (- n-h (count-equivalent-structures rdy 'hatchery))))
+       (define droning-saturated?
+         (or (>= workers (- (worker-expand-plan-worker-target we-plan) 3)) ; pro-data: <= 3w from target before Macro Hatch
+             (>= (resource-ledger-avail-min ledger) 750))) ; physics: >= 750M bank overrides droning hold
        (when (and (>= (resource-ledger-avail-min ledger) INFRA-ZERG-MACRO-HATCH-MIN)
+                  droning-saturated?
                   (< pend-h 2)
-                  (> (+ r-m bank-flush-sec) (* INFRA-ZERG-LARVA-OVERFLOW larva-min-cap-sec)))
+                  (or (> (+ r-m bank-flush-sec) (* INFRA-ZERG-LARVA-OVERFLOW larva-min-cap-sec))
+                      (and (>= (resource-ledger-avail-min ledger) INFRA-ZERG-BANK-STARVED-MIN)
+                           (<= (ledger-open-slot-count ledger 'larva) 3)))) ; physics: <= 3 open Larvae at >= 700M bank
          (define hnode (lookup-sc2-tech-node 'hatchery))
          (define hreq
            (ledger-request 'hatchery
@@ -330,15 +347,17 @@
                            'zerg-macro-hatchery))
          (ledger-try-commit! ledger hreq))]))
 
-  ;; 4. Upgrade Bay Scaling (`1` bay at >= 28w & 2b; `2` bays at >= 42w & 3b when safe)
+  ;; 4. Upgrade Bay Scaling (`1` bay at >= 28w & 2b; `2` bays at >= 42w P/T or >= 50w Zerg)
   (when (and handoff-active?
              (not (memq posture '(defend-worker-rush defend-rush)))
              (>= r-bases 2)
              (>= workers INFRA-SINGLE-BAY-MIN-WORKERS))
-    (define safe? (>= ally-sup s-safe))
+    (define safe? (or (>= ally-sup (* 0.65 s-safe)) (>= workers INFRA-DUAL-BAY-MATURE-W))) ; governor-param: >= 0.65x s-safe or 50w
     (define pro-bays (pro-desired-upgrade-bays race r-bases workers #:threat-covered? safe?))
+    (define dual-bay-min-w
+      (if (eq? race 'Zerg) INFRA-DUAL-BAY-MATURE-W INFRA-DUAL-BAY-MIN-WORKERS))
     (define want-bays
-      (if (and (>= r-bases 3) (>= workers INFRA-DUAL-BAY-MIN-WORKERS) safe?)
+      (if (and (>= r-bases 3) (>= workers dual-bay-min-w) safe?)
           (max 2 pro-bays)
           1))
     (define bay-sym

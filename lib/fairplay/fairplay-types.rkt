@@ -18,10 +18,14 @@
          FAIRPLAY-MINIMAP-GRID-TILES
          FAIRPLAY-EPM-POINT-BUCKET-TILES
          FAIRPLAY-DECEL-GUARD-LOOPS
+         FAIRPLAY-DRILL-ATK-GUARD-LOOPS
          FAIRPLAY-SAT-BASE-CADENCE-LOOPS
          FAIRPLAY-2BOX-SPLIT-CD-LOOPS
          FAIRPLAY-2BOX-MIN-SEP-TILES
          FAIRPLAY-SMOOTH-PAN-CD-LOOPS
+         FAIRPLAY-STRAGGLER-COALESCE-TILES
+         FAIRPLAY-STRAGGLER-DEFER-LOOPS
+         FAIRPLAY-STRAGGLER-MAX-FRAC
          (struct-out fairplay-profile)
          (struct-out intent-cmd)
          (struct-out camera-bid)
@@ -50,10 +54,14 @@
 (define FAIRPLAY-MINIMAP-GRID-TILES 3.0) ; physics: coarse human minimap click resolution in tiles
 (define FAIRPLAY-EPM-POINT-BUCKET-TILES 2.0) ; pro-data: 2.0t spatial bucket for EPM command dedup
 (define FAIRPLAY-DECEL-GUARD-LOOPS 32) ; physics: 1.43s (> 28f) post-move/build gather decel-skip blocker
+(define FAIRPLAY-DRILL-ATK-GUARD-LOOPS 20) ; physics: 0.89s (> 16f) post-gather worker attack drill-stack blocker
 (define FAIRPLAY-SAT-BASE-CADENCE-LOOPS 48) ; pro-data: 2.14s minimum per-base human saturation check cadence
 (define FAIRPLAY-2BOX-SPLIT-CD-LOOPS 18) ; pro-data: 0.80s minimum human 2-box wing split interval
 (define FAIRPLAY-2BOX-MIN-SEP-TILES 4.5) ; physics: minimum spatial separation for 2-box splash split
 (define FAIRPLAY-SMOOTH-PAN-CD-LOOPS 12) ; pro-data: 0.54s local camera tracking pan interval
+(define FAIRPLAY-STRAGGLER-COALESCE-TILES 8.0) ; governor-param: 8.0t same-step 1-unit combat batch merge radius
+(define FAIRPLAY-STRAGGLER-DEFER-LOOPS 112) ; physics: 5.0s (112f) lone straggler hold window for group formation
+(define FAIRPLAY-STRAGGLER-MAX-FRAC 0.12) ; governor-param: <= 12% hard ceiling on standalone 1-unit combat batches
 
 (define (intent-priority? v)
   (and (exact-integer? v) (<= 0 v 4)))
@@ -179,12 +187,12 @@
                                    #:rolling-60s-apm-cap [apm-cap 380.0] ; governor-param: pro p75 rolling 60s APM cap
                                    #:rolling-5s-burst-apm-cap [burst-cap 375.0] ; pro-data: 375 APM 5s cap keeps <= 31 budgeted events per 112f well below 500
                                    #:rolling-60s-epm-cap [epm-cap 320.0] ; governor-param: pro EPM ceiling
-                                   #:rolling-60s-spm-cap [spm-cap 44.0] ; governor-param: pro SPM ceiling
+                                   #:rolling-60s-spm-cap [spm-cap 42.0] ; governor-param: pro rolling 60s SPM ceiling (<= 42)
                                    #:min-routine-dwell-loops [routine-dwell 32] ; pro-data: 1.43s routine dwell
                                    #:min-crisis-dwell-loops [crisis-dwell 18] ; pro-data: 0.80s crisis dwell
                                    #:crisis-override-cd-loops [crisis-cd 90] ; governor-param: 4.02s crisis override cd
                                    #:post-jump-fixation-loops [fixation 4] ; physics: 178ms post-jump visual fixation
-                                   #:epm-dedup-loops [epm-dedup 16] ; pro-data: 0.71s EPM dedup window
+                                   #:epm-dedup-loops [epm-dedup 20] ; pro-data: 0.89s (> 16f replay gl) EPM dedup window
                                    #:minimap-cmd-cd-loops [minimap-cd 45]) ; pro-data: 2.01s minimap coarse cd
   (fairplay-profile
    name

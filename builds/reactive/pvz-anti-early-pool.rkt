@@ -10,7 +10,7 @@
   #:steps
   ([14  pylon            #:placement natural-wall]
    [16  gateway          #:placement natural-wall]
-   [16  assimilator]
+   [@started:gateway assimilator]
    [17  cybernetics-core #:placement natural-wall]
    [18  zealot           #:chrono #t]
    [19  pylon            #:placement natural-wall]
