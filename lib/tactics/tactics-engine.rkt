@@ -61,11 +61,10 @@
     (when (null? tags)
       (error 'assert-disjoint-squad-commands!
              "empty unit-tags in batch for squad ~a" sid))
-    ;; Off-screen fair-play invariant: only coarse move/attack-pos, global Orbital Scan (399), or global no-target toggle allowed off-camera
+    ;; Off-screen fair-play invariant: only coarse move/attack-pos or global no-target toggle allowed off-camera
     (unless (tactical-command-batch-requires-viewport? b)
       (unless (or (and (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-move))
                        (zero? (tactical-command-batch-target-tag b)))
-                  (eq? (tactical-command-batch-ability-sym b) 'scanner-sweep)
                   (eq? (tactical-command-batch-kind b) 'batch-ability-no-target))
         (error 'assert-disjoint-squad-commands!
                "illegal off-screen targeted command ~a in squad ~a"

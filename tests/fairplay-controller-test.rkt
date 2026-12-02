@@ -55,12 +55,13 @@
   (check-equal? (classify-ability-locality 1343 'none) 'global-hotkey)  ; LARVATRAIN_ZERGLING
   (check-equal? (classify-ability-locality 730 'none) 'global-hotkey)   ; RESEARCH_STIMPACK
   (check-equal? (classify-ability-locality 1516 'none) 'global-hotkey)  ; MORPH_ORBITAL
-  (check-equal? (classify-ability-locality 399 'point) 'global-hotkey)  ; SCANNER_SWEEP
-  ;; Minimap coarse (TargetPoint ONLY!)
+  ;; Minimap coarse (TargetPoint Move / Patrol / Attack-Move ONLY!)
   (check-equal? (classify-ability-locality 16 'point) 'minimap-coarse)  ; MOVE point
   (check-equal? (classify-ability-locality 23 'point) 'minimap-coarse)  ; ATTACK-MOVE point
   (check-equal? (classify-ability-locality 17 'point) 'minimap-coarse)  ; PATROL point
-  ;; Viewport required (ALL unit-targets, builds, Warp-Ins, spells, Siege/Burrow, Archon)
+  ;; Viewport required (ALL unit-targets, builds, Warp-Ins, Scan 399 / raw_abil=4448, Rally, spells, Siege/Burrow, Archon)
+  (check-equal? (classify-ability-locality 399 'point) 'viewport-screen); SCANNER_SWEEP (raw_abil=4448)
+  (check-equal? (classify-ability-locality 3673 'point) 'viewport-screen); RALLY_UNITS point
   (check-equal? (classify-ability-locality 23 'unit) 'viewport-screen)  ; ATTACK focus-fire!
   (check-equal? (classify-ability-locality 3666 'unit) 'viewport-screen); HARVEST_GATHER
   (check-equal? (classify-ability-locality 321 'point) 'viewport-screen); BUILD_BARRACKS
@@ -1438,7 +1439,401 @@
                 (format "Expected Protoss Warp-In during extended home-defense by frame <= 84, got ~a" warped-frame))
     ;; Camera snapped cleanly back to home-defense at (88, 48) after the 18f Pylon glance!
     (check-true (integer? returned-hd-frame))
-    (check-true (<= (- returned-hd-frame warped-frame) 24)))))
+    (check-true (<= (- returned-hd-frame warped-frame) 24)))
+
+  (test-case "Wave N.1 (1): Encapsulated unbound-macro-sync glances >= 56f to bind newly completed off-screen CC & Factory"
+    (check-equal? OVERDUE-UNBOUND-SYNC-WAIT-LOOPS 56)
+    (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                  #:initial-cam-x 32.0
+                                                  #:initial-cam-y 32.0))
+    ;; Frame 4: bind Main CC (501) on-screen, then jump camera to distant main-army crisis at (120, 120)
+    (define fp-init
+      (build-frame-perception
+       4
+       (list (hash 'id 6101 'type 'marine 'x 120.0 'y 120.0 'hp 45 'max-hp 45))
+       (list (hash 'id 501 'type 'command-center 'x 32.0 'y 32.0 'build-progress 1.0)
+             (hash 'id 502 'type 'command-center 'x 60.0 'y 48.0 'build-progress 0.45)
+             (hash 'id 503 'type 'factory 'x 63.0 'y 48.0 'build-progress 0.45))
+       '() '() #:race 'Terran))
+    (for ([frame (in-range 4 100 4)])
+      (define rf
+        (step-human-attention-controller!
+         ctrl fp-init frame '()
+         (list (make-camera-bid #:region-id 'main-army
+                                #:focus-x 120.0 #:focus-y 120.0
+                                #:salience 0.95 #:urgent-crisis? #t #:min-dwell-loops 24))))
+      ;; In-progress CC (502) & Factory (503) MUST NOT pull camera away from army while < 100% built!
+      (when (> frame 4)
+        (check-equal? (attention-feedback-cam-x (fairplay-step-result-feedback rf)) 120.0)))
+
+    ;; Frame 100: Natural CC (502) and Factory (503) complete off-screen at (60..63, 48) with ZERO intents emitted yet!
+    (define fp-done
+      (build-frame-perception
+       100
+       (list (hash 'id 6101 'type 'marine 'x 120.0 'y 120.0 'hp 45 'max-hp 45))
+       (list (hash 'id 501 'type 'command-center 'x 32.0 'y 32.0 'build-progress 1.0)
+             (hash 'id 502 'type 'command-center 'x 60.0 'y 48.0 'build-progress 1.0)
+             (hash 'id 503 'type 'factory 'x 63.0 'y 48.0 'build-progress 1.0))
+       '() '() #:race 'Terran))
+    (define bind-jump-frame #f)
+    (define bound-frame #f)
+    (define return-army-frame #f)
+    (for ([frame (in-range 100 220 4)])
+      (define rf
+        (step-human-attention-controller!
+         ctrl fp-done frame '()
+         (list (make-camera-bid #:region-id 'main-army
+                                #:focus-x 120.0 #:focus-y 120.0
+                                #:salience 0.95 #:urgent-crisis? #t #:min-dwell-loops 24))))
+      (define wcam (fairplay-step-result-wire-camera-action rf))
+      (define fb (fairplay-step-result-feedback rf))
+      (define cgs (attention-feedback-bound-control-group-tags fb))
+      (when (and (fairplay-camera-move? wcam)
+                 (not bind-jump-frame)
+                 (< (fairplay-dist2d (fairplay-camera-move-cam-x wcam)
+                                     (fairplay-camera-move-cam-y wcam)
+                                     60.0 48.0)
+                    4.0))
+        (set! bind-jump-frame frame)
+        (check-equal? (attention-feedback-dwell-remaining-loops fb) 18)
+        (check-false (attention-feedback-fixation-ready? fb)))
+      (when (and (not bound-frame)
+                 (memv 502 (hash-ref cgs 4 '()))
+                 (memv 503 (hash-ref cgs 6 '())))
+        (set! bound-frame frame))
+      (when (and bound-frame
+                 (not return-army-frame)
+                 (> frame bound-frame)
+                 (< (abs (- (attention-feedback-cam-x fb) 120.0)) 1.0))
+        (set! return-army-frame frame)))
+
+    ;; Glance jumped right at 100 + 56 = 156, bound both CC 502 (CG 4) and Factory 503 (CG 6) at 160, and returned by 176!
+    (check-equal? bind-jump-frame 156)
+    (check-equal? bound-frame 160)
+    (check-true (and (integer? return-army-frame) (<= (- return-army-frame bind-jump-frame) 24)))
+
+    ;; Now while camera watches army at (120, 120), global-hotkey SCV (524) on CC 502 & Tank (591) on Factory 503 fire 100% off-screen!
+    (define r-prod
+      (step-human-attention-controller!
+       ctrl fp-done 224
+       (list (make-intent-cmd #:source 'macro-train #:priority 1 #:squad-or-group-id 'cg-macro-prod
+                              #:unit-tags '(502) #:ability-id 524 #:target-kind 'none #:target-x 60.0 #:target-y 48.0)
+             (make-intent-cmd #:source 'macro-train #:priority 1 #:squad-or-group-id 'cg-macro-prod
+                              #:unit-tags '(503) #:ability-id 591 #:target-kind 'none #:target-x 63.0 #:target-y 48.0))))
+    (check-equal? (sort (map fairplay-unit-cmd-ability-id (fairplay-step-result-wire-unit-commands r-prod)) <)
+                  '(524 591)))
+
+  (test-case "Wave N.1 (2): Orbital Scanner Sweep (399 / raw_abil=4448) strictly gated to viewport-screen with 0 off-screen violations"
+    (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                  #:initial-cam-x 32.0
+                                                  #:initial-cam-y 32.0))
+    (define fp-oc
+      (build-frame-perception
+       40
+       (list (hash 'id 7101 'type 'scv 'x 30.0 'y 32.0 'hp 45 'max-hp 45))
+       (list (hash 'id 7001 'type 'orbital-command 'x 32.0 'y 32.0 'energy 100.0 'build-progress 1.0))
+       '() '() #:race 'Terran))
+    (define scan-it
+      (make-intent-cmd #:source 'macro-ability
+                       #:priority 1
+                       #:squad-or-group-id 'base-macro
+                       #:unit-tags '(7001)
+                       #:ability-id 399
+                       #:target-kind 'point
+                       #:target-x 96.0
+                       #:target-y 112.0))
+    ;; Frame 40: OC 7001 is bound in CG 4 on-screen, BUT scan target (96, 112) is off-screen -> MUST withhold 399 and jump camera!
+    (define r40 (step-human-attention-controller! ctrl fp-oc 40 (list scan-it)))
+    (check-null (fairplay-step-result-wire-unit-commands r40))
+    (check-true (fairplay-camera-move? (fairplay-step-result-wire-camera-action r40)))
+    (check-equal? (fairplay-camera-move-cam-x (fairplay-step-result-wire-camera-action r40)) 96.0)
+    ;; Frames 41..43: withheld during 4-loop visual fixation
+    (for ([f '(41 42 43)])
+      (check-null (fairplay-step-result-wire-unit-commands
+                   (step-human-attention-controller! ctrl fp-oc f (list scan-it)))))
+    ;; Frame 44: executes cleanly inside active viewport!
+    (define r44 (step-human-attention-controller! ctrl fp-oc 44 (list scan-it)))
+    (check-equal? (map fairplay-unit-cmd-ability-id (fairplay-step-result-wire-unit-commands r44)) '(399))
+    ;; Audit trace with raw_abil=4448 (abil_link=139, cmd_idx=0 -> 'viewport-action in replay parser): 0 violations!
+    (define raw-evs
+      (for/list ([ev (in-list (controller-step-results->trace-events
+                               (list (cons 40 r40) (cons 44 r44))
+                               #:initial-cam-xy '(32.0 . 32.0)))])
+        (if (eq? (fairplay-trace-ev-kind ev) 'cmd)
+            (let ([d (fairplay-trace-ev-data ev)])
+              (fairplay-trace-ev (fairplay-trace-ev-gl ev) (fairplay-trace-ev-uid ev) 'cmd
+                                 (list 'viewport-action (list-ref d 1) (list-ref d 2) (list-ref d 3)
+                                       (list-ref d 4) (list-ref d 5) 4448)))
+            ev)))
+    (define audit4448 (audit-event-trace-fairplay raw-evs 800 #:initial-cam-xy '(32.0 . 32.0) #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref audit4448 'metrics) 'offscreen_viewport_violations) 0)
+    (check-equal? (hash-ref (hash-ref audit4448 'metrics) 'fixation_lock_violations) 0))
+
+  (test-case "Wave N.1 (3): Small 4..7-unit pack non-splitting & morphing BanelingCocoon batch floor (#5169561 regression)"
+    ;; 1. 5 Zerglings (3 + 2 wing split with >= 4.5t span) NEVER split into < 4-unit sub-batches -> 1 cohesive 5-tag batch!
+    (define fp-5lings
+      (build-frame-perception
+       20
+       (for/list ([t '(9101 9102 9103 9104 9105)])
+         (hash 'id t 'type 'zergling 'x 70.0 'y 70.0 'hp 35 'max-hp 35))
+       '() '() '() #:race 'Zerg))
+    (define ctrl5 (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Zerg)
+                                                   #:initial-cam-x 70.0 #:initial-cam-y 70.0))
+    (define r-5split
+      (step-human-attention-controller!
+       ctrl5 fp-5lings 20
+       (append
+        (for/list ([t '(9101 9102 9103)])
+          (make-intent-cmd #:source 'tactical-viewport #:squad-or-group-id 'main-army
+                           #:unit-tags (list t) #:ability-id 23 #:target-kind 'point
+                           #:target-x 66.0 #:target-y 70.0 #:allow-2box-split? #t))
+        (for/list ([t '(9104 9105)])
+          (make-intent-cmd #:source 'tactical-viewport #:squad-or-group-id 'main-army
+                           #:unit-tags (list t) #:ability-id 23 #:target-kind 'point
+                           #:target-x 75.0 #:target-y 70.0 #:allow-2box-split? #t)))))
+    (check-equal? (length (fairplay-step-result-wire-unit-commands r-5split)) 1)
+    (check-equal? (length (fairplay-unit-cmd-unit-tags (car (fairplay-step-result-wire-unit-commands r-5split)))) 5)
+
+    ;; 2. 6 Zerglings split across two squads (`main-army` 3 Attack + `harass-prong-a` 3 Move) on screen -> 1 cohesive 6-tag batch!
+    (define fp-6lings
+      (build-frame-perception
+       48
+       (for/list ([t '(9101 9102 9103 9104 9105 9106)])
+         (hash 'id t 'type 'zergling 'x 70.0 'y 70.0 'hp 35 'max-hp 35))
+       '() '() '() #:race 'Zerg))
+    (define r-6merge
+      (step-human-attention-controller!
+       ctrl5 fp-6lings 48
+       (list (make-intent-cmd #:source 'tactical-viewport #:squad-or-group-id 'main-army
+                              #:unit-tags '(9101 9102 9103) #:ability-id 23 #:target-kind 'point
+                              #:target-x 65.0 #:target-y 68.0)
+             (make-intent-cmd #:source 'tactical-viewport #:squad-or-group-id 'harass-prong-a
+                              #:unit-tags '(9104 9105 9106) #:ability-id 16 #:target-kind 'point
+                              #:target-x 78.0 #:target-y 74.0)))) ; dist = 14.3t <= 24.0t viewport pack merge!
+    (check-equal? (length (fairplay-step-result-wire-unit-commands r-6merge)) 1)
+    (check-equal? (length (fairplay-unit-cmd-unit-tags (car (fairplay-step-result-wire-unit-commands r-6merge)))) 6)
+
+    ;; 3. #5169561 exact scenario: 7 active Banelings/Zerglings + 1 morphing `baneling-cocoon` (= 8 audit combat units),
+    ;;    with Zergling 9201 later dying as a cocoon (excluded via non-combat-tags) while 2-unit harass-prong-a spams!
+    (define fp-cocoon8
+      (build-frame-perception
+       4
+       (append
+        (list (hash 'id 9200 'type 'baneling-cocoon 'x 80.0 'y 80.0 'hp 50 'max-hp 50)
+              (hash 'id 9201 'type 'zergling 'x 80.0 'y 80.0 'hp 35 'max-hp 35))
+        (for/list ([t '(9202 9203 9204 9205 9206 9207)])
+          (hash 'id t 'type 'baneling 'x 80.0 'y 80.0 'hp 30 'max-hp 30)))
+       '() '() '() #:race 'Zerg))
+    (define ctrl-zc (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Zerg)
+                                                     #:initial-cam-x 80.0 #:initial-cam-y 80.0))
+    (define zc-rec '())
+    (for ([frame (in-range 4 900 4)])
+      (define pack-its
+        (cond
+          ;; First 13 steps (every 20f): 4-unit Baneling pack without 9201 (matching #5169561's 13 clean batches)
+          [(and (<= frame 260) (= (modulo frame 20) 4))
+           (list (make-intent-cmd #:source 'tactical-viewport #:squad-or-group-id 'main-army
+                                  #:unit-tags '(9202 9203 9204 9205) #:ability-id 23 #:target-kind 'point
+                                  #:target-x (+ 78.0 (* 2.5 (modulo (quotient frame 20) 4))) #:target-y 80.0))]
+          ;; Next steps: 5-unit main pack containing 9201 (which later dies as a cocoon!)
+          [(zero? (modulo frame 28))
+           (list (make-intent-cmd #:source 'tactical-viewport #:squad-or-group-id 'main-army
+                                  #:unit-tags '(9201 9202 9203 9204 9205) #:ability-id 23 #:target-kind 'point
+                                  #:target-x (+ 76.0 (* 3.0 (modulo (quotient frame 28) 4))) #:target-y 82.0))]
+          [else '()]))
+      ;; Continuous distant 2-Baneling harass-prong-a spam every 8 frames!
+      (define prong2
+        (if (zero? (modulo frame 8))
+            (list (make-intent-cmd #:source 'tactical-squad #:squad-or-group-id 'harass-prong-a
+                                   #:unit-tags '(9206 9207) #:ability-id 23 #:target-kind 'point
+                                   #:target-x (+ 24.0 (* 3.0 (modulo frame 5))) #:target-y 24.0))
+            '()))
+      (define rf (step-human-attention-controller! ctrl-zc fp-cocoon8 frame (append pack-its prong2)))
+      (set! zc-rec (cons (cons frame rf) zc-rec)))
+    (define zc-evs
+      (controller-step-results->trace-events (reverse zc-rec) #:initial-cam-xy '(80.0 . 80.0)))
+    (define zc-audit
+      (audit-event-trace-fairplay zc-evs 900
+                                  #:initial-cam-xy '(80.0 . 80.0)
+                                  #:non-combat-tags (seteqv 9200 9201) ; 9201 died mid-morph as BanelingCocoon!
+                                  #:combat-army-count 8
+                                  #:strict-bot? #t))
+    (check-true (>= (hash-ref (hash-ref zc-audit 'metrics) 'avg_combat_batch_tags) 4.0)
+                (format "Expected #5169561 cocoon-death regression avg_combat_batch_tags >= 4.0, got ~a"
+                        (hash-ref (hash-ref zc-audit 'metrics) 'avg_combat_batch_tags)))
+    (check-true (hash-ref (hash-ref zc-audit 'gates) 'FP8_VIEWPORT_LOCALITY_AND_BATCHING)))
+
+  (test-case "Wave N.1 Pass 2: remote-build & same-region wait-ht isolation + multi-base auto build spillover"
+    (check-equal? OVERDUE-BUILD-WAIT-LOOPS 32)
+    ;; 1. Simultaneous on-screen Main ChronoBoost ('base-macro) + on-screen Main Pylon ('base-build)
+    ;;    + off-screen (120, 120) Proxy Gateway ('macro-build -> 'remote-build) MUST NOT wipe wait-ht,
+    ;;    jumping camera to (120, 120) within <= 40 loops (32f wait) and placing 883 4 loops later!
+    (define ctrl-proxy (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Protoss)
+                                                        #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+    (define proxy-jump-f #f)
+    (define proxy-place-f #f)
+    (for ([frame (in-range 4 64 4)] #:unless proxy-place-f)
+      (define on-chrono
+        (make-intent-cmd #:source 'macro-ability #:priority 1 #:squad-or-group-id 'default
+                         #:unit-tags '(8001) #:ability-id 3755 #:target-kind 'unit
+                         #:target-x 32.0 #:target-y 32.0 #:target-unit-tag (+ 8000 frame)))
+      (define on-pylon
+        (make-intent-cmd #:source 'macro-build #:priority 1 #:squad-or-group-id 'base-build
+                         #:unit-tags '(8101) #:ability-id 881 #:target-kind 'point
+                         #:target-x 34.0 #:target-y 34.0))
+      (define off-proxy-gw
+        (make-intent-cmd #:source 'macro-build #:priority 1 #:squad-or-group-id 'base-build
+                         #:unit-tags '(8102) #:ability-id 883 #:target-kind 'point
+                         #:target-x 120.0 #:target-y 120.0))
+      (define r (step-human-attention-controller!
+                 ctrl-proxy #f frame (list on-chrono on-pylon off-proxy-gw)))
+      (define wcam (fairplay-step-result-wire-camera-action r))
+      (when (and (fairplay-camera-move? wcam)
+                 (not proxy-jump-f)
+                 (< (fairplay-dist2d (fairplay-camera-move-cam-x wcam)
+                                     (fairplay-camera-move-cam-y wcam)
+                                     120.0 120.0)
+                    2.0))
+        (set! proxy-jump-f frame))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands r))])
+        (when (and (= (fairplay-unit-cmd-ability-id c) 883)
+                   (< (fairplay-dist2d (fairplay-unit-cmd-target-x c)
+                                       (fairplay-unit-cmd-target-y c)
+                                       120.0 120.0)
+                      2.0))
+          (set! proxy-place-f frame))))
+    (check-true (integer? proxy-jump-f) "Expected camera jump to off-screen proxy (120, 120)")
+    (check-true (<= (- proxy-jump-f 4) 40)
+                (format "Expected proxy jump within <= 40 loops, got ~a" (- proxy-jump-f 4)))
+    (check-equal? proxy-place-f (+ proxy-jump-f 4))
+
+    ;; 2. Same-region ('base-macro) coexistence: continuous on-screen P1 MULE (32, 32)
+    ;;    alongside off-screen P2 ScannerSweep (96, 112) under on-screen 'main-army crisis
+    ;;    preserves wait-ht['base-macro] and promotes cur-overdue? at 80f (frame 84 -> scan 88)!
+    (define ctrl-same (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                       #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+    (define same-jump-f #f)
+    (define same-scan-f #f)
+    (for ([frame (in-range 4 120 4)] #:unless same-scan-f)
+      (define on-mule
+        (make-intent-cmd #:source 'macro-ability #:priority 1 #:squad-or-group-id 'base-macro
+                         #:unit-tags '(9001) #:ability-id 171 #:target-kind 'unit
+                         #:target-x 32.0 #:target-y 32.0 #:target-unit-tag (+ 9100 frame)))
+      (define off-scan
+        (make-intent-cmd #:source 'macro-ability #:priority 2 #:squad-or-group-id 'base-macro
+                         #:unit-tags '(9002) #:ability-id 399 #:target-kind 'point
+                         #:target-x 96.0 #:target-y 112.0))
+      (define on-army-crisis
+        (list (make-camera-bid #:region-id 'main-army #:focus-x 32.0 #:focus-y 32.0
+                               #:salience 0.92 #:urgent-crisis? #t #:min-dwell-loops 24)))
+      (define r (step-human-attention-controller!
+                 ctrl-same #f frame (list on-mule off-scan) on-army-crisis))
+      (define wcam (fairplay-step-result-wire-camera-action r))
+      (when (and (fairplay-camera-move? wcam)
+                 (not same-jump-f)
+                 (< (fairplay-dist2d (fairplay-camera-move-cam-x wcam)
+                                     (fairplay-camera-move-cam-y wcam)
+                                     96.0 112.0)
+                    2.0))
+        (set! same-jump-f frame))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands r))])
+        (when (= (fairplay-unit-cmd-ability-id c) 399)
+          (set! same-scan-f frame))))
+    (check-equal? same-jump-f 84)
+    (check-equal? same-scan-f 88)
+
+    ;; 3. Multi-base 'auto infrastructure placement spillover in step-live-bot-runtime!:
+    ;;    (a) Main (32, 32) crowded (>= 7 structures), Natural (60, 48) ready (< 6 structures) -> spills to Natural!
+    (define main-8-bldgs
+      (list (hash 'id 10001 'type 'nexus 'x 32.0 'y 32.0 'hp 1000 'max-hp 1000 'build-progress 1.0)
+            (hash 'id 10011 'type 'assimilator 'x 28.0 'y 34.0 'hp 450 'max-hp 450 'build-progress 1.0)
+            (hash 'id 10012 'type 'assimilator 'x 36.0 'y 28.0 'hp 450 'max-hp 450 'build-progress 1.0)
+            (hash 'id 10013 'type 'pylon 'x 35.0 'y 35.0 'hp 200 'max-hp 200 'build-progress 1.0)
+            (hash 'id 10014 'type 'pylon 'x 30.0 'y 36.0 'hp 200 'max-hp 200 'build-progress 1.0)
+            (hash 'id 10015 'type 'pylon 'x 36.0 'y 32.0 'hp 200 'max-hp 200 'build-progress 1.0)
+            (hash 'id 10016 'type 'gateway 'x 37.0 'y 35.0 'hp 500 'max-hp 500 'build-progress 1.0 'order-count 1)
+            (hash 'id 10017 'type 'cybernetics-core 'x 34.0 'y 37.0 'hp 550 'max-hp 550 'build-progress 1.0)))
+    (define nat-nexus
+      (hash 'id 10002 'type 'nexus 'x 60.0 'y 48.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+    (define third-nexus
+      (hash 'id 10003 'type 'nexus 'x 92.0 'y 48.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+    (define probes-3base
+      (append
+       (for/list ([i (in-range 12)])
+         (hash 'id (+ 10101 i) 'type 'probe 'x 31.0 'y 32.0 'hp 20 'max-hp 20 'shield 20 'max-shield 20))
+       (for/list ([i (in-range 12)])
+         (hash 'id (+ 10201 i) 'type 'probe 'x 59.0 'y 48.0 'hp 20 'max-hp 20 'shield 20 'max-shield 20))
+       (for/list ([i (in-range 12)])
+         (hash 'id (+ 10301 i) 'type 'probe 'x 91.0 'y 48.0 'hp 20 'max-hp 20 'shield 20 'max-shield 20))))
+    (define spillover-build-aids '(881 883 884 889 893)) ; Pylon, Gateway, Forge, Stargate, Robo
+    (define rt-nat (make-live-bot-runtime #:race 'Protoss))
+    (define nat-spill-xy #f)
+    (for ([frame (in-range 6000 6160 4)] #:unless nat-spill-xy)
+      (define res
+        (step-live-bot-runtime!
+         rt-nat
+         (hash 'frame frame
+               'race 'Protoss
+               'enemy-race 'Terran
+               'minerals 1400
+               'gas 400
+               'supply-used 66
+               'supply-cap 68
+               'mineral-harvesters 36
+               'vespene-harvesters 6
+               'base-x 32.0 'base-y 32.0
+               'natural-x 60.0 'natural-y 48.0
+               'third-x 92.0 'third-y 48.0
+               'ally-buildings (append main-8-bldgs (list nat-nexus third-nexus))
+               'ally-units probes-3base
+               'mineral-patches (list (hash 'id 10901 'type 'mineral-field 'x 26.0 'y 32.0 'mineral-contents 1500)
+                                      (hash 'id 10902 'type 'mineral-field 'x 66.0 'y 48.0 'mineral-contents 1500)
+                                      (hash 'id 10903 'type 'mineral-field 'x 98.0 'y 48.0 'mineral-contents 1500)))))
+      (define fp-res (hash-ref res 'fairplay-step-result))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands fp-res))] #:unless nat-spill-xy)
+        (when (memv (fairplay-unit-cmd-ability-id c) spillover-build-aids)
+          (set! nat-spill-xy (cons (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c))))))
+    (check-true (pair? nat-spill-xy) "Expected Protoss auto build command emitted via remote-build camera jump to Natural")
+    (check-true (<= (fairplay-dist2d (car nat-spill-xy) (cdr nat-spill-xy) 60.0 48.0) 14.0)
+                (format "Expected spillover build near Natural (60, 48), got ~a" nat-spill-xy))
+
+    ;;    (b) Once Natural (60, 48) ALSO has >= 6 structures, auto builds spill to Third (92, 48)!
+    (define nat-extra-5
+      (list (hash 'id 10021 'type 'assimilator 'x 56.0 'y 50.0 'hp 450 'max-hp 450 'build-progress 1.0)
+            (hash 'id 10022 'type 'assimilator 'x 64.0 'y 44.0 'hp 450 'max-hp 450 'build-progress 1.0)
+            (hash 'id 10023 'type 'pylon 'x 63.0 'y 51.0 'hp 200 'max-hp 200 'build-progress 1.0)
+            (hash 'id 10024 'type 'pylon 'x 58.0 'y 52.0 'hp 200 'max-hp 200 'build-progress 1.0)
+            (hash 'id 10025 'type 'gateway 'x 64.0 'y 51.0 'hp 500 'max-hp 500 'build-progress 1.0 'order-count 1)))
+    (define rt-third (make-live-bot-runtime #:race 'Protoss))
+    (define third-spill-xy #f)
+    (for ([frame (in-range 6000 6160 4)] #:unless third-spill-xy)
+      (define res
+        (step-live-bot-runtime!
+         rt-third
+         (hash 'frame frame
+               'race 'Protoss
+               'enemy-race 'Terran
+               'minerals 1400
+               'gas 400
+               'supply-used 66
+               'supply-cap 68
+               'mineral-harvesters 36
+               'vespene-harvesters 6
+               'base-x 32.0 'base-y 32.0
+               'natural-x 60.0 'natural-y 48.0
+               'third-x 92.0 'third-y 48.0
+               'ally-buildings (append main-8-bldgs (list nat-nexus) nat-extra-5 (list third-nexus))
+               'ally-units probes-3base
+               'mineral-patches (list (hash 'id 10901 'type 'mineral-field 'x 26.0 'y 32.0 'mineral-contents 1500)
+                                      (hash 'id 10902 'type 'mineral-field 'x 66.0 'y 48.0 'mineral-contents 1500)
+                                      (hash 'id 10903 'type 'mineral-field 'x 98.0 'y 48.0 'mineral-contents 1500)))))
+      (define fp-res (hash-ref res 'fairplay-step-result))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands fp-res))] #:unless third-spill-xy)
+        (when (memv (fairplay-unit-cmd-ability-id c) spillover-build-aids)
+          (set! third-spill-xy (cons (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c))))))
+    (check-true (pair? third-spill-xy) "Expected Protoss auto build command emitted via remote-build camera jump to Third")
+    (check-true (<= (fairplay-dist2d (car third-spill-xy) (cdr third-spill-xy) 92.0 48.0) 14.0)
+                (format "Expected spillover build near Third (92, 48), got ~a" third-spill-xy)))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

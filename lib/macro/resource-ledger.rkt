@@ -29,6 +29,7 @@
          refusal-active?
          make-resource-ledger
          ledger-open-slot-count
+         slot-has-active-reservation?
          resolve-producer-slot-for-node
          ledger-can-commit-without-delay?
          ledger-try-commit!
@@ -82,6 +83,9 @@
             (max 0.0 (exact->inexact v))
             default))
       default))
+
+(define (clamp-fl v lo hi)
+  (max lo (min hi (exact->inexact v))))
 
 ;; Computes `(values m-rate-sec g-rate-sec)` from live harvesters, bases, MULEs, and rich geysers.
 (define (compute-live-income-rates mineral-harvesters
@@ -217,7 +221,7 @@
       (+ (count-equivalent-structures tot tl-bldg)
          (ht-int tot rx-bldg)))
     (define n-bare-for-addon (max 0 (- n-fac tot-addons)))
-    (define n-naked-train (max 0 (- n-fac n-tl n-rx)))
+    (define n-naked-train (max 0 (- n-fac (max (+ n-tl n-rx) tot-addons))))
 
     (ensure-slot! tl-slot n-tl)
     ;; In SC2 LotV, a TechLab addon's internal research queue is disjoint from the parent
@@ -352,14 +356,18 @@
         (define tl-s (string->symbol (string-append (symbol->string raw-slot) "-techlab")))
         (define rx-s (string->symbol (string-append (symbol->string raw-slot) "-reactor")))
         (define nk-s (string->symbol (string-append (symbol->string raw-slot) "-naked")))
+        (define bare-s (string->symbol (string-append (symbol->string raw-slot) "-bare")))
         (if (memq tl-s (sc2-tech-node-prereqs node))
             tl-s
             (cond
               [(> (ledger-open-slot-count ledger rx-s) 0) rx-s]
-              [(> (ledger-open-slot-count ledger nk-s) 0) nk-s]
+              [(and (> (ledger-open-slot-count ledger nk-s) 0)
+                    (not (slot-has-active-reservation? ledger bare-s)))
+               nk-s]
               [(and (> (ledger-open-slot-count ledger tl-s) 0)
                     (not (slot-has-active-reservation? ledger tl-s)))
                tl-s]
+              [(> (ledger-open-slot-count ledger nk-s) 0) nk-s]
               [else rx-s]))]
        [(and (eq? kind 'train) (eq? raw-slot 'gateway))
         (if (> (ledger-open-slot-count ledger 'warp-gate) 0)
@@ -395,6 +403,16 @@
      (define tot-gw (ht-int slots 'gateway 0))
      (define non-wg (max 0 (- tot-gw cur-target)))
      (- cur-target (max 0 (- used-b non-wg)))]
+    [(or (and (eq? slot-b 'barracks-bare) (memq target-slot '(barracks-naked barracks)))
+         (and (eq? slot-b 'factory-bare)  (memq target-slot '(factory-naked factory)))
+         (and (eq? slot-b 'starport-bare) (memq target-slot '(starport-naked starport))))
+     (- cur-target used-b)]
+    [(or (and (eq? slot-b 'barracks-naked) (eq? target-slot 'barracks-bare))
+         (and (eq? slot-b 'factory-naked)  (eq? target-slot 'factory-bare))
+         (and (eq? slot-b 'starport-naked) (eq? target-slot 'starport-bare)))
+     (define tot-nk (ht-int slots slot-b 0))
+     (define non-bare (max 0 (- tot-nk cur-target)))
+     (- cur-target (max 0 (- used-b non-bare)))]
     [else cur-target]))
 
 (define (resource-wait-sec need avail rate)
@@ -535,10 +553,28 @@
      (when (> (ht-int slots 'warp-gate 0) new-gw)
        (hash-set! slots 'warp-gate new-gw))]
     [(memq slot-b '(barracks-reactor barracks-naked barracks-techlab))
-     (hash-set! slots 'barracks (max 0 (- (ht-int slots 'barracks 0) used-b)))]
+     (hash-set! slots 'barracks (max 0 (- (ht-int slots 'barracks 0) used-b)))
+     (when (and (eq? slot-b 'barracks-naked)
+                (> (ht-int slots 'barracks-bare 0) (ht-int slots 'barracks-naked 0)))
+       (hash-set! slots 'barracks-bare (ht-int slots 'barracks-naked 0)))]
     [(memq slot-b '(factory-reactor factory-naked factory-techlab))
-     (hash-set! slots 'factory (max 0 (- (ht-int slots 'factory 0) used-b)))]
+     (hash-set! slots 'factory (max 0 (- (ht-int slots 'factory 0) used-b)))
+     (when (and (eq? slot-b 'factory-naked)
+                (> (ht-int slots 'factory-bare 0) (ht-int slots 'factory-naked 0)))
+       (hash-set! slots 'factory-bare (ht-int slots 'factory-naked 0)))]
     [(memq slot-b '(starport-reactor starport-naked starport-techlab))
+     (hash-set! slots 'starport (max 0 (- (ht-int slots 'starport 0) used-b)))
+     (when (and (eq? slot-b 'starport-naked)
+                (> (ht-int slots 'starport-bare 0) (ht-int slots 'starport-naked 0)))
+       (hash-set! slots 'starport-bare (ht-int slots 'starport-naked 0)))]
+    [(eq? slot-b 'barracks-bare)
+     (hash-set! slots 'barracks-naked (max 0 (- (ht-int slots 'barracks-naked 0) used-b)))
+     (hash-set! slots 'barracks (max 0 (- (ht-int slots 'barracks 0) used-b)))]
+    [(eq? slot-b 'factory-bare)
+     (hash-set! slots 'factory-naked (max 0 (- (ht-int slots 'factory-naked 0) used-b)))
+     (hash-set! slots 'factory (max 0 (- (ht-int slots 'factory 0) used-b)))]
+    [(eq? slot-b 'starport-bare)
+     (hash-set! slots 'starport-naked (max 0 (- (ht-int slots 'starport-naked 0) used-b)))
      (hash-set! slots 'starport (max 0 (- (ht-int slots 'starport 0) used-b)))])
   (void))
 
@@ -817,24 +853,36 @@
         (* 2.7 (exact->inexact (min 2 r-geysers))) ; physics: 1-2 geysers of baseline recovery flow
         0.0))
 
-  (define m-need-raw
-    (max 30.0 ; physics: minimal 30M mineral backbone demand floor
-         (- (+ (* MACRO-FLOW-HORIZON-SEC (+ m-fac-sec m-worker-sec))
-               (exact->inexact res-min-tot))
-            m0)))
-  (define g-need-unclamped
-    (max 0.0
-         (- (max (* MACRO-FLOW-HORIZON-SEC (max (+ g-fac-sec fwd-tech-gas-sec) zero-gas-recovery-sec))
-                 (exact->inexact res-gas-tot))
-            g0)))
+  ;; Rate-based Vespene stoichiometry (eliminates `30*rate - g0` cliff oscillation at `120..250G`!):
+  ;; Damp `g-rate-demand` smoothly ONLY when `g0` exceeds a genuine surplus (`350 + res_gas`),
+  ;; while retaining acute mineral-starved dampening when `m0 < 100` & `g0 > max(162, res_gas + 100)`.
+  (define g-rate-demand0
+    (max (+ g-fac-sec
+            fwd-tech-gas-sec
+            (/ (exact->inexact res-gas-tot) MACRO-FLOW-HORIZON-SEC))
+         zero-gas-recovery-sec
+         (if (and (>= w-alive 22) (> r-geysers 0)) ; pro-data: >= 22 workers maintains steady midgame geyser harvest
+             (* 1.65 (exact->inexact (min 2 r-geysers))) ; physics: ~1.65 G/sec per geyser baseline tech/upgrade flow
+             0.0)))
+  (define m-rate-demand
+    (max 1.5 ; physics: >= 1.5 M/sec minimal mineral backbone demand floor
+         (+ m-fac-sec
+            m-worker-sec
+            (/ (exact->inexact res-min-tot) MACRO-FLOW-HORIZON-SEC))))
+  (define surplus-floor
+    (+ 350.0 (exact->inexact res-gas-tot))) ; pro-data: > 350G above reserved gas begins smooth surplus taper
+  (define gas-surplus-mult
+    (clamp-fl (- 1.0 (/ (max 0.0 (- g0 surplus-floor)) 550.0)) 0.0 1.0)) ; governor-param: 550G smooth taper span
+  (define g-rate-damped0 (* g-rate-demand0 gas-surplus-mult))
 
-  ;; Continuous mineral-starved dampening when M_0 < 100 and G_0 > max(162, G_res + 100)
-  (define g-need
-    (if (and (< m0 MACRO-MIN-STARVED-CUTOFF)
-             (> g0 (max MACRO-GAS-SURPLUS-FLOOR
-                        (+ (exact->inexact res-gas-tot) MACRO-GAS-SURPLUS-ABOVE-RES))))
-        (* g-need-unclamped (max 0.0 (min 1.0 (/ m0 MACRO-MIN-STARVED-CUTOFF))))
-        g-need-unclamped))
+  (define min-starved-surplus-gas?
+    (and (< m0 MACRO-MIN-STARVED-CUTOFF)
+         (> g0 (max MACRO-GAS-SURPLUS-FLOOR
+                    (+ (exact->inexact res-gas-tot) MACRO-GAS-SURPLUS-ABOVE-RES)))))
+  (define g-rate-demand
+    (if min-starved-surplus-gas?
+        (* g-rate-damped0 (clamp-fl (/ m0 MACRO-MIN-STARVED-CUTOFF) 0.0 1.0))
+        g-rate-damped0))
 
   (define y-m MACRO-MINERAL-RATE-PER-WORKER-SEC)
   (define tot-g-denom (max 1 r-geysers r-rich))
@@ -846,19 +894,15 @@
 
   (define max-gas-slots (* SC2-IDEAL-WORKERS-PER-GEYSER r-geysers))
   (define max-allowed-g (min max-gas-slots (max 0 (- w-alive MACRO-MIN-MINERAL-BACKBONE))))
-  (define min-starved-surplus-gas?
-    (and (< m0 MACRO-MIN-STARVED-CUTOFF)
-         (> g0 (max MACRO-GAS-SURPLUS-FLOOR
-                    (+ (exact->inexact res-gas-tot) MACRO-GAS-SURPLUS-ABOVE-RES)))))
   (define g-star-raw
     (cond
       [(<= max-allowed-g 0) 0]
       [(and bo-saturate-geysers? (not min-starved-surplus-gas?))
        max-allowed-g] ; physics: saturate BO-constructed geysers unless #:pull-off-gas is active
-      [(<= g-need 1e-6) 0]
+      [(<= g-rate-demand 1e-6) 0]
       [else
-       (define gw-effort (/ g-need y-g))
-       (define mw-effort (/ m-need-raw y-m))
+       (define gw-effort (/ g-rate-demand y-g))
+       (define mw-effort (/ m-rate-demand y-m))
        (define frac (/ gw-effort (max 1e-6 (+ mw-effort gw-effort))))
        (inexact->exact (round (* (exact->inexact w-alive) frac)))]))
 

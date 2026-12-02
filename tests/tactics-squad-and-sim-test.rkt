@@ -110,17 +110,23 @@
               (format "expected < 0.12 ms per rollout, got ~a ms" mean-ms)))
 
 (test-case "Closing-time attrition & Siege Tank standoff without unit-name lists"
-  ;; 7 Roaches at x=50 facing 4 Sieged Tanks + 6 Marines at x=64 (14 tiles away)
-  (define roaches
-    (for/list ([i (in-range 7)]) (mk-unit (+ 10 i) 'roach 50.0 (+ 48.0 (* 0.6 i)))))
+  ;; 7 Roaches at x=48 facing 4 Sieged Tanks + 6 Marines at x=64 (16 tiles away, outside 15.0t danger ring -> 'standoff)
+  (define roaches-standoff
+    (for/list ([i (in-range 7)]) (mk-unit (+ 10 i) 'roach 48.0 (+ 48.0 (* 0.6 i)))))
+  ;; 7 Roaches at x=50 facing 4 Sieged Tanks at x=64 (14 tiles away, inside <=15.0t danger ring -> 'retreat outside 15.5t)
+  (define roaches-danger
+    (for/list ([i (in-range 7)]) (mk-unit (+ 30 i) 'roach 50.0 (+ 48.0 (* 0.6 i)))))
   (define siege-line
     (append
      (for/list ([i (in-range 4)]) (mk-unit (+ 50 i) 'siege-tank-sieged 64.0 (+ 48.0 i)))
      (for/list ([i (in-range 6)]) (mk-unit (+ 60 i) 'marine 62.0 (+ 48.0 (* 0.5 i))))))
-  (define v (simulate-squad-engagement roaches siege-line))
+  (define v (simulate-squad-engagement roaches-standoff siege-line))
   (check-equal? (sim-verdict-recommended-action v) 'standoff)
-  (check-true (>= (sim-verdict-standoff-radius v) 15.4))
-  (check-true (> (sim-verdict-first-contact-loss-frac v) 0.25))
+  (check-true (>= (sim-verdict-standoff-radius v) 15.5))
+  (check-true (> (sim-verdict-first-contact-loss-frac v) 0.15))
+  (define v-danger (simulate-squad-engagement roaches-danger siege-line))
+  (check-equal? (sim-verdict-recommended-action v-danger) 'retreat)
+  (check-true (> (sim-verdict-first-contact-loss-frac v-danger) 0.25))
 
   ;; Conversely, overwhelming Roach + Ravager + Viper force breaks the same line cleanly
   (define breaker-force
@@ -859,6 +865,296 @@
                        (and (eq? (tactical-command-batch-squad-id b) 'main-army)
                             (= (length (tactical-command-batch-unit-tags b)) 11)))
                      batches-fp8)))
+
+(test-case "Wave N.1 (a): 10 Roaches at 11.5t vs 8 Sieged Tanks return 'retreat and step OUTSIDE 15.5t (zero suicide dive)"
+  (define home-z
+    (list (mk-bldg 9001 'hatchery 32.5 32.5)
+          (mk-bldg 9002 'hatchery 52.0 32.0)))
+  (define roaches-10
+    (for/list ([i (in-range 10)])
+      (mk-unit (+ 9101 i) 'roach 88.5 (+ 77.5 (* 0.5 i)))))
+  (define tanks-8
+    (for/list ([i (in-range 8)])
+      (mk-unit (+ 9201 i) 'siege-tank-sieged 100.0 (+ 76.5 (* 0.9 i)))))
+  (define v-sim (simulate-squad-engagement roaches-10 tanks-8))
+  (check-equal? (sim-verdict-recommended-action v-sim) 'retreat)
+  (check-true (>= (sim-verdict-standoff-radius v-sim) 15.5))
+
+  (define eng (make-tactics-engine-state))
+  (define intent
+    (make-default-macro-tactical-intent
+     #:posture 'counter-timing
+     #:timing-attack-ready? #t
+     #:primary-objective-xy (cons 160.0 160.0)
+     #:defend-bases-xy '((32.5 . 32.5) (52.0 . 32.0))))
+  (define fp
+    (build-frame-perception 9000 roaches-10 home-z tanks-8 '()
+                            #:supply-used 60.0 #:supply-cap 86.0 #:race 'Zerg))
+  (define bud
+    (make-default-fairplay-tactical-budget
+     #:frame 9000 #:cam-x 88.5 #:cam-y 80.0 #:camera-fixated? #t
+     #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 2))
+  (define res (step-tactics-engine! eng fp #f intent bud (make-order-ledger)))
+  (define main-sv
+    (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army))
+           (tactics-step-result-squad-views res)))
+  (check-not-false main-sv)
+  (check-equal? (squad-view-state main-sv) 'retreat)
+  (define batches (tactics-step-result-command-batches res))
+  (check-false (ormap (lambda (b)
+                        (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-attack-unit)))
+                      batches)
+               "Outnumbered Roaches at 11.5t vs 8 Sieged Tanks must NOT emit suicide ATTACK commands!")
+  (define move-batches
+    (filter (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) batches))
+  (check-true (pair? move-batches))
+  (for ([mb (in-list move-batches)])
+    (define tx (tactical-command-batch-target-x mb))
+    (define ty (tactical-command-batch-target-y mb))
+    (define min-tank-dist
+      (apply min (for/list ([tk (in-list tanks-8)])
+                   (define kx (hash-ref tk 'x))
+                   (define ky (hash-ref tk 'y))
+                   (sqrt (+ (sqr (- tx kx)) (sqr (- ty ky)))))))
+    (check-true (> min-tank-dist 15.5)
+                (format "Retreat MOVE target (~a, ~a) must step cleanly outside 15.5t Tank shell range (got ~a)"
+                        tx ty min-tank-dist))))
+
+(test-case "Wave N.1 (b): 10,900 maxed army on 6 bases vs 1,200 OWM fog belief + 1 unseen building commits and sweeps every pad"
+  (define six-bases
+    (list (mk-bldg 9301 'hive 32.5 32.5)
+          (mk-bldg 9302 'hatchery 52.0 32.0)
+          (mk-bldg 9303 'hatchery 34.0 58.0)
+          (mk-bldg 9304 'hatchery 74.0 34.0)
+          (mk-bldg 9305 'hatchery 36.0 86.0)
+          (mk-bldg 9306 'hatchery 98.0 36.0)))
+  (define defend-pts
+    '((32.5 . 32.5) (52.0 . 32.0) (34.0 . 58.0) (74.0 . 34.0) (36.0 . 86.0) (98.0 . 36.0)))
+  ;; Build 10,900-value maxed Zerg army: 12 Ultralisks (5,400) + 20 Hydralisks (3,000) + 25 Roaches (2,500) = 10,900 val
+  (define (make-maxed-army cx cy)
+    (append
+     (for/list ([i (in-range 12)])
+       (mk-unit (+ 9401 i) 'ultralisk (+ cx (* 0.4 (modulo i 4))) (+ cy (* 0.4 (quotient i 4)))))
+     (for/list ([i (in-range 20)])
+       (mk-unit (+ 9421 i) 'hydralisk (+ cx (* 0.35 (modulo i 5))) (+ cy 1.5 (* 0.35 (quotient i 5)))))
+     (for/list ([i (in-range 25)])
+       (mk-unit (+ 9451 i) 'roach (+ cx (* 0.35 (modulo i 5))) (+ cy 3.0 (* 0.35 (quotient i 5)))))))
+
+  (define owm (make-opponent-world-model 'Terran))
+  ;; Seed OWM with 1 unseen enemy building at (160, 128) and expansion pads across the map, then step into fog
+  (define pad-coords '((160.0 . 160.0) (140.0 . 160.0) (160.0 . 128.0) (128.0 . 160.0) (160.0 . 96.0)))
+  (define neutral-mins
+    (for*/list ([pt-idx (in-range (length pad-coords))]
+                [m-idx (in-range 6)])
+      (define pt (list-ref pad-coords pt-idx))
+      (define tid (+ 99000 (* pt-idx 10) m-idx))
+      (hasheq 'id tid 'tag tid 'type 'mineral-field
+              'x (+ (car pt) 4.5 (* 0.5 (modulo m-idx 3)))
+              'y (+ (cdr pt) -1.5 (* 1.0 (quotient m-idx 3)))
+              'contents 1500 'mineral-contents 1500 'display-type 1)))
+  (step-opponent-world-model!
+   owm
+   (hasheq 'frame 24000 'race 'Zerg 'enemy-race 'Terran
+           'ally-units (make-maxed-army 80.0 80.0) 'ally-buildings six-bases
+           'enemy-units '()
+           'enemy-buildings (list (hasheq 'id 9801 'tag 9801 'type 'barracks
+                                          'x 160.0 'y 128.0 'hp 1000.0 'max-hp 1000.0 'display-type 1))
+           'expansion-pads pad-coords
+           'neutral-units neutral-mins
+           'base-x 32.5 'base-y 32.5 'natural-x 52.0 'natural-y 32.0
+           'enemy-x 160.0 'enemy-y 160.0))
+  ;; Pin summary to 1,200 believed army value + 1 unseen building in OWM known-bldgs
+  (define sum0 (opponent-world-model-last-summary owm))
+  (set-opponent-world-model-last-summary!
+   owm
+   (struct-copy opponent-world-summary sum0
+                [believed-total-army-value 1200.0]
+                [unaccounted-minerals 800.0]
+                [unaccounted-gas 200.0]
+                [known-bldg-counts (hasheq 'barracks 1)]))
+
+  (define reg (make-squad-registry))
+  (define intent
+    (make-default-macro-tactical-intent
+     #:posture 'macro-expand
+     #:timing-attack-ready? #f
+     #:primary-objective-xy (cons 160.0 160.0)
+     #:defend-bases-xy defend-pts
+     #:harass-enabled? #f))
+
+  ;; Step simulated march: army must commit immediately (never stall at home) and sweep every pad in pad-coords!
+  (define cur-x 80.0)
+  (define cur-y 80.0)
+  (define cleared-pads (make-hash))
+  (for ([step-i (in-range 24)])
+    (define fr (+ 24100 (* step-i 32)))
+    (define army-now (make-maxed-army cur-x cur-y))
+    (define fp-now
+      (build-frame-perception fr army-now six-bases '() '()
+                              #:supply-used 196.0 #:supply-cap 200.0 #:race 'Zerg))
+    (step-squad-registry! reg fp-now owm intent)
+    (define main-sq (hash-ref (squad-registry-squads reg) 'main-army))
+    (check-equal? (squad-record-state main-sq) 'commit
+                  (format "10,900 maxed army stalled in state ~a at step ~a!" (squad-record-state main-sq) step-i))
+    ;; Advance army toward squad objective and record pads sight-cleared within <= 9.0t
+    (set! cur-x (squad-record-objective-x main-sq))
+    (set! cur-y (squad-record-objective-y main-sq))
+    (for ([pt (in-list pad-coords)])
+      (when (<= (sqrt (+ (sqr (- cur-x (car pt))) (sqr (- cur-y (cdr pt))))) 9.0)
+        (hash-set! cleared-pads pt #t))))
+  (check-equal? (hash-count cleared-pads) (length pad-coords)
+                (format "Expected all ~a pads swept, cleared ~a: ~v"
+                        (length pad-coords) (hash-count cleared-pads) (hash-keys cleared-pads))))
+
+(test-case "Wave N.1 (c): 1,400 army vs 5,000 OWM fog belief holds at home choke"
+  (define home-z
+    (list (mk-bldg 9601 'hatchery 32.5 32.5)
+          (mk-bldg 9602 'hatchery 52.0 32.0)))
+  ;; 14 Roaches = 1,400 value (28 supply) at natural front
+  (define roaches-14
+    (for/list ([i (in-range 14)])
+      (mk-unit (+ 9701 i) 'roach (+ 56.0 (* 0.35 i)) 36.0)))
+  (define fog-5000-owm
+    (opponent-world-summary
+     10000 'Terran 3 6 3 58 0 #f #f #f #f
+     12000 4200 2200 1500 1000 0 0
+     48.0 4000.0 1200.0 500.0 60.0 5000.0 24.0 6 #f #f #f #f #f 0 0
+     (hasheq) (hasheq 'orbital-command 3 'barracks 5 'factory 2)))
+  (define intent
+    (make-default-macro-tactical-intent
+     #:posture 'counter-timing
+     #:timing-attack-ready? #t
+     #:primary-objective-xy (cons 160.0 160.0)
+     #:defend-bases-xy '((32.5 . 32.5) (52.0 . 32.0))
+     #:harass-enabled? #f))
+  (define reg (make-squad-registry))
+  (for ([fr (in-list '(10000 10040 10080))])
+    (define fp
+      (build-frame-perception fr roaches-14 home-z '() '()
+                              #:supply-used 64.0 #:supply-cap 92.0 #:race 'Zerg))
+    (step-squad-registry! reg fp fog-5000-owm intent)
+    (define main-sq (hash-ref (squad-registry-squads reg) 'main-army))
+    (check-not-equal? (squad-record-state main-sq) 'commit)
+    (check-equal? (sim-verdict-recommended-action (squad-record-verdict main-sq)) 'standoff)
+    (check-true (< (squad-record-anchor-x main-sq) 85.0))))
+
+(test-case "Wave N.1 Pass 2 (d): <22 supply non-cheese main-army holds at home vs unscouted fog and resets after Reaper defense"
+  (define home-t
+    (list (mk-bldg 9801 'orbital-command 32.0 32.0)
+          (mk-bldg 9802 'orbital-command 52.0 32.0)))
+  ;; 10 Marines = 10 supply (<22 minimum expedition supply) at natural front
+  (define marines-10
+    (for/list ([i (in-range 10)])
+      (mk-unit (+ 9811 i) 'marine (+ 54.0 (* 0.4 i)) 34.0)))
+  ;; Unscouted midgame OWM with tiny raw believed-army-val = 120.0 at 5:30 (frame 7392)
+  (define unscouted-owm
+    (opponent-world-summary
+     7392 'Zerg 1 0 1 16 0 #f #f #f #f
+     2200 100 1800 0 100 0 0
+     12.0 100.0 120.0 20.0 4.0 120.0 0.0 0 #f #f #f #f #f 0 0
+     (hasheq) (hasheq 'hatchery 1)))
+  (define intent
+    (make-default-macro-tactical-intent
+     #:posture 'macro-expand
+     #:timing-attack-ready? #f
+     #:army-safety-floor 20.0
+     #:primary-objective-xy (cons 160.0 160.0)
+     #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0))
+     #:harass-enabled? #f))
+  (define reg (make-squad-registry))
+  ;; 1. Unscouted fog at 5:30: 10 Marines hold at stage-anchor (never drip-feed across map!)
+  (for ([fr (in-list '(7392 7432 7472))])
+    (define fp
+      (build-frame-perception fr marines-10 home-t '() '()
+                              #:supply-used 42.0 #:supply-cap 66.0 #:race 'Terran))
+    (step-squad-registry! reg fp unscouted-owm intent)
+    (define main-sq (hash-ref (squad-registry-squads reg) 'main-army))
+    (check-not-equal? (squad-record-state main-sq) 'commit)
+    (check-true (< (squad-record-anchor-x main-sq) 75.0)))
+  ;; 2. Enemy Reaper jumps into natural (56, 33): squad defends home, then returns to 'stage once Reaper dies!
+  (define reaper-in-base (list (mk-unit 9899 'reaper 56.0 33.0)))
+  (define fp-reaper
+    (build-frame-perception 7500 marines-10 home-t reaper-in-base '()
+                            #:supply-used 42.0 #:supply-cap 66.0 #:race 'Terran))
+  (step-squad-registry! reg fp-reaper unscouted-owm intent)
+  ;; Once Reaper is dead/fled for >=18f, <22-sup squad must NOT stay in 'commit marching to (160, 160)
+  (for ([fr (in-list '(7540 7580 7620))])
+    (define fp-after
+      (build-frame-perception fr marines-10 home-t '() '()
+                              #:supply-used 42.0 #:supply-cap 66.0 #:race 'Terran))
+    (step-squad-registry! reg fp-after unscouted-owm intent))
+  (define sq-after (hash-ref (squad-registry-squads reg) 'main-army))
+  (check-not-equal? (squad-record-state sq-after) 'commit)
+  (check-true (< (squad-record-anchor-x sq-after) 75.0)))
+
+(test-case "Wave N.1 Pass 2 (e): 4x4 corner sweep & FactoryFlying Queen AA dispatch without premature pad clearance"
+  (define home-z
+    (list (mk-bldg 9901 'hatchery 32.0 32.0)
+          (mk-bldg 9902 'hatchery 52.0 32.0)
+          (mk-bldg 9903 'hatchery 72.0 32.0)))
+  ;; Zerglings + 3 home Hatchery Queens (0 Hydras/Mutas): Queens must release when enemy THs are cleared & FactoryFlying exists!
+  (define (mk-sweep-army ax ay)
+    (append (list (mk-unit 9911 'queen 33.0 33.0 #:energy 75.0)
+                  (mk-unit 9912 'queen 53.0 33.0 #:energy 75.0)
+                  (mk-unit 9913 'queen 73.0 33.0 #:energy 75.0))
+            (for/list ([i (in-range 48)])
+              (mk-unit (+ 9920 i) 'zergling (+ ax (* 0.3 (modulo i 8))) (+ ay (* 0.3 (quotient i 8)))))))
+  (define lifted-fac
+    (hasheq 'id 9991 'tag 9991 'type 'factory-flying 'unit-type 'factory-flying
+            'x 152.0 'y 129.0 'z 10.0 'hp 1250.0 'max-hp 1250.0 'shield 0.0 'max-shields 0.0
+            'flying? #t 'is-flying #t 'display-type 1 'build-progress 1.0))
+  (define owm (make-opponent-world-model))
+  (step-opponent-world-model!
+   owm
+   (hasheq 'frame 20000 'race 'Zerg 'enemy-race 'Terran
+           'base-x 32.0 'base-y 32.0 'enemy-x 168.0 'enemy-y 168.0
+           'ally-units (mk-sweep-army 168.0 168.0) 'ally-buildings home-z
+           'enemy-units '() 'enemy-buildings '()))
+  (define intent
+    (make-default-macro-tactical-intent
+     #:posture 'anti-turtle
+     #:timing-attack-ready? #t
+     #:primary-objective-xy (cons 168.0 168.0)
+     #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0) (72.0 . 32.0))
+     #:harass-enabled? #f))
+  (define reg (make-squad-registry))
+  ;; Step 1: Clear enemy main (168, 168) while FactoryFlying floats at (152, 129)
+  (define fp1
+    (build-frame-perception 20100 (mk-sweep-army 168.0 168.0) home-z '() (list lifted-fac)
+                            #:supply-used 180.0 #:supply-cap 200.0 #:race 'Zerg))
+  (define-values (svs1 _nd1 _hb1) (step-squad-registry! reg fp1 owm intent))
+  (define all-squad-tags1 (apply append (map squad-view-unit-tags svs1)))
+  ;; At least 2 of the 3 Hatchery Queens must be released into combat squads to shoot down FactoryFlying!
+  (check-true (>= (count (lambda (qt) (memv qt all-squad-tags1)) '(9911 9912 9913)) 2))
+  (define main-sq1 (hash-ref (squad-registry-squads reg) 'main-army))
+  (check-equal? (squad-record-state main-sq1) 'commit)
+  ;; Band 2 must target FactoryFlying at (152, 129), and standing near (152, 129) while FactoryFlying lives must NOT mark it cleared
+  (check-true (<= (sqrt (+ (sqr (- (squad-record-objective-x main-sq1) 152.0))
+                           (sqr (- (squad-record-objective-y main-sq1) 129.0))))
+                  2.0))
+  (define fp2
+    (build-frame-perception 20140 (mk-sweep-army 150.0 129.0) home-z '() (list lifted-fac)
+                            #:supply-used 180.0 #:supply-cap 200.0 #:race 'Zerg))
+  (step-squad-registry! reg fp2 owm intent)
+  (check-false (hash-has-key? (squad-registry-visited-sweep-pads reg) '(cleared 25 . 22)))
+  ;; Step 2: Once FactoryFlying dies, 4x4 grid sweeps edge/corner quantiles (0.10 & 0.90 -> reaches <=35 and >=160!)
+  (define cx 150.0)
+  (define cy 129.0)
+  (define hit-high-edge? #f)
+  (define hit-low-corner? #f)
+  (for ([k (in-range 20)])
+    (define fp-k
+      (build-frame-perception (+ 20200 (* k 32)) (mk-sweep-army cx cy) home-z '() '()
+                              #:supply-used 180.0 #:supply-cap 200.0 #:race 'Zerg))
+    (step-squad-registry! reg fp-k owm intent)
+    (define msq (hash-ref (squad-registry-squads reg) 'main-army))
+    (set! cx (squad-record-objective-x msq))
+    (set! cy (squad-record-objective-y msq))
+    (when (or (>= cx 160.0) (>= cy 160.0)) (set! hit-high-edge? #t))
+    (when (or (<= cx 36.0) (<= cy 36.0)) (set! hit-low-corner? #t)))
+  (check-true (and hit-high-edge? hit-low-corner?)
+              (format "Expected 4x4 grid to sweep both >=160 high edge (~a) and <=36 low edge/corner (~a)"
+                      hit-high-edge? hit-low-corner?)))
 
 ))
 

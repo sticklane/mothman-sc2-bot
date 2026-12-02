@@ -22,6 +22,7 @@
          "../opponent-world-model.rkt"
          "../plan/pro-curves.rkt"
          "../plan/endgame-supply-cycling.rkt"
+         "../neural/goal-cortex.rkt"
          "macro-types.rkt"
          "tech-dag.rkt"
          "resource-ledger.rkt"
@@ -36,13 +37,16 @@
          run-worker-training!)
 
 (define WE-SAFETY-PARITY-FACTOR       0.90)   ; governor-param: 0.90 Lanchester defender advantage parity
+(define WE-PASSIVE-FOG-ARMY-WEIGHT    0.35)   ; governor-param: 0.35 passive fog-army discount vs imminent arrival threat
+(define WE-ACTIVE-ARMY-WEIGHT         0.85)   ; governor-param: 0.85 active pressure army weight
 (define WE-PINNED-SAT-THRESH          0.68)   ; pro-data: 0.68 mineral saturation expand trigger when pinning enemy
 (define WE-STANDARD-SAT-THRESH        0.85)   ; pro-data: 0.85 mineral saturation expand trigger
 (define WE-BANK-SURGE-EXPAND-MIN      1000)   ; physics: >= 1000M on >= 2 bases triggers surge expansion
 (define WE-DUAL-EXPAND-BANK-MIN       1800)   ; physics: >= 1800M bank allows 2 concurrent expansions
 (define WE-OVERSAT-BUFFER-PER-BASE    4)      ; physics: 4 pre-trained workers/base ready to transfer on expand finish
 (define WE-PENDING-BASE-PRETRAIN-MAX  8)      ; physics: up to 8 pre-trained workers for nearly-done expansion
-(define WE-PT-SURVIVAL-MIN-CUTOFF     150)    ; physics: < 150M under acute home breach pauses Probe/SCV for defender
+(define WE-PT-SURVIVAL-MIN-CUTOFF     100)    ; physics: < 100M under acute home breach pauses Probe/SCV for defender
+(define WE-GOAL-WORKER-FLOOR          0.35)   ; governor-param: >= 0.35 neural worker activation enables continuous TownHall training
 (define WE-GEYSER-MIN-STARVED-CUTOFF  135)    ; physics: < 135M with surplus gas suppresses new geyser builds
 (define WE-GEYSER-SURPLUS-GAS-CUTOFF  260)    ; physics: >= 260G surplus gas while mineral-poor pauses geysers
 (define WE-ORBITAL-MAX-BASES          3)      ; pro-data: bases 1..3 morph to Orbital Command; 4th+ frontier -> PF
@@ -53,7 +57,10 @@
    target-bases          ;; Exact-Positive-Integer
    army-safety-floor     ;; Flonum
    ally-army-supply      ;; Flonum
-   zerg-yield-larva?)    ;; Boolean
+   zerg-worker-frac      ;; Flonum in [0.0, 1.0]
+   pt-workers-committed? ;; Boolean
+   imminent-home-threat  ;; Flonum in [0.0, 1.0]
+   goals)                ;; #f or goal-activations
   #:transparent)
 
 (define (ht-int ht k [d 0])
@@ -93,7 +100,7 @@
   (for/or ([r (in-list (resource-ledger-reservations ledger))])
     (eq? (ledger-request-action-kind (ledger-reservation-req r)) 'expand)))
 
-(define (plan-worker-and-expand! st ledger input bo-front)
+(define (plan-worker-and-expand! st ledger input bo-front #:goals [goals #f])
   (define race (macro-step-input-race input))
   (define enemy-race (macro-step-input-enemy-race input))
   (define frame (macro-step-input-frame input))
@@ -167,17 +174,38 @@
              (owm-control-signals-inferred-proxy-rush-floor sig))
         0.0))
   (define sat-ramp (clamp-fl (/ (exact->inexact (- workers 20)) 40.0) 0.15 0.85)) ; pro-data: 20->60 worker safety ramp
+  (define enemy-active-pressure?
+    (or under-attack? (> proxy-p 0.0) enemy-stopped-exp?))
   (define p-arrival
     (max (if under-attack? 1.0 0.0)
          proxy-p
          (if enemy-stopped-exp? 0.95 0.0) ; pro-data: stopped-expanding opponent funnels resources to army
          sat-ramp))
-  (define s-enemy-eff (max vis-near-sup imm-enemy-sup (* 0.85 bel-enemy-sup)))
+  (define s-enemy-eff
+    (if enemy-active-pressure?
+        (max vis-near-sup imm-enemy-sup (* WE-ACTIVE-ARMY-WEIGHT bel-enemy-sup))
+        (max vis-near-sup imm-enemy-sup (* WE-PASSIVE-FOG-ARMY-WEIGHT bel-enemy-sup))))
   (define s-safe (* WE-SAFETY-PARITY-FACTOR s-enemy-eff p-arrival))
+  (define ally-val-est
+    (if (frame-perception? fp)
+        (exact->inexact (fp-ally-army-val fp))
+        (* 75.0 ally-army-sup))) ; physics: ~75 resource value per army supply
+  (define imm-home-thr
+    (if real-home-threat?
+        (tanh (/ home-val-34 (max 200.0 (+ (* 0.70 ally-val-est) 150.0)))) ; physics: normalized perimeter threat ratio
+        0.0))
 
-  ;; 2. Strategic Posture Resolution
+  ;; 2. Strategic Posture & Bounded Playbook Lifecycle Resolution
   (define pb (and (bo-front-result? bo-front) (bo-front-result-active-playbook bo-front)))
   (define cheese-meta (and (bo-playbook? pb) (bo-playbook-cheese-meta pb)))
+  (define handoff (and (bo-front-result? bo-front) (bo-front-result-handoff bo-front)))
+  (define handoff-cap-expired?
+    (or (and handoff
+             (> (bo-handoff-spec-worker-cap-release-sec handoff) 0.0)
+             (>= sec (bo-handoff-spec-worker-cap-release-sec handoff)))
+        (and cheese-meta
+             (> (bo-cheese-meta-fallback-macro-sec cheese-meta) 0.0)
+             (>= sec (bo-cheese-meta-fallback-macro-sec cheese-meta)))))
   (define forced-p (and (bo-front-result? bo-front) (bo-front-result-forced-posture bo-front)))
   (define turtle-cnt
     (max (owm-control-signals-enemy-siege-or-turtle-count sig)
@@ -202,27 +230,34 @@
                 (>= home-val-34 BO-HOME-THREAT-VAL-34)
                 (< ally-army-sup (max 4.0 s-safe)))) ; physics: >= 175 val rush outnumbering local defenders
        'defend-rush]
-      [(and cheese-meta (< sec (bo-cheese-meta-fallback-macro-sec cheese-meta)))
+      [(and cheese-meta
+            (not handoff-cap-expired?)
+            (< sec (bo-cheese-meta-fallback-macro-sec cheese-meta)))
        'cheese-commit]
       [(and (>= turtle-cnt 3) (>= t-bases enemy-est-bases) (not under-attack?)) ; pro-data: >= 3 static/siege = turtle
        'anti-turtle]
-      [(or (>= ally-army-sup (max 28.0 (* 1.25 (max 14.0 bel-enemy-sup)))) ; pro-data: >= 28 supply & >= 1.25x army advantage timing
-           (and (>= enemy-workers-killed 8) (>= ally-army-sup s-safe))     ; pro-data: >= 8 worker kills punish window
+      [(or (and (goal-activations? goals)
+                (> bel-enemy-sup 0.0)
+                (>= (goal-activations-push goals) 0.56) ; governor-param: >= 0.56 neural push activation timing
+                (>= ally-army-sup (max 24.0 (* 1.20 bel-enemy-sup)))) ; pro-data: >= 24 supply & >= 1.20x army lead
+           (and (>= workers 40)                         ; pro-data: >= 40 workers mature 2-3 base timing
+                (> bel-enemy-sup 0.0)
+                (>= ally-army-sup (max 36.0 (* 1.35 (max 16.0 bel-enemy-sup))))) ; pro-data: >= 36 supply & >= 1.35x army lead
+           (and (>= enemy-workers-killed 8) (>= ally-army-sup s-safe)) ; pro-data: >= 8 worker kills punish window
            (owm-control-signals-swarm-host-cooldown-window? sig))
        'counter-timing]
       [else 'macro-expand]))
   (set-macro-engine-state-last-posture! st posture)
 
-  ;; 3. 4-Trigger Expansion Controller (runs post-handoff, or emergency if 0 bases)
+  ;; 3. Target Bases (`B*`) & Physical + Pro-Curve Worker Target (`W*`)
   (define handoff-active?
     (or (not (bo-front-result? bo-front))
         (bo-front-result-handoff-active? bo-front)))
-  (define handoff (and (bo-front-result? bo-front) (bo-front-result-handoff bo-front)))
   (define max-bases-cap
     (cond
-      [(and (eq? posture 'cheese-commit) cheese-meta)
+      [(and (eq? posture 'cheese-commit) cheese-meta (not handoff-cap-expired?))
        (bo-cheese-meta-max-bases cheese-meta)]
-      [(and handoff (bo-handoff-spec-max-bases handoff))
+      [(and handoff (bo-handoff-spec-max-bases handoff) (not handoff-cap-expired?))
        (bo-handoff-spec-max-bases handoff)]
       [else 8])) ; sc2-constant: max practical expansion pads per side
 
@@ -235,7 +270,7 @@
   (define zerg-ahead-bonus
     (if (and (eq? race 'Zerg)
              (or (< t-bases 3)
-                 (>= workers (if (= t-bases 3) 40 48)))) ; pro-data: 40w before 4th Hatch, 48w before 5th+ Hatch
+                 (>= workers (if (= t-bases 3) 44 48)))) ; pro-data: 44w before 4th Hatch, 48w before 5th+ Hatch
         1
         0))
   (define owm-match-bases
@@ -248,15 +283,27 @@
         (fp-base-half-depletion-horizon-sec fp)
         (values +inf.0 0 0.0)))
   (define th-lead-sec (race-townhall-half-deplete-lead-sec race))
-  (define patch-halving-due?
+  (define raw-halving?
     (or (<= min-half-deplete-sec th-lead-sec) (> expiring-bases 0)))
+  (define post-halving-slots
+    (+ (* 16.0 (max 0.5 (- (exact->inexact t-bases)
+                           (* 0.5 (exact->inexact (max 1 expiring-bases)))))) ; physics: -8 mineral slots per halving base
+       (* 3.0 (exact->inexact r-geysers)))) ; physics: 3 Vespene harvesters per ready geyser
+  (define patch-halving-due?
+    (and raw-halving?
+         (>= (exact->inexact workers) (* 0.90 post-halving-slots)))) ; physics: expand when workers fill >=90% of post-halving slots
 
   (define map-pinned? (owm-offensive-map-pin? fp owm))
-  (define sat-thresh (if map-pinned? WE-PINNED-SAT-THRESH WE-STANDARD-SAT-THRESH))
   (define sat-ratio
     (/ (exact->inexact workers)
        (exact->inexact (max 1 (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (max 1 r-bases))))))
-  (define sat-expand-due? (and (>= r-bases 1) (>= sat-ratio sat-thresh)))
+  (define eff-sat-thresh
+    (if map-pinned? WE-PINNED-SAT-THRESH WE-STANDARD-SAT-THRESH))
+  (define sat-expand-due?
+    (and (>= r-bases 1)
+         (= pend-bases 0)
+         (or (< r-bases 3) (>= sec 365.0) (>= workers 46)) ; pro-data: saturate 3 bases (>=46w or >6:05) before 4th base
+         (>= sat-ratio eff-sat-thresh)))
   ;; Zerg open Larvae represent ~60M/Larva of immediate production capacity, not idle float!
   (define larva-spend-headroom
     (if (eq? race 'Zerg)
@@ -286,73 +333,16 @@
              (and (not under-attack?) (>= ally-army-sup (* 0.50 s-safe))) ; governor-param: peaceful map allows >= 0.50x s-safe expand
              map-pinned?
              bank-surge-due?)))
+  (define want-expand-now?
+    (or (= t-bases 0)
+        (and handoff-active?
+             expand-safe?
+             (< t-bases target-bases)
+             (< pend-bases max-pend-exp))))
 
-  (when (or (= t-bases 0)
-            (and handoff-active?
-                 expand-safe?
-                 (< t-bases target-bases)
-                 (< pend-bases max-pend-exp)))
-    (define exp-sym (race-expand-sym race))
-    (define exp-node (lookup-sc2-tech-node exp-sym))
-    (define anchors (macro-step-input-anchors-xy input))
-    (define exp-xy
-      (and (hash? anchors)
-           (cond
-             [(= t-bases 1) (hash-ref anchors 'natural #f)]
-             [(= t-bases 2) (hash-ref anchors 'third #f)]
-             [else #f])))
-    (define exp-req
-      (ledger-request exp-sym
-                      'worker-expand
-                      'T1-core
-                      'expand
-                      (sc2-tech-node-min-cost exp-node)
-                      0
-                      0
-                      'worker
-                      0.0
-                      1
-                      exp-xy
-                      (cond
-                        [patch-halving-due? 'expand-patch-depletion]
-                        [bank-surge-due?    'expand-bank-surge]
-                        [sat-expand-due?    'expand-saturation]
-                        [else               'expand-pro-curve])))
-    (unless (ledger-try-commit! ledger exp-req)
-      (ledger-reserve! ledger exp-req)))
-
-  ;; 4. Terran Bare Command Center Morphs (`orbital-command` on 1..3, `planetary-fortress` on 4+)
-  ;; Pause greedy 150M Orbital morphs during active rush defense unless bank >= 350M (`econ-20..22`).
-  (when (and (eq? race 'Terran)
-             (> (ledger-open-slot-count ledger 'townhall-bare) 0)
-             (or (not (memq posture '(defend-worker-rush defend-rush)))
-                 (>= (resource-ledger-avail-min ledger) 350))) ; physics: >= 350M covers defenders + Bunker + OC
-    (define morph-sym
-      (if (and (>= r-bases (add1 WE-ORBITAL-MAX-BASES))
-               (> (count-equivalent-structures rdy 'engineering-bay) 0))
-          'planetary-fortress
-          (and (> (count-equivalent-structures rdy 'barracks) 0)
-               'orbital-command)))
-    (when morph-sym
-      (define mnode (lookup-sc2-tech-node morph-sym))
-      (define mreq
-        (ledger-request morph-sym
-                        'worker-expand
-                        'T1-core
-                        'morph-bldg
-                        (sc2-tech-node-min-cost mnode)
-                        (sc2-tech-node-gas-cost mnode)
-                        0
-                        'townhall-bare
-                        (tech-node-slot-duration-sec mnode)
-                        1
-                        #f
-                        'morph-bare-townhall))
-      (unless (ledger-try-commit! ledger mreq)
-        (ledger-reserve! ledger mreq))))
-
-  ;; 5. Physical + Pro-Curve Worker Target (`W*`)
-  (define exp-active? (or (> pend-bases 0) (reservation-has-expand? ledger)))
+  ;; Compute `W*` BEFORE TownHall / Expansion commits so Disjoint TownHall Worker Continuity
+  ;; runs ahead of midgame `400M` CC/Nexus and `150M` Orbital/tech reservations!
+  (define exp-active? (or (> pend-bases 0) want-expand-now? (reservation-has-expand? ledger)))
   (define exp-sym (race-expand-sym race))
   (define th-build-sec
     (/ (exact->inexact (sc2-tech-node-build-frames (lookup-sc2-tech-node exp-sym)))
@@ -400,12 +390,11 @@
         pro-w0))
   (define bo-w-cap
     (cond
-      [(and (eq? posture 'cheese-commit) cheese-meta)
+      [(and (eq? posture 'cheese-commit) cheese-meta (not handoff-cap-expired?))
        (bo-cheese-meta-worker-cap cheese-meta)]
       [(and handoff
             (bo-handoff-spec-worker-cap handoff)
-            (or (<= (bo-handoff-spec-worker-cap-release-sec handoff) 0.0)
-                (< sec (bo-handoff-spec-worker-cap-release-sec handoff))))
+            (not handoff-cap-expired?))
        (bo-handoff-spec-worker-cap handoff)]
       [else #f]))
   (define race-macro-cap
@@ -435,16 +424,136 @@
 
   ;; Zerg structures consume a live Drone when morphed; keep +2 Drone morph-replacement lead
   ;; post-handoff (strictly bounded by `race-macro-cap` and physical slots).
+  ;; When neural `g_workers >= 0.50` in `macro-expand` post-handoff, allow physical saturation
+  ;; of already-completed bases up to `pro_w + 6` so 1-base-skewed mirror curves (e.g. TvT 39w@6m)
+  ;; never cap a 3-Orbital economy below `>= 43` workers!
   (define zerg-morph-lead
     (if (and (eq? race 'Zerg) handoff-active?) 2.0 0.0)) ; physics: 2-Drone structure-morph replacement buffer
+  (define g-workers-prelim
+    (if (goal-activations? goals) (goal-activations-workers goals) 0.80)) ; governor-param: default 0.80 worker activation
+  (define base-pro-ceil
+    (inexact->exact (ceiling (+ pro-w zerg-morph-lead))))
+  (define eff-pro-ceil
+    (if (and (eq? race 'Terran)
+             handoff-active?
+             (memq posture '(macro-expand counter-timing anti-turtle))
+             (>= r-bases 3)     ; pro-data: >= 3 ready bases unlocks 46-worker mirror floor
+             (>= sec 330.0)     ; pro-data: >= 5:30 3-base saturation window
+             (>= g-workers-prelim 0.50)) ; governor-param: >= 0.50 neural worker activation
+        (max base-pro-ceil (min w-phys 46)) ; pro-data: >= 46w floor on 3+ bases fixes 1-base-skewed TvT curve
+        base-pro-ceil))
   (define w-star
     (max SC2-STARTING-WORKERS
          (min (or bo-w-cap race-macro-cap)
               end-w-cap
-              (inexact->exact (ceiling (+ pro-w zerg-morph-lead)))
+              eff-pro-ceil
               (+ w-phys w-buf))))
 
-  ;; 6. Post-Handoff Demand-Driven Vespene Geysers
+  ;; Continuous Neural Larva Split (`zerg-worker-frac` in [0.0, 1.0])
+  (define zerg-acute-breach?
+    (or (eq? posture 'defend-worker-rush)
+        (and under-attack? (< ally-army-sup 6.0)) ; physics: < 6 army supply during active in-base attack
+        (> imm-home-thr 0.70))) ; governor-param: > 0.70 imminent home threat yields 100% Larvae to defenders
+  (define zerg-peaceful-droning?
+    (and (not under-attack?)
+         (< imm-enemy-sup 2.0) ; physics: < 2 reachable enemy supply = zero mid-map pressure
+         (>= ally-army-sup (max 6.0 s-safe)))) ; pro-data: >= 6 standing army supply & safety floor covered
+  (define zerg-worker-frac
+    (cond
+      [(not (eq? race 'Zerg)) 1.0]
+      [zerg-acute-breach? 0.0]
+      [(or (and (not handoff-active?) (not under-attack?) (< imm-enemy-sup 4.0)) ; physics: < 4 supply peaceful opening
+           zerg-peaceful-droning?)
+       1.0]
+      [(goal-activations? goals)
+       (goal-larva-worker-fraction goals)]
+      [else 0.75])) ; governor-param: default 0.75 Drone Larva share when goals omitted
+
+  ;; 4. Disjoint TownHall Worker Continuity Law (Terran & Protoss):
+  ;; TownHall worker training (`'townhall-any`, 50M / 12s) is physically disjoint from
+  ;; military/tech buildings, so it runs at `'T1-core` AHEAD of midgame 400M CC/Nexus,
+  ;; Orbital, tech-chain, and upgrade mineral reservations whenever `g_workers >= 0.35`
+  ;; and we are NOT in an acute in-base survival deficit!
+  (define g-workers
+    (if (goal-activations? goals) (goal-activations-workers goals) 0.80)) ; governor-param: default 0.80 worker activation
+  (define pt-acute-survival-deficit?
+    (or (eq? posture 'defend-worker-rush)
+        (and under-attack?
+             (< (resource-ledger-avail-min ledger) WE-PT-SURVIVAL-MIN-CUTOFF)
+             (< ally-army-sup s-safe))))
+  (define pre-plan
+    (worker-expand-plan posture w-star target-bases s-safe ally-army-sup
+                        zerg-worker-frac #f imm-home-thr goals))
+  (define pt-ran-early?
+    (if (and (memq race '(Terran Protoss))
+             (>= g-workers WE-GOAL-WORKER-FLOOR)
+             (not pt-acute-survival-deficit?))
+        (begin
+          (run-worker-training! ledger input pre-plan #:tier 'T1-core #:preserve-bare-for-oc? #t)
+          #t)
+        #f))
+
+  ;; 5. 4-Trigger Midgame Expansion Commit / Reservation (post-handoff, or emergency if 0 bases)
+  (when want-expand-now?
+    (define exp-node (lookup-sc2-tech-node exp-sym))
+    (define anchors (macro-step-input-anchors-xy input))
+    (define exp-xy
+      (and (hash? anchors)
+           (cond
+             [(= t-bases 1) (hash-ref anchors 'natural #f)]
+             [(= t-bases 2) (hash-ref anchors 'third #f)]
+             [else #f])))
+    (define exp-req
+      (ledger-request exp-sym
+                      'worker-expand
+                      'T1-core
+                      'expand
+                      (sc2-tech-node-min-cost exp-node)
+                      0
+                      0
+                      'worker
+                      0.0
+                      1
+                      exp-xy
+                      (cond
+                        [patch-halving-due? 'expand-patch-depletion]
+                        [bank-surge-due?    'expand-bank-surge]
+                        [sat-expand-due?    'expand-saturation]
+                        [else               'expand-pro-curve])))
+    (unless (ledger-try-commit! ledger exp-req)
+      (ledger-reserve! ledger exp-req)))
+
+  ;; 6. Terran Bare Command Center Morphs (`orbital-command` on 1..3, `planetary-fortress` on 4+)
+  ;; Pause greedy 150M Orbital morphs during active rush defense unless bank >= 350M (`econ-20..22`).
+  (when (and (eq? race 'Terran)
+             (> (ledger-open-slot-count ledger 'townhall-bare) 0)
+             (or (not (memq posture '(defend-worker-rush defend-rush)))
+                 (>= (resource-ledger-avail-min ledger) 350))) ; physics: >= 350M covers defenders + Bunker + OC
+    (define morph-sym
+      (if (and (>= r-bases (add1 WE-ORBITAL-MAX-BASES))
+               (> (count-equivalent-structures rdy 'engineering-bay) 0))
+          'planetary-fortress
+          (and (> (count-equivalent-structures rdy 'barracks) 0)
+               'orbital-command)))
+    (when morph-sym
+      (define mnode (lookup-sc2-tech-node morph-sym))
+      (define mreq
+        (ledger-request morph-sym
+                        'worker-expand
+                        'T1-core
+                        'morph-bldg
+                        (sc2-tech-node-min-cost mnode)
+                        (sc2-tech-node-gas-cost mnode)
+                        0
+                        'townhall-bare
+                        (tech-node-slot-duration-sec mnode)
+                        1
+                        #f
+                        'morph-bare-townhall))
+      (unless (ledger-try-commit! ledger mreq)
+        (ledger-reserve! ledger mreq))))
+
+  ;; 7. Post-Handoff Demand-Driven Vespene Geysers
   (define gas-pull-active?
     (and (bo-front-result? bo-front)
          (> (bo-front-result-active-gas-pull-count bo-front) 0)))
@@ -491,26 +600,24 @@
                       'geyser-stoichiometry))
     (ledger-try-commit! ledger greq))
 
-  ;; Zerg shared-larva safety rule: yield `'larva` to Stage 4 combat units first when under
-  ;; active attack/rush or with < 6 army supply, without starving peaceful 3-base Drone
-  ;; saturation against fog-of-war enemy economy estimates.
-  (define zerg-yield-larva?
-    (and (eq? race 'Zerg)
-         (or (memq posture '(defend-worker-rush defend-rush))
-             (and under-attack? (< ally-army-sup s-safe))
-             (< ally-army-sup 6.0)))) ; governor-param: < 6 standing army supply yields Larva first
-
   (worker-expand-plan
    posture
    w-star
    target-bases
    s-safe
    ally-army-sup
-   zerg-yield-larva?))
+   zerg-worker-frac
+   pt-ran-early?
+   imm-home-thr
+   goals))
 
-;; Commits batched worker training up to `worker-target` subject to safety & ledger slack.
-(define (run-worker-training! ledger input plan)
+;; Commits batched worker training up to `worker-target` subject to safety, Larva quota, & ledger slack.
+(define (run-worker-training! ledger input plan
+                              #:max-larva-quota [max-larva-quota #f]
+                              #:tier [tier 'T2-macro]
+                              #:preserve-bare-for-oc? [preserve-bare-for-oc? #f])
   (define race (macro-step-input-race input))
+  (define rdy (macro-step-input-ready-bldg-counts input))
   (define posture (worker-expand-plan-posture plan))
   (define w-star (worker-expand-plan-worker-target plan))
   (define s-safe (worker-expand-plan-army-safety-floor plan))
@@ -521,34 +628,55 @@
     (max (+ (macro-step-input-mineral-harvesters input)
             (macro-step-input-gas-harvesters input))
          (count-equivalent-units (macro-step-input-unit-counts input) w-sym)))
-  (define deficit (- w-star workers))
+  (define committed-this-step
+    (for/sum ([r (in-list (ledger-committed-requests ledger))]
+              #:when (eq? (ledger-request-id r) w-sym))
+      (ledger-request-count r)))
+  (define deficit (- w-star (+ workers committed-this-step)))
 
-  ;; P/T disjoint-TownHall pause ONLY during acute home breach (`w18-tac-2` 12-Pool survival)
+  (define-values (_hv34 _hv18 _hs34 home-under-attack?)
+    (fp-home-threat-values fp))
+  ;; P/T disjoint-TownHall pause ONLY during acute in-base survival deficit (< 100M & ally-sup < s-safe)
   (define pt-acute-pause?
     (and (not (eq? race 'Zerg))
          (or (eq? posture 'defend-worker-rush)
-             (and (eq? posture 'defend-rush)
-                  (< ally-sup s-safe)
-                  (or (< (resource-ledger-avail-min ledger) WE-PT-SURVIVAL-MIN-CUTOFF)
-                      (and (frame-perception? fp) (fp-enemy-near-th-26? fp)))))))
+             (and home-under-attack?
+                  (< (resource-ledger-avail-min ledger) WE-PT-SURVIVAL-MIN-CUTOFF)
+                  (< ally-sup s-safe)))))
 
   (cond
     [(or (<= deficit 0)
          (eq? posture 'defend-worker-rush)
-         pt-acute-pause?)
+         pt-acute-pause?
+         (and max-larva-quota (<= max-larva-quota 0)))
      0]
     [else
      (define w-node (lookup-sc2-tech-node w-sym))
      (define slot (resolve-producer-slot-for-node ledger w-sym))
-     (define open-cnt (ledger-open-slot-count ledger slot))
-     (define batch (min deficit (max 0 open-cnt)))
+     (define open-cnt0 (ledger-open-slot-count ledger slot))
+     (define open-bare (ledger-open-slot-count ledger 'townhall-bare))
+     (define r-bases (count-equivalent-structures rdy 'command-center))
+     (define hold-bare-oc-slot?
+       (and preserve-bare-for-oc?
+            (eq? race 'Terran)
+            (> open-bare 0)
+            (> (- open-cnt0 open-bare) 0) ; physics: >= 1 Orbital already open to train SCV simultaneously
+            (> (count-equivalent-structures rdy 'barracks) 0)
+            (<= r-bases WE-ORBITAL-MAX-BASES)
+            (>= (resource-ledger-avail-min ledger) 200))) ; physics: 200M funds 1 SCV + 150M Orbital morph simultaneously
+     (define open-cnt (if hold-bare-oc-slot? (max 1 (sub1 open-cnt0)) open-cnt0))
+     (define capped-open
+       (if (and max-larva-quota (eq? slot 'larva))
+           (min open-cnt max-larva-quota)
+           open-cnt))
+     (define batch (min deficit (max 0 capped-open)))
      (cond
        [(<= batch 0) 0]
        [else
         (define req
           (ledger-request w-sym
                           'worker-expand
-                          'T2-macro
+                          tier
                           'train
                           (* batch (sc2-tech-node-min-cost w-node))
                           0

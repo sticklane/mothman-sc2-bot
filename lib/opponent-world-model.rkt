@@ -6,7 +6,7 @@
 ;; Models what a rational StarCraft II opponent *could* have across all 6 dimensions:
 ;;   1. Bases & Expansion Pad Sightings (`Confirmed-Base` | `Confirmed-Empty(t)` | `Unscouted`)
 ;;   2. Geysers, Gas Timings & Exact Vespene Depletion Anchors (`2250 - vespene_contents`)
-;;   3. Worker Trajectory & Cumulative Resource Integral (`M_cum(t), G_cum(t)`) — without
+;;   3. Worker Trajectory & Cumulative Resource Integral (`M_cum(t), G_cum(t)`) -- without
 ;;      needing to see enemy workers mining!
 ;;   4. Tech & Upgrade DAG Closure (observed buildings/units/spells + weapon/armor/shield
 ;;      upgrade levels + active structure research, persisted across fog until destroyed)
@@ -59,6 +59,7 @@
          owm-inferred-proxy-rush-floor
          owm-next-stale-ring-pad
          owm-stale-ring-pad-count
+         owm-expansion-ring-pad-entries
          owm-confirmed-enemy-base-pts
          owm-enemy-turtle-breakdown
          owm-estimated-enemy-bases
@@ -317,6 +318,13 @@
         1
         0)))
 
+(define (owm-expansion-ring-pad-entries owm)
+  (define st (owm-l86-ring-state owm))
+  (define pads (if (hash? st) (hash-ref st 'ring-pads '()) '()))
+  (for/list ([rp (in-list pads)]
+             #:when (and (vector? rp) (>= (vector-length rp) 3)))
+    (vector (vector-ref rp 0) (vector-ref rp 1) (vector-ref rp 2))))
+
 (define (owm-confirmed-enemy-base-pts owm)
   (define st (owm-l86-ring-state owm))
   (if (hash? st) (hash-ref st 'confirmed-enemy-base-pts '()) '()))
@@ -565,7 +573,7 @@
     [(hydralisk hydralisk-den) '(spawning-pool lair hydralisk-den extractor)]
     [(lurker lurker-mp lurker-burrowed lurker-den lurker-den-mp) '(spawning-pool lair hydralisk-den lurker-den extractor)]
     [(mutalisk corruptor spire) '(spawning-pool lair spire extractor)]
-    ;; L43-P0-2a (`PolyMorph T` 141-tick Viking leak): NEVER infer `greater-spire` from `broodling` —
+    ;; Never infer `greater-spire` from `broodling` --
     ;; every destroyed Zerg structure spawns death Broodlings in SC2!
     [(brood-lord broodlord greater-spire) '(spawning-pool lair infestation-pit hive spire greater-spire extractor)]
     [(swarm-host swarm-host-burrowed locust locust-mp locust-flying infestor) '(spawning-pool lair infestation-pit extractor)]
@@ -2122,18 +2130,24 @@
   ;; `happy-bases` (up to 6th base) for unscouted (not confirmed-empty) pads so deep-fog macro
   ;; opponents keep realistic worker/base counts rather than freezing at 2 bases through 15:00!
   (define eff-base-ready-frames
-    (if (and unscouted-expansion-ambiguity? (< (length confirmed-base-ready-frames) happy-bases))
-        (let* ([cur-cnt (length confirmed-base-ready-frames)]
-               [happy-rfs
-                (for/list ([b-idx (in-range (add1 cur-cnt) (add1 happy-bases))])
-                  (case b-idx
-                    [(2) (case erace [(Zerg) 3340] [(Protoss) 4280] [else 4610])]
-                    [(3) (case erace [(Zerg) 6400] [(Protoss) 9540] [else 9990])]
-                    [(4) (case erace [(Zerg) 11000] [(Protoss) 13680] [else 14350])]
-                    [(5) (case erace [(Zerg) 14350] [(Protoss) 17040] [else 17710])]
-                    [else (case erace [(Zerg) 17710] [(Protoss) 20400] [else 21070])]))])
-          (sort (append confirmed-base-ready-frames happy-rfs) <))
-        confirmed-base-ready-frames))
+    (cond
+      [(and scouted-enemy-main? (= confirmed-bases 0))
+       ;; All known enemy bases (including enemy main) have been sight-cleared: do not invent a 6-base empire!
+       (if (and (> stale-ring-pads-now 0) (> prod-bldg-cnt 0))
+           (list (max 4610 (- frame 1590))) ; physics: at most 1 hidden remnant ninja base (~71s build)
+           '())]
+      [(and unscouted-expansion-ambiguity? (< (length confirmed-base-ready-frames) happy-bases))
+       (let* ([cur-cnt (length confirmed-base-ready-frames)]
+              [happy-rfs
+               (for/list ([b-idx (in-range (add1 cur-cnt) (add1 happy-bases))])
+                 (case b-idx
+                   [(2) (case erace [(Zerg) 3340] [(Protoss) 4280] [else 4610])]
+                   [(3) (case erace [(Zerg) 6400] [(Protoss) 9540] [else 9990])]
+                   [(4) (case erace [(Zerg) 11000] [(Protoss) 13680] [else 14350])]
+                   [(5) (case erace [(Zerg) 14350] [(Protoss) 17040] [else 17710])]
+                   [else (case erace [(Zerg) 17710] [(Protoss) 20400] [else 21070])]))])
+         (sort (append confirmed-base-ready-frames happy-rfs) <))]
+      [else confirmed-base-ready-frames]))
 
   (define eff-workers-killed
     (max (opponent-world-model-workers-killed owm)
@@ -2642,15 +2656,59 @@
   (define max-army-sup (max known-army-sup (max 0 (- 200 est-workers))))
   (define sup-headroom-val (* (max 0 (- max-army-sup known-army-sup)) 95))
 
-  (define unseen-army-val
+  (define raw-unseen-army-val
     (min conservation-unseen-val unseen-prod-headroom-val sup-headroom-val))
+
+  ;; Continuous unseen-army decay when all known enemy TownHalls/production are destroyed
+  ;; or when our army holds continuous map control for > 90s without enemy combat contact.
+  (define live-enemy-combat-visible?
+    (for/or ([u (in-list enemy-units)] #:when (hash? u))
+      (define ut (sc2-canonical-unit-sym (unit-type-sym u)))
+      (and (not (hash-has-key? WORKER-SYM-SET ut))
+           (not (hash-has-key? FREE-SUMMON-SET ut))
+           (not (hash-has-key? NONCOMBAT-UNIT-SET ut))
+           (not (hash-has-key? TOWNHALL-SYM-SET ut))
+           (not (hash-has-key? GEYSER-BLDG-SYM-SET ut)))))
+  (define prev-step-f (hash-ref ring-st 'prev-silence-step-frame -1))
+  (define step-dt-clamped
+    (if (and (>= prev-step-f 0) (> frame prev-step-f))
+        (min 224 (- frame prev-step-f)) ; physics: <= 10.0s (224f) per-step clamp ignores synthetic test jumps
+        0))
+  (hash-set! ring-st 'prev-silence-step-frame frame)
+  (define map-ctrl-silence-frames
+    (cond
+      [live-enemy-combat-visible?
+       (hash-set! ring-st 'map-ctrl-silence-frames 0)
+       0]
+      [(>= ally-combat-sup-now 24.0) ; pro-data: >= 24.0 combat supply establishes active map presence
+       (define nxt (+ (hash-ref ring-st 'map-ctrl-silence-frames 0) step-dt-clamped))
+       (hash-set! ring-st 'map-ctrl-silence-frames nxt)
+       nxt]
+      [else
+       (hash-ref ring-st 'map-ctrl-silence-frames 0)]))
+  (define map-ctrl-silence-sec (/ (exact->inexact map-ctrl-silence-frames) 22.4)) ; physics: 22.4 Faster fps
+  (define unseen-decay-mult
+    (let* ([base-cleared-mult
+            (if (and scouted-enemy-main? (= confirmed-bases 0))
+                (if (= prod-bldg-cnt 0) 0.12 0.30) ; governor-param: base/production destruction unseen decay
+                1.0)]
+           [silence-mult
+            (if (> map-ctrl-silence-sec 90.0) ; pro-data: > 90.0s continuous combat silence decays phantom fog army
+                (max 0.10 (expt 0.5 (/ (- map-ctrl-silence-sec 90.0) 45.0))) ; physics: 45s half-life post-90s silence
+                1.0)])
+      (* base-cleared-mult silence-mult)))
+
+  (define unseen-army-val
+    (exact-round (* unseen-decay-mult (exact->inexact raw-unseen-army-val))))
+  (define eff-prod-implied-army-val
+    (exact-round (* unseen-decay-mult (exact->inexact prod-implied-army-val))))
 
   ;; Convert believed unseen value to supply (~78 weighted resource/supply in LotV),
   ;; then strictly enforce `believed-total-army-val <= (* believed-total-army-sup 105)`!
   (define unseen-army-sup
     (exact-round (/ (exact->inexact unseen-army-val) 78.0)))
   (define prod-implied-sup
-    (exact-round (/ (exact->inexact prod-implied-army-val) 78.0)))
+    (exact-round (/ (exact->inexact eff-prod-implied-army-val) 78.0)))
   (define believed-total-army-sup
     (min max-army-sup
          (max known-army-sup
@@ -2659,7 +2717,7 @@
   (define believed-total-army-val
     (min (* believed-total-army-sup 105)
          (max (+ known-army-val unseen-army-val)
-              prod-implied-army-val)))
+              eff-prod-implied-army-val)))
 
   (define confirmed-early-greed?
     (and (not stopped-expanding?)

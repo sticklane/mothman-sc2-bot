@@ -45,6 +45,8 @@
 
 (define ENEMY-TH-DRILL-BAN-RADIUS 19.0) ; physics: forbid 3666/298 gather within 19.0t of visible enemy TH
 (define OWN-READY-TH-SAFE-GATHER-RADIUS 14.0) ; physics: allow mining within 14.0t of own completed landed TH
+(define UNBOUND-MACRO-SYNC-SALIENCE 0.72) ; governor-param: salience for unbound ready structure bind glance
+(define UNBOUND-MACRO-SYNC-MIN-DWELL-LOOPS 18) ; pro-data: 0.80s brief human control-group bind dwell
 
 ;; =============================================================================
 ;; 1. Canonical Symbol -> SC2 Ability ID Resolution (L0/L1 Parity)
@@ -320,7 +322,7 @@
 ;; =============================================================================
 
 ;; Global hotkey NoTarget ability IDs: production, larva/bldg morphs, research,
-;; in-place addons, cancel/stop/hold, and global Orbital Scanner Sweep (399).
+;; in-place addons, and cancel/stop/hold.
 (define GLOBAL-HOTKEY-NONE-IDS
   (list->seteqv
    '(;; Stop / Hold / Cancel
@@ -355,17 +357,16 @@
 
 (define MINIMAP-COARSE-POINT-IDS
   (list->seteqv
-   '(16 17 23 195 199 203 207 211 212 3673 3674 3794 3795)))
+   '(16 17 23 3674 3794 3795)))
 
 ;; Maps `(ability-id, target-kind)` to its mandatory human locality class:
-;;   - 'global-hotkey   : bound CG 4..8 train/morph/research or global Orbital Scan (399)
-;;   - 'minimap-coarse  : bound CG 1..3 coarse Move/Patrol/Attack-Move/Rally (TargetPoint ONLY!)
-;;   - 'viewport-screen : ALL builds, Warp-Ins, Inject/MULE/Chrono, Gather 3666,
-;;                        target_unit_tag focus-fire/spells, AoE spells, Siege/Burrow, Archon 1766!
+;;   - 'global-hotkey   : bound CG 4..8 NoTarget train/morph/research
+;;   - 'minimap-coarse  : bound CG 1..3 coarse Move/Patrol/Attack-Move (TargetPoint ONLY!)
+;;   - 'viewport-screen : ALL builds, Warp-Ins, Inject/MULE/Chrono, Orbital Scan 399 (raw_abil=4448),
+;;                        Rally, Gather 3666, target_unit_tag focus-fire/spells, AoE spells,
+;;                        Siege/Burrow, Archon 1766!
 (define (classify-ability-locality ability-id target-kind)
   (cond
-    ;; Orbital Scanner Sweep (399) can target minimap/fog globally from CG 4
-    [(and (= ability-id 399) (eq? target-kind 'point)) 'global-hotkey]
     ;; Archon morph (1766) requires on-screen Templar pairing
     [(= ability-id 1766) 'viewport-screen]
     ;; Every unit-targeted command (focus-fire 23, Gather 3666, Gas build 320/882/1154,
@@ -377,11 +378,11 @@
      (if (set-member? GLOBAL-HOTKEY-NONE-IDS ability-id)
          'global-hotkey
          'viewport-screen)]
-    ;; Point-target Move/Patrol/Attack-Move/Rally can execute via coarse minimap click when off-screen
+    ;; Point-target Move/Patrol/Attack-Move can execute via coarse minimap click when off-screen
     [(and (eq? target-kind 'point)
           (set-member? MINIMAP-COARSE-POINT-IDS ability-id))
      'minimap-coarse]
-    ;; All remaining point-target commands (builds, Warp-Ins, Blink, Storm, EMP, Bile, Fungal, FF, etc.)
+    ;; All remaining point-target commands (builds, Warp-Ins, Scan 399, Rally, Blink, Storm, EMP, Bile, etc.)
     [else 'viewport-screen]))
 
 ;; =============================================================================
@@ -942,6 +943,125 @@
      (classify-ability-locality (intent-cmd-ability-id it)
                                 (intent-cmd-target-kind it))]))
 
+;; Canonical ready structures that MUST be bound in CG 4..8 for global-hotkey macro.
+(define UNBOUND-MACRO-SYNC-STRUCTURE-SYMS
+  (list->seteq
+   '(;; TownHalls (CG 4)
+     command-center orbital-command planetary-fortress
+     nexus
+     hatchery lair hive
+     ;; Production facilities & researchable TechLab addons (CG 5..7)
+     barracks factory starport
+     barracks-techlab barracks-tech-lab
+     factory-techlab factory-tech-lab
+     starport-techlab starport-tech-lab
+     gateway warp-gate warpgate robotics-facility stargate
+     ;; Tech & upgrade structures (CG 8)
+     engineering-bay armory ghost-academy fusion-core
+     forge cybernetics-core twilight-council robotics-bay robotics-support-bay
+     fleet-beacon templar-archive templar-archives dark-shrine
+     evolution-chamber spire greater-spire hydralisk-den
+     lurker-den lurker-den-mp infestation-pit ultralisk-cavern
+     baneling-nest roach-warren spawning-pool nydus-network)))
+
+(define (fp-rec-tag r)
+  (cond
+    [(fp-entry? r) (fp-entry-tag r)]
+    [(hash? r) (hash-ref r 'id (lambda () (hash-ref r 'tag 0)))]
+    [else 0]))
+
+(define (fp-rec-sym r)
+  (define raw
+    (cond
+      [(fp-entry? r) (fp-entry-sym r)]
+      [(hash? r) (hash-ref r 'type (lambda () (hash-ref r 'unit-type 'unknown)))]
+      [else 'unknown]))
+  (cond
+    [(symbol? raw) raw]
+    [(string? raw) (string->symbol (string-downcase raw))]
+    [else 'unknown]))
+
+(define (fp-ready-landed-structure? r)
+  (define u
+    (cond
+      [(fp-entry? r) (fp-entry-unit r)]
+      [(hash? r) r]
+      [else #f]))
+  (and (hash? u)
+       (not (eq? (hash-ref u 'flying? #f) #t))
+       (not (eq? (hash-ref u 'is-flying #f) #t))
+       (not (eq? (hash-ref u 'flying #f) #t))
+       (not (eq? (hash-ref u 'under-construction #f) #t))
+       (not (eq? (hash-ref u 'is-completed #t) #f))
+       (let ([bp (or (hash-ref u 'build-progress #f)
+                     (hash-ref u 'build_progress #f))])
+         (or (not (real? bp))
+             (>= (exact->inexact bp) 0.999))))) ; physics: >= 99.9% SC2 completed structure progress
+
+;; Scans ready owned TownHalls, production/upgrade structures, and unbound global-hotkey
+;; intent producers so any newly completed off-screen structure automatically triggers a
+;; brief 18-loop camera glance (`salience = 0.72`, `overdue >= 56` loops) to bind into CG 4..8.
+(define (synthesize-unbound-macro-sync-bids sb fp cam-x0 cam-y0 fix0? fp-live-units? larva-at-cg4-fn intents)
+  (cond
+    [(not fp-live-units?) '()]
+    [else
+     (define cgs-ht (selection-batcher-control-groups-hash sb))
+     (define bound-set
+       (for/fold ([s (seteqv)]) ([(_idx tags) (in-hash cgs-ht)])
+         (for/fold ([s2 s]) ([t (in-list tags)])
+           (set-add s2 t))))
+     (define seen-tags (mutable-seteqv))
+     (define rev-cands '())
+     (define (push-cand! x y)
+       (unless (and fix0? (in-fairplay-viewport? cam-x0 cam-y0 x y))
+         (set! rev-cands (cons (cons x y) rev-cands))))
+     (define (scan-bldg-list! entries)
+       (when (list? entries)
+         (for ([e (in-list entries)])
+           (define t (fp-rec-tag e))
+           (when (and (> t 0)
+                      (not (set-member? seen-tags t))
+                      (not (set-member? bound-set t))
+                      (fp-ready-landed-structure? e)
+                      (set-member? UNBOUND-MACRO-SYNC-STRUCTURE-SYMS (fp-rec-sym e)))
+             (set-add! seen-tags t)
+             (define-values (bx by ok?) (fp-rec-xy e))
+             (when ok?
+               (push-cand! bx by))))))
+     ;; Priority order: TownHalls (CG 4) -> Production (CG 5..7) -> Tech/Upgrade (CG 8) -> Unbound Intent Producers
+     (scan-bldg-list! (frame-perception-ally-completed-ths fp))
+     (scan-bldg-list! (frame-perception-ally-ths fp))
+     (scan-bldg-list! (frame-perception-ally-prod-bldgs fp))
+     (scan-bldg-list! (frame-perception-ally-tech-bldgs fp))
+     (for ([it (in-list intents)])
+       (when (and (not (enemy-base-mineral-drill-exploit? fp it))
+                  (eq? (effective-intent-locality it) 'global-hotkey))
+         (define tags (intent-cmd-unit-tags it))
+         (when (and (pair? tags)
+                    (not (for/and ([t (in-list tags)]) (set-member? bound-set t)))
+                    (not (larva-at-cg4-fn tags)))
+           (define-values (ax ay has-xy?)
+             (resolve-intent-viewport-anchor fp it cam-x0 cam-y0))
+           (when has-xy?
+             (push-cand! ax ay)))))
+     (define cands (reverse rev-cands))
+     (cond
+       [(null? cands) '()]
+       [else
+        ;; Hold steady on an unbound target already inside `(cam-x0, cam-y0)` during 4f fixation
+        (define chosen
+          (or (and (not fix0?)
+                   (findf (lambda (pt)
+                            (in-fairplay-viewport? cam-x0 cam-y0 (car pt) (cdr pt)))
+                          cands))
+              (car cands)))
+        (list (camera-bid 'unbound-macro-sync
+                          (car chosen)
+                          (cdr chosen)
+                          UNBOUND-MACRO-SYNC-SALIENCE
+                          #f
+                          UNBOUND-MACRO-SYNC-MIN-DWELL-LOOPS))])]))
+
 ;; Extracts owned TownHall `(cons base-id (cons x y))` list from FramePerception
 ;; for periodic human macro/saturation base-tour scheduling.
 (define (extract-owned-base-tour-targets fp)
@@ -994,7 +1114,7 @@
                                 (and hok?
                                      (<= (fairplay-dist2d lx ly hx hy) 7.5))))))))))) ; physics: SC2 Hatchery larva spawn ring radius
 
-  ;; 2. Synthesize camera bids from viewport-requiring intents + unbound global producers + base tour
+  ;; 2. Synthesize camera bids from viewport-requiring intents + unbound structures/producers + base tour
   (define intent-bids
     (for/fold ([acc '()]) ([it (in-list intents)])
       (define loc (effective-intent-locality it))
@@ -1007,12 +1127,21 @@
              (let* ([prio (intent-cmd-priority it)]
                     [raw-reg (intent-cmd-squad-or-group-id it)]
                     [src (intent-cmd-source it)]
+                    [is-expand-ab? (memv (intent-cmd-ability-id it) '(318 880 1152))] ; physics: CC 318, Nexus 880, Hatchery 1152
                     [reg (cond
                            [(eq? src 'macro-warp) 'base-warp]
+                           [(or (eq? raw-reg 'base-expand)
+                                (and (eq? src 'macro-build)
+                                     is-expand-ab?
+                                     (memq raw-reg '(default base-expand))))
+                            'base-expand]
+                           [(or (memq src '(macro-build macro-build-gas macro-addon macro-swap-addon))
+                                (memq raw-reg '(base-build base-build-gas remote-build)))
+                            (if (> (fairplay-dist2d ax ay cam-x0 cam-y0) 24.0) ; physics: > 24.0t beyond active screen marks remote/proxy build
+                                'remote-build
+                                (if (eq? raw-reg 'base-build-gas) 'base-build-gas 'base-build))]
                            [(and (eq? raw-reg 'default)
-                                 (memq src
-                                       '(macro-build macro-build-gas macro-addon macro-swap-addon
-                                         macro-ability macro-sat macro-rally)))
+                                 (memq src '(macro-ability macro-sat macro-rally)))
                             'base-macro]
                            [else raw-reg])])
                (cons (camera-bid reg
@@ -1024,19 +1153,11 @@
                                      routine-dwell))
                      acc))
              acc)]
-        [(and (eq? loc 'global-hotkey)
-              fp-live-units?
-              (not (selection-batcher-group-contains-all? sb '(0 1 2 3 4 5 6 7 8 9) (intent-cmd-unit-tags it))) ; physics: SC2 10 control groups 0..9
-              (not (larva-at-cg4-hatchery? (intent-cmd-unit-tags it))))
-         (define-values (ax ay has-xy?)
-           (resolve-intent-viewport-anchor fp it cam-x0 cam-y0))
-         (if (and has-xy? (not (and fix0? (in-fairplay-viewport? cam-x0 cam-y0 ax ay))))
-             (cons (camera-bid 'unbound-macro-sync ax ay
-                               0.62 ; governor-param: P2 macro bind glance salience
-                               #f routine-dwell)
-                   acc)
-             acc)]
         [else acc])))
+
+  (define unbound-sync-bids
+    (synthesize-unbound-macro-sync-bids
+     sb fp cam-x0 cam-y0 fix0? fp-live-units? larva-at-cg4-hatchery? intents))
 
   (define tour-bids
     (synthesize-base-tour-bids sched (extract-owned-base-tour-targets fp) frame routine-dwell))
@@ -1044,7 +1165,7 @@
   ;; 3. Advance camera scheduler (at most 1 camera move; >= 12t jump resets 4f fixation!)
   (define wire-cam
     (step-camera-scheduler! sched prof frame
-                            (append explicit-cam-bids intent-bids tour-bids)))
+                            (append explicit-cam-bids intent-bids unbound-sync-bids tour-bids)))
 
   ;; 4. Re-read post-camera state (if a >= 12t jump just fired, fix-now? is #f for 4 loops!).
   ;;    When `wire-cam` is non-#f (including < 12t smooth local edge-pans), SC2_x64 stamps

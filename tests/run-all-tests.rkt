@@ -49,6 +49,7 @@
 
 (define SUB-SUITE-FILES
   '("builds-dsl-and-validator-test.rkt"
+    "goal-cortex-test.rkt"
     "macro-engine-test.rkt"
     "tactics-squad-and-sim-test.rkt"
     "fairplay-controller-test.rkt"

@@ -260,35 +260,37 @@
              (ht-nat total-bldgs 'techlab))]
          [else direct]))
      (>= (max direct swapped-total) tgt)]
-    [(morph)
-     (if (memq sym UNIT-MORPH-SYMS)
-         (let ([cnt (if (eq? basis 'produced-or-retire)
-                        (max (equiv-unit-count prod-units sym)
-                             (equiv-unit-count live-units sym))
-                        (equiv-unit-count live-units sym))])
-           (or (>= cnt tgt)
-               (and (eq? basis 'produced-or-retire)
-                    (eq? (bo-trigger-kind tr) 'supply)
-                    (>= (bo-eval-world-supply-used world) (+ (bo-trigger-threshold tr) 18)))))
-         (>= (equiv-bldg-count total-bldgs sym) tgt))]
-    [(research)
-     (or (not (not (memq sym (bo-eval-world-researched-upgrades world))))
-         (not (not (memq sym (bo-eval-world-pending-upgrades world)))))]
-    [(train)
-     (cond
-       [(eq? sym 'overlord)
-        (or (>= (equiv-unit-count live-units 'overlord) tgt)
-            (>= (equiv-unit-count prod-units 'overlord) tgt)
-            (and (eq? (bo-trigger-kind tr) 'supply)
-                 (>= (bo-eval-world-supply-cap world) (+ (bo-trigger-threshold tr) 10))))]
-       [(eq? basis 'produced-or-retire)
-        (or (>= (max (equiv-unit-count prod-units sym)
-                     (equiv-unit-count live-units sym))
-                tgt)
-            (and (eq? (bo-trigger-kind tr) 'supply)
-                 (>= (bo-eval-world-supply-used world) (+ (bo-trigger-threshold tr) 18))))]
-       [else
-        (>= (equiv-unit-count live-units sym) tgt)])]
+     [(morph)
+      (if (memq sym UNIT-MORPH-SYMS)
+          (let ([cnt (if (eq? basis 'produced-or-retire)
+                         (max (equiv-unit-count prod-units sym)
+                              (equiv-unit-count live-units sym))
+                         (equiv-unit-count live-units sym))])
+            (or (>= cnt tgt)
+                (and (eq? basis 'produced-or-retire)
+                     (or (and (eq? (bo-trigger-kind tr) 'supply)
+                              (>= (bo-eval-world-supply-used world) (+ (bo-trigger-threshold tr) 18)))
+                         (>= (/ (exact->inexact (bo-eval-world-frame world)) 22.4) 300.0))))) ; pro-data: >= 5:00 opening unit retire horizon
+          (>= (equiv-bldg-count total-bldgs sym) tgt))]
+     [(research)
+      (or (not (not (memq sym (bo-eval-world-researched-upgrades world))))
+          (not (not (memq sym (bo-eval-world-pending-upgrades world)))))]
+     [(train)
+      (cond
+        [(eq? sym 'overlord)
+         (or (>= (equiv-unit-count live-units 'overlord) tgt)
+             (>= (equiv-unit-count prod-units 'overlord) tgt)
+             (and (eq? (bo-trigger-kind tr) 'supply)
+                  (>= (bo-eval-world-supply-cap world) (+ (bo-trigger-threshold tr) 10))))]
+        [(eq? basis 'produced-or-retire)
+         (or (>= (max (equiv-unit-count prod-units sym)
+                      (equiv-unit-count live-units sym))
+                 tgt)
+             (and (eq? (bo-trigger-kind tr) 'supply)
+                  (>= (bo-eval-world-supply-used world) (+ (bo-trigger-threshold tr) 18)))
+             (>= (/ (exact->inexact (bo-eval-world-frame world)) 22.4) 300.0))] ; pro-data: >= 5:00 opening unit retire horizon
+        [else
+         (>= (equiv-unit-count live-units sym) tgt)])]
     [else #t]))
 
 (define (bo-step-trigger-ready? step world)
@@ -407,28 +409,44 @@
               (reverse acc))]))]))
 
 (define (evaluate-bo-step-front current-playbook world scouts)
-  ;; 1. Check reactive branches before handoff (maximum 1 hop per tick; DAG verified at load time)
+  ;; 1. Check bounded cheese lifecycle (`fallback-macro-sec` -> `followup-build-id`) & reactive branches
+  (define elapsed-sec (/ (exact->inexact (bo-eval-world-frame world)) 22.4)) ; physics: 22.4 fps Faster
+  (define cmeta0 (bo-playbook-cheese-meta current-playbook))
   (define-values (eff-pb branch-reason forced-posture aborted?)
-    (let check-branches ([rem (bo-playbook-branches current-playbook)])
+    (let ([fb-sec (and cmeta0 (bo-cheese-meta-fallback-macro-sec cmeta0))]
+          [fu-id  (and cmeta0 (bo-cheese-meta-followup-build-id cmeta0))])
       (cond
-        [(null? rem) (values current-playbook #f #f #f)]
+        [(and cmeta0
+              (real? fb-sec) (> fb-sec 0.0)
+              fu-id
+              (>= elapsed-sec fb-sec))
+         (define lookup-fn (unbox *playbook-lookup-proc*))
+         (define next-pb (lookup-fn fu-id))
+         (if (and (bo-playbook? next-pb)
+                  (not (eq? (bo-playbook-id next-pb) (bo-playbook-id current-playbook))))
+             (values next-pb 'cheese-fallback-followup #f #f)
+             (values current-playbook #f #f #f))]
         [else
-         (define br (car rem))
-         (if (eval-branch-pred (bo-branch-rule-predicate-sexp br) world scouts)
-             (let ([rsym (branch-pred->reason-sym (bo-branch-rule-predicate-sexp br))])
-               (case (bo-branch-rule-action-kind br)
-                 [(abort-to-handoff)
-                  (values current-playbook rsym (bo-branch-rule-posture br) #t)]
-                 [(switch-playbook)
-                  (define lookup-fn (unbox *playbook-lookup-proc*))
-                  (define next-pb (lookup-fn (bo-branch-rule-target-build-id br)))
-                  (if (and (bo-playbook? next-pb)
-                           (not (eq? (bo-playbook-id next-pb) (bo-playbook-id current-playbook))))
-                      (values next-pb rsym (bo-branch-rule-posture br) #f)
-                      (values current-playbook #f #f #f))]
-                 [else
-                  (check-branches (cdr rem))]))
-             (check-branches (cdr rem)))])))
+         (let check-branches ([rem (bo-playbook-branches current-playbook)])
+           (cond
+             [(null? rem) (values current-playbook #f #f #f)]
+             [else
+              (define br (car rem))
+              (if (eval-branch-pred (bo-branch-rule-predicate-sexp br) world scouts)
+                  (let ([rsym (branch-pred->reason-sym (bo-branch-rule-predicate-sexp br))])
+                    (case (bo-branch-rule-action-kind br)
+                      [(abort-to-handoff)
+                       (values current-playbook rsym (bo-branch-rule-posture br) #t)]
+                      [(switch-playbook)
+                       (define lookup-fn (unbox *playbook-lookup-proc*))
+                       (define next-pb (lookup-fn (bo-branch-rule-target-build-id br)))
+                       (if (and (bo-playbook? next-pb)
+                                (not (eq? (bo-playbook-id next-pb) (bo-playbook-id current-playbook))))
+                           (values next-pb rsym (bo-branch-rule-posture br) #f)
+                           (values current-playbook #f #f #f))]
+                      [else
+                       (check-branches (cdr rem))]))
+                  (check-branches (cdr rem)))]))])))
 
   (define steps (bo-playbook-steps eff-pb))
   (define handoff (bo-playbook-handoff eff-pb))

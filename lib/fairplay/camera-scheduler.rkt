@@ -34,6 +34,8 @@
          synthesize-base-tour-bids
          step-camera-scheduler!
          BASE-TOUR-INTERVAL-LOOPS
+         OVERDUE-BUILD-WAIT-LOOPS
+         OVERDUE-UNBOUND-SYNC-WAIT-LOOPS
          OVERDUE-WARP-WAIT-LOOPS
          OVERDUE-MACRO-WAIT-LOOPS
          OVERDUE-MACRO-GLANCE-DWELL-LOOPS
@@ -41,6 +43,8 @@
 
 (define BASE-TOUR-INTERVAL-LOOPS 96) ; pro-data: ~4.3s periodic human base macro glance cadence
 (define BASE-TOUR-BASE-SALIENCE 0.36) ; governor-param: baseline salience for due macro base tour
+(define OVERDUE-BUILD-WAIT-LOOPS 32) ; pro-data: 1.43s (32f) max off-screen build/proxy wait before camera glance
+(define OVERDUE-UNBOUND-SYNC-WAIT-LOOPS 56) ; pro-data: 2.5s (56f) max wait before camera flicks to bind newly ready off-screen structure
 (define OVERDUE-WARP-WAIT-LOOPS 60) ; pro-data: ~2.7s max off-screen Protoss Warp-In wait before Pylon glance
 (define OVERDUE-MACRO-WAIT-LOOPS 80) ; pro-data: ~3.6s max off-screen macro/saturation wait before home glance
 (define OVERDUE-MACRO-GLANCE-DWELL-LOOPS 18) ; pro-data: 0.80s brief human macro/saturation glance dwell
@@ -65,14 +69,14 @@
 
 (define (home-macro-or-base-region? reg)
   (and (symbol? reg)
-       (or (memq reg '(base-warp base-expand base-build base-build-gas base-macro
-                       cg-macro-prod unbound-macro-sync))
+       (or (memq reg '(base-warp base-expand base-build base-build-gas remote-build
+                       base-macro cg-macro-prod unbound-macro-sync))
            (let ([s (symbol->string reg)])
              (and (>= (string-length s) 5) ; governor-param: "base-" region prefix length
                   (string=? (substring s 0 5) "base-"))))))
 
 (define (urgent-infra-or-warp-region? reg)
-  (and (memq reg '(base-warp base-expand base-build base-build-gas)) #t))
+  (and (memq reg '(base-warp base-expand base-build base-build-gas remote-build)) #t))
 
 (struct camera-scheduler
   (cam-x
@@ -296,6 +300,14 @@
     (max (camera-scheduler-last-jump-frame sched)
          (camera-scheduler-continuous-since-frame sched)))
   (define dt-no-jump (- frame eff-last-jump))
+  (define has-unbound-sync?
+    (ormap (lambda (b) (eq? (camera-bid-region-id b) 'unbound-macro-sync)) bids))
+  (define offscreen-seen-this-step (make-hasheq))
+  (for ([b (in-list bids)])
+    (unless (in-fairplay-viewport? cx0 cy0
+                                   (camera-bid-focus-x b)
+                                   (camera-bid-focus-y b))
+      (hash-set! offscreen-seen-this-step (camera-bid-region-id b) #t)))
 
   (for ([b (in-list bids)])
     (define reg (camera-bid-region-id b))
@@ -306,7 +318,8 @@
     (define-values (age-boost wait-loops)
       (cond
         [onscreen?
-         (hash-remove! wait-ht reg)
+         (unless (hash-has-key? offscreen-seen-this-step reg)
+           (hash-remove! wait-ht reg))
          (values 0.0 0)]
         [else
          (hash-set! seen-offscreen reg #t)
@@ -320,7 +333,11 @@
           0))
     (define eff-wait-loops (max wait-loops unvisited-loops))
     (define req-wait-loops
-      (if (eq? reg 'base-warp) OVERDUE-WARP-WAIT-LOOPS OVERDUE-MACRO-WAIT-LOOPS))
+      (cond
+        [(memq reg '(base-build base-build-gas remote-build)) OVERDUE-BUILD-WAIT-LOOPS]
+        [(eq? reg 'unbound-macro-sync) OVERDUE-UNBOUND-SYNC-WAIT-LOOPS]
+        [(eq? reg 'base-warp) OVERDUE-WARP-WAIT-LOOPS]
+        [else OVERDUE-MACRO-WAIT-LOOPS]))
     (define hd-permits-reg?
       (or (not defending-home-crisis?)
           (and (>= hd-elapsed HOME-DEFENSE-GLANCE-ALLOW-LOOPS)
@@ -342,6 +359,7 @@
                (home-macro-or-base-region? reg)
                (or (>= wait-loops req-wait-loops)
                    (and (not defending-home-crisis?)
+                        (not has-unbound-sync?)
                         (>= unvisited-loops BASE-TOUR-INTERVAL-LOOPS))))))
     (define raw-sal (+ (camera-bid-salience b) age-boost))
     (define eff-sal
@@ -361,12 +379,23 @@
     (define eff-bid
       (camera-bid reg bx by eff-sal eff-crisis? eff-dwell))
     (define prev (hash-ref by-reg reg #f))
-    (when (or (not prev)
-              (> eff-sal (camera-bid-salience prev))
-              (and (camera-bid-urgent-crisis? eff-bid)
-                   (not (camera-bid-urgent-crisis? prev))))
+    (define prev-overdue? (hash-ref overdue-regs reg #f))
+    (define cur-overdue? (and overdue-macro? (not (camera-bid-urgent-crisis? b))))
+    (define replace-prev?
+      (cond
+        [(not prev) #t]
+        [(and cur-overdue? (not prev-overdue?)) #t]
+        [(and prev-overdue? (not cur-overdue?)) #f]
+        [(and (camera-bid-urgent-crisis? eff-bid)
+              (not (camera-bid-urgent-crisis? prev)))
+         #t]
+        [(and (camera-bid-urgent-crisis? prev)
+              (not (camera-bid-urgent-crisis? eff-bid)))
+         #f]
+        [else (> eff-sal (camera-bid-salience prev))]))
+    (when replace-prev?
       (hash-set! by-reg reg eff-bid)
-      (if (and overdue-macro? (not (camera-bid-urgent-crisis? b)))
+      (if cur-overdue?
           (hash-set! overdue-regs reg #t)
           (hash-remove! overdue-regs reg))))
   ;; Clean stale wait entries for regions that no longer request camera
@@ -441,14 +470,23 @@
          ;; 1. Best target is already inside viewport (or < 12t local pan):
          [(< dist FAIRPLAY-SPM-MIN-JUMP-TILES)
           (set-camera-scheduler-focused-region-id! sched (camera-bid-region-id best-overall))
-          (hash-remove! (camera-scheduler-offscreen-wait-since-ht sched)
-                        (camera-bid-region-id best-overall))
+          (define do-local-pan?
+            (and (>= dist LOCAL-PAN-MIN-DIST)
+                 (not (in-fairplay-viewport? cx cy bx by 16.0 12.0)) ; physics: inner 16x12 comfort box
+                 (>= (- frame (camera-scheduler-last-pan-frame sched))
+                     FAIRPLAY-SMOOTH-PAN-CD-LOOPS)))
+          (define eff-cx (if do-local-pan? bx cx))
+          (define eff-cy (if do-local-pan? by cy))
+          (unless (for/or ([b (in-list all-bids)])
+                    (and (eq? (camera-bid-region-id b) (camera-bid-region-id best-overall))
+                         (not (in-fairplay-viewport? eff-cx eff-cy
+                                                     (camera-bid-focus-x b)
+                                                     (camera-bid-focus-y b)))))
+            (hash-remove! (camera-scheduler-offscreen-wait-since-ht sched)
+                          (camera-bid-region-id best-overall)))
           (cond
             ;; Smooth local edge-pan when target drifted near viewport edge (4.5..11.9t)
-            [(and (>= dist LOCAL-PAN-MIN-DIST)
-                  (not (in-fairplay-viewport? cx cy bx by 16.0 12.0)) ; physics: inner 16x12 comfort box
-                  (>= (- frame (camera-scheduler-last-pan-frame sched))
-                      FAIRPLAY-SMOOTH-PAN-CD-LOOPS))
+            [do-local-pan?
              (set-camera-scheduler-cam-x! sched bx)
              (set-camera-scheduler-cam-y! sched by)
              (set-camera-scheduler-last-pan-frame! sched frame)
@@ -485,7 +523,8 @@
                (hash-ref overdue-regs (camera-bid-region-id best-overall) #f))
              (define req-dwell
                (cond
-                 [is-macro-glance?
+                 [(or is-macro-glance?
+                      (eq? (camera-bid-region-id best-overall) 'unbound-macro-sync))
                   (max (fairplay-profile-min-crisis-dwell-loops profile)
                        (camera-bid-min-dwell-loops best-overall))]
                  [(and (not routine-dwell-done?) crisis-override-ok?)

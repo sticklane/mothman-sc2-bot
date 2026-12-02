@@ -566,7 +566,6 @@
             (inexact->exact (ceiling (* (/ (exact->inexact cnt) (sc2-unit-spawn-count u))
                                         (sc2-tech-node-supply-cost n))))
             0)))
-
     (when (and (< sup-cap 200) (>= sup-used sup-cap) (>= minerals 100.0))
       (set! blocked-steps (add1 blocked-steps)))
     (set! total-steps (add1 total-steps))
@@ -1637,7 +1636,9 @@
                    (reservations-have-sym? (macro-step-output-reservations out-walk1) 'assimilator))
                "w24-c2: PvZ does NOT commit or reserve Assimilator before Gateway is placed")
 
-  ;; Tick 2: Probe still walking to natural-wall (`gateway = 0` in `total-bldgs`), minerals at 95M (>= 75M Assimilator!)
+  ;; Tick 2: Probe walking to natural-wall (`gateway = 1` in in-flight `total-bldgs`, `supply-used = 16`),
+  ;; minerals at 95M (>= 75M Assimilator!): `[17 assimilator]` STILL waits for 17 supply so Main Probe
+  ;; cannot warp in Assimilator before wall Probe arrives at natural-wall (`pvz_assim_before_gate` fix)!
   (define out-walk2
     (step-macro-engine!
      st-pvz
@@ -1645,23 +1646,23 @@
                     #:minerals 95 #:gas 0 #:supply-used 16 #:supply-cap 23
                     #:mineral-harvesters 16 #:gas-harvesters 0
                     #:ready-bldgs (hasheq 'nexus 1 'pylon 1)
-                    #:total-bldgs (hasheq 'nexus 1 'pylon 1)
+                    #:total-bldgs (hasheq 'nexus 1 'pylon 1 'gateway 1)
                     #:units (hasheq 'probe 16))))
   (check-false (orders-have-sym? (macro-step-output-orders out-walk2) 'assimilator)
-               "w24-c3: At 95M while Probe walks to wall, Assimilator still waits for @started:gateway")
+               "w24-c3: At 16 supply (even with in-flight gateway=1), [17 assimilator] waits until 17 supply")
 
-  ;; Tick 3: Gateway is placed (`gateway = 1` in `total-bldgs`), minerals = 80M -> Assimilator starts!
+  ;; Tick 3: 17 supply (`gateway = 1` placed at wall), minerals = 80M -> Assimilator #1 starts!
   (define out-placed
     (step-macro-engine!
      st-pvz
-     (mk-step-input #:frame 1030 #:race 'Protoss #:enemy-race 'Zerg
-                    #:minerals 80 #:gas 0 #:supply-used 16 #:supply-cap 23
-                    #:mineral-harvesters 16 #:gas-harvesters 0
+     (mk-step-input #:frame 1080 #:race 'Protoss #:enemy-race 'Zerg
+                    #:minerals 80 #:gas 0 #:supply-used 17 #:supply-cap 23
+                    #:mineral-harvesters 17 #:gas-harvesters 0
                     #:ready-bldgs (hasheq 'nexus 1 'pylon 1)
                     #:total-bldgs (hasheq 'nexus 1 'pylon 1 'gateway 1)
-                    #:units (hasheq 'probe 16))))
+                    #:units (hasheq 'probe 17))))
   (check-true (orders-have-sym? (macro-step-output-orders out-placed) 'assimilator)
-              "w24-c4: Once Gateway is started in total-bldgs, Assimilator #1 commits cleanly")
+              "w24-c4: At 17 supply after wall Gateway, Assimilator #1 commits cleanly")
 
   ;; Verify Terran natural CC starts < 145s across TvZ, TvT, and TvP closed-loop openings
   (for ([sc (in-list PEACEFUL-PRO-CURVE-SCRIPTS)])
@@ -1908,6 +1909,659 @@
   (check-true (or (orders-have-sym? (macro-step-output-orders out-prespire) 'spire)
                   (reservations-have-sym? (macro-step-output-reservations out-prespire) 'spire))
               "w24-p2-16: Core anti-air Spire stays unlocked at T1-core even under imminent-home-danger?"))
+
+;; =============================================================================
+;; 9. Wave 2.5 Generalized Structural Fixes (Worker Continuity, Neural Larva,
+;;    Addon-Before-Filler TvT Siege Tank, & Universal Bounded Cheese Lifecycle)
+;; =============================================================================
+(printf "[9/9] Verifying Disjoint Worker Continuity, Neural Larva Split, Addon-Before-Filler, & Cheese->Macro Lifecycle...\n")
+
+;; (a) Disjoint TownHall Worker Continuity Law (Terran & Protoss):
+;; Saving for a 400M 3rd CC / Nexus NEVER pauses continuous SCV / Probe training!
+(let ()
+  (define st-t (make-macro-engine-state))
+  (define out-t
+    (step-macro-engine!
+     st-t
+     (mk-step-input #:frame 6500 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 340 #:gas 40
+                    #:supply-used 54 #:supply-cap 78
+                    #:mineral-harvesters 24 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 5 'barracks 3
+                                          'barracks-techlab 1 'barracks-reactor 2
+                                          'factory 1 'factory-techlab 1 'refinery 2)
+                    #:units (hasheq 'scv 30 'marine 12 'marauder 3 'siege-tank 1))))
+  (check-true (orders-have-sym? (macro-step-output-orders out-t) 'scv)
+              "w25-a1: Terran at 340M trains SCVs at T1-core while saving for 400M 3rd Command Center")
+  (check-true (reservations-have-sym? (macro-step-output-reservations out-t) 'command-center)
+              "w25-a2: Terran simultaneously reserves 400M 3rd Command Center")
+  (check-not-false (regexp-match? #rx"\\[GOAL_NET\\]" (macro-step-output-telemetry-line out-t))
+                   "w25-a3: [MACRO_V2] telemetry-line appends [GOAL_NET] goal-cortex activations")
+
+  (define st-p (make-macro-engine-state))
+  (define out-p
+    (step-macro-engine!
+     st-p
+     (mk-step-input #:frame 6500 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 320 #:gas 40
+                    #:supply-used 54 #:supply-cap 78
+                    #:mineral-harvesters 24 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'nexus 2 'pylon 5 'gateway 3 'warp-gate 3
+                                          'cybernetics-core 1 'robotics-facility 1 'assimilator 2)
+                    #:researched-upgrades '(warp-gate-research)
+                    #:units (hasheq 'probe 30 'stalker 8 'immortal 1))))
+  (check-true (orders-have-sym? (macro-step-output-orders out-p) 'probe)
+              "w25-a4: Protoss at 320M trains Probes at T1-core while saving for 400M 3rd Nexus")
+  (check-true (reservations-have-sym? (macro-step-output-reservations out-p) 'nexus)
+              "w25-a5: Protoss simultaneously reserves 400M 3rd Nexus"))
+
+;; (b) Continuous Neural Larva Split (Zerg):
+;; Under mild mid-map threat, Zerg produces BOTH Drones AND combat units on the same step!
+(let ()
+  (define owm-midmap
+    (mk-owm-summary #:frame 6200 #:enemy-race 'Terran
+                    #:confirmed-bases 2 #:believed-army-sup 18 #:believed-army-val 1350
+                    #:imminent-sup 12
+                    #:known-units (hasheq 'marine 10 'marauder 3)))
+  (define st-z (make-macro-engine-state))
+  (define out-z
+    (step-macro-engine!
+     st-z
+     (mk-step-input #:frame 6200 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 350 #:gas 100
+                    #:supply-used 52 #:supply-cap 76 #:larva-count 4
+                    #:mineral-harvesters 24 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'hatchery 2 'lair 1 'extractor 2
+                                          'spawning-pool 1 'roach-warren 1)
+                    #:units (hasheq 'drone 30 'queen 3 'roach 4 'overlord 8)
+                    #:researched-upgrades '(metabolic-boost)
+                    #:owm owm-midmap)))
+  (define z-ords (macro-step-output-orders out-z))
+  (define drone-cnt (orders-count-for-sym z-ords 'drone))
+  (define army-cnt (+ (orders-count-for-sym z-ords 'roach)
+                      (orders-count-for-sym z-ords 'zergling)))
+  (check-equal? (macro-step-output-posture out-z) 'macro-expand
+                "w25-b1: Mild mid-map threat stays in macro-expand (no false defend-rush)")
+  (check-true (and (>= drone-cnt 1) (< drone-cnt 4))
+              (format "w25-b2: Zerg neural Larva split allocates partial Larva quota to Drones (got ~a/4)" drone-cnt))
+  (check-true (>= army-cnt 1)
+              (format "w25-b3: Zerg neural Larva split simultaneously produces combat units (got ~a)" army-cnt)))
+
+;; (c) Addon-Before-Filler Facility Law (`TVT_ZERO_TANK` structural fix):
+;; Bare Factory attaches/reserves `factory-techlab` at T1-core and trains `siege-tank` instead of 10 `widow-mine`s!
+(let ()
+  (define owm-tvt
+    (mk-owm-summary #:frame 5800 #:enemy-race 'Terran
+                    #:confirmed-bases 2 #:believed-army-sup 18 #:believed-army-val 1400
+                    #:imminent-sup 8
+                    #:known-units (hasheq 'marine 12 'siege-tank-sieged 2)))
+
+  ;; 1. At 200M/100G with bare Factory: commits `factory-techlab` and ZERO `widow-mine`/`hellion`!
+  (define out-bare-commit
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 5800 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 200 #:gas 100
+                    #:supply-used 48 #:supply-cap 70
+                    #:mineral-harvesters 28 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 4 'refinery 2
+                                          'barracks 2 'barracks-reactor 1 'barracks-techlab 1
+                                          'factory 1 'starport 1 'starport-reactor 1)
+                    #:units (hasheq 'scv 34 'marine 10)
+                    #:researched-upgrades '(stimpack)
+                    #:owm owm-tvt)))
+  (check-true (orders-have-sym? (macro-step-output-orders out-bare-commit) 'factory-techlab)
+              "w25-c1: Bare TvT Factory commits factory-techlab at T1-core before unit filler")
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-bare-commit) 'widow-mine)
+                   (orders-have-sym? (macro-step-output-orders out-bare-commit) 'hellion))
+               "w25-c2: Bare TvT Factory commits ZERO widow-mine/hellion while attaching factory-techlab")
+
+  ;; 2. At 180M/15G (< 25G for TechLab): reserves `factory-techlab` and locks bare Factory against `hellion`!
+  (define out-bare-res
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 5800 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 180 #:gas 15
+                    #:supply-used 48 #:supply-cap 70
+                    #:mineral-harvesters 28 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 4 'refinery 2
+                                          'barracks 2 'barracks-reactor 1 'barracks-techlab 1
+                                          'factory 1 'starport 1 'starport-reactor 1)
+                    #:units (hasheq 'scv 34 'marine 10)
+                    #:researched-upgrades '(stimpack)
+                    #:owm owm-tvt)))
+  (check-true (reservations-have-sym? (macro-step-output-reservations out-bare-res) 'factory-techlab)
+              "w25-c3: Gas-pinched bare TvT Factory reserves factory-techlab at T1-core")
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-bare-res) 'widow-mine)
+                   (orders-have-sym? (macro-step-output-orders out-bare-res) 'hellion))
+               "w25-c4: Reserved factory-techlab locks bare Factory so 0G Hellion cannot hijack it")
+
+  ;; 3. Multi-step TvT rollout from bare Factory: builds factory-techlab + >= 3 Siege Tanks, 0 Widow Mines!
+  (define st-roll (make-macro-engine-state))
+  (define rdy-roll (make-hasheq '((orbital-command . 3) (supply-depot . 6) (refinery . 3)
+                                  (barracks . 3) (barracks-reactor . 2) (barracks-techlab . 1)
+                                  (factory . 1) (starport . 1) (starport-reactor . 1))))
+  (define units-roll (make-hasheq '((scv . 44) (marine . 10))))
+  (define roll-min 260)
+  (define roll-gas 140)
+  (define roll-upgs '(stimpack combat-shield))
+  (define roll-pend-upgs '())
+  (for ([step-i (in-range 14)])
+    (define fr (+ 6000 (* step-i 320)))
+    (define out-r
+      (step-macro-engine!
+       st-roll
+       (mk-step-input #:frame fr #:race 'Terran #:enemy-race 'Terran
+                      #:minerals roll-min #:gas roll-gas
+                      #:supply-used (+ 54 (* step-i 4)) #:supply-cap 160
+                      #:mineral-harvesters 35 #:gas-harvesters 9
+                      #:ready-bldgs (for/hasheq ([(k v) (in-hash rdy-roll)]) (values k v))
+                      #:total-bldgs (for/hasheq ([(k v) (in-hash rdy-roll)]) (values k v))
+                      #:units (for/hasheq ([(k v) (in-hash units-roll)]) (values k v))
+                      #:researched-upgrades roll-upgs
+                      #:pending-upgrades roll-pend-upgs
+                      #:owm owm-tvt)))
+    (for ([o (in-list (macro-step-output-orders out-r))])
+      (define sym (macro-order-sym o))
+      (define cnt (macro-order-count o))
+      (define node (lookup-sc2-tech-node sym))
+      (when node
+        (set! roll-min (max 0 (- roll-min (* cnt (sc2-tech-node-min-cost node)))))
+        (set! roll-gas (max 0 (- roll-gas (* cnt (sc2-tech-node-gas-cost node))))))
+      (case (macro-order-kind o)
+        [(build expand addon)
+         (hash-update! rdy-roll sym (lambda (c) (+ c cnt)) 0)]
+        [(morph-bldg)
+         (when (memq sym '(orbital-command planetary-fortress))
+           (hash-set! rdy-roll 'command-center (max 0 (sub1 (hash-ref rdy-roll 'command-center 0)))))
+         (hash-update! rdy-roll sym (lambda (c) (+ c cnt)) 0)]
+        [(research)
+         (unless (memq sym roll-pend-upgs)
+           (set! roll-pend-upgs (cons sym roll-pend-upgs)))]
+        [(train-batch)
+         (hash-update! units-roll sym (lambda (c) (+ c cnt)) 0)]
+        [else (void)]))
+    (set! roll-min (+ roll-min 320))
+    (set! roll-gas (+ roll-gas 135)))
+  (check-true (>= (hash-ref rdy-roll 'factory-techlab 0) 1)
+              "w25-c5: TvT bare Factory attaches factory-techlab in closed-loop rollout")
+  (check-true (>= (hash-ref units-roll 'siege-tank 0) 3)
+              (format "w25-c6: TvT Factory produces >= 3 Siege Tanks (got ~a)" (hash-ref units-roll 'siege-tank 0)))
+  (check-equal? (hash-ref units-roll 'widow-mine 0) 0
+                "w25-c7: TvT Factory produces 0 Widow Mines instead of 10 Widow Mines"))
+
+;; (d) Universal Bounded Playbook Lifecycle (`vc` 1-Base Cheese Lockout Fix):
+;; Starting on a 1-base cheese playbook (`max-bases = 1`, `worker-cap = 19..20`), once
+;; `fallback-sec` elapses, `vc` transitions to its `#:followup` macro playbook and reaches
+;; `>= 3` bases and `>= 45` workers by `10:00` (`frame = 13440`)!
+(define (run-cheese-to-10min-rollout cheese-id)
+  (define cheese-pb (lookup-playbook-by-id cheese-id))
+  (define race (bo-playbook-race cheese-pb))
+  (define mu (bo-playbook-matchup cheese-pb))
+  (define enemy-race
+    (case mu
+      [(ZvZ TvZ PvZ) 'Zerg]
+      [(ZvT TvT PvT) 'Terran]
+      [else          'Protoss]))
+  (define st (make-macro-engine-state))
+  (define minerals 50.0)
+  (define gas 0.0)
+  (define rdy-bldgs (make-hasheq))
+  (define units (make-hasheq))
+  (define r-upgs '())
+  (define p-upgs '())
+  (define pending-tasks '())
+
+  (hash-set! rdy-bldgs (race-expand-sym race) 1)
+  (hash-set! units (race-worker-sym race) 12)
+  (when (eq? race 'Zerg)
+    (hash-set! units 'overlord 1))
+
+  (define saw-cheese-posture? #f)
+  (define saw-followup-branch? #f)
+  (define larva-pool 3.0)
+
+  (for ([frame (in-range 0 13448 16)])
+    (define still-pending '())
+    (for ([t (in-list pending-tasks)])
+      (if (<= (vector-ref t 0) frame)
+          (let ([k (vector-ref t 1)]
+                [sym (vector-ref t 2)]
+                [cnt (vector-ref t 3)])
+            (case k
+              [(bldg morph-bldg)
+               (when (and (eq? k 'morph-bldg) (eq? sym 'orbital-command))
+                 (hash-set! rdy-bldgs 'command-center
+                            (max 0 (sub1 (hash-ref rdy-bldgs 'command-center 0)))))
+               (when (and (eq? k 'morph-bldg) (eq? sym 'lair))
+                 (hash-set! rdy-bldgs 'hatchery
+                            (max 0 (sub1 (hash-ref rdy-bldgs 'hatchery 0)))))
+               (hash-set! rdy-bldgs sym (+ cnt (hash-ref rdy-bldgs sym 0)))
+               (when (and (eq? sym 'gateway) (memq 'warp-gate-research r-upgs))
+                 (hash-set! rdy-bldgs 'gateway (max 0 (- (hash-ref rdy-bldgs 'gateway 0) cnt)))
+                 (hash-set! rdy-bldgs 'warp-gate (+ cnt (hash-ref rdy-bldgs 'warp-gate 0))))]
+              [(research)
+               (set! p-upgs (remove sym p-upgs))
+               (unless (memq sym r-upgs)
+                 (set! r-upgs (cons sym r-upgs)))
+               (when (eq? sym 'warp-gate-research)
+                 (define gw-cnt (hash-ref rdy-bldgs 'gateway 0))
+                 (when (> gw-cnt 0)
+                   (hash-set! rdy-bldgs 'gateway 0)
+                   (hash-set! rdy-bldgs 'warp-gate (+ gw-cnt (hash-ref rdy-bldgs 'warp-gate 0)))))]
+              [(unit)
+               (define spawned (* cnt (sc2-unit-spawn-count sym)))
+               (hash-set! units sym (+ spawned (hash-ref units sym 0)))]
+              [else (void)]))
+          (set! still-pending (cons t still-pending))))
+    (set! pending-tasks still-pending)
+
+    (define tot-bldgs (hash-copy rdy-bldgs))
+    (define tot-units (hash-copy units))
+    (define busy-slots (make-hasheq))
+    (define pend-sup 0)
+    (for ([t (in-list pending-tasks)])
+      (define k (vector-ref t 1))
+      (define sym (vector-ref t 2))
+      (define cnt (vector-ref t 3))
+      (define tslot (vector-ref t 5))
+      (set! pend-sup (+ pend-sup (vector-ref t 4)))
+      (unless (memq tslot '(worker larva))
+        (hash-set! busy-slots tslot (+ cnt (hash-ref busy-slots tslot 0))))
+      (case k
+        [(bldg morph-bldg)
+         (hash-set! tot-bldgs sym (+ cnt (hash-ref tot-bldgs sym 0)))]
+        [(unit)
+         (hash-set! tot-units sym (+ (* cnt (sc2-unit-spawn-count sym))
+                                     (hash-ref tot-units sym 0)))]
+        [else (void)]))
+
+    (define r-bases (count-equivalent-structures rdy-bldgs (race-expand-sym race)))
+    (define r-geysers (hash-ref rdy-bldgs (race-geyser-sym race) 0))
+    (define w-alive (hash-ref units (race-worker-sym race) 12))
+    (define gw (min (* 3 r-geysers) (max 0 (quotient w-alive 4))))
+    (define mw (max 0 (- w-alive gw)))
+    (define dt (/ 16.0 SC2-FASTER-FPS))
+    (define-values (mr gr)
+      (compute-live-income-rates mw gw
+                                 #:ready-bases (max 1 r-bases)
+                                 #:active-mules (hash-ref rdy-bldgs 'orbital-command 0)
+                                 #:ready-geysers r-geysers))
+    (set! minerals (+ minerals (* mr dt)))
+    (set! gas (+ gas (* gr dt)))
+    (when (eq? race 'Zerg)
+      (define n-h (max 1 r-bases))
+      (define q-cnt (hash-ref units 'queen 0))
+      (define lv-rate (+ (* n-h (/ 1.0 11.0)) (* (min n-h q-cnt) (/ 3.0 29.0))))
+      (set! larva-pool (min (* 19.0 n-h) (+ larva-pool (* lv-rate dt)))))
+
+    (define sup-cap
+      (min 200
+           (case race
+             [(Zerg) (+ (* 6 (count-equivalent-structures rdy-bldgs 'hatchery))
+                        (* 8 (hash-ref units 'overlord 0))
+                        (* 8 (hash-ref units 'overseer 0)))]
+             [(Protoss) (+ (* 15 (hash-ref rdy-bldgs 'nexus 0))
+                           (* 8 (hash-ref rdy-bldgs 'pylon 0)))]
+             [else (+ (* 15 (count-equivalent-structures rdy-bldgs 'command-center))
+                      (* 8 (hash-ref rdy-bldgs 'supply-depot 0)))])))
+    ;; Model cheese combat trades during `< fallback-sec` so un-traded Zerglings do not fill 200/200 supply
+    (when (< (/ frame SC2-FASTER-FPS)
+             (bo-cheese-meta-fallback-macro-sec (bo-playbook-cheese-meta cheese-pb)))
+      (for ([cu (in-list '(zergling marauder marine zealot stalker))])
+        (define cap-cnt (if (eq? cu 'zergling) 28 12))
+        (when (> (hash-ref units cu 0) cap-cnt)
+          (hash-set! units cu cap-cnt)
+          (hash-set! tot-units cu cap-cnt))))
+    (define sup-used
+      (for/sum ([(u cnt) (in-hash tot-units)])
+        (define n (lookup-sc2-tech-node u))
+        (if n
+            (inexact->exact (ceiling (* (/ (exact->inexact cnt) (sc2-unit-spawn-count u))
+                                        (sc2-tech-node-supply-cost n))))
+            0)))
+
+    (define base-inp
+      (mk-step-input #:frame frame
+                     #:race race
+                     #:enemy-race enemy-race
+                     #:minerals (inexact->exact (floor minerals))
+                     #:gas (inexact->exact (floor gas))
+                     #:supply-used sup-used
+                     #:supply-cap sup-cap
+                     #:pending-supply pend-sup
+                     #:larva-count (if (eq? race 'Zerg) (inexact->exact (floor larva-pool)) 0)
+                     #:mineral-harvesters mw
+                     #:gas-harvesters gw
+                     #:ready-bldgs (for/hasheq ([(k v) (in-hash rdy-bldgs)]) (values k v))
+                     #:total-bldgs (for/hasheq ([(k v) (in-hash tot-bldgs)]) (values k v))
+                     #:units (for/hasheq ([(k v) (in-hash tot-units)]) (values k v))
+                     #:researched-upgrades r-upgs
+                     #:pending-upgrades p-upgs
+                     #:override-playbook (if (< (/ frame SC2-FASTER-FPS)
+                                                (bo-cheese-meta-fallback-macro-sec
+                                                 (bo-playbook-cheese-meta cheese-pb)))
+                                             cheese-pb
+                                             #f)))
+    (define tmp-led (make-resource-ledger base-inp))
+    (define cur-open
+      (for/hasheq ([(s cnt) (in-hash (resource-ledger-open-slots tmp-led))])
+        (define b
+          (cond
+            [(eq? s 'townhall-any)
+             (+ (hash-ref busy-slots 'townhall-any 0)
+                (hash-ref busy-slots 'townhall-bare 0)
+                (hash-ref busy-slots 'townhall-hatch 0)
+                (hash-ref busy-slots 'townhall-lair 0))]
+            [(eq? s 'gateway)
+             (+ (hash-ref busy-slots 'gateway 0) (hash-ref busy-slots 'warp-gate 0))]
+            [else (hash-ref busy-slots s 0)]))
+        (values s (max 0 (- cnt b)))))
+    (define out (step-macro-engine! st (struct-copy macro-step-input base-inp [open-slots cur-open])))
+
+    (when (eq? (macro-step-output-posture out) 'cheese-commit)
+      (set! saw-cheese-posture? #t))
+    (when (eq? (bo-front-result-branched-reason (macro-step-output-bo-front out))
+               'cheese-fallback-followup)
+      (set! saw-followup-branch? #t))
+
+    (for ([o (in-list (macro-step-output-orders out))])
+      (define sym (macro-order-sym o))
+      (define cnt (macro-order-count o))
+      (define oslot (macro-order-producer-slot o))
+      (define node (lookup-sc2-tech-node sym))
+      (when node
+        (define cost-m (* cnt (sc2-tech-node-min-cost node)))
+        (define cost-g (* cnt (sc2-tech-node-gas-cost node)))
+        (when (and (>= minerals cost-m) (>= gas cost-g))
+          (set! minerals (- minerals cost-m))
+          (set! gas (- gas cost-g))
+          (when (eq? oslot 'larva)
+            (set! larva-pool (max 0.0 (- larva-pool (exact->inexact cnt)))))
+          (when (eq? (macro-order-kind o) 'morph-unit-batch)
+            (define-values (mp mp-cnt) (tech-node-morph-parent sym))
+            (when mp
+              (hash-set! units mp (max 0 (- (hash-ref units mp 0) (* cnt (max 1 mp-cnt)))))))
+          (when (and (eq? race 'Zerg) (memq (macro-order-kind o) '(build expand)))
+            (hash-set! units 'drone (max 1 (- (hash-ref units 'drone 12) cnt))))
+          (define done-f (+ frame (sc2-tech-node-build-frames node)))
+          (define s-gain (* cnt (sc2-tech-node-supply-provided node)))
+          (define k
+            (case (macro-order-kind o)
+              [(build expand addon) 'bldg]
+              [(morph-bldg) 'morph-bldg]
+              [(research)
+               (set! p-upgs (cons sym p-upgs))
+               'research]
+              [else 'unit]))
+          (set! pending-tasks (cons (vector done-f k sym cnt s-gain oslot) pending-tasks))))))
+
+  (define final-tot-bldgs (hash-copy rdy-bldgs))
+  (for ([t (in-list pending-tasks)])
+    (when (memq (vector-ref t 1) '(bldg morph-bldg))
+      (hash-update! final-tot-bldgs (vector-ref t 2) (lambda (c) (+ c (vector-ref t 3))) 0)))
+  (define final-bases
+    (count-equivalent-structures final-tot-bldgs (race-expand-sym race)))
+  (define final-workers
+    (+ (hash-ref units (race-worker-sym race) 0)
+       (for/sum ([t (in-list pending-tasks)]
+                 #:when (eq? (vector-ref t 2) (race-worker-sym race)))
+         (vector-ref t 3))))
+  (values saw-cheese-posture? saw-followup-branch? final-bases final-workers))
+
+(for ([cid (in-list '(tvp-proxy-2rax-marauder pvp-cannon-rush zvp-12pool-ling-flood))])
+  (define-values (saw-cheese? saw-followup? b10 w10)
+    (run-cheese-to-10min-rollout cid))
+  (check-true saw-cheese? (format "w25-d1 (~a): executes cheese-commit during opening window" cid))
+  (check-true saw-followup? (format "w25-d2 (~a): transitions via cheese-fallback-followup at fallback-sec" cid))
+  (check-true (>= b10 3) (format "w25-d3 (~a): expands to >= 3 bases by 10:00 (got ~a)" cid b10))
+  (check-true (>= w10 45) (format "w25-d4 (~a): scales to >= 45 workers by 10:00 (got ~a)" cid w10)))
+
+;; =============================================================================
+;; 10. Wave 2.5 Surgical Pass 2 Regression Suite (`#227`):
+;;     (a) Steady `G* >= 3` at `g0 = 200G` (Zero Vespene Cliff Oscillation),
+;;     (b) `>= 5` Gateways on `4` Nexuses Under Robo-Heavy `comp-mix`,
+;;     (c) Zerg `FactoryFlying` AA Unlock, Mature-Econ Tech Override, & Gas Larva Flush
+;; =============================================================================
+(printf "[10/10] Verifying Pass 2 Vespene Rate Stoichiometry, 4-Base Gateway Backbone, & FactoryFlying AA...\n")
+
+;; (p25-a) Rate-based Vespene stoichiometry keeps `G* >= 3` steadily across `g0 = 150..300G`
+;; without collapsing to `G* = 0`, while tapering smoothly above `surplus-floor` (`> 900G`)!
+(let ()
+  (for ([race (in-list '(Zerg Terran Protoss))])
+    (define rdy
+      (case race
+        [(Zerg)    (hasheq 'hatchery 2 'lair 1 'extractor 3 'spawning-pool 1 'roach-warren 1)]
+        [(Protoss) (hasheq 'nexus 2 'assimilator 3 'gateway 3 'cybernetics-core 1 'robotics-facility 1)]
+        [else      (hasheq 'orbital-command 2 'refinery 3 'barracks 3 'barracks-techlab 1
+                           'barracks-reactor 2 'factory 1 'factory-techlab 1)]))
+    (define cm
+      (case race
+        [(Zerg)    (hasheq 'roach 0.55 'zergling 0.45)]
+        [(Protoss) (hasheq 'zealot 0.55 'stalker 0.30 'immortal 0.15)]
+        [else      (hasheq 'marine 0.65 'marauder 0.20 'siege-tank 0.15)]))
+    (for ([g-bank (in-list '(150 200 260 300))])
+      (define inp
+        (mk-step-input #:frame 6400 #:race race #:enemy-race 'Terran
+                       #:minerals 280 #:gas g-bank
+                       #:mineral-harvesters 32 #:gas-harvesters 6
+                       #:ready-bldgs rdy))
+      (define led (make-resource-ledger inp))
+      (define gs
+        (flow-stoichiometry-report-target-gas-workers
+         (compute-flow-stoichiometry led inp #:comp-mix cm)))
+      (check-true (>= gs 3)
+                  (format "w25-p2-a1 (~a @ ~aG): steady G* >= 3 without cliff drop (got ~a)"
+                          race g-bank gs)))
+    ;; Genuine extreme surplus (`g0 = 950G > 350 + 550`) tapers cleanly to 0
+    (define inp-surplus
+      (mk-step-input #:frame 6400 #:race race #:enemy-race 'Terran
+                     #:minerals 280 #:gas 950
+                     #:mineral-harvesters 32 #:gas-harvesters 6
+                     #:ready-bldgs rdy))
+    (define gs-surplus
+      (flow-stoichiometry-report-target-gas-workers
+       (compute-flow-stoichiometry (make-resource-ledger inp-surplus) inp-surplus #:comp-mix cm)))
+    (check-equal? gs-surplus 0
+                  (format "w25-p2-a2 (~a @ 950G): extreme gas surplus tapers G* cleanly to 0" race))))
+
+;; (p25-b) Protoss on `4` Nexuses (`70` Probes) with `gateway = 2` and Robo-heavy `comp-mix`
+;; (`phi0('gateway) < 0.05`) enforces unconditional primary Gateway backbone (`>= 5 -> 7` Gateways)
+;; AND unlocks `4th` `robotics-facility` at `>= 400G`!
+(let ()
+  (define robo-heavy-pb
+    (bo-playbook 'pvp-robo-heavy 'PvP 'Protoss "Robo Heavy" 'macro-3base "test"
+                 '()
+                 (bo-energy-hints '() #t 'immediate 0.0 'inject-first-then-creep)
+                 '()
+                 (bo-handoff-spec #t
+                                  (hasheq 'colossus 0.55 'immortal 0.42 'stalker 0.03)
+                                  '(robotics-facility robotics-bay)
+                                  '(warp-gate-research extended-thermal-lance)
+                                  70 0.0 8)
+                 #f))
+  (define st-p4 (make-macro-engine-state))
+  (define rdy-p4 (make-hasheq '((nexus . 4) (pylon . 12) (assimilator . 6)
+                                (gateway . 1) (warp-gate . 1) (cybernetics-core . 1)
+                                (robotics-facility . 3) (robotics-bay . 1) (forge . 1))))
+  (define units-p4 (make-hasheq '((probe . 70) (observer . 2) (colossus . 2) (immortal . 3) (stalker . 4))))
+  (define p4-min 1100)
+  (define p4-gas 750)
+
+  ;; Step 1 check: immediately builds `gateway` AND unlocks 4th `robotics-facility` (`>= 4` bases & `>= 400G`)!
+  (define (imm-ht h)
+    (for/hasheq ([(k v) (in-hash h)]) (values k v)))
+  (define out-step1
+    (step-macro-engine!
+     st-p4
+     (mk-step-input #:frame 13500 #:race 'Protoss #:enemy-race 'Protoss
+                    #:minerals p4-min #:gas p4-gas
+                    #:supply-used 112 #:supply-cap 180
+                    #:mineral-harvesters 52 #:gas-harvesters 18
+                    #:ready-bldgs (imm-ht rdy-p4)
+                    #:total-bldgs (imm-ht rdy-p4)
+                    #:units (imm-ht units-p4)
+                    #:researched-upgrades '(warp-gate-research extended-thermal-lance)
+                    #:override-playbook robo-heavy-pb)))
+  (check-true (orders-have-sym? (macro-step-output-orders out-step1) 'gateway)
+              "w25-p2-b1: 4-Nexus 70w Protoss with 2 Gateways builds Gateway despite 97% Robo comp-mix & 550G")
+  (check-true (orders-have-sym? (macro-step-output-orders out-step1) 'robotics-facility)
+              "w25-p2-b2: 4-Nexus Protoss with >= 400G unlocks 4th robotics-facility")
+
+  ;; Multi-step rollout: reaches `>= 5` (`-> 7`) total Gateways/Warp-Gates!
+  (for ([o (in-list (macro-step-output-orders out-step1))]
+        #:when (memq (macro-order-kind o) '(build expand)))
+    (hash-update! rdy-p4 (macro-order-sym o) (lambda (c) (+ c (macro-order-count o))) 0))
+  (for ([k (in-range 5)])
+    (define out-k
+      (step-macro-engine!
+       st-p4
+       (mk-step-input #:frame (+ 13660 (* k 160)) #:race 'Protoss #:enemy-race 'Protoss
+                      #:minerals 720 #:gas 320
+                      #:supply-used 120 #:supply-cap 190
+                      #:mineral-harvesters 52 #:gas-harvesters 18
+                      #:ready-bldgs (imm-ht rdy-p4)
+                      #:total-bldgs (imm-ht rdy-p4)
+                      #:units (imm-ht units-p4)
+                      #:researched-upgrades '(warp-gate-research extended-thermal-lance)
+                      #:override-playbook robo-heavy-pb)))
+    (for ([o (in-list (macro-step-output-orders out-k))]
+          #:when (memq (macro-order-kind o) '(build expand)))
+      (hash-update! rdy-p4 (macro-order-sym o) (lambda (c) (+ c (macro-order-count o))) 0)))
+  (define tot-gates4 (count-equivalent-structures rdy-p4 'gateway))
+  (check-true (>= tot-gates4 5)
+              (format "w25-p2-b3: 4-Nexus Protoss scales to >= 5 Gateways under Robo-heavy comp (got ~a)"
+                      tot-gates4)))
+
+;; (p25-c) Zerg `FactoryFlying` AA unlock, mature-econ tech override under `imminent-home-danger?`,
+;; mobile AA morphing (`corruptor`/`mutalisk`/`hydralisk`), & `>= 200G` 2-Larva gas flush!
+(let ()
+  ;; 1. Enemy `factory-flying` in corner (`0` enemy combat units) + ground-only base playbook:
+  ;;    Zerg unlocks `lair` -> `spire` / `hydralisk-den` and morphs mobile AA instead of Zerglings!
+  (define gnd-only-zpb
+    (bo-playbook 'zvt-gnd-only 'ZvT 'Zerg "Ling Roach" 'macro-3base "test"
+                 '()
+                 (bo-energy-hints '() #f 'immediate 0.0 'inject-first-then-creep)
+                 '()
+                 (bo-handoff-spec #t
+                                  (hasheq 'zergling 0.70 'roach 0.30)
+                                  '(lair roach-warren)
+                                  '(metabolic-boost)
+                                  76 0.0 8)
+                 #f))
+  (define fp-flying-fac
+    (build-frame-perception
+     12000
+     (list (mk-fp-unit 1 'drone 32.0 32.0) (mk-fp-unit 2 'zergling 120.0 120.0))
+     (list (mk-fp-unit 10 'hatchery 32.0 32.0) (mk-fp-unit 11 'hatchery 52.0 32.0)
+           (mk-fp-unit 12 'spawning-pool 35.0 30.0) (mk-fp-unit 13 'roach-warren 30.0 35.0))
+     '() ;; 0 enemy combat units!
+     (list (mk-fp-unit 990 'factory-flying 172.0 172.0 #:flying? #t)) ;; lifted Factory in corner!
+     #:race 'Zerg #:minerals 320 #:vespene 260 #:supply-used 68 #:supply-cap 110))
+
+  ;; Pre-Lair even with perimeter `imminent-home-danger?` (`3` enemy Hellions near natural + mature 2b/36w/320M/14sup):
+  (define fp-poke-and-fly
+    (build-frame-perception
+     9000
+     (list (mk-fp-unit 1 'drone 32.0 32.0)
+           (mk-fp-unit 2 'roach 50.0 32.0) (mk-fp-unit 3 'roach 51.0 32.0)
+           (mk-fp-unit 4 'roach 50.0 33.0) (mk-fp-unit 5 'roach 51.0 33.0))
+     (list (mk-fp-unit 10 'hatchery 32.0 32.0) (mk-fp-unit 11 'hatchery 52.0 32.0)
+           (mk-fp-unit 12 'spawning-pool 35.0 30.0) (mk-fp-unit 13 'roach-warren 30.0 35.0))
+     (list (mk-fp-unit 901 'hellion 62.0 32.0)
+           (mk-fp-unit 902 'hellion 62.5 32.5)
+           (mk-fp-unit 903 'hellion 63.0 32.0)
+           (mk-fp-unit 904 'hellion 63.5 32.5)) ;; perimeter rush pressure (`imminent-home-danger?`)
+     (list (mk-fp-unit 990 'factory-flying 172.0 172.0 #:flying? #t))
+     #:race 'Zerg #:minerals 340 #:vespene 220 #:supply-used 60 #:supply-cap 92))
+  (define out-prelair
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 9000 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 340 #:gas 220 #:supply-used 60 #:supply-cap 92
+                    #:larva-count 4 #:mineral-harvesters 30 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'roach-warren 1 'extractor 2)
+                    #:units (hasheq 'drone 36 'queen 2 'roach 7 'overlord 8)
+                    #:researched-upgrades '(metabolic-boost)
+                    #:perception fp-poke-and-fly
+                    #:override-playbook gnd-only-zpb)))
+  (check-true (orders-have-sym? (macro-step-output-orders out-prelair) 'lair)
+              "w25-p2-c1: Mature 2-base 36w Zerg unlocks Lair despite perimeter pressure & FactoryFlying")
+
+  ;; Post-Lair (`lair = 1`, `spire = 0`, `hydralisk-den = 0`): unlocks `spire` & `hydralisk-den` at T1-core!
+  (define out-postlair
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 12000 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 680 #:gas 320 #:supply-used 84 #:supply-cap 120
+                    #:larva-count 4 #:mineral-harvesters 48 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'lair 1 'hatchery 2 'spawning-pool 1 'roach-warren 1 'extractor 4)
+                    #:units (hasheq 'drone 60 'queen 4 'roach 8 'overlord 12)
+                    #:researched-upgrades '(metabolic-boost)
+                    #:perception fp-flying-fac
+                    #:override-playbook gnd-only-zpb)))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-postlair) 'spire)
+                  (orders-have-sym? (macro-step-output-orders out-postlair) 'hydralisk-den)
+                  (reservations-have-sym? (macro-step-output-reservations out-postlair) 'spire)
+                  (reservations-have-sym? (macro-step-output-reservations out-postlair) 'hydralisk-den))
+              "w25-p2-c2: Zerg facing FactoryFlying unlocks Spire / Hydralisk Den at T1-core")
+
+  ;; Once `spire = 1` & `hydralisk-den = 1` are ready (`550M / 350G`, `4` Larvae, `0` enemy units, `1` `factory-flying`):
+  ;; morphs mobile AA (`corruptor` / `mutalisk` / `hydralisk`) and `0` `zergling`!
+  (define out-aa-train
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 13200 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 550 #:gas 350 #:supply-used 98 #:supply-cap 140
+                    #:larva-count 4 #:mineral-harvesters 56 #:gas-harvesters 14
+                    #:ready-bldgs (hasheq 'lair 1 'hatchery 5 'spawning-pool 1 'roach-warren 1
+                                          'spire 1 'hydralisk-den 1 'extractor 7)
+                    #:units (hasheq 'drone 70 'queen 5 'overseer 2 'roach 6 'zergling 12 'overlord 15)
+                    #:researched-upgrades '(metabolic-boost glial-reconstitution tunneling-claws)
+                    #:perception fp-flying-fac
+                    #:override-playbook gnd-only-zpb)))
+  (define aa-ords (macro-step-output-orders out-aa-train))
+  (check-true (or (orders-have-sym? aa-ords 'corruptor)
+                  (orders-have-sym? aa-ords 'mutalisk)
+                  (orders-have-sym? aa-ords 'hydralisk))
+              "w25-p2-c3: Zerg morphs Corruptor/Mutalisk/Hydralisk vs FactoryFlying even on Ling/Roach playbook")
+  (check-false (orders-have-sym? aa-ords 'zergling)
+               "w25-p2-c4: Zerg commits ZERO Zerglings underneath pure FactoryFlying cleanup")
+
+  ;; 2. Zerg `zerg-larva-flush` at `>= 200G` (`350M / 380G`) with `2` unspent Larvae (`< 4`!)
+  ;;    spends gas into `hydralisk` / `roach` BEFORE mineral-only `zergling`!
+  (define ling-heavy-zpb
+    (bo-playbook 'zvt-ling-heavy 'ZvT 'Zerg "Ling Heavy" 'macro-3base "test"
+                 '()
+                 (bo-energy-hints '() #f 'immediate 0.0 'inject-first-then-creep)
+                 '()
+                 (bo-handoff-spec #t
+                                  (hasheq 'ultralisk 0.99 'zergling 0.01) ;; ultralisk unready -> leaves 2 Larvae for flush!
+                                  '(lair infestation-pit hive)
+                                  '(metabolic-boost)
+                                  76 0.0 8)
+                 #f))
+  (define out-flush2
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 11500 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 350 #:gas 380 #:supply-used 110 #:supply-cap 150
+                    #:larva-count 2 #:mineral-harvesters 58 #:gas-harvesters 18
+                    #:ready-bldgs (hasheq 'hive 1 'hatchery 5 'spawning-pool 1 'roach-warren 1
+                                          'hydralisk-den 1 'infestation-pit 1 'extractor 8)
+                    #:total-bldgs (hasheq 'hive 1 'hatchery 5 'spawning-pool 1 'roach-warren 1
+                                          'hydralisk-den 1 'infestation-pit 1 'ultralisk-cavern 1 'extractor 8)
+                    #:units (hasheq 'drone 76 'queen 8 'overseer 2 'zergling 24 'overlord 16)
+                    #:researched-upgrades '(metabolic-boost zerg-melee-weapons-1 zerg-ground-armor-1)
+                    #:pending-upgrades '(zerg-missile-weapons-1 zerg-melee-weapons-2 zerg-ground-armor-2)
+                    #:override-playbook ling-heavy-zpb)))
+  (define flush-ords (macro-step-output-orders out-flush2))
+  (check-true (> (+ (orders-count-for-sym flush-ords 'hydralisk)
+                    (orders-count-for-sym flush-ords 'roach))
+                 0)
+              "w25-p2-c5: At >= 200G with only 2 Larvae, zerg-larva-flush spends gas into Hydralisk/Roach")
+  (check-equal? (orders-count-for-sym flush-ords 'zergling) 0
+                "w25-p2-c6: 2-Larva gas flush builds Hydralisk/Roach before mineral-only Zerglings"))
 
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)

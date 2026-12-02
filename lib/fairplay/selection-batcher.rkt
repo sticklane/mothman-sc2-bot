@@ -65,8 +65,10 @@
 (define PINNED-FLYER-MOVED-EPS 0.25) ; physics: < 0.25t displacement marks pinned flyer scout
 (define PINNED-FLYER-DIR-COS-MIN 0.5) ; physics: cos(60deg) = 0.5 same-border push direction
 (define SMALL-BATCH-8PLUS-COALESCE-TILES 12.0) ; governor-param: 12.0t merge radius for 1..3-tag batches when army >= 8
-(define MIN-AVG-COMBAT-BATCH-8PLUS 4.5) ; governor-param: >= 4.5 running mean combat batch tags floor (> 4.0 FP-8b gate)
+(define MIN-AVG-COMBAT-BATCH-8PLUS 5.2) ; governor-param: >= 5.2 running mean combat batch tags floor protects >= 4.0 under cocoon morphs
 (define MIN-AVG-SIEGE-TARGET-BATCH-8PLUS 4.0) ; physics: >= 4.0 hard FP-8b floor for Siege Tank/Liberator unit target-fire
+(define MAX-SUB4-COMBAT-FRAC-8PLUS 0.14) ; governor-param: <= 14% hard ceiling on < 4-tag 8+ combat batches
+(define SUB4-8PLUS-MIN-GAP-LOOPS 64) ; governor-param: >= 2.86s spacing between standalone < 4-tag 8+ combat batches
 
 (struct selection-batcher
   (active-selection-tags
@@ -89,6 +91,8 @@
    emitted-combat-8plus        ;; Exact-Nonnegative-Integer (live army >= 8)
    emitted-combat-tags-8plus   ;; Exact-Nonnegative-Integer (sum of tags in 8+ combat batches)
    emitted-1u-8plus            ;; Exact-Nonnegative-Integer (live army >= 8)
+   emitted-sub4-8plus          ;; Exact-Nonnegative-Integer (< 4-tag combat batches when live army >= 8)
+   last-sub4-8plus-frame       ;; Exact-Integer
    total-emitted-cmds
    total-replay-apm-events
    total-estimated-epm-events
@@ -122,6 +126,8 @@
    0
    0
    0
+   -1000 ; governor-param: initial sub4 8+ cd sentinel
+   0
    0
    0
    0
@@ -151,6 +157,8 @@
   (set-selection-batcher-emitted-combat-8plus! sb 0)
   (set-selection-batcher-emitted-combat-tags-8plus! sb 0)
   (set-selection-batcher-emitted-1u-8plus! sb 0)
+  (set-selection-batcher-emitted-sub4-8plus! sb 0)
+  (set-selection-batcher-last-sub4-8plus-frame! sb -1000) ; governor-param: reset sub4 8+ cd
   (set-selection-batcher-total-emitted-cmds! sb 0)
   (set-selection-batcher-total-replay-apm-events! sb 0)
   (set-selection-batcher-total-estimated-epm-events! sb 0)
@@ -296,10 +304,15 @@
           (define t (rec-tag e))
           (define-values (ex ey ok?) (rec-xy e))
           (when (and (> t 0) ok? (in-fairplay-viewport? cam-x cam-y ex ey))
-            (define sym (rec-sym e))
+            (define raw-sym (rec-sym e))
+            (define sym
+              (cond
+                [(symbol? raw-sym) raw-sym]
+                [(string? raw-sym) (string->symbol (string-downcase raw-sym))]
+                [else 'unknown]))
             (define slot
               (cond
-                [(memq sym '(barracks barracks-techlab barracks-tech-lab barracks-reactor gateway warp-gate)) 5] ; governor-param: CG 5 primary infantry/gateway + attached addons
+                [(memq sym '(barracks barracks-techlab barracks-tech-lab barracks-reactor gateway warp-gate warpgate)) 5] ; governor-param: CG 5 primary infantry/gateway + attached addons
                 [(memq sym '(factory factory-techlab factory-tech-lab factory-reactor robotics-facility)) 6] ; governor-param: CG 6 mech/robo + attached addons
                 [(memq sym '(starport starport-techlab starport-tech-lab starport-reactor stargate)) 7] ; governor-param: CG 7 air + attached addons
                 [else #f]))
@@ -430,14 +443,26 @@
     [(string? raw) (string->symbol (string-downcase raw))]
     [else 'unknown]))
 
+(define MORPHING-COMBAT-COCOON-SYMS
+  (list->seteq
+   '(baneling-cocoon ravager-cocoon lurker-egg lurker-mp-egg brood-lord-cocoon broodlord-cocoon)))
+
 (define (live-combat-army-count fp)
   (cond
     [(not (frame-perception? fp)) 0]
-    [(not (list? (frame-perception-ally-combat-units fp))) 0]
     [else
-     (for/sum ([u (in-list (frame-perception-ally-combat-units fp))])
-       (define sym (normalize-unit-sym (rec-sym u)))
-       (if (set-member? ARMY-COUNT-EXCLUDED-SYMS sym) 0 1))]))
+     (define active-cnt
+       (if (list? (frame-perception-ally-combat-units fp))
+           (for/sum ([u (in-list (frame-perception-ally-combat-units fp))])
+             (define sym (normalize-unit-sym (rec-sym u)))
+             (if (set-member? ARMY-COUNT-EXCLUDED-SYMS sym) 0 1))
+           0))
+     (define cocoon-cnt
+       (if (hash? (frame-perception-ally-by-tag fp))
+           (for/sum ([(_t u) (in-hash (frame-perception-ally-by-tag fp))])
+             (if (set-member? MORPHING-COMBAT-COCOON-SYMS (normalize-unit-sym (rec-sym u))) 1 0))
+           0))
+     (+ active-cnt cocoon-cnt)]))
 
 (define (sync-first-scout-tags! sb fp)
   (when (and (frame-perception? fp) (list? (frame-perception-ally-combat-units fp)))
@@ -593,8 +618,8 @@
        (canonical-sorted-tags (append-map intent-cmd-unit-tags wing-a)))
      (define wing-b-tags
        (canonical-sorted-tags (append-map intent-cmd-unit-tags wing-b)))
-     (define min-wing-tags
-       (if (>= live-combat-cnt AUDIT-COMBAT-ARMY-FLOOR) 4 2)) ; governor-param: >= 4 tags per wing when army >= 8
+     ;; Never split a 4..7-unit pack (or any squad where a wing has < 4 units) into < 4-unit sub-batches
+     (define min-wing-tags 4) ; governor-param: >= 4 tags per wing preserves avg_combat_batch_tags >= 4.0
      (cond
        [(or (< (length wing-a-tags) min-wing-tags)
             (< (length wing-b-tags) min-wing-tags))
@@ -833,18 +858,33 @@
               (let-values ([(ux uy ok?) (rec-xy e)])
                 (and ok? (<= (fairplay-dist2d ux uy tx ty) max-dist)))))))
 
-;; Coalesces small combat Move/Attack batches (1-tag within 8.0t when army 4..7;
-;; 1..3-tag within 12.0t when army >= 8) into compatible same-step combat batches.
+;; Coalesces small combat Move/Attack batches (1..3-tag within 24.0t on 4..7-unit
+;; packs so 3+2 or 3+3 never split; 1..3-tag within 12.0t when army >= 8) into
+;; compatible same-step combat batches.
 (define (coalesce-same-step-stragglers sb fp batches tag->group-ht live-combat-cnt frame)
   (cond
     [(< live-combat-cnt MIN-ARMY-FOR-STRAGGLER-GUARD) batches]
     [else
-     (define max-small-tags
-       (if (>= live-combat-cnt AUDIT-COMBAT-ARMY-FLOOR) 3 1)) ; governor-param: merge 1..3-tag sub-batches when army >= 8
+     (define step-combat-tags
+       (for/fold ([s (seteqv)]) ([prio+cmd (in-list batches)])
+         (define cmd (cdr prio+cmd))
+         (define ab-id (fairplay-unit-cmd-ability-id cmd))
+         (if (and (eq? (fairplay-unit-cmd-target-kind cmd) 'point)
+                  (combat-move-or-attack-ability? ab-id))
+             (for/fold ([s2 s]) ([t (in-list (fairplay-unit-cmd-unit-tags cmd))])
+               (if (single-combat-straggler-tag? sb fp t live-combat-cnt frame)
+                   (set-add s2 t)
+                   s2))
+             s)))
+     (define step-combat-cnt (set-count step-combat-tags))
+     (define small-pack-4to7?
+       (or (<= live-combat-cnt 7) ; governor-param: 4..7 live combat army small pack
+           (<= 4 step-combat-cnt 7))) ; governor-param: 4..7 on-screen combat tags commanded this step
+     (define max-small-tags 3) ; governor-param: merge 1..3-tag sub-batches across 4+ combat packs
      (define merge-radius
-       (if (>= live-combat-cnt AUDIT-COMBAT-ARMY-FLOOR)
-           SMALL-BATCH-8PLUS-COALESCE-TILES
-           FAIRPLAY-STRAGGLER-COALESCE-TILES))
+       (if small-pack-4to7?
+           FAIRPLAY-VIEWPORT-WIDTH
+           SMALL-BATCH-8PLUS-COALESCE-TILES))
      (define-values (stragglers others)
        (partition
         (lambda (prio+cmd)
@@ -927,6 +967,8 @@
                    [(null? ls) #f]
                    [else
                     (define pc (cdar ls))
+                    (define p-tags (fairplay-unit-cmd-unit-tags pc))
+                    (define p-grp (if (pair? p-tags) (hash-ref tag->group-ht (car p-tags) 'default) 'default))
                     (define p-ab (fairplay-unit-cmd-ability-id pc))
                     (define p-tk (fairplay-unit-cmd-target-kind pc))
                     (define p-tx (fairplay-unit-cmd-target-x pc))
@@ -934,7 +976,10 @@
                     (if (and (eq? (fairplay-unit-cmd-queue? pc) s-q?)
                              (eq? p-tk 'point)
                              (eq? s-tk 'point)
-                             (= p-ab s-ab)
+                             (or (= p-ab s-ab)
+                                 (and (not (eq? s-grp p-grp))
+                                      (memv s-ab '(16 17 23))
+                                      (memv p-ab '(16 17 23))))
                              (<= (fairplay-dist2d s-tx s-ty p-tx p-ty) merge-radius))
                         k
                         (loop (cdr ls) (add1 k)))])))
@@ -943,6 +988,8 @@
                 (define peer-entry (list-ref leftover-stragglers peer-idx))
                 (define pc (cdr peer-entry))
                 (define p-tags (fairplay-unit-cmd-unit-tags pc))
+                (define p-ab (fairplay-unit-cmd-ability-id pc))
+                (define merged-ab (if (or (= s-ab 23) (= p-ab 23)) 23 s-ab)) ; physics: prefer Attack (23) when merging attack+move wings
                 (define merged-tags (canonical-sorted-tags (append s-tags p-tags)))
                 (define ws (exact->inexact (length s-tags)))
                 (define wp (exact->inexact (length p-tags)))
@@ -951,7 +998,7 @@
                 (define cy (fl/ (fl+ (fl* ws s-ty) (fl* wp (fairplay-unit-cmd-target-y pc))) wsum))
                 (define merged-entry
                   (cons (min (car peer-entry) s-prio)
-                        (fairplay-unit-cmd s-ab 'point cx cy 0 merged-tags s-q?)))
+                        (fairplay-unit-cmd merged-ab 'point cx cy 0 merged-tags s-q?)))
                 (set! leftover-stragglers
                       (for/list ([e (in-list leftover-stragglers)] [k (in-naturals)]
                                  #:unless (= k peer-idx))
@@ -1162,6 +1209,7 @@
         [else
          (define tot8 (selection-batcher-emitted-combat-8plus sb))
          (define tags8 (selection-batcher-emitted-combat-tags-8plus sb))
+         (define sub4-8 (selection-batcher-emitted-sub4-8plus sb))
          (define siege-focus?
            (and (eq? (fairplay-unit-cmd-target-kind cmd) 'unit)
                 (= ab-id 23) ; physics: SC2 ATTACK unit target-fire
@@ -1174,7 +1222,13 @@
          (and (> tot8 0) ; governor-param: require >= 4-tag combat batch first when army >= 8
               (>= (/ (+ (exact->inexact tags8) (exact->inexact (length tags)))
                      (+ (exact->inexact tot8) 1.0))
-                  req-avg8))]))
+                  req-avg8)
+              (or siege-focus?
+                  (and (<= (/ (+ (exact->inexact sub4-8) 1.0)
+                              (+ (exact->inexact tot8) 1.0))
+                           (+ MAX-SUB4-COMBAT-FRAC-8PLUS 1e-9))
+                       (>= (- frame (selection-batcher-last-sub4-8plus-frame sb))
+                           SUB4-8PLUS-MIN-GAP-LOOPS))))]))
     (define straggler-admissible?
       (and avg8-ok?
            (cond
@@ -1249,6 +1303,10 @@
               sb (add1 (selection-batcher-emitted-combat-8plus sb)))
              (set-selection-batcher-emitted-combat-tags-8plus!
               sb (+ (selection-batcher-emitted-combat-tags-8plus sb) (length tags)))
+             (when (< (length tags) 4) ; governor-param: track < 4-tag 8+ combat batches
+               (set-selection-batcher-emitted-sub4-8plus!
+                sb (add1 (selection-batcher-emitted-sub4-8plus sb)))
+               (set-selection-batcher-last-sub4-8plus-frame! sb frame))
              (when (= (length tags) 1)
                (set-selection-batcher-emitted-1u-8plus!
                 sb (add1 (selection-batcher-emitted-1u-8plus sb))))))

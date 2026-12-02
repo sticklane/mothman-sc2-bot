@@ -4818,6 +4818,66 @@
 
     ;; Helper: fallback spiral placement when offline unit tests omit `map-grids`
     (define step-reserved-pts '())
+    (define spillover-auto-bldg-syms
+      '(pylon gateway barracks factory starport robotics-facility stargate forge engineering-bay))
+    (define (count-ally-bldgs-within-14 px py)
+      (for/sum ([b (in-list ally-bldgs)]
+                #:when (and (hash? b)
+                            (real? (hash-ref b 'x #f))
+                            (real? (hash-ref b 'y #f))))
+        (if (<= (fast-dist2d px py
+                             (exact->inexact (hash-ref b 'x -999.0))
+                             (exact->inexact (hash-ref b 'y -999.0)))
+                14.0) ; physics: 14.0t per-base SimCity footprint radius
+            1
+            0)))
+    (define (owned-ready-th-within-14 px py)
+      (for/or ([th (in-list (frame-perception-ally-completed-ths step-fp))])
+        (and (hash? th)
+             (bldg-ready? th)
+             (real? (hash-ref th 'x #f))
+             (real? (hash-ref th 'y #f))
+             (let ([tx (exact->inexact (hash-ref th 'x -999.0))]
+                   [ty (exact->inexact (hash-ref th 'y -999.0))])
+               (and (<= (fast-dist2d px py tx ty) 14.0) ; physics: 14.0t TownHall base match radius
+                    (cons tx ty))))))
+    (define (resolve-auto-spillover-anchor bsym)
+      (define canon-b (fast-canonical-structure-sym bsym))
+      (cond
+        [(or (< (length ally-bldgs) 9) ; governor-param: >= 9 total structures before base spillover
+             (not (memq canon-b spillover-auto-bldg-syms)))
+         (cons base-x base-y)]
+        [else
+         (define main-cnt (count-ally-bldgs-within-14 base-x base-y))
+         (cond
+           [(< main-cnt 7) ; governor-param: spill once Main has >= 7 structures within 14.0t
+            (cons base-x base-y)]
+           [else
+            (define nat-th
+              (and (> (fast-dist2d base-x base-y nat-x nat-y) 10.0) ; physics: distinct natural base
+                   (owned-ready-th-within-14 nat-x nat-y)))
+            (define nat-cnt
+              (if nat-th (count-ally-bldgs-within-14 (car nat-th) (cdr nat-th)) 0))
+            (define third-th
+              (or (and (> (fast-dist2d base-x base-y third-x third-y) 10.0) ; physics: distinct third base
+                       (or (not nat-th) (> (fast-dist2d (car nat-th) (cdr nat-th) third-x third-y) 10.0)) ; physics: distinct from natural
+                       (owned-ready-th-within-14 third-x third-y))
+                  (for/or ([th (in-list (frame-perception-ally-completed-ths step-fp))])
+                    (and (hash? th)
+                         (bldg-ready? th)
+                         (real? (hash-ref th 'x #f))
+                         (real? (hash-ref th 'y #f))
+                         (let ([tx (exact->inexact (hash-ref th 'x -999.0))]
+                               [ty (exact->inexact (hash-ref th 'y -999.0))])
+                           (and (> (fast-dist2d base-x base-y tx ty) 14.0) ; physics: non-main expansion TH
+                                (or (not nat-th) (> (fast-dist2d (car nat-th) (cdr nat-th) tx ty) 10.0)) ; physics: non-natural expansion TH
+                                (< (count-ally-bldgs-within-14 tx ty) 6) ; governor-param: < 6 structures at overflow expansion
+                                (cons tx ty)))))))
+            (cond
+              [(and nat-th (< nat-cnt 6)) nat-th] ; governor-param: spill to Natural until Natural has >= 6 structures
+              [third-th third-th]
+              [nat-th nat-th]
+              [else (cons base-x base-y)])])]))
     (define (resolve-structure-xy bsym placement-dir hint-xy)
       (define anchor-pt
         (cond
@@ -4826,6 +4886,7 @@
           [(eq? placement-dir 'proxy) proxy-pt]
           [(memq placement-dir '(natural natural-wall)) (cons nat-x nat-y)]
           [(eq? placement-dir 'third) (cons third-x third-y)]
+          [(eq? placement-dir 'auto) (resolve-auto-spillover-anchor bsym)]
           [else (cons base-x base-y)]))
       (define ax (car anchor-pt))
       (define ay (cdr anchor-pt))
@@ -5308,17 +5369,21 @@
                           #:target-unit-tag mp-tag)
                          macro-intents))))
          (define scan-dec (hash-ref ab-decs 'proactive-scan #f))
+         (define scan-scratch (rt-l2-scratch rt))
+         (define prev-scan-f (hash-ref scan-scratch 'v2-last-proactive-scan-frame -9999)) ; pro-data: initial ready scan frame
+         (define eff-prev-scan-f (if (< frame prev-scan-f) -9999 prev-scan-f)) ; physics: reset on replay/scenario rewind
          (when (and (terran-scanner-sweep-decision? scan-dec)
                     (terran-scanner-sweep-decision-oc-tag scan-dec)
                     (real? (terran-scanner-sweep-decision-target-x scan-dec))
-                    (real? (terran-scanner-sweep-decision-target-y scan-dec)))
+                    (real? (terran-scanner-sweep-decision-target-y scan-dec))
+                    (>= (- frame eff-prev-scan-f) 268)) ; pro-data: >= 12.0s (268f) minimum proactive scan spacing
            (set! macro-intents
                  (cons (fp2:make-intent-cmd
                         #:source 'macro-ability
                         #:priority 1
-                        #:squad-or-group-id 'cg-macro-th
+                        #:squad-or-group-id 'base-macro
                         #:unit-tags (list (terran-scanner-sweep-decision-oc-tag scan-dec))
-                        #:ability-id 399 ; physics: SCANNER_SWEEP
+                        #:ability-id 399 ; physics: SCANNER_SWEEP (viewport-screen gated)
                         #:target-kind 'point
                         #:target-x (exact->inexact (terran-scanner-sweep-decision-target-x scan-dec))
                         #:target-y (exact->inexact (terran-scanner-sweep-decision-target-y scan-dec)))
@@ -5828,7 +5893,9 @@
     (when (set-mutable? used-tumors)
       (for ([tid (in-list pending-tumor-marks)])
         (when (set-member? emitted-actor-tags tid)
-          (set-add! used-tumors tid)))))
+          (set-add! used-tumors tid))))
+    (when (ormap (lambda (c) (= (fp2:fairplay-unit-cmd-ability-id c) 399)) emitted-cmds) ; physics: SCANNER_SWEEP emitted on wire
+      (hash-set! (rt-l2-scratch rt) 'v2-last-proactive-scan-frame frame)))
 
   ;; Sync runtime posture & legacy cortex snapshot fields for downstream telemetry consumers
   (set-live-bot-runtime-posture! rt t-posture)

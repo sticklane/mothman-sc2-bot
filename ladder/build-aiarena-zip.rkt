@@ -374,6 +374,7 @@
   (define builds-subfiles
     (filter (lambda (s) (not (string=? s "builds/registry.rkt")))
             (discover-sorted-sub-rkt-relpaths "builds")))
+  (define neural-subfiles (discover-sorted-sub-rkt-relpaths "lib/neural"))
   (define perception-subfiles (discover-sorted-sub-rkt-relpaths "lib/perception"))
   (define engine-subfiles (discover-sorted-sub-rkt-relpaths "lib/engine"))
   (define plan-subfiles (discover-sorted-sub-rkt-relpaths "lib/plan"))
@@ -398,8 +399,11 @@
        "builds/evaluator.rkt")
      builds-subfiles
      '("builds/registry.rkt"
-       ;; Layer 1B: Pro Curves, Geometry, Pathing, Logging, & Typed Wire Codecs
-       "lib/plan/pro-curves.rkt"
+       ;; Layer 1B: Neural Goal Cortex, Pro Curves, Geometry, Pathing, Logging, & Typed Wire Codecs
+       "lib/neural/goal-cortex-weights.rkt"
+       "lib/neural/goal-cortex.rkt")
+     neural-subfiles
+     '("lib/plan/pro-curves.rkt"
        "lib/sc2-bayesian.rkt"
        "lib/sc2-geometry.rkt"
        "lib/sc2-pathing.rkt"

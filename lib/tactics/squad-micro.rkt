@@ -1073,16 +1073,22 @@
             [(and has-anchored-siege? (pair? enemy-entries))
              (emit-stutter-engage! rem-units)]
             [else
-             ;; Short 2.2t stutter-retreat step under <=12.0t pursuit; 7.5t viewport step when farther & anchor is off-screen
+             ;; Short 2.2t stutter-retreat step under <=12.0t mobile pursuit; full 7.5t step out of >=9.0t artillery range!
              (define retreat-vanguard-ed
                (for/fold ([md 999.0]) ([u (in-list rem-units)])
                  (define-values (ux uy) (uh-xy u scx scy))
                  (for/fold ([md2 md]) ([ee (in-list enemy-entries)])
                    (flmin md2 (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee))))))
+             (define retreating-from-artillery?
+               (for/or ([ee (in-list enemy-entries)])
+                 (define ep (lookup-sim-unit-profile (fp-entry-sym ee)))
+                 (fl>= (flmax (sim-unit-profile-gnd-range ep) (sim-unit-profile-air-range ep))
+                       9.0))) ; physics: >= 9.0t artillery shell zone requires full step-out past 15.5t
              (define-values (tx ty)
                (cond
                  [(and (pair? enemy-entries)
-                       (fl<= retreat-vanguard-ed 12.0)) ; physics: <=12.0t close pursuit uses 2.2t stutter-retreat step
+                       (not retreating-from-artillery?)
+                       (fl<= retreat-vanguard-ed 12.0)) ; physics: <=12.0t close mobile pursuit uses 2.2t stutter-retreat step
                   (let* ([dx (fl- raw-tx scx)]
                          [dy (fl- raw-ty scy)]
                          [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))])
@@ -1112,10 +1118,15 @@
                                #:when (not (fp-entry-bldg? ee)))
                         (define eff-r (can-unit-attack-entry? u ee ux uy))
                         (and eff-r
-                             (let ([ed (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee))])
+                             (let* ([ed (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee))]
+                                    [ep (lookup-sim-unit-profile (fp-entry-sym ee))]
+                                    [erng (flmax (sim-unit-profile-gnd-range ep) (sim-unit-profile-air-range ep))]
+                                    [outranged-by-artillery? (fl> erng (fl+ eff-r 1.0))]) ; physics: never step forward into out-ranging artillery
                                (or (and (fl<= eff-r 1.5) (fl<= ed 3.0)) ; physics: engaged melee within 3.0t fights back instead of turning back
                                    (and (fl<= cd READY-COOLDOWN-MAX-FRAMES)
-                                        (fl<= ed (if (fl> eff-r 1.5) (fl+ eff-r 4.2) 5.5))))))))) ; physics: engaged melee <=5.5t & ready ranged <=rng+4.2t step-fire
+                                        (if outranged-by-artillery?
+                                            (fl<= ed (fl+ eff-r 0.4)) ; physics: fire only if already inside own weapon range
+                                            (fl<= ed (if (fl> eff-r 1.5) (fl+ eff-r 4.2) 5.5)))))))))) ; physics: engaged melee <=5.5t & ready ranged <=rng+4.2t step-fire
                (if has-shot?
                    (set! retreat-shooters (cons u retreat-shooters))
                    (set! retreat-movers (cons u retreat-movers))))

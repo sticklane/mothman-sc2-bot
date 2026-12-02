@@ -55,7 +55,7 @@
 (define SIM-HORIZON-SEC 8.0)            ; physics: 8.0 game-second combat rollout window
 (define SIM-MAX-BUCKETS 16)             ; governor-param: max archetype buckets per side
 (define SIM-ENGAGE-HORIZON-TILES 26.0)  ; physics: 26.0t local combat evaluation radius
-(define SIM-STANDOFF-BUFFER-TILES 2.5)  ; physics: 2.5t safety margin outside max enemy weapon range
+(define SIM-STANDOFF-BUFFER-TILES 3.0)  ; physics: 3.0t safety margin outside max enemy weapon range (>15.5t vs Tank)
 (define SIM-DEFAULT-STANDOFF-TILES 9.5) ; physics: default staging standoff radius vs short-range army
 (define SIM-OPEN-CHOKE-WIDTH 24.0)      ; physics: unobstructed open-field aperture width in tiles
 (define SIM-NARROW-CHOKE-MAX 9.0)       ; physics: choke width below which short-range ground units funnel
@@ -71,7 +71,7 @@
 (define SIM-CREEP-SPEED-MULT 1.30)      ; physics: Zerg ground movement multiplier on creep
 (define SIM-MIN-HIT-DAMAGE 0.5)         ; physics: SC2 minimum post-armor damage per weapon hit
 (define SIM-COMMIT-RATIO-BASE 1.22)     ; governor-param: standard commit trade-ratio floor
-(define SIM-COMMIT-RATIO-TIMING 1.05)   ; governor-param: timing/maxout commit trade-ratio floor
+(define SIM-COMMIT-RATIO-TIMING 0.95)   ; governor-param: timing/maxout commit trade-ratio floor
 (define SIM-COMMIT-RATIO-CHOKE 1.40)    ; governor-param: uphill/narrow-choke commit trade-ratio floor
 (define SIM-SURVIVE-FRAC-FLOOR 0.30)    ; governor-param: minimum surviving army value fraction on commit
 (define SIM-FIRST-SHOT-LOSS-CAP 0.52)   ; governor-param: closing-attrition cap before first friendly shot
@@ -505,7 +505,8 @@
           (when (or (fx> (sim-unit-profile-gnd-hits prof) 0)
                     (fx> (sim-unit-profile-air-hits prof) 0)
                     (memq sym '(medivac shield-battery high-templar ghost ravager disruptor
-                                viper infestor infestor-burrowed raven sentry queen widow-mine-burrowed)))
+                                viper infestor infestor-burrowed raven sentry queen widow-mine-burrowed
+                                swarm-host swarm-host-mp swarm-host-burrowed)))
             (define z (u-z rec))
             (define z-band (exact-round (fl* 0.5 z)))
             (define undet? (u-undetected-stealth? rec prof opp-has-det?))
@@ -842,10 +843,15 @@
           (flmax mr (flmax (flvector-ref ae-rng idx) (flvector-ref ea-rng idx))))))
   (define contact-boundary (fl+ max-pair-rng 1.5)) ; physics: 1.5t pre-contact approach margin
   (define commit-shift (flmax 0.0 (fl- min-pair-d0 contact-boundary)))
+  (define distant-march? (fl> min-pair-d0 22.0)) ; physics: >22.0t cross-map march arrives as cohesive squad
   (define pair-dist-commit (make-flvector n-pairs 0.0))
   (for ([idx (in-range (* na ne))])
-    (flvector-set! pair-dist-commit idx
-                   (flmax 0.1 (fl- (flvector-ref pair-dist0 idx) commit-shift))))
+    (define raw-d (flvector-ref pair-dist0 idx))
+    (define eff-d
+      (if distant-march?
+          (fl+ contact-boundary (flmin 3.5 (flmax 0.0 (fl- raw-d min-pair-d0)))) ; physics: 3.5t max arrival column depth
+          (flmax 0.1 (fl- raw-d commit-shift))))
+    (flvector-set! pair-dist-commit idx eff-d))
 
   (vector na ne a-vec e-vec
           a-ehp0 a-val a-spd a-spl a-choke-cap a-tot-val0
@@ -934,7 +940,14 @@
               (when (fl> u-dps 0.0)
                 (define u-rng (flvector-ref ae-rng idx))
                 (define d (flvector-ref pair-dist idx))
-                (define sc (fl+ (if (fl<= d u-rng) 1000.0 (fl* -20.0 (fl- d u-rng))) u-dps))
+                (define pj (sim-bucket-prof (vector-ref e-vec j)))
+                (define armed-bonus
+                  (if (or (fx> (sim-unit-profile-gnd-hits pj) 0)
+                          (fx> (sim-unit-profile-air-hits pj) 0))
+                      2000.0 ; physics: SC2 A-move strictly targets armed units/static-def before 0-DPS buildings
+                      0.0))
+                (define sc (fl+ armed-bonus
+                                (fl+ (if (fl<= d u-rng) 1000.0 (fl* -20.0 (fl- d u-rng))) u-dps)))
                 (when (fl> sc best-score)
                   (set! best-j j)
                   (set! best-score sc)
@@ -1041,14 +1054,26 @@
           (define aspd (flvector-ref a-spd i))
           (define k (+ (* i ne) j))
           (define erng-k (flvector-ref ea-rng k))
+          (define pi (sim-bucket-prof (vector-ref a-vec i)))
+          (define ally-melee-in-pursuit?
+            (and (fl<= (sim-unit-profile-gnd-range pi) 1.8) ; physics: <=1.8t melee/Baneling contact range
+                 (fl< erng-k 9.0) ; physics: short-range mobile pursuit (not stationary artillery)
+                 (fl> espd 0.5)
+                 (fl<= (flvector-ref pair-dist k) (fl+ erng-k 1.5))))
           (define in-artillery?
             (and (fl>= erng-k 9.0) ; physics: >= 9.0t siege/capital artillery envelope
                  (fl<= (flvector-ref pair-dist k) erng-k)))
           (define eff-open
             (cond
               [(fl<= aspd 0.05) (fl- 0.0 (fl* 0.5 espd))]
-              [(and in-artillery? (<= step 2)) 0.0] ; physics: 1.5s turnaround + congestion exposure inside shell zone
-              [in-artillery? (fl* 0.45 ally-escape-speed)] ; physics: congested retreat speed under splash shelling
+              [ally-melee-in-pursuit?
+               (if (= step 0)
+                   0.0 ; physics: melee turn-around inside ranged fire
+                   (flmax 0.0 (fl- aspd (fl* 0.95 espd))))] ; physics: exact pursuit closing differential
+              [(= step 0) ; physics: 0.5s initial turn/congestion transient
+               (flmax 0.35 (fl- (fl* 0.55 ally-escape-speed) (fl* 0.55 espd)))]
+              [in-artillery?
+               (flmax 0.45 (fl- (fl* 0.80 ally-escape-speed) (fl* 0.55 espd)))] ; physics: congested retreat speed out of splash zone
               [else (flmax 0.45 (fl- ally-escape-speed (fl* 0.55 espd)))]))
           (flvector-set! pair-dist k (flmax 0.1 (fl+ (flvector-ref pair-dist k) (fl* eff-open SIM-STEP-DT-SEC)))))))
 
@@ -1107,6 +1132,31 @@
 ;; 6. Public Entry Points
 ;; -----------------------------------------------------------------------------
 
+(define (build-fog-reserve-buckets fog-val enemy-race fx fy [fz 8.0])
+  (define fv (to-fl fog-val 0.0))
+  (cond
+    [(fl< fv 50.0) '()] ; governor-param: minimum non-trivial unseen defender value
+    [else
+     (define mix
+       (case enemy-race
+         [(Terran terran)   '((cyclone . 0.45) (marauder . 0.30) (marine . 0.25))] ; pro-data: unit-value-balanced Terran defender mix
+         [(Zerg zerg)       '((roach . 0.55) (ravager . 0.25) (hydralisk . 0.20))] ; pro-data: unit-value-balanced Zerg defender mix
+         [(Protoss protoss) '((stalker . 0.55) (zealot . 0.25) (adept . 0.20))]    ; pro-data: unit-value-balanced Protoss defender mix
+         [else              '((stalker . 0.55) (roach . 0.45))]))
+     (for/fold ([acc '()] #:result (reverse acc)) ([pr (in-list mix)])
+       (define sym (car pr))
+       (define share (cdr pr))
+       (define prof (lookup-sim-unit-profile sym))
+       (define uval (flmax 25.0 (sim-unit-profile-value prof)))
+       (define cnt (max 1 (exact-round (fl/ (fl* share fv) uval))))
+       (define fcnt (exact->inexact cnt))
+       (define hp-tot (fl* fcnt (sim-unit-profile-max-hp prof)))
+       (define sh-tot (fl* fcnt (sim-unit-profile-max-shield prof)))
+       (define spread (flmax (sim-unit-profile-radius prof) (fl* 0.55 (flsqrt fcnt)))) ; physics: 2D formation spread
+       (cons (sim-bucket prof cnt hp-tot sh-tot fx fy fz spread
+                         (sim-unit-profile-flying? prof) #f 0.0 0)
+             acc))]))
+
 (define (simulate-squad-engagement ally-units enemy-units
                                    #:ally-buildings [ally-buildings '()]
                                    #:enemy-buildings [enemy-buildings '()]
@@ -1119,8 +1169,13 @@
                                    #:on-creep? [on-creep? #f]
                                    #:posture [posture 'macro-expand]
                                    #:timing-commit? [timing-commit? #f]
-                                   #:include-ally-workers? [include-ally-workers? #f])
-  ;; Compute conflict locus from enemy combat centroid (fallback to ally centroid)
+                                   #:maxed-supply? [maxed-supply? #f]
+                                   #:include-ally-workers? [include-ally-workers? #f]
+                                   #:fog-reserve-val [fog-reserve-val 0.0]
+                                   #:enemy-race [enemy-race 'Unknown]
+                                   #:eval-x [eval-x #f]
+                                   #:eval-y [eval-y #f])
+  ;; Compute conflict locus from enemy combat centroid (fallback to eval-x/eval-y or ally centroid)
   (define-values (ecx ecy ecnt)
     (for/fold ([sx 0.0] [sy 0.0] [n 0]) ([e (in-list (append enemy-units enemy-buildings))])
       (define s (u-sym e))
@@ -1136,18 +1191,23 @@
           (values sx sy n)
           (let-values ([(ax ay) (u-xy a 32.0 32.0)])
             (values (fl+ sx ax) (fl+ sy ay) (+ n 1))))))
+  (define eff-fog-val (to-fl fog-reserve-val 0.0))
   (cond
-    [(= ecnt 0)
+    [(and (= ecnt 0) (fl< eff-fog-val 50.0))
      (sim-verdict 0.0 0.0 9.99 1.0 0.0 SIM-DEFAULT-STANDOFF-TILES #f 'commit 0)]
     [(= acnt 0)
-     (sim-verdict -500.0 0.0 0.0 0.0 1.0 15.5 #f 'retreat 0)]
+     (sim-verdict -500.0 0.0 0.0 0.0 1.0 16.0 #f 'retreat 0)]
     [else
-     (define emx (fl/ ecx (exact->inexact ecnt)))
-     (define emy (fl/ ecy (exact->inexact ecnt)))
      (define amx (fl/ acx (exact->inexact acnt)))
      (define amy (fl/ acy (exact->inexact acnt)))
-     (define locus-x (fl* 0.5 (fl+ amx emx)))
-     (define locus-y (fl* 0.5 (fl+ amy emy)))
+     (define emx
+       (if (> ecnt 0)
+           (fl/ ecx (exact->inexact ecnt))
+           (to-fl (or eval-x 160.0) 160.0)))
+     (define emy
+       (if (> ecnt 0)
+           (fl/ ecy (exact->inexact ecnt))
+           (to-fl (or eval-y 160.0) 160.0)))
 
      (define ally-has-det?
        (side-has-detection-near? ally-units ally-buildings emx emy allow-orbital-scan?))
@@ -1164,13 +1224,32 @@
                          (fl* 20.0 20.0)))) ; physics: 20.0t static defense participation radius
                ally-buildings))
      (define a-buckets (build-side-buckets ally-units local-ally-bldgs amx amy enemy-has-det? include-ally-workers?))
-     (define e-buckets (build-side-buckets enemy-units enemy-buildings emx emy ally-has-det? #f))
+     (define real-e-buckets (build-side-buckets enemy-units enemy-buildings emx emy ally-has-det? #f))
+     (define-values (fog-fx fog-fy)
+       (if (> ecnt 0)
+           (let* ([dx (fl- emx amx)]
+                  [dy (fl- emy amy)]
+                  [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))])
+             (values (fl+ emx (fl* 1.5 (fl/ dx d))) ; physics: 1.5t fog reserve behind visible vanguard
+                     (fl+ emy (fl* 1.5 (fl/ dy d)))))
+           (values emx emy)))
+     (define fog-fz
+       (cond
+         [(pair? real-e-buckets) (sim-bucket-cz (car real-e-buckets))]
+         [(pair? a-buckets) (sim-bucket-cz (car a-buckets))]
+         [else 8.0])) ; physics: match local ground plane so fog buckets never invent high-ground blindness
+     (define fog-buckets (build-fog-reserve-buckets eff-fog-val enemy-race fog-fx fog-fy fog-fz))
+     (define raw-e-buckets (append real-e-buckets fog-buckets))
+     (define e-buckets
+       (if (> (length raw-e-buckets) SIM-MAX-BUCKETS)
+           (take raw-e-buckets SIM-MAX-BUCKETS)
+           raw-e-buckets))
 
      (cond
        [(null? e-buckets)
         (sim-verdict 0.0 0.0 9.99 1.0 0.0 SIM-DEFAULT-STANDOFF-TILES #f 'commit 0)]
        [(null? a-buckets)
-        (sim-verdict -300.0 0.0 0.0 0.0 1.0 15.5 #f 'retreat 0)]
+        (sim-verdict -300.0 0.0 0.0 0.0 1.0 16.0 #f 'retreat 0)]
        [else
         (define max-enemy-rng
           (for/fold ([mr 0.0]) ([eb (in-list e-buckets)])
@@ -1253,16 +1332,20 @@
                           (fx> (sim-unit-profile-air-hits ep) 0)
                           (eq? (sim-unit-profile-sym ep) 'widow-mine-burrowed))))))
 
-        ;; True in-range check: whether ANY enemy bucket currently reaches an ally bucket with its OWN weapon
-        (define in-enemy-range?
-          (for/or ([eb (in-list e-buckets)])
+        ;; Danger-ring check on live visible enemies (<= erng + 2.0t vs >=9.0t artillery, <= erng + 0.5t otherwise)
+        (define in-danger-ring?
+          (for/or ([eb (in-list real-e-buckets)])
             (define ep (sim-bucket-prof eb))
             (for/or ([ab (in-list a-buckets)])
               (define erng (effective-weapon-range ep (sim-bucket-flying? ab) enemy-upgrades))
               (and (fl> erng 0.0)
-                   (let ([dx (fl- (sim-bucket-cx ab) (sim-bucket-cx eb))]
-                         [dy (fl- (sim-bucket-cy ab) (sim-bucket-cy eb))])
-                     (fl<= (flsqrt (fl+ (fl* dx dx) (fl* dy dy))) (fl+ erng 0.5)))))))
+                   (let* ([dx (fl- (sim-bucket-cx ab) (sim-bucket-cx eb))]
+                          [dy (fl- (sim-bucket-cy ab) (sim-bucket-cy eb))]
+                          [d (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))]
+                          [ring (if (fl>= erng 9.0) ; physics: >= 9.0t artillery danger ring = max_enemy_rng + 2.0t
+                                    (fl+ erng 2.0)
+                                    (fl+ erng 0.5))])
+                     (fl<= d ring))))))
 
         ;; Mobile pursuit check: whether a predominantly mobile enemy force can close onto us within 18.0t
         (define mobile-e-val
@@ -1295,7 +1378,7 @@
 
         (define uphill-blind?
           (and (not uphill-vis?)
-               (for/or ([eb (in-list e-buckets)])
+               (for/or ([eb (in-list real-e-buckets)])
                  (for/or ([ab (in-list a-buckets)])
                    (and (not (sim-bucket-flying? ab))
                         (fl>= (fl- (sim-bucket-cz eb) (sim-bucket-cz ab)) SIM-HIGH-GROUND-DELTA-Z))))))
@@ -1314,47 +1397,61 @@
                         (fl>= surv-frac SIM-SURVIVE-FRAC-FLOOR)
                         (fl<= first-loss-frac SIM-FIRST-SHOT-LOSS-CAP)))))
 
-        ;; Capital-air / artillery shell-zone dive law: anti-air squads within 16.5t of Tempests/BroodLords
-        ;; or ground/ranged squads already inside <=12.5t Siege Tank / Colossus shell range must dive rather
-        ;; than suffer 0-DPS shelling in the back (eliminates SIEGE_ZERO_DPS_LOSS).
-        (define ally-has-aa?
-          (for/or ([ab (in-list a-buckets)])
-            (fl> (sim-unit-profile-air-range (sim-bucket-prof ab)) 0.0)))
+        ;; Counterfactual capital-air & artillery dive gating: dive ground artillery ONLY when commit rollout is genuinely favorable!
+        (define ally-aa-cnt
+          (for/sum ([ab (in-list a-buckets)])
+            (if (fl> (sim-unit-profile-air-range (sim-bucket-prof ab)) 0.0)
+                (sim-bucket-count0 ab)
+                0)))
         (define capital-air-dive?
           (and (not undetected-threat?)
                (not uphill-blind?)
-               ally-has-aa?
+               (pair? real-e-buckets)
                (fl<= min-mobile-enemy-dist 16.5) ; physics: 16.5t Tempest/BroodLord leash envelope
-               (for/and ([eb (in-list e-buckets)])
-                 (memq (sim-unit-profile-sym (sim-bucket-prof eb)) '(tempest brood-lord)))))
-        (define inside-siege-shell-dive?
+               (for/and ([eb (in-list real-e-buckets)])
+                 (memq (sim-unit-profile-sym (sim-bucket-prof eb)) '(tempest brood-lord)))
+               (or (and (> ally-aa-cnt 0) (fl>= trade-ratio 0.90)) ; governor-param: >= 0.90x trade dive
+                   (>= ally-aa-cnt 6)))) ; physics: >=6 AA units dive unescorted Tempests/BroodLords rather than 0-DPS terrain kite
+        (define favorable-artillery-dive?
           (and (not undetected-threat?)
                (not uphill-blind?)
                (fl>= eff-choke SIM-NARROW-CHOKE-MAX)
-               (fl> e-kill-c 0.0)
-               (for/or ([eb (in-list e-buckets)])
+               (or (and (fl>= trade-ratio (fl* 0.85 req-ratio)) ; governor-param: >= 0.85 * req-ratio favorable artillery break
+                        (fl>= surv-frac SIM-SURVIVE-FRAC-FLOOR))
+                   (and (fl>= e-kill-c (fl* 0.88 e-val0)) ; physics: >=88% enemy wipe breaks entrenched PF/Tank stalemate
+                        (fl>= surv-frac 0.25)) ; governor-param: >=25% surviving force after breaking fortification
+                   (and (or maxed-supply? (eq? posture 'anti-turtle))
+                        (fl>= a-val0 (fl* 1.65 e-val0)) ; pro-data: >=188 maxed supply with >=1.65x value breaks turtle PF/Tank
+                        (fl>= surv-frac 0.25)))
+               (for/or ([eb (in-list real-e-buckets)])
                  (define esym (sim-unit-profile-sym (sim-bucket-prof eb)))
-                 (and (memq esym '(siege-tank-sieged colossus tempest))
+                 (and (memq esym '(siege-tank-sieged colossus lurker-burrowed tempest planetary-fortress))
                       (for/or ([ab (in-list a-buckets)])
                         (define dx (fl- (sim-bucket-cx ab) (sim-bucket-cx eb)))
                         (define dy (fl- (sim-bucket-cy ab) (sim-bucket-cy eb)))
-                        (fl<= (flsqrt (fl+ (fl* dx dx) (fl* dy dy))) 12.5)))))) ; physics: <=12.5t trapped inside 13t Tank / 9t Lance zone
+                        (fl<= (flsqrt (fl+ (fl* dx dx) (fl* dy dy))) 13.5)))))) ; physics: <=13.5t active artillery range
 
         (define ally-escape-spd (vector-ref pre 25))
         (define can-mobile-retreat? (fl> ally-escape-spd 0.5)) ; physics: immobile sieged/burrowed squads hold zone
 
         (define pure-timed-summons?
-          (and (pair? e-buckets)
-               (for/and ([eb (in-list e-buckets)])
+          (and (pair? real-e-buckets)
+               (for/and ([eb (in-list real-e-buckets)])
                  (hash-ref TIMED-SUMMON-SYMS (sim-unit-profile-sym (sim-bucket-prof eb)) #f))))
         (define exposed-host-punish?
           (and (not undetected-threat?)
-               (for/or ([eb (in-list e-buckets)])
+               (for/or ([eb (in-list real-e-buckets)])
                  (and (memq (sim-unit-profile-sym (sim-bucket-prof eb)) '(swarm-host swarm-host-mp))
                       (for/or ([ab (in-list a-buckets)])
                         (define dx (fl- (sim-bucket-cx ab) (sim-bucket-cx eb)))
                         (define dy (fl- (sim-bucket-cy ab) (sim-bucket-cy eb)))
                         (fl<= (flsqrt (fl+ (fl* dx dx) (fl* dy dy))) 10.5)))))) ; physics: <=10.5t exposed Swarm Host punish window
+
+        (define artillery-outgunned?
+          (and (fl>= max-enemy-rng 9.0) ; physics: >= 9.0t Siege Tank / Colossus / Lurker / Tempest line
+               (or (fl< commit-net retreat-net)
+                   (and (fl> first-loss-frac 0.25) ; physics: >= 25% closing loss into artillery kill zone
+                        (fl< trade-ratio 0.70))))) ; governor-param: < 0.70x outgunned artillery trade ratio
 
         (define rec-action
           (cond
@@ -1363,20 +1460,22 @@
              'retreat]
             [(and undetected-threat? (not commit-favorable?))
              'await-detector]
-            [(or commit-favorable? capital-air-dive? inside-siege-shell-dive? exposed-host-punish?)
+            [(or commit-favorable? capital-air-dive? favorable-artillery-dive? exposed-host-punish?)
              'commit]
             [(and can-mobile-retreat? mobile-pursuit-threat?)
              'retreat]
-            [(not in-enemy-range?)
-             ;; Pre-contact outside static/siege range: holding standoff costs 0 escape losses!
+            [(not in-danger-ring?)
+             ;; Safely outside max_enemy_rng + 2.0t danger ring: hold clean standoff!
              'standoff]
-            ;; Mid-contact: retreat when losing badly (< 0.65x) with positive net retreat savings,
-            ;; or when turning around preserves strictly more net value than continuing to fight!
+            ;; Inside danger ring & outgunned: retreat when escaping preserves strictly more value/survival!
             [(and can-mobile-retreat?
-                  (fl>= escape-frac SIM-RETREAT-SURVIVE-MIN)
-                  (or (and (fl< trade-ratio 0.65) ; governor-param: decisive losing local trade ratio threshold
-                           (fl> retreat-net commit-net))
-                      (fl> retreat-net (fl+ commit-net (fl* SIM-RETREAT-ADV-MARGIN a-val0)))))
+                  (or (and artillery-outgunned?
+                           (or (fl>= escape-frac SIM-RETREAT-SURVIVE-MIN)
+                               (fl> escape-frac surv-frac)))
+                      (and (fl>= escape-frac SIM-RETREAT-SURVIVE-MIN)
+                           (or (and (fl< trade-ratio 0.70) ; governor-param: decisive losing local trade ratio threshold
+                                    (fl> retreat-net commit-net))
+                               (fl> retreat-net (fl+ commit-net (fl* SIM-RETREAT-ADV-MARGIN a-val0)))))))
              'retreat]
             [else
              'commit]))
@@ -1398,7 +1497,9 @@
                                         #:chokes [chokes '()]
                                         #:allow-orbital-scan? [allow-orbital-scan? #f]
                                         #:posture [posture 'macro-expand]
-                                        #:timing-commit? [timing-commit? #f])
+                                        #:timing-commit? [timing-commit? #f]
+                                        #:fog-reserve-val [fog-reserve-val 0.0]
+                                        #:enemy-race [enemy-race 'Unknown])
   (cond
     [(not (frame-perception? fp))
      (sim-verdict 0.0 0.0 1.0 1.0 0.0 SIM-DEFAULT-STANDOFF-TILES #f 'standoff 0)]
@@ -1430,4 +1531,9 @@
                                 #:chokes chokes
                                 #:allow-orbital-scan? allow-orbital-scan?
                                 #:posture posture
-                                #:timing-commit? timing-commit?)]))
+                                #:timing-commit? timing-commit?
+                                #:maxed-supply? (>= (frame-perception-supply-used fp) 188) ; pro-data: >=188 maxed supply turtle break
+                                #:fog-reserve-val fog-reserve-val
+                                #:enemy-race enemy-race
+                                #:eval-x locus-x
+                                #:eval-y locus-y)]))

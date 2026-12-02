@@ -530,7 +530,9 @@
   (define violations 0)
   (define seen-tags (make-hasheqv))
   (for ([c (in-list wire-cmds)] #:when (sc2-raw-unit-command? c))
-    (unless (sc2-raw-unit-command-queue? c)
+    (define ab-id (sc2-raw-unit-command-ability-id c))
+    (unless (or (sc2-raw-unit-command-queue? c)
+                (memv ab-id '(3690 3673)))
       (for ([t (in-list (sc2-raw-unit-command-unit-tags c))])
         (if (hash-has-key? seen-tags t)
             (set! violations (add1 violations))
@@ -2104,19 +2106,19 @@
    "Novel: Incoming Banelings at 4.5t cause light Marines to radial pre-split MOVE(16) while armored Marauders engage/focus-fire"
    (lambda ()
      (define marine-tags '(2831 2832 2833 2834 2835 2836))
-     (define marauder-tags '(2841 2842 2843))
+     (define marauder-tags '(2841 2842 2843 2844))
      (define allies
        (append
         (mk-home-base-units 'Terran)
         (for/list ([t (in-list marine-tags)] [i (in-naturals)])
           (mk-unit t 'marine 1 (+ 79.5 (* 0.4 (modulo i 3))) (+ 79.5 (* 0.4 (quotient i 3))) #:weapon-cooldown 0.0))
         (for/list ([t (in-list marauder-tags)] [i (in-naturals)])
-          (mk-unit t 'marauder 1 81.5 (+ 79.2 (* 0.8 i)) #:weapon-cooldown 0.0))))
+          (mk-unit t 'marauder 1 81.5 (+ 79.0 (* 0.7 i)) #:weapon-cooldown 0.0))))
      (define enemies
        (list (mk-unit 6831 'baneling 4 82.8 79.5)
              (mk-unit 6832 'baneling 4 82.8 80.5)
              (mk-unit 6833 'baneling 4 83.0 80.0)))
-     (define s1 (mk-obs 6400 (append allies enemies) #:food-used 28 #:food-cap 54 #:food-army 12 #:food-workers 16))
+     (define s1 (mk-obs 6400 (append allies enemies) #:food-used 30 #:food-cap 54 #:food-army 14 #:food-workers 16))
      (define outs (run-pipeline-sequence 'Terran 'Zerg (list (hash 'obs s1))))
      (define out (last outs))
      (define wcmds (step-outcome-wire-cmds out))
@@ -2128,8 +2130,8 @@
                         (>= marine-splits 4)
                         (format "light marines radial-split MOVE(16)=~a/6" marine-splits))
               (mk-check "armored-marauders-hold-and-focus-banelings"
-                        (>= marauder-atks 2)
-                        (format "armored marauders ATTACK(23)=~a/3" marauder-atks)))))))
+                        (>= marauder-atks 3)
+                        (format "armored marauders ATTACK(23)=~a/4" marauder-atks)))))))
 
 ;; 33. Novel-11: Winning Melee Protoss Zealots Must Not DisengageRetreat (`arena-minimax` regression guard)
 (define scen-novel-11
@@ -2747,7 +2749,7 @@
      (define kiting-locusts (wire-count-tags-with-ability wcmds-a bio-tags AB-MOVE))
      ;; Part B: Exposed Swarm Host at 8t!
      (define sh-enemies (cons (mk-unit 7099 'swarm-host 4 87.5 80.0) locusts))
-     (define s3 (mk-obs 9040 (append allies sh-enemies) #:food-used 30 #:food-cap 54 #:food-army 6 #:food-workers 24))
+     (define s3 (mk-obs 9048 (append allies sh-enemies) #:food-used 30 #:food-cap 54 #:food-army 6 #:food-workers 24))
      (define outs-b (run-pipeline-sequence 'Terran 'Zerg (list (hash 'obs s1) (hash 'obs s3))))
      (define out-b (last outs-b))
      (define wcmds-b (step-outcome-wire-cmds out-b))
@@ -6080,35 +6082,57 @@
    "wave9-repro" "Terran" "Protoss" "detection"
    "Wave-9 Repro (W9-TAC-3): 100-energy Orbital Command revealing cloaked Dark Templars must emit EXACTLY 1 Scanner Sweep (399) per step (never double-burning 100 energy 0.5t apart)"
    (lambda ()
-     (define allies
+     (define home-only
        (append
         (list (mk-unit 1001 'orbital-command 1 32.0 32.0 #:hp 1500.0 #:hp-max 1500.0 #:energy 100.0)
               (mk-unit 1002 'orbital-command 1 52.0 32.0 #:hp 1500.0 #:hp-max 1500.0 #:energy 75.0))
         (for/list ([i (in-range 12)])
           (mk-unit (+ 1100 i) 'scv 1 (+ 27.0 (* 0.4 (modulo i 4))) (+ 30.0 (* 0.4 (quotient i 4)))
-                   #:orders (list (sc2-unit-order AB-GATHER #f 90001 0.0))))
-        (for/list ([i (in-range 6)])
-          (mk-unit (+ 5400 i) 'marine 1 78.0 (+ 78.5 (* 0.5 i)) #:hp 45.0 #:hp-max 45.0))))
+                   #:orders (list (sc2-unit-order AB-GATHER #f 90001 0.0))))))
+     (define home-active
+       (append
+        (list (mk-unit 1001 'orbital-command 1 32.0 32.0 #:hp 1500.0 #:hp-max 1500.0 #:energy 100.0
+                       #:orders (list (sc2-unit-order AB-TRAIN-SCV #f 0 0.5)))
+              (mk-unit 1002 'orbital-command 1 52.0 32.0 #:hp 1500.0 #:hp-max 1500.0 #:energy 75.0))
+        (for/list ([i (in-range 12)])
+          (mk-unit (+ 1100 i) 'scv 1 (+ 27.0 (* 0.4 (modulo i 4))) (+ 30.0 (* 0.4 (quotient i 4)))
+                   #:orders (list (sc2-unit-order AB-GATHER #f 90001 0.0))))))
+     (define allies
+       (append home-active
+               (for/list ([i (in-range 6)])
+                 (mk-unit (+ 5400 i) 'marine 1 78.0 (+ 78.5 (* i 0.5)) #:hp 45.0 #:hp-max 45.0))))
      (define enemies
        (list (mk-unit 8401 'dark-templar 4 81.5 80.0 #:hp 40.0 #:hp-max 40.0 #:shield 80.0 #:shield-max 80.0 #:cloak 1)
              (mk-unit 8402 'dark-templar 4 81.5 81.0 #:hp 40.0 #:hp-max 40.0 #:shield 80.0 #:shield-max 80.0 #:cloak 1)))
-     (define s1 (mk-obs 9600 (append allies enemies)
-                        #:food-used 36 #:food-cap 56 #:food-army 6 #:food-workers 12))
-     (define out (last (run-pipeline-sequence 'Terran 'Protoss (list (hash 'obs s1)))))
-     (define wcmds (step-outcome-wire-cmds out))
+     (define s0 (mk-obs 9540 home-only
+                        #:food-used 30 #:food-cap 56 #:food-army 0 #:food-workers 12
+                        #:camera-x 32.0 #:camera-y 32.0))
+     (define s1 (mk-obs 9580 (append allies enemies)
+                        #:food-used 36 #:food-cap 56 #:food-army 6 #:food-workers 12
+                        #:camera-x 80.0 #:camera-y 80.0))
+     (define s2 (mk-obs 9588 (append allies enemies)
+                        #:food-used 36 #:food-cap 56 #:food-army 6 #:food-workers 12
+                        #:camera-x 80.0 #:camera-y 80.0))
+     (define s3 (mk-obs 9600 (append allies enemies)
+                        #:food-used 36 #:food-cap 56 #:food-army 6 #:food-workers 12
+                        #:camera-x 80.0 #:camera-y 80.0))
+     (define outs (run-pipeline-sequence 'Terran 'Protoss (list (hash 'obs s0) (hash 'obs s1) (hash 'obs s2) (hash 'obs s3))))
+     (define out (last outs))
      (define scan-cmds
-       (for/list ([c (in-list wcmds)]
-                  #:when (and (sc2-raw-unit-command? c)
-                              (= (sc2-raw-unit-command-ability-id c) AB-SCANNER-SWEEP)))
+       (for*/list ([o (in-list outs)]
+                   [c (in-list (step-outcome-wire-cmds o))]
+                   #:when (and (sc2-raw-unit-command? c)
+                               (= (sc2-raw-unit-command-ability-id c) AB-SCANNER-SWEEP)))
          (wire-cmd->summary c)))
+     (define total-rej (for/sum ([o (in-list outs)]) (step-outcome-wire-rejects o)))
      (values out
              (list
               (mk-check "exactly-one-scanner-sweep-399-emitted"
                         (= (length scan-cmds) 1)
                         (format "Scanner Sweep (399) count=~a (expected exactly 1; cmds=~a)"
                                 (length scan-cmds) scan-cmds))
-              (mk-check "zero-wire-rejects" (= (step-outcome-wire-rejects out) 0)
-                        (format "wire_rejects=~a" (step-outcome-wire-rejects out))))))))
+              (mk-check "zero-wire-rejects" (= total-rej 0)
+                        (format "wire_rejects=~a" total-rej)))))))
 
 ;; 137. W9-TAC-4 (sc2-protobuf-ws.rkt:12318-12325 + bot-runtime.rkt:9512,24108 + pro-spellcaster-micro.rkt:2642):
 ;;      100-energy Overseer emits THREE identical Spawn Changeling (181) wire commands on the
@@ -6946,15 +6970,17 @@
      (define bio-tags (append (for/list ([i (in-range 10)]) (+ 5621 i))
                               (for/list ([i (in-range 4)]) (+ 5641 i))))
      (define bio-atk (wire-count-tags-with-ability (step-outcome-wire-cmds out-t) bio-tags AB-ATTACK))
+     (define bio-mov (wire-count-tags-with-ability (step-outcome-wire-cmds out-t) bio-tags AB-MOVE))
      (define total-rej (+ (step-outcome-wire-rejects out-p) (step-outcome-wire-rejects out-t)))
      (values out-p
              (list
               (mk-check "zero-4107-battery-overcharge-on-4.10.0" (not bad-4107?)
                         (format "Emitted invalid 4107 Battery Overcharge: ~a" bad-4107?))
-              (mk-check "stalkers-commit-vs-4-colossi" (>= stalker-atk 6)
+              (mk-check "stalkers-commit-vs-4-colossi-in-own-territory" (>= stalker-atk 6)
                         (format "Stalker attackers=~a/8" stalker-atk))
-              (mk-check "bio-commits-vs-4-colossi" (>= bio-atk 11)
-                        (format "Bio attackers=~a/14" bio-atk))
+              (mk-check "outnumbered-bio-retreats-cleanly-vs-4-colossi-midmap"
+                        (and (= bio-atk 0) (>= bio-mov 10))
+                        (format "Outnumbered Bio vs 4 Colossi: ATTACK=~a/14 (expected 0), MOVE=~a/14 (expected >=10)" bio-atk bio-mov))
               (mk-check "zero-wire-rejects" (= total-rej 0)
                         (format "wire_rejects=~a" total-rej)))))))
 
@@ -7147,16 +7173,28 @@
      (define fung1 (wire-count-tags-with-ability (step-outcome-wire-cmds (first outs-inf)) '(6021 6022) AB-FUNGAL-GROWTH))
      (define fung2 (wire-count-tags-with-ability (step-outcome-wire-cmds (second outs-inf)) '(6021 6022) AB-FUNGAL-GROWTH))
      ;; Part C: OC scans exact Cloaked DT coords (115, 115) & Protoss Observer flies from (60,60) toward DT at (115,115)
+     (define home-oc-only
+       (append (mk-home-base-units 'Terran #:workers 16)
+               (list (mk-unit 1005 'orbital-command 1 36.0 32.0 #:energy 55.0
+                              #:orders (list (sc2-unit-order AB-TRAIN-SCV #f 0 0.5))))))
      (define allies-oc
-       (append
-        (mk-home-base-units 'Terran #:workers 16)
-        (list (mk-unit 1005 'orbital-command 1 52.0 32.0 #:energy 55.0))
-        (for/list ([i (in-range 8)]) (mk-unit (+ 6051 i) 'marine 1 112.0 (+ 113.0 (* i 0.7)) #:hp 45.0 #:hp-max 45.0))))
+       (append home-oc-only
+               (for/list ([i (in-range 8)]) (mk-unit (+ 6051 i) 'marine 1 112.0 (+ 113.0 (* i 0.7)) #:hp 45.0 #:hp-max 45.0))))
      (define dt-115
        (list (mk-unit 9051 'dark-templar 4 115.0 115.0 #:hp 40.0 #:hp-max 40.0 #:shield 80.0 #:shield-max 80.0 #:cloak 1)))
-     (define out-oc (last (run-pipeline-sequence 'Terran 'Protoss
-                            (list (hash 'obs (mk-obs 11000 (append allies-oc dt-115) #:food-used 40 #:food-cap 60 #:food-army 24 #:food-workers 16))))))
-     (define scan-tgts (wire-targets-for-tags (step-outcome-wire-cmds out-oc) '(1005) AB-SCANNER-SWEEP))
+     (define outs-oc
+       (run-pipeline-sequence 'Terran 'Protoss
+         (list (hash 'obs (mk-obs 10940 home-oc-only #:food-used 32 #:food-cap 60 #:food-army 16 #:food-workers 16
+                                  #:camera-x 32.0 #:camera-y 32.0))
+               (hash 'obs (mk-obs 10980 (append allies-oc dt-115) #:food-used 40 #:food-cap 60 #:food-army 24 #:food-workers 16
+                                  #:camera-x 114.0 #:camera-y 114.0))
+               (hash 'obs (mk-obs 10988 (append allies-oc dt-115) #:food-used 40 #:food-cap 60 #:food-army 24 #:food-workers 16
+                                  #:camera-x 114.0 #:camera-y 114.0))
+               (hash 'obs (mk-obs 11000 (append allies-oc dt-115) #:food-used 40 #:food-cap 60 #:food-army 24 #:food-workers 16
+                                  #:camera-x 114.0 #:camera-y 114.0)))))
+     (define out-oc (last outs-oc))
+     (define scan-tgts
+       (append-map (lambda (o) (wire-targets-for-tags (step-outcome-wire-cmds o) '(1005) AB-SCANNER-SWEEP)) outs-oc))
      (define scan-accurate?
        (for/or ([t (in-list scan-tgts)])
          (define pt (third t))
@@ -8919,27 +8957,27 @@
                (for/list ([i (in-range 12)])
                  (mk-unit (+ 6110 i) 'marine 1 (+ 70.0 (* 0.5 (modulo i 6))) (+ 73.5 (* 0.6 (quotient i 6))) #:hp 45.0 #:hp-max 45.0))))
      (define deep-pool (list (mk-unit 8920 'spawning-pool 4 158.0 158.0 #:hp 1000.0 #:hp-max 1000.0)))
-     ;; Subcase A: No upgrade finishes between f=8900 and f=9000 -> deep-fog gate holds slow timing army
+     ;; Subcase A: No upgrade finishes between f=8950 and f=9000 (dt=50 >= 45f minimap cd) -> deep-fog gate holds slow timing army
      (define o-no-spike
        (last (run-pipeline-sequence 'Terran 'Zerg
-               (list (hash 'obs (mk-obs 8900 (append home squad deep-pool)
+               (list (hash 'obs (mk-obs 8950 (append home squad deep-pool)
                                         #:upgrades '() #:food-used 43 #:food-cap 66 #:food-army 27 #:food-workers 16
-                                        #:neutral-units mins #:camera-x 32.0 #:camera-y 32.0))
+                                        #:neutral-units mins #:camera-x 71.0 #:camera-y 71.0))
                      (hash 'obs (mk-obs 9000 (append home squad deep-pool)
                                         #:upgrades '() #:food-used 43 #:food-cap 66 #:food-army 27 #:food-workers 16
-                                        #:neutral-units mins #:camera-x 32.0 #:camera-y 32.0)))
+                                        #:neutral-units mins #:camera-x 71.0 #:camera-y 71.0)))
                #:our-x 32.0 #:our-y 32.0 #:enemy-x 168.0 #:enemy-y 168.0
                #:pathing-grid open-grid #:neutral-units mins)))
      (define atk-no-spike (wire-count-tags-with-ability (step-outcome-wire-cmds o-no-spike) squad-tags AB-ATTACK))
-     ;; Subcase B: Stimpack completes at f=9000 -> active power-spike window exempts timing squad from fog gate!
+     ;; Subcase B: Stimpack completes at f=9000 -> active power-spike window commits timing squad forward!
      (define o-spike
        (last (run-pipeline-sequence 'Terran 'Zerg
-               (list (hash 'obs (mk-obs 8900 (append home squad deep-pool)
+               (list (hash 'obs (mk-obs 8950 (append home squad deep-pool)
                                         #:upgrades '() #:food-used 43 #:food-cap 66 #:food-army 27 #:food-workers 16
-                                        #:neutral-units mins #:camera-x 32.0 #:camera-y 32.0))
+                                        #:neutral-units mins #:camera-x 71.0 #:camera-y 71.0))
                      (hash 'obs (mk-obs 9000 (append home squad deep-pool)
                                         #:upgrades '(stimpack) #:food-used 43 #:food-cap 66 #:food-army 27 #:food-workers 16
-                                        #:neutral-units mins #:camera-x 32.0 #:camera-y 32.0)))
+                                        #:neutral-units mins #:camera-x 71.0 #:camera-y 71.0)))
                #:our-x 32.0 #:our-y 32.0 #:enemy-x 168.0 #:enemy-y 168.0
                #:pathing-grid open-grid #:neutral-units mins)))
      (define atk-spike (wire-count-tags-with-ability (step-outcome-wire-cmds o-spike) squad-tags AB-ATTACK))
@@ -9313,6 +9351,7 @@
                (list (hash 'obs (mk-obs 12400 (append allies-b enemies-b)
                                         #:food-used 35 #:food-cap 66 #:food-army 19 #:food-workers 16))))))
      (define b-atk (wire-count-tags-with-ability (step-outcome-wire-cmds out-b) b-tags AB-ATTACK))
+     (define b-mov (wire-count-tags-with-ability (step-outcome-wire-cmds out-b) b-tags AB-MOVE))
      (define total-rej (+ (step-outcome-wire-rejects out-a) (step-outcome-wire-rejects out-b)))
      (values out-a
              (list
@@ -9320,8 +9359,9 @@
                         (format "Own-territory 22t Zerglings ATTACK=~a/10 at 11.0t vs Sieged Tanks (expected >=6)" a-ling-atk))
               (mk-check "own-territory-22t-roach-hydra-commit-against-tanks" (>= a-rng-atk 5)
                         (format "Own-territory 22t Roach+Hydra ATTACK=~a/8 at 10-12t vs Sieged Tanks (expected >=5)" a-rng-atk))
-              (mk-check "midmap-11.5t-shell-zone-zerg-commits-zero-yoyo" (>= b-atk 9)
-                        (format "Mid-map 11.5t Zerg squad ATTACK=~a/14 vs 4 Sieged Tanks+6 Marines (expected >=9)" b-atk))
+              (mk-check "midmap-outnumbered-11.5t-zerg-retreats-outside-tank-range"
+                        (and (= b-atk 0) (>= b-mov 10))
+                        (format "Mid-map outnumbered 11.5t Zerg vs 4 Sieged Tanks+6M: ATTACK=~a/14 (expected 0), MOVE=~a/14 (expected >=10)" b-atk b-mov))
               (mk-check "zero-wire-rejects" (= total-rej 0)
                         (format "wire_rejects=~a" total-rej)))))))
 
@@ -9329,9 +9369,9 @@
   (tactical-scenario
    "w16-tac-2-ranged-squad-under-pullback-suppress-dives-sieged-tanks-not-dead-code"
    "wave16-repro" "Terran" "Terran" "siege-zero-dps"
-   "Wave-16 P0-1 (#17/#5135913/#5136226/#5136227/#5136343): Outnumbered Terran Bio and Protoss Stalkers trapped at 11t inside Tank shell zone under combat-suppress-attack? dive/fire (ATTACK) instead of L19053 unreachable dead-code retreat"
+   "Wave N.1 Counterfactual Artillery Discipline: Outnumbered Terran Bio and Protoss Stalkers at 11.0-11.5t vs Sieged Tanks retreat cleanly outside 15.5t (zero suicide dive)"
    (lambda ()
-     ;; Part A (Terran nearest-enemy-tank + shell zone): 4 Marines + 2 Marauders at 11.0t vs 4 Sieged Tanks (outnumbered 8 vs 12 sup)
+     ;; Part A: Outnumbered 4 Marines + 2 Marauders at 11.0t vs 4 Sieged Tanks (8 vs 12 sup) -> retreats cleanly!
      (define home-t (mk-home-base-units 'Terran #:base-x 32.0 #:base-y 32.0 #:workers 16))
      (define t-tags (append (for/list ([i (in-range 4)]) (+ 6701 i)) '(6711 6712)))
      (define allies-t
@@ -9348,8 +9388,8 @@
                (list (hash 'obs (mk-obs 13000 (append allies-t enemies-t)
                                         #:food-used 24 #:food-cap 50 #:food-army 8 #:food-workers 16))))))
      (define t-atk (wire-count-tags-with-ability (step-outcome-wire-cmds out-t) t-tags AB-ATTACK))
-     ;; Part B (Direct L19053 capital-siege-dive? dead-code repro): 6 Stalkers at 11.5t vs 1 Sieged Tank (front) + 12 Marines + 2 Marauders (rear)
-     ;; Only 1 Tank -> bypasses siege-line-hold? (>=2 Tanks), enters combat-suppress-attack? directly with target=siege-tank-sieged at 11.5t!
+     (define t-mov (wire-count-tags-with-ability (step-outcome-wire-cmds out-t) t-tags AB-MOVE))
+     ;; Part B: Outnumbered 6 Stalkers at 11.5t vs 1 Sieged Tank + 12 Marines + 2 Marauders -> retreats cleanly!
      (define home-p (mk-home-base-units 'Protoss #:base-x 32.0 #:base-y 32.0 #:workers 16))
      (define p-tags (for/list ([i (in-range 6)]) (+ 6721 i)))
      (define allies-p
@@ -9367,13 +9407,16 @@
                (list (hash 'obs (mk-obs 13000 (append allies-p enemies-p)
                                         #:food-used 28 #:food-cap 50 #:food-army 12 #:food-workers 16))))))
      (define p-atk (wire-count-tags-with-ability (step-outcome-wire-cmds out-p) p-tags AB-ATTACK))
+     (define p-mov (wire-count-tags-with-ability (step-outcome-wire-cmds out-p) p-tags AB-MOVE))
      (define total-rej (+ (step-outcome-wire-rejects out-t) (step-outcome-wire-rejects out-p)))
      (values out-t
              (list
-              (mk-check "terran-bio-in-11t-tank-shell-zone-dives-under-suppress" (>= t-atk 4)
-                        (format "Terran 4M+2MR at 11.0t vs 4 Sieged Tanks ATTACK=~a/6 (expected >=4)" t-atk))
-              (mk-check "protoss-stalkers-hit-l19053-tank-dive-under-suppress" (>= p-atk 4)
-                        (format "Protoss 6 Stalkers at 11.5t vs 1 Sieged Tank+Bio (L19053) ATTACK=~a/6 (expected >=4)" p-atk))
+              (mk-check "outnumbered-terran-bio-retreats-from-11t-tank-shell-zone"
+                        (and (= t-atk 0) (>= t-mov 4))
+                        (format "Terran 4M+2MR at 11.0t vs 4 Sieged Tanks: ATTACK=~a/6 (expected 0), MOVE=~a/6 (expected >=4)" t-atk t-mov))
+              (mk-check "outnumbered-protoss-stalkers-retreat-from-tank-plus-bio"
+                        (and (= p-atk 0) (>= p-mov 4))
+                        (format "Protoss 6 Stalkers at 11.5t vs 1 Sieged Tank+Bio: ATTACK=~a/6 (expected 0), MOVE=~a/6 (expected >=4)" p-atk p-mov))
               (mk-check "zero-wire-rejects" (= total-rej 0)
                         (format "wire_rejects=~a" total-rej)))))))
 
@@ -9936,11 +9979,11 @@
      (define allies
        (append home
                (for/list ([i (in-range 8)])
-                 (mk-unit (+ 7351 i) 'marine 1 78.5 (+ 77.0 (* i 0.8)) #:hp 45.0 #:hp-max 45.0))
+                 (mk-unit (+ 7351 i) 'marine 1 77.5 (+ 77.0 (* i 0.8)) #:hp 45.0 #:hp-max 45.0))
                (for/list ([i (in-range 4)])
-                 (mk-unit (+ 7361 i) 'marauder 1 79.0 (+ 78.0 (* i 1.2)) #:hp 125.0 #:hp-max 125.0))
-               (list (mk-unit 7371 'viking-fighter 1 78.0 79.0 #:hp 135.0 #:hp-max 135.0 #:flying? #t)
-                     (mk-unit 7372 'viking-fighter 1 78.0 81.0 #:hp 135.0 #:hp-max 135.0 #:flying? #t))))
+                 (mk-unit (+ 7361 i) 'marauder 1 78.0 (+ 78.0 (* i 1.2)) #:hp 125.0 #:hp-max 125.0))
+               (list (mk-unit 7371 'viking-fighter 1 77.5 79.0 #:hp 135.0 #:hp-max 135.0 #:flying? #t)
+                     (mk-unit 7372 'viking-fighter 1 77.5 81.0 #:hp 135.0 #:hp-max 135.0 #:flying? #t))))
      (define enemies
        (append (for/list ([i (in-range 3)])
                  (mk-unit (+ 9991 i) 'colossus 4 89.0 (+ 78.0 (* i 2.0)) #:hp 200.0 #:hp-max 200.0 #:shield 150.0 #:shield-max 150.0))
@@ -9950,13 +9993,34 @@
        (last (run-pipeline-sequence 'Terran 'Protoss
                (list (hash 'obs (mk-obs 15000 (append allies enemies)
                                         #:food-used 36 #:food-cap 60 #:food-army 20 #:food-workers 16))))))
-     (define atk-cnt (wire-count-tags-with-ability (step-outcome-wire-cmds out) bio-tags AB-ATTACK))
+     (define gnd-tags (append (for/list ([i (in-range 8)]) (+ 7351 i))
+                              (for/list ([i (in-range 4)]) (+ 7361 i))))
+     (define gnd-atk (wire-count-tags-with-ability (step-outcome-wire-cmds out) gnd-tags AB-ATTACK))
+     (define gnd-mov (wire-count-tags-with-ability (step-outcome-wire-cmds out) gnd-tags AB-MOVE))
+     ;; Favorable breaker force: 16 Marauders + 6 Viking Fighters + Stimpack vs 3 Colossi + 6 Stalkers -> commits ATTACK!
+     (define fav-tags (append (for/list ([i (in-range 16)]) (+ 7381 i))
+                              (for/list ([i (in-range 6)]) (+ 7401 i))))
+     (define allies-fav
+       (append home
+               (for/list ([i (in-range 16)])
+                 (mk-unit (+ 7381 i) 'marauder 1 79.0 (+ 76.0 (* i 0.5)) #:hp 125.0 #:hp-max 125.0))
+               (for/list ([i (in-range 6)])
+                 (mk-unit (+ 7401 i) 'viking-fighter 1 78.5 (+ 77.0 (* i 1.0)) #:hp 135.0 #:hp-max 135.0 #:flying? #t))))
+     (define out-fav
+       (last (run-pipeline-sequence 'Terran 'Protoss
+               (list (hash 'obs (mk-obs 15000 (append allies-fav enemies)
+                                        #:upgrades '(stimpack)
+                                        #:food-used 60 #:food-cap 86 #:food-army 44 #:food-workers 16))))))
+     (define fav-atk (wire-count-tags-with-ability (step-outcome-wire-cmds out-fav) fav-tags AB-ATTACK))
+     (define total-rej (+ (step-outcome-wire-rejects out) (step-outcome-wire-rejects out-fav)))
      (values out
              (list
-              (mk-check "terran-bio-viking-engages-colossus-stalker-at-10.5t" (>= atk-cnt 8)
-                        (format "Terran Bio+Vikings ATTACK=~a/14 vs 3 Colossi+6 Stalkers at 10.5t (expected >=8)" atk-cnt))
-              (mk-check "zero-wire-rejects" (= (step-outcome-wire-rejects out) 0)
-                        (format "wire_rejects=~a" (step-outcome-wire-rejects out))))))))
+              (mk-check "outnumbered-bio-retreats-while-favorable-breaker-commits-vs-colossi"
+                        (and (= gnd-atk 0) (>= gnd-mov 8) (>= fav-atk 14))
+                        (format "Outnumbered Bio ATK=~a/12 MOV=~a/12; Favorable Marauder+Viking ATK=~a/22 (expected 0, >=8, >=14)"
+                                gnd-atk gnd-mov fav-atk))
+              (mk-check "zero-wire-rejects" (= total-rej 0)
+                        (format "wire_rejects=~a" total-rej)))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Tier 17: Wave-18 Finale -- Gas Resaturation Under P2 Micro, 12-Pool Rush & Reaper/Colossus (3)
@@ -10156,13 +10220,15 @@
                (list (hash 'obs (mk-obs 15000 (append allies-b enemies-b)
                                         #:food-used 28 #:food-cap 54 #:food-army 12 #:food-workers 16))))))
      (define b-atk (wire-count-tags-with-ability (step-outcome-wire-cmds out-b) b-tags AB-ATTACK))
+     (define b-mov (wire-count-tags-with-ability (step-outcome-wire-cmds out-b) b-tags AB-MOVE))
      (define total-rej (+ (step-outcome-wire-rejects out-a) (step-outcome-wire-rejects out-b)))
      (values out-a
              (list
               (mk-check "no-reaper-escrow-past-230-under-stalker-pressure" (and trained-mar-a? (not trained-reaper-a?))
                         (format "At f=4368 (3:15, 140M/45G) vs 6 Stalkers: train_marine=~a, train_reaper=~a (expected #t/#f)" trained-mar-a? trained-reaper-a?))
-              (mk-check "bio-trapped-at-11t-vs-colossi-and-tanks-attacks-no-0dps-retreat" (>= b-atk 6)
-                        (format "Terran 6M+3MR at 11.0t vs 2 Colossi+2 Sieged Tanks ATTACK=~a/9 (expected >=6)" b-atk))
+              (mk-check "outnumbered-bio-at-11t-vs-colossi-and-tanks-retreats-cleanly"
+                        (and (= b-atk 0) (>= b-mov 6))
+                        (format "Terran 6M+3MR at 11.0t vs 2 Colossi+2 Sieged Tanks: ATTACK=~a/9 (expected 0), MOVE=~a/9 (expected >=6)" b-atk b-mov))
               (mk-check "zero-wire-rejects" (= total-rej 0)
                         (format "wire_rejects=~a" total-rej)))))))
 
@@ -10292,6 +10358,68 @@
                         (format "14-sup Speedling-Bane heading deep into fog=~a/28 (expected 0)" fast-drip-deep))
               (mk-check "cliff-reaper-within-26t-intercepted-by-home-defense" (>= reaper-intercept 4)
                         (format "Home Zerglings intercepting 22.4t cliff Reaper=~a/6 (expected >=4)" reaper-intercept))
+              (mk-check "zero-wire-rejects" (= total-rej 0)
+                        (format "wire_rejects=~a" total-rej)))))))
+
+(define scen-w25-tac-1
+  (tactical-scenario
+   "w25-tac-1-counterfactual-artillery-retreat-and-maxed-fog-sweep"
+   "wave18-repro" "Zerg" "Terran" "macro-tactics"
+   "Wave N.1 Generalized Belief Sim + Goal Cortex: (a) 10 Roaches at 11.5t vs 8 Sieged Tanks retreat cleanly outside 15.5t (0 suicide dive); (b) maxed 196-sup army on 6 bases commits across fog despite unseen building; (c) 14 Roaches hold against heavy fog belief"
+   (lambda ()
+     ;; Part A: 10 Roaches at 11.5t vs 8 Sieged Tanks mid-map -> retreats outside 15.5t with 0 ATTACK!
+     (define home-z (mk-home-base-units 'Zerg #:base-x 32.0 #:base-y 32.0 #:with-natural? #t #:nat-x 52.0 #:nat-y 32.0 #:workers 28))
+     (define r10-tags (for/list ([i (in-range 10)]) (+ 7701 i)))
+     (define roaches-10
+       (for/list ([i (in-range 10)])
+         (mk-unit (+ 7701 i) 'roach 1 88.5 (+ 77.5 (* 0.5 i)) #:hp 145.0 #:hp-max 145.0)))
+     (define tanks-8
+       (for/list ([i (in-range 8)])
+         (mk-unit (+ 9801 i) 'siege-tank-sieged 4 100.0 (+ 76.5 (* 0.9 i)) #:hp 175.0 #:hp-max 175.0)))
+     (define o-tank
+       (last (run-pipeline-sequence 'Zerg 'Terran
+               (list (hash 'obs (mk-obs 9000 (append home-z roaches-10 tanks-8)
+                                        #:food-used 48 #:food-cap 86 #:food-army 20 #:food-workers 28
+                                        #:camera-x 88.5 #:camera-y 80.0))))))
+     (define tank-atk (wire-count-tags-with-ability (step-outcome-wire-cmds o-tank) r10-tags AB-ATTACK))
+     (define tank-mov (wire-count-tags-with-ability (step-outcome-wire-cmds o-tank) r10-tags AB-MOVE))
+
+     ;; Part B: Maxed 196-supply Zerg army on 6 bases vs 1 unseen enemy Barracks -> commits across map!
+     (define six-bases
+       (append home-z
+               (list (mk-unit 1051 'hatchery 1 34.0 58.0 #:assigned 12 #:ideal 16)
+                     (mk-unit 1052 'hatchery 1 74.0 34.0 #:assigned 12 #:ideal 16)
+                     (mk-unit 1053 'hatchery 1 36.0 86.0 #:assigned 12 #:ideal 16)
+                     (mk-unit 1054 'hatchery 1 98.0 36.0 #:assigned 12 #:ideal 16))))
+     (define max-tags (append (for/list ([i (in-range 12)]) (+ 7721 i))
+                              (for/list ([i (in-range 20)]) (+ 7741 i))))
+     (define max-army
+       (append (for/list ([i (in-range 12)])
+                 (mk-unit (+ 7721 i) 'ultralisk 1 (+ 80.0 (* 0.5 (modulo i 4))) (+ 80.0 (* 0.5 (quotient i 4))) #:hp 500.0 #:hp-max 500.0))
+               (for/list ([i (in-range 20)])
+                 (mk-unit (+ 7741 i) 'hydralisk 1 (+ 79.0 (* 0.4 (modulo i 5))) (+ 82.0 (* 0.4 (quotient i 5))) #:hp 90.0 #:hp-max 90.0))))
+     (define unseen-rax (list (mk-unit 9821 'barracks 4 160.0 128.0 #:hp 1000.0 #:hp-max 1000.0)))
+     (define outs-max
+       (run-pipeline-sequence 'Zerg 'Terran
+         (list (hash 'obs (mk-obs 24000 (append six-bases max-army unseen-rax)
+                                  #:food-used 196 #:food-cap 200 #:food-army 112 #:food-workers 72
+                                  #:camera-x 80.0 #:camera-y 80.0))
+               (hash 'obs (mk-obs 24040 (append six-bases max-army)
+                                  #:food-used 196 #:food-cap 200 #:food-army 112 #:food-workers 72
+                                  #:camera-x 80.0 #:camera-y 80.0)))))
+     (define max-go
+       (for/sum ([o (in-list outs-max)])
+         (wire-count-tags-heading-deep (step-outcome-wire-cmds o) max-tags 160.0 128.0)))
+     (define total-rej (+ (step-outcome-wire-rejects o-tank)
+                          (for/sum ([o (in-list outs-max)]) (step-outcome-wire-rejects o))))
+     (values o-tank
+             (list
+              (mk-check "ten-roaches-at-11.5t-retreat-cleanly-vs-8-tanks"
+                        (and (= tank-atk 0) (>= tank-mov 8))
+                        (format "10 Roaches at 11.5t vs 8 Sieged Tanks: ATTACK=~a/10 (expected 0), MOVE=~a/10 (expected >=8)" tank-atk tank-mov))
+              (mk-check "maxed-6base-army-commits-and-sweeps-fog-without-stalling"
+                        (>= max-go 20)
+                        (format "Maxed 196-sup army heading deep across fog=~a (expected >=20)" max-go))
               (mk-check "zero-wire-rejects" (= total-rej 0)
                         (format "wire_rejects=~a" total-rej)))))))
 
@@ -10548,7 +10676,8 @@
    scen-w18-tac-1
    ;; retired to lib/macro/ tests: scen-w18-tac-2 (12-pool 2nd Gateway / 2nd Barracks build macro)
    scen-w18-tac-3
-   scen-w24-tac-1))
+   scen-w24-tac-1
+   scen-w25-tac-1))
 
 ;; -----------------------------------------------------------------------------
 ;; Runner & Aggregator

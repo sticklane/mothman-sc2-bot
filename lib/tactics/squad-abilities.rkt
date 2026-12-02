@@ -301,14 +301,20 @@
     (define stealth-list (frame-perception-enemy-cloaked-or-burrowed fp))
     (define ally-ths
       (append (frame-perception-ally-completed-ths fp) (frame-perception-ally-ths fp)))
-    (define ready-oc
-      (for/or ([th (in-list ally-ths)])
+    (define ready-oc-cands
+      (for/fold ([acc '()]) ([th (in-list ally-ths)])
         (define bh (if (fp-entry? th) (fp-entry-unit th) th))
-        (and (hash? bh)
-             (eq? (uh-sym bh) 'orbital-command)
-             (fl>= (to-fl (hash-ref bh 'energy 0.0) 0.0) 50.0) ; physics: 50.0 energy Scanner Sweep cost
-             (> (- frame (hash-ref mode-last-ht0 (cons (uh-tag bh) 'scanner-sweep) -9999)) 24) ; pro-data: 24f OC cast debounce
-             bh)))
+        (if (and (hash? bh)
+                 (eq? (uh-sym bh) 'orbital-command)
+                 (fl>= (to-fl (hash-ref bh 'energy 0.0) 0.0) 50.0) ; physics: 50.0 energy Scanner Sweep cost
+                 (> (- frame (hash-ref mode-last-ht0 (cons (uh-tag bh) 'scanner-sweep) -9999)) 24)) ; pro-data: 24f OC cast debounce
+            (cons bh acc)
+            acc)))
+    ;; Prefer an Orbital Command already busy with SCV training so Scanner Sweep (399) never collides with same-tick train-scv (524)
+    (define ready-oc
+      (or (for/or ([bh (in-list (reverse ready-oc-cands))])
+            (and (pair? (hash-ref bh 'orders '())) bh))
+          (and (pair? ready-oc-cands) (last ready-oc-cands))))
     (when ready-oc
       (define ally-dets (frame-perception-ally-detectors fp))
       (define target-stealth
@@ -362,7 +368,7 @@
         (hash-set! mode-last-ht0 (cons oc-id 'scanner-sweep) frame)
         (hash-set! mode-last-ht0 ckey frame)
         (emit-batch!
-         (tactical-command-batch sid 'control-group #f
+         (tactical-command-batch 'cg-macro-th 'control-group #t
                                  'cast-point 'scanner-sweep
                                  (list oc-id) 0 sx sy #f)))))
 

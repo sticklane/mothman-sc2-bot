@@ -218,6 +218,7 @@ RATCHET_RULES: Tuple[Tuple[str, re.Pattern[str], Tuple[str, ...]], ...] = (
 # Pro-data / physics backing patterns for newly added lines in lib/**/*.rkt
 PRO_DATA_EXEMPT_PREFIXES = (
     "builds/",
+    "lib/neural/",
     "lib/sc2-tech-graph.rkt",
     "lib/plan/pro-curves.rkt",
     "lib/sc2-game-constants.rkt",
@@ -712,7 +713,9 @@ def audit_layering_ratchet(
 RKT_MOD_PATH_RE = re.compile(r'"([^"\s]+\.rkt)"')
 DYN_REQUIRE_RE = re.compile(r"\b(?:dynamic-require|define-runtime-path)\b")
 REGISTRY_RUNTIME_IO_RE = re.compile(
-    r"\b(?:call-with-input-file|open-input-file|file->string|file->bytes|directory-list)\b"
+    r"\b(?:call-with-input-file|open-input-file|with-input-from-file|"
+    r"call-with-output-file|open-output-file|with-output-to-file|"
+    r"file->string|file->bytes|file->value|file->lines|directory-list)\b"
 )
 BUILDS_ALLOWED_LIB_IMPORTS = frozenset(
     {
@@ -724,11 +727,11 @@ BUILDS_ALLOWED_LIB_IMPORTS = frozenset(
 
 
 def audit_clean_module_boundaries(repo_root: Path) -> List[Dict[str, object]]:
-    """Enforce the Hard Non-Import Invariants across builds/, lib/macro/, lib/tactics/, lib/fairplay/."""
+    """Enforce the Hard Non-Import Invariants across builds/, lib/neural/, lib/macro/, lib/tactics/, lib/fairplay/."""
     violations: List[Dict[str, object]] = []
     registry_imported_builds: set[str] = set()
 
-    for subdir in ("builds", "lib/macro", "lib/tactics", "lib/fairplay"):
+    for subdir in ("builds", "lib/neural", "lib/macro", "lib/tactics", "lib/fairplay"):
         sdir = repo_root / subdir
         if not sdir.is_dir():
             continue
@@ -752,10 +755,14 @@ def audit_clean_module_boundaries(repo_root: Path) -> List[Dict[str, object]]:
                             "snippet": line.strip()[:140],
                         }
                     )
-                if rel == "builds/registry.rkt" and REGISTRY_RUNTIME_IO_RE.search(code_part):
+                if (rel == "builds/registry.rkt" or subdir == "lib/neural") and REGISTRY_RUNTIME_IO_RE.search(code_part):
                     violations.append(
                         {
-                            "rule": "builds-registry-no-runtime-io",
+                            "rule": (
+                                "lib-neural-no-runtime-io"
+                                if subdir == "lib/neural"
+                                else "builds-registry-no-runtime-io"
+                            ),
                             "file": rel,
                             "line": lineno,
                             "match": "runtime-io",
@@ -775,6 +782,12 @@ def audit_clean_module_boundaries(repo_root: Path) -> List[Dict[str, object]]:
                             or target in BUILDS_ALLOWED_LIB_IMPORTS
                         ):
                             bad_rule = "builds-non-import-invariant"
+                    elif subdir == "lib/neural":
+                        if target.startswith(("builds/", "lib/macro/", "lib/tactics/", "lib/fairplay/")) or target in (
+                            "lib/bot-runtime.rkt",
+                            "lib/sc2-protobuf-ws.rkt",
+                        ):
+                            bad_rule = "neural-non-import-invariant"
                     elif subdir == "lib/macro":
                         if target.startswith(("lib/tactics/", "lib/fairplay/")) or target in (
                             "lib/bot-runtime.rkt",

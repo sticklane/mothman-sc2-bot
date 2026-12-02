@@ -10,7 +10,7 @@
   #:steps
   ([14  pylon       #:placement natural-wall]
    [16  gateway     #:placement natural-wall]         ; 0:41 Gateway #1
-   [@started:gateway assimilator]                     ; 0:47 Assimilator #1
+   [17  assimilator]                                  ; 0:50 Assimilator #1 (after wall Gateway starts)
    [19  expand]                                       ; 1:26 19-Nexus (#2)
    [19  cybernetics-core #:placement natural-wall]    ; 1:35 Cybernetics Core
    [21  assimilator #:total 2]                        ; 1:44 Assimilator #2

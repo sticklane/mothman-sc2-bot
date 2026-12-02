@@ -706,6 +706,70 @@
             "handoff-active? = #t clears BO frontier-steps"))
 
 ;; =============================================================================
+;; 6. Universal Bounded Playbook Lifecycle: All 18 Cheese Playbooks -> #:followup
+;; =============================================================================
+
+(for ([pb (in-list CHEESE-PLAYBOOKS)])
+  (define id (bo-playbook-id pb))
+  (define r (bo-playbook-race pb))
+  (define mu (bo-playbook-matchup pb))
+  (define cm (bo-playbook-cheese-meta pb))
+  (check-true (bo-cheese-meta? cm) (format "~a has cheese-meta" id))
+  (define fb-sec (bo-cheese-meta-fallback-macro-sec cm))
+  (define fu-id (bo-cheese-meta-followup-build-id cm))
+  (define fu-pb (and fu-id (hash-ref PLAYBOOKS-BY-ID fu-id #f)))
+  (check-true (> fb-sec 0.0) (format "~a has positive fallback-macro-sec" id))
+  (check-true (bo-playbook? fu-pb) (format "~a #:followup ~a exists in PLAYBOOKS-BY-ID" id fu-id))
+  (check-eq (bo-playbook-race fu-pb) r (format "~a followup ~a preserves race" id fu-id))
+  (check-eq (bo-playbook-matchup fu-pb) mu (format "~a followup ~a preserves matchup" id fu-id))
+  (check-false (bo-playbook-cheese-meta fu-pb) (format "~a followup ~a is a standard macro playbook" id fu-id))
+
+  ;; Before `fallback-macro-sec`: stays on cheese playbook
+  (define pre-frame (inexact->exact (floor (* (- fb-sec 20.0) 22.4))))
+  (define post-frame (inexact->exact (ceiling (* (+ fb-sec 5.0) 22.4))))
+  (define rdy-1b
+    (case r
+      [(Zerg)    (hasheq 'hatchery 1 'extractor 1 'spawning-pool 1 'roach-warren 1)]
+      [(Protoss) (hasheq 'nexus 1 'pylon 3 'gateway 2 'assimilator 1 'cybernetics-core 1)]
+      [else      (hasheq 'command-center 1 'orbital-command 1 'supply-depot 2 'barracks 2 'refinery 1)]))
+  (define units-1b
+    (case r
+      [(Zerg)    (hasheq 'drone 19 'overlord 3 'queen 1 'zergling 8)]
+      [(Protoss) (hasheq 'probe 19 'zealot 2 'stalker 3)]
+      [else      (hasheq 'scv 19 'marine 4 'marauder 3)]))
+  (define er
+    (case mu
+      [(ZvZ TvZ PvZ) 'Zerg]
+      [(ZvT TvT PvT) 'Terran]
+      [else          'Protoss]))
+
+  (define w-pre
+    (bo-eval-world r er pre-frame 300 100 32 46 19 1 1
+                   rdy-1b rdy-1b units-1b units-1b '() '() #t))
+  (define res-pre (evaluate-bo-step-front pb w-pre CALM-SCOUTS))
+  (check-eq (bo-playbook-id (bo-front-result-active-playbook res-pre)) id
+            (format "~a remains active before fallback-macro-sec" id))
+
+  ;; At/after `fallback-macro-sec`: transitions to `fu-pb` with `'cheese-fallback-followup`
+  ;; and projects already-built structures without re-ordering satisfied opening steps!
+  (define w-post
+    (bo-eval-world r er post-frame 450 150 32 46 19 1 1
+                   rdy-1b rdy-1b units-1b units-1b '() '() #t))
+  (define res-post (evaluate-bo-step-front pb w-post CALM-SCOUTS))
+  (check-eq (bo-playbook-id (bo-front-result-active-playbook res-post)) fu-id
+            (format "~a transitions to #:followup ~a at fallback-macro-sec" id fu-id))
+  (check-eq (bo-front-result-branched-reason res-post) 'cheese-fallback-followup
+            (format "~a sets branched-reason = 'cheese-fallback-followup" id))
+  (define post-front-syms (map bo-step-target-sym (bo-front-result-frontier-steps res-post)))
+  ;; First spawning-pool / cybernetics-core / supply-depot #1 is already in `rdy-1b`, so skipped cleanly
+  (when (eq? r 'Zerg)
+    (check-false (memq 'spawning-pool post-front-syms)
+                 (format "~a followup skips already-built spawning-pool" id)))
+  (when (eq? r 'Protoss)
+    (check-false (memq 'cybernetics-core post-front-syms)
+                 (format "~a followup skips already-built cybernetics-core" id))))
+
+;; =============================================================================
 ;; Summary & Exit Gate
 ;; =============================================================================
 

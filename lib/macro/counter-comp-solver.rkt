@@ -25,11 +25,13 @@
          "../opponent-world-model.rkt"
          "../plan/pro-curves.rkt"
          "../plan/endgame-supply-cycling.rkt"
+         "../neural/goal-cortex.rkt"
          "macro-types.rkt"
          "tech-dag.rkt"
          "resource-ledger.rkt"
          (only-in "bo-executor.rkt" fp-home-threat-values)
-         "worker-and-expand-governor.rkt")
+         "worker-and-expand-governor.rkt"
+         (only-in "infra-scaler.rkt" plan-terran-addons!))
 
 (provide (struct-out counter-comp-outcome)
          build-believed-enemy-distribution
@@ -54,12 +56,18 @@
 (define CC-STATIC-AA-CLOAK-THRESH     0.65)  ; governor-param: >= 0.65 cloak risk adds 1 Turret/Cannon/Spore per base
 (define CC-STATIC-AA-HEAVY-HARASS-VAL 600.0) ; physics: >= 600 enemy air-harass value adds 2nd static AA on exposed base
 (define CC-UPGRADE-MIN-COMP-SHARE     0.14)  ; governor-param: >= 0.14 unit comp weight enables matching upgrades
+(define CC-GOAL-TECH-UNLOCK-FLOOR     0.42)  ; governor-param: >= 0.42 neural tech activation unlocks T2 tech
+(define CC-GOAL-UPG-CORE-FLOOR        0.62)  ; governor-param: >= 0.62 neural upgrade activation promotes upgrades to T1-core
+(define CC-GOAL-UPG-SCHED-FLOOR       0.38)  ; governor-param: >= 0.38 neural upgrade activation schedules upgrades
+(define CC-GOAL-UPG-RESERVE-FLOOR     0.52)  ; governor-param: >= 0.52 neural upgrade activation reserves gas-gated upgrades
+(define CC-GOAL-INFRA-SCALE-FLOOR     0.45)  ; governor-param: >= 0.45 neural infra activation runs pre-filler facility scaling
 
 (struct counter-comp-outcome
   (comp-mix             ;; Immutable-HashTable: Symbol -> Flonum
    cloak-risk           ;; Flonum in [0.0, 1.0]
    promoted-tech        ;; (Listof Symbol)
-   scheduled-upgrades)  ;; (Listof Symbol)
+   scheduled-upgrades   ;; (Listof Symbol)
+   desired-addons)      ;; Immutable-HashTable: Symbol -> Exact-Nonnegative-Integer
   #:transparent)
 
 (define (ht-int ht k [d 0])
@@ -329,6 +337,26 @@
                       (sum-missing p (add1 depth)))))))]))
   (sum-missing u 0))
 
+;; Computes total construction time (Faster seconds) across unstarted prerequisites of `u`.
+(define (unbuilt-prereq-build-sec u ready-bldgs total-bldgs units r-upgs p-upgs)
+  (define visited (make-hasheq))
+  (define (sum-sec sym depth)
+    (cond
+      [(or (> depth 4) (hash-ref visited sym #f)) 0.0]
+      [else
+       (hash-set! visited sym #t)
+       (define node (lookup-sc2-tech-node sym))
+       (if (not node)
+           0.0
+           (for/fold ([acc 0.0]) ([p (in-list (sc2-tech-node-prereqs node))])
+             (if (tech-satisfied? p ready-bldgs total-bldgs units r-upgs p-upgs 1)
+                 acc
+                 (let ([pn (lookup-sc2-tech-node p)])
+                   (+ acc
+                      (if pn (/ (exact->inexact (sc2-tech-node-build-frames pn)) SC2-FASTER-FPS) 0.0)
+                      (sum-sec p (add1 depth)))))))]))
+  (sum-sec u 0))
+
 (define PURE-SUPPORT-OR-CASTER-SYMS
   (hasheq 'medivac #t 'raven #t 'ghost #t
           'sentry #t 'high-templar #t 'disruptor #t 'warp-prism #t 'oracle #t
@@ -511,7 +539,9 @@
             snipe-term))
 
        (define build-sec (/ (exact->inexact (sc2-tech-node-build-frames node)) SC2-FASTER-FPS))
-       (define lead-time-mult (/ 1.0 (+ 1.0 (* 0.015 (max 0.0 (- build-sec 30.0)))))) ; physics: capital build-time lockup
+       (define prereq-sec (unbuilt-prereq-build-sec u rdy tot units r-upgs p-upgs))
+       (define eff-lead-sec (+ build-sec (* 0.80 prereq-sec))) ; physics: unit build time + unstarted prereq time-to-field
+       (define lead-time-mult (/ 1.0 (+ 1.0 (* 0.015 (max 0.0 (- eff-lead-sec 30.0)))))) ; physics: capital build-time lockup
        ;; Queen Transfuse sustain dampens short-range (< 6.0t) low-alpha non-caster units
        ;; while EMP/Feedback casters and >= 7.5t siege/splash outrange or burst through Transfuse!
        (define max-u-rng
@@ -875,6 +905,73 @@
       [else base-mix]))
   (set-macro-engine-state-last-comp-mix! st comp-mix)
 
+  (define goals (worker-expand-plan-goals we-plan))
+  (define g-tech
+    (if (goal-activations? goals) (goal-activations-tech goals) 0.45)) ; governor-param: default 0.45 tech activation
+  (define g-upgrades
+    (if (goal-activations? goals) (goal-activations-upgrades goals) 0.45)) ; governor-param: default 0.45 upgrade activation
+  (define g-infra
+    (if (goal-activations? goals) (goal-activations-infra goals) 0.50)) ; governor-param: default 0.50 infra activation
+  (define g-workers
+    (if (goal-activations? goals) (goal-activations-workers goals) 0.75)) ; governor-param: default 0.75 worker activation
+
+  (define-values (_hth-val34 _hth-val18 _hth-sup34 home-under-attack?)
+    (fp-home-threat-values fp))
+  (define imminent-home-danger?
+    (or (memq posture '(defend-worker-rush defend-rush))
+        (and home-under-attack? (< ally-sup s-safe))))
+
+  ;; 1b. Addon-Before-Filler Facility Law (`TVT_ZERO_TANK` structural fix):
+  ;; Compute `desired-addons` from `comp-mix` BEFORE Stage 6 unit filler, committing or
+  ;; reserving missing TechLabs/Reactors at `'T1-core` on bare Terran facilities so naked
+  ;; filler units (`widow-mine` / `hellion`) never lock out required addons.
+  (define early-desired-addons
+    (if (eq? race 'Terran)
+        (if (not imminent-home-danger?)
+            (plan-terran-addons! ledger input comp-mix handoff-active? #:allow-reserve? #t)
+            (plan-terran-addons! ledger input comp-mix #f #:allow-reserve? #f))
+        (hasheq)))
+
+  ;; Detect enemy lifted/flying Terran structures (`VC #1` `FactoryFlying` / `StarportFlying`)
+  ;; across both live `frame-perception` spatial grid/counts and `owm` known buildings!
+  (define FLYING-ENEMY-STRUCT-SYMS
+    '(command-center-flying orbital-command-flying barracks-flying factory-flying starport-flying))
+  (define owm-known-bldgs
+    (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
+  (define fp-enemy-cnts
+    (if (and (frame-perception? fp) (hash? (frame-perception-enemy-counts fp)))
+        (frame-perception-enemy-counts fp)
+        (hasheq)))
+  (define-values (raw-fp-vis-air-val fp-vis-gnd-val grid-flying-bldg-cnt)
+    (if (not (frame-perception? fp))
+        (values 0.0 0.0 0)
+        (let* ([grid (frame-perception-enemy-all-grid fp)]
+               [entries (spatial-grid-entries grid)]
+               [n (spatial-grid-count grid)])
+          (for/fold ([av 0.0] [gv 0.0] [fbc 0]) ([i (in-range n)])
+            (define e (vector-ref entries i))
+            (cond
+              [(or (memq (fp-entry-sym e) FLYING-ENEMY-STRUCT-SYMS)
+                   (and (fp-entry-bldg? e) (fp-entry-air? e)))
+               (values (+ av (max 350.0 (fp-entry-val e))) gv (add1 fbc))] ; physics: >= 350.0 air-counter demand per lifted bldg
+              [(not (fp-entry-combat? e)) (values av gv fbc)]
+              [(fp-entry-air? e)          (values (+ av (fp-entry-val e)) gv fbc)]
+              [else                       (values av (+ gv (fp-entry-val e)) fbc)])))))
+  (define flying-enemy-bldg?
+    (or (> grid-flying-bldg-cnt 0)
+        (for/or ([fs (in-list FLYING-ENEMY-STRUCT-SYMS)])
+          (> (+ (ht-int owm-known-bldgs fs 0)
+                (ht-int fp-enemy-cnts fs 0))
+             0))
+        (and (opponent-world-model? owm)
+             (for/or ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+               (and (tracked-enemy-bldg-active? rec)
+                    (memq (tracked-enemy-bldg-type rec) FLYING-ENEMY-STRUCT-SYMS))))))
+  (define fp-vis-air-val
+    (if flying-enemy-bldg?
+        (max raw-fp-vis-air-val 350.0) ; physics: >= 350.0 air value triggers AA tech & mobile AA production
+        raw-fp-vis-air-val))
+
   ;; Latch enemy capital air sighting across fog-of-war on `macro-engine-state`
   (define ts (and (frame-perception? fp) (frame-perception-threat-summary fp)))
   (define cap-air-now?
@@ -890,6 +987,7 @@
 
   (define req-aa?
     (or (macro-engine-state-cap-air-latched? st)
+        flying-enemy-bldg?
         (owm-control-signals-requires-anti-air? sig)
         (and sum (opponent-world-summary-requires-anti-air? sum))
         (and ts (> (threat-summary-air-combat-cnt ts) 0))))
@@ -925,12 +1023,6 @@
                     (ledger-reserve! ledger req))
             (set! promoted-tech-rev (cons act-sym promoted-tech-rev)))))))
 
-  (define-values (_hth-val34 _hth-val18 _hth-sup34 home-under-attack?)
-    (fp-home-threat-values fp))
-  (define imminent-home-danger?
-    (or (memq posture '(defend-worker-rush defend-rush))
-        (and home-under-attack? (< ally-sup s-safe))))
-
   (define enemy-tot-val
     (for/fold ([acc 0.0]) ([(e cnt) (in-hash enemy-dist)])
       (+ acc (* cnt (exact->inexact (max 25 (enemy-combat-unit-value e)))))))
@@ -941,26 +1033,28 @@
           acc)))
   (define air-share
     (if (> enemy-tot-val 0.0) (/ enemy-air-val enemy-tot-val) 0.0))
-  (define-values (fp-vis-air-val fp-vis-gnd-val)
-    (if (not (frame-perception? fp))
-        (values 0.0 0.0)
-        (let* ([grid (frame-perception-enemy-all-grid fp)]
-               [entries (spatial-grid-entries grid)]
-               [n (spatial-grid-count grid)])
-          (for/fold ([av 0.0] [gv 0.0]) ([i (in-range n)])
-            (define e (vector-ref entries i))
-            (cond
-              [(not (fp-entry-combat? e)) (values av gv)]
-              [(fp-entry-air? e)          (values (+ av (fp-entry-val e)) gv)]
-              [else                       (values av (+ gv (fp-entry-val e)))])))))
   (define sig-air-threat?
     (or (>= air-share 0.25) ; physics: >= 25% enemy army value is flying
-        (>= fp-vis-air-val 300.0))) ; physics: >= 300.0 visible enemy air combat value
+        (>= fp-vis-air-val 300.0) ; physics: >= 300.0 visible enemy air combat / lifted structure value
+        flying-enemy-bldg?))
   (define heavy-air-danger?
     (and imminent-home-danger?
          (or (>= air-share 0.30) ; physics: >= 30% flying enemy share during home danger
              (and (>= fp-vis-air-val 350.0) ; physics: >= 350.0 visible air dominating ground
                   (> fp-vis-air-val fp-vis-gnd-val)))))
+
+  ;; Mature 2+ base economy (`>= 32w`, `>= 200M`, `>= 6` army supply) never locks out core T1.5/T2 tech
+  ;; (`lair`, `roach-warren`, `hydralisk-den`, `spire`, `robotics-facility`, `twilight-council`,
+  ;; `factory`, `starport`) behind `imminent-home-danger?` perimeter pokes (`Canary #2` 20m 0-Lair fix)!
+  (define mature-econ-tech-override?
+    (and (>= r-bases 2)
+         (>= workers 32) ; pro-data: >= 32w on >= 2 bases unlocks core T2 tech despite perimeter pressure
+         (>= (resource-ledger-avail-min ledger) 200) ; physics: >= 200M mineral liquidity buffer
+         (>= ally-sup 6.0))) ; physics: >= 6 standing army supply active
+  (define CORE-PRESSURE-SAFE-TECH-SYMS
+    '(lair roach-warren hydralisk-den spire
+      robotics-facility twilight-council
+      factory starport))
 
   ;; 2. Urgent Zerg Lair / AA Tech, Banked Unlocks & Overdue Core T2 / Counter-Air Tech (`T1-core`)
   (when (and (eq? race 'Zerg)
@@ -968,7 +1062,10 @@
              (or req-aa?
                  sig-air-threat?
                  (>= cloak-risk CC-DETECTOR-CLOAK-LO)
-                 (and handoff-active? (not imminent-home-danger?) (>= r-bases 2) (>= workers 34)) ; pro-data: >= 34w unlocks Lair at T1-core
+                 (and handoff-active?
+                      (or (not imminent-home-danger?) mature-econ-tech-override?)
+                      (>= r-bases 2)
+                      (>= workers 32)) ; pro-data: >= 32w on >= 2 bases unlocks Lair at T1-core
                  (and (>= r-bases 3) (>= (macro-step-input-minerals input) 600) ; pro-data: >= 3 bases + bank morphs Lair
                       (>= (macro-step-input-gas input) 100))))
     (try-promote-tech! 'lair
@@ -985,6 +1082,7 @@
       [(Zerg)
        (try-promote-tech! 'lair 'T1-core 'urgent-aa-lair)
        (when (or (macro-engine-state-cap-air-latched? st)
+                 flying-enemy-bldg?
                  (>= fp-vis-air-val 400.0) ; physics: >= 400.0 capital/mass air unlocks Spire counter
                  (> (+ (ht-fl comp-mix 'corruptor 0.0)
                        (ht-fl comp-mix 'mutalisk 0.0)
@@ -993,12 +1091,14 @@
                  (tech-satisfied? 'hydralisk-den rdy tot units r-upgs p-upgs 1))
          (try-promote-tech! 'spire 'T1-core 'urgent-aa-spire))
        (when (or (not (macro-engine-state-cap-air-latched? st))
+                 flying-enemy-bldg?
                  (tech-satisfied? 'spire rdy tot units r-upgs p-upgs 1)
                  (>= workers 34)) ; pro-data: >= 34w unlocks Hydralisk Den alongside Spire
          (try-promote-tech! 'hydralisk-den 'T1-core 'urgent-aa-hydra-den))]
       [(Protoss)
        (try-promote-tech! 'cybernetics-core 'T1-core 'urgent-aa-cyber)
        (when (or (macro-engine-state-cap-air-latched? st)
+                 flying-enemy-bldg?
                  (>= fp-vis-air-val 400.0) ; physics: >= 400.0 enemy air unlocks Stargate counter
                  (> (+ (ht-fl comp-mix 'phoenix 0.0)
                        (ht-fl comp-mix 'void-ray 0.0)
@@ -1010,9 +1110,14 @@
        (try-promote-tech! 'factory 'T1-core 'urgent-aa-factory)
        (try-promote-tech! 'starport 'T1-core 'urgent-aa-starport)]))
 
-  (when (and handoff-active? (not imminent-home-danger?) (>= r-bases 2))
+  (when (and handoff-active?
+             (or (not imminent-home-danger?) mature-econ-tech-override?)
+             (>= r-bases 2))
     (case race
       [(Zerg)
+       (when (and (>= workers 32) ; pro-data: >= 32w unlocks Roach Warren at T1-core
+                  (> (+ (ht-fl comp-mix 'roach 0.0) (ht-fl comp-mix 'ravager 0.0)) 0.10)) ; governor-param: > 0.10 Roach/Ravager share
+         (try-promote-tech! 'roach-warren 'T1-core 'overdue-core-t2))
        (define want-spire?
          (or (macro-engine-state-cap-air-latched? st)
              (> (+ (ht-fl comp-mix 'corruptor 0.0)
@@ -1035,7 +1140,7 @@
                         (ht-fl comp-mix 'void-ray 0.0))
                      0.12))
          (try-promote-tech! 'stargate 'T1-core 'counter-air-stargate))
-       (when (>= workers 36) ; pro-data: >= 36w unlocks core Protoss T2 tech at T1-core
+       (when (>= workers 32) ; pro-data: >= 32w unlocks core Protoss T2 tech at T1-core
          (define chain-syms (if handoff (bo-handoff-spec-tech-chain handoff) '()))
          (when (or (memq 'robotics-facility chain-syms)
                    (> (+ (ht-fl comp-mix 'immortal 0.0)
@@ -1050,9 +1155,9 @@
                       0.20))
            (try-promote-tech! 'twilight-council 'T1-core 'overdue-core-t2)))]
       [(Terran)
-       (when (or req-aa? (>= workers 34)) ; pro-data: >= 34w unlocks Factory at T1-core
+       (when (or req-aa? (>= workers 32)) ; pro-data: >= 32w unlocks Factory at T1-core
          (try-promote-tech! 'factory 'T1-core 'overdue-core-t2))
-       (when (or req-aa? (>= workers 38)) ; pro-data: >= 38w or anti-air unlocks Starport at T1-core
+       (when (or req-aa? (>= workers 36)) ; pro-data: >= 36w or anti-air unlocks Starport at T1-core
          (try-promote-tech! 'starport 'T1-core 'overdue-core-t2))]))
 
   ;; 3. Mobile Detectors & Mineral-Line Static Defense (`w2-p1-1b`, `w2-p0-2b` invariants)
@@ -1172,6 +1277,7 @@
   (define existing-mid-t3
     (for/sum ([s (in-list T3-MID-TECH-SYMS)])
       (if (> (count-equivalent-structures tot s) 0) 1 0)))
+  (define t2-min-workers 33) ; pro-data: >= 33w on >= 2 bases unlocks T2 tech chain without starving 3rd-base units
   (define (tech-stage-econ-ready? tsym)
     (cond
       [(memq tsym T3-CAPITAL-HIVE-SYMS)
@@ -1181,21 +1287,31 @@
             (>= workers (if (>= existing-mid-t3 1) 62 52)))] ; pro-data: 1st T3 at 52w, 2nd T3 branch at 62w
       [(or req-aa? (>= cloak-risk CC-DETECTOR-CLOAK-LO)) #t]
       [else
-       (and (>= r-bases 2) (>= workers 33))])) ; pro-data: >= 2 bases & >= 33w unlocks T2 tech chain
+       (and (>= r-bases 2)
+            (or (>= workers 33) ; pro-data: >= 2 bases & >= 33w unlocks T2 tech chain
+                (and (>= g-tech CC-GOAL-TECH-UNLOCK-FLOOR) (>= workers t2-min-workers))))]))
 
   (define CORE-T2-CHAIN-SYMS
     '(lair hydralisk-den spire baneling-nest evolution-chamber
       robotics-facility twilight-council stargate forge
       factory starport engineering-bay barracks-techlab barracks-reactor))
 
-  (when (and handoff-active? (not imminent-home-danger?))
+  (when (and handoff-active?
+             (or (not imminent-home-danger?) mature-econ-tech-override?))
     (when (and handoff (pair? (bo-handoff-spec-tech-chain handoff)) (>= r-bases 2))
       (define next-tech
         (findf (lambda (tsym) (not (tech-satisfied? tsym rdy tot units r-upgs p-upgs 1)))
                (bo-handoff-spec-tech-chain handoff)))
-      (when (and next-tech (tech-stage-econ-ready? next-tech))
+      (when (and next-tech
+                 (tech-stage-econ-ready? next-tech)
+                 (or (not imminent-home-danger?)
+                     (let-values ([(act-s _m) (resolve-prereq-chain next-tech rdy tot units r-upgs p-upgs)])
+                       (memq (or act-s next-tech) CORE-PRESSURE-SAFE-TECH-SYMS))))
         (define chain-tier
-          (if (memq next-tech CORE-T2-CHAIN-SYMS) 'T1-core 'T2-macro))
+          (if (or (memq next-tech CORE-T2-CHAIN-SYMS)
+                  (>= g-tech 0.60)) ; governor-param: >= 0.60 neural tech activation promotes chain to T1-core
+              'T1-core
+              'T2-macro))
         (try-promote-tech! next-tech chain-tier 'handoff-tech-chain)))
 
     (for ([kv (in-list (sort (hash->list comp-mix) > #:key cdr))]
@@ -1205,19 +1321,42 @@
         (define is-t3?
           (memq u '(ultralisk brood-lord viper lurker battlecruiser thor ghost carrier tempest colossus high-templar archon disruptor)))
         (define econ-allows?
-          (or (and req-aa? (sc2-unit-can-attack-air? (if (eq? u 'viking-fighter) 'viking u)))
-              (and (not is-t3?) (>= r-bases 2) (>= workers 32)) ; pro-data: >= 32w unlocks T2 unit tech
-              (and is-t3?
-                   (>= r-bases 3)
-                   (>= workers (if (>= existing-mid-t3 1) 62 CC-T3-TECH-MIN-WORKERS))))) ; pro-data: 62w before 2nd T3 branch
+          (and (or (not imminent-home-danger?)
+                   (let-values ([(act-s _m) (resolve-prereq-chain u rdy tot units r-upgs p-upgs)])
+                     (and act-s (memq act-s CORE-PRESSURE-SAFE-TECH-SYMS))))
+               (or (and req-aa? (sc2-unit-can-attack-air? (if (eq? u 'viking-fighter) 'viking u)))
+                   (and (not is-t3?)
+                        (>= r-bases 2)
+                        (or (>= workers 32) ; pro-data: >= 32w unlocks T2 unit tech
+                            (and (>= g-tech CC-GOAL-TECH-UNLOCK-FLOOR) (>= workers t2-min-workers))))
+                   (and is-t3?
+                        (>= r-bases 3)
+                        (>= workers (if (>= existing-mid-t3 1) 62 CC-T3-TECH-MIN-WORKERS)))))) ; pro-data: 62w before 2nd T3 branch
         (when econ-allows?
-          (try-promote-tech! u (if (or req-aa? (not is-t3?)) 'T1-core 'T2-macro) 'counter-unit-tech)))))
+          (try-promote-tech! u (if (or req-aa? (not is-t3?) (>= g-tech 0.60)) 'T1-core 'T2-macro) 'counter-unit-tech))))) ; governor-param: >= 0.60 neural tech
 
-  ;; 5. Upgrade ROI & Handoff Upgrade Chain Scheduler (Dim 7 `enemy-upgrade-advantage` wired!)
-  ;; Runs before filler unit batch-training whenever safe or >= 34 workers without imminent home danger
+  ;; 5. Upgrade ROI & Handoff Upgrade Chain Scheduler (`g_upgrades` + Dim 7 `enemy-upgrade-advantage` wired!)
+  ;; Runs before filler unit batch-training whenever neural `g_upgrades`, safety, or >= 34 workers hold
   ;; so idle upgrade bays are never starved by Warp-Gate / Reactor / Larva cycles (`econ-23`).
+  (define PRIMARY-SCALING-UPGRADES
+    '(zerg-melee-weapons-1 zerg-melee-weapons-2 zerg-melee-weapons-3
+      zerg-missile-weapons-1 zerg-missile-weapons-2 zerg-missile-weapons-3
+      zerg-ground-armor-1 zerg-ground-armor-2 zerg-ground-armor-3
+      zerg-flyer-weapons-1 zerg-flyer-weapons-2 zerg-flyer-weapons-3
+      zerg-flyer-armor-1 zerg-flyer-armor-2 zerg-flyer-armor-3
+      terran-infantry-weapons-1 terran-infantry-weapons-2 terran-infantry-weapons-3
+      terran-infantry-armor-1 terran-infantry-armor-2 terran-infantry-armor-3
+      terran-vehicle-weapons-1 terran-vehicle-weapons-2 terran-vehicle-weapons-3
+      terran-ship-weapons-1 terran-ship-weapons-2 terran-ship-weapons-3
+      terran-vehicle-and-ship-plating-1 terran-vehicle-and-ship-plating-2 terran-vehicle-and-ship-plating-3
+      protoss-ground-weapons-1 protoss-ground-weapons-2 protoss-ground-weapons-3
+      protoss-ground-armor-1 protoss-ground-armor-2 protoss-ground-armor-3
+      protoss-shields-1 protoss-shields-2 protoss-shields-3
+      protoss-air-weapons-1 protoss-air-weapons-2 protoss-air-weapons-3
+      protoss-air-armor-1 protoss-air-armor-2 protoss-air-armor-3
+      stimpack combat-shield concussive-shells warp-gate-research charge blink metabolic-boost))
   (define enemy-upg-adv (owm-control-signals-enemy-upgrade-advantage sig))
-  (define upg-tier
+  (define base-upg-tier
     (if (and (not imminent-home-danger?)
              (or (>= enemy-upg-adv 1)
                  (and (>= workers 40) (null? r-upgs) (null? p-upgs)))) ; pro-data: >= 40w with 0 upgrades gets T1-core priority
@@ -1227,12 +1366,18 @@
 
   (when (and handoff-active?
              (not imminent-home-danger?)
-             (or (>= ally-sup s-safe)
+             (or (>= g-upgrades CC-GOAL-UPG-SCHED-FLOOR)
+                 (>= ally-sup s-safe)
                  (>= workers 34))) ; pro-data: >= 34w unlocks +1/+2 & unit upgrades when home is safe
     (define chain-upgs (if handoff (bo-handoff-spec-upgrade-chain handoff) '()))
+    ;; Only pull `comp-upgs` for units that are either already present (`>= 2` live) or once `>= 48` workers,
+    ;; so hypothetical clade-prior units (`0` Hellions -> `infernal-pre-igniter`) never starve core Siege Tanks!
     (define comp-upgs
       (apply append
-             (for/list ([(u w) (in-hash comp-mix)] #:when (>= w CC-UPGRADE-MIN-COMP-SHARE))
+             (for/list ([(u w) (in-hash comp-mix)]
+                        #:when (and (>= w CC-UPGRADE-MIN-COMP-SHARE)
+                                    (or (>= (count-equivalent-units units u) 2) ; physics: >= 2 live units benefit immediately
+                                        (>= workers 48)))) ; pro-data: >= 48w mature 3-base economy pre-researches tech upgs
                (hash-ref UNIT-MATCHING-UPGRADES u '()))))
     (define live-army-upgs
       (apply append
@@ -1262,7 +1407,22 @@
         (define unode (lookup-sc2-tech-node up))
         (when unode
           (define uslot (resolve-producer-slot-for-node ledger up))
-          (when (> (ledger-open-slot-count ledger uslot) 0)
+          (define upg-tier
+            (if (and (not imminent-home-danger?)
+                     (memq up PRIMARY-SCALING-UPGRADES)
+                     (>= g-upgrades CC-GOAL-UPG-CORE-FLOOR)
+                     (>= workers 46)) ; pro-data: >= 46w mature 3-base economy promotes +1/+2/+3 to T1-core
+                'T1-core
+                base-upg-tier))
+          (define starving-early-siege-slot?
+            (and (or (< workers 42) (= (count-equivalent-units units 'siege-tank) 0)) ; pro-data: never starve 1st Tank or <42w ramp
+                 (> (sc2-tech-node-gas-cost unode) 0)
+                 (< (resource-ledger-avail-gas ledger) (+ (sc2-tech-node-gas-cost unode) 125)) ; physics: 125G Siege Tank reserve
+                 (> (ledger-open-slot-count ledger 'factory-techlab) 0)
+                 (> (ht-fl comp-mix 'siege-tank 0.0) 0.12) ; governor-param: > 0.12 Siege Tank share protects ready TechLab
+                 (< (count-equivalent-units units 'siege-tank) 2))) ; pro-data: first 2 Siege Tanks anchor TvT/TvZ hold
+          (when (and (> (ledger-open-slot-count ledger uslot) 0)
+                     (not starving-early-siege-slot?))
             (define ureq
               (ledger-request up
                               'counter-comp
@@ -1278,9 +1438,8 @@
                               (if (>= enemy-upg-adv 1) 'upgrade-catchup 'upgrade-roi)))
             (if (ledger-try-commit! ledger ureq)
                 (set! scheduled-upgs-rev (cons up scheduled-upgs-rev))
-                ;; Reserve top ready-bay upgrade when gas-gated with +50M worker-headroom at >= 34w,
-                ;; within <= 5w of saturation, >= 50w, or overdue for first +1 upgrade so Step 6's
-                ;; combat filler never drains upgrade gas while 3rd-base Drone saturation stays crisp!
+                ;; Reserve top ready-bay upgrade when gas-gated with neural `g_upgrades`,
+                ;; within <= 5w of saturation, >= 49w, or overdue for first +1 upgrade!
                 (let* ([w-def (- (worker-expand-plan-worker-target we-plan) workers)]
                        [known-upgs (append r-upgs p-upgs scheduled-upgs-rev)]
                        [has-level1-upg?
@@ -1292,22 +1451,64 @@
                                  terran-vehicle-and-ship-plating-1
                                  protoss-ground-weapons-1 protoss-ground-armor-1
                                  protoss-shields-1 protoss-air-weapons-1 protoss-air-armor-1))])
-                  (when (and (null? (resource-ledger-reservations ledger))
-                             (or (and (>= workers 36) (<= w-def 5)) ; pro-data: >= 36w & <= 5w deficit reserves upgrades
+                  (when (and (not (slot-has-active-reservation? ledger uslot))
+                             (<= (length (resource-ledger-reservations ledger)) 1)
+                             (or (and (>= g-upgrades CC-GOAL-UPG-RESERVE-FLOOR)
+                                      (memq up PRIMARY-SCALING-UPGRADES)
+                                      (or (not (eq? race 'Zerg)) (<= w-def 5))) ; pro-data: Zerg saturates within 5w before locking minerals
+                                 (and (>= workers 36) (<= w-def 5)) ; pro-data: >= 36w & <= 5w deficit reserves upgrades
                                  (>= workers 49) ; pro-data: >= 49w post-3base saturation reserves +1/+2 continuously
                                  (and (>= workers 34) (>= frame 8176) (not has-level1-upg?)) ; pro-data: >= 6:05 overdue +1 catchup
                                  (memq up '(stimpack combat-shield warp-gate-research charge blink metabolic-boost))))
                     (ledger-reserve! ledger ureq)))))))))
 
-  ;; 5b. Safe Worker Training & Safe Capacity Infrastructure (`N*_F`, Queens, 2nd Bays, Addons)
-  ;; run AFTER discrete counter-tech / upgrade reservations and BEFORE Step 6's unbounded
-  ;; combat unit batch sink!
-  (when (and (procedure? worker-train-thunk)
-             (not (worker-expand-plan-zerg-yield-larva? we-plan)))
-    (worker-train-thunk))
+  ;; 5b. Continuous Neural Larva Split (Zerg) & Safe Infrastructure Scaling (`g_infra`)
+  ;; - Zerg allocates `drone-larva-quota = round(open_larva * zerg_worker_frac)` Larvae to
+  ;;   Drones up to `W*` BEFORE Step 6 combat unit filler, leaving remaining Larvae for army!
+  ;; - Terran & Protoss already ran disjoint TownHall worker training at `'T1-core` in Stage 3;
+  ;;   run fallback here only if not yet committed and `g_workers >= 0.35`.
+  (cond
+    [(eq? race 'Zerg)
+     (define open-larva (ledger-open-slot-count ledger 'larva))
+     (define zerg-w-frac (worker-expand-plan-zerg-worker-frac we-plan))
+     (define zerg-aa-ready?
+       (for/or ([au (in-list '(corruptor mutalisk hydralisk))])
+         (and (not (memq au suppressed-units))
+              (tech-prereqs-ready? au rdy units r-upgs))))
+     (define have-mobile-aa
+       (+ (count-equivalent-units units 'corruptor)
+          (count-equivalent-units units 'mutalisk)
+          (count-equivalent-units units 'hydralisk)))
+     (define raw-quota
+       (inexact->exact (floor (+ 0.5 (* (exact->inexact open-larva) zerg-w-frac))))) ; physics: half-up Larva quota rounding
+     (define base-quota
+       (if (and (>= open-larva 2) (>= zerg-w-frac 0.30)) ; governor-param: >= 0.30 worker share with >= 2 Larvae grants >= 1 Drone
+           (max 1 raw-quota)
+           raw-quota))
+     ;; When `flying-enemy-bldg?` or `sig-air-threat?` requires mobile AA and Zerg already has `>= 36`
+     ;; Drones with `< 6` mobile AA units, hold at least half of open Larvae for AA morphing!
+     (define drone-larva-quota
+       (if (and (or flying-enemy-bldg? sig-air-threat?)
+                zerg-aa-ready?
+                (>= workers 36) ; pro-data: >= 36w mature 2+ base economy shares Larvae with urgent AA
+                (< have-mobile-aa 6) ; physics: < 6 mobile AA units -> reserve >= 50% Larvae for AA squad
+                (>= open-larva 2))
+           (min base-quota (quotient open-larva 2))
+           base-quota))
+     (when (> drone-larva-quota 0)
+       (run-worker-training! ledger input we-plan
+                             #:max-larva-quota drone-larva-quota
+                             #:tier 'T1-core))]
+    [(and (procedure? worker-train-thunk)
+          (not (worker-expand-plan-pt-workers-committed? we-plan))
+          (>= g-workers 0.35)) ; governor-param: >= 0.35 neural worker activation floor
+     (worker-train-thunk)]
+    [else (void)])
+
   (when (and (procedure? safe-infra-proc)
              (not imminent-home-danger?)
-             (or (>= ally-sup (* 0.50 s-safe)) ; governor-param: >= 0.50x safety floor permits pre-filler infra scaling
+             (or (>= g-infra CC-GOAL-INFRA-SCALE-FLOOR)
+                 (>= ally-sup (* 0.50 s-safe)) ; governor-param: >= 0.50x safety floor permits pre-filler infra scaling
                  (>= (macro-step-input-minerals input) 350) ; physics: >= 350M step bank scales infra even after expand/workers
                  (>= (resource-ledger-avail-min ledger) 250))) ; physics: >= 250M post-worker float builds Rax/Gate/Bay
     (safe-infra-proc comp-mix))
@@ -1338,23 +1539,27 @@
        (define have-sup (* eff-sup (exact->inexact have-cnt)))
        (define raw-def (- (* w s-army-target) have-sup))
        (define def-sup
-         (if (and heavy-air-danger? (aa-capable-combat-unit? u))
-             (max raw-def 8.0) ; physics: maintain >= 8 supply reinforce deficit on AA counters under air attack
+         (if (and (or heavy-air-danger? flying-enemy-bldg?)
+                  (aa-capable-combat-unit? u)
+                  (or heavy-air-danger? (not (eq? u 'queen))))
+             (max raw-def 8.0) ; physics: maintain >= 8 supply reinforce deficit on AA counters vs air/lifted bldgs
              raw-def))
        (vector u w eff-sup def-sup))
      (lambda (a b) (> (vector-ref a 3) (vector-ref b 3)))))
 
-  ;; Under `heavy-air-danger?`, guarantee ready racial AA counters (including Zerg `queen`
-  ;; behind gas-spending `corruptor`/`hydralisk`/`mutalisk`) are present and ordered strictly
-  ;; ahead of ground-only units (`#17` anti-Tempest Zergling starvation fix).
+  ;; Under `heavy-air-danger?` or `flying-enemy-bldg?`, guarantee ready racial AA counters
+  ;; (mobile air/ranged AA first vs lifted corner buildings; plus Zerg `queen` under home air attack)
+  ;; are present and ordered strictly ahead of ground-only units (`#17` & `VC #1` `FactoryFlying` fix).
   (define emergency-aa-order
     (case race
-      [(Zerg)    '(corruptor hydralisk mutalisk queen)]
+      [(Zerg)    (if heavy-air-danger?
+                     '(corruptor hydralisk mutalisk queen)
+                     '(corruptor mutalisk hydralisk))]
       [(Protoss) '(phoenix void-ray tempest carrier stalker archon sentry)]
       [else      '(viking-fighter thor cyclone marine ghost battlecruiser)]))
   (define candidate-vec-list
     (cond
-      [heavy-air-danger?
+      [(or heavy-air-danger? flying-enemy-bldg?)
        (define existing-aa
          (filter (lambda (v) (aa-capable-combat-unit? (vector-ref v 0))) deficit-ranked))
        (define extra-aa
@@ -1364,16 +1569,22 @@
                  (not (ormap (lambda (v) (eq? (vector-ref v 0) u)) existing-aa))
                  (tech-prereqs-ready? u rdy units r-upgs)
                  (let* ([have-cnt (count-equivalent-units units u)]
-                        [queen-cap (+ r-bases 6)]) ; pro-data: cap emergency AA Queens at bases + 6
+                        [queen-cap (+ r-bases 6)] ; pro-data: cap emergency AA Queens at bases + 6
+                        [canon-u (if (eq? u 'viking-fighter) 'viking u)]
+                        [eff-sup (if (eq? u 'queen)
+                                     2.0 ; physics: Queen costs 2 supply
+                                     (let-values ([(_m _g us) (unit-cumulative-cost-supply canon-u)])
+                                       (max 0.5 us)))]
+                        [have-sup (* eff-sup (exact->inexact have-cnt))])
                    (and (or (not (eq? u 'queen)) (< have-cnt queen-cap))
-                        (let* ([canon-u (if (eq? u 'viking-fighter) 'viking u)]
-                               [eff-sup (if (eq? u 'queen)
-                                            2.0 ; physics: Queen costs 2 supply
-                                            (let-values ([(_m _g us) (unit-cumulative-cost-supply canon-u)])
-                                              (max 0.5 us)))]
-                               [def-s (if (eq? u 'queen)
-                                          (* 2.0 (exact->inexact (- queen-cap have-cnt)))
-                                          8.0)]) ; physics: >= 8 supply emergency AA reinforce block
+                        (or heavy-air-danger? (< have-sup 16.0)) ; physics: 16 supply mobile AA hunting squad vs lifted bldgs
+                        (let ([def-s (cond
+                                       [(eq? u 'queen)
+                                        (* 2.0 (exact->inexact (- queen-cap have-cnt)))]
+                                       [heavy-air-danger?
+                                        8.0] ; physics: >= 8 supply emergency AA reinforce block
+                                       [else
+                                        (max 4.0 (- 16.0 have-sup))])]) ; physics: 4..16 supply mobile AA target
                           (vector u 0.30 eff-sup def-s))))))
           emergency-aa-order))
        (define existing-gnd
@@ -1406,6 +1617,30 @@
              (and (>= fp-vis-air-val 350.0) ; physics: >= 350.0 visible air vs <= 100.0 ground
                   (<= fp-vis-gnd-val 100.0)))))
 
+  ;; Track TechLab slots actively demanded by a TechLab-requiring unit (`siege-tank`, `marauder`,
+  ;; `banshee`, `raven`, etc.) so non-TechLab filler (`widow-mine`, `hellion`, `marine`) never
+  ;; hijacks the TechLab slot or Zeno-bleeds its gas (`TVT_ZERO_TANK`).
+  (define techlab-demanded-slots
+    (if (and (eq? race 'Terran)
+             (not imminent-home-danger?)
+             (or (> (resource-ledger-g-rate-sec ledger) 0.20) ; physics: active Vespene income feeds TechLab unit
+                 (>= (resource-ledger-avail-gas ledger) 50)))  ; physics: >= 50G gas bank toward TechLab unit
+        (for/fold ([acc (hasheq)]) ([v (in-list candidate-vec-list)])
+          (define u (vector-ref v 0))
+          (define def-s (vector-ref v 3))
+          (define n (lookup-sc2-tech-node u))
+          (if (and n (> def-s 0.5))
+              (let ([reqs (sc2-tech-node-prereqs n)])
+                (cond
+                  [(memq 'factory-techlab reqs)  (hash-set acc 'factory-techlab #t)]
+                  [(memq 'barracks-techlab reqs) (hash-set acc 'barracks-techlab #t)]
+                  [(memq 'starport-techlab reqs) (hash-set acc 'starport-techlab #t)]
+                  [else acc]))
+              acc))
+        (hasheq)))
+
+  (define deferred-gas-res-req #f)
+
   (for ([v (in-list candidate-vec-list)])
     (define u (vector-ref v 0))
     (define eff-sup (vector-ref v 2))
@@ -1427,19 +1662,32 @@
          'T3-scaling]))
     ;; Under `heavy-air-danger?`, never let ground-only units drain minerals/Larva/supply
     ;; needed by ready gas-funded AA counters or flood 0-AA units underneath pure/dominant air!
+    (define pure-lifted-cleanup?
+      (and flying-enemy-bldg? (<= enemy-tot-val 1e-6))) ; physics: 0 enemy combat units, only lifted structures remain
     (define suppress-gnd-for-aa?
-      (and heavy-air-danger?
-           (not aa-u?)
-           (or (and ready-gas-aa?
-                    (>= (resource-ledger-avail-gas ledger) 50) ; physics: >= 50G funds Hydra/Stalker/Corruptor/Viking
-                    (< (resource-ledger-avail-min ledger) 300)) ; physics: < 300M holds mineral liquidity for AA unit
-               (and pure-or-dom-air?
-                    (or (< (resource-ledger-avail-min ledger) 500) ; physics: < 500M saves minerals for AA/Queens/Spores
-                        (< (resource-ledger-avail-supply ledger) 12)))))) ; physics: < 12 free supply preserves cap for AA
+      (and (not aa-u?)
+           (or (and heavy-air-danger?
+                    (or (and ready-gas-aa?
+                             (>= (resource-ledger-avail-gas ledger) 50) ; physics: >= 50G funds Hydra/Stalker/Corruptor/Viking
+                             (< (resource-ledger-avail-min ledger) 300)) ; physics: < 300M holds mineral liquidity for AA unit
+                        (and pure-or-dom-air?
+                             (or (< (resource-ledger-avail-min ledger) 500) ; physics: < 500M saves minerals for AA/Queens/Spores
+                                 (< (resource-ledger-avail-supply ledger) 12))))) ; physics: < 12 free supply preserves cap for AA
+               (and pure-lifted-cleanup?
+                    (or (< (resource-ledger-avail-min ledger) 400) ; physics: < 400M holds minerals for Lair/Spire/Hydra/Corruptor
+                        (< (resource-ledger-avail-supply ledger) 16)))))) ; physics: < 16 free supply keeps cap open for AA
     (define node (and (not suppress-gnd-for-aa?) (lookup-sc2-tech-node u)))
     (when node
       (define slot (resolve-producer-slot-for-node ledger u))
-      (define open-cnt (ledger-open-slot-count ledger slot))
+      (define filler-on-demanded-techlab?
+        (and (hash-ref techlab-demanded-slots slot #f)
+             (not (memq slot (sc2-tech-node-prereqs node)))
+             (or (> (sc2-tech-node-gas-cost node) 0) ; physics: > 0G filler (Widow Mine) bleeds TechLab gas
+                 (>= (resource-ledger-avail-gas ledger) 65)))) ; physics: >= 65G means TechLab unit funds in < 16s (< 21s cycle)
+      (define open-cnt
+        (if filler-on-demanded-techlab?
+            0
+            (ledger-open-slot-count ledger slot)))
       (define units-per-cmd
         (if (and (eq? u 'archon) (eq? slot 'high-templar)) 2 1))
       (define enemy-swarm-cnt
@@ -1452,13 +1700,34 @@
                            (count-equivalent-units units 'baneling))))
             (quotient open-cnt units-per-cmd)))
       (define max-by-slot bane-cap-slots)
+      (define u-min (sc2-tech-node-min-cost node))
+      (define u-gas (sc2-tech-node-gas-cost node))
+      (define u-sup (sc2-tech-node-supply-cost node))
+      ;; Never let an already-overbuilt 0-gas unit (`def-sup <= 0`) Zeno-drain `< 400M`
+      ;; minerals while `>= 100G` gas sits waiting for higher-tier units (`92%` Zergling fix)!
+      (define overbuilt-zero-gas-zeno?
+        (and (<= def-sup 0.0)
+             (= u-gas 0)
+             (>= (resource-ledger-avail-gas ledger) 100) ; physics: >= 100G gas bank waiting to fund gas units
+             (< (resource-ledger-avail-min ledger) 400))) ; physics: < 400M holds minerals from overbuilt 0G filler
       (define want-cmds
-        (max 1
-             (inexact->exact
-              (ceiling (/ (max eff-sup def-sup)
-                          (* eff-sup (exact->inexact (sc2-unit-spawn-count u))))))))
+        (if overbuilt-zero-gas-zeno?
+            0
+            (max 1
+                 (inexact->exact
+                  (ceiling (/ (max eff-sup def-sup)
+                              (* eff-sup (exact->inexact (sc2-unit-spawn-count u)))))))))
       (define-values (mp mp-cnt) (tech-node-morph-parent u))
-      (define batch (min want-cmds (max 0 max-by-slot)))
+      (define raw-batch (min want-cmds (max 0 max-by-slot)))
+      ;; Clamp multi-unit batch to currently affordable minerals/gas/supply (`>= 1`) so
+      ;; a `5`-Hydralisk/`5`-Stalker batch at `300M` commits `3` immediately instead of `0`!
+      (define batch
+        (if (<= raw-batch 1)
+            raw-batch
+            (let ([aff-m (if (> u-min 0) (quotient (resource-ledger-avail-min ledger) u-min) raw-batch)]
+                  [aff-g (if (> u-gas 0) (quotient (resource-ledger-avail-gas ledger) u-gas) raw-batch)]
+                  [aff-s (if (> u-sup 0) (quotient (resource-ledger-avail-supply ledger) u-sup) raw-batch)])
+              (max 1 (min raw-batch aff-m aff-g aff-s)))))
       (cond
         [(> batch 0)
          (define req
@@ -1466,41 +1735,74 @@
                            'counter-comp
                            u-tier
                            (tech-node-action-kind node)
-                           (* batch (sc2-tech-node-min-cost node))
-                           (* batch (sc2-tech-node-gas-cost node))
-                           (* batch (sc2-tech-node-supply-cost node))
+                           (* batch u-min)
+                           (* batch u-gas)
+                           (* batch u-sup)
                            slot
                            (tech-node-slot-duration-sec node)
                            batch
                            #f
                            'counter-comp-train))
-         (define committed (ledger-try-commit! ledger req))
-         ;; Reserve a 1-unit request either:
-         ;;   (a) under `heavy-air-danger?` for an anti-air unit so ground units never Zeno-drain
-         ;;       minerals below `100..150M` while gas is banked (`436G` `#17`), OR
-         ;;   (b) in standard midgame when gas-gated (`avail-min >= min-cost` & `avail-gas < gas-cost`).
-         (when (and (not committed)
-                    (null? (resource-ledger-reservations ledger))
-                    (or (and heavy-air-danger? aa-u?)
-                        (and handoff-active?
-                             (>= (resource-ledger-avail-min ledger) (sc2-tech-node-min-cost node))
-                             (< (resource-ledger-avail-gas ledger) (sc2-tech-node-gas-cost node))
-                             (> (sc2-tech-node-gas-cost node) 75) ; physics: >= 100G high-gas tech unit
-                             (> def-sup 2.0))))
-           (define req-1
-             (ledger-request u
-                             'counter-comp
-                             (if (and heavy-air-danger? aa-u?) 'T1-core u-tier)
-                             (tech-node-action-kind node)
-                             (sc2-tech-node-min-cost node)
-                             (sc2-tech-node-gas-cost node)
-                             (sc2-tech-node-supply-cost node)
-                             slot
-                             (tech-node-slot-duration-sec node)
-                             1
-                             #f
-                             'counter-comp-train))
-           (ledger-reserve! ledger req-1))]
+         (define committed
+           (or (ledger-try-commit! ledger req)
+               (and (> batch 1)
+                    (ledger-try-commit!
+                     ledger
+                     (ledger-request u
+                                     'counter-comp
+                                     u-tier
+                                     (tech-node-action-kind node)
+                                     u-min
+                                     u-gas
+                                     u-sup
+                                     slot
+                                     (tech-node-slot-duration-sec node)
+                                     1
+                                     #f
+                                     'counter-comp-train)))))
+         ;; Under `heavy-air-danger?`, immediately reserve anti-air unit so ground units never
+         ;; Zeno-drain minerals below `100..150M` (`#17`); in standard midgame, defer 1-unit
+         ;; gas-gated reservation until open disjoint facilities (`starport`, etc.) commit ready units!
+         (when (not committed)
+           (cond
+             [(and (or heavy-air-danger? pure-lifted-cleanup?)
+                   aa-u?
+                   (not (slot-has-active-reservation? ledger slot))
+                   (<= (length (resource-ledger-reservations ledger)) 1))
+              (define req-aa-1
+                (ledger-request u
+                                'counter-comp
+                                'T1-core
+                                (tech-node-action-kind node)
+                                (sc2-tech-node-min-cost node)
+                                (sc2-tech-node-gas-cost node)
+                                (sc2-tech-node-supply-cost node)
+                                slot
+                                (tech-node-slot-duration-sec node)
+                                1
+                                #f
+                                'counter-comp-train))
+              (ledger-reserve! ledger req-aa-1)]
+             [(and (not deferred-gas-res-req)
+                   handoff-active?
+                   (>= (resource-ledger-avail-min ledger) (sc2-tech-node-min-cost node))
+                   (< (resource-ledger-avail-gas ledger) (sc2-tech-node-gas-cost node))
+                   (> (sc2-tech-node-gas-cost node) 75) ; physics: >= 100G high-gas tech unit
+                   (> def-sup 2.0))
+              (set! deferred-gas-res-req
+                    (ledger-request u
+                                    'counter-comp
+                                    u-tier
+                                    (tech-node-action-kind node)
+                                    (sc2-tech-node-min-cost node)
+                                    (sc2-tech-node-gas-cost node)
+                                    (sc2-tech-node-supply-cost node)
+                                    slot
+                                    (tech-node-slot-duration-sec node)
+                                    1
+                                    #f
+                                    'counter-comp-train))]
+             [else (void)]))]
         ;; Auto-train morph parent (`high-templar` for `archon`, `hydralisk` for `lurker`,
         ;; `roach` for `ravager`, `corruptor` for `brood-lord`) when morph deficit > 0 and pool is empty!
         [(and (> def-sup 0.5)
@@ -1525,14 +1827,22 @@
                                mp-batch
                                #f
                                'morph-parent-feed))
-             (ledger-try-commit! ledger mp-req)))]))
+             (ledger-try-commit! ledger mp-req)))])))
 
-  ;; Zerg surplus Larva/mineral liquidity flush when gas-heavy `comp-mix` picks leave
-  ;; >= 4 idle Larvae and excess minerals after worker training has already run!
-  ;; Suppress ground-only flush under `heavy-air-danger?` when gas AA units need minerals or pure air attacks!
+  (when (and deferred-gas-res-req
+             (not (slot-has-active-reservation? ledger (ledger-request-producer-slot deferred-gas-res-req)))
+             (<= (length (resource-ledger-reservations ledger)) 1))
+    (ledger-reserve! ledger deferred-gas-res-req))
+
+  ;; Zerg surplus Larva/gas/mineral liquidity flush when `comp-mix` leaves unspent Larvae
+  ;; (`>= 2` Larvae when `avail-gas >= 200`, else `>= 4` Larvae) after worker training!
+  ;; Spend banked gas into `hydralisk` / `roach` BEFORE mineral-only `zergling`, and suppress
+  ;; ground-only flush under `heavy-air-danger?` or pure lifted-building cleanup!
   (define zerg-still-droning?
     (< workers (- (worker-expand-plan-worker-target we-plan) 2))) ; pro-data: retain 100M Drone buffer while below w*
   (define flush-min-reserve (if zerg-still-droning? 100 0)) ; physics: 2-Drone mineral liquidity reserve
+  (define pure-lifted-only?
+    (and flying-enemy-bldg? (<= enemy-tot-val 1e-6))) ; physics: 0 enemy combat units, only lifted structures remain
   (define allow-larva-flush?
     (not (and heavy-air-danger?
               (or (and ready-gas-aa?
@@ -1541,17 +1851,28 @@
                   (and pure-or-dom-air?
                        (or (< (resource-ledger-avail-min ledger) 500) ; physics: < 500M avoids wasting Larva vs pure air
                            (< (resource-ledger-avail-supply ledger) 12))))))) ; physics: < 12 free supply preserves cap for AA
+  (define larva-flush-min-slots
+    (if (>= (resource-ledger-avail-gas ledger) 200) 2 4)) ; physics: >= 200G gas bank flushes into Hydra/Roach at >= 2 Larvae
   (when (and (eq? race 'Zerg)
              handoff-active?
              allow-larva-flush?
-             (>= (ledger-open-slot-count ledger 'larva) 4)) ; physics: >= 4 unspent Larvae after primary mix
-    (for ([flush-u (in-list '(roach zergling))]
+             (>= (ledger-open-slot-count ledger 'larva) larva-flush-min-slots))
+    (for ([flush-u (in-list '(hydralisk roach zergling))]
           #:when (and (not (memq flush-u suppressed-units))
+                      (or (not pure-lifted-only?) (aa-capable-combat-unit? flush-u))
                       (tech-prereqs-ready? flush-u rdy units r-upgs)))
       (define fn (lookup-sc2-tech-node flush-u))
       (define lv-open (ledger-open-slot-count ledger 'larva))
       (define eff-avail-m (max 0 (- (resource-ledger-avail-min ledger) flush-min-reserve)))
-      (define max-m (quotient eff-avail-m (max 1 (sc2-tech-node-min-cost fn))))
+      (define max-m0 (quotient eff-avail-m (max 1 (sc2-tech-node-min-cost fn))))
+      (define max-m
+        (if (and (eq? flush-u 'hydralisk)
+                 (not pure-lifted-only?)
+                 (>= lv-open 6) ; physics: >= 6 banked Larvae with tight minerals shares budget with Roach/Ling
+                 (< eff-avail-m (* 60 lv-open)) ; physics: < 60M per Larva cannot fill wave on 100M Hydras alone
+                 (< (resource-ledger-avail-gas ledger) 350)) ; physics: >= 350G overflow spends 100% into Hydralisk
+            (quotient max-m0 2)
+            max-m0))
       (define max-g (if (> (sc2-tech-node-gas-cost fn) 0)
                         (quotient (resource-ledger-avail-gas ledger) (sc2-tech-node-gas-cost fn))
                         lv-open))
@@ -1570,13 +1891,22 @@
                           fb
                           #f
                           'zerg-larva-flush))
-        (ledger-try-commit! ledger freq)))))
+        (ledger-try-commit! ledger freq))))
 
   ;; Frontier / choke static anchor builds AFTER active combat unit queues/Larvae are fed!
   (try-build-choke-static-anchor!)
+
+  ;; If P/T deferred worker training during an acute in-base rush, spend any post-defender/Bunker
+  ;; mineral surplus (`>= 100M`) on disjoint TownHall worker training now!
+  (when (and (memq race '(Terran Protoss))
+             (procedure? worker-train-thunk)
+             (not (worker-expand-plan-pt-workers-committed? we-plan))
+             (>= (resource-ledger-avail-min ledger) 100)) ; physics: >= 100M post-defender surplus funds SCV/Probe
+    (worker-train-thunk))
 
   (counter-comp-outcome
    comp-mix
    cloak-risk
    (reverse promoted-tech-rev)
-   (reverse scheduled-upgs-rev)))
+   (reverse scheduled-upgs-rev)
+   early-desired-addons))

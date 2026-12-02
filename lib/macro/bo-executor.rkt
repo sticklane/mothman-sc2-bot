@@ -541,15 +541,30 @@
   (define frame (macro-step-input-frame input))
   (define fp (macro-step-input-perception input))
 
-  ;; 1. Initialize per-match playbook (override > active > registry default)
-  (define was-uninitialized?
-    (not (bo-playbook? (macro-engine-state-active-playbook st))))
+  ;; 1. Initialize per-match playbook (preserving graduated followup/reactive target if override already transitioned)
+  (define cur-active-pb (macro-engine-state-active-playbook st))
+  (define was-uninitialized? (not (bo-playbook? cur-active-pb)))
+  (define ovr-pb (macro-step-input-override-playbook input))
+  (define (playbook-can-transition-to? src-pb dst-pb)
+    (and (bo-playbook? src-pb)
+         (bo-playbook? dst-pb)
+         (let ([dst-id (bo-playbook-id dst-pb)]
+               [cm (bo-playbook-cheese-meta src-pb)])
+           (or (and cm (eq? (bo-cheese-meta-followup-build-id cm) dst-id))
+               (for/or ([br (in-list (bo-playbook-branches src-pb))])
+                 (and (eq? (bo-branch-rule-action-kind br) 'switch-playbook)
+                      (eq? (bo-branch-rule-target-build-id br) dst-id)))))))
   (define init-pb
     (cond
-      [(bo-playbook? (macro-step-input-override-playbook input))
-       (macro-step-input-override-playbook input)]
-      [(bo-playbook? (macro-engine-state-active-playbook st))
-       (macro-engine-state-active-playbook st)]
+      [(and (bo-playbook? ovr-pb)
+            (bo-playbook? cur-active-pb)
+            (macro-engine-state-bo-branched-reason st)
+            (playbook-can-transition-to? ovr-pb cur-active-pb))
+       cur-active-pb]
+      [(bo-playbook? ovr-pb)
+       ovr-pb]
+      [(bo-playbook? cur-active-pb)
+       cur-active-pb]
       [else
        (lookup-default-playbook race enemy-race)]))
 
@@ -571,9 +586,15 @@
          (>= frame 4480) ; pro-data: >= 3:20 cold-start midgame snapshot threshold
          (or (>= (bo-eval-world-ready-bases world) 2)
              (>= (bo-eval-world-supply-used world) 44)))) ; pro-data: >= 44 supply post-opening threshold
+  (define cheese-recovery-handoff?
+    (and (eq? (or (bo-front-result-branched-reason raw-front)
+                  (macro-engine-state-bo-branched-reason st))
+              'cheese-fallback-followup)
+         (>= frame 7600))) ; pro-data: >= 5:39 post-cheese transition hands off to Stage 3/4/5 macro
   (define eff-handoff?
     (or (bo-front-result-handoff-active? raw-front)
         cold-midgame-snapshot?
+        cheese-recovery-handoff?
         (and (not switched-pb?) (macro-engine-state-bo-handoff-active? st))))
   (set-macro-engine-state-bo-handoff-active?! st eff-handoff?)
 
