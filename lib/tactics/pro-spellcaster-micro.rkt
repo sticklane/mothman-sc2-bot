@@ -3563,6 +3563,27 @@
                         current-frame))
                  #f]
                 [else
+                 (define cap-ship-abduct-ready? : Boolean
+                   (let ([abduct-en0 (sc2-spell-energy 'abduct 75.0)]
+                         [abduct-rng0 (sc2-spell-cast-range 'abduct 9.0)])
+                     (and (>= en abduct-en0)
+                          (>= (count-units-within
+                               ally-units ux uy 11.0 ; physics: 11.0t friendly AA/combat support radius for Abduct kill
+                               (lambda ([a : Any]) (and (not (= (uh-tag a) tag)) (unit-combat-relevant? a))))
+                              3) ; governor-param: >= 3 friendly combat units to focus abducted capital ship
+                          (any-unit-within?
+                           enemy-units ux uy (+ abduct-rng0 4.0) ; physics: Abduct 9.0t cast + 4.0t approach
+                           (lambda ([e : Any])
+                             (define ms (uh-mode-sym e))
+                             (define val (+ (sc2-min-cost ms 0) (sc2-gas-cost ms 0)))
+                             (and (sc2-enemy-unit-targetable? e)
+                                  (not (unit-attr-has-any? ms SC2-UNIT-ATTR-HEROIC))
+                                  (>= val 250) ; physics: >= 250 resource value capital ship threshold
+                                  (or (uh-flying? e)
+                                      (and (memq ms '(tempest carrier battlecruiser brood-lord liberator-ag liberator)) #t))
+                                  (> (viper-abduct-weight ms) 0.0)
+                                  (not (uh-has-buff? e 'blinding-cloud))
+                                  (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))))))
                  (or
                   ;; 0. Loop 74 C1: Safe Consume FIRST when `energy < 75.0` (freshly spawned at 50e
                   ;;    or post-cast with no castable offensive spell) and no targetable enemy <= 10.0t.
@@ -3655,7 +3676,7 @@
                                                            (if (unit-attr-has-any? esym SC2-UNIT-ATTR-MECHANICAL) 0.40 0.0))))])
                                           (values (+ cnt 1) (+ sc w)))
                                         (values cnt sc))))
-                                (if (and (>= rcnt 2)
+                                (if (and (>= rcnt (if cap-ship-abduct-ready? 4 2)) ; governor-param: skip 2-3 unit generic bcloud when >=250-val capital ship Abduct is ready
                                          (not (spell-point-claimed? claims 'blinding-cloud px py bc-claim-r current-frame)))
                                     score
                                     0.0))))
@@ -3733,6 +3754,7 @@
                      ;;    always land Blinding Cloud (`100e`) / Parasitic Bomb (`125e`) before spending `75e` on Abduct!
                      (let ([bcloud-clump-in-15t?
                             (and (>= en 100.0)
+                                 (not cap-ship-abduct-ready?)
                                  (any-unit-within?
                                   enemy-units ux uy 15.0
                                   (lambda ([e : Any])
@@ -3755,8 +3777,8 @@
                                                                     (sc2-spell-claim-radius 'blinding-cloud BLINDING-CLOUD-CLAIM-RADIUS)
                                                                     current-frame))))))])
                        (let* ([en-below-100? (< en 100.0)]
-                              [ally-r (if en-below-100? 11.0 9.0)]
-                              [ally-min (if en-below-100? 2 4)])
+                              [ally-r (if (or en-below-100? cap-ship-abduct-ready?) 11.0 9.0)] ; physics: 11.0t AA squad pull radius
+                              [ally-min (if en-below-100? 2 (if cap-ship-abduct-ready? 3 4))]) ; governor-param: >= 3 allies for capital ship Abduct
                          (and (not pbomb-clump-in-13t?)
                               (not bcloud-clump-in-15t?)
                               (>= en (sc2-spell-energy 'abduct 75.0))
@@ -3779,7 +3801,15 @@
                                                           (not (memq ms '(siege-tank siege-tank-sieged))))
                                                       (not (uh-has-buff? e 'blinding-cloud))
                                                       (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))
-                                               (lambda ([e : Any]) (viper-abduct-weight (uh-mode-sym e))))])
+                                               (lambda ([e : Any])
+                                                 (define ms (uh-mode-sym e))
+                                                 (define base-w (viper-abduct-weight ms))
+                                                 (if (and cap-ship-abduct-ready?
+                                                          (>= (+ (sc2-min-cost ms 0) (sc2-gas-cost ms 0)) 250) ; physics: >= 250 resource value capital ship
+                                                          (or (uh-flying? e)
+                                                              (and (memq ms '(tempest carrier battlecruiser brood-lord liberator-ag)) #t)))
+                                                     (+ base-w 30.0) ; governor-param: prioritize capital ship pull ahead of ground targets
+                                                     base-w)))])
                                   (and ok?
                                        (spell-claim-unit?! claims 'abduct (uh-tag tgt) current-frame UNIT-SPELL-CLAIM-TTL
                                                            #:caster-tag tag)
@@ -4239,7 +4269,7 @@
                  ;; `>= 160` shields or `>= 2` shielded psionics exist; hold `snipe-danger-r = 1.8t` when
                  ;; Bio-screened OR `2.0t` when heavy-bio target is in range & Ghost cannot cloak (preserving
                  ;; `novel-62` cloak-first when Personal Cloaking is ready!), and let solo Ghosts step `2.2t`
-                 ;; away/home when melee closes `< snipe-danger-r` so Ghosts land `6–8` Snipes (`2714`)!
+                 ;; away/home when melee closes `< snipe-danger-r` so Ghosts land `6-8` Snipes (`2714`)!
                  (define ghost-bio-screened?
                    (>= (count-units-within
                         ally-units ux uy 4.5
@@ -4877,7 +4907,7 @@
                                            ;;   enemy combat units).
                                            ;; - Under a `>= 6`-worker pure worker rush (0 enemy combat units within `24t`, e.g. `r15`),
                                            ;;   ALSO suppress SCV `3685` repair of non-fortification buildings (CC/Barracks/Depot/etc.)
-                                           ;;   so SCVs fight/mine instead of burning 38-47 ticks on repair — while strictly preserving
+                                           ;;   so SCVs fight/mine instead of burning 38-47 ticks on repair -- while strictly preserving
                                            ;;   combat Mech/Siege Tank/Bunker/Planetary Fortress/Missile Turret repair (`L39-T1b`)!
                                            (define near-ew-cnt-24
                                              (count-units-within
@@ -5066,6 +5096,46 @@
        ;; Loop 89 Track 2: Range `<= 4.5` catches range-4.0 Roaches alongside melee!
        (<= (enemy-ground-range e) 4.5)
        (sc2-enemy-unit-targetable? e)))
+
+(: enemy-aa-dps-vs-oracle (-> Any Float))
+(define (enemy-aa-dps-vs-oracle e)
+  (cond
+    [(not (and (hash? e)
+               (not (uh-hallucination? e))
+               (not (dyn-u-snapshot-flag e))
+               (>= (safe-fl (dyn-hash-ref e 'build-progress 1.0) 1.0) 0.99))) ; physics: completed unit/structure required to fire
+     0.0]
+    [else
+     (define raw (uh-raw-type e))
+     (define sym (uh-type e))
+     (case sym
+       [(queen queen-burrowed)
+        (if (or (eq? raw 'queen-burrowed) (uh-burrowed? e)) 0.0 25.3)] ; physics: LotV Queen 2x9 / 0.71s = 25.35 AA DPS
+       [(spore-crawler)
+        (if (eq? raw 'spore-crawler-uprooted) 0.0 24.6)] ; physics: LotV Spore Crawler 15 / 0.61s = 24.6 AA DPS
+       [(missile-turret) 39.3] ; physics: LotV Missile Turret 2x12 / 0.61s = 39.3 AA DPS
+       [(photon-cannon) 22.4] ; physics: LotV Photon Cannon 20 / 0.89s = 22.4 AA DPS
+       [(auto-turret) 31.5] ; physics: LotV Auto-Turret 18 / 0.57s = 31.5 AA DPS
+       [(bunker) 19.6] ; physics: nominal 2-Marine Bunker 19.6 AA DPS
+       [(marine) 9.8] ; physics: LotV Marine 6 / 0.61s = 9.8 AA DPS
+       [(hydralisk hydralisk-burrowed)
+        (if (uh-burrowed? e) 0.0 20.4)] ; physics: LotV Hydralisk 12 / 0.59s = 20.4 AA DPS
+       [(stalker) 13.4] ; physics: LotV Stalker 13 / 0.97s = 13.4 AA DPS
+       [(phoenix) 25.3] ; physics: LotV Phoenix 2x10 vs Light / 0.79s = 25.3 AA DPS
+       [(viking viking-fighter)
+        (if (eq? raw 'viking-assault) 0.0 14.0)] ; physics: LotV Viking Fighter 2x10 / 1.43s = 14.0 AA DPS
+       [(corruptor) 10.3] ; physics: LotV Corruptor 14 / 1.36s = 10.3 AA DPS
+       [(mutalisk) 8.3] ; physics: LotV Mutalisk 9 / 1.09s = 8.3 AA DPS
+       [(void-ray) 16.8] ; physics: LotV Void Ray 6 / 0.36s = 16.8 AA DPS
+       [(cyclone) 22.4] ; physics: LotV Cyclone AA 22.4 DPS
+       [(thor thor-ap) 27.5] ; physics: LotV Thor Javelin vs Light air 27.5 AA DPS
+       [(archon) 28.0] ; physics: LotV Archon 28.0 AA DPS
+       [(battlecruiser) 31.1] ; physics: LotV Battlecruiser ATS 31.1 AA DPS
+       [(carrier) 29.9] ; physics: LotV Carrier 8 Interceptors 29.9 AA DPS
+       [(tempest) 16.9] ; physics: LotV Tempest 30 / 1.78s = 16.9 AA DPS
+       [(widow-mine-burrowed) 50.0] ; physics: LotV Sentinel Missile 160 Light air burst threat
+       [else
+        (safe-fl (hash-ref (cached-unit-combat-stats sym) 'air-dps (lambda () 0.0)) 0.0)])]))
 
 (: oracle-revelation-priority-target? (-> Any Boolean))
 (define (oracle-revelation-priority-target? e)
@@ -5571,6 +5641,20 @@
              ;; --- ORACLE (#115 [P0] Strict 1-command-per-frame mutex + >=60f Pulsar dwell) ---
              [(oracle)
               (define-values (beam-on? dwell) (oracle-pulsar-beam-active? claims u current-frame))
+              ;; Law 2: Immediate Oracle AA lethality flee (aa_dps_in_9t * 2.5s >= 0.65 * ehp -> move kite away)
+              (define-values (aa-dps-in-9t aa-threats-9t)
+                (for/fold ([dps-sum : Float 0.0] [ths : (Listof Any) '()])
+                          ([e (in-list all-enemies)]
+                           #:when (and (hash? e) (<= (dist2 ux uy (uh-x e) (uh-y e)) 9.0))) ; physics: 9.0t Queen/Turret AA lethality horizon
+                  (define d0 (enemy-aa-dps-vs-oracle e))
+                  (if (> d0 0.0)
+                      (values (+ dps-sum d0) (cons e ths))
+                      (values dps-sum ths))))
+              (define oracle-ehp (max 1.0 (uh-total-hp u)))
+              (define aa-lethal-flee-dir : (Option spell-directive)
+                (and (>= (* aa-dps-in-9t 2.5) (* 0.65 oracle-ehp)) ; physics: 2.5s incoming AA burst >= 65% remaining Oracle EHP
+                     (let-values ([(rx ry) (safe-retreat-point ux uy aa-threats-9t home-x home-y 9.0)]) ; physics: 9.0t kite step out of AA zone
+                       (spell-directive tag 'oracle 'move 'kite 0 rx ry 'oracle-aa-lethality-flee))))
               ;; Branch (a): Oracle Revelation (`energy >= 25`, `r=6.0 ttl=448`).
               ;; Loop 89 Track 2: Check Revelation EVEN while Pulsar Beam is ON and even when
               ;; `friendly-hts` is empty (e.g. Adept/Immortal armies vs burrowed Lurkers!),
@@ -5580,7 +5664,8 @@
                                     (lambda ([e : Any])
                                       (and (memq (uh-type e) '(scv probe drone mule)) #t))))
               (define rev-dir : (Option spell-directive)
-                (and (>= en 25.0)
+                (and (not aa-lethal-flee-dir)
+                     (>= en 25.0)
                      (or
                       ;; (a1) Cloaked / burrowed priority threat
                       (let-values ([(ok? tgt _w)
@@ -5683,6 +5768,7 @@
                                      (spell-directive tag 'oracle 'move 'kite 0 px py
                                                       'oracle-post-revelation-retreat-12t))))))))
               (cond
+                [aa-lethal-flee-dir aa-lethal-flee-dir]
                 [rev-dir
                  (hash-set! oracle-rev-ht tag
                             (vector current-frame
@@ -6654,7 +6740,7 @@
        (/ (for/fold ([s : Float 0.0]) ([u (in-list dts)]) (+ s (uh-y u))) n-dts))
      ;; L43-P0-1a (`p15` Detection-First Priority Inversion + Simultaneous Multi-Detector Blitz!):
      ;; Priority 1: ALL live visible enemy static detectors (`missile-turret`, `photon-cannon`,
-     ;; `spore-crawler`) within `<= 20.0t` of the DT squad — EVEN WHEN a Planetary Fortress is
+     ;; `spore-crawler`) within `<= 20.0t` of the DT squad -- EVEN WHEN a Planetary Fortress is
      ;; present! When `>= 2` static detectors exist (like `p15`'s North & South Turrets), split the
      ;; North & South DT wings to blink onto BOTH turrets simultaneously so both evaporate in
      ;; `< 0.25s`, blinding the PF + 6 Sieged Tanks + Bio; once `0` detectors remain, Priority 2
@@ -6968,7 +7054,7 @@
                    ;; Pass 1 pre-computes every DT's assigned N/S/E PF rim slot, blink readiness,
                    ;; and range status so lead DTs HOLD on the wide cloaked staging arc (outside
                    ;; Hellbat/Marine agro!) until >= 70% of ready DTs are simultaneously <= 7.65t
-                   ;; of their N/S/E PF rim slots — then fire ONE synchronized 20+-DT ShadowStride!
+                   ;; of their N/S/E PF rim slots -- then fire ONE synchronized 20+-DT ShadowStride!
                    [dt-plans
                     (for/list : (Listof (Vector Any Integer Float Float Float Boolean Integer Float Float Float Float Float Float Boolean Boolean Boolean))
                               ([u (in-list sorted-dts)]
@@ -7224,7 +7310,7 @@
 ;; =============================================================================
 ;; L43-P0-1b: Stalker Blink-Back & Coordinated Blink-Forward High-Value Snipe
 ;;   1. Blink-Back: Injured Stalker (`shields < 25.0` OR `hp < 55% max-hp`) under fire
-;;      (`enemy ground-shooter <= 11.5t`) blinks `5.5t` (`4.5–6.5t`) back behind healthy
+;;      (`enemy ground-shooter <= 11.5t`) blinks `5.5t` (`4.5-6.5t`) back behind healthy
 ;;      friendly Stalkers (or away from nearest enemy threat) to drop aggro & preserve DPS!
 ;;   2. Blink-Forward Snipe: `>= 5` Blink-ready healthy Stalkers (`shields >= 40`, `hp >= 60`)
 ;;      within `<= 13.5t` of a high-value siege/splash/capital target (`siege-tank-sieged`,
@@ -7251,13 +7337,15 @@
 (: stalker-snipe-hv-priority (-> Symbol Float))
 (define (stalker-snipe-hv-priority et)
   (case et
-    [(siege-tank-sieged) 140.0]
-    [(colossus) 135.0]
-    [(liberator-ag) 130.0]
-    [(disruptor) 125.0]
-    [(high-templar) 120.0]
-    [(brood-lord broodlord) 118.0]
-    [(tempest) 115.0]
+    [(siege-tank-sieged) 140.0] ; governor-param: Sieged Tank deadzone snipe priority
+    [(colossus) 135.0] ; governor-param: Colossus splash snipe priority
+    [(liberator-ag) 130.0] ; governor-param: Liberator Defender Zone snipe priority
+    [(disruptor) 125.0] ; governor-param: Disruptor snipe priority
+    [(battlecruiser) 124.0] ; governor-param: Battlecruiser pre-Tactical-Jump forward-Blink priority
+    [(carrier) 122.0] ; governor-param: Carrier forward-Blink hull focus priority
+    [(tempest) 121.0] ; governor-param: range-14 Tempest forward-Blink dive priority
+    [(high-templar) 120.0] ; governor-param: High Templar snipe priority
+    [(brood-lord broodlord) 118.0] ; governor-param: Brood Lord forward-Blink dive priority
     [else 0.0]))
 
 (: plan-stalker-blink-micro
@@ -7312,21 +7400,27 @@
             s))
         (define out : (Listof spell-directive) '())
         (define handled-tags : (HashTable Integer Boolean) (make-hasheqv))
-        ;; Check if a coordinated forward-blink strike squad (`>= 5` ready Stalkers with `total-hp >= 70.0`)
-        ;; is within strike reach (`<= 11.6t`) of a Sieged Tank or Colossus so Pass 1 Blink-Back does not
-        ;; peel lightly-splashed Stalkers backward right as Pass 2 blinks the whole squad forward!
+        ;; Check if a coordinated forward-blink strike squad is within strike reach of a Sieged Tank,
+        ;; Colossus, or flying capital ship so Pass 1 Blink-Back does not peel lightly-hit Stalkers
+        ;; backward right as Pass 2 blinks the whole squad forward!
         (define forward-strike-imminent? : Boolean
           (and allow-forward?
                (for/or : Boolean ([e (in-list vis-enemies)])
-                 (and (memq (uh-raw-type e) '(siege-tank-sieged colossus))
-                      (let ([ex (uh-x e)] [ey (uh-y e)])
+                 (define rtype (uh-raw-type e))
+                 (define cap-air-hv?
+                   (and (memq rtype '(tempest battlecruiser carrier brood-lord broodlord liberator-ag)) #t))
+                 (and (or (memq rtype '(siege-tank-sieged colossus)) cap-air-hv?)
+                      (let ([ex (uh-x e)]
+                            [ey (uh-y e)]
+                            [reach-r (if cap-air-hv? 14.5 11.6)] ; physics: 8t Blink + 6t Stalker range = 14t capital dive reach
+                            [min-n (if cap-air-hv? 4 5)]) ; pro-data: >=4 Stalker cohort for capital-ship dive
                         (>= (for/sum : Integer
                                      ([s (in-list stalkers)]
                                       #:when (and (>= (uh-total-hp s) 70.0)
                                                   (>= current-frame (hash-ref blink-ht (uh-tag s) (lambda () -10000)))
-                                                  (<= (dist2 (uh-x s) (uh-y s) ex ey) 11.6)))
+                                                  (<= (dist2 (uh-x s) (uh-y s) ex ey) reach-r)))
                               1)
-                            5))))))
+                            min-n))))))
         ;; Pass 1: Injured Stalker Blink-Back (`shields < 25.0` OR `hull-hp < 44.0` OR `total-hp-ratio < 0.55`)
         ;; Cap defensive Blink-back strictly to 2.5-3.8t behind our healthy back rank (just enough to drop
         ;; aggro without blinking 8t off-screen!) so Stalkers immediately re-engage into 6.0t firing range.
@@ -7397,7 +7491,7 @@
                 (set! out (cons (spell-directive tag 'stalker 'blink 'point 0 bx by 'stalker-blink-back) out))))))
         ;; Pass 1b (L59-P2 `#1481` + L59-P3 flat-ground guard): Downhill / High-Ground Cliff Escape Blink-Out
         ;; ONLY for isolated high-ground cliff scouts/pairs (`sz >= 10.0`, `local-ally-cnt <= 2`,
-        ;; `2:1+` outnumbered `ecnt >= 2 * local-ally-cnt`, `shields < 35.0`) — NEVER misfires on
+        ;; `2:1+` outnumbered `ecnt >= 2 * local-ally-cnt`, `shields < 35.0`) -- NEVER misfires on
         ;; normal flat-ground Stalker army fights (`b01`/`b11`/`p08`/`p09`)!
         (for ([s (in-list stalkers)])
           (define tag (uh-tag s))
@@ -7434,29 +7528,32 @@
               (hash-set! blink-ht tag (+ current-frame STALKER-BLINK-COOLDOWN-FRAMES))
               (hash-set! handled-tags tag #t)
               (set! out (cons (spell-directive tag 'stalker 'blink 'point 0 bx by 'stalker-blink-downhill-escape) out)))))
-        ;; Pass 2: Coordinated Blink-Forward Snipe (`>= 5` Blink-ready Stalkers with `total-hp >= 85.0` vs HV target)
+        ;; Pass 2: Coordinated Blink-Forward Snipe (`>= 5` vs ground HV or `>= 4` vs capital air HV)
         (define ready-healthy
           (for/list : (Listof Any)
                     ([s (in-list stalkers)]
                      #:when (and (not (hash-has-key? handled-tags (uh-tag s)))
-                                 (>= (uh-total-hp s) 85.0)
+                                 (>= (uh-total-hp s) 75.0) ; governor-param: >=75 EHP forward-Blink Stalker threshold
                                  (>= current-frame (hash-ref blink-ht (uh-tag s) (lambda () -10000)))))
             s))
-        (when (and allow-forward? (>= (length ready-healthy) 5))
+        (when (and allow-forward? (>= (length ready-healthy) 4)) ; pro-data: >=4 Stalker cohort forward-Blink floor
           (define rn (exact->inexact (length ready-healthy)))
           (define scx (/ (for/fold ([s : Float 0.0]) ([u (in-list ready-healthy)]) (+ s (uh-x u))) rn))
           (define scy (/ (for/fold ([s : Float 0.0]) ([u (in-list ready-healthy)]) (+ s (uh-y u))) rn))
-          ;; Find highest-priority high-value siege/splash/capital target within `<= 13.5t`
+          ;; Find highest-priority high-value siege/splash/capital target within strike scan range
           ;; (use `uh-raw-type` first so `'siege-tank-sieged` and `'liberator-ag` aren't canonicalized!)
           (define best-hv : Any
             (for/fold ([bt : Any #f] [bsc : Float 0.0] #:result bt)
                       ([e (in-list vis-enemies)])
               (define raw-et (uh-raw-type e))
+              (define cap-air-e?
+                (and (memq raw-et '(tempest battlecruiser carrier brood-lord broodlord liberator-ag)) #t))
+              (define max-scan-d (if cap-air-e? 14.8 13.5)) ; physics: 14.8t covers range-14 Tempest standoff
               (define pri0 (stalker-snipe-hv-priority raw-et))
               (define pri (if (> pri0 0.0) pri0 (stalker-snipe-hv-priority (uh-type e))))
               (if (> pri 0.0)
                   (let ([d (dist2 scx scy (uh-x e) (uh-y e))])
-                    (if (<= d 13.5)
+                    (if (<= d max-scan-d)
                         (let ([sc (- pri (* 4.0 d) (* 0.05 (uh-total-hp e)))])
                           (if (> sc bsc) (values e sc) (values bt bsc)))
                         (values bt bsc)))
@@ -7466,17 +7563,21 @@
             (define hv-y (uh-y best-hv))
             (define hv-tag (uh-tag best-hv))
             (define hv-type (uh-raw-type best-hv))
+            (define cap-air-hv?
+              (and (memq hv-type '(tempest battlecruiser carrier brood-lord broodlord liberator-ag)) #t))
             ;; Evaluate centroid reach on the core strike Stalkers (`<= strike-max-d`) so trailing
-            ;; back-row Stalkers (`11.6..15.5t`) NEVER drag the squad centroid out of strike range
-            ;; and abort the whole squad's forward Tank snipe!
+            ;; back-row Stalkers (`11.6..16.5t`) NEVER drag the squad centroid out of strike range
+            ;; and abort the whole squad's forward snipe!
             (define strike-max-d : Float
               (cond [(eq? hv-type 'siege-tank-sieged) 11.6]
                     [(eq? hv-type 'colossus) 11.2]
+                    [cap-air-hv? 14.5] ; physics: 8t Blink + 6t Stalker range + 0.5t margin
                     [else 11.5]))
             (define core-in-strike : (Listof Any)
               (for/list : (Listof Any)
                         ([s (in-list ready-healthy)]
-                         #:when (<= (dist2 (uh-x s) (uh-y s) hv-x hv-y) strike-max-d))
+                         #:when (and (or cap-air-hv? (>= (uh-total-hp s) 85.0))
+                                     (<= (dist2 (uh-x s) (uh-y s) hv-x hv-y) strike-max-d)))
                 s))
             (define hv-centroid-d : Float
               (if (pair? core-in-strike)
@@ -7488,6 +7589,7 @@
             (define centroid-in-range?
               (cond [(eq? hv-type 'siege-tank-sieged) (<= hv-centroid-d 10.6)]
                     [(eq? hv-type 'colossus) (<= hv-centroid-d 10.15)]
+                    [cap-air-hv? (<= hv-centroid-d 14.2)] ; physics: 8.0t Blink + 6.0t Stalker range = 14.0t instant fire
                     [else (<= hv-centroid-d 11.5)]))
             (define strike-stalkers
               (if centroid-in-range? core-in-strike '()))
@@ -7505,23 +7607,25 @@
                                               (<= (dist2 hv-x hv-y (uh-x e) (uh-y e)) 13.0)))
                 1))
             (define n-strike (length strike-stalkers))
+            (define min-strike-n : Integer (if cap-air-hv? 4 5)) ; pro-data: >=4 Stalkers vs capital air, >=5 vs ground siege
             (define tank-overlap-safe?
               (or (< other-sieged-tanks-in-range 2)
                   (and (>= n-strike 7)
                        (<= local-enemy-cnt (* n-strike 2)))))
-            (when (and (>= n-strike 5)
+            (when (and (>= n-strike min-strike-n)
                        (<= local-enemy-cnt (* n-strike 2))
                        tank-overlap-safe?)
               ;; Once core strike squad approves the forward snipe, bring ALL remaining Blink-ready
-              ;; Stalkers in the same squad (`total-hp >= 70.0`, `<= 15.5t` of HV target) into the
+              ;; Stalkers in the same squad (`total-hp >= 70.0`, `<= join-max-d` of HV target) into the
               ;; forward Blink so trailing back-row Stalkers never get left behind out of range!
+              (define join-max-d : Float (if cap-air-hv? 16.5 15.5)) ; physics: 16.5t back-row Stalker join window
               (define all-join-stalkers : (Listof Any)
                 (for/list : (Listof Any)
                           ([s (in-list stalkers)]
                            #:when (and (not (hash-has-key? handled-tags (uh-tag s)))
                                        (>= (uh-total-hp s) 70.0)
                                        (>= current-frame (hash-ref blink-ht (uh-tag s) (lambda () -10000)))
-                                       (<= (dist2 (uh-x s) (uh-y s) hv-x hv-y) 15.5)))
+                                       (<= (dist2 (uh-x s) (uh-y s) hv-x hv-y) join-max-d)))
                   s))
               (define n-join (length all-join-stalkers))
               ;; Fan forward-blinking Stalkers across a surround arc around the centroid ray

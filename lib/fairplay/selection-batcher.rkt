@@ -556,21 +556,40 @@
             (cond
               [(not (hash? u)) 0]
               [else
-               (define u-ab (hash-ref u 'order-ability-id 0))
+               (define eng-ords (hash-ref u 'orders '()))
+               (define ord0 (and (pair? eng-ords) (hash? (car eng-ords)) (car eng-ords)))
+               (define u-ab
+                 (let ([top-ab (hash-ref u 'order-ability-id 0)]) ; physics: 0 null ability sentinel
+                   (if (> top-ab 0) ; physics: positive SC2 ability-id
+                       top-ab
+                       (if ord0
+                           (hash-ref ord0 'ability-id (hash-ref ord0 'ability_id 0)) ; physics: 0 null ability sentinel
+                           0)))) ; physics: 0 null ability sentinel
                (define u-canon (sc2-canonical-order-ability u-ab))
                (define same-ab? (or (= u-ab ab-id) (equal? u-canon canon-want)))
                (cond
-                 [(not same-ab?) 0]
+                 [(not same-ab?) 0] ; physics: 0 non-matching unit count
                  [(eq? target-kind 'unit)
-                  (if (= (hash-ref u 'order-target-id 0) target-unit-tag) 1 0)]
+                  (define u-tid
+                    (let ([top-tid (hash-ref u 'order-target-id 0)]) ; physics: 0 null target-tag sentinel
+                      (if (> top-tid 0) ; physics: positive SC2 target tag
+                          top-tid
+                          (if ord0
+                              (hash-ref ord0 'target-id (hash-ref ord0 'target_tag 0)) ; physics: 0 null target-tag sentinel
+                              0)))) ; physics: 0 null target-tag sentinel
+                  (if (= u-tid target-unit-tag) 1 0)] ; physics: 1 matched vs 0 unmatched
                  [(eq? target-kind 'point)
-                  (define ox (hash-ref u 'order-target-x #f))
-                  (define oy (hash-ref u 'order-target-y #f))
+                  (define ox
+                    (or (hash-ref u 'order-target-x #f)
+                        (and ord0 (hash-ref ord0 'target-x (hash-ref ord0 'tx #f)))))
+                  (define oy
+                    (or (hash-ref u 'order-target-y #f)
+                        (and ord0 (hash-ref ord0 'target-y (hash-ref ord0 'ty #f)))))
                   (if (and (real? ox) (real? oy)
                            (<= (fairplay-dist2d ox oy tx ty) FAIRPLAY-EPM-POINT-BUCKET-TILES))
-                      1
-                      0)]
-                 [else 1])])))
+                      1 ; physics: 1 matched point-order unit
+                      0)] ; physics: 0 unmatched point-order unit
+                 [else 1])]))) ; physics: 1 matched no-target unit
         (>= (/ (exact->inexact matched) (exact->inexact (length tags)))
             ORDER-MATCH-FRAC-THRESHOLD)])]))
 
@@ -1278,8 +1297,10 @@
            (for ([t (in-list tags)])
              (define-values (ux uy uok?) (lookup-unit-xy-in-fp fp t))
              (hash-set! unit-pt-ht t (vector frame canon-ab ctx cty ux uy uok?))))
-         ;; Record worker move/build/gather timestamps for decel & drill-stack guards
-         (when (or (move-or-hold-ability? ab-id) (build-placement-ability? ab-id))
+         ;; Record worker move/build/smart/gather timestamps for decel & drill-stack guards
+         (when (or (= ab-id 1) ; physics: AbilityId.SMART = 1
+                   (move-or-hold-ability? ab-id)
+                   (build-placement-ability? ab-id))
            (for ([t (in-list tags)])
              (hash-set! worker-mb-ht t frame)))
          (when (harvest-gather-ability? ab-id)

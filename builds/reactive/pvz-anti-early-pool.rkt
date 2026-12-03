@@ -31,7 +31,7 @@
   #:branches ()
 
   #:handoff
-  (#:at (and (done? warp-gate-research) (>= total-bases 2))
+  (#:at (all-steps-started?)
    #:comp ([zealot 0.35] [immortal 0.25] [archon 0.25] [stalker 0.15])
    #:tech-chain (twilight-council robotics-facility forge templar-archive)
    #:upgrades (charge protoss-ground-weapons-1 psi-storm protoss-ground-armor-1)))

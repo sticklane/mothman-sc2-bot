@@ -792,8 +792,8 @@
         (list (make-camera-bid #:region-id 'main-army
                                #:focus-x 120.0
                                #:focus-y 120.0
-                               #:salience 0.95
-                               #:urgent-crisis? #t
+                               #:salience (if (< frame 140) 0.95 0.85)
+                               #:urgent-crisis? (< frame 140)
                                #:min-dwell-loops 24)))
       ;; Off-screen 3rd-base Nexus expand at (60, 48) starting at frame 8 until placed
       (define exp-intents
@@ -1833,7 +1833,404 @@
           (set! third-spill-xy (cons (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c))))))
     (check-true (pair? third-spill-xy) "Expected Protoss auto build command emitted via remote-build camera jump to Third")
     (check-true (<= (fairplay-dist2d (car third-spill-xy) (cdr third-spill-xy) 92.0 48.0) 14.0)
-                (format "Expected spillover build near Third (92, 48), got ~a" third-spill-xy)))))
+                (format "Expected spillover build near Third (92, 48), got ~a" third-spill-xy)))
+
+  ;; ===========================================================================
+  ;; Wave 26 Verification Suite: Closed-Loop Wire Confirmation, Coalesced Base
+  ;; Saturation, Law 3 Active-Combat Camera Lock, and 5-State Build Lifecycle
+  ;; ===========================================================================
+
+  (test-case "Wave 26 (a): Off-screen RALLY_WORKERS + multi-worker transfer never mutate latches when withheld, then fire & commit on arrival"
+    (define st (make-worker-sat-state))
+    ;; Camera starts distant at (120, 120) watching army; bases are at (32, 32) and (62, 32)
+    (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                  #:initial-cam-x 120.0
+                                                  #:initial-cam-y 120.0))
+    (define b-main (sat-base-info 101 'command-center 32.0 32.0 #t #f 18 16 #f '(501)))
+    (define b-nat  (sat-base-info 102 'command-center 62.0 32.0 #t #f 4 16 #f '(502 503)))
+    (define m-main (sat-mineral-info 501 26.0 32.0 1500 101 #t))
+    (define m-nat1 (sat-mineral-info 502 68.0 32.0 1500 102 #t))
+    (define m-nat2 (sat-mineral-info 503 68.0 34.0 1500 102 #t))
+    (define ws-main
+      (for/list ([i (in-range 6)])
+        (sat-worker-info (+ 1101 i) 'scv 27.0 (+ 30.0 (* 0.4 i)) 298 501 #f #f #f #f)))
+    ;; Ground-truth rally-targets shows Main CC (101) and Nat CC (102) are UN-RALLIED ('())
+    (define rally-gt (hasheqv 101 '() 102 '()))
+
+    ;; Step 1 at frame 200 while camera is held at (120, 120) on active army crisis (< 64f dwell):
+    ;; Both RALLY_WORKERS (3690) and multi-worker transfer (3666) MUST be withheld off-screen,
+    ;; AND ZERO cooldowns/latches in `st` may mutate!
+    (define props-200
+      (evaluate-worker-saturation-proposals
+       st #:loop 200 #:race 'Terran #:minerals 200 #:gas 50
+       #:workers ws-main #:bases (list b-main b-nat) #:gas-buildings '()
+       #:minerals-fields (list m-main m-nat1 m-nat2)
+       #:th-rally-targets rally-gt))
+    (define rally-p200 (filter (lambda (d) (eq? (sat-directive-kind d) 'rally-workers)) props-200))
+    (define xfer-p200 (filter (lambda (d) (eq? (sat-directive-kind d) 'harvest-gather)) props-200))
+    (check-equal? (length rally-p200) 2)
+    (check-equal? (length xfer-p200) 1)
+    ;; Multi-worker early-natural transfer is batched into 1 multi-tag directive (>= 2 workers)!
+    (define xfer-tags-expected (sat-directive-unit-tags (car xfer-p200)))
+    (define xfer-lead-wtag (car xfer-tags-expected))
+    (check-true (>= (length xfer-tags-expected) 2))
+
+    ;; Verify ZERO mutation before commit helper runs!
+    (check-equal? (hash-count (worker-sat-state-th-worker-rally-target st)) 0)
+    (check-equal? (hash-count (worker-sat-state-xfer-base-cooldown st)) 0)
+    (check-equal? (hash-count (worker-sat-state-transfer-cooldown-until st)) 0)
+
+    (define its-200
+      (append
+       (for/list ([rd (in-list rally-p200)])
+         (define th-tag (car (sat-directive-unit-tags rd)))
+         (sat-cmd->intent-cmd rd (if (= th-tag 101) 26.0 68.0) 32.0
+                              #:base-id (if (= th-tag 101) 'base-1 'base-2)))
+       (list (sat-cmd->intent-cmd (car xfer-p200) 68.0 32.0 #:base-id 'base-2))))
+    ;; Verify per-base macro rally IDs never collide ('base-macro-1 vs 'base-macro-2)
+    (check-equal? (intent-cmd-squad-or-group-id (first its-200)) 'base-macro-1)
+    (check-equal? (intent-cmd-squad-or-group-id (second its-200)) 'base-macro-2)
+
+    (define res-200
+      (step-human-attention-controller!
+       ctrl #f 200 its-200
+       (list (make-camera-bid #:region-id 'main-army #:focus-x 120.0 #:focus-y 120.0
+                              #:salience 0.99 #:urgent-crisis? #t #:min-dwell-loops 24))))
+    (check-null (fairplay-step-result-wire-unit-commands res-200))
+    (check-equal? (hash-count (fairplay-step-result-emitted-cmd-sigs res-200)) 0)
+    (commit-worker-saturation-directives! st (fairplay-step-result-emitted-cmd-sigs res-200))
+
+    ;; Latches MUST STILL be 100% untouched after withheld off-screen step!
+    (check-equal? (hash-count (worker-sat-state-th-worker-rally-target st)) 0)
+    (check-equal? (hash-count (worker-sat-state-xfer-base-cooldown st)) 0)
+    (check-equal? (hash-count (worker-sat-state-transfer-cooldown-until st)) 0)
+
+    ;; Now release army crisis and step forward so camera visits bases, waits 4f fixation,
+    ;; and fires BOTH Nat CC RALLY_WORKERS (3690) and the multi-worker transfer (3666)!
+    (define main-rally-committed? #f)
+    (define nat-rally-committed? #f)
+    (define xfer-committed? #f)
+    (for ([frame (in-range 204 320 4)])
+      (define cur-rally-gt
+        (hasheqv 101 (if main-rally-committed? (list (hasheq 'x 26.0 'y 32.0 'tag 501)) '())
+                 102 (if nat-rally-committed? (list (hasheq 'x 68.0 'y 32.0 'tag 502)) '())))
+      (define props
+        (evaluate-worker-saturation-proposals
+         st #:loop frame #:race 'Terran #:minerals 200 #:gas 50
+         #:workers ws-main #:bases (list b-main b-nat) #:gas-buildings '()
+         #:minerals-fields (list m-main m-nat1 m-nat2)
+         #:th-rally-targets cur-rally-gt))
+      (define its
+        (filter values
+                (for/list ([sd (in-list props)])
+                  (define is-r? (eq? (sat-directive-kind sd) 'rally-workers))
+                  (define u0 (car (sat-directive-unit-tags sd)))
+                  (if is-r?
+                      (sat-cmd->intent-cmd sd (if (= u0 101) 26.0 68.0) 32.0
+                                           #:base-id (if (= u0 101) 'base-1 'base-2))
+                      (sat-cmd->intent-cmd sd 68.0 32.0 #:base-id 'base-2)))))
+      (define rf (step-human-attention-controller! ctrl #f frame its '()))
+      (define sigs (fairplay-step-result-emitted-cmd-sigs rf))
+      (commit-worker-saturation-directives! st sigs)
+      (when (emitted-cmd-sig-present? sigs 101 3690)
+        (set! main-rally-committed? #t))
+      (when (emitted-cmd-sig-present? sigs 102 3690)
+        (set! nat-rally-committed? #t))
+      (when (emitted-cmd-sig-present? sigs xfer-lead-wtag 3666)
+        (set! xfer-committed? #t)))
+
+    (check-true nat-rally-committed? "Expected Nat CC (102) RALLY_WORKERS (3690) to fire & commit on camera arrival")
+    (check-true xfer-committed? "Expected batched multi-worker transfer (3666) to fire & commit on camera arrival")
+    (check-true (hash-has-key? (worker-sat-state-th-worker-rally-target st) 102))
+    (check-true (hash-has-key? (worker-sat-state-xfer-base-cooldown st) 101))
+    (check-true (hash-has-key? (worker-sat-state-transfer-cooldown-until st) xfer-lead-wtag)))
+
+  (test-case "Wave 26 (b): 3-worker gas refill + mineral transfer coalesce & admit in 1 fixated base visit without 48f self-lockout"
+    (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                  #:initial-cam-x 32.0
+                                                  #:initial-cam-y 32.0))
+    ;; Three separate 1-worker gas gather intents onto Refinery 601 PLUS a 2-worker mineral transfer onto Patch 501
+    ;; on the SAME fixated `'base-1` visit at frame 120:
+    (define res
+      (step-human-attention-controller!
+       ctrl #f 120
+       (list (make-intent-cmd #:source 'macro-sat #:priority 1 #:squad-or-group-id 'base-1
+                              #:unit-tags '(7101) #:ability-id 3666 #:target-kind 'unit
+                              #:target-x 34.0 #:target-y 30.0 #:target-unit-tag 601)
+             (make-intent-cmd #:source 'macro-sat #:priority 1 #:squad-or-group-id 'base-1
+                              #:unit-tags '(7102) #:ability-id 3666 #:target-kind 'unit
+                              #:target-x 34.0 #:target-y 30.0 #:target-unit-tag 601)
+             (make-intent-cmd #:source 'macro-sat #:priority 1 #:squad-or-group-id 'base-1
+                              #:unit-tags '(7103) #:ability-id 3666 #:target-kind 'unit
+                              #:target-x 34.0 #:target-y 30.0 #:target-unit-tag 601)
+             (make-intent-cmd #:source 'macro-sat #:priority 2 #:squad-or-group-id 'base-1
+                              #:unit-tags '(7104 7105) #:ability-id 3666 #:target-kind 'unit
+                              #:target-x 28.0 #:target-y 32.0 #:target-unit-tag 501))))
+    (define wcmds (fairplay-step-result-wire-unit-commands res))
+    (define gas-cmd (findf (lambda (c) (= (fairplay-unit-cmd-target-unit-tag c) 601)) wcmds))
+    (define min-cmd (findf (lambda (c) (= (fairplay-unit-cmd-target-unit-tag c) 501)) wcmds))
+    (check-true (fairplay-unit-cmd? gas-cmd) "Expected coalesced 3-worker gas refill batch admitted")
+    (check-equal? (fairplay-unit-cmd-unit-tags gas-cmd) '(7101 7102 7103))
+    (check-true (fairplay-unit-cmd? min-cmd) "Expected secondary mineral batch admitted in same base visit without 48f self-lockout")
+    (check-equal? (fairplay-unit-cmd-unit-tags min-cmd) '(7104 7105))
+    ;; Subsequent routine `'macro-sat` at frame 140 (< 48f later) IS properly gated by 48f base-sat cooldown!
+    (define res-140
+      (step-human-attention-controller!
+       ctrl #f 140
+       (list (make-intent-cmd #:source 'macro-sat #:priority 2 #:squad-or-group-id 'base-1
+                              #:unit-tags '(7106) #:ability-id 3666 #:target-kind 'unit
+                              #:target-x 28.0 #:target-y 32.0 #:target-unit-tag 502))))
+    (check-null (fairplay-step-result-wire-unit-commands res-140)))
+
+  (test-case "Wave 26 (c): Law 3 active-combat crisis (main-army 0.99) holds >= 75% camera dwell with zero routine tour/sat preemption"
+    (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Zerg)
+                                                  #:initial-cam-x 110.0
+                                                  #:initial-cam-y 110.0))
+    (define fp-battle
+      (build-frame-perception
+       2000
+       (for/list ([i (in-range 12)])
+         (hash 'id (+ 9101 i) 'type 'roach 'x 110.0 'y 110.0 'hp 145 'max-hp 145))
+       (list (hash 'id 9001 'type 'hatchery 'x 32.0 'y 32.0 'build-progress 1.0)
+             (hash 'id 9002 'type 'hatchery 'x 62.0 'y 48.0 'build-progress 1.0)
+             (hash 'id 9003 'type 'hatchery 'x 32.0 'y 76.0 'build-progress 1.0))
+       (for/list ([i (in-range 12)])
+         (hash 'id (+ 9201 i) 'type 'stalker 'x 114.0 'y 112.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80))
+       '()
+       #:race 'Zerg))
+    ;; Bind Hatcheries in CG 4 upfront so unbound-macro-sync is already satisfied
+    (attention-controller-bind-control-group! ctrl 4 '(9001 9002 9003))
+
+    (define total-steps 0)
+    (define army-onscreen-steps 0)
+    (define routine-tour-jumps 0)
+    (define inject-fired? #f)
+    (define recorded '())
+
+    (for ([frame (in-range 2004 2404 4)])
+      (set! total-steps (add1 total-steps))
+      (define combat-bid
+        (list (make-camera-bid #:region-id 'main-army
+                               #:focus-x 110.0
+                               #:focus-y 110.0
+                               #:salience 0.99
+                               #:urgent-crisis? #t
+                               #:min-dwell-loops 24)))
+      ;; Constant P2 routine saturation pressure at base-1/base-2 + one P1 InjectLarva (251) at frame 2020
+      (define sat-its
+        (list (make-intent-cmd #:source 'macro-sat #:priority 2 #:squad-or-group-id 'base-1
+                               #:unit-tags '(9301 9302) #:ability-id 3666 #:target-kind 'unit
+                               #:target-x 32.0 #:target-y 32.0 #:target-unit-tag 9501)
+              (make-intent-cmd #:source 'macro-sat #:priority 2 #:squad-or-group-id 'base-2
+                               #:unit-tags '(9303 9304) #:ability-id 3666 #:target-kind 'unit
+                               #:target-x 62.0 #:target-y 48.0 #:target-unit-tag 9502)))
+      (define inject-its
+        (if (and (>= frame 2020) (not inject-fired?))
+            (list (make-intent-cmd #:source 'macro-ability #:priority 1 #:squad-or-group-id 'base-macro-1
+                                   #:unit-tags '(9401) #:ability-id 251 #:target-kind 'unit
+                                   #:target-x 32.0 #:target-y 32.0 #:target-unit-tag 9001))
+            '()))
+      (define res
+        (step-human-attention-controller!
+         ctrl fp-battle frame (append sat-its inject-its) combat-bid))
+      (set! recorded (cons (cons frame res) recorded))
+      (define fb (fairplay-step-result-feedback res))
+      (when (in-fairplay-viewport? (attention-feedback-cam-x fb)
+                                   (attention-feedback-cam-y fb)
+                                   110.0 110.0)
+        (set! army-onscreen-steps (add1 army-onscreen-steps)))
+      (when (and (fairplay-camera-move? (fairplay-step-result-wire-camera-action res))
+                 (memq (attention-feedback-focused-region-id fb) '(base-1 base-2 base-3)))
+        (set! routine-tour-jumps (add1 routine-tour-jumps)))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands res))])
+        (when (= (fairplay-unit-cmd-ability-id c) 251)
+          (set! inject-fired? #t))))
+
+    (define combat-presence-frac (/ (exact->inexact army-onscreen-steps) (exact->inexact total-steps)))
+    (check-equal? routine-tour-jumps 0 "Routine base tour / P2 saturation must NEVER preempt active 0.99 main-army crisis")
+    (check-true inject-fired? "Emergency P1 per-base InjectLarva glance should fire cleanly after >= 64f combat dwell")
+    (check-true (>= combat-presence-frac 0.75)
+                (format "Expected >= 75%% active combat camera presence, got ~a" combat-presence-frac))
+    ;; Verify FP-7 short-dwell-violations == 0 across the entire combat + emergency-glance trace!
+    (define trace-evs
+      (controller-step-results->trace-events (reverse recorded) #:initial-cam-xy '(110.0 . 110.0)))
+    (define audit
+      (audit-event-trace-fairplay trace-evs 400
+                                  #:initial-cam-xy '(110.0 . 110.0)
+                                  #:combat-army-count 12
+                                  #:strict-bot? #t))
+    (check-true (hash-ref (hash-ref audit 'gates) 'FP7_HUMAN_SPM_AND_FIXATION_DWELL)))
+
+  (test-case "Wave 26 (d): Unexplored-fog MOVE -> BUILD_* with 400M walking escrow + halted Terran CC SMART (1) auto-resume"
+    ;; 1. Unexplored fog (`visibility == 0`) expansion pad at (60.5, 48.5) (`dist = 32t > 7.5t`):
+    ;;    Bot has 430M (enough for 400M CC OR 50M Marines, NOT both!).
+    ;;    Step 1 must emit MOVE (16) toward (60.5, 48.5) while escrowing 400M in `rt-construction-table`
+    ;;    so idle Barracks CANNOT spend the 400M on Marines while the SCV walks; then once fog clears
+    ;;    (`visibility == 2`), SCV automatically issues BUILD_COMMANDCENTER (318)!
+    (define fog-vis-box (box 0))
+    (define mgrids-fog
+      (hasheq 'width 160 'height 160
+              'visibility-ref (lambda (ix iy)
+                                (if (and (>= ix 52) (<= ix 70) (>= iy 40) (<= iy 56))
+                                    (unbox fog-vis-box)
+                                    2))
+              'placement-ref (lambda (_ix _iy) 1)
+              'pathing-ref (lambda (_ix _iy) 1)))
+    (define scvs-22
+      (for/list ([i (in-range 22)])
+        (hash 'id (+ 12101 i) 'type 'scv 'x 30.0 'y (+ 29.0 (* 0.20 i)) 'hp 45 'max-hp 45
+              'order-ability-id 295 'order-target-id 12901)))
+    (define main-cc
+      (hash 'id 12001 'type 'orbital-command 'x 32.5 'y 32.5 'hp 1500 'max-hp 1500 'energy 25
+            'build-progress 1.0 'assigned-harvesters 19 'ideal-harvesters 16
+            'rally-targets (list (hasheq 'x 26.0 'y 32.0 'tag 12901))))
+    (define main-refs-2
+      (list (hash 'id 12005 'type 'refinery 'x 28.5 'y 36.5 'hp 500 'max-hp 500 'build-progress 1.0
+                  'assigned-harvesters 3 'ideal-harvesters 3 'vespene-contents 1800)
+            (hash 'id 12006 'type 'refinery 'x 36.5 'y 28.5 'hp 500 'max-hp 500 'build-progress 1.0
+                  'assigned-harvesters 0 'ideal-harvesters 3 'vespene-contents 1800)))
+    (define idle-rax-3
+      (list (hash 'id 12011 'type 'barracks 'x 37.5 'y 32.5 'hp 1000 'max-hp 1000 'build-progress 1.0 'order-count 0
+                  'add-on-tag 12014)
+            (hash 'id 12014 'type 'barracks-reactor 'x 40.0 'y 32.0 'hp 400 'max-hp 400 'build-progress 1.0)
+            (hash 'id 12012 'type 'barracks 'x 37.5 'y 36.5 'hp 1000 'max-hp 1000 'build-progress 1.0 'order-count 0
+                  'add-on-tag 12015)
+            (hash 'id 12015 'type 'barracks-techlab 'x 40.0 'y 36.0 'hp 400 'max-hp 400 'build-progress 1.0)
+            (hash 'id 12016 'type 'factory 'x 37.5 'y 40.5 'hp 1250 'max-hp 1250 'build-progress 1.0 'order-count 0)
+            (hash 'id 12017 'type 'starport 'x 33.5 'y 40.5 'hp 1300 'max-hp 1300 'build-progress 1.0 'order-count 0)))
+    (define depots-3
+      (list (hash 'id 12021 'type 'supply-depot 'x 28.0 'y 27.0 'hp 400 'max-hp 400 'build-progress 1.0)
+            (hash 'id 12022 'type 'supply-depot 'x 30.0 'y 27.0 'hp 400 'max-hp 400 'build-progress 1.0)
+            (hash 'id 12023 'type 'supply-depot 'x 32.0 'y 27.0 'hp 400 'max-hp 400 'build-progress 1.0)
+            (hash 'id 12024 'type 'supply-depot 'x 34.0 'y 27.0 'hp 400 'max-hp 400 'build-progress 1.0)))
+    (define mps-main
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 12901 i) 'type 'mineral-field 'x 26.0 'y (+ 28.0 i) 'mineral-contents 1500)))
+
+    (define rt-fog (make-live-bot-runtime #:race 'Terran))
+    (define walk-wid #f)
+    (define move-to-fog-emitted? #f)
+    (define marines-trained-during-escrow 0)
+
+    ;; Frames 5600..5700 (`visibility == 0` at natural pad): builder receives MOVE (16) and 400M stays escrowed!
+    (for ([frame (in-range 5600 5704 4)])
+      (define cur-scvs
+        (map (lambda (w)
+               (if (and walk-wid (= (hash-ref w 'id 0) walk-wid))
+                   (hash-set* w 'x 48.0 'y 42.0 'order-ability-id 16)
+                   w))
+             scvs-22))
+      (define r
+        (step-live-bot-runtime!
+         rt-fog
+         (hash 'frame frame
+               'race 'Terran
+               'enemy-race 'Zerg
+               'minerals 420
+               'gas 0
+               'supply-used 22
+               'supply-cap 47
+               'mineral-harvesters 19
+               'gas-harvesters 3
+               'researched-upgrades '(stimpack combat-shield)
+               'base-x 32.5 'base-y 32.5
+               'natural-x 60.5 'natural-y 48.5
+               'third-x 92.5 'third-y 48.5
+               'enemy-x 128.5 'enemy-y 128.5
+               'expansion-candidates (list (cons 60.5 48.5) (cons 92.5 48.5))
+               'map-grids mgrids-fog
+               'ally-buildings (append (list main-cc) main-refs-2 idle-rax-3 depots-3)
+               'ally-units cur-scvs
+               'mineral-patches mps-main)))
+      (define wcmds (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))
+      (for ([c (in-list wcmds)])
+        (define aid (fairplay-unit-cmd-ability-id c))
+        ;; Must NOT emit BUILD_COMMANDCENTER (318) while target cell is unexplored (`visibility == 0`)!
+        (check-false (= aid 318) "Must not emit BUILD_COMMANDCENTER (318) into visibility == 0 fog")
+        (when (and (= aid 16)
+                   (<= (fairplay-dist2d (fairplay-unit-cmd-target-x c)
+                                        (fairplay-unit-cmd-target-y c)
+                                        60.5 48.5)
+                       6.0))
+          (set! move-to-fog-emitted? #t)
+          (set! walk-wid (car (fairplay-unit-cmd-unit-tags c))))
+        (when (and walk-wid (= aid 560))
+          (set! marines-trained-during-escrow
+                (+ marines-trained-during-escrow (length (fairplay-unit-cmd-unit-tags c)))))))
+
+    (check-true move-to-fog-emitted? "Expected MOVE (16) walk-to-reveal command toward unexplored expansion pad")
+    ;; With 420M - 400M CC escrow = 20M (< 50M Marine cost!), ZERO Marines may steal the 400M CC escrow!
+    (check-equal? marines-trained-during-escrow 0
+                  "400M walking-builder escrow must prevent Marines (50M) from robbing the expansion")
+
+    ;; Now reveal fog (`visibility := 2`) as builder approaches (54.0, 46.0) -> BUILD_COMMANDCENTER (318) fires!
+    (set-box! fog-vis-box 2)
+    (define build-cc-emitted? #f)
+    (for ([frame (in-range 5704 5800 4)] #:unless build-cc-emitted?)
+      (define cur-scvs
+        (map (lambda (w)
+               (if (and walk-wid (= (hash-ref w 'id 0) walk-wid))
+                   (hash-set* w 'x 54.0 'y 46.0 'order-ability-id 16)
+                   w))
+             scvs-22))
+      (define r
+        (step-live-bot-runtime!
+         rt-fog
+         (hash 'frame frame
+               'race 'Terran
+               'enemy-race 'Zerg
+               'minerals 420
+               'gas 0
+               'supply-used 22
+               'supply-cap 47
+               'mineral-harvesters 19
+               'gas-harvesters 3
+               'researched-upgrades '(stimpack combat-shield)
+               'base-x 32.5 'base-y 32.5
+               'natural-x 60.5 'natural-y 48.5
+               'third-x 92.5 'third-y 48.5
+               'enemy-x 128.5 'enemy-y 128.5
+               'expansion-candidates (list (cons 60.5 48.5) (cons 92.5 48.5))
+               'map-grids mgrids-fog
+               'ally-buildings (append (list main-cc) main-refs-2 idle-rax-3 depots-3)
+               'ally-units cur-scvs
+               'mineral-patches mps-main)))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
+        (when (= (fairplay-unit-cmd-ability-id c) 318)
+          (set! build-cc-emitted? #t))))
+    (check-true build-cc-emitted? "Expected BUILD_COMMANDCENTER (318) once fog at pad transitions to visible")
+
+    ;; 2. Halted incomplete Terran CC (`'halted #t`, `build-progress 0.55`) automatically dispatches
+    ;;    nearest free safe SCV via SMART (1) targeting `b.id`!
+    (define rt-halt (make-live-bot-runtime #:race 'Terran))
+    (define halted-cc
+      (hash 'id 12555 'type 'command-center 'x 36.5 'y 34.5 'hp 850 'max-hp 1500 'hp-pct 0.57
+            'build-progress 0.55 'halted #t 'rally-targets '()))
+    (define smart-resume-emitted? #f)
+    (for ([frame (in-range 1000 1080 4)] #:unless smart-resume-emitted?)
+      (define r-h
+        (step-live-bot-runtime!
+         rt-halt
+         (hash 'frame frame
+               'race 'Terran
+               'enemy-race 'Protoss
+               'minerals 100
+               'gas 0
+               'supply-used 18
+               'supply-cap 39
+               'mineral-harvesters 18
+               'gas-harvesters 0
+               'base-x 32.5 'base-y 32.5
+               'natural-x 60.5 'natural-y 48.5
+               'ally-buildings (append (list main-cc halted-cc) depots-3)
+               'ally-units scvs-22
+               'mineral-patches mps-main)))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r-h 'fairplay-step-result)))])
+        (when (and (= (fairplay-unit-cmd-ability-id c) 1)
+                   (eq? (fairplay-unit-cmd-target-kind c) 'unit)
+                   (= (fairplay-unit-cmd-target-unit-tag c) 12555))
+          (set! smart-resume-emitted? #t))))
+    (check-true smart-resume-emitted? "Expected SMART (1) targeting halted CC 12555 to auto-resume construction"))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

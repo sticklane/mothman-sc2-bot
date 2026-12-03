@@ -39,7 +39,10 @@
          OVERDUE-WARP-WAIT-LOOPS
          OVERDUE-MACRO-WAIT-LOOPS
          OVERDUE-MACRO-GLANCE-DWELL-LOOPS
-         OVERDUE-MACRO-MAX-SPM)
+         OVERDUE-MACRO-MAX-SPM
+         ACTIVE-COMBAT-GLANCE-ALLOW-LOOPS
+         ACTIVE-COMBAT-ROUTINE-SALIENCE-CAP
+         EMERGENCY-CRISIS-GLANCE-DWELL-LOOPS)
 
 (define BASE-TOUR-INTERVAL-LOOPS 96) ; pro-data: ~4.3s periodic human base macro glance cadence
 (define BASE-TOUR-BASE-SALIENCE 0.36) ; governor-param: baseline salience for due macro base tour
@@ -48,11 +51,16 @@
 (define OVERDUE-WARP-WAIT-LOOPS 60) ; pro-data: ~2.7s max off-screen Protoss Warp-In wait before Pylon glance
 (define OVERDUE-MACRO-WAIT-LOOPS 80) ; pro-data: ~3.6s max off-screen macro/saturation wait before home glance
 (define OVERDUE-MACRO-GLANCE-DWELL-LOOPS 18) ; pro-data: 0.80s brief human macro/saturation glance dwell
-(define OVERDUE-MACRO-GLANCE-CD-LOOPS 80) ; governor-param: ~3.6s min interval between crisis-interrupting macro glances
+(define OVERDUE-MACRO-GLANCE-CD-LOOPS 80) ; governor-param: ~3.6s min interval between routine macro glances
 (define OVERDUE-MACRO-MAX-SPM 36.0) ; governor-param: require <= 36.0 rolling SPM headroom for macro glance
 (define OVERDUE-MACRO-SALIENCE-FLOOR 1.08) ; governor-param: beats on-screen P0/P1 distant army + 0.08 hysteresis
 (define HOME-DEFENSE-ACTIVE-SALIENCE 0.75) ; governor-param: active on-screen home-defense salience floor
 (define HOME-DEFENSE-GLANCE-ALLOW-LOOPS 48) ; pro-data: 2.14s active home-defense dwell before brief Warp/Build glance
+(define ACTIVE-COMBAT-GLANCE-ALLOW-LOOPS 64) ; pro-data: 2.85s (64f) active main-army battle dwell before emergency glance (75-85% battle camera presence)
+(define ACTIVE-COMBAT-GLANCE-CD-LOOPS 64) ; pro-data: >=2.85s (64f) minimum cooldown between emergency glances during decisive combat
+(define ACTIVE-COMBAT-ROUTINE-SALIENCE-CAP 0.88) ; governor-param: <=0.88 salience ceiling for routine base tour / P2 saturation during active combat
+(define EMERGENCY-CRISIS-GLANCE-DWELL-LOOPS 12) ; pro-data: 12f (0.54s) emergency P0 build/warp/inject glance request dwell
+(define FAIRPLAY-MIN-SACCADE-DWELL-LOOPS 16) ; physics: FP-7 hard floor (>=16f between >=12.0t camera jumps so short-dwell-violations == 0)
 (define PERIMETER-WATCH-MIN-FRAME 5376) ; pro-data: >= 4.0m match duration before 1-base perimeter scout checks
 (define PERIMETER-WATCH-INTERVAL-LOOPS 160) ; pro-data: ~7.1s (~8.4 SPM) routine 1-base perimeter check interval
 (define PERIMETER-WATCH-FORCE-LOOPS 224) ; governor-param: ~10.0s max 0-jump siege lock before brief perimeter glance
@@ -67,16 +75,30 @@
 (define LOCAL-PAN-MIN-DIST 4.5) ; physics: ignore sub-4.5t jitter when target is already centered
 (define SWITCH-HYSTERESIS-MARGIN 0.08) ; governor-param: salience margin required to leave active screen
 
+(define (base-macro-region? reg)
+  (and (symbol? reg)
+       (or (eq? reg 'base-macro)
+           (let ([s (symbol->string reg)])
+             (and (>= (string-length s) 11) ; governor-param: "base-macro-" prefix length
+                  (string=? (substring s 0 11) "base-macro-")))))) ; governor-param: per-base macro region prefix
+
 (define (home-macro-or-base-region? reg)
   (and (symbol? reg)
        (or (memq reg '(base-warp base-expand base-build base-build-gas remote-build
                        base-macro cg-macro-prod unbound-macro-sync))
+           (base-macro-region? reg)
            (let ([s (symbol->string reg)])
              (and (>= (string-length s) 5) ; governor-param: "base-" region prefix length
-                  (string=? (substring s 0 5) "base-"))))))
+                  (string=? (substring s 0 5) "base-")))))) ; governor-param: per-base region prefix
 
 (define (urgent-infra-or-warp-region? reg)
   (and (memq reg '(base-warp base-expand base-build base-build-gas remote-build)) #t))
+
+(define (emergency-combat-glance-region? reg)
+  (or (urgent-infra-or-warp-region? reg)
+      (eq? reg 'unbound-macro-sync)
+      (base-macro-region? reg)
+      (eq? reg 'perimeter-watch)))
 
 (struct camera-scheduler
   (cam-x
@@ -282,20 +304,37 @@
                                       (camera-bid-focus-y b))
                (or (camera-bid-urgent-crisis? b)
                    (>= (camera-bid-salience b) HOME-DEFENSE-ACTIVE-SALIENCE))))))
+  (define active-army-crisis?
+    (for/or ([b (in-list bids)])
+      (and (eq? (camera-bid-region-id b) 'main-army)
+           (camera-bid-urgent-crisis? b)
+           (in-fairplay-viewport? cx0 cy0
+                                  (camera-bid-focus-x b)
+                                  (camera-bid-focus-y b)))))
+  (define active-combat-crisis?
+    (or defending-home-crisis? active-army-crisis?))
   (cond
-    [defending-home-crisis?
-     (when (< (camera-scheduler-home-defense-since-frame sched) 0)
+    [active-combat-crisis?
+     (when (< (camera-scheduler-home-defense-since-frame sched) 0) ; governor-param: -1 inactive combat timer sentinel
        (set-camera-scheduler-home-defense-since-frame! sched frame))]
     [else
-     (set-camera-scheduler-home-defense-since-frame! sched -1)])
-  (define hd-elapsed
-    (if (and defending-home-crisis? (>= (camera-scheduler-home-defense-since-frame sched) 0))
-        (max 0 (- frame (camera-scheduler-home-defense-since-frame sched)))
-        0))
+     (set-camera-scheduler-home-defense-since-frame! sched -1)]) ; governor-param: -1 inactive combat timer sentinel
+  (define combat-elapsed
+    (if (and active-combat-crisis? (>= (camera-scheduler-home-defense-since-frame sched) 0)) ; governor-param: nonnegative active timer
+        (max 0 (- frame (camera-scheduler-home-defense-since-frame sched))) ; physics: nonnegative elapsed combat frames
+        0)) ; physics: 0 elapsed combat frames when inactive
+  (define req-combat-dwell
+    (if active-army-crisis?
+        ACTIVE-COMBAT-GLANCE-ALLOW-LOOPS
+        HOME-DEFENSE-GLANCE-ALLOW-LOOPS))
+  (define req-glance-cd
+    (if active-combat-crisis?
+        ACTIVE-COMBAT-GLANCE-CD-LOOPS
+        OVERDUE-MACRO-GLANCE-CD-LOOPS))
   (define glance-cd-ready?
     (and (<= spm-now OVERDUE-MACRO-MAX-SPM)
          (>= (- frame (camera-scheduler-last-macro-glance-frame sched))
-             OVERDUE-MACRO-GLANCE-CD-LOOPS)))
+             req-glance-cd)))
   (define eff-last-jump
     (max (camera-scheduler-last-jump-frame sched)
          (camera-scheduler-continuous-since-frame sched)))
@@ -338,49 +377,64 @@
         [(eq? reg 'unbound-macro-sync) OVERDUE-UNBOUND-SYNC-WAIT-LOOPS]
         [(eq? reg 'base-warp) OVERDUE-WARP-WAIT-LOOPS]
         [else OVERDUE-MACRO-WAIT-LOOPS]))
-    (define hd-permits-reg?
-      (or (not defending-home-crisis?)
-          (and (>= hd-elapsed HOME-DEFENSE-GLANCE-ALLOW-LOOPS)
-               (or (urgent-infra-or-warp-region? reg)
-                   (eq? reg 'perimeter-watch)))))
+    (define combat-permits-reg?
+      (or (not active-combat-crisis?)
+          (and (>= combat-elapsed req-combat-dwell)
+               (emergency-combat-glance-region? reg))))
+    (define suppressed-by-active-combat?
+      (and active-combat-crisis?
+           (not onscreen?)
+           (or (home-macro-or-base-region? reg)
+               (eq? reg 'perimeter-watch))
+           (not (and combat-permits-reg? glance-cd-ready?))))
     (define force-perim-watch?
       (and (eq? reg 'perimeter-watch)
            (not onscreen?)
            glance-cd-ready?
-           hd-permits-reg?
+           combat-permits-reg?
            (>= dt-no-jump PERIMETER-WATCH-FORCE-LOOPS)
            (< spm-now PERIMETER-WATCH-MAX-SPM)))
     (define overdue-macro?
       (or force-perim-watch?
           (and (not onscreen?)
                glance-cd-ready?
-               hd-permits-reg?
-               (not (camera-bid-urgent-crisis? b))
+               combat-permits-reg?
                (home-macro-or-base-region? reg)
                (or (>= wait-loops req-wait-loops)
-                   (and (not defending-home-crisis?)
+                   (and (camera-bid-urgent-crisis? b)
+                        (emergency-combat-glance-region? reg)
+                        (>= wait-loops (if active-combat-crisis? req-combat-dwell OVERDUE-BUILD-WAIT-LOOPS)))
+                   (and (not active-combat-crisis?)
                         (not has-unbound-sync?)
                         (>= unvisited-loops BASE-TOUR-INTERVAL-LOOPS))))))
     (define raw-sal (+ (camera-bid-salience b) age-boost))
     (define eff-sal
-      (if overdue-macro?
-          (max raw-sal
-               (+ OVERDUE-MACRO-SALIENCE-FLOOR
-                  (* 0.15 (camera-bid-salience b)) ; governor-param: preserve P1 warp/expand > P2 sat > tour ordering
-                  (min 0.08 (* 0.0005 (exact->inexact (max 0 (- eff-wait-loops req-wait-loops))))))) ; governor-param: tie-break oldest overdue base
-          raw-sal))
+      (cond
+        [overdue-macro?
+         (max raw-sal
+              (+ OVERDUE-MACRO-SALIENCE-FLOOR
+                 (* 0.15 (camera-bid-salience b)) ; governor-param: preserve P0/P1 warp/expand/macro > P2 sat > tour ordering
+                 (min 0.08 (* 0.0005 (exact->inexact (max 0 (- eff-wait-loops req-wait-loops)))))))] ; governor-param: tie-break oldest overdue base
+        [suppressed-by-active-combat?
+         (min ACTIVE-COMBAT-ROUTINE-SALIENCE-CAP raw-sal)]
+        [else raw-sal]))
     (define eff-crisis?
-      (or (camera-bid-urgent-crisis? b) overdue-macro?))
+      (if suppressed-by-active-combat?
+          #f
+          (or (camera-bid-urgent-crisis? b) overdue-macro?)))
     (define eff-dwell
       (cond
         [force-perim-watch? PERIMETER-WATCH-DWELL-LOOPS]
+        [(and overdue-macro? active-combat-crisis?)
+         (max EMERGENCY-CRISIS-GLANCE-DWELL-LOOPS
+              OVERDUE-MACRO-GLANCE-DWELL-LOOPS)]
         [overdue-macro? OVERDUE-MACRO-GLANCE-DWELL-LOOPS]
         [else (camera-bid-min-dwell-loops b)]))
     (define eff-bid
       (camera-bid reg bx by eff-sal eff-crisis? eff-dwell))
     (define prev (hash-ref by-reg reg #f))
     (define prev-overdue? (hash-ref overdue-regs reg #f))
-    (define cur-overdue? (and overdue-macro? (not (camera-bid-urgent-crisis? b))))
+    (define cur-overdue? (and overdue-macro? #t))
     (define replace-prev?
       (cond
         [(not prev) #t]
@@ -522,23 +576,27 @@
              (define is-macro-glance?
                (hash-ref overdue-regs (camera-bid-region-id best-overall) #f))
              (define req-dwell
-               (cond
-                 [(or is-macro-glance?
-                      (eq? (camera-bid-region-id best-overall) 'unbound-macro-sync))
-                  (max (fairplay-profile-min-crisis-dwell-loops profile)
-                       (camera-bid-min-dwell-loops best-overall))]
-                 [(and (not routine-dwell-done?) crisis-override-ok?)
-                  (max (fairplay-profile-min-crisis-dwell-loops profile)
-                       (camera-bid-min-dwell-loops best-overall))]
-                 [else
-                  (max (fairplay-profile-min-routine-dwell-loops profile)
-                       (camera-bid-min-dwell-loops best-overall))]))
+               (max FAIRPLAY-MIN-SACCADE-DWELL-LOOPS
+                    (cond
+                      [(or is-macro-glance?
+                           (eq? (camera-bid-region-id best-overall) 'unbound-macro-sync)
+                           (base-macro-region? (camera-bid-region-id best-overall)))
+                       (max (fairplay-profile-min-crisis-dwell-loops profile)
+                            (camera-bid-min-dwell-loops best-overall))]
+                      [(and (not routine-dwell-done?) crisis-override-ok?)
+                       (max (fairplay-profile-min-crisis-dwell-loops profile)
+                            (camera-bid-min-dwell-loops best-overall))]
+                      [else
+                       (max (fairplay-profile-min-routine-dwell-loops profile)
+                            (camera-bid-min-dwell-loops best-overall))])))
              (set-camera-scheduler-cam-x! sched bx)
              (set-camera-scheduler-cam-y! sched by)
              (set-camera-scheduler-focused-region-id! sched (camera-bid-region-id best-overall))
-             (if (eq? (camera-bid-region-id best-overall) 'home-defense)
+             (if (or (eq? (camera-bid-region-id best-overall) 'home-defense)
+                     (and (eq? (camera-bid-region-id best-overall) 'main-army)
+                          (camera-bid-urgent-crisis? best-overall)))
                  (set-camera-scheduler-home-defense-since-frame! sched frame)
-                 (set-camera-scheduler-home-defense-since-frame! sched -1))
+                 (set-camera-scheduler-home-defense-since-frame! sched -1)) ; governor-param: -1 inactive combat timer sentinel
              (set-camera-scheduler-last-jump-frame! sched frame)
              (set-camera-scheduler-dwell-until-frame! sched (+ frame req-dwell))
              (when is-macro-glance?

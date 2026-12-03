@@ -223,6 +223,10 @@
  SC2-LAST-TUMOR-RPC-LOOP
  SC2-ZERG-TH-MORPH-RESERVE-LOOP
  SC2-WARPGATE-LAST-LOOP
+ SC2-WARPGATE-COOLDOWN-UNTIL
+ SC2-WARPGATE-WARP-START-LOOP
+ SC2-WARPGATE-HARD-CD-UNTIL
+ SC2-WARPGATE-PREV-LIVE-READY
  SC2-PROTOSS-POWER-PLACEMENT-FAIL-LOOP
  SC2-GAS-PULL-HYSTERESIS-LATCH
  SC2-HEAVY-WORKER-RUSH-LATCH
@@ -2070,7 +2074,8 @@
    shield-upgrade-level
    passengers
    cargo-space-taken
-   cargo-space-max)
+   cargo-space-max
+   rally-targets)
   #:constructor-name raw-sc2-unit
   #:transparent)
 
@@ -2088,7 +2093,7 @@
                    is-hallucination is-powered is-active orders add-on-tag buff-ids
                    assigned-harvesters ideal-harvesters weapon-cooldown engaged-target-tag
                    attack-upgrade-level armor-upgrade-level shield-upgrade-level
-                   '() 0 0)]
+                   '() 0 0 '())] ; physics: default empty cargo and rally_targets
     [(display-type alliance tag unit-type owner pos facing radius build-progress
       cloak is-selected is-on-screen is-blip health health-max shield shield-max
       energy energy-max mineral-contents vespene-contents is-flying is-burrowed
@@ -2102,7 +2107,21 @@
                    is-hallucination is-powered is-active orders add-on-tag buff-ids
                    assigned-harvesters ideal-harvesters weapon-cooldown engaged-target-tag
                    attack-upgrade-level armor-upgrade-level shield-upgrade-level
-                   passengers cargo-space-taken cargo-space-max)]))
+                   passengers cargo-space-taken cargo-space-max '())]
+    [(display-type alliance tag unit-type owner pos facing radius build-progress
+      cloak is-selected is-on-screen is-blip health health-max shield shield-max
+      energy energy-max mineral-contents vespene-contents is-flying is-burrowed
+      is-hallucination is-powered is-active orders add-on-tag buff-ids
+      assigned-harvesters ideal-harvesters weapon-cooldown engaged-target-tag
+      attack-upgrade-level armor-upgrade-level shield-upgrade-level
+      passengers cargo-space-taken cargo-space-max rally-targets)
+     (raw-sc2-unit display-type alliance tag unit-type owner pos facing radius build-progress
+                   cloak is-selected is-on-screen is-blip health health-max shield shield-max
+                   energy energy-max mineral-contents vespene-contents is-flying is-burrowed
+                   is-hallucination is-powered is-active orders add-on-tag buff-ids
+                   assigned-harvesters ideal-harvesters weapon-cooldown engaged-target-tag
+                   attack-upgrade-level armor-upgrade-level shield-upgrade-level
+                   passengers cargo-space-taken cargo-space-max rally-targets)]))
 
 (begin-for-syntax
   (struct sc2-unit-tx (info)
@@ -3011,6 +3030,35 @@
                       (or f-energy 0.0)
                       (or f-energy-max 0.0)))
 
+(define (decode-rally-target-bytes bstr [start 0] [end (bytes-length bstr)])
+  (define f-pt #f)
+  (define f-tag #f)
+  (let loop ([pos start])
+    (when (< pos end)
+      (define-values (tag next-pos) (decode-varint bstr pos))
+      (define field-num (arithmetic-shift tag -3)) ; physics: protobuf field number shift
+      (define wire-type (bitwise-and tag #x07)) ; physics: protobuf 3-bit wire type mask
+      (case wire-type
+        [(0)
+         (define-values (v pos2) (decode-varint bstr next-pos))
+         (when (and (= field-num 2) (not f-tag)) ; physics: raw.proto RallyTarget.tag = 2
+           (set! f-tag v))
+         (loop pos2)]
+        [(2)
+         (define-values (len pos-len) (decode-varint bstr next-pos))
+         (define pos2 (+ pos-len len))
+         (when (> pos2 end)
+           (error 'decode-protobuf-message "Truncated length-delimited RallyTarget field ~a" field-num))
+         (when (and (= field-num 1) (not f-pt)) ; physics: raw.proto RallyTarget.point = 1
+           (set! f-pt (decode-point3d-bytes bstr pos-len pos2)))
+         (loop pos2)]
+        [else
+         (loop (skip-protobuf-wire-value bstr wire-type next-pos end))])))
+  (define pt (or f-pt (sc2-point3d 0.0 0.0 0.0))) ; physics: origin default when omitted
+  (hasheq 'x (sc2-point3d-x pt)
+          'y (sc2-point3d-y pt)
+          'tag (or f-tag 0))) ; physics: 0 when point-only rally target
+
 (define (decode-unit-bytes bstr [start 0] [end (bytes-length bstr)])
   (define f-display-type #f)
   (define f-alliance #f)
@@ -3051,6 +3099,7 @@
   (define f-attack-upgrade-level #f)
   (define f-armor-upgrade-level #f)
   (define f-shield-upgrade-level #f)
+  (define rev-rally-targets '())
   (let loop ([pos start])
     (when (< pos end)
       (define-values (tag next-pos) (decode-varint bstr pos))
@@ -3105,7 +3154,9 @@
               (when (< p pos2)
                 (define-values (bv next-p) (decode-varint bstr p))
                 (set! rev-buff-ids (cons bv rev-buff-ids))
-                (p-loop next-p)))])
+                (p-loop next-p)))]
+           [(45) ; physics: raw.proto Unit.rally_targets = 45
+            (set! rev-rally-targets (cons (decode-rally-target-bytes bstr pos-len pos2) rev-rally-targets))])
          (loop pos2)]
         [(5)
          (define pos2 (+ next-pos 4))
@@ -3164,7 +3215,8 @@
    (or f-shield-upgrade-level 0)
    (if (null? rev-passengers) '() (reverse rev-passengers))
    (or f-cargo-space-taken 0)
-   (or f-cargo-space-max 0)))
+   (or f-cargo-space-max 0)
+   (if (null? rev-rally-targets) '() (reverse rev-rally-targets))))
 
 (define (decode-effect-bytes bstr)
   (define fields (decode-protobuf-message bstr))
@@ -5008,8 +5060,16 @@
 (define SC2-WARPGATE-WARP-START-LOOP (make-hasheqv))
 (define SC2-WARPGATE-HARD-CD-UNTIL (make-hasheqv))
 (define SC2-WARPGATE-PREV-LIVE-READY (box 0))
+(define SC2-WARPGATE-CHRONO-TAGS (mutable-seteqv))
 (define SC2-LAST-SCAN-REQUEST-LOOP (box -9999))
-(define SC2-WARP-IN-ABILITY-IDS '(1413 1414 1416 1417 1418 1419))
+(define SC2-WARP-IN-ABILITY-IDS '(1413 1414 1416 1417 1418 1419)) ; physics: SC2 WarpGate warp-in AbilityIds
+
+(define (warpgate-ability-base-cd-loops ab-id)
+  (case ab-id
+    [(1413 1419) 627] ; physics: 28s conservative WarpGate cooldown ceiling (live warp_gate_count unlocks early at 20s / 448f)
+    [(1414 1418) 515] ; physics: 23s LotV Stalker/Sentry WarpGate cooldown at 22.4 fps
+    [(1416 1417) 717] ; physics: 32s LotV High/Dark Templar WarpGate cooldown at 22.4 fps
+    [else        515])) ; physics: 23s default LotV WarpGate cooldown at 22.4 fps
 ;; W11-P0-3-wire: Reconcile client-side WarpGate cooldown estimates against SC2 `action-errors`
 ;; (rejected warp-ins must NEVER lock out a WarpGate for 23s!) and live `player_common.warp_gate_count`
 ;; (ground-truth off-cooldown WarpGate count, accounting for Chronoboost or governor drops).
@@ -5493,8 +5553,144 @@
 ;; protection, and minimax rollouts consume consistent seconds.
 (define (sc2-weapon-cooldown-loops->seconds raw-cd)
   (if (and (real? raw-cd) (not (nan? raw-cd)) (not (infinite? raw-cd)))
-      (/ (max 0.0 (exact->inexact raw-cd)) SC2-FASTER-FPS)
-      0.0))
+      (/ (max 0.0 (exact->inexact raw-cd)) SC2-FASTER-FPS) ; physics: raw.proto weapon_cooldown loops -> Faster seconds
+      0.0)) ; physics: zero cooldown default
+
+(define (sc2-weapon-cooldown-raw-frames raw-cd)
+  (if (and (real? raw-cd) (not (nan? raw-cd)) (not (infinite? raw-cd)))
+      (max 0.0 (exact->inexact raw-cd)) ; physics: exact raw.proto weapon_cooldown frame count
+      0.0)) ; physics: zero frame cooldown default
+
+(define (sc2-unit-order->runtime-hash o)
+  (define o-aid (sc2-unit-order-ability-id o))
+  (define o-ab (sc2-id->ability-symbol o-aid #f))
+  (define o-pos (sc2-unit-order-target-pos o))
+  (define ox (and (any-point? o-pos) (any-point-x o-pos)))
+  (define oy (and (any-point? o-pos) (any-point-y o-pos)))
+  (define o-tid (sc2-unit-order-target-unit-tag o))
+  (define o-prog (sc2-unit-order-progress o))
+  (hasheq 'ability-id o-aid
+          'ability_id o-aid
+          'ability o-ab
+          'ability-sym o-ab
+          'target-id o-tid
+          'target_tag o-tid
+          'target-tag o-tid
+          'target-unit-tag o-tid
+          'target-x ox
+          'target-y oy
+          'target_x ox
+          'target_y oy
+          'tx ox
+          'ty oy
+          'progress o-prog))
+
+(define (normalize-rally-target-entry rt)
+  (cond
+    [(and (hash? rt) (real? (hash-ref rt 'x #f)) (real? (hash-ref rt 'y #f)))
+     (define rtag (hash-ref rt 'tag 0)) ; physics: 0 when point-only rally target
+     (hasheq 'x (exact->inexact (hash-ref rt 'x))
+             'y (exact->inexact (hash-ref rt 'y))
+             'tag (if (and (exact-integer? rtag) (>= rtag 0)) rtag 0))] ; physics: nonnegative unit tag
+    [(any-point? rt)
+     (hasheq 'x (exact->inexact (any-point-x rt))
+             'y (exact->inexact (any-point-y rt))
+             'tag 0)] ; physics: point-only rally target
+    [else #f]))
+
+(define (sc2-action-error-is-refusal? res)
+  (and (exact-integer? res)
+       (or (<= 9 res 14) ; physics: error.proto NotEnoughMinerals..FoodUsageImpossible (9..14)
+           (= res 35) ; physics: error.proto CantSpend = 35
+           (<= 40 res 64) ; physics: error.proto BuildTechRequirementsNotMet..BuildingIsUnderConstruction (40..64)
+           (= res 69) ; physics: error.proto CantWarpInUnitsThere = 69
+           (= res 84) ; physics: error.proto MustTargetVisibleLocation = 84
+           (= res 85) ; physics: error.proto MustTargetWalkableLocation = 85
+           (= res 89)))) ; physics: error.proto MustTargetResources = 89
+
+(define (sc2-action-error->refusal-sym ae self-by-tag)
+  (define ab (hash-ref ae 'ability-id 0)) ; physics: default unset ability_id
+  (define utag (hash-ref ae 'unit-tag 0)) ; physics: default unset unit_tag
+  (define act-u (and (exact-integer? utag) (> utag 0) (hash-ref self-by-tag utag #f))) ; physics: positive SC2 unit tag
+  (cond
+    [(= ab 421) 'barracks-techlab] ; physics: BUILD_BARRACKSTECHLAB = 421
+    [(= ab 422) 'barracks-reactor] ; physics: BUILD_BARRACKSREACTOR = 422
+    [(= ab 454) 'factory-techlab] ; physics: BUILD_FACTORYTECHLAB = 454
+    [(= ab 455) 'factory-reactor] ; physics: BUILD_FACTORYREACTOR = 455
+    [(= ab 487) 'starport-techlab] ; physics: BUILD_STARPORTTECHLAB = 487
+    [(= ab 488) 'starport-reactor] ; physics: BUILD_STARPORTREACTOR = 488
+    [(= ab 3682) ; physics: BUILD_TECHLAB = 3682
+     (case (and act-u (sc2-canonical-structure-sym (sc2-id->unit-symbol (sc2-unit-unit-type act-u))))
+       [(barracks) 'barracks-techlab]
+       [(factory) 'factory-techlab]
+       [(starport) 'starport-techlab]
+       [else 'tech-lab])]
+    [(= ab 3683) ; physics: BUILD_REACTOR = 3683
+     (case (and act-u (sc2-canonical-structure-sym (sc2-id->unit-symbol (sc2-unit-unit-type act-u))))
+       [(barracks) 'barracks-reactor]
+       [(factory) 'factory-reactor]
+       [(starport) 'starport-reactor]
+       [else 'reactor])]
+    [(sc2-build-ability-id->struct-sym ab) => values]
+    [(= ab 1216) 'lair] ; physics: MORPH_LAIR = 1216
+    [(= ab 1218) 'hive] ; physics: MORPH_HIVE = 1218
+    [(= ab 1220) 'greater-spire] ; physics: MORPH_GREATERSPIRE = 1220
+    [(or (= ab 2112) (= ab 1163)) 'lurker-den] ; physics: MORPH/BUILD_LURKERDEN = 2112/1163
+    [(= ab 1516) 'orbital-command] ; physics: MORPH_ORBITALCOMMAND = 1516
+    [(= ab 1450) 'planetary-fortress] ; physics: MORPH_PLANETARYFORTRESS = 1450
+    [(= ab 1518) 'warp-gate] ; physics: MORPH_WARPGATE = 1518
+    [(or (= ab 1694) (= ab 1733)) 'creep-tumor] ; physics: BUILD_CREEPTUMOR = 1694/1733
+    [else
+     (define ab-sym (sc2-id->ability-symbol ab #f))
+     (define s (and ab-sym (symbol->string ab-sym)))
+     (cond
+       [(not s) #f]
+       [(string-prefix? s "warp-in-") (string->symbol (substring s 8))] ; physics: 8-char "warp-in-" prefix
+       [(string-prefix? s "train-") (string->symbol (substring s 6))] ; physics: 6-char "train-" prefix
+       [(string-prefix? s "morph-") (string->symbol (substring s 6))] ; physics: 6-char "morph-" prefix
+       [(string-prefix? s "research-") (string->symbol (substring s 9))] ; physics: 9-char "research-" prefix
+       [else ab-sym])]))
+
+(define SC2-TERRAN-BUILDABLE-NON-MORPH-SYMS
+  '(command-center supply-depot refinery barracks factory starport
+    engineering-bay armory bunker missile-turret sensor-tower ghost-academy fusion-core))
+
+(define (terran-scv-actively-constructing-bldg? w b bx by canon-bsym live-resource-units)
+  (and (= (sc2-unit-unit-type w) 45) ; physics: UnitTypeId.SCV = 45
+       (pair? (sc2-unit-orders w))
+       (let* ([ord0 (first (sc2-unit-orders w))]
+              [oab (sc2-unit-order-ability-id ord0)]
+              [otag (sc2-unit-order-target-unit-tag ord0)]
+              [opos (sc2-unit-order-target-pos ord0)]
+              [btag (sc2-unit-tag b)])
+         (define-values (hw hh) (sc2-structure-half-dims canon-bsym))
+         (define reach-rad (+ (max hw hh) 2.5)) ; physics: footprint half-extent plus SCV construction/approach reach
+         (cond
+           [(or (and (>= oab 318) (<= oab 333)) ; physics: Terran BUILD_COMMANDCENTER..BUILD_FUSIONCORE (318..333)
+                (let ([ord-bsym (sc2-build-ability-id->struct-sym oab)])
+                  (and ord-bsym (sc2-structure-matches-target? canon-bsym ord-bsym))))
+            (define ord-bsym (sc2-build-ability-id->struct-sym oab))
+            (and (or (not ord-bsym) (sc2-structure-matches-target? canon-bsym ord-bsym))
+                 (cond
+                   [(and (> otag 0) (= otag btag)) #t] ; physics: order directly targets incomplete structure tag
+                   [(any-point? opos)
+                    (<= (pt-dist (any-point-x opos) (any-point-y opos) bx by) reach-rad)]
+                   [(> otag 0) ; physics: e.g. BUILD_REFINERY (320) targeting underlying geyser unit tag
+                    (ormap (lambda (ru)
+                             (and (= (sc2-unit-tag ru) otag)
+                                  (let ([rp (sc2-unit-pos ru)])
+                                    (<= (pt-dist (sc2-point3d-x rp) (sc2-point3d-y rp) bx by) 2.5)))) ; physics: 3x3 geyser pad match
+                           live-resource-units)]
+                   [else
+                    (define wp (sc2-unit-pos w))
+                    (<= (pt-dist (sc2-point3d-x wp) (sc2-point3d-y wp) bx by) reach-rad)]))]
+           [(= oab 1) ; physics: SMART = 1 (right-click resume on halted Terran structure)
+            (or (and (> otag 0) (= otag btag)) ; physics: SMART directly targeting b.tag
+                (and (= otag 0)
+                     (any-point? opos)
+                     (<= (abs (- (any-point-x opos) bx)) (+ hw 0.5)) ; physics: SMART within structure X footprint
+                     (<= (abs (- (any-point-y opos) by)) (+ hh 0.5))))] ; physics: SMART within structure Y footprint
+           [else #f]))))
 
 (define (sc2-passenger-unit->runtime-hash pu)
   (hasheq 'id (sc2-passenger-unit-tag pu)
@@ -5525,6 +5721,7 @@
     (hash-clear! SC2-WARPGATE-COOLDOWN-UNTIL)
     (hash-clear! SC2-WARPGATE-WARP-START-LOOP)
     (hash-clear! SC2-WARPGATE-HARD-CD-UNTIL)
+    (set-clear! SC2-WARPGATE-CHRONO-TAGS)
     (set-box! SC2-WARPGATE-PREV-LIVE-READY 0)
     (set-box! SC2-LAST-SCAN-REQUEST-LOOP -9999)
     (reset-macro-policy-latch! SC2-MACRO-POLICY-LATCH)
@@ -5583,30 +5780,53 @@
                          #:when (not (= (hash-ref pi 'player-id 0) our-player-id)))
                (hash-ref pi 'race-requested 'Random)))
         'Random))
+  (define raw-obs-vis-grid
+    (and (sc2-observation? obs) (hash-ref SC2-OBS-VISIBILITY-GRIDS obs #f)))
+  (define raw-obs-creep-grid
+    (and (sc2-observation? obs) (hash-ref SC2-OBS-CREEP-GRIDS obs #f)))
   (define map-grids
-    (and (sc2-game-info? game-info)
-         (let ([pg (sc2-game-info-pathing-grid game-info)]
-               [plg (sc2-game-info-placement-grid game-info)]
-               [thg (sc2-game-info-terrain-height game-info)]
-               [cg (and (sc2-observation? obs) (hash-ref SC2-OBS-CREEP-GRIDS obs #f))])
-           (and (or pg plg thg)
-                (let* ([ref-g (or pg plg thg)]
-                       [w (sc2-image-grid-width ref-g)]
-                       [h (sc2-image-grid-height ref-g)])
-                  (when (and (sc2-image-grid? cg) (sc2-image-grid? ref-g))
-                    (set-sc2-image-grid-y-flip?! cg (sc2-image-grid-y-flip? ref-g))
-                    (set-sc2-image-grid-lsb-first?! cg (sc2-image-grid-lsb-first? ref-g)))
-                  (hash 'width w
-                        'height h
-                        'pathing-grid pg
-                        'placement-grid plg
-                        'terrain-height thg
-                        'creep-grid cg
-                        'pathing-ref (lambda (ix iy) (sc2-grid-ref pg ix iy))
-                        'placement-ref (lambda (ix iy) (sc2-grid-ref plg ix iy))
-                        'height-ref (lambda (ix iy) (sc2-grid-ref thg ix iy))
-                        'creep-ref (and (sc2-image-grid? cg)
-                                        (lambda (ix iy) (sc2-grid-ref cg ix iy)))))))))
+    (let ([pg (and (sc2-game-info? game-info) (sc2-game-info-pathing-grid game-info))]
+          [plg (and (sc2-game-info? game-info) (sc2-game-info-placement-grid game-info))]
+          [thg (and (sc2-game-info? game-info) (sc2-game-info-terrain-height game-info))]
+          [cg raw-obs-creep-grid]
+          [vg raw-obs-vis-grid])
+      (and (or pg plg thg cg vg)
+           (let* ([orient-ref-g (or plg pg thg)]
+                  [ref-g (or orient-ref-g vg cg)]
+                  [w (sc2-image-grid-width ref-g)]
+                  [h (sc2-image-grid-height ref-g)])
+             (when (and (sc2-image-grid? cg) (sc2-image-grid? orient-ref-g))
+               (set-sc2-image-grid-y-flip?! cg (sc2-image-grid-y-flip? orient-ref-g))
+               (set-sc2-image-grid-lsb-first?! cg (sc2-image-grid-lsb-first? orient-ref-g)))
+             (when (and (sc2-image-grid? vg) (sc2-image-grid? orient-ref-g))
+               (set-sc2-image-grid-y-flip?! vg (sc2-image-grid-y-flip? orient-ref-g))
+               (set-sc2-image-grid-lsb-first?! vg (sc2-image-grid-lsb-first? orient-ref-g)))
+             (define vis-bytes
+               (if (sc2-image-grid? vg)
+                   (sc2-image-grid-data vg)
+                   (make-bytes (* w h) 2))) ; physics: Visible=2 default when MapState.visibility omitted
+             (define vis-ref
+               (if (sc2-image-grid? vg)
+                   (lambda (ix iy)
+                     (case (sc2-grid-ref vg ix iy)
+                       [(1) 1] ; physics: MapState.visibility 1 = Fogged
+                       [(2) 2] ; physics: MapState.visibility 2 = Visible
+                       [else 0])) ; physics: MapState.visibility 0 = Hidden/Unexplored
+                   (lambda (_ix _iy) 2))) ; physics: Visible=2 default when MapState.visibility omitted
+             (hash 'width w
+                   'height h
+                   'pathing-grid pg
+                   'placement-grid plg
+                   'terrain-height thg
+                   'creep-grid cg
+                   'visibility-grid vg
+                   'visibility vis-bytes
+                   'pathing-ref (and (sc2-image-grid? pg) (lambda (ix iy) (sc2-grid-ref pg ix iy)))
+                   'placement-ref (and (sc2-image-grid? plg) (lambda (ix iy) (sc2-grid-ref plg ix iy)))
+                   'height-ref (and (sc2-image-grid? thg) (lambda (ix iy) (sc2-grid-ref thg ix iy)))
+                   'creep-ref (and (sc2-image-grid? cg)
+                                   (lambda (ix iy) (sc2-grid-ref cg ix iy)))
+                   'visibility-ref vis-ref)))))
 
   ;; Filter out DisplayType.Placeholder (= 4) ghosts whose unset build_progress defaults to 1.0!
   (define-values (self-units enemy-all neutral-all)
@@ -5959,35 +6179,44 @@
       [else 0]))
 
   ;; Pending supply (Overlord eggs / in-progress Depots / in-progress Pylons / in-transit worker build orders)
-  (define active-depot-worker-orders
-    (for/sum ([w (in-list my-workers)]
-              #:when (not (worker-build-order-stuck? w cur-loop)))
-      (count (lambda (o) (= (sc2-unit-order-ability-id o) 319))
-             (sc2-unit-orders w))))
+  (define in-transit-depot-worker-orders
+    (for*/sum ([w (in-list my-workers)]
+               #:when (not (worker-build-order-stuck? w cur-loop))
+               [o (in-list (sc2-unit-orders w))]
+               #:when (= (sc2-unit-order-ability-id o) 319)) ; physics: BUILD_SUPPLYDEPOT = 319
+      (define tp (sc2-unit-order-target-pos o))
+      (if (and (any-point? tp)
+               (ormap (lambda (d)
+                        (define dp (sc2-unit-pos d))
+                        (<= (pt-dist (any-point-x tp) (any-point-y tp)
+                                     (sc2-point3d-x dp) (sc2-point3d-y dp))
+                            2.5)) ; physics: 2x2 Supply Depot footprint match radius
+                      in-progress-depots))
+          0
+          1)))
   (define in-transit-pylon-worker-orders
     (for*/sum ([w (in-list my-workers)]
                #:when (not (worker-build-order-stuck? w cur-loop))
                [o (in-list (sc2-unit-orders w))]
-               #:when (= (sc2-unit-order-ability-id o) 881))
+               #:when (= (sc2-unit-order-ability-id o) 881)) ; physics: BUILD_PYLON = 881
       (define tp (sc2-unit-order-target-pos o))
       (if (and (any-point? tp)
                (ormap (lambda (p)
                         (define pp (sc2-unit-pos p))
                         (<= (pt-dist (any-point-x tp) (any-point-y tp)
                                      (sc2-point3d-x pp) (sc2-point3d-y pp))
-                            2.5))
+                            2.5)) ; physics: 2x2 Pylon footprint match radius
                       in-progress-pylons))
           0
           1)))
   (define pending-supply
     (+ (length in-progress-pylons)
        in-transit-pylon-worker-orders
-       (if (> active-depot-worker-orders 0)
-           active-depot-worker-orders
-           (if (or (null? my-workers) (< cur-loop 8))
-               (length in-progress-depots)
-               0))
+       (length in-progress-depots)
+       in-transit-depot-worker-orders
        egg-overlord-cnt))
+  (define pending-supply-points
+    (* SC2-SUPPLY-PER-PROVIDER pending-supply)) ; physics: 8 supply points per pending Depot/Pylon/Overlord (0 for TownHalls)
 
   ;; Pending workers (all queued SCV / Probe train orders + Drone eggs)
   (define pending-workers
@@ -6000,24 +6229,40 @@
   ;; Mature unused burrowed creep tumors strictly restricted to `unit-type = 137` (`creep-tumor-burrowed`)
   (define ally-creep-tumor-records
     (for/list ([u (in-list self-structures)]
-               #:when (and (= (sc2-unit-unit-type u) 137)
+               #:when (and (= (sc2-unit-unit-type u) 137) ; physics: UnitTypeId.CREEPTUMORBURROWED = 137
                            (>= (sc2-unit-build-progress u) SC2-BUILD-COMPLETE-PROGRESS)
                            (not (set-member? used-tumors (sc2-unit-tag u)))))
       (hash-ref! SC2-CREEP-TUMOR-FIRST-SEEN-LOOP (sc2-unit-tag u) cur-loop)
       (define p (sc2-unit-pos u))
+      (define t-ords (sc2-unit-orders u))
+      (define t-ord-hashes (if (null? t-ords) '() (map sc2-unit-order->runtime-hash t-ords)))
+      (define t-hp (max 1 (exact-round (sc2-unit-health u)))) ; physics: >= 1 hull HP on alive tumor
+      (define t-max-hp (max 1 (exact-round (+ (sc2-unit-health-max u) (sc2-unit-shield-max u))))) ; physics: >= 1 max HP
       (hasheq 'id (sc2-unit-tag u)
               'type 'creep-tumor-burrowed
               'x (sc2-point3d-x p)
               'y (sc2-point3d-y p)
               'z (sc2-point3d-z p)
-              'hp (max 1 (exact-round (sc2-unit-health u)))
-              'energy 0
+              'hp t-hp
+              'hull-hp t-hp
+              'max-hp t-max-hp
+              'shield 0 ; physics: Zerg Creep Tumor has 0 shields
+              'energy 0 ; physics: Zerg Creep Tumor uses cooldown, 0 energy
+              'build-progress (max 0.0 (min 1.0 (exact->inexact (sc2-unit-build-progress u)))) ; physics: [0.0, 1.0] progress
+              'flying? #f
+              'radius (exact->inexact (sc2-unit-radius u))
+              'weapon-cooldown 0.0 ; physics: Creep Tumor has no weapon
+              'weapon-cooldown-frames 0.0 ; physics: Creep Tumor has no weapon
+              'carrying-minerals? #f
+              'carrying-vespene? #f
               'is-burrowed #t
               'burrowed #t
               'is-hallucination #f
               'hallucination #f
               'cloak (sc2-unit-cloak u)
               'engaged-target-tag (sc2-unit-engaged-target-tag u)
+              'orders t-ord-hashes
+              'order-count (length t-ords)
               'buffs '())))
 
   ;; Convert ally mobile units (including Zerg Larva 151 and Egg 103 plus mature creep tumors!)
@@ -6033,6 +6278,14 @@
        (define raw-buffs (sc2-unit-buff-ids u))
        (define u-buffs
          (if (null? raw-buffs) '() (filter-map (lambda (bid) (buff-id->symbol bid #f)) raw-buffs)))
+       (define carrying-min?
+         (and (pair? raw-buffs)
+              (or (memv 271 raw-buffs) (memv 272 raw-buffs)) ; physics: BuffId 271/272 mineral cargo
+              #t))
+       (define carrying-gas?
+         (and (pair? raw-buffs)
+              (or (memv 273 raw-buffs) (memv 274 raw-buffs) (memv 275 raw-buffs)) ; physics: BuffId 273/274/275 vespene cargo
+              #t))
        (define build-target-sym
          (and (pair? ords)
               (not (worker-build-order-stuck? u cur-loop))
@@ -6046,6 +6299,7 @@
          (if (null? raw-pax) '() (map sc2-passenger-unit->runtime-hash raw-pax)))
        (define eff-cargo-taken
          (max (sc2-unit-cargo-space-taken u) (length raw-pax)))
+       (define raw-wcd (sc2-unit-weapon-cooldown u))
        (hasheq 'id (sc2-unit-tag u)
                'type utype-sym
                'x (sc2-point3d-x p)
@@ -6070,28 +6324,13 @@
                'sieged (not (not (memq utype-sym '(siege-tank-sieged liberator-ag widow-mine-burrowed lurker-burrowed lurker-mp-burrowed))))
                'facing (sc2-unit-facing u)
                'radius (sc2-unit-radius u)
-               'weapon-cooldown (sc2-weapon-cooldown-loops->seconds (sc2-unit-weapon-cooldown u))
+               'weapon-cooldown (sc2-weapon-cooldown-loops->seconds raw-wcd)
+               'weapon-cooldown-frames (sc2-weapon-cooldown-raw-frames raw-wcd)
+               'carrying-minerals? carrying-min?
+               'carrying-vespene? carrying-gas?
                'engaged-target-tag (sc2-unit-engaged-target-tag u)
                'buffs u-buffs
-               'orders
-               (if (null? ords)
-                   '()
-                   (for/list ([o (in-list ords)])
-                     (define o-aid (sc2-unit-order-ability-id o))
-                     (define o-ab (sc2-id->ability-symbol o-aid #f))
-                     (define o-pos (sc2-unit-order-target-pos o))
-                     (define ox (and (any-point? o-pos) (any-point-x o-pos)))
-                     (define oy (and (any-point? o-pos) (any-point-y o-pos)))
-                     (hasheq 'ability_id o-aid
-                             'ability o-ab
-                             'ability-id o-aid
-                             'ability-sym o-ab
-                             'target_x ox
-                             'target_y oy
-                             'tx ox
-                             'ty oy
-                             'target_tag (sc2-unit-order-target-unit-tag o)
-                             'progress (sc2-unit-order-progress o))))
+               'orders (if (null? ords) '() (map sc2-unit-order->runtime-hash ords))
                'order-count (length ords)
                'order-ability-id (if ord0 (sc2-unit-order-ability-id ord0) 0)
                'order-ability-sym (if ord0 (sc2-id->ability-symbol (sc2-unit-order-ability-id ord0) #f) #f)
@@ -6139,16 +6378,21 @@
                                             (<= (pt-dist tx ty (sc2-point3d-x bp) (sc2-point3d-y bp)) 6.0)
                                             (<= (pt-dist wx wy (sc2-point3d-x bp) (sc2-point3d-y bp)) 6.0))))
                                  in-progress-self-structures))
-                     (hasheq 'id (+ 9000000 (* b-idx 100000) (sc2-unit-tag w))
+                     (hasheq 'id (+ 9000000 (* b-idx 100000) (sc2-unit-tag w)) ; physics: synthetic in-transit tag base
                              'type bsym
                              'x tx
                              'y ty
                              'z wz
                              'hp SC2-PYLON-HULL-MAX-HP
-                             'max-hp (max 500 SC2-PYLON-HULL-MAX-HP)
-                             'hp-pct 1.0
+                             'max-hp (max 500 SC2-PYLON-HULL-MAX-HP) ; physics: >= 500 placeholder max HP
+                             'hp-pct 1.0 ; physics: full normalized HP while walking
                              'build-progress SC2-IN-TRANSIT-BUILD-PROGRESS
-                             'vespene-contents 2250
+                             'vespene 2250 ; physics: standard 2250 LotV geyser reserve
+                             'vespene-contents 2250 ; physics: standard 2250 LotV geyser reserve
+                             'assigned-harvesters 0 ; physics: 0 harvesters on in-transit site
+                             'ideal-harvesters 0 ; physics: 0 ideal harvesters until completed
+                             'warp-cooldown 0.0 ; physics: 0.0s warp cooldown on in-transit site
+                             'rally-targets '()
                              'in-transit? #t
                              'powered? #t
                              'addon-ready? #f
@@ -6179,28 +6423,33 @@
                          [rx (third res)]
                          [ry (fourth res)]
                          [rab (fifth res)]
-                         [bsym (and (memv rab '(318 880 1152))
+                         [bsym (and (memv rab '(318 880 1152)) ; physics: TownHall build ability IDs
                                     (sc2-build-ability-id->struct-sym rab))])
                     (and bsym
                          (> cur-loop issued-l)
-                         (<= cur-loop (min expires-l (+ issued-l 16)))
+                         (<= cur-loop (min expires-l (+ issued-l 16))) ; physics: <= 16f RPC arrival window
                          (not (ormap (lambda (b)
                                        (define bp (sc2-unit-pos b))
                                        (and (sc2-structure-matches-target?
                                              (sc2-id->unit-symbol (sc2-unit-unit-type b))
                                              bsym)
-                                            (<= (pt-dist rx ry (sc2-point3d-x bp) (sc2-point3d-y bp)) 6.0)))
+                                            (<= (pt-dist rx ry (sc2-point3d-x bp) (sc2-point3d-y bp)) 6.0))) ; physics: 5x5 TownHall pad radius
                                      in-progress-self-structures))
-                         (hasheq 'id (+ 9500000 wtag)
+                         (hasheq 'id (+ 9500000 wtag) ; physics: synthetic reserved TH tag base
                                  'type bsym
                                  'x rx
                                  'y ry
                                  'z (sc2-point3d-z (sc2-unit-pos w))
                                  'hp SC2-PYLON-HULL-MAX-HP
-                                 'max-hp (max 500 SC2-PYLON-HULL-MAX-HP)
-                                 'hp-pct 1.0
+                                 'max-hp (max 500 SC2-PYLON-HULL-MAX-HP) ; physics: >= 500 placeholder max HP
+                                 'hp-pct 1.0 ; physics: full normalized HP while walking
                                  'build-progress SC2-IN-TRANSIT-BUILD-PROGRESS
-                                 'vespene-contents 2250
+                                 'vespene 2250 ; physics: standard 2250 LotV geyser reserve
+                                 'vespene-contents 2250 ; physics: standard 2250 LotV geyser reserve
+                                 'assigned-harvesters 0 ; physics: 0 harvesters on in-transit site
+                                 'ideal-harvesters 0 ; physics: 0 ideal harvesters until completed
+                                 'warp-cooldown 0.0 ; physics: 0.0s warp cooldown on in-transit site
+                                 'rally-targets '()
                                  'in-transit? #t
                                  'powered? #t
                                  'addon-ready? #f
@@ -6211,6 +6460,7 @@
   (define in-transit-bldg-records
     (append in-transit-order-bldg-records reserved-th-in-transit-records))
 
+  (set-clear! SC2-WARPGATE-CHRONO-TAGS)
   (define sorted-self-structures
     (sort-townhalls-main-first self-structures))
   (define ally-bldg-records
@@ -6221,30 +6471,26 @@
        (define by (sc2-point3d-y p))
        (define bz (sc2-point3d-z p))
        (define bsym (sc2-id->unit-symbol (sc2-unit-unit-type b)))
-       (define bprog (max 0.0 (min 1.0 (sc2-unit-build-progress b))))
-       (define hp-max (max 1.0 (+ (sc2-unit-health-max b) (sc2-unit-shield-max b))))
+       (define canon-bsym (sc2-canonical-structure-sym bsym))
+       (define bprog (max 0.0 (min 1.0 (sc2-unit-build-progress b)))) ; physics: [0.0, 1.0] build progress
+       (define hp-max (max 1.0 (+ (sc2-unit-health-max b) (sc2-unit-shield-max b)))) ; physics: >= 1.0 max HP
        (define cur-hp+sh (+ (sc2-unit-health b) (sc2-unit-shield b)))
        (define raw-pct (/ cur-hp+sh hp-max))
-       (define expected-frac (+ 0.10 (* 0.90 bprog)))
+       (define expected-frac (+ 0.10 (* 0.90 bprog))) ; physics: SC2 10% initial HP + 90% linear build ramp
        (define eff-hp-pct
          (if (< bprog SC2-BUILD-COMPLETE-PROGRESS)
-             (min 1.0 (/ raw-pct (max 0.10 expected-frac)))
+             (min 1.0 (/ raw-pct (max 0.10 expected-frac))) ; physics: normalized incomplete HP fraction
              raw-pct))
        (define halted?
-         (and (eq? actual-race 'Terran)
-              (< bprog SC2-BUILD-COMPLETE-PROGRESS)
-              (not (memq bsym '(barracks-tech-lab barracks-techlab barracks-reactor
-                                factory-tech-lab factory-techlab factory-reactor
-                                starport-tech-lab starport-techlab starport-reactor
-                                orbital-command planetary-fortress)))
+         (and (< bprog SC2-BUILD-COMPLETE-PROGRESS)
+              (not (sc2-unit-is-flying b))
+              (not (not (memq canon-bsym SC2-TERRAN-BUILDABLE-NON-MORPH-SYMS)))
               (not (ormap (lambda (w)
-                            (define wp (sc2-unit-pos w))
-                            (<= (pt-dist bx by (sc2-point3d-x wp) (sc2-point3d-y wp))
-                                SC2-TERRAN-BUILDER-RADIUS))
+                            (terran-scv-actively-constructing-bldg? w b bx by canon-bsym live-resource-units))
                           my-workers))))
        (define addon-tag (sc2-unit-add-on-tag b))
        (define addon-unit
-         (and (> addon-tag 0) (hash-ref self-by-tag addon-tag #f)))
+         (and (> addon-tag 0) (hash-ref self-by-tag addon-tag #f))) ; physics: positive addon unit tag
        (define addon-sym
          (and addon-unit (sc2-id->unit-symbol (sc2-unit-unit-type addon-unit))))
        (define addon-ready?
@@ -6267,28 +6513,34 @@
        (define b-order-records
          (if (null? b-ords)
              '()
-             (for/list ([o (in-list b-ords)])
-               (define o-aid (sc2-unit-order-ability-id o))
-               (define o-pos (sc2-unit-order-target-pos o))
-               (hasheq 'ability-id o-aid
-                       'ability-sym (sc2-id->ability-symbol o-aid #f)
-                       'target-id (sc2-unit-order-target-unit-tag o)
-                       'target-x (and (any-point? o-pos) (any-point-x o-pos))
-                       'target-y (and (any-point? o-pos) (any-point-y o-pos))
-                       'progress (sc2-unit-order-progress o)))))
-       (define wg-busy?
-         (and (= (sc2-unit-unit-type b) 133)
-              (< cur-loop (hash-ref SC2-WARPGATE-COOLDOWN-UNTIL (sc2-unit-tag b) 0))))
-       (define eff-order-count (if wg-busy? (max 1 (length b-ords)) (length b-ords)))
+             (map sc2-unit-order->runtime-hash b-ords)))
        (define raw-bbuffs (sc2-unit-buff-ids b))
+       (when (and (= (sc2-unit-unit-type b) 133) (memv 281 raw-bbuffs)) ; physics: WarpGate=133, Chronoboost=281
+         (set-add! SC2-WARPGATE-CHRONO-TAGS (sc2-unit-tag b)))
+       (define wg-until-loop
+         (if (= (sc2-unit-unit-type b) 133) ; physics: UnitTypeId.WARPGATE = 133
+             (hash-ref SC2-WARPGATE-COOLDOWN-UNTIL (sc2-unit-tag b) 0) ; physics: 0 when off cooldown
+             0))
+       (define wg-rem-loops (max 0 (- wg-until-loop cur-loop)))
+       (define wg-busy? (> wg-rem-loops 0))
+       (define wg-cooldown-sec
+         (if wg-busy?
+             (/ (exact->inexact wg-rem-loops) SC2-FASTER-FPS) ; physics: remaining WarpGate cooldown seconds
+             0.0)) ; physics: 0.0s ready WarpGate cooldown
+       (define eff-order-count (if wg-busy? (max 1 (length b-ords)) (length b-ords)))
        (define b-buffs
          (if (null? raw-bbuffs) '() (filter-map (lambda (bid) (buff-id->symbol bid #f)) raw-bbuffs)))
        (define eff-vespene-contents
          (if (and (sc2-unit-is-gas-building? b)
                   (< bprog SC2-BUILD-COMPLETE-PROGRESS)
                   (= (sc2-unit-vespene-contents b) 0))
-             2250
-             (sc2-unit-vespene-contents b)))
+             2250 ; physics: standard 2250 LotV geyser reserve while gas building incomplete
+             (max 0 (exact-round (sc2-unit-vespene-contents b)))))
+       (define raw-rallies (sc2-unit-rally-targets b))
+       (define b-rally-records
+         (if (null? raw-rallies)
+             '()
+             (filter-map normalize-rally-target-entry raw-rallies)))
        (hasheq 'id (sc2-unit-tag b)
                'type bsym
                'x bx
@@ -6306,7 +6558,12 @@
                                '()
                                (map sc2-passenger-unit->runtime-hash (sc2-unit-passengers b)))
                'build-progress bprog
+               'vespene eff-vespene-contents
                'vespene-contents eff-vespene-contents
+               'assigned-harvesters (max 0 (exact-round (sc2-unit-assigned-harvesters b)))
+               'ideal-harvesters (max 0 (exact-round (sc2-unit-ideal-harvesters b)))
+               'warp-cooldown wg-cooldown-sec
+               'rally-targets b-rally-records
                'halted halted?
                'flying? (sc2-unit-is-flying b)
                'is-burrowed (sc2-unit-is-burrowed b)
@@ -6324,12 +6581,12 @@
                'buffs b-buffs
                'orders b-order-records
                'order-count eff-order-count
-               'busy? (or wg-busy? (>= eff-order-count (if (eq? addon-kind 'reactor) 2 1)))
+               'busy? (or wg-busy? (>= eff-order-count (if (eq? addon-kind 'reactor) 2 1))) ; physics: Reactor has 2 concurrent slots
                'order-ability-id (if b-ord0 (sc2-unit-order-ability-id b-ord0) 0)
                'order-ability-sym (if b-ord0 (sc2-id->ability-symbol (sc2-unit-order-ability-id b-ord0) #f) #f)))
      in-transit-bldg-records))
 
-  ;; Enemy units & buildings (including subtle shimmer / display_type = Hidden (2), hallucination, cloak & burrow)
+  ;; Enemy units & buildings (including subtle shimmer / display_type = Hidden (3), hallucination, cloak & burrow)
   (define enemy-unit-records
     (for/list ([eu (in-list enemy-all)]
                #:when (not (sc2-unit-is-structure? eu)))
@@ -6342,18 +6599,28 @@
       (define is-halluc? (sc2-unit-is-hallucination eu))
       (define is-burr? (sc2-unit-is-burrowed eu))
       (define is-fly? (sc2-unit-is-flying eu))
-      ;; L55-W1: Tag flying enemies hovering over unpathable cliff/chasm airspace (`path-grid = 0`)
+      ;; Tag flying enemies hovering over unpathable cliff/chasm airspace (`path-grid = 0`)
       ;; so ground AA units never lock onto unreachable cliff decoys!
       (define over-unpathable-airspace?
         (and is-fly?
              (sc2-image-grid? path-grid)
              (not (image-grid-pixel-set? path-grid ex ey))))
-      ;; L55-W1: `cloak = 1` is undetected `Cloaked` (NOT `2` = `CloakedDetected`!)
+      ;; `cloak = 1` is undetected `Cloaked` (`2` is `CloakedDetected`), `display_type = 3` is `Hidden`
       (define shimmer?
         (or (= disp-type SC2-SHIMMER-DISPLAY-TYPE-HIDDEN)
-            (= cloak-st 1)))
+            (= cloak-st 1))) ; physics: CloakState.Cloaked = 1
       (define changeling?
         (not (not (memq utype SC2-CHANGELING-UNIT-SYMS))))
+      (define eu-raw-buffs (sc2-unit-buff-ids eu))
+      (define eu-carrying-min?
+        (and (pair? eu-raw-buffs)
+             (or (memv 271 eu-raw-buffs) (memv 272 eu-raw-buffs)) ; physics: BuffId 271/272 mineral cargo
+             #t))
+      (define eu-carrying-gas?
+        (and (pair? eu-raw-buffs)
+             (or (memv 273 eu-raw-buffs) (memv 274 eu-raw-buffs) (memv 275 eu-raw-buffs)) ; physics: BuffId 273/274/275 vespene cargo
+             #t))
+      (define eu-raw-wcd (sc2-unit-weapon-cooldown eu))
       (hasheq 'id (sc2-unit-tag eu)
               'type utype
               'x ex
@@ -6380,9 +6647,13 @@
               'burrowed is-burr?
               'facing (sc2-unit-facing eu)
               'radius (sc2-unit-radius eu)
-              'buffs (let ([rb (sc2-unit-buff-ids eu)])
-                       (if (null? rb) '() (filter-map (lambda (bid) (buff-id->symbol bid #f)) rb)))
-              'weapon-cooldown (sc2-weapon-cooldown-loops->seconds (sc2-unit-weapon-cooldown eu))
+              'buffs (if (null? eu-raw-buffs)
+                         '()
+                         (filter-map (lambda (bid) (buff-id->symbol bid #f)) eu-raw-buffs))
+              'carrying-minerals? eu-carrying-min?
+              'carrying-vespene? eu-carrying-gas?
+              'weapon-cooldown (sc2-weapon-cooldown-loops->seconds eu-raw-wcd)
+              'weapon-cooldown-frames (sc2-weapon-cooldown-raw-frames eu-raw-wcd)
               'engaged-target-tag (sc2-unit-engaged-target-tag eu)
               'attack-upgrade-level (sc2-unit-attack-upgrade-level eu)
               'armor-upgrade-level (sc2-unit-armor-upgrade-level eu)
@@ -6599,24 +6870,28 @@
     (for/list ([m (in-list mineral-fields)])
       (define mp (sc2-unit-pos m))
       (define mtype (sc2-unit-unit-type m))
+      (define mcnt (max 0 (exact-round (sc2-unit-mineral-contents m))))
       (hash 'id (sc2-unit-tag m)
             'type (sc2-id->unit-symbol mtype 'mineral-field)
             'unit-type-id mtype
             'x (sc2-point3d-x mp)
             'y (sc2-point3d-y mp)
-            'minerals (sc2-unit-mineral-contents m))))
+            'minerals mcnt
+            'mineral-contents mcnt)))
 
   (define geyser-records
     (for/list ([u (in-list live-resource-units)]
                #:when (sc2-unit-is-vespene-geyser? u))
       (define gp (sc2-unit-pos u))
       (define gtype (sc2-unit-unit-type u))
+      (define vcnt (max 0 (exact-round (sc2-unit-vespene-contents u))))
       (hash 'id (sc2-unit-tag u)
             'type (sc2-id->unit-symbol gtype 'vespene-geyser)
             'unit-type-id gtype
             'x (sc2-point3d-x gp)
             'y (sc2-point3d-y gp)
-            'vespene-contents (sc2-unit-vespene-contents u))))
+            'vespene vcnt
+            'vespene-contents vcnt)))
 
   ;; L59-W1: Forward interactive neutral map elements (`mineral-field*`, thin mineral walls,
   ;; rich/gold minerals, vespene geysers, destructible rocks, collapsible rock towers, Xel'Naga towers)
@@ -6761,10 +7036,83 @@
                       'y (cdr pt))))
           '())))
 
+  (define-values (map-width map-height)
+    (cond
+      [(and (hash? map-grids)
+            (exact-integer? (hash-ref map-grids 'width #f))
+            (exact-integer? (hash-ref map-grids 'height #f)))
+       (values (hash-ref map-grids 'width) (hash-ref map-grids 'height))]
+      [(and (sc2-game-info? game-info)
+            (pair? (sc2-game-info-map-size game-info))
+            (real? (car (sc2-game-info-map-size game-info)))
+            (real? (cdr (sc2-game-info-map-size game-info))))
+       (values (max 1 (exact-round (car (sc2-game-info-map-size game-info)))) ; physics: positive map width
+               (max 1 (exact-round (cdr (sc2-game-info-map-size game-info)))))] ; physics: positive map height
+      [else
+       (values (exact-round SC2-DEFAULT-MAP-WIDTH)
+               (exact-round SC2-DEFAULT-MAP-HEIGHT))]))
+
+  (define power-source-records
+    (for/fold ([acc '()] #:result (reverse acc))
+              ([ps (in-list (or (sc2-observation-power-sources obs) '()))])
+      (cond
+        [(sc2-power-source? ps)
+         (define p (sc2-power-source-pos ps))
+         (define ptag (sc2-power-source-tag ps))
+         (cons (hasheq 'id ptag
+                       'tag ptag
+                       'x (sc2-point3d-x p)
+                       'y (sc2-point3d-y p)
+                       'z (sc2-point3d-z p)
+                       'radius (exact->inexact (sc2-power-source-radius ps)))
+               acc)]
+        [(hash? ps) (cons ps acc)]
+        [else acc])))
+
+  (define raw-act-errors (or (sc2-observation-action-errors obs) '()))
+  (define action-error-records
+    (for/fold ([acc '()] #:result (reverse acc))
+              ([ae (in-list raw-act-errors)])
+      (cond
+        [(not (hash? ae)) acc]
+        [else
+         (define utag (hash-ref ae 'unit-tag (hash-ref ae 'unit_tag 0))) ; physics: default 0 unit_tag
+         (define ab (hash-ref ae 'ability-id (hash-ref ae 'ability_id 0))) ; physics: default 0 ability_id
+         (define res (hash-ref ae 'result 0)) ; physics: default 0 result
+         (cons (hasheq 'unit-tag utag
+                       'unit_tag utag
+                       'ability-id ab
+                       'ability_id ab
+                       'ability-sym (sc2-id->ability-symbol ab #f)
+                       'result res)
+               acc)])))
+
+  (define wire-placement-refusals
+    (let ([exp-frame (+ clean-loop 64)] ; governor-param: 64f (2.86s) wire refusal expiry horizon
+          [ht (make-hasheq)])
+      (for ([ae (in-list action-error-records)])
+        (define res (hash-ref ae 'result 0))
+        (when (sc2-action-error-is-refusal? res)
+          (define rsym (sc2-action-error->refusal-sym ae self-by-tag))
+          (when (symbol? rsym)
+            (hash-set! ht rsym exp-frame))))
+      (for ([r (in-list (get-last-wire-placement-refusals))]
+            #:when (and (list? r) (>= (length r) 3) (symbol? (first r)) (= (third r) clean-loop)))
+        (hash-set! ht (first r) exp-frame))
+      (for/hasheq ([(k v) (in-hash ht)])
+        (values k v))))
+
+  (define live-warp-gate-count
+    (if (sc2-player-common? pc)
+        (max 0 (exact-round (sc2-player-common-warp-gate-count pc)))
+        0))
+
   (hash 'frame clean-loop
         'race actual-race
         'opponent-requested-race opponent-requested-race
         'map-grids map-grids
+        'map-width map-width
+        'map-height map-height
         'map-symmetry-kind map-symmetry-kind
         'our-ground-bfs our-ground-bfs
         'enemy-ground-bfs enemy-ground-bfs
@@ -6774,7 +7122,12 @@
         'supply-cap supply-cap
         'supply-left supply-left
         'pending-supply pending-supply
+        'pending-supply-points pending-supply-points
         'pending-workers pending-workers
+        'warp-gate-count live-warp-gate-count
+        'power-sources power-source-records
+        'action-errors action-error-records
+        'wire-placement-refusals wire-placement-refusals
         'base-x base-x
         'base-y base-y
         'natural-x nat-x
@@ -6823,7 +7176,9 @@
         'mineral-harvesters min-harvesters
         'ideal-mineral-harvesters ideal-min-harvesters
         'gas-harvesters gas-harvesters
+        'vespene-harvesters gas-harvesters
         'ideal-gas-harvesters ideal-gas-harvesters
+        'ideal-vespene-harvesters ideal-gas-harvesters
         'busy-facilities busy-facilities
         'busy-townhalls busy-townhalls
         'enemy-workers-killed 0
@@ -20754,6 +21109,14 @@
      (define bvec (compute-live-playable-coord-bounds game-info))
      (define cam (fairplay-step-result-wire-camera-action fp-res))
      (define ucmds (fairplay-step-result-wire-unit-commands fp-res))
+     (define fb (fairplay-step-result-feedback fp-res))
+     (define step-loop
+       (cond
+         [(and (attention-feedback? fb)
+               (exact-integer? (attention-feedback-frame fb))
+               (>= (attention-feedback-frame fb) 0))
+          (attention-feedback-frame fb)]
+         [else (max 0 (unbox SC2-WARPGATE-LAST-LOOP))]))
      (define raw-cam-list
        (if (fairplay-camera-move? cam)
            (let* ([rx (exact->inexact (fairplay-camera-move-cam-x cam))]
@@ -20777,6 +21140,18 @@
                (define ab-id (fairplay-unit-cmd-ability-id uc))
                (define tkind (fairplay-unit-cmd-target-kind uc))
                (define q? (and (fairplay-unit-cmd-queue? uc) #t))
+               (when (memv ab-id SC2-WARP-IN-ABILITY-IDS)
+                 (define base-cd (warpgate-ability-base-cd-loops ab-id))
+                 (set-box! SC2-WARPGATE-LAST-LOOP step-loop)
+                 (set-box! SC2-WARPGATE-PREV-LIVE-READY
+                           (max 0 (- (unbox SC2-WARPGATE-PREV-LIVE-READY) (length tags))))
+                 (for ([wtag (in-list tags)])
+                   (define cd-loops
+                     (if (set-member? SC2-WARPGATE-CHRONO-TAGS wtag)
+                         (inexact->exact (round (* base-cd 2/3))) ; physics: +50% Chronoboost rate = 2/3 cooldown duration
+                         base-cd))
+                   (hash-set! SC2-WARPGATE-WARP-START-LOOP wtag step-loop)
+                   (hash-set! SC2-WARPGATE-COOLDOWN-UNTIL wtag (+ step-loop cd-loops))))
                (define tp
                  (if (eq? tkind 'point)
                      (clamp-sc2-point2d-to-bounds

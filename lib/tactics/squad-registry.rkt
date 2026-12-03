@@ -393,27 +393,99 @@
   (define pts (if (pair? fp-pts) fp-pts intent-pts))
   pts)
 
-(define (compute-safe-staging-anchor fp base-pts enemy-x enemy-y)
-  (define th-hashes
+(define (resolve-home-xy fp base-pts)
+  (define ths (frame-perception-ally-ths fp))
+  (define cands
+    (if (pair? base-pts)
+        base-pts
+        (for/list ([th (in-list ths)])
+          (cons (rec-x th SC2-DEFAULT-HOME-BASE-X) (rec-y th SC2-DEFAULT-HOME-BASE-Y)))))
+  (if (null? cands)
+      (cons SC2-DEFAULT-HOME-BASE-X SC2-DEFAULT-HOME-BASE-Y)
+      (if (= (length cands) 1)
+          (car cands)
+          ;; Corner Main TownHall is always farthest from map center (98, 98) on any spawn orientation
+          (argmax (lambda (pt) (dist2d (car pt) (cdr pt) 98.0 98.0)) cands)))) ; physics: 98,98 arena center
+
+(define (sort-bases-from-home base-pts home-xy)
+  (define hx (car home-xy))
+  (define hy (cdr home-xy))
+  (sort base-pts fl< #:key (lambda (pt) (dist2d (car pt) (cdr pt) hx hy))))
+
+(define (compute-safe-staging-anchor fp base-pts enemy-x enemy-y
+                                     #:home-xy [home-xy-arg #f]
+                                     #:under-siege-xy [under-siege-xy #f])
+  (define home-xy (or home-xy-arg (resolve-home-xy fp base-pts)))
+  (define hx (car home-xy))
+  (define hy (cdr home-xy))
+  (define sorted-pts (sort-bases-from-home base-pts home-xy))
+  (define raw-th-hashes
     (for/list ([th (in-list (frame-perception-ally-completed-ths fp))])
       (rec-hash th)))
+  ;; During an outnumbered outer-base siege, restrict staging anchor to rearward Main/Nat bases
+  ;; (>= 16.0t clear of the sieged outer base, always keeping Main as ultimate fallback).
+  (define safe-pts
+    (if (and (pair? under-siege-xy) (> (length sorted-pts) 1))
+        (let ([sx (car under-siege-xy)]
+              [sy (cdr under-siege-xy)])
+          (define clear
+            (filter (lambda (pt)
+                      (or (fl<= (dist2d (car pt) (cdr pt) hx hy) 4.0) ; physics: Main TownHall itself
+                          (fl> (dist2d (car pt) (cdr pt) sx sy) 16.0))) ; physics: >16.0t clear of outer siege locus
+                    sorted-pts))
+          (if (pair? clear) clear (list (car sorted-pts))))
+        sorted-pts))
+  (define safe-th-hashes
+    (if (and (pair? under-siege-xy) (> (length raw-th-hashes) 1))
+        (let ([sx (car under-siege-xy)]
+              [sy (cdr under-siege-xy)])
+          (filter (lambda (th)
+                    (and (hash? th)
+                         (let ([bx (rec-x th hx)]
+                               [by (rec-y th hy)])
+                           (or (fl<= (dist2d bx by hx hy) 4.0) ; physics: Main TownHall itself
+                               (fl> (dist2d bx by sx sy) 16.0))))) ; physics: >16.0t clear of outer siege locus
+                  raw-th-hashes))
+        raw-th-hashes))
+  ;; Fallback anchor: NEVER pick the base closest to the enemy! Use rearward Main/Nat spine closest to home-xy.
   (define default-fb
     (cond
-      [(null? base-pts) (cons SC2-DEFAULT-NATURAL-X SC2-DEFAULT-NATURAL-Y)]
-      [(= (length base-pts) 1)
-       (define bx (caar base-pts))
-       (define by (cdar base-pts))
+      [(null? safe-pts) (cons SC2-DEFAULT-NATURAL-X SC2-DEFAULT-NATURAL-Y)]
+      [(= (length safe-pts) 1)
+       (define bx (caar safe-pts))
+       (define by (cdar safe-pts))
        (define dx (fl- enemy-x bx))
        (define dy (fl- enemy-y by))
        (define d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
-       (cons (fl+ bx (fl* 7.0 (fl/ dx d))) (fl+ by (fl* 7.0 (fl/ dy d))))] ; physics: 7.0t forward natural pocket
+       (define pocket-off (if (pair? under-siege-xy) 4.5 7.0)) ; physics: 4.5t ramp hold during siege vs 7.0t peacetime pocket
+       (cons (fl+ bx (fl* pocket-off (fl/ dx d)))
+             (fl+ by (fl* pocket-off (fl/ dy d))))]
       [else
-       ;; Pick owned base closest to enemy as forward defensive pocket
-       (for/fold ([best (car base-pts)] [bd 9999.0] #:result best) ([pt (in-list base-pts)])
-         (define d (dist2d (car pt) (cdr pt) enemy-x enemy-y))
-         (if (fl< d bd) (values pt d) (values best bd)))]))
-  (or (compute-active-mining-spine-anchor th-hashes enemy-x enemy-y #:fallback-pt default-fb)
-      default-fb))
+       (define p-main (first safe-pts))
+       (define p-nat (second safe-pts))
+       (if (fl<= (dist2d (car p-main) (cdr p-main) (car p-nat) (cdr p-nat)) 34.0) ; physics: <=34.0t Main-to-Natural ramp spine
+           (let* ([nx (car p-nat)]
+                  [ny (cdr p-nat)]
+                  [dx (fl- enemy-x nx)]
+                  [dy (fl- enemy-y ny)]
+                  [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))])
+             (cons (fl+ nx (fl* 3.5 (fl/ dx d))) ; physics: 3.5t natural choke staging pocket
+                   (fl+ ny (fl* 3.5 (fl/ dy d)))))
+           (let* ([bx (car p-main)]
+                  [by (cdr p-main)]
+                  [dx (fl- enemy-x bx)]
+                  [dy (fl- enemy-y by)]
+                  [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))])
+             (cons (fl+ bx (fl* 7.0 (fl/ dx d))) ; physics: 7.0t forward pocket off Main closest to home-xy
+                   (fl+ by (fl* 7.0 (fl/ dy d))))))]))
+  (if (pair? under-siege-xy)
+      ;; During an outnumbered outer siege, anchor strictly at the safe rearward Main/Nat pocket
+      default-fb
+      (or (compute-active-mining-spine-anchor safe-th-hashes enemy-x enemy-y
+                                              #:home-x hx
+                                              #:home-y hy
+                                              #:fallback-pt default-fb)
+          default-fb)))
 
 (define SWEEP-VISIT-TTL-FRAMES 2688) ; physics: 120.0s (2688f) pad sight-clearance TTL before re-sweeping
 (define SWEEP-WAYPOINT-TIMEOUT-FRAMES 672) ; physics: 30.0s (672f) stuck sweep waypoint timeout before marking visited
@@ -430,6 +502,7 @@
           'starport #t 'starport-flying #t
           'command-center-flying #t 'orbital-command-flying #t
           'spine-crawler-uprooted #t 'spore-crawler-uprooted #t
+          'nydus-canal #t 'nydus-worm #t 'nydus-network #t
           'pylon #t 'pylon-overcharged #t))
 
 (define (entry-is-real-enemy-bldg? ee)
@@ -785,13 +858,17 @@
                (fl< (to-fl (hash-ref (fp-entry-unit ee) 'build-progress 1.0) 1.0) 1.0))) ; physics: <1.0 unfinished expansion
         (define cliff-raider?
           (not (not (memq sym '(reaper adept banshee oracle dark-templar mutalisk hellion)))))
+        (define is-nydus?
+          (not (not (memq sym '(nydus-canal nydus-worm)))))
         (cond
           [(and threatens-own-terr? army-near-home?)
            (define sc
              (fl+ 4000.0 ; governor-param: Band 1 own-territory defense priority
-                  (cond [cliff-raider? 150.0] [is-worker? -120.0] [else 40.0])
+                  (cond [is-nydus? 300.0] [cliff-raider? 150.0] [is-worker? -120.0] [else 40.0]) ; governor-param: Nydus Worm top emergency priority
                   (fl- 0.0 d-own-base)))
            (consider! ex ey sc #f)]
+          [is-nydus?
+           (consider! ex ey (fl- 2420.0 d-squad) #f)] ; governor-param: Band 2 emerging Nydus Worm priority
           [in-prog-th?
            (consider! ex ey (fl- 2380.0 d-squad) #f)] ; governor-param: Band 2a exposed unfinished enemy TownHall
           [is-th?
@@ -1000,15 +1077,125 @@
       (hash-remove! (squad-registry-tether-map reg) t)))
 
   ;; 2. Track fresh upgrade power-spike windows (30s = 672f timing push when major combat tech finishes)
+  (define v-sweep-ht (squad-registry-visited-sweep-pads reg))
   (define seen-upgs (squad-registry-seen-upgrades reg))
   (define prev-f (squad-registry-prev-step-frame reg))
   (for ([u (in-list ally-upgrades)] #:when (symbol? u))
     (unless (set-member? seen-upgs u)
       (set-add! seen-upgs u)
       (when (and (> prev-f 0) (> frame 100) (hash-ref POWER-SPIKE-UPGRADE-SYMS u #f))
+        (hash-set! v-sweep-ht 'last-power-spike-upg u)
         (set-squad-registry-power-spike-until! reg (+ frame 672))))) ; pro-data: 30.0s (672f) upgrade timing push window
   (set-squad-registry-prev-step-frame! reg frame)
-  (define active-power-spike? (<= frame (squad-registry-power-spike-until reg)))
+  (define raw-power-spike? (<= frame (squad-registry-power-spike-until reg)))
+  (define spike-upg-sym (hash-ref v-sweep-ht 'last-power-spike-upg #f))
+  (define medivac-cnt
+    (for/sum ([ee (in-list eligible-entries)])
+      (if (eq? (fp-entry-sym ee) 'medivac) 1 0)))
+
+  ;; 2a. Law 1: Defensible-Anchor Parity Regroup vs True Last-Stand (<14t of Main TH / core production)
+  (define home-xy (resolve-home-xy fp base-pts))
+  (define core-prod-pts
+    (for/fold ([acc '()])
+              ([b (in-list (append (frame-perception-ally-prod-bldgs fp)
+                                   (frame-perception-ally-tech-bldgs fp)))])
+      (define bx (rec-x b (car home-xy)))
+      (define by (rec-y b (cdr home-xy)))
+      (if (fl<= (dist2d bx by (car home-xy) (cdr home-xy)) 28.0) ; physics: 28.0t Main core production cluster radius
+          (cons (cons bx by) acc)
+          acc)))
+  (define real-home-combat-enemies
+    (filter (lambda (he)
+              (define s (rec-sym he))
+              (and (not (hash-ref ENDGAME-NOISE-SYMS s #f))
+                   (not (memq s '(scv probe drone drone-burrowed)))))
+            home-enemies))
+  (define last-stand-breach?
+    (and home-breach?
+         (for/or ([he (in-list real-home-combat-enemies)])
+           (define ex0 (rec-x he (car home-xy)))
+           (define ey0 (rec-y he (cdr home-xy)))
+           (or (fl< (dist2d ex0 ey0 (car home-xy) (cdr home-xy)) 14.0) ; physics: <14.0t final Main TownHall breach
+               (for/or ([cp (in-list core-prod-pts)])
+                 (fl< (dist2d ex0 ey0 (car cp) (cdr cp)) 14.0)))))) ; physics: <14.0t core production breach
+  (define siege-locus-xy
+    (and (pair? real-home-combat-enemies)
+         (let ([he0 (car real-home-combat-enemies)])
+           (cons (rec-x he0 (car home-xy))
+                 (rec-y he0 (cdr home-xy))))))
+  (define pre-reinf-sup
+    (for/fold ([rs 0.0]) ([ee (in-list eligible-entries)])
+      (define s (fp-entry-sym ee))
+      (define sid0 (squad-registry-owner-of reg (fp-entry-tag ee)))
+      (if (and (or (not sid0) (eq? sid0 'reinforce-staging))
+               (not (hash-ref DETECTOR-OR-SUPPORT-SYMS s #f))
+               (not (hash-has-key? leased-set (fp-entry-tag ee))))
+          (fl+ rs (flmax 0.5 (fp-entry-sup ee)))
+          rs)))
+  (define pooled-siege-parity
+    (cond
+      [(not (and home-breach? (not skirmish-mode?) (not last-stand-breach?) (pair? siege-locus-xy)))
+       9.9]
+      [else
+       (define sx0 (car siege-locus-xy))
+       (define sy0 (cdr siege-locus-xy))
+       (define vdx (fl- (car home-xy) sx0))
+       (define vdy (fl- (cdr home-xy) sy0))
+       (define vd (flmax 1.0 (flsqrt (fl+ (fl* vdx vdx) (fl* vdy vdy)))))
+       (define form-x (fl+ sx0 (fl* 8.0 (fl/ vdx vd)))) ; physics: 8.0t cohesive pooled engagement line
+       (define form-y (fl+ sy0 (fl* 8.0 (fl/ vdy vd))))
+       (define pooled-allies
+         (for/fold ([acc '()]) ([ee (in-list eligible-entries)])
+           (define s (fp-entry-sym ee))
+           (define sid0 (squad-registry-owner-of reg (fp-entry-tag ee)))
+           (define uh (fp-entry-unit ee))
+           (if (and (hash? uh)
+                    (not (hash-ref DETECTOR-OR-SUPPORT-SYMS s #f))
+                    (not (memq sid0 '(harass-prong-a harass-prong-b))))
+               (cons (hash-set (hash-set uh 'x form-x) 'y form-y) acc)
+               acc)))
+       (define siege-ees
+         (fp-grid-query-radius (frame-perception-enemy-all-grid fp) sx0 sy0 SIM-ENGAGE-HORIZON-TILES))
+       (define siege-e-units
+         (for/list ([se (in-list siege-ees)] #:when (not (fp-entry-bldg? se)))
+           (fp-entry-unit se)))
+       (define siege-e-bldgs
+         (for/list ([se (in-list siege-ees)] #:when (fp-entry-bldg? se))
+           (fp-entry-unit se)))
+       (if (null? pooled-allies)
+           0.0
+           (sim-verdict-trade-ratio
+            (simulate-squad-engagement pooled-allies siege-e-units
+                                       #:ally-buildings (frame-perception-ally-static-def fp)
+                                       #:enemy-buildings siege-e-bldgs
+                                       #:ally-upgrades ally-upgrades
+                                       #:enemy-upgrades enemy-upgs
+                                       #:posture 'defend-rush
+                                       #:eval-x sx0
+                                       #:eval-y sy0)))]))
+  (define nat-spine-xy
+    (let ([other-bases
+           (filter (lambda (bp)
+                     (fl> (dist2d (car bp) (cdr bp) (car home-xy) (cdr home-xy)) 6.0)) ; physics: >6.0t distinct owned base from Main
+                   base-pts)])
+      (if (null? other-bases)
+          home-xy
+          (argmin (lambda (bp) (dist2d (car bp) (cdr bp) (car home-xy) (cdr home-xy)))
+                  other-bases))))
+  (define prev-outer-regroup? (eq? (hash-ref v-sweep-ht 'outer-siege-regroup? #f) #t))
+  (define outer-parity-thresh
+    (if prev-outer-regroup? 0.80 0.78)) ; governor-param: 0.78x enter / 0.80x exit Lanchester parity Schmitt trigger
+  (define outer-siege-regroup?
+    (and home-breach?
+         (not skirmish-mode?)
+         (not last-stand-breach?)
+         (>= (length base-pts) 3) ; physics: >=3 bases required so Main+Natural spine exists rearward of sieged outer base
+         (pair? siege-locus-xy)
+         (fl> (dist2d (car siege-locus-xy) (cdr siege-locus-xy) (car home-xy) (cdr home-xy)) 30.0) ; physics: >30.0t outside Main base perimeter
+         (fl> (dist2d (car siege-locus-xy) (cdr siege-locus-xy) (car nat-spine-xy) (cdr nat-spine-xy)) 16.0) ; physics: >16.0t outside Natural spine wall/umbrella
+         (fl< pre-reinf-sup 18.0) ; pro-data: >=18 supply reinforcement convoy unlocks counter-engage
+         (fl< pooled-siege-parity outer-parity-thresh)))
+  (hash-set! v-sweep-ht 'outer-siege-regroup? outer-siege-regroup?)
 
   ;; 2b. Assign new or role-constrained units
   (define total-combat-sup (flmax 1.0 (fp-ally-army-supply fp)))
@@ -1069,6 +1256,10 @@
        (cond
          [skirmish-mode?
           (assign-tag! reg tag 'main-army frame)]
+         ;; Law 1: During outnumbered outer-base siege (<0.78x parity), pool fresh spawns in 'reinforce-staging
+         ;; at the rearward Main/Nat spine instead of streaming single-file into the siege!
+         [outer-siege-regroup?
+          (assign-tag! reg tag 'reinforce-staging frame)]
          [home-breach?
           (assign-tag! reg tag 'home-defense frame)]
          [(and (macro-tactical-intent-harass-enabled? intent)
@@ -1110,9 +1301,10 @@
                        (cons hx2 hy2)))))))
 
   (when home-breach?
-    ;; Pull all ReinforceStaging units immediately into HomeDefense
-    (for ([ee (in-list (entries-for 'reinforce-staging))])
-      (assign-tag! reg (fp-entry-tag ee) 'home-defense frame))
+    ;; Only pull ReinforceStaging into HomeDefense when NOT pooling at rearward anchor under Law 1
+    (unless outer-siege-regroup?
+      (for ([ee (in-list (entries-for 'reinforce-staging))])
+        (assign-tag! reg (fp-entry-tag ee) 'home-defense frame)))
     ;; Evaluate whether HomeDefense alone holds the breach
     (define hd-tags (squad-registry-tags-for reg 'home-defense))
     (define hd-enemy-x (if (pair? home-enemies) (rec-x (car home-enemies) SC2-DEFAULT-HOME-BASE-X) SC2-DEFAULT-HOME-BASE-X))
@@ -1132,7 +1324,7 @@
         (for ([ee (in-list (entries-for 'main-army))])
           (assign-tag! reg (fp-entry-tag ee) 'home-defense frame))))
     ;; When two own bases are breached > 24t apart by real combat raiders, split closer defenders into MainArmy
-    (when secondary-home-breach-pt
+    (when (and secondary-home-breach-pt (not outer-siege-regroup?))
       (define hx2 (car secondary-home-breach-pt))
       (define hy2 (cdr secondary-home-breach-pt))
       (for ([ee (in-list (entries-for 'home-defense))])
@@ -1151,14 +1343,19 @@
         (assign-tag! reg t 'main-army frame))))
 
   ;; 4. Convoy Merge Law ('reinforce-staging -> 'main-army, eliminating DRIP_FEED_COLLAPSE)
+  (define active-siege-xy (and outer-siege-regroup? siege-locus-xy))
   (define stage-anchor0
-    (compute-safe-staging-anchor fp base-pts SC2-DEFAULT-ENEMY-BASE-X SC2-DEFAULT-ENEMY-BASE-Y))
+    (compute-safe-staging-anchor fp base-pts SC2-DEFAULT-ENEMY-BASE-X SC2-DEFAULT-ENEMY-BASE-Y
+                                 #:home-xy home-xy
+                                 #:under-siege-xy active-siege-xy))
   (define-values (all-cx0 all-cy0 _all-sup0 _all-sp0)
     (entries-centroid-and-supply eligible-entries (car stage-anchor0) (cdr stage-anchor0)))
   (define obj-xy
     (resolve-primary-objective reg fp intent owm owm-ctx base-pts stage-anchor0 all-cx0 all-cy0 frame))
   (define stage-anchor
-    (compute-safe-staging-anchor fp base-pts (car obj-xy) (cdr obj-xy)))
+    (compute-safe-staging-anchor fp base-pts (car obj-xy) (cdr obj-xy)
+                                 #:home-xy home-xy
+                                 #:under-siege-xy active-siege-xy))
 
   (define main-entries0 (entries-for 'main-army))
   (define reinf-entries0 (entries-for 'reinforce-staging))
@@ -1177,8 +1374,16 @@
     (and (fl> (dist2d rcx0 rcy0 mcx0 mcy0) CONVOY-LINK-DIST-TILES)
          (fp-active-enemy-combat-within? fp mid-x mid-y CONVOY-INTERDICT-RADIUS)))
 
+  ;; During outer-siege-regroup?, hold ReinforceStaging pooled at stage-anchor until >=18 sup or >=0.80x parity!
   (cond
+    [outer-siege-regroup?
+     (when (fl>= rsup0 18.0) ; pro-data: >=18 supply pooled convoy releases into defense
+       (set! outer-siege-regroup? #f)
+       (hash-set! v-sweep-ht 'outer-siege-regroup? #f)
+       (for ([ee (in-list reinf-entries0)])
+         (assign-tag! reg (fp-entry-tag ee) 'home-defense frame)))]
     [(and (pair? reinf-entries0) (fl< msup0 CONVOY-MIN-SUPPLY)
+          (not home-breach?)
           (or (fl>= rsup0 CONVOY-MIN-SUPPLY) (fl<= rspread0 reinf-cohere-r)))
      ;; Promote cohesive initial wave directly to MainArmy
      (for ([ee (in-list reinf-entries0)])
@@ -1200,10 +1405,6 @@
 
   ;; 5. Update Per-Squad FSM, Belief-Augmented Sim & Neural Goal-Activation Cortex
   (define posture (macro-tactical-intent-posture intent))
-  (define timing-go?
-    (or active-power-spike?
-        (macro-tactical-intent-timing-attack-ready? intent)
-        (>= (frame-perception-supply-used fp) 188))) ; pro-data: >= 188 supply maxout push threshold
 
   (define (fl-tanh x)
     (define e2 (flexp (fl* -2.0 (clamp-fl x -15.0 15.0)))) ; physics: float overflow clamp
@@ -1220,7 +1421,6 @@
       [else 'Unknown]))
 
   ;; Track continuous combat-silence duration while holding map control (>90s decays stale fog belief)
-  (define v-sweep-ht (squad-registry-visited-sweep-pads reg))
   (define any-vis-enemy-combat?
     (let ([eg (frame-perception-enemy-all-grid fp)])
       (define ev (spatial-grid-entries eg))
@@ -1231,7 +1431,8 @@
              (not (memq esym '(scv probe drone drone-burrowed)))
              (or (not (entry-is-real-enemy-bldg? ee))
                  (memq esym '(bunker planetary-fortress photon-cannon spine-crawler
-                              spore-crawler missile-turret auto-turret)))))))
+                              spore-crawler missile-turret auto-turret
+                              nydus-canal nydus-worm pylon-overcharged)))))))
   (define prev-sil-f (hash-ref v-sweep-ht 'silence-prev-frame #f))
   (define dt-sil
     (if (exact-integer? prev-sil-f)
@@ -1253,7 +1454,6 @@
 
   (define my-race (frame-perception-race fp))
   (define is-z-fl (if (memq my-race '(Zerg zerg)) 1.0 0.0))
-  (define is-t-fl (if (memq my-race '(Terran terran)) 1.0 0.0))
   (define is-p-fl (if (memq my-race '(Protoss protoss)) 1.0 0.0))
   (define worker-cnt-fl (exact->inexact (length (frame-perception-ally-workers fp))))
   (define th-done-cnt (max 1 (length (frame-perception-ally-completed-ths fp))))
@@ -1270,20 +1470,12 @@
   (define g-rate-sec-fl
     (flmax 1.0 (fl* 0.87 (flmin (flmax 0.0 (fl- worker-cnt-fl 12.0))
                                 (fl* 3.0 (exact->inexact gas-done-cnt)))))) ; physics: ~0.87 G/s per gas worker
-  (define min-bank-sec-fl
-    (fl-tanh (fl/ (to-fl (frame-perception-minerals fp) 0.0)
-                  (flmax 15.0 (fl* m-rate-sec-fl 20.0))))) ; governor-param: 20s mineral income bank scale
-  (define gas-bank-sec-fl
-    (fl-tanh (fl/ (to-fl (frame-perception-vespene fp) 0.0)
-                  (flmax 10.0 (fl* g-rate-sec-fl 20.0))))) ; governor-param: 20s gas income bank scale
   (define prod-cnt-fl (exact->inexact (max 1 (length (frame-perception-ally-prod-bldgs fp)))))
   (define fac-drain-fl
     (fl-tanh (fl/ (fl* prod-cnt-fl 4.0) (flmax 5.0 (fl+ m-rate-sec-fl g-rate-sec-fl))))) ; governor-param: drain ratio
   (define t2-ready-fl (if (pair? (frame-perception-ally-tech-bldgs fp)) 1.0 0.0))
   (define sup-used-int (frame-perception-supply-used fp))
   (define t3-ready-fl (if (>= sup-used-int 130) 1.0 0.0)) ; pro-data: >=130 supply late-game tech tier proxy
-  (define upg-diff-fl
-    (fl-tanh (fl/ (exact->inexact (- (length ally-upgrades) (length enemy-upgs))) 2.0))) ; governor-param: 2-upgrade scale
   (define cheese-rem-fl
     (if (eq? posture 'cheese-commit)
         (clamp-fl (fl- 1.0 (fl/ (exact->inexact frame) 8064.0)) 0.20 1.0) ; pro-data: 6:00 (8064f) cheese horizon
@@ -1293,11 +1485,12 @@
       (fl+ hv (sim-unit-profile-value (lookup-sim-unit-profile (rec-sym he))))))
   (define max-stale-sec-fl (to-fl (hash-ref v-sweep-ht 'max-pad-stale-sec 60.0) 60.0))
   (define fog-stale-fl (clamp-fl (fl/ max-stale-sec-fl 120.0) 0.0 1.0)) ; physics: 120s staleness normalization
-  (define elapsed-phase-fl
-    (clamp-fl (fl/ (fl/ (exact->inexact frame) SC2-FASTER-FPS) 720.0) 0.0 1.0)) ; pro-data: 12:00 (720s) game phase scale
   (define sup-sat-fl
     (clamp-fl (fl/ (fl- (to-fl sup-used-int 0.0) 150.0) 40.0) 0.0 1.0)) ; physics: 150..190 supply ceiling saturation
   (define supply-cap-fog-mult (fl- 1.0 (fl* 0.85 sup-sat-fl))) ; governor-param: maxed supply discounts un-witnessed OWM bank
+  (define owm-air-share-fl (to-fl (owm-signals-enemy-air-share owm) 0.0))
+  (define _owm-cap-air-share-fl (to-fl (owm-signals-capital-air-share owm) 0.0))
+  (void _owm-cap-air-share-fl)
 
   (define views-rev '())
   (for ([sid (in-list CANONICAL-SQUAD-IDS)])
@@ -1323,8 +1516,10 @@
        (define-values (mx my msup _ms)
          (entries-centroid-and-supply main-ents-now (car stage-anchor) (cdr stage-anchor)))
        (define convoy-ready?
-         (and (fl>= sup (flmax CONVOY-MIN-SUPPLY (fl* CONVOY-MAIN-FRAC msup)))
+         (and (not outer-siege-regroup?)
+              (fl>= sup (flmax CONVOY-MIN-SUPPLY (fl* CONVOY-MAIN-FRAC msup)))
               (not corridor-blocked?)))
+       (define is-harass-prong? (not (not (memq sid '(harass-prong-a harass-prong-b)))))
        (define squad-in-own-terr?
          (or (eq? sid 'home-defense)
              (and (not skirmish-mode?) (point-in-own-territory? cx cy base-pts))))
@@ -1332,7 +1527,7 @@
        (define squad-obj
          (cond
            [(eq? sid 'home-defense)
-            (if (pair? home-enemies)
+            (if (and (pair? home-enemies) (not outer-siege-regroup?))
                 (cons (rec-x (car home-enemies) (car stage-anchor))
                       (rec-y (car home-enemies) (cdr stage-anchor)))
                 stage-anchor)]
@@ -1340,9 +1535,11 @@
             (if convoy-ready?
                 (cons mx my)
                 stage-anchor)]
-           [(and (memq sid '(harass-prong-a harass-prong-b))
+           [(and is-harass-prong?
                  (owm-tactical-context-urgent-scout-xy owm-ctx))
             (owm-tactical-context-urgent-scout-xy owm-ctx)]
+           [(and (eq? sid 'main-army) outer-siege-regroup?)
+            stage-anchor]
            [(and (eq? sid 'main-army) secondary-home-breach-pt)
             secondary-home-breach-pt]
            [(and (eq? sid 'main-army)
@@ -1381,11 +1578,16 @@
            [else
             (values (car squad-obj) (cdr squad-obj))]))
 
-       ;; Compute exact mineral+1.5*gas squad combat value
+       ;; Compute exact mineral+gas squad combat value and anti-air share
+       (define-values (raw-squad-val raw-squad-aa-val)
+         (for/fold ([vsum 0.0] [aasum 0.0]) ([ee (in-list ents)])
+           (define v0 (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym ee))))
+           (values (fl+ vsum v0)
+                   (if (fp-entry-anti-air? ee) (fl+ aasum v0) aasum))))
        (define squad-est-val
-         (flmax (fl* sup 62.5) ; physics: 62.5 fallback floor per supply
-                (for/fold ([vsum 0.0]) ([ee (in-list ents)])
-                  (fl+ vsum (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym ee)))))))
+         (flmax (fl* sup 62.5) raw-squad-val)) ; physics: 62.5 fallback floor per supply
+       (define ally-aa-share-fl
+         (clamp-fl (fl/ raw-squad-aa-val (flmax 1.0 raw-squad-val)) 0.0 1.0))
        (define vanguard-enemy-dist
          (for/fold ([md 999.0]) ([ee (in-list ents)])
            (define ne (nearest-real-enemy-entry fp (fp-entry-x ee) (fp-entry-y ee) 26.0
@@ -1397,7 +1599,81 @@
          (for/or ([ee (in-list ents)])
            (fp-active-enemy-combat-within? fp (fp-entry-x ee) (fp-entry-y ee) 18.0))) ; physics: 18.0t active combat / Tempest shell contact
 
-       ;; Resolve enemy main & confirmed OWM bases, decaying unseen belief when bases/production are cleared
+       ;; Harass Prong AA / Threat Outrange & Outgun Safety Check (Law 1)
+       (define harass-threat-outranges-or-outguns?
+         (and is-harass-prong?
+              (let* ([any-fly? (for/or ([ee (in-list ents)]) (fp-entry-air? ee))]
+                     [harass-tot-ehp
+                      (for/fold ([hsum 0.0]) ([ee (in-list ents)])
+                        (define uh (fp-entry-unit ee))
+                        (define p (lookup-sim-unit-profile (fp-entry-sym ee)))
+                        (define hp0 (if (hash? uh) (to-fl (hash-ref uh 'hp (sim-unit-profile-max-hp p)) (sim-unit-profile-max-hp p)) (sim-unit-profile-max-hp p)))
+                        (define sh0 (if (hash? uh) (to-fl (hash-ref uh 'shield 0.0) 0.0) 0.0))
+                        (fl+ hsum (flmax 10.0 (fl+ hp0 sh0))))]
+                     [max-h-rng
+                      (for/fold ([mr 0.0]) ([ee (in-list ents)])
+                        (define s (fp-entry-sym ee))
+                        (define p (lookup-sim-unit-profile s))
+                        (flmax mr (if (eq? s 'oracle)
+                                      4.0 ; physics: SC2 Oracle Pulsar Beam 4.0t range
+                                      (flmax (sim-unit-profile-gnd-range p) (sim-unit-profile-air-range p)))))]
+                     [near-threats
+                      (fp-grid-query-radius (frame-perception-enemy-all-grid fp) cx cy 22.0)]) ; physics: 22.0t harasser threat horizon
+                (define-values (t-val t-dps-11 max-e-rng)
+                  (for/fold ([tv 0.0] [tdps 0.0] [mer 0.0]) ([te (in-list near-threats)])
+                    (define tsym (fp-entry-sym te))
+                    (define ep (lookup-sim-unit-profile tsym))
+                    (define d-te
+                      (for/fold ([md (dist2d cx cy (fp-entry-x te) (fp-entry-y te))]) ([he (in-list ents)])
+                        (flmin md (dist2d (fp-entry-x he) (fp-entry-y he) (fp-entry-x te) (fp-entry-y te)))))
+                    (cond
+                      [any-fly?
+                       (define a-rng
+                         (case tsym
+                           [(queen) 8.0] ; physics: LotV Queen 8.0t anti-air range
+                           [(spore-crawler photon-cannon missile-turret) 7.0] ; physics: 7.0t static AA range
+                           [(bunker auto-turret) 6.0] ; physics: 6.0t Terran static AA range
+                           [(widow-mine-burrowed) 5.0] ; physics: 5.0t Widow Mine Sentinel Missile range
+                           [else (sim-unit-profile-air-range ep)]))
+                       (define a-dps
+                         (case tsym
+                           [(queen) 25.3] ; physics: LotV Queen 25.35 AA DPS
+                           [(spore-crawler) 24.6] ; physics: LotV Spore 24.6 AA DPS
+                           [(missile-turret) 39.3] ; physics: LotV Turret 39.3 AA DPS
+                           [(photon-cannon) 22.4] ; physics: LotV Cannon 22.4 AA DPS
+                           [(bunker) 19.6] ; physics: nominal 2-Marine Bunker AA DPS
+                           [(auto-turret) 31.5] ; physics: LotV Auto-Turret AA DPS
+                           [(widow-mine-burrowed) 50.0] ; physics: Sentinel Missile burst threat
+                           [else
+                            (if (fl> (sim-unit-profile-air-period ep) 0.0)
+                                (fl/ (fl* (exact->inexact (sim-unit-profile-air-hits ep))
+                                          (fl+ (sim-unit-profile-air-base ep) (sim-unit-profile-air-bonus ep)))
+                                     (sim-unit-profile-air-period ep))
+                                0.0)]))
+                       (if (fl> a-dps 0.0)
+                           (values (fl+ tv (sim-unit-profile-value ep))
+                                   (if (fl<= d-te 11.0) (fl+ tdps a-dps) tdps) ; physics: 11.0t immediate AA lethality zone
+                                   (flmax mer a-rng))
+                           (values tv tdps mer))]
+                      [else
+                       (define g-rng (sim-unit-profile-gnd-range ep))
+                       (define g-dps
+                         (if (and (not (memq tsym '(scv probe drone drone-burrowed)))
+                                  (fl> (sim-unit-profile-gnd-period ep) 0.0))
+                             (fl/ (fl* (exact->inexact (sim-unit-profile-gnd-hits ep))
+                                       (fl+ (sim-unit-profile-gnd-base ep) (sim-unit-profile-gnd-bonus ep)))
+                                  (sim-unit-profile-gnd-period ep))
+                             0.0))
+                       (if (fl> g-dps 0.0)
+                           (values (fl+ tv (sim-unit-profile-value ep))
+                                   (if (fl<= d-te 11.0) (fl+ tdps g-dps) tdps) ; physics: 11.0t immediate ground lethality zone
+                                   (flmax mer g-rng))
+                           (values tv tdps mer))])))
+                (or (fl> t-val (fl* 0.90 squad-est-val)) ; governor-param: >0.90x threat value outguns harasser
+                    (and (fl> max-e-rng (fl+ max-h-rng 0.5)) ; physics: enemy outranges harasser weapon
+                         (fl>= (fl* t-dps-11 2.5) (fl* 0.55 harass-tot-ehp))))))) ; physics: 2.5s incoming DPS >= 55% harasser EHP
+
+       ;; Resolve enemy main & estimated OWM bases, decaying unseen belief when bases/production are cleared
        (define eths (fp-all-enemy-townhall-entries fp))
        (define-values (enemy-main-x enemy-main-y)
          (cond
@@ -1509,13 +1785,16 @@
          (fl* raw-fog-val (fl* base-prod-decay silence-decay)))
 
        (define our-base-cnt (max 1 (length base-pts)))
+       ;; Law 1: Use estimated enemy bases rather than confirmed-only bases
        (define enemy-base-cnt
          (if enemy-ths-cleared?
              0
-             (max (length eths) (owm-tactical-context-confirmed-bases owm-ctx))))
+             (max (length eths)
+                  (owm-tactical-context-confirmed-bases owm-ctx)
+                  (if owm (owm-estimated-enemy-bases owm) 0))))
 
-       (define local-vis-enemy-val
-         (for/fold ([vv 0.0])
+       (define-values (local-vis-enemy-val local-vis-air-val)
+         (for/fold ([vv 0.0] [av 0.0])
                    ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
                                                        eval-x eval-y SIM-ENGAGE-HORIZON-TILES))])
            (define esym (fp-entry-sym ee))
@@ -1523,10 +1802,18 @@
                    (memq esym '(scv probe drone drone-burrowed))
                    (and (entry-is-real-enemy-bldg? ee)
                         (not (memq esym '(bunker planetary-fortress photon-cannon spine-crawler
-                                          spore-crawler missile-turret auto-turret)))))
-               vv
-               (fl+ vv (sim-unit-profile-value (lookup-sim-unit-profile esym))))))
+                                          spore-crawler missile-turret auto-turret
+                                          nydus-canal nydus-worm pylon-overcharged)))))
+               (values vv av)
+               (let ([v0 (sim-unit-profile-value (lookup-sim-unit-profile esym))])
+                 (values (fl+ vv v0)
+                         (if (fp-entry-air? ee) (fl+ av v0) av))))))
        (define vis-val (flmax (fp-enemy-visible-army-val fp) local-vis-enemy-val))
+       (define vis-air-share
+         (if (fl> local-vis-enemy-val 0.0)
+             (clamp-fl (fl/ local-vis-air-val local-vis-enemy-val) 0.0 1.0)
+             0.0))
+       (define enemy-air-share-fl (flmax owm-air-share-fl vis-air-share))
 
        ;; Localized unseen fog defender value at (eval-x, eval-y) for belief-augmented combat-sim
        (define obj-in-own-terr?
@@ -1542,7 +1829,7 @@
            [(or (not owm)
                 obj-in-own-terr?
                 skirmish-mode?
-                (and (memq sid '(harass-prong-a harass-prong-b))
+                (and is-harass-prong?
                      (not active-combat-contact?)))
             0.0]
            [active-combat-contact?
@@ -1561,10 +1848,11 @@
             (define extra-bases (max 0 (- enemy-base-cnt our-base-cnt)))
             (define stretch-mult
               (fl/ 1.0 (fl+ 1.0 (fl* 0.22 (exact->inexact extra-bases))))) ; physics: multi-base defender dispersion
+            ;; Law 1: Never cut eff-fog-reserve posture multiplier below 0.80x
             (define posture-mult
               (cond
-                [(eq? posture 'cheese-commit) 0.20] ; governor-param: cheese all-in hits before full standing reserve
-                [active-power-spike? 0.50]          ; governor-param: timing spike hits mid-transition before unspent bank spawns
+                [(eq? posture 'cheese-commit) 0.80] ; governor-param: 0.80x minimum fog-reserve floor
+                [raw-power-spike? 0.80]             ; governor-param: 0.80x minimum fog-reserve floor on upgrade spike
                 [else 1.00]))
             (define discount (fl* alpha-dist (fl* stretch-mult posture-mult)))
             (define unseen-rem (fl* supply-cap-fog-mult (flmax 0.0 (fl- eff-believed-enemy-val vis-val))))
@@ -1573,7 +1861,7 @@
               (clamp-fl (fl- 1.0 (fl/ eff-believed-enemy-val 3600.0)) 0.0 1.0)) ; governor-param: tapers march production as standing army approaches cap
             (define r-march
               (if (and (not enemy-ths-cleared?)
-                       (not active-power-spike?)
+                       (not raw-power-spike?)
                        (not (eq? posture 'cheese-commit))
                        (< sup-used-int 170) ; pro-data: <170 supply still grows by staging rather than marching into reinforcement
                        (fl> raw-fog-val 0.0)
@@ -1583,69 +1871,114 @@
                   0.0))
             (fl+ (fl* discount unseen-rem) r-march)]))
 
-       (define eff-timing-commit?
-         (and timing-go?
-              (or active-power-spike?
-                  (>= sup-used-int 170) ; pro-data: >=170 supply maxed timing commit
-                  (fl<= eff-fog-reserve 50.0)))) ; governor-param: require >=1.0x trade against non-trivial unscouted fog
-       (define verdict0
+       (define contested-believed-val (fl+ vis-val eff-fog-reserve))
+       (define ally-tot-val (flmax squad-est-val (fp-ally-army-val fp)))
+       (define believed-parity-ratio
+         (fl/ squad-est-val (flmax 150.0 contested-believed-val))) ; physics: squad combat value vs believed enemy value
+       (define pre-decisive-lead?
+         (and (>= sup-used-int 110) ; pro-data: >=110 total supply macro army lead threshold
+              (fl>= sup 24.0) ; pro-data: >=24 squad supply cohesive push floor
+              (fl>= believed-parity-ratio 1.50))) ; governor-param: >=1.50x believed parity lead
+
+       (define pre-timing-commit?
+         (or pre-decisive-lead?
+             (and (or raw-power-spike?
+                      (macro-tactical-intent-timing-attack-ready? intent)
+                      (>= sup-used-int 188)) ; pro-data: >=188 supply maxout push threshold
+                  (or (and raw-power-spike?
+                           (or (not (eq? spike-upg-sym 'stimpack))
+                               (>= medivac-cnt 1))) ; pro-data: >=1 Medivac enabler for Stimpack timing
+                      (>= sup-used-int 170) ; pro-data: >=170 supply maxed timing commit
+                      (fl<= eff-fog-reserve 50.0))))) ; governor-param: require >=1.0x trade against non-trivial unscouted fog
+       (define pre-verdict0
          (evaluate-perception-engagement fp tags eval-x eval-y
                                          #:ally-upgrades ally-upgrades
                                          #:enemy-upgrades enemy-upgs
                                          #:chokes chokes
                                          #:allow-orbital-scan? (macro-tactical-intent-allow-orbital-scan? intent)
                                          #:posture posture
-                                         #:timing-commit? eff-timing-commit?
+                                         #:timing-commit? pre-timing-commit?
                                          #:fog-reserve-val eff-fog-reserve
                                          #:enemy-race erace))
 
-       ;; Evaluate 28-dim Goal-Activation Cortex (push, hold, retreat, sweep) with 0.08 Schmitt-trigger hysteresis
-       (define contested-believed-val (fl+ vis-val eff-fog-reserve))
-       (define ally-tot-val (flmax squad-est-val (fp-ally-army-val fp)))
-       (define aa-def-fl
-         (if (and (owm-tactical-context-requires-anti-air? owm-ctx)
-                  (not (for/or ([ee (in-list ents)]) (fp-entry-anti-air? ee))))
-             0.80 ; governor-param: squad lacks anti-air against known air threat
-             0.0))
+       (define pre-sim-trade-ratio (sim-verdict-trade-ratio pre-verdict0))
+       ;; Law 1: Enabler-gated power spike (Stimpack requires >=1 Medivac OR >=1.30x trade parity; others >=0.90x)
+       (define spike-enabler-ok?
+         (cond
+           [(eq? spike-upg-sym 'stimpack)
+            (or (>= medivac-cnt 1) ; pro-data: >=1 Medivac sustains Stimpack HP burn
+                (fl>= pre-sim-trade-ratio 1.30))] ; governor-param: >=1.30x overwhelming parity permits 0-Medivac Stim push
+           [else
+            (fl>= pre-sim-trade-ratio 0.90)])) ; governor-param: >=0.90x minimum parity gate for upgrade timing push
+       (define active-power-spike?
+         (and raw-power-spike? spike-enabler-ok?))
+       (define verdict0
+         (if (and active-power-spike? (not pre-timing-commit?))
+             (evaluate-perception-engagement fp tags eval-x eval-y
+                                             #:ally-upgrades ally-upgrades
+                                             #:enemy-upgrades enemy-upgs
+                                             #:chokes chokes
+                                             #:allow-orbital-scan? (macro-tactical-intent-allow-orbital-scan? intent)
+                                             #:posture posture
+                                             #:timing-commit? #t
+                                             #:fog-reserve-val eff-fog-reserve
+                                             #:enemy-race erace)
+             pre-verdict0))
+       (define sim-trade-ratio (sim-verdict-trade-ratio verdict0))
+       (define decisive-believed-lead?
+         (and pre-decisive-lead?
+              (fl>= sim-trade-ratio 1.15))) ; physics: combat-sim confirms >=1.15x favorable trade on lead push
+       (define timing-go?
+         (or active-power-spike?
+             decisive-believed-lead?
+             (macro-tactical-intent-timing-attack-ready? intent)
+             (>= sup-used-int 188))) ; pro-data: >=188 supply maxout push threshold
+
+       ;; Evaluate 28-dim Goal-Activation Cortex via unified make-belief-consistent-goal-features
+       (define eff-vis-for-feats
+         (if (and (not active-combat-contact?)
+                  (not enemy-ths-cleared?)
+                  (fl> eff-fog-reserve vis-val))
+             contested-believed-val
+             vis-val))
        (define g-feats
-         (goal-features
-          sat-ratio-fl
-          worker-cap-frac-fl
-          min-bank-sec-fl
-          gas-bank-sec-fl
-          fac-drain-fl
-          0.25 ; governor-param: neutral open-slot prior in tactical squad evaluation
-          0.0
-          (fl-tanh (fl/ (exact->inexact (- our-base-cnt enemy-base-cnt)) 2.5)) ; physics: 2.5-base normalization
-          0.0
-          cheese-rem-fl
-          t2-ready-fl
-          t3-ready-fl
-          upg-diff-fl
-          aa-def-fl
-          (clamp-fl (fl/ (flmax sup total-combat-sup) 120.0) 0.0 1.0) ; physics: 120 combat supply maxout scale
-          (fl-tanh (fllog (fl/ (fl+ squad-est-val 150.0)
-                               (fl+ (if (and (not active-combat-contact?)
-                                             (not enemy-ths-cleared?)
-                                             (fl> eff-fog-reserve vis-val))
-                                        contested-believed-val
-                                        vis-val)
-                                    150.0)))) ; physics: smoothed local parity (uses fog reserve when unscouted)
-          (fl-tanh (fllog (fl/ (fl+ squad-est-val 200.0) (fl+ contested-believed-val 200.0)))) ; physics: smoothed believed log-parity
-          (fl-tanh (fl/ home-e-val (flmax 200.0 (fl+ (fl* ally-tot-val 0.70) 150.0)))) ; physics: home threat ratio
-          (fl-tanh (fl/ (owm-tactical-context-imminent-supply owm-ctx)
-                        (flmax 8.0 (fl+ total-combat-sup 4.0)))) ; physics: midmap reachable threat ratio
-          (fl-tanh (fl/ (fl- (sim-verdict-commit-net-delta verdict0)
-                             (sim-verdict-retreat-net-delta verdict0))
-                        (flmax 250.0 squad-est-val))) ; physics: normalized 8s counterfactual commit advantage
-          (clamp-fl (sim-verdict-surviving-value-frac verdict0) 0.0 1.0)
-          (clamp-fl (sim-verdict-first-contact-loss-frac verdict0) 0.0 1.0)
-          (if active-power-spike? 1.0 0.0)
-          fog-stale-fl
-          elapsed-phase-fl
-          is-z-fl
-          is-t-fl
-          is-p-fl))
+         (make-belief-consistent-goal-features
+          #:race my-race
+          #:workers worker-cnt-fl
+          #:ready-bases th-done-cnt
+          #:ready-geysers gas-done-cnt
+          #:sat-ratio sat-ratio-fl
+          #:worker-cap-frac worker-cap-frac-fl
+          #:avail-min (to-fl (frame-perception-minerals fp) 0.0)
+          #:avail-gas (to-fl (frame-perception-vespene fp) 0.0)
+          #:min-rate-sec m-rate-sec-fl
+          #:gas-rate-sec g-rate-sec-fl
+          #:facility-drain-ratio fac-drain-fl
+          #:open-slot-frac 0.25 ; governor-param: neutral open-slot prior in tactical squad evaluation
+          #:our-bases our-base-cnt
+          #:enemy-estimated-bases enemy-base-cnt
+          #:cheese-window-rem cheese-rem-fl
+          #:t2-ready t2-ready-fl
+          #:t3-ready t3-ready-fl
+          #:our-upgrade-count (length ally-upgrades)
+          #:enemy-upgrade-count (length enemy-upgs)
+          #:enemy-air-share enemy-air-share-fl
+          #:ally-aa-share ally-aa-share-fl
+          #:requires-anti-air? (owm-tactical-context-requires-anti-air? owm-ctx)
+          #:ally-army-supply (flmax sup total-combat-sup)
+          #:supply-used sup-used-int
+          #:ally-army-val squad-est-val
+          #:visible-enemy-val eff-vis-for-feats
+          #:believed-enemy-val contested-believed-val
+          #:home-enemy-val home-e-val
+          #:imminent-enemy-supply (owm-tactical-context-imminent-supply owm-ctx)
+          #:sim-commit-net-delta (sim-verdict-commit-net-delta verdict0)
+          #:sim-retreat-net-delta (sim-verdict-retreat-net-delta verdict0)
+          #:sim-survive-frac (sim-verdict-surviving-value-frac verdict0)
+          #:sim-pre-shot-loss-frac (sim-verdict-first-contact-loss-frac verdict0)
+          #:power-spike-active (if active-power-spike? 1.0 0.0)
+          #:fog-staleness fog-stale-fl
+          #:frame frame))
        (define goals (evaluate-goal-cortex g-feats))
        (define g-push (goal-activations-push goals))
        (define g-hold (goal-activations-hold goals))
@@ -1660,7 +1993,6 @@
        (define dwell (- frame (squad-record-state-entered-frame sq)))
        (define standoff-r (sim-verdict-standoff-radius verdict0))
        (define raw-rec (sim-verdict-recommended-action verdict0))
-       (define sim-trade-ratio (sim-verdict-trade-ratio verdict0))
 
        (define schmitt-atk-bias
          (cond
@@ -1670,10 +2002,20 @@
        (define schmitt-ret-bias
          (if (eq? prev-state 'retreat) GOAL-SCHMITT-HYSTERESIS 0.0))
 
+       ;; Law 1: Allow retreat inside own-terr? during outnumbered outer-base siege or AA-outgunned harass!
+       (define dist-to-stage-anchor
+         (dist2d cx cy (car stage-anchor) (cdr stage-anchor)))
+       (define can-retreat-here?
+         (or (not own-terr?)
+             (and outer-siege-regroup?
+                  (not last-stand-breach?)
+                  (fl> dist-to-stage-anchor 11.0)) ; physics: >11.0t forward of rearward Main/Nat staging pocket
+             (and is-harass-prong? harass-threat-outranges-or-outguns?)))
+
        (define neural-retreat?
          (and active-combat-contact?
               (not (eq? raw-rec 'commit))
-              (not own-terr?)
+              can-retreat-here?
               (not skirmish-mode?)
               (not (eq? posture 'cheese-commit))
               (fl> (fl+ g-ret schmitt-ret-bias) (fl+ 0.62 g-atk)))) ; governor-param: neural retreat margin in active contact
@@ -1683,23 +2025,37 @@
                 (define p (lookup-sim-unit-profile (fp-entry-sym ee)))
                 (and (zero? (sim-unit-profile-gnd-hits p))
                      (zero? (sim-unit-profile-air-hits p))))))
+       (define energized-oracle-harass?
+         (and is-harass-prong?
+              pure-weaponless-caster-squad?
+              (not harass-threat-outranges-or-outguns?)
+              (for/or ([ee (in-list ents)])
+                (define uh (fp-entry-unit ee))
+                (and (eq? (fp-entry-sym ee) 'oracle)
+                     (fl>= (if (hash? uh) (to-fl (hash-ref uh 'energy 0.0) 0.0) 0.0) 35.0))))) ; physics: >=35e Pulsar Beam raid energy
 
        (define neural-push-go?
-         (or obj-in-own-terr?
+         (or (and obj-in-own-terr? (not outer-siege-regroup?))
              skirmish-mode?
+             decisive-believed-lead?
              (and active-combat-contact?
-                  (or own-terr?
+                  (or (and own-terr? (not outer-siege-regroup?))
                       (eq? raw-rec 'commit))) ; physics: combat-sim already gated active-contact commit/dive/host-punish
              (not owm)
              (fl>= (fl+ g-atk schmitt-atk-bias) (fl* 0.42 g-hold)))) ; governor-param: calibrated prior-adjusted push/sweep threshold
 
        (define eff-rec
          (cond
+           [(and is-harass-prong? harass-threat-outranges-or-outguns?)
+            'retreat]
+           [energized-oracle-harass?
+            'commit]
            [pure-weaponless-caster-squad?
             (if (fl<= vanguard-enemy-dist 12.0) 'retreat 'standoff)] ; physics: 0-weapon spellcasters kite outside 12.0t between casts
-           [(and (memq sid '(harass-prong-a harass-prong-b))
-                 (not active-combat-contact?))
-            'commit]
+           [(and outer-siege-regroup?
+                 (memq sid '(home-defense main-army))
+                 (fl< sim-trade-ratio 0.78)) ; governor-param: <0.78x outnumbered outer-base siege pulls back to spine
+            (if (fl> dist-to-stage-anchor 11.0) 'retreat 'standoff)]
            [(and (eq? raw-rec 'await-detector) (fl<= vanguard-enemy-dist 11.0)) ; physics: <=11.0t undetected stealth threat forces pullback
             'retreat]
            [(eq? raw-rec 'retreat) 'retreat]
@@ -1709,7 +2065,8 @@
            [else raw-rec]))
 
        (define decisive-cortex-drive?
-         (or (and enemy-ths-cleared? (fl>= g-swp 0.55)) ; governor-param: cleared-TH endgame sweep drive
+         (or decisive-believed-lead?
+             (and enemy-ths-cleared? (fl>= g-swp 0.55)) ; governor-param: cleared-TH endgame sweep drive
              (and (fl>= sup 28.0) (fl>= g-push 0.68))   ; governor-param: >=28 sup high-confidence push drive
              (>= sup-used-int 170)))                    ; pro-data: >=170 total supply maxout push
 
@@ -1729,13 +2086,17 @@
                   (and (fp-entry-bldg? ae)
                        (pair? (fp-grid-query-radius eg (fp-entry-x ae) (fp-entry-y ae) 16.0))))))) ; physics: 16.0t structure defense perimeter
        (define emergency-retreat-dwell?
-         (and (not own-terr?)
-              (or neural-retreat?
-                  (fl< sim-trade-ratio 0.65)))) ; governor-param: heavily outgunned <0.65x uses <=8f emergency retreat dwell
+         (and can-retreat-here?
+              (or (and is-harass-prong? harass-threat-outranges-or-outguns?)
+                  outer-siege-regroup?
+                  neural-retreat?
+                  (fl< sim-trade-ratio 0.65)))) ; governor-param: heavily outgunned <0.65x uses fast retreat dwell
        (define req-commit-dwell
-         (if emergency-retreat-dwell?
-             8 ; governor-param: 8-frame (0.36s) emergency retreat dwell outside own territory
-             SQUAD-COMMIT-DWELL-FRAMES))
+         (cond
+           [(and is-harass-prong? harass-threat-outranges-or-outguns?) 0] ; physics: instant 0f peel when AA outguns harasser
+           [emergency-retreat-dwell? 8] ; governor-param: 8-frame (0.36s) emergency retreat dwell
+           [else SQUAD-COMMIT-DWELL-FRAMES]))
+       (define spike-cohesive? (fl<= sp80 cohere-r))
 
        (define next-state
          (cond
@@ -1746,22 +2107,30 @@
               [(and (fl<= sp80 cohere-r)
                     (fl>= sup CONVOY-MIN-SUPPLY)
                     (not corridor-blocked?)
+                    (not outer-siege-regroup?)
                     (not (eq? eff-rec 'retreat)))
                'stage]
               [else 'regroup])]
            [(eq? sid 'home-defense)
-            ;; Own-Territory Non-Retreat Law: defend structures, mineral lines, wall, and <=26t home breaches
-            (if (or (and (pair? home-enemies) (eq? eff-rec 'commit))
-                    home-raider-within-26?
-                    (fp-enemy-near-th-26? fp)
-                    enemy-near-any-bldg?
-                    (fl<= enemy-dist 26.0)) ; physics: 26.0t base/mineral-line cliff-jump intercept radius
-                'commit
-                'stage)]
+            (cond
+              ;; Law 1: Outnumbered outer-base siege (<0.78x parity, >=14t clear of Main core) -> retreat forward
+              ;; defenders to rearward Main/Nat spine and stage there until pooled parity >=0.80x or >=18 sup!
+              [outer-siege-regroup?
+               (if (and (fl<= enemy-dist 24.0) (fl> dist-to-stage-anchor 11.0)) ; physics: <=24t of outer siege & >11t from spine
+                   'retreat
+                   'stage)]
+              [(or last-stand-breach?
+                   (and (pair? home-enemies) (eq? eff-rec 'commit))
+                   home-raider-within-26?
+                   (fp-enemy-near-th-26? fp)
+                   enemy-near-any-bldg?
+                   (fl<= enemy-dist 26.0)) ; physics: 26.0t base/mineral-line cliff-jump intercept radius
+               'commit]
+              [else 'stage])]
            [skirmish-mode?
             (cond
               [(eq? eff-rec 'commit) 'commit]
-              [(and (eq? eff-rec 'retreat) (not own-terr?)) 'retreat]
+              [(and (eq? eff-rec 'retreat) can-retreat-here?) 'retreat]
               [else 'stage])]
            [else
             (define safety-floor (macro-tactical-intent-army-safety-floor intent))
@@ -1773,7 +2142,7 @@
             (define min-expedition-sup
               (if active-power-spike? 16.0 22.0)) ; pro-data: minimum cohesive expedition supply (16 spike, 22 standard)
             (define safety-expedition-sup
-              (if (or active-power-spike? (fl>= sup 32.0)) ; pro-data: >=32 supply cohesive army satisfies floor cap
+              (if (or active-power-spike? decisive-believed-lead? (fl>= sup 32.0)) ; pro-data: >=32 supply cohesive army satisfies floor cap
                   0.0
                   (flmin 24.0 (fl* 0.85 safety-floor)))) ; governor-param: 0.85 * safety-floor expedition floor capped at 24 sup
             (define midmap-favorable-contact?
@@ -1782,14 +2151,22 @@
                    (eq? raw-rec 'commit)))
             (define expedition-mass-ok?
               (or (not (eq? sid 'main-army))
-                  obj-in-own-terr?
+                  (and obj-in-own-terr? (not outer-siege-regroup?))
                   skirmish-mode?
                   (eq? posture 'cheese-commit)
                   enemy-ths-cleared?
+                  decisive-believed-lead?
                   (>= sup-used-int 170) ; pro-data: >=170 total supply maxout expedition
                   midmap-favorable-contact?
                   (and (fl>= sup min-expedition-sup)
                        (fl>= sup safety-expedition-sup))))
+            (define own-terr-intercept-ok?
+              (and own-terr?
+                   (not outer-siege-regroup?)
+                   (not (and is-harass-prong? harass-threat-outranges-or-outguns?))
+                   (or last-stand-breach?
+                       home-raider-within-26?
+                       (fl<= enemy-dist 26.0)))) ; physics: 26.0t own-territory holdable invader intercept
             (case prev-state
               [(regroup)
                (cond
@@ -1797,46 +2174,42 @@
                            expedition-mass-ok?
                            (not safety-hold-lock?)
                            (or decisive-cortex-drive?
-                               active-power-spike?
-                               (memq sid '(harass-prong-a harass-prong-b))
+                               (and active-power-spike? spike-cohesive?)
+                               is-harass-prong?
                                (fl<= enemy-dist 18.0) ; physics: immediate combat contact skips pre-march stage dwell
                                (and (fl<= sp80 cohere-r)
                                     (>= dwell SQUAD-STAGE-DWELL-FRAMES)
                                     (or timing-go? (fl>= sup safety-floor)))))
-                      (and own-terr?
-                           (or home-raider-within-26?
-                               (fl<= enemy-dist 26.0)))) ; physics: 26.0t own-territory Reaper/Adept/invader intercept
+                      own-terr-intercept-ok?)
                   'commit]
-                 [(and (eq? eff-rec 'retreat) (not own-terr?)) 'retreat]
+                 [(and (eq? eff-rec 'retreat) can-retreat-here?) 'retreat]
                  [(or (fl<= sp80 cohere-r) (fl<= enemy-dist 20.0)) ; physics: never yank frontline units home in regroup
                   'stage]
                  [else 'regroup])]
               [(stage)
                (cond
-                 [(or (and own-terr?
-                           (or home-raider-within-26?
-                               (fl<= enemy-dist 26.0))) ; physics: 26.0t own-territory Reaper/Adept/invader intercept
+                 [(or own-terr-intercept-ok?
                       (and (eq? eff-rec 'commit)
                            expedition-mass-ok?
                            (not safety-hold-lock?)
                            (or (>= dwell SQUAD-STAGE-DWELL-FRAMES)
                                decisive-cortex-drive?
-                               active-power-spike?
-                               (memq sid '(harass-prong-a harass-prong-b))
+                               (and active-power-spike? spike-cohesive?)
+                               is-harass-prong?
                                (fl<= enemy-dist 18.0)) ; physics: immediate combat contact commits without 18f wait
                            (or timing-go?
                                decisive-cortex-drive?
-                               (memq sid '(harass-prong-a harass-prong-b))
+                               is-harass-prong?
                                (fl>= sup safety-floor)
                                (fl<= enemy-dist (flmax 18.0 standoff-r)))))
                   'commit]
-                 [(and (eq? eff-rec 'retreat) (not own-terr?))
+                 [(and (eq? eff-rec 'retreat) can-retreat-here?)
                   'retreat]
                  [else 'stage])]
               [(commit)
                (cond
                  [(and (eq? eff-rec 'retreat)
-                       (not own-terr?)
+                       can-retreat-here?
                        (>= dwell req-commit-dwell))
                   'retreat]
                  [(and (or (not (eq? eff-rec 'commit))
@@ -1848,13 +2221,16 @@
               [(retreat)
                (cond
                  [(and (eq? eff-rec 'commit)
+                       (not (and is-harass-prong? harass-threat-outranges-or-outguns?))
                        (fl<= enemy-dist 14.0)) ; physics: punish newly exposed close host/siege target immediately
                   'commit]
-                 [(and (for/or ([pt (in-list base-pts)])
+                 [(and (not outer-siege-regroup?)
+                       (not (and is-harass-prong? harass-threat-outranges-or-outguns?))
+                       (for/or ([pt (in-list base-pts)])
                          (fl<= (dist2d cx cy (car pt) (cdr pt)) 30.0)) ; physics: 30.0t inner base arrival exits retreat cleanly
                        (>= dwell SQUAD-RETREAT-DWELL-FRAMES))
                   'stage]
-                 [(and (fl<= (dist2d cx cy (car stage-anchor) (cdr stage-anchor)) 12.0) ; physics: arrived at staging pocket
+                 [(and (fl<= dist-to-stage-anchor 12.0) ; physics: arrived at rearward staging pocket
                        (>= dwell SQUAD-RETREAT-DWELL-FRAMES))
                   'stage]
                  [(and (eq? eff-rec 'commit)
@@ -1879,8 +2255,12 @@
                   (and owm (not obj-in-own-terr?)))))
        (define-values (ax ay)
          (case next-state
-           [(regroup retreat)
+           [(regroup)
             (values (car stage-anchor) (cdr stage-anchor))]
+           [(retreat)
+            (if (and is-harass-prong? (fl<= dist-to-stage-anchor 14.0)) ; physics: retreat deep to Main when AA chases past Natural
+                (values (car home-xy) (cdr home-xy))
+                (values (car stage-anchor) (cdr stage-anchor)))]
            [(stage)
             (define tx eval-x)
             (define ty eval-y)
@@ -1888,7 +2268,8 @@
             (define dy (fl- cy ty))
             (define d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
             (cond
-              [(and (eq? sid 'home-defense) (not (pair? home-enemies)))
+              [(or outer-siege-regroup?
+                   (and (eq? sid 'home-defense) (not (pair? home-enemies))))
                (values (car stage-anchor) (cdr stage-anchor))]
               [hold-home-pocket?
                (values (car stage-anchor) (cdr stage-anchor))]

@@ -5069,8 +5069,11 @@
                              (memv (sc2-raw-unit-command-target-unit-tag c) '(9234 9235 9236 9237))
                              (macro-econ-cmd? c)))
             xfer-early-cmds))
+  (define xfer-nat-worker-cnt
+    (for/sum ([c (in-list xfers-to-nat)])
+      (length (sc2-raw-unit-command-unit-tags c))))
   (check-true "l23-p0-1c-bp88-natural-immediately-splits-2-workers-at-p1-from-15-of-16-main"
-              (= (length xfers-to-nat) 2))
+              (= xfer-nat-worker-cnt 2))
 
   ;; L23-P0-1d + L61 (`#1609`): Midgame (`> 2688`) idle MULE re-tasking purified to Tier P3!
   (define idle-mule-23 (mk-l23-u 9280 268 1 25.0 28.5 #:hp 60.0 #:rad 0.375 #:orders '()))
@@ -6598,8 +6601,10 @@
                       (list cc-mo ref-mo scv-g1 scv-g2 scv-id map-m-safe map-m-camp enemy-tnk)
                       '() '() #f '() '() '() '() '() '())))
   (define mo-cmds-by-w
-    (for/hasheqv ([c (in-list mo-cmds)] #:when (sc2-raw-unit-command? c))
-      (values (first (sc2-raw-unit-command-unit-tags c)) c)))
+    (for*/hasheqv ([c (in-list mo-cmds)]
+                   #:when (sc2-raw-unit-command? c)
+                   [wtag (in-list (sc2-raw-unit-command-unit-tags c))])
+      (values wtag c)))
   (define (mo-sent-to-safe-fog? wtag)
     (define c (hash-ref mo-cmds-by-w wtag #f))
     (and (sc2-raw-unit-command? c)
@@ -8010,8 +8015,8 @@
                                  #:build-version "abcd1234_9876fedc"
                                  #:build-timestamp-utc "2026-11-20T18:35:00Z"))
   (define cfg-j (bytes->jsexpr cfg-bstr))
-  (define tmp-dir-a (make-temporary-file "mothman-l36-cfg-~a" 'directory))
-  (define tmp-dir-b (make-temporary-file "mothman-l36-src-~a" 'directory))
+  (define tmp-dir-a (make-temporary-file "mothman-l36-cfg-~a" 'directory "/tmp"))
+  (define tmp-dir-b (make-temporary-file "mothman-l36-src-~a" 'directory "/tmp"))
   (define prev-env (getenv "MOTHMAN_BUILD_VERSION"))
   (define meta-zip #f)
   (define meta-src #f)

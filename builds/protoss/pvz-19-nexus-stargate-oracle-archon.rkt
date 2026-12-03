@@ -21,11 +21,8 @@
    [@stargate oracle #:chrono #t]                     ; 2:52 Chrono Oracle #1
    [34  expand]                                       ; 3:20 Fast 3rd Nexus (#3)
    [37  oracle 2    #:chrono #t]                      ; 3:35 Safety / Stasis Oracle #2
-   [39  assimilator #:total 3]                        ; 3:45 Geyser #3 (>= 35 Probes @ 4m)
-   [44  twilight-council]
-   [45  gateway +2]                                   ; 3-Gate before Charge surge
-   [49  assimilator #:total 4]                        ; Geyser #4 on Natural/3rd
-   [52  forge])
+   [40  assimilator #:total 3]                        ; 3:48 Geyser #3 (>= 34 Probes @ 4m)
+   [41  gateway +2])                                  ; 3-Gate convergence into Robo/Charge handoff
 
   #:energy
   (#:chrono-targets (oracle probe warp-gate-research charge protoss-ground-weapons-1)
@@ -34,11 +31,11 @@
   #:branches
   ([(enemy-worker-rush?)               -> (abort-to-handoff #:posture defend-worker-rush)]
    [(enemy-early-pool?)                -> PvZ-ANTI-EARLY-POOL]
-   [(enemy-1base-allin? #:by 2:20)     -> PvZ-ANTI-EARLY-POOL])
+   [(enemy-1base-allin? #:by 2:55)     -> PvZ-ANTI-EARLY-POOL])
 
   #:handoff
-  (#:at (and (started? twilight-council) (>= total-bases 3))
+  (#:at (all-steps-started?)
    #:comp ([zealot 0.35] [immortal 0.25] [archon 0.25] [stalker 0.15])
-   #:tech-chain (robotics-facility templar-archive robotics-bay)
+   #:tech-chain (robotics-facility twilight-council forge templar-archive robotics-bay)
    #:upgrades (charge protoss-ground-weapons-1 psi-storm
                protoss-ground-weapons-2 protoss-ground-armor-1)))

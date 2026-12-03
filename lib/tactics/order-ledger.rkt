@@ -440,33 +440,65 @@
      (define tgt-x (hash-ref u 'order-target-x #f))
      (define tgt-y (hash-ref u 'order-target-y #f))
      (define prog (hash-ref u 'order-progress 0.0))
+     (define (order-ability-id o fallback)
+       (define v1 (hash-ref o 'ability-id LEDGER-MISS))
+       (if (not (eq? v1 LEDGER-MISS))
+           v1
+           (let ([v2 (hash-ref o 'ability_id LEDGER-MISS)])
+             (if (not (eq? v2 LEDGER-MISS))
+                 v2
+                 (hash-ref o 'ability fallback)))))
+     (define (order-target-id o fallback)
+       (define v1 (hash-ref o 'target-id LEDGER-MISS))
+       (if (not (eq? v1 LEDGER-MISS))
+           v1
+           (let ([v2 (hash-ref o 'target_tag LEDGER-MISS)])
+             (if (not (eq? v2 LEDGER-MISS))
+                 v2
+                 (hash-ref o 'target-unit-tag fallback)))))
+     (define (order-target-x o fallback)
+       (define v1 (hash-ref o 'target-x LEDGER-MISS))
+       (if (not (eq? v1 LEDGER-MISS))
+           v1
+           (let ([v2 (hash-ref o 'tx LEDGER-MISS)])
+             (if (not (eq? v2 LEDGER-MISS))
+                 v2
+                 (hash-ref o 'target_x fallback)))))
+     (define (order-target-y o fallback)
+       (define v1 (hash-ref o 'target-y LEDGER-MISS))
+       (if (not (eq? v1 LEDGER-MISS))
+           v1
+           (let ([v2 (hash-ref o 'ty LEDGER-MISS)])
+             (if (not (eq? v2 LEDGER-MISS))
+                 v2
+                 (hash-ref o 'target_y fallback)))))
      (if has-eng?
-         (let loop ([os eng-orders] [idx 0])
+         (let loop ([os eng-orders] [idx 0]) ; physics: 0-based engine order queue index
            (when (pair? os)
              (define o (car os))
              (if (hash? o)
-                 (if (= idx 0)
+                 (if (= idx 0) ; physics: primary active engine order slot
                      (ledger-ingest-order! u-orders t-counts ally-bldgs frame u uid
-                                           (hash-ref o 'ability-id ab-id)
+                                           (order-ability-id o ab-id)
                                            (hash-ref o 'ability-sym base-ab-sym)
-                                           (hash-ref o 'target-id tgt-id)
-                                           (hash-ref o 'target-x tgt-x)
-                                           (hash-ref o 'target-y tgt-y)
+                                           (order-target-id o tgt-id)
+                                           (order-target-x o tgt-x)
+                                           (order-target-y o tgt-y)
                                            (hash-ref o 'progress prog)
-                                           0)
+                                           0) ; physics: primary slot index
                      (ledger-ingest-order! u-orders t-counts ally-bldgs frame u uid
-                                           (hash-ref o 'ability-id 0)
+                                           (order-ability-id o 0) ; physics: null ability-id sentinel
                                            (hash-ref o 'ability-sym #f)
-                                           (hash-ref o 'target-id 0)
-                                           (hash-ref o 'target-x #f)
-                                           (hash-ref o 'target-y #f)
-                                           (hash-ref o 'progress 0.0)
+                                           (order-target-id o 0) ; physics: null target-tag sentinel
+                                           (order-target-x o #f)
+                                           (order-target-y o #f)
+                                           (hash-ref o 'progress 0.0) ; physics: 0% initial queue progress
                                            idx))
                  (ledger-ingest-order! u-orders t-counts ally-bldgs frame u uid
                                        ab-id base-ab-sym tgt-id tgt-x tgt-y prog idx))
              (loop (cdr os) (add1 idx))))
          (ledger-ingest-order! u-orders t-counts ally-bldgs frame u uid
-                               ab-id base-ab-sym tgt-id tgt-x tgt-y prog 0))]
+                               ab-id base-ab-sym tgt-id tgt-x tgt-y prog 0))] ; physics: primary slot index
     [else
      ;; Unit has no engine order; keep recently issued order only within short latency window
      (define prev (hash-ref u-orders uid #f))
@@ -507,10 +539,22 @@
     (for ([entry (in-list obs-in-prog)])
       (define tsym (normalize-in-progress-order-entry entry race-hint))
       (when (and (symbol? tsym) (not (eq? tsym 'unknown)))
-        (define e-uid (if (hash? entry) (hash-ref entry 'unit-id 0) 0))
-        (define e-tid (if (hash? entry) (hash-ref entry 'target-id 0) 0))
-        (define e-tx (if (hash? entry) (hash-ref entry 'target-x #f) #f))
-        (define e-ty (if (hash? entry) (hash-ref entry 'target-y #f) #f))
+        (define e-uid
+          (if (hash? entry)
+              (hash-ref entry 'unit-id (hash-ref entry 'unit_tag 0)) ; physics: null unit-tag sentinel
+              0)) ; physics: null unit-tag sentinel
+        (define e-tid
+          (if (hash? entry)
+              (hash-ref entry 'target-id (hash-ref entry 'target_tag 0)) ; physics: null target-tag sentinel
+              0)) ; physics: null target-tag sentinel
+        (define e-tx
+          (if (hash? entry)
+              (hash-ref entry 'target-x (hash-ref entry 'tx #f))
+              #f))
+        (define e-ty
+          (if (hash? entry)
+              (hash-ref entry 'target-y (hash-ref entry 'ty #f))
+              #f))
         (define already-recorded-by-unit?
           (and (> e-uid 0)
                (let ([uo (hash-ref u-orders e-uid #f)])

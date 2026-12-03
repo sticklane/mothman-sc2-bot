@@ -225,13 +225,19 @@
         [(hash-has-key? obs 'worker-count) (dyn-int (hash-ref obs 'worker-count 20) 20)]
         [(hash-has-key? obs 'food-workers) (dyn-int (hash-ref obs 'food-workers 20) 20)]
         [(hash-has-key? obs 'harvesters) (dyn-int (hash-ref obs 'harvesters 20) 20)]
-        [(or (hash-has-key? obs 'mineral-harvesters) (hash-has-key? obs 'vespene-harvesters))
-         (+ (dyn-int (hash-ref obs 'mineral-harvesters 0) 0)
-            (dyn-int (hash-ref obs 'vespene-harvesters 0) 0))]
-        [else 20]))
-    (define default-est-enemy-workers (max 12 our-workers))
+        [(or (hash-has-key? obs 'mineral-harvesters)
+             (hash-has-key? obs 'gas-harvesters)
+             (hash-has-key? obs 'vespene-harvesters))
+         (+ (dyn-int (hash-ref obs 'mineral-harvesters 0) 0) ; physics: 0 mineral harvesters floor
+            (if (hash-has-key? obs 'gas-harvesters)
+                (dyn-int (hash-ref obs 'gas-harvesters 0) 0) ; physics: 0 gas harvesters floor
+                (dyn-int (hash-ref obs 'vespene-harvesters 0) 0)))] ; physics: 0 gas harvesters floor
+        [else 20])) ; pro-data: 20-worker standard early-game baseline
+    (define default-est-enemy-workers (max 12 our-workers)) ; physics: 12-worker SC2 starting worker count
     (define est-enemy-workers
       (cond
+        [(hash-has-key? obs 'owm-estimated-enemy-workers)
+         (dyn-int (hash-ref obs 'owm-estimated-enemy-workers default-est-enemy-workers) default-est-enemy-workers)]
         [(hash-has-key? obs 'estimated-enemy-workers)
          (dyn-int (hash-ref obs 'estimated-enemy-workers default-est-enemy-workers) default-est-enemy-workers)]
         [(hash-has-key? obs 'owm-est-workers)
@@ -239,11 +245,15 @@
         [else default-est-enemy-workers]))
     (define enemy-bases
       (cond
+        [(hash-has-key? obs 'owm-estimated-enemy-bases)
+         (dyn-int (hash-ref obs 'owm-estimated-enemy-bases 1) 1)] ; physics: 1 starting main base
+        [(hash-has-key? obs 'enemy-estimated-bases)
+         (dyn-int (hash-ref obs 'enemy-estimated-bases 1) 1)] ; physics: 1 starting main base
         [(hash-has-key? obs 'enemy-known-bases)
-         (dyn-int (hash-ref obs 'enemy-known-bases 1) 1)]
+         (dyn-int (hash-ref obs 'enemy-known-bases 1) 1)] ; physics: 1 starting main base
         [(hash-has-key? obs 'owm-est-bases)
-         (dyn-int (hash-ref obs 'owm-est-bases 1) 1)]
-        [else 1]))
+         (dyn-int (hash-ref obs 'owm-est-bases 1) 1)] ; physics: 1 starting main base
+        [else 1])) ; physics: 1 starting main base
     (define wall-sealed?
       (cond
         [(hash-has-key? obs 'opponent-walled?)

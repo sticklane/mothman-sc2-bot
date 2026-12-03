@@ -25,7 +25,7 @@
 (define MACRO-WORKER-CYCLE-SEC       12.0) ; physics: 12.0s LotV SCV/Probe/Drone cycle
 (define MACRO-PRE16-OPENING-CUTOFF   15)   ; pro-data: <= 15 supply yields to 14-Depot/Pylon/Overlord BO step
 (define MACRO-CONCURRENT-CAP-EARLY   54)   ; governor-param: < 54 cap -> max 1 concurrent provider
-(define MACRO-CONCURRENT-CAP-MID     120)  ; governor-param: 54..119 cap -> max 2 concurrent providers
+(define MACRO-CONCURRENT-CAP-MID     100)  ; governor-param: 54..99 cap -> max 2 concurrent providers; >= 100 -> max 3
 (define MACRO-ECON-CLAMP-FLOOR       0.30) ; governor-param: 0.30 floor prevents zero-headroom on low harvesters
 (define MACRO-ZERG-AVG-LARVA-SUP     1.65) ; physics: weighted Roach/Hydra/Drone/Ling supply per Larva
 (define MACRO-TERRAN-BURST-BANK      300)  ; physics: >= 300M bank enables simultaneous multi-queue cycle rollover
@@ -57,11 +57,18 @@
   (define rc (count-equivalent-structures rdy sym))
   (define tc (count-equivalent-structures tot sym))
   (define pend (max 0 (- tc rc)))
-  (define t-rem (ht-fl etas sym (* 0.65 t-sup)))
+  (define explicit-eta (and (hash? etas) (hash-ref etas sym #f)))
   (define w-pend
-    (if (and (> pend 0) (< t-rem t-sup))
-        (* (exact->inexact pend) (/ (- t-sup t-rem) t-sup))
-        0.0))
+    (cond
+      [(<= pend 0) 0.0]
+      [(and (real? explicit-eta) (< explicit-eta +inf.0))
+       (define t-rem (max 0.0 (exact->inexact explicit-eta)))
+       (if (< t-rem t-sup)
+           (* (exact->inexact pend) (/ (- t-sup t-rem) t-sup))
+           0.0)]
+      [else
+       ;; When explicit per-building ETA is absent, weight pending facilities at 0.35
+       (* 0.35 (exact->inexact pend))])) ; governor-param: 0.35 expected completing-facility weight without ETA
   (+ (exact->inexact rc) w-pend))
 
 ;; Returns `(values s-req-int burn-per-sec burst-sup)` for diagnostic & test inspection.
@@ -196,8 +203,10 @@
   (define safety-floor
     (cond
       [(< cap 23) 2] ; physics: 1-base early opening 2-supply margin
-      [(< cap 46) 4] ; physics: 2-base transition 4-supply margin
-      [else 6]))     ; physics: mid/late multi-facility 6-supply margin
+      [(< cap 30) 4] ; physics: early 2nd-provider 4-supply margin
+      [(and (memq race '(Protoss Terran)) (>= cap 100)) 16] ; physics: 3+ base multi-Reactor / Warp-Gate 2-provider margin
+      [(and (memq race '(Protoss Terran)) (>= cap 46)) 8] ; physics: 2-3 base Reactor / Warp-Gate 1-provider margin
+      [else 6]))     ; physics: 2+ base multi-facility 6-supply margin
 
   (define eff-burn-sec (+ s-th-sec (* eta-econ s-combat-sec)))
   (define raw-req (inexact->exact (ceiling (+ (* t-sup eff-burn-sec) s-burst))))
@@ -212,35 +221,53 @@
   (define sup-used (macro-step-input-supply-used input))
   (define sup-cap (macro-step-input-supply-cap input))
   (define pend-sup (max 0 (macro-step-input-pending-supply input)))
+  (define t-sup (lead-time-for-race race))
+  (define rdy (macro-step-input-ready-bldg-counts input))
+  (define tot (macro-step-input-total-bldg-counts input))
+  (define etas (macro-step-input-in-progress-etas-sec input))
+  (define prov-sym (race-supply-sym race))
+  (define bldg-pend-providers
+    (max 0 (- (count-equivalent-structures tot prov-sym)
+              (count-equivalent-structures rdy prov-sym))))
+  (define bldg-prov-sup (* SC2-SUPPLY-PER-PROVIDER bldg-pend-providers))
+  (define th-sym (race-expand-sym race))
+  (define pend-ths
+    (max 0 (- (count-equivalent-structures tot th-sym)
+              (count-equivalent-structures rdy th-sym))))
+  (define th-eta (ht-fl etas th-sym 50.0)) ; physics: > 20.5s default TownHall build remaining time
+  (define th-sup-per
+    (if (eq? race 'Zerg) SC2-HATCHERY-SUPPLY-PROVIDED SC2-TOWN-HALL-SUPPLY-PROVIDED))
+  (define pend-th-sup-total (* pend-ths th-sup-per))
+  ;; `bot-runtime` passes `pending-supply` strictly in provider supply points (`8` per Depot/Pylon/Overlord,
+  ;; `0` for TownHalls), whereas simulators (`headless-macro-sim`) may include `pend-th-sup-total` (`15`/`6`,
+  ;; non-multiples of `8` for 1-3 THs). Never wipe provider supply points to 0 when a TownHall starts!
+  (define pend-includes-th?
+    (and (> pend-ths 0)
+         (>= pend-sup pend-th-sup-total)
+         (not (= (modulo pend-sup SC2-SUPPLY-PER-PROVIDER) 0))
+         (or (eq? race 'Zerg)
+             (>= (- pend-sup pend-th-sup-total) bldg-prov-sup))))
+  (define prov-pend-sup
+    (if pend-includes-th?
+        (max bldg-prov-sup (- pend-sup pend-th-sup-total))
+        (max bldg-prov-sup pend-sup)))
+  (define completing-th-sup
+    (if (and (> pend-ths 0) (<= th-eta t-sup))
+        th-sup-per
+        0))
+  (define eff-pend-sup (+ prov-pend-sup completing-th-sup))
   (define hard-blocked?
-    (and (<= (- sup-cap sup-used) 0) (= pend-sup 0) (< sup-cap SC2-MAX-SUPPLY)))
+    (and (<= (- sup-cap sup-used) 0) (= eff-pend-sup 0) (< sup-cap SC2-MAX-SUPPLY)))
 
   (cond
-    ;; At 200 max cap (including pending supply), zero providers ever needed
-    [(>= (+ sup-cap pend-sup) SC2-MAX-SUPPLY) 0]
+    ;; At 200 max cap (including effective pending supply), zero providers ever needed
+    [(>= (+ sup-cap eff-pend-sup) SC2-MAX-SUPPLY) 0]
     ;; Yield pre-16 supply to `bo-executor` for exact 14-Depot / 14-Pylon / 14-Overlord openings
     [(and (<= sup-used MACRO-PRE16-OPENING-CUTOFF) ; pro-data: <= 15 supply opening yield
           bo-owns-pre16-supply?
           (not hard-blocked?))
      0]
     [else
-     (define t-sup (lead-time-for-race race))
-     (define rdy (macro-step-input-ready-bldg-counts input))
-     (define tot (macro-step-input-total-bldg-counts input))
-     (define etas (macro-step-input-in-progress-etas-sec input))
-     (define th-sym (race-expand-sym race))
-     (define pend-ths
-       (max 0 (- (count-equivalent-structures tot th-sym)
-                 (count-equivalent-structures rdy th-sym))))
-     (define th-eta (ht-fl etas th-sym 50.0)) ; physics: > 20.5s default TownHall build remaining time
-     (define th-sup-per
-       (if (eq? race 'Zerg) SC2-HATCHERY-SUPPLY-PROVIDED SC2-TOWN-HALL-SUPPLY-PROVIDED))
-     (define distant-th-sup
-       (if (and (> pend-ths 0) (> th-eta t-sup))
-           (* pend-ths th-sup-per)
-           0))
-     (define eff-pend-sup (max 0 (- pend-sup distant-th-sup)))
-
      (define-values (s-req _burn _burst)
        (compute-supply-burn-and-headroom ledger input #:worker-target worker-target))
      (define s-eff-free (- (min SC2-MAX-SUPPLY (+ sup-cap eff-pend-sup)) sup-used))
@@ -251,16 +278,8 @@
                                        (exact->inexact SC2-SUPPLY-PER-PROVIDER))))))
 
      ;; Concurrency cap on in-progress supply providers (excluding slow 71s TownHalls)
-     (define prov-sym (race-supply-sym race))
-     (define bldg-pend-providers
-       (max 0 (- (count-equivalent-structures tot prov-sym)
-                 (count-equivalent-structures rdy prov-sym))))
      (define in-prog-providers
-       (if (eq? race 'Zerg)
-           (quotient eff-pend-sup SC2-SUPPLY-PER-PROVIDER)
-           (if (> bldg-pend-providers 0)
-               bldg-pend-providers
-               (quotient eff-pend-sup SC2-SUPPLY-PER-PROVIDER))))
+       (max bldg-pend-providers (quotient prov-pend-sup SC2-SUPPLY-PER-PROVIDER)))
      (define max-concurrent
        (+ (cond
             [(< sup-cap MACRO-CONCURRENT-CAP-EARLY) 1]

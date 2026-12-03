@@ -17,16 +17,15 @@
    [20  pylon]
    [@cyber stalker 2 #:chrono #t]                     ; 2:05 2x Stalkers for PvP safety
    [@cyber warp-gate-research]                        ; 2:13 Warp Gate
-   [27  sentry]                                       ; Hallucination scout / ramp Force Field
-   [29  expand]                                       ; 2:55 Safe Natural Nexus (#2)
+   [22  expand]                                       ; 2:15 Safe Natural Nexus (#2) ahead of Sentry
+   [26  sentry]                                       ; Hallucination scout / ramp Force Field
    [31  robotics-facility]                            ; 3:20 Robotics Facility
    [34  twilight-council]                             ; 3:38 Twilight Council
    [@robo observer]
    [@robo immortal  #:chrono #t]                      ; 4:15 Immortal #1
    [40  gateway]                                      ; Gateway #3
    [@twilight blink]                                  ; 4:40 Blink
-   [46  assimilator #:total 3]
-   [50  forge])
+   [44  assimilator #:total 3])
 
   #:energy
   (#:chrono-targets (stalker immortal blink warp-gate-research protoss-ground-weapons-1)
@@ -36,10 +35,10 @@
   ([(enemy-worker-rush?)               -> (abort-to-handoff #:posture defend-worker-rush)]
    [(enemy-cannon-rush?)               -> PvP-ANTI-1BASE-ALLIN]
    [(enemy-proxy-or-missing-prod?)     -> PvP-ANTI-1BASE-ALLIN]
-   [(enemy-1base-allin? #:by 2:50)     -> PvP-ANTI-1BASE-ALLIN])
+   [(enemy-1base-allin? #:by 2:55)     -> PvP-ANTI-1BASE-ALLIN])
 
   #:handoff
-  (#:at (started? blink)
+  (#:at (all-steps-started?)
    #:comp ([stalker 0.30] [immortal 0.25] [archon 0.20] [zealot 0.15] [disruptor 0.10])
-   #:tech-chain (robotics-bay templar-archive)
+   #:tech-chain (forge robotics-bay templar-archive)
    #:upgrades (protoss-ground-weapons-1 charge protoss-ground-weapons-2 extended-thermal-lance)))

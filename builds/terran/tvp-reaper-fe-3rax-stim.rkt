@@ -17,16 +17,16 @@
    [19  refinery #:total 2]                           ; 1:47 Refinery #2 before 2:00
    [20  factory]                                      ; 1:56 Factory
    [21  supply-depot]
-   [22  barracks-reactor]                             ; 2:06 Reactor Marines vs Adept/Oracle
+   [22  barracks-techlab]                             ; 2:06 TechLab on Barracks #1 for ~265s Stim
+   [@barracks-techlab stimpack]                       ; 2:26 Stimpack start -> ~265s completion
    [@command-center orbital-command #:total 2]
    [@fac starport]                                    ; 2:39 Starport
    [@fac factory-techlab]                             ; 2:45 Cyclone / Tank safety vs Blink/Prism
    [32  barracks +2]                                  ; 3-Rax Bio convergence
-   [34  barracks-techlab]
-   [@barracks-techlab stimpack]                       ; 4:05 Stimpack
+   [34  barracks-reactor]
    [42  engineering-bay]                              ; 4:44 +1 Infantry Weapons & Turret unlock
    [44  refinery #:total 3]
-   [48  starport-reactor])
+   [52  expand #:placement in-main-safe])             ; 5:35 3rd Command Center (#3) after Bio-Medivac spike
 
   #:energy
   (#:mule-policy hold-one-scan-on-cloak-risk #:scan-reserve-sec 220.0)
@@ -35,11 +35,11 @@
   ([(enemy-worker-rush?)               -> (abort-to-handoff #:posture defend-worker-rush)]
    [(enemy-cannon-rush?)               -> TvX-ANTI-PROXY-BUNKER-TANK]
    [(enemy-proxy-or-missing-prod?)     -> TvX-ANTI-PROXY-BUNKER-TANK]
-   [(enemy-1base-allin? #:by 2:30)     -> TvX-ANTI-PROXY-BUNKER-TANK])
+   [(enemy-1base-allin? #:by 2:55)     -> TvX-ANTI-PROXY-BUNKER-TANK])
 
   #:handoff
-  (#:at (started? stimpack)
+  (#:at (all-steps-started?)
    #:comp ([marine 0.40] [marauder 0.25] [medivac 0.15] [siege-tank 0.10] [viking-fighter 0.05] [ghost 0.05])
-   #:tech-chain (armory ghost-academy)
+   #:tech-chain (starport-reactor armory ghost-academy)
    #:upgrades (terran-infantry-weapons-1 combat-shield concussive-shells
                terran-infantry-armor-1 terran-infantry-weapons-2 personal-cloaking)))

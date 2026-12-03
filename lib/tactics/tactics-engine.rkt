@@ -12,6 +12,7 @@
 ;; =============================================================================
 
 (require racket/list
+         racket/set
          "../perception/frame-perception.rkt"
          "tactics-types.rkt"
          "combat-sim.rkt"
@@ -26,6 +27,7 @@
  make-tactics-engine-state
  reset-tactics-engine-state!
  assert-disjoint-squad-commands!
+ record-batches-in-order-ledger!
  step-tactics-engine!)
 
 ;; -----------------------------------------------------------------------------
@@ -104,7 +106,24 @@
         (hash-set out cg-slot (squad-view-unit-tags sv))
         out)))
 
-(define (record-batches-in-order-ledger! oledger batches frame)
+(define (batch-primary-ability-id b)
+  (define ab (tactical-command-batch-ability-sym b))
+  (case (tactical-command-batch-kind b)
+    [(batch-move) (if (eq? ab 'patrol) 17 16)] ; physics: SC2 17 PATROL, 16 MOVE
+    [(batch-attack-pos batch-attack-unit) 23]  ; physics: SC2 23 ATTACK
+    [(batch-hold) 18]                          ; physics: SC2 18 HOLD_POSITION
+    [else #f]))
+
+(define (sig-collection-contains? coll key)
+  (cond
+    [(hash? coll) (hash-has-key? coll key)]
+    [(set? coll) (set-member? coll key)]
+    [(generic-set? coll) (set-member? coll key)]
+    [else #f]))
+
+(define (record-batches-in-order-ledger! oledger batches frame
+                                         #:emitted-sigs [emitted-sigs #f]
+                                         #:emitted-actor-tags [emitted-actor-tags #f])
   (when (in-progress-order-ledger? oledger)
     (for ([b (in-list batches)])
       (define kind
@@ -115,15 +134,28 @@
           [(batch-hold) 'hold-position]
           [else 'cast-spell]))
       (define ab (tactical-command-batch-ability-sym b))
+      (define ab-id (batch-primary-ability-id b))
       (define tt (tactical-command-batch-target-tag b))
       (define tx (tactical-command-batch-target-x b))
       (define ty (tactical-command-batch-target-y b))
       (for ([uid (in-list (tactical-command-batch-unit-tags b))])
-        (order-ledger-record-issued! oledger uid kind ab
-                                     #:target-id tt
-                                     #:target-x tx
-                                     #:target-y ty
-                                     #:frame frame)))))
+        (define admitted?
+          (cond
+            [(procedure? emitted-sigs)
+             (emitted-sigs uid b)]
+            [emitted-sigs
+             (or (and ab-id (sig-collection-contains? emitted-sigs (cons uid ab-id)))
+                 (sig-collection-contains? emitted-sigs (cons uid ab))
+                 (and emitted-actor-tags (sig-collection-contains? emitted-actor-tags uid)))]
+            [emitted-actor-tags
+             (sig-collection-contains? emitted-actor-tags uid)]
+            [else #t]))
+        (when admitted?
+          (order-ledger-record-issued! oledger uid kind ab
+                                       #:target-id tt
+                                       #:target-x tx
+                                       #:target-y ty
+                                       #:frame frame))))))
 
 ;; Keep combat-sim export linked for re-use in callers.
 (define _sim-ref simulate-squad-engagement)
@@ -136,7 +168,8 @@
 (define (step-tactics-engine! state fp owm [intent-arg #f] [budget-arg #f] [oledger #f]
                               #:ally-upgrades [ally-upgrades '()]
                               #:effects [effects '()]
-                              #:chokes [chokes '()])
+                              #:chokes [chokes '()]
+                              #:commit-ledger? [commit-ledger? #f])
   (define st (or state (make-tactics-engine-state)))
   (define frame (if (frame-perception? fp) (frame-perception-frame fp) 0))
   (define intent (or intent-arg (make-default-macro-tactical-intent)))
@@ -177,7 +210,8 @@
                           #:ally-upgrades ally-upgrades
                           #:effects effects))
      (assert-disjoint-squad-commands! reg batches)
-     (record-batches-in-order-ledger! oledger batches (fairplay-tactical-budget-frame budget))
+     (when commit-ledger?
+       (record-batches-in-order-ledger! oledger batches (fairplay-tactical-budget-frame budget)))
      (define cg-sync (build-control-group-sync squad-views budget))
      (tactics-step-result st
                           batches

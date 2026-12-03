@@ -418,17 +418,28 @@
       SC2-ENDGAME-TH-LEAD-SEC-ZERG
       SC2-ENDGAME-TH-LEAD-SEC-PT))
 
-;; Dynamic vespene shadow price lambda_gas = clamp((M + 60*m_rate) / max(200.0, G + 60*g_rate), 0.6, 4.0).
+;; Dynamic vespene shadow price lambda_gas = clamp((M + 60*m_rate) / max(200.0, G + 60*g_rate), floor, 4.0),
+;; relaxing floor from 0.60 toward 0.15 when gas > 500 and minerals < 150.
 (define (compute-dynamic-gas-shadow-price minerals gas
                                           #:mineral-rate [m-rate 0.0]
                                           #:gas-rate [g-rate 0.0])
-  (define m-eff (+ (max 0.0 (exact->inexact minerals))
-                   (* SC2-ENDGAME-HORIZON-RATE-SEC (max 0.0 (exact->inexact m-rate)))))
+  (define m-fl (max 0.0 (exact->inexact minerals)))
+  (define g-fl (max 0.0 (exact->inexact gas)))
+  (define m-eff (+ m-fl (* SC2-ENDGAME-HORIZON-RATE-SEC (max 0.0 (exact->inexact m-rate)))))
   (define g-eff (max SC2-ENDGAME-GAS-SHADOW-DENOM-FLOOR
-                     (+ (max 0.0 (exact->inexact gas))
-                        (* SC2-ENDGAME-HORIZON-RATE-SEC (max 0.0 (exact->inexact g-rate))))))
-  (clamp-fl (/ m-eff g-eff)
-            SC2-ENDGAME-GAS-SHADOW-MIN
+                     (+ g-fl (* SC2-ENDGAME-HORIZON-RATE-SEC (max 0.0 (exact->inexact g-rate))))))
+  (define raw-ratio (/ m-eff g-eff))
+  (define-values (blended-ratio eff-min-floor)
+    (if (and (> g-fl 500.0) (< m-fl 150.0)) ; physics: > 500G bank with < 150M relaxes vespene shadow toward 0.15
+        (let* ([g-excess (clamp-fl (/ (- g-fl 500.0) 300.0) 0.0 1.0)] ; physics: 500..800G surplus gas ramp
+               [m-scarcity (clamp-fl (/ (- 150.0 m-fl) 80.0) 0.0 1.0)] ; physics: 150..70M mineral scarcity ramp
+               [alpha (* g-excess m-scarcity)]
+               [inst-ratio (max 0.15 (/ m-fl (max 200.0 g-fl)))] ; physics: instantaneous bank stoichiometry
+               [flr (- SC2-ENDGAME-GAS-SHADOW-MIN (* alpha (- SC2-ENDGAME-GAS-SHADOW-MIN 0.15)))])
+          (values (+ (* (- 1.0 alpha) raw-ratio) (* alpha inst-ratio)) flr))
+        (values raw-ratio SC2-ENDGAME-GAS-SHADOW-MIN)))
+  (clamp-fl blended-ratio
+            eff-min-floor
             SC2-ENDGAME-GAS-SHADOW-MAX))
 
 ;; Smooth C1 Hermite supply-pinch multiplier 3*t^2 - 2*t^3 on [0.0, 1.0].
@@ -490,9 +501,9 @@
         (define sigma-gas
           (cond
             [(> lam-gas 2.25)
-             (/ (- lam-gas 2.25) (- SC2-ENDGAME-GAS-SHADOW-MAX 2.25))]
+             (clamp-fl (/ (- lam-gas 2.25) (- SC2-ENDGAME-GAS-SHADOW-MAX 2.25)) -1.0 1.0)]
             [(< lam-gas 1.25)
-             (- (/ (- 1.25 lam-gas) (- 1.25 SC2-ENDGAME-GAS-SHADOW-MIN)))]
+             (clamp-fl (- (/ (- 1.25 lam-gas) (- 1.25 SC2-ENDGAME-GAS-SHADOW-MIN))) -1.0 1.0)]
             [else 0.0]))
         (define t-denom (+ t-min (* SC2-ENDGAME-GAS-VALUE-WEIGHT t-gas)))
         (define theta-gas

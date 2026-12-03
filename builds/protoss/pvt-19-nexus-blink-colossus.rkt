@@ -36,10 +36,10 @@
   ([(enemy-worker-rush?)               -> (abort-to-handoff #:posture defend-worker-rush)]
    [(enemy-proxy-or-missing-prod?)     -> PvT-ANTI-1BASE-PROXY]
    [(enemy-1base-double-gas?)          -> PvT-ANTI-1BASE-PROXY]
-   [(enemy-1base-allin? #:by 2:30)     -> PvT-ANTI-1BASE-PROXY])
+   [(enemy-1base-allin? #:by 2:55)     -> PvT-ANTI-1BASE-PROXY])
 
   #:handoff
-  (#:at (and (started? robotics-bay) (>= total-bases 3))
+  (#:at (all-steps-started?)
    #:comp ([stalker 0.30] [zealot 0.30] [colossus 0.20] [immortal 0.10] [archon 0.10])
    #:tech-chain (templar-archive)
    #:upgrades (extended-thermal-lance charge protoss-ground-weapons-1

@@ -16,8 +16,10 @@
    [18  factory #:pull-off-gas 3]                     ; 1:47 Fast Factory before CC (TvT Reaper safety)
    [19  expand]                                       ; 1:54 Natural Command Center (#2 < 116.6s)
    [20  refinery #:total 2]                           ; 1:59 Refinery #2 (completes 2:20 before Factory @ 2:23!)
+   [21  barracks-techlab #:resaturate-gas #t]         ; 2:02 TechLab on Barracks #1 for ~265s Stim
    [22  supply-depot]
-   [@fac factory-techlab #:resaturate-gas #t]
+   [@barracks-techlab stimpack]                       ; 2:25 Stimpack start -> ~265s completion
+   [@fac factory-techlab]
    [@fac starport]                                    ; 2:45 1-1-1 Starport
    [@factory-techlab siege-tank]                      ; 3:05 Defensive Siege Tank #1
    [@starport viking-fighter]                         ; 3:10 Air control Viking #1
@@ -25,8 +27,6 @@
    [30  starport-techlab]
    [@starport-techlab raven]                          ; 4:05 Anti-cloak / Interference Matrix Raven
    [34  barracks +2]
-   [38  barracks-techlab]
-   [@barracks-techlab stimpack]
    [46  engineering-bay])
 
   #:energy
@@ -35,10 +35,10 @@
   #:branches
   ([(enemy-worker-rush?)               -> (abort-to-handoff #:posture defend-worker-rush)]
    [(enemy-proxy-or-missing-prod?)     -> TvX-ANTI-PROXY-BUNKER-TANK]
-   [(enemy-1base-allin? #:by 2:30)     -> TvX-ANTI-PROXY-BUNKER-TANK])
+   [(enemy-1base-allin? #:by 2:55)     -> TvX-ANTI-PROXY-BUNKER-TANK])
 
   #:handoff
-  (#:at (started? stimpack)
+  (#:at (all-steps-started?)
    #:comp ([marine 0.45] [siege-tank 0.25] [viking-fighter 0.15] [medivac 0.15])
    #:tech-chain (barracks-reactor starport-reactor armory)
    #:upgrades (terran-infantry-weapons-1 combat-shield terran-infantry-armor-1

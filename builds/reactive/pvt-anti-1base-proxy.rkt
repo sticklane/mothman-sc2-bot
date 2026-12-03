@@ -32,7 +32,7 @@
   #:branches ()
 
   #:handoff
-  (#:at (and (done? warp-gate-research) (>= total-bases 2))
+  (#:at (all-steps-started?)
    #:comp ([stalker 0.35] [immortal 0.25] [zealot 0.20] [colossus 0.20])
    #:tech-chain (robotics-bay forge)
    #:upgrades (blink extended-thermal-lance charge protoss-ground-weapons-1 protoss-ground-armor-1)))

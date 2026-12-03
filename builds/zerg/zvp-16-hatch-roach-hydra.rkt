@@ -33,10 +33,10 @@
   ([(enemy-worker-rush?)               -> (abort-to-handoff #:posture defend-worker-rush)]
    [(enemy-cannon-rush?)               -> ZvX-ANTI-EARLY-RUSH]
    [(enemy-early-pool-or-proxy?)       -> ZvX-ANTI-EARLY-RUSH]
-   [(enemy-1base-allin? #:by 2:30)     -> ZvX-ANTI-EARLY-RUSH])
+   [(enemy-1base-allin? #:by 2:55)     -> ZvX-ANTI-EARLY-RUSH])
 
   #:handoff
-  (#:at (and (started? lair) (>= total-bases 3))
+  (#:at (all-steps-started?)
    #:comp ([roach 0.30] [ravager 0.15] [hydralisk 0.25] [lurker 0.15] [zergling 0.10] [baneling 0.05])
    #:tech-chain (evolution-chamber hydralisk-den lurker-den infestation-pit hive)
    #:upgrades (glial-reconstitution zerg-missile-weapons-1 grooved-spines

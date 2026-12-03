@@ -19,6 +19,7 @@
          racket/math
          "../../builds/schema.rkt"
          "../sc2-game-constants.rkt"
+         "../opponent-world-model.rkt"
          "../plan/pro-curves.rkt"
          "../neural/goal-cortex.rkt"
          "macro-types.rkt"
@@ -40,7 +41,8 @@
 (define INFRA-SINGLE-BAY-MIN-WORKERS 28)    ; pro-data: >= 28 workers on >= 2 bases unlocks 1st upgrade bay
 (define INFRA-DUAL-BAY-MIN-WORKERS   42)    ; pro-data: >= 42 workers on >= 3 bases unlocks 2nd P/T upgrade bay
 (define INFRA-DUAL-BAY-MATURE-W      50)    ; pro-data: >= 50 workers unlocks Zerg 2nd bay & unsafe-army dual bay
-(define INFRA-RUSH-DEFENSE-2ND-MIN   250)   ; physics: >= 250M under early rush adds 2nd Gateway/Barracks
+(define INFRA-RUSH-DEFENSE-2ND-MIN   150)   ; physics: 150M exact cost of defensive Barracks/Gateway
+(define INFRA-BACKBONE-RESERVE-SEC   15.0)  ; governor-param: <= 15.0s save horizon for missing Gate/Rax backbone
 
 (define (ht-int ht k [d 0])
   (if (hash? ht)
@@ -111,13 +113,26 @@
            (or (not (or (memq 'stimpack r-upgs) (memq 'stimpack p-upgs)))
                (not (or (memq 'combat-shield r-upgs) (memq 'combat-shield p-upgs))))
            (> (+ (ht-fl comp-mix 'marine 0.0) (ht-fl comp-mix 'marauder 0.0)) 0.20)))
+    ;; Law C: Prefer `starport-reactor` on Starport #1 whenever `(medivac + viking)` weight
+    ;; exceeds `(raven + banshee + battlecruiser)` so Bio/Tank armies never starve for Medivacs/Vikings!
+    (define starport1-prefer-reactor?
+      (and (eq? fac 'starport)
+           (= n-rdy 1)
+           (> (+ (ht-fl comp-mix 'medivac 0.0)
+                 (ht-fl comp-mix 'viking-fighter 0.0)
+                 (ht-fl comp-mix 'viking 0.0))
+              (+ (ht-fl comp-mix 'raven 0.0)
+                 (ht-fl comp-mix 'banshee 0.0)
+                 (ht-fl comp-mix 'battlecruiser 0.0)))))
     (define rho-tl (if (> tot-time 1e-6) (/ tl-time tot-time) 0.0))
     (define target-tl
-      (min n-rdy
-           (max (if (or (> tl-time 0.02) need-bio-tl-upg?) 1 0)
-                (inexact->exact (round (* (exact->inexact n-rdy) rho-tl))))))
+      (if starport1-prefer-reactor?
+          0
+          (min n-rdy
+               (max (if (or (> tl-time 0.02) need-bio-tl-upg?) 1 0)
+                    (inexact->exact (round (* (exact->inexact n-rdy) rho-tl)))))))
     (define target-rx
-      (if (> (+ tot-time (if need-bio-tl-upg? 1.0 0.0)) 1e-6)
+      (if (> (+ tot-time (if (or need-bio-tl-upg? starport1-prefer-reactor?) 1.0 0.0)) 1e-6)
           (max 0 (- n-rdy target-tl))
           0))
 
@@ -174,7 +189,9 @@
                             #f
                             'terran-addon-stoichiometry))
           (unless (ledger-try-commit! ledger areq-commit)
-            (when (and allow-reserve? is-techlab? (= have-tl 0))
+            (when (and allow-reserve?
+                       (or (and is-techlab? (= have-tl 0))
+                           (and (eq? want-sym 'starport-reactor) (= (+ have-tl have-rx) 0))))
               (define areq-res (struct-copy ledger-request areq-commit [tier 'T1-core]))
               (ledger-reserve! ledger areq-res)))))))
 
@@ -212,12 +229,34 @@
            [(Protoss) (count-equivalent-structures tot 'nexus)]
            [else      (count-equivalent-structures tot 'command-center)])))
 
-  ;; 1. Emergency 2nd Primary Production under early rush (`w18-tac-2`: 12-Pool at 320-340M)
+  ;; 1. Multi-Facility Rush Defense Scaling (Law D):
+  ;; Under `'defend-rush`, scale primary defensive production (`barracks`/`gateway`) at `>= 150M`
+  ;; up to `clamp(believed_enemy_prod - 1, 2, 4)` so 2-base 7-Rax Reaper & 3-Rax Marauder floods
+  ;; never overwhelm a lone 1-Gate / 1-Rax defender!
+  (define owm (macro-step-input-owm input))
+  (define sum
+    (cond
+      [(opponent-world-summary? owm) owm]
+      [(opponent-world-model? owm) (opponent-world-model-last-summary owm)]
+      [else #f]))
+  (define sig (owm-build-control-signals owm))
+  (define believed-enemy-prod
+    (max (owm-control-signals-production-facility-count sig)
+         (if sum (opponent-world-summary-production-facility-count sum) 0)))
+  (define rush-def-target-prod
+    (clamp-int (sub1 (max 3 believed-enemy-prod)) 2 4)) ; pro-data: scale 2..4 defensive Gate/Rax vs multi-prod rush
   (when (and (eq? posture 'defend-rush)
-             (memq race '(Terran Protoss))
-             (>= (resource-ledger-avail-min ledger) INFRA-RUSH-DEFENSE-2ND-MIN))
+             (memq race '(Terran Protoss)))
     (define prim-sym (if (eq? race 'Terran) 'barracks 'gateway))
-    (when (and (< (count-equivalent-structures tot prim-sym) 2)
+    (define cur-prim (count-equivalent-structures tot prim-sym))
+    (define pend-prim (max 0 (- cur-prim (count-equivalent-structures rdy prim-sym))))
+    (define req-min
+      (if (< cur-prim 2)
+          INFRA-RUSH-DEFENSE-2ND-MIN
+          200)) ; physics: >= 200M leaves 50M defender liquidity on 3rd/4th defensive Gate/Rax
+    (when (and (< cur-prim rush-def-target-prod)
+               (<= pend-prim 1)
+               (>= (resource-ledger-avail-min ledger) req-min)
                (tech-prereqs-ready? prim-sym rdy units r-upgs))
       (define pnode (lookup-sc2-tech-node prim-sym))
       (define preq
@@ -295,9 +334,19 @@
              (pro-terran-target-barracks r-bases workers sec)
              (pro-protoss-target-gateways r-bases workers sec)))
        (define prim-sym (if (eq? race 'Terran) 'barracks 'gateway))
+       (define other-combat-facs
+         (if (eq? race 'Terran)
+             (+ (count-equivalent-structures tot 'factory)
+                (count-equivalent-structures tot 'starport))
+             (+ (count-equivalent-structures tot 'robotics-facility)
+                (count-equivalent-structures tot 'stargate))))
+       (define total-backbone-floor (* 2 (min r-bases 3))) ; pro-data: >= 2 * min(r_bases, 3) total combat facilities
        (define prim-backbone-floor
-         (if (and (>= r-bases 2) (>= workers 32)) ; pro-data: >= 2 bases & >= 32w enforces Gate/Rax backbone unconditionally
-             (let ([bb (max 3 (+ 1 (* 2 (sub1 r-bases))))]) ; pro-data: 3 on 2b, 5 on 3b, 7 on 4b, 9 on 5b
+         (if (and (>= r-bases 2)
+                  (or (>= workers 28) (>= avail-m 400.0))) ; pro-data: >= 2 bases & >= 28w enforces Gate/Rax backbone
+             (let ([bb (max (- total-backbone-floor other-combat-facs)
+                            3
+                            (+ 1 (* 2 (sub1 r-bases))))]) ; pro-data: 3 on 2b, 5 on 3b, 7 on 4b, 9 on 5b
                (min pro-prim-cap
                     (if (and (>= r-bases 5) (>= workers 56)) ; pro-data: >= 8 Gates/Rax on 5+ bases at >= 56w
                         (max 8 bb)
@@ -410,7 +459,24 @@
                                  1
                                  #f
                                  'facility-throughput-scale))
-               (ledger-try-commit! ledger freq)))))]
+               (unless (ledger-try-commit! ledger freq)
+                 ;; Law D: Reserve missing backbone `gateway`/`barracks` at `'T1-core` (`<= 15s`)
+                 ;; when `have_tot < prim_backbone_floor` or `(avail_gas >= 400 & open_slots == 0)`
+                 ;; so mineral filler never starves 150M Gateways/Barracks while gas floats!
+                 (define want-backbone-res?
+                   (and (memq f '(barracks gateway))
+                        (= pend 0)
+                        (<= (length (resource-ledger-reservations ledger)) 1)
+                        (not (memq posture '(defend-worker-rush defend-rush)))
+                        (or (< have-tot prim-backbone-floor)
+                            (and (>= (resource-ledger-avail-gas ledger) 400) ; physics: >= 400G float with 0 open primary slots
+                                 (= (ledger-open-slot-count ledger f) 0)))
+                        (<= (/ (max 0.0 (- (exact->inexact (sc2-tech-node-min-cost fnode))
+                                           (exact->inexact (resource-ledger-avail-min ledger))))
+                               (max 4.0 r-m))
+                            INFRA-BACKBONE-RESERVE-SEC)))
+                 (when want-backbone-res?
+                   (ledger-reserve! ledger (struct-copy ledger-request freq [tier 'T1-core]))))))))]
 
       [(Zerg)
        ;; Zerg Macro Hatchery when `g_infra >= 0.45` or mineral bank/income exceeds Hatchery Larva spending rate

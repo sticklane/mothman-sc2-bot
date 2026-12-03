@@ -153,7 +153,10 @@
 
 (for ([pb (in-list ALL-PLAYBOOKS)])
   (define id (bo-playbook-id pb))
-  (check-eq (validate-bo-playbook! pb) pb (format "playbook ~a passes 10-rule validator" id))
+  (check-eq (validate-bo-playbook! pb) pb (format "playbook ~a passes 11-rule validator" id))
+  (check-eq (bo-handoff-spec-at-sexp (bo-playbook-handoff pb))
+            '(all-steps-started?)
+            (format "playbook ~a uses non-truncating (all-steps-started?) handoff" id))
   (check-eq (lookup-playbook-by-id id) pb (format "lookup-playbook-by-id symbol ~a" id))
   (check-eq (lookup-playbook-by-id (string-upcase (symbol->string id))) pb
             (format "lookup-playbook-by-id case-insensitive string ~a" id))
@@ -161,6 +164,30 @@
                (format "zero em-dash in ~a summary" id))
   (check-false (string-contains? (bo-playbook-summary pb) EN-DASH-STR)
                (format "zero en-dash in ~a summary" id)))
+
+;; Verify Terran macro playbooks put barracks-techlab + stimpack on Barracks #1 (<= 23 supply)
+;; and PvP puts expand ahead of sentry (~22 supply)
+(for ([tid (in-list '(TvZ-REAPER-FE-111-BIO-TANK TvT-DOUBLE-GAS-111-RAVEN-TANK TvP-REAPER-FE-3RAX-STIM))])
+  (define tpb (lookup-playbook-by-id tid))
+  (define tl-step (findf (lambda (s) (eq? (bo-step-target-sym s) 'barracks-techlab))
+                         (bo-playbook-steps tpb)))
+  (define rax2-step (findf (lambda (s) (and (eq? (bo-step-target-sym s) 'barracks)
+                                            (> (bo-step-target-count s) 1)))
+                           (bo-playbook-steps tpb)))
+  (check-true (and tl-step rax2-step (< (bo-step-index tl-step) (bo-step-index rax2-step)))
+              (format "~a builds barracks-techlab on Barracks #1 ahead of Barracks #2/#3" tid))
+  (check-true (and tl-step
+                   (eq? (bo-trigger-kind (bo-step-trigger tl-step)) 'supply)
+                   (<= (bo-trigger-threshold (bo-step-trigger tl-step)) 23))
+              (format "~a triggers barracks-techlab at <= 23 supply" tid)))
+
+(let* ([pvp (lookup-playbook-by-id 'PvP-2GATE-EXPAND-BLINK-IMMORTAL)]
+       [exp-step (findf (lambda (s) (eq? (bo-step-kind s) 'expand)) (bo-playbook-steps pvp))]
+       [sen-step (findf (lambda (s) (eq? (bo-step-target-sym s) 'sentry)) (bo-playbook-steps pvp))])
+  (check-true (and exp-step sen-step (< (bo-step-index exp-step) (bo-step-index sen-step)))
+              "PvP places Natural [expand] ahead of [sentry]")
+  (check-true (<= (bo-trigger-threshold (bo-step-trigger exp-step)) 23)
+              "PvP Natural [expand] triggers at <= 23 supply"))
 
 (for ([m (in-list ALL-9-MATCHUPS)])
   (define r (first m))
@@ -515,6 +542,41 @@
  "r9-unresolved-branch-target"
  "R9 rejects unresolved branch target in validate-bo-registry-dag!")
 
+;; R11: Unreachable trailing steps past #:handoff #:at
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R11-TRUNCATED-EBAY
+       #:matchup TvP
+       #:steps ([14 supply-depot] [16 barracks] [16 refinery] [21 barracks-techlab]
+                [@barracks-techlab stimpack] [42 engineering-bay])
+       #:handoff (#:at (started? stimpack) #:comp ([marine 1.0])))))
+ "r11-truncated-steps"
+ "R11 rejects #:at (started? stimpack) that truncates trailing [42 engineering-bay]")
+
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R11-TRUNCATED-EXTRACTOR
+       #:matchup ZvZ
+       #:steps ([13 overlord] [16 expand] [17 extractor] [17 spawning-pool]
+                [28 expand] [44 lair] [50 extractor #:total 3])
+       #:handoff (#:at (and (started? lair) (>= total-bases 3)) #:comp ([zergling 1.0])))))
+ "r11-truncated-steps"
+ "R11 rejects #:at (and (started? lair) (>= total-bases 3)) that truncates [50 extractor #:total 3]")
+
+(check-exn-contract
+ (lambda ()
+   (compile-build-sexp
+    '(build BAD-R11-TRUNCATED-REACTIVE
+       #:matchup PvP
+       #:archetype defensive-anti-allin
+       #:steps ([14 pylon] [16 gateway] [16 assimilator] [19 cybernetics-core]
+                [@cyber warp-gate-research] [25 expand] [40 twilight-council])
+       #:handoff (#:at (and (done? warp-gate-research) (>= total-bases 2)) #:comp ([stalker 1.0])))))
+ "r11-truncated-steps"
+ "R11 rejects reactive playbook #:at that truncates [40 twilight-council]")
+
 ;; =============================================================================
 ;; 4. Pure Frontier, Equivalence, Gas-Pull, & Reactive Branch Evaluator Tests
 ;; =============================================================================
@@ -575,17 +637,40 @@
                              (* 175 22)
                              220 80 28 39 24
                              2 2
-                             (hasheq 'orbital-command 2 'supply-depot 2 'barracks 1
+                             (hasheq 'orbital-command 2 'supply-depot 2 'barracks 1 'barracks-techlab 1
                                      'refinery 2 'factory 1 'factory-reactor 1 'starport 1)
-                             (hasheq 'orbital-command 2 'supply-depot 2 'barracks 1
+                             (hasheq 'orbital-command 2 'supply-depot 2 'barracks 1 'barracks-techlab 1
                                      'refinery 2 'factory 1 'factory-reactor 1 'starport 1)
                              (hasheq 'scv 24 'reaper 0 'hellion 4) ; reaper died scouting, produced=1!
                              (hasheq 'scv 24 'reaper 1 'hellion 4)
-                             '() '() #t)]
+                             '() '(stimpack) #t)]
        [res-tvz (evaluate-bo-step-front tvz w-tvz CALM-SCOUTS)]
        [next-sym (bo-step-target-sym (car (bo-front-result-frontier-steps res-tvz)))])
   (check-eq next-sym 'barracks
-            "TvZ does not re-queue dead scouting Reaper or swapped barracks-reactor; advances to [34 barracks +2]"))
+            "TvZ does not re-queue dead scouting Reaper; advances cleanly to [34 barracks +2]"))
+
+(let* ([swap-pb
+        (compile-build-sexp
+         '(build TEST-SWAP-REACTOR
+            #:matchup TvZ
+            #:steps ([14 supply-depot] [16 barracks] [16 refinery] [@rax reaper]
+                     [20 factory] [21 barracks-reactor]
+                     [@fac hellion 4 #:swap-addon reactor] [34 barracks +2])
+            #:handoff (#:at (all-steps-started?) #:comp ([marine 1.0]))))]
+       [w-swap (bo-eval-world 'Terran 'Zerg
+                              (* 175 22)
+                              220 80 28 39 24
+                              2 2
+                              (hasheq 'command-center 2 'supply-depot 2 'barracks 1
+                                      'refinery 1 'factory 1 'factory-reactor 1)
+                              (hasheq 'command-center 2 'supply-depot 2 'barracks 1
+                                      'refinery 1 'factory 1 'factory-reactor 1)
+                              (hasheq 'scv 24 'reaper 0 'hellion 4)
+                              (hasheq 'scv 24 'reaper 1 'hellion 4)
+                              '() '() #t)]
+       [res-swap (evaluate-bo-step-front swap-pb w-swap CALM-SCOUTS)])
+  (check-eq (bo-step-target-sym (car (bo-front-result-frontier-steps res-swap))) 'barracks
+            "Swapped barracks-reactor onto factory satisfies [21 barracks-reactor] without re-queuing"))
 
 ;; 4d. Reactive branch switch (`PvZ` -> `PvZ-ANTI-EARLY-POOL`) projects existing structures cleanly
 (let* ([pvz (lookup-default-playbook 'Protoss 'Zerg)]
@@ -686,8 +771,20 @@
   (check-true (not (not (memq 'concussive-shells (cheese-build-spec-key-upgrades maru-cs))))
               "tvp-proxy-2rax-marauder includes concussive-shells in key-upgrades"))
 
-;; Normal #:handoff completion once `#:at` condition holds
+;; Normal #:handoff completion once all steps (including trailing extractor #3) are started
 (let* ([zvz (lookup-default-playbook 'Zerg 'Zerg)]
+       [w-pre-ext3 (bo-eval-world 'Zerg 'Zerg
+                                  (* 250 22)
+                                  400 150 56 68 42
+                                  3 3
+                                  (hasheq 'hatchery 3 'extractor 2 'spawning-pool 1
+                                          'baneling-nest 1 'roach-warren 1 'evolution-chamber 1)
+                                  (hasheq 'hatchery 2 'lair 1 'extractor 2 'spawning-pool 1
+                                          'baneling-nest 1 'roach-warren 1 'evolution-chamber 1)
+                                  (hasheq 'drone 42 'overlord 6 'queen 3 'zergling 6 'roach 3)
+                                  (hasheq 'drone 45 'overlord 6 'queen 3 'zergling 6 'roach 3)
+                                  '(metabolic-boost) '() #t)]
+       [res-pre-ext3 (evaluate-bo-step-front zvz w-pre-ext3 CALM-SCOUTS)]
        [w-handoff (bo-eval-world 'Zerg 'Zerg
                                  (* 260 22)
                                  400 150 56 68 42
@@ -696,12 +793,16 @@
                                          'baneling-nest 1 'roach-warren 1 'evolution-chamber 1)
                                  (hasheq 'hatchery 2 'lair 1 'extractor 3 'spawning-pool 1
                                          'baneling-nest 1 'roach-warren 1 'evolution-chamber 1)
-                                 (hasheq 'drone 42 'overlord 6 'queen 3 'zergling 6)
-                                 (hasheq 'drone 45 'overlord 6 'queen 3 'zergling 6)
+                                 (hasheq 'drone 42 'overlord 6 'queen 3 'zergling 6 'roach 3)
+                                 (hasheq 'drone 45 'overlord 6 'queen 3 'zergling 6 'roach 3)
                                  '(metabolic-boost) '() #t)]
        [res-ho (evaluate-bo-step-front zvz w-handoff CALM-SCOUTS)])
+  (check-false (bo-front-result-handoff-active? res-pre-ext3)
+               "ZvZ does NOT truncate [50 extractor #:total 3] when Lair starts")
+  (check-eq (bo-step-target-sym (car (bo-front-result-frontier-steps res-pre-ext3))) 'extractor
+            "ZvZ frontier advances to [50 extractor #:total 3]")
   (check-true (bo-front-result-handoff-active? res-ho)
-              "ZvZ transitions cleanly to handoff-active? = #t once Lair started & >=3 bases")
+              "ZvZ transitions cleanly to handoff-active? = #t once all steps (incl. extractor #3) are started")
   (check-eq (bo-front-result-frontier-steps res-ho) '()
             "handoff-active? = #t clears BO frontier-steps"))
 

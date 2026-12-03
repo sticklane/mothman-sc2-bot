@@ -41,12 +41,18 @@
          attention-feedback->tactical-budget
          enemy-base-mineral-drill-exploit?
          step-human-attention-controller!
+         fairplay-step-result-emitted-cmd-sigs
+         attention-controller-emitted-cmd-sigs
+         emitted-cmd-sig-present?
          fairplay-step-result->typed-wire-actions)
 
 (define ENEMY-TH-DRILL-BAN-RADIUS 19.0) ; physics: forbid 3666/298 gather within 19.0t of visible enemy TH
 (define OWN-READY-TH-SAFE-GATHER-RADIUS 14.0) ; physics: allow mining within 14.0t of own completed landed TH
 (define UNBOUND-MACRO-SYNC-SALIENCE 0.72) ; governor-param: salience for unbound ready structure bind glance
 (define UNBOUND-MACRO-SYNC-MIN-DWELL-LOOPS 18) ; pro-data: 0.80s brief human control-group bind dwell
+(define PER-BASE-MACRO-ABILITY-SALIENCE 0.84) ; governor-param: P1 per-base Inject/MULE/Chrono/Rally glance salience
+(define PER-BASE-MACRO-ABILITY-DWELL-LOOPS 8) ; pro-data: 8f (0.36s) fast per-base macro ability glance min-dwell
+(define MAX-COALESCED-SAT-BATCHES-PER-VISIT 2) ; pro-data: <=2 coalesced box-click saturation batches per base visit (mineral + gas)
 
 ;; =============================================================================
 ;; 1. Canonical Symbol -> SC2 Ability ID Resolution (L0/L1 Parity)
@@ -286,7 +292,9 @@
      (widow-mine-attack . 2099) (widow-mine-retarget . 2099)
      (chrono-boost . 3755) (chronoboost . 3755) (battery-overcharge . 4107)
      (energy-recharge . 4126) (nexus-energy-recharge . 4126)
-     (shield-battery-recharge . 4113) (feedback . 140) (graviton-beam . 173))))
+     (shield-battery-recharge . 4113) (feedback . 140) (graviton-beam . 173)
+     (smart . 1) (move . 16) (attack . 23) (cancel-build . 314)
+     (stop . 3665) (hold-position . 3793)))) ; physics: SC2 core Smart/Move/Attack/CancelBuild/Stop/Hold ability IDs
 
 (define (resolve-symbol-ability-id kind sym)
   (case kind
@@ -577,22 +585,42 @@
                                      #:target-y ty)))
             '())])]))
 
+(define (base-id->per-base-macro-id base-id)
+  (cond
+    [(not (symbol? base-id)) 'base-macro-1]
+    [(eq? base-id 'base-main) 'base-macro-1]
+    [(eq? base-id 'base-nat) 'base-macro-2]
+    [else
+     (define s (symbol->string base-id))
+     (cond
+       [(and (>= (string-length s) 11) ; governor-param: "base-macro-" prefix length
+             (string=? (substring s 0 11) "base-macro-")) ; governor-param: per-base macro prefix
+        base-id]
+       [(and (> (string-length s) 5) ; governor-param: "base-" prefix length
+             (string=? (substring s 0 5) "base-")) ; governor-param: per-base prefix
+        (string->symbol (string-append "base-macro-" (substring s 5)))] ; governor-param: suffix after "base-"
+       [else 'base-macro-1])]))
+
 ;; Maps `sat-directive` (`lib/plan/worker-saturation-policy.rkt`) into an `'viewport-screen`
 ;; `intent-cmd` anchored at `(base-x, base-y)` with >= 48-loop human check cadence.
 (define (sat-cmd->intent-cmd sc base-x base-y #:base-id [base-id 'base-main])
   (define tags
-    (filter (lambda (t) (and (exact-integer? t) (> t 0)))
+    (filter (lambda (t) (and (exact-integer? t) (> t 0))) ; physics: positive SC2 unit tags
             (sat-directive-unit-tags sc)))
   (define ttag (sat-directive-target-tag sc))
   (cond
-    [(or (null? tags) (not (exact-integer? ttag)) (<= ttag 0)) #f]
+    [(or (null? tags) (not (exact-integer? ttag)) (<= ttag 0)) #f] ; physics: invalid unit/target tag guard
     [else
      (define kind (sat-directive-kind sc))
      (define ab-id (if (eq? kind 'rally-workers) 3690 3666)) ; physics: 3690 RALLY_WORKERS, 3666 HARVEST_GATHER
-     (define prio (if (sat-directive-urgent? sc) 1 2))
+     (define prio (if (sat-directive-urgent? sc) 1 2)) ; governor-param: P1 urgent vs P2 routine saturation
+     (define grp-id
+       (if (eq? kind 'rally-workers)
+           (base-id->per-base-macro-id base-id)
+           base-id))
      (make-intent-cmd #:source (if (eq? kind 'rally-workers) 'macro-rally 'macro-sat)
                       #:priority prio
-                      #:squad-or-group-id base-id
+                      #:squad-or-group-id grp-id
                       #:unit-tags tags
                       #:ability-id ab-id
                       #:target-kind 'unit
@@ -786,6 +814,35 @@
   (define tel (build-telemetry-snapshot sched sb 0))
   (attention-controller profile sched sb 0 fb tel))
 
+(define STEP-RESULT-EMITTED-SIGS-HT (make-weak-hasheq))
+(define CTRL-LAST-EMITTED-SIGS-HT (make-weak-hasheq))
+
+(define (wire-cmds->emitted-cmd-sigs wire-cmds)
+  (for*/hash ([cmd (in-list (if (list? wire-cmds) wire-cmds '()))]
+              #:when (fairplay-unit-cmd? cmd)
+              [ab-id (in-value (fairplay-unit-cmd-ability-id cmd))]
+              [utag (in-list (fairplay-unit-cmd-unit-tags cmd))])
+    (values (cons utag ab-id) #t)))
+
+(define (fairplay-step-result-emitted-cmd-sigs res)
+  (or (and (fairplay-step-result? res)
+           (hash-ref STEP-RESULT-EMITTED-SIGS-HT res #f))
+      (if (fairplay-step-result? res)
+          (wire-cmds->emitted-cmd-sigs (fairplay-step-result-wire-unit-commands res))
+          (hash))))
+
+(define (attention-controller-emitted-cmd-sigs ctrl)
+  (if (attention-controller? ctrl)
+      (hash-ref CTRL-LAST-EMITTED-SIGS-HT ctrl (hash))
+      (hash)))
+
+(define (emitted-cmd-sig-present? sigs actor-tag ability-id)
+  (cond
+    [(hash? sigs) (and (hash-ref sigs (cons actor-tag ability-id) #f) #t)]
+    [(set? sigs) (set-member? sigs (cons actor-tag ability-id))]
+    [(list? sigs) (and (member (cons actor-tag ability-id) sigs) #t)]
+    [else #f]))
+
 (define (reset-human-attention-controller! ctrl
                                            #:initial-cam-x [cam-x 32.0] ; physics: default spawn X
                                            #:initial-cam-y [cam-y 32.0] ; physics: default spawn Y
@@ -793,11 +850,12 @@
   (define prof (attention-controller-profile ctrl))
   (define sched (attention-controller-cam-sched ctrl))
   (define sb (attention-controller-sel-batcher ctrl))
+  (hash-remove! CTRL-LAST-EMITTED-SIGS-HT ctrl)
   (reset-camera-scheduler! sched #:initial-x cam-x #:initial-y cam-y #:sync-wire-cam? sync-wire?)
   (reset-selection-batcher! sb)
-  (set-attention-controller-offscreen-queued-count! ctrl 0)
-  (set-attention-controller-last-feedback! ctrl (build-feedback-snapshot prof sched sb 0))
-  (set-attention-controller-last-telemetry! ctrl (build-telemetry-snapshot sched sb 0))
+  (set-attention-controller-offscreen-queued-count! ctrl 0) ; physics: 0 initial offscreen queue
+  (set-attention-controller-last-feedback! ctrl (build-feedback-snapshot prof sched sb 0)) ; physics: frame 0 snapshot
+  (set-attention-controller-last-telemetry! ctrl (build-telemetry-snapshot sched sb 0)) ; physics: 0 initial offscreen count
   (void))
 
 (define (attention-controller-feedback ctrl)
@@ -839,8 +897,22 @@
 (define (resolve-intent-viewport-anchor fp it fallback-x fallback-y)
   (define tx (intent-cmd-target-x it))
   (define ty (intent-cmd-target-y it))
+  (define ttag (intent-cmd-target-unit-tag it))
+  (define unit-tgt-xy
+    (and (eq? (intent-cmd-target-kind it) 'unit)
+         (> ttag 0) ; physics: positive target unit tag
+         (frame-perception? fp)
+         (let* ([enemy-by-tag (frame-perception-enemy-by-tag fp)]
+                [ally-by-tag (frame-perception-ally-by-tag fp)]
+                [tgt-e (or (and (hash? enemy-by-tag) (hash-ref enemy-by-tag ttag #f))
+                           (and (hash? ally-by-tag) (hash-ref ally-by-tag ttag #f)))])
+           (and tgt-e
+                (let-values ([(ex ey eok?) (fp-rec-xy tgt-e)])
+                  (and eok? (cons ex ey)))))))
   (cond
-    [(or (not (= tx 0.0)) (not (= ty 0.0)))
+    [unit-tgt-xy
+     (values (car unit-tgt-xy) (cdr unit-tgt-xy) #t)]
+    [(or (not (= tx 0.0)) (not (= ty 0.0))) ; physics: non-origin explicit target coordinate
      (values tx ty #t)]
     [(not (frame-perception? fp))
      (values fallback-x fallback-y #f)]
@@ -1076,6 +1148,72 @@
             acc))
       '()))
 
+(define (resolve-per-base-macro-region fp ax ay raw-reg)
+  (cond
+    [(and (symbol? raw-reg)
+          (let ([s (symbol->string raw-reg)])
+            (and (>= (string-length s) 11) ; governor-param: "base-macro-" prefix length
+                 (string=? (substring s 0 11) "base-macro-")))) ; governor-param: already partitioned key
+     raw-reg]
+    [(and (frame-perception? fp)
+          (list? (frame-perception-ally-ths fp))
+          (pair? (frame-perception-ally-ths fp)))
+     (define-values (best-idx best-d)
+       (for/fold ([bi #f] [bd +inf.0])
+                 ([e (in-list (frame-perception-ally-ths fp))]
+                  [idx (in-naturals 1)]) ; physics: 1-based TownHall index
+         (define-values (bx by ok?) (fp-rec-xy e))
+         (if ok?
+             (let ([d (fairplay-dist2d ax ay bx by)])
+               (if (< d bd) (values idx d) (values bi bd)))
+             (values bi bd))))
+     (if (and best-idx (<= best-d 18.0)) ; physics: <=18.0t base resource/production cluster radius
+         (string->symbol (format "base-macro-~a" best-idx))
+         (string->symbol (format "base-macro-~a-~a"
+                                 (exact-round (/ ax 16.0)) ; physics: 16t spatial sector bucket
+                                 (exact-round (/ ay 16.0)))))] ; physics: 16t spatial sector bucket
+    [(and (symbol? raw-reg) (not (memq raw-reg '(default base-macro))))
+     (base-id->per-base-macro-id raw-reg)]
+    [(or (not (= ax 0.0)) (not (= ay 0.0))) ; physics: non-origin world coordinate
+     (string->symbol (format "base-macro-~a-~a"
+                             (exact-round (/ ax 16.0)) ; physics: 16t spatial sector bucket
+                             (exact-round (/ ay 16.0))))] ; physics: 16t spatial sector bucket
+    [else 'base-macro-1]))
+
+;; Coalesces same-base on-screen `'macro-sat` intents that share `(ability-id, target-kind, target-unit-tag, queue?)`
+;; into multi-worker box-click intents before enforcing `selection-batcher-base-sat-ready?`.
+(define (coalesce-base-sat-intents sat-intents)
+  (define buckets (make-hash))
+  (define key-order-rev '())
+  (for ([it (in-list sat-intents)])
+    (define k
+      (list (intent-cmd-ability-id it)
+            (intent-cmd-target-kind it)
+            (intent-cmd-target-unit-tag it)
+            (if (eq? (intent-cmd-target-kind it) 'point)
+                (cons (exact-round (intent-cmd-target-x it))
+                      (exact-round (intent-cmd-target-y it)))
+                #f)
+            (intent-cmd-queue? it)))
+    (unless (hash-has-key? buckets k)
+      (set! key-order-rev (cons k key-order-rev)))
+    (hash-update! buckets k (lambda (prev) (cons it prev)) '()))
+  (define coalesced
+    (for/list ([k (in-list (reverse key-order-rev))])
+      (define grp-its (reverse (hash-ref buckets k '())))
+      (define first-it (car grp-its))
+      (if (= (length grp-its) 1) ; physics: single-intent bucket fast path
+          first-it
+          (let ([merged-tags
+                 (remove-duplicates
+                  (apply append (map intent-cmd-unit-tags grp-its))
+                  =)]
+                [best-prio (apply min (map intent-cmd-priority grp-its))])
+            (struct-copy intent-cmd first-it
+                         [priority best-prio]
+                         [unit-tags merged-tags])))))
+  (sort coalesced < #:key intent-cmd-priority))
+
 ;; Executes one 4-frame step of the Layer 4.5 Fair-Play & Attention Controller.
 (define (step-human-attention-controller! ctrl fp frame intents [explicit-cam-bids '()])
   (define prof (attention-controller-profile ctrl))
@@ -1093,7 +1231,7 @@
   (define fp-live-units?
     (and (frame-perception? fp)
          (hash? (frame-perception-ally-by-tag fp))
-         (> (hash-count (frame-perception-ally-by-tag fp)) 0)))
+         (> (hash-count (frame-perception-ally-by-tag fp)) 0))) ; physics: >0 live allied units
 
   (define (larva-at-cg4-hatchery? tags)
     (and fp-live-units?
@@ -1127,7 +1265,16 @@
              (let* ([prio (intent-cmd-priority it)]
                     [raw-reg (intent-cmd-squad-or-group-id it)]
                     [src (intent-cmd-source it)]
-                    [is-expand-ab? (memv (intent-cmd-ability-id it) '(318 880 1152))] ; physics: CC 318, Nexus 880, Hatchery 1152
+                    [ab-id (intent-cmd-ability-id it)]
+                    [is-expand-ab? (memv ab-id '(318 880 1152))] ; physics: CC 318, Nexus 880, Hatchery 1152
+                    [is-per-base-macro-ab?
+                     (or (memv ab-id '(171 251 3690 3755 4126)) ; physics: MULE 171, Inject 251, RallyWorkers 3690, Chrono 3755, EnergyRecharge 4126
+                         (eq? src 'macro-rally)
+                         (and (eq? src 'macro-ability)
+                              (or (memq raw-reg '(default base-macro))
+                                  (let ([s (symbol->string raw-reg)])
+                                    (and (>= (string-length s) 11) ; governor-param: "base-macro-" prefix length
+                                         (string=? (substring s 0 11) "base-macro-"))))))] ; governor-param: per-base macro prefix
                     [reg (cond
                            [(eq? src 'macro-warp) 'base-warp]
                            [(or (eq? raw-reg 'base-expand)
@@ -1140,17 +1287,28 @@
                             (if (> (fairplay-dist2d ax ay cam-x0 cam-y0) 24.0) ; physics: > 24.0t beyond active screen marks remote/proxy build
                                 'remote-build
                                 (if (eq? raw-reg 'base-build-gas) 'base-build-gas 'base-build))]
+                           [is-per-base-macro-ab?
+                            (resolve-per-base-macro-region fp ax ay raw-reg)]
                            [(and (eq? raw-reg 'default)
-                                 (memq src '(macro-ability macro-sat macro-rally)))
-                            'base-macro]
-                           [else raw-reg])])
+                                 (eq? src 'macro-sat))
+                            'base-1]
+                           [else raw-reg])]
+                    [bid-sal
+                     (if (and is-per-base-macro-ab? (<= prio 1)) ; governor-param: P0/P1 macro ability priority
+                         (max PER-BASE-MACRO-ABILITY-SALIENCE (priority->camera-salience prio))
+                         (priority->camera-salience prio))]
+                    [bid-dwell
+                     (cond
+                       [(and is-per-base-macro-ab? (<= prio 1)) ; governor-param: fast per-base macro glance
+                        PER-BASE-MACRO-ABILITY-DWELL-LOOPS]
+                       [(= prio 0) ; governor-param: emergency P0 crisis glance dwell
+                        EMERGENCY-CRISIS-GLANCE-DWELL-LOOPS]
+                       [else routine-dwell])])
                (cons (camera-bid reg
                                  ax ay
-                                 (priority->camera-salience prio)
-                                 (= prio 0)
-                                 (if (= prio 0)
-                                     (fairplay-profile-min-crisis-dwell-loops prof)
-                                     routine-dwell))
+                                 bid-sal
+                                 (= prio 0) ; governor-param: P0 urgent crisis flag
+                                 bid-dwell)
                      acc))
              acc)]
         [else acc])))
@@ -1183,7 +1341,9 @@
 
   ;; 5. Gate every intent by strict locality across ALL priorities (P0..P4)
   (define locality-admitted '())
-  (define offscreen-withheld 0)
+  (define onscreen-sat-by-base (make-hasheq))
+  (define onscreen-sat-base-order-rev '())
+  (define offscreen-withheld 0) ; physics: 0 initial withheld count
 
   (for ([it (in-list intents)])
     (unless (enemy-base-mineral-drill-exploit? fp it)
@@ -1239,13 +1399,28 @@
             ;; NEVER execute off-screen or before 4-frame visual fixation completes!
             (set! offscreen-withheld (add1 offscreen-withheld))]
            [(eq? (intent-cmd-source it) 'macro-sat)
-            ;; Enforce >= 48-loop human base saturation cadence
+            ;; Stage on-screen saturation intents per base so same-base batches coalesce
+            ;; BEFORE checking >= 48-loop `selection-batcher-base-sat-ready?`!
             (define grp (intent-cmd-squad-or-group-id it))
-            (when (selection-batcher-base-sat-ready? sb grp frame)
-              (selection-batcher-mark-base-sat-used! sb grp frame)
-              (set! locality-admitted (cons it locality-admitted)))]
+            (unless (hash-has-key? onscreen-sat-by-base grp)
+              (set! onscreen-sat-base-order-rev (cons grp onscreen-sat-base-order-rev)))
+            (hash-update! onscreen-sat-by-base grp (lambda (prev) (cons it prev)) '())]
            [else
             (set! locality-admitted (cons it locality-admitted))])])))
+
+  ;; 5b. Coalesce same-base `'macro-sat` intents and admit up to 2 coalesced batches
+  ;;     (e.g. mineral transfer/idle + gas refill/pull) per fixated base visit!
+  (define admitted-sat-by-base (make-hasheq))
+  (for ([grp (in-list (reverse onscreen-sat-base-order-rev))])
+    (when (selection-batcher-base-sat-ready? sb grp frame)
+      (define coalesced-sat
+        (coalesce-base-sat-intents (reverse (hash-ref onscreen-sat-by-base grp '()))))
+      (define visit-batches
+        (take coalesced-sat (min MAX-COALESCED-SAT-BATCHES-PER-VISIT (length coalesced-sat))))
+      (when (pair? visit-batches)
+        (hash-set! admitted-sat-by-base grp visit-batches)
+        (for ([sat-it (in-list visit-batches)])
+          (set! locality-admitted (cons sat-it locality-admitted))))))
 
   (set-attention-controller-offscreen-queued-count!
    ctrl (+ (attention-controller-offscreen-queued-count ctrl) offscreen-withheld))
@@ -1253,15 +1428,28 @@
   ;; 6. Coalesce into squad/box batches & enforce rolling 60s APM/EPM + 5s burst caps
   (define wire-cmds
     (step-selection-batcher! sb prof fp frame (reverse locality-admitted)))
+  (define emitted-sigs (wire-cmds->emitted-cmd-sigs wire-cmds))
 
-  ;; 7. Snapshot feedback & telemetry
+  ;; 6b. Mark `base-sat` 48f cadence used ONLY for bases whose coalesced saturation
+  ;;     batch actually emitted >= 1 wire unit command!
+  (for ([(grp visit-batches) (in-hash admitted-sat-by-base)])
+    (when (for*/or ([sat-it (in-list visit-batches)]
+                    [ab-id (in-value (intent-cmd-ability-id sat-it))]
+                    [utag (in-list (intent-cmd-unit-tags sat-it))])
+            (hash-ref emitted-sigs (cons utag ab-id) #f))
+      (selection-batcher-mark-base-sat-used! sb grp frame)))
+
+  ;; 7. Snapshot feedback & telemetry + attach closed-loop `emitted-cmd-sigs`
   (define fb (build-feedback-snapshot prof sched sb frame))
   (define tel
     (build-telemetry-snapshot sched sb (attention-controller-offscreen-queued-count ctrl)))
   (set-attention-controller-last-feedback! ctrl fb)
   (set-attention-controller-last-telemetry! ctrl tel)
 
-  (fairplay-step-result wire-cam wire-cmds fb tel))
+  (define res (fairplay-step-result wire-cam wire-cmds fb tel))
+  (hash-set! STEP-RESULT-EMITTED-SIGS-HT res emitted-sigs)
+  (hash-set! CTRL-LAST-EMITTED-SIGS-HT ctrl emitted-sigs)
+  res)
 
 ;; =============================================================================
 ;; 5. Optional Layer-1 Typed Wire Action Bridge (Zero sc2-protobuf-ws.rkt Import)

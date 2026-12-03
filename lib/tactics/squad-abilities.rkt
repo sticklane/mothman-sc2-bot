@@ -200,6 +200,83 @@
 (define _transport-link step-transport-drop-micro!)
 (void _transport-link)
 
+(define (clamp-map-xy v)
+  (flmax 24.0 (flmin 176.0 v))) ; physics: standard playable SC2 arena bounds
+
+;; Resolve actual map home, natural, and enemy base vectors from frame-perception
+;; (falling back to map-opposite reflection rather than hardcoded (160, 160)).
+(define (resolve-map-home-and-enemy-xy fp)
+  (define raw-ally-ths
+    (if fp
+        (append (frame-perception-ally-completed-ths fp)
+                (frame-perception-ally-ths fp))
+        '()))
+  (define th-pts
+    (for/fold ([acc '()]) ([th (in-list raw-ally-ths)])
+      (define bh (if (fp-entry? th) (fp-entry-unit th) th))
+      (if (not (hash? bh))
+          acc
+          (let-values ([(bx by) (uh-xy bh SC2-DEFAULT-HOME-BASE-X SC2-DEFAULT-HOME-BASE-Y)])
+            (if (for/or ([p (in-list acc)])
+                  (fl< (dist2d bx by (car p) (cdr p)) 4.0)) ; physics: 4.0t TownHall dedup radius
+                acc
+                (cons (cons bx by) acc))))))
+  (define-values (home-x home-y)
+    (if (null? th-pts)
+        (values SC2-DEFAULT-HOME-BASE-X SC2-DEFAULT-HOME-BASE-Y)
+        (let ([main-pt (argmax (lambda (p) (dist2d (car p) (cdr p) 98.0 98.0)) th-pts)]) ; physics: corner Main farthest from 98,98 center
+          (values (car main-pt) (cdr main-pt)))))
+  (define-values (enemy-x enemy-y)
+    (cond
+      [(not fp)
+       (values (clamp-map-xy (fl- 196.0 home-x)) ; physics: 196t map-center reflection
+               (clamp-map-xy (fl- 196.0 home-y)))]
+      [else
+       (define eg (frame-perception-enemy-all-grid fp))
+       (define ev (spatial-grid-entries eg))
+       (define en-cnt (spatial-grid-count eg))
+       (define-values (eth-x eth-y eth-d eb-x eb-y eb-d)
+         (for/fold ([tx #f] [ty #f] [td -1.0]
+                    [bx #f] [by #f] [bd -1.0])
+                   ([i (in-range en-cnt)])
+           (define ee (vector-ref ev i))
+           (cond
+             [(not (fp-entry-bldg? ee))
+              (values tx ty td bx by bd)]
+             [else
+              (define esym (fp-entry-sym ee))
+              (define ex0 (fp-entry-x ee))
+              (define ey0 (fp-entry-y ee))
+              (define d0 (dist2d home-x home-y ex0 ey0))
+              (define is-th?
+                (memq esym '(nexus command-center orbital-command planetary-fortress
+                             hatchery lair hive command-center-flying orbital-command-flying)))
+              (values (if (and is-th? (fl> d0 td)) ex0 tx)
+                      (if (and is-th? (fl> d0 td)) ey0 ty)
+                      (if (and is-th? (fl> d0 td)) d0 td)
+                      (if (fl> d0 bd) ex0 bx)
+                      (if (fl> d0 bd) ey0 by)
+                      (if (fl> d0 bd) d0 bd))])))
+       (void eth-d eb-d)
+       (cond
+         [eth-x (values eth-x eth-y)]
+         [eb-x (values eb-x eb-y)]
+         [else
+          (values (clamp-map-xy (fl- 196.0 home-x)) ; physics: 196t map-opposite reflection fallback
+                  (clamp-map-xy (fl- 196.0 home-y)))])]))
+  (define other-ths
+    (filter (lambda (p) (fl> (dist2d home-x home-y (car p) (cdr p)) 6.0)) th-pts)) ; physics: >6.0t distinct expansion
+  (define-values (nat-x nat-y)
+    (if (pair? other-ths)
+        (let ([np (argmin (lambda (p) (dist2d home-x home-y (car p) (cdr p))) other-ths)])
+          (values (car np) (cdr np)))
+        (let* ([dx (fl- enemy-x home-x)]
+               [dy (fl- enemy-y home-y)]
+               [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))])
+          (values (clamp-map-xy (fl+ home-x (fl* 14.0 (fl/ dx d)))) ; physics: 14.0t nominal natural projection
+                  (clamp-map-xy (fl+ home-y (fl* 14.0 (fl/ dy d))))))))
+  (values home-x home-y nat-x nat-y enemy-x enemy-y))
+
 ;; -----------------------------------------------------------------------------
 ;; 4. Focused On-Camera Squad Ability & Mode Pass
 ;; -----------------------------------------------------------------------------
@@ -211,6 +288,8 @@
                                #:effects [effects '()]
                                #:max-batches [max-batches 2])
   (define frame (fairplay-tactical-budget-frame budget))
+  (define-values (map-home-x map-home-y map-nat-x map-nat-y map-enemy-x map-enemy-y)
+    (resolve-map-home-and-enemy-xy fp))
   (define sid (squad-view-id squad-view))
   (define sstate (squad-view-state squad-view))
   (define scx (squad-view-centroid-x squad-view))
@@ -488,8 +567,8 @@
                  #:tracker (squad-ability-state-transport-tracker st)
                  #:current-frame frame
                  #:effects effects
-                 #:home-x SC2-DEFAULT-HOME-BASE-X
-                 #:home-y SC2-DEFAULT-HOME-BASE-Y))
+                 #:home-x map-home-x
+                 #:home-y map-home-y))
               (define dkind (and dir (transport-directive-action dir)))
               (define hw-tr (flmax 5.0 (fl- (fl* 0.5 (fairplay-tactical-budget-viewport-w budget)) 1.5))) ; physics: 1.5t safe screen margin
               (define hh-tr (flmax 4.0 (fl- (fl* 0.5 (fairplay-tactical-budget-viewport-h budget)) 1.5))) ; physics: 1.5t safe screen margin
@@ -500,8 +579,8 @@
                       (not (memq dkind '(transport-drop-point transport-drop-moving unload-at drop-moving)))
                       (or (fl<= tr-ehp-frac 0.30) ; physics: <=30% EHP critical loaded transport dump
                           (pair? effects)))
-                 (define dx-h (fl- SC2-DEFAULT-HOME-BASE-X trx))
-                 (define dy-h (fl- SC2-DEFAULT-HOME-BASE-Y try))
+                 (define dx-h (fl- map-home-x trx))
+                 (define dy-h (fl- map-home-y try))
                  (define d-h (flmax 1.0 (flsqrt (fl+ (fl* dx-h dx-h) (fl* dy-h dy-h)))))
                  (define dtx (flmax (fl- cam-x hw-tr) (flmin (fl+ cam-x hw-tr) (fl+ trx (fl* 3.0 (fl/ dx-h d-h)))))) ; physics: 3.0t offset out of AoE
                  (define dty (flmax (fl- cam-y hh-tr) (flmin (fl+ cam-y hh-tr) (fl+ try (fl* 3.0 (fl/ dy-h d-h))))))
@@ -628,19 +707,30 @@
              [(and (eq? bsym 'creep-tumor-burrowed)
                    (not (hash-has-key? mode-ht-bldg (cons bid 'tumor-used)))
                    (> (- frame (hash-ref mode-ht-bldg (cons bid 'tumor-try) -9999)) 45)) ; pro-data: 45f tumor spread retry
-              (define dx (fl- SC2-DEFAULT-ENEMY-BASE-X bx))
-              (define dy (fl- SC2-DEFAULT-ENEMY-BASE-Y by))
-              (define d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
-              (define-values (tx ty)
-                (clamp-safe-vp (fl+ bx (fl* 8.5 (fl/ dx d))) ; physics: 8.5t inside 10.0t Creep Tumor spread range
-                               (fl+ by (fl* 8.5 (fl/ dy d)))))
-              (when (fl>= (dist2d bx by tx ty) 3.0) ; physics: >=3.0t meaningful creep extension
-                (hash-set! mode-ht-bldg (cons bid 'tumor-used) frame)
-                (hash-set! mode-ht-bldg (cons bid 'tumor-try) frame)
-                (emit-batch!
-                 (tactical-command-batch sid 'single-caster #t
-                                         'cast-point 'spread-creep-tumor
-                                         (list bid) 0 tx ty #f)))]
+              (define has-active-ord? (pair? (hash-ref b 'orders '())))
+              (define tries (hash-ref mode-ht-bldg (cons bid 'tumor-tries) 0))
+              (cond
+                [(or has-active-ord? (>= tries 4)) ; governor-param: cap at 4 spread attempts per burrowed tumor
+                 (hash-set! mode-ht-bldg (cons bid 'tumor-used) frame)]
+                [else
+                 (define base-th (real->double-flonum (atan (fl- map-enemy-y by) (fl- map-enemy-x bx))))
+                 (define rot-ang
+                   (case tries
+                     [(0) 0.0]
+                     [(1) 0.48] ; physics: +27.5 deg terrain-obstacle retry offset
+                     [(2) -0.48] ; physics: -27.5 deg terrain-obstacle retry offset
+                     [else 0.92])) ; physics: +52.7 deg wide cliff-bypass retry offset
+                 (define ang (fl+ base-th rot-ang))
+                 (define-values (tx ty)
+                   (clamp-safe-vp (fl+ bx (fl* 8.5 (flcos ang))) ; physics: 8.5t inside 10.0t Creep Tumor spread range
+                                  (fl+ by (fl* 8.5 (flsin ang)))))
+                 (when (fl>= (dist2d bx by tx ty) 3.0) ; physics: >=3.0t meaningful creep extension
+                   (hash-set! mode-ht-bldg (cons bid 'tumor-tries) (+ tries 1))
+                   (hash-set! mode-ht-bldg (cons bid 'tumor-try) frame)
+                   (emit-batch!
+                    (tactical-command-batch sid 'single-caster #t
+                                            'cast-point 'spread-creep-tumor
+                                            (list bid) 0 tx ty #f)))])]
              [(and (eq? bsym 'nexus)
                    (fl>= (to-fl (hash-ref b 'energy 0.0) 0.0) 50.0) ; physics: 50.0 energy Chrono Boost cost
                    (> (- frame (hash-ref mode-ht-bldg (cons bid 'chrono) -9999)) 90)) ; pro-data: 90f Chrono Boost cadence
@@ -1085,8 +1175,8 @@
                               (and (eq? (uh-sym b) 'nexus)
                                    (let-values ([(bx0 by0) (uh-xy b ux uy)])
                                      (fl<= (dist2d ux uy bx0 by0) 14.0))))) ; physics: <=14t natural/third choke guard
-                   (define dx (fl- SC2-DEFAULT-ENEMY-BASE-X ux))
-                   (define dy (fl- SC2-DEFAULT-ENEMY-BASE-Y uy))
+                   (define dx (fl- map-enemy-x ux))
+                   (define dy (fl- map-enemy-y uy))
                    (define d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
                    (define-values (wx wy)
                      (clamp-vp-pt (fl+ ux (fl* 3.5 (fl/ dx d))) ; physics: 3.5t forward natural ramp trap placement
@@ -1140,7 +1230,7 @@
                                   'batch-ability-no-target 'build-interceptors
                                   (reverse carrier-int-tags) 0 #f #f #f)))
 
-       ;; E1. Stalker Blink-Back & Snipe (`plan-stalker-blink-micro`)
+       ;; E1. Stalker Blink-Back & Batched Cohort Forward-Blink (`plan-stalker-blink-micro`)
        (when (> rem-batches 0)
          (define has-stalker?
            (for/or ([u (in-list onscreen-units)])
@@ -1151,7 +1241,33 @@
               onscreen-units enemy-units claims frame
               #:researched-upgrades ally-upgrades
               #:exclude-tags (hash-keys acted-tags)))
-           (for ([bd (in-list b-dirs)] #:when (> rem-batches 0))
+           (define-values (fwd-cohort-dirs back-single-dirs)
+             (partition (lambda (bd)
+                          (memq (spell-directive-pattern-name bd)
+                                '(stalker-blink-forward-snipe stalker-blink-uphill-in)))
+                        b-dirs))
+           ;; Law 2: Coalesce forward/uphill Stalker Blink into 1 `'squad-cohort` `cast-point` command!
+           (when (and (> rem-batches 0) (pair? fwd-cohort-dirs))
+             (define-values (ctags-rev csx csy ccnt)
+               (for/fold ([ts '()] [sx 0.0] [sy 0.0] [n 0]) ([bd (in-list fwd-cohort-dirs)])
+                 (define cid (spell-directive-caster-tag bd))
+                 (if (and (> cid 0) (not (hash-has-key? acted-tags cid)))
+                     (values (cons cid ts)
+                             (fl+ sx (spell-directive-target-x bd))
+                             (fl+ sy (spell-directive-target-y bd))
+                             (+ n 1))
+                     (values ts sx sy n))))
+             (when (> ccnt 0)
+               (define cohort-tags (reverse ctags-rev))
+               (define fn (exact->inexact ccnt))
+               (define-values (cbx cby)
+                 (clamp-vp-pt (fl/ csx fn) (fl/ csy fn)))
+               (emit-batch!
+                (tactical-command-batch (owner-sid-for (car cohort-tags)) 'squad-cohort #t
+                                        'cast-point 'blink
+                                        cohort-tags 0 cbx cby #f))))
+           ;; Defensive individual Stalker Blink-Back remains per-unit `'single-caster`
+           (for ([bd (in-list back-single-dirs)] #:when (> rem-batches 0))
              (define cid (spell-directive-caster-tag bd))
              (when (and (> cid 0) (not (hash-has-key? acted-tags cid)))
                (define-values (bx by)
@@ -1196,6 +1312,12 @@
             #:neural-parasite-researched? neural-ok?
             #:microbial-shroud-ok? shroud-ok?
             #:yamato-researched? yamato-ok?
+            #:home-x map-home-x
+            #:home-y map-home-y
+            #:natural-x map-nat-x
+            #:natural-y map-nat-y
+            #:enemy-base-x map-enemy-x
+            #:enemy-base-y map-enemy-y
             #:exclude-tags dedicated-excl-tags
             #:perception fp))
          (for ([sd (in-list s-dirs)]
@@ -1395,12 +1517,15 @@
     [(not det-view) '()]
     [else
      (define frame (fairplay-tactical-budget-frame budget))
+     (define-values (map-home-x map-home-y _map-nat-x _map-nat-y map-enemy-x map-enemy-y)
+       (resolve-map-home-and-enemy-xy fp))
      (define parent-view
        (or (for/or ([sv (in-list squad-views)])
              (and (eq? (squad-view-id sv) 'main-army) (pair? (squad-view-unit-tags sv)) sv))
            (for/or ([sv (in-list squad-views)])
              (and (eq? (squad-view-id sv) 'home-defense) (pair? (squad-view-unit-tags sv)) sv))))
-     ;; Separate mobile detectors/escorts, combat transports, and passive Zerg Overlords
+     ;; Separate energized Ravens (en >= 75), mobile detectors/escorts, combat transports, and passive Zerg Overlords
+     (define energized-raven-tags '())
      (define mobile-det-tags '())
      (define transport-units '())
      (define overlord-units '())
@@ -1414,6 +1539,9 @@
             (set! overlord-units (cons u overlord-units))]
            [(memq sym '(warp-prism warp-prism-phasing medivac))
             (set! transport-units (cons u transport-units))]
+           [(and (eq? sym 'raven)
+                 (fl>= (to-fl (hash-ref u 'energy 0.0) 0.0) 75.0)) ; physics: >=75.0 energy Interference Matrix / AAM ready
+            (set! energized-raven-tags (cons t energized-raven-tags))]
            [else
             (set! mobile-det-tags (cons t mobile-det-tags))])))
      (void tether-map)
@@ -1447,8 +1575,8 @@
               tr-u ally-hashes enemy-hashes
               #:tracker (squad-ability-state-transport-tracker st)
               #:current-frame frame
-              #:home-x SC2-DEFAULT-HOME-BASE-X
-              #:home-y SC2-DEFAULT-HOME-BASE-Y))
+              #:home-x map-home-x
+              #:home-y map-home-y))
            (when dir
              (define dkind (transport-directive-action dir))
              (cond
@@ -1499,8 +1627,8 @@
        (when (and (> tr-id 0) (not (hash-has-key? acted-transports tr-id)))
          (set! mobile-det-tags (cons tr-id mobile-det-tags))))
 
-     ;; 1. Mobile Detector & Unarmed Support Leash
-     (when (and (pair? mobile-det-tags) parent-view)
+     ;; 1. Energized Raven Front-Support (8.5t) + Mobile Detector & Unarmed Support Leash
+     (when (and (or (pair? energized-raven-tags) (pair? mobile-det-tags)) parent-view)
        (define pcx (squad-view-centroid-x parent-view))
        (define pcy (squad-view-centroid-y parent-view))
        (define near-stealth
@@ -1510,54 +1638,86 @@
              (define cy0 (if (fp-entry? ce) (fp-entry-y ce) (to-fl (hash-ref ce 'y pcy) pcy)))
              (define d (dist2d pcx pcy cx0 cy0))
              (if (fl< d bd) (values (cons cx0 cy0) d) (values best bd)))))
-       (define near-e (fp-grid-nearest (frame-perception-enemy-all-grid fp) pcx pcy 22.0))
-       (define ex (if near-stealth (car near-stealth) (if near-e (fp-entry-x near-e) SC2-DEFAULT-ENEMY-BASE-X)))
-       (define ey (if near-stealth (cdr near-stealth) (if near-e (fp-entry-y near-e) SC2-DEFAULT-ENEMY-BASE-Y)))
+       (define near-e (fp-grid-nearest (frame-perception-enemy-all-grid fp) pcx pcy 22.0)) ; physics: 22.0t tactical contact horizon
+       (define ex (if near-stealth (car near-stealth) (if near-e (fp-entry-x near-e) map-enemy-x)))
+       (define ey (if near-stealth (cdr near-stealth) (if near-e (fp-entry-y near-e) map-enemy-y)))
        (define dx (fl- ex pcx))
        (define dy (fl- ey pcy))
        (define d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
-       (define-values (tx ty)
-         (if near-stealth
-             ;; Step detector to 8.5t from cloaked/burrowed target (inside 11.0t detection radius)
-             (values (fl- ex (fl* DETECTOR-STEALTH-STEP-TILES (fl/ dx d)))
-                     (fl- ey (fl* DETECTOR-STEALTH-STEP-TILES (fl/ dy d))))
-             ;; Stay 2.5t safely behind parent squad centroid
-             (values (fl- pcx (fl* DETECTOR-ESCORT-REAR-TILES (fl/ dx d)))
-                     (fl- pcy (fl* DETECTOR-ESCORT-REAR-TILES (fl/ dy d))))))
+       (define ux0 (fl/ dx d))
+       (define uy0 (fl/ dy d))
 
-       (define onscreen?
-         (and (fairplay-tactical-budget-camera-fixated? budget)
-              (point-in-budget-viewport? budget pcx pcy)
-              (point-in-budget-viewport? budget tx ty)))
+       ;; 1a. Law 2: Escort energized Ravens (en >= 75) at main-army 8.5t front-support when enemy contact is nearby
        (cond
-         [(and onscreen? (> (fairplay-tactical-budget-max-onscreen-batches budget) (length out)))
-          (define b
-            (tactical-command-batch 'detectors-support 'viewport-type-click #t
-                                    'batch-move 'move
-                                    (reverse mobile-det-tags) 0 tx ty #f))
-          (unless (and (in-progress-order-ledger? oledger)
-                       (for/and ([t (in-list mobile-det-tags)])
-                         (order-ledger-redundant-p2-reissue? oledger t 'move 0 tx ty frame)))
-            (set! out (cons b out)))]
-         [(and (not onscreen?)
-               (> (fairplay-tactical-budget-max-offscreen-batches budget) 0)
-               (>= (- frame (squad-ability-state-detector-last-offscreen-frame st))
-                   OFFSCREEN-DETECTOR-CD-FRAMES))
-          (define qx (quantize-minimap tx))
-          (define qy (quantize-minimap ty))
-          (when (fl>= (dist2d qx qy
-                              (squad-ability-state-detector-last-x st)
-                              (squad-ability-state-detector-last-y st))
-                      OFFSCREEN-MINIMAP-GRID)
-            (set-squad-ability-state-detector-last-offscreen-frame! st frame)
-            (set-squad-ability-state-detector-last-x! st qx)
-            (set-squad-ability-state-detector-last-y! st qy)
-            (set! out
-                  (cons (tactical-command-batch 'detectors-support 'control-group #f
-                                                'batch-move 'move
-                                                (reverse mobile-det-tags) 0 qx qy #f)
-                        out)))]
-         [else (void)]))
+         [(and (pair? energized-raven-tags) (or near-stealth near-e))
+          ;; Stand 8.5t from enemy (inside 9.0t Interference Matrix & 10.0t AAM range), capped at +5.5t ahead of army
+          (define fwd-off (flmin 5.5 (fl- d DETECTOR-STEALTH-STEP-TILES))) ; physics: 8.5t from enemy, <=5.5t ahead of parent centroid
+          (define rtx (clamp-map-xy (fl+ pcx (fl* fwd-off ux0))))
+          (define rty (clamp-map-xy (fl+ pcy (fl* fwd-off uy0))))
+          (define r-onscreen?
+            (and (fairplay-tactical-budget-camera-fixated? budget)
+                 (point-in-budget-viewport? budget pcx pcy)
+                 (point-in-budget-viewport? budget rtx rty)))
+          (when (and r-onscreen?
+                     (> (fairplay-tactical-budget-max-onscreen-batches budget) (length out)))
+            (define rb
+              (tactical-command-batch 'detectors-support 'viewport-type-click #t
+                                      'batch-move 'move
+                                      (reverse energized-raven-tags) 0 rtx rty #f))
+            (unless (and (in-progress-order-ledger? oledger)
+                         (for/and ([t (in-list energized-raven-tags)])
+                           (order-ledger-redundant-p2-reissue? oledger t 'move 0 rtx rty frame)))
+              (set! out (cons rb out))))
+          (when (not r-onscreen?)
+            (set! mobile-det-tags (append energized-raven-tags mobile-det-tags)))]
+         [(pair? energized-raven-tags)
+          (set! mobile-det-tags (append energized-raven-tags mobile-det-tags))]
+         [else (void)])
+
+       ;; 1b. Standard Mobile Detectors & Unarmed Support Leash
+       (when (pair? mobile-det-tags)
+         (define-values (tx ty)
+           (if near-stealth
+               ;; Step detector to 8.5t from cloaked/burrowed target (inside 11.0t detection radius)
+               (values (fl- ex (fl* DETECTOR-STEALTH-STEP-TILES ux0))
+                       (fl- ey (fl* DETECTOR-STEALTH-STEP-TILES uy0)))
+               ;; Stay 2.5t safely behind parent squad centroid
+               (values (fl- pcx (fl* DETECTOR-ESCORT-REAR-TILES ux0))
+                       (fl- pcy (fl* DETECTOR-ESCORT-REAR-TILES uy0)))))
+
+         (define onscreen?
+           (and (fairplay-tactical-budget-camera-fixated? budget)
+                (point-in-budget-viewport? budget pcx pcy)
+                (point-in-budget-viewport? budget tx ty)))
+         (cond
+           [(and onscreen? (> (fairplay-tactical-budget-max-onscreen-batches budget) (length out)))
+            (define b
+              (tactical-command-batch 'detectors-support 'viewport-type-click #t
+                                      'batch-move 'move
+                                      (reverse mobile-det-tags) 0 tx ty #f))
+            (unless (and (in-progress-order-ledger? oledger)
+                         (for/and ([t (in-list mobile-det-tags)])
+                           (order-ledger-redundant-p2-reissue? oledger t 'move 0 tx ty frame)))
+              (set! out (cons b out)))]
+           [(and (not onscreen?)
+                 (> (fairplay-tactical-budget-max-offscreen-batches budget) 0)
+                 (>= (- frame (squad-ability-state-detector-last-offscreen-frame st))
+                     OFFSCREEN-DETECTOR-CD-FRAMES))
+            (define qx (quantize-minimap tx))
+            (define qy (quantize-minimap ty))
+            (when (fl>= (dist2d qx qy
+                                (squad-ability-state-detector-last-x st)
+                                (squad-ability-state-detector-last-y st))
+                        OFFSCREEN-MINIMAP-GRID)
+              (set-squad-ability-state-detector-last-offscreen-frame! st frame)
+              (set-squad-ability-state-detector-last-x! st qx)
+              (set-squad-ability-state-detector-last-y! st qy)
+              (set! out
+                    (cons (tactical-command-batch 'detectors-support 'control-group #f
+                                                  'batch-move 'move
+                                                  (reverse mobile-det-tags) 0 qx qy #f)
+                          out)))]
+           [else (void)])))
 
      ;; 2. Zerg Overlord Anti-Air Flee & Passive Vision Network
      (when (and (pair? overlord-units)

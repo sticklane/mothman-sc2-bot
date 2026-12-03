@@ -15,15 +15,16 @@
    [@rax orbital-command]                             ; 1:28 Orbital Command #1
    [@started:orbital-command expand]                  ; 1:41 Natural Command Center (#2)
    [20  factory]                                      ; 1:54 Factory
-   [21  barracks-reactor]                             ; 1:58 Reactor on Rax for Factory swap
+   [21  barracks-techlab]                             ; 1:58 TechLab on Barracks #1 for ~265s Stim
    [22  supply-depot #:placement natural-wall]
    [23  refinery #:total 2]                           ; 2:15 Refinery #2 (@20 workers, after CC #2)
+   [@barracks-techlab stimpack]                       ; 2:22 Stimpack start -> ~265s completion
    [@command-center orbital-command #:total 2]
+   [@fac factory-reactor]                             ; 2:38 Reactor on Factory #1
    [@fac starport]                                    ; 2:42 1-1-1 Starport
-   [@fac hellion 4 #:swap-addon reactor]              ; 2:45 Swap Factory onto Reactor -> 4 Hellions
+   [@factory-reactor hellion 4]                       ; 3:00 4 Reactor Hellions for map control
    [34  barracks +2]                                  ; Converge to 3-Rax Bio
-   [36  barracks-techlab]
-   [@barracks-techlab stimpack]                       ; 4:20 Stimpack
+   [36  barracks-reactor]
    [40  expand #:placement in-main-safe]              ; 4:17 3rd Command Center (#3)
    [46  engineering-bay +2])                          ; 4:50 Double E-Bay for +1/+1
 
@@ -33,10 +34,11 @@
   #:branches
   ([(enemy-worker-rush?)               -> (abort-to-handoff #:posture defend-worker-rush)]
    [(enemy-early-pool?)                -> TvZ-ANTI-EARLY-POOL]
-   [(enemy-proxy-or-missing-prod?)     -> TvX-ANTI-PROXY-BUNKER-TANK])
+   [(enemy-proxy-or-missing-prod?)     -> TvX-ANTI-PROXY-BUNKER-TANK]
+   [(enemy-1base-allin? #:by 2:55)     -> TvX-ANTI-PROXY-BUNKER-TANK])
 
   #:handoff
-  (#:at (and (started? stimpack) (>= total-bases 3))
+  (#:at (all-steps-started?)
    #:comp ([marine 0.55] [siege-tank 0.20] [medivac 0.15] [marauder 0.10])
    #:tech-chain (starport-reactor factory-techlab armory ghost-academy)
    #:upgrades (terran-infantry-weapons-1 terran-infantry-armor-1 combat-shield

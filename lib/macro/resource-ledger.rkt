@@ -36,6 +36,9 @@
          ledger-reserve!
          ledger-committed-requests
          recompute-reservations-etas
+         set-ledger-crisis-preempt?!
+         ledger-crisis-preempt?
+         reset-ledger-stoichiometry-hysteresis!
          compute-flow-stoichiometry)
 
 (define MACRO-MINERAL-RATE-PER-WORKER-SEC (/ 58.0 60.0)) ; physics: 58 M/min standard LotV close/far average
@@ -44,16 +47,35 @@
 (define MACRO-RICH-GAS-MULTIPLIER         2.0)           ; physics: Rich Vespene geyser yields 2x gas per trip
 (define MACRO-MULE-MINERAL-RATE-SEC       (/ 210.0 60.0)); physics: 210 M/min per active Orbital MULE
 (define MACRO-ANTI-ZENO-LOCK-SEC          2.0)           ; governor-param: 2.0s single-trip harvest variance lock
-(define MACRO-SURVIVAL-RESERVE-HORIZON    60.0)          ; governor-param: max 60s escrow horizon for T0/expansions
+(define MACRO-SURVIVAL-RESERVE-HORIZON    60.0)          ; governor-param: max 60s escrow horizon for T0 survival
+(define MACRO-BO-EXPAND-RESERVE-HORIZON   32.0)          ; governor-param: opening BO natural/3rd save horizon matches T1-core
+(define MACRO-EXPAND-RESERVE-HORIZON      12.0)          ; governor-param: <= 12s paced midgame expansion save window
 (define MACRO-CORE-RESERVE-HORIZON        32.0)          ; governor-param: max 32s escrow horizon for T1/T2 items
 (define MACRO-BUSY-SLOT-RESERVE-MAX-SEC   12.0)          ; governor-param: max busy-slot wait eligible for reservation
 (define MACRO-FLOW-HORIZON-SEC            30.0)          ; governor-param: 30s steady-state stoichiometry window
 (define MACRO-FWD-TECH-WINDOW-SEC         25.0)          ; physics: 25s lead window to pre-fill gas before tech finishes
 (define MACRO-COMPLETING-FAC-WEIGHT       0.65)          ; governor-param: 0.65x drain weight on completing facilities
-(define MACRO-MIN-STARVED-CUTOFF          100.0)         ; physics: < 100M bank marks acute mineral starvation
-(define MACRO-GAS-SURPLUS-FLOOR           162.0)         ; pro-data: > 162G surplus gas bank permits dampening
-(define MACRO-GAS-SURPLUS-ABOVE-RES       100.0)         ; governor-param: +100G cushion above reserved gas before dampening
-(define MACRO-MIN-MINERAL-BACKBONE        6)             ; physics: keep >= 6 workers on minerals when non-depleted
+(define MACRO-GAS-TAPER-FLOOR             400.0)         ; physics: > 400G above reserved gas begins smooth surplus taper
+(define MACRO-GAS-TAPER-SPAN              400.0)         ; governor-param: 400..800G smooth gas-bank taper span
+(define MACRO-MIN-BACKBONE-FLOOR          12)            ; physics: >= 12 workers minimum 1-base mineral backbone
+(define MACRO-MIN-BACKBONE-PER-BASE       8)             ; physics: 8 mineral workers per ready base backbone
+(define MACRO-GSTAR-HOLD-FRAMES           67)            ; governor-param: 3.0s (67f @ 22.4fps) G* hysteresis hold
+
+;; Per-ledger crisis preemption flag & per-engine-state G* hysteresis table (zero global cross-instance state)
+(define *ledger-crisis-preempt-table* (make-weak-hasheq))
+(define *stoich-hysteresis-table* (make-weak-hasheq))
+
+(define (set-ledger-crisis-preempt?! ledger flag?)
+  (when (resource-ledger? ledger)
+    (hash-set! *ledger-crisis-preempt-table* ledger (and flag? #t))))
+
+(define (ledger-crisis-preempt? ledger)
+  (and (resource-ledger? ledger)
+       (hash-ref *ledger-crisis-preempt-table* ledger #f)))
+
+(define (reset-ledger-stoichiometry-hysteresis! key)
+  (when key
+    (hash-remove! *stoich-hysteresis-table* key)))
 
 (struct resource-ledger
   (frame                ;; Exact-Nonnegative-Integer
@@ -489,10 +511,19 @@
            (when (ledger-reservation-locks-slot? r)
              (hash-set! locked-per-slot r-slot (+ r-used (hash-ref locked-per-slot r-slot 0))))
 
-           ;; T0-survival emergency actions may preempt lower-tier reservations
+           ;; T0-survival emergency actions may preempt lower-tier reservations, EXCEPT
+           ;; T1-core tech/enabler reservations (`armory`, `cybernetics-core`, `lair`, etc.)
+           ;; unless `imminent-home-danger?` with `army_parity < 0.85` (`ledger-crisis-preempt?`)
+           ;; or hard 0-supply deadlock (`'supply-unblock`).
+           (define t1-tech-protected?
+             (and (eq? (ledger-request-tier r-req) 'T1-core)
+                  (memq (ledger-request-action-kind r-req) '(build morph-bldg addon research))
+                  (not (eq? (ledger-request-reason req) 'supply-unblock))
+                  (not (ledger-crisis-preempt? ledger))))
            (cond
              [(and (eq? tier-b 'T0-survival)
-                   (not (eq? (ledger-request-tier r-req) 'T0-survival)))
+                   (not (eq? (ledger-request-tier r-req) 'T0-survival))
+                   (not t1-tech-protected?))
               #t]
              [else
               ;; 1. Slot Duration Non-Interference (`worker` slot has db = 0.0 and abundance)
@@ -632,14 +663,22 @@
      committed-req]))
 
 ;; Places a time-horizon reservation when `req` is fundable within its tier horizon `H_max`.
+;; Midgame expansions (`action-kind = 'expand`, `controller != 'bo`) require missing minerals
+;; to fund within `<= 12.0s` (`missing_min / max(4.0, m_rate) <= 12.0s`) so `sav=nexus/cc`
+;; never imposes a 40-80s hard mineral freeze across combat and infrastructure queues.
 (define (ledger-reserve! ledger req)
   (define id (ledger-request-id req))
   (define tier (ledger-request-tier req))
+  (define is-expand? (eq? (ledger-request-action-kind req) 'expand))
+  (define is-bo-expand? (and is-expand? (eq? (ledger-request-controller req) 'bo)))
   (define h-max
     (cond
-      [(or (eq? tier 'T0-survival)
-           (eq? (ledger-request-action-kind req) 'expand))
+      [(eq? tier 'T0-survival)
        MACRO-SURVIVAL-RESERVE-HORIZON]
+      [is-bo-expand?
+       MACRO-BO-EXPAND-RESERVE-HORIZON]
+      [is-expand?
+       MACRO-EXPAND-RESERVE-HORIZON]
       [(memq tier '(T1-core T2-macro))
        MACRO-CORE-RESERVE-HORIZON]
       [else 0.0]))
@@ -651,9 +690,17 @@
     (or (> open-cnt 0)
         (memq slot '(worker larva))
         (and (> s-wait 0.0) (<= s-wait MACRO-BUSY-SLOT-RESERVE-MAX-SEC))))
+  (define expand-window-ok?
+    (or (not is-expand?)
+        is-bo-expand?
+        (let* ([missing-m (max 0.0 (- (exact->inexact (ledger-request-min-cost req))
+                                      (exact->inexact (resource-ledger-avail-min ledger))))]
+               [eff-m-rate (max 4.0 (resource-ledger-m-rate-sec ledger))]) ; physics: 4.0 M/s harvest floor
+          (<= (/ missing-m eff-m-rate) MACRO-EXPAND-RESERVE-HORIZON))))
   (cond
     [(or (<= h-max 0.0)
          (not slot-reachable?)
+         (not expand-window-ok?)
          (refusal-active? (resource-ledger-physical-refusals ledger)
                           id
                           (resource-ledger-frame ledger)))
@@ -707,7 +754,10 @@
                 [(starport-reactor starport-techlab starport-naked) 'starport]
                 [(hatchery) 'larva]
                 [else family])]
-             [reactor-mult (if (memq family '(barracks-reactor factory-reactor starport-reactor)) 2.0 1.0)])
+             [reactor-mult (cond
+                             [(memq family '(barracks-reactor factory-reactor starport-reactor)) 2.0] ; physics: 2 concurrent Reactor queues
+                             [(eq? family 'hatchery) 1.15] ; physics: ~1.15 net combat Larva share per Hatchery (rest Drones/Overlords)
+                             [else 1.0])])
         (define-values (w-sum m-sum g-sum)
           (for/fold ([ws 0.0] [ms 0.0] [gs 0.0]) ([(u w) (in-hash comp-mix)])
             (define node (lookup-sc2-tech-node u))
@@ -734,19 +784,28 @@
                 (values ws ms gs))))
         (if (> w-sum 1e-6)
             (values (/ m-sum w-sum) (/ g-sum w-sum))
-            (values (car default-rates) (cdr default-rates))))))
+            ;; Facility family has 0 weight in non-empty `comp-mix` (e.g., idle opening Stargate) -> 0 steady drain!
+            (values 0.0 0.0)))))
 
 (define GAS-PAYOFF-TECH-SYMS
   '(lair hive roach-warren baneling-nest hydralisk-den lurker-den infestation-pit spire greater-spire ultralisk-cavern
     barracks-techlab factory factory-techlab starport starport-techlab armory ghost-academy fusion-core
     cybernetics-core twilight-council robotics-facility robotics-bay stargate fleet-beacon templar-archive dark-shrine))
 
-;; Computes `flow-stoichiometry-report` (`G*` strictly decoupled from `worker-target-cap`!).
+;; Computes `flow-stoichiometry-report`:
+;; Law A -- Raw-Income Stoichiometry Separation:
+;;   - `G*` is computed strictly from steady-state facility gas drain + `<= 25s`-ETA forward tech
+;;     + active gas reservation demand (`R_g`), completely excluding lump-sum mineral saves
+;;     (`res-min-tot`) and `m0 < 100` mineral fluctuations!
+;;   - Enforces `W_min_backbone = min(w_alive, max(12, 8 * min(r_bases, 4)))`, smooth gas-bank
+;;     taper strictly above `400G + res_gas`, and `+/-1` worker hysteresis deadband with `3.0s` hold.
 (define (compute-flow-stoichiometry ledger input
                                     #:comp-mix [comp-mix (hasheq)]
                                     #:active-gas-pull-count [active-gas-pull-count 0]
                                     #:rich-geysers [rich-geysers 0]
-                                    #:bo-saturate-geysers? [bo-saturate-geysers? #f])
+                                    #:bo-saturate-geysers? [bo-saturate-geysers? #f]
+                                    #:hysteresis-key [hysteresis-key #f])
+  (define frame (macro-step-input-frame input))
   (define race (macro-step-input-race input))
   (define rdy (macro-step-input-ready-bldg-counts input))
   (define tot (macro-step-input-total-bldg-counts input))
@@ -762,11 +821,17 @@
             (ht-int rdy 'assimilator-rich)
             (ht-int rdy 'refinery-rich))))
 
+  (define (default-half-eta sym fallback-sec)
+    (define nd (lookup-sc2-tech-node sym))
+    (if nd
+        (* 0.5 (/ (exact->inexact (sc2-tech-node-build-frames nd)) SC2-FASTER-FPS)) ; physics: 50% build time fallback
+        fallback-sec))
+
   (define (eff-fac-cnt sym)
     (define rc (count-equivalent-structures rdy sym))
     (define tc (count-equivalent-structures tot sym))
     (define pend (max 0 (- tc rc)))
-    (define eta (ht-fl etas sym 15.0))
+    (define eta (ht-fl etas sym (default-half-eta sym 20.0)))
     (+ (exact->inexact rc)
        (if (and (> pend 0) (<= eta MACRO-FWD-TECH-WINDOW-SEC))
            (* MACRO-COMPLETING-FAC-WEIGHT (exact->inexact pend))
@@ -808,7 +873,7 @@
        (define-values (dm dg) (facility-family-drain-per-instance 'hatchery comp-mix))
        (values (* n-h dm) (* n-h dg))]))
 
-  ;; 2. Physical base worker saturation drain (strictly independent of policy `worker-target`!)
+  ;; 2. Physical base worker saturation drain (for diagnostic `mineral-demand-rate` only; never touches G*!)
   (define phys-min-deficit
     (max 0 (- (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE r-bases) w-alive)))
   (define m-worker-sec
@@ -821,12 +886,12 @@
     (for/fold ([acc 0.0]) ([tsym (in-list GAS-PAYOFF-TECH-SYMS)])
       (define rc (count-equivalent-structures rdy tsym))
       (define tc (count-equivalent-structures tot tsym))
-      (define eta (ht-fl etas tsym 18.0))
+      (define eta (ht-fl etas tsym (default-half-eta tsym 22.0)))
       (if (and (> tc rc) (<= eta MACRO-FWD-TECH-WINDOW-SEC))
           (+ acc 3.2) ; physics: ~3.2 G/sec payoff unit/upgrade burn once tech completes
           acc)))
 
-  ;; 4. Active reservations
+  ;; 4. Active reservations (`res-min-tot` recorded for telemetry ONLY; strictly excluded from `G*`!)
   (define rs (resource-ledger-reservations ledger))
   (define res-last (and (pair? rs) (last rs)))
   (define res-min-tot
@@ -834,8 +899,7 @@
   (define res-gas-tot
     (if res-last (inexact->exact (round (ledger-reservation-cum-gas-needed res-last))) 0))
 
-  ;; Use initial step bank so intra-tick commit order never jitters G*
-  (define m0 (exact->inexact (max 0 (macro-step-input-minerals input))))
+  ;; Initial step Vespene bank (strictly decoupled from mineral bank `m0`)
   (define g0 (exact->inexact (max 0 (macro-step-input-gas input))))
 
   ;; 0-gas recovery floor (`w17-tac-3` invariant): if ready geysers exist and gas < 50 with gas tech/comp,
@@ -853,38 +917,26 @@
         (* 2.7 (exact->inexact (min 2 r-geysers))) ; physics: 1-2 geysers of baseline recovery flow
         0.0))
 
-  ;; Rate-based Vespene stoichiometry (eliminates `30*rate - g0` cliff oscillation at `120..250G`!):
-  ;; Damp `g-rate-demand` smoothly ONLY when `g0` exceeds a genuine surplus (`350 + res_gas`),
-  ;; while retaining acute mineral-starved dampening when `m0 < 100` & `g0 > max(162, res_gas + 100)`.
-  (define g-rate-demand0
+  ;; Pure Vespene flow demand `R_g` (zero `res-min-tot` coupling, zero `m0 < 100` whipsaw!)
+  (define upg-tech-baseline-sec
+    (if (and (>= w-alive 22) (> r-geysers 0) (or (> g-fac-sec 0.0) comp-uses-gas?)) ; pro-data: >= 22w steady tech/upgrade gas flow
+        (* 1.50 (exact->inexact (min 2 r-geysers))) ; physics: ~1.50 G/sec per geyser continuous upgrade/tech progression
+        0.0))
+  (define r-g-raw
     (max (+ g-fac-sec
             fwd-tech-gas-sec
+            upg-tech-baseline-sec
             (/ (exact->inexact res-gas-tot) MACRO-FLOW-HORIZON-SEC))
-         zero-gas-recovery-sec
-         (if (and (>= w-alive 22) (> r-geysers 0)) ; pro-data: >= 22 workers maintains steady midgame geyser harvest
-             (* 1.65 (exact->inexact (min 2 r-geysers))) ; physics: ~1.65 G/sec per geyser baseline tech/upgrade flow
-             0.0)))
-  (define m-rate-demand
-    (max 1.5 ; physics: >= 1.5 M/sec minimal mineral backbone demand floor
-         (+ m-fac-sec
-            m-worker-sec
-            (/ (exact->inexact res-min-tot) MACRO-FLOW-HORIZON-SEC))))
-  (define surplus-floor
-    (+ 350.0 (exact->inexact res-gas-tot))) ; pro-data: > 350G above reserved gas begins smooth surplus taper
-  (define gas-surplus-mult
-    (clamp-fl (- 1.0 (/ (max 0.0 (- g0 surplus-floor)) 550.0)) 0.0 1.0)) ; governor-param: 550G smooth taper span
-  (define g-rate-damped0 (* g-rate-demand0 gas-surplus-mult))
+         zero-gas-recovery-sec))
 
-  (define min-starved-surplus-gas?
-    (and (< m0 MACRO-MIN-STARVED-CUTOFF)
-         (> g0 (max MACRO-GAS-SURPLUS-FLOOR
-                    (+ (exact->inexact res-gas-tot) MACRO-GAS-SURPLUS-ABOVE-RES)))))
-  (define g-rate-demand
-    (if min-starved-surplus-gas?
-        (* g-rate-damped0 (clamp-fl (/ m0 MACRO-MIN-STARVED-CUTOFF) 0.0 1.0))
-        g-rate-damped0))
+  ;; Smooth gas-bank taper strictly above `400G + res_gas` (`taper = clamp((800 + res_gas - g_bank) / 400, 0, 1)`)
+  (define taper-floor (+ MACRO-GAS-TAPER-FLOOR (exact->inexact res-gas-tot)))
+  (define gas-bank-taper
+    (if (> g0 taper-floor)
+        (clamp-fl (/ (- (+ taper-floor MACRO-GAS-TAPER-SPAN) g0) MACRO-GAS-TAPER-SPAN) 0.0 1.0)
+        1.0))
+  (define r-g-tapered (* r-g-raw gas-bank-taper))
 
-  (define y-m MACRO-MINERAL-RATE-PER-WORKER-SEC)
   (define tot-g-denom (max 1 r-geysers r-rich))
   (define y-g
     (* MACRO-GAS-RATE-PER-WORKER-SEC
@@ -892,30 +944,67 @@
              (* MACRO-RICH-GAS-MULTIPLIER (exact->inexact (min tot-g-denom r-rich))))
           (exact->inexact tot-g-denom))))
 
+  (define w-min-backbone
+    (min w-alive
+         (max MACRO-MIN-BACKBONE-FLOOR
+              (* MACRO-MIN-BACKBONE-PER-BASE (min r-bases 4))))) ; physics: >= max(12, 8*r_bases) mineral backbone
   (define max-gas-slots (* SC2-IDEAL-WORKERS-PER-GEYSER r-geysers))
-  (define max-allowed-g (min max-gas-slots (max 0 (- w-alive MACRO-MIN-MINERAL-BACKBONE))))
+  (define max-allowed-g (min max-gas-slots (max 0 (- w-alive w-min-backbone))))
+  (define g-floor
+    (if (and (> zero-gas-recovery-sec 0.0) (= active-gas-pull-count 0))
+        (min 3 max-allowed-g) ; physics: 1 saturated geyser (3 workers) minimum recovery floor
+        0))
   (define g-star-raw
     (cond
       [(<= max-allowed-g 0) 0]
-      [(and bo-saturate-geysers? (not min-starved-surplus-gas?))
-       max-allowed-g] ; physics: saturate BO-constructed geysers unless #:pull-off-gas is active
-      [(<= g-rate-demand 1e-6) 0]
+      [(and bo-saturate-geysers? (<= g0 taper-floor))
+       max-allowed-g] ; physics: saturate BO-constructed geysers unless #:pull-off-gas or > 400G surplus
+      [(<= r-g-tapered 1e-6) g-floor]
       [else
-       (define gw-effort (/ g-rate-demand y-g))
-       (define mw-effort (/ m-rate-demand y-m))
-       (define frac (/ gw-effort (max 1e-6 (+ mw-effort gw-effort))))
-       (inexact->exact (round (* (exact->inexact w-alive) frac)))]))
+       (define raw-gw (inexact->exact (round (/ r-g-tapered (max 0.10 y-g)))))
+       (max g-floor (min max-allowed-g raw-gw))]))
 
-  (define g-star-pulled
-    (max 0 (- (min max-allowed-g g-star-raw) (max 0 active-gas-pull-count))))
-  ;; Guarantee >= 3 gas workers when 0-gas recovery triggers and workers/geysers permit
+  (define g-star-target
+    (max g-floor (- (min max-allowed-g g-star-raw) (max 0 active-gas-pull-count))))
+
+  ;; +/-1 worker hysteresis deadband with 3.0s (67f) hold when `hysteresis-key` is supplied
   (define g-star
-    (if (and (> zero-gas-recovery-sec 0.0)
-             (= active-gas-pull-count 0)
-             (>= max-allowed-g 3)
-             (< g-star-pulled 3))
-        3 ; physics: 1 saturated geyser (3 workers) minimum recovery floor
-        g-star-pulled))
+    (if (not hysteresis-key)
+        g-star-target
+        (let ([rec (hash-ref *stoich-hysteresis-table* hysteresis-key #f)])
+          (cond
+            [(not (vector? rec))
+             (hash-set! *stoich-hysteresis-table*
+                        hysteresis-key
+                        (vector g-star-target frame active-gas-pull-count r-geysers))
+             g-star-target]
+            [else
+             (define prev-g (vector-ref rec 0))
+             (define last-f (vector-ref rec 1))
+             (define prev-pull (vector-ref rec 2))
+             (define prev-rg (vector-ref rec 3))
+             (define clamped-prev (max g-floor (min max-allowed-g prev-g)))
+             (define structural-shift?
+               (or (not (= active-gas-pull-count prev-pull))
+                   (not (= r-geysers prev-rg))
+                   (> prev-g max-allowed-g)
+                   (< prev-g g-floor)))
+             (define hold-expired?
+               (or (< frame last-f)
+                   (>= (- frame last-f) MACRO-GSTAR-HOLD-FRAMES)))
+             (define zero-boundary-cross?
+               (or (and (= g-star-target 0) (> clamped-prev 0))
+                   (and (> g-star-target 0) (= clamped-prev 0))))
+             (define exceeds-deadband?
+               (or (> (abs (- g-star-target clamped-prev)) 1)
+                   zero-boundary-cross?))
+             (if (or structural-shift? (and hold-expired? exceeds-deadband?))
+                 (begin
+                   (hash-set! *stoich-hysteresis-table*
+                              hysteresis-key
+                              (vector g-star-target frame active-gas-pull-count r-geysers))
+                   g-star-target)
+                 clamped-prev)]))))
 
   (define m-demand-per-min (* 60.0 (+ m-fac-sec m-worker-sec)))
   (define g-demand-per-min (* 60.0 (max (+ g-fac-sec fwd-tech-gas-sec)

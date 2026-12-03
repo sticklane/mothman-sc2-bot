@@ -29,7 +29,7 @@
   #:branches ()
 
   #:handoff
-  (#:at (and (ready? roach-warren) (>= total-bases 2))
+  (#:at (all-steps-started?)
    #:comp ([roach 0.40] [ravager 0.15] [hydralisk 0.20] [zergling 0.15] [baneling 0.10])
    #:tech-chain (evolution-chamber hydralisk-den lurker-den infestation-pit hive)
    #:upgrades (glial-reconstitution zerg-missile-weapons-1 grooved-spines zerg-ground-armor-1 zerg-missile-weapons-2)))

@@ -11,6 +11,8 @@
          racket/math
          "../lib/neural/goal-cortex-weights.rkt"
          "../lib/neural/goal-cortex.rkt"
+         "../lib/opponent-world-model.rkt"
+         "../lib/mirror-mind-predictor.rkt"
          "../tools/train-goal-cortex.rkt")
 
 (define pass-count 0)
@@ -354,6 +356,251 @@
                (format "Law 6: mild mid-map pressure larva worker fraction in [0.35, 0.55] (got ~a)" f-mild))
   (check-true! (< f-crisis 0.05)
                (format "Law 6: acute in-base crisis larva worker fraction < 0.05 (got ~a)" f-crisis)))
+
+;; -----------------------------------------------------------------------------
+;; 5. Wave 26 Law 4: Belief-Consistent Goal Features, Decisive Lead Push > Hold,
+;;    OWM Destroyed-Army Conservation, Birth-Rate Facility Bounds & Win-Prob
+;; -----------------------------------------------------------------------------
+
+;; 5a. Decisive 1.5x..1.6x army lead at >= 110..130 supply AND post-wipe counter-push activate push > hold
+(for ([r (in-list '(Zerg Terran Protoss))])
+  (let* ([gf-160x-130sup
+          (make-belief-consistent-goal-features
+           #:race r
+           #:workers 62.0
+           #:ready-bases 3
+           #:ready-geysers 5
+           #:our-bases 3
+           #:enemy-estimated-bases 3
+           #:supply-used 130.0
+           #:ally-army-supply 68.0
+           #:ally-army-val 4800.0
+           #:visible-enemy-val 1200.0
+           #:believed-enemy-val 3000.0 ;; 1.60x believed ratio (zero 0.35x fog discount!)
+           #:t2-ready #t
+           #:elapsed-sec 480.0)]
+         [acts-160x (evaluate-goal-cortex gf-160x-130sup)]
+         [gf-150x-110sup
+          (make-belief-consistent-goal-features
+           #:race r
+           #:workers 60.0
+           #:ready-bases 3
+           #:ready-geysers 4
+           #:our-bases 3
+           #:enemy-estimated-bases 3
+           #:supply-used 110.0
+           #:ally-army-supply 50.0
+           #:ally-army-val 3750.0
+           #:visible-enemy-val 0.0
+           #:believed-enemy-val 2450.0 ;; >= 1.50x believed ratio even with 0.0 sim-adv override
+           #:sim-commit-adv 0.0
+           #:sim-survive-frac 0.65
+           #:t2-ready #t
+           #:elapsed-sec 450.0)]
+         [acts-150x (evaluate-goal-cortex gf-150x-110sup)]
+         [gf-post-wipe
+          (make-belief-consistent-goal-features
+           #:race r
+           #:workers 52.0
+           #:ready-bases 3
+           #:ready-geysers 4
+           #:ally-army-supply 30.0
+           #:ally-army-val 2250.0
+           #:visible-enemy-val 0.0
+           #:believed-enemy-val 350.0
+           #:enemy-army-wiped? #t
+           #:t2-ready #t
+           #:elapsed-sec 420.0)]
+         [acts-wipe (evaluate-goal-cortex gf-post-wipe)])
+    (check-true! (> (goal-activations-push acts-160x) (+ (goal-activations-hold acts-160x) 0.12))
+                 (format "Law 13 (~a): 1.6x/130-supply lead push (~a) > hold (~a) + 0.12"
+                         r (goal-activations-push acts-160x) (goal-activations-hold acts-160x)))
+    (check-true! (> (goal-activations-push acts-150x) (goal-activations-hold acts-150x))
+                 (format "Law 13 (~a): 1.5x/110-supply lead push (~a) > hold (~a)"
+                         r (goal-activations-push acts-150x) (goal-activations-hold acts-150x)))
+    (check-true! (> (goal-activations-push acts-wipe) (+ (goal-activations-hold acts-wipe) 0.12))
+                 (format "Law 13 (~a): post-wipe counter-push push (~a) > hold (~a) + 0.12"
+                         r (goal-activations-push acts-wipe) (goal-activations-hold acts-wipe)))))
+
+;; 5b. Unified `make-belief-consistent-goal-features` invariants:
+;;     - zero-arg safe defaults,
+;;     - uses `enemy-estimated-bases` (no +3 base illusion vs 5-base fog Zerg),
+;;     - continuous `aa-deficit = clamp(enemy_air_share - ally_aa_share, -1, 1)`,
+;;     - continuous `upg-diff-norm` from `enemy-upgrade-advantage`,
+;;     - zero `0.35x` passive fog discount (outnumbered 2,000 vs 8,000 fog army suppresses push < hold).
+(let* ([gf-default (make-belief-consistent-goal-features)]
+       [fv-default (goal-features->flvector gf-default)]
+       [gf-fog-8k
+        (make-belief-consistent-goal-features
+         #:race 'Protoss
+         #:workers 60.0
+         #:ready-bases 3
+         #:ready-geysers 6
+         #:our-bases 3
+         #:enemy-estimated-bases 5
+         #:enemy-upgrade-advantage 2.0
+         #:enemy-air-share 0.65
+         #:ally-aa-share 0.15
+         #:ally-army-supply 32.0
+         #:ally-army-val 2000.0
+         #:visible-enemy-val 0.0
+         #:believed-enemy-val 8000.0
+         #:elapsed-sec 600.0)]
+       [acts-fog-8k (evaluate-goal-cortex gf-fog-8k)])
+  (check-true! (= (flvector-length fv-default) 28) "make-belief-consistent-goal-features zero-arg length 28")
+  (check-approx! (goal-features-base-diff-norm gf-fog-8k) (tanh (/ -2.0 2.5)) 1e-6
+                 "base-diff-norm uses enemy-estimated-bases (3 vs 5 -> -2/2.5)")
+  (check-approx! (goal-features-aa-deficit gf-fog-8k) 0.50 1e-6
+                 "aa-deficit equals clamp(0.65 - 0.15, -1, 1) = 0.50")
+  (check-approx! (goal-features-upg-diff-norm gf-fog-8k) (tanh -1.0) 1e-6
+                 "upg-diff-norm reflects +2 enemy-upgrade-advantage")
+  (check-true! (< (goal-features-believed-log-parity gf-fog-8k) -0.80)
+               (format "zero 0.35x fog discount preserves negative believed-log-parity (got ~a)"
+                       (goal-features-believed-log-parity gf-fog-8k)))
+  (check-true! (< (goal-activations-push acts-fog-8k) 0.15)
+               (format "outnumbered vs 8k fog army suppresses push < 0.15 (got ~a)"
+                       (goal-activations-push acts-fog-8k)))
+  (check-true! (> (goal-activations-hold acts-fog-8k) 0.70)
+               (format "outnumbered vs 8k fog army holds > 0.70 (got ~a)"
+                       (goal-activations-hold acts-fog-8k))))
+
+;; 5c. Multi-base OWM destroyed-army conservation (`tau = 75s`) drops believed army on wipe instead of phantom refill
+(let* ([owm-pvp (make-opponent-world-model 'Protoss)]
+       [ebldgs-3b
+        (list (hasheq 'id 101 'type 'nexus 'x 160.0 'y 160.0 'hp 1000 'build-progress 1.0)
+              (hasheq 'id 102 'type 'nexus 'x 142.0 'y 150.0 'hp 1000 'build-progress 1.0)
+              (hasheq 'id 103 'type 'nexus 'x 125.0 'y 155.0 'hp 1000 'build-progress 1.0)
+              (hasheq 'id 104 'type 'assimilator 'x 164.0 'y 156.0 'hp 450 'build-progress 1.0)
+              (hasheq 'id 105 'type 'assimilator 'x 156.0 'y 164.0 'hp 450 'build-progress 1.0)
+              (hasheq 'id 106 'type 'gateway 'x 152.0 'y 154.0 'hp 500 'build-progress 1.0)
+              (hasheq 'id 107 'type 'gateway 'x 149.0 'y 154.0 'hp 500 'build-progress 1.0)
+              (hasheq 'id 108 'type 'robotics-facility 'x 152.0 'y 150.0 'hp 600 'build-progress 1.0))]
+       [earmy-10m
+        (append (for/list ([i (in-range 14)])
+                  (hasheq 'id (+ 500 i) 'type 'stalker 'x 110.0 'y (+ 110.0 (* 0.4 i)) 'hp 80))
+                (for/list ([i (in-range 4)])
+                  (hasheq 'id (+ 550 i) 'type 'immortal 'x 112.0 'y (+ 110.0 (* 0.5 i)) 'hp 200)))]
+       [dead-ids (append (for/list ([i (in-range 14)]) (+ 500 i))
+                         (for/list ([i (in-range 4)]) (+ 550 i)))]
+       [_ (step-opponent-world-model!
+           owm-pvp
+           (hasheq 'frame 4480 'enemy-race 'Protoss 'enemy-buildings (take ebldgs-3b 2) 'enemy-units '()))]
+       [sum-pre (step-opponent-world-model!
+                 owm-pvp
+                 (hasheq 'frame 13440 'enemy-race 'Protoss 'enemy-buildings ebldgs-3b 'enemy-units earmy-10m))]
+       [sum-wipe (step-opponent-world-model!
+                  owm-pvp
+                  (hasheq 'frame 13484 'enemy-race 'Protoss 'enemy-buildings ebldgs-3b 'enemy-units '()
+                          'dead-unit-tags dead-ids))])
+  (check-true! (> (opponent-world-summary-believed-total-army-value sum-pre) 3500)
+               (format "pre-wipe 3-base army value > 3500 (got ~a)"
+                       (opponent-world-summary-believed-total-army-value sum-pre)))
+  (check-true! (< (opponent-world-summary-believed-total-army-value sum-wipe) 600)
+               (format "post-wipe 3-base believed army drops < 600 without phantom refill (got ~a)"
+                       (opponent-world-summary-believed-total-army-value sum-wipe))))
+
+;; 5d. Unit-birth-rate facility lower bounds, Nydus DAG, mass-Queen lift, capital-air shares & T3 guard
+(let* ([owm-reaper (make-opponent-world-model 'Terran)]
+       [_ (step-opponent-world-model!
+           owm-reaper
+           (hasheq 'frame 4256 'enemy-race 'Terran
+                   'enemy-buildings (list (hasheq 'id 1 'type 'orbital-command 'x 160.0 'y 160.0 'build-progress 1.0)
+                                          (hasheq 'id 2 'type 'command-center 'x 142.0 'y 150.0 'build-progress 1.0))
+                   'enemy-units (for/list ([i (in-range 12)])
+                                  (hasheq 'id (+ 100 i) 'type 'reaper 'x 90.0 'y (+ 90.0 (* 0.3 i)) 'hp 60))))]
+       [snap-reaper (owm-belief-telemetry-snapshot owm-reaper #f 4256)]
+       [owm-bc (make-opponent-world-model 'Terran)]
+       [sum-bc (step-opponent-world-model!
+                owm-bc
+                (hasheq 'frame 6720 'enemy-race 'Terran
+                        'enemy-buildings (list (hasheq 'id 11 'type 'orbital-command 'x 160.0 'y 160.0 'build-progress 1.0)
+                                               (hasheq 'id 12 'type 'command-center 'x 142.0 'y 150.0 'build-progress 1.0))
+                        'enemy-units (for/list ([i (in-range 3)])
+                                       (hasheq 'id (+ 200 i) 'type 'battlecruiser 'x 120.0 'y (+ 120.0 i) 'hp 550))))]
+       [sig-bc (owm-build-control-signals sum-bc #:enemy-upgrade-advantage 1.5)]
+       [owm-tempest (make-opponent-world-model 'Protoss)]
+       [sum-tempest (step-opponent-world-model!
+                     owm-tempest
+                     (hasheq 'frame 6944 'enemy-race 'Protoss
+                             'enemy-buildings (list (hasheq 'id 21 'type 'nexus 'x 160.0 'y 160.0 'build-progress 1.0)
+                                                    (hasheq 'id 22 'type 'nexus 'x 142.0 'y 150.0 'build-progress 1.0))
+                             'enemy-units (for/list ([i (in-range 5)])
+                                            (hasheq 'id (+ 300 i) 'type 'tempest 'x 120.0 'y (+ 120.0 i) 'hp 200))))]
+       [sig-tempest (owm-build-control-signals sum-tempest)]
+       [owm-zq (make-opponent-world-model 'Zerg)]
+       [sum-zq (step-opponent-world-model!
+                owm-zq
+                (hasheq 'frame 8064
+                        'expansion-pads (list (cons 32.0 32.0) (cons 160.0 160.0) (cons 142.0 150.0))
+                        'enemy-buildings (list (hasheq 'id 31 'type 'hatchery 'x 160.0 'y 160.0 'build-progress 1.0)
+                                               (hasheq 'id 32 'type 'hatchery 'x 142.0 'y 150.0 'build-progress 1.0)
+                                               (hasheq 'id 33 'type 'hatchery 'x 153.0 'y 158.0 'build-progress 1.0)
+                                               (hasheq 'id 34 'type 'hatchery 'x 158.0 'y 152.0 'build-progress 1.0)
+                                               (hasheq 'id 35 'type 'hatchery 'x 149.0 'y 150.0 'build-progress 1.0)
+                                               (hasheq 'id 36 'type 'nydus-worm 'x 60.0 'y 60.0 'build-progress 1.0))
+                        'enemy-units (for/list ([i (in-range 7)])
+                                       (hasheq 'id (+ 400 i) 'type 'queen 'x 145.0 'y (+ 145.0 (* 0.5 i)) 'hp 175))))]
+       [zq-units (owm-calibrated-unit-counts sum-zq)]
+       [zq-bldgs (opponent-world-summary-known-bldg-counts sum-zq)])
+  (check-true! (>= (hash-ref (hash-ref snap-reaper 'prod) 'barracks 0) 4)
+               (format "birth-rate bound catches 2-base multi-Rax Reapers >= 4 (got ~a)"
+                       (hash-ref snap-reaper 'prod)))
+  (check-true! (>= (hash-ref (owm-belief-telemetry-snapshot owm-bc #f 6720) 'prod-starport-check
+                             (hash-ref (hash-ref (owm-belief-telemetry-snapshot owm-bc #f 6720) 'prod) 'starport 0))
+                   2)
+               "birth-rate bound catches 2-base multi-Starport FastBC >= 2")
+  (check-true! (>= (hash-ref (hash-ref (owm-belief-telemetry-snapshot owm-tempest #f 6944) 'prod) 'stargate 0) 2)
+               "birth-rate bound catches 2-base multi-Stargate Tempests >= 2")
+  (check-approx! (owm-control-signals-enemy-upgrade-advantage sig-bc) 1.5 1e-6
+                 "owm-build-control-signals preserves fractional enemy-upgrade-advantage")
+  (check-true! (> (owm-signals-enemy-air-share sig-bc) 0.90) "FastBC enemy-air-share > 0.90")
+  (check-true! (> (owm-signals-capital-air-share sig-bc) 0.90) "FastBC capital-air-share > 0.90")
+  (check-true! (> (owm-signals-capital-air-share sig-tempest) 0.90) "Tempest capital-air-share > 0.90")
+  (check-true! (not (eq? (owm-anti-counter-t3-recommendation sig-tempest 'Zerg) 'orthogonal-ground-t3))
+               "5 Tempests NEVER trigger orthogonal-ground-t3 inversion bug")
+  (check-true! (not (eq? (owm-anti-counter-t3-recommendation sig-bc 'Zerg) 'orthogonal-ground-t3))
+               "3 Battlecruisers NEVER trigger orthogonal-ground-t3 inversion bug")
+  (check-true! (eq? (opponent-world-summary-enemy-race sum-zq) 'Zerg) "nydus-worm/hatchery detects Zerg")
+  (check-true! (and (> (hash-ref zq-bldgs 'nydus-network 0) 0)
+                    (> (hash-ref zq-bldgs 'lair 0) 0))
+               "nydus-worm implies nydus-network + lair in DAG closure")
+  (check-true! (> (hash-ref zq-units 'queen 0) 7)
+               (format "mass-Queen + off-pad Hatcheries lifts min(5, est-bases) Queen cap (got ~a)"
+                       (hash-ref zq-units 'queen 0))))
+
+;; 5e. Belief-consistent `compute-calibrated-win-prob` + `'gas-harvesters` support
+(let* ([obs-fog-trap
+        (hasheq 'frame 13440
+                'mineral-harvesters 48
+                'gas-harvesters 18 ;; canonical wire key without 'vespene-harvesters
+                'own-bases 3
+                'ally-units (for/list ([i (in-range 15)])
+                              (hasheq 'id (+ 10 i) 'type 'stalker 'hp 80))
+                ;; Only 1 enemy scout Probe visible while 5-base 80-supply army sits in fog!
+                'enemy-units (list (hasheq 'id 999 'type 'probe 'hp 20))
+                'owm-estimated-enemy-workers 70
+                'owm-believed-enemy-army-sup 80.0
+                'owm-believed-enemy-army-val 6200.0
+                'owm-estimated-enemy-bases 5)]
+       [wp-obs-keys (compute-calibrated-win-prob obs-fog-trap)]
+       [sb-obs-keys (compute-calibrated-snowball-adv obs-fog-trap)]
+       [wp-kw (compute-calibrated-win-prob
+               (hasheq 'frame 13440
+                       'mineral-harvesters 48
+                       'gas-harvesters 18
+                       'own-bases 3
+                       'ally-units (for/list ([i (in-range 15)])
+                                     (hasheq 'id (+ 10 i) 'type 'stalker 'hp 80))
+                       'enemy-units (list (hasheq 'id 999 'type 'probe 'hp 20)))
+               #:owm-enemy-workers 70
+               #:owm-enemy-army-sup 80.0
+               #:owm-enemy-army-val 6200.0
+               #:owm-enemy-bases 5)])
+  (check-approx! wp-obs-keys wp-kw 1e-9 "obs OWM keys and keyword OWM args match identically")
+  (check-true! (< wp-obs-keys 0.35)
+               (format "1 visible scout worker vs 5-base 80-sup fog army must keep win-prob < 0.35 (got ~a)" wp-obs-keys))
+  (check-true! (< sb-obs-keys 0.0)
+               (format "1 visible scout worker vs 5-base 80-sup fog army must keep snowball-adv < 0.0 (got ~a)" sb-obs-keys)))
 
 (unless (null? fail-msgs)
   (error 'goal-cortex-test "~a assertions failed: ~s" (length fail-msgs) (reverse fail-msgs)))

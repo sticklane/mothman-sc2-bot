@@ -30,7 +30,7 @@
   #:branches ()
 
   #:handoff
-  (#:at (and (ready? siege-tank) (>= total-bases 2))
+  (#:at (all-steps-started?)
    #:comp ([marine 0.50] [siege-tank 0.25] [medivac 0.15] [marauder 0.10])
    #:tech-chain (barracks-techlab starport-reactor engineering-bay armory)
    #:upgrades (stimpack combat-shield terran-infantry-weapons-1 terran-infantry-armor-1 terran-infantry-weapons-2)))

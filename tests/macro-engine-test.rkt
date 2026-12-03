@@ -29,6 +29,7 @@
          "../lib/perception/frame-perception.rkt"
          "../lib/opponent-world-model.rkt"
          "../lib/plan/macro-ability-policy.rkt"
+         "../lib/plan/endgame-supply-cycling.rkt"
          "../lib/plan/worker-saturation-policy.rkt"
          "../lib/macro/macro-types.rkt"
          "../lib/macro/tech-dag.rkt"
@@ -2562,6 +2563,369 @@
               "w25-p2-c5: At >= 200G with only 2 Larvae, zerg-larva-flush spends gas into Hydralisk/Roach")
   (check-equal? (orders-count-for-sym flush-ords 'zergling) 0
                 "w25-p2-c6: 2-Larva gas flush builds Hydralisk/Roach before mineral-only Zerglings"))
+
+;; =============================================================================
+;; Suite 11: Wave 26 Unified Macro & Playbook Laws (Laws A, B, C, D & E)
+;; =============================================================================
+(printf "[11/11] Verifying Wave 26 Unified Macro & Playbook Laws (Laws A..E)...\n")
+
+;; (w26-a) Law A: Raw-Income Stoichiometry Separation (`0` G* flips across mineral `sav=` & `m0 < 100`),
+;;         `+/-1` worker hysteresis hold, `<= 12s` expansion save window, & `'T1-core` tech crisis guard!
+(let ()
+  (define comp-p (hasheq 'stalker 0.50 'immortal 0.30 'zealot 0.20))
+  (define rdy-p (hasheq 'nexus 2 'assimilator 3 'gateway 3 'cybernetics-core 1 'robotics-facility 1))
+  (define inp-low-m
+    (mk-step-input #:frame 6000 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 45 #:gas 260 #:supply-used 62 #:supply-cap 86
+                   #:mineral-harvesters 30 #:gas-harvesters 8
+                   #:ready-bldgs rdy-p #:units (hasheq 'probe 38)))
+  (define inp-high-m
+    (mk-step-input #:frame 6000 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 340 #:gas 260 #:supply-used 62 #:supply-cap 86
+                   #:mineral-harvesters 30 #:gas-harvesters 8
+                   #:ready-bldgs rdy-p #:units (hasheq 'probe 38)))
+  (define led-no-sav (make-resource-ledger inp-high-m))
+  (define led-with-sav (make-resource-ledger inp-high-m))
+  (ledger-reserve! led-with-sav
+                   (ledger-request 'nexus 'worker-expand 'T1-core 'expand 400 0 0 'worker 0.0 1 #f 'expand-pro-curve))
+  (define g-no-sav
+    (flow-stoichiometry-report-target-gas-workers
+     (compute-flow-stoichiometry led-no-sav inp-high-m #:comp-mix comp-p)))
+  (define g-with-sav
+    (flow-stoichiometry-report-target-gas-workers
+     (compute-flow-stoichiometry led-with-sav inp-high-m #:comp-mix comp-p)))
+  (define g-low-m
+    (flow-stoichiometry-report-target-gas-workers
+     (compute-flow-stoichiometry (make-resource-ledger inp-low-m) inp-low-m #:comp-mix comp-p)))
+  (check-equal? g-no-sav g-with-sav
+                "w26-a1: G* is strictly invariant across 400M mineral sav=nexus reservations")
+  (check-equal? g-no-sav g-low-m
+                "w26-a2: G* has zero m0 < 100 whipsaw between 45M and 340M at 260G")
+
+  ;; Hysteresis hold: +/-1 raw G* shift within < 67 frames (3.0s) holds previous G*
+  (define hkey (gensym 'hyst))
+  (define g-h0
+    (flow-stoichiometry-report-target-gas-workers
+     (compute-flow-stoichiometry (make-resource-ledger inp-high-m) inp-high-m
+                                 #:comp-mix comp-p #:hysteresis-key hkey)))
+  (define inp-nudge
+    (struct-copy macro-step-input inp-high-m [frame 6020] [gas 430]))
+  (define g-h1
+    (flow-stoichiometry-report-target-gas-workers
+     (compute-flow-stoichiometry (make-resource-ledger inp-nudge) inp-nudge
+                                 #:comp-mix comp-p #:hysteresis-key hkey)))
+  (check-equal? g-h1 g-h0
+                "w26-a3: +/-1 worker G* hysteresis deadband holds steady inside 3.0s (67f) window")
+
+  ;; Paced <= 12.0s midgame expansion reservation window: 40M on 2 bases (~22s missing) refuses to lock
+  (define led-far-exp
+    (make-resource-ledger
+     (mk-step-input #:frame 6000 #:race 'Protoss #:minerals 40 #:gas 100
+                    #:mineral-harvesters 18 #:gas-harvesters 3
+                    #:ready-bldgs (hasheq 'nexus 2))))
+  (check-false
+   (ledger-reserve! led-far-exp
+                    (ledger-request 'nexus 'worker-expand 'T1-core 'expand 400 0 0 'worker 0.0 1 #f 'expand-pro-curve))
+   "w26-a4: Midgame expansion > 12.0s away (40M @ 18 harvesters) does not freeze ledger")
+
+  ;; `#5171242` crisis preemption guard: T0-survival combat unit does NOT preempt T1-core `armory` unless crisis-preempt? is #t
+  (define led-arm
+    (make-resource-ledger
+     (mk-step-input #:frame 7000 #:race 'Terran #:minerals 130 #:gas 100
+                    #:mineral-harvesters 28 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'orbital-command 2 'barracks 3 'factory 1))))
+  (set-ledger-crisis-preempt?! led-arm #f)
+  (check-not-false
+   (ledger-reserve! led-arm
+                    (ledger-request 'armory 'counter-comp 'T1-core 'build 150 100 0 'worker 0.0 1 #f 'handoff-tech-chain)))
+  (check-false
+   (ledger-try-commit! led-arm
+                       (ledger-request 'marine 'counter-comp 'T0-survival 'train 50 0 1 'barracks 18.0 1 #f 'counter-comp-train))
+   "w26-a5: T0-survival unit cannot drain T1-core sav=armory when army_parity >= 0.85")
+  (check-not-false
+   (ledger-try-commit! led-arm
+                       (ledger-request 'supply-depot 'supply 'T0-survival 'build 100 0 0 'worker 0.0 1 #f 'supply-unblock))
+   "w26-a6: Hard supply-unblock always bypasses T1-core tech save"))
+
+;; (w26-b) Law B: Zerg 60M/600G & 160M/600G Roach/Hydra/Corruptor headroom over Zerglings,
+;;         endgame gas shadow relaxation, per-TH pretrain guard, & supply-point pending-supply!
+(let ()
+  (define zerg-rh-pb
+    (bo-playbook 'zvp-w26-rh 'ZvP 'Zerg "Roach Hydra" 'macro-3base "test"
+                 '()
+                 (bo-energy-hints '() #f 'immediate 0.0 'inject-first-then-creep)
+                 '()
+                 (bo-handoff-spec #t
+                                  (hasheq 'hydralisk 0.45 'roach 0.35 'zergling 0.20)
+                                  '(lair hydralisk-den)
+                                  '(metabolic-boost grooved-spines)
+                                  44 0.0 2)
+                 #f))
+  ;; 1. At 60M / 600G with 3 Larvae & Drones at W*: reserves Roach/Hydra at T1-core and trains ZERO Zerglings!
+  (define out-60m
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 8500 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 60 #:gas 600 #:supply-used 72 #:supply-cap 110
+                    #:larva-count 3 #:mineral-harvesters 32 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'lair 1 'hatchery 1 'spawning-pool 1 'roach-warren 1
+                                          'hydralisk-den 1 'evolution-chamber 2 'extractor 4)
+                    #:units (hasheq 'drone 44 'queen 2 'overseer 1 'roach 4 'hydralisk 2 'zergling 10 'overlord 12)
+                    #:researched-upgrades '(metabolic-boost grooved-spines muscular-augments
+                                            glial-reconstitution tunneling-claws
+                                            zerg-melee-weapons-1 zerg-melee-weapons-2
+                                            zerg-missile-weapons-1 zerg-ground-armor-1
+                                            zerg-missile-weapons-2 zerg-ground-armor-2)
+                    #:override-playbook zerg-rh-pb)))
+  (check-equal? (orders-count-for-sym (macro-step-output-orders out-60m) 'zergling) 0
+                "w26-b1: At 60M/600G, Zerg commits ZERO Zerglings so minerals fund Roach/Hydralisk")
+  (check-true (or (reservations-have-sym? (macro-step-output-reservations out-60m) 'hydralisk)
+                  (reservations-have-sym? (macro-step-output-reservations out-60m) 'roach))
+              "w26-b2: At 60M/600G, Step-6 reserves Hydralisk/Roach mineral headroom at T1-core")
+
+  ;; 2. At 160M / 600G with 4 Larvae: morphs Hydralisk/Roach and ZERO Zerglings!
+  (define out-160m
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 8500 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 160 #:gas 600 #:supply-used 72 #:supply-cap 110
+                    #:larva-count 4 #:mineral-harvesters 32 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'lair 1 'hatchery 1 'spawning-pool 1 'roach-warren 1
+                                          'hydralisk-den 1 'evolution-chamber 2 'extractor 4)
+                    #:units (hasheq 'drone 44 'queen 2 'overseer 1 'roach 4 'hydralisk 2 'zergling 10 'overlord 12)
+                    #:researched-upgrades '(metabolic-boost grooved-spines muscular-augments
+                                            glial-reconstitution tunneling-claws
+                                            zerg-melee-weapons-1 zerg-melee-weapons-2
+                                            zerg-missile-weapons-1 zerg-ground-armor-1
+                                            zerg-missile-weapons-2 zerg-ground-armor-2)
+                    #:override-playbook zerg-rh-pb)))
+  (check-true (> (+ (orders-count-for-sym (macro-step-output-orders out-160m) 'hydralisk)
+                    (orders-count-for-sym (macro-step-output-orders out-160m) 'roach))
+                 0)
+              "w26-b3: At 160M/600G, Zerg morphs Hydralisk/Roach")
+  (check-equal? (orders-count-for-sym (macro-step-output-orders out-160m) 'zergling) 0
+                "w26-b4: At 160M/600G, Zerg commits ZERO Zerglings with 600G banked")
+
+  ;; 3. Endgame supply cycling relaxes dynamic gas shadow floor below 0.30 at 80M / 900G
+  (define dyn-lam-g
+    (compute-dynamic-gas-shadow-price 80 900 #:mineral-rate 35.0 #:gas-rate 18.0))
+  (check-true (< dyn-lam-g 0.30)
+              (format "w26-b5: Gas shadow price relaxes below 0.30 at 80M/900G (got ~a)" dyn-lam-g))
+
+  ;; 4. Supply Governor preserves 8-point pending Pylon supply even when a Nexus is under construction!
+  (define inp-sup-pt
+    (mk-step-input #:frame 3200 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 250 #:gas 100
+                   #:supply-used 31 #:supply-cap 31 #:pending-supply 8
+                   #:mineral-harvesters 22 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'nexus 1 'pylon 2 'gateway 2 'cybernetics-core 1 'assimilator 2)
+                   #:total-bldgs (hasheq 'nexus 2 'pylon 3 'gateway 2 'cybernetics-core 1 'assimilator 2)
+                   #:in-progress-etas-sec (hasheq 'nexus 45.0 'pylon 8.0)
+                   #:units (hasheq 'probe 28 'stalker 1)))
+  (define led-sup-pt (make-resource-ledger inp-sup-pt))
+  (check-equal? (run-supply-governor! led-sup-pt inp-sup-pt) 0
+                "w26-b6: Supply Governor preserves 8-point pending Pylon without (- pend-sup 15) duplicate Pylon spam"))
+
+;; (w26-c) Law C: Bounded Protoss Observer quota + 45s loss cooldown, unarmed transport static-D immunity,
+;;         Terran Medivac synergy + Starport-1 Reactor + <=0.15 Widow Mine cap, & proactive anti-Capital-Air!
+(let ()
+  ;; 1. Protoss at 110 supply with 1 Observer & low cloak risk (< 0.45): builds Immortal, NOT a 2nd Observer;
+  ;;    and if that Observer dies at f=8000 without active cloaked units, 45s (1008f) cooldown suppresses rebuild!
+  (define st-obs (make-macro-engine-state))
+  (define robo-pb
+    (bo-playbook 'pvp-w26-obs 'PvP 'Protoss "Blink Immortal" 'macro-3base "test"
+                 '()
+                 (bo-energy-hints '() #f 'immediate 0.0 'inject-first-then-creep)
+                 '()
+                 (bo-handoff-spec #t (hasheq 'stalker 0.25 'immortal 0.75) '() '(warp-gate-research) 70 0.0 3)
+                 #f))
+  (define owm-clean
+    (mk-owm-summary #:frame 8000 #:enemy-race 'Protoss #:confirmed-bases 3
+                    #:believed-army-sup 30 #:believed-army-val 2400
+                    #:known-units (hasheq 'stalker 10 'immortal 2 'warp-prism 1)))
+  (define out-obs1
+    (step-macro-engine!
+     st-obs
+     (mk-step-input #:frame 8000 #:race 'Protoss #:enemy-race 'Protoss
+                    #:minerals 850 #:gas 600 #:supply-used 110 #:supply-cap 158
+                    #:mineral-harvesters 58 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'nexus 3 'pylon 14 'assimilator 6 'gateway 12
+                                          'cybernetics-core 1 'twilight-council 1 'templar-archive 1
+                                          'forge 2 'robotics-facility 2 'robotics-bay 1)
+                    #:open-slots (hasheq 'robotics-facility 2 'gateway 2)
+                    #:units (hasheq 'probe 70 'observer 1 'stalker 14 'immortal 1)
+                    #:researched-upgrades '(warp-gate-research blink charge psi-storm extended-thermal-lance
+                                            protoss-ground-weapons-1 protoss-ground-armor-1 protoss-shields-1
+                                            protoss-ground-weapons-2 protoss-ground-armor-2 protoss-shields-2
+                                            protoss-ground-weapons-3 protoss-ground-armor-3 protoss-shields-3)
+                    #:owm owm-clean
+                    #:override-playbook robo-pb)))
+  (check-false (orders-have-sym? (macro-step-output-orders out-obs1) 'observer)
+               "w26-c1: Protoss at 110 supply without cloak risk caps Observer at 1")
+  (check-false (orders-have-sym? (macro-step-output-orders out-obs1) 'photon-cannon)
+               "w26-c2: Unarmed enemy Warp Prism triggers ZERO Photon Cannons")
+  (check-true (orders-have-sym? (macro-step-output-orders out-obs1) 'immortal)
+              "w26-c3: Uncontested Robotics Facility trains Immortal instead of 2nd Observer")
+
+  ;; Simulate Observer loss at f=8200 (< 1008 frames cooldown, no active cloaked enemy): builds Immortal, NOT Observer!
+  (define out-obs-cd
+    (step-macro-engine!
+     st-obs
+     (mk-step-input #:frame 8200 #:race 'Protoss #:enemy-race 'Protoss
+                    #:minerals 550 #:gas 300 #:supply-used 109 #:supply-cap 158
+                    #:mineral-harvesters 58 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'nexus 4 'pylon 14 'assimilator 6 'gateway 10
+                                          'cybernetics-core 1 'twilight-council 1 'forge 2 'robotics-facility 1)
+                    #:open-slots (hasheq 'robotics-facility 1 'gateway 2)
+                    #:units (hasheq 'probe 70 'observer 0 'stalker 14 'immortal 2)
+                    #:researched-upgrades '(warp-gate-research blink charge
+                                            protoss-ground-weapons-1 protoss-ground-armor-1 protoss-shields-1
+                                            protoss-ground-weapons-2 protoss-ground-armor-2 protoss-shields-2
+                                            protoss-ground-weapons-3 protoss-ground-armor-3 protoss-shields-3)
+                    #:owm owm-clean
+                    #:override-playbook robo-pb)))
+  (check-false (orders-have-sym? (macro-step-output-orders out-obs-cd) 'observer)
+               "w26-c4: 45s detector rebuild cooldown suppresses immediate Observer spam after non-cloak loss")
+
+  ;; 2. Terran Medivac synergy + Starport-1 Reactor + <= 0.15 Widow Mine mix share cap!
+  (define inp-bio
+    (mk-step-input #:frame 7200 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 400 #:gas 250 #:supply-used 84 #:supply-cap 110
+                   #:mineral-harvesters 40 #:gas-harvesters 10
+                   #:ready-bldgs (hasheq 'orbital-command 3 'barracks 5 'barracks-techlab 1 'barracks-reactor 3
+                                         'factory 1 'factory-reactor 1 'starport 1)
+                   #:units (hasheq 'scv 50 'marine 20 'marauder 4 'medivac 0)
+                   #:researched-upgrades '(stimpack combat-shield)))
+  (define dist-zerg (hasheq 'zergling 24.0 'baneling 6.0 'roach 8.0))
+  (define sc-bio (score-candidate-combat-units inp-bio dist-zerg))
+  (define mix-bio
+    (compute-target-comp-mix 'Terran sc-bio dist-zerg
+                             (hasheq 'marine 0.45 'marauder 0.20 'widow-mine 0.25 'medivac 0.10)))
+  (check-true (> (hash-ref sc-bio 'medivac 0.0) 0.0)
+              "w26-c5: Medivac gets positive force-multiplier score when unhealed Bio supply > 0")
+  (check-true (> (hash-ref mix-bio 'medivac 0.0) 0.04)
+              "w26-c6: Medivac retains positive target mix weight alongside Bio")
+  (check-true (<= (hash-ref mix-bio 'widow-mine 0.0) 0.150001)
+              (format "w26-c7: Widow Mine target mix share capped at <= 0.15 (got ~a)"
+                      (hash-ref mix-bio 'widow-mine 0.0)))
+  (define led-sp1 (make-resource-ledger inp-bio))
+  (define addons-sp1 (plan-terran-addons! led-sp1 inp-bio mix-bio #t))
+  (check-equal? (hash-ref addons-sp1 'starport-reactor 0) 1
+                "w26-c8: Starport #1 prefers starport-reactor when (medivac + viking) > (raven + banshee + bc)")
+
+  ;; 3. Proactive FastBC (`fusion-core`) & Tempest (`fleet-beacon`) counter-comp WITHOUT imminent-home-danger?:
+  ;;    ranks Armored-air counters (`corruptor` / `tempest` / `void-ray` / `stalker` / `viking-fighter`) ahead of `'phoenix`!
+  (define owm-fast-bc
+    (mk-owm-summary #:frame 6500 #:enemy-race 'Terran #:confirmed-bases 2
+                    #:unaccounted-min 500 #:unaccounted-gas 400
+                    #:believed-army-sup 14 #:believed-army-val 1200
+                    #:req-aa? #t
+                    #:known-bldgs (hasheq 'starport 2 'fusion-core 1)
+                    #:known-units (hasheq 'battlecruiser 1 'marine 4)))
+  (define inp-p-vs-bc
+    (mk-step-input #:frame 6500 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 300 #:gas 250 #:supply-used 74 #:supply-cap 100
+                   #:mineral-harvesters 48 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 9 'assimilator 6 'gateway 8
+                                         'cybernetics-core 1 'twilight-council 1 'robotics-facility 1
+                                         'stargate 2 'fleet-beacon 1)
+                   #:units (hasheq 'probe 60 'observer 1 'stalker 4)
+                   #:researched-upgrades '(warp-gate-research blink charge
+                                           protoss-air-weapons-1 protoss-air-armor-1
+                                           protoss-air-weapons-2 protoss-air-armor-2
+                                           protoss-air-weapons-3 protoss-air-armor-3)
+                   #:owm owm-fast-bc
+                   #:override-playbook robo-pb))
+  (define dist-bc (build-believed-enemy-distribution inp-p-vs-bc))
+  (check-true (> (hash-ref dist-bc 'battlecruiser 0.0) 0.5)
+              "w26-c9: fusion-core + 2x starport maps unaccounted bank into battlecruiser belief")
+  (define out-p-vs-bc (step-macro-engine! (make-macro-engine-state) inp-p-vs-bc))
+  (define p-bc-ords (macro-step-output-orders out-p-vs-bc))
+  (check-true (or (orders-have-sym? p-bc-ords 'tempest)
+                  (orders-have-sym? p-bc-ords 'void-ray)
+                  (orders-have-sym? p-bc-ords 'stalker))
+              "w26-c10: Protoss proactively builds Tempest/VoidRay/Stalker vs FastBC without home under attack")
+  (check-false (orders-have-sym? p-bc-ords 'phoenix)
+               "w26-c11: Protoss ranks Armored-air counters ahead of Light-only Phoenix vs Battlecruiser"))
+
+;; (w26-d & w26-e) Law D & Law E: 4th-base facility backbone gate, immediate cheese-override release,
+;;                 continuous economic deflection graduation, & prereq-first followup recovery (`#5171502`)!
+(let ()
+  ;; 1. Law D: 3-base Protoss with only 2 Gateways (< 6 combat facilities) & < 900M holds `B* <= 3` and builds Gateway!
+  (define st-b4 (make-macro-engine-state))
+  (define p3-pb
+    (bo-playbook 'pvt-w26-b4 'PvT 'Protoss "3b" 'macro-3base "test"
+                 '() (bo-energy-hints '() #f 'immediate 0.0 'inject-first-then-creep) '()
+                 (bo-handoff-spec #t (hasheq 'zealot 0.50 'stalker 0.50) '() '(warp-gate-research) 70 0.0 8) #f))
+  (define out-b4-gate
+    (step-macro-engine!
+     st-b4
+     (mk-step-input #:frame 9500 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 450 #:gas 200 #:supply-used 84 #:supply-cap 110
+                    #:mineral-harvesters 48 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'nexus 3 'pylon 9 'assimilator 4 'gateway 2 'cybernetics-core 1)
+                    #:units (hasheq 'probe 60 'stalker 8 'zealot 4)
+                    #:researched-upgrades '(warp-gate-research)
+                    #:override-playbook p3-pb)))
+  (check-true (<= (macro-step-output-target-bases out-b4-gate) 3)
+              "w26-d1: 3-base Protoss with only 2 Gateways and < 900M gates B* at <= 3")
+  (check-true (orders-have-sym? (macro-step-output-orders out-b4-gate) 'gateway)
+              "w26-d2: Infra scaler builds missing backbone Gateway before 4th Nexus")
+
+  ;; 2. Law E: Proxy 4-Gate (`PvT-PROXY-4GATE-ZEALOT-STALKER`) deflected / released with 0 Cybernetics Core:
+  ;;    immediately exits `'cheese-commit` to `PvT-19-NEXUS-BLINK-COLOSSUS` and orders `cybernetics-core` BEFORE `expand`!
+  (define proxy-4g (lookup-playbook-by-id 'PvT-PROXY-4GATE-ZEALOT-STALKER))
+  (define st-ch (make-macro-engine-state))
+  ;; Step 1: enter cheese playbook at 120s
+  (step-macro-engine!
+   st-ch
+   (mk-step-input #:frame 2688 #:race 'Protoss #:enemy-race 'Terran
+                  #:minerals 150 #:gas 0 #:supply-used 22 #:supply-cap 31
+                  #:mineral-harvesters 16 #:gas-harvesters 0
+                  #:ready-bldgs (hasheq 'nexus 1 'pylon 2 'gateway 3)
+                  #:units (hasheq 'probe 16 'zealot 3)
+                  #:override-playbook proxy-4g))
+  ;; Step 2: `override-playbook` becomes `#f` at 190s with 420M (enough for 400M Nexus!) but 0 `cybernetics-core`!
+  (define out-grad
+    (step-macro-engine!
+     st-ch
+     (mk-step-input #:frame 4256 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 420 #:gas 0 #:supply-used 28 #:supply-cap 39
+                    #:mineral-harvesters 18 #:gas-harvesters 0
+                    #:ready-bldgs (hasheq 'nexus 1 'pylon 3 'gateway 4)
+                    #:units (hasheq 'probe 18 'zealot 5)
+                    #:override-playbook #f)))
+  (check-not-equal? (macro-step-output-posture out-grad) 'cheese-commit
+                    "w26-e1: Releasing override-playbook=#f immediately exits cheese-commit")
+  (check-equal? (bo-playbook-id (bo-front-result-active-playbook (macro-step-output-bo-front out-grad)))
+                'PvT-19-NEXUS-BLINK-COLOSSUS
+                "w26-e2: Cheese release transitions immediately to declared followup-build-id")
+  (check-true (orders-have-sym? (macro-step-output-orders out-grad) 'cybernetics-core)
+              "w26-e3: Post-cheese recovery orders missing cybernetics-core immediately (#5171502 fix)")
+  (check-false (orders-have-sym? (macro-step-output-orders out-grad) 'nexus)
+               "w26-e4: Post-cheese recovery blocks 400M Nexus expand until core prerequisites start")
+
+  ;; Step 3: Continuous economic deflection graduation even while `override-playbook` is NOT used (`t >= hit_min_sec + 45s`,
+  ;; `est_enemy_w = 34`, `ally_w = 19`, `workers_killed = 1` -> `(34 - 19) - 2.5 = 12.5 >= 10` and army outnumbered)!
+  (define st-defl (make-macro-engine-state))
+  (set-macro-engine-state-active-playbook! st-defl proxy-4g)
+  (define owm-defl
+    (mk-owm-summary #:frame 5600 #:enemy-race 'Terran #:confirmed-bases 2
+                    #:est-workers 34 #:workers-killed 1
+                    #:believed-army-sup 20 #:believed-army-val 1500))
+  (define out-defl
+    (step-macro-engine!
+     st-defl
+     (mk-step-input #:frame 5600 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 260 #:gas 0 #:supply-used 29 #:supply-cap 39
+                    #:mineral-harvesters 19 #:gas-harvesters 0
+                    #:ready-bldgs (hasheq 'nexus 1 'pylon 3 'gateway 4)
+                    #:units (hasheq 'probe 19 'zealot 5)
+                    #:owm owm-defl)))
+  (check-not-equal? (macro-step-output-posture out-defl) 'cheese-commit
+                    "w26-e5: Deflected cheese continuously graduates to macro followup before fallback-macro-sec")
+  (check-true (orders-have-sym? (macro-step-output-orders out-defl) 'cybernetics-core)
+              "w26-e6: Deflected cheese graduation immediately starts cybernetics-core"))
 
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)

@@ -267,10 +267,13 @@
     (pro-target-bases-at race enemy-race frame
                          #:scenario-weights (and (pair? scen-weights) scen-weights)
                          #:threat-covered? threat-covered?))
+  (define pro-w-now (pro-target-workers-at race enemy-race frame))
+  (define zerg-fourth-min-w
+    (min 44 (max 38 (inexact->exact (floor (- pro-w-now 2.0)))))) ; pro-data: 38..44w before 4th Hatch (respects 41w ZvZ curve)
   (define zerg-ahead-bonus
     (if (and (eq? race 'Zerg)
              (or (< t-bases 3)
-                 (>= workers (if (= t-bases 3) 44 48)))) ; pro-data: 44w before 4th Hatch, 48w before 5th+ Hatch
+                 (>= workers (if (= t-bases 3) zerg-fourth-min-w 48)))) ; pro-data: 48w before 5th+ Hatch
         1
         0))
   (define owm-match-bases
@@ -278,10 +281,10 @@
        zerg-ahead-bonus
        (if (eq? posture 'anti-turtle) 1 0)))
 
-  (define-values (min-half-deplete-sec expiring-bases _tot-rem-min)
+  (define-values (min-half-deplete-sec expiring-bases tot-rem-min)
     (if (frame-perception? fp)
         (fp-base-half-depletion-horizon-sec fp)
-        (values +inf.0 0 0.0)))
+        (values +inf.0 0 +inf.0)))
   (define th-lead-sec (race-townhall-half-deplete-lead-sec race))
   (define raw-halving?
     (or (<= min-half-deplete-sec th-lead-sec) (> expiring-bases 0)))
@@ -302,7 +305,10 @@
   (define sat-expand-due?
     (and (>= r-bases 1)
          (= pend-bases 0)
-         (or (< r-bases 3) (>= sec 365.0) (>= workers 46)) ; pro-data: saturate 3 bases (>=46w or >6:05) before 4th base
+         (cond
+           [(< r-bases 3) #t]
+           [(= r-bases 3) (or (>= sec 365.0) (>= workers 46))] ; pro-data: saturate 3 bases (>=46w or >6:05) before 4th base
+           [else          (or (>= sec 510.0) (>= workers 64))]) ; pro-data: saturate 4 bases (>=64w or >8:30) before 5th base
          (>= sat-ratio eff-sat-thresh)))
   ;; Zerg open Larvae represent ~60M/Larva of immediate production capacity, not idle float!
   (define larva-spend-headroom
@@ -314,19 +320,81 @@
          (>= (- (resource-ledger-avail-min ledger) larva-spend-headroom)
              WE-BANK-SURGE-EXPAND-MIN)))
 
-  (define desired-bases-raw
+  (define desired-bases-unclamped
     (max 1
          pro-bases
          (if threat-covered? owm-match-bases 1)
          (if (or patch-halving-due? sat-expand-due? bank-surge-due?)
              (add1 t-bases)
              t-bases)))
+
+  ;; Law D: Gate `B* >= 4` (unless mining patches depleting `< 1.5 * r_bases` or `avail_min >= 900`)
+  ;; on `fac_drain_sec >= 0.75 * (m_rate + g_rate)` AND backbone facility floor (`>= 2 * min(r_bases, 3)`).
+  (define-values (b4-fac-drain-sec b4-backbone-ok?)
+    (case race
+      [(Terran)
+       (define n-rax (count-equivalent-structures tot 'barracks))
+       (define n-fac (count-equivalent-structures tot 'factory))
+       (define n-sp  (count-equivalent-structures tot 'starport))
+       (define n-addons
+         (+ (count-equivalent-structures tot 'barracks-techlab)
+            (count-equivalent-structures tot 'barracks-reactor)
+            (count-equivalent-structures tot 'factory-techlab)
+            (count-equivalent-structures tot 'factory-reactor)
+            (count-equivalent-structures tot 'starport-techlab)
+            (count-equivalent-structures tot 'starport-reactor)))
+       (values (+ (* 4.2 (exact->inexact n-rax))    ; physics: base Barracks cycle burn
+                  (* 6.2 (exact->inexact n-fac))    ; physics: base Factory cycle burn
+                  (* 6.8 (exact->inexact n-sp))     ; physics: base Starport cycle burn
+                  (* 3.2 (exact->inexact n-addons))); physics: Reactor/TechLab extra throughput
+               (>= (+ n-rax n-fac n-sp) (* 2 (min (max 1 r-bases) 3))))] ; pro-data: >= 6 total combat facilities on 3 bases
+      [(Protoss)
+       (define n-gw   (count-equivalent-structures tot 'gateway))
+       (define n-robo (count-equivalent-structures tot 'robotics-facility))
+       (define n-sg   (count-equivalent-structures tot 'stargate))
+       (values (+ (* 5.8 (exact->inexact n-gw))     ; physics: ~5.8 M+G/sec per Gateway/WarpGate
+                  (* 10.0 (exact->inexact n-robo))  ; physics: ~10.0 M+G/sec per Robotics Facility
+                  (* 9.7 (exact->inexact n-sg)))    ; physics: ~9.7 M+G/sec per Stargate
+               (>= (+ n-gw n-robo n-sg) (* 2 (min (max 1 r-bases) 3))))] ; pro-data: >= 6 total combat facilities on 3 bases
+      [else
+       ;; Zerg Hatcheries ARE Larva production facilities; verify Spawning Pool + Queens before 4th+ Hatchery
+       (define n-h (max 1 (count-equivalent-structures tot 'hatchery)))
+       (define queens (count-equivalent-units (macro-step-input-unit-counts input) 'queen))
+       (values (+ (* 16.0 (exact->inexact n-h))     ; physics: natural Larva Roach/Hydra M+G spend capacity
+                  (* 18.0 (exact->inexact (min n-h queens)))) ; physics: Queen-injected Larva M+G spend capacity
+               (and (>= n-h (min (max 1 r-bases) 3))
+                    (> (count-equivalent-structures rdy 'spawning-pool) 0)))]))
+  (define b4-patches-low?
+    (or patch-halving-due?
+        raw-halving?
+        (< tot-rem-min (* 1350.0 (exact->inexact (max 1 r-bases)))))) ; physics: < 1.5 * 900M patches per base
+  (define b4-drain-ok?
+    (>= b4-fac-drain-sec
+        (* 0.75 (+ (resource-ledger-m-rate-sec ledger)
+                   (resource-ledger-g-rate-sec ledger))))) ; governor-param: >= 0.75x income-matched facility drain
+  (define b4-unlocked?
+    (or b4-patches-low?
+        (>= (resource-ledger-avail-min ledger) 900) ; physics: >= 900M high bank surge escape hatch
+        (and b4-backbone-ok? b4-drain-ok?)))
+  (define desired-bases-raw
+    (if (and (>= desired-bases-unclamped 4) (not b4-unlocked?))
+        (max 3 t-bases)
+        desired-bases-unclamped))
   (define target-bases (min max-bases-cap desired-bases-raw))
 
   (define max-pend-exp
     (if (>= (resource-ledger-avail-min ledger) WE-DUAL-EXPAND-BANK-MIN) 2 1))
+  (define br-reason (and (bo-front-result? bo-front) (bo-front-result-branched-reason bo-front)))
+  (define cheese-followup?
+    (not (not (memq br-reason '(cheese-fallback-followup cheese-deflected-followup)))))
+  (define root-tech-ready-for-expand?
+    (case race
+      [(Zerg)    (> (count-equivalent-structures tot 'spawning-pool) 0)]
+      [(Protoss) (> (count-equivalent-structures tot 'cybernetics-core) 0)]
+      [else      (> (count-equivalent-structures tot 'barracks) 0)]))
   (define expand-safe?
     (and (not (memq posture '(defend-worker-rush defend-rush cheese-commit)))
+         (or (not cheese-followup?) root-tech-ready-for-expand?)
          (or (= t-bases 0)
              (and (= t-bases 1) (not under-attack?)) ; pro-data: never lock peaceful 1-base macro out of natural
              threat-covered?
@@ -335,27 +403,44 @@
              bank-surge-due?)))
   (define want-expand-now?
     (or (= t-bases 0)
-        (and handoff-active?
+        (and (or handoff-active? cheese-followup?)
              expand-safe?
              (< t-bases target-bases)
              (< pend-bases max-pend-exp))))
 
-  ;; Compute `W*` BEFORE TownHall / Expansion commits so Disjoint TownHall Worker Continuity
-  ;; runs ahead of midgame `400M` CC/Nexus and `150M` Orbital/tech reservations!
+  ;; Compute `W*` with per-TH `pend-prog` (giving `0` pretrain while `eta > th_build_sec` on
+  ;; walking builders and never multiplying `pend-prog` by `pend-bases >= 2`!)
   (define exp-active? (or (> pend-bases 0) want-expand-now? (reservation-has-expand? ledger)))
   (define exp-sym (race-expand-sym race))
   (define th-build-sec
     (/ (exact->inexact (sc2-tech-node-build-frames (lookup-sc2-tech-node exp-sym)))
        SC2-FASTER-FPS))
-  (define pend-eta (ht-fl etas exp-sym (* 0.5 th-build-sec)))
-  (define pend-prog (clamp-fl (- 1.0 (/ pend-eta (max 1.0 th-build-sec))) 0.0 1.0))
+  (define (prog->pretrain prog)
+    (inexact->exact
+     (round (* (exact->inexact WE-PENDING-BASE-PRETRAIN-MAX)
+               (clamp-fl (/ (- prog 0.35) 0.65) 0.0 1.0))))) ; physics: ramp worker pre-train over final 65% of TH build
+  (define fp-inprog-th-progs
+    (if (frame-perception? fp)
+        (filter-map
+         (lambda (th)
+           (and (hash? th)
+                (let ([bp (exact->inexact (hash-ref th 'build-progress 1.0))])
+                  (and (< bp SC2-BUILD-COMPLETE-PROGRESS) bp))))
+         (frame-perception-ally-ths fp))
+        '()))
   (define pretrain-pend
-    (if (> pend-bases 0)
-        (* pend-bases
-           (inexact->exact
-            (round (* (exact->inexact WE-PENDING-BASE-PRETRAIN-MAX)
-                      (clamp-fl (/ (- pend-prog 0.35) 0.65) 0.0 1.0))))) ; physics: ramp worker pre-train over final 65% of TH build
-        0))
+    (cond
+      [(<= pend-bases 0) 0]
+      [(pair? fp-inprog-th-progs)
+       (for/sum ([bp (in-list fp-inprog-th-progs)])
+         (prog->pretrain bp))]
+      [(and (hash? etas) (hash-has-key? etas exp-sym))
+       (define pend-eta (ht-fl etas exp-sym th-build-sec))
+       (if (> pend-eta th-build-sec)
+           0 ; physics: walking builder (eta > th_build_sec) gets 0 pretrain
+           (prog->pretrain (clamp-fl (- 1.0 (/ pend-eta (max 1.0 th-build-sec))) 0.0 1.0)))]
+      [else
+       (prog->pretrain 0.50)])) ; physics: 50% progress fallback for 1 completing TH (never multiplied by pend-bases)
   (define std-g (max 0 (- r-geysers rich-geysers)))
   (define w-phys
     (+ (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (max 1 r-bases))
@@ -428,7 +513,7 @@
   ;; of already-completed bases up to `pro_w + 6` so 1-base-skewed mirror curves (e.g. TvT 39w@6m)
   ;; never cap a 3-Orbital economy below `>= 43` workers!
   (define zerg-morph-lead
-    (if (and (eq? race 'Zerg) handoff-active?) 2.0 0.0)) ; physics: 2-Drone structure-morph replacement buffer
+    (if (and (eq? race 'Zerg) handoff-active?) 3.0 0.0)) ; physics: 3-Drone structure-morph replacement buffer
   (define g-workers-prelim
     (if (goal-activations? goals) (goal-activations-workers goals) 0.80)) ; governor-param: default 0.80 worker activation
   (define base-pro-ceil
@@ -456,7 +541,7 @@
         (> imm-home-thr 0.70))) ; governor-param: > 0.70 imminent home threat yields 100% Larvae to defenders
   (define zerg-peaceful-droning?
     (and (not under-attack?)
-         (< imm-enemy-sup 2.0) ; physics: < 2 reachable enemy supply = zero mid-map pressure
+         (< imm-enemy-sup 4.0) ; physics: < 4 reachable enemy supply = passive opening/natural posture
          (>= ally-army-sup (max 6.0 s-safe)))) ; pro-data: >= 6 standing army supply & safety floor covered
   (define zerg-worker-frac
     (cond
@@ -469,11 +554,50 @@
        (goal-larva-worker-fraction goals)]
       [else 0.75])) ; governor-param: default 0.75 Drone Larva share when goals omitted
 
-  ;; 4. Disjoint TownHall Worker Continuity Law (Terran & Protoss):
-  ;; TownHall worker training (`'townhall-any`, 50M / 12s) is physically disjoint from
-  ;; military/tech buildings, so it runs at `'T1-core` AHEAD of midgame 400M CC/Nexus,
-  ;; Orbital, tech-chain, and upgrade mineral reservations whenever `g_workers >= 0.35`
-  ;; and we are NOT in an acute in-base survival deficit!
+  ;; 4 & 5. Paced Expansion Escrow vs Disjoint TownHall Worker Continuity (Law B):
+  ;;   - When `workers >= 16 * r_bases` (existing mineral lines saturated!), evaluate expansion
+  ;;     commit/save BEFORE top-off workers so `50..150M` worker waves never nibble a nearly-ready
+  ;;     expansion save into a 40-80s freeze!
+  ;;   - Only place `'T1-core` `sav=nexus/cc/hatchery` when `missing_min / max(4.0, m_rate) <= 12.0s`
+  ;;     and `avail_min >= 0.50 * exp_cost` (unless <= 1 base or patch halving!).
+  (define (try-commit-or-reserve-expansion!)
+    (when want-expand-now?
+      (define exp-node (lookup-sc2-tech-node exp-sym))
+      (define exp-cost (sc2-tech-node-min-cost exp-node))
+      (define anchors (macro-step-input-anchors-xy input))
+      (define exp-xy
+        (and (hash? anchors)
+             (cond
+               [(= t-bases 1) (hash-ref anchors 'natural #f)]
+               [(= t-bases 2) (hash-ref anchors 'third #f)]
+               [else #f])))
+      (define exp-req
+        (ledger-request exp-sym
+                        'worker-expand
+                        'T1-core
+                        'expand
+                        exp-cost
+                        0
+                        0
+                        'worker
+                        0.0
+                        1
+                        exp-xy
+                        (cond
+                          [patch-halving-due? 'expand-patch-depletion]
+                          [bank-surge-due?    'expand-bank-surge]
+                          [sat-expand-due?    'expand-saturation]
+                          [else               'expand-pro-curve])))
+      (unless (ledger-try-commit! ledger exp-req)
+        (define avail-m (resource-ledger-avail-min ledger))
+        (define missing-sec
+          (/ (max 0.0 (- (exact->inexact exp-cost) (exact->inexact avail-m)))
+             (max 4.0 (resource-ledger-m-rate-sec ledger)))) ; physics: 4.0 M/s harvest floor
+        (when (or (<= r-bases 1)
+                  patch-halving-due?
+                  (<= missing-sec 12.0)) ; governor-param: <= 12.0s bounded midgame expansion save window
+          (ledger-reserve! ledger exp-req)))))
+
   (define g-workers
     (if (goal-activations? goals) (goal-activations-workers goals) 0.80)) ; governor-param: default 0.80 worker activation
   (define pt-acute-survival-deficit?
@@ -484,6 +608,13 @@
   (define pre-plan
     (worker-expand-plan posture w-star target-bases s-safe ally-army-sup
                         zerg-worker-frac #f imm-home-thr goals))
+  (define expand-before-topoff?
+    (and want-expand-now?
+         (>= workers (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (max 1 r-bases))))) ; physics: >= 16*r_bases full mineral saturation
+
+  (when expand-before-topoff?
+    (try-commit-or-reserve-expansion!))
+
   (define pt-ran-early?
     (if (and (memq race '(Terran Protoss))
              (>= g-workers WE-GOAL-WORKER-FLOOR)
@@ -493,35 +624,8 @@
           #t)
         #f))
 
-  ;; 5. 4-Trigger Midgame Expansion Commit / Reservation (post-handoff, or emergency if 0 bases)
-  (when want-expand-now?
-    (define exp-node (lookup-sc2-tech-node exp-sym))
-    (define anchors (macro-step-input-anchors-xy input))
-    (define exp-xy
-      (and (hash? anchors)
-           (cond
-             [(= t-bases 1) (hash-ref anchors 'natural #f)]
-             [(= t-bases 2) (hash-ref anchors 'third #f)]
-             [else #f])))
-    (define exp-req
-      (ledger-request exp-sym
-                      'worker-expand
-                      'T1-core
-                      'expand
-                      (sc2-tech-node-min-cost exp-node)
-                      0
-                      0
-                      'worker
-                      0.0
-                      1
-                      exp-xy
-                      (cond
-                        [patch-halving-due? 'expand-patch-depletion]
-                        [bank-surge-due?    'expand-bank-surge]
-                        [sat-expand-due?    'expand-saturation]
-                        [else               'expand-pro-curve])))
-    (unless (ledger-try-commit! ledger exp-req)
-      (ledger-reserve! ledger exp-req)))
+  (unless expand-before-topoff?
+    (try-commit-or-reserve-expansion!))
 
   ;; 6. Terran Bare Command Center Morphs (`orbital-command` on 1..3, `planetary-fortress` on 4+)
   ;; Pause greedy 150M Orbital morphs during active rush defense unless bank >= 350M (`econ-20..22`).

@@ -288,6 +288,8 @@
   (define zerg-drone-drops-since-max 0)
   (define seen-unique-syms (mutable-seteq))
   (define ordered-research-syms '())
+  (define step-prefix-snapshots
+    (list (vector -1 'initial (hash-copy prefix-counts) cum-bases max-supply-seen)))
 
   ;; Rule 10b: Opening step count limit for standard macro playbooks
   (when (and (not cmeta)
@@ -555,7 +557,11 @@
       (bo-fail! pb 'R5-geyser-cap-exceeded
                 (format "step #~a orders ~a '~a' on ~a base(s) (max 2 geysers per base = ~a)"
                         idx cur-geysers g-sym cum-bases (* 2 cum-bases))
-                "step-index" idx "geysers" cur-geysers "bases" cum-bases)))
+                "step-index" idx "geysers" cur-geysers "bases" cum-bases))
+
+    (set! step-prefix-snapshots
+          (append step-prefix-snapshots
+                  (list (vector idx sym (hash-copy prefix-counts) cum-bases max-supply-seen)))))
 
   ;; Validate Energy Hints (Rules 1 & 2)
   (unless (bo-energy-hints? energy)
@@ -589,13 +595,73 @@
       [else
        (bo-fail! pb 'R9-invalid-branch-action "unknown branch action-kind" "action" (bo-branch-rule-action-kind br))]))
 
-  ;; Validate Handoff Spec (Rules 1, 2, 3, 6, 7, 9, 10)
+  ;; Validate Handoff Spec (Rules 1, 2, 3, 6, 7, 9, 10, 11)
   (unless (bo-handoff-spec? handoff)
     (bo-fail! pb 'R10-invalid-handoff "expected bo-handoff-spec struct"))
-  (unless (valid-bo-handoff-at-sexp? (bo-handoff-spec-at-sexp handoff) pb race)
+  (define handoff-at (bo-handoff-spec-at-sexp handoff))
+  (unless (valid-bo-handoff-at-sexp? handoff-at pb race)
     (bo-fail! pb 'R9-invalid-handoff-at
               "invalid #:handoff #:at expression"
-              "at" (bo-handoff-spec-at-sexp handoff)))
+              "at" handoff-at))
+
+  ;; Rule 11: Reject unreachable trailing steps past #:handoff #:at
+  (define (handoff-at-fires-on-prefix? expr p-counts c-bases max-sup)
+    (define (num-var var)
+      (case var
+        [(workers)     (max 12 max-sup)]
+        [(minerals)    500]
+        [(gas)         500]
+        [(supply-used) max-sup]
+        [(supply-cap)  (min 200 (+ max-sup 16))]
+        [(ready-bases) c-bases]
+        [(total-bases) c-bases]
+        [(elapsed-sec) 600.0]
+        [else 0]))
+    (match expr
+      [#f #t]
+      [#t #t]
+      ['(natural-safe?) #t]
+      ['(all-steps-started?) #f]
+      ['(all-steps-done?) #f]
+      [(list (or 'done? 'ready? 'started?) (? symbol? s))
+       (prefix-has? p-counts s)]
+      [(list 'time>= _t) #t]
+      [(list op (? symbol? var) (? real? rhs))
+       (define lhs (num-var var))
+       (case op
+         [(>=) (>= lhs rhs)]
+         [(<=) (<= lhs rhs)]
+         [(>)  (> lhs rhs)]
+         [(<)  (< lhs rhs)]
+         [(=)  (= lhs rhs)]
+         [else #f])]
+      [(cons 'and args)
+       (for/and ([a (in-list args)])
+         (handoff-at-fires-on-prefix? a p-counts c-bases max-sup))]
+      [(cons 'or args)
+       (for/or ([a (in-list args)])
+         (handoff-at-fires-on-prefix? a p-counts c-bases max-sup))]
+      [(list 'not sub)
+       (not (handoff-at-fires-on-prefix? sub p-counts c-bases max-sup))]
+      [_ #f]))
+
+  (define total-step-count (length steps))
+  (when (> total-step-count 0)
+    (for ([snap (in-list step-prefix-snapshots)])
+      (define snap-idx (vector-ref snap 0))
+      (define snap-sym (vector-ref snap 1))
+      (define snap-counts (vector-ref snap 2))
+      (define snap-bases (vector-ref snap 3))
+      (define snap-sup (vector-ref snap 4))
+      (when (and (< snap-idx (sub1 total-step-count))
+                 (handoff-at-fires-on-prefix? handoff-at snap-counts snap-bases snap-sup))
+        (define unreachable-cnt (- (sub1 total-step-count) snap-idx))
+        (bo-fail! pb 'R11-truncated-steps
+                  (format "#:handoff #:at triggers after step #~a (~a), truncating ~a unreachable trailing step(s); use (all-steps-started?) or (all-steps-done?)"
+                          snap-idx snap-sym unreachable-cnt)
+                  "at" handoff-at
+                  "trigger-step-index" snap-idx
+                  "unreachable-step-count" unreachable-cnt))))
 
   (define post-tech (hash-copy prefix-counts))
   (for ([tsym (in-list (bo-handoff-spec-tech-chain handoff))])

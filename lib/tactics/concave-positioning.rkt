@@ -14,6 +14,9 @@
          racket/list
          racket/math
          racket/set
+         (only-in "../perception/frame-perception.rkt"
+                  fp-entry?
+                  fp-entry-unit)
          (only-in "../sc2-game-constants.rkt"
                   SC2-SECONDS->FRAMES
                   sc2-canonical-unit-sym
@@ -263,20 +266,30 @@
                          (hash-has-key? mp 'minerals))))
               mineral-patches)))
 
-(define (th-harvester-count th)
+(define (unwrap-spine-th r)
+  (if (fp-entry? r) (fp-entry-unit r) r))
+
+(define (th-harvester-count raw-th)
+  (define th (unwrap-spine-th raw-th))
   (cond
     [(not (hash? th)) #f]
     [(hash-has-key? th 'assigned-harvesters)
      (flmax 0.0 (fl->safe (hash-ref th 'assigned-harvesters 0) 0.0))]
+    [(hash-has-key? th 'assigned_harvesters)
+     (flmax 0.0 (fl->safe (hash-ref th 'assigned_harvesters 0) 0.0))]
     [(hash-has-key? th 'ideal-harvesters)
      (flmax 0.0 (fl->safe (hash-ref th 'ideal-harvesters 0) 0.0))]
+    [(hash-has-key? th 'ideal_harvesters)
+     (flmax 0.0 (fl->safe (hash-ref th 'ideal_harvesters 0) 0.0))]
     [else #f]))
 
 (define (compute-active-mining-spine-anchor
          ally-ths enemy-x enemy-y
          #:mineral-patches [mineral-patches '()]
          #:explicit-anchor [explicit-anchor #f]
-         #:fallback-pt [fallback-pt #f])
+         #:fallback-pt [fallback-pt #f]
+         #:home-x [home-x #f]
+         #:home-y [home-y #f])
   (define norm-fb
     (and (pair? fallback-pt)
          (real? (car fallback-pt))
@@ -290,16 +303,56 @@
      (cons (exact->inexact (car explicit-anchor))
            (exact->inexact (cdr explicit-anchor)))]
     [else
+     (define fex (fl->safe enemy-x 160.5)) ; physics: default diagonal opposite X
+     (define fey (fl->safe enemy-y 160.5)) ; physics: default diagonal opposite Y
      (define valid-ths
-       (for/list ([th (in-list (if (list? ally-ths) ally-ths '()))]
-                  #:when (and (rec-xy? th) (not (rec-snapshot? th)) (spine-rec-complete? th)))
-         th))
+       (for/fold ([acc '()] #:result (reverse acc))
+                 ([raw-th (in-list (if (list? ally-ths) ally-ths '()))])
+         (define th (unwrap-spine-th raw-th))
+         (if (and (rec-xy? th) (not (rec-snapshot? th)) (spine-rec-complete? th))
+             (cons th acc)
+             acc)))
+     ;; Resolve home-xy (explicit when provided, else owned TownHall furthest from enemy-xy)
+     (define-values (hx hy)
+       (cond
+         [(and (real? home-x) (real? home-y))
+          (values (exact->inexact home-x) (exact->inexact home-y))]
+         [(pair? valid-ths)
+          (define best-home
+            (for/fold ([bh (car valid-ths)]
+                       [bd (dist2d-fl (rec-x (car valid-ths) 0.0) (rec-y (car valid-ths) 0.0) fex fey)]
+                       #:result bh)
+                      ([th (in-list (cdr valid-ths))])
+              (define d (dist2d-fl (rec-x th 0.0) (rec-y th 0.0) fex fey))
+              (if (fl> d bd) (values th d) (values bh bd))))
+          (values (rec-x best-home 32.5) (rec-y best-home 32.5))] ; physics: default home base fallback
+         [else
+          (values 32.5 32.5)])) ; physics: default home base fallback
+     ;; Safe fallback selects owned active TownHall closest to home-xy (NEVER closest to enemy!)
+     (define safe-home-fb
+       (or norm-fb
+           (and (pair? valid-ths)
+                (let* ([active-cands
+                        (filter (lambda (th)
+                                  (define harv (th-harvester-count th))
+                                  (define rmin (and (hash-has-key? th 'remaining-minerals)
+                                                    (fl->safe (hash-ref th 'remaining-minerals 0.0) 0.0)))
+                                  (or (and harv (fl> harv (exact->inexact STAGE-SPINE-DEPLETED-HARVESTERS)))
+                                      (and rmin (fl>= rmin STAGE-SPINE-DEPLETED-MINERALS))))
+                                valid-ths)]
+                       [pool (if (pair? active-cands) active-cands valid-ths)]
+                       [best-th
+                        (for/fold ([bt (car pool)]
+                                   [bd (dist2d-fl (rec-x (car pool) 0.0) (rec-y (car pool) 0.0) hx hy)]
+                                   #:result bt)
+                                  ([th (in-list (cdr pool))])
+                          (define d (dist2d-fl (rec-x th 0.0) (rec-y th 0.0) hx hy))
+                          (if (fl< d bd) (values th d) (values bt bd)))])
+                  (cons (rec-x best-th hx) (rec-y best-th hy))))))
      (cond
        [(< (length valid-ths) 3) ; physics: >= 3 bases required to shift defense spine forward from home pair
-        norm-fb]
+        safe-home-fb]
        [else
-        (define fex (fl->safe enemy-x 160.5))
-        (define fey (fl->safe enemy-y 160.5))
         (define use-patches? (patch-list-has-mineral-data? mineral-patches))
         (define any-harv-meta?
           (and (not use-patches?)
@@ -309,13 +362,13 @@
                       valid-ths)))
         (cond
           [(and (not use-patches?) (not any-harv-meta?))
-           norm-fb]
+           safe-home-fb]
           [else
            (define scored-ths
              (for/list ([th (in-list valid-ths)])
                (define thx (rec-x th 0.0))
                (define thy (rec-y th 0.0))
-               (define d-en (dist2d-fl thx thy fex fey))
+               (define d-home (dist2d-fl thx thy hx hy))
                (define rem-min
                  (cond
                    [use-patches?
@@ -338,9 +391,9 @@
                    [rem-min (fl< rem-min STAGE-SPINE-DEPLETED-MINERALS)]
                    [harv (fl<= harv (exact->inexact STAGE-SPINE-DEPLETED-HARVESTERS))]
                    [else #f]))
-               (vector th thx thy d-en active? depleted?)))
+               (vector th thx thy d-home active? depleted?)))
            (define sorted-home-first
-             (sort scored-ths (lambda (a b) (fl> (vector-ref a 3) (vector-ref b 3)))))
+             (sort scored-ths (lambda (a b) (fl< (vector-ref a 3) (vector-ref b 3)))))
            (define home-two (take sorted-home-first 2))
            (define outer-ths (drop sorted-home-first 2))
            (define total-depleted-cnt
@@ -354,6 +407,7 @@
              (filter (lambda (v) (vector-ref v 4)) outer-ths))
            (cond
              [(and home-bases-depleted? (pair? active-outer-ths))
+              ;; Pick active outer TownHall closest to home-xy (next rearward active spine base, never exposed furthest!)
               (define best-v
                 (for/fold ([bv (car active-outer-ths)])
                           ([v (in-list (cdr active-outer-ths))])
@@ -367,7 +421,7 @@
                   (cons (fl+ bthx (fl* STAGE-SPINE-FORWARD-BUFFER (fl/ vx vd)))
                         (fl+ bthy (fl* STAGE-SPINE-FORWARD-BUFFER (fl/ vy vd))))
                   (cons bthx bthy))]
-             [else norm-fb])])])]))
+             [else safe-home-fb])])])]))
 
 ;; =============================================================================
 ;; Context Builder (`O(N log N)` once per step)

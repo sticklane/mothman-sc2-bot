@@ -32,7 +32,7 @@
   #:branches ()
 
   #:handoff
-  (#:at (and (done? warp-gate-research) (>= total-bases 2))
+  (#:at (all-steps-started?)
    #:comp ([stalker 0.35] [immortal 0.30] [archon 0.20] [zealot 0.15])
    #:tech-chain (templar-archive forge robotics-bay)
    #:upgrades (blink charge protoss-ground-weapons-1 protoss-ground-weapons-2)))

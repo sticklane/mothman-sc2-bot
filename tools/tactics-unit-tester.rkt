@@ -8945,7 +8945,7 @@
      (define open-grid (mk-walkable-pathing-grid 200 200))
      (define mins (mk-mirror-minerals 'rotational-180))
      (define home (mk-home-base-units 'Terran #:base-x 32.0 #:base-y 32.0 #:workers 16))
-     ;; 3 Siege Tanks (1012.5) + 3 Marauders (412.5) + 12 Marines (600) = 2025 val (~0.903x of 2243 owm, 27 sup >= 18)
+     ;; 3 Siege Tanks (1012.5) + 3 Marauders (412.5) + 12 Marines (600) + 1 Medivac enabler = 2025 combat val (~0.903x of 2243 owm, 29 sup >= 18)
      (define squad-tags (append '(6101 6102 6103 6104 6105 6106) (for/list ([i (in-range 12)]) (+ 6110 i))))
      (define squad
        (append (list (mk-unit 6101 'siege-tank 1 70.0 70.0 #:hp 175.0 #:hp-max 175.0)
@@ -8953,7 +8953,8 @@
                      (mk-unit 6103 'siege-tank 1 73.0 70.0 #:hp 175.0 #:hp-max 175.0)
                      (mk-unit 6104 'marauder 1 72.0 71.0 #:hp 125.0 #:hp-max 125.0)
                      (mk-unit 6105 'marauder 1 72.0 72.5 #:hp 125.0 #:hp-max 125.0)
-                     (mk-unit 6106 'marauder 1 73.5 72.5 #:hp 125.0 #:hp-max 125.0))
+                     (mk-unit 6106 'marauder 1 73.5 72.5 #:hp 125.0 #:hp-max 125.0)
+                     (mk-unit 6107 'medivac 1 71.5 72.0 #:hp 150.0 #:hp-max 150.0 #:energy 100.0 #:flying? #t))
                (for/list ([i (in-range 12)])
                  (mk-unit (+ 6110 i) 'marine 1 (+ 70.0 (* 0.5 (modulo i 6))) (+ 73.5 (* 0.6 (quotient i 6))) #:hp 45.0 #:hp-max 45.0))))
      (define deep-pool (list (mk-unit 8920 'spawning-pool 4 158.0 158.0 #:hp 1000.0 #:hp-max 1000.0)))

@@ -16,6 +16,7 @@
          "../lib/tactics/combat-sim.rkt"
          "../lib/tactics/squad-registry.rkt"
          "../lib/tactics/squad-abilities.rkt"
+         "../lib/tactics/pro-spellcaster-micro.rkt"
          "../lib/tactics/squad-micro.rkt"
          "../lib/tactics/tactics-engine.rkt"
          "../lib/tactics/order-ledger.rkt"
@@ -1155,6 +1156,297 @@
   (check-true (and hit-high-edge? hit-low-corner?)
               (format "Expected 4x4 grid to sweep both >=160 high edge (~a) and <=36 low edge/corner (~a)"
                       hit-high-edge? hit-low-corner?)))
+
+;; -----------------------------------------------------------------------------
+;; Wave 26 Verification Suite (Laws 1, 2 & Closed-Loop Ledger Hygiene)
+;; -----------------------------------------------------------------------------
+
+(test-case "Wave 26 (a): Outnumbered 0.35x outer-3rd-base siege retreats/pools at Main/Nat spine while <14t Main core triggers last-stand"
+  (define bases-3
+    (list (mk-bldg 10001 'nexus 32.5 32.5 #:harv 16)
+          (mk-bldg 10002 'nexus 52.0 32.5 #:harv 16)
+          (mk-bldg 10003 'nexus 75.0 35.0 #:harv 8)))
+  (define core-gw (mk-bldg 10004 'gateway 37.0 34.0 #:harv 0))
+  ;; Verify spine anchor fallback chooses owned base closest to home-xy (never closest to enemy!)
+  (define zero-harv-bases
+    (list (mk-bldg 10011 'nexus 32.5 32.5 #:harv 0)
+          (mk-bldg 10012 'nexus 52.0 32.5 #:harv 0)
+          (mk-bldg 10013 'nexus 110.0 95.0 #:harv 0)))
+  (define fb-spine
+    (compute-active-mining-spine-anchor zero-harv-bases 168.0 168.0 #:home-x 32.5 #:home-y 32.5))
+  (check-not-false fb-spine)
+  (check-true (< (car fb-spine) 45.0)
+              (format "Expected fallback spine near home-xy (32.5, 32.5), got ~a" fb-spine))
+
+  ;; 4 forward Stalkers at 3rd base (73.5, 35.0) + 2 newly warped Stalkers at Main (36.0, 34.0)
+  ;; vs 18 Roaches + 6 Ravagers (~0.35x parity) sieging 3rd base at (76.5, 35.0)
+  (define fwd-stalkers
+    (for/list ([i (in-range 4)]) (mk-unit (+ 10100 i) 'stalker (+ 73.0 (* 0.4 i)) 35.0)))
+  (define fresh-stalkers
+    (list (mk-unit 10201 'stalker 36.0 34.0)
+          (mk-unit 10202 'stalker 36.6 34.0)))
+  (define siege-enemies
+    (append (for/list ([i (in-range 18)]) (mk-unit (+ 10500 i) 'roach (+ 76.5 (* 0.35 (modulo i 6))) (+ 34.0 (* 0.4 (quotient i 6)))))
+            (for/list ([i (in-range 6)]) (mk-unit (+ 10600 i) 'ravager (+ 78.5 (* 0.4 i)) 35.5))))
+  (define eng (make-tactics-engine-state))
+  (define reg (tactics-engine-state-registry eng))
+  (for ([u (in-list fwd-stalkers)])
+    (hash-set! (squad-registry-tag-owner reg) (hash-ref u 'id) 'home-defense)
+    (hash-set! (squad-registry-tag-assigned-frame reg) (hash-ref u 'id) 0))
+  (define intent
+    (make-default-macro-tactical-intent
+     #:defend-bases-xy '((32.5 . 32.5) (52.0 . 32.5) (75.0 . 35.0))
+     #:harass-enabled? #f))
+  (define budget-3rd
+    (make-default-fairplay-tactical-budget
+     #:frame 4000 #:cam-x 74.0 #:cam-y 35.0 #:focused-squad-id 'home-defense #:max-onscreen-batches 4))
+  (define fp-outer
+    (build-frame-perception 4000 (append fwd-stalkers fresh-stalkers) (cons core-gw bases-3)
+                            siege-enemies '()
+                            #:supply-used 52.0 #:supply-cap 78.0 #:race 'Protoss))
+  (define oledger (make-order-ledger))
+  (define res-outer (step-tactics-engine! eng fp-outer #f intent budget-3rd oledger))
+
+  ;; Un-emitted speculative step-tactics-engine! must NOT pollute oledger by default
+  (check-false (order-ledger-redundant-p2-reissue? oledger 10100 'move 0 54.0 33.0 4004))
+
+  ;; Newly warped units at Main stay in 'reinforce-staging pooling at Main/Nat spine (NO single-file drip-feed!)
+  (check-equal? (squad-registry-owner-of reg 10201) 'reinforce-staging)
+  (check-equal? (squad-registry-owner-of reg 10202) 'reinforce-staging)
+  ;; Forward defenders at 3rd base enter 'retreat back toward Main/Nat spine (< 62.0 X)
+  (define hd-outer
+    (for/or ([sv (in-list (tactics-step-result-squad-views res-outer))])
+      (and (eq? (squad-view-id sv) 'home-defense) sv)))
+  (check-not-false hd-outer)
+  (check-equal? (squad-view-state hd-outer) 'retreat)
+  (define hd-rec-outer (hash-ref (squad-registry-squads reg) 'home-defense))
+  (check-true (< (squad-record-anchor-x hd-rec-outer) 62.0)
+              (format "Expected rearward Main/Nat spine anchor (<62.0), got ~a" (squad-record-anchor-x hd-rec-outer)))
+
+  ;; Now attackers breach <14t of Main TownHall / core Gateway at (39.0, 35.0) -> true last-stand 'commit!
+  (define core-breach-enemies
+    (for/list ([i (in-range 16)]) (mk-unit (+ 10700 i) 'roach (+ 39.0 (* 0.35 (modulo i 4))) (+ 34.0 (* 0.4 (quotient i 4))))))
+  (define all-main-defs
+    (append (for/list ([i (in-range 4)]) (mk-unit (+ 10100 i) 'stalker (+ 35.0 (* 0.4 i)) 34.0))
+            fresh-stalkers))
+  (define fp-core
+    (build-frame-perception 4120 all-main-defs (cons core-gw bases-3)
+                            core-breach-enemies '()
+                            #:supply-used 52.0 #:supply-cap 78.0 #:race 'Protoss))
+  (define budget-core
+    (make-default-fairplay-tactical-budget
+     #:frame 4120 #:cam-x 37.0 #:cam-y 34.5 #:focused-squad-id 'home-defense #:max-onscreen-batches 4))
+  (define res-core (step-tactics-engine! eng fp-core #f intent budget-core oledger))
+  (check-equal? (squad-registry-owner-of reg 10201) 'home-defense)
+  (define hd-core
+    (for/or ([sv (in-list (tactics-step-result-squad-views res-core))])
+      (and (eq? (squad-view-id sv) 'home-defense) sv)))
+  (check-not-false hd-core)
+  (check-equal? (squad-view-state hd-core) 'commit))
+
+(test-case "Wave 26 (b): 1.5x Stalker/Hydralisk/Corruptor squads dive range-14 Tempests escorted by Pylons/Zealots + cohort Stalker Blink"
+  (define tempests-and-escort
+    (list (hash-set (mk-unit 11501 'tempest 106.0 99.2 #:z 10.0) 'flying? #t)
+          (hash-set (mk-unit 11502 'tempest 106.4 100.0 #:z 10.0) 'flying? #t)
+          (hash-set (mk-unit 11503 'tempest 106.0 100.8 #:z 10.0) 'flying? #t)
+          (mk-unit 11511 'zealot 99.0 99.5)
+          (mk-unit 11512 'zealot 99.0 100.5)))
+  (define escort-pylons
+    (list (mk-bldg 11521 'pylon 104.0 99.0 #:harv 0)
+          (mk-bldg 11522 'pylon 104.0 101.0 #:harv 0)))
+
+  ;; 1. 1.5x Stalkers, Hydralisks, and Corruptors+Roaches all recommend 'commit dive onto Tempests!
+  (define stalkers-16
+    (for/list ([i (in-range 16)])
+      (mk-unit (+ 11100 i) 'stalker (+ 93.0 (* 0.35 (modulo i 4))) (+ 99.0 (* 0.5 (quotient i 4))) #:cd 0.0)))
+  (define hydras-22
+    (for/list ([i (in-range 22)])
+      (mk-unit (+ 11200 i) 'hydralisk (+ 93.0 (* 0.35 (modulo i 6))) (+ 99.0 (* 0.5 (quotient i 6))))))
+  (define corruptors-and-roaches
+    (append (for/list ([i (in-range 12)])
+              (hash-set (mk-unit (+ 11300 i) 'corruptor (+ 93.5 (* 0.4 (modulo i 4))) (+ 99.0 (* 0.5 (quotient i 4))))
+                        'flying? #t))
+            (for/list ([i (in-range 8)])
+              (mk-unit (+ 11350 i) 'roach (+ 94.0 (* 0.4 (modulo i 4))) (+ 99.2 (* 0.5 (quotient i 4)))))))
+
+  (for ([comp (in-list (list stalkers-16 hydras-22 corruptors-and-roaches))])
+    (define v (simulate-squad-engagement comp tempests-and-escort #:enemy-buildings escort-pylons))
+    (check-equal? (sim-verdict-recommended-action v) 'commit)
+    (check-true (not (not (memv (sim-verdict-priority-enemy-tag v) '(11501 11502 11503))))
+                (format "Expected Tempest priority tag, got ~a" (sim-verdict-priority-enemy-tag v))))
+
+  ;; 2. Full engine step on Blink-ready Stalker squad:
+  ;;    - Camera salience = 0.99 (urgent-crisis? = #t) at range-14 Tempest distance
+  ;;    - Exact 1 batched 'squad-cohort 'blink cast-point command containing all Blink-ready Stalkers
+  ;;    - Cooling Stalkers step inward (target-x > centroid-x), never backward kiting!
+  (define eng (make-tactics-engine-state))
+  (define fp
+    (build-frame-perception 5200 stalkers-16 '() tempests-and-escort escort-pylons
+                            #:supply-used 84.0 #:supply-cap 110.0 #:race 'Protoss))
+  (define intent (make-default-macro-tactical-intent #:harass-enabled? #f))
+  (define budget
+    (make-default-fairplay-tactical-budget
+     #:frame 5200 #:cam-x 99.5 #:cam-y 100.0 #:viewport-w 24.0 #:viewport-h 18.0
+     #:camera-fixated? #t #:focused-squad-id 'main-army #:max-onscreen-batches 5))
+  (define res
+    (step-tactics-engine! eng fp #f intent budget (make-order-ledger)
+                          #:ally-upgrades '(blink)))
+  (define main-cam
+    (for/or ([cr (in-list (tactics-step-result-camera-requests res))])
+      (and (eq? (camera-salience-request-squad-id cr) 'main-army) cr)))
+  (check-not-false main-cam)
+  (check-true (fl>= (camera-salience-request-salience main-cam) 0.99))
+  (check-true (camera-salience-request-urgent-crisis? main-cam))
+
+  (define blink-batches
+    (filter (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'blink))
+            (tactics-step-result-command-batches res)))
+  (check-equal? (length blink-batches) 1)
+  (define bb (car blink-batches))
+  (check-equal? (tactical-command-batch-selection-mode bb) 'squad-cohort)
+  (check-equal? (tactical-command-batch-kind bb) 'cast-point)
+  (check-equal? (length (tactical-command-batch-unit-tags bb)) 16)
+  (check-true (> (tactical-command-batch-target-x bb) 96.0))
+
+  ;; Step on next beat while Blink is on cooldown and weapons are cooling (0.50s = 11.2 frames):
+  ;; Stalkers must step INWARD (> 95.0), never backward (< 93.5)!
+  (define cooling-stalkers-16
+    (for/list ([u (in-list stalkers-16)])
+      (hash-set (hash-set u 'weapon-cooldown 0.50) 'weapon-cooldown-frames 11.2)))
+  (define fp-next
+    (build-frame-perception 5212 cooling-stalkers-16 '() tempests-and-escort escort-pylons
+                            #:supply-used 84.0 #:supply-cap 110.0 #:race 'Protoss))
+  (define res-next
+    (step-tactics-engine! eng fp-next #f intent (struct-copy fairplay-tactical-budget budget [frame 5212])
+                          (make-order-ledger) #:ally-upgrades '(blink)))
+  (for ([mb (in-list (tactics-step-result-command-batches res-next))]
+        #:when (eq? (tactical-command-batch-kind mb) 'batch-move))
+    (check-true (> (tactical-command-batch-target-x mb) 95.0)
+                (format "Expected inward dive move (>95.0), got ~a" (tactical-command-batch-target-x mb)))))
+
+(test-case "Wave 26 (c): 15% HP Battlecruiser behind full-HP BCs retains #1 focus-fire + 200-HP Nydus Worm & safe Creep Tumor focus"
+  ;; 1. 15% HP BC (82.5 HP) positioned 3.0t behind two 100% HP BCs (550 HP)
+  (define bcs
+    (list (hash-set (mk-unit 12701 'battlecruiser 101.0 99.5 #:hp 550.0 #:max-hp 550.0 #:z 10.0) 'flying? #t)
+          (hash-set (mk-unit 12702 'battlecruiser 101.0 101.5 #:hp 550.0 #:max-hp 550.0 #:z 10.0) 'flying? #t)
+          (hash-set (mk-unit 12703 'battlecruiser 104.0 100.5 #:hp 82.5 #:max-hp 550.0 #:z 10.0) 'flying? #t)))
+  (define vikings
+    (for/list ([i (in-range 10)])
+      (hash-set (mk-unit (+ 12100 i) 'viking (+ 94.5 (* 0.3 (modulo i 5))) (+ 99.8 (* 0.4 (quotient i 5))) #:z 10.0)
+                'is-flying #t)))
+  (define fp-bc
+    (build-frame-perception 6000 vikings '() bcs '() #:supply-used 70.0 #:supply-cap 100.0 #:race 'Terran))
+  (define bc-entries
+    (fp-grid-query-radius (frame-perception-enemy-all-grid fp-bc) 95.0 100.5 22.0))
+  (define fe-bc (select-squad-focus-enemy vikings bc-entries 95.0 100.5))
+  (check-not-false fe-bc)
+  (check-equal? (fp-entry-tag fe-bc) 12703)
+  (define sim-bc (simulate-squad-engagement vikings bcs))
+  (check-equal? (sim-verdict-priority-enemy-tag sim-bc) 12703)
+
+  ;; 2. Emerging 200-HP Nydus Worm holds #1 focus-fire ahead of nearby Zerglings and Queen
+  (define nydus-bldg
+    (hasheq 'id 12801 'tag 12801 'type 'nydus-worm 'unit-type 'nydus-worm
+            'x 42.0 'y 36.0 'z 8.0 'hp 200.0 'max-hp 200.0 'shield 0.0 'max-shields 0.0
+            'display-type 1 'build-progress 1.0))
+  (define nydus-escort
+    (list (mk-unit 12810 'zergling 40.5 35.5)
+          (mk-unit 12811 'zergling 40.5 36.5)
+          (mk-unit 12812 'queen 43.0 36.0)))
+  (define bio-def
+    (for/list ([i (in-range 8)])
+      (mk-unit (+ 12200 i) 'marine (+ 37.0 (* 0.3 (modulo i 4))) (+ 35.6 (* 0.4 (quotient i 4))))))
+  (define fp-nydus
+    (build-frame-perception 6200 bio-def (list (mk-bldg 12001 'command-center 32.5 32.5))
+                            nydus-escort (list nydus-bldg)
+                            #:supply-used 46.0 #:supply-cap 62.0 #:race 'Terran))
+  (define nydus-entries
+    (fp-grid-query-radius (frame-perception-enemy-all-grid fp-nydus) 37.5 36.0 22.0))
+  (define fe-nydus (select-squad-focus-enemy bio-def nydus-entries 37.5 36.0))
+  (check-not-false fe-nydus)
+  (check-equal? (fp-entry-tag fe-nydus) 12801)
+
+  ;; 3. Detected Creep Tumor is targeted when 0 armed enemies are in weapon range + 2t, and ignored when armed enemy is near
+  (define det-tumor
+    (hasheq 'id 12850 'tag 12850 'type 'creep-tumor-burrowed 'unit-type 'creep-tumor-burrowed
+            'x 80.5 'y 80.0 'z 8.0 'hp 50.0 'max-hp 50.0 'shield 0.0 'cloak 2 'burrowed #t
+            'display-type 1 'build-progress 1.0))
+  (define clear-squad (list (mk-unit 12301 'marine 78.0 80.0) (mk-unit 12302 'marine 78.4 80.0)))
+  (define fp-tumor-clear
+    (build-frame-perception 6300 clear-squad '() '() (list det-tumor) #:race 'Terran))
+  (define tumor-only-es
+    (fp-grid-query-radius (frame-perception-enemy-all-grid fp-tumor-clear) 78.2 80.0 16.0))
+  (define fe-tumor (select-squad-focus-enemy clear-squad tumor-only-es 78.2 80.0))
+  (check-not-false fe-tumor)
+  (check-equal? (fp-entry-tag fe-tumor) 12850)
+  (define fp-tumor-hot
+    (build-frame-perception 6304 clear-squad '() (list (mk-unit 12860 'hydralisk 82.0 80.0)) (list det-tumor) #:race 'Terran))
+  (define tumor-hot-es
+    (fp-grid-query-radius (frame-perception-enemy-all-grid fp-tumor-hot) 78.2 80.0 16.0))
+  (define fe-hot (select-squad-focus-enemy clear-squad tumor-hot-es 78.2 80.0))
+  (check-not-false fe-hot)
+  (check-equal? (fp-entry-tag fe-hot) 12860))
+
+(test-case "Wave 26 (d): Oracle flees Queen AA lethality and harass-prong-a retreats even inside own territory"
+  (define home-nexuses
+    (list (mk-bldg 13001 'nexus 32.5 32.5 #:harv 16)
+          (mk-bldg 13002 'nexus 52.0 32.5 #:harv 16)))
+  (define core-stalkers
+    (for/list ([i (in-range 10)])
+      (mk-unit (+ 13100 i) 'stalker (+ 35.0 (* 0.4 (modulo i 5))) (+ 34.0 (* 0.4 (quotient i 5))))))
+  (define oracle-u
+    (hash-set (mk-unit 13901 'oracle 48.0 36.0 #:hp 100.0 #:max-hp 100.0 #:shield 60.0 #:energy 80.0 #:z 10.0)
+              'flying? #t))
+  ;; 2 Queens within 9.0t: 2 * 25.3 = 50.6 AA DPS -> 50.6 * 2.5s = 126.5 >= 0.65 * 160 = 104.0!
+  (define queens-aa
+    (list (mk-unit 13951 'queen 53.5 35.5 #:energy 50.0)
+          (mk-unit 13952 'queen 53.5 36.5 #:energy 50.0)))
+
+  ;; Direct spellcaster check: immediate 'oracle-aa-lethality-flee kite directive
+  (define sdirs
+    (step-pro-spellcaster-micro!
+     (list oracle-u) queens-aa
+     #:claims (make-spell-claims)
+     #:current-frame 4800
+     #:ally-buildings home-nexuses
+     #:home-x 32.5 #:home-y 32.5))
+  (check-equal? (length sdirs) 1)
+  (check-equal? (spell-directive-pattern-name (car sdirs)) 'oracle-aa-lethality-flee)
+  (check-equal? (spell-directive-target-mode (car sdirs)) 'kite)
+  (check-true (< (spell-directive-target-x (car sdirs)) 48.0))
+
+  ;; Integrated tactics engine check: harass-prong-a enters 'retreat even inside 38t own-terr?!
+  (define eng (make-tactics-engine-state))
+  (define reg (tactics-engine-state-registry eng))
+  (for ([s (in-list core-stalkers)])
+    (hash-set! (squad-registry-tag-owner reg) (hash-ref s 'id) 'main-army)
+    (hash-set! (squad-registry-tag-assigned-frame reg) (hash-ref s 'id) 0))
+  (hash-set! (squad-registry-tag-owner reg) 13901 'harass-prong-a)
+  (hash-set! (squad-registry-tag-assigned-frame reg) 13901 0)
+
+  (define fp
+    (build-frame-perception 4800 (cons oracle-u core-stalkers) home-nexuses queens-aa '()
+                            #:supply-used 58.0 #:supply-cap 78.0 #:race 'Protoss))
+  (define intent
+    (make-default-macro-tactical-intent
+     #:defend-bases-xy '((32.5 . 32.5) (52.0 . 32.5))
+     #:harass-enabled? #t))
+  (define budget
+    (make-default-fairplay-tactical-budget
+     #:frame 4800 #:cam-x 48.0 #:cam-y 36.0 #:camera-fixated? #t
+     #:focused-squad-id 'harass-prong-a #:max-onscreen-batches 4))
+  (define res (step-tactics-engine! eng fp #f intent budget (make-order-ledger)))
+  (define hp-view
+    (for/or ([sv (in-list (tactics-step-result-squad-views res))])
+      (and (eq? (squad-view-id sv) 'harass-prong-a) sv)))
+  (check-not-false hp-view)
+  (check-equal? (squad-view-state hp-view) 'retreat)
+  (define ora-batches
+    (filter (lambda (b) (memv 13901 (tactical-command-batch-unit-tags b)))
+            (tactics-step-result-command-batches res)))
+  (check-true (pair? ora-batches))
+  (check-equal? (tactical-command-batch-kind (car ora-batches)) 'batch-move)
+  (check-true (< (tactical-command-batch-target-x (car ora-batches)) 48.0)))
 
 ))
 

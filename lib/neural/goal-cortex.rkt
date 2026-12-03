@@ -9,6 +9,7 @@
          GOAL-HEAD-DIM
          (struct-out goal-features)
          (struct-out goal-activations)
+         make-belief-consistent-goal-features
          goal-features->flvector
          evaluate-goal-cortex
          evaluate-goal-cortex-flvec
@@ -83,6 +84,262 @@
             [e2 (flexp (fl* -2.0 (flclamp inner -15.0 15.0)))]
             [th (fl/ (fl- 1.0 e2) (fl+ 1.0 e2))])
        (fl* 0.5 (fl* x (fl+ 1.0 th))))]))
+
+(define (fltanh-safe x)
+  (cond
+    [(fl>= x 15.0) 1.0]   ; physics: asymptotic tanh saturation
+    [(fl<= x -15.0) -1.0] ; physics: asymptotic tanh saturation
+    [else
+     (let ([e2 (flexp (fl* -2.0 x))])
+       (fl/ (fl- 1.0 e2) (fl+ 1.0 e2)))]))
+
+(define (->bool-or-fl v)
+  (cond
+    [(eq? v #t) 1.0]
+    [(eq? v #f) 0.0]
+    [else (->fl v)]))
+
+;; Unified pure belief-consistent 28-dim `goal-features` constructor shared by macro
+;; (`lib/macro/engine.rkt`) and tactics (`lib/tactics/squad-registry.rkt`):
+;;   - Uses `enemy-estimated-bases` (never raw `confirmed-bases`),
+;;   - Computes continuous `aa-deficit = clamp(enemy_air_share - ally_aa_share, -1.0, 1.0)`,
+;;   - Computes continuous `upg-diff-norm` from upgrade advantage or counts,
+;;   - Enforces zero passive fog-army discounting (`eff_believed_enemy_val >= visible_enemy_val`).
+(define (make-belief-consistent-goal-features
+         #:race [race 'Terran]
+         #:workers [workers 16.0]
+         #:ready-bases [ready-bases 1]
+         #:ready-geysers [ready-geysers 0]
+         #:ideal-workers [ideal-workers #f]
+         #:sat-ratio [sat-ratio #f]
+         #:worker-cap-frac [worker-cap-frac #f]
+         #:avail-min [avail-min 50.0]
+         #:avail-gas [avail-gas 0.0]
+         #:min-rate-sec [min-rate-sec #f]
+         #:gas-rate-sec [gas-rate-sec #f]
+         #:min-bank-sec [min-bank-sec #f]
+         #:gas-bank-sec [gas-bank-sec #f]
+         #:facility-drain-sec [facility-drain-sec #f]
+         #:facility-drain-ratio [facility-drain-ratio #f]
+         #:open-slots [open-slots #f]
+         #:total-slots [total-slots #f]
+         #:open-slot-frac [open-slot-frac #f]
+         #:patch-depletion-urg [patch-depletion-urg 0.0]
+         #:our-bases [our-bases #f]
+         #:enemy-estimated-bases [enemy-estimated-bases #f]
+         #:enemy-bases [enemy-bases #f]
+         #:base-diff-norm [base-diff-norm #f]
+         #:missing-addon-frac [missing-addon-frac 0.0]
+         #:cheese-window-rem [cheese-window-rem 0.0]
+         #:t2-ready [t2-ready 0.0]
+         #:t3-ready [t3-ready 0.0]
+         #:our-upgrade-count [our-upgrade-count #f]
+         #:enemy-upgrade-count [enemy-upgrade-count #f]
+         #:enemy-upgrade-advantage [enemy-upgrade-advantage #f]
+         #:upg-diff-norm [upg-diff-norm #f]
+         #:enemy-air-share [enemy-air-share 0.0]
+         #:ally-aa-share [ally-aa-share 0.0]
+         #:requires-anti-air? [requires-anti-air? #f]
+         #:aa-deficit [aa-deficit #f]
+         #:ally-army-supply [ally-army-supply #f]
+         #:supply-used [supply-used #f]
+         #:army-cap-frac [army-cap-frac #f]
+         #:ally-army-val [ally-army-val #f]
+         #:visible-enemy-val [visible-enemy-val 0.0]
+         #:believed-enemy-val [believed-enemy-val #f]
+         #:enemy-army-wiped? [enemy-army-wiped? #f]
+         #:visible-log-parity [visible-log-parity #f]
+         #:believed-log-parity [believed-log-parity #f]
+         #:home-enemy-val [home-enemy-val 0.0]
+         #:imminent-home-threat [imminent-home-threat #f]
+         #:imminent-enemy-supply [imminent-enemy-supply 0.0]
+         #:imminent-midmap-threat [imminent-midmap-threat #f]
+         #:sim-commit-net-delta [sim-commit-net-delta #f]
+         #:sim-retreat-net-delta [sim-retreat-net-delta #f]
+         #:sim-commit-adv [sim-commit-adv #f]
+         #:sim-survive-frac [sim-survive-frac #f]
+         #:sim-pre-shot-loss-frac [sim-pre-shot-loss-frac 0.0]
+         #:power-spike-active [power-spike-active 0.0]
+         #:fog-staleness [fog-staleness 0.20]
+         #:elapsed-sec [elapsed-sec #f]
+         #:frame [frame #f]
+         #:elapsed-game-phase [elapsed-game-phase #f])
+  (define is-z (if (memq race '(Zerg zerg)) 1.0 0.0))
+  (define is-t (if (memq race '(Terran terran)) 1.0 0.0))
+  (define is-p (if (memq race '(Protoss protoss)) 1.0 0.0))
+  (define w-fl (flmax 0.0 (->fl workers)))
+  (define rb-fl (flmax 1.0 (->fl ready-bases)))
+  (define rg-fl (flmax 0.0 (->fl ready-geysers)))
+  (define idl-w
+    (if (real? ideal-workers)
+        (flmax 1.0 (->fl ideal-workers))
+        (flmax 1.0 (fl+ (fl* 16.0 rb-fl) (fl* 3.0 rg-fl))))) ; physics: 16 mineral + 3 gas workers per base/geyser
+  (define sat-fl
+    (if (real? sat-ratio)
+        (flclamp (->fl sat-ratio) 0.0 1.5)
+        (flclamp (fl/ w-fl idl-w) 0.0 1.5)))
+  (define w-cap
+    (cond
+      [(fl> is-z 0.5) 76.0] ; pro-data: Zerg macro worker cap
+      [(fl> is-p 0.5) 70.0] ; pro-data: Protoss macro worker cap
+      [else           66.0])) ; pro-data: Terran macro worker cap
+  (define w-cap-fl
+    (if (real? worker-cap-frac)
+        (flclamp (->fl worker-cap-frac) 0.0 1.2)
+        (flclamp (fl/ w-fl w-cap) 0.0 1.2)))
+  (define m-rate
+    (if (real? min-rate-sec)
+        (flmax 1.0 (->fl min-rate-sec))
+        (flmax 3.5 (fl* 0.94 (flmin w-fl (fl* 16.0 rb-fl)))))) ; physics: ~0.94 M/s per saturated worker
+  (define g-rate
+    (if (real? gas-rate-sec)
+        (flmax 0.5 (->fl gas-rate-sec))
+        (flmax 1.0 (fl* 0.87 (flmin (flmax 0.0 (fl- w-fl 12.0)) (fl* 3.0 rg-fl)))))) ; physics: ~0.87 G/s per gas worker
+  (define mb-fl
+    (if (real? min-bank-sec)
+        (flclamp (->fl min-bank-sec) 0.0 1.0)
+        (flclamp (fltanh-safe (fl/ (flmax 0.0 (->fl avail-min)) (flmax 15.0 (fl* 20.0 m-rate)))) 0.0 1.0))) ; physics: 20s mineral horizon
+  (define gb-fl
+    (if (real? gas-bank-sec)
+        (flclamp (->fl gas-bank-sec) 0.0 1.0)
+        (flclamp (fltanh-safe (fl/ (flmax 0.0 (->fl avail-gas)) (flmax 10.0 (fl* 20.0 g-rate)))) 0.0 1.0))) ; physics: 20s gas horizon
+  (define drain-fl
+    (cond
+      [(real? facility-drain-ratio) (flclamp (->fl facility-drain-ratio) 0.0 1.0)]
+      [(real? facility-drain-sec)
+       (flclamp (fltanh-safe (fl/ (flmax 0.0 (->fl facility-drain-sec))
+                                  (flmax 5.0 (fl+ m-rate g-rate))))
+                0.0 1.0)]
+      [else 0.45])) ; governor-param: neutral facility drain ratio fallback
+  (define open-fl
+    (cond
+      [(real? open-slot-frac) (flclamp (->fl open-slot-frac) 0.0 1.0)]
+      [(and (real? open-slots) (real? total-slots))
+       (flclamp (fl/ (flmax 0.0 (->fl open-slots)) (flmax 1.0 (->fl total-slots))) 0.0 1.0)]
+      [else 0.25])) ; governor-param: neutral open-slot prior
+  (define our-b-fl
+    (if (real? our-bases) (flmax 1.0 (->fl our-bases)) rb-fl))
+  (define en-est-b-fl
+    (cond
+      [(real? enemy-estimated-bases) (flmax 0.0 (->fl enemy-estimated-bases))]
+      [(real? enemy-bases) (flmax 0.0 (->fl enemy-bases))]
+      [else 1.0]))
+  (define bd-fl
+    (if (real? base-diff-norm)
+        (flclamp (->fl base-diff-norm) -1.0 1.0)
+        (flclamp (fltanh-safe (fl/ (fl- our-b-fl en-est-b-fl) 2.5)) -1.0 1.0))) ; governor-param: 2.5-base normalization scale
+  (define ud-fl
+    (cond
+      [(real? upg-diff-norm) (flclamp (->fl upg-diff-norm) -1.0 1.0)]
+      [(real? enemy-upgrade-advantage)
+       (flclamp (fltanh-safe (fl/ (fl- 0.0 (->fl enemy-upgrade-advantage)) 2.0)) -1.0 1.0)] ; governor-param: 2-tier upgrade diff scale
+      [(and (real? our-upgrade-count) (real? enemy-upgrade-count))
+       (flclamp (fltanh-safe (fl/ (fl- (->fl our-upgrade-count) (->fl enemy-upgrade-count)) 2.0)) -1.0 1.0)]
+      [else 0.0]))
+  (define eff-en-air
+    (let ([raw-sh (flclamp (->fl enemy-air-share) 0.0 1.0)])
+      (if (and requires-anti-air? (fl< raw-sh 0.35))
+          0.35 ; pro-data: scouted enemy air tech minimum air-share prior
+          raw-sh)))
+  (define eff-ally-aa (flclamp (->fl ally-aa-share) 0.0 1.0))
+  (define aa-fl
+    (if (real? aa-deficit)
+        (flclamp (->fl aa-deficit) -1.0 1.0)
+        (flclamp (fl- eff-en-air eff-ally-aa) -1.0 1.0)))
+  (define army-sup-fl
+    (cond
+      [(real? ally-army-supply) (flmax 0.0 (->fl ally-army-supply))]
+      [(real? supply-used) (flmax 0.0 (fl- (->fl supply-used) w-fl))]
+      [else 0.0]))
+  (define ac-fl
+    (if (real? army-cap-frac)
+        (flclamp (->fl army-cap-frac) 0.0 1.0)
+        (flclamp (fl/ army-sup-fl 120.0) 0.0 1.0))) ; physics: 120 army supply maxout scale
+  (define aval-fl
+    (if (real? ally-army-val)
+        (flmax 0.0 (->fl ally-army-val))
+        (fl* 75.0 army-sup-fl))) ; physics: ~75 resource value per army supply
+  (define vval-fl (flmax 0.0 (->fl visible-enemy-val)))
+  ;; Zero passive fog discount: believed enemy value is strictly >= visible enemy value
+  (define bval-fl
+    (if (real? believed-enemy-val)
+        (flmax vval-fl (->fl believed-enemy-val))
+        vval-fl))
+  (define vp-fl
+    (if (real? visible-log-parity)
+        (flclamp (->fl visible-log-parity) -1.0 1.0)
+        (flclamp (fltanh-safe (fllog (fl/ (fl+ aval-fl 150.0) (fl+ vval-fl 150.0)))) -1.0 1.0))) ; physics: smoothed visible log-parity
+  (define raw-bp-fl
+    (if (real? believed-log-parity)
+        (flclamp (->fl believed-log-parity) -1.0 1.0)
+        (flclamp (fltanh-safe (fllog (fl/ (fl+ aval-fl 200.0) (fl+ bval-fl 200.0)))) -1.0 1.0))) ; physics: smoothed believed log-parity
+  (define bp-fl
+    (if (and enemy-army-wiped? (fl>= aval-fl 600.0)) ; physics: >= 600 surviving army value after enemy wipe
+        (flmax 0.55 raw-bp-fl) ; governor-param: post-wipe counter-push parity floor
+        raw-bp-fl))
+  (define ht-fl
+    (if (real? imminent-home-threat)
+        (flclamp (->fl imminent-home-threat) 0.0 1.0)
+        (let ([hv (flmax 0.0 (->fl home-enemy-val))])
+          (if (fl<= hv 0.0)
+              0.0
+              (flclamp (fltanh-safe (fl/ hv (flmax 200.0 (fl+ (fl* 0.70 aval-fl) 150.0)))) 0.0 1.0))))) ; physics: home threat ratio
+  (define mt-fl
+    (if (real? imminent-midmap-threat)
+        (flclamp (->fl imminent-midmap-threat) 0.0 1.0)
+        (flclamp (fltanh-safe (fl/ (flmax 0.0 (->fl imminent-enemy-supply))
+                                   (flmax 8.0 (fl+ army-sup-fl 4.0))))
+                 0.0 1.0))) ; physics: reachable enemy supply vs standing army
+  (define sa-fl
+    (cond
+      [(real? sim-commit-adv) (flclamp (->fl sim-commit-adv) -1.0 1.0)]
+      [(and (real? sim-commit-net-delta) (real? sim-retreat-net-delta))
+       (flclamp (fltanh-safe (fl/ (fl- (->fl sim-commit-net-delta) (->fl sim-retreat-net-delta))
+                                  (flmax 250.0 aval-fl)))
+                -1.0 1.0)]
+      [else
+       (flclamp (fltanh-safe (fl/ (fl- aval-fl bval-fl)
+                                  (flmax 250.0 (fl+ aval-fl (fl* 0.50 bval-fl)))))
+                -1.0 1.0)])) ; physics: belief-consistent net combat value proxy
+  (define ss-fl
+    (if (real? sim-survive-frac)
+        (flclamp (->fl sim-survive-frac) 0.0 1.0)
+        (flclamp (fl/ (fl+ aval-fl 150.0) (fl+ aval-fl bval-fl 150.0)) 0.0 1.0))) ; physics: belief-consistent survival fraction
+  (define phase-fl
+    (cond
+      [(real? elapsed-game-phase) (flclamp (->fl elapsed-game-phase) 0.0 1.0)]
+      [(real? elapsed-sec) (flclamp (fl/ (flmax 0.0 (->fl elapsed-sec)) 720.0) 0.0 1.0)] ; pro-data: 720s full macro horizon
+      [(real? frame) (flclamp (fl/ (fl/ (flmax 0.0 (->fl frame)) 22.4) 720.0) 0.0 1.0)] ; physics: 22.4 Faster fps
+      [else 0.35]))
+  (goal-features
+   sat-fl
+   w-cap-fl
+   mb-fl
+   gb-fl
+   drain-fl
+   open-fl
+   (flclamp (->fl patch-depletion-urg) 0.0 1.0)
+   bd-fl
+   (flclamp (->fl missing-addon-frac) 0.0 1.0)
+   (flclamp (->fl cheese-window-rem) 0.0 1.0)
+   (flclamp (->bool-or-fl t2-ready) 0.0 1.0)
+   (flclamp (->bool-or-fl t3-ready) 0.0 1.0)
+   ud-fl
+   aa-fl
+   ac-fl
+   vp-fl
+   bp-fl
+   ht-fl
+   mt-fl
+   sa-fl
+   ss-fl
+   (flclamp (->fl sim-pre-shot-loss-frac) 0.0 1.0)
+   (flclamp (->bool-or-fl power-spike-active) 0.0 1.0)
+   (flclamp (->fl fog-staleness) 0.0 1.0)
+   phase-fl
+   is-z
+   is-t
+   is-p))
 
 (define (goal-features->flvector gf)
   (flvector

@@ -996,7 +996,7 @@
    'hellion           (hasheq 'max-hp 90  'max-shield 0   'armor 0 'speed 5.95 'ground-dps 6.5  'air-dps 0.0  'ground-range 5.0  'air-range 0.0  'weapon-period 1.79  'damage-point 0.18 'splash-radius 0.8  'flying? #f 'detector? #f 'can-cloak? #f 'radius 0.625)
    'hellbat           (hasheq 'max-hp 135 'max-shield 0   'armor 0 'speed 3.15 'ground-dps 16.8 'air-dps 0.0  'ground-range 2.0  'air-range 0.0  'weapon-period 1.43  'damage-point 0.18 'splash-radius 1.2  'flying? #f 'detector? #f 'can-cloak? #f 'radius 0.625)
    'widow-mine        (hasheq 'max-hp 90  'max-shield 0   'armor 0 'speed 3.94 'ground-dps 0.0  'air-dps 0.0  'ground-range 5.0  'air-range 5.0  'weapon-period 29.0  'damage-point 1.07 'splash-radius 1.75 'flying? #f 'detector? #f 'can-cloak? #t 'radius 0.5)
-   'widow-mine-burrowed (hasheq 'max-hp 90 'max-shield 0  'armor 0 'speed 0.0  'ground-dps 25.0 'air-dps 25.0 'ground-range 5.0  'air-range 5.0  'weapon-period 29.0  'damage-point 1.07 'splash-radius 1.75 'flying? #f 'detector? #f 'can-cloak? #t 'radius 0.5)
+   'widow-mine-burrowed (hasheq 'max-hp 90 'max-shield 0  'armor 0 'speed 0.0  'ground-dps 4.31 'air-dps 4.31 'ground-range 5.0  'air-range 5.0  'weapon-period 29.0  'damage-point 1.07 'splash-radius 1.75 'flying? #f 'detector? #f 'can-cloak? #t 'radius 0.5) ; physics: 125 dmg / 29.0s LotV Sentinel Missile cycle = 4.31 DPS
    'cyclone           (hasheq 'max-hp 130 'max-shield 0   'armor 1 'speed 4.13 'ground-dps 22.4 'air-dps 22.4 'ground-range 6.0  'air-range 6.0  'weapon-period 0.48  'damage-point 0.05 'splash-radius 0.0  'flying? #f 'detector? #f 'can-cloak? #f 'radius 0.75)
    'siege-tank        (hasheq 'max-hp 175 'max-shield 0   'armor 1 'speed 3.15 'ground-dps 26.0 'air-dps 0.0  'ground-range 7.0  'air-range 0.0  'weapon-period 1.49  'damage-point 0.12 'splash-radius 0.0  'flying? #f 'detector? #f 'can-cloak? #f 'radius 0.875)
    'siege-tank-sieged (hasheq 'max-hp 175 'max-shield 0   'armor 1 'speed 0.0  'ground-dps 23.4 'air-dps 0.0  'ground-range 13.0 'air-range 0.0  'weapon-period 2.14  'damage-point 0.12 'splash-radius 1.25 'flying? #f 'detector? #f 'can-cloak? #f 'radius 0.875)
@@ -1337,8 +1337,8 @@
 (define SC2-INFESTOR-FUNGAL-ENERGY                75)
 (define SC2-INFESTOR-NEURAL-ENERGY                100)
 
-;; Subtle burrowed-movement ripple & cloaked shimmer detection (`display_type = Hidden (2)`):
-(define SC2-SHIMMER-DISPLAY-TYPE-HIDDEN           2)
+;; Subtle burrowed-movement ripple & cloaked shimmer detection (`display_type = Hidden (3)` in `raw.proto`):
+(define SC2-SHIMMER-DISPLAY-TYPE-HIDDEN           3) ; physics: raw.proto DisplayType.Hidden = 3 (Snapshot is 2)
 (define SC2-BURROW-RIPPLE-MIN-SPEED               0.15)
 (: SC2-BLIND-AOE-SKILLSHOT-SPELLS (Listof Symbol))
 (define SC2-BLIND-AOE-SKILLSHOT-SPELLS

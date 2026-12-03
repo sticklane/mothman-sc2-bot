@@ -41,8 +41,12 @@
 (define BO-PROXY-FLOOR-THRESH      0.55)  ; pro-data: >= 0.55 OWM proxy posterior triggers anti-proxy branch
 (define BO-EARLY-POOL-MAX-FRAME    3800)  ; pro-data: <= 2:50 early Zergling sighting marks early pool
 (define BO-CANNON-RUSH-MAX-FRAME   4500)  ; pro-data: <= 3:20 enemy Pylon/Cannon/Bunker near home marks rush
-(define BO-ALLIN-DETECT-MIN-FRAME  3136)  ; pro-data: >= 2:20 1-base non-expanding aggression window
+(define BO-ALLIN-DETECT-MIN-FRAME  2576)  ; pro-data: >= 115s (1:55) multi-facility / 1-base rush window
+(define BO-EARLY-111-MAX-FRAME     3808)  ; pro-data: < 170s (2:50) >= 3 prod on 2 bases precedes normal 1-1-1
 (define BO-EARLY-ATTACK-MAX-FRAME  5376)  ; pro-data: <= 4:00 multi-unit early attack confirmation window
+(define BO-CHEESE-REC-HANDOFF-FR   5376)  ; pro-data: >= 4:00 post-prereq cheese recovery hands off to macro
+(define BO-CHEESE-DEFLECT-HOLD-SEC 45.0)  ; pro-data: >= 45s after cheese hit-min-sec checks deflection deficit
+(define BO-CHEESE-DEFLECT-NET-W    10.0)  ; physics: >= 10 net uncompensated worker deficit marks deflected cheese
 (define BO-EARLY-ATTACK-MIN-VAL    300.0) ; physics: >= 300.0 visible enemy army value = real multi-unit attack
 (define BO-LATE-SCOUT-RETIRE-FRAME 3360)  ; pro-data: >= 2:30 retire unproduced opening Reaper under attack
 (define BO-BREACH-CONTESTED-RATIO  0.85)  ; governor-param: >= 0.85x defender value inside 26t = contested breach
@@ -450,6 +454,25 @@
     (max 1
          (owm-control-signals-confirmed-bases sig)
          (if sum (opponent-world-summary-confirmed-bases sum) 1)))
+  (define est-enemy-bases
+    (max conf-enemy-bases
+         (owm-estimated-enemy-bases owm)))
+  (define believed-enemy-prod
+    (max (owm-control-signals-production-facility-count sig)
+         (if sum (opponent-world-summary-production-facility-count sum) 0)
+         (if (opponent-world-model? owm)
+             (for/sum ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+               (if (hash-ref BO-OBS-PROD-SYMS (tracked-enemy-bldg-canon-type rec) #f) 1 0))
+             0)))
+  (define multi-fac-rush-flood?
+    (and (>= frame BO-ALLIN-DETECT-MIN-FRAME)
+         (or (and (<= est-enemy-bases 1)
+                  (>= believed-enemy-prod 3)) ; pro-data: >= 3 1-base production facilities after 115s = all-in
+             (and (= est-enemy-bases 2)
+                  (or (and (<= frame 3920) (>= believed-enemy-prod 3)) ; pro-data: <= 2:55 2-base 3+ Rax/Gate rush
+                      (and (<= frame 5152) (>= believed-enemy-prod 4)) ; pro-data: <= 3:50 2-base 4+ Rax/Gate flood
+                      (and (>= believed-enemy-prod 4)
+                           (owm-control-signals-stopped-expanding? sig)))))))
   (define verified-1base-ev?
     (and (<= conf-enemy-bases 1)
          (verified-enemy-stopped-expanding? owm fp race enemy-race frame)))
@@ -469,11 +492,12 @@
                   (or (> (ht-int (opponent-world-summary-known-bldg-counts sum) 'photon-cannon) 0)
                       (> (ht-int (opponent-world-summary-known-bldg-counts sum) 'bunker) 0))))))
   (define one-base-allin?
-    (and verified-1base-ev?
-         (or (>= frame BO-ALLIN-DETECT-MIN-FRAME) ; pro-data: >= 2:20 verified 1-base non-expanding all-in
-             (eq? (owm-scenario-anomaly owm race) 'allin-base-deficit)
-             (and (frame-perception? fp)
-                  (>= (fp-enemy-visible-army-val fp) BO-EARLY-ATTACK-MIN-VAL)))))
+    (or multi-fac-rush-flood?
+        (and verified-1base-ev?
+             (or (>= frame BO-ALLIN-DETECT-MIN-FRAME) ; pro-data: >= 115s verified 1-base non-expanding all-in
+                 (eq? (owm-scenario-anomaly owm race) 'allin-base-deficit)
+                 (and (frame-perception? fp)
+                      (>= (fp-enemy-visible-army-val fp) BO-EARLY-ATTACK-MIN-VAL))))))
   (define one-base-2gas?
     (and (or (owm-enemy-1base-double-gas? owm)
              (owm-control-signals-enemy-1base-double-gas? sig))
@@ -535,13 +559,41 @@
       (and (memq (bo-trigger-kind (bo-step-trigger step)) '(min-at-least gas-at-least))
            (bo-step-prereqs-ready? step world))))
 
+;; True when core opening backbone prerequisites (`cybernetics-core + assimilator + warp-gate-research`,
+;; `barracks + orbital-command`, `spawning-pool`) have at least been started.
+(define (core-opening-prereqs-satisfied? race world)
+  (define tot (bo-eval-world-total-buildings world))
+  (define r-upgs (bo-eval-world-researched-upgrades world))
+  (define p-upgs (bo-eval-world-pending-upgrades world))
+  (case race
+    [(Protoss)
+     (and (> (count-equivalent-structures tot 'cybernetics-core) 0)
+          (> (count-equivalent-structures tot 'assimilator) 0)
+          (or (not (not (memq 'warp-gate-research r-upgs)))
+              (not (not (memq 'warp-gate-research p-upgs)))))]
+    [(Terran)
+     (and (> (count-equivalent-structures tot 'barracks) 0)
+          (> (count-equivalent-structures tot 'orbital-command) 0))]
+    [else
+     (> (count-equivalent-structures tot 'spawning-pool) 0)]))
+
+(define (resolve-cheese-followup-pb cheese-pb race enemy-race)
+  (define cm (and (bo-playbook? cheese-pb) (bo-playbook-cheese-meta cheese-pb)))
+  (define fu-id (and cm (bo-cheese-meta-followup-build-id cm)))
+  (or (and fu-id (lookup-playbook-by-id fu-id))
+      (lookup-default-playbook race enemy-race)))
+
 (define (run-bo-executor! st ledger input world scouts)
   (define race (macro-step-input-race input))
   (define enemy-race (macro-step-input-enemy-race input))
   (define frame (macro-step-input-frame input))
+  (define sec (/ (exact->inexact frame) SC2-FASTER-FPS))
   (define fp (macro-step-input-perception input))
+  (define owm (macro-step-input-owm input))
+  (define sum (resolve-owm-summary owm))
+  (define sig (owm-build-control-signals owm))
 
-  ;; 1. Initialize per-match playbook (preserving graduated followup/reactive target if override already transitioned)
+  ;; 1. Initialize per-match playbook + Law E immediate cheese-override release & deflection graduation
   (define cur-active-pb (macro-engine-state-active-playbook st))
   (define was-uninitialized? (not (bo-playbook? cur-active-pb)))
   (define ovr-pb (macro-step-input-override-playbook input))
@@ -554,8 +606,18 @@
                (for/or ([br (in-list (bo-playbook-branches src-pb))])
                  (and (eq? (bo-branch-rule-action-kind br) 'switch-playbook)
                       (eq? (bo-branch-rule-target-build-id br) dst-id)))))))
-  (define init-pb
+  ;; Law E.1: Whenever `override-playbook` transitions from cheese to `#f` while `cur-active-pb`
+  ;; still holds a cheese playbook, immediately graduate to `followup-build-id`!
+  (define override-released-cheese?
+    (and (not (bo-playbook? ovr-pb))
+         (bo-playbook? cur-active-pb)
+         (bo-cheese-meta? (bo-playbook-cheese-meta cur-active-pb))))
+  (define prelim-pb
     (cond
+      [override-released-cheese?
+       (set-macro-engine-state-bo-branched-reason! st 'cheese-fallback-followup)
+       (set-macro-engine-state-bo-handoff-active?! st #f)
+       (resolve-cheese-followup-pb cur-active-pb race enemy-race)]
       [(and (bo-playbook? ovr-pb)
             (bo-playbook? cur-active-pb)
             (macro-engine-state-bo-branched-reason st)
@@ -568,29 +630,82 @@
       [else
        (lookup-default-playbook race enemy-race)]))
 
+  ;; Law E.2: Continuous Damage-vs-Deficit Cheese Deflection Inequality:
+  ;; Graduate out of cheese whenever `t >= hit_min_sec + 45s` AND
+  ;; `(est_enemy_w - ally_w) - 2.5 * enemy_w_killed >= 10` AND `ally_army < 1.15 * believed_enemy_army`.
+  (define prelim-cm (and (bo-playbook? prelim-pb) (bo-playbook-cheese-meta prelim-pb)))
+  (define ally-army-val
+    (if (frame-perception? fp)
+        (exact->inexact (fp-ally-army-val fp))
+        (* 75.0 (max 0.0 (exact->inexact (- (bo-eval-world-supply-used world)
+                                            (bo-eval-world-workers world))))))) ; physics: ~75 val/supply fallback
+  (define bel-enemy-army-val
+    (max (if (frame-perception? fp) (exact->inexact (fp-enemy-visible-army-val fp)) 0.0)
+         (exact->inexact (owm-control-signals-believed-army-value sig))
+         (exact->inexact (if sum (opponent-world-summary-believed-total-army-value sum) 0))
+         (* 75.0 (exact->inexact (max (owm-control-signals-believed-army-supply sig)
+                                      (if sum (opponent-world-summary-believed-total-army-supply sum) 0))))))
+  (define cheese-deflected?
+    (and (bo-cheese-meta? prelim-cm)
+         (let* ([hit-ht (bo-cheese-meta-hit-trigger prelim-cm)]
+                [hit-min-sec (if (hash? hit-ht)
+                                 (exact->inexact (hash-ref hit-ht 'min-sec 150.0))
+                                 150.0)]
+                [est-ew (exact->inexact
+                         (max (owm-control-signals-estimated-workers sig)
+                              (if sum (opponent-world-summary-estimated-workers sum) 0)))]
+                [ally-w (exact->inexact (bo-eval-world-workers world))]
+                [ew-killed (exact->inexact
+                            (max (owm-control-signals-workers-killed sig)
+                                 (if sum (opponent-world-summary-workers-killed sum) 0)))])
+           (and (>= sec (+ hit-min-sec BO-CHEESE-DEFLECT-HOLD-SEC))
+                (>= (- (- est-ew ally-w) (* 2.5 ew-killed)) BO-CHEESE-DEFLECT-NET-W) ; physics: 2.5x compound worker-kill credit
+                (< ally-army-val (* 1.15 (max 1.0 bel-enemy-army-val))))))) ; physics: < 1.15x army ratio cannot break defender
+
+  (define init-pb
+    (if cheese-deflected?
+        (begin
+          (set-macro-engine-state-bo-branched-reason! st 'cheese-deflected-followup)
+          (set-macro-engine-state-bo-handoff-active?! st #f)
+          (resolve-cheese-followup-pb prelim-pb race enemy-race))
+        prelim-pb))
+
   ;; 2. Evaluate declarative frontier & reactive branch transitions
   (define raw-front (evaluate-bo-step-front init-pb world scouts))
   (define next-pb (bo-front-result-active-playbook raw-front))
-  (define switched-pb? (not (eq? (bo-playbook-id next-pb) (bo-playbook-id init-pb))))
+  (define prev-pb-id (and (bo-playbook? cur-active-pb) (bo-playbook-id cur-active-pb)))
+  (define switched-pb?
+    (or override-released-cheese?
+        cheese-deflected?
+        (not (eq? (bo-playbook-id next-pb) (bo-playbook-id init-pb)))
+        (and prev-pb-id (not (eq? (bo-playbook-id next-pb) prev-pb-id)))))
   (when switched-pb?
     (set-macro-engine-state-bo-handoff-active?! st #f))
   (set-macro-engine-state-active-playbook! st next-pb)
   (when (bo-front-result-branched-reason raw-front)
     (set-macro-engine-state-bo-branched-reason! st (bo-front-result-branched-reason raw-front)))
 
-  ;; Latch handoff once reached on the active playbook (or when cold-starting fresh on a
-  ;; midgame snapshot >= 3:20 with >= 2 ready bases or >= 44 supply and no override playbook)
+  (define eff-branch-reason
+    (or (bo-front-result-branched-reason raw-front)
+        (macro-engine-state-bo-branched-reason st)))
+  (define cheese-followup-active?
+    (not (not (memq eff-branch-reason '(cheese-fallback-followup cheese-deflected-followup)))))
+  (define core-prereqs-ok?
+    (core-opening-prereqs-satisfied? race world))
+
+  ;; Latch handoff once reached on the active playbook (or cold midgame snapshot when core prereqs exist;
+  ;; Law E.3: NEVER skip opening BO on cheese recovery while core prerequisites are missing!)
   (define cold-midgame-snapshot?
     (and was-uninitialized?
          (not (macro-step-input-override-playbook input))
+         core-prereqs-ok?
          (>= frame 4480) ; pro-data: >= 3:20 cold-start midgame snapshot threshold
          (or (>= (bo-eval-world-ready-bases world) 2)
              (>= (bo-eval-world-supply-used world) 44)))) ; pro-data: >= 44 supply post-opening threshold
   (define cheese-recovery-handoff?
-    (and (eq? (or (bo-front-result-branched-reason raw-front)
-                  (macro-engine-state-bo-branched-reason st))
-              'cheese-fallback-followup)
-         (>= frame 7600))) ; pro-data: >= 5:39 post-cheese transition hands off to Stage 3/4/5 macro
+    (and cheese-followup-active?
+         core-prereqs-ok?
+         (>= frame BO-CHEESE-REC-HANDOFF-FR)))
   (define eff-handoff?
     (or (bo-front-result-handoff-active? raw-front)
         cold-midgame-snapshot?
@@ -598,7 +713,7 @@
         (and (not switched-pb?) (macro-engine-state-bo-handoff-active? st))))
   (set-macro-engine-state-bo-handoff-active?! st eff-handoff?)
 
-  ;; Acute home rush override if playbook lacks explicit reactive branch
+  ;; Acute home rush / multi-facility flood override if playbook lacks explicit reactive branch
   (define-values (home-val-34 _home-val-18 _home-sup-34 real-home-threat?)
     (fp-home-threat-values fp))
   (define under-home-pressure?
@@ -607,13 +722,33 @@
          (>= home-val-34 BO-HOME-THREAT-VAL-34)
          (> home-val-34
             (max 150.0 (* BO-BREACH-CONTESTED-RATIO (fp-ally-army-val fp)))))) ; physics: real multi-unit home threat exceeds defender floor
+  (define est-eb
+    (max 1
+         (owm-estimated-enemy-bases owm)
+         (owm-control-signals-confirmed-bases sig)
+         (if sum (opponent-world-summary-confirmed-bases sum) 1)))
+  (define bel-eprod
+    (max (owm-control-signals-production-facility-count sig)
+         (if sum (opponent-world-summary-production-facility-count sum) 0)))
+  (define enemy-flood-rush?
+    (and (>= frame BO-ALLIN-DETECT-MIN-FRAME)
+         (< (bo-eval-world-ready-bases world) 3)
+         (or (and (<= est-eb 1)
+                  (>= bel-eprod 3)) ; pro-data: >= 3 1-base production facilities after 115s = all-in
+             (and (= est-eb 2)
+                  (or (and (<= frame 3920) (>= bel-eprod 3)) ; pro-data: <= 2:55 2-base 3+ Rax/Gate rush
+                      (and (<= frame 5152) (>= bel-eprod 4)) ; pro-data: <= 3:50 2-base 4+ Rax/Gate flood
+                      (and (>= bel-eprod 4)
+                           (owm-control-signals-stopped-expanding? sig)))))
+         (< ally-army-val (* 1.15 (max 150.0 bel-enemy-army-val))))) ; physics: outnumbered vs enemy flood
   (define eff-forced-posture
     (or (bo-front-result-forced-posture raw-front)
         (cond
           [(bo-scout-signals-enemy-worker-rush? scouts) 'defend-worker-rush]
           [(or (bo-scout-signals-enemy-cannon-rush? scouts)
                (and (bo-scout-signals-enemy-early-pool? scouts) (< frame 4500)) ; pro-data: <= 3:20 early pool defense
-               under-home-pressure?)
+               under-home-pressure?
+               enemy-flood-rush?)
            'defend-rush]
           [else #f])))
 
@@ -654,6 +789,44 @@
            (<= fp-assigned-gas-harvesters 0)
            (<= (resource-ledger-g-rate-sec ledger) 1e-6))) ; physics: 0 gas miners & 0 G/s cannot fund missing vespene
 
+    ;; Law E.3: Prereq-First Followup Recovery (`#5171502` fix):
+    ;; When recovering from cheese with missing core prerequisites (`cybernetics-core`,
+    ;; `assimilator`, `warp-gate-research`, `barracks`, `orbital-command`, `spawning-pool`),
+    ;; commit/reserve those missing core items at `'T1-core` BEFORE any 400M `'expand` step!
+    (when (and cheese-followup-active? (not core-prereqs-ok?))
+      (define core-seq
+        (case race
+          [(Protoss) '(gateway cybernetics-core assimilator warp-gate-research)]
+          [(Terran)  '(supply-depot barracks orbital-command)]
+          [else      '(spawning-pool)]))
+      (for ([csym (in-list core-seq)])
+        (unless (tech-satisfied? csym rdy tot units r-upgs p-upgs 1)
+          (define-values (c-act _cmiss)
+            (resolve-prereq-chain csym rdy tot units r-upgs p-upgs))
+          (when c-act
+            (define cnode (lookup-sc2-tech-node c-act))
+            (when cnode
+              (define cslot (resolve-producer-slot-for-node ledger c-act))
+              (define creq
+                (ledger-request c-act
+                                'bo
+                                'T1-core
+                                (tech-node-action-kind cnode)
+                                (sc2-tech-node-min-cost cnode)
+                                (sc2-tech-node-gas-cost cnode)
+                                (sc2-tech-node-supply-cost cnode)
+                                cslot
+                                (tech-node-slot-duration-sec cnode)
+                                1
+                                #f
+                                'cheese-recovery-core-prereq))
+              (unless (ledger-try-commit! ledger creq)
+                (define gas-blocked?
+                  (and (> (sc2-tech-node-gas-cost cnode) (resource-ledger-avail-gas ledger))
+                       no-active-gas-harvesters?))
+                (unless gas-blocked?
+                  (ledger-reserve! ledger creq))))))))
+
     (let loop-steps ([steps (bo-front-result-frontier-steps front)]
                      [blocked-slots (make-hasheq)])
       (unless (null? steps)
@@ -662,14 +835,22 @@
         (define dirs (bo-step-directives step))
         (define par? (bo-step-directives-parallel? dirs))
 
+        ;; Skip greedy `'expand` steps during cheese recovery until core prerequisites are started!
+        (define skip-expand-before-core-prereqs?
+          (and cheese-followup-active?
+               (not core-prereqs-ok?)
+               (eq? (bo-step-kind step) 'expand)))
+
         ;; `w18-tac-3` guard: never escrow gas/barracks for an unproduced opening Reaper
-        ;; past 2:30 while under enemy attack or 1-base pressure!
+        ;; past 2:30 while under enemy attack, 1-base pressure, or mature 2+ base midgame!
         (define retire-late-reaper?
           (and (eq? raw-sym 'reaper)
                (>= frame BO-LATE-SCOUT-RETIRE-FRAME) ; pro-data: >= 2:30 opening Reaper window expired
                (or under-home-pressure?
                    (bo-scout-signals-enemy-1base-allin? scouts)
-                   (eq? eff-forced-posture 'defend-rush))))
+                   (eq? eff-forced-posture 'defend-rush)
+                   (>= (bo-eval-world-ready-bases world) 2)
+                   (>= frame 4480)))) ; pro-data: >= 3:20 or >= 2 ready bases retires unproduced opening Reaper
 
         ;; Under active home rush defense, yield greedy econ steps (`expand`, `orbital-command`,
         ;; `refinery`), and when contested/outnumbered inside 26t of our base (`contested-base-breach?`),
@@ -707,7 +888,7 @@
                (set-macro-engine-state-bo-handoff-active?! st #t)
                (loop-steps (cdr steps) blocked-slots))]
 
-          [skip-greedy-under-rush?
+          [(or skip-greedy-under-rush? skip-expand-before-core-prereqs?)
            (when (pair? (cdr steps))
              (loop-steps (cdr steps) blocked-slots))]
 

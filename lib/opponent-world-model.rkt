@@ -69,6 +69,8 @@
          owm-belief-telemetry-snapshot
          (struct-out owm-control-signals)
          owm-build-control-signals
+         owm-signals-enemy-air-share
+         owm-signals-capital-air-share
          owm-calibrated-upgrades
          owm-calibrated-unit-counts
          owm-tech-posterior-entropy
@@ -246,6 +248,10 @@
   (hash-set! ht 'kinematic-hits (make-hasheq))
   (hash-set! ht 'unupg-seen-frame (make-hasheq))
   (hash-set! ht 'tech-first-seen-frame (make-hasheq))
+  (hash-set! ht 'recent-destroyed-min 0.0) ; physics: initial rolling destroyed mineral envelope
+  (hash-set! ht 'recent-destroyed-gas 0.0) ; physics: initial rolling destroyed gas envelope
+  (hash-set! ht 'recent-destroyed-last-frame -1) ; physics: uninitialized frame sentinel
+  (hash-set! ht 'killed-unit-counts (make-hasheq))
   ht)
 
 (define owm-l86-ring-state-table (make-weak-hasheq))
@@ -528,6 +534,7 @@
    'hatchery 'Zerg 'lair 'Zerg 'hive 'Zerg 'extractor 'Zerg
    'spawning-pool 'Zerg 'roach-warren 'Zerg 'baneling-nest 'Zerg 'hydralisk-den 'Zerg 'lurker-den 'Zerg
    'spire 'Zerg 'greater-spire 'Zerg 'infestation-pit 'Zerg 'ultralisk-cavern 'Zerg
+   'nydus-network 'Zerg 'nydus-canal 'Zerg 'nydus-worm 'Zerg
    'spine-crawler 'Zerg 'spore-crawler 'Zerg))
 
 (define (unit-type-sym u)
@@ -577,6 +584,7 @@
     ;; every destroyed Zerg structure spawns death Broodlings in SC2!
     [(brood-lord broodlord greater-spire) '(spawning-pool lair infestation-pit hive spire greater-spire extractor)]
     [(swarm-host swarm-host-burrowed locust locust-mp locust-flying infestor) '(spawning-pool lair infestation-pit extractor)]
+    [(nydus-network nydus-canal nydus-worm) '(spawning-pool lair nydus-network extractor)]
     [(viper) '(spawning-pool lair infestation-pit hive extractor)]
     [(ultralisk ultralisk-cavern) '(spawning-pool lair infestation-pit hive ultralisk-cavern extractor)]
     [(marine) '(barracks)]
@@ -1001,9 +1009,29 @@
     (define prev (hash-ref tech-first-seen-ht sym #f))
     (when (or (not (exact-integer? prev)) (< f prev))
       (hash-set! tech-first-seen-ht sym f)))
+  (define killed-unit-counts-ht
+    (let ([h (hash-ref ring-st 'killed-unit-counts #f)])
+      (if (and (hash? h) (not (immutable? h)))
+          h
+          (let ([nh (make-hasheq)])
+            (hash-set! ring-st 'killed-unit-counts nh)
+            nh))))
+  (define prev-dest-f (hash-ref ring-st 'recent-destroyed-last-frame -1)) ; physics: prior step frame
+  (define dest-dt-sec
+    (if (and (>= prev-dest-f 0) (> frame prev-dest-f)) ; physics: nonnegative elapsed frame delta
+        (/ (exact->inexact (- frame prev-dest-f)) 22.4) ; physics: 22.4 Faster loops/sec
+        0.0)) ; physics: zero elapsed time
+  (define dest-decay-mult
+    (if (> dest-dt-sec 0.0) ; physics: exponential decay over elapsed time
+        (exp (- (/ dest-dt-sec 75.0))) ; physics: 75.0s rolling combat-loss decay time constant
+        1.0)) ; physics: identity decay at dt=0
+  (define cur-rec-dest-min
+    (* dest-decay-mult (exact->inexact (hash-ref ring-st 'recent-destroyed-min 0.0)))) ; physics: decayed mineral losses
+  (define cur-rec-dest-gas
+    (* dest-decay-mult (exact->inexact (hash-ref ring-st 'recent-destroyed-gas 0.0)))) ; physics: decayed vespene losses
   (define dead-tags-this-step (mutable-seteqv))
   (for ([dtag (in-list dead-tags-now)]
-        #:when (and (exact-integer? dtag) (> dtag 0)))
+        #:when (and (exact-integer? dtag) (> dtag 0))) ; physics: valid SC2 positive tag
     (set-add! dead-tags-this-step dtag)
     (unless (set-member? dead-tags dtag)
       (set-add! dead-tags dtag)
@@ -1011,15 +1039,22 @@
       (cond
         [(hash-has-key? known-units dtag)
          (define rec (hash-ref known-units dtag))
+         (define ut (tracked-enemy-unit-type rec))
          (hash-remove! known-units dtag)
          (hash-remove! raw-unit-types dtag)
          (set-opponent-world-model-confirmed-destroyed-min!
           owm (+ (opponent-world-model-confirmed-destroyed-min owm) (tracked-enemy-unit-min-cost rec)))
          (set-opponent-world-model-confirmed-destroyed-gas!
           owm (+ (opponent-world-model-confirmed-destroyed-gas owm) (tracked-enemy-unit-gas-cost rec)))
-         (when (hash-has-key? WORKER-SYM-SET (tracked-enemy-unit-type rec))
-           (set-opponent-world-model-workers-killed!
-            owm (add1 (opponent-world-model-workers-killed owm))))]
+         (cond
+           [(hash-has-key? WORKER-SYM-SET ut)
+            (set-opponent-world-model-workers-killed!
+             owm (add1 (opponent-world-model-workers-killed owm)))]
+           [(not (memq ut '(overlord overlord-transport dropperlord)))
+            (hash-update! killed-unit-counts-ht ut add1 0) ; physics: cumulative killed unit count by type
+            (unless (memq ut '(observer overseer))
+              (set! cur-rec-dest-min (+ cur-rec-dest-min (exact->inexact (tracked-enemy-unit-min-cost rec))))
+              (set! cur-rec-dest-gas (+ cur-rec-dest-gas (exact->inexact (tracked-enemy-unit-gas-cost rec)))))])]
         [(hash-has-key? known-bldgs dtag)
          (define rec (hash-ref known-bldgs dtag))
          (hash-remove! known-bldgs dtag)
@@ -1028,6 +1063,9 @@
           owm (+ (opponent-world-model-confirmed-destroyed-min owm) (tracked-enemy-bldg-min-cost rec)))
          (set-opponent-world-model-confirmed-destroyed-gas!
           owm (+ (opponent-world-model-confirmed-destroyed-gas owm) (tracked-enemy-bldg-gas-cost rec)))])))
+  (hash-set! ring-st 'recent-destroyed-min cur-rec-dest-min)
+  (hash-set! ring-st 'recent-destroyed-gas cur-rec-dest-gas)
+  (hash-set! ring-st 'recent-destroyed-last-frame frame)
 
   ;; Step B: Ingest currently observed enemy structures
   ;; L86D: Spatial dedup across SC2 Protobuf `Snapshot` tag-churn! Every time an enemy structure
@@ -2464,11 +2502,17 @@
   (define sunk-tech-gas (max obs-sunk-tech-gas baseline-tech-gas-conf))
   (define tot-sunk-tech-gas (max obs-sunk-tech-gas baseline-tech-gas-tot))
 
-  (define known-army-val (+ known-army-min (exact-round (* 1.5 known-army-gas))))
+  (define known-army-val (+ known-army-min (exact-round (* 1.5 known-army-gas)))) ; physics: 1.0*M + 1.5*G tactical value
   (define tot-destroyed-min (+ (opponent-world-model-confirmed-destroyed-min owm)
                                (opponent-world-model-expired-sunk-min owm)))
   (define tot-destroyed-gas (+ (opponent-world-model-confirmed-destroyed-gas owm)
                                (opponent-world-model-expired-sunk-gas owm)))
+  (define recent-destroyed-min-int (max 0 (exact-round cur-rec-dest-min))) ; physics: rolling 75s destroyed combat minerals
+  (define recent-destroyed-gas-int (max 0 (exact-round cur-rec-dest-gas))) ; physics: rolling 75s destroyed combat gas
+  (define recent-destroyed-val
+    (max 0 (exact-round (+ cur-rec-dest-min (* 1.5 cur-rec-dest-gas))))) ; physics: rolling 75s destroyed tactical value
+  (define recent-destroyed-unweighted
+    (max 0 (exact-round (+ cur-rec-dest-min cur-rec-dest-gas)))) ; physics: rolling 75s destroyed unweighted value
 
   ;; Track peak confirmed base count in `ring-st` (zero ABI change!): if the enemy previously had
   ;; more confirmed bases than now (`enemy-lost-expansion?`), WE destroyed their expansion -- they
@@ -2542,19 +2586,27 @@
           (define post-sat-bonus (if pure-unscouted-fog? 0.0 (* 5.5 (max 0.0 (- f-sec 480.0))))) ; pro-data: post-8:00 worker-saturation army spend
           (min (+ (if pure-unscouted-fog? 1950.0 1500.0) (* extra-cap extra-b))
                (+ base12-env (* (* extra-rate extra-b) (max 0.0 (- f-sec 220.0))) post-sat-bonus))]))) ; pro-data: 3+ base standing-army mineral envelope
+  (define eff-env-destroyed-min
+    (if (= eff-bases-clamped 1) ; physics: 1-base vs multi-base destroyed-army conservation
+        (max tot-destroyed-min recent-destroyed-min-int)
+        recent-destroyed-min-int))
+  (define eff-env-destroyed-gas
+    (if (= eff-bases-clamped 1) ; physics: 1-base vs multi-base destroyed-gas conservation
+        (max tot-destroyed-gas recent-destroyed-gas-int)
+        recent-destroyed-gas-int))
   (define unaccounted-min
     (let ([unseen-min-cap
-           (if (= eff-bases-clamped 1)
-               (max 0 (- (exact-round standing-army-min-envelope) known-army-min tot-destroyed-min))
-               (max 0 (- (exact-round standing-army-min-envelope) known-army-min)))])
+           (max 0 (- (exact-round standing-army-min-envelope) ; physics: nonnegative unseen mineral envelope
+                     known-army-min
+                     eff-env-destroyed-min))])
       (min raw-unaccounted-min unseen-min-cap)))
   (define unaccounted-gas
-    (max 0 (- cum-gas (+ sunk-tech-gas known-army-gas known-support-gas tot-destroyed-gas transient-bank-gas))))
+    (max 0 (- cum-gas (+ sunk-tech-gas known-army-gas known-support-gas tot-destroyed-gas transient-bank-gas)))) ; physics: nonnegative unaccounted gas
   ;; Conserved total unaccounted gas (including baseline unobserved gas workers) used ONLY for
-  ;; army-value conservation -- `unaccounted-gas` above remains strictly anchored to confirmed/implied geysers!
+  ;; army-value conservation; `unaccounted-gas` above remains strictly anchored to confirmed/implied geysers!
   (define raw-unaccounted-tot-gas
     (max unaccounted-gas
-         (max 0 (- total-est-gas (+ tot-sunk-tech-gas known-army-gas known-support-gas tot-destroyed-gas transient-bank-gas)))))
+         (max 0 (- total-est-gas (+ tot-sunk-tech-gas known-army-gas known-support-gas tot-destroyed-gas transient-bank-gas))))) ; physics: nonnegative total gas
   (define standing-unobs-gas-envelope
     (* lost-exp-scale
        (cond
@@ -2562,22 +2614,23 @@
           (min 500.0 (* 2.6 (max 0.0 (- f-sec 85.0))))] ; pro-data: 1-base unobserved gas army envelope
          [(= eff-bases-clamped 2)
           (if (or pure-unscouted-fog? stopped-expanding-strong?)
-              (min 950.0 (* 3.4 (max 0.0 (- f-sec 110.0))))
+              (min 950.0 (* 3.4 (max 0.0 (- f-sec 110.0)))) ; pro-data: 2-base fog/all-in gas army envelope
               (min 780.0 (* 2.9 (max 0.0 (- f-sec 110.0)))))] ; pro-data: observed vs fog 2-base unobserved gas army envelope
          [else
-          (define extra-b (min 4.0 (exact->inexact (- eff-bases-clamped 2))))
+          (define extra-b (min 4.0 (exact->inexact (- eff-bases-clamped 2)))) ; pro-data: extra bases above 2
           (if pure-unscouted-fog?
               (min (+ 950.0 (* 650.0 extra-b)) ; pro-data: pure-fog 3+ base unobserved gas ceiling
-                   (* (+ 3.4 (* 2.2 extra-b)) (max 0.0 (- f-sec 140.0))))
+                   (* (+ 3.4 (* 2.2 extra-b)) (max 0.0 (- f-sec 140.0)))) ; pro-data: pure-fog 3+ base gas ramp
               (min (+ 780.0 (* 550.0 extra-b)) ; pro-data: observed 3+ base unobserved gas ceiling
                    (* (+ 2.9 (* 1.9 extra-b)) (max 0.0 (- f-sec 140.0)))))]))) ; pro-data: 3+ base gas ramp
   (define unaccounted-tot-gas
     (let ([unseen-gas-cap
-           (max unaccounted-gas
-                (if (= eff-bases-clamped 1)
-                    (max 0 (- (exact-round standing-unobs-gas-envelope) known-army-gas tot-destroyed-gas))
-                    (max 0 (- (exact-round standing-unobs-gas-envelope) known-army-gas))))])
-      (min raw-unaccounted-tot-gas unseen-gas-cap)))
+           (max 0 (- (exact-round standing-unobs-gas-envelope) ; physics: nonnegative unseen gas envelope
+                     known-army-gas
+                     eff-env-destroyed-gas))])
+      (min raw-unaccounted-tot-gas
+           (max (max 0 (- unaccounted-gas recent-destroyed-gas-int)) ; physics: deduct rolling destroyed gas
+                unseen-gas-cap))))
 
   ;; Rational-Opponent Threat Weighting (post macro-overhead deduction):
   ;;   - Corroborated `stopped-expanding-strong?`: 85% of unaccounted M/G is Army!
@@ -2589,27 +2642,27 @@
       [stopped-expanding-strong? 0.85] ; pro-data: corroborated stopped-expanding army attribution
       [pure-unscouted-fog? 0.68] ; pro-data: pure unscouted 0-known fog threat attribution
       [stopped-expanding? 0.65] ; pro-data: uncorroborated single-signal expansion check
-      [else 0.65]))
+      [else 0.65])) ; pro-data: standard macro army attribution
 
-  ;; Also respect production-facility floor: `k` observed production structures past 3:30 imply active army output!
+  ;; Respect production-facility floor minus rolling 75s combat losses so freshly wiped armies do not resurrect
   (define prod-implied-army-val
     (if (>= frame 4480) ; pro-data: 3:20 active production output floor
-        (* 275 (max 0 (- prod-bldg-cnt 1)))
-        0))
+        (max 0 (- (* 275 (max 0 (- prod-bldg-cnt 1))) recent-destroyed-val)) ; physics: net surviving facility output
+        0)) ; physics: zero pre-3:20 floor
 
   ;; 1) Conservation-based unseen army value (`0.87` factor reflects ~12.5M/supply provider cost for unseen army,
   ;;    and unweighted `1.0x` on unobserved gas calibrated for SC2 Faster `0.87 G/w-s` collection rate)
   (define conservation-unseen-val
     (exact-round (* unseen-threat-weight
-                    (+ (* 0.87 unaccounted-min)
-                       (* 1.0 unaccounted-tot-gas)))))
+                    (+ (* 0.87 unaccounted-min) ; physics: net of supply-provider mineral overhead
+                       (* 1.0 unaccounted-tot-gas))))) ; physics: 1.0x conserved gas weight
 
   ;; 2) Physical production-throughput & rolling standing-army window cap:
   ;;    Caps TOTAL standing army (`known + unseen`) by economy-funded & corroborated production capacity
-  ;;    over the rolling window, subtracting `known-army-val` so visible units are NEVER double-counted
-  ;;    with an identical phantom invisible army in fog!
-  (define combat-onset-sec (if stopped-expanding-strong? 55.0 68.0))
-  (define t-combat (max 0.0 (- f-sec combat-onset-sec)))
+  ;;    over the rolling window, subtracting `known-army-val` and rolling `recent-destroyed-val` (`tau = 75s`)
+  ;;    across all base counts so dead units never instantly refill as phantom unseen fog army!
+  (define combat-onset-sec (if stopped-expanding-strong? 55.0 68.0)) ; pro-data: earliest combat unit completion
+  (define t-combat (max 0.0 (- f-sec combat-onset-sec))) ; physics: elapsed combat production window
   (define eff-prod-bases
     (if stopped-expanding?
         confirmed-bases
@@ -2620,23 +2673,23 @@
       [(= eff-prod-bases 2)  145.0] ; pro-data: 2-base standing-army saturation horizon
       [else                  175.0])) ; pro-data: 3+ base standing-army saturation horizon
   (define eff-prod-window-sec
-    (if (<= t-combat 110.0)
-        (* 0.5 (/ (* t-combat t-combat) 110.0))
-        (min prod-window-max-sec (+ 55.0 (- t-combat 110.0)))))
+    (if (<= t-combat 110.0) ; pro-data: 110s quadratic production ramp horizon
+        (* 0.5 (/ (* t-combat t-combat) 110.0)) ; physics: quadratic ramp integral
+        (min prod-window-max-sec (+ 55.0 (- t-combat 110.0))))) ; physics: linear steady-state window
   (define econ-funded-army-rate-cap
     (cond
-      [(<= eff-prod-bases 1)
+      [(<= eff-prod-bases 1) ; physics: 1-base economy cap
        (if stopped-expanding-strong? 11.0 9.5)] ; pro-data: 1-base net army spend rate/sec
-      [(= eff-prod-bases 2)
+      [(= eff-prod-bases 2) ; physics: 2-base economy cap
        (if stopped-expanding-strong? 15.0 13.0)] ; pro-data: 2-base net army spend rate/sec
       [else
-       (* (if stopped-expanding-strong? 1.12 1.0)
+       (* (if stopped-expanding-strong? 1.12 1.0) ; pro-data: stopped-expanding rate multiplier
           (+ 13.0 (* 7.5 (min 3.5 (exact->inexact (- eff-prod-bases 2))))))])) ; physics: 3+ base net army spend rate/sec
   ;; When enemy main/production is scouted (non-Zerg) and no unscouted bases are ambiguous,
   ;; also bound rate by corroborated observed production infrastructure headroom.
   (define corroborated-prod-rate-cap
     (if (and scouted-enemy-main?
-             (> prod-bldg-cnt 0)
+             (> prod-bldg-cnt 0) ; physics: observed >= 1 production structure
              (not (eq? erace 'Zerg))
              (not unscouted-expansion-ambiguity?))
         (min econ-funded-army-rate-cap
@@ -2644,13 +2697,13 @@
         econ-funded-army-rate-cap))
   (define prod-rate-per-sec
     (min corroborated-prod-rate-cap
-         (max (* 4.5 (exact->inexact prod-bldg-cnt))
-              (* (if stopped-expanding-strong? 1.15 1.0)
-                 (+ 9.5 (* 5.5 (min 3.5 (exact->inexact (max 0 (- eff-prod-bases 1))))))))))
+         (max (* 4.5 (exact->inexact prod-bldg-cnt)) ; physics: per-building production throughput
+              (* (if stopped-expanding-strong? 1.15 1.0) ; pro-data: all-in production focus
+                 (+ 9.5 (* 5.5 (min 3.5 (exact->inexact (max 0 (- eff-prod-bases 1)))))))))) ; physics: per-base army rate
   (define prod-window-cap-val
     (exact-round (* prod-rate-per-sec eff-prod-window-sec)))
   (define unseen-prod-headroom-val
-    (max 0 (- prod-window-cap-val known-army-val)))
+    (max 0 (- prod-window-cap-val known-army-val recent-destroyed-val))) ; physics: rolling capacity minus alive and recently destroyed army
 
   ;; 3) Physical supply-cap headroom (`200 - est-workers` max total army supply)
   (define max-army-sup (max known-army-sup (max 0 (- 200 est-workers))))
@@ -2969,52 +3022,59 @@
           0.0))
     (hash-set! recent-comp-ht ut (cons (max (exact->inexact cnt) prev-decayed) frame)))
 
-  ;; Econ-scaled production facility counts (Zerg uses `estimated-enemy-bases`; T/P scale past 3:30)
+  ;; Econ-scaled + unit-birth-rate lower-bounded production facility counts
   (define prod-counts-ht
     (compute-owm-prod-counts known-bldgs implied-set destroyed-tech erace estimated-enemy-bases
                              #:frame frame
                              #:stopped-expanding? stopped-expanding?
                              #:early-worker-rush? early-worker-rush-active?
                              #:unit-counts raw-combat-unit-counts-ht
+                             #:known-unit-counts known-unit-counts-mut
+                             #:killed-unit-counts killed-unit-counts-ht
                              #:recent-comp recent-comp-ht))
 
-  ;; L87B Calibration 5: Unweighted (`1.0*M + 1.0*G`) `believed-army-val` matching SC2 ActiveForces,
-  ;; deducting unseen inferred production surplus and trimming Zerg unscouted-ambiguity over-bias.
+  ;; Unweighted (`1.0*M + 1.0*G`) `believed-army-val` matching SC2 ActiveForces,
+  ;; deducting unseen inferred production surplus and rolling destroyed combat value.
   (define known-army-unweighted (+ known-army-min known-army-gas))
   (define-values (inferred-prod-tot-min inferred-prod-tot-gas)
     (for/fold ([pm 0] [pg 0])
               ([(psym cnt) (in-hash prod-counts-ht)]
                #:unless (memq psym '(hatchery lair hive)))
-      (values (+ pm (* cnt (max 0 (sc2-min-cost psym))))
-              (+ pg (* cnt (max 0 (sc2-gas-cost psym)))))))
-  (define inferred-extra-prod-min (max 0 (- inferred-prod-tot-min sunk-tech-min)))
-  (define inferred-extra-prod-gas (max 0 (- inferred-prod-tot-gas tot-sunk-tech-gas)))
-  (define unseen-min-unweighted (max 0 (- unaccounted-min inferred-extra-prod-min)))
-  (define unseen-gas-unweighted (max 0 (- unaccounted-tot-gas inferred-extra-prod-gas)))
+      (values (+ pm (* cnt (max 0 (sc2-min-cost psym)))) ; physics: inferred production mineral cost
+              (+ pg (* cnt (max 0 (sc2-gas-cost psym))))))) ; physics: inferred production gas cost
+  (define inferred-extra-prod-min (max 0 (- inferred-prod-tot-min sunk-tech-min))) ; physics: extra inferred prod minerals
+  (define inferred-extra-prod-gas (max 0 (- inferred-prod-tot-gas tot-sunk-tech-gas))) ; physics: extra inferred prod gas
+  (define unseen-min-unweighted (max 0 (- unaccounted-min inferred-extra-prod-min))) ; physics: net unseen minerals
+  (define unseen-gas-unweighted (max 0 (- unaccounted-tot-gas inferred-extra-prod-gas))) ; physics: net unseen gas
   (define u-wt-unweighted
     (cond
       [(< frame 1568) 0.25] ; pro-data: opening noise < 1:10
       [stopped-expanding-strong? 0.65] ; pro-data: corroborated all-in unweighted attribution
-      [(eq? erace 'Zerg) 0.44]
-      [stopped-expanding? 0.48]
-      [unscouted-expansion-ambiguity? 0.48]
-      [else 0.46]))
+      [(eq? erace 'Zerg) 0.44] ; pro-data: Zerg unweighted army attribution
+      [stopped-expanding? 0.48] ; pro-data: stopped-expanding unweighted attribution
+      [unscouted-expansion-ambiguity? 0.48] ; pro-data: unscouted-ambiguity unweighted attribution
+      [else 0.46])) ; pro-data: standard macro unweighted attribution
   (define cons-unseen-unweighted
     (exact-round (* u-wt-unweighted
-                    (+ (* 0.85 (exact->inexact unseen-min-unweighted))
+                    (+ (* 0.85 (exact->inexact unseen-min-unweighted)) ; physics: net of supply mineral overhead
                        (exact->inexact unseen-gas-unweighted)))))
   (define prod-window-cap-unweighted
-    (max 0 (- (exact-round (* 0.85 (exact->inexact prod-window-cap-val)))
-              known-army-unweighted)))
+    (max 0 (- (exact-round (* 0.85 (exact->inexact prod-window-cap-val))) ; physics: unweighted production window ceiling
+              known-army-unweighted
+              recent-destroyed-unweighted)))
   (define sup-headroom-unweighted
-    (* (max 0 (- max-army-sup known-army-sup)) 80))
+    (* (max 0 (- max-army-sup known-army-sup)) 80)) ; physics: 80 unweighted resources per supply headroom
   (define unseen-army-unweighted
     (min cons-unseen-unweighted prod-window-cap-unweighted sup-headroom-unweighted))
   (define believed-army-val-unweighted
     (min believed-total-army-val
          (+ known-army-unweighted unseen-army-unweighted)))
 
-  ;; L87B Calibration 6: Baseline Zerg Queens + fog-retained econ-proportional unit count projection
+  ;; Baseline Zerg Queens (lifted for mass-Queen / multi-off-pad-Hatchery openings) + fog-retained unit projection
+  (define off-pad-hatcheries
+    (if (eq? erace 'Zerg)
+        (max 0 (- (length th-bldgs) confirmed-bases)) ; physics: non-canonical macro or forward Hatcheries
+        0)) ; physics: non-Zerg has 0 Hatcheries
   (define combat-unit-counts-ht
     (compute-owm-projected-units raw-combat-unit-counts-ht
                                  recent-comp-ht
@@ -3022,7 +3082,9 @@
                                  frame
                                  estimated-enemy-bases
                                  believed-army-val-unweighted
-                                 early-worker-rush-active?))
+                                 early-worker-rush-active?
+                                 #:off-pad-hatcheries off-pad-hatcheries
+                                 #:unaccounted-gas unaccounted-gas))
 
   ;; L87B Calibration 4 + L87C Track 1: Observed + evidence-backed canonical upgrades
   (define owm-upgrades-list
@@ -3112,28 +3174,37 @@
   (for/sum ([u (in-list syms)])
     (recent-or-cur-unit-cnt u raw-ht recent-ht frame)))
 
-;; Merge spatially-deduped `known-bldgs` + tech-implied minimum `>= 1` + econ-scaled
-;; production facility floor (`estimated-bases` for Zerg; T/P macro scaling past 3:30).
+;; Merge spatially-deduped `known-bldgs` + tech-implied minimum `>= 1` + unit-birth-rate
+;; conservation lower bound + econ-scaled production facility floor across all 3 races.
 (define (compute-owm-prod-counts known-bldgs implied-set destroyed-tech erace est-bases
                                  #:frame [frame 0]
                                  #:stopped-expanding? [stopped-expanding? #f]
                                  #:early-worker-rush? [early-worker-rush? #f]
                                  #:unit-counts [unit-counts (hasheq)]
+                                 #:known-unit-counts [known-unit-counts #f]
+                                 #:killed-unit-counts [killed-unit-counts #f]
                                  #:recent-comp [recent-comp #f])
   (define non-zerg-clusters (make-hasheq)) ; psym -> list of (cons x y)
   (define zerg-th-clusters '())            ; list of (vector x y tier sym)
+  (define obs-rax-reactors 0)
+  (define obs-fac-reactors 0)
+  (define obs-sp-reactors 0)
   (for ([rec (in-hash-values known-bldgs)])
-    (define psym (canonical-prod-facility-sym (tracked-enemy-bldg-canon-type rec)))
+    (define ct (tracked-enemy-bldg-canon-type rec))
+    (when (eq? ct 'barracks-reactor) (set! obs-rax-reactors (add1 obs-rax-reactors)))
+    (when (eq? ct 'factory-reactor) (set! obs-fac-reactors (add1 obs-fac-reactors)))
+    (when (eq? ct 'starport-reactor) (set! obs-sp-reactors (add1 obs-sp-reactors)))
+    (define psym (canonical-prod-facility-sym ct))
     (when psym
       (define bx (tracked-enemy-bldg-x rec))
       (define by (tracked-enemy-bldg-y rec))
       (define ztier (zerg-th-prod-tier psym))
-      (if (> ztier 0)
+      (if (> ztier 0) ; physics: Zerg TownHall tier > 0
           (let ([matched? #f])
             (set! zerg-th-clusters
                   (for/list ([cl (in-list zerg-th-clusters)])
                     (if (and (not matched?)
-                             (<= (dist2 bx by (vector-ref cl 0) (vector-ref cl 1)) 16.0))
+                             (<= (dist2 bx by (vector-ref cl 0) (vector-ref cl 1)) 16.0)) ; physics: 4.0t^2 same-base morph dedup
                         (begin
                           (set! matched? #t)
                           (if (> ztier (vector-ref cl 2))
@@ -3144,7 +3215,7 @@
               (set! zerg-th-clusters (cons (vector bx by ztier psym) zerg-th-clusters))))
           (let ([pts (hash-ref non-zerg-clusters psym '())])
             (unless (for/or ([pt (in-list pts)])
-                      (<= (dist2 bx by (car pt) (cdr pt)) 6.25))
+                      (<= (dist2 bx by (car pt) (cdr pt)) 6.25)) ; physics: 2.5t^2 non-Zerg 3x3 structure dedup
               (hash-set! non-zerg-clusters psym (cons (cons bx by) pts)))))))
   (define prod-mut (make-hasheq))
   (for ([(psym pts) (in-hash non-zerg-clusters)])
@@ -3160,8 +3231,25 @@
       (cond
         [(and (eq? psym 'lair) (> (hash-ref prod-mut 'hive 0) 0)) (void)]
         [(= (hash-ref prod-mut psym 0) 0)
-         (hash-set! prod-mut psym 1)])))
-  ;; L87B Calibration 3: Econ-scaled production floors across all 3 races!
+         (hash-set! prod-mut psym 1)]))) ; physics: >= 1 facility required by tech DAG
+
+  ;; Cumulative unit-birth count `max(recent_peak, cur_alive + confirmed_killed)` for Little's Law facility bound
+  (define (born-count syms)
+    (for/sum ([u (in-list syms)])
+      (define cur-c
+        (max (if (hash? unit-counts) (hash-ref unit-counts u 0) 0)
+             (if (hash? known-unit-counts) (hash-ref known-unit-counts u 0) 0)))
+      (define killed-c (if (hash? killed-unit-counts) (hash-ref killed-unit-counts u 0) 0))
+      (define rec-c (recent-or-cur-unit-cnt u unit-counts recent-comp frame))
+      (max rec-c (+ cur-c killed-c))))
+  (define (clade-slot-load syms build-f reactor-mult earliest-ready-f)
+    (define n (born-count syms))
+    (if (<= n 0) ; physics: zero observed births contribute 0 load
+        0.0
+        (let ([win-f (max 716.0 (exact->inexact (- frame earliest-ready-f)))]) ; physics: >= 716f (32.0s) minimum window
+          (/ (* (exact->inexact n) (exact->inexact build-f))
+             (* reactor-mult win-f)))))
+
   (define eb (max 1 est-bases))
   (case erace
     [(Zerg)
@@ -3172,63 +3260,123 @@
      (when (< z-th-cnt eb)
        (hash-update! prod-mut 'hatchery (lambda (c) (+ c (- eb z-th-cnt))) 0))]
     [(Terran)
-     (when (and (>= frame 4704) (not early-worker-rush?)) ; >= 3:30
-       (define bio-cnt (sum-recent-or-cur '(marine marauder reaper ghost) unit-counts recent-comp frame))
-       (define mech-cnt (sum-recent-or-cur '(hellion hellbat widow-mine cyclone siege-tank thor) unit-counts recent-comp frame))
-       (define air-cnt (sum-recent-or-cur '(medivac viking-fighter viking liberator banshee raven battlecruiser) unit-counts recent-comp frame))
-       (define cur-rax (hash-ref prod-mut 'barracks 0))
-       (define cur-fac (hash-ref prod-mut 'factory 0))
-       (define cur-sp (hash-ref prod-mut 'starport 0))
-       ;; Primary Barracks scaling (conservative so pure mech isn't over-estimated)
-       (when (or (> cur-rax 0) (> bio-cnt 0) (>= frame 5376))
-         (define rax-floor
-           (cond
-             [(>= frame 10752) (min 6 (max 2 (if (>= bio-cnt 10) (+ eb 1) eb)))]
-             [(>= frame 8064) (min 5 (max 2 (if (>= bio-cnt 8) (+ eb 1) eb)))]
-             [(or stopped-expanding? (>= eb 2)) 2]
-             [else 1]))
-         (when (< cur-rax rax-floor)
-           (hash-set! prod-mut 'barracks rax-floor)))
-       ;; Factory scaling once mech/starport seen or midgame >= 4:30 on >= 2 bases
-       (when (or (> cur-fac 0) (> mech-cnt 0) (> cur-sp 0) (> air-cnt 0)
-                 (and (>= frame 6048) (>= eb 2)))
-         (define fac-floor
-           (cond
-             [(and (>= frame 10752) (>= eb 3) (>= mech-cnt 6)) 3]
-             [(and (>= frame 8064) (>= eb 3) (>= mech-cnt 3)) 2]
-             [else 1]))
-         (when (< cur-fac fac-floor)
-           (hash-set! prod-mut 'factory fac-floor)))
-       ;; Starport scaling once air seen or midgame >= 5:00 on >= 2 bases
-       (when (or (> cur-sp 0) (> air-cnt 0)
-                 (and (>= frame 6720) (>= eb 2)))
-         (define sp-floor
-           (if (and (>= frame 8960) (>= eb 3) (>= air-cnt 4)) 2 1))
-         (when (< cur-sp sp-floor)
-           (hash-set! prod-mut 'starport sp-floor))))]
+     (when (and (>= frame 1456) (not early-worker-rush?)) ; physics: >= 65.0s earliest Barracks completion
+       ;; General unit-birth-rate facility lower bound across all base counts (`eb >= 1`)
+       (define reaper-rmult (if (> obs-rax-reactors 0) 1.65 1.0)) ; physics: naked Rax Reaper unless Reactor seen
+       (define rax-birth-lb
+         (min 10 ; pro-data: 10-Barracks upper sanity clamp
+              (exact-ceiling
+               (+ (clade-slot-load '(marine) 403 1.75 1456) ; physics: 18s Marine @ 1.75 Reactor factor from 65s
+                  (clade-slot-load '(reaper) 717 reaper-rmult 1456) ; physics: 32s Reaper from 65s
+                  (clade-slot-load '(marauder) 470 1.0 1850) ; physics: 21s TechLab Marauder from 82.5s
+                  (clade-slot-load '(ghost) 640 1.0 3360))))) ; physics: 28.6s TechLab Ghost from 150s
+       (define fac-birth-lb
+         (min 6 ; pro-data: 6-Factory upper sanity clamp
+              (exact-ceiling
+               (+ (clade-slot-load '(hellion hellbat widow-mine widow-mine-burrowed)
+                                   470 (if (> obs-fac-reactors 0) 1.85 1.65) 2419) ; physics: 21s Factory unit from 108s
+                  (clade-slot-load '(cyclone siege-tank siege-tank-sieged) 717 1.0 2822) ; physics: 32s TechLab mech from 126s
+                  (clade-slot-load '(thor thor-ap) 963 1.0 3808))))) ; physics: 43s Thor from 170s
+       (define sp-birth-lb
+         (min 6 ; pro-data: 6-Starport upper sanity clamp
+              (exact-ceiling
+               (+ (clade-slot-load '(viking viking-fighter viking-assault medivac)
+                                   672 (if (> obs-sp-reactors 0) 1.85 1.65) 3382) ; physics: 30s Starport unit from 151s
+                  (clade-slot-load '(liberator liberator-ag) 963 1.50 3382) ; physics: 43s Liberator from 151s
+                  (clade-slot-load '(raven) 768 1.0 3785) ; physics: 34.3s TechLab Raven from 169s
+                  (clade-slot-load '(banshee) 963 1.0 3785) ; physics: 43s TechLab Banshee from 169s
+                  (clade-slot-load '(battlecruiser) 1434 1.0 4480))))) ; physics: 64s Battlecruiser from 200s
+       (when (> rax-birth-lb (hash-ref prod-mut 'barracks 0))
+         (hash-set! prod-mut 'barracks rax-birth-lb))
+       (when (> fac-birth-lb (hash-ref prod-mut 'factory 0))
+         (hash-set! prod-mut 'factory fac-birth-lb))
+       (when (> sp-birth-lb (hash-ref prod-mut 'starport 0))
+         (hash-set! prod-mut 'starport sp-birth-lb))
+       (when (>= frame 4704) ; pro-data: >= 3:30 midgame economy-scaled production floor
+         (define bio-cnt (sum-recent-or-cur '(marine marauder reaper ghost) unit-counts recent-comp frame))
+         (define mech-cnt (sum-recent-or-cur '(hellion hellbat widow-mine cyclone siege-tank thor) unit-counts recent-comp frame))
+         (define air-cnt (sum-recent-or-cur '(medivac viking-fighter viking liberator banshee raven battlecruiser) unit-counts recent-comp frame))
+         (define cur-rax (hash-ref prod-mut 'barracks 0))
+         (define cur-fac (hash-ref prod-mut 'factory 0))
+         (define cur-sp (hash-ref prod-mut 'starport 0))
+         (when (or (> cur-rax 0) (> bio-cnt 0) (>= frame 5376)) ; pro-data: >= 4:00 baseline Barracks
+           (define rax-floor
+             (cond
+               [(>= frame 10752) (min 6 (max 2 (if (>= bio-cnt 10) (+ eb 1) eb)))] ; pro-data: >= 8:00 Rax per base
+               [(>= frame 8064) (min 5 (max 2 (if (>= bio-cnt 8) (+ eb 1) eb)))] ; pro-data: >= 6:00 Rax per base
+               [(or stopped-expanding? (>= eb 2)) 2] ; pro-data: 2-base / all-in 2-Rax floor
+               [else 1])) ; physics: 1-Rax minimum
+           (when (< cur-rax rax-floor)
+             (hash-set! prod-mut 'barracks rax-floor)))
+         (when (or (> cur-fac 0) (> mech-cnt 0) (> cur-sp 0) (> air-cnt 0)
+                   (and (>= frame 6048) (>= eb 2))) ; pro-data: >= 4:30 2-base Factory timing
+           (define fac-floor
+             (cond
+               [(and (>= frame 10752) (>= eb 2) (>= mech-cnt 6)) 3] ; pro-data: >= 8:00 heavy mech 3-Factory floor
+               [(and (>= frame 8064) (>= eb 2) (>= mech-cnt 4)) 2] ; pro-data: >= 6:00 mech 2-Factory floor
+               [else 1])) ; physics: 1-Factory minimum
+           (when (< cur-fac fac-floor)
+             (hash-set! prod-mut 'factory fac-floor)))
+         (when (or (> cur-sp 0) (> air-cnt 0)
+                   (and (>= frame 6720) (>= eb 2))) ; pro-data: >= 5:00 2-base Starport timing
+           (define sp-floor
+             (if (and (>= frame 7392) (>= eb 2) (>= air-cnt 4)) 2 1)) ; pro-data: >= 5:30 multi-air 2-Starport floor
+           (when (< cur-sp sp-floor)
+             (hash-set! prod-mut 'starport sp-floor)))))]
     [(Protoss)
-     (when (and (>= frame 4704) (not early-worker-rush?)) ; >= 3:30
-       (define gw-cnt (sum-recent-or-cur '(zealot stalker sentry adept high-templar dark-templar archon) unit-counts recent-comp frame))
-       (define robo-cnt (sum-recent-or-cur '(immortal colossus disruptor warp-prism observer) unit-counts recent-comp frame))
-       (define sg-cnt (sum-recent-or-cur '(phoenix void-ray oracle tempest carrier mothership) unit-counts recent-comp frame))
-       (define cur-gw (hash-ref prod-mut 'gateway 0))
-       (define cur-robo (hash-ref prod-mut 'robotics-facility 0))
-       (define cur-sg (hash-ref prod-mut 'stargate 0))
-       (when (or (> cur-gw 0) (> gw-cnt 0) (>= frame 5376))
-         (define gw-floor
-           (min 8
-                (cond
-                  [(>= eb 4) (+ eb 2)]
-                  [(>= eb 3) (if (>= frame 8064) 4 3)]
-                  [(>= eb 2) (if (>= frame 7392) 3 2)]
-                  [stopped-expanding? 2]
-                  [else 1])))
-         (when (< cur-gw gw-floor)
-           (hash-set! prod-mut 'gateway gw-floor)))
-       (when (and (>= cur-robo 1) (>= eb 3) (>= frame 9408) (>= robo-cnt 4) (< cur-robo 2))
-         (hash-set! prod-mut 'robotics-facility 2))
-       (when (and (>= cur-sg 1) (>= eb 3) (>= frame 9408) (>= sg-cnt 4) (< cur-sg 2))
-         (hash-set! prod-mut 'stargate 2)))]
+     (when (and (>= frame 1456) (not early-worker-rush?)) ; physics: >= 65.0s earliest Gateway completion
+       (define gw-birth-lb
+         (min 10 ; pro-data: 10-Gateway upper sanity clamp
+              (exact-ceiling
+               (+ (clade-slot-load '(zealot) 560 1.10 1456) ; physics: 25s Zealot/WG cycle @ 1.10 Chrono factor from 65s
+                  (clade-slot-load '(stalker adept sentry) 560 1.10 2195) ; physics: 25s Cyber unit cycle from 98s
+                  (clade-slot-load '(high-templar dark-templar) 717 1.10 3696) ; physics: 32s Templar from 165s
+                  (clade-slot-load '(archon) 1434 1.10 3696))))) ; physics: 2x Templar per Archon from 165s
+       (define robo-birth-lb
+         (min 5 ; pro-data: 5-Robo upper sanity clamp
+              (exact-ceiling
+               (+ (clade-slot-load '(observer) 470 1.10 3024) ; physics: 21s Observer from 135s
+                  (clade-slot-load '(warp-prism warp-prism-phasing) 806 1.10 3024) ; physics: 36s Prism from 135s
+                  (clade-slot-load '(immortal) 874 1.10 3024) ; physics: 39s Immortal from 135s
+                  (clade-slot-load '(disruptor) 806 1.10 4032) ; physics: 36s Disruptor from 180s
+                  (clade-slot-load '(colossus) 1210 1.10 4032))))) ; physics: 54s Colossus from 180s
+       (define sg-birth-lb
+         (min 6 ; pro-data: 6-Stargate upper sanity clamp
+              (exact-ceiling
+               (+ (clade-slot-load '(phoenix) 560 1.10 2912) ; physics: 25s Phoenix from 130s
+                  (clade-slot-load '(oracle) 829 1.10 2912) ; physics: 37s Oracle from 130s
+                  (clade-slot-load '(void-ray voidray) 963 1.10 2912) ; physics: 43s Void Ray from 130s
+                  (clade-slot-load '(tempest) 963 1.10 3987) ; physics: 43s Tempest from 178s
+                  (clade-slot-load '(carrier) 1434 1.10 3987) ; physics: 64s Carrier from 178s
+                  (clade-slot-load '(mothership) 1770 1.10 3987))))) ; physics: 79s Mothership from 178s
+       (when (> gw-birth-lb (hash-ref prod-mut 'gateway 0))
+         (hash-set! prod-mut 'gateway gw-birth-lb))
+       (when (> robo-birth-lb (hash-ref prod-mut 'robotics-facility 0))
+         (hash-set! prod-mut 'robotics-facility robo-birth-lb))
+       (when (> sg-birth-lb (hash-ref prod-mut 'stargate 0))
+         (hash-set! prod-mut 'stargate sg-birth-lb))
+       (when (>= frame 4704) ; pro-data: >= 3:30 midgame economy-scaled production floor
+         (define gw-cnt (sum-recent-or-cur '(zealot stalker sentry adept high-templar dark-templar archon) unit-counts recent-comp frame))
+         (define robo-cnt (sum-recent-or-cur '(immortal colossus disruptor warp-prism observer) unit-counts recent-comp frame))
+         (define sg-cnt (sum-recent-or-cur '(phoenix void-ray oracle tempest carrier mothership) unit-counts recent-comp frame))
+         (define cur-gw (hash-ref prod-mut 'gateway 0))
+         (define cur-robo (hash-ref prod-mut 'robotics-facility 0))
+         (define cur-sg (hash-ref prod-mut 'stargate 0))
+         (when (or (> cur-gw 0) (> gw-cnt 0) (>= frame 5376)) ; pro-data: >= 4:00 baseline Gateway
+           (define gw-floor
+             (min 8 ; pro-data: 8-Gateway macro floor cap
+                  (cond
+                    [(>= eb 4) (+ eb 2)] ; pro-data: 4+ base Gateway scaling
+                    [(>= eb 3) (if (>= frame 8064) 4 3)] ; pro-data: 3-base Gateway scaling
+                    [(>= eb 2) (if (>= frame 7392) 3 2)] ; pro-data: 2-base Gateway scaling
+                    [stopped-expanding? 2] ; pro-data: 1-base all-in 2-Gate floor
+                    [else 1]))) ; physics: 1-Gateway minimum
+           (when (< cur-gw gw-floor)
+             (hash-set! prod-mut 'gateway gw-floor)))
+         (when (and (>= cur-robo 1) (>= eb 2) (>= frame 8064) (>= robo-cnt 4) (< cur-robo 2)) ; pro-data: >= 6:00 multi-Robo
+           (hash-set! prod-mut 'robotics-facility 2))
+         (when (and (>= cur-sg 1) (>= eb 2) (>= frame 7392) (>= sg-cnt 4) (< cur-sg 2)) ; pro-data: >= 5:30 multi-Stargate
+           (hash-set! prod-mut 'stargate 2))))]
     [else (void)])
   (for/hasheq ([(k v) (in-hash prod-mut)] #:when (> v 0))
     (values k v)))
@@ -3249,62 +3397,93 @@
   (for/hasheq ([(k v) (in-hash prod-mut)] #:when (> v 0))
     (values k v)))
 
-;; L87B Calibration 6: Baseline Zerg Queens + fog-retained econ-proportional unit count projection.
+;; Baseline Zerg Queens (lifting the `min(5, est-bases)` cap whenever `seen_queens >= 6`
+;; or `off_pad_hatcheries >= 2`) + fog-retained econ-proportional unit count projection.
 (define UNIT-PROJECTION-SUPPORT-ONLY
   '(queen observer overseer warp-prism raven medivac))
 
 (define (compute-owm-projected-units raw-units-ht recent-comp-ht erace frame est-bases
-                                     believed-army-val-unweighted early-worker-rush?)
+                                     believed-army-val-unweighted early-worker-rush?
+                                     #:off-pad-hatcheries [off-pad-hatcheries 0]
+                                     #:unaccounted-gas [unaccounted-gas 0])
   (define out (make-hasheq))
   (for ([(ut cnt) (in-hash raw-units-ht)] #:when (> cnt 0))
     (hash-set! out ut cnt))
-  ;; Baseline Zerg Queen floor (`>= 1` at 2:15+, scaling to `min(5, est-bases)` at 3:30+)
-  (when (and (eq? erace 'Zerg) (>= frame 3024) (not early-worker-rush?))
-    (define q-floor (if (>= frame 4704) (min 5 (max 1 est-bases)) 1))
+  (define seen-or-recent-queens
+    (recent-or-cur-unit-cnt 'queen raw-units-ht recent-comp-ht frame))
+  (define mass-queen-active?
+    (and (eq? erace 'Zerg)
+         (or (>= seen-or-recent-queens 6) ; pro-data: >= 6 observed Queens signals mass-Queen army
+             (>= off-pad-hatcheries 2)))) ; pro-data: >= 2 off-pad Hatcheries signals mass-Queen / macro-Hatch flood
+  (define (support-only-unit? ut)
+    (and (memq ut UNIT-PROJECTION-SUPPORT-ONLY)
+         (not (and mass-queen-active? (eq? ut 'queen)))))
+  ;; Baseline Zerg Queen floor (`>= 1` at 2:15+, scaling to `min(5, est-bases)` normally,
+  ;; or uncapped `est-bases + 2 * off-pad-hatcheries` when `mass-queen-active?` is `#t`!)
+  (when (and (eq? erace 'Zerg) (>= frame 3024) (not early-worker-rush?)) ; pro-data: >= 2:15 Queen completion
+    (define q-floor
+      (cond
+        [(< frame 4704) 1] ; pro-data: < 3:30 initial Queen
+        [mass-queen-active?
+         (max seen-or-recent-queens (+ (max 1 est-bases) (* 2 off-pad-hatcheries)))] ; pro-data: mass-Hatchery Queen floor
+        [else
+         (min 5 (max 1 est-bases))])) ; pro-data: standard macro 1..5 Queen cap
     (when (< (hash-ref out 'queen 0) q-floor)
       (hash-set! out 'queen q-floor)))
   ;; Compute currently accounted unweighted value in `out`
   (define counted-val
     (for/sum ([(ut cnt) (in-hash out)])
-      (* cnt (max 25 (+ (max 0 (sc2-min-cost ut)) (max 0 (sc2-gas-cost ut)))))))
+      (* cnt (max 25 (+ (max 0 (sc2-min-cost ut)) (max 0 (sc2-gas-cost ut))))))) ; physics: >= 25 unweighted unit cost
   (define delta-val (max 0 (- believed-army-val-unweighted counted-val)))
   ;; Build core combat unit composition weights from currently seen units, or recently seen
-  ;; fog-retained units (<= 240s) if between engagements (NEVER hallucinating unseen unit types!).
+  ;; fog-retained units (<= 240s) if between engagements (plus mass-Queen seed on >= 2 off-pad Hatcheries + low gas).
   (define core-weights
     (let ([cur-core
            (for/list ([(ut cnt) (in-hash raw-units-ht)]
-                      #:when (and (> cnt 0) (not (memq ut UNIT-PROJECTION-SUPPORT-ONLY))))
+                      #:when (and (> cnt 0) (not (support-only-unit? ut))))
              (cons ut (exact->inexact cnt)))])
-      (if (pair? cur-core)
-          cur-core
-          (if (hash? recent-comp-ht)
-              (for/list ([(ut pair-cf) (in-hash recent-comp-ht)]
-                         #:when (and (not (memq ut UNIT-PROJECTION-SUPPORT-ONLY))
-                                     (pair? pair-cf)
-                                     (real? (car pair-cf))
-                                     (exact-integer? (cdr pair-cf))
-                                     (<= (/ (exact->inexact (max 0 (- frame (cdr pair-cf)))) 22.4) 240.0)))
-                (define age-s (/ (exact->inexact (max 0 (- frame (cdr pair-cf)))) 22.4))
-                (cons ut (* (exact->inexact (car pair-cf)) (expt 0.5 (/ age-s 180.0)))))
-              '()))))
-  (when (and (>= delta-val 125) (pair? core-weights))
-    (define proj-budget (* 0.65 (exact->inexact delta-val)))
+      (cond
+        [(pair? cur-core) cur-core]
+        [(hash? recent-comp-ht)
+         (define rec-core
+           (for/list ([(ut pair-cf) (in-hash recent-comp-ht)]
+                      #:when (and (not (support-only-unit? ut))
+                                  (pair? pair-cf)
+                                  (real? (car pair-cf))
+                                  (exact-integer? (cdr pair-cf))
+                                  (<= (/ (exact->inexact (max 0 (- frame (cdr pair-cf)))) 22.4) 240.0))) ; pro-data: 240s fog memory
+             (define age-s (/ (exact->inexact (max 0 (- frame (cdr pair-cf)))) 22.4)) ; physics: 22.4 Faster fps
+             (cons ut (* (exact->inexact (car pair-cf)) (expt 0.5 (/ age-s 180.0)))))) ; pro-data: 180s composition half-life
+         (if (pair? rec-core)
+             rec-core
+             (if (and mass-queen-active? (< unaccounted-gas 200)) ; physics: low-gas multi-Hatchery mineral sink = Queens
+                 (list (cons 'queen (exact->inexact (max 4 (+ est-bases (* 2 off-pad-hatcheries)))))) ; pro-data: mass-Queen weight
+                 '()))]
+        [(and mass-queen-active? (< unaccounted-gas 200)) ; physics: low-gas multi-Hatchery mineral sink = Queens
+         (list (cons 'queen (exact->inexact (max 4 (+ est-bases (* 2 off-pad-hatcheries))))))] ; pro-data: mass-Queen weight
+        [else '()])))
+  (when (and (>= delta-val 125) (pair? core-weights)) ; physics: >= 125 resources projection threshold
+    (define proj-budget (* 0.65 (exact->inexact delta-val))) ; governor-param: 0.65 conservative projection share
     (define tot-wt
       (for/sum ([p (in-list core-weights)])
-        (define u-cost (exact->inexact (max 50 (+ (max 0 (sc2-min-cost (car p))) (max 0 (sc2-gas-cost (car p)))))))
+        (define u-cost (exact->inexact (max 50 (+ (max 0 (sc2-min-cost (car p))) (max 0 (sc2-gas-cost (car p))))))) ; physics: unit cost
         (* (cdr p) u-cost)))
     (when (> tot-wt 0.0)
       (for ([p (in-list core-weights)])
         (define ut (car p))
         (define wt-cnt (cdr p))
-        (define u-cost (max 50 (+ (max 0 (sc2-min-cost ut)) (max 0 (sc2-gas-cost ut)))))
+        (define u-cost (max 50 (+ (max 0 (sc2-min-cost ut)) (max 0 (sc2-gas-cost ut))))) ; physics: unit cost floor
         (define u-sup (max 1 (sc2-supply-cost ut)))
         (define share (* proj-budget (/ (* wt-cnt (exact->inexact u-cost)) tot-wt)))
         (define raw-add (exact-floor (/ share (exact->inexact u-cost))))
         (define cap-add
-          (if (<= u-sup 1)
-              (max 4 (min 18 (exact-round (* 2.5 wt-cnt))))
-              (max 1 (min 8 (exact-round (* 1.5 wt-cnt))))))
+          (cond
+            [(and mass-queen-active? (eq? ut 'queen))
+             (max 6 (min 36 (exact-round (* 2.5 wt-cnt))))] ; pro-data: lifted mass-Queen projection ceiling
+            [(<= u-sup 1)
+             (max 4 (min 18 (exact-round (* 2.5 wt-cnt))))] ; pro-data: 1-supply unit projection ceiling
+            [else
+             (max 1 (min 8 (exact-round (* 1.5 wt-cnt))))])) ; pro-data: 2+ supply unit projection ceiling
         (define add-n (min raw-add cap-add))
         (when (> add-n 0)
           (hash-update! out ut (lambda (c) (+ c add-n)) 0)))))
@@ -3906,6 +4085,7 @@
 ;; Weak side-table attaching calibrated `ring-st` snapshot to `owm-control-signals`
 ;; instances without altering the 38-field `owm-control-signals` struct arity.
 (define owm-signals-ring-state-table (make-weak-hasheq))
+(define owm-signals-summary-table (make-weak-hasheq))
 
 (define (owm-resolve-ring-state x)
   (cond
@@ -3920,8 +4100,16 @@
          (owm-l86-ring-state x))]
     [else #f]))
 
+(define (owm-resolve-summary x)
+  (cond
+    [(not x) #f]
+    [(opponent-world-summary? x) x]
+    [(opponent-world-model? x) (opponent-world-model-last-summary x)]
+    [(owm-control-signals? x) (hash-ref owm-signals-summary-table x #f)]
+    [else #f]))
+
 (define (owm-build-control-signals owm-or-sum
-                                   #:enemy-upgrade-advantage [enemy-upg-adv 0]
+                                   #:enemy-upgrade-advantage [enemy-upgrade-advantage 0.0]
                                    #:enemy-posture [enemy-posture 'MacroStandard])
   (define owm (and (opponent-world-model? owm-or-sum) owm-or-sum))
   (define summary
@@ -3932,7 +4120,11 @@
   (define src (or summary owm))
   (define ring-st (owm-resolve-ring-state (or summary owm)))
   (define upg-adv
-    (if (real? enemy-upg-adv) (inexact->exact (round enemy-upg-adv)) 0))
+    (if (and (real? enemy-upgrade-advantage)
+             (not (nan? enemy-upgrade-advantage))
+             (not (infinite? enemy-upgrade-advantage)))
+        (exact->inexact enemy-upgrade-advantage)
+        0.0)) ; physics: neutral upgrade delta fallback
   (define posture (if (symbol? enemy-posture) enemy-posture 'MacroStandard))
   (cond
     [(not summary)
@@ -3998,9 +4190,111 @@
         (opponent-world-summary-destroyed-gas summary)
         upg-adv
         posture))
+     (hash-set! owm-signals-summary-table sig summary)
      (when (hash? ring-st)
        (hash-set! owm-signals-ring-state-table sig ring-st))
      sig]))
+
+(define ENEMY-ARMED-AIR-COMBAT-SET
+  (hasheq 'mutalisk #t 'corruptor #t 'brood-lord #t 'broodlord #t 'viper #t
+          'phoenix #t 'oracle #t 'void-ray #t 'voidray #t 'carrier #t 'tempest #t 'mothership #t
+          'viking #t 'viking-fighter #t 'banshee #t 'liberator #t 'liberator-ag #t
+          'raven #t 'battlecruiser #t))
+
+(define ENEMY-CAPITAL-AIR-COMBAT-SET
+  (hasheq 'battlecruiser #t 'tempest #t 'carrier #t 'brood-lord #t 'broodlord #t 'mothership #t))
+
+(define (owm-compute-air-shares sigs)
+  (if (not sigs)
+      (values 0.0 0.0) ; physics: zero air share on missing belief
+      (let* ([ring-st (owm-resolve-ring-state sigs)]
+             [sum (owm-resolve-summary sigs)]
+             [cal-ht (owm-calibrated-unit-counts sigs)]
+             [raw-ht
+              (cond
+                [sum (opponent-world-summary-known-unit-counts sum)]
+                [(hash? sigs)
+                 (if (hash? (hash-ref sigs 'units #f)) (hash-ref sigs 'units) sigs)]
+                [else (hasheq)])]
+             [bldg-ht
+              (cond
+                [(and (hash? ring-st) (hash? (hash-ref ring-st 'known-bldg-counts #f)))
+                 (hash-ref ring-st 'known-bldg-counts)]
+                [sum (opponent-world-summary-known-bldg-counts sum)]
+                [(and (hash? sigs) (hash? (hash-ref sigs 'known-bldg-counts #f)))
+                 (hash-ref sigs 'known-bldg-counts)]
+                [else (hasheq)])]
+             [prod-ht
+              (if (and (hash? ring-st) (hash? (hash-ref ring-st 'prod-counts #f)))
+                  (hash-ref ring-st 'prod-counts)
+                  (hasheq))]
+             [merged-syms
+              (remove-duplicates
+               (append (if (hash? cal-ht) (hash-keys cal-ht) '())
+                       (if (hash? raw-ht) (hash-keys raw-ht) '())))]
+             [cap-tech-seen?
+              (for/or ([bs (in-list '(fusion-core fleet-beacon greater-spire))])
+                (> (hash-ref bldg-ht bs 0) 0))] ; physics: capital-ship tech structure active
+             [multi-air-prod?
+              (or (>= (hash-ref prod-ht 'stargate 0) 2) ; pro-data: >= 2 Stargates air commitment
+                  (and (>= (hash-ref prod-ht 'starport 0) 2) ; pro-data: >= 2 Starports + TechLab/Fusion air commitment
+                       (or (> (hash-ref bldg-ht 'starport-techlab 0) 0) cap-tech-seen?)))]
+             [air-tech-seen?
+              (or cap-tech-seen?
+                  multi-air-prod?
+                  (for/or ([bs (in-list '(stargate spire starport-techlab))])
+                    (> (hash-ref bldg-ht bs 0) 0)))])
+        (define-values (tot-val air-val cap-val)
+          (for/fold ([tv 0.0] [av 0.0] [cv 0.0]) ([ut (in-list merged-syms)])
+            (cond
+              [(or (not (symbol? ut))
+                   (hash-has-key? WORKER-SYM-SET ut)
+                   (hash-has-key? FREE-SUMMON-SET ut)
+                   (hash-has-key? NONCOMBAT-UNIT-SET ut)
+                   (hash-has-key? TOWNHALL-SYM-SET ut)
+                   (hash-has-key? GEYSER-BLDG-SYM-SET ut))
+               (values tv av cv)]
+              [else
+               (define c1 (if (hash? cal-ht) (hash-ref cal-ht ut 0) 0))
+               (define c2 (if (hash? raw-ht) (hash-ref raw-ht ut 0) 0))
+               (define cnt (exact->inexact (max 0
+                                                (if (real? c1) (exact-round c1) 0)
+                                                (if (real? c2) (exact-round c2) 0))))
+               (if (<= cnt 0.0)
+                   (values tv av cv)
+                   (let* ([uval (* cnt (max 50.0 (+ (exact->inexact (max 0 (sc2-min-cost ut)))
+                                                    (* 1.5 (exact->inexact (max 0 (sc2-gas-cost ut)))))))] ; physics: 1.0*M + 1.5*G combat value
+                          [is-cap? (hash-has-key? ENEMY-CAPITAL-AIR-COMBAT-SET ut)]
+                          [is-air? (or is-cap? (hash-has-key? ENEMY-ARMED-AIR-COMBAT-SET ut))])
+                     (values (+ tv uval)
+                             (if is-air? (+ av uval) av)
+                             (if is-cap? (+ cv uval) cv))))])))
+        (define unit-air-share (if (> tot-val 0.0) (/ air-val tot-val) 0.0)) ; physics: value fraction
+        (define unit-cap-share (if (> tot-val 0.0) (/ cap-val tot-val) 0.0)) ; physics: value fraction
+        (define cap-tech-floor
+          (if cap-tech-seen?
+              (min 0.40 (/ 350.0 (max 875.0 (+ tot-val 350.0)))) ; pro-data: scouted FusionCore/FleetBeacon/GreaterSpire prior
+              0.0))
+        (define air-tech-floor
+          (cond
+            [multi-air-prod? (min 0.38 (/ 320.0 (max 850.0 (+ tot-val 320.0))))] ; pro-data: >= 2 Stargate/Starport prior
+            [air-tech-seen?  (min 0.30 (/ 240.0 (max 800.0 (+ tot-val 240.0))))] ; pro-data: single air tech prior
+            [else 0.0]))
+        (define fin-cap (max 0.0 (min 1.0 (max unit-cap-share cap-tech-floor)))) ; physics: [0,1] share clamp
+        (define fin-air (max 0.0 (min 1.0 (max unit-air-share fin-cap air-tech-floor)))) ; physics: [0,1] share clamp
+        (values fin-air fin-cap))))
+
+;; Continuous `[0.0, 1.0]` share of enemy combat army value in armed air units
+;; (accepts `owm-control-signals`, `opponent-world-model`, `opponent-world-summary`, `hash`, or `#f`).
+(define (owm-signals-enemy-air-share sigs)
+  (define-values (air-sh _cap-sh) (owm-compute-air-shares sigs))
+  air-sh)
+
+;; Continuous `[0.0, 1.0]` share of enemy combat army value in capital ships (`battlecruiser`,
+;; `tempest`, `carrier`, `brood-lord`, `mothership` + scouted capital-ship tech beacons).
+(define (owm-signals-capital-air-share sigs)
+  (define-values (_air-sh cap-sh) (owm-compute-air-shares sigs))
+  cap-sh)
 
 ;; Exported safe helper returning calibrated OWM enemy upgrades (`0.860 F1` zero-FP
 ;; kinematic speed upgrades + unit-tier inference + refutation). Returns `'()` on `#f`.
@@ -4548,9 +4842,10 @@
   (/ ally-tot (max 500.0 (+ enemy-rem est-enemy-bank)))) ; physics: 500.0 resource denominator floor
 
 ;; Recommend orthogonal Tier-3 tech switch when opponent heavily over-stacks one counter axis:
-;;   - `'orthogonal-ground-t3` vs stacked anti-air (`>= 6` Vikings / `>= 6` Corruptors / `>= 5` Tempests / `>= 8` Phoenixes / `>= 4` Thors)
+;;   - `'orthogonal-ground-t3` vs pure anti-air fighters (`>= 6` Vikings / `>= 6` Corruptors / `>= 8` Phoenixes / `>= 4` Thors)
+;;     ONLY when enemy is NOT fielding anti-ground flying capital/beam ships (`tempest`, `carrier`, `battlecruiser`, `void-ray`, `brood-lord`)!
 ;;   - `'orthogonal-air-t3` vs stacked anti-ground siege (`>= 5` Immortals / `>= 5` Siege Tanks / `>= 5` Lurkers / `>= 4` Colossi / `>= 4` Disruptors)
-;;   - `#f` when balanced.
+;;   - `#f` when balanced or when flying capital ships are active.
 (define (owm-anti-counter-t3-recommendation belief [our-race #f])
   (define _unused-race our-race)
   (if (not belief)
@@ -4579,19 +4874,27 @@
                       (if (real? v2) (inexact->exact (round v2)) 0))))]
              [vikings (+ (cnt 'viking) (cnt 'viking-fighter) (cnt 'viking-assault))]
              [corruptors (cnt 'corruptor)]
-             [tempests (cnt 'tempest)]
              [phoenixes (cnt 'phoenix)]
              [thors (+ (cnt 'thor) (cnt 'thor-ap))]
+             [flying-cap-or-ag-ships
+              (+ (cnt 'tempest)
+                 (cnt 'carrier)
+                 (cnt 'battlecruiser)
+                 (cnt 'void-ray)
+                 (cnt 'voidray)
+                 (cnt 'brood-lord)
+                 (cnt 'broodlord))]
              [immortals (cnt 'immortal)]
              [tanks (+ (cnt 'siege-tank) (cnt 'siege-tank-sieged))]
              [lurkers (+ (cnt 'lurker) (cnt 'lurker-mp) (cnt 'lurker-burrowed) (cnt 'lurker-mp-burrowed))]
              [colossi (cnt 'colossus)]
              [disruptors (+ (cnt 'disruptor) (cnt 'disruptor-phased))]
-             ;; Normalized counter-stacking scores (1.0 = heavy single-axis counter threshold)
+             ;; Normalized counter-stacking scores (1.0 = heavy single-axis counter threshold).
+             ;; Flying capital/beam ships (`tempest`, `carrier`, `battlecruiser`, `void-ray`, `brood-lord`)
+             ;; NEVER increment `aa-score` and block `'orthogonal-ground-t3` so ground-only T3 is never recommended into them!
              [aa-score
               (+ (/ vikings 6.0)     ; pro-data: >= 6 Vikings heavy AA stack
                  (/ corruptors 6.0)  ; pro-data: >= 6 Corruptors heavy AA stack
-                 (/ tempests 5.0)    ; pro-data: >= 5 Tempests heavy AA stack
                  (/ phoenixes 8.0)   ; pro-data: >= 8 Phoenixes heavy AA stack
                  (/ thors 4.0))]     ; pro-data: >= 4 Thors heavy AA stack
              [ag-score
@@ -4601,8 +4904,11 @@
                  (/ colossi 4.0)     ; pro-data: >= 4 Colossi heavy anti-ground stack
                  (/ disruptors 4.0))]) ; pro-data: >= 4 Disruptors heavy anti-ground stack
         (cond
-          [(and (>= aa-score 1.0) (>= aa-score (* 1.25 ag-score)))
+          [(and (< flying-cap-or-ag-ships 1.0) ; physics: never switch to 0-AA ground T3 vs flying capital/beam ships
+                (>= aa-score 1.0) ; pro-data: >= 1.0 heavy AA stack threshold
+                (>= aa-score (* 1.25 ag-score))) ; governor-param: 1.25x axis dominance margin
            'orthogonal-ground-t3]
-          [(and (>= ag-score 1.0) (>= ag-score (* 1.25 aa-score)))
+          [(and (>= ag-score 1.0) ; pro-data: >= 1.0 heavy anti-ground stack threshold
+                (>= ag-score (* 1.25 aa-score))) ; governor-param: 1.25x axis dominance margin
            'orthogonal-air-t3]
           [else #f]))))

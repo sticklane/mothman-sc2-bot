@@ -65,6 +65,8 @@
   (reset-macro-policy-latch! (macro-engine-state-policy-latch st))
   (set-macro-engine-state-last-comp-mix! st (hasheq))
   (set-macro-engine-state-last-flow-report! st #f)
+  (reset-ledger-stoichiometry-hysteresis! st)
+  (reset-detector-cooldown-state! st)
   (void))
 
 (define (ht-int ht k [d 0])
@@ -305,7 +307,9 @@
     [(opponent-world-model? owm) (opponent-world-model-last-summary owm)]
     [else #f]))
 
-;; Builds normalized 28-dim `goal-features` for the Goal-Activation Cortex (`lib/neural/goal-cortex.rkt`).
+;; Builds normalized 28-dim `goal-features` for the Goal-Activation Cortex (`lib/neural/goal-cortex.rkt`)
+;; via `make-belief-consistent-goal-features` (zero passive fog-army discount, continuous `aa-deficit`,
+;; and exact `enemy-upgrade-advantage` wiring).
 (define (build-macro-goal-features ledger input bo-front)
   (define race (macro-step-input-race input))
   (define frame (macro-step-input-frame input))
@@ -317,7 +321,13 @@
   (define fp (macro-step-input-perception input))
   (define owm (macro-step-input-owm input))
   (define sum (resolve-owm-summary owm))
-  (define sig (owm-build-control-signals owm))
+  (define owm-enemy-upgs
+    (if (opponent-world-model? owm) (owm-calibrated-upgrades owm) '()))
+  (define raw-enemy-upg-adv
+    (- (length owm-enemy-upgs) (length r-upgs)))
+  (define sig
+    (owm-build-control-signals owm
+                               #:enemy-upgrade-advantage raw-enemy-upg-adv))
 
   (define workers
     (max (+ (macro-step-input-mineral-harvesters input)
@@ -339,27 +349,9 @@
   (define r-geysers
     (+ (ht-int rdy geyser-sym)
        (ht-int rdy (string->symbol (string-append (symbol->string geyser-sym) "-rich")))))
-  (define ideal-cap
-    (max 1 (+ (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE r-bases)
-              (* SC2-IDEAL-WORKERS-PER-GEYSER r-geysers))))
-  (define sat-ratio
-    (clamp-fl (/ (exact->inexact workers) (exact->inexact ideal-cap)) 0.0 1.5)) ; physics: normalized worker saturation
-  (define race-macro-cap
-    (case race
-      [(Zerg)    76.0] ; pro-data: Zerg macro worker cap
-      [(Protoss) 70.0] ; pro-data: Protoss macro worker cap
-      [else      66.0])) ; pro-data: Terran macro worker cap
-  (define worker-cap-frac
-    (clamp-fl (/ (exact->inexact workers) race-macro-cap) 0.0 1.2)) ; physics: fraction of macro worker cap
 
   (define m-rate (resource-ledger-m-rate-sec ledger))
   (define g-rate (resource-ledger-g-rate-sec ledger))
-  (define min-bank-sec
-    (tanh (/ (exact->inexact (resource-ledger-avail-min ledger))
-             (max 15.0 (* 20.0 m-rate))))) ; physics: 20s mineral bank saturation horizon
-  (define gas-bank-sec
-    (tanh (/ (exact->inexact (resource-ledger-avail-gas ledger))
-             (max 10.0 (* 20.0 g-rate))))) ; physics: 20s Vespene bank saturation horizon
 
   (define-values (fac-drain-sec open-prim tot-prim missing-addon-frac)
     (case race
@@ -409,11 +401,6 @@
                (max 3 (* 3 n-h))            ; physics: 3 natural Larva baseline per Hatchery
                0.0)]))
 
-  (define fac-drain-ratio
-    (tanh (/ fac-drain-sec (max 5.0 (+ m-rate g-rate))))) ; physics: facility spend capacity vs income
-  (define open-slot-frac
-    (clamp-fl (/ (exact->inexact open-prim) (exact->inexact (max 1 tot-prim))) 0.0 1.0))
-
   (define patch-depletion-urg
     (if (frame-perception? fp)
         (let-values ([(min-h exp-b _rem) (fp-base-half-depletion-horizon-sec fp)])
@@ -426,8 +413,6 @@
     (max 1
          (owm-estimated-enemy-bases owm)
          (if sum (opponent-world-summary-confirmed-bases sum) 1)))
-  (define base-diff-norm
-    (tanh (/ (exact->inexact (- t-bases enemy-bases)) 2.5))) ; governor-param: 2.5-base normalization scale
 
   (define pb (and (bo-front-result? bo-front) (bo-front-result-active-playbook bo-front)))
   (define cm (and (bo-playbook? pb) (bo-playbook-cheese-meta pb)))
@@ -470,33 +455,48 @@
                      1.0
                      0.0)]))
 
-  (define upg-diff-norm
-    (tanh (/ (exact->inexact (- (owm-control-signals-enemy-upgrade-advantage sig))) 2.0))) ; governor-param: 2-tier upgrade diff scale
   (define ts (and (frame-perception? fp) (frame-perception-threat-summary fp)))
-  (define aa-deficit
-    (if (or (owm-control-signals-requires-anti-air? sig)
-            (and sum (opponent-world-summary-requires-anti-air? sum))
-            (and ts (> (threat-summary-air-combat-cnt ts) 0)))
-        0.45 ; governor-param: +0.45 anti-air deficit signal when enemy air active
-        0.0))
+  (define req-aa?
+    (or (owm-control-signals-requires-anti-air? sig)
+        (and sum (opponent-world-summary-requires-anti-air? sum))
+        (and ts (> (threat-summary-air-combat-cnt ts) 0))))
 
   (define ally-army-sup
     (if (and (frame-perception? fp) (> (fp-ally-army-supply fp) 0.0))
         (exact->inexact (fp-ally-army-supply fp))
         (max 0.0 (exact->inexact (- (macro-step-input-supply-used input) workers)))))
-  (define army-cap-frac (clamp-fl (/ ally-army-sup 120.0) 0.0 1.0)) ; physics: 120 army supply maxout scale
 
   (define ally-val
     (if (frame-perception? fp)
         (exact->inexact (fp-ally-army-val fp))
         (* 75.0 ally-army-sup))) ; physics: ~75 resource value per army supply
-  (define vis-enemy-val
-    (if (frame-perception? fp)
-        (exact->inexact
-         (for/fold ([acc 0.0]) ([e (in-list (frame-perception-enemy-combat-units fp))])
-           (define sym (and (hash? e) (or (hash-ref e 'type #f) (hash-ref e 'unit-type #f))))
-           (+ acc (exact->inexact (if sym (max 25 (sc2-combat-unit-resource-value sym)) 50))))) ; physics: >= 25 combat value floor
+  (define ally-aa-val
+    (for/fold ([acc 0.0]) ([u (in-list (race-combat-unit-syms race))])
+      (define cu (if (eq? u 'viking-fighter) 'viking u))
+      (define cnt (count-equivalent-units units u))
+      (if (and (> cnt 0) (sc2-unit-can-attack-air? cu))
+          (+ acc (* (exact->inexact cnt)
+                    (exact->inexact (max 25 (sc2-combat-unit-resource-value cu))))) ; physics: >= 25 value floor
+          acc)))
+  (define ally-aa-share
+    (if (> ally-val 0.0)
+        (clamp-fl (/ ally-aa-val ally-val) 0.0 1.0)
         0.0))
+
+  (define-values (vis-enemy-val vis-enemy-air-val)
+    (if (frame-perception? fp)
+        (for/fold ([tv 0.0] [av 0.0]) ([e (in-list (frame-perception-enemy-combat-units fp))])
+          (define sym (and (hash? e) (or (hash-ref e 'type #f) (hash-ref e 'unit-type #f))))
+          (define v (exact->inexact (if sym (max 25 (sc2-combat-unit-resource-value sym)) 50))) ; physics: >= 25 combat value floor
+          (define fly? (or (and (hash? e) (hash-ref e 'flying? #f))
+                           (and sym (sc2-unit-is-flying-sym? sym))))
+          (values (+ tv v) (if fly? (+ av v) av)))
+        (values 0.0 0.0)))
+  (define vis-air-share
+    (if (> vis-enemy-val 0.0) (/ vis-enemy-air-val vis-enemy-val) 0.0))
+  (define enemy-air-share
+    (max (owm-signals-enemy-air-share sig) vis-air-share))
+
   (define-values (home-val-34 _home-val-18 _home-sup-34 real-home-threat?)
     (fp-home-threat-values fp))
   (define imm-enemy-sup
@@ -507,82 +507,86 @@
     (exact->inexact
      (max (owm-control-signals-believed-army-supply sig)
           (if sum (opponent-world-summary-believed-total-army-supply sum) 0))))
-  (define raw-bel-enemy-val
+  (define bel-enemy-val
     (max vis-enemy-val
          (exact->inexact (if sum (opponent-world-summary-believed-total-army-value sum) 0))
          (* 75.0 bel-enemy-sup))) ; physics: ~75 resource value per believed army supply
-  (define enemy-passive-at-home?
-    (and (not real-home-threat?)
-         (< imm-enemy-sup 4.0) ; physics: < 4 reachable enemy supply = passive fog army at home
-         (not (owm-control-signals-stopped-expanding? sig))))
-  (define bel-enemy-val
-    (if enemy-passive-at-home?
-        (max vis-enemy-val (* 0.35 raw-bel-enemy-val)) ; governor-param: 0.35 passive fog-army discount
-        raw-bel-enemy-val))
 
-  (define vis-log-parity
-    (tanh (log (/ (+ ally-val 150.0) (+ vis-enemy-val 150.0))))) ; physics: smoothed visible Lanchester value log-ratio
-  (define bel-log-parity
-    (tanh (log (/ (+ ally-val 200.0) (+ bel-enemy-val 200.0))))) ; physics: smoothed believed Lanchester value log-ratio
-
-  (define imm-home-thr
-    (if real-home-threat?
-        (tanh (/ home-val-34 (max 200.0 (+ (* 0.70 ally-val) 150.0)))) ; physics: perimeter enemy value vs local defenders
-        0.0))
-  (define imm-midmap-thr
-    (tanh (/ imm-enemy-sup (max 8.0 (+ ally-army-sup 4.0))))) ; physics: reachable enemy supply vs standing army
-
-  (define sim-commit-adv
-    (tanh (/ (- ally-val (max vis-enemy-val (* 0.50 bel-enemy-val)))
-             (max 250.0 ally-val)))) ; governor-param: macro-level net combat value proxy
-  (define sim-survive-frac
-    (clamp-fl (/ (+ ally-val 150.0) (+ ally-val vis-enemy-val 150.0)) 0.0 1.0)) ; physics: fractional force survival proxy
   (define power-spike-active
     (if (and (pair? r-upgs) (>= ally-army-sup 20.0)) 1.0 0.0)) ; pro-data: researched upgrade + >= 20 army supply timing
   (define fog-staleness
     (clamp-fl (* 0.45 (owm-tech-posterior-entropy owm)) 0.0 1.0)) ; governor-param: normalized fog entropy
-  (define elapsed-phase
-    (clamp-fl (/ sec 720.0) 0.0 1.0)) ; pro-data: 12:00 (720s) full macro game-phase horizon
 
-  (goal-features
-   sat-ratio
-   worker-cap-frac
-   min-bank-sec
-   gas-bank-sec
-   fac-drain-ratio
-   open-slot-frac
-   patch-depletion-urg
-   base-diff-norm
-   missing-addon-frac
-   cheese-window-rem
-   t2-ready
-   t3-ready
-   upg-diff-norm
-   aa-deficit
-   army-cap-frac
-   vis-log-parity
-   bel-log-parity
-   imm-home-thr
-   imm-midmap-thr
-   sim-commit-adv
-   sim-survive-frac
-   0.0
-   power-spike-active
-   fog-staleness
-   elapsed-phase
-   (if (eq? race 'Zerg) 1.0 0.0)
-   (if (eq? race 'Terran) 1.0 0.0)
-   (if (eq? race 'Protoss) 1.0 0.0)))
+  (make-belief-consistent-goal-features
+   #:race race
+   #:workers workers
+   #:ready-bases r-bases
+   #:ready-geysers r-geysers
+   #:avail-min (resource-ledger-avail-min ledger)
+   #:avail-gas (resource-ledger-avail-gas ledger)
+   #:min-rate-sec m-rate
+   #:gas-rate-sec g-rate
+   #:facility-drain-sec fac-drain-sec
+   #:open-slots open-prim
+   #:total-slots tot-prim
+   #:patch-depletion-urg patch-depletion-urg
+   #:our-bases t-bases
+   #:enemy-estimated-bases enemy-bases
+   #:missing-addon-frac missing-addon-frac
+   #:cheese-window-rem cheese-window-rem
+   #:t2-ready t2-ready
+   #:t3-ready t3-ready
+   #:our-upgrade-count (length r-upgs)
+   #:enemy-upgrade-count (length owm-enemy-upgs)
+   #:enemy-upgrade-advantage (owm-control-signals-enemy-upgrade-advantage sig)
+   #:enemy-air-share enemy-air-share
+   #:ally-aa-share ally-aa-share
+   #:requires-anti-air? req-aa?
+   #:ally-army-supply ally-army-sup
+   #:supply-used (macro-step-input-supply-used input)
+   #:ally-army-val ally-val
+   #:visible-enemy-val vis-enemy-val
+   #:believed-enemy-val bel-enemy-val
+   #:home-enemy-val (if real-home-threat? home-val-34 0.0)
+   #:imminent-enemy-supply imm-enemy-sup
+   #:power-spike-active power-spike-active
+   #:fog-staleness fog-staleness
+   #:elapsed-sec sec))
 
 (define (step-macro-engine! st input)
   (define race (macro-step-input-race input))
   (define fp (macro-step-input-perception input))
+  (define owm (macro-step-input-owm input))
+  (define sum (resolve-owm-summary owm))
   (define rich-geysers
     (if (frame-perception? fp) (fp-ally-rich-geyser-count fp) 0))
 
   ;; 0. Initialize orthogonal per-step resource & disjoint producer-slot ledger
   (define ledger
     (make-resource-ledger input #:rich-geysers rich-geysers))
+  (define-values (home-val-34 _home-val-18 home-sup-34 real-home-threat?)
+    (fp-home-threat-values fp))
+  (define workers-now
+    (+ (macro-step-input-mineral-harvesters input)
+       (macro-step-input-gas-harvesters input)))
+  (define ally-sup-now
+    (if (and (frame-perception? fp) (> (fp-ally-army-supply fp) 0.0))
+        (exact->inexact (fp-ally-army-supply fp))
+        (max 0.0 (exact->inexact (- (macro-step-input-supply-used input) workers-now)))))
+  (define ally-val-now
+    (if (frame-perception? fp)
+        (exact->inexact (fp-ally-army-val fp))
+        (* 75.0 ally-sup-now))) ; physics: ~75 resource value per army supply
+  (define bel-enemy-val-now
+    (max home-val-34
+         (exact->inexact (if sum (opponent-world-summary-believed-total-army-value sum) 0))))
+  ;; Law A (`#5171242` fix): `'T0-survival` combat units only preempt `'T1-core` tech/enabler
+  ;; reservations when home is under immediate threat AND `army_parity < 0.85`!
+  (set-ledger-crisis-preempt?!
+   ledger
+   (and real-home-threat?
+        (< ally-val-now (* 0.85 (max 150.0 bel-enemy-val-now))))) ; governor-param: < 0.85 army parity crisis preemption gate
+
   (define-values (bo-world bo-scouts)
     (build-bo-eval-world-and-scouts st input))
 
@@ -607,6 +611,12 @@
   ;; Stage 3: Worker, Expansion & TownHall Governor (Disjoint P/T workers -> Expand -> OC/PF)
   (define we-plan
     (plan-worker-and-expand! st ledger input bo-front #:goals goals))
+  (define imminent-crisis-outnumbered?
+    (and (or real-home-threat?
+             (memq (worker-expand-plan-posture we-plan) '(defend-worker-rush defend-rush)))
+         (or (< ally-val-now (* 0.85 (max 150.0 bel-enemy-val-now))) ; governor-param: < 0.85 value parity
+             (< ally-sup-now (* 0.85 (max 4.0 home-sup-34 (worker-expand-plan-army-safety-floor we-plan))))))) ; governor-param: < 0.85 supply parity
+  (set-ledger-crisis-preempt?! ledger imminent-crisis-outnumbered?)
 
   ;; Post-190 Maxout Supply-Cycling & T1 Clutter Suppression (`endgame-supply-cycling.rkt`)
   (define cycling-dir
@@ -655,20 +665,22 @@
     (set! desired-addons
           (run-infra-scaler! ledger input bo-front we-plan comp-mix)))
 
-  ;; Decoupled Gas Stoichiometry Report (`G*` strictly independent of `worker-target`)
+  ;; Decoupled Gas Stoichiometry Report (`G*` strictly independent of `worker-target` & mineral `sav=`)
   (define gas-pull-cnt
     (if (bo-front-result? bo-front)
         (bo-front-result-active-gas-pull-count bo-front)
         0))
   (define bo-owns-geysers?
     (and (bo-front-result? bo-front)
-         (not (bo-front-result-handoff-active? bo-front))))
+         (not (bo-front-result-handoff-active? bo-front))
+         (< (macro-step-input-supply-used input) 38))) ; pro-data: past 38 supply, closed-loop G* paces 2-base gas
   (define flow-report
     (compute-flow-stoichiometry ledger input
                                 #:comp-mix comp-mix
                                 #:active-gas-pull-count gas-pull-cnt
                                 #:rich-geysers rich-geysers
-                                #:bo-saturate-geysers? bo-owns-geysers?))
+                                #:bo-saturate-geysers? bo-owns-geysers?
+                                #:hysteresis-key st))
   (set-macro-engine-state-last-flow-report! st flow-report)
 
   ;; Macro Energy Ability Delegation (`macro-ability-policy.rkt`)

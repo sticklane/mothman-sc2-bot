@@ -4449,9 +4449,12 @@
     [(number? explicit) (max 0 (exact-round explicit))]
     [(and (eq? kind 'self)
           (or (number? (hash-ref obs 'mineral-harvesters #f))
+              (number? (hash-ref obs 'gas-harvesters #f))
               (number? (hash-ref obs 'vespene-harvesters #f))))
      (+ (max 0 (safe-int (hash-ref obs 'mineral-harvesters 0) 0))
-        (max 0 (safe-int (hash-ref obs 'vespene-harvesters 0) 0)))]
+        (max 0 (safe-int (or (hash-ref obs 'gas-harvesters #f)
+                             (hash-ref obs 'vespene-harvesters 0))
+                         0)))]
     [else
      (define unit-cnt
        (for/sum ([u (in-list (safe-hash-list raw-units))])
@@ -4473,6 +4476,7 @@
         (number? (hash-ref obs 'food-workers #f))
         (number? (hash-ref obs 'harvesters #f))
         (number? (hash-ref obs 'mineral-harvesters #f))
+        (number? (hash-ref obs 'gas-harvesters #f))
         (number? (hash-ref obs 'vespene-harvesters #f))))
   (define obs-w (mirror-obs-worker-count obs raw-units 'self))
   (if (or has-explicit? (> obs-w 0))
@@ -6116,10 +6120,16 @@
     [else
      (values #f #f)]))
 
+(define (finite-nonneg-real->fl v)
+  (and (real? v)
+       (not (nan? v))
+       (not (infinite? v))
+       (max 0.0 (exact->inexact v)))) ; physics: finite nonnegative flonum coercion
+
 ;; Computes calibrated (values win-prob snowball-adv) strictly from economic/combat/trade fundamentals:
 ;; workers, combat-only army supply & resource value (excluding buildings, eggs, overlords, workers),
-;; trade efficiency, and upgrades. Unspent mineral/gas banks and structure counts have 0.0 weight
-;; and can never inflate win-prob into 0.73-1.00 when behind on fundamentals.
+;; trade efficiency, and upgrades, taking `max(visible, believed)` when OWM beliefs are supplied so
+;; scouting a lone worker while an enemy army sits in fog never inflates `win-prob` to `0.99`.
 (define (compute-calibrated-advantage-breakdown
          [raw-obs (hash)]
          #:our-workers [kw-our-w #f]
@@ -6134,6 +6144,10 @@
          #:enemy-upgrades [kw-en-upg #f]
          #:own-bases [kw-own-b #f]
          #:enemy-bases [kw-en-b #f]
+         #:owm-enemy-workers [kw-owm-en-w #f]
+         #:owm-enemy-army-val [kw-owm-en-val #f]
+         #:owm-enemy-army-sup [kw-owm-en-sup #f]
+         #:owm-enemy-bases [kw-owm-en-b #f]
          #:hidden-expand-posterior [kw-hexp #f]
          #:mstate [mstate #f])
   (define obs (if (hash? raw-obs) raw-obs (hash)))
@@ -6143,6 +6157,18 @@
                           (safe-hash-list (hash-ref obs 'enemy-units '()))))
   (define unit-counts-ht (hash-ref obs 'unit-counts #f))
   (define enemy-counts-ht (hash-ref obs 'enemy-unit-counts #f))
+  (define owm-en-w
+    (or (finite-nonneg-real->fl kw-owm-en-w)
+        (finite-nonneg-real->fl (hash-ref obs 'owm-estimated-enemy-workers #f))))
+  (define owm-en-val
+    (or (finite-nonneg-real->fl kw-owm-en-val)
+        (finite-nonneg-real->fl (hash-ref obs 'owm-believed-enemy-army-val #f))))
+  (define owm-en-sup
+    (or (finite-nonneg-real->fl kw-owm-en-sup)
+        (finite-nonneg-real->fl (hash-ref obs 'owm-believed-enemy-army-sup #f))))
+  (define owm-en-b
+    (or (finite-nonneg-real->fl kw-owm-en-b)
+        (finite-nonneg-real->fl (hash-ref obs 'owm-estimated-enemy-bases #f))))
   (define has-self-worker-info?
     (or (number? kw-our-w)
         (number? (hash-ref obs 'worker-count #f))
@@ -6150,12 +6176,13 @@
         (number? (hash-ref obs 'food-workers #f))
         (number? (hash-ref obs 'harvesters #f))
         (number? (hash-ref obs 'mineral-harvesters #f))
+        (number? (hash-ref obs 'gas-harvesters #f))
         (number? (hash-ref obs 'vespene-harvesters #f))
         (and (hash? unit-counts-ht)
              (> (+ (safe-int (hash-ref unit-counts-ht 'drone 0) 0)
                    (safe-int (hash-ref unit-counts-ht 'scv 0) 0)
                    (safe-int (hash-ref unit-counts-ht 'probe 0) 0))
-                0))
+                0)) ; physics: positive worker count in unit-counts
         (for/or ([u (in-list ally-units)])
           (memq (unit-type-sym u) '(drone scv probe)))))
   (define our-w
@@ -6164,7 +6191,7 @@
           (cond
             [(number? kw-our-w) (exact-round kw-our-w)]
             [has-self-worker-info? (mirror-obs-worker-count obs ally-units 'self)]
-            [else 12]))))
+            [else 12])))) ; physics: 12 starting workers in LotV
   (define has-enemy-worker-info?
     (or (number? kw-en-w)
         (number? (hash-ref obs 'enemy-worker-count #f))
@@ -6173,20 +6200,24 @@
              (> (+ (safe-int (hash-ref enemy-counts-ht 'drone 0) 0)
                    (safe-int (hash-ref enemy-counts-ht 'scv 0) 0)
                    (safe-int (hash-ref enemy-counts-ht 'probe 0) 0))
-                0))
+                0)) ; physics: positive enemy worker count
         (for/or ([u (in-list enemy-units)])
           (memq (unit-type-sym u) '(drone scv probe)))))
-  (define en-w
+  (define vis-en-w
     (exact->inexact
      (max 0
           (cond
             [(number? kw-en-w) (exact-round kw-en-w)]
             [has-enemy-worker-info? (mirror-obs-worker-count obs enemy-units 'enemy)]
             [(number? (hash-ref obs 'predicted-enemy-workers #f))
-             (safe-int (hash-ref obs 'predicted-enemy-workers 12) 12)]
+             (safe-int (hash-ref obs 'predicted-enemy-workers 12) 12)] ; physics: 12 starting workers
             [(and mstate (number? (mirror-mind-state-predicted-enemy-workers mstate)))
-             (safe-int (mirror-mind-state-predicted-enemy-workers mstate) 12)]
+             (safe-int (mirror-mind-state-predicted-enemy-workers mstate) 12)] ; physics: 12 starting workers
             [else (exact-round our-w)]))))
+  (define en-w
+    (if owm-en-w
+        (max vis-en-w (exact->inexact (exact-round owm-en-w))) ; physics: max(visible, OWM believed) enemy workers
+        vis-en-w))
   (define-values (obs-our-sup obs-our-val)
     (mirror-extract-combat-supply-and-value ally-units unit-counts-ht))
   (define-values (obs-en-sup obs-en-val)
@@ -6201,7 +6232,7 @@
             [(number? (hash-ref obs 'our-army-supply #f)) (hash-ref obs 'our-army-supply 0.0)]
             [(number? (hash-ref obs 'army-supply #f)) (hash-ref obs 'army-supply 0.0)]
             [else 0.0]))))
-  (define en-sup
+  (define vis-en-sup
     (exact->inexact
      (max 0.0
           (cond
@@ -6211,14 +6242,22 @@
             [(number? (hash-ref obs 'enemy-army-supply #f)) (hash-ref obs 'enemy-army-supply 0.0)]
             [(number? (hash-ref obs 'enemy-threat-supply #f)) (hash-ref obs 'enemy-threat-supply 0.0)]
             [else 0.0]))))
+  (define bel-sup-from-val
+    (if (and (not owm-en-sup) owm-en-val)
+        (/ owm-en-val 78.0) ; physics: ~78 weighted resource value per army supply
+        0.0))
+  (define en-sup
+    (max vis-en-sup (or owm-en-sup 0.0) bel-sup-from-val)) ; physics: max(visible, OWM believed) enemy army supply
   (define our-val
     (if (and obs-our-val (not (number? kw-our-sup)))
         obs-our-val
-        (* 62.5 our-sup)))
-  (define en-val
+        (* 62.5 our-sup))) ; physics: 62.5 baseline resource value per supply
+  (define vis-en-val
     (if (and obs-en-val (not (number? kw-en-sup)))
         obs-en-val
-        (* 62.5 en-sup)))
+        (* 62.5 vis-en-sup))) ; physics: 62.5 baseline resource value per supply
+  (define en-val
+    (max vis-en-val (or owm-en-val 0.0) (* 62.5 en-sup))) ; physics: max(visible, OWM believed) enemy army value
   (define raw-our-lost
     (or (and (number? kw-our-lost) kw-our-lost)
         (and (number? (hash-ref obs 'our-lost-value #f)) (hash-ref obs 'our-lost-value #f))
@@ -6302,7 +6341,7 @@
       [else
        (define cnt (count-th-bldgs (hash-ref obs 'ally-buildings '())))
        (and (> cnt 0) cnt)]))
-  (define en-b
+  (define vis-en-b
     (cond
       [(number? kw-en-b) (max 1 (exact-round kw-en-b))]
       [(number? (hash-ref obs 'enemy-confirmed-bases #f))
@@ -6314,6 +6353,10 @@
             (if (and mstate (number? (mirror-mind-state-predicted-enemy-bases mstate)))
                 (safe-int (mirror-mind-state-predicted-enemy-bases mstate) 0)
                 0))]))
+  (define en-b
+    (if owm-en-b
+        (max vis-en-b (max 1 (exact-round owm-en-b))) ; physics: max(visible, OWM believed) enemy bases
+        vis-en-b))
   (define hexp-p
     (cond
       [(number? kw-hexp) (exact->inexact kw-hexp)]
@@ -6368,6 +6411,10 @@
          #:enemy-upgrades [kw-en-upg #f]
          #:own-bases [kw-own-b #f]
          #:enemy-bases [kw-en-b #f]
+         #:owm-enemy-workers [kw-owm-en-w #f]
+         #:owm-enemy-army-val [kw-owm-en-val #f]
+         #:owm-enemy-army-sup [kw-owm-en-sup #f]
+         #:owm-enemy-bases [kw-owm-en-b #f]
          #:hidden-expand-posterior [kw-hexp #f]
          #:mstate [mstate #f])
   (define-values (wp _sb _os _es _tr)
@@ -6385,6 +6432,10 @@
      #:enemy-upgrades kw-en-upg
      #:own-bases kw-own-b
      #:enemy-bases kw-en-b
+     #:owm-enemy-workers kw-owm-en-w
+     #:owm-enemy-army-val kw-owm-en-val
+     #:owm-enemy-army-sup kw-owm-en-sup
+     #:owm-enemy-bases kw-owm-en-b
      #:hidden-expand-posterior kw-hexp
      #:mstate mstate))
   wp)
@@ -6403,6 +6454,10 @@
          #:enemy-upgrades [kw-en-upg #f]
          #:own-bases [kw-own-b #f]
          #:enemy-bases [kw-en-b #f]
+         #:owm-enemy-workers [kw-owm-en-w #f]
+         #:owm-enemy-army-val [kw-owm-en-val #f]
+         #:owm-enemy-army-sup [kw-owm-en-sup #f]
+         #:owm-enemy-bases [kw-owm-en-b #f]
          #:hidden-expand-posterior [kw-hexp #f]
          #:mstate [mstate #f])
   (define-values (_wp sb _os _es _tr)
@@ -6420,6 +6475,10 @@
      #:enemy-upgrades kw-en-upg
      #:own-bases kw-own-b
      #:enemy-bases kw-en-b
+     #:owm-enemy-workers kw-owm-en-w
+     #:owm-enemy-army-val kw-owm-en-val
+     #:owm-enemy-army-sup kw-owm-en-sup
+     #:owm-enemy-bases kw-owm-en-b
      #:hidden-expand-posterior kw-hexp
      #:mstate mstate))
   sb)

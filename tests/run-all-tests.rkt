@@ -59,7 +59,8 @@
     "l66-mode-and-stealth-safety-test.rkt"
     "l89-frame-perception-test.rkt"
     "l96b-canonical-base-counting-test.rkt"
-    "sc2-protobuf-ws-test.rkt"))
+    "sc2-protobuf-ws-test.rkt"
+    "wire-schema-contract-test.rkt"))
 
 (define total-assertions 0)
 (define suite-start-total-ms (current-inexact-monotonic-milliseconds))

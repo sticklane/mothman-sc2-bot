@@ -1,0 +1,709 @@
+#lang racket/base
+
+;; =============================================================================
+;; Canonical Wire Schema, Physics Constants & Physical Placement Contract Suite
+;; (`tests/wire-schema-contract-test.rkt`)
+;; =============================================================================
+
+(require racket/bytes
+         racket/list
+         racket/math
+         racket/port
+         racket/set
+         "../lib/sc2-game-constants.rkt"
+         "../lib/sc2-placement.rkt"
+         "../lib/sc2-protobuf-ws.rkt"
+         "../lib/fairplay/fairplay-types.rkt")
+
+(define total-checks 0)
+
+(define (assert-true! label cond-val)
+  (set! total-checks (add1 total-checks))
+  (unless cond-val
+    (error 'wire-schema-contract-test "FAILED: ~a" label)))
+
+(define (assert-eq! label actual expected)
+  (set! total-checks (add1 total-checks))
+  (unless (equal? actual expected)
+    (error 'wire-schema-contract-test "FAILED ~a: expected ~s, got ~s" label expected actual)))
+
+(define (assert-approx! label actual expected [eps 1e-3])
+  (set! total-checks (add1 total-checks))
+  (unless (and (real? actual) (<= (abs (- actual expected)) eps))
+    (error 'wire-schema-contract-test "FAILED ~a: expected ~a +/- ~a, got ~s" label expected eps actual)))
+
+(define (pt-dist2d x1 y1 x2 y2)
+  (sqrt (+ (sqr (- x1 x2)) (sqr (- y1 y2)))))
+
+;; -----------------------------------------------------------------------------
+;; Protobuf Binary Fixture Helpers (exact s2clientprotocol wire encoding)
+;; -----------------------------------------------------------------------------
+(define (enc-size2d w h)
+  (bytes-append (encode-int32 1 w) (encode-int32 2 h)))
+
+(define (enc-image-data bpp w h raw-bytes)
+  (bytes-append (encode-int32 1 bpp)
+                (encode-submessage-field 2 (enc-size2d w h))
+                (encode-bytes-field 3 raw-bytes)))
+
+(define (enc-unit-order ab-id #:pos [pos #f] #:target-tag [ttag 0] #:progress [prog 0.0])
+  (bytes-append
+   (encode-uint32 1 ab-id)
+   (if pos
+       (encode-submessage-field 2 (encode-point3d (car pos) (cdr pos) 8.0))
+       #"")
+   (if (> ttag 0) (encode-uint64 3 ttag) #"")
+   (encode-float32 4 prog)))
+
+(define (enc-rally-target x y [ttag 0])
+  (bytes-append
+   (encode-submessage-field 1 (encode-point3d x y 8.0))
+   (if (> ttag 0) (encode-uint64 2 ttag) #"")))
+
+(define (enc-raw-unit #:display-type [disp 1]
+                      #:alliance [ally 1]
+                      #:tag tag
+                      #:unit-type utype
+                      #:owner [owner 1]
+                      #:x x
+                      #:y y
+                      #:z [z 8.0]
+                      #:radius [rad 0.5]
+                      #:build-progress [bprog 1.0]
+                      #:cloak [cloak 3]
+                      #:hp [hp 100.0]
+                      #:hp-max [hp-max 100.0]
+                      #:sh [sh 0.0]
+                      #:sh-max [sh-max 0.0]
+                      #:en [en 0.0]
+                      #:en-max [en-max 0.0]
+                      #:minerals [mins 0]
+                      #:vespene [vesp 0]
+                      #:flying? [fly? #f]
+                      #:burrowed? [burr? #f]
+                      #:powered? [pow? #t]
+                      #:orders [ords '()]
+                      #:buffs [buffs '()]
+                      #:assigned-harvesters [asgn 0]
+                      #:ideal-harvesters [ideal 0]
+                      #:weapon-cooldown [wcd 0.0]
+                      #:rallies [rallies '()])
+  (bytes-append
+   (encode-int32 1 disp)
+   (encode-int32 2 ally)
+   (encode-uint64 3 tag)
+   (encode-uint32 4 utype)
+   (encode-int32 5 owner)
+   (encode-submessage-field 6 (encode-point3d x y z))
+   (encode-float32 8 rad)
+   (encode-float32 9 bprog)
+   (encode-int32 10 cloak)
+   (encode-float32 14 hp)
+   (encode-float32 15 hp-max)
+   (encode-float32 16 sh)
+   (encode-float32 36 sh-max)
+   (encode-float32 17 en)
+   (encode-float32 37 en-max)
+   (if (> mins 0) (encode-int32 18 mins) #"")
+   (if (> vesp 0) (encode-int32 19 vesp) #"")
+   (encode-bool 20 fly?)
+   (encode-bool 21 burr?)
+   (encode-bool 35 pow?)
+   (apply bytes-append (for/list ([o (in-list ords)]) (encode-submessage-field 22 o)))
+   (apply bytes-append (for/list ([b (in-list buffs)]) (encode-uint32 27 b)))
+   (encode-int32 28 asgn)
+   (encode-int32 29 ideal)
+   (encode-float32 30 wcd)
+   (apply bytes-append (for/list ([rt (in-list rallies)]) (encode-submessage-field 45 rt)))))
+
+(define (enc-power-source x y radius tag)
+  (bytes-append
+   (encode-submessage-field 1 (encode-point3d x y 8.0))
+   (encode-float32 2 radius)
+   (encode-uint64 3 tag)))
+
+(define (enc-action-error unit-tag ability-id result-code)
+  (bytes-append
+   (encode-uint64 1 unit-tag)
+   (encode-uint32 2 ability-id)
+   (encode-int32 3 result-code)))
+
+(define (enc-player-common #:player-id [pid 1]
+                           #:minerals [mins 400]
+                           #:vespene [vesp 200]
+                           #:food-cap [fcap 46]
+                           #:food-used [fused 34]
+                           #:food-army [farmy 12]
+                           #:food-workers [fwork 22]
+                           #:warp-gate-count [wg-cnt 0])
+  (bytes-append
+   (encode-uint32 1 pid)
+   (encode-uint32 2 mins)
+   (encode-uint32 3 vesp)
+   (encode-uint32 4 fcap)
+   (encode-uint32 5 fused)
+   (encode-uint32 6 farmy)
+   (encode-uint32 7 fwork)
+   (encode-uint32 10 wg-cnt)))
+
+(define (make-test-game-info w h)
+  (define total-bits (* w h))
+  (define nbytes (quotient (+ total-bits 7) 8))
+  (define all-ones (make-bytes nbytes #xFF))
+  (define flat-h (make-bytes (* w h) 128))
+  (define pg (sc2-image-grid 1 w h all-ones #f #f))
+  (define thg (sc2-image-grid 8 w h flat-h #f #f))
+  (define plg (sc2-image-grid 1 w h all-ones #f #f))
+  (sc2-game-info "ContractMap" ""
+                 (list (hash 'player-id 1 'race-requested 'Protoss)
+                       (hash 'player-id 2 'race-requested 'Terran))
+                 (cons w h)
+                 (hash 'x0 8 'y0 8 'x1 (- w 8) 'y1 (- h 8))
+                 (list (sc2-point2d 32.5 32.5) (sc2-point2d 143.5 143.5))
+                 pg thg plg))
+
+(printf "=================================================================\n")
+(printf "SUITE: Canonical Wire Schema, Physics & Placement Contract Tests\n")
+(printf "=================================================================\n")
+
+;; -----------------------------------------------------------------------------
+;; 1. Physics Constants Contract (`sc2-game-constants.rkt`)
+;; -----------------------------------------------------------------------------
+(printf "[1/6] Verifying Widow Mine DPS & Shimmer DisplayType.Hidden constants...\n")
+(let ()
+  (define wm-stats (sc2-unit-combat-stats 'widow-mine-burrowed))
+  (define tank-stats (sc2-unit-combat-stats 'siege-tank-sieged))
+  (assert-approx! "widow-mine-burrowed-ground-dps-4.31"
+                  (hash-ref wm-stats 'ground-dps) 4.31 1e-4)
+  (assert-approx! "widow-mine-burrowed-air-dps-4.31"
+                  (hash-ref wm-stats 'air-dps) 4.31 1e-4)
+  (assert-true! "widow-mine-never-outscores-sieged-tank-base-dps"
+                (< (hash-ref wm-stats 'ground-dps) (hash-ref tank-stats 'ground-dps)))
+  (assert-eq! "shimmer-display-type-hidden-equals-3"
+              SC2-SHIMMER-DISPLAY-TYPE-HIDDEN 3))
+
+;; -----------------------------------------------------------------------------
+;; 2. Full Binary Protobuf -> `sc2-observation->runtime-obs-hash` Schema Contract
+;; -----------------------------------------------------------------------------
+(printf "[2/6] Verifying binary ResponseObservation -> runtime obs canonical schema...\n")
+(let ()
+  (define gw 96)
+  (define gh 96)
+  (define gi (make-test-game-info gw gh))
+  ;; Visibility grid: default 0 (unexplored), (20,20)=1 (fogged), (32,32)=2 (visible)
+  (define vis-raw (make-bytes (* gw gh) 0))
+  (bytes-set! vis-raw (+ 20 (* 20 gw)) 1)
+  (bytes-set! vis-raw (+ 32 (* 32 gw)) 2)
+  ;; Creep grid: 1-bpp all 1s
+  (define creep-raw (make-bytes (quotient (* gw gh) 8) #xFF))
+
+  (define map-state-bytes
+    (bytes-append
+     (encode-submessage-field 1 (enc-image-data 8 gw gh vis-raw))
+     (encode-submessage-field 2 (enc-image-data 1 gw gh creep-raw))))
+
+  (define player-raw-bytes
+    (bytes-append
+     (encode-submessage-field 1 (enc-power-source 38.0 34.0 6.5 2002))
+     (encode-submessage-field 2 (encode-point3d 32.5 32.5 12.0))))
+
+  (define unit-msgs
+    (list
+     ;; Main Nexus with 16/16 harvesters, training Probe, and 2 rally_targets (mineral tag + ground point)
+     (enc-raw-unit #:tag 2001 #:unit-type 59 #:x 32.5 #:y 32.5 #:radius 2.75
+                   #:hp 1000.0 #:hp-max 1000.0 #:sh 1000.0 #:sh-max 1000.0
+                   #:en 75.0 #:en-max 200.0
+                   #:assigned-harvesters 16 #:ideal-harvesters 16
+                   #:orders (list (enc-unit-order 1006 #:progress 0.65))
+                   #:rallies (list (enc-rally-target 26.5 32.5 9101)
+                                   (enc-rally-target 40.0 36.0 0)))
+     ;; Pylon (power source)
+     (enc-raw-unit #:tag 2002 #:unit-type 60 #:x 38.0 #:y 34.0 #:radius 1.0
+                   #:hp 200.0 #:hp-max 200.0 #:sh 200.0 #:sh-max 200.0)
+     ;; Assimilator with 3/3 harvesters
+     (enc-raw-unit #:tag 2003 #:unit-type 61 #:x 32.5 #:y 39.5 #:radius 1.5
+                   #:hp 450.0 #:hp-max 450.0 #:sh 450.0 #:sh-max 450.0
+                   #:vespene 1840 #:assigned-harvesters 3 #:ideal-harvesters 3)
+     ;; Probe carrying minerals (buff 271) with shift-queued build order (idx 1)
+     (enc-raw-unit #:tag 3001 #:unit-type 84 #:x 30.0 #:y 32.5 #:radius 0.375
+                   #:hp 20.0 #:hp-max 20.0 #:sh 20.0 #:sh-max 20.0
+                   #:buffs '(271)
+                   #:orders (list (enc-unit-order 299 #:target-tag 2001 #:progress 0.0)
+                                  (enc-unit-order 883 #:pos '(41.5 . 34.5) #:progress 0.0)))
+     ;; Probe carrying Protoss vespene (buff 274)
+     (enc-raw-unit #:tag 3002 #:unit-type 84 #:x 32.5 #:y 37.5 #:radius 0.375
+                   #:hp 20.0 #:hp-max 20.0 #:sh 20.0 #:sh-max 20.0
+                   #:buffs '(274))
+     ;; Ally Stalker with 18.0f weapon cooldown
+     (enc-raw-unit #:tag 3003 #:unit-type 74 #:x 42.0 #:y 36.0 #:radius 0.625
+                   #:hp 80.0 #:hp-max 80.0 #:sh 80.0 #:sh-max 80.0
+                   #:weapon-cooldown 18.0)
+     ;; Mature burrowed Creep Tumor (ally structure + appended to ally-units)
+     (enc-raw-unit #:tag 2099 #:unit-type 137 #:x 44.5 #:y 44.5 #:radius 0.5
+                   #:hp 50.0 #:hp-max 50.0 #:burrowed? #t
+                   #:orders (list (enc-unit-order 1694 #:pos '(50.5 . 44.5) #:progress 0.25)))
+     ;; Enemy Siege Tank (Sieged) with 48.0f (2.14s >= 1.9s) weapon cooldown & Snapshot display_type=2
+     (enc-raw-unit #:display-type 2 #:alliance 4 #:owner 2 #:tag 4001 #:unit-type 32
+                   #:x 70.5 #:y 70.5 #:radius 0.875 #:hp 175.0 #:hp-max 175.0
+                   #:weapon-cooldown 48.0)
+     ;; Enemy Hidden shimmer unit (`display_type = 3`, `cloak = 3`)
+     (enc-raw-unit #:display-type 3 #:alliance 4 #:owner 2 #:tag 4002 #:unit-type 76
+                   #:x 52.0 #:y 52.0 #:radius 0.375 #:hp 40.0 #:hp-max 40.0 #:sh 80.0 #:sh-max 80.0)
+     ;; Enemy SCV carrying gas (`buff 273`)
+     (enc-raw-unit #:display-type 1 #:alliance 4 #:owner 2 #:tag 4003 #:unit-type 45
+                   #:x 72.0 #:y 72.0 #:radius 0.375 #:hp 45.0 #:hp-max 45.0 #:buffs '(273))
+     ;; Neutral Mineral Field (`1125` minerals)
+     (enc-raw-unit #:alliance 3 #:owner 0 #:tag 9101 #:unit-type 341
+                   #:x 26.5 #:y 32.5 #:radius 1.0 #:minerals 1125)
+     ;; Neutral Vespene Geyser (`2100` vespene)
+     (enc-raw-unit #:alliance 3 #:owner 0 #:tag 9201 #:unit-type 342
+                   #:x 26.5 #:y 39.5 #:radius 1.5 #:vespene 2100)))
+
+  (define obs-raw-bytes
+    (bytes-append
+     (encode-submessage-field 1 player-raw-bytes)
+     (apply bytes-append (for/list ([u (in-list unit-msgs)]) (encode-submessage-field 2 u)))
+     (encode-submessage-field 3 map-state-bytes)))
+
+  (define obs-inner-bytes
+    (bytes-append
+     (encode-uint32 9 448)
+     (encode-submessage-field 1 (enc-player-common #:minerals 550 #:vespene 225 #:warp-gate-count 2))
+     (encode-submessage-field 5 obs-raw-bytes)))
+
+  (define resp-obs-bytes
+    (bytes-append
+     (encode-submessage-field 2 (enc-action-error 3001 1165 49)) ;; CantBuildTooFarFromCreepSource -> 'roach-warren
+     (encode-submessage-field 2 (enc-action-error 3002 883 50))  ;; CantBuildTooFarFromBuildPowerSource -> 'gateway
+     (encode-submessage-field 2 (enc-action-error 3001 318 9))   ;; NotEnoughMinerals -> 'command-center
+     (encode-submessage-field 3 obs-inner-bytes)))
+
+  (define full-resp-bytes
+    (bytes-append
+     (encode-submessage-field 10 resp-obs-bytes)
+     (encode-int32 99 3)))
+
+  (define decoded-resp (decode-sc2-response full-resp-bytes))
+  (define obs-pkt (sc2-response-observation decoded-resp))
+  (assert-true! "decoded-sc2-observation-struct" (sc2-observation? obs-pkt))
+
+  (define h (sc2-observation->runtime-obs-hash obs-pkt #:game-info gi #:configured-race 'Protoss))
+
+  ;; Top-level obs keys
+  (assert-eq! "obs-frame" (hash-ref h 'frame) 448)
+  (assert-eq! "obs-gas-harvesters" (hash-ref h 'gas-harvesters) 3)
+  (assert-eq! "obs-vespene-harvesters-alias" (hash-ref h 'vespene-harvesters) 3)
+  (assert-eq! "obs-mineral-harvesters" (hash-ref h 'mineral-harvesters) 16)
+  (assert-eq! "obs-map-width" (hash-ref h 'map-width) gw)
+  (assert-eq! "obs-map-height" (hash-ref h 'map-height) gh)
+  (assert-eq! "obs-warp-gate-count" (hash-ref h 'warp-gate-count) 2)
+
+  ;; Power sources
+  (define psrcs (hash-ref h 'power-sources))
+  (assert-eq! "obs-power-sources-len" (length psrcs) 1)
+  (assert-approx! "obs-power-source-x" (hash-ref (first psrcs) 'x) 38.0)
+  (assert-approx! "obs-power-source-y" (hash-ref (first psrcs) 'y) 34.0)
+  (assert-approx! "obs-power-source-radius" (hash-ref (first psrcs) 'radius) 6.5)
+  (assert-eq! "obs-power-source-tag" (hash-ref (first psrcs) 'tag) 2002)
+
+  ;; Action errors & wire-placement-refusals
+  (define aerrs (hash-ref h 'action-errors))
+  (assert-eq! "obs-action-errors-len" (length aerrs) 3)
+  (define wref (hash-ref h 'wire-placement-refusals))
+  (assert-true! "wire-refusal-roach-warren-active" (> (hash-ref wref 'roach-warren 0) 448))
+  (assert-true! "wire-refusal-gateway-active" (> (hash-ref wref 'gateway 0) 448))
+  (assert-true! "wire-refusal-command-center-active" (> (hash-ref wref 'command-center 0) 448))
+
+  ;; Map grids & visibility
+  (define mgrids (hash-ref h 'map-grids))
+  (assert-true! "map-grids-visibility-bytes" (bytes? (hash-ref mgrids 'visibility)))
+  (define vref (hash-ref mgrids 'visibility-ref))
+  (assert-true! "map-grids-visibility-ref-proc" (procedure? vref))
+  (assert-eq! "visibility-ref-unexplored-0" (vref 10 10) 0)
+  (assert-eq! "visibility-ref-fogged-1" (vref 20 20) 1)
+  (assert-eq! "visibility-ref-visible-2" (vref 32 32) 2)
+
+  ;; Mineral patches & geysers dual keys
+  (define mp0 (first (hash-ref h 'mineral-patches)))
+  (assert-eq! "mineral-patch-minerals" (hash-ref mp0 'minerals) 1125)
+  (assert-eq! "mineral-patch-mineral-contents" (hash-ref mp0 'mineral-contents) 1125)
+  (define gy0 (first (hash-ref h 'geysers)))
+  (assert-eq! "geyser-vespene" (hash-ref gy0 'vespene) 2100)
+  (assert-eq! "geyser-vespene-contents" (hash-ref gy0 'vespene-contents) 2100)
+
+  ;; Buildings: harvesters, rally-targets, warp-cooldown, symmetric orders, in-transit keys
+  (define bldgs (hash-ref h 'ally-buildings))
+  (define nex (findf (lambda (b) (= (hash-ref b 'id 0) 2001)) bldgs))
+  (define gas-b (findf (lambda (b) (= (hash-ref b 'id 0) 2003)) bldgs))
+  (define in-tr (findf (lambda (b) (eq? (hash-ref b 'in-transit? #f) #t)) bldgs))
+  (assert-eq! "nexus-assigned-harvesters" (hash-ref nex 'assigned-harvesters) 16)
+  (assert-eq! "nexus-ideal-harvesters" (hash-ref nex 'ideal-harvesters) 16)
+  (assert-approx! "nexus-warp-cooldown" (hash-ref nex 'warp-cooldown) 0.0)
+  (assert-eq! "assimilator-assigned-harvesters" (hash-ref gas-b 'assigned-harvesters) 3)
+  (assert-eq! "assimilator-ideal-harvesters" (hash-ref gas-b 'ideal-harvesters) 3)
+  (assert-eq! "assimilator-vespene" (hash-ref gas-b 'vespene) 1840)
+  (assert-eq! "assimilator-vespene-contents" (hash-ref gas-b 'vespene-contents) 1840)
+
+  (define rts (hash-ref nex 'rally-targets))
+  (assert-eq! "nexus-rally-targets-len" (length rts) 2)
+  (assert-approx! "nexus-rally-0-x" (hash-ref (first rts) 'x) 26.5)
+  (assert-approx! "nexus-rally-0-y" (hash-ref (first rts) 'y) 32.5)
+  (assert-eq! "nexus-rally-0-tag" (hash-ref (first rts) 'tag) 9101)
+  (assert-eq! "nexus-rally-1-tag" (hash-ref (second rts) 'tag) 0)
+
+  (assert-true! "in-transit-bldg-present" (hash? in-tr))
+  (assert-eq! "in-transit-assigned-harvesters" (hash-ref in-tr 'assigned-harvesters) 0)
+  (assert-eq! "in-transit-ideal-harvesters" (hash-ref in-tr 'ideal-harvesters) 0)
+  (assert-approx! "in-transit-warp-cooldown" (hash-ref in-tr 'warp-cooldown) 0.0)
+  (assert-eq! "in-transit-rally-targets" (hash-ref in-tr 'rally-targets) '())
+
+  ;; Symmetric `'orders` keys across units AND buildings
+  (define expected-order-keys
+    '(ability-id ability_id ability ability-sym target-id target_tag target-unit-tag
+      target-x target-y tx ty progress))
+  (define nex-ord0 (first (hash-ref nex 'orders)))
+  (define aunits (hash-ref h 'ally-units))
+  (define p3001 (findf (lambda (u) (= (hash-ref u 'id 0) 3001)) aunits))
+  (define p3002 (findf (lambda (u) (= (hash-ref u 'id 0) 3002)) aunits))
+  (define s3003 (findf (lambda (u) (= (hash-ref u 'id 0) 3003)) aunits))
+  (define u-ord0 (first (hash-ref p3001 'orders)))
+  (define u-ord1 (second (hash-ref p3001 'orders)))
+  (for ([k (in-list expected-order-keys)])
+    (assert-true! (format "bldg-order-has-key-~a" k) (hash-has-key? nex-ord0 k))
+    (assert-true! (format "unit-order0-has-key-~a" k) (hash-has-key? u-ord0 k))
+    (assert-true! (format "unit-order1-has-key-~a" k) (hash-has-key? u-ord1 k)))
+  (assert-eq! "unit-order0-target-id" (hash-ref u-ord0 'target-id) 2001)
+  (assert-eq! "unit-order0-target-unit-tag" (hash-ref u-ord0 'target-unit-tag) 2001)
+  (assert-approx! "unit-order1-target-x" (hash-ref u-ord1 'target-x) 41.5)
+  (assert-approx! "unit-order1-target-y" (hash-ref u-ord1 'target-y) 34.5)
+
+  ;; Worker cargo booleans & weapon-cooldown-frames
+  (assert-eq! "probe-3001-carrying-minerals" (hash-ref p3001 'carrying-minerals?) #t)
+  (assert-eq! "probe-3001-not-carrying-vespene" (hash-ref p3001 'carrying-vespene?) #f)
+  (assert-eq! "probe-3002-not-carrying-minerals" (hash-ref p3002 'carrying-minerals?) #f)
+  (assert-eq! "probe-3002-carrying-vespene" (hash-ref p3002 'carrying-vespene?) #t)
+  (assert-approx! "stalker-weapon-cooldown-frames" (hash-ref s3003 'weapon-cooldown-frames) 18.0)
+  (assert-approx! "stalker-weapon-cooldown-sec" (hash-ref s3003 'weapon-cooldown) (/ 18.0 22.4))
+
+  ;; Creep tumor complete keys
+  (define ct0 (first (hash-ref h 'ally-creep-tumors)))
+  (for ([k (in-list '(max-hp orders order-count build-progress flying? radius))])
+    (assert-true! (format "creep-tumor-has-~a" k) (hash-has-key? ct0 k)))
+  (assert-eq! "creep-tumor-max-hp" (hash-ref ct0 'max-hp) 50)
+  (assert-eq! "creep-tumor-order-count" (hash-ref ct0 'order-count) 1)
+  (assert-approx! "creep-tumor-build-progress" (hash-ref ct0 'build-progress) 1.0)
+  (assert-eq! "creep-tumor-flying?" (hash-ref ct0 'flying?) #f)
+  (assert-approx! "creep-tumor-radius" (hash-ref ct0 'radius) 0.5)
+
+  ;; Enemy unit weapon-cooldown-frames (>= 1.9s Tank), shimmer (Hidden=3 vs Snapshot=2), & cargo
+  (define eunits (hash-ref h 'enemy-units))
+  (define etank (findf (lambda (u) (= (hash-ref u 'id 0) 4001)) eunits))
+  (define eshim (findf (lambda (u) (= (hash-ref u 'id 0) 4002)) eunits))
+  (define escv  (findf (lambda (u) (= (hash-ref u 'id 0) 4003)) eunits))
+  (assert-approx! "enemy-tank-weapon-cooldown-frames-48" (hash-ref etank 'weapon-cooldown-frames) 48.0)
+  (assert-eq! "enemy-snapshot-2-not-shimmer" (hash-ref etank 'is-shimmer?) #f)
+  (assert-eq! "enemy-hidden-3-is-shimmer" (hash-ref eshim 'is-shimmer?) #t)
+  (assert-eq! "enemy-scv-carrying-vespene" (hash-ref escv 'carrying-vespene?) #t))
+
+;; -----------------------------------------------------------------------------
+;; 3. Order-Verified Terran `'halted` Detection Contract
+;; -----------------------------------------------------------------------------
+(printf "[3/6] Verifying SCV-order-verified Terran 'halted detection...\n")
+(let ()
+  (define (mk-terran-obs units [loop 600])
+    (sc2-observation->runtime-obs-hash
+     (sc2-observation loop (sc2-player-common 1 300 100 30 20 4 16 0 0 0 0)
+                      units '() '() (sc2-point3d 32.5 32.5 10.0)
+                      '() '() '() '() '() '())
+     #:configured-race 'Terran))
+
+  ;; Case A: Incomplete CC with mining SCV standing 2.0t away (`harvest-gather 295`, NOT building!) -> halted = #t
+  (define cc-inc
+    (sc2-unit 1 1 5001 18 1 (sc2-point3d 64.5 32.5 8.0) 0.0 2.75 0.45 3 #f #t #f
+              600.0 1500.0 0.0 0.0 0.0 0.0 0 0 #f #f #f #t #f '() 0 '() 0 0 0.0 0 0 0 0))
+  (define scv-mining-nearby
+    (sc2-unit 1 1 5101 45 1 (sc2-point3d 63.0 32.5 8.0) 0.0 0.375 1.0 3 #f #t #f
+              45.0 45.0 0.0 0.0 0.0 0.0 0 0 #f #f #f #t #f
+              (list (sc2-unit-order 295 #f 9101 0.0)) 0 '() 0 0 0.0 0 0 0 0))
+  (define rax-addon-inc
+    (sc2-unit 1 1 5002 38 1 (sc2-point3d 35.0 30.0 8.0) 0.0 1.0 0.50 3 #f #t #f
+              200.0 400.0 0.0 0.0 0.0 0.0 0 0 #f #f #f #t #f '() 0 '() 0 0 0.0 0 0 0 0))
+  (define oc-morph-inc
+    (sc2-unit 1 1 5003 132 1 (sc2-point3d 32.5 32.5 8.0) 0.0 2.75 0.60 3 #f #t #f
+              1500.0 1500.0 0.0 0.0 0.0 0.0 0 0 #f #f #f #t #f '() 0 '() 0 0 0.0 0 0 0 0))
+
+  (define obs-a (mk-terran-obs (list cc-inc scv-mining-nearby rax-addon-inc oc-morph-inc) 600))
+  (define bldgs-a (hash-ref obs-a 'ally-buildings))
+  (assert-eq! "halted-true-when-nearby-scv-only-mining"
+              (hash-ref (findf (lambda (b) (= (hash-ref b 'id) 5001)) bldgs-a) 'halted) #t)
+  (assert-eq! "incomplete-addon-never-halted"
+              (hash-ref (findf (lambda (b) (= (hash-ref b 'id) 5002)) bldgs-a) 'halted) #f)
+  (assert-eq! "morphing-orbital-never-halted"
+              (hash-ref (findf (lambda (b) (= (hash-ref b 'id) 5003)) bldgs-a) 'halted) #f)
+
+  ;; Case B: SCV has active `orders[0] = BUILD_COMMANDCENTER (318)` near `(64.5, 32.5)` -> halted = #f
+  (define scv-building
+    (sc2-unit 1 1 5102 45 1 (sc2-point3d 62.0 32.5 8.0) 0.0 0.375 1.0 3 #f #t #f
+              45.0 45.0 0.0 0.0 0.0 0.0 0 0 #f #f #f #t #f
+              (list (sc2-unit-order 318 (sc2-point3d 64.5 32.5 8.0) 0 0.0)) 0 '() 0 0 0.0 0 0 0 0))
+  (define obs-b (mk-terran-obs (list cc-inc scv-building) 604))
+  (assert-eq! "halted-false-when-scv-has-active-build-order"
+              (hash-ref (first (hash-ref obs-b 'ally-buildings)) 'halted) #f)
+
+  ;; Case C: SCV 18t away dispatched with `orders[0] = SMART (1)` targeting `cc.tag (5001)` -> halted = #f
+  (define scv-resuming-smart
+    (sc2-unit 1 1 5103 45 1 (sc2-point3d 46.5 32.5 8.0) 0.0 0.375 1.0 3 #f #t #f
+              45.0 45.0 0.0 0.0 0.0 0.0 0 0 #f #f #f #t #f
+              (list (sc2-unit-order 1 #f 5001 0.0)) 0 '() 0 0 0.0 0 0 0 0))
+  (define obs-c (mk-terran-obs (list cc-inc scv-resuming-smart) 608))
+  (assert-eq! "halted-false-when-scv-smart-targets-bldg-tag"
+              (hash-ref (first (hash-ref obs-c 'ally-buildings)) 'halted) #f))
+
+;; -----------------------------------------------------------------------------
+;; 4. WarpGate `'warp-cooldown` + `fairplay-step-result->sc2-raw-actions` + Reconciliation
+;; -----------------------------------------------------------------------------
+(printf "[4/6] Verifying WarpGate warp-cooldown stamping & warp_gate_count reconciliation...\n")
+(let ()
+  (hash-clear! SC2-WARPGATE-COOLDOWN-UNTIL)
+  (hash-clear! SC2-WARPGATE-WARP-START-LOOP)
+  (hash-clear! SC2-WARPGATE-HARD-CD-UNTIL)
+  (set-box! SC2-WARPGATE-PREV-LIVE-READY 0)
+  (set-box! SC2-WARPGATE-LAST-LOOP 0)
+
+  (define wg-u
+    (sc2-unit 1 1 7701 133 1 (sc2-point3d 36.5 34.5 8.0) 0.0 1.5 1.0 3 #f #t #f
+              500.0 500.0 500.0 500.0 0.0 0.0 0 0 #f #f #f #t #f '() 0 '() 0 0 0.0 0 0 0 0))
+  (define (mk-wg-obs loop wg-ready-cnt [act-errs '()])
+    (sc2-observation->runtime-obs-hash
+     (sc2-observation loop
+                      (sc2-player-common 1 400 200 46 30 10 20 0 0 wg-ready-cnt 0)
+                      (list wg-u) '() '() (sc2-point3d 36.5 34.5 10.0)
+                      '() '() '() act-errs '() '())
+     #:configured-race 'Protoss))
+
+  ;; Initial ready state at loop 200
+  (define obs0 (mk-wg-obs 200 1))
+  (define wg0 (first (hash-ref obs0 'ally-buildings)))
+  (assert-approx! "warpgate-initial-cooldown-zero" (hash-ref wg0 'warp-cooldown) 0.0)
+  (assert-eq! "warpgate-initial-not-busy" (hash-ref wg0 'busy?) #f)
+
+  ;; Emit Warp-In Stalker (1414) through v2 `fairplay-step-result->sc2-raw-actions` at loop 200
+  (define fb200
+    (attention-feedback 200 36.5 34.5 24.0 18.0 #t 'base-1 16 120.0 100.0 20.0 4 (hasheqv)))
+  (define tel0 (fairplay-telemetry 1 0 1 1 0 0 0 120.0 100.0 20.0))
+  (define fp-res
+    (fairplay-step-result
+     #f
+     (list (fairplay-unit-cmd 1414 'point 38.0 36.0 0 '(7701) #f))
+     fb200
+     tel0))
+  (define raw-acts (fairplay-step-result->sc2-raw-actions fp-res))
+  (assert-eq! "fairplay-emits-1-raw-action" (length raw-acts) 1)
+  (assert-eq! "warpgate-cooldown-until-stamped-715"
+              (hash-ref SC2-WARPGATE-COOLDOWN-UNTIL 7701 0) 715)
+
+  ;; Next tick at loop 220 (`warp_gate_count = 0`): cooldown active (`495 / 22.4 = 22.098s`)
+  (define obs1 (mk-wg-obs 220 0))
+  (define wg1 (first (hash-ref obs1 'ally-buildings)))
+  (assert-approx! "warpgate-cooling-down-seconds" (hash-ref wg1 'warp-cooldown) (/ 495.0 22.4) 1e-2)
+  (assert-eq! "warpgate-cooling-down-busy" (hash-ref wg1 'busy?) #t)
+
+  ;; Chronoboosted completion at loop 540 (`>= 280f` elapsed, `warp_gate_count` steps UP `0 -> 1`)
+  (define obs2 (mk-wg-obs 540 1))
+  (define wg2 (first (hash-ref obs2 'ally-buildings)))
+  (assert-approx! "warpgate-reconciled-ready-by-warp-gate-count" (hash-ref wg2 'warp-cooldown) 0.0)
+  (assert-eq! "warpgate-reconciled-not-busy" (hash-ref wg2 'busy?) #f))
+
+;; -----------------------------------------------------------------------------
+;; 5. `'pending-supply-points` Contract (8 per Depot/Pylon/Overlord, 0 for TownHall)
+;; -----------------------------------------------------------------------------
+(printf "[5/6] Verifying 'pending-supply-points (8 per provider, 0 for TownHalls, zero double-count)...\n")
+(let ()
+  ;; 1 incomplete Depot at (36, 30) with its actively building SCV + 1 SCV walking to 2nd Depot at (42, 30)
+  ;; + 1 incomplete Pylon + 1 Overlord Egg + 1 incomplete Command Center (must contribute 0!)
+  (define dep1
+    (sc2-unit 1 1 6001 19 1 (sc2-point3d 36.0 30.0 8.0) 0.0 1.0 0.5 3 #f #t #f
+              200.0 400.0 0.0 0.0 0.0 0.0 0 0 #f #f #f #t #f '() 0 '() 0 0 0.0 0 0 0 0))
+  (define scv-at-dep1
+    (sc2-unit 1 1 6011 45 1 (sc2-point3d 35.5 30.0 8.0) 0.0 0.375 1.0 3 #f #t #f
+              45.0 45.0 0.0 0.0 0.0 0.0 0 0 #f #f #f #t #f
+              (list (sc2-unit-order 319 (sc2-point3d 36.0 30.0 8.0) 0 0.0)) 0 '() 0 0 0.0 0 0 0 0))
+  (define scv-walking-dep2
+    (sc2-unit 1 1 6012 45 1 (sc2-point3d 33.0 30.0 8.0) 0.0 0.375 1.0 3 #f #t #f
+              45.0 45.0 0.0 0.0 0.0 0.0 0 0 #f #f #f #t #f
+              (list (sc2-unit-order 319 (sc2-point3d 42.0 30.0 8.0) 0 0.0)) 0 '() 0 0 0.0 0 0 0 0))
+  (define pyl1
+    (sc2-unit 1 1 6002 60 1 (sc2-point3d 36.0 36.0 8.0) 0.0 1.0 0.4 3 #f #t #f
+              100.0 200.0 100.0 200.0 0.0 0.0 0 0 #f #f #f #t #f '() 0 '() 0 0 0.0 0 0 0 0))
+  (define ov-egg
+    (sc2-unit 1 1 6003 103 1 (sc2-point3d 32.0 34.0 8.0) 0.0 0.5 1.0 3 #f #t #f
+              200.0 200.0 0.0 0.0 0.0 0.0 0 0 #f #f #f #t #f
+              (list (sc2-unit-order 1344 #f 0 0.5)) 0 '() 0 0 0.0 0 0 0 0))
+  (define cc-building
+    (sc2-unit 1 1 6004 18 1 (sc2-point3d 64.5 32.5 8.0) 0.0 2.75 0.3 3 #f #t #f
+              500.0 1500.0 0.0 0.0 0.0 0.0 0 0 #f #f #f #t #f '() 0 '() 0 0 0.0 0 0 0 0))
+
+  (define obs-sup
+    (sc2-observation->runtime-obs-hash
+     (sc2-observation 800 (sc2-player-common 1 300 100 23 22 4 18 0 0 0 0)
+                      (list dep1 scv-at-dep1 scv-walking-dep2 pyl1 ov-egg cc-building)
+                      '() '() (sc2-point3d 32.5 32.5 10.0)
+                      '() '() '() '() '() '())
+     #:configured-race 'Terran))
+  (assert-eq! "pending-supply-count-equals-4" (hash-ref obs-sup 'pending-supply) 4)
+  (assert-eq! "pending-supply-points-equals-32-excluding-townhall"
+              (hash-ref obs-sup 'pending-supply-points) 32))
+
+;; -----------------------------------------------------------------------------
+;; 6. Hard Physical Placement Legality (`lib/sc2-placement.rkt`)
+;; -----------------------------------------------------------------------------
+(printf "[6/6] Verifying Zerg on-creep SimCity, Protoss powered SimCity & terran-addon-pad-clear?...\n")
+(let ()
+  (define w 128)
+  (define h 128)
+  (define (mk-grids #:place-pred [bpred (lambda (_x _y) 1)]
+                    #:creep-pred [cpred #f])
+    (hash 'width w
+          'height h
+          'pathing-ref (lambda (x y) (if (and (>= x 8) (< x (- w 8)) (>= y 8) (< y (- h 8))) 1 0))
+          'placement-ref (lambda (x y)
+                           (if (and (>= x 8) (< x (- w 8)) (>= y 8) (< y (- h 8)))
+                               (bpred x y)
+                               0))
+          'height-ref (lambda (_x _y) 128)
+          'creep-ref cpred))
+
+  ;; 6a. Zerg SimCity: Main `(32.5, 32.5)` crept (`r <= 10.5t`), Natural `(64.5, 32.5)` & choke OFF-CREEP!
+  (define main-only-creep-ref
+    (lambda (ix iy)
+      (if (<= (pt-dist2d (+ ix 0.5) (+ iy 0.5) 32.5 32.5) 10.5) 1 0)))
+  (define z-grids (mk-grids #:creep-pred main-only-creep-ref))
+  (define z-bldgs (list (hasheq 'id 1 'type 'hatchery 'x 32.5 'y 32.5 'build-progress 1.0)))
+  (define z-mps (list (hasheq 'id 901 'x 24.5 'y 32.5) (hasheq 'id 902 'x 24.5 'y 34.5)))
+
+  (for ([zsym (in-list '(roach-warren evolution-chamber spawning-pool spine-crawler spore-crawler hydralisk-den))])
+    (define-values (zx zy)
+      (solve-pro-simcity-layout-placement
+       zsym 'Zerg 32.5 32.5 64.5 32.5
+       #:enemy-x 100.5 #:enemy-y 100.5
+       #:ally-bldgs z-bldgs
+       #:mineral-patches z-mps
+       #:map-grids z-grids))
+    (assert-true! (format "zerg-~a-returns-real-coords" zsym) (and (real? zx) (real? zy)))
+    (assert-true! (format "zerg-~a-strictly-on-creep" zsym)
+                  (footprint-on-creep? zsym zx zy main-only-creep-ref))
+    (assert-true! (format "zerg-~a-falls-back-from-uncrept-natural-to-main" zsym)
+                  (< (pt-dist2d zx zy 32.5 32.5) 12.0)))
+
+  ;; 6b. Protoss SimCity: ZERO unpowered fallback when no ready Pylon exists; strictly <= 6.5t when Pylon exists
+  (define p-grids (mk-grids))
+  (define p-bldgs-no-pylon
+    (list (hasheq 'id 1 'type 'nexus 'x 32.5 'y 32.5 'build-progress 1.0)
+          (hasheq 'id 2 'type 'pylon 'x 40.0 'y 36.0 'build-progress 0.35))) ;; incomplete Pylon = NO power!
+  (define-values (ugx ugy)
+    (solve-pro-simcity-layout-placement
+     'gateway 'Protoss 32.5 32.5 64.5 32.5
+     #:enemy-x 100.5 #:enemy-y 100.5
+     #:ally-bldgs p-bldgs-no-pylon
+     #:map-grids p-grids))
+  (assert-eq! "protoss-gateway-refuses-unpowered-when-zero-ready-pylons-x" ugx #f)
+  (assert-eq! "protoss-gateway-refuses-unpowered-when-zero-ready-pylons-y" ugy #f)
+
+  ;; Pylon itself does NOT require power and must still place cleanly!
+  (define-values (py-x py-y)
+    (solve-pro-simcity-layout-placement
+     'pylon 'Protoss 32.5 32.5 64.5 32.5
+     #:enemy-x 100.5 #:enemy-y 100.5
+     #:ally-bldgs p-bldgs-no-pylon
+     #:map-grids p-grids))
+  (assert-true! "protoss-pylon-places-without-existing-power" (and (real? py-x) (real? py-y)))
+
+  ;; With 1 ready Pylon at `(42.0, 38.0)` (away from rear mineral shadow), ALL powered structures stay <= 6.5t!
+  (define p-bldgs-1pylon
+    (list (hasheq 'id 1 'type 'nexus 'x 32.5 'y 32.5 'build-progress 1.0)
+          (hasheq 'id 2 'type 'pylon 'x 42.0 'y 38.0 'build-progress 1.0)))
+  (for ([psym (in-list '(gateway cybernetics-core forge robotics-facility twilight-council stargate dark-shrine photon-cannon shield-battery))])
+    (define-values (px py)
+      (solve-pro-simcity-layout-placement
+       psym 'Protoss 32.5 32.5 64.5 32.5
+       #:enemy-x 100.5 #:enemy-y 100.5
+       #:ally-bldgs p-bldgs-1pylon
+       #:mineral-patches z-mps
+       #:map-grids p-grids))
+    (assert-true! (format "protoss-~a-places-with-1-ready-pylon" psym) (and (real? px) (real? py)))
+    (assert-true! (format "protoss-~a-strictly-within-pylon-power-radius" psym)
+                  (<= (pt-dist2d px py 42.0 38.0) 6.5)))
+
+  ;; 6c. `terran-addon-pad-clear?` checking `(+ bx 2.5), (- by 0.5)` 2x2 pad `(33.0, 30.0)`
+  (define rax-b (hasheq 'id 10 'type 'barracks 'x 30.5 'y 30.5 'build-progress 1.0))
+  (define obs-clear
+    (hash 'map-grids (mk-grids)
+          'ally-buildings (list rax-b)
+          'enemy-buildings '()
+          'enemy-units '()
+          'mineral-patches '()
+          'geysers '()
+          'neutral-units '()))
+  (assert-eq! "terran-addon-pad-clear-on-open-ground"
+              (terran-addon-pad-clear? 30.5 30.5 obs-clear) #t)
+
+  ;; Blocked by unbuildable tile at (33, 30)
+  (define obs-unbuildable
+    (hash-set obs-clear 'map-grids
+              (mk-grids #:place-pred (lambda (ix iy) (if (and (= ix 33) (= iy 30)) 0 1)))))
+  (assert-eq! "terran-addon-pad-blocked-by-terrain"
+              (terran-addon-pad-clear? 30.5 30.5 obs-unbuildable) #f)
+
+  ;; Blocked by creep at (32, 29)
+  (define obs-creep
+    (hash-set obs-clear 'map-grids
+              (mk-grids #:creep-pred (lambda (ix iy) (if (and (= ix 32) (= iy 29)) 1 0)))))
+  (assert-eq! "terran-addon-pad-blocked-by-creep"
+              (terran-addon-pad-clear? 30.5 30.5 obs-creep) #f)
+
+  ;; Blocked by adjacent Supply Depot at `(33.0, 30.0)`
+  (define obs-occupied
+    (hash-set obs-clear 'ally-buildings
+              (list rax-b (hasheq 'id 11 'type 'supply-depot 'x 33.0 'y 30.0 'build-progress 1.0))))
+  (assert-eq! "terran-addon-pad-blocked-by-depot"
+              (terran-addon-pad-clear? 30.5 30.5 obs-occupied) #f))
+
+;; -----------------------------------------------------------------------------
+;; 7. RFC 6455 WebSocket Frame Fragmentation, Ping/Pong & Truncated EOF Resilience
+;; -----------------------------------------------------------------------------
+(printf "[7/7] Verifying RFC 6455 WebSocket fragmentation, Ping/Pong & EOF resilience...\n")
+(let ()
+  (define-values (s->c-in s->c-out) (make-pipe))
+  (define-values (c->s-in c->s-out) (make-pipe))
+  (define conn (sc2-ws-conn "127.0.0.1" 5000 "/sc2api" s->c-in c->s-out #f 1))
+
+  ;; Write fragment 1 (opcode=2 binary, fin=0): #"SC2-"
+  (write-bytes (bytes #x02 4) s->c-out)
+  (write-bytes #"SC2-" s->c-out)
+  ;; Interleaved Ping frame (opcode=9, fin=1): #"hb"
+  (write-bytes (bytes #x89 2) s->c-out)
+  (write-bytes #"hb" s->c-out)
+  ;; Continuation fragment 2 (opcode=0, fin=1): #"PROTO-OK"
+  (write-bytes (bytes #x80 8) s->c-out)
+  (write-bytes #"PROTO-OK" s->c-out)
+  (flush-output s->c-out)
+
+  (define reassembled (sc2-ws-recv-binary! conn))
+  (assert-eq! "ws-fragmented-reassembly-with-interleaved-ping"
+              reassembled #"SC2-PROTO-OK")
+  ;; Verify automatic masked Pong frame (opcode=10 -> #x8A, masked len=2 -> #x82) emitted on c->s
+  (define pong-hdr (read-bytes 2 c->s-in))
+  (define pong-mask (read-bytes 4 c->s-in))
+  (define pong-body (read-bytes 2 c->s-in))
+  (assert-eq! "ws-auto-pong-opcode-and-mask-bit" pong-hdr (bytes #x8A #x82))
+  (assert-eq! "ws-auto-pong-payload-roundtrip"
+              (mask-ws-payload pong-body pong-mask) #"hb")
+
+  ;; Truncated mid-frame EOF must return `eof` cleanly and mark connection closed without raising
+  (write-bytes (bytes #x82 10) s->c-out)
+  (write-bytes #"short" s->c-out)
+  (close-output-port s->c-out)
+  (assert-true! "ws-truncated-frame-returns-eof" (eof-object? (sc2-ws-recv-binary! conn)))
+  (assert-eq! "ws-truncated-frame-marks-closed" (sc2-ws-conn-closed? conn) #t))
+
+(printf "\nALL ~a WIRE SCHEMA & PLACEMENT CONTRACT CHECKS PASSED!\n" total-checks)
