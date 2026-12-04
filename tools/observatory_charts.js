@@ -1,4 +1,4 @@
-/* Shared 5-Tab, 22-Graph Pro Comparison Observatory (pure inline SVG, zero external deps).
+/* Shared 5-Tab Pro Comparison Charts (pure inline SVG, zero external deps).
  * Works identically in mothman-dashboard (dark theme) and GitHub Pages index.html (warm light theme).
  * Exposes window.MothmanObservatory = { mount(container, data, opts) }.
  */
@@ -462,7 +462,9 @@
         const useLog = !!(spec.scaleToggle && state.scale === 'log');
         const zoomPro = !!(spec.scaleToggle && state.scale === 'linear');
         const sM = ms2.mothman || {}, sP = ms2.pros || {}, sO = ms2.opponents || {};
-        const badge = useLog ? 'Log scale' : (zoomPro ? ('Linear · Opp ' + fmt(sO.med) + ' off-scale') : (spec.spmNote ? 'Linear · Opp 0.0' : (spec.showPeak ? ('Peak ' + fmt(sM.peak) + ' / Pro ' + fmt(sP.peak)) : 'Linear')));
+        const mPeakVal = (sM.peak && typeof sM.peak === 'object') ? sM.peak.med : sM.peak;
+        const pPeakVal = (sP.peak && typeof sP.peak === 'object') ? sP.peak.med : sP.peak;
+        const badge = useLog ? 'Log scale' : (zoomPro ? ('Linear · Opp ' + fmt(sO.med) + ' off-scale') : (spec.spmNote ? 'Linear · Opp 0.0' : (spec.showPeak ? ('Peak ' + fmt(mPeakVal) + ' / Pro ' + fmt(pPeakVal)) : 'Linear')));
         const chartCfg = {
           svgKey: 'core_' + spec.key, title: spec.title,
           mPts: mc.mothman || [], pPts: mc.pros || [], oPts: mc.opponents || [],
@@ -545,7 +547,7 @@
         '<div class="obs-card" style="margin-top:12px;">' +
           '<div class="obs-card-head">' +
             '<div><span class="obs-card-title">Key Expansion, Building &amp; Upgrade Timings</span>' +
-            '<div class="obs-card-sub">25th–75th percentile whiskers with median dot · see Army Comp &amp; Upgrades tab for the exhaustive all-upgrade race</div></div>' +
+            '<div class="obs-card-sub">25th–75th percentile whiskers with median dot · see Army &amp; Upgrades tab for the exhaustive all-upgrade race</div></div>' +
             '<div class="obs-pills">' +
               ['Protoss', 'Terran', 'Zerg'].map(function (r) { return '<button type="button" class="obs-pill' + (state.timingRace === r ? ' is-active' : '') + '" data-obs-tm-race="' + r + '">' + r + '</button>'; }).join('') +
             '</div>' +
@@ -1467,7 +1469,7 @@
 
       container.innerHTML =
         '<div class="obs-shell obs-theme-' + themeName + '">' +
-          '<div class="obs-tabs" role="tablist" aria-label="Observatory views">' +
+          '<div class="obs-tabs" role="tablist" aria-label="Grandmaster comparison views">' +
             TABS.map(function (tb) {
               return '<button type="button" role="tab" class="obs-tab' + (state.tab === tb.id ? ' is-active' : '') + '" data-obs-tab="' + tb.id + '" aria-selected="' + (state.tab === tb.id ? 'true' : 'false') + '">' + esc(tb.label) + '</button>';
             }).join('') +
