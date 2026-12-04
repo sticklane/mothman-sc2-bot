@@ -28,6 +28,7 @@
  OVERLORD-DROP-PERIMETER-MAX-DIST
  OVERLORD-MIN-PAIR-SPACING
  OVERLORD-AA-FLEE-RADIUS
+ OVERLORD-ARRIVAL-DEADBAND-TILES
  OVERLORD-TECH-SCOUT-START-FRAME
  OVERLORD-TECH-SCOUT-END-FRAME
  OVERLORD-TECH-ENTROPY-THRESHOLD
@@ -46,6 +47,7 @@
 (define OVERLORD-DROP-PERIMETER-MAX-DIST 26.0) ; pro-data: outer dead-space Medivac/Prism intercept ring
 (define OVERLORD-MIN-PAIR-SPACING 16.0) ; physics: non-overlapping 11.0t Overlord sight cones (>= 16t)
 (define OVERLORD-AA-FLEE-RADIUS 14.0) ; physics: Stalker/Marine/Viking/Queen approach buffer
+(define OVERLORD-ARRIVAL-DEADBAND-TILES 3.0) ; physics: 3.0t arrival deadband matches minimap grid quantization
 (define OVERLORD-TECH-SCOUT-START-FRAME (SC2-SECONDS->FRAMES 215.0)) ; pro-data: 3:35 Zerg T2 tech scout window start
 (define OVERLORD-TECH-SCOUT-END-FRAME   (SC2-SECONDS->FRAMES 255.0)) ; pro-data: 4:15 Zerg T2 tech scout window end
 (define OVERLORD-TECH-ENTROPY-THRESHOLD 0.85) ; governor-param: OWM posterior entropy threshold (bits)
@@ -368,41 +370,60 @@
   (define plain-ovs
     (filter plain-overlord-unit? (if (list? overlords) overlords '())))
   (define mut-scout-st? (and (hash? scout-state) (not (immutable? scout-state))))
-  (define opening-cutoff-f (SC2-SECONDS->FRAMES 125.0)) ; pro-data: 2:05 opening scout dispatch cap
+  (define opening-cutoff-f (SC2-SECONDS->FRAMES 125.0)) ; pro-data: 2:05 opening scout enrollment cap
+
+  (define fp-ts (and (frame-perception? fp) (fp-threat-summary fp)))
+  (define fp-aa-seen?
+    (and (threat-summary? fp-ts)
+         (> (threat-summary-enemy-aa-cnt fp-ts) 0))) ; physics: >0 observed enemy anti-air units/structures
+  (define enemy-air-aa-seen?
+    (or (for/or ([e (in-list enemy-units)])
+          (and (hash? e)
+               (memq (unit-sym e)
+                     '(viking-fighter viking phoenix void-ray corruptor mutalisk
+                       battlecruiser carrier tempest))))
+        (and (frame-perception? fp)
+             (for/or ([ac (in-list (frame-perception-enemy-air-combat fp))])
+               (define s (if (fp-entry? ac) (fp-entry-sym ac) (unit-sym ac)))
+               (memq s '(viking-fighter viking phoenix void-ray corruptor mutalisk
+                         battlecruiser carrier tempest))))))
+  (define mobile-aa-seen?
+    (or enemy-has-aa?
+        fp-aa-seen?
+        enemy-air-aa-seen?
+        (for/or ([e (in-list (append enemy-units enemy-buildings))])
+          (and (hash? e)
+               (memq (unit-sym e) OVERLORD-FALLBACK-AA-SYMS)))))
 
   (when mut-scout-st?
-    (unless (hash-ref scout-state 'opening-overlord-aborted? #f)
-      (cond
-        [(>= frame opening-cutoff-f)
-         (hash-set! scout-state 'opening-overlord-aborted? #t)]
-        [else
-         (define ov-total
-           (+ (length plain-ovs)
-              (if (frame-perception? fp) (fp-ally-total-count fp 'overseer) 0)))
-         (define prev-max (hash-ref scout-state 'opening-overlord-max-seen 0))
-         (when (> ov-total prev-max)
-           (hash-set! scout-state 'opening-overlord-max-seen ov-total))
-         (define mobile-aa-seen?
-           (or enemy-has-aa?
-               (for/or ([e (in-list enemy-units)])
-                 (and (hash? e)
-                      (memq (unit-sym e)
-                            '(marine stalker hydralisk queen cyclone viking-fighter viking
-                              phoenix void-ray corruptor mutalisk thor thor-ap archon ghost
-                              battlecruiser carrier tempest))))))
-         (define ov-hurt-or-lost?
-           (or (and (> prev-max 0) (< ov-total prev-max))
-               (for/or ([ov (in-list plain-ovs)])
-                 (or (overlord-damaged-or-under-attack? ov)
-                     (not (not (local-aa-threat-point (to-fl (hash-ref ov 'x bx) bx)
-                                                      (to-fl (hash-ref ov 'y by) by)
-                                                      fp enemy-units enemy-buildings
-                                                      OVERLORD-AA-FLEE-RADIUS)))))))
-         (when (or mobile-aa-seen? ov-hurt-or-lost?)
-           (hash-set! scout-state 'opening-overlord-aborted? #t))])))
+    (define ov-total
+      (+ (length plain-ovs)
+         (if (frame-perception? fp) (fp-ally-total-count fp 'overseer) 0)))
+    (define prev-max (hash-ref scout-state 'opening-overlord-max-seen 0))
+    (when (> ov-total prev-max)
+      (hash-set! scout-state 'opening-overlord-max-seen ov-total))
+    (define ov-hurt-or-lost?
+      (or (and (> prev-max 0) (< ov-total prev-max))
+          (for/or ([ov (in-list plain-ovs)])
+            (overlord-damaged-or-under-attack? ov))))
+    (define any-local-aa-near-ov?
+      (for/or ([ov (in-list plain-ovs)])
+        (not (not (local-aa-threat-point (to-fl (hash-ref ov 'x bx) bx)
+                                         (to-fl (hash-ref ov 'y by) by)
+                                         fp enemy-units enemy-buildings
+                                         OVERLORD-AA-FLEE-RADIUS)))))
+    (when (or mobile-aa-seen? ov-hurt-or-lost? any-local-aa-near-ov?)
+      (hash-set! scout-state 'ov1-peek-aborted? #t)
+      (hash-set! scout-state 'enemy-aa-spotted? #t))
+    (when (or enemy-air-aa-seen? ov-hurt-or-lost?)
+      (hash-set! scout-state 'opening-overlord-aborted? #t)))
 
+  (define aa-spotted?
+    (or mobile-aa-seen?
+        (and (hash? scout-state) (eq? (hash-ref scout-state 'enemy-aa-spotted? #f) #t))))
   (define ov-aborted?
-    (and mut-scout-st? (eq? (hash-ref scout-state 'opening-overlord-aborted? #f) #t)))
+    (or enemy-air-aa-seen?
+        (and (hash? scout-state) (eq? (hash-ref scout-state 'opening-overlord-aborted? #f) #t))))
 
   (cond
     [(null? plain-ovs)
@@ -527,33 +548,69 @@
      (define active-scout-ids '())
      (define retreated-ids '())
 
-     (define (record-assignment! uid role tx ty sexp [emit? #t])
-       (set! assignments
-             (cons (overlord-vision-assignment uid role tx ty sexp) assignments))
-       (when (and emit? sexp)
-         (set! actions (cons sexp actions))))
+     (define (pillar-impassable-and-aa-safe? pillar-pt)
+       (and (pair? pillar-pt)
+            (let ([px0 (car pillar-pt)]
+                  [py0 (cdr pillar-pt)])
+              (and (not enemy-air-aa-seen?)
+                   (not (local-aa-threat-point px0 py0 fp enemy-units enemy-buildings OVERLORD-AA-FLEE-RADIUS))
+                   (or (for/or ([raw-p (in-list pillars)])
+                         (define cp (coerce-xy raw-p px0 py0))
+                         (and cp (fl<= (pt-dist px0 py0 (car cp) (cdr cp)) 2.5))) ; physics: 2.5t explicit high-ground pillar match
+                       (and (procedure? pathable?)
+                            (not (pathable? px0 py0))))))))
 
-     (define (retreat-step-home ox oy)
-       (define d-safe (pt-dist ox oy safe-home-x safe-home-y))
-       (if (fl> d-safe 22.0)
-           (cons (clamp-coord (fl+ ox (fl* 14.0 (fl/ (fl- safe-home-x ox) d-safe))) 4.0 max-x)
-                 (clamp-coord (fl+ oy (fl* 14.0 (fl/ (fl- safe-home-y oy) d-safe))) 4.0 max-y))
-           (cons safe-home-x safe-home-y)))
+     ;; Safe natural vision pod overlooking our natural approach when retreating off enemy side
+     (define nat-to-e-dx (fl- ex nx))
+     (define nat-to-e-dy (fl- ey ny))
+     (define nat-to-e-d (flmax 1.0 (pt-dist 0.0 0.0 nat-to-e-dx nat-to-e-dy)))
+     (define safe-nat-pod1
+       (cons (clamp-coord (fl+ nx (fl+ (fl* 12.0 (fl/ nat-to-e-dx nat-to-e-d))
+                                       (fl* 14.0 px))) 4.0 max-x) ; physics: 18.4t flank vision pod off natural
+             (clamp-coord (fl+ ny (fl+ (fl* 12.0 (fl/ nat-to-e-dy nat-to-e-d))
+                                       (fl* 14.0 py))) 4.0 max-y)))
+     (define safe-nat-pod2
+       (cons (clamp-coord (fl+ nx (fl- (fl* 12.0 (fl/ nat-to-e-dx nat-to-e-d))
+                                       (fl* 14.0 px))) 4.0 max-x) ; physics: 18.4t opposite flank vision pod off natural
+             (clamp-coord (fl+ ny (fl- (fl* 12.0 (fl/ nat-to-e-dy nat-to-e-d))
+                                       (fl* 14.0 py))) 4.0 max-y)))
+
+     (define ov1-retreat-to-nat-pod?
+       (or ov-aborted?
+           (and aa-spotted? (not (pillar-impassable-and-aa-safe? pillar1)))))
+     (define ov2-retreat-to-nat-pod?
+       (or ov-aborted?
+           (and aa-spotted? (not (pillar-impassable-and-aa-safe? pillar2)))))
+
+     (define (record-assignment! uid role tx ty sexp [emit? #t])
+       (define eff-sexp (and emit? sexp))
+       (set! assignments
+             (cons (overlord-vision-assignment uid role tx ty eff-sexp) assignments))
+       (when eff-sexp
+         (set! actions (cons eff-sexp actions))))
+
+     (define (retreat-step-toward ox oy dest-x dest-y)
+       (define d-dest (pt-dist ox oy dest-x dest-y))
+       (if (fl> d-dest 22.0) ; physics: 22.0t intermediate step distance
+           (cons (clamp-coord (fl+ ox (fl* 14.0 (fl/ (fl- dest-x ox) d-dest))) 4.0 max-x) ; physics: 14.0t step vector
+                 (clamp-coord (fl+ oy (fl* 14.0 (fl/ (fl- dest-y oy) d-dest))) 4.0 max-y))
+           (cons dest-x dest-y)))
 
      ;; Assign OV #1
      (let* ([ox o1x-init]
             [oy o1y-init]
             [hp (to-fl (hash-ref ov1 'hp SC2-OVERLORD-MAX-HP) SC2-OVERLORD-MAX-HP)]
             [mhp (flmax 1.0 (to-fl (hash-ref ov1 'max-hp SC2-OVERLORD-MAX-HP) SC2-OVERLORD-MAX-HP))]
-            [aa-pt (local-aa-threat-point ox oy fp enemy-units enemy-buildings OVERLORD-AA-FLEE-RADIUS)])
+            [aa-pt (local-aa-threat-point ox oy fp enemy-units enemy-buildings OVERLORD-AA-FLEE-RADIUS)]
+            [safe-pod1 (if (pair? perim-posts) (car perim-posts) safe-nat-pod1)])
        (cond
          [tech-scout-window?
           ;; Deep main-base tech core flyover when OWM tech entropy is high
-          (when (and mut-scout-st? (fl<= (pt-dist ox oy ex ey) 7.5))
+          (when (and mut-scout-st? (fl<= (pt-dist ox oy ex ey) 7.5)) ; physics: 7.5t inside 11t Overlord sight cone
             (hash-set! scout-state 'ov-entropy-tech-scout-done? #t))
           (cond
-            [(fl< hp (fl* 0.25 mhp))
-             (define flee (compute-flee-waypoint ox oy (or aa-pt (cons ex ey)) safe-home-x safe-home-y max-x max-y))
+            [(fl< hp (fl* 0.25 mhp)) ; physics: <25% HP critical abort
+             (define flee (compute-flee-waypoint ox oy (or aa-pt (cons ex ey)) (car safe-pod1) (cdr safe-pod1) max-x max-y))
              (set! retreated-ids (cons ov1-id retreated-ids))
              (record-assignment! ov1-id 'aa-retreat (car flee) (cdr flee)
                                  (list 'kite ov1-id (car flee) (cdr flee)))]
@@ -564,17 +621,26 @@
              (define tgt-y (if (fl<= (pt-dist ox oy ex ey) 8.5) back-y ey))
              (set! active-scout-ids (cons ov1-id active-scout-ids))
              (record-assignment! ov1-id 'main-tech-scout tgt-x tgt-y
-                                 (list 'overlord-scout ov1-id tgt-x tgt-y))])]
+                                 (list 'overlord-scout ov1-id tgt-x tgt-y)
+                                 (fl>= (pt-dist ox oy tgt-x tgt-y) OVERLORD-ARRIVAL-DEADBAND-TILES))])]
          [(or aa-pt (overlord-damaged-or-under-attack? ov1))
           (when mut-scout-st?
             (hash-set! scout-state 'ov1-peek-aborted? #t)
-            (hash-set! scout-state 'opening-overlord-aborted? #t)
-            (set! ov-aborted? #t))
-          (define flee (compute-flee-waypoint ox oy (or aa-pt (cons enx eny)) safe-home-x safe-home-y max-x max-y))
+            (hash-set! scout-state 'enemy-aa-spotted? #t)
+            (when (or enemy-air-aa-seen? (overlord-damaged-or-under-attack? ov1))
+              (hash-set! scout-state 'opening-overlord-aborted? #t)
+              (set! ov-aborted? #t)))
+          (define retreat-anchor
+            (if (and (pillar-impassable-and-aa-safe? pillar1)
+                     (not (overlord-damaged-or-under-attack? ov1)))
+                pillar1
+                safe-pod1))
+          (define flee (compute-flee-waypoint ox oy (or aa-pt (cons enx eny))
+                                              (car retreat-anchor) (cdr retreat-anchor) max-x max-y))
           (set! retreated-ids (cons ov1-id retreated-ids))
           (record-assignment! ov1-id 'aa-retreat (car flee) (cdr flee)
                               (list 'kite ov1-id (car flee) (cdr flee)))]
-         [gas-peek-window?
+         [(and gas-peek-window? (not aa-spotted?))
           (when (and mut-scout-st? (not (memv ov1-id tracked-ids)))
             (hash-set! scout-state 'opening-overlord-ids (cons ov1-id tracked-ids)))
           (define parsed-geysers
@@ -618,58 +684,75 @@
           (set! active-scout-ids (cons ov1-id active-scout-ids))
           (record-assignment! ov1-id 'main-gas-peek peek-x peek-y
                               (list 'overlord-scout ov1-id peek-x peek-y)
-                              (fl> (pt-dist ox oy peek-x peek-y) 2.0))]
-         [(and ov-aborted? (fl> (pt-dist ox oy bx by) OVERLORD-DROP-PERIMETER-MAX-DIST))
-          (define step-pt (retreat-step-home ox oy))
+                              (fl>= (pt-dist ox oy peek-x peek-y) OVERLORD-ARRIVAL-DEADBAND-TILES))]
+         [(and ov1-retreat-to-nat-pod?
+               (fl> (pt-dist ox oy (car safe-pod1) (cdr safe-pod1)) OVERLORD-DROP-PERIMETER-MAX-DIST))
+          (define step-pt (retreat-step-toward ox oy (car safe-pod1) (cdr safe-pod1)))
           (set! retreated-ids (cons ov1-id retreated-ids))
           (record-assignment! ov1-id 'aa-retreat (car step-pt) (cdr step-pt)
-                              (list 'kite ov1-id (car step-pt) (cdr step-pt)))]
-         [ov-aborted?
-          (define fb-pt (if (pair? perim-posts) (car perim-posts) (cons safe-home-x safe-home-y)))
-          (record-assignment! ov1-id 'drop-perimeter (car fb-pt) (cdr fb-pt)
-                              (list 'overlord-scout ov1-id (car fb-pt) (cdr fb-pt))
-                              (fl> (pt-dist ox oy (car fb-pt) (cdr fb-pt)) 2.5))]
+                              (list 'kite ov1-id (car step-pt) (cdr step-pt))
+                              (fl>= (pt-dist ox oy (car step-pt) (cdr step-pt)) OVERLORD-ARRIVAL-DEADBAND-TILES))]
+         [ov1-retreat-to-nat-pod?
+          (record-assignment! ov1-id 'drop-perimeter (car safe-pod1) (cdr safe-pod1)
+                              (list 'overlord-scout ov1-id (car safe-pod1) (cdr safe-pod1))
+                              (fl>= (pt-dist ox oy (car safe-pod1) (cdr safe-pod1)) OVERLORD-ARRIVAL-DEADBAND-TILES))]
          [else
           (define p1x (car pillar1))
           (define p1y (cdr pillar1))
+          (when (and aa-spotted? (fl>= (pt-dist ox oy p1x p1y) OVERLORD-ARRIVAL-DEADBAND-TILES))
+            (set! retreated-ids (cons ov1-id retreated-ids)))
           (set! active-scout-ids (cons ov1-id active-scout-ids))
           (record-assignment! ov1-id 'pillar-enemy-nat p1x p1y
                               (list 'overlord-scout ov1-id p1x p1y)
-                              (fl> (pt-dist ox oy p1x p1y) 2.0))]))
+                              (fl>= (pt-dist ox oy p1x p1y) OVERLORD-ARRIVAL-DEADBAND-TILES))]))
 
      ;; Assign OV #2
      (when (and ov2 pillar2)
        (define ox (to-fl (hash-ref ov2 'x bx) bx))
        (define oy (to-fl (hash-ref ov2 'y by) by))
        (define aa-pt (local-aa-threat-point ox oy fp enemy-units enemy-buildings OVERLORD-AA-FLEE-RADIUS))
+       (define safe-pod2 (if (>= (length perim-posts) 2) (cadr perim-posts) safe-nat-pod2))
        (cond
          [(or aa-pt (overlord-damaged-or-under-attack? ov2))
-          (when mut-scout-st? (hash-set! scout-state 'opening-overlord-aborted? #t) (set! ov-aborted? #t))
-          (define flee (compute-flee-waypoint ox oy (or aa-pt (cons e3x e3y)) safe-home-x safe-home-y max-x max-y))
+          (when mut-scout-st?
+            (hash-set! scout-state 'enemy-aa-spotted? #t)
+            (when (or enemy-air-aa-seen? (overlord-damaged-or-under-attack? ov2))
+              (hash-set! scout-state 'opening-overlord-aborted? #t)
+              (set! ov-aborted? #t)))
+          (define retreat-anchor
+            (if (and (pillar-impassable-and-aa-safe? pillar2)
+                     (not (overlord-damaged-or-under-attack? ov2)))
+                pillar2
+                safe-pod2))
+          (define flee (compute-flee-waypoint ox oy (or aa-pt (cons e3x e3y))
+                                              (car retreat-anchor) (cdr retreat-anchor) max-x max-y))
           (set! retreated-ids (cons ov2-id retreated-ids))
           (record-assignment! ov2-id 'aa-retreat (car flee) (cdr flee)
                               (list 'kite ov2-id (car flee) (cdr flee)))]
-         [(and ov-aborted? (fl> (pt-dist ox oy bx by) OVERLORD-DROP-PERIMETER-MAX-DIST))
-          (define step-pt (retreat-step-home ox oy))
+         [(and ov2-retreat-to-nat-pod?
+               (fl> (pt-dist ox oy (car safe-pod2) (cdr safe-pod2)) OVERLORD-DROP-PERIMETER-MAX-DIST))
+          (define step-pt (retreat-step-toward ox oy (car safe-pod2) (cdr safe-pod2)))
           (set! retreated-ids (cons ov2-id retreated-ids))
           (record-assignment! ov2-id 'aa-retreat (car step-pt) (cdr step-pt)
-                              (list 'kite ov2-id (car step-pt) (cdr step-pt)))]
-         [ov-aborted?
-          (define fb-pt (if (>= (length perim-posts) 2) (cadr perim-posts) (cons safe-home-x safe-home-y)))
-          (record-assignment! ov2-id 'drop-perimeter (car fb-pt) (cdr fb-pt)
-                              (list 'overlord-scout ov2-id (car fb-pt) (cdr fb-pt))
-                              (fl> (pt-dist ox oy (car fb-pt) (cdr fb-pt)) 2.5))]
+                              (list 'kite ov2-id (car step-pt) (cdr step-pt))
+                              (fl>= (pt-dist ox oy (car step-pt) (cdr step-pt)) OVERLORD-ARRIVAL-DEADBAND-TILES))]
+         [ov2-retreat-to-nat-pod?
+          (record-assignment! ov2-id 'drop-perimeter (car safe-pod2) (cdr safe-pod2)
+                              (list 'overlord-scout ov2-id (car safe-pod2) (cdr safe-pod2))
+                              (fl>= (pt-dist ox oy (car safe-pod2) (cdr safe-pod2)) OVERLORD-ARRIVAL-DEADBAND-TILES))]
          [else
           (define p2x (car pillar2))
           (define p2y (cdr pillar2))
           (set! active-scout-ids (cons ov2-id active-scout-ids))
           (record-assignment! ov2-id 'pillar-enemy-third p2x p2y
                               (list 'overlord-scout ov2-id p2x p2y)
-                              (fl> (pt-dist ox oy p2x p2y) 2.0))]))
+                              (fl>= (pt-dist ox oy p2x p2y) OVERLORD-ARRIVAL-DEADBAND-TILES))]))
 
      ;; Assign OV #3 .. #N across dead-space drop perimeter posts (`18-26t`, `>= 16t` spacing)
-     (define perim-offset (if ov-aborted? (min 2 (length perim-posts)) 0))
-     (define rem-posts (drop perim-posts perim-offset))
+     (define perim-offset
+       (+ (if ov1-retreat-to-nat-pod? 1 0)
+          (if (and ov2 ov2-retreat-to-nat-pod?) 1 0)))
+     (define rem-posts (drop perim-posts (min perim-offset (length perim-posts))))
      (define n-posts (length rem-posts))
      (for ([ov (in-list perim-ovs)]
            [idx (in-naturals)])
@@ -683,11 +766,13 @@
           (set! retreated-ids (cons oid retreated-ids))
           (record-assignment! oid 'aa-retreat (car flee) (cdr flee)
                               (list 'kite oid (car flee) (cdr flee)))]
-         [(and ov-aborted? (fl> (pt-dist ox oy bx by) OVERLORD-DROP-PERIMETER-MAX-DIST))
-          (define step-pt (retreat-step-home ox oy))
+         [(and (or ov-aborted? aa-spotted?)
+               (fl> (pt-dist ox oy bx by) OVERLORD-DROP-PERIMETER-MAX-DIST))
+          (define step-pt (retreat-step-toward ox oy safe-home-x safe-home-y))
           (set! retreated-ids (cons oid retreated-ids))
           (record-assignment! oid 'aa-retreat (car step-pt) (cdr step-pt)
-                              (list 'kite oid (car step-pt) (cdr step-pt)))]
+                              (list 'kite oid (car step-pt) (cdr step-pt))
+                              (fl>= (pt-dist ox oy (car step-pt) (cdr step-pt)) OVERLORD-ARRIVAL-DEADBAND-TILES))]
          [(> n-posts 0)
           (define post
             (if (< idx n-posts)
@@ -700,7 +785,7 @@
           (define py0 (cdr post))
           (record-assignment! oid 'drop-perimeter px0 py0
                               (list 'overlord-scout oid px0 py0)
-                              (fl> (pt-dist ox oy px0 py0) 2.5))]))
+                              (fl>= (pt-dist ox oy px0 py0) OVERLORD-ARRIVAL-DEADBAND-TILES))]))
 
      (overlord-vision-plan
       (reverse assignments)

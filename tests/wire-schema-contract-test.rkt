@@ -706,4 +706,224 @@
   (assert-true! "ws-truncated-frame-returns-eof" (eof-object? (sc2-ws-recv-binary! conn)))
   (assert-eq! "ws-truncated-frame-marks-closed" (sc2-ws-conn-closed? conn) #t))
 
+;; -----------------------------------------------------------------------------
+;; 8. Wave 28: Pro-Deep Spatial Potential Scorer, 0.00t Ramp Seal & Pylon Dispersion
+;; -----------------------------------------------------------------------------
+(printf "[8/8] Verifying 0.00t Terran ramp seal, +x addon-swap cluster, TvZ nat wall & Protoss Pylon dispersion...\n")
+(let ()
+  (define w 128)
+  (define h 128)
+  ;; 8a. `sc2-grid-pathable?` polymorphic contract
+  (define test-pgrid
+    (hash 'width w 'height h
+          'pathing-ref (lambda (x y) (if (and (= x 40) (= y 40)) 0 1))
+          'placement-ref (lambda (_x _y) 1)
+          'height-ref (lambda (_x _y) 128)))
+  (assert-eq! "sc2-grid-pathable-nil-default" (sc2-grid-pathable? #f 50.5 50.5 #t) #t)
+  (assert-eq! "sc2-grid-pathable-oob-false" (sc2-grid-pathable? test-pgrid -2.0 50.0 #t) #f)
+  (assert-eq! "sc2-grid-pathable-open-cell" (sc2-grid-pathable? test-pgrid 41.5 40.5 #f) #t)
+  (assert-eq! "sc2-grid-pathable-blocked-cell" (sc2-grid-pathable? test-pgrid 40.5 40.5 #t) #f)
+  (assert-eq! "sc2-grid-pathable-direct-fn"
+              (sc2-grid-pathable? (lambda (x y) (and (= x 12) (= y 15))) 12.4 15.2 #f) #t)
+
+  ;; Helper: edge-to-edge Chebyshev gap between two axis-aligned footprints `(hw1, hh1)` and `(hw2, hh2)`
+  (define (edge-gap x1 y1 hw1 hh1 x2 y2 hw2 hh2)
+    (max 0.0
+         (- (abs (- x1 x2)) (+ hw1 hw2))
+         (- (abs (- y1 y2)) (+ hh1 hh2))))
+
+  ;; 8b. Analytical & terrain-backed 0.00t Terran Main-Ramp Seal (`Depot + Barracks + Depot`)
+  (for ([cfg (in-list '((32.5 32.5 64.5 32.5 east)
+                        (96.5 96.5 64.5 96.5 west)
+                        (32.5 32.5 56.5 56.5 diag-ne)))])
+    (define bx (first cfg))
+    (define by (second cfg))
+    (define nx (third cfg))
+    (define ny (fourth cfg))
+    (define tag (fifth cfg))
+    (define aw (solve-terran-ramp-wall-analytical bx by nx ny))
+    (define d1 (hash-ref aw 'depot-1))
+    (define d2 (hash-ref aw 'depot-2))
+    (define rx (hash-ref aw 'barracks))
+    (define g1 (edge-gap (car d1) (cdr d1) 1.0 1.0 (car rx) (cdr rx) 1.5 1.5))
+    (define g2 (edge-gap (car d2) (cdr d2) 1.0 1.0 (car rx) (cdr rx) 1.5 1.5))
+    (assert-approx! (format "analytical-ramp-wall-max-gap-~a" tag) (hash-ref aw 'max-gap) 0.0 0.01)
+    (assert-approx! (format "analytical-ramp-wall-d1-rax-edge-gap-~a" tag) g1 0.0 0.01)
+    (assert-approx! (format "analytical-ramp-wall-d2-rax-edge-gap-~a" tag) g2 0.0 0.01))
+
+  ;; Construct realistic high-ground Main plateau (`x <= 45, 18 <= y <= 50`, height=144) with a
+  ;; 4-tile-wide ramp at `x in {46, 47}, y in {31..34}` (height=136, unbuildable, pathable) leading
+  ;; to Natural `(64.5, 32.5)` (`height=128`) and a Natural choke at `x in {74..76}, y in {29..36}`.
+  (define (mk-terran-plateau-grids)
+    (define (in-main-plat? x y) (and (<= 16 x 45) (<= 18 y 50)))
+    (define (in-main-ramp? x y) (and (<= 46 x 47) (<= 31 y 34)))
+    (define (in-nat-area? x y) (and (<= 48 x 73) (<= 18 y 50)))
+    (define (in-nat-choke? x y) (and (<= 74 x 76) (<= 29 y 36)))
+    (define (in-outer-map? x y) (and (> x 76) (< x 120) (>= y 12) (< y 120)))
+    (define (walkable? x y)
+      (or (in-main-plat? x y) (in-main-ramp? x y) (in-nat-area? x y) (in-nat-choke? x y) (in-outer-map? x y)))
+    (define (buildable? x y)
+      (and (walkable? x y) (not (in-main-ramp? x y))))
+    (hash 'width w
+          'height h
+          'pathing-ref (lambda (x y) (if (walkable? x y) 1 0))
+          'placement-ref (lambda (x y) (if (buildable? x y) 1 0))
+          'height-ref (lambda (x y)
+                        (cond
+                          [(in-main-plat? x y) 144]
+                          [(in-main-ramp? x y) 136]
+                          [else 128]))
+          'creep-ref #f))
+
+  (define t-grids (mk-terran-plateau-grids))
+  (define t-mps (list (hasheq 'id 901 'x 24.5 'y 30.5)
+                      (hasheq 'id 902 'x 24.5 'y 32.5)
+                      (hasheq 'id 903 'x 24.5 'y 34.5)))
+  (define tw (solve-terran-ramp-wall 32.5 32.5 64.5 32.5 #:map-grids t-grids))
+  (assert-true! "terrain-ramp-wall-found" (hash? tw))
+  (assert-approx! "terrain-ramp-wall-zero-max-gap" (hash-ref tw 'max-gap) 0.0 0.01)
+
+  ;; Sequential Terran opening placement: Depot #1 -> Barracks #1 -> Depot #2 -> Barracks #2 -> Factory #1 -> Starport #1
+  (define t-bldgs (list (hasheq 'id 1 'type 'command-center 'x 32.5 'y 32.5 'build-progress 1.0)))
+  (define (place-and-append-terran! sym id #:enemy-race [er 'Zerg] #:pdir [pdir 'auto])
+    (define-values (px py)
+      (solve-pro-simcity-layout-placement
+       sym 'Terran 32.5 32.5 64.5 32.5
+       #:enemy-x 108.5 #:enemy-y 32.5
+       #:ally-bldgs t-bldgs
+       #:mineral-patches t-mps
+       #:map-grids t-grids
+       #:enemy-race er
+       #:placement-dir pdir))
+    (assert-true! (format "terran-seq-place-~a-~a" sym id) (and (real? px) (real? py)))
+    (define rec (hasheq 'id id 'type sym 'x px 'y py 'build-progress 1.0))
+    (set! t-bldgs (append t-bldgs (list rec)))
+    rec)
+
+  (define sd1-rec (place-and-append-terran! 'supply-depot 101))
+  (define rax1-rec (place-and-append-terran! 'barracks 102))
+  (define sd2-rec (place-and-append-terran! 'supply-depot 103))
+  ;; Barracks #1 MUST seal the two ramp Depots with 0.00t edge gap (fixing the 2.24t empty-slot leak!)
+  (assert-approx! "seq-ramp-sd1-rax1-zero-gap"
+                  (edge-gap (hash-ref sd1-rec 'x) (hash-ref sd1-rec 'y) 1.0 1.0
+                            (hash-ref rax1-rec 'x) (hash-ref rax1-rec 'y) 1.5 1.5)
+                  0.0 0.01)
+  (assert-approx! "seq-ramp-sd2-rax1-zero-gap"
+                  (edge-gap (hash-ref sd2-rec 'x) (hash-ref sd2-rec 'y) 1.0 1.0
+                            (hash-ref rax1-rec 'x) (hash-ref rax1-rec 'y) 1.5 1.5)
+                  0.0 0.01)
+
+  ;; 8c. Terran `+x` Addon-Swap Cluster Potential (`Barracks` #2, `Factory` #1, `Starport` #1)
+  (assert-true! "terran-prod-potential-rewards-clear-addon-pad"
+                (> (- (score-pro-deep-terran-prod-potential 36.5 26.5 '() #t 32.5 32.5 44.5 32.5)
+                      (score-pro-deep-terran-prod-potential 36.5 26.5 '() #f 32.5 32.5 44.5 32.5))
+                   300.0))
+  (assert-true! "terran-prod-potential-rewards-collinear-swap-column"
+                (> (score-pro-deep-terran-prod-potential 36.5 31.5 '((36.5 . 26.5)) #t 32.5 32.5 44.5 32.5)
+                   (score-pro-deep-terran-prod-potential 27.5 44.5 '((36.5 . 26.5)) #t 32.5 32.5 44.5 32.5)))
+
+  (define rax2-rec (place-and-append-terran! 'barracks 104))
+  (define fac1-rec (place-and-append-terran! 'factory 105))
+  (define sp1-rec (place-and-append-terran! 'starport 106))
+  (define main-cluster (list rax2-rec fac1-rec sp1-rec))
+  (for ([fac (in-list main-cluster)])
+    (define fx (hash-ref fac 'x))
+    (define fy (hash-ref fac 'y))
+    (define obs-f (hash 'map-grids t-grids 'ally-buildings t-bldgs 'enemy-buildings '() 'enemy-units '()
+                        'mineral-patches t-mps 'geysers '() 'neutral-units '()))
+    (assert-eq! (format "terran-cluster-addon-pad-clear-~a" (hash-ref fac 'id))
+                (terran-addon-pad-clear? fx fy obs-f) #t)
+    (define nn-d
+      (apply min (for/list ([other (in-list main-cluster)] #:unless (= (hash-ref other 'id) (hash-ref fac 'id)))
+                   (pt-dist2d fx fy (hash-ref other 'x) (hash-ref other 'y)))))
+    (assert-true! (format "terran-cluster-nn-within-6.5t-~a" (hash-ref fac 'id))
+                  (<= nn-d 6.5)))
+  ;; Verify collinear X column alignment across main production facilities
+  (assert-true! "terran-cluster-collinear-x-alignment"
+                (or (<= (abs (- (hash-ref rax2-rec 'x) (hash-ref fac1-rec 'x))) 0.25)
+                    (<= (abs (- (hash-ref fac1-rec 'x) (hash-ref sp1-rec 'x))) 0.25)))
+
+  ;; TvZ Natural Choke Depot & Bunker walling once Natural CC is established
+  (set! t-bldgs (append t-bldgs (list (hasheq 'id 107 'type 'command-center 'x 64.5 'y 32.5 'build-progress 1.0))))
+  (define tvz-bunk (place-and-append-terran! 'bunker 108 #:enemy-race 'Zerg #:pdir 'natural-wall))
+  (define tvz-nat-dep (place-and-append-terran! 'supply-depot 109 #:enemy-race 'Zerg #:pdir 'auto))
+  (assert-true! "tvz-natural-bunker-at-natural-choke"
+                (<= (pt-dist2d (hash-ref tvz-bunk 'x) (hash-ref tvz-bunk 'y) 64.5 32.5) 16.0))
+  (assert-true! "tvz-natural-depot-at-natural-choke"
+                (<= (pt-dist2d (hash-ref tvz-nat-dep 'x) (hash-ref tvz-nat-dep 'y) 64.5 32.5) 16.0))
+
+  ;; 8d. Protoss Pairwise Power-Dispersion & Natural Perimeter Pylon Potential
+  (assert-true! "protoss-pylon-potential-penalizes-under-6t-clump"
+                (< (- (score-pro-deep-protoss-pylon-potential 38.0 35.0 '((36.0 . 35.0)) 32.5 32.5 64.5 32.5 45.0 32.5)
+                      (score-pro-deep-protoss-pylon-potential 43.0 35.0 '((36.0 . 35.0)) 32.5 32.5 64.5 32.5 45.0 32.5))
+                   -150.0))
+  (assert-true! "protoss-pylon-potential-exempts-repower-mode"
+                (> (score-pro-deep-protoss-pylon-potential 38.0 35.0 '((36.0 . 35.0)) 32.5 32.5 64.5 32.5 45.0 32.5
+                                                           #:repower-mode? #t)
+                   (score-pro-deep-protoss-pylon-potential 38.0 35.0 '((36.0 . 35.0)) 32.5 32.5 64.5 32.5 45.0 32.5
+                                                           #:repower-mode? #f)))
+  (assert-true! "protoss-pylon-potential-exempts-artosis-3plus-redundancy"
+                (> (score-pro-deep-protoss-pylon-potential 38.0 35.0 '((36.0 . 35.0)) 32.5 32.5 64.5 32.5 45.0 32.5
+                                                           #:artosis-3plus-mode? #t)
+                   (score-pro-deep-protoss-pylon-potential 38.0 35.0 '((36.0 . 35.0)) 32.5 32.5 64.5 32.5 45.0 32.5
+                                                           #:artosis-3plus-mode? #f)))
+  (assert-true! "protoss-pylon-potential-rewards-natural-zone"
+                (> (score-pro-deep-protoss-pylon-potential 62.0 35.0 '((36.0 . 35.0)) 32.5 32.5 64.5 32.5 45.0 32.5
+                                                           #:want-natural-zone? #t)
+                   (score-pro-deep-protoss-pylon-potential 36.0 42.0 '((36.0 . 35.0)) 32.5 32.5 64.5 32.5 45.0 32.5
+                                                           #:want-natural-zone? #t)))
+
+  ;; Sequential PvT Pylon placement: Pylon #1 (Main), Pylon #2 (Natural perimeter!), Pylon #3, Pylon #4 -> 0 pairs < 5.0t!
+  (define pvt-bldgs (list (hasheq 'id 201 'type 'nexus 'x 32.5 'y 32.5 'build-progress 1.0)))
+  (define pvt-pylons '())
+  (for ([pid (in-list '(211 212 213 214))])
+    (define-values (px py)
+      (solve-pro-simcity-layout-placement
+       'pylon 'Protoss 32.5 32.5 64.5 32.5
+       #:enemy-x 108.5 #:enemy-y 32.5
+       #:ally-bldgs pvt-bldgs
+       #:mineral-patches t-mps
+       #:map-grids t-grids
+       #:enemy-race 'Terran
+       #:placement-dir 'auto))
+    (assert-true! (format "pvt-pylon-placed-~a" pid) (and (real? px) (real? py)))
+    (define prec (hasheq 'id pid 'type 'pylon 'x px 'y py 'build-progress 1.0))
+    (set! pvt-bldgs (append pvt-bldgs (list prec)))
+    (set! pvt-pylons (append pvt-pylons (list prec))))
+  (define pyl2 (second pvt-pylons))
+  (assert-true! "pvt-pylon2-anchors-natural-perimeter"
+                (<= (pt-dist2d (hash-ref pyl2 'x) (hash-ref pyl2 'y) 64.5 32.5) 14.5))
+  (for* ([i (in-range (length pvt-pylons))]
+         [j (in-range (add1 i) (length pvt-pylons))])
+    (define pi-rec (list-ref pvt-pylons i))
+    (define pj-rec (list-ref pvt-pylons j))
+    (define d-ij (pt-dist2d (hash-ref pi-rec 'x) (hash-ref pi-rec 'y)
+                            (hash-ref pj-rec 'x) (hash-ref pj-rec 'y)))
+    (assert-true! (format "pvt-pylon-dispersion-ge-6t-~a-~a" i j) (>= d-ij 6.0)))
+
+  ;; Artosis >= 3-structure single-Pylon redundancy exemption: places backup Pylon powering the cluster
+  (define artosis-bldgs
+    (list (hasheq 'id 301 'type 'nexus 'x 32.5 'y 32.5 'build-progress 1.0)
+          (hasheq 'id 302 'type 'nexus 'x 64.5 'y 32.5 'build-progress 1.0)
+          (hasheq 'id 303 'type 'pylon 'x 62.0 'y 36.0 'build-progress 1.0)
+          (hasheq 'id 310 'type 'pylon 'x 36.0 'y 26.0 'build-progress 1.0)
+          (hasheq 'id 311 'type 'gateway 'x 39.5 'y 23.5 'build-progress 1.0 'powered? #t)
+          (hasheq 'id 312 'type 'gateway 'x 39.5 'y 28.5 'build-progress 1.0 'powered? #t)
+          (hasheq 'id 313 'type 'cybernetics-core 'x 33.5 'y 23.5 'build-progress 1.0 'powered? #t)))
+  (define-values (bkx bky)
+    (solve-pro-simcity-layout-placement
+     'pylon 'Protoss 32.5 32.5 64.5 32.5
+     #:enemy-x 108.5 #:enemy-y 32.5
+     #:ally-bldgs artosis-bldgs
+     #:mineral-patches t-mps
+     #:map-grids t-grids
+     #:enemy-race 'Terran
+     #:placement-dir 'main))
+  (assert-true! "protoss-artosis-3bldg-backup-pylon-placed" (and (real? bkx) (real? bky)))
+  (define repowered-cnt
+    (count (lambda (gb)
+             (<= (pt-dist2d bkx bky (hash-ref gb 'x) (hash-ref gb 'y)) 6.5))
+           (drop artosis-bldgs 4)))
+  (assert-true! "protoss-artosis-backup-pylon-dual-powers-cluster" (>= repowered-cnt 2)))
+
 (printf "\nALL ~a WIRE SCHEMA & PLACEMENT CONTRACT CHECKS PASSED!\n" total-checks)

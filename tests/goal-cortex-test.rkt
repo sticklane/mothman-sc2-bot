@@ -13,6 +13,7 @@
          "../lib/neural/goal-cortex.rkt"
          "../lib/opponent-world-model.rkt"
          "../lib/mirror-mind-predictor.rkt"
+         "../tools/rl-pro-tactics-scorer.rkt"
          "../tools/train-goal-cortex.rkt")
 
 (define pass-count 0)
@@ -113,22 +114,48 @@
    (format "format-goal-activations-line exact match, got: ~a" sample-line)))
 
 ;; -----------------------------------------------------------------------------
-;; 2. Sub-0.02 ms Latency Gate
+;; 2. Sub-0.01 ms Latency Gate & Tactical Boltzmann Policy Contract
 ;; -----------------------------------------------------------------------------
 
 (let ([gf (make-gf #:race 'Zerg)])
-  (for ([_ (in-range 2000)])
+  (for ([_ (in-range 5000)])
     (evaluate-goal-cortex gf))
   (define n-iters 25000)
-  (define t0 (current-inexact-monotonic-milliseconds))
-  (for ([_ (in-range n-iters)])
-    (evaluate-goal-cortex gf))
-  (define ms-per-call (/ (- (current-inexact-monotonic-milliseconds) t0)
-                         (exact->inexact n-iters)))
-  (printf "  [LATENCY] evaluate-goal-cortex: ~a ms/call (limit < 0.02 ms)\n"
+  (define ms-per-call
+    (apply min
+           (for/list ([_ (in-range 3)])
+             (define t0 (current-inexact-monotonic-milliseconds))
+             (for ([_i (in-range n-iters)])
+               (evaluate-goal-cortex gf))
+             (/ (- (current-inexact-monotonic-milliseconds) t0)
+                (exact->inexact n-iters)))))
+  (printf "  [LATENCY] evaluate-goal-cortex: ~a ms/call (limit < 0.01 ms)\n"
           (~r ms-per-call #:precision '(= 5)))
-  (check-true! (< ms-per-call 0.02)
-               (format "evaluate-goal-cortex latency ~a ms >= 0.02 ms" ms-per-call)))
+  (check-true! (< ms-per-call 0.01)
+               (format "evaluate-goal-cortex latency ~a ms >= 0.01 ms" ms-per-call))
+
+  ;; Verify Boltzmann tactical policy distribution & expected return helpers
+  (define acts (evaluate-goal-cortex gf))
+  (define fv10 (evaluate-goal-cortex-flvec gf))
+  (define pi-a (goal-tactical-policy-probs acts))
+  (define pi-f (goal-tactical-policy-probs fv10))
+  (define psum
+    (+ (flvector-ref pi-a 0) (flvector-ref pi-a 1)
+       (flvector-ref pi-a 2) (flvector-ref pi-a 3)))
+  (check-approx! psum 1.0 1e-12 "goal-tactical-policy-probs sums to 1.0")
+  (for ([m (in-range 4)])
+    (check-approx! (flvector-ref pi-a m) (flvector-ref pi-f m) 1e-12
+                   (format "goal-tactical-policy-probs head ~a struct vs flvec parity" m))
+    (check-true! (and (> (flvector-ref pi-a m) 0.0) (< (flvector-ref pi-a m) 1.0))
+                 (format "goal-tactical-policy-probs head ~a in (0, 1)" m)))
+  (define rvec (flvector 0.80 -0.20 -0.50 0.40))
+  (define er (goal-tactical-expected-return acts rvec))
+  (define manual-er
+    (+ (* (flvector-ref pi-a 0) 0.80)
+       (* (flvector-ref pi-a 1) -0.20)
+       (* (flvector-ref pi-a 2) -0.50)
+       (* (flvector-ref pi-a 3) 0.40)))
+  (check-approx! er manual-er 1e-12 "goal-tactical-expected-return exact inner product"))
 
 ;; -----------------------------------------------------------------------------
 ;; 3. Held-Out Real GM/Pro Replay + Counterfactual Loss Improvement over Prior
@@ -755,6 +782,137 @@
   (check-true! (< (goal-features-sim-commit-adv gf-cvar-neg)
                   (goal-features-sim-commit-adv gf-cvar-pos))
                "W27 6b: negative tail sim-cvar-net-delta lowers belief-consistent sim-commit-adv"))
+
+;; -----------------------------------------------------------------------------
+;; 7. Wave 28 Multi-Source Offline RL Scorer, 115-Scenario Tactical Expected
+;;    Return, 68-Replay Off-Policy Improvement, & Pro-Deep Timing/Link-Up Laws
+;; -----------------------------------------------------------------------------
+
+;; 7a. Pro-Deep Timing, Solo-Trickle Restraint & Linked Multi-Prong Monotonicity Laws
+(for ([r (in-list '(Protoss Terran Zerg))])
+  ;; Law 14a: Behind Pro p50 infra/3rd timing (Gate #3 / Rax #2-3 / 3rd Hatch) + bank excites infra & expand
+  (let* ([inf-lo (evaluate-goal-cortex
+                  (make-gf #:race r #:sat 0.92 #:cap 0.62 #:min-bank 0.15 #:drain 0.25 #:base-diff -0.35))]
+         [inf-md (evaluate-goal-cortex
+                  (make-gf #:race r #:sat 0.92 #:cap 0.62 #:min-bank 0.50 #:drain 0.22 #:base-diff -0.35))]
+         [inf-hi (evaluate-goal-cortex
+                  (make-gf #:race r #:sat 0.92 #:cap 0.62 #:min-bank 0.88 #:drain 0.18 #:base-diff -0.35
+                           #:miss-addon (if (eq? r 'Terran) 0.50 0.0)))])
+    (check-true! (and (< (goal-activations-infra inf-lo) (goal-activations-infra inf-md))
+                      (< (goal-activations-infra inf-md) (goal-activations-infra inf-hi))
+                      (> (goal-activations-infra inf-hi) 0.78))
+                 (format "W28 Law 14a (~a): Pro-Deep infra lag + mineral bank excites infra > 0.78" r))
+    (check-true! (and (< (goal-activations-expand inf-lo) (goal-activations-expand inf-hi))
+                      (> (goal-activations-expand inf-hi) 0.62))
+                 (format "W28 Law 14a (~a): Pro-Deep 3rd-base lag + mineral bank excites expand > 0.62" r)))
+
+  ;; Law 14b: Behind Pro p50 Tank / Colossus / Spire + Upgrade timing with gas bank excites tech & upgrades
+  (let* ([tc-lo (evaluate-goal-cortex
+                 (make-gf #:race r #:sat 0.90 #:cap 0.68 #:gas-bank 0.12 #:t2 1.0 #:t3 0.0
+                          #:upg-diff 0.25 #:aa-def 0.00 #:phase 0.55))]
+         [tc-md (evaluate-goal-cortex
+                 (make-gf #:race r #:sat 0.90 #:cap 0.68 #:gas-bank 0.52 #:t2 1.0 #:t3 0.0
+                          #:upg-diff -0.20 #:aa-def 0.25 #:phase 0.55))]
+         [tc-hi (evaluate-goal-cortex
+                 (make-gf #:race r #:sat 0.90 #:cap 0.68 #:gas-bank 0.88 #:t2 1.0 #:t3 0.0
+                          #:upg-diff -0.55 #:aa-def 0.60 #:phase 0.55))])
+    (check-true! (and (< (goal-activations-tech tc-lo) (goal-activations-tech tc-md))
+                      (< (goal-activations-tech tc-md) (goal-activations-tech tc-hi))
+                      (> (goal-activations-tech tc-hi) 0.76))
+                 (format "W28 Law 14b (~a): Pro-Deep splash/Spire lag + gas excites tech > 0.76" r))
+    (check-true! (and (< (goal-activations-upgrades tc-lo) (goal-activations-upgrades tc-md))
+                      (< (goal-activations-upgrades tc-md) (goal-activations-upgrades tc-hi))
+                      (> (goal-activations-upgrades tc-hi) 0.72))
+                 (format "W28 Law 14b (~a): Pro-Deep upgrade lag + gas excites upgrades > 0.72" r)))
+
+  ;; Law 14c & 14d: Solo-trickle uphill choke restraint vs linked high-supply multiprong sweep
+  (let* ([trickle (evaluate-goal-cortex
+                   (make-gf #:race r #:sat 0.85 #:cap 0.65 #:army-cap 0.22
+                            #:vis-par -0.35 #:bel-par -0.38 #:sim-adv -0.48
+                            #:sim-surv 0.24 #:pre-shot 0.44 #:phase 0.52))]
+         [linked-mp (evaluate-goal-cortex
+                     (make-gf #:race r #:sat 1.05 #:cap 0.95 #:min-bank 0.68 #:gas-bank 0.55
+                              #:t2 1.0 #:t3 1.0 #:army-cap 0.86 #:vis-par 0.45 #:bel-par 0.48
+                              #:sim-adv 0.38 #:sim-surv 0.78 #:pre-shot 0.0 #:spike 1.0
+                              #:stale 0.60 #:phase 0.80))])
+    (check-true! (and (< (goal-activations-push trickle) 0.10)
+                      (< (goal-activations-sweep trickle) 0.10)
+                      (> (max (goal-activations-hold trickle) (goal-activations-retreat trickle)) 0.75))
+                 (format "W28 Law 14c (~a): solo-trickle uphill choke suppresses push/sweep & holds/retreats" r))
+    (check-true! (and (> (goal-activations-push linked-mp) (+ (goal-activations-hold linked-mp) 0.45))
+                      (> (goal-activations-sweep linked-mp) 0.75))
+                 (format "W28 Law 14d (~a): linked high-supply multiprong excites push & sweep > 0.75" r))))
+
+;; 7b. All 115 Fast-Core Tactical Arena Scenarios (+ Full Catalog) Expected-Return Improvement
+(let* ([prior-mdl (make-prior-only-rl-model)]
+       [trained-mdl (make-live-trained-rl-model)]
+       [all-scens (build-tactical-arena-pg-scenarios)]
+       [fc-115 (filter tactical-pg-scenario-fast-core? all-scens)]
+       [val-scens (filter (lambda (s) (= (modulo (tactical-pg-scenario-idx s) 5) 0)) all-scens)]
+       [m115-p (evaluate-tactical-pg-metrics prior-mdl fc-115)]
+       [m115-t (evaluate-tactical-pg-metrics trained-mdl fc-115)]
+       [mall-p (evaluate-tactical-pg-metrics prior-mdl all-scens)]
+       [mall-t (evaluate-tactical-pg-metrics trained-mdl all-scens)]
+       [mval-p (evaluate-tactical-pg-metrics prior-mdl val-scens)]
+       [mval-t (evaluate-tactical-pg-metrics trained-mdl val-scens)])
+  (printf "  [TACTICAL-115] E[R]: prior=~a -> trained=~a (unif=~a) | L_PG: ~a -> ~a | top1: ~a% -> ~a%\n"
+          (hash-ref m115-p 'expected_return)
+          (hash-ref m115-t 'expected_return)
+          (hash-ref m115-t 'uniform_baseline_return)
+          (hash-ref m115-p 'pg_loss)
+          (hash-ref m115-t 'pg_loss)
+          (hash-ref m115-p 'top1_optimal_action_pct)
+          (hash-ref m115-t 'top1_optimal_action_pct))
+  (check-true! (= (length fc-115) 115)
+               (format "Exact 115 fast_core scenarios in arena-scenarios.json (got ~a)" (length fc-115)))
+  (check-true! (>= (length all-scens) 278)
+               (format "Full tactical catalog >= 278 scenarios (got ~a)" (length all-scens)))
+  (check-true! (> (hash-ref m115-t 'expected_return) (hash-ref m115-p 'expected_return))
+               (format "W28 RL improves E[R_tactical-115] over prior (~a > ~a)"
+                       (hash-ref m115-t 'expected_return) (hash-ref m115-p 'expected_return)))
+  (check-true! (> (hash-ref m115-t 'expected_return)
+                  (+ (hash-ref m115-t 'uniform_baseline_return) 0.15))
+               "W28 RL beats uniform tactical policy by > +0.15 expected return on 115 scenarios")
+  (check-true! (< (hash-ref m115-t 'pg_loss) (hash-ref m115-p 'pg_loss))
+               "W28 RL reduces differentiable Policy-Gradient loss L_PG on 115 scenarios")
+  (check-true! (> (hash-ref mall-t 'expected_return) (hash-ref mall-p 'expected_return))
+               "W28 RL improves expected tactical return across full 295-scenario catalog")
+  (check-true! (< (hash-ref mval-t 'pg_loss) (hash-ref mval-p 'pg_loss))
+               "W28 RL reduces held-out unseen scenario Policy-Gradient loss L_PG"))
+
+;; 7c. Unified 4-Benchmark RL Scorer (`rl-pro-tactics-scorer.rkt`) Contract & Offline RL Gain
+(let* ([rep (compute-unified-rl-benchmark-report #:max-pro-replays 30)]
+       [dc (hash-ref rep 'dataset_counts)]
+       [cs (hash-ref rep 'composite_rl_scores_100)]
+       [b1 (hash-ref rep 'benchmark_1_pro_curve_awr)]
+       [b2 (hash-ref rep 'benchmark_2_pro_deep_alignment)]
+       [b3 (hash-ref rep 'benchmark_3_mothman_68_offline_rl)])
+  (printf "  [RL-SCORER] Composite: prior=~a -> trained=~a/100 | Mothman-68 Delta_J_vs_prior=~a\n"
+          (hash-ref cs 'prior_only)
+          (hash-ref cs 'trained_w28_rl)
+          (hash-ref b3 'delta_j_rl_trained_vs_prior))
+  (check-true! (= (hash-ref dc 'pro_deep_matchups) 9) "Pro-Deep loads all 9 matchups")
+  (check-true! (< (hash-ref b1 'heldout_awr_bce_trained)
+                  (* 0.90 (hash-ref b1 'heldout_awr_bce_prior)))
+               "W28 RL reduces held-out Pro-Curve AWR BCE by >= 10% over prior")
+  (check-true! (> (hash-ref (hash-ref b2 'neural_policy_alignment_trained) 'neural_alignment_score_100)
+                  (hash-ref (hash-ref b2 'neural_policy_alignment_prior) 'neural_alignment_score_100))
+               "W28 RL improves Pro-Deep 9-matchup neural alignment score over prior")
+  (check-true! (> (hash-ref cs 'trained_w28_rl) (hash-ref cs 'prior_only))
+               "W28 RL improves unified 4-benchmark composite [0..100] score over prior")
+  (for ([(k v) (in-hash (hash-ref cs 'by_benchmark_trained_100))])
+    (check-true! (and (>= v 0.0) (<= v 100.0))
+                 (format "Benchmark score ~a bounded in [0, 100] (got ~a)" k v)))
+  (when (> (hash-ref b3 'replays_parsed) 0)
+    (check-true! (= (hash-ref b3 'replays_parsed) 68)
+                 (format "Parsed all 68 Wave 26 Mothman AI Arena replays (got ~a)"
+                         (hash-ref b3 'replays_parsed)))
+    (check-true! (> (hash-ref b3 'delta_j_rl_trained_vs_prior) 0.0)
+                 (format "Positive Offline RL policy advantage Delta_J_RL vs prior > 0 (got ~a)"
+                         (hash-ref b3 'delta_j_rl_trained_vs_prior)))
+    (check-true! (> (hash-ref b3 'delta_j_rl_trained_vs_behavior) 0.0)
+                 (format "Positive Offline RL policy advantage Delta_J_RL vs W26 behavior > 0 (got ~a)"
+                         (hash-ref b3 'delta_j_rl_trained_vs_behavior)))))
 
 (unless (null? fail-msgs)
   (error 'goal-cortex-test "~a assertions failed: ~s" (length fail-msgs) (reverse fail-msgs)))

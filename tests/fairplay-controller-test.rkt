@@ -29,6 +29,8 @@
                   step-live-bot-runtime!
                   set-rt-skip-build-order?!
                   mothman-engine-v2-mode?
+                  rt-scout-state
+                  rt-attention-controller
                   rt-cheese-state
                   set-rt-cheese-mode?!
                   set-rt-cheese-profile!
@@ -36,6 +38,7 @@
                   rt-cheese-phase
                   rt-cheese-proxy-xy
                   rt-cheese-opening-viability
+                  rt-cheese-proxy-worker-tags
                   ally-forward-or-proxy-structure?)
          (only-in "../lib/sc2-protobuf-ws.rkt"
                   sc2-raw-camera-move?
@@ -2539,7 +2542,405 @@
         (when (and (= aid 3666) (= ttag 31105)) ; HARVEST_GATHER onto live 3rd-base Assimilator
           (set! staffed-live-assim? #t))))
     (check-true built-replacement-assim? "Expected BUILD_ASSIMILATOR (882) on open 3rd-base geyser 30902")
-    (check-true staffed-live-assim? "Expected HARVEST_GATHER (3666) staffing live replacement Assimilator 31105"))))
+    (check-true staffed-live-assim? "Expected HARVEST_GATHER (3666) staffing live replacement Assimilator 31105"))
+
+  ;; ===========================================================================
+  ;; 29. Wave 28: Race-Appropriate Scout Role & Steal-Proof Builder Ownership
+  ;; ===========================================================================
+  (test-case "Wave 28: macro Zerg skips 00:30 Drone worker scout while Protoss/Terran leased scout is steal-proof against pick-builder-worker"
+    (define mps-8
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 40901 i) 'type 'mineral-field 'x (+ 26.5 (* 1.0 i)) 'y 29.5 'mineral-contents 1500)))
+
+    ;; (a) Macro Zerg (`not cheese?`): Overlord #1 holds opening scout role -> 0 Drone worker scout at 00:30..00:40!
+    (define rt-z-macro (make-live-bot-runtime #:race 'Zerg))
+    (define drones-16
+      (for/list ([i (in-range 16)])
+        (hash 'id (+ 40101 i) 'type 'drone 'x (+ 30.0 (* 0.3 i)) 'y 31.0
+              'hp 40 'max-hp 40 'order-ability-id 1183 'order-target-id 40901)))
+    (define ov-1 (hash 'id 40201 'type 'overlord 'x 40.0 'y 40.0 'hp 200 'max-hp 200 'flying? #t))
+    (for ([f (in-list '(672 720 784 896))])
+      (step-live-bot-runtime!
+       rt-z-macro
+       (hash 'frame f
+             'race 'Zerg 'enemy-race 'Terran
+             'minerals 200 'gas 0 'supply-used 16 'supply-cap 22
+             'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5
+             'enemy-x 140.5 'enemy-y 140.5 'enemy-natural-x 112.5 'enemy-natural-y 124.5
+             'ally-buildings (list (hash 'id 40001 'type 'hatchery 'x 32.5 'y 32.5 'hp 1500 'max-hp 1500 'build-progress 1.0))
+             'ally-units (cons ov-1 drones-16)
+             'mineral-patches mps-8)))
+    (check-false (hash-ref (rt-scout-state rt-z-macro) 'v2-scout-worker-id #f)
+                 "Macro Zerg must NEVER lease a 00:30 Drone worker scout (Overlord #1 scouts)")
+
+    ;; (b) Protoss dispatches opening Probe scout at frame 672 and NEVER steals it for subsequent BUILD_* orders!
+    (define rt-p-scout (make-live-bot-runtime #:race 'Protoss))
+    ;; Put Probe 41101 closest to natural/enemy so it is selected as `'v2-scout-worker-id` at frame 672
+    (define probes-16
+      (cons (hash 'id 41101 'type 'probe 'x 37.5 'y 35.5
+                  'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 298 'order-target-id 40901)
+            (for/list ([i (in-range 1 16)])
+              (hash 'id (+ 41101 i) 'type 'probe 'x (+ 28.0 (* 0.25 i)) 'y 30.5
+                    'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 298 'order-target-id 40901))))
+    (define r-disp
+      (step-live-bot-runtime!
+       rt-p-scout
+       (hash 'frame 672
+             'race 'Protoss 'enemy-race 'Terran
+             'minerals 60 'gas 0 'supply-used 16 'supply-cap 23
+             'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5
+             'enemy-x 140.5 'enemy-y 140.5 'enemy-natural-x 112.5 'enemy-natural-y 124.5
+             'ally-buildings (list (hash 'id 41001 'type 'nexus 'x 32.5 'y 32.5 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+                                   (hash 'id 41002 'type 'pylon 'x 36.0 'y 35.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0))
+             'ally-units probes-16
+             'mineral-patches mps-8)))
+    (define swid (hash-ref (rt-scout-state rt-p-scout) 'v2-scout-worker-id #f))
+    (check-equal? swid 41101 "Expected Probe 41101 leased as opening worker scout")
+    (check-equal? (hash-ref (rt-scout-state rt-p-scout) 'v2-scout-phase #f) 'to-enemy-nat)
+
+    ;; Now at frame 700..724 give Protoss 350 minerals so macro engine issues BUILD_GATEWAY (883) / BUILD_NEXUS (880)
+    ;; while leased scout 41101 is STILL right next to Pylon (36.5, 35.5) (closest worker to build site!).
+    ;; `pick-builder-worker` MUST exclude `41101` and pick a home Probe `41102..41116`!
+    (define build-actor-tags '())
+    (for ([f (in-range 700 728 4)])
+      (define r-b
+        (step-live-bot-runtime!
+         rt-p-scout
+         (hash 'frame f
+               'race 'Protoss 'enemy-race 'Terran
+               'minerals 350 'gas 0 'supply-used 16 'supply-cap 23
+               'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5
+               'enemy-x 140.5 'enemy-y 140.5 'enemy-natural-x 112.5 'enemy-natural-y 124.5
+               'ally-buildings (list (hash 'id 41001 'type 'nexus 'x 32.5 'y 32.5 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+                                     (hash 'id 41002 'type 'pylon 'x 36.0 'y 35.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0))
+               'ally-units (cons (hash 'id 41101 'type 'probe 'x 36.5 'y 35.5
+                                       'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 16
+                                       'order-target-x 112.5 'order-target-y 124.5)
+                                 (cdr probes-16))
+               'mineral-patches mps-8)))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r-b 'fairplay-step-result)))])
+        (when (memv (fairplay-unit-cmd-ability-id c) '(880 881 882 883 884))
+          (set! build-actor-tags (append build-actor-tags (fairplay-unit-cmd-unit-tags c))))))
+    (check-true (pair? build-actor-tags) "Expected macro BUILD_* command emitted")
+    (check-false (memv 41101 build-actor-tags)
+                 "pick-builder-worker must NEVER steal leased scout 41101 for a structure build"))
+
+  ;; ===========================================================================
+  ;; 30. Wave 28: Monotonic 8.5t Perimeter Orbit, 3 Return Triggers & Safe <=14t Handback
+  ;; ===========================================================================
+  (test-case "Wave 28: scout advances monotonically through enemy nat -> 8.5t clearance orbit -> returning-home -> <=14.0t release with 0 FP-4 drops"
+    (define mps-8
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 42901 i) 'type 'mineral-field 'x (+ 26.5 (* 1.0 i)) 'y 29.5 'mineral-contents 1500)))
+    (define home-nex
+      (hash 'id 42001 'type 'nexus 'x 32.5 'y 32.5 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0))
+    (define home-pyl
+      (hash 'id 42002 'type 'pylon 'x 36.0 'y 35.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0))
+    (define home-probes-15
+      (for/list ([i (in-range 15)])
+        (hash 'id (+ 42102 i) 'type 'probe 'x (+ 29.0 (* 0.25 i)) 'y 30.5
+              'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 298 'order-target-id 42901)))
+    (define enemy-nex
+      (hash 'id 49001 'type 'nexus 'x 140.5 'y 140.5 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0))
+
+    (define rt-orb (make-live-bot-runtime #:race 'Protoss))
+    (define (step-scout-at! frame sx sy #:hp [hp 20] #:sh [sh 20] #:see-main? [see-main? #f])
+      (define sw (hash 'id 42101 'type 'probe 'x sx 'y sy
+                       'hp hp 'max-hp 20 'shield sh 'max-shield 20
+                       'order-ability-id 0))
+      (step-live-bot-runtime!
+       rt-orb
+       (hash 'frame frame
+             'race 'Protoss 'enemy-race 'Protoss
+             'minerals 80 'gas 0 'supply-used 16 'supply-cap 23
+             'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5
+             'enemy-x 140.5 'enemy-y 140.5 'enemy-natural-x 112.5 'enemy-natural-y 124.5
+             'ally-buildings (list home-nex home-pyl)
+             'ally-units (cons sw home-probes-15)
+             'enemy-buildings (if see-main? (list enemy-nex) '())
+             'mineral-patches mps-8)))
+
+    ;; 1. Dispatch at frame 672 -> 'to-enemy-nat
+    (step-scout-at! 672 37.5 35.5)
+    (check-equal? (hash-ref (rt-scout-state rt-orb) 'v2-scout-worker-id #f) 42101)
+    (check-equal? (hash-ref (rt-scout-state rt-orb) 'v2-scout-phase #f) 'to-enemy-nat)
+
+    ;; 2. Arrive within <= 9.0t of enemy natural (112.5, 124.5) at frame 1000 -> latches 'v2-scout-nat-visited? and 'orbit-enemy-main!
+    (define r-nat (step-scout-at! 1000 116.0 127.0))
+    (check-true (hash-ref (rt-scout-state rt-orb) 'v2-scout-nat-visited? #f))
+    (check-equal? (hash-ref (rt-scout-state rt-orb) 'v2-scout-phase #f) 'orbit-enemy-main)
+    ;; 3. Arrival within <= 4.0t of quadrant 0 waypoint (`(133.4, 135.8)`) advances `orbit-idx = 1`, `orbit-steps = 1`,
+    ;;    and even after walking > 20t away from enemy natural, phase NEVER reverts to `'to-enemy-nat`!
+    (define r-orb0 (step-scout-at! 1060 132.0 135.0 #:see-main? #t))
+    (check-equal? (hash-ref (rt-scout-state rt-orb) 'v2-scout-phase #f) 'orbit-enemy-main)
+    (check-equal? (hash-ref (rt-scout-state rt-orb) 'v2-scout-orbit-idx 0) 1)
+    (check-equal? (hash-ref (rt-scout-state rt-orb) 'v2-scout-orbit-steps 0) 1)
+    (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r-orb0 'fairplay-step-result)))])
+      (when (and (= (fairplay-unit-cmd-ability-id c) 16)
+                 (memv 42101 (fairplay-unit-cmd-unit-tags c)))
+        ;; Quantized 3.0t minimap waypoint must NEVER target solid 5x5 TownHall center (140.5, 140.5)!
+        (check-true (>= (fairplay-dist2d (fairplay-unit-cmd-target-x c)
+                                         (fairplay-unit-cmd-target-y c)
+                                         140.5 140.5)
+                        5.0)
+                    "Orbit waypoint must stay clear of solid 5x5 enemy TownHall center")))
+
+    ;; 4. Stuck watchdog (`< 1.75t` displacement over `>= 64f` at frame 1128) advances `orbit-idx = 2`,
+    ;;    `orbit-steps = 2`, and with enemy main scouted transitions automatically to `'returning-home`!
+    (define r-ret (step-scout-at! 1128 132.5 135.2 #:see-main? #t))
+    (check-equal? (hash-ref (rt-scout-state rt-orb) 'v2-scout-orbit-idx 0) 2)
+    (check-equal? (hash-ref (rt-scout-state rt-orb) 'v2-scout-orbit-steps 0) 2)
+    (check-equal? (hash-ref (rt-scout-state rt-orb) 'v2-scout-phase #f) 'returning-home)
+    ;; While within 19.0t of enemy Nexus (`dist = 9.2t`), emits coarse MOVE (16) home and 0 HARVEST_GATHER (3666)!
+    (define ret-cmds (fairplay-step-result-wire-unit-commands (hash-ref r-ret 'fairplay-step-result)))
+    (check-false (ormap (lambda (c)
+                          (and (= (fairplay-unit-cmd-ability-id c) 3666)
+                               (memv 42101 (fairplay-unit-cmd-unit-tags c))))
+                        ret-cmds)
+                 "Returning scout near enemy TownHall must NEVER receive HARVEST_GATHER (0 FP-4 drops)")
+    (check-true (and (ormap (lambda (c)
+                              (and (= (fairplay-unit-cmd-ability-id c) 16)
+                                   (memv 42101 (fairplay-unit-cmd-unit-tags c))
+                                   (<= (fairplay-dist2d (fairplay-unit-cmd-target-x c)
+                                                        (fairplay-unit-cmd-target-y c)
+                                                        32.5 32.5)
+                                       6.0)))
+                            ret-cmds)
+                     #t)
+                "Returning scout must receive coarse minimap MOVE (16) toward home base")
+
+    ;; 5. Still > 14.0t from own Nexus (`dist = 16.5t` at `(49.0, 32.5)`): keep `'v2-scout-worker-id` leased!
+    (step-scout-at! 1312 49.0 32.5)
+    (check-equal? (hash-ref (rt-scout-state rt-orb) 'v2-scout-worker-id #f) 42101
+                  "Returning scout at 16.5t (> 14.0t) must stay leased until safely inside 14.0t")
+
+    ;; 6. Once <= 14.0t of own ready Nexus (`dist = 8.5t` at `(41.0, 32.5)`): release `'v2-scout-worker-id` cleanly
+    ;;    and NEVER re-dispatch a 2nd opening worker scout!
+    (step-scout-at! 1360 41.0 32.5)
+    (check-false (hash-ref (rt-scout-state rt-orb) 'v2-scout-worker-id #f)
+                 "Returned scout inside <= 14.0t of own ready TownHall must release cleanly")
+    (check-true (hash-ref (rt-scout-state rt-orb) 'v2-scout-dispatched? #f)
+                "v2-scout-dispatched? must stay latched so a 2nd worker scout is not sent")
+
+    ;; 7. Verify `< 55%` combined HP+shields (`18/40 = 45%`) and `frame > 2128` return triggers independently
+    (define rt-lowhp (make-live-bot-runtime #:race 'Protoss))
+    (step-live-bot-runtime!
+     rt-lowhp
+     (hash 'frame 672 'race 'Protoss 'enemy-race 'Terran
+           'minerals 60 'gas 0 'supply-used 16 'supply-cap 23
+           'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5
+           'enemy-x 140.5 'enemy-y 140.5 'enemy-natural-x 112.5 'enemy-natural-y 124.5
+           'ally-buildings (list home-nex home-pyl)
+           'ally-units (cons (hash 'id 42101 'type 'probe 'x 37.5 'y 35.5
+                                   'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 0)
+                             home-probes-15)
+           'mineral-patches mps-8))
+    (step-live-bot-runtime!
+     rt-lowhp
+     (hash 'frame 900 'race 'Protoss 'enemy-race 'Terran
+           'minerals 60 'gas 0 'supply-used 16 'supply-cap 23
+           'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5
+           'enemy-x 140.5 'enemy-y 140.5 'enemy-natural-x 112.5 'enemy-natural-y 124.5
+           'ally-buildings (list home-nex home-pyl)
+           'ally-units (cons (hash 'id 42101 'type 'probe 'x 115.0 'y 125.0
+                                   'hp 18 'max-hp 20 'shield 0 'max-shield 20 'order-ability-id 0)
+                             home-probes-15)
+           'mineral-patches mps-8))
+    (check-equal? (hash-ref (rt-scout-state rt-lowhp) 'v2-scout-phase #f) 'returning-home
+                  "Damaged Probe at 18/40 (45% < 55%) must immediately transition to returning-home")
+
+    (define rt-timeout (make-live-bot-runtime #:race 'Terran))
+    (define scvs-16
+      (cons (hash 'id 43101 'type 'scv 'x 37.5 'y 35.5 'hp 45 'max-hp 45 'order-ability-id 0)
+            (for/list ([i (in-range 15)])
+              (hash 'id (+ 43102 i) 'type 'scv 'x (+ 29.0 (* 0.25 i)) 'y 30.5 'hp 45 'max-hp 45 'order-ability-id 295 'order-target-id 42901))))
+    (step-live-bot-runtime!
+     rt-timeout
+     (hash 'frame 672 'race 'Terran 'enemy-race 'Zerg
+           'minerals 60 'gas 0 'supply-used 16 'supply-cap 23
+           'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5
+           'enemy-x 140.5 'enemy-y 140.5 'enemy-natural-x 112.5 'enemy-natural-y 124.5
+           'ally-buildings (list (hash 'id 43001 'type 'command-center 'x 32.5 'y 32.5 'hp 1500 'max-hp 1500 'build-progress 1.0))
+           'ally-units scvs-16
+           'mineral-patches mps-8))
+    (step-live-bot-runtime!
+     rt-timeout
+     (hash 'frame 2140 'race 'Terran 'enemy-race 'Zerg
+           'minerals 60 'gas 0 'supply-used 16 'supply-cap 23
+           'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5
+           'enemy-x 140.5 'enemy-y 140.5 'enemy-natural-x 112.5 'enemy-natural-y 124.5
+           'ally-buildings (list (hash 'id 43001 'type 'command-center 'x 32.5 'y 32.5 'hp 1500 'max-hp 1500 'build-progress 1.0))
+           'ally-units (cons (hash 'id 43101 'type 'scv 'x 110.0 'y 120.0 'hp 45 'max-hp 45 'order-ability-id 0)
+                             (cdr scvs-16))
+           'mineral-patches mps-8))
+    (check-equal? (hash-ref (rt-scout-state rt-timeout) 'v2-scout-phase #f) 'returning-home
+                  "Scout still out past frame 2128 must transition automatically to returning-home"))
+
+  ;; ===========================================================================
+  ;; 31. Wave 28: Finished Proxy Worker Release & Cross-Map Return (>18t -> <=14t)
+  ;; ===========================================================================
+  (test-case "Wave 28: finished idle proxy workers release from rt-cheese-proxy-worker-tags and walk home via minimap MOVE until <=14.0t"
+    (define mps-main
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 44901 i) 'type 'mineral-field 'x (+ 26.5 (* 1.0 i)) 'y 29.5 'mineral-contents 1500)))
+    (define main-cc (hash 'id 44001 'type 'command-center 'x 32.5 'y 32.5 'hp 1500 'max-hp 1500 'build-progress 1.0))
+    (define main-dep (hash 'id 44002 'type 'supply-depot-lowered 'x 37.0 'y 34.0 'hp 400 'max-hp 400 'build-progress 1.0))
+    (define proxy-rax-1 (hash 'id 44501 'type 'barracks 'x 95.0 'y 76.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+    (define proxy-rax-2 (hash 'id 44502 'type 'barracks 'x 95.0 'y 81.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+    (define home-scvs
+      (for/list ([i (in-range 14)])
+        (hash 'id (+ 44101 i) 'type 'scv 'x (+ 30.0 (* 0.25 i)) 'y 31.0
+              'hp 45 'max-hp 45 'order-ability-id 295 'order-target-id 44901)))
+
+    (define rt-px (make-live-bot-runtime #:race 'Terran))
+    (set-rt-cheese-mode?! rt-px #t)
+    (set-rt-cheese-profile! rt-px 'tvp-proxy-2rax-marauder)
+    (hash-set! (rt-cheese-state rt-px) 'proxy-worker-tags '(44199))
+    (hash-set! (rt-cheese-state rt-px) 'proxy-xy '(95.0 . 76.0))
+    (hash-set! (rt-cheese-state rt-px) 'proxy-xy-resolved #t)
+
+    ;; Idle SCV 44199 at (96.0, 76.0) after both Proxy Barracks completed:
+    ;; 1) Released from `rt-cheese-proxy-worker-tags`
+    ;; 2) Enrolled into `'v2-returning-worker-ht` and sent home via coarse `MOVE (16)` (no cross-map `HARVEST_GATHER`!)
+    (define r-px1
+      (step-live-bot-runtime!
+       rt-px
+       (hash 'frame 2160
+             'race 'Terran 'enemy-race 'Protoss
+             'minerals 100 'gas 50 'supply-used 18 'supply-cap 23
+             'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5 'enemy-x 128.5 'enemy-y 128.5
+             'ally-buildings (list main-cc main-dep proxy-rax-1 proxy-rax-2)
+             'ally-units (cons (hash 'id 44199 'type 'scv 'x 96.0 'y 76.0 'hp 45 'max-hp 45 'order-ability-id 0)
+                               home-scvs)
+             'mineral-patches mps-main)))
+    (check-false (set-member? (rt-cheese-proxy-worker-tags rt-px) 44199)
+                 "Finished idle proxy SCV 44199 must be released from rt-cheese-proxy-worker-tags once proxy Barracks are placed")
+    (define px1-cmds (fairplay-step-result-wire-unit-commands (hash-ref r-px1 'fairplay-step-result)))
+    (check-true (and (ormap (lambda (c)
+                              (and (= (fairplay-unit-cmd-ability-id c) 16)
+                                   (memv 44199 (fairplay-unit-cmd-unit-tags c))))
+                            px1-cmds)
+                     #t)
+                "Released cross-map proxy SCV 44199 (> 18.0t from own TH) must receive minimap MOVE (16) home")
+    (check-false (ormap (lambda (c)
+                          (and (= (fairplay-unit-cmd-ability-id c) 3666)
+                               (memv 44199 (fairplay-unit-cmd-unit-tags c))))
+                        px1-cmds)
+                 "Cross-map returning SCV 44199 must NOT receive HARVEST_GATHER before reaching <= 14.0t of own TH")
+
+    ;; Once SCV 44199 arrives at (38.0, 33.0) (dist = 5.5t <= 14.0t from Main CC), it leaves ret-wht!
+    (step-live-bot-runtime!
+     rt-px
+     (hash 'frame 2360
+           'race 'Terran 'enemy-race 'Protoss
+           'minerals 100 'gas 50 'supply-used 18 'supply-cap 23
+           'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5 'enemy-x 128.5 'enemy-y 128.5
+           'ally-buildings (list main-cc main-dep proxy-rax-1 proxy-rax-2)
+           'ally-units (cons (hash 'id 44199 'type 'scv 'x 38.0 'y 33.0 'hp 45 'max-hp 45 'order-ability-id 0)
+                             home-scvs)
+           'mineral-patches mps-main))
+    (define ret-ht-after (hash-ref (rt-scout-state rt-px) 'v2-returning-worker-ht (hasheqv)))
+    (check-false (hash-has-key? ret-ht-after 44199)
+                 "Arrived proxy SCV inside <= 14.0t of own ready CC must be released back to normal mining"))
+
+  ;; ===========================================================================
+  ;; 32. Wave 28: Global Action-Modality Supply Depot Lowering (On/Off-Screen & <3 Worker Scout Filter)
+  ;; ===========================================================================
+  (test-case "Wave 28: completed raised SupplyDepots lower (556) on-screen and off-screen when 0 combat ground enemies are within 9.0t (ignoring <3 worker scouts)"
+    (define mps-main
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 45901 i) 'type 'mineral-field 'x (+ 26.5 (* 1.0 i)) 'y 29.5 'mineral-contents 1500)))
+    (define main-cc (hash 'id 45001 'type 'command-center 'x 32.5 'y 32.5 'hp 1500 'max-hp 1500 'build-progress 1.0))
+    (define raised-dep (hash 'id 45002 'type 'supply-depot 'x 38.0 'y 35.0 'hp 400 'max-hp 400 'build-progress 1.0))
+    (define scvs-12
+      (for/list ([i (in-range 12)])
+        (hash 'id (+ 45101 i) 'type 'scv 'x (+ 30.0 (* 0.25 i)) 'y 31.0
+              'hp 45 'max-hp 45 'order-ability-id 295 'order-target-id 45901)))
+
+    ;; (a) On-screen raised SupplyDepot with 2 passive enemy Probe scouts (< 3) + 1 flying Overlord within 5.0t -> lowers (556)!
+    (define rt-on (make-live-bot-runtime #:race 'Terran))
+    (define r-on
+      (step-live-bot-runtime!
+       rt-on
+       (hash 'frame 400
+             'race 'Terran 'enemy-race 'Protoss
+             'minerals 100 'gas 0 'supply-used 14 'supply-cap 23
+             'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5 'enemy-x 140.5 'enemy-y 140.5
+             'ally-buildings (list main-cc raised-dep)
+             'ally-units scvs-12
+             'enemy-units (list (hash 'id 49101 'type 'probe 'x 40.0 'y 36.0 'hp 20 'max-hp 20 'shield 20 'max-shield 20)
+                                (hash 'id 49102 'type 'probe 'x 41.0 'y 36.0 'hp 20 'max-hp 20 'shield 20 'max-shield 20)
+                                (hash 'id 49103 'type 'overlord 'x 39.0 'y 35.0 'hp 200 'max-hp 200 'flying? #t))
+             'mineral-patches mps-main)))
+    (check-true (and (ormap (lambda (c)
+                              (and (= (fairplay-unit-cmd-ability-id c) 556)
+                                   (memv 45002 (fairplay-unit-cmd-unit-tags c))))
+                            (fairplay-step-result-wire-unit-commands (hash-ref r-on 'fairplay-step-result)))
+                     #t)
+                "Raised SupplyDepot must lower (556) despite <3 passive enemy worker scouts and flying Overlords")
+
+    ;; (b) Off-screen raised SupplyDepot at (38.0, 35.0) while camera starts at 3rd base (92.5, 48.5):
+    ;;     peacetime glance moves camera over (38.0, 35.0), fixates 4f, and emits wire 556!
+    (define rt-off (make-live-bot-runtime #:race 'Terran))
+    ;; Initialize at frame 100 with camera pulled to 3rd base (92.5, 48.5) via combat unit centroid
+    (define third-cc (hash 'id 45003 'type 'orbital-command 'x 92.5 'y 48.5 'hp 1500 'max-hp 1500 'build-progress 1.0))
+    (define marines-third
+      (for/list ([i (in-range 6)])
+        (hash 'id (+ 45201 i) 'type 'marine 'x (+ 92.0 (* 0.4 i)) 'y 49.0 'hp 45 'max-hp 45)))
+    (define lowered-offscreen? #f)
+    (for ([f (in-range 200 280 4)] #:unless lowered-offscreen?)
+      (define r-off
+        (step-live-bot-runtime!
+         rt-off
+         (hash 'frame f
+               'race 'Terran 'enemy-race 'Zerg
+               'minerals 100 'gas 0 'supply-used 22 'supply-cap 39
+               'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5
+               'third-x 92.5 'third-y 48.5 'enemy-x 140.5 'enemy-y 140.5
+               'ally-buildings (list main-cc third-cc raised-dep)
+               'ally-units (append marines-third scvs-12)
+               'mineral-patches mps-main)))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r-off 'fairplay-step-result)))])
+        (when (and (= (fairplay-unit-cmd-ability-id c) 556)
+                   (memv 45002 (fairplay-unit-cmd-unit-tags c)))
+          (set! lowered-offscreen? #t))))
+    (check-true lowered-offscreen?
+                "Off-screen raised SupplyDepot at Main must glance camera, fixate 4f, and emit 556 (LOWER)")
+
+    ;; (c) Combat ground enemy within 9.0t (Zergling at 4.0t) OR >= 3 worker rushers within 9.0t -> stays RAISED (no 556)!
+    (define rt-ling (make-live-bot-runtime #:race 'Terran))
+    (define r-ling
+      (step-live-bot-runtime!
+       rt-ling
+       (hash 'frame 400
+             'race 'Terran 'enemy-race 'Zerg
+             'minerals 100 'gas 0 'supply-used 14 'supply-cap 23
+             'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5 'enemy-x 140.5 'enemy-y 140.5
+             'ally-buildings (list main-cc raised-dep)
+             'ally-units scvs-12
+             'enemy-units (list (hash 'id 49201 'type 'zergling 'x 41.0 'y 36.0 'hp 35 'max-hp 35))
+             'mineral-patches mps-main)))
+    (check-false (ormap (lambda (c) (= (fairplay-unit-cmd-ability-id c) 556))
+                        (fairplay-step-result-wire-unit-commands (hash-ref r-ling 'fairplay-step-result)))
+                 "Raised SupplyDepot must NOT lower when an enemy ground combat unit is within 9.0t")
+
+    (define rt-3w (make-live-bot-runtime #:race 'Terran))
+    (define r-3w
+      (step-live-bot-runtime!
+       rt-3w
+       (hash 'frame 400
+             'race 'Terran 'enemy-race 'Protoss
+             'minerals 100 'gas 0 'supply-used 14 'supply-cap 23
+             'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5 'enemy-x 140.5 'enemy-y 140.5
+             'ally-buildings (list main-cc raised-dep)
+             'ally-units scvs-12
+             'enemy-units (for/list ([i (in-range 3)])
+                            (hash 'id (+ 49301 i) 'type 'probe 'x (+ 40.0 (* 0.5 i)) 'y 36.0
+                                  'hp 20 'max-hp 20 'shield 20 'max-shield 20))
+             'mineral-patches mps-main)))
+    (check-false (ormap (lambda (c) (= (fairplay-unit-cmd-ability-id c) 556))
+                        (fairplay-step-result-wire-unit-commands (hash-ref r-3w 'fairplay-step-result)))
+                 "Raised SupplyDepot must NOT lower when >= 3 enemy worker rushers are within 9.0t"))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

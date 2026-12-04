@@ -16,6 +16,7 @@
          "../lib/tactics/combat-sim.rkt"
          "../lib/tactics/squad-registry.rkt"
          "../lib/tactics/squad-abilities.rkt"
+         "../lib/tactics/overlord-vision-network.rkt"
          "../lib/tactics/pro-spellcaster-micro.rkt"
          "../lib/tactics/squad-micro.rkt"
          "../lib/tactics/tactics-engine.rkt"
@@ -1680,6 +1681,412 @@
       (and (eq? (squad-view-id sv) 'main-army) sv)))
   (check-not-false main-maxed)
   (check-equal? (squad-view-state main-maxed) 'commit))
+
+;; -----------------------------------------------------------------------------
+;; Wave 28: Action-Modality Overlord Vision, Weapon-Domain Reachability,
+;; Combat-Only Depot Raise, Schmitt Hysteresis + 64f Dwell, Universal Per-Unit
+;; Kinematic Progress Watchdog & Cortex-Driven Multi-Prong Outer-Base Pressure
+;; -----------------------------------------------------------------------------
+
+(test-case "Wave 28 (1): Action-Modality Overlord Vision Network dispatches cross-map Overlord #1, obeys >= 3.0t deadband, and retreats on AA"
+  (define eng (make-tactics-engine-state))
+  (define zerg-home-th (list (mk-bldg 28001 'hatchery 123.0 45.0)))
+  (define ov1 (hash-set (mk-unit 66584577 'overlord 121.0 51.0 #:z 10.0) 'flying? #t))
+  ;; Vertical Torches-style spawn: home=(123, 45), enemy=(124, 159) (>110t off-screen from home viewport!)
+  (define fp0
+    (build-frame-perception 100 (list ov1) zerg-home-th '() '()
+                            #:supply-used 14.0 #:supply-cap 22.0 #:race 'Zerg))
+  (define intent0
+    (make-default-macro-tactical-intent
+     #:defend-bases-xy '((123.0 . 45.0))
+     #:primary-objective-xy '(124.0 . 159.0)))
+  (define budget0
+    (make-default-fairplay-tactical-budget
+     #:frame 100 #:cam-x 123.0 #:cam-y 45.0 #:viewport-w 24.0 #:viewport-h 18.0
+     #:camera-fixated? #t #:focused-squad-id 'main-army
+     #:max-onscreen-batches 3 #:max-offscreen-batches 1
+     #:assigned-control-groups (hasheq 'main-army 1 'home-defense 3 'detectors-support 9)))
+  (define res0 (step-tactics-engine! eng fp0 #f intent0 budget0 (make-order-ledger)))
+  (define reg (tactics-engine-state-registry eng))
+  (define nav-meta (hash-ref (squad-registry-tether-map reg) 0 #f))
+  (check-not-false nav-meta)
+  (check-equal? (hash-ref nav-meta 'enemy-x) 124.0)
+  (check-equal? (hash-ref nav-meta 'enemy-y) 159.0)
+  ;; Overlord #1 must get a minimap-coarse (`requires-viewport? = #f`) MOVE toward enemy natural pillar (y > 120)
+  (define ov-move0
+    (for/or ([b (in-list (tactics-step-result-command-batches res0))])
+      (and (eq? (tactical-command-batch-squad-id b) 'detectors-support)
+           (eq? (tactical-command-batch-kind b) 'batch-move)
+           (equal? (tactical-command-batch-unit-tags b) '(66584577))
+           b)))
+  (check-not-false ov-move0 "Starting Overlord must be dispatched immediately without destination viewport gating")
+  (check-false (tactical-command-batch-requires-viewport? ov-move0))
+  (check-true (> (tactical-command-batch-target-y ov-move0) 120.0)
+              (format "Expected cross-map Overlord pillar target y > 120, got ~a"
+                      (tactical-command-batch-target-y ov-move0)))
+
+  ;; Arrival deadband >= 3.0t: stationed Overlord 2.1t from assigned pillar emits 0 micro-move commands
+  (define p-tx (tactical-command-batch-target-x ov-move0))
+  (define p-ty (tactical-command-batch-target-y ov-move0))
+  (define ov1-stationed
+    (hash-set (mk-unit 66584577 'overlord (+ p-tx 1.5) (+ p-ty 1.4) #:z 10.0) 'flying? #t))
+  (define fp-arrived
+    (build-frame-perception 300 (list ov1-stationed) zerg-home-th '() '()
+                            #:supply-used 20.0 #:supply-cap 30.0 #:race 'Zerg))
+  (define res-arrived
+    (step-tactics-engine! eng fp-arrived #f intent0
+                          (struct-copy fairplay-tactical-budget budget0 [frame 300])
+                          (make-order-ledger)))
+  (check-false
+   (for/or ([b (in-list (tactics-step-result-command-batches res-arrived))])
+     (and (eq? (tactical-command-batch-kind b) 'batch-move)
+          (memv 66584577 (tactical-command-batch-unit-tags b))))
+   "Overlord within < 3.0t deadband of pillar must emit zero micro-moves")
+
+  ;; Anti-air retreat: spotting a ground-only Queen during gas-peek retreats OV #1 onto impassable pillar (95, 147),
+  ;; while spotting an air-to-air Phoenix triggers full 'aa-retreat off the enemy side!
+  (define scout-st (make-hasheq))
+  (define plan-impassable
+    (plan-overlord-vision-network
+     (list (hash-set (mk-unit 66584577 'overlord 108.0 152.0 #:z 10.0) 'flying? #t))
+     #:frame 2400 #:base-x 123.0 #:base-y 45.0 #:nat-x 123.0 #:nat-y 68.0
+     #:enemy-x 124.0 #:enemy-y 159.0 #:enemy-nat-x 95.0 #:enemy-nat-y 158.0
+     #:pillars '((95.0 . 147.0))
+     #:enemy-units (list (mk-unit 9001 'queen 124.0 158.0))
+     #:scout-state scout-st))
+  (define a-pillar (car (overlord-vision-plan-assignments plan-impassable)))
+  (check-equal? (overlord-vision-assignment-role a-pillar) 'pillar-enemy-nat)
+  (check-equal? (overlord-vision-assignment-target-x a-pillar) 95.0)
+  (check-equal? (overlord-vision-assignment-target-y a-pillar) 147.0)
+
+  (define plan-air-aa
+    (plan-overlord-vision-network
+     (list (hash-set (mk-unit 66584577 'overlord 95.0 147.0 #:z 10.0) 'flying? #t))
+     #:frame 2600 #:base-x 123.0 #:base-y 45.0 #:nat-x 123.0 #:nat-y 68.0
+     #:enemy-x 124.0 #:enemy-y 159.0 #:enemy-nat-x 95.0 #:enemy-nat-y 158.0
+     #:pillars '((95.0 . 147.0))
+     #:enemy-units (list (hash-set (mk-unit 9002 'phoenix 110.0 145.0 #:z 10.0) 'flying? #t))
+     #:scout-state scout-st))
+  (define a-retreat (car (overlord-vision-plan-assignments plan-air-aa)))
+  (check-equal? (overlord-vision-assignment-role a-retreat) 'aa-retreat))
+
+(test-case "Wave 28 (2a): Weapon-domain reachability excludes flying enemies when squad has 0 anti-air DPS (full_03 cliff-jam fix)"
+  (define eng (make-tactics-engine-state))
+  (define p-bases
+    (list (mk-bldg 28101 'nexus 176.0 73.0)
+          (mk-bldg 28102 'nexus 148.0 77.0)))
+  (define gnd-only-defenders
+    (list (mk-unit 60817412 'zealot 136.0 89.0)
+          (mk-unit 61079556 'zealot 136.5 89.5)
+          (mk-unit 62128129 'zealot 137.0 89.0)
+          (mk-unit 62390274 'zealot 137.5 89.5)
+          (mk-unit 64225282 'adept 138.0 88.5)))
+  (define flying-enemies
+    (list (hash-set (mk-unit 70001 'overlord 127.0 92.0 #:z 10.0) 'flying? #t)
+          (hash-set (mk-unit 70002 'warp-prism 130.0 90.0 #:z 10.0) 'flying? #t)
+          (hash-set (mk-unit 70003 'observer 140.0 82.0 #:z 10.0) 'flying? #t)))
+  (define flying-ebldg
+    (list (hash-set (mk-bldg 70004 'barracks-flying 132.0 88.0 #:harv 0) 'flying? #t)
+          (mk-bldg 70005 'hatchery 73.0 170.0 #:harv 0)))
+  (define fp-gnd
+    (build-frame-perception 4200 gnd-only-defenders p-bases flying-enemies flying-ebldg
+                            #:supply-used 46.0 #:supply-cap 62.0 #:race 'Protoss))
+  (define intent
+    (make-default-macro-tactical-intent
+     #:defend-bases-xy '((176.0 . 73.0) (148.0 . 77.0))
+     #:primary-objective-xy '(73.0 . 170.0)))
+  (define budget
+    (make-default-fairplay-tactical-budget
+     #:frame 4200 #:cam-x 137.0 #:cam-y 89.0 #:camera-fixated? #t
+     #:focused-squad-id 'main-army #:max-onscreen-batches 4))
+  (define res-gnd (step-tactics-engine! eng fp-gnd #f intent budget (make-order-ledger)))
+  (check-false (tactics-step-result-home-under-breach? res-gnd)
+               "0-AA Zealot+Adept army must NOT flag home-breach on unreachable flying Overlord/Prism/Barracks")
+  (for ([b (in-list (tactics-step-result-command-batches res-gnd))]
+        #:when (and (tactical-command-batch-target-x b) (tactical-command-batch-target-y b)))
+    (define tx (tactical-command-batch-target-x b))
+    (define ty (tactical-command-batch-target-y b))
+    (define d-ov (sqrt (+ (sqr (- tx 127.0)) (sqr (- ty 92.0)))))
+    (check-true (> d-ov 4.0)
+                (format "Ground-only squad must not chase Overlord at (127, 92), got (~a, ~a)" tx ty)))
+
+  ;; Adding anti-air Stalkers unlocks interception of the hostile flying Warp Prism within 26t of Natural!
+  (define with-stalkers
+    (append gnd-only-defenders
+            (list (mk-unit 67895298 'stalker 142.0 82.0)
+                  (mk-unit 67895299 'stalker 143.0 82.5))))
+  (define fp-aa
+    (build-frame-perception 4240 with-stalkers p-bases flying-enemies flying-ebldg
+                            #:supply-used 50.0 #:supply-cap 62.0 #:race 'Protoss))
+  (define res-aa
+    (step-tactics-engine! eng fp-aa #f intent
+                          (struct-copy fairplay-tactical-budget budget [frame 4240])
+                          (make-order-ledger)))
+  (check-true (tactics-step-result-home-under-breach? res-aa)
+              "Once anti-air Stalkers arrive, hostile Warp Prism within 26t triggers defense"))
+
+(test-case "Wave 28 (2b): Combat-only Supply Depot raise ignores < 3 worker scouts and raises on combat / >= 3 worker rush"
+  (define ab-st (make-squad-ability-state))
+  (define lowered-depot (mk-bldg 28201 'supply-depot-lowered 42.0 40.0 #:harv 0))
+  (define raised-depot  (mk-bldg 28202 'supply-depot 45.0 40.0 #:harv 0))
+  (define cc            (mk-bldg 28200 'command-center 32.5 32.5))
+  (define marine        (mk-unit 28210 'marine 40.0 39.0))
+  (define sv (squad-view 'home-defense 'stage '(28210) #f 40.0 39.0 1.0 #f))
+  (define budget
+    (make-default-fairplay-tactical-budget
+     #:frame 1500 #:cam-x 42.0 #:cam-y 40.0 #:camera-fixated? #t #:max-onscreen-batches 4))
+
+  ;; 2 passive enemy worker scouts within 6t: lowered depot stays lowered, raised depot lowers!
+  (define two-probes
+    (list (mk-unit 28301 'probe 43.0 41.0)
+          (mk-unit 28302 'probe 44.0 41.5)))
+  (define fp-2w
+    (build-frame-perception 1500 (list marine) (list cc lowered-depot raised-depot) two-probes '()
+                            #:supply-used 22.0 #:supply-cap 30.0 #:race 'Terran))
+  (define-values (batches-2w _act1)
+    (step-squad-abilities! ab-st fp-2w sv budget (make-order-ledger) #:max-batches 4))
+  (check-false
+   (for/or ([b (in-list batches-2w)])
+     (eq? (tactical-command-batch-ability-sym b) 'morph-supply-depot-raise))
+   "2 passive scouting Probes must NOT raise lowered Supply Depot")
+  (check-true
+   (for/or ([b (in-list batches-2w)])
+     (and (eq? (tactical-command-batch-ability-sym b) 'morph-supply-depot-lower)
+          (equal? (tactical-command-batch-unit-tags b) '(28202))))
+   "Raised Supply Depot must lower when only < 3 passive worker scouts are nearby")
+
+  ;; >= 3 worker-rush Probes (or 1 combat Zealot) within 10t raises lowered Supply Depot!
+  (define three-probes
+    (cons (mk-unit 28303 'probe 42.5 41.0) two-probes))
+  (define fp-3w
+    (build-frame-perception 1540 (list marine) (list cc lowered-depot) three-probes '()
+                            #:supply-used 22.0 #:supply-cap 30.0 #:race 'Terran))
+  (define-values (batches-3w _act2)
+    (step-squad-abilities! ab-st fp-3w sv
+                           (struct-copy fairplay-tactical-budget budget [frame 1540])
+                           (make-order-ledger) #:max-batches 4))
+  (check-true
+   (for/or ([b (in-list batches-3w)])
+     (and (eq? (tactical-command-batch-ability-sym b) 'morph-supply-depot-raise)
+          (equal? (tactical-command-batch-unit-tags b) '(28201))))
+   ">= 3 enemy worker-rushers within 10t must raise Supply Depot"))
+
+(test-case "Wave 28 (2c): Dual-threshold Schmitt hysteresis (16t/24t & 11t/16t) + >= 64f mode dwell + >= 3.0t detector deadband"
+  ;; 1. Oracle harass Schmitt trigger (enter <= 16.0t, exit >= 24.0t) + >= 64f mode dwell
+  (define reg (make-squad-registry))
+  (define p-ths (list (mk-bldg 28401 'nexus 32.5 32.5) (mk-bldg 28402 'nexus 52.0 32.5)))
+  (define intent
+    (make-default-macro-tactical-intent
+     #:defend-bases-xy '((32.5 . 32.5) (52.0 . 32.5))
+     #:primary-objective-xy '(150.0 . 150.0)
+     #:harass-enabled? #t))
+  (define (oracle-state-at frame ox oy queen-x queen-y)
+    (define ora (hash-set (mk-unit 122159105 'oracle ox oy #:energy 65.0 #:z 10.0) 'flying? #t))
+    (define core (for/list ([i (in-range 6)]) (mk-unit (+ 28410 i) 'stalker (+ 50.0 (* 0.4 i)) 36.0)))
+    (define drones (for/list ([i (in-range 4)]) (mk-unit (+ 28480 i) 'drone (+ 150.0 (* 0.3 i)) 150.0)))
+    (define queen (mk-unit 28490 'queen queen-x queen-y #:energy 50.0))
+    (define fp (build-frame-perception frame (cons ora core) p-ths (cons queen drones) '()
+                                       #:supply-used 44.0 #:supply-cap 62.0 #:race 'Protoss))
+    (define-values (svs _nd _hb) (step-squad-registry! reg fp #f intent))
+    (for/or ([sv (in-list svs)])
+      (and (eq? (squad-view-id sv) 'harass-prong-a) (squad-view-state sv))))
+
+  ;; Approach undefended mineral line safely (Queen 35t away at 185,150) -> 'commit
+  (check-equal? (oracle-state-at 1000 124.0 150.0 185.0 150.0) 'commit)
+  ;; Queen rotates in to <= 16.0t (d = 10.5t <= 11.0t lethal Queen zone) at f = 1020 -> instant peel to 'retreat
+  (check-equal? (oracle-state-at 1020 139.5 150.0 150.0 150.0) 'retreat)
+  ;; Fly out to d = 26.0t (>= 24.0t) at f = 1050 (dwell = 30 < 64f) -> MUST stay 'retreat (no 1.3s flip!)
+  (check-equal? (oracle-state-at 1050 124.0 150.0 150.0 150.0) 'retreat)
+  ;; Inside hysteresis band d = 20.0t (16t < 20t < 24t) even at f = 1100 (dwell = 80 >= 64f) -> MUST stay 'retreat!
+  (check-equal? (oracle-state-at 1100 130.0 150.0 150.0 150.0) 'retreat)
+  ;; Clear >= 24.0t (d = 26.5t) AND dwell >= 64f at f = 1110 -> cleanly exits 'retreat!
+  (check-not-equal? (oracle-state-at 1110 123.5 150.0 150.0 150.0) 'retreat)
+
+  ;; 2. Weaponless/spent caster (Infestor / spent High Templar) Schmitt trigger (enter <= 11.0t, exit >= 16.0t, >= 64f dwell)
+  (define reg-ht (make-squad-registry))
+  (hash-set! (squad-registry-tag-owner reg-ht) 28501 'main-army)
+  (hash-set! (squad-registry-tag-assigned-frame reg-ht) 28501 0)
+  (define (ht-state-at frame hx)
+    (define ht (mk-unit 28501 'high-templar hx 100.0 #:energy 30.0))
+    (define roach (mk-unit 28590 'roach 120.0 100.0))
+    (define fp (build-frame-perception frame (list ht) p-ths (list roach) '()
+                                       #:supply-used 30.0 #:supply-cap 46.0 #:race 'Protoss))
+    (define-values (svs _nd _hb) (step-squad-registry! reg-ht fp #f intent))
+    (for/or ([sv (in-list svs)])
+      (and (eq? (squad-view-id sv) 'main-army) (squad-view-state sv))))
+  ;; Enter <= 11.0t (d = 10.0t) at f = 2000 -> 'retreat
+  (check-equal? (ht-state-at 2000 110.0) 'retreat)
+  ;; At d = 14.0t (< 16.0t exit threshold) at f = 2080 -> stays 'retreat
+  (check-equal? (ht-state-at 2080 106.0) 'retreat)
+  ;; At d = 17.5t (>= 16.0t) and dwell >= 64f at f = 2090 -> exits 'retreat to 'stage
+  (check-equal? (ht-state-at 2090 102.5) 'stage)
+
+  ;; 3. Detector leash >= 3.0t deadband (`Observer 71041025` home jitter fix)
+  (define ab-st (make-squad-ability-state))
+  (define stalkers (for/list ([i (in-range 4)]) (mk-unit (+ 28600 i) 'stalker 80.0 (+ 80.0 (* 0.2 i)))))
+  ;; Parent centroid ~ (80.0, 80.3), enemy at (150, 150) -> rear escort point ~ (78.2, 78.5).
+  ;; Place Observer at (79.2, 79.3) -> ~1.3t from escort point (< 3.0t deadband -> 0 moves!)
+  (define obs-close (hash-set (mk-unit 71041025 'observer 79.2 79.3 #:z 10.0) 'flying? #t))
+  (define fp-det-close
+    (build-frame-perception 3000 (cons obs-close stalkers) p-ths '() (list (mk-bldg 28699 'hatchery 150.0 150.0))
+                            #:supply-used 30.0 #:supply-cap 46.0 #:race 'Protoss))
+  (define main-sv (squad-view 'main-army 'stage '(28600 28601 28602 28603) #f 80.0 80.3 8.0 #f))
+  (define det-sv  (squad-view 'detectors-support 'stage '(71041025) 'main-army 79.2 79.3 1.0 #f))
+  (define det-budget
+    (make-default-fairplay-tactical-budget
+     #:frame 3000 #:cam-x 80.0 #:cam-y 80.0 #:camera-fixated? #t #:max-onscreen-batches 3))
+  (check-equal?
+   (step-detector-support-tether! ab-st fp-det-close det-sv (list main-sv det-sv) (make-hasheqv) det-budget (make-order-ledger))
+   '()
+   "Observer within < 3.0t of escort tether must emit zero micro-moves")
+
+  ;; Place Observer 6.5t away at (72.0, 74.0) (>= 3.0t) -> emits 1 clean escort move!
+  (define obs-far (hash-set (mk-unit 71041025 'observer 72.0 74.0 #:z 10.0) 'flying? #t))
+  (define fp-det-far
+    (build-frame-perception 3010 (cons obs-far stalkers) p-ths '() (list (mk-bldg 28699 'hatchery 150.0 150.0))
+                            #:supply-used 30.0 #:supply-cap 46.0 #:race 'Protoss))
+  (check-equal?
+   (length (step-detector-support-tether! ab-st fp-det-far det-sv (list main-sv det-sv) (make-hasheqv)
+                                          (struct-copy fairplay-tactical-budget det-budget [frame 3010])
+                                          (make-order-ledger)))
+   1))
+
+(test-case "Wave 28 (2d): Universal Per-Unit Kinematic Progress Watchdog projects wedged units onto pathable 4.5..7.5t rotated bypass rays"
+  (define prog-ht (make-hasheqv))
+  ;; Block +60 deg quadrant (`y > 61.5`), allow -60 deg quadrant (`y < 59.0`) around (60, 60) -> target (120, 60)
+  (define (mock-pathable? x y)
+    (and (> x 10.0) (< y 61.5)))
+  (define u-f200
+    (hash-set* (mk-unit 28701 'roach 60.0 60.0 #:cd 0.0)
+               'order-ability-id 16
+               'order-target-x 120.0
+               'order-target-y 60.0))
+  ;; Initial anchor recorded at f=200 (`#(60.0 60.0 200 1)`) -> #f
+  (check-false (step-unit-kinematic-watchdog! prog-ht u-f200 200 #:pathable? mock-pathable?))
+  (define rec0 (hash-ref prog-ht 28701 #f))
+  (check-true (and (vector? rec0) (= (vector-length rec0) 4)))
+  (check-equal? (vector-ref rec0 2) 200)
+  ;; At f=280 (< 90 loops) with 0.4t drift (< 1.75t) -> still #f
+  (define u-f280 (hash-set u-f200 'x 60.4))
+  (check-false (step-unit-kinematic-watchdog! prog-ht u-f280 280 #:pathable? mock-pathable?))
+  ;; At f=292 (>= 90 loops) with 0.5t drift (< 1.75t) -> triggers bypass in -60 deg pathable sector!
+  (define u-f292 (hash-set u-f200 'x 60.5))
+  (define bp (step-unit-kinematic-watchdog! prog-ht u-f292 292 #:pathable? mock-pathable?))
+  (check-not-false bp "Wedged unit after >= 90 loops must emit rotated bypass coordinate")
+  (define d-bp (sqrt (+ (sqr (- (car bp) 60.5)) (sqr (- (cdr bp) 60.0)))))
+  (check-true (and (>= d-bp 4.49) (<= d-bp 7.51))
+              (format "Bypass distance must lie in [4.5, 7.5]t, got ~a" d-bp))
+  (check-true (mock-pathable? (car bp) (cdr bp))
+              "Bypass coordinate must satisfy sc2-grid-pathable? predicate")
+  ;; Shooting unit (`weapon-cooldown > 0`) never triggers false stuck bypass
+  (define u-shooting (hash-set u-f292 'weapon-cooldown-frames 9.0))
+  (check-false (step-unit-kinematic-watchdog! prog-ht u-shooting 400 #:pathable? mock-pathable?))
+
+  ;; End-to-end engine check: 4 wedged Roaches on-screen emit a 4-tag bypass batch and hold bypass across next 6f beat
+  (define eng (make-tactics-engine-state))
+  (define z-bases (list (mk-bldg 28710 'hatchery 32.5 32.5)))
+  (define wedged-roaches
+    (for/list ([i (in-range 4)])
+      (hash-set* (mk-unit (+ 28720 i) 'roach (+ 70.0 (* 0.3 i)) 70.0 #:cd 0.0)
+                 'order-ability-id 23
+                 'order-target-x 140.0
+                 'order-target-y 140.0)))
+  (define e-th (list (mk-bldg 28799 'command-center 140.0 140.0)))
+  (define intent-kw
+    (make-default-macro-tactical-intent #:defend-bases-xy '((32.5 . 32.5)) #:primary-objective-xy '(140.0 . 140.0)))
+  (define budget-kw
+    (make-default-fairplay-tactical-budget
+     #:frame 500 #:cam-x 70.5 #:cam-y 70.0 #:camera-fixated? #t #:focused-squad-id 'main-army #:max-onscreen-batches 4))
+  ;; Seed anchor at f=500
+  (step-tactics-engine! eng (build-frame-perception 500 wedged-roaches z-bases '() e-th #:supply-used 36.0 #:supply-cap 54.0 #:race 'Zerg)
+                        #f intent-kw budget-kw (make-order-ledger))
+  ;; Still wedged at f=594 (>= 90f) -> emits 4-tag bypass batch-move!
+  (define res-kw
+    (step-tactics-engine! eng (build-frame-perception 594 wedged-roaches z-bases '() e-th #:supply-used 36.0 #:supply-cap 54.0 #:race 'Zerg)
+                          #f intent-kw (struct-copy fairplay-tactical-budget budget-kw [frame 594]) (make-order-ledger)))
+  (define kw-move
+    (for/or ([b (in-list (tactics-step-result-command-batches res-kw))])
+      (and (eq? (tactical-command-batch-kind b) 'batch-move)
+           (= (length (tactical-command-batch-unit-tags b)) 4)
+           b)))
+  (check-not-false kw-move "4 wedged Roaches must receive a 4-tag kinematic bypass MOVE batch"))
+
+(test-case "Wave 28 (2e): Cortex-Driven Multi-Prong peels bounded <= 16-supply fast mobile cohort toward exposed outer expansion (>= 22t from enemy army)"
+  (define reg (make-squad-registry))
+  (define p-bldgs
+    (list (mk-bldg 28801 'nexus 32.5 32.5)
+          (mk-bldg 28802 'nexus 52.0 32.5)
+          (mk-bldg 28803 'nexus 68.0 36.0)
+          (mk-bldg 28811 'gateway 36.0 36.0 #:harv 0)
+          (mk-bldg 28812 'robotics-facility 40.0 36.0 #:harv 0)
+          (mk-bldg 28813 'twilight-council 36.0 40.0 #:harv 0)))
+  (define p-workers
+    (for/list ([i (in-range 52)])
+      (mk-unit (+ 28900 i) 'probe (+ 32.0 (* 0.1 (modulo i 16))) (+ 32.0 (quotient i 16)))))
+  ;; Linked main army at (90, 90): 4 Immortals (16 sup) + 2 Archons (8 sup) + 8 Stalkers (16 sup) + 8 Charge Zealots (16 sup) = 56 army sup (total sup = 112 >= 105)
+  (define slow-anchors
+    (append (for/list ([i (in-range 4)]) (mk-unit (+ 28820 i) 'immortal (+ 90.0 (* 0.4 i)) 90.0))
+            (for/list ([i (in-range 2)]) (mk-unit (+ 28830 i) 'archon (+ 89.5 (* 0.6 i)) 89.5))))
+  (define fast-chargelots
+    (for/list ([i (in-range 8)]) (mk-unit (+ 28840 i) 'zealot (+ 88.5 (* 0.35 i)) 92.0)))
+  (define fast-stalkers
+    (for/list ([i (in-range 8)]) (mk-unit (+ 28860 i) 'stalker (+ 90.0 (* 0.35 i)) 88.5)))
+  (define all-combat (append slow-anchors fast-chargelots fast-stalkers))
+  (for ([u (in-list all-combat)])
+    (hash-set! (squad-registry-tag-owner reg) (hash-ref u 'id) 'main-army)
+    (hash-set! (squad-registry-tag-assigned-frame reg) (hash-ref u 'id) 8000))
+
+  ;; Enemy main army at (136, 136), Enemy Main Hatchery at (160, 160), exposed Enemy 3rd Hatchery at (86, 156) (dist = 53.8t >= 22.0t!)
+  (define e-army
+    (for/list ([i (in-range 10)]) (mk-unit (+ 29100 i) 'roach (+ 136.0 (* 0.4 i)) 136.0)))
+  (define e-bldgs
+    (list (mk-bldg 29201 'hatchery 160.0 160.0 #:harv 16)
+          (mk-bldg 29202 'hatchery 142.0 152.0 #:harv 16)
+          (mk-bldg 29203 'hatchery 86.0 156.0 #:harv 12)))
+  (define fp-mp
+    (build-frame-perception 9500 (append p-workers all-combat) p-bldgs e-army e-bldgs
+                            #:minerals 600 #:vespene 300
+                            #:supply-used 112.0 #:supply-cap 142.0 #:race 'Protoss))
+  (define owm-mp (make-opponent-world-model 'Zerg))
+  (step-opponent-world-model!
+   owm-mp
+   (hasheq 'frame 9500 'enemy-race 'Zerg 'enemy-buildings e-bldgs 'enemy-units e-army))
+  (define intent-mp
+    (make-default-macro-tactical-intent
+     #:defend-bases-xy '((32.5 . 32.5) (52.0 . 32.5) (68.0 . 36.0))
+     #:primary-objective-xy '(142.0 . 152.0)
+     #:harass-enabled? #t))
+
+  (define outer-picked
+    (select-exposed-outer-enemy-expansion
+     fp-mp owm-mp '((32.5 . 32.5) (52.0 . 32.5) (68.0 . 36.0)) 160.0 160.0 142.0 152.0))
+  (check-equal? outer-picked '(86.0 . 156.0))
+
+  (define-values (svs-mp _nd-mp _hb-mp)
+    (step-squad-registry! reg fp-mp owm-mp intent-mp
+                          #:ally-upgrades '(charge blink protoss-ground-weapons-2)))
+  (define prong-a
+    (for/or ([sv (in-list svs-mp)])
+      (and (eq? (squad-view-id sv) 'harass-prong-a) sv)))
+  (define main-after
+    (for/or ([sv (in-list svs-mp)])
+      (and (eq? (squad-view-id sv) 'main-army) sv)))
+  (check-not-false prong-a "Cortex push/sweep >= 0.58 at >= 105 supply must peel multi-prong outer-base cohort")
+  (check-not-false main-after)
+  (check-true (>= (length (squad-view-unit-tags prong-a)) 4)
+              "Ground multi-prong cohort must contain >= 4 units (zero solo trickle, FP-8b compliant)")
+  (check-true (and (>= (squad-view-supply prong-a) 6.0)
+                   (<= (squad-view-supply prong-a) 16.0))
+              (format "Multi-prong cohort supply must lie in [6.0, 16.0], got ~a" (squad-view-supply prong-a)))
+  (check-true (>= (squad-view-supply main-after) 28.0)
+              "Linked main army must retain >= 28.0 combat supply")
+  ;; Slow Immortals stay strictly in main-army
+  (for ([imm (in-list (take slow-anchors 4))])
+    (check-equal? (squad-registry-owner-of reg (hash-ref imm 'id)) 'main-army))
+  ;; Harass Prong A targets the exposed outer 3rd base (86.0, 156.0) >= 22t from enemy army!
+  (define pa-rec (hash-ref (squad-registry-squads reg) 'harass-prong-a))
+  (check-equal? (squad-record-objective-x pa-rec) 86.0)
+  (check-equal? (squad-record-objective-y pa-rec) 156.0))
 
 ))
 

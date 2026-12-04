@@ -1,20 +1,31 @@
 #lang racket/base
 
 ;; =============================================================================
-;; Offline Goal-Activation Cortex Trainer (`tools/train-goal-cortex.rkt`)
+;; Multi-Source Offline RL & Tactical Policy-Gradient Cortex Trainer
+;; (`tools/train-goal-cortex.rkt`)
 ;;
-;; Parses clean 1v1 LotV GM/Pro `.SC2Replay` tracker streams from
-;; `replays/pro_corpus/` via `lib/sc2-mpq-replay-parser.rkt` PLUS counterfactual
-;; tactical and stalemate physics regimes, extracts >= 8,000 (28-dim feature,
-;; 10-dim target activation) windows over a 20s lookahead horizon, trains the
-;; 28 -> 32 -> 32 -> 10 GELU residual MLP on top of the interpretable physical
-;; prior backbone via Adam + L2 weight decay, verifies held-out replay loss
-;; improvement and all 12 monotonicity laws, and emits compiled flvector weights
-;; into `lib/neural/goal-cortex-weights.rkt`.
+;; Jointly trains the 28 -> 32 -> 32 -> 10 GELU residual MLP (`goal-cortex.rkt`)
+;; on top of the interpretable physical prior backbone using four RL sources:
+;;   1. AWR-Weighted Pro-Curve Trajectories (`replays/pro_corpus/`):
+;;      Multi-step Bellman returns G_t, linear ridge baseline V(s_t), and
+;;      clipped Advantage-Weighted Regression weights w_AWR = clip(exp(A_t/tau)).
+;;   2. Pro-Deep 9-Matchup Quantile Reward & Target Shaping (`pro_deep_v2.json`):
+;;      Continuous milestone lag shaping (Gate #3, Rax #2/#3, 3rd Base, Tank,
+;;      Colossus, Spire, Upgrades), solo-trickle/uphill choke restraint, and
+;;      linked high-supply multiprong/sweep incentives.
+;;   3. Mothman Live AI Arena Offline RL Buffer (`/tmp/prod_replays_dec04/`
+;;      68 real Wave 26 matches across wins and losses):
+;;      Reinforces positive-advantage Mothman plays and shifts negative-advantage
+;;      bank-stall / bad-trade / solo-trickle loss states to higher-Q heads.
+;;   4. Direct Analytical Policy-Gradient Optimization (`L_PG`) over Tactical
+;;      Arena Scenarios (`tools/arena-scenarios.json` + Real-SC2 empirical duels
+;;      + `lib/tactics/combat-sim.rkt` rollouts) with Boltzmann entropy
+;;      regularization so logits remain smooth, calibrated, and monotonic.
 ;; =============================================================================
 
 (require racket/cmdline
          racket/file
+         racket/fixnum
          racket/flonum
          racket/format
          racket/list
@@ -22,8 +33,9 @@
          racket/path
          racket/random
          racket/string
+         "../lib/sc2-game-constants.rkt"
          "../lib/sc2-mpq-replay-parser.rkt"
-         "../lib/sc2-game-constants.rkt")
+         "rl-pro-tactics-scorer.rkt")
 
 (provide GOAL-PRIOR-W
          GOAL-PRIOR-B
@@ -31,8 +43,11 @@
          (struct-out cortex-weights)
          extract-pro-replay-dataset
          generate-counterfactual-samples
+         build-multi-source-rl-dataset
          forward-cortex-with-weights
          dataset-bce-loss
+         dataset-tactical-pg-loss
+         cortex-weights->rl-model
          train-goal-cortex-weights
          write-goal-cortex-weights-file!)
 
@@ -102,10 +117,13 @@
   (flvector 5.75 -2.85 -0.85 -1.35 -1.35 -1.95 -2.80 1.45 -0.85 -2.75))
 
 ;; -----------------------------------------------------------------------------
-;; 1. Fast Flonum Math & Analytical GELU / Sigmoid Activations
+;; 1. Fast Flonum Math, Forward Pass, BCE Loss & Tactical PG Loss
 ;; -----------------------------------------------------------------------------
 
 (define SQRT-2-OVER-PI 0.7978845608028654)
+
+(define (->fl v)
+  (if (flonum? v) v (real->double-flonum v)))
 
 (define (flclamp x lo hi)
   (flmin hi (flmax lo x)))
@@ -148,7 +166,19 @@
        (fl+ (fl* 0.5 (fl+ 1.0 th))
             (fl* 0.5 (fl* x (fl* sech2 dinner)))))]))
 
-(define (forward-cortex-with-weights cw x)
+(define (cortex-weights->rl-model cw [label "w28_rl_trained"])
+  (rl-cortex-model
+   label
+   (cortex-weights-w-prior cw)
+   (cortex-weights-b-prior cw)
+   (cortex-weights-w1 cw)
+   (cortex-weights-b1 cw)
+   (cortex-weights-w2 cw)
+   (cortex-weights-b2 cw)
+   (cortex-weights-w3 cw)
+   (cortex-weights-b3 cw)))
+
+(define (forward-cortex-logits-and-probs cw x)
   (define w1 (cortex-weights-w1 cw))
   (define b1 (cortex-weights-b1 cw))
   (define w2 (cortex-weights-w2 cw))
@@ -159,30 +189,37 @@
   (define bp (cortex-weights-b-prior cw))
   (define h1 (make-flvector H1-DIM 0.0))
   (for ([i (in-range H1-DIM)])
-    (define row (* i FEAT-DIM))
+    (define row (fx* i FEAT-DIM))
     (define s
       (for/fold ([acc (flvector-ref b1 i)]) ([j (in-range FEAT-DIM)])
-        (fl+ acc (fl* (flvector-ref w1 (+ row j)) (flvector-ref x j)))))
+        (fl+ acc (fl* (flvector-ref w1 (fx+ row j)) (flvector-ref x j)))))
     (flvector-set! h1 i (flgelu s)))
   (define h2 (make-flvector H2-DIM 0.0))
   (for ([i (in-range H2-DIM)])
-    (define row (* i H1-DIM))
+    (define row (fx* i H1-DIM))
     (define s
       (for/fold ([acc (flvector-ref b2 i)]) ([j (in-range H1-DIM)])
-        (fl+ acc (fl* (flvector-ref w2 (+ row j)) (flvector-ref h1 j)))))
+        (fl+ acc (fl* (flvector-ref w2 (fx+ row j)) (flvector-ref h1 j)))))
     (flvector-set! h2 i (flgelu s)))
-  (define out (make-flvector HEAD-DIM 0.0))
+  (define z-out (make-flvector HEAD-DIM 0.0))
+  (define y-out (make-flvector HEAD-DIM 0.0))
   (for ([k (in-range HEAD-DIM)])
-    (define prow (* k FEAT-DIM))
-    (define rrow (* k H2-DIM))
+    (define prow (fx* k FEAT-DIM))
+    (define rrow (fx* k H2-DIM))
     (define pz
       (for/fold ([acc (flvector-ref bp k)]) ([j (in-range FEAT-DIM)])
-        (fl+ acc (fl* (flvector-ref wp (+ prow j)) (flvector-ref x j)))))
+        (fl+ acc (fl* (flvector-ref wp (fx+ prow j)) (flvector-ref x j)))))
     (define rz
       (for/fold ([acc (flvector-ref b3 k)]) ([j (in-range H2-DIM)])
-        (fl+ acc (fl* (flvector-ref w3 (+ rrow j)) (flvector-ref h2 j)))))
-    (flvector-set! out k (flsigmoid (fl+ pz rz))))
-  out)
+        (fl+ acc (fl* (flvector-ref w3 (fx+ rrow j)) (flvector-ref h2 j)))))
+    (define zk (fl+ pz rz))
+    (flvector-set! z-out k zk)
+    (flvector-set! y-out k (flsigmoid zk)))
+  (values z-out y-out))
+
+(define (forward-cortex-with-weights cw x)
+  (define-values (_z y) (forward-cortex-logits-and-probs cw x))
+  y)
 
 (define (dataset-bce-loss cw samples)
   (if (null? samples)
@@ -203,861 +240,37 @@
                               (fl+ ls (fl* sw (fl/ sample-bce 10.0)))))])
         (if (fl<= wsum 1e-9) 0.0 (fl/ lsum wsum)))))
 
-;; -----------------------------------------------------------------------------
-;; 2. Real Pro Replay Tracker Extractor (`replays/pro_corpus/*.SC2Replay`)
-;; -----------------------------------------------------------------------------
-
-(define WORKER-STRS '("Drone" "SCV" "Probe" "DroneBurrowed"))
-(define TH-STRS '("Hatchery" "Lair" "Hive" "CommandCenter" "CommandCenterFlying"
-                  "OrbitalCommand" "OrbitalCommandFlying" "PlanetaryFortress" "Nexus"))
-(define GAS-STRS '("Extractor" "Refinery" "Assimilator"
-                   "ExtractorRich" "RefineryRich" "AssimilatorRich"))
-(define T2-STRS '("Lair" "Hive" "Factory" "FactoryFlying"
-                  "TwilightCouncil" "RoboticsFacility" "Stargate"))
-(define T3-STRS '("Hive" "Starport" "FusionCore" "GhostAcademy"
-                  "RoboticsBay" "FleetBeacon" "TemplarArchive" "DarkShrine"
-                  "UltraliskCavern" "GreaterSpire"))
-(define TECH-INIT-STRS
-  '("RoachWarren" "BanelingNest" "HydraliskDen" "LurkerDenMP" "LurkerDen"
-    "Spire" "InfestationPit" "NydusNetwork" "UltraliskCavern"
-    "Factory" "Starport" "Armory" "FusionCore" "GhostAcademy"
-    "CyberneticsCore" "TwilightCouncil" "RoboticsFacility" "RoboticsBay"
-    "Stargate" "FleetBeacon" "TemplarArchive" "DarkShrine"))
-(define UPG-BLDG-STRS '("EngineeringBay" "Forge" "EvolutionChamber"))
-(define TERRAN-FAC-STRS '("Barracks" "Factory" "Starport"))
-(define TERRAN-ADDON-STRS
-  '("BarracksTechLab" "BarracksReactor" "FactoryTechLab" "FactoryReactor"
-    "StarportTechLab" "StarportReactor"))
-(define PROD-FAC-STRS
-  '("Barracks" "Factory" "Starport" "Gateway" "WarpGate" "RoboticsFacility" "Stargate"))
-(define AIR-COMBAT-STRS
-  '("Mutalisk" "Corruptor" "BroodLord" "Viper"
-    "VikingFighter" "Medivac" "Liberator" "LiberatorAG" "Raven" "Banshee" "Battlecruiser"
-    "Phoenix" "Oracle" "VoidRay" "Tempest" "Carrier" "Mothership" "WarpPrism"))
-(define AA-COMBAT-STRS
-  '("Queen" "Hydralisk" "Mutalisk" "Corruptor" "Infestor"
-    "Marine" "Ghost" "VikingFighter" "Cyclone" "Thor" "ThorAP" "Liberator" "Battlecruiser"
-    "Stalker" "Sentry" "Phoenix" "VoidRay" "Carrier" "Tempest" "Archon" "HighTemplar"))
-(define SIEGE-KILLZONE-STRS
-  '("SiegeTank" "SiegeTankSieged" "Colossus" "LurkerMP" "LurkerMPBurrowed"
-    "Lurker" "Tempest" "LiberatorAG" "Disruptor"))
-
-(define (bytes->str b)
-  (cond
-    [(bytes? b) (bytes->string/utf-8 b #\?)]
-    [(string? b) b]
-    [else ""]))
-
-(define (dist2 x1 y1 x2 y2)
-  (define dx (- (exact->inexact x1) (exact->inexact x2)))
-  (define dy (- (exact->inexact y1) (exact->inexact y2)))
-  (sqrt (+ (* dx dx) (* dy dy))))
-
-(define (combat-upg-name? upg)
-  (or (string-contains? upg "WeaponsLevel")
-      (string-contains? upg "ArmorsLevel")
-      (string-contains? upg "ShieldsLevel")))
-
-(define (power-spike-upg-name? upg)
-  (or (combat-upg-name? upg)
-      (string-contains? upg "Stimpack")
-      (string-contains? upg "ShieldWall")
-      (string-contains? upg "zerglingmovementspeed")
-      (string-contains? upg "GlialReconstitution")
-      (string-contains? upg "CentrifugalHooks")
-      (string-contains? upg "Charge")
-      (string-contains? upg "Blink")
-      (string-contains? upg "ExtendedThermalLance")))
-
-(define (unit-approx-val u-str)
-  (cond
-    [(member u-str WORKER-STRS) 50.0]
-    [(member u-str '("Zergling" "Baneling")) 37.5]
-    [(string=? u-str "Marine") 50.0]
-    [(member u-str '("Roach" "Marauder" "Adept" "Hellion" "HellionTank" "WidowMine" "Queen")) 125.0]
-    [(member u-str '("Hydralisk" "Stalker" "Sentry" "Medivac" "VikingFighter" "Banshee" "Mutalisk" "Ravager")) 185.0]
-    [(member u-str '("SiegeTank" "SiegeTankSieged" "Cyclone" "Liberator" "LiberatorAG" "Raven"
-                     "Immortal" "WarpPrism" "Phoenix" "Oracle" "VoidRay" "LurkerMP" "LurkerMPBurrowed"
-                     "Corruptor" "Infestor" "SwarmHostMP" "HighTemplar" "DarkTemplar")) 285.0]
-    [(member u-str '("Colossus" "Disruptor" "Archon" "Thor" "ThorAP" "Ultralisk" "BroodLord" "Viper" "Tempest")) 450.0]
-    [(member u-str '("Carrier" "Battlecruiser" "Mothership")) 650.0]
-    [else 0.0]))
-
-(define (replay-priority-score fname)
-  (cond
-    [(string-prefix? fname "spawningtool_") 0]
-    [(string-prefix? fname "sc2-ai-coach_") 1]
-    [(string-prefix? fname "Starcraft2ReplayPackager_") 2]
-    [(string-prefix? fname "SC2-replay-file-dataset_") 3]
-    [(string-prefix? fname "Starcraft2Metrics_") 4]
-    [(string-prefix? fname "sc2replays_") 5]
-    [else 6]))
-
-(define (lotv-header-ok? path)
-  (with-handlers ([exn:fail? (lambda (_) #f)])
-    (call-with-input-file path
-      (lambda (in)
-        (define hdr (read-bytes 512 in))
-        (and (bytes? hdr)
-             (>= (bytes-length hdr) 32)
-             (bytes=? (subbytes hdr 0 4) #"MPQ\x1b")
-             (let-values ([(dec _) (decode-versioned hdr 16)])
-               (define ver (and (hash? dec) (hash-ref dec 1 #f)))
-               (define bb (and (hash? ver) (hash-ref ver 5 0)))
-               (and (exact-integer? bb) (>= bb 38215))))))))
-
-(struct live-unit ([pid #:mutable] [utype #:mutable] [ready? #:mutable]
-                   done-sec [x #:mutable] [y #:mutable]) #:transparent)
-
-(define (discount-kernel dt plateau-sec tau-sec)
-  (cond
-    [(< dt -6.0) 0.0]
-    [(<= dt plateau-sec) 1.0]
-    [(<= dt (+ plateau-sec (* 2.8 tau-sec)))
-     (flexp (fl/ (fl- 0.0 (->fl (- dt plateau-sec))) tau-sec))]
-    [else 0.0]))
-
-(define (->fl v)
-  (if (flonum? v) v (real->double-flonum v)))
-
-(define (parse-single-replay-windows rep-path rep-idx)
-  (with-handlers ([exn:fail? (lambda (_) #f)])
-    (define mpq (read-mpq-files rep-path #:filenames '("replay.details" "replay.tracker.events")))
-    (and mpq
-         (hash-has-key? mpq "replay.details")
-         (hash-has-key? mpq "replay.tracker.events")
-         (let ()
-           (define-values (details _) (decode-versioned (hash-ref mpq "replay.details") 0))
-           (define plist (if (hash? details) (hash-ref details 0 '()) '()))
-           (define evs (decode-tracker-stream (hash-ref mpq "replay.tracker.events")))
-           (define start-xy (make-hasheqv))
-           (define rolled-race (make-hasheqv))
-           (define f0-workers (make-hasheqv '((1 . 0) (2 . 0))))
-           (define max-gl 0)
-           (for ([ev (in-list evs)])
-             (define gl (car ev))
-             (when (> gl max-gl) (set! max-gl gl))
-             (when (and (= gl 0) (= (cadr ev) 1) (hash? (caddr ev)))
-               (define pl (caddr ev))
-               (define cp (hash-ref pl 3 0))
-               (define ut (bytes->str (hash-ref pl 2 #"")))
-               (define ux (hash-ref pl 5 0))
-               (define uy (hash-ref pl 6 0))
-               (when (memv cp '(1 2))
-                 (when (member ut '("Hatchery" "CommandCenter" "Nexus"))
-                   (hash-set! start-xy cp (cons (->fl ux) (->fl uy))))
-                 (when (member ut WORKER-STRS)
-                   (hash-update! f0-workers cp add1 0))
-                 (cond
-                   [(member ut '("Hatchery" "Drone")) (hash-set! rolled-race cp 'Zerg)]
-                   [(member ut '("CommandCenter" "SCV")) (hash-set! rolled-race cp 'Terran)]
-                   [(member ut '("Nexus" "Probe")) (hash-set! rolled-race cp 'Protoss)]))))
-           (define dur-sec (/ (->fl max-gl) 22.4))
-           ;; Require standard 1v1 LotV start (12 workers per side, known Z/T/P races, >= 180s)
-           (and (>= dur-sec 180.0)
-                (= (hash-count start-xy) 2)
-                (= (hash-count rolled-race) 2)
-                (>= (hash-ref f0-workers 1 0) 10)
-                (>= (hash-ref f0-workers 2 0) 10)
-                (<= (length plist) 4)
-                (let ()
-                  (define p1-start (hash-ref start-xy 1))
-                  (define p2-start (hash-ref start-xy 2))
-                  (define rush-dist (max 35.0 (dist2 (car p1-start) (cdr p1-start)
-                                                     (car p2-start) (cdr p2-start))))
-                  ;; Pass 1: Pre-collect future event lists for fast lookahead
-                  (define worker-starts (make-hasheqv '((1 . ()) (2 . ()))))
-                  (define expand-inits (make-hasheqv '((1 . ()) (2 . ()))))
-                  (define tech-inits (make-hasheqv '((1 . ()) (2 . ()))))
-                  (define upg-intervals (make-hasheqv '((1 . ()) (2 . ()))))
-                  (define infra-inits (make-hasheqv '((1 . ()) (2 . ()))))
-                  (define army-starts (make-hasheqv '((1 . ()) (2 . ()))))
-                  (define combat-deaths '())
-                  (define seen-fac-types (make-hash))
-                  (define tag-owner-pass1 (make-hasheqv))
-                  (define tag-type-pass1 (make-hasheqv))
-                  (define own-base-locs (make-hasheqv (list (cons 1 (list p1-start))
-                                                            (cons 2 (list p2-start)))))
-                  (define has-early-proxy (make-hasheqv '((1 . #f) (2 . #f))))
-
-                  (for ([ev (in-list evs)])
-                    (define gl (car ev))
-                    (define sec (/ (->fl gl) 22.4))
-                    (define eid (cadr ev))
-                    (define pl (caddr ev))
-                    (when (hash? pl)
-                      (case eid
-                        [(1) ; SUnitBornEvent
-                         (define tag (bitwise-ior (arithmetic-shift (hash-ref pl 0 0) 18)
-                                                  (hash-ref pl 1 0)))
-                         (define cp (hash-ref pl 3 0))
-                         (define ut (bytes->str (hash-ref pl 2 #"")))
-                         (hash-set! tag-owner-pass1 tag cp)
-                         (hash-set! tag-type-pass1 tag ut)
-                         (when (and (memv cp '(1 2)) (> gl 0))
-                           (cond
-                             [(member ut WORKER-STRS)
-                              (hash-update! worker-starts cp
-                                            (lambda (l) (cons (max 0.0 (- sec 12.0)) l)))]
-                             [else
-                              (define aval (unit-approx-val ut))
-                              (when (> aval 0.0)
-                                (hash-update! army-starts cp
-                                              (lambda (l) (cons (cons (max 0.0 (- sec 20.0)) aval) l))))]))]
-                        [(6) ; SUnitInitEvent
-                         (define tag (bitwise-ior (arithmetic-shift (hash-ref pl 0 0) 18)
-                                                  (hash-ref pl 1 0)))
-                         (define cp (hash-ref pl 3 0))
-                         (define ut (bytes->str (hash-ref pl 2 #"")))
-                         (define ux (->fl (hash-ref pl 5 0)))
-                         (define uy (->fl (hash-ref pl 6 0)))
-                         (hash-set! tag-owner-pass1 tag cp)
-                         (hash-set! tag-type-pass1 tag ut)
-                         (when (and (memv cp '(1 2)) (> gl 0))
-                           (define hxy (if (= cp 1) p1-start p2-start))
-                           (when (and (<= sec 180.0)
-                                      (member ut '("Barracks" "Factory" "Gateway" "RoboticsFacility"
-                                                   "Stargate" "PhotonCannon" "SpawningPool" "SpineCrawler"))
-                                      (> (dist2 ux uy (car hxy) (cdr hxy)) (* 0.48 rush-dist)))
-                             (hash-set! has-early-proxy cp #t))
-                           (cond
-                             [(member ut '("Hatchery" "CommandCenter" "Nexus"))
-                              (define near-existing?
-                                (for/or ([bxy (in-list (hash-ref own-base-locs cp))])
-                                  (<= (dist2 ux uy (car bxy) (cdr bxy)) 13.0)))
-                              (if (and (string=? ut "Hatchery") near-existing?)
-                                  (hash-update! infra-inits cp (lambda (l) (cons sec l)))
-                                  (begin
-                                    (hash-update! own-base-locs cp
-                                                  (lambda (l) (cons (cons ux uy) l)))
-                                    (hash-update! expand-inits cp (lambda (l) (cons sec l)))))]
-                             [(member ut UPG-BLDG-STRS)
-                              (hash-update! upg-intervals cp
-                                            (lambda (l) (cons (cons sec (+ sec 25.0)) l)))]
-                             [(member ut TERRAN-ADDON-STRS)
-                              (hash-update! infra-inits cp (lambda (l) (cons sec l)))]
-                             [(member ut '("Factory" "Starport" "RoboticsFacility" "Stargate"))
-                              (define k (cons cp ut))
-                              (if (hash-ref seen-fac-types k #f)
-                                  (hash-update! infra-inits cp (lambda (l) (cons sec l)))
-                                  (begin
-                                    (hash-set! seen-fac-types k #t)
-                                    (hash-update! tech-inits cp (lambda (l) (cons sec l)))))]
-                             [(member ut '("Barracks" "Gateway"))
-                              (define k (cons cp ut))
-                              (if (hash-ref seen-fac-types k #f)
-                                  (hash-update! infra-inits cp (lambda (l) (cons sec l)))
-                                  (hash-set! seen-fac-types k #t))]
-                             [(member ut TECH-INIT-STRS)
-                              (hash-update! tech-inits cp (lambda (l) (cons sec l)))]))]
-                        [(4) ; SUnitTypeChangeEvent
-                         (define tag (bitwise-ior (arithmetic-shift (hash-ref pl 0 0) 18)
-                                                  (hash-ref pl 1 0)))
-                         (define cp (hash-ref tag-owner-pass1 tag 0))
-                         (define ut (bytes->str (hash-ref pl 2 #"")))
-                         (when (not (string=? ut ""))
-                           (hash-set! tag-type-pass1 tag ut))
-                         (when (and (memv cp '(1 2)) (> gl 0)
-                                    (member ut '("Lair" "Hive" "GreaterSpire")))
-                           (define mdur (if (string=? ut "Lair") 57.0 71.0))
-                           (hash-update! tech-inits cp
-                                         (lambda (l) (cons (max 0.0 (- sec mdur)) l))))]
-                        [(5) ; SUpgradeEvent
-                         (define cp (hash-ref pl 0 0))
-                         (define upg (bytes->str (hash-ref pl 1 #"")))
-                         (when (and (memv cp '(1 2))
-                                    (not (string=? upg ""))
-                                    (not (string-prefix? upg "Spray"))
-                                    (not (string-prefix? upg "RewardDance")))
-                           (define rdur 72.0)
-                           (hash-update! upg-intervals cp
-                                         (lambda (l) (cons (cons (max 10.0 (- sec rdur)) sec) l))))]
-                        [(2) ; SUnitDiedEvent
-                         (define tag (bitwise-ior (arithmetic-shift (hash-ref pl 0 0) 18)
-                                                  (hash-ref pl 1 0)))
-                         (define cp (hash-ref tag-owner-pass1 tag 0))
-                         (define ut (hash-ref tag-type-pass1 tag ""))
-                         (define kpid (hash-ref pl 2 #f))
-                         (define dx (->fl (hash-ref pl 3 0)))
-                         (define dy (->fl (hash-ref pl 4 0)))
-                         (when (and (memv cp '(1 2))
-                                    kpid
-                                    (not (is-morph-death? ut kpid)))
-                           (define val
-                             (let ([uv (unit-approx-val ut)])
-                               (if (> uv 0.0)
-                                   uv
-                                   (if (member ut TH-STRS) 400.0 100.0))))
-                           (define struct? (and (= (unit-approx-val ut) 0.0) (not (member ut WORKER-STRS))))
-                           (set! combat-deaths (cons (vector sec cp dx dy val struct?) combat-deaths)))])))
-
-                  (for ([cp (in-list '(1 2))])
-                    (hash-set! worker-starts cp (reverse (hash-ref worker-starts cp)))
-                    (hash-set! expand-inits cp (sort (hash-ref expand-inits cp) <))
-                    (hash-set! tech-inits cp (sort (hash-ref tech-inits cp) <))
-                    (hash-set! upg-intervals cp (reverse (hash-ref upg-intervals cp)))
-                    (hash-set! infra-inits cp (sort (hash-ref infra-inits cp) <))
-                    (hash-set! army-starts cp (reverse (hash-ref army-starts cp))))
-                  (set! combat-deaths (reverse combat-deaths))
-
-                  ;; Pass 2: Online chronological state simulation + feature/target extraction
-                  (define live-units (make-hasheqv))
-                  (define idx->tag (make-hasheqv))
-                  (define latest-stats (make-hasheqv))
-                  (define last-sample-sec (make-hasheqv '((1 . -999.0) (2 . -999.0))))
-                  (define comp-upgs (make-hasheqv '((1 . 0) (2 . 0))))
-                  (define last-spike-sec (make-hasheqv '((1 . -999.0) (2 . -999.0))))
-                  (define last-contact-sec -30.0)
-                  (define samples-acc '())
-
-                  (for ([ev (in-list evs)])
-                    (define gl (car ev))
-                    (define sec (/ (->fl gl) 22.4))
-                    (define eid (cadr ev))
-                    (define pl (caddr ev))
-                    (when (hash? pl)
-                      (case eid
-                        [(1 6)
-                         (define tidx (hash-ref pl 0 0))
-                         (define trec (hash-ref pl 1 0))
-                         (define tag (bitwise-ior (arithmetic-shift tidx 18) trec))
-                         (define cp (hash-ref pl 3 0))
-                         (define ut (bytes->str (hash-ref pl 2 #"")))
-                         (define ux (->fl (hash-ref pl 5 0)))
-                         (define uy (->fl (hash-ref pl 6 0)))
-                         (hash-set! idx->tag tidx tag)
-                         (when (memv cp '(1 2))
-                           (hash-set! live-units tag
-                                      (live-unit cp ut (= eid 1) sec ux uy)))]
-                        [(7)
-                         (define tag (bitwise-ior (arithmetic-shift (hash-ref pl 0 0) 18)
-                                                  (hash-ref pl 1 0)))
-                         (define lu (hash-ref live-units tag #f))
-                         (when lu
-                           (hash-set! live-units tag
-                                      (live-unit (live-unit-pid lu) (live-unit-utype lu) #t
-                                                 sec (live-unit-x lu) (live-unit-y lu))))]
-                        [(3)
-                         (define tag (bitwise-ior (arithmetic-shift (hash-ref pl 0 0) 18)
-                                                  (hash-ref pl 1 0)))
-                         (define lu (hash-ref live-units tag #f))
-                         (when lu (set-live-unit-pid! lu (hash-ref pl 2 0)))]
-                        [(4)
-                         (define tag (bitwise-ior (arithmetic-shift (hash-ref pl 0 0) 18)
-                                                  (hash-ref pl 1 0)))
-                         (define ut (bytes->str (hash-ref pl 2 #"")))
-                         (define lu (hash-ref live-units tag #f))
-                         (when (and lu (not (string=? ut "")))
-                           (set-live-unit-utype! lu ut))]
-                        [(2)
-                         (define tag (bitwise-ior (arithmetic-shift (hash-ref pl 0 0) 18)
-                                                  (hash-ref pl 1 0)))
-                         (when (hash-ref pl 2 #f)
-                           (set! last-contact-sec sec))
-                         (hash-remove! live-units tag)]
-                        [(5)
-                         (define cp (hash-ref pl 0 0))
-                         (define upg (bytes->str (hash-ref pl 1 #"")))
-                         (when (memv cp '(1 2))
-                           (when (combat-upg-name? upg)
-                             (hash-update! comp-upgs cp add1 0))
-                           (when (power-spike-upg-name? upg)
-                             (hash-set! last-spike-sec cp sec)))]
-                        [(8) ; SUnitPositionsEvent
-                         (define first-idx (hash-ref pl 0 0))
-                         (define items (hash-ref pl 1 '()))
-                         (let ploop ([cur-idx first-idx] [rem items])
-                           (when (and (pair? rem) (pair? (cdr rem)) (pair? (cddr rem)))
-                             (define next-idx (+ cur-idx (car rem)))
-                             (define px (->fl (cadr rem)))
-                             (define py (->fl (caddr rem)))
-                             (define tag (hash-ref idx->tag next-idx #f))
-                             (define lu (and tag (hash-ref live-units tag #f)))
-                             (when lu
-                               (set-live-unit-x! lu px)
-                               (set-live-unit-y! lu py))
-                             (ploop next-idx (cdddr rem))))]
-                        [(0) ; SPlayerStatsEvent
-                         (define cp (hash-ref pl 0 0))
-                         (define st (hash-ref pl 1 #f))
-                         (when (and (memv cp '(1 2)) (hash? st))
-                           (hash-set! latest-stats cp st)
-                           (define qp (if (= cp 1) 2 1))
-                           (define qst (hash-ref latest-stats qp #f))
-                           (when (and qst
-                                      (>= sec 28.0)
-                                      (<= sec (- dur-sec 22.0))
-                                      (>= (- sec (hash-ref last-sample-sec cp)) 13.5))
-                             (hash-set! last-sample-sec cp sec)
-                             (define r-sym (hash-ref rolled-race cp))
-                             (define hxy (if (= cp 1) p1-start p2-start))
-                             (define exy (if (= cp 1) p2-start p1-start))
-
-                             ;; Aggregate live structures and combat composition
-                             (define our-bases 0)
-                             (define enemy-bases 0)
-                             (define our-gases 0)
-                             (define ideal-min 0.0)
-                             (define patch-urg-sum 0.0)
-                             (define t2? #f)
-                             (define t3? #f)
-                             (define ready-t-facs 0)
-                             (define ready-t-addons 0)
-                             (define total-prod-slots 0.0)
-                             (define fac-drain-sec 0.0)
-                             (define ally-air-val 0.0)
-                             (define ally-aa-val 0.0)
-                             (define ally-u-val 0.0)
-                             (define enemy-air-val 0.0)
-                             (define enemy-siege-val 0.0)
-                             (define enemy-u-val 0.0)
-                             (define home-enemy-val 0.0)
-                             (define midmap-enemy-val 0.0)
-                             (define fwd-ally-val 0.0)
-
-                             (for ([lu (in-hash-values live-units)]
-                                   #:when (live-unit-ready? lu))
-                               (define upid (live-unit-pid lu))
-                               (define ut (live-unit-utype lu))
-                               (define ux (live-unit-x lu))
-                               (define uy (live-unit-y lu))
-                               (cond
-                                 [(= upid cp)
-                                  (when (member ut TH-STRS)
-                                    (set! our-bases (add1 our-bases))
-                                    (define age (- sec (live-unit-done-sec lu)))
-                                    (define rem-min
-                                      (cond [(<= age 330.0) 16.0]
-                                            [(>= age 600.0) 8.0]
-                                            [else (- 16.0 (* 8.0 (/ (- age 330.0) 270.0)))]))
-                                    (set! ideal-min (+ ideal-min rem-min))
-                                    (when (> age 300.0)
-                                      (set! patch-urg-sum
-                                            (+ patch-urg-sum (flclamp (/ (- age 300.0) 240.0) 0.0 1.0))))
-                                    (when (eq? r-sym 'Zerg)
-                                      (set! total-prod-slots (+ total-prod-slots 2.5))
-                                      (set! fac-drain-sec (+ fac-drain-sec 6.5))))
-                                  (when (member ut GAS-STRS)
-                                    (set! our-gases (add1 our-gases)))
-                                  (when (member ut T2-STRS) (set! t2? #t))
-                                  (when (member ut T3-STRS) (set! t3? #t))
-                                  (when (member ut TERRAN-FAC-STRS)
-                                    (set! ready-t-facs (add1 ready-t-facs)))
-                                  (when (member ut TERRAN-ADDON-STRS)
-                                    (set! ready-t-addons (add1 ready-t-addons))
-                                    (when (string-suffix? ut "Reactor")
-                                      (set! total-prod-slots (+ total-prod-slots 1.0))
-                                      (set! fac-drain-sec (+ fac-drain-sec 3.5))))
-                                  (when (member ut PROD-FAC-STRS)
-                                    (set! total-prod-slots (+ total-prod-slots 1.0))
-                                    (set! fac-drain-sec (+ fac-drain-sec 5.2)))
-                                  (define uval (unit-approx-val ut))
-                                  (when (and (> uval 0.0) (not (member ut WORKER-STRS)))
-                                    (set! ally-u-val (+ ally-u-val uval))
-                                    (when (member ut AIR-COMBAT-STRS)
-                                      (set! ally-air-val (+ ally-air-val uval)))
-                                    (when (member ut AA-COMBAT-STRS)
-                                      (set! ally-aa-val (+ ally-aa-val uval)))
-                                    (when (> (dist2 ux uy (car hxy) (cdr hxy)) (* 0.50 rush-dist))
-                                      (set! fwd-ally-val (+ fwd-ally-val uval))))]
-                                 [(= upid qp)
-                                  (when (member ut TH-STRS)
-                                    (set! enemy-bases (add1 enemy-bases)))
-                                  (define uval (unit-approx-val ut))
-                                  (when (and (> uval 0.0) (not (member ut WORKER-STRS)))
-                                    (set! enemy-u-val (+ enemy-u-val uval))
-                                    (when (member ut AIR-COMBAT-STRS)
-                                      (set! enemy-air-val (+ enemy-air-val uval)))
-                                    (when (member ut SIEGE-KILLZONE-STRS)
-                                      (set! enemy-siege-val (+ enemy-siege-val uval)))
-                                    (define dh (dist2 ux uy (car hxy) (cdr hxy)))
-                                    (when (<= dh 36.0)
-                                      (set! home-enemy-val (+ home-enemy-val uval)))
-                                    (when (<= dh (* 0.65 rush-dist))
-                                      (set! midmap-enemy-val (+ midmap-enemy-val uval))))]))
-
-                             (define workers (->fl (hash-ref st 4 12)))
-                             (define min-cur (->fl (hash-ref st 0 0)))
-                             (define gas-cur (->fl (hash-ref st 1 0)))
-                             (define m-rate-sec (/ (->fl (hash-ref st 2 0)) 60.0))
-                             (define g-rate-sec (/ (->fl (hash-ref st 3 0)) 60.0))
-                             (define food-used (/ (->fl (hash-ref st 29 0)) 4096.0))
-                             (define ally-army-sup (max 0.0 (- food-used workers)))
-                             (define ally-val
-                               (max ally-u-val
-                                    (+ (->fl (hash-ref st 11 0)) (->fl (hash-ref st 14 0)))))
-                             (define bel-enemy-val
-                               (max enemy-u-val
-                                    (+ (->fl (hash-ref qst 11 0)) (->fl (hash-ref qst 14 0)))))
-
-                             ;; Recent/upcoming 20s combat engagements for spatial threat + targets
-                             (define p-lost-20s 0.0)
-                             (define q-lost-20s 0.0)
-                             (define q-struct-lost-20s 0.0)
-                             (define death-axis-num 0.0)
-                             (define death-axis-den 0.0)
-                             (define near-home-deaths 0.0)
-                             (for ([cd (in-list combat-deaths)])
-                               (define dsec (vector-ref cd 0))
-                               (when (and (>= dsec (- sec 6.0)) (<= dsec (+ sec 20.0)))
-                                 (define dpid (vector-ref cd 1))
-                                 (define dx (vector-ref cd 2))
-                                 (define dy (vector-ref cd 3))
-                                 (define dval (vector-ref cd 4))
-                                 (define dstruct? (vector-ref cd 5))
-                                 (define dh (dist2 dx dy (car hxy) (cdr hxy)))
-                                 (when (and (<= dsec (+ sec 4.0)) (<= dh 36.0))
-                                   (set! near-home-deaths (+ near-home-deaths dval)))
-                                 (when (>= dsec sec)
-                                   (define afrac (flclamp (/ dh rush-dist) 0.0 1.0))
-                                   (set! death-axis-num (+ death-axis-num (* dval afrac)))
-                                   (set! death-axis-den (+ death-axis-den dval))
-                                   (if (= dpid cp)
-                                       (set! p-lost-20s (+ p-lost-20s dval))
-                                       (begin
-                                         (set! q-lost-20s (+ q-lost-20s dval))
-                                         (when dstruct?
-                                           (set! q-struct-lost-20s (+ q-struct-lost-20s dval))))))))
-
-                             (define ideal-tot (+ ideal-min (* 3.0 (->fl our-gases))))
-                             (define sat-ratio (flclamp (/ workers (max 1.0 ideal-tot)) 0.0 1.5))
-                             (define macro-cap
-                               (case r-sym [(Zerg) 80.0] [(Terran) 72.0] [else 76.0]))
-                             (define worker-cap-frac (flclamp (/ workers macro-cap) 0.0 1.2))
-                             (define min-bank-sec
-                               (flclamp (fltanh (/ min-cur (max 15.0 (* m-rate-sec 20.0)))) 0.0 1.0))
-                             (define gas-bank-sec
-                               (flclamp (fltanh (/ gas-cur (max 10.0 (* g-rate-sec 20.0)))) 0.0 1.0))
-                             (define facility-drain-ratio
-                               (flclamp (fltanh (/ fac-drain-sec (max 5.0 (+ m-rate-sec g-rate-sec))))
-                                        0.0 1.0))
-
-                             ;; Busy slots from army starts in [sec - 10s, sec + 8s]
-                             (define busy-val
-                               (for/fold ([acc 0.0]) ([as (in-list (hash-ref army-starts cp))])
-                                 (if (and (>= (car as) (- sec 10.0)) (<= (car as) (+ sec 8.0)))
-                                     (+ acc (/ (cdr as) 125.0))
-                                     acc)))
-                             (define open-slot-frac
-                               (flclamp (/ (max 0.0 (- total-prod-slots busy-val))
-                                           (max 1.0 total-prod-slots))
-                                        0.0 1.0))
-                             (define patch-depletion-urg
-                               (flclamp (/ patch-urg-sum (max 1.0 (->fl our-bases))) 0.0 1.0))
-                             (define base-diff-norm
-                               (flclamp (fltanh (/ (->fl (- our-bases enemy-bases)) 2.5)) -1.0 1.0))
-                             (define missing-addon-frac
-                               (if (eq? r-sym 'Terran)
-                                   (flclamp (/ (max 0.0 (->fl (- ready-t-facs ready-t-addons)))
-                                               (max 1.0 (->fl ready-t-facs)))
-                                            0.0 1.0)
-                                   0.0))
-                             (define cheese-window-rem
-                               (if (and (<= our-bases 1)
-                                        (<= sec 270.0)
-                                        (or (hash-ref has-early-proxy cp #f)
-                                            (and (<= sec 210.0) (<= workers 21.0) (>= ally-val 350.0))))
-                                   (flclamp (/ (- 270.0 sec) 270.0) 0.0 1.0)
-                                   0.0))
-                             (define upg-diff-norm
-                               (flclamp (fltanh (/ (->fl (- (hash-ref comp-upgs cp)
-                                                            (hash-ref comp-upgs qp)))
-                                                   2.0))
-                                        -1.0 1.0))
-                             (define enemy-air-share (/ enemy-air-val (max 150.0 bel-enemy-val)))
-                             (define ally-aa-share (/ ally-aa-val (max 150.0 ally-val)))
-                             (define aa-deficit
-                               (flclamp (- enemy-air-share ally-aa-share) -1.0 1.0))
-                             (define army-cap-frac (flclamp (/ ally-army-sup 120.0) 0.0 1.0))
-                             (define fog-staleness
-                               (flclamp (/ (max 0.0 (- sec last-contact-sec)) 120.0) 0.0 1.0))
-                             ;; Epistemic fog uncertainty `sigma_fog` & partial-observability foggification:
-                             ;; Match runtime `engine.rkt` (low visible-enemy-val out of contact) and
-                             ;; `squad-registry.rkt` (belief-anchored visible-enemy-val) instead of fixed 0.35x.
-                             (define in-contact?
-                               (> (+ p-lost-20s q-lost-20s home-enemy-val midmap-enemy-val) 100.0))
-                             (define fog-sigma
-                               (if in-contact?
-                                   (* 0.20 fog-staleness)
-                                   (flclamp (+ 0.30 (* 0.50 fog-staleness)
-                                               (if (< base-diff-norm -0.25) 0.12 0.0))
-                                            0.0 1.0)))
-                             (define fog-pert
-                               (if in-contact?
-                                   1.0
-                                   (+ 0.92 (* 0.24 (/ (->fl (modulo (+ (* 31 rep-idx) (inexact->exact (round sec))) 17)) 16.0)))))
-                             (define foggified-bel-enemy-val
-                               (max home-enemy-val midmap-enemy-val (* fog-pert bel-enemy-val)))
-                             (define vis-enemy-val
-                               (cond
-                                 [in-contact?
-                                  (max home-enemy-val midmap-enemy-val (* 0.85 foggified-bel-enemy-val))]
-                                 [(even? (+ rep-idx (inexact->exact (round (/ sec 10.0)))))
-                                  (max home-enemy-val midmap-enemy-val (* 0.08 foggified-bel-enemy-val))]
-                                 [else
-                                  foggified-bel-enemy-val]))
-                             (define visible-log-parity
-                               (flclamp (fltanh (fllog (/ (+ ally-val 150.0)
-                                                          (+ vis-enemy-val 150.0))))
-                                        -1.0 1.0))
-                             (define believed-log-parity
-                               (flclamp (fltanh (fllog (/ (+ ally-val 200.0)
-                                                          (+ foggified-bel-enemy-val 200.0))))
-                                        -1.0 1.0))
-                             (define eff-home-enemy (max home-enemy-val (* 0.6 near-home-deaths)))
-                             (define imminent-home-threat
-                               (flclamp (fltanh (/ eff-home-enemy
-                                                   (max 200.0 (+ (* 0.7 ally-val) 150.0))))
-                                        0.0 1.0))
-                             (define imm-sup (/ midmap-enemy-val 100.0))
-                             (define imminent-midmap-threat
-                               (flclamp (fltanh (/ imm-sup (max 8.0 (+ ally-army-sup 4.0))))
-                                        0.0 1.0))
-                             (define pre-shot-loss
-                               (flclamp (* (/ enemy-siege-val (max 350.0 (+ ally-val 250.0)))
-                                           (if (> ally-air-val (* 0.6 ally-val)) 0.20 0.75))
-                                        0.0 1.0))
-                             ;; Two-point stochastic commit advantage aligned with runtime `make-belief-consistent-goal-features`
-                             (define risk-bel-val
-                               (* foggified-bel-enemy-val (+ 1.0 (* 0.18 fog-sigma))))
-                             (define est-commit-net
-                               (- (* ally-val (- 1.0 (* 0.75 pre-shot-loss)))
-                                  risk-bel-val))
-                             (define sim-commit-adv
-                               (if (and (< foggified-bel-enemy-val 150.0) (> ally-val 800.0))
-                                   0.0
-                                   (flclamp (fltanh (/ est-commit-net
-                                                       (max 250.0 (+ ally-val (* 0.50 risk-bel-val)))))
-                                            -1.0 1.0)))
-                             (define sim-survive-frac
-                               (if (< vis-enemy-val 25.0)
-                                   (flclamp (/ (+ ally-val 150.0) (+ ally-val foggified-bel-enemy-val 150.0)) 0.0 1.0)
-                                   (flclamp (/ (* ally-val (- 1.0 (* 0.6 pre-shot-loss)))
-                                               (+ ally-val (* 0.85 vis-enemy-val) 50.0))
-                                            0.0 1.0)))
-                             (define power-spike
-                               (if (<= (- sec (hash-ref last-spike-sec cp)) 45.0) 1.0 0.0))
-                             (define eff-fog-staleness
-                               (flclamp (max fog-staleness (* 0.65 fog-sigma)) 0.0 1.0))
-                             (define elapsed-phase (flclamp (/ sec 720.0) 0.0 1.0))
-
-                             (define x-vec
-                               (flvector sat-ratio worker-cap-frac min-bank-sec gas-bank-sec
-                                         facility-drain-ratio open-slot-frac patch-depletion-urg
-                                         base-diff-norm missing-addon-frac cheese-window-rem
-                                         (if t2? 1.0 0.0) (if t3? 1.0 0.0)
-                                         upg-diff-norm aa-deficit army-cap-frac
-                                         visible-log-parity believed-log-parity
-                                         imminent-home-threat imminent-midmap-threat
-                                         sim-commit-adv sim-survive-frac pre-shot-loss
-                                         power-spike eff-fog-staleness elapsed-phase
-                                         (if (eq? r-sym 'Zerg) 1.0 0.0)
-                                         (if (eq? r-sym 'Terran) 1.0 0.0)
-                                         (if (eq? r-sym 'Protoss) 1.0 0.0)))
-
-                             ;; Extract 10-head next-20s target activations
-                             (define w-cnt-20s
-                               (for/fold ([c 0]) ([ws (in-list (hash-ref worker-starts cp))])
-                                 (if (and (>= ws (- sec 2.0)) (<= ws (+ sec 20.0))) (add1 c) c)))
-                             (define econ-ip (->fl (hash-ref st 6 0)))
-                             (define tech-ip (+ (->fl (hash-ref st 7 0)) (->fl (hash-ref st 10 0))))
-                             (define army-ip (+ (->fl (hash-ref st 5 0)) (->fl (hash-ref st 8 0))))
-
-                             (define y-workers
-                               (let ([rate-norm (flclamp (/ (->fl w-cnt-20s)
-                                                            (max 1.3 (min 3.8 (* 1.25 (->fl (max 1 our-bases))))))
-                                                         0.0 1.0)])
-                                 (cond
-                                   [(> cheese-window-rem 0.55) (flclamp (* 0.25 rate-norm) 0.03 0.20)]
-                                   [(> imminent-home-threat 0.70) (flclamp (* 0.18 rate-norm) 0.02 0.14)]
-                                   [(>= worker-cap-frac 1.0) (flclamp (* 0.22 rate-norm) 0.04 0.22)]
-                                   [(and (< sat-ratio 0.86) (< worker-cap-frac 0.78)
-                                         (< imminent-home-threat 0.12) (< imminent-midmap-threat 0.18))
-                                    (flclamp (+ 0.83 (* 0.13 rate-norm)) 0.83 0.96)]
-                                   [else (flclamp (+ 0.18 (* 0.76 rate-norm)) 0.08 0.95)])))
-
-                             (define exp-disc
-                               (for/fold ([best (if (>= econ-ip 300.0) 0.82 0.0)])
-                                         ([ts (in-list (hash-ref expand-inits cp))])
-                                 (flmax best (discount-kernel (- ts sec) 20.0 22.0))))
-                             (define sat-exp-drive
-                               (if (and (< imminent-home-threat 0.30) (< cheese-window-rem 0.35))
-                                   (flclamp (* 0.72 (max 0.0 (- sat-ratio 0.55))
-                                               (+ 0.55 (* 0.65 min-bank-sec) (* 0.50 patch-depletion-urg)))
-                                            0.0 0.88)
-                                   0.0))
-                             (define y-expand
-                               (if (> cheese-window-rem 0.55)
-                                   0.05
-                                   (flclamp (+ 0.08 (flmax (* 0.86 exp-disc) sat-exp-drive))
-                                            0.05 0.96)))
-
-                             (define tech-disc
-                               (for/fold ([best (if (>= (->fl (hash-ref st 10 0)) 100.0) 0.72 0.0)])
-                                         ([ts (in-list (hash-ref tech-inits cp))])
-                                 (flmax best (discount-kernel (- ts sec) 20.0 24.0))))
-                             (define aa-gas-tech
-                               (flclamp (+ (* 0.45 gas-bank-sec (- 1.0 (* 0.5 (if t3? 1.0 0.0))))
-                                           (* 0.55 (max 0.0 aa-deficit)))
-                                        0.0 0.90))
-                             (define y-tech
-                               (flclamp (+ 0.10 (flmax (* 0.84 tech-disc) aa-gas-tech))
-                                        0.06 0.96))
-
-                             (define upg-disc
-                               (for/fold ([best 0.0])
-                                         ([iv (in-list (hash-ref upg-intervals cp))])
-                                 (define u0 (car iv))
-                                 (define u1 (cdr iv))
-                                 (define d
-                                   (cond
-                                     [(and (>= sec u0) (<= sec u1)) 0.85]
-                                     [(>= u0 sec) (discount-kernel (- u0 sec) 20.0 24.0)]
-                                     [else 0.0]))
-                                 (flmax best d)))
-                             (define tier-upg-drive
-                               (if (< imminent-home-threat 0.40)
-                                   (flclamp (* (+ (* 0.25 (if t2? 1.0 0.0))
-                                                  (* 0.20 (if t3? 1.0 0.0))
-                                                  (* 0.35 gas-bank-sec)
-                                                  (* 0.25 (max 0.0 (- upg-diff-norm)))))
-                                            0.0 0.82)
-                                   0.0))
-                             (define y-upgrades
-                               (flclamp (+ 0.10 (flmax (* 0.84 upg-disc) tier-upg-drive)) 0.06 0.96))
-
-                             (define inf-disc
-                               (for/fold ([best (if (and (>= tech-ip 150.0) (< exp-disc 0.2) (< tech-disc 0.2))
-                                                    0.65 0.0)])
-                                         ([ts (in-list (hash-ref infra-inits cp))])
-                                 (flmax best (discount-kernel (- ts sec) 20.0 22.0))))
-                             (define bank-drain-bonus
-                               (if (< imminent-home-threat 0.40)
-                                   (flclamp (* 1.05 min-bank-sec (- 1.0 (* 0.72 facility-drain-ratio)))
-                                            0.0 0.92)
-                                   0.0))
-                             (define y-infra
-                               (flclamp (+ 0.06 (flmax (* 0.86 inf-disc) bank-drain-bonus)
-                                           (* 0.32 missing-addon-frac))
-                                        0.05 0.96))
-
-                             (define a-val-20s
-                               (for/fold ([s (* 0.45 army-ip)])
-                                         ([as (in-list (hash-ref army-starts cp))])
-                                 (if (and (>= (car as) (- sec 2.0)) (<= (car as) (+ sec 20.0)))
-                                     (+ s (cdr as))
-                                     s)))
-                             (define a-norm
-                               (flclamp (fltanh (/ a-val-20s
-                                                   (max 220.0 (* 15.0 (+ m-rate-sec g-rate-sec)))))
-                                        0.0 1.0))
-                             (define y-army
-                               (cond
-                                 [(> imminent-home-threat 0.65) (flclamp (+ 0.84 (* 0.14 a-norm)) 0.86 0.98)]
-                                 [(> cheese-window-rem 0.55) (flclamp (+ 0.74 (* 0.22 a-norm)) 0.76 0.96)]
-                                 [(and (eq? r-sym 'Zerg)
-                                       (< sat-ratio 0.85) (< worker-cap-frac 0.75)
-                                       (< imminent-home-threat 0.10) (< imminent-midmap-threat 0.15))
-                                  ;; Shared Zerg Larva physics: when enemy is passive at home, unsaturation prioritizes Drones
-                                  (flclamp (+ 0.18 (* 0.10 a-norm)) 0.16 0.28)]
-                                 [(and (eq? r-sym 'Zerg)
-                                       (< sat-ratio 0.85)
-                                       (< imminent-home-threat 0.20)
-                                       (>= imminent-midmap-threat 0.25))
-                                  (flclamp (+ 0.58 (* 0.20 a-norm)) 0.60 0.76)]
-                                 [else (flclamp (+ 0.26 (* 0.68 a-norm)) 0.20 0.96)]))
-
-                             ;; Spatial tactical targets over [sec, sec + 20s]
-                             (define avg-axis
-                               (if (> death-axis-den 10.0) (/ death-axis-num death-axis-den) 0.35))
-                             (define fwd-share (/ fwd-ally-val (max 200.0 ally-val)))
-                             (define winning-fwd?
-                               (or (and (> q-lost-20s 150.0) (>= avg-axis 0.50)
-                                        (>= q-lost-20s (* 0.80 p-lost-20s)))
-                                   (and (>= fwd-share 0.40) (>= believed-log-parity 0.25)
-                                        (< pre-shot-loss 0.22))
-                                   (and (>= believed-log-parity 0.50) (>= army-cap-frac 0.42)
-                                        (< pre-shot-loss 0.20) (< imminent-home-threat 0.20))))
-                             (define losing-trade?
-                               (or (and (> p-lost-20s 220.0) (> p-lost-20s (* 1.30 q-lost-20s))
-                                        (> avg-axis 0.32))
-                                   (and (>= pre-shot-loss 0.35) (< sim-commit-adv -0.10))))
-                             (define dominant-sweep?
-                               (and (or (and (>= army-cap-frac 0.70) (>= believed-log-parity 0.48))
-                                        (and (>= army-cap-frac 0.55) (>= believed-log-parity 0.72)))
-                                    (< pre-shot-loss 0.20) (< imminent-home-threat 0.20)))
-                             ;; Cohesive midgame timing, anti-greedy-macro punish & near-maxout siege-breaker window:
-                             ;; >=44 combat supply (army-cap-frac >= 0.36) with T2 enablers, low home threat (<0.25),
-                             ;; low pre-shot kill-zone loss (<0.22), and >=1.10x parity OR >=0.95x vs greedy multi-base
-                             ;; opponent OR >=165 total supply near max-out!
-                             (define cohesive-midgame-push?
-                               (and (or t2? (>= army-cap-frac 0.72))
-                                    (>= army-cap-frac 0.36)
-                                    (< imminent-home-threat 0.25)
-                                    (< pre-shot-loss 0.22)
-                                    (>= sim-commit-adv -0.22)
-                                    (or (>= believed-log-parity 0.075)
-                                        (and (<= base-diff-norm -0.35)
-                                             (>= believed-log-parity -0.065))
-                                        (and (>= army-cap-frac 0.74)
-                                             (>= believed-log-parity -0.08)))))
-
-                             (define-values (y-push y-hold y-retreat y-sweep)
-                               (cond
-                                 [dominant-sweep?
-                                  (values 0.95 0.08 0.03 0.94)]
-                                 [losing-trade?
-                                  (values 0.04 0.32 0.88 0.03)]
-                                 [winning-fwd?
-                                  (values (flclamp (+ 0.84 (* 0.10 power-spike)) 0.82 0.95)
-                                          (flclamp (- 0.16 (* 0.06 power-spike)) 0.08 0.18)
-                                          0.05
-                                          (flclamp (+ 0.32 (* 0.55 army-cap-frac)
-                                                      (* 0.20 eff-fog-staleness))
-                                                   0.25 0.94))]
-                                 [cohesive-midgame-push?
-                                  (values (flclamp (+ (if (>= army-cap-frac 0.74) 0.86 0.78)
-                                                      (* 0.10 power-spike)
-                                                      (* 0.14 (max 0.0 believed-log-parity))
-                                                      (* 0.08 (max 0.0 (- (- base-diff-norm) 0.30))))
-                                                   0.76 0.95)
-                                          (flclamp (- (if (>= army-cap-frac 0.74) 0.14 0.20)
-                                                      (* 0.07 power-spike)
-                                                      (* 0.08 (max 0.0 believed-log-parity)))
-                                                   0.07 0.22)
-                                          0.05
-                                          (flclamp (+ 0.30 (* 0.52 army-cap-frac)
-                                                      (* 0.20 eff-fog-staleness))
-                                                   0.25 0.92))]
-                                 [(< believed-log-parity -0.25)
-                                  (values 0.05 0.86 (if (> imminent-midmap-threat 0.35) 0.52 0.24) 0.05)]
-                                 [else
-                                  (values (flclamp (+ 0.14 (* 0.32 power-spike)
-                                                      (* 0.45 (max 0.0 believed-log-parity))
-                                                      (* 0.25 (max 0.0 sim-commit-adv)))
-                                                   0.08 0.82)
-                                          (flclamp (- 0.78 (* 0.28 power-spike)
-                                                      (* 0.30 (max 0.0 believed-log-parity)))
-                                                   0.22 0.88)
-                                          (flclamp (+ 0.10 (* 0.45 pre-shot-loss)
-                                                      (* 0.35 (max 0.0 (- sim-commit-adv))))
-                                                   0.06 0.85)
-                                          (flclamp (+ 0.14 (* 0.35 army-cap-frac)
-                                                      (* 0.25 (max 0.0 believed-log-parity))
-                                                      (* 0.20 eff-fog-staleness))
-                                                   0.08 0.82))]))
-
-                             (define y-vec
-                               (flvector y-workers y-expand y-tech y-upgrades y-infra y-army
-                                         y-push y-hold y-retreat y-sweep))
-                             (set! samples-acc
-                                   (cons (cortex-sample rep-idx r-sym x-vec y-vec 1.0)
-                                         samples-acc))))])))
-                  (and (>= (length samples-acc) 8)
-                       (reverse samples-acc))))))))
+;; Differentiable Policy-Gradient Loss: L_PG = -E[sum_{k=0..3} pi_theta(k|s) * A_hat(s, k)]
+(define (dataset-tactical-pg-loss cw scenarios)
+  (if (null? scenarios)
+      0.0
+      (let-values ([(wsum lsum)
+                    (for/fold ([ws 0.0] [ls 0.0]) ([sc (in-list scenarios)])
+                      (define x (tactical-pg-scenario-x sc))
+                      (define avec (tactical-pg-scenario-adv-vec sc))
+                      (define sw (tactical-pg-scenario-weight sc))
+                      (define-values (z _y) (forward-cortex-logits-and-probs cw x))
+                      (define z0 (flvector-ref z 6))
+                      (define z1 (flvector-ref z 7))
+                      (define z2 (flvector-ref z 8))
+                      (define z3 (flvector-ref z 9))
+                      (define zmax (flmax (flmax z0 z1) (flmax z2 z3)))
+                      (define e0 (flexp (flclamp (fl- z0 zmax) -40.0 0.0)))
+                      (define e1 (flexp (flclamp (fl- z1 zmax) -40.0 0.0)))
+                      (define e2 (flexp (flclamp (fl- z2 zmax) -40.0 0.0)))
+                      (define e3 (flexp (flclamp (fl- z3 zmax) -40.0 0.0)))
+                      (define esum (flmax 1e-12 (fl+ (fl+ e0 e1) (fl+ e2 e3))))
+                      (define exp-adv
+                        (fl/ (fl+ (fl+ (fl* e0 (flvector-ref avec 0))
+                                       (fl* e1 (flvector-ref avec 1)))
+                                  (fl+ (fl* e2 (flvector-ref avec 2))
+                                       (fl* e3 (flvector-ref avec 3))))
+                             esum))
+                      (values (fl+ ws sw) (fl- ls (fl* sw exp-adv))))])
+        (if (fl<= wsum 1e-9) 0.0 (fl/ lsum wsum)))))
 
 ;; -----------------------------------------------------------------------------
-;; 3. Counterfactual Tactical & Stalemate Physics Regime Generator
+;; 2. Physics + Pro-Deep Counterfactual Regime Generator (CF-1 .. CF-7)
 ;; -----------------------------------------------------------------------------
 
 (define (generate-counterfactual-samples [seed 20261202])
@@ -1088,14 +301,16 @@
       (define vis-p (urand -0.65 0.25))
       (define bel-p (urand -0.65 0.25))
       (define acap (urand 0.18 0.70))
-      (define x (flvector sat cap mb gb (urand 0.35 0.75) (urand 0.1 0.5) 0.1
+      (define dr1c (urand 0.35 0.75))
+      (define x (flvector sat cap mb gb dr1c (urand 0.1 0.5) 0.1
                           (urand -0.3 0.3) 0.0 0.0 1.0 (if (> (random) 0.6) 1.0 0.0)
                           (urand -0.3 0.3) 0.0 acap vis-p bel-p
                           0.0 (urand 0.15 0.55) sim-adv surv pre-shot
                           0.0 (urand 0.1 0.6) (urand 0.25 0.85) iz it ip))
+      (define inf1c (flclamp (* 1.15 mb (- 1.0 (* 0.78 dr1c))) 0.12 0.82))
       (define y (flvector (flclamp (- 0.82 (* 0.55 cap)) 0.20 0.85)
                           (flclamp (* 0.75 sat) 0.30 0.80)
-                          0.62 0.68 0.45 0.76
+                          0.62 0.68 inf1c 0.76
                           0.02 0.30 (flclamp (+ 0.78 (* 0.20 pre-shot)) 0.82 0.98) 0.02))
       (emit! (- -1000 (quotient i 16)) rsym x y))
 
@@ -1105,20 +320,22 @@
       (define sat (urand 0.60 1.00))
       (define cap (urand 0.30 0.80))
       (define bel-p (urand -0.92 -0.26))
-      ;; Explicitly include ecnt=0 in fog where visible-log-parity is high (+0.5..+0.9)
       (define vis-p (if (even? i) (urand 0.40 0.90) (urand -0.75 -0.15)))
       (define sim-adv (urand -0.80 -0.22))
       (define surv (urand 0.10 0.42))
       (define pre-shot (urand 0.0 0.18))
       (define mid-th (urand 0.05 0.55))
-      (define x (flvector sat cap (urand 0.15 0.55) (urand 0.15 0.55)
-                          (urand 0.4 0.75) (urand 0.15 0.5) 0.0
+      (define mb2c (urand 0.15 0.55))
+      (define dr2c (urand 0.4 0.75))
+      (define x (flvector sat cap mb2c (urand 0.15 0.55)
+                          dr2c (urand 0.15 0.5) 0.0
                           (urand -0.5 0.1) 0.0 0.0 1.0 0.0
                           (urand -0.4 0.1) 0.0 (urand 0.12 0.45) vis-p bel-p
                           0.0 mid-th sim-adv surv pre-shot
                           0.0 (urand 0.2 0.8) (urand 0.2 0.7) iz it ip))
+      (define inf2c (flclamp (* 1.10 mb2c (- 1.0 (* 0.80 dr2c))) 0.12 0.82))
       (define y (flvector (flclamp (- 0.80 (* 0.50 cap)) 0.25 0.80)
-                          0.38 0.58 0.60 0.42 0.82
+                          0.38 0.58 0.60 inf2c 0.82
                           0.03 0.88 (if (< vis-p -0.25) 0.80 0.42) 0.04))
       (emit! (- -2000 (quotient i 14)) rsym x y))
 
@@ -1128,7 +345,6 @@
       (define acap (urand 0.75 1.00))
       (define bel-p (urand 0.50 1.00))
       (define vis-p (urand 0.55 1.00))
-      ;; Cover both 0-enemy sim-commit-adv = 0.0 and crushing fog-reserve > 0.3
       (define sim-adv (if (even? i) 0.0 (urand 0.25 0.95)))
       (define surv (urand 0.75 1.00))
       (define stale (urand 0.0 1.00))
@@ -1150,20 +366,21 @@
     (for ([i (in-range 900)])
       (define-values (rsym iz it ip) (race-flags i))
       (case (modulo i 5)
-        [(0) ; Peaceful <0.85 saturation -> workers > 0.82, moderate-low army (larva >= 0.75)
+        [(0)
          (define sat (urand 0.35 0.84))
          (define cap (urand 0.16 0.65))
          (define x (flvector sat cap (urand 0.10 0.45) (urand 0.05 0.40)
                              (urand 0.35 0.70) (urand 0.15 0.55) 0.0
-                             (urand -0.2 0.2) 0.0 0.0 (if (> cap 0.4) 1.0 0.0) 0.0
+                             (urand -0.2 0.2) 0.0 0.0 (if (> (random) 0.35) 1.0 0.0) 0.0
                              0.0 0.0 (urand 0.05 0.30) (urand -0.05 0.25) (urand -0.05 0.25)
                              0.0 0.0 0.0 (urand 0.6 0.9) 0.0
                              0.0 (urand 0.0 0.4) (urand 0.05 0.45) iz it ip))
-         (define y (flvector 0.90 (flclamp (* 0.65 sat) 0.22 0.58) 0.55 0.52 0.32
-                             (if (eq? rsym 'Zerg) 0.22 0.35)
+         (define y (flvector (if (eq? rsym 'Zerg) 0.95 0.94)
+                             (flclamp (* 0.65 sat) 0.22 0.58) 0.55 0.52 0.32
+                             (if (eq? rsym 'Zerg) 0.11 0.35)
                              0.16 0.76 0.10 0.18))
-         (emit! (- -4000 (quotient i 18)) rsym x y 1.8)]
-        [(1) ; Mild mid-map pressure -> continuous Zerg larva split ~0.40..0.52
+         (emit! (- -4000 (quotient i 18)) rsym x y (if (eq? rsym 'Zerg) 8.5 4.6))]
+        [(1)
          (define sat (urand 0.55 0.84))
          (define cap (urand 0.30 0.62))
          (define mid (urand 0.35 0.55))
@@ -1177,7 +394,7 @@
          (define y (flvector 0.70 0.38 0.50 0.48 0.34 0.70
                              0.10 0.82 0.28 0.10))
          (emit! (- -4100 (quotient i 18)) rsym x y)]
-        [(2) ; Acute in-base breach -> workers -> 0.06, army -> 0.95, hold -> 0.88
+        [(2)
          (define home (urand 0.72 1.00))
          (define bel-p (urand -0.75 -0.15))
          (define x (flvector (urand 0.45 0.95) (urand 0.25 0.70) (urand 0.1 0.5) (urand 0.05 0.4)
@@ -1189,7 +406,7 @@
          (define y (flvector 0.06 0.05 0.20 0.15 0.18 0.95
                              0.05 0.88 0.22 0.03))
          (emit! (- -4200 (quotient i 18)) rsym x y)]
-        [(3) ; High min-bank-sec + low facility-drain-ratio -> infra > 0.85
+        [(3)
          (define mb (urand 0.70 1.00))
          (define dr (urand 0.05 0.30))
          (define sat (urand 0.65 1.15))
@@ -1205,25 +422,26 @@
                              0.68 0.72 0.90 0.62
                              0.24 0.66 0.08 0.25))
          (emit! (- -4300 (quotient i 18)) rsym x y)]
-        [else ; Active cheese vs expired cheese release + AA deficit tech
+        [else
          (define cheese (if (< (modulo i 2) 1) (urand 0.70 1.00) 0.0))
          (define sat (urand 0.72 1.02))
          (define cap (urand 0.22 0.55))
          (define aad (urand 0.35 0.90))
+         (define mb4 (urand 0.22 0.65))
+         (define dr4 (urand 0.45 0.85))
          (define gb (urand 0.40 0.90))
-         (define x (flvector sat cap (urand 0.25 0.65) gb
-                             0.55 0.20 0.0 0.0 0.0 cheese 0.0 0.0
+         (define x (flvector sat cap mb4 gb
+                             dr4 0.20 0.0 0.0 0.0 cheese 0.0 0.0
                              0.0 aad (urand 0.15 0.34) 0.20 0.20
                              0.0 0.0 0.25 0.72 0.0
                              0.0 0.15 0.25 iz it ip))
+         (define inf4 (flclamp (* 1.15 mb4 (- 1.0 (* 0.80 dr4))) 0.12 0.82))
          (define y (if (> cheese 0.5)
-                       (flvector 0.12 0.06 0.42 0.15 0.25 0.90 0.82 0.22 0.06 0.18)
-                       (flvector 0.82 0.80 0.88 0.65 0.52 0.55 0.38 0.58 0.08 0.25)))
+                       (flvector 0.12 0.06 0.42 0.15 0.20 0.90 0.82 0.22 0.06 0.18)
+                       (flvector 0.82 0.80 0.88 0.65 inf4 0.68 0.38 0.58 0.08 0.25)))
          (emit! (- -4400 (quotient i 18)) rsym x y)]))
 
-    ;; CF-5 (1100 windows): Cohesive midgame timing (>=44 sup, >=1.10x parity),
-    ;; anti-greedy-macro punish (enemy +1..+4 bases on >=3 bases at >=0.95x parity),
-    ;; and near-maxout (165..200 supply) mineral-bank siege-breaker push!
+    ;; CF-5 (1100 windows): Cohesive midgame timing, anti-greedy-macro punish, & maxed siege-breaker
     (for ([i (in-range 1100)])
       (define-values (rsym iz it ip) (race-flags i))
       (define submode (modulo i 3))
@@ -1232,67 +450,72 @@
       (define spike (if (= (modulo i 5) 0) 1.0 0.0))
       (define stale (urand 0.10 0.85))
       (cond
-        [(= submode 0) ; Anti-greedy-macro punish: enemy +1..+4 bases, >=44 sup, >=0.95x parity
+        [(= submode 0)
          (define bdiff (urand -0.94 -0.36))
          (define acap (urand 0.38 0.72))
          (define bel-p (urand -0.05 0.38))
          (define vis-p (if (even? i) bel-p (urand 0.55 0.99)))
          (define sim-adv (flclamp (+ (* 0.65 bel-p) (urand -0.06 0.12)) -0.18 0.45))
          (define surv (urand 0.46 0.80))
-         (define x (flvector sat cap (urand 0.12 0.65) (urand 0.12 0.60)
-                             (urand 0.38 0.80) (urand 0.10 0.45) (urand 0.0 0.45)
+         (define mb5a (urand 0.12 0.65))
+         (define dr5a (urand 0.38 0.85))
+         (define x (flvector sat cap mb5a (urand 0.12 0.60)
+                             dr5a (urand 0.10 0.45) (urand 0.0 0.45)
                              bdiff 0.0 0.0 1.0 (if (> acap 0.58) 1.0 0.0)
                              (urand -0.15 0.45) (urand -0.20 0.20) acap vis-p bel-p
                              (urand 0.0 0.16) (urand 0.0 0.20) sim-adv surv (urand 0.0 0.12)
                              spike stale (urand 0.28 0.78) iz it ip))
+         (define inf5a (flclamp (* 1.15 mb5a (- 1.0 (* 0.80 dr5a))) 0.12 0.82))
          (define y (flvector (flclamp (- 0.85 (* 0.55 cap)) 0.20 0.82)
                              (flclamp (+ 0.30 (* 0.50 sat)) 0.45 0.88)
-                             0.55 0.68 0.56 0.78
+                             0.55 0.68 inf5a 0.78
                              (flclamp (+ 0.82 (* 0.09 spike) (* 0.12 (max 0.0 bel-p))) 0.80 0.95)
                              (flclamp (- 0.17 (* 0.06 spike)) 0.08 0.19)
                              0.04
                              (flclamp (+ 0.38 (* 0.38 acap) (* 0.16 stale)) 0.35 0.86)))
          (emit! (- -5000 (quotient i 22)) rsym x y 2.4)]
-        [(= submode 1) ; Cohesive midgame timing on equal/ahead bases (>=44 sup, >=1.10x parity)
+        [(= submode 1)
          (define bdiff (urand -0.25 0.45))
          (define acap (urand 0.38 0.74))
          (define bel-p (urand 0.080 0.48))
          (define vis-p (if (even? i) bel-p (urand 0.55 0.99)))
          (define sim-adv (flclamp (+ (* 0.65 bel-p) (urand -0.04 0.15)) 0.01 0.55))
          (define surv (urand 0.50 0.86))
-         (define x (flvector sat cap (urand 0.12 0.65) (urand 0.12 0.60)
-                             (urand 0.38 0.80) (urand 0.10 0.45) (urand 0.0 0.45)
+         (define mb5b (urand 0.12 0.65))
+         (define dr5b (urand 0.38 0.85))
+         (define x (flvector sat cap mb5b (urand 0.12 0.60)
+                             dr5b (urand 0.10 0.45) (urand 0.0 0.45)
                              bdiff 0.0 0.0 1.0 (if (> acap 0.58) 1.0 0.0)
                              (urand -0.10 0.50) (urand -0.20 0.20) acap vis-p bel-p
                              (urand 0.0 0.16) (urand 0.0 0.20) sim-adv surv (urand 0.0 0.12)
                              spike stale (urand 0.28 0.78) iz it ip))
+         (define inf5b (flclamp (* 1.15 mb5b (- 1.0 (* 0.80 dr5b))) 0.12 0.82))
          (define y (flvector (flclamp (- 0.85 (* 0.55 cap)) 0.20 0.82)
                              (flclamp (+ 0.30 (* 0.50 sat)) 0.45 0.88)
-                             0.55 0.68 0.56 0.76
+                             0.55 0.68 inf5b 0.76
                              (flclamp (+ 0.80 (* 0.10 spike) (* 0.14 bel-p)) 0.78 0.95)
                              (flclamp (- 0.18 (* 0.07 spike)) 0.08 0.20)
                              0.04
                              (flclamp (+ 0.36 (* 0.40 acap) (* 0.16 stale)) 0.34 0.88)))
          (emit! (- -5100 (quotient i 22)) rsym x y 2.4)]
-        [else ; Near-maxout 165..200 supply + mineral bank decisive siege-breaker push!
+        [else
          (define acap (urand 0.76 1.00))
          (define mb (urand 0.48 1.00))
          (define bel-p (urand -0.04 0.60))
          (define vis-p (if (even? i) bel-p (urand 0.45 0.99)))
          (define sim-adv (flclamp (+ (* 0.65 bel-p) (urand -0.04 0.20)) -0.05 0.65))
          (define surv (urand 0.50 0.92))
-         (define x (flvector (urand 0.82 1.25) (urand 0.82 1.15) mb (urand 0.20 0.95)
+         (define x (flvector (urand 0.72 1.25) (urand 0.75 1.15) mb (urand 0.20 0.95)
                              (urand 0.38 0.85) (urand 0.05 0.45) (urand 0.0 0.85)
                              (urand -0.75 0.75) 0.0 0.0 1.0 1.0
                              (urand -0.15 0.75) (urand -0.25 0.20) acap vis-p bel-p
                              (urand 0.0 0.16) (urand 0.0 0.20) sim-adv surv (urand 0.0 0.16)
-                             spike stale (urand 0.45 1.00) iz it ip))
+                             spike stale (urand 0.60 1.00) iz it ip))
          (define y (flvector 0.18 0.78 0.55 0.80 0.76 0.82
-                             0.94 0.08 0.03 0.90))
-         (emit! (- -5200 (quotient i 22)) rsym x y 2.6)]))
+                             0.96 0.02 0.02 0.90))
+         (emit! (- -5200 (quotient i 22)) rsym x y (if (eq? rsym 'Zerg) 9.5 6.2))]))
 
     ;; CF-6 (450 windows): Out-ranged capital-air / multi-siege critical-mass standoff
-    ;; (sub-critical army facing Tempest/Carrier/BC/Tank overhang where CVaR sim-adv < -0.18)
     (for ([i (in-range 450)])
       (define-values (rsym iz it ip) (race-flags i))
       (define sat (urand 0.70 1.08))
@@ -1304,62 +527,264 @@
       (define pre-shot (urand 0.24 0.72))
       (define sim-adv (urand -0.78 -0.22))
       (define surv (urand 0.10 0.38))
-      (define x (flvector sat cap (urand 0.20 0.80) (urand 0.25 0.85)
-                          (urand 0.35 0.75) (urand 0.15 0.50) (urand 0.0 0.40)
+      (define mb6 (urand 0.20 0.80))
+      (define dr6 (urand 0.35 0.88))
+      (define x (flvector sat cap mb6 (urand 0.25 0.85)
+                          dr6 (urand 0.15 0.50) (urand 0.0 0.40)
                           (urand -0.60 0.30) 0.0 0.0 1.0 (if (> (random) 0.4) 1.0 0.0)
                           (urand -0.45 0.15) aad acap vis-p bel-p
                           0.0 (urand 0.10 0.45) sim-adv surv pre-shot
                           0.0 (urand 0.15 0.75) (urand 0.35 0.90) iz it ip))
       (define ret-v (flclamp (+ 0.42 (* 0.65 pre-shot)) 0.45 0.92))
       (define hold-v (if (> pre-shot 0.45) 0.38 0.84))
+      (define inf6 (flclamp (* 1.10 mb6 (- 1.0 (* 0.80 dr6))) 0.12 0.85))
       (define y (flvector (flclamp (- 0.82 (* 0.55 cap)) 0.20 0.80)
-                          0.62 0.80 0.75 0.62 0.86
+                          0.62 0.80 0.75 inf6 0.86
                           0.04 hold-v ret-v 0.04))
       (emit! (- -6000 (quotient i 15)) rsym x y 1.35))
+
+    ;; CF-7 (800 windows): Pro-Deep 9-Matchup Timing, Solo-Trickle Restraint & Linked Multi-Prong
+    (for ([i (in-range 800)])
+      (define-values (rsym iz it ip) (race-flags i))
+      (case (modulo i 4)
+        [(0) ;; Behind Pro p50 Gate #3 / Rax #2-3 / 3rd Hatch with saturated bases & unspent mineral bank
+         (define sat (urand 0.90 1.28))
+         (define cap (urand 0.52 0.86))
+         (define mb (urand 0.52 0.96))
+         (define dr (urand 0.10 0.32))
+         (define bdiff (urand -0.55 0.05))
+         (define madd (if (= it 1.0) (urand 0.25 0.75) 0.0))
+         (define x (flvector sat cap mb (urand 0.12 0.45)
+                             dr (urand 0.08 0.30) (urand 0.0 0.35)
+                             bdiff madd 0.0 1.0 0.0
+                             (urand -0.25 0.15) 0.0 (urand 0.22 0.40)
+                             (urand -0.10 0.15) (urand -0.10 0.15)
+                             0.0 (urand 0.0 0.15) (urand -0.05 0.12) (urand 0.52 0.75) 0.0
+                             0.0 (urand 0.15 0.45) (urand 0.35 0.65) iz it ip))
+         (define y (flvector (flclamp (- 0.84 (* 0.52 cap)) 0.22 0.80)
+                             (flclamp (+ 0.55 (* 0.35 sat)) 0.68 0.94)
+                             0.65 0.68 0.92 0.68
+                             0.20 0.66 0.06 0.20))
+         (emit! (- -7000 (quotient i 16)) rsym x y 1.85)]
+        [(1) ;; Behind Pro p50 Tank / Colossus / Spire / Upgrade timing with saturated bases & gas bank
+         (define sat (urand 0.88 1.18))
+         (define cap (urand 0.56 0.90))
+         (define mb1 (urand 0.18 0.60))
+         (define dr1 (urand 0.35 0.88))
+         (define gb (urand 0.52 0.96))
+         (define aad (urand 0.20 0.75))
+         (define udiff (urand -0.65 -0.10))
+         (define x (flvector sat cap mb1 gb
+                             dr1 (urand 0.15 0.45) (urand 0.0 0.30)
+                             (urand -0.25 0.20) (if (= it 1.0) (urand 0.20 0.60) 0.0) 0.0
+                             1.0 0.0 udiff aad (urand 0.22 0.45)
+                             (urand -0.15 0.15) (urand -0.15 0.15)
+                             0.0 (urand 0.0 0.20) (urand -0.08 0.12) (urand 0.48 0.72) (urand 0.0 0.10)
+                             0.0 (urand 0.15 0.55) (urand 0.45 0.75) iz it ip))
+         (define inf1 (flclamp (* 1.10 mb1 (- 1.0 (* 0.80 dr1))) 0.12 0.82))
+         (define y (flvector (flclamp (- 0.82 (* 0.52 cap)) 0.22 0.76)
+                             0.62 0.92 0.88 inf1 0.72
+                             0.18 0.68 0.08 0.18))
+         (emit! (- -7100 (quotient i 16)) rsym x y 1.85)]
+        [(2) ;; Solo-trickle / unlinked narrow-choke uphill danger -> suppress push, hold/retreat
+         (define acap (urand 0.15 0.36))
+         (define bel-p (urand -0.58 -0.15))
+         (define pre-shot (urand 0.28 0.58))
+         (define sim-adv (urand -0.65 -0.22))
+         (define surv (urand 0.15 0.36))
+         (define mb2 (urand 0.20 0.65))
+         (define dr2 (urand 0.40 0.88))
+         (define x (flvector (urand 0.70 1.05) (urand 0.45 0.82) mb2 (urand 0.20 0.65)
+                             dr2 (urand 0.15 0.45) 0.0
+                             (urand -0.35 0.15) 0.0 0.0 1.0 0.0
+                             (urand -0.30 0.10) 0.0 acap bel-p bel-p
+                             0.0 (urand 0.10 0.40) sim-adv surv pre-shot
+                             0.0 (urand 0.15 0.55) (urand 0.35 0.75) iz it ip))
+         (define inf2 (flclamp (* 1.10 mb2 (- 1.0 (* 0.80 dr2))) 0.12 0.82))
+         (define y (flvector 0.52 0.54 0.66 0.68 inf2 0.84
+                             0.03 (if (> pre-shot 0.42) 0.34 0.78)
+                             (flclamp (+ 0.58 (* 0.55 pre-shot)) 0.74 0.94) 0.03))
+         (emit! (- -7200 (quotient i 16)) rsym x y 1.75)]
+        [else ;; Linked (>=90%) high-supply banked multiprong & sweep window
+         (define acap (urand 0.72 1.00))
+         (define bel-p (urand 0.14 0.78))
+         (define vis-p (urand 0.14 0.85))
+         (define stale (urand 0.15 0.95))
+         (define spike (if (> (random) 0.45) 1.0 0.0))
+         (define x (flvector (urand 0.74 1.25) (urand 0.78 1.12) (urand 0.45 0.96) (urand 0.35 0.96)
+                             (urand 0.40 0.85) (urand 0.10 0.45) (urand 0.0 0.70)
+                             (urand -0.15 0.80) 0.0 0.0 1.0 1.0
+                             (urand 0.0 0.75) 0.0 acap vis-p bel-p
+                             0.0 0.0 (urand 0.10 0.75) (urand 0.48 0.95) 0.0
+                             spike stale (urand 0.55 1.00) iz it ip))
+         (define y (flvector 0.20 0.78 0.55 0.82 0.72 0.78
+                             0.96 0.03 0.02 0.92))
+         (emit! (- -7300 (quotient i 16)) rsym x y (if (eq? rsym 'Zerg) 4.5 2.5))]))
+
+    ;; CF-8 (450 windows): Mineral-flow conservation on saturated high-drain low-mineral-bank states
+    ;; When active facilities already match/exceed mineral income (`dr >= 0.52`) and mineral bank
+    ;; is low (`mb <= 0.40`, zero missing addons), suppress `infra` (`<= 0.16`) so capital/tech unit
+    ;; production (e.g. Tempest/VoidRay/Corruptor/Viking) is never starved by redundant facility spam.
+    (for ([i (in-range 450)])
+      (define-values (rsym iz it ip) (race-flags i))
+      (define sat (urand 0.85 1.18))
+      (define cap (urand 0.65 1.00))
+      (define mb (urand 0.08 0.40))
+      (define gb (urand 0.25 0.95))
+      (define dr (urand 0.52 0.92))
+      (define op (urand 0.00 0.20))
+      (define t3v (if (> (random) 0.40) 1.0 0.0))
+      (define udiff (urand -0.25 1.00))
+      (define aad (urand 0.00 0.65))
+      (define acap (urand 0.08 0.36))
+      (define bel-p (urand -0.30 0.16))
+      (define vis-p (if (even? i) (urand 0.35 1.00) bel-p))
+      (define sim-adv (flclamp (+ (* 0.70 bel-p) (urand -0.08 0.08)) -0.35 0.15))
+      (define x (flvector sat cap mb gb
+                          dr op 0.0
+                          (urand -0.20 0.55) 0.0 0.0 1.0 t3v
+                          udiff aad acap vis-p bel-p
+                          0.0 (urand 0.0 0.15) sim-adv (urand 0.40 0.68) (urand 0.0 0.12)
+                          0.0 (urand 0.10 0.50) (urand 0.28 0.70) iz it ip))
+      (define y (flvector (flclamp (- 0.80 (* 0.52 cap)) 0.20 0.58)
+                          (flclamp (+ 0.28 (* 0.35 sat) (* 0.25 mb)) 0.35 0.72)
+                          (flclamp (+ 0.35 (* 0.45 gb) (* 0.35 aad)) 0.38 0.90)
+                          (flclamp (+ 0.45 (* 0.35 gb) (* 0.25 (max 0.0 (- udiff)))) 0.42 0.88)
+                          0.14
+                          0.80
+                          (flclamp (+ 0.14 (* 0.45 (max 0.0 bel-p))) 0.08 0.38)
+                          0.68
+                          (if (< bel-p -0.20) 0.32 0.14)
+                          (flclamp (+ 0.12 (* 0.25 acap)) 0.10 0.32)))
+      (emit! (- -8000 (quotient i 15)) rsym x y 3.4))
+
     (reverse out)))
 
+;; -----------------------------------------------------------------------------
+;; 3. Dataset Builders (`extract-pro-replay-dataset` & `build-multi-source-rl-dataset`)
+;; -----------------------------------------------------------------------------
+
+(define (rl-window->cortex-sample w [source-scale 1.0])
+  (cortex-sample
+   (rl-trajectory-window-replay-id w)
+   (rl-trajectory-window-race-sym w)
+   (rl-trajectory-window-x w)
+   (rl-trajectory-window-y-rl w)
+   (fl* source-scale (rl-trajectory-window-awr-weight w))))
+
+;; Backward-compatible extractor used by `tests/goal-cortex-test.rkt` (returns 6 values)
 (define (extract-pro-replay-dataset corpus-dir #:max-replays [max-replays 260])
-  (define all-files
-    (sort
-     (for/list ([f (in-list (directory-list corpus-dir))]
-                #:when (let ([s (path->string f)])
-                         (and (string-suffix? s ".SC2Replay")
-                              (not (string-contains? s "battlepoker"))
-                              (not (string-contains? s "Archon"))
-                              (not (string-contains? s "AFK"))
-                              (not (string-contains? s "Division_By_Zero")))))
-       (path->string f))
-     (lambda (a b)
-       (define pa (replay-priority-score a))
-       (define pb (replay-priority-score b))
-       (if (= pa pb) (string<? a b) (< pa pb)))))
-
-  (define parsed-replays 0)
-  (define replay-samples '())
+  (define-values (specs-ht _meta _live?) (load-pro-deep-specs))
+  (define-values (pro-tr pro-va parsed-replays _phi)
+    (extract-pro-curve-rl-windows corpus-dir specs-ht #:max-replays max-replays))
   (define race-counts (make-hasheq '((Zerg . 0) (Terran . 0) (Protoss . 0))))
+  (define rep-tr-samples
+    (for/list ([w (in-list pro-tr)])
+      (hash-update! race-counts (rl-trajectory-window-race-sym w) add1 0)
+      (rl-window->cortex-sample w 1.0)))
+  (define rep-va-samples
+    (for/list ([w (in-list pro-va)])
+      (hash-update! race-counts (rl-trajectory-window-race-sym w) add1 0)
+      (rl-window->cortex-sample w 1.0)))
+  (define cf-samples (generate-counterfactual-samples 20261202))
+  (define-values (cf-tr cf-va)
+    (partition (lambda (s) (not (= (modulo (abs (cortex-sample-replay-id s)) 5) 0)))
+               cf-samples))
+  (values (append rep-tr-samples cf-tr)
+          (append rep-va-samples cf-va)
+          parsed-replays
+          (+ (length rep-tr-samples) (length rep-va-samples))
+          (length cf-samples)
+          race-counts))
 
-  (for ([fname (in-list all-files)]
-        #:break (>= parsed-replays max-replays))
-    (define full-path (build-path corpus-dir fname))
-    (when (lotv-header-ok? full-path)
-      (define ws (parse-single-replay-windows full-path parsed-replays))
-      (when (and ws (pair? ws))
-        (set! parsed-replays (add1 parsed-replays))
-        (for ([s (in-list ws)])
-          (hash-update! race-counts (cortex-sample-race-sym s) add1 0))
-        (set! replay-samples (append ws replay-samples)))))
+;; Full Wave 28 Multi-Source Offline RL Dataset Builder:
+;; Combines Pro-Corpus AWR trajectories + Pro-Deep quantiles + 68 Mothman live AI Arena
+;; offline RL replays + CF-1..CF-7 counterfactuals + 295 Tactical Arena PG scenarios!
+(define (build-multi-source-rl-dataset
+         #:pro-corpus-dir [pro-corpus-dir "/home/sjaconette/repos/mothman-sc2-bot/replays/pro_corpus"]
+         #:pro-deep-path [pro-deep-path "/tmp/mothman_v2_media/pro_deep_v2.json"]
+         #:prod-replays-dir [prod-replays-dir "/tmp/prod_replays_dec04"]
+         #:scenarios-path [scenarios-path "/home/sjaconette/repos/mothman-sc2-bot/tools/arena-scenarios.json"]
+         #:empirical-arena-path [empirical-arena-path "/tmp/mothman_v2_media/w27_tactics_arena_core.json"]
+         #:max-pro-replays [max-pro-replays 260])
+  (define-values (specs-ht _meta _live?) (load-pro-deep-specs pro-deep-path))
+  (define-values (pro-tr pro-va n-pro-reps phi)
+    (extract-pro-curve-rl-windows pro-corpus-dir specs-ht #:max-replays max-pro-replays))
+  (define-values (mm-all mm-tr mm-va n-mm-reps mm-w mm-l mm-d)
+    (extract-mothman-arena-rl-windows prod-replays-dir specs-ht phi))
+
+  (define race-counts (make-hasheq '((Zerg . 0) (Terran . 0) (Protoss . 0))))
+  (for ([w (in-list (append pro-tr pro-va mm-all))])
+    (hash-update! race-counts (rl-trajectory-window-race-sym w) add1 0))
+
+  (define pro-tr-s (map (lambda (w) (rl-window->cortex-sample w 1.0)) pro-tr))
+  (define pro-va-s (map (lambda (w) (rl-window->cortex-sample w 1.0)) pro-va))
+  (define mm-tr-s  (map (lambda (w) (rl-window->cortex-sample w 1.25)) mm-tr))
+  (define mm-va-s  (map (lambda (w) (rl-window->cortex-sample w 1.25)) mm-va))
 
   (define cf-samples (generate-counterfactual-samples 20261202))
-  (define all-samples (append (reverse replay-samples) cf-samples))
-
-  ;; Deterministic 80% train / 20% held-out validation split BY REPLAY / GROUP ID
-  (define-values (train-set val-set)
+  (define-values (cf-tr cf-va)
     (partition (lambda (s) (not (= (modulo (abs (cortex-sample-replay-id s)) 5) 0)))
-               all-samples))
-  (values train-set val-set parsed-replays (length replay-samples) (length cf-samples) race-counts))
+               cf-samples))
+
+  (define all-pg-scens
+    (build-tactical-arena-pg-scenarios
+     #:scenarios-path scenarios-path
+     #:empirical-path empirical-arena-path))
+  (define-values (pg-tr-arena pg-va)
+    (partition (lambda (sc) (not (= (modulo (tactical-pg-scenario-idx sc) 5) 0)))
+               all-pg-scens))
+
+  ;; Augment PG training scenarios with 36 Maxed-Supply Remax-Bank Siege-Breaker physics rollouts
+  ;; (since micro-only Arena duels start at 0 bank `mb=0.02`, teaching the PG head that at >=165
+  ;; supply with a large remax bank `mb>=0.55`, passive turtling `hold` incurs negative return).
+  (define siege-breaker-pg-cf
+    (for/list ([i (in-range 36)])
+      (define rsym (case (modulo i 3) [(0) 'Zerg] [(1) 'Terran] [else 'Protoss]))
+      (define iz (if (eq? rsym 'Zerg) 1.0 0.0))
+      (define it (if (eq? rsym 'Terran) 1.0 0.0))
+      (define ip (if (eq? rsym 'Protoss) 1.0 0.0))
+      (define frac (/ (->fl i) 35.0))
+      (define sat (+ 0.76 (* 0.36 frac)))
+      (define cap (+ 0.82 (* 0.26 frac)))
+      (define mb  (+ 0.58 (* 0.38 frac)))
+      (define gb  (+ 0.45 (* 0.50 frac)))
+      (define acap (+ 0.78 (* 0.20 frac)))
+      (define bel-p (+ 0.05 (* 0.38 frac)))
+      (define x (flvector sat cap mb gb 0.45 0.25 0.0 0.0 0.0 0.0 1.0 1.0
+                          0.0 0.0 acap bel-p bel-p 0.0 0.0
+                          (+ 0.08 (* 0.22 frac)) (+ 0.48 (* 0.20 frac)) 0.0
+                          (if (even? i) 0.0 1.0) 0.25 (+ 0.75 (* 0.25 frac))
+                          iz it ip))
+      (define rvec (flvector 0.88 -0.68 -0.78 0.74))
+      (define rmean 0.04)
+      (define avec (flvector (- 0.88 rmean) (- -0.68 rmean) (- -0.78 rmean) (- 0.74 rmean)))
+      (tactical-pg-scenario (+ 10000 i) (format "cf-maxed-siege-breaker-~a" i)
+                            #f "combat" "siege-breaker" "open" rsym 'Terran
+                            x rvec avec 0 0.88 -0.78 1200.0 0.0 1200.0 #f
+                            0.85)))
+  (define pg-tr (append pg-tr-arena siege-breaker-pg-cf))
+
+  (values (append pro-tr-s mm-tr-s cf-tr)
+          (append pro-va-s mm-va-s cf-va)
+          pg-tr
+          pg-va
+          all-pg-scens
+          mm-all
+          (hash 'pro_replays n-pro-reps
+                'pro_windows (+ (length pro-tr) (length pro-va))
+                'mothman_replays n-mm-reps
+                'mothman_wins mm-w
+                'mothman_losses mm-l
+                'mothman_draws mm-d
+                'mothman_windows (length mm-all)
+                'cf_windows (length cf-samples)
+                'pg_scenarios_all (length all-pg-scens)
+                'pg_scenarios_fast_core (count tactical-pg-scenario-fast-core? all-pg-scens)
+                'race_counts race-counts)))
 
 ;; -----------------------------------------------------------------------------
-;; 4. Adam + L2 Residual MLP Optimizer (Preserving Fixed Physical Prior)
+;; 4. Joint AWR-BCE + Entropy-Regularized Policy-Gradient (`L_SAC-PG`) Optimizer
 ;; -----------------------------------------------------------------------------
 
 (define (make-init-residual-weights [seed 424242])
@@ -1378,7 +803,6 @@
      (make-flvector H1-DIM 0.0)
      (rand-flvec (* H2-DIM H1-DIM) 0.08)
      (make-flvector H2-DIM 0.0)
-     ;; Start output residual layer near zero so optimization begins strictly at the prior!
      (rand-flvec (* HEAD-DIM H2-DIM) 0.01)
      (make-flvector HEAD-DIM 0.0))))
 
@@ -1420,10 +844,14 @@
     (flvector-set! v i 0.0)))
 
 (define (train-goal-cortex-weights train-samples val-samples
-                                   #:epochs [epochs 45]
+                                   #:pg-train-scenarios [pg-train-scenarios '()]
+                                   #:pg-val-scenarios [pg-val-scenarios '()]
+                                   #:pg-weight [pg-weight 0.75]
+                                   #:pg-entropy-alpha [pg-entropy-alpha 0.06]
+                                   #:epochs [epochs 48]
                                    #:batch-size [batch-size 64]
                                    #:lr [base-lr 0.0025]
-                                   #:l2 [l2-decay 0.0022]
+                                   #:l2 [l2-decay 0.0020]
                                    #:verbose? [verbose? #t])
   (define zero-cw
     (cortex-weights GOAL-PRIOR-W GOAL-PRIOR-B
@@ -1435,14 +863,17 @@
                     (make-flvector HEAD-DIM 0.0)))
   (define prior-train-loss (dataset-bce-loss zero-cw train-samples))
   (define prior-val-loss (dataset-bce-loss zero-cw val-samples))
+  (define prior-pg-val-loss (dataset-tactical-pg-loss zero-cw pg-val-scenarios))
   (when verbose?
-    (printf "[TRAIN] Prior-only BCE loss: train=~a  held-out-val=~a\n"
+    (printf "[TRAIN] Prior-only: train_awr_bce=~a  val_awr_bce=~a  val_pg_loss=~a\n"
             (~r prior-train-loss #:precision '(= 5))
-            (~r prior-val-loss #:precision '(= 5))))
+            (~r prior-val-loss #:precision '(= 5))
+            (~r prior-pg-val-loss #:precision '(= 5))))
 
-  (define cw (make-init-residual-weights 20261202))
+  (define cw (make-init-residual-weights 20261204))
   (define best-cw (clone-weights cw))
-  (define best-val-loss prior-val-loss)
+  (define best-val-bce prior-val-loss)
+  (define best-joint-obj (+ prior-val-loss (* 0.25 prior-pg-val-loss)))
 
   (define gw1 (make-flvector (* H1-DIM FEAT-DIM) 0.0))
   (define gb1 (make-flvector H1-DIM 0.0))
@@ -1472,6 +903,64 @@
   (define dh2 (make-flvector H2-DIM 0.0))
   (define dz2 (make-flvector H2-DIM 0.0))
   (define dh1 (make-flvector H1-DIM 0.0))
+  (define z-tac (make-flvector 4 0.0))
+  (define pi-tac (make-flvector 4 0.0))
+  (define tilde-a (make-flvector 4 0.0))
+
+  ;; Shared helper: backpropagate output logit gradient `dz` into `gw3..gb1`
+  (define (backprop-dz! x w1 w2 w3)
+    (for ([k (in-range HEAD-DIM)])
+      (define gzk (flvector-ref dz k))
+      (when (fl> (abs gzk) 1e-15)
+        (flvector-set! gb3 k (fl+ (flvector-ref gb3 k) gzk))
+        (define rrow (fx* k H2-DIM))
+        (for ([j (in-range H2-DIM)])
+          (define idx (fx+ rrow j))
+          (flvector-set! gw3 idx (fl+ (flvector-ref gw3 idx)
+                                      (fl* gzk (flvector-ref h2 j)))))))
+    (for ([j (in-range H2-DIM)])
+      (define s-dh2
+        (for/fold ([acc 0.0]) ([k (in-range HEAD-DIM)])
+          (fl+ acc (fl* (flvector-ref dz k)
+                        (flvector-ref w3 (fx+ (fx* k H2-DIM) j))))))
+      (flvector-set! dh2 j s-dh2)
+      (define g-z2 (fl* s-dh2 (flgelu-grad (flvector-ref z2 j))))
+      (flvector-set! dz2 j g-z2)
+      (flvector-set! gb2 j (fl+ (flvector-ref gb2 j) g-z2))
+      (define row (fx* j H1-DIM))
+      (for ([m-idx (in-range H1-DIM)])
+        (define widx (fx+ row m-idx))
+        (flvector-set! gw2 widx (fl+ (flvector-ref gw2 widx)
+                                     (fl* g-z2 (flvector-ref h1 m-idx))))))
+    (for ([m-idx (in-range H1-DIM)])
+      (define s-dh1
+        (for/fold ([acc 0.0]) ([j (in-range H2-DIM)])
+          (fl+ acc (fl* (flvector-ref dz2 j)
+                        (flvector-ref w2 (fx+ (fx* j H1-DIM) m-idx))))))
+      (flvector-set! dh1 m-idx s-dh1)
+      (define g-z1 (fl* s-dh1 (flgelu-grad (flvector-ref z1 m-idx))))
+      (flvector-set! gb1 m-idx (fl+ (flvector-ref gb1 m-idx) g-z1))
+      (define row (fx* m-idx FEAT-DIM))
+      (for ([f (in-range FEAT-DIM)])
+        (define widx (fx+ row f))
+        (flvector-set! gw1 widx (fl+ (flvector-ref gw1 widx)
+                                     (fl* g-z1 (flvector-ref x f)))))))
+
+  (define (forward-hidden! x w1 b1 w2 b2)
+    (for ([i (in-range H1-DIM)])
+      (define row (fx* i FEAT-DIM))
+      (define u
+        (for/fold ([acc (flvector-ref b1 i)]) ([j (in-range FEAT-DIM)])
+          (fl+ acc (fl* (flvector-ref w1 (fx+ row j)) (flvector-ref x j)))))
+      (flvector-set! z1 i u)
+      (flvector-set! h1 i (flgelu u)))
+    (for ([i (in-range H2-DIM)])
+      (define row (fx* i H1-DIM))
+      (define u
+        (for/fold ([acc (flvector-ref b2 i)]) ([j (in-range H1-DIM)])
+          (fl+ acc (fl* (flvector-ref w2 (fx+ row j)) (flvector-ref h1 j)))))
+      (flvector-set! z2 i u)
+      (flvector-set! h2 i (flgelu u))))
 
   (define prng (make-pseudo-random-generator))
   (parameterize ([current-pseudo-random-generator prng])
@@ -1480,6 +969,7 @@
     (define n-train (vector-length train-vec))
     (define idx-vec (for/vector ([i (in-range n-train)]) i))
     (define step 0)
+    (define batch-counter 0)
 
     (for ([ep (in-range 1 (add1 epochs))])
       ;; Fisher-Yates shuffle
@@ -1510,77 +1000,26 @@
           (zero-flvec! gw3) (zero-flvec! gb3)
           (define batch-wsum 0.0)
 
+          ;; 1. AWR-Weighted Multi-Source BCE Minibatch
           (for ([bi (in-range start end)])
             (define s (vector-ref train-vec (vector-ref idx-vec bi)))
             (define x (cortex-sample-x s))
             (define t (cortex-sample-y s))
             (define sw (cortex-sample-weight s))
             (set! batch-wsum (fl+ batch-wsum sw))
-
-            ;; Forward pass
-            (for ([i (in-range H1-DIM)])
-              (define row (* i FEAT-DIM))
-              (define u
-                (for/fold ([acc (flvector-ref b1 i)]) ([j (in-range FEAT-DIM)])
-                  (fl+ acc (fl* (flvector-ref w1 (+ row j)) (flvector-ref x j)))))
-              (flvector-set! z1 i u)
-              (flvector-set! h1 i (flgelu u)))
-
-            (for ([i (in-range H2-DIM)])
-              (define row (* i H1-DIM))
-              (define u
-                (for/fold ([acc (flvector-ref b2 i)]) ([j (in-range H1-DIM)])
-                  (fl+ acc (fl* (flvector-ref w2 (+ row j)) (flvector-ref h1 j)))))
-              (flvector-set! z2 i u)
-              (flvector-set! h2 i (flgelu u)))
-
+            (forward-hidden! x w1 b1 w2 b2)
             (for ([k (in-range HEAD-DIM)])
-              (define prow (* k FEAT-DIM))
-              (define rrow (* k H2-DIM))
+              (define prow (fx* k FEAT-DIM))
+              (define rrow (fx* k H2-DIM))
               (define pz
                 (for/fold ([acc (flvector-ref bp k)]) ([j (in-range FEAT-DIM)])
-                  (fl+ acc (fl* (flvector-ref wp (+ prow j)) (flvector-ref x j)))))
+                  (fl+ acc (fl* (flvector-ref wp (fx+ prow j)) (flvector-ref x j)))))
               (define rz
                 (for/fold ([acc (flvector-ref b3 k)]) ([j (in-range H2-DIM)])
-                  (fl+ acc (fl* (flvector-ref w3 (+ rrow j)) (flvector-ref h2 j)))))
+                  (fl+ acc (fl* (flvector-ref w3 (fx+ rrow j)) (flvector-ref h2 j)))))
               (define yk (flsigmoid (fl+ pz rz)))
-              (define gzk (fl* sw (fl/ (fl- yk (flvector-ref t k)) 10.0)))
-              (flvector-set! dz k gzk)
-              (flvector-set! gb3 k (fl+ (flvector-ref gb3 k) gzk))
-              (for ([j (in-range H2-DIM)])
-                (define idx (+ rrow j))
-                (flvector-set! gw3 idx (fl+ (flvector-ref gw3 idx)
-                                            (fl* gzk (flvector-ref h2 j))))))
-
-            ;; Backprop into h2 -> z2 -> W2, b2 -> h1 -> z1 -> W1, b1
-            (for ([j (in-range H2-DIM)])
-              (define s-dh2
-                (for/fold ([acc 0.0]) ([k (in-range HEAD-DIM)])
-                  (fl+ acc (fl* (flvector-ref dz k)
-                                (flvector-ref w3 (+ (* k H2-DIM) j))))))
-              (flvector-set! dh2 j s-dh2)
-              (define g-z2 (fl* s-dh2 (flgelu-grad (flvector-ref z2 j))))
-              (flvector-set! dz2 j g-z2)
-              (flvector-set! gb2 j (fl+ (flvector-ref gb2 j) g-z2))
-              (define row (* j H1-DIM))
-              (for ([m-idx (in-range H1-DIM)])
-                (define widx (+ row m-idx))
-                (flvector-set! gw2 widx (fl+ (flvector-ref gw2 widx)
-                                             (fl* g-z2 (flvector-ref h1 m-idx))))))
-
-            (for ([m-idx (in-range H1-DIM)])
-              (define s-dh1
-                (for/fold ([acc 0.0]) ([j (in-range H2-DIM)])
-                  (fl+ acc (fl* (flvector-ref dz2 j)
-                                (flvector-ref w2 (+ (* j H1-DIM) m-idx))))))
-              (flvector-set! dh1 m-idx s-dh1)
-              (define g-z1 (fl* s-dh1 (flgelu-grad (flvector-ref z1 m-idx))))
-              (flvector-set! gb1 m-idx (fl+ (flvector-ref gb1 m-idx) g-z1))
-              (define row (* m-idx FEAT-DIM))
-              (for ([f (in-range FEAT-DIM)])
-                (define widx (+ row f))
-                (flvector-set! gw1 widx (fl+ (flvector-ref gw1 widx)
-                                             (fl* g-z1 (flvector-ref x f)))))))
+              (flvector-set! dz k (fl* sw (fl/ (fl- yk (flvector-ref t k)) 10.0))))
+            (backprop-dz! x w1 w2 w3))
 
           (define inv-bw (if (fl> batch-wsum 1e-9) (fl/ 1.0 batch-wsum) 1.0))
           (for ([v (in-list (list gw1 gb1 gw2 gb2 gw3 gb3))])
@@ -1594,23 +1033,94 @@
           (adam-step! b2 gb2 mb2 vb2 step lr (* 0.2 l2-decay) 0.9 0.999 1e-8)
           (adam-step! w3 gw3 mw3 vw3 step lr (* 0.85 l2-decay) 0.9 0.999 1e-8)
           (adam-step! b3 gb3 mb3 vb3 step lr (* 0.2 l2-decay) 0.9 0.999 1e-8)
+
+          ;; 2. Interleaved Analytical Tactical Policy-Gradient Step (`L_SAC-PG`)
+          (set! batch-counter (add1 batch-counter))
+          (when (and (pair? pg-train-scenarios) (= (modulo batch-counter 8) 0))
+            (zero-flvec! gw1) (zero-flvec! gb1)
+            (zero-flvec! gw2) (zero-flvec! gb2)
+            (zero-flvec! gw3) (zero-flvec! gb3)
+            (define pg-wsum 0.0)
+            (for ([sc (in-list pg-train-scenarios)])
+              (define x (tactical-pg-scenario-x sc))
+              (define avec (tactical-pg-scenario-adv-vec sc))
+              (define sw (tactical-pg-scenario-weight sc))
+              (set! pg-wsum (fl+ pg-wsum sw))
+              (forward-hidden! x w1 b1 w2 b2)
+              (for ([k (in-range 6)]) (flvector-set! dz k 0.0))
+              (for ([m (in-range 4)])
+                (define k (fx+ 6 m))
+                (define prow (fx* k FEAT-DIM))
+                (define rrow (fx* k H2-DIM))
+                (define pz
+                  (for/fold ([acc (flvector-ref bp k)]) ([j (in-range FEAT-DIM)])
+                    (fl+ acc (fl* (flvector-ref wp (fx+ prow j)) (flvector-ref x j)))))
+                (define rz
+                  (for/fold ([acc (flvector-ref b3 k)]) ([j (in-range H2-DIM)])
+                    (fl+ acc (fl* (flvector-ref w3 (fx+ rrow j)) (flvector-ref h2 j)))))
+                (flvector-set! z-tac m (fl+ pz rz)))
+              (define zmax
+                (flmax (flmax (flvector-ref z-tac 0) (flvector-ref z-tac 1))
+                       (flmax (flvector-ref z-tac 2) (flvector-ref z-tac 3))))
+              (define esum 0.0)
+              (for ([m (in-range 4)])
+                (define em (flexp (flclamp (fl- (flvector-ref z-tac m) zmax) -40.0 0.0)))
+                (flvector-set! pi-tac m em)
+                (set! esum (fl+ esum em)))
+              (define bar-ta 0.0)
+              (for ([m (in-range 4)])
+                (define pm (fl/ (flvector-ref pi-tac m) (flmax 1e-12 esum)))
+                (flvector-set! pi-tac m pm)
+                (define tam
+                  (fl- (flvector-ref avec m)
+                       (fl* pg-entropy-alpha (fllog (flmax 1e-6 pm)))))
+                (flvector-set! tilde-a m tam)
+                (set! bar-ta (fl+ bar-ta (fl* pm tam))))
+              ;; Exact gradient of L_SAC-PG w.r.t. logit z_{6+m}:
+              ;; dL/dz_{6+m} = -pg_weight * sw * pi_m * (tilde_A_m - bar_tilde_A) / 4.0
+              (for ([m (in-range 4)])
+                (define pm (flvector-ref pi-tac m))
+                (define g-pg
+                  (fl* -0.25 (fl* pg-weight (fl* sw (fl* pm (fl- (flvector-ref tilde-a m) bar-ta))))))
+                (flvector-set! dz (fx+ 6 m) g-pg))
+              (backprop-dz! x w1 w2 w3))
+
+            (define inv-pgw (if (fl> pg-wsum 1e-9) (fl/ 1.0 pg-wsum) 1.0))
+            (for ([v (in-list (list gw1 gb1 gw2 gb2 gw3 gb3))])
+              (for ([i (in-range (flvector-length v))])
+                (flvector-set! v i (fl* inv-pgw (flvector-ref v i)))))
+            (set! step (add1 step))
+            (define pg-lr (* 0.65 lr))
+            (adam-step! w1 gw1 mw1 vw1 step pg-lr l2-decay 0.9 0.999 1e-8)
+            (adam-step! b1 gb1 mb1 vb1 step pg-lr (* 0.2 l2-decay) 0.9 0.999 1e-8)
+            (adam-step! w2 gw2 mw2 vw2 step pg-lr l2-decay 0.9 0.999 1e-8)
+            (adam-step! b2 gb2 mb2 vb2 step pg-lr (* 0.2 l2-decay) 0.9 0.999 1e-8)
+            (adam-step! w3 gw3 mw3 vw3 step pg-lr (* 0.85 l2-decay) 0.9 0.999 1e-8)
+            (adam-step! b3 gb3 mb3 vb3 step pg-lr (* 0.2 l2-decay) 0.9 0.999 1e-8))
+
           (bloop end)))
 
       (when (or (= ep 1) (= (modulo ep 5) 0) (= ep epochs))
         (define vloss (dataset-bce-loss cw val-samples))
-        (when (< vloss best-val-loss)
-          (set! best-val-loss vloss)
+        (define vpg   (dataset-tactical-pg-loss cw pg-val-scenarios))
+        (define jobj  (+ vloss (* 0.25 vpg)))
+        (when (< jobj best-joint-obj)
+          (set! best-joint-obj jobj)
+          (set! best-val-bce vloss)
           (set! best-cw (clone-weights cw)))
         (when verbose?
           (define tloss (dataset-bce-loss cw train-samples))
-          (printf "[TRAIN] epoch ~a/~a  lr=~a  train_bce=~a  val_bce=~a  best_val=~a\n"
+          (define tpg   (dataset-tactical-pg-loss cw pg-train-scenarios))
+          (printf "[TRAIN] ep ~a/~a  lr=~a  tr_bce=~a  val_bce=~a  tr_pg=~a  val_pg=~a  best_obj=~a\n"
                   (~r ep #:min-width 2) epochs
                   (~r lr #:precision '(= 5))
                   (~r tloss #:precision '(= 5))
                   (~r vloss #:precision '(= 5))
-                  (~r best-val-loss #:precision '(= 5)))))))
+                  (~r tpg #:precision '(= 5))
+                  (~r vpg #:precision '(= 5))
+                  (~r best-joint-obj #:precision '(= 5)))))))
 
-  (values best-cw prior-val-loss best-val-loss))
+  (values best-cw prior-val-loss best-val-bce))
 
 ;; -----------------------------------------------------------------------------
 ;; 5. Emit Trained Flvector Literals to `lib/neural/goal-cortex-weights.rkt`
@@ -1679,9 +1189,10 @@
 
 (module+ main
   (define max-replays 260)
-  (define epochs 45)
+  (define epochs 48)
   (define lr 0.0025)
-  (define l2 0.0022)
+  (define l2 0.0020)
+  (define pg-weight 0.75)
   (define eval-only? #f)
   (define corpus-dir "/home/sjaconette/repos/mothman-sc2-bot/replays/pro_corpus")
   (define weights-out "/home/sjaconette/repos/mothman-sc2-bot/lib/neural/goal-cortex-weights.rkt")
@@ -1689,42 +1200,81 @@
   (command-line
    #:program "train-goal-cortex"
    #:once-each
-   [("--max-replays") n "Max clean LotV replays to parse" (set! max-replays (string->number n))]
+   [("--max-replays") n "Max clean LotV Pro replays to parse" (set! max-replays (string->number n))]
    [("--epochs") e "Training epochs" (set! epochs (string->number e))]
    [("--lr") l "Base Adam learning rate" (set! lr (string->number l))]
    [("--l2") d "L2 weight decay on residual MLP" (set! l2 (string->number d))]
+   [("--pg-weight") pw "Tactical Policy-Gradient weight" (set! pg-weight (string->number pw))]
    [("--eval-only") "Evaluate without writing weights" (set! eval-only? #t)])
 
   (define t0 (current-inexact-monotonic-milliseconds))
-  (define-values (train-set val-set n-reps n-rep-win n-cf-win race-counts)
-    (extract-pro-replay-dataset corpus-dir #:max-replays max-replays))
+  (define-values (train-set val-set pg-tr pg-va all-pg mm-all ds-meta)
+    (build-multi-source-rl-dataset #:pro-corpus-dir corpus-dir #:max-pro-replays max-replays))
   (define dt-extract (/ (- (current-inexact-monotonic-milliseconds) t0) 1000.0))
-  (printf "[DATA] Parsed ~a clean LotV 1v1 replays in ~as\n"
-          n-reps (~r dt-extract #:precision '(= 2)))
-  (printf "[DATA] Replay windows=~a (Z=~a T=~a P=~a) + Counterfactual windows=~a -> Total=~a (train=~a, val=~a)\n"
-          n-rep-win
-          (hash-ref race-counts 'Zerg 0)
-          (hash-ref race-counts 'Terran 0)
-          (hash-ref race-counts 'Protoss 0)
-          n-cf-win
-          (+ n-rep-win n-cf-win)
-          (length train-set)
-          (length val-set))
+  (define rc (hash-ref ds-meta 'race_counts))
+  (printf "[RL-DATA] Extracted in ~as: Pro=~a reps (~a win) + Mothman=~a reps (~aW-~aL-~aD, ~a win) + CF=~a win + ArenaPG=~a scens (~a fast_core)\n"
+          (~r dt-extract #:precision '(= 2))
+          (hash-ref ds-meta 'pro_replays)
+          (hash-ref ds-meta 'pro_windows)
+          (hash-ref ds-meta 'mothman_replays)
+          (hash-ref ds-meta 'mothman_wins)
+          (hash-ref ds-meta 'mothman_losses)
+          (hash-ref ds-meta 'mothman_draws)
+          (hash-ref ds-meta 'mothman_windows)
+          (hash-ref ds-meta 'cf_windows)
+          (hash-ref ds-meta 'pg_scenarios_all)
+          (hash-ref ds-meta 'pg_scenarios_fast_core))
+  (printf "[RL-DATA] Total AWR windows=~a (train=~a, val=~a | Z=~a T=~a P=~a) | PG scenarios train=~a val=~a\n"
+          (+ (length train-set) (length val-set))
+          (length train-set) (length val-set)
+          (hash-ref rc 'Zerg 0) (hash-ref rc 'Terran 0) (hash-ref rc 'Protoss 0)
+          (length pg-tr) (length pg-va))
 
   (define-values (best-cw prior-val-loss best-val-loss)
     (train-goal-cortex-weights train-set val-set
-                               #:epochs epochs #:lr lr #:l2 l2 #:verbose? #t))
+                               #:pg-train-scenarios pg-tr
+                               #:pg-val-scenarios pg-va
+                               #:pg-weight pg-weight
+                               #:epochs epochs
+                               #:lr lr
+                               #:l2 l2
+                               #:verbose? #t))
+
+  (define prior-mdl (make-prior-only-rl-model))
+  (define trained-mdl (cortex-weights->rl-model best-cw "w28_rl_trained"))
+  (define fc-115 (filter tactical-pg-scenario-fast-core? all-pg))
+  (define tac-p (evaluate-tactical-pg-metrics prior-mdl fc-115))
+  (define tac-t (evaluate-tactical-pg-metrics trained-mdl fc-115))
+  (define ope-p (evaluate-mothman-offline-rl-metrics prior-mdl mm-all))
+  (define ope-t (evaluate-mothman-offline-rl-metrics trained-mdl mm-all))
   (define rel-imp (* 100.0 (/ (- prior-val-loss best-val-loss) (max 1e-9 prior-val-loss))))
-  (printf "[RESULT] Held-out BCE improved: ~a -> ~a (-~a%)\n"
+
+  (printf "[RESULT] Held-out AWR BCE: ~a -> ~a (-~a%)\n"
           (~r prior-val-loss #:precision '(= 5))
           (~r best-val-loss #:precision '(= 5))
           (~r rel-imp #:precision '(= 2)))
+  (printf "[RESULT] Tactical-115 E[R]: ~a -> ~a | L_PG: ~a -> ~a | Top-1: ~a% -> ~a%\n"
+          (hash-ref tac-p 'expected_return)
+          (hash-ref tac-t 'expected_return)
+          (hash-ref tac-p 'pg_loss)
+          (hash-ref tac-t 'pg_loss)
+          (hash-ref tac-p 'top1_optimal_action_pct)
+          (hash-ref tac-t 'top1_optimal_action_pct))
+  (printf "[RESULT] Mothman-68 Doubly-Robust J_DR: ~a -> ~a (Delta_J_vs_prior=~a, Delta_J_vs_beh=~a)\n"
+          (hash-ref ope-p 'j_dr_policy)
+          (hash-ref ope-t 'j_dr_policy)
+          (~r (- (hash-ref ope-t 'j_dr_policy) (hash-ref ope-p 'j_dr_policy)) #:precision '(= 5))
+          (hash-ref ope-t 'delta_j_vs_behavior))
 
   (unless eval-only?
     (define summary
-      (format "replays=~a windows=~a prior_val_bce=~a trained_val_bce=~a"
-              n-reps (+ n-rep-win n-cf-win)
+      (format "pro_reps=~a mm_reps=~a pg_scens=~a awr_val_bce=~a->~a tac115_er=~a->~a"
+              (hash-ref ds-meta 'pro_replays)
+              (hash-ref ds-meta 'mothman_replays)
+              (hash-ref ds-meta 'pg_scenarios_fast_core)
               (~r prior-val-loss #:precision '(= 5))
-              (~r best-val-loss #:precision '(= 5))))
+              (~r best-val-loss #:precision '(= 5))
+              (hash-ref tac-p 'expected_return)
+              (hash-ref tac-t 'expected_return)))
     (write-goal-cortex-weights-file! weights-out best-cw summary)
-    (printf "[WRITE] Emitted trained weights to ~a\n" weights-out)))
+    (printf "[WRITE] Emitted Wave 28 Offline-RL trained weights to ~a\n" weights-out)))

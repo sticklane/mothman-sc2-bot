@@ -1,6 +1,7 @@
 #lang racket/base
 
-(require racket/flonum
+(require racket/fixnum
+         racket/flonum
          racket/math
          racket/format
          "goal-cortex-weights.rkt")
@@ -16,6 +17,8 @@
          goal-larva-worker-fraction
          goal-tactical-drive
          goal-tactical-risk-weight
+         goal-tactical-policy-probs
+         goal-tactical-expected-return
          format-goal-activations-line)
 
 (define GOAL-FEATURE-DIM 28) ; governor-param: 28 normalized macro + tactical input features
@@ -426,48 +429,48 @@
    (flclamp (->fl (goal-features-is-protoss gf)) 0.0 1.0)))
 
 ;; Forward pass: y = sigmoid(W_prior * x + b_prior + W3 * gelu(W2 * gelu(W1 * x + b1) + b2) + b3)
-;; Architecture: 28 -> 32 -> 32 -> 10 pure flvector operations.
+;; Architecture: 28 -> 32 -> 32 -> 10 pure fixnum + flvector operations (< 0.01 ms/call).
 (define (evaluate-goal-cortex-flvec x-in)
   (define x (if (flvector? x-in) x-in (goal-features->flvector x-in)))
   (define h1 (make-flvector GOAL-HIDDEN1-DIM 0.0))
   (let loop-i ([i 0] [row 0])
-    (when (< i GOAL-HIDDEN1-DIM)
+    (when (fx< i GOAL-HIDDEN1-DIM)
       (let loop-j ([j 0] [acc (flvector-ref GOAL-B1 i)])
-        (if (< j GOAL-FEATURE-DIM)
-            (loop-j (add1 j)
-                    (fl+ acc (fl* (flvector-ref GOAL-W1 (+ row j))
+        (if (fx< j GOAL-FEATURE-DIM)
+            (loop-j (fx+ j 1)
+                    (fl+ acc (fl* (flvector-ref GOAL-W1 (fx+ row j))
                                   (flvector-ref x j))))
             (flvector-set! h1 i (flgelu acc))))
-      (loop-i (add1 i) (+ row GOAL-FEATURE-DIM))))
+      (loop-i (fx+ i 1) (fx+ row GOAL-FEATURE-DIM))))
   (define h2 (make-flvector GOAL-HIDDEN2-DIM 0.0))
   (let loop-i ([i 0] [row 0])
-    (when (< i GOAL-HIDDEN2-DIM)
+    (when (fx< i GOAL-HIDDEN2-DIM)
       (let loop-j ([j 0] [acc (flvector-ref GOAL-B2 i)])
-        (if (< j GOAL-HIDDEN1-DIM)
-            (loop-j (add1 j)
-                    (fl+ acc (fl* (flvector-ref GOAL-W2 (+ row j))
+        (if (fx< j GOAL-HIDDEN1-DIM)
+            (loop-j (fx+ j 1)
+                    (fl+ acc (fl* (flvector-ref GOAL-W2 (fx+ row j))
                                   (flvector-ref h1 j))))
             (flvector-set! h2 i (flgelu acc))))
-      (loop-i (add1 i) (+ row GOAL-HIDDEN1-DIM))))
+      (loop-i (fx+ i 1) (fx+ row GOAL-HIDDEN1-DIM))))
   (define out (make-flvector GOAL-HEAD-DIM 0.0))
   (let loop-k ([k 0] [p-row 0] [r-row 0])
-    (when (< k GOAL-HEAD-DIM)
+    (when (fx< k GOAL-HEAD-DIM)
       (define prior-z
         (let loop-j ([j 0] [acc (flvector-ref GOAL-B-PRIOR k)])
-          (if (< j GOAL-FEATURE-DIM)
-              (loop-j (add1 j)
-                      (fl+ acc (fl* (flvector-ref GOAL-W-PRIOR (+ p-row j))
+          (if (fx< j GOAL-FEATURE-DIM)
+              (loop-j (fx+ j 1)
+                      (fl+ acc (fl* (flvector-ref GOAL-W-PRIOR (fx+ p-row j))
                                     (flvector-ref x j))))
               acc)))
       (define res-z
         (let loop-j ([j 0] [acc (flvector-ref GOAL-B3 k)])
-          (if (< j GOAL-HIDDEN2-DIM)
-              (loop-j (add1 j)
-                      (fl+ acc (fl* (flvector-ref GOAL-W3 (+ r-row j))
+          (if (fx< j GOAL-HIDDEN2-DIM)
+              (loop-j (fx+ j 1)
+                      (fl+ acc (fl* (flvector-ref GOAL-W3 (fx+ r-row j))
                                     (flvector-ref h2 j))))
               acc)))
       (flvector-set! out k (flsigmoid (fl+ prior-z res-z)))
-      (loop-k (add1 k) (+ p-row GOAL-FEATURE-DIM) (+ r-row GOAL-HIDDEN2-DIM))))
+      (loop-k (fx+ k 1) (fx+ p-row GOAL-FEATURE-DIM) (fx+ r-row GOAL-HIDDEN2-DIM))))
   out)
 
 (define (evaluate-goal-cortex feats)
@@ -523,6 +526,52 @@
 (define (goal-tactical-risk-weight acts-or-drive)
   (define d (goal-tactical-drive acts-or-drive))
   (flclamp (fl- 0.85 (fl* 0.70 d)) 0.10 1.0)) ; governor-param: smooth linear neural risk-aversion schedule
+
+;; Exact Boltzmann tactical policy distribution `pi_theta(k | s)` over the 4 tactical heads
+;; `(push, hold, retreat, sweep)` recovered via log-odds logits `z_k = ln(y_k / (1 - y_k))`.
+(define (fl-safe-logit y)
+  (define yc (flclamp (->fl y) 1e-6 0.999999)) ; physics: probability clamping guard
+  (fllog (fl/ yc (fl- 1.0 yc))))
+
+(define (goal-tactical-policy-probs acts #:temperature [temperature 1.0])
+  (define inv-tau (fl/ 1.0 (flmax 0.05 (->fl temperature)))) ; governor-param: minimum Boltzmann temperature
+  (define-values (y0 y1 y2 y3)
+    (cond
+      [(goal-activations? acts)
+       (values (goal-activations-push acts)
+               (goal-activations-hold acts)
+               (goal-activations-retreat acts)
+               (goal-activations-sweep acts))]
+      [(and (flvector? acts) (fx>= (flvector-length acts) 10)) ; governor-param: 10-head cortex flvector
+       (values (flvector-ref acts 6)
+               (flvector-ref acts 7)
+               (flvector-ref acts 8)
+               (flvector-ref acts 9))]
+      [(and (flvector? acts) (fx>= (flvector-length acts) 4)) ; governor-param: 4-head tactical slice
+       (values (flvector-ref acts 0)
+               (flvector-ref acts 1)
+               (flvector-ref acts 2)
+               (flvector-ref acts 3))]
+      [else (values 0.5 0.5 0.5 0.5)]))
+  (define z0 (fl* inv-tau (fl-safe-logit y0)))
+  (define z1 (fl* inv-tau (fl-safe-logit y1)))
+  (define z2 (fl* inv-tau (fl-safe-logit y2)))
+  (define z3 (fl* inv-tau (fl-safe-logit y3)))
+  (define zmax (flmax (flmax z0 z1) (flmax z2 z3)))
+  (define e0 (flexp (flclamp (fl- z0 zmax) -40.0 0.0))) ; physics: log-sum-exp underflow guard
+  (define e1 (flexp (flclamp (fl- z1 zmax) -40.0 0.0))) ; physics: log-sum-exp underflow guard
+  (define e2 (flexp (flclamp (fl- z2 zmax) -40.0 0.0))) ; physics: log-sum-exp underflow guard
+  (define e3 (flexp (flclamp (fl- z3 zmax) -40.0 0.0))) ; physics: log-sum-exp underflow guard
+  (define esum (flmax 1e-12 (fl+ (fl+ e0 e1) (fl+ e2 e3)))) ; physics: normalization guard
+  (flvector (fl/ e0 esum) (fl/ e1 esum) (fl/ e2 esum) (fl/ e3 esum)))
+
+;; Expected counterfactual tactical return `E_{k ~ pi_theta(.|s)}[R(s, k)]`.
+(define (goal-tactical-expected-return acts returns-vec #:temperature [temperature 1.0])
+  (define probs (goal-tactical-policy-probs acts #:temperature temperature))
+  (fl+ (fl+ (fl* (flvector-ref probs 0) (flvector-ref returns-vec 0))
+            (fl* (flvector-ref probs 1) (flvector-ref returns-vec 1)))
+       (fl+ (fl* (flvector-ref probs 2) (flvector-ref returns-vec 2))
+            (fl* (flvector-ref probs 3) (flvector-ref returns-vec 3)))))
 
 (define (fmt2 v)
   (~r (->fl v) #:precision '(= 2)))
