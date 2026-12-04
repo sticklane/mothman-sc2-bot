@@ -345,10 +345,8 @@
            [(Zerg)    (count-equivalent-structures tot 'hatchery)]
            [(Protoss) (count-equivalent-structures tot 'nexus)]
            [else      (count-equivalent-structures tot 'command-center)])))
-  (define geyser-sym (race-geyser-sym race))
-  (define r-geysers
-    (+ (ht-int rdy geyser-sym)
-       (ht-int rdy (string->symbol (string-append (symbol->string geyser-sym) "-rich")))))
+  (define-values (r-geysers _pend-geysers _occ-vents)
+    (active-geyser-counts-for-input input))
 
   (define m-rate (resource-ledger-m-rate-sec ledger))
   (define g-rate (resource-ledger-g-rate-sec ledger))
@@ -680,6 +678,8 @@
                                 #:active-gas-pull-count gas-pull-cnt
                                 #:rich-geysers rich-geysers
                                 #:bo-saturate-geysers? bo-owns-geysers?
+                                #:posture (worker-expand-plan-posture we-plan)
+                                #:goals goals
                                 #:hysteresis-key st))
   (set-macro-engine-state-last-flow-report! st flow-report)
 

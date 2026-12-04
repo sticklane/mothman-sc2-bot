@@ -481,14 +481,38 @@
   ;; when enemy main is unscouted or when `conf-enemy-bases >= 2`).
   (define proxy-or-missing-prod?
     (verified-proxy-or-missing-prod? owm fp enemy-race frame))
+  ;; Spatial cannon/bunker/proxy-pylon rush check: require the offensive enemy building ITSELF
+  ;; (`photon-cannon`, `bunker`, `spine-crawler`, or Protoss `pylon`/`forge`) to lie within 38.0t
+  ;; of an allied TownHall so an enemy scout + an enemy-main Pylon never false-fires (#5172480 fix).
+  (define spatial-rush-bldg-near-th?
+    (and (frame-perception? fp)
+         (let ([grid (frame-perception-enemy-all-grid fp)]
+               [ths (frame-perception-ally-ths fp)])
+           (cond
+             [(pair? ths)
+              (for/or ([th (in-list ths)] #:when (hash? th))
+                (define tx (hash-ref th 'x #f))
+                (define ty (hash-ref th 'y #f))
+                (and (real? tx) (real? ty)
+                     (fp-grid-ormap-within
+                      grid (exact->inexact tx) (exact->inexact ty) 38.0 ; physics: 38.0t own-base perimeter radius
+                      (lambda (e _d2)
+                        (and (fp-entry-bldg? e)
+                             (let ([esym (fp-entry-sym e)])
+                               (or (memq esym '(photon-cannon bunker spine-crawler))
+                                   (and (eq? enemy-race 'Protoss)
+                                        (memq esym '(pylon forge)))))))
+                      #:include-bldgs? #t)))]
+             [else
+              (and near-home-38?
+                   (or (> (fp-enemy-count fp 'photon-cannon) 0)
+                       (> (fp-enemy-count fp 'bunker) 0)))]))))
   (define cannon-rush?
     (and (<= frame BO-CANNON-RUSH-MAX-FRAME) ; pro-data: <= 3:20 cannon/bunker rush window
-         near-home-38?
-         (or (and (frame-perception? fp)
-                  (or (> (fp-enemy-count fp 'photon-cannon) 0)
-                      (> (fp-enemy-count fp 'bunker) 0)
-                      (and (eq? enemy-race 'Protoss) (> (fp-enemy-count fp 'pylon) 0))))
-             (and sum
+         (or spatial-rush-bldg-near-th?
+             (and near-home-38?
+                  (not (and (frame-perception? fp) (pair? (frame-perception-ally-ths fp))))
+                  sum
                   (or (> (ht-int (opponent-world-summary-known-bldg-counts sum) 'photon-cannon) 0)
                       (> (ht-int (opponent-world-summary-known-bldg-counts sum) 'bunker) 0))))))
   (define one-base-allin?
@@ -827,7 +851,42 @@
                 (unless gas-blocked?
                   (ledger-reserve! ledger creq))))))))
 
-    (let loop-steps ([steps (bo-front-result-frontier-steps front)]
+    ;; Disjoint Natural-Expand Lookahead: when still on 1 base (`total-bases == 1`) in a non-cheese,
+    ;; non-rush opening and ALL prior `'worker` building steps before the natural `'expand` step are
+    ;; already started (e.g. PvP `[22 expand]` sitting behind `[@cyber stalker]` + `[@cyber warpgate]`
+    ;; while `cybernetics-core` is completing), surface that ready `'expand` step onto `exec-steps`.
+    (define base-frontier (bo-front-result-frontier-steps front))
+    (define disjoint-nat-expand-step
+      (and (= (bo-eval-world-total-bases world) 1)
+           (not cheese-followup-active?)
+           (not (bo-cheese-meta? (bo-playbook-cheese-meta next-pb)))
+           (not eff-forced-posture)
+           (not (memq (bo-playbook-archetype next-pb)
+                      '(reactive-defense anti-rush defend-rush defensive-anti-allin)))
+           (not (ormap (lambda (s) (eq? (bo-step-kind s) 'expand)) base-frontier))
+           (let scan-nat ([rem (bo-playbook-steps next-pb)]
+                          [prior-worker-pending? #f])
+             (cond
+               [(or (null? rem) prior-worker-pending?) #f]
+               [else
+                (define s (car rem))
+                (cond
+                  [(bo-step-satisfied? s world #f #f)
+                   (scan-nat (cdr rem) prior-worker-pending?)]
+                  [(eq? (bo-step-kind s) 'expand)
+                   (and (bo-step-trigger-ready? s world)
+                        (bo-step-prereqs-ready? s world)
+                        s)]
+                  [(eq? (bo-step-producer-slot s) 'worker)
+                   #f]
+                  [else
+                   (scan-nat (cdr rem) #f)])]))))
+    (define exec-steps
+      (if disjoint-nat-expand-step
+          (append base-frontier (list disjoint-nat-expand-step))
+          base-frontier))
+
+    (let loop-steps ([steps exec-steps]
                      [blocked-slots (make-hasheq)])
       (unless (null? steps)
         (define step (car steps))
@@ -893,7 +952,11 @@
              (loop-steps (cdr steps) blocked-slots))]
 
           [(not (step-ready-for-commit-or-reserve? step world))
-           (when par?
+           (hash-set! blocked-slots (bo-step-producer-slot step) #t)
+           (when (and (pair? (cdr steps))
+                      (or par?
+                          (not (eq? (bo-step-producer-slot (cadr steps))
+                                    (bo-step-producer-slot step)))))
              (loop-steps (cdr steps) blocked-slots))]
 
           [else

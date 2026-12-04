@@ -1374,6 +1374,32 @@
     (and (fl> (dist2d rcx0 rcy0 mcx0 mcy0) CONVOY-LINK-DIST-TILES)
          (fp-active-enemy-combat-within? fp mid-x mid-y CONVOY-INTERDICT-RADIUS)))
 
+  ;; Enemy capital-air & multi-siege threat breakdown (OWM belief + live visible grid)
+  (define owm-cap-siege (owm-capital-and-siege-breakdown owm))
+  (define-values (vis-cap-ships vis-siege-cnt vis-wm-cnt)
+    (let ([eg (frame-perception-enemy-all-grid fp)])
+      (define ev (spatial-grid-entries eg))
+      (for/fold ([cc 0.0] [sc 0.0] [wc 0.0]) ([i (in-range (spatial-grid-count eg))])
+        (define ee (vector-ref ev i))
+        (define esym (fp-entry-sym ee))
+        (values (if (memq esym '(tempest carrier battlecruiser brood-lord mothership))
+                    (fl+ cc 1.0) cc)
+                (if (memq esym '(siege-tank-sieged planetary-fortress photon-cannon spine-crawler
+                                 lurker-burrowed colossus liberator-ag))
+                    (fl+ sc 1.0) sc)
+                (if (memq esym '(widow-mine widow-mine-burrowed))
+                    (fl+ wc 1.0) wc)))))
+  (define enemy-cap-ships
+    (flmax vis-cap-ships (to-fl (hash-ref owm-cap-siege 'capital-air-count 0.0) 0.0)))
+  (define enemy-siege-cnt
+    (flmax vis-siege-cnt (to-fl (hash-ref owm-cap-siege 'siege-count 0.0) 0.0)))
+  (define enemy-wm-cnt
+    (flmax vis-wm-cnt (to-fl (hash-ref owm-cap-siege 'widow-mine-count 0.0) 0.0)))
+  (void enemy-wm-cnt)
+  (define mass-cap-or-siege-front?
+    (or (fl>= enemy-cap-ships 4.0) ; pro-data: >=4 enemy capital ships require cohesive all-army merge
+        (fl>= enemy-siege-cnt 4.0))) ; pro-data: >=4 enemy siege units/structures require cohesive merge
+
   ;; During outer-siege-regroup?, hold ReinforceStaging pooled at stage-anchor until >=18 sup or >=0.80x parity!
   (cond
     [outer-siege-regroup?
@@ -1389,9 +1415,13 @@
      (for ([ee (in-list reinf-entries0)])
        (assign-tag! reg (fp-entry-tag ee) 'main-army frame))]
     [(and (pair? reinf-entries0)
-          (fl<= (dist2d rcx0 rcy0 mcx0 mcy0) CONVOY-LINK-DIST-TILES)
-          (not corridor-blocked?))
-     ;; Link-up complete: merge convoy seamlessly into MainArmy
+          (not home-breach?)
+          (not corridor-blocked?)
+          (or (fl<= (dist2d rcx0 rcy0 mcx0 mcy0)
+                    (if mass-cap-or-siege-front? 34.0 CONVOY-LINK-DIST-TILES)) ; physics: 34.0t critical-mass staging merge radius
+              (and (>= (frame-perception-supply-used fp) 168) ; pro-data: >=168 near-maxed supply merges all reinforcements for siege break
+                   (fl<= (dist2d rcx0 rcy0 mcx0 mcy0) 48.0)))) ; physics: 48.0t maxout convoy rally corridor
+     ;; Link-up complete: merge convoy seamlessly into MainArmy so combat-sim & dive act as one ball
      (for ([ee (in-list reinf-entries0)])
        (assign-tag! reg (fp-entry-tag ee) 'main-army frame))]
     [(and (pair? reinf-entries0)
@@ -1399,7 +1429,8 @@
           (not corridor-blocked?))
      ;; Per-unit arrival merge: forward reinforcements already near MainArmy merge even when home spawns shift rcx0/rcy0
      (for ([ee (in-list reinf-entries0)])
-       (when (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) mcx0 mcy0) 22.0) ; physics: 22.0t per-unit convoy arrival merge radius
+       (when (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) mcx0 mcy0)
+                   (if mass-cap-or-siege-front? 30.0 22.0)) ; physics: 30.0t vs capital/siege standoff, 22.0t standard
          (assign-tag! reg (fp-entry-tag ee) 'main-army frame)))]
     [else (void)])
 
@@ -1473,7 +1504,22 @@
   (define prod-cnt-fl (exact->inexact (max 1 (length (frame-perception-ally-prod-bldgs fp)))))
   (define fac-drain-fl
     (fl-tanh (fl/ (fl* prod-cnt-fl 4.0) (flmax 5.0 (fl+ m-rate-sec-fl g-rate-sec-fl))))) ; governor-param: drain ratio
-  (define t2-ready-fl (if (pair? (frame-perception-ally-tech-bldgs fp)) 1.0 0.0))
+  (define t2-ready-fl
+    (if (or (pair? (frame-perception-ally-tech-bldgs fp))
+            (pair? ally-upgrades)
+            (for/or ([pe (in-list (frame-perception-ally-prod-bldgs fp))])
+              (define psym (if (fp-entry? pe) (fp-entry-sym pe) (rec-sym pe)))
+              (memq psym '(factory starport robotics-facility stargate lair hive)))
+            (for/or ([ee (in-list eligible-entries)])
+              (memq (fp-entry-sym ee)
+                    '(siege-tank siege-tank-sieged medivac viking liberator liberator-ag thor thor-ap
+                      battlecruiser raven banshee cyclone
+                      immortal colossus disruptor phoenix void-ray oracle carrier tempest
+                      high-templar dark-templar archon warp-prism
+                      hydralisk lurker lurker-burrowed mutalisk corruptor brood-lord
+                      infestor viper swarm-host ultralisk))))
+        1.0
+        0.0))
   (define sup-used-int (frame-perception-supply-used fp))
   (define t3-ready-fl (if (>= sup-used-int 130) 1.0 0.0)) ; pro-data: >=130 supply late-game tech tier proxy
   (define cheese-rem-fl
@@ -1875,20 +1921,100 @@
        (define ally-tot-val (flmax squad-est-val (fp-ally-army-val fp)))
        (define believed-parity-ratio
          (fl/ squad-est-val (flmax 150.0 contested-believed-val))) ; physics: squad combat value vs believed enemy value
+       (define global-believed-parity
+         (fl/ ally-tot-val (flmax 150.0 (flmax vis-val eff-believed-enemy-val)))) ; physics: total standing army vs believed enemy army
        (define pre-decisive-lead?
          (and (>= sup-used-int 110) ; pro-data: >=110 total supply macro army lead threshold
               (fl>= sup 24.0) ; pro-data: >=24 squad supply cohesive push floor
               (fl>= believed-parity-ratio 1.50))) ; governor-param: >=1.50x believed parity lead
 
+       ;; Epistemic fog uncertainty `sigma_fog` from OWM + pre-sim neural risk-aversion prior `lambda_risk(d)`
+       (define sigma-fog
+         (if owm
+             (owm-epistemic-fog-uncertainty owm #:fog-staleness fog-stale-fl)
+             (fl* 0.25 fog-stale-fl))) ; governor-param: minimal staleness-only uncertainty without OWM
+       (define eff-vis-for-feats
+         (if (and (not active-combat-contact?)
+                  (not enemy-ths-cleared?)
+                  (fl> eff-fog-reserve vis-val))
+             contested-believed-val
+             vis-val))
+       (define avail-min-fl (to-fl (frame-perception-minerals fp) 0.0))
+       (define avail-gas-fl (to-fl (frame-perception-vespene fp) 0.0))
+       (define home-thr-est
+         (if (fl<= home-e-val 0.0)
+             0.0
+             (clamp-fl (fl-tanh (fl/ home-e-val (flmax 200.0 (fl+ (fl* 0.70 squad-est-val) 150.0))))
+                       0.0 1.0))) ; physics: normalized home threat ratio
+       (define pre-g-feats
+         (make-belief-consistent-goal-features
+          #:race my-race
+          #:workers worker-cnt-fl
+          #:ready-bases th-done-cnt
+          #:ready-geysers gas-done-cnt
+          #:sat-ratio sat-ratio-fl
+          #:worker-cap-frac worker-cap-frac-fl
+          #:avail-min avail-min-fl
+          #:avail-gas avail-gas-fl
+          #:min-rate-sec m-rate-sec-fl
+          #:gas-rate-sec g-rate-sec-fl
+          #:facility-drain-ratio fac-drain-fl
+          #:open-slot-frac 0.25 ; governor-param: neutral open-slot prior in tactical squad evaluation
+          #:our-bases our-base-cnt
+          #:enemy-estimated-bases enemy-base-cnt
+          #:cheese-window-rem cheese-rem-fl
+          #:t2-ready t2-ready-fl
+          #:t3-ready t3-ready-fl
+          #:our-upgrade-count (length ally-upgrades)
+          #:enemy-upgrade-count (length enemy-upgs)
+          #:enemy-air-share enemy-air-share-fl
+          #:ally-aa-share ally-aa-share-fl
+          #:requires-anti-air? (owm-tactical-context-requires-anti-air? owm-ctx)
+          #:ally-army-supply (flmax sup total-combat-sup)
+          #:supply-used sup-used-int
+          #:ally-army-val squad-est-val
+          #:visible-enemy-val eff-vis-for-feats
+          #:believed-enemy-val contested-believed-val
+          #:home-enemy-val home-e-val
+          #:imminent-enemy-supply (owm-tactical-context-imminent-supply owm-ctx)
+          #:power-spike-active (if raw-power-spike? 1.0 0.0)
+          #:fog-staleness fog-stale-fl
+          #:fog-sigma sigma-fog
+          #:frame frame))
+       (define pre-goals (evaluate-goal-cortex pre-g-feats))
+       (define pre-lam-risk (goal-tactical-risk-weight pre-goals))
+
+       ;; Heavy capital-air (>=5 ships) or entrenched siege/turtle (believed_val >= 2500 & >=4 cap+siege) check
+       (define heavy-capital-or-siege-turtle?
+         (and (not enemy-ths-cleared?)
+              (not obj-in-own-terr?)
+              (or (fl>= enemy-cap-ships 5.0) ; pro-data: >=5 Tempests/Carriers/BCs/BroodLords require critical mass
+                  (and (fl>= (fl+ enemy-cap-ships enemy-siege-cnt) 4.0) ; pro-data: >=4 entrenched siege/capital units
+                       (fl>= (flmax vis-val eff-believed-enemy-val) 2500.0))))) ; pro-data: >=2500 enemy army/turtle value
+
+       ;; Midgame Timing / Anti-Greedy-Macro Window:
+       ;; >=44 combat supply with T2 enablers, home threat < 0.25, and (>=1.10x parity OR
+       ;; greedy opponent enemy_bases >= our_bases + 1 on >=3 bases at >=0.95x parity OR >=165 supply near maxout)
+       (define cohesive-midgame-timing?
+         (and (not heavy-capital-or-siege-turtle?)
+              (fl>= (flmax sup total-combat-sup) 44.0) ; pro-data: >=44 combat supply cohesive midgame army
+              (fl>= t2-ready-fl 0.5) ; physics: core T2 tech/unit enablers online
+              (fl< home-thr-est 0.25) ; governor-param: <0.25 low home threat permits map pressure
+              (or (fl>= global-believed-parity 1.10) ; pro-data: >=1.10x believed army parity timing
+                  (and (>= enemy-base-cnt (+ our-base-cnt 1))
+                       (>= our-base-cnt 3) ; pro-data: >=3 bases vs greedy 4th/5th+ base macro opponent
+                       (fl>= global-believed-parity 0.95)) ; pro-data: >=0.95x parity punishes greedy expansion investment
+                  (>= sup-used-int 165)))) ; pro-data: >=165 near-maxout supply pressure
+
        (define pre-timing-commit?
          (or pre-decisive-lead?
+             cohesive-midgame-timing?
+             (>= sup-used-int 165) ; pro-data: >=165 near-maxout siege-breaker evaluation
              (and (or raw-power-spike?
-                      (macro-tactical-intent-timing-attack-ready? intent)
-                      (>= sup-used-int 188)) ; pro-data: >=188 supply maxout push threshold
+                      (macro-tactical-intent-timing-attack-ready? intent))
                   (or (and raw-power-spike?
                            (or (not (eq? spike-upg-sym 'stimpack))
                                (>= medivac-cnt 1))) ; pro-data: >=1 Medivac enabler for Stimpack timing
-                      (>= sup-used-int 170) ; pro-data: >=170 supply maxed timing commit
                       (fl<= eff-fog-reserve 50.0))))) ; governor-param: require >=1.0x trade against non-trivial unscouted fog
        (define pre-verdict0
          (evaluate-perception-engagement fp tags eval-x eval-y
@@ -1899,6 +2025,8 @@
                                          #:posture posture
                                          #:timing-commit? pre-timing-commit?
                                          #:fog-reserve-val eff-fog-reserve
+                                         #:fog-sigma sigma-fog
+                                         #:neural-risk-weight pre-lam-risk
                                          #:enemy-race erace))
 
        (define pre-sim-trade-ratio (sim-verdict-trade-ratio pre-verdict0))
@@ -1922,6 +2050,8 @@
                                              #:posture posture
                                              #:timing-commit? #t
                                              #:fog-reserve-val eff-fog-reserve
+                                             #:fog-sigma sigma-fog
+                                             #:neural-risk-weight pre-lam-risk
                                              #:enemy-race erace)
              pre-verdict0))
        (define sim-trade-ratio (sim-verdict-trade-ratio verdict0))
@@ -1931,16 +2061,11 @@
        (define timing-go?
          (or active-power-spike?
              decisive-believed-lead?
+             cohesive-midgame-timing?
              (macro-tactical-intent-timing-attack-ready? intent)
-             (>= sup-used-int 188))) ; pro-data: >=188 supply maxout push threshold
+             (>= sup-used-int 165))) ; pro-data: >=165 near-maxout supply push threshold
 
-       ;; Evaluate 28-dim Goal-Activation Cortex via unified make-belief-consistent-goal-features
-       (define eff-vis-for-feats
-         (if (and (not active-combat-contact?)
-                  (not enemy-ths-cleared?)
-                  (fl> eff-fog-reserve vis-val))
-             contested-believed-val
-             vis-val))
+       ;; Fixed-point Stochastic -> Neural evaluation incorporating two-point expected & CVaR combat-sim moments
        (define g-feats
          (make-belief-consistent-goal-features
           #:race my-race
@@ -1949,8 +2074,8 @@
           #:ready-geysers gas-done-cnt
           #:sat-ratio sat-ratio-fl
           #:worker-cap-frac worker-cap-frac-fl
-          #:avail-min (to-fl (frame-perception-minerals fp) 0.0)
-          #:avail-gas (to-fl (frame-perception-vespene fp) 0.0)
+          #:avail-min avail-min-fl
+          #:avail-gas avail-gas-fl
           #:min-rate-sec m-rate-sec-fl
           #:gas-rate-sec g-rate-sec-fl
           #:facility-drain-ratio fac-drain-fl
@@ -1974,20 +2099,56 @@
           #:imminent-enemy-supply (owm-tactical-context-imminent-supply owm-ctx)
           #:sim-commit-net-delta (sim-verdict-commit-net-delta verdict0)
           #:sim-retreat-net-delta (sim-verdict-retreat-net-delta verdict0)
+          #:sim-cvar-net-delta (sim-verdict-cvar-net-delta verdict0)
           #:sim-survive-frac (sim-verdict-surviving-value-frac verdict0)
+          #:sim-cvar-survive-frac (sim-verdict-cvar-survive-frac verdict0)
           #:sim-pre-shot-loss-frac (sim-verdict-first-contact-loss-frac verdict0)
           #:power-spike-active (if active-power-spike? 1.0 0.0)
           #:fog-staleness fog-stale-fl
+          #:fog-sigma sigma-fog
           #:frame frame))
        (define goals (evaluate-goal-cortex g-feats))
        (define g-push (goal-activations-push goals))
        (define g-hold (goal-activations-hold goals))
        (define g-ret  (goal-activations-retreat goals))
        (define g-swp  (goal-activations-sweep goals))
+       (define lam-risk (goal-tactical-risk-weight goals))
        (define g-atk
          (if enemy-ths-cleared?
              (flmax g-push g-swp)
              (flmax g-push (fl* 0.50 g-swp)))) ; governor-param: sweep head activates fully once known enemy THs cleared
+
+       ;; Continuous Critical-Mass Expedition Law vs Heavy Capital-Air / Entrenched Siege:
+       ;; Scales required army supply smoothly over [80..145] with capital-ship count, mineral bank,
+       ;; and neural risk weight `lambda_risk(d)` (capped by supply room `186 - workers`),
+       ;; UNLESS risk-adjusted combat-sim already confirms >= 1.15x trade or total supply >= 170!
+       (define critical-mass-army-sup
+         (if heavy-capital-or-siege-turtle?
+             (let* ([cap-scale (clamp-fl (fl/ (fl- enemy-cap-ships 5.0) 7.0) 0.0 1.0)] ; pro-data: 5..12 capital ships ramp
+                    [bank-scale (clamp-fl (fl/ (fl- avail-min-fl 800.0) 1200.0) 0.0 1.0)] ; pro-data: 800..2000M mineral bank ramp
+                    [risk-scale (fl+ 0.72 (fl* 0.28 lam-risk))] ; governor-param: neural drive modulates mass patience
+                    [raw-crit (fl* (fl+ 80.0 (fl* 65.0 (flmax cap-scale bank-scale))) risk-scale)] ; pro-data: 80..145 army supply critical mass
+                    [sup-ceiling (flmax 76.0 (fl- 186.0 worker-cnt-fl))]) ; physics: 200 max supply minus worker fleet
+               (flmin sup-ceiling raw-crit))
+             0.0))
+       ;; Bellman reinforcement capacity check: holding standoff for critical mass is strictly valid when
+       ;; combat production/tech, >=3 bases, >=600 bank, or in-flight reinforcements can grow the army (dN/dt > 0)!
+       (define can-reinforce-army?
+         (or (pair? (frame-perception-ally-tech-bldgs fp))
+             (pair? (entries-for 'reinforce-staging))
+             (for/or ([pe (in-list (frame-perception-ally-prod-bldgs fp))])
+               (define psym (if (fp-entry? pe) (fp-entry-sym pe) (rec-sym pe)))
+               (not (memq psym '(command-center orbital-command planetary-fortress
+                                 nexus hatchery lair hive unknown))))
+             (>= our-base-cnt 3) ; pro-data: >=3 bases active macro economy
+             (fl>= (fl+ avail-min-fl (fl* 2.0 avail-gas-fl)) 600.0))) ; pro-data: >=600 weighted bank
+       (define sub-critical-vs-heavy-turtle?
+         (and heavy-capital-or-siege-turtle?
+              can-reinforce-army?
+              (eq? sid 'main-army)
+              (< sup-used-int 170) ; pro-data: >=170 total supply maxout unlocks siege-breaker commit
+              (fl< (flmax sup total-combat-sup) critical-mass-army-sup)
+              (fl< sim-trade-ratio 1.15))) ; governor-param: >=1.15x combat-sim unlocks immediate cohesive dive
 
        (define prev-state (squad-record-state sq))
        (define dwell (- frame (squad-record-state-entered-frame sq)))
@@ -2037,8 +2198,14 @@
        (define neural-push-go?
          (or (and obj-in-own-terr? (not outer-siege-regroup?))
              skirmish-mode?
+             active-power-spike?
              decisive-believed-lead?
+             cohesive-midgame-timing?
+             (and (fl>= sup 18.0) ; pro-data: >=18 supply desperation timing when >=2 bases behind
+                  (>= enemy-base-cnt (+ our-base-cnt 2))
+                  (eq? raw-rec 'commit))
              (and active-combat-contact?
+                  (not sub-critical-vs-heavy-turtle?)
                   (or (and own-terr? (not outer-siege-regroup?))
                       (eq? raw-rec 'commit))) ; physics: combat-sim already gated active-contact commit/dive/host-punish
              (not owm)
@@ -2058,6 +2225,8 @@
             (if (fl> dist-to-stage-anchor 11.0) 'retreat 'standoff)]
            [(and (eq? raw-rec 'await-detector) (fl<= vanguard-enemy-dist 11.0)) ; physics: <=11.0t undetected stealth threat forces pullback
             'retreat]
+           [sub-critical-vs-heavy-turtle?
+            (if (eq? raw-rec 'retreat) 'retreat 'standoff)]
            [(eq? raw-rec 'retreat) 'retreat]
            [neural-retreat? 'retreat]
            [(eq? raw-rec 'commit)
@@ -2066,9 +2235,11 @@
 
        (define decisive-cortex-drive?
          (or decisive-believed-lead?
+             cohesive-midgame-timing?
              (and enemy-ths-cleared? (fl>= g-swp 0.55)) ; governor-param: cleared-TH endgame sweep drive
+             (and (fl>= sup 44.0) (fl> g-push g-hold))  ; governor-param: >=44 sup positive neural push drive
              (and (fl>= sup 28.0) (fl>= g-push 0.68))   ; governor-param: >=28 sup high-confidence push drive
-             (>= sup-used-int 170)))                    ; pro-data: >=170 total supply maxout push
+             (>= sup-used-int 165)))                    ; pro-data: >=165 near-maxout supply push
 
        (define enemy-dist
          (flmin vanguard-enemy-dist
@@ -2089,6 +2260,7 @@
          (and can-retreat-here?
               (or (and is-harass-prong? harass-threat-outranges-or-outguns?)
                   outer-siege-regroup?
+                  sub-critical-vs-heavy-turtle?
                   neural-retreat?
                   (fl< sim-trade-ratio 0.65)))) ; governor-param: heavily outgunned <0.65x uses fast retreat dwell
        (define req-commit-dwell
@@ -2135,18 +2307,21 @@
            [else
             (define safety-floor (macro-tactical-intent-army-safety-floor intent))
             (define safety-hold-lock?
-              (and (fl> safety-floor 100.0) ; governor-param: explicit macro convergence hold lock (e.g. T3/upgrade ETA)
+              (and can-reinforce-army?
+                   (fl> safety-floor 100.0) ; governor-param: explicit macro convergence hold lock (e.g. T3/upgrade ETA)
                    (fl< sup safety-floor)
                    (not timing-go?)
                    (fl< g-swp 0.85))) ; governor-param: maxed sweep overrides stale hold lock
             (define min-expedition-sup
-              (if active-power-spike? 16.0 22.0)) ; pro-data: minimum cohesive expedition supply (16 spike, 22 standard)
+              (flmax (if active-power-spike? 16.0 22.0) ; pro-data: minimum cohesive expedition supply (16 spike, 22 standard)
+                     (if sub-critical-vs-heavy-turtle? critical-mass-army-sup 0.0)))
             (define safety-expedition-sup
               (if (or active-power-spike? decisive-believed-lead? (fl>= sup 32.0)) ; pro-data: >=32 supply cohesive army satisfies floor cap
                   0.0
                   (flmin 24.0 (fl* 0.85 safety-floor)))) ; governor-param: 0.85 * safety-floor expedition floor capped at 24 sup
             (define midmap-favorable-contact?
               (and (not own-terr?)
+                   (not sub-critical-vs-heavy-turtle?)
                    active-combat-contact?
                    (eq? raw-rec 'commit)))
             (define expedition-mass-ok?
@@ -2157,8 +2332,11 @@
                   enemy-ths-cleared?
                   decisive-believed-lead?
                   (>= sup-used-int 170) ; pro-data: >=170 total supply maxout expedition
+                  (and heavy-capital-or-siege-turtle?
+                       (eq? raw-rec 'commit)
+                       (fl>= sim-trade-ratio 1.15)) ; governor-param: >=1.15x combat-sim unlocks cohesive dive
                   midmap-favorable-contact?
-                  (and (fl>= sup min-expedition-sup)
+                  (and (fl>= (flmax sup total-combat-sup) min-expedition-sup)
                        (fl>= sup safety-expedition-sup))))
             (define own-terr-intercept-ok?
               (and own-terr?
@@ -2212,9 +2390,13 @@
                        can-retreat-here?
                        (>= dwell req-commit-dwell))
                   'retreat]
-                 [(and (or (not (eq? eff-rec 'commit))
-                           (and (not expedition-mass-ok?) (fl> enemy-dist 26.0))) ; physics: <expedition-mass returns to stage once >26t clear
-                       (fl> enemy-dist standoff-r)
+                 [(and (not (eq? eff-rec 'commit))
+                       (or (fl> enemy-dist standoff-r)
+                           (fl>= standoff-r 17.5)) ; physics: step back to >=18.5t/17.5t standoff when outgunned by capital-air/siege
+                       (>= dwell (if sub-critical-vs-heavy-turtle? 4 SQUAD-STAGE-DWELL-FRAMES))) ; governor-param: 4f immediate halt vs heavy turtle
+                  'stage]
+                 [(and (not expedition-mass-ok?)
+                       (fl> enemy-dist 26.0) ; physics: <expedition-mass returns to stage once >26t clear
                        (>= dwell SQUAD-STAGE-DWELL-FRAMES))
                   'stage]
                  [else 'commit])]
@@ -2222,7 +2404,11 @@
                (cond
                  [(and (eq? eff-rec 'commit)
                        (not (and is-harass-prong? harass-threat-outranges-or-outguns?))
-                       (fl<= enemy-dist 14.0)) ; physics: punish newly exposed close host/siege target immediately
+                       (or (fl<= enemy-dist 14.0) ; physics: punish newly exposed close host/siege target immediately
+                           (and expedition-mass-ok?
+                                (not safety-hold-lock?)
+                                (or decisive-cortex-drive? (fl>= sim-trade-ratio 1.15)) ; governor-param: critical-mass / >=1.15x merge releases directly to commit
+                                (>= dwell SQUAD-RETREAT-DWELL-FRAMES))))
                   'commit]
                  [(and (not outer-siege-regroup?)
                        (not (and is-harass-prong? harass-threat-outranges-or-outguns?))

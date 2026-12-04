@@ -2927,6 +2927,372 @@
   (check-true (orders-have-sym? (macro-step-output-orders out-defl) 'cybernetics-core)
               "w26-e6: Deflected cheese graduation immediately starts cybernetics-core"))
 
+;; =============================================================================
+;; Suite 12: Wave 27 Bidirectional Neuro-Stochastic Macro & Economy Regressions
+;; =============================================================================
+(printf "[12/12] Verifying Wave 27 TvZ defend-rush G*>=6 + Tank/Medivac, Depleted-Geyser Freeze Guard, PvP <150s Nat, & Anti-Reaper...\n")
+
+;; (w27-a) TvZ `defend-rush` at `42w`: keeps `G* >= 6`, produces `siege-tank` + `medivac` without
+;;         `widow-mine` hijacking `factory-techlab`, and unlocks 2nd Factory when Factory #1 is Reactor-locked!
+(let ()
+  (define fp-tvz-rush
+    (build-frame-perception
+     7800
+     (list (mk-fp-unit 1 'scv 32.0 32.0)
+           (mk-fp-unit 2 'marine 48.0 32.0) (mk-fp-unit 3 'marine 49.0 32.0)
+           (mk-fp-unit 4 'marine 48.5 33.0) (mk-fp-unit 5 'siege-tank 47.0 32.0))
+     (list (mk-fp-unit 10 'orbital-command 32.0 32.0)
+           (mk-fp-unit 11 'orbital-command 52.0 32.0)
+           (mk-fp-unit 12 'barracks 42.0 33.0)
+           (mk-fp-unit 13 'factory 38.0 35.0)
+           (mk-fp-unit 14 'starport 35.0 35.0)
+           (hash-set (mk-fp-unit 15 'refinery 29.0 32.0) 'vespene-contents 1400)
+           (hash-set (mk-fp-unit 16 'refinery 55.0 32.0) 'vespene-contents 1600)
+           (hash-set (mk-fp-unit 17 'refinery 29.0 35.0) 'vespene-contents 1500))
+     ;; Zerg Ling/Bane/Roach push within 16t of Natural OC -> triggers `'defend-rush`!
+     (append
+      (for/list ([i (in-range 14)])
+        (mk-fp-unit (+ 900 i) 'zergling (+ 64.0 (* 0.2 i)) 32.0 #:hp 35.0 #:max-hp 35.0))
+      (for/list ([j (in-range 5)])
+        (mk-fp-unit (+ 930 j) 'baneling (+ 65.0 (* 0.3 j)) 33.0 #:hp 30.0 #:max-hp 30.0))
+      (for/list ([k (in-range 5)])
+        (mk-fp-unit (+ 950 k) 'roach (+ 66.0 (* 0.4 k)) 32.5 #:hp 145.0 #:max-hp 145.0)))
+     '()
+     #:race 'Terran #:minerals 560 #:vespene 260 #:supply-used 74 #:supply-cap 102))
+  (define owm-tvz-rush
+    (mk-owm-summary #:frame 7800 #:enemy-race 'Zerg #:confirmed-bases 3
+                    #:believed-army-sup 34 #:believed-army-val 1850 #:imminent-sup 28
+                    #:known-units (hasheq 'zergling 20 'baneling 6 'roach 6)))
+  (define out-tvz-rush
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 7800 #:race 'Terran #:enemy-race 'Zerg
+                    #:minerals 560 #:gas 260 #:supply-used 74 #:supply-cap 102
+                    #:mineral-harvesters 36 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 6 'refinery 3
+                                          'barracks 3 'barracks-techlab 1 'barracks-reactor 2
+                                          'factory 2 'factory-reactor 1 'factory-techlab 1
+                                          'starport 1 'starport-reactor 1)
+                    #:units (hasheq 'scv 42 'marine 14 'marauder 2 'siege-tank 1 'medivac 0)
+                    #:researched-upgrades '(stimpack combat-shield)
+                    #:perception fp-tvz-rush
+                    #:owm owm-tvz-rush)))
+  (define tvz-ords (macro-step-output-orders out-tvz-rush))
+  (define tvz-gstar (flow-stoichiometry-report-target-gas-workers (macro-step-output-flow-report out-tvz-rush)))
+  (check-equal? (macro-step-output-posture out-tvz-rush) 'defend-rush
+                "w27-a1: Zerg Ling/Bane/Roach push within 16t of Natural OC engages defend-rush")
+  (check-true (>= tvz-gstar 6)
+              (format "w27-a2: TvZ defend-rush at 42w & 260G keeps G* >= 6 (got ~a)" tvz-gstar))
+  (check-true (orders-have-sym? tvz-ords 'siege-tank)
+              "w27-a3: TvZ defend-rush at 42w produces Siege Tank from ready factory-techlab")
+  (check-true (orders-have-sym? tvz-ords 'medivac)
+              "w27-a4: TvZ defend-rush at 42w produces Medivac from ready starport-reactor")
+
+  ;; Also check gas-pinched `90G` (< 125G for Siege Tank) under `defend-rush` at `42w`:
+  ;; `widow-mine` MUST NOT hijack `factory-techlab` and `G*` MUST stay `>= 6`!
+  (define out-tvz-90g
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 7840 #:race 'Terran #:enemy-race 'Zerg
+                    #:minerals 320 #:gas 90 #:supply-used 74 #:supply-cap 102
+                    #:mineral-harvesters 36 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 6 'refinery 3
+                                          'barracks 3 'barracks-techlab 1 'barracks-reactor 2
+                                          'factory 1 'factory-techlab 1
+                                          'starport 1 'starport-reactor 1)
+                    #:open-slots (hasheq 'factory-techlab 1 'factory 1 'barracks-reactor 2 'worker 36)
+                    #:units (hasheq 'scv 42 'marine 14 'marauder 2 'siege-tank 1 'medivac 2)
+                    #:researched-upgrades '(stimpack combat-shield)
+                    #:perception fp-tvz-rush
+                    #:owm owm-tvz-rush)))
+  (check-false (orders-have-sym? (macro-step-output-orders out-tvz-90g) 'widow-mine)
+               "w27-a5: Widow Mine never hijacks ready factory-techlab at 90G during 42w defend-rush")
+  (check-true (>= (flow-stoichiometry-report-target-gas-workers (macro-step-output-flow-report out-tvz-90g)) 6)
+              "w27-a6: TvZ defend-rush at 90G keeps G* >= 6")
+
+  ;; Reactor-locked Factory #1 (`factory = 1, factory-reactor = 1, factory-techlab = 0`) at 42w under defend-rush:
+  ;; promotes 2nd `'factory` so `factory-techlab` can attach!
+  (define out-rx-locked
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 7880 #:race 'Terran #:enemy-race 'Zerg
+                    #:minerals 420 #:gas 180 #:supply-used 74 #:supply-cap 102
+                    #:mineral-harvesters 36 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 6 'refinery 3
+                                          'barracks 3 'barracks-techlab 1 'barracks-reactor 2
+                                          'factory 1 'factory-reactor 1
+                                          'starport 1 'starport-reactor 1)
+                    #:units (hasheq 'scv 42 'marine 14 'hellion 4 'medivac 2)
+                    #:researched-upgrades '(stimpack combat-shield)
+                    #:perception fp-tvz-rush
+                    #:owm owm-tvz-rush)))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-rx-locked) 'factory)
+                  (reservations-have-sym? (macro-step-output-reservations out-rx-locked) 'factory))
+              "w27-a7: Reactor-locked Factory #1 promotes 2nd Factory so factory-techlab can attach"))
+
+;; (w27-b) Late-game `3,500M / 50G` state with 4 depleted early geysers + 2 active geysers on 5 bases:
+;;         keeps `G* >= 6` on active geysers, builds replacement Refineries/Assimilators on open vents,
+;;         and flushes `3,500M` into units/facilities without `GAS_ZERO_HARVEST_FREEZE` or `PROD_IDLE_BANK_FREEZE`!
+(let ()
+  (define fp-split-terran
+    (build-frame-perception
+     24000
+     (list (mk-fp-unit 1 'scv 32.0 32.0) (mk-fp-unit 2 'marine 60.0 40.0))
+     (list (mk-fp-unit 10 'orbital-command 32.0 32.0)
+           (mk-fp-unit 11 'orbital-command 52.0 34.0)
+           (mk-fp-unit 12 'orbital-command 36.0 58.0)
+           (mk-fp-unit 13 'planetary-fortress 74.0 42.0)
+           (mk-fp-unit 14 'planetary-fortress 42.0 82.0)
+           ;; 4 depleted early Refineries (`vespene-contents = 0`) + 2 live Refineries (`1400G`)!
+           (hash-set (mk-fp-unit 20 'refinery 29.0 32.0) 'vespene-contents 0)
+           (hash-set (mk-fp-unit 21 'refinery 35.0 32.0) 'vespene-contents 0)
+           (hash-set (mk-fp-unit 22 'refinery 49.0 34.0) 'vespene-contents 0)
+           (hash-set (mk-fp-unit 23 'refinery 55.0 34.0) 'vespene-contents 0)
+           (hash-set (mk-fp-unit 24 'refinery 71.0 42.0) 'vespene-contents 1400)
+           (hash-set (mk-fp-unit 25 'refinery 77.0 42.0) 'vespene-contents 1400))
+     '()
+     '()
+     #:race 'Terran #:minerals 3500 #:vespene 50 #:supply-used 118 #:supply-cap 190))
+  (define inp-split-t
+    (mk-step-input #:frame 24000 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 3500 #:gas 50 #:supply-used 118 #:supply-cap 190
+                   #:mineral-harvesters 54 #:gas-harvesters 0
+                   #:ready-bldgs (hasheq 'orbital-command 3 'planetary-fortress 2 'supply-depot 16
+                                         'refinery 6 'barracks 6 'barracks-techlab 2 'barracks-reactor 4
+                                         'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 2
+                                         'engineering-bay 2 'armory 1)
+                   #:units (hasheq 'scv 54 'marine 24 'marauder 6 'siege-tank 4 'medivac 4)
+                   #:researched-upgrades '(stimpack combat-shield concussive-shells
+                                           terran-infantry-weapons-1 terran-infantry-armor-1)
+                   #:perception fp-split-terran))
+  (define-values (act-rdy act-pend occ-v)
+    (active-geyser-counts-for-input inp-split-t))
+  (check-equal? act-rdy 2
+                "w27-b1: active-geyser-counts-for-input filters 4 depleted Refineries and reports 2 active geysers")
+  (check-equal? occ-v 6
+                "w27-b2: active-geyser-counts-for-input tracks 6 occupied geyser vents across 5 bases (4 free vents)")
+  (define out-split-t (step-macro-engine! (make-macro-engine-state) inp-split-t))
+  (define split-t-ords (macro-step-output-orders out-split-t))
+  (define split-t-gs (flow-stoichiometry-report-target-gas-workers (macro-step-output-flow-report out-split-t)))
+  (check-true (>= split-t-gs 6)
+              (format "w27-b3: 3,500M / 50G split-map Terran keeps G* >= 6 on 2 active geysers (got ~a)" split-t-gs))
+  (check-true (orders-have-sym? split-t-ords 'refinery)
+              "w27-b4: Split-map Terran builds replacement Refinery on fresh 5th-base vent despite 6 historical Refineries")
+
+  ;; Protoss `3,500M / 0G` with `cap-air-latched? = #t` and 4 depleted Assimilators + 2 active Assimilators under `defend-rush`:
+  ;; builds replacement `'assimilator` AND warps `'zealot` + `'gateway` (`0` PROD_IDLE_BANK_FREEZE)!
+  (define fp-split-protoss
+    (build-frame-perception
+     25000
+     (list (mk-fp-unit 1 'probe 32.0 32.0) (mk-fp-unit 2 'stalker 50.0 34.0))
+     (list (mk-fp-unit 10 'nexus 32.0 32.0)
+           (mk-fp-unit 11 'nexus 52.0 34.0)
+           (mk-fp-unit 12 'nexus 36.0 58.0)
+           (mk-fp-unit 13 'nexus 74.0 42.0)
+           (mk-fp-unit 14 'nexus 42.0 82.0)
+           (hash-set (mk-fp-unit 20 'assimilator 29.0 32.0) 'vespene-contents 0)
+           (hash-set (mk-fp-unit 21 'assimilator 35.0 32.0) 'vespene-contents 0)
+           (hash-set (mk-fp-unit 22 'assimilator 49.0 34.0) 'vespene-contents 0)
+           (hash-set (mk-fp-unit 23 'assimilator 55.0 34.0) 'vespene-contents 0)
+           (hash-set (mk-fp-unit 24 'assimilator 71.0 42.0) 'vespene-contents 1200)
+           (hash-set (mk-fp-unit 25 'assimilator 77.0 42.0) 'vespene-contents 1200))
+     (list (mk-fp-unit 901 'viking 66.0 34.0 #:flying? #t)
+           (mk-fp-unit 902 'viking 66.5 34.5 #:flying? #t)
+           (mk-fp-unit 903 'siege-tank-sieged 67.0 34.0))
+     '()
+     #:race 'Protoss #:minerals 3500 #:vespene 0 #:supply-used 84 #:supply-cap 196))
+  (define st-split-p (make-macro-engine-state))
+  (set-macro-engine-state-cap-air-latched?! st-split-p #t)
+  (define out-split-p
+    (step-macro-engine!
+     st-split-p
+     (mk-step-input #:frame 25000 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 3500 #:gas 0 #:supply-used 84 #:supply-cap 196
+                    #:mineral-harvesters 52 #:gas-harvesters 0
+                    #:ready-bldgs (hasheq 'nexus 5 'pylon 16 'assimilator 6
+                                          'gateway 2 'warp-gate 6 'cybernetics-core 1
+                                          'twilight-council 1 'forge 2 'robotics-facility 2 'stargate 2)
+                    #:units (hasheq 'probe 52 'stalker 8 'immortal 2)
+                    #:researched-upgrades '(warp-gate-research charge blink)
+                    #:perception fp-split-protoss)))
+  (define split-p-ords (macro-step-output-orders out-split-p))
+  (check-true (>= (flow-stoichiometry-report-target-gas-workers (macro-step-output-flow-report out-split-p)) 6)
+              "w27-b5: 3,500M / 0G Protoss keeps G* >= 6 on active Assimilators")
+  (check-true (orders-have-sym? split-p-ords 'assimilator)
+              "w27-b6: Protoss builds replacement Assimilator even during defend-rush on >= 2 bases")
+  (check-true (orders-have-sym? split-p-ords 'zealot)
+              "w27-b7: High-bank flush warps Charge Zealots at 3,500M / 0G despite cap-air-latched?=#t"))
+
+;; (w27-c) PvP Natural Timing `< 150s` & Spatial Cannon-Rush Immunity (`#5172480` Fix)
+(let ()
+  ;; 1. Enemy scouting Probe within 30t of our Nexus + enemy Pylon/Gateway in enemy main `(158, 158)`:
+  ;;    NEVER false-triggers `cannon-rush?` -> `PvP-ANTI-1BASE-ALLIN`, and `[22 expand]` commits Nexus
+  ;;    even while `cybernetics-core` is still completing!
+  (define fp-pvp-scout
+    (build-frame-perception
+     2950
+     (list (mk-fp-unit 1 'probe 32.0 32.0) (mk-fp-unit 2 'probe 156.0 156.0))
+     (list (mk-fp-unit 10 'nexus 32.0 32.0)
+           (mk-fp-unit 11 'pylon 35.0 32.0)
+           (mk-fp-unit 12 'pylon 35.0 35.0)
+           (mk-fp-unit 13 'gateway 38.0 32.0)
+           (mk-fp-unit 14 'gateway 38.0 35.0)
+           (mk-fp-unit 15 'assimilator 29.0 32.0)
+           (mk-fp-unit 16 'assimilator 29.0 35.0)
+           (mk-fp-unit 17 'cybernetics-core 41.0 32.0 #:build-progress 0.65))
+     (list (mk-fp-unit 901 'probe 56.0 32.0)) ;; enemy scout 24t from our Nexus!
+     (list (mk-fp-unit 910 'nexus 160.0 160.0)
+           (mk-fp-unit 911 'pylon 157.0 157.0) ;; enemy Pylon in THEIR main (> 170t away)!
+           (mk-fp-unit 912 'gateway 155.0 157.0))
+     #:race 'Protoss #:minerals 410 #:vespene 60 #:supply-used 22 #:supply-cap 31))
+  (define st-pvp-nat (make-macro-engine-state))
+  (define out-pvp-nat
+    (step-macro-engine!
+     st-pvp-nat
+     (mk-step-input #:frame 2950 #:race 'Protoss #:enemy-race 'Protoss
+                    #:minerals 410 #:gas 60 #:supply-used 22 #:supply-cap 31
+                    #:mineral-harvesters 16 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'nexus 1 'pylon 2 'gateway 2 'assimilator 2)
+                    #:total-bldgs (hasheq 'nexus 1 'pylon 2 'gateway 2 'assimilator 2 'cybernetics-core 1)
+                    #:units (hasheq 'probe 22)
+                    #:perception fp-pvp-scout)))
+  (check-equal? (bo-playbook-id (bo-front-result-active-playbook (macro-step-output-bo-front out-pvp-nat)))
+                'PvP-2GATE-EXPAND-BLINK-IMMORTAL
+                "w27-c1: Enemy scout near home + enemy-main Pylon NEVER false-branches to PvP-ANTI-1BASE-ALLIN")
+  (check-true (orders-have-sym? (macro-step-output-orders out-pvp-nat) 'nexus)
+              "w27-c2: Disjoint [22 expand] starts PvP Natural Nexus (~131s) while cybernetics-core is completing")
+
+  ;; 2. Full closed-loop PvP trajectory (`Protoss` `peaceful-macro-mirror`) starts Natural < 150s (`0` pro-curve failures).
+  ;;    Because LotV Nexus construction takes 71.0s, `final-bases >= 2` at 221.0s strictly proves Natural started <= 150.0s!
+  (define pvp-traj
+    (run-headless-macro-trajectory 'Protoss 'peaceful-macro-mirror #:horizon-frames (SC2-SECONDS->FRAMES 221.0)))
+  (check-true (hms-trajectory-result-passed? pvp-traj)
+              (format "w27-c3: Closed-loop PvP starts Natural < 150s with zero diagnostics (diag=~a)"
+                      (hms-trajectory-result-diagnostics pvp-traj)))
+  (check-true (>= (hms-trajectory-result-final-bases pvp-traj) 2)
+              "w27-c4: Closed-loop PvP completes 71s Natural Nexus before 221s (Natural start <= 150s)"))
+
+;; (w27-d) Continuous Anti-Reaper (`reaper >= 6`) Counter-Comp + Defensive Anchor Across T/Z/P,
+;;          plus Mature 3-Base ZvT Upgrade Continuity (`#5172076`)!
+(let ()
+  (define owm-reapers
+    (mk-owm-summary #:frame 5400 #:enemy-race 'Terran #:confirmed-bases 2
+                    #:believed-army-sup 10 #:believed-army-val 800 #:imminent-sup 8
+                    #:known-units (hasheq 'reaper 8)))
+
+  ;; 1. Terran vs 8 Reapers: scores `marauder` / `hellion` / `siege-tank` strictly above `marine` + builds `'bunker`!
+  (define inp-t-rpr
+    (mk-step-input #:frame 5400 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 600 #:gas 200 #:supply-used 42 #:supply-cap 78
+                   #:mineral-harvesters 30 #:gas-harvesters 8
+                   #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 5 'refinery 3
+                                         'barracks 2 'barracks-techlab 1 'barracks-reactor 1
+                                         'factory 1 'factory-techlab 1)
+                   #:units (hasheq 'scv 38 'marine 4)
+                   #:researched-upgrades '(stimpack concussive-shells)
+                   #:owm owm-reapers))
+  (define sc-t-rpr (score-candidate-combat-units inp-t-rpr (build-believed-enemy-distribution inp-t-rpr)))
+  (check-true (> (hash-ref sc-t-rpr 'marauder 0.0) (hash-ref sc-t-rpr 'marine 0.0))
+              "w27-d1: Terran scores Armored Concussive Marauder strictly above fragile Marine vs Reapers")
+  (check-true (> (hash-ref sc-t-rpr 'hellion 0.0) (hash-ref sc-t-rpr 'marine 0.0))
+              "w27-d2: Terran scores 4.25-speed anti-Light Hellion strictly above Marine vs Reapers")
+  (check-true (> (hash-ref sc-t-rpr 'siege-tank 0.0) (hash-ref sc-t-rpr 'marine 0.0))
+              "w27-d3: Terran scores 13t Armored Siege Tank strictly above Marine vs Reapers")
+  (define out-t-rpr (step-macro-engine! (make-macro-engine-state) inp-t-rpr))
+  (define t-rpr-ords (macro-step-output-orders out-t-rpr))
+  (check-true (or (orders-have-sym? t-rpr-ords 'marauder)
+                  (orders-have-sym? t-rpr-ords 'siege-tank)
+                  (orders-have-sym? t-rpr-ords 'hellion))
+              "w27-d4: Terran trains Marauder/SiegeTank/Hellion counter vs 8 Reapers")
+  (check-true (orders-have-sym? t-rpr-ords 'bunker)
+              "w27-d5: Terran proactively builds defensive Bunker anchor vs 8 Reapers")
+
+  ;; 2. Zerg vs 8 Reapers: scores `roach` strictly above `zergling` + builds `'spine-crawler`!
+  (define inp-z-rpr
+    (mk-step-input #:frame 5400 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 600 #:gas 150 #:supply-used 54 #:supply-cap 78 #:larva-count 4
+                   #:mineral-harvesters 32 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'hatchery 2 'lair 1 'extractor 2 'spawning-pool 1 'roach-warren 1)
+                   #:units (hasheq 'drone 38 'queen 3 'roach 2 'overlord 8)
+                   #:researched-upgrades '(metabolic-boost)
+                   #:owm owm-reapers))
+  (define sc-z-rpr (score-candidate-combat-units inp-z-rpr (build-believed-enemy-distribution inp-z-rpr)))
+  (check-true (> (hash-ref sc-z-rpr 'roach 0.0) (hash-ref sc-z-rpr 'zergling 0.0))
+              "w27-d6: Zerg scores Armored Roach strictly above fragile Zergling vs Reapers")
+  (define out-z-rpr (step-macro-engine! (make-macro-engine-state) inp-z-rpr))
+  (define z-rpr-ords (macro-step-output-orders out-z-rpr))
+  (check-true (orders-have-sym? z-rpr-ords 'roach)
+              "w27-d7: Zerg morphs Roaches vs 8 Reapers")
+  (check-true (orders-have-sym? z-rpr-ords 'spine-crawler)
+              "w27-d8: Zerg proactively builds defensive Spine Crawler anchor vs 8 Reapers")
+
+  ;; 3. Protoss vs 8 Reapers: scores `stalker` & `adept` strictly above `zealot` + builds `'shield-battery`!
+  (define inp-p-rpr
+    (mk-step-input #:frame 5400 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 600 #:gas 200 #:supply-used 42 #:supply-cap 78
+                   #:mineral-harvesters 30 #:gas-harvesters 8
+                   #:ready-bldgs (hasheq 'nexus 2 'pylon 5 'assimilator 3
+                                         'gateway 1 'warp-gate 3 'cybernetics-core 1)
+                   #:units (hasheq 'probe 38 'stalker 2)
+                   #:researched-upgrades '(warp-gate-research)
+                   #:owm owm-reapers))
+  (define sc-p-rpr (score-candidate-combat-units inp-p-rpr (build-believed-enemy-distribution inp-p-rpr)))
+  (check-true (> (hash-ref sc-p-rpr 'stalker 0.0) (hash-ref sc-p-rpr 'zealot 0.0))
+              "w27-d9: Protoss scores 6t Armored Stalker strictly above kited Zealot vs Reapers")
+  (check-true (> (hash-ref sc-p-rpr 'adept 0.0) (hash-ref sc-p-rpr 'zealot 0.0))
+              "w27-d10: Protoss scores anti-Light Adept strictly above Zealot vs Reapers")
+  (define out-p-rpr (step-macro-engine! (make-macro-engine-state) inp-p-rpr))
+  (define p-rpr-ords (macro-step-output-orders out-p-rpr))
+  (check-true (or (orders-have-sym? p-rpr-ords 'stalker)
+                  (orders-have-sym? p-rpr-ords 'adept))
+              "w27-d11: Protoss warps Stalker/Adept ahead of Zealot vs 8 Reapers")
+  (check-true (orders-have-sym? p-rpr-ords 'shield-battery)
+              "w27-d12: Protoss proactively builds Shield Battery anchor vs 8 Reapers")
+
+  ;; 4. Mature 3-base `50w` ZvT under midgame outer-perimeter `'defend-rush` standoff (`#5172076`):
+  ;;    researches `+2` upgrades past `+1` and builds missing `evolution-chamber` instead of stalling at Upg=1!
+  (define fp-zvt-standoff
+    (build-frame-perception
+     12000
+     (list (mk-fp-unit 1 'drone 32.0 32.0)
+           (mk-fp-unit 2 'roach 54.0 34.0) (mk-fp-unit 3 'roach 55.0 34.0)
+           (mk-fp-unit 4 'hydralisk 53.0 34.0) (mk-fp-unit 5 'hydralisk 53.5 34.5))
+     (list (mk-fp-unit 10 'lair 32.0 32.0)
+           (mk-fp-unit 11 'hatchery 52.0 32.0)
+           (mk-fp-unit 12 'hatchery 32.0 56.0)
+           (mk-fp-unit 13 'spawning-pool 35.0 30.0)
+           (mk-fp-unit 14 'roach-warren 35.0 33.0)
+           (mk-fp-unit 15 'hydralisk-den 38.0 30.0)
+           (mk-fp-unit 16 'evolution-chamber 29.0 30.0)
+           (mk-fp-unit 17 'evolution-chamber 29.0 33.0))
+     ;; Enemy Bio/Tank holding 30t outside Natural Hatchery (26t < 30t <= 34t -> outer standoff `defend-rush`)!
+     (list (mk-fp-unit 901 'siege-tank-sieged 82.0 32.0)
+           (mk-fp-unit 902 'siege-tank-sieged 82.5 32.0)
+           (mk-fp-unit 903 'siege-tank-sieged 82.0 32.5)
+           (mk-fp-unit 904 'siege-tank-sieged 82.5 32.5)
+           (mk-fp-unit 905 'marine 81.0 32.0)
+           (mk-fp-unit 906 'marine 81.5 32.5)
+           (mk-fp-unit 907 'marine 81.0 32.5)
+           (mk-fp-unit 908 'marine 81.5 32.0))
+     '()
+     #:race 'Zerg #:minerals 520 #:vespene 360 #:supply-used 108 #:supply-cap 146))
+  (define out-zvt-upg
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 12000 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 520 #:gas 360 #:supply-used 108 #:supply-cap 146
+                    #:larva-count 3 #:mineral-harvesters 41 #:gas-harvesters 9
+                    #:ready-bldgs (hasheq 'lair 1 'hatchery 2 'spawning-pool 1 'roach-warren 1
+                                          'hydralisk-den 1 'evolution-chamber 2 'extractor 4)
+                    #:units (hasheq 'drone 50 'queen 4 'roach 10 'hydralisk 8 'overlord 14)
+                    #:researched-upgrades '(metabolic-boost glial-reconstitution grooved-spines muscular-augments
+                                            zerg-missile-weapons-1 zerg-ground-armor-1)
+                    #:perception fp-zvt-standoff)))
+  (define zvt-upg-ords (macro-step-output-orders out-zvt-upg))
+  (check-true (or (orders-have-sym? zvt-upg-ords 'zerg-missile-weapons-2)
+                  (orders-have-sym? zvt-upg-ords 'zerg-ground-armor-2))
+              "w27-d13: Mature 3-base ZvT continues +2/+2 Evolution Chamber upgrades despite outer standoff"))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))

@@ -602,6 +602,160 @@
   (check-true! (< sb-obs-keys 0.0)
                (format "1 visible scout worker vs 5-base 80-sup fog army must keep snowball-adv < 0.0 (got ~a)" sb-obs-keys)))
 
+;; -----------------------------------------------------------------------------
+;; 6. Wave 27 Bidirectional Neuro-Stochastic Alignment:
+;;    Midgame Timing / Anti-Greedy-Macro Push, Maxed Siege-Breaker,
+;;    OWM Epistemic `sigma_fog`, Upper-Quantile Tail, & `lambda_risk(d)`
+;; -----------------------------------------------------------------------------
+
+;; 6a. 55-supply Terran bio-tank timing vs greedy 5-base Zerg (parity 1.15x & 0.98x)
+;;     and 175-supply mineral-bank siege-breaker activate push > hold across Z/T/P
+(for ([r (in-list '(Terran Protoss Zerg))])
+  (let* ([gf-timing-115x-fog
+          (make-belief-consistent-goal-features
+           #:race r
+           #:workers 56.0
+           #:ready-bases 3
+           #:ready-geysers 5
+           #:our-bases 3
+           #:enemy-estimated-bases 5
+           #:supply-used 111.0
+           #:ally-army-supply 55.0
+           #:ally-army-val 2530.0
+           #:visible-enemy-val 0.0
+           #:believed-enemy-val 2200.0 ;; 1.15x parity vs greedy 5-base opponent
+           #:t2-ready #t
+           #:fog-sigma 0.45
+           #:elapsed-sec 450.0)]
+         [acts-115x-fog (evaluate-goal-cortex gf-timing-115x-fog)]
+         [gf-timing-115x-anchored
+          (make-belief-consistent-goal-features
+           #:race r
+           #:workers 56.0
+           #:ready-bases 3
+           #:ready-geysers 5
+           #:our-bases 3
+           #:enemy-estimated-bases 5
+           #:supply-used 111.0
+           #:ally-army-supply 55.0
+           #:ally-army-val 2530.0
+           #:visible-enemy-val 2200.0
+           #:believed-enemy-val 2200.0
+           #:t2-ready #t
+           #:fog-sigma 0.45
+           #:elapsed-sec 450.0)]
+         [acts-115x-anch (evaluate-goal-cortex gf-timing-115x-anchored)]
+         [gf-anti-greed-098x
+          (make-belief-consistent-goal-features
+           #:race r
+           #:workers 58.0
+           #:ready-bases 3
+           #:ready-geysers 5
+           #:our-bases 3
+           #:enemy-estimated-bases 5
+           #:supply-used 114.0
+           #:ally-army-supply 56.0
+           #:ally-army-val 2450.0
+           #:visible-enemy-val 2500.0
+           #:believed-enemy-val 2500.0 ;; 0.98x parity punishing 5-base greedy macro
+           #:t2-ready #t
+           #:elapsed-sec 465.0)]
+         [acts-098x (evaluate-goal-cortex gf-anti-greed-098x)]
+         [gf-maxed-175
+          (make-belief-consistent-goal-features
+           #:race r
+           #:workers 68.0
+           #:ready-bases 4
+           #:ready-geysers 7
+           #:avail-min 1800.0
+           #:avail-gas 650.0
+           #:our-bases 4
+           #:enemy-estimated-bases 4
+           #:supply-used 175.0
+           #:ally-army-supply 107.0
+           #:ally-army-val 6800.0
+           #:visible-enemy-val 6200.0
+           #:believed-enemy-val 6200.0
+           #:t2-ready #t
+           #:t3-ready #t
+           #:elapsed-sec 720.0)]
+         [acts-maxed (evaluate-goal-cortex gf-maxed-175)])
+    (check-true! (> (goal-activations-push acts-115x-fog) (+ (goal-activations-hold acts-115x-fog) 0.25))
+                 (format "W27 6a (~a): 55-sup 1.15x timing vs 5b Zerg (vis=0) push (~a) > hold (~a) + 0.25"
+                         r (goal-activations-push acts-115x-fog) (goal-activations-hold acts-115x-fog)))
+    (check-true! (> (goal-activations-push acts-115x-anch) (+ (goal-activations-hold acts-115x-anch) 0.20))
+                 (format "W27 6a (~a): 55-sup 1.15x timing vs 5b Zerg (anchored) push (~a) > hold (~a) + 0.20"
+                         r (goal-activations-push acts-115x-anch) (goal-activations-hold acts-115x-anch)))
+    (check-true! (> (goal-activations-push acts-098x) (goal-activations-hold acts-098x))
+                 (format "W27 6a (~a): 56-sup 0.98x anti-greed vs 5b opponent push (~a) > hold (~a)"
+                         r (goal-activations-push acts-098x) (goal-activations-hold acts-098x)))
+    (check-true! (and (> (goal-activations-push acts-maxed) 0.68)
+                      (< (goal-activations-hold acts-maxed) 0.25))
+                 (format "W27 6a (~a): 175-sup + 1800M bank siege-breaker push (~a) > 0.68 & hold (~a) < 0.25"
+                         r (goal-activations-push acts-maxed) (goal-activations-hold acts-maxed)))))
+
+;; 6b. Bidirectional Neuro-Stochastic Alignment: `sigma_fog`, upper-quantile tail,
+;;     CVaR feature blending, and continuous `goal-tactical-risk-weight` (`lambda_risk(d)`)
+(let* ([owm-clear (make-opponent-world-model 'Zerg)]
+       [sum-clear
+        (step-opponent-world-model!
+         owm-clear
+         (hasheq 'frame 4480 'enemy-race 'Zerg
+                 'enemy-buildings (list (hasheq 'id 1 'type 'hatchery 'x 160.0 'y 160.0 'build-progress 1.0)
+                                        (hasheq 'id 2 'type 'hatchery 'x 142.0 'y 150.0 'build-progress 1.0))
+                 'enemy-units (for/list ([i (in-range 12)])
+                                (hasheq 'id (+ 100 i) 'type 'roach 'x 135.0 'y (+ 140.0 (* 0.5 i)) 'hp 145))))]
+       [owm-foggy (make-opponent-world-model 'Zerg)]
+       [sum-foggy
+        (step-opponent-world-model!
+         owm-foggy
+         (hasheq 'frame 11200 'enemy-race 'Zerg
+                 'enemy-buildings (list (hasheq 'id 11 'type 'hatchery 'x 160.0 'y 160.0 'build-progress 1.0))
+                 'enemy-units '()))]
+       [sig-clear (owm-epistemic-fog-uncertainty sum-clear #:fog-staleness 0.05)]
+       [sig-foggy (owm-epistemic-fog-uncertainty sum-foggy #:fog-staleness 0.85)]
+       [uq-lo (owm-upper-quantile-fog-army-value sum-foggy #:sigma-fog sig-foggy #:risk-weight 0.20)]
+       [uq-hi (owm-upper-quantile-fog-army-value sum-foggy #:sigma-fog sig-foggy #:risk-weight 0.95)]
+       [owm-temp (make-opponent-world-model 'Protoss)]
+       [sum-temp
+        (step-opponent-world-model!
+         owm-temp
+         (hasheq 'frame 12000 'enemy-race 'Protoss
+                 'enemy-buildings (list (hasheq 'id 21 'type 'nexus 'x 160.0 'y 160.0 'build-progress 1.0))
+                 'enemy-units (for/list ([i (in-range 6)])
+                                (hasheq 'id (+ 300 i) 'type 'tempest 'x 120.0 'y (+ 120.0 i) 'hp 200))))]
+       [cs-bd (owm-capital-and-siege-breakdown sum-temp)]
+       [lam-push (goal-tactical-risk-weight (goal-activations 0.5 0.5 0.5 0.5 0.5 0.7 0.85 0.15 0.05 0.6))]
+       [lam-neu  (goal-tactical-risk-weight (goal-activations 0.5 0.5 0.5 0.5 0.5 0.5 0.50 0.50 0.10 0.3))]
+       [lam-hold (goal-tactical-risk-weight (goal-activations 0.5 0.5 0.5 0.5 0.5 0.8 0.10 0.85 0.30 0.1))]
+       [gf-cvar-pos
+        (make-belief-consistent-goal-features
+         #:race 'Terran #:ally-army-supply 48.0 #:ally-army-val 2400.0
+         #:visible-enemy-val 2000.0 #:believed-enemy-val 2000.0
+         #:sim-commit-net-delta 400.0 #:sim-retreat-net-delta 0.0
+         #:sim-cvar-net-delta 250.0 #:fog-sigma 0.75)]
+       [gf-cvar-neg
+        (make-belief-consistent-goal-features
+         #:race 'Terran #:ally-army-supply 48.0 #:ally-army-val 2400.0
+         #:visible-enemy-val 2000.0 #:believed-enemy-val 2000.0
+         #:sim-commit-net-delta 400.0 #:sim-retreat-net-delta 0.0
+         #:sim-cvar-net-delta -1400.0 #:fog-sigma 0.75)])
+  (check-true! (> sig-foggy (+ sig-clear 0.25))
+               (format "W27 6b: stale unscouted OWM sigma_fog (~a) > scouted contact sigma_fog (~a) + 0.25"
+                       sig-foggy sig-clear))
+  (check-true! (> uq-hi uq-lo)
+               (format "W27 6b: upper-quantile fog army value rises with risk-weight (~a > ~a)" uq-hi uq-lo))
+  (check-true! (and (>= (hash-ref cs-bd 'capital-air-count 0.0) 6.0)
+                    (= (hash-ref cs-bd 'max-threat-range 0.0) 14.0))
+               (format "W27 6b: owm-capital-and-siege-breakdown detects >=6 Tempests at 14.0t range (~s)" cs-bd))
+  (check-true! (and (< lam-push lam-neu) (< lam-neu lam-hold))
+               (format "W27 6b: lambda_risk(d) decreases monotonically with neural push drive (~a < ~a < ~a)"
+                       lam-push lam-neu lam-hold))
+  (check-approx! lam-push 0.36 1e-6 "W27 6b: lambda_risk(0.85 - 0.15 = +0.70) = 0.85 - 0.49 = 0.36")
+  (check-true! (< (goal-features-sim-commit-adv gf-cvar-neg)
+                  (goal-features-sim-commit-adv gf-cvar-pos))
+               "W27 6b: negative tail sim-cvar-net-delta lowers belief-consistent sim-commit-adv"))
+
 (unless (null? fail-msgs)
   (error 'goal-cortex-test "~a assertions failed: ~s" (length fail-msgs) (reverse fail-msgs)))
 (printf "  [PASS] goal-cortex-test.rkt: ~a/~a assertions passed.\n" pass-count pass-count)

@@ -28,7 +28,15 @@
                   make-live-bot-runtime
                   step-live-bot-runtime!
                   set-rt-skip-build-order?!
-                  mothman-engine-v2-mode?)
+                  mothman-engine-v2-mode?
+                  rt-cheese-state
+                  set-rt-cheese-mode?!
+                  set-rt-cheese-profile!
+                  cheese-mode-active?
+                  rt-cheese-phase
+                  rt-cheese-proxy-xy
+                  rt-cheese-opening-viability
+                  ally-forward-or-proxy-structure?)
          (only-in "../lib/sc2-protobuf-ws.rkt"
                   sc2-raw-camera-move?
                   sc2-raw-unit-command?
@@ -2230,7 +2238,308 @@
                    (eq? (fairplay-unit-cmd-target-kind c) 'unit)
                    (= (fairplay-unit-cmd-target-unit-tag c) 12555))
           (set! smart-resume-emitted? #t))))
-    (check-true smart-resume-emitted? "Expected SMART (1) targeting halted CC 12555 to auto-resume construction"))))
+    (check-true smart-resume-emitted? "Expected SMART (1) targeting halted CC 12555 to auto-resume construction"))
+
+  ;; ===========================================================================
+  ;; 27. Wave 27: Single-Source Forward/Proxy Lifecycle & Continuous Opening Viability
+  ;; ===========================================================================
+  (test-case "Wave 27: in-progress proxy buildings set proxy-built-any? and avoid 95s false abort while 0-proxy deadlocks abort cleanly"
+    (define home-xy '(32.5 . 32.5))
+    (define nat-xy '(60.5 . 48.5))
+    (define pxy '(92.0 . 92.0))
+    ;; Spatial predicate checks across proxy cluster, off-axis forward proxy, home/nat, and tumors
+    (check-true (ally-forward-or-proxy-structure?
+                 (hash 'id 1 'type 'barracks 'x 95.0 'y 76.0 'build-progress 0.35)
+                 home-xy nat-xy pxy))
+    (check-true (ally-forward-or-proxy-structure?
+                 (hash 'id 2 'type 'pylon 'x 36.0 'y 86.0 'build-progress 0.25)
+                 home-xy nat-xy pxy))
+    (check-false (ally-forward-or-proxy-structure?
+                  (hash 'id 3 'type 'supply-depot 'x 36.5 'y 35.5 'build-progress 1.0)
+                  home-xy nat-xy pxy))
+    (check-false (ally-forward-or-proxy-structure?
+                  (hash 'id 4 'type 'bunker 'x 62.0 'y 50.0 'build-progress 1.0)
+                  home-xy nat-xy pxy))
+    (check-false (ally-forward-or-proxy-structure?
+                  (hash 'id 5 'type 'creep-tumor-burrowed 'x 90.0 'y 90.0 'build-progress 1.0)
+                  home-xy nat-xy pxy))
+
+    (define main-cc
+      (hash 'id 21001 'type 'command-center 'x 32.5 'y 32.5 'hp 1500 'max-hp 1500 'build-progress 1.0))
+    (define main-depot
+      (hash 'id 21002 'type 'supply-depot 'x 37.0 'y 34.0 'hp 400 'max-hp 400 'build-progress 1.0))
+    (define scvs-16
+      (for/list ([i (in-range 16)])
+        (hash 'id (+ 21100 i) 'type 'scv 'x (+ 30.0 (* 0.3 i)) 'y 31.0
+              'hp 45 'max-hp 45 'order-ability-id 295 'order-target-id 21901)))
+    (define mps-main
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 21901 i) 'type 'mineral-field 'x (+ 26.5 (* 1.0 i)) 'y 29.5 'mineral-contents 1500)))
+
+    ;; (a) In-progress proxy Barracks placed at 62.0s (frame 1388, build-progress 0.35)
+    ;;     sets proxy-built-any? = #t, persists proxy-xy, and NEVER aborts at 95.0s..105.0s!
+    (define rt-prax (make-live-bot-runtime #:race 'Terran))
+    (set-rt-cheese-mode?! rt-prax #t)
+    (set-rt-cheese-profile! rt-prax 'tvp-proxy-2rax-marauder)
+    (define inprog-rax-62s
+      (hash 'id 21501 'type 'barracks 'x 95.0 'y 76.0 'hp 420 'max-hp 1000 'build-progress 0.35))
+    (step-live-bot-runtime!
+     rt-prax
+     (hash 'frame 1388 ; 62.0s
+           'race 'Terran 'enemy-race 'Protoss
+           'minerals 160 'gas 40 'supply-used 16 'supply-cap 23
+           'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5 'enemy-x 128.5 'enemy-y 128.5
+           'ally-buildings (list main-cc main-depot inprog-rax-62s)
+           'ally-units scvs-16
+           'mineral-patches mps-main))
+    (check-true (hash-ref (rt-cheese-state rt-prax) 'proxy-built-any? #f)
+                "In-progress proxy Barracks at 62s must set proxy-built-any? = #t")
+    (check-true (pair? (rt-cheese-proxy-xy rt-prax))
+                "Proxy coordinate must be stored onto rt-cheese-state")
+    (check-true (>= (rt-cheese-opening-viability rt-prax) 0.68)
+                "Placed in-progress proxy Barracks must keep high opening-viability")
+
+    (for ([f (in-list '(2128 2150 2352))]) ; 95.0s, 96.0s, 105.0s (still constructing -> 107.7s)
+      (step-live-bot-runtime!
+       rt-prax
+       (hash 'frame f
+             'race 'Terran 'enemy-race 'Protoss
+             'minerals 180 'gas 60 'supply-used 17 'supply-cap 23
+             'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5 'enemy-x 128.5 'enemy-y 128.5
+             'ally-buildings (list main-cc main-depot)
+             'in-progress-buildings (list (hash-set inprog-rax-62s 'build-progress 0.72))
+             'ally-units scvs-16
+             'mineral-patches mps-main))
+      (check-true (cheese-mode-active? rt-prax)
+                  (format "In-progress proxy Barracks in in-progress-buildings must NOT abort at frame ~a" f))
+      (check-false (eq? (rt-cheese-phase rt-prax) 'fallback)))
+
+    ;; (b) Protoss in-progress proxy Pylon placed at 57s..96s (pvt-proxy-4gate-zealot-stalker)
+    (define rt-ppyl (make-live-bot-runtime #:race 'Protoss))
+    (set-rt-cheese-mode?! rt-ppyl #t)
+    (set-rt-cheese-profile! rt-ppyl 'pvt-proxy-4gate-zealot-stalker)
+    (define main-nex
+      (hash 'id 22001 'type 'nexus 'x 32.5 'y 32.5 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0))
+    (define probes-16
+      (for/list ([i (in-range 16)])
+        (hash 'id (+ 22100 i) 'type 'probe 'x (+ 30.0 (* 0.3 i)) 'y 31.0
+              'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 298 'order-target-id 21901)))
+    (define inprog-pylon
+      (hash 'id 22501 'type 'pylon 'x 36.0 'y 86.0 'hp 120 'max-hp 200 'shield 120 'max-shield 200 'build-progress 0.35))
+    (step-live-bot-runtime!
+     rt-ppyl
+     (hash 'frame 2150 ; 96.0s
+           'race 'Protoss 'enemy-race 'Terran
+           'minerals 200 'gas 50 'supply-used 18 'supply-cap 23
+           'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5 'enemy-x 128.5 'enemy-y 128.5
+           'ally-buildings (list main-nex)
+           'in-progress-buildings (list inprog-pylon)
+           'ally-units probes-16
+           'mineral-patches mps-main))
+    (check-true (hash-ref (rt-cheese-state rt-ppyl) 'proxy-built-any? #f))
+    (check-true (cheese-mode-active? rt-ppyl) "Forward proxy Pylon must prevent 95s abort")
+
+    ;; (c) Active BUILD_BARRACKS (321) order on site at 96.0s with 0 placed foundations does NOT abort
+    (define rt-constructing (make-live-bot-runtime #:race 'Terran))
+    (set-rt-cheese-mode?! rt-constructing #t)
+    (set-rt-cheese-profile! rt-constructing 'tvp-proxy-2rax-marauder)
+    (define proxy-scv-building
+      (hash 'id 21199 'type 'scv 'x 94.5 'y 75.5 'hp 45 'max-hp 45
+            'order-ability-id 321 'order-target-x 95.0 'order-target-y 76.0))
+    (step-live-bot-runtime!
+     rt-constructing
+     (hash 'frame 2150 ; 96.0s
+           'race 'Terran 'enemy-race 'Protoss
+           'minerals 150 'gas 0 'supply-used 17 'supply-cap 23
+           'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5 'enemy-x 128.5 'enemy-y 128.5
+           'ally-buildings (list main-cc main-depot)
+           'ally-units (cons proxy-scv-building scvs-16)
+           'mineral-patches mps-main))
+    (check-true (cheese-mode-active? rt-constructing)
+                "Active BUILD_BARRACKS worker on proxy site must prevent abort at 96.0s")
+
+    ;; (d) Zero proxy buildings AND zero active BUILD_* builders at 96.0s DOES abort cleanly to 'fallback
+    (define rt-deadlock (make-live-bot-runtime #:race 'Terran))
+    (set-rt-cheese-mode?! rt-deadlock #t)
+    (set-rt-cheese-profile! rt-deadlock 'tvp-proxy-2rax-marauder)
+    (step-live-bot-runtime!
+     rt-deadlock
+     (hash 'frame 2150 ; 96.0s
+           'race 'Terran 'enemy-race 'Protoss
+           'minerals 350 'gas 0 'supply-used 16 'supply-cap 23
+           'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5 'enemy-x 128.5 'enemy-y 128.5
+           'ally-buildings (list main-cc main-depot)
+           'ally-units scvs-16
+           'mineral-patches mps-main))
+    (check-true (< (rt-cheese-opening-viability rt-deadlock) 0.22)
+                "Zero proxy structures and zero active builders at 96.0s must drop opening-viability < 0.22")
+    (check-false (cheese-mode-active? rt-deadlock))
+    (check-equal? (rt-cheese-phase rt-deadlock) 'fallback)
+
+    ;; (e) Late-dispatch proxy playbook (pvt-proxy-stargate-voidray, dispatch 65s) stays viable at 96.0s
+    (define rt-late-sg (make-live-bot-runtime #:race 'Protoss))
+    (set-rt-cheese-mode?! rt-late-sg #t)
+    (set-rt-cheese-profile! rt-late-sg 'pvt-proxy-stargate-voidray)
+    (step-live-bot-runtime!
+     rt-late-sg
+     (hash 'frame 2150 ; 96.0s
+           'race 'Protoss 'enemy-race 'Terran
+           'minerals 180 'gas 150 'supply-used 22 'supply-cap 31
+           'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5 'enemy-x 128.5 'enemy-y 128.5
+           'ally-buildings (list main-nex)
+           'ally-units probes-16
+           'mineral-patches mps-main))
+    (check-true (cheese-mode-active? rt-late-sg)
+                "65s-dispatch proxy Stargate must remain viable at 96.0s during cross-map walk"))
+
+  ;; ===========================================================================
+  ;; 28. Wave 27: Non-Depleted Geyser Accounting & Late-Game Gas Transfer (18:00)
+  ;; ===========================================================================
+  (test-case "Wave 27: depleted Refineries/Assimilators at 18:00 are excluded from ready-geysers so replacement geysers build and workers evacuate"
+    ;; Terran 18:00 (frame 24192): 4 Orbitals (Main, Nat, 3rd, 4th), 4 depleted Refineries on Main/Nat
+    ;; (vespene-contents = 0), and 4 open live Vespene Geysers (vespene-contents = 2250) on 3rd/4th bases.
+    (define rt-gas-t (make-live-bot-runtime #:race 'Terran))
+    (define ocs-4
+      (list (hash 'id 30001 'type 'orbital-command 'x 32.5 'y 32.5 'hp 1500 'max-hp 1500 'build-progress 1.0 'energy 60.0)
+            (hash 'id 30002 'type 'orbital-command 'x 60.5 'y 48.5 'hp 1500 'max-hp 1500 'build-progress 1.0 'energy 60.0)
+            (hash 'id 30003 'type 'orbital-command 'x 92.5 'y 48.5 'hp 1500 'max-hp 1500 'build-progress 1.0 'energy 60.0)
+            (hash 'id 30004 'type 'orbital-command 'x 92.5 'y 82.5 'hp 1500 'max-hp 1500 'build-progress 1.0 'energy 60.0)))
+    (define depleted-refs-4
+      (list (hash 'id 30101 'type 'refinery 'x 35.5 'y 28.5 'hp 500 'max-hp 500 'build-progress 1.0
+                  'vespene-contents 0 'assigned-harvesters 3 'ideal-harvesters 0)
+            (hash 'id 30102 'type 'refinery 'x 28.5 'y 35.5 'hp 500 'max-hp 500 'build-progress 1.0
+                  'vespene-contents 0 'assigned-harvesters 3 'ideal-harvesters 0)
+            (hash 'id 30103 'type 'refinery 'x 63.5 'y 44.5 'hp 500 'max-hp 500 'build-progress 1.0
+                  'vespene-contents 0 'assigned-harvesters 3 'ideal-harvesters 0)
+            (hash 'id 30104 'type 'refinery 'x 56.5 'y 51.5 'hp 500 'max-hp 500 'build-progress 1.0
+                  'vespene-contents 0 'assigned-harvesters 3 'ideal-harvesters 0)))
+    (define tech-bldgs-t
+      (list (hash 'id 30201 'type 'barracks 'x 38.5 'y 36.5 'hp 1000 'max-hp 1000 'build-progress 1.0 'add-on-tag 30211)
+            (hash 'id 30211 'type 'barracks-techlab 'x 41.0 'y 36.0 'hp 400 'max-hp 400 'build-progress 1.0)
+            (hash 'id 30202 'type 'factory 'x 38.5 'y 41.5 'hp 1250 'max-hp 1250 'build-progress 1.0 'add-on-tag 30212)
+            (hash 'id 30212 'type 'factory-techlab 'x 41.0 'y 41.0 'hp 400 'max-hp 400 'build-progress 1.0)
+            (hash 'id 30203 'type 'starport 'x 44.5 'y 36.5 'hp 1300 'max-hp 1300 'build-progress 1.0 'add-on-tag 30213)
+            (hash 'id 30213 'type 'starport-reactor 'x 47.0 'y 36.0 'hp 400 'max-hp 400 'build-progress 1.0)))
+    (define geysers-all
+      (list (hash 'id 30801 'type 'vespene-geyser 'x 35.5 'y 28.5 'vespene-contents 0)
+            (hash 'id 30802 'type 'vespene-geyser 'x 28.5 'y 35.5 'vespene-contents 0)
+            (hash 'id 30803 'type 'vespene-geyser 'x 63.5 'y 44.5 'vespene-contents 0)
+            (hash 'id 30804 'type 'vespene-geyser 'x 56.5 'y 51.5 'vespene-contents 0)
+            (hash 'id 30901 'type 'vespene-geyser 'x 95.5 'y 44.5 'vespene-contents 2250)
+            (hash 'id 30902 'type 'vespene-geyser 'x 88.5 'y 51.5 'vespene-contents 2250)
+            (hash 'id 30903 'type 'vespene-geyser 'x 95.5 'y 78.5 'vespene-contents 2250)
+            (hash 'id 30904 'type 'vespene-geyser 'x 88.5 'y 85.5 'vespene-contents 2250)))
+    (define mps-exp
+      (append
+       (for/list ([i (in-range 8)])
+         (hash 'id (+ 30701 i) 'type 'mineral-field 'x (+ 88.5 (* 1.0 i)) 'y 45.5 'mineral-contents 1500))
+       (for/list ([i (in-range 8)])
+         (hash 'id (+ 30721 i) 'type 'mineral-field 'x (+ 88.5 (* 1.0 i)) 'y 79.5 'mineral-contents 1500))))
+    (define min-tag-set (for/seteqv ([m (in-list mps-exp)]) (hash-ref m 'id 0)))
+    (define depleted-ref-tag-set (list->seteqv '(30101 30102 30103 30104)))
+    (define open-exp-geyser-set (list->seteqv '(30901 30902 30903 30904)))
+    ;; 6 SCVs stuck targeting depleted Refineries + 38 SCVs mining expansion minerals
+    (define scvs-stuck-gas
+      (list (hash 'id 30501 'type 'scv 'x 35.0 'y 29.0 'hp 45 'max-hp 45 'order-ability-id 295 'order-target-id 30101)
+            (hash 'id 30502 'type 'scv 'x 35.4 'y 29.0 'hp 45 'max-hp 45 'order-ability-id 295 'order-target-id 30101)
+            (hash 'id 30503 'type 'scv 'x 35.8 'y 29.0 'hp 45 'max-hp 45 'order-ability-id 295 'order-target-id 30101)
+            (hash 'id 30504 'type 'scv 'x 63.0 'y 45.0 'hp 45 'max-hp 45 'order-ability-id 295 'order-target-id 30103)
+            (hash 'id 30505 'type 'scv 'x 63.4 'y 45.0 'hp 45 'max-hp 45 'order-ability-id 295 'order-target-id 30103)
+            (hash 'id 30506 'type 'scv 'x 63.8 'y 45.0 'hp 45 'max-hp 45 'order-ability-id 295 'order-target-id 30103)))
+    (define scvs-exp-min
+      (for/list ([i (in-range 38)])
+        (define mp-id (+ (if (< i 20) 30701 30721) (modulo i 8)))
+        (hash 'id (+ 30510 i) 'type 'scv
+              'x (if (< i 20) (+ 90.0 (* 0.2 i)) (+ 90.0 (* 0.2 (- i 20))))
+              'y (if (< i 20) 47.0 81.0)
+              'hp 45 'max-hp 45 'order-ability-id 295 'order-target-id mp-id)))
+
+    (define built-replacement-refinery? #f)
+    (define evacuated-depleted-scvs? #f)
+    (define sent-to-depleted-refinery? #f)
+    (for ([f (in-range 24192 24296 4)])
+      (define r-t
+        (step-live-bot-runtime!
+         rt-gas-t
+         (hash 'frame f
+               'race 'Terran 'enemy-race 'Protoss
+               'minerals 1800 'gas 20
+               'supply-used 90 'supply-cap 150
+               'researched-upgrades '(stimpack combat-shield)
+               'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5
+               'third-x 92.5 'third-y 48.5 'enemy-x 140.5 'enemy-y 140.5
+               'ally-buildings (append ocs-4 depleted-refs-4 tech-bldgs-t)
+               'ally-units (append scvs-stuck-gas scvs-exp-min)
+               'mineral-patches mps-exp
+               'geysers geysers-all)))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r-t 'fairplay-step-result)))])
+        (define aid (fairplay-unit-cmd-ability-id c))
+        (define ttag (fairplay-unit-cmd-target-unit-tag c))
+        (when (and (= aid 320) (set-member? open-exp-geyser-set ttag)) ; 320 = BUILD_REFINERY
+          (set! built-replacement-refinery? #t))
+        (when (and (= aid 3666) (set-member? depleted-ref-tag-set ttag))
+          (set! sent-to-depleted-refinery? #t))
+        (when (and (= aid 3666)
+                   (set-member? min-tag-set ttag)
+                   (ormap (lambda (wt) (<= 30501 wt 30506)) (fairplay-unit-cmd-unit-tags c)))
+          (set! evacuated-depleted-scvs? #t))))
+    (check-true built-replacement-refinery?
+                "Depleted Refineries at 18:00 must be excluded from ready-geysers so BUILD_REFINERY (320) fires on 3rd/4th base")
+    (check-true evacuated-depleted-scvs?
+                "SCVs lingering on depleted Refineries must evacuate to active expansion mineral patches")
+    (check-false sent-to-depleted-refinery?
+                 "Must NEVER send HARVEST_GATHER onto a depleted (vespene-contents = 0) Refinery")
+
+    ;; Protoss 18:00: depleted Main Assimilator (31101, vespene = 0) + newly completed 3rd-base
+    ;; Assimilator (31105, vespene = 2250, assigned = 0) + open 3rd-base geyser (30902):
+    ;; Probes on 31101 transfer directly to live Assimilator 31105 AND BUILD_ASSIMILATOR (882) builds on 30902!
+    (define rt-gas-p (make-live-bot-runtime #:race 'Protoss))
+    (define nexuses-3
+      (list (hash 'id 31001 'type 'nexus 'x 32.5 'y 32.5 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+            (hash 'id 31002 'type 'nexus 'x 60.5 'y 48.5 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+            (hash 'id 31003 'type 'nexus 'x 92.5 'y 48.5 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)))
+    (define assim-bldgs
+      (list (hash 'id 31101 'type 'assimilator 'x 35.5 'y 28.5 'hp 450 'max-hp 450 'shield 450 'max-shield 450
+                  'build-progress 1.0 'vespene-contents 0 'assigned-harvesters 3 'ideal-harvesters 3)
+            (hash 'id 31105 'type 'assimilator 'x 95.5 'y 44.5 'hp 450 'max-hp 450 'shield 450 'max-shield 450
+                  'build-progress 1.0 'vespene-contents 2250 'assigned-harvesters 0 'ideal-harvesters 3)
+            (hash 'id 31201 'type 'pylon 'x 38.5 'y 35.5 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)
+            (hash 'id 31202 'type 'cybernetics-core 'x 41.5 'y 35.5 'hp 550 'max-hp 550 'shield 550 'max-shield 550 'build-progress 1.0)
+            (hash 'id 31203 'type 'robotics-facility 'x 41.5 'y 39.5 'hp 450 'max-hp 450 'shield 450 'max-shield 450 'build-progress 1.0)
+            (hash 'id 31204 'type 'stargate 'x 45.5 'y 39.5 'hp 600 'max-hp 600 'shield 600 'max-shield 600 'build-progress 1.0)))
+    (define probes-all
+      (append
+       (for/list ([i (in-range 3)])
+         (hash 'id (+ 31501 i) 'type 'probe 'x (+ 35.0 (* 0.3 i)) 'y 29.0
+               'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 298 'order-target-id 31101))
+       (for/list ([i (in-range 34)])
+         (hash 'id (+ 31510 i) 'type 'probe 'x (+ 90.0 (* 0.2 i)) 'y 47.0
+               'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 298 'order-target-id (+ 30701 (modulo i 8))))))
+    (define built-replacement-assim? #f)
+    (define staffed-live-assim? #f)
+    (for ([f (in-range 24192 24296 4)])
+      (define r-p
+        (step-live-bot-runtime!
+         rt-gas-p
+         (hash 'frame f
+               'race 'Protoss 'enemy-race 'Zerg
+               'minerals 1600 'gas 25
+               'supply-used 84 'supply-cap 140
+               'base-x 32.5 'base-y 32.5 'natural-x 60.5 'natural-y 48.5
+               'third-x 92.5 'third-y 48.5 'enemy-x 140.5 'enemy-y 140.5
+               'ally-buildings (append nexuses-3 assim-bldgs)
+               'ally-units probes-all
+               'mineral-patches (take mps-exp 8)
+               'geysers (take geysers-all 6))))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r-p 'fairplay-step-result)))])
+        (define aid (fairplay-unit-cmd-ability-id c))
+        (define ttag (fairplay-unit-cmd-target-unit-tag c))
+        (when (and (= aid 882) (= ttag 30902)) ; 882 = BUILD_ASSIMILATOR on open 3rd-base geyser
+          (set! built-replacement-assim? #t))
+        (when (and (= aid 3666) (= ttag 31105)) ; HARVEST_GATHER onto live 3rd-base Assimilator
+          (set! staffed-live-assim? #t))))
+    (check-true built-replacement-assim? "Expected BUILD_ASSIMILATOR (882) on open 3rd-base geyser 30902")
+    (check-true staffed-live-assim? "Expected HARVEST_GATHER (3666) staffing live replacement Assimilator 31105"))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

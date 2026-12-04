@@ -1178,7 +1178,7 @@
               (for/fold ([best-ee #f] [best-d 999.0] #:result best-ee)
                         ([ee (in-list enemy-entries)]
                          #:when (memq (fp-entry-sym ee)
-                                      '(tempest brood-lord carrier liberator-ag
+                                      '(tempest brood-lord carrier battlecruiser liberator-ag
                                         siege-tank-sieged colossus lurker-burrowed lurker-mp-burrowed)))
                 (define esym (fp-entry-sym ee))
                 (define ep (lookup-sim-unit-profile esym))
@@ -1187,9 +1187,10 @@
                       (if (eq? esym 'tempest) 14.0 (sim-unit-profile-air-range ep)) ; physics: Tempest 14.0t Kinetic Overload range
                       (sim-unit-profile-gnd-range ep)))
                 (define e-max-rng
-                  (if (eq? esym 'tempest)
-                      14.0 ; physics: Tempest 14.0t Kinetic Overload range
-                      (flmax (sim-unit-profile-gnd-range ep) (sim-unit-profile-air-range ep))))
+                  (cond
+                    [(eq? esym 'tempest) 14.0] ; physics: Tempest 14.0t Kinetic Overload range
+                    [(eq? esym 'battlecruiser) 10.0] ; physics: Battlecruiser 10.0t Yamato / move-and-shoot envelope
+                    [else (flmax (sim-unit-profile-gnd-range ep) (sim-unit-profile-air-range ep))]))
                 (define d (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
                 (if (and (fl< d best-d)
                          (or (fl> e-rng-vs-u (fl+ rng 0.5)) ; physics: enemy siege/capital outranges unit
@@ -1416,7 +1417,12 @@
                (for/or ([ee (in-list enemy-entries)])
                  (define ep (lookup-sim-unit-profile (fp-entry-sym ee)))
                  (fl>= (flmax (sim-unit-profile-gnd-range ep) (sim-unit-profile-air-range ep))
-                       9.0))) ; physics: >= 9.0t artillery shell zone requires full step-out past 15.5t
+                       9.0))) ; physics: >= 9.0t artillery shell zone requires full step-out past standoff-r
+             (define ret-verdict (squad-record-verdict sq))
+             (define req-art-standoff
+               (if ret-verdict
+                   (flmax 18.5 (sim-verdict-standoff-radius ret-verdict)) ; physics: >=18.5t Tempest / >=17.5t Tank safe clearance
+                   18.5)) ; physics: 18.5t default capital-air/artillery clearance
              (define-values (tx ty)
                (cond
                  [(and (pair? enemy-entries)
@@ -1427,6 +1433,16 @@
                          [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))])
                     (values (clamp-playable (fl+ scx (fl* SHARED-KITE-STEP-TILES (fl/ dx d))))
                             (clamp-playable (fl+ scy (fl* SHARED-KITE-STEP-TILES (fl/ dy d))))))]
+                 [(and (pair? enemy-entries)
+                       retreating-from-artillery?
+                       (fl< (dist2d scx scy ex ey) req-art-standoff))
+                  ;; Step directly outside max_enemy_weapon_range + 4.5..5.0t (>=18.5t vs Tempests)
+                  (let* ([dx (fl- scx ex)]
+                         [dy (fl- scy ey)]
+                         [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))]
+                         [rtx (clamp-playable (fl+ ex (fl* (fl+ req-art-standoff 1.5) (fl/ dx d))))] ; physics: +1.5t minimap-quantization cushion
+                         [rty (clamp-playable (fl+ ey (fl* (fl+ req-art-standoff 1.5) (fl/ dy d))))]) ; physics: +1.5t minimap-quantization cushion
+                    (values rtx rty))]
                  [(and (pair? enemy-entries) (not (point-in-safe-viewport? raw-tx raw-ty)))
                   (let* ([dx (fl- raw-tx scx)]
                          [dy (fl- raw-ty scy)]
@@ -1503,10 +1519,39 @@
             (or (and (null? enemy-entries)
                      (fl<= (dist2d ax ay SC2-DEFAULT-HOME-BASE-X SC2-DEFAULT-HOME-BASE-Y) 44.0)) ; physics: safe home-pocket rally uses MOVE; midmap march uses A-move
                 (and v (eq? (sim-verdict-recommended-action v) 'standoff))
-                (and v (fl< (sim-verdict-trade-ratio v) 0.85)))) ; governor-param: outgunned standoff repositions via MOVE, never suicide A-move
+                (and v (fl< (sim-verdict-trade-ratio v) 1.08)))) ; governor-param: outgunned <1.08x standoff repositions via MOVE, never suicide A-move
+          (define holding-outranged-standoff?
+            (and v
+                 (not (eq? (sim-verdict-recommended-action v) 'commit))
+                 (fl>= (sim-verdict-standoff-radius v) 17.0) ; physics: >=17.0t long-range capital-air / multi-siege standoff
+                 (fl< (sim-verdict-trade-ratio v) 1.08))) ; governor-param: <1.08x outgunned standoff holds outside poke range
           (define stage-kind (if stage-safe-move? 'batch-move 'batch-attack-pos))
           (define stage-ab   (if stage-safe-move? 'move 'attack))
           (cond
+            [holding-outranged-standoff?
+             ;; Critical-Mass Standoff Law: pull entire squad cleanly to (ax, ay) outside max_enemy_rng + 4.5..5.0t
+             ;; (>= 18.5t vs Tempests, >= 17.5t vs Sieged Tanks) with zero forward walk-in pokes!
+             (define pad-ax
+               (if near-enemy-e
+                   (let* ([edx (fl- ax (fp-entry-x near-enemy-e))]
+                          [edy (fl- ay (fp-entry-y near-enemy-e))]
+                          [ed (flmax 1.0 (flsqrt (fl+ (fl* edx edx) (fl* edy edy))))]
+                          [req-r (fl+ (sim-verdict-standoff-radius v) 1.2)]) ; physics: +1.2t cushion against 3.0t minimap grid quantization
+                     (if (fl< ed req-r)
+                         (clamp-playable (fl+ (fp-entry-x near-enemy-e) (fl* req-r (fl/ edx ed))))
+                         ax))
+                   ax))
+             (define pad-ay
+               (if near-enemy-e
+                   (let* ([edx (fl- ax (fp-entry-x near-enemy-e))]
+                          [edy (fl- ay (fp-entry-y near-enemy-e))]
+                          [ed (flmax 1.0 (flsqrt (fl+ (fl* edx edx) (fl* edy edy))))]
+                          [req-r (fl+ (sim-verdict-standoff-radius v) 1.2)]) ; physics: +1.2t cushion against 3.0t minimap grid quantization
+                     (if (fl< ed req-r)
+                         (clamp-playable (fl+ (fp-entry-y near-enemy-e) (fl* req-r (fl/ edy ed))))
+                         ay))
+                   ay))
+             (try-emit-point! 'batch-move 'move (map uh-tag rem-units) pad-ax pad-ay)]
             ;; Close active vanguard contact (<=12.0t): engage cohesively instead of turning backs to walk to pre-contact arc!
             [(and near-enemy-e
                   (fl<= vanguard-ed 12.0)) ; physics: <=12.0t vanguard weapon/spell contact engages cohesively
@@ -1667,13 +1712,33 @@
       (define sq (hash-ref (squad-registry-squads reg) sid))
       ;; Reserve at least 1 batch for movement/attack micro unless max-onscreen-batches == 1 and caster fires
       (define ab-cap (max 1 (- rem-on 1)))
-      (define-values (ab-batches acted-tags)
+      (define-values (raw-ab-batches acted-tags)
         (step-squad-abilities! ability-st fp sv budget oledger
                                #:ally-upgrades ally-upgrades
                                #:effects effects
                                #:max-batches ab-cap
                                #:support-tags all-onscreen-aux-tags
                                #:owner-lookup (lambda (uid) (squad-registry-owner-of reg uid))))
+      ;; Suppress offensive forward cohort Blink when holding Critical-Mass Standoff / Retreat (< 1.08x)
+      ;; so Stalkers never forward-Blink piecemeal into range-14 Tempests or Sieged Tanks!
+      (define sv-verdict (squad-view-verdict sv))
+      (define suppress-fwd-blink?
+        (and (not (eq? (squad-view-state sv) 'commit))
+             sv-verdict
+             (not (eq? (sim-verdict-recommended-action sv-verdict) 'commit))
+             (fl< (sim-verdict-trade-ratio sv-verdict) 1.08))) ; governor-param: <1.08x outgunned standoff blocks forward cohort Blink
+      (define ab-batches
+        (if suppress-fwd-blink?
+            (filter (lambda (b)
+                      (define drop-fwd-blink?
+                        (and (eq? (tactical-command-batch-ability-sym b) 'blink)
+                             (eq? (tactical-command-batch-selection-mode b) 'squad-cohort)))
+                      (when drop-fwd-blink?
+                        (for ([uid (in-list (tactical-command-batch-unit-tags b))])
+                          (hash-remove! acted-tags uid)))
+                      (not drop-fwd-blink?))
+                    raw-ab-batches)
+            raw-ab-batches))
       (for ([(t _) (in-hash acted-tags)])
         (hash-set! global-acted-tags t #t))
       (set! rem-on (- rem-on (length ab-batches)))

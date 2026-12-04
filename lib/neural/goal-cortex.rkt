@@ -14,6 +14,8 @@
          evaluate-goal-cortex
          evaluate-goal-cortex-flvec
          goal-larva-worker-fraction
+         goal-tactical-drive
+         goal-tactical-risk-weight
          format-goal-activations-line)
 
 (define GOAL-FEATURE-DIM 28) ; governor-param: 28 normalized macro + tactical input features
@@ -156,11 +158,14 @@
          #:imminent-midmap-threat [imminent-midmap-threat #f]
          #:sim-commit-net-delta [sim-commit-net-delta #f]
          #:sim-retreat-net-delta [sim-retreat-net-delta #f]
+         #:sim-cvar-net-delta [sim-cvar-net-delta #f]
          #:sim-commit-adv [sim-commit-adv #f]
          #:sim-survive-frac [sim-survive-frac #f]
+         #:sim-cvar-survive-frac [sim-cvar-survive-frac #f]
          #:sim-pre-shot-loss-frac [sim-pre-shot-loss-frac 0.0]
          #:power-spike-active [power-spike-active 0.0]
          #:fog-staleness [fog-staleness 0.20]
+         #:fog-sigma [fog-sigma #f]
          #:elapsed-sec [elapsed-sec #f]
          #:frame [frame #f]
          #:elapsed-game-phase [elapsed-game-phase #f])
@@ -254,36 +259,69 @@
   (define ac-fl
     (if (real? army-cap-frac)
         (flclamp (->fl army-cap-frac) 0.0 1.0)
-        (flclamp (fl/ army-sup-fl 120.0) 0.0 1.0))) ; physics: 120 army supply maxout scale
+        (let ([raw-ac (flclamp (fl/ army-sup-fl 120.0) 0.0 1.0)]) ; physics: 120 army supply maxout scale
+          (if (and (real? supply-used) (fl>= (->fl supply-used) 165.0)) ; pro-data: >= 165 total supply near-maxout regime
+              (flmax raw-ac (flclamp (fl/ (fl- (->fl supply-used) 65.0) 125.0) 0.0 1.0)) ; physics: total supply cap saturation fraction
+              raw-ac))))
   (define aval-fl
     (if (real? ally-army-val)
         (flmax 0.0 (->fl ally-army-val))
         (fl* 75.0 army-sup-fl))) ; physics: ~75 resource value per army supply
+  (define remax-aval-fl
+    (if (and (real? supply-used)
+             (fl>= (->fl supply-used) 165.0) ; pro-data: >=165 near-maxout supply remax regime
+             (or (fl> (->fl avail-min) 600.0) (fl> (->fl avail-gas) 250.0))) ; pro-data: >600M / >250G unspent remax reserve
+        (let ([surplus-bank (fl+ (flmax 0.0 (fl- (->fl avail-min) 600.0))
+                                 (fl* 1.5 (flmax 0.0 (fl- (->fl avail-gas) 250.0))))]) ; physics: mineral + 1.5*gas remax combat value
+          (fl+ aval-fl (fl* 0.65 (flmin 3200.0 surplus-bank)))) ; physics: immediate remax wave combat value
+        aval-fl))
   (define vval-fl (flmax 0.0 (->fl visible-enemy-val)))
   ;; Zero passive fog discount: believed enemy value is strictly >= visible enemy value
   (define bval-fl
     (if (real? believed-enemy-val)
         (flmax vval-fl (->fl believed-enemy-val))
         vval-fl))
-  (define vp-fl
-    (if (real? visible-log-parity)
-        (flclamp (->fl visible-log-parity) -1.0 1.0)
-        (flclamp (fltanh-safe (fllog (fl/ (fl+ aval-fl 150.0) (fl+ vval-fl 150.0)))) -1.0 1.0))) ; physics: smoothed visible log-parity
-  (define raw-bp-fl
-    (if (real? believed-log-parity)
-        (flclamp (->fl believed-log-parity) -1.0 1.0)
-        (flclamp (fltanh-safe (fllog (fl/ (fl+ aval-fl 200.0) (fl+ bval-fl 200.0)))) -1.0 1.0))) ; physics: smoothed believed log-parity
-  (define bp-fl
-    (if (and enemy-army-wiped? (fl>= aval-fl 600.0)) ; physics: >= 600 surviving army value after enemy wipe
-        (flmax 0.55 raw-bp-fl) ; governor-param: post-wipe counter-push parity floor
-        raw-bp-fl))
-  (define ht-fl
+  (define ht-est-pre
     (if (real? imminent-home-threat)
         (flclamp (->fl imminent-home-threat) 0.0 1.0)
         (let ([hv (flmax 0.0 (->fl home-enemy-val))])
           (if (fl<= hv 0.0)
               0.0
-              (flclamp (fltanh-safe (fl/ hv (flmax 200.0 (fl+ (fl* 0.70 aval-fl) 150.0)))) 0.0 1.0))))) ; physics: home threat ratio
+              (flclamp (fltanh-safe (fl/ hv (flmax 200.0 (fl+ (fl* 0.70 aval-fl) 150.0)))) 0.0 1.0)))))
+  ;; Multi-base defender dispersion aligned with `squad-registry.rkt`:
+  ;; When holding a cohesive >=44-supply army on >=3 bases with low home threat (<0.25) and >=0.90x raw parity,
+  ;; a greedy opponent's standing army is stretched across extra bases by `1 / (1 + 0.22 * extra_bases)`.
+  (define extra-enemy-bases (flmax 0.0 (fl- en-est-b-fl our-b-fl)))
+  (define contested-bval-fl
+    (if (and (fl>= army-sup-fl 44.0) ; pro-data: >=44 supply cohesive timing army
+             (fl>= our-b-fl 3.0) ; pro-data: >=3 established macro bases
+             (fl< ht-est-pre 0.25) ; governor-param: <0.25 low home threat
+             (fl> extra-enemy-bases 0.0)
+             (fl>= remax-aval-fl (fl* 0.90 bval-fl))) ; pro-data: >=0.90x raw parity prevents outnumbered suicide
+        (fl/ bval-fl (fl+ 1.0 (fl* 0.22 extra-enemy-bases))) ; physics: 0.22 per-base defender dispersion
+        bval-fl))
+  (define eff-aval-fl
+    (if (fl>= remax-aval-fl (fl* 0.85 bval-fl)) remax-aval-fl aval-fl))
+  (define sig-fl
+    (if (real? fog-sigma)
+        (flclamp (->fl fog-sigma) 0.0 1.0)
+        0.0))
+  (define cvar-w
+    (flclamp (fl+ 0.20 (fl* 0.45 sig-fl)) 0.20 0.65)) ; governor-param: epistemic CVaR tail blend weight
+  (define vp-fl
+    (if (real? visible-log-parity)
+        (flclamp (->fl visible-log-parity) -1.0 1.0)
+        (let ([eff-vv (if (fl< contested-bval-fl bval-fl) (flmin vval-fl contested-bval-fl) vval-fl)])
+          (flclamp (fltanh-safe (fllog (fl/ (fl+ eff-aval-fl 150.0) (fl+ eff-vv 150.0)))) -1.0 1.0)))) ; physics: smoothed visible log-parity
+  (define raw-bp-fl
+    (if (real? believed-log-parity)
+        (flclamp (->fl believed-log-parity) -1.0 1.0)
+        (flclamp (fltanh-safe (fllog (fl/ (fl+ eff-aval-fl 200.0) (fl+ contested-bval-fl 200.0)))) -1.0 1.0))) ; physics: smoothed believed log-parity
+  (define bp-fl
+    (if (and enemy-army-wiped? (fl>= aval-fl 600.0)) ; physics: >= 600 surviving army value after enemy wipe
+        (flmax 0.55 raw-bp-fl) ; governor-param: post-wipe counter-push parity floor
+        raw-bp-fl))
+  (define ht-fl ht-est-pre)
   (define mt-fl
     (if (real? imminent-midmap-threat)
         (flclamp (->fl imminent-midmap-threat) 0.0 1.0)
@@ -294,17 +332,32 @@
     (cond
       [(real? sim-commit-adv) (flclamp (->fl sim-commit-adv) -1.0 1.0)]
       [(and (real? sim-commit-net-delta) (real? sim-retreat-net-delta))
-       (flclamp (fltanh-safe (fl/ (fl- (->fl sim-commit-net-delta) (->fl sim-retreat-net-delta))
+       (define exp-net (->fl sim-commit-net-delta))
+       (define eff-net
+         (if (real? sim-cvar-net-delta)
+             (fl+ (fl* (fl- 1.0 cvar-w) exp-net)
+                  (fl* cvar-w (->fl sim-cvar-net-delta)))
+             exp-net))
+       (flclamp (fltanh-safe (fl/ (fl- eff-net (->fl sim-retreat-net-delta))
                                   (flmax 250.0 aval-fl)))
                 -1.0 1.0)]
       [else
-       (flclamp (fltanh-safe (fl/ (fl- aval-fl bval-fl)
-                                  (flmax 250.0 (fl+ aval-fl (fl* 0.50 bval-fl)))))
+       (define risk-bval (fl* contested-bval-fl (fl+ 1.0 (fl* 0.18 sig-fl)))) ; governor-param: epistemic fog overhang prior
+       (flclamp (fltanh-safe (fl/ (fl- eff-aval-fl risk-bval)
+                                  (flmax 250.0 (fl+ eff-aval-fl (fl* 0.50 risk-bval)))))
                 -1.0 1.0)])) ; physics: belief-consistent net combat value proxy
   (define ss-fl
-    (if (real? sim-survive-frac)
-        (flclamp (->fl sim-survive-frac) 0.0 1.0)
-        (flclamp (fl/ (fl+ aval-fl 150.0) (fl+ aval-fl bval-fl 150.0)) 0.0 1.0))) ; physics: belief-consistent survival fraction
+    (cond
+      [(and (real? sim-survive-frac) (real? sim-cvar-survive-frac))
+       (flclamp (fl+ (fl* (fl- 1.0 cvar-w) (->fl sim-survive-frac))
+                     (fl* cvar-w (->fl sim-cvar-survive-frac)))
+                0.0 1.0)]
+      [(real? sim-survive-frac)
+       (flclamp (->fl sim-survive-frac) 0.0 1.0)]
+      [else
+       (flclamp (fl/ (fl+ aval-fl 150.0) (fl+ aval-fl bval-fl 150.0)) 0.0 1.0)])) ; physics: belief-consistent survival fraction
+  (define eff-stale-fl
+    (flclamp (flmax (->fl fog-staleness) (fl* 0.65 sig-fl)) 0.0 1.0)) ; governor-param: epistemic fog-sigma coupling
   (define phase-fl
     (cond
       [(real? elapsed-game-phase) (flclamp (->fl elapsed-game-phase) 0.0 1.0)]
@@ -335,7 +388,7 @@
    ss-fl
    (flclamp (->fl sim-pre-shot-loss-frac) 0.0 1.0)
    (flclamp (->bool-or-fl power-spike-active) 0.0 1.0)
-   (flclamp (->fl fog-staleness) 0.0 1.0)
+   eff-stale-fl
    phase-fl
    is-z
    is-t
@@ -451,6 +504,25 @@
       (let* ([raw-share (fl/ w-eff denom)]
              [crisis-gate (flmin 1.0 (fl/ w-eff 0.25))]) ; governor-param: smooth crisis ramp
         (flclamp (fl* raw-share crisis-gate) 0.0 1.0))))
+
+;; Continuous neural tactical drive `d = g_push - g_hold` in `[-1.0, +1.0]`.
+(define (goal-tactical-drive acts-or-drive)
+  (cond
+    [(real? acts-or-drive)
+     (flclamp (->fl acts-or-drive) -1.0 1.0)]
+    [(flvector? acts-or-drive)
+     (flclamp (fl- (flvector-ref acts-or-drive 6) (flvector-ref acts-or-drive 7)) -1.0 1.0)]
+    [(goal-activations? acts-or-drive)
+     (flclamp (fl- (->fl (goal-activations-push acts-or-drive))
+                   (->fl (goal-activations-hold acts-or-drive)))
+              -1.0 1.0)]
+    [else 0.0]))
+
+;; Continuous neural->stochastic CVaR / tail risk-aversion weight:
+;; `lambda_risk(d) = clamp(0.85 - 0.70 * d, 0.10, 1.0)`.
+(define (goal-tactical-risk-weight acts-or-drive)
+  (define d (goal-tactical-drive acts-or-drive))
+  (flclamp (fl- 0.85 (fl* 0.70 d)) 0.10 1.0)) ; governor-param: smooth linear neural risk-aversion schedule
 
 (define (fmt2 v)
   (~r (->fl v) #:precision '(= 2)))

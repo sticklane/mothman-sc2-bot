@@ -16,6 +16,8 @@
 (require racket/list
          racket/math
          "../sc2-game-constants.rkt"
+         "../perception/frame-perception.rkt"
+         "../neural/goal-cortex.rkt"
          "macro-types.rkt"
          "tech-dag.rkt")
 
@@ -25,6 +27,7 @@
          MACRO-MULE-MINERAL-RATE-SEC
          MACRO-ANTI-ZENO-LOCK-SEC
          MACRO-FLOW-HORIZON-SEC
+         active-geyser-counts-for-input
          compute-live-income-rates
          refusal-active?
          make-resource-ledger
@@ -55,10 +58,10 @@
 (define MACRO-FLOW-HORIZON-SEC            30.0)          ; governor-param: 30s steady-state stoichiometry window
 (define MACRO-FWD-TECH-WINDOW-SEC         25.0)          ; physics: 25s lead window to pre-fill gas before tech finishes
 (define MACRO-COMPLETING-FAC-WEIGHT       0.65)          ; governor-param: 0.65x drain weight on completing facilities
-(define MACRO-GAS-TAPER-FLOOR             400.0)         ; physics: > 400G above reserved gas begins smooth surplus taper
-(define MACRO-GAS-TAPER-SPAN              400.0)         ; governor-param: 400..800G smooth gas-bank taper span
+(define MACRO-GAS-TAPER-FLOOR             550.0)         ; physics: >= 550G above reserved gas begins smooth surplus taper
+(define MACRO-GAS-TAPER-SPAN              350.0)         ; governor-param: 550..900G smooth gas-bank taper span
 (define MACRO-MIN-BACKBONE-FLOOR          12)            ; physics: >= 12 workers minimum 1-base mineral backbone
-(define MACRO-MIN-BACKBONE-PER-BASE       8)             ; physics: 8 mineral workers per ready base backbone
+(define MACRO-MIN-BACKBONE-PER-BASE       6)             ; physics: 6 mineral workers/base floor preserves gas slots after harass
 (define MACRO-GSTAR-HOLD-FRAMES           67)            ; governor-param: 3.0s (67f @ 22.4fps) G* hysteresis hold
 
 ;; Per-ledger crisis preemption flag & per-engine-state G* hysteresis table (zero global cross-instance state)
@@ -173,6 +176,59 @@
     [(Zerg)    (+ (ht-int ready-bldgs 'extractor) (ht-int ready-bldgs 'extractor-rich))]
     [(Protoss) (+ (ht-int ready-bldgs 'assimilator) (ht-int ready-bldgs 'assimilator-rich))]
     [else      (+ (ht-int ready-bldgs 'refinery) (ht-int ready-bldgs 'refinery-rich))]))
+
+;; Returns `(values active-ready in-prog occupied-vents)`:
+;;   - `active-ready`: completed geyser structures with harvestable Vespene (`vespene-contents > 0`,
+;;     or synthetic test fixtures with `vespene-contents = 0` and `ideal-harvesters > 0`);
+;;   - `in-prog`: geyser structures currently under construction;
+;;   - `occupied-vents`: total geyser vents already occupied (including depleted early geysers).
+;; Falls back to `ready-bldg-counts` / `total-bldg-counts` when `frame-perception` omits `ally-gas-bldgs`.
+(define (active-geyser-counts-for-input input)
+  (define race (macro-step-input-race input))
+  (define rdy (macro-step-input-ready-bldg-counts input))
+  (define tot (macro-step-input-total-bldg-counts input))
+  (define raw-rdy (ready-geysers-for-race race rdy))
+  (define raw-tot (max raw-rdy (ready-geysers-for-race race tot)))
+  (define fp (macro-step-input-perception input))
+  (define gas-bldgs (and (frame-perception? fp) (frame-perception-ally-gas-bldgs fp)))
+  (if (pair? gas-bldgs)
+      (let ()
+        (define any-live-vespene?
+          (ormap (lambda (b)
+                   (and (hash? b)
+                        (let ([vr (or (hash-ref b 'vespene-contents #f)
+                                      (hash-ref b 'gas-contents #f)
+                                      (hash-ref b 'vespene #f))])
+                          (and (real? vr) (> (exact->inexact vr) 0.5))))) ; physics: > 0.5G marks explicit live reserve
+                 gas-bldgs))
+        (let-values ([(act-rdy in-p tot-v)
+                      (for/fold ([ar 0] [ip 0] [tv 0]) ([b (in-list gas-bldgs)] #:when (hash? b))
+                        (define bp-raw (or (hash-ref b 'build-progress #f) (hash-ref b 'build_progress 1.0)))
+                        (define bp (if (real? bp-raw) (exact->inexact bp-raw) 1.0))
+                        (define done?
+                          (and (>= bp SC2-BUILD-COMPLETE-PROGRESS)
+                               (not (eq? (hash-ref b 'under-construction #f) #t))
+                               (not (eq? (hash-ref b 'is-completed #t) #f))))
+                        (define v-raw
+                          (or (hash-ref b 'vespene-contents #f)
+                              (hash-ref b 'gas-contents #f)
+                              (hash-ref b 'vespene #f)))
+                        (define ih-raw
+                          (or (hash-ref b 'ideal-harvesters #f)
+                              (hash-ref b 'ideal_harvesters #f)))
+                        (define vesp (if (real? v-raw) (exact->inexact v-raw) 1500.0)) ; physics: 1500G default live geyser contents
+                        (define non-depleted?
+                          (or (> vesp 0.5) ; physics: > 0.5G marks non-depleted geyser
+                              (and (not any-live-vespene?)
+                                   (real? ih-raw)
+                                   (> ih-raw 0)))) ; physics: SC2 raw.proto sets ideal_harvesters=0 on depletion
+                        (values (if (and done? non-depleted?) (add1 ar) ar)
+                                (if done? ip (add1 ip))
+                                (add1 tv)))])
+          (values act-rdy
+                  (max in-p (max 0 (- raw-tot raw-rdy)))
+                  (max tot-v raw-tot))))
+      (values raw-rdy (max 0 (- raw-tot raw-rdy)) raw-tot)))
 
 ;; Populates canonical disjoint producer slots from `macro-step-input`.
 (define (build-disjoint-open-slots input)
@@ -308,12 +364,14 @@
   (define units (macro-step-input-unit-counts input))
   (define mules (max active-mules (ht-int units 'mule)))
   (define r-bases (max 1 (ready-bases-for-race race rdy)))
-  (define r-geysers (ready-geysers-for-race race rdy))
+  (define-values (r-geysers _pend-geysers _occ-vents)
+    (active-geyser-counts-for-input input))
   (define r-rich
-    (max rich-geysers
-         (+ (ht-int rdy 'extractor-rich)
-            (ht-int rdy 'assimilator-rich)
-            (ht-int rdy 'refinery-rich))))
+    (min r-geysers
+         (max rich-geysers
+              (+ (ht-int rdy 'extractor-rich)
+                 (ht-int rdy 'assimilator-rich)
+                 (ht-int rdy 'refinery-rich)))))
   (define-values (m-rate g-rate)
     (compute-live-income-rates (macro-step-input-mineral-harvesters input)
                                (macro-step-input-gas-harvesters input)
@@ -793,17 +851,20 @@
     cybernetics-core twilight-council robotics-facility robotics-bay stargate fleet-beacon templar-archive dark-shrine))
 
 ;; Computes `flow-stoichiometry-report`:
-;; Law A -- Raw-Income Stoichiometry Separation:
-;;   - `G*` is computed strictly from steady-state facility gas drain + `<= 25s`-ETA forward tech
-;;     + active gas reservation demand (`R_g`), completely excluding lump-sum mineral saves
-;;     (`res-min-tot`) and `m0 < 100` mineral fluctuations!
-;;   - Enforces `W_min_backbone = min(w_alive, max(12, 8 * min(r_bases, 4)))`, smooth gas-bank
-;;     taper strictly above `400G + res_gas`, and `+/-1` worker hysteresis deadband with `3.0s` hold.
+;; Law A -- Raw-Income & Neural-Aligned Stoichiometry Separation:
+;;   - `G*` is computed from steady-state facility gas drain + `<= 25s`-ETA forward tech
+;;     + neural `(g_army, g_tech, g_upgrades)` gas demand + active gas reservations (`R_g`)
+;;     across active non-depleted geysers, excluding lump-sum mineral saves (`res-min-tot`).
+;;   - Enforces continuous Vespene harvest floor (`min(6, 3 * active_geysers)` at `>= 20` workers,
+;;     `min(3, 3 * active_geysers)` at `16..19` workers, yield-adjusted on Rich Vespene) whenever
+;;     `gas_bank < 550G` and `active_gas_pull_count == 0`, with smooth taper across `550..900G`.
 (define (compute-flow-stoichiometry ledger input
                                     #:comp-mix [comp-mix (hasheq)]
                                     #:active-gas-pull-count [active-gas-pull-count 0]
                                     #:rich-geysers [rich-geysers 0]
                                     #:bo-saturate-geysers? [bo-saturate-geysers? #f]
+                                    #:posture [posture #f]
+                                    #:goals [goals #f]
                                     #:hysteresis-key [hysteresis-key #f])
   (define frame (macro-step-input-frame input))
   (define race (macro-step-input-race input))
@@ -814,12 +875,14 @@
   (define gw (max 0 (macro-step-input-gas-harvesters input)))
   (define w-alive (+ mw gw))
   (define r-bases (max 1 (ready-bases-for-race race rdy)))
-  (define r-geysers (ready-geysers-for-race race rdy))
+  (define-values (r-geysers _pend-geysers _occ-vents)
+    (active-geyser-counts-for-input input))
   (define r-rich
-    (max rich-geysers
-         (+ (ht-int rdy 'extractor-rich)
-            (ht-int rdy 'assimilator-rich)
-            (ht-int rdy 'refinery-rich))))
+    (min r-geysers
+         (max rich-geysers
+              (+ (ht-int rdy 'extractor-rich)
+                 (ht-int rdy 'assimilator-rich)
+                 (ht-int rdy 'refinery-rich)))))
 
   (define (default-half-eta sym fallback-sec)
     (define nd (lookup-sc2-tech-node sym))
@@ -902,63 +965,111 @@
   ;; Initial step Vespene bank (strictly decoupled from mineral bank `m0`)
   (define g0 (exact->inexact (max 0 (macro-step-input-gas input))))
 
-  ;; 0-gas recovery floor (`w17-tac-3` invariant): if ready geysers exist and gas < 50 with gas tech/comp,
-  ;; maintain positive gas flow demand so workers never stay stuck at 0 on gas.
+  ;; Continuous neural gas drive from `(g_army, g_tech, g_upgrades)` + physical Vespene floor:
+  ;; whenever active geysers exist and `gas_bank < 550G` with `active_gas_pull_count == 0`,
+  ;; sustain continuous gas inflow for Siege Tanks, Medivacs, Immortals, Ravagers, and Upgrades.
+  (define g-army-act
+    (if (goal-activations? goals) (goal-activations-army goals) 0.50)) ; governor-param: neutral 0.50 army activation
+  (define g-tech-act
+    (if (goal-activations? goals) (goal-activations-tech goals) 0.45)) ; governor-param: neutral 0.45 tech activation
+  (define g-upg-act
+    (if (goal-activations? goals) (goal-activations-upgrades goals) 0.45)) ; governor-param: neutral 0.45 upgrade activation
+  (define neural-gas-drive
+    (clamp-fl (+ (* 0.45 g-army-act) (* 0.30 g-tech-act) (* 0.25 g-upg-act)) 0.35 1.0)) ; governor-param: convex neural gas drive
+
+  (define max-gas-slots (* SC2-IDEAL-WORKERS-PER-GEYSER r-geysers))
+  (define eff-gas-taper-floor
+    (if (and (not (memq posture '(defend-rush anti-turtle)))
+             (< w-alive 50)) ; pro-data: pre-50w macro/timing tapers gas above 400G to preserve mineral velocity
+        400.0 ; physics: > 400G pre-saturation opening surplus shifts workers toward mineral production
+        MACRO-GAS-TAPER-FLOOR))
+  (define eff-gas-taper-span
+    (if (<= eff-gas-taper-floor 400.0)
+        400.0 ; governor-param: 400..800G pre-saturation smooth taper span
+        MACRO-GAS-TAPER-SPAN))
+  (define std-active-floor-workers
+    (cond
+      [(or (<= r-geysers 0) (>= g0 eff-gas-taper-floor) (> active-gas-pull-count 0))
+       0]
+      [(and (>= w-alive 20)
+            (or (eq? posture 'defend-rush)
+                (>= w-alive 50) ; pro-data: >= 50w 3-base saturation sustains >= 6 gas workers continuously
+                (< g0 90.0))) ; physics: < 90G low-bank recovery sustains 2 saturated geysers at >= 20w
+       (min 6 max-gas-slots)] ; physics: 2 saturated geysers (6 workers) continuous combat/tech gas floor
+      [(>= w-alive 16) ; pro-data: >= 16 live workers sustains >= 1 saturated geyser
+       (min 3 max-gas-slots)] ; physics: 1 saturated geyser (3 workers) baseline gas floor
+      [(< g0 50.0) ; physics: < 50G cannot fund any LotV gas unit or tech upgrade
+       (min 3 max-gas-slots)] ; physics: 1-geyser zero-gas recovery floor
+      [else 0]))
+
   (define comp-uses-gas?
     (and (hash? comp-mix)
          (for/or ([(u w) (in-hash comp-mix)])
            (define n (lookup-sc2-tech-node u))
            (and (real? w) (> w 0.05) n (> (sc2-tech-node-gas-cost n) 0)))))
-  (define zero-gas-recovery-sec
-    (if (and (> r-geysers 0)
-             (< g0 50.0) ; physics: < 50G cannot fund any LotV gas unit or tech upgrade
-             (or (> g-fac-sec 0.0) (> res-gas-tot 0) (> fwd-tech-gas-sec 0.0) comp-uses-gas?
-                 (>= r-geysers 2)))
-        (* 2.7 (exact->inexact (min 2 r-geysers))) ; physics: 1-2 geysers of baseline recovery flow
+  (define continuous-floor-gas-sec
+    (if (> std-active-floor-workers 0)
+        (* (exact->inexact std-active-floor-workers) MACRO-GAS-RATE-PER-WORKER-SEC)
         0.0))
 
   ;; Pure Vespene flow demand `R_g` (zero `res-min-tot` coupling, zero `m0 < 100` whipsaw!)
   (define upg-tech-baseline-sec
-    (if (and (>= w-alive 22) (> r-geysers 0) (or (> g-fac-sec 0.0) comp-uses-gas?)) ; pro-data: >= 22w steady tech/upgrade gas flow
-        (* 1.50 (exact->inexact (min 2 r-geysers))) ; physics: ~1.50 G/sec per geyser continuous upgrade/tech progression
-        0.0))
+    (cond
+      [(or (< w-alive 22) (<= r-geysers 0)) 0.0] ; pro-data: >= 22w steady tech/upgrade gas flow
+      [(or (> g-fac-sec 0.0) comp-uses-gas?)
+       (* 1.50 (exact->inexact (min 2 r-geysers)))] ; physics: ~1.50 G/sec per geyser continuous upgrade/tech progression
+      [else
+       (* 1.50 neural-gas-drive (exact->inexact (min 2 r-geysers)))])) ; governor-param: neural gas baseline when comp-mix is 0-gas
   (define r-g-raw
     (max (+ g-fac-sec
             fwd-tech-gas-sec
             upg-tech-baseline-sec
             (/ (exact->inexact res-gas-tot) MACRO-FLOW-HORIZON-SEC))
-         zero-gas-recovery-sec))
+         continuous-floor-gas-sec))
 
-  ;; Smooth gas-bank taper strictly above `400G + res_gas` (`taper = clamp((800 + res_gas - g_bank) / 400, 0, 1)`)
-  (define taper-floor (+ MACRO-GAS-TAPER-FLOOR (exact->inexact res-gas-tot)))
+  ;; Smooth gas-bank taper strictly above `eff-gas-taper-floor + res_gas` up to `900G + res_gas`
+  (define taper-floor (+ eff-gas-taper-floor (exact->inexact res-gas-tot)))
   (define gas-bank-taper
     (if (> g0 taper-floor)
-        (clamp-fl (/ (- (+ taper-floor MACRO-GAS-TAPER-SPAN) g0) MACRO-GAS-TAPER-SPAN) 0.0 1.0)
+        (clamp-fl (/ (- (+ taper-floor eff-gas-taper-span) g0) eff-gas-taper-span) 0.0 1.0)
         1.0))
   (define r-g-tapered (* r-g-raw gas-bank-taper))
 
   (define tot-g-denom (max 1 r-geysers r-rich))
-  (define y-g
-    (* MACRO-GAS-RATE-PER-WORKER-SEC
-       (/ (+ (exact->inexact (- tot-g-denom (min tot-g-denom r-rich)))
-             (* MACRO-RICH-GAS-MULTIPLIER (exact->inexact (min tot-g-denom r-rich))))
-          (exact->inexact tot-g-denom))))
+  (define rich-mult
+    (/ (+ (exact->inexact (- tot-g-denom (min tot-g-denom r-rich)))
+          (* MACRO-RICH-GAS-MULTIPLIER (exact->inexact (min tot-g-denom r-rich))))
+       (exact->inexact tot-g-denom)))
+  (define y-g (* MACRO-GAS-RATE-PER-WORKER-SEC rich-mult))
 
+  ;; Mineral backbone preserves >= 12 workers on 1 base while leaving physical room for `std-active-floor-workers`
+  ;; at `w_alive >= 16` even after midgame worker harass across 3-4 bases.
+  (define raw-min-backbone
+    (max MACRO-MIN-BACKBONE-FLOOR
+         (* 8 (min r-bases 4)))) ; physics: 8 mineral workers/base standard backbone
   (define w-min-backbone
-    (min w-alive
-         (max MACRO-MIN-BACKBONE-FLOOR
-              (* MACRO-MIN-BACKBONE-PER-BASE (min r-bases 4))))) ; physics: >= max(12, 8*r_bases) mineral backbone
-  (define max-gas-slots (* SC2-IDEAL-WORKERS-PER-GEYSER r-geysers))
+    (cond
+      [(>= w-alive 20) ; pro-data: >= 20w guarantees required active gas floor slots remain unblocked
+       (define req-open-g (min (max 3 std-active-floor-workers) max-gas-slots))
+       (min w-alive
+            (min raw-min-backbone
+                 (max MACRO-MIN-BACKBONE-FLOOR (- w-alive req-open-g))))] ; physics: >= 12 mineral workers + active gas floor
+      [(>= w-alive 16) ; pro-data: 16..19w guarantees up to 3 gas slots remain unblocked
+       (min w-alive
+            (max MACRO-MIN-BACKBONE-FLOOR (- w-alive (min 3 max-gas-slots))))] ; physics: >= 12 mineral workers + 3 gas slots
+      [else
+       (min w-alive MACRO-MIN-BACKBONE-FLOOR)]))
   (define max-allowed-g (min max-gas-slots (max 0 (- w-alive w-min-backbone))))
   (define g-floor
-    (if (and (> zero-gas-recovery-sec 0.0) (= active-gas-pull-count 0))
-        (min 3 max-allowed-g) ; physics: 1 saturated geyser (3 workers) minimum recovery floor
+    (if (> std-active-floor-workers 0)
+        (min max-allowed-g
+             (inexact->exact (ceiling (/ (exact->inexact std-active-floor-workers) rich-mult))))
         0))
   (define g-star-raw
     (cond
       [(<= max-allowed-g 0) 0]
       [(and bo-saturate-geysers? (<= g0 taper-floor))
-       max-allowed-g] ; physics: saturate BO-constructed geysers unless #:pull-off-gas or > 400G surplus
+       max-allowed-g] ; physics: saturate BO-constructed geysers unless #:pull-off-gas or > 550G surplus
       [(<= r-g-tapered 1e-6) g-floor]
       [else
        (define raw-gw (inexact->exact (round (/ r-g-tapered (max 0.10 y-g)))))
@@ -1008,7 +1119,8 @@
 
   (define m-demand-per-min (* 60.0 (+ m-fac-sec m-worker-sec)))
   (define g-demand-per-min (* 60.0 (max (+ g-fac-sec fwd-tech-gas-sec)
-                                        (/ (exact->inexact res-gas-tot) MACRO-FLOW-HORIZON-SEC))))
+                                        (/ (exact->inexact res-gas-tot) MACRO-FLOW-HORIZON-SEC)
+                                        r-g-tapered)))
 
   (flow-stoichiometry-report
    (resource-ledger-m-rate-sec ledger)

@@ -769,17 +769,40 @@
                              (define aa-deficit
                                (flclamp (- enemy-air-share ally-aa-share) -1.0 1.0))
                              (define army-cap-frac (flclamp (/ ally-army-sup 120.0) 0.0 1.0))
+                             (define fog-staleness
+                               (flclamp (/ (max 0.0 (- sec last-contact-sec)) 120.0) 0.0 1.0))
+                             ;; Epistemic fog uncertainty `sigma_fog` & partial-observability foggification:
+                             ;; Match runtime `engine.rkt` (low visible-enemy-val out of contact) and
+                             ;; `squad-registry.rkt` (belief-anchored visible-enemy-val) instead of fixed 0.35x.
+                             (define in-contact?
+                               (> (+ p-lost-20s q-lost-20s home-enemy-val midmap-enemy-val) 100.0))
+                             (define fog-sigma
+                               (if in-contact?
+                                   (* 0.20 fog-staleness)
+                                   (flclamp (+ 0.30 (* 0.50 fog-staleness)
+                                               (if (< base-diff-norm -0.25) 0.12 0.0))
+                                            0.0 1.0)))
+                             (define fog-pert
+                               (if in-contact?
+                                   1.0
+                                   (+ 0.92 (* 0.24 (/ (->fl (modulo (+ (* 31 rep-idx) (inexact->exact (round sec))) 17)) 16.0)))))
+                             (define foggified-bel-enemy-val
+                               (max home-enemy-val midmap-enemy-val (* fog-pert bel-enemy-val)))
                              (define vis-enemy-val
-                               (if (> (+ p-lost-20s q-lost-20s home-enemy-val midmap-enemy-val) 100.0)
-                                   (max home-enemy-val midmap-enemy-val (* 0.85 bel-enemy-val))
-                                   (* 0.35 bel-enemy-val)))
+                               (cond
+                                 [in-contact?
+                                  (max home-enemy-val midmap-enemy-val (* 0.85 foggified-bel-enemy-val))]
+                                 [(even? (+ rep-idx (inexact->exact (round (/ sec 10.0)))))
+                                  (max home-enemy-val midmap-enemy-val (* 0.08 foggified-bel-enemy-val))]
+                                 [else
+                                  foggified-bel-enemy-val]))
                              (define visible-log-parity
                                (flclamp (fltanh (fllog (/ (+ ally-val 150.0)
                                                           (+ vis-enemy-val 150.0))))
                                         -1.0 1.0))
                              (define believed-log-parity
                                (flclamp (fltanh (fllog (/ (+ ally-val 200.0)
-                                                          (+ bel-enemy-val 200.0))))
+                                                          (+ foggified-bel-enemy-val 200.0))))
                                         -1.0 1.0))
                              (define eff-home-enemy (max home-enemy-val (* 0.6 near-home-deaths)))
                              (define imminent-home-threat
@@ -794,24 +817,28 @@
                                (flclamp (* (/ enemy-siege-val (max 350.0 (+ ally-val 250.0)))
                                            (if (> ally-air-val (* 0.6 ally-val)) 0.20 0.75))
                                         0.0 1.0))
+                             ;; Two-point stochastic commit advantage aligned with runtime `make-belief-consistent-goal-features`
+                             (define risk-bel-val
+                               (* foggified-bel-enemy-val (+ 1.0 (* 0.18 fog-sigma))))
                              (define est-commit-net
                                (- (* ally-val (- 1.0 (* 0.75 pre-shot-loss)))
-                                  (* 0.92 bel-enemy-val)))
+                                  risk-bel-val))
                              (define sim-commit-adv
-                               (if (and (< bel-enemy-val 150.0) (> ally-val 800.0))
+                               (if (and (< foggified-bel-enemy-val 150.0) (> ally-val 800.0))
                                    0.0
-                                   (flclamp (fltanh (/ est-commit-net (max 250.0 ally-val)))
+                                   (flclamp (fltanh (/ est-commit-net
+                                                       (max 250.0 (+ ally-val (* 0.50 risk-bel-val)))))
                                             -1.0 1.0)))
                              (define sim-survive-frac
                                (if (< vis-enemy-val 25.0)
-                                   1.0
+                                   (flclamp (/ (+ ally-val 150.0) (+ ally-val foggified-bel-enemy-val 150.0)) 0.0 1.0)
                                    (flclamp (/ (* ally-val (- 1.0 (* 0.6 pre-shot-loss)))
                                                (+ ally-val (* 0.85 vis-enemy-val) 50.0))
                                             0.0 1.0)))
                              (define power-spike
                                (if (<= (- sec (hash-ref last-spike-sec cp)) 45.0) 1.0 0.0))
-                             (define fog-staleness
-                               (flclamp (/ (max 0.0 (- sec last-contact-sec)) 120.0) 0.0 1.0))
+                             (define eff-fog-staleness
+                               (flclamp (max fog-staleness (* 0.65 fog-sigma)) 0.0 1.0))
                              (define elapsed-phase (flclamp (/ sec 720.0) 0.0 1.0))
 
                              (define x-vec
@@ -823,7 +850,7 @@
                                          visible-log-parity believed-log-parity
                                          imminent-home-threat imminent-midmap-threat
                                          sim-commit-adv sim-survive-frac pre-shot-loss
-                                         power-spike fog-staleness elapsed-phase
+                                         power-spike eff-fog-staleness elapsed-phase
                                          (if (eq? r-sym 'Zerg) 1.0 0.0)
                                          (if (eq? r-sym 'Terran) 1.0 0.0)
                                          (if (eq? r-sym 'Protoss) 1.0 0.0)))
@@ -959,6 +986,21 @@
                                (and (or (and (>= army-cap-frac 0.70) (>= believed-log-parity 0.48))
                                         (and (>= army-cap-frac 0.55) (>= believed-log-parity 0.72)))
                                     (< pre-shot-loss 0.20) (< imminent-home-threat 0.20)))
+                             ;; Cohesive midgame timing, anti-greedy-macro punish & near-maxout siege-breaker window:
+                             ;; >=44 combat supply (army-cap-frac >= 0.36) with T2 enablers, low home threat (<0.25),
+                             ;; low pre-shot kill-zone loss (<0.22), and >=1.10x parity OR >=0.95x vs greedy multi-base
+                             ;; opponent OR >=165 total supply near max-out!
+                             (define cohesive-midgame-push?
+                               (and (or t2? (>= army-cap-frac 0.72))
+                                    (>= army-cap-frac 0.36)
+                                    (< imminent-home-threat 0.25)
+                                    (< pre-shot-loss 0.22)
+                                    (>= sim-commit-adv -0.22)
+                                    (or (>= believed-log-parity 0.075)
+                                        (and (<= base-diff-norm -0.35)
+                                             (>= believed-log-parity -0.065))
+                                        (and (>= army-cap-frac 0.74)
+                                             (>= believed-log-parity -0.08)))))
 
                              (define-values (y-push y-hold y-retreat y-sweep)
                                (cond
@@ -967,10 +1009,26 @@
                                  [losing-trade?
                                   (values 0.04 0.32 0.88 0.03)]
                                  [winning-fwd?
-                                  (values 0.86 0.18 0.06
+                                  (values (flclamp (+ 0.84 (* 0.10 power-spike)) 0.82 0.95)
+                                          (flclamp (- 0.16 (* 0.06 power-spike)) 0.08 0.18)
+                                          0.05
                                           (flclamp (+ 0.32 (* 0.55 army-cap-frac)
-                                                      (* 0.20 fog-staleness))
+                                                      (* 0.20 eff-fog-staleness))
                                                    0.25 0.94))]
+                                 [cohesive-midgame-push?
+                                  (values (flclamp (+ (if (>= army-cap-frac 0.74) 0.86 0.78)
+                                                      (* 0.10 power-spike)
+                                                      (* 0.14 (max 0.0 believed-log-parity))
+                                                      (* 0.08 (max 0.0 (- (- base-diff-norm) 0.30))))
+                                                   0.76 0.95)
+                                          (flclamp (- (if (>= army-cap-frac 0.74) 0.14 0.20)
+                                                      (* 0.07 power-spike)
+                                                      (* 0.08 (max 0.0 believed-log-parity)))
+                                                   0.07 0.22)
+                                          0.05
+                                          (flclamp (+ 0.30 (* 0.52 army-cap-frac)
+                                                      (* 0.20 eff-fog-staleness))
+                                                   0.25 0.92))]
                                  [(< believed-log-parity -0.25)
                                   (values 0.05 0.86 (if (> imminent-midmap-threat 0.35) 0.52 0.24) 0.05)]
                                  [else
@@ -986,7 +1044,7 @@
                                                    0.06 0.85)
                                           (flclamp (+ 0.14 (* 0.35 army-cap-frac)
                                                       (* 0.25 (max 0.0 believed-log-parity))
-                                                      (* 0.20 fog-staleness))
+                                                      (* 0.20 eff-fog-staleness))
                                                    0.08 0.82))]))
 
                              (define y-vec
@@ -1139,13 +1197,13 @@
          (define x (flvector sat cap mb (urand 0.15 0.75)
                              dr (urand 0.05 0.45) (urand 0.0 0.5)
                              0.0 (if (= it 1.0) (urand 0.2 0.8) 0.0) 0.0 1.0 0.0
-                             0.0 0.0 (urand 0.20 0.60) 0.1 0.1
-                             0.0 0.0 0.1 0.70 0.0
+                             0.0 0.0 (urand 0.15 0.33) 0.05 0.05
+                             0.0 0.0 0.04 0.70 0.0
                              0.0 0.25 (urand 0.25 0.75) iz it ip))
          (define y (flvector (flclamp (- 0.88 (* 0.55 cap)) 0.25 0.85)
                              (flclamp (+ 0.35 (* 0.55 sat)) 0.55 0.92)
                              0.68 0.72 0.90 0.62
-                             0.30 0.62 0.08 0.28))
+                             0.24 0.66 0.08 0.25))
          (emit! (- -4300 (quotient i 18)) rsym x y)]
         [else ; Active cheese vs expired cheese release + AA deficit tech
          (define cheese (if (< (modulo i 2) 1) (urand 0.70 1.00) 0.0))
@@ -1155,13 +1213,109 @@
          (define gb (urand 0.40 0.90))
          (define x (flvector sat cap (urand 0.25 0.65) gb
                              0.55 0.20 0.0 0.0 0.0 cheese 0.0 0.0
-                             0.0 aad (urand 0.15 0.40) 0.20 0.20
+                             0.0 aad (urand 0.15 0.34) 0.20 0.20
                              0.0 0.0 0.25 0.72 0.0
                              0.0 0.15 0.25 iz it ip))
          (define y (if (> cheese 0.5)
                        (flvector 0.12 0.06 0.42 0.15 0.25 0.90 0.82 0.22 0.06 0.18)
                        (flvector 0.82 0.80 0.88 0.65 0.52 0.55 0.38 0.58 0.08 0.25)))
          (emit! (- -4400 (quotient i 18)) rsym x y)]))
+
+    ;; CF-5 (1100 windows): Cohesive midgame timing (>=44 sup, >=1.10x parity),
+    ;; anti-greedy-macro punish (enemy +1..+4 bases on >=3 bases at >=0.95x parity),
+    ;; and near-maxout (165..200 supply) mineral-bank siege-breaker push!
+    (for ([i (in-range 1100)])
+      (define-values (rsym iz it ip) (race-flags i))
+      (define submode (modulo i 3))
+      (define sat (urand 0.76 1.15))
+      (define cap (urand 0.55 1.08))
+      (define spike (if (= (modulo i 5) 0) 1.0 0.0))
+      (define stale (urand 0.10 0.85))
+      (cond
+        [(= submode 0) ; Anti-greedy-macro punish: enemy +1..+4 bases, >=44 sup, >=0.95x parity
+         (define bdiff (urand -0.94 -0.36))
+         (define acap (urand 0.38 0.72))
+         (define bel-p (urand -0.05 0.38))
+         (define vis-p (if (even? i) bel-p (urand 0.55 0.99)))
+         (define sim-adv (flclamp (+ (* 0.65 bel-p) (urand -0.06 0.12)) -0.18 0.45))
+         (define surv (urand 0.46 0.80))
+         (define x (flvector sat cap (urand 0.12 0.65) (urand 0.12 0.60)
+                             (urand 0.38 0.80) (urand 0.10 0.45) (urand 0.0 0.45)
+                             bdiff 0.0 0.0 1.0 (if (> acap 0.58) 1.0 0.0)
+                             (urand -0.15 0.45) (urand -0.20 0.20) acap vis-p bel-p
+                             (urand 0.0 0.16) (urand 0.0 0.20) sim-adv surv (urand 0.0 0.12)
+                             spike stale (urand 0.28 0.78) iz it ip))
+         (define y (flvector (flclamp (- 0.85 (* 0.55 cap)) 0.20 0.82)
+                             (flclamp (+ 0.30 (* 0.50 sat)) 0.45 0.88)
+                             0.55 0.68 0.56 0.78
+                             (flclamp (+ 0.82 (* 0.09 spike) (* 0.12 (max 0.0 bel-p))) 0.80 0.95)
+                             (flclamp (- 0.17 (* 0.06 spike)) 0.08 0.19)
+                             0.04
+                             (flclamp (+ 0.38 (* 0.38 acap) (* 0.16 stale)) 0.35 0.86)))
+         (emit! (- -5000 (quotient i 22)) rsym x y 2.4)]
+        [(= submode 1) ; Cohesive midgame timing on equal/ahead bases (>=44 sup, >=1.10x parity)
+         (define bdiff (urand -0.25 0.45))
+         (define acap (urand 0.38 0.74))
+         (define bel-p (urand 0.080 0.48))
+         (define vis-p (if (even? i) bel-p (urand 0.55 0.99)))
+         (define sim-adv (flclamp (+ (* 0.65 bel-p) (urand -0.04 0.15)) 0.01 0.55))
+         (define surv (urand 0.50 0.86))
+         (define x (flvector sat cap (urand 0.12 0.65) (urand 0.12 0.60)
+                             (urand 0.38 0.80) (urand 0.10 0.45) (urand 0.0 0.45)
+                             bdiff 0.0 0.0 1.0 (if (> acap 0.58) 1.0 0.0)
+                             (urand -0.10 0.50) (urand -0.20 0.20) acap vis-p bel-p
+                             (urand 0.0 0.16) (urand 0.0 0.20) sim-adv surv (urand 0.0 0.12)
+                             spike stale (urand 0.28 0.78) iz it ip))
+         (define y (flvector (flclamp (- 0.85 (* 0.55 cap)) 0.20 0.82)
+                             (flclamp (+ 0.30 (* 0.50 sat)) 0.45 0.88)
+                             0.55 0.68 0.56 0.76
+                             (flclamp (+ 0.80 (* 0.10 spike) (* 0.14 bel-p)) 0.78 0.95)
+                             (flclamp (- 0.18 (* 0.07 spike)) 0.08 0.20)
+                             0.04
+                             (flclamp (+ 0.36 (* 0.40 acap) (* 0.16 stale)) 0.34 0.88)))
+         (emit! (- -5100 (quotient i 22)) rsym x y 2.4)]
+        [else ; Near-maxout 165..200 supply + mineral bank decisive siege-breaker push!
+         (define acap (urand 0.76 1.00))
+         (define mb (urand 0.48 1.00))
+         (define bel-p (urand -0.04 0.60))
+         (define vis-p (if (even? i) bel-p (urand 0.45 0.99)))
+         (define sim-adv (flclamp (+ (* 0.65 bel-p) (urand -0.04 0.20)) -0.05 0.65))
+         (define surv (urand 0.50 0.92))
+         (define x (flvector (urand 0.82 1.25) (urand 0.82 1.15) mb (urand 0.20 0.95)
+                             (urand 0.38 0.85) (urand 0.05 0.45) (urand 0.0 0.85)
+                             (urand -0.75 0.75) 0.0 0.0 1.0 1.0
+                             (urand -0.15 0.75) (urand -0.25 0.20) acap vis-p bel-p
+                             (urand 0.0 0.16) (urand 0.0 0.20) sim-adv surv (urand 0.0 0.16)
+                             spike stale (urand 0.45 1.00) iz it ip))
+         (define y (flvector 0.18 0.78 0.55 0.80 0.76 0.82
+                             0.94 0.08 0.03 0.90))
+         (emit! (- -5200 (quotient i 22)) rsym x y 2.6)]))
+
+    ;; CF-6 (450 windows): Out-ranged capital-air / multi-siege critical-mass standoff
+    ;; (sub-critical army facing Tempest/Carrier/BC/Tank overhang where CVaR sim-adv < -0.18)
+    (for ([i (in-range 450)])
+      (define-values (rsym iz it ip) (race-flags i))
+      (define sat (urand 0.70 1.08))
+      (define cap (urand 0.45 0.95))
+      (define acap (urand 0.16 0.52))
+      (define bel-p (urand -0.78 -0.18))
+      (define vis-p (if (even? i) bel-p (urand -0.60 0.55)))
+      (define aad (urand 0.15 0.75))
+      (define pre-shot (urand 0.24 0.72))
+      (define sim-adv (urand -0.78 -0.22))
+      (define surv (urand 0.10 0.38))
+      (define x (flvector sat cap (urand 0.20 0.80) (urand 0.25 0.85)
+                          (urand 0.35 0.75) (urand 0.15 0.50) (urand 0.0 0.40)
+                          (urand -0.60 0.30) 0.0 0.0 1.0 (if (> (random) 0.4) 1.0 0.0)
+                          (urand -0.45 0.15) aad acap vis-p bel-p
+                          0.0 (urand 0.10 0.45) sim-adv surv pre-shot
+                          0.0 (urand 0.15 0.75) (urand 0.35 0.90) iz it ip))
+      (define ret-v (flclamp (+ 0.42 (* 0.65 pre-shot)) 0.45 0.92))
+      (define hold-v (if (> pre-shot 0.45) 0.38 0.84))
+      (define y (flvector (flclamp (- 0.82 (* 0.55 cap)) 0.20 0.80)
+                          0.62 0.80 0.75 0.62 0.86
+                          0.04 hold-v ret-v 0.04))
+      (emit! (- -6000 (quotient i 15)) rsym x y 1.35))
     (reverse out)))
 
 (define (extract-pro-replay-dataset corpus-dir #:max-replays [max-replays 260])
@@ -1438,7 +1592,7 @@
           (adam-step! b1 gb1 mb1 vb1 step lr (* 0.2 l2-decay) 0.9 0.999 1e-8)
           (adam-step! w2 gw2 mw2 vw2 step lr l2-decay 0.9 0.999 1e-8)
           (adam-step! b2 gb2 mb2 vb2 step lr (* 0.2 l2-decay) 0.9 0.999 1e-8)
-          (adam-step! w3 gw3 mw3 vw3 step lr (* 1.5 l2-decay) 0.9 0.999 1e-8)
+          (adam-step! w3 gw3 mw3 vw3 step lr (* 0.85 l2-decay) 0.9 0.999 1e-8)
           (adam-step! b3 gb3 mb3 vb3 step lr (* 0.2 l2-decay) 0.9 0.999 1e-8)
           (bloop end)))
 

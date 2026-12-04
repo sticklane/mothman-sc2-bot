@@ -60,6 +60,7 @@
                   lookup-cheese-build-spec
                   select-cheese-build-spec
                   cheese-followup-plan)
+         (prefix-in bo-schema: "../builds/schema.rkt")
          (prefix-in builds: (only-in "../builds/registry.rkt"
                                      lookup-default-playbook
                                      lookup-playbook-by-id
@@ -127,7 +128,9 @@
  rt-cheese-phase
  rt-cheese-committed?
  rt-cheese-proxy-xy
+ rt-cheese-opening-viability
  rt-cheese-proxy-worker-tags
+ ally-forward-or-proxy-structure?
  rt-record-physical-refusal!
  rt-clear-physical-refusal!
  rt-active-physical-refusals
@@ -419,6 +422,11 @@
        (let ([p (hash-ref (rt-cheese-state rt) 'proxy-xy #f)])
          (and (pair? p) p))))
 
+(define (rt-cheese-opening-viability rt)
+  (if (not (rt-cheese-mode? rt))
+      1.0 ; physics: 1.0 baseline macro viability outside cheese mode
+      (exact->inexact (hash-ref (rt-cheese-state rt) 'opening-viability 1.0)))) ; physics: 1.0 initial opening viability
+
 (define (rt-cheese-proxy-worker-tags rt)
   (if (not (cheese-mode-active? rt))
       (seteqv)
@@ -428,13 +436,14 @@
         (for/fold ([s (seteqv)])
                   ([t (in-list (append (if (list? ptags) ptags '())
                                        (if (list? htags) htags '())))])
-          (if (and (exact-integer? t) (> t 0))
+          (if (and (exact-integer? t) (> t 0)) ; physics: >0 positive SC2 unit tag
               (set-add s t)
               s)))))
 
 (define (cheese-clear-transient-state! cst)
   (for ([k (in-list '(active-spec resolved-our-race resolved-enemy-race last-frame
-                      proxy-xy proxy-wp proxy-worker-tags proxy-worker-reached-wp
+                      proxy-xy proxy-xy-resolved opening-viability
+                      proxy-wp proxy-worker-tags proxy-worker-reached-wp
                       dispatched-proxy-builder-tags proxy-builder-deaths
                       proxy-built-any? committed? commit-frame commit-sec pulled-worker-tags
                       fallback-triggered? cannon-pylon-deaths cannon-pylon-prev-cnt
@@ -502,11 +511,114 @@
        (fl+ sup u-sup)]
       [else sup])))
 
+;; Unified forward/proxy structure spatial classifier across completed, in-progress,
+;; and active constructing/in-transit building records.
+(define (ally-forward-or-proxy-structure? b home-xy nat-xy proxy-xy)
+  (and (hash? b)
+       (let ([csym (fast-canonical-structure-sym (unit-type-sym b))]
+             [rx (hash-ref b 'x #f)]
+             [ry (hash-ref b 'y #f)])
+         (and (not (memq csym '(creep-tumor creep-tumor-burrowed creep-tumor-queen unknown)))
+              (real? rx) (real? ry)
+              (let ([bx (exact->inexact rx)]
+                    [by (exact->inexact ry)])
+                (and (not (nan? bx)) (not (nan? by))
+                     (not (infinite? bx)) (not (infinite? by))
+                     (fl> bx -900.0) ; physics: >-900.0 valid on-map X coordinate
+                     (fl> by -900.0) ; physics: >-900.0 valid on-map Y coordinate
+                     (or (and (pair? proxy-xy)
+                              (real? (car proxy-xy))
+                              (real? (cdr proxy-xy))
+                              (fl<= (fast-dist2d bx by
+                                                 (exact->inexact (car proxy-xy))
+                                                 (exact->inexact (cdr proxy-xy)))
+                                    22.0)) ; physics: <=22.0t forward/proxy cluster radius around proxy-xy
+                         (and (pair? home-xy)
+                              (real? (car home-xy))
+                              (real? (cdr home-xy))
+                              (fl> (fast-dist2d bx by
+                                                (exact->inexact (car home-xy))
+                                                (exact->inexact (cdr home-xy)))
+                                   32.0) ; physics: >32.0t beyond home main perimeter
+                              (or (not (and (pair? nat-xy)
+                                            (real? (car nat-xy))
+                                            (real? (cdr nat-xy))))
+                                  (fl> (fast-dist2d bx by
+                                                    (exact->inexact (car nat-xy))
+                                                    (exact->inexact (cdr nat-xy)))
+                                       24.0)))))))))) ; physics: >24.0t beyond natural expansion perimeter
+
+;; Merge completed/allied (`'ally-buildings`) and under-construction (`'in-progress-buildings`)
+;; structure lists without double-counting duplicate tags or identical 0.5t lattice footprints.
+(define (cheese-collect-all-ally-structures obs)
+  (define l1 (let ([v (hash-ref obs 'ally-buildings '())]) (if (list? v) v '())))
+  (define l2 (let ([v (hash-ref obs 'in-progress-buildings '())]) (if (list? v) v '())))
+  (cond
+    [(null? l2) (filter hash? l1)]
+    [else
+     (define seen-ids (mutable-seteqv))
+     (define seen-pos (make-hash))
+     (define acc '())
+     (for ([b (in-list (append l1 l2))] #:when (hash? b))
+       (define bid (safe-nonneg-int (hash-ref b 'id 0) 0)) ; physics: 0 null unit tag
+       (define rx (hash-ref b 'x #f))
+       (define ry (hash-ref b 'y #f))
+       (define pkey
+         (and (real? rx) (real? ry)
+              (list (fast-canonical-structure-sym (unit-type-sym b))
+                    (exact-round (* 2.0 (exact->inexact rx))) ; physics: 0.5t SC2 placement lattice key
+                    (exact-round (* 2.0 (exact->inexact ry)))))) ; physics: 0.5t SC2 placement lattice key
+       (define dup?
+         (or (and (> bid 0) (set-member? seen-ids bid)) ; physics: >0 positive unit tag
+             (and (<= bid 0) pkey (hash-has-key? seen-pos pkey)))) ; physics: <=0 untagged synthetic entry
+       (unless dup?
+         (when (> bid 0) (set-add! seen-ids bid)) ; physics: >0 positive unit tag
+         (when pkey (hash-set! seen-pos pkey #t))
+         (set! acc (cons b acc))))
+     (reverse acc)]))
+
+(define (cheese-worker-has-active-build-cmd? w oledger)
+  (and (hash? w)
+       (or (worker-has-engine-build-order? w)
+           (let ([wid (safe-nonneg-int (hash-ref w 'id 0) 0)]) ; physics: 0 null unit tag
+             (and (> wid 0) ; physics: >0 positive worker tag
+                  oledger
+                  (order-ledger-unit-has-active-build? oledger wid w)))
+           (let ([ords (hash-ref w 'orders #f)])
+             (and (list? ords)
+                  (for/or ([o (in-list ords)] #:when (hash? o))
+                    (define aid
+                      (safe-nonneg-int (hash-ref o 'ability-id (hash-ref o 'ability_id 0)) 0)) ; physics: 0 null ability
+                    (and (> aid 0) ; physics: >0 positive ability ID
+                         (eq? (fast-order-protection-class aid) 'build-structure))))))))
+
+(define (cheese-worker-active-build-at-proxy? w oledger home-xy nat-xy proxy-xy dispatched-pbuilders)
+  (and (cheese-worker-has-active-build-cmd? w oledger)
+       (let* ([ords (hash-ref w 'orders #f)]
+              [ord0 (and (list? ords) (pair? ords) (hash? (car ords)) (car ords))]
+              [tx0 (or (hash-ref w 'order-target-x #f)
+                       (and ord0 (or (hash-ref ord0 'target-x #f) (hash-ref ord0 'x #f))))]
+              [ty0 (or (hash-ref w 'order-target-y #f)
+                       (and ord0 (or (hash-ref ord0 'target-y #f) (hash-ref ord0 'y #f))))]
+              [wx (hash-ref w 'x #f)]
+              [wy (hash-ref w 'y #f)]
+              [wid (safe-nonneg-int (hash-ref w 'id 0) 0)]) ; physics: 0 null unit tag
+         (or (and (real? tx0) (real? ty0)
+                  (ally-forward-or-proxy-structure?
+                   (hasheq 'type 'pylon 'x tx0 'y ty0)
+                   home-xy nat-xy proxy-xy))
+             (and (real? wx) (real? wy)
+                  (or (memv wid dispatched-pbuilders)
+                      (not (and (real? tx0) (real? ty0))))
+                  (ally-forward-or-proxy-structure?
+                   (hasheq 'type 'pylon 'x wx 'y wy)
+                   home-xy nat-xy proxy-xy))))))
+
 (define (cheese-hit-trigger-met? cspec obs elapsed-sec live-combat-sup #:proxy-xy [pxy #f])
   (define ht (cheese-build-spec-hit-trigger cspec))
   (define prof-id (cheese-build-spec-id cspec))
-  (define min-sup (exact->inexact (hash-ref ht 'min-combat-supply 0)))
-  (define min-sec (exact->inexact (hash-ref ht 'min-sec 0.0)))
+  (define min-sup (exact->inexact (hash-ref ht 'min-combat-supply 0))) ; physics: 0 supply floor
+  (define min-sec (exact->inexact (hash-ref ht 'min-sec 0.0))) ; physics: 0.0s time floor
   (define key-unit (hash-ref ht 'key-unit-req #f))
   (define key-upg (hash-ref ht 'key-upgrade-req #f))
   (define base-hit?
@@ -516,29 +628,35 @@
          (or (not key-upg)
              (cheese-obs-has-upgrade? obs key-upg)
              ;; Failsafe: never stall forever if research structure was sniped past hit-time + 50s
-             (fl>= elapsed-sec (fl+ min-sec 50.0)))))
+             (fl>= elapsed-sec (fl+ min-sec 50.0))))) ; pro-data: +50.0s sniped-research failsafe runway
   (or base-hit?
       ;; Loop 87F (Track 2 #3): Broaden commit detection for trading proxy-gate/prism hits so
       ;; pvt-proxy-4gate & pvz-32p-8gate never stall in 'build -> 'fallback while actively attacking!
       (let* ([ally-us (let ([v (hash-ref obs 'ally-units '())]) (if (list? v) v '()))]
-             [ally-bs (let ([v (hash-ref obs 'ally-buildings '())]) (if (list? v) v '()))]
-             [ex (exact->inexact (fast-finite-real (hash-ref obs 'enemy-x 158.0) 158.0))]
-             [ey (exact->inexact (fast-finite-real (hash-ref obs 'enemy-y 158.0) 158.0))]
+             [ally-bs (cheese-collect-all-ally-structures obs)]
+             [bx0 (exact->inexact (fast-finite-real (hash-ref obs 'base-x 32.0) 32.0))] ; physics: 32.0t fallback main X
+             [by0 (exact->inexact (fast-finite-real (hash-ref obs 'base-y 32.0) 32.0))] ; physics: 32.0t fallback main Y
+             [nx0 (exact->inexact (fast-finite-real (hash-ref obs 'natural-x (fl+ bx0 16.0)) (fl+ bx0 16.0)))] ; physics: 16.0t fallback nat offset
+             [ny0 (exact->inexact (fast-finite-real (hash-ref obs 'natural-y (fl+ by0 16.0)) (fl+ by0 16.0)))] ; physics: 16.0t fallback nat offset
+             [home-xy (cons bx0 by0)]
+             [nat-xy (cons nx0 ny0)]
+             [ex (exact->inexact (fast-finite-real (hash-ref obs 'enemy-x 158.0) 158.0))] ; physics: 158.0t fallback enemy X
+             [ey (exact->inexact (fast-finite-real (hash-ref obs 'enemy-y 158.0) 158.0))] ; physics: 158.0t fallback enemy Y
              [enx (exact->inexact (fast-finite-real (hash-ref obs 'enemy-natural-x (hash-ref obs 'enemy-expand-x ex)) ex))]
              [eny (exact->inexact (fast-finite-real (hash-ref obs 'enemy-natural-y (hash-ref obs 'enemy-expand-y ey)) ey))]
-             [live-combat-cnt 0]
-             [live-zealot-cnt 0]
-             [combat-near-enemy-cnt 0]
+             [live-combat-cnt 0] ; physics: 0 initial combat unit count
+             [live-zealot-cnt 0] ; physics: 0 initial zealot count
+             [combat-near-enemy-cnt 0] ; physics: 0 initial forward combat count
              [has-active-fwd-prism? #f])
         (for ([u (in-list ally-us)] #:when (hash? u))
           (define raw-ut (unit-type-sym u))
           (define ut (fast-canonical-unit-sym raw-ut))
-          (define ux (and (real? (hash-ref u 'x #f)) (exact->inexact (hash-ref u 'x 0.0))))
-          (define uy (and (real? (hash-ref u 'y #f)) (exact->inexact (hash-ref u 'y 0.0))))
+          (define ux (and (real? (hash-ref u 'x #f)) (exact->inexact (hash-ref u 'x 0.0)))) ; physics: 0.0 coordinate fallback
+          (define uy (and (real? (hash-ref u 'y #f)) (exact->inexact (hash-ref u 'y 0.0)))) ; physics: 0.0 coordinate fallback
           (when (or (eq? raw-ut 'warp-prism-phasing)
                     (and (eq? ut 'warp-prism) ux uy
-                         (or (fl<= (fast-dist2d ux uy ex ey) 26.0)
-                             (fl<= (fast-dist2d ux uy enx eny) 26.0))))
+                         (or (fl<= (fast-dist2d ux uy ex ey) 26.0) ; physics: <=26.0t forward prism proximity
+                             (fl<= (fast-dist2d ux uy enx eny) 26.0)))) ; physics: <=26.0t forward prism proximity
             (set! has-active-fwd-prism? #t))
           (when (and (combat-unit-record? u)
                      (not (memq ut '(scv probe drone queen overlord overseer observer warp-prism warp-prism-phasing medivac))))
@@ -546,47 +664,35 @@
             (when (eq? ut 'zealot)
               (set! live-zealot-cnt (add1 live-zealot-cnt)))
             (when (and ux uy
-                       (or (fl<= (fast-dist2d ux uy ex ey) 28.0)
-                           (fl<= (fast-dist2d ux uy enx eny) 28.0)))
+                       (or (fl<= (fast-dist2d ux uy ex ey) 28.0) ; physics: <=28.0t enemy base attack zone
+                           (fl<= (fast-dist2d ux uy enx eny) 28.0))) ; physics: <=28.0t enemy natural attack zone
               (set! combat-near-enemy-cnt (add1 combat-near-enemy-cnt)))))
         (define proxy-prod-ready?
           (for/or ([b (in-list ally-bs)])
             (and (hash? b)
-                 (>= (exact->inexact (hash-ref b 'build-progress 1.0)) 0.99)
+                 (>= (exact->inexact (hash-ref b 'build-progress 1.0)) 0.99) ; physics: >=0.99 completed facility
                  (let ([bt (fast-canonical-structure-sym (unit-type-sym b))])
                    (and (memq bt '(gateway warp-gate robotics-facility stargate barracks))
-                        (or (not (pair? pxy))
-                            (and (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))
-                                 (fl<= (fast-dist2d (exact->inexact (car pxy)) (exact->inexact (cdr pxy))
-                                                    (exact->inexact (hash-ref b 'x -999.0))
-                                                    (exact->inexact (hash-ref b 'y -999.0)))
-                                       26.0))))))))
+                        (ally-forward-or-proxy-structure? b home-xy nat-xy pxy))))))
         (define has-proxy-cannon-hit?
           (and (eq? (cheese-build-spec-proxy-kind cspec) 'close-cannon)
-               (let ([bx0 (exact->inexact (fast-finite-real (hash-ref obs 'base-x 32.0) 32.0))]
-                     [by0 (exact->inexact (fast-finite-real (hash-ref obs 'base-y 32.0) 32.0))])
-                 (for/or ([b (in-list ally-bs)])
-                   (and (hash? b)
-                        (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'photon-cannon)
-                        (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))
-                        (let ([cx (exact->inexact (hash-ref b 'x 0.0))]
-                              [cy (exact->inexact (hash-ref b 'y 0.0))])
-                          (or (and (pair? pxy)
-                                   (fl<= (fast-dist2d cx cy (exact->inexact (car pxy)) (exact->inexact (cdr pxy))) 26.0))
-                              (fl> (fast-dist2d cx cy bx0 by0) 30.0))))))))
+               (for/or ([b (in-list ally-bs)])
+                 (and (hash? b)
+                      (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'photon-cannon)
+                      (ally-forward-or-proxy-structure? b home-xy nat-xy pxy)))))
         (or (and has-proxy-cannon-hit?
                  (fl>= elapsed-sec min-sec))
             (and (eq? prof-id 'pvt-proxy-4gate-zealot-stalker)
                  (fl>= elapsed-sec min-sec)
                  proxy-prod-ready?
-                 (>= live-combat-cnt 4))
+                 (>= live-combat-cnt 4)) ; pro-data: >=4 combat units for 4-gate commit
             (and (eq? prof-id 'pvz-32p-8gate-chargelot-prism)
-                 (fl>= elapsed-sec (fl- min-sec 15.0))
+                 (fl>= elapsed-sec (fl- min-sec 15.0)) ; pro-data: -15.0s early prism warp-in window
                  has-active-fwd-prism?
-                 (>= live-zealot-cnt 6))
-            (and (fl>= elapsed-sec (fl+ min-sec 15.0))
-                 (fl>= live-combat-sup (flmax 6.0 (fl* 0.55 min-sup)))
-                 (>= combat-near-enemy-cnt 3))))))
+                 (>= live-zealot-cnt 6)) ; pro-data: >=6 chargelots with forward prism
+            (and (fl>= elapsed-sec (fl+ min-sec 15.0)) ; pro-data: +15.0s active siege commit window
+                 (fl>= live-combat-sup (flmax 6.0 (fl* 0.55 min-sup))) ; pro-data: >=6.0 supply or 55% hit threshold
+                 (>= combat-near-enemy-cnt 3)))))) ; pro-data: >=3 combat units engaging enemy base
 
 (define (cheese-normalize-known-race v)
   (cond
@@ -679,27 +785,58 @@
        (cheese-compute-live-combat-supply
         obs
         (and (memq 'queen (cheese-build-spec-army-comp cspec)) #t)))
+     (define base-x-sync
+       (exact->inexact (fast-finite-real (hash-ref obs 'base-x SC2-DEFAULT-HOME-BASE-X)
+                                         SC2-DEFAULT-HOME-BASE-X)))
+     (define base-y-sync
+       (exact->inexact (fast-finite-real (hash-ref obs 'base-y SC2-DEFAULT-HOME-BASE-Y)
+                                         SC2-DEFAULT-HOME-BASE-Y)))
+     (define nat-x-sync
+       (exact->inexact (fast-finite-real (hash-ref obs 'natural-x (fl+ base-x-sync 16.0)) ; physics: 16.0t fallback natural offset
+                                         (fl+ base-x-sync 16.0)))) ; physics: 16.0t fallback natural offset
+     (define nat-y-sync
+       (exact->inexact (fast-finite-real (hash-ref obs 'natural-y (fl+ base-y-sync 16.0)) ; physics: 16.0t fallback natural offset
+                                         (fl+ base-y-sync 16.0)))) ; physics: 16.0t fallback natural offset
+     (define enemy-x-sync
+       (exact->inexact (fast-finite-real (hash-ref obs 'enemy-x SC2-DEFAULT-ENEMY-BASE-X)
+                                         SC2-DEFAULT-ENEMY-BASE-X)))
+     (define enemy-y-sync
+       (exact->inexact (fast-finite-real (hash-ref obs 'enemy-y SC2-DEFAULT-ENEMY-BASE-Y)
+                                         SC2-DEFAULT-ENEMY-BASE-Y)))
+     (define home-xy-sync (cons base-x-sync base-y-sync))
+     (define nat-xy-sync (cons nat-x-sync nat-y-sync))
+     (define proxy-spec? (not (eq? (cheese-build-spec-proxy-kind cspec) 'none)))
+     (when (and proxy-spec? (not (pair? (hash-ref cst 'proxy-xy #f))))
+       (hash-set! cst 'proxy-xy
+                  (cons (fl+ base-x-sync (fl* 0.62 (fl- enemy-x-sync base-x-sync))) ; physics: 62% forward proxy anchor
+                        (fl+ base-y-sync (fl* 0.62 (fl- enemy-y-sync base-y-sync)))))) ; physics: 62% forward proxy anchor
+     (define pxy0 (hash-ref cst 'proxy-xy #f))
+     (define all-ally-bldgs-sync (cheese-collect-all-ally-structures obs))
+     (define placed-fwd-bldgs
+       (for/list ([b (in-list all-ally-bldgs-sync)]
+                  #:when (and (ally-forward-or-proxy-structure? b home-xy-sync nat-xy-sync pxy0)
+                              (not (eq? (hash-ref b 'in-transit? #f) #t))
+                              (fl> (exact->inexact (hash-ref b 'build-progress 1.0)) 0.0))) ; physics: >0.0 placed foundation progress
+         b))
+     (define in-transit-fwd-bldgs
+       (for/list ([b (in-list all-ally-bldgs-sync)]
+                  #:when (and (ally-forward-or-proxy-structure? b home-xy-sync nat-xy-sync pxy0)
+                              (eq? (hash-ref b 'in-transit? #f) #t)))
+         b))
+     (when (and proxy-spec?
+                (pair? placed-fwd-bldgs)
+                (not (hash-ref cst 'proxy-xy-resolved #f)))
+       (define fb0 (car placed-fwd-bldgs))
+       (hash-set! cst 'proxy-xy
+                  (cons (exact->inexact (hash-ref fb0 'x base-x-sync))
+                        (exact->inexact (hash-ref fb0 'y base-y-sync))))
+       (hash-set! cst 'proxy-xy-resolved #t))
      (define pxy (hash-ref cst 'proxy-xy #f))
-     (define any-bldg-near-proxy?
-       (and (pair? pxy)
-            (for/or ([b (in-list (hash-ref obs 'ally-buildings '()))])
-              (and (hash? b)
-                   (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))
-                   (fl<= (fast-dist2d (exact->inexact (car pxy)) (exact->inexact (cdr pxy))
-                                      (exact->inexact (hash-ref b 'x -999.0))
-                                      (exact->inexact (hash-ref b 'y -999.0)))
-                         20.0)))))
+     (define any-bldg-near-proxy? (pair? placed-fwd-bldgs))
      (define any-cannon-near-proxy?
-       (and (pair? pxy)
-            (eq? (cheese-build-spec-proxy-kind cspec) 'close-cannon)
-            (for/or ([b (in-list (hash-ref obs 'ally-buildings '()))])
-              (and (hash? b)
-                   (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'photon-cannon)
-                   (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))
-                   (fl<= (fast-dist2d (exact->inexact (car pxy)) (exact->inexact (cdr pxy))
-                                      (exact->inexact (hash-ref b 'x -999.0))
-                                      (exact->inexact (hash-ref b 'y -999.0)))
-                         24.0)))))
+       (and (eq? (cheese-build-spec-proxy-kind cspec) 'close-cannon)
+            (for/or ([b (in-list placed-fwd-bldgs)])
+              (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'photon-cannon))))
      (when any-bldg-near-proxy?
        (hash-set! cst 'proxy-built-any? #t))
      (define fallback-sec (exact->inexact (cheese-build-spec-fallback-macro-sec cspec)))
@@ -840,9 +977,10 @@
                 (and (fl>= elapsed-sec 95.0) ; pro-data: 1:35 dead-probe cannon abort
                      (>= cannon-pylon-deaths-sync 2) ; governor-param: >=2 dead Pylons
                      (not has-live-proxy-probe-sync?)))))
-     ;; Generalized proxy builder death / zero-proxy-building timeout abort across all proxy kinds:
-     ;; Track every worker ever dispatched on proxy duty and abort cleanly if >= 2 proxy builders die
-     ;; OR >= 95.0s elapses with 0 proxy structures established!
+     ;; Unified active constructing/in-transit proxy builder detection + continuous physical
+     ;; Opening Viability (`P_viable` in `[0.0, 1.0]`) replacing hardcoded timer cliffs.
+     (define oledger-sync (live-bot-runtime-order-ledger rt))
+     (define ctable-sync (rt-construction-table rt))
      (define cur-proxy-wtags
        (let ([v (hash-ref cst 'proxy-worker-tags '())]) (if (list? v) v '())))
      (define prev-dispatched-pbuilders
@@ -854,36 +992,60 @@
         =))
      (when (pair? all-dispatched-pbuilders)
        (hash-set! cst 'dispatched-proxy-builder-tags all-dispatched-pbuilders))
+     (define alive-wmap-sync (make-hasheqv))
+     (for ([u (in-list ally-u-sync)]
+           #:when (and (hash? u) (> (safe-nonneg-int (hash-ref u 'id 0) 0) 0))) ; physics: >0 alive unit tag
+       (hash-set! alive-wmap-sync (safe-nonneg-int (hash-ref u 'id 0) 0) u)) ; physics: >0 alive unit tag
      (define dead-proxy-builders-sync
        (if (and (pair? all-dispatched-pbuilders) (pair? ally-u-sync))
-           (let ([alive-wset
-                  (for/seteqv ([u (in-list ally-u-sync)]
-                               #:when (and (hash? u) (> (hash-ref u 'id 0) 0))) ; physics: positive alive unit tag
-                    (hash-ref u 'id 0))]) ; physics: alive unit tag
-             (count (lambda (wid) (not (set-member? alive-wset wid)))
-                    all-dispatched-pbuilders))
+           (count (lambda (wid) (not (hash-has-key? alive-wmap-sync wid)))
+                  all-dispatched-pbuilders)
            0)) ; physics: 0 dead proxy builders when none dispatched
      (hash-set! cst 'proxy-builder-deaths dead-proxy-builders-sync)
-     (define proxy-builder-deadlock-fallback?
-       (and (not (eq? (cheese-build-spec-proxy-kind cspec) 'none))
-            (not any-bldg-near-proxy?)
-            (not (hash-ref cst 'proxy-built-any? #f))
-            (or (>= dead-proxy-builders-sync 2) ; pro-data: >=2 killed proxy builders aborts failed proxy
-                (fl>= elapsed-sec 95.0)))) ; pro-data: >=95.0s (2128f) with 0 proxy buildings aborts failed proxy
+     (define active-proxy-build-order?
+       (and proxy-spec?
+            (or (pair? in-transit-fwd-bldgs)
+                (for/or ([(_ck crec) (in-hash ctable-sync)] #:when (vector? crec))
+                  (define c-state (vector-ref crec 0)) ; governor-param: slot 0 lifecycle state
+                  (define c-sym (vector-ref crec 1)) ; governor-param: slot 1 structure symbol
+                  (define c-wid (vector-ref crec 3)) ; governor-param: slot 3 builder worker tag
+                  (define c-tx (vector-ref crec 5)) ; governor-param: slot 5 target X
+                  (define c-ty (vector-ref crec 6)) ; governor-param: slot 6 target Y
+                  (and (memq c-state '(issued-build under-construction))
+                       (hash-has-key? alive-wmap-sync c-wid)
+                       (ally-forward-or-proxy-structure?
+                        (hasheq 'type c-sym 'x c-tx 'y c-ty)
+                        home-xy-sync nat-xy-sync pxy)))
+                (and oledger-sync
+                     (for/or ([rs (in-list (in-progress-order-ledger-reserved-sites oledger-sync))])
+                       (define r-wid (reserved-build-site-builder-id rs))
+                       (define rw (hash-ref alive-wmap-sync r-wid #f))
+                       (and (> (reserved-build-site-expires-frame rs) frame)
+                            rw
+                            (cheese-worker-has-active-build-cmd? rw oledger-sync)
+                            (ally-forward-or-proxy-structure?
+                             (hasheq 'type (reserved-build-site-bldg-sym rs)
+                                     'x (reserved-build-site-x rs)
+                                     'y (reserved-build-site-y rs))
+                             home-xy-sync nat-xy-sync pxy))))
+                (for/or ([u (in-list ally-u-sync)] #:when (hash? u))
+                  (and (memq (fast-canonical-unit-sym (unit-type-sym u)) '(scv probe drone))
+                       (cheese-worker-active-build-at-proxy?
+                        u oledger-sync home-xy-sync nat-xy-sync pxy all-dispatched-pbuilders))))))
      ;; Enemy home-cheese / cannon-rush / severe home worker collapse abort -> full defensive macro!
      (define enemy-home-cheese-abort?
        (or (and (fl< elapsed-sec 300.0) ; physics: early-game home cheese window (< 5:00)
-                (or (> (fp-enemy-count fp-sync 'photon-cannon) 0)
-                    (> (fp-enemy-count fp-sync 'bunker) 0)
-                    (> (fp-enemy-count fp-sync 'spine-crawler) 0)
-                    (>= (fp-enemy-count fp-sync 'pylon) 2))
+                (or (> (fp-enemy-count fp-sync 'photon-cannon) 0) ; physics: >=1 enemy cannon
+                    (> (fp-enemy-count fp-sync 'bunker) 0) ; physics: >=1 enemy bunker
+                    (> (fp-enemy-count fp-sync 'spine-crawler) 0) ; physics: >=1 enemy spine
+                    (>= (fp-enemy-count fp-sync 'pylon) 2)) ; physics: >=2 enemy pylons
                 (let* ([eg (frame-perception-enemy-all-grid fp-sync)]
                        [bx (hash-ref obs 'base-x #f)] [by (hash-ref obs 'base-y #f)]
                        [nx (hash-ref obs 'natural-x #f)] [ny (hash-ref obs 'natural-y #f)]
                        [home-pts
                         (append (for/list ([th (in-list (frame-perception-ally-ths fp-sync))]
                                            #:when (and (hash? th) (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))))
-                                  (cons (exact->inexact (hash-ref th 'x 0.0)) (exact->inexact (hash-ref th 'y 0.0))))
+                                  (cons (exact->inexact (hash-ref th 'x 0.0)) (exact->inexact (hash-ref th 'y 0.0)))) ; physics: 0.0 fallback coord
                                 (if (and (real? bx) (real? by)) (list (cons (exact->inexact bx) (exact->inexact by))) '())
                                 (if (and (real? nx) (real? ny)) (list (cons (exact->inexact nx) (exact->inexact ny))) '()))]
                        [seen-sd? #f]
@@ -898,14 +1060,14 @@
                            [(memq s '(photon-cannon bunker spine-crawler)) (set! seen-sd? #t)]
                            [(eq? s 'pylon)
                             (define tg (fp-entry-tag e))
-                            (set-add! near-pylons (if (and (exact-integer? tg) (> tg 0)) tg (cons (fp-entry-x e) (fp-entry-y e))))])))
+                            (set-add! near-pylons (if (and (exact-integer? tg) (> tg 0)) tg (cons (fp-entry-x e) (fp-entry-y e))))]))) ; physics: >0 positive tag
                      #:include-bldgs? #t))
-                  (or seen-sd? (>= (set-count near-pylons) 2))))
+                  (or seen-sd? (>= (set-count near-pylons) 2)))) ; physics: >=2 close enemy pylons
            (and (fl>= elapsed-sec 90.0) ; physics: 90s post-opening collapse threshold
                 (<= cur-worker-cnt-sync 10) ; physics: severe home worker collapse (<= 10 workers)
                 (fl< my-army-val 400.0) ; physics: insufficient army value (< 400M+G) to justify staying in cheese
-                (or (> cur-worker-cnt-sync 0)
-                    (> (hash-ref cst 'peak-worker-cnt 0) 0)
+                (or (> cur-worker-cnt-sync 0) ; physics: >0 observed workers
+                    (> (hash-ref cst 'peak-worker-cnt 0) 0) ; physics: >0 prior observed workers
                     (hash-has-key? obs 'mineral-harvesters)))))
      (define stalled-cheese-macro-abort?
        (and (not prism-wave-bank?)
@@ -918,8 +1080,78 @@
                      (<= cur-th-cnt-sync 2) ; physics: <= 2 townhalls in held follow-up
                      (fl>= enemy-army-val 550.0) ; pro-data: >= 550M+G defending enemy army
                      (fl< my-army-val (fl* 0.65 enemy-army-val)))))) ; pro-data: < 0.65x army value deficit
+     ;; Continuous physical Opening Viability `P_viable` in `[0.0, 1.0]`:
+     (define v-proxy
+       (cond
+         [(not proxy-spec?) 1.0] ; physics: 1.0 full structural viability for non-proxy playbook
+         [(pair? placed-fwd-bldgs)
+          (if cannon-deadlock-fallback?
+              0.10 ; governor-param: 0.10 stalled close-cannon viability (<0.22 abort floor)
+              (let ([bscore
+                     (for/fold ([acc 0.0]) ([b (in-list placed-fwd-bldgs)]) ; physics: 0.0 initial score
+                       (define bp (flmin 1.0 (flmax 0.20 (exact->inexact (hash-ref b 'build-progress 1.0))))) ; physics: [0.20, 1.0] foundation progress weight
+                       (define hp-f
+                         (let ([p (hash-ref b 'hp-pct #f)]
+                               [hp (safe-finite-real (hash-ref b 'hp 100.0) 100.0)] ; physics: 100.0 HP fallback
+                               [mhp (flmax 1.0 (exact->inexact (safe-finite-real (hash-ref b 'max-hp 400.0) 400.0)))]) ; physics: >=1.0 max-HP denominator
+                           (flmin 1.0 (flmax 0.20 (if (real? p) (exact->inexact p) (fl/ (exact->inexact hp) mhp)))))) ; physics: [0.20, 1.0] structure health fraction
+                       (fl+ acc (fl* bp hp-f)))])
+                (flmin 1.0 (fl+ 0.68 (fl* 0.32 (flmin 1.0 bscore))))))] ; governor-param: [0.68, 1.0] active placed-proxy viability
+         [(hash-ref cst 'proxy-built-any? #f)
+          (cond
+            [(fl>= live-combat-sup 4.0) ; pro-data: >=4.0 combat supply keeps forward push viable
+             (flmin 0.78 (flmax 0.28 (fl/ live-combat-sup 10.0)))] ; governor-param: [0.28, 0.78] surviving army viability
+            [active-proxy-build-order? 0.58] ; governor-param: 0.58 active rebuild order viability
+            [(or cannon-deadlock-fallback?
+                 (>= dead-proxy-builders-sync 2) ; pro-data: >=2 killed proxy builders with wiped proxy
+                 (fl>= elapsed-sec 180.0)) ; pro-data: >=180.0s wiped proxy with <4.0 supply
+             0.08] ; governor-param: 0.08 wiped-proxy viability (<0.22 abort floor)
+            [else
+             (flmax 0.25 (fl- 0.60 (fl* 0.0018 elapsed-sec)))])] ; governor-param: smooth rebuild grace decay prior to 180s
+         [else
+          (cond
+            [cannon-deadlock-fallback? 0.10] ; governor-param: 0.10 stalled close-cannon viability
+            [active-proxy-build-order? 0.70] ; governor-param: 0.70 active BUILD_* proxy constructor floor
+            [else
+             (define t-disp (exact->inexact (cheese-build-spec-proxy-dispatch-sec cspec)))
+             (define walk-d
+               (if (pair? pxy)
+                   (fast-dist2d base-x-sync base-y-sync
+                                (exact->inexact (car pxy))
+                                (exact->inexact (cdr pxy)))
+                   84.0)) ; physics: 84.0t default cross-map proxy distance
+             (define walk-sec
+               (if (eq? (cheese-build-spec-proxy-kind cspec) 'nydus-main)
+                   18.0 ; physics: 18.0s Nydus Worm emergence duration
+                   (flmin 42.0 (flmax 28.0 (fl/ walk-d 2.8125))))) ; physics: 2.8125 tiles/s worker walk clamped to [28s, 42s]
+             (define t-expect (fl+ (flmax 18.0 t-disp) walk-sec)) ; physics: dispatch sec + cross-map walk sec
+             (define surv-fac
+               (flexp (fl* -0.88 (exact->inexact dead-proxy-builders-sync)))) ; governor-param: 0.88 decay per killed builder (>=2 -> <=0.172)
+             (define overdue (flmax 0.0 (fl- elapsed-sec (fl+ t-expect 8.0)))) ; physics: 8.0s gather/placement slack past arrival
+             (define time-fac
+               (flexp (fl- (flexpt (fl/ overdue 19.5) 2.0)))) ; governor-param: 19.5s Gaussian establishment sigma
+             (fl* surv-fac time-fac)])]))
+     (define hit-min-sec-sync
+       (exact->inexact (hash-ref (cheese-build-spec-hit-trigger cspec) 'min-sec 120.0))) ; pro-data: 120.0s default hit timing
+     (define v-econ
+       (cond
+         [(or enemy-home-cheese-abort? stalled-cheese-macro-abort? no-fplan-float-fallback?)
+          0.05] ; governor-param: 0.05 collapsed home/stalled economy viability
+         [(and (not prism-wave-bank?)
+               (fl>= elapsed-sec (fl+ hit-min-sec-sync 35.0)) ; pro-data: +35.0s post-hit evaluation window
+               (<= cur-th-cnt-sync 1) ; physics: <=1 owned base
+               (>= enemy-confirmed-bases 2) ; pro-data: >=2 confirmed enemy bases
+               (< enemy-workers-killed 4) ; pro-data: <4 enemy worker kills
+               (fl< my-army-val (fl* 1.10 (flmax 200.0 enemy-army-val)))) ; pro-data: <1.10x army compensation
+          (define post-hit-over (fl- elapsed-sec (fl+ hit-min-sec-sync 35.0))) ; pro-data: seconds past post-hit grace
+          (flmax 0.25 (flexp (fl* -0.012 post-hit-over)))] ; governor-param: smooth deficit decay toward 0.25
+         [else 1.0])) ; physics: 1.0 unpenalized economic viability
+     (define p-viable (flmin 1.0 (flmax 0.0 (fl* v-proxy v-econ)))) ; physics: [0.0, 1.0] joint opening viability
+     (hash-set! cst 'opening-viability p-viable)
+     (define opening-viability-collapsed?
+       (fl< p-viable 0.22)) ; governor-param: <0.22 continuous opening viability abort floor
      (when (or followup-graduated? legacy-timeout-fallback? proxy-destroyed-fallback?
-               no-fplan-float-fallback? cannon-deadlock-fallback? proxy-builder-deadlock-fallback?
+               no-fplan-float-fallback? cannon-deadlock-fallback? opening-viability-collapsed?
                enemy-home-cheese-abort? stalled-cheese-macro-abort?)
        (hash-set! cst 'fallback-triggered? #t)
        (hash-set! cst 'cheese-phase 'fallback)
@@ -1165,16 +1397,21 @@
       default))
 
 (define (fast-order-protection-class ab-id)
-  (if (or (not (exact-integer? ab-id)) (<= ab-id 0))
+  (if (or (not (exact-integer? ab-id)) (<= ab-id 0)) ; physics: <=0 null ability ID
       'idle
       (let ([v (hash-ref ORDER-PROT-CACHE ab-id #f)])
         (or v
             (let ([c (or (sc2-order-protection-class ab-id)
                          (cond
-                           [(= ab-id 2324) 'channel]
-                           [(or (= ab-id 1764) (= ab-id 349) (= ab-id 1825)) 'cast-walk]
+                           [(or (hash-has-key? V2-BUILD-SYM-BY-ABILITY ab-id)
+                                (= ab-id 1909) ; physics: AbilityId.BUILD_SHIELDBATTERY = 1909
+                                (= ab-id 2112)) ; physics: AbilityId.BUILD_LURKERDEN = 2112
+                            'build-structure]
+                           [(= ab-id 2324) 'channel] ; physics: AbilityId.EFFECT_LOCKON = 2324
+                           [(or (= ab-id 1764) (= ab-id 349) (= ab-id 1825)) 'cast-walk] ; physics: Auto-Turret / cast-walk ability IDs
                            [else #f]))])
-              (hash-set! ORDER-PROT-CACHE ab-id c)
+              (when c
+                (hash-set! ORDER-PROT-CACHE ab-id c))
               c)))))
 
 (define (fast-can-attack-air? sym)
@@ -1299,10 +1536,17 @@
   (and (hash? w)
        (or (eq? (hash-ref w 'has-build-order? #f) #t)
            (memq (hash-ref w 'order-kind #f) '(build expand))
-           (let ([ab-id (hash-ref w 'order-ability-id 0)])
+           (let ([ab-id (hash-ref w 'order-ability-id 0)]) ; physics: 0 null ability ID
              (and (exact-integer? ab-id)
-                  (> ab-id 0)
-                  (eq? (fast-order-protection-class ab-id) 'build-structure))))
+                  (> ab-id 0) ; physics: >0 positive ability ID
+                  (eq? (fast-order-protection-class ab-id) 'build-structure)))
+           (let ([ords (hash-ref w 'orders #f)])
+             (and (list? ords)
+                  (for/or ([o (in-list ords)] #:when (hash? o))
+                    (define aid
+                      (safe-nonneg-int (hash-ref o 'ability-id (hash-ref o 'ability_id 0)) 0)) ; physics: 0 null ability ID
+                    (and (> aid 0) ; physics: >0 positive ability ID
+                         (eq? (fast-order-protection-class aid) 'build-structure))))))
        #t))
 
 (define CARRYING-BUFF-SYMS
@@ -4359,7 +4603,7 @@
 
   ;; Resolve known enemy race & entity lists early for initial / snapshot setup
   (define ally-units (hash-ref obs 'ally-units '()))
-  (define ally-bldgs (hash-ref obs 'ally-buildings '()))
+  (define ally-bldgs (cheese-collect-all-ally-structures obs))
   (define enemy-units (hash-ref obs 'enemy-units '()))
   (define enemy-bldgs (hash-ref obs 'enemy-buildings '()))
   (define researched-upgs (hash-ref obs 'researched-upgrades '()))
@@ -4549,8 +4793,12 @@
          (hash-remove! ctable ck)]
         [else
          (define w-rec (hash-ref workers-by-id c-wid #f))
+         (define c-proxy-or-far?
+           (or (and (> (vector-length crec) 11) (eq? (vector-ref crec 11) #t)) ; governor-param: slot 11 proxy build flag
+               (> (fast-dist2d base-x base-y c-tx c-ty) 32.0))) ; physics: >32.0t cross-map forward/proxy build walk
+         (define max-walk-ttl (if c-proxy-or-far? 1008 448)) ; physics: 1008f (45.0s) cross-map walk TTL vs 448f (20.0s) local TTL
          (cond
-           [(or (not w-rec) (> (- frame c-start) 448)) ; governor-param: 448f (20.0s) max walking-builder TTL
+           [(or (not w-rec) (> (- frame c-start) max-walk-ttl))
             (hash-remove! ctable ck)]
            [(and (eq? c-state 'issued-build)
                  (>= (- frame c-last-cmd) 24) ; governor-param: 24f (~1.1s) engine order confirmation window
@@ -4593,6 +4841,30 @@
   (define macro-intents '())
   (define macro-cam-bids '())
   (define m-out #f)
+  (define any-ally-gas-bldg-has-vespene?
+    (for/or ([b (in-list ally-bldgs)] #:when (hash? b))
+      (and (memq (fast-canonical-structure-sym (unit-type-sym b))
+                 '(refinery assimilator extractor refinery-rich assimilator-rich extractor-rich))
+           (> (safe-nonneg-int (or (hash-ref b 'vespene-contents #f)
+                                   (hash-ref b 'vespene 0)) ; physics: 0 unpopulated default
+                               0) ; physics: 0 floor
+              0)))) ; physics: >0 live vespene reserve observed on allied gas structure
+  (define (ally-gas-bldg-depleted? b)
+    (and (hash? b)
+         (>= (exact->inexact (hash-ref b 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS) ; physics: 1.0 completed default
+         (not (eq? (hash-ref b 'flying? #f) #t))
+         (not (eq? (hash-ref b 'is-flying #f) #t))
+         (memq (fast-canonical-structure-sym (unit-type-sym b))
+               '(refinery assimilator extractor refinery-rich assimilator-rich extractor-rich))
+         (let ([vc (hash-ref b 'vespene-contents (hash-ref b 'vespene #f))]
+               [ih (hash-ref b 'ideal-harvesters #f)])
+           (and (real? vc)
+                (<= vc 0) ; physics: <=0 explicit vespene contents on geyser
+                (or any-ally-gas-bldg-has-vespene?
+                    (not (real? ih))
+                    (<= ih 0)))))) ; physics: SC2 raw.proto sets ideal_harvesters=0 on depleted geyser
+  (define exclude-depleted-geysers?
+    (> frame 5376)) ; pro-data: >240.0s (5376f) post-opening BO handoff excludes depleted geysers
 
   (unless skip-bo?
     (define bldg-by-tag (make-hasheqv))
@@ -4691,7 +4963,10 @@
     (define (inc-ht! ht k [n 1]) ; physics: +1 default counter increment
       (hash-set! ht k (+ n (hash-ref ht k 0)))) ; physics: 0 initial counter
 
-    (for ([b (in-list ally-bldgs)] #:when (hash? b))
+    (for ([b (in-list ally-bldgs)]
+          #:when (and (hash? b)
+                      (not (and exclude-depleted-geysers?
+                                (ally-gas-bldg-depleted? b)))))
       (define raw-s (unit-type-sym b))
       (define csym
         (case raw-s
@@ -4996,6 +5271,7 @@
             (safe-nonneg-int explicit-gh 0) ; physics: 0 gas harvesters floor
             (for/sum ([b (in-list ally-bldgs)]
                       #:when (and (hash? b)
+                                  (not (ally-gas-bldg-depleted? b))
                                   (memq (fast-canonical-structure-sym (unit-type-sym b))
                                         '(refinery assimilator extractor))))
               (safe-nonneg-int (hash-ref b 'assigned-harvesters 0) 0))))) ; physics: 0 assigned harvesters floor
@@ -5039,15 +5315,40 @@
       (for/hasheq ([(ksym kval) (in-hash raw-refusals)])
         (values ksym (if (pair? kval) (cdr kval) kval))))
 
+    (define opening-viability-now (rt-cheese-opening-viability rt))
+    (define smooth-cheese-window-rem
+      (if (cheese-mode-active? rt)
+          (let* ([cspec (rt-cheese-active-spec rt)]
+                 [base-fb (if cspec
+                              (max 60.0 (exact->inexact (cheese-build-spec-fallback-macro-sec cspec))) ; pro-data: >=60.0s fallback horizon
+                              300.0)] ; pro-data: 300.0s default cheese window
+                 [sec-now (/ (exact->inexact frame) SC2-FASTER-FPS)] ; physics: frame / 22.4 fps
+                 [nom-rem (max 0.0 (min 1.0 (/ (- base-fb sec-now) base-fb)))]) ; physics: [0.0, 1.0] nominal window fraction
+            (max 0.01 (min 0.999 (* opening-viability-now nom-rem)))) ; governor-param: smooth viability-weighted window fraction
+          0.0)) ; physics: 0.0 outside active cheese mode
     (define override-pb
       (and (cheese-mode-active? rt)
-           (let ([cspec (rt-cheese-active-spec rt)])
-             (and cspec (builds:lookup-playbook-by-id (cheese-build-spec-id cspec))))))
+           (let* ([cspec (rt-cheese-active-spec rt)]
+                  [pb0 (and cspec (builds:lookup-playbook-by-id (cheese-build-spec-id cspec)))]
+                  [cm0 (and pb0 (bo-schema:bo-playbook-cheese-meta pb0))]
+                  [sec-now (/ (exact->inexact frame) SC2-FASTER-FPS)]) ; physics: frame / 22.4 fps
+             (if (and pb0 cm0)
+                 (let* ([base-fb (max 60.0 (bo-schema:bo-cheese-meta-fallback-macro-sec cm0))] ; pro-data: >=60.0s fallback horizon
+                        [eff-fb (if (> sec-now 0.0) ; physics: >0.0s elapsed
+                                    (/ sec-now (- 1.0 smooth-cheese-window-rem)) ; physics: invert r_eff = (eff_fb - sec) / eff_fb
+                                    (* (max 0.22 opening-viability-now) base-fb))]) ; governor-param: >=0.22 viability floor at frame 0
+                   (struct-copy bo-schema:bo-playbook pb0
+                                [cheese-meta (struct-copy bo-schema:bo-cheese-meta cm0
+                                                          [fallback-macro-sec eff-fb])]))
+                 pb0))))
 
     (define proxy-pt
       (or (rt-cheese-proxy-xy rt)
-          (cons (+ base-x (* 0.62 (- enemy-x base-x))) ; physics: 62% forward proxy anchor
-                (+ base-y (* 0.62 (- enemy-y base-y)))))) ; physics: 62% forward proxy anchor
+          (let ([pt (cons (+ base-x (* 0.62 (- enemy-x base-x))) ; physics: 62% forward proxy anchor
+                          (+ base-y (* 0.62 (- enemy-y base-y))))]) ; physics: 62% forward proxy anchor
+            (when (rt-cheese-mode? rt)
+              (hash-set! (rt-cheese-state rt) 'proxy-xy pt))
+            pt)))
 
     (define avail-min-after-escrow
       (max 0 (- (safe-nonneg-int (hash-ref obs 'minerals 0) 0) walking-escrow-min))) ; physics: deduct unpaid walking-builder mineral escrow
@@ -5085,7 +5386,9 @@
                'third (cons third-x third-y)
                'enemy-main (cons enemy-x enemy-y)
                'enemy-natural (cons enemy-exp-x enemy-exp-y)
-               'proxy proxy-pt)))
+               'proxy proxy-pt
+               'opening-viability opening-viability-now
+               'cheese-window-rem smooth-cheese-window-rem)))
 
     (set! m-out (m2:step-macro-engine! (rt-macro-engine-state rt) m-in))
 
@@ -5237,7 +5540,18 @@
          (define fx (if (and (real? sx) (not (nan? sx))) (exact->inexact sx) (+ ax 6.5))) ; physics: 6.5t safe build offset
          (define fy (if (and (real? sy) (not (nan? sy))) (exact->inexact sy) (+ ay 4.5))) ; physics: 4.5t safe build offset
          (set! step-reserved-pts (cons (cons fx fy) step-reserved-pts))
-         (cons fx fy)]
+         (define solved-pt (cons fx fy))
+         (when (and (rt-cheese-mode? rt)
+                    (or (eq? placement-dir 'proxy)
+                        (ally-forward-or-proxy-structure?
+                         (hasheq 'type bsym 'x fx 'y fy)
+                         (cons base-x base-y) (cons nat-x nat-y) proxy-pt)))
+           (define cst-pxy (rt-cheese-state rt))
+           (unless (hash-ref cst-pxy 'proxy-xy-resolved #f)
+             (hash-set! cst-pxy 'proxy-xy solved-pt)
+             (hash-set! cst-pxy 'proxy-xy-resolved #t)
+             (set! proxy-pt solved-pt)))
+         solved-pt]
         [else
          (define idx (length step-reserved-pts))
          (define ang (* 0.85 (exact->inexact idx))) ; physics: golden-angle offline placement ring
@@ -5245,7 +5559,18 @@
          (define fx (+ ax (* rad (cos ang))))
          (define fy (+ ay (* rad (sin ang))))
          (set! step-reserved-pts (cons (cons fx fy) step-reserved-pts))
-         (cons fx fy)]))
+         (define solved-pt (cons fx fy))
+         (when (and (rt-cheese-mode? rt)
+                    (or (eq? placement-dir 'proxy)
+                        (ally-forward-or-proxy-structure?
+                         (hasheq 'type bsym 'x fx 'y fy)
+                         (cons base-x base-y) (cons nat-x nat-y) proxy-pt)))
+           (define cst-pxy (rt-cheese-state rt))
+           (unless (hash-ref cst-pxy 'proxy-xy-resolved #f)
+             (hash-set! cst-pxy 'proxy-xy solved-pt)
+             (hash-set! cst-pxy 'proxy-xy-resolved #t)
+             (set! proxy-pt solved-pt)))
+         solved-pt]))
 
     ;; Helper: pick open Vespene Geyser tag + `(gx, gy)` near owned TownHalls
     (define claimed-geyser-tags (mutable-seteqv))
@@ -5264,7 +5589,10 @@
                   (define gy (exact->inexact (hash-ref g 'y 0.0)))
                   (and (> gid 0)
                        (not (set-member? claimed-geyser-tags gid))
-                       (> (safe-nonneg-int (hash-ref g 'vespene-contents 1500) 1500) 0) ; physics: non-depleted geyser
+                       (> (safe-nonneg-int (or (hash-ref g 'vespene-contents #f)
+                                               (hash-ref g 'vespene 1500)) ; physics: 1500G default live geyser contents
+                                           1500) ; physics: 1500G default live geyser contents
+                          0) ; physics: >0 non-depleted geyser
                        (ormap (lambda (tp) (<= (fast-dist2d gx gy (car tp) (cdr tp)) 12.5)) th-pts) ; physics: geyser within base ring
                        (not (ormap (lambda (b)
                                      (and (memq (fast-canonical-structure-sym (unit-type-sym b))
@@ -5432,11 +5760,13 @@
             [(or (>= (visibility-at-xy c-tx c-ty) 1) ; physics: >=1 Fogged/Visible terrain revealed
                  (<= d-rem 7.5)) ; physics: <=7.5t builder sight reveal radius
              (define build-aid (fp2:resolve-symbol-ability-id c-kind c-sym))
+             (define c-proxy?
+               (and (> (vector-length crec) 11) (eq? (vector-ref crec 11) #t))) ; governor-param: slot 11 proxy builder flag
              (when build-aid
                (set! pending-ledger-records
                      (cons (vector c-wid build-aid c-kind c-sym c-tid c-tx c-ty) pending-ledger-records))
                (set! pending-construction-commits
-                     (cons (vector 'issued-build c-sym c-kind c-wid c-tid c-tx c-ty c-mcost c-gcost c-start build-aid #f)
+                     (cons (vector 'issued-build c-sym c-kind c-wid c-tid c-tx c-ty c-mcost c-gcost c-start build-aid c-proxy?)
                            pending-construction-commits))
                (set! macro-intents
                      (cons (fp2:make-intent-cmd
@@ -6384,6 +6714,7 @@
                                    '(refinery assimilator extractor))))
         (define bx (exact->inexact (hash-ref b 'x base-x)))
         (define by (exact->inexact (hash-ref b 'y base-y)))
+        (define dep? (ally-gas-bldg-depleted? b))
         (define near-th
           (and (pair? sat-bases)
                (argmin (lambda (sb)
@@ -6394,12 +6725,16 @@
          (fast-canonical-structure-sym (unit-type-sym b))
          bx by
          (>= (exact->inexact (hash-ref b 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS) ; physics: 1.0 completed default
-         (safe-nonneg-int (or (hash-ref b 'vespene-contents #f)
-                              (hash-ref b 'vespene 1500)) ; physics: 1500G default live geyser contents
-                          1500) ; physics: default live geyser contents
+         (if dep?
+             0 ; physics: 0G remaining on depleted gas building
+             (safe-nonneg-int (or (hash-ref b 'vespene-contents #f)
+                                  (hash-ref b 'vespene 1500)) ; physics: 1500G default live geyser contents
+                              1500)) ; physics: default live geyser contents
          (safe-nonneg-int (hash-ref b 'assigned-harvesters 0) 0) ; physics: 0 assigned floor
-         (safe-nonneg-int (hash-ref b 'ideal-harvesters SC2-IDEAL-WORKERS-PER-GEYSER)
-                          SC2-IDEAL-WORKERS-PER-GEYSER)
+         (if dep?
+             0 ; physics: 0 ideal harvesters on depleted gas building
+             (safe-nonneg-int (hash-ref b 'ideal-harvesters SC2-IDEAL-WORKERS-PER-GEYSER)
+                              SC2-IDEAL-WORKERS-PER-GEYSER))
          (if near-th (wsat:sat-base-info-tag near-th) 0) ; physics: 0 unowned base tag
          #f)))
 
@@ -6696,7 +7031,7 @@
                 (exact-round (* 2.0 c-tx)) ; physics: 0.5t lattice coordinate key
                 (exact-round (* 2.0 c-ty)))) ; physics: 0.5t lattice coordinate key
         (hash-set! ctable ckey
-                   (vector c-state c-sym c-kind c-wid c-tid c-tx c-ty c-mcost c-gcost c-start frame))
+                   (vector c-state c-sym c-kind c-wid c-tid c-tx c-ty c-mcost c-gcost c-start frame c-proxy?))
         (when (and c-proxy? (cheese-mode-active? rt))
           (define cst (rt-cheese-state rt))
           (define prev-p (let ([v (hash-ref cst 'dispatched-proxy-builder-tags '())]) (if (list? v) v '())))

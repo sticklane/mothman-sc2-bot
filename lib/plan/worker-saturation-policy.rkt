@@ -544,17 +544,21 @@
          (>= cur-loop (SC2-SECONDS->FRAMES (if (eq? race-sym 'Zerg) 175.0 245.0))) ; pro-data: Zerg 2:55 / P-T 4:05 post-hold 3rd-base window
          (>= (length safe-workers) (if (eq? race-sym 'Zerg) 28 34)))) ; pro-data: ~0.68 2-base saturation rebound threshold
 
-  ;; Gas buildings: filter out depleted `vespene-contents <= 0` when live contents exist
+  ;; Gas buildings: filter out depleted geysers (`vespene-contents <= 0` when live
+  ;; contents exist, or `vespene-contents <= 0 && ideal-harvesters <= 0` per SC2 raw.proto
+  ;; when all geysers deplete simultaneously while keeping synthetic `#:vespene 0 #:ideal 3` fixtures live)
   (define all-ready-gas-bldgs (filter sat-gas-info-ready? safe-gas))
   (define has-live-gas-contents?
-    (ormap (lambda (g) (> (safe-int (sat-gas-info-vespene-contents g) 0) 0))
+    (ormap (lambda (g) (> (safe-int (sat-gas-info-vespene-contents g) 0) 0)) ; physics: >0 live vespene reserve
            all-ready-gas-bldgs))
   (define (gas-bldg-depleted? g)
-    (define vc (safe-int (sat-gas-info-vespene-contents g) 0))
-    (define ih (safe-int (sat-gas-info-ideal-harvesters g) 0))
+    (define vc (safe-int (sat-gas-info-vespene-contents g) 0)) ; physics: 0 default vespene contents
+    (define ih (safe-int (sat-gas-info-ideal-harvesters g) 0)) ; physics: 0 default ideal harvesters
     (if has-live-gas-contents?
-        (<= vc 0)
-        (and (<= vc 0) (<= ih 0))))
+        (<= vc 0) ; physics: <=0 vespene contents marks depleted geyser
+        (and (<= vc 0) (<= ih 0)))) ; physics: SC2 raw.proto sets ideal_harvesters=0 when geyser depletes
+  (define depleted-gas-bldgs
+    (filter gas-bldg-depleted? all-ready-gas-bldgs))
   (define ready-gas-bldgs
     (filter (lambda (g) (not (gas-bldg-depleted? g))) all-ready-gas-bldgs))
   (define depleted-gas-tags
@@ -1260,9 +1264,12 @@
                 fl<
                 #:key (lambda (w)
                         (fl+ (cond
-                               [(and (not (worker-carrying-cargo? w)) (worker-idle? w)) 0.0]
-                               [(not (worker-carrying-cargo? w)) 100.0]
-                               [else 500.0])
+                               [(and (not (worker-carrying-cargo? w))
+                                     (or (worker-idle? w)
+                                         (set-member? depleted-gas-tags (worker-tgt w))))
+                                0.0] ; physics: 0.0 priority cost for idle or depleted-geyser worker
+                               [(not (worker-carrying-cargo? w)) 100.0] ; governor-param: 100.0 active mineral worker penalty
+                               [else 500.0]) ; governor-param: 500.0 cargo-carrying worker penalty
                              (fl-dist rgx rgy
                                       (fl-num (sat-worker-info-x w))
                                       (fl-num (sat-worker-info-y w)))))))
@@ -1309,22 +1316,54 @@
     (for ([gb (in-list sorted-8s)])
       (assign-rescue-workers! gb 3)))
 
+  ;; Safe map minerals fallback when all owned bases are mined out
+  (define safe-map-minerals
+    (if (null? owned-base-minerals)
+        (let* ([has-live? (ormap (lambda (m) (> (safe-int (sat-mineral-info-mineral-contents m) 0) 0)) safe-mins)] ; physics: >0 live mineral patch reserve
+               [safe-live (filter (lambda (m)
+                                    (and (sat-mineral-info-safe-for-mule? m)
+                                         (or (not has-live?)
+                                             (> (safe-int (sat-mineral-info-mineral-contents m) 0) 0)))) ; physics: >0 live mineral patch reserve
+                                  safe-mins)])
+          safe-live)
+        '()))
+  (define (pick-nearest-safe-map-mineral w cand-mins)
+    (define wx (fl-num (sat-worker-info-x w)))
+    (define wy (fl-num (sat-worker-info-y w)))
+    (argmin (lambda (m)
+              (define cnt (hash-ref patch-worker-counts (sat-mineral-info-tag m) 0)) ; physics: 0 base patch count
+              (fl+ (fl-dist wx wy (fl-num (sat-mineral-info-x m)) (fl-num (sat-mineral-info-y m)))
+                   (fl* 1.5 (exact->inexact cnt)))) ; governor-param: 1.5t crowding penalty per assigned worker
+            cand-mins))
+
   ;; ===========================================================================
-  ;; Sec 0b: Offline Base Evacuation & Orphaned Worker Recovery (NEVER throttled by APM backoff!)
+  ;; Sec 0b: Offline Base Evacuation & Depleted Geyser Worker Evacuation
+  ;;   (NEVER throttled by APM backoff!)
   ;; ===========================================================================
+  (define has-online-evac-base?
+    (and (pair? owned-base-minerals) (pair? safe-online-townhalls)))
   (when (and (not heavy-rush?)
-             (pair? owned-base-minerals)
-             (pair? safe-online-townhalls))
+             (or has-online-evac-base?
+                 (and (pair? depleted-gas-bldgs)
+                      (or (pair? safe-map-minerals) (pair? under-gas)))))
     (define evac-dst-th
-      (if (pair? under-townhalls) (first under-townhalls) (first safe-online-townhalls)))
-    (define evac-cand-mins (minerals-near-th evac-dst-th))
+      (cond
+        [(and has-online-evac-base? (pair? under-townhalls)) (first under-townhalls)]
+        [has-online-evac-base? (first safe-online-townhalls)]
+        [else #f]))
+    (define evac-cand-mins
+      (if (and evac-dst-th (pair? (minerals-near-th evac-dst-th)))
+          (minerals-near-th evac-dst-th)
+          '()))
     (define offline-min-tags
       (for/fold ([s (seteqv)]) ([oth (in-list offline-townhalls)])
         (for/fold ([s2 s]) ([m (in-list (minerals-near-th oth))])
           (define mtag (sat-mineral-info-tag m))
           (if (hash-has-key? owned-min-by-tag mtag) s2 (set-add s2 mtag)))))
     (define all-owned-ths (append ready-townhalls coming-online-townhalls))
-    (when (pair? evac-cand-mins)
+    (when (or (pair? evac-cand-mins)
+              (pair? safe-map-minerals)
+              (pair? under-gas))
       (define evac-groups (make-hasheqv))
       (for ([w (in-list workers)]
             #:when (let* ([wtag (sat-worker-info-tag w)]
@@ -1336,9 +1375,19 @@
                            (and (gather-ability-id? ab)
                                 (hash-has-key? owned-min-by-tag tgt))]
                           [targeting-online-gas?
-                           (and (> tgt 0) (set-member? online-gas-tags tgt))]
+                           (and (> tgt 0) (set-member? online-gas-tags tgt))] ; physics: >0 positive geyser tag
                           [targeting-depleted-gas?
-                           (and (> tgt 0) (set-member? depleted-gas-tags tgt))]
+                           (and (> tgt 0) (set-member? depleted-gas-tags tgt))] ; physics: >0 positive depleted geyser tag
+                          [stuck-gather-at-depleted-gas?
+                           (and (gather-ability-id? ab)
+                                (= tgt 0) ; physics: 0 cleared target tag on empty geyser shell
+                                (pair? depleted-gas-bldgs)
+                                (ormap (lambda (dg)
+                                         (fl<= (fl-dist wx wy
+                                                        (fl-num (sat-gas-info-x dg))
+                                                        (fl-num (sat-gas-info-y dg)))
+                                               (fl-num SC2-GAS-HARVESTER-EXCLUSION-RADIUS)))
+                                       depleted-gas-bldgs))]
                           [unleashed-attack-chase?
                            (and (pair? all-owned-ths)
                                 (attack-ability-id? ab)
@@ -1346,11 +1395,11 @@
                                   (fl> (fl-dist wx wy
                                                 (fl-num (sat-base-info-x th))
                                                 (fl-num (sat-base-info-y th)))
-                                       22.0)))]
+                                       22.0)))] ; physics: >22.0t outside owned base leash
                           [targeting-offline-or-orphan-min?
                            (and (gather-ability-id? ab)
                                 (or (set-member? offline-min-tags tgt)
-                                    (and (> tgt 0)
+                                    (and (> tgt 0) ; physics: >0 positive target tag
                                          (not (set-member? all-gas-tags tgt))
                                          (not (hash-has-key? owned-min-by-tag tgt)))))]
                           [near-offline-th?
@@ -1371,62 +1420,100 @@
                           (not (worker-carrying-gas? w))
                           (not targeting-online-gas?)
                           (not targeting-online-min?)
-                          (or targeting-offline-or-orphan-min?
-                              targeting-depleted-gas?
-                              unleashed-attack-chase?
-                              (and near-offline-th? (not (worker-returning-cargo? w)))))))
+                          (or (and (or targeting-depleted-gas? stuck-gather-at-depleted-gas?)
+                                   (not (worker-returning-cargo? w)))
+                              (and has-online-evac-base?
+                                   (or targeting-offline-or-orphan-min?
+                                       unleashed-attack-chase?
+                                       (and near-offline-th? (not (worker-returning-cargo? w)))))))))
         (define wx (fl-num (sat-worker-info-x w)))
         (define wy (fl-num (sat-worker-info-y w)))
+        (define tgt (worker-tgt w))
+        (define near-dg-tag
+          (cond
+            [(and (> tgt 0) (set-member? depleted-gas-tags tgt)) tgt] ; physics: >0 depleted geyser target tag
+            [else
+             (for/first ([dg (in-list depleted-gas-bldgs)]
+                         #:when (fl<= (fl-dist wx wy
+                                               (fl-num (sat-gas-info-x dg))
+                                               (fl-num (sat-gas-info-y dg)))
+                                      (fl-num SC2-GAS-HARVESTER-EXCLUSION-RADIUS)))
+               (sat-gas-info-tag dg))]))
         (define src-oth
-          (for/first ([oth (in-list offline-townhalls)]
-                      #:when (fl<= (fl-dist wx wy
-                                            (fl-num (sat-base-info-x oth))
-                                            (fl-num (sat-base-info-y oth)))
-                                   (fl-num SC2-BASE-RESOURCE-RADIUS)))
-            (sat-base-info-tag oth)))
-        (define grp-key (or src-oth 0))
+          (and (not near-dg-tag)
+               (for/first ([oth (in-list offline-townhalls)]
+                           #:when (fl<= (fl-dist wx wy
+                                                 (fl-num (sat-base-info-x oth))
+                                                 (fl-num (sat-base-info-y oth)))
+                                        (fl-num SC2-BASE-RESOURCE-RADIUS)))
+                 (sat-base-info-tag oth))))
+        (define grp-key
+          (cond
+            [(and near-dg-tag (> near-dg-tag 0)) (- near-dg-tag)] ; physics: negative geyser tag key isolates depleted-gas evac cd
+            [src-oth src-oth]
+            [else 0])) ; physics: 0 generic orphan group key
         (hash-update! evac-groups grp-key (lambda (prev) (cons w prev)) '()))
-      (define evac-cd (if (> cur-loop 4032) 32 24))
+      (define evac-cd (if (> cur-loop 4032) 32 24)) ; governor-param: 32f post-3:00 vs 24f early evac retry cd
+      (define rem-evac-gas-def (max 0 (- flow-gas-target eff-active-gas-workers))) ; physics: >=0 active gas worker deficit
       (for ([(grp-key grp-ws-rev) (in-hash evac-groups)])
-        (when (>= (- cur-loop (hash-ref evac-last-ht grp-key -1000)) evac-cd)
+        (when (>= (- cur-loop (hash-ref evac-last-ht grp-key -1000)) evac-cd) ; governor-param: -1000 never-issued sentinel
           (define grp-ws (reverse grp-ws-rev))
-          (define best-min (pick-best-slot-patch (first grp-ws) evac-cand-mins))
-          (define bmtag (sat-mineral-info-tag best-min))
-          (define evac-wtags
-            (for/list ([w (in-list grp-ws)])
-              (define wtag (sat-worker-info-tag w))
-              (set-add! commanded-this-frame wtag)
-              (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
-              wtag))
-          (when (pair? evac-wtags)
+          (define-values (gas-xfer-ws min-evac-ws)
+            (if (and (< grp-key 0) ; physics: <0 depleted-geyser group key
+                     (null? evac-cand-mins)
+                     (null? safe-map-minerals)
+                     (not rescue-issued-this-frame?)
+                     (pair? under-gas)
+                     (> rem-evac-gas-def 0)) ; physics: >=1 open gas demand slot
+                (let* ([gb (first under-gas)]
+                       [gb-ideal (min 3 (max SC2-IDEAL-WORKERS-PER-GEYSER ; physics: 3 workers/geyser cap
+                                             (safe-int (sat-gas-info-ideal-harvesters gb) 0)))] ; physics: 0 fallback ideal
+                       [gb-open (max 0 (- gb-ideal (gas-eff-assigned gb)))] ; physics: >=0 open slots on replacement geyser
+                       [n-gas (min (length grp-ws) gb-open rem-evac-gas-def)])
+                  (split-at grp-ws n-gas))
+                (values '() grp-ws)))
+          (when (pair? gas-xfer-ws)
+            (define gb (first under-gas))
+            (define gtag (sat-gas-info-tag gb))
+            (define gb-asgn (gas-eff-assigned gb))
+            (define g-wtags
+              (for/list ([w (in-list gas-xfer-ws)])
+                (define wtag (sat-worker-info-tag w))
+                (set-add! commanded-this-frame wtag)
+                wtag))
+            (set! rem-evac-gas-def (max 0 (- rem-evac-gas-def (length g-wtags)))) ; physics: deduct transferred gas workers
             (stage-commit!
-             evac-wtags
+             g-wtags
              3666 ; physics: AbilityId.HARVEST_GATHER = 3666
-             (lambda (admitted)
+             (lambda (_admitted)
                (hash-set! evac-last-ht grp-key cur-loop)
-               (for ([wtag (in-list admitted)])
-                 (hash-set! patch-assign-ht wtag bmtag))))
-            (emit-dir! 'harvest-gather evac-wtags bmtag #t 'offline-base-evac))))))
-
-  ;; Safe map minerals fallback when all owned bases are mined out
-  (define safe-map-minerals
-    (if (null? owned-base-minerals)
-        (let* ([has-live? (ormap (lambda (m) (> (safe-int (sat-mineral-info-mineral-contents m) 0) 0)) safe-mins)]
-               [safe-live (filter (lambda (m)
-                                    (and (sat-mineral-info-safe-for-mule? m)
-                                         (or (not has-live?)
-                                             (> (safe-int (sat-mineral-info-mineral-contents m) 0) 0))))
-                                  safe-mins)])
-          safe-live)
-        '()))
-  (define (pick-nearest-safe-map-mineral w cand-mins)
-    (define wx (fl-num (sat-worker-info-x w)))
-    (define wy (fl-num (sat-worker-info-y w)))
-    (argmin (lambda (m)
-              (define cnt (hash-ref patch-worker-counts (sat-mineral-info-tag m) 0))
-              (fl+ (fl-dist wx wy (fl-num (sat-mineral-info-x m)) (fl-num (sat-mineral-info-y m)))
-                   (fl* 1.5 (exact->inexact cnt))))
-            cand-mins))
+               (hash-set! gas-fill-last-ht gtag (cons cur-loop gb-asgn))
+               (set-box! gas-last-fill-box cur-loop)))
+            (emit-dir! 'harvest-gather g-wtags gtag #t 'gas-refill))
+          (when (and (pair? min-evac-ws)
+                     (or (pair? evac-cand-mins) (pair? safe-map-minerals)))
+            (define use-ldm? (null? evac-cand-mins))
+            (define best-min
+              (if use-ldm?
+                  (pick-nearest-safe-map-mineral (first min-evac-ws) safe-map-minerals)
+                  (pick-best-slot-patch (first min-evac-ws) evac-cand-mins)))
+            (define bmtag (sat-mineral-info-tag best-min))
+            (define evac-wtags
+              (for/list ([w (in-list min-evac-ws)])
+                (define wtag (sat-worker-info-tag w))
+                (set-add! commanded-this-frame wtag)
+                (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
+                wtag))
+            (when (pair? evac-wtags)
+              (stage-commit!
+               evac-wtags
+               3666 ; physics: AbilityId.HARVEST_GATHER = 3666
+               (lambda (admitted)
+                 (hash-set! evac-last-ht grp-key cur-loop)
+                 (unless use-ldm?
+                   (for ([wtag (in-list admitted)])
+                     (hash-set! patch-assign-ht wtag bmtag)))))
+              (emit-dir! 'harvest-gather evac-wtags bmtag (not use-ldm?) 'offline-base-evac)))))))
 
   ;; ===========================================================================
   ;; Sec 1: Idle Worker Recovery (NEVER throttled by APM backoff!)
@@ -1580,10 +1667,12 @@
       (define (eligible-for-gas? w)
         (and (not (set-member? commanded-this-frame (sat-worker-info-tag w)))
              (not (worker-carrying-cargo? w))
+             (not (worker-carrying-gas? w))
              (not (worker-returning-cargo? w))
              (not (set-member? all-gas-tags (worker-tgt w)))
              (or zero-gas-workers-now?
                  (worker-idle? w)
+                 (set-member? depleted-gas-tags (worker-tgt w))
                  (for/and ([other-gb (in-list ready-gas-bldgs)])
                    (fl> (fl-dist (fl-num (sat-gas-info-x other-gb))
                                  (fl-num (sat-gas-info-y other-gb))

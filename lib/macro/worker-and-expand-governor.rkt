@@ -133,27 +133,30 @@
   (define pend-bases (max 0 (- t-bases r-bases)))
 
   (define geyser-sym (race-geyser-sym race))
-  (define r-geysers
-    (+ (ht-int rdy geyser-sym)
-       (ht-int rdy (string->symbol (string-append (symbol->string geyser-sym) "-rich")))))
-  (define t-geysers
-    (+ (ht-int tot geyser-sym)
-       (ht-int tot (string->symbol (string-append (symbol->string geyser-sym) "-rich")))))
+  (define-values (r-geysers pend-geysers occ-geyser-vents)
+    (active-geyser-counts-for-input input))
+  (define active-t-geysers (+ r-geysers pend-geysers))
   (define rich-geysers
-    (+ (if (frame-perception? fp) (fp-ally-rich-geyser-count fp) 0)
-       (ht-int rdy (string->symbol (string-append (symbol->string geyser-sym) "-rich")))))
+    (min r-geysers
+         (+ (if (frame-perception? fp) (fp-ally-rich-geyser-count fp) 0)
+            (ht-int rdy (string->symbol (string-append (symbol->string geyser-sym) "-rich"))))))
 
   ;; 1. OWM Arrival Safety Floor (`S_safe`) across Dim 1..6 signals
   (define ally-army-sup (estimate-ally-army-supply input))
-  (define bel-enemy-sup
+  (define bel-enemy-val-raw
     (exact->inexact
-     (max (owm-control-signals-believed-army-supply sig)
-          (if sum (opponent-world-summary-believed-total-army-supply sum) 0))))
+     (max (owm-control-signals-believed-army-value sig)
+          (if sum (opponent-world-summary-believed-total-army-value sum) 0))))
+  (define bel-enemy-sup
+    (max (/ bel-enemy-val-raw 75.0) ; physics: 100-val/1-sup raiders (Reapers/Banelings) weighted at true resource threat
+         (exact->inexact
+          (max (owm-control-signals-believed-army-supply sig)
+               (if sum (opponent-world-summary-believed-total-army-supply sum) 0)))))
   (define imm-enemy-sup
     (exact->inexact
      (max (owm-control-signals-imminent-reachable-supply sig)
           (if sum (opponent-world-summary-imminent-reachable-supply sum) 0))))
-  (define-values (home-val-34 _home-val-18 home-sup-34 real-home-threat?)
+  (define-values (home-val-34 home-val-18 home-sup-34 real-home-threat?)
     (fp-home-threat-values fp))
   (define vis-near-sup
     (if real-home-threat?
@@ -173,12 +176,23 @@
              (owm-inferred-proxy-rush-floor owm)
              (owm-control-signals-inferred-proxy-rush-floor sig))
         0.0))
+  (define owm-known-units
+    (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+  (define owm-raider-val
+    (+ (* 100.0 (exact->inexact (ht-int owm-known-units 'reaper 0)))   ; physics: 50M/50G cliff-jumping Reaper raider value
+       (* 200.0 (exact->inexact (ht-int owm-known-units 'mutalisk 0))) ; physics: 100M/100G flying Mutalisk pack value
+       (* 75.0  (exact->inexact (ht-int owm-known-units 'baneling 0))) ; physics: 50M/25G volatile Baneling bust value
+       (* 100.0 (exact->inexact (ht-int owm-known-units 'hellion 0)))  ; physics: 100M 4.25-speed Hellion runby value
+       (* 80.0  (exact->inexact (ht-int owm-known-units 'adept 0)))))  ; physics: shade-transfer Adept harass weight
+  (define raider-arrival-p
+    (clamp-fl (/ owm-raider-val 700.0) 0.0 0.90)) ; physics: >= 700 mobile-raider value reaches any base with ~0.90 certainty
   (define sat-ramp (clamp-fl (/ (exact->inexact (- workers 20)) 40.0) 0.15 0.85)) ; pro-data: 20->60 worker safety ramp
   (define enemy-active-pressure?
-    (or under-attack? (> proxy-p 0.0) enemy-stopped-exp?))
+    (or under-attack? (> proxy-p 0.0) enemy-stopped-exp? (>= owm-raider-val 450.0))) ; physics: >= 450 raider pack = active pressure
   (define p-arrival
     (max (if under-attack? 1.0 0.0)
          proxy-p
+         raider-arrival-p
          (if enemy-stopped-exp? 0.95 0.0) ; pro-data: stopped-expanding opponent funnels resources to army
          sat-ramp))
   (define s-enemy-eff
@@ -307,7 +321,7 @@
          (= pend-bases 0)
          (cond
            [(< r-bases 3) #t]
-           [(= r-bases 3) (or (>= sec 365.0) (>= workers 46))] ; pro-data: saturate 3 bases (>=46w or >6:05) before 4th base
+           [(= r-bases 3) (or (>= sec 365.0) (>= workers 48))] ; pro-data: saturate 3 bases (>=48w or >=6:05) before 4th base
            [else          (or (>= sec 510.0) (>= workers 64))]) ; pro-data: saturate 4 bases (>=64w or >8:30) before 5th base
          (>= sat-ratio eff-sat-thresh)))
   ;; Zerg open Larvae represent ~60M/Larva of immediate production capacity, not idle float!
@@ -318,7 +332,9 @@
   (define bank-surge-due?
     (and (>= r-bases 2)
          (>= (- (resource-ledger-avail-min ledger) larva-spend-headroom)
-             WE-BANK-SURGE-EXPAND-MIN)))
+             (if (and enemy-active-pressure? (not threat-covered?))
+                 WE-DUAL-EXPAND-BANK-MIN ; physics: under active enemy pressure without parity, expand only on >= 1800M surge
+                 WE-BANK-SURGE-EXPAND-MIN))))
 
   (define desired-bases-unclamped
     (max 1
@@ -365,8 +381,8 @@
                (and (>= n-h (min (max 1 r-bases) 3))
                     (> (count-equivalent-structures rdy 'spawning-pool) 0)))]))
   (define b4-patches-low?
-    (or patch-halving-due?
-        raw-halving?
+    (or (and patch-halving-due?
+             (or (eq? race 'Zerg) (>= sec 365.0) (>= workers 50))) ; pro-data: P/T 4th TH waits past 6m spike unless <1.5 patches/base
         (< tot-rem-min (* 1350.0 (exact->inexact (max 1 r-bases)))))) ; physics: < 1.5 * 900M patches per base
   (define b4-drain-ok?
     (>= b4-fac-drain-sec
@@ -375,7 +391,11 @@
   (define b4-unlocked?
     (or b4-patches-low?
         (>= (resource-ledger-avail-min ledger) 900) ; physics: >= 900M high bank surge escape hatch
-        (and b4-backbone-ok? b4-drain-ok?)))
+        (and b4-backbone-ok?
+             b4-drain-ok?
+             (or (eq? race 'Zerg)
+                 (>= sec 365.0) ; pro-data: >= 6:05 P/T 4th Nexus/CC after 6m 3-base standing-army spike
+                 (>= workers 50))))) ; pro-data: >= 50w 3-base saturation unlocks P/T 4th base
   (define desired-bases-raw
     (if (and (>= desired-bases-unclamped 4) (not b4-unlocked?))
         (max 3 t-bases)
@@ -392,15 +412,25 @@
       [(Zerg)    (> (count-equivalent-structures tot 'spawning-pool) 0)]
       [(Protoss) (> (count-equivalent-structures tot 'cybernetics-core) 0)]
       [else      (> (count-equivalent-structures tot 'barracks) 0)]))
+  (define high-bank-expand-override?
+    (and (>= t-bases 2) ; pro-data: >= 2 established bases before high-bank expansion under perimeter pressure
+         (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY) ; sc2-constant: < 200 max supply
+         (>= (- (resource-ledger-avail-min ledger) larva-spend-headroom)
+             WE-DUAL-EXPAND-BANK-MIN)
+         (< home-val-18 BO-HOME-THREAT-VAL-34))) ; physics: no active enemy army inside 18t inner mineral line
   (define expand-safe?
-    (and (not (memq posture '(defend-worker-rush defend-rush cheese-commit)))
+    (and (or (not (memq posture '(defend-worker-rush defend-rush cheese-commit)))
+             (and (eq? posture 'defend-rush) high-bank-expand-override?))
          (or (not cheese-followup?) root-tech-ready-for-expand?)
          (or (= t-bases 0)
              (and (= t-bases 1) (not under-attack?)) ; pro-data: never lock peaceful 1-base macro out of natural
              threat-covered?
-             (and (not under-attack?) (>= ally-army-sup (* 0.50 s-safe))) ; governor-param: peaceful map allows >= 0.50x s-safe expand
+             (and (not under-attack?)
+                  (< owm-raider-val 450.0) ; physics: hold 3rd+ expand vs >= 450 raider pack until threat-covered?
+                  (>= ally-army-sup (* 0.50 s-safe))) ; governor-param: peaceful map allows >= 0.50x s-safe expand
              map-pinned?
-             bank-surge-due?)))
+             bank-surge-due?
+             high-bank-expand-override?)))
   (define want-expand-now?
     (or (= t-bases 0)
         (and (or handoff-active? cheese-followup?)
@@ -657,16 +687,17 @@
       (unless (ledger-try-commit! ledger mreq)
         (ledger-reserve! ledger mreq))))
 
-  ;; 7. Post-Handoff Demand-Driven Vespene Geysers
+  ;; 7. Post-Handoff Demand-Driven Vespene Geysers (Scaled Against Active Non-Depleted Geysers!)
   (define gas-pull-active?
     (and (bo-front-result? bo-front)
          (> (bo-front-result-active-gas-pull-count bo-front) 0)))
   (define prev-flow (macro-engine-state-last-flow-report st))
-  (define max-rdy-gas-rate-min (* 54.0 3.0 (exact->inexact r-geysers))) ; physics: 162 G/min per saturated geyser
+  (define max-rdy-gas-rate-min (* 54.0 3.0 (exact->inexact r-geysers))) ; physics: 162 G/min per active saturated geyser
   (define flow-wants-geyser?
-    (and (flow-stoichiometry-report? prev-flow)
-         (> (flow-stoichiometry-report-gas-demand-rate prev-flow)
-            (* 1.12 (max 50.0 max-rdy-gas-rate-min)))))
+    (or (and (>= r-bases 2) (= active-t-geysers 0) (< (macro-step-input-gas input) 300)) ; physics: 0 active geysers on >=2b needs replacement
+        (and (flow-stoichiometry-report? prev-flow)
+             (> (flow-stoichiometry-report-gas-demand-rate prev-flow)
+                (* 1.12 (max 50.0 max-rdy-gas-rate-min))))))
   (define pro-geysers (pro-target-geysers-at race enemy-race frame workers t-bases))
   (define min-starved-surplus-gas?
     (and (< (macro-step-input-minerals input) WE-GEYSER-MIN-STARVED-CUTOFF)
@@ -674,25 +705,36 @@
   (define max-geysers-by-workers
     (cond
       [(>= workers 66) 8] ; pro-data: >= 66 workers unlocks 7th-8th late-game geysers
+      [(and (>= workers 50) (>= r-bases 4) (< (macro-step-input-gas input) 200)) ; pro-data: >= 50w on 4+ bases with <200G replaces depleted vents
+       8]
       [(>= workers 50) 6] ; pro-data: >= 50 workers unlocks 5th-6th geysers (preserving 32+ mineral workers)
       [(>= workers 37) 4] ; pro-data: >= 37 workers unlocks 3rd-4th geysers
       [(>= workers 20) 2] ; pro-data: >= 20 workers unlocks 2nd geyser
       [else            1]))
-  (define pend-geysers (max 0 (- t-geysers r-geysers)))
+  (define free-geyser-vents-on-ready-bases?
+    (< occ-geyser-vents (* SC2-GEYSERS-PER-BASE (max 1 r-bases))))
+  (define posture-allows-geyser?
+    (and (not (eq? posture 'defend-worker-rush))
+         (or (not (eq? posture 'defend-rush))
+             (and (>= r-bases 2) ; pro-data: >= 2 bases midgame rush-hold replaces depleted/missing geysers
+                  (>= (resource-ledger-avail-min ledger)
+                      (if (= active-t-geysers 0) 150 350)))))) ; physics: 150M emergency 0-gas replacement; 350M preserves Tank+Medivac liquidity
 
   (when (and handoff-active?
              (not gas-pull-active?)
              (not min-starved-surplus-gas?)
-             (not (memq posture '(defend-worker-rush defend-rush)))
-             (< t-geysers (min max-geysers-by-workers (* 2 (max 1 r-bases))))
+             posture-allows-geyser?
+             free-geyser-vents-on-ready-bases?
+             (< active-t-geysers max-geysers-by-workers)
              (< pend-geysers 2)
-             (or (< t-geysers pro-geysers)
-                 (and flow-wants-geyser? (< (macro-step-input-gas input) 250)))) ; physics: avoid extra geysers when floating >= 250G
+             (or (< active-t-geysers pro-geysers)
+                 (and flow-wants-geyser? (< (macro-step-input-gas input) 300)))) ; physics: avoid extra geysers when floating >= 300G
     (define gnode (lookup-sc2-tech-node geyser-sym))
+    (define g-tier (if (= active-t-geysers 0) 'T1-core 'T2-macro))
     (define greq
       (ledger-request geyser-sym
                       'worker-expand
-                      'T2-macro
+                      g-tier
                       'build
                       (sc2-tech-node-min-cost gnode)
                       0

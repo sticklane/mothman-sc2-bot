@@ -39,7 +39,7 @@
 (define INFRA-ZERG-BANK-STARVED-MIN  650)   ; physics: >= 650M with <= 3 Larvae forces Macro Hatchery
 (define INFRA-ZERG-LARVA-OVERFLOW    1.20)  ; governor-param: > 1.20x income/larva-drain triggers Macro Hatch
 (define INFRA-SINGLE-BAY-MIN-WORKERS 28)    ; pro-data: >= 28 workers on >= 2 bases unlocks 1st upgrade bay
-(define INFRA-DUAL-BAY-MIN-WORKERS   42)    ; pro-data: >= 42 workers on >= 3 bases unlocks 2nd P/T upgrade bay
+(define INFRA-DUAL-BAY-MIN-WORKERS   46)    ; pro-data: >= 46 workers on >= 3 bases unlocks 2nd P/T upgrade bay
 (define INFRA-DUAL-BAY-MATURE-W      50)    ; pro-data: >= 50 workers unlocks Zerg 2nd bay & unsafe-army dual bay
 (define INFRA-RUSH-DEFENSE-2ND-MIN   150)   ; physics: 150M exact cost of defensive Barracks/Gateway
 (define INFRA-BACKBONE-RESERVE-SEC   15.0)  ; governor-param: <= 15.0s save horizon for missing Gate/Rax backbone
@@ -125,12 +125,28 @@
                  (ht-fl comp-mix 'banshee 0.0)
                  (ht-fl comp-mix 'battlecruiser 0.0)))))
     (define rho-tl (if (> tot-time 1e-6) (/ tl-time tot-time) 0.0))
+    (define dual-fac-tl?
+      (and (eq? fac 'factory)
+           (or (and (>= n-rdy 3) (> tl-time 0.06)) ; pro-data: >= 3 Factories with Tank/Thor share unlocks 2nd TechLab
+               (and (>= n-rdy 2)
+                    (= have-rx 0)
+                    (>= (ht-fl comp-mix 'siege-tank 0.0) 0.20))))) ; pro-data: >= 0.20 Siege Tank share sustains dual TechLab
+    (define three-rax-bio-cap-tl1?
+      (and (eq? fac 'barracks)
+           (<= n-rdy 3) ; pro-data: <= 3 Barracks Bio convergence uses 1 TechLab + 2 Reactors
+           (>= (ht-fl comp-mix 'marine 0.0)
+               (* 0.65 (ht-fl comp-mix 'marauder 0.0))))) ; pro-data: Marine-inclusive Bio keeps 2x Reactor throughput
     (define target-tl
-      (if starport1-prefer-reactor?
-          0
-          (min n-rdy
-               (max (if (or (> tl-time 0.02) need-bio-tl-upg?) 1 0)
-                    (inexact->exact (round (* (exact->inexact n-rdy) rho-tl)))))))
+      (cond
+        [starport1-prefer-reactor? 0]
+        [three-rax-bio-cap-tl1?
+         (min 1 (max (if (or (> tl-time 0.02) need-bio-tl-upg?) 1 0)
+                     (inexact->exact (round (* (exact->inexact n-rdy) rho-tl)))))]
+        [else
+         (min n-rdy
+              (max (if dual-fac-tl? 2 0)
+                   (if (or (> tl-time 0.02) need-bio-tl-upg?) 1 0)
+                   (inexact->exact (round (* (exact->inexact n-rdy) rho-tl)))))]))
     (define target-rx
       (if (> (+ tot-time (if (or need-bio-tl-upg? starport1-prefer-reactor?) 1.0 0.0)) 1e-6)
           (max 0 (- n-rdy target-tl))
@@ -251,9 +267,10 @@
     (define cur-prim (count-equivalent-structures tot prim-sym))
     (define pend-prim (max 0 (- cur-prim (count-equivalent-structures rdy prim-sym))))
     (define req-min
-      (if (< cur-prim 2)
-          INFRA-RUSH-DEFENSE-2ND-MIN
-          200)) ; physics: >= 200M leaves 50M defender liquidity on 3rd/4th defensive Gate/Rax
+      (cond
+        [(< cur-prim 2) INFRA-RUSH-DEFENSE-2ND-MIN]
+        [(< cur-prim 3) 200] ; physics: >= 200M leaves 50M defender liquidity on 3rd defensive Gate/Rax
+        [else           350])) ; physics: >= 350M on 4th defensive Gate/Rax preserves ready Tank/Medivac/Immortal liquidity
     (when (and (< cur-prim rush-def-target-prod)
                (<= pend-prim 1)
                (>= (resource-ledger-avail-min ledger) req-min)
@@ -385,13 +402,23 @@
            (max 1e-6 (for/fold ([s 0.0]) ([v (in-hash-values family-min-weights)]) (+ s v))))
          (define high-min-overflow?
            (>= avail-m 500.0)) ; physics: >= 500M unspent mineral float expands primary Gate/Rax sink
+         (define surge-bank-flush?
+           (and (>= avail-m 1800.0) ; physics: >= 1800M bank surge converts float into siege-breaker facilities
+                (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY))) ; sc2-constant: < 200 max supply
 
          (for ([f (in-list families)])
            (define phi0 (/ (ht-fl family-min-weights f 0.0) tot-fw))
+           (define comp-f-share
+             (for/fold ([cs 0.0]) ([(u w) (in-hash comp-mix)])
+               (define node (lookup-sc2-tech-node u))
+               (cond
+                 [(and (eq? f 'gateway) (eq? u 'archon)) (+ cs w)]
+                 [(and node (eq? (sc2-tech-node-producer-slot node) f)) (+ cs w)]
+                 [else cs])))
            ;; Redirect >= 500M mineral float into Barracks/Gateways regardless of gas bank!
            (define phi
              (if (and high-min-overflow? (memq f '(barracks gateway)))
-                 (max phi0 0.75) ; governor-param: >= 0.75 mineral-sink share under >= 500M float
+                 (max phi0 (if surge-bank-flush? 0.85 0.75)) ; governor-param: >= 0.75..0.85 mineral-sink share under float
                  phi0))
            (define m-single (single-facility-mineral-drain-sec f))
            (define raw-n
@@ -403,6 +430,14 @@
                [(and (>= r-bases 4) (>= (resource-ledger-avail-gas ledger) 400)) ; pro-data: 4+ bases & >= 400G unlocks 4th tech fac
                 4]
                [else (min 3 (max 2 r-bases))])) ; physics: cap Robo/Stargate/Factory/Starport at <=3 otherwise
+           (define tech-fac-second-floor?
+             (and (memq f '(factory robotics-facility stargate starport))
+                  (>= r-bases 3) ; pro-data: >= 3 bases supports 2nd Factory/Robo/Stargate/Starport
+                  (>= workers 48) ; pro-data: >= 48 workers post-3-base saturation unlocks 2nd tech facility
+                  (>= sec 390.0) ; pro-data: >= 6:30 after 6m standing-army spike
+                  (>= comp-f-share (if (eq? f 'starport) 0.22 0.16)) ; governor-param: >= 0.16..0.22 comp share sustains 2nd tech fac
+                  (or (>= (resource-ledger-avail-gas ledger) 100) ; physics: >= 100G bank or >= 3.0 G/s inflow
+                      (>= (resource-ledger-g-rate-sec ledger) 3.0))))
            (define f-min
              (cond
                [(memq f '(barracks gateway))
@@ -410,19 +445,23 @@
                   [(> prim-backbone-floor 0) prim-backbone-floor]
                   [(> phi 0.10) 1] ; governor-param: > 0.10 comp share keeps >= 1 Gate/Rax pre-32w
                   [else 0])]
+               [tech-fac-second-floor? 2]
                [else 0]))
-           (define n-star (clamp-int raw-n f-min (min 14 f-max))) ; pro-data: <= 14 max primary gates/rax
+           (define max-prim-cap (if surge-bank-flush? 16 14)) ; pro-data: <= 14..16 max primary gates/rax
+           (define n-star (clamp-int raw-n f-min (min max-prim-cap f-max)))
            (define have-tot (count-equivalent-structures tot f))
            (define have-rdy (count-equivalent-structures rdy f))
            (define pend (max 0 (- have-tot have-rdy)))
            (define max-pend
-             (if (>= avail-m INFRA-BANK-FLUSH-PIVOT-MIN) INFRA-MAX-PENDING-PER-FAMILY 1))
+             (cond
+               [surge-bank-flush? 3] ; governor-param: 3 concurrent builds per family at >= 1800M surge
+               [(>= avail-m INFRA-BANK-FLUSH-PIVOT-MIN) INFRA-MAX-PENDING-PER-FAMILY]
+               [else 1]))
            (when (and (< have-tot n-star)
                       (< pend max-pend)
                       (tech-prereqs-ready? f rdy units r-upgs))
              (define fnode (lookup-sc2-tech-node f))
-             ;; Preserve >= 150G gas liquidity for already-open ready combat slots before scaling
-             ;; gas-costing facilities (`econ-14`: never starve ready Siege Tank for extra Fac/Starport!)
+             ;; Preserve >= 150G gas liquidity on 2 bases (`econ-14`), relaxing to +100G on 3+ base 2nd tech fac
              (define gas-cost (sc2-tech-node-gas-cost fnode))
              (define has-open-high-gas-slot?
                (> (+ (ledger-open-slot-count ledger 'factory-techlab)
@@ -430,10 +469,15 @@
                      (ledger-open-slot-count ledger 'robotics-facility)
                      (ledger-open-slot-count ledger 'stargate))
                   0))
+             (define req-gas-buf
+               (cond
+                 [surge-bank-flush? 50] ; physics: >= 1800M bank surge needs minimal 50G buffer
+                 [(and (>= r-bases 3) (= have-tot 1) tech-fac-second-floor?) 100] ; physics: 100G buffer unlocks 2nd Fac/Robo on 3b
+                 [else 150])) ; physics: 150G reserve keeps ready 2-base TechLab/Stargate fed
              (define gas-liquidity-ok?
                (or (= gas-cost 0)
                    (and (= have-tot 0) (not has-open-high-gas-slot?))
-                   (>= (resource-ledger-avail-gas ledger) (+ gas-cost 150)))) ; physics: 150G reserve keeps ready TechLab/Stargate fed
+                   (>= (resource-ledger-avail-gas ledger) (+ gas-cost req-gas-buf))))
              (define starved-prim-backbone?
                (and (memq f '(barracks gateway))
                     (< have-tot f-min))) ; pro-data: recover primary Gate/Rax backbone up to f-min without Robo/Fac lock
@@ -514,11 +558,20 @@
                            'zerg-macro-hatchery))
          (ledger-try-commit! ledger hreq))]))
 
-  ;; 4. Upgrade Bay Scaling (`1` bay at >= 28w & 2b; `2` bays at >= 42w P/T or >= 50w Zerg)
+  ;; 4. Upgrade Bay Scaling (`1` bay at >= 28w & 2b; `2` bays at >= 42w P/T or >= 50w Zerg;
+  ;;    mature >= 3-base / >= 42w economy maintains bays even during midgame `defend-rush` standoffs!)
+  (define mature-bay-under-pressure?
+    (and (eq? posture 'defend-rush)
+         (>= r-bases 3) ; pro-data: >= 3 ready bases sustains upgrade bay progression
+         (>= workers INFRA-DUAL-BAY-MIN-WORKERS)
+         (>= ally-sup 10.0))) ; physics: >= 10 standing army supply active
   (when (and handoff-active?
-             (not (memq posture '(defend-worker-rush defend-rush)))
+             (not (eq? posture 'defend-worker-rush))
+             (or (not (eq? posture 'defend-rush)) mature-bay-under-pressure?)
              (>= r-bases 2)
              (>= workers INFRA-SINGLE-BAY-MIN-WORKERS))
+    (define g-upg-bay
+      (if (goal-activations? goals) (goal-activations-upgrades goals) 0.45)) ; governor-param: default 0.45 upgrade activation
     (define safe? (or (>= ally-sup (* 0.65 s-safe)) (>= workers INFRA-DUAL-BAY-MATURE-W))) ; governor-param: >= 0.65x s-safe or 50w
     (define pro-bays (pro-desired-upgrade-bays race r-bases workers #:threat-covered? safe?))
     (define dual-bay-min-w
@@ -548,18 +601,36 @@
           1 ; physics: finish 1st upgrade bay before starting a 2nd bay
           (min 2 want-bays)))
     (define hold-min-for-ready-tank?
-      (and (> (ledger-open-slot-count ledger 'factory-techlab) 0)
-           (>= (resource-ledger-avail-gas ledger) 125) ; physics: 125G ready in hand for Siege Tank
-           (= (count-equivalent-units units 'siege-tank) 0) ; pro-data: unlock 1st Siege Tank before extra bay mineral drain
-           (< (resource-ledger-avail-min ledger) 275))) ; physics: 125M bay + 150M Siege Tank mineral floor
+      (or (and (> (ledger-open-slot-count ledger 'factory-techlab) 0)
+               (>= (resource-ledger-avail-gas ledger) 125) ; physics: 125G ready in hand for Siege Tank
+               (= (count-equivalent-units units 'siege-tank) 0) ; pro-data: unlock 1st Siege Tank before extra bay mineral drain
+               (< (resource-ledger-avail-min ledger) 275)) ; physics: 125M bay + 150M Siege Tank mineral floor
+          (and (> (ledger-open-slot-count ledger 'stargate) 0)
+               (>= (resource-ledger-avail-gas ledger) 150) ; physics: 150..175G ready in hand for VoidRay/Tempest
+               (>= (+ (ht-fl comp-mix 'tempest 0.0)
+                      (ht-fl comp-mix 'void-ray 0.0)
+                      (ht-fl comp-mix 'carrier 0.0))
+                   0.20) ; governor-param: >= 0.20 Stargate AA share protects 1st capital-air counter
+               (= (+ (count-equivalent-units units 'tempest)
+                     (count-equivalent-units units 'void-ray)
+                     (count-equivalent-units units 'carrier))
+                  0)
+               (< (resource-ledger-avail-min ledger) 400)))) ; physics: 150M Forge + 250M Tempest/VoidRay mineral floor
     (when (and (< have-bays eff-want-bays)
                (not hold-min-for-ready-tank?)
                (tech-prereqs-ready? bay-sym rdy units r-upgs))
       (define bnode (lookup-sc2-tech-node bay-sym))
+      (define first-bay-overdue?
+        (and (= have-bays 0)
+             (>= r-bases 3) ; pro-data: >= 3 bases overdue 1st Evo/EBay/Forge guard
+             (>= workers 48) ; pro-data: >= 48w mature 3-base economy
+             (>= sec 500.0) ; pro-data: >= 8:20 overdue 0-bay catchup (#5172076 ZvT fix)
+             (>= g-upg-bay 0.35))) ; governor-param: >= 0.35 neural upgrade activation
+      (define b-tier (if first-bay-overdue? 'T1-core 'T2-macro))
       (define breq
         (ledger-request bay-sym
                         'infra
-                        'T2-macro
+                        b-tier
                         'build
                         (sc2-tech-node-min-cost bnode)
                         (sc2-tech-node-gas-cost bnode)
@@ -569,7 +640,11 @@
                         1
                         #f
                         'upgrade-bay-scaling))
-      (ledger-try-commit! ledger breq)))
+      (unless (ledger-try-commit! ledger breq)
+        (when (and first-bay-overdue?
+                   (not (eq? posture 'defend-rush))
+                   (<= (length (resource-ledger-reservations ledger)) 1))
+          (ledger-reserve! ledger breq)))))
 
   ;; 5. Terran Addon Stoichiometry
   (if (eq? race 'Terran)

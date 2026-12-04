@@ -1448,6 +1448,239 @@
   (check-equal? (tactical-command-batch-kind (car ora-batches)) 'batch-move)
   (check-true (< (tactical-command-batch-target-x (car ora-batches)) 48.0)))
 
+(test-case "Wave 27 (a): 55-supply Terran bio-tank timing vs greedy 5-base Zerg (parity 1.15x) activates cohesive commit push"
+  (define terran-bldgs
+    (list (mk-bldg 14001 'orbital-command 32.5 32.5)
+          (mk-bldg 14002 'orbital-command 52.0 32.5)
+          (mk-bldg 14003 'orbital-command 68.0 36.0)
+          (mk-bldg 14011 'barracks 36.0 36.0 #:harv 0)
+          (mk-bldg 14012 'barracks 40.0 36.0 #:harv 0)
+          (mk-bldg 14013 'factory 36.0 40.0 #:harv 0)
+          (mk-bldg 14014 'starport 40.0 40.0 #:harv 0)))
+  ;; 24 Marines (24 sup, 1200 val) + 4 Marauders (8 sup, 500 val) + 5 Siege Tanks (15 sup, 1375 val) + 4 Medivacs (8 sup, 800 val) = 55 supply
+  (define bio-tank-55
+    (append (for/list ([i (in-range 24)])
+              (mk-unit (+ 14100 i) 'marine (+ 70.0 (* 0.4 (modulo i 6))) (+ 68.0 (* 0.4 (quotient i 6)))))
+            (for/list ([i (in-range 4)])
+              (mk-unit (+ 14130 i) 'marauder (+ 71.0 (* 0.5 i)) 70.0))
+            (for/list ([i (in-range 5)])
+              (mk-unit (+ 14140 i) 'siege-tank (+ 69.5 (* 0.6 i)) 67.5))
+            (for/list ([i (in-range 4)])
+              (hash-set (mk-unit (+ 14150 i) 'medivac (+ 70.0 (* 0.5 i)) 68.5 #:energy 100.0 #:z 10.0) 'flying? #t))))
+  (define owm-zerg (make-opponent-world-model 'Zerg))
+  (define zerg-5b
+    (list (hasheq 'id 14901 'type 'hatchery 'x 160.5 'y 160.5 'build-progress 1.0)
+          (hasheq 'id 14902 'type 'hatchery 'x 144.0 'y 156.0 'build-progress 1.0)
+          (hasheq 'id 14903 'type 'hatchery 'x 132.0 'y 148.0 'build-progress 1.0)
+          (hasheq 'id 14904 'type 'hatchery 'x 122.0 'y 140.0 'build-progress 1.0)
+          (hasheq 'id 14905 'type 'hatchery 'x 114.0 'y 132.0 'build-progress 1.0)))
+  (define zerg-army-2650
+    (append (for/list ([i (in-range 14)])
+              (hasheq 'id (+ 14920 i) 'type 'roach 'x 142.0 'y (+ 145.0 (* 0.4 i)) 'hp 145.0))
+            (for/list ([i (in-range 6)])
+              (hasheq 'id (+ 14940 i) 'type 'hydralisk 'x 144.0 'y (+ 145.0 (* 0.4 i)) 'hp 90.0))))
+  (step-opponent-world-model!
+   owm-zerg
+   (hasheq 'frame 9800 'enemy-race 'Zerg 'enemy-buildings zerg-5b 'enemy-units zerg-army-2650))
+  ;; Out of contact at f=10080 (Zerg army unseen in fog, ~1.15x parity vs 5-base Zerg)
+  (step-opponent-world-model!
+   owm-zerg
+   (hasheq 'frame 10080 'enemy-race 'Zerg 'enemy-buildings (list (fifth zerg-5b)) 'enemy-units '()))
+
+  (define eng (make-tactics-engine-state))
+  (define fp
+    (build-frame-perception 10080 bio-tank-55 terran-bldgs '() (list (mk-bldg 14905 'hatchery 114.0 132.0 #:harv 0))
+                            #:minerals 350 #:vespene 200
+                            #:supply-used 111.0 #:supply-cap 134.0 #:race 'Terran))
+  (define intent
+    (make-default-macro-tactical-intent
+     #:defend-bases-xy '((32.5 . 32.5) (52.0 . 32.5) (68.0 . 36.0))
+     #:primary-objective-xy '(114.0 . 132.0)
+     #:harass-enabled? #f))
+  (define budget
+    (make-default-fairplay-tactical-budget
+     #:frame 10080 #:cam-x 70.5 #:cam-y 68.5 #:camera-fixated? #t
+     #:focused-squad-id 'main-army #:max-onscreen-batches 5))
+  (define res
+    (step-tactics-engine! eng fp owm-zerg intent budget (make-order-ledger)
+                          #:ally-upgrades '(stimpack combat-shield)))
+  (define main-sv
+    (for/or ([sv (in-list (tactics-step-result-squad-views res))])
+      (and (eq? (squad-view-id sv) 'main-army) sv)))
+  (check-not-false main-sv)
+  (check-equal? (squad-view-state main-sv) 'commit))
+
+(test-case "Wave 27 (b): 16-Stalker squad vs 15 Tempests holds >= 18.5t outside Kinetic Overload range until >= 1.15x critical-mass squad merges & dives inward"
+  (define protoss-macro-bldgs
+    (list (mk-bldg 15001 'nexus 32.5 32.5)
+          (mk-bldg 15002 'nexus 52.0 32.5)
+          (mk-bldg 15003 'nexus 68.0 36.0)
+          (mk-bldg 15011 'gateway 36.0 36.0 #:harv 0)
+          (mk-bldg 15012 'gateway 40.0 36.0 #:harv 0)
+          (mk-bldg 15013 'twilight-council 36.0 40.0 #:harv 0)))
+  (define tempests-15
+    (cons (hash-set (mk-unit 15500 'tempest 108.5 100.0 #:hp 40.0 #:max-hp 200.0 #:shield 15.0 #:z 10.0) 'flying? #t)
+          (for/list ([i (in-range 14)])
+            (hash-set (mk-unit (+ 15501 i) 'tempest (+ 106.0 (* 0.4 (modulo i 4))) (+ 98.5 (* 0.8 (quotient i 4))) #:z 10.0)
+                      'flying? #t))))
+  (define stalkers-16
+    (for/list ([i (in-range 16)])
+      (mk-unit (+ 15100 i) 'stalker (+ 93.0 (* 0.35 (modulo i 4))) (+ 99.0 (* 0.5 (quotient i 4))) #:cd 0.0)))
+
+  ;; 1. Direct combat-sim check: 16 Stalkers vs 15 Tempests must NOT commit, and standoff-radius >= 18.5t!
+  (define v-sub (simulate-squad-engagement stalkers-16 tempests-15))
+  (check-not-equal? (sim-verdict-recommended-action v-sub) 'commit)
+  (check-true (fl>= (sim-verdict-standoff-radius v-sub) 18.5)
+              (format "Expected Tempest standoff >= 18.5t, got ~a" (sim-verdict-standoff-radius v-sub)))
+
+  ;; 2. Full engine step with macro production online: zero forward Blink / suicide attack, MOVE target >= 18.5t outside Tempests!
+  (define eng (make-tactics-engine-state))
+  (define fp-sub
+    (build-frame-perception 12000 stalkers-16 protoss-macro-bldgs tempests-15 '()
+                            #:minerals 700 #:vespene 350
+                            #:supply-used 92.0 #:supply-cap 134.0 #:race 'Protoss))
+  (define intent
+    (make-default-macro-tactical-intent
+     #:defend-bases-xy '((32.5 . 32.5) (52.0 . 32.5) (68.0 . 36.0))
+     #:primary-objective-xy '(106.0 . 100.0)
+     #:harass-enabled? #f))
+  (define budget
+    (make-default-fairplay-tactical-budget
+     #:frame 12000 #:cam-x 96.0 #:cam-y 100.0 #:viewport-w 24.0 #:viewport-h 18.0
+     #:camera-fixated? #t #:focused-squad-id 'main-army #:max-onscreen-batches 5))
+  (define res-sub
+    (step-tactics-engine! eng fp-sub #f intent budget (make-order-ledger)
+                          #:ally-upgrades '(blink)))
+  (define main-sub
+    (for/or ([sv (in-list (tactics-step-result-squad-views res-sub))])
+      (and (eq? (squad-view-id sv) 'main-army) sv)))
+  (check-not-false main-sub)
+  (check-not-equal? (squad-view-state main-sub) 'commit)
+  (for ([b (in-list (tactics-step-result-command-batches res-sub))])
+    (check-false (and (eq? (tactical-command-batch-ability-sym b) 'blink)
+                      (eq? (tactical-command-batch-selection-mode b) 'squad-cohort))
+                 "Sub-critical Stalkers must NOT forward-Blink into 15 Tempests")
+    (check-false (memq (tactical-command-batch-kind b) '(batch-attack-unit batch-attack-pos))
+                 "Sub-critical Stalkers must NOT emit suicide attack into 15 Tempests")
+    (when (eq? (tactical-command-batch-kind b) 'batch-move)
+      (define tx (tactical-command-batch-target-x b))
+      (define ty (tactical-command-batch-target-y b))
+      (define d-temp
+        (sqrt (+ (sqr (- tx 106.0)) (sqr (- ty 100.0)))))
+      (check-true (>= d-temp 18.5)
+                  (format "Expected standoff MOVE >= 18.5t outside Tempests (106,100), got (~a,~a) d=~a" tx ty d-temp))))
+
+  ;; 3. Critical-mass anti-air reinforcements arrive in `reinforce-staging` (>= 1.15x sim trade):
+  ;;    merges `reinforce-staging` into `main-army`, commits cohesively, focuses wounded 15500 Tempest & dives inward!
+  (define reinf-aa
+    (append (for/list ([i (in-range 16)])
+              (mk-unit (+ 15200 i) 'stalker (+ 86.5 (* 0.4 (modulo i 4))) (+ 98.5 (* 0.5 (quotient i 4))) #:cd 0.0))
+            (for/list ([i (in-range 16)])
+              (hash-set (mk-unit (+ 15250 i) 'void-ray (+ 87.0 (* 0.45 (modulo i 4))) (+ 99.0 (* 0.55 (quotient i 4))) #:z 10.0)
+                        'flying? #t))))
+  (define reg (tactics-engine-state-registry eng))
+  (for ([u (in-list reinf-aa)])
+    (hash-set! (squad-registry-tag-owner reg) (hash-ref u 'id) 'reinforce-staging)
+    (hash-set! (squad-registry-tag-assigned-frame reg) (hash-ref u 'id) 11900))
+  (define combined-aa
+    (append (for/list ([u (in-list stalkers-16)])
+              (hash-set u 'x (- (hash-ref u 'x) 5.5)))
+            reinf-aa))
+  (define fp-crit
+    (build-frame-perception 12060 combined-aa protoss-macro-bldgs tempests-15 '()
+                            #:minerals 400 #:vespene 200
+                            #:supply-used 180.0 #:supply-cap 200.0 #:race 'Protoss))
+  (define budget-crit
+    (make-default-fairplay-tactical-budget
+     #:frame 12060 #:cam-x 96.0 #:cam-y 100.0 #:viewport-w 28.0 #:viewport-h 20.0
+     #:camera-fixated? #t #:focused-squad-id 'main-army #:max-onscreen-batches 6))
+  (define res-crit
+    (step-tactics-engine! eng fp-crit #f intent budget-crit (make-order-ledger)
+                          #:ally-upgrades '(blink ground-weapons-2 air-weapons-2)))
+  (define main-crit
+    (for/or ([sv (in-list (tactics-step-result-squad-views res-crit))])
+      (and (eq? (squad-view-id sv) 'main-army) sv)))
+  (define reinf-crit
+    (for/or ([sv (in-list (tactics-step-result-squad-views res-crit))])
+      (and (eq? (squad-view-id sv) 'reinforce-staging) sv)))
+  (check-not-false main-crit)
+  (check-false reinf-crit "All pooled reinforcements merged into main-army for cohesive dive")
+  (check-equal? (length (squad-view-unit-tags main-crit)) (+ 16 32))
+  (check-equal? (squad-view-state main-crit) 'commit)
+  (check-equal? (sim-verdict-priority-enemy-tag (squad-view-verdict main-crit)) 15500))
+
+(test-case "Wave 27 (c): ZvT ground squad holds >= 17.5t outside 5 Sieged Tanks + 12 Widow Mines (< 1.05x) until 175-supply siege-breaker commits"
+  (define zerg-bldgs
+    (list (mk-bldg 16001 'hive 32.5 32.5)
+          (mk-bldg 16002 'hatchery 52.0 32.5)
+          (mk-bldg 16003 'hatchery 68.0 36.0)
+          (mk-bldg 16004 'hatchery 40.0 56.0)
+          (mk-bldg 16011 'roach-warren 36.0 36.0 #:harv 0)
+          (mk-bldg 16012 'hydralisk-den 40.0 36.0 #:harv 0)))
+  (define tank-mine-line
+    (append (for/list ([i (in-range 5)])
+              (mk-unit (+ 16501 i) 'siege-tank-sieged (+ 106.0 (* 0.5 i)) (+ 98.5 (* 0.7 i))))
+            (for/list ([i (in-range 12)])
+              (mk-unit (+ 16520 i) 'widow-mine (+ 102.0 (* 0.4 (modulo i 4))) (+ 98.5 (* 0.7 (quotient i 4)))))))
+  (define zerg-mid-ground
+    (append (for/list ([i (in-range 12)])
+              (mk-unit (+ 16100 i) 'roach (+ 92.0 (* 0.4 (modulo i 4))) (+ 99.0 (* 0.5 (quotient i 4)))))
+            (for/list ([i (in-range 16)])
+              (mk-unit (+ 16130 i) 'zergling (+ 92.5 (* 0.35 (modulo i 4))) (+ 99.0 (* 0.45 (quotient i 4)))))))
+
+  ;; 1. Sub-critical ground squad (< 1.05x trade) respects Tank + Widow Mine kill zone at >= 17.5t!
+  (define v-tm (simulate-squad-engagement zerg-mid-ground tank-mine-line))
+  (check-not-equal? (sim-verdict-recommended-action v-tm) 'commit)
+  (check-true (fl>= (sim-verdict-standoff-radius v-tm) 17.5)
+              (format "Expected Tank+Mine standoff >= 17.5t, got ~a" (sim-verdict-standoff-radius v-tm)))
+
+  (define eng (make-tactics-engine-state))
+  (define fp-tm
+    (build-frame-perception 11000 zerg-mid-ground zerg-bldgs tank-mine-line '()
+                            #:minerals 650 #:vespene 250
+                            #:supply-used 98.0 #:supply-cap 134.0 #:race 'Zerg))
+  (define intent
+    (make-default-macro-tactical-intent
+     #:defend-bases-xy '((32.5 . 32.5) (52.0 . 32.5) (68.0 . 36.0) (40.0 . 56.0))
+     #:primary-objective-xy '(106.0 . 100.0)
+     #:harass-enabled? #f))
+  (define budget
+    (make-default-fairplay-tactical-budget
+     #:frame 11000 #:cam-x 95.0 #:cam-y 100.0 #:viewport-w 24.0 #:viewport-h 18.0
+     #:camera-fixated? #t #:focused-squad-id 'main-army #:max-onscreen-batches 5))
+  (define res-tm (step-tactics-engine! eng fp-tm #f intent budget (make-order-ledger)))
+  (define main-tm
+    (for/or ([sv (in-list (tactics-step-result-squad-views res-tm))])
+      (and (eq? (squad-view-id sv) 'main-army) sv)))
+  (check-not-false main-tm)
+  (check-not-equal? (squad-view-state main-tm) 'commit)
+
+  ;; 2. Maxed 175-supply army with mineral bank converts into decisive siege-breaker commit!
+  (define zerg-siege-breaker
+    (append zerg-mid-ground
+            (list (hash-set (mk-unit 16299 'overseer 91.0 100.0 #:z 10.0) 'flying? #t))
+            (for/list ([i (in-range 8)])
+              (hash-set (mk-unit (+ 16200 i) 'brood-lord (+ 90.0 (* 0.5 (modulo i 4))) (+ 99.0 (* 0.7 (quotient i 4))) #:z 10.0)
+                        'flying? #t))
+            (for/list ([i (in-range 6)])
+              (mk-unit (+ 16220 i) 'ultralisk (+ 91.5 (* 0.6 (modulo i 3))) (+ 99.0 (* 0.8 (quotient i 3)))))
+            (for/list ([i (in-range 14)])
+              (mk-unit (+ 16240 i) 'hydralisk (+ 90.5 (* 0.4 (modulo i 5))) (+ 98.8 (* 0.5 (quotient i 5)))))))
+  (define fp-maxed
+    (build-frame-perception 13500 zerg-siege-breaker zerg-bldgs tank-mine-line '()
+                            #:minerals 1850 #:vespene 600
+                            #:supply-used 178.0 #:supply-cap 200.0 #:race 'Zerg))
+  (define res-maxed
+    (step-tactics-engine! (make-tactics-engine-state) fp-maxed #f intent
+                          (struct-copy fairplay-tactical-budget budget [frame 13500])
+                          (make-order-ledger)
+                          #:ally-upgrades '(chitinous-plating melee-attacks-3 missile-attacks-3)))
+  (define main-maxed
+    (for/or ([sv (in-list (tactics-step-result-squad-views res-maxed))])
+      (and (eq? (squad-view-id sv) 'main-army) sv)))
+  (check-not-false main-maxed)
+  (check-equal? (squad-view-state main-maxed) 'commit))
+
 ))
 
 (define failures (run-tests tactics-wave21-suite))

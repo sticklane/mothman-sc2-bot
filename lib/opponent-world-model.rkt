@@ -81,6 +81,9 @@
          owm-enemy-remaining-mining-value
          owm-economic-horizon-ratio
          owm-anti-counter-t3-recommendation
+         owm-epistemic-fog-uncertainty
+         owm-upper-quantile-fog-army-value
+         owm-capital-and-siege-breakdown
          ally-sees-point?
          make-opponent-world-model
          reset-opponent-world-model!
@@ -4912,3 +4915,205 @@
                 (>= ag-score (* 1.25 aa-score))) ; governor-param: 1.25x axis dominance margin
            'orthogonal-air-t3]
           [else #f]))))
+
+;; =============================================================================
+;; Continuous Epistemic Fog Uncertainty, Upper-Quantile Tail & Capital/Siege Envelope
+;; =============================================================================
+
+;; Continuous epistemic fog uncertainty `sigma_fog` in `[0.0, 1.0]` derived from:
+;;   - unseen army fraction `(believed_val - known_val) / max(400.0, believed_val)`
+;;   - unaccounted resource bank pressure `(unacc_m + 2.0 * unacc_g) / 3000.0`
+;;   - normalized fog staleness `[0.0, 1.0]`
+;;   - normalized tech posterior entropy `entropy / 1.609` (`ln(5)`)
+;;   - unscouted expansion pad ambiguity
+(define (owm-epistemic-fog-uncertainty belief #:fog-staleness [fog-staleness 0.20]) ; governor-param: 0.20 neutral fog-staleness prior
+  (define fs
+    (let ([v (if (real? fog-staleness) (exact->inexact fog-staleness) 0.20)]) ; governor-param: 0.20 fallback staleness
+      (if (or (nan? v) (infinite? v)) 0.20 (max 0.0 (min 1.0 v))))) ; physics: [0, 1] probability clamp
+  (if (not belief)
+      (* 0.35 fs) ; governor-param: minimal staleness-only uncertainty without OWM
+      (let* ([sum
+              (cond
+                [(opponent-world-summary? belief) belief]
+                [(opponent-world-model? belief) (opponent-world-model-last-summary belief)]
+                [else #f])]
+             [known-val
+              (max 0.0
+                   (exact->inexact
+                    (cond
+                      [(owm-control-signals? belief) (owm-control-signals-known-army-value belief)]
+                      [sum (opponent-world-summary-known-army-value sum)]
+                      [(hash? belief) (hash-ref belief 'known-army-val 0)]
+                      [else 0])))]
+             [bel-val
+              (max known-val
+                   (exact->inexact
+                    (cond
+                      [(owm-control-signals? belief) (owm-control-signals-believed-army-value belief)]
+                      [sum (opponent-world-summary-believed-total-army-value sum)]
+                      [(hash? belief) (hash-ref belief 'believed-army-val 0)]
+                      [else 0])))]
+             [unacc-m
+              (max 0.0
+                   (exact->inexact
+                    (cond
+                      [(owm-control-signals? belief) (owm-control-signals-unaccounted-minerals belief)]
+                      [sum (opponent-world-summary-unaccounted-minerals sum)]
+                      [(hash? belief) (hash-ref belief 'unaccounted-minerals (hash-ref belief 'unseen-min 0))]
+                      [else 0])))]
+             [unacc-g
+              (max 0.0
+                   (exact->inexact
+                    (cond
+                      [(owm-control-signals? belief) (owm-control-signals-unaccounted-gas belief)]
+                      [sum (opponent-world-summary-unaccounted-gas sum)]
+                      [(hash? belief) (hash-ref belief 'unaccounted-gas (hash-ref belief 'unseen-gas 0))]
+                      [else 0])))]
+             [exp-ambig?
+              (cond
+                [(owm-control-signals? belief) (owm-control-signals-unscouted-expansion-ambiguity? belief)]
+                [sum (opponent-world-summary-unscouted-expansion-ambiguity? sum)]
+                [(hash? belief) (and (hash-ref belief 'unscouted-expansion-ambiguity? #f) #t)]
+                [else #f])]
+             [tech-ent (max 0.0 (exact->inexact (owm-tech-posterior-entropy belief)))]
+             [u-army (max 0.0 (min 1.0 (/ (- bel-val known-val) (max 400.0 bel-val))))] ; physics: 400.0 early-squad value denominator floor
+             [u-bank (max 0.0 (min 1.0 (/ (+ unacc-m (* 2.0 unacc-g)) 3000.0)))] ; pro-data: 3000.0 unaccounted bank saturation scale
+             [u-tech (max 0.0 (min 1.0 (/ tech-ent 1.6094)))] ; physics: ln(5) = 1.6094 maximum 5-branch tech entropy
+             [u-exp  (if exp-ambig? 0.16 0.0)]) ; governor-param: +0.16 epistemic shift under hidden expansion ambiguity
+        (max 0.0
+             (min 1.0 ; physics: [0, 1] unit epistemic uncertainty interval
+                  (+ (* 0.45 u-army) ; governor-param: 0.45 unseen army share weight
+                     (* 0.20 u-bank) ; governor-param: 0.20 unaccounted bank weight
+                     (* 0.20 fs)     ; governor-param: 0.20 fog staleness weight
+                     (* 0.15 u-tech) ; governor-param: 0.15 tech posterior entropy weight
+                     u-exp))))))
+
+;; Upper-quantile enemy army value `V_upper` for downside tail / CVaR combat rollouts,
+;; smoothly modulated by epistemic uncertainty `sigma_fog` and neural risk weight `lambda_risk`.
+(define (owm-upper-quantile-fog-army-value belief
+                                           #:sigma-fog [sigma-fog #f]
+                                           #:risk-weight [risk-weight 0.50] ; governor-param: 0.50 neutral risk weight
+                                           #:fog-staleness [fog-staleness 0.20]) ; governor-param: 0.20 neutral staleness prior
+  (define lam
+    (let ([v (if (real? risk-weight) (exact->inexact risk-weight) 0.50)]) ; governor-param: 0.50 fallback risk weight
+      (if (or (nan? v) (infinite? v)) 0.50 (max 0.0 (min 1.0 v))))) ; physics: [0, 1] convex risk-aversion weight
+  (if (not belief)
+      0.0
+      (let* ([sum
+              (cond
+                [(opponent-world-summary? belief) belief]
+                [(opponent-world-model? belief) (opponent-world-model-last-summary belief)]
+                [else #f])]
+             [known-val
+              (max 0.0
+                   (exact->inexact
+                    (cond
+                      [(owm-control-signals? belief) (owm-control-signals-known-army-value belief)]
+                      [sum (opponent-world-summary-known-army-value sum)]
+                      [(hash? belief) (hash-ref belief 'known-army-val 0)]
+                      [else 0])))]
+             [bel-val
+              (max known-val
+                   (exact->inexact
+                    (cond
+                      [(owm-control-signals? belief) (owm-control-signals-believed-army-value belief)]
+                      [sum (opponent-world-summary-believed-total-army-value sum)]
+                      [(hash? belief) (hash-ref belief 'believed-army-val 0)]
+                      [else 0])))]
+             [unacc-m
+              (max 0.0
+                   (exact->inexact
+                    (cond
+                      [(owm-control-signals? belief) (owm-control-signals-unaccounted-minerals belief)]
+                      [sum (opponent-world-summary-unaccounted-minerals sum)]
+                      [(hash? belief) (hash-ref belief 'unaccounted-minerals (hash-ref belief 'unseen-min 0))]
+                      [else 0])))]
+             [unacc-g
+              (max 0.0
+                   (exact->inexact
+                    (cond
+                      [(owm-control-signals? belief) (owm-control-signals-unaccounted-gas belief)]
+                      [sum (opponent-world-summary-unaccounted-gas sum)]
+                      [(hash? belief) (hash-ref belief 'unaccounted-gas (hash-ref belief 'unseen-gas 0))]
+                      [else 0])))]
+             [eff-sig
+              (if (real? sigma-fog)
+                  (max 0.0 (min 1.0 (exact->inexact sigma-fog))) ; physics: [0, 1] sigma clamp
+                  (owm-epistemic-fog-uncertainty belief #:fog-staleness fog-staleness))]
+             [unseen-val (max 0.0 (- bel-val known-val))]
+             [unacc-tot (min 2400.0 (+ unacc-m (* 2.0 unacc-g)))] ; pro-data: 2400.0 single-cycle production overhang cap
+             [overhang (* lam eff-sig (+ (* 0.55 unseen-val) (* 0.25 unacc-tot)))]) ; governor-param: upper-quantile unseen army + bank tail
+        (+ bel-val overhang))))
+
+;; Continuous enemy capital-air, multi-siege, and Widow Mine threat envelope from OWM belief.
+(define (owm-capital-and-siege-breakdown belief)
+  (if (not belief)
+      (hasheq 'capital-air-count 0.0
+              'capital-air-value 0.0
+              'siege-count 0.0
+              'widow-mine-count 0.0
+              'max-threat-range 0.0)
+      (let* ([cal-ht (owm-calibrated-unit-counts belief)]
+             [sum
+              (cond
+                [(opponent-world-summary? belief) belief]
+                [(opponent-world-model? belief) (opponent-world-model-last-summary belief)]
+                [else #f])]
+             [raw-uht
+              (cond
+                [sum (opponent-world-summary-known-unit-counts sum)]
+                [(hash? belief) (if (hash? (hash-ref belief 'units #f)) (hash-ref belief 'units) belief)]
+                [else (hasheq)])]
+             [raw-bht
+              (cond
+                [sum (opponent-world-summary-known-bldg-counts sum)]
+                [(hash? belief) (if (hash? (hash-ref belief 'buildings #f)) (hash-ref belief 'buildings) (hasheq))]
+                [else (hasheq)])]
+             [tb (owm-enemy-turtle-breakdown belief)]
+             [ucnt
+              (lambda (sym)
+                (define v1 (if (hash? cal-ht) (hash-ref cal-ht sym 0) 0))
+                (define v2 (if (hash? raw-uht) (hash-ref raw-uht sym 0) 0))
+                (exact->inexact
+                 (max 0
+                      (if (real? v1) (inexact->exact (round v1)) 0)
+                      (if (real? v2) (inexact->exact (round v2)) 0))))]
+             [bcnt
+              (lambda (sym)
+                (define v (if (hash? raw-bht) (hash-ref raw-bht sym 0) 0))
+                (exact->inexact (max 0 (if (real? v) (inexact->exact (round v)) 0))))]
+             [n-tempest (ucnt 'tempest)]
+             [n-carrier (ucnt 'carrier)]
+             [n-bc      (ucnt 'battlecruiser)]
+             [n-bl      (+ (ucnt 'brood-lord) (ucnt 'broodlord))]
+             [n-ms      (ucnt 'mothership)]
+             [cap-cnt   (+ n-tempest n-carrier n-bc n-bl n-ms)]
+             [cap-val
+              (+ (* 425.0 n-tempest) ; physics: LotV Tempest 250M + 175G = 425 combat cost
+                 (* 600.0 n-carrier) ; physics: LotV Carrier 350M + 250G = 600 combat cost
+                 (* 700.0 n-bc)      ; physics: LotV Battlecruiser 400M + 300G = 700 combat cost
+                 (* 550.0 n-bl)      ; physics: LotV Brood Lord 300M + 250G = 550 combat cost
+                 (* 800.0 n-ms))]    ; physics: LotV Mothership 400M + 400G = 800 combat cost
+             [n-tank    (+ (ucnt 'siege-tank) (ucnt 'siege-tank-sieged))]
+             [n-lurk    (+ (ucnt 'lurker) (ucnt 'lurker-mp) (ucnt 'lurker-burrowed) (ucnt 'lurker-mp-burrowed))]
+             [n-col     (ucnt 'colossus)]
+             [n-lib     (ucnt 'liberator-ag)]
+             [n-pf      (max (bcnt 'planetary-fortress)
+                             (exact->inexact (hash-ref tb 'pf-count 0)))]
+             [n-sdef    (max (+ (bcnt 'photon-cannon) (bcnt 'spine-crawler) (bcnt 'bunker))
+                             (exact->inexact (hash-ref tb 'static-ground-count 0)))]
+             [siege-cnt (+ n-tank n-lurk n-col n-lib n-pf n-sdef)]
+             [wm-cnt    (max (+ (ucnt 'widow-mine) (ucnt 'widow-mine-burrowed))
+                             (exact->inexact (hash-ref tb 'burrow-mine-count 0)))]
+             [max-rng
+              (max (if (> n-tempest 0.0) 14.0 0.0) ; physics: 14.0t Tempest Kinetic Overload air range
+                   (if (> n-tank 0.0) 13.0 0.0)    ; physics: 13.0t Sieged Tank artillery range
+                   (if (> n-carrier 0.0) 12.0 0.0) ; physics: 12.0t Carrier Interceptor leash envelope
+                   (if (> (+ n-bl n-lib n-bc) 0.0) 10.0 0.0) ; physics: 10.0t Brood Lord / Liberator-AG / Yamato range
+                   (if (> (+ n-col n-lurk) 0.0) 9.0 0.0) ; physics: 9.0t Colossus / upgraded Lurker spine range
+                   (if (> (+ n-pf n-sdef) 0.0) 7.0 0.0))]) ; physics: 7.0t Cannon / Spine / Hi-Sec PF range
+        (hasheq 'capital-air-count cap-cnt
+                'capital-air-value cap-val
+                'siege-count siege-cnt
+                'widow-mine-count wm-cnt
+                'max-threat-range max-rng))))

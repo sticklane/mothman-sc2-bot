@@ -20,9 +20,10 @@
    [@cyber shield-battery 2 #:placement main]
    [25  sentry]
    [26  robotics-facility]
-   [@robo immortal 2     #:chrono #t]
+   [@robo immortal       #:chrono #t]
+   [28  expand           #:when (natural-safe?)]
+   [@robo immortal       #:total 2 #:chrono #t]
    [@robo observer]
-   [36  expand           #:when (natural-safe?)]
    [40  twilight-council])
 
   #:energy

@@ -43,6 +43,9 @@
  (struct-out sim-unit-profile)
  lookup-sim-unit-profile
  resolve-local-choke-width
+ sim-verdict-cvar-net-delta
+ sim-verdict-cvar-survive-frac
+ sim-verdict-cvar-trade-ratio
  simulate-squad-engagement
  evaluate-perception-engagement)
 
@@ -177,6 +180,26 @@
     [(and burrowed? (eq? s1 'swarm-host)) 'swarm-host-burrowed]
     [else s1]))
 
+;; ABI-preserving weak side-table storing upper-quantile / CVaR tail rollout moments
+;; `#(cvar-net-delta cvar-survive-frac cvar-trade-ratio)` on each `sim-verdict`.
+(define sim-verdict-cvar-table (make-weak-hasheq))
+
+(define (attach-sim-verdict-cvar! v cvar-net cvar-surv cvar-trade)
+  (hash-set! sim-verdict-cvar-table v (vector cvar-net cvar-surv cvar-trade))
+  v)
+
+(define (sim-verdict-cvar-net-delta v)
+  (define rec (and (sim-verdict? v) (hash-ref sim-verdict-cvar-table v #f)))
+  (if (vector? rec) (vector-ref rec 0) (if (sim-verdict? v) (sim-verdict-commit-net-delta v) 0.0)))
+
+(define (sim-verdict-cvar-survive-frac v)
+  (define rec (and (sim-verdict? v) (hash-ref sim-verdict-cvar-table v #f)))
+  (if (vector? rec) (vector-ref rec 1) (if (sim-verdict? v) (sim-verdict-surviving-value-frac v) 1.0)))
+
+(define (sim-verdict-cvar-trade-ratio v)
+  (define rec (and (sim-verdict? v) (hash-ref sim-verdict-cvar-table v #f)))
+  (if (vector? rec) (vector-ref rec 2) (if (sim-verdict? v) (sim-verdict-trade-ratio v) 1.0)))
+
 (define SIM-PROFILE-CACHE (make-hasheq))
 
 (define (build-sim-unit-profile sym)
@@ -214,7 +237,8 @@
       [else (flmax 15.0 (exact->inexact (+ min-c gas-c)))]))
   (define flying? (if stats (eq? (hash-ref stats 'flying? #f) #t) #f))
   (define detector? (if stats (eq? (hash-ref stats 'detector? #f) #t) #f))
-  (define cloak? (if stats (eq? (hash-ref stats 'can-cloak? #f) #t) #f))
+  (define widow-unburrowed? (eq? sym 'widow-mine))
+  (define cloak? (if widow-unburrowed? #f (if stats (eq? (hash-ref stats 'can-cloak? #f) #t) #f)))
   (define splash-r (if stats (flmax 0.0 (to-fl (hash-ref stats 'splash-radius 0.0) 0.0)) 0.0))
   (define linear? (hash-ref LINEAR-SPLASH-SYMS sym #f))
   (define amask (unit-attribute-mask lookup-sym))
@@ -226,24 +250,28 @@
       [else 0.0]))
   (define a-rng0
     (cond
+      [(eq? sym 'tempest)
+       (flmax 14.0 (if stats (to-fl (hash-ref stats 'air-range 14.0) 14.0) 14.0))] ; physics: 14.0t LotV Tempest Kinetic Overload air range
       [stats (flmax 0.0 (to-fl (hash-ref stats 'air-range 0.0) 0.0))]
       [overcharged-pylon? 7.0] ; physics: Photon Overcharge 7.0t air range
       [else 0.0]))
   (define gw (hash-ref SC2-GROUND-WEAPON-TABLE lookup-sym (lambda () (sc2-ground-weapon lookup-sym))))
   (define aw (hash-ref SC2-AIR-WEAPON-TABLE lookup-sym (lambda () (sc2-air-weapon lookup-sym))))
-  ;; Unburrowed Lurker (~1s burrow) and Fighter Liberator (~2.9s Defender Zone morph) deploy ground mode in 8s fight
+  ;; Unburrowed Lurker (~1s burrow), Fighter Liberator (~2.9s Defender Zone morph), and
+  ;; unburrowed Widow Mine (~2.0s burrow) deploy ground/missile mode inside an 8.0s commit fight
   (define lurker-unburrowed? (eq? sym 'lurker))
   (define liberator-fighter? (eq? sym 'liberator))
-  (define widow-unburrowed? (eq? sym 'widow-mine))
   (define-values (gh gb gub gbm gbo gubo gp gr grng?)
     (cond
       [lurker-unburrowed?
        (values 1 16.0 1.6 2 8.0 0.8 1.50 8.0 #t)] ; physics: 0.80x amortized Lurker spine DPS after 1s burrow
       [liberator-fighter?
        (values 1 45.0 3.0 0 0.0 0.0 1.14 8.5 #t)] ; physics: 0.60x amortized Liberator Defender Zone ground DPS after 2.9s morph
+      [widow-unburrowed?
+       (values 1 125.0 0.0 0 0.0 0.0 29.0 5.0 #f)] ; physics: LotV Sentinel Missile 125 dmg / 29.0s cycle after 2.0s burrow
       [overcharged-pylon?
        (values 1 30.0 0.0 0 0.0 0.0 0.89 7.0 #t)] ; physics: Photon Overcharge 30 dmg / 0.89s period
-      [(and gw (not widow-unburrowed?))
+      [gw
        (values (sc2-weapon-spec-hits gw)
                (sc2-weapon-spec-base gw)
                (sc2-weapon-spec-upg-base gw)
@@ -261,7 +289,9 @@
     (cond
       [overcharged-pylon?
        (values 1 30.0 0.0 0 0.0 0.0 0.89 7.0 #t)] ; physics: Photon Overcharge air beam
-      [(and aw (not widow-unburrowed?))
+      [widow-unburrowed?
+       (values 1 125.0 0.0 0 0.0 0.0 29.0 5.0 #f)] ; physics: LotV Sentinel Missile 5.0t air range after 2.0s burrow
+      [aw
        (values (sc2-weapon-spec-hits aw)
                (sc2-weapon-spec-base aw)
                (sc2-weapon-spec-upg-base aw)
@@ -1041,11 +1071,13 @@
                   (define det-dmg (fl* eff-n (fl* 35.0 spl))) ; physics: Baneling splash burst
                   (flvector-set! dmg-to-e best-j (fl+ (flvector-ref dmg-to-e best-j) det-dmg))
                   (flvector-set! dmg-to-a i (fl+ (flvector-ref dmg-to-a i) ehp-i))]
-                 [(and (eq? sym-i 'widow-mine-burrowed) (not (vector-ref a-wm-fired i)))
+                 [(and (or (eq? sym-i 'widow-mine-burrowed)
+                           (and (eq? sym-i 'widow-mine) (>= step 4))) ; physics: 2.0s (4 steps) unburrowed Widow Mine burrow delay
+                       (not (vector-ref a-wm-fired i)))
                   (vector-set! a-wm-fired i #t)
                   (define wm-dmg (fl* eff-n (fl* 125.0 spl))) ; physics: Sentinel Missile 125 + splash
                   (flvector-set! dmg-to-e best-j (fl+ (flvector-ref dmg-to-e best-j) wm-dmg))]
-                 [(not (eq? sym-i 'widow-mine-burrowed))
+                 [(not (memq sym-i '(widow-mine widow-mine-burrowed)))
                   (define step-dmg (fl* eff-n (fl* best-dps (fl* spl SIM-STEP-DT-SEC))))
                   (flvector-set! dmg-to-e best-j (fl+ (flvector-ref dmg-to-e best-j) step-dmg))])]
               [else
@@ -1099,11 +1131,13 @@
                   (define det-dmg (fl* n-alive (fl* 35.0 spl)))
                   (flvector-set! dmg-to-a best-i (fl+ (flvector-ref dmg-to-a best-i) det-dmg))
                   (flvector-set! dmg-to-e j (fl+ (flvector-ref dmg-to-e j) ehp-j))]
-                 [(and (eq? sym-j 'widow-mine-burrowed) (not (vector-ref e-wm-fired j)))
+                 [(and (or (eq? sym-j 'widow-mine-burrowed)
+                           (and commit? (eq? sym-j 'widow-mine) (>= step 4))) ; physics: 2.0s (4 steps) Widow Mine burrow + arming delay
+                       (not (vector-ref e-wm-fired j)))
                   (vector-set! e-wm-fired j #t)
-                  (define wm-dmg (fl* n-alive (fl* 125.0 spl)))
+                  (define wm-dmg (fl* n-alive (fl* 125.0 spl))) ; physics: 125 Sentinel Missile + splash
                   (flvector-set! dmg-to-a best-i (fl+ (flvector-ref dmg-to-a best-i) wm-dmg))]
-                 [(not (eq? sym-j 'widow-mine-burrowed))
+                 [(not (memq sym-j '(widow-mine widow-mine-burrowed)))
                   (define step-dmg (fl* n-alive (fl* best-dps (fl* spl SIM-STEP-DT-SEC))))
                   (flvector-set! dmg-to-a best-i (fl+ (flvector-ref dmg-to-a best-i) step-dmg))])]
               [commit?
@@ -1247,7 +1281,10 @@
                                    #:timing-commit? [timing-commit? #f]
                                    #:maxed-supply? [maxed-supply? #f]
                                    #:include-ally-workers? [include-ally-workers? #f]
+                                   #:can-reinforce? [can-reinforce? #t]
                                    #:fog-reserve-val [fog-reserve-val 0.0]
+                                   #:fog-sigma [fog-sigma 0.0]
+                                   #:neural-risk-weight [neural-risk-weight #f]
                                    #:enemy-race [enemy-race 'Unknown]
                                    #:eval-x [eval-x #f]
                                    #:eval-y [eval-y #f])
@@ -1332,11 +1369,44 @@
             (define ep (sim-bucket-prof eb))
             (flmax mr (flmax (effective-weapon-range ep #f enemy-upgrades)
                              (effective-weapon-range ep #t enemy-upgrades)))))
-        ;; Never park 'stage standoff inside 10-14t Tempest/Siege-Tank range (+ formation spread)
+        ;; Count enemy capital-air & entrenched multi-siege threat mass across visible + fog buckets
+        (define-values (cap-air-cnt cap-air-val siege-cnt wm-cnt max-standoff-threat-rng)
+          (for/fold ([cc 0] [cv 0.0] [sc 0] [wc 0] [msr max-enemy-rng]) ([eb (in-list e-buckets)])
+            (define ep (sim-bucket-prof eb))
+            (define esym (sim-unit-profile-sym ep))
+            (define cnt (sim-bucket-count0 eb))
+            (define bval (fl* (exact->inexact cnt) (sim-unit-profile-value ep)))
+            (define is-cap? (not (not (memq esym '(tempest carrier battlecruiser brood-lord mothership)))))
+            (define is-siege?
+              (not (not (memq esym '(siege-tank-sieged planetary-fortress photon-cannon spine-crawler
+                                     lurker-burrowed colossus liberator-ag)))))
+            (define is-wm? (not (not (memq esym '(widow-mine widow-mine-burrowed)))))
+            (define spec-rng
+              (cond
+                [(eq? esym 'tempest) 14.0] ; physics: 14.0t Tempest Kinetic Overload air range
+                [(eq? esym 'siege-tank-sieged) 13.0] ; physics: 13.0t Sieged Tank artillery range
+                [(eq? esym 'carrier) 12.0] ; physics: 12.0t Carrier Interceptor leash envelope
+                [(memq esym '(brood-lord liberator-ag battlecruiser)) 10.0] ; physics: 10.0t Brood Lord / Liberator-AG / Yamato range
+                [else 0.0]))
+            (values (if is-cap? (+ cc cnt) cc)
+                    (if is-cap? (fl+ cv bval) cv)
+                    (if is-siege? (+ sc cnt) sc)
+                    (if is-wm? (+ wc cnt) wc)
+                    (flmax msr spec-rng))))
+        (define mass-cap-or-siege?
+          (or (>= cap-air-cnt 4) ; pro-data: >= 4 capital ships form long-range poke/focus ball
+              (fl>= cap-air-val 1400.0) ; pro-data: >= 1400 resource capital-air fleet
+              (>= siege-cnt 4))) ; pro-data: >= 4 entrenched siege structures/units
+        ;; Critical-Mass Standoff Law: stage strictly outside max_enemy_weapon_range + 4.5..5.0t
+        ;; (>= 18.5..19.0t vs range-14 Tempests, >= 17.5..18.0t vs range-13 Sieged Tanks) so enemy gets zero free pokes!
         (define standoff-r
-          (if (fl>= max-enemy-rng 9.0) ; physics: >= 9.0t long-range siege/capital artillery envelope
-              (flmax 16.5 (fl+ max-enemy-rng 3.5)) ; physics: >=16.5t outside 10-14t Tempest/Tank range + spread
-              (flmax SIM-DEFAULT-STANDOFF-TILES (fl+ max-enemy-rng SIM-STANDOFF-BUFFER-TILES))))
+          (cond
+            [mass-cap-or-siege?
+             (flmax 18.0 (fl+ max-standoff-threat-rng 5.0))] ; physics: >= max_rng + 5.0t (>=19.0t vs Tempest, >=18.0t vs Tank)
+            [(fl>= max-enemy-rng 9.0) ; physics: >= 9.0t long-range siege/capital artillery envelope
+             (flmax 16.5 (fl+ max-enemy-rng 4.5))] ; physics: >= max_rng + 4.5t outside 10-14t Tempest/Tank range + spread
+            [else
+             (flmax SIM-DEFAULT-STANDOFF-TILES (fl+ max-enemy-rng SIM-STANDOFF-BUFFER-TILES))]))
 
         ;; Priority enemy tag: (threat_or_spawn_val + 0.4 * unit_val) / max(0.18, ehp_frac)
         (define best-pri-tag
@@ -1401,20 +1471,69 @@
                                         ally-upgrades enemy-upgrades
                                         a-wlvl a-alvl e-wlvl e-alvl
                                         eff-choke uphill-vis? on-creep?))
-        (define-values (a-val0 e-val0 a-surv-c a-lost-c e-kill-c pre-shot-lost)
+        (define-values (a-val0 e-val0 a-surv-c0 a-lost-c0 e-kill-c0 pre-shot-lost)
           (run-rollout-trajectory 'commit pre))
         (define-values (_av0 _ev0 a-surv-r a-lost-r e-kill-r _psl)
           (run-rollout-trajectory 'retreat pre))
         (void _av0 _ev0 e-kill-r _psl)
 
-        (define commit-net (fl- e-kill-c a-lost-c))
+        (define commit-net-exp (fl- e-kill-c0 a-lost-c0))
         (define retreat-net (fl- 0.0 a-lost-r))
-        (define trade-ratio
+        (define trade-ratio-exp
           (cond
-            [(and (fl<= a-lost-c 1.0) (fl> e-kill-c 0.0)) 9.99]
-            [(fl<= a-lost-c 1.0) 1.0]
-            [else (flmin 9.99 (fl/ e-kill-c a-lost-c))]))
-        (define surv-frac (clamp-fl (fl/ a-surv-c (flmax 1.0 a-val0)) 0.0 1.0))
+            [(and (fl<= a-lost-c0 1.0) (fl> e-kill-c0 0.0)) 9.99]
+            [(fl<= a-lost-c0 1.0) 1.0]
+            [else (flmin 9.99 (fl/ e-kill-c0 a-lost-c0))]))
+        (define surv-frac-exp (clamp-fl (fl/ a-surv-c0 (flmax 1.0 a-val0)) 0.0 1.0))
+
+        ;; Two-point stochastic combat rollout: evaluate downside tail / CVaR at upper-quantile fog draw
+        (define sig-fl (clamp-fl (to-fl fog-sigma 0.0) 0.0 1.0))
+        (define-values (cvar-net cvar-trade cvar-surv e-kill-c e-val-eff)
+          (cond
+            [(and (fl>= eff-fog-val 50.0) (fl> sig-fl 0.02)) ; physics: >=50.0 unseen fog reserve with positive epistemic sigma
+             (define upper-fog-val
+               (fl+ (fl* eff-fog-val (fl+ 1.0 (fl* 0.75 sig-fl))) ; governor-param: 0.75 * sigma proportional fog tail
+                    (fl* 200.0 sig-fl))) ; governor-param: +200 * sigma unseen unit spawn quantum
+             (define upper-fog-b (build-fog-reserve-buckets upper-fog-val enemy-race fog-fx fog-fy fog-fz))
+             (define raw-tail-eb (append real-e-buckets upper-fog-b))
+             (define tail-eb
+               (if (> (length raw-tail-eb) SIM-MAX-BUCKETS)
+                   (take raw-tail-eb SIM-MAX-BUCKETS)
+                   raw-tail-eb))
+             (define pre-tail
+               (precompute-engagement-tables a-buckets tail-eb
+                                             ally-upgrades enemy-upgrades
+                                             a-wlvl a-alvl e-wlvl e-alvl
+                                             eff-choke uphill-vis? on-creep?))
+             (define-values (_avt evt a-surv-t a-lost-t e-kill-t _pslt)
+               (run-rollout-trajectory 'commit pre-tail))
+             (void _avt _pslt)
+             (define tr-t
+               (cond
+                 [(and (fl<= a-lost-t 1.0) (fl> e-kill-t 0.0)) 9.99]
+                 [(fl<= a-lost-t 1.0) 1.0]
+                 [else (flmin 9.99 (fl/ e-kill-t a-lost-t))]))
+             (values (fl- e-kill-t a-lost-t)
+                     tr-t
+                     (clamp-fl (fl/ a-surv-t (flmax 1.0 a-val0)) 0.0 1.0)
+                     e-kill-c0
+                     (flmax e-val0 (fl* 0.50 (fl+ e-val0 evt))))] ; physics: blended expected/tail enemy value
+            [else
+             (values commit-net-exp trade-ratio-exp surv-frac-exp e-kill-c0 e-val0)]))
+        (void e-val-eff)
+
+        ;; Neural -> Stochastic alignment via continuous `lambda_risk(d)`:
+        ;; Upper-quantile CVaR moments (`cvar-net`, `cvar-surv`, `cvar-trade`) feed the Goal-Activation
+        ;; Cortex (`Stochastic -> Neural`), while `lambda_risk(d)` smoothly modulates `req-ratio` over
+        ;; `[0.95, 1.22]` (`Neural -> Stochastic`) without double-counting `eff-fog-val` overhang!
+        (define has-neural-lam? (real? neural-risk-weight))
+        (define lam-fl
+          (if has-neural-lam?
+              (clamp-fl (to-fl neural-risk-weight 0.65) 0.10 1.0) ; governor-param: [0.10, 1.0] neural risk-aversion clamp
+              0.85)) ; governor-param: 0.85 baseline risk weight
+        (define commit-net commit-net-exp)
+        (define trade-ratio trade-ratio-exp)
+        (define surv-frac surv-frac-exp)
         (define escape-frac (clamp-fl (fl/ a-surv-r (flmax 1.0 a-val0)) 0.0 1.0))
         (define first-loss-frac (clamp-fl (fl/ pre-shot-lost (flmax 1.0 a-val0)) 0.0 1.0))
 
@@ -1480,11 +1599,16 @@
                         (and (not (sim-bucket-flying? ab))
                              (fl>= (fl- (sim-bucket-cz eb) (sim-bucket-cz ab)) SIM-HIGH-GROUND-DELTA-Z)))))))
 
+        (define neural-base-ratio
+          (if has-neural-lam?
+              (clamp-fl (fl+ 0.92 (fl* 0.30 lam-fl)) 0.95 SIM-COMMIT-RATIO-BASE) ; governor-param: continuous neural commit ratio in [0.95, 1.22]
+              SIM-COMMIT-RATIO-BASE))
         (define req-ratio
           (cond
             [(or timing-commit? (memq posture '(counter-timing cheese-commit))) SIM-COMMIT-RATIO-TIMING]
-            [(fl< eff-choke SIM-NARROW-CHOKE-MAX) SIM-COMMIT-RATIO-CHOKE]
-            [else SIM-COMMIT-RATIO-BASE]))
+            [(fl< eff-choke SIM-NARROW-CHOKE-MAX)
+             (if has-neural-lam? (flmax 1.18 (fl+ 0.18 neural-base-ratio)) SIM-COMMIT-RATIO-CHOKE)] ; governor-param: narrow-choke premium
+            [else neural-base-ratio]))
 
         (define commit-favorable?
           (and (not undetected-threat?)
@@ -1494,7 +1618,9 @@
                         (fl>= surv-frac SIM-SURVIVE-FRAC-FLOOR)
                         (fl<= first-loss-frac SIM-FIRST-SHOT-LOSS-CAP)))))
 
-        ;; Counterfactual capital-air & artillery dive gating: dive when long-range capital/siege air >= 35% of threat DPS!
+        ;; Counterfactual capital-air & artillery dive gating:
+        ;; Against mass capital-air (>=4 ships or >=1400 value) or entrenched multi-siege (>=4 siege),
+        ;; NEVER suicide piecemeal on raw AA unit count -- require >= 1.08x trade (or maxed >= 0.88x)!
         (define ally-aa-cnt
           (for/sum ([ab (in-list a-buckets)])
             (if (fl> (sim-unit-profile-air-range (sim-bucket-prof ab)) 0.0)
@@ -1524,7 +1650,7 @@
                        (sim-unit-profile-air-period ep))
                   0.0))
             (define bdps (fl* cnt-fl (flmax gdps adps)))
-            (define is-cap-air? (not (not (memq esym '(tempest brood-lord carrier liberator-ag)))))
+            (define is-cap-air? (not (not (memq esym '(tempest brood-lord carrier battlecruiser liberator-ag)))))
             (define next-mcd
               (if is-cap-air?
                   (for/fold ([md mcd]) ([ab (in-list a-buckets)])
@@ -1543,13 +1669,21 @@
                (fl> cap-air-dps 0.0)
                (fl>= cap-air-dps (fl* 0.35 (flmax 1.0 tot-real-dps))) ; governor-param: >= 35% enemy threat DPS in capital/siege air
                (fl<= min-cap-air-dist 18.5) ; physics: 18.5t Tempest/Carrier/BroodLord/Liberator-AG engagement envelope
-               (or (fl>= trade-ratio 0.85) ; governor-param: >= 0.85x rollout trade dive
-                   (>= ally-aa-cnt 6)))) ; physics: >= 6 AA units inside 18.5t capital-air shell range dive instead of 0-DPS retreat
+               ;; Bellman reinforcement gating: when `can-reinforce?` is #f (zero combat production/tech & <600 bank,
+               ;; d(Army)/dt = 0), waiting cannot grow critical mass so >=6 AA units inside 18.5t dive immediately;
+               ;; when `can-reinforce?` is #t, mass capital-air strictly requires >=1.08x trade (or maxed >=0.88x)!
+               (if (and can-reinforce? mass-cap-or-siege?)
+                   (or (fl>= trade-ratio 1.08) ; governor-param: >= 1.08x required before diving mass capital-air fleet
+                       (and maxed-supply? (fl>= trade-ratio 0.88))) ; pro-data: maxed siege-breaker capital dive floor
+                   (or (fl>= trade-ratio 0.85) ; governor-param: >= 0.85x rollout trade dive
+                       (and (>= ally-aa-cnt 6) ; pro-data: >= 6 AA units dive when d(Army)/dt = 0 or vs <=3 capital ships
+                            (or (not can-reinforce?)
+                                (fl>= ally-aa-val (fl* 1.25 (flmax 1.0 cap-air-val)))))))))
         (define favorable-artillery-dive?
           (and (not undetected-threat?)
                (not uphill-blind?)
                (fl>= eff-choke SIM-NARROW-CHOKE-MAX)
-               (or (and (fl>= trade-ratio (fl* 0.85 req-ratio)) ; governor-param: >= 0.85 * req-ratio favorable artillery break
+               (or (and (fl>= trade-ratio (if mass-cap-or-siege? 1.08 (fl* 0.85 req-ratio))) ; governor-param: >=1.08x vs entrenched multi-siege
                         (fl>= surv-frac SIM-SURVIVE-FRAC-FLOOR))
                    (and (fl>= e-kill-c (fl* 0.88 e-val0)) ; physics: >=88% enemy wipe breaks entrenched PF/Tank stalemate
                         (fl>= surv-frac 0.25)) ; governor-param: >=25% surviving force after breaking fortification
@@ -1583,6 +1717,8 @@
         (define artillery-outgunned?
           (and (fl>= max-enemy-rng 9.0) ; physics: >= 9.0t Siege Tank / Colossus / Lurker / Tempest line
                (or (fl< commit-net retreat-net)
+                   (and mass-cap-or-siege? (fl< trade-ratio 1.08)) ; governor-param: < 1.08x outgunned vs mass capital-air / multi-siege
+                   (and (>= siege-cnt 3) (>= wm-cnt 4) (fl< trade-ratio 1.05)) ; governor-param: < 1.05x vs Tank + Widow Mine kill zone
                    (and (fl> first-loss-frac 0.25) ; physics: >= 25% closing loss into artillery kill zone
                         (fl< trade-ratio 0.70))))) ; governor-param: < 0.70x outgunned artillery trade ratio
 
@@ -1598,7 +1734,7 @@
             [(and can-mobile-retreat? mobile-pursuit-threat?)
              'retreat]
             [(not in-danger-ring?)
-             ;; Safely outside max_enemy_rng + 2.0t danger ring: hold clean standoff!
+             ;; Safely outside danger ring: hold clean standoff at standoff-r (>= 18.5t vs Tempests, >= 17.5t vs Tanks)!
              'standoff]
             ;; Inside danger ring & outgunned: retreat when escaping preserves strictly more value/survival!
             [(and can-mobile-retreat?
@@ -1613,15 +1749,19 @@
             [else
              'commit]))
 
-        (sim-verdict commit-net
-                     retreat-net
-                     trade-ratio
-                     surv-frac
-                     first-loss-frac
-                     standoff-r
-                     undetected-threat?
-                     rec-action
-                     best-pri-tag)])]))
+        (attach-sim-verdict-cvar!
+         (sim-verdict commit-net
+                      retreat-net
+                      trade-ratio
+                      surv-frac
+                      first-loss-frac
+                      standoff-r
+                      undetected-threat?
+                      rec-action
+                      best-pri-tag)
+         cvar-net
+         cvar-surv
+         cvar-trade)])]))
 
 (define (evaluate-perception-engagement fp squad-tags locus-x locus-y
                                         #:radius [radius SIM-ENGAGE-HORIZON-TILES]
@@ -1632,6 +1772,8 @@
                                         #:posture [posture 'macro-expand]
                                         #:timing-commit? [timing-commit? #f]
                                         #:fog-reserve-val [fog-reserve-val 0.0]
+                                        #:fog-sigma [fog-sigma 0.0]
+                                        #:neural-risk-weight [neural-risk-weight #f]
                                         #:enemy-race [enemy-race 'Unknown])
   (cond
     [(not (frame-perception? fp))
@@ -1674,6 +1816,14 @@
      (define ally-sdef
        (for/list ([ee (in-list (frame-perception-ally-static-def fp))])
          (if (fp-entry? ee) (fp-entry-unit ee) ee)))
+     (define fp-can-reinforce?
+       (or (pair? (frame-perception-ally-tech-bldgs fp))
+           (for/or ([pe (in-list (frame-perception-ally-prod-bldgs fp))])
+             (define psym (if (fp-entry? pe) (fp-entry-sym pe) 'unknown))
+             (not (memq psym '(command-center orbital-command planetary-fortress
+                               nexus hatchery lair hive unknown))))
+           (>= (length (frame-perception-ally-ths fp)) 3) ; pro-data: >=3 bases active macro economy
+           (>= (+ (frame-perception-minerals fp) (* 2 (frame-perception-vespene fp))) 600))) ; pro-data: >=600 weighted bank
      (simulate-squad-engagement (append ally-recs nearby-medivacs ally-dets)
                                 enemy-units
                                 #:ally-buildings ally-sdef
@@ -1684,8 +1834,11 @@
                                 #:allow-orbital-scan? allow-orbital-scan?
                                 #:posture posture
                                 #:timing-commit? timing-commit?
-                                #:maxed-supply? (>= (frame-perception-supply-used fp) 188) ; pro-data: >=188 maxed supply turtle break
+                                #:maxed-supply? (>= (frame-perception-supply-used fp) 175) ; pro-data: >=175 near-maxed supply turtle break
+                                #:can-reinforce? fp-can-reinforce?
                                 #:fog-reserve-val fog-reserve-val
+                                #:fog-sigma fog-sigma
+                                #:neural-risk-weight neural-risk-weight
                                 #:enemy-race enemy-race
                                 #:eval-x locus-x
                                 #:eval-y locus-y)]))
