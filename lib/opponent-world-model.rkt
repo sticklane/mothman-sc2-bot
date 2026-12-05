@@ -38,6 +38,7 @@
                   lookup-pro-matchup-curve
                   pro-matchup-curve-nat-sec
                   pro-matchup-curve-third-sec
+                  pro-matchup-curve-tech1-sec
                   pro-scenario-matchup-key
                   infer-owm-scenario-weights
                   select-committed-scenario-regime
@@ -84,6 +85,11 @@
          owm-epistemic-fog-uncertainty
          owm-upper-quantile-fog-army-value
          owm-capital-and-siege-breakdown
+         owm-causal-timing-residuals
+         owm-forward-threat-etas
+         owm-timing-branch-posteriors
+         owm-observed-clade-shares
+         owm-bilateral-attrition
          ally-sees-point?
          make-opponent-world-model
          reset-opponent-world-model!
@@ -255,6 +261,25 @@
   (hash-set! ht 'recent-destroyed-gas 0.0) ; physics: initial rolling destroyed gas envelope
   (hash-set! ht 'recent-destroyed-last-frame -1) ; physics: uninitialized frame sentinel
   (hash-set! ht 'killed-unit-counts (make-hasheq))
+  (hash-set! ht 'destroyed-struct-min 0) ; physics: confirmed destroyed enemy structure minerals
+  (hash-set! ht 'destroyed-struct-gas 0) ; physics: confirmed destroyed enemy structure vespene
+  (hash-set! ht 'exact-gas-depleted 0) ; physics: exact observed geyser depletion sum(2250 - vespene_contents)
+  (hash-set! ht 'any-geyser-vcont-obs? #f)
+  (hash-set! ht 'rush-dist-tiles 118.0) ; physics: natural-to-natural rush distance in tiles
+  (hash-set! ht 'air-rush-dist-tiles 128.0) ; physics: main-to-main air distance in tiles
+  (hash-set! ht 'known-ally-units (make-hasheqv))
+  (hash-set! ht 'known-ally-bldgs (make-hasheqv))
+  (hash-set! ht 'dead-ally-tags (mutable-seteqv))
+  (hash-set! ht 'own-workers-lost 0) ; physics: cumulative permanent friendly worker deaths
+  (hash-set! ht 'own-army-val-lost 0) ; physics: cumulative permanent friendly combat/support value lost
+  (hash-set! ht 'own-struct-val-lost 0) ; physics: cumulative permanent friendly structure value lost
+  (hash-set! ht 'own-loss-events '()) ; physics: sliding timestamped (frame . val) friendly losses
+  (hash-set! ht 'enemy-army-val-killed 0) ; physics: cumulative confirmed enemy combat/support value killed
+  (hash-set! ht 'enemy-struct-val-destroyed 0) ; physics: cumulative confirmed enemy structure value destroyed
+  (hash-set! ht 'enemy-kill-events '()) ; physics: sliding timestamped (frame . val) enemy losses
+  (hash-set! ht 'last-attrition-enemy-wk 0) ; physics: last reconciled enemy worker kill count
+  (hash-set! ht 'own-recent-60s-lost-val 0) ; physics: rolling 60s (1344f) friendly resource losses
+  (hash-set! ht 'enemy-recent-60s-killed-val 0) ; physics: rolling 60s (1344f) confirmed enemy resource losses
   ht)
 
 (define owm-l86-ring-state-table (make-weak-hasheq))
@@ -466,16 +491,48 @@
 ;; -----------------------------------------------------------------------------
 
 (define FREE-SUMMON-SET
-  (hasheq 'locust #t 'locust-mp #t 'locustmp #t 'locust-flying #t 'locust-precursor #t
-          'locustmpprecursor #t 'broodling #t 'broodling-escort #t 'auto-turret #t
-          'autoturret #t 'changeling #t 'changeling-zealot #t 'changeling-marine #t
+  (hasheq 'locust #t 'locust-mp #t 'locustmp #t 'locust-flying #t 'locust-mp-flying #t
+          'locust-precursor #t 'locustmpprecursor #t
+          'broodling #t 'broodling-escort #t
+          'interceptor #t
+          'auto-turret #t 'autoturret #t
+          'point-defense-drone #t 'raven-repair-drone #t 'kd8-charge #t
+          'changeling #t 'changeling-zealot #t 'changeling-marine #t
           'changeling-marine-shield #t 'changeling-zergling #t 'changeling-zergling-wings #t
-          'oracle-stasis-trap #t 'stasis-ward #t 'force-field #t 'mule #t
-          'larva #t 'egg #t 'cocoon #t 'baneling-cocoon #t 'ravager-cocoon #t
-          'lurker-egg #t 'brood-lord-cocoon #t 'overlord-cocoon #t))
+          'oracle-stasis-trap #t 'stasis-ward #t 'force-field #t
+          'parasitic-bomb-dummy #t 'adept-phase-shift #t 'disruptor-phased #t
+          'mule #t 'larva #t 'egg #t 'cocoon #t
+          'baneling-cocoon #t 'ravager-cocoon #t 'lurker-egg #t 'lurker-mp-egg #t
+          'brood-lord-cocoon #t 'overlord-cocoon #t 'transport-overlord-cocoon #t))
+
+(define ATTRITION-EXCLUDED-SUMMON-SET
+  (for/fold ([ht (hasheq 'hallucination #t
+                         'creep-tumor #t 'creep-tumor-burrowed #t 'creep-tumor-queen #t)])
+            ([k (in-hash-keys FREE-SUMMON-SET)])
+    (hash-set ht k #t)))
 
 (define (free-summon-unit-sym? sym)
   (hash-has-key? FREE-SUMMON-SET sym))
+
+(define (attrition-excluded-sym? sym)
+  (or (hash-has-key? ATTRITION-EXCLUDED-SUMMON-SET sym)
+      (free-summon-unit-sym? sym)))
+
+(define (attrition-excluded-unit-hash? u utype)
+  (or (attrition-excluded-sym? utype)
+      (attrition-excluded-sym? (sc2-canonical-unit-sym utype))
+      (and (hash? u)
+           (or (eq? (hash-ref u 'is-hallucination #f) #t)
+               (eq? (hash-ref u 'hallucination #f) #t)
+               (eq? (hash-ref u 'hallucination? #f) #t)
+               (eq? (hash-ref u 'changeling? #f) #t)
+               (eq? (hash-ref u 'summoned? #f) #t)))))
+
+(define (attrition-entity-resource-val sym)
+  (cond
+    [(attrition-excluded-sym? sym) 0] ; physics: 0 lost resource value for temporary/free summons
+    [(memq sym '(warp-gate warpgate)) 150] ; physics: 150M Gateway foundation cost
+    [else (max 0 (sc2-unit-total-value sym 0))])) ; physics: exact LotV cumulative mineral+gas cost
 
 (define LOCUST-SUMMON-SET
   (hasheq 'locust #t 'locust-mp #t 'locustmp #t 'locust-flying #t
@@ -564,16 +621,18 @@
 ;; Approximate LotV structure build durations in game loops (22.4 loops/sec)
 (define (structure-build-frames canon-sym)
   (case canon-sym
-    [(hatchery nexus command-center) 1590] ; ~71s
-    [(orbital-command) 560]                ; ~25s
-    [(lair) 1277]                          ; ~57s
-    [(hive) 1590]                          ; ~71s
-    [(extractor assimilator refinery) 470] ; ~21s
-    [(spawning-pool barracks gateway) 1030]; ~46s
-    [(cybernetics-core roach-warren) 806]  ; ~36s
-    [(factory starport robotics-facility stargate twilight-council) 963] ; ~43s
-    [(spire robotics-bay fleet-beacon fusion-core infestation-pit) 1030]
-    [else 784]))
+    [(hatchery nexus command-center dark-shrine greater-spire) 1590] ; physics: 71.0s LotV Faster build loops
+    [(orbital-command) 560]                ; physics: 25.0s Orbital morph loops
+    [(lair lurker-den) 1277]               ; physics: 57.0s Lair / Lurker Den loops
+    [(hive) 1590]                          ; physics: 71.0s Hive morph loops
+    [(extractor assimilator refinery) 470] ; physics: 21.0s geyser structure loops
+    [(barracks-techlab factory-techlab starport-techlab tech-lab) 403] ; physics: 18.0s TechLab loops
+    [(hydralisk-den) 650]                  ; physics: 29.0s Hydralisk Den loops
+    [(spawning-pool barracks gateway) 1030]; physics: 46.0s primary prod loops
+    [(cybernetics-core roach-warren templar-archive ghost-academy) 806] ; physics: 36.0s tech loops
+    [(factory starport robotics-facility stargate twilight-council baneling-nest) 963] ; physics: 43.0s tech loops
+    [(spire robotics-bay fleet-beacon fusion-core infestation-pit) 1030] ; physics: 46.0s high-tech loops
+    [else 784])) ; physics: 35.0s fallback structure build loops
 
 (define (implied-tech-prereqs sym)
   (case sym
@@ -605,7 +664,7 @@
     [(observer warp-prism warp-prism-phasing immortal) '(gateway cybernetics-core robotics-facility assimilator)]
     [(colossus disruptor) '(gateway cybernetics-core robotics-facility robotics-bay assimilator)]
     [(oracle phoenix void-ray voidray) '(gateway cybernetics-core stargate assimilator)]
-    [(carrier tempest mothership) '(gateway cybernetics-core stargate fleet-beacon assimilator)]
+    [(carrier interceptor tempest mothership) '(gateway cybernetics-core stargate fleet-beacon assimilator)]
     [(high-templar archon) '(gateway cybernetics-core twilight-council templar-archive assimilator)]
     [(dark-templar) '(gateway cybernetics-core twilight-council dark-shrine assimilator)]
     [else '()]))
@@ -722,8 +781,9 @@
                            ;; Stateless fallback: old kills recover slowly over elapsed time
                            [max-debt (max 0.0 (- w 4.0))])
                       (min max-debt wk-fl)))]
-               [w-after-end (max 4.0 (- w end-kills))]
-               [eff-w-raw (max 4 seen-workers (exact-round w-after-end))]
+               [w-floor (if has-kill-events? 1.0 4.0)] ; physics: >=1 surviving worker floor under timestamped kills
+               [w-after-end (max w-floor (- w end-kills))]
+               [eff-w-raw (max (if has-kill-events? 1 4) seen-workers (exact-round w-after-end))]
                ;; Multi-base macro saturation floor when opponent has >= 2 bases past 5:00
                ;; and suffered < 6 worker kills in the last 90s (old kills have been rebuilt!).
                [eff-w
@@ -794,14 +854,14 @@
                               #:when (and (>= (car ks) s) (< (car ks) s-next)))
                       (cdr ks))
                     0.0)]
-               [w-post-kill (max 4.0 (- w step-kills))]
+               [w-post-kill (max (if has-kill-events? 1.0 4.0) (- w step-kills))] ; physics: timestamped worker-kill attrition
                ;; Opening worker-production efficiency ramp (supply/tech/expand build windows)
                [ramp-eff (cond [(< s 90.0) 0.82] [(< s 180.0) 0.92] [else 1.00])]
                [dw (max 0.0 (min (- sat-cap w-post-kill)
                                  (* dt ramp-eff w-rate-mult (/ (min 3.5 (exact->inexact b)) 12.0))))]
                [w-next (+ w-post-kill dw)]
                [w-mid (if has-kill-events?
-                          (max 4.0 (* 0.5 (+ w-post-kill w-next)))
+                          (max 1.0 (* 0.5 (+ w-post-kill w-next))) ; physics: midpoint active harvesters post-kill
                           (max 4.0 (- (* 0.5 (+ w-post-kill w-next))
                                       (if (>= s (* 0.5 f-sec)) (* 0.5 (exact->inexact workers-killed)) 0.0))))]
                [wg-tot (max 0.0 (min (* 2.65 eff-g) (- w-mid 10.0)))]
@@ -895,6 +955,7 @@
   (set-opponent-world-model-last-frame! owm frame)
 
   (define ally-units (let ([xs (hash-ref obs 'ally-units '())]) (if (list? xs) xs '())))
+  (define ally-bldgs (let ([xs (hash-ref obs 'ally-buildings '())]) (if (list? xs) xs '())))
   (define enemy-units (let ([xs (hash-ref obs 'enemy-units '())]) (if (list? xs) xs '())))
   (define enemy-bldgs (let ([xs (hash-ref obs 'enemy-buildings '())]) (if (list? xs) xs '())))
   (define dead-tags-now (let ([xs (hash-ref obs 'dead-unit-tags '())]) (if (list? xs) xs '())))
@@ -1032,10 +1093,114 @@
     (* dest-decay-mult (exact->inexact (hash-ref ring-st 'recent-destroyed-min 0.0)))) ; physics: decayed mineral losses
   (define cur-rec-dest-gas
     (* dest-decay-mult (exact->inexact (hash-ref ring-st 'recent-destroyed-gas 0.0)))) ; physics: decayed vespene losses
+  (define known-ally-units
+    (or (hash-ref ring-st 'known-ally-units #f)
+        (let ([ht (make-hasheqv)])
+          (hash-set! ring-st 'known-ally-units ht)
+          ht)))
+  (define known-ally-bldgs
+    (or (hash-ref ring-st 'known-ally-bldgs #f)
+        (let ([ht (make-hasheqv)])
+          (hash-set! ring-st 'known-ally-bldgs ht)
+          ht)))
+  (define dead-ally-tags
+    (or (hash-ref ring-st 'dead-ally-tags #f)
+        (let ([st (mutable-seteqv)])
+          (hash-set! ring-st 'dead-ally-tags st)
+          st)))
+  (define cur-own-wk-lost (hash-ref ring-st 'own-workers-lost 0)) ; physics: cumulative friendly worker deaths
+  (define cur-own-army-lost (hash-ref ring-st 'own-army-val-lost 0)) ; physics: cumulative friendly army value lost
+  (define cur-own-struct-lost (hash-ref ring-st 'own-struct-val-lost 0)) ; physics: cumulative friendly structure value lost
+  (define cur-own-loss-evs (hash-ref ring-st 'own-loss-events '())) ; physics: sliding 60s friendly loss events
+  (define cur-enemy-army-killed (hash-ref ring-st 'enemy-army-val-killed 0)) ; physics: cumulative enemy army value killed
+  (define cur-enemy-struct-dest (hash-ref ring-st 'enemy-struct-val-destroyed 0)) ; physics: cumulative enemy structure value destroyed
+  (define cur-enemy-kill-evs (hash-ref ring-st 'enemy-kill-events '())) ; physics: sliding 60s enemy kill events
+  ;; 1-to-1 friendly morph guards so Zerg Drone->Structure and Protoss Templar->Archon
+  ;; morphs never record false friendly combat deaths while simultaneous worker raids do!
+  (define avail-ally-zerg-bldg-morphs
+    (for/list ([b (in-list ally-bldgs)]
+               #:when (and (hash? b)
+                           (let ([bt (hash-ref b 'id 0)]
+                                 [btype (unit-type-sym b)])
+                             (and (exact-integer? bt)
+                                  (> bt 0) ; physics: valid positive SC2 tag
+                                  (not (hash-has-key? known-ally-bldgs bt))
+                                  (not (attrition-excluded-unit-hash? b btype))
+                                  (< (exact->inexact (hash-ref b 'build-progress 1.0)) 0.35) ; physics: newly started Zerg morph foundation
+                                  (let ([ct (sc2-canonical-structure-sym btype)])
+                                    (or (eq? (hash-ref RACE-DETECTION-HT ct #f) 'Zerg)
+                                        (eq? ct 'extractor-rich)))))))
+      (vector (hash-ref b 'id 0)
+              (exact->inexact (hash-ref b 'x base-x))
+              (exact->inexact (hash-ref b 'y base-y)))))
+  (define avail-ally-archon-morphs
+    (for/list ([u (in-list ally-units)]
+               #:when (and (hash? u)
+                           (let ([utag (hash-ref u 'id 0)]
+                                 [ct (sc2-canonical-unit-sym (unit-type-sym u))])
+                             (and (exact-integer? utag)
+                                  (> utag 0) ; physics: valid positive SC2 tag
+                                  (eq? ct 'archon)
+                                  (< (exact->inexact (hash-ref u 'build-progress 1.0)) 0.50) ; physics: in-progress Archon merge
+                                  (let ([prev-a (hash-ref known-ally-units utag #f)])
+                                    (or (not prev-a) (not (eq? (vector-ref prev-a 0) 'archon))))))))
+      (vector (hash-ref u 'id 0)
+              (exact->inexact (hash-ref u 'x base-x))
+              (exact->inexact (hash-ref u 'y base-y)))))
+  (define (consume-matching-morph! candidates-box ux uy)
+    (let loop ([rem (unbox candidates-box)] [acc '()])
+      (cond
+        [(null? rem) #f]
+        [(<= (dist2 ux uy (vector-ref (car rem) 1) (vector-ref (car rem) 2)) 25.0) ; physics: <=5.0t morph site proximity
+         (set-box! candidates-box (append (reverse acc) (cdr rem)))
+         #t]
+        [else (loop (cdr rem) (cons (car rem) acc))])))
+  (define zerg-morph-box (box avail-ally-zerg-bldg-morphs))
+  (define archon-morph-box (box avail-ally-archon-morphs))
   (define dead-tags-this-step (mutable-seteqv))
   (for ([dtag (in-list dead-tags-now)]
         #:when (and (exact-integer? dtag) (> dtag 0))) ; physics: valid SC2 positive tag
     (set-add! dead-tags-this-step dtag)
+    ;; Friendly permanent death check (excluding summons and Zerg/Protoss morphs)
+    (when (and (not (set-member? dead-ally-tags dtag))
+               (or (hash-has-key? known-ally-units dtag)
+                   (hash-has-key? known-ally-bldgs dtag)))
+      (set-add! dead-ally-tags dtag)
+      (cond
+        [(hash-has-key? known-ally-units dtag)
+         (define arec (hash-ref known-ally-units dtag))
+         (define actype (vector-ref arec 0))
+         (define aux (vector-ref arec 1))
+         (define auy (vector-ref arec 2))
+         (define aucost (vector-ref arec 3))
+         (define ais-w? (vector-ref arec 4))
+         (hash-remove! known-ally-units dtag)
+         (cond
+           [(and ais-w?
+                 (memq actype '(drone drone-burrowed))
+                 (consume-matching-morph! zerg-morph-box aux auy))
+            (void)]
+           [(and (memq actype '(high-templar dark-templar))
+                 (consume-matching-morph! archon-morph-box aux auy))
+            (void)]
+           [ais-w?
+            (set! cur-own-wk-lost (add1 cur-own-wk-lost))
+            (set! cur-own-loss-evs (cons (cons frame 50) cur-own-loss-evs))] ; physics: 50M friendly worker cost
+           [(eq? actype 'overlord)
+            (when (> aucost 0) ; physics: positive Overlord supply cost
+              (set! cur-own-struct-lost (+ cur-own-struct-lost aucost))
+              (set! cur-own-loss-evs (cons (cons frame aucost) cur-own-loss-evs)))]
+           [(> aucost 0) ; physics: positive friendly army cost
+            (set! cur-own-army-lost (+ cur-own-army-lost aucost))
+            (set! cur-own-loss-evs (cons (cons frame aucost) cur-own-loss-evs))])]
+        [(hash-has-key? known-ally-bldgs dtag)
+         (define brec (hash-ref known-ally-bldgs dtag))
+         (define bcost (vector-ref brec 3))
+         (hash-remove! known-ally-bldgs dtag)
+         (when (> bcost 0) ; physics: positive friendly structure cost
+           (set! cur-own-struct-lost (+ cur-own-struct-lost bcost))
+           (set! cur-own-loss-evs (cons (cons frame bcost) cur-own-loss-evs)))]))
+    ;; Enemy permanent death check
     (unless (set-member? dead-tags dtag)
       (set-add! dead-tags dtag)
       (hash-remove! kinematic-anchors dtag)
@@ -1045,30 +1210,100 @@
          (define ut (tracked-enemy-unit-type rec))
          (hash-remove! known-units dtag)
          (hash-remove! raw-unit-types dtag)
-         (set-opponent-world-model-confirmed-destroyed-min!
-          owm (+ (opponent-world-model-confirmed-destroyed-min owm) (tracked-enemy-unit-min-cost rec)))
-         (set-opponent-world-model-confirmed-destroyed-gas!
-          owm (+ (opponent-world-model-confirmed-destroyed-gas owm) (tracked-enemy-unit-gas-cost rec)))
-         (cond
-           [(hash-has-key? WORKER-SYM-SET ut)
-            (set-opponent-world-model-workers-killed!
-             owm (add1 (opponent-world-model-workers-killed owm)))]
-           [(not (memq ut '(overlord overlord-transport dropperlord)))
-            (hash-update! killed-unit-counts-ht ut add1 0) ; physics: cumulative killed unit count by type
-            (unless (memq ut '(observer overseer))
-              (set! cur-rec-dest-min (+ cur-rec-dest-min (exact->inexact (tracked-enemy-unit-min-cost rec))))
-              (set! cur-rec-dest-gas (+ cur-rec-dest-gas (exact->inexact (tracked-enemy-unit-gas-cost rec)))))])]
+         (unless (attrition-excluded-sym? ut)
+           (set-opponent-world-model-confirmed-destroyed-min!
+            owm (+ (opponent-world-model-confirmed-destroyed-min owm) (tracked-enemy-unit-min-cost rec)))
+           (set-opponent-world-model-confirmed-destroyed-gas!
+            owm (+ (opponent-world-model-confirmed-destroyed-gas owm) (tracked-enemy-unit-gas-cost rec)))
+           (cond
+             [(hash-has-key? WORKER-SYM-SET ut)
+              (set-opponent-world-model-workers-killed!
+               owm (add1 (opponent-world-model-workers-killed owm)))]
+             [(eq? ut 'overlord)
+              (set! cur-enemy-struct-dest (+ cur-enemy-struct-dest 100)) ; physics: 100M enemy Overlord supply cost
+              (set! cur-enemy-kill-evs (cons (cons frame 100) cur-enemy-kill-evs))] ; physics: 100M enemy Overlord kill event
+             [else
+              (define uval
+                (let ([v (attrition-entity-resource-val ut)])
+                  (if (> v 0) ; physics: positive total LotV unit value
+                      v
+                      (+ (tracked-enemy-unit-min-cost rec) (tracked-enemy-unit-gas-cost rec)))))
+              (when (> uval 0) ; physics: positive killed enemy army value
+                (set! cur-enemy-army-killed (+ cur-enemy-army-killed uval))
+                (set! cur-enemy-kill-evs (cons (cons frame uval) cur-enemy-kill-evs)))
+              (unless (memq ut '(overlord-transport dropperlord))
+                (hash-update! killed-unit-counts-ht ut add1 0) ; physics: cumulative killed unit count by type
+                (unless (memq ut '(observer overseer))
+                  (set! cur-rec-dest-min (+ cur-rec-dest-min (exact->inexact (tracked-enemy-unit-min-cost rec))))
+                  (set! cur-rec-dest-gas (+ cur-rec-dest-gas (exact->inexact (tracked-enemy-unit-gas-cost rec))))))]))]
         [(hash-has-key? known-bldgs dtag)
          (define rec (hash-ref known-bldgs dtag))
+         (define ct (tracked-enemy-bldg-canon-type rec))
+         (define bt (tracked-enemy-bldg-type rec))
          (hash-remove! known-bldgs dtag)
-         (set-add! destroyed-tech (tracked-enemy-bldg-canon-type rec))
-         (set-opponent-world-model-confirmed-destroyed-min!
-          owm (+ (opponent-world-model-confirmed-destroyed-min owm) (tracked-enemy-bldg-min-cost rec)))
-         (set-opponent-world-model-confirmed-destroyed-gas!
-          owm (+ (opponent-world-model-confirmed-destroyed-gas owm) (tracked-enemy-bldg-gas-cost rec)))])))
+         (unless (or (attrition-excluded-sym? ct) (attrition-excluded-sym? bt))
+           (set-add! destroyed-tech ct)
+           (define bval
+             (let ([v (attrition-entity-resource-val ct)])
+               (if (> v 0) ; physics: positive total LotV structure value
+                   v
+                   (+ (tracked-enemy-bldg-min-cost rec) (tracked-enemy-bldg-gas-cost rec)))))
+           (when (> bval 0) ; physics: positive destroyed enemy structure value
+             (set! cur-enemy-struct-dest (+ cur-enemy-struct-dest bval))
+             (set! cur-enemy-kill-evs (cons (cons frame bval) cur-enemy-kill-evs)))
+           (hash-update! ring-st 'destroyed-struct-min
+                         (lambda (v) (+ v (tracked-enemy-bldg-min-cost rec))) 0) ; physics: verified destroyed structure minerals
+           (hash-update! ring-st 'destroyed-struct-gas
+                         (lambda (v) (+ v (tracked-enemy-bldg-gas-cost rec))) 0) ; physics: verified destroyed structure vespene
+           (set-opponent-world-model-confirmed-destroyed-min!
+            owm (+ (opponent-world-model-confirmed-destroyed-min owm) (tracked-enemy-bldg-min-cost rec)))
+           (set-opponent-world-model-confirmed-destroyed-gas!
+            owm (+ (opponent-world-model-confirmed-destroyed-gas owm) (tracked-enemy-bldg-gas-cost rec))))])))
+  ;; Register currently alive friendly units and structures (strictly excluding summons)
+  (define (ally-sym-is-structure? ctype)
+    (or (hash-has-key? TOWNHALL-SYM-SET ctype)
+        (hash-has-key? GEYSER-BLDG-SYM-SET ctype)
+        (hash-has-key? PROD-FACILITY-SYM-SET ctype)
+        (hash-has-key? HOME-TECH-BLDG-SYM-SET ctype)
+        (not (not (memq ctype '(pylon supply-depot supply-depot-lowered bunker photon-cannon
+                                shield-battery missile-turret spine-crawler spore-crawler
+                                sensor-tower barracks-techlab barracks-reactor
+                                factory-techlab factory-reactor starport-techlab starport-reactor))))))
+  (for ([au (in-list ally-units)] #:when (hash? au))
+    (define atag (hash-ref au 'id 0))
+    (define autype (unit-type-sym au))
+    (when (and (exact-integer? atag)
+               (> atag 0) ; physics: valid positive SC2 tag
+               (not (set-member? dead-tags-this-step atag))
+               (not (set-member? dead-ally-tags atag))
+               (not (attrition-excluded-unit-hash? au autype)))
+      (define actype (sc2-canonical-unit-sym autype))
+      (define aux (exact->inexact (hash-ref au 'x base-x)))
+      (define auy (exact->inexact (hash-ref au 'y base-y)))
+      (cond
+        [(ally-sym-is-structure? (sc2-canonical-structure-sym autype))
+         (define sct (sc2-canonical-structure-sym autype))
+         (hash-set! known-ally-bldgs atag (vector sct aux auy (attrition-entity-resource-val sct)))]
+        [else
+         (define ais-w? (hash-has-key? WORKER-SYM-SET actype))
+         (define aucost (if ais-w? 50 (attrition-entity-resource-val actype))) ; physics: 50M worker or LotV unit cost
+         (hash-set! known-ally-units atag (vector actype aux auy aucost ais-w?))])))
+  (for ([ab (in-list ally-bldgs)] #:when (hash? ab))
+    (define atag (hash-ref ab 'id 0))
+    (define abtype (unit-type-sym ab))
+    (when (and (exact-integer? atag)
+               (> atag 0) ; physics: valid positive SC2 tag
+               (not (set-member? dead-tags-this-step atag))
+               (not (set-member? dead-ally-tags atag))
+               (not (attrition-excluded-unit-hash? ab abtype)))
+      (define sct (sc2-canonical-structure-sym abtype))
+      (define abx (exact->inexact (hash-ref ab 'x base-x)))
+      (define aby (exact->inexact (hash-ref ab 'y base-y)))
+      (hash-set! known-ally-bldgs atag (vector sct abx aby (attrition-entity-resource-val sct)))))
   (hash-set! ring-st 'recent-destroyed-min cur-rec-dest-min)
   (hash-set! ring-st 'recent-destroyed-gas cur-rec-dest-gas)
   (hash-set! ring-st 'recent-destroyed-last-frame frame)
+  (define active-summon-cnt 0) ; physics: count of currently visible free summons across units and structures
 
   ;; Step B: Ingest currently observed enemy structures
   ;; L86D: Spatial dedup across SC2 Protobuf `Snapshot` tag-churn! Every time an enemy structure
@@ -1101,11 +1336,22 @@
   (define seen-bldg-tags-now (mutable-seteqv))
   (for ([b (in-list enemy-bldgs)] #:when (hash? b))
     (define tag (hash-ref b 'id 0))
-    (when (and (exact-integer? tag) (> tag 0) (not (set-member? dead-tags-this-step tag)))
-      (set-add! seen-bldg-tags-now tag)
-      (define prev-direct (hash-ref known-bldgs tag #f))
-      (define btype (unit-type-sym b))
-      (define bx (exact->inexact (hash-ref b 'x enemy-x)))
+    (define btype (unit-type-sym b))
+    (define b-halluc?
+      (or (eq? (hash-ref b 'is-hallucination #f) #t)
+          (eq? (hash-ref b 'hallucination #f) #t)
+          (eq? (hash-ref b 'hallucination? #f) #t)
+          (eq? btype 'hallucination)))
+    (cond
+      [(or b-halluc? (free-summon-unit-sym? btype))
+       (set! active-summon-cnt (add1 active-summon-cnt))
+       (unless b-halluc?
+         (for ([p (in-list (implied-tech-prereqs btype))])
+           (set-add! implied-set p)))]
+      [(and (exact-integer? tag) (> tag 0) (not (set-member? dead-tags-this-step tag)))
+       (set-add! seen-bldg-tags-now tag)
+       (define prev-direct (hash-ref known-bldgs tag #f))
+       (define bx (exact->inexact (hash-ref b 'x enemy-x)))
       (define by (exact->inexact (hash-ref b 'y enemy-y)))
       (define bhp (max 1 (exact-round (hash-ref b 'hp 500))))
       (define bprog (max 0.0 (min 1.0 (exact->inexact (hash-ref b 'build-progress 1.0)))))
@@ -1205,7 +1451,7 @@
                                         (max 0 (sc2-gas-cost ctype))))
          (record-tech-first-seen! ctype ready-f)
          (when (eq? ctype 'hydralisk-den)
-           (record-tech-first-seen! 'hydralisk-tech ready-f))])))
+           (record-tech-first-seen! 'hydralisk-tech ready-f))])]))
 
   ;; Step C: Sight-clear static structures that disappeared while in our direct footprint vision.
   ;; L85B: Ground scouts walking down an enemy ramp (low ground, `6-8.5t` away in 2D) CANNOT see
@@ -1264,14 +1510,27 @@
     ;; (e.g. a Command Center floated to an expansion pad and morphed into a Planetary Fortress!).
     (unless liftable-bldg?
       (set-add! dead-tags tag)
-      (set-add! destroyed-tech ct)
-      (set-opponent-world-model-confirmed-destroyed-min!
-       owm (+ (opponent-world-model-confirmed-destroyed-min owm) (tracked-enemy-bldg-min-cost rec)))
-      (set-opponent-world-model-confirmed-destroyed-gas!
-       owm (+ (opponent-world-model-confirmed-destroyed-gas owm) (tracked-enemy-bldg-gas-cost rec)))))
+      (unless (or (attrition-excluded-sym? ct)
+                  (attrition-excluded-sym? (tracked-enemy-bldg-type rec)))
+        (set-add! destroyed-tech ct)
+        (define bval
+          (let ([v (attrition-entity-resource-val ct)])
+            (if (> v 0) ; physics: positive total LotV structure value
+                v
+                (+ (tracked-enemy-bldg-min-cost rec) (tracked-enemy-bldg-gas-cost rec)))))
+        (when (> bval 0) ; physics: positive sight-cleared enemy structure value
+          (set! cur-enemy-struct-dest (+ cur-enemy-struct-dest bval))
+          (set! cur-enemy-kill-evs (cons (cons frame bval) cur-enemy-kill-evs)))
+        (hash-update! ring-st 'destroyed-struct-min
+                      (lambda (v) (+ v (tracked-enemy-bldg-min-cost rec))) 0) ; physics: sight-cleared destroyed structure minerals
+        (hash-update! ring-st 'destroyed-struct-gas
+                      (lambda (v) (+ v (tracked-enemy-bldg-gas-cost rec))) 0) ; physics: sight-cleared destroyed structure vespene
+        (set-opponent-world-model-confirmed-destroyed-min!
+         owm (+ (opponent-world-model-confirmed-destroyed-min owm) (tracked-enemy-bldg-min-cost rec)))
+        (set-opponent-world-model-confirmed-destroyed-gas!
+         owm (+ (opponent-world-model-confirmed-destroyed-gas owm) (tracked-enemy-bldg-gas-cost rec))))))
 
   ;; Step D: Ingest currently observed enemy units (separating free summons!)
-  (define active-summon-cnt 0)
   (define active-locust-cnt 0)
   (define seen-unit-tags-now (mutable-seteqv))
   (define ally-is-zerg?
@@ -1449,7 +1708,7 @@
           [else (void)])))
 
     (cond
-      [(or halluc? (free-summon-unit-sym? utype))
+      [(or halluc? (attrition-excluded-unit-hash? u utype))
        (set! active-summon-cnt (add1 active-summon-cnt))
        ;; L43-P0-2a: Hallucinations NEVER imply real enemy tech or locust waves!
        (unless halluc?
@@ -1816,7 +2075,7 @@
   ;; L86D + L96B: Filter to canonically placed enemy TownHalls and spatially deduplicate
   ;; expansion clusters (`<= 14.0t` -> `dist2 <= 196.0`) so macro Hatcheries, off-pad
   ;; TownHalls, and same-base rebuilds never inflate `confirmed-bases`.
-  (define dedup-exp-th-ready-frames
+  (define-values (dedup-exp-th-ready-frames dedup-exp-th-start-frames)
     (let ([clusters
            (for/fold ([acc '()])
                      ([th (in-list th-bldgs)]
@@ -1825,6 +2084,7 @@
              (define tx (tracked-enemy-bldg-x th))
              (define ty (tracked-enemy-bldg-y th))
              (define trf (tracked-enemy-bldg-ready-frame th))
+             (define tsf (tracked-enemy-bldg-start-frame th))
              (define matched? #f)
              (define next-acc
                (for/list ([cl (in-list acc)])
@@ -1832,12 +2092,16 @@
                           (<= (dist2 tx ty (vector-ref cl 0) (vector-ref cl 1)) 196.0)) ; physics: 14.0t^2 canonical base cluster dedup
                      (begin
                        (set! matched? #t)
-                       (vector (vector-ref cl 0) (vector-ref cl 1) (min trf (vector-ref cl 2))))
+                       (vector (vector-ref cl 0)
+                               (vector-ref cl 1)
+                               (min trf (vector-ref cl 2))
+                               (min tsf (vector-ref cl 3))))
                      cl)))
              (if matched?
                  next-acc
-                 (cons (vector tx ty trf) next-acc)))])
-      (sort (map (lambda (cl) (vector-ref cl 2)) clusters) <)))
+                 (cons (vector tx ty trf tsf) next-acc)))])
+      (values (sort (map (lambda (cl) (vector-ref cl 2)) clusters) <)
+              (sort (map (lambda (cl) (vector-ref cl 3)) clusters) <))))
   (define confirmed-base-ready-frames
     (cons 0 ; initial main TownHall ready at frame 0
           dedup-exp-th-ready-frames))
@@ -2203,6 +2467,52 @@
     (set! cur-kill-events (append cur-kill-events (list (cons frame delta-wk))))
     (hash-set! ring-st 'worker-kill-events cur-kill-events)
     (hash-set! ring-st 'last-recorded-workers-killed eff-workers-killed))
+  ;; Reconcile bilateral attrition worker kills, optional score-detail overrides, and
+  ;; exact 60.0s (`1344`-frame at 22.4 fps) sliding loss windows for both sides.
+  (define prev-attr-wk (hash-ref ring-st 'last-attrition-enemy-wk 0))
+  (when (> eff-workers-killed prev-attr-wk)
+    (define attr-wk-delta (- eff-workers-killed prev-attr-wk))
+    (set! cur-enemy-kill-evs (cons (cons frame (* 50 attr-wk-delta)) cur-enemy-kill-evs)) ; physics: 50M per killed enemy worker
+    (hash-set! ring-st 'last-attrition-enemy-wk eff-workers-killed))
+  (define obs-own-wk-ov
+    (let ([v (hash-ref obs 'own-workers-lost 0)])
+      (if (and (exact-integer? v) (> v 0)) v 0)))
+  (when (> obs-own-wk-ov cur-own-wk-lost)
+    (define d-owk (- obs-own-wk-ov cur-own-wk-lost))
+    (set! cur-own-wk-lost obs-own-wk-ov)
+    (set! cur-own-loss-evs (cons (cons frame (* 50 d-owk)) cur-own-loss-evs))) ; physics: 50M per lost friendly worker
+  (define obs-own-army-ov
+    (let ([v (hash-ref obs 'own-army-val-lost 0)])
+      (if (and (exact-integer? v) (> v 0)) v 0)))
+  (when (> obs-own-army-ov cur-own-army-lost)
+    (define d-oa (- obs-own-army-ov cur-own-army-lost))
+    (set! cur-own-army-lost obs-own-army-ov)
+    (set! cur-own-loss-evs (cons (cons frame d-oa) cur-own-loss-evs)))
+  (define obs-own-struct-ov
+    (let ([v (hash-ref obs 'own-struct-val-lost 0)])
+      (if (and (exact-integer? v) (> v 0)) v 0)))
+  (when (> obs-own-struct-ov cur-own-struct-lost)
+    (define d-os (- obs-own-struct-ov cur-own-struct-lost))
+    (set! cur-own-struct-lost obs-own-struct-ov)
+    (set! cur-own-loss-evs (cons (cons frame d-os) cur-own-loss-evs)))
+  (define pruned-own-loss-evs
+    (filter (lambda (ev)
+              (and (pair? ev)
+                   (exact-integer? (car ev))
+                   (exact-integer? (cdr ev))
+                   (<= (- frame (car ev)) 1344))) ; physics: 1344 frames = 60.0s Faster window
+            cur-own-loss-evs))
+  (define pruned-enemy-kill-evs
+    (filter (lambda (ev)
+              (and (pair? ev)
+                   (exact-integer? (car ev))
+                   (exact-integer? (cdr ev))
+                   (<= (- frame (car ev)) 1344))) ; physics: 1344 frames = 60.0s Faster window
+            cur-enemy-kill-evs))
+  (define own-recent-60s-lost-val
+    (for/sum ([ev (in-list pruned-own-loss-evs)]) (cdr ev)))
+  (define enemy-recent-60s-killed-val
+    (for/sum ([ev (in-list pruned-enemy-kill-evs)]) (cdr ev)))
   (define seen-workers-pre
     (for/sum ([rec (in-hash-values known-units)]
               #:when (hash-has-key? WORKER-SYM-SET (tracked-enemy-unit-type rec)))
@@ -3110,6 +3420,105 @@
      #:unupg-seen unupg-seen-ht
      #:tech-first-seen tech-first-seen-ht))
 
+  ;; Precompute compact O(1) causal timing, geyser depletion, and active unit ETA side-table entries
+  (define exact-geyser-depleted
+    (for/sum ([g (in-list dedup-geyser-vecs)])
+      (define vc (vector-ref g 4))
+      (if (and (exact-integer? vc) (> vc 0) (<= vc 2250)) ; physics: 2250G standard LotV geyser capacity
+          (- 2250 vc) ; physics: exact vespene extracted at observation
+          0))) ; physics: zero depletion when vespene_contents unseen
+  (define any-geyser-vcont-obs?
+    (for/or ([g (in-list dedup-geyser-vecs)])
+      (> (vector-ref g 4) 0))) ; physics: positive vespene_contents observed on >= 1 geyser
+  (define obs-nat-start-frame
+    (and (pair? dedup-exp-th-start-frames) (car dedup-exp-th-start-frames)))
+  (define obs-third-start-frame
+    (and (pair? dedup-exp-th-start-frames)
+         (pair? (cdr dedup-exp-th-start-frames))
+         (cadr dedup-exp-th-start-frames)))
+  (define bldg-start-mut (make-hasheq))
+  (define bldg-ready-mut (make-hasheq))
+  (for ([rec (in-hash-values known-bldgs)])
+    (define ct (tracked-enemy-bldg-canon-type rec))
+    (define sf (tracked-enemy-bldg-start-frame rec))
+    (define bp (tracked-enemy-bldg-build-progress rec))
+    (define lsf (tracked-enemy-bldg-last-seen-frame rec))
+    (define dyn-rf
+      (if (< bp 0.999) ; physics: incomplete structure projects remaining progress from last seen frame
+          (+ lsf (exact-round (* (- 1.0 bp) (structure-build-frames ct)))) ; physics: remaining build loops
+          (tracked-enemy-bldg-ready-frame rec)))
+    (define prev-s (hash-ref bldg-start-mut ct #f))
+    (when (or (not prev-s) (< sf prev-s))
+      (hash-set! bldg-start-mut ct sf))
+    (define prev-r (hash-ref bldg-ready-mut ct #f))
+    (when (or (not prev-r) (< dyn-rf prev-r))
+      (hash-set! bldg-ready-mut ct dyn-rf)))
+  (define bldg-earliest-start-ht
+    (for/hasheq ([(k v) (in-hash bldg-start-mut)]) (values k v)))
+  (define bldg-earliest-ready-ht
+    (for/hasheq ([(k v) (in-hash bldg-ready-mut)]) (values k v)))
+
+  (define has-cloak-banshee-tech?
+    (or (set-member? observed-upgs 'cloaking-field)
+        (> (hash-ref known-bldg-counts-mut 'starport-techlab 0) 0))) ; physics: Banshee cloak prerequisite
+  (define has-cloak-ghost-tech?
+    (or (set-member? observed-upgs 'personal-cloaking)
+        (> (hash-ref known-bldg-counts-mut 'ghost-academy 0) 0))) ; physics: Ghost cloak prerequisite
+  (define active-etas-mut (make-hasheq))
+  (define (record-active-eta! k eta-s)
+    (define prev (hash-ref active-etas-mut k #f))
+    (when (or (not prev) (< eta-s prev))
+      (hash-set! active-etas-mut k eta-s)))
+  (for ([rec (in-hash-values known-units)])
+    (define ut (tracked-enemy-unit-type rec))
+    (unless (or (hash-has-key? WORKER-SYM-SET ut)
+                (hash-has-key? FREE-SUMMON-SET ut))
+      (define dt-s (/ (exact->inexact (max 0 (- frame (tracked-enemy-unit-last-seen-frame rec)))) 22.4)) ; physics: 22.4 fps
+      (when (<= dt-s 45.0) ; pro-data: <= 45.0s recent unit sighting window for active ETA
+        (define d-home
+          (sqrt (min (dist2 (tracked-enemy-unit-x rec) (tracked-enemy-unit-y rec) base-x base-y)
+                     (dist2 (tracked-enemy-unit-x rec) (tracked-enemy-unit-y rec) nat-x nat-y))))
+        (define spd (max 1.97 (tracked-enemy-unit-speed-tps rec))) ; physics: >= 1.97 t/s combat unit speed floor
+        (define drift-s (min 12.0 dt-s)) ; governor-param: <= 12.0s bounded unseen approach drift
+        (define u-eta (max 0.0 (- (/ d-home spd) drift-s))) ; physics: nonnegative travel ETA in seconds
+        (when (or (memq ut '(dark-templar lurker lurker-mp lurker-burrowed lurker-mp-burrowed
+                             widow-mine widow-mine-burrowed mothership))
+                  (and (eq? ut 'banshee) has-cloak-banshee-tech?)
+                  (and (eq? ut 'ghost) has-cloak-ghost-tech?))
+          (record-active-eta! 'cloak u-eta))
+        (when (memq ut '(oracle phoenix void-ray voidray banshee liberator liberator-ag
+                         viking viking-fighter mutalisk corruptor viper))
+          (record-active-eta! 'air-harass u-eta))
+        (when (memq ut '(colossus disruptor high-templar archon siege-tank siege-tank-sieged
+                         widow-mine widow-mine-burrowed baneling baneling-burrowed
+                         lurker lurker-mp lurker-burrowed lurker-mp-burrowed infestor infestor-burrowed))
+          (record-active-eta! 'splash u-eta))
+        (when (hash-has-key? ENEMY-CAPITAL-AIR-COMBAT-SET ut)
+          (record-active-eta! 'capital-air u-eta))
+        (when (and (>= known-army-sup 6) (not (hash-has-key? NONCOMBAT-UNIT-SET ut))) ; pro-data: >= 6 supply squad push
+          (record-active-eta! 'push u-eta)))))
+  (define active-unit-etas-ht
+    (for/hasheq ([(k v) (in-hash active-etas-mut)]) (values k v)))
+  (define rush-dist-tiles
+    (max 32.0 (sqrt (dist2 nat-x nat-y enemy-nat-x enemy-nat-y)))) ; physics: >= 32.0t natural-to-natural distance
+  (define air-rush-dist-tiles
+    (max 32.0 (sqrt (dist2 base-x base-y enemy-x enemy-y)))) ; physics: >= 32.0t main-to-main air distance
+  (define nat-pad-cleared-f
+    (if (and nat-pad (eq? (pad-belief-entry-state nat-pad) 'confirmed-empty))
+        (pad-belief-entry-last-cleared-frame nat-pad)
+        -9999)) ; physics: uninitialized frame sentinel
+  (define third-pad-cleared-f
+    (if (and third-pad (eq? (pad-belief-entry-state third-pad) 'confirmed-empty))
+        (pad-belief-entry-last-cleared-frame third-pad)
+        -9999)) ; physics: uninitialized frame sentinel
+  (define nat-pad-unscouted?
+    (and nat-pad (eq? (pad-belief-entry-state nat-pad) 'unscouted) #t))
+  (define third-pad-unscouted?
+    (and third-pad (eq? (pad-belief-entry-state third-pad) 'unscouted) #t))
+
+  (hash-set! ring-st 'frame frame)
+  (hash-set! ring-st 'enemy-race erace)
+  (hash-set! ring-st 'our-race our-race-obs)
   (hash-set! ring-st 'min-rate-per-min est-min-rate)
   (hash-set! ring-st 'gas-rate-per-min est-gas-rate)
   (hash-set! ring-st 'seen-workers seen-workers-cnt)
@@ -3119,9 +3528,36 @@
   (hash-set! ring-st 'believed-army-val-unweighted believed-army-val-unweighted)
   (hash-set! ring-st 'enemy-nat-pt (cons enemy-nat-x enemy-nat-y))
   (hash-set! ring-st 'known-bldg-counts (for/hasheq ([(k v) (in-hash known-bldg-counts-mut)]) (values k v)))
+  (hash-set! ring-st 'exact-gas-depleted exact-geyser-depleted)
+  (hash-set! ring-st 'any-geyser-vcont-obs? any-geyser-vcont-obs?)
+  (hash-set! ring-st 'obs-nat-start-frame obs-nat-start-frame)
+  (hash-set! ring-st 'obs-third-start-frame obs-third-start-frame)
+  (hash-set! ring-st 'bldg-earliest-start bldg-earliest-start-ht)
+  (hash-set! ring-st 'bldg-earliest-ready bldg-earliest-ready-ht)
+  (hash-set! ring-st 'active-unit-etas active-unit-etas-ht)
+  (hash-set! ring-st 'rush-dist-tiles rush-dist-tiles)
+  (hash-set! ring-st 'air-rush-dist-tiles air-rush-dist-tiles)
+  (hash-set! ring-st 'nat-pad-cleared-frame nat-pad-cleared-f)
+  (hash-set! ring-st 'third-pad-cleared-frame third-pad-cleared-f)
+  (hash-set! ring-st 'nat-pad-unscouted? nat-pad-unscouted?)
+  (hash-set! ring-st 'third-pad-unscouted? third-pad-unscouted?)
+  (hash-set! ring-st 'stale-ring-pad-cnt stale-ring-pads-now)
+  (hash-set! ring-st 'own-workers-lost cur-own-wk-lost)
+  (hash-set! ring-st 'own-army-val-lost cur-own-army-lost)
+  (hash-set! ring-st 'own-struct-val-lost cur-own-struct-lost)
+  (hash-set! ring-st 'own-loss-events pruned-own-loss-evs)
+  (hash-set! ring-st 'own-recent-60s-lost-val own-recent-60s-lost-val)
+  (hash-set! ring-st 'enemy-workers-killed eff-workers-killed)
+  (hash-set! ring-st 'enemy-army-val-killed cur-enemy-army-killed)
+  (hash-set! ring-st 'enemy-struct-val-destroyed cur-enemy-struct-dest)
+  (hash-set! ring-st 'enemy-kill-events pruned-enemy-kill-evs)
+  (hash-set! ring-st 'enemy-recent-60s-killed-val enemy-recent-60s-killed-val)
 
   (define ring-snapshot-ht
-    (hasheq 'ring-pads
+    (hasheq 'frame frame
+            'enemy-race erace
+            'our-race our-race-obs
+            'ring-pads
             (for/list ([rp (in-list cur-ring-pads)])
               (vector-immutable (vector-ref rp 0) (vector-ref rp 1)
                                 (vector-ref rp 2) (vector-ref rp 3)
@@ -3138,7 +3574,33 @@
             'owm-upgrades owm-upgrades-list
             'believed-army-val-unweighted believed-army-val-unweighted
             'enemy-nat-pt (cons enemy-nat-x enemy-nat-y)
-            'known-bldg-counts (for/hasheq ([(k v) (in-hash known-bldg-counts-mut)]) (values k v))))
+            'known-bldg-counts (for/hasheq ([(k v) (in-hash known-bldg-counts-mut)]) (values k v))
+            'destroyed-struct-min (hash-ref ring-st 'destroyed-struct-min 0)
+            'destroyed-struct-gas (hash-ref ring-st 'destroyed-struct-gas 0)
+            'exact-gas-depleted exact-geyser-depleted
+            'any-geyser-vcont-obs? any-geyser-vcont-obs?
+            'obs-nat-start-frame obs-nat-start-frame
+            'obs-third-start-frame obs-third-start-frame
+            'bldg-earliest-start bldg-earliest-start-ht
+            'bldg-earliest-ready bldg-earliest-ready-ht
+            'active-unit-etas active-unit-etas-ht
+            'rush-dist-tiles rush-dist-tiles
+            'air-rush-dist-tiles air-rush-dist-tiles
+            'nat-pad-cleared-frame nat-pad-cleared-f
+            'third-pad-cleared-frame third-pad-cleared-f
+            'nat-pad-unscouted? nat-pad-unscouted?
+            'third-pad-unscouted? third-pad-unscouted?
+            'stale-ring-pad-cnt stale-ring-pads-now
+            'own-workers-lost cur-own-wk-lost
+            'own-army-val-lost cur-own-army-lost
+            'own-struct-val-lost cur-own-struct-lost
+            'own-loss-events pruned-own-loss-evs
+            'own-recent-60s-lost-val own-recent-60s-lost-val
+            'enemy-workers-killed eff-workers-killed
+            'enemy-army-val-killed cur-enemy-army-killed
+            'enemy-struct-val-destroyed cur-enemy-struct-dest
+            'enemy-kill-events pruned-enemy-kill-evs
+            'enemy-recent-60s-killed-val enemy-recent-60s-killed-val))
   (hash-set! owm-summary-l86-ring-state-table summary ring-snapshot-ht)
   (set-opponent-world-model-last-summary! owm summary)
   summary)
@@ -4012,6 +4474,7 @@
        (hash-ref ring-st 'believed-army-val-unweighted 0)]
       [summary (opponent-world-summary-believed-total-army-value summary)]
       [else 0]))
+  (define causal-src (or summary owm))
   (hasheq 'frame eff-frame
           'confirmed-bases conf-bases
           'estimated-bases est-bases
@@ -4028,7 +4491,12 @@
           'units units-ht
           'unseen-min unseen-min
           'unseen-gas unseen-gas
-          'believed-army-val believed-army-val))
+          'believed-army-val believed-army-val
+          'causal-timing-residuals (owm-causal-timing-residuals causal-src #:frame eff-frame)
+          'forward-threat-etas (owm-forward-threat-etas causal-src #:frame eff-frame)
+          'timing-branch-posteriors (owm-timing-branch-posteriors causal-src #:frame eff-frame)
+          'observed-clade-shares (owm-observed-clade-shares causal-src #:frame eff-frame)
+          'bilateral-attrition (owm-bilateral-attrition causal-src #:frame eff-frame)))
 
 ;; =============================================================================
 ;; 7-Dimension Control-Signal Bridge (`owm-control-signals`)
@@ -5117,3 +5585,1067 @@
                 'siege-count siege-cnt
                 'widow-mine-count wm-cnt
                 'max-threat-range max-rng))))
+
+;; =============================================================================
+;; Relativistic Causal Timing-Residual, Forward Reachability, Timing-Branch
+;; Posteriors & Observed Clade Shares
+;; =============================================================================
+
+;; Undisturbed GM Pro optimal p25 start times `t*_min` (seconds, LotV 22.4 fps)
+;; calibrated across 548 GM Pro trajectories (`/tmp/w30_discovery/causal_timing_posteriors.json`).
+;; Returns `(values nat-opt-sec third-opt-sec tech1-opt-sec)`.
+(define (owm-optimal-start-timings enemy-race our-race)
+  (define mu-known?
+    (and (memq enemy-race '(Protoss Terran Zerg))
+         (memq our-race '(Protoss Terran Zerg))))
+  (cond
+    [mu-known?
+     (case enemy-race
+       [(Protoss)
+        (case our-race
+          [(Protoss) (values 117.7 348.4 89.1)] ; pro-data: PvP GM undisturbed p25 start times
+          [(Terran)  (values 88.2  244.9 85.5)] ; pro-data: PvT GM undisturbed p25 start times
+          [else      (values 84.6  241.9 94.7)])] ; pro-data: PvZ GM undisturbed p25 start times
+       [(Terran)
+        (case our-race
+          [(Protoss) (values 99.4  350.3 102.9)] ; pro-data: TvP GM undisturbed p25 start times
+          [(Terran)  (values 106.0 377.1 110.6)] ; pro-data: TvT GM undisturbed p25 start times
+          [else      (values 98.4  252.5 115.6)])] ; pro-data: TvZ GM undisturbed p25 start times
+       [else
+        (case our-race
+          [(Protoss) (values 47.6  157.5 154.9)] ; pro-data: ZvP GM undisturbed p25 start times
+          [(Terran)  (values 45.3  147.2 149.6)] ; pro-data: ZvT GM undisturbed p25 start times
+          [else      (values 46.5  153.6 162.6)])])] ; pro-data: ZvZ GM undisturbed p25 start times
+    [else
+     (case enemy-race
+       [(Protoss) (values 85.7 253.3 91.7)] ; pro-data: Protoss aggregate GM p25 start times
+       [(Zerg)    (values 46.3 154.0 154.9)] ; pro-data: Zerg aggregate GM p25 start times
+       [else      (values 98.8 277.6 110.9)])])) ; pro-data: Terran aggregate GM p25 start times
+
+(define (owm-hash-real ht k default-val)
+  (if (hash? ht)
+      (let ([v (hash-ref ht k #f)])
+        (if (and (real? v) (not (nan? v)) (not (infinite? v)))
+            (exact->inexact v)
+            default-val))
+      default-val))
+
+(define (owm-extract-belief-frame belief ring-st sum kw-frame)
+  (cond
+    [(and (real? kw-frame) (>= kw-frame 0)) (exact-round kw-frame)] ; physics: caller override frame
+    [sum (opponent-world-summary-frame sum)]
+    [(opponent-world-model? belief) (max 0 (opponent-world-model-last-frame belief))] ; physics: nonnegative frame
+    [(and (hash? ring-st) (exact-integer? (hash-ref ring-st 'frame #f)))
+     (max 0 (hash-ref ring-st 'frame))] ; physics: nonnegative ring frame
+    [(hash? belief)
+     (max 0 (exact-round (owm-hash-real belief 'frame 0.0)))] ; physics: nonnegative hash frame
+    [else 0])) ; physics: origin frame
+
+(define (owm-extract-belief-races belief ring-st sum our-race)
+  (define erace
+    (cond
+      [sum (opponent-world-summary-enemy-race sum)]
+      [(opponent-world-model? belief) (opponent-world-model-enemy-race belief)]
+      [(and (hash? ring-st) (symbol? (hash-ref ring-st 'enemy-race #f)))
+       (hash-ref ring-st 'enemy-race)]
+      [(and (hash? belief) (symbol? (hash-ref belief 'enemy-race #f)))
+       (hash-ref belief 'enemy-race)]
+      [else 'Unknown]))
+  (define eff-our
+    (cond
+      [(memq our-race '(Protoss Terran Zerg)) our-race]
+      [(and (hash? ring-st) (memq (hash-ref ring-st 'our-race #f) '(Protoss Terran Zerg)))
+       (hash-ref ring-st 'our-race)]
+      [(and (hash? belief) (memq (hash-ref belief 'our-race #f) '(Protoss Terran Zerg)))
+       (hash-ref belief 'our-race)]
+      [else #f]))
+  (values erace eff-our))
+
+;; Re-anchorable causal timing residuals from game start `s_0` shifted by verified
+;; enemy worker/structure combat losses `lost_resource_val / est_income_rate`.
+;; Returns `(hasheq 'nat-delay-sec ... 'third-delay-sec ... 'tech1-delay-sec ...
+;;                  'combat-reset-offset-sec ... 'exact-gas-depleted ...)`.
+(define (owm-causal-timing-residuals belief
+                                     #:our-race [our-race #f]
+                                     #:frame [kw-frame #f])
+  (if (not belief)
+      (hasheq 'nat-delay-sec 0.0 ; physics: zero delay without belief
+              'third-delay-sec 0.0 ; physics: zero delay without belief
+              'tech1-delay-sec 0.0 ; physics: zero delay without belief
+              'combat-reset-offset-sec 0.0 ; physics: zero combat shift without belief
+              'exact-gas-depleted 0.0) ; physics: zero gas depleted without belief
+      (let* ([ring-st (owm-resolve-ring-state belief)]
+             [sum (owm-resolve-summary belief)]
+             [eff-f (owm-extract-belief-frame belief ring-st sum kw-frame)]
+             [t-now (/ (exact->inexact eff-f) 22.4)]) ; physics: 22.4 Faster loops/sec
+        (define-values (erace eff-our) (owm-extract-belief-races belief ring-st sum our-race))
+        (define-values (nat-opt third-opt tech1-opt) (owm-optimal-start-timings erace eff-our))
+
+        ;; 1. Verified enemy worker + structure combat losses -> causal economic reset offset (sec)
+        (define wk-killed
+          (max 0.0
+               (cond
+                 [(owm-control-signals? belief)
+                  (exact->inexact (owm-control-signals-workers-killed belief))]
+                 [sum (exact->inexact (opponent-world-summary-workers-killed sum))]
+                 [(opponent-world-model? belief)
+                  (exact->inexact (opponent-world-model-workers-killed belief))]
+                 [(hash? belief) (owm-hash-real belief 'workers-killed 0.0)]
+                 [else 0.0])))
+        (define dest-struct-min
+          (cond
+            [(hash? ring-st) (exact->inexact (max 0 (hash-ref ring-st 'destroyed-struct-min 0)))]
+            [(hash? belief) (max 0.0 (owm-hash-real belief 'destroyed-struct-min 0.0))]
+            [else 0.0]))
+        (define dest-struct-gas
+          (cond
+            [(hash? ring-st) (exact->inexact (max 0 (hash-ref ring-st 'destroyed-struct-gas 0)))]
+            [(hash? belief) (max 0.0 (owm-hash-real belief 'destroyed-struct-gas 0.0))]
+            [else 0.0]))
+        (define extra-lost-val
+          (if (hash? belief) (max 0.0 (owm-hash-real belief 'lost-resource-val 0.0)) 0.0))
+        (define lost-econ-struct-val
+          (+ (* 50.0 wk-killed) ; physics: 50M SC2 worker mineral cost
+             dest-struct-min
+             (* 1.5 dest-struct-gas) ; physics: 1.5x vespene weight on destroyed structures
+             extra-lost-val))
+
+        (define min-rate-pm
+          (max 0.0
+               (cond
+                 [(owm-control-signals? belief)
+                  (exact->inexact (owm-control-signals-est-min-rate belief))]
+                 [sum (exact->inexact (owm-estimated-min-rate sum))]
+                 [(opponent-world-model? belief) (exact->inexact (owm-estimated-min-rate belief))]
+                 [(hash? belief) (owm-hash-real belief 'est-min-rate 0.0)]
+                 [else 0.0])))
+        (define gas-rate-pm
+          (max 0.0
+               (cond
+                 [(owm-control-signals? belief)
+                  (exact->inexact (owm-control-signals-est-gas-rate belief))]
+                 [sum (exact->inexact (owm-estimated-gas-rate sum))]
+                 [(opponent-world-model? belief) (exact->inexact (owm-estimated-gas-rate belief))]
+                 [(hash? belief) (owm-hash-real belief 'est-gas-rate 0.0)]
+                 [else 0.0])))
+        (define est-w
+          (max 8.0
+               (cond
+                 [(owm-control-signals? belief)
+                  (exact->inexact (owm-control-signals-estimated-workers belief))]
+                 [sum (exact->inexact (opponent-world-summary-estimated-workers sum))]
+                 [(hash? belief) (owm-hash-real belief 'est-workers 16.0)] ; pro-data: 1-base mineral saturation fallback
+                 [else 16.0]))) ; pro-data: 1-base mineral saturation fallback
+        (define est-income-sec
+          (max 6.0 ; physics: >= 6.0 res/sec minimum 1-base harvest floor
+               (if (> (+ min-rate-pm gas-rate-pm) 0.0)
+                   (/ (+ min-rate-pm (* 1.5 gas-rate-pm)) 60.0) ; physics: per-minute -> per-second weighted harvest
+                   (* 0.84 est-w)))) ; physics: 0.84 M/worker-sec LotV harvest rate
+        (define combat-reset-offset-sec
+          (min 150.0 (/ lost-econ-struct-val est-income-sec))) ; pro-data: <= 150.0s cap on single-reset offset
+
+        ;; 2. Exact Vespene Depletion (`sum(2250 - vespene_contents)`)
+        (define conf-g
+          (max 0
+               (cond
+                 [(owm-control-signals? belief) (owm-control-signals-confirmed-geysers belief)]
+                 [sum (opponent-world-summary-confirmed-geysers sum)]
+                 [(hash? belief)
+                  (exact-round (owm-hash-real belief 'confirmed-geysers
+                                              (owm-hash-real belief 'confirmed-gases 0.0)))]
+                 [else 0])))
+        (define cum-g
+          (max 0.0
+               (cond
+                 [(owm-control-signals? belief)
+                  (exact->inexact (owm-control-signals-cum-gas-mined belief))]
+                 [sum (exact->inexact (opponent-world-summary-cum-gas-mined sum))]
+                 [(hash? belief)
+                  (owm-hash-real belief 'cum-gas-mined (owm-hash-real belief 'cum-gas 0.0))]
+                 [else 0.0])))
+        (define exact-gas-depleted
+          (cond
+            [(and (hash? belief) (real? (hash-ref belief 'exact-gas-depleted #f)))
+             (max 0.0 (owm-hash-real belief 'exact-gas-depleted 0.0))]
+            [(and (hash? belief) (list? (hash-ref belief 'enemy-buildings #f)))
+             (for/fold ([acc 0.0]) ([b (in-list (hash-ref belief 'enemy-buildings))] #:when (hash? b))
+               (define bt (sc2-canonical-structure-sym (unit-type-sym b)))
+               (define vc (hash-ref b 'vespene-contents (hash-ref b 'vespene 0)))
+               (if (and (hash-has-key? GEYSER-BLDG-SYM-SET bt)
+                        (real? vc) (> vc 0.0) (<= vc 2250.0)) ; physics: 2250G standard LotV geyser capacity
+                   (+ acc (- 2250.0 (exact->inexact vc))) ; physics: exact extracted vespene
+                   acc))]
+            [(and (hash? ring-st) (hash-ref ring-st 'any-geyser-vcont-obs? #f))
+             (exact->inexact (max 0 (hash-ref ring-st 'exact-gas-depleted 0)))]
+            [(> conf-g 0) cum-g] ; physics: confirmed-geyser harvest integral when Snapshot omits vespene_contents
+            [else 0.0])) ; physics: zero confirmed gas depletion
+
+        ;; 3. Backward-conserved Natural, 3rd Base & Tech #1 delays relative to re-anchored optimal starts
+        (define conf-b
+          (max 1
+               (cond
+                 [(owm-control-signals? belief) (owm-control-signals-confirmed-bases belief)]
+                 [sum (opponent-world-summary-confirmed-bases sum)]
+                 [(hash? belief) (max 1 (exact-round (owm-hash-real belief 'confirmed-bases 1.0)))]
+                 [else 1])))
+        (define stopped?
+          (cond
+            [(owm-control-signals? belief)
+             (or (owm-control-signals-stopped-expanding? belief)
+                 (owm-control-signals-enemy-1base-double-gas? belief)
+                 (owm-control-signals-early-pool-latched? belief))]
+            [sum
+             (or (opponent-world-summary-stopped-expanding? sum)
+                 (owm-enemy-1base-double-gas? sum)
+                 (owm-early-pool-latched? sum))]
+            [(hash? belief) (and (hash-ref belief 'stopped-expanding? #f) #t)]
+            [else #f]))
+        (define proxy-fl
+          (cond
+            [(owm-control-signals? belief) (owm-control-signals-inferred-proxy-rush-floor belief)]
+            [(hash? belief) (owm-hash-real belief 'inferred-proxy-rush-floor 0.0)]
+            [else (owm-inferred-proxy-rush-floor belief)]))
+
+        (define obs-nat-sf (and (hash? ring-st) (hash-ref ring-st 'obs-nat-start-frame #f)))
+        (define nat-clear-f (if (hash? ring-st) (hash-ref ring-st 'nat-pad-cleared-frame -9999) -9999))
+        (define nat-unscouted? (and (hash? ring-st) (hash-ref ring-st 'nat-pad-unscouted? #f) #t))
+        (define nat-delay-sec
+          (cond
+            [(and (hash? belief) (real? (hash-ref belief 'nat-delay-sec #f)))
+             (max 0.0 (- (owm-hash-real belief 'nat-delay-sec 0.0) combat-reset-offset-sec))]
+            [(and (hash? belief) (real? (hash-ref belief 'nat-start-sec #f)))
+             (max 0.0 (- (owm-hash-real belief 'nat-start-sec 0.0) (+ nat-opt combat-reset-offset-sec)))]
+            [(exact-integer? obs-nat-sf)
+             (max 0.0 (- (/ (exact->inexact obs-nat-sf) 22.4) (+ nat-opt combat-reset-offset-sec)))] ; physics: 22.4 fps
+            [(>= conf-b 2) 0.0] ; physics: >= 2 bases without late start record has 0 delay
+            [(>= nat-clear-f 0)
+             (define eff-s (if stopped? t-now (/ (exact->inexact nat-clear-f) 22.4))) ; physics: empty pad lower bound
+             (max 0.0 (- eff-s (+ nat-opt combat-reset-offset-sec)))]
+            [(and nat-unscouted? (not stopped?) (< proxy-fl 0.45)) ; governor-param: 0.45 proxy suspicion gate
+             0.0] ; physics: unscouted natural pad cannot assert confirmed delay
+            [else
+             (max 0.0 (- t-now (+ nat-opt combat-reset-offset-sec)))]))
+
+        (define obs-third-sf (and (hash? ring-st) (hash-ref ring-st 'obs-third-start-frame #f)))
+        (define third-clear-f (if (hash? ring-st) (hash-ref ring-st 'third-pad-cleared-frame -9999) -9999))
+        (define third-unscouted? (and (hash? ring-st) (hash-ref ring-st 'third-pad-unscouted? #f) #t))
+        (define third-delay-sec
+          (cond
+            [(and (hash? belief) (real? (hash-ref belief 'third-delay-sec #f)))
+             (max 0.0 (- (owm-hash-real belief 'third-delay-sec 0.0) combat-reset-offset-sec))]
+            [(and (hash? belief) (real? (hash-ref belief 'third-start-sec #f)))
+             (max 0.0 (- (owm-hash-real belief 'third-start-sec 0.0) (+ third-opt combat-reset-offset-sec)))]
+            [(exact-integer? obs-third-sf)
+             (max 0.0 (- (/ (exact->inexact obs-third-sf) 22.4) (+ third-opt combat-reset-offset-sec)))] ; physics: 22.4 fps
+            [(>= conf-b 3) 0.0] ; physics: >= 3 bases without late start record has 0 delay
+            [(>= third-clear-f 0)
+             (define eff-s (if stopped? t-now (/ (exact->inexact third-clear-f) 22.4))) ; physics: empty 3rd pad lower bound
+             (max 0.0 (- eff-s (+ third-opt combat-reset-offset-sec)))]
+            [(and third-unscouted? (not stopped?))
+             0.0] ; physics: unscouted 3rd pad cannot assert confirmed delay
+            [else
+             (max 0.0 (- t-now (+ third-opt combat-reset-offset-sec)))]))
+
+        (define bldg-starts (and (hash? ring-st) (hash-ref ring-st 'bldg-earliest-start #f)))
+        (define bldg-counts
+          (cond
+            [(and (hash? ring-st) (hash? (hash-ref ring-st 'known-bldg-counts #f)))
+             (hash-ref ring-st 'known-bldg-counts)]
+            [sum (opponent-world-summary-known-bldg-counts sum)]
+            [(and (hash? belief) (hash? (hash-ref belief 'known-bldg-counts #f)))
+             (hash-ref belief 'known-bldg-counts)]
+            [else (hasheq)]))
+        (define obs-tech1-sf
+          (and (hash? bldg-starts)
+               (for/fold ([best #f])
+                         ([ts (in-list '(cybernetics-core factory roach-warren baneling-nest lair
+                                         twilight-council robotics-facility stargate starport))])
+                 (define sf (hash-ref bldg-starts ts #f))
+                 (if (and (exact-integer? sf) (or (not best) (< sf best))) sf best))))
+        (define any-tech1-implied?
+          (for/or ([ts (in-list '(cybernetics-core factory roach-warren baneling-nest lair
+                                  twilight-council robotics-facility stargate starport))])
+            (> (hash-ref bldg-counts ts 0) 0)))
+        (define scouted-main?
+          (cond
+            [(hash? belief) (and (hash-ref belief 'scouted-enemy-main? #f) #t)]
+            [else (owm-scouted-enemy-main? belief)]))
+        (define tech1-delay-sec
+          (cond
+            [(and (hash? belief) (real? (hash-ref belief 'tech1-delay-sec #f)))
+             (max 0.0 (- (owm-hash-real belief 'tech1-delay-sec 0.0) combat-reset-offset-sec))]
+            [(exact-integer? obs-tech1-sf)
+             (max 0.0 (- (/ (exact->inexact obs-tech1-sf) 22.4) (+ tech1-opt combat-reset-offset-sec)))] ; physics: 22.4 fps
+            [any-tech1-implied? 0.0]
+            [scouted-main?
+             (max 0.0 (- t-now (+ tech1-opt combat-reset-offset-sec)))]
+            [else 0.0]))
+
+        (hasheq 'nat-delay-sec nat-delay-sec
+                'third-delay-sec third-delay-sec
+                'tech1-delay-sec tech1-delay-sec
+                'combat-reset-offset-sec combat-reset-offset-sec
+                'exact-gas-depleted exact-gas-depleted))))
+
+;; Exact physical forward-reachability lower-bound ETAs (`tau_min` seconds from *now*)
+;; across `(cloak, air-harass, splash, capital-air, timing-push)` from observed buildings,
+;; remaining build progress, Tech-DAG prerequisites, `(unaccounted_M, unaccounted_G)`, and travel!
+(define (owm-forward-threat-etas belief
+                                 #:our-race [our-race #f]
+                                 #:frame [kw-frame #f]
+                                 #:rush-dist [kw-rush-dist #f])
+  (if (not belief)
+      (hasheq 'cloak-eta-sec 180.0 ; physics: neutral uninitialized forward horizon
+              'air-harass-eta-sec 150.0 ; physics: neutral uninitialized forward horizon
+              'splash-eta-sec 160.0 ; physics: neutral uninitialized forward horizon
+              'capital-air-eta-sec 240.0 ; physics: neutral uninitialized forward horizon
+              'timing-push-eta-sec 120.0) ; physics: neutral uninitialized forward horizon
+      (let* ([ring-st (owm-resolve-ring-state belief)]
+             [sum (owm-resolve-summary belief)]
+             [eff-f (owm-extract-belief-frame belief ring-st sum kw-frame)]
+             [t-now (/ (exact->inexact eff-f) 22.4)] ; physics: 22.4 Faster loops/sec
+             [res (owm-causal-timing-residuals belief #:our-race our-race #:frame eff-f)]
+             [reset-off (hash-ref res 'combat-reset-offset-sec 0.0)]
+             [gas-dep (hash-ref res 'exact-gas-depleted 0.0)])
+        (define-values (raw-erace _eff-our) (owm-extract-belief-races belief ring-st sum our-race))
+        (define erace (if (memq raw-erace '(Protoss Terran Zerg)) raw-erace 'Terran))
+
+        (define rush-d
+          (cond
+            [(and (real? kw-rush-dist) (> kw-rush-dist 0.0)) (exact->inexact kw-rush-dist)]
+            [(and (hash? belief) (real? (hash-ref belief 'rush-dist #f)))
+             (max 24.0 (owm-hash-real belief 'rush-dist 112.0))] ; physics: >= 24.0t rush distance
+            [(hash? ring-st) (max 24.0 (owm-hash-real ring-st 'rush-dist-tiles 112.0))] ; physics: >= 24.0t rush distance
+            [else 112.0])) ; pro-data: standard LotV 1v1 natural-to-natural distance
+        (define air-d
+          (cond
+            [(and (real? kw-rush-dist) (> kw-rush-dist 0.0)) (exact->inexact kw-rush-dist)]
+            [(and (hash? belief) (real? (hash-ref belief 'air-rush-dist #f)))
+             (max 24.0 (owm-hash-real belief 'air-rush-dist rush-d))] ; physics: >= 24.0t air distance
+            [(hash? ring-st) (max 24.0 (owm-hash-real ring-st 'air-rush-dist-tiles rush-d))] ; physics: >= 24.0t air distance
+            [else rush-d]))
+
+        ;; Merge observed building ready-times (sec) from `ring-st` or synthetic `hash` `'enemy-buildings`
+        (define bldg-ready-sec-ht
+          (let ([mut (make-hasheq)])
+            (when (and (hash? ring-st) (hash? (hash-ref ring-st 'bldg-earliest-ready #f)))
+              (for ([(ct rf) (in-hash (hash-ref ring-st 'bldg-earliest-ready))])
+                (hash-set! mut ct (/ (exact->inexact rf) 22.4)))) ; physics: 22.4 fps
+            (when (and (hash? belief) (list? (hash-ref belief 'enemy-buildings #f)))
+              (for ([b (in-list (hash-ref belief 'enemy-buildings))] #:when (hash? b))
+                (define ct (sc2-canonical-structure-sym (unit-type-sym b)))
+                (define bp (max 0.0 (min 1.0 (owm-hash-real b 'build-progress 1.0)))) ; physics: [0, 1] build progress
+                (define b-dur (/ (exact->inexact (structure-build-frames ct)) 22.4)) ; physics: LotV build sec
+                (define r-sec (+ t-now (* (- 1.0 bp) b-dur)))
+                (define prev (hash-ref mut ct #f))
+                (when (or (not prev) (< r-sec prev))
+                  (hash-set! mut ct r-sec))))
+            mut))
+        (define bldg-counts
+          (cond
+            [(and (hash? ring-st) (hash? (hash-ref ring-st 'known-bldg-counts #f)))
+             (hash-ref ring-st 'known-bldg-counts)]
+            [sum (opponent-world-summary-known-bldg-counts sum)]
+            [(and (hash? belief) (hash? (hash-ref belief 'known-bldg-counts #f)))
+             (hash-ref belief 'known-bldg-counts)]
+            [else (hasheq)]))
+
+        (define unacc-m
+          (max 0.0
+               (cond
+                 [(owm-control-signals? belief)
+                  (exact->inexact (owm-control-signals-unaccounted-minerals belief))]
+                 [sum (exact->inexact (opponent-world-summary-unaccounted-minerals sum))]
+                 [(hash? belief)
+                  (owm-hash-real belief 'unaccounted-minerals (owm-hash-real belief 'unseen-min 0.0))]
+                 [else 0.0])))
+        (define unacc-g
+          (max 0.0
+               (cond
+                 [(owm-control-signals? belief)
+                  (exact->inexact (owm-control-signals-unaccounted-gas belief))]
+                 [sum (exact->inexact (opponent-world-summary-unaccounted-gas sum))]
+                 [(hash? belief)
+                  (owm-hash-real belief 'unaccounted-gas (owm-hash-real belief 'unseen-gas 0.0))]
+                 [else 0.0])))
+        ;; Deduct already-known non-chain gas spend when falling back to raw `exact-gas-depleted`
+        (define known-sunk-g
+          (max 0.0
+               (cond
+                 [sum (exact->inexact (+ (opponent-world-summary-sunk-tech-gas sum)
+                                         (opponent-world-summary-destroyed-gas sum)))]
+                 [(hash? belief) (owm-hash-real belief 'sunk-tech-gas 0.0)]
+                 [else 0.0])))
+        (define avail-unseen-g
+          (max unacc-g (max 0.0 (- gas-dep known-sunk-g)))) ; physics: unspent extracted vespene available for unseen DAG
+
+        (define conf-g
+          (max 0
+               (cond
+                 [(owm-control-signals? belief)
+                  (max (owm-control-signals-confirmed-geysers belief)
+                       (owm-control-signals-estimated-geysers belief))]
+                 [sum (max (opponent-world-summary-confirmed-geysers sum)
+                           (owm-estimated-enemy-gases sum))]
+                 [(hash? belief)
+                  (exact-round (max (owm-hash-real belief 'confirmed-geysers 0.0)
+                                    (owm-hash-real belief 'estimated-gases (if (> gas-dep 0.0) 1.0 0.0))))]
+                 [else (if (> gas-dep 0.0) 1 0)])))
+        (define gas-rate-pm
+          (max 0.0
+               (cond
+                 [(owm-control-signals? belief)
+                  (exact->inexact (owm-control-signals-est-gas-rate belief))]
+                 [sum (exact->inexact (owm-estimated-gas-rate sum))]
+                 [(hash? belief) (owm-hash-real belief 'est-gas-rate 0.0)]
+                 [else 0.0])))
+        (define eff-gas-rate-sec
+          (cond
+            [(> gas-rate-pm 0.0) (max 2.2 (/ gas-rate-pm 60.0))] ; physics: >= 2.2 G/sec active geyser harvest
+            [(> conf-g 0) (* 2.61 (exact->inexact (min 4 conf-g)))] ; physics: 2.61 G/sec per saturated LotV geyser
+            [else 0.0])) ; physics: 0 G/sec with 0 geysers
+        (define min-rate-pm
+          (max 0.0
+               (cond
+                 [(owm-control-signals? belief)
+                  (exact->inexact (owm-control-signals-est-min-rate belief))]
+                 [sum (exact->inexact (owm-estimated-min-rate sum))]
+                 [(hash? belief) (owm-hash-real belief 'est-min-rate 0.0)]
+                 [else 0.0])))
+        (define eff-min-rate-sec
+          (if (> min-rate-pm 0.0) (/ min-rate-pm 60.0) 11.5)) ; physics: 11.5 M/sec 1-base harvest fallback
+
+        ;; Additional time from `t-now` required to harvest `deficit-g` additional Vespene
+        (define (gas-deficit-wait-sec deficit-g)
+          (if (<= deficit-g 0.0)
+              0.0 ; physics: zero wait when gas already harvested
+              (if (> eff-gas-rate-sec 0.1)
+                  (/ deficit-g eff-gas-rate-sec) ; physics: active geyser harvest duration
+                  (+ 20.98 (/ deficit-g 2.61))))) ; physics: 20.98s geyser build (470f) + 2.61 G/s harvest
+
+        ;; Evaluate exact physical arrival ETA from *now* along a sequential Tech-DAG chain:
+        ;; `steps` = list of `(list syms-list build-sec gas-cost)` starting from `anchor0-sec`.
+        ;; Observed or tech-implied structures have already paid their gas cost!
+        (define (eval-dag-chain-eta anchor0-sec steps unit-build-sec unit-gas travel-sec)
+          (define-values (chain-ready-sec unseen-bldg-gas)
+            (for/fold ([prev-r (+ anchor0-sec reset-off)]
+                       [u-gas 0.0])
+                      ([st (in-list steps)])
+              (define syms (car st))
+              (define dur-s (cadr st))
+              (define st-gas (caddr st))
+              (define obs-ready
+                (for/fold ([best #f]) ([s (in-list syms)])
+                  (define r1 (hash-ref bldg-ready-sec-ht s #f))
+                  (cond
+                    [(and r1 (or (not best) (< r1 best))) r1]
+                    [(and (not r1) (> (hash-ref bldg-counts s 0) 0))
+                     (define imp-r (min t-now (+ prev-r dur-s)))
+                     (if (or (not best) (< imp-r best)) imp-r best)]
+                    [else best])))
+              (if obs-ready
+                  (values obs-ready u-gas) ; physics: observed/implied structure already paid its cost
+                  (let* ([next-u-gas (+ u-gas st-gas)]
+                         [def-g (- next-u-gas avail-unseen-g)]
+                         [gas-rdy-sec
+                          (if (> def-g 0.0)
+                              (+ t-now (gas-deficit-wait-sec def-g)) ; physics: cannot start until gas deficit mined
+                              (max 0.0 (- t-now (/ (- avail-unseen-g next-u-gas)
+                                                   (max 2.61 eff-gas-rate-sec)))))] ; physics: earliest past gas threshold
+                         [earliest-st (max prev-r gas-rdy-sec)])
+                    (values (+ earliest-st dur-s) next-u-gas)))))
+          (define tot-unseen-gas (+ unseen-bldg-gas unit-gas))
+          (define u-def-g (- tot-unseen-gas avail-unseen-g))
+          (define u-gas-rdy-sec
+            (if (> u-def-g 0.0)
+                (+ t-now (gas-deficit-wait-sec u-def-g))
+                0.0))
+          (define u-start-sec (max chain-ready-sec u-gas-rdy-sec))
+          (max 0.0 (- (+ u-start-sec unit-build-sec travel-sec) t-now))) ; physics: nonnegative ETA from t-now
+
+        (define active-etas
+          (if (and (hash? ring-st) (hash? (hash-ref ring-st 'active-unit-etas #f)))
+              (hash-ref ring-st 'active-unit-etas)
+              (hasheq)))
+        (define (with-active k dag-eta)
+          (define a (hash-ref active-etas k #f))
+          (if (real? a) (min (exact->inexact a) dag-eta) dag-eta))
+
+        ;; Race-exact SC2 LotV Faster (`22.4 fps`) DAG shortest-path bounds
+        (define-values (dag-cloak dag-air dag-splash dag-cap)
+          (case erace
+            [(Protoss)
+             (define dt-eta
+               (eval-dag-chain-eta
+                38.0 ; pro-data: earliest Protoss Gateway start (~38s)
+                (list (list '(gateway warp-gate) 45.98 0.0) ; physics: 1030f Gateway (0G)
+                      (list '(cybernetics-core) 35.98 0.0) ; physics: 806f CyberCore (0G)
+                      (list '(twilight-council) 42.99 100.0) ; physics: 963f Twilight (100G)
+                      (list '(dark-shrine) 70.98 150.0)) ; physics: 1590f Dark Shrine (150G)
+                3.60 125.0 (/ rush-d 3.94))) ; physics: 3.6s Warp-In DT (125G) + 3.94 t/s walk
+             (define sg-air-eta
+               (eval-dag-chain-eta
+                38.0 ; pro-data: earliest Gateway start
+                (list (list '(gateway warp-gate) 45.98 0.0)
+                      (list '(cybernetics-core) 35.98 0.0)
+                      (list '(stargate) 42.99 150.0)) ; physics: 963f Stargate (150G)
+                37.0 150.0 (/ air-d 5.60))) ; physics: 37s Oracle (150G) + 5.60 t/s flight
+             (define col-eta
+               (eval-dag-chain-eta
+                38.0
+                (list (list '(gateway warp-gate) 45.98 0.0)
+                      (list '(cybernetics-core) 35.98 0.0)
+                      (list '(robotics-facility) 42.99 100.0) ; physics: Robo (100G)
+                      (list '(robotics-bay) 45.98 150.0)) ; physics: RoboBay (150G)
+                36.0 150.0 (/ rush-d 3.15))) ; physics: 36s Disruptor / 54s Colossus + 3.15 t/s walk
+             (define ht-eta
+               (eval-dag-chain-eta
+                38.0
+                (list (list '(gateway warp-gate) 45.98 0.0)
+                      (list '(cybernetics-core) 35.98 0.0)
+                      (list '(twilight-council) 42.99 100.0)
+                      (list '(templar-archive) 35.98 200.0)) ; physics: 806f Templar Archive (200G)
+                12.0 200.0 (/ rush-d 3.15))) ; physics: Archon merge (4s+8s, 2x100G+25G) + walk
+             (define cap-eta
+               (eval-dag-chain-eta
+                38.0
+                (list (list '(gateway warp-gate) 45.98 0.0)
+                      (list '(cybernetics-core) 35.98 0.0)
+                      (list '(stargate) 42.99 150.0)
+                      (list '(fleet-beacon) 45.98 200.0)) ; physics: Fleet Beacon (200G)
+                43.0 175.0 (/ air-d 3.15))) ; physics: 43s Tempest (175G) + 3.15 t/s flight
+             (values dt-eta sg-air-eta (min col-eta ht-eta) cap-eta)]
+
+            [(Zerg)
+             (define lurk-eta
+               (eval-dag-chain-eta
+                44.0 ; pro-data: earliest macro Pool start (~44s; observed early pool overrides via ready-ht)
+                (list (list '(spawning-pool) 45.98 0.0) ; physics: 1030f Spawning Pool
+                      (list '(lair hive) 57.01 100.0) ; physics: 1277f Lair (100G)
+                      (list '(hydralisk-den) 29.02 100.0) ; physics: 650f Hydra Den (100G)
+                      (list '(lurker-den lurker-den-mp) 57.01 150.0)) ; physics: 1277f Lurker Den (150G)
+                18.0 100.0 (/ rush-d 4.13))) ; physics: 18s Lurker morph (100G) + 4.13 t/s walk
+             (define muta-eta
+               (eval-dag-chain-eta
+                44.0
+                (list (list '(spawning-pool) 45.98 0.0)
+                      (list '(lair hive) 57.01 100.0)
+                      (list '(spire greater-spire) 45.98 200.0)) ; physics: Spire (200G)
+                24.0 100.0 (/ air-d 5.60))) ; physics: 24s Mutalisk (100G) + 5.60 t/s flight
+             (define bane-eta
+               (eval-dag-chain-eta
+                44.0
+                (list (list '(spawning-pool) 45.98 0.0)
+                      (list '(baneling-nest) 42.99 50.0)) ; physics: Baneling Nest (50G)
+                14.0 25.0 (/ rush-d 4.13))) ; physics: 14s Baneling morph (25G) + 4.13 t/s run
+             (define bl-eta
+               (eval-dag-chain-eta
+                44.0
+                (list (list '(spawning-pool) 45.98 0.0)
+                      (list '(lair hive) 57.01 100.0)
+                      (list '(infestation-pit) 45.98 100.0) ; physics: Infestation Pit (100G)
+                      (list '(hive) 70.98 150.0) ; physics: Hive (150G)
+                      (list '(greater-spire) 70.98 150.0)) ; physics: Greater Spire (150G; +Spire)
+                24.0 150.0 (/ air-d 1.97))) ; physics: 24s Brood Lord morph + 1.97 t/s flight
+             (values lurk-eta muta-eta (min bane-eta lurk-eta) bl-eta)]
+
+            [else ;; Terran
+             (define banshee-cloak-eta
+               (eval-dag-chain-eta
+                39.0 ; pro-data: earliest Terran Barracks start (~39s)
+                (list (list '(barracks) 45.98 0.0) ; physics: 1030f Barracks (0G)
+                      (list '(factory) 42.99 100.0) ; physics: 963f Factory (100G)
+                      (list '(starport) 42.99 100.0) ; physics: 963f Starport (100G)
+                      (list '(starport-techlab) 17.99 25.0)) ; physics: 403f TechLab (25G)
+                43.0 200.0 (/ air-d 3.85))) ; physics: 43s Banshee + Cloak (200G) + 3.85 t/s flight
+             (define ghost-cloak-eta
+               (eval-dag-chain-eta
+                39.0
+                (list (list '(barracks) 45.98 0.0)
+                      (list '(barracks-techlab) 17.99 25.0)
+                      (list '(ghost-academy) 35.98 50.0)) ; physics: 806f Ghost Academy (50G)
+                29.0 275.0 (/ rush-d 3.94))) ; physics: 29s Ghost (125G) + Cloak (150G) + walk
+             (define sp-air-eta
+               (eval-dag-chain-eta
+                39.0
+                (list (list '(barracks) 45.98 0.0)
+                      (list '(factory) 42.99 100.0)
+                      (list '(starport) 42.99 100.0))
+                30.0 100.0 (/ air-d 4.13))) ; physics: 30s Medivac/Viking/Liberator + flight
+             (define tank-eta
+               (eval-dag-chain-eta
+                39.0
+                (list (list '(barracks) 45.98 0.0)
+                      (list '(factory) 42.99 100.0)
+                      (list '(factory-techlab) 17.99 25.0))
+                32.0 125.0 (/ rush-d 3.15))) ; physics: 32s Siege Tank (125G) + 3.15 t/s march
+             (define bc-eta
+               (eval-dag-chain-eta
+                39.0
+                (list (list '(barracks) 45.98 0.0)
+                      (list '(factory) 42.99 100.0)
+                      (list '(starport) 42.99 100.0)
+                      (list '(starport-techlab) 17.99 25.0)
+                      (list '(fusion-core) 45.98 150.0)) ; physics: 1030f Fusion Core (150G)
+                64.0 300.0 0.0)) ; physics: 64s Battlecruiser (300G) + 0.0s Tactical Jump!
+             (values (min banshee-cloak-eta ghost-cloak-eta) sp-air-eta tank-eta bc-eta)]))
+
+        ;; Timing-push / proxy wave forward ETA
+        (define wr-active?
+          (and sum (opponent-world-summary-early-worker-rush-active? sum)))
+        (define proxy-fl
+          (cond
+            [(owm-control-signals? belief) (owm-control-signals-inferred-proxy-rush-floor belief)]
+            [(hash? belief) (owm-hash-real belief 'inferred-proxy-rush-floor 0.0)]
+            [else (owm-inferred-proxy-rush-floor belief)]))
+        (define nat-del (hash-ref res 'nat-delay-sec 0.0))
+        (define proxy-likely?
+          (or (>= proxy-fl 0.55) ; pro-data: latched proxy threshold
+              (and (>= nat-del 14.0) (< gas-dep 55.0)))) ; pro-data: late nat + gasless proxy signature
+        (define eff-push-dist (if proxy-likely? (* 0.35 rush-d) rush-d)) ; physics: proxy cuts travel to ~35% rush distance
+        (define min-def-wait
+          (/ (max 0.0 (- 200.0 unacc-m)) (max 6.0 eff-min-rate-sec))) ; physics: 200M wave funding wait
+        (define prim-prod-eta
+          (eval-dag-chain-eta
+           (case erace [(Protoss) 38.0] [(Zerg) 44.0] [else 39.0]) ; pro-data: earliest primary prod start
+           (list (list (case erace
+                         [(Protoss) '(gateway warp-gate)]
+                         [(Zerg) '(spawning-pool)]
+                         [else '(barracks)])
+                       45.98 0.0)) ; physics: 46.0s primary facility build
+           (+ 18.0 min-def-wait) ; physics: 18s combat unit cycle + mineral funding wait
+           0.0
+           (/ eff-push-dist 4.13))) ; physics: 4.13 t/s ground rush speed
+        (define push-eta
+          (if wr-active?
+              0.0 ; physics: active worker rush already at home
+              (with-active 'push prim-prod-eta)))
+
+        (hasheq 'cloak-eta-sec (with-active 'cloak dag-cloak)
+                'air-harass-eta-sec (with-active 'air-harass dag-air)
+                'splash-eta-sec (with-active 'splash dag-splash)
+                'capital-air-eta-sec (with-active 'capital-air dag-cap)
+                'timing-push-eta-sec push-eta))))
+
+;; Calibrated 5-way Boltzmann posterior over `'proxy-aggro`, `'hidden-tech-cloak`,
+;; `'two-base-timing`, `'hidden-expand`, and `'standard-macro` grounded in causal
+;; timing residuals, exact geyser depletion, and unaccounted `(M, G)` conservation.
+(define (owm-timing-branch-posteriors belief
+                                      #:our-race [our-race #f]
+                                      #:frame [kw-frame #f]
+                                      #:residuals [kw-residuals #f])
+  (if (not belief)
+      (hasheq 'proxy-aggro 0.06 ; pro-data: empirical neutral prior
+              'hidden-tech-cloak 0.14 ; pro-data: empirical neutral prior
+              'two-base-timing 0.28 ; pro-data: empirical neutral prior
+              'hidden-expand 0.18 ; pro-data: empirical neutral prior
+              'standard-macro 0.34) ; pro-data: empirical neutral prior
+      (let* ([ring-st (owm-resolve-ring-state belief)]
+             [sum (owm-resolve-summary belief)]
+             [res (if (hash? kw-residuals)
+                      kw-residuals
+                      (owm-causal-timing-residuals belief #:our-race our-race #:frame kw-frame))]
+             [nat-del (max 0.0 (owm-hash-real res 'nat-delay-sec 0.0))]
+             [third-del (max 0.0 (owm-hash-real res 'third-delay-sec 0.0))]
+             [gas-dep (max 0.0 (owm-hash-real res 'exact-gas-depleted 0.0))]
+             [unacc-m
+              (max 0.0
+                   (cond
+                     [(owm-control-signals? belief)
+                      (exact->inexact (owm-control-signals-unaccounted-minerals belief))]
+                     [sum (exact->inexact (opponent-world-summary-unaccounted-minerals sum))]
+                     [(hash? belief)
+                      (owm-hash-real belief 'unaccounted-minerals (owm-hash-real belief 'unseen-min 0.0))]
+                     [else 0.0]))]
+             [unacc-g
+              (max 0.0
+                   (cond
+                     [(owm-control-signals? belief)
+                      (exact->inexact (owm-control-signals-unaccounted-gas belief))]
+                     [sum (exact->inexact (opponent-world-summary-unaccounted-gas sum))]
+                     [(hash? belief)
+                      (owm-hash-real belief 'unaccounted-gas (owm-hash-real belief 'unseen-gas 0.0))]
+                     [else 0.0]))]
+             [conf-b
+              (max 1
+                   (cond
+                     [(owm-control-signals? belief) (owm-control-signals-confirmed-bases belief)]
+                     [sum (opponent-world-summary-confirmed-bases sum)]
+                     [(hash? belief) (max 1 (exact-round (owm-hash-real belief 'confirmed-bases 1.0)))]
+                     [else 1]))]
+             [happy-b
+              (max 1
+                   (cond
+                     [(owm-control-signals? belief) (owm-control-signals-happy-expected-bases belief)]
+                     [sum (opponent-world-summary-happy-expected-bases sum)]
+                     [(hash? belief) (max 1 (exact-round (owm-hash-real belief 'happy-expected-bases 1.0)))]
+                     [else 1]))]
+             [one-base-2gas?
+              (cond
+                [(owm-control-signals? belief) (owm-control-signals-enemy-1base-double-gas? belief)]
+                [sum (owm-enemy-1base-double-gas? sum)]
+                [(hash? belief) (and (hash-ref belief 'enemy-1base-double-gas? #f) #t)]
+                [else (owm-enemy-1base-double-gas? belief)])]
+             [proxy-fl
+              (cond
+                [(owm-control-signals? belief) (owm-control-signals-inferred-proxy-rush-floor belief)]
+                [(hash? belief) (owm-hash-real belief 'inferred-proxy-rush-floor 0.0)]
+                [else (owm-inferred-proxy-rush-floor belief)])]
+             [early-greed?
+              (cond
+                [(owm-control-signals? belief) (owm-control-signals-confirmed-early-greed? belief)]
+                [sum (opponent-world-summary-confirmed-early-greed? sum)]
+                [(hash? belief) (and (hash-ref belief 'confirmed-early-greed? #f) #t)]
+                [else #f])]
+             [exp-ambig?
+              (cond
+                [(owm-control-signals? belief) (owm-control-signals-unscouted-expansion-ambiguity? belief)]
+                [sum (opponent-world-summary-unscouted-expansion-ambiguity? sum)]
+                [(hash? belief) (and (hash-ref belief 'unscouted-expansion-ambiguity? #f) #t)]
+                [else #f])]
+             [stopped?
+              (cond
+                [(owm-control-signals? belief) (owm-control-signals-stopped-expanding? belief)]
+                [sum (opponent-world-summary-stopped-expanding? sum)]
+                [(hash? belief) (and (hash-ref belief 'stopped-expanding? #f) #t)]
+                [else #f])]
+             [bldg-counts
+              (cond
+                [(and (hash? ring-st) (hash? (hash-ref ring-st 'known-bldg-counts #f)))
+                 (hash-ref ring-st 'known-bldg-counts)]
+                [sum (opponent-world-summary-known-bldg-counts sum)]
+                [(and (hash? belief) (hash? (hash-ref belief 'known-bldg-counts #f)))
+                 (hash-ref belief 'known-bldg-counts)]
+                [else (hasheq)])]
+             [cloak-or-air-tech-seen?
+              (for/or ([bs (in-list '(dark-shrine ghost-academy starport-techlab lurker-den stargate spire))])
+                (> (hash-ref bldg-counts bs 0) 0))]
+             [stale-pads (if (hash? ring-st) (hash-ref ring-st 'stale-ring-pad-cnt 0) 0)]
+
+             ;; Smooth physical conservation features
+             [eff-gas (max gas-dep unacc-g)]
+             [gasless-fac (exp (- (/ eff-gas 45.0)))] ; pro-data: 45G gasless proxy decay scale
+             [high-gas-fac (- 1.0 (exp (- (/ (max 0.0 (- eff-gas 65.0)) 95.0))))] ; pro-data: 65G..160G hidden-tech gas ramp
+             [nat-late-n (tanh (/ nat-del 16.0))] ; pro-data: 16s late-natural residual scale
+             [third-late-n (tanh (/ third-del 32.0))] ; pro-data: 32s late-third residual scale
+             [unacc-tot (+ unacc-m (* 1.5 unacc-g))] ; physics: 1.5x vespene resource weighting
+             [unacc-surge-n (tanh (/ unacc-tot 550.0))] ; pro-data: 550 resource unaccounted surge scale
+
+             ;; 5-branch logits calibrated against 8,626 empirical checkpoint windows
+             [l-proxy
+              (+ -1.65 ; pro-data: baseline proxy prior logit
+                 (* 3.65 nat-late-n gasless-fac) ; pro-data: late nat + 0G mined -> proxy aggro spike
+                 (if (and (>= proxy-fl 0.70) (not one-base-2gas?) (< eff-gas 110.0))
+                     2.30 ; pro-data: remembered proxy structure / early-pool / worker-rush boost
+                     0.0)
+                 (if (and (>= conf-b 2) (< nat-del 8.0))
+                     -1.40 ; pro-data: on-time 2nd base refutes 1-base proxy aggro
+                     0.0))]
+             [l-hidden-tech
+              (+ -1.35 ; pro-data: baseline hidden-tech prior logit
+                 (* -1.25 gasless-fac) ; physics: vespene-free economy cannot fund cloak/air tech
+                 (* 3.70 nat-late-n high-gas-fac) ; pro-data: late nat + >=140G geyser depletion -> cloak/air tech spike
+                 (if one-base-2gas? 1.15 0.0) ; pro-data: 1-base double-gas log-odds boost
+                 (if (and cloak-or-air-tech-seen? (or (<= conf-b 1) (> nat-del 10.0)))
+                     1.35 ; pro-data: direct stealth/stargate/techlab tech confirmation
+                     0.0)
+                 (* 0.85 third-late-n (tanh (/ (max 0.0 (- unacc-g 160.0)) 200.0))))] ; pro-data: 2-base banked-gas tech switch
+             [l-two-base
+              (+ -0.95 ; pro-data: baseline 2-base timing prior logit
+                 (* 2.65 third-late-n (+ 0.45 (* 0.55 unacc-surge-n))) ; pro-data: on-time nat + late 3rd + army surge
+                 (if (and (>= conf-b 2) stopped?) 0.75 0.0) ; pro-data: confirmed stopped-expanding on 2 bases
+                 (* -0.75 nat-late-n))] ; physics: still delayed on 1st expansion reduces 2-base timing odds
+             [l-hidden-exp
+              (+ -1.45 ; pro-data: baseline hidden-expand prior logit
+                 (if early-greed? 2.25 0.0) ; pro-data: confirmed fast 3rd / low-army greed
+                 (if (and exp-ambig? (>= stale-pads 2)) 1.15 0.0) ; pro-data: unscouted outer pads ambiguity
+                 (if (and (>= nat-del 14.0) (>= unacc-m 380.0) (< eff-gas 75.0) (>= stale-pads 2))
+                     1.05 ; pro-data: missing natural + mineral sink + unscouted ring -> hidden ninja base
+                     0.0))]
+             [l-std
+              (+ 0.35 ; pro-data: standard macro baseline prior logit
+                 (* -2.25 nat-late-n) ; pro-data: late natural residual penalty
+                 (* -1.75 third-late-n) ; pro-data: late third residual penalty
+                 (if (and (>= conf-b happy-b) (not early-greed?) (< nat-del 8.0))
+                     0.45 ; pro-data: on-curve base count confirmation
+                     0.0))]
+             [m-max (max l-proxy l-hidden-tech l-two-base l-hidden-exp l-std)]
+             [w-proxy (exp (- l-proxy m-max))]
+             [w-htech (exp (- l-hidden-tech m-max))]
+             [w-2base (exp (- l-two-base m-max))]
+             [w-hexp  (exp (- l-hidden-exp m-max))]
+             [w-std   (exp (- l-std m-max))]
+             [w-tot   (+ w-proxy w-htech w-2base w-hexp w-std)])
+        (hasheq 'proxy-aggro (/ w-proxy w-tot)
+                'hidden-tech-cloak (/ w-htech w-tot)
+                'two-base-timing (/ w-2base w-tot)
+                'hidden-expand (/ w-hexp w-tot)
+                'standard-macro (/ w-std w-tot)))))
+
+(define ENEMY-CLADE-BIO-LIGHT-SET
+  (hasheq 'marine #t 'marauder #t 'reaper #t 'ghost #t
+          'zealot #t 'adept #t
+          'zergling #t 'zergling-burrowed #t 'hydralisk #t 'hydralisk-burrowed #t
+          'queen #t 'queen-burrowed #t 'dark-templar #t))
+
+(define ENEMY-CLADE-ARMORED-MECH-ROBO-SET
+  (hasheq 'hellion #t 'hellbat #t 'hellion-tank #t 'cyclone #t 'thor #t 'thor-ap #t 'viking-assault #t
+          'stalker #t 'sentry #t 'immortal #t
+          'roach #t 'roach-burrowed #t 'ravager #t 'ravager-burrowed #t
+          'ultralisk #t 'ultralisk-burrowed #t 'swarm-host #t 'swarm-host-mp #t 'swarm-host-burrowed #t))
+
+(define ENEMY-CLADE-SPLASH-SIEGE-SET
+  (hasheq 'siege-tank #t 'siege-tank-sieged #t 'widow-mine #t 'widow-mine-burrowed #t
+          'colossus #t 'disruptor #t 'disruptor-phased #t 'high-templar #t 'archon #t
+          'baneling #t 'baneling-burrowed #t
+          'lurker #t 'lurker-mp #t 'lurker-burrowed #t 'lurker-mp-burrowed #t
+          'infestor #t 'infestor-burrowed #t))
+
+(define ENEMY-CLADE-FLYER-HARASS-SET
+  (hasheq 'banshee #t 'viking #t 'viking-fighter #t 'liberator #t 'liberator-ag #t 'raven #t
+          'oracle #t 'phoenix #t 'void-ray #t 'voidray #t
+          'mutalisk #t 'corruptor #t 'viper #t))
+
+;; Grounded 5-clade combat value posterior (`'bio-light`, `'armored-mech-robo`,
+;; `'splash-siege`, `'flyer-harass`, `'capital-air`) summing strictly to `1.0`.
+;; Combines observed + fog-retained units, observed tech structures, and causal
+;; timing-branch posteriors while strictly zeroing phantom `'capital-air` when
+;; `0` capital air units/beacons exist and unseen gas cannot fund capital ships!
+(define (owm-observed-clade-shares belief
+                                   #:our-race [our-race #f]
+                                   #:frame [kw-frame #f])
+  (if (not belief)
+      (hasheq 'bio-light 0.45 ; pro-data: neutral prior clade share
+              'armored-mech-robo 0.28 ; pro-data: neutral prior clade share
+              'splash-siege 0.17 ; pro-data: neutral prior clade share
+              'flyer-harass 0.09 ; pro-data: neutral prior clade share
+              'capital-air 0.01) ; pro-data: minimal neutral capital-air prior
+      (let* ([ring-st (owm-resolve-ring-state belief)]
+             [sum (owm-resolve-summary belief)]
+             [cal-ht (owm-calibrated-unit-counts belief)]
+             [raw-ht
+              (cond
+                [sum (opponent-world-summary-known-unit-counts sum)]
+                [(hash? belief)
+                 (if (hash? (hash-ref belief 'units #f)) (hash-ref belief 'units) belief)]
+                [else (hasheq)])]
+             [bldg-ht
+              (cond
+                [(and (hash? ring-st) (hash? (hash-ref ring-st 'known-bldg-counts #f)))
+                 (hash-ref ring-st 'known-bldg-counts)]
+                [sum (opponent-world-summary-known-bldg-counts sum)]
+                [(and (hash? belief) (hash? (hash-ref belief 'known-bldg-counts #f)))
+                 (hash-ref belief 'known-bldg-counts)]
+                [(and (hash? belief) (hash? (hash-ref belief 'buildings #f)))
+                 (hash-ref belief 'buildings)]
+                [else (hasheq)])]
+             [unacc-g
+              (max 0.0
+                   (cond
+                     [(owm-control-signals? belief)
+                      (exact->inexact (owm-control-signals-unaccounted-gas belief))]
+                     [sum (exact->inexact (opponent-world-summary-unaccounted-gas sum))]
+                     [(hash? belief)
+                      (owm-hash-real belief 'unaccounted-gas (owm-hash-real belief 'unseen-gas 0.0))]
+                     [else 0.0]))]
+             [merged-syms
+              (remove-duplicates
+               (append (if (hash? cal-ht) (hash-keys cal-ht) '())
+                       (if (hash? raw-ht) (hash-keys raw-ht) '())))])
+
+        ;; 1. Accumulate observed + fog-retained combat unit value by clade
+        (define-values (v-bio v-mech v-splash v-flyer v-cap)
+          (for/fold ([vb 0.0] [vm 0.0] [vs 0.0] [vf 0.0] [vc 0.0])
+                    ([ut (in-list merged-syms)])
+            (cond
+              [(or (not (symbol? ut))
+                   (hash-has-key? WORKER-SYM-SET ut)
+                   (hash-has-key? FREE-SUMMON-SET ut)
+                   (hash-has-key? NONCOMBAT-UNIT-SET ut)
+                   (hash-has-key? TOWNHALL-SYM-SET ut)
+                   (hash-has-key? GEYSER-BLDG-SYM-SET ut))
+               (values vb vm vs vf vc)]
+              [else
+               (define c1 (if (hash? cal-ht) (hash-ref cal-ht ut 0) 0))
+               (define c2 (if (hash? raw-ht) (hash-ref raw-ht ut 0) 0))
+               (define cnt
+                 (exact->inexact
+                  (max 0
+                       (if (real? c1) (exact-round c1) 0)
+                       (if (real? c2) (exact-round c2) 0))))
+               (if (<= cnt 0.0)
+                   (values vb vm vs vf vc)
+                   (let ([uval (* cnt (max 50.0 (+ (exact->inexact (max 0 (sc2-min-cost ut)))
+                                                   (* 1.5 (exact->inexact (max 0 (sc2-gas-cost ut)))))))]) ; physics: 1.0*M + 1.5*G combat value
+                     (cond
+                       [(hash-has-key? ENEMY-CAPITAL-AIR-COMBAT-SET ut)
+                        (values vb vm vs vf (+ vc uval))]
+                       [(hash-has-key? ENEMY-CLADE-FLYER-HARASS-SET ut)
+                        (values vb vm vs (+ vf uval) vc)]
+                       [(hash-has-key? ENEMY-CLADE-SPLASH-SIEGE-SET ut)
+                        (values vb vm (+ vs uval) vf vc)]
+                       [(hash-has-key? ENEMY-CLADE-ARMORED-MECH-ROBO-SET ut)
+                        (values vb (+ vm uval) vs vf vc)]
+                       [(hash-has-key? ENEMY-CLADE-BIO-LIGHT-SET ut)
+                        (values (+ vb uval) vm vs vf vc)]
+                       [else
+                        (values (+ vb (* 0.5 uval)) (+ vm (* 0.5 uval)) vs vf vc)])))])))
+
+        (define obs-tot (+ v-bio v-mech v-splash v-flyer v-cap))
+        (define (has-any-bldg? syms)
+          (for/or ([s (in-list syms)]) (> (hash-ref bldg-ht s 0) 0)))
+        (define cap-tech-seen? (has-any-bldg? '(fusion-core fleet-beacon greater-spire)))
+        (define flyer-tech-seen? (has-any-bldg? '(stargate spire starport-techlab)))
+        (define splash-tech-seen?
+          (has-any-bldg? '(robotics-bay templar-archive factory-techlab baneling-nest lurker-den infestation-pit)))
+        (define mech-tech-seen?
+          (has-any-bldg? '(robotics-facility factory roach-warren armory ultralisk-cavern)))
+        (define bio-tech-seen?
+          (has-any-bldg? '(barracks gateway warp-gate spawning-pool hydralisk-den dark-shrine ghost-academy)))
+
+        ;; 2. Decaying causal timing-branch prior mass (fades smoothly as observed army mass grows)
+        (define br-post (owm-timing-branch-posteriors belief #:our-race our-race #:frame kw-frame))
+        (define p-proxy (hash-ref br-post 'proxy-aggro 0.06))
+        (define p-htech (hash-ref br-post 'hidden-tech-cloak 0.14))
+        (define prior-mass (* 220.0 (exp (- (/ obs-tot 850.0))))) ; governor-param: 220-val prior decaying over 850 observed val
+        (define bldg-decay (exp (- (/ obs-tot 2200.0)))) ; governor-param: structure pseudocount decay under large observed armies
+
+        (define w-bio
+          (+ v-bio
+             (if bio-tech-seen? (* 90.0 bldg-decay) 0.0) ; pro-data: primary bio/light structure evidence
+             (* prior-mass (+ (* 0.68 p-proxy) (* 0.28 p-htech) (* 0.44 (- 1.0 (+ p-proxy p-htech)))))))
+        (define w-mech
+          (+ v-mech
+             (if mech-tech-seen? (* 80.0 bldg-decay) 0.0) ; pro-data: mech/robo structure evidence
+             (* prior-mass (+ (* 0.22 p-proxy) (* 0.16 p-htech) (* 0.30 (- 1.0 (+ p-proxy p-htech)))))))
+        (define w-splash
+          (+ v-splash
+             (if splash-tech-seen? (* 110.0 bldg-decay) 0.0) ; pro-data: splash tech bay evidence
+             (* prior-mass (+ (* 0.06 p-proxy) (* 0.20 p-htech) (* 0.18 (- 1.0 (+ p-proxy p-htech)))))))
+        (define w-flyer
+          (+ v-flyer
+             (if flyer-tech-seen? (* 135.0 bldg-decay) 0.0) ; pro-data: Stargate/Spire/StarportTechLab evidence
+             (* prior-mass (+ (* 0.04 p-proxy) (* 0.36 p-htech) (* 0.08 (- 1.0 (+ p-proxy p-htech)))))))
+        ;; Capital air requires EITHER observed capital air units, observed capital tech beacon
+        ;; (`fusion-core`, `fleet-beacon`, `greater-spire`), OR >= 350G of genuinely unaccounted gas!
+        ;; Pure 6-Rax Bio-Tank (`0` StarportTechLab, `0` FusionCore, low unseen gas) stays at `0.0`!
+        (define w-cap
+          (+ v-cap
+             (if cap-tech-seen? 320.0 0.0) ; pro-data: scouted capital-ship beacon pseudocount
+             (if (and (not cap-tech-seen?) (<= v-cap 0.0) (>= unacc-g 350.0)) ; physics: >= 350G unseen gas minimum for beacon + capital ship
+                 (min 90.0 (* 0.15 (- unacc-g 350.0))) ; governor-param: bounded deep-fog banked-gas capital tail
+                 0.0)))
+        (define w-tot (max 1e-9 (+ w-bio w-mech w-splash w-flyer w-cap))) ; physics: positive denominator
+        (hasheq 'bio-light (/ w-bio w-tot)
+                'armored-mech-robo (/ w-mech w-tot)
+                'splash-siege (/ w-splash w-tot)
+                'flyer-harass (/ w-flyer w-tot)
+                'capital-air (/ w-cap w-tot)))))
+
+;; -----------------------------------------------------------------------------
+;; Bilateral Attrition & Permanent Lost-Resource Ledger (`owm-bilateral-attrition`)
+;; -----------------------------------------------------------------------------
+;; Returns cumulative + sliding 60.0s (`1344`-frame) permanent resource losses
+;; across workers, combat/support army, and structures for both sides (strictly
+;; excluding temporary/free summons), plus net trade differentials and the
+;; Laplace-smoothed 60s trade ratio.
+
+(define DEFAULT-BILATERAL-ATTRITION
+  (hasheq 'own-workers-lost 0
+          'own-army-val-lost 0
+          'own-struct-val-lost 0
+          'own-total-resources-lost 0
+          'own-recent-60s-lost-val 0
+          'enemy-workers-killed 0
+          'enemy-army-val-killed 0
+          'enemy-struct-val-destroyed 0
+          'enemy-total-resources-lost 0
+          'enemy-recent-60s-killed-val 0
+          'net-workers-killed-diff 0
+          'net-army-trade-diff 0
+          'net-resources-lost-diff 0
+          'rolling-60s-trade-ratio 1.0)) ; physics: 1.0 neutral trade parity
+
+(define (owm-nonneg-int ht k fallback)
+  (if (hash? ht)
+      (let ([v (hash-ref ht k fallback)])
+        (if (and (real? v) (not (nan? v)) (not (infinite? v)))
+            (max 0 (exact-round v))
+            fallback))
+      fallback))
+
+(define (owm-bilateral-attrition belief #:frame [kw-frame #f])
+  (if (not belief)
+      DEFAULT-BILATERAL-ATTRITION
+      (let* ([ring-st (owm-resolve-ring-state belief)]
+             [sum (owm-resolve-summary belief)]
+             [src-ht (cond [(hash? ring-st) ring-st]
+                           [(hash? belief) belief]
+                           [else #f])]
+             [step-f (if (hash? src-ht) (owm-nonneg-int src-ht 'frame 0) 0)]
+             [eff-f (owm-extract-belief-frame belief ring-st sum kw-frame)]
+             [own-wk (owm-nonneg-int src-ht 'own-workers-lost 0)]
+             [own-army (owm-nonneg-int src-ht 'own-army-val-lost 0)]
+             [own-struct (owm-nonneg-int src-ht 'own-struct-val-lost 0)]
+             [own-tot
+              (max (+ (* 50 own-wk) own-army own-struct) ; physics: 50M per lost friendly worker
+                   (owm-nonneg-int src-ht 'own-total-resources-lost 0))]
+             [enemy-wk
+              (max (owm-nonneg-int src-ht 'enemy-workers-killed 0)
+                   (cond
+                     [(owm-control-signals? belief) (owm-control-signals-workers-killed belief)]
+                     [sum (opponent-world-summary-workers-killed sum)]
+                     [(opponent-world-model? belief) (opponent-world-model-workers-killed belief)]
+                     [else 0]))]
+             [enemy-army (owm-nonneg-int src-ht 'enemy-army-val-killed 0)]
+             [enemy-struct (owm-nonneg-int src-ht 'enemy-struct-val-destroyed 0)]
+             [enemy-tot
+              (max (+ (* 50 enemy-wk) enemy-army enemy-struct) ; physics: 50M per killed enemy worker
+                   (owm-nonneg-int src-ht 'enemy-total-resources-lost 0))]
+             [recompute-60s?
+              (and (real? kw-frame)
+                   (not (= eff-f step-f))
+                   (hash? src-ht)
+                   (or (hash-has-key? src-ht 'own-loss-events)
+                       (hash-has-key? src-ht 'enemy-kill-events)))]
+             [own-60s
+              (if recompute-60s?
+                  (for/sum ([ev (in-list (hash-ref src-ht 'own-loss-events '()))]
+                            #:when (and (pair? ev)
+                                        (exact-integer? (car ev))
+                                        (exact-integer? (cdr ev))
+                                        (>= eff-f (car ev))
+                                        (<= (- eff-f (car ev)) 1344))) ; physics: 1344 frames = 60.0s Faster window
+                    (cdr ev))
+                  (owm-nonneg-int src-ht 'own-recent-60s-lost-val 0))]
+             [enemy-60s
+              (if recompute-60s?
+                  (for/sum ([ev (in-list (hash-ref src-ht 'enemy-kill-events '()))]
+                            #:when (and (pair? ev)
+                                        (exact-integer? (car ev))
+                                        (exact-integer? (cdr ev))
+                                        (>= eff-f (car ev))
+                                        (<= (- eff-f (car ev)) 1344))) ; physics: 1344 frames = 60.0s Faster window
+                    (cdr ev))
+                  (owm-nonneg-int src-ht 'enemy-recent-60s-killed-val 0))]
+             [net-wk-diff (- enemy-wk own-wk)]
+             [net-army-diff (- enemy-army own-army)]
+             [net-res-diff (- enemy-tot own-tot)]
+             [r60-ratio
+              (/ (+ (exact->inexact enemy-60s) 100.0) ; governor-param: 100.0 Laplace smoothing pseudocount
+                 (+ (exact->inexact own-60s) 100.0))]) ; governor-param: 100.0 Laplace smoothing pseudocount
+        (hasheq 'own-workers-lost own-wk
+                'own-army-val-lost own-army
+                'own-struct-val-lost own-struct
+                'own-total-resources-lost own-tot
+                'own-recent-60s-lost-val own-60s
+                'enemy-workers-killed enemy-wk
+                'enemy-army-val-killed enemy-army
+                'enemy-struct-val-destroyed enemy-struct
+                'enemy-total-resources-lost enemy-tot
+                'enemy-recent-60s-killed-val enemy-60s
+                'net-workers-killed-diff net-wk-diff
+                'net-army-trade-diff net-army-diff
+                'net-resources-lost-diff net-res-diff
+                'rolling-60s-trade-ratio r60-ratio))))
+

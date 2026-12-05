@@ -62,15 +62,55 @@
 (define (clamp-int v lo hi)
   (max lo (min hi v)))
 
-(define (single-facility-mineral-drain-sec family)
-  (case family
-    [(barracks)          3.80] ; physics: blended Marine/Marauder/Reactor per-Rax mineral burn/sec
-    [(factory)           4.80] ; physics: Siege Tank / Hellion / Mine mineral burn/sec
-    [(starport)          4.50] ; physics: Medivac / Viking / Liberator mineral burn/sec
-    [(gateway)           4.20] ; physics: Zealot / Stalker / Adept mineral burn/sec
-    [(robotics-facility) 6.20] ; physics: Immortal / Colossus / Disruptor mineral burn/sec
-    [(stargate)          5.60] ; physics: VoidRay / Tempest / Carrier / Oracle mineral burn/sec
-    [else                4.50]))
+(define INFRA-GAS-BANK-FLUSH-PIVOT   180.0) ; physics: > 180G Vespene bank flushes into tech facilities over 36s
+(define INFRA-LOW-GAS-DRAIN-FLOOR    0.85)  ; physics: < 0.85 G/s per-facility burn marks mineral-dominant Gate/Rax
+
+;; Returns `(values m-drain-sec g-drain-sec)` per facility on `family`, weighted by active `comp-mix`.
+(define (single-facility-drain-sec family comp-mix r-upgs)
+  (define default-mg
+    (case family
+      [(barracks)          (cons 3.80 0.30)] ; physics: blended Marine/Marauder/Reactor per-Rax M & G burn/sec
+      [(factory)           (cons 4.80 3.85)] ; physics: Siege Tank / Thor / Hellion per-Factory M & G burn/sec
+      [(starport)          (cons 4.50 4.35)] ; physics: Medivac / Viking / BC / Raven per-Starport M & G burn/sec
+      [(gateway)           (cons 4.20 1.35)] ; physics: Zealot / Stalker / Adept / HT per-Gate M & G burn/sec
+      [(robotics-facility) (cons 5.80 3.40)] ; physics: Immortal / Colossus / Disruptor per-Robo M & G burn/sec
+      [(stargate)          (cons 5.60 3.85)] ; physics: VoidRay / Tempest / Carrier / Phoenix per-Stargate M & G burn/sec
+      [else                (cons 4.50 0.0)]))
+  (if (or (not (hash? comp-mix)) (= (hash-count comp-mix) 0))
+      (values (car default-mg) (cdr default-mg))
+      (let-values ([(w-sum m-sum g-sum)
+                    (for/fold ([ws 0.0] [ms 0.0] [gs 0.0]) ([(u w) (in-hash comp-mix)])
+                      (define u-canon (if (eq? u 'viking) 'viking-fighter u))
+                      (define wt (if (real? w) (max 0.0 (exact->inexact w)) 0.0))
+                      (define node (lookup-sc2-tech-node u-canon))
+                      (cond
+                        [(<= wt 0.01) (values ws ms gs)]
+                        [(and (eq? family 'gateway) (eq? u-canon 'archon))
+                         ;; 1 Archon consumes 2x High Templar (100M / 300G) across ~32s Warp-Gate cycle
+                         (values (+ ws wt)
+                                 (+ ms (* wt (/ 100.0 32.0))) ; physics: 100M / 32s HT pair mineral burn
+                                 (+ gs (* wt (/ 300.0 32.0))))] ; physics: 300G / 32s HT pair Vespene burn
+                        [(and node (eq? (sc2-tech-node-producer-slot node) family))
+                         (define cyc-sec
+                           (if (and (eq? family 'gateway) (memq 'warp-gate-research r-upgs))
+                               23.0 ; physics: ~23s Warp Gate cooldown cycle
+                               (max 12.0 (/ (exact->inexact (sc2-tech-node-build-frames node))
+                                            SC2-FASTER-FPS))))
+                         (define rx-eligible?
+                           (memq u-canon '(marine reaper hellion widow-mine medivac viking-fighter liberator)))
+                         (define rx-mult (if rx-eligible? 1.55 1.0)) ; physics: Reactor-capable Terran throughput factor
+                         (define um (* rx-mult (/ (exact->inexact (sc2-tech-node-min-cost node)) cyc-sec)))
+                         (define ug (* rx-mult (/ (exact->inexact (sc2-tech-node-gas-cost node)) cyc-sec)))
+                         (values (+ ws wt) (+ ms (* wt um)) (+ gs (* wt ug)))]
+                        [else (values ws ms gs)]))])
+        (if (> w-sum 0.02)
+            (values (max 2.50 (/ m-sum w-sum))
+                    (max 0.0 (/ g-sum w-sum)))
+            (values (car default-mg) (cdr default-mg))))))
+
+(define (single-facility-mineral-drain-sec family [comp-mix #f] [r-upgs '()])
+  (define-values (m-d _g-d) (single-facility-drain-sec family comp-mix r-upgs))
+  m-d)
 
 ;; Computes Terran `desired-addons` hash and commits OR reserves missing addons at `'T1-core`
 ;; on bare facilities BEFORE Stage 6 unit filler can occupy them with naked units.
@@ -109,11 +149,15 @@
               (values (if req-tl? (+ tlt eff-t) tlt) (+ tt eff-t)))
             (values tlt tt))))
 
+    (define live-bio-sup
+      (+ (count-equivalent-units (macro-step-input-unit-counts input) 'marine)
+         (* 2 (count-equivalent-units (macro-step-input-unit-counts input) 'marauder))))
     (define need-bio-tl-upg?
       (and (eq? fac 'barracks)
            (or (not (or (memq 'stimpack r-upgs) (memq 'stimpack p-upgs)))
                (not (or (memq 'combat-shield r-upgs) (memq 'combat-shield p-upgs))))
-           (> (+ (ht-fl comp-mix 'marine 0.0) (ht-fl comp-mix 'marauder 0.0)) 0.20)))
+           (or (> (+ (ht-fl comp-mix 'marine 0.0) (ht-fl comp-mix 'marauder 0.0)) 0.20)
+               (>= live-bio-sup 8)))) ; physics: >= 8 standing Bio supply justifies TechLab #1 for Stim/Shield
     ;; Law C: Prefer `starport-reactor` on Starport #1 whenever `(medivac + viking)` weight
     ;; exceeds `(raven + banshee + battlecruiser)` so Bio/Tank armies never starve for Medivacs/Vikings!
     (define starport1-prefer-reactor?
@@ -351,12 +395,17 @@
                         'zerg-queen-target))
       (ledger-try-commit! ledger qreq)))
 
-  ;; 3. Steady-State Production Facility Throughput Scaling (`N*_F`) driven by `g_infra` & bank drain
+  ;; 3. Steady-State Production Facility Throughput Scaling (`N*_F`) driven by Dual Mineral & Vespene
+  ;;    Flow-to-Drain Stoichiometry (`#5175427` 9-Fac/9-Starport & `#5175397` 4-Robo fix!):
+  ;;    `N*_f <= min(MineralFlowCap_f, VespeneFlowCap_f)`. Mineral bank flush ONLY increases
+  ;;    `MineralFlowCap_f` and NEVER inflates `VespeneFlowCap_f`!
   (define goals (worker-expand-plan-goals we-plan))
   (define g-infra
     (if (goal-activations? goals) (goal-activations-infra goals) 0.50)) ; governor-param: default 0.50 infra activation
   (define r-m (resource-ledger-m-rate-sec ledger))
+  (define r-g (resource-ledger-g-rate-sec ledger))
   (define avail-m (exact->inexact (resource-ledger-avail-min ledger)))
+  (define avail-g (exact->inexact (resource-ledger-avail-gas ledger)))
   (define phys-w-def (max 0 (- (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE r-bases) workers)))
   (define m-worker-sec
     (* (/ 50.0 12.0) (min (exact->inexact r-bases) (/ (exact->inexact phys-w-def) 2.5))))
@@ -364,7 +413,11 @@
   (define bank-flush-sec
     (* flush-gain
        (/ (max 0.0 (- avail-m INFRA-BANK-FLUSH-PIVOT-MIN)) INFRA-BANK-FLUSH-WINDOW-SEC)))
+  (define g-bank-flush-sec
+    (* flush-gain
+       (/ (max 0.0 (- avail-g INFRA-GAS-BANK-FLUSH-PIVOT)) INFRA-BANK-FLUSH-WINDOW-SEC)))
   (define m-combat-avail (max 0.0 (+ (- r-m m-worker-sec) bank-flush-sec)))
+  (define g-combat-avail (max 0.5 (+ r-g g-bank-flush-sec))) ; physics: real Vespene inflow + Vespene bank flush only
 
   (when (and handoff-active? (not (eq? posture 'defend-worker-rush)))
     (case race
@@ -499,6 +552,19 @@
              [protoss-tech-heavy?    '(stargate robotics-facility gateway)]
              [else                   families]))
 
+         (define family-drains
+           (for/hasheq ([f (in-list families)])
+             (define-values (md gd) (single-facility-drain-sec f comp-mix r-upgs))
+             (values f (cons md gd))))
+         (define family-gas-weights
+           (for/hasheq ([f (in-list families)])
+             (define gd (cdr (hash-ref family-drains f (cons 4.5 0.0))))
+             (values f (* (family-comp-share f) gd))))
+         (define tot-gw
+           (max 1e-6 (for/fold ([s 0.0]) ([v (in-hash-values family-gas-weights)]) (+ s v))))
+         (define gas-starved-min-surplus?
+           (and (>= avail-m 450.0) (< avail-g INFRA-GAS-BANK-FLUSH-PIVOT))) ; physics: >= 450M post-expand bank while gas is unbanked (< 180G) routes mineral flush to Rax/Gates
+
          (for ([f (in-list ordered-families)])
            (define phi0 (/ (ht-fl family-min-weights f 0.0) tot-fw))
            (define comp-f-share (family-comp-share f))
@@ -508,7 +574,7 @@
              (cond
                [terran-mech-air-heavy?
                 (or surge-bank-flush?
-                    (and (>= avail-m 950.0) (< (resource-ledger-avail-gas ledger) 75)))] ; physics: >= 950M & < 75G gas-starved dump
+                    gas-starved-min-surplus?)] ; physics: gas-starved mineral surplus flushes into Barracks
                [protoss-tech-heavy?
                 (or surge-bank-flush?
                     (>= avail-m 900.0) ; physics: >= 900M overflow funds Warp-Gate buffer alongside Robo/Stargate
@@ -519,22 +585,41 @@
                [(and high-min-overflow? (memq f '(barracks gateway)) allow-prim-float-redirect?)
                 (max phi0
                      (cond
-                       [surge-bank-flush?   0.85] ; governor-param: 0.85 surge mineral sink
-                       [terran-mech-air-heavy? 0.40] ; governor-param: <= 0.40 Rax share under Mech/Air
+                       [(or surge-bank-flush? gas-starved-min-surplus?) 0.85] ; governor-param: 0.85 mineral-flush sink when gas-capped
+                       [terran-mech-air-heavy? 0.40] ; governor-param: <= 0.40 Rax share under Vespene-fed Mech/Air
                        [protoss-tech-heavy?    0.60] ; governor-param: <= 0.60 Gate share under Air/Robo
                        [else                0.75]))]
                [(and (memq f '(starport factory stargate robotics-facility)) (>= comp-f-share 0.25))
                 (max phi0 comp-f-share)]
                [else phi0]))
-           (define m-single (single-facility-mineral-drain-sec f))
-           (define raw-n
+           (define fd-pair (hash-ref family-drains f (cons 4.5 0.0)))
+           (define m-single (car fd-pair))
+           (define g-single (cdr fd-pair))
+           (define mineral-flow-cap
              (inexact->exact
               (ceiling (/ (* INFRA-THROUGHPUT-HEADROOM phi m-combat-avail) m-single))))
+           ;; Vespene Stoichiometry Ceiling (`VespeneFlowCap_f`): applies to Vespene-dependent tech
+           ;; facilities (`factory`, `starport`, `robotics-facility`, `stargate` when `g-single >= 0.85 G/s`).
+           ;; Mineral bank flush NEVER inflates `g-combat-avail` (`#5175427` 9-Starport & `#5175397` 4-Robo fix!).
+           (define psi-g
+             (max comp-f-share (/ (ht-fl family-gas-weights f 0.0) tot-gw)))
+           (define vespene-flow-cap
+             (if (and (memq f '(factory starport robotics-facility stargate))
+                      (>= g-single INFRA-LOW-GAS-DRAIN-FLOOR))
+                 (max (if (>= comp-f-share 0.08) 1 0) ; physics: >= 8% share unlocks 1st facility if >= 1 geyser active
+                      (inexact->exact
+                       (ceiling (/ (* INFRA-THROUGHPUT-HEADROOM psi-g g-combat-avail)
+                                   (max 0.01 g-single)))))
+                 99)) ; physics: mineral-dominant Barracks/Gateways/Hellion-Fac are unconstrained by Vespene
+           (define raw-n (min mineral-flow-cap vespene-flow-cap))
            (define f-max
              (cond
                [(eq? f 'barracks)
-                (if (and terran-mech-air-heavy? (< rax-share 0.25) (not surge-bank-flush?))
-                    (max 3 prim-backbone-floor) ; pro-data: cap Barracks at <= 3..4 when >= 75% Fac+Starport
+                (if (and terran-mech-air-heavy?
+                         (< rax-share 0.25)
+                         (not surge-bank-flush?)
+                         (not gas-starved-min-surplus?)) ; physics: lift 3-Rax cap when tech facilities hit Vespene ceiling at >= 900M
+                    (max 3 prim-backbone-floor) ; pro-data: cap Barracks at <= 3..4 when >= 75% Vespene-fed Fac+Starport
                     (max pro-prim-cap (* 4 r-bases)))]
                [(eq? f 'gateway)
                 (if (and protoss-tech-heavy? (< avail-m 1100.0) (not surge-bank-flush?))
@@ -614,9 +699,9 @@
                   [(> prim-backbone-floor 0) prim-backbone-floor]
                   [(> phi 0.10) 1] ; governor-param: > 0.10 comp share keeps >= 1 Gate/Rax pre-32w
                   [else 0])]
-               [else tech-fac-floor]))
+               [else (min tech-fac-floor vespene-flow-cap)]))
            (define max-prim-cap (if surge-bank-flush? 16 14)) ; pro-data: <= 14..16 max primary gates/rax
-           (define n-star (clamp-int raw-n f-min (min max-prim-cap f-max)))
+           (define n-star (clamp-int raw-n f-min (min max-prim-cap f-max vespene-flow-cap)))
            (define have-tot (count-equivalent-structures tot f))
            (define have-rdy (count-equivalent-structures rdy f))
            (define pend (max 0 (- have-tot have-rdy)))

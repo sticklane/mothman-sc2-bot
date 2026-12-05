@@ -3901,6 +3901,523 @@
   (check-true (orders-have-sym? (macro-step-output-orders out-p-grad) 'nexus)
               "w29-d8: 1-base Protoss graduation commits Natural Nexus at 420M before Probe top-off"))
 
+;; =============================================================================
+;; Suite 14: Wave 30 Unified Marginal Net-Value, Vespene Stoichiometry & Spike Hold
+;; =============================================================================
+(printf "[14/14] Verifying Wave 30 Marginal Net-Value, Vespene Stoichiometry, Observer Coverage, TC Stim ROI, & Spike Hold...\n")
+
+;; (w30-a) TvT vs 6-Rax Bio-Tank (`#5175427` 9-Fac/9-Starport & 52-tick BC deadlock fix):
+;;   - `6` bases, `1,200M` mineral bank, `35G` Vespene, `0` enemy BCs (`2` Starports for Medivacs, `0` Fusion Core)
+;;   - `0` Battlecruiser reservations (`w_fund(BC) << exp(-1.0)` & Bio-Tank clade grounding),
+;;   - Vespene Stoichiometry caps `Factory <= 3` and `Starport <= 2` (NEVER 9 Starports!),
+;;   - Surplus minerals flush into `Barracks` + `Marines` alongside `Siege Tanks` + `Medivacs`.
+(let ()
+  (define owm-tvt-biotank
+    (mk-owm-summary #:frame 14500 #:enemy-race 'Terran #:confirmed-bases 4
+                    #:confirmed-geysers 6 #:happy-bases 4 #:est-workers 64
+                    #:unaccounted-min 600 #:unaccounted-gas 350
+                    #:believed-army-sup 54 #:believed-army-val 3600 #:imminent-sup 26
+                    #:prod-cnt 9
+                    #:known-bldgs (hasheq 'barracks 6 'factory 2 'starport 2)
+                    #:known-units (hasheq 'marine 28 'marauder 6 'siege-tank 4 'medivac 4)))
+  (define st-tvt (make-macro-engine-state))
+  (define sim-bldgs
+    (make-hasheq '((orbital-command . 4) (planetary-fortress . 2) (supply-depot . 18)
+                   (refinery . 9) (barracks . 3) (barracks-techlab . 1) (barracks-reactor . 2)
+                   (factory . 2) (factory-techlab . 2) (starport . 1) (starport-reactor . 1)
+                   (starport-techlab . 0) (fusion-core . 1) (engineering-bay . 2) (armory . 1))))
+  (define sim-units
+    (make-hasheq '((scv . 68) (marine . 20) (marauder . 4) (siege-tank . 3) (medivac . 2))))
+  (define sim-upgs '(stimpack combat-shield concussive-shells
+                     terran-infantry-weapons-1 terran-infantry-armor-1
+                     terran-infantry-weapons-2 terran-infantry-armor-2
+                     terran-infantry-weapons-3 terran-infantry-armor-3
+                     terran-vehicle-weapons-1 terran-vehicle-and-ship-plating-1
+                     terran-vehicle-weapons-2 terran-vehicle-and-ship-plating-2
+                     terran-vehicle-weapons-3 terran-vehicle-and-ship-plating-3
+                     infernal-pre-igniter drilling-claws))
+
+  ;; Step 1 at exact `1,200M / 35G` bank: zero BC reservations, Marines flush open Barracks!
+  (define inp-step0
+    (mk-step-input #:frame 14500 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 1200 #:gas 35 #:supply-used 118 #:supply-cap 186
+                   #:mineral-harvesters 56 #:gas-harvesters 12
+                   #:ready-bldgs (for/hasheq ([(k v) (in-hash sim-bldgs)]) (values k v))
+                   #:open-slots (hasheq 'worker 56 'townhall-any 6
+                                        'barracks 7 'barracks-techlab 1 'barracks-reactor 6
+                                        'factory 2 'factory-techlab 2
+                                        'starport 2 'starport-reactor 2)
+                   #:units (for/hasheq ([(k v) (in-hash sim-units)]) (values k v))
+                   #:researched-upgrades sim-upgs
+                   #:owm owm-tvt-biotank))
+  (define dist-bt (build-believed-enemy-distribution inp-step0))
+  (check-true (< (hash-ref dist-bt 'battlecruiser 0.0) 0.1)
+              "w30-a1: 6-Rax + 2-Starport without Fusion Core seeds Bio-Tank belief (0 hallucinated BCs)")
+  (define out-bt0 (step-macro-engine! st-tvt inp-step0))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-bt0) 'battlecruiser)
+               "w30-a2: Funding-wait discount eliminates 300G Battlecruiser reservation at 35G")
+  (check-true (orders-have-sym? (macro-step-output-orders out-bt0) 'marine)
+              "w30-a3: 1,200M / 35G state flushes minerals into Marines immediately instead of freezing")
+
+  ;; Closed-loop 14-step tight-gas / high-mineral rollout: Factory <= 3, Starport <= 2, Barracks scales & produces Bio-Tank!
+  (define loop-min 1200)
+  (define loop-gas 35)
+  (for ([step-i (in-range 14)])
+    (define n-rax (hash-ref sim-bldgs 'barracks 0))
+    (define n-rax-tl (hash-ref sim-bldgs 'barracks-techlab 0))
+    (define n-rax-rx (hash-ref sim-bldgs 'barracks-reactor 0))
+    (define n-fac (hash-ref sim-bldgs 'factory 0))
+    (define n-fac-tl (hash-ref sim-bldgs 'factory-techlab 0))
+    (define n-sp (hash-ref sim-bldgs 'starport 0))
+    (define n-sp-rx (hash-ref sim-bldgs 'starport-reactor 0))
+    (define n-sp-tl (hash-ref sim-bldgs 'starport-techlab 0))
+    (define n-cc-bare (hash-ref sim-bldgs 'command-center 0))
+    (define out-i
+      (step-macro-engine!
+       st-tvt
+       (mk-step-input #:frame (+ 14500 (* 44 step-i)) #:race 'Terran #:enemy-race 'Terran
+                      #:minerals loop-min #:gas loop-gas #:supply-used 124 #:supply-cap 194
+                      #:mineral-harvesters 56 #:gas-harvesters 12
+                      #:ready-bldgs (for/hasheq ([(k v) (in-hash sim-bldgs)]) (values k v))
+                      #:open-slots (hasheq 'worker 56 'townhall-any (+ 6 n-cc-bare)
+                                           'townhall-bare n-cc-bare
+                                           'armory 0 'engineering-bay 0 'fusion-core 0
+                                           'barracks (+ n-rax n-rax-rx)
+                                           'barracks-techlab n-rax-tl
+                                           'barracks-reactor (* 2 n-rax-rx)
+                                           'barracks-bare (max 0 (- n-rax (+ n-rax-tl n-rax-rx)))
+                                           'factory n-fac 'factory-techlab n-fac-tl
+                                           'factory-techlab-research n-fac-tl
+                                           'factory-bare (max 0 (- n-fac n-fac-tl))
+                                           'starport (+ n-sp n-sp-rx)
+                                           'starport-reactor (* 2 n-sp-rx)
+                                           'starport-techlab n-sp-tl
+                                           'starport-bare (max 0 (- n-sp (+ n-sp-rx n-sp-tl))))
+                      #:units (for/hasheq ([(k v) (in-hash sim-units)]) (values k v))
+                      #:researched-upgrades sim-upgs
+                      #:owm owm-tvt-biotank)))
+    (check-false (reservations-have-sym? (macro-step-output-reservations out-i) 'battlecruiser)
+                 "w30-a4: Zero Battlecruiser reservations across tight-Vespene Bio-Tank rollout")
+    (for ([o (in-list (macro-step-output-orders out-i))])
+      (define os (macro-order-sym o))
+      (define oc (macro-order-count o))
+      (define nd (lookup-sc2-tech-node os))
+      (when nd
+        (set! loop-min (max 0 (- loop-min (* oc (sc2-tech-node-min-cost nd)))))
+        (set! loop-gas (max 0 (- loop-gas (* oc (sc2-tech-node-gas-cost nd))))))
+      (case (macro-order-kind o)
+        [(build expand addon) (hash-set! sim-bldgs os (+ (hash-ref sim-bldgs os 0) oc))]
+        [(morph-bldg)
+         (when (and (memq os '(orbital-command planetary-fortress))
+                    (> (hash-ref sim-bldgs 'command-center 0) 0))
+           (hash-set! sim-bldgs 'command-center (sub1 (hash-ref sim-bldgs 'command-center 0)))
+           (hash-set! sim-bldgs os (add1 (hash-ref sim-bldgs os 0))))]
+        [(train-batch morph-unit-batch) (hash-set! sim-units os (+ (hash-ref sim-units os 0) oc))]
+        [(research)
+         (unless (memq os sim-upgs)
+           (set! sim-upgs (cons os sim-upgs)))]
+        [else (void)]))
+    ;; High mineral inflow (+440M) with tight Vespene (+135G, capped <= 155G so BC 300G never banks)
+    (set! loop-min (min 1600 (+ loop-min 440)))
+    (set! loop-gas (min 155 (+ loop-gas 135))))
+  (check-true (<= (hash-ref sim-bldgs 'factory 0) 3)
+              (format "w30-a5: Vespene stoichiometry caps Factories <= 3 on tight gas (got ~a)"
+                      (hash-ref sim-bldgs 'factory 0)))
+  (check-true (<= (hash-ref sim-bldgs 'starport 0) 2)
+              (format "w30-a6: Vespene stoichiometry caps Starports <= 2 on tight gas (got ~a)"
+                      (hash-ref sim-bldgs 'starport 0)))
+  (check-true (>= (hash-ref sim-bldgs 'barracks 0) 5)
+              (format "w30-a7: Surplus 1,200M mineral bank flushes into >= 5 Barracks from 3-Rax start (got ~a)"
+                      (hash-ref sim-bldgs 'barracks 0)))
+  (check-true (and (> (hash-ref sim-units 'marine 0) 28)
+                   (> (hash-ref sim-units 'siege-tank 0) 3)
+                   (>= (hash-ref sim-units 'medivac 0) 2))
+              "w30-a8: Tight-gas rollout produces Marines + Siege Tanks + Medivacs continuously"))
+
+;; (w30-b) PvT vs Stim Bio (`#5175397` 0-Colossus/0-HT/4-Robo fix):
+;;   - `RoboticsBay` ready, `0` Colossi, `62` Probes -> trains `Colossus` (and `High Templar` when `TemplarArchive` ready)
+;;     BEFORE queuing Robo #3/#4 or siphoning gas into a 2nd T3 branch / ETL!
+(let ()
+  (define owm-stim-bio
+    (mk-owm-summary #:frame 9800 #:enemy-race 'Terran #:confirmed-bases 3
+                    #:confirmed-geysers 5 #:happy-bases 3 #:est-workers 56
+                    #:believed-army-sup 42 #:believed-army-val 2600 #:imminent-sup 20
+                    #:known-bldgs (hasheq 'barracks 5 'factory 1 'starport 1)
+                    #:known-units (hasheq 'marine 22 'marauder 6 'medivac 3)))
+  (define out-pvt-col
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 9800 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 560 #:gas 220 #:supply-used 98 #:supply-cap 134
+                    #:mineral-harvesters 50 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'nexus 3 'pylon 11 'assimilator 6
+                                          'warp-gate 6 'cybernetics-core 1 'twilight-council 1
+                                          'robotics-facility 2 'robotics-bay 1 'forge 1)
+                    #:open-slots (hasheq 'worker 50 'townhall-any 3 'warp-gate 6 'gateway 6
+                                         'robotics-facility 2 'robotics-bay 1 'forge 1)
+                    #:units (hasheq 'probe 62 'observer 1 'zealot 8 'stalker 8 'immortal 1)
+                    #:researched-upgrades '(warp-gate-research charge blink protoss-ground-weapons-1)
+                    #:owm owm-stim-bio)))
+  (define pvt-ords (macro-step-output-orders out-pvt-col))
+  (check-true (orders-have-sym? pvt-ords 'colossus)
+              "w30-b1: First-splash synergy trains Colossus #1 immediately when Robotics Bay is ready")
+  (check-false (orders-have-sym? pvt-ords 'robotics-facility)
+               "w30-b2: Infra scaler defers Robo #3/#4 behind Colossus #1 and Vespene stoichiometry")
+  (check-false (orders-have-sym? pvt-ords 'templar-archive)
+               "w30-b3: Holds 200G Templar Archive until ready Robotics Bay produces Splash #1")
+
+  ;; Even when minerals dip to `260M` (so Probe training drops avail-min to `210M < 300M`), reserves Colossus #1
+  ;; at `'T1-core` (`step6-min-headroom`) so Stalkers NEVER Zeno-drain its `210G`!
+  (define out-pvt-col-res
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 9820 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 260 #:gas 210 #:supply-used 98 #:supply-cap 134
+                    #:mineral-harvesters 50 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'nexus 3 'pylon 11 'assimilator 6
+                                          'warp-gate 6 'cybernetics-core 1 'twilight-council 1
+                                          'robotics-facility 2 'robotics-bay 1 'forge 1)
+                    #:open-slots (hasheq 'worker 50 'townhall-any 3 'warp-gate 6 'gateway 6
+                                         'robotics-facility 2 'robotics-bay 1 'forge 1)
+                    #:units (hasheq 'probe 62 'observer 1 'zealot 8 'stalker 8 'immortal 1)
+                    #:researched-upgrades '(warp-gate-research charge blink protoss-ground-weapons-1)
+                    #:owm owm-stim-bio)))
+  (check-true (reservations-have-sym? (macro-step-output-reservations out-pvt-col-res) 'colossus)
+              "w30-b3b: Reserves 300M/200G Colossus #1 at 210G so Stalkers never steal its gas")
+
+  ;; Also verify Templar Archive branch (`0` HT / `0` Archon at `200G`): clamps morph-parent batch to 1 affordable High Templar!
+  (define ht-pb
+    (bo-playbook 'pvt-ht-archon 'PvT 'Protoss "HT Archon" 'macro-3base "test"
+                 '() (bo-energy-hints '() #t 'immediate 0.0 'inject-first-then-creep) '()
+                 (bo-handoff-spec #t (hasheq 'zealot 0.40 'archon 0.40 'stalker 0.20)
+                                  '(twilight-council templar-archive)
+                                  '(warp-gate-research charge psi-storm) 66 0.0 5)
+                 #f))
+  (define out-pvt-ht
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 9800 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 350 #:gas 175 #:supply-used 94 #:supply-cap 130
+                    #:mineral-harvesters 50 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'nexus 3 'pylon 10 'assimilator 5
+                                          'warp-gate 6 'cybernetics-core 1
+                                          'twilight-council 1 'templar-archive 1)
+                    #:open-slots (hasheq 'worker 50 'townhall-any 3 'warp-gate 6 'gateway 6 'templar-archive 1)
+                    #:units (hasheq 'probe 62 'observer 1 'zealot 10 'stalker 6)
+                    #:researched-upgrades '(warp-gate-research charge psi-storm)
+                    #:owm owm-stim-bio
+                    #:override-playbook ht-pb)))
+  (check-true (orders-have-sym? (macro-step-output-orders out-pvt-ht) 'high-templar)
+              "w30-b4: Archon morph-parent feed clamps batch to affordable 1 High Templar at 175G")
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-pvt-ht) 'archon)
+               "w30-b5: Never places 0M/0G ghost reservation on Archon"))
+
+;; (w30-c) Diminishing Marginal Observer & Warp Prism Coverage (`#5175580` 12-Observer / 0-WP fix, ZERO integer caps!):
+;;   - `1`-front low-cloak state stops at `1..2` Observers in favor of Colossi/Immortals + Warp Prism;
+;;   - `4`-front high-cloak Ghost/Mine/DT split-map state with abundant gas/Robos scales naturally to `4+` Observers!
+(let ()
+  (define owm-1front-lowcloak
+    (mk-owm-summary #:frame 9600 #:enemy-race 'Terran #:confirmed-bases 2
+                    #:believed-army-sup 34 #:believed-army-val 2200
+                    #:known-bldgs (hasheq 'barracks 4 'factory 1 'starport 1)
+                    #:known-units (hasheq 'marine 16 'marauder 6 'siege-tank 2 'medivac 2)))
+  (define inp-1front
+    (mk-step-input #:frame 9600 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 960 #:gas 110 #:supply-used 96 #:supply-cap 134
+                   #:mineral-harvesters 48 #:gas-harvesters 10
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 11 'assimilator 6 'forge 2
+                                         'warp-gate 6 'cybernetics-core 1 'twilight-council 1
+                                         'robotics-facility 2 'robotics-bay 1)
+                   #:open-slots (hasheq 'worker 48 'townhall-any 3 'warp-gate 2 'gateway 2 'robotics-facility 2)
+                   #:units (hasheq 'probe 58 'observer 1 'zealot 8 'stalker 8 'immortal 2 'colossus 1 'warp-prism 0)
+                   #:researched-upgrades '(warp-gate-research charge blink extended-thermal-lance)
+                   #:owm owm-1front-lowcloak))
+  (check-true (< (compute-marginal-detector-net-value inp-1front #:n-det 1) 0.0)
+              "w30-c1: 1-front low-cloak state has negative marginal NetValue for 2nd Observer")
+  (define out-1front (step-macro-engine! (make-macro-engine-state) inp-1front))
+  (define ords-1f (macro-step-output-orders out-1front))
+  (check-false (orders-have-sym? ords-1f 'observer)
+               "w30-c2: 1-front low-cloak state does NOT train a 2nd Observer")
+  (check-true (or (orders-have-sym? ords-1f 'immortal)
+                  (orders-have-sym? ords-1f 'warp-prism))
+              "w30-c3: Open Robo trains Immortal + Warp Prism instead of redundant Observers")
+
+  ;; 4-front split-map Ghost / Widow Mine / DT high-cloak state on 5 bases with abundant gas & 4 Robos:
+  (define split-ally-units
+    (list (mk-fp-unit 101 'stalker 30.0 34.0)
+          (mk-fp-unit 102 'immortal 31.0 35.0)
+          (mk-fp-unit 103 'colossus 72.0 38.0)
+          (mk-fp-unit 104 'stalker 73.0 39.0)
+          (mk-fp-unit 105 'zealot 38.0 88.0)
+          (mk-fp-unit 106 'archon 96.0 92.0)))
+  (define split-ally-bldgs
+    (list (mk-fp-unit 201 'nexus 32.0 32.0)
+          (mk-fp-unit 202 'nexus 56.0 32.0)
+          (mk-fp-unit 203 'nexus 80.0 36.0)
+          (mk-fp-unit 204 'nexus 36.0 84.0)
+          (mk-fp-unit 205 'nexus 94.0 88.0)))
+  (define stealth-enemies
+    (list (mk-fp-unit 901 'ghost 78.0 48.0 #:cloak 1)
+          (mk-fp-unit 902 'widow-mine-burrowed 44.0 86.0 #:burrowed? #t)
+          (mk-fp-unit 903 'dark-templar 98.0 90.0 #:cloak 1)))
+  (define fp-4front
+    (build-frame-perception 16000 split-ally-units split-ally-bldgs stealth-enemies '()
+                            #:race 'Protoss #:minerals 1100 #:vespene 900 #:supply-used 156 #:supply-cap 200))
+  (define owm-4front-stealth
+    (mk-owm-summary #:frame 16000 #:enemy-race 'Terran #:confirmed-bases 4 #:req-det? #t
+                    #:believed-army-sup 64 #:believed-army-val 4200
+                    #:known-bldgs (hasheq 'ghost-academy 1 'starport-techlab 2)
+                    #:known-units (hasheq 'ghost 5 'widow-mine-burrowed 6 'banshee 3 'marauder 8)))
+  (define st-4f (make-macro-engine-state))
+  (define obs-cnt-4f 2)
+  (for ([k (in-range 3)])
+    (define inp-4f
+      (mk-step-input #:frame (+ 16000 (* 60 k)) #:race 'Protoss #:enemy-race 'Terran
+                     #:minerals 1100 #:gas 900 #:supply-used 156 #:supply-cap 200
+                     #:mineral-harvesters 56 #:gas-harvesters 20
+                     #:ready-bldgs (hasheq 'nexus 5 'pylon 18 'assimilator 8 'warp-gate 10
+                                           'cybernetics-core 1 'robotics-facility 4 'robotics-bay 1)
+                     #:open-slots (hasheq 'worker 56 'townhall-any 5 'warp-gate 10 'gateway 10 'robotics-facility 4)
+                     #:units (hasheq 'probe 74 'observer obs-cnt-4f 'stalker 14 'immortal 4 'colossus 3 'archon 3)
+                     #:researched-upgrades '(warp-gate-research charge blink extended-thermal-lance)
+                     #:perception fp-4front
+                     #:owm owm-4front-stealth))
+    (when (= k 0)
+      (check-true (>= (compute-active-spatial-fronts inp-4f) 3.5)
+                  "w30-c4: Split-map 4-prong army + 5 bases + heavy stealth yields >= 3.5 active fronts")
+      (check-true (> (compute-marginal-detector-net-value inp-4f #:n-det 3) 0.0)
+                  "w30-c5: 4-front stealth state has positive marginal NetValue for 4th+ Observer"))
+    (define out-4f (step-macro-engine! st-4f inp-4f))
+    (set! obs-cnt-4f (+ obs-cnt-4f (orders-count-for-sym (macro-step-output-orders out-4f) 'observer))))
+  (check-true (>= obs-cnt-4f 4)
+              (format "w30-c6: 4-front stealth state scales smoothly to >= 4 Observers without hardcoded cap (got ~a)"
+                      obs-cnt-4f)))
+
+;; (w30-d) TC Post-Reaper/Banshee Graduation with `18` Marines (`#5174561` missing Stim/Shield fix):
+;;   - `Stimpack` and `Combat Shield` achieve top affected-mass ROI and get researched immediately!
+(let ()
+  (define owm-tvz-mid
+    (mk-owm-summary #:frame 6400 #:enemy-race 'Zerg #:confirmed-bases 3
+                    #:believed-army-sup 28 #:believed-army-val 1800 #:imminent-sup 10
+                    #:known-units (hasheq 'zergling 20 'roach 6 'queen 3)))
+  (define tc-grad-pb
+    (bo-playbook 'tvz-reaper-banshee-grad 'TvZ 'Terran "Reaper Banshee Grad" 'cheese "test"
+                 '() (bo-energy-hints '() #f 'immediate 0.0 'inject-first-then-creep) '()
+                 (bo-handoff-spec #t (hasheq 'marine 0.45 'siege-tank 0.30 'medivac 0.15 'hellion 0.10)
+                                  '(factory starport) '() 44 210.0 3)
+                 (bo-cheese-meta 28 2 'none 0.0 0 '() (hasheq 'min-sec 150.0) 0 210.0 'TvZ-REAPER-FE-3CC-BIO-MINE)))
+
+  ;; 1) Reactor-locked 1-Rax post-graduation (`barracks = 1, barracks-reactor = 1, barracks-techlab = 0`, `28` SCVs < 34):
+  ;;    promotes 2nd `barracks` to unlock `barracks-techlab`!
+  (define inp-rx-locked
+    (mk-step-input #:frame 6400 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 300 #:gas 150 #:supply-used 54 #:supply-cap 78
+                   #:mineral-harvesters 22 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 6 'refinery 2
+                                         'barracks 1 'barracks-reactor 1
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-techlab 1)
+                   #:open-slots (hasheq 'worker 22 'townhall-any 2 'barracks 2 'barracks-reactor 2
+                                        'factory 1 'factory-techlab 1 'starport 1 'starport-techlab 1)
+                   #:units (hasheq 'scv 28 'marine 18 'hellion 4 'banshee 2)
+                   #:owm owm-tvz-mid
+                   #:override-playbook tc-grad-pb))
+  (define upg-scores-tc
+    (score-candidate-upgrades inp-rx-locked (hasheq 'marine 0.45 'siege-tank 0.30 'medivac 0.15 'hellion 0.10)
+                              #:m-rate-sec 22.0 #:g-rate-sec 5.6))
+  (check-true (> (hash-ref upg-scores-tc 'stimpack -999.0)
+                 (hash-ref upg-scores-tc 'combat-shield -999.0))
+              "w30-d1: Affected-mass ROI ranks Stimpack strictly above Combat Shield with 18 Marines")
+  (check-true (> (hash-ref upg-scores-tc 'combat-shield -999.0) 0.0)
+              "w30-d2: Combat Shield has positive affected-mass ROI on 18 standing Marines")
+  (define out-rx-locked (step-macro-engine! (make-macro-engine-state) inp-rx-locked))
+  (check-true (orders-have-sym? (macro-step-output-orders out-rx-locked) 'barracks)
+              "w30-d3: Reactor-locked 1-Rax at 28w promotes 2nd Barracks to unlock Stimpack TechLab")
+
+  ;; 2) With `barracks-techlab` ready (`30` SCVs < 34, `18` Marines): researches `stimpack` immediately, then `combat-shield`!
+  (define inp-stim-ready
+    (mk-step-input #:frame 6900 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 280 #:gas 160 #:supply-used 58 #:supply-cap 86
+                   #:mineral-harvesters 24 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 6 'refinery 2
+                                         'barracks 2 'barracks-reactor 1 'barracks-techlab 1
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-techlab 1)
+                   #:open-slots (hasheq 'worker 24 'townhall-any 2 'barracks 3 'barracks-reactor 2
+                                        'barracks-techlab 1 'barracks-techlab-research 1
+                                        'factory 1 'factory-techlab 1 'starport 1 'starport-techlab 1)
+                   #:units (hasheq 'scv 30 'marine 18 'siege-tank 1 'banshee 2)
+                   #:owm owm-tvz-mid
+                   #:override-playbook tc-grad-pb))
+  (define out-stim (step-macro-engine! (make-macro-engine-state) inp-stim-ready))
+  (check-true (orders-have-sym? (macro-step-output-orders out-stim) 'stimpack)
+              "w30-d4: TC post-graduation with 18 Marines researches Stimpack immediately even at 30 SCVs")
+
+  (define inp-shield-ready
+    (mk-step-input #:frame 8900 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 280 #:gas 160 #:supply-used 62 #:supply-cap 94
+                   #:mineral-harvesters 24 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 7 'refinery 2
+                                         'barracks 2 'barracks-reactor 1 'barracks-techlab 1
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-techlab 1)
+                   #:open-slots (hasheq 'worker 24 'townhall-any 2 'barracks 3 'barracks-reactor 2
+                                        'barracks-techlab 1 'barracks-techlab-research 1
+                                        'factory 1 'factory-techlab 1 'starport 1 'starport-techlab 1)
+                   #:units (hasheq 'scv 30 'marine 18 'siege-tank 2 'banshee 2)
+                   #:researched-upgrades '(stimpack)
+                   #:owm owm-tvz-mid
+                   #:override-playbook tc-grad-pb))
+  (define out-shield (step-macro-engine! (make-macro-engine-state) inp-shield-ready))
+  (check-true (orders-have-sym? (macro-step-output-orders out-shield) 'combat-shield)
+              "w30-d5: Immediately follows Stimpack with Combat Shield on 18 Marines"))
+
+;; (w30-e) Macro Pre-Spike Derivative Hold (`worker-and-expand-governor.rkt`):
+;;   - `Stimpack` at `88%` (`ETA = 10s <= 18s`, `0` home threat) holds posture at `'macro-expand`,
+;;     then transitions cleanly to `'counter-timing` once `Stimpack` hits `100%`!
+(let ()
+  (define owm-pushable
+    (mk-owm-summary #:frame 7600 #:enemy-race 'Zerg #:confirmed-bases 3
+                    #:believed-army-sup 20 #:believed-army-val 1200 #:imminent-sup 6
+                    #:known-units (hasheq 'roach 6 'zergling 8)))
+  (define inp-88pct
+    (mk-step-input #:frame 7600 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 300 #:gas 150 #:supply-used 92 #:supply-cap 118
+                   #:mineral-harvesters 38 #:gas-harvesters 8
+                   #:ready-bldgs (hasheq 'orbital-command 2 'command-center 1 'supply-depot 9 'refinery 3
+                                         'barracks 5 'barracks-techlab 1 'barracks-reactor 4
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1)
+                   #:units (hasheq 'scv 46 'marine 28 'marauder 4 'siege-tank 2 'medivac 2)
+                   #:pending-upgrades '(stimpack)
+                   #:in-progress-etas-sec (hasheq 'stimpack 10.0)
+                   #:owm owm-pushable))
+  (check-equal? (compute-imminent-power-spike-eta-sec inp-88pct) 10.0
+                "w30-e1: Stimpack at 88% (ETA=10s) reports exact 10.0s imminent spike ETA")
+  (define out-hold (step-macro-engine! (make-macro-engine-state) inp-88pct))
+  (check-equal? (macro-step-output-posture out-hold) 'macro-expand
+                "w30-e2: Pre-spike hold suppresses premature counter-timing push while Stimpack is 10s away")
+
+  (define inp-100pct
+    (mk-step-input #:frame 7824 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 300 #:gas 150 #:supply-used 92 #:supply-cap 118
+                   #:mineral-harvesters 38 #:gas-harvesters 8
+                   #:ready-bldgs (hasheq 'orbital-command 2 'command-center 1 'supply-depot 9 'refinery 3
+                                         'barracks 5 'barracks-techlab 1 'barracks-reactor 4
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1)
+                   #:units (hasheq 'scv 46 'marine 28 'marauder 4 'siege-tank 2 'medivac 2)
+                   #:researched-upgrades '(stimpack)
+                   #:owm owm-pushable))
+  (check-false (compute-imminent-power-spike-eta-sec inp-100pct)
+               "w30-e3: Completed Stimpack clears imminent pre-spike hold ETA")
+  (define out-commit (step-macro-engine! (make-macro-engine-state) inp-100pct))
+  (check-equal? (macro-step-output-posture out-commit) 'counter-timing
+                "w30-e4: Completed Stimpack with 1.35x+ army lead releases counter-timing push immediately"))
+
+;; (w30-f) Bilateral Attrition Macro Laws (`#347`):
+;;   1) Economic Lead Consolidation (`enemy-workers-killed - own-workers-lost >= 6`, `net-resources-lost-diff > 500`):
+;;      suppresses premature marginal `'counter-timing` push while boosting safe expansion + upgrades/tech!
+;;   2) Rolling Attrition Circuit-Breaker, Equalizer Pivot & Worker Replacement:
+;;      when bleeding `>= 750` in rolling 60s at `< 0.55x` trade ratio without home breach, halts `'counter-timing`,
+;;      boosts force-multiplier splash/counter-tech (`colossus`/`siege-tank`/`lurker`/`viper`), and prioritizes
+;;      worker replacement when `own-workers-lost >= 6`!
+(let ()
+  ;; 1) Economic Lead Consolidation: killed 11 enemy workers vs 2 own lost (+9 net), +950 net resources lost,
+  ;;    army at 1.25x parity (30 sup vs 24 enemy sup -> would normally enter counter-timing on workers-killed >= 8!)
+  (define owm-econ-lead
+    (mk-owm-summary #:frame 7400 #:enemy-race 'Terran #:confirmed-bases 3 #:workers-killed 11
+                    #:believed-army-sup 24 #:believed-army-val 1700 #:imminent-sup 8
+                    #:known-bldgs (hasheq 'barracks 4 'factory 1 'starport 1)
+                    #:known-units (hasheq 'marine 14 'marauder 4 'siege-tank 2)))
+  (define inp-econ-lead
+    (mk-step-input #:frame 7400 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 520 #:gas 180 #:supply-used 76 #:supply-cap 110
+                   #:mineral-harvesters 36 #:gas-harvesters 8
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 9 'assimilator 4
+                                         'warp-gate 5 'cybernetics-core 1 'robotics-facility 1 'forge 1)
+                   #:open-slots (hasheq 'worker 36 'townhall-any 3 'warp-gate 5 'gateway 5
+                                        'robotics-facility 1 'forge 1 'forge-research 1)
+                   #:units (hasheq 'probe 44 'zealot 6 'stalker 8 'immortal 1)
+                   #:researched-upgrades '(warp-gate-research)
+                   #:owm owm-econ-lead
+                   #:anchors-xy (hasheq 'bilateral-attrition
+                                        (hasheq 'own-workers-lost 2
+                                                'enemy-workers-killed 11
+                                                'own-total-resources-lost 350.0
+                                                'enemy-total-resources-lost 1300.0
+                                                'net-workers-killed-diff 9
+                                                'net-resources-lost-diff 950.0
+                                                'rolling-60s-trade-ratio 2.4))))
+  (define bilat-lead (extract-bilateral-attrition inp-econ-lead))
+  (check-equal? (hash-ref bilat-lead 'net-workers-killed-diff) 9
+                "w30-f1: extract-bilateral-attrition computes exact net-workers-killed-diff (+9)")
+  (define out-econ-lead (step-macro-engine! (make-macro-engine-state) inp-econ-lead))
+  (check-equal? (macro-step-output-posture out-econ-lead) 'macro-expand
+                "w30-f2: Economic Lead Consolidation holds macro-expand instead of coinflipping 1.25x dive")
+  (check-true (>= (macro-step-output-target-bases out-econ-lead) 4)
+              "w30-f3: Economic Lead Consolidation unlocks safe 4th-base expansion ahead of crippled opponent")
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-econ-lead) 'nexus)
+                  (orders-have-sym? (macro-step-output-orders out-econ-lead) 'protoss-ground-weapons-1)
+                  (orders-have-sym? (macro-step-output-orders out-econ-lead) 'robotics-bay))
+              "w30-f4: Economic Lead Consolidation invests bank into expansion, +1 upgrade, or splash tech")
+
+  ;; 2) Rolling Attrition Circuit-Breaker + Equalizer Splash Pivot (`own-recent-60s-lost-val = 1150`, `ratio = 0.25`)
+  (define e-dist-pvt (hasheq 'marine 18.0 'marauder 6.0 'medivac 2.0))
+  (define inp-no-bleed
+    (mk-step-input #:frame 8600 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 420 #:gas 240 #:supply-used 88 #:supply-cap 120
+                   #:mineral-harvesters 36 #:gas-harvesters 8
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 10 'assimilator 4
+                                         'warp-gate 5 'cybernetics-core 1 'robotics-facility 1 'robotics-bay 1)
+                   #:units (hasheq 'probe 44 'stalker 10 'zealot 6)
+                   #:researched-upgrades '(warp-gate-research)))
+  (define inp-bleed
+    (mk-step-input #:frame 8600 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 420 #:gas 240 #:supply-used 88 #:supply-cap 120
+                   #:mineral-harvesters 36 #:gas-harvesters 8
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 10 'assimilator 4
+                                         'warp-gate 5 'cybernetics-core 1 'robotics-facility 1 'robotics-bay 1)
+                   #:units (hasheq 'probe 44 'stalker 10 'zealot 6)
+                   #:researched-upgrades '(warp-gate-research)
+                   #:anchors-xy (hasheq 'bilateral-attrition
+                                        (hasheq 'own-workers-lost 3
+                                                'enemy-workers-killed 1
+                                                'own-recent-60s-lost-val 1150.0
+                                                'enemy-recent-60s-killed-val 250.0
+                                                'rolling-60s-trade-ratio 0.25))))
+  (define sc-base (score-candidate-combat-units inp-no-bleed e-dist-pvt #:m-rate-sec 34.0 #:g-rate-sec 7.5))
+  (define sc-bleed (score-candidate-combat-units inp-bleed e-dist-pvt #:m-rate-sec 34.0 #:g-rate-sec 7.5))
+  (check-true (> (hash-ref sc-bleed 'colossus -999.0)
+                 (hash-ref sc-base 'colossus -999.0))
+              "w30-f5: Rolling 60s heavy bleed boosts equalizer splash score (Colossus)")
+  (check-true (> (hash-ref sc-bleed 'high-templar -999.0)
+                 (hash-ref sc-base 'high-templar -999.0))
+              "w30-f6: Rolling 60s heavy bleed boosts equalizer caster score (High Templar)")
+
+  ;; Verify circuit-breaker suppresses counter-timing even with 1.40x supply lead while bleeding at 0.25x,
+  ;; AND Zerg worker replacement boosts Drone recovery after losing 9 Drones while home is safe!
+  (define owm-zerg-bleed
+    (mk-owm-summary #:frame 7200 #:enemy-race 'Protoss #:confirmed-bases 2
+                    #:believed-army-sup 26 #:believed-army-val 1800 #:imminent-sup 6
+                    #:known-units (hasheq 'stalker 8 'zealot 6)))
+  (define inp-zerg-bleed
+    (mk-step-input #:frame 7200 #:race 'Zerg #:enemy-race 'Protoss
+                   #:minerals 350 #:gas 150 #:supply-used 68 #:supply-cap 92
+                   #:mineral-harvesters 22 #:gas-harvesters 6 #:larva-count 5
+                   #:ready-bldgs (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'roach-warren 1
+                                         'hydralisk-den 1 'extractor 2)
+                   #:open-slots (hasheq 'worker 22 'townhall-any 3 'larva 5)
+                   #:units (hasheq 'drone 28 'queen 3 'roach 10 'hydralisk 8)
+                   #:researched-upgrades '(zergling-movementspeed glial-reconstitution)
+                   #:owm owm-zerg-bleed
+                   #:anchors-xy (hasheq 'bilateral-attrition
+                                        (hasheq 'own-workers-lost 9
+                                                'enemy-workers-killed 1
+                                                'own-recent-60s-lost-val 1050.0
+                                                'enemy-recent-60s-killed-val 200.0
+                                                'rolling-60s-trade-ratio 0.23))))
+  (define out-zerg-bleed (step-macro-engine! (make-macro-engine-state) inp-zerg-bleed))
+  (check-equal? (macro-step-output-posture out-zerg-bleed) 'macro-expand
+                "w30-f7: Rolling Attrition Circuit-Breaker suppresses counter-timing push during 0.23x bleed")
+  (check-true (>= (orders-count-for-sym (macro-step-output-orders out-zerg-bleed) 'drone) 3)
+              "w30-f8: Losing 9 Drones while home is safe boosts Zerg Drone replacement (>= 3 of 5 Larvae)"))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))

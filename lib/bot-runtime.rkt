@@ -61,6 +61,7 @@
                   select-cheese-build-spec
                   cheese-followup-plan)
          (prefix-in bo-schema: "../builds/schema.rkt")
+         (only-in "../builds/evaluator.rkt" opening-viability)
          (prefix-in builds: (only-in "../builds/registry.rkt"
                                      lookup-default-playbook
                                      lookup-playbook-by-id
@@ -902,10 +903,36 @@
      (hash-set! cst 'prev-wounded-enemy-wids next-wounded-ew)
      (define owm-sync (rt-opponent-world-model rt))
      (define owm-sum-sync (and owm-sync (opponent-world-model-last-summary owm-sync)))
+     (define owm-attr-sync
+       (cond
+         [(hash? (hash-ref obs 'bilateral-attrition #f))
+          (hash-ref obs 'bilateral-attrition)]
+         [(and owm-sync (>= (opponent-world-model-last-frame owm-sync) 0)) ; physics: >=0 initialized OWM frame
+          (owm-bilateral-attrition owm-sync #:frame frame)]
+         [else (hasheq)]))
      (define enemy-workers-killed
-       (max (safe-nonneg-int (hash-ref obs 'enemy-workers-killed 0) 0)
-            (if owm-sum-sync (opponent-world-summary-workers-killed owm-sum-sync) 0)
-            (hash-ref cst 'enemy-workers-killed-est 0)))
+       (max (safe-nonneg-int (hash-ref obs 'enemy-workers-killed 0) 0) ; physics: 0 floor
+            (safe-nonneg-int (hash-ref owm-attr-sync 'enemy-workers-killed 0) 0) ; physics: 0 floor
+            (if owm-sum-sync (opponent-world-summary-workers-killed owm-sum-sync) 0) ; physics: 0 floor
+            (hash-ref cst 'enemy-workers-killed-est 0))) ; physics: 0 floor
+     (define own-workers-lost-sync
+       (max (safe-nonneg-int (hash-ref obs 'own-workers-lost 0) 0) ; physics: 0 floor
+            (safe-nonneg-int (hash-ref owm-attr-sync 'own-workers-lost 0) 0))) ; physics: 0 floor
+     (define own-res-lost-sync
+       (max (safe-nonneg-int (hash-ref obs 'own-total-resources-lost 0) 0) ; physics: 0 floor
+            (safe-nonneg-int (hash-ref owm-attr-sync 'own-total-resources-lost 0) 0))) ; physics: 0 floor
+     (define enemy-res-lost-sync
+       (max (safe-nonneg-int (hash-ref obs 'enemy-total-resources-lost 0) 0) ; physics: 0 floor
+            (safe-nonneg-int (hash-ref owm-attr-sync 'enemy-total-resources-lost 0) 0) ; physics: 0 floor
+            (* 50 enemy-workers-killed))) ; physics: 50M per killed enemy worker
+     (define net-wk-diff-sync (- enemy-workers-killed own-workers-lost-sync))
+     (define net-res-diff-sync
+       (let ([ov (hash-ref obs 'net-resources-lost-diff #f)])
+         (if (real? ov)
+             (exact->inexact ov)
+             (exact->inexact (- enemy-res-lost-sync own-res-lost-sync)))))
+     (define r60-ratio-sync
+       (exact->inexact (safe-finite-real (hash-ref owm-attr-sync 'rolling-60s-trade-ratio 1.0) 1.0))) ; physics: 1.0 neutral trade ratio
      (define (combat-list-value us)
        (for/fold ([v 0.0]) ([u (in-list us)] #:when (hash? u))
          (define ut (fast-canonical-unit-sym (unit-type-sym u)))
@@ -931,13 +958,15 @@
        (and (hash? fplan)
             committed-now?
             (fl>= elapsed-sec edge-sec)
-            (fl>= post-commit-sec 30.0)
+            (fl>= post-commit-sec 30.0) ; pro-data: >=30.0s post-commit execution window
             (not prism-wave-bank?)
-            (or (>= enemy-workers-killed 5)
-                (and (fl> my-army-val 0.0)
-                     (fl> my-army-val (fl* 1.35 (flmax 150.0 enemy-army-val))))
-                (and (fl>= elapsed-sec 255.0) (<= enemy-confirmed-bases 1))
-                (fl>= cur-min-ch 420.0))))
+            (or (and (>= enemy-workers-killed 5) (>= net-wk-diff-sync 3)) ; pro-data: >=5 enemy worker kills with >=+3 net lead
+                (>= net-wk-diff-sync 4) ; pro-data: >=+4 net worker kill lead
+                (fl> net-res-diff-sync 250.0) ; pro-data: >+250 net resource damage dealt
+                (and (fl> my-army-val 0.0) ; physics: >0 alive combat army
+                     (fl> my-army-val (fl* 1.35 (flmax 150.0 enemy-army-val)))) ; pro-data: >1.35x army value advantage
+                (and (fl>= elapsed-sec 255.0) (<= enemy-confirmed-bases 1)) ; pro-data: >=255s opponent pinned on 1 base
+                (fl>= cur-min-ch 420.0)))) ; pro-data: >=420M expansion bank ready
      (define cheese-held-transition?
        (and (hash? fplan)
             (not prism-wave-bank?)
@@ -1156,7 +1185,15 @@
           (define post-hit-over (fl- elapsed-sec (fl+ hit-min-sec-sync 35.0))) ; pro-data: seconds past post-hit grace
           (flmax 0.25 (flexp (fl* -0.012 post-hit-over)))] ; governor-param: smooth deficit decay toward 0.25
          [else 1.0])) ; physics: 1.0 unpenalized economic viability
-     (define p-viable (flmin 1.0 (flmax 0.0 (fl* v-proxy v-econ)))) ; physics: [0.0, 1.0] joint opening viability
+     (define p-viable
+       (opening-viability
+        #:proxy-viability v-proxy
+        #:econ-viability v-econ
+        #:own-total-resources-lost own-res-lost-sync
+        #:enemy-total-resources-lost enemy-res-lost-sync
+        #:net-resources-lost-diff net-res-diff-sync
+        #:net-workers-killed-diff net-wk-diff-sync
+        #:rolling-60s-trade-ratio r60-ratio-sync)) ; physics: [0.0, 1.0] bilateral-attrition opening viability
      (hash-set! cst 'opening-viability p-viable)
      (define opening-viability-collapsed?
        (fl< p-viable 0.22)) ; governor-param: <0.22 continuous opening viability abort floor
@@ -2873,9 +2910,10 @@
   (define live-obs-owm-l1? (and (hash? raw-obs) (hash-has-key? raw-obs 'mineral-harvesters)))
   (when (and owm-inst-l1
              (or (eq? (hash-ref obs 'enable-opponent-world-model #f) #t)
+                 (pair? (hash-ref obs 'dead-unit-tags '()))
                  (and live-obs-owm-l1?
-                      (or (<= frame 128)
-                          (>= (opponent-world-model-last-frame owm-inst-l1) 0)))))
+                      (or (<= frame 128) ; physics: <=128 opening frames (~5.7s) initialize live OWM
+                          (>= (opponent-world-model-last-frame owm-inst-l1) 0))))) ; physics: >=0 active OWM session
     (define prev-tel-l1 (live-bot-runtime-last-telemetry rt))
     (define raw-er-l1 (hash-ref obs 'enemy-race 'Unknown))
     (define eff-er-l1
@@ -2919,6 +2957,7 @@
     (step-opponent-world-model!
      owm-inst-l1
      (hash-set* obs
+                'our-race resolved-race
                 'enemy-race eff-er-l1
                 'enemy-exp-x enemy-exp-x-l1
                 'enemy-exp-y enemy-exp-y-l1
@@ -5790,6 +5829,11 @@
     (define avail-gas-after-escrow
       (max 0 (- (safe-nonneg-int (hash-ref obs 'gas 0) 0) walking-escrow-gas))) ; physics: deduct unpaid walking-builder gas escrow
 
+    (define step-bilateral-attrition
+      (if (and b-owm (>= (opponent-world-model-last-frame b-owm) 0)) ; physics: >=0 active OWM frame
+          (owm-bilateral-attrition b-owm #:frame frame)
+          (owm-bilateral-attrition #f)))
+
     (define m-in
       (m2:macro-step-input
        frame
@@ -5830,7 +5874,24 @@
                'enemy-upgrades clean-enemy-upgrades
                'enemy-max-atk-upg clean-enemy-max-atk
                'enemy-max-arm-upg clean-enemy-max-arm
-               'enemy-max-shd-upg clean-enemy-max-shd)))
+               'enemy-max-shd-upg clean-enemy-max-shd
+               'bilateral-attrition step-bilateral-attrition
+               'own-workers-lost (hash-ref step-bilateral-attrition 'own-workers-lost 0) ; physics: 0 default
+               'own-army-val-lost (hash-ref step-bilateral-attrition 'own-army-val-lost 0) ; physics: 0 default
+               'own-struct-val-lost (hash-ref step-bilateral-attrition 'own-struct-val-lost 0) ; physics: 0 default
+               'own-total-resources-lost (hash-ref step-bilateral-attrition 'own-total-resources-lost 0) ; physics: 0 default
+               'own-recent-60s-lost-val (hash-ref step-bilateral-attrition 'own-recent-60s-lost-val 0) ; physics: 0 default
+               'own-recent-60s-lost (hash-ref step-bilateral-attrition 'own-recent-60s-lost-val 0) ; physics: 0 default
+               'enemy-workers-killed (hash-ref step-bilateral-attrition 'enemy-workers-killed 0) ; physics: 0 default
+               'enemy-army-val-killed (hash-ref step-bilateral-attrition 'enemy-army-val-killed 0) ; physics: 0 default
+               'enemy-struct-val-destroyed (hash-ref step-bilateral-attrition 'enemy-struct-val-destroyed 0) ; physics: 0 default
+               'enemy-total-resources-lost (hash-ref step-bilateral-attrition 'enemy-total-resources-lost 0) ; physics: 0 default
+               'enemy-recent-60s-killed-val (hash-ref step-bilateral-attrition 'enemy-recent-60s-killed-val 0) ; physics: 0 default
+               'enemy-recent-60s-killed (hash-ref step-bilateral-attrition 'enemy-recent-60s-killed-val 0) ; physics: 0 default
+               'net-workers-killed-diff (hash-ref step-bilateral-attrition 'net-workers-killed-diff 0) ; physics: 0 default
+               'net-army-trade-diff (hash-ref step-bilateral-attrition 'net-army-trade-diff 0) ; physics: 0 default
+               'net-resources-lost-diff (hash-ref step-bilateral-attrition 'net-resources-lost-diff 0) ; physics: 0 default
+               'rolling-60s-trade-ratio (hash-ref step-bilateral-attrition 'rolling-60s-trade-ratio 1.0)))) ; physics: 1.0 parity default
 
     (set! m-out (m2:step-macro-engine! (rt-macro-engine-state rt) m-in))
 
@@ -8194,16 +8255,15 @@
           do-reset?)
         #f))
 
-  ;; Loop 84 (Version C): Sync cheese mode state before L1b/L2/L34/L5 (fast `#f` when disabled)
-  (cheese-sync-state! rt obs)
-
   (set-live-bot-runtime-step-count! rt (add1 (live-bot-runtime-step-count rt)))
   (set-box! (rt-wall-aabbs-box rt) '())
-  (vector-set! (rt-valid-tags-cache rt) 0 #f)
+  (vector-set! (rt-valid-tags-cache rt) 0 #f) ; physics: 0 cache slot cleared
 
   ;; Layer 1
   (step-layer1-perception! rt obs #:sanitized? #t)
   (define step-fp (rt-build-frame-perception! rt obs))
+  ;; Sync cheese mode state after L1 perception/OWM so bilateral attrition is same-frame fresh
+  (cheese-sync-state! rt obs)
   ;; Layer 1b
   (define-values (posture-acts fap-score) (step-layer1b-mastermind! rt obs #:sanitized? #t))
   ;; Layer 1c (Generic k-Level Mirror-Mind Opponent Prediction Layer)
@@ -9167,10 +9227,15 @@
              (exact->inexact (safe-finite-real (owm-inferred-proxy-rush-floor b-owm) 0.0))
              0.0)
          b-proxy-post))
+  (define telemetry-bilateral-attrition
+    (if (and b-owm (>= (opponent-world-model-last-frame b-owm) 0)) ; physics: >=0 active OWM frame
+        (owm-bilateral-attrition b-owm #:frame step-frame)
+        (owm-bilateral-attrition #f)))
   (define telemetry
     (hash-set* telemetry0
                'step-elapsed-us step-elapsed-us
                'rush-posterior step-rush-posterior
+               'bilateral-attrition telemetry-bilateral-attrition
                'state-log state-log-hash
                'state-log-line state-log-line
                'owm-belief-log-line owm-belief-log-line

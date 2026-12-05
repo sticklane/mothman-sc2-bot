@@ -14,7 +14,8 @@
 ;;      demand-driven Vespene geyser construction (`pro-target-geysers-at`).
 ;; =============================================================================
 
-(require racket/list
+(require (for-syntax racket/base)
+         racket/list
          racket/math
          "../../builds/schema.rkt"
          "../sc2-game-constants.rkt"
@@ -38,8 +39,17 @@
                   verified-enemy-stopped-expanding?))
 
 (provide (struct-out worker-expand-plan)
+         extract-bilateral-attrition
+         compute-imminent-power-spike-eta-sec
          plan-worker-and-expand!
          run-worker-training!)
+
+(define-syntax (owm-bilateral-attrition-if-bound stx)
+  (syntax-case stx ()
+    [(_ expr)
+     (if (identifier-binding #'owm-bilateral-attrition)
+         #'(owm-bilateral-attrition expr)
+         #'#f)]))
 
 (define WE-SAFETY-PARITY-FACTOR       0.90)   ; governor-param: 0.90 Lanchester defender advantage parity
 (define WE-PASSIVE-FOG-ARMY-WEIGHT    0.35)   ; governor-param: 0.35 passive fog-army discount vs imminent arrival threat
@@ -68,6 +78,27 @@
 (define WE-GEYSER-MIN-STARVED-CUTOFF  135)    ; physics: < 135M with surplus gas suppresses new geyser builds
 (define WE-GEYSER-SURPLUS-GAS-CUTOFF  260)    ; physics: >= 260G surplus gas while mineral-poor pauses geysers
 (define WE-ORBITAL-MAX-BASES          3)      ; pro-data: bases 1..3 morph to Orbital Command; 4th+ frontier -> PF
+(define WE-SPIKE-HOLD-MAX-ETA-SEC     18.0)   ; physics: <= 18.0s remaining ETA holds pre-spike push for synchronization
+(define WE-SPIKE-HOLD-MIN-PROGRESS    0.75)   ; physics: >= 75% completion threshold for imminent power-spike hold
+(define WE-SPIKE-HOLD-MAX-HOME-THR    0.20)   ; governor-param: < 0.20 imminent home threat enables peaceful pre-spike hold
+(define WE-ECON-LEAD-NET-WORKERS      6)      ; pro-data: >= 6 net enemy workers killed marks significant economic lead
+(define WE-ECON-LEAD-NET-RES-DIFF     500.0)  ; physics: > 500 net resources lost advantage confirms economic lead
+(define WE-ATTRITION-BLEED-LOST-VAL   750.0)  ; physics: >= 750 own resources lost in rolling 60s marks heavy bleed
+(define WE-ATTRITION-BLEED-MAX-RATIO  0.55)   ; governor-param: < 0.55x rolling-60s trade ratio triggers circuit-breaker
+(define WE-WORKER-LOSS-RECOVERY-MIN   6)      ; physics: >= 6 own workers lost triggers replacement priority when safe
+
+(define WE-IMMINENT-SPIKE-UPG-SYMS
+  (hasheq 'stimpack #t 'combat-shield #t 'combat-shields #t
+          'charge #t 'blink #t 'blink-tech #t
+          'extended-thermal-lance #t 'psi-storm #t
+          'terran-infantry-weapons-1 #t 'terran-infantry-armor-1 #t
+          'terran-infantry-weapons-2 #t 'terran-infantry-armor-2 #t
+          'terran-vehicle-weapons-1 #t 'terran-vehicle-weapons-2 #t
+          'protoss-ground-weapons-1 #t 'protoss-ground-armor-1 #t
+          'protoss-ground-weapons-2 #t 'protoss-ground-armor-2 #t
+          'zerg-melee-weapons-1 #t 'zerg-melee-weapons-2 #t
+          'zerg-missile-weapons-1 #t 'zerg-missile-weapons-2 #t
+          'zerg-ground-armor-1 #t 'zerg-ground-armor-2 #t))
 
 (struct worker-expand-plan
   (posture               ;; Symbol
@@ -95,6 +126,22 @@
             d))
       d))
 
+(define (ht-signed-fl ht k [d 0.0])
+  (if (hash? ht)
+      (let ([v (hash-ref ht k d)])
+        (if (and (real? v) (< v +inf.0) (> v -inf.0))
+            (exact->inexact v)
+            d))
+      d))
+
+(define (ht-signed-int ht k [d 0])
+  (if (hash? ht)
+      (let ([v (hash-ref ht k d)])
+        (if (and (real? v) (< v +inf.0) (> v -inf.0))
+            (inexact->exact (round v))
+            d))
+      d))
+
 (define (clamp-fl v lo hi)
   (max lo (min hi (exact->inexact v))))
 
@@ -103,6 +150,95 @@
     [(opponent-world-summary? owm) owm]
     [(opponent-world-model? owm) (opponent-world-model-last-summary owm)]
     [else #f]))
+
+(define (extract-bilateral-attrition input)
+  (define owm (macro-step-input-owm input))
+  (define sum (resolve-owm-summary owm))
+  (define anchors-ht (macro-step-input-anchors-xy input))
+  (define raw-ht
+    (or (and (hash? anchors-ht)
+             (let ([sub (hash-ref anchors-ht 'bilateral-attrition #f)])
+               (if (hash? sub)
+                   sub
+                   (and (or (hash-has-key? anchors-ht 'own-workers-lost)
+                            (hash-has-key? anchors-ht 'net-resources-lost-diff)
+                            (hash-has-key? anchors-ht 'own-recent-60s-lost-val)
+                            (hash-has-key? anchors-ht 'rolling-60s-trade-ratio))
+                        anchors-ht))))
+        (and (hash? owm)
+             (let ([sub (hash-ref owm 'bilateral-attrition #f)])
+               (if (hash? sub) sub owm)))
+        (and owm
+             (let ([res (owm-bilateral-attrition-if-bound owm)])
+               (and (hash? res) res)))))
+  (define own-w-lost (ht-int raw-ht 'own-workers-lost 0))
+  (define enemy-w-killed
+    (max (ht-int raw-ht 'enemy-workers-killed (ht-int raw-ht 'workers-killed 0))
+         (if sum (opponent-world-summary-workers-killed sum) 0)))
+  (define own-army-lost
+    (ht-fl raw-ht 'own-army-val-lost (ht-fl raw-ht 'own-army-lost 0.0)))
+  (define own-struct-lost (ht-fl raw-ht 'own-struct-val-lost 0.0))
+  (define own-tot-lost
+    (if (and (hash? raw-ht)
+             (or (hash-has-key? raw-ht 'own-total-resources-lost)
+                 (hash-has-key? raw-ht 'own-resources-lost)))
+        (ht-fl raw-ht 'own-total-resources-lost (ht-fl raw-ht 'own-resources-lost 0.0))
+        (+ own-army-lost
+           own-struct-lost
+           (* 50.0 (exact->inexact own-w-lost))))) ; physics: 50M cost per lost worker
+  (define enemy-army-killed
+    (ht-fl raw-ht 'enemy-army-val-killed (ht-fl raw-ht 'enemy-army-killed 0.0)))
+  (define enemy-struct-dest (ht-fl raw-ht 'enemy-struct-val-destroyed 0.0))
+  (define sum-dest-val
+    (if sum
+        (exact->inexact (+ (opponent-world-summary-destroyed-min sum)
+                           (opponent-world-summary-destroyed-gas sum)))
+        0.0))
+  (define enemy-tot-lost
+    (max (if (and (hash? raw-ht)
+                  (or (hash-has-key? raw-ht 'enemy-total-resources-lost)
+                      (hash-has-key? raw-ht 'enemy-resources-lost)))
+             (ht-fl raw-ht 'enemy-total-resources-lost (ht-fl raw-ht 'enemy-resources-lost 0.0))
+             (+ enemy-army-killed
+                enemy-struct-dest
+                (* 50.0 (exact->inexact enemy-w-killed)))) ; physics: 50M cost per killed enemy worker
+         sum-dest-val))
+  (define own-60s-lost
+    (ht-fl raw-ht 'own-recent-60s-lost-val (ht-fl raw-ht 'own-recent-60s-lost 0.0)))
+  (define enemy-60s-killed
+    (ht-fl raw-ht 'enemy-recent-60s-killed-val (ht-fl raw-ht 'enemy-recent-60s-killed 0.0)))
+  (define net-w-diff
+    (if (and (hash? raw-ht) (hash-has-key? raw-ht 'net-workers-killed-diff))
+        (ht-signed-int raw-ht 'net-workers-killed-diff)
+        (- enemy-w-killed own-w-lost)))
+  (define net-army-diff
+    (if (and (hash? raw-ht) (hash-has-key? raw-ht 'net-army-trade-diff))
+        (ht-signed-fl raw-ht 'net-army-trade-diff)
+        (- enemy-army-killed own-army-lost)))
+  (define net-res-diff
+    (if (and (hash? raw-ht) (hash-has-key? raw-ht 'net-resources-lost-diff))
+        (ht-signed-fl raw-ht 'net-resources-lost-diff)
+        (- enemy-tot-lost own-tot-lost)))
+  (define roll-60s-ratio
+    (if (and (hash? raw-ht) (hash-has-key? raw-ht 'rolling-60s-trade-ratio))
+        (ht-fl raw-ht 'rolling-60s-trade-ratio 1.0)
+        (if (> own-60s-lost 0.0)
+            (/ (+ enemy-60s-killed 50.0) (+ own-60s-lost 50.0)) ; physics: 50.0 single-worker smoothing prior
+            1.0)))
+  (hasheq 'own-workers-lost own-w-lost
+          'own-army-val-lost own-army-lost
+          'own-struct-val-lost own-struct-lost
+          'own-total-resources-lost own-tot-lost
+          'own-recent-60s-lost-val own-60s-lost
+          'enemy-workers-killed enemy-w-killed
+          'enemy-army-val-killed enemy-army-killed
+          'enemy-struct-val-destroyed enemy-struct-dest
+          'enemy-total-resources-lost enemy-tot-lost
+          'enemy-recent-60s-killed-val enemy-60s-killed
+          'net-workers-killed-diff net-w-diff
+          'net-army-trade-diff net-army-diff
+          'net-resources-lost-diff net-res-diff
+          'rolling-60s-trade-ratio roll-60s-ratio))
 
 (define (estimate-ally-army-supply input)
   (define fp (macro-step-input-perception input))
@@ -149,6 +285,112 @@
 (define (reservation-has-expand? ledger)
   (for/or ([r (in-list (resource-ledger-reservations ledger))])
     (eq? (ledger-request-action-kind (ledger-reservation-req r)) 'expand)))
+
+(define (spike-item-duration-sec sym)
+  (define nd (lookup-sc2-tech-node
+              (case sym
+                [(combat-shields) 'combat-shield]
+                [(blink-tech)     'blink]
+                [else             sym])))
+  (if nd
+      (/ (exact->inexact (max 1 (sc2-tech-node-build-frames nd))) SC2-FASTER-FPS)
+      100.0)) ; physics: 100.0s default LotV combat research duration
+
+;; Returns minimum remaining completion ETA in `(0.0, 18.0]` seconds when an impactful
+;; in-progress upgrade (`Stimpack`, `Combat Shield`, `Charge`, `Blink`, `ETL`, `Psi Storm`, `+1/+2`)
+;; or 1st splash unit (`Colossus`, `Siege Tank`, `Lurker`) is `>= 75%` complete; otherwise `#f`.
+(define (compute-imminent-power-spike-eta-sec input)
+  (define units (macro-step-input-unit-counts input))
+  (define r-upgs (macro-step-input-researched-upgrades input))
+  (define p-upgs (macro-step-input-pending-upgrades input))
+  (define etas (macro-step-input-in-progress-etas-sec input))
+  (define next-free (macro-step-input-slot-next-free-sec input))
+  (define fp (macro-step-input-perception input))
+  (define best-eta #f)
+  (define (record-spike-eta! sym eta-val prog-opt)
+    (when (and (real? eta-val) (> eta-val 0.0) (<= eta-val WE-SPIKE-HOLD-MAX-ETA-SEC))
+      (define dur (spike-item-duration-sec sym))
+      (define eff-prog
+        (if (real? prog-opt)
+            (exact->inexact prog-opt)
+            (- 1.0 (/ (exact->inexact eta-val) (max 1.0 dur)))))
+      (when (>= eff-prog (- WE-SPIKE-HOLD-MIN-PROGRESS 1e-6))
+        (define ev (exact->inexact eta-val))
+        (when (or (not best-eta) (< ev best-eta))
+          (set! best-eta ev)))))
+  (define (eligible-first-splash-unit? sym)
+    (or (and (eq? sym 'colossus) (= (count-equivalent-units units 'colossus) 0))
+        (and (eq? sym 'siege-tank) (= (count-equivalent-units units 'siege-tank) 0))
+        (and (memq sym '(lurker lurker-egg)) (= (count-equivalent-units units 'lurker) 0))))
+  (define (eligible-spike-sym? sym)
+    (and (symbol? sym)
+         (or (and (hash-ref WE-IMMINENT-SPIKE-UPG-SYMS sym #f)
+                  (not (memq sym r-upgs)))
+             (eligible-first-splash-unit? sym))))
+
+  (when (hash? etas)
+    (for ([(sym eta-v) (in-hash etas)])
+      (when (eligible-spike-sym? sym)
+        (record-spike-eta! sym eta-v #f))))
+
+  (for ([up (in-list p-upgs)]
+        #:when (eligible-spike-sym? up))
+    (define nd (lookup-sc2-tech-node up))
+    (define slot (and nd (sc2-tech-node-producer-slot nd)))
+    (define rslot
+      (and slot (string->symbol (string-append (symbol->string slot) "-research"))))
+    (define s-eta
+      (or (and (hash? etas) (hash-ref etas up #f))
+          (and rslot (hash? next-free) (hash-ref next-free rslot #f))
+          (and slot (hash? next-free) (hash-ref next-free slot #f))))
+    (when s-eta
+      (record-spike-eta! up s-eta #f)))
+
+  (when (frame-perception? fp)
+    (define ag (frame-perception-ally-all-grid fp))
+    (define av (spatial-grid-entries ag))
+    (for ([i (in-range (spatial-grid-count ag))])
+      (define ae (vector-ref av i))
+      (define asym (fp-entry-sym ae))
+      (define uh (fp-entry-unit ae))
+      (when (hash? uh)
+        (define bprog (hash-ref uh 'build-progress 1.0))
+        (when (and (eligible-first-splash-unit? asym)
+                   (real? bprog)
+                   (>= (exact->inexact bprog) WE-SPIKE-HOLD-MIN-PROGRESS)
+                   (< (exact->inexact bprog) SC2-BUILD-COMPLETE-PROGRESS))
+          (define canon-s (if (eq? asym 'lurker-egg) 'lurker asym))
+          (define dur (spike-item-duration-sec canon-s))
+          (record-spike-eta! canon-s (* (- 1.0 (exact->inexact bprog)) dur) bprog))
+        (define ords (hash-ref uh 'orders '()))
+        (when (and (list? ords) (pair? ords))
+          (for ([ord (in-list ords)] #:when (hash? ord))
+            (define osym
+              (or (hash-ref ord 'ability-sym #f)
+                  (hash-ref ord 'sym #f)
+                  (hash-ref ord 'upgrade #f)
+                  (hash-ref ord 'unit #f)
+                  (case asym
+                    [(barracks-techlab barracks-tech-lab)
+                     (if (not (memq 'stimpack r-upgs)) 'stimpack 'combat-shield)]
+                    [(twilight-council)
+                     (if (not (memq 'charge r-upgs)) 'charge 'blink)]
+                    [(robotics-bay robotics-support-bay) 'extended-thermal-lance]
+                    [(templar-archive templar-archives)  'psi-storm]
+                    [(engineering-bay)                   'terran-infantry-weapons-1]
+                    [(forge)                             'protoss-ground-weapons-1]
+                    [(evolution-chamber)                 'zerg-missile-weapons-1]
+                    [else #f])))
+            (when (eligible-spike-sym? osym)
+              (define p0 (or (hash-ref ord 'progress #f) (hash-ref uh 'order-progress #f)))
+              (define e0 (hash-ref ord 'eta-sec #f))
+              (cond
+                [(real? e0)
+                 (record-spike-eta! osym e0 (if (real? p0) p0 #f))]
+                [(and (real? p0) (>= (exact->inexact p0) WE-SPIKE-HOLD-MIN-PROGRESS) (< (exact->inexact p0) 1.0))
+                 (define dur (spike-item-duration-sec osym))
+                 (record-spike-eta! osym (* (- 1.0 (exact->inexact p0)) dur) p0)])))))))
+  best-eta)
 
 (define (plan-worker-and-expand! st ledger input bo-front #:goals [goals #f])
   (define race (macro-step-input-race input))
@@ -425,13 +667,42 @@
          (or (< r-bases 2)
              (< t-bases enemy-est-bases))))
 
+  (define bilat (extract-bilateral-attrition input))
+  (define own-workers-lost (ht-int bilat 'own-workers-lost 0))
   (define enemy-happy-bases
     (max 1 (if sum (opponent-world-summary-happy-expected-bases sum) enemy-est-bases)))
   (define enemy-est-workers
     (max 0 (if sum (opponent-world-summary-estimated-workers sum) 0)))
   (define enemy-workers-killed
-    (max 0 (if sum (opponent-world-summary-workers-killed sum) 0)))
+    (max (ht-int bilat 'enemy-workers-killed 0)
+         (if sum (opponent-world-summary-workers-killed sum) 0)))
+  (define net-workers-killed-diff
+    (ht-signed-int bilat 'net-workers-killed-diff (- enemy-workers-killed own-workers-lost)))
+  (define net-resources-lost-diff
+    (ht-signed-fl bilat 'net-resources-lost-diff 0.0))
+  (define own-recent-60s-lost
+    (ht-fl bilat 'own-recent-60s-lost-val 0.0))
+  (define rolling-60s-trade-ratio
+    (ht-fl bilat 'rolling-60s-trade-ratio 1.0))
+  (define econ-lead-consolidating?
+    (and (>= net-workers-killed-diff WE-ECON-LEAD-NET-WORKERS)
+         (> net-resources-lost-diff WE-ECON-LEAD-NET-RES-DIFF)
+         (not under-attack?)
+         (< imm-home-thr WE-PASSIVE-TURTLE-THREAT-MAX)))
+  (define attrition-bleeding-breaker?
+    (and (>= own-recent-60s-lost WE-ATTRITION-BLEED-LOST-VAL)
+         (< rolling-60s-trade-ratio WE-ATTRITION-BLEED-MAX-RATIO)
+         (not under-attack?)
+         (< imm-home-thr WE-PASSIVE-TURTLE-THREAT-MAX)))
   (void enemy-happy-bases enemy-est-workers)
+
+  (define spike-eta-sec (compute-imminent-power-spike-eta-sec input))
+  (define pre-spike-hold-active?
+    (and spike-eta-sec
+         (> spike-eta-sec 0.0)
+         (<= spike-eta-sec WE-SPIKE-HOLD-MAX-ETA-SEC)
+         (< imm-home-thr WE-SPIKE-HOLD-MAX-HOME-THR)
+         (< (macro-step-input-supply-used input) 180))) ; pro-data: < 180 supply holds push for <=18s power spike
 
   (define posture
     (cond
@@ -450,15 +721,24 @@
                 (and (>= cap-air-cnt WE-CAP-AIR-TURTLE-COUNT) (>= r-bases 3) (< imm-home-thr WE-PASSIVE-TURTLE-THREAT-MAX)))
             (not under-attack?))
        'anti-turtle]
-      [(or (and (goal-activations? goals)
-                (> bel-enemy-sup 0.0)
-                (>= (goal-activations-push goals) 0.56) ; governor-param: >= 0.56 neural push activation timing
-                (>= ally-army-sup (max 24.0 (* 1.20 bel-enemy-sup)))) ; pro-data: >= 24 supply & >= 1.20x army lead
-           (and (>= workers 40)                         ; pro-data: >= 40 workers mature 2-3 base timing
-                (> bel-enemy-sup 0.0)
-                (>= ally-army-sup (max 36.0 (* 1.35 (max 16.0 bel-enemy-sup))))) ; pro-data: >= 36 supply & >= 1.35x army lead
-           (and (>= enemy-workers-killed 8) (>= ally-army-sup s-safe)) ; pro-data: >= 8 worker kills punish window
-           (owm-control-signals-swarm-host-cooldown-window? sig))
+      [(and (not pre-spike-hold-active?)
+            (not attrition-bleeding-breaker?)
+            (or (and (not econ-lead-consolidating?)
+                     (goal-activations? goals)
+                     (> bel-enemy-sup 0.0)
+                     (>= (goal-activations-push goals) 0.56) ; governor-param: >= 0.56 neural push activation timing
+                     (>= ally-army-sup (max 24.0 (* 1.20 bel-enemy-sup)))) ; pro-data: >= 24 supply & >= 1.20x army lead
+                (and (>= workers 40)                         ; pro-data: >= 40 workers mature 2-3 base timing
+                     (> bel-enemy-sup 0.0)
+                     (>= ally-army-sup
+                         (max 36.0
+                              (* (if econ-lead-consolidating? 1.55 1.35) ; pro-data: consolidate econ lead until >= 1.55x lead
+                                 (max 16.0 bel-enemy-sup)))))
+                (and (not econ-lead-consolidating?)
+                     (>= net-workers-killed-diff 8) ; pro-data: >= 8 net worker kills punish window when army leads
+                     (> bel-enemy-sup 0.0)
+                     (>= ally-army-sup (max 24.0 (* 1.25 bel-enemy-sup)))) ; pro-data: >= 24 supply & >= 1.25x army lead
+                (owm-control-signals-swarm-host-cooldown-window? sig)))
        'counter-timing]
       [else 'macro-expand]))
   (set-macro-engine-state-last-posture! st posture)
@@ -492,10 +772,15 @@
                  (>= workers (if (= t-bases 3) zerg-fourth-min-w 48)))) ; pro-data: 48w before 5th+ Hatch
         1
         0))
+  (define econ-lead-base-bonus
+    (if (and econ-lead-consolidating?
+             threat-covered?
+             (>= workers 28)) ; pro-data: >= 28w with >= 6 net worker lead consolidates +1 safe expansion
+        1
+        0))
   (define owm-match-bases
     (+ enemy-est-bases
-       zerg-ahead-bonus
-       (if (eq? posture 'anti-turtle) 1 0)))
+       (max zerg-ahead-bonus econ-lead-base-bonus (if (eq? posture 'anti-turtle) 1 0))))
 
   (define-values (min-half-deplete-sec expiring-bases tot-rem-min)
     (if (frame-perception? fp)
@@ -517,7 +802,7 @@
     (/ (exact->inexact workers)
        (exact->inexact (max 1 (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (max 1 r-bases))))))
   (define eff-sat-thresh
-    (if (or map-pinned? cap-air-turtle-regime?)
+    (if (or map-pinned? cap-air-turtle-regime? econ-lead-consolidating?)
         WE-PINNED-SAT-THRESH
         WE-STANDARD-SAT-THRESH))
   (define sat-expand-due?
@@ -525,8 +810,8 @@
          (= pend-bases 0)
          (cond
            [(< r-bases 3) #t]
-           [(and cap-air-turtle-regime? (= r-bases 3))
-            (and (or (>= sec 330.0) (>= workers 42)) ; pro-data: >= 5:30 or >= 42w proactive 4th base vs passive turtle
+           [(and (or cap-air-turtle-regime? (and econ-lead-consolidating? threat-covered?)) (= r-bases 3))
+            (and (or (>= sec 330.0) (>= workers 42)) ; pro-data: >= 5:30 or >= 42w proactive 4th base on turtle or econ lead
                  (>= ally-army-sup (* 0.45 s-safe)))] ; governor-param: >= 0.45x safety floor before non-surge 4th base
            [(and cap-air-turtle-regime? (< t-bases 7))
             (and (or (>= sec 420.0) (>= workers 50)) ; pro-data: >= 7:00 or >= 50w proactive 5th-7th base vs passive turtle
@@ -633,6 +918,10 @@
   (define b4-unlocked?
     (or b4-patches-low?
         (>= (resource-ledger-avail-min ledger) 900) ; physics: >= 900M high bank surge escape hatch
+        (and econ-lead-consolidating?
+             threat-covered?
+             (>= r-bases 3)
+             (>= workers 42)) ; pro-data: >= 42w with >= 6 net worker lead unlocks 4th base consolidation
         (and cap-air-turtle-regime?
              (>= r-bases 3)
              (or (>= sec 345.0) ; pro-data: >= 5:45 proactive 4th+ base unlock vs passive capital-air turtle
@@ -870,6 +1159,12 @@
          (not timing-hold-active?)
          (< imm-enemy-sup 4.0) ; physics: < 4 reachable enemy supply = passive opening/natural posture
          (>= ally-army-sup (max 6.0 s-safe)))) ; pro-data: >= 6 standing army supply & safety floor covered
+  (define worker-loss-recovery-active?
+    (and (>= own-workers-lost WE-WORKER-LOSS-RECOVERY-MIN)
+         (not zerg-acute-breach?)
+         (not under-attack?)
+         (< imm-home-thr 0.35) ; governor-param: < 0.35 perimeter threat allows immediate worker replacement
+         (< workers (- w-star 2)))) ; physics: active worker deficit after worker losses
   (define raw-goal-larva-frac
     (if (goal-activations? goals)
         (goal-larva-worker-fraction goals)
@@ -881,10 +1176,14 @@
       [(or (and (not handoff-active?) (not under-attack?) (< imm-enemy-sup 4.0)) ; physics: < 4 supply peaceful opening
            zerg-peaceful-droning?)
        1.0]
+      [(and worker-loss-recovery-active? (< workers 38)) ; pro-data: < 38w raid recovery prioritizes Drone replacement
+       (max 0.68 raw-goal-larva-frac)] ; governor-param: >= 0.68 Drone Larva share after losing >= 6 workers
       [timing-hold-active?
        (if (>= workers WE-ZERG-TIMING-WORKER-FLOOR)
            (min 0.25 raw-goal-larva-frac) ; governor-param: <= 0.25 Larva Drone share once >= 46w under timing hold
            (min 0.55 (max 0.35 raw-goal-larva-frac)))] ; governor-param: balanced 35..55% Drone+Army split below 46w
+      [worker-loss-recovery-active?
+       (max 0.68 raw-goal-larva-frac)] ; governor-param: >= 0.68 Drone Larva share replaces lost workers when safe
       [(and post-pressure-catchup? (< workers 32)) ; pro-data: < 32w post-cheese catch-up prioritizes steady Drone recovery
        (max 0.65 raw-goal-larva-frac)] ; governor-param: >= 0.65 Drone Larva recovery floor when home is safe
       [else raw-goal-larva-frac]))
@@ -895,10 +1194,71 @@
   ;;     a Natural or nearly-ready expansion save into a 40-80s freeze (`TERRAN_111_STALL` fix)!
   ;;   - Only place `'T1-core` `sav=nexus/cc/hatchery` when `missing_min / max(4.0, m_rate) <= 12.0s`
   ;;     (unless <= 1 base or patch halving!).
+  ;; Protect foundational T1 Bio upgrades (`Stimpack`/`Combat Shield`, `#5174561`) and ready
+  ;; 0-count primary splash units (`Colossus #1` / `High Templar #1` / `Lurker #1`, `#5175397`)
+  ;; from having their last 100..300M siphoned or escrowed by a 3rd/4th+ expansion!
+  (define r-upgs (macro-step-input-researched-upgrades input))
+  (define p-upgs (macro-step-input-pending-upgrades input))
+  (define units (macro-step-input-unit-counts input))
+  (define live-bio-sup-we
+    (+ (count-equivalent-units units 'marine)
+       (* 2 (count-equivalent-units units 'marauder))))
+  (define protoss-total-splash
+    (+ (count-equivalent-units units 'colossus)
+       (count-equivalent-units units 'high-templar)
+       (count-equivalent-units units 'archon)
+       (count-equivalent-units units 'disruptor)))
+  (define protoss-splash-inprog?
+    (and (hash? etas)
+         (or (hash-has-key? etas 'colossus)
+             (hash-has-key? etas 'high-templar)
+             (hash-has-key? etas 'archon)
+             (hash-has-key? etas 'disruptor))))
+  (define urgent-combat-spike-min-headroom
+    (cond
+      [(< r-bases 2) 0] ; physics: never delay Natural expansion
+      [(and (eq? race 'Terran)
+            (or handoff-active? graduated-early-pressure?)
+            (>= live-bio-sup-we 12) ; physics: >= 12 standing Bio supply needs Stimpack/Combat Shield ASAP
+            (>= (resource-ledger-avail-gas ledger) 100) ; physics: 100G ready in hand for Stimpack/Shield
+            (or (not (or (memq 'stimpack r-upgs) (memq 'stimpack p-upgs)))
+                (not (or (memq 'combat-shield r-upgs) (memq 'combat-shield p-upgs))))
+            (or (= (count-equivalent-structures tot 'barracks-techlab) 0)
+                (> (ledger-open-slot-count ledger 'barracks-techlab-research) 0)))
+       (if (= (count-equivalent-structures tot 'barracks-techlab) 0)
+           250 ; physics: 150M 2nd Barracks + 100M SCV headroom when Reactor-locked
+           200)] ; physics: 100M Stimpack/Shield + 100M SCV headroom
+      [(and (= t-bases 3) ; pro-data: hold 4th Nexus until Splash #1 starts; never block 5th+ base
+            (>= bel-enemy-val-raw 1200.0) ; physics: active midgame enemy army requires Splash #1 before 4th base
+            (eq? race 'Protoss)
+            (= protoss-total-splash 0)
+            (not protoss-splash-inprog?)
+            (or (and (> (count-equivalent-structures rdy 'robotics-bay) 0)
+                     (> (ledger-open-slot-count ledger 'robotics-facility) 0)
+                     (>= (resource-ledger-avail-gas ledger) 180)) ; physics: ~200G ready for Colossus #1
+                (and (> (count-equivalent-structures rdy 'templar-archive) 0)
+                     (>= (resource-ledger-avail-gas ledger) 150)))) ; physics: 150G ready for High Templar #1
+       350] ; physics: 300M Colossus #1 + 50M Probe headroom before 4th Nexus
+      [(and (eq? race 'Zerg)
+            (= t-bases 3)
+            (>= bel-enemy-val-raw 1200.0)
+            (> (count-equivalent-structures rdy 'lurker-den) 0)
+            (> (count-equivalent-units units 'hydralisk) 0)
+            (= (count-equivalent-units units 'lurker) 0)
+            (>= (resource-ledger-avail-gas ledger) 100)) ; physics: 100G ready for Lurker #1
+       150] ; physics: 50M Lurker #1 + 100M Drone headroom before 4th Hatchery
+      [else 0]))
+
   (define catchup-nat-urgent?
     (and post-pressure-catchup? (< t-bases 2) (= pend-bases 0)))
   (define (try-commit-or-reserve-expansion!)
-    (when want-expand-now?
+    (when (and want-expand-now?
+               (or (= urgent-combat-spike-min-headroom 0)
+                   patch-halving-due?
+                   bank-surge-due?
+                   (>= (resource-ledger-avail-min ledger)
+                       (+ (sc2-tech-node-min-cost (lookup-sc2-tech-node exp-sym))
+                          urgent-combat-spike-min-headroom))))
       (define exp-node (lookup-sc2-tech-node exp-sym))
       (define exp-cost (sc2-tech-node-min-cost exp-node))
       (define anchors (macro-step-input-anchors-xy input))
@@ -940,7 +1300,8 @@
           (ledger-reserve! ledger exp-req)))))
 
   (define g-workers
-    (if (goal-activations? goals) (goal-activations-workers goals) 0.80)) ; governor-param: default 0.80 worker activation
+    (max (if worker-loss-recovery-active? 0.65 0.0) ; governor-param: >= 0.65 worker replacement floor after >= 6 lost workers
+         (if (goal-activations? goals) (goal-activations-workers goals) 0.80))) ; governor-param: default 0.80 worker activation
   (define pt-acute-survival-deficit?
     (or (eq? posture 'defend-worker-rush)
         (and under-attack?

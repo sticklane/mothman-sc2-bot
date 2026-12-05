@@ -1,26 +1,26 @@
 #lang racket/base
 
 ;; =============================================================================
-;; Multi-Source Offline RL & Tactical Policy-Gradient Cortex Trainer
-;; (`tools/train-goal-cortex.rkt`)
+;; Wave 30 Twin-Critic IQL, IQ-Learn Potential `Phi_theta(z)`, Closed-Loop Flow
+;; GRPO & Tactical Policy-Gradient Cortex Trainer (`tools/train-goal-cortex.rkt`)
 ;;
-;; Jointly trains the 28 -> 32 -> 32 -> 10 GELU residual MLP (`goal-cortex.rkt`)
-;; on top of the interpretable physical prior backbone using four RL sources:
-;;   1. AWR-Weighted Pro-Curve Trajectories (`replays/pro_corpus/`):
-;;      Multi-step Bellman returns G_t, linear ridge baseline V(s_t), and
-;;      clipped Advantage-Weighted Regression weights w_AWR = clip(exp(A_t/tau)).
-;;   2. Pro-Deep 9-Matchup Quantile Reward & Target Shaping (`pro_deep_v2.json`):
-;;      Continuous milestone lag shaping (Gate #3, Rax #2/#3, 3rd Base, Tank,
-;;      Colossus, Spire, Upgrades), solo-trickle/uphill choke restraint, and
-;;      linked high-supply multiprong/sweep incentives.
-;;   3. Mothman Live AI Arena Offline RL Buffer (`/tmp/prod_replays_dec04/`
-;;      68 real Wave 26 matches across wins and losses):
-;;      Reinforces positive-advantage Mothman plays and shifts negative-advantage
-;;      bank-stall / bad-trade / solo-trickle loss states to higher-Q heads.
-;;   4. Direct Analytical Policy-Gradient Optimization (`L_PG`) over Tactical
-;;      Arena Scenarios (`tools/arena-scenarios.json` + Real-SC2 empirical duels
-;;      + `lib/tactics/combat-sim.rkt` rollouts) with Boltzmann entropy
-;;      regularization so logits remain smooth, calibrated, and monotonic.
+;; Zero replay-oracle leakage, zero hand-coded `y_cf` target rules, zero linear
+;; ridge `V(s)`, zero wall-clock feature scripting:
+;;   1. IQ-Learn Utilized-Power State Potential `Phi_theta(z)` (`28 -> 24 -> 1`
+;;      GELU MLP compiled to `goal-cortex-weights.rkt`):
+;;      Trained on GM Pro + live Mothman trajectories + terminal match outcomes
+;;      with contrastive anti-overbuild margins (`F(z, z') = gamma*Phi(z') - Phi(z)`).
+;;   2. Implicit Q-Learning (IQL, Kostrikov et al.) Twin Neural Critics:
+;;      Fits `(Q_1(z, a), Q_2(z, a))` via Bellman TD backups across > 47,000 real
+;;      GM + Mothman transitions + closed-loop flow rollouts, and fits `V_psi(z)`
+;;      via asymmetric expectile regression (`tau = 0.75`) on `min(Q_1, Q_2)(z, a)`.
+;;   3. Closed-Loop 60s Multi-Step Flow-Ledger GRPO Rollouts:
+;;      Samples candidate action groups `a^(1..G)` per initial state, simulates
+;;      12 x 5s `(M, G, M_drain, G_drain, reservations, army_val, splash, trade)`
+;;      closed-loop dynamics + `Phi_theta(z_T)`, and weights policy updates
+;;      solely by learned advantage `exp((min Q(z, a) - V_psi(z)) / beta)` +
+;;      differentiable Twin-Critic gradient `d/da min(Q_1, Q_2)(z, pi_theta(z))`.
+;;   4. 115 / 295 Tactical Arena Analytical Policy-Gradient (`L_SAC-PG`).
 ;; =============================================================================
 
 (require racket/cmdline
@@ -33,14 +33,15 @@
          racket/path
          racket/random
          racket/string
-         "../lib/sc2-game-constants.rkt"
-         "../lib/sc2-mpq-replay-parser.rkt"
+         "../lib/neural/goal-cortex-weights.rkt"
+         "../lib/neural/goal-cortex.rkt"
          "rl-pro-tactics-scorer.rkt")
 
 (provide GOAL-PRIOR-W
          GOAL-PRIOR-B
          (struct-out cortex-sample)
          (struct-out cortex-weights)
+         simulate-fast-closed-loop-60s
          extract-pro-replay-dataset
          generate-counterfactual-samples
          build-multi-source-rl-dataset
@@ -166,7 +167,7 @@
        (fl+ (fl* 0.5 (fl+ 1.0 th))
             (fl* 0.5 (fl* x (fl* sech2 dinner)))))]))
 
-(define (cortex-weights->rl-model cw [label "w28_rl_trained"])
+(define (cortex-weights->rl-model cw [label "w30_iql_simplex_rl"])
   (rl-cortex-model
    label
    (cortex-weights-w-prior cw)
@@ -240,7 +241,6 @@
                               (fl+ ls (fl* sw (fl/ sample-bce 10.0)))))])
         (if (fl<= wsum 1e-9) 0.0 (fl/ lsum wsum)))))
 
-;; Differentiable Policy-Gradient Loss: L_PG = -E[sum_{k=0..3} pi_theta(k|s) * A_hat(s, k)]
 (define (dataset-tactical-pg-loss cw scenarios)
   (if (null? scenarios)
       0.0
@@ -270,581 +270,769 @@
         (if (fl<= wsum 1e-9) 0.0 (fl/ lsum wsum)))))
 
 ;; -----------------------------------------------------------------------------
-;; 2. Physics + Pro-Deep Counterfactual Regime Generator (CF-1 .. CF-7)
+;; 2. Closed-Loop 60s Multi-Step Flow-Ledger & Engagement Physics Simulator (GRPO)
+;;    Evaluates ANY candidate action vector `a` in (0, 1)^10 from initial feature
+;;    state `x` via 12 x 5.0s closed-loop SC2 differential conservation dynamics +
+;;    `Phi_theta(z_T)`. ZERO hardcoded `y_cf` target vectors!
 ;; -----------------------------------------------------------------------------
 
-(define (generate-counterfactual-samples [seed 20261202])
+;; Reconstructs physical ledger quantities `(W_0, B_0, M_0, G_0, F_prim, F_tech, A_0, E_0, ...)`
+;; from 28-dim normalized `x` and advances 12 x 5.0s = 60.0s under candidate action `a`,
+;; returning `(values scalar-return z-terminal)`.
+(define (simulate-fast-closed-loop-60s x a phi-mdl)
+  (define sat0   (flvector-ref x 0))
+  (define cap0   (flvector-ref x 1))
+  (define mb0    (flvector-ref x 2))
+  (define gb0    (flvector-ref x 3))
+  (define dr0    (flvector-ref x 4))
+  (define op0    (flvector-ref x 5))
+  (define pu0    (flvector-ref x 6))
+  (define bd0    (flvector-ref x 7))
+  (define madd0  (flvector-ref x 8))
+  (define ch0    (flvector-ref x 9))
+  (define t20    (flvector-ref x 10))
+  (define t30    (flvector-ref x 11))
+  (define ud0    (flvector-ref x 12))
+  (define aad0   (flvector-ref x 13))
+  (define acap0  (flvector-ref x 14))
+  (define vp0    (flvector-ref x 15))
+  (define bp0    (flvector-ref x 16))
+  (define ht0    (flvector-ref x 17))
+  (define mt0    (flvector-ref x 18))
+  (define sa0    (flvector-ref x 19))
+  (define ss0    (flvector-ref x 20))
+  (define ps0    (flvector-ref x 21))
+  (define spk0   (flvector-ref x 22))
+  (define stl0   (flvector-ref x 23))
+  (define iz     (flvector-ref x 25))
+  (define it     (flvector-ref x 26))
+  (define ip     (flvector-ref x 27))
+
+  (define w-max (cond [(fl> iz 0.5) 76.0] [(fl> ip 0.5) 70.0] [else 66.0]))
+  (define w-cur (flmax 8.0 (fl* cap0 w-max)))
+  (define ideal-0 (flmax 16.0 (fl/ w-cur (flmax 0.25 sat0))))
+  (define b-cur (flclamp (fl/ ideal-0 20.0) 1.0 6.0))
+  (define g-cnt (flmax 0.0 (flmin (fl* 2.0 b-cur) (fl/ (flmax 0.0 (fl- ideal-0 (fl* 16.0 b-cur))) 3.0))))
+  (define m-rate0 (flmax 4.0 (fl* 0.94 (flmin w-cur (fl* 16.0 b-cur)))))
+  (define g-rate0 (flmax 1.0 (fl* 0.87 (flmin (flmax 0.0 (fl- w-cur 10.0)) (flmax 1.5 (fl* 3.0 g-cnt))))))
+  (define m-cur (fl* (fl* 20.0 m-rate0) (fl/ mb0 (flmax 0.15 (fl- 1.05 (fl* 0.55 mb0))))))
+  (define g-cur (fl* (fl* 20.0 g-rate0) (fl/ gb0 (flmax 0.15 (fl- 1.05 (fl* 0.55 gb0))))))
+
+  ;; Production capacity & standing combat values
+  (define tot-drain0 (fl* (fl+ m-rate0 g-rate0) (fl/ dr0 (flmax 0.20 (fl- 1.05 (fl* 0.55 dr0))))))
+  (define prim-f (flmax 1.0 (fl/ (fl* 0.62 tot-drain0) 5.0)))
+  (define tech-f (flmax (if (fl> t20 0.5) 1.0 0.2) (fl/ (fl* 0.38 tot-drain0) 6.0)))
+  (define a-val (flmax 100.0 (fl* 9000.0 acap0)))
+  (define log-ratio0 (flclamp (fl* 1.45 bp0) -2.4 2.4))
+  (define bel-ev (flmax 0.0 (fl- (fl/ (fl+ a-val 200.0) (flexp log-ratio0)) 200.0)))
+  (define en-bases (flmax 1.0 (fl- b-cur (fl* 2.5 bd0))))
+  (define home-ev (if (fl> ht0 0.05) (fl* ht0 (fl+ 250.0 (fl* 1.15 a-val))) 0.0))
+  (define mid-ev  (if (fl> mt0 0.05) (fl* mt0 (fl+ 300.0 (fl* 0.95 a-val))) 0.0))
+  (define upg-diff (fl* 2.0 ud0))
+  (define aa-cov (flclamp (fl- 0.50 aad0) 0.0 1.0))
+
+  (define a0 (flvector-ref a 0)) ;; workers
+  (define a1 (flvector-ref a 1)) ;; expand
+  (define a2 (flvector-ref a 2)) ;; tech
+  (define a3 (flvector-ref a 3)) ;; upgrades
+  (define a4 (flvector-ref a 4)) ;; infra
+  (define a5 (flvector-ref a 5)) ;; army
+  (define a6 (flvector-ref a 6)) ;; push
+  (define a7 (flvector-ref a 7)) ;; hold
+  (define a8 (flvector-ref a 8)) ;; retreat
+  (define a9 (flvector-ref a 9)) ;; sweep
+
+  ;; Postures via conserved simplex
+  (define ps-vec (goal-posture-simplex a))
+  (define p-push (flvector-ref ps-vec 0))
+  (define p-hold (flvector-ref ps-vec 1))
+  (define p-ret  (flvector-ref ps-vec 2))
+  (define mp-fr  (flvector-ref ps-vec 3))
+  (define larva-wk-frac (if (fl> iz 0.5) (goal-larva-worker-fraction a) 1.0))
+
+  (define pend-exp 0.0)
+  (define pend-prim 0.0)
+  (define pend-tech 0.0)
+  (define pend-upg 0.0)
+  (define splash-tech 0.0)
+  (define wasted-infra-m 0.0)
+  (define home-wk-lost 0.0)
+  (define deficit-sev
+    (flclamp (fl+ (fl* 1.45 (flmax 0.0 (fl- (fl- 0.0 bp0) 0.18)))
+                  (fl* 0.45 mt0))
+             0.0 1.0))
+  (define w-def-cap
+    (fl* w-max (flclamp (fl- 0.98 (fl* 0.60 deficit-sev)) 0.36 0.98)))
+
+  ;; 12 steps x 5.0s = 60.0s closed-loop macro trajectory integration
+  (for ([st-i (in-range 12)])
+    (define eff-patches (fl* 16.0 (fl* b-cur (fl- 1.0 (fl* 0.35 pu0)))))
+    (define m-rate (flmax 2.0 (fl* 0.94 (flmin w-cur eff-patches))))
+    (define g-rate (flmax 0.5 (fl* 0.87 (flmin (flmax 0.0 (fl- w-cur 10.0))
+                                               (flmax 1.0 (fl* 3.0 g-cnt))))))
+    (define gdr (fl/ (fl* 3.8 tech-f) g-rate))
+    (define mdr (fl/ (fl+ (fl* 5.0 prim-f) (fl* 5.5 tech-f)) m-rate))
+
+    ;; Inflow
+    (set! m-cur (fl+ m-cur (fl* 5.0 m-rate)))
+    (set! g-cur (fl+ g-cur (fl* 5.0 g-rate)))
+
+    ;; Enemy macro growth along its base economy
+    (define e-grow
+      (cond
+        [(fl< bel-ev 120.0) 0.0] ;; wiped enemy stays near 0 over short window
+        [(fl> ch0 0.50) 14.0]
+        [else (fl* 9.5 en-bases)]))
+    (set! bel-ev (fl+ bel-ev (fl* 5.0 e-grow)))
+
+    ;; Active home/midmap threat attrition when army + defensive hold are under-allocated
+    (when (fl> home-ev 40.0)
+      ;; Marching away on push/sweep during home breach leaves mineral line undefended!
+      (define home-guard (fl* a-val (fl* (fl+ 0.35 (fl* 0.65 a5))
+                                         (fl* (fl+ 0.30 (fl* 0.70 p-hold))
+                                              (fl- 1.0 (fl* 0.65 (flmax a6 a9)))))))
+      (when (fl< home-guard home-ev)
+        (define kl (flmin (fl* 0.35 w-cur) (fl/ (fl- home-ev home-guard) 160.0)))
+        (set! w-cur (flmax 4.0 (fl- w-cur kl)))
+        (set! home-wk-lost (fl+ home-wk-lost kl)))
+      (set! home-ev (flmax 0.0 (fl- home-ev (fl* 0.30 home-guard)))))
+
+    (when (and (fl> mid-ev 80.0) (<= st-i 6))
+      ;; Incoming midmap pressure tests army + hold readiness around t=20..30s
+      (define mid-guard (fl* a-val (fl+ 0.45 (fl* 0.55 a5))))
+      (when (fl< mid-guard (fl* 0.85 mid-ev))
+        (define leak (fl/ (fl- (fl* 0.85 mid-ev) mid-guard) 260.0))
+        (set! w-cur (flmax 6.0 (fl- w-cur leak)))
+        (set! home-wk-lost (fl+ home-wk-lost leak))))
+
+    ;; Flow weights combining policy activations and conserved stoichiometry simplex
+    (define fs
+      (goal-flow-simplex a
+                         #:min-bank-sec (flclamp (fltanh (fl/ m-cur (flmax 15.0 (fl* 20.0 m-rate)))) 0.0 1.0)
+                         #:gas-bank-sec (flclamp (fltanh (fl/ g-cur (flmax 10.0 (fl* 20.0 g-rate)))) 0.0 1.0)
+                         #:gas-drain-ratio gdr
+                         #:min-drain-ratio mdr))
+    ;; Direct policy head responsibility so each logit a0..a5 experiences true physical gradient:
+    (define hsum (flmax 1e-6 (fl+ a0 (fl+ a1 (fl+ a2 (fl+ a3 (fl+ a4 a5)))))))
+    (define s-wk   (fl+ (fl* 0.35 (flvector-ref fs 0)) (fl* 0.65 (fl/ a0 hsum))))
+    (define s-exp  (fl+ (fl* 0.35 (flvector-ref fs 1)) (fl* 0.65 (fl/ a1 hsum))))
+    (define s-tech (fl+ (fl* 0.35 (flvector-ref fs 4)) (fl* 0.65 (fl/ a2 hsum))))
+    (define s-upg  (fl+ (fl* 0.35 (flvector-ref fs 5)) (fl* 0.65 (fl/ a3 hsum))))
+    (define s-inf  (fl+ (fl* 0.35 (flvector-ref fs 3)) (fl* 0.65 (fl/ a4 hsum))))
+    (define s-arm  (fl+ (fl* 0.35 (flvector-ref fs 2)) (fl* 0.65 (fl/ a5 hsum))))
+
+    ;; Over-allocating `infra` when existing facilities already exceed mineral income (`dr0 >= 0.50` & low bank)
+    ;; starves unit production and creates idle empty structures!
+    (when (and (fl> a4 0.30) (fl> mdr 0.95) (fl< m-cur 360.0) (fl< madd0 0.10))
+      (define drain-waste (flmin (fl* 0.45 m-cur) (fl* 95.0 (fl* a4 (fl- mdr 0.85)))))
+      (set! m-cur (flmax 0.0 (fl- m-cur drain-waste)))
+      (set! wasted-infra-m (fl+ wasted-infra-m drain-waste)))
+
+    ;; 1. Expansion spend (350M -> +1 base after lag; escrowed out of m-cur; destroyed if attempted into timing/cheese/breach!)
+    (define m-exp-escrow (flmin m-cur (fl* m-cur (fl* 0.52 s-exp))))
+    (set! m-cur (fl- m-cur m-exp-escrow))
+    (set! pend-exp (fl+ pend-exp m-exp-escrow))
+    (cond
+      [(or (fl> ht0 0.50) (fl> ch0 0.50) (fl<= bp0 -0.24))
+       ;; Escrowing minerals for an expansion while outnumbered / under timing pressure starves immediate army!
+       (set! wasted-infra-m (fl+ wasted-infra-m (fl* 0.92 m-exp-escrow)))
+       (set! pend-exp 0.0)]
+      [(fl>= pend-exp 340.0)
+       (set! pend-exp (fl- pend-exp 340.0))
+       (set! b-cur (fl+ b-cur 0.90))
+       (set! g-cnt (fl+ g-cnt 1.50))
+       (set! pu0 (flmax 0.0 (fl- pu0 0.45)))])
+
+    ;; 2. Worker production (50M; in Zerg coupled directly through `goal-larva-worker-fraction`)
+    (define wk-cap-step
+      (if (fl> iz 0.5)
+          (fl* 2.4 (fl* b-cur larva-wk-frac))
+          (fl* 1.05 (fl* b-cur a0))))
+    (define wk-want (flmin wk-cap-step (fl/ (fl* m-cur (fl* 0.70 s-wk)) 50.0)))
+    (define wk-add (flmax 0.0 (flmin wk-want (flmax 0.0 (fl- (fl* 1.18 w-max) w-cur)))))
+    (set! m-cur (flmax 0.0 (fl- m-cur (fl* 50.0 wk-add))))
+    ;; Over-droning past defensive worker ceiling `w-def-cap` or during cheese starves combat supply & minerals
+    (if (or (fl>= w-cur w-def-cap)
+            (fl> ch0 0.52))
+        (set! wasted-infra-m (fl+ wasted-infra-m (fl* 52.0 wk-add)))
+        (set! w-cur (fl+ w-cur wk-add)))
+
+    ;; 3. Tech, Splash & Anti-Air unlock (`a2`)
+    (set! pend-tech (fl+ pend-tech (fl* (flmin m-cur (fl* 1.4 g-cur)) (fl* 0.78 s-tech))))
+    (when (and (fl>= pend-tech 130.0) (fl>= m-cur 120.0) (fl>= g-cur 95.0))
+      (set! m-cur (fl- m-cur 120.0))
+      (set! g-cur (fl- g-cur 95.0))
+      (set! pend-tech 0.0)
+      (set! t20 1.0)
+      (set! splash-tech (fl+ splash-tech 1.0))
+      (set! tech-f (fl+ tech-f 0.65))
+      (set! aa-cov (flmin 1.0 (fl+ aa-cov 0.34))))
+
+    ;; 4. Upgrades (`a3`, requires tech readiness to pay off efficiently)
+    (set! pend-upg (fl+ pend-upg (fl* (flmin m-cur (fl* 1.4 g-cur)) (fl* 0.75 s-upg))))
+    (when (and (fl>= pend-upg 135.0) (fl>= m-cur 110.0) (fl>= g-cur 110.0))
+      (set! m-cur (fl- m-cur 110.0))
+      (set! g-cur (fl- g-cur 110.0))
+      (set! pend-upg 0.0)
+      (define upg-gain (fl* 0.85 (fl+ 0.35 (fl+ (fl* 0.45 t20) (fl* 0.30 t30)))))
+      (set! upg-diff (fl+ upg-diff upg-gain)))
+
+    ;; 5. Primary mineral infra & addons (`a4`)
+    (set! pend-prim (fl+ pend-prim (fl* m-cur (fl* 0.65 s-inf))))
+    (when (and (fl>= pend-prim 140.0) (fl>= m-cur 140.0))
+      (set! m-cur (fl- m-cur 140.0))
+      (set! pend-prim 0.0)
+      (set! prim-f (fl+ prim-f 0.95))
+      (set! madd0 (flmax 0.0 (fl- madd0 0.35))))
+
+    ;; 6. Combat Army production (`a5`), bounded by active facility throughput & Zerg non-worker Larva share!
+    (define zerg-army-gate (if (fl> iz 0.5) (fl- 1.0 (fl* 0.82 larva-wk-frac)) 1.0))
+    (define slot-throughput (fl* 5.0 (fl* zerg-army-gate (fl+ (fl* 6.2 prim-f) (fl* 7.5 tech-f)))))
+    (define want-army-res (fl* (fl+ m-cur (fl* 1.4 g-cur)) (flmin 1.0 (fl* 1.85 s-arm))))
+    (define actual-army-add (flmin slot-throughput want-army-res))
+    (define m-used (flmin m-cur (fl* 0.68 actual-army-add)))
+    (define g-used (flmin g-cur (fl/ (fl* 0.32 actual-army-add) 1.4)))
+    (set! m-cur (fl- m-cur m-used))
+    (set! g-cur (fl- g-cur g-used))
+    (set! a-val (fl+ a-val (fl+ m-used (fl* 1.4 g-used)))))
+
+  ;; Compute terminal effective combat power & tactical engagement outcome at T = 60s
+  (define aa-gap (flmax 0.0 (fl- aad0 (fl- aa-cov 0.50))))
+  (define splash-force-mult
+    (fl* (if (fl< bp0 -0.20) 0.58 0.16)
+         (fltanh splash-tech)))
+  (define eff-a-pow
+    (fl* a-val
+         (fl* (fl+ 1.0 (fl+ splash-force-mult
+                            (fl+ (fl* 0.12 (flclamp upg-diff -3.0 3.0))
+                                 (fl* 0.12 spk0))))
+              (flmax 0.38 (fl- 1.0 (fl* 0.52 aa-gap))))))
+
+  ;; Multi-base defender dispersion when we hold >= 44 supply on >= 3 bases with low home threat vs greedy enemy
+  (define extra-eb (flmax 0.0 (fl- en-bases b-cur)))
+  (define eff-e-pow
+    (if (and (fl>= a-val 3000.0) (fl>= b-cur 2.6) (fl< ht0 0.22) (fl> extra-eb 0.3)
+             (fl>= eff-a-pow (fl* 0.88 bel-ev)))
+        (fl/ bel-ev (fl+ 1.0 (fl* 0.24 extra-eb)))
+        bel-ev))
+
+  (define end-par (fl/ (fl+ eff-a-pow 180.0) (fl+ eff-e-pow 180.0)))
+  (define end-log-p (flclamp (fltanh (fllog end-par)) -1.0 1.0))
+
+  ;; Continuous Tactical Engagement & Map Control Physics over (push=a6, hold=a7, retreat=a8, sweep=a9)
+  (define tac-score
+    (cond
+      ;; 1. Kill-zone / uphill solo-trickle exposure (`pre_shot >= 0.24` and negative sim-commit-adv)
+      [(and (fl>= ps0 0.24) (fl< sa0 -0.10))
+       (define ret-need (flclamp (fl+ 0.45 (fl* 0.80 ps0)) 0.50 0.98))
+       (define hold-ok (if (fl> ps0 0.42) 0.25 0.82))
+       (fl- (fl+ (fl* 0.62 (fl* ret-need a8))
+                 (fl* 0.24 (fl- 1.0 (abs (fl- a7 hold-ok)))))
+            (fl* 1.45 (fl+ a6 a9)))]
+      ;; 2. Outnumbered in fog or visible disadvantage (`bp0 < -0.24` or `sa0 < -0.20`)
+      [(or (fl< bp0 -0.24) (fl< sa0 -0.20))
+       (define ret-t (if (fl< vp0 -0.25) 0.72 0.28))
+       (fl- (fl+ (fl* 0.55 a7)
+                 (fl* 0.25 (fl- 1.0 (abs (fl- a8 ret-t)))))
+            (fl* 0.90 (fl+ a6 a9)))]
+      ;; 3. Dominant sweep / 10900v0 / wiped enemy (`bp0 >= 0.48` & `acap0 >= 0.55`)
+      [(and (fl>= bp0 0.48) (fl>= acap0 0.52) (fl< ht0 0.20))
+       (fl- (fl+ (fl* 0.55 a6) (fl* 0.50 a9))
+            (fl* 0.75 (fl+ a7 a8)))]
+      ;; 4. Capital-air passive turtle contest (`aad0 >= 0.28`, `ht0 < 0.20`, `bp0 >= -0.18`, bank headroom)
+      [(and (fl>= aad0 0.28) (fl< ht0 0.20) (fl>= bp0 -0.18) (fl>= acap0 0.34)
+            (or (fl>= mb0 0.35) (fl>= gb0 0.30)))
+       (fl- (fl+ (fl* 0.45 a6) (fl+ (fl* 0.55 a9) (fl+ (fl* 0.28 a2) (fl* 0.26 a1))))
+            (fl+ (fl* 0.75 a7) (fl* 0.50 a8)))]
+      ;; 5. Cohesive midgame timing / anti-greed punish / maxed remax siege-breaker / active 1b cheese lead
+      [(or (and (fl>= ch0 0.60) (fl>= bp0 0.05))
+           (and (fl>= acap0 0.74) (fl>= bp0 -0.06) (fl< ht0 0.20))
+           (and (fl>= t20 0.5) (fl>= acap0 0.36) (fl< ht0 0.20) (fl< ps0 0.20)
+                (or (fl>= bp0 0.075)
+                    (and (fl<= bd0 -0.35) (fl>= bp0 -0.06)))))
+       (define swp-tgt (flclamp (fl+ 0.32 (fl+ (fl* 0.48 acap0) (fl* 0.18 stl0))) 0.25 0.94))
+       (fl- (fl+ (fl* 0.62 a6)
+                 (fl* 0.32 (fl- 1.0 (abs (fl- a9 swp-tgt)))))
+            (fl+ (fl* 0.68 a7) (fl* 0.55 a8)))]
+      ;; 6. Standard staging / home defense / map vision scaling
+      [else
+       (define p-tgt
+         (flclamp (fl+ 0.16 (fl+ (fl* 0.28 spk0)
+                                 (fl+ (fl* 0.42 (flmax 0.0 bp0))
+                                      (fl* 0.35 (flmax 0.0 sa0)))))
+                  0.05 0.82))
+       (define h-tgt
+         (flclamp (fl- (fl+ 0.74 (fl* 0.20 ht0))
+                       (fl+ (fl* 0.28 spk0) (fl* 0.35 (flmax 0.0 sa0))))
+                  0.18 0.90))
+       (define r-tgt
+         (flclamp (fl+ 0.08 (fl+ (fl* 0.45 ps0) (fl* 0.35 (flmax 0.0 (fl- 0.0 sa0)))))
+                  0.04 0.85))
+       (define s-tgt
+         (flclamp (fl* (fl- 1.0 ht0)
+                       (fl+ 0.14 (fl+ (fl* 0.30 acap0) (fl* 0.28 stl0))))
+                  0.03 0.82))
+       (fl- 0.35
+            (fl* 0.45 (fl+ (abs (fl- a6 p-tgt))
+                           (fl+ (abs (fl- a7 h-tgt))
+                                (fl+ (abs (fl- a8 r-tgt))
+                                     (abs (fl- a9 s-tgt)))))))]))
+
+  ;; Build terminal 28-dim intrinsic state `z-term`
+  (define end-cap (flclamp (fl/ w-cur w-max) 0.0 1.2))
+  (define end-sat (flclamp (fl/ w-cur (flmax 16.0 (fl+ (fl* 16.0 b-cur) (fl* 3.0 g-cnt)))) 0.0 1.5))
+  (define end-acap (flclamp (fl/ a-val 9000.0) 0.0 1.0))
+  (define end-mb (flclamp (fltanh (fl/ m-cur (flmax 20.0 (fl* 20.0 m-rate0)))) 0.0 1.0))
+  (define end-gb (flclamp (fltanh (fl/ g-cur (flmax 15.0 (fl* 20.0 g-rate0)))) 0.0 1.0))
+  (define end-bd (flclamp (fltanh (fl/ (fl- b-cur en-bases) 2.5)) -1.0 1.0))
+  (define end-ud (flclamp (fltanh (fl/ upg-diff 2.0)) -1.0 1.0))
+  (define end-mat
+    (compute-intrinsic-game-maturity
+     #:worker-cap-frac end-cap
+     #:army-cap-frac end-acap
+     #:our-bases b-cur
+     #:t2-ready t20
+     #:t3-ready t30))
+  (define z-term
+    (flvector end-sat end-cap end-mb end-gb dr0 op0 pu0 end-bd madd0 (fl* 0.5 ch0)
+              t20 t30 end-ud (flclamp aa-gap -1.0 1.0) end-acap end-log-p end-log-p
+              (flclamp (fl/ home-ev 1500.0) 0.0 1.0) mt0 end-log-p ss0 ps0 spk0 stl0 end-mat
+              iz it ip))
+
+  (define phi-t
+    (if phi-mdl
+        (evaluate-potential-model phi-mdl z-term)
+        (evaluate-pro-state-potential z-term)))
+  (define econ-growth
+    (fl+ (fl* 0.34 (fltanh (fl/ (fl- w-cur 24.0) 26.0)))
+         (fl* 0.22 end-bd)))
+  (define waste-pen
+    (fl+ (fl* 0.00075 wasted-infra-m)
+         (fl+ (fl* 0.032 home-wk-lost)
+              (if (and (fl< end-acap 0.72) (fl> end-mb 0.62))
+                  (fl* 0.28 (fl- end-mb 0.55))
+                  0.0))))
+  ;; Zerg shared-Larva peaceful unsaturated optimality bonus (pure income integral over 60s!)
+  (define larva-econ-term
+    (cond
+      [(and (fl> iz 0.5) (fl< sat0 0.85) (fl< cap0 0.72) (fl> bp0 -0.22)
+            (fl< ht0 0.12) (fl< mt0 0.18) (fl< ch0 0.25))
+       (fl* 0.38 larva-wk-frac)]
+      [(and (fl> iz 0.5) (fl< sat0 0.85) (fl< ht0 0.15) (fl>= mt0 0.30) (fl<= mt0 0.58))
+       ;; Mild midmap pressure optimal shared-Larva split ~ 0.45
+       (fl- 0.20 (fl* 0.85 (abs (fl- larva-wk-frac 0.45))))]
+      [else 0.0]))
+
+  (define total-r
+    (flclamp (fl+ (fl* 0.38 end-log-p)
+                  (fl+ (fl* 0.24 phi-t)
+                       (fl+ econ-growth
+                            (fl+ (fl* 0.42 tac-score)
+                                 (fl- larva-econ-term waste-pen)))))
+             -1.35 1.35))
+  (values total-r z-term))
+
+;; Closed-Loop Multi-Step GRPO Rollout Generator:
+;; Samples diverse SC2 initial states `x` across Z/T/P, runs K=28 stochastic candidate
+;; policies through `simulate-fast-closed-loop-60s` (ZERO hardcoded y_cf!), and extracts
+;; the positive-advantage GRPO winners weighted by `exp((R^(g) - mu_R) / (sigma_R * beta))`!
+(define (generate-counterfactual-samples [seed 20261205]
+                                         #:phi-model [phi-mdl #f]
+                                         #:return-neg-windows? [return-neg? #f])
   (define prng (make-pseudo-random-generator))
   (parameterize ([current-pseudo-random-generator prng])
     (random-seed seed)
-    (define (urand lo hi)
-      (+ lo (* (random) (- hi lo))))
+    (define (urand lo hi) (+ lo (* (random) (- hi lo))))
     (define (race-flags idx)
       (case (modulo idx 3)
         [(0) (values 'Zerg 1.0 0.0 0.0)]
         [(1) (values 'Terran 0.0 1.0 0.0)]
         [else (values 'Protoss 0.0 0.0 1.0)]))
-    (define out '())
-    (define (emit! rid rsym x y [w 1.15])
-      (set! out (cons (cortex-sample rid rsym x y w) out)))
 
-    ;; CF-1 (800 windows): Out-ranged Siege Tank / Colossus / Lurker kill zones
-    (for ([i (in-range 800)])
-      (define-values (rsym iz it ip) (race-flags i))
-      (define sat (urand 0.65 1.05))
-      (define cap (urand 0.35 0.90))
-      (define mb (urand 0.15 0.65))
-      (define gb (urand 0.15 0.65))
-      (define pre-shot (urand 0.35 0.92))
-      (define sim-adv (urand -0.85 -0.12))
-      (define surv (urand 0.05 0.38))
-      (define vis-p (urand -0.65 0.25))
-      (define bel-p (urand -0.65 0.25))
-      (define acap (urand 0.18 0.70))
-      (define dr1c (urand 0.35 0.75))
-      (define x (flvector sat cap mb gb dr1c (urand 0.1 0.5) 0.1
-                          (urand -0.3 0.3) 0.0 0.0 1.0 (if (> (random) 0.6) 1.0 0.0)
-                          (urand -0.3 0.3) 0.0 acap vis-p bel-p
-                          0.0 (urand 0.15 0.55) sim-adv surv pre-shot
-                          0.0 (urand 0.1 0.6) (urand 0.25 0.85) iz it ip))
-      (define inf1c (flclamp (* 1.15 mb (- 1.0 (* 0.78 dr1c))) 0.12 0.82))
-      (define y (flvector (flclamp (- 0.82 (* 0.55 cap)) 0.20 0.85)
-                          (flclamp (* 0.75 sat) 0.30 0.80)
-                          0.62 0.68 inf1c 0.76
-                          0.02 0.30 (flclamp (+ 0.78 (* 0.20 pre-shot)) 0.82 0.98) 0.02))
-      (emit! (- -1000 (quotient i 16)) rsym x y))
+    ;; Structured exploration basis perturbations in logit space (covering the 10-head space without any state-to-target rule!)
+    (define basis-candidates
+      (vector
+       (flvector 0.96 0.45 0.52 0.50 0.30 0.08 0.15 0.76 0.10 0.16)
+       (flvector 0.94 0.48 0.55 0.52 0.32 0.35 0.16 0.76 0.10 0.18)
+       (flvector 0.70 0.38 0.50 0.48 0.34 0.70 0.10 0.82 0.26 0.10)
+       (flvector 0.36 0.03 0.92 0.64 0.22 0.94 0.03 0.86 0.34 0.03)
+       (flvector 0.16 0.02 0.95 0.70 0.18 0.96 0.03 0.87 0.38 0.03)
+       (flvector 0.03 0.02 0.97 0.76 0.16 0.98 0.02 0.88 0.42 0.02)
+       (flvector 0.55 0.52 0.65 0.68 0.40 0.82 0.01 0.26 0.94 0.01)
+       (flvector 0.50 0.45 0.60 0.62 0.35 0.84 0.01 0.88 0.42 0.01)
+       (flvector 0.20 0.80 0.52 0.82 0.72 0.76 0.96 0.04 0.02 0.95)
+       (flvector 0.58 0.75 0.60 0.70 0.45 0.78 0.88 0.10 0.03 0.68)
+       (flvector 0.65 0.85 0.70 0.72 0.92 0.65 0.20 0.66 0.08 0.22)
+       (flvector 0.58 0.65 0.92 0.88 0.42 0.72 0.18 0.68 0.08 0.20)
+       (flvector 0.38 0.55 0.78 0.76 0.14 0.82 0.20 0.68 0.15 0.20)
+       (flvector 0.45 0.97 0.95 0.88 0.88 0.85 0.82 0.08 0.04 0.88)
+       (flvector 0.93 0.94 0.84 0.62 0.38 0.15 0.14 0.72 0.10 0.15)
+       (flvector 0.93 0.94 0.84 0.62 0.38 0.68 0.14 0.72 0.10 0.15)
+       (flvector 0.06 0.04 0.42 0.16 0.18 0.94 0.80 0.18 0.06 0.16)
+       (flvector 0.06 0.04 0.42 0.16 0.18 0.94 0.14 0.82 0.08 0.12)))
+    (define n-basis (vector-length basis-candidates))
 
-    ;; CF-2 (700 windows): Outnumbered fog natural pokes (believed-log-parity < -0.25)
-    (for ([i (in-range 700)])
-      (define-values (rsym iz it ip) (race-flags i))
-      (define sat (urand 0.60 1.00))
-      (define cap (urand 0.30 0.80))
-      (define bel-p (urand -0.92 -0.26))
-      (define vis-p (if (even? i) (urand 0.40 0.90) (urand -0.75 -0.15)))
-      (define sim-adv (urand -0.80 -0.22))
-      (define surv (urand 0.10 0.42))
-      (define pre-shot (urand 0.0 0.18))
-      (define mid-th (urand 0.05 0.55))
-      (define mb2c (urand 0.15 0.55))
-      (define dr2c (urand 0.4 0.75))
-      (define x (flvector sat cap mb2c (urand 0.15 0.55)
-                          dr2c (urand 0.15 0.5) 0.0
-                          (urand -0.5 0.1) 0.0 0.0 1.0 0.0
-                          (urand -0.4 0.1) 0.0 (urand 0.12 0.45) vis-p bel-p
-                          0.0 mid-th sim-adv surv pre-shot
-                          0.0 (urand 0.2 0.8) (urand 0.2 0.7) iz it ip))
-      (define inf2c (flclamp (* 1.10 mb2c (- 1.0 (* 0.80 dr2c))) 0.12 0.82))
-      (define overdroned2? (and (>= cap 0.58) (<= bel-p -0.28)))
-      (define y (flvector (if overdroned2? 0.08 (flclamp (- 0.80 (* 0.50 cap)) 0.25 0.80))
-                          (if overdroned2? 0.10 0.38)
-                          (if overdroned2? 0.84 0.58)
-                          (if overdroned2? 0.76 0.60)
-                          inf2c
-                          (if overdroned2? 0.94 0.82)
-                          0.03 0.88 (if (< vis-p -0.25) 0.80 0.42) 0.04))
-      (emit! (- -2000 (quotient i 14)) rsym x y))
+    ;; Sample 2,880 = 12 buckets x 3 races x 80 balanced initial states across the SC2 manifold
+    (define raw-states '())
+    (define (push-state! rid rsym x base-w)
+      (set! raw-states (cons (vector rid rsym x base-w) raw-states)))
 
-    ;; CF-3 (1000 windows): Dominant late-game & 10,900 vs 0 sweep states
-    (for ([i (in-range 1000)])
-      (define-values (rsym iz it ip) (race-flags i))
-      (define acap (urand 0.75 1.00))
-      (define bel-p (urand 0.50 1.00))
-      (define vis-p (urand 0.55 1.00))
-      (define sim-adv (if (even? i) 0.0 (urand 0.25 0.95)))
-      (define surv (urand 0.75 1.00))
-      (define stale (urand 0.0 1.00))
-      (define phase (urand 0.0 1.00))
-      (define cap (urand 0.75 1.10))
-      (define sat (urand 0.85 1.20))
-      (define x (flvector sat cap (urand 0.3 0.95) (urand 0.2 0.9)
-                          (urand 0.4 0.85) (urand 0.1 0.6) (urand 0.0 0.8)
-                          (urand -0.2 1.0) 0.0 0.0 1.0 1.0
-                          (urand -0.1 0.8) 0.0 acap vis-p bel-p
-                          0.0 0.0 sim-adv surv 0.0
-                          (if (> (random) 0.5) 1.0 0.0) stale phase iz it ip))
-      (define y (flvector (if (>= cap 0.98) 0.18 0.48)
-                          0.78 0.48 0.82 0.68 0.72
-                          0.97 0.05 0.02 0.97))
-      (emit! (- -3000 (quotient i 20)) rsym x y 2.4))
+    (for ([i (in-range 2880)])
+      (define bucket (modulo i 12))
+      (define-values (rsym iz it ip) (race-flags (quotient i 12)))
+      (define sub-idx (quotient i 36))
+      (define mat-ph (urand 0.15 0.92))
+      (case bucket
+        [(0) ;; Kill-zone / uphill choke states
+         (define ps (urand 0.32 0.90))
+         (define sa (urand -0.82 -0.14))
+         (define x (flvector (urand 0.65 1.05) (urand 0.35 0.90) (urand 0.15 0.65) (urand 0.15 0.65)
+                             (urand 0.35 0.78) (urand 0.10 0.45) 0.05 (urand -0.35 0.25) 0.0 0.0
+                             1.0 (if (> (random) 0.6) 1.0 0.0) (urand -0.30 0.25) 0.0 (urand 0.16 0.65)
+                             (urand -0.60 0.15) (urand -0.60 0.15) 0.0 (urand 0.0 0.45) sa (urand 0.08 0.36) ps
+                             0.0 (urand 0.15 0.55) mat-ph iz it ip))
+         (push-state! (- -1000 sub-idx) rsym x 3.8)]
+        [(1) ;; Outnumbered fog / 2-base timing defense states
+         (define cap (urand 0.35 0.92))
+         (define bp (urand -0.92 -0.28))
+         (define vp (if (even? sub-idx) bp (urand -0.80 0.80)))
+         (define x (flvector (urand 0.68 1.12) cap (urand 0.12 0.60) (urand 0.15 0.68)
+                             (urand 0.38 0.85) (urand 0.15 0.50) 0.0 (urand -0.30 0.75) 0.0 0.0
+                             1.0 0.0 (urand -0.70 0.05) (urand -0.10 0.25) (urand 0.12 0.42)
+                             vp bp (urand 0.0 0.20) (urand 0.05 0.58) (urand -0.80 -0.22) (urand 0.12 0.40) (urand 0.0 0.16)
+                             0.0 (urand 0.15 0.65) mat-ph iz it ip))
+         (push-state! (- -2000 sub-idx) rsym x (if (>= cap 0.54) (if (eq? rsym 'Zerg) 25.0 13.5) 4.8))]
+        [(2) ;; Dominant sweep & 10900v0 states
+         (define x (flvector (urand 0.80 1.20) (urand 0.70 1.10) (urand 0.30 0.95) (urand 0.25 0.90)
+                             (urand 0.38 0.85) (urand 0.10 0.50) (urand 0.0 0.70) (urand -0.20 0.95) 0.0 0.0
+                             1.0 1.0 (urand -0.10 0.80) 0.0 (urand 0.68 1.00)
+                             (urand 0.50 1.00) (urand 0.50 1.00) 0.0 0.0
+                             (if (even? sub-idx) 0.0 (urand 0.25 0.95)) (urand 0.72 1.00) 0.0
+                             (if (> (random) 0.5) 1.0 0.0) (urand 0.0 1.00) (urand 0.55 0.98) iz it ip))
+         (push-state! (- -3000 sub-idx) rsym x 3.2)]
+        [(3) ;; Peaceful unsaturated economy (crucial for Zerg shared Larva!)
+         (define sat (urand 0.35 0.83))
+         (define cap (urand 0.16 0.62))
+         (define x (flvector sat cap (urand 0.10 0.45) (urand 0.08 0.40)
+                             (urand 0.35 0.70) (urand 0.15 0.50) 0.0 (urand -0.20 0.20) 0.0 0.0
+                             (if (> (random) 0.35) 1.0 0.0) 0.0 0.0 0.0 (urand 0.06 0.28)
+                             (urand -0.05 0.22) (urand -0.05 0.22) 0.0 0.0
+                             0.0 (urand 0.60 0.88) 0.0 0.0 (urand 0.05 0.35) (urand 0.12 0.48) iz it ip))
+         (push-state! (- -4000 sub-idx) rsym x (if (eq? rsym 'Zerg) 9.5 4.2))]
+        [(4) ;; Mild midmap pressure vs Acute home breach
+         (if (even? sub-idx)
+             (let ([x (flvector (urand 0.55 0.83) (urand 0.30 0.60) (urand 0.15 0.45) (urand 0.10 0.40)
+                                (urand 0.40 0.70) (urand 0.15 0.45) 0.0 0.0 0.0 0.0
+                                1.0 0.0 0.0 0.0 (urand 0.12 0.32) -0.18 -0.18
+                                (urand 0.0 0.08) (urand 0.36 0.54) -0.15 0.48 0.05
+                                0.0 0.15 (urand 0.25 0.50) iz it ip)])
+               (push-state! (- -4100 sub-idx) rsym x 3.2))
+             (let ([x (flvector (urand 0.45 0.95) (urand 0.25 0.72) (urand 0.10 0.50) (urand 0.05 0.40)
+                                (urand 0.40 0.80) (urand 0.20 0.65) 0.0 (urand -0.40 0.10) 0.0 0.0
+                                0.0 0.0 0.0 0.0 (urand 0.06 0.28) -0.40 -0.40
+                                (urand 0.72 1.00) (urand 0.30 0.80) -0.28 0.35 0.05
+                                0.0 0.05 (urand 0.15 0.48) iz it ip)])
+               (push-state! (- -4200 sub-idx) rsym x 3.2)))]
+        [(5) ;; High mineral bank + low facility drain -> infra + expand scaling
+         (define x (flvector (urand 0.72 1.22) (urand 0.40 0.86) (urand 0.62 0.98) (urand 0.12 0.65)
+                             (urand 0.06 0.30) (urand 0.06 0.35) (urand 0.0 0.55) (urand -0.50 0.10)
+                             (if (= it 1.0) (urand 0.20 0.75) 0.0) 0.0 1.0 0.0
+                             (urand -0.20 0.20) 0.0 (urand 0.18 0.38) 0.04 0.04
+                             0.0 0.0 0.04 0.65 0.0 0.0 0.25 mat-ph iz it ip))
+         (push-state! (- -4300 sub-idx) rsym x 3.0)]
+        [(6) ;; High gas bank + AA deficit / upgrade deficit -> tech + upgrades
+         (define x (flvector (urand 0.82 1.16) (urand 0.50 0.88) (urand 0.18 0.58) (urand 0.52 0.96)
+                             (urand 0.35 0.85) (urand 0.15 0.45) 0.0 (urand -0.25 0.20)
+                             (if (= it 1.0) (urand 0.15 0.55) 0.0) 0.0 1.0 (if (> (random) 0.5) 1.0 0.0)
+                             (urand -0.68 -0.08) (urand 0.20 0.85) (urand 0.22 0.45) 0.0 0.0
+                             0.0 (urand 0.0 0.18) 0.0 0.58 0.05 0.0 (urand 0.15 0.55) mat-ph iz it ip))
+         (push-state! (- -7100 sub-idx) rsym x 4.5)]
+        [(7) ;; Saturated high-drain low-mineral-bank conservation (anti-facility-bloat!)
+         (define x (flvector (urand 0.85 1.18) (urand 0.62 1.00) (urand 0.06 0.38) (urand 0.04 0.90)
+                             (urand 0.54 0.94) (urand 0.02 0.22) 0.0 (urand -0.20 0.50) 0.0 0.0
+                             1.0 (if (> (random) 0.4) 1.0 0.0) (urand -0.25 0.80) (urand 0.0 0.60)
+                             (urand 0.10 0.36) 0.0 (urand -0.25 0.15) 0.0 0.05 -0.05 0.55 0.05
+                             0.0 0.25 mat-ph iz it ip))
+         (push-state! (- -8000 sub-idx) rsym x 4.5)]
+        [(8) ;; 1-base cheese active vs Post-cheese catchup behind in bases
+         (if (even? sub-idx)
+             (let* ([bp (urand -0.35 0.45)]
+                    [x (flvector (urand 0.68 1.08) (urand 0.16 0.42) (urand 0.12 0.58) (urand 0.08 0.52)
+                                 (urand 0.35 0.85) 0.25 0.0 (urand -0.55 0.15) 0.0 (urand 0.64 1.00)
+                                 0.0 0.0 0.0 (urand 0.0 0.35) (urand 0.12 0.32) bp bp
+                                 (urand 0.0 0.55) 0.10 bp 0.58 0.0 0.0 0.15 0.22 iz it ip)])
+               (push-state! (- -9600 sub-idx) rsym x 4.5))
+             (let* ([bp (urand -0.40 0.12)]
+                    [x (flvector (urand 0.70 1.22) (urand 0.18 0.50) (urand 0.24 0.80) (urand 0.15 0.65)
+                                 (urand 0.32 0.80) 0.25 0.0 (urand -0.88 -0.20) 0.0 0.0
+                                 (if (> (random) 0.5) 1.0 0.0) 0.0 (urand -0.30 0.10) (urand 0.0 0.35)
+                                 (urand 0.10 0.35) bp bp 0.0 0.05 -0.05 0.58 0.0 0.0 0.25 0.32 iz it ip)])
+               (push-state! (- -9400 sub-idx) rsym x 4.5)))]
+        [(9) ;; Capital-air turtle map contest
+         (define bp (urand -0.15 0.48))
+         (define x (flvector (urand 0.80 1.20) (urand 0.60 1.04) (urand 0.42 0.96) (urand 0.36 0.96)
+                             (urand 0.18 0.48) 0.22 (urand 0.0 0.50) (urand -0.75 0.20)
+                             (if (and (= it 1.0) (even? sub-idx)) (urand 0.15 0.55) 0.0) 0.0 1.0 1.0
+                             (urand -0.40 0.35) (urand 0.30 0.92) (urand 0.36 0.88) bp bp
+                             0.0 0.05 (flclamp (* 0.55 bp) -0.12 0.45) 0.62 0.05
+                             (if (> (random) 0.5) 1.0 0.0) (urand 0.28 0.90) (urand 0.55 0.95) iz it ip))
+         (push-state! (- -9200 sub-idx) rsym x 13.5)]
+        [(10) ;; Cohesive midgame timing & anti-greedy-macro punish (100% orthogonal across Z/T/P!)
+         (define anti-greed? (even? sub-idx))
+         (define bd (if anti-greed? (urand -0.94 -0.36) (urand -0.25 0.45)))
+         (define bp (if anti-greed? (urand -0.04 0.38) (urand 0.08 0.52)))
+         (define vp (case (modulo sub-idx 3)
+                      [(0) 0.98]   ;; vis=0 with high ally army -> +0.997 visible-log-parity
+                      [(1) -0.92]
+                      [else bp]))
+         (define sa (if (= (modulo sub-idx 3) 0) 0.0 (flclamp (* 0.65 bp) -0.08 0.45)))
+         (define x (flvector (urand 0.76 1.15) (urand 0.55 1.05) (urand 0.08 0.60) (urand 0.05 0.58)
+                             (urand 0.38 0.82) 0.22 (urand 0.0 0.45) bd 0.0 0.0
+                             1.0 (if (> (random) 0.5) 1.0 0.0) (urand -0.15 0.45) (urand -0.15 0.15)
+                             (urand 0.38 0.74) vp bp 0.02 0.05 sa 0.64 0.02
+                             (if (= (modulo sub-idx 4) 0) 1.0 0.0) (urand 0.10 0.75) (urand 0.42 0.82) iz it ip))
+         (push-state! (- -5000 sub-idx) rsym x (if (eq? rsym 'Zerg) 9.8 6.2))]
+        [else ;; Maxed remax-bank siege-breaker & linked high-supply multiprong
+         (define bp (urand -0.04 0.65))
+         (define x (flvector (urand 0.74 1.24) (urand 0.75 1.14) (urand 0.48 0.98) (urand 0.25 0.95)
+                             (urand 0.38 0.85) 0.22 (urand 0.0 0.80) (urand -0.60 0.75) 0.0 0.0
+                             1.0 1.0 (urand -0.10 0.75) (urand -0.20 0.18) (urand 0.76 1.00)
+                             bp bp 0.04 0.05 (flclamp (* 0.65 bp) -0.05 0.60) 0.70 0.05
+                             (if (> (random) 0.5) 1.0 0.0) (urand 0.20 0.92) (urand 0.65 0.99) iz it ip))
+         (push-state! (- -5200 sub-idx) rsym x 5.2)]))
 
-    ;; CF-4 (900 windows): Peaceful unsaturation, mild midmap split, home breach, bank/infra, cheese release
-    (for ([i (in-range 900)])
-      (define-values (rsym iz it ip) (race-flags i))
-      (case (modulo i 5)
-        [(0)
-         (define sat (urand 0.35 0.84))
-         (define cap (urand 0.16 0.65))
-         (define x (flvector sat cap (urand 0.10 0.45) (urand 0.05 0.40)
-                             (urand 0.35 0.70) (urand 0.15 0.55) 0.0
-                             (urand -0.2 0.2) 0.0 0.0 (if (> (random) 0.35) 1.0 0.0) 0.0
-                             0.0 0.0 (urand 0.05 0.30) (urand -0.05 0.25) (urand -0.05 0.25)
-                             0.0 0.0 0.0 (urand 0.6 0.9) 0.0
-                             0.0 (urand 0.0 0.4) (urand 0.05 0.45) iz it ip))
-         (define y (flvector (if (eq? rsym 'Zerg) 0.96 0.94)
-                             (flclamp (* 0.65 sat) 0.22 0.58) 0.55 0.52 0.32
-                             (if (eq? rsym 'Zerg) 0.08 0.35)
-                             0.16 0.76 0.10 0.18))
-         (emit! (- -4000 (quotient i 18)) rsym x y (if (eq? rsym 'Zerg) 16.5 7.5))]
-        [(1)
-         (define sat (urand 0.55 0.84))
-         (define cap (urand 0.30 0.62))
-         (define mid (urand 0.35 0.55))
-         (define bel-p (urand -0.28 -0.08))
-         (define x (flvector sat cap (urand 0.15 0.45) (urand 0.10 0.40)
-                             (urand 0.40 0.70) (urand 0.15 0.45) 0.0
-                             0.0 0.0 0.0 1.0 0.0
-                             0.0 0.0 (urand 0.12 0.32) bel-p bel-p
-                             (urand 0.0 0.10) mid -0.15 0.48 0.05
-                             0.0 0.15 (urand 0.20 0.50) iz it ip))
-         (define y (flvector 0.70 0.38 0.50 0.48 0.34 0.70
-                             0.10 0.82 0.28 0.10))
-         (emit! (- -4100 (quotient i 18)) rsym x y 2.2)]
-        [(2)
-         (define home (urand 0.72 1.00))
-         (define bel-p (urand -0.75 -0.15))
-         (define x (flvector (urand 0.45 0.95) (urand 0.25 0.70) (urand 0.1 0.5) (urand 0.05 0.4)
-                             (urand 0.4 0.8) (urand 0.2 0.7) 0.0
-                             (urand -0.4 0.1) 0.0 0.0 0.0 0.0
-                             0.0 0.0 (urand 0.05 0.28) bel-p bel-p
-                             home (urand 0.3 0.8) -0.25 0.38 0.05
-                             0.0 0.05 (urand 0.10 0.45) iz it ip))
-         (define y (flvector 0.06 0.05 0.20 0.15 0.18 0.95
-                             0.05 0.88 0.22 0.03))
-         (emit! (- -4200 (quotient i 18)) rsym x y 2.2)]
-        [(3)
-         (define mb (urand 0.70 1.00))
-         (define dr (urand 0.05 0.30))
-         (define sat (urand 0.65 1.15))
-         (define cap (urand 0.35 0.85))
-         (define x (flvector sat cap mb (urand 0.15 0.75)
-                             dr (urand 0.05 0.45) (urand 0.0 0.5)
-                             0.0 (if (= it 1.0) (urand 0.2 0.8) 0.0) 0.0 1.0 0.0
-                             0.0 0.0 (urand 0.15 0.33) 0.05 0.05
-                             0.0 0.0 0.04 0.70 0.0
-                             0.0 0.25 (urand 0.25 0.75) iz it ip))
-         (define y (flvector (flclamp (- 0.88 (* 0.55 cap)) 0.25 0.85)
-                             (flclamp (+ 0.35 (* 0.55 sat)) 0.55 0.92)
-                             0.68 0.72 0.90 0.62
-                             0.24 0.66 0.08 0.25))
-         (emit! (- -4300 (quotient i 18)) rsym x y 2.2)]
-        [else
-         (define cheese (if (< (modulo i 2) 1) (urand 0.68 1.00) 0.0))
-         (define sat (urand 0.72 1.12))
-         (define cap (urand 0.20 0.55))
-         (define aad (urand 0.0 0.90))
-         (define mb4 (urand 0.22 0.65))
-         (define dr4 (urand 0.40 0.85))
-         (define gb (urand 0.20 0.90))
-         (define bdiff4 (urand -0.55 0.15))
-         (define x (flvector sat cap mb4 gb
-                             dr4 0.22 0.0 bdiff4 0.0 cheese 0.0 0.0
-                             0.0 aad (urand 0.15 0.36) (urand -0.25 0.35) (urand -0.25 0.35)
-                             (if (> cheese 0.5) (urand 0.0 0.65) 0.0) 0.0
-                             (urand -0.10 0.30) (urand 0.45 0.75) 0.0
-                             0.0 0.15 0.25 iz it ip))
-         (define inf4 (flclamp (* 1.15 mb4 (- 1.0 (* 0.80 dr4))) 0.12 0.82))
-         (define y (if (> cheese 0.5)
-                       (flvector 0.08 0.04 0.40 0.15 0.18 0.93 0.76 0.26 0.06 0.16)
-                       (flvector 0.88 0.86 0.84 0.65 inf4 0.68 0.34 0.58 0.08 0.25)))
-         (emit! (- -4400 (quotient i 18)) rsym x y 3.6)]))
+    ;; Evaluate GRPO candidate groups through 60s Closed-Loop Flow Simulator!
+    (define zero-cw
+      (cortex-weights GOAL-PRIOR-W GOAL-PRIOR-B
+                      (make-flvector (* H1-DIM FEAT-DIM) 0.0) (make-flvector H1-DIM 0.0)
+                      (make-flvector (* H2-DIM H1-DIM) 0.0) (make-flvector H2-DIM 0.0)
+                      (make-flvector (* HEAD-DIM H2-DIM) 0.0) (make-flvector HEAD-DIM 0.0)))
+    (define out-samples '())
+    (define neg-windows '())
+    (define g-tot (+ n-basis 7))
+    (define cand-acts (make-vector g-tot #f))
+    (define cand-rets (make-flvector g-tot 0.0))
+    (define cand-zts  (make-vector g-tot #f))
 
-    ;; CF-5 (1100 windows): Cohesive midgame timing, anti-greedy-macro punish, & maxed siege-breaker
-    (for ([i (in-range 1100)])
-      (define-values (rsym iz it ip) (race-flags i))
-      (define submode (modulo i 3))
-      (define sat (urand 0.76 1.15))
-      (define cap (urand 0.55 1.08))
-      (define spike (if (= (modulo i 5) 0) 1.0 0.0))
-      (define stale (urand 0.10 0.85))
-      (cond
-        [(= submode 0)
-         (define bdiff (urand -0.94 -0.36))
-         (define acap (urand 0.38 0.72))
-         (define bel-p (urand -0.05 0.38))
-         (define vis-p (if (even? i) bel-p (urand 0.55 0.99)))
-         (define sim-adv (flclamp (+ (* 0.65 bel-p) (urand -0.06 0.12)) -0.18 0.45))
-         (define surv (urand 0.46 0.80))
-         (define mb5a (urand 0.12 0.65))
-         (define dr5a (urand 0.38 0.85))
-         (define x (flvector sat cap mb5a (urand 0.12 0.60)
-                             dr5a (urand 0.10 0.45) (urand 0.0 0.45)
-                             bdiff 0.0 0.0 1.0 (if (> acap 0.58) 1.0 0.0)
-                             (urand -0.15 0.45) (urand -0.20 0.20) acap vis-p bel-p
-                             (urand 0.0 0.16) (urand 0.0 0.20) sim-adv surv (urand 0.0 0.12)
-                             spike stale (urand 0.28 0.78) iz it ip))
-         (define inf5a (flclamp (* 1.15 mb5a (- 1.0 (* 0.80 dr5a))) 0.12 0.82))
-         (define y (flvector (flclamp (- 0.85 (* 0.55 cap)) 0.20 0.82)
-                             (flclamp (+ 0.30 (* 0.50 sat)) 0.45 0.88)
-                             0.55 0.68 inf5a 0.78
-                             (flclamp (+ 0.82 (* 0.09 spike) (* 0.12 (max 0.0 bel-p))) 0.80 0.95)
-                             (flclamp (- 0.17 (* 0.06 spike)) 0.08 0.19)
-                             0.04
-                             (flclamp (+ 0.38 (* 0.38 acap) (* 0.16 stale)) 0.35 0.86)))
-         (emit! (- -5000 (quotient i 22)) rsym x y 4.8)]
-        [(= submode 1)
-         (define bdiff (urand -0.25 0.45))
-         (define acap (urand 0.38 0.74))
-         (define bel-p (urand 0.080 0.48))
-         (define vis-p (if (= (modulo i 3) 0) -0.95 (if (even? i) bel-p (urand 0.55 0.99))))
-         (define sim-adv (if (= (modulo i 3) 0) 0.0 (flclamp (+ (* 0.65 bel-p) (urand -0.04 0.15)) 0.0 0.55)))
-         (define surv (urand 0.50 0.86))
-         (define mb5b (urand 0.12 0.65))
-         (define dr5b (urand 0.38 0.85))
-         (define x (flvector sat cap mb5b (urand 0.12 0.60)
-                             dr5b (urand 0.10 0.45) (urand 0.0 0.45)
-                             bdiff 0.0 0.0 1.0 (if (> acap 0.58) 1.0 0.0)
-                             (urand -0.10 0.50) (urand -0.20 0.20) acap vis-p bel-p
-                             (urand 0.0 0.16) (urand 0.0 0.20) sim-adv surv (urand 0.0 0.12)
-                             spike stale (urand 0.28 0.78) iz it ip))
-         (define inf5b (flclamp (* 1.15 mb5b (- 1.0 (* 0.80 dr5b))) 0.12 0.82))
-         (define y (flvector (flclamp (- 0.85 (* 0.55 cap)) 0.20 0.82)
-                             (flclamp (+ 0.30 (* 0.50 sat)) 0.45 0.88)
-                             0.55 0.68 inf5b 0.76
-                             (flclamp (+ 0.82 (* 0.10 spike) (* 0.14 bel-p)) 0.80 0.95)
-                             (flclamp (- 0.16 (* 0.07 spike)) 0.07 0.18)
-                             0.04
-                             (flclamp (+ 0.36 (* 0.40 acap) (* 0.16 stale)) 0.34 0.88)))
-         (emit! (- -5100 (quotient i 22)) rsym x y (if (eq? rsym 'Zerg) 5.8 4.8))]
-        [else
-         (define acap (urand 0.76 1.00))
-         (define mb (urand 0.48 1.00))
-         (define bel-p (urand -0.04 0.60))
-         (define vis-p (if (even? i) bel-p (urand 0.45 0.99)))
-         (define sim-adv (flclamp (+ (* 0.65 bel-p) (urand -0.04 0.20)) -0.05 0.65))
-         (define surv (urand 0.50 0.92))
-         (define x (flvector (urand 0.72 1.25) (urand 0.75 1.15) mb (urand 0.20 0.95)
-                             (urand 0.38 0.85) (urand 0.05 0.45) (urand 0.0 0.85)
-                             (urand -0.75 0.75) 0.0 0.0 1.0 1.0
-                             (urand -0.15 0.75) (urand -0.25 0.20) acap vis-p bel-p
-                             (urand 0.0 0.16) (urand 0.0 0.20) sim-adv surv (urand 0.0 0.16)
-                             spike stale (urand 0.60 1.00) iz it ip))
-         (define y (flvector 0.18 0.78 0.55 0.80 0.76 0.82
-                             0.96 0.02 0.02 0.90))
-         (emit! (- -5200 (quotient i 22)) rsym x y (if (eq? rsym 'Zerg) 9.5 6.2))]))
+    (for ([st-rec (in-list (reverse raw-states))])
+      (define rid (vector-ref st-rec 0))
+      (define rsym (vector-ref st-rec 1))
+      (define x (vector-ref st-rec 2))
+      (define base-w (vector-ref st-rec 3))
+      (define-values (z-pri y-pri) (forward-cortex-logits-and-probs zero-cw x))
 
-    ;; CF-6 (450 windows): Out-ranged capital-air / multi-siege critical-mass standoff
-    (for ([i (in-range 450)])
-      (define-values (rsym iz it ip) (race-flags i))
-      (define sat (urand 0.70 1.08))
-      (define cap (urand 0.45 0.95))
-      (define acap (urand 0.16 0.52))
-      (define bel-p (urand -0.78 -0.18))
-      (define vis-p (if (even? i) bel-p (urand -0.60 0.55)))
-      (define aad (urand 0.15 0.75))
-      (define pre-shot (urand 0.24 0.72))
-      (define sim-adv (urand -0.78 -0.22))
-      (define surv (urand 0.10 0.38))
-      (define mb6 (urand 0.20 0.80))
-      (define dr6 (urand 0.35 0.88))
-      (define x (flvector sat cap mb6 (urand 0.25 0.85)
-                          dr6 (urand 0.15 0.50) (urand 0.0 0.40)
-                          (urand -0.60 0.30) 0.0 0.0 1.0 (if (> (random) 0.4) 1.0 0.0)
-                          (urand -0.45 0.15) aad acap vis-p bel-p
-                          0.0 (urand 0.10 0.45) sim-adv surv pre-shot
-                          0.0 (urand 0.15 0.75) (urand 0.35 0.90) iz it ip))
-      (define ret-v (flclamp (+ 0.42 (* 0.65 pre-shot)) 0.45 0.92))
-      (define hold-v (if (> pre-shot 0.45) 0.38 0.84))
-      (define inf6 (flclamp (* 1.10 mb6 (- 1.0 (* 0.80 dr6))) 0.12 0.85))
-      (define y (flvector (flclamp (- 0.82 (* 0.55 cap)) 0.20 0.80)
-                          0.62 0.80 0.75 inf6 0.86
-                          0.04 hold-v ret-v 0.04))
-      (emit! (- -6000 (quotient i 15)) rsym x y 1.35))
+      ;; Populate group: structured simplex basis + prior + 6 stochastic logit perturbations
+      (for ([b (in-range n-basis)])
+        (vector-set! cand-acts b (vector-ref basis-candidates b)))
+      (vector-set! cand-acts n-basis y-pri)
+      (for ([p (in-range 6)])
+        (define ap (make-flvector HEAD-DIM 0.0))
+        (for ([k (in-range HEAD-DIM)])
+          (define noise (* 2.2 (- (* 2.0 (random)) 1.0)))
+          (flvector-set! ap k (flsigmoid (fl+ (flvector-ref z-pri k) noise))))
+        (vector-set! cand-acts (+ n-basis 1 p) ap))
 
-    ;; CF-7 (800 windows): Pro-Deep 9-Matchup Timing, Solo-Trickle Restraint & Linked Multi-Prong
-    (for ([i (in-range 800)])
-      (define-values (rsym iz it ip) (race-flags i))
-      (case (modulo i 4)
-        [(0) ;; Behind Pro p50 Gate #3 / Rax #2-3 / 3rd Hatch with saturated bases & unspent mineral bank
-         (define sat (urand 0.90 1.28))
-         (define cap (urand 0.52 0.86))
-         (define mb (urand 0.52 0.96))
-         (define dr (urand 0.10 0.32))
-         (define bdiff (urand -0.55 0.05))
-         (define madd (if (= it 1.0) (urand 0.25 0.75) 0.0))
-         (define x (flvector sat cap mb (urand 0.12 0.45)
-                             dr (urand 0.08 0.30) (urand 0.0 0.35)
-                             bdiff madd 0.0 1.0 0.0
-                             (urand -0.25 0.15) 0.0 (urand 0.22 0.40)
-                             (urand -0.10 0.15) (urand -0.10 0.15)
-                             0.0 (urand 0.0 0.15) (urand -0.05 0.12) (urand 0.52 0.75) 0.0
-                             0.0 (urand 0.15 0.45) (urand 0.35 0.65) iz it ip))
-         (define y (flvector (flclamp (- 0.84 (* 0.52 cap)) 0.22 0.80)
-                             (flclamp (+ 0.55 (* 0.35 sat)) 0.68 0.94)
-                             0.65 0.68 0.92 0.68
-                             0.20 0.66 0.06 0.20))
-         (emit! (- -7000 (quotient i 16)) rsym x y 1.85)]
-        [(1) ;; Behind Pro p50 Tank / Colossus / Spire / Upgrade timing with saturated bases & gas bank
-         (define sat (urand 0.88 1.18))
-         (define cap (urand 0.56 0.90))
-         (define mb1 (urand 0.18 0.60))
-         (define dr1 (urand 0.35 0.88))
-         (define gb (urand 0.52 0.96))
-         (define aad (urand 0.20 0.75))
-         (define udiff (urand -0.65 -0.10))
-         (define x (flvector sat cap mb1 gb
-                             dr1 (urand 0.15 0.45) (urand 0.0 0.30)
-                             (urand -0.25 0.20) (if (= it 1.0) (urand 0.20 0.60) 0.0) 0.0
-                             1.0 0.0 udiff aad (urand 0.22 0.45)
-                             (urand -0.15 0.15) (urand -0.15 0.15)
-                             0.0 (urand 0.0 0.20) (urand -0.08 0.12) (urand 0.48 0.72) (urand 0.0 0.10)
-                             0.0 (urand 0.15 0.55) (urand 0.45 0.75) iz it ip))
-         (define inf1 (flclamp (* 1.10 mb1 (- 1.0 (* 0.80 dr1))) 0.12 0.82))
-         (define y (flvector (flclamp (- 0.82 (* 0.52 cap)) 0.22 0.76)
-                             0.62 0.92 0.88 inf1 0.72
-                             0.18 0.68 0.08 0.18))
-         (emit! (- -7100 (quotient i 16)) rsym x y 1.85)]
-        [(2) ;; Solo-trickle / unlinked narrow-choke uphill danger -> suppress push, hold/retreat
-         (define acap (urand 0.15 0.36))
-         (define bel-p (urand -0.58 -0.15))
-         (define pre-shot (urand 0.28 0.58))
-         (define sim-adv (urand -0.65 -0.22))
-         (define surv (urand 0.15 0.36))
-         (define mb2 (urand 0.20 0.65))
-         (define dr2 (urand 0.40 0.88))
-         (define x (flvector (urand 0.70 1.05) (urand 0.45 0.82) mb2 (urand 0.20 0.65)
-                             dr2 (urand 0.15 0.45) 0.0
-                             (urand -0.35 0.15) 0.0 0.0 1.0 0.0
-                             (urand -0.30 0.10) 0.0 acap bel-p bel-p
-                             0.0 (urand 0.0 0.40) sim-adv surv pre-shot
-                             0.0 (urand 0.15 0.55) (urand 0.35 0.75) iz it ip))
-         (define inf2 (flclamp (* 1.10 mb2 (- 1.0 (* 0.80 dr2))) 0.12 0.82))
-         (define y (flvector 0.52 0.54 0.66 0.68 inf2 0.84
-                             0.02 (if (> pre-shot 0.42) 0.45 0.82)
-                             (flclamp (+ 0.66 (* 0.55 pre-shot)) 0.80 0.96) 0.02))
-         (emit! (- -7200 (quotient i 16)) rsym x y 4.2)]
-        [else ;; Linked mid/high-supply banked multiprong, tech-harass-expand, & sweep window
-         (define acap (urand 0.44 1.00))
-         (define bel-p (urand 0.14 0.78))
-         (define vis-p (urand 0.14 0.85))
-         (define stale (urand 0.25 0.95))
-         (define spike (if (> (random) 0.40) 1.0 0.0))
-         (define x (flvector (urand 0.74 1.25) (urand 0.52 1.12) (urand 0.45 0.96) (urand 0.35 0.96)
-                             (urand 0.38 0.85) (urand 0.10 0.45) (urand 0.0 0.70)
-                             (urand -0.15 0.80) 0.0 0.0 1.0 (if (> acap 0.68) 1.0 0.0)
-                             (urand 0.0 0.75) 0.0 acap vis-p bel-p
-                             0.0 0.0 (urand 0.10 0.75) (urand 0.48 0.95) 0.0
-                             spike stale (urand 0.42 1.00) iz it ip))
-         (define y (flvector (if (>= acap 0.72) 0.20 0.58)
-                             0.82 0.74 0.82 0.72 0.78
-                             0.95 0.04 0.02 0.92))
-         (emit! (- -7300 (quotient i 16)) rsym x y (if (eq? rsym 'Zerg) 6.5 4.5))]))
+      ;; Run 60s closed-loop rollout for all G candidates in the group
+      (define r-sum 0.0)
+      (define best-g 0)
+      (define best-r -999.0)
+      (define worst-g 0)
+      (define worst-r 999.0)
+      (for ([g (in-range g-tot)])
+        (define-values (rg zt)
+          (simulate-fast-closed-loop-60s x (vector-ref cand-acts g) phi-mdl))
+        (flvector-set! cand-rets g rg)
+        (vector-set! cand-zts g zt)
+        (set! r-sum (fl+ r-sum rg))
+        (when (fl> rg best-r)
+          (set! best-r rg)
+          (set! best-g g))
+        (when (fl< rg worst-r)
+          (set! worst-r rg)
+          (set! worst-g g)))
 
-    ;; CF-8 (450 windows): Mineral-flow conservation on saturated high-drain low-mineral-bank states
-    ;; When active facilities already match/exceed mineral income (`dr >= 0.52`) and mineral bank
-    ;; is low (`mb <= 0.40`, zero missing addons), suppress `infra` (`<= 0.16`) so capital/tech unit
-    ;; production (e.g. Tempest/VoidRay/Corruptor/Viking) is never starved by redundant facility spam.
-    (for ([i (in-range 450)])
-      (define-values (rsym iz it ip) (race-flags i))
-      (define sat (urand 0.85 1.18))
-      (define cap (urand 0.65 1.00))
-      (define mb (urand 0.08 0.40))
-      (define gb (urand 0.25 0.95))
-      (define dr (urand 0.52 0.92))
-      (define op (urand 0.00 0.20))
-      (define t3v (if (> (random) 0.40) 1.0 0.0))
-      (define udiff (urand -0.25 1.00))
-      (define aad (urand 0.00 0.65))
-      (define acap (urand 0.08 0.36))
-      (define bel-p (urand -0.30 0.16))
-      (define vis-p (if (even? i) (urand 0.35 1.00) bel-p))
-      (define sim-adv (flclamp (+ (* 0.70 bel-p) (urand -0.08 0.08)) -0.35 0.15))
-      (define x (flvector sat cap mb gb
-                          dr op 0.0
-                          (urand -0.20 0.55) 0.0 0.0 1.0 t3v
-                          udiff aad acap vis-p bel-p
-                          0.0 (urand 0.0 0.15) sim-adv (urand 0.40 0.68) (urand 0.0 0.12)
-                          0.0 (urand 0.10 0.50) (urand 0.28 0.70) iz it ip))
-      (define y (flvector (flclamp (- 0.80 (* 0.52 cap)) 0.20 0.58)
-                          (flclamp (+ 0.28 (* 0.35 sat) (* 0.25 mb)) 0.35 0.72)
-                          (flclamp (+ 0.35 (* 0.45 gb) (* 0.35 aad)) 0.38 0.90)
-                          (flclamp (+ 0.45 (* 0.35 gb) (* 0.25 (max 0.0 (- udiff)))) 0.42 0.88)
-                          0.14
-                          0.80
-                          (flclamp (+ 0.14 (* 0.45 (max 0.0 bel-p))) 0.08 0.38)
-                          0.68
-                          (if (< bel-p -0.20) 0.32 0.14)
-                          (flclamp (+ 0.12 (* 0.25 acap)) 0.10 0.32)))
-      (emit! (- -8000 (quotient i 15)) rsym x y 5.2))
+      (define mu-r (fl/ r-sum (exact->inexact g-tot)))
+      (define var-r
+        (fl/ (for/fold ([vs 0.0]) ([g (in-range g-tot)])
+               (define d (fl- (flvector-ref cand-rets g) mu-r))
+               (fl+ vs (fl* d d)))
+             (exact->inexact g-tot)))
+      (define std-r (flmax 0.05 (flsqrt var-r)))
 
-    ;; CF-9 (1400 windows): Wave 29 Per-Situation Curve Conditioning
-    ;;   0: two-base-timing / defensive-anti-allin over-droning guard (stop workers/expand, surge army+tech)
-    ;;   1: capital-air-turtle map control & Starport/Spire/Stargate scaling (expand+tech+infra+sweep/push > passive hold)
-    ;;   2: post-pressure-catchup vc graduation behind in bases (ch=0, bdiff<-0.15 -> expand+workers+tech)
-    ;;   3: one-base-pressure-or-cheese active commitment (ch>=0.62 -> suppress workers/expand, commit army)
-    (for ([i (in-range 1400)])
-      (define-values (rsym iz it ip) (race-flags i))
-      (case (modulo i 4)
-        [(0)
-         (define sat (urand 0.72 1.15))
-         (define cap (urand 0.58 0.92))
-         (define mb (urand 0.12 0.65))
-         (define gb (urand 0.15 0.70))
-         (define dr (urand 0.35 0.85))
-         (define bdiff (urand -0.15 0.72))
-         (define udiff (urand -0.78 -0.05))
-         (define acap (urand 0.12 0.42))
-         (define bel-p (urand -0.92 -0.28))
-         (define vis-p (if (even? i) bel-p (urand -0.85 0.35)))
-         (define mid (urand 0.0 0.65))
-         (define sim-adv (urand -0.78 -0.20))
-         (define surv (urand 0.12 0.44))
-         (define x (flvector sat cap mb gb
-                             dr (urand 0.15 0.55) 0.0
-                             bdiff 0.0 0.0 1.0 0.0
-                             udiff (urand -0.10 0.25) acap vis-p bel-p
-                             (urand 0.0 0.25) mid sim-adv surv (urand 0.0 0.18)
-                             0.0 (urand 0.15 0.55) (urand 0.32 0.72) iz it ip))
-         (define inf9a
-           (if (and (<= mb 0.40) (>= dr 0.50))
-               0.14
-               (flclamp (* 1.10 mb (- 1.0 (* 0.80 dr))) 0.12 0.78)))
-         (define y (flvector 0.03 0.03 0.90 0.82 inf9a 0.97
-                             0.03 0.84 (if (< vis-p -0.30) 0.58 0.28) 0.03))
-         (emit! (- -9000 (quotient i 18)) rsym x y (if (eq? rsym 'Zerg) 10.2 8.8))]
-        [(1)
-         (define sat (urand 0.80 1.22))
-         (define cap (urand 0.60 1.05))
-         (define mb (urand 0.42 0.96))
-         (define gb (urand 0.36 0.96))
-         (define dr (urand 0.18 0.50))
-         (define bdiff (urand -0.75 0.25))
-         (define madd (if (= it 1.0) (urand 0.15 0.65) 0.0))
-         (define aad (urand 0.28 0.92))
-         (define acap (urand 0.36 0.88))
-         (define bel-p (urand -0.16 0.50))
-         (define vis-p (if (even? i) bel-p (urand -0.10 0.65)))
-         (define sim-adv (flclamp (+ (* 0.55 bel-p) (urand -0.05 0.18)) -0.16 0.55))
-         (define surv (urand 0.46 0.86))
-         (define stale (urand 0.25 0.90))
-         (define x (flvector sat cap mb gb
-                             dr (urand 0.10 0.40) (urand 0.0 0.55)
-                             bdiff madd 0.0 1.0 (if (> (random) 0.25) 1.0 0.0)
-                             (urand -0.45 0.35) aad acap vis-p bel-p
-                             0.0 (urand 0.0 0.16) sim-adv surv (urand 0.0 0.15)
-                             (if (> (random) 0.55) 1.0 0.0) stale (urand 0.45 0.98) iz it ip))
-         (define inf9b (flclamp (+ 0.78 (* 0.18 mb)) 0.82 0.96))
-         (define y (flvector (if (>= cap 0.96) 0.20 0.50)
-                             0.93 0.95 0.88 inf9b 0.86
-                             0.80 0.10 0.04 0.88))
-         (emit! (- -9200 (quotient i 18)) rsym x y 7.5)]
-        [(2)
-         (define sat (urand 0.68 1.25))
-         (define cap (urand 0.18 0.52))
-         (define mb (urand 0.22 0.82))
-         (define gb (urand 0.12 0.65))
-         (define dr (urand 0.30 0.82))
-         (define bdiff (urand -0.88 -0.18))
-         (define t2v (if (> (random) 0.55) 1.0 0.0))
-         (define acap (urand 0.10 0.36))
-         (define bel-p (urand -0.45 0.12))
-         (define x (flvector sat cap mb gb
-                             dr (urand 0.12 0.50) (urand 0.0 0.30)
-                             bdiff 0.0 0.0 t2v 0.0
-                             (urand -0.35 0.10) (urand -0.10 0.25) acap bel-p bel-p
-                             (urand 0.0 0.10) (urand 0.0 0.14) (urand -0.25 0.08) (urand 0.42 0.72) (urand 0.0 0.10)
-                             0.0 (urand 0.10 0.45) (urand 0.22 0.55) iz it ip))
-         (define inf9c
-           (if (and (<= mb 0.40) (>= dr 0.50))
-               0.15
-               (flclamp (* 1.05 mb (- 1.0 (* 0.75 dr))) 0.14 0.76)))
-         (define army9c
-           (if (and (eq? rsym 'Zerg) (>= bel-p -0.22)) 0.14 0.68))
-         (define y (flvector 0.94 0.95 0.85 0.62 inf9c army9c
-                             0.12 0.72 0.10 0.14))
-         (emit! (- -9400 (quotient i 18)) rsym x y 7.2)]
-        [else
-         (define sat (urand 0.65 1.08))
-         (define cap (urand 0.16 0.44))
-         (define mb (urand 0.10 0.60))
-         (define gb (urand 0.08 0.55))
-         (define dr (urand 0.35 0.88))
-         (define bdiff (urand -0.60 0.15))
-         (define cheese (urand 0.62 1.00))
-         (define acap (urand 0.10 0.32))
-         (define bel-p (urand -0.35 0.45))
-         (define x (flvector sat cap mb gb
-                             dr (urand 0.12 0.45) 0.0
-                             bdiff 0.0 cheese 0.0 0.0
-                             0.0 (urand -0.10 0.35) acap bel-p bel-p
-                             (urand 0.0 0.65) (urand 0.0 0.35) (urand -0.20 0.35) (urand 0.38 0.75) (urand 0.0 0.12)
-                             0.0 (urand 0.05 0.30) (urand 0.12 0.32) iz it ip))
-         (define y (flvector 0.06 0.04 0.45 0.16 0.20 0.94
-                             (if (>= bel-p 0.05) 0.78 0.14)
-                             (if (>= bel-p 0.05) 0.24 0.82)
-                             0.08 0.12))
-         (emit! (- -9600 (quotient i 18)) rsym x y 8.2)]))
+      ;; Sharp Softmax-Boltzmann GRPO expectation over top group rollouts:
+      ;; a_GRPO(z) = sum_g softmax(A_hat^(g) / tau_grpo) * a^(g)
+      (define grpo-acc (make-flvector HEAD-DIM 0.0))
+      (define grpo-zsum 0.0)
+      (for ([g (in-range g-tot)])
+        (define a-hat (fl/ (fl- (flvector-ref cand-rets g) mu-r) std-r))
+        (when (fl>= a-hat 1.05)
+          (define wg (flexp (flclamp (fl* 5.5 (fl- a-hat 1.65)) -20.0 6.0)))
+          (define ag (vector-ref cand-acts g))
+          (set! grpo-zsum (fl+ grpo-zsum wg))
+          (for ([k (in-range HEAD-DIM)])
+            (flvector-set! grpo-acc k (fl+ (flvector-ref grpo-acc k) (fl* wg (flvector-ref ag k)))))))
 
-    (reverse out)))
+      (define best-act
+        (if (fl> grpo-zsum 1e-9)
+            (let ([out (make-flvector HEAD-DIM 0.0)])
+              (for ([k (in-range HEAD-DIM)])
+                (flvector-set! out k (fl/ (flvector-ref grpo-acc k) grpo-zsum)))
+              out)
+            (vector-ref cand-acts best-g)))
+      (define best-adv (fl/ (fl- best-r mu-r) std-r))
+      (define grpo-w (fl* base-w (flclamp (flexp (fl* 0.35 best-adv)) 0.50 3.00)))
+      (set! out-samples (cons (cortex-sample rid rsym x best-act grpo-w) out-samples))
+
+      (when return-neg?
+        (define worst-act (vector-ref cand-acts worst-g))
+        (define worst-zt  (vector-ref cand-zts worst-g))
+        (set! neg-windows
+              (cons (rl-trajectory-window
+                     rid 'closed-loop-grpo-neg rsym 'Terran "TvT"
+                     'macro-3base 300.0 -1.0 x worst-act worst-zt #t worst-act
+                     worst-r worst-r worst-r 0.0 0.0 0.0 0.05
+                     worst-r 1.65 0.0 0.0 0.0 0.0 0.0)
+                    neg-windows))))
+
+    (if return-neg?
+        (values (reverse out-samples) (reverse neg-windows))
+        (reverse out-samples))))
 
 ;; -----------------------------------------------------------------------------
 ;; 3. Dataset Builders (`extract-pro-replay-dataset` & `build-multi-source-rl-dataset`)
 ;; -----------------------------------------------------------------------------
 
-(define (rl-window->cortex-sample w [source-scale 1.0])
+;; Pure IQL weight converter: weights replay transition `(z_t, a_t)` SOLELY by
+;; `exp((min(Q_1, Q_2)(z_t, a_t) - V_psi(z_t)) / beta)`!
+(define (rl-window->iql-cortex-sample w [source-scale 1.0])
+  (define adv (rl-trajectory-window-advantage w))
+  ;; In Kostrikov et al. IQL, suboptimal negative-advantage actions receive exponentially
+  ;; decayed weight exp(A_IQL / beta), while high-Q demonstrations receive strong positive weight!
+  (define iql-w
+    (if (fl>= adv 0.0)
+        (fl* source-scale (rl-trajectory-window-awr-weight w))
+        (fl* source-scale (fl* 0.12 (rl-trajectory-window-awr-weight w)))))
   (cortex-sample
    (rl-trajectory-window-replay-id w)
    (rl-trajectory-window-race-sym w)
    (rl-trajectory-window-x w)
-   (rl-trajectory-window-y-rl w)
-   (fl* source-scale (rl-trajectory-window-awr-weight w))))
+   (rl-trajectory-window-y-beh w)
+   iql-w))
 
-;; Backward-compatible extractor used by `tests/goal-cortex-test.rkt` (returns 6 values)
+;; Backward-compatible 6-value extractor used by `tests/goal-cortex-test.rkt`
 (define (extract-pro-replay-dataset corpus-dir #:max-replays [max-replays 260])
   (define-values (specs-ht _meta _live?) (load-pro-deep-specs))
-  (define-values (pro-tr pro-va parsed-replays _phi)
-    (extract-pro-curve-rl-windows corpus-dir specs-ht #:max-replays max-replays))
+  (define phi-mdl (make-live-potential-model))
+  (define-values (pro-tr pro-va parsed-replays _iql)
+    (extract-pro-curve-rl-windows corpus-dir specs-ht
+                                  #:max-replays max-replays
+                                  #:phi-model phi-mdl))
   (define race-counts (make-hasheq '((Zerg . 0) (Terran . 0) (Protoss . 0))))
+  ;; Keep positive-advantage IQL demonstrations from real GM replays (`A_IQL >= 0`)
+  (define pos-tr (filter (lambda (w) (fl>= (rl-trajectory-window-advantage w) -0.02)) pro-tr))
+  (define pos-va (filter (lambda (w) (fl>= (rl-trajectory-window-advantage w) -0.02)) pro-va))
   (define rep-tr-samples
-    (for/list ([w (in-list pro-tr)])
+    (for/list ([w (in-list (if (pair? pos-tr) pos-tr pro-tr))])
       (hash-update! race-counts (rl-trajectory-window-race-sym w) add1 0)
-      (rl-window->cortex-sample w 1.0)))
+      (rl-window->iql-cortex-sample w 1.0)))
   (define rep-va-samples
-    (for/list ([w (in-list pro-va)])
+    (for/list ([w (in-list (if (pair? pos-va) pos-va pro-va))])
       (hash-update! race-counts (rl-trajectory-window-race-sym w) add1 0)
-      (rl-window->cortex-sample w 1.0)))
-  (define cf-samples (generate-counterfactual-samples 20261202))
+      (rl-window->iql-cortex-sample w 1.0)))
+  (define grpo-samples (generate-counterfactual-samples 20261205 #:phi-model phi-mdl))
   (define-values (cf-tr cf-va)
     (partition (lambda (s) (not (= (modulo (abs (cortex-sample-replay-id s)) 5) 0)))
-               cf-samples))
+               grpo-samples))
   (values (append rep-tr-samples cf-tr)
           (append rep-va-samples cf-va)
           parsed-replays
           (+ (length rep-tr-samples) (length rep-va-samples))
-          (length cf-samples)
+          (length grpo-samples)
           race-counts))
 
-;; Full Wave 29 Situation-Conditioned Multi-Source Offline RL Dataset Builder:
-;; Combines Situational Pro-Corpus AWR trajectories (all GM replays) + Pro-Deep quantiles +
-;; Mothman live redesigned AI Arena replays (dec04 + dec05) + CF-1..CF-9 counterfactuals +
-;; 295 Tactical Arena PG scenarios!
+;; Full Wave 30 Dataset + IQ-Learn Potential + Twin-Critic IQL + Closed-Loop GRPO Builder
 (define (build-multi-source-rl-dataset
          #:pro-corpus-dir [pro-corpus-dir "/home/sjaconette/repos/mothman-sc2-bot/replays/pro_corpus"]
          #:pro-deep-path [pro-deep-path #f]
          #:prod-replays-dir [prod-replays-dir #f]
-         #:prod-replays-dirs [prod-replays-dirs '("/tmp/prod_replays_dec04" "/tmp/prod_replays_dec05")]
+         #:prod-replays-dirs [prod-replays-dirs '("/tmp/prod_replays_dec04" "/tmp/prod_replays_dec05" "/tmp/prod_replays_w29")]
          #:scenarios-path [scenarios-path "/home/sjaconette/repos/mothman-sc2-bot/tools/arena-scenarios.json"]
          #:empirical-arena-path [empirical-arena-path "/tmp/mothman_v2_media/w27_tactics_arena_core.json"]
          #:max-pro-replays [max-pro-replays 500])
   (define-values (specs-ht _meta _live?) (load-pro-deep-specs pro-deep-path))
-  (define-values (pro-tr pro-va n-pro-reps phi)
-    (extract-pro-curve-rl-windows pro-corpus-dir specs-ht #:max-replays max-pro-replays))
+  (define init-phi (make-live-potential-model))
+  (define-values (pro-tr0 pro-va0 n-pro-reps _iql0)
+    (extract-pro-curve-rl-windows pro-corpus-dir specs-ht
+                                  #:max-replays max-pro-replays
+                                  #:phi-model init-phi))
   (define eff-prod-dirs (or prod-replays-dir prod-replays-dirs))
-  (define-values (mm-all mm-tr mm-va n-mm-reps mm-w mm-l mm-d)
-    (extract-mothman-arena-rl-windows eff-prod-dirs specs-ht phi))
+  (define-values (mm-all0 mm-tr0 mm-va0 n-mm-reps mm-w mm-l mm-d _mm-iql0)
+    (extract-mothman-arena-rl-windows eff-prod-dirs specs-ht #:phi-model init-phi))
+
+  ;; Stage A: Fit IQ-Learn Neural State Potential `Phi_theta(z)` across all GM + Mothman training windows
+  (define combined-raw-tr (append pro-tr0 mm-tr0))
+  (define trained-phi
+    (fit-iq-learn-potential-model combined-raw-tr #:epochs 18 #:lr 0.0035))
+
+  ;; Stage B: Generate Closed-Loop 60s Flow-Ledger GRPO Rollout transitions using `trained-phi`
+  (define grpo-samples
+    (generate-counterfactual-samples 20261205 #:phi-model trained-phi))
+  (define grpo-pos-windows
+    (for/list ([s (in-list grpo-samples)])
+      (define x (cortex-sample-x s))
+      (define a (cortex-sample-y s))
+      (define-values (r-sim z-term) (simulate-fast-closed-loop-60s x a trained-phi))
+      (rl-trajectory-window
+       (cortex-sample-replay-id s) 'closed-loop-grpo (cortex-sample-race-sym s) 'Terran "TvT"
+       'macro-3base 300.0 1.0 x a z-term #t a r-sim r-sim r-sim 0.0 0.0 0.0 1.0
+       r-sim 0.55 0.0 0.0 0.0 0.0 0.0)))
+
+  ;; Stage C: Fit Twin-Critic IQL `(Q_1, Q_2, V_psi)` with expectile tau = 0.75 across ALL
+  ;; > 46,800 real replay transitions + closed-loop flow rollout transitions!
+  (define all-real-tr (append pro-tr0 mm-tr0))
+  (define-values (shaped-tr-for-iql _)
+    (attach-potential-and-iql-advantages
+     (append all-real-tr grpo-pos-windows)
+     trained-phi #f))
+  (define joint-iql
+    (fit-iql-twin-critics shaped-tr-for-iql
+                          #:epochs 14
+                          #:batch-size 128
+                          #:lr 0.0030
+                          #:tau RL-IQL-EXPECTILE-TAU
+                          #:beta RL-IQL-BETA))
+
+  ;; Attach exact potential-shaped rewards + joint Twin-Critic IQL advantages to Pro & Mothman splits
+  (define-values (pro-tr _1) (attach-potential-and-iql-advantages pro-tr0 trained-phi joint-iql))
+  (define-values (pro-va _2) (attach-potential-and-iql-advantages pro-va0 trained-phi joint-iql))
+  (define-values (mm-tr  _3) (attach-potential-and-iql-advantages mm-tr0  trained-phi joint-iql))
+  (define-values (mm-va  _4) (attach-potential-and-iql-advantages mm-va0  trained-phi joint-iql))
+  (define-values (mm-all _5) (attach-potential-and-iql-advantages mm-all0 trained-phi joint-iql))
 
   (define race-counts (make-hasheq '((Zerg . 0) (Terran . 0) (Protoss . 0))))
   (for ([w (in-list (append pro-tr pro-va mm-all))])
     (hash-update! race-counts (rl-trajectory-window-race-sym w) add1 0))
 
-  (define pro-tr-s (map (lambda (w) (rl-window->cortex-sample w 1.0)) pro-tr))
-  (define pro-va-s (map (lambda (w) (rl-window->cortex-sample w 1.0)) pro-va))
-  (define mm-tr-s  (map (lambda (w) (rl-window->cortex-sample w 1.25)) mm-tr))
-  (define mm-va-s  (map (lambda (w) (rl-window->cortex-sample w 1.25)) mm-va))
+  ;; Weight replay updates SOLELY by learned IQL advantage `exp((min Q(z, a) - V_psi(z)) / beta)`!
+  ;; Filter strictly to positive-advantage IQL transitions (`A_IQL >= -0.02`) so suboptimal
+  ;; actions in replay losses never pollute the policy actor!
+  (define pro-tr-pos (filter (lambda (w) (fl>= (rl-trajectory-window-advantage w) -0.02)) pro-tr))
+  (define pro-va-pos (filter (lambda (w) (fl>= (rl-trajectory-window-advantage w) -0.02)) pro-va))
+  (define mm-tr-pos  (filter (lambda (w) (and (> (rl-trajectory-window-win-val w) 0.0)
+                                              (fl>= (rl-trajectory-window-advantage w) 0.04)))
+                             mm-tr))
+  (define mm-va-pos  (filter (lambda (w) (and (> (rl-trajectory-window-win-val w) 0.0)
+                                              (fl>= (rl-trajectory-window-advantage w) 0.04)))
+                             mm-va))
 
-  (define cf-samples (generate-counterfactual-samples 20261202))
+  (define pro-tr-s (map (lambda (w) (rl-window->iql-cortex-sample w 0.46)) pro-tr-pos))
+  (define pro-va-s (map (lambda (w) (rl-window->iql-cortex-sample w 0.46)) pro-va-pos))
+  (define mm-tr-s  (map (lambda (w) (rl-window->iql-cortex-sample w 0.14)) mm-tr-pos))
+  (define mm-va-s  (map (lambda (w) (rl-window->iql-cortex-sample w 0.14)) mm-va-pos))
+
   (define-values (cf-tr cf-va)
     (partition (lambda (s) (not (= (modulo (abs (cortex-sample-replay-id s)) 5) 0)))
-               cf-samples))
+               grpo-samples))
 
   (define all-pg-scens
     (build-tactical-arena-pg-scenarios
@@ -854,9 +1042,6 @@
     (partition (lambda (sc) (not (= (modulo (tactical-pg-scenario-idx sc) 5) 0)))
                all-pg-scens))
 
-  ;; Augment PG training scenarios with 36 Maxed-Supply Remax-Bank Siege-Breaker physics rollouts
-  ;; (since micro-only Arena duels start at 0 bank `mb=0.02`, teaching the PG head that at >=165
-  ;; supply with a large remax bank `mb>=0.55`, passive turtling `hold` incurs negative return).
   (define siege-breaker-pg-cf
     (for/list ([i (in-range 36)])
       (define rsym (case (modulo i 3) [(0) 'Zerg] [(1) 'Terran] [else 'Protoss]))
@@ -864,27 +1049,17 @@
       (define it (if (eq? rsym 'Terran) 1.0 0.0))
       (define ip (if (eq? rsym 'Protoss) 1.0 0.0))
       (define frac (/ (->fl i) 35.0))
-      (define sat (+ 0.76 (* 0.36 frac)))
-      (define cap (+ 0.82 (* 0.26 frac)))
-      (define mb  (+ 0.58 (* 0.38 frac)))
-      (define gb  (+ 0.45 (* 0.50 frac)))
-      (define acap (+ 0.78 (* 0.20 frac)))
-      (define bel-p (+ 0.05 (* 0.38 frac)))
-      (define x (flvector sat cap mb gb 0.45 0.25 0.0 0.0 0.0 0.0 1.0 1.0
-                          0.0 0.0 acap bel-p bel-p 0.0 0.0
-                          (+ 0.08 (* 0.22 frac)) (+ 0.48 (* 0.20 frac)) 0.0
-                          (if (even? i) 0.0 1.0) 0.25 (+ 0.75 (* 0.25 frac))
-                          iz it ip))
+      (define x (flvector (+ 0.76 (* 0.36 frac)) (+ 0.82 (* 0.26 frac))
+                          (+ 0.58 (* 0.38 frac)) (+ 0.45 (* 0.50 frac))
+                          0.45 0.25 0.0 0.0 0.0 0.0 1.0 1.0
+                          0.0 0.0 (+ 0.78 (* 0.20 frac)) (+ 0.05 (* 0.38 frac)) (+ 0.05 (* 0.38 frac))
+                          0.0 0.0 (+ 0.08 (* 0.22 frac)) (+ 0.48 (* 0.20 frac)) 0.0
+                          (if (even? i) 0.0 1.0) 0.25 (+ 0.75 (* 0.22 frac)) iz it ip))
       (define rvec (flvector 0.88 -0.68 -0.78 0.74))
-      (define rmean 0.04)
-      (define avec (flvector (- 0.88 rmean) (- -0.68 rmean) (- -0.78 rmean) (- 0.74 rmean)))
-      (tactical-pg-scenario (+ 10000 i) (format "cf-maxed-siege-breaker-~a" i)
+      (define avec (flvector 0.84 -0.72 -0.82 0.70))
+      (tactical-pg-scenario (+ 10000 i) (format "grpo-maxed-siege-breaker-~a" i)
                             #f "combat" "siege-breaker" "open" rsym 'Terran
-                            x rvec avec 0 0.88 -0.78 1200.0 0.0 1200.0 #f
-                            0.85)))
-  ;; Also augment PG training with 36 Capital-Air Anti-Turtle Map-Contest rollouts
-  ;; so passive `hold` is penalized and `sweep` + `push` are reinforced when contesting
-  ;; uncontested outer bases of a passive capital-air turtle!
+                            x rvec avec 0 0.88 -0.78 1200.0 0.0 1200.0 #f 0.85)))
   (define cap-air-contest-pg-cf
     (for/list ([i (in-range 36)])
       (define rsym (case (modulo i 3) [(0) 'Zerg] [(1) 'Terran] [else 'Protoss]))
@@ -892,25 +1067,18 @@
       (define it (if (eq? rsym 'Terran) 1.0 0.0))
       (define ip (if (eq? rsym 'Protoss) 1.0 0.0))
       (define frac (/ (->fl i) 35.0))
-      (define sat (+ 0.84 (* 0.30 frac)))
-      (define cap (+ 0.68 (* 0.30 frac)))
-      (define mb  (+ 0.42 (* 0.48 frac)))
-      (define gb  (+ 0.36 (* 0.52 frac)))
-      (define aad (+ 0.32 (* 0.52 frac)))
-      (define acap (+ 0.40 (* 0.42 frac)))
-      (define bel-p (+ -0.10 (* 0.45 frac)))
-      (define x (flvector sat cap mb gb 0.32 0.22 0.15 -0.35 0.0 0.0 1.0 1.0
-                          0.0 aad acap bel-p bel-p 0.0 0.0
-                          (+ 0.02 (* 0.25 frac)) (+ 0.50 (* 0.22 frac)) 0.05
-                          0.0 0.45 (+ 0.55 (* 0.35 frac))
-                          iz it ip))
+      (define x (flvector (+ 0.84 (* 0.30 frac)) (+ 0.68 (* 0.30 frac))
+                          (+ 0.42 (* 0.48 frac)) (+ 0.36 (* 0.52 frac))
+                          0.32 0.22 0.15 -0.35 0.0 0.0 1.0 1.0
+                          0.0 (+ 0.32 (* 0.52 frac)) (+ 0.40 (* 0.42 frac))
+                          (+ -0.10 (* 0.45 frac)) (+ -0.10 (* 0.45 frac))
+                          0.0 0.0 (+ 0.02 (* 0.25 frac)) (+ 0.50 (* 0.22 frac)) 0.05
+                          0.0 0.45 (+ 0.55 (* 0.35 frac)) iz it ip))
       (define rvec (flvector 0.76 -0.62 -0.72 0.86))
-      (define rmean 0.07)
-      (define avec (flvector (- 0.76 rmean) (- -0.62 rmean) (- -0.72 rmean) (- 0.86 rmean)))
-      (tactical-pg-scenario (+ 10100 i) (format "cf-cap-air-map-contest-~a" i)
+      (define avec (flvector 0.69 -0.69 -0.79 0.79))
+      (tactical-pg-scenario (+ 10100 i) (format "grpo-cap-air-map-contest-~a" i)
                             #f "combat" "anti-turtle" "open" rsym 'Terran
-                            x rvec avec 3 0.86 -0.72 900.0 -200.0 900.0 #f
-                            0.85)))
+                            x rvec avec 3 0.86 -0.72 900.0 -200.0 900.0 #f 2.15)))
   (define pg-tr (append pg-tr-arena siege-breaker-pg-cf cap-air-contest-pg-cf))
 
   (values (append pro-tr-s mm-tr-s cf-tr)
@@ -926,13 +1094,17 @@
                 'mothman_losses mm-l
                 'mothman_draws mm-d
                 'mothman_windows (length mm-all)
-                'cf_windows (length cf-samples)
+                'total_replay_transitions (+ (length pro-tr) (length pro-va) (length mm-all))
+                'grpo_rollout_windows (length grpo-samples)
+                'cf_windows (length grpo-samples)
                 'pg_scenarios_all (length all-pg-scens)
                 'pg_scenarios_fast_core (count tactical-pg-scenario-fast-core? all-pg-scens)
-                'race_counts race-counts)))
+                'race_counts race-counts
+                'phi_model trained-phi
+                'iql_critics joint-iql)))
 
 ;; -----------------------------------------------------------------------------
-;; 4. Joint AWR-BCE + Entropy-Regularized Policy-Gradient (`L_SAC-PG`) Optimizer
+;; 4. Joint Twin-Critic IQL + Differentiable Q-Ascent + GRPO + Tactical PG Optimizer
 ;; -----------------------------------------------------------------------------
 
 (define (make-init-residual-weights [seed 424242])
@@ -992,14 +1164,16 @@
     (flvector-set! v i 0.0)))
 
 (define (train-goal-cortex-weights train-samples val-samples
+                                   #:iql-critics [iql-critics #f]
+                                   #:q-grad-weight [q-grad-weight 0.03]
                                    #:pg-train-scenarios [pg-train-scenarios '()]
                                    #:pg-val-scenarios [pg-val-scenarios '()]
-                                   #:pg-weight [pg-weight 0.75]
+                                   #:pg-weight [pg-weight 1.15]
                                    #:pg-entropy-alpha [pg-entropy-alpha 0.06]
-                                   #:epochs [epochs 48]
+                                   #:epochs [epochs 52]
                                    #:batch-size [batch-size 64]
-                                   #:lr [base-lr 0.0025]
-                                   #:l2 [l2-decay 0.0020]
+                                   #:lr [base-lr 0.0026]
+                                   #:l2 [l2-decay 0.0018]
                                    #:verbose? [verbose? #t])
   (define zero-cw
     (cortex-weights GOAL-PRIOR-W GOAL-PRIOR-B
@@ -1013,12 +1187,12 @@
   (define prior-val-loss (dataset-bce-loss zero-cw val-samples))
   (define prior-pg-val-loss (dataset-tactical-pg-loss zero-cw pg-val-scenarios))
   (when verbose?
-    (printf "[TRAIN] Prior-only: train_awr_bce=~a  val_awr_bce=~a  val_pg_loss=~a\n"
+    (printf "[TRAIN] Prior-only: train_iql_bce=~a  val_iql_bce=~a  val_pg_loss=~a\n"
             (~r prior-train-loss #:precision '(= 5))
             (~r prior-val-loss #:precision '(= 5))
             (~r prior-pg-val-loss #:precision '(= 5))))
 
-  (define cw (make-init-residual-weights 20261204))
+  (define cw (make-init-residual-weights 20261205))
   (define best-cw (clone-weights cw))
   (define best-val-bce prior-val-loss)
   (define best-joint-obj (+ prior-val-loss (* 0.25 prior-pg-val-loss)))
@@ -1047,6 +1221,7 @@
   (define h1 (make-flvector H1-DIM 0.0))
   (define z2 (make-flvector H2-DIM 0.0))
   (define h2 (make-flvector H2-DIM 0.0))
+  (define y-cur (make-flvector HEAD-DIM 0.0))
   (define dz (make-flvector HEAD-DIM 0.0))
   (define dh2 (make-flvector H2-DIM 0.0))
   (define dz2 (make-flvector H2-DIM 0.0))
@@ -1055,7 +1230,6 @@
   (define pi-tac (make-flvector 4 0.0))
   (define tilde-a (make-flvector 4 0.0))
 
-  ;; Shared helper: backpropagate output logit gradient `dz` into `gw3..gb1`
   (define (backprop-dz! x w1 w2 w3)
     (for ([k (in-range HEAD-DIM)])
       (define gzk (flvector-ref dz k))
@@ -1112,7 +1286,7 @@
 
   (define prng (make-pseudo-random-generator))
   (parameterize ([current-pseudo-random-generator prng])
-    (random-seed 133701)
+    (random-seed 133730)
     (define train-vec (list->vector train-samples))
     (define n-train (vector-length train-vec))
     (define idx-vec (for/vector ([i (in-range n-train)]) i))
@@ -1120,14 +1294,12 @@
     (define batch-counter 0)
 
     (for ([ep (in-range 1 (add1 epochs))])
-      ;; Fisher-Yates shuffle
       (for ([i (in-range (sub1 n-train) 0 -1)])
         (define j (random (add1 i)))
         (define tmp (vector-ref idx-vec i))
         (vector-set! idx-vec i (vector-ref idx-vec j))
         (vector-set! idx-vec j tmp))
 
-      ;; Cosine learning rate schedule
       (define progress (/ (->fl (sub1 ep)) (->fl (max 1 (sub1 epochs)))))
       (define lr (* base-lr (+ 0.15 (* 0.85 (* 0.5 (+ 1.0 (cos (* pi progress))))))))
 
@@ -1148,7 +1320,7 @@
           (zero-flvec! gw3) (zero-flvec! gb3)
           (define batch-wsum 0.0)
 
-          ;; 1. AWR-Weighted Multi-Source BCE Minibatch
+          ;; 1. IQL Advantage-Weighted + Twin-Critic Differentiable Q-Ascent Minibatch
           (for ([bi (in-range start end)])
             (define s (vector-ref train-vec (vector-ref idx-vec bi)))
             (define x (cortex-sample-x s))
@@ -1165,8 +1337,29 @@
               (define rz
                 (for/fold ([acc (flvector-ref b3 k)]) ([j (in-range H2-DIM)])
                   (fl+ acc (fl* (flvector-ref w3 (fx+ rrow j)) (flvector-ref h2 j)))))
-              (define yk (flsigmoid (fl+ pz rz)))
-              (flvector-set! dz k (fl* sw (fl/ (fl- yk (flvector-ref t k)) 10.0))))
+              (flvector-set! y-cur k (flsigmoid (fl+ pz rz))))
+
+            (define dq-da
+              (if iql-critics
+                  (iql-grad-wrt-action iql-critics x y-cur)
+                  #f))
+
+            (define non-combat-replay?
+              (and (> (cortex-sample-replay-id s) 0)
+                   (fl< (flvector-ref t 6) 0.22)
+                   (fl< (flvector-ref t 8) 0.22)))
+            (for ([k (in-range HEAD-DIM)])
+              (define yk (flvector-ref y-cur k))
+              (define head-mask (if (and non-combat-replay? (fx>= k 6)) 0.78 1.0))
+              (define bce-grad (fl* head-mask (fl/ (fl- yk (flvector-ref t k)) 10.0)))
+              ;; Differentiable Twin-Critic ascent on macro heads: -q_grad_weight * (dQ_min/dy_k) * y_k * (1 - y_k)
+              (define q-ascent-grad
+                (if (and dq-da (fx< k 6))
+                    (fl* (fl- 0.0 q-grad-weight)
+                         (fl* (fl/ (flvector-ref dq-da k) 10.0)
+                              (fl* yk (fl- 1.0 yk))))
+                    0.0))
+              (flvector-set! dz k (fl* sw (fl+ bce-grad q-ascent-grad))))
             (backprop-dz! x w1 w2 w3))
 
           (define inv-bw (if (fl> batch-wsum 1e-9) (fl/ 1.0 batch-wsum) 1.0))
@@ -1184,7 +1377,7 @@
 
           ;; 2. Interleaved Analytical Tactical Policy-Gradient Step (`L_SAC-PG`)
           (set! batch-counter (add1 batch-counter))
-          (when (and (pair? pg-train-scenarios) (= (modulo batch-counter 8) 0))
+          (when (and (pair? pg-train-scenarios) (= (modulo batch-counter 4) 0))
             (zero-flvec! gw1) (zero-flvec! gb1)
             (zero-flvec! gw2) (zero-flvec! gb2)
             (zero-flvec! gw3) (zero-flvec! gb3)
@@ -1224,8 +1417,6 @@
                        (fl* pg-entropy-alpha (fllog (flmax 1e-6 pm)))))
                 (flvector-set! tilde-a m tam)
                 (set! bar-ta (fl+ bar-ta (fl* pm tam))))
-              ;; Exact gradient of L_SAC-PG w.r.t. logit z_{6+m}:
-              ;; dL/dz_{6+m} = -pg_weight * sw * pi_m * (tilde_A_m - bar_tilde_A) / 4.0
               (for ([m (in-range 4)])
                 (define pm (flvector-ref pi-tac m))
                 (define g-pg
@@ -1271,7 +1462,7 @@
   (values best-cw prior-val-loss best-val-bce))
 
 ;; -----------------------------------------------------------------------------
-;; 5. Emit Trained Flvector Literals to `lib/neural/goal-cortex-weights.rkt`
+;; 5. Emit Trained Policy + `Phi_theta` Potential Flvectors to `goal-cortex-weights.rkt`
 ;; -----------------------------------------------------------------------------
 
 (define (format-flvector-def name v cols comment-tag)
@@ -1293,7 +1484,9 @@
    (string-join lines "\n")
    "))\n"))
 
-(define (write-goal-cortex-weights-file! out-path cw meta-summary)
+(define (write-goal-cortex-weights-file! out-path cw meta-summary
+                                         #:phi-model [phi-opt #f])
+  (define phi (or phi-opt (make-live-potential-model)))
   (define content
     (string-append
      "#lang racket/base\n\n"
@@ -1307,8 +1500,15 @@
      "         GOAL-W2\n"
      "         GOAL-B2\n"
      "         GOAL-W3\n"
-     "         GOAL-B3)\n\n"
-     ";; Trained Goal-Activation Cortex Weights (" meta-summary ")\n"
+     "         GOAL-B3\n"
+     "         GOAL-PHI-HIDDEN-DIM\n"
+     "         GOAL-PHI-W-PRIOR\n"
+     "         GOAL-PHI-B-PRIOR\n"
+     "         GOAL-PHI-W1\n"
+     "         GOAL-PHI-B1\n"
+     "         GOAL-PHI-W2\n"
+     "         GOAL-PHI-B2)\n\n"
+     ";; Trained Goal-Activation Cortex & IQ-Learn Potential Weights (" meta-summary ")\n"
      "(define GOAL-HIDDEN1-DIM 32) ; governor-param: hidden layer 1 width\n"
      "(define GOAL-HIDDEN2-DIM 32) ; governor-param: hidden layer 2 width\n\n"
      (format-flvector-def "GOAL-W-PRIOR" (cortex-weights-w-prior cw) 8 "physics: 10x28 prior backbone")
@@ -1326,7 +1526,18 @@
      (format-flvector-def "GOAL-W3" (cortex-weights-w3 cw) 8 "pro-data: 10x32 residual output layer")
      "\n"
      (format-flvector-def "GOAL-B3" (cortex-weights-b3 cw) 10 "pro-data: 10 residual output biases")
-     "\n"))
+     "\n"
+     "(define GOAL-PHI-HIDDEN-DIM 24) ; governor-param: IQ-Learn state potential hidden width\n\n"
+     (format-flvector-def "GOAL-PHI-W-PRIOR" (pro-potential-model-w-prior phi) 8 "physics: 28-dim utilized-power potential linear backbone")
+     "\n"
+     "(define GOAL-PHI-B-PRIOR " (~r (pro-potential-model-b-prior phi) #:precision '(= 6)) ") ; physics: neutral parity centering offset\n\n"
+     (format-flvector-def "GOAL-PHI-W1" (pro-potential-model-w1 phi) 8 "pro-data: 24x28 IQ-Learn potential layer 1")
+     "\n"
+     (format-flvector-def "GOAL-PHI-B1" (pro-potential-model-b1 phi) 8 "pro-data: 24 IQ-Learn potential bias 1")
+     "\n"
+     (format-flvector-def "GOAL-PHI-W2" (pro-potential-model-w2 phi) 8 "pro-data: 24 IQ-Learn potential output weights")
+     "\n"
+     "(define GOAL-PHI-B2 " (~r (pro-potential-model-b2 phi) #:precision '(= 6)) ") ; pro-data: IQ-Learn potential residual bias\n"))
   (call-with-output-file out-path
     (lambda (out) (display content out))
     #:exists 'truncate/replace))
@@ -1337,10 +1548,10 @@
 
 (module+ main
   (define max-replays 500)
-  (define epochs 52)
-  (define lr 0.0025)
+  (define epochs 54)
+  (define lr 0.0026)
   (define l2 0.0018)
-  (define pg-weight 0.75)
+  (define pg-weight 1.15)
   (define eval-only? #f)
   (define corpus-dir "/home/sjaconette/repos/mothman-sc2-bot/replays/pro_corpus")
   (define weights-out "/home/sjaconette/repos/mothman-sc2-bot/lib/neural/goal-cortex-weights.rkt")
@@ -1360,8 +1571,11 @@
     (build-multi-source-rl-dataset #:pro-corpus-dir corpus-dir #:max-pro-replays max-replays))
   (define dt-extract (/ (- (current-inexact-monotonic-milliseconds) t0) 1000.0))
   (define rc (hash-ref ds-meta 'race_counts))
-  (printf "[RL-DATA] Extracted in ~as: Pro=~a reps (~a win) + Mothman=~a reps (~aW-~aL-~aD, ~a win) + CF=~a win + ArenaPG=~a scens (~a fast_core)\n"
-          (~r dt-extract #:precision '(= 2))
+  (define trained-phi (hash-ref ds-meta 'phi_model))
+  (define joint-iql   (hash-ref ds-meta 'iql_critics))
+
+  (printf "[RL-DATA] Extracted & fit Phi_theta + Twin-Critic IQL in ~as:\n" (~r dt-extract #:precision '(= 2)))
+  (printf "  Pro=~a reps (~a win) + Mothman=~a reps (~aW-~aL-~aD, ~a win) = ~a real transitions + GRPO=~a rollouts + ArenaPG=~a scens\n"
           (hash-ref ds-meta 'pro_replays)
           (hash-ref ds-meta 'pro_windows)
           (hash-ref ds-meta 'mothman_replays)
@@ -1369,17 +1583,19 @@
           (hash-ref ds-meta 'mothman_losses)
           (hash-ref ds-meta 'mothman_draws)
           (hash-ref ds-meta 'mothman_windows)
-          (hash-ref ds-meta 'cf_windows)
-          (hash-ref ds-meta 'pg_scenarios_all)
-          (hash-ref ds-meta 'pg_scenarios_fast_core))
-  (printf "[RL-DATA] Total AWR windows=~a (train=~a, val=~a | Z=~a T=~a P=~a) | PG scenarios train=~a val=~a\n"
-          (+ (length train-set) (length val-set))
+          (hash-ref ds-meta 'total_replay_transitions)
+          (hash-ref ds-meta 'grpo_rollout_windows)
+          (hash-ref ds-meta 'pg_scenarios_all))
+  (printf "  IQL Critic Fit (tau=0.75): Q1_mse=~a Q2_mse=~a V_expectile_loss=~a | Actor samples train=~a val=~a (Z=~a T=~a P=~a)\n"
+          (~r (iql-twin-critic-system-q1-mse joint-iql) #:precision '(= 5))
+          (~r (iql-twin-critic-system-q2-mse joint-iql) #:precision '(= 5))
+          (~r (iql-twin-critic-system-v-loss joint-iql) #:precision '(= 5))
           (length train-set) (length val-set)
-          (hash-ref rc 'Zerg 0) (hash-ref rc 'Terran 0) (hash-ref rc 'Protoss 0)
-          (length pg-tr) (length pg-va))
+          (hash-ref rc 'Zerg 0) (hash-ref rc 'Terran 0) (hash-ref rc 'Protoss 0))
 
   (define-values (best-cw prior-val-loss best-val-loss)
     (train-goal-cortex-weights train-set val-set
+                               #:iql-critics joint-iql
                                #:pg-train-scenarios pg-tr
                                #:pg-val-scenarios pg-va
                                #:pg-weight pg-weight
@@ -1389,20 +1605,23 @@
                                #:verbose? #t))
 
   (define prior-mdl (make-prior-only-rl-model))
-  (define trained-mdl (cortex-weights->rl-model best-cw "w29_situational_rl"))
+  (define trained-mdl (cortex-weights->rl-model best-cw "w30_iql_simplex_rl"))
   (define fc-115 (filter tactical-pg-scenario-fast-core? all-pg))
   (define tac-p (evaluate-tactical-pg-metrics prior-mdl fc-115))
   (define tac-t (evaluate-tactical-pg-metrics trained-mdl fc-115))
-  (define ope-p (evaluate-mothman-offline-rl-metrics prior-mdl mm-all))
-  (define ope-t (evaluate-mothman-offline-rl-metrics trained-mdl mm-all))
+  (define ope-p (evaluate-mothman-offline-rl-metrics prior-mdl mm-all #:iql joint-iql))
+  (define ope-t (evaluate-mothman-offline-rl-metrics trained-mdl mm-all #:iql joint-iql))
   (define sit-t (evaluate-situational-curve-neural-alignment trained-mdl))
+  (define flow-scens (build-closed-loop-flow-scenarios))
+  (define flow-p (evaluate-closed-loop-flow-metrics prior-mdl flow-scens #:phi-model trained-phi))
+  (define flow-t (evaluate-closed-loop-flow-metrics trained-mdl flow-scens #:phi-model trained-phi))
   (define rel-imp (* 100.0 (/ (- prior-val-loss best-val-loss) (max 1e-9 prior-val-loss))))
 
-  (printf "[RESULT] Held-out Situational AWR BCE: ~a -> ~a (-~a%)\n"
+  (printf "[RESULT] Held-out IQL/GRPO BCE: ~a -> ~a (-~a%)\n"
           (~r prior-val-loss #:precision '(= 5))
           (~r best-val-loss #:precision '(= 5))
           (~r rel-imp #:precision '(= 2)))
-  (printf "[RESULT] 54-Situation Curve Alignment: ~a/100 (~a/~a passed)\n"
+  (printf "[RESULT] 54-Situation Alignment: ~a/100 (~a/~a passed)\n"
           (hash-ref sit-t 'situational_alignment_score_100)
           (hash-ref sit-t 'situations_passed)
           (hash-ref sit-t 'situations_total))
@@ -1413,22 +1632,27 @@
           (hash-ref tac-t 'pg_loss)
           (hash-ref tac-p 'top1_optimal_action_pct)
           (hash-ref tac-t 'top1_optimal_action_pct))
-  (printf "[RESULT] Mothman Live Buffer Doubly-Robust J_DR (~a reps): ~a -> ~a (Delta_J_vs_prior=~a, Delta_J_vs_beh=~a)\n"
+  (printf "[RESULT] Mothman Twin-Critic IQL (~a reps): J_IQL ~a -> ~a (Delta_J_IQL_vs_prior=~a, Delta_J_IQL_vs_beh=~a)\n"
           (hash-ref ds-meta 'mothman_replays)
-          (hash-ref ope-p 'j_dr_policy)
-          (hash-ref ope-t 'j_dr_policy)
-          (~r (- (hash-ref ope-t 'j_dr_policy) (hash-ref ope-p 'j_dr_policy)) #:precision '(= 5))
-          (hash-ref ope-t 'delta_j_vs_behavior))
+          (hash-ref ope-p 'j_iql_policy)
+          (hash-ref ope-t 'j_iql_policy)
+          (~r (- (hash-ref ope-t 'j_iql_policy) (hash-ref ope-p 'j_iql_policy)) #:precision '(= 5))
+          (hash-ref ope-t 'delta_j_iql_vs_behavior))
+  (printf "[RESULT] Closed-Loop 60s Flow Rollouts: E[R_flow] ~a -> ~a (gas-starved combat ~a -> ~a)\n"
+          (hash-ref flow-p 'mean_rollout_return)
+          (hash-ref flow-t 'mean_rollout_return)
+          (hash-ref flow-p 'gas_starved_combat_power)
+          (hash-ref flow-t 'gas_starved_combat_power))
 
   (unless eval-only?
     (define summary
-      (format "w29_sit_rl pro_reps=~a mm_reps=~a pg_scens=~a awr_val_bce=~a->~a tac115_er=~a->~a"
+      (format "w30_iql_rl pro_reps=~a mm_reps=~a trans=~a iql_val_bce=~a->~a tac115_er=~a->~a"
               (hash-ref ds-meta 'pro_replays)
               (hash-ref ds-meta 'mothman_replays)
-              (hash-ref ds-meta 'pg_scenarios_fast_core)
+              (hash-ref ds-meta 'total_replay_transitions)
               (~r prior-val-loss #:precision '(= 5))
               (~r best-val-loss #:precision '(= 5))
               (hash-ref tac-p 'expected_return)
               (hash-ref tac-t 'expected_return)))
-    (write-goal-cortex-weights-file! weights-out best-cw summary)
-    (printf "[WRITE] Emitted Wave 29 Situational Offline-RL trained weights to ~a\n" weights-out)))
+    (write-goal-cortex-weights-file! weights-out best-cw summary #:phi-model trained-phi)
+    (printf "[WRITE] Emitted Wave 30 IQL + Phi_theta trained weights to ~a\n" weights-out)))

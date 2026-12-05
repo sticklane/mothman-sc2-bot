@@ -1153,15 +1153,369 @@
       (check-true! (and (>= v 0.0) (<= v 100.0))
                    (format "Benchmark score ~a bounded in [0, 100] (got ~a)" k v)))
     (when (> (hash-ref b3 'replays_parsed) 0)
-      (check-true! (>= (hash-ref b3 'replays_parsed) 194)
-                   (format "Parsed >= 194 live redesigned Mothman AI Arena replays across dec04+dec05 (got ~a)"
+      (check-true! (>= (hash-ref b3 'replays_parsed) 289)
+                   (format "Parsed >= 289 live Mothman AI Arena replays across dec04+dec05+w29 (got ~a)"
                            (hash-ref b3 'replays_parsed)))
+      (check-true! (> (hash-ref b3 'delta_j_iql_trained_vs_prior) 0.0)
+                   (format "Positive Twin-Critic IQL advantage Delta_J_IQL vs prior > 0 (got ~a)"
+                           (hash-ref b3 'delta_j_iql_trained_vs_prior)))
+      (check-true! (> (hash-ref b3 'delta_j_iql_trained_vs_behavior) 0.0)
+                   (format "Positive Twin-Critic IQL advantage Delta_J_IQL vs behavior > 0 (got ~a)"
+                           (hash-ref b3 'delta_j_iql_trained_vs_behavior)))
       (check-true! (> (hash-ref b3 'delta_j_rl_trained_vs_prior) 0.0)
                    (format "Positive Offline RL policy advantage Delta_J_RL vs prior > 0 (got ~a)"
                            (hash-ref b3 'delta_j_rl_trained_vs_prior)))
       (check-true! (> (hash-ref b3 'delta_j_rl_trained_vs_behavior) 0.0)
                    (format "Positive Offline RL policy advantage Delta_J_RL vs live behavior > 0 (got ~a)"
-                           (hash-ref b3 'delta_j_rl_trained_vs_behavior))))))
+                           (hash-ref b3 'delta_j_rl_trained_vs_behavior))))
+
+    ;; 9a. Wave 30 Closed-Loop Flow-Ledger Benchmark & IQ-Learn Critic Diagnostics inside Unified Report
+    (define iql-diag (hash-ref rep 'iq_learn_potential_and_iql_critics))
+    (define b5 (hash-ref rep 'benchmark_5_closed_loop_flow_rollouts))
+    (check-approx! (hash-ref iql-diag 'iql_expectile_tau) 0.75 1e-6
+                   "W30 IQL expectile regression uses tau = 0.75")
+    (check-true! (> (hash-ref iql-diag 'potential_utilized_vs_empty_fac_margin) 0.10)
+                 (format "W30 IQ-Learn Phi_theta prefers utilized power over empty facility bloat (+~a)"
+                         (hash-ref iql-diag 'potential_utilized_vs_empty_fac_margin)))
+    (check-true! (eq? (hash-ref iql-diag 'shadow_price_signs_verified) #t)
+                 "W30 analytical shadow-price signs verified in unified report")
+    (check-true! (> (hash-ref b5 'delta_rollout_return_vs_prior) 0.0)
+                 (format "W30 closed-loop 60s flow rollouts improve mean return over prior (+~a)"
+                         (hash-ref b5 'delta_rollout_return_vs_prior)))))
+
+;; -----------------------------------------------------------------------------
+;; 9. Wave 30: Clock-Free Intrinsic Maturity, IQ-Learn Potential `Phi_theta`,
+;;    Shadow-Price Signs, Conserved Flow/Posture Simplexes & Anti-Overbuild Law
+;; -----------------------------------------------------------------------------
+
+;; 9b. Compiled `Phi_theta` Potential Weights & Sub-0.01 ms Latency across all W30 exports
+(let ([gf-lat (make-gf #:race 'Terran)]
+      [phi-w2-l1
+       (for/fold ([s 0.0]) ([i (in-range (flvector-length GOAL-PHI-W2))])
+         (+ s (abs (flvector-ref GOAL-PHI-W2 i))))])
+  (check-true! (= GOAL-PHI-HIDDEN-DIM 24) "GOAL-PHI-HIDDEN-DIM = 24")
+  (check-true! (= (flvector-length GOAL-PHI-W-PRIOR) 28) "GOAL-PHI-W-PRIOR length 28")
+  (check-true! (= (flvector-length GOAL-PHI-W1) 672) "GOAL-PHI-W1 length 672")
+  (check-true! (= (flvector-length GOAL-PHI-B1) 24) "GOAL-PHI-B1 length 24")
+  (check-true! (= (flvector-length GOAL-PHI-W2) 24) "GOAL-PHI-W2 length 24")
+  (check-true! (> phi-w2-l1 0.01)
+               (format "Trained IQ-Learn potential weights GOAL-PHI-W2 must be non-zero (L1=~a)" phi-w2-l1))
+
+  ;; Warmup & < 0.01 ms/call latency verification for all W30 cortex exports
+  (for ([_ (in-range 2000)])
+    (evaluate-pro-state-potential gf-lat)
+    (evaluate-pro-shadow-prices gf-lat)
+    (goal-flow-simplex gf-lat #:gas-drain-ratio 0.85)
+    (goal-posture-simplex gf-lat))
+  (define n-bench 15000)
+  (define (bench-ms thunk)
+    (apply min
+           (for/list ([_ (in-range 3)])
+             (define t0 (current-inexact-monotonic-milliseconds))
+             (for ([_i (in-range n-bench)]) (thunk))
+             (/ (- (current-inexact-monotonic-milliseconds) t0)
+                (exact->inexact n-bench)))))
+  (define ms-phi (bench-ms (lambda () (evaluate-pro-state-potential gf-lat))))
+  (define ms-sp  (bench-ms (lambda () (evaluate-pro-shadow-prices gf-lat))))
+  (define ms-fs  (bench-ms (lambda () (goal-flow-simplex gf-lat #:gas-drain-ratio 0.85))))
+  (define ms-ps  (bench-ms (lambda () (goal-posture-simplex gf-lat))))
+  (printf "  [W30-LATENCY] Phi=~ams | ShadowPrices=~ams | FlowSimplex=~ams | PostureSimplex=~ams (limit < 0.01 ms)\n"
+          (~r ms-phi #:precision '(= 5))
+          (~r ms-sp #:precision '(= 5))
+          (~r ms-fs #:precision '(= 5))
+          (~r ms-ps #:precision '(= 5)))
+  (check-true! (< ms-phi 0.01) (format "evaluate-pro-state-potential < 0.01 ms (got ~a)" ms-phi))
+  (check-true! (< ms-sp 0.01)  (format "evaluate-pro-shadow-prices < 0.01 ms (got ~a)" ms-sp))
+  (check-true! (< ms-fs 0.01)  (format "goal-flow-simplex < 0.01 ms (got ~a)" ms-fs))
+  (check-true! (< ms-ps 0.01)  (format "goal-posture-simplex < 0.01 ms (got ~a)" ms-ps)))
+
+;; 9c. Zero Raw Wall-Clock Reliance: Identical Intrinsic Representation at 6:00 vs 9:30
+(for ([r (in-list '(Zerg Terran Protoss))])
+  (let* ([gf-6m00
+          (make-belief-consistent-goal-features
+           #:race r #:workers 45.0 #:ready-bases 2 #:ready-geysers 4
+           #:our-bases 2 #:enemy-estimated-bases 2
+           #:t2-ready #t #:supply-used 95.0 #:ally-army-supply 50.0 #:ally-army-val 3200.0
+           #:visible-enemy-val 2900.0 #:believed-enemy-val 3100.0
+           #:elapsed-sec 360.0 #:frame (* 360 22.4))]
+         [gf-9m30
+          (make-belief-consistent-goal-features
+           #:race r #:workers 45.0 #:ready-bases 2 #:ready-geysers 4
+           #:our-bases 2 #:enemy-estimated-bases 2
+           #:t2-ready #t #:supply-used 95.0 #:ally-army-supply 50.0 #:ally-army-val 3200.0
+           #:visible-enemy-val 2900.0 #:believed-enemy-val 3100.0
+           #:elapsed-sec 570.0 #:frame (* 570 22.4))]
+         [gf-spike-soon
+          (make-belief-consistent-goal-features
+           #:race r #:workers 45.0 #:ready-bases 2 #:ready-geysers 4
+           #:t2-ready #t #:supply-used 95.0 #:ally-army-supply 50.0 #:ally-army-val 3200.0
+           #:visible-enemy-val 2900.0 #:believed-enemy-val 3100.0
+           #:our-spike-eta-sec 8.0 #:enemy-threat-eta-sec 45.0 #:fund-wait-sec 3.0
+           #:gas-drain-ratio 0.65 #:enemy-splash-share 0.35)]
+         [gf-starved
+          (make-belief-consistent-goal-features
+           #:race r #:workers 45.0 #:ready-bases 2 #:ready-geysers 4
+           #:t2-ready #t #:supply-used 95.0 #:ally-army-supply 50.0 #:ally-army-val 3200.0
+           #:visible-enemy-val 2900.0 #:believed-enemy-val 3100.0
+           #:our-spike-eta-sec 65.0 #:enemy-threat-eta-sec 12.0 #:fund-wait-sec 55.0
+           #:gas-drain-ratio 2.40 #:enemy-splash-share 0.35)])
+    (check-true! (equal? gf-6m00 gf-9m30)
+                 (format "W30 clock-free invariance (~a): (45w, T2, 95sup) identical at 6:00 vs 9:30" r))
+    (check-true! (equal? (evaluate-goal-cortex gf-6m00) (evaluate-goal-cortex gf-9m30))
+                 (format "W30 clock-free activations identical at 6:00 vs 9:30 (~a)" r))
+    (check-true! (> (goal-features-elapsed-game-phase gf-spike-soon)
+                    (goal-features-elapsed-game-phase gf-starved))
+                 (format "W30 intrinsic horizon (~a): imminent own spike + low fund-wait > starved incoming threat" r))
+    (check-true! (> (goal-features-facility-drain-ratio gf-starved)
+                    (goal-features-facility-drain-ratio gf-spike-soon))
+                 (format "W30 gas-drain-ratio + fund-wait-sec raise effective facility-drain-ratio (~a)" r))
+    (check-true! (>= (goal-features-sim-pre-shot-loss-frac gf-spike-soon) 0.14)
+                 (format "W30 enemy-splash-share couples into pre-shot-loss floor (~a)" r))))
+
+;; 9d. Conserved `goal-flow-simplex` & `goal-posture-simplex` + Vespene-Stoichiometry Damping
+(for ([r (in-list '(Zerg Terran Protoss))])
+  (let* ([gf-mid (make-gf #:race r #:sat 0.90 #:cap 0.65 #:min-bank 0.72 #:gas-bank 0.04
+                          #:drain 0.42 #:t2 1.0 #:t3 0.0 #:army-cap 0.38 #:bel-par -0.05)]
+         [fs-g04 (goal-flow-simplex gf-mid #:gas-drain-ratio 0.40 #:gas-bank-sec 0.45 #:min-bank-sec 0.72)]
+         [fs-g11 (goal-flow-simplex gf-mid #:gas-drain-ratio 1.15 #:gas-bank-sec 0.12 #:min-bank-sec 0.72)]
+         [fs-g18 (goal-flow-simplex gf-mid #:gas-drain-ratio 1.85 #:gas-bank-sec 0.04 #:min-bank-sec 0.72)]
+         [fs-g26 (goal-flow-simplex gf-mid #:gas-drain-ratio 2.60 #:gas-bank-sec 0.02 #:min-bank-sec 0.72)]
+         [ps-dom (goal-posture-simplex (make-gf #:race r #:army-cap 0.90 #:vis-par 0.90 #:bel-par 0.90 #:sim-adv 0.60 #:stale 0.60))]
+         [ps-ret (goal-posture-simplex (make-gf #:race r #:pre-shot 0.70 #:sim-adv -0.55 #:sim-surv 0.15 #:vis-par -0.35 #:bel-par -0.35))])
+    (for ([fs (in-list (list fs-g04 fs-g11 fs-g18 fs-g26))])
+      (check-true! (= (flvector-length fs) 6) "goal-flow-simplex length 6")
+      (define fsum
+        (+ (flvector-ref fs 0) (flvector-ref fs 1) (flvector-ref fs 2)
+           (flvector-ref fs 3) (flvector-ref fs 4) (flvector-ref fs 5)))
+      (check-approx! fsum 1.0 1e-14 (format "W30 goal-flow-simplex exact 1.0 conservation (~a)" r))
+      (for ([c (in-range 6)])
+        (check-true! (and (>= (flvector-ref fs c) 0.0) (<= (flvector-ref fs c) 1.0))
+                     (format "W30 goal-flow-simplex channel ~a in [0, 1]" c))))
+
+    ;; Monotonic Vespene-stoichiometry damping on w-tech-infra (4) and w-tech-upgrades (5)
+    (check-true! (and (> (flvector-ref fs-g04 4) (flvector-ref fs-g11 4))
+                      (> (flvector-ref fs-g11 4) (flvector-ref fs-g18 4))
+                      (> (flvector-ref fs-g18 4) (flvector-ref fs-g26 4))
+                      (< (flvector-ref fs-g26 4) 0.015))
+                 (format "W30 (~a): w-tech-infra monotonically damped as gas_drain_ratio saturates" r))
+    (check-true! (and (> (flvector-ref fs-g04 5) (flvector-ref fs-g11 5))
+                      (> (flvector-ref fs-g11 5) (flvector-ref fs-g18 5))
+                      (> (flvector-ref fs-g18 5) (flvector-ref fs-g26 5)))
+                 (format "W30 (~a): w-tech-upgrades monotonically damped as gas_drain_ratio saturates" r))
+    (check-true! (> (+ (flvector-ref fs-g26 1) (flvector-ref fs-g26 2) (flvector-ref fs-g26 3))
+                    (+ (flvector-ref fs-g04 1) (flvector-ref fs-g04 2) (flvector-ref fs-g04 3)))
+                 (format "W30 (~a): gas saturation routes mineral surplus into expand+army+primary-infra" r))
+
+    ;; Posture simplex exact conservation & multiprong-frac bounds
+    (for ([ps (in-list (list ps-dom ps-ret))])
+      (check-true! (= (flvector-length ps) 4) "goal-posture-simplex length 4")
+      (check-approx! (+ (flvector-ref ps 0) (flvector-ref ps 1) (flvector-ref ps 2))
+                     1.0 1e-14
+                     (format "W30 goal-posture-simplex p-push+p-hold+p-retreat == 1.0 (~a)" r))
+      (check-true! (and (>= (flvector-ref ps 3) 0.0) (<= (flvector-ref ps 3) 1.0))
+                   "W30 goal-posture-simplex multiprong-frac in [0, 1]"))
+    (check-true! (and (> (flvector-ref ps-dom 0) 0.80)
+                      (> (flvector-ref ps-dom 3) 0.70)
+                      (> (flvector-ref ps-ret 2) 0.75)
+                      (< (flvector-ref ps-ret 3) 0.08))
+                 (format "W30 (~a): dominant posture pushes/sweeps while kill-zone posture retreats & gates multiprong" r))))
+
+;; 9e. Learned IQ-Learn State Potential `Phi_theta`, Anti-Overbuild Law & Shadow-Price Signs
+(for ([r (in-list '(Zerg Terran Protoss))])
+  (let* ([gf-lose (make-gf #:race r #:sat 0.55 #:cap 0.30 #:base-diff -0.60 #:t2 0.0 #:t3 0.0
+                           #:upg-diff -0.50 #:army-cap 0.15 #:vis-par -0.65 #:bel-par -0.65
+                           #:home-thr 0.75 #:sim-adv -0.55 #:sim-surv 0.25)]
+         [gf-even (make-gf #:race r #:sat 0.85 #:cap 0.60 #:base-diff 0.0 #:t2 1.0 #:t3 0.0
+                           #:upg-diff 0.0 #:army-cap 0.42 #:vis-par 0.0 #:bel-par 0.0
+                           #:home-thr 0.0 #:sim-adv 0.0 #:sim-surv 0.55)]
+         [gf-win  (make-gf #:race r #:sat 1.00 #:cap 0.90 #:base-diff 0.55 #:t2 1.0 #:t3 1.0
+                           #:upg-diff 0.60 #:army-cap 0.82 #:vis-par 0.65 #:bel-par 0.65
+                           #:home-thr 0.0 #:sim-adv 0.55 #:sim-surv 0.85 #:spike 1.0)]
+         [phi-lose (evaluate-pro-state-potential gf-lose)]
+         [phi-even (evaluate-pro-state-potential gf-even)]
+         [phi-win  (evaluate-pro-state-potential gf-win)]
+         ;; Anti-reward-hacking probe: identical workers/bases/tech, balanced utilized vs empty 9-Starport bloat at 25G
+         [gf-balanced (make-gf #:race r #:sat 0.88 #:cap 0.68 #:min-bank 0.25 #:gas-bank 0.28
+                               #:drain 0.42 #:open 0.15 #:t2 1.0 #:army-cap 0.44 #:vis-par 0.10 #:bel-par 0.12)]
+         [gf-bloated  (make-gf #:race r #:sat 0.88 #:cap 0.68 #:min-bank 0.65 #:gas-bank 0.02
+                               #:drain 0.95 #:open 0.85 #:t2 1.0 #:army-cap 0.28 #:vis-par -0.18 #:bel-par -0.22)]
+         [phi-bal (evaluate-pro-state-potential gf-balanced #:gas-drain-ratio 0.55)]
+         [phi-blt (evaluate-pro-state-potential gf-bloated  #:gas-drain-ratio 2.45)]
+         ;; Shadow prices across peaceful unsat, over-saturated, and gas-bottlenecked AA deficit states
+         [sp-unsat (evaluate-pro-shadow-prices
+                    (make-gf #:race r #:sat 0.52 #:cap 0.30 #:min-bank 0.25 #:gas-bank 0.25
+                             #:t2 0.0 #:t3 0.0 #:army-cap 0.20 #:bel-par 0.0))]
+         [sp-ovsat (evaluate-pro-shadow-prices
+                    (make-gf #:race r #:sat 1.32 #:cap 1.12 #:min-bank 0.85 #:gas-bank 0.50
+                             #:t2 1.0 #:t3 0.0 #:army-cap 0.30 #:bel-par -0.20 #:home-thr 0.45))]
+         [sp-gas-bottleneck
+          (evaluate-pro-shadow-prices
+           (make-gf #:race r #:sat 0.90 #:cap 0.65 #:min-bank 0.88 #:gas-bank 0.03
+                    #:t2 0.0 #:t3 0.0 #:upg-diff -0.35 #:aa-def 0.65 #:army-cap 0.35 #:bel-par -0.05))])
+    (for ([pv (in-list (list phi-lose phi-even phi-win phi-bal phi-blt))])
+      (check-true! (and (>= pv -1.0) (<= pv 1.0)) "Phi_theta bounded in [-1, 1]"))
+    (check-true! (and (< phi-lose phi-even) (< phi-even phi-win))
+                 (format "W30 Phi_theta monotonicity (~a): losing (~a) < even (~a) < winning (~a)"
+                         r phi-lose phi-even phi-win))
+    (check-true! (> phi-bal (+ phi-blt 0.15))
+                 (format "W30 anti-hacking potential (~a): utilized state (~a) > empty 9-Starport bloat at 25G (~a) + 0.15"
+                         r phi-bal phi-blt))
+    (check-true! (> (hash-ref sp-unsat 'army-parity) 0.0)
+                 (format "W30 shadow price (~a): dPhi/d(army-parity) > 0 (got ~a)" r (hash-ref sp-unsat 'army-parity)))
+    (check-true! (> (hash-ref sp-unsat 'tech) 0.0)
+                 (format "W30 shadow price (~a): dPhi/d(tech) > 0 (got ~a)" r (hash-ref sp-unsat 'tech)))
+    (check-true! (> (hash-ref sp-unsat 'workers) 0.0)
+                 (format "W30 shadow price (~a): peaceful unsat dPhi/d(workers) > 0 (got ~a)" r (hash-ref sp-unsat 'workers)))
+    (check-true! (> (hash-ref sp-unsat 'workers) (hash-ref sp-ovsat 'workers))
+                 (format "W30 shadow price (~a): diminishing worker returns unsat (~a) > oversat (~a)"
+                         r (hash-ref sp-unsat 'workers) (hash-ref sp-ovsat 'workers)))
+    (check-true! (> (hash-ref sp-gas-bottleneck 'gas-bank) (hash-ref sp-gas-bottleneck 'min-bank))
+                 (format "W30 shadow price (~a): under Vespene bottleneck + AA deficit, dPhi/d(gas) (~a) > dPhi/d(min) (~a)"
+                         r (hash-ref sp-gas-bottleneck 'gas-bank) (hash-ref sp-gas-bottleneck 'min-bank)))))
+
+;; 9f. Closed-Loop 60s Flow-Ledger Anti-Overbuild Law (Trained Policy vs Overbuild Spam Policy)
+(let* ([trained-mdl (make-live-trained-rl-model "w30_iql_simplex_rl")]
+       [flow-scens (build-closed-loop-flow-scenarios)]
+       [gs-scens (filter (lambda (s) (string=? (flow-rollout-scenario-category s) "gas-starved-anti-overbuild"))
+                         flow-scens)]
+       [overbuild-spam-acts (flvector 0.15 0.10 0.95 0.90 0.95 0.25 0.20 0.70 0.05 0.15)])
+  (check-true! (= (length gs-scens) 3) "3 gas-starved anti-overbuild closed-loop scenarios (T, P, Z)")
+  (for ([sc (in-list gs-scens)])
+    (define res-tr (simulate-closed-loop-flow-rollout sc trained-mdl))
+    (define res-sp (simulate-closed-loop-flow-rollout sc #f #:override-acts overbuild-spam-acts))
+    (check-true! (> (hash-ref res-tr 'total_return) (hash-ref res-sp 'total_return))
+                 (format "W30 closed-loop (~a): trained policy beats tech/infra overbuild spam return (~a > ~a)"
+                         (flow-rollout-scenario-id sc)
+                         (hash-ref res-tr 'total_return)
+                         (hash-ref res-sp 'total_return)))
+    (check-true! (> (hash-ref res-tr 'effective_combat_power)
+                    (+ (hash-ref res-sp 'effective_combat_power) 400.0))
+                 (format "W30 closed-loop (~a): trained policy yields > +400 higher 60s combat power than gas-starved overbuild (~a vs ~a)"
+                         (flow-rollout-scenario-id sc)
+                         (hash-ref res-tr 'effective_combat_power)
+                         (hash-ref res-sp 'effective_combat_power)))))
+
+;; 9g. Bilateral Attrition & Lost-Resource Ledger Laws (Z, T, P)
+(for ([r (in-list '(Zerg Terran Protoss))])
+  (define gf-base
+    (make-belief-consistent-goal-features
+     #:race r #:workers 46 #:ready-bases 2 #:ready-geysers 4
+     #:our-bases 2 #:enemy-bases 2 #:avail-min 380 #:avail-gas 220
+     #:t2-ready #t #:ally-army-val 2400 #:believed-enemy-val 2400
+     #:ally-army-supply 44 #:gas-drain-ratio 0.65))
+  (define gf-lead
+    (make-belief-consistent-goal-features
+     #:race r #:workers 46 #:ready-bases 2 #:ready-geysers 4
+     #:our-bases 2 #:enemy-bases 2 #:avail-min 380 #:avail-gas 220
+     #:t2-ready #t #:ally-army-val 2400 #:believed-enemy-val 2400
+     #:ally-army-supply 44 #:gas-drain-ratio 0.65
+     #:own-workers-lost 1 #:enemy-workers-killed 10
+     #:own-army-lost 300 #:enemy-army-killed 1500
+     #:own-resources-lost 350 #:enemy-resources-lost 2000
+     #:rolling-60s-trade-ratio 1.85))
+  (define gf-bleed
+    (make-belief-consistent-goal-features
+     #:race r #:workers 46 #:ready-bases 2 #:ready-geysers 4
+     #:our-bases 2 #:enemy-bases 2 #:avail-min 380 #:avail-gas 220
+     #:t2-ready #t #:ally-army-val 2400 #:believed-enemy-val 2400
+     #:ally-army-supply 44 #:gas-drain-ratio 0.65
+     #:own-workers-lost 10 #:enemy-workers-killed 1
+     #:own-army-lost 1500 #:enemy-army-killed 300
+     #:own-resources-lost 2000 #:enemy-resources-lost 350
+     #:rolling-60s-trade-ratio 0.35))
+
+  ;; Feature consistency: economic attrition shifts effective base-diff, pre-shot bleed floor, and commit advantage
+  (check-true! (and (> (goal-features-base-diff-norm gf-lead) (goal-features-base-diff-norm gf-base))
+                    (< (goal-features-base-diff-norm gf-bleed) (goal-features-base-diff-norm gf-base)))
+               (format "W30 bilateral attrition (~a): net workers/resources lost shifts base-diff-norm (~a > ~a > ~a)"
+                       r (goal-features-base-diff-norm gf-lead)
+                       (goal-features-base-diff-norm gf-base)
+                       (goal-features-base-diff-norm gf-bleed)))
+  (check-true! (> (goal-features-sim-pre-shot-loss-frac gf-bleed)
+                  (goal-features-sim-pre-shot-loss-frac gf-lead))
+               (format "W30 bilateral attrition (~a): 0.35x rolling bleed raises pre-shot exposure floor (~a > ~a)"
+                       r (goal-features-sim-pre-shot-loss-frac gf-bleed)
+                       (goal-features-sim-pre-shot-loss-frac gf-lead)))
+  (check-true! (> (goal-features-sim-commit-adv gf-lead)
+                  (goal-features-sim-commit-adv gf-bleed))
+               (format "W30 bilateral attrition (~a): favorable trade momentum > rolling bleed commit advantage (~a > ~a)"
+                       r (goal-features-sim-commit-adv gf-lead)
+                       (goal-features-sim-commit-adv gf-bleed)))
+
+  ;; Potential monotonicity with bilateral attrition kwargs
+  (define phi-attr-lead
+    (evaluate-pro-state-potential gf-lead
+                                  #:own-workers-lost 1 #:enemy-workers-killed 10
+                                  #:own-resources-lost 350 #:enemy-resources-lost 2000
+                                  #:rolling-60s-trade-ratio 1.85))
+  (define phi-attr-base (evaluate-pro-state-potential gf-base))
+  (define phi-attr-bleed
+    (evaluate-pro-state-potential gf-bleed
+                                  #:own-workers-lost 10 #:enemy-workers-killed 1
+                                  #:own-resources-lost 2000 #:enemy-resources-lost 350
+                                  #:rolling-60s-trade-ratio 0.35))
+  (check-true! (and (> phi-attr-lead phi-attr-base) (> phi-attr-base phi-attr-bleed))
+               (format "W30 bilateral Phi_theta (~a): attrition lead (~a) > neutral (~a) > attrition bleed (~a)"
+                       r phi-attr-lead phi-attr-base phi-attr-bleed))
+
+  ;; Flow simplex conservation & bilateral shifts on fixed reference activations
+  (define ref-acts (evaluate-goal-cortex gf-base))
+  (define fs-neutral (goal-flow-simplex ref-acts #:features gf-base #:gas-drain-ratio 0.65))
+  (define fs-lead
+    (goal-flow-simplex ref-acts #:features gf-base #:gas-drain-ratio 0.65
+                       #:own-workers-lost 1 #:enemy-workers-killed 10
+                       #:own-resources-lost 350 #:enemy-resources-lost 1800
+                       #:rolling-60s-trade-ratio 1.75))
+  (define fs-wk-loss
+    (goal-flow-simplex ref-acts #:features gf-base #:gas-drain-ratio 0.65
+                       #:own-workers-lost 10 #:enemy-workers-killed 1
+                       #:own-resources-lost 700 #:enemy-resources-lost 500
+                       #:rolling-60s-trade-ratio 0.95))
+  (define fs-bleed
+    (goal-flow-simplex ref-acts #:features gf-base #:gas-drain-ratio 0.65
+                       #:own-workers-lost 2 #:enemy-workers-killed 2
+                       #:own-resources-lost 1900 #:enemy-resources-lost 500
+                       #:rolling-60s-trade-ratio 0.35))
+  (for ([fs (in-list (list fs-lead fs-wk-loss fs-bleed))])
+    (define s6 (+ (+ (+ (+ (+ (flvector-ref fs 0) (flvector-ref fs 1))
+                           (flvector-ref fs 2))
+                        (flvector-ref fs 3))
+                     (flvector-ref fs 4))
+                  (flvector-ref fs 5)))
+    (check-true! (< (abs (- s6 1.0)) 1e-12)
+                 (format "W30 bilateral flow-simplex exact 1.0 sum (~a): ~a" r s6)))
+  (check-true! (> (+ (flvector-ref fs-lead 1) (flvector-ref fs-lead 5))
+                  (+ (flvector-ref fs-neutral 1) (flvector-ref fs-neutral 5)))
+               (format "W30 bilateral flow (~a): +9wk/+1450res economic lead boosts expand + upgrades" r))
+  (check-true! (> (flvector-ref fs-wk-loss 0) (flvector-ref fs-neutral 0))
+               (format "W30 bilateral flow (~a): -9wk worker deficit boosts worker replenishment share" r))
+  (check-true! (and (< (flvector-ref fs-bleed 3) (flvector-ref fs-neutral 3))
+                    (> (+ (flvector-ref fs-bleed 4) (flvector-ref fs-bleed 5))
+                       (+ (flvector-ref fs-neutral 4) (flvector-ref fs-neutral 5))))
+               (format "W30 bilateral flow (~a): 0.35x rolling bleed curbs primary-infra spam and lifts equalizer tech + upgrades" r))
+
+  ;; Posture simplex conservation & rolling attrition circuit-breaker + economic lead consolidation
+  (define ps-neutral (goal-posture-simplex ref-acts))
+  (define ps-bleed
+    (goal-posture-simplex ref-acts
+                          #:own-workers-lost 4 #:enemy-workers-killed 1
+                          #:own-resources-lost 1800 #:enemy-resources-lost 450
+                          #:rolling-60s-trade-ratio 0.32))
+  (define ps-lead-choke
+    (goal-posture-simplex ref-acts
+                          #:own-workers-lost 1 #:enemy-workers-killed 9
+                          #:own-resources-lost 500 #:enemy-resources-lost 1300
+                          #:rolling-60s-trade-ratio 0.85))
+  (for ([ps (in-list (list ps-bleed ps-lead-choke))])
+    (define s3 (+ (flvector-ref ps 0) (+ (flvector-ref ps 1) (flvector-ref ps 2))))
+    (check-true! (< (abs (- s3 1.0)) 1e-12)
+                 (format "W30 bilateral posture-simplex exact 1.0 sum (~a): ~a" r s3)))
+  (check-true! (and (< (flvector-ref ps-bleed 0) (flvector-ref ps-neutral 0))
+                    (<= (flvector-ref ps-bleed 3) (flvector-ref ps-neutral 3)))
+               (format "W30 bilateral posture (~a): 0.32x rolling bleed trips push & multiprong drip-feed circuit-breaker" r))
+  (check-true! (and (< (flvector-ref ps-lead-choke 0) (flvector-ref ps-neutral 0))
+                    (> (flvector-ref ps-lead-choke 1) (flvector-ref ps-neutral 1)))
+               (format "W30 bilateral posture (~a): +8wk/+800res lead into 0.85x unfavorable trade stages/holds instead of throwing army" r)))
 
 (unless (null? fail-msgs)
   (error 'goal-cortex-test "~a assertions failed: ~s" (length fail-msgs) (reverse fail-msgs)))

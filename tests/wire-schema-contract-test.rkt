@@ -13,7 +13,15 @@
          "../lib/sc2-game-constants.rkt"
          "../lib/sc2-placement.rkt"
          "../lib/sc2-protobuf-ws.rkt"
-         "../lib/fairplay/fairplay-types.rkt")
+         "../lib/fairplay/fairplay-types.rkt"
+         "../lib/opponent-world-model.rkt"
+         "../builds/evaluator.rkt"
+         (only-in "../lib/bot-runtime.rkt"
+                  make-live-bot-runtime
+                  set-rt-cheese-mode?!
+                  rt-cheese-opening-viability
+                  rt-cheese-phase
+                  step-live-bot-runtime!))
 
 (define total-checks 0)
 
@@ -1060,5 +1068,464 @@
                   (edge-gap (car dg-d1) (cdr dg-d1) 1.0 1.0 (car dg-rx) (cdr dg-rx) 1.5 1.5) 0.0 0.01)
   (assert-approx! "diag-45-ramp-wall-d2-rax-zero-edge-gap"
                   (edge-gap (car dg-d2) (cdr dg-d2) 1.0 1.0 (car dg-rx) (cdr dg-rx) 1.5 1.5) 0.0 0.01))
+
+;; -----------------------------------------------------------------------------
+;; 9. Wave 30: Relativistic Causal Timing-Residual, Forward Threat ETAs,
+;;    5-Branch Timing Posteriors & Zero-Hallucination Observed Clade Shares
+;; -----------------------------------------------------------------------------
+(printf "[9/9] Verifying causal timing residuals, forward threat ETAs, 5-branch posteriors & clade shares...\n")
+(let ()
+  ;; Geometry fixture: own base (32, 32), own nat (50, 32), enemy main (160, 32), enemy nat (132.0, 32)
+  ;; -> exact natural-to-natural rush distance = 82.0t, main-to-main air distance = 128.0t.
+  (define (mk-owm-obs frame enemy-race our-race enemy-bldgs enemy-units
+                      #:ally-units [ally-units '()]
+                      #:workers-killed [wk 0])
+    (hash 'frame frame
+          'enemy-race enemy-race
+          'our-race our-race
+          'base-x 32.0 'base-y 32.0
+          'natural-x 50.0 'natural-y 32.0
+          'enemy-x 160.0 'enemy-y 32.0
+          'enemy-exp-x 132.0 'enemy-exp-y 32.0
+          'enemy-third-x 118.0 'enemy-third-y 56.0
+          'enemy-fourth-x 102.0 'enemy-fourth-y 56.0
+          'ally-units ally-units
+          'enemy-buildings enemy-bldgs
+          'enemy-units enemy-units
+          'enemy-workers-killed wk))
+
+  ;; Scout flyer standing directly over enemy natural (132.0, 32.0) and seeing main interior
+  (define nat-and-main-scouts
+    (list (hasheq 'id 9001 'type 'overlord 'x 132.0 'y 32.0 'flying #t 'sight-range 11.0)
+          (hasheq 'id 9002 'type 'overlord 'x 158.0 'y 32.0 'flying #t 'sight-range 11.0)))
+
+  ;; (a) 18s late Natural + 0G mined -> 'proxy-aggro spikes!
+  ;; PvT optimal natural start t*_min = 88.2s -> 88.2 + 18.0 = 106.2s -> frame = round(106.2 * 22.4) = 2379
+  (define owm-proxy (make-opponent-world-model 'Protoss))
+  (define sum-proxy
+    (step-opponent-world-model!
+     owm-proxy
+     (mk-owm-obs 2379 'Protoss 'Terran
+                 (list (hasheq 'id 8001 'type 'nexus 'x 160.0 'y 32.0 'build-progress 1.0))
+                 '()
+                 #:ally-units nat-and-main-scouts)))
+  (define sig-proxy (owm-build-control-signals owm-proxy))
+  (define res-proxy (owm-causal-timing-residuals sig-proxy #:our-race 'Terran))
+  (define post-proxy (owm-timing-branch-posteriors sig-proxy #:our-race 'Terran))
+  (define etas-proxy (owm-forward-threat-etas sig-proxy #:our-race 'Terran))
+  (assert-approx! "w30-a-late-nat-18s-residual" (hash-ref res-proxy 'nat-delay-sec) 18.0 0.25)
+  (assert-approx! "w30-a-zero-gas-depleted" (hash-ref res-proxy 'exact-gas-depleted) 0.0 1e-6)
+  (assert-approx! "w30-a-posteriors-sum-to-one" (apply + (hash-values post-proxy)) 1.0 1e-6)
+  (assert-true! "w30-a-proxy-aggro-spikes-above-0.65" (> (hash-ref post-proxy 'proxy-aggro) 0.65))
+  (assert-true! "w30-a-hidden-tech-suppressed-at-0g" (< (hash-ref post-proxy 'hidden-tech-cloak) 0.05))
+  ;; Also verify backward conservation when incomplete Natural Nexus is seen at 124.2s (f=2782) with progress=18/70.982
+  (define owm-proxy-inc (make-opponent-world-model 'Protoss))
+  (step-opponent-world-model!
+   owm-proxy-inc
+   (mk-owm-obs 2782 'Protoss 'Terran
+               (list (hasheq 'id 8001 'type 'nexus 'x 160.0 'y 32.0 'build-progress 1.0)
+                     (hasheq 'id 8002 'type 'nexus 'x 132.0 'y 32.0 'build-progress (/ 18.0 (/ 1590.0 22.4))))
+               '()
+               #:ally-units nat-and-main-scouts))
+  (define res-proxy-inc (owm-causal-timing-residuals owm-proxy-inc #:our-race 'Terran))
+  (define post-proxy-inc (owm-timing-branch-posteriors owm-proxy-inc #:our-race 'Terran))
+  (assert-approx! "w30-a-backward-conserved-late-nat-18s" (hash-ref res-proxy-inc 'nat-delay-sec) 18.0 0.35)
+  (assert-true! "w30-a-backward-conserved-proxy-aggro-leads"
+                (> (hash-ref post-proxy-inc 'proxy-aggro) 0.55))
+
+  ;; (b) 18s late Natural + 180G geyser depletion (2250 - 2070 = 180G) -> 'hidden-tech-cloak spikes + exact cloak-eta-sec!
+  (define owm-cloak-fog (make-opponent-world-model 'Protoss))
+  (step-opponent-world-model!
+   owm-cloak-fog
+   (mk-owm-obs 2379 'Protoss 'Terran
+               (list (hasheq 'id 8101 'type 'nexus 'x 160.0 'y 32.0 'build-progress 1.0)
+                     (hasheq 'id 8102 'type 'assimilator 'x 160.0 'y 38.0 'build-progress 1.0 'vespene-contents 2070)
+                     (hasheq 'id 8103 'type 'gateway 'x 154.0 'y 35.0 'build-progress 1.0)
+                     (hasheq 'id 8104 'type 'cybernetics-core 'x 154.0 'y 29.0 'build-progress 1.0))
+               '()
+               #:ally-units nat-and-main-scouts))
+  (define res-cloak-fog (owm-causal-timing-residuals owm-cloak-fog #:our-race 'Terran))
+  (define post-cloak-fog (owm-timing-branch-posteriors owm-cloak-fog #:our-race 'Terran))
+  (define etas-cloak-fog (owm-forward-threat-etas owm-cloak-fog #:our-race 'Terran))
+  (assert-approx! "w30-b-late-nat-18s-residual" (hash-ref res-cloak-fog 'nat-delay-sec) 18.0 0.25)
+  (assert-approx! "w30-b-exact-180g-geyser-depletion" (hash-ref res-cloak-fog 'exact-gas-depleted) 180.0 1e-6)
+  (assert-approx! "w30-b-posteriors-sum-to-one" (apply + (hash-values post-cloak-fog)) 1.0 1e-6)
+  (assert-true! "w30-b-hidden-tech-cloak-spikes"
+                (and (> (hash-ref post-cloak-fog 'hidden-tech-cloak) 0.50)
+                     (> (hash-ref post-cloak-fog 'hidden-tech-cloak) (hash-ref post-cloak-fog 'proxy-aggro))
+                     (> (hash-ref post-cloak-fog 'hidden-tech-cloak) (hash-ref post-cloak-fog 'standard-macro))))
+  (assert-true! "w30-b-180g-cloak-eta-strictly-faster-than-0g"
+                (< (+ (hash-ref etas-cloak-fog 'cloak-eta-sec) 40.0)
+                   (hash-ref etas-proxy 'cloak-eta-sec)))
+
+  ;; Exact physical `cloak-eta-sec` with observed 50%-complete Dark Shrine + 180G+ unspent gas:
+  ;; Remaining Dark Shrine = 0.50 * (1590 / 22.4) = 35.491s, DT warp-in = 3.60s, rush walk = 98.5 / 3.94 = 25.000s -> 64.091s!
+  (define ds-50-hash
+    (hasheq 'frame 3360
+            'enemy-race 'Protoss
+            'our-race 'Terran
+            'rush-dist 98.5
+            'nat-delay-sec 18.0
+            'exact-gas-depleted 430.0
+            'sunk-tech-gas 250.0
+            'unaccounted-gas 180.0
+            'confirmed-geysers 2
+            'enemy-buildings
+            (list (hasheq 'type 'gateway 'build-progress 1.0)
+                  (hasheq 'type 'cybernetics-core 'build-progress 1.0)
+                  (hasheq 'type 'twilight-council 'build-progress 1.0)
+                  (hasheq 'type 'dark-shrine 'build-progress 0.50))))
+  (define etas-ds50 (owm-forward-threat-etas ds-50-hash #:our-race 'Terran))
+  (define expected-ds50-eta (+ (* 0.50 (/ 1590.0 22.4)) 3.60 (/ 98.5 3.94)))
+  (assert-approx! "w30-b-exact-physical-cloak-eta-sec-64.09s"
+                  (hash-ref etas-ds50 'cloak-eta-sec) expected-ds50-eta 0.08)
+
+  ;; (c) Combat reset killing 10 workers re-anchors `combat-reset-offset-sec` without false hidden-tech panic!
+  ;; Enemy Terran in TvZ (t*_min = 98.4s) at t = 120.4s (frame = 2697, raw 22.0s late Natural) with 160G depleted:
+  ;; Without worker kills -> hidden-tech spikes; WITH 10 workers killed -> combat-reset-offset-sec >= 25s, nat-delay-sec = 0.0s!
+  (define owm-unhurt (make-opponent-world-model 'Terran))
+  (step-opponent-world-model!
+   owm-unhurt
+   (mk-owm-obs 2697 'Terran 'Zerg
+               (list (hasheq 'id 8201 'type 'command-center 'x 160.0 'y 32.0 'build-progress 1.0)
+                     (hasheq 'id 8202 'type 'refinery 'x 160.0 'y 38.0 'build-progress 1.0 'vespene-contents 2090)
+                     (hasheq 'id 8203 'type 'barracks 'x 153.0 'y 34.0 'build-progress 1.0))
+               '()
+               #:ally-units nat-and-main-scouts
+               #:workers-killed 0))
+  (define owm-reset (make-opponent-world-model 'Terran))
+  (step-opponent-world-model!
+   owm-reset
+   (mk-owm-obs 2697 'Terran 'Zerg
+               (list (hasheq 'id 8201 'type 'command-center 'x 160.0 'y 32.0 'build-progress 1.0)
+                     (hasheq 'id 8202 'type 'refinery 'x 160.0 'y 38.0 'build-progress 1.0 'vespene-contents 2090)
+                     (hasheq 'id 8203 'type 'barracks 'x 153.0 'y 34.0 'build-progress 1.0))
+               '()
+               #:ally-units nat-and-main-scouts
+               #:workers-killed 10))
+  (define res-reset (owm-causal-timing-residuals owm-reset #:our-race 'Zerg))
+  (define post-unhurt (owm-timing-branch-posteriors owm-unhurt #:our-race 'Zerg))
+  (define post-reset (owm-timing-branch-posteriors owm-reset #:our-race 'Zerg))
+  (assert-true! "w30-c-combat-reset-offset-ge-25s" (>= (hash-ref res-reset 'combat-reset-offset-sec) 25.0))
+  (assert-approx! "w30-c-combat-reset-reanchors-nat-delay-to-zero" (hash-ref res-reset 'nat-delay-sec) 0.0 1e-6)
+  (assert-true! "w30-c-combat-reset-avoids-false-hidden-tech-panic"
+                (and (< (hash-ref post-reset 'hidden-tech-cloak) 0.20)
+                     (< (hash-ref post-reset 'hidden-tech-cloak)
+                        (* 0.40 (hash-ref post-unhurt 'hidden-tech-cloak)))
+                     (> (hash-ref post-reset 'standard-macro)
+                        (hash-ref post-reset 'hidden-tech-cloak))))
+
+  ;; (d) Pure 6-Rax Bio-Tank (0 Starport TechLab, 0 Fusion Core, low unseen gas) keeps 'capital-air < 0.05!
+  (define owm-biotank (make-opponent-world-model 'Terran))
+  (define biotank-units
+    (append
+     (for/list ([i (in-range 24)])
+       (hasheq 'id (+ 5000 i) 'type 'marine 'x 135.0 'y 34.0 'hp 55.0))
+     (for/list ([i (in-range 6)])
+       (hasheq 'id (+ 5100 i) 'type 'marauder 'x 136.0 'y 34.0 'hp 125.0))
+     (for/list ([i (in-range 4)])
+       (hasheq 'id (+ 5200 i) 'type 'siege-tank-sieged 'x 140.0 'y 34.0 'hp 175.0))
+     (for/list ([i (in-range 2)])
+       (hasheq 'id (+ 5300 i) 'type 'medivac 'x 138.0 'y 34.0 'hp 150.0 'flying #t))))
+  (define biotank-bldgs
+    (append
+     (list (hasheq 'id 6001 'type 'orbital-command 'x 160.0 'y 32.0 'build-progress 1.0)
+           (hasheq 'id 6002 'type 'orbital-command 'x 132.0 'y 32.0 'build-progress 1.0)
+           (hasheq 'id 6003 'type 'orbital-command 'x 118.0 'y 56.0 'build-progress 1.0)
+           (hasheq 'id 6011 'type 'refinery 'x 160.0 'y 38.0 'build-progress 1.0 'vespene-contents 1400)
+           (hasheq 'id 6012 'type 'refinery 'x 132.0 'y 38.0 'build-progress 1.0 'vespene-contents 1650)
+           (hasheq 'id 6021 'type 'factory 'x 152.0 'y 28.0 'build-progress 1.0)
+           (hasheq 'id 6022 'type 'factory-techlab 'x 154.5 'y 27.5 'build-progress 1.0)
+           (hasheq 'id 6023 'type 'starport 'x 152.0 'y 24.0 'build-progress 1.0)
+           (hasheq 'id 6024 'type 'starport-reactor 'x 154.5 'y 23.5 'build-progress 1.0))
+     (for/list ([i (in-range 6)])
+       (hasheq 'id (+ 6100 i) 'type 'barracks 'x 156.0 'y (+ 22.0 (* 3.5 i)) 'build-progress 1.0))))
+  (define sum-bt
+    (step-opponent-world-model!
+     owm-biotank
+     (mk-owm-obs 10752 'Terran 'Terran biotank-bldgs biotank-units #:ally-units nat-and-main-scouts)))
+  (define clades-bt (owm-observed-clade-shares sum-bt #:our-race 'Terran))
+  (define etas-bt (owm-forward-threat-etas sum-bt #:our-race 'Terran))
+  (assert-approx! "w30-d-biotank-clade-shares-sum-to-one" (apply + (hash-values clades-bt)) 1.0 1e-6)
+  (assert-true! "w30-d-biotank-capital-air-below-0.05" (< (hash-ref clades-bt 'capital-air) 0.05))
+  (assert-approx! "w30-d-biotank-capital-air-near-zero" (hash-ref clades-bt 'capital-air) 0.0 0.01)
+  (assert-true! "w30-d-biotank-bio-and-splash-dominate"
+                (> (+ (hash-ref clades-bt 'bio-light) (hash-ref clades-bt 'splash-siege)) 0.85))
+  (assert-true! "w30-d-biotank-capital-air-eta-far-horizon"
+                (> (hash-ref etas-bt 'capital-air-eta-sec) 100.0))
+
+  ;; Contrast check: once opponent actually reveals Fusion Core, 'capital-air share rises cleanly
+  (define bc-beacon-hash
+    (hasheq 'units (hasheq 'marine 12 'siege-tank 2)
+            'known-bldg-counts (hasheq 'barracks 3 'factory 1 'starport 2 'starport-techlab 2 'fusion-core 1)
+            'unaccounted-gas 220))
+  (define clades-fc (owm-observed-clade-shares bc-beacon-hash #:our-race 'Terran))
+  (assert-true! "w30-d-fusion-core-lifts-capital-air-share"
+                (> (hash-ref clades-fc 'capital-air) 0.12))
+
+  ;; Safe #f fallback contracts on all 4 exports
+  (assert-approx! "w30-nil-residuals-zero-nat" (hash-ref (owm-causal-timing-residuals #f) 'nat-delay-sec) 0.0)
+  (assert-true! "w30-nil-etas-positive" (> (hash-ref (owm-forward-threat-etas #f) 'cloak-eta-sec) 0.0))
+  (assert-approx! "w30-nil-posteriors-sum-to-one" (apply + (hash-values (owm-timing-branch-posteriors #f))) 1.0 1e-6)
+  (assert-approx! "w30-nil-clades-sum-to-one" (apply + (hash-values (owm-observed-clade-shares #f))) 1.0 1e-6))
+
+;; -----------------------------------------------------------------------------
+;; 10. Bilateral Attrition Ledger, Summon Exclusion & Opening Viability
+;; -----------------------------------------------------------------------------
+(let ()
+  ;; (a) Summon & morph exclusion across both friendly and enemy sides:
+  ;;     locust, broodling, interceptor, hallucination, changeling, auto-turret
+  ;;     contribute ZERO permanent loss value; 1-to-1 Drone->Hatchery morph contributes 0
+  ;;     while a second simultaneously killed Drone records 50M own-workers-lost.
+  (define owm-attr (make-opponent-world-model 'Protoss))
+  (define own-summons-and-real
+    (list (hasheq 'id 101 'type 'locust-mp 'x 70.0 'y 70.0 'hp 50.0)
+          (hasheq 'id 102 'type 'broodling 'x 71.0 'y 70.0 'hp 30.0)
+          (hasheq 'id 103 'type 'interceptor 'x 72.0 'y 70.0 'hp 40.0 'flying #t)
+          (hasheq 'id 104 'type 'colossus 'x 73.0 'y 70.0 'hp 200.0 'is-hallucination #t)
+          (hasheq 'id 105 'type 'changeling-zealot 'x 74.0 'y 70.0 'hp 50.0)
+          (hasheq 'id 111 'type 'drone 'x 50.0 'y 32.0 'hp 40.0)
+          (hasheq 'id 112 'type 'drone 'x 50.5 'y 32.5 'hp 40.0)
+          (hasheq 'id 121 'type 'marine 'x 60.0 'y 40.0 'hp 45.0)
+          (hasheq 'id 122 'type 'marine 'x 61.0 'y 40.0 'hp 45.0)))
+  (define own-bldgs-f1
+    (list (hasheq 'id 131 'type 'auto-turret 'x 65.0 'y 42.0 'hp 150.0 'build-progress 1.0)
+          (hasheq 'id 132 'type 'bunker 'x 52.0 'y 35.0 'hp 400.0 'build-progress 1.0)))
+  (define enemy-summons-and-real
+    (list (hasheq 'id 201 'type 'locust-mp 'x 90.0 'y 70.0 'hp 50.0)
+          (hasheq 'id 202 'type 'broodling 'x 91.0 'y 70.0 'hp 30.0)
+          (hasheq 'id 203 'type 'interceptor 'x 92.0 'y 70.0 'hp 40.0 'flying #t)
+          (hasheq 'id 204 'type 'immortal 'x 93.0 'y 70.0 'hp 200.0 'is-hallucination #t)
+          (hasheq 'id 205 'type 'changeling-marine 'x 94.0 'y 70.0 'hp 45.0)
+          (hasheq 'id 211 'type 'probe 'x 158.0 'y 32.0 'hp 20.0)
+          (hasheq 'id 212 'type 'probe 'x 159.0 'y 32.0 'hp 20.0)
+          (hasheq 'id 213 'type 'probe 'x 160.0 'y 33.0 'hp 20.0)
+          (hasheq 'id 221 'type 'stalker 'x 120.0 'y 34.0 'hp 80.0)
+          (hasheq 'id 222 'type 'stalker 'x 121.0 'y 34.0 'hp 80.0)))
+  (define enemy-bldgs-f1
+    (list (hasheq 'id 230 'type 'nexus 'x 160.0 'y 32.0 'hp 1000.0 'build-progress 1.0)
+          (hasheq 'id 231 'type 'auto-turret 'x 95.0 'y 70.0 'hp 150.0 'build-progress 1.0)
+          (hasheq 'id 232 'type 'pylon 'x 152.0 'y 34.0 'hp 200.0 'build-progress 1.0)))
+
+  (step-opponent-world-model!
+   owm-attr
+   (hasheq 'frame 2000 'our-race 'Zerg 'enemy-race 'Protoss
+           'base-x 32.0 'base-y 32.0 'natural-x 50.0 'natural-y 32.0
+           'enemy-x 160.0 'enemy-y 32.0 'enemy-exp-x 132.0 'enemy-exp-y 32.0
+           'ally-units own-summons-and-real
+           'ally-buildings own-bldgs-f1
+           'enemy-units enemy-summons-and-real
+           'enemy-buildings enemy-bldgs-f1
+           'dead-unit-tags '()))
+
+  ;; Step 2 (frame 2048): Kill ALL summons on both sides -> 0 resource attrition!
+  (step-opponent-world-model!
+   owm-attr
+   (hasheq 'frame 2048 'our-race 'Zerg 'enemy-race 'Protoss
+           'base-x 32.0 'base-y 32.0 'natural-x 50.0 'natural-y 32.0
+           'enemy-x 160.0 'enemy-y 32.0 'enemy-exp-x 132.0 'enemy-exp-y 32.0
+           'ally-units (filter (lambda (u) (> (hash-ref u 'id) 110)) own-summons-and-real)
+           'ally-buildings (list (cadr own-bldgs-f1))
+           'enemy-units (filter (lambda (u) (> (hash-ref u 'id) 210)) enemy-summons-and-real)
+           'enemy-buildings (list (car enemy-bldgs-f1) (caddr enemy-bldgs-f1))
+           'dead-unit-tags '(101 102 103 104 105 131 201 202 203 204 205 231)))
+  (define attr-summons-dead (owm-bilateral-attrition owm-attr))
+  (assert-eq! "w30-attr-summons-own-workers-zero" (hash-ref attr-summons-dead 'own-workers-lost) 0)
+  (assert-eq! "w30-attr-summons-own-army-zero" (hash-ref attr-summons-dead 'own-army-val-lost) 0)
+  (assert-eq! "w30-attr-summons-own-struct-zero" (hash-ref attr-summons-dead 'own-struct-val-lost) 0)
+  (assert-eq! "w30-attr-summons-own-total-zero" (hash-ref attr-summons-dead 'own-total-resources-lost) 0)
+  (assert-eq! "w30-attr-summons-enemy-workers-zero" (hash-ref attr-summons-dead 'enemy-workers-killed) 0)
+  (assert-eq! "w30-attr-summons-enemy-army-zero" (hash-ref attr-summons-dead 'enemy-army-val-killed) 0)
+  (assert-eq! "w30-attr-summons-enemy-struct-zero" (hash-ref attr-summons-dead 'enemy-struct-val-destroyed) 0)
+  (assert-eq! "w30-attr-summons-enemy-total-zero" (hash-ref attr-summons-dead 'enemy-total-resources-lost) 0)
+  (assert-approx! "w30-attr-summons-neutral-60s-ratio" (hash-ref attr-summons-dead 'rolling-60s-trade-ratio) 1.0 1e-6)
+
+  ;; Step 3 (frame 2100): 1 Drone morphs into Hatchery at (50, 32) while 2nd Drone is killed;
+  ;; also lose 2 Marines (100) + 1 Bunker (100), and kill 3 Probes (150) + 2 Stalkers (350) + 1 Pylon (100).
+  (define sum-real-dead
+    (step-opponent-world-model!
+     owm-attr
+     (hasheq 'frame 2100 'our-race 'Zerg 'enemy-race 'Protoss
+             'base-x 32.0 'base-y 32.0 'natural-x 50.0 'natural-y 32.0
+             'enemy-x 160.0 'enemy-y 32.0 'enemy-exp-x 132.0 'enemy-exp-y 32.0
+             'ally-units '()
+             'ally-buildings (list (hasheq 'id 140 'type 'hatchery 'x 50.0 'y 32.0 'hp 200.0 'build-progress 0.05))
+             'enemy-units '()
+             'enemy-buildings (list (car enemy-bldgs-f1))
+             'dead-unit-tags '(111 112 121 122 132 211 212 213 221 222 232))))
+  (define attr-real (owm-bilateral-attrition sum-real-dead))
+  (assert-eq! "w30-attr-real-own-workers-1-after-morph-guard" (hash-ref attr-real 'own-workers-lost) 1)
+  (assert-eq! "w30-attr-real-own-army-100" (hash-ref attr-real 'own-army-val-lost) 100)
+  (assert-eq! "w30-attr-real-own-struct-100" (hash-ref attr-real 'own-struct-val-lost) 100)
+  (assert-eq! "w30-attr-real-own-total-250" (hash-ref attr-real 'own-total-resources-lost) 250)
+  (assert-eq! "w30-attr-real-own-60s-250" (hash-ref attr-real 'own-recent-60s-lost-val) 250)
+  (assert-eq! "w30-attr-real-enemy-workers-3" (hash-ref attr-real 'enemy-workers-killed) 3)
+  (assert-eq! "w30-attr-real-enemy-army-350" (hash-ref attr-real 'enemy-army-val-killed) 350)
+  (assert-eq! "w30-attr-real-enemy-struct-100" (hash-ref attr-real 'enemy-struct-val-destroyed) 100)
+  (assert-eq! "w30-attr-real-enemy-total-600" (hash-ref attr-real 'enemy-total-resources-lost) 600)
+  (assert-eq! "w30-attr-real-enemy-60s-600" (hash-ref attr-real 'enemy-recent-60s-killed-val) 600)
+  (assert-eq! "w30-attr-net-wk-diff-plus2" (hash-ref attr-real 'net-workers-killed-diff) 2)
+  (assert-eq! "w30-attr-net-army-diff-plus250" (hash-ref attr-real 'net-army-trade-diff) 250)
+  (assert-eq! "w30-attr-net-res-diff-plus350" (hash-ref attr-real 'net-resources-lost-diff) 350)
+  (assert-approx! "w30-attr-favorable-60s-ratio-2.0" (hash-ref attr-real 'rolling-60s-trade-ratio) 2.0 1e-6)
+
+  ;; (c) Rolling 60s (`1344` frames) window aging & negative bleed ratio:
+  ;;     Advance past +1344 frames (frame 3500 = +1400f) -> 60s window resets to 0 & ratio -> 1.0
+  ;;     while cumulative totals persist; then bleed 4 own Stalkers (700) for 0 kills -> ratio < 0.55!
+  (step-opponent-world-model!
+   owm-attr
+   (hasheq 'frame 3500 'our-race 'Zerg 'enemy-race 'Protoss
+           'base-x 32.0 'base-y 32.0 'natural-x 50.0 'natural-y 32.0
+           'enemy-x 160.0 'enemy-y 32.0 'enemy-exp-x 132.0 'enemy-exp-y 32.0
+           'ally-units (for/list ([i (in-range 5)])
+                         (hasheq 'id (+ 300 i) 'type 'stalker 'x 70.0 'y 40.0 'hp 80.0))
+           'ally-buildings '()
+           'enemy-units '()
+           'enemy-buildings (list (car enemy-bldgs-f1))
+           'dead-unit-tags '()))
+  (define attr-aged (owm-bilateral-attrition owm-attr))
+  (assert-eq! "w30-attr-aged-60s-own-zero" (hash-ref attr-aged 'own-recent-60s-lost-val) 0)
+  (assert-eq! "w30-attr-aged-60s-enemy-zero" (hash-ref attr-aged 'enemy-recent-60s-killed-val) 0)
+  (assert-approx! "w30-attr-aged-60s-ratio-1.0" (hash-ref attr-aged 'rolling-60s-trade-ratio) 1.0 1e-6)
+  (assert-eq! "w30-attr-aged-cum-own-persists-250" (hash-ref attr-aged 'own-total-resources-lost) 250)
+  (assert-eq! "w30-attr-aged-cum-enemy-persists-600" (hash-ref attr-aged 'enemy-total-resources-lost) 600)
+
+  (step-opponent-world-model!
+   owm-attr
+   (hasheq 'frame 3560 'our-race 'Zerg 'enemy-race 'Protoss
+           'base-x 32.0 'base-y 32.0 'natural-x 50.0 'natural-y 32.0
+           'enemy-x 160.0 'enemy-y 32.0 'enemy-exp-x 132.0 'enemy-exp-y 32.0
+           'ally-units '()
+           'ally-buildings '()
+           'enemy-units '()
+           'enemy-buildings (list (car enemy-bldgs-f1))
+           'dead-unit-tags '(300 301 302 303 304)))
+  (define attr-bleed (owm-bilateral-attrition owm-attr))
+  (assert-eq! "w30-attr-bleed-60s-own-875" (hash-ref attr-bleed 'own-recent-60s-lost-val) 875)
+  (assert-true! "w30-attr-bleed-60s-ratio-below-0.20" (< (hash-ref attr-bleed 'rolling-60s-trade-ratio) 0.20))
+
+  ;; (b) Worker-kill forward mineral harvest integral (`M_cum`) reduction:
+  ;;     Killing 8 enemy SCVs at frame 2240 reduces `cum-minerals-mined` on subsequent frames!
+  (define owm-m-ctrl (make-opponent-world-model 'Terran))
+  (define owm-m-kill (make-opponent-world-model 'Terran))
+  (define enemy-scvs-8
+    (for/list ([i (in-range 8)])
+      (hasheq 'id (+ 900 i) 'type 'scv 'x 158.0 'y (+ 30.0 (* 0.5 i)) 'hp 45.0)))
+  (define enemy-cc-1
+    (list (hasheq 'id 950 'type 'command-center 'x 160.0 'y 32.0 'hp 1500.0 'build-progress 1.0)))
+  (for ([m (in-list (list owm-m-ctrl owm-m-kill))])
+    (step-opponent-world-model!
+     m
+     (hasheq 'frame 1500 'our-race 'Protoss 'enemy-race 'Terran
+             'enemy-x 160.0 'enemy-y 32.0 'enemy-exp-x 132.0 'enemy-exp-y 32.0
+             'enemy-buildings enemy-cc-1 'enemy-units enemy-scvs-8 'dead-unit-tags '())))
+  (step-opponent-world-model!
+   owm-m-ctrl
+   (hasheq 'frame 2240 'our-race 'Protoss 'enemy-race 'Terran
+           'enemy-x 160.0 'enemy-y 32.0 'enemy-exp-x 132.0 'enemy-exp-y 32.0
+           'enemy-buildings enemy-cc-1 'enemy-units enemy-scvs-8 'dead-unit-tags '()))
+  (step-opponent-world-model!
+   owm-m-kill
+   (hasheq 'frame 2240 'our-race 'Protoss 'enemy-race 'Terran
+           'enemy-x 160.0 'enemy-y 32.0 'enemy-exp-x 132.0 'enemy-exp-y 32.0
+           'enemy-buildings enemy-cc-1 'enemy-units '()
+           'dead-unit-tags '(900 901 902 903 904 905 906 907)))
+  (define sum-ctrl-3800
+    (step-opponent-world-model!
+     owm-m-ctrl
+     (hasheq 'frame 3800 'our-race 'Protoss 'enemy-race 'Terran
+             'enemy-x 160.0 'enemy-y 32.0 'enemy-exp-x 132.0 'enemy-exp-y 32.0
+             'enemy-buildings enemy-cc-1 'enemy-units '() 'dead-unit-tags '())))
+  (define sum-kill-3800
+    (step-opponent-world-model!
+     owm-m-kill
+     (hasheq 'frame 3800 'our-race 'Protoss 'enemy-race 'Terran
+             'enemy-x 160.0 'enemy-y 32.0 'enemy-exp-x 132.0 'enemy-exp-y 32.0
+             'enemy-buildings enemy-cc-1 'enemy-units '() 'dead-unit-tags '())))
+  (assert-eq! "w30-mcum-8-workers-recorded" (opponent-world-summary-workers-killed sum-kill-3800) 8)
+  (assert-true! "w30-mcum-killed-workers-reduce-forward-harvest-integral"
+                (<= (+ (opponent-world-summary-cum-minerals-mined sum-kill-3800) 180)
+                    (opponent-world-summary-cum-minerals-mined sum-ctrl-3800)))
+  (assert-true! "w30-mcum-killed-workers-reduce-min-rate"
+                (< (owm-estimated-min-rate owm-m-kill)
+                   (owm-estimated-min-rate owm-m-ctrl)))
+
+  ;; (d) `opening-viability` (`builds/evaluator.rkt` & `lib/bot-runtime.rkt`) net-loss response:
+  (define ov-base 0.65)
+  (define ov-lead
+    (opening-viability ov-base
+                       #:own-total-resources-lost 150
+                       #:enemy-total-resources-lost 550
+                       #:net-resources-lost-diff 400
+                       #:net-workers-killed-diff 6
+                       #:rolling-60s-trade-ratio 2.6))
+  (define ov-even-bloody
+    (opening-viability ov-base
+                       #:own-total-resources-lost 650
+                       #:enemy-total-resources-lost 600
+                       #:net-resources-lost-diff -50
+                       #:net-workers-killed-diff 0
+                       #:rolling-60s-trade-ratio 0.93))
+  (define ov-bleed-onset
+    (opening-viability ov-base
+                       #:own-total-resources-lost 450
+                       #:enemy-total-resources-lost 0
+                       #:net-resources-lost-diff -450
+                       #:net-workers-killed-diff 0
+                       #:rolling-60s-trade-ratio 0.18))
+  (define ov-bleed-heavy
+    (opening-viability ov-base
+                       #:own-total-resources-lost 600
+                       #:enemy-total-resources-lost 0
+                       #:net-resources-lost-diff -600
+                       #:net-workers-killed-diff 0
+                       #:rolling-60s-trade-ratio 0.14))
+  (assert-true! "w30-ov-positive-damage-lifts-viability" (> ov-lead 0.80))
+  (assert-approx! "w30-ov-balanced-trade-preserves-viability" ov-even-bloody ov-base 1e-6)
+  (assert-true! "w30-ov-bleed-450-decays-smoothly"
+                (and (< ov-bleed-onset (* 0.50 ov-base))
+                     (> ov-bleed-onset ov-bleed-heavy)))
+  (assert-true! "w30-ov-bleed-600-aborts-below-0.22" (< ov-bleed-heavy 0.22))
+
+  (printf "[10/10] Verifying bilateral attrition ledger, summon exclusion & opening viability...\n")
+  ;; End-to-end `live-bot-runtime` cheese-viability pivot under fruitless unit bleed:
+  (define rt-ch (make-live-bot-runtime #:race 'Terran))
+  (set-rt-cheese-mode?! rt-ch #t 'tvz-proxy-3rax-marine 7)
+  (define proxy-rax
+    (list (hasheq 'id 401 'type 'command-center 'x 32.0 'y 32.0 'hp 1500.0 'build-progress 1.0)
+          (hasheq 'id 402 'type 'barracks 'x 110.0 'y 110.0 'hp 1000.0 'build-progress 1.0)))
+  (define twelve-marines
+    (append
+     (for/list ([i (in-range 14)])
+       (hasheq 'id (+ 410 i) 'type 'scv 'x 30.0 'y (+ 28.0 (* 0.4 i)) 'hp 45.0))
+     (for/list ([i (in-range 12)])
+       (hasheq 'id (+ 450 i) 'type 'marine 'x 115.0 'y (+ 112.0 (* 0.4 i)) 'hp 45.0))))
+  (step-live-bot-runtime!
+   rt-ch
+   (hasheq 'frame 40 'race 'Terran 'enemy-race 'Zerg
+           'minerals 100 'gas 0 'supply-used 26 'supply-cap 31 'mineral-harvesters 14
+           'base-x 32.0 'base-y 32.0 'natural-x 50.0 'natural-y 32.0
+           'enemy-x 160.0 'enemy-y 160.0
+           'ally-buildings proxy-rax 'ally-units twelve-marines
+           'enemy-buildings '() 'enemy-units '() 'dead-unit-tags '()))
+  (assert-true! "w30-rt-cheese-healthy-before-bleed" (>= (rt-cheese-opening-viability rt-ch) 0.68))
+  ;; Lose all 12 Marines (600M) for zero enemy kills -> cheese pivots early to 'fallback!
+  (define step-after-bleed
+    (step-live-bot-runtime!
+     rt-ch
+     (hasheq 'frame 2400 'race 'Terran 'enemy-race 'Zerg
+             'minerals 150 'gas 0 'supply-used 14 'supply-cap 31 'mineral-harvesters 14
+             'base-x 32.0 'base-y 32.0 'natural-x 50.0 'natural-y 32.0
+             'enemy-x 160.0 'enemy-y 160.0
+             'ally-buildings proxy-rax
+             'ally-units (take twelve-marines 14)
+             'enemy-buildings '() 'enemy-units '()
+             'dead-unit-tags '(450 451 452 453 454 455 456 457 458 459 460 461))))
+  (define tel-attr (hash-ref (hash-ref step-after-bleed 'telemetry) 'bilateral-attrition))
+  (assert-eq! "w30-rt-telemetry-own-lost-600" (hash-ref tel-attr 'own-total-resources-lost) 600)
+  (assert-eq! "w30-rt-telemetry-net-diff-minus600" (hash-ref tel-attr 'net-resources-lost-diff) -600)
+  (assert-true! "w30-rt-cheese-bleed-drops-viability-below-0.22" (< (rt-cheese-opening-viability rt-ch) 0.22))
+  (assert-eq! "w30-rt-cheese-bleed-pivots-to-fallback" (rt-cheese-phase rt-ch) 'fallback)
+  (assert-eq! "w30-nil-attrition-zero-diff" (hash-ref (owm-bilateral-attrition #f) 'net-resources-lost-diff) 0))
 
 (printf "\nALL ~a WIRE SCHEMA & PLACEMENT CONTRACT CHECKS PASSED!\n" total-checks)

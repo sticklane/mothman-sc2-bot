@@ -2188,6 +2188,157 @@
   (define p-after-cd (vector-ref (hash-ref (hash-ref st-cd 'ov-post-assignments) 32003) 0))
   (check-not-equal? p-after-cd p0 "After >= 180f cooldown with >= 10t savings, Overlord reassigns to closer unassigned post"))
 
+(test-case "Wave 30: Relative Power-Spike Derivative Hold stages at 88% Stimpack (ETA=10s) and commits at 100%"
+  (define reg (make-squad-registry))
+  (define home-ths
+    (list (mk-bldg 30101 'orbital-command 32.0 32.0)
+          (mk-bldg 30102 'orbital-command 54.0 32.0)))
+  (define bio-army
+    (append (for/list ([i (in-range 22)])
+              (mk-unit (+ 30200 i) 'marine (+ 58.0 (* 0.35 (modulo i 6))) (+ 34.0 (* 0.35 (quotient i 6)))))
+            (list (mk-unit 30250 'siege-tank 57.0 34.0)
+                  (mk-unit 30251 'siege-tank 57.5 34.5)
+                  (hash-set (mk-unit 30260 'medivac 58.0 35.0 #:z 10.0) 'flying? #t)
+                  (hash-set (mk-unit 30261 'medivac 58.5 35.0 #:z 10.0) 'flying? #t))))
+  (define distant-enemy
+    (for/list ([i (in-range 8)])
+      (mk-unit (+ 30900 i) 'roach (+ 142.0 (* 0.5 i)) 142.0)))
+  (define enemy-th (list (mk-bldg 30990 'hatchery 148.0 148.0 #:harv 0)))
+  (define intent-push
+    (make-default-macro-tactical-intent
+     #:posture 'macro-expand
+     #:timing-attack-ready? #t
+     #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))
+     #:primary-objective-xy '(148.0 . 148.0)))
+
+  ;; 1) Stimpack at 88% (`progress = 0.88 >= 0.75`, `eta-sec = 10.0 <= 18.0s`) on `barracks-techlab`:
+  ;;    holds `'main-army` in `'stage` (`standoff`) across multiple ticks!
+  (define tl-88
+    (hash-set (mk-bldg 30110 'barracks-techlab 36.0 34.0 #:harv 0)
+              'orders
+              (list (hasheq 'ability-sym 'stimpack 'progress 0.88 'eta-sec 10.0))))
+  (define fp-88a
+    (build-frame-perception 6000 bio-army (append home-ths (list tl-88)) distant-enemy enemy-th
+                            #:supply-used 84.0 #:supply-cap 110.0 #:race 'Terran))
+  (check-equal? (detect-imminent-power-spike-eta fp-88a '()) 10.0
+                "Stimpack at 88% (ETA=10s) is detected as an imminent 10.0s power spike")
+  (define-values (svs-88a _nd1 _hb1)
+    (step-squad-registry! reg fp-88a #f intent-push #:ally-upgrades '()))
+  (define main-88a (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-88a))
+  (check-not-false main-88a)
+  (check-equal? (squad-view-state main-88a) 'stage
+                "MainArmy holds in stage on initial tick while Stimpack is 88% (10s ETA)")
+
+  ;; Advance +60 frames (dwell > 18f, Stimpack now 93%, ETA = 6.0s): STILL holds `'stage`!
+  (define tl-93
+    (hash-set (mk-bldg 30110 'barracks-techlab 36.0 34.0 #:harv 0)
+              'orders
+              (list (hasheq 'ability-sym 'stimpack 'progress 0.93 'eta-sec 6.0))))
+  (define fp-93
+    (build-frame-perception 6060 bio-army (append home-ths (list tl-93)) distant-enemy enemy-th
+                            #:supply-used 84.0 #:supply-cap 110.0 #:race 'Terran))
+  (define-values (svs-93 _nd2 _hb2)
+    (step-squad-registry! reg fp-93 #f intent-push #:ally-upgrades '()))
+  (define main-93 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-93))
+  (check-equal? (squad-view-state main-93) 'stage
+                "MainArmy continues holding stage past dwell threshold while Stimpack is 93% (6s ETA)")
+
+  ;; 2) Stimpack reaches 100% (`orders = '()`, `'stimpack` in `ally-upgrades`):
+  ;;    pre-spike hold clears and MainArmy immediately commits WITH finished Stimpack + Medivacs!
+  (define tl-done (mk-bldg 30110 'barracks-techlab 36.0 34.0 #:harv 0))
+  (define fp-100
+    (build-frame-perception 6224 bio-army (append home-ths (list tl-done)) distant-enemy enemy-th
+                            #:supply-used 84.0 #:supply-cap 110.0 #:race 'Terran))
+  (check-false (detect-imminent-power-spike-eta fp-100 '(stimpack))
+               "Completed Stimpack clears imminent power-spike hold")
+  (define-values (svs-100 _nd3 _hb3)
+    (step-squad-registry! reg fp-100 #f intent-push #:ally-upgrades '(stimpack)))
+  (define main-100 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-100))
+  (check-equal? (squad-view-state main-100) 'commit
+                "MainArmy commits immediately once Stimpack hits 100%"))
+
+(test-case "Wave 30: Bilateral Attrition Economic Lead Consolidation and Rolling 60s Circuit-Breaker"
+  ;; 1) Economic Lead Consolidation: ahead by +8 net workers and +750 net resources lost,
+  ;;    facing marginal ~1.05x enemy force (< 1.25x dive threshold) outside own territory -> holds 'stage contain!
+  (define reg-lead (make-squad-registry))
+  (define home-ths-p
+    (list (mk-bldg 33101 'nexus 32.0 32.0)
+          (mk-bldg 33102 'nexus 54.0 32.0)))
+  (define stalker-army
+    (for/list ([i (in-range 11)])
+      (mk-unit (+ 33200 i) 'stalker (+ 86.0 (* 0.4 (modulo i 4))) (+ 86.0 (* 0.4 (quotient i 4))))))
+  (define marginal-defenders
+    (for/list ([i (in-range 10)])
+      (mk-unit (+ 33900 i) 'stalker (+ 126.0 (* 0.4 (modulo i 4))) (+ 126.0 (* 0.4 (quotient i 4))))))
+  (define enemy-th-p (list (mk-bldg 33990 'nexus 144.0 144.0 #:harv 0)))
+  (define intent-lead
+    (make-default-macro-tactical-intent
+     #:posture 'macro-expand
+     #:timing-attack-ready? #t
+     #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))
+     #:primary-objective-xy '(144.0 . 144.0)))
+  (define fp-lead
+    (build-frame-perception 7200 stalker-army home-ths-p marginal-defenders enemy-th-p
+                            #:supply-used 74.0 #:supply-cap 110.0 #:race 'Protoss))
+  (define bilat-lead
+    (hasheq 'own-workers-lost 2
+            'enemy-workers-killed 10
+            'own-total-resources-lost 300.0
+            'enemy-total-resources-lost 1050.0
+            'net-workers-killed-diff 8
+            'net-resources-lost-diff 750.0
+            'rolling-60s-trade-ratio 2.1))
+  (define parsed-bilat (extract-tactical-bilateral-attrition bilat-lead))
+  (check-equal? (hash-ref parsed-bilat 'net-workers-killed-diff) 8.0)
+  (let-values ([(_a _b _c) (step-squad-registry! reg-lead fp-lead bilat-lead intent-lead)])
+    (void))
+  (define fp-lead-2
+    (build-frame-perception 7260 stalker-army home-ths-p marginal-defenders enemy-th-p
+                            #:supply-used 74.0 #:supply-cap 110.0 #:race 'Protoss))
+  (define-values (svs-lead _ndl _hbl)
+    (step-squad-registry! reg-lead fp-lead-2 bilat-lead intent-lead))
+  (define main-lead (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-lead))
+  (check-not-false main-lead)
+  (check-equal? (squad-view-state main-lead) 'stage
+                "Economic Lead Consolidation holds stage contain against <1.25x defender instead of diving")
+
+  ;; 2) Rolling Attrition Circuit-Breaker: forward army in 'commit at (104, 104) starts bleeding heavily
+  ;;    (own_recent_60s_lost = 980, rolling_60s_trade_ratio = 0.24 < 0.55, no home breach) -> halts into 'retreat/'stage!
+  (define reg-bleed (make-squad-registry))
+  (define fwd-army
+    (for/list ([i (in-range 11)])
+      (mk-unit (+ 34200 i) 'stalker (+ 104.0 (* 0.4 (modulo i 4))) (+ 104.0 (* 0.4 (quotient i 4))))))
+  (define fp-pre-bleed1
+    (build-frame-perception 8000 fwd-army home-ths-p marginal-defenders enemy-th-p
+                            #:supply-used 76.0 #:supply-cap 114.0 #:race 'Protoss))
+  (let-values ([(_a _b _c) (step-squad-registry! reg-bleed fp-pre-bleed1 #f intent-lead)])
+    (void))
+  (define fp-pre-bleed2
+    (build-frame-perception 8040 fwd-army home-ths-p marginal-defenders enemy-th-p
+                            #:supply-used 76.0 #:supply-cap 114.0 #:race 'Protoss))
+  (define-values (svs-pre-bleed _ndp _hbp)
+    (step-squad-registry! reg-bleed fp-pre-bleed2 #f intent-lead))
+  (define main-pre-bleed (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-pre-bleed))
+  (check-equal? (squad-view-state main-pre-bleed) 'commit
+                "Without rolling attrition bleed, forward army commits normally")
+
+  (define bilat-bleed
+    (hasheq 'own-workers-lost 4
+            'enemy-workers-killed 1
+            'own-recent-60s-lost-val 980.0
+            'enemy-recent-60s-killed-val 190.0
+            'rolling-60s-trade-ratio 0.24))
+  (define fp-bleed
+    (build-frame-perception 8095 fwd-army home-ths-p marginal-defenders enemy-th-p
+                            #:supply-used 76.0 #:supply-cap 114.0 #:race 'Protoss))
+  (define-values (svs-bleed _ndb _hbb)
+    (step-squad-registry! reg-bleed fp-bleed bilat-bleed intent-lead))
+  (define main-bleed (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-bleed))
+  (check-not-false main-bleed)
+  (check-true (not (not (memq (squad-view-state main-bleed) '(retreat stage))))
+              (format "Rolling 60s circuit-breaker halts forward commit into retreat/stage (got ~a)"
+                      (squad-view-state main-bleed))))
+
 ))
 
 (define failures (run-tests tactics-wave21-suite))

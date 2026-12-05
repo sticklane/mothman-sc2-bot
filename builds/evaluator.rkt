@@ -10,7 +10,8 @@
 ;; the active sequential + disjoint-slot step frontier.
 ;; =============================================================================
 
-(require racket/list
+(require racket/flonum
+         racket/list
          racket/match
          racket/math
          racket/set
@@ -22,6 +23,7 @@
          bo-step-trigger-ready?
          bo-step-prereqs-ready?
          evaluate-bo-step-front
+         opening-viability
          register-bo-playbook-lookup!)
 
 ;; Populated statically by `builds/registry.rkt` on module load (static require only).
@@ -483,3 +485,123 @@
                        (compute-active-gas-pull steps world swap-rx? swap-tl?)
                        energy
                        handoff)))
+
+;; -----------------------------------------------------------------------------
+;; 6. Continuous Physical Opening & Pressure Viability (`opening-viability`)
+;; -----------------------------------------------------------------------------
+;; Evaluates opening/cheese viability `P_viable` in `[0.0, 1.0]` by combining
+;; structural/economic readiness with bilateral permanent resource attrition:
+;;   - Profitable early damage (`net-resources-lost-diff > +250` or
+;;     `net-workers-killed-diff >= +4`) sustains and lifts viability so winning
+;;     pressure holds or graduates cleanly from an economic lead.
+;;   - Fruitless unit bleed (`own-total-resources-lost >= 450` alongside
+;;     `net-resources-lost-diff <= -350`) smoothly decays `P_viable` via a
+;;     continuous harmonic excess exponent so stalled all-ins pivot early.
+
+(define (ov-finite-fl x fallback)
+  (if (and (real? x) (not (nan? x)) (not (infinite? x)))
+      (exact->inexact x)
+      fallback))
+
+(define (ov-attr-real ht k fallback)
+  (if (hash? ht)
+      (ov-finite-fl (hash-ref ht k fallback) fallback)
+      fallback))
+
+(define (opening-viability
+         [base-or-attr 1.0] ; physics: 1.0 default baseline opening viability
+         #:base-viability [kw-base #f]
+         #:proxy-viability [proxy-v #f]
+         #:econ-viability [econ-v #f]
+         #:bilateral-attrition [attr-ht #f]
+         #:own-total-resources-lost [kw-own-lost #f]
+         #:enemy-total-resources-lost [kw-enemy-lost #f]
+         #:net-resources-lost-diff [kw-net-res-diff #f]
+         #:net-workers-killed-diff [kw-net-wk-diff #f]
+         #:rolling-60s-trade-ratio [kw-r60-ratio #f])
+  (define eff-attr
+    (cond
+      [(hash? attr-ht) attr-ht]
+      [(hash? base-or-attr) base-or-attr]
+      [else #f]))
+  (define eff-proxy
+    (if (real? proxy-v) (flmin 1.0 (flmax 0.0 (ov-finite-fl proxy-v 1.0))) #f))
+  (define eff-econ
+    (if (real? econ-v) (flmin 1.0 (flmax 0.0 (ov-finite-fl econ-v 1.0))) #f))
+  (define raw-base
+    (cond
+      [(and eff-proxy eff-econ) (fl* eff-proxy eff-econ)]
+      [(real? kw-base) (ov-finite-fl kw-base 1.0)]
+      [(real? base-or-attr) (ov-finite-fl base-or-attr 1.0)]
+      [else 1.0])) ; physics: 1.0 default baseline viability
+  (define base-v (flmin 1.0 (flmax 0.0 raw-base))) ; physics: [0.0, 1.0] probability bounds
+  ;; Hard structural collapse (wiped proxy or cannon rush inside our main) stays collapsed
+  (define hard-structural-collapse?
+    (or (and eff-proxy (fl< eff-proxy 0.18)) ; governor-param: <0.18 destroyed/deadlocked proxy structure
+        (and eff-econ (fl<= eff-econ 0.10)) ; governor-param: <=0.10 home-cheese emergency abort
+        (fl<= base-v 0.10))) ; governor-param: <=0.10 collapsed baseline ceiling
+  (define own-lost
+    (flmax 0.0
+           (if (real? kw-own-lost)
+               (ov-finite-fl kw-own-lost 0.0)
+               (ov-attr-real eff-attr 'own-total-resources-lost 0.0))))
+  (define has-enemy-lost?
+    (or (real? kw-enemy-lost)
+        (and (hash? eff-attr) (real? (hash-ref eff-attr 'enemy-total-resources-lost #f)))))
+  (define enemy-lost
+    (flmax 0.0
+           (if (real? kw-enemy-lost)
+               (ov-finite-fl kw-enemy-lost 0.0)
+               (ov-attr-real eff-attr 'enemy-total-resources-lost 0.0))))
+  (define net-res-diff
+    (cond
+      [(real? kw-net-res-diff) (ov-finite-fl kw-net-res-diff 0.0)]
+      [(and (hash? eff-attr) (real? (hash-ref eff-attr 'net-resources-lost-diff #f)))
+       (ov-attr-real eff-attr 'net-resources-lost-diff 0.0)]
+      [has-enemy-lost? (fl- enemy-lost own-lost)]
+      [else (fl- 0.0 own-lost)]))
+  (define net-wk-diff
+    (if (real? kw-net-wk-diff)
+        (ov-finite-fl kw-net-wk-diff 0.0)
+        (ov-attr-real eff-attr 'net-workers-killed-diff 0.0)))
+  (define r60-ratio
+    (if (real? kw-r60-ratio)
+        (ov-finite-fl kw-r60-ratio 1.0)
+        (ov-attr-real eff-attr 'rolling-60s-trade-ratio 1.0)))
+  (cond
+    [hard-structural-collapse?
+     base-v]
+    [else
+     ;; 1. Positive economic/structure damage sustains or lifts opening viability
+     (define lead-boost
+       (if (or (fl> net-res-diff 250.0) ; pro-data: > +250 net resource damage confirms profitable opening pressure
+               (fl>= net-wk-diff 4.0)) ; pro-data: >= +4 net worker kills confirms economic edge
+           (let* ([res-ex (flmax 0.0 (fl- net-res-diff 250.0))] ; pro-data: surplus net damage above +250
+                  [wk-ex  (flmax 0.0 (fl* 50.0 (fl- net-wk-diff 3.0)))] ; physics: 50M per net worker kill above +3
+                  [sig    (exact->inexact (tanh (fl/ (fl+ 150.0 (fl+ res-ex wk-ex)) 450.0)))]) ; governor-param: smooth saturation scale
+             (fl* 0.34 sig)) ; governor-param: up to +0.34 viability sustainment boost
+           0.0))
+     (define v-after-lead
+       (if (fl> lead-boost 0.0)
+           (flmin 1.0 (flmax (fl+ base-v lead-boost) (flmin 0.78 (fl+ 0.42 lead-boost)))) ; governor-param: post-damage economic sustain floor
+           base-v))
+     ;; 2. Continuous harmonic excess decay when bleeding units for zero/minimal kills
+     ;;    (`own-total-resources-lost >= 450` and `net-resources-lost-diff <= -350`)
+     (define u-own (fl/ (flmax 0.0 (fl- own-lost 325.0)) 125.0)) ; pro-data: 325->450 own-loss onset scale
+     (define v-def (fl/ (flmax 0.0 (fl- -225.0 net-res-diff)) 125.0)) ; pro-data: -225->-350 net-deficit onset scale
+     (define h-bleed
+       (if (and (fl> u-own 0.0) (fl> v-def 0.0))
+           (fl/ (fl* 2.0 (fl* u-own v-def)) (fl+ u-own v-def)) ; physics: harmonic mean vanishes if trade is balanced
+           0.0))
+     (define r60-extra
+       (if (and (fl>= own-lost 450.0)
+                (fl<= net-res-diff -350.0)
+                (fl< r60-ratio 0.55)) ; pro-data: <0.55x acute 60s trade bleed
+           (fl* 0.30 (fl- 0.55 (flmax 0.0 r60-ratio))) ; governor-param: acute recent-bleed slope
+           0.0))
+     (define bleed-mult
+       (if (fl> h-bleed 0.0)
+           (flexp (fl* -0.82 (fl+ h-bleed r60-extra))) ; governor-param: smooth exponential bleed decay
+           1.0)) ; physics: 1.0 unpenalized trade multiplier
+     (flmin 1.0 (flmax 0.0 (fl* v-after-lead bleed-mult)))]))
+
