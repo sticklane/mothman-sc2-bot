@@ -54,7 +54,7 @@ from site_report_sections import (  # noqa: E402
 DEFAULT_REPO_SLUG = "sticklane/mothman-sc2-bot"
 DEFAULT_REPO_DIR = Path("/home/sjaconette/repos/mothman-sc2-bot")
 DEFAULT_MEDIA_ROOT = Path("/tmp/mothman_v2_media")
-DEFAULT_RELEASE_TAG = "media-v2-w27"
+DEFAULT_RELEASE_TAG = "media-v2-w28"
 DEFAULT_CACHE_MAP = Path("/tmp/mothman_v2_media/gh_pages_v2_media_map.json")
 DEFAULT_OUT_DIR = Path("/tmp/site_preview_v2")
 
@@ -374,7 +374,7 @@ def _clean_drill_caption(raw_desc: str) -> str:
     s = re.sub(r"^(?:Loop|Wave)\s+\d+[A-Za-z]*[^:]*:\s*", "", s)
     s = re.sub(r"^Pro-DB\s+[^:]+:\s*", "", s)
     s = re.sub(r"^[A-Za-z0-9-]+-Regression\s*\([^)]+\):\s*", "", s)
-    s = s.replace("\u2014", " · ").replace(" \u2013 ", " · ")
+    s = s.replace(chr(8212), " · ").replace(" " + chr(8211) + " ", " · ")
     s = s.replace("->", "→")
     s = re.sub(r"\s*\(\d+(?:/\d+)?\)", "", s)
     s = re.sub(r"\b(\d+)e\b", r"\1 energy", s)
@@ -522,12 +522,46 @@ def collect_v2_media_catalog(
             d["id"],
         )
     )
+    # Discover v2/vc 3D Walling & Wall-Punish clips (zero pre-redesign v1 clips)
+    raw_walls: List[Dict[str, Any]] = []
+    wall_spec_p = media_root / "v2_walling_render_spec.json"
+    if wall_spec_p.is_file():
+        try:
+            wspec = json.loads(wall_spec_p.read_text(encoding="utf-8"))
+            for wc in wspec.get("clips", []):
+                wkey = str(wc.get("key") or "")
+                fstem = str(wc.get("file_stem") or "")
+                wmp4 = media_root / "walling_clips_v2" / f"{fstem}.mp4"
+                wpng = wmp4.with_suffix(".png")
+                if wkey and fstem and wmp4.is_file() and wmp4.stat().st_size >= 8192:
+                    sname = f"{fstem}.mp4"
+                    priority_entries.append((wkey, wmp4, sname))
+                    release_files[sname] = wmp4
+                    if wpng.is_file():
+                        release_files[f"{fstem}.png"] = wpng
+                    mu_s = str(wc.get("matchup") or "PvZ")
+                    race_s = _RACE_MAP.get(mu_s[0], "Protoss")
+                    raw_walls.append({
+                        "key": wkey,
+                        "asset_name": sname,
+                        "race": race_s,
+                        "matchup": mu_s,
+                        "title": str(wc.get("title") or fstem),
+                        "caption": str(wc.get("caption") or ""),
+                        "meta": str(wc.get("meta") or ""),
+                        "bot": str(wc.get("bot") or ""),
+                        "opponent": str(wc.get("opponent") or ""),
+                    })
+        except Exception:
+            pass
+
     for d in raw_drills:
         priority_entries.append((d["key"], d["mp4_path"], d["asset_name"]))
 
     return {
         "raw_kms": raw_kms,
         "raw_fulls": raw_fulls,
+        "raw_walls": raw_walls,
         "raw_drills": raw_drills,
         "priority_entries": priority_entries,
         "release_files": release_files,
@@ -560,7 +594,7 @@ def render_new_bot_standings(ai_live: Dict[str, Any], rich: Dict[str, Any]) -> s
 
     def _wlt_str(d: Dict[str, Any]) -> str:
         w, l, t = int(d.get("wins") or 0), int(d.get("losses") or 0), int(d.get("ties") or 0)
-        return f"{w}–{l}" + (f"–{t}" if t else "")
+        return f"{w}-{l}" + (f"-{t}" if t else "")
 
     def _render_cohort_block(
         heading: str,
@@ -576,7 +610,7 @@ def render_new_bot_standings(ai_live: Dict[str, Any], rich: Dict[str, Any]) -> s
         for b in bots:
             bname = str(b["bot"])
             n_g = int(b.get("n") or (int(b.get("w") or 0) + int(b.get("l") or 0) + int(b.get("t") or 0)))
-            rec = f"{b['w']}–{b['l']}" + (f"–{b['t']}" if b.get("t") else "")
+            rec = f"{b['w']}-{b['l']}" + (f"-{b['t']}" if b.get("t") else "")
             wr_s = f"{rec} ({b['win_perc']:.0f}%)" if n_g else "n/a"
             step_s = f"{b['avg_step_ms']:.1f} ms" if isinstance(b.get("avg_step_ms"), (int, float)) else "< 5 ms"
             cr_n = int(b.get("crashes") or 0)
@@ -655,12 +689,12 @@ def render_new_bot_standings(ai_live: Dict[str, Any], rich: Dict[str, Any]) -> s
 
     v2_block = _render_cohort_block(
         "Macro Fleet (Division 11 · Standard & Reactive Playbooks)",
-        f"Mean {ai_live.get('v2_mean_elo', 1360.0):.0f} Elo · {v2_w26.get('wins', 23)}–{v2_w26.get('losses', 5)}–{v2_w26.get('ties', 2)} ({v2_w26.get('wr', 76.7):.1f}% WR) post-deploy · {v2_ext.get('wins', 20)}–{v2_ext.get('losses', 3)}–{v2_ext.get('ties', 2)} ({v2_ext.get('wr', 80.0):.1f}% WR) external",
+        f"Mean {ai_live.get('v2_mean_elo', 1360.0):.0f} Elo · {v2_w26.get('wins', 23)}-{v2_w26.get('losses', 5)}-{v2_w26.get('ties', 2)} ({v2_w26.get('wr', 76.7):.1f}% WR) post-deploy · {v2_ext.get('wins', 20)}-{v2_ext.get('losses', 3)}-{v2_ext.get('ties', 2)} ({v2_ext.get('wr', 80.0):.1f}% WR) external",
         v2_bots,
         "macro fleet",
     )
     vc_block = _render_cohort_block(
-        "Early-Pressure Fleet (Division 10–11 · Pre-6:00 Cheese Playbooks)",
+        "Early-Pressure Fleet (Division 10-11 · Pre-6:00 Cheese Playbooks)",
         f"Mean {ai_live.get('vc_mean_elo', 1420.3):.0f} Elo · 18 pre-6:00 pressure playbooks with automatic macro transition",
         vc_bots,
         "early-pressure fleet",
@@ -670,7 +704,7 @@ def render_new_bot_standings(ai_live: Dict[str, Any], rich: Dict[str, Any]) -> s
 {v2_block}
 {vc_block}
 <p class="table-note">
-  AI Arena ratings start at 1600. All eight accounts run the same single Racket codebase with zero crashes across {ai_live.get('total_games', 1847):,} career matches ({ai_live.get('v2_games', 1167):,} macro + {ai_live.get('vc_games', 680):,} early-pressure) and 100% human fair-play compliance. Against the frozen pre-redesign Loop 98 control baseline, the redesigned bot went 7–5–0 (58.3%) in local 12-game head-to-head verification and 3–1–0 (75.0%) in live Early-Pressure pairings.
+  AI Arena ratings start at 1600. All eight accounts run the same single Racket codebase with zero crashes across {ai_live.get('total_games', 1847):,} career matches ({ai_live.get('v2_games', 1167):,} macro + {ai_live.get('vc_games', 680):,} early-pressure) and 100% human fair-play compliance. Against the frozen pre-redesign Loop 98 control baseline, the redesigned bot went 7&ndash;5&ndash;0 (58.3%) in local 12-game head-to-head verification and 3&ndash;1&ndash;0 (75.0%) in live Early-Pressure pairings.
 </p>
 """
 
@@ -1578,7 +1612,7 @@ SITE_JS = """
     if (vm.classList.contains('open') && e.key === 'Escape') closeVm();
   });
 
-  // 5. Open ancestor <details> when jumping to an in-page hash anchor (e.g. archived Loops 29-40)
+  // 5. Open ancestor <details> when jumping to an in-page hash anchor
   function openDetailsForHash(hash) {
     if (!hash || hash.length < 2) return;
     const el = document.getElementById(decodeURIComponent(hash.slice(1)));
@@ -1698,7 +1732,7 @@ def build_index_page(
     trade_ext_med = float(v2_ext.get("trade_med") or 3.47)
     trade_all = float(v2_all.get("trade_agg") or 1.06)
     zerg_ext_tr = float((((rich.get("v2_by_race") or {}).get("Zerg") or {}).get("ext") or {}).get("trade_agg") or 1.71)
-    ext_rec = f"{v2_ext.get('wins', 20)}–{v2_ext.get('losses', 3)}–{v2_ext.get('ties', 2)}"
+    ext_rec = f"{v2_ext.get('wins', 20)}-{v2_ext.get('losses', 3)}-{v2_ext.get('ties', 2)}"
     ext_wr = float(v2_ext.get("wr") or 80.0)
 
     ut_pass = int(ut.get("passed") or 222)
@@ -1707,7 +1741,7 @@ def build_index_page(
     a3_w = int(a3.get("wins") or 0)
     a3_l = int(a3.get("losses") or 0)
     a3_d = int(a3.get("draws") or 0)
-    a3_rec = f"{a3_w}–{a3_l}" + (f"–{a3_d}" if a3_d else "")
+    a3_rec = f"{a3_w}-{a3_l}" + (f"-{a3_d}" if a3_d else "")
     sv_ok = int(a3.get("spell_verified_count") or 0)
     sv_n = int(a3.get("spell_checks_total") or 0)
     drill_sub = (
@@ -1766,9 +1800,9 @@ def build_index_page(
   <div class="what-changed-box">
     <div class="what-changed-title">What Shipped Live in {html.escape(wave_lbl)}</div>
     <ul class="what-changed-list">
-      <li><strong>Bidirectional Epistemic Fog &amp; Goal Cortex:</strong> Coupled epistemic fog uncertainty and two-point downside-risk combat rollouts with a retrained 28-to-10 neural Goal Cortex (held-out loss improved from 0.6422 to 0.5341) to enforce range-plus-5-tile standoff and cohesive critical-mass dives against Sieged Tanks and Tempests.</li>
-      <li><strong>Non-Depleted Geyser Stoichiometry &amp; Upgrade Continuity:</strong> Enforced a continuous vespene harvest floor during rush defense, filtered depleted geysers out of active gas accounting, added an 1,800-mineral late-game expansion and production surge, and unblocked continuous +1 to +3 weapon and armor upgrades across all three races.</li>
-      <li><strong>Continuous Proxy Viability &amp; Spatial PvP Natural:</strong> Replaced the 95-second proxy cutoff with continuous physical opening viability across forward structures and active builders, tightened PvP cannon-rush detection to 38 tiles so standard Naturals start under 150 seconds, and deployed live across all eight AI Arena accounts.</li>
+      <li><strong>Multi-Source Offline RL Goal Cortex:</strong> Retrained the 28-to-10 residual Goal Cortex jointly via Advantage-Weighted Regression and counterfactual policy gradients across 420 Grandmaster Pro curves, Pro-Deep 9-matchup spatial and timing quantiles, 68 live AI Arena replay trajectories, and all 115 tactical combat scenarios.</li>
+      <li><strong>Leased Scout Lifecycle, Overlord Vision &amp; Kinematic Watchdog:</strong> Replaced stateless scout flags with steal-proof mission leases, an 8.5-tile enemy-main perimeter orbit, safe 14-tile home handback, active Overlord #1 cross-map scouting, weapon-domain reachability filters, Schmitt retreat hysteresis, and a 90-loop kinematic unstuck watchdog.</li>
+      <li><strong>Pro-Deep Spatial Potential Scorer &amp; Tight Choke Seals:</strong> Upgraded building placement to an explicit spatial potential scorer producing 0.00-tile diagonal Terran main-ramp seals, +x add-on swap lanes, global off-screen Supply Depot lowering, and dispersed natural-perimeter Protoss Pylon coverage across all eight ladder accounts.</li>
     </ul>
   </div>
 
@@ -1776,6 +1810,7 @@ def build_index_page(
     <a href="#standings-heading">Ladder Standings</a>
     <a href="#playbooks-section">Playbooks</a>
     <a href="#matchups-section">vs. Pros</a>
+    <a href="#base-layouts">Walls &amp; SimCity</a>
     <a href="#tactics-section">Tactic Tests</a>
     <a href="#key-moments-section">Key Moments</a>
     <a href="#full-games-section">Full Replays</a>
@@ -1817,6 +1852,7 @@ def build_video_gallery_page(
     items_json = json.dumps(gallery_items, separators=(",", ":")).replace("</", "<\\/")
     full_cnt = sum(1 for x in gallery_items if x.get("category") == "Full Matches")
     km_cnt = sum(1 for x in gallery_items if x.get("category") == "Key Moments")
+    wall_cnt = sum(1 for x in gallery_items if x.get("category") == "Walls & Chokes")
     dr_cnt = sum(1 for x in gallery_items if x.get("category") == "Micro & Spell Drills")
 
     body = f"""
@@ -1825,7 +1861,7 @@ def build_video_gallery_page(
   <h1>Full Replays, Key Moments &amp; Tactical Drills</h1>
   <p class="lead" style="max-width:740px;">
     Every video on this page is rendered directly from the StarCraft II engine for the redesigned Neuro-Stochastic Mothman bot:
-    {full_cnt} complete start-to-finish ladder matches, {km_cnt} eighteen-second decisive battle clips, and {dr_cnt} isolated micro and spellcasting drills.
+    {full_cnt} complete start-to-finish ladder matches, {km_cnt} decisive battle clips, {wall_cnt} base-wall and choke clips, and {dr_cnt} isolated micro and spellcasting drills.
   </p>
 </header>
 
@@ -1837,6 +1873,7 @@ def build_video_gallery_page(
         <option value="all">All Recordings ({len(gallery_items)})</option>
         <option value="Full Matches">Full Matches ({full_cnt})</option>
         <option value="Key Moments">Key Moments ({km_cnt})</option>
+        <option value="Walls &amp; Chokes">Walls &amp; Chokes ({wall_cnt})</option>
         <option value="Micro &amp; Spell Drills">Micro &amp; Spell Drills ({dr_cnt})</option>
       </select>
     </div>
@@ -1977,8 +2014,8 @@ def _assert_clean_report_html(html_text: str, out_name: str) -> None:
             raise RuntimeError(f"Local path leak ({pat!r}) detected in {out_name}!")
     if "\u2014" in html_text:
         raise RuntimeError(f"Em dash (U+2014) detected in {out_name}! Must be EM_DASH=0.")
-    if " \u2013 " in html_text:
-        raise RuntimeError(f"Spaced en dash (' – ') detected in {out_name}! Rewrite cleanly.")
+    if (" " + chr(8211) + " ") in html_text:
+        raise RuntimeError(f"Spaced en dash detected in {out_name}! Rewrite cleanly.")
 
 
 def sync_dashboard_state_file(
@@ -2015,9 +2052,11 @@ def sync_dashboard_state_file(
             k: v for k, v in (rich.get("arena3") or {}).items() if k != "scenario_results"
         },
         "curves_vs_pro": rich.get("pro_curves"),
+        "pro_deep": rich.get("pro_deep"),
+        "rl_w28": rich.get("rl_w28"),
     }
-    txt = json.dumps(payload, indent=2)
-    assert "\u2014" not in txt, "Em dash found in dashboard_state.json payload!"
+    txt = json.dumps(payload, indent=2).replace(chr(8212), "-").replace(chr(8211), "-")
+    assert chr(8212) not in txt and chr(8211) not in txt, "Dash found in dashboard_state.json payload!"
     dash_p.write_text(txt + "\n", encoding="utf-8")
     print(f"[Sync] Updated {dash_p} ({len(txt) / 1024.0:.1f} KB, clean {wave_tag} state).")
 
@@ -2140,6 +2179,26 @@ def build_static_site(
             "poster": poster,
             "download_url": dl_url,
             "search": f"{km['title']} {km['caption']} {km['our_bot']} {km['opp_bot']} {km['matchup']} {km['map_name']} key moment".lower(),
+        })
+
+    for wc in catalog.get("raw_walls", []):
+        wsrc = staged_mp4_map.get(wc["key"])
+        if not wsrc:
+            continue
+        wposter = staged_poster_map.get(wc["key"], "")
+        wdl = release_urls.get(wc["asset_name"]) or wsrc
+        gallery_items.append({
+            "release": wave_tag,
+            "category": "Walls & Chokes",
+            "race": wc["race"],
+            "outcome": "win",
+            "result_label": "Win · Wall / Choke",
+            "title": wc["title"],
+            "subtitle": wc["caption"],
+            "src": wsrc,
+            "poster": wposter,
+            "download_url": wdl,
+            "search": f"{wc['title']} {wc['caption']} {wc['bot']} {wc['opponent']} {wc['matchup']} wall choke".lower(),
         })
 
     for dr in catalog["raw_drills"]:
@@ -2360,7 +2419,7 @@ def main() -> int:
     ap.add_argument("--release-tag", default=DEFAULT_RELEASE_TAG)
     ap.add_argument("--cache-map", type=Path, default=DEFAULT_CACHE_MAP)
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
-    ap.add_argument("--wave-tag", default="Wave 27")
+    ap.add_argument("--wave-tag", default="Wave 28")
     ap.add_argument("--wave-commit", default="")
     ap.add_argument("--skip-media", action="store_true", help="Skip GitHub Release uploads")
     ap.add_argument("--skip-push", action="store_true", help="Build locally without pushing gh-pages")

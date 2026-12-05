@@ -315,7 +315,7 @@ def extract_frame_hud_stats(obs: Any) -> dict[str, int]:
         if ut in WORKER_COUNT_IDS and bp >= 1.0:
             workers[owner] += 1
 
-        if ut == 103:  # Zerg Egg — inspect morph ability for exact supply
+        if ut == 103:  # Zerg Egg - inspect morph ability for exact supply
             if u.orders:
                 ab = int(u.orders[0].ability_id)
                 food_used[owner] += ZERG_EGG_ABILITY_FOOD.get(ab, 0.0)
@@ -1102,8 +1102,15 @@ def _extract_combat_state(
         engaged_pts.append((dx, dy, w))
 
     centroid: tuple[float, float] | None = None
-    if engaged_pts:
-        centroid, _ = _best_spatial_centroid(engaged_pts, radius=20.0)
+    local_engaged = (
+        [(ex, ey, w) for (ex, ey, w) in engaged_pts if math.hypot(ex - focus_hint[0], ey - focus_hint[1]) <= 26.0]
+        if focus_hint is not None
+        else engaged_pts
+    )
+    if local_engaged:
+        centroid, _ = _best_spatial_centroid(local_engaged, radius=20.0)
+    elif focus_hint is not None:
+        centroid = focus_hint
     elif p1_c and p2_c:
         # Closest opposing pair midpoint
         best = min(
@@ -1115,8 +1122,6 @@ def _extract_combat_state(
             0.5 * (float(best[1].pos.x) + float(best[2].pos.x)),
             0.5 * (float(best[1].pos.y) + float(best[2].pos.y)),
         )
-    elif focus_hint is not None:
-        centroid = focus_hint
     elif p1_c:
         centroid = (sum(float(u.pos.x) for u in p1_c) / len(p1_c), sum(float(u.pos.y) for u in p1_c) / len(p1_c))
     elif p1_th:
@@ -1383,7 +1388,7 @@ async def render_replay_clip(
             "end_loop": last_loop,
             "peak_loop": peak_loop,
             "peak_frame_idx": peak_idx,
-            "clock_window": f"{fmt_clock(max(0, first_loop))}–{fmt_clock(max(0, last_loop))}",
+            "clock_window": f"{fmt_clock(max(0, first_loop))}-{fmt_clock(max(0, last_loop))}",
             "video_bytes": video_bytes,
             "mp4_bytes": video_bytes if vfmt == "mp4" else 0,
             "webp_bytes": video_bytes if vfmt == "webp" else 0,
@@ -1433,7 +1438,7 @@ async def render_full_match_video(
 ) -> dict[str, Any]:
     """
     Render an entire match from `00:00 -> GG` in real-3D observer mode (`step=20`,
-    `fps=16` -> ~14.3x smooth observer timelapse, ~35–60s video, ~3–6 MB H.264 `.mp4`)
+    `fps=16` -> ~14.3x smooth observer timelapse, ~35-60s video, ~3-6 MB H.264 `.mp4`)
     with live SC2 Replay-Viewer Top HUD + Peak-Clash `960x720` `.png` poster.
     """
     from s2clientprotocol import common_pb2, sc2api_pb2
@@ -1613,7 +1618,7 @@ async def render_full_match_video(
             "end_loop": last_loop,
             "peak_loop": peak_loop,
             "peak_frame_idx": peak_idx,
-            "clock_window": f"{fmt_clock(max(0, first_loop))}–{fmt_clock(max(0, last_loop))}",
+            "clock_window": f"{fmt_clock(max(0, first_loop))}-{fmt_clock(max(0, last_loop))}",
             "video_bytes": video_bytes,
             "mp4_bytes": video_bytes,
             "webp_bytes": 0,

@@ -88,7 +88,7 @@
   };
 
   function humanize(s) {
-    const raw = String(s == null ? '' : s).trim();
+    const raw = String(s == null ? '' : s).replace(/\bCanonical\s+/gi, '').trim();
     if (!raw) return '';
     if (HUMAN_KEY_MAP[raw]) return HUMAN_KEY_MAP[raw];
     return raw.replace(/([a-z])([A-Z])/g, '$1 $2');
@@ -336,7 +336,7 @@
         setD(dM, pm, true); setD(dP, pp, true); setD(dO, po, !zoomPro);
         const rowT = function (col, lbl, pt) {
           if (!pt || pt[valKey] == null) return '<div class="obs-tip-row"><span><span class="obs-dot" style="background:' + col + '"></span>' + lbl + '</span><span>--</span></div>';
-          const rng = (pt.p25 != null && pt.p75 != null) ? (' (' + vFmt(pt.p25) + '–' + vFmt(pt.p75) + ')') : '';
+          const rng = (pt.p25 != null && pt.p75 != null) ? (' (' + vFmt(pt.p25) + '\u2013' + vFmt(pt.p75) + ')') : '';
           return '<div class="obs-tip-row"><span><span class="obs-dot" style="background:' + col + '"></span>' + lbl + '</span><span><strong>' + esc(vFmt(pt[valKey])) + '</strong><span style="opacity:.7">' + esc(rng) + '</span></span></div>';
         };
         showTip(pe,
@@ -393,7 +393,7 @@
         svg += '<text x="' + (PL - 6) + '" y="' + (yy + 3.5).toFixed(1) + '" text-anchor="end" fill="' + T.muted + '" font-size="9.5" font-family="var(--mono,monospace)">' + yv.toFixed(1) + '×</text>';
       });
       // Axis titles
-      svg += '<text x="' + (PL + CW / 2).toFixed(1) + '" y="' + (H - 4) + '" text-anchor="middle" fill="' + T.muted + '" font-size="10">Minerals Collected Ratio (Us / Opponent · capped at 2.2×)</text>';
+      svg += '<text x="' + (PL + CW / 2).toFixed(1) + '" y="' + (H - 4) + '" text-anchor="middle" fill="' + T.muted + '" font-size="10">Mineral Ratio (Us / Opp)</text>';
       svg += '<text x="13" y="' + (PT + CH / 2).toFixed(1) + '" text-anchor="middle" fill="' + T.muted + '" font-size="10" transform="rotate(-90 13 ' + (PT + CH / 2).toFixed(1) + ')">Trade Ratio (K / L)</text>';
       // Points (rendered BEFORE quadrant labels so haloed labels stay 100% legible)
       pts.forEach(function (pt, idx) {
@@ -403,10 +403,10 @@
       });
       // Quadrant labels on top with crisp card-background stroke halo
       const halo = ' style="paint-order:stroke;stroke:' + T.cardBg + ';stroke-width:3.8px;stroke-linejoin:round"';
-      svg += '<text x="' + (W - PR - 8) + '" y="' + (y1 - 8).toFixed(1) + '" text-anchor="end" fill="' + T.good + '" font-size="10" font-weight="600"' + halo + '>Mine More + Trade Better (' + qWinBoth + '/' + qBothTot + ' W)</text>';
-      svg += '<text x="' + (PL + 6) + '" y="' + (PT + 14) + '" text-anchor="start" fill="' + T.p + '" font-size="9.5" font-weight="500"' + halo + '>Efficient Trade, Behind on Econ</text>';
-      svg += '<text x="' + (W - PR - 8) + '" y="' + (H - PB - 8) + '" text-anchor="end" fill="' + T.warn + '" font-size="9.5" font-weight="500"' + halo + '>Ahead on Econ, Bad Trades</text>';
-      svg += '<text x="' + (PL + 6) + '" y="' + (y1 + 14).toFixed(1) + '" text-anchor="start" fill="' + T.bad + '" font-size="10" font-weight="600"' + halo + '>Out-Mined &amp; Out-Traded (' + qDefLoss + '/' + qDefTot + ' L)</text>';
+      svg += '<text x="' + (W - PR - 8) + '" y="' + (y1 - 8).toFixed(1) + '" text-anchor="end" fill="' + T.good + '" font-size="10" font-weight="600"' + halo + '>Ahead Both (' + qWinBoth + '/' + qBothTot + ' W)</text>';
+      svg += '<text x="' + (PL + 6) + '" y="' + (PT + 14) + '" text-anchor="start" fill="' + T.p + '" font-size="9.5" font-weight="500"' + halo + '>Good Trade, Low Econ</text>';
+      svg += '<text x="' + (W - PR - 8) + '" y="' + (H - PB - 8) + '" text-anchor="end" fill="' + T.warn + '" font-size="9.5" font-weight="500"' + halo + '>Ahead Econ, Bad Trade</text>';
+      svg += '<text x="' + (PL + 6) + '" y="' + (y1 + 14).toFixed(1) + '" text-anchor="start" fill="' + T.bad + '" font-size="10" font-weight="600"' + halo + '>Behind Both (' + qDefLoss + '/' + qDefTot + ' L)</text>';
       svg += '</svg>';
 
       return (
@@ -547,7 +547,7 @@
         '<div class="obs-card" style="margin-top:12px;">' +
           '<div class="obs-card-head">' +
             '<div><span class="obs-card-title">Key Expansion, Building &amp; Upgrade Timings</span>' +
-            '<div class="obs-card-sub">25th–75th percentile whiskers with median dot · see Army &amp; Upgrades tab for the exhaustive all-upgrade race</div></div>' +
+            '<div class="obs-card-sub">25th\u201375th percentile whiskers with median dot · see Army &amp; Upgrades tab for the exhaustive all-upgrade race</div></div>' +
             '<div class="obs-pills">' +
               ['Protoss', 'Terran', 'Zerg'].map(function (r) { return '<button type="button" class="obs-pill' + (state.timingRace === r ? ' is-active' : '') + '" data-obs-tm-race="' + r + '">' + r + '</button>'; }).join('') +
             '</div>' +
@@ -576,7 +576,7 @@
         el.addEventListener('mousemove', function (evt) {
           const ln = function (col, name, d) {
             if (!d || d.med == null) return '<div class="obs-tip-row"><span><span class="obs-dot" style="background:' + col + '"></span>' + name + '</span><span>-- (' + Math.round((d && d.adopt_pct) || 0) + '%)</span></div>';
-            return '<div class="obs-tip-row"><span><span class="obs-dot" style="background:' + col + '"></span>' + name + '</span><span><strong>' + esc(d.med_fmt || mmss(d.med)) + '</strong> (' + mmss(d.p25) + '–' + mmss(d.p75) + ') · ' + Math.round(d.adopt_pct || 0) + '%</span></div>';
+            return '<div class="obs-tip-row"><span><span class="obs-dot" style="background:' + col + '"></span>' + name + '</span><span><strong>' + esc(d.med_fmt || mmss(d.med)) + '</strong> (' + mmss(d.p25) + '\u2013' + mmss(d.p75) + ') · ' + Math.round(d.adopt_pct || 0) + '%</span></div>';
           };
           showTip(evt, '<div class="obs-tip-head">' + esc(row.label) + ' (' + esc(state.timingRace) + ')</div>' + ln(T.m, 'Mothman', row.mothman) + ln(T.p, 'Pro GM', row.pros) + ln(T.o, 'Opponents', row.opponents));
         });
@@ -626,8 +626,8 @@
         }
         // Bottom callouts
         const layCol = lay <= -0.5 ? T.good : (lay >= 0.3 ? T.bad : T.ink2);
-        g += '<text x="' + cx + '" y="' + (H - 36) + '" text-anchor="middle" fill="' + T.ink + '" font-size="10" font-family="var(--mono,monospace)">Aspect ' + asp.toFixed(2) + ' · Splash Clump ' + clump.toFixed(0) + '%</text>';
-        g += '<text x="' + cx + '" y="' + (H - 21) + '" text-anchor="middle" fill="' + layCol + '" font-size="10" font-weight="600" font-family="var(--mono,monospace)">Layering ' + (lay >= 0 ? '+' : '') + lay.toFixed(2) + 't · Inversion ' + inv.toFixed(0) + '%</text>';
+        g += '<text x="' + cx + '" y="' + (H - 30) + '" text-anchor="middle" fill="' + T.ink + '" font-size="10" font-family="var(--mono,monospace)">Asp ' + asp.toFixed(2) + ' · Clump ' + clump.toFixed(0) + '%</text>';
+        g += '<text x="' + cx + '" y="' + (H - 15) + '" text-anchor="middle" fill="' + layCol + '" font-size="10" font-weight="600" font-family="var(--mono,monospace)">Lay ' + (lay >= 0 ? '+' : '') + lay.toFixed(2) + 't · Inv ' + inv.toFixed(0) + '%</text>';
         g += '</g>';
         return g;
       }
@@ -636,8 +636,8 @@
           '<line x1="' + (W / 2) + '" y1="12" x2="' + (W / 2) + '" y2="' + (H - 12) + '" stroke="' + T.grid + '" stroke-width="1" />' +
           drawFormation(W * 0.25, 118, mStat, 'Mothman · ' + scopeLabel, T.m, false) +
           drawFormation(W * 0.75, 118, pStat, 'Pro GM · ' + scopeLabel, T.p, true) +
-          '<text x="' + (W / 2) + '" y="' + (H - 5) + '" text-anchor="middle" fill="' + T.muted + '" font-size="9">■ Frontline melee · ● Ranged / casters · Negative layering = melee screening in front of ranged</text>' +
-        '</svg>'
+        '</svg>' +
+        '<div class="obs-card-sub" style="margin-top:0.3rem;text-align:center">■ Frontline melee · ● Ranged / casters · Negative layering means melee screens in front of ranged</div>'
       );
     }
 
@@ -694,7 +694,6 @@
       });
       // Draw bar % labels LAST with halo so lines never strike through numbers
       svg += barLabelsSvg;
-      svg += '<text x="' + (PL + CW / 2).toFixed(1) + '" y="' + (H - 4) + '" text-anchor="middle" fill="' + T.muted + '" font-size="9.5">Bars = % of engagements taken at each local force ratio (Left) · Lines = Disengage % (Right: Pro green dashed, Mothman amber)</text>';
       svg += '</svg>';
 
       return (
@@ -702,7 +701,8 @@
           '<span>Med Engage: <strong style="color:' + T.m + '">' + fmt(m.median_engage_ratio, 2) + '×</strong> vs Pro <strong style="color:' + T.p + '">' + fmt(p.median_engage_ratio, 2) + '×</strong></span>' +
           '<span>Outnumbered (&lt;0.75×): <strong style="color:' + T.bad + '">' + fmt(m.outnumbered_engage_pct, 1) + '%</strong> vs Pro <strong>' + fmt(p.outnumbered_engage_pct, 1) + '%</strong></span>' +
           '<span>Outnumbered Disengage: <strong>' + fmt(m.outnumbered_disengage_pct, 1) + '%</strong> vs Pro <strong style="color:' + T.good + '">' + fmt(p.outnumbered_disengage_pct, 1) + '%</strong></span>' +
-        '</div>' + svg
+        '</div>' + svg +
+        '<div class="obs-card-sub" style="margin-top:0.3rem;text-align:center">Bars = % of engagements taken at each local force ratio (left) · Lines = Disengage % (right: Pro green dashed, Mothman amber)</div>'
       );
     }
 
@@ -835,7 +835,7 @@
         if (i > 0) svg += '<line x1="0" y1="' + yTop + '" x2="' + W + '" y2="' + yTop + '" stroke="' + T.gridSub + '" stroke-width="0.8" />';
         const m = r.mothman || {}, p = r.pros || {};
         const lblRaw = humanize(r.label);
-        const lblShort = lblRaw.length > 34 ? lblRaw.slice(0, 33) + '…' : lblRaw;
+        const lblShort = lblRaw.length > 24 ? lblRaw.slice(0, 23) + '…' : lblRaw;
         svg += '<text x="6" y="' + (yMid + 3.5).toFixed(1) + '" fill="' + T.ink + '" font-size="10" font-weight="600">' + esc(lblShort) + '</text>';
         if (m.med != null && p.med != null) {
           const xm = xOf(m.med), xp = xOf(p.med);
@@ -871,8 +871,8 @@
       const capW = (midX - PL) - 24;
       const utilX = midX + 34, utilW = W - PR - utilX;
       let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" class="obs-svg" role="img" aria-label="Production facility capacity vs utilization">';
-      svg += '<text x="' + (PL + capW / 2).toFixed(1) + '" y="13" text-anchor="middle" fill="' + T.ink2 + '" font-size="10" font-weight="600">Peak Facility Count (M vs Pro)</text>';
-      svg += '<text x="' + (utilX + utilW / 2).toFixed(1) + '" y="13" text-anchor="middle" fill="' + T.ink2 + '" font-size="10" font-weight="600">' + (isZerg ? 'Larva / Hatch / Min &amp; Queens / Hatch' : 'Active Utilization % (M vs Pro)') + '</text>';
+      svg += '<text x="' + (PL + capW / 2).toFixed(1) + '" y="13" text-anchor="middle" fill="' + T.ink2 + '" font-size="10" font-weight="600">Peak Facilities (M / Pro)</text>';
+      svg += '<text x="' + (utilX + utilW / 2).toFixed(1) + '" y="13" text-anchor="middle" fill="' + T.ink2 + '" font-size="10" font-weight="600">' + (isZerg ? 'Larva &amp; Queens / Hatch' : 'Active Util % (M / Pro)') + '</text>';
       fgs.forEach(function (fg, i) {
         const yTop = PT + i * rowH, yMid = yTop + rowH / 2;
         if (i > 0) svg += '<line x1="0" y1="' + yTop + '" x2="' + W + '" y2="' + yTop + '" stroke="' + T.gridSub + '" stroke-width="0.8" />';
@@ -916,25 +916,25 @@
       if (!nmBySeg) return '';
       const specsBySeg = {
         all: [
-          ['macro_hatchery', 'Zerg', 'Macro Hatchery (Zerg)', 'In-base / off-mineral larva'],
-          ['macro_oc', 'Terran', 'Macro Orbital (Terran)', 'Extra in-main MULE / scan CC'],
-          ['mining_pf', 'Terran', 'Mining Planetary (Terran)', 'PF at canonical mineral cluster'],
-          ['defensive_pf', 'Terran', 'Defensive Planetary (Terran)', 'PF at choke or occupied base'],
-          ['rebuilds', 'all', 'Canonical Base Rebuilds (All)', 'Rebuilt destroyed mining spot'],
+          ['macro_hatchery', 'Zerg', 'Macro Hatchery (Zerg)', 'In-base larva Hatch'],
+          ['macro_oc', 'Terran', 'Macro Orbital (Terran)', 'Extra MULE / scan CC'],
+          ['mining_pf', 'Terran', 'Mining Planetary (Terran)', 'PF at mineral cluster'],
+          ['defensive_pf', 'Terran', 'Def Planetary (Terran)', 'PF at choke / third'],
+          ['rebuilds', 'all', 'Base Rebuilds (All)', 'Rebuilt lost base'],
         ],
         Zerg: [
-          ['macro_hatchery', 'Zerg', 'Macro Hatchery', 'In-base / off-mineral larva'],
-          ['rebuilds', 'Zerg', 'Canonical Base Rebuilds', 'Rebuilt destroyed mining spot'],
+          ['macro_hatchery', 'Zerg', 'Macro Hatchery', 'In-base larva Hatch'],
+          ['rebuilds', 'Zerg', 'Base Rebuilds', 'Rebuilt lost base'],
         ],
         Terran: [
-          ['macro_oc', 'Terran', 'Macro Orbital Command', 'Extra in-main MULE / scan CC'],
-          ['mining_pf', 'Terran', 'Mining Planetary Fortress', 'PF at canonical mineral cluster'],
-          ['defensive_pf', 'Terran', 'Defensive Planetary Fortress', 'PF at choke or occupied base'],
-          ['rebuilds', 'Terran', 'Canonical Base Rebuilds', 'Rebuilt destroyed mining spot'],
+          ['macro_oc', 'Terran', 'Macro Orbital Command', 'Extra MULE / scan CC'],
+          ['mining_pf', 'Terran', 'Mining Planetary', 'PF at mineral cluster'],
+          ['defensive_pf', 'Terran', 'Defensive Planetary', 'PF at choke / third'],
+          ['rebuilds', 'Terran', 'Base Rebuilds', 'Rebuilt lost base'],
         ],
         Protoss: [
-          ['macro_nexus', 'Protoss', 'Macro Nexus', 'Off-mineral or duplicate Nexus'],
-          ['rebuilds', 'Protoss', 'Canonical Base Rebuilds', 'Rebuilt destroyed mining spot'],
+          ['macro_nexus', 'Protoss', 'Macro Nexus', 'Off-mineral Nexus'],
+          ['rebuilds', 'Protoss', 'Base Rebuilds', 'Rebuilt lost base'],
         ],
       };
       const specs = specsBySeg[seg] || specsBySeg.all;
@@ -955,7 +955,7 @@
       const H = PT + rows.length * rowH + PB;
       let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" class="obs-svg" role="img" aria-label="Non-mining bases and Planetary Fortresses">';
       svg += '<text x="6" y="14" fill="' + T.ink2 + '" font-size="10" font-weight="600">Base Structure Role</text>';
-      svg += '<text x="' + (PL + barW / 2).toFixed(1) + '" y="14" text-anchor="middle" fill="' + T.ink2 + '" font-size="10" font-weight="600">Games Built % (Mothman vs Pro)</text>';
+      svg += '<text x="' + (PL + barW / 2).toFixed(1) + '" y="14" text-anchor="middle" fill="' + T.ink2 + '" font-size="10" font-weight="600">Games Built % (M / Pro)</text>';
       svg += '<text x="' + statX + '" y="14" fill="' + T.ink2 + '" font-size="10" font-weight="600">Avg / Game &amp; 1st Median</text>';
       rows.forEach(function (r, i) {
         const yTop = PT + i * rowH, yMid = yTop + rowH / 2;
@@ -996,9 +996,9 @@
       const gasMaxT = (g7.buckets_sec && g7.buckets_sec.length) ? g7.buckets_sec[g7.buckets_sec.length - 1] : 1080;
       const baseMaxM = Math.round(baseMaxT / 60), gasMaxM = Math.round(gasMaxT / 60);
       const baseTitle = hasCanon
-        ? ('Active Canonical Mining Bases (0–' + baseMaxM + 'm)')
-        : ('Active Bases Over Time (0–' + baseMaxM + 'm)');
-      const gasTitle = 'Active Gas Geysers Over Time (0–' + gasMaxM + 'm)';
+        ? ('Active Mining Bases (0\u2013' + baseMaxM + 'm)')
+        : ('Active Bases Over Time (0\u2013' + baseMaxM + 'm)');
+      const gasTitle = 'Active Gas Geysers Over Time (0\u2013' + gasMaxM + 'm)';
 
       const tsList = [];
       const thCfg = {
@@ -1028,8 +1028,8 @@
       const maxBaseN = btSeg.length >= 5 ? 8 : 6;
       const maxGasN = gtSeg.length >= 6 ? 12 : 10;
       const dumbTitle = hasCanon
-        ? ('Late-Game Canonical Bases (#4–#' + maxBaseN + ') &amp; Gas (#7–#' + maxGasN + ') Timings')
-        : ('Late-Game Base (#4–#' + maxBaseN + ') &amp; Gas (#7–#' + maxGasN + ') Timings');
+        ? ('Late-Game Bases (#4\u2013#' + maxBaseN + ') &amp; Gas (#7\u2013#' + maxGasN + ') Timings')
+        : ('Late-Game Base (#4\u2013#' + maxBaseN + ') &amp; Gas (#7\u2013#' + maxGasN + ') Timings');
       const dumbSub = hasCanon
         ? 'Distinct mineral-cluster expansions only (excludes macro &amp; defensive town halls) · Dot size = adoption % · Green = ahead of Pro · Red = behind Pro'
         : 'Dot size scales with adoption % · Green = ahead of Pro · Red = behind Pro';
@@ -1058,14 +1058,14 @@
           '</article>' +
           '<article class="obs-card">' +
             '<div class="obs-card-head"><div><span class="obs-card-title">' + esc(gasTitle) + '</span>' +
-            (hasCanon ? '<div class="obs-card-sub">Active gas extractors across canonical mining bases</div>' : '') +
+            (hasCanon ? '<div class="obs-card-sub">Active gas extractors across mining bases</div>' : '') +
             '</div><span class="obs-badge">Gas/Base @4+: M ' + fmt(gpbSeg.mothman && gpbSeg.mothman.med, 2) + ' vs Pro ' + fmt(gpbSeg.pros && gpbSeg.pros.med, 2) + '</span></div>' +
             '<div class="obs-meds"><span>Peak Geysers (med): <strong style="color:' + T.m + '">' + fmt(gpbSeg.mothman && gpbSeg.mothman.peak_gas && gpbSeg.mothman.peak_gas.med, 0) + '</strong> vs Pro <strong style="color:' + T.p + '">' + fmt(gpbSeg.pros && gpbSeg.pros.peak_gas && gpbSeg.pros.peak_gas.med, 0) + '</strong></span></div>' +
             renderTimeSeriesSvg(gasCfg) +
           '</article>' +
           '<article class="obs-card obs-span-2">' +
             '<div class="obs-card-head"><div><span class="obs-card-title">' + dumbTitle + '</span><div class="obs-card-sub">' + dumbSub + '</div></div><span class="obs-badge">' + esc(seg === 'all' ? 'All Races' : seg) + '</span></div>' +
-            renderTimingDumbbell(btSeg.concat(gtSeg), 'Late-game canonical base and gas timings', Math.max(baseMaxT, gasMaxT, 1080)) +
+            renderTimingDumbbell(btSeg.concat(gtSeg), 'Late-game base and gas timings', Math.max(baseMaxT, gasMaxT, 1080)) +
           '</article>' +
           nmCardHtml +
           '<article class="obs-card obs-span-2">' +
@@ -1285,7 +1285,7 @@
       svg += '<line x1="' + x1.toFixed(1) + '" y1="' + PT + '" x2="' + x1.toFixed(1) + '" y2="' + (hasDivider ? activeEndY : (H - PB)) + '" stroke="' + T.p + '" stroke-width="1.6" stroke-dasharray="4 3" />';
       svg += '<text x="' + x1.toFixed(1) + '" y="13" text-anchor="middle" fill="' + T.p + '" font-size="9.5" font-weight="600">1.0× Pro Parity</text>';
       svg += '<text x="' + PL + '" y="13" text-anchor="start" fill="' + T.bad + '" font-size="9">0× Cast Blind Spot</text>';
-      svg += '<text x="' + (PL + CW) + '" y="13" text-anchor="end" fill="' + T.warn + '" font-size="9">Overuse (4×–6×)</text>';
+      svg += '<text x="' + (PL + CW) + '" y="13" text-anchor="end" fill="' + T.warn + '" font-size="9">Overuse (4×\u20136×)</text>';
       rows.forEach(function (r, i) {
         const isUnbuilt = r.mGames === 0;
         const extraY = (hasDivider && i >= activeRows.length) ? divGap : 0;
@@ -1293,7 +1293,7 @@
         if (hasDivider && i === activeRows.length) {
           const yDiv = PT + activeRows.length * rowH + 10;
           svg += '<line x1="0" y1="' + (yDiv - 6) + '" x2="' + W + '" y2="' + (yDiv - 6) + '" stroke="' + T.grid + '" stroke-width="1" stroke-dasharray="4 3" />';
-          svg += '<text x="6" y="' + (yDiv + 5) + '" fill="' + T.muted + '" font-size="9" font-weight="600" font-family="var(--mono,monospace)">CASTER UNIT NOT BUILT IN THIS BENCHMARK (0 GAMES · TECH PATH GAP, NOT CAST LOGIC)</text>';
+          svg += '<text x="6" y="' + (yDiv + 5) + '" fill="' + T.muted + '" font-size="9" font-weight="600" font-family="var(--mono,monospace)">NOT BUILT IN BENCHMARK</text>';
         } else if (i > 0) {
           svg += '<line x1="0" y1="' + yTop + '" x2="' + W + '" y2="' + yTop + '" stroke="' + T.gridSub + '" stroke-width="0.7" />';
         }
@@ -1339,7 +1339,7 @@
       const pRechPh = pRaceObj.energy_recharge_by_phase;
 
       const sliceLabels = {
-        overall: 'Overall', '0-4m': '0–4m', '4-8m': '4–8m', '8-12m': '8–12m', '12m+': '12m+',
+        overall: 'Overall', '0-4m': '0\u20134m', '4-8m': '4\u20138m', '8-12m': '8\u201312m', '12m+': '12m+',
         peaceful: 'Peaceful', under_pressure: 'Under Pressure',
       };
       const sliceTag = sliceLabels[mSlice] || 'Overall';
@@ -1365,7 +1365,7 @@
         const obj = (me.by_caster && me.by_caster[ck]) || {};
         const m = obj.mothman || {}, p = obj.pros || {}, o = obj.opponents || {};
         const cfg = {
-          svgKey: 'g21_' + ck, title: (ck === 'OrbitalCommand' ? 'Orbital Command' : ck) + ' Energy (0–200e)',
+          svgKey: 'g21_' + ck, title: (ck === 'OrbitalCommand' ? 'Orbital Command' : ck) + ' Energy (0\u2013200e)',
           mPts: m.mean_energy_curve_18m || [], pPts: p.mean_energy_curve_18m || [], oPts: o.mean_energy_curve_18m || [],
           buckets: me.buckets_sec || [], maxT: 1080, fixedYMax: 200, fixedTicks: [0, 50, 100, 150, 180, 200],
           dangerAbove: 180, dangerLabel: '≥180e Cap Waste', valKey: 'med',
