@@ -1,0 +1,2615 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="data:," />
+  <title>Full Replays &amp; Drills · Mothman (Wave 28)</title>
+  <style>
+
+:root {
+  --bg: #FAF9F5;
+  --surface: #F4F2EA;
+  --surface-alt: #EFECE3;
+  --surface-input: #FFFFFF;
+  --border: #E5E2D8;
+  --border-strong: #262522;
+  --ink: #141413;
+  --ink-2: #4A4945;
+  --muted: #7A7870;
+  --accent: #C4633E;
+  --accent-hover: #A34E2E;
+  --slate: #4A6B82;
+  --win: #2F6B48;
+  --loss: #A83E32;
+  --warn: #A35B1F;
+  --serif: Georgia, "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, serif;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 16.5px;
+  line-height: 1.7;
+  -webkit-font-smoothing: antialiased;
+}
+a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-color: rgba(196, 99, 62, 0.32);
+  text-underline-offset: 3px;
+}
+a:hover {
+  color: var(--accent-hover);
+  text-decoration-color: var(--accent-hover);
+}
+.num, table { font-variant-numeric: tabular-nums; }
+
+/* Header  -  static document flow, minimal, never blocks mobile viewport */
+.site-header {
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
+.header-inner {
+  max-width: 980px;
+  margin: 0 auto;
+  padding: 0 1.25rem;
+  height: 54px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+.wordmark {
+  font-family: var(--serif);
+  font-size: 1.18rem;
+  font-weight: 600;
+  color: var(--ink);
+  letter-spacing: -0.015em;
+  white-space: nowrap;
+  text-decoration: none;
+}
+.wordmark:hover { color: var(--ink); text-decoration: none; }
+
+.nav-links {
+  display: flex;
+  align-items: center;
+  gap: 1.4rem;
+}
+.nav-link {
+  font-size: 0.9rem;
+  color: var(--ink-2);
+  white-space: nowrap;
+  padding: 0.2rem 0;
+  border-bottom: 2px solid transparent;
+  text-decoration: none;
+}
+.nav-link:hover { color: var(--ink); text-decoration: none; }
+.nav-link.active {
+  color: var(--ink);
+  font-weight: 600;
+  border-bottom-color: var(--accent);
+}
+
+.nav-toggle {
+  display: none;
+  background: transparent;
+  border: 0;
+  color: var(--ink-2);
+  font-family: var(--sans);
+  font-size: 0.9rem;
+  font-weight: 500;
+  padding: 0.35rem 0.25rem;
+  cursor: pointer;
+}
+.nav-toggle:hover { color: var(--ink); }
+
+.mobile-drawer {
+  display: none;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  padding: 0.4rem 1.25rem 0.8rem;
+}
+.mobile-drawer.open { display: block; }
+.mobile-drawer a {
+  display: block;
+  padding: 0.6rem 0;
+  color: var(--ink);
+  font-size: 0.96rem;
+  border-bottom: 1px solid var(--border);
+  text-decoration: none;
+}
+.mobile-drawer a:last-child { border-bottom: 0; }
+.mobile-drawer a.active { color: var(--accent); font-weight: 600; }
+
+/* Page containers  -  centered editorial essay column with wider figure breakouts */
+.page-wrap {
+  max-width: 980px;
+  margin: 0 auto;
+  padding: 2.5rem 1.25rem 4.75rem;
+}
+.page-grid {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 2.25rem 1.25rem 4.75rem;
+  display: grid;
+  grid-template-columns: 215px minmax(0, 1fr);
+  gap: 2.75rem;
+}
+.content { min-width: 0; }
+.prose-col {
+  max-width: 680px;
+  margin-left: auto;
+  margin-right: auto;
+}
+.wide-col {
+  max-width: 940px;
+  margin-left: auto;
+  margin-right: auto;
+}
+.prose { max-width: 680px; }
+
+/* Sidebar TOC (Desktop) + Collapsible TOC (Mobile) */
+.toc-sidebar {
+  position: sticky;
+  top: 1.5rem;
+  align-self: start;
+  max-height: calc(100vh - 3rem);
+  overflow-y: auto;
+  padding-right: 0.85rem;
+  border-right: 1px solid var(--border);
+  font-size: 0.84rem;
+}
+.toc-heading {
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--muted);
+  margin: 0 0 0.65rem;
+}
+.toc-list { list-style: none; padding: 0; margin: 0; }
+.toc-list li { margin: 0.44rem 0; line-height: 1.38; }
+.toc-list a { color: var(--ink-2); text-decoration: none; }
+.toc-list a:hover { color: var(--accent); }
+.toc-latest {
+  display: block;
+  font-weight: 600;
+  color: var(--accent);
+  padding-bottom: 0.6rem;
+  margin-bottom: 0.65rem;
+  border-bottom: 1px solid var(--border);
+  text-decoration: none;
+}
+.latest-jump-bar {
+  font-size: 0.9rem;
+  margin: -0.2rem 0 1.25rem;
+}
+.toc-mobile { display: none; margin-bottom: 1.5rem; }
+
+/* Typography */
+h1, h2, h3 {
+  font-family: var(--serif);
+  color: var(--ink);
+  font-weight: 500;
+  line-height: 1.22;
+  letter-spacing: -0.02em;
+}
+h1 {
+  font-size: 2.3rem;
+  margin: 0 0 0.7rem;
+}
+h2 {
+  font-size: 1.5rem;
+  margin: 3.1rem 0 0.85rem;
+}
+.page-grid h2 {
+  padding-bottom: 0.4rem;
+  border-bottom: 1px solid var(--border);
+}
+h3 {
+  font-size: 1.16rem;
+  margin: 2rem 0 0.55rem;
+  font-weight: 600;
+}
+h4 {
+  font-family: var(--sans);
+  font-size: 0.98rem;
+  font-weight: 600;
+  margin: 0 0 0.45rem;
+  line-height: 1.38;
+  color: var(--ink);
+}
+p { margin: 0 0 1.1rem; color: var(--ink-2); }
+strong { color: var(--ink); font-weight: 600; }
+ul, ol { margin: 0.5rem 0 1.15rem; padding-left: 1.3rem; color: var(--ink-2); }
+li { margin: 0.4rem 0; }
+.content > p, .content > ul, .content > ol, .content > blockquote { max-width: 680px; }
+.anchor {
+  color: var(--muted);
+  opacity: 0;
+  font-family: var(--sans);
+  font-size: 0.76em;
+  margin-left: 0.35rem;
+  font-weight: 400;
+  text-decoration: none;
+  transition: opacity 0.15s ease;
+}
+.anchor::after { content: "#"; }
+h1:hover .anchor, h2:hover .anchor, h3:hover .anchor, h4:hover .anchor, .anchor:focus { opacity: 0.55; }
+hr { border: 0; border-top: 1px solid var(--border); margin: 2.5rem 0; }
+
+/* Editorial Opening (Front Page & Subpages) */
+.eyebrow {
+  font-size: 0.78rem;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin: 0 0 0.5rem;
+}
+.masthead {
+  margin-bottom: 2.2rem;
+}
+.masthead h1 {
+  font-size: 2.55rem;
+  margin: 0 0 0.65rem;
+}
+.lead {
+  color: var(--ink-2);
+  font-size: 1.08rem;
+  line-height: 1.62;
+  margin: 0;
+}
+.section-rule {
+  border-top: 1px solid var(--border);
+  padding-top: 2.4rem;
+  margin-top: 2.8rem;
+}
+.section-kicker {
+  font-family: var(--serif);
+  font-size: 1.48rem;
+  font-weight: 500;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+  margin: 0 0 0.75rem;
+}
+
+/* Inline code & code blocks */
+code {
+  font-family: var(--mono);
+  font-size: 0.85em;
+  background: var(--surface);
+  padding: 0.1rem 0.35rem;
+  border-radius: 3px;
+  color: var(--ink);
+}
+.callout code, .clip-card code, details code {
+  background: #EAE6DA;
+  padding: 0.08rem 0.3rem;
+  box-shadow: inset 0 0 0 1px rgba(38, 37, 34, 0.11);
+}
+.code-block {
+  position: relative;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  margin: 1.1rem 0;
+  overflow-x: auto;
+}
+.code-block pre { margin: 0; padding: 0.95rem 1.1rem; }
+.code-block code { background: none; padding: 0; box-shadow: none; font-size: 0.84rem; }
+.code-lang {
+  position: absolute; top: 6px; right: 10px;
+  font-size: 0.7rem; text-transform: uppercase; color: var(--muted);
+}
+.mermaid-wrap {
+  background: var(--surface);
+  border-radius: 8px;
+  padding: 1.1rem;
+  margin: 1.25rem 0;
+  overflow-x: auto;
+}
+
+/* Editorial Callouts */
+.callout {
+  border-left: 3px solid var(--accent);
+  background: var(--surface);
+  border-radius: 0 6px 6px 0;
+  padding: 0.95rem 1.2rem;
+  margin: 1.35rem 0;
+  max-width: 680px;
+}
+.callout-label {
+  font-size: 0.74rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--accent);
+  margin-bottom: 0.3rem;
+}
+.callout-warning, .callout-caution { border-left-color: var(--warn); }
+.callout-warning .callout-label, .callout-caution .callout-label { color: var(--warn); }
+.callout-body > p:first-child { margin-top: 0; }
+.callout-body > p:last-child { margin-bottom: 0; }
+
+blockquote {
+  margin: 1.25rem 0;
+  padding: 0.25rem 0 0.25rem 1.15rem;
+  border-left: 2px solid var(--accent);
+  color: var(--ink-2);
+}
+
+/* Collapsible Sections (<details>) */
+details {
+  margin: 1.4rem 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  padding: 0.75rem 0;
+}
+summary {
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--ink);
+  font-size: 0.95rem;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+}
+summary::-webkit-details-marker { display: none; }
+summary::before {
+  content: "+";
+  display: inline-block;
+  width: 1rem;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-weight: 400;
+}
+details[open] > summary::before { content: "−"; }
+details[open] > summary { margin-bottom: 0.85rem; }
+
+/* Tufte Horizontal-Rule Tables */
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  margin: 0.9rem 0 1.1rem;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+  border-top: 1.5px solid var(--border-strong);
+  border-bottom: 1.5px solid var(--border-strong);
+}
+thead th {
+  text-align: left;
+  font-weight: 600;
+  color: var(--ink);
+  padding: 0.65rem 0.7rem;
+  border-bottom: 1px solid var(--border-strong);
+  white-space: nowrap;
+  background: transparent;
+}
+td {
+  padding: 0.68rem 0.7rem;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+  color: var(--ink-2);
+}
+tbody tr:last-child td { border-bottom: 0; }
+.table-note {
+  font-size: 0.87rem;
+  color: var(--muted);
+  margin: 0.6rem 0 0;
+  line-height: 1.55;
+}
+.t-win { color: var(--win); font-weight: 600; }
+.t-loss { color: var(--loss); font-weight: 600; }
+.t-muted { color: var(--muted); }
+.nw { white-space: nowrap; }
+.table-flywheel table { font-size: 0.75rem; }
+.table-flywheel thead th {
+  font-size: 0.72rem;
+  line-height: 1.2;
+  padding: 0.36rem 0.26rem;
+  white-space: normal;
+  vertical-align: bottom;
+}
+.table-flywheel td {
+  padding: 0.36rem 0.26rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.36;
+}
+.table-flywheel td:first-child { white-space: nowrap; }
+
+/* Responsive Stacked Mobile Standings (< 700px) */
+.standings-mobile {
+  display: none;
+  border-top: 1.5px solid var(--border-strong);
+  border-bottom: 1.5px solid var(--border-strong);
+  margin: 0.75rem 0 0.85rem;
+}
+.standing-row { padding: 0.78rem 0; border-bottom: 1px solid var(--border); }
+.standing-row:last-child { border-bottom: 0; }
+.standing-top { display: flex; justify-content: space-between; align-items: baseline; gap: 0.75rem; }
+.standing-bot { font-weight: 600; color: var(--ink); font-size: 0.98rem; }
+.standing-race { color: var(--muted); font-weight: 400; font-size: 0.88rem; }
+.standing-elo { font-weight: 600; font-size: 1rem; font-variant-numeric: tabular-nums; color: var(--ink); }
+.standing-stats { font-size: 0.87rem; color: var(--ink-2); margin-top: 0.16rem; font-variant-numeric: tabular-nums; }
+.standing-note { font-size: 0.87rem; color: var(--muted); margin: 0.28rem 0 0; line-height: 1.46; }
+
+/* Anthropic-Style Warm Sand Figures */
+.figure-block {
+  background: var(--surface);
+  border-radius: 10px;
+  padding: 1.35rem 1.45rem 1.15rem;
+  margin: 1.5rem auto 1.75rem;
+  max-width: 780px;
+}
+.figure-label {
+  font-size: 0.76rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  margin: 0 0 0.25rem;
+}
+.figure-title {
+  font-family: var(--serif);
+  font-size: 1.1rem;
+  font-weight: 500;
+  margin: 0 0 0.75rem;
+  color: var(--ink);
+}
+.chart-svg { width: 100%; height: auto; display: block; }
+.figure-caption {
+  font-size: 0.86rem;
+  color: var(--ink-2);
+  margin: 0.75rem 0 0;
+  line-height: 1.52;
+}
+
+/* Clean Typographic Reading Lists */
+.doc-list {
+  list-style: none;
+  padding: 0;
+  margin: 0.65rem 0 1.85rem;
+  border-top: 1px solid var(--border);
+}
+.doc-item {
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  gap: 0.25rem 1.75rem;
+  align-items: baseline;
+  padding: 0.85rem 0;
+  border-bottom: 1px solid var(--border);
+  margin: 0;
+}
+.doc-item-title {
+  font-family: var(--serif);
+  font-size: 1.02rem;
+  font-weight: 500;
+  display: inline-block;
+}
+.doc-item-desc {
+  margin: 0;
+  font-size: 0.92rem;
+  color: var(--ink-2);
+  line-height: 1.52;
+}
+
+/* Replays & Video Figures */
+.clip-gallery { margin: 1.25rem 0 2rem; }
+.clip-gallery-grid, .featured-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.35rem;
+}
+.clip-card {
+  background: var(--surface);
+  border-radius: 10px;
+  padding: 1rem 1.05rem;
+  display: flex;
+  flex-direction: column;
+}
+.clip-index {
+  font-size: 0.75rem;
+  color: var(--muted);
+  margin-bottom: 0.3rem;
+  font-variant-numeric: tabular-nums;
+}
+.clip-figure { margin: 0.4rem 0 0; }
+.clip-img, .clip-video {
+  width: 100%;
+  height: auto;
+  display: block;
+  border-radius: 6px;
+  background: #141413;
+}
+.clip-img { cursor: zoom-in; min-height: 150px; }
+.clip-figure figcaption {
+  font-size: 0.85rem;
+  color: var(--ink-2);
+  margin-top: 0.55rem;
+  line-height: 1.48;
+}
+.video-bar {
+  display: flex;
+  gap: 1rem;
+  align-items: center;
+  margin-top: 0.5rem;
+  font-size: 0.84rem;
+}
+.text-btn {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--accent);
+  font-family: var(--sans);
+  font-size: 0.84rem;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: rgba(196, 99, 62, 0.32);
+  text-underline-offset: 2px;
+}
+.text-btn:hover { color: var(--accent-hover); text-decoration-color: var(--accent-hover); }
+.media-link {
+  font-size: 0.86rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+/* Video Gallery Filter Controls */
+.gallery-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1rem;
+  align-items: flex-end;
+  padding: 1rem 0 1.25rem;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  margin: 1.25rem 0 1.5rem;
+}
+.filter-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+.filter-group label {
+  font-size: 0.74rem;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.filter-select, .filter-input {
+  font-family: var(--sans);
+  font-size: 0.9rem;
+  color: var(--ink);
+  background: var(--surface-input);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.44rem 0.65rem;
+  min-width: 135px;
+}
+.filter-input { min-width: 210px; }
+.gallery-count {
+  font-size: 0.88rem;
+  color: var(--muted);
+  margin: 0 0 1rem;
+}
+.gallery-meta-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+  margin-bottom: 0.3rem;
+}
+.show-more-wrap { text-align: center; margin-top: 1.75rem; }
+.editorial-btn {
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.55rem 1.2rem;
+  font-family: var(--sans);
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+.editorial-btn:hover { background: var(--surface-alt); }
+
+/* Lightbox & Video Theater Modals */
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  background: rgba(20, 20, 19, 0.92);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  padding: 1.25rem;
+}
+.modal-overlay.open { display: flex; }
+.modal-overlay img, .modal-overlay video {
+  max-width: 94vw;
+  max-height: 80vh;
+  border-radius: 6px;
+  background: #000;
+}
+.modal-caption {
+  color: #F4F2EA;
+  margin-top: 0.75rem;
+  font-size: 0.9rem;
+  text-align: center;
+  max-width: 820px;
+}
+.modal-controls {
+  position: fixed;
+  top: 1rem;
+  right: 1.25rem;
+  display: flex;
+  gap: 0.5rem;
+}
+.modal-btn {
+  background: #262522;
+  color: #FAF9F5;
+  border: 1px solid #44423C;
+  border-radius: 6px;
+  padding: 0.4rem 0.78rem;
+  cursor: pointer;
+  font-size: 0.86rem;
+  text-decoration: none;
+}
+.modal-btn:hover { background: #3B3934; color: #FFFFFF; text-decoration: none; }
+
+/* Footer */
+.site-footer {
+  max-width: 980px;
+  margin: 0 auto;
+  padding: 1.6rem 1.25rem 3.25rem;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 0.84rem;
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.25rem;
+}
+
+@media (max-width: 1020px) {
+  .page-grid { grid-template-columns: minmax(0, 1fr); gap: 1rem; }
+  .toc-sidebar { display: none; }
+  .toc-mobile { display: block; }
+}
+@media (max-width: 820px) {
+  .clip-gallery-grid, .featured-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 799px) {
+  body { font-size: 15.5px; }
+  .header-inner { height: 50px; }
+  .nav-links { display: none; }
+  .nav-toggle { display: inline-block; }
+  .page-wrap, .page-grid { padding: 1.35rem 1rem 3.5rem; }
+  .masthead { margin-bottom: 1.45rem; }
+  .masthead h1 { font-size: 1.85rem; margin-bottom: 0.45rem; }
+  .lead { font-size: 0.98rem; line-height: 1.56; }
+  h1 { font-size: 1.7rem; }
+  h2, .section-kicker { font-size: 1.3rem; }
+  .section-rule { padding-top: 1.85rem; margin-top: 2.1rem; }
+  .figure-block { padding: 1.05rem 0.95rem 0.95rem; border-radius: 8px; }
+  .doc-item { grid-template-columns: minmax(0, 1fr); gap: 0.2rem; }
+  .filter-input { min-width: 0; width: 100%; }
+  .filter-group { flex: 1 1 140px; }
+}
+@media (max-width: 699px) {
+  .standings-desktop { display: none; }
+  .standings-mobile { display: block; }
+}
+
+
+.what-changed-box {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 3.5px solid var(--slate);
+  border-radius: 10px;
+  padding: 1rem 1.2rem;
+  margin: 1.15rem 0 1.35rem;
+}
+.what-changed-title {
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--slate);
+  margin: 0 0 0.45rem;
+}
+.what-changed-list {
+  margin: 0;
+  padding-left: 1.2rem;
+  color: var(--ink-2);
+  font-size: 0.92rem;
+  line-height: 1.56;
+}
+.what-changed-list li { margin-bottom: 0.38rem; }
+.what-changed-list li:last-child { margin-bottom: 0; }
+.cohort-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 1.35rem 0 0.4rem;
+}
+.cohort-heading h3 { margin: 0; font-size: 1.14rem; }
+.cohort-tag {
+  font-size: 0.82rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+
+
+/* Structured Section Headers */
+.section-head { max-width: 720px; margin-bottom: 1.35rem; }
+.section-num {
+  font-size: 0.74rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+  margin: 0 0 0.25rem;
+}
+.section-intro { font-size: 0.98rem; color: var(--ink-2); margin: 0; line-height: 1.58; }
+.prose-tight { max-width: 700px; font-size: 0.95rem; margin: 0 0 0.9rem; line-height: 1.58; }
+
+/* Quick Section Jump Bar */
+.jump-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem 0.95rem;
+  margin-top: 0.95rem;
+  font-size: 0.88rem;
+}
+.jump-bar a { color: var(--ink-2); text-decoration: none; border-bottom: 1px solid var(--border); padding-bottom: 1px; }
+.jump-bar a:hover { color: var(--accent); border-bottom-color: var(--accent); }
+
+/* Interactive Panels & Detail Drawers */
+.interactive-panel {
+  background: var(--surface);
+  border-radius: 10px;
+  padding: 1.25rem;
+  margin-bottom: 1.4rem;
+}
+/* Interactive SVG Diagrams & Walkthroughs */
+.diagram-stage {
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.75rem 0.65rem;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.diagram-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  font-family: var(--sans);
+}
+.svg-node { cursor: pointer; outline: none; transition: opacity 0.18s ease; }
+.svg-node .node-bg {
+  fill: #FAF9F5;
+  stroke: #D6D2C6;
+  stroke-width: 1.5;
+  transition: stroke 0.15s, fill 0.15s, stroke-width 0.15s;
+}
+.svg-node .node-bg-accent {
+  fill: #FDF4F0;
+  stroke: #DFB5A5;
+  stroke-width: 1.5;
+  transition: stroke 0.15s, fill 0.15s, stroke-width 0.15s;
+}
+.svg-node .node-bg-fw {
+  fill: #FDF4F0;
+  stroke: #C4633E;
+  stroke-width: 1.8;
+  stroke-dasharray: 5,3;
+  transition: stroke 0.15s, fill 0.15s;
+}
+.svg-node .node-bg-dark {
+  fill: #262522;
+  stroke: #262522;
+  stroke-width: 1.5;
+  transition: stroke 0.15s, stroke-width 0.15s;
+}
+.svg-node:hover .node-bg,
+.svg-node:hover .node-bg-accent,
+.svg-node:hover .node-bg-fw { stroke: #C4633E; }
+.svg-node.is-active .node-bg,
+.svg-node.is-active .node-bg-accent,
+.svg-node.is-active .node-bg-fw {
+  fill: #FFFFFF;
+  stroke: #C4633E;
+  stroke-width: 2.6;
+}
+.svg-node.is-active .node-bg-dark {
+  stroke: #C4633E;
+  stroke-width: 2.8;
+}
+.svg-node.is-dim { opacity: 0.34; }
+.node-title { fill: #141413; font-size: 13px; font-weight: 600; }
+.node-sub { fill: #5E5D59; font-size: 11px; }
+.node-kicker-fw { fill: #C4633E; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; }
+
+.walk-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.42rem;
+  margin-bottom: 0.8rem;
+}
+.walk-steps {
+  margin: 0.45rem 0 0;
+  padding-left: 1.25rem;
+  font-size: 0.92rem;
+  color: var(--ink-2);
+  line-height: 1.56;
+}
+.walk-steps li { margin: 0.45rem 0; }
+.detail-badge {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--accent);
+  background: #FDF4F0;
+  border: 1px solid #EBD1C6;
+  border-radius: 999px;
+  padding: 0.15rem 0.6rem;
+  white-space: nowrap;
+}
+.explain-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.85rem 1.35rem;
+  margin-bottom: 0.5rem;
+}
+
+.detail-drawer {
+  margin-top: 0.95rem;
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1rem 1.15rem;
+}
+.detail-top-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.45rem;
+}
+.detail-title { font-family: var(--serif); font-size: 1.08rem; font-weight: 600; color: var(--ink); }
+.detail-file { font-family: var(--mono); font-size: 0.76rem; color: var(--muted); }
+.detail-body { font-size: 0.92rem; color: var(--ink-2); margin: 0 0 0.65rem; line-height: 1.56; }
+.detail-metric {
+  font-size: 0.84rem;
+  font-weight: 500;
+  color: var(--ink);
+  background: var(--surface);
+  padding: 0.45rem 0.7rem;
+  border-radius: 6px;
+  border-left: 3px solid var(--accent);
+}
+.compact-list { margin: 0.35rem 0 0.75rem; padding-left: 1.2rem; font-size: 0.89rem; color: var(--ink-2); }
+.compact-list li { margin: 0.25rem 0; line-height: 1.48; }
+
+.subsys-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  margin-top: 1.15rem;
+}
+.subsys-card {
+  background: var(--surface);
+  border-radius: 8px;
+  padding: 1rem 1.1rem;
+}
+.subsys-card h3 { margin: 0 0 0.4rem; font-size: 1.02rem; }
+.subsys-card p { font-size: 0.89rem; margin: 0 0 0.65rem; line-height: 1.52; }
+.mini-stat {
+  font-size: 0.82rem;
+  color: var(--ink-2);
+  border-top: 1px solid var(--border);
+  padding-top: 0.5rem;
+}
+
+/* Interactive Category & Matchup Pills */
+.cat-pills, .race-toggle {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.42rem;
+}
+.race-toggle { margin-bottom: 0.85rem; }
+.cat-pill {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.36rem 0.68rem;
+  font-family: var(--sans);
+  font-size: 0.83rem;
+  font-weight: 500;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.cat-pill:hover { border-color: var(--accent); color: var(--ink); }
+.cat-pill.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #FFFFFF;
+}
+.cat-pill .pill-n { font-size: 0.76rem; opacity: 0.75; margin-left: 0.2rem; }
+
+.metric-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.55rem;
+  margin: 0.55rem 0 0.85rem;
+}
+.metric-strip-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.m-chip {
+  background: var(--surface);
+  border-radius: 6px;
+  padding: 0.5rem 0.65rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.12rem;
+}
+.m-lbl { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.m-chip strong { font-size: 0.9rem; color: var(--ink); font-variant-numeric: tabular-nums; }
+.mu-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.85rem 1.25rem;
+}
+.mini-kicker {
+  font-size: 0.76rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  margin-bottom: 0.25rem;
+}
+
+.eval-subsection { margin-top: 2rem; }
+.eval-subsection h3 { margin: 0 0 0.45rem; font-size: 1.12rem; }
+.charts-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.15rem;
+}
+
+/* Opening Build Order & Histograms + Base Layout Photos */
+.bo-box {
+  background: var(--surface);
+  border-radius: 8px;
+  padding: 0.75rem 0.85rem;
+  margin: 0.75rem 0;
+}
+.bo-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem 0.75rem;
+  margin-bottom: 0.55rem;
+}
+.style-chips { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+.style-chip {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--ink);
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.14rem 0.55rem;
+}
+.bo-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+  gap: 0.45rem;
+}
+.bo-step {
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.42rem 0.52rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.08rem;
+}
+.bo-time { font-family: var(--mono); font-size: 0.7rem; color: var(--accent); font-weight: 600; }
+.bo-step strong { font-size: 0.84rem; color: var(--ink); line-height: 1.25; }
+.bo-pct { font-size: 0.71rem; color: var(--muted); }
+.hist-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.85rem;
+  margin-top: 0.65rem;
+}
+.hist-card {
+  background: var(--surface);
+  border-radius: 8px;
+  padding: 0.75rem 0.85rem 0.6rem;
+}
+.hist-foot {
+  font-size: 0.78rem;
+  color: var(--muted);
+  margin-top: 0.25rem;
+  font-variant-numeric: tabular-nums;
+}
+.base-layout-photo {
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+/* Case Study Cards */
+.case-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.15rem;
+}
+.case-card {
+  background: var(--surface);
+  border-radius: 10px;
+  padding: 1.1rem 1.2rem;
+}
+.case-wide { grid-column: 1 / -1; }
+.case-tag {
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--accent);
+  margin-bottom: 0.25rem;
+}
+.case-card h3 { margin: 0 0 0.5rem; font-size: 1.06rem; }
+.case-card p { font-size: 0.9rem; margin: 0 0 0.55rem; line-height: 1.54; }
+.case-card p:last-child { margin-bottom: 0; }
+.case-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr);
+  gap: 1.2rem;
+  align-items: start;
+}
+
+/* Current-State Cohort Strip, Arena Filters & Open Gaps */
+.cohort-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.65rem;
+  margin: 0.75rem 0 1.25rem;
+}
+.cohort-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.65rem 0.78rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.16rem;
+}
+.cohort-card strong {
+  font-size: 1.12rem;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.cohort-sub {
+  font-size: 0.76rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.arena-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem 0.9rem;
+  margin-top: 0.75rem;
+  padding-top: 0.7rem;
+  border-top: 1px solid var(--border);
+}
+.arena-filter-group {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
+  gap: 0.35rem;
+}
+.arena-search-input {
+  flex: 1 1 220px;
+  min-width: 190px;
+  padding: 0.36rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #FFFFFF;
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 0.84rem;
+}
+.arena-search-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.meta-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+.spell-badge {
+  font-size: 0.7rem;
+  font-weight: 600;
+  border-radius: 999px;
+  padding: 0.08rem 0.48rem;
+  white-space: nowrap;
+}
+.spell-ok {
+  color: #1F6E43;
+  background: #E9F6EE;
+  border: 1px solid #BFE3CD;
+}
+.spell-miss {
+  color: #9A3426;
+  background: #FCECE9;
+  border: 1px solid #EBC4BE;
+}
+.sid-pill {
+  font-family: var(--mono);
+  font-size: 0.71rem;
+  color: var(--muted);
+  margin: -0.15rem 0 0.42rem;
+  word-break: break-all;
+}
+.gaps-list {
+  margin: 0.45rem 0 0;
+  padding-left: 1.2rem;
+  max-width: 780px;
+  font-size: 0.94rem;
+  color: var(--ink-2);
+  line-height: 1.58;
+}
+.gaps-list li { margin: 0.48rem 0; }
+.cohort-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.85rem;
+  margin: 1.15rem 0 0.45rem;
+}
+.cohort-heading h3 { margin: 0; font-size: 1.06rem; }
+.cohort-tag {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.history-cta {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 1rem 1.2rem;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.75rem 1.25rem;
+}
+.history-cta p { margin: 0; font-size: 0.94rem; color: var(--ink-2); }
+.history-cta a {
+  font-weight: 600;
+  color: var(--accent);
+  text-decoration: none;
+  border-bottom: 1px solid var(--accent);
+  padding-bottom: 1px;
+  white-space: nowrap;
+}
+
+/* Section 2.4 Performance Curves & Timings vs. Opponents & Pros */
+.table-wrap.table-compact table { font-size: 0.82rem; }
+.table-wrap.table-compact th, .table-wrap.table-compact td { padding: 0.42rem 0.48rem; white-space: nowrap; }
+.site-curves-panel { padding: 1.05rem 1.15rem; max-width: 100%; min-width: 0; overflow-x: clip; }
+.site-curves-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.9rem;
+}
+.site-curves-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem 1.1rem;
+  margin: 0.65rem 0 0.85rem;
+  padding-top: 0.6rem;
+  border-top: 1px solid var(--border);
+  font-size: 0.83rem;
+  color: var(--ink-2);
+}
+.sc-leg-item { display: inline-flex; align-items: center; gap: 0.42rem; white-space: nowrap; }
+.sc-leg-line { display: inline-block; width: 20px; height: 0; border-top: 2.6px solid #C4633E; }
+.sc-leg-line.m { border-top-color: #C4633E; }
+.sc-leg-line.p { border-top: 2.2px dashed #3B6E9C; }
+.sc-leg-line.o { border-top: 2.2px solid #7A5A8E; }
+.sc-leg-band { margin-left: auto; font-size: 0.78rem; }
+.site-curves-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.9rem;
+}
+.site-curve-card {
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.78rem 0.9rem 0.65rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+  min-width: 0;
+}
+.site-curve-card.site-curve-span-2 { grid-column: 1 / -1; }
+.site-curve-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.site-curve-title {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+.site-curve-badge {
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.site-curve-meds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.85rem;
+  font-family: var(--mono);
+  font-size: 0.77rem;
+  color: var(--ink-2);
+}
+.sc-mpill { display: inline-flex; align-items: center; gap: 0.32rem; }
+.sc-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+.sc-dot.m { background: #C4633E; }
+.sc-dot.p { background: #3B6E9C; }
+.sc-dot.o { background: #7A5A8E; }
+.site-curve-svg { width: 100%; height: auto; display: block; overflow: visible; user-select: none; touch-action: pan-y; }
+.site-timings-box {
+  margin-top: 1.05rem;
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.85rem 0.95rem 0.75rem;
+  max-width: 100%;
+  min-width: 0;
+}
+.site-timings-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.55rem 0.9rem;
+}
+.site-timings-sub { font-size: 0.82rem; color: var(--muted); margin-top: 0.12rem; }
+.site-timings-wrap { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.st-row-hit { fill: transparent; cursor: crosshair; }
+.st-row-hit:hover { fill: rgba(196, 99, 62, 0.06); }
+.site-curve-tooltip {
+  position: fixed;
+  z-index: 9999;
+  pointer-events: none;
+  background: #1C1B18;
+  color: #FAF9F5;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 7px;
+  padding: 0.5rem 0.7rem;
+  font-size: 0.78rem;
+  line-height: 1.42;
+  box-shadow: 0 10px 26px rgba(20, 20, 19, 0.32);
+  max-width: 285px;
+}
+.site-curve-tooltip strong { color: #FFFFFF; font-weight: 700; }
+.sct-head {
+  font-weight: 600;
+  font-family: var(--mono);
+  font-size: 0.77rem;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.16);
+  padding-bottom: 0.22rem;
+  margin-bottom: 0.28rem;
+}
+.sct-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.75rem;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+}
+.sct-lbl { display: inline-flex; align-items: center; gap: 0.36rem; font-family: var(--sans); }
+.sct-sub { font-size: 0.7rem; opacity: 0.76; margin-top: 0.2rem; }
+
+/* 5-Tab 22-Graph Pro Comparison Observatory (Warm Editorial Light Theme) */
+.obs-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+  max-width: 100%;
+}
+.obs-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 0.35rem;
+}
+.obs-tab {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-2);
+  font-family: var(--sans);
+  font-size: 0.84rem;
+  font-weight: 500;
+  padding: 0.42rem 0.78rem;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.obs-tab:hover { background: var(--surface); color: var(--ink); }
+.obs-tab.is-active {
+  background: rgba(196, 99, 62, 0.12);
+  color: #A84A27;
+  border-color: rgba(196, 99, 62, 0.36);
+  font-weight: 600;
+}
+.obs-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.45rem 0.85rem;
+}
+.obs-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.32rem;
+}
+.obs-pill {
+  border: 1px solid var(--border);
+  background: #FFFFFF;
+  color: var(--ink-2);
+  border-radius: 999px;
+  padding: 0.22rem 0.68rem;
+  font-family: var(--sans);
+  font-size: 0.78rem;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.obs-pill:hover { border-color: var(--accent); color: var(--ink); }
+.obs-pill.is-active {
+  background: var(--ink);
+  color: #FAF9F5;
+  border-color: var(--ink);
+  font-weight: 600;
+}
+.obs-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 1.05rem;
+  padding: 0.5rem 0.75rem;
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 0.81rem;
+  color: var(--ink-2);
+}
+.obs-legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  white-space: nowrap;
+}
+.obs-line {
+  display: inline-block;
+  width: 18px;
+  height: 2.6px;
+  border-radius: 2px;
+}
+.obs-line.obs-dash {
+  height: 0;
+  background: transparent !important;
+  border-top: 2.2px dashed;
+}
+.obs-leg-note {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 0.76rem;
+  white-space: normal !important;
+}
+.obs-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0.6rem;
+  margin-bottom: 0.8rem;
+}
+.obs-kpi {
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.62rem 0.78rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  min-width: 0;
+}
+.obs-kpi-primary {
+  border-color: rgba(196, 99, 62, 0.42);
+  background: linear-gradient(180deg, rgba(196, 99, 62, 0.06), #FFFFFF);
+}
+.obs-kpi-lbl {
+  font-size: 0.63rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.obs-kpi strong {
+  font-family: var(--mono);
+  font-size: 1.08rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+.obs-kpi-sub {
+  font-size: 0.73rem;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.obs-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.9rem;
+}
+.obs-card {
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 0.82rem 0.95rem 0.72rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-width: 0;
+  overflow: hidden;
+}
+.obs-card.obs-span-2 { grid-column: 1 / -1; }
+.obs-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.75rem;
+}
+.obs-card-title {
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+.obs-card-sub {
+  font-size: 0.79rem;
+  color: var(--muted);
+  margin-top: 0.12rem;
+  line-height: 1.38;
+}
+.obs-badge {
+  font-family: var(--mono);
+  font-size: 0.73rem;
+  padding: 0.12rem 0.48rem;
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.obs-meds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.85rem;
+  font-family: var(--mono);
+  font-size: 0.77rem;
+  color: var(--ink-2);
+}
+.obs-meds > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  white-space: nowrap;
+}
+.obs-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+.obs-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  overflow: visible;
+  user-select: none;
+  touch-action: pan-y;
+}
+.obs-split-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.9rem;
+}
+.obs-mini-title {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--ink-2);
+  margin-bottom: 0.25rem;
+}
+.obs-empty {
+  padding: 1.2rem 0.75rem;
+  text-align: center;
+  color: var(--muted);
+  font-size: 0.84rem;
+}
+.obs-missing-box {
+  margin-top: 0.55rem;
+  padding: 0.6rem 0.75rem;
+  border-radius: 7px;
+  background: rgba(180, 60, 46, 0.06);
+  border: 1px solid rgba(180, 60, 46, 0.22);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.79rem;
+}
+.obs-missing-lbl {
+  font-weight: 600;
+  color: #B43C2E;
+  margin-right: 0.2rem;
+}
+.obs-missing-pill {
+  display: inline-block;
+  padding: 0.12rem 0.5rem;
+  border-radius: 999px;
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 0.73rem;
+}
+.obs-creep-strip {
+  margin-top: 0.45rem;
+  padding: 0.62rem 0.8rem;
+  border-radius: 7px;
+  background: var(--surface);
+  border-left: 3px solid #B43C2E;
+  font-size: 0.83rem;
+  color: var(--ink);
+}
+.obs-tip-head {
+  font-weight: 600;
+  font-family: var(--mono);
+  font-size: 0.77rem;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.16);
+  padding-bottom: 0.22rem;
+  margin-bottom: 0.28rem;
+}
+.obs-tip-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.75rem;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+}
+.obs-tip-row > span:first-child {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.36rem;
+  font-family: var(--sans);
+}
+.obs-tip-sub {
+  font-size: 0.7rem;
+  opacity: 0.76;
+  margin-top: 0.2rem;
+}
+
+/* Editorial Visual Explainers, Annotated Stills, Release Highlights & Base Control Strip */
+.release-highlights {
+  background: #FAF6F1;
+  border: 1px solid #E8D9CF;
+  border-left: 3.5px solid var(--accent);
+  border-radius: 9px;
+  padding: 0.9rem 1.15rem;
+  margin: 0.55rem 0 0.85rem;
+}
+.rh-kicker {
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--accent);
+  margin-bottom: 0.45rem;
+}
+.rh-list {
+  margin: 0;
+  padding-left: 1.15rem;
+  font-size: 0.91rem;
+  line-height: 1.56;
+  color: var(--ink);
+}
+.rh-list li { margin: 0.34rem 0; }
+
+.visual-explainer-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 1.1rem 1.2rem;
+  margin-bottom: 1.2rem;
+}
+.ve-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.9rem;
+  margin-bottom: 0.8rem;
+}
+.ve-header h4 {
+  margin: 0;
+  font-size: 1.02rem;
+  font-weight: 650;
+  color: var(--ink);
+}
+.ve-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  align-items: start;
+}
+.ve-col { min-width: 0; }
+.ve-svg-wrap {
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 0.45rem;
+}
+.ve-cap {
+  margin: 0.5rem 0 0;
+  font-size: 0.84rem;
+  line-height: 1.48;
+  color: var(--ink-2);
+}
+
+.still-tabs {
+  display: inline-flex;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+.still-tab {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: #FFFFFF;
+  color: var(--ink-2);
+  font-family: var(--sans);
+  font-size: 0.78rem;
+  font-weight: 500;
+  padding: 0.28rem 0.68rem;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+.still-tab:hover { border-color: var(--accent); color: var(--accent); }
+.still-tab.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #FFFFFF;
+  font-weight: 600;
+}
+.still-annotated {
+  position: relative;
+  border-radius: 9px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: #141413;
+}
+.still-annotated .clip-img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border: none;
+  border-radius: 0;
+}
+.still-compact { margin-top: 0.55rem; }
+.still-callout {
+  position: absolute;
+  pointer-events: none;
+  background: rgba(20, 20, 19, 0.84);
+  color: #FAF9F5;
+  border: 1px solid rgba(250, 249, 245, 0.28);
+  border-left: 3px solid #E58158;
+  border-radius: 6px;
+  padding: 0.2rem 0.52rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.25;
+  max-width: 58%;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+.still-callout-muted {
+  border-left-color: #8BA4B8;
+  color: #E7E5DE;
+}
+.still-callout-good {
+  border-left-color: #54B882;
+}
+
+.tech-drawer {
+  margin-top: 0.85rem;
+  border-top: 1px solid var(--border);
+  padding-top: 0.65rem;
+}
+.tech-drawer summary {
+  cursor: pointer;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--ink-2);
+  list-style-position: outside;
+}
+.tech-drawer summary:hover { color: var(--accent); }
+
+.base-control-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
+  gap: 0.9rem;
+  margin-top: 0.85rem;
+  align-items: stretch;
+}
+.base-control-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+.base-control-stack .base-control-card {
+  flex: 1;
+  justify-content: center;
+}
+.base-control-card {
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 0.9rem 1rem;
+  display: flex;
+  flex-direction: column;
+}
+.base-control-card p {
+  margin: 0.35rem 0 0;
+  font-size: 0.86rem;
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+.bc-kicker {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.wall-bp-sub {
+  font-size: 0.82rem;
+  color: var(--ink-2);
+}
+.wall-blueprint-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.95rem;
+  align-items: start;
+}
+.wall-bp-card { min-width: 0; }
+.wall-clips-group { margin: 1.25rem 0 1.35rem; }
+.wall-row-title {
+  margin: 0 0 0.25rem;
+  font-size: 1.02rem;
+  font-weight: 650;
+  color: var(--ink);
+}
+.wall-row-desc {
+  margin: 0 0 0.75rem;
+  font-size: 0.88rem;
+  line-height: 1.48;
+  color: var(--ink-2);
+}
+.wall-clips-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.95rem;
+  align-items: stretch;
+}
+.wall-clips-grid .clip-card {
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+.wall-clips-grid .clip-card h5 {
+  margin: 0.25rem 0 0.35rem;
+  font-size: 0.96rem;
+  font-weight: 650;
+  line-height: 1.3;
+  color: var(--ink);
+}
+
+.arena-more-wrap {
+  display: flex;
+  justify-content: center;
+  margin-top: 1rem;
+}
+.arena-more-wrap .cat-pill {
+  font-weight: 600;
+  padding: 0.45rem 1.15rem;
+}
+
+/* Matchup Build Orders & Early-Pressure Fleet */
+.fleet-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.9rem;
+  margin: 0.25rem 0 0.65rem;
+  align-items: stretch;
+}
+.fleet-card {
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 0.85rem 0.95rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  min-width: 0;
+}
+.fleet-card-accent {
+  border-left: 3px solid var(--accent);
+  background: #FFFDFB;
+}
+.fleet-head {
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+}
+.fleet-title {
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+.fleet-stat {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+.fleet-card p {
+  margin: 0;
+  font-size: 0.84rem;
+  line-height: 1.48;
+  color: var(--ink-2);
+}
+.fleet-card a {
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.fleet-card a:hover { text-decoration: underline; }
+
+.pb-explorer { padding: 1.05rem 1.1rem; }
+.pb-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem 1rem;
+  margin-bottom: 0.95rem;
+}
+.pb-tab-sub {
+  font-size: 0.76rem;
+  font-weight: 500;
+  opacity: 0.82;
+  margin-left: 0.15rem;
+}
+.pb-legend {
+  font-size: 0.79rem;
+  color: var(--ink-2);
+}
+.pb-race-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+.pb-matchup-card {
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  overflow: hidden;
+  min-width: 0;
+}
+.pb-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 0.75rem;
+  padding: 0.65rem 0.95rem;
+  background: #F6F4EC;
+  border-bottom: 1px solid var(--border);
+}
+.pb-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-width: 0;
+}
+.pb-mu-pill {
+  display: inline-block;
+  font-size: 0.76rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: #FAF9F5;
+  background: #2C2B28;
+  padding: 0.16rem 0.52rem;
+  border-radius: 999px;
+}
+.pb-card-head h3 {
+  margin: 0;
+  font-size: 0.98rem;
+  font-weight: 650;
+  color: var(--ink);
+}
+.pb-card-count {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.pb-card-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 0.88fr) minmax(0, 1.12fr);
+  align-items: stretch;
+}
+.pb-macro-pane {
+  padding: 0.9rem 1rem;
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  min-width: 0;
+}
+.pb-cheese-pane {
+  padding: 0.9rem 1rem;
+  background: #FDFCFA;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  min-width: 0;
+}
+.pb-pane-kicker {
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-2);
+}
+.pb-build-title {
+  margin: 0;
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.3;
+}
+.pb-opener-line {
+  font-size: 0.83rem;
+  line-height: 1.48;
+  color: var(--ink);
+  background: #F6F4EC;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.45rem 0.62rem;
+}
+.pb-body-line {
+  margin: 0;
+  font-size: 0.83rem;
+  line-height: 1.48;
+  color: var(--ink-2);
+}
+.pb-label {
+  font-weight: 650;
+  color: var(--ink);
+}
+.pb-cheese-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+.pb-cheese-item {
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 0.62rem 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.32rem;
+  min-width: 0;
+}
+.pb-cheese-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.45rem;
+}
+.pb-cheese-title {
+  font-size: 0.88rem;
+  font-weight: 650;
+  color: var(--ink);
+  line-height: 1.3;
+}
+.pb-badge {
+  display: inline-block;
+  font-size: 0.69rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  padding: 0.1rem 0.44rem;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.pb-badge-pri {
+  background: rgba(196, 99, 62, 0.14);
+  color: #9A4120;
+  border: 1px solid rgba(196, 99, 62, 0.32);
+}
+.pb-badge-sec {
+  background: rgba(74, 107, 130, 0.12);
+  color: #365267;
+  border: 1px solid rgba(74, 107, 130, 0.28);
+}
+.pb-badge-rand {
+  background: rgba(44, 122, 82, 0.12);
+  color: #205E3E;
+  border: 1px solid rgba(44, 122, 82, 0.28);
+}
+.pb-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.28rem 0.35rem;
+}
+.pb-meta-chip {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--ink-2);
+  background: #F6F4EC;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 0.1rem 0.42rem;
+  white-space: nowrap;
+}
+.pb-cheese-steps {
+  font-size: 0.8rem;
+  line-height: 1.44;
+  color: var(--ink);
+  word-break: break-word;
+}
+.pb-cheese-fu {
+  margin: 0;
+  font-size: 0.78rem;
+  line-height: 1.44;
+  color: var(--ink-2);
+}
+
+.rand-mod-wrap { margin-top: 1.35rem; }
+.rand-mod-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.9rem;
+  margin-top: 0.75rem;
+  align-items: stretch;
+}
+.rand-mod-card {
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 0.9rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.42rem;
+  min-width: 0;
+}
+.rand-mod-card-accent {
+  border-left: 3px solid var(--accent);
+  background: #FFFDFB;
+}
+.rand-mod-card h4 {
+  margin: 0;
+  font-size: 0.94rem;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.3;
+}
+.rand-mod-list {
+  margin: 0.15rem 0 0;
+  padding-left: 1.05rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  font-size: 0.83rem;
+  line-height: 1.48;
+  color: var(--ink-2);
+}
+.rand-mod-list li strong { color: var(--ink); }
+.rand-mod-foot {
+  margin: 0.25rem 0 0;
+  font-size: 0.8rem;
+  line-height: 1.44;
+  color: var(--ink-2);
+}
+
+@media (max-width: 1060px) {
+  .wall-blueprint-grid, .wall-clips-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 900px) {
+  .subsys-grid, .charts-pair, .case-grid, .case-split, .mu-two-col, .explain-grid, .hist-pair, .site-curves-grid, .obs-grid, .obs-split-2, .ve-grid, .base-control-grid, .wall-blueprint-grid, .wall-clips-grid, .fleet-grid, .pb-card-grid, .rand-mod-grid { grid-template-columns: minmax(0, 1fr); }
+  .pb-macro-pane { border-right: none; border-bottom: 1px solid var(--border); }
+  .site-curve-card.site-curve-span-2, .obs-card.obs-span-2 { grid-column: auto; }
+  .obs-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 699px) {
+  .pb-explorer { padding: 0.8rem 0.65rem; }
+  .pb-macro-pane, .pb-cheese-pane { padding: 0.75rem 0.72rem; }
+  .pb-tab-sub { display: none; }
+  .still-callout { font-size: 0.66rem; padding: 0.16rem 0.42rem; max-width: 66%; }
+  .visual-explainer-card { padding: 0.85rem; }
+  .interactive-panel { padding: 0.9rem 0.75rem; }
+  .detail-drawer { padding: 0.85rem; }
+  .diagram-stage { padding: 0.5rem 0.35rem; }
+  .metric-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cohort-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .obs-tab { font-size: 0.78rem; padding: 0.36rem 0.58rem; }
+  .obs-leg-note { margin-left: 0; }
+}
+
+
+/* Hero KPI Cards (Tier 1 Metrics) */
+.hero-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.85rem;
+  margin: 1.35rem 0 1.35rem;
+}
+.hero-kpi-card {
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.9rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+.hero-kpi-accent {
+  border-left: 3.5px solid var(--accent);
+  background: #FFFDFB;
+}
+.hero-kpi-lbl {
+  font-size: 0.73rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.055em;
+  color: var(--muted);
+}
+.hero-kpi-val {
+  font-family: var(--serif);
+  font-size: 1.65rem;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+}
+.hero-kpi-sub {
+  font-size: 0.8rem;
+  color: var(--ink-2);
+  line-height: 1.42;
+}
+
+/* 2-Fleet Grid & Reactive Playbooks */
+.fleet-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.95rem;
+  margin-bottom: 1.1rem;
+}
+.reactive-pb-box {
+  margin-top: 1rem;
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--slate);
+  border-radius: 9px;
+  padding: 0.9rem 1rem;
+}
+.reactive-pb-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+  margin-top: 0.55rem;
+}
+.reactive-pb-item {
+  background: #FAF9F5;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 0.68rem 0.8rem;
+}
+.reactive-pb-item h5 {
+  margin: 0 0 0.25rem;
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+.reactive-pb-item p {
+  margin: 0.2rem 0 0;
+  font-size: 0.8rem;
+  line-height: 1.44;
+  color: var(--ink-2);
+}
+
+/* Unit-Tester Summary Cards */
+.ut-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.75rem;
+  margin: 0.75rem 0 1rem;
+}
+.base-control-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.9rem;
+  margin-top: 0.85rem;
+  align-items: stretch;
+}
+
+@media (max-width: 900px) {
+  .hero-kpi-grid, .ut-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fleet-grid-2, .reactive-pb-grid, .base-control-grid-3 { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 480px) {
+  .hero-kpi-grid, .ut-kpi-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+
+  </style>
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="wordmark" href="./index.html">Mothman</a>
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a class="nav-link" href="./index.html">Overview</a><a class="nav-link" href="./index.html#playbooks-section">Playbooks</a><a class="nav-link" href="./index.html#matchups-section">vs. Pros</a><a class="nav-link" href="./index.html#tactics-section">Tactic Tests</a><a class="nav-link" href="./index.html#key-moments-section">Key Moments</a><a class="nav-link active" href="./video-gallery.html">Full Replays</a><a class="nav-link" href="https://github.com/sticklane/mothman-sc2-bot" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+      <button type="button" class="nav-toggle" id="nav-toggle" aria-expanded="false" aria-controls="mobile-drawer">Menu</button>
+    </div>
+    <nav class="mobile-drawer" id="mobile-drawer" aria-label="Mobile navigation">
+      <a class="" href="./index.html">Overview</a><a class="" href="./index.html#playbooks-section">Playbooks</a><a class="" href="./index.html#matchups-section">vs. Pros</a><a class="" href="./index.html#tactics-section">Tactic Tests</a><a class="" href="./index.html#key-moments-section">Key Moments</a><a class="active" href="./video-gallery.html">Full Replays</a><a href="https://github.com/sticklane/mothman-sc2-bot" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
+    </nav>
+  </header>
+
+  <main class="page-wrap">
+
+<header class="masthead wide-col">
+  <p class="eyebrow">3D StarCraft II Replay Library · Wave 28</p>
+  <h1>Full Replays, Key Moments &amp; Tactical Drills</h1>
+  <p class="lead" style="max-width:740px;">
+    Every video on this page is rendered directly from the StarCraft II engine for the redesigned Neuro-Stochastic Mothman bot:
+    4 complete start-to-finish ladder matches, 8 decisive battle clips, 6 base-wall and choke clips, and 115 isolated micro and spellcasting drills.
+  </p>
+</header>
+
+<section class="wide-col" aria-label="Filterable replay library">
+  <div class="gallery-controls">
+    <div class="filter-group">
+      <label for="f-cat">Section</label>
+      <select id="f-cat" class="filter-select">
+        <option value="all">All Recordings (133)</option>
+        <option value="Full Matches">Full Matches (4)</option>
+        <option value="Key Moments">Key Moments (8)</option>
+        <option value="Walls &amp; Chokes">Walls &amp; Chokes (6)</option>
+        <option value="Micro &amp; Spell Drills">Micro &amp; Spell Drills (115)</option>
+      </select>
+    </div>
+    <div class="filter-group">
+      <label for="f-race">Race</label>
+      <select id="f-race" class="filter-select">
+        <option value="all">All Races</option>
+        <option value="Protoss">Protoss</option>
+        <option value="Terran">Terran</option>
+        <option value="Zerg">Zerg</option>
+      </select>
+    </div>
+    <div class="filter-group">
+      <label for="f-out">Outcome</label>
+      <select id="f-out" class="filter-select">
+        <option value="all">All Outcomes</option>
+        <option value="win">Wins &amp; Passes</option>
+        <option value="loss">Losses &amp; Diagnostics</option>
+      </select>
+    </div>
+    <div class="filter-group" style="flex:1 1 220px;">
+      <label for="f-search">Search opponent, unit, or map</label>
+      <input id="f-search" type="search" class="filter-input" placeholder="e.g. FastBC, Corruptor, Immortal, Stim..." />
+    </div>
+  </div>
+
+  <p class="gallery-count" id="gallery-count"></p>
+  <div class="clip-gallery-grid" id="gallery-grid"></div>
+  <div class="show-more-wrap" id="gallery-more-wrap" style="display:none;">
+    <button type="button" class="editorial-btn" id="gallery-more-btn">Show more recordings</button>
+  </div>
+</section>
+
+  </main>
+
+  <footer class="site-footer">
+    <span>Mothman Neuro-Stochastic StarCraft II Bot · Racket CS + C Foreign Interface</span>
+    <span>Updated 2026-12-05 01:15 UTC · <a href="https://github.com/sticklane/mothman-sc2-bot" target="_blank" rel="noopener noreferrer">sticklane/mothman-sc2-bot</a></span>
+  </footer>
+
+  
+<script>
+(function() {
+  // 1. Mobile menu toggle
+  const toggle = document.getElementById('nav-toggle');
+  const drawer = document.getElementById('mobile-drawer');
+  if (toggle && drawer) {
+    toggle.addEventListener('click', function() {
+      const open = drawer.classList.toggle('open');
+      toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+      toggle.textContent = open ? 'Close' : 'Menu';
+    });
+  }
+
+  // 2. Auto-pause other videos when one starts playing
+  document.addEventListener('play', function(e) {
+    if (e.target && e.target.tagName === 'VIDEO') {
+      document.querySelectorAll('video').forEach(function(v) {
+        if (v !== e.target && !v.paused) v.pause();
+      });
+    }
+  }, true);
+
+  // 3. Image Lightbox Modal
+  const imgs = Array.from(document.querySelectorAll('img.clip-img'));
+  if (imgs.length) {
+    const lb = document.createElement('div');
+    lb.className = 'modal-overlay';
+    lb.innerHTML =
+      '<div class="modal-controls">' +
+        '<button class="modal-btn" id="lb-prev">Prev</button>' +
+        '<button class="modal-btn" id="lb-next">Next</button>' +
+        '<a class="modal-btn" id="lb-raw" target="_blank" rel="noopener noreferrer">Open file</a>' +
+        '<button class="modal-btn" id="lb-close">Close</button>' +
+      '</div>' +
+      '<img id="lb-img" alt="" />' +
+      '<div class="modal-caption" id="lb-cap"></div>';
+    document.body.appendChild(lb);
+    const lbImg = document.getElementById('lb-img');
+    const lbCap = document.getElementById('lb-cap');
+    const lbRaw = document.getElementById('lb-raw');
+    let cur = 0;
+    function show(i) {
+      cur = (i + imgs.length) % imgs.length;
+      const src = imgs[cur].getAttribute('data-lightbox-src') || imgs[cur].src;
+      const alt = imgs[cur].getAttribute('data-lightbox-alt') || imgs[cur].alt || '';
+      lbImg.src = src;
+      lbImg.alt = alt;
+      lbRaw.href = src;
+      lbCap.textContent = (cur + 1) + ' of ' + imgs.length + (alt ? ' · ' + alt : '');
+      lb.classList.add('open');
+    }
+    function closeLb() { lb.classList.remove('open'); }
+    imgs.forEach(function(im, idx) { im.addEventListener('click', function() { show(idx); }); });
+    document.getElementById('lb-prev').addEventListener('click', function(e) { e.stopPropagation(); show(cur - 1); });
+    document.getElementById('lb-next').addEventListener('click', function(e) { e.stopPropagation(); show(cur + 1); });
+    document.getElementById('lb-close').addEventListener('click', function(e) { e.stopPropagation(); closeLb(); });
+    lb.addEventListener('click', function(e) { if (e.target === lb) closeLb(); });
+    document.addEventListener('keydown', function(e) {
+      if (!lb.classList.contains('open')) return;
+      if (e.key === 'Escape') closeLb();
+      else if (e.key === 'ArrowRight') show(cur + 1);
+      else if (e.key === 'ArrowLeft') show(cur - 1);
+    });
+  }
+
+  // 4. Video Theater Modal (delegated for both report videos and dynamic gallery cards)
+  const vm = document.createElement('div');
+  vm.className = 'modal-overlay';
+  vm.innerHTML =
+    '<div class="modal-controls">' +
+      '<a class="modal-btn" id="vm-raw" target="_blank" rel="noopener noreferrer">Download MP4</a>' +
+      '<button class="modal-btn" id="vm-close">Close</button>' +
+    '</div>' +
+    '<video id="vm-video" controls playsinline webkit-playsinline preload="metadata"></video>' +
+    '<div class="modal-caption" id="vm-cap"></div>';
+  document.body.appendChild(vm);
+  const vmVideo = document.getElementById('vm-video');
+  const vmCap = document.getElementById('vm-cap');
+  const vmRaw = document.getElementById('vm-raw');
+  function closeVm() {
+    vmVideo.pause();
+    vmVideo.innerHTML = '';
+    vmVideo.removeAttribute('src');
+    vmVideo.load();
+    vm.classList.remove('open');
+  }
+  document.addEventListener('click', function(e) {
+    const btn = e.target.closest('.video-theater-btn');
+    if (!btn) return;
+    const src = btn.getAttribute('data-video-src') || '';
+    const poster = btn.getAttribute('data-video-poster') || '';
+    const title = btn.getAttribute('data-video-title') || '';
+    if (!src) return;
+    document.querySelectorAll('video').forEach(function(v) { if (!v.paused) v.pause(); });
+    vmVideo.innerHTML = '';
+    const sourceEl = document.createElement('source');
+    sourceEl.src = src;
+    sourceEl.type = 'video/mp4';
+    vmVideo.appendChild(sourceEl);
+    if (poster) vmVideo.poster = poster; else vmVideo.removeAttribute('poster');
+    vmVideo.load();
+    vmRaw.href = src;
+    vmCap.textContent = title;
+    vm.classList.add('open');
+    vmVideo.play().catch(function() {});
+  });
+  document.getElementById('vm-close').addEventListener('click', function(e) { e.stopPropagation(); closeVm(); });
+  vm.addEventListener('click', function(e) { if (e.target === vm) closeVm(); });
+  document.addEventListener('keydown', function(e) {
+    if (vm.classList.contains('open') && e.key === 'Escape') closeVm();
+  });
+
+  // 5. Open ancestor <details> when jumping to an in-page hash anchor
+  function openDetailsForHash(hash) {
+    if (!hash || hash.length < 2) return;
+    const el = document.getElementById(decodeURIComponent(hash.slice(1)));
+    if (!el) return;
+    let p = el.parentElement;
+    while (p) {
+      if (p.tagName === 'DETAILS') p.open = true;
+      p = p.parentElement;
+    }
+  }
+  window.addEventListener('hashchange', function() { openDetailsForHash(window.location.hash); });
+  if (window.location.hash) openDetailsForHash(window.location.hash);
+  document.addEventListener('click', function(e) {
+    const a = e.target.closest('a[href^="#"]');
+    if (a) openDetailsForHash(a.getAttribute('href'));
+  });
+})();
+</script>
+
+
+  
+<script>
+(function() {
+  const ITEMS = [{"release":"Wave 28","category":"Full Matches","race":"Zerg","outcome":"win","result_label":"Win \u00b7 13:06","title":"Mothman-Z2 vs. FastBC (ZvT \u00b7 Full 13:06 Match)","subtitle":"Complete 5-base Zerg macro win on Torches (81 peak Drones, 2.01\u00d7 mining) countering mass Battlecruisers with 29 Corruptors, 32 Hydralisks, and +3/+2 upgrades.","src":"./media/full_01_5173924_Mothman_Z2_vs_FastBC.mp4","poster":"./media/full_01_5173924_Mothman_Z2_vs_FastBC.jpg","download_url":"./media/full_01_5173924_Mothman_Z2_vs_FastBC.mp4","search":"mothman-z2 vs. fastbc (zvt \u00b7 full 13:06 match) complete 5-base zerg macro win on torches (81 peak drones, 2.01\u00d7 mining) countering mass battlecruisers with 29 corruptors, 32 hydralisks, and +3/+2 upgrades. mothman-z2 fastbc zvt torches aie full match"},{"release":"Wave 28","category":"Full Matches","race":"Terran","outcome":"win","result_label":"Win \u00b7 15:28","title":"Mothman-T2 vs. Carcara (TvZ \u00b7 Full 15:28 Match)","subtitle":"Complete Terran Reaper Fast Expand into 1-1-1 Bio-Tank macro victory on Torches (5:03 Stimpack, 16 Siege Tanks, 3.20\u00d7 minerals collected).","src":"./media/full_02_5172716_Mothman_T2_vs_Carcara.mp4","poster":"./media/full_02_5172716_Mothman_T2_vs_Carcara.jpg","download_url":"./media/full_02_5172716_Mothman_T2_vs_Carcara.mp4","search":"mothman-t2 vs. carcara (tvz \u00b7 full 15:28 match) complete terran reaper fast expand into 1-1-1 bio-tank macro victory on torches (5:03 stimpack, 16 siege tanks, 3.20\u00d7 minerals collected). mothman-t2 carcara tvz torches aie full match"},{"release":"Wave 28","category":"Full Matches","race":"Protoss","outcome":"win","result_label":"Win \u00b7 14:41","title":"Mothman-P2 vs. Kazham (PvZ \u00b7 Full 14:41 Match)","subtitle":"Complete Protoss 19-Nexus macro win on Pylon scaling cleanly to 12 Gateways, 11 Immortals, and 50 Charge Zealots (9,175 peak army value).","src":"./media/full_03_5172445_Mothman_P2_vs_Kazham.mp4","poster":"./media/full_03_5172445_Mothman_P2_vs_Kazham.jpg","download_url":"./media/full_03_5172445_Mothman_P2_vs_Kazham.mp4","search":"mothman-p2 vs. kazham (pvz \u00b7 full 14:41 match) complete protoss 19-nexus macro win on pylon scaling cleanly to 12 gateways, 11 immortals, and 50 charge zealots (9,175 peak army value). mothman-p2 kazham pvz pylon aie full match"},{"release":"Wave 28","category":"Full Matches","race":"Protoss","outcome":"win","result_label":"Win \u00b7 12:42","title":"Mothman-PC vs. monsterbot (PvZ \u00b7 Full 12:42 Match)","subtitle":"Complete Protoss early-pressure opening into multi-base Immortal-Zealot-Adept follow-through on Pylon (8.23\u00d7 trade, 2.36\u00d7 mining).","src":"./media/full_04_5173527_Mothman_PC_vs_monsterbot.mp4","poster":"./media/full_04_5173527_Mothman_PC_vs_monsterbot.jpg","download_url":"./media/full_04_5173527_Mothman_PC_vs_monsterbot.mp4","search":"mothman-pc vs. monsterbot (pvz \u00b7 full 12:42 match) complete protoss early-pressure opening into multi-base immortal-zealot-adept follow-through on pylon (8.23\u00d7 trade, 2.36\u00d7 mining). mothman-pc monsterbot pvz pylon aie full match"},{"release":"Wave 28","category":"Key Moments","race":"Zerg","outcome":"win","result_label":"Win \u00b7 2.59\u00d7 trade","title":"Mothman-Z2 vs. FastBC (ZvT \u00b7 2.59\u00d7 trade)","subtitle":"29 Corruptors and 32 Hydralisks focus-fire down all 9 enemy Battlecruisers on Torches to close out a 13:06 win at 2.01\u00d7 minerals collected.","src":"./media/km_01_5173924_Z2_vs_FastBC.mp4","poster":"./media/km_01_5173924_Z2_vs_FastBC.jpg","download_url":"./media/km_01_5173924_Z2_vs_FastBC.mp4","search":"mothman-z2 vs. fastbc (zvt \u00b7 2.59\u00d7 trade) 29 corruptors and 32 hydralisks focus-fire down all 9 enemy battlecruisers on torches to close out a 13:06 win at 2.01\u00d7 minerals collected. mothman-z2 fastbc zvt torches aie key moment"},{"release":"Wave 28","category":"Key Moments","race":"Terran","outcome":"win","result_label":"Win \u00b7 3.06\u00d7 trade","title":"Mothman-T2 vs. Carcara (TvZ \u00b7 3.06\u00d7 trade)","subtitle":"5:03 Stimpack completion powers 51 Marines, 16 Siege Tanks, and 11 Marauders across Torches to crush Roach-Hydra-Zergling at 3.20\u00d7 mining.","src":"./media/km_02_5172716_T2_vs_Carcara.mp4","poster":"./media/km_02_5172716_T2_vs_Carcara.jpg","download_url":"./media/km_02_5172716_T2_vs_Carcara.mp4","search":"mothman-t2 vs. carcara (tvz \u00b7 3.06\u00d7 trade) 5:03 stimpack completion powers 51 marines, 16 siege tanks, and 11 marauders across torches to crush roach-hydra-zergling at 3.20\u00d7 mining. mothman-t2 carcara tvz torches aie key moment"},{"release":"Wave 28","category":"Key Moments","race":"Terran","outcome":"win","result_label":"Win \u00b7 7.42\u00d7 trade","title":"Mothman-T2 vs. monsterbot (TvZ \u00b7 7.42\u00d7 trade)","subtitle":"11 sieged Siege Tanks, 9 Medivacs, and 58 Stim Marines vaporize mass Zergling waves on Incorporeal without losing the tank line.","src":"./media/km_03_5173476_T2_vs_monsterbot.mp4","poster":"./media/km_03_5173476_T2_vs_monsterbot.jpg","download_url":"./media/km_03_5173476_T2_vs_monsterbot.mp4","search":"mothman-t2 vs. monsterbot (tvz \u00b7 7.42\u00d7 trade) 11 sieged siege tanks, 9 medivacs, and 58 stim marines vaporize mass zergling waves on incorporeal without losing the tank line. mothman-t2 monsterbot tvz incorporeal aie key moment"},{"release":"Wave 28","category":"Key Moments","race":"Protoss","outcome":"win","result_label":"Win \u00b7 2.76\u00d7 trade","title":"Mothman-P2 vs. Kazham (PvZ \u00b7 2.76\u00d7 trade)","subtitle":"12-Gateway production with 11 Immortals and 50 Charge Zealots punches straight through Roach-Hydra-Zergling on Pylon.","src":"./media/km_04_5172445_P2_vs_Kazham.mp4","poster":"./media/km_04_5172445_P2_vs_Kazham.jpg","download_url":"./media/km_04_5172445_P2_vs_Kazham.mp4","search":"mothman-p2 vs. kazham (pvz \u00b7 2.76\u00d7 trade) 12-gateway production with 11 immortals and 50 charge zealots punches straight through roach-hydra-zergling on pylon. mothman-p2 kazham pvz pylon aie key moment"},{"release":"Wave 28","category":"Key Moments","race":"Protoss","outcome":"win","result_label":"Win \u00b7 3.47\u00d7 trade","title":"Mothman-X2 (Protoss) vs. capable_of_repetition (PvT \u00b7 3.47\u00d7 trade)","subtitle":"13 Immortals, 6 Void Rays, 20 Stalkers, and 16 Zealots roll over Terran Marine-Marauder-Hellion on Persephone at 10,925 peak army value.","src":"./media/km_05_5172456_X2_vs_capable_of_repetition.mp4","poster":"./media/km_05_5172456_X2_vs_capable_of_repetition.jpg","download_url":"./media/km_05_5172456_X2_vs_capable_of_repetition.mp4","search":"mothman-x2 (protoss) vs. capable_of_repetition (pvt \u00b7 3.47\u00d7 trade) 13 immortals, 6 void rays, 20 stalkers, and 16 zealots roll over terran marine-marauder-hellion on persephone at 10,925 peak army value. mothman-x2 capable_of_repetition pvt persephone aie key moment"},{"release":"Wave 28","category":"Key Moments","race":"Zerg","outcome":"win","result_label":"Win \u00b7 3.36\u00d7 trade","title":"Mothman-ZC vs. Legacy Mothman-X (ZvT \u00b7 3.36\u00d7 trade)","subtitle":"Early Zergling-Roach-Queen pressure breaks the frozen legacy Loop 98 Terran control bot on Magannatha in 10:34.","src":"./media/km_06_5172791_ZC_vs_Mothman_X.mp4","poster":"./media/km_06_5172791_ZC_vs_Mothman_X.jpg","download_url":"./media/km_06_5172791_ZC_vs_Mothman_X.mp4","search":"mothman-zc vs. legacy mothman-x (zvt \u00b7 3.36\u00d7 trade) early zergling-roach-queen pressure breaks the frozen legacy loop 98 terran control bot on magannatha in 10:34. mothman-zc mothman-x zvt magannatha aie key moment"},{"release":"Wave 28","category":"Key Moments","race":"Protoss","outcome":"win","result_label":"Win \u00b7 1.89\u00d7 trade","title":"Mothman-XC (Protoss) vs. Legacy Mothman-P (PvP \u00b7 1.89\u00d7 trade)","subtitle":"Protoss transitions cleanly from opening pressure into 6 Immortals, 3 Tempests, and 24 Stalkers to out-mine and defeat legacy Mothman-P.","src":"./media/km_07_5173242_XC_vs_Mothman_P.mp4","poster":"./media/km_07_5173242_XC_vs_Mothman_P.jpg","download_url":"./media/km_07_5173242_XC_vs_Mothman_P.mp4","search":"mothman-xc (protoss) vs. legacy mothman-p (pvp \u00b7 1.89\u00d7 trade) protoss transitions cleanly from opening pressure into 6 immortals, 3 tempests, and 24 stalkers to out-mine and defeat legacy mothman-p. mothman-xc mothman-p pvp pylon aie key moment"},{"release":"Wave 28","category":"Key Moments","race":"Zerg","outcome":"win","result_label":"Win \u00b7 14.20\u00d7 trade","title":"Mothman-ZC vs. Legacy Mothman-Z (ZvZ \u00b7 14.20\u00d7 trade)","subtitle":"13/12 Speedling flood overwhelms legacy Mothman-Z's natural Hatchery on Pylon in 6:35 at 14.20\u00d7 combat trade.","src":"./media/km_08_5173506_ZC_vs_Mothman_Z.mp4","poster":"./media/km_08_5173506_ZC_vs_Mothman_Z.jpg","download_url":"./media/km_08_5173506_ZC_vs_Mothman_Z.mp4","search":"mothman-zc vs. legacy mothman-z (zvz \u00b7 14.20\u00d7 trade) 13/12 speedling flood overwhelms legacy mothman-z's natural hatchery on pylon in 6:35 at 14.20\u00d7 combat trade. mothman-zc mothman-z zvz pylon aie key moment"},{"release":"Wave 28","category":"Walls & Chokes","race":"Terran","outcome":"win","result_label":"Win \u00b7 Wall / Choke","title":"TvZ Natural Bunker & Double-Depot Wall Hold","subtitle":"Mothman-T2 seals its natural choke at 2:13 with a 0.16-tile Bunker, Barracks, and double Supply Depot wall, then guns down Kazham's nine-Roach timing push outside the choke.","src":"./media/w26_wall_01_5172433_T2_vs_Kazham.mp4","poster":"./media/w26_wall_01_5172433_T2_vs_Kazham.jpg","download_url":"./media/w26_wall_01_5172433_T2_vs_Kazham.mp4","search":"tvz natural bunker & double-depot wall hold mothman-t2 seals its natural choke at 2:13 with a 0.16-tile bunker, barracks, and double supply depot wall, then guns down kazham's nine-roach timing push outside the choke. mothman-t2 kazham tvz wall choke"},{"release":"Wave 28","category":"Walls & Chokes","race":"Protoss","outcome":"win","result_label":"Win \u00b7 Wall / Choke","title":"PvZ 3-Gate & Cyber Core Natural Choke Wall","subtitle":"Mothman-P2 seals its natural choke to a 0.61-tile doorway with three Gateways, a Cybernetics Core, and a Pylon, warps in the Natural Nexus behind the wall, and steps Stalkers and Immortals out through the gap.","src":"./media/w26_wall_02_5172445_P2_vs_Kazham.mp4","poster":"./media/w26_wall_02_5172445_P2_vs_Kazham.jpg","download_url":"./media/w26_wall_02_5172445_P2_vs_Kazham.mp4","search":"pvz 3-gate & cyber core natural choke wall mothman-p2 seals its natural choke to a 0.61-tile doorway with three gateways, a cybernetics core, and a pylon, warps in the natural nexus behind the wall, and steps stalkers and immortals out through the gap. mothman-p2 kazham pvz wall choke"},{"release":"Wave 28","category":"Walls & Chokes","race":"Zerg","outcome":"win","result_label":"Win \u00b7 Wall / Choke","title":"ZvZ Roach Warren & Spine Crawler Choke Hold","subtitle":"Mothman-Z2 narrows its natural entrance to a 0.50-tile gap at 3:41 with a Roach Warren and Spine Crawler and stops ten enemy Zerglings at the doorway before a winning counter-push.","src":"./media/w26_wall_03_5173566_Z2_vs_LucidZJS.mp4","poster":"./media/w26_wall_03_5173566_Z2_vs_LucidZJS.jpg","download_url":"./media/w26_wall_03_5173566_Z2_vs_LucidZJS.mp4","search":"zvz roach warren & spine crawler choke hold mothman-z2 narrows its natural entrance to a 0.50-tile gap at 3:41 with a roach warren and spine crawler and stops ten enemy zerglings at the doorway before a winning counter-push. mothman-z2 lucidzjs zvz wall choke"},{"release":"Wave 28","category":"Walls & Chokes","race":"Protoss","outcome":"win","result_label":"Win \u00b7 Wall / Choke","title":"Cracking a Sealed Terran Main-Ramp Wall","subtitle":"LucidTJSTest seals its high-ground ramp with two Supply Depots and a Barracks (0.0-tile gap). Mothman-PC focuses down both Depots at 5:15 and pours into the main to win in 7:24.","src":"./media/w26_wall_04_5173522_PC_vs_LucidTJSTest.mp4","poster":"./media/w26_wall_04_5173522_PC_vs_LucidTJSTest.jpg","download_url":"./media/w26_wall_04_5173522_PC_vs_LucidTJSTest.mp4","search":"cracking a sealed terran main-ramp wall lucidtjstest seals its high-ground ramp with two supply depots and a barracks (0.0-tile gap). mothman-pc focuses down both depots at 5:15 and pours into the main to win in 7:24. mothman-pc lucidtjstest pvt wall choke"},{"release":"Wave 28","category":"Walls & Chokes","race":"Zerg","outcome":"win","result_label":"Win \u00b7 Wall / Choke","title":"Busting Double-Walled Terran Depots & SCV Line","subtitle":"Michelle5 walls both its main ramp and natural choke to 0.24 tiles with Supply Depots and Barracks. Mothman-ZC breaches the Depot line and eliminates over fifty SCVs to close the game in 7:47.","src":"./media/w26_wall_05_5173508_ZC_vs_Michelle5.mp4","poster":"./media/w26_wall_05_5173508_ZC_vs_Michelle5.jpg","download_url":"./media/w26_wall_05_5173508_ZC_vs_Michelle5.mp4","search":"busting double-walled terran depots & scv line michelle5 walls both its main ramp and natural choke to 0.24 tiles with supply depots and barracks. mothman-zc breaches the depot line and eliminates over fifty scvs to close the game in 7:47. mothman-zc michelle5 zvt wall choke"},{"release":"Wave 28","category":"Walls & Chokes","race":"Protoss","outcome":"win","result_label":"Win \u00b7 Wall / Choke","title":"Punishing an Unwalled Natural & Ramp","subtitle":"Bastok expands without sealing either its main ramp or natural choke. Mothman-PC marches Charge Zealots straight through the open natural at 5:30 and eliminates over forty SCVs and Marines.","src":"./media/w26_wall_06_5173526_PC_vs_Bastok.mp4","poster":"./media/w26_wall_06_5173526_PC_vs_Bastok.jpg","download_url":"./media/w26_wall_06_5173526_PC_vs_Bastok.mp4","search":"punishing an unwalled natural & ramp bastok expands without sealing either its main ramp or natural choke. mothman-pc marches charge zealots straight through the open natural at 5:30 and eliminates over forty scvs and marines. mothman-pc bastok pvt wall choke"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"win","result_label":"Win \u00b7 99.00\u00d7 trade","title":"Hellion Hellbat Morph vs. Ling Bane","subtitle":"Ability-Mastery TvZ (Hellion \u2192 Hellbat Morph): Armory + 6 Smart-Servos Blue-Flame Hellions + 2 Medivacs morphing to Hellbats vs 24 Speedlings","src":"./media/w27_drill_sc2-ab-t04-hellion-hellbat-morph-vs-ling-bane.mp4","poster":"./media/w27_drill_sc2-ab-t04-hellion-hellbat-morph-vs-ling-bane.jpg","download_url":"./media/w27_drill_sc2-ab-t04-hellion-hellbat-morph-vs-ling-bane.mp4","search":"sc2-ab-t04-hellion-hellbat-morph-vs-ling-bane hellion hellbat morph vs. ling bane ability-mastery tvz (hellion \u2192 hellbat morph): armory + 6 smart-servos blue-flame hellions + 2 medivacs morphing to hellbats vs 24 speedlings ability mastery \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"win","result_label":"Pass \u00b7 99.00\u00d7 trade","title":"Oracle Stasis Mineral Harass","subtitle":"Stasis Ward Harass (PvT): 2 Oracles + 4 Stalkers planting Stasis Ward in enemy active CC mineral line & picking off 12 mining SCVs + 6 Marines","src":"./media/w27_drill_sc2-sta-s01-pvt-oracle-stasis-mineral-harass.mp4","poster":"./media/w27_drill_sc2-sta-s01-pvt-oracle-stasis-mineral-harass.jpg","download_url":"./media/w27_drill_sc2-sta-s01-pvt-oracle-stasis-mineral-harass.mp4","search":"sc2-sta-s01-pvt-oracle-stasis-mineral-harass oracle stasis mineral harass stasis ward harass (pvt): 2 oracles + 4 stalkers planting stasis ward in enemy active cc mineral line & picking off 12 mining scvs + 6 marines oracle stasis traps \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"win","result_label":"Win \u00b7 8.88\u00d7 trade","title":"14 Blink Stalkers Forward Snipe 3 Liberators","subtitle":"Stalker Blink-Forward Snipe (PvT): 14 Blink Stalkers blinking past Liberator zones to snipe 3 Sieged Liberators + 2 Medivacs + 8 Marines","src":"./media/w27_drill_sc2-blk-b08-pvt-14-blink-stalkers-forward-snipe-3-liberators.mp4","poster":"./media/w27_drill_sc2-blk-b08-pvt-14-blink-stalkers-forward-snipe-3-liberators.jpg","download_url":"./media/w27_drill_sc2-blk-b08-pvt-14-blink-stalkers-forward-snipe-3-liberators.mp4","search":"sc2-blk-b08-pvt-14-blink-stalkers-forward-snipe-3-liberators 14 blink stalkers forward snipe 3 liberators stalker blink-forward snipe (pvt): 14 blink stalkers blinking past liberator zones to snipe 3 sieged liberators + 2 medivacs + 8 marines stalker blink \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"win","result_label":"Win \u00b7 6.25\u00d7 trade","title":"Orbital Scanner Sweep vs. Cloaked DTs","subtitle":"Ability-Mastery TvP (Orbital Scanner Sweep vs DTs): 1 Orbital Command (100 energy) + 12 Stim Marines + 6 SCVs scanning and wiping 4 Dark Templars","src":"./media/w27_drill_sc2-ab-t10-orbital-scanner-sweep-vs-cloaked-dts.mp4","poster":"./media/w27_drill_sc2-ab-t10-orbital-scanner-sweep-vs-cloaked-dts.jpg","download_url":"./media/w27_drill_sc2-ab-t10-orbital-scanner-sweep-vs-cloaked-dts.mp4","search":"sc2-ab-t10-orbital-scanner-sweep-vs-cloaked-dts orbital scanner sweep vs. cloaked dts ability-mastery tvp (orbital scanner sweep vs dts): 1 orbital command (100 energy) + 12 stim marines + 6 scvs scanning and wiping 4 dark templars ability mastery \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"win","result_label":"Win \u00b7 4.42\u00d7 trade","title":"Void Ray Prismatic Alignment vs. Armored","subtitle":"Ability-Mastery PvZ (Void Ray Prismatic Alignment): 5 Speed Void Rays activating Prismatic Alignment vs 7 Corruptors + 6 Roaches","src":"./media/w27_drill_sc2-ab-p06-voidray-prismatic-alignment-vs-armored.mp4","poster":"./media/w27_drill_sc2-ab-p06-voidray-prismatic-alignment-vs-armored.jpg","download_url":"./media/w27_drill_sc2-ab-p06-voidray-prismatic-alignment-vs-armored.mp4","search":"sc2-ab-p06-voidray-prismatic-alignment-vs-armored void ray prismatic alignment vs. armored ability-mastery pvz (void ray prismatic alignment): 5 speed void rays activating prismatic alignment vs 7 corruptors + 6 roaches ability mastery \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"win","result_label":"Win \u00b7 2.60\u00d7 trade","title":"Roach Burrow Heal vs. Stalker Immortal","subtitle":"12 Tunneling-Claws Speed Roaches + 2 Ravagers vs 6 Blink Stalkers + 2 Immortals (no detector \u00b7 tests low-HP burrow-heal micro)","src":"./media/w27_drill_sc2-real-z09-roach-burrow-heal-vs-stalker-immortal.mp4","poster":"./media/w27_drill_sc2-real-z09-roach-burrow-heal-vs-stalker-immortal.jpg","download_url":"./media/w27_drill_sc2-real-z09-roach-burrow-heal-vs-stalker-immortal.mp4","search":"sc2-real-z09-roach-burrow-heal-vs-stalker-immortal roach burrow heal vs. stalker immortal 12 tunneling-claws speed roaches + 2 ravagers vs 6 blink stalkers + 2 immortals (no detector \u00b7 tests low-hp burrow-heal micro) burrow & ambush \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"win","result_label":"Win \u00b7 2.39\u00d7 trade","title":"Roach Ravager vs. Tank Bio","subtitle":"Real SC2: 6 Roaches + 3 Ravagers vs 8 Marines + 2 Siege Tanks (Corrosive Bile + ground push)","src":"./media/w27_drill_sc2-real-z02-roach-ravager-vs-tank-bio.mp4","poster":"./media/w27_drill_sc2-real-z02-roach-ravager-vs-tank-bio.jpg","download_url":"./media/w27_drill_sc2-real-z02-roach-ravager-vs-tank-bio.mp4","search":"sc2-real-z02-roach-ravager-vs-tank-bio roach ravager vs. tank bio real sc2: 6 roaches + 3 ravagers vs 8 marines + 2 siege tanks (corrosive bile + ground push) kiting & firing arcs \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"win","result_label":"Pass \u00b7 2.25\u00d7 trade","title":"Dual Liberator Deadspace Harass","subtitle":"2 Liberators + 8 Stim/CombatShield Marines + 1 Medivac hitting Zerg main mineral line (16 Drones, 2 Queens, 4 Hydralisks, 1 Spore Crawler) with dead-space Defender Mode + synchronized bio flank","src":"./media/w27_drill_sc2-lib-m01-tvz-dual-liberator-deadspace-harass.mp4","poster":"./media/w27_drill_sc2-lib-m01-tvz-dual-liberator-deadspace-harass.jpg","download_url":"./media/w27_drill_sc2-lib-m01-tvz-dual-liberator-deadspace-harass.mp4","search":"sc2-lib-m01-tvz-dual-liberator-deadspace-harass dual liberator deadspace harass 2 liberators + 8 stim/combatshield marines + 1 medivac hitting zerg main mineral line (16 drones, 2 queens, 4 hydralisks, 1 spore crawler) with dead-space defender mode + synchronized bio flank mineral-line raids \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"win","result_label":"Win \u00b7 1.75\u00d7 trade","title":"Viper Blinding Cloud vs. Tank Bio","subtitle":"Ability-Mastery ZvT (Viper Blinding Cloud Isolated): 3 Vipers (120 energy) + 10 Roaches + 16 Speedlings blinding 4 Sieged Tanks + 12 Stim Marines","src":"./media/w27_drill_sc2-ab-z03-viper-blinding-cloud-vs-tank-bio.mp4","poster":"./media/w27_drill_sc2-ab-z03-viper-blinding-cloud-vs-tank-bio.jpg","download_url":"./media/w27_drill_sc2-ab-z03-viper-blinding-cloud-vs-tank-bio.mp4","search":"sc2-ab-z03-viper-blinding-cloud-vs-tank-bio viper blinding cloud vs. tank bio ability-mastery zvt (viper blinding cloud isolated): 3 vipers (120 energy) + 10 roaches + 16 speedlings blinding 4 sieged tanks + 12 stim marines ability mastery \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"win","result_label":"Win \u00b7 1.52\u00d7 trade","title":"Disruptor Blink Prism vs. Bio Liberator Viking","subtitle":"2 Disruptors + 8 Blink Stalkers + 1 Warp Prism vs 12 Stim Marines + 4 Marauders + 2 Liberators + 2 Vikings","src":"./media/w27_drill_sc2-real-p09-disruptor-blink-prism-vs-bio-liberator-viking.mp4","poster":"./media/w27_drill_sc2-real-p09-disruptor-blink-prism-vs-bio-liberator-viking.jpg","download_url":"./media/w27_drill_sc2-real-p09-disruptor-blink-prism-vs-bio-liberator-viking.mp4","search":"sc2-real-p09-disruptor-blink-prism-vs-bio-liberator-viking disruptor blink prism vs. bio liberator viking 2 disruptors + 8 blink stalkers + 1 warp prism vs 12 stim marines + 4 marauders + 2 liberators + 2 vikings spellcasters \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"win","result_label":"Win \u00b7 1.45\u00d7 trade","title":"Roach Ravager Bile Concave","subtitle":"12 Speed Roaches + 4 Ravagers mirror testing concave arc width, Corrosive Bile targeting, and dodge micro","src":"./media/w27_drill_sc2-zvz-m02-roach-ravager-bile-concave.mp4","poster":"./media/w27_drill_sc2-zvz-m02-roach-ravager-bile-concave.jpg","download_url":"./media/w27_drill_sc2-zvz-m02-roach-ravager-bile-concave.mp4","search":"sc2-zvz-m02-roach-ravager-bile-concave roach ravager bile concave 12 speed roaches + 4 ravagers mirror testing concave arc width, corrosive bile targeting, and dodge micro kiting & firing arcs \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"win","result_label":"Win \u00b7 1.40\u00d7 trade","title":"Hydras Viper Interceptor Burn","subtitle":"24 Speed/Range Hydralisks + 2 Vipers vs 5 Carriers + 2 Archons + 2 PsiStorm High Templar committing strictly to Interceptor burn + Parasitic Bomb","src":"./media/w27_drill_sc2-car-b01-zvp-hydras-viper-interceptor-burn.mp4","poster":"./media/w27_drill_sc2-car-b01-zvp-hydras-viper-interceptor-burn.jpg","download_url":"./media/w27_drill_sc2-car-b01-zvp-hydras-viper-interceptor-burn.mp4","search":"sc2-car-b01-zvp-hydras-viper-interceptor-burn hydras viper interceptor burn 24 speed/range hydralisks + 2 vipers vs 5 carriers + 2 archons + 2 psistorm high templar committing strictly to interceptor burn + parasitic bomb air-to-air fights \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"win","result_label":"Win \u00b7 1.37\u00d7 trade","title":"Glaive Adept Kite vs. Ling Bane","subtitle":"Glaive Adept Stutter-Kite (PvZ): 10 Resonating-Glaives Adepts + 2 Sentries shredding 24 Speedlings + 8 Speed Banelings","src":"./media/w27_drill_sc2-kit-k05-pvz-glaive-adept-kite-vs-ling-bane.mp4","poster":"./media/w27_drill_sc2-kit-k05-pvz-glaive-adept-kite-vs-ling-bane.jpg","download_url":"./media/w27_drill_sc2-kit-k05-pvz-glaive-adept-kite-vs-ling-bane.mp4","search":"sc2-kit-k05-pvz-glaive-adept-kite-vs-ling-bane glaive adept kite vs. ling bane glaive adept stutter-kite (pvz): 10 resonating-glaives adepts + 2 sentries shredding 24 speedlings + 8 speed banelings kiting & firing arcs \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"win","result_label":"Win \u00b7 1.25\u00d7 trade","title":"BC Yamato Jump vs. Tempest Void Ray","subtitle":"Yamato + Tactical Jump (TvP): 3 Battlecruisers + 4 Vikings jumping on top of 4 Tempests + 4 Void Rays over cliff chasm","src":"./media/w27_drill_sc2-yam-y01-tvp-bc-yamato-jump-vs-tempest-voidray.mp4","poster":"./media/w27_drill_sc2-yam-y01-tvp-bc-yamato-jump-vs-tempest-voidray.jpg","download_url":"./media/w27_drill_sc2-yam-y01-tvp-bc-yamato-jump-vs-tempest-voidray.mp4","search":"sc2-yam-y01-tvp-bc-yamato-jump-vs-tempest-voidray bc yamato jump vs. tempest void ray yamato + tactical jump (tvp): 3 battlecruisers + 4 vikings jumping on top of 4 tempests + 4 void rays over cliff chasm battlecruiser yamato & jump \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"win","result_label":"Win \u00b7 1.14\u00d7 trade","title":"Widowmine Hellbat Cyclone vs. Ling Bane","subtitle":"2 Burrowed + 2 Unburrowed Widow Mines (DrillingClaws) + 6 Hellbats + 2 Cyclones + 6 Marines vs 24 Speedlings + 8 Speed Banelings","src":"./media/w27_drill_sc2-real-t09-widowmine-hellbat-cyclone-vs-ling-bane.mp4","poster":"./media/w27_drill_sc2-real-t09-widowmine-hellbat-cyclone-vs-ling-bane.jpg","download_url":"./media/w27_drill_sc2-real-t09-widowmine-hellbat-cyclone-vs-ling-bane.mp4","search":"sc2-real-t09-widowmine-hellbat-cyclone-vs-ling-bane widowmine hellbat cyclone vs. ling bane 2 burrowed + 2 unburrowed widow mines (drillingclaws) + 6 hellbats + 2 cyclones + 6 marines vs 24 speedlings + 8 speed banelings burrow & ambush \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"win","result_label":"Win \u00b7 1.10\u00d7 trade","title":"Raven Anti-Armor Missile vs. Roach Ultra","subtitle":"Ability-Mastery TvZ (Raven Anti-Armor Missile Isolated): 2 Ravens (without Interference Matrix) + 16 Stim Marines + 4 Marauders casting Anti-Armor Missile onto 12 Roaches + 2 Chitinous Ultralisks","src":"./media/w27_drill_sc2-ab-t07-raven-anti-armor-missile-vs-roach-ultra.mp4","poster":"./media/w27_drill_sc2-ab-t07-raven-anti-armor-missile-vs-roach-ultra.jpg","download_url":"./media/w27_drill_sc2-ab-t07-raven-anti-armor-missile-vs-roach-ultra.mp4","search":"sc2-ab-t07-raven-anti-armor-missile-vs-roach-ultra raven anti-armor missile vs. roach ultra ability-mastery tvz (raven anti-armor missile isolated): 2 ravens (without interference matrix) + 16 stim marines + 4 marauders casting anti-armor missile onto 12 roaches + 2 chitinous ultralisks ability mastery \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"win","result_label":"Pass \u00b7 99.00\u00d7 trade","title":"Glaive Adept Runby Drones","subtitle":"Worker-Runby PvZ (Glaive Adepts): 4 Resonating-Glaives Adepts shading onto 16 mining Drones + 1 Queen + 6 Zerglings","src":"./media/w27_drill_sc2-runby-ro07-pvz-glaive-adept-runby-drones.mp4","poster":"./media/w27_drill_sc2-runby-ro07-pvz-glaive-adept-runby-drones.jpg","download_url":"./media/w27_drill_sc2-runby-ro07-pvz-glaive-adept-runby-drones.mp4","search":"sc2-runby-ro07-pvz-glaive-adept-runby-drones glaive adept runby drones worker-runby pvz (glaive adepts): 4 resonating-glaives adepts shading onto 16 mining drones + 1 queen + 6 zerglings mineral-line raids \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"win","result_label":"Pass \u00b7 99.00\u00d7 trade","title":"Mutalisk Harass SCVs","subtitle":"Worker-Runby ZvT (Mutalisk Harass): 8 Mutalisks swooping on 16 mining SCVs + 5 Marines","src":"./media/w27_drill_sc2-runby-ro13-zvt-mutalisk-harass-scvs.mp4","poster":"./media/w27_drill_sc2-runby-ro13-zvt-mutalisk-harass-scvs.jpg","download_url":"./media/w27_drill_sc2-runby-ro13-zvt-mutalisk-harass-scvs.mp4","search":"sc2-runby-ro13-zvt-mutalisk-harass-scvs mutalisk harass scvs worker-runby zvt (mutalisk harass): 8 mutalisks swooping on 16 mining scvs + 5 marines mineral-line raids \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"win","result_label":"Win \u00b7 10.78\u00d7 trade","title":"Burrowed Lurker Hydra vs. Ravens Bio","subtitle":"Detection-First ZvT (Mobile Detector): 4 Burrowed Lurkers + 10 Hydralisks + 6 Roaches sniping 2 Ravens so Lurkers decimate 16 Marines + 6 Marauders","src":"./media/w27_drill_sc2-det-d16-z-burrowed-lurker-hydra-vs-ravens-bio.mp4","poster":"./media/w27_drill_sc2-det-d16-z-burrowed-lurker-hydra-vs-ravens-bio.jpg","download_url":"./media/w27_drill_sc2-det-d16-z-burrowed-lurker-hydra-vs-ravens-bio.mp4","search":"sc2-det-d16-z-burrowed-lurker-hydra-vs-ravens-bio burrowed lurker hydra vs. ravens bio detection-first zvt (mobile detector): 4 burrowed lurkers + 10 hydralisks + 6 roaches sniping 2 ravens so lurkers decimate 16 marines + 6 marauders sniping detectors \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"win","result_label":"Pass \u00b7 5.33\u00d7 trade","title":"Hellion Runby Defense","subtitle":"Runby-Defense ZvT (Counter-Hellion): 16 mining Drones + 2 Queens + 6 Speedlings splitting Drones & surrounding 4 Hellions","src":"./media/w27_drill_sc2-def-rd03-zvt-hellion-runby-defense.mp4","poster":"./media/w27_drill_sc2-def-rd03-zvt-hellion-runby-defense.jpg","download_url":"./media/w27_drill_sc2-def-rd03-zvt-hellion-runby-defense.mp4","search":"sc2-def-rd03-zvt-hellion-runby-defense hellion runby defense runby-defense zvt (counter-hellion): 16 mining drones + 2 queens + 6 speedlings splitting drones & surrounding 4 hellions defending worker harass \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"win","result_label":"Win \u00b7 4.69\u00d7 trade","title":"Corruptor Viper Volley vs. Tempest Carrier Cliff","subtitle":"Match-forensics (#28/#43) Cliff-Air Chasm: 12 Corruptors + 2 Vipers volley-engaging 4 Tempests + 3 Carriers hovering over unpathable chasm","src":"./media/w27_drill_sc2-real-z08-corruptor-viper-volley-vs-tempest-carrier-cliff.mp4","poster":"./media/w27_drill_sc2-real-z08-corruptor-viper-volley-vs-tempest-carrier-cliff.jpg","download_url":"./media/w27_drill_sc2-real-z08-corruptor-viper-volley-vs-tempest-carrier-cliff.mp4","search":"sc2-real-z08-corruptor-viper-volley-vs-tempest-carrier-cliff corruptor viper volley vs. tempest carrier cliff match-forensics (#28/#43) cliff-air chasm: 12 corruptors + 2 vipers volley-engaging 4 tempests + 3 carriers hovering over unpathable chasm late-game fleets \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"win","result_label":"Win \u00b7 4.11\u00d7 trade","title":"Hellbat Tank Clear Locusts","subtitle":"6 Hellbats + 12 Stim/Shield Marines + 4 Siege Tanks + 2 Medivacs vs mixed 6 Swarm Hosts + 8 Speed Roaches + 4 Hydralisks (12t Swarm Host standoff, 8t front vision)","src":"./media/w27_drill_sc2-sh-d03-tvz-hellbat-tank-clear-locusts.mp4","poster":"./media/w27_drill_sc2-sh-d03-tvz-hellbat-tank-clear-locusts.jpg","download_url":"./media/w27_drill_sc2-sh-d03-tvz-hellbat-tank-clear-locusts.mp4","search":"sc2-sh-d03-tvz-hellbat-tank-clear-locusts hellbat tank clear locusts 6 hellbats + 12 stim/shield marines + 4 siege tanks + 2 medivacs vs mixed 6 swarm hosts + 8 speed roaches + 4 hydralisks (12t swarm host standoff, 8t front vision) kiting & firing arcs \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"win","result_label":"Pass \u00b7 3.75\u00d7 trade","title":"Liberator Harass Defense","subtitle":"Runby-Defense PvT (Counter-Liberator): 16 mining Probes + 4 Blink Stalkers evacuating Liberator zones & sniping 2 Liberators","src":"./media/w27_drill_sc2-def-rd21-pvt-liberator-harass-defense.mp4","poster":"./media/w27_drill_sc2-def-rd21-pvt-liberator-harass-defense.jpg","download_url":"./media/w27_drill_sc2-def-rd21-pvt-liberator-harass-defense.mp4","search":"sc2-def-rd21-pvt-liberator-harass-defense liberator harass defense runby-defense pvt (counter-liberator): 16 mining probes + 4 blink stalkers evacuating liberator zones & sniping 2 liberators defending worker harass \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"win","result_label":"Win \u00b7 2.71\u00d7 trade","title":"Marine Tank Viking Leapfrog","subtitle":"12 Stim/Shield Marines + 4 Sieged Tanks + 6 Vikings + 2 Medivacs holding high-ground ramp vs mirror siege push","src":"./media/w27_drill_sc2-tvt-m01-marine-tank-viking-leapfrog.mp4","poster":"./media/w27_drill_sc2-tvt-m01-marine-tank-viking-leapfrog.jpg","download_url":"./media/w27_drill_sc2-tvt-m01-marine-tank-viking-leapfrog.mp4","search":"sc2-tvt-m01-marine-tank-viking-leapfrog marine tank viking leapfrog 12 stim/shield marines + 4 sieged tanks + 6 vikings + 2 medivacs holding high-ground ramp vs mirror siege push ramp & high-ground fights \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"win","result_label":"Win \u00b7 2.30\u00d7 trade","title":"Reaper Hellion Early Skirmish","subtitle":"30-4:00 Opener): 3 Reapers + 2 Hellions mirror skirmish testing Reaper focus-fire, KD8 grenade disruption, and low-HP regen kite","src":"./media/w27_drill_sc2-tvt-m02-reaper-hellion-early-skirmish.mp4","poster":"./media/w27_drill_sc2-tvt-m02-reaper-hellion-early-skirmish.jpg","download_url":"./media/w27_drill_sc2-tvt-m02-reaper-hellion-early-skirmish.mp4","search":"sc2-tvt-m02-reaper-hellion-early-skirmish reaper hellion early skirmish 30-4:00 opener): 3 reapers + 2 hellions mirror skirmish testing reaper focus-fire, kd8 grenade disruption, and low-hp regen kite kiting & firing arcs \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"win","result_label":"Win \u00b7 2.20\u00d7 trade","title":"Muta Ling Bane vs. Hydra Lurker","subtitle":"10 Mutalisks + 16 Speedlings + 6 Speed Banes + 1 Overseer vs 12 Hydralisks + 3 Lurkers + 1 Spore Crawler on creep","src":"./media/w27_drill_sc2-zvz-m03-muta-ling-bane-vs-hydra-lurker.mp4","poster":"./media/w27_drill_sc2-zvz-m03-muta-ling-bane-vs-hydra-lurker.jpg","download_url":"./media/w27_drill_sc2-zvz-m03-muta-ling-bane-vs-hydra-lurker.mp4","search":"sc2-zvz-m03-muta-ling-bane-vs-hydra-lurker muta ling bane vs. hydra lurker 10 mutalisks + 16 speedlings + 6 speed banes + 1 overseer vs 12 hydralisks + 3 lurkers + 1 spore crawler on creep air-to-air fights \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"win","result_label":"Win \u00b7 2.12\u00d7 trade","title":"Bio Medivac vs. Zealot Stalker","subtitle":"Real SC2: 10 Marines + 4 Marauders + 1 Medivac vs 5 Zealots + 4 Stalkers (bio kite + heal)","src":"./media/w27_drill_sc2-real-t01-bio-medivac-vs-zealot-stalker.mp4","poster":"./media/w27_drill_sc2-real-t01-bio-medivac-vs-zealot-stalker.jpg","download_url":"./media/w27_drill_sc2-real-t01-bio-medivac-vs-zealot-stalker.mp4","search":"sc2-real-t01-bio-medivac-vs-zealot-stalker bio medivac vs. zealot stalker real sc2: 10 marines + 4 marauders + 1 medivac vs 5 zealots + 4 stalkers (bio kite + heal) kiting & firing arcs \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"win","result_label":"Pass \u00b7 1.90\u00d7 trade","title":"Widow Mine Drop Defense","subtitle":"Runby-Defense ZvT (Widow Mine Drop): 16 mining Drones + 2 Queens + 1 Overseer pulling targeted Drone & sniping 2 dropped Widow Mines","src":"./media/w27_drill_sc2-def-rd01-zvt-widow-mine-drop-defense.mp4","poster":"./media/w27_drill_sc2-def-rd01-zvt-widow-mine-drop-defense.jpg","download_url":"./media/w27_drill_sc2-def-rd01-zvt-widow-mine-drop-defense.mp4","search":"sc2-def-rd01-zvt-widow-mine-drop-defense widow mine drop defense runby-defense zvt (widow mine drop): 16 mining drones + 2 queens + 1 overseer pulling targeted drone & sniping 2 dropped widow mines defending worker harass \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"win","result_label":"Pass \u00b7 1.90\u00d7 trade","title":"Baneling Runby Past Blockers","subtitle":"Baneling Runby Past Blockers (ZvP): 6 Speed Banelings + 8 Speedlings rolling past 2 frontline Zealots to detonate directly inside 16 mining Probes","src":"./media/w27_drill_sc2-runby-ro27-zvp-baneling-runby-past-blockers.mp4","poster":"./media/w27_drill_sc2-runby-ro27-zvp-baneling-runby-past-blockers.jpg","download_url":"./media/w27_drill_sc2-runby-ro27-zvp-baneling-runby-past-blockers.mp4","search":"sc2-runby-ro27-zvp-baneling-runby-past-blockers baneling runby past blockers baneling runby past blockers (zvp): 6 speed banelings + 8 speedlings rolling past 2 frontline zealots to detonate directly inside 16 mining probes mineral-line raids \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"win","result_label":"Win \u00b7 1.83\u00d7 trade","title":"Infestor Microbial Shroud vs. Carriers","subtitle":"Ability-Mastery ZvP (5.0.14 Microbial Shroud): 3 Infestors + 14 Hydralisks casting Microbial Shroud to shred 3 Carriers + 2 Tempests","src":"./media/w27_drill_sc2-ab-z01-infestor-microbial-shroud-vs-carriers-5014.mp4","poster":"./media/w27_drill_sc2-ab-z01-infestor-microbial-shroud-vs-carriers-5014.jpg","download_url":"./media/w27_drill_sc2-ab-z01-infestor-microbial-shroud-vs-carriers-5014.mp4","search":"sc2-ab-z01-infestor-microbial-shroud-vs-carriers-5014 infestor microbial shroud vs. carriers ability-mastery zvp (5.0.14 microbial shroud): 3 infestors + 14 hydralisks casting microbial shroud to shred 3 carriers + 2 tempests ability mastery \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"win","result_label":"Win \u00b7 1.83\u00d7 trade","title":"Lurker Hydra Overseer vs. Stalker Immortal Obs Ramp","subtitle":"2 Burrowed + 2 Unburrowed Lurkers (Range+Talons) + 8 Hydralisks + 1 Overseer vs 8 Blink Stalkers + 2 Immortals + 2 Zealots + 1 Observer","src":"./media/w27_drill_sc2-real-z10-lurker-hydra-overseer-vs-stalker-immortal-obs-ramp.mp4","poster":"./media/w27_drill_sc2-real-z10-lurker-hydra-overseer-vs-stalker-immortal-obs-ramp.jpg","download_url":"./media/w27_drill_sc2-real-z10-lurker-hydra-overseer-vs-stalker-immortal-obs-ramp.mp4","search":"sc2-real-z10-lurker-hydra-overseer-vs-stalker-immortal-obs-ramp lurker hydra overseer vs. stalker immortal obs ramp 2 burrowed + 2 unburrowed lurkers (range+talons) + 8 hydralisks + 1 overseer vs 8 blink stalkers + 2 immortals + 2 zealots + 1 observer ramp & high-ground fights \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"win","result_label":"Win \u00b7 1.78\u00d7 trade","title":"Ramp Hold vs. Ling Flood","subtitle":"Replay Regression (PvZ): 2 Zealots + 2 Adepts + 3 Stalkers holding high-ground ramp vs 24 Speedlings","src":"./media/w27_drill_sc2-reg-r03-iter37-m42-pvz-ramp-hold-vs-ling-flood.mp4","poster":"./media/w27_drill_sc2-reg-r03-iter37-m42-pvz-ramp-hold-vs-ling-flood.jpg","download_url":"./media/w27_drill_sc2-reg-r03-iter37-m42-pvz-ramp-hold-vs-ling-flood.mp4","search":"sc2-reg-r03-iter37-m42-pvz-ramp-hold-vs-ling-flood ramp hold vs. ling flood replay regression (pvz): 2 zealots + 2 adepts + 3 stalkers holding high-ground ramp vs 24 speedlings past ladder losses \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"win","result_label":"Win \u00b7 1.70\u00d7 trade","title":"Ravager Hydra Ling vs. Heavy Tank Line","subtitle":"ZvT 2-Prong Tank-Line Flank: 32 Speedlings + 6 Roaches + 6 Ravagers + 8 Hydralisks flanking from opposite angles onto 5 Sieged Tanks + 16 Stim Marines + 4 Marauders + 2 Medivacs","src":"./media/w27_drill_sc2-real-z13-ravager-hydra-ling-vs-heavy-tank-line.mp4","poster":"./media/w27_drill_sc2-real-z13-ravager-hydra-ling-vs-heavy-tank-line.jpg","download_url":"./media/w27_drill_sc2-real-z13-ravager-hydra-ling-vs-heavy-tank-line.mp4","search":"sc2-real-z13-ravager-hydra-ling-vs-heavy-tank-line ravager hydra ling vs. heavy tank line zvt 2-prong tank-line flank: 32 speedlings + 6 roaches + 6 ravagers + 8 hydralisks flanking from opposite angles onto 5 sieged tanks + 16 stim marines + 4 marauders + 2 medivacs flanking siege lines \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"win","result_label":"Win \u00b7 1.62\u00d7 trade","title":"Ling Bane Micro War","subtitle":"18 Speedlings + 6 Speed Banelings mirror testing anti-bane split, target focus, and efficient detonate trades","src":"./media/w27_drill_sc2-zvz-m01-ling-bane-micro-war.mp4","poster":"./media/w27_drill_sc2-zvz-m01-ling-bane-micro-war.jpg","download_url":"./media/w27_drill_sc2-zvz-m01-ling-bane-micro-war.mp4","search":"sc2-zvz-m01-ling-bane-micro-war ling bane micro war 18 speedlings + 6 speed banelings mirror testing anti-bane split, target focus, and efficient detonate trades kiting & firing arcs \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"win","result_label":"Win \u00b7 1.47\u00d7 trade","title":"Hydra Roach Concave vs. Chargelot Archon","subtitle":"Hydra/Roach Concave (ZvP): 12 Hydralisks + 10 Speed Roaches fanning wide arc vs 10 Chargelots + 3 Archons + 4 Stalkers","src":"./media/w27_drill_sc2-kit-k03-zvp-hydra-roach-concave-vs-chargelot-archon.mp4","poster":"./media/w27_drill_sc2-kit-k03-zvp-hydra-roach-concave-vs-chargelot-archon.jpg","download_url":"./media/w27_drill_sc2-kit-k03-zvp-hydra-roach-concave-vs-chargelot-archon.mp4","search":"sc2-kit-k03-zvp-hydra-roach-concave-vs-chargelot-archon hydra roach concave vs. chargelot archon hydra/roach concave (zvp): 12 hydralisks + 10 speed roaches fanning wide arc vs 10 chargelots + 3 archons + 4 stalkers kiting & firing arcs \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"win","result_label":"Win \u00b7 1.39\u00d7 trade","title":"Ling Bane Flank Surround vs. Bio Tank","subtitle":"32 Speedlings + 10 Speed Banelings pincer-flanking from two opposite angles onto 14 Stim Marines + 2 Sieged Tanks + 1 Medivac","src":"./media/w27_drill_sc2-real-z11-ling-bane-flank-surround-vs-bio-tank.mp4","poster":"./media/w27_drill_sc2-real-z11-ling-bane-flank-surround-vs-bio-tank.jpg","download_url":"./media/w27_drill_sc2-real-z11-ling-bane-flank-surround-vs-bio-tank.mp4","search":"sc2-real-z11-ling-bane-flank-surround-vs-bio-tank ling bane flank surround vs. bio tank 32 speedlings + 10 speed banelings pincer-flanking from two opposite angles onto 14 stim marines + 2 sieged tanks + 1 medivac flanking siege lines \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"win","result_label":"Win \u00b7 1.30\u00d7 trade","title":"Cloaked Banshee Viking vs. Observers Stalker","subtitle":"Detection-First TvP (Mobile Detector): 4 Cloaked Banshees + 4 Vikings + 8 Marines + 1 Raven revealing & sniping 2 Observers so Banshees shred 10 Stalkers + 4 Zealots","src":"./media/w27_drill_sc2-det-d10-t-cloaked-banshee-viking-vs-observers-stalker.mp4","poster":"./media/w27_drill_sc2-det-d10-t-cloaked-banshee-viking-vs-observers-stalker.jpg","download_url":"./media/w27_drill_sc2-det-d10-t-cloaked-banshee-viking-vs-observers-stalker.mp4","search":"sc2-det-d10-t-cloaked-banshee-viking-vs-observers-stalker cloaked banshee viking vs. observers stalker detection-first tvp (mobile detector): 4 cloaked banshees + 4 vikings + 8 marines + 1 raven revealing & sniping 2 observers so banshees shred 10 stalkers + 4 zealots sniping detectors \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"win","result_label":"Win \u00b7 1.29\u00d7 trade","title":"Obs Stalker vs. Cloaked Banshees","subtitle":"Replay Regression (PvT): 1 Observer + 9 Stalkers + 12 mining Probes at main Nexus defending vs 6 Cloaked Banshees","src":"./media/w27_drill_sc2-reg-r01-prod5138254-pvt-obs-stalker-vs-cloaked-banshees.mp4","poster":"./media/w27_drill_sc2-reg-r01-prod5138254-pvt-obs-stalker-vs-cloaked-banshees.jpg","download_url":"./media/w27_drill_sc2-reg-r01-prod5138254-pvt-obs-stalker-vs-cloaked-banshees.mp4","search":"sc2-reg-r01-prod5138254-pvt-obs-stalker-vs-cloaked-banshees obs stalker vs. cloaked banshees replay regression (pvt): 1 observer + 9 stalkers + 12 mining probes at main nexus defending vs 6 cloaked banshees past ladder losses \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"win","result_label":"Win \u00b7 1.29\u00d7 trade","title":"Stasis Ward Defuse Ling Sac","subtitle":"Stasis Ward Defuse (ZvP): 16 Speedlings + 6 Roaches + 6 Hydralisks + 1 Overseer spotting & defusing 2 Stasis Wards with 1 Ling/ranged fire before engaging 6 Stalkers + 2 Immortals","src":"./media/w27_drill_sc2-sta-s05-zvp-stasis-ward-defuse-ling-sac.mp4","poster":"./media/w27_drill_sc2-sta-s05-zvp-stasis-ward-defuse-ling-sac.jpg","download_url":"./media/w27_drill_sc2-sta-s05-zvp-stasis-ward-defuse-ling-sac.mp4","search":"sc2-sta-s05-zvp-stasis-ward-defuse-ling-sac stasis ward defuse ling sac stasis ward defuse (zvp): 16 speedlings + 6 roaches + 6 hydralisks + 1 overseer spotting & defusing 2 stasis wards with 1 ling/ranged fire before engaging 6 stalkers + 2 immortals oracle stasis traps \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"win","result_label":"Win \u00b7 1.10\u00d7 trade","title":"Muta Magicbox vs. Thors","subtitle":"ZvT Mutalisk Magic-Box: 16 Mutalisks spreading over 3 Thors + 8 Marines (punishes clumping vs Javelin splash)","src":"./media/w27_drill_sc2-real-z16-muta-magicbox-vs-thors.mp4","poster":"./media/w27_drill_sc2-real-z16-muta-magicbox-vs-thors.jpg","download_url":"./media/w27_drill_sc2-real-z16-muta-magicbox-vs-thors.mp4","search":"sc2-real-z16-muta-magicbox-vs-thors muta magicbox vs. thors zvt mutalisk magic-box: 16 mutalisks spreading over 3 thors + 8 marines (punishes clumping vs javelin splash) air-to-air fights \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"win","result_label":"Win \u00b7 1.02\u00d7 trade","title":"Tank Viking Marine Highground Ramp","subtitle":"Match-forensics (#17/#41) TvT High-Ground Ramp: 3 Sieged Tanks + 4 Vikings + 10 Marines holding ramp vs 2 Tanks + 4 Vikings + 12 Marines + 2 Marauders","src":"./media/w27_drill_sc2-real-t08-tvt-tank-viking-marine-highground-ramp.mp4","poster":"./media/w27_drill_sc2-real-t08-tvt-tank-viking-marine-highground-ramp.jpg","download_url":"./media/w27_drill_sc2-real-t08-tvt-tank-viking-marine-highground-ramp.mp4","search":"sc2-real-t08-tvt-tank-viking-marine-highground-ramp tank viking marine highground ramp match-forensics (#17/#41) tvt high-ground ramp: 3 sieged tanks + 4 vikings + 10 marines holding ramp vs 2 tanks + 4 vikings + 12 marines + 2 marauders ramp & high-ground fights \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"win","result_label":"Win \u00b7 0.64\u00d7 trade","title":"Sentry Guardian Shield vs. Marines","subtitle":"Ability-Mastery PvT (Guardian Shield): 3 Sentries + 8 Stalkers popping Guardian Shield (-2 ranged dmg) vs 18 Stim Marines","src":"./media/w27_drill_sc2-ab-p01-sentry-guardian-shield-vs-marines.mp4","poster":"./media/w27_drill_sc2-ab-p01-sentry-guardian-shield-vs-marines.jpg","download_url":"./media/w27_drill_sc2-ab-p01-sentry-guardian-shield-vs-marines.mp4","search":"sc2-ab-p01-sentry-guardian-shield-vs-marines sentry guardian shield vs. marines ability-mastery pvt (guardian shield): 3 sentries + 8 stalkers popping guardian shield (-2 ranged dmg) vs 18 stim marines ability mastery \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"win","result_label":"Win \u00b7 0.43\u00d7 trade","title":"12-Pool Probe Zealot Mineral Hold","subtitle":"Match-forensics (#36): 1 Zealot + 1 Adept + 12 mining Probes at main Nexus defending vs 12 early 12-Pool Zerglings","src":"./media/w27_drill_sc2-real-p12-12pool-probe-zealot-mineral-hold.mp4","poster":"./media/w27_drill_sc2-real-p12-12pool-probe-zealot-mineral-hold.jpg","download_url":"./media/w27_drill_sc2-real-p12-12pool-probe-zealot-mineral-hold.mp4","search":"sc2-real-p12-12pool-probe-zealot-mineral-hold 12-pool probe zealot mineral hold match-forensics (#36): 1 zealot + 1 adept + 12 mining probes at main nexus defending vs 12 early 12-pool zerglings holding early rushes \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"win","result_label":"Win","title":"Phoenix Graviton Lift vs. Tanks Immortals","subtitle":"Ability-Mastery PvT (Phoenix Graviton Beam): 6 Range Phoenixes + 6 Stalkers lifting 3 Sieged Tanks + 3 Marauders","src":"./media/w27_drill_sc2-ab-p05-phoenix-graviton-lift-vs-tanks-immortals.mp4","poster":"./media/w27_drill_sc2-ab-p05-phoenix-graviton-lift-vs-tanks-immortals.jpg","download_url":"./media/w27_drill_sc2-ab-p05-phoenix-graviton-lift-vs-tanks-immortals.mp4","search":"sc2-ab-p05-phoenix-graviton-lift-vs-tanks-immortals phoenix graviton lift vs. tanks immortals ability-mastery pvt (phoenix graviton beam): 6 range phoenixes + 6 stalkers lifting 3 sieged tanks + 3 marauders ability mastery \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"tie","result_label":"Draw \u00b7 1.05\u00d7 trade","title":"Ghost Bio Medivac vs. Ultra Infestor","subtitle":"Real SC2: 2 Ghosts + 8 Marines + 4 Marauders + 2 Medivacs vs 2 Ultralisks + 2 Infestors + 10 Zerglings (W3-TAC-4b EMP/Snipe + W3-TAC-7 Medivac)","src":"./media/w27_drill_sc2-real-t04-ghost-bio-medivac-vs-ultra-infestor.mp4","poster":"./media/w27_drill_sc2-real-t04-ghost-bio-medivac-vs-ultra-infestor.jpg","download_url":"./media/w27_drill_sc2-real-t04-ghost-bio-medivac-vs-ultra-infestor.mp4","search":"sc2-real-t04-ghost-bio-medivac-vs-ultra-infestor ghost bio medivac vs. ultra infestor real sc2: 2 ghosts + 8 marines + 4 marauders + 2 medivacs vs 2 ultralisks + 2 infestors + 10 zerglings (w3-tac-4b emp/snipe + w3-tac-7 medivac) spellcasters \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"tie","result_label":"Draw \u00b7 1.23\u00d7 trade","title":"Colossi Archon Stand Clear Locusts","subtitle":"2 Colossi + 2 Archons + 8 Blink Stalkers vs mixed 6 Swarm Hosts + 8 Speed Roaches + 4 Hydralisks (12t Swarm Host standoff, 8t front vision)","src":"./media/w27_drill_sc2-sh-d01-pvz-colossi-archon-stand-clear-locusts.mp4","poster":"./media/w27_drill_sc2-sh-d01-pvz-colossi-archon-stand-clear-locusts.jpg","download_url":"./media/w27_drill_sc2-sh-d01-pvz-colossi-archon-stand-clear-locusts.mp4","search":"sc2-sh-d01-pvz-colossi-archon-stand-clear-locusts colossi archon stand clear locusts 2 colossi + 2 archons + 8 blink stalkers vs mixed 6 swarm hosts + 8 speed roaches + 4 hydralisks (12t swarm host standoff, 8t front vision) kiting & firing arcs \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"tie","result_label":"Draw \u00b7 1.10\u00d7 trade","title":"Medivac Pickup Juggle vs. Banelings","subtitle":"Medivac Pickup Juggle (TvZ): 12 Stim Marines + 4 Marauders + 2 Medivacs picking up targeted Bio to dodge 12 Speed Banelings + 16 Speedlings","src":"./media/w27_drill_sc2-trn-n01-tvz-medivac-pickup-juggle-vs-banelings.mp4","poster":"./media/w27_drill_sc2-trn-n01-tvz-medivac-pickup-juggle-vs-banelings.jpg","download_url":"./media/w27_drill_sc2-trn-n01-tvz-medivac-pickup-juggle-vs-banelings.mp4","search":"sc2-trn-n01-tvz-medivac-pickup-juggle-vs-banelings medivac pickup juggle vs. banelings medivac pickup juggle (tvz): 12 stim marines + 4 marauders + 2 medivacs picking up targeted bio to dodge 12 speed banelings + 16 speedlings dropships & nydus worms \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"tie","result_label":"Draw \u00b7 1.09\u00d7 trade","title":"Stasis Ward Defuse Raven Bio","subtitle":"Stasis Ward Defuse (TvP): 14 Stim Marines + 4 Marauders + 1 Raven + 2 Medivacs holding back & sniping 2 Stasis Wards before fighting 8 Stalkers + 3 Zealots","src":"./media/w27_drill_sc2-sta-s06-tvp-stasis-ward-defuse-raven-bio.mp4","poster":"./media/w27_drill_sc2-sta-s06-tvp-stasis-ward-defuse-raven-bio.jpg","download_url":"./media/w27_drill_sc2-sta-s06-tvp-stasis-ward-defuse-raven-bio.mp4","search":"sc2-sta-s06-tvp-stasis-ward-defuse-raven-bio stasis ward defuse raven bio stasis ward defuse (tvp): 14 stim marines + 4 marauders + 1 raven + 2 medivacs holding back & sniping 2 stasis wards before fighting 8 stalkers + 3 zealots oracle stasis traps \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"tie","result_label":"Draw \u00b7 1.00\u00d7 trade","title":"Corruptor Caustic Spray Unguarded Nexus","subtitle":"Ability-Mastery ZvP (Corruptor Caustic Spray): 8 Corruptors melting an unguarded enemy Nexus + Robotics Facility + 6 Probes (0 AA) via Caustic Spray","src":"./media/w27_drill_sc2-ab-z05-corruptor-caustic-spray-unguarded-nexus.mp4","poster":"./media/w27_drill_sc2-ab-z05-corruptor-caustic-spray-unguarded-nexus.jpg","download_url":"./media/w27_drill_sc2-ab-z05-corruptor-caustic-spray-unguarded-nexus.mp4","search":"sc2-ab-z05-corruptor-caustic-spray-unguarded-nexus corruptor caustic spray unguarded nexus ability-mastery zvp (corruptor caustic spray): 8 corruptors melting an unguarded enemy nexus + robotics facility + 6 probes (0 aa) via caustic spray ability mastery \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"tie","result_label":"Draw \u00b7 0.99\u00d7 trade","title":"Lurker Leapfrog vs. Disruptor Stalker","subtitle":"Lurker Leapfrog Micro (ZvP): 5 Burrowed Adaptive-Talons Lurkers + 8 Hydralisks + 1 Overseer dodging Novas & leapfrogging vs 3 Disruptors + 10 Blink Stalkers + 1 Observer","src":"./media/w27_drill_sc2-brw-u07-zvp-lurker-leapfrog-vs-disruptor-stalker.mp4","poster":"./media/w27_drill_sc2-brw-u07-zvp-lurker-leapfrog-vs-disruptor-stalker.jpg","download_url":"./media/w27_drill_sc2-brw-u07-zvp-lurker-leapfrog-vs-disruptor-stalker.mp4","search":"sc2-brw-u07-zvp-lurker-leapfrog-vs-disruptor-stalker lurker leapfrog vs. disruptor stalker lurker leapfrog micro (zvp): 5 burrowed adaptive-talons lurkers + 8 hydralisks + 1 overseer dodging novas & leapfrogging vs 3 disruptors + 10 blink stalkers + 1 observer burrow & ambush \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Fail \u00b7 99.00\u00d7 trade","title":"Raven Auto Turret Mineral Harass","subtitle":"Ability-Mastery TvP (Raven Auto-Turret Harass): 2 Ravens (120 energy) dropping Auto-Turrets into enemy active Probe mineral line","src":"./media/w27_drill_sc2-ab-t08-raven-auto-turret-mineral-harass.mp4","poster":"./media/w27_drill_sc2-ab-t08-raven-auto-turret-mineral-harass.jpg","download_url":"./media/w27_drill_sc2-ab-t08-raven-auto-turret-mineral-harass.mp4","search":"sc2-ab-t08-raven-auto-turret-mineral-harass raven auto turret mineral harass ability-mastery tvp (raven auto-turret harass): 2 ravens (120 energy) dropping auto-turrets into enemy active probe mineral line ability mastery \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Fail \u00b7 99.00\u00d7 trade","title":"BC Mineral Line Jump Raid","subtitle":"BC Mineral-Line Jump Raid (TvZ): 2 Battlecruisers jumping into enemy active Hatchery mineral line vs 16 mining Drones + 2 on-creep Spore Crawlers + 3 Queens","src":"./media/w27_drill_sc2-yam-y06-tvz-bc-mineral-line-jump-raid.mp4","poster":"./media/w27_drill_sc2-yam-y06-tvz-bc-mineral-line-jump-raid.jpg","download_url":"./media/w27_drill_sc2-yam-y06-tvz-bc-mineral-line-jump-raid.mp4","search":"sc2-yam-y06-tvz-bc-mineral-line-jump-raid bc mineral line jump raid bc mineral-line jump raid (tvz): 2 battlecruisers jumping into enemy active hatchery mineral line vs 16 mining drones + 2 on-creep spore crawlers + 3 queens battlecruiser yamato & jump \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"loss","result_label":"Fail \u00b7 1.00\u00d7 trade","title":"Changeling Vision Nydus Worm","subtitle":"Changeling Vision \u2192 Nydus Worm (ZvT): Overseer (100 energy) spawning Changeling to spot P2 base corner & plant Nydus Worm for home-based loaded Nydus Network (2 Queens + 6 Roaches + 4 Hydras)","src":"./media/w27_drill_sc2-trn-n20-zvt-changeling-vision-nydus-worm.mp4","poster":"./media/w27_drill_sc2-trn-n20-zvt-changeling-vision-nydus-worm.jpg","download_url":"./media/w27_drill_sc2-trn-n20-zvt-changeling-vision-nydus-worm.mp4","search":"sc2-trn-n20-zvt-changeling-vision-nydus-worm changeling vision nydus worm changeling vision \u2192 nydus worm (zvt): overseer (100 energy) spawning changeling to spot p2 base corner & plant nydus worm for home-based loaded nydus network (2 queens + 6 roaches + 4 hydras) dropships & nydus worms \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Fail \u00b7 99.00\u00d7 trade","title":"Probe Harass Mineral Defense","subtitle":"Econ-Harass (PvP): 12 actively mining main Probes vs 2 enemy harass Probes (measures mined minerals + kills - 50*workers_lost over 960 loops; over-pulling fails)","src":"./media/w27_drill_sc2-econ-e01-probe-harass-mineral-defense.mp4","poster":"./media/w27_drill_sc2-econ-e01-probe-harass-mineral-defense.jpg","download_url":"./media/w27_drill_sc2-econ-e01-probe-harass-mineral-defense.mp4","search":"sc2-econ-e01-probe-harass-mineral-defense probe harass mineral defense econ-harass (pvp): 12 actively mining main probes vs 2 enemy harass probes (measures mined minerals + kills - 50*workers_lost over 960 loops; over-pulling fails) defending worker harass \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"loss","result_label":"Fail \u00b7 5.00\u00d7 trade","title":"Reaper Harass Mineral Defense","subtitle":"Econ-Harass (ZvT): 16 actively mining main Drones + 1 Queen vs 2 enemy Reapers (preserves mineral uptime while fending off Reaper harass)","src":"./media/w27_drill_sc2-econ-e02-reaper-harass-mineral-defense.mp4","poster":"./media/w27_drill_sc2-econ-e02-reaper-harass-mineral-defense.jpg","download_url":"./media/w27_drill_sc2-econ-e02-reaper-harass-mineral-defense.mp4","search":"sc2-econ-e02-reaper-harass-mineral-defense reaper harass mineral defense econ-harass (zvt): 16 actively mining main drones + 1 queen vs 2 enemy reapers (preserves mineral uptime while fending off reaper harass) defending worker harass \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Fail \u00b7 1.18\u00d7 trade","title":"3-Adept SCV Mineral Defense","subtitle":"Econ-Harass (TvP): 16 actively mining main SCVs + 2 Marines vs 3 enemy Adepts (exact 45-HP SCV 2-shot breakpoint vs mineral uptime)","src":"./media/w27_drill_sc2-econ-e03-3adept-scv-mineral-defense.mp4","poster":"./media/w27_drill_sc2-econ-e03-3adept-scv-mineral-defense.jpg","download_url":"./media/w27_drill_sc2-econ-e03-3adept-scv-mineral-defense.mp4","search":"sc2-econ-e03-3adept-scv-mineral-defense 3-adept scv mineral defense econ-harass (tvp): 16 actively mining main scvs + 2 marines vs 3 enemy adepts (exact 45-hp scv 2-shot breakpoint vs mineral uptime) defending worker harass \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 1.04\u00d7 trade","title":"Phoenix Air Kite vs. Mutalisks","subtitle":"Phoenix Air-Kite Mastery (PvZ): 8 Phoenixes kiting 14 Mutalisks over chasm using moving-shot range advantage","src":"./media/w27_drill_sc2-air-a01-pvz-phoenix-air-kite-vs-mutalisks.mp4","poster":"./media/w27_drill_sc2-air-a01-pvz-phoenix-air-kite-vs-mutalisks.jpg","download_url":"./media/w27_drill_sc2-air-a01-pvz-phoenix-air-kite-vs-mutalisks.mp4","search":"sc2-air-a01-pvz-phoenix-air-kite-vs-mutalisks phoenix air kite vs. mutalisks phoenix air-kite mastery (pvz): 8 phoenixes kiting 14 mutalisks over chasm using moving-shot range advantage air-to-air fights \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Fail \u00b7 1.00\u00d7 trade","title":"6-Ling Runby Mineral Defense","subtitle":"Econ-Harass (PvZ): 14 actively mining main Probes + 1 Zealot vs 6 Speedlings (preserves mineral uptime during early runby)","src":"./media/w27_drill_sc2-econ-e04-6ling-runby-mineral-defense.mp4","poster":"./media/w27_drill_sc2-econ-e04-6ling-runby-mineral-defense.jpg","download_url":"./media/w27_drill_sc2-econ-e04-6ling-runby-mineral-defense.mp4","search":"sc2-econ-e04-6ling-runby-mineral-defense 6-ling runby mineral defense econ-harass (pvz): 14 actively mining main probes + 1 zealot vs 6 speedlings (preserves mineral uptime during early runby) defending worker harass \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Fail \u00b7 1.00\u00d7 trade","title":"Oracle Pulsar Beam SCVs","subtitle":"Worker-Runby PvT (Oracle Pulsar Beam): 2 Oracles activating Pulsar Beam on 16 mining SCVs + 4 Marines","src":"./media/w27_drill_sc2-runby-ro09-pvt-oracle-pulsar-beam-scvs.mp4","poster":"./media/w27_drill_sc2-runby-ro09-pvt-oracle-pulsar-beam-scvs.jpg","download_url":"./media/w27_drill_sc2-runby-ro09-pvt-oracle-pulsar-beam-scvs.mp4","search":"sc2-runby-ro09-pvt-oracle-pulsar-beam-scvs oracle pulsar beam scvs worker-runby pvt (oracle pulsar beam): 2 oracles activating pulsar beam on 16 mining scvs + 4 marines mineral-line raids \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Fail \u00b7 1.00\u00d7 trade","title":"Cloaked Banshee Harass Drones","subtitle":"Worker-Runby TvZ (Cloaked Banshees): 2 Cloaked Banshees harvesting 16 mining Drones + 2 Queens + 1 corner Spore Crawler (raid safe mineral wing)","src":"./media/w27_drill_sc2-runby-ro11-tvz-cloaked-banshee-harass-drones.mp4","poster":"./media/w27_drill_sc2-runby-ro11-tvz-cloaked-banshee-harass-drones.jpg","download_url":"./media/w27_drill_sc2-runby-ro11-tvz-cloaked-banshee-harass-drones.mp4","search":"sc2-runby-ro11-tvz-cloaked-banshee-harass-drones cloaked banshee harass drones worker-runby tvz (cloaked banshees): 2 cloaked banshees harvesting 16 mining drones + 2 queens + 1 corner spore crawler (raid safe mineral wing) mineral-line raids \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Fail \u00b7 1.00\u00d7 trade","title":"Prism Chargelot DT Warp-In","subtitle":"Warp Prism Offensive Chargelot/DT Warp-In (PvT): 1 Speed Warp Prism + 4 WarpGates + Home Pylon + Dark Shrine phasing and warping Chargelots/DTs at the Prism behind 16 SCVs + 4 Marines + 1 Turret","src":"./media/w27_drill_sc2-trn-n17-pvt-prism-chargelot-dt-warp-in.mp4","poster":"./media/w27_drill_sc2-trn-n17-pvt-prism-chargelot-dt-warp-in.jpg","download_url":"./media/w27_drill_sc2-trn-n17-pvt-prism-chargelot-dt-warp-in.mp4","search":"sc2-trn-n17-pvt-prism-chargelot-dt-warp-in prism chargelot dt warp-in warp prism offensive chargelot/dt warp-in (pvt): 1 speed warp prism + 4 warpgates + home pylon + dark shrine phasing and warping chargelots/dts at the prism behind 16 scvs + 4 marines + 1 turret dropships & nydus worms \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.83\u00d7 trade","title":"12 Blink Stalkers vs. 14 Stalkers","subtitle":"Stalker Blink-Back Mirror (PvP): 12 Blink Stalkers blinking hurt units back to beat 14 non-Blink Stalkers","src":"./media/w27_drill_sc2-blk-b01-pvp-12-blink-stalkers-vs-14-stalkers.mp4","poster":"./media/w27_drill_sc2-blk-b01-pvp-12-blink-stalkers-vs-14-stalkers.jpg","download_url":"./media/w27_drill_sc2-blk-b01-pvp-12-blink-stalkers-vs-14-stalkers.mp4","search":"sc2-blk-b01-pvp-12-blink-stalkers-vs-14-stalkers 12 blink stalkers vs. 14 stalkers stalker blink-back mirror (pvp): 12 blink stalkers blinking hurt units back to beat 14 non-blink stalkers stalker blink \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"loss","result_label":"Loss \u00b7 0.72\u00d7 trade","title":"Infestor Fungal Neural Lingbane vs. Bio Tank","subtitle":"ZvT Infestor Spell Clash: 3 Infestors + 10 Speed Banelings + 24 Speedlings vs 20 Stim Marines + 6 Marauders + 2 Sieged Tanks + 2 Medivacs","src":"./media/w27_drill_sc2-real-z14-infestor-fungal-neural-lingbane-vs-bio-tank.mp4","poster":"./media/w27_drill_sc2-real-z14-infestor-fungal-neural-lingbane-vs-bio-tank.jpg","download_url":"./media/w27_drill_sc2-real-z14-infestor-fungal-neural-lingbane-vs-bio-tank.mp4","search":"sc2-real-z14-infestor-fungal-neural-lingbane-vs-bio-tank infestor fungal neural lingbane vs. bio tank zvt infestor spell clash: 3 infestors + 10 speed banelings + 24 speedlings vs 20 stim marines + 6 marauders + 2 sieged tanks + 2 medivacs spellcasters \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.70\u00d7 trade","title":"Waterfall Blink Front Rank Arc","subtitle":"Waterfall Blink Micro (PvP): 10 Blink Stalkers rolling wounded frontliners to the 5.5t rear firing arc without breaking DPS vs 11 Stalkers","src":"./media/w27_drill_sc2-blk-b11-pvp-waterfall-blink-front-rank-arc.mp4","poster":"./media/w27_drill_sc2-blk-b11-pvp-waterfall-blink-front-rank-arc.jpg","download_url":"./media/w27_drill_sc2-blk-b11-pvp-waterfall-blink-front-rank-arc.mp4","search":"sc2-blk-b11-pvp-waterfall-blink-front-rank-arc waterfall blink front rank arc waterfall blink micro (pvp): 10 blink stalkers rolling wounded frontliners to the 5.5t rear firing arc without breaking dps vs 11 stalkers stalker blink \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.55\u00d7 trade","title":"Oracle Stasis Ramp Trap","subtitle":"Stasis Ward Ramp Trap (PvT): 2 Oracles + 6 Blink Stalkers + 3 Zealots planting Stasis Ward atop ramp vs 12 Stim Marines + 4 Marauders + 1 Medivac","src":"./media/w27_drill_sc2-sta-s03-pvt-oracle-stasis-ramp-trap.mp4","poster":"./media/w27_drill_sc2-sta-s03-pvt-oracle-stasis-ramp-trap.jpg","download_url":"./media/w27_drill_sc2-sta-s03-pvt-oracle-stasis-ramp-trap.mp4","search":"sc2-sta-s03-pvt-oracle-stasis-ramp-trap oracle stasis ramp trap stasis ward ramp trap (pvt): 2 oracles + 6 blink stalkers + 3 zealots planting stasis ward atop ramp vs 12 stim marines + 4 marauders + 1 medivac oracle stasis traps \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Loss \u00b7 0.49\u00d7 trade","title":"BC Lowhp Escape Jump vs. Blink Stalkers","subtitle":"BC Low-HP Tactical Jump Escape (TvP): 2 Battlecruisers + 4 Vikings using Yamato & low-HP Tactical Jump to avoid losses vs 14 Blink Stalkers + 2 Void Rays","src":"./media/w27_drill_sc2-yam-y07-tvp-bc-lowhp-escape-jump-vs-blink-stalkers.mp4","poster":"./media/w27_drill_sc2-yam-y07-tvp-bc-lowhp-escape-jump-vs-blink-stalkers.jpg","download_url":"./media/w27_drill_sc2-yam-y07-tvp-bc-lowhp-escape-jump-vs-blink-stalkers.mp4","search":"sc2-yam-y07-tvp-bc-lowhp-escape-jump-vs-blink-stalkers bc lowhp escape jump vs. blink stalkers bc low-hp tactical jump escape (tvp): 2 battlecruisers + 4 vikings using yamato & low-hp tactical jump to avoid losses vs 14 blink stalkers + 2 void rays battlecruiser yamato & jump \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Loss \u00b7 0.45\u00d7 trade","title":"BC Yamato Jump vs. Corruptor Viper","subtitle":"Cliff-Air Late TvZ: 3 Battlecruisers + 4 Vikings (Yamato + Tactical Jump) vs 12 Corruptors + 2 Vipers + 6 Hydralisks","src":"./media/w27_drill_sc2-real-t15-bc-yamato-jump-vs-corruptor-viper.mp4","poster":"./media/w27_drill_sc2-real-t15-bc-yamato-jump-vs-corruptor-viper.jpg","download_url":"./media/w27_drill_sc2-real-t15-bc-yamato-jump-vs-corruptor-viper.mp4","search":"sc2-real-t15-bc-yamato-jump-vs-corruptor-viper bc yamato jump vs. corruptor viper cliff-air late tvz: 3 battlecruisers + 4 vikings (yamato + tactical jump) vs 12 corruptors + 2 vipers + 6 hydralisks battlecruiser yamato & jump \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.44\u00d7 trade","title":"High Templar Archon Stalker vs. Hydra Infestor","subtitle":"Real SC2: 2 High Templar + 2 Archons + 4 Stalkers vs 8 Hydralisks + 10 Zerglings + 2 Infestors (W3-TAC-4a HT Feedback + mixed micro)","src":"./media/w27_drill_sc2-real-p05-ht-archon-stalker-vs-hydra-infestor.mp4","poster":"./media/w27_drill_sc2-real-p05-ht-archon-stalker-vs-hydra-infestor.jpg","download_url":"./media/w27_drill_sc2-real-p05-ht-archon-stalker-vs-hydra-infestor.mp4","search":"sc2-real-p05-ht-archon-stalker-vs-hydra-infestor high templar archon stalker vs. hydra infestor real sc2: 2 high templar + 2 archons + 4 stalkers vs 8 hydralisks + 10 zerglings + 2 infestors (w3-tac-4a ht feedback + mixed micro) spellcasters \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.43\u00d7 trade","title":"12 Blink Stalkers vs. 16 Speed Roach 3 Ravager","subtitle":"Stalker Blink-Back (PvZ): 12 Blink Stalkers kiting and blinking wounded Stalkers away from 16 Speed Roaches + 3 Ravagers","src":"./media/w27_drill_sc2-blk-b02-pvz-12-blink-stalkers-vs-16-speed-roach-3-ravager.mp4","poster":"./media/w27_drill_sc2-blk-b02-pvz-12-blink-stalkers-vs-16-speed-roach-3-ravager.jpg","download_url":"./media/w27_drill_sc2-blk-b02-pvz-12-blink-stalkers-vs-16-speed-roach-3-ravager.mp4","search":"sc2-blk-b02-pvz-12-blink-stalkers-vs-16-speed-roach-3-ravager 12 blink stalkers vs. 16 speed roach 3 ravager stalker blink-back (pvz): 12 blink stalkers kiting and blinking wounded stalkers away from 16 speed roaches + 3 ravagers stalker blink \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Loss \u00b7 0.42\u00d7 trade","title":"Medivac Cliff Ladder Tanks","subtitle":"Medivac Cliff Laddering (TvZ): 2 empty Medivacs + 2 Siege Tanks + 8 Stim Marines ferrying up to high ground and sieging against 12 Speed Roaches + 4 Ravagers","src":"./media/w27_drill_sc2-trn-n14-tvz-medivac-cliff-ladder-tanks.mp4","poster":"./media/w27_drill_sc2-trn-n14-tvz-medivac-cliff-ladder-tanks.jpg","download_url":"./media/w27_drill_sc2-trn-n14-tvz-medivac-cliff-ladder-tanks.mp4","search":"sc2-trn-n14-tvz-medivac-cliff-ladder-tanks medivac cliff ladder tanks medivac cliff laddering (tvz): 2 empty medivacs + 2 siege tanks + 8 stim marines ferrying up to high ground and sieging against 12 speed roaches + 4 ravagers dropships & nydus worms \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.39\u00d7 trade","title":"14 Blink Stalkers Forward Snipe 2 Colossi","subtitle":"Stalker Blink-Forward Snipe (PvP): 14 Blink Stalkers blinking under 2 Thermal-Lance Colossi + 4 Zealots + 6 Stalkers","src":"./media/w27_drill_sc2-blk-b07-pvp-14-blink-stalkers-forward-snipe-2-colossi.mp4","poster":"./media/w27_drill_sc2-blk-b07-pvp-14-blink-stalkers-forward-snipe-2-colossi.jpg","download_url":"./media/w27_drill_sc2-blk-b07-pvp-14-blink-stalkers-forward-snipe-2-colossi.mp4","search":"sc2-blk-b07-pvp-14-blink-stalkers-forward-snipe-2-colossi 14 blink stalkers forward snipe 2 colossi stalker blink-forward snipe (pvp): 14 blink stalkers blinking under 2 thermal-lance colossi + 4 zealots + 6 stalkers stalker blink \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.39\u00d7 trade","title":"Blink Immortal Disruptor Skirmish","subtitle":"10 Blink Stalkers + 3 Immortals + 2 Disruptors + 1 Speed Warp Prism mirror testing Purification Nova firing, Nova split/dodge, and Prism juggle","src":"./media/w27_drill_sc2-pvp-m01-blink-immortal-disruptor-skirmish.mp4","poster":"./media/w27_drill_sc2-pvp-m01-blink-immortal-disruptor-skirmish.jpg","download_url":"./media/w27_drill_sc2-pvp-m01-blink-immortal-disruptor-skirmish.mp4","search":"sc2-pvp-m01-blink-immortal-disruptor-skirmish blink immortal disruptor skirmish 10 blink stalkers + 3 immortals + 2 disruptors + 1 speed warp prism mirror testing purification nova firing, nova split/dodge, and prism juggle spellcasters \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.34\u00d7 trade","title":"Stalker Phoenix Zealot vs. Bio Tank Cyclone","subtitle":"Match-forensics (#24/#33): 6 Blink Stalkers + 3 Phoenixes + 4 Chargelots vs 10 Stim Marines + 2 Sieged Tanks + 2 Cyclones + 1 Medivac","src":"./media/w27_drill_sc2-real-p08-stalker-phoenix-zealot-vs-bio-tank-cyclone.mp4","poster":"./media/w27_drill_sc2-real-p08-stalker-phoenix-zealot-vs-bio-tank-cyclone.jpg","download_url":"./media/w27_drill_sc2-real-p08-stalker-phoenix-zealot-vs-bio-tank-cyclone.mp4","search":"sc2-real-p08-stalker-phoenix-zealot-vs-bio-tank-cyclone stalker phoenix zealot vs. bio tank cyclone match-forensics (#24/#33): 6 blink stalkers + 3 phoenixes + 4 chargelots vs 10 stim marines + 2 sieged tanks + 2 cyclones + 1 medivac stalker blink \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Loss \u00b7 0.30\u00d7 trade","title":"Reaper Kd8 Charge Kite vs. Lings Zealots","subtitle":"Ability-Mastery TvZ (Reaper KD8 Charge): 4 Reapers throwing KD8 knockback grenades while kiting 12 Zerglings","src":"./media/w27_drill_sc2-ab-t03-reaper-kd8-charge-kite-vs-lings-zealots.mp4","poster":"./media/w27_drill_sc2-ab-t03-reaper-kd8-charge-kite-vs-lings-zealots.jpg","download_url":"./media/w27_drill_sc2-ab-t03-reaper-kd8-charge-kite-vs-lings-zealots.mp4","search":"sc2-ab-t03-reaper-kd8-charge-kite-vs-lings-zealots reaper kd8 charge kite vs. lings zealots ability-mastery tvz (reaper kd8 charge): 4 reapers throwing kd8 knockback grenades while kiting 12 zerglings ability mastery \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.27\u00d7 trade","title":"High Templar Feedback Snipe vs. Medivac Viper Infestor","subtitle":"Ability-Mastery PvZ (Feedback Isolated): 3 High Templars (no PsiStorm) + 6 Stalkers casting Feedback onto 3 high-energy Vipers + 3 Infestors + 6 Roaches","src":"./media/w27_drill_sc2-ab-p03-ht-feedback-snipe-vs-medivac-viper-infestor.mp4","poster":"./media/w27_drill_sc2-ab-p03-ht-feedback-snipe-vs-medivac-viper-infestor.jpg","download_url":"./media/w27_drill_sc2-ab-p03-ht-feedback-snipe-vs-medivac-viper-infestor.mp4","search":"sc2-ab-p03-ht-feedback-snipe-vs-medivac-viper-infestor high templar feedback snipe vs. medivac viper infestor ability-mastery pvz (feedback isolated): 3 high templars (no psistorm) + 6 stalkers casting feedback onto 3 high-energy vipers + 3 infestors + 6 roaches ability mastery \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Fail \u00b7 0.27\u00d7 trade","title":"2-Adept Shade Harass vs. Queen Ling","subtitle":"2 Glaive Adepts shading into Zerg main mineral line vs 16 mining Drones + 2 Queens + 6 Speedlings","src":"./media/w27_drill_sc2-pvz-m01-2adept-shade-harass-vs-queen-ling.mp4","poster":"./media/w27_drill_sc2-pvz-m01-2adept-shade-harass-vs-queen-ling.jpg","download_url":"./media/w27_drill_sc2-pvz-m01-2adept-shade-harass-vs-queen-ling.mp4","search":"sc2-pvz-m01-2adept-shade-harass-vs-queen-ling 2-adept shade harass vs. queen ling 2 glaive adepts shading into zerg main mineral line vs 16 mining drones + 2 queens + 6 speedlings mineral-line raids \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Fail \u00b7 0.27\u00d7 trade","title":"Medivac Bio Drop Evac Escape","subtitle":"Medivac Bio Drop + Squad Evac Escape (TvZ): Loaded Medivac dropping 8 Stim Marines on 16 Drones + 2 Queens, then scooping survivors & Boosting from 20 Speedlings + 4 Banelings","src":"./media/w27_drill_sc2-trn-n18-tvz-medivac-bio-drop-evac-escape.mp4","poster":"./media/w27_drill_sc2-trn-n18-tvz-medivac-bio-drop-evac-escape.jpg","download_url":"./media/w27_drill_sc2-trn-n18-tvz-medivac-bio-drop-evac-escape.mp4","search":"sc2-trn-n18-tvz-medivac-bio-drop-evac-escape medivac bio drop evac escape medivac bio drop + squad evac escape (tvz): loaded medivac dropping 8 stim marines on 16 drones + 2 queens, then scooping survivors & boosting from 20 speedlings + 4 banelings dropships & nydus worms \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Loss \u00b7 0.19\u00d7 trade","title":"Cyclone Hellion Kite vs. Speed Roaches","subtitle":"Battle-Mech Kite (TvZ): 4 Cyclones + 6 Blue-Flame Hellions kiting 14 Speed Roaches + 2 Ravagers","src":"./media/w27_drill_sc2-kit-k02-tvz-cyclone-hellion-kite-vs-speed-roaches.mp4","poster":"./media/w27_drill_sc2-kit-k02-tvz-cyclone-hellion-kite-vs-speed-roaches.jpg","download_url":"./media/w27_drill_sc2-kit-k02-tvz-cyclone-hellion-kite-vs-speed-roaches.mp4","search":"sc2-kit-k02-tvz-cyclone-hellion-kite-vs-speed-roaches cyclone hellion kite vs. speed roaches battle-mech kite (tvz): 4 cyclones + 6 blue-flame hellions kiting 14 speed roaches + 2 ravagers kiting & firing arcs \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.08\u00d7 trade","title":"14 Blink Stalkers Forward Snipe 3 Sieged Tanks","subtitle":"Stalker Blink-Forward Snipe (PvT): 14 Blink Stalkers blinking directly onto 3 Sieged Tanks (dead-zone) + 12 Marines","src":"./media/w27_drill_sc2-blk-b06-pvt-14-blink-stalkers-forward-snipe-3-sieged-tanks.mp4","poster":"./media/w27_drill_sc2-blk-b06-pvt-14-blink-stalkers-forward-snipe-3-sieged-tanks.jpg","download_url":"./media/w27_drill_sc2-blk-b06-pvt-14-blink-stalkers-forward-snipe-3-sieged-tanks.mp4","search":"sc2-blk-b06-pvt-14-blink-stalkers-forward-snipe-3-sieged-tanks 14 blink stalkers forward snipe 3 sieged tanks stalker blink-forward snipe (pvt): 14 blink stalkers blinking directly onto 3 sieged tanks (dead-zone) + 12 marines stalker blink \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Loss","title":"Viking Land Assault vs. Ground Only","subtitle":"Ability-Mastery TvP (Viking Land vs Ground-Only): 8 Viking-Fighters killing 1 Colossus then landing (403 Assault Mode) to wipe 5 Stalkers when zero air remains","src":"./media/w27_drill_sc2-ab-t01-viking-land-assault-vs-ground-only.mp4","poster":"./media/w27_drill_sc2-ab-t01-viking-land-assault-vs-ground-only.jpg","download_url":"./media/w27_drill_sc2-ab-t01-viking-land-assault-vs-ground-only.mp4","search":"sc2-ab-t01-viking-land-assault-vs-ground-only viking land assault vs. ground only ability-mastery tvp (viking land vs ground-only): 8 viking-fighters killing 1 colossus then landing (403 assault mode) to wipe 5 stalkers when zero air remains ability mastery \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Loss","title":"Cyclone Lockon Kite vs. Stalker Immortal","subtitle":"Cyclone Lock-On Kite (TvP): 4 Cyclones + 4 Hellions kiting 8 Stalkers + 2 Immortals at max Lock-On range","src":"./media/w27_drill_sc2-kit-k01-tvp-cyclone-lockon-kite-vs-stalker-immortal.mp4","poster":"./media/w27_drill_sc2-kit-k01-tvp-cyclone-lockon-kite-vs-stalker-immortal.jpg","download_url":"./media/w27_drill_sc2-kit-k01-tvp-cyclone-lockon-kite-vs-stalker-immortal.mp4","search":"sc2-kit-k01-tvp-cyclone-lockon-kite-vs-stalker-immortal cyclone lockon kite vs. stalker immortal cyclone lock-on kite (tvp): 4 cyclones + 4 hellions kiting 8 stalkers + 2 immortals at max lock-on range kiting & firing arcs \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Loss \u00b7 0.88\u00d7 trade","title":"Bio Viking Binary Carrier Snipe","subtitle":"14 Vikings + 16 Stim/CombatShield Marines + 2 Medivacs vs 5 Carriers + 2 Archons + 2 PsiStorm High Templar executing pure Carrier hull focus-fire under Storm/Archon pressure","src":"./media/w27_drill_sc2-car-b02-tvp-bio-viking-binary-carrier-snipe.mp4","poster":"./media/w27_drill_sc2-car-b02-tvp-bio-viking-binary-carrier-snipe.jpg","download_url":"./media/w27_drill_sc2-car-b02-tvp-bio-viking-binary-carrier-snipe.mp4","search":"sc2-car-b02-tvp-bio-viking-binary-carrier-snipe bio viking binary carrier snipe 14 vikings + 16 stim/combatshield marines + 2 medivacs vs 5 carriers + 2 archons + 2 psistorm high templar executing pure carrier hull focus-fire under storm/archon pressure air-to-air fights \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Loss \u00b7 0.79\u00d7 trade","title":"Single Spawn Bio Split Arc vs. Tank Bane","subtitle":"Single-Spawn Bio Split-Arc (TvZ): 16 Stim Marines + 6 Marauders + 2 Medivacs starting in ONE clump dynamically fanning into an anti-splash arc vs 8 Speed Banelings + 18 Speedlings + 6 Roaches + 3 Ravagers","src":"./media/w27_drill_sc2-flk-f06-tvz-single-spawn-bio-split-arc-vs-tank-bane.mp4","poster":"./media/w27_drill_sc2-flk-f06-tvz-single-spawn-bio-split-arc-vs-tank-bane.jpg","download_url":"./media/w27_drill_sc2-flk-f06-tvz-single-spawn-bio-split-arc-vs-tank-bane.mp4","search":"sc2-flk-f06-tvz-single-spawn-bio-split-arc-vs-tank-bane single spawn bio split arc vs. tank bane single-spawn bio split-arc (tvz): 16 stim marines + 6 marauders + 2 medivacs starting in one clump dynamically fanning into an anti-splash arc vs 8 speed banelings + 18 speedlings + 6 roaches + 3 ravagers flanking siege lines \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Loss \u00b7 0.79\u00d7 trade","title":"Blind Uphill Scan Tank Break","subtitle":"Blind Uphill Scan + Tank Break (TvP): 3 Sieged Tanks + 10 Stim Marines + Orbital Command (100 energy, 0 flyers) scanning high ground to break 8 Stalkers + 2 Immortals","src":"./media/w27_drill_sc2-rmp-h06-tvp-blind-uphill-scan-tank-break.mp4","poster":"./media/w27_drill_sc2-rmp-h06-tvp-blind-uphill-scan-tank-break.jpg","download_url":"./media/w27_drill_sc2-rmp-h06-tvp-blind-uphill-scan-tank-break.mp4","search":"sc2-rmp-h06-tvp-blind-uphill-scan-tank-break blind uphill scan tank break blind uphill scan + tank break (tvp): 3 sieged tanks + 10 stim marines + orbital command (100 energy, 0 flyers) scanning high ground to break 8 stalkers + 2 immortals ramp & high-ground fights \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.78\u00d7 trade","title":"Warpprism Immortal Juggle vs. Roach Ravager","subtitle":"PvZ Warp Prism Juggle: 1 Warp Prism + 3 Immortals + 4 Blink Stalkers vs 12 Speed Roaches + 4 Ravagers","src":"./media/w27_drill_sc2-real-p16-warpprism-immortal-juggle-vs-roach-ravager.mp4","poster":"./media/w27_drill_sc2-real-p16-warpprism-immortal-juggle-vs-roach-ravager.jpg","download_url":"./media/w27_drill_sc2-real-p16-warpprism-immortal-juggle-vs-roach-ravager.mp4","search":"sc2-real-p16-warpprism-immortal-juggle-vs-roach-ravager warpprism immortal juggle vs. roach ravager pvz warp prism juggle: 1 warp prism + 3 immortals + 4 blink stalkers vs 12 speed roaches + 4 ravagers dropships & nydus worms \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.75\u00d7 trade","title":"Stalker Immortal Retreat Locusts","subtitle":"10 Blink Stalkers + 4 Immortals vs mixed 6 Swarm Hosts + 8 Speed Roaches + 4 Hydralisks (12t Swarm Host standoff, 8t front vision)","src":"./media/w27_drill_sc2-sh-d02-pvz-stalker-immortal-retreat-locusts.mp4","poster":"./media/w27_drill_sc2-sh-d02-pvz-stalker-immortal-retreat-locusts.jpg","download_url":"./media/w27_drill_sc2-sh-d02-pvz-stalker-immortal-retreat-locusts.mp4","search":"sc2-sh-d02-pvz-stalker-immortal-retreat-locusts stalker immortal retreat locusts 10 blink stalkers + 4 immortals vs mixed 6 swarm hosts + 8 speed roaches + 4 hydralisks (12t swarm host standoff, 8t front vision) kiting & firing arcs \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Fail \u00b7 0.60\u00d7 trade","title":"Widow Mine Drop Drones","subtitle":"Worker-Runby TvZ (Widow Mine Drop): Loaded Medivac dropping 2 Drilling-Claws Widow Mines into 16 mining Drones + 1 Queen","src":"./media/w27_drill_sc2-runby-ro01-tvz-widow-mine-drop-drones.mp4","poster":"./media/w27_drill_sc2-runby-ro01-tvz-widow-mine-drop-drones.jpg","download_url":"./media/w27_drill_sc2-runby-ro01-tvz-widow-mine-drop-drones.mp4","search":"sc2-runby-ro01-tvz-widow-mine-drop-drones widow mine drop drones worker-runby tvz (widow mine drop): loaded medivac dropping 2 drilling-claws widow mines into 16 mining drones + 1 queen mineral-line raids \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"loss","result_label":"Loss \u00b7 0.44\u00d7 trade","title":"Baneling Landmine Trap vs. Bio","subtitle":"Baneling Landmine Ambush (ZvT): 6 Burrowed Banelings + 20 Speedlings + 6 Banelings detonating under 20 Stim Marines + 4 Marauders + 2 Medivacs","src":"./media/w27_drill_sc2-brw-u03-zvt-baneling-landmine-trap-vs-bio.mp4","poster":"./media/w27_drill_sc2-brw-u03-zvt-baneling-landmine-trap-vs-bio.jpg","download_url":"./media/w27_drill_sc2-brw-u03-zvt-baneling-landmine-trap-vs-bio.mp4","search":"sc2-brw-u03-zvt-baneling-landmine-trap-vs-bio baneling landmine trap vs. bio baneling landmine ambush (zvt): 6 burrowed banelings + 20 speedlings + 6 banelings detonating under 20 stim marines + 4 marauders + 2 medivacs burrow & ambush \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Loss \u00b7 0.38\u00d7 trade","title":"Tank Marine vs. Roach Ling","subtitle":"Real SC2: 2 Siege Tanks + 8 Marines vs 8 Roaches + 12 Zerglings (tank siege discipline)","src":"./media/w27_drill_sc2-real-t02-tank-marine-vs-roach-ling.mp4","poster":"./media/w27_drill_sc2-real-t02-tank-marine-vs-roach-ling.jpg","download_url":"./media/w27_drill_sc2-real-t02-tank-marine-vs-roach-ling.mp4","search":"sc2-real-t02-tank-marine-vs-roach-ling tank marine vs. roach ling real sc2: 2 siege tanks + 8 marines vs 8 roaches + 12 zerglings (tank siege discipline) kiting & firing arcs \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.35\u00d7 trade","title":"Speedling Flood Incomplete Wall Hold","subtitle":"1 Adept + 2 Stalkers + 1 Shield Battery + 12 Probes behind Gateway/Core choke holding vs 18 Speedlings","src":"./media/w27_drill_sc2-pvz-m02-speedling-flood-incomplete-wall-hold.mp4","poster":"./media/w27_drill_sc2-pvz-m02-speedling-flood-incomplete-wall-hold.jpg","download_url":"./media/w27_drill_sc2-pvz-m02-speedling-flood-incomplete-wall-hold.mp4","search":"sc2-pvz-m02-speedling-flood-incomplete-wall-hold speedling flood incomplete wall hold 1 adept + 2 stalkers + 1 shield battery + 12 probes behind gateway/core choke holding vs 18 speedlings holding early rushes \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Loss \u00b7 0.33\u00d7 trade","title":"Cloaked Ghost Bio vs. Spores Roach Hydra","subtitle":"Detection-First TvZ (Ghost Cloak): 4 Cloaked Ghosts + 12 Stim Marines + 4 Marauders + 2 Medivacs sniping 2 Spore Crawlers vs 10 Roaches + 8 Hydralisks","src":"./media/w27_drill_sc2-det-d12-t-cloaked-ghost-bio-vs-spores-roach-hydra.mp4","poster":"./media/w27_drill_sc2-det-d12-t-cloaked-ghost-bio-vs-spores-roach-hydra.jpg","download_url":"./media/w27_drill_sc2-det-d12-t-cloaked-ghost-bio-vs-spores-roach-hydra.mp4","search":"sc2-det-d12-t-cloaked-ghost-bio-vs-spores-roach-hydra cloaked ghost bio vs. spores roach hydra detection-first tvz (ghost cloak): 4 cloaked ghosts + 12 stim marines + 4 marauders + 2 medivacs sniping 2 spore crawlers vs 10 roaches + 8 hydralisks sniping detectors \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.33\u00d7 trade","title":"Blind Uphill Hallucinated Phoenix Vision","subtitle":"Blind Uphill Hallucinated Phoenix Vision (PvZ): 8 Blink Stalkers + 2 Immortals + 1 Sentry (100 energy, 0 Observers) spawning Hallucinated Phoenix to spot uphill 8 Hydralisks + 2 Lurkers","src":"./media/w27_drill_sc2-rmp-h07-pvz-blind-uphill-halluc-phoenix-vision.mp4","poster":"./media/w27_drill_sc2-rmp-h07-pvz-blind-uphill-halluc-phoenix-vision.jpg","download_url":"./media/w27_drill_sc2-rmp-h07-pvz-blind-uphill-halluc-phoenix-vision.mp4","search":"sc2-rmp-h07-pvz-blind-uphill-halluc-phoenix-vision blind uphill hallucinated phoenix vision blind uphill hallucinated phoenix vision (pvz): 8 blink stalkers + 2 immortals + 1 sentry (100 energy, 0 observers) spawning hallucinated phoenix to spot uphill 8 hydralisks + 2 lurkers ramp & high-ground fights \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.32\u00d7 trade","title":"Zealot Stalker vs. Bio","subtitle":"Real SC2: 4 Zealots + 4 Stalkers vs 12 Marines + 3 Marauders (melee + ranged stutter-step)","src":"./media/w27_drill_sc2-real-p01-zealot-stalker-vs-bio.mp4","poster":"./media/w27_drill_sc2-real-p01-zealot-stalker-vs-bio.jpg","download_url":"./media/w27_drill_sc2-real-p01-zealot-stalker-vs-bio.mp4","search":"sc2-real-p01-zealot-stalker-vs-bio zealot stalker vs. bio real sc2: 4 zealots + 4 stalkers vs 12 marines + 3 marauders (melee + ranged stutter-step) kiting & firing arcs \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.31\u00d7 trade","title":"Shield Battery Overcharge Hold","subtitle":"4 Blink Stalkers + 2 powered Shield Batteries + 12 Probes at main Nexus defending vs 6 Blink Stalkers + 1 Immortal pressure","src":"./media/w27_drill_sc2-pvp-m02-shield-battery-overcharge-hold.mp4","poster":"./media/w27_drill_sc2-pvp-m02-shield-battery-overcharge-hold.jpg","download_url":"./media/w27_drill_sc2-pvp-m02-shield-battery-overcharge-hold.mp4","search":"sc2-pvp-m02-shield-battery-overcharge-hold shield battery overcharge hold 4 blink stalkers + 2 powered shield batteries + 12 probes at main nexus defending vs 6 blink stalkers + 1 immortal pressure holding early rushes \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"loss","result_label":"Fail \u00b7 0.31\u00d7 trade","title":"Full Lifecycle vs. 15 Kiting Probes","subtitle":"Full-Lifecycle Worker-Rush Regression (ZvP): 16 Drones + Hatchery + Spawning Pool + 75M mining through & wiping 15 cooldown-weaving kiting Probes","src":"./media/w27_drill_sc2-reg-r14-zvp-full-lifecycle-vs-15-kiting-probes.mp4","poster":"./media/w27_drill_sc2-reg-r14-zvp-full-lifecycle-vs-15-kiting-probes.jpg","download_url":"./media/w27_drill_sc2-reg-r14-zvp-full-lifecycle-vs-15-kiting-probes.mp4","search":"sc2-reg-r14-zvp-full-lifecycle-vs-15-kiting-probes full lifecycle vs. 15 kiting probes full-lifecycle worker-rush regression (zvp): 16 drones + hatchery + spawning pool + 75m mining through & wiping 15 cooldown-weaving kiting probes past ladder losses \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Fail \u00b7 0.31\u00d7 trade","title":"Full Lifecycle vs. 15 Kiting Probes","subtitle":"Full-Lifecycle Worker-Rush Regression (TvP): 16 SCVs + CC + Depot + Barracks + 75M skipping Rax#2/Depot#2 while mining through and wiping 15 cooldown-weaving kiting Probes","src":"./media/w27_drill_sc2-reg-r15-tvp-full-lifecycle-vs-15-kiting-probes.mp4","poster":"./media/w27_drill_sc2-reg-r15-tvp-full-lifecycle-vs-15-kiting-probes.jpg","download_url":"./media/w27_drill_sc2-reg-r15-tvp-full-lifecycle-vs-15-kiting-probes.mp4","search":"sc2-reg-r15-tvp-full-lifecycle-vs-15-kiting-probes full lifecycle vs. 15 kiting probes full-lifecycle worker-rush regression (tvp): 16 scvs + cc + depot + barracks + 75m skipping rax#2/depot#2 while mining through and wiping 15 cooldown-weaving kiting probes past ladder losses \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.28\u00d7 trade","title":"Non-Blink DT Stalker vs. Turrets Bio","subtitle":"Detection-First PvT (No Blink): 4 Dark Templars + 8 Stalkers sniping 2 Missile Turrets first to blind 14 Marines + 4 Marauders + 1 Medivac","src":"./media/w27_drill_sc2-det-d01-p-nonblink-dt-stalker-vs-turrets-bio.mp4","poster":"./media/w27_drill_sc2-det-d01-p-nonblink-dt-stalker-vs-turrets-bio.jpg","download_url":"./media/w27_drill_sc2-det-d01-p-nonblink-dt-stalker-vs-turrets-bio.mp4","search":"sc2-det-d01-p-nonblink-dt-stalker-vs-turrets-bio non-blink dt stalker vs. turrets bio detection-first pvt (no blink): 4 dark templars + 8 stalkers sniping 2 missile turrets first to blind 14 marines + 4 marauders + 1 medivac sniping detectors \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Loss \u00b7 0.25\u00d7 trade","title":"Bio Split vs. Disruptor Colossus","subtitle":"Bio Splash Split (TvP): 16 Stim Marines + 6 Marauders + 4 Vikings + 2 Medivacs splitting vs 2 Disruptors + 2 Colossi + 8 Blink Stalkers","src":"./media/w27_drill_sc2-kit-k04-tvp-bio-split-vs-disruptor-colossus.mp4","poster":"./media/w27_drill_sc2-kit-k04-tvp-bio-split-vs-disruptor-colossus.jpg","download_url":"./media/w27_drill_sc2-kit-k04-tvp-bio-split-vs-disruptor-colossus.mp4","search":"sc2-kit-k04-tvp-bio-split-vs-disruptor-colossus bio split vs. disruptor colossus bio splash split (tvp): 16 stim marines + 6 marauders + 4 vikings + 2 medivacs splitting vs 2 disruptors + 2 colossi + 8 blink stalkers kiting & firing arcs \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"loss","result_label":"Loss \u00b7 0.25\u00d7 trade","title":"Drone Hold vs. 15-Probe Rush","subtitle":"Replay Regression (ZvP): 16 Drones at main Hatchery defending vs 15-Probe all-in worker rush","src":"./media/w27_drill_sc2-reg-r02-prod5138248-zvp-drone-hold-vs-15probe-rush.mp4","poster":"./media/w27_drill_sc2-reg-r02-prod5138248-zvp-drone-hold-vs-15probe-rush.jpg","download_url":"./media/w27_drill_sc2-reg-r02-prod5138248-zvp-drone-hold-vs-15probe-rush.mp4","search":"sc2-reg-r02-prod5138248-zvp-drone-hold-vs-15probe-rush drone hold vs. 15-probe rush replay regression (zvp): 16 drones at main hatchery defending vs 15-probe all-in worker rush past ladder losses \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Loss \u00b7 0.25\u00d7 trade","title":"SCV Hold vs. 15-Probe Rush","subtitle":"Replay Regression (TvP): 16 SCVs at main Command Center defending vs 15-Probe all-in worker rush","src":"./media/w27_drill_sc2-reg-r05-prod5140013-tvp-scv-hold-vs-15probe-rush.mp4","poster":"./media/w27_drill_sc2-reg-r05-prod5140013-tvp-scv-hold-vs-15probe-rush.jpg","download_url":"./media/w27_drill_sc2-reg-r05-prod5140013-tvp-scv-hold-vs-15probe-rush.mp4","search":"sc2-reg-r05-prod5140013-tvp-scv-hold-vs-15probe-rush scv hold vs. 15-probe rush replay regression (tvp): 16 scvs at main command center defending vs 15-probe all-in worker rush past ladder losses \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Fail \u00b7 0.25\u00d7 trade","title":"Full Lifecycle vs. 15 Kiting Probes","subtitle":"Full-Lifecycle Worker-Rush Regression (PvP): 16 Probes + Nexus + Pylon + Gateway + 75M mining & Chrono-boosting Zealots (skipping Gate#2) to wipe 15 kiting Probes","src":"./media/w27_drill_sc2-reg-r16-pvp-full-lifecycle-vs-15-kiting-probes.mp4","poster":"./media/w27_drill_sc2-reg-r16-pvp-full-lifecycle-vs-15-kiting-probes.jpg","download_url":"./media/w27_drill_sc2-reg-r16-pvp-full-lifecycle-vs-15-kiting-probes.mp4","search":"sc2-reg-r16-pvp-full-lifecycle-vs-15-kiting-probes full lifecycle vs. 15 kiting probes full-lifecycle worker-rush regression (pvp): 16 probes + nexus + pylon + gateway + 75m mining & chrono-boosting zealots (skipping gate#2) to wipe 15 kiting probes past ladder losses \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.24\u00d7 trade","title":"DT Blink Snipe Planetary","subtitle":"Detection-First DT Blink PF Sweep: 27 +3 Shadow-Stride Dark Templars splitting onto BOTH Missile Turrets (detection) FIRST to blind the Terran fortress, then destroying the Planetary Fortress, 6 Sieged Tanks, 10 Repair SCVs, 24 Marines, 8 Marauders, 6 Hellbats, and 3 Medivacs while cloaked","src":"./media/w27_drill_sc2-real-p15-dt-blink-snipe-planetary.mp4","poster":"./media/w27_drill_sc2-real-p15-dt-blink-snipe-planetary.jpg","download_url":"./media/w27_drill_sc2-real-p15-dt-blink-snipe-planetary.mp4","search":"sc2-real-p15-dt-blink-snipe-planetary dt blink snipe planetary detection-first dt blink pf sweep: 27 +3 shadow-stride dark templars splitting onto both missile turrets (detection) first to blind the terran fortress, then destroying the planetary fortress, 6 sieged tanks, 10 repair scvs, 24 marines, 8 marauders, 6 hellbats, and 3 medivacs while cloaked sniping detectors \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.23\u00d7 trade","title":"DT Phoenix vs. Overseers Roach Ravager","subtitle":"Detection-First PvZ (Mobile Detector): 4 Dark Templars + 4 Phoenixes + 4 Stalkers sniping 2 Overseers so DTs sweep 12 Roaches + 3 Ravagers","src":"./media/w27_drill_sc2-det-d04-p-dt-phoenix-vs-overseers-roach-ravager.mp4","poster":"./media/w27_drill_sc2-det-d04-p-dt-phoenix-vs-overseers-roach-ravager.jpg","download_url":"./media/w27_drill_sc2-det-d04-p-dt-phoenix-vs-overseers-roach-ravager.mp4","search":"sc2-det-d04-p-dt-phoenix-vs-overseers-roach-ravager dt phoenix vs. overseers roach ravager detection-first pvz (mobile detector): 4 dark templars + 4 phoenixes + 4 stalkers sniping 2 overseers so dts sweep 12 roaches + 3 ravagers sniping detectors \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"loss","result_label":"Loss \u00b7 0.22\u00d7 trade","title":"Single Spawn Ling Roach Wrap vs. Bio Tank","subtitle":"Single-Spawn Ling/Roach Wrap (ZvT): 24 Speedlings + 10 Speed Roaches starting in ONE cohesive clump dynamically wrapping 2 Sieged Tanks + 14 Marines + 4 Marauders","src":"./media/w27_drill_sc2-flk-f05-zvt-single-spawn-ling-roach-wrap-vs-bio-tank.mp4","poster":"./media/w27_drill_sc2-flk-f05-zvt-single-spawn-ling-roach-wrap-vs-bio-tank.jpg","download_url":"./media/w27_drill_sc2-flk-f05-zvt-single-spawn-ling-roach-wrap-vs-bio-tank.mp4","search":"sc2-flk-f05-zvt-single-spawn-ling-roach-wrap-vs-bio-tank single spawn ling roach wrap vs. bio tank single-spawn ling/roach wrap (zvt): 24 speedlings + 10 speed roaches starting in one cohesive clump dynamically wrapping 2 sieged tanks + 14 marines + 4 marauders flanking siege lines \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.21\u00d7 trade","title":"Nexus Energy Recharge High Templar","subtitle":"Ability-Mastery PvT (5.0.14 Nexus Energy Recharge): Main Nexus (100 energy) recharging low-energy High Templars (25 energy) + 6 Stalkers to Storm 16 Stim Marines","src":"./media/w27_drill_sc2-ab-p09-nexus-energy-recharge-ht-5014.mp4","poster":"./media/w27_drill_sc2-ab-p09-nexus-energy-recharge-ht-5014.jpg","download_url":"./media/w27_drill_sc2-ab-p09-nexus-energy-recharge-ht-5014.mp4","search":"sc2-ab-p09-nexus-energy-recharge-ht-5014 nexus energy recharge high templar ability-mastery pvt (5.0.14 nexus energy recharge): main nexus (100 energy) recharging low-energy high templars (25 energy) + 6 stalkers to storm 16 stim marines ability mastery \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.19\u00d7 trade","title":"Probe Hold vs. 15-Probe Rush","subtitle":"Replay Regression (PvP): 16 Probes at main Nexus defending vs 15-Probe all-in worker rush","src":"./media/w27_drill_sc2-reg-r06-prod5140055-pvp-probe-hold-vs-15probe-rush.mp4","poster":"./media/w27_drill_sc2-reg-r06-prod5140055-pvp-probe-hold-vs-15probe-rush.jpg","download_url":"./media/w27_drill_sc2-reg-r06-prod5140055-pvp-probe-hold-vs-15probe-rush.mp4","search":"sc2-reg-r06-prod5140055-pvp-probe-hold-vs-15probe-rush probe hold vs. 15-probe rush replay regression (pvp): 16 probes at main nexus defending vs 15-probe all-in worker rush past ladder losses \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"loss","result_label":"Loss \u00b7 0.18\u00d7 trade","title":"Burrowed Roach Corruptor vs. Observers Stalker Immortal","subtitle":"Detection-First ZvP (Mobile Detector): 12 Tunneling-Claws Roaches + 4 Corruptors + 6 Hydralisks + 1 Overseer revealing & sniping 2 Observers to enable free burrow-heal vs 8 Stalkers + 3 Immortals","src":"./media/w27_drill_sc2-det-d17-z-burrowed-roach-corruptor-vs-observers-stalker-immortal.mp4","poster":"./media/w27_drill_sc2-det-d17-z-burrowed-roach-corruptor-vs-observers-stalker-immortal.jpg","download_url":"./media/w27_drill_sc2-det-d17-z-burrowed-roach-corruptor-vs-observers-stalker-immortal.mp4","search":"sc2-det-d17-z-burrowed-roach-corruptor-vs-observers-stalker-immortal burrowed roach corruptor vs. observers stalker immortal detection-first zvp (mobile detector): 12 tunneling-claws roaches + 4 corruptors + 6 hydralisks + 1 overseer revealing & sniping 2 observers to enable free burrow-heal vs 8 stalkers + 3 immortals sniping detectors \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Loss \u00b7 0.16\u00d7 trade","title":"Non-Blink DT Stalker vs. Cannon Zealot Stalker","subtitle":"Detection-First PvP (No Blink): 4 Dark Templars + 6 Stalkers sniping 2 Photon Cannons first to blind 6 Zealots + 6 Stalkers","src":"./media/w27_drill_sc2-det-d02-p-nonblink-dt-stalker-vs-cannon-zealot-stalker.mp4","poster":"./media/w27_drill_sc2-det-d02-p-nonblink-dt-stalker-vs-cannon-zealot-stalker.jpg","download_url":"./media/w27_drill_sc2-det-d02-p-nonblink-dt-stalker-vs-cannon-zealot-stalker.mp4","search":"sc2-det-d02-p-nonblink-dt-stalker-vs-cannon-zealot-stalker non-blink dt stalker vs. cannon zealot stalker detection-first pvp (no blink): 4 dark templars + 6 stalkers sniping 2 photon cannons first to blind 6 zealots + 6 stalkers sniping detectors \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"loss","result_label":"Loss","title":"Viper Parasitic Bomb vs. Air Flock","subtitle":"Ability-Mastery ZvT (Viper Parasitic Bomb Isolated): 3 Vipers (160 energy) + 10 Corruptors bombing a tight flock of 16 Vikings + 4 Banshees","src":"./media/w27_drill_sc2-ab-z02-viper-parasitic-bomb-vs-air-flock.mp4","poster":"./media/w27_drill_sc2-ab-z02-viper-parasitic-bomb-vs-air-flock.jpg","download_url":"./media/w27_drill_sc2-ab-z02-viper-parasitic-bomb-vs-air-flock.mp4","search":"sc2-ab-z02-viper-parasitic-bomb-vs-air-flock viper parasitic bomb vs. air flock ability-mastery zvt (viper parasitic bomb isolated): 3 vipers (160 energy) + 10 corruptors bombing a tight flock of 16 vikings + 4 banshees ability mastery \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"loss","result_label":"Loss","title":"Infestor Burrowed Fungal Neural Bio Tank","subtitle":"Burrowed Infestor Ambush (ZvT): 3 Burrowed Infestors + 18 Speedlings + 6 Speed Banelings unburrowing for Fungal + Neural vs 16 Stim Marines + 3 Sieged Tanks + 2 Medivacs + 1 Raven (detector)","src":"./media/w27_drill_sc2-brw-u05-zvt-infestor-burrowed-fungal-neural-bio-tank.mp4","poster":"./media/w27_drill_sc2-brw-u05-zvt-infestor-burrowed-fungal-neural-bio-tank.jpg","download_url":"./media/w27_drill_sc2-brw-u05-zvt-infestor-burrowed-fungal-neural-bio-tank.mp4","search":"sc2-brw-u05-zvt-infestor-burrowed-fungal-neural-bio-tank infestor burrowed fungal neural bio tank burrowed infestor ambush (zvt): 3 burrowed infestors + 18 speedlings + 6 speed banelings unburrowing for fungal + neural vs 16 stim marines + 3 sieged tanks + 2 medivacs + 1 raven (detector) burrow & ambush \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Terran","outcome":"loss","result_label":"Fail","title":"Blueflame Hellion Runby Drones","subtitle":"Worker-Runby TvZ (Blue-Flame Hellions): 4 Infernal-Preigniter Hellions roasting 16 mining Drones + 2 Queens","src":"./media/w27_drill_sc2-runby-ro04-tvz-blueflame-hellion-runby-drones.mp4","poster":"./media/w27_drill_sc2-runby-ro04-tvz-blueflame-hellion-runby-drones.jpg","download_url":"./media/w27_drill_sc2-runby-ro04-tvz-blueflame-hellion-runby-drones.mp4","search":"sc2-runby-ro04-tvz-blueflame-hellion-runby-drones blueflame hellion runby drones worker-runby tvz (blue-flame hellions): 4 infernal-preigniter hellions roasting 16 mining drones + 2 queens mineral-line raids \u00b7 terran drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"loss","result_label":"Fail","title":"Baneling Drop Probes","subtitle":"Worker-Runby ZvP (Baneling Drop): Loaded Dropperlord raining 4 Speed Banelings onto 16 mining Probes + 2 Stalkers","src":"./media/w27_drill_sc2-runby-ro26-zvp-baneling-drop-probes.mp4","poster":"./media/w27_drill_sc2-runby-ro26-zvp-baneling-drop-probes.jpg","download_url":"./media/w27_drill_sc2-runby-ro26-zvp-baneling-drop-probes.mp4","search":"sc2-runby-ro26-zvp-baneling-drop-probes baneling drop probes worker-runby zvp (baneling drop): loaded dropperlord raining 4 speed banelings onto 16 mining probes + 2 stalkers mineral-line raids \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Protoss","outcome":"loss","result_label":"Fail","title":"Warp Prism Archon Drop Juggle","subtitle":"Warp Prism Archon Drop (PvZ): Loaded Speed Warp Prism juggling 2 Archons at enemy active Hatchery mineral line vs 16 mining Drones + 2 Queens + 6 Roaches + 8 Speedlings","src":"./media/w27_drill_sc2-trn-n05-pvz-warp-prism-archon-drop-juggle.mp4","poster":"./media/w27_drill_sc2-trn-n05-pvz-warp-prism-archon-drop-juggle.jpg","download_url":"./media/w27_drill_sc2-trn-n05-pvz-warp-prism-archon-drop-juggle.mp4","search":"sc2-trn-n05-pvz-warp-prism-archon-drop-juggle warp prism archon drop juggle warp prism archon drop (pvz): loaded speed warp prism juggling 2 archons at enemy active hatchery mineral line vs 16 mining drones + 2 queens + 6 roaches + 8 speedlings dropships & nydus worms \u00b7 protoss drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"loss","result_label":"Loss","title":"Nydus Roach Queen Hydra Unload","subtitle":"Nydus Worm Unload (ZvP): Pre-loaded Nydus Canal unloading 6 Roaches + 2 Queens + 4 Hydralisks vs 6 Stalkers + 2 Immortals + 4 Zealots","src":"./media/w27_drill_sc2-trn-n09-zvp-nydus-roach-queen-hydra-unload.mp4","poster":"./media/w27_drill_sc2-trn-n09-zvp-nydus-roach-queen-hydra-unload.jpg","download_url":"./media/w27_drill_sc2-trn-n09-zvp-nydus-roach-queen-hydra-unload.mp4","search":"sc2-trn-n09-zvp-nydus-roach-queen-hydra-unload nydus roach queen hydra unload nydus worm unload (zvp): pre-loaded nydus canal unloading 6 roaches + 2 queens + 4 hydralisks vs 6 stalkers + 2 immortals + 4 zealots dropships & nydus worms \u00b7 zerg drill"},{"release":"Wave 28","category":"Micro & Spell Drills","race":"Zerg","outcome":"loss","result_label":"Loss","title":"Dropperlord Baneling Rain Bio","subtitle":"Dropperlord Baneling Rain (ZvT): 2 Speed Dropperlords raining 8 Speed Banelings + 16 Speedlings onto 18 Stim Marines + 4 Marauders + 2 Medivacs","src":"./media/w27_drill_sc2-trn-n12-zvt-dropperlord-baneling-rain-bio.mp4","poster":"./media/w27_drill_sc2-trn-n12-zvt-dropperlord-baneling-rain-bio.jpg","download_url":"./media/w27_drill_sc2-trn-n12-zvt-dropperlord-baneling-rain-bio.mp4","search":"sc2-trn-n12-zvt-dropperlord-baneling-rain-bio dropperlord baneling rain bio dropperlord baneling rain (zvt): 2 speed dropperlords raining 8 speed banelings + 16 speedlings onto 18 stim marines + 4 marauders + 2 medivacs dropships & nydus worms \u00b7 zerg drill"}];
+  const PAGE_SIZE = 8;
+  let visibleLimit = PAGE_SIZE;
+
+  const fCat = document.getElementById('f-cat');
+  const fRace = document.getElementById('f-race');
+  const fOut = document.getElementById('f-out');
+  const fSearch = document.getElementById('f-search');
+  const grid = document.getElementById('gallery-grid');
+  const countEl = document.getElementById('gallery-count');
+  const moreWrap = document.getElementById('gallery-more-wrap');
+  const moreBtn = document.getElementById('gallery-more-btn');
+
+  function esc(s) {
+    return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  }
+
+  function cardHtml(it, idx) {
+    const resCls = it.outcome === 'win' ? 't-win' : (it.outcome === 'loss' ? 't-loss' : 't-muted');
+    const dlUrl = it.download_url || it.src;
+    const pAttr = it.poster ? ' poster="' + esc(it.poster) + '"' : '';
+    const pre = idx < 4 ? 'metadata' : 'none';
+    const media =
+      '<div class="clip-video-wrap">' +
+        '<video class="clip-video" controls playsinline webkit-playsinline preload="' + pre + '"' + pAttr + '>' +
+          '<source src="' + esc(it.src) + '" type="video/mp4" />' +
+        '</video>' +
+      '</div>' +
+      '<div class="video-bar">' +
+        '<button type="button" class="text-btn video-theater-btn" data-video-src="' + esc(it.src) + '" data-video-poster="' + esc(it.poster || '') + '" data-video-title="' + esc(it.title) + '">Expand</button>' +
+        '<a class="text-btn" href="' + esc(dlUrl) + '" target="_blank" rel="noopener noreferrer">Download MP4</a>' +
+      '</div>';
+    return (
+      '<article class="clip-card">' +
+        '<div class="gallery-meta-row">' +
+          '<span>' + esc(it.release) + ' · ' + esc(it.category) + ' · ' + esc(it.race) + '</span>' +
+          '<span class="' + resCls + '">' + esc(it.result_label) + '</span>' +
+        '</div>' +
+        '<h4>' + esc(it.title) + '</h4>' +
+        '<figure class="clip-figure">' + media + '<figcaption>' + esc(it.subtitle) + '</figcaption></figure>' +
+      '</article>'
+    );
+  }
+
+  function render() {
+    const cat = fCat.value;
+    const race = fRace.value;
+    const out = fOut.value;
+    const q = (fSearch.value || '').trim().toLowerCase();
+    const filtered = ITEMS.filter(function(it) {
+      if (cat !== 'all' && it.category !== cat) return false;
+      if (race !== 'all' && it.race !== race) return false;
+      if (out !== 'all' && it.outcome !== out) return false;
+      if (q && (it.search || '').indexOf(q) === -1) return false;
+      return true;
+    });
+    const shown = filtered.slice(0, visibleLimit);
+    countEl.textContent = 'Showing ' + shown.length + ' of ' + filtered.length + ' recording' + (filtered.length === 1 ? '' : 's') + '.';
+    grid.innerHTML = shown.length
+      ? shown.map(cardHtml).join('')
+      : '<p class="t-muted">No recordings match those filters.</p>';
+    if (filtered.length > visibleLimit) {
+      moreWrap.style.display = 'block';
+      moreBtn.textContent = 'Show more recordings (' + (filtered.length - visibleLimit) + ' remaining)';
+    } else {
+      moreWrap.style.display = 'none';
+    }
+  }
+
+  [fCat, fRace, fOut].forEach(function(el) {
+    el.addEventListener('change', function() { visibleLimit = PAGE_SIZE; render(); });
+  });
+  fSearch.addEventListener('input', function() { visibleLimit = PAGE_SIZE; render(); });
+  moreBtn.addEventListener('click', function() { visibleLimit += PAGE_SIZE; render(); });
+  render();
+})();
+</script>
+
+</body>
+</html>
