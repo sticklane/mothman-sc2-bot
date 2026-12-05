@@ -48,6 +48,11 @@
          racket/string
          "../lib/neural/goal-cortex-weights.rkt"
          "../lib/neural/goal-cortex.rkt"
+         (only-in "../lib/pro-corpus-data.rkt"
+                  pro-scenario-band
+                  pro-scenario-band-p25
+                  pro-scenario-band-p50
+                  pro-scenario-band-p75)
          "../lib/plan/pro-curves.rkt"
          "../lib/sc2-game-constants.rkt"
          "../lib/sc2-mpq-replay-parser.rkt"
@@ -70,9 +75,13 @@
          load-pro-deep-specs
          score-pro-deep-5-axes
          evaluate-pro-deep-neural-alignment
+         evaluate-situational-curve-neural-alignment
          extract-pro-curve-rl-windows
          extract-mothman-arena-rl-windows
          fit-linear-value-baseline
+         fit-situational-value-baselines
+         predict-situational-value-baseline
+         summarize-per-situation-rl-metrics
          evaluate-awr-bce-loss
          evaluate-mothman-offline-rl-metrics
          build-tactical-arena-pg-scenarios
@@ -117,22 +126,24 @@
    race-sym
    enemy-race-sym
    matchup-str
+   situation-sym   ;; one of PRO-SITUATION-IDS (6 concrete game situations)
    sec
    win-val         ;; +1.0 win, -1.0 loss, 0.0 draw
    x               ;; 28-dim flvector
    y-beh           ;; 10-dim empirical behavior activation flvector
-   y-cf            ;; 10-dim physics + Pro-Deep counterfactual target flvector
+   y-cf            ;; 10-dim Per-Situation Pro-Curve + Pro-Deep counterfactual target flvector
    y-rl            ;; 10-dim Advantage-Weighted Offline RL target flvector
-   r-step          ;; scalar step reward
+   r-step          ;; scalar step reward against situation p25..p75 bands
    g-return        ;; discounted multi-step return G_t
-   v-base          ;; state-value baseline V(s_t)
-   advantage       ;; A_t = G_t - V(s_t)
+   v-base          ;; per-situation state-value baseline V(s_t, situation)
+   advantage       ;; A_t = G_t - V(s_t, situation)
    awr-weight      ;; clip(exp(A_t / tau), 0.25, 4.0)
    head-q-adv      ;; 10-dim counterfactual per-head Q-advantage flvector
    bank-stall-pen
    trickle-pen
    timing-lag-pen
-   orphan-pen)
+   orphan-pen
+   overdrone-pen)
   #:transparent)
 
 (struct tactical-pg-scenario
@@ -344,12 +355,22 @@
         (if (eq? v 'null) default v))
       default))
 
-(define (load-pro-deep-specs [json-path "/tmp/mothman_v2_media/pro_deep_v2.json"])
+(define DEFAULT-PRO-DEEP-CANDIDATES
+  '("/tmp/prod_replays_dec05/reports/pro_deep_w28_merged9.json"
+    "/tmp/mothman_v2_media/pro_deep_v2.json"))
+
+(define (load-pro-deep-specs [json-path #f])
+  (define eff-path
+    (cond
+      [(and (string? json-path) (file-exists? json-path)) json-path]
+      [else (for/first ([cand (in-list DEFAULT-PRO-DEEP-CANDIDATES)]
+                        #:when (file-exists? cand))
+              cand)]))
   (define raw-json
-    (and (string? json-path)
-         (file-exists? json-path)
+    (and (string? eff-path)
+         (file-exists? eff-path)
          (with-handlers ([exn:fail? (lambda (_) #f)])
-           (call-with-input-file json-path read-json))))
+           (call-with-input-file eff-path read-json))))
   (define by-mu (and (hash? raw-json) (jref raw-json 'by_matchup #f)))
   (define specs-ht (make-hash))
   (for ([mu (in-list ALL-MATCHUP-STRS)])
@@ -618,6 +639,164 @@
         'laws_total law-total
         'neural_alignment_score_100 (round-n mean-score 2)))
 
+;; Evaluates a neural cortex model across all 54 (9 matchups x 6 concrete game situations)
+;; Pro-Curve Situational Conditioning Probes:
+;;   1) macro-3base: balanced saturation, steady expand + upgrades
+;;   2) one-base-pressure-or-cheese: active 1-base pressure -> army + push high, workers + expand low
+;;   3) two-base-timing: outnumbered on >=48 workers vs enemy +2 timing -> suppress workers/expand, surge army + tech
+;;   4) capital-air-turtle: high aa-deficit + mineral/gas headroom + low home threat -> surge expand + tech + infra + sweep/push over passive hold
+;;   5) tech-harass-expand: T2 mobility/air harass with gas headroom -> tech + expand + controlled map presence
+;;   6) post-pressure-catchup: graduated out of cheese behind in bases (ch=0, bdiff<-0.20) -> surge expand + workers + tech
+(define (evaluate-situational-curve-neural-alignment mdl)
+  (define scores '())
+  (define sit-passes (make-hasheq))
+  (define sit-totals (make-hasheq))
+  (for ([s (in-list PRO-SITUATION-IDS)])
+    (hash-set! sit-passes s 0)
+    (hash-set! sit-totals s 0))
+
+  (for ([mu (in-list ALL-MATCHUP-STRS)])
+    (define-values (r er) (parse-matchup-races mu))
+
+    ;; 1. macro-3base (undisturbed 3-base macro at 5:30, 0.76 saturation)
+    (define gf-m3
+      (make-belief-consistent-goal-features
+       #:race r #:workers 43.0 #:ready-bases 3 #:ready-geysers 4
+       #:avail-min 380.0 #:avail-gas 220.0
+       #:our-bases 3 #:enemy-estimated-bases 3
+       #:t2-ready #t #:ally-army-supply 34.0 #:ally-army-val 2200.0
+       #:visible-enemy-val 2100.0 #:believed-enemy-val 2100.0
+       #:elapsed-sec 330.0))
+    (define y-m3 (evaluate-rl-model-probs mdl (goal-features->flvector gf-m3)))
+    (define ok-m3? (and (> (flvector-ref y-m3 0) 0.68) (> (flvector-ref y-m3 3) 0.45)))
+    (define sc-m3 (* 100.0 (- 1.0 (/ (+ (abs (- (flvector-ref y-m3 0) 0.85))
+                                        (abs (- (flvector-ref y-m3 3) 0.62)))
+                                     2.0))))
+
+    ;; 2. one-base-pressure-or-cheese (1-base commit at 2:45, cheese-window-rem = 0.80)
+    (define gf-1b
+      (make-belief-consistent-goal-features
+       #:race r #:workers 19.0 #:ready-bases 1 #:ready-geysers 1
+       #:avail-min 260.0 #:avail-gas 120.0
+       #:our-bases 1 #:enemy-estimated-bases 2
+       #:cheese-window-rem 0.80
+       #:ally-army-supply 20.0 #:ally-army-val 1350.0
+       #:visible-enemy-val 900.0 #:believed-enemy-val 950.0
+       #:elapsed-sec 165.0))
+    (define y-1b (evaluate-rl-model-probs mdl (goal-features->flvector gf-1b)))
+    (define ok-1b? (and (< (flvector-ref y-1b 0) 0.42)
+                        (< (flvector-ref y-1b 1) 0.30)
+                        (> (flvector-ref y-1b 5) 0.80)
+                        (> (flvector-ref y-1b 6) (flvector-ref y-1b 7))))
+    (define sc-1b (* 100.0 (- 1.0 (/ (+ (abs (- (flvector-ref y-1b 0) 0.12))
+                                        (abs (- (flvector-ref y-1b 1) 0.08))
+                                        (abs (- (flvector-ref y-1b 5) 0.90)))
+                                     3.0))))
+
+    ;; 3. two-base-timing / defensive-anti-allin (over-droned 54 workers vs enemy +2 2-base timing 4,800 val!)
+    (define w-2b-p50 (pro-situational-target-workers-at r er 10752 #:situation 'two-base-timing))
+    (define gf-2b
+      (make-belief-consistent-goal-features
+       #:race r #:workers (max 53.0 (+ w-2b-p50 5.0)) #:ready-bases 3 #:ready-geysers 5
+       #:avail-min 320.0 #:avail-gas 260.0
+       #:our-bases 4 #:enemy-estimated-bases 2
+       #:t2-ready #t #:enemy-upgrade-advantage 1.5
+       #:ally-army-supply 24.0 #:ally-army-val 1600.0
+       #:visible-enemy-val 4800.0 #:believed-enemy-val 4800.0
+       #:imminent-midmap-threat 0.45
+       #:elapsed-sec 480.0))
+    (define y-2b (evaluate-rl-model-probs mdl (goal-features->flvector gf-2b)))
+    (define ok-2b? (and (< (flvector-ref y-2b 0) 0.28)
+                        (< (flvector-ref y-2b 1) 0.28)
+                        (> (flvector-ref y-2b 5) 0.82)
+                        (> (flvector-ref y-2b 2) 0.65)))
+    (define sc-2b (* 100.0 (- 1.0 (/ (+ (abs (- (flvector-ref y-2b 0) 0.08))
+                                        (abs (- (flvector-ref y-2b 1) 0.10))
+                                        (abs (- (flvector-ref y-2b 5) 0.94))
+                                        (abs (- (flvector-ref y-2b 2) 0.84)))
+                                     4.0))))
+
+    ;; 4. capital-air-turtle (enemy massing capital air with passive home threat & mineral/gas headroom)
+    (define gf-ca
+      (make-belief-consistent-goal-features
+       #:race r #:workers 62.0 #:ready-bases 3 #:ready-geysers 6
+       #:avail-min 1150.0 #:avail-gas 680.0
+       #:facility-drain-ratio 0.28 #:open-slot-frac 0.20
+       #:our-bases 3 #:enemy-estimated-bases 5
+       #:t2-ready #t #:t3-ready #t
+       #:enemy-air-share 0.78 #:enemy-capital-air-count 5 #:ally-aa-share 0.22
+       #:ally-army-supply 64.0 #:ally-army-val 4400.0
+       #:visible-enemy-val 4200.0 #:believed-enemy-val 4500.0
+       #:home-enemy-val 0.0 #:sim-pre-shot-loss-frac 0.08
+       #:fog-staleness 0.45 #:elapsed-sec 600.0))
+    (define y-ca (evaluate-rl-model-probs mdl (goal-features->flvector gf-ca)))
+    (define ok-ca? (and (> (flvector-ref y-ca 1) 0.72)
+                        (> (flvector-ref y-ca 2) 0.78)
+                        (> (flvector-ref y-ca 4) 0.68)
+                        (> (flmax (flvector-ref y-ca 6) (flvector-ref y-ca 9))
+                           (flvector-ref y-ca 7))))
+    (define sc-ca (* 100.0 (- 1.0 (/ (+ (abs (- (flvector-ref y-ca 1) 0.88))
+                                        (abs (- (flvector-ref y-ca 2) 0.92))
+                                        (abs (- (flvector-ref y-ca 4) 0.84))
+                                        (abs (- (flvector-ref y-ca 7) 0.16))
+                                        (abs (- (flvector-ref y-ca 9) 0.84)))
+                                     5.0))))
+
+    ;; 5. tech-harass-expand (air/mobility tech harass + 3rd expand window)
+    (define gf-th
+      (make-belief-consistent-goal-features
+       #:race r #:workers 38.0 #:ready-bases 2 #:ready-geysers 3
+       #:avail-min 520.0 #:avail-gas 380.0
+       #:our-bases 2 #:enemy-estimated-bases 2
+       #:t2-ready #t #:enemy-air-share 0.28 #:ally-aa-share 0.10
+       #:ally-army-supply 28.0 #:ally-army-val 1950.0
+       #:visible-enemy-val 1750.0 #:believed-enemy-val 1800.0
+       #:elapsed-sec 285.0))
+    (define y-th (evaluate-rl-model-probs mdl (goal-features->flvector gf-th)))
+    (define ok-th? (and (> (flvector-ref y-th 1) 0.58)
+                        (> (flvector-ref y-th 2) 0.68)))
+    (define sc-th (* 100.0 (- 1.0 (/ (+ (abs (- (flvector-ref y-th 1) 0.76))
+                                        (abs (- (flvector-ref y-th 2) 0.82)))
+                                     2.0))))
+
+    ;; 6. post-pressure-catchup (vc graduation on 1 base vs 2.5 enemy bases, ch=0, no home breach)
+    (define gf-pp
+      (make-belief-consistent-goal-features
+       #:race r #:workers 22.0 #:ready-bases 1 #:ready-geysers 2
+       #:avail-min 440.0 #:avail-gas 180.0
+       #:our-bases 1 #:enemy-estimated-bases 2.5
+       #:cheese-window-rem 0.0 #:t2-ready #f
+       #:ally-army-supply 18.0 #:ally-army-val 1200.0
+       #:visible-enemy-val 1400.0 #:believed-enemy-val 1500.0
+       #:home-enemy-val 0.0 #:elapsed-sec 245.0))
+    (define y-pp (evaluate-rl-model-probs mdl (goal-features->flvector gf-pp)))
+    (define ok-pp? (and (> (flvector-ref y-pp 1) 0.72)
+                        (> (flvector-ref y-pp 0) 0.72)
+                        (> (flvector-ref y-pp 2) 0.62)))
+    (define sc-pp (* 100.0 (- 1.0 (/ (+ (abs (- (flvector-ref y-pp 1) 0.90))
+                                        (abs (- (flvector-ref y-pp 0) 0.88))
+                                        (abs (- (flvector-ref y-pp 2) 0.80)))
+                                     3.0))))
+
+    (for ([sit (in-list PRO-SITUATION-IDS)]
+          [ok? (in-list (list ok-m3? ok-1b? ok-2b? ok-ca? ok-th? ok-pp?))]
+          [sc  (in-list (list sc-m3 sc-1b sc-2b sc-ca sc-th sc-pp))])
+      (hash-update! sit-totals sit add1 0)
+      (when ok? (hash-update! sit-passes sit add1 0))
+      (set! scores (cons (flclamp sc 0.0 100.0) scores))))
+
+  (define mean-sc (/ (apply + scores) (exact->inexact (max 1 (length scores)))))
+  (define tot-pass (for/sum ([v (in-hash-values sit-passes)]) v))
+  (define tot-cnt  (for/sum ([v (in-hash-values sit-totals)]) v))
+  (hash 'probes_evaluated (length scores)
+        'situations_passed tot-pass
+        'situations_total tot-cnt
+        'by_situation_passed
+        (for/hash ([s (in-list PRO-SITUATION-IDS)])
+          (values s (hash 'passed (hash-ref sit-passes s 0)
+                          'total  (hash-ref sit-totals s 0))))
+        'situational_alignment_score_100 (round-n mean-sc 2)))
+
 ;; -----------------------------------------------------------------------------
 ;; 3. Benchmarks (a) & (c): Replay Trajectory, Pro-Curve + Pro-Deep Reward,
 ;;    Ridge Value Baseline V(s_t), AWR Weights & Doubly-Robust Off-Policy Eval
@@ -654,6 +833,15 @@
   '("Queen" "Hydralisk" "Mutalisk" "Corruptor" "Infestor"
     "Marine" "Ghost" "VikingFighter" "Cyclone" "Thor" "ThorAP" "Liberator" "Battlecruiser"
     "Stalker" "Sentry" "Phoenix" "VoidRay" "Carrier" "Tempest" "Archon" "HighTemplar"))
+(define HEAVY-CAP-AA-STRS
+  '("Corruptor" "Hydralisk" "VikingFighter" "Thor" "ThorAP" "Battlecruiser"
+    "Tempest" "VoidRay" "Carrier" "Phoenix" "Archon" "Stalker"))
+(define CAPITAL-AIR-UNIT-STRS
+  '("Battlecruiser" "Carrier" "Tempest" "BroodLord" "Mothership"))
+(define SPLASH-CLADE-UNIT-STRS
+  '("Colossus" "Disruptor" "Archon" "SiegeTank" "SiegeTankSieged" "WidowMine"
+    "WidowMineBurrowed" "Liberator" "LiberatorAG" "Baneling" "BanelingBurrowed"
+    "Ravager" "LurkerMP" "LurkerMPBurrowed" "Lurker" "BroodLord"))
 (define SIEGE-KILLZONE-STRS
   '("SiegeTank" "SiegeTankSieged" "Colossus" "LurkerMP" "LurkerMPBurrowed"
     "Lurker" "Tempest" "LiberatorAG" "Disruptor"))
@@ -780,13 +968,13 @@
                    cp)
                  '(1 2)))
 
-           (and (>= dur-sec 180.0)
+           (and (>= dur-sec 145.0)
                 (= (hash-count start-xy) 2)
                 (= (hash-count rolled-race) 2)
                 (pair? target-pids)
                 (>= (hash-ref f0-workers 1 0) 10)
                 (>= (hash-ref f0-workers 2 0) 10)
-                (<= (length plist) 4)
+                (<= (length plist) 12)
                 (let ()
                   (define p1-start (hash-ref start-xy 1))
                   (define p2-start (hash-ref start-xy 2))
@@ -1043,7 +1231,7 @@
                              (define pd-spec (hash-ref specs-ht mu-str #f))
                              (define hxy (if (= cp 1) p1-start p2-start))
 
-                             ;; Aggregate live structures, army positions, link-up & stranded workers
+                             ;; Aggregate live structures, army positions, clades, link-up & stranded workers
                              (define our-bases 0)
                              (define enemy-bases 0)
                              (define our-gases 0)
@@ -1052,16 +1240,24 @@
                              (define t2? #f)
                              (define t3? #f)
                              (define primary-gates-or-rax 0)
+                             (define our-fac-primary 0)
+                             (define our-fac-secondary 0)
+                             (define our-fac-air 0)
+                             (define our-upg-bays 0)
                              (define has-tank-or-colossus-or-spire? #f)
                              (define has-upg-bay? #f)
+                             (define has-harass-tech? #f)
                              (define ready-t-facs 0)
                              (define ready-t-addons 0)
                              (define total-prod-slots 0.0)
                              (define fac-drain-sec 0.0)
                              (define ally-air-val 0.0)
                              (define ally-aa-val 0.0)
+                             (define ally-cap-aa-val 0.0)
+                             (define ally-splash-val 0.0)
                              (define ally-u-val 0.0)
                              (define enemy-air-val 0.0)
+                             (define enemy-cap-air-cnt 0)
                              (define enemy-siege-val 0.0)
                              (define enemy-u-val 0.0)
                              (define home-enemy-val 0.0)
@@ -1083,6 +1279,8 @@
                                     (set! worker-units (cons lu worker-units)))
                                   (when (member ut TH-STRS)
                                     (set! our-bases (add1 our-bases))
+                                    (when (eq? r-sym 'Zerg)
+                                      (set! our-fac-primary (add1 our-fac-primary)))
                                     (set! own-th-coords (cons (cons ux uy) own-th-coords))
                                     (define age (- sec (rl-live-unit-done-sec lu)))
                                     (define rem-min
@@ -1100,11 +1298,24 @@
                                   (when (member ut T2-STRS) (set! t2? #t))
                                   (when (member ut T3-STRS) (set! t3? #t))
                                   (when (member ut '("Gateway" "WarpGate" "Barracks"))
-                                    (set! primary-gates-or-rax (add1 primary-gates-or-rax)))
+                                    (set! primary-gates-or-rax (add1 primary-gates-or-rax))
+                                    (unless (eq? r-sym 'Zerg)
+                                      (set! our-fac-primary (add1 our-fac-primary))))
+                                  (when (member ut '("RoboticsFacility" "Factory" "FactoryFlying"
+                                                     "RoachWarren" "BanelingNest" "HydraliskDen"
+                                                     "LurkerDenMP" "LurkerDen" "InfestationPit" "UltraliskCavern"))
+                                    (set! our-fac-secondary (add1 our-fac-secondary)))
+                                  (when (member ut '("Stargate" "Starport" "StarportFlying" "Spire" "GreaterSpire"))
+                                    (set! our-fac-air (add1 our-fac-air))
+                                    (set! has-harass-tech? #t))
+                                  (when (member ut '("DarkShrine" "WarpPrism" "NydusNetwork" "Mutalisk" "Oracle" "Banshee"))
+                                    (set! has-harass-tech? #t))
                                   (when (member ut '("SiegeTank" "SiegeTankSieged" "Colossus"
                                                      "RoboticsBay" "Spire" "GreaterSpire" "LurkerDenMP" "LurkerDen"))
                                     (set! has-tank-or-colossus-or-spire? #t))
-                                  (when (member ut UPG-BLDG-STRS) (set! has-upg-bay? #t))
+                                  (when (or (member ut UPG-BLDG-STRS) (string=? ut "Armory"))
+                                    (set! has-upg-bay? #t)
+                                    (set! our-upg-bays (add1 our-upg-bays)))
                                   (when (member ut TERRAN-FAC-STRS) (set! ready-t-facs (add1 ready-t-facs)))
                                   (when (member ut TERRAN-ADDON-STRS)
                                     (set! ready-t-addons (add1 ready-t-addons))
@@ -1121,6 +1332,10 @@
                                       (set! ally-air-val (+ ally-air-val uval)))
                                     (when (member ut AA-COMBAT-STRS)
                                       (set! ally-aa-val (+ ally-aa-val uval)))
+                                    (when (member ut HEAVY-CAP-AA-STRS)
+                                      (set! ally-cap-aa-val (+ ally-cap-aa-val uval)))
+                                    (when (member ut SPLASH-CLADE-UNIT-STRS)
+                                      (set! ally-splash-val (+ ally-splash-val uval)))
                                     (when (> (dist-xy ux uy (car hxy) (cdr hxy)) (* 0.48 rush-dist))
                                       (set! fwd-ally-val (+ fwd-ally-val uval))
                                       (set! fwd-combat-pts (cons (cons ux uy) fwd-combat-pts))))]
@@ -1131,6 +1346,8 @@
                                     (set! enemy-u-val (+ enemy-u-val uval))
                                     (when (member ut AIR-COMBAT-STRS)
                                       (set! enemy-air-val (+ enemy-air-val uval)))
+                                    (when (member ut CAPITAL-AIR-UNIT-STRS)
+                                      (set! enemy-cap-air-cnt (add1 enemy-cap-air-cnt)))
                                     (when (member ut SIEGE-KILLZONE-STRS)
                                       (set! enemy-siege-val (+ enemy-siege-val uval)))
                                     (define dh (dist-xy ux uy (car hxy) (cdr hxy)))
@@ -1253,8 +1470,18 @@
                                                                (hash-ref comp-upgs qp)))
                                                      2.0))
                                         -1.0 1.0))
-                             (define enemy-air-share (/ enemy-air-val (max 150.0 bel-enemy-val)))
-                             (define ally-aa-share (/ ally-aa-val (max 150.0 ally-val)))
+                             (define enemy-air-share
+                               (flmax (if (>= enemy-cap-air-cnt 1)
+                                          (flclamp (+ 0.38 (* 0.08 (to-fl enemy-cap-air-cnt))) 0.38 0.92)
+                                          0.0)
+                                      (/ enemy-air-val (max 150.0 bel-enemy-val))))
+                             ;; Against armored capital air (>= 2 BC/Carrier/Tempest/BL), light AA (Marines/Queens)
+                             ;; deals minimal post-armor DPS and only counts 0.25x toward effective anti-air coverage!
+                             (define eff-ally-aa-val
+                               (if (>= enemy-cap-air-cnt 2)
+                                   (+ ally-cap-aa-val (* 0.25 (max 0.0 (- ally-aa-val ally-cap-aa-val))))
+                                   ally-aa-val))
+                             (define ally-aa-share (/ eff-ally-aa-val (max 150.0 ally-val)))
                              (define aa-deficit (flclamp (- enemy-air-share ally-aa-share) -1.0 1.0))
                              (define army-cap-frac
                                (let ([raw-ac (flclamp (/ ally-army-sup 120.0) 0.0 1.0)])
@@ -1405,54 +1632,155 @@
                                          (flclamp (+ 0.12 (* 0.82 a-norm)) 0.08 0.96)
                                          beh-push beh-hold beh-retreat beh-sweep))
 
-                             ;; Pro-Curve & Pro-Deep Quantile Reward Shaping!
+                             ;; Per-Situation Empirical Pro-Curve & Pro-Deep Quantile Reward Shaping!
                              (define cur-frame (inexact->exact (round (* sec 22.4))))
-                             (define active-scen
-                               (cond
-                                 [(or (> cheese-window-rem 0.10)
-                                      (and (<= our-bases 1) (<= workers 24.0) (>= ally-val 400.0)))
-                                  'one-base-pressure-or-cheese]
-                                 [(and (= our-bases 2) (<= workers 44.0) (>= ally-val 1400.0) (<= sec 480.0))
-                                  'two-base-timing]
-                                 [else #f]))
-                             (define pro-w-tgt
-                               (to-fl (pro-target-workers-at r-sym er-sym cur-frame #:scenario active-scen) 40.0))
-                             (define pro-b-tgt
-                               (to-fl (pro-target-bases-at r-sym er-sym cur-frame #:scenario active-scen) 2.0))
-                             (define pro-harv-tgt (* 0.96 pro-w-tgt))
+                             (define early-loss-val
+                               (for/fold ([el 0.0]) ([cd (in-list combat-deaths)])
+                                 (if (and (<= (vector-ref cd 0) (min sec 270.0))
+                                          (= (vector-ref cd 1) cp))
+                                     (+ el (vector-ref cd 4))
+                                     el)))
+                             (define post-cheese-handoff?
+                               (and (<= cheese-window-rem 0.10)
+                                    (> sec 180.0)
+                                    (or (hash-ref has-early-proxy cp #f)
+                                        (and (<= our-bases 1) (>= sec 210.0)))))
+                             (define enemy-upg-adv
+                               (to-fl (- (hash-ref comp-upgs qp 0) (hash-ref comp-upgs cp 0))))
+                             (define sit-weights
+                               (infer-pro-situation-posterior
+                                r-sym er-sym cur-frame
+                                #:sec sec
+                                #:our-bases our-bases
+                                #:enemy-bases enemy-bases
+                                #:workers workers
+                                #:ally-army-val ally-val
+                                #:believed-enemy-val foggified-bel-enemy-val
+                                #:enemy-air-share enemy-air-share
+                                #:enemy-capital-air-count enemy-cap-air-cnt
+                                #:enemy-upgrade-advantage enemy-upg-adv
+                                #:cheese-window-rem cheese-window-rem
+                                #:post-cheese-handoff? post-cheese-handoff?
+                                #:imminent-home-threat imminent-home-threat
+                                #:early-combat-loss-val early-loss-val
+                                #:has-harass-tech? has-harass-tech?))
+                             (define primary-sit
+                               (for/fold ([best-s 'macro-3base] [best-p -1.0] #:result best-s)
+                                         ([kv (in-list sit-weights)])
+                                 (if (> (cdr kv) best-p)
+                                     (values (car kv) (cdr kv))
+                                     (values best-s best-p))))
+
+                             ;; Query situation-conditioned Pro quantile bands (p25..p75)
+                             (define w-band (pro-situational-blended-band r-sym sit-weights 'workers sec er-sym))
+                             (define b-band (pro-situational-blended-band r-sym sit-weights 'bases sec er-sym))
+                             (define apw-band (pro-situational-blended-band r-sym sit-weights 'army-per-worker sec er-sym))
+                             (define af-band (pro-situational-blended-band r-sym sit-weights 'fac-air sec er-sym))
+                             (define sf-band (pro-situational-blended-band r-sym sit-weights 'fac-secondary sec er-sym))
+                             (define ub-band (pro-situational-blended-band r-sym sit-weights 'upgrade-bays sec er-sym))
+                             (define clade-priors
+                               (pro-situational-clade-priors-at r-sym er-sym cur-frame
+                                                                #:sec sec
+                                                                #:situation-weights sit-weights))
+
+                             (define sit-w-p25 (pro-scenario-band-p25 w-band))
+                             (define sit-w-p50 (pro-scenario-band-p50 w-band))
+                             (define sit-w-p75 (pro-scenario-band-p75 w-band))
+                             (define sit-b-p50 (pro-scenario-band-p50 b-band))
+                             (define sit-apw-p25 (pro-scenario-band-p25 apw-band))
+                             (define sit-apw-p50 (pro-scenario-band-p50 apw-band))
+                             (define sit-af-p50 (pro-scenario-band-p50 af-band))
+                             (define sit-sf-p50 (pro-scenario-band-p50 sf-band))
+                             (define sit-ub-p50 (pro-scenario-band-p50 ub-band))
+                             (define sit-aa-clade (hash-ref clade-priors 'anti-capital-air 0.10))
+                             (define sit-siege-clade (hash-ref clade-priors 'splash-siege 0.15))
+
+                             (define our-apw (/ ally-val (max 1.0 workers)))
+                             (define pro-harv-tgt (* 0.96 sit-w-p50))
                              (define our-harv (+ m-rate-sec (* 1.5 g-rate-sec)))
 
-                             ;; Pro-Deep milestone timing lags (Gate #3, Rax #2/#3, 3rd Base, Tank/Colossus/Spire, Upgrades)
+                             ;; Over-droning hazard penalty in two-base-timing / outnumbered states (ZvP anti-timing fix!)
+                             (define overdrone-pen
+                               (if (and (or (eq? primary-sit 'two-base-timing)
+                                            (< believed-log-parity -0.25))
+                                        (> workers (+ sit-w-p50 3.0))
+                                        (< our-apw (* 0.88 sit-apw-p50)))
+                                   (flclamp (* 0.38
+                                               (/ (- workers sit-w-p50) 10.0)
+                                               (/ (max 0.0 (- sit-apw-p50 our-apw))
+                                                  (max 18.0 sit-apw-p50)))
+                                            0.0 0.55)
+                                   0.0))
+
+                             ;; Situational facility & unit-clade deficit penalties (capital-air-turtle & anti-timing tech!)
+                             (define sit-air-fac-lag
+                               (if (and (eq? primary-sit 'capital-air-turtle)
+                                        (>= sec 330.0)
+                                        (< (to-fl our-fac-air) (- sit-af-p50 0.6)))
+                                   (flclamp (/ (- sit-af-p50 (to-fl our-fac-air)) 2.5) 0.0 1.0)
+                                   0.0))
+                             (define sit-clade-lag
+                               (let ([our-aa-c (/ ally-cap-aa-val (max 200.0 ally-val))]
+                                     [our-sg-c (/ ally-splash-val (max 200.0 ally-val))])
+                                 (flclamp (+ (if (eq? primary-sit 'capital-air-turtle)
+                                                 (max 0.0 (- sit-aa-clade our-aa-c))
+                                                 0.0)
+                                             (if (and (eq? primary-sit 'two-base-timing) (>= sec 330.0))
+                                                 (* 0.65 (max 0.0 (- sit-siege-clade our-sg-c)))
+                                                 0.0))
+                                          0.0 0.85)))
+
+                             ;; Pro-Deep milestone timing lags conditioned on active situation!
                              (define infra-lag
                                (cond
-                                 [(and (eq? r-sym 'Protoss) (< primary-gates-or-rax 3))
+                                 [(> sit-air-fac-lag 0.0) sit-air-fac-lag]
+                                 [(and (eq? r-sym 'Protoss) (< primary-gates-or-rax 3)
+                                       (not (eq? primary-sit 'post-pressure-catchup)))
                                   (timing-quantile-lag pd-spec 'gate_3 sec)]
                                  [(and (eq? r-sym 'Terran) (< primary-gates-or-rax 2))
                                   (timing-quantile-lag pd-spec 'rax_2 sec)]
-                                 [(and (eq? r-sym 'Terran) (< primary-gates-or-rax 3))
+                                 [(and (eq? r-sym 'Terran) (< primary-gates-or-rax 3)
+                                       (not (eq? primary-sit 'capital-air-turtle)))
                                   (* 0.75 (timing-quantile-lag pd-spec 'rax_3 sec))]
                                  [else 0.0]))
                              (define third-lag
-                               (if (and (< our-bases 3) (< cheese-window-rem 0.25))
-                                   (timing-quantile-lag pd-spec 'third sec)
-                                   0.0))
-                             (define splash-or-spire-lag
                                (cond
-                                 [has-tank-or-colossus-or-spire? 0.0]
-                                 [(eq? r-sym 'Terran) (timing-quantile-lag pd-spec 'unit_tank_1 sec)]
-                                 [(eq? r-sym 'Protoss)
-                                  (flmax (* 0.6 (timing-quantile-lag pd-spec 'robo sec))
-                                         (* 0.6 (timing-quantile-lag pd-spec 'unit_colossus_1 sec)))]
-                                 [else
-                                  (flmax (* 0.65 (timing-quantile-lag pd-spec 'hydra_den sec))
-                                         (* 0.65 (timing-quantile-lag pd-spec 'spire sec)))]))
+                                 [(eq? primary-sit 'post-pressure-catchup)
+                                  (if (< our-bases 2)
+                                      (flclamp (/ (max 0.0 (- sec 200.0)) 75.0) 0.0 1.5)
+                                      0.0)]
+                                 [(eq? primary-sit 'capital-air-turtle)
+                                  (flclamp (/ (max 0.0 (- sit-b-p50 (to-fl our-bases))) 1.5) 0.0 1.5)]
+                                 [(and (< our-bases 3)
+                                       (< cheese-window-rem 0.25)
+                                       (not (eq? primary-sit 'two-base-timing)))
+                                  (timing-quantile-lag pd-spec 'third sec)]
+                                 [else 0.0]))
+                             (define splash-or-spire-lag
+                               (flmax sit-clade-lag
+                                      (cond
+                                        [has-tank-or-colossus-or-spire? 0.0]
+                                        [(eq? primary-sit 'one-base-pressure-or-cheese) 0.0]
+                                        [(eq? r-sym 'Terran) (timing-quantile-lag pd-spec 'unit_tank_1 sec)]
+                                        [(eq? r-sym 'Protoss)
+                                         (flmax (* 0.6 (timing-quantile-lag pd-spec 'robo sec))
+                                                (* 0.6 (timing-quantile-lag pd-spec 'unit_colossus_1 sec)))]
+                                        [else
+                                         (flmax (* 0.65 (timing-quantile-lag pd-spec 'hydra_den sec))
+                                                (* 0.65 (timing-quantile-lag pd-spec 'spire sec)))])))
                              (define upg-lag
-                               (if (and (zero? (hash-ref comp-upgs cp 0)) (not has-upg-bay?))
-                                   (case r-sym
-                                     [(Protoss) (timing-quantile-lag pd-spec 'forge sec)]
-                                     [(Terran)  (timing-quantile-lag pd-spec 'ebay sec)]
-                                     [else      (timing-quantile-lag pd-spec 'evo sec)])
-                                   0.0))
+                               (cond
+                                 [(and (eq? primary-sit 'capital-air-turtle)
+                                       (>= sec 390.0)
+                                       (< (to-fl our-upg-bays) (- sit-ub-p50 0.5)))
+                                  (flclamp (- sit-ub-p50 (to-fl our-upg-bays)) 0.0 1.5)]
+                                 [(and (zero? (hash-ref comp-upgs cp 0)) (not has-upg-bay?)
+                                       (not (eq? primary-sit 'one-base-pressure-or-cheese)))
+                                  (case r-sym
+                                    [(Protoss) (timing-quantile-lag pd-spec 'forge sec)]
+                                    [(Terran)  (timing-quantile-lag pd-spec 'ebay sec)]
+                                    [else      (timing-quantile-lag pd-spec 'evo sec)])]
+                                 [else 0.0]))
 
                              ;; Bank stall penalty (unspent bank below 182 supply)
                              (define unspent-weighted (+ min-cur (* 1.5 gas-cur)))
@@ -1480,7 +1808,7 @@
                                                        (* 0.8 third-lag (+ 0.3 min-bank-sec))
                                                        (* splash-or-spire-lag (+ 0.3 gas-bank-sec))
                                                        (* 0.7 upg-lag (+ 0.3 gas-bank-sec))))
-                                            0.0 0.45)
+                                            0.0 0.48)
                                    0.0))
                              (define orphan-pen
                                (flclamp (* 0.12 (exact->inexact orphan-workers)) 0.0 0.36))
@@ -1494,24 +1822,56 @@
                                    0.16
                                    0.0))
 
-                             ;; Step reward r_t in [-1.2, +1.2]
+                             ;; Per-Situation Quantile Band Step Reward r_t in [-1.2, +1.2]:
+                             ;; Scores workers, bases, and army_value/worker safety ratio against the matching
+                             ;; situation's p25..p75 quantiles rather than global matchup averages!
+                             (define w-band-iqr (flmax 6.0 (- sit-w-p75 sit-w-p25)))
+                             (define r-workers-sit
+                               (cond
+                                 [(> overdrone-pen 0.0) (- (* 1.15 overdrone-pen))]
+                                 [(< workers sit-w-p25)
+                                  (* 0.28 (fltanh-s (/ (- workers sit-w-p50) w-band-iqr)))]
+                                 [(<= workers sit-w-p75)
+                                  (+ 0.08 (* 0.14 (fltanh-s (/ (- workers sit-w-p50) w-band-iqr))))]
+                                 [else 0.14]))
+                             (define r-apw-sit
+                               (* 0.16 (fltanh-s (/ (- our-apw sit-apw-p25) (flmax 15.0 sit-apw-p50)))))
                              (define r-econ
-                               (+ (* 0.26 (fltanh-s (/ (- workers pro-w-tgt) 11.0)))
-                                  (* 0.22 (fltanh-s (/ (- our-harv pro-harv-tgt) 14.0)))
-                                  (* 0.14 (fltanh-s (/ (- (to-fl our-bases) pro-b-tgt) 1.5)))
+                               (+ r-workers-sit
+                                  r-apw-sit
+                                  (* 0.18 (fltanh-s (/ (- our-harv pro-harv-tgt) 14.0)))
+                                  (* 0.16 (fltanh-s (/ (- (to-fl our-bases) sit-b-p50) 1.4)))
                                   (* 0.08 upg-diff-norm)))
                              (define r-step
                                (flclamp (+ r-econ trade-net-norm linked-push-bonus
                                            (- bank-stall-pen) (- trickle-pen)
-                                           (- timing-lag-pen) (- orphan-pen))
+                                           (- timing-lag-pen) (- orphan-pen) (- overdrone-pen))
                                         -1.20 1.20))
 
-                             ;; Physics + Pro-Deep Counterfactual Ideal Target `y-cf` (10-dim)
+                             ;; Situation-Conditioned Counterfactual Ideal Target `y-cf` (10-dim)
+                             (define anti-timing-overdroned?
+                               (and (or (eq? primary-sit 'two-base-timing)
+                                        (and (>= worker-cap-frac 0.58) (< believed-log-parity -0.28)))
+                                    (>= workers (- sit-w-p50 2.0))
+                                    (< believed-log-parity -0.22)))
+                             (define cap-air-turtle-regime?
+                               (or (eq? primary-sit 'capital-air-turtle)
+                                   (and (>= aa-deficit 0.28) (< imminent-home-threat 0.25))))
+                             (define post-pressure-catchup-regime?
+                               (or (eq? primary-sit 'post-pressure-catchup)
+                                   (and (<= cheese-window-rem 0.10)
+                                        (< base-diff-norm -0.15)
+                                        (<= worker-cap-frac 0.54)
+                                        (< imminent-home-threat 0.25))))
+
                              (define cf-workers
                                (cond
                                  [(> cheese-window-rem 0.55) (flclamp (* 0.25 w-rate-norm) 0.03 0.20)]
                                  [(> imminent-home-threat 0.70) (flclamp (* 0.18 w-rate-norm) 0.02 0.14)]
+                                 [anti-timing-overdroned? 0.08]
                                  [(>= worker-cap-frac 1.0) (flclamp (* 0.22 w-rate-norm) 0.04 0.22)]
+                                 [post-pressure-catchup-regime?
+                                  (flclamp (+ 0.85 (* 0.10 w-rate-norm)) 0.85 0.96)]
                                  [(and (< sat-ratio 0.86) (< worker-cap-frac 0.78)
                                        (< imminent-home-threat 0.12) (< imminent-midmap-threat 0.18))
                                   (if (eq? r-sym 'Zerg)
@@ -1523,19 +1883,28 @@
                                (if (and (< imminent-home-threat 0.30) (< cheese-window-rem 0.35))
                                    (flclamp (+ (* 0.72 (max 0.0 (- sat-ratio 0.55))
                                                   (+ 0.55 (* 0.65 min-bank-sec) (* 0.50 patch-depletion-urg)))
-                                               (* 0.22 third-lag min-bank-sec))
-                                            0.0 0.90)
+                                               (* 0.24 third-lag (+ 0.25 min-bank-sec))
+                                               (if (and cap-air-turtle-regime? (>= min-bank-sec 0.32)) 0.38 0.0)
+                                               (if post-pressure-catchup-regime? 0.76 0.0))
+                                            0.0 0.92)
                                    0.0))
                              (define cf-expand
-                               (if (> cheese-window-rem 0.55)
-                                   0.05
-                                   (flclamp (+ 0.08 (flmax (* 0.86 exp-disc) sat-exp-drive)) 0.05 0.96)))
+                               (cond
+                                 [(> cheese-window-rem 0.55) 0.05]
+                                 [anti-timing-overdroned? 0.10]
+                                 [post-pressure-catchup-regime?
+                                  (flclamp (flmax 0.86 (+ 0.08 sat-exp-drive)) 0.86 0.96)]
+                                 [else
+                                  (flclamp (+ 0.08 (flmax (* 0.86 exp-disc) sat-exp-drive)) 0.05 0.96)]))
 
                              (define aa-gas-tech
                                (flclamp (+ (* 0.45 gas-bank-sec (- 1.0 (* 0.5 (if t3? 1.0 0.0))))
-                                           (* 0.55 (max 0.0 aa-deficit))
-                                           (* 0.24 splash-or-spire-lag (+ 0.35 gas-bank-sec)))
-                                        0.0 0.92))
+                                           (* 0.58 (max 0.0 aa-deficit))
+                                           (* 0.26 splash-or-spire-lag (+ 0.35 gas-bank-sec))
+                                           (if anti-timing-overdroned? 0.48 0.0)
+                                           (if cap-air-turtle-regime? 0.36 0.0)
+                                           (if post-pressure-catchup-regime? 0.42 0.0))
+                                        0.0 0.94))
                              (define cf-tech
                                (flclamp (+ 0.10 (flmax (* 0.84 tech-disc) aa-gas-tech)) 0.06 0.96))
 
@@ -1544,9 +1913,10 @@
                                    (flclamp (+ (* 0.25 (if t2? 1.0 0.0))
                                                (* 0.20 (if t3? 1.0 0.0))
                                                (* 0.35 gas-bank-sec)
-                                               (* 0.25 (max 0.0 (- upg-diff-norm)))
-                                               (* 0.20 upg-lag (+ 0.30 gas-bank-sec)))
-                                            0.0 0.88)
+                                               (* 0.28 (max 0.0 (- upg-diff-norm)))
+                                               (* 0.22 upg-lag (+ 0.30 gas-bank-sec))
+                                               (if cap-air-turtle-regime? 0.25 0.0))
+                                            0.0 0.90)
                                    0.0))
                              (define cf-upgrades
                                (flclamp (+ 0.10 (flmax (* 0.84 upg-disc) tier-upg-drive)) 0.06 0.96))
@@ -1554,7 +1924,8 @@
                              (define bank-drain-bonus
                                (if (< imminent-home-threat 0.40)
                                    (flclamp (+ (* 1.05 min-bank-sec (- 1.0 (* 0.72 facility-drain-ratio)))
-                                               (* 0.25 infra-lag (+ 0.30 min-bank-sec)))
+                                               (* 0.28 infra-lag (+ 0.30 min-bank-sec))
+                                               (if (and cap-air-turtle-regime? (>= min-bank-sec 0.35)) 0.28 0.0))
                                             0.0 0.94)
                                    0.0))
                              (define cf-infra
@@ -1574,8 +1945,10 @@
                              (define cf-army
                                (cond
                                  [(> imminent-home-threat 0.65) (flclamp (+ 0.84 (* 0.14 a-norm)) 0.86 0.98)]
+                                 [anti-timing-overdroned? 0.94]
                                  [(> cheese-window-rem 0.55) (flclamp (+ 0.74 (* 0.22 a-norm)) 0.76 0.96)]
                                  [(and (eq? r-sym 'Zerg)
+                                       (>= believed-log-parity -0.22)
                                        (< sat-ratio 0.88) (< worker-cap-frac 0.78)
                                        (< imminent-home-threat 0.10) (< imminent-midmap-threat 0.15))
                                   (flclamp (+ 0.11 (* 0.06 a-norm)) 0.10 0.18)]
@@ -1606,6 +1979,14 @@
                                (and (or (and (>= army-cap-frac 0.70) (>= believed-log-parity 0.48))
                                         (and (>= army-cap-frac 0.55) (>= believed-log-parity 0.72)))
                                     (< pre-shot-loss 0.20) (< imminent-home-threat 0.20)))
+                             (define cap-air-map-contest?
+                               (and cap-air-turtle-regime?
+                                    (< trickle-pen 0.18)
+                                    (< imminent-home-threat 0.20)
+                                    (< pre-shot-loss 0.22)
+                                    (>= army-cap-frac 0.35)
+                                    (>= believed-log-parity -0.18)
+                                    (or (>= min-bank-sec 0.32) (>= gas-bank-sec 0.28))))
                              (define cohesive-midgame-push?
                                (and (< trickle-pen 0.18)
                                     (or t2? (>= army-cap-frac 0.72))
@@ -1625,6 +2006,12 @@
                                  [dominant-sweep? (values 0.95 0.08 0.03 0.94)]
                                  [losing-trade?
                                   (values 0.04 0.30 0.88 0.03)]
+                                 [cap-air-map-contest?
+                                  ;; Contest outer expansions of passive capital-air turtle instead of sitting on hold=0.75!
+                                  (values (flclamp (+ 0.72 (* 0.16 (max 0.0 believed-log-parity))) 0.70 0.92)
+                                          0.16
+                                          0.04
+                                          (flclamp (+ 0.76 (* 0.18 eff-fog-staleness)) 0.76 0.94))]
                                  [winning-fwd?
                                   (values (flclamp (+ 0.84 (* 0.10 power-spike)) 0.82 0.95)
                                           (flclamp (- 0.16 (* 0.06 power-spike)) 0.08 0.18)
@@ -1669,7 +2056,6 @@
                                          cf-push cf-hold cf-retreat cf-sweep))
 
                              ;; Per-head counterfactual Q-advantage vector `head-q-adv` in [-1, +1]
-                             ;; Positive means activating head k increases expected return relative to neutral 0.5!
                              (define head-q-adv
                                (let ([q (make-flvector RL-HEAD-DIM 0.0)])
                                  (for ([k (in-range RL-HEAD-DIM)])
@@ -1679,7 +2065,8 @@
                              (define raw-item
                                (vector cp r-sym er-sym mu-str sec (hash-ref pid-result cp 0.0)
                                        x-vec y-beh y-cf r-step head-q-adv
-                                       bank-stall-pen trickle-pen timing-lag-pen orphan-pen))
+                                       bank-stall-pen trickle-pen timing-lag-pen orphan-pen
+                                       primary-sit overdrone-pen))
                              (hash-update! traj-by-pid cp (lambda (l) (cons raw-item l)))))])))
 
                   ;; Backward Bellman discounted return pass per trajectory:
@@ -1703,12 +2090,14 @@
                                 (cons (rl-trajectory-window
                                        rep-id source-sym
                                        (vector-ref it 1) (vector-ref it 2) (vector-ref it 3)
+                                       (vector-ref it 15) ;; situation-sym
                                        (vector-ref it 4) win-v
                                        (vector-ref it 6) (vector-ref it 7) (vector-ref it 8)
                                        (vector-ref it 8) ;; y-rl populated after baseline fit
                                        r-t g-t 0.0 g-t 1.0 (vector-ref it 10)
                                        (vector-ref it 11) (vector-ref it 12)
-                                       (vector-ref it 13) (vector-ref it 14))
+                                       (vector-ref it 13) (vector-ref it 14)
+                                       (vector-ref it 16))
                                       acc-traj))
                           (bloop (cdr rem) g-t)))
                       (set! out-windows (append acc-traj out-windows))))
@@ -1774,18 +2163,57 @@
   (for/fold ([acc (flvector-ref phi 0)]) ([j (in-range RL-FEAT-DIM)])
     (fl+ acc (fl* (flvector-ref phi (add1 j)) (flvector-ref x j)))))
 
-(define (attach-advantages-and-awr-targets windows phi)
+;; Hierarchical Per-Situation Ridge Value Baseline V(s_t, situation):
+;; Fits global prior `phi-global` on all windows, then fits per-situation residual ridge
+;; `delta-phi_sit` for each of the 6 concrete situations in PRO-SITUATION-IDS so E[A_t | sit] ~ 0
+;; without noisy matchup-average baseline contamination!
+(define (fit-situational-value-baselines windows [global-lambda 8.0] [sit-lambda 14.0])
+  (define phi-global (fit-linear-value-baseline windows global-lambda))
+  (define dim (add1 RL-FEAT-DIM))
+  (define by-sit (make-hasheq))
+  (hash-set! by-sit 'global phi-global)
+  (for ([sit (in-list PRO-SITUATION-IDS)])
+    (define sit-wins
+      (filter (lambda (w) (eq? (rl-trajectory-window-situation-sym w) sit)) windows))
+    (if (< (length sit-wins) 8)
+        (hash-set! by-sit sit phi-global)
+        (let ()
+          ;; Fit residual ridge on (G_t - V_global(s_t)) centered around 0
+          (define res-wins
+            (for/list ([w (in-list sit-wins)])
+              (define vg (predict-value-baseline phi-global (rl-trajectory-window-x w)))
+              (struct-copy rl-trajectory-window w
+                           [g-return (fl- (rl-trajectory-window-g-return w) vg)])))
+          (define dphi (fit-linear-value-baseline res-wins sit-lambda))
+          (define phi-sit (make-flvector dim 0.0))
+          (for ([i (in-range dim)])
+            (flvector-set! phi-sit i (fl+ (flvector-ref phi-global i) (flvector-ref dphi i))))
+          (hash-set! by-sit sit phi-sit))))
+  by-sit)
+
+(define (predict-situational-value-baseline phi-or-ht x [sit 'macro-3base])
+  (cond
+    [(hash? phi-or-ht)
+     (define phi-s
+       (hash-ref phi-or-ht sit
+                 (lambda () (hash-ref phi-or-ht 'global))))
+     (predict-value-baseline phi-s x)]
+    [else
+     (predict-value-baseline phi-or-ht x)]))
+
+(define (attach-advantages-and-awr-targets windows phi-or-ht)
   (for/list ([w (in-list windows)])
     (define x (rl-trajectory-window-x w))
     (define g (rl-trajectory-window-g-return w))
-    (define v (predict-value-baseline phi x))
+    (define sit (rl-trajectory-window-situation-sym w))
+    (define v (predict-situational-value-baseline phi-or-ht x sit))
     (define adv (fl- g v))
     (define awr-w (flclamp (flexp (fl/ adv RL-AWR-TAU)) RL-AWR-MIN-W RL-AWR-MAX-W))
     (define y-beh (rl-trajectory-window-y-beh w))
     (define y-cf (rl-trajectory-window-y-cf w))
     ;; Offline RL Advantage-Weighted Target:
-    ;; - Positive-advantage windows blend successful empirical behavior with Pro-Deep physics target;
-    ;; - Negative-advantage loss/stall/trickle windows shift strictly to counterfactual higher-Q heads!
+    ;; - Positive-advantage windows blend successful empirical behavior with Per-Situation Pro target;
+    ;; - Negative-advantage loss/stall/overdrone windows shift strictly to counterfactual higher-Q heads!
     (define beh-blend
       (if (eq? (rl-trajectory-window-source-sym w) 'mothman-arena)
           (if (fl> adv 0.05)
@@ -1797,8 +2225,10 @@
     (define y-rl (make-flvector RL-HEAD-DIM 0.0))
     (define zerg-peaceful-unsat?
       (and (eq? (rl-trajectory-window-race-sym w) 'Zerg)
+           (not (eq? sit 'two-base-timing))
            (< (flvector-ref x 0) 0.85)
            (< (flvector-ref x 1) 0.75)
+           (>= (flvector-ref x 16) -0.22)
            (< (flvector-ref x 17) 0.10)
            (< (flvector-ref x 18) 0.15)))
     (define mineral-flow-capped-infra?
@@ -1829,7 +2259,7 @@
     [(string-prefix? fname "sc2replays_") 5]
     [else 6]))
 
-(define (extract-pro-curve-rl-windows corpus-dir specs-ht #:max-replays [max-replays 150])
+(define (extract-pro-curve-rl-windows corpus-dir specs-ht #:max-replays [max-replays 500])
   (define all-files
     (if (directory-exists? corpus-dir)
         (sort
@@ -1859,30 +2289,52 @@
   (define-values (tr-raw va-raw)
     (partition (lambda (w) (not (= (modulo (abs (rl-trajectory-window-replay-id w)) 5) 0)))
                ordered))
-  (define phi (fit-linear-value-baseline (if (pair? tr-raw) tr-raw ordered)))
-  (values (attach-advantages-and-awr-targets tr-raw phi)
-          (attach-advantages-and-awr-targets va-raw phi)
+  (define sit-phi (fit-situational-value-baselines (if (pair? tr-raw) tr-raw ordered)))
+  (values (attach-advantages-and-awr-targets tr-raw sit-phi)
+          (attach-advantages-and-awr-targets va-raw sit-phi)
           parsed
-          phi))
+          sit-phi))
 
-(define (discover-mothman-w26-replay-pairs prod-dir)
-  (define v2-dir (build-path prod-dir "staged" "w26_v2_by_bot"))
-  (define vc-dir (build-path prod-dir "staged" "w26_vc_by_bot"))
+(define DEFAULT-MOTHMAN-PROD-DIRS
+  '("/tmp/prod_replays_dec04" "/tmp/prod_replays_dec05"))
+
+(define REDESIGNED-COHORT-SUBDIRS
+  '("w25_v2_by_bot" "w25_vc_by_bot"
+    "w26_v2_by_bot" "w26_vc_by_bot"
+    "w27_v2_by_bot" "w27_vc_by_bot"
+    "w28_v2_by_bot" "w28_vc_by_bot"))
+
+(define (discover-mothman-redesigned-replay-pairs prod-dir-or-dirs)
+  (define roots
+    (cond
+      [(list? prod-dir-or-dirs) prod-dir-or-dirs]
+      [(or (string? prod-dir-or-dirs) (path? prod-dir-or-dirs)) (list prod-dir-or-dirs)]
+      [else DEFAULT-MOTHMAN-PROD-DIRS]))
+  (define seen-keys (make-hash))
   (define pairs '())
-  (for ([cohort-dir (in-list (list v2-dir vc-dir))]
-        #:when (directory-exists? cohort-dir))
-    (for ([bot-dir (in-list (sort (directory-list cohort-dir #:build? #t)
-                                  (lambda (a b) (string<? (path->string a) (path->string b)))))]
-          #:when (directory-exists? bot-dir))
-      (define bname (path->string (file-name-from-path bot-dir)))
-      (for ([rf (in-list (sort (directory-list bot-dir #:build? #t)
-                               (lambda (a b) (string<? (path->string a) (path->string b)))))]
-            #:when (string-suffix? (path->string rf) ".SC2Replay"))
-        (set! pairs (cons (cons bname rf) pairs)))))
+  (for ([root-dir (in-list roots)]
+        #:when (directory-exists? root-dir))
+    (define staged-dir (build-path root-dir "staged"))
+    (when (directory-exists? staged-dir)
+      (for ([cname (in-list REDESIGNED-COHORT-SUBDIRS)])
+        (define cohort-dir (build-path staged-dir cname))
+        (when (directory-exists? cohort-dir)
+          (for ([bot-dir (in-list (sort (directory-list cohort-dir #:build? #t)
+                                        (lambda (a b) (string<? (path->string a) (path->string b)))))]
+                #:when (directory-exists? bot-dir))
+            (define bname (path->string (file-name-from-path bot-dir)))
+            (for ([rf (in-list (sort (directory-list bot-dir #:build? #t)
+                                     (lambda (a b) (string<? (path->string a) (path->string b)))))]
+                  #:when (string-suffix? (path->string rf) ".SC2Replay"))
+              (define rbase (path->string (file-name-from-path rf)))
+              (define dedup-key (cons bname rbase))
+              (unless (hash-has-key? seen-keys dedup-key)
+                (hash-set! seen-keys dedup-key #t)
+                (set! pairs (cons (cons bname rf) pairs)))))))))
   (reverse pairs))
 
-(define (extract-mothman-arena-rl-windows prod-dir specs-ht [_unused-phi #f])
-  (define pairs (discover-mothman-w26-replay-pairs prod-dir))
+(define (extract-mothman-arena-rl-windows prod-dir-or-dirs specs-ht [_unused-phi #f])
+  (define pairs (discover-mothman-redesigned-replay-pairs prod-dir-or-dirs))
   (define parsed 0)
   (define wins-cnt 0)
   (define losses-cnt 0)
@@ -1903,11 +2355,11 @@
   (define-values (tr-raw va-raw)
     (partition (lambda (w) (not (= (modulo (abs (rl-trajectory-window-replay-id w)) 5) 0)))
                ordered))
-  ;; Fit value baseline V_mm(s_t) directly on Mothman's training replay distribution so E[A_t] = 0!
-  (define mm-phi (fit-linear-value-baseline (if (pair? tr-raw) tr-raw ordered)))
-  (define tr-w (attach-advantages-and-awr-targets tr-raw mm-phi))
-  (define va-w (attach-advantages-and-awr-targets va-raw mm-phi))
-  (define all-w (attach-advantages-and-awr-targets ordered mm-phi))
+  ;; Fit per-situation value baseline V_mm(s_t, situation) on Mothman's training replay buffer!
+  (define mm-sit-phi (fit-situational-value-baselines (if (pair? tr-raw) tr-raw ordered)))
+  (define tr-w (attach-advantages-and-awr-targets tr-raw mm-sit-phi))
+  (define va-w (attach-advantages-and-awr-targets va-raw mm-sit-phi))
+  (define all-w (attach-advantages-and-awr-targets ordered mm-sit-phi))
   (values all-w tr-w va-w parsed wins-cnt losses-cnt draws-cnt))
 
 (define (evaluate-awr-bce-loss mdl windows #:use-awr? [use-awr? #t])
@@ -1928,10 +2380,34 @@
                       (values (fl+ ws sw) (fl+ ls (fl* sw (fl/ bce 10.0)))))])
         (if (fl<= wsum 1e-9) 0.0 (fl/ lsum wsum)))))
 
+(define (summarize-per-situation-rl-metrics prior-mdl trained-mdl windows)
+  (for/hash ([sit (in-list PRO-SITUATION-IDS)])
+    (define swins
+      (filter (lambda (w) (eq? (rl-trajectory-window-situation-sym w) sit)) windows))
+    (if (null? swins)
+        (values sit (hash 'n_windows 0 'awr_bce_prior 0.0 'awr_bce_trained 0.0
+                          'j_dr_prior 0.0 'j_dr_trained 0.0 'delta_j_dr 0.0))
+        (let* ([bp (evaluate-awr-bce-loss prior-mdl swins #:use-awr? #t)]
+               [bt (evaluate-awr-bce-loss trained-mdl swins #:use-awr? #t)]
+               [op (evaluate-mothman-offline-rl-metrics prior-mdl swins)]
+               [ot (evaluate-mothman-offline-rl-metrics trained-mdl swins)]
+               [jp (hash-ref op 'j_dr_policy 0.0)]
+               [jt (hash-ref ot 'j_dr_policy 0.0)]
+               [v-mean (/ (for/sum ([w (in-list swins)]) (rl-trajectory-window-v-base w))
+                          (exact->inexact (length swins)))])
+          (values sit
+                  (hash 'n_windows (length swins)
+                        'mean_v_baseline (round-n v-mean 5)
+                        'awr_bce_prior (round-n bp 5)
+                        'awr_bce_trained (round-n bt 5)
+                        'j_dr_prior jp
+                        'j_dr_trained jt
+                        'delta_j_dr (round-n (- jt jp) 5)
+                        'delta_j_vs_behavior (hash-ref ot 'delta_j_vs_behavior 0.0)))))))
+
 ;; Weighted Doubly-Robust Off-Policy Policy Evaluation (Thomas & Brunskill, ICML 2016)
-;; over Mothman's 68 live AI Arena replays:
+;; over Mothman's live AI Arena replay buffer with Per-Situation Value Baselines V(s_t, sit):
 ;;   J_WDR(pi) = (1/N) * sum_t V_hat_pi(s_t) + sum_t w_tilde_t(pi) * (G_t - Q_hat(s_t, a_t^beh))
-;; where sum_t w_tilde_t(pi) = 1 (self-normalized importance weights, invariant to return shift).
 (define (evaluate-mothman-offline-rl-metrics mdl windows)
   (if (null? windows)
       (hash 'n_windows 0 'j_beh_empirical 0.0 'j_dr_policy 0.0
@@ -1960,19 +2436,14 @@
           (define v (rl-trajectory-window-v-base w))
           (define y-beh (rl-trajectory-window-y-beh w))
           (define y-cf (rl-trajectory-window-y-cf w))
-          (define q-adv (rl-trajectory-window-head-q-adv w))
           (define y-pi (evaluate-rl-model-probs mdl x))
 
-          ;; Concave Bregman counterfactual critic peaked at optimal continuous target y_t^CF:
-          ;;   Q_hat(s_t, a_t^beh) = V^mu(s_t),
-          ;;   V_hat_pi(s_t)       = V^mu(s_t) + c_q * w_stakes * (||a^beh - y^CF||_2^2 - ||pi - y^CF||_2^2)
-          ;; Guarantees: (1) J_WDR(mu) == (1/N)*sum_t G_t identically when pi == a^beh, and
-          ;;             (2) V_hat_pi is uniquely maximized at pi(s_t) = y_t^CF (never bang-bang 0/1).
           (define w-stakes
             (fl+ 1.0 (fl+ (fl+ (rl-trajectory-window-bank-stall-pen w)
                                (rl-trajectory-window-trickle-pen w))
                           (fl+ (rl-trajectory-window-timing-lag-pen w)
-                               (rl-trajectory-window-orphan-pen w)))))
+                               (fl+ (rl-trajectory-window-orphan-pen w)
+                                    (rl-trajectory-window-overdrone-pen w))))))
           (define err2-beh
             (fl/ (for/fold ([s 0.0]) ([k (in-range RL-HEAD-DIM)])
                    (define d (fl- (flvector-ref y-beh k) (flvector-ref y-cf k)))
@@ -1990,14 +2461,12 @@
             (fl/ (for/fold ([d 0.0]) ([k (in-range RL-HEAD-DIM)])
                    (fl+ d (abs (fl- (flvector-ref y-pi k) (flvector-ref y-beh k)))))
                  10.0))
-          ;; Clipped unnormalized importance weight rho_t(pi) proportional to exp(-beta * ||pi - a_beh||_1)
           (define rho (flclamp (flexp (fl* -2.5 l1-dist)) 0.15 1.00))
 
           (set! v-pi-sum (fl+ v-pi-sum v-pi))
           (set! g-beh-sum (fl+ g-beh-sum g))
           (set! rho-sum (fl+ rho-sum rho))
           (set! rho-res-sum (fl+ rho-res-sum (fl* rho res)))
-          ;; Track normalized Bregman counterfactual error reduction (1 - err2_pi / max_err2)
           (set! q-align-sum (fl+ q-align-sum (fl* w-stakes (flmax 0.0 (fl- 0.25 err2-pi)))))
           (set! q-oracle-sum (fl+ q-oracle-sum (fl* w-stakes 0.25)))
 
@@ -2452,23 +2921,26 @@
 
 (define (compute-unified-rl-benchmark-report
          #:pro-corpus-dir [pro-corpus-dir "/home/sjaconette/repos/mothman-sc2-bot/replays/pro_corpus"]
-         #:pro-deep-path [pro-deep-path "/tmp/mothman_v2_media/pro_deep_v2.json"]
-         #:prod-replays-dir [prod-replays-dir "/tmp/prod_replays_dec04"]
+         #:pro-deep-path [pro-deep-path #f]
+         #:prod-replays-dir [prod-replays-dir #f]
+         #:prod-replays-dirs [prod-replays-dirs DEFAULT-MOTHMAN-PROD-DIRS]
          #:scenarios-path [scenarios-path "/home/sjaconette/repos/mothman-sc2-bot/tools/arena-scenarios.json"]
          #:empirical-arena-path [empirical-arena-path "/tmp/mothman_v2_media/w27_tactics_arena_core.json"]
-         #:max-pro-replays [max-pro-replays 150]
-         #:trained-model [trained-model (make-live-trained-rl-model)])
+         #:max-pro-replays [max-pro-replays 500]
+         #:trained-model [trained-model (make-live-trained-rl-model "w29_situational_rl")])
   (define t0 (current-inexact-monotonic-milliseconds))
   (define prior-model (make-prior-only-rl-model))
 
-  ;; 1. Load Pro-Deep 9-matchup quantiles & 5-axis scores
+  ;; 1. Load Pro-Deep 9-matchup quantiles, 5-axis scores & 6-situation neural probes
   (define-values (specs-ht pd-meta pd-live?) (load-pro-deep-specs pro-deep-path))
   (define pd-5axis (score-pro-deep-5-axes specs-ht pd-meta))
   (define pd-neural-prior (evaluate-pro-deep-neural-alignment prior-model specs-ht))
   (define pd-neural-trained (evaluate-pro-deep-neural-alignment trained-model specs-ht))
+  (define sit-neural-prior (evaluate-situational-curve-neural-alignment prior-model))
+  (define sit-neural-trained (evaluate-situational-curve-neural-alignment trained-model))
 
-  ;; 2. Extract Pro-Curve RL trajectories + baseline V(s_t) + AWR weights
-  (define-values (pro-tr pro-va n-pro-reps phi)
+  ;; 2. Extract Pro-Curve RL trajectories + Per-Situation Value Baseline V(s, sit) + AWR weights
+  (define-values (pro-tr pro-va n-pro-reps sit-phi)
     (extract-pro-curve-rl-windows pro-corpus-dir specs-ht #:max-replays max-pro-replays))
   (define pro-prior-awr-val (evaluate-awr-bce-loss prior-model pro-va #:use-awr? #t))
   (define pro-trained-awr-val (evaluate-awr-bce-loss trained-model pro-va #:use-awr? #t))
@@ -2478,10 +2950,13 @@
     (* 100.0 (/ (- pro-prior-awr-val pro-trained-awr-val) (max 1e-9 pro-prior-awr-val))))
   (define pro-score-prior (flclamp (* 100.0 (exp (* -0.65 pro-prior-awr-val))) 0.0 100.0))
   (define pro-score-trained (flclamp (* 100.0 (exp (* -0.65 pro-trained-awr-val))) 0.0 100.0))
+  (define pro-by-situation
+    (summarize-per-situation-rl-metrics prior-model trained-model (append pro-tr pro-va)))
 
-  ;; 3. Extract Mothman's 68 live Wave 26 AI Arena replays + Doubly-Robust OPE
+  ;; 3. Extract Mothman's live redesigned replays across dec04 + dec05 + Doubly-Robust OPE
+  (define eff-prod-dirs (or prod-replays-dir prod-replays-dirs))
   (define-values (mm-all mm-tr mm-va n-mm-reps mm-wins mm-losses mm-draws)
-    (extract-mothman-arena-rl-windows prod-replays-dir specs-ht phi))
+    (extract-mothman-arena-rl-windows eff-prod-dirs specs-ht sit-phi))
   (define mm-ope-prior (evaluate-mothman-offline-rl-metrics prior-model mm-all))
   (define mm-ope-trained (evaluate-mothman-offline-rl-metrics trained-model mm-all))
   (define delta-j-trained-vs-prior
@@ -2489,6 +2964,8 @@
        (hash-ref mm-ope-prior 'j_dr_policy 0.0)))
   (define mm-awr-prior (evaluate-awr-bce-loss prior-model mm-va #:use-awr? #t))
   (define mm-awr-trained (evaluate-awr-bce-loss trained-model mm-va #:use-awr? #t))
+  (define mm-by-situation
+    (summarize-per-situation-rl-metrics prior-model trained-model mm-all))
 
   ;; 4. Evaluate All 115 Fast-Core Tactical Scenarios (+ Full 295 Catalog)
   (define all-scens
@@ -2523,18 +3000,35 @@
                (hash-ref mm-ope-trained 'offline_rl_score_100 50.0)
                (hash-ref tac115-trained 'tactical_rl_score_100 50.0))))
 
+  (define mm-bench-hash
+    (hash 'replays_parsed n-mm-reps
+          'wins mm-wins
+          'losses mm-losses
+          'draws mm-draws
+          'prior_policy mm-ope-prior
+          'trained_w28_rl_policy mm-ope-trained
+          'trained_w29_situational_rl_policy mm-ope-trained
+          'delta_j_rl_trained_vs_prior (round-n delta-j-trained-vs-prior 5)
+          'delta_j_rl_trained_vs_behavior (hash-ref mm-ope-trained 'delta_j_vs_behavior 0.0)
+          'heldout_mothman_awr_bce_prior (round-n mm-awr-prior 5)
+          'heldout_mothman_awr_bce_trained (round-n mm-awr-trained 5)
+          'by_situation mm-by-situation))
+
   (define elapsed-ms (- (current-inexact-monotonic-milliseconds) t0))
   (hash
-   'schema_version 1
-   'pipeline "wave28_multi_source_offline_rl_awr_and_tactical_pg"
+   'schema_version 2
+   'pipeline "wave29_situational_pro_curves_offline_rl_and_tactical_pg"
    'elapsed_ms (round-n elapsed-ms 1)
    'hyperparameters
    (hash 'discount_gamma RL-GAMMA
          'awr_tau RL-AWR-TAU
          'awr_clip_range (list RL-AWR-MIN-W RL-AWR-MAX-W)
+         'situations (map symbol->string PRO-SITUATION-IDS)
+         'value_baseline "Hierarchical 6-Situation Ridge Baseline V(s, situation)"
          'cortex_architecture "28 -> 32 -> 32 -> 10 GELU residual MLP on physical prior backbone")
    'dataset_counts
    (hash 'pro_corpus_replays n-pro-reps
+         'pro_corpus_perspectives (* 2 n-pro-reps)
          'pro_corpus_windows (+ (length pro-tr) (length pro-va))
          'pro_corpus_train_windows (length pro-tr)
          'pro_corpus_val_windows (length pro-va)
@@ -2553,12 +3047,18 @@
    'composite_rl_scores_100
    (hash 'prior_only (round-n composite-prior 2)
          'trained_w28_rl (round-n composite-trained 2)
+         'trained_w29_situational_rl (round-n composite-trained 2)
          'delta_improvement (round-n (- composite-trained composite-prior) 2)
          'by_benchmark_trained_100
          (hash 'pro_curve_awr (round-n pro-score-trained 2)
                'pro_deep_alignment (round-n pd-blended-trained 2)
                'mothman_68_offline_rl (hash-ref mm-ope-trained 'offline_rl_score_100 50.0)
                'tactical_115_expected_return (hash-ref tac115-trained 'tactical_rl_score_100 50.0)))
+   'situational_curve_conditioning
+   (hash 'prior sit-neural-prior
+         'trained sit-neural-trained
+         'pro_corpus_by_situation pro-by-situation
+         'mothman_arena_by_situation mm-by-situation)
    'benchmark_1_pro_curve_awr
    (hash 'heldout_awr_bce_prior (round-n pro-prior-awr-val 5)
          'heldout_awr_bce_trained (round-n pro-trained-awr-val 5)
@@ -2566,24 +3066,18 @@
          'heldout_unweighted_bce_prior (round-n pro-prior-bce-val 5)
          'heldout_unweighted_bce_trained (round-n pro-trained-bce-val 5)
          'score_100_prior (round-n pro-score-prior 2)
-         'score_100_trained (round-n pro-score-trained 2))
+         'score_100_trained (round-n pro-score-trained 2)
+         'by_situation pro-by-situation)
    'benchmark_2_pro_deep_alignment
    (hash 'empirical_5_axis pd-5axis
          'neural_policy_alignment_prior pd-neural-prior
          'neural_policy_alignment_trained pd-neural-trained
+         'situational_alignment_prior sit-neural-prior
+         'situational_alignment_trained sit-neural-trained
          'blended_score_100_prior (round-n pd-blended-prior 2)
          'blended_score_100_trained (round-n pd-blended-trained 2))
-   'benchmark_3_mothman_68_offline_rl
-   (hash 'replays_parsed n-mm-reps
-         'wins mm-wins
-         'losses mm-losses
-         'draws mm-draws
-         'prior_policy mm-ope-prior
-         'trained_w28_rl_policy mm-ope-trained
-         'delta_j_rl_trained_vs_prior (round-n delta-j-trained-vs-prior 5)
-         'delta_j_rl_trained_vs_behavior (hash-ref mm-ope-trained 'delta_j_vs_behavior 0.0)
-         'heldout_mothman_awr_bce_prior (round-n mm-awr-prior 5)
-         'heldout_mothman_awr_bce_trained (round-n mm-awr-trained 5))
+   'benchmark_3_mothman_68_offline_rl mm-bench-hash
+   'benchmark_3_mothman_offline_rl mm-bench-hash
    'benchmark_4_tactical_arena_pg
    (hash 'fast_core_115_prior tac115-prior
          'fast_core_115_trained tac115-trained
@@ -2602,7 +3096,7 @@
 
 (module+ main
   (define json-out-path #f)
-  (define max-pro-reps 150)
+  (define max-pro-reps 500)
 
   (command-line
    #:program "rl-pro-tactics-scorer"
@@ -2613,38 +3107,42 @@
   (define rep (compute-unified-rl-benchmark-report #:max-pro-replays max-pro-reps))
   (define dc (hash-ref rep 'dataset_counts))
   (define cs (hash-ref rep 'composite_rl_scores_100))
+  (define sc-cond (hash-ref rep 'situational_curve_conditioning))
   (define b1 (hash-ref rep 'benchmark_1_pro_curve_awr))
   (define b2 (hash-ref rep 'benchmark_2_pro_deep_alignment))
-  (define b3 (hash-ref rep 'benchmark_3_mothman_68_offline_rl))
+  (define b3 (hash-ref rep 'benchmark_3_mothman_offline_rl))
   (define b4 (hash-ref rep 'benchmark_4_tactical_arena_pg))
   (define t115-p (hash-ref b4 'fast_core_115_prior))
   (define t115-t (hash-ref b4 'fast_core_115_trained))
 
-  (printf "=== Wave 28 Multi-Source Offline RL & Tactical Scorer (~ams) ===\n"
+  (printf "=== Wave 29 Situation-Conditioned Offline RL & Tactical Scorer (~ams) ===\n"
           (hash-ref rep 'elapsed_ms))
-  (printf "  [1] Pro-Curve Trajectory AWR (~a replays, ~a windows): held-out AWR BCE ~a -> ~a (-~a%) | score ~a -> ~a/100\n"
+  (printf "  [1] Situational Pro-Curve Trajectory AWR (~a replays / ~a perspectives, ~a windows): held-out AWR BCE ~a -> ~a (-~a%) | score ~a -> ~a/100\n"
           (hash-ref dc 'pro_corpus_replays)
+          (hash-ref dc 'pro_corpus_perspectives)
           (hash-ref dc 'pro_corpus_windows)
           (hash-ref b1 'heldout_awr_bce_prior)
           (hash-ref b1 'heldout_awr_bce_trained)
           (hash-ref b1 'heldout_awr_relative_improvement_pct)
           (hash-ref b1 'score_100_prior)
           (hash-ref b1 'score_100_trained))
-  (printf "  [2] Pro-Deep 9-Matchup Alignment (5-axis emp=~a/100 | neural probes ~a -> ~a/100 | blended ~a -> ~a/100)\n"
+  (printf "  [2] Pro-Deep + 6-Situation Alignment (5-axis emp=~a/100 | Pro-Deep probes ~a -> ~a/100 | 54-Situation probes ~a -> ~a/100 (~a/~a))\n"
           (hash-ref (hash-ref (hash-ref b2 'empirical_5_axis) 'axis_scores_100) 'empirical_5axis_mean)
           (hash-ref (hash-ref b2 'neural_policy_alignment_prior) 'neural_alignment_score_100)
           (hash-ref (hash-ref b2 'neural_policy_alignment_trained) 'neural_alignment_score_100)
-          (hash-ref b2 'blended_score_100_prior)
-          (hash-ref b2 'blended_score_100_trained))
-  (printf "  [3] Mothman Live Arena Offline RL (~a replays, ~aW-~aL-~aD, ~a windows): J_DR ~a -> ~a (Delta_J_vs_prior=~a, Delta_J_vs_beh=~a) | score ~a/100\n"
+          (hash-ref (hash-ref sc-cond 'prior) 'situational_alignment_score_100)
+          (hash-ref (hash-ref sc-cond 'trained) 'situational_alignment_score_100)
+          (hash-ref (hash-ref sc-cond 'trained) 'situations_passed)
+          (hash-ref (hash-ref sc-cond 'trained) 'situations_total))
+  (printf "  [3] Mothman Live Redesigned Offline RL (~a replays, ~aW-~aL-~aD, ~a windows): J_DR ~a -> ~a (Delta_J_vs_prior=~a, Delta_J_vs_beh=~a) | score ~a/100\n"
           (hash-ref b3 'replays_parsed)
           (hash-ref b3 'wins) (hash-ref b3 'losses) (hash-ref b3 'draws)
           (hash-ref dc 'mothman_arena_windows)
           (hash-ref (hash-ref b3 'prior_policy) 'j_dr_policy)
-          (hash-ref (hash-ref b3 'trained_w28_rl_policy) 'j_dr_policy)
+          (hash-ref (hash-ref b3 'trained_w29_situational_rl_policy) 'j_dr_policy)
           (hash-ref b3 'delta_j_rl_trained_vs_prior)
           (hash-ref b3 'delta_j_rl_trained_vs_behavior)
-          (hash-ref (hash-ref b3 'trained_w28_rl_policy) 'offline_rl_score_100))
+          (hash-ref (hash-ref b3 'trained_w29_situational_rl_policy) 'offline_rl_score_100))
   (printf "  [4] Tactical Arena 115 Fast-Core (+ ~a Catalog): E[R_115] ~a -> ~a (gain +~a) | L_PG ~a -> ~a | top1 ~a% -> ~a% | score ~a -> ~a/100\n"
           (hash-ref dc 'tactical_scenarios_full_catalog)
           (hash-ref t115-p 'expected_return)
@@ -2658,7 +3156,7 @@
           (hash-ref t115-t 'tactical_rl_score_100))
   (printf "  [COMPOSITE RL SCORE] ~a -> ~a / 100 (+~a)\n"
           (hash-ref cs 'prior_only)
-          (hash-ref cs 'trained_w28_rl)
+          (hash-ref cs 'trained_w29_situational_rl)
           (hash-ref cs 'delta_improvement))
 
   (when json-out-path

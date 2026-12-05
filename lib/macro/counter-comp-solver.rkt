@@ -48,6 +48,7 @@
 (define CC-SOFTMAX-TEMP               0.38)  ; governor-param: normalized softmax temperature for comp weights
 (define CC-CASTER-MAX-WEIGHT          0.26)  ; physics: cap pure support/spellcaster weight so core army holds front
 (define CC-WIDOW-MINE-MAX-WEIGHT      0.15)  ; physics: <= 0.15 max composition share for support Widow Mines
+(define CC-BANELING-MIXED-MAX-WEIGHT  0.18)  ; governor-param: <= 0.18 max Baneling share when enemy is < 50% Light ground
 (define CC-COUNTER-TECH-WEIGHT-MIN    0.14)  ; governor-param: >= 0.14 comp share justifies unlocking tech prereq
 (define CC-T3-TECH-MIN-WORKERS        52)    ; pro-data: >= 52 workers on >= 3 bases unlocks T3 unit tech
 (define CC-DETECTOR-CLOAK-LO          0.45)  ; governor-param: >= 0.45 cloak risk requests 1st mobile detector
@@ -133,8 +134,9 @@
   (define fp (macro-step-input-perception input))
   (define owm (macro-step-input-owm input))
   (define sum (resolve-owm-summary owm))
-  (define sig (owm-build-control-signals owm))
+  (define sig (if (owm-control-signals? owm) owm (owm-build-control-signals owm)))
   (define enemy-race (macro-step-input-enemy-race input))
+  (define anchors-ht (macro-step-input-anchors-xy input))
   (define merged (make-hasheq))
 
   ;; 1. OWM fog-retained calibrated combat counts + raw summary counts
@@ -196,7 +198,7 @@
         [(Protoss)
          (cond
            [(> (ht-int bldgs 'fleet-beacon) 0)
-            '((tempest . 425.0) (carrier . 600.0))]
+            '((tempest . 425.0) (carrier . 600.0) (void-ray . 400.0))]
            [(>= (ht-int bldgs 'stargate) 2)
             '((void-ray . 400.0) (oracle . 300.0) (tempest . 425.0))]
            [(> (ht-int bldgs 'stargate) 0)
@@ -204,7 +206,12 @@
            [(> (ht-int bldgs 'dark-shrine) 0)
             '((dark-templar . 250.0) (zealot . 100.0))]
            [(> (ht-int bldgs 'robotics-bay) 0)
-            '((colossus . 500.0) (stalker . 175.0))]
+            '((colossus . 500.0) (immortal . 350.0) (stalker . 175.0) (zealot . 100.0))]
+           [(> (ht-int bldgs 'templar-archive) 0)
+            '((archon . 450.0) (zealot . 100.0) (immortal . 350.0))]
+           [(and (> (ht-int bldgs 'robotics-facility) 0)
+                 (> (ht-int bldgs 'twilight-council) 0))
+            '((immortal . 350.0) (zealot . 100.0) (stalker . 175.0))]
            [hidden-gas?
             '((stalker . 175.0) (oracle . 300.0) (dark-templar . 250.0))]
            [else
@@ -232,7 +239,7 @@
         [else
          (cond
            [(> (ht-int bldgs 'fusion-core) 0)
-            '((battlecruiser . 700.0) (viking . 225.0))]
+            '((battlecruiser . 700.0) (battlecruiser . 700.0) (viking . 225.0))]
            [(>= (ht-int bldgs 'starport) 2)
             '((battlecruiser . 700.0) (banshee . 250.0) (viking . 225.0))]
            [(> (ht-int bldgs 'starport-techlab) 0)
@@ -249,6 +256,22 @@
       (define uval (cdr cs))
       (hash-set! merged usym (+ (hash-ref merged usym 0.0) (/ per-clade uval)))))
 
+  ;; 4. Live runtime capital-air count floor from `anchors-xy` (if tracked outside summary)
+  (define anchor-cap-cnt
+    (if (hash? anchors-ht) (ht-fl anchors-ht 'enemy-capital-air-count 0.0) 0.0))
+  (when (> anchor-cap-cnt 0.0)
+    (define cur-cap-cnt
+      (for/sum ([cs (in-list '(battlecruiser carrier tempest brood-lord mothership))])
+        (hash-ref merged cs 0.0)))
+    (when (> anchor-cap-cnt cur-cap-cnt)
+      (define cap-sym
+        (case enemy-race
+          [(Zerg)    'brood-lord]
+          [(Protoss) 'carrier]
+          [else      'battlecruiser]))
+      (hash-set! merged cap-sym
+                 (+ (hash-ref merged cap-sym 0.0) (- anchor-cap-cnt cur-cap-cnt)))))
+
   (for/hasheq ([(k v) (in-hash merged)] #:when (> v 0.05))
     (values k v)))
 
@@ -263,19 +286,27 @@
   (define st (sc2-unit-combat-stats sym))
   (and (hash? st) (eq? (hash-ref st key #f) #t)))
 
-;; Effective weapon range of `atk` against `tgt`, accounting for modal siege units
+(define (solver-candidate-unit-syms race)
+  (define base (race-combat-unit-syms race))
+  (if (and (eq? race 'Terran) (not (memq 'raven base)))
+      (append base '(raven))
+      base))
+
+;; Effective weapon range of `atk` against `tgt`, accounting for modal siege/payload units
 ;; and tall Cliff-Walk Colossus air targetability.
 (define (effective-engagement-range atk tgt)
   (define tgt-fly? (or (unit-stat-bool tgt 'flying?) (sc2-unit-is-flying-sym? tgt)))
   (define tgt-tall-colossus? (eq? tgt 'colossus))
   (case atk
     [(siege-tank)      (if tgt-fly? 0.0 13.0)] ; physics: Sieged Crucio cannon 13.0t ground range
+    [(thor)            (if tgt-fly? 11.0 7.0)] ; physics: 11.0t High Impact Payload air, 7.0t Thor Hammer ground
     [(liberator)       (if tgt-fly? 5.0 10.0)] ; physics: Defender Mode 10.0t ground, 5.0t Lexuga air
     [(lurker)          (if tgt-fly? 0.0 9.0)]  ; physics: Burrowed Lurker 8-10t spines
     [(disruptor)       (if tgt-fly? 0.0 13.5)] ; physics: Purification Nova 13.5t cast reach
     [(viper)           9.0]                    ; physics: Abduct 9.0t / Blinding Cloud 11.0t
     [(infestor)        10.0]                   ; physics: Fungal Growth 10.0t
     [(high-templar)    (if tgt-fly? 9.0 9.0)]  ; physics: Psi Storm 9.0t / Feedback 10.0t
+    [(raven)           10.0]                   ; physics: 9t Interference Matrix / 10t Anti-Armor Missile
     [(ghost)           (if tgt-fly? 6.0 10.0)] ; physics: EMP / Steady Targeting 10.0t
     [(ravager)         (if tgt-fly? 0.0 8.0)]  ; physics: 6.0t attack + 9.0t Corrosive Bile
     [else
@@ -307,6 +338,15 @@
                                                     #:attacker-upgrades atk-lvl
                                                     #:target-armor-upg tgt-arm-lvl
                                                     #:target-shield-upg tgt-sh-lvl)))]
+    [(thor)
+     (max (compute-exact-weapon-dps-vs-target 'thor tgt
+                                              #:attacker-upgrades atk-lvl
+                                              #:target-armor-upg tgt-arm-lvl
+                                              #:target-shield-upg tgt-sh-lvl)
+          (compute-exact-weapon-dps-vs-target 'thor-ap tgt
+                                              #:attacker-upgrades atk-lvl
+                                              #:target-armor-upg tgt-arm-lvl
+                                              #:target-shield-upg tgt-sh-lvl))]
     [(liberator)
      (+ (* 0.68 (compute-exact-weapon-dps-vs-target 'liberator tgt
                                                     #:attacker-upgrades atk-lvl
@@ -432,20 +472,35 @@
   (define r-upgs (macro-step-input-researched-upgrades input))
   (define p-upgs (macro-step-input-pending-upgrades input))
   (define owm (macro-step-input-owm input))
-  (define e-upgs (owm-calibrated-upgrades owm))
+  (define anchors-ht (macro-step-input-anchors-xy input))
+  (define e-upgs
+    (remove-duplicates
+     (append (owm-calibrated-upgrades owm)
+             (if (and (hash? owm) (list? (hash-ref owm 'upgrades #f)))
+                 (hash-ref owm 'upgrades)
+                 '())
+             (if (and (hash? anchors-ht) (list? (hash-ref anchors-ht 'enemy-upgrades #f)))
+                 (hash-ref anchors-ht 'enemy-upgrades)
+                 '()))))
 
   (define ally-atk-lvl
-    (max (upgrade-level-from-syms r-upgs "weapons-")
-         (upgrade-level-from-syms r-upgs "attacks-")))
+    (max (upgrade-level-from-syms r-upgs "weapon")
+         (upgrade-level-from-syms r-upgs "attack")))
   (define ally-arm-lvl
-    (max (upgrade-level-from-syms r-upgs "armor-")
-         (upgrade-level-from-syms r-upgs "plating-")))
-  (define ally-sh-lvl (upgrade-level-from-syms r-upgs "shields-"))
-  (define enemy-atk-lvl (upgrade-level-from-syms e-upgs "weapons-"))
+    (max (upgrade-level-from-syms r-upgs "armor")
+         (upgrade-level-from-syms r-upgs "plating")))
+  (define ally-sh-lvl (upgrade-level-from-syms r-upgs "shield"))
+  (define enemy-atk-lvl
+    (max (upgrade-level-from-syms e-upgs "weapon")
+         (upgrade-level-from-syms e-upgs "attack")
+         (if (hash? anchors-ht) (ht-int anchors-ht 'enemy-max-atk-upg 0) 0)))
   (define enemy-arm-lvl
-    (max (upgrade-level-from-syms e-upgs "armor-")
-         (upgrade-level-from-syms e-upgs "plating-")))
-  (define enemy-sh-lvl (upgrade-level-from-syms e-upgs "shields-"))
+    (max (upgrade-level-from-syms e-upgs "armor")
+         (upgrade-level-from-syms e-upgs "plating")
+         (if (hash? anchors-ht) (ht-int anchors-ht 'enemy-max-arm-upg 0) 0)))
+  (define enemy-sh-lvl
+    (max (upgrade-level-from-syms e-upgs "shield")
+         (if (hash? anchors-ht) (ht-int anchors-ht 'enemy-max-shd-upg 0) 0)))
 
   (define-values (active-rdy-g _pend-g _occ-g)
     (active-geyser-counts-for-input input))
@@ -473,8 +528,8 @@
      ;; Zero observed enemy units: return empty scores so handoff `base-comp` prior governs cleanly
      (hasheq)]
     [else
-     (define-values (clump-cnt siege-val gnd-siege-val cap-air-val caster-sh-val bio-heavy-val queen-val aa-val air-val ground-val)
-       (for/fold ([cc 0.0] [sv 0.0] [gsv 0.0] [cav 0.0] [csv 0.0] [bhv 0.0] [qv 0.0] [aav 0.0] [av 0.0] [gv 0.0])
+     (define-values (clump-cnt siege-val gnd-siege-val cap-air-val caster-sh-val bio-heavy-val queen-val aa-val air-val ground-val ravager-bile-val)
+       (for/fold ([cc 0.0] [sv 0.0] [gsv 0.0] [cav 0.0] [csv 0.0] [bhv 0.0] [qv 0.0] [aav 0.0] [av 0.0] [gv 0.0] [rbv 0.0])
                  ([(e cnt) (in-hash enemy-dist)])
          (define v (* cnt (exact->inexact (max 25 (enemy-combat-unit-value e)))))
          (define rad (unit-stat-fl e 'radius 0.625))
@@ -482,6 +537,8 @@
          (define is-siege? (hash-ref SIEGE-TARGET-SYMS e #f))
          (define is-cap-air? (memq e '(tempest carrier battlecruiser brood-lord mothership)))
          (define can-aa? (> (unit-stat-fl e 'air-dps 0.0) 0.0))
+         (define is-bile-tgt?
+           (memq e '(immortal sentry siege-tank siege-tank-sieged colossus archon lurker lurker-burrowed liberator-ag)))
          (define is-bio-heavy?
            (and (memq e '(queen infestor viper lurker lurker-burrowed ravager ultralisk brood-lord swarm-host))
                 (>= (unit-stat-fl e 'max-hp 0.0) 90.0))) ; physics: >= 90 HP Biological Steady Targeting target
@@ -501,7 +558,8 @@
                  (+ qv (if (eq? e 'queen) v 0.0))
                  (+ aav (if can-aa? v 0.0))
                  (+ av (if fly? v 0.0))
-                 (+ gv (if fly? 0.0 v)))))
+                 (+ gv (if fly? 0.0 v))
+                 (+ rbv (if is-bile-tgt? v 0.0)))))
 
      (define siege-share (/ siege-val tot-e-val))
      (define gnd-siege-share (/ gnd-siege-val tot-e-val))
@@ -510,6 +568,7 @@
      (define bio-heavy-share (/ bio-heavy-val tot-e-val))
      (define queen-sustain-share (/ queen-val tot-e-val))
      (define enemy-aa-share (/ aa-val tot-e-val))
+     (define ravager-bile-share (/ ravager-bile-val tot-e-val))
      (define clump-factor (clamp-fl (/ clump-cnt 14.0) 0.0 2.40)) ; physics: packed swarm AoE target count
      (define clump-share (clamp-fl (/ clump-cnt 18.0) 0.0 1.0))
      (define g-zone-mod
@@ -518,6 +577,7 @@
            1.0))
 
      ;; Allied bio supply & current unit shares for Medivac heal & caster saturation
+     (define cand-syms (solver-candidate-unit-syms race))
      (define bio-sup
        (+ (* 1.0 (ht-int units 'marine))
           (* 2.0 (ht-int units 'marauder))
@@ -525,7 +585,7 @@
      (define live-medivacs (ht-int units 'medivac))
      (define tot-ally-sup
        (max 4.0
-            (for/fold ([s 0.0]) ([u (in-list (race-combat-unit-syms race))])
+            (for/fold ([s 0.0]) ([u (in-list cand-syms)])
               (define-values (_cm _cg usup)
                 (unit-cumulative-cost-supply (if (eq? u 'viking-fighter) 'viking u)))
               (+ s (* usup (exact->inexact (count-equivalent-units units u)))))))
@@ -539,7 +599,7 @@
               (define ad (unit-stat-fl e 'air-dps 0.0))
               (+ acc (* theta (max gd ad))))))
 
-     (for/hasheq ([u (in-list (race-combat-unit-syms race))])
+     (for/hasheq ([u (in-list cand-syms)])
        (define node (lookup-sc2-tech-node u))
        (define canon-u (if (eq? u 'viking-fighter) 'viking u))
        (define spawn-k (exact->inexact (sc2-unit-spawn-count u)))
@@ -551,6 +611,7 @@
        (define base-hp (* spawn-k (unit-stat-fl canon-u 'max-hp 80.0)))
        (define base-sh (* spawn-k (unit-stat-fl canon-u 'max-shield 0.0)))
        (define chassis-ehp (+ (unit-stat-fl canon-u 'max-hp 80.0) (unit-stat-fl canon-u 'max-shield 0.0)))
+       (define u-fly? (or (unit-stat-bool canon-u 'flying?) (sc2-unit-is-flying-sym? canon-u)))
        (define u-period (max 0.35 (unit-stat-fl canon-u 'weapon-period 1.0)))
        (define lib-exposure-mult
          (if (eq? u 'liberator)
@@ -590,6 +651,15 @@
               (define kite-bonus (if (and (> r-u 1.0) (> u-spd e-spd)) 0.08 0.0))
               ;; Melee / short-flame closing attrition against ranged lines (`r_u < 2.5` vs `r_e >= 5.0`)
               (define melee-close-mult (if (and (< r-u 2.5) (>= r-e 5.0)) 0.58 1.0)) ; physics: closing attrition + choke surface cap
+              ;; Short-range fragile ground (`< 6.0t`, `< 140 EHP`, e.g. 5t Marine) suffers cliff/dead-space
+              ;; kiting & moving-shot focus attrition against flying capital ships (`BC`/`Carrier`/`Tempest`/`BL`).
+              (define cap-air-short-gnd-mult
+                (if (and (memq e '(battlecruiser carrier tempest brood-lord))
+                         (not u-fly?)
+                         (< r-u 6.0)
+                         (< chassis-ehp 140.0)) ; physics: <140 EHP short-range infantry vs cliff-ignoring capital ship
+                    0.42
+                    1.0))
               ;; Cliff-jumping Combat Drugs raiders (`reaper`) kite slow melee (`< 2.5t, u_spd < 3.60`
               ;; without Charge) and escape fragile slow infantry (`< 75 EHP`), while Armored/outranging
               ;; or fast-pursuit units (`marauder`, `hellion`, `siege-tank`, `roach`, `stalker`, `adept`) lock them down!
@@ -606,6 +676,7 @@
                   [else 1.0]))
               (define kappa-range
                 (* melee-close-mult
+                   cap-air-short-gnd-mult
                    cliff-raider-mult
                    (clamp-fl (+ 1.0 (* 0.11 (- r-u r-e)) kite-bonus) 0.35 2.25)))
               (+ d-acc (* theta raw-dps mu-aoe kappa-range))])))
@@ -627,16 +698,19 @@
              1.0))
        ;; Ground-only siege breakers scale with ground siege; air/abduct breakers scale with all siege
        (define eff-siege-share
-         (if (memq u '(viking-fighter viking corruptor tempest viper raven))
+         (if (memq u '(viking-fighter viking corruptor tempest viper raven battlecruiser))
              siege-share
              (* lib-exposure-mult gnd-siege-share)))
        (define snipe-term
          (if (eq? u 'ghost) (* 58.0 bio-heavy-share) 0.0)) ; physics: 10t Steady Targeting 170 ignore-armor dmg vs heavy Bio
-       ;; Raven Interference Matrix / Anti-Armor Missile & Viper ParaBomb / Abduct scale continuously vs capital air fleets
+       ;; Anti-capital-air & Corrosive Bile spell terms scale continuously with target shares
        (define cap-air-spell-term
          (cond
-           [(eq? u 'raven) (* 20.0 cap-air-val-share)] ; physics: Interference Matrix disables Tempests/BCs/Carriers + Shredder -2 armor
-           [(eq? u 'viper) (* 16.0 cap-air-val-share)] ; physics: Parasitic Bomb + 9t Abduct vs stacked capital air
+           [(eq? u 'raven)         (* 28.0 cap-air-val-share)] ; physics: Interference Matrix disables BCs/Carriers/Tempests + Anti-Armor -2
+           [(eq? u 'viper)         (* 18.0 cap-air-val-share)] ; physics: Parasitic Bomb + 9t Abduct vs stacked capital air
+           [(eq? u 'battlecruiser) (* 24.0 (+ (* 0.80 cap-air-val-share) (* 0.30 siege-share)))] ; physics: 240-dmg Yamato Cannon + Tactical Jump
+           [(eq? u 'high-templar)  (* 18.0 cap-air-val-share)] ; physics: 10t Feedback + Psi Storm + Archon merge vs capital fleets
+           [(eq? u 'ravager)       (* 16.0 ravager-bile-share)] ; physics: 9t Corrosive Bile 60 ignore-barrier/armor dmg + Force Field break
            [else 0.0]))
        ;; Law C: Widow Mine already gets `mu-aoe` splash on `weapon-term`; never double-count AoE ability term!
        (define spell-aoe-term
@@ -671,12 +745,11 @@
 
        ;; 2. Effective Survivability `EHP_eff(u | E)`
        (define barrier-hp (if (eq? u 'immortal) 100.0 0.0)) ; physics: Immortal Barrier absorbs 100 dmg
-       (define u-fly? (or (unit-stat-bool canon-u 'flying?) (sc2-unit-is-flying-sym? canon-u)))
        (define incoming-norm
          (for/fold ([in-acc 0.0]) ([(e cnt) (in-hash enemy-dist)])
            (define theta (/ (* cnt (exact->inexact (max 25 (enemy-combat-unit-value e)))) tot-e-val))
            (define e-wpn-dps (effective-weapon-dps e canon-u enemy-atk-lvl ally-arm-lvl ally-sh-lvl))
-           ;; Enemy spellcasters & KD8 cliff raiders deal non-weapon AoE/knockback/spell threat
+           ;; Enemy spellcasters, Battlecruiser Yamato, & KD8 cliff raiders deal non-weapon spell threat
            (define u-val (exact->inexact (sc2-combat-unit-resource-value canon-u)))
            (define neural-hazard
              (if (and (not u-fly?) (>= u-val 450.0) (<= u-spd 3.15)) ; physics: 8t Neural Parasite flips >=450-cost Massive chassis
@@ -688,6 +761,7 @@
                [(high-templar)               28.0] ; physics: Psi Storm AoE
                [(disruptor)                  (if u-fly? 0.0 30.0)] ; physics: Purification Nova ground AoE
                [(viper)                      (if u-fly? 24.0 (+ 10.0 (* 0.5 neural-hazard)))] ; physics: ParaBomb / 9t Abduct
+               [(battlecruiser)              (if (>= u-val 250.0) 12.0 8.0)] ; physics: 10t Yamato Cannon + moving-shot focus
                [(reaper)                     (if (and (not u-fly?) (< chassis-ehp 75.0)) 12.0 2.0)] ; physics: KD8 Charge AoE knockback shreds fragile clumps
                [else                         0.0]))
            (define r-u (effective-engagement-range u e))
@@ -731,10 +805,12 @@
        (define role-mult
          (if (and (eq? u 'reaper) (> tot-e-val 250.0)) 0.20 1.0))
 
-       ;; Generalized Lanchester ranged/mixed combat efficiency (`exponent ~ 1.7` -> `0.59` power):
-       ;; balances swarm surface-area saturation against capital cost scaling per resource spent.
+       ;; Generalized Lanchester ranged/mixed combat efficiency (`exponent ~ 1.7` -> `0.59` power,
+       ;; rising smoothly toward `0.66` against stacked capital-air fleets where high-EHP / high-alpha
+       ;; capital counters avoid surface-area/cliff/armor collapse!).
+       (define lanch-exp (+ 0.59 (* 0.07 cap-air-val-share))) ; physics: 0.59..0.66 Lanchester exponent vs capital air
        (define lanchester-eff
-         (/ (expt (max 0.0 (* (max 0.0 d-out) ehp-eff)) 0.59) c-eff))
+         (/ (expt (max 0.0 (* (max 0.0 d-out) ehp-eff)) lanch-exp) c-eff))
        (values u (* lanchester-eff caster-damp role-mult)))]))
 
 (define (default-race-prior race)
@@ -760,7 +836,13 @@
       (if (or (unit-stat-bool e 'flying?) (sc2-unit-is-flying-sym? e))
           (+ acc (* cnt (exact->inexact (max 25 (enemy-combat-unit-value e)))))
           acc)))
+  (define v-light-gnd
+    (for/fold ([acc 0.0]) ([(e cnt) (in-hash enemy-dist)])
+      (if (memq e '(zergling marine zealot adept reaper hellion hydralisk baneling sentry high-templar dark-templar))
+          (+ acc (* cnt (exact->inexact (max 25 (enemy-combat-unit-value e)))))
+          acc)))
   (define air-share (if (> v-e 0.0) (/ v-air v-e) 0.0))
+  (define light-gnd-share (if (> v-e 0.0) (/ v-light-gnd v-e) 0.0))
   (define pos-pairs
     (sort (for/list ([(u sc) (in-hash raw-scores)] #:when (> sc 0.01))
             (cons u sc))
@@ -771,7 +853,7 @@
      (if (> (hash-count prior) 0) prior (default-race-prior race))]
     [else
      (define base-top-k (take pos-pairs (min CC-TOP-K-COMP-UNITS (length pos-pairs))))
-     ;; When >= 22% of enemy value is flying (e.g. Tempests/Carriers + ground), guarantee
+     ;; When >= 22% of enemy value is flying (e.g. Tempests/Carriers/BCs + ground), guarantee
      ;; the top dedicated air-to-air / anti-air counter is never crowded out of top-K by
      ;; ground-only units that have 0 anti-air output!
      (define top-aa-air-pair
@@ -816,7 +898,9 @@
                (max raw-norm (* 0.85 (min 1.0 (* 1.6 air-share)))) ; physics: anchor air-superiority counter vs mixed capital air
                raw-norm))
          (define aa-mult
-           (if (and (>= air-share 0.22) (sc2-unit-can-attack-air? cu))
+           (if (and (>= air-share 0.22)
+                    (or (sc2-unit-can-attack-air? cu)
+                        (memq u '(raven viper high-templar))))
                (+ 1.0 (* 0.85 air-share)) ; physics: boost anti-air weight proportionally to enemy air value share
                1.0))
          (define w (* aa-mult (exp (/ (- norm 1.0) CC-SOFTMAX-TEMP))))
@@ -826,10 +910,14 @@
        (for/hasheq ([p (in-list exp-pairs)])
          (define u (car p))
          (define raw-w0 (/ (cdr p) (max 1e-6 exp-sum)))
-         (define raw-w
+         (define raw-w1
            (if (eq? u 'widow-mine)
                (min CC-WIDOW-MINE-MAX-WEIGHT raw-w0)
                raw-w0))
+         (define raw-w
+           (if (and (eq? u 'baneling) (< light-gnd-share 0.50)) ; physics: kamikaze Banelings capped vs Armored-heavy ground
+               (min CC-BANELING-MIXED-MAX-WEIGHT raw-w1)
+               raw-w1))
          (values u (if (hash-ref PURE-SUPPORT-OR-CASTER-SYMS u #f)
                        (min CC-CASTER-MAX-WEIGHT raw-w)
                        raw-w))))
@@ -856,17 +944,40 @@
          (values u-canon (+ (* (- 1.0 alpha-obs) wp) (* alpha-obs wo)))))
      (define b-sum (for/fold ([s 0.0]) ([v (in-hash-values blended-raw)]) (+ s v)))
      (if (> b-sum 1e-6)
-         (let* ([norm-ht
+         (let* ([norm-ht0
                  (for/hasheq ([(k v) (in-hash blended-raw)] #:when (> (/ v b-sum) 0.02))
                    (values k (/ v b-sum)))]
-                [wm-w (ht-fl norm-ht 'widow-mine 0.0)])
-           ;; Law C: cap `'widow-mine` share at <= 0.15 whenever another combat unit is active
-           (if (and (> wm-w CC-WIDOW-MINE-MAX-WEIGHT) (> (hash-count norm-ht) 1))
-               (let* ([other-sum (max 1e-6 (- 1.0 wm-w))]
-                      [scale (/ (- 1.0 CC-WIDOW-MINE-MAX-WEIGHT) other-sum)])
-                 (for/hasheq ([(k v) (in-hash norm-ht)])
-                   (values k (if (eq? k 'widow-mine) CC-WIDOW-MINE-MAX-WEIGHT (* v scale)))))
-               norm-ht))
+                [wm-w (ht-fl norm-ht0 'widow-mine 0.0)]
+                ;; Law C: cap `'widow-mine` share at <= 0.15 whenever another combat unit is active
+                [norm-ht1
+                 (if (and (> wm-w CC-WIDOW-MINE-MAX-WEIGHT) (> (hash-count norm-ht0) 1))
+                     (let* ([other-sum (max 1e-6 (- 1.0 wm-w))]
+                            [scale (/ (- 1.0 CC-WIDOW-MINE-MAX-WEIGHT) other-sum)])
+                       (for/hasheq ([(k v) (in-hash norm-ht0)])
+                         (values k (if (eq? k 'widow-mine) CC-WIDOW-MINE-MAX-WEIGHT (* v scale)))))
+                     norm-ht0)]
+                [bn-w (ht-fl norm-ht1 'baneling 0.0)]
+                ;; Cap `'baneling` share at <= 0.18 against Armored/mixed timing pushes (< 50% Light ground)
+                [norm-ht2
+                 (if (and (< light-gnd-share 0.50) (> bn-w CC-BANELING-MIXED-MAX-WEIGHT) (> (hash-count norm-ht1) 1))
+                     (let* ([other-sum (max 1e-6 (- 1.0 bn-w))]
+                            [scale (/ (- 1.0 CC-BANELING-MIXED-MAX-WEIGHT) other-sum)])
+                       (for/hasheq ([(k v) (in-hash norm-ht1)])
+                         (values k (if (eq? k 'baneling) CC-BANELING-MIXED-MAX-WEIGHT (* v scale)))))
+                     norm-ht1)]
+                [over-caster
+                 (findf (lambda (kv)
+                          (and (hash-ref PURE-SUPPORT-OR-CASTER-SYMS (car kv) #f)
+                               (> (cdr kv) CC-CASTER-MAX-WEIGHT)))
+                        (hash->list norm-ht2))])
+           (if (and over-caster (> (hash-count norm-ht2) 1))
+               (let* ([ck (car over-caster)]
+                      [cw (cdr over-caster)]
+                      [other-sum (max 1e-6 (- 1.0 cw))]
+                      [scale (/ (- 1.0 CC-CASTER-MAX-WEIGHT) other-sum)])
+                 (for/hasheq ([(k v) (in-hash norm-ht2)])
+                   (values k (if (eq? k ck) CC-CASTER-MAX-WEIGHT (* v scale)))))
+               norm-ht2))
          (default-race-prior race))]))
 
 ;; Computes `P_cloak` in `[0.0, 1.0]`, explicitly ignoring enemy Creep Tumors (`w2-p0-2b`!).
@@ -874,7 +985,7 @@
   (define fp (macro-step-input-perception input))
   (define owm (macro-step-input-owm input))
   (define sum (resolve-owm-summary owm))
-  (define sig (owm-build-control-signals owm))
+  (define sig (if (owm-control-signals? owm) owm (owm-build-control-signals owm)))
   (define ts (and (frame-perception? fp) (frame-perception-threat-summary fp)))
   (define bldgs (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
   (define e-units (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
@@ -938,6 +1049,7 @@
    'viking-fighter '(terran-ship-weapons-1 terran-vehicle-and-ship-plating-1 terran-ship-weapons-2 terran-vehicle-and-ship-plating-2 terran-ship-weapons-3 terran-vehicle-and-ship-plating-3)
    'liberator      '(advanced-ballistics terran-ship-weapons-1 terran-ship-weapons-2 terran-ship-weapons-3)
    'banshee        '(banshee-cloak hyperflight-rotors terran-ship-weapons-1 terran-ship-weapons-2)
+   'raven          '(terran-vehicle-and-ship-plating-1 terran-vehicle-and-ship-plating-2)
    'battlecruiser  '(weapon-refit terran-ship-weapons-1 terran-vehicle-and-ship-plating-1 terran-ship-weapons-2 terran-vehicle-and-ship-plating-2 terran-ship-weapons-3 terran-vehicle-and-ship-plating-3)
    'zealot         '(warp-gate-research charge protoss-ground-weapons-1 protoss-ground-armor-1 protoss-ground-weapons-2 protoss-ground-armor-2 protoss-shields-1 protoss-ground-weapons-3 protoss-ground-armor-3)
    'stalker        '(warp-gate-research blink protoss-ground-weapons-1 protoss-ground-armor-1 protoss-ground-weapons-2 protoss-ground-armor-2 protoss-ground-weapons-3 protoss-ground-armor-3)
@@ -1005,8 +1117,10 @@
   (define raw-enemy-upg-adv
     (- (length owm-enemy-upgs) (length r-upgs)))
   (define sig
-    (owm-build-control-signals owm
-                               #:enemy-upgrade-advantage raw-enemy-upg-adv))
+    (if (owm-control-signals? owm)
+        owm
+        (owm-build-control-signals owm
+                                   #:enemy-upgrade-advantage raw-enemy-upg-adv)))
 
   (define posture (worker-expand-plan-posture we-plan))
   (define s-safe (worker-expand-plan-army-safety-floor we-plan))
@@ -1019,6 +1133,12 @@
            [(Zerg)    (count-equivalent-structures rdy 'hatchery)]
            [(Protoss) (count-equivalent-structures rdy 'nexus)]
            [else      (count-equivalent-structures rdy 'command-center)])))
+  (define t-bases
+    (max r-bases
+         (case race
+           [(Zerg)    (count-equivalent-structures tot 'hatchery)]
+           [(Protoss) (count-equivalent-structures tot 'nexus)]
+           [else      (count-equivalent-structures tot 'command-center)])))
 
   (define handoff (and (bo-front-result? bo-front) (bo-front-result-handoff bo-front)))
   (define handoff-active?
@@ -1356,15 +1476,18 @@
                            'T1-core)
                        'urgent-lair-tech))
 
-  ;; Keep core anti-air tech (`lair`, `hydralisk-den`, `spire`, `cybernetics-core`, `stargate`,
-  ;; `factory`, `starport`) unlocked at `'T1-core` whenever `sig-air-threat?` (`capital-or-heavy-air-active?`)!
+  ;; Keep core anti-air & capital-ship counter tech (`lair`, `hydralisk-den`, `spire`, `hive`,
+  ;; `cybernetics-core`, `stargate`, `fleet-beacon`, `factory`, `starport`, `armory`, `fusion-core`)
+  ;; unlocked at `'T1-core` whenever `sig-air-threat?` (`capital-or-heavy-air-active?`)!
+  (define cap-air-committed?
+    (or (macro-engine-state-cap-air-latched? st)
+        capital-air-tech-or-units?))
   (when (and (or handoff-active? (and capital-air-tech-or-units? (>= r-bases 2)))
              sig-air-threat?)
     (case race
       [(Zerg)
        (try-promote-tech! 'lair 'T1-core 'urgent-aa-lair)
-       (when (or (macro-engine-state-cap-air-latched? st)
-                 capital-air-tech-or-units?
+       (when (or cap-air-committed?
                  flying-enemy-bldg?
                  (>= fp-vis-air-val 400.0) ; physics: >= 400.0 capital/mass air unlocks Spire counter
                  (> (+ (ht-fl comp-mix 'corruptor 0.0)
@@ -1373,15 +1496,21 @@
                     0.08)
                  (tech-satisfied? 'hydralisk-den rdy tot units r-upgs p-upgs 1))
          (try-promote-tech! 'spire 'T1-core 'urgent-aa-spire))
-       (when (or (not (macro-engine-state-cap-air-latched? st))
+       (when (or (not cap-air-committed?)
                  flying-enemy-bldg?
                  (tech-satisfied? 'spire rdy tot units r-upgs p-upgs 1)
                  (>= workers 34)) ; pro-data: >= 34w unlocks Hydralisk Den alongside Spire
-         (try-promote-tech! 'hydralisk-den 'T1-core 'urgent-aa-hydra-den))]
+         (try-promote-tech! 'hydralisk-den 'T1-core 'urgent-aa-hydra-den))
+       (when (and cap-air-committed?
+                  (>= r-bases 3)
+                  (>= workers 46) ; pro-data: >= 46w on 3+ bases unlocks Infestation Pit -> Hive for Viper/+3
+                  (> (count-equivalent-structures rdy 'lair) 0)
+                  (tech-satisfied? 'spire rdy tot units r-upgs p-upgs 1)
+                  (> (+ (ht-fl comp-mix 'viper 0.0) (ht-fl comp-mix 'brood-lord 0.0)) 0.08))
+         (try-promote-tech! 'hive 'T1-core 'urgent-aa-hive))]
       [(Protoss)
        (try-promote-tech! 'cybernetics-core 'T1-core 'urgent-aa-cyber)
-       (when (or (macro-engine-state-cap-air-latched? st)
-                 capital-air-tech-or-units?
+       (when (or cap-air-committed?
                  flying-enemy-bldg?
                  (>= fp-vis-air-val 400.0) ; physics: >= 400.0 enemy air unlocks Stargate counter
                  (> (+ (ht-fl comp-mix 'phoenix 0.0)
@@ -1389,10 +1518,29 @@
                        (ht-fl comp-mix 'tempest 0.0)
                        (ht-fl comp-mix 'carrier 0.0))
                     0.10))
-         (try-promote-tech! 'stargate 'T1-core 'urgent-aa-stargate))]
+         (try-promote-tech! 'stargate 'T1-core 'urgent-aa-stargate))
+       (when (and cap-air-committed?
+                  (> (count-equivalent-structures rdy 'stargate) 0)
+                  (or (>= r-bases 3)
+                      (and (>= r-bases 2) (>= workers 40)))) ; pro-data: >= 3 bases or >= 40w unlocks Fleet Beacon
+         (try-promote-tech! 'fleet-beacon 'T1-core 'urgent-aa-fleet-beacon))]
       [(Terran)
        (try-promote-tech! 'factory 'T1-core 'urgent-aa-factory)
-       (try-promote-tech! 'starport 'T1-core 'urgent-aa-starport)]))
+       (try-promote-tech! 'starport 'T1-core 'urgent-aa-starport)
+       (when (and cap-air-committed?
+                  (>= r-bases 2)
+                  (>= workers 34) ; pro-data: >= 34w on 2+ bases unlocks Armory for Thor + Ship/Vehicle upgrades
+                  (> (count-equivalent-structures rdy 'factory) 0))
+         (when (= (count-equivalent-structures tot 'factory-techlab) 0)
+           (try-promote-tech! 'factory-techlab 'T1-core 'urgent-aa-factory-techlab))
+         (try-promote-tech! 'armory 'T1-core 'urgent-aa-armory))
+       (when (and cap-air-committed?
+                  (>= r-bases 3)
+                  (>= workers 44) ; pro-data: >= 44w on 3+ bases (TvT pro curve) unlocks Starport TechLab + Fusion Core
+                  (> (count-equivalent-structures rdy 'starport) 0))
+         (when (= (count-equivalent-structures tot 'starport-techlab) 0)
+           (try-promote-tech! 'starport-techlab 'T1-core 'urgent-aa-starport-techlab))
+         (try-promote-tech! 'fusion-core 'T1-core 'urgent-aa-fusion-core))]))
 
   (when (and handoff-active?
              (or (not imminent-home-danger?) mature-econ-tech-override?)
@@ -1402,12 +1550,15 @@
        (when (and (>= workers 32) ; pro-data: >= 32w unlocks Roach Warren at T1-core
                   (> (+ (ht-fl comp-mix 'roach 0.0) (ht-fl comp-mix 'ravager 0.0)) 0.10)) ; governor-param: > 0.10 Roach/Ravager share
          (try-promote-tech! 'roach-warren 'T1-core 'overdue-core-t2))
+       (when (and (>= workers 32) ; pro-data: >= 32w unlocks Baneling Nest vs Chargelot/Marine waves
+                  (> (ht-fl comp-mix 'baneling 0.0) 0.08)) ; governor-param: > 0.08 Baneling share unlocks Baneling Nest
+         (try-promote-tech! 'baneling-nest 'T1-core 'overdue-core-t2))
        (define want-spire?
          (or (macro-engine-state-cap-air-latched? st)
              (> (+ (ht-fl comp-mix 'corruptor 0.0)
                    (ht-fl comp-mix 'mutalisk 0.0)
                    (ht-fl comp-mix 'brood-lord 0.0))
-                0.10)
+                (if req-aa? 0.10 0.18)) ; governor-param: 0.10 AA Spire threshold vs 0.18 offensive air switch
              (and req-aa?
                   (tech-satisfied? 'hydralisk-den rdy tot units r-upgs p-upgs 1)
                   (>= workers 42)))) ; pro-data: >= 42w or capital-air unlocks Spire counter
@@ -1513,14 +1664,27 @@
     (for/fold ([v 0.0]) ([s (in-list '(oracle banshee mutalisk liberator liberator-ag dark-templar))])
       (+ v (* (ht-fl enemy-dist s 0.0)
               (exact->inexact (max 100 (sc2-combat-unit-resource-value s)))))))
+  (define cap-air-cnt-dist
+    (+ (ht-fl enemy-dist 'battlecruiser 0.0)
+       (ht-fl enemy-dist 'carrier 0.0)
+       (ht-fl enemy-dist 'tempest 0.0)
+       (ht-fl enemy-dist 'brood-lord 0.0)))
   (define static-aa-sym (race-static-aa-sym race))
   (define have-static-aa (count-equivalent-structures tot static-aa-sym))
   (define desired-static-aa
-    (if (or (>= cloak-risk CC-STATIC-AA-CLOAK-THRESH)
-            (> air-harass-val 0.0))
-        r-bases
-        0))
-  (when (< have-static-aa desired-static-aa)
+    (cond
+      [(or (>= cloak-risk CC-STATIC-AA-CLOAK-THRESH)
+           (> air-harass-val 0.0))
+       r-bases]
+      [(and (>= cap-air-cnt-dist 2.0) (>= r-bases 3) (>= workers 42)) ; pro-data: Spore/Turret/Cannon protection vs >= 2 capital ships
+       (min 4 r-bases)] ; pro-data: cap non-cloak anti-capital static AA at <= 4 unless cloak/harass active
+      [else 0]))
+  (define allow-next-static-aa?
+    (or (>= cloak-risk CC-STATIC-AA-CLOAK-THRESH)
+        (> air-harass-val 0.0)
+        (< have-static-aa 2) ; physics: build first 2 mineral-line Spores/Turrets/Cannons promptly
+        (>= (resource-ledger-avail-min ledger) 450))) ; physics: >= 450M keeps 350-400M free for Thor/Battlecruiser/Tempest
+  (when (and (< have-static-aa desired-static-aa) allow-next-static-aa?)
     (define aa-tier
       (cond
         [(and imminent-home-danger? (>= cloak-risk CC-DETECTOR-URGENT-THRESH)) 'T0-survival]
@@ -1600,9 +1764,18 @@
   (define (tech-stage-econ-ready? tsym)
     (cond
       [(and (eq? tsym 'fleet-beacon)
-            (macro-engine-state-cap-air-latched? st)
+            cap-air-committed?
             (>= r-bases 2)
-            (>= workers 42)) ; pro-data: >= 42w unlocks Fleet Beacon Tempest response vs enemy capital air
+            (>= workers 40)) ; pro-data: >= 40w unlocks Fleet Beacon Tempest response vs enemy capital air
+       #t]
+      [(and cap-air-committed?
+            (memq tsym '(fusion-core infestation-pit hive greater-spire))
+            (>= r-bases 3)
+            (>= workers 44)) ; pro-data: >= 44w on 3+ bases unlocks Fusion Core / Hive / Greater Spire vs capital air
+       #t]
+      [(and (eq? tsym 'lurker-den)
+            (>= t-bases 3)
+            (>= workers (if (>= existing-mid-t3 1) 56 42))) ; pro-data: >= 42w on 2.5-3 bases unlocks Lurker Den anti-timing
        #t]
       [(memq tsym T3-CAPITAL-HIVE-SYMS)
        (and (>= r-bases 3) (>= workers 63))] ; pro-data: >= 3 bases & >= 63w unlocks Hive/Capital tech
@@ -1623,8 +1796,14 @@
   (when (and handoff-active?
              (or (not imminent-home-danger?) mature-econ-tech-override?))
     (when (and handoff (pair? (bo-handoff-spec-tech-chain handoff)) (>= r-bases 2))
+      (define GND-ONLY-TECH-CHAIN-SYMS
+        '(baneling-nest lurker-den roach-warren ultralisk-cavern robotics-bay dark-shrine))
       (define next-tech
-        (findf (lambda (tsym) (not (tech-satisfied? tsym rdy tot units r-upgs p-upgs 1)))
+        (findf (lambda (tsym)
+                 (and (not (tech-satisfied? tsym rdy tot units r-upgs p-upgs 1))
+                      (not (and capital-or-heavy-air-active?
+                                (>= air-share 0.75) ; physics: >= 75% enemy air skips ground-only tech-chain buildings
+                                (memq tsym GND-ONLY-TECH-CHAIN-SYMS)))))
                (bo-handoff-spec-tech-chain handoff)))
       (when (and next-tech
                  (tech-stage-econ-ready? next-tech)
@@ -1649,6 +1828,13 @@
                    (let-values ([(act-s _m) (resolve-prereq-chain u rdy tot units r-upgs p-upgs)])
                      (and act-s (memq act-s CORE-PRESSURE-SAFE-TECH-SYMS))))
                (or (and req-aa? (sc2-unit-can-attack-air? (if (eq? u 'viking-fighter) 'viking u)))
+                   (and capital-or-heavy-air-active?
+                        (memq u '(raven viper high-templar archon))
+                        (>= r-bases 3)
+                        (>= workers 44)) ; pro-data: >= 44w on 3+ bases unlocks anti-capital caster tech
+                   (and (eq? u 'lurker)
+                        (>= t-bases 3)
+                        (>= workers (if (>= existing-mid-t3 1) 56 42))) ; pro-data: >= 42w on 2.5-3 bases unlocks Lurker Den
                    (and (not is-t3?)
                         (>= r-bases 2)
                         (or (>= workers 32) ; pro-data: >= 32w unlocks T2 unit tech
@@ -1661,10 +1847,10 @@
 
     ;; Ensure +1 -> +2 -> +3 upgrade-enabling structures (`evolution-chamber` / `lair` / `hive`,
     ;; `armory`, `twilight-council`) unlock on mature >= 3-base / >= 52w economies after 8:15
-    ;; without choking 6m-8m standing-army checkpoints or active capital-air defense!
-    (when (and (not capital-or-heavy-air-active?)
-               (>= r-bases 3) ; pro-data: >= 3 bases supports +2/+3 upgrade tech tree
+    ;; without choking 6m-8m standing-army checkpoints!
+    (when (and (>= r-bases 3) ; pro-data: >= 3 bases supports +2/+3 upgrade tech tree
                (>= workers 52) ; pro-data: >= 52w mature 3-base saturation
+               (>= (resource-ledger-avail-min ledger) 200) ; physics: >= 200M mineral liquidity buffer
                (>= frame 11088)) ; pro-data: >= 8:15 (11088f @ 22.4fps) post-8m checkpoint +2/+3 unlock
       (case race
         [(Zerg)
@@ -1725,6 +1911,16 @@
                  (and (>= workers 40) (null? r-upgs) (null? p-upgs)))) ; pro-data: >= 40w with 0 upgrades gets T1-core priority
         'T1-core
         'T2-macro))
+  (define AA-CAPABLE-COMBAT-UNIT-SYMS
+    (hasheq 'corruptor #t 'hydralisk #t 'queen #t 'mutalisk #t 'viper #t
+            'marine #t 'viking-fighter #t 'viking #t 'cyclone #t 'thor #t 'ghost #t 'raven #t 'battlecruiser #t
+            'stalker #t 'phoenix #t 'void-ray #t 'archon #t 'high-templar #t 'tempest #t 'carrier #t 'sentry #t))
+  (define (aa-capable-combat-unit? u)
+    (not (not (hash-ref AA-CAPABLE-COMBAT-UNIT-SYMS u #f))))
+  (define (weapon-aa-combat-unit? u)
+    (or (eq? u 'queen)
+        (sc2-unit-can-attack-air? (if (eq? u 'viking-fighter) 'viking u))))
+
   (define scheduled-upgs-rev '())
 
   (when (and handoff-active?
@@ -1733,30 +1929,47 @@
                  (>= ally-sup s-safe)
                  (>= workers 34))) ; pro-data: >= 34w unlocks +1/+2 & unit upgrades when home is safe
     (define chain-upgs (if handoff (bo-handoff-spec-upgrade-chain handoff) '()))
+    (define sorted-comp-entries
+      (sort (hash->list comp-mix) (lambda (a b) (> (cdr a) (cdr b)))))
     ;; Only pull `comp-upgs` for units that are either already present (`>= 2` live) or once `>= 48` workers,
     ;; so hypothetical clade-prior units (`0` Hellions -> `infernal-pre-igniter`) never starve core Siege Tanks!
     (define comp-upgs
       (apply append
-             (for/list ([(u w) (in-hash comp-mix)]
-                        #:when (and (>= w CC-UPGRADE-MIN-COMP-SHARE)
-                                    (or (>= (count-equivalent-units units u) 2) ; physics: >= 2 live units benefit immediately
+             (for/list ([kv (in-list sorted-comp-entries)]
+                        #:when (and (>= (cdr kv) CC-UPGRADE-MIN-COMP-SHARE)
+                                    (or (>= (count-equivalent-units units (car kv)) 2) ; physics: >= 2 live units benefit immediately
                                         (>= workers 48)))) ; pro-data: >= 48w mature 3-base economy pre-researches tech upgs
-               (hash-ref UNIT-MATCHING-UPGRADES u '()))))
+               (hash-ref UNIT-MATCHING-UPGRADES (car kv) '()))))
     (define live-army-upgs
       (apply append
-             (for/list ([u (in-list (race-combat-unit-syms race))]
-                        #:when (>= (count-equivalent-units units u) 3)) ; physics: >= 3 standing units justify upgrade track
+             (for/list ([u (in-list (solver-candidate-unit-syms race))]
+                        #:when (and (>= (count-equivalent-units units u) 3) ; physics: >= 3 standing units justify upgrade track
+                                    (or (not capital-or-heavy-air-active?)
+                                        (>= (ht-fl comp-mix u 0.0) 0.05)))) ; governor-param: skip <5%-share leftover tracks vs capital air
                (hash-ref UNIT-MATCHING-UPGRADES u '()))))
-    ;; Prioritize upgrades matching the live standing army (`+1 -> +2 -> +3`) and active `comp-mix`
-    ;; ahead of static opening `chain-upgs` so unused weapon tracks (`zerg-melee-weapons-1` on 0-Ling
-    ;; Roach/Hydra) never stall Evolution Chambers / Engineering Bays / Forges at `Upg=1` (#5172076)!
-    (define candidate-upgs (remove-duplicates (append live-army-upgs comp-upgs chain-upgs)))
+    (define filtered-chain-upgs
+      (if capital-or-heavy-air-active?
+          (filter (lambda (up)
+                    (or (memq up comp-upgs)
+                        (memq up '(warp-gate-research metabolic-boost stimpack))))
+                  chain-upgs)
+          chain-upgs))
+    ;; Prioritize upgrades matching active `comp-mix` (first under capital-air transitions!) and
+    ;; live standing army (`+1 -> +2 -> +3`) ahead of static opening `chain-upgs` (#5172076)!
+    (define candidate-upgs
+      (remove-duplicates
+       (if capital-or-heavy-air-active?
+           (append comp-upgs live-army-upgs filtered-chain-upgs)
+           (append live-army-upgs comp-upgs chain-upgs))))
 
     (define max-concurrent-upgs 3) ; pro-data: <= 3 total concurrent upgrades researching in flight
     (define max-starts-this-step
-      (if (and (eq? race 'Zerg)
-               (>= (ledger-open-slot-count ledger 'larva) 8) ; physics: >= 8 banked Larvae need mineral liquidity
-               (< (resource-ledger-avail-min ledger) 1200)) ; physics: < 1200M leaves minerals for Larva wave
+      (if (or (and (eq? race 'Zerg)
+                   (>= (ledger-open-slot-count ledger 'larva) 8) ; physics: >= 8 banked Larvae need mineral liquidity
+                   (< (resource-ledger-avail-min ledger) 1200)) ; physics: < 1200M leaves minerals for Larva wave
+              (and capital-or-heavy-air-active?
+                   (< ally-sup (* 0.75 s-safe)) ; governor-param: < 0.75x AA parity caps upgrades at 1/step unless high bank
+                   (< (resource-ledger-avail-min ledger) 600))) ; physics: < 600M preserves 300-400M for Thor/BC/Tempest
           1
           2)) ; pro-data: <= 2 upgrade starts on a single step
     (for ([up (in-list candidate-upgs)]
@@ -1851,13 +2064,17 @@
        (if (and (>= open-larva 2) (>= zerg-w-frac 0.30)) ; governor-param: >= 0.30 worker share with >= 2 Larvae grants >= 1 Drone
            (max 1 raw-quota)
            raw-quota))
-     ;; When `flying-enemy-bldg?` or `sig-air-threat?` requires mobile AA and Zerg already has `>= 36`
-     ;; Drones with `< 6` mobile AA units, hold at least half of open Larvae for AA morphing!
+     ;; When `flying-enemy-bldg?`, `sig-air-threat?`, or `capital-or-heavy-air-active?` requires mobile AA
+     ;; and Zerg already has `>= 36` Drones while AA is under-built, hold >= 50% of open Larvae for AA!
+     (define bel-enemy-sup-est
+       (max (/ enemy-tot-val 75.0) s-safe)) ; physics: ~75 resource value per enemy supply
      (define drone-larva-quota
-       (if (and (or flying-enemy-bldg? sig-air-threat?)
+       (if (and (or flying-enemy-bldg? sig-air-threat? capital-or-heavy-air-active?)
                 zerg-aa-ready?
                 (>= workers 36) ; pro-data: >= 36w mature 2+ base economy shares Larvae with urgent AA
-                (< have-mobile-aa 6) ; physics: < 6 mobile AA units -> reserve >= 50% Larvae for AA squad
+                (or (< have-mobile-aa 6) ; physics: < 6 mobile AA units -> reserve >= 50% Larvae for AA squad
+                    (and capital-or-heavy-air-active?
+                         (< ally-sup (* 0.85 bel-enemy-sup-est)))) ; governor-param: < 0.85x enemy air fleet parity shares Larvae
                 (>= open-larva 2))
            (min base-quota (quotient open-larva 2))
            base-quota))
@@ -1877,15 +2094,28 @@
      (worker-train-thunk)]
     [else (void)])
 
-  (when (and (procedure? safe-infra-proc)
-             (or (not imminent-home-danger?)
-                 (and (not (eq? posture 'defend-worker-rush))
-                      (>= (resource-ledger-avail-min ledger) 1800) ; physics: >= 1800M bank surge converts float into facilities
-                      (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY))) ; sc2-constant: < 200 max supply
-             (or (>= g-infra CC-GOAL-INFRA-SCALE-FLOOR)
-                 (>= ally-sup (* 0.50 s-safe)) ; governor-param: >= 0.50x safety floor permits pre-filler infra scaling
-                 (>= (macro-step-input-minerals input) 350) ; physics: >= 350M step bank scales infra even after expand/workers
-                 (>= (resource-ledger-avail-min ledger) 250))) ; physics: >= 250M post-worker float builds Rax/Gate/Bay
+  (define open-aa-fac-slots
+    (+ (ledger-open-slot-count ledger 'starport-reactor)
+       (ledger-open-slot-count ledger 'starport-techlab)
+       (ledger-open-slot-count ledger 'factory-techlab)
+       (ledger-open-slot-count ledger 'stargate)))
+  (define can-scale-infra?
+    (and (procedure? safe-infra-proc)
+         (or (not imminent-home-danger?)
+             (and (not (eq? posture 'defend-worker-rush))
+                  (>= (resource-ledger-avail-min ledger) 1800) ; physics: >= 1800M bank surge converts float into facilities
+                  (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY))) ; sc2-constant: < 200 max supply
+         (or (>= g-infra CC-GOAL-INFRA-SCALE-FLOOR)
+             (>= ally-sup (* 0.50 s-safe)) ; governor-param: >= 0.50x safety floor permits pre-filler infra scaling
+             (>= (macro-step-input-minerals input) 350) ; physics: >= 350M step bank scales infra even after expand/workers
+             (>= (resource-ledger-avail-min ledger) 250)))) ; physics: >= 250M post-worker float builds Rax/Gate/Bay
+  (define defer-infra-behind-open-aa?
+    (and can-scale-infra?
+         capital-or-heavy-air-active?
+         (< ally-sup (* 0.75 s-safe)) ; governor-param: fill idle AA facilities before adding empty ones under parity
+         (> open-aa-fac-slots 0)
+         (< (resource-ledger-avail-min ledger) 550))) ; physics: < 550M cannot fund both 150M facility and 300-400M Thor/BC
+  (when (and can-scale-infra? (not defer-infra-behind-open-aa?))
     (safe-infra-proc comp-mix))
 
   ;; 6. Rank Ready Combat Units by Supply Deficit & Batch-Train/Morph Across Open Slots
@@ -1894,12 +2124,20 @@
   (define s-army-target
     (max 12.0 s-safe pro-army-sup (+ ally-sup 16.0))) ; physics: maintain positive reinforce horizon
 
-  (define AA-CAPABLE-COMBAT-UNIT-SYMS
-    (hasheq 'corruptor #t 'hydralisk #t 'queen #t 'mutalisk #t
-            'marine #t 'viking-fighter #t 'viking #t 'cyclone #t 'thor #t 'ghost #t 'battlecruiser #t
-            'stalker #t 'phoenix #t 'void-ray #t 'archon #t 'tempest #t 'carrier #t 'sentry #t))
-  (define (aa-capable-combat-unit? u)
-    (not (not (hash-ref AA-CAPABLE-COMBAT-UNIT-SYMS u #f))))
+  ;; True when `u` can either be trained/morphed directly OR its tech building is ready and its
+  ;; morph-parent unit (`roach`, `hydralisk`, `zergling`, `high-templar`, `corruptor`) can be trained!
+  (define (unit-or-morph-parent-ready? u)
+    (or (tech-prereqs-ready? u rdy units r-upgs)
+        (let-values ([(mp _mpc) (tech-node-morph-parent u)])
+          (and mp
+               (memq mp '(roach hydralisk zergling high-templar corruptor))
+               (tech-prereqs-ready? mp rdy units r-upgs)
+               (let ([unode (lookup-sc2-tech-node u)])
+                 (and unode
+                      (for/and ([p (in-list (sc2-tech-node-prereqs unode))]
+                                #:when (not (eq? p mp)))
+                        (or (> (count-equivalent-structures rdy p) 0)
+                            (memq p r-upgs)))))))))
 
   ;; When mobile cliff/shade raiders (`eff-raid-anchor-urg >= 550`) threaten mineral lines with
   ;; 0 defensive anchors built and >= 250M available, place 1 survival anchor before Step 6 drains 100% of minerals!
@@ -1921,19 +2159,27 @@
      (for/list ([(u w) (in-hash comp-mix)]
                 #:when (and (> w 0.02)
                             (not (memq u suppressed-units))
-                            (tech-prereqs-ready? u rdy units r-upgs)))
+                            (unit-or-morph-parent-ready? u)))
        (define canon-u (if (eq? u 'viking-fighter) 'viking u))
        (define-values (_cm _cg u-sup) (unit-cumulative-cost-supply canon-u))
        (define eff-sup (max 0.5 u-sup))
        (define have-cnt (count-equivalent-units units u))
        (define have-sup (* eff-sup (exact->inexact have-cnt)))
        (define raw-def (- (* w s-army-target) have-sup))
+       (define yield-to-first-bc?
+         (and (eq? u 'raven)
+              (>= have-cnt 2) ; pro-data: after 2 Ravens, let ready Fusion Core start 1st Battlecruiser on TechLab
+              (tech-prereqs-ready? 'battlecruiser rdy units r-upgs)
+              (>= (ht-fl comp-mix 'battlecruiser 0.0) 0.08) ; governor-param: >= 0.08 BC mix share
+              (= (count-equivalent-units units 'battlecruiser) 0)))
        (define def-sup
          (cond
+           [yield-to-first-bc?
+            (min raw-def 1.5)] ; physics: yield starport-techlab ahead of 6.0-supply 1st Battlecruiser
            [(and (or capital-or-heavy-air-active? flying-enemy-bldg?)
                  (aa-capable-combat-unit? u)
                  (or imminent-home-danger? (not (eq? u 'queen))))
-            (max raw-def (+ 6.0 (* 12.0 w)))] ; physics: preserve comp-mix weight ranking across AA counters (no 8.0 tie!)
+            (max raw-def (* 3.0 w))] ; physics: true deficit ranks under-built AA ahead of over-built AA
            [(and (eq? u 'siege-tank) (< have-cnt 4) (> w 0.12))
             (max raw-def (+ 4.0 (* 0.22 s-army-target)))] ; physics: first 4 Siege Tanks anchor splash/13t zone ahead of 2nd Medivac
            [(and bio-stim-need-medivac? (eq? u 'medivac))
@@ -1947,7 +2193,7 @@
 
   ;; Law C: Under `capital-or-heavy-air-active?` or `flying-enemy-bldg?`, guarantee ready racial AA
   ;; counters are ordered strictly ahead of ground-only units, ranking Armored-air counters
-  ;; (`corruptor`, `viking-fighter`, `tempest`/`void-ray`/`stalker`) ahead of Light-only `'phoenix`!
+  ;; (`corruptor`, `viking-fighter`, `thor`, `tempest`/`void-ray`) ahead of Light-only `'phoenix`!
   (define enemy-armored-air-val
     (for/fold ([v 0.0]) ([s (in-list '(battlecruiser tempest carrier void-ray brood-lord viking corruptor liberator liberator-ag))])
       (+ v (* (ht-fl enemy-dist s 0.0) (exact->inexact (max 100 (enemy-combat-unit-value s)))))))
@@ -1965,7 +2211,7 @@
            (case race
              [(Zerg)    '(corruptor hydralisk mutalisk)]
              [(Protoss) '(stalker phoenix void-ray tempest carrier)]
-             [else      '(viking-fighter thor cyclone ghost)])))
+             [else      '(viking-fighter thor battlecruiser cyclone ghost)])))
   (define emergency-aa-order
     (case race
       [(Zerg)    (if (or imminent-home-danger? (not ready-gas-aa?))
@@ -1976,7 +2222,9 @@
                          '(tempest void-ray stalker archon carrier sentry)
                          '(tempest void-ray stalker archon carrier phoenix sentry))
                      '(phoenix void-ray tempest stalker archon carrier sentry))]
-      [else      '(viking-fighter thor cyclone marine ghost battlecruiser)]))
+      [else      (if prefer-armored-aa?
+                     '(viking-fighter thor battlecruiser raven ghost marine)
+                     '(viking-fighter thor marine cyclone raven ghost battlecruiser))]))
   (define candidate-vec-list
     (cond
       [(or capital-or-heavy-air-active? flying-enemy-bldg?)
@@ -2089,17 +2337,18 @@
     (define pure-lifted-cleanup?
       (and flying-enemy-bldg? (<= enemy-tot-val 1e-6))) ; physics: 0 enemy combat units, only lifted structures remain
     (define suppress-gnd-for-aa?
-      (and (not aa-u?)
-           (or (and capital-or-heavy-air-active?
-                    (or (and ready-gas-aa?
-                             (>= (resource-ledger-avail-gas ledger) 50) ; physics: >= 50G funds Hydra/Stalker/Corruptor/Viking
-                             (< (resource-ledger-avail-min ledger) 300)) ; physics: < 300M holds mineral liquidity for AA unit
-                        (and pure-or-dom-air?
-                             (or (< (resource-ledger-avail-min ledger) 500) ; physics: < 500M saves minerals for AA/Queens/Spores
-                                 (< (resource-ledger-avail-supply ledger) 12))))) ; physics: < 12 free supply preserves cap for AA
-               (and pure-lifted-cleanup?
-                    (or (< (resource-ledger-avail-min ledger) 400) ; physics: < 400M holds minerals for Lair/Spire/Hydra/Corruptor
-                        (< (resource-ledger-avail-supply ledger) 16)))))) ; physics: < 16 free supply keeps cap open for AA
+      (or (and pure-lifted-cleanup?
+               (not (weapon-aa-combat-unit? u))
+               (or (< (resource-ledger-avail-min ledger) 400) ; physics: < 400M holds minerals for Lair/Spire/Hydra/Corruptor
+                   (< (resource-ledger-avail-supply ledger) 16))) ; physics: < 16 free supply keeps cap open for weapon AA
+          (and (not aa-u?)
+               capital-or-heavy-air-active?
+               (or (and ready-gas-aa?
+                        (>= (resource-ledger-avail-gas ledger) 50) ; physics: >= 50G funds Hydra/Stalker/Corruptor/Viking
+                        (< (resource-ledger-avail-min ledger) 300)) ; physics: < 300M holds mineral liquidity for AA unit
+                   (and pure-or-dom-air?
+                        (or (< (resource-ledger-avail-min ledger) 500) ; physics: < 500M saves minerals for AA/Queens/Spores
+                            (< (resource-ledger-avail-supply ledger) 12))))))) ; physics: < 12 free supply preserves cap for AA
     (define node (and (not suppress-gnd-for-aa?) (lookup-sc2-tech-node u)))
     (when node
       (define slot (resolve-producer-slot-for-node ledger u))
@@ -2117,12 +2366,24 @@
       (define enemy-swarm-cnt
         (for/fold ([sc 0.0]) ([(e ec) (in-hash enemy-dist)])
           (if (<= (unit-stat-fl e 'radius 0.625) 0.55) (+ sc ec) sc)))
+      (define caster-max-cnt
+        (case u
+          [(raven)        5] ; pro-data: <= 5 Ravens for Interference Matrix / Anti-Armor support
+          [(viper)        4] ; pro-data: <= 4 Vipers for ParaBomb / Abduct / Blinding Cloud support
+          [(infestor)     4] ; pro-data: <= 4 Infestors for Fungal / Neural support
+          [(high-templar) 8] ; pro-data: <= 8 standing High Templars (excess merge into Archons)
+          [else           999]))
       (define bane-cap-slots
-        (if (eq? u 'baneling)
-            (max 0 (min (quotient open-cnt 2) ; physics: retain >= 50% standing Zergling wrap screen
-                        (- (if (>= enemy-swarm-cnt 18.0) 32 14) ; physics: cap kamikaze Baneling count unless vs heavy swarm
-                           (count-equivalent-units units 'baneling))))
-            (quotient open-cnt units-per-cmd)))
+        (cond
+          [(eq? u 'baneling)
+           (max 0 (min (quotient open-cnt 2) ; physics: retain >= 50% standing Zergling wrap screen
+                       (- (if (>= enemy-swarm-cnt 18.0) 32 14) ; physics: cap kamikaze Baneling count unless vs heavy swarm
+                          (count-equivalent-units units 'baneling))))]
+          [(< caster-max-cnt 999)
+           (max 0 (min (quotient open-cnt units-per-cmd)
+                       (- caster-max-cnt (count-equivalent-units units u))))]
+          [else
+           (quotient open-cnt units-per-cmd)]))
       (define max-by-slot bane-cap-slots)
       (define u-min (sc2-tech-node-min-cost node))
       (define u-gas (sc2-tech-node-gas-cost node))
@@ -2270,8 +2531,8 @@
                      handoff-active?
                      (>= (resource-ledger-avail-min ledger) (sc2-tech-node-min-cost node))
                      (< (resource-ledger-avail-gas ledger) (sc2-tech-node-gas-cost node))
-                     (> (sc2-tech-node-gas-cost node) 75) ; physics: >= 100G high-gas tech unit
-                     (> def-sup 2.0))
+                     (>= (sc2-tech-node-gas-cost node) 75) ; physics: >= 75G tech/morph unit (Ravager/Lurker/Hydra/Tank/BC)
+                     (> def-sup 1.5))
                 (set! deferred-gas-res-req
                       (ledger-request u
                                       'counter-comp
@@ -2287,15 +2548,21 @@
                                       'counter-comp-train))]
                [else (void)])))]
         ;; Auto-train morph parent (`high-templar` for `archon`, `hydralisk` for `lurker`,
-        ;; `roach` for `ravager`, `corruptor` for `brood-lord`) when morph deficit > 0 and pool is empty!
+        ;; `roach` for `ravager`, `zergling` for `baneling`, `corruptor` for `brood-lord`)
+        ;; when morph deficit > 0 and parent pool is empty!
         [(and (> def-sup 0.5)
-              (not (eq? u 'baneling))
+              (or (not (eq? u 'baneling))
+                  (< (count-equivalent-units units 'zergling) 12)) ; physics: < 12 Zerglings seeds bounded Baneling morph pool
               mp)
            (define mp-node (lookup-sc2-tech-node mp))
            (when (and mp-node (tech-prereqs-ready? mp rdy units r-upgs))
              (define mp-slot (resolve-producer-slot-for-node ledger mp))
              (define mp-open (ledger-open-slot-count ledger mp-slot))
-             (define mp-batch (min mp-open (* (max 1 mp-cnt) want-cmds)))
+             (define raw-mp-batch (min mp-open (* (max 1 mp-cnt) want-cmds)))
+             (define mp-batch
+               (if (eq? u 'baneling)
+                   (min 4 raw-mp-batch) ; physics: <= 4 Larvae (8 Zerglings) per step for Baneling parent feed
+                   raw-mp-batch))
              (when (> mp-batch 0)
                (define mp-req
                  (ledger-request mp
@@ -2317,6 +2584,10 @@
              (<= (length (resource-ledger-reservations ledger)) 1))
     (ledger-reserve! ledger deferred-gas-res-req))
 
+  (when (and defer-infra-behind-open-aa?
+             (>= (resource-ledger-avail-min ledger) 150)) ; physics: >= 150M leftover after filling AA slots funds next facility
+    (safe-infra-proc comp-mix))
+
   ;; Law B: Zerg surplus Larva/gas/mineral liquidity flush (`flush-min-reserve = 0` whenever
   ;; `avail_gas >= 150`!). Spend banked gas into `corruptor`/`hydralisk`/`roach` BEFORE `zergling`,
   ;; and never bleed `< 200M` into 0-gas Zerglings while `avail_gas >= 150` and a gas sink is ready!
@@ -2334,6 +2605,13 @@
              (and (not (memq gu suppressed-units))
                   (tech-prereqs-ready? gu rdy units r-upgs)))
            '(corruptor hydralisk roach mutalisk)))
+  (define hold-gas-for-ravager-morph?
+    (and (eq? race 'Zerg)
+         (>= (ht-fl comp-mix 'ravager 0.0) 0.10) ; governor-param: >= 0.10 Ravager share holds 75G morph gas
+         (>= (count-equivalent-units units 'roach) 2) ; physics: >= 2 live Roaches ready to morph into Ravagers
+         (< (count-equivalent-units units 'ravager)
+            (max 2 (quotient (count-equivalent-units units 'roach) 2)))
+         (< (resource-ledger-avail-gas ledger) 75))) ; physics: 75G required to morph 1 Roach -> Ravager
   (define allow-larva-flush?
     (not (and capital-or-heavy-air-active?
               (or (and ready-gas-aa?
@@ -2354,7 +2632,9 @@
              (>= (ledger-open-slot-count ledger 'larva) larva-flush-min-slots))
     (for ([flush-u (in-list flush-candidates)]
           #:when (and (not (memq flush-u suppressed-units))
-                      (or (not pure-lifted-only?) (aa-capable-combat-unit? flush-u))
+                      (or (not pure-lifted-only?) (weapon-aa-combat-unit? flush-u))
+                      (not (and hold-gas-for-ravager-morph?
+                                (> (sc2-tech-node-gas-cost (lookup-sc2-tech-node flush-u)) 0)))
                       (not (and (eq? flush-u 'zergling)
                                 ready-gas-larva-sink?
                                 (>= (resource-ledger-avail-gas ledger) CC-STEP6-MIN-RESERVE-GAS)

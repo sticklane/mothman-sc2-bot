@@ -39,7 +39,8 @@
                   rt-cheese-proxy-xy
                   rt-cheese-opening-viability
                   rt-cheese-proxy-worker-tags
-                  ally-forward-or-proxy-structure?)
+                  ally-forward-or-proxy-structure?
+                  rt-zero-econ-last-stand?)
          (only-in "../lib/sc2-protobuf-ws.rkt"
                   sc2-raw-camera-move?
                   sc2-raw-unit-command?
@@ -2940,7 +2941,151 @@
              'mineral-patches mps-main)))
     (check-false (ormap (lambda (c) (= (fairplay-unit-cmd-ability-id c) 556))
                         (fairplay-step-result-wire-unit-commands (hash-ref r-3w 'fairplay-step-result)))
-                 "Raised SupplyDepot must NOT lower when >= 3 enemy worker rushers are within 9.0t"))))
+                 "Raised SupplyDepot must NOT lower when >= 3 enemy worker rushers are within 9.0t"))
+
+  (test-case "Wave 29 (a): PvZ 00:17 (frame 377) Pylon AIE (72.5, 171.5) vs (175.5, 76.5) 14-Pylon natural-wall spawn symmetry"
+    (define paie-grids
+      (hash 'width 200
+            'height 200
+            'pathing-ref (lambda (x y) (if (and (<= 16 x 188) (<= 16 y 188)) 1 0))
+            'placement-ref (lambda (x y) (if (and (<= 16 x 188) (<= 16 y 188)) 1 0))
+            'height-ref (lambda (_x _y) 128)
+            'creep-ref #f))
+    (for ([cfg (in-list (list (list 72.5 171.5 96.5 162.5 175.5 76.5)
+                              (list 175.5 76.5 151.5 85.5 72.5 171.5)))])
+      (define bx (first cfg))
+      (define by (second cfg))
+      (define nx (third cfg))
+      (define ny (fourth cfg))
+      (define ex (fifth cfg))
+      (define ey (sixth cfg))
+      (define rt-pvz (make-live-bot-runtime #:race 'Protoss))
+      (define probes
+        (for/list ([i (in-range 14)])
+          (hash 'id (+ 60101 i) 'type 'probe
+                'x (+ bx (* 0.3 (modulo i 7))) 'y (+ by -2.0 (* 0.4 (quotient i 7)))
+                'hp 20 'max-hp 20 'shield 20 'max-shield 20)))
+      (define mps
+        (for/list ([i (in-range 8)])
+          (hash 'id (+ 60901 i) 'type 'mineral-field
+                'x (+ bx -6.0) 'y (+ by -3.5 (* 1.0 i)) 'mineral-contents 1500)))
+      (define saw-home-wall-cmd? #f)
+      (for ([f (in-range 360 404 4)])
+        (define res
+          (step-live-bot-runtime!
+           rt-pvz
+           (hash 'frame f 'race 'Protoss 'enemy-race 'Zerg
+                 'minerals 100 'gas 0 'supply-used 14 'supply-cap 15
+                 'base-x bx 'base-y by 'natural-x nx 'natural-y ny 'enemy-x ex 'enemy-y ey
+                 'map-width 200.0 'map-height 200.0 'map-grids paie-grids
+                 'ally-buildings (list (hash 'id 60001 'type 'nexus 'x bx 'y by
+                                             'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0))
+                 'ally-units probes
+                 'mineral-patches mps)))
+        (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref res 'fairplay-step-result)))])
+          (define aid (fairplay-unit-cmd-ability-id c))
+          (when (memv aid '(16 881))
+            (define tx (fairplay-unit-cmd-target-x c))
+            (define ty (fairplay-unit-cmd-target-y c))
+            (define d-own (fairplay-dist2d tx ty bx by))
+            (define d-en  (fairplay-dist2d tx ty ex ey))
+            (check-true (<= d-own 44.0)
+                        (format "PvZ 14-Pylon cmd ~a target (~a, ~a) must be <= 44.0t from own base (~a, ~a), got ~a"
+                                aid tx ty bx by d-own))
+            (check-true (< d-own d-en)
+                        (format "PvZ 14-Pylon cmd ~a target (~a, ~a) must be closer to own base than enemy (~a, ~a)"
+                                aid tx ty ex ey))
+            (set! saw-home-wall-cmd? #t))))
+      (check-true saw-home-wall-cmd? "PvZ 14-supply opening must dispatch builder toward own natural wall")))
+
+  (test-case "Wave 29 (b): FP-4a Mined-Out Overflow Runtime Guard (#5175266 / #5175701) emits 0 gather on distant unowned patches"
+    (define rt-mo (make-live-bot-runtime #:race 'Zerg))
+    (define drones-16
+      (for/list ([i (in-range 16)])
+        (hash 'id (+ 61101 i) 'type 'drone
+              'x (+ 32.0 (* 0.3 (modulo i 8))) 'y (+ 32.0 (* 0.3 (quotient i 8)))
+              'hp 40 'max-hp 40 'order-ability-id 0 'order-target-id 0)))
+    ;; Home & Natural mineral patches are completely mined out (mineral-contents = 0),
+    ;; while distant unscouted/enemy expansion patches (#5175266 / #5175701) have 1500M!
+    (define mps-mo
+      (list (hash 'id 61901 'type 'mineral-field 'x 26.0 'y 32.0 'mineral-contents 0)
+            (hash 'id 61902 'type 'mineral-field 'x 56.0 'y 32.0 'mineral-contents 0)
+            (hash 'id 61911 'type 'mineral-field 'x 97.0 'y 71.5 'mineral-contents 1500)
+            (hash 'id 61912 'type 'mineral-field 'x 33.0 'y 148.5 'mineral-contents 1500)))
+    (define recorded-mo '())
+    (for ([f (in-range 16400 16460 4)])
+      (define res-mo
+        (step-live-bot-runtime!
+         rt-mo
+         (hash 'frame f 'race 'Zerg 'enemy-race 'Protoss
+               'minerals 100 'gas 50 'supply-used 36 'supply-cap 46
+               'base-x 32.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0 'enemy-x 148.0 'enemy-y 148.0
+               'ally-buildings (list (hash 'id 61001 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+                                     (hash 'id 61002 'type 'hatchery 'x 60.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0))
+               'ally-units drones-16
+               'mineral-patches mps-mo)))
+      (define fpr (hash-ref res-mo 'fairplay-step-result))
+      (set! recorded-mo (cons (cons f fpr) recorded-mo))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands fpr))])
+        (check-false (memv (fairplay-unit-cmd-ability-id c) '(166 295 298 1183 3666 3690))
+                     (format "Mined-out home bases must NEVER emit gather/worker-rally onto distant unowned patch: ~v" c))))
+    (define mo-trace (controller-step-results->trace-events (reverse recorded-mo) #:initial-cam-xy '(32.0 . 32.0)))
+    (define mo-audit (audit-event-trace-fairplay mo-trace 16460 #:initial-cam-xy '(32.0 . 32.0) #:strict-bot? #t))
+    (check-true (hash-ref (hash-ref mo-audit 'gates) 'FP4_MINERAL_DRILL_STACKS)))
+
+  (test-case "Wave 29 (c): Zero-Economy Last-Stand (#5176675) rallies surviving units & passes clean capital-air/upgrades"
+    ;; 1. Zero workers, 36M (<50M), 3 idle Larva (unaffordable!), frame 20000 (>6720) -> last-stand active & rallies Overlords!
+    (define rt-zls (make-live-bot-runtime #:race 'Zerg))
+    (define ovs-5
+      (for/list ([i (in-range 5)])
+        (hash 'id (+ 62101 i) 'type 'overlord 'x (+ 17.0 (* 0.5 i)) 'y 68.0 'hp 200 'max-hp 200 'flying? #t 'order-ability-id 0)))
+    (define larvas-3
+      (for/list ([i (in-range 3)])
+        (hash 'id (+ 62201 i) 'type 'larva 'x (+ 34.0 (* 0.3 i)) 'y 73.0 'hp 25 'max-hp 25)))
+    (define rallied-overlord? #f)
+    (for ([f (in-range 20000 20048 4)])
+      (define res-zls
+        (step-live-bot-runtime!
+         rt-zls
+         (hash 'frame f 'race 'Zerg 'enemy-race 'Terran
+               'minerals 36 'gas 120 'supply-used 0 'supply-cap 42
+               'base-x 34.0 'base-y 74.0 'natural-x 58.0 'natural-y 74.0 'enemy-x 146.0 'enemy-y 74.0
+               'ally-buildings (list (hash 'id 62001 'type 'hatchery 'x 34.0 'y 74.0 'hp 1500 'max-hp 1500 'build-progress 1.0))
+               'ally-units (append ovs-5 larvas-3)
+               'enemy-units (list (hash 'id 62901 'type 'battlecruiser 'x 140.0 'y 74.0 'hp 550 'max-hp 550 'flying? #t
+                                        'attack-upgrade-level 2 'armor-upgrade-level 2)
+                                  (hash 'id 62902 'type 'battlecruiser 'x 141.0 'y 75.0 'hp 550 'max-hp 550 'flying? #t
+                                        'attack-upgrade-level 2 'armor-upgrade-level 2)
+                                  (hash 'id 62903 'type 'battlecruiser 'x 142.0 'y 73.0 'hp 550 'max-hp 550 'flying? #t
+                                        'attack-upgrade-level 2 'armor-upgrade-level 2)
+                                  (hash 'id 62904 'type 'ghost 'x 138.0 'y 74.0 'hp 100 'max-hp 100 'cloak 1
+                                        'attack-upgrade-level 2 'armor-upgrade-level 1)))))
+      (define tel-zls (hash-ref res-zls 'telemetry))
+      (check-true (rt-zero-econ-last-stand? rt-zls))
+      (check-true (hash-ref tel-zls 'zero-econ-last-stand? #f))
+      (check-equal? (hash-ref tel-zls 'fap-posture) 'attack)
+      (check-true (>= (hash-ref tel-zls 'enemy-capital-air-count 0) 3))
+      (check-true (>= (hash-ref tel-zls 'enemy-capital-air-value 0.0) 2000.0))
+      (define e-upgs (hash-ref tel-zls 'enemy-upgrades '()))
+      (check-not-false (memq 'terran-ship-weapons-2 e-upgs))
+      (check-not-false (memq 'terran-vehicle-and-ship-plating-2 e-upgs))
+      (check-not-false (memq 'personal-cloaking e-upgs))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref res-zls 'fairplay-step-result)))])
+        (when (and (= (fairplay-unit-cmd-ability-id c) 16)
+                   (memv 62101 (fairplay-unit-cmd-unit-tags c)))
+          (set! rallied-overlord? #t))))
+    (check-true rallied-overlord? "Zero-economy last-stand must glance to surviving Overlords and rally them toward enemy objective")
+
+    ;; 2. When minerals >= 50 and Larva >= 1, worker recovery IS possible -> zero-econ-last-stand? MUST be #f!
+    (define rt-rec (make-live-bot-runtime #:race 'Zerg))
+    (void (step-live-bot-runtime!
+           rt-rec
+           (hash 'frame 20000 'race 'Zerg 'enemy-race 'Terran
+                 'minerals 50 'gas 0 'supply-used 0 'supply-cap 14
+                 'base-x 34.0 'base-y 74.0 'natural-x 58.0 'natural-y 74.0 'enemy-x 146.0 'enemy-y 74.0
+                 'ally-buildings (list (hash 'id 63001 'type 'hatchery 'x 34.0 'y 74.0 'hp 1500 'max-hp 1500 'build-progress 1.0))
+                 'ally-units (list (hash 'id 63201 'type 'larva 'x 34.0 'y 73.0 'hp 25 'max-hp 25)))))
+    (check-false (rt-zero-econ-last-stand? rt-rec)))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

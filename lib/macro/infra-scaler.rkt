@@ -43,6 +43,7 @@
 (define INFRA-DUAL-BAY-MATURE-W      50)    ; pro-data: >= 50 workers unlocks Zerg 2nd bay & unsafe-army dual bay
 (define INFRA-RUSH-DEFENSE-2ND-MIN   150)   ; physics: 150M exact cost of defensive Barracks/Gateway
 (define INFRA-BACKBONE-RESERVE-SEC   15.0)  ; governor-param: <= 15.0s save horizon for missing Gate/Rax backbone
+(define INFRA-MECH-AIR-HEAVY-SHARE   0.45)  ; governor-param: >= 0.45 Fac+Starport or Robo+Stargate share shifts infra curve
 
 (define (ht-int ht k [d 0])
   (if (hash? ht)
@@ -125,18 +126,36 @@
                  (ht-fl comp-mix 'banshee 0.0)
                  (ht-fl comp-mix 'battlecruiser 0.0)))))
     (define rho-tl (if (> tot-time 1e-6) (/ tl-time tot-time) 0.0))
+    (define fac-tl-share
+      (+ (ht-fl comp-mix 'siege-tank 0.0)
+         (ht-fl comp-mix 'thor 0.0)
+         (ht-fl comp-mix 'cyclone 0.0)))
     (define dual-fac-tl?
       (and (eq? fac 'factory)
            (or (and (>= n-rdy 3) (> tl-time 0.06)) ; pro-data: >= 3 Factories with Tank/Thor share unlocks 2nd TechLab
                (and (>= n-rdy 2)
-                    (= have-rx 0)
-                    (>= (ht-fl comp-mix 'siege-tank 0.0) 0.20))))) ; pro-data: >= 0.20 Siege Tank share sustains dual TechLab
+                    (or (= have-rx 0) (< (- tot-time tl-time) (* 0.25 (max 1e-6 tot-time))))
+                    (>= fac-tl-share 0.20))))) ; pro-data: >= 0.20 Tank/Thor share sustains dual Factory TechLab
+    (define sp-rx-share
+      (+ (ht-fl comp-mix 'medivac 0.0)
+         (ht-fl comp-mix 'viking-fighter 0.0)
+         (ht-fl comp-mix 'viking 0.0)
+         (ht-fl comp-mix 'liberator 0.0)))
+    (define sp-tl-share
+      (+ (ht-fl comp-mix 'raven 0.0)
+         (ht-fl comp-mix 'banshee 0.0)
+         (ht-fl comp-mix 'battlecruiser 0.0)))
+    (define multi-sp-mixed?
+      (and (eq? fac 'starport)
+           (>= n-rdy 2)
+           (>= sp-rx-share 0.12) ; governor-param: >= 0.12 Viking/Medivac/Lib share keeps >= 1 Starport Reactor
+           (>= sp-tl-share 0.08))) ; governor-param: >= 0.08 Raven/BC/Banshee share keeps >= 1 Starport TechLab
     (define three-rax-bio-cap-tl1?
       (and (eq? fac 'barracks)
            (<= n-rdy 3) ; pro-data: <= 3 Barracks Bio convergence uses 1 TechLab + 2 Reactors
            (>= (ht-fl comp-mix 'marine 0.0)
                (* 0.65 (ht-fl comp-mix 'marauder 0.0))))) ; pro-data: Marine-inclusive Bio keeps 2x Reactor throughput
-    (define target-tl
+    (define raw-target-tl
       (cond
         [starport1-prefer-reactor? 0]
         [three-rax-bio-cap-tl1?
@@ -147,6 +166,14 @@
               (max (if dual-fac-tl? 2 0)
                    (if (or (> tl-time 0.02) need-bio-tl-upg?) 1 0)
                    (inexact->exact (round (* (exact->inexact n-rdy) rho-tl)))))]))
+    (define target-tl
+      (if multi-sp-mixed?
+          (clamp-int raw-target-tl
+                     1
+                     (if (and (>= n-rdy 4) (>= sp-rx-share 0.20)) ; pro-data: >= 4 Starports with >= 20% Viking/Medivac keeps >= 2 Reactors
+                         (- n-rdy 2)
+                         (sub1 n-rdy)))
+          raw-target-tl))
     (define target-rx
       (if (> (+ tot-time (if (or need-bio-tl-upg? starport1-prefer-reactor?) 1.0 0.0)) 1e-6)
           (max 0 (- n-rdy target-tl))
@@ -255,7 +282,7 @@
       [(opponent-world-summary? owm) owm]
       [(opponent-world-model? owm) (opponent-world-model-last-summary owm)]
       [else #f]))
-  (define sig (owm-build-control-signals owm))
+  (define sig (if (owm-control-signals? owm) owm (owm-build-control-signals owm)))
   (define believed-enemy-prod
     (max (owm-control-signals-production-facility-count sig)
          (if sum (opponent-world-summary-production-facility-count sum) 0)))
@@ -346,6 +373,28 @@
          (if (eq? race 'Terran)
              '(barracks factory starport)
              '(gateway robotics-facility stargate)))
+       (define (family-comp-share f)
+         (for/fold ([cs 0.0]) ([(u w) (in-hash comp-mix)])
+           (define u-canon (if (eq? u 'viking) 'viking-fighter u))
+           (define node (lookup-sc2-tech-node u-canon))
+           (cond
+             [(and (eq? f 'gateway) (eq? u-canon 'archon)) (+ cs w)]
+             [(and node (eq? (sc2-tech-node-producer-slot node) f)) (+ cs w)]
+             [else cs])))
+       (define rax-share  (if (eq? race 'Terran)  (family-comp-share 'barracks) 0.0))
+       (define fac-share  (if (eq? race 'Terran)  (family-comp-share 'factory) 0.0))
+       (define sp-share   (if (eq? race 'Terran)  (family-comp-share 'starport) 0.0))
+       (define gw-share   (if (eq? race 'Protoss) (family-comp-share 'gateway) 0.0))
+       (define robo-share (if (eq? race 'Protoss) (family-comp-share 'robotics-facility) 0.0))
+       (define sg-share   (if (eq? race 'Protoss) (family-comp-share 'stargate) 0.0))
+       (void gw-share)
+       (define terran-mech-air-heavy?
+         (and (eq? race 'Terran)
+              (>= (+ fac-share sp-share) INFRA-MECH-AIR-HEAVY-SHARE)))
+       (define protoss-tech-heavy?
+         (and (eq? race 'Protoss)
+              (>= (+ robo-share sg-share) INFRA-MECH-AIR-HEAVY-SHARE)))
+
        (define pro-prim-cap
          (if (eq? race 'Terran)
              (pro-terran-target-barracks r-bases workers sec)
@@ -361,16 +410,40 @@
        (define prim-backbone-floor
          (if (and (>= r-bases 2)
                   (or (>= workers 28) (>= avail-m 400.0))) ; pro-data: >= 2 bases & >= 28w enforces Gate/Rax backbone
-             (let ([bb (max (- total-backbone-floor other-combat-facs)
-                            3
-                            (+ 1 (* 2 (sub1 r-bases))))]) ; pro-data: 3 on 2b, 5 on 3b, 7 on 4b, 9 on 5b
-               (min pro-prim-cap
-                    (if (and (>= r-bases 5) (>= workers 56)) ; pro-data: >= 8 Gates/Rax on 5+ bases at >= 56w
-                        (max 8 bb)
-                        bb)))
+             (cond
+               [terran-mech-air-heavy?
+                ;; Shift Terran slots from 8 Barracks into Starports + Factories when Fac+Starport >= 0.45!
+                (cond
+                  [(< rax-share 0.15) (if (>= r-bases 4) 3 2)] ; pro-data: 2..3 Barracks support when >= 85% Mech/Air
+                  [(< rax-share 0.35) (min 4 (+ 2 (quotient (max 0 (- r-bases 2)) 2)))] ; pro-data: 2..4 Barracks mixed Mech/Air
+                  [else               (min 5 (+ 2 (sub1 r-bases)))])]
+               [protoss-tech-heavy?
+                ;; Preserve Warp-Gate buffer (3 on 2b, 4 on 3b, 5-6 on 4b, 6-8 on 5b) without 11-14 Gate mineral dump!
+                (cond
+                  [(>= r-bases 5) (if (>= avail-m 1200.0) 8 6)] ; pro-data: 6..8 Warp-Gates alongside Stargate/Robo fleet
+                  [(= r-bases 4)  (if (or (>= workers 64) (>= avail-m 900.0)) 6 5)] ; pro-data: >= 5..6 Warp-Gates on 4 Nexuses
+                  [(= r-bases 3)  4] ; pro-data: 4 Warp-Gates on 3 Nexuses when Robo+Stargate >= 0.45
+                  [else           3])]
+               [else
+                (let ([bb (max (- total-backbone-floor other-combat-facs)
+                               3
+                               (+ 1 (* 2 (sub1 r-bases))))]) ; pro-data: 3 on 2b, 5 on 3b, 7 on 4b, 9 on 5b
+                  (min pro-prim-cap
+                       (if (and (>= r-bases 5) (>= workers 56)) ; pro-data: >= 8 Gates/Rax on 5+ bases at >= 56w
+                           (max 8 bb)
+                           bb)))])
              0))
        (define prim-backbone-deficit?
          (< (count-equivalent-structures tot prim-sym) prim-backbone-floor))
+       (define tech-fac-deficit?
+         (or (and terran-mech-air-heavy?
+                  (< (+ (count-equivalent-structures tot 'factory)
+                        (count-equivalent-structures tot 'starport))
+                     (if (>= r-bases 4) 7 5))) ; pro-data: >= 5..7 Factory+Starport slots under Mech/Air regime
+             (and protoss-tech-heavy?
+                  (< (+ (count-equivalent-structures tot 'robotics-facility)
+                        (count-equivalent-structures tot 'stargate))
+                     (if (>= r-bases 4) 5 3))))) ; pro-data: >= 3..5 Robo+Stargate slots under Air/Robo regime
        (define active-fac-drain-sec
          (for/fold ([d 0.0]) ([f (in-list families)])
            (+ d (* (exact->inexact (count-equivalent-structures tot f))
@@ -380,14 +453,16 @@
              (>= avail-m (* 28.0 (max 4.0 active-fac-drain-sec))))) ; physics: >= 28s unspent mineral bank vs drain
        (when (or (>= g-infra INFRA-GOAL-SCALE-FLOOR)
                  bank-exceeds-drain?
-                 prim-backbone-deficit?)
+                 prim-backbone-deficit?
+                 tech-fac-deficit?)
          (define family-min-weights
            (for/hasheq ([f (in-list families)])
              (define fw
                (for/fold ([s 0.0]) ([(u w) (in-hash comp-mix)])
-                 (define node (lookup-sc2-tech-node u))
+                 (define u-canon (if (eq? u 'viking) 'viking-fighter u))
+                 (define node (lookup-sc2-tech-node u-canon))
                  (cond
-                   [(and (eq? f 'gateway) (eq? u 'archon))
+                   [(and (eq? f 'gateway) (eq? u-canon 'archon))
                     (+ s (* w (/ 100.0 32.0)))] ; physics: 2x 50M High Templar / 32s Warp Gate cycle
                    [(and node (eq? (sc2-tech-node-producer-slot node) f))
                     (define cyc-sec
@@ -406,38 +481,132 @@
            (and (>= avail-m 1800.0) ; physics: >= 1800M bank surge converts float into siege-breaker facilities
                 (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY))) ; sc2-constant: < 200 max supply
 
-         (for ([f (in-list families)])
+         ;; Order tech families ahead of primary Barracks/Gateways when Mech/Air or Air/Robo heavy
+         ;; so Starports/Factories/Stargates/Robos claim mineral+gas liquidity before surplus Rax/Gates!
+         (define sit-fac-ht
+           (pro-situational-facility-shares-at
+            race enemy-race frame
+            #:situation (cond
+                          [(or (eq? posture 'anti-turtle)
+                               terran-mech-air-heavy?
+                               (>= sg-share 0.40)) ; pro-data: >= 40% Stargate share tracks capital-air-turtle curve
+                           'capital-air-turtle]
+                          [(eq? posture 'defend-rush) 'two-base-timing]
+                          [else 'macro-3base])))
+         (define ordered-families
+           (cond
+             [terran-mech-air-heavy? '(starport factory barracks)]
+             [protoss-tech-heavy?    '(stargate robotics-facility gateway)]
+             [else                   families]))
+
+         (for ([f (in-list ordered-families)])
            (define phi0 (/ (ht-fl family-min-weights f 0.0) tot-fw))
-           (define comp-f-share
-             (for/fold ([cs 0.0]) ([(u w) (in-hash comp-mix)])
-               (define node (lookup-sc2-tech-node u))
-               (cond
-                 [(and (eq? f 'gateway) (eq? u 'archon)) (+ cs w)]
-                 [(and node (eq? (sc2-tech-node-producer-slot node) f)) (+ cs w)]
-                 [else cs])))
-           ;; Redirect >= 500M mineral float into Barracks/Gateways regardless of gas bank!
+           (define comp-f-share (family-comp-share f))
+           ;; Only redirect >= 500M mineral float into Barracks/Gateways when NOT starving a
+           ;; Mech/Air or Air/Robo tech transition (unless gas-starved or >= 1100M overflow)!
+           (define allow-prim-float-redirect?
+             (cond
+               [terran-mech-air-heavy?
+                (or surge-bank-flush?
+                    (and (>= avail-m 950.0) (< (resource-ledger-avail-gas ledger) 75)))] ; physics: >= 950M & < 75G gas-starved dump
+               [protoss-tech-heavy?
+                (or surge-bank-flush?
+                    (>= avail-m 900.0) ; physics: >= 900M overflow funds Warp-Gate buffer alongside Robo/Stargate
+                    (< (resource-ledger-avail-gas ledger) 100))] ; physics: < 100G gas-starved dump
+               [else #t]))
            (define phi
-             (if (and high-min-overflow? (memq f '(barracks gateway)))
-                 (max phi0 (if surge-bank-flush? 0.85 0.75)) ; governor-param: >= 0.75..0.85 mineral-sink share under float
-                 phi0))
+             (cond
+               [(and high-min-overflow? (memq f '(barracks gateway)) allow-prim-float-redirect?)
+                (max phi0
+                     (cond
+                       [surge-bank-flush?   0.85] ; governor-param: 0.85 surge mineral sink
+                       [terran-mech-air-heavy? 0.40] ; governor-param: <= 0.40 Rax share under Mech/Air
+                       [protoss-tech-heavy?    0.60] ; governor-param: <= 0.60 Gate share under Air/Robo
+                       [else                0.75]))]
+               [(and (memq f '(starport factory stargate robotics-facility)) (>= comp-f-share 0.25))
+                (max phi0 comp-f-share)]
+               [else phi0]))
            (define m-single (single-facility-mineral-drain-sec f))
            (define raw-n
              (inexact->exact
               (ceiling (/ (* INFRA-THROUGHPUT-HEADROOM phi m-combat-avail) m-single))))
            (define f-max
              (cond
-               [(memq f '(barracks gateway)) (max pro-prim-cap (* 4 r-bases))]
-               [(and (>= r-bases 4) (>= (resource-ledger-avail-gas ledger) 400)) ; pro-data: 4+ bases & >= 400G unlocks 4th tech fac
+               [(eq? f 'barracks)
+                (if (and terran-mech-air-heavy? (< rax-share 0.25) (not surge-bank-flush?))
+                    (max 3 prim-backbone-floor) ; pro-data: cap Barracks at <= 3..4 when >= 75% Fac+Starport
+                    (max pro-prim-cap (* 4 r-bases)))]
+               [(eq? f 'gateway)
+                (if (and protoss-tech-heavy? (< avail-m 1100.0) (not surge-bank-flush?))
+                    (max 6 (+ prim-backbone-floor 2)) ; pro-data: bounded Warp-Gate count when Air/Robo heavy
+                    (max pro-prim-cap (* 4 r-bases)))]
+               [(and (eq? f 'starport) (or terran-mech-air-heavy? (>= comp-f-share 0.35)))
+                (min 6 (+ r-bases 2))] ; pro-data: up to 5 Starports on 3b, 6 Starports on 4+b vs FastBC/Skytoss
+               [(and (eq? f 'factory) (or terran-mech-air-heavy? (>= comp-f-share 0.30)))
+                (min 4 (add1 r-bases))] ; pro-data: up to 3..4 Factories for Thor/Tank production
+               [(and (eq? f 'stargate) (or protoss-tech-heavy? (>= comp-f-share 0.35)))
+                (min 5 (add1 r-bases))] ; pro-data: up to 4 Stargates on 3b, 5 on 4+b vs capital air
+               [(and (>= r-bases 4)
+                     (or (>= (resource-ledger-avail-gas ledger) 400)
+                         (>= comp-f-share 0.45))) ; pro-data: 4+ bases & >= 400G or >= 45% share unlocks 4th tech fac
                 4]
                [else (min 3 (max 2 r-bases))])) ; physics: cap Robo/Stargate/Factory/Starport at <=3 otherwise
-           (define tech-fac-second-floor?
-             (and (memq f '(factory robotics-facility stargate starport))
-                  (>= r-bases 3) ; pro-data: >= 3 bases supports 2nd Factory/Robo/Stargate/Starport
-                  (>= workers 48) ; pro-data: >= 48 workers post-3-base saturation unlocks 2nd tech facility
-                  (>= sec 390.0) ; pro-data: >= 6:30 after 6m standing-army spike
-                  (>= comp-f-share (if (eq? f 'starport) 0.22 0.16)) ; governor-param: >= 0.16..0.22 comp share sustains 2nd tech fac
-                  (or (>= (resource-ledger-avail-gas ledger) 100) ; physics: >= 100G bank or >= 3.0 G/s inflow
-                      (>= (resource-ledger-g-rate-sec ledger) 3.0))))
+           (define sit-fac-floor
+             (if (and (>= r-bases 3) (>= workers 44) (or terran-mech-air-heavy? protoss-tech-heavy?)) ; pro-data: >= 3b & 44w unlocks empirical situation facility floor
+                 (case f
+                   [(starport)          (inexact->exact (floor (ht-fl sit-fac-ht 'starport-count 0.0)))]
+                   [(factory)           (inexact->exact (floor (ht-fl sit-fac-ht 'factory-count 0.0)))]
+                   [(stargate)          (if (>= comp-f-share 0.25)
+                                            (inexact->exact (floor (ht-fl sit-fac-ht 'stargate-count 0.0)))
+                                            0)]
+                   [(robotics-facility) (if (>= comp-f-share 0.25)
+                                            (inexact->exact (floor (ht-fl sit-fac-ht 'robo-count 0.0)))
+                                            0)]
+                   [else 0])
+                 0))
+           (define tech-fac-floor
+             (max sit-fac-floor
+                  (case f
+                    [(starport)
+                     (cond
+                       [(and (or terran-mech-air-heavy? (>= comp-f-share 0.42))
+                             (>= comp-f-share 0.30)
+                             (>= r-bases 4)
+                             (>= workers 48)) ; pro-data: >= 48w on 4+ bases unlocks 4..5 Starports vs capital air
+                        (if (>= comp-f-share 0.42) 5 4)]
+                       [(and (or terran-mech-air-heavy? (>= comp-f-share 0.35))
+                             (>= comp-f-share 0.25)
+                             (>= r-bases 3)
+                             (>= workers 42)) ; pro-data: >= 42w on 3 bases unlocks 3..4 Starports vs capital air
+                        (if (>= comp-f-share 0.40) 4 3)]
+                       [(and (>= comp-f-share 0.30) (>= r-bases 2) (>= workers 34)) 2] ; pro-data: 2-base 2-Starport air counter
+                       [(and (>= r-bases 3) (>= workers 48) (>= sec 390.0) (>= comp-f-share 0.22)
+                             (or (>= (resource-ledger-avail-gas ledger) 100) (>= (resource-ledger-g-rate-sec ledger) 3.0)))
+                        2]
+                       [else 0])]
+                    [(factory)
+                     (cond
+                       [(and terran-mech-air-heavy? (>= comp-f-share 0.28) (>= r-bases 4) (>= workers 48)) 3] ; pro-data: 3 Factories on 4+b
+                       [(and terran-mech-air-heavy? (>= comp-f-share 0.42) (>= r-bases 3) (>= workers 46)) 3] ; pro-data: 3 Factories heavy Thor/Mech
+                       [(and (or terran-mech-air-heavy? (>= comp-f-share 0.22))
+                             (>= comp-f-share 0.16)
+                             (>= r-bases 3)
+                             (>= workers 42)) ; pro-data: >= 42w on 3+ bases unlocks 2nd Factory for Thor/Tank
+                        2]
+                       [else 0])]
+                    [(stargate)
+                     (cond
+                       [(and (>= comp-f-share 0.48) (>= r-bases 4) (>= workers 50)) 4] ; pro-data: 4 Stargates on 4+ bases
+                       [(and (>= comp-f-share 0.38) (>= r-bases 3) (>= workers 42)) 3] ; pro-data: 3 Stargates on 3+ bases
+                       [(and (>= comp-f-share 0.22) (>= r-bases 2) (>= workers 34)) 2] ; pro-data: 2 Stargates air counter
+                       [else 0])]
+                    [(robotics-facility)
+                     (cond
+                       [(and (>= comp-f-share 0.45) (>= r-bases 4) (>= workers 52)) 3] ; pro-data: 3 Robos on 4+ bases
+                       [(and (>= comp-f-share 0.55) (>= r-bases 3) (>= workers 48) (>= (resource-ledger-avail-gas ledger) 250)) 3]
+                       [(and (>= comp-f-share 0.18) (>= r-bases 3) (>= workers 44)) 2] ; pro-data: 2 Robos on 3+ bases
+                       [else 0])]
+                    [else 0])))
            (define f-min
              (cond
                [(memq f '(barracks gateway))
@@ -445,8 +614,7 @@
                   [(> prim-backbone-floor 0) prim-backbone-floor]
                   [(> phi 0.10) 1] ; governor-param: > 0.10 comp share keeps >= 1 Gate/Rax pre-32w
                   [else 0])]
-               [tech-fac-second-floor? 2]
-               [else 0]))
+               [else tech-fac-floor]))
            (define max-prim-cap (if surge-bank-flush? 16 14)) ; pro-data: <= 14..16 max primary gates/rax
            (define n-star (clamp-int raw-n f-min (min max-prim-cap f-max)))
            (define have-tot (count-equivalent-structures tot f))
@@ -461,7 +629,8 @@
                       (< pend max-pend)
                       (tech-prereqs-ready? f rdy units r-upgs))
              (define fnode (lookup-sc2-tech-node f))
-             ;; Preserve >= 150G gas liquidity on 2 bases (`econ-14`), relaxing to +100G on 3+ base 2nd tech fac
+             ;; Preserve >= 150G gas liquidity on 2 bases (`econ-14`), relaxing to 0..50G when scaling
+             ;; demanded >= 3-base Starport/Factory/Stargate/Robo tech floors (`< f-min`)!
              (define gas-cost (sc2-tech-node-gas-cost fnode))
              (define has-open-high-gas-slot?
                (> (+ (ledger-open-slot-count ledger 'factory-techlab)
@@ -472,7 +641,9 @@
              (define req-gas-buf
                (cond
                  [surge-bank-flush? 50] ; physics: >= 1800M bank surge needs minimal 50G buffer
-                 [(and (>= r-bases 3) (= have-tot 1) tech-fac-second-floor?) 100] ; physics: 100G buffer unlocks 2nd Fac/Robo on 3b
+                 [(and (>= r-bases 3) (< have-tot f-min) (not has-open-high-gas-slot?)) 0] ; physics: all tech slots busy -> spend surplus gas on next fac
+                 [(and (>= r-bases 3) (< have-tot f-min)) 50] ; physics: 50G buffer unlocks 3rd-5th Starport / 2nd-4th Stargate
+                 [(and (>= r-bases 3) (= have-tot 1) (>= tech-fac-floor 2)) 100] ; physics: 100G buffer unlocks 2nd Fac/Robo on 3b
                  [else 150])) ; physics: 150G reserve keeps ready 2-base TechLab/Stargate fed
              (define gas-liquidity-ok?
                (or (= gas-cost 0)
@@ -574,23 +745,40 @@
       (if (goal-activations? goals) (goal-activations-upgrades goals) 0.45)) ; governor-param: default 0.45 upgrade activation
     (define safe? (or (>= ally-sup (* 0.65 s-safe)) (>= workers INFRA-DUAL-BAY-MATURE-W))) ; governor-param: >= 0.65x s-safe or 50w
     (define pro-bays (pro-desired-upgrade-bays race r-bases workers #:threat-covered? safe?))
-    (define dual-bay-min-w
-      (if (eq? race 'Zerg) INFRA-DUAL-BAY-MATURE-W INFRA-DUAL-BAY-MIN-WORKERS))
-    (define want-bays
-      (if (and (>= r-bases 3) (>= workers dual-bay-min-w) safe?)
-          (max 2 pro-bays)
-          1))
+    (define mech-air-w
+      (if (eq? race 'Terran)
+          (for/fold ([mw 0.0]) ([(u w) (in-hash comp-mix)])
+            (define u-canon (if (eq? u 'viking) 'viking-fighter u))
+            (define n (lookup-sc2-tech-node u-canon))
+            (if (and n (memq (sc2-tech-node-producer-slot n) '(factory starport)))
+                (+ mw w)
+                mw))
+          0.0))
+    (define sg-air-w
+      (if (eq? race 'Protoss)
+          (for/fold ([aw 0.0]) ([(u w) (in-hash comp-mix)])
+            (define n (lookup-sc2-tech-node u))
+            (if (and n (eq? (sc2-tech-node-producer-slot n) 'stargate))
+                (+ aw w)
+                aw))
+          0.0))
     (define bay-sym
       (case race
         [(Zerg)    'evolution-chamber]
-        [(Protoss) 'forge]
-        [else
-         (define mech-w (+ (ht-fl comp-mix 'siege-tank 0.0)
-                           (ht-fl comp-mix 'thor 0.0)
-                           (ht-fl comp-mix 'hellbat 0.0)
-                           (ht-fl comp-mix 'viking-fighter 0.0)
-                           (ht-fl comp-mix 'battlecruiser 0.0)))
-         (if (> mech-w 0.55) 'armory 'engineering-bay)]))
+        [(Protoss) (if (>= sg-air-w INFRA-MECH-AIR-HEAVY-SHARE) 'cybernetics-core 'forge)]
+        [else      (if (>= mech-air-w INFRA-MECH-AIR-HEAVY-SHARE) 'armory 'engineering-bay)]))
+    (define dual-bay-min-w
+      (cond
+        [(eq? race 'Zerg)               INFRA-DUAL-BAY-MATURE-W]
+        [(eq? bay-sym 'armory)          44] ; pro-data: >= 44w on 3+ bases unlocks 2nd Armory for Ship/Vehicle upgrades
+        [else                           INFRA-DUAL-BAY-MIN-WORKERS]))
+    (define safe-for-bays?
+      (or safe?
+          (and (eq? bay-sym 'armory) (>= r-bases 3) (>= workers 44)))) ; pro-data: 3+ base Mech/Air scales 2nd Armory
+    (define want-bays
+      (if (and (>= r-bases 3) (>= workers dual-bay-min-w) safe-for-bays?)
+          (max 2 pro-bays)
+          1))
     (define same-step-bays
       (for/sum ([r (in-list (ledger-committed-requests ledger))]
                 #:when (eq? (ledger-request-id r) bay-sym))

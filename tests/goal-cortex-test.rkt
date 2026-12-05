@@ -9,6 +9,12 @@
          racket/format
          racket/list
          racket/math
+         (only-in "../lib/pro-corpus-data.rkt"
+                  PRO-SCENARIO-IDS
+                  pro-scenario-band-p25
+                  pro-scenario-band-p50
+                  pro-scenario-band-p75)
+         "../lib/plan/pro-curves.rkt"
          "../lib/neural/goal-cortex-weights.rkt"
          "../lib/neural/goal-cortex.rkt"
          "../lib/opponent-world-model.rkt"
@@ -881,38 +887,281 @@
                "W28 RL reduces held-out unseen scenario Policy-Gradient loss L_PG"))
 
 ;; 7c. Unified 4-Benchmark RL Scorer (`rl-pro-tactics-scorer.rkt`) Contract & Offline RL Gain
-(let* ([rep (compute-unified-rl-benchmark-report #:max-pro-replays 30)]
-       [dc (hash-ref rep 'dataset_counts)]
-       [cs (hash-ref rep 'composite_rl_scores_100)]
-       [b1 (hash-ref rep 'benchmark_1_pro_curve_awr)]
-       [b2 (hash-ref rep 'benchmark_2_pro_deep_alignment)]
-       [b3 (hash-ref rep 'benchmark_3_mothman_68_offline_rl)])
-  (printf "  [RL-SCORER] Composite: prior=~a -> trained=~a/100 | Mothman-68 Delta_J_vs_prior=~a\n"
-          (hash-ref cs 'prior_only)
-          (hash-ref cs 'trained_w28_rl)
-          (hash-ref b3 'delta_j_rl_trained_vs_prior))
-  (check-true! (= (hash-ref dc 'pro_deep_matchups) 9) "Pro-Deep loads all 9 matchups")
-  (check-true! (< (hash-ref b1 'heldout_awr_bce_trained)
-                  (* 0.90 (hash-ref b1 'heldout_awr_bce_prior)))
-               "W28 RL reduces held-out Pro-Curve AWR BCE by >= 10% over prior")
-  (check-true! (> (hash-ref (hash-ref b2 'neural_policy_alignment_trained) 'neural_alignment_score_100)
-                  (hash-ref (hash-ref b2 'neural_policy_alignment_prior) 'neural_alignment_score_100))
-               "W28 RL improves Pro-Deep 9-matchup neural alignment score over prior")
-  (check-true! (> (hash-ref cs 'trained_w28_rl) (hash-ref cs 'prior_only))
-               "W28 RL improves unified 4-benchmark composite [0..100] score over prior")
-  (for ([(k v) (in-hash (hash-ref cs 'by_benchmark_trained_100))])
-    (check-true! (and (>= v 0.0) (<= v 100.0))
-                 (format "Benchmark score ~a bounded in [0, 100] (got ~a)" k v)))
-  (when (> (hash-ref b3 'replays_parsed) 0)
-    (check-true! (= (hash-ref b3 'replays_parsed) 68)
-                 (format "Parsed all 68 Wave 26 Mothman AI Arena replays (got ~a)"
-                         (hash-ref b3 'replays_parsed)))
-    (check-true! (> (hash-ref b3 'delta_j_rl_trained_vs_prior) 0.0)
-                 (format "Positive Offline RL policy advantage Delta_J_RL vs prior > 0 (got ~a)"
-                         (hash-ref b3 'delta_j_rl_trained_vs_prior)))
-    (check-true! (> (hash-ref b3 'delta_j_rl_trained_vs_behavior) 0.0)
-                 (format "Positive Offline RL policy advantage Delta_J_RL vs W26 behavior > 0 (got ~a)"
-                         (hash-ref b3 'delta_j_rl_trained_vs_behavior)))))
+;; 8. Wave 29: Situation-Conditioned Pro Curves, 6-Situation Monotonicity, & Per-Situation Offline RL
+(begin
+  ;; 8a. 6-Situation Pro Curve Schema, Backwards-Compatibility, & Empirical Quantiles
+  (check-true! (= (length PRO-SCENARIO-IDS) 5)
+               (format "PRO-SCENARIO-IDS retains 5-scenario backwards compatibility (got ~a)"
+                       (length PRO-SCENARIO-IDS)))
+  (check-true! (= (length PRO-SITUATION-IDS) 6)
+               (format "PRO-SITUATION-IDS exposes all 6 concrete game situations (got ~a)"
+                       (length PRO-SITUATION-IDS)))
+  (check-true! (eq? (resolve-pro-situation-sym 'defensive-anti-allin) 'two-base-timing)
+               "resolve-pro-situation-sym maps defensive-anti-allin -> two-base-timing")
+  (check-true! (eq? (resolve-pro-situation-sym "capital-air-turtle") 'capital-air-turtle)
+               "resolve-pro-situation-sym resolves string situation keys")
+
+  ;; All 9 x 6 = 54 (matchup, situation) cells present with p25 <= p50 <= p75
+  (for* ([mu '(PvP PvT PvZ TvP TvT TvZ ZvP ZvT ZvZ)]
+         [sit PRO-SITUATION-IDS])
+    (define sc (lookup-pro-situational-curve mu sit))
+    (check-true! (and sc (pro-situational-curve? sc))
+                 (format "Situational curve present for (~a, ~a)" mu sit))
+    (for ([metric '(workers bases army-per-worker fac-air upgrade-bays anti-capital-air)])
+      (define bnd (pro-situational-metric-band-at mu sit metric 480.0))
+      (check-true! (and (<= (pro-scenario-band-p25 bnd) (+ (pro-scenario-band-p50 bnd) 1e-6))
+                        (<= (pro-scenario-band-p50 bnd) (+ (pro-scenario-band-p75 bnd) 1e-6)))
+                   (format "Quantile monotonicity p25<=p50<=p75 for (~a, ~a, ~a)" mu sit metric))))
+
+  ;; O(1) Situation Posterior (`infer-pro-situation-posterior`) across all 6 regimes
+  (define (argmax-situation post)
+    (car (argmax cdr post)))
+  (define (sum-posterior post)
+    (for/fold ([s 0.0]) ([kv (in-list post)]) (+ s (cdr kv))))
+
+  (let ([p-macro (infer-pro-situation-posterior
+                  'Zerg 'Protoss (* 480 22.4)
+                  #:our-bases 3 #:enemy-bases 3 #:workers 62.0
+                  #:ally-army-val 3200.0 #:believed-enemy-val 3100.0)]
+        [p-cheese (infer-pro-situation-posterior
+                   'Protoss 'Zerg (* 180 22.4)
+                   #:our-bases 1 #:enemy-bases 1 #:workers 19.0
+                   #:cheese-window-rem 0.80 #:imminent-home-threat 0.65)]
+        [p-2base (infer-pro-situation-posterior
+                  'Zerg 'Protoss (* 480 22.4)
+                  #:our-bases 3 #:enemy-bases 2 #:workers 58.0
+                  #:ally-army-val 1450.0 #:believed-enemy-val 3800.0
+                  #:enemy-upgrade-advantage 1.0)]
+        [p-capair (infer-pro-situation-posterior
+                   'Terran 'Terran (* 600 22.4)
+                   #:our-bases 4 #:enemy-bases 3 #:workers 64.0
+                   #:ally-army-val 4200.0 #:believed-enemy-val 4600.0
+                   #:enemy-air-share 0.58 #:enemy-capital-air-count 4)]
+        [p-harass (infer-pro-situation-posterior
+                   'Terran 'Zerg (* 390 22.4)
+                   #:our-bases 3 #:enemy-bases 3 #:workers 50.0
+                   #:ally-army-val 2600.0 #:believed-enemy-val 2400.0
+                   #:has-harass-tech? #t)]
+        [p-catchup (infer-pro-situation-posterior
+                    'Zerg 'Terran (* 300 22.4)
+                    #:our-bases 1 #:enemy-bases 2 #:workers 23.0
+                    #:ally-army-val 900.0 #:believed-enemy-val 1100.0
+                    #:cheese-window-rem 0.0 #:post-cheese-handoff? #t
+                    #:early-combat-loss-val 650.0)])
+    (for ([p (list p-macro p-cheese p-2base p-capair p-harass p-catchup)])
+      (check-approx! (sum-posterior p) 1.0 1e-5 "infer-pro-situation-posterior sums to 1.0"))
+    (check-true! (eq? (argmax-situation p-macro) 'macro-3base)
+                 "Posterior peaks on macro-3base in balanced 3-base macro")
+    (check-true! (eq? (argmax-situation p-cheese) 'one-base-pressure-or-cheese)
+                 "Posterior peaks on one-base-pressure-or-cheese under early cheese window")
+    (check-true! (eq? (argmax-situation p-2base) 'two-base-timing)
+                 "Posterior peaks on two-base-timing vs 2-base +2 timing deficit")
+    (check-true! (eq? (argmax-situation p-capair) 'capital-air-turtle)
+                 "Posterior peaks on capital-air-turtle vs sky-turtle enemy_air_share >= 0.40")
+    (check-true! (eq? (argmax-situation p-harass) 'tech-harass-expand)
+                 "Posterior peaks on tech-harass-expand with active harass tech on 3 bases")
+    (check-true! (eq? (argmax-situation p-catchup) 'post-pressure-catchup)
+                 "Posterior peaks on post-pressure-catchup on post-cheese 1-base deficit"))
+
+  ;; Empirical Per-Situation Splits vs Diluted Matchup Averages
+  ;; (1) ZvP 8:00 (480s): two-base-timing caps workers much lower than macro-3base & raises army/worker
+  (let ([w-macro (pro-situational-target-workers-at 'Zerg 'Protoss 0 #:sec 480.0 #:situation 'macro-3base)]
+        [w-2base (pro-situational-target-workers-at 'Zerg 'Protoss 0 #:sec 480.0 #:situation 'two-base-timing)]
+        [w-anti  (pro-situational-target-workers-at 'Zerg 'Protoss 0 #:sec 480.0 #:situation 'defensive-anti-allin)]
+        [apw-mac (pro-situational-army-per-worker-at 'Zerg 'Protoss 0 #:sec 480.0 #:situation 'macro-3base)]
+        [apw-2b  (pro-situational-army-per-worker-at 'Zerg 'Protoss 0 #:sec 480.0 #:situation 'two-base-timing)]
+        [av-40   (pro-situational-target-army-val-at 'Zerg 'Protoss 0 #:sec 480.0 #:situation 'two-base-timing #:workers 40)]
+        [av-58   (pro-situational-target-army-val-at 'Zerg 'Protoss 0 #:sec 480.0 #:situation 'two-base-timing #:workers 58)])
+    (check-approx! w-2base w-anti 1e-6 "defensive-anti-allin aliases two-base-timing worker curve")
+    (check-true! (and (<= w-2base 54.0) (>= w-macro 62.0) (< (+ w-2base 10.0) w-macro))
+                 (format "ZvP 8:00 two-base-timing workers (~a) << macro-3base (~a)" w-2base w-macro))
+    (check-true! (> apw-2b apw-mac)
+                 (format "ZvP 8:00 two-base-timing army-per-worker (~a) > macro-3base (~a)" apw-2b apw-mac))
+    (check-true! (>= av-58 av-40)
+                 "pro-situational-target-army-val-at scales non-decreasingly with worker count"))
+
+  ;; (2) TvT 11:00..12:00: capital-air-turtle scales Starports, Armories/upgrade-bays, bases, & anti-capital-air
+  (let ([fac-mac (pro-situational-facility-shares-at 'Terran 'Terran 0 #:sec 660.0 #:situation 'macro-3base)]
+        [fac-air (pro-situational-facility-shares-at 'Terran 'Terran 0 #:sec 660.0 #:situation 'capital-air-turtle)]
+        [b-air   (pro-situational-target-bases-at 'Terran 'Terran 0 #:sec 720.0 #:situation 'capital-air-turtle)]
+        [cl-mac  (pro-situational-clade-priors-at 'Terran 'Terran 0 #:sec 660.0 #:situation 'macro-3base)]
+        [cl-air  (pro-situational-clade-priors-at 'Terran 'Terran 0 #:sec 660.0 #:situation 'capital-air-turtle)])
+    (check-true! (and (> (hash-ref fac-air 'starport) (hash-ref fac-mac 'starport))
+                      (>= (hash-ref fac-air 'starport-count) 3.0)
+                      (>= (hash-ref fac-air 'upgrade-bays) 2.0))
+                 (format "TvT 11:00 capital-air-turtle scales Starports (~a) & upgrade-bays (~a)"
+                         (hash-ref fac-air 'starport-count) (hash-ref fac-air 'upgrade-bays)))
+    (check-true! (>= b-air 4.5)
+                 (format "TvT 12:00 capital-air-turtle expands >= 4.5 bases (got ~a)" b-air))
+    (check-true! (> (hash-ref cl-air 'anti-capital-air) (hash-ref cl-mac 'anti-capital-air))
+                 "TvT capital-air-turtle boosts anti-capital-air clade prior over macro-3base"))
+
+  ;; Facility shares & 5-clade priors form valid simplexes across all 3 races & all 6 situations
+  (for* ([r '(Protoss Terran Zerg)]
+         [sit PRO-SITUATION-IDS])
+    (define fs (pro-situational-facility-shares-at r 'Terran 0 #:sec 540.0 #:situation sit))
+    (define cp (pro-situational-clade-priors-at r 'Terran 0 #:sec 540.0 #:situation sit))
+    (check-approx! (+ (hash-ref fs 'primary-share)
+                      (hash-ref fs 'secondary-share)
+                      (hash-ref fs 'air-share))
+                   1.0 1e-5
+                   (format "Facility shares sum to 1.0 for (~a, ~a)" r sit))
+    (check-approx! (+ (hash-ref cp 'core-frontline)
+                      (hash-ref cp 'splash-siege)
+                      (hash-ref cp 'anti-capital-air)
+                      (hash-ref cp 'caster-support)
+                      (hash-ref cp 'mobile-harass))
+                   1.0 1e-5
+                   (format "Unit clade priors sum to 1.0 for (~a, ~a)" r sit)))
+
+  ;; Optional #:enemy-capital-air-count keyword in make-belief-consistent-goal-features
+  (let ([gf-base (make-belief-consistent-goal-features #:race 'Terran #:enemy-air-share 0.25 #:ally-aa-share 0.20)]
+        [gf-cap4 (make-belief-consistent-goal-features #:race 'Terran #:enemy-air-share 0.25 #:ally-aa-share 0.20
+                                                       #:enemy-capital-air-count 4)])
+    (check-true! (> (goal-features-aa-deficit gf-cap4) (+ (goal-features-aa-deficit gf-base) 0.20))
+                 "make-belief-consistent-goal-features boosts aa-deficit when enemy-capital-air-count >= 4"))
+
+  ;; 8b. Neural Situation Conditioning & Monotonicity Across All 6 Situations (Zerg, Terran, Protoss)
+  (for ([r '(Zerg Terran Protoss)])
+    ;; Situation 1 & 3: macro-3base vs two-base-timing / defensive-anti-allin (anti-overdroning fix)
+    (let ([s-macro (evaluate-goal-cortex
+                    (make-gf #:race r #:sat 0.72 #:cap 0.38 #:min-bank 0.45 #:gas-bank 0.30
+                             #:base-diff 0.0 #:vis-par 0.05 #:bel-par 0.05 #:phase 0.48))]
+          [s-2b-lo (evaluate-goal-cortex
+                    (make-gf #:race r #:sat 0.78 #:cap 0.44 #:min-bank 0.32 #:gas-bank 0.32
+                             #:base-diff 0.15 #:upg-diff -0.35 #:vis-par -0.30 #:bel-par -0.45
+                             #:home-thr 0.05 #:mid-thr 0.25 #:sim-adv -0.32 #:sim-surv 0.36 #:phase 0.52))]
+          [s-2b-md (evaluate-goal-cortex
+                    (make-gf #:race r #:sat 0.85 #:cap 0.62 #:min-bank 0.32 #:gas-bank 0.38
+                             #:base-diff 0.18 #:upg-diff -0.42 #:vis-par -0.35 #:bel-par -0.52
+                             #:home-thr 0.06 #:mid-thr 0.38 #:sim-adv -0.38 #:sim-surv 0.32 #:phase 0.54))]
+          [s-2b-hi (evaluate-goal-cortex
+                    (make-gf #:race r #:sat 0.90 #:cap 0.76 #:min-bank 0.32 #:gas-bank 0.45
+                             #:base-diff 0.22 #:upg-diff -0.50 #:vis-par -0.45 #:bel-par -0.62
+                             #:home-thr 0.08 #:mid-thr 0.48 #:sim-adv -0.45 #:sim-surv 0.28 #:phase 0.56))])
+      (check-true! (and (> (goal-activations-workers s-macro) 0.60)
+                        (> (goal-activations-expand s-macro) 0.50))
+                   (format "W29 Sit-1 macro-3base (~a): sustains healthy workers & expand" r))
+      (check-true! (and (> (goal-activations-workers s-2b-lo) (goal-activations-workers s-2b-md))
+                        (> (goal-activations-workers s-2b-md) (goal-activations-workers s-2b-hi))
+                        (< (goal-activations-workers s-2b-hi) 0.25)
+                        (< (goal-activations-expand s-2b-hi) 0.28)
+                        (> (goal-activations-army s-2b-hi) 0.84)
+                        (> (goal-activations-tech s-2b-hi) 0.70))
+                   (format "W29 Sit-3 two-base-timing (~a): over-droned deficit suppresses workers/expand & shifts mass to army+tech" r))
+      (when (eq? r 'Zerg)
+        (check-true! (< (goal-larva-worker-fraction s-2b-hi) 0.10)
+                     "W29 Sit-3 Zerg larva fraction < 0.10 when over-droned into 2-base timing")))
+
+    ;; Situation 2 & 6: one-base-pressure-or-cheese -> post-pressure-catchup graduation
+    (let ([s-ch-hi (evaluate-goal-cortex
+                    (make-gf #:race r #:sat 0.92 #:cap 0.28 #:min-bank 0.52 #:gas-bank 0.30
+                             #:open 0.50 #:base-diff -0.54 #:cheese 0.85 #:t2 0.0
+                             #:home-thr 0.55 #:bel-par -0.25 #:phase 0.26))]
+          [s-ch-md (evaluate-goal-cortex
+                    (make-gf #:race r #:sat 0.92 #:cap 0.28 #:min-bank 0.52 #:gas-bank 0.30
+                             #:open 0.35 #:base-diff -0.54 #:cheese 0.35 #:t2 0.0
+                             #:home-thr 0.12 #:bel-par -0.10 #:phase 0.30))]
+          [s-catch (evaluate-goal-cortex
+                    (make-gf #:race r #:sat 0.92 #:cap 0.28 #:min-bank 0.52 #:gas-bank 0.30
+                             #:open 0.22 #:base-diff -0.54 #:cheese 0.0 #:t2 0.0
+                             #:home-thr 0.0 #:bel-par -0.08 #:phase 0.34))])
+      (check-true! (and (> (goal-activations-army s-ch-hi) 0.85)
+                        (< (goal-activations-expand s-ch-hi) 0.25))
+                   (format "W29 Sit-2 one-base-cheese (~a): prioritizes army & suppresses greedy expand" r))
+      (check-true! (and (< (goal-activations-expand s-ch-hi) (goal-activations-expand s-ch-md))
+                        (< (goal-activations-expand s-ch-md) (goal-activations-expand s-catch))
+                        (> (goal-activations-expand s-catch) 0.72)
+                        (> (goal-activations-workers s-catch) 0.75)
+                        (> (goal-activations-tech s-catch) 0.60))
+                   (format "W29 Sit-6 post-pressure-catchup (~a): cheese graduation behind in bases excites expand+workers+tech" r)))
+
+    ;; Situation 4: capital-air-turtle (penalize passive hold, reinforce expand + tech + infra + contest)
+    (let ([s-aa0 (evaluate-goal-cortex
+                  (make-gf #:race r #:sat 0.92 #:cap 0.78 #:min-bank 0.68 #:gas-bank 0.65
+                           #:drain 0.30 #:base-diff -0.35 #:t2 1.0 #:t3 1.0 #:aa-def 0.0 #:army-cap 0.62
+                           #:vis-par 0.05 #:bel-par -0.05 #:home-thr 0.0 #:sim-adv 0.05
+                           #:sim-surv 0.58 #:stale 0.48 #:phase 0.68))]
+          [s-aa1 (evaluate-goal-cortex
+                  (make-gf #:race r #:sat 0.92 #:cap 0.78 #:min-bank 0.68 #:gas-bank 0.65
+                           #:drain 0.30 #:base-diff -0.35 #:t2 1.0 #:t3 1.0 #:aa-def 0.45 #:army-cap 0.62
+                           #:vis-par 0.05 #:bel-par -0.05 #:home-thr 0.0 #:sim-adv 0.05
+                           #:sim-surv 0.58 #:stale 0.48 #:phase 0.68))]
+          [s-aa2 (evaluate-goal-cortex
+                  (make-gf #:race r #:sat 0.92 #:cap 0.78 #:min-bank 0.68 #:gas-bank 0.65
+                           #:drain 0.30 #:base-diff -0.35 #:t2 1.0 #:t3 1.0 #:aa-def 0.85 #:army-cap 0.62
+                           #:vis-par 0.05 #:bel-par -0.05 #:home-thr 0.0 #:sim-adv 0.05
+                           #:sim-surv 0.58 #:stale 0.48 #:phase 0.68))])
+      (check-true! (and (< (goal-activations-tech s-aa0) (goal-activations-tech s-aa2))
+                        (> (goal-activations-tech s-aa2) 0.80)
+                        (> (goal-activations-infra s-aa2) (if (eq? r 'Zerg) 0.60 0.68))
+                        (> (goal-activations-expand s-aa2) 0.68)
+                        (< (goal-activations-hold s-aa2) 0.40)
+                        (> (max (goal-activations-push s-aa2) (goal-activations-sweep s-aa2))
+                           (+ (goal-activations-hold s-aa2) 0.25)))
+                   (format "W29 Sit-4 capital-air-turtle (~a): aa-deficit + bank penalizes hold & reinforces expand+tech+infra+contest" r))
+      (check-true! (>= (goal-activations-tech s-aa1) (goal-activations-tech s-aa0))
+                   (format "W29 Sit-4 capital-air-turtle (~a): monotonic tech excitation on aa-deficit" r)))
+
+    ;; Situation 5: tech-harass-expand (active map vision/sweep + tech + expand)
+    (let ([s-har (evaluate-goal-cortex
+                  (make-gf #:race r #:sat 0.84 #:cap 0.58 #:min-bank 0.55 #:gas-bank 0.55
+                           #:t2 1.0 #:army-cap 0.52 #:vis-par 0.25 #:bel-par 0.22
+                           #:sim-adv 0.22 #:sim-surv 0.68 #:spike 0.75 #:stale 0.72 #:phase 0.48))])
+      (check-true! (and (> (goal-activations-sweep s-har) 0.58)
+                        (> (goal-activations-expand s-har) 0.58)
+                        (> (goal-activations-tech s-har) 0.65))
+                   (format "W29 Sit-5 tech-harass-expand (~a): excites sweep + expand + tech" r))))
+
+  ;; 7c + 8c. Unified Multi-Benchmark & Per-Situation Offline RL Report (`>= 194` live replays)
+  (let* ([rep (compute-unified-rl-benchmark-report #:max-pro-replays 30)]
+         [dc (hash-ref rep 'dataset_counts)]
+         [cs (hash-ref rep 'composite_rl_scores_100)]
+         [sc-cond (hash-ref rep 'situational_curve_conditioning)]
+         [sit-p (hash-ref sc-cond 'prior)]
+         [sit-t (hash-ref sc-cond 'trained)]
+         [pro-sit (hash-ref sc-cond 'pro_corpus_by_situation)]
+         [b1 (hash-ref rep 'benchmark_1_pro_curve_awr)]
+         [b2 (hash-ref rep 'benchmark_2_pro_deep_alignment)]
+         [b3 (hash-ref rep 'benchmark_3_mothman_offline_rl)])
+    (printf "  [RL-SCORER] Composite: prior=~a -> trained=~a/100 | 54-Sit=~a->~a/100 | Mothman(~a reps) Delta_J_vs_prior=~a\n"
+            (hash-ref cs 'prior_only)
+            (hash-ref cs 'trained_w29_situational_rl)
+            (hash-ref sit-p 'situational_alignment_score_100)
+            (hash-ref sit-t 'situational_alignment_score_100)
+            (hash-ref b3 'replays_parsed)
+            (hash-ref b3 'delta_j_rl_trained_vs_prior))
+    (check-true! (= (hash-ref dc 'pro_deep_matchups) 9) "Pro-Deep loads all 9 matchups")
+    (check-true! (< (hash-ref b1 'heldout_awr_bce_trained)
+                    (* 0.90 (hash-ref b1 'heldout_awr_bce_prior)))
+                 "W29 Situational RL reduces held-out Pro-Curve AWR BCE by >= 10% over prior")
+    (check-true! (> (hash-ref (hash-ref b2 'neural_policy_alignment_trained) 'neural_alignment_score_100)
+                    (hash-ref (hash-ref b2 'neural_policy_alignment_prior) 'neural_alignment_score_100))
+                 "W29 Situational RL improves Pro-Deep 9-matchup neural alignment score over prior")
+    (check-true! (and (> (hash-ref sit-t 'situational_alignment_score_100)
+                         (hash-ref sit-p 'situational_alignment_score_100))
+                      (>= (hash-ref sit-t 'situations_passed) 48))
+                 (format "W29 54-probe situational alignment improves over prior (~a -> ~a, ~a/54 passed)"
+                         (hash-ref sit-p 'situational_alignment_score_100)
+                         (hash-ref sit-t 'situational_alignment_score_100)
+                         (hash-ref sit-t 'situations_passed)))
+    (check-true! (= (length (hash-keys pro-sit)) 6)
+                 "Per-situation RL breakdown covers all 6 situations")
+    (check-true! (> (hash-ref cs 'trained_w29_situational_rl) (hash-ref cs 'prior_only))
+                 "W29 Situational RL improves unified 4-benchmark composite [0..100] score over prior")
+    (for ([(k v) (in-hash (hash-ref cs 'by_benchmark_trained_100))])
+      (check-true! (and (>= v 0.0) (<= v 100.0))
+                   (format "Benchmark score ~a bounded in [0, 100] (got ~a)" k v)))
+    (when (> (hash-ref b3 'replays_parsed) 0)
+      (check-true! (>= (hash-ref b3 'replays_parsed) 194)
+                   (format "Parsed >= 194 live redesigned Mothman AI Arena replays across dec04+dec05 (got ~a)"
+                           (hash-ref b3 'replays_parsed)))
+      (check-true! (> (hash-ref b3 'delta_j_rl_trained_vs_prior) 0.0)
+                   (format "Positive Offline RL policy advantage Delta_J_RL vs prior > 0 (got ~a)"
+                           (hash-ref b3 'delta_j_rl_trained_vs_prior)))
+      (check-true! (> (hash-ref b3 'delta_j_rl_trained_vs_behavior) 0.0)
+                   (format "Positive Offline RL policy advantage Delta_J_RL vs live behavior > 0 (got ~a)"
+                           (hash-ref b3 'delta_j_rl_trained_vs_behavior))))))
 
 (unless (null? fail-msgs)
   (error 'goal-cortex-test "~a assertions failed: ~s" (length fail-msgs) (reverse fail-msgs)))

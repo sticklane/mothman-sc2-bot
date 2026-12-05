@@ -924,6 +924,141 @@
     (count (lambda (gb)
              (<= (pt-dist2d bkx bky (hash-ref gb 'x) (hash-ref gb 'y)) 6.5))
            (drop artosis-bldgs 4)))
-  (assert-true! "protoss-artosis-backup-pylon-dual-powers-cluster" (>= repowered-cnt 2)))
+  (assert-true! "protoss-artosis-backup-pylon-dual-powers-cluster" (>= repowered-cnt 2))
+
+  ;; 8e. Wave 29 Home-Territory Wall Invariant (Pylon AIE #5175399/#5175266/#5176694) & Diagonal 0.00t Ramp Wall
+  (define (mk-pylon-aie-grids)
+    (hash 'width 200
+          'height 200
+          'pathing-ref (lambda (x y) (if (and (<= 16 x 188) (<= 16 y 188)) 1 0))
+          'placement-ref (lambda (x y) (if (and (<= 16 x 188) (<= 16 y 188)) 1 0))
+          'height-ref (lambda (_x _y) 128)
+          'creep-ref #f))
+  (define paie-grids (mk-pylon-aie-grids))
+  (for ([spawn-cfg (in-list (list (list 72.5 171.5 96.5 162.5 175.5 76.5 "p1-top-left")
+                                  (list 175.5 76.5 151.5 85.5 72.5 171.5 "p2-bottom-right")))])
+    (define bx (first spawn-cfg))
+    (define by (second spawn-cfg))
+    (define nx (third spawn-cfg))
+    (define ny (fourth spawn-cfg))
+    (define ex (fifth spawn-cfg))
+    (define ey (sixth spawn-cfg))
+    (define lbl (seventh spawn-cfg))
+    ;; Even when natural anchor is corrupted onto enemy natural/main (e.g. sim-nx=ex, sim-ny=ey),
+    ;; sanitize-home-natural-anchor & solve-protoss-matchup-wall MUST stay in own home territory!
+    (define-values (snx sny)
+      (sanitize-home-natural-anchor bx by ex ey ex ey 200.0 200.0 #f))
+    (assert-true! (format "pylon-aie-sanitize-nat-legal-~a" lbl)
+                  (home-wall-point-legal? snx sny bx by ex ey #f))
+    (define pvz-wall-clean
+      (solve-protoss-matchup-wall bx by nx ny 'Zerg #:enemy-x ex #:enemy-y ey #:map-grids paie-grids))
+    (assert-true! (format "pylon-aie-pvz-wall-found-~a" lbl) (hash? pvz-wall-clean))
+    (for ([k (in-list '(pylon slot-1 slot-2 door))])
+      (define pt (hash-ref pvz-wall-clean k))
+      (assert-true! (format "pylon-aie-pvz-wall-~a-home-legal-~a" k lbl)
+                    (and (home-wall-point-legal? (car pt) (cdr pt) bx by ex ey #f)
+                         (<= (pt-dist2d (car pt) (cdr pt) bx by) HOME-WALL-MAX-EUCLID-DIST)
+                         (< (pt-dist2d (car pt) (cdr pt) bx by)
+                            (pt-dist2d (car pt) (cdr pt) ex ey)))))
+    ;; Direct natural-wall Pylon with corrupted sim-nx=ex, sim-ny=ey MUST still anchor at own side!
+    (define-values (wpx wpy)
+      (solve-pro-simcity-layout-placement
+       'pylon 'Protoss nx ny ex ey
+       #:enemy-x ex #:enemy-y ey
+       #:ally-bldgs (list (hasheq 'id 1 'type 'nexus 'x bx 'y by 'build-progress 1.0))
+       #:map-grids paie-grids
+       #:enemy-race 'Zerg
+       #:placement-dir 'natural-wall))
+    (assert-true! (format "pylon-aie-corrupted-sim-nx-still-home-~a" lbl)
+                  (and (real? wpx) (real? wpy)
+                       (home-wall-point-legal? wpx wpy bx by ex ey #f)
+                       (> (pt-dist2d wpx wpy ex ey) 60.0)))
+    ;; Terran & Zerg natural walls also enforce home-wall-point-legal? under corrupted natural anchor
+    (define tvz-nat-w
+      (solve-terran-natural-wall bx by ex ey #:enemy-x ex #:enemy-y ey #:map-grids paie-grids))
+    (assert-true! (format "pylon-aie-tvz-nat-wall-home-legal-~a" lbl)
+                  (and (hash? tvz-nat-w)
+                       (let ([bp (hash-ref tvz-nat-w 'bunker)])
+                         (home-wall-point-legal? (car bp) (cdr bp) bx by ex ey #f))))
+    (define zvz-nat-w
+      (solve-zerg-natural-wall bx by ex ey #:enemy-x ex #:enemy-y ey #:map-grids paie-grids))
+    (assert-true! (format "pylon-aie-zvz-nat-wall-home-legal-~a" lbl)
+                  (and (hash? zvz-nat-w)
+                       (let ([ep (hash-ref zvz-nat-w 'evolution-chamber)])
+                         (home-wall-point-legal? (car ep) (cdr ep) bx by ex ey #f)))))
+
+  ;; Verify ground-bfs <= 48.0t rejects cliff-wrapped candidates that have short Euclidean distance
+  (define (fake-bfs x y [_r 0])
+    (if (and (<= (abs (- x 96.5)) 4.0) (<= (abs (- y 162.5)) 4.0))
+        28.0
+        84.0))
+  (assert-true! "home-wall-bfs-accepts-reachable-natural"
+                (home-wall-point-legal? 96.5 162.5 72.5 171.5 175.5 76.5 fake-bfs))
+  (assert-true! "home-wall-bfs-rejects-unreachable-cliff-pocket"
+                (not (home-wall-point-legal? 105.5 160.5 72.5 171.5 175.5 76.5 fake-bfs)))
+
+  ;; Verify Ley Lines AIE TvP/TvZ ramp geometry gives 0.00t physical edge gap AND <= 2.55t SUnitInitEvent integer gap
+  (define (mk-ley-lines-ramp-grids)
+    (define (in-plat? x y) (and (<= 18 x 39) (<= 44 y 72)))
+    (define (in-ramp? x y) (and (<= 40 x 41) (<= 53 y 56)))
+    (define (in-nat? x y) (and (<= 42 x 74) (<= 40 y 72)))
+    (define (walk? x y) (or (in-plat? x y) (in-ramp? x y) (in-nat? x y)))
+    (define (build? x y) (and (walk? x y) (not (in-ramp? x y))))
+    (hash 'width 168
+          'height 168
+          'pathing-ref (lambda (x y) (if (walk? x y) 1 0))
+          'placement-ref (lambda (x y) (if (build? x y) 1 0))
+          'height-ref (lambda (x y) (cond [(in-plat? x y) 144] [(in-ramp? x y) 136] [else 128]))
+          'creep-ref #f))
+  (define ll-wall (solve-terran-ramp-wall 29.5 58.5 54.5 55.5 #:map-grids (mk-ley-lines-ramp-grids)))
+  (assert-true! "ley-lines-ramp-wall-found" (hash? ll-wall))
+  (define ll-d1 (hash-ref ll-wall 'depot-1))
+  (define ll-d2 (hash-ref ll-wall 'depot-2))
+  (define ll-rx (hash-ref ll-wall 'barracks))
+  (assert-approx! "ley-lines-ramp-wall-max-gap-zero" (hash-ref ll-wall 'max-gap) 0.0 0.01)
+  (assert-approx! "ley-lines-ramp-wall-d1-rax-zero-edge-gap"
+                  (edge-gap (car ll-d1) (cdr ll-d1) 1.0 1.0 (car ll-rx) (cdr ll-rx) 1.5 1.5) 0.0 0.01)
+  (assert-approx! "ley-lines-ramp-wall-d2-rax-zero-edge-gap"
+                  (edge-gap (car ll-d2) (cdr ll-d2) 1.0 1.0 (car ll-rx) (cdr ll-rx) 1.5 1.5) 0.0 0.01)
+  (assert-true! "ley-lines-ramp-wall-d1-rax-exact-2.5t-center-flush"
+                (and (<= (abs (- (max (abs (- (car ll-d1) (car ll-rx)))
+                                      (abs (- (cdr ll-d1) (cdr ll-rx))))
+                                 2.5))
+                         0.01)
+                     (<= (min (abs (- (car ll-d1) (car ll-rx)))
+                              (abs (- (cdr ll-d1) (cdr ll-rx))))
+                         2.51)))
+  (assert-true! "ley-lines-ramp-wall-d2-rax-exact-2.5t-center-flush"
+                (and (<= (abs (- (max (abs (- (car ll-d2) (car ll-rx)))
+                                      (abs (- (cdr ll-d2) (cdr ll-rx))))
+                                 2.5))
+                         0.01)
+                     (<= (min (abs (- (car ll-d2) (car ll-rx)))
+                              (abs (- (cdr ll-d2) (cdr ll-rx))))
+                         2.51)))
+  ;; Also verify 45-deg diagonal cliff/ramp achieves 0.00t edge-to-edge gap on all 3 pairs
+  (define (mk-diag-45-ramp-grids)
+    (define (s x y) (+ x y))
+    (define (in-plat? x y) (and (<= 16 x 64) (<= 16 y 64) (<= (s x y) 78)))
+    (define (in-ramp? x y) (and (<= 16 x 68) (<= 16 y 68) (<= 79 (s x y) 81) (<= (abs (- x y)) 3)))
+    (define (in-nat? x y) (and (<= 16 x 96) (<= 16 y 96) (>= (s x y) 82)))
+    (define (walk? x y) (or (in-plat? x y) (in-ramp? x y) (in-nat? x y)))
+    (define (build? x y) (and (walk? x y) (not (in-ramp? x y))))
+    (hash 'width 128
+          'height 128
+          'pathing-ref (lambda (x y) (if (walk? x y) 1 0))
+          'placement-ref (lambda (x y) (if (build? x y) 1 0))
+          'height-ref (lambda (x y) (cond [(in-plat? x y) 144] [(in-ramp? x y) 136] [else 128]))
+          'creep-ref #f))
+  (define diag-wall (solve-terran-ramp-wall 28.5 28.5 52.5 52.5 #:map-grids (mk-diag-45-ramp-grids)))
+  (assert-true! "diag-45-ramp-wall-found" (hash? diag-wall))
+  (assert-approx! "diag-45-ramp-wall-zero-max-gap" (hash-ref diag-wall 'max-gap) 0.0 0.01)
+  (define dg-d1 (hash-ref diag-wall 'depot-1))
+  (define dg-d2 (hash-ref diag-wall 'depot-2))
+  (define dg-rx (hash-ref diag-wall 'barracks))
+  (assert-approx! "diag-45-ramp-wall-d1-rax-zero-edge-gap"
+                  (edge-gap (car dg-d1) (cdr dg-d1) 1.0 1.0 (car dg-rx) (cdr dg-rx) 1.5 1.5) 0.0 0.01)
+  (assert-approx! "diag-45-ramp-wall-d2-rax-zero-edge-gap"
+                  (edge-gap (car dg-d2) (cdr dg-d2) 1.0 1.0 (car dg-rx) (cdr dg-rx) 1.5 1.5) 0.0 0.01))
 
 (printf "\nALL ~a WIRE SCHEMA & PLACEMENT CONTRACT CHECKS PASSED!\n" total-checks)

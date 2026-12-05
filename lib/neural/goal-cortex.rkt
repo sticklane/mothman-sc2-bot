@@ -143,6 +143,7 @@
          #:enemy-upgrade-advantage [enemy-upgrade-advantage #f]
          #:upg-diff-norm [upg-diff-norm #f]
          #:enemy-air-share [enemy-air-share 0.0]
+         #:enemy-capital-air-count [enemy-capital-air-count #f]
          #:ally-aa-share [ally-aa-share 0.0]
          #:requires-anti-air? [requires-anti-air? #f]
          #:aa-deficit [aa-deficit #f]
@@ -244,8 +245,12 @@
       [(and (real? our-upgrade-count) (real? enemy-upgrade-count))
        (flclamp (fltanh-safe (fl/ (fl- (->fl our-upgrade-count) (->fl enemy-upgrade-count)) 2.0)) -1.0 1.0)]
       [else 0.0]))
+  (define cap-air-floor
+    (if (and (real? enemy-capital-air-count) (fl>= (->fl enemy-capital-air-count) 1.0)) ; pro-data: >= 1 capital air unit observed
+        (flclamp (fl+ 0.38 (fl* 0.08 (->fl enemy-capital-air-count))) 0.38 0.92) ; pro-data: capital-air share floor
+        0.0))
   (define eff-en-air
-    (let ([raw-sh (flclamp (->fl enemy-air-share) 0.0 1.0)])
+    (let ([raw-sh (flmax cap-air-floor (flclamp (->fl enemy-air-share) 0.0 1.0))])
       (if (and requires-anti-air? (fl< raw-sh 0.35))
           0.35 ; pro-data: scouted enemy air tech minimum air-share prior
           raw-sh)))

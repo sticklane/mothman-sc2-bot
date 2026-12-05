@@ -362,7 +362,61 @@
           (format "L66-WS(9): Sec 5 idle MULE picks nearby safe mineral patch & honors 24f cd (dm1=~a dm2=~a)" dm1 dm2)))
 
 ;; =============================================================================
-;; 7. Steady-State CPU Performance Benchmark (< 0.15 ms/step)
+;; 7. Wave 29 FP-4a Universal Mineral-Gather Legality Filter (#5175266 / #5175701)
+;; =============================================================================
+(let ()
+  (define own-ready (mk-b 1 32.0 32.0 #:type 'hatchery #:ready? #t #:flying? #f #:asgn 16 #:ideal 16 #:patches '(501)))
+  (define own-unready (mk-b 2 97.0 77.0 #:type 'hatchery #:ready? #f #:flying? #f #:asgn 0 #:ideal 16))
+  (define own-flying (mk-b 3 39.0 147.0 #:type 'command-center-flying #:ready? #t #:flying? #t #:asgn 0 #:ideal 0))
+  (define m-legal (mk-m 501 26.0 32.0 #:mins 1200 #:owner 1))
+  (define m-edge-ok (mk-m 502 46.4 32.0 #:mins 1200 #:owner 1)) ; 14.4t <= 14.5t
+  (define m-too-far (mk-m 503 46.7 32.0 #:mins 1200 #:owner #f)) ; 14.7t > 14.5t
+  (define m-depleted (mk-m 504 26.0 32.0 #:mins 0 #:owner 1))
+  (define m-enemy-exp1 (mk-m 601 97.0 71.5 #:mins 1500 #:owner #f)) ; #5175266 enemy base patch
+  (define m-enemy-exp2 (mk-m 602 33.0 148.5 #:mins 1500 #:owner #f)) ; #5175701 enemy base patch
+
+  (check! (and (= SC2-LEGAL-MINERAL-OWN-TH-MAX-DIST 14.5)
+               (= SC2-LEGAL-MINERAL-ENEMY-TH-MIN-DIST 19.0)
+               (mineral-legal-for-gather? m-legal (list own-ready) '((97.0 . 77.0)))
+               (mineral-legal-for-gather? m-edge-ok (list own-ready) '())
+               (not (mineral-legal-for-gather? m-too-far (list own-ready) '()))
+               (not (mineral-legal-for-gather? m-depleted (list own-ready) '()))
+               (not (mineral-legal-for-gather? m-legal '() '()))
+               (not (mineral-legal-for-gather? m-enemy-exp1 (list own-ready own-unready) '()))
+               (not (mineral-legal-for-gather? m-enemy-exp2 (list own-ready own-flying) '()))
+               ;; Even if an owned ready base sits at 14.0t, an enemy TH at 18.5t (<= 19.0t) blocks gather!
+               (not (mineral-legal-for-gather? m-edge-ok (list own-ready) '((64.9 . 32.0)))))
+          "W29-FP4a(1): mineral-legal-for-gather? enforces <=14.5t owned ready non-flying TH and >19.0t enemy TH")
+
+  ;; Replay #5175266 / #5175701 exact scenario: all owned bases mined out (mins = 0),
+  ;; 16 workers idle/oversaturated + 1 idle MULE, while distant fogged enemy expansion patches have 1500M!
+  (define st-mo (make-worker-sat-state))
+  (define b-home-mo (mk-b 10 32.0 32.0 #:type 'command-center #:ready? #t #:asgn 16 #:ideal 0 #:patches '(504)))
+  (define ws-mo
+    (append (for/list ([i (in-range 8)]) (mk-w (+ 800 i) 30.0 (+ 30.0 (* 0.3 i)) #:type 'scv #:ab 0 #:tgt 0))
+            (for/list ([i (in-range 8)]) (mk-w (+ 820 i) 29.0 (+ 30.0 (* 0.3 i)) #:type 'scv #:ab 295 #:tgt 504))))
+  (define mule-mo (list (sat-mule-info 899 31.0 32.0 #t)))
+  (define ds-mo
+    (evaluate-worker-saturation-policy!
+     st-mo #:loop 16400 #:race 'Terran #:minerals 120 #:gas 80
+     #:workers ws-mo
+     #:bases (list b-home-mo own-unready own-flying)
+     #:gas-buildings '()
+     #:minerals-fields (list m-depleted m-too-far m-enemy-exp1 m-enemy-exp2)
+     #:mules mule-mo
+     #:closed-loop? #t
+     #:enemy-base-coords '((97.0 . 77.0) (39.0 . 147.0))))
+  ;; Also verify coming-online owned Natural (bp >= 0.85 -> non-empty patches, threat=#f) pre-splits legally!
+  (define own-coming-online
+    (mk-b 4 62.0 32.0 #:type 'command-center #:ready? #f #:flying? #f #:asgn 0 #:ideal 16 #:patches '(505)))
+  (define m-nat-pre (mk-m 505 68.0 32.0 #:mins 1500 #:owner 4))
+  (check! (and (null? (gather-dirs ds-mo))
+               (null? (rally-dirs ds-mo))
+               (mineral-legal-for-gather? m-nat-pre (list own-ready own-coming-online) '((97.0 . 77.0))))
+          (format "W29-FP4a(2): Zero HARVEST_GATHER or RALLY_WORKERS when owned bases mine out while allowing coming-online pre-split (ds=~a)" ds-mo)))
+
+;; =============================================================================
+;; 8. Steady-State CPU Performance Benchmark (< 0.15 ms/step)
 ;; =============================================================================
 (let ()
   (define st (make-worker-sat-state))

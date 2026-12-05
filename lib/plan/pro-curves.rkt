@@ -42,7 +42,29 @@
          pro-desired-upgrade-bays
          (struct-out pro-curve-checkpoint)
          pro-benchmark-at
-         pro-target-geysers-at)
+         pro-target-geysers-at
+         ;; 6-Situation Empirical Unit, Building, Safety-Ratio & Clade Curves
+         PRO-SITUATION-IDS
+         PRO-SITUATION-GRID-STEP-SEC
+         PRO-SITUATION-GRID-MAX-SEC
+         PRO-SITUATION-KNOTS
+         PRO-SITUATIONAL-CURVES
+         (struct-out pro-situational-curve)
+         resolve-pro-situation-sym
+         lookup-pro-situational-curve
+         pro-situational-prior-weights
+         pro-situational-metric-at
+         pro-situational-metric-band-at
+         pro-situational-blended-target
+         pro-situational-blended-band
+         infer-pro-situation-posterior
+         pro-situational-target-workers-at
+         pro-situational-target-bases-at
+         pro-situational-army-per-worker-at
+         pro-situational-target-army-val-at
+         pro-situational-upgrade-bays-at
+         pro-situational-facility-shares-at
+         pro-situational-clade-priors-at)
 
 (define (frame->sec frame)
   (/ (max 0.0 (exact->inexact frame)) SC2-FRAMES-PER-SEC))
@@ -321,3 +343,181 @@
   (define tav (pro-target-army-value-at race enemy-race fr #:scenario scenario))
   (define tupg (pro-scenario-metric-at mu eff-sc 'tech-upgrades s))
   (pro-curve-checkpoint s tw tb-start tb-rdy tg tas tav tupg 0.020)) ; governor-param: < 2.0% supply block target
+
+;; -----------------------------------------------------------------------------
+;; 6-Situation O(1) Posterior & Per-Situation Curve Helpers
+;; -----------------------------------------------------------------------------
+
+(define (resolve-frame-or-sec frame sec-override)
+  (if (real? sec-override)
+      (max 0.0 (exact->inexact sec-override))
+      (frame->sec frame)))
+
+(define (infer-pro-situation-posterior
+         race
+         enemy-race
+         frame
+         #:sec [sec #f]
+         #:our-bases [our-bases 1]
+         #:enemy-bases [enemy-bases 1]
+         #:workers [workers 16.0]
+         #:ally-army-val [ally-army-val 0.0]
+         #:believed-enemy-val [believed-enemy-val 0.0]
+         #:enemy-air-share [enemy-air-share 0.0]
+         #:enemy-capital-air-count [enemy-capital-air-count 0]
+         #:enemy-upgrade-advantage [enemy-upgrade-advantage 0.0]
+         #:cheese-window-rem [cheese-window-rem 0.0]
+         #:post-cheese-handoff? [post-cheese-handoff? #f]
+         #:imminent-home-threat [imminent-home-threat 0.0]
+         #:early-combat-loss-val [early-combat-loss-val 0.0]
+         #:has-harass-tech? [has-harass-tech? #f]
+         #:owm-scenario-weights [owm-scenario-weights #f])
+  (define eff-sec (resolve-frame-or-sec frame sec))
+  (infer-pro-situation-posterior-sec
+   race enemy-race eff-sec
+   #:our-bases our-bases
+   #:enemy-bases enemy-bases
+   #:workers workers
+   #:ally-army-val ally-army-val
+   #:believed-enemy-val believed-enemy-val
+   #:enemy-air-share enemy-air-share
+   #:enemy-capital-air-count enemy-capital-air-count
+   #:enemy-upgrade-advantage enemy-upgrade-advantage
+   #:cheese-window-rem cheese-window-rem
+   #:post-cheese-handoff? post-cheese-handoff?
+   #:imminent-home-threat imminent-home-threat
+   #:early-combat-loss-val early-combat-loss-val
+   #:has-harass-tech? has-harass-tech?
+   #:owm-scenario-weights owm-scenario-weights))
+
+(define (situational-query-metric race enemy-race eff-sec metric situation situation-weights quantile)
+  (define mu (pro-matchup-key race enemy-race))
+  (cond
+    [(or (symbol? situation) (string? situation))
+     (pro-situational-metric-at mu situation metric eff-sec #:quantile quantile)]
+    [(and (list? situation-weights) (pair? situation-weights))
+     (pro-situational-blended-target mu situation-weights metric eff-sec #:quantile quantile)]
+    [else
+     (pro-situational-metric-at mu 'macro-3base metric eff-sec #:quantile quantile)]))
+
+(define (pro-situational-target-workers-at
+         race
+         enemy-race
+         frame
+         #:sec [sec #f]
+         #:situation [situation #f]
+         #:situation-weights [situation-weights #f]
+         #:quantile [quantile 'p50])
+  (define eff-sec (resolve-frame-or-sec frame sec))
+  (situational-query-metric race enemy-race eff-sec 'workers situation situation-weights quantile))
+
+(define (pro-situational-target-bases-at
+         race
+         enemy-race
+         frame
+         #:sec [sec #f]
+         #:situation [situation #f]
+         #:situation-weights [situation-weights #f]
+         #:quantile [quantile 'p50])
+  (define eff-sec (resolve-frame-or-sec frame sec))
+  (situational-query-metric race enemy-race eff-sec 'bases situation situation-weights quantile))
+
+(define (pro-situational-army-per-worker-at
+         race
+         enemy-race
+         frame
+         #:sec [sec #f]
+         #:situation [situation #f]
+         #:situation-weights [situation-weights #f]
+         #:quantile [quantile 'p50])
+  (define eff-sec (resolve-frame-or-sec frame sec))
+  (situational-query-metric race enemy-race eff-sec 'army-per-worker situation situation-weights quantile))
+
+(define (pro-situational-target-army-val-at
+         race
+         enemy-race
+         frame
+         #:sec [sec #f]
+         #:situation [situation #f]
+         #:situation-weights [situation-weights #f]
+         #:workers [workers #f]
+         #:quantile [quantile 'p50])
+  (define eff-sec (resolve-frame-or-sec frame sec))
+  (define curve-av
+    (situational-query-metric race enemy-race eff-sec 'army-value situation situation-weights quantile))
+  (if (real? workers)
+      (let ([apw (situational-query-metric race enemy-race eff-sec 'army-per-worker situation situation-weights quantile)])
+        (max curve-av (* (max 0.0 (exact->inexact workers)) apw)))
+      curve-av))
+
+(define (pro-situational-upgrade-bays-at
+         race
+         enemy-race
+         frame
+         #:sec [sec #f]
+         #:situation [situation #f]
+         #:situation-weights [situation-weights #f]
+         #:quantile [quantile 'p50])
+  (define eff-sec (resolve-frame-or-sec frame sec))
+  (situational-query-metric race enemy-race eff-sec 'upgrade-bays situation situation-weights quantile))
+
+;; O(1) per-family building counts & normalized facility shares:
+;;   - Protoss: gateway / robo / stargate (+ upgrade-bays)
+;;   - Terran:  barracks / factory / starport (+ upgrade-bays)
+;;   - Zerg:    hatchery / tech-den / spire (+ upgrade-bays)
+(define (pro-situational-facility-shares-at
+         race
+         enemy-race
+         frame
+         #:sec [sec #f]
+         #:situation [situation #f]
+         #:situation-weights [situation-weights #f]
+         #:quantile [quantile 'p50])
+  (define eff-sec (resolve-frame-or-sec frame sec))
+  (define c1 (max 0.05 (situational-query-metric race enemy-race eff-sec 'fac-primary situation situation-weights quantile))) ; governor-param: 0.05 smoothing floor
+  (define c2 (max 0.0  (situational-query-metric race enemy-race eff-sec 'fac-secondary situation situation-weights quantile)))
+  (define c3 (max 0.0  (situational-query-metric race enemy-race eff-sec 'fac-air situation situation-weights quantile)))
+  (define ub (max 0.0  (situational-query-metric race enemy-race eff-sec 'upgrade-bays situation situation-weights quantile)))
+  (define tot (max 1e-6 (+ c1 c2 c3))) ; physics: positive facility denominator
+  (define s1 (/ c1 tot))
+  (define s2 (/ c2 tot))
+  (define s3 (/ c3 tot))
+  (case race
+    [(Protoss protoss P)
+     (hasheq 'gateway s1 'robo s2 'stargate s3
+             'primary-share s1 'secondary-share s2 'air-share s3
+             'gateway-count c1 'robo-count c2 'stargate-count c3
+             'upgrade-bays ub)]
+    [(Zerg zerg Z)
+     (hasheq 'hatchery s1 'tech-den s2 'spire s3
+             'primary-share s1 'secondary-share s2 'air-share s3
+             'hatchery-count c1 'tech-den-count c2 'spire-count c3
+             'upgrade-bays ub)]
+    [else
+     (hasheq 'barracks s1 'factory s2 'starport s3
+             'primary-share s1 'secondary-share s2 'air-share s3
+             'barracks-count c1 'factory-count c2 'starport-count c3
+             'upgrade-bays ub)]))
+
+;; O(1) normalized unit-clade share priors summing to 1.0 across:
+;;   core-frontline, splash-siege, anti-capital-air, caster-support, mobile-harass
+(define (pro-situational-clade-priors-at
+         race
+         enemy-race
+         frame
+         #:sec [sec #f]
+         #:situation [situation #f]
+         #:situation-weights [situation-weights #f]
+         #:quantile [quantile 'p50])
+  (define eff-sec (resolve-frame-or-sec frame sec))
+  (define v-core (max 0.005 (situational-query-metric race enemy-race eff-sec 'core-frontline situation situation-weights quantile))) ; governor-param: 0.5% simplex floor
+  (define v-sieg (max 0.005 (situational-query-metric race enemy-race eff-sec 'splash-siege situation situation-weights quantile)))
+  (define v-aa   (max 0.005 (situational-query-metric race enemy-race eff-sec 'anti-capital-air situation situation-weights quantile)))
+  (define v-cast (max 0.005 (situational-query-metric race enemy-race eff-sec 'caster-support situation situation-weights quantile)))
+  (define v-har  (max 0.005 (situational-query-metric race enemy-race eff-sec 'mobile-harass situation situation-weights quantile)))
+  (define tot (max 1e-6 (+ v-core v-sieg v-aa v-cast v-har))) ; physics: simplex normalization
+  (hasheq 'core-frontline   (/ v-core tot)
+          'splash-siege     (/ v-sieg tot)
+          'anti-capital-air (/ v-aa tot)
+          'caster-support   (/ v-cast tot)
+          'mobile-harass    (/ v-har tot)))

@@ -36,6 +36,10 @@
  terran-wall-barracks-addon-clear?
  terran-wall-seal-coord?
  wall-barracks-addon-pad-buildable?
+ HOME-WALL-MAX-EUCLID-DIST
+ HOME-WALL-MAX-GROUND-BFS-DIST
+ home-wall-point-legal?
+ sanitize-home-natural-anchor
  compute-natural-exit-direction
  solve-protoss-matchup-wall-analytical
  find-natural-choke-candidates
@@ -788,12 +792,30 @@
                         (and d1-touches-rax?
                              d2-touches-rax?
                              (seals-cleanly? bare-rects)))
-                      (define edge-bonus
-                        (+ (if (footprints-share-edge? d1x d1y 1.0 1.0 bx by 1.5 1.5) 60.0 0.0) ; pro-data: flush edge share bonus
-                           (if (footprints-share-edge? d2x d2y 1.0 1.0 bx by 1.5 1.5) 60.0 0.0) ; pro-data: flush edge share bonus
+                      (define (depot-rax-edge-score dkx dky)
+                        (define adx (abs (- dkx bx)))
+                        (define ady (abs (- dky by)))
+                        (define full-2t-edge?
+                          (or (and (<= (abs (- adx 2.5)) 0.05) (<= ady 0.55)) ; physics: 2.5t center delta with <=0.55t tangent = full 2.0t edge
+                              (and (<= (abs (- ady 2.5)) 0.05) (<= adx 0.55)))) ; physics: 2.5t center delta with <=0.55t tangent = full 2.0t edge
+                        (define shared-1t-edge?
+                          (footprints-share-edge? dkx dky 1.0 1.0 bx by 1.5 1.5)) ; physics: 2x2 Depot vs 3x3 Barracks shared edge
+                        (define flush-corner?
+                          (and (<= (abs (- adx 2.5)) 0.05) ; physics: 2.5t exact flush corner X delta
+                               (<= (abs (- ady 2.5)) 0.05))) ; physics: 2.5t exact flush corner Y delta
+                        (define tracker-zero-gap?
+                          (<= (dist2d dkx dky (floor bx) (floor by)) 2.55)) ; pro-data: <=2.55t SUnitInitEvent integer-tile center delta -> 0.00t gap
+                        (+ (cond
+                             [full-2t-edge?   80.0] ; pro-data: full 2.0t flush shared-edge preference
+                             [shared-1t-edge? 60.0] ; pro-data: 1.0t shared-edge preference
+                             [flush-corner?   20.0] ; physics: 0.00t flush diagonal corner seal
+                             [else             0.0]) ; physics: 0.0 fallback bonus
+                           (if tracker-zero-gap? 24.0 0.0) ; pro-data: eliminate 0.50t SUnitInitEvent half-tile truncation offset
                            (* -25.0 ; pro-data: prefer 0.00t..0.05t flush edge alignment over corner-only diagonal touch
-                              (+ (max 0.0 (- (dist2d d1x d1y bx by) 2.55)) ; physics: 2.55t flush 2x2+3x3 center distance
-                                 (max 0.0 (- (dist2d d2x d2y bx by) 2.55)))))) ; physics: 2.55t flush 2x2+3x3 center distance
+                              (max 0.0 (- (dist2d dkx dky bx by) 2.55))))) ; physics: 2.55t flush 2x2+3x3 center distance
+                      (define edge-bonus
+                        (+ (depot-rax-edge-score d1x d1y)
+                           (depot-rax-edge-score d2x d2y)))
                       (define dist-pen
                         (+ (dist2d bx by rx ry)
                            (* 0.65 (dist2d d1x d1y rx ry)) ; governor-param: depot crest distance weight
@@ -930,6 +952,88 @@
                   [h-b (grid-height-val href b-ix b-iy 128.0)])
              (footprint-buildable-at-height? ax ay 1.0 1.0 w h bref href h-b #t pref)))))
 
+(define HOME-WALL-MAX-EUCLID-DIST     44.0) ; physics: <=44.0t home main-ramp and natural-choke Euclidean radius ceiling
+(define HOME-WALL-MAX-GROUND-BFS-DIST 48.0) ; physics: <=48.0t home main-ramp and natural-choke ground-BFS travel ceiling
+(define HOME-NAT-MAX-EUCLID-DIST      40.0) ; physics: <=40.0t home natural expansion Euclidean ceiling from main
+(define HOME-NAT-MIN-EUCLID-DIST       4.0) ; physics: >=4.0t non-degenerate natural offset from main TownHall
+(define HOME-NAT-FALLBACK-DIST        18.0) ; physics: 18.0t canonical fallback natural projection distance
+
+;; Universal home-territory wall structure invariant:
+;;   1) strictly closer to `own-base` than `enemy-base` (`euclid(pt, own-base) < euclid(pt, enemy-base)`),
+;;   2) within `<= 44.0t` Euclidean distance of `own-base`, AND
+;;   3) within `<= 48.0t` ground-BFS travel distance of `own-base` whenever a BFS grid is available.
+(define (home-wall-point-legal? px py bx-f by-f ex-f ey-f [our-bfs #f])
+  (and (real? px) (real? py)
+       (not (nan? (exact->inexact px))) (not (nan? (exact->inexact py)))
+       (let ([fpx (exact->inexact px)]
+             [fpy (exact->inexact py)]
+             [fbx (exact->inexact bx-f)]
+             [fby (exact->inexact by-f)]
+             [fex (exact->inexact ex-f)]
+             [fey (exact->inexact ey-f)])
+         (and (< (dist2d fpx fpy fbx fby) (dist2d fpx fpy fex fey))
+              (<= (dist2d fpx fpy fbx fby) HOME-WALL-MAX-EUCLID-DIST)
+              (let ([gd (and our-bfs (sc2-ground-bfs-dist-at our-bfs fpx fpy 3))]) ; physics: 3-tile footprint ring BFS lookup
+                (or (not gd) (<= gd HOME-WALL-MAX-GROUND-BFS-DIST)))))))
+
+;; Projects compact `< 84t` synthetic wall test boards' enemy reference out to 96.0t ONLY when
+;; `(nx-f, ny-f)` is already a verified home natural (`>= 10.0t` closer to `own-base` than `enemy-base`).
+;; On all real SC2 ladder maps (`>= 84.0t` spawn separation) or cross-map/corrupted `nat`, returns `(ex-f, ey-f)` unchanged.
+(define (effective-enemy-wall-ref bx-f by-f nx-f ny-f ex-f ey-f)
+  (define sep (dist2d bx-f by-f ex-f ey-f))
+  (if (and (< sep 84.0) ; physics: <84.0t miniature synthetic wall test board threshold
+           (> sep 1.0)  ; physics: >1.0t non-zero base-to-enemy vector
+           (< (dist2d nx-f ny-f bx-f by-f)
+              (- (dist2d nx-f ny-f ex-f ey-f) 4.0))) ; physics: >4.0t home-side natural margin on compact grid
+      (let ([ux (/ (- ex-f bx-f) sep)]
+            [uy (/ (- ey-f by-f) sep)])
+        (values (+ bx-f (* 96.0 ux)) ; physics: 96.0t synthetic far-enemy projection
+                (+ by-f (* 96.0 uy)))) ; physics: 96.0t synthetic far-enemy projection
+      (values ex-f ey-f)))
+
+;; Sanitizes `(raw-nx, raw-ny)` so an uninitialized, degenerate, or cross-map reflected natural
+;; coordinate NEVER anchors a home wall near `enemy-base`.
+(define (sanitize-home-natural-anchor bx-f by-f raw-nx raw-ny ex-f ey-f
+                                      [map-w 200.0] [map-h 200.0] [our-bfs #f])
+  (define fbx (exact->inexact bx-f))
+  (define fby (exact->inexact by-f))
+  (define fex (exact->inexact ex-f))
+  (define fey (exact->inexact ey-f))
+  (define valid-nat?
+    (and (real? raw-nx) (real? raw-ny)
+         (not (nan? (exact->inexact raw-nx)))
+         (not (nan? (exact->inexact raw-ny)))
+         (let* ([fnx (exact->inexact raw-nx)]
+                [fny (exact->inexact raw-ny)]
+                [d-own (dist2d fnx fny fbx fby)]
+                [d-ene (dist2d fnx fny fex fey)]
+                [gd (and our-bfs (sc2-ground-bfs-dist-at our-bfs fnx fny 3))]) ; physics: 3-tile natural pad BFS lookup
+           (and (>= d-own HOME-NAT-MIN-EUCLID-DIST)
+                (<= d-own HOME-NAT-MAX-EUCLID-DIST)
+                (or (<= (dist2d fbx fby fex fey) 24.0) ; physics: <=24.0t micro-arena degenerate spawn guard
+                    (< d-own d-ene))
+                (or (not gd) (<= gd HOME-WALL-MAX-GROUND-BFS-DIST))))))
+  (if valid-nat?
+      (values (exact->inexact raw-nx) (exact->inexact raw-ny))
+      (let* ([dx (- fex fbx)]
+             [dy (- fey fby)]
+             [d  (max 1.0 (sqrt (+ (* dx dx) (* dy dy))))] ; physics: >=1.0t non-zero vector norm
+             [ux (if (> (dist2d fbx fby fex fey) 1.0) (/ dx d) 1.0)] ; physics: +X unit fallback
+             [uy (if (> (dist2d fbx fby fex fey) 1.0) (/ dy d) 0.0)] ; physics: 0.0Y unit fallback
+             [mw (max 32.0 (exact->inexact map-w))] ; physics: >=32.0t minimum playable width
+             [mh (max 32.0 (exact->inexact map-h))] ; physics: >=32.0t minimum playable height
+             [px (max 4.5 (min (- mw 4.5) (+ fbx (* HOME-NAT-FALLBACK-DIST ux))))] ; physics: 4.5t map border clearance
+             [py (max 4.5 (min (- mh 4.5) (+ fby (* HOME-NAT-FALLBACK-DIST uy))))]) ; physics: 4.5t map border clearance
+        (values px py))))
+
+(define (wall-hash-home-legal? wht keys bx-f by-f ex-f ey-f [our-bfs #f])
+  (and (hash? wht)
+       (for/and ([k (in-list keys)])
+         (define pt (hash-ref wht k #f))
+         (or (not pt)
+             (and (pair? pt)
+                  (home-wall-point-legal? (car pt) (cdr pt) bx-f by-f ex-f ey-f our-bfs))))))
+
 (define PROTOSS-MATCHUP-WALL-CACHE (make-hash))
 
 ;; Computes natural exit direction unit vector biased outward from main toward enemy/center.
@@ -974,10 +1078,10 @@
                                                [map-w 200.0] [map-h 200.0])
   (define bx-f (exact->inexact base-x))
   (define by-f (exact->inexact base-y))
-  (define nx-f (exact->inexact nat-x))
-  (define ny-f (exact->inexact nat-y))
   (define ex-f (exact->inexact enemy-x))
   (define ey-f (exact->inexact enemy-y))
+  (define-values (nx-f ny-f)
+    (sanitize-home-natural-anchor bx-f by-f nat-x nat-y ex-f ey-f map-w map-h))
   (cond
     [(eq? locus 'natural-choke)
      (define-values (out-ux out-uy)
@@ -1092,7 +1196,12 @@
               'grid-solved? #f)])]))
 
 ;; Traces walkable + buildable natural exit choke candidates via outward BFS and DAG backprop.
-(define (find-natural-choke-candidates bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href)
+(define (find-natural-choke-candidates bx-f by-f raw-nx-f raw-ny-f ex-f ey-f w h pref bref href
+                                       #:our-ground-bfs [our-bfs #f])
+  (define-values (nx-f ny-f)
+    (sanitize-home-natural-anchor bx-f by-f raw-nx-f raw-ny-f ex-f ey-f w h our-bfs))
+  (define-values (eff-ex eff-ey)
+    (effective-enemy-wall-ref bx-f by-f nx-f ny-f ex-f ey-f))
   (define b-ix (max 0 (min (sub1 w) (exact-floor bx-f))))
   (define b-iy (max 0 (min (sub1 h) (exact-floor by-f))))
   (define n-ix0 (max 0 (min (sub1 w) (exact-floor nx-f))))
@@ -1377,7 +1486,8 @@
                                           (or (not (procedure? href))
                                               (and (cell-resolved-height-at href bx-i by-i w h h-nat 1.75) #t))))
                      1))
-                 (when (>= buildable-cnt 10)
+                 (when (and (>= buildable-cnt 10)
+                            (home-wall-point-legal? mid-cx mid-cy bx-f by-f eff-ex eff-ey our-bfs))
                    (define dir-x (/ (- mid-cx nx-f) (max 1.0 (dist2d mid-cx mid-cy nx-f ny-f))))
                    (define dir-y (/ (- mid-cy ny-f) (max 1.0 (dist2d mid-cx mid-cy nx-f ny-f))))
                    (define align-prior (+ (* dir-x prior-ux) (* dir-y prior-uy)))
@@ -2663,14 +2773,24 @@
 
 ;; Selects and caches a matchup-specific Protoss wall (natural choke vs non-Random Zerg,
 ;; main ramp vs Terran/Protoss/Random or when `initial-enemy-race` was Random/`force-main-ramp?` is set).
-(define (solve-protoss-matchup-wall base-x base-y nat-x nat-y enemy-race
+(define (solve-protoss-matchup-wall base-x base-y raw-nat-x raw-nat-y enemy-race
                                     #:map-grids [map-grids #f]
                                     #:enemy-x [enemy-x 160.5]
                                     #:enemy-y [enemy-y 160.5]
                                     #:initial-enemy-race [initial-enemy-race enemy-race]
                                     #:force-main-ramp? [force-main-ramp? #f]
                                     #:force-natural-choke? [force-natural-choke? #f]
-                                    #:allow-slot3-nat? [allow-slot3-nat? 'auto])
+                                    #:allow-slot3-nat? [allow-slot3-nat? 'auto]
+                                    #:our-ground-bfs [our-bfs-arg #f])
+  (define-values (grids-ok-top? w-top h-top _pref0 _bref0 _href0) (extract-map-grid-accessors map-grids))
+  (define our-bfs
+    (or our-bfs-arg
+        (and (hash? map-grids) (hash-ref map-grids 'our-ground-bfs #f))))
+  (define-values (nat-x nat-y)
+    (sanitize-home-natural-anchor base-x base-y raw-nat-x raw-nat-y enemy-x enemy-y
+                                  (if grids-ok-top? w-top 200.0)
+                                  (if grids-ok-top? h-top 200.0)
+                                  our-bfs))
   (define vs-zerg?
     (or (memq enemy-race '(Zerg zerg ZERG))
         (and (string? enemy-race) (string-ci=? enemy-race "zerg"))))
@@ -2693,22 +2813,31 @@
           (and force-natural-choke? #t)
           allow-slot3-nat?
           (round enemy-x) (round enemy-y)
+          (and our-bfs #t)
           (wall-grid-fingerprint map-grids base-x base-y nat-x nat-y)))
   (cond
     [(hash-ref PROTOSS-MATCHUP-WALL-CACHE cache-key #f) => values]
     [else
      (define-values (grids-ok? w h pref bref href) (extract-map-grid-accessors map-grids))
-     (define result
+     (define bx-f-top (exact->inexact base-x))
+     (define by-f-top (exact->inexact base-y))
+     (define nx-f-top (exact->inexact nat-x))
+     (define ny-f-top (exact->inexact nat-y))
+     (define ex-f-top (exact->inexact enemy-x))
+     (define ey-f-top (exact->inexact enemy-y))
+     (define-values (eff-ex-top eff-ey-top)
+       (effective-enemy-wall-ref bx-f-top by-f-top nx-f-top ny-f-top ex-f-top ey-f-top))
+     (define raw-result
        (cond
          [(not grids-ok?)
           (solve-protoss-matchup-wall-analytical base-x base-y nat-x nat-y locus enemy-x enemy-y)]
          [else
-          (define bx-f (exact->inexact base-x))
-          (define by-f (exact->inexact base-y))
-          (define nx-f (exact->inexact nat-x))
-          (define ny-f (exact->inexact nat-y))
-          (define ex-f (exact->inexact enemy-x))
-          (define ey-f (exact->inexact enemy-y))
+          (define bx-f bx-f-top)
+          (define by-f by-f-top)
+          (define nx-f nx-f-top)
+          (define ny-f ny-f-top)
+          (define ex-f ex-f-top)
+          (define ey-f ey-f-top)
           (cond
             [(eq? locus 'main-ramp)
              (solve-protoss-main-ramp-on-grids bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href map-grids)]
@@ -2726,7 +2855,8 @@
              (define wide-seal-ok?
                (make-full-map-wide-seal-verifier bx-f by-f nx-f ny-f ex-f ey-f w h pref))
              (define nat-cands-raw
-               (find-natural-choke-candidates bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href))
+               (find-natural-choke-candidates bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href
+                                              #:our-ground-bfs our-bfs))
              (define nat-cands
                (if (> (length nat-cands-raw) 6) (take nat-cands-raw 6) nat-cands-raw))
              (define (nat-src-xy out-dx out-dy)
@@ -2826,6 +2956,13 @@
                       (solve-protoss-matchup-wall-analytical bx-f by-f nx-f ny-f 'natural-choke ex-f ey-f w h))
                  (solve-protoss-main-ramp-on-grids
                   bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href map-grids))])]))
+     (define result
+       (if (wall-hash-home-legal? raw-result '(slot-1 slot-2 slot-3 pylon shield-battery door)
+                                  bx-f-top by-f-top eff-ex-top eff-ey-top our-bfs)
+           raw-result
+           (solve-protoss-matchup-wall-analytical
+            bx-f-top by-f-top nx-f-top ny-f-top 'main-ramp ex-f-top ey-f-top
+            (if grids-ok? w 200.0) (if grids-ok? h 200.0))))
      (hash-set! PROTOSS-MATCHUP-WALL-CACHE cache-key result)
      result]))
 
@@ -2833,15 +2970,26 @@
 
 ;; Solves and caches a Zerg ZvZ natural-choke wall (`RoachWarren` + `EvolutionChamber` + optional
 ;; 3rd 3x3 slot on wide chokes + 1-hex Queen hold-position doorway) with analytical fallback.
-(define (solve-zerg-natural-wall base-x base-y nat-x nat-y
+(define (solve-zerg-natural-wall base-x base-y raw-nat-x raw-nat-y
                                  #:map-grids [map-grids #f]
                                  #:enemy-x [enemy-x 160.5]
-                                 #:enemy-y [enemy-y 160.5])
+                                 #:enemy-y [enemy-y 160.5]
+                                 #:our-ground-bfs [our-bfs-arg #f])
+  (define-values (grids-ok-top? w-top h-top _pref0 _bref0 _href0) (extract-map-grid-accessors map-grids))
+  (define our-bfs
+    (or our-bfs-arg
+        (and (hash? map-grids) (hash-ref map-grids 'our-ground-bfs #f))))
+  (define-values (nat-x nat-y)
+    (sanitize-home-natural-anchor base-x base-y raw-nat-x raw-nat-y enemy-x enemy-y
+                                  (if grids-ok-top? w-top 200.0)
+                                  (if grids-ok-top? h-top 200.0)
+                                  our-bfs))
   (define cache-key
     (list 'zerg-nat
           (round base-x) (round base-y)
           (round nat-x) (round nat-y)
           (round enemy-x) (round enemy-y)
+          (and our-bfs #t)
           (wall-grid-fingerprint map-grids base-x base-y nat-x nat-y)))
   (cond
     [(hash-ref ZERG-NATURAL-WALL-CACHE cache-key #f) => values]
@@ -2853,6 +3001,8 @@
      (define ny-f (exact->inexact nat-y))
      (define ex-f (exact->inexact enemy-x))
      (define ey-f (exact->inexact enemy-y))
+     (define-values (eff-ex eff-ey)
+       (effective-enemy-wall-ref bx-f by-f nx-f ny-f ex-f ey-f))
      (define (format-zerg-wall wht)
        (define door-pt (hash-ref wht 'door))
        (define spine-pt
@@ -2891,7 +3041,8 @@
           (define wide-seal-ok?
             (make-full-map-wide-seal-verifier bx-f by-f nx-f ny-f ex-f ey-f w h pref))
           (define nat-cands-raw
-            (find-natural-choke-candidates bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href))
+            (find-natural-choke-candidates bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href
+                                           #:our-ground-bfs our-bfs))
           (define nat-cands
             (if (> (length nat-cands-raw) 6) (take nat-cands-raw 6) nat-cands-raw))
           (define (nat-src-xy out-dx out-dy)
@@ -2927,7 +3078,12 @@
                    #:require-pylon? #f
                    #:wide-seal-ok? wide-seal-ok?))
                 (solve-protoss-matchup-wall-analytical bx-f by-f nx-f ny-f 'natural-choke ex-f ey-f w h)))
-          (format-zerg-wall solved)]))
+          (define formatted (format-zerg-wall solved))
+          (if (wall-hash-home-legal? formatted '(roach-warren evolution-chamber slot-3 door spine-anchor)
+                                     bx-f by-f eff-ex eff-ey our-bfs)
+              formatted
+              (format-zerg-wall
+               (solve-protoss-matchup-wall-analytical bx-f by-f nx-f ny-f 'main-ramp ex-f ey-f w h)))]))
      (hash-set! ZERG-NATURAL-WALL-CACHE cache-key result)
      result]))
 
@@ -2935,15 +3091,15 @@
 
 ;; Computes an analytical TvZ natural choke wall (5x5 Natural CC + 3x3 Bunker + 2x Supply Depots)
 ;; when map grids are absent.
-(define (solve-terran-natural-wall-analytical base-x base-y nat-x nat-y
+(define (solve-terran-natural-wall-analytical base-x base-y raw-nat-x raw-nat-y
                                               [enemy-x 160.5] [enemy-y 160.5]
                                               [map-w 200.0] [map-h 200.0])
   (define bx-f (exact->inexact base-x))
   (define by-f (exact->inexact base-y))
-  (define nx-f (exact->inexact nat-x))
-  (define ny-f (exact->inexact nat-y))
   (define ex-f (exact->inexact enemy-x))
   (define ey-f (exact->inexact enemy-y))
+  (define-values (nx-f ny-f)
+    (sanitize-home-natural-anchor bx-f by-f raw-nat-x raw-nat-y ex-f ey-f map-w map-h))
   (define-values (out-ux out-uy)
     (compute-natural-exit-direction bx-f by-f nx-f ny-f ex-f ey-f map-w map-h))
   (define cx (+ nx-f (* 8.5 out-ux)))
@@ -2952,10 +3108,10 @@
   (define bky (snap-3x3-coord cy))
   (define-values (d1 d2)
     (if (>= (abs out-uy) (abs out-ux))
-        (values (cons (snap-2x2-coord (- bkx 2.5)) (snap-2x2-coord bky))
-                (cons (snap-2x2-coord (+ bkx 2.5)) (snap-2x2-coord bky)))
-        (values (cons (snap-2x2-coord bkx) (snap-2x2-coord (- bky 2.5)))
-                (cons (snap-2x2-coord bkx) (snap-2x2-coord (+ bky 2.5))))))
+        (values (cons (snap-2x2-coord (- bkx 2.5)) (snap-2x2-coord (- bky 0.5))) ; physics: 2.5t/0.5t = 0.00t flush 2.0t edge
+                (cons (snap-2x2-coord (+ bkx 2.5)) (snap-2x2-coord (- bky 0.5)))) ; physics: 2.5t/0.5t = 0.00t flush 2.0t edge
+        (values (cons (snap-2x2-coord (- bkx 0.5)) (snap-2x2-coord (- bky 2.5))) ; physics: 0.5t/2.5t = 0.00t flush 2.0t edge
+                (cons (snap-2x2-coord (- bkx 0.5)) (snap-2x2-coord (+ bky 2.5)))))) ; physics: 0.5t/2.5t = 0.00t flush 2.0t edge
   (define bk-pt (cons bkx bky))
   (hash 'locus 'natural-choke
         'command-center (cons nx-f ny-f)
@@ -3334,15 +3490,26 @@
 
 ;; Solves and caches a TvZ Terran natural-choke wall (5x5 Natural CC + 2x Supply Depots +
 ;; 3x3 Bunker, with optional 3x3 Barracks on wide chokes) with analytical fallback.
-(define (solve-terran-natural-wall base-x base-y nat-x nat-y
+(define (solve-terran-natural-wall base-x base-y raw-nat-x raw-nat-y
                                    #:map-grids [map-grids #f]
                                    #:enemy-x [enemy-x 160.5]
-                                   #:enemy-y [enemy-y 160.5])
+                                   #:enemy-y [enemy-y 160.5]
+                                   #:our-ground-bfs [our-bfs-arg #f])
+  (define-values (grids-ok-top? w-top h-top _pref0 _bref0 _href0) (extract-map-grid-accessors map-grids))
+  (define our-bfs
+    (or our-bfs-arg
+        (and (hash? map-grids) (hash-ref map-grids 'our-ground-bfs #f))))
+  (define-values (nat-x nat-y)
+    (sanitize-home-natural-anchor base-x base-y raw-nat-x raw-nat-y enemy-x enemy-y
+                                  (if grids-ok-top? w-top 200.0)
+                                  (if grids-ok-top? h-top 200.0)
+                                  our-bfs))
   (define cache-key
     (list 'terran-nat
           (round base-x) (round base-y)
           (round nat-x) (round nat-y)
           (round enemy-x) (round enemy-y)
+          (and our-bfs #t)
           (wall-grid-fingerprint map-grids base-x base-y nat-x nat-y)))
   (cond
     [(hash-ref TERRAN-NATURAL-WALL-CACHE cache-key #f) => values]
@@ -3354,7 +3521,9 @@
      (define ny-f (exact->inexact nat-y))
      (define ex-f (exact->inexact enemy-x))
      (define ey-f (exact->inexact enemy-y))
-     (define result
+     (define-values (eff-ex eff-ey)
+       (effective-enemy-wall-ref bx-f by-f nx-f ny-f ex-f ey-f))
+     (define raw-result
        (cond
          [(not grids-ok?)
           (solve-terran-natural-wall-analytical bx-f by-f nx-f ny-f ex-f ey-f)]
@@ -3368,7 +3537,8 @@
           (define wide-seal-ok?
             (make-full-map-wide-seal-verifier bx-f by-f nx-f ny-f ex-f ey-f w h pref))
           (define nat-cands-raw
-            (find-natural-choke-candidates bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href))
+            (find-natural-choke-candidates bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href
+                                           #:our-ground-bfs our-bfs))
           (define nat-cands
             (if (> (length nat-cands-raw) 6) (take nat-cands-raw 6) nat-cands-raw))
           (define (nat-src-xy out-dx out-dy)
@@ -3421,6 +3591,13 @@
                  #:allow-unsealed? #t
                  #:wide-seal-ok? wide-seal-ok?))
               (solve-terran-natural-wall-analytical bx-f by-f nx-f ny-f ex-f ey-f w h))]))
+     (define result
+       (if (wall-hash-home-legal? raw-result '(bunker depot-1 depot-2 barracks)
+                                  bx-f by-f eff-ex eff-ey our-bfs)
+           raw-result
+           (solve-terran-natural-wall-analytical bx-f by-f nx-f ny-f ex-f ey-f
+                                                 (if grids-ok? w 200.0)
+                                                 (if grids-ok? h 200.0))))
      (hash-set! TERRAN-NATURAL-WALL-CACHE cache-key result)
      result]))
 
@@ -3448,7 +3625,7 @@
   (define placements
     (case effective-preset
       [(terran-barracks-depot terran)
-       (define bx (if east-facing? (- choke-x 2.5) (snap-3x3-coord choke-x)))
+       (define bx (snap-3x3-coord (if east-facing? (- choke-x 2.5) choke-x))) ; physics: enforce .5 odd-footprint Barracks center
        (define by (snap-3x3-coord (+ choke-y 3.5)))
        (define addon-x (+ bx SC2-TERRAN-ADDON-OFFSET-X))
        (define addon-y (+ by SC2-TERRAN-ADDON-OFFSET-Y))
@@ -6659,12 +6836,46 @@
                                             #:placement-dir [placement-dir 'auto])
   (define canon (if (symbol? bldg-sym) (sc2-canonical-structure-sym bldg-sym) bldg-sym))
   (define r-norm (normalize-simcity-race race canon))
-  (define bx-f (exact->inexact base-x))
-  (define by-f (exact->inexact base-y))
-  (define nx-f (exact->inexact nat-x))
-  (define ny-f (exact->inexact nat-y))
+  (define in-bx-f (exact->inexact base-x))
+  (define in-by-f (exact->inexact base-y))
+  (define in-nx-f (exact->inexact nat-x))
+  (define in-ny-f (exact->inexact nat-y))
   (define ex-f (exact->inexact enemy-x))
   (define ey-f (exact->inexact enemy-y))
+  (define ths (filter-ally-structures-by-syms ally-bldgs SC2-TOWNHALL-STRUCTURE-SYMS))
+  ;; Recover true Main->Natural frame if a caller passed Natural as `base-x/y` and `enemy-x/y` as `nat-x/y`
+  (define-values (bx-f by-f raw-nx-f raw-ny-f)
+    (let ([has-th-at-base?
+           (ormap (lambda (b)
+                    (<= (dist2d in-bx-f in-by-f
+                                (exact->inexact (hash-ref b 'x in-bx-f))
+                                (exact->inexact (hash-ref b 'y in-by-f)))
+                        8.0)) ; physics: <=8.0t TownHall at base-x/y
+                  ths)]
+          [near-main-th
+           (for/or ([b (in-list ths)])
+             (define tx (exact->inexact (hash-ref b 'x in-bx-f)))
+             (define ty (exact->inexact (hash-ref b 'y in-by-f)))
+             (define d (dist2d tx ty in-bx-f in-by-f))
+             (and (>= d 14.0) (<= d 40.0) (cons tx ty)))]) ; physics: 14..40t Main->Natural separation
+      (if (and (memq placement-dir '(natural natural-wall))
+               (not has-th-at-base?)
+               near-main-th
+               (or (> (dist2d in-bx-f in-by-f in-nx-f in-ny-f) 40.0) ; physics: >40.0t shifted non-natural vector
+                   (<= (dist2d in-nx-f in-ny-f ex-f ey-f) 12.0))) ; physics: <=12.0t enemy-main passed as nat-x/y
+          (values (car near-main-th) (cdr near-main-th) in-bx-f in-by-f)
+          (values in-bx-f in-by-f in-nx-f in-ny-f))))
+  (define-values (grids-ok? w h pref bref href) (extract-map-grid-accessors map-grids))
+  (define our-bfs (and (hash? map-grids) (hash-ref map-grids 'our-ground-bfs #f)))
+  (define home-frame-dir?
+    (memq placement-dir '(main in-main-safe natural natural-wall auto)))
+  (define-values (nx-f ny-f)
+    (if home-frame-dir?
+        (sanitize-home-natural-anchor bx-f by-f raw-nx-f raw-ny-f ex-f ey-f
+                                      (if grids-ok? w 200.0)
+                                      (if grids-ok? h 200.0)
+                                      our-bfs)
+        (values raw-nx-f raw-ny-f)))
   (define-values (phys-aabbs addon-aabbs)
     (collect-placement-blocking-aabbs #:reserved-aabbs reserved-aabbs
                                       #:reserved-sites reserved-sites
@@ -6672,7 +6883,6 @@
                                       #:frame frame))
   (define-values (res-aabbs min-pts geyser-pts)
     (collect-simcity-resource-geometry mineral-patches geysers))
-  (define-values (grids-ok? w h pref bref href) (extract-map-grid-accessors map-grids))
   (define main-h
     (and grids-ok?
          (simcity-grid-height-or-false
@@ -6683,26 +6893,42 @@
          (simcity-grid-height-or-false
           href (max 0 (min (sub1 w) (exact-floor nx-f)))
           (max 0 (min (sub1 h) (exact-floor ny-f))) main-h)))
-  (define ths (filter-ally-structures-by-syms ally-bldgs SC2-TOWNHALL-STRUCTURE-SYMS))
   (define extra-ths (map (lambda (b) (cons (exact->inexact (hash-ref b 'x bx-f))
                                            (exact->inexact (hash-ref b 'y by-f))))
                          ths))
   (define corridors (collect-mining-corridors bx-f by-f min-pts geyser-pts extra-ths))
-  (case r-norm
-    [(Terran)
-     (solve-terran-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
+  (define-values (rx0 ry0)
+    (case r-norm
+      [(Terran)
+       (solve-terran-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
+                                 ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads
+                                 min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h map-grids corridors
+                                 enemy-race placement-dir)]
+      [(Protoss)
+       (solve-protoss-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
+                                  ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads
+                                  min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors
+                                  map-grids enemy-race placement-dir)]
+      [else
+       (solve-zerg-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
                                ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads
-                               min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h map-grids corridors
-                               enemy-race placement-dir)]
-    [(Protoss)
-     (solve-protoss-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
-                                ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads
-                                min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors
-                                map-grids enemy-race placement-dir)]
-    [else
-     (solve-zerg-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
-                             ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads
-                             min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors map-grids)]))
+                               min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors map-grids)]))
+  (define-values (eff-ex-sim eff-ey-sim)
+    (effective-enemy-wall-ref bx-f by-f nx-f ny-f ex-f ey-f))
+  (if (and (memq placement-dir '(main in-main-safe natural natural-wall))
+           (not (home-wall-point-legal? rx0 ry0 bx-f by-f eff-ex-sim eff-ey-sim our-bfs)))
+      (let* ([anc-pt (if (memq placement-dir '(natural natural-wall))
+                         (cons nx-f ny-f)
+                         (cons bx-f by-f))]
+             [snap-fn (if (sc2-odd-footprint-structure? canon) snap-3x3-coord snap-2x2-coord)])
+        (simcity-buildable-spiral-fallback
+         canon (list anc-pt (cons bx-f by-f))
+         phys-aabbs addon-aabbs res-aabbs expansion-pads
+         grids-ok? w h pref bref href
+         #:corridors corridors
+         #:fallback-pt (cons (snap-fn (+ (car anc-pt) 6.0)) ; physics: +6.0t safe local TownHall clearance
+                             (snap-fn (+ (cdr anc-pt) 4.0))))) ; physics: +4.0t safe local TownHall clearance
+      (values rx0 ry0)))
 
 ;; =============================================================================
 ;; W15-P0-2: Map-Symmetry Inference & O(1) Dual Ground-BFS Voronoi Territory

@@ -2088,6 +2088,106 @@
   (check-equal? (squad-record-objective-x pa-rec) 86.0)
   (check-equal? (squad-record-objective-y pa-rec) 156.0))
 
+(test-case "Wave 29: Sticky Overlord vision-post persistence (#5176675 / #5176249) eliminates 4s swaps across jitter & expansion perimeters"
+  (check-equal? OVERLORD-STICKY-POST-RADIUS-TILES 20.0)
+  (check-equal? OVERLORD-STICKY-REASSIGN-SAVE-TILES 10.0)
+  (check-equal? OVERLORD-STICKY-REASSIGN-CD-FRAMES 180)
+  (define scout-st (make-hasheq))
+  (define ally-bases
+    (list (mk-bldg 31901 'hatchery 34.0 74.0)
+          (mk-bldg 31902 'hatchery 58.0 74.0)
+          (mk-bldg 31903 'hatchery 34.0 112.0)))
+  (define posts-initial #f)
+  ;; Step 5 Overlords across 10 ticks at +92f (4.1s) intervals with +-2.5t alternating position jitter,
+  ;; including Overlords stationed on the 3rd-base perimeter (>26t from Main (34, 74)!)
+  (for ([step-idx (in-range 10)])
+    (define fr (+ 8000 (* step-idx 92)))
+    (define sgn (if (even? step-idx) 2.5 -2.5))
+    (define ovs
+      (list (mk-unit 31001 'overlord (+ 56.0 sgn) (- 74.0 sgn) #:z 11.0)
+            (mk-unit 31002 'overlord (- 58.0 sgn) (+ 76.0 sgn) #:z 11.0)
+            (mk-unit 31003 'overlord 22.0 (+ 66.0 sgn) #:z 11.0)
+            (mk-unit 31004 'overlord 22.0 (- 82.0 sgn) #:z 11.0)
+            (mk-unit 31005 'overlord 22.0 (+ 114.0 sgn) #:z 11.0)))
+    (define plan
+      (plan-overlord-vision-network
+       ovs
+       #:frame fr
+       #:base-x 34.0 #:base-y 74.0
+       #:nat-x 58.0 #:nat-y 74.0
+       #:enemy-x 146.0 #:enemy-y 74.0
+       #:scout-state scout-st
+       #:ally-bases ally-bases))
+    (define assignments (overlord-vision-plan-assignments plan))
+    ;; Zero aa-retreat oscillation on safe friendly expansion perimeters!
+    (check-false (ormap (lambda (a) (eq? (overlord-vision-assignment-role a) 'aa-retreat)) assignments)
+                 (format "Expansion-perimeter Overlord must NOT bounce into aa-retreat at step ~a: ~v" step-idx assignments))
+    (define post-ht (hash-ref scout-st 'ov-post-assignments))
+    (check-true (>= (hash-count post-ht) 3))
+    (define snap
+      (for/hasheqv ([(oid rec) (in-hash post-ht)])
+        (values oid (vector-ref rec 0))))
+    (if (not posts-initial)
+        (set! posts-initial snap)
+        (check-equal? snap posts-initial
+                      (format "Overlord vision-post assignment swapped at frame ~a: ~v vs ~v" fr snap posts-initial))))
+
+  ;; Local anti-air threat (Marine within <= 13t of Overlord 31005) triggers immediate aa-flee & releases post!
+  (define ovs-aa
+    (list (mk-unit 31001 'overlord 56.0 74.0 #:z 11.0)
+          (mk-unit 31002 'overlord 58.0 76.0 #:z 11.0)
+          (mk-unit 31003 'overlord 22.0 66.0 #:z 11.0)
+          (mk-unit 31004 'overlord 22.0 82.0 #:z 11.0)
+          (mk-unit 31005 'overlord 22.0 114.0 #:z 11.0)))
+  (define plan-aa
+    (plan-overlord-vision-network
+     ovs-aa
+     #:frame 9000
+     #:base-x 34.0 #:base-y 74.0
+     #:nat-x 58.0 #:nat-y 74.0
+     #:enemy-x 146.0 #:enemy-y 74.0
+     #:enemy-units (list (mk-unit 31999 'marine 25.0 114.0))
+     #:scout-state scout-st
+     #:ally-bases ally-bases))
+  (define d5-aa
+    (findf (lambda (a) (= (overlord-vision-assignment-unit-id a) 31005))
+           (overlord-vision-plan-assignments plan-aa)))
+  (check-not-false d5-aa)
+  (check-equal? (overlord-vision-assignment-role d5-aa) 'aa-retreat)
+  (check-false (hash-has-key? (hash-ref scout-st 'ov-post-assignments) 31005))
+
+  ;; Reassignment cooldown (>= 180f) & >= 10.0t travel saving gate:
+  ;; Assign Overlord 32003 (3rd Overlord = drop-perimeter!) to post at frame 10000, then move it right next to a different unassigned post (>= 10t closer):
+  ;; at frame 10092 (< 180f cooldown) it stays sticky; at frame 10200 (>= 180f cooldown) it switches cleanly!
+  (define st-cd (make-hasheq))
+  (define base-ovs-2
+    (list (mk-unit 32001 'overlord 130.0 74.0 #:z 11.0)
+          (mk-unit 32002 'overlord 130.0 95.0 #:z 11.0)))
+  (void (plan-overlord-vision-network
+         (append base-ovs-2 (list (mk-unit 32003 'overlord 20.0 60.0 #:z 11.0)))
+         #:frame 10000
+         #:base-x 34.0 #:base-y 74.0 #:nat-x 58.0 #:nat-y 74.0 #:enemy-x 146.0 #:enemy-y 74.0
+         #:scout-state st-cd #:ally-bases (list (mk-bldg 32901 'hatchery 34.0 74.0))))
+  (define rec0 (hash-ref (hash-ref st-cd 'ov-post-assignments) 32003))
+  (define p0 (vector-ref rec0 0))
+  ;; Place Overlord 32003 19.0t from p0 (within <= 20.0t sticky radius) and right on top of another perimeter post
+  (define opp-x (vector-ref rec0 1))
+  (define opp-y (+ (vector-ref rec0 2) 18.0))
+  (void (plan-overlord-vision-network
+         (append base-ovs-2 (list (mk-unit 32003 'overlord opp-x opp-y #:z 11.0)))
+         #:frame 10092
+         #:base-x 34.0 #:base-y 74.0 #:nat-x 58.0 #:nat-y 74.0 #:enemy-x 146.0 #:enemy-y 74.0
+         #:scout-state st-cd #:ally-bases (list (mk-bldg 32901 'hatchery 34.0 74.0))))
+  (define p-before-cd (vector-ref (hash-ref (hash-ref st-cd 'ov-post-assignments) 32003) 0))
+  (check-equal? p-before-cd p0 "Before 180f cooldown, Overlord within 20t must retain its sticky post")
+  (void (plan-overlord-vision-network
+         (append base-ovs-2 (list (mk-unit 32003 'overlord opp-x opp-y #:z 11.0)))
+         #:frame 10200
+         #:base-x 34.0 #:base-y 74.0 #:nat-x 58.0 #:nat-y 74.0 #:enemy-x 146.0 #:enemy-y 74.0
+         #:scout-state st-cd #:ally-bases (list (mk-bldg 32901 'hatchery 34.0 74.0))))
+  (define p-after-cd (vector-ref (hash-ref (hash-ref st-cd 'ov-post-assignments) 32003) 0))
+  (check-not-equal? p-after-cd p0 "After >= 180f cooldown with >= 10t savings, Overlord reassigns to closer unassigned post"))
+
 ))
 
 (define failures (run-tests tactics-wave21-suite))

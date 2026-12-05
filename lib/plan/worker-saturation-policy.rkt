@@ -62,7 +62,10 @@
  commit-worker-saturation-directives!
  worker-sat-gas-pull-latch-box
  mineral-starved-gas-pull-active?
- mineral-starved-gas-target-harvesters)
+ mineral-starved-gas-target-harvesters
+ SC2-LEGAL-MINERAL-OWN-TH-MAX-DIST
+ SC2-LEGAL-MINERAL-ENEMY-TH-MIN-DIST
+ mineral-legal-for-gather?)
 
 ;; =============================================================================
 ;; 1. Frozen Descriptor Structs & Per-Match Mutable State (`worker-sat-state`)
@@ -411,6 +414,40 @@
 (define SC2-MIN-STARVED-PULL-STAY-GAS       195)  ; governor-param: >=195G Schmitt gas floor
 (define SC2-MIN-STARVED-TECH-PROTECT-GAS    150)  ; physics: >=150G core tech/unit save floor
 (define SC2-MIN-STARVED-MIN-GAS-WORKERS     3)    ; physics: >=3 total gas workers floor (1 full geyser minimum)
+(define SC2-LEGAL-MINERAL-OWN-TH-MAX-DIST   14.5) ; physics: <=14.5t owned ready TownHall gather radius inside FP-4a 15.0t bound
+(define SC2-LEGAL-MINERAL-ENEMY-TH-MIN-DIST 19.0) ; physics: >19.0t enemy TownHall clearance outside FP-4a 18.0t exclusion
+
+(define (normalize-enemy-th-coords raw-coords)
+  (if (not (list? raw-coords))
+      '()
+      (for/fold ([acc '()]) ([pt (in-list raw-coords)])
+        (cond
+          [(and (pair? pt) (real? (car pt)) (real? (cdr pt)))
+           (cons (cons (fl-num (car pt)) (fl-num (cdr pt))) acc)]
+          [(and (hash? pt) (real? (hash-ref pt 'x #f)) (real? (hash-ref pt 'y #f)))
+           (cons (cons (fl-num (hash-ref pt 'x 0.0)) (fl-num (hash-ref pt 'y 0.0))) acc)] ; physics: 0.0 fallback coord
+          [else acc]))))
+
+(define (mineral-legal-for-gather? m legal-ths [enemy-base-coords '()])
+  (and (sat-mineral-info? m)
+       (> (safe-int (sat-mineral-info-mineral-contents m) 0) 0) ; physics: >0 positive remaining mineral contents
+       (pair? legal-ths)
+       (let ([mx (fl-num (sat-mineral-info-x m))]
+             [my (fl-num (sat-mineral-info-y m))]
+             [ene-pts (normalize-enemy-th-coords enemy-base-coords)])
+         (and (for/or ([th (in-list legal-ths)])
+                (and (sat-base-info? th)
+                     (not (base-is-flying? th))
+                     (or (sat-base-info-ready? th)
+                         (and (pair? (sat-base-info-mineral-patch-tags th))
+                              (not (threat-flag? (sat-base-info-enemy-threat-near? th)))))
+                     (fl<= (fl-dist mx my
+                                    (fl-num (sat-base-info-x th))
+                                    (fl-num (sat-base-info-y th)))
+                           SC2-LEGAL-MINERAL-OWN-TH-MAX-DIST)))
+              (for/and ([ep (in-list ene-pts)])
+                (fl> (fl-dist mx my (car ep) (cdr ep))
+                     SC2-LEGAL-MINERAL-ENEMY-TH-MIN-DIST))))))
 
 ;; =============================================================================
 ;; 3. Main Pure Policy Evaluator (`evaluate-worker-saturation-policy!`)
@@ -434,7 +471,8 @@
          #:gas-demand-rate [gas-demand-rate #f]
          #:desired-gas-workers [desired-gas-workers #f]
          #:closed-loop? [closed-loop? #f]
-         #:th-rally-targets [th-rally-targets #f])
+         #:th-rally-targets [th-rally-targets #f]
+         #:enemy-base-coords [enemy-base-coords '()])
   (define cur-loop (safe-int cur-loop-raw 0)) ; physics: nonnegative game loop
   (define cur-min (safe-int cur-min-raw 0)) ; physics: nonnegative mineral count
   (define cur-gas (safe-int cur-gas-raw 0)) ; physics: nonnegative vespene count
@@ -475,8 +513,9 @@
   (define safe-workers (if (list? worker-infos) worker-infos '()))
   (define safe-bases (if (list? base-infos) base-infos '()))
   (define safe-gas (if (list? gas-infos) gas-infos '()))
-  (define safe-mins (if (list? min-infos) min-infos '()))
+  (define raw-safe-mins (if (list? min-infos) (filter sat-mineral-info? min-infos) '()))
   (define safe-mules (if (list? mule-infos) mule-infos '()))
+  (define norm-enemy-th-pts (normalize-enemy-th-coords enemy-base-coords))
 
   ;; Active eligible workers: exclude commanded/excluded and lease-protected workers upfront
   (define workers
@@ -487,15 +526,31 @@
             safe-workers))
   (define idle-workers (filter worker-idle? workers))
 
-  ;; Index mineral fields by tag
-  (define min-by-tag
-    (for/hasheqv ([m (in-list safe-mins)])
-      (values (sat-mineral-info-tag m) m)))
-
-  ;; Classify TownHalls (grounded ready, flying, and coming-online)
+  ;; Classify TownHalls (grounded ready, flying, and coming-online) upfront so
+  ;; universal FP-4a mineral-gather legality (`<= 14.5t` own ready TH, `> 19.0t` enemy TH)
+  ;; gates every mineral candidate before any section runs.
   (define flying-townhalls (filter base-is-flying? safe-bases))
   (define grounded-townhalls (filter (lambda (b) (not (base-is-flying? b))) safe-bases))
   (define ready-townhalls (filter sat-base-info-ready? grounded-townhalls))
+  (define legal-gather-ths
+    (filter (lambda (b)
+              (or (sat-base-info-ready? b)
+                  (and (pair? (sat-base-info-mineral-patch-tags b))
+                       (not (threat-flag? (sat-base-info-enemy-threat-near? b))))))
+            grounded-townhalls))
+  (define strict-fp4a-lock?
+    (or closed-loop? (pair? norm-enemy-th-pts)))
+
+  (define safe-mins
+    (if strict-fp4a-lock?
+        (filter (lambda (m) (mineral-legal-for-gather? m legal-gather-ths norm-enemy-th-pts))
+                raw-safe-mins)
+        raw-safe-mins))
+
+  ;; Index legal mineral fields by tag
+  (define min-by-tag
+    (for/hasheqv ([m (in-list safe-mins)])
+      (values (sat-mineral-info-tag m) m)))
 
   ;; Per-base mineral patch classification (near/far/all, cached once per step)
   (define th-mins-classified-ht (make-hasheqv))
@@ -590,13 +645,14 @@
     (or (worker-carrying-cargo? w)
         (return-ability-id? (worker-ab w))))
 
-  ;; Owned base minerals & near/far maps
+  ;; Owned base minerals & near/far maps (strictly requires owned ready/coming-online TownHall within <= 14.5t in closed-loop)
   (define owned-base-minerals
     (cond
+      [(and (not strict-fp4a-lock?) (null? ready-townhalls) (null? legal-gather-ths))
+       safe-mins]
       [(pair? online-townhalls)
        (remove-duplicates (append* (map minerals-near-th online-townhalls))
                           (lambda (a b) (= (sat-mineral-info-tag a) (sat-mineral-info-tag b))))]
-      [(null? ready-townhalls) safe-mins]
       [else '()]))
 
   (define th-near-ht (make-hasheqv))
@@ -821,11 +877,15 @@
                  (th-effective-ideal th)))
             online-ready-townhalls))
 
-  ;; Output directive accumulator
+  ;; Output directive accumulator (hard FP-4a gate: 'harvest-gather targets ONLY
+  ;; owned ready gas structures in `all-gas-tags` or legal owned minerals in `min-by-tag`)
   (define commanded-this-frame (mutable-seteqv))
   (define directives-rev '())
   (define (emit-dir! kind tags target-tag urgent? reason)
-    (when (pair? tags)
+    (when (and (pair? tags)
+               (or (not (eq? kind 'harvest-gather))
+                   (set-member? all-gas-tags target-tag)
+                   (hash-has-key? min-by-tag target-tag)))
       (set! directives-rev
             (cons (sat-directive kind tags target-tag (and urgent? #t) reason)
                   directives-rev))))
@@ -1316,17 +1376,19 @@
     (for ([gb (in-list sorted-8s)])
       (assign-rescue-workers! gb 3)))
 
-  ;; Safe map minerals fallback when all owned bases are mined out
+  ;; FP-4a guard: NEVER long-distance-mine unowned distant map minerals in live/closed-loop mode;
+  ;; preserve legacy `#:closed-loop? #f` wire-test fallback only when no enemy bases are specified.
   (define safe-map-minerals
-    (if (null? owned-base-minerals)
-        (let* ([has-live? (ormap (lambda (m) (> (safe-int (sat-mineral-info-mineral-contents m) 0) 0)) safe-mins)] ; physics: >0 live mineral patch reserve
-               [safe-live (filter (lambda (m)
-                                    (and (sat-mineral-info-safe-for-mule? m)
-                                         (or (not has-live?)
-                                             (> (safe-int (sat-mineral-info-mineral-contents m) 0) 0)))) ; physics: >0 live mineral patch reserve
-                                  safe-mins)])
-          safe-live)
-        '()))
+    (if strict-fp4a-lock?
+        '()
+        (let ([has-pos-m?
+               (ormap (lambda (x) (> (safe-int (sat-mineral-info-mineral-contents x) 0) 0)) ; physics: >0 live reserve
+                      safe-mins)])
+          (filter (lambda (m)
+                    (and (sat-mineral-info-safe-for-mule? m)
+                         (or (not has-pos-m?)
+                             (> (safe-int (sat-mineral-info-mineral-contents m) 0) 0)))) ; physics: >0 live reserve
+                  safe-mins))))
   (define (pick-nearest-safe-map-mineral w cand-mins)
     (define wx (fl-num (sat-worker-info-x w)))
     (define wy (fl-num (sat-worker-info-y w)))
@@ -2085,7 +2147,8 @@
          #:mineral-demand-rate [mineral-demand-rate #f]
          #:gas-demand-rate [gas-demand-rate #f]
          #:desired-gas-workers [desired-gas-workers #f]
-         #:th-rally-targets [th-rally-targets #f])
+         #:th-rally-targets [th-rally-targets #f]
+         #:enemy-base-coords [enemy-base-coords '()])
   (evaluate-worker-saturation-policy!
    st
    #:loop cur-loop-raw
@@ -2104,7 +2167,8 @@
    #:gas-demand-rate gas-demand-rate
    #:desired-gas-workers desired-gas-workers
    #:closed-loop? #t
-   #:th-rally-targets th-rally-targets))
+   #:th-rally-targets th-rally-targets
+   #:enemy-base-coords enemy-base-coords))
 
 (define (mineral-starved-gas-pull-active?
          active-geysers

@@ -29,6 +29,9 @@
  OVERLORD-MIN-PAIR-SPACING
  OVERLORD-AA-FLEE-RADIUS
  OVERLORD-ARRIVAL-DEADBAND-TILES
+ OVERLORD-STICKY-POST-RADIUS-TILES
+ OVERLORD-STICKY-REASSIGN-SAVE-TILES
+ OVERLORD-STICKY-REASSIGN-CD-FRAMES
  OVERLORD-TECH-SCOUT-START-FRAME
  OVERLORD-TECH-SCOUT-END-FRAME
  OVERLORD-TECH-ENTROPY-THRESHOLD
@@ -48,6 +51,11 @@
 (define OVERLORD-MIN-PAIR-SPACING 16.0) ; physics: non-overlapping 11.0t Overlord sight cones (>= 16t)
 (define OVERLORD-AA-FLEE-RADIUS 14.0) ; physics: Stalker/Marine/Viking/Queen approach buffer
 (define OVERLORD-ARRIVAL-DEADBAND-TILES 3.0) ; physics: 3.0t arrival deadband matches minimap grid quantization
+(define OVERLORD-STICKY-POST-RADIUS-TILES 20.0) ; governor-param: <=20.0t stationed vision-post sticky lock radius
+(define OVERLORD-STICKY-REASSIGN-SAVE-TILES 10.0) ; governor-param: >=10.0t travel savings required to switch sticky post
+(define OVERLORD-STICKY-REASSIGN-CD-FRAMES 180) ; governor-param: 180f (8.0s) minimum cooldown before sticky post switch
+(define OVERLORD-POST-MATCH-TOL-TILES 4.5) ; physics: <=4.5t geometric identity tolerance for same vision post across ticks
+(define OVERLORD-EN-ROUTE-WINDOW-FRAMES 672) ; physics: 672f (30.0s) Overlord flight window to reach assigned perimeter post
 (define OVERLORD-TECH-SCOUT-START-FRAME (SC2-SECONDS->FRAMES 215.0)) ; pro-data: 3:35 Zerg T2 tech scout window start
 (define OVERLORD-TECH-SCOUT-END-FRAME   (SC2-SECONDS->FRAMES 255.0)) ; pro-data: 4:15 Zerg T2 tech scout window end
 (define OVERLORD-TECH-ENTROPY-THRESHOLD 0.85) ; governor-param: OWM posterior entropy threshold (bits)
@@ -427,15 +435,29 @@
 
   (cond
     [(null? plain-ovs)
+     (when mut-scout-st?
+       (define st-ht (hash-ref scout-state 'ov-post-assignments #f))
+       (when (and (hash? st-ht) (not (immutable? st-ht)))
+         (hash-clear! st-ht)))
      (overlord-vision-plan '() '() '() '())]
     [else
+     (when mut-scout-st?
+       (define prev-ov-f (hash-ref scout-state 'ov-last-plan-frame -1)) ; physics: -1 uninitialized frame sentinel
+       (when (and (exact-integer? prev-ov-f) (>= prev-ov-f 0) (< frame prev-ov-f))
+         (hash-remove! scout-state 'ov-post-assignments)
+         (hash-remove! scout-state 'ov-pillar-ids))
+       (hash-set! scout-state 'ov-last-plan-frame frame))
      (define tracked-ids
        (if mut-scout-st? (hash-ref scout-state 'opening-overlord-ids '()) '()))
-     ;; Deterministically select OV #1 (tracked #1 or closest to enemy nat) and OV #2 (tracked #2 or closest remaining to enemy 3rd),
-     ;; then sort OV #3..#N by unit id so perimeter posts stay stable across frames.
+     (define pillar-ids
+       (if mut-scout-st? (hash-ref scout-state 'ov-pillar-ids '()) '()))
+     ;; Deterministically select OV #1 & OV #2 using sticky persisted IDs first so
+     ;; slight movement perturbations never flip OV #1, OV #2, and perimeter Overlords.
      (define ov1
        (or (and (pair? tracked-ids)
                 (findf (lambda (u) (equal? (hash-ref u 'id 0) (car tracked-ids))) plain-ovs))
+           (and (pair? pillar-ids)
+                (findf (lambda (u) (equal? (hash-ref u 'id 0) (car pillar-ids))) plain-ovs))
            (argmin (lambda (u)
                      (pt-dist (to-fl (hash-ref u 'x bx) bx)
                               (to-fl (hash-ref u 'y by) by)
@@ -448,12 +470,17 @@
        (and (pair? rem-after-1)
             (or (and (>= (length tracked-ids) 2)
                      (findf (lambda (u) (equal? (hash-ref u 'id 0) (cadr tracked-ids))) rem-after-1))
+                (and (>= (length pillar-ids) 2)
+                     (findf (lambda (u) (equal? (hash-ref u 'id 0) (cadr pillar-ids))) rem-after-1))
                 (argmin (lambda (u)
                           (pt-dist (to-fl (hash-ref u 'x bx) bx)
                                    (to-fl (hash-ref u 'y by) by)
                                    e3x e3y))
                         rem-after-1))))
      (define ov2-id (and ov2 (hash-ref ov2 'id 0)))
+     (when mut-scout-st?
+       (hash-set! scout-state 'ov-pillar-ids
+                  (if ov2-id (list ov1-id ov2-id) (list ov1-id))))
      (when (and mut-scout-st? (< frame opening-cutoff-f) (not ov-aborted?))
        (define new-tids
          (let* ([t1 (if (memv ov1-id tracked-ids) tracked-ids (append tracked-ids (list ov1-id)))]
@@ -596,6 +623,36 @@
                  (clamp-coord (fl+ oy (fl* 14.0 (fl/ (fl- dest-y oy) d-dest))) 4.0 max-y))
            (cons dest-x dest-y)))
 
+     (define all-friendly-base-pts
+       (append (list (cons bx by) (cons nx ny))
+               (filter-map (lambda (bp) (coerce-xy bp bx by)) eff-ally-bases)))
+     (define (min-dist-to-friendly-base ox oy)
+       (for/fold ([bd +inf.0]) ([bp (in-list all-friendly-base-pts)]) ; physics: +inf.0 initial min distance
+         (flmin bd (pt-dist ox oy (car bp) (cdr bp)))))
+     (define (canonical-post-id px0 py0)
+       (cons (exact-round (fl/ px0 2.0)) ; physics: 2.0t grid-quantized vision post ID
+             (exact-round (fl/ py0 2.0)))) ; physics: 2.0t grid-quantized vision post ID
+     (define (overlord-within-flight-window? u ptx pty prev-frame)
+       (define otx (hash-ref u 'order-target-x #f))
+       (define oty (hash-ref u 'order-target-y #f))
+       (define ords (hash-ref u 'orders '()))
+       (define ord0 (and (list? ords) (pair? ords) (hash? (car ords)) (car ords)))
+       (or (and (real? otx) (real? oty)
+                (fl<= (pt-dist (to-fl otx ptx) (to-fl oty pty) ptx pty) 6.0)) ; physics: <=6.0t active move order match
+           (and ord0
+                (real? (hash-ref ord0 'target-x #f))
+                (real? (hash-ref ord0 'target-y #f))
+                (fl<= (pt-dist (to-fl (hash-ref ord0 'target-x ptx) ptx)
+                               (to-fl (hash-ref ord0 'target-y pty) pty)
+                               ptx pty)
+                      6.0)) ; physics: <=6.0t queued order target match
+           (and (exact-integer? prev-frame)
+                (<= (- frame prev-frame) OVERLORD-EN-ROUTE-WINDOW-FRAMES))))
+
+     ;; Collect Drop-Perimeter Overlords (including OV #1 / OV #2 when retreated off enemy side)
+     ;; so ALL perimeter Overlords share one sticky `(overlord-id -> post-id)` assignment table.
+     (define drop-perim-pool-rev '())
+
      ;; Assign OV #1
      (let* ([ox o1x-init]
             [oy o1y-init]
@@ -686,16 +743,14 @@
                               (list 'overlord-scout ov1-id peek-x peek-y)
                               (fl>= (pt-dist ox oy peek-x peek-y) OVERLORD-ARRIVAL-DEADBAND-TILES))]
          [(and ov1-retreat-to-nat-pod?
-               (fl> (pt-dist ox oy (car safe-pod1) (cdr safe-pod1)) OVERLORD-DROP-PERIMETER-MAX-DIST))
+               (fl> (min-dist-to-friendly-base ox oy) (fl+ OVERLORD-DROP-PERIMETER-MAX-DIST 4.0))) ; physics: >30.0t deep cross-map retreat
           (define step-pt (retreat-step-toward ox oy (car safe-pod1) (cdr safe-pod1)))
           (set! retreated-ids (cons ov1-id retreated-ids))
           (record-assignment! ov1-id 'aa-retreat (car step-pt) (cdr step-pt)
                               (list 'kite ov1-id (car step-pt) (cdr step-pt))
                               (fl>= (pt-dist ox oy (car step-pt) (cdr step-pt)) OVERLORD-ARRIVAL-DEADBAND-TILES))]
          [ov1-retreat-to-nat-pod?
-          (record-assignment! ov1-id 'drop-perimeter (car safe-pod1) (cdr safe-pod1)
-                              (list 'overlord-scout ov1-id (car safe-pod1) (cdr safe-pod1))
-                              (fl>= (pt-dist ox oy (car safe-pod1) (cdr safe-pod1)) OVERLORD-ARRIVAL-DEADBAND-TILES))]
+          (set! drop-perim-pool-rev (cons ov1 drop-perim-pool-rev))]
          [else
           (define p1x (car pillar1))
           (define p1y (cdr pillar1))
@@ -730,16 +785,14 @@
           (record-assignment! ov2-id 'aa-retreat (car flee) (cdr flee)
                               (list 'kite ov2-id (car flee) (cdr flee)))]
          [(and ov2-retreat-to-nat-pod?
-               (fl> (pt-dist ox oy (car safe-pod2) (cdr safe-pod2)) OVERLORD-DROP-PERIMETER-MAX-DIST))
+               (fl> (min-dist-to-friendly-base ox oy) (fl+ OVERLORD-DROP-PERIMETER-MAX-DIST 4.0))) ; physics: >30.0t deep cross-map retreat
           (define step-pt (retreat-step-toward ox oy (car safe-pod2) (cdr safe-pod2)))
           (set! retreated-ids (cons ov2-id retreated-ids))
           (record-assignment! ov2-id 'aa-retreat (car step-pt) (cdr step-pt)
                               (list 'kite ov2-id (car step-pt) (cdr step-pt))
                               (fl>= (pt-dist ox oy (car step-pt) (cdr step-pt)) OVERLORD-ARRIVAL-DEADBAND-TILES))]
          [ov2-retreat-to-nat-pod?
-          (record-assignment! ov2-id 'drop-perimeter (car safe-pod2) (cdr safe-pod2)
-                              (list 'overlord-scout ov2-id (car safe-pod2) (cdr safe-pod2))
-                              (fl>= (pt-dist ox oy (car safe-pod2) (cdr safe-pod2)) OVERLORD-ARRIVAL-DEADBAND-TILES))]
+          (set! drop-perim-pool-rev (cons ov2 drop-perim-pool-rev))]
          [else
           (define p2x (car pillar2))
           (define p2y (cdr pillar2))
@@ -747,15 +800,11 @@
           (record-assignment! ov2-id 'pillar-enemy-third p2x p2y
                               (list 'overlord-scout ov2-id p2x p2y)
                               (fl>= (pt-dist ox oy p2x p2y) OVERLORD-ARRIVAL-DEADBAND-TILES))]))
+     (when (and ov2 (not pillar2))
+       (set! drop-perim-pool-rev (cons ov2 drop-perim-pool-rev)))
 
-     ;; Assign OV #3 .. #N across dead-space drop perimeter posts (`18-26t`, `>= 16t` spacing)
-     (define perim-offset
-       (+ (if ov1-retreat-to-nat-pod? 1 0)
-          (if (and ov2 ov2-retreat-to-nat-pod?) 1 0)))
-     (define rem-posts (drop perim-posts (min perim-offset (length perim-posts))))
-     (define n-posts (length rem-posts))
-     (for ([ov (in-list perim-ovs)]
-           [idx (in-naturals)])
+     ;; Screen OV #3 .. #N for local AA threat or deep stranded retreat, else enroll into sticky perimeter pool
+     (for ([ov (in-list perim-ovs)])
        (define oid (hash-ref ov 'id 0))
        (define ox (to-fl (hash-ref ov 'x bx) bx))
        (define oy (to-fl (hash-ref ov 'y by) by))
@@ -767,25 +816,159 @@
           (record-assignment! oid 'aa-retreat (car flee) (cdr flee)
                               (list 'kite oid (car flee) (cdr flee)))]
          [(and (or ov-aborted? aa-spotted?)
-               (fl> (pt-dist ox oy bx by) OVERLORD-DROP-PERIMETER-MAX-DIST))
+               (fl> (min-dist-to-friendly-base ox oy) (fl+ OVERLORD-DROP-PERIMETER-MAX-DIST 4.0))) ; physics: >30.0t outside all allied base rings
           (define step-pt (retreat-step-toward ox oy safe-home-x safe-home-y))
           (set! retreated-ids (cons oid retreated-ids))
           (record-assignment! oid 'aa-retreat (car step-pt) (cdr step-pt)
                               (list 'kite oid (car step-pt) (cdr step-pt))
                               (fl>= (pt-dist ox oy (car step-pt) (cdr step-pt)) OVERLORD-ARRIVAL-DEADBAND-TILES))]
-         [(> n-posts 0)
-          (define post
-            (if (< idx n-posts)
-                (list-ref rem-posts idx)
-                ;; Surplus Overlords beyond perimeter ring hold spaced home-backfield reserve
-                (let ([ang (fl* (exact->inexact (- idx n-posts)) 1.15)])
-                  (cons (clamp-coord (fl+ safe-home-x (fl* 4.0 (cos ang))) 4.0 max-x)
-                        (clamp-coord (fl+ safe-home-y (fl* 4.0 (sin ang))) 4.0 max-y)))))
-          (define px0 (car post))
-          (define py0 (cdr post))
-          (record-assignment! oid 'drop-perimeter px0 py0
-                              (list 'overlord-scout oid px0 py0)
-                              (fl>= (pt-dist ox oy px0 py0) OVERLORD-ARRIVAL-DEADBAND-TILES))]))
+         [else
+          (set! drop-perim-pool-rev (cons ov drop-perim-pool-rev))]))
+
+     ;; Unified Sticky Vision-Post Allocator (`overlord-id -> post-id` persisted in `scout-state`):
+     ;; Once assigned to a valid safe vision post (within <=20.0t or already en route),
+     ;; keep assignment sticky unless Overlord dies/morphs/flees AA or an unassigned post
+     ;; saves >=10.0t travel distance after >=180f (8.0s) reassignment cooldown.
+     (define drop-pool
+       (sort (reverse drop-perim-pool-rev)
+             <
+             #:key (lambda (u) (let ([id (hash-ref u 'id 0)]) (if (real? id) id 0)))))
+     (define sticky-ht
+       (if mut-scout-st?
+           (let ([existing (hash-ref scout-state 'ov-post-assignments #f)])
+             (if (and (hash? existing) (not (immutable? existing)))
+                 existing
+                 (let ([ht (make-hasheqv)])
+                   (hash-set! scout-state 'ov-post-assignments ht)
+                   ht)))
+           (make-hasheqv)))
+     ;; Prune dead, morphed, or AA-fleeing Overlords from `sticky-ht`
+     (define live-drop-id-ht
+       (for/hasheqv ([ov (in-list drop-pool)])
+         (values (hash-ref ov 'id 0) #t)))
+     (for ([k (in-list (hash-keys sticky-ht))])
+       (unless (hash-has-key? live-drop-id-ht k)
+         (hash-remove! sticky-ht k)))
+
+     (define raw-perim-cands
+       (if (pair? perim-posts)
+           perim-posts
+           (list safe-nat-pod1 safe-nat-pod2)))
+     (define safe-perim-posts
+       (filter (lambda (pt)
+                 (not (local-aa-threat-point (car pt) (cdr pt) fp enemy-units enemy-buildings OVERLORD-AA-FLEE-RADIUS)))
+               raw-perim-cands))
+
+     (define claimed-posts '())
+     (define (post-already-claimed? px0 py0)
+       (for/or ([cp (in-list claimed-posts)])
+         (fl< (pt-dist px0 py0 (car cp) (cdr cp)) OVERLORD-POST-MATCH-TOL-TILES)))
+     (define (unclaimed-safe-posts)
+       (filter (lambda (pt) (not (post-already-claimed? (car pt) (cdr pt))))
+               safe-perim-posts))
+
+     (define assigned-post-by-oid (make-hasheqv))
+     (define unassigned-drop-ovs '())
+
+     ;; Pass 1: Retain sticky posts for Overlords with valid safe persisted posts
+     (for ([ov (in-list drop-pool)])
+       (define oid (hash-ref ov 'id 0))
+       (define ox (to-fl (hash-ref ov 'x bx) bx))
+       (define oy (to-fl (hash-ref ov 'y by) by))
+       (define prev (hash-ref sticky-ht oid #f))
+       (cond
+         [(and (vector? prev) (>= (vector-length prev) 4))
+          (define prev-px (to-fl (vector-ref prev 1) ox))
+          (define prev-py (to-fl (vector-ref prev 2) oy))
+          (define prev-f (let ([vf (vector-ref prev 3)]) (if (exact-integer? vf) vf 0)))
+          (define avail (unclaimed-safe-posts))
+          (define matched-cand
+            (and (pair? avail)
+                 (let ([best (argmin (lambda (pt) (pt-dist prev-px prev-py (car pt) (cdr pt))) avail)])
+                   (and (fl<= (pt-dist prev-px prev-py (car best) (cdr best)) OVERLORD-POST-MATCH-TOL-TILES)
+                        best))))
+          (define prev-still-safe-standalone?
+            (and (not matched-cand)
+                 (not (post-already-claimed? prev-px prev-py))
+                 (not (local-aa-threat-point prev-px prev-py fp enemy-units enemy-buildings OVERLORD-AA-FLEE-RADIUS))
+                 (fl<= (min-dist-to-friendly-base prev-px prev-py) (fl+ OVERLORD-DROP-PERIMETER-MAX-DIST 4.0)))) ; physics: <=30.0t valid perimeter ring
+          (define cur-post (or matched-cand (and prev-still-safe-standalone? (cons prev-px prev-py))))
+          (define sticky-eligible?
+            (and cur-post
+                 (or (fl<= (pt-dist ox oy (car cur-post) (cdr cur-post)) OVERLORD-STICKY-POST-RADIUS-TILES)
+                     (overlord-within-flight-window? ov (car cur-post) (cdr cur-post) prev-f))))
+          (cond
+            [sticky-eligible?
+             (define cur-d (pt-dist ox oy (car cur-post) (cdr cur-post)))
+             (define cd-ready? (>= (- frame prev-f) OVERLORD-STICKY-REASSIGN-CD-FRAMES))
+             (define closer-unassigned
+               (and cd-ready?
+                    (pair? avail)
+                    (let ([best-u (argmin (lambda (pt) (pt-dist ox oy (car pt) (cdr pt))) avail)])
+                      (and (fl<= (fl+ (pt-dist ox oy (car best-u) (cdr best-u))
+                                      OVERLORD-STICKY-REASSIGN-SAVE-TILES)
+                                 cur-d)
+                           best-u))))
+             (define chosen (or closer-unassigned cur-post))
+             (define chosen-f (if closer-unassigned frame prev-f))
+             (set! claimed-posts (cons chosen claimed-posts))
+             (hash-set! sticky-ht oid (vector (canonical-post-id (car chosen) (cdr chosen))
+                                              (car chosen) (cdr chosen) chosen-f))
+             (hash-set! assigned-post-by-oid oid chosen)]
+            [else
+             (hash-remove! sticky-ht oid)
+             (set! unassigned-drop-ovs (cons ov unassigned-drop-ovs))])]
+         [else
+          (set! unassigned-drop-ovs (cons ov unassigned-drop-ovs))]))
+
+     ;; Pass 2: Greedily match remaining unassigned Overlords by shortest travel distance
+     (let loop-unassigned ([rem-ovs (reverse unassigned-drop-ovs)])
+       (when (pair? rem-ovs)
+         (define avail (unclaimed-safe-posts))
+         (cond
+           [(pair? avail)
+            (define best-pair #f)
+            (define best-d +inf.0) ; physics: +inf.0 initial min travel distance
+            (for* ([ov (in-list rem-ovs)]
+                   [pt (in-list avail)])
+              (define ox (to-fl (hash-ref ov 'x bx) bx))
+              (define oy (to-fl (hash-ref ov 'y by) by))
+              (define d (pt-dist ox oy (car pt) (cdr pt)))
+              (when (fl< d best-d)
+                (set! best-d d)
+                (set! best-pair (cons ov pt))))
+            (define chosen-ov (car best-pair))
+            (define chosen-pt (cdr best-pair))
+            (define oid (hash-ref chosen-ov 'id 0))
+            (set! claimed-posts (cons chosen-pt claimed-posts))
+            (hash-set! sticky-ht oid (vector (canonical-post-id (car chosen-pt) (cdr chosen-pt))
+                                             (car chosen-pt) (cdr chosen-pt) frame))
+            (hash-set! assigned-post-by-oid oid chosen-pt)
+            (loop-unassigned (filter (lambda (u) (not (equal? (hash-ref u 'id 0) oid))) rem-ovs))]
+           [else
+            ;; Surplus Overlords beyond perimeter ring hold deterministic tag-hash home reserve
+            (for ([ov (in-list rem-ovs)])
+              (define oid (hash-ref ov 'id 0))
+              (define ang (fl* (exact->inexact (modulo (max 0 oid) 8)) 0.7853981633974483)) ; physics: 2*pi/8 octant spacing
+              (define rpt
+                (cons (clamp-coord (fl+ safe-home-x (fl* 4.0 (cos ang))) 4.0 max-x)
+                      (clamp-coord (fl+ safe-home-y (fl* 4.0 (sin ang))) 4.0 max-y)))
+              (hash-set! sticky-ht oid (vector (canonical-post-id (car rpt) (cdr rpt))
+                                               (car rpt) (cdr rpt) frame))
+              (hash-set! assigned-post-by-oid oid rpt))])))
+
+     ;; Emit Drop-Perimeter assignments in deterministic order
+     (for ([ov (in-list drop-pool)])
+       (define oid (hash-ref ov 'id 0))
+       (define ox (to-fl (hash-ref ov 'x bx) bx))
+       (define oy (to-fl (hash-ref ov 'y by) by))
+       (define post (hash-ref assigned-post-by-oid oid #f))
+       (when post
+         (define px0 (car post))
+         (define py0 (cdr post))
+         (record-assignment! oid 'drop-perimeter px0 py0
+                             (list 'overlord-scout oid px0 py0)
+                             (fl>= (pt-dist ox oy px0 py0) OVERLORD-ARRIVAL-DEADBAND-TILES))))
 
      (overlord-vision-plan
       (reverse assignments)

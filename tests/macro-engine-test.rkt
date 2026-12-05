@@ -3293,6 +3293,614 @@
                   (orders-have-sym? zvt-upg-ords 'zerg-ground-armor-2))
               "w27-d13: Mature 3-base ZvT continues +2/+2 Evolution Chamber upgrades despite outer standoff"))
 
+;; =============================================================================
+;; Suite 13: Wave 29 Situation-Conditioned Macro Curves (Anti-Capital-Air,
+;;           Anti-2Base/+2 Timing Hold & Tech Density, and 1-Base Graduation)
+;; =============================================================================
+(printf "[13/13] Verifying Wave 29 Situation-Conditioned Macro Curves (Anti-Capital-Air, Anti-Timing, & 1-Base Graduation)...\n")
+
+;; (w29-a) TvT vs Mass Battlecruiser / Passive Capital-Air Turtle:
+;;   - Scores and weights `thor` (High Impact Payload) + `viking-fighter` + `raven` + `battlecruiser`
+;;     far above 6-damage Marines against +2 Armored Massive Battlecruisers;
+;;   - Scales infrastructure from 3 Barracks / 1 Factory / 1 Starport to `>= 4` Starports +
+;;     `>= 2` Factories + `2` Armories + `fusion-core` (keeping Barracks `<= 4`), attaches mixed
+;;     `factory-techlab` + `starport-reactor` + `starport-techlab`, and trains all 4 anti-BC units;
+;;   - Unlocks proactive 5th-7th base expansion (`>= 650M` bank surge, `'anti-turtle` posture).
+(let ()
+  (define owm-mass-bc
+    (mk-owm-summary #:frame 14000 #:enemy-race 'Terran #:confirmed-bases 4
+                    #:confirmed-geysers 8 #:happy-bases 4 #:est-workers 66
+                    #:believed-army-sup 120 #:believed-army-val 14000 #:imminent-sup 0
+                    #:prod-cnt 6 #:req-aa? #t #:siege-turtle-cnt 6
+                    #:known-bldgs (hasheq 'starport 4 'starport-techlab 4 'fusion-core 1 'armory 2
+                                          'planetary-fortress 2 'missile-turret 8)
+                    #:known-units (hasheq 'battlecruiser 20 'siege-tank-sieged 3)))
+  (define anchors-bc
+    (hasheq 'main (cons 32.0 32.0)
+            'natural (cons 52.0 32.0)
+            'wall (cons 44.0 34.0)
+            'third (cons 72.0 32.0)
+            'enemy-capital-air-count 20
+            'enemy-upgrades '(terran-ship-weapons-2 terran-vehicle-and-ship-armor-2)
+            'enemy-max-atk-upg 2
+            'enemy-max-arm-upg 2))
+  (define inp-tvt-bc0
+    (mk-step-input #:frame 14000 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 720 #:gas 480 #:supply-used 98 #:supply-cap 150
+                   #:mineral-harvesters 44 #:gas-harvesters 16
+                   #:ready-bldgs (hasheq 'orbital-command 3 'planetary-fortress 1 'supply-depot 12
+                                         'refinery 6 'barracks 3 'barracks-reactor 2 'barracks-techlab 1
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                         'engineering-bay 1)
+                   #:units (hasheq 'scv 60 'marine 12 'siege-tank 2 'medivac 2)
+                   #:researched-upgrades '(stimpack combat-shield)
+                   #:owm owm-mass-bc
+                   #:anchors-xy anchors-bc))
+  (define dist-tvt-bc (build-believed-enemy-distribution inp-tvt-bc0))
+  (check-true (>= (hash-ref dist-tvt-bc 'battlecruiser 0.0) 20.0)
+              "w29-a1: build-believed-enemy-distribution preserves >= 20 tracked Battlecruisers")
+  (define sc-tvt-bc (score-candidate-combat-units inp-tvt-bc0 dist-tvt-bc #:m-rate-sec 36.0 #:g-rate-sec 16.0))
+  (check-true (> (hash-ref sc-tvt-bc 'thor 0.0) (hash-ref sc-tvt-bc 'marine 0.0))
+              "w29-a2: High Impact Payload Thor scores strictly above Marine vs +2 Armored Battlecruisers")
+  (check-true (> (hash-ref sc-tvt-bc 'viking-fighter 0.0) (hash-ref sc-tvt-bc 'marine 0.0))
+              "w29-a3: 9t Armored-bonus Viking scores strictly above Marine vs Battlecruisers")
+  (check-true (> (hash-ref sc-tvt-bc 'raven 0.0) (hash-ref sc-tvt-bc 'marine 0.0))
+              "w29-a4: Interference Matrix / Anti-Armor Raven is candidate-scored strictly above Marine vs Battlecruisers")
+  (check-true (> (hash-ref sc-tvt-bc 'battlecruiser 0.0) (hash-ref sc-tvt-bc 'marine 0.0))
+              "w29-a5: Yamato Battlecruiser scores strictly above Marine vs mass Battlecruisers")
+
+  (define mix-tvt-bc
+    (compute-target-comp-mix 'Terran sc-tvt-bc dist-tvt-bc
+                             (hasheq 'marine 0.50 'siege-tank 0.30 'medivac 0.20)))
+  (define anti-bc-share
+    (+ (hash-ref mix-tvt-bc 'thor 0.0)
+       (hash-ref mix-tvt-bc 'viking-fighter 0.0)
+       (hash-ref mix-tvt-bc 'raven 0.0)
+       (hash-ref mix-tvt-bc 'battlecruiser 0.0)))
+  (check-true (>= anti-bc-share 0.75)
+              (format "w29-a6: Terran comp-mix allocates >= 75% weight to Thor+Viking+Raven+BC vs 20 BCs (got ~a)"
+                      anti-bc-share))
+  (check-true (<= (hash-ref mix-tvt-bc 'marine 0.0) 0.15)
+              "w29-a7: Terran comp-mix suppresses 6-damage Marine share <= 15% vs +2 Armored Battlecruisers")
+
+  ;; Proactive 5th-7th base expansion check (`680M >= 650M` bank surge on 4 bases with `< 0.25` home threat):
+  (define out-tvt-exp4 (step-macro-engine! (make-macro-engine-state) inp-tvt-bc0))
+  (check-equal? (macro-step-output-posture out-tvt-exp4) 'anti-turtle
+                "w29-a8: Passive capital-air fleet (< 0.25 home threat) engages anti-turtle map-control posture")
+  (check-true (>= (macro-step-output-target-bases out-tvt-exp4) 5)
+              "w29-a9: 4-base Terran vs passive Battlecruiser turtle unlocks >= 5 target bases at 720M")
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-tvt-exp4) 'command-center)
+                  (reservations-have-sym? (macro-step-output-reservations out-tvt-exp4) 'command-center))
+              "w29-a10: 4-base Terran commits or reserves 5th Command Center at >= 650M vs passive BC turtle")
+
+  ;; Closed-loop multi-step facility & fleet rollout on 5 bases (`60w`, steady 5-base + 8-Refinery income):
+  ;; verifies Terran scales to `>= 4` Starports + `>= 2` Factories + `2` Armories + `fusion-core`
+  ;; (keeping `barracks <= 4`) and produces `thor`, `viking-fighter`, `raven`, and `battlecruiser`!
+  (define st-bc-sim (make-macro-engine-state))
+  (define sim-bldgs
+    (make-hasheq (list (cons 'orbital-command 3) (cons 'planetary-fortress 2)
+                       (cons 'supply-depot 18) (cons 'refinery 8)
+                       (cons 'barracks 3) (cons 'barracks-reactor 2) (cons 'barracks-techlab 1)
+                       (cons 'factory 1) (cons 'factory-techlab 1)
+                       (cons 'starport 1) (cons 'starport-reactor 1)
+                       (cons 'engineering-bay 1))))
+  (define sim-units
+    (make-hasheq (list (cons 'scv 60) (cons 'marine 10) (cons 'siege-tank 2) (cons 'medivac 2))))
+  (define sim-upgs (list 'stimpack 'combat-shield))
+  (define sim-min 650)
+  (define sim-gas 500)
+  (for ([step-idx (in-range 28)])
+    (define sup-used
+      (+ (hash-ref sim-units 'scv 0)
+         (* 1 (hash-ref sim-units 'marine 0))
+         (* 3 (hash-ref sim-units 'siege-tank 0))
+         (* 2 (hash-ref sim-units 'medivac 0))
+         (* 2 (hash-ref sim-units 'viking-fighter 0))
+         (* 2 (hash-ref sim-units 'raven 0))
+         (* 6 (hash-ref sim-units 'thor 0))
+         (* 6 (hash-ref sim-units 'battlecruiser 0))))
+    (define rdy-imm (for/hasheq ([(k v) (in-hash sim-bldgs)]) (values k v)))
+    (define units-imm (for/hasheq ([(k v) (in-hash sim-units)]) (values k v)))
+    (define n-fac (hash-ref sim-bldgs 'factory 0))
+    (define n-fac-tl (hash-ref sim-bldgs 'factory-techlab 0))
+    (define n-fac-rx (hash-ref sim-bldgs 'factory-reactor 0))
+    (define n-sp (hash-ref sim-bldgs 'starport 0))
+    (define n-sp-tl (hash-ref sim-bldgs 'starport-techlab 0))
+    (define n-sp-rx (hash-ref sim-bldgs 'starport-reactor 0))
+    (define open-imm
+      (hasheq 'worker 40
+              'townhall-any (+ (hash-ref sim-bldgs 'orbital-command 0)
+                               (hash-ref sim-bldgs 'planetary-fortress 0)
+                               (hash-ref sim-bldgs 'command-center 0))
+              'barracks (max 0 (- (hash-ref sim-bldgs 'barracks 0) 3))
+              'barracks-reactor (* 2 (hash-ref sim-bldgs 'barracks-reactor 0))
+              'barracks-techlab (hash-ref sim-bldgs 'barracks-techlab 0)
+              'factory (max 0 (- n-fac (+ n-fac-tl n-fac-rx)))
+              'factory-techlab n-fac-tl
+              'factory-reactor (* 2 n-fac-rx)
+              'starport (max 0 (- n-sp (+ n-sp-tl n-sp-rx)))
+              'starport-techlab n-sp-tl
+              'starport-reactor (* 2 n-sp-rx)
+              'armory (hash-ref sim-bldgs 'armory 0)
+              'fusion-core (hash-ref sim-bldgs 'fusion-core 0)))
+    (define step-in
+      (mk-step-input #:frame (+ 14500 (* step-idx 112))
+                     #:race 'Terran #:enemy-race 'Terran
+                     #:minerals sim-min #:gas sim-gas
+                     #:supply-used (min 196 sup-used) #:supply-cap 200
+                     #:mineral-harvesters 40 #:gas-harvesters 20
+                     #:ready-bldgs rdy-imm #:units units-imm
+                     #:researched-upgrades sim-upgs
+                     #:open-slots open-imm
+                     #:owm owm-mass-bc
+                     #:anchors-xy anchors-bc))
+    (define step-out (step-macro-engine! st-bc-sim step-in))
+    (for ([o (in-list (macro-step-output-orders step-out))])
+      (define sym (macro-order-sym o))
+      (define cnt (macro-order-count o))
+      (define nd (lookup-sc2-tech-node sym))
+      (when nd
+        (set! sim-min (max 0 (- sim-min (* cnt (sc2-tech-node-min-cost nd)))))
+        (set! sim-gas (max 0 (- sim-gas (* cnt (sc2-tech-node-gas-cost nd))))))
+      (case (macro-order-kind o)
+        [(build expand addon)
+         (hash-set! sim-bldgs sym (+ (hash-ref sim-bldgs sym 0) cnt))]
+        [(morph-bldg)
+         (when (and (memq sym '(orbital-command planetary-fortress))
+                    (> (hash-ref sim-bldgs 'command-center 0) 0))
+           (hash-set! sim-bldgs 'command-center (sub1 (hash-ref sim-bldgs 'command-center 0)))
+           (hash-set! sim-bldgs sym (add1 (hash-ref sim-bldgs sym 0))))]
+        [(train-batch morph-unit-batch warp-in-batch)
+         (hash-set! sim-units sym (+ (hash-ref sim-units sym 0) cnt))]
+        [(research)
+         (unless (memq sym sim-upgs)
+           (set! sim-upgs (cons sym sim-upgs)))]))
+    (set! sim-min (min 1400 (+ sim-min 290)))
+    (set! sim-gas (min 1100 (+ sim-gas 210))))
+
+  (check-true (>= (hash-ref sim-bldgs 'starport 0) 4)
+              (format "w29-a11: Closed-loop TvT vs mass BC scales to >= 4 Starports (got ~a)"
+                      (hash-ref sim-bldgs 'starport 0)))
+  (check-true (>= (hash-ref sim-bldgs 'factory 0) 2)
+              (format "w29-a12: Closed-loop TvT vs mass BC scales to >= 2 Factories (got ~a)"
+                      (hash-ref sim-bldgs 'factory 0)))
+  (check-true (>= (hash-ref sim-bldgs 'armory 0) 2)
+              (format "w29-a13: Closed-loop TvT vs mass BC unlocks 2 Armories for vehicle/ship upgrades + Thors (got ~a)"
+                      (hash-ref sim-bldgs 'armory 0)))
+  (check-true (>= (hash-ref sim-bldgs 'fusion-core 0) 1)
+              "w29-a14: Closed-loop TvT vs mass BC unlocks Fusion Core for Battlecruisers")
+  (check-true (<= (hash-ref sim-bldgs 'barracks 0) 4)
+              (format "w29-a15: Composition-conditioned infra scaler keeps Barracks <= 4 instead of 8-Rax Marine dump (got ~a)"
+                      (hash-ref sim-bldgs 'barracks 0)))
+  (check-true (and (>= (hash-ref sim-bldgs 'starport-reactor 0) 1)
+                   (>= (hash-ref sim-bldgs 'starport-techlab 0) 1)
+                   (>= (hash-ref sim-bldgs 'factory-techlab 0) 2))
+              "w29-a16: Addon planner maintains mixed starport-reactor + starport-techlab + >=2 factory-techlab")
+  (check-true (>= (hash-ref sim-units 'thor 0) 2)
+              (format "w29-a17: Closed-loop TvT vs mass BC produces Thors (got ~a)"
+                      (hash-ref sim-units 'thor 0)))
+  (check-true (>= (hash-ref sim-units 'viking-fighter 0) 4)
+              (format "w29-a18: Closed-loop TvT vs mass BC produces Vikings (got ~a)"
+                      (hash-ref sim-units 'viking-fighter 0)))
+  (check-true (and (>= (hash-ref sim-units 'raven 0) 1)
+                   (<= (hash-ref sim-units 'raven 0) 6))
+              (format "w29-a19: Closed-loop TvT vs mass BC produces bounded Ravens 1..6 (got ~a)"
+                      (hash-ref sim-units 'raven 0)))
+  (check-true (>= (hash-ref sim-units 'battlecruiser 0) 1)
+              (format "w29-a20: Closed-loop TvT vs mass BC produces Battlecruisers once Fusion Core completes (got ~a)"
+                      (hash-ref sim-units 'battlecruiser 0)))
+  (define tot-sim-bases
+    (+ (hash-ref sim-bldgs 'orbital-command 0)
+       (hash-ref sim-bldgs 'planetary-fortress 0)
+       (hash-ref sim-bldgs 'command-center 0)))
+  (check-true (>= tot-sim-bases 6)
+              (format "w29-a21: Closed-loop TvT vs passive BC turtle proactively expands to >= 6 bases (got ~a)"
+                      tot-sim-bases)))
+
+;; (w29-b) Zerg & Protoss Anti-Capital-Air Scaling (Corruptor+Viper+Hydra+Spore & Tempest+VoidRay+Stargates):
+(let ()
+  (define owm-cap-air
+    (mk-owm-summary #:frame 13500 #:enemy-race 'Terran #:confirmed-bases 3
+                    #:confirmed-geysers 6 #:happy-bases 3 #:est-workers 58
+                    #:believed-army-sup 84 #:believed-army-val 9800 #:imminent-sup 0
+                    #:req-aa? #t #:siege-turtle-cnt 4
+                    #:known-bldgs (hasheq 'starport 3 'fusion-core 1)
+                    #:known-units (hasheq 'battlecruiser 12)))
+
+  ;; 1. Zerg vs 12 Battlecruisers: promotes `corruptor + viper + hydralisk`, unlocks `spire`/`hive`, builds `spore-crawler`!
+  (define inp-z-bc
+    (mk-step-input #:frame 13500 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 680 #:gas 480 #:supply-used 96 #:supply-cap 140 #:larva-count 6
+                   #:mineral-harvesters 42 #:gas-harvesters 16
+                   #:ready-bldgs (hasheq 'hive 1 'hatchery 3 'extractor 6 'spawning-pool 1
+                                         'hydralisk-den 1 'infestation-pit 1 'spire 1)
+                   #:units (hasheq 'drone 58 'queen 4 'corruptor 4 'hydralisk 6 'overlord 14)
+                   #:researched-upgrades '(metabolic-boost grooved-spines muscular-augments)
+                   #:owm owm-cap-air))
+  (define dist-z-bc (build-believed-enemy-distribution inp-z-bc))
+  (define sc-z-bc (score-candidate-combat-units inp-z-bc dist-z-bc #:m-rate-sec 36.0 #:g-rate-sec 16.0))
+  (define mix-z-bc
+    (compute-target-comp-mix 'Zerg sc-z-bc dist-z-bc
+                             (hasheq 'roach 0.50 'hydralisk 0.50)))
+  (check-true (>= (+ (hash-ref mix-z-bc 'corruptor 0.0)
+                     (hash-ref mix-z-bc 'viper 0.0)
+                     (hash-ref mix-z-bc 'hydralisk 0.0))
+                  0.75)
+              "w29-b1: Zerg comp-mix allocates >= 75% to Corruptor + Viper + Hydralisk vs mass Battlecruisers")
+  (define st-z-bc (make-macro-engine-state))
+  (define out-z-bc (step-macro-engine! st-z-bc inp-z-bc))
+  (define z-bc-ords (macro-step-output-orders out-z-bc))
+  (define z-bc-resv (macro-step-output-reservations out-z-bc))
+  (check-true (or (orders-have-sym? z-bc-ords 'corruptor)
+                  (orders-have-sym? z-bc-ords 'viper)
+                  (orders-have-sym? z-bc-ords 'hydralisk)
+                  (reservations-have-sym? z-bc-resv 'corruptor))
+              "w29-b2: Zerg commits or reserves Corruptor/Viper/Hydralisk alongside 5th Hatch + Flyer +1 vs 12 BCs")
+  (check-true (orders-have-sym? z-bc-ords 'spore-crawler)
+              "w29-b3: Zerg builds proactive Spore Crawler protection vs >= 2 enemy capital ships")
+  ;; While 5th Hatchery is completing (`pend-bases = 1`), next step morphs Corruptor/Viper/Hydralisk directly!
+  (define out-z-bc2
+    (step-macro-engine!
+     st-z-bc
+     (mk-step-input #:frame 13612 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 780 #:gas 520 #:supply-used 102 #:supply-cap 146 #:larva-count 6
+                    #:mineral-harvesters 44 #:gas-harvesters 18
+                    #:ready-bldgs (hasheq 'hive 1 'hatchery 3 'extractor 7 'spawning-pool 1
+                                          'evolution-chamber 2 'spore-crawler 4 'baneling-nest 1
+                                          'hydralisk-den 1 'infestation-pit 1 'spire 1)
+                    #:total-bldgs (hasheq 'hive 1 'hatchery 4 'extractor 7 'spawning-pool 1
+                                          'evolution-chamber 2 'spore-crawler 4 'baneling-nest 1
+                                          'hydralisk-den 1 'infestation-pit 1 'spire 1)
+                    #:open-slots (hasheq 'worker 44 'larva 6 'townhall-any 4)
+                    #:units (hasheq 'drone 62 'queen 4 'corruptor 4 'hydralisk 6 'overseer 2 'overlord 14)
+                    #:researched-upgrades '(metabolic-boost grooved-spines muscular-augments zerg-flyer-weapons-1)
+                    #:owm owm-cap-air)))
+  (define z-bc2-ords (macro-step-output-orders out-z-bc2))
+  (check-true (or (orders-have-sym? z-bc2-ords 'corruptor)
+                  (orders-have-sym? z-bc2-ords 'viper)
+                  (orders-have-sym? z-bc2-ords 'hydralisk))
+              "w29-b3b: Saturated Zerg directly morphs Corruptor/Viper/Hydralisk vs mass Battlecruisers")
+
+  ;; 2. Protoss vs 12 Battlecruisers: promotes `tempest + void-ray + high-templar/archon`, unlocks `fleet-beacon`,
+  ;;    and scales `stargate` beyond 1 instead of pure Gateway spam!
+  (define inp-p-bc
+    (mk-step-input #:frame 13500 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 700 #:gas 450 #:supply-used 94 #:supply-cap 140
+                   #:mineral-harvesters 42 #:gas-harvesters 16
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 12 'assimilator 6
+                                         'warp-gate 4 'cybernetics-core 1 'stargate 1
+                                         'twilight-council 1 'templar-archive 1)
+                   #:open-slots (hasheq 'worker 42 'nexus 3 'warp-gate 4 'stargate 1)
+                   #:units (hasheq 'probe 58 'stalker 8 'void-ray 2 'high-templar 2)
+                   #:researched-upgrades '(warp-gate-research)
+                   #:owm owm-cap-air))
+  (define dist-p-bc (build-believed-enemy-distribution inp-p-bc))
+  (define sc-p-bc (score-candidate-combat-units inp-p-bc dist-p-bc #:m-rate-sec 36.0 #:g-rate-sec 16.0))
+  (define mix-p-bc
+    (compute-target-comp-mix 'Protoss sc-p-bc dist-p-bc
+                             (hasheq 'zealot 0.45 'stalker 0.55)))
+  (check-true (>= (+ (hash-ref mix-p-bc 'tempest 0.0)
+                     (hash-ref mix-p-bc 'void-ray 0.0)
+                     (hash-ref mix-p-bc 'carrier 0.0)
+                     (hash-ref mix-p-bc 'high-templar 0.0)
+                     (hash-ref mix-p-bc 'archon 0.0))
+                  0.65)
+              "w29-b4: Protoss comp-mix shifts >= 65% into Tempest/VoidRay/Carrier/HT/Archon vs Battlecruisers")
+  (define st-p-bc (make-macro-engine-state))
+  (define out-p-bc (step-macro-engine! st-p-bc inp-p-bc))
+  (define p-bc-ords (macro-step-output-orders out-p-bc))
+  (define p-bc-resv (macro-step-output-reservations out-p-bc))
+  (check-true (or (orders-have-sym? p-bc-ords 'fleet-beacon)
+                  (reservations-have-sym? p-bc-resv 'fleet-beacon))
+              "w29-b5: Protoss unlocks Fleet Beacon promptly vs capital air on >= 3 bases")
+  ;; While 5th Nexus is completing (`pend-bases = 1`) and Fleet Beacon is ready, scales 2nd-4th Stargate and produces Tempest/VoidRay!
+  (define out-p-bc2
+    (step-macro-engine!
+     st-p-bc
+     (mk-step-input #:frame 13612 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 1020 #:gas 650 #:supply-used 102 #:supply-cap 148
+                    #:mineral-harvesters 46 #:gas-harvesters 18
+                    #:ready-bldgs (hasheq 'nexus 4 'pylon 14 'assimilator 7 'photon-cannon 4
+                                          'warp-gate 4 'cybernetics-core 1 'stargate 1 'fleet-beacon 1
+                                          'twilight-council 1 'templar-archive 1 'robotics-facility 1)
+                    #:total-bldgs (hasheq 'nexus 5 'pylon 14 'assimilator 7 'photon-cannon 4
+                                          'warp-gate 4 'cybernetics-core 1 'stargate 1 'fleet-beacon 1
+                                          'twilight-council 1 'templar-archive 1 'robotics-facility 1)
+                    #:open-slots (hasheq 'worker 46 'townhall-any 4 'warp-gate 4 'stargate 1)
+                    #:units (hasheq 'probe 64 'observer 2 'stalker 8 'void-ray 2 'high-templar 2)
+                    #:researched-upgrades '(warp-gate-research blink charge protoss-air-weapons-1)
+                    #:owm owm-cap-air)))
+  (define p-bc2-ords (macro-step-output-orders out-p-bc2))
+  (define p-bc2-resv (macro-step-output-reservations out-p-bc2))
+  (check-true (or (orders-have-sym? p-bc2-ords 'stargate)
+                  (reservations-have-sym? p-bc2-resv 'stargate))
+              "w29-b6: Composition-conditioned Protoss infra scaler adds 2nd-4th Stargate with only 4 Warp-Gates")
+  (check-true (or (orders-have-sym? p-bc2-ords 'tempest)
+                  (orders-have-sym? p-bc2-ords 'void-ray))
+              "w29-b7: Protoss produces Tempest/Void Ray once Fleet Beacon is ready"))
+
+;; (w29-c) ZvP vs 8:00 +2 Immortal / Colossus / Chargelot / Archon Sharp Timing Push:
+;;   - Raises fog-army safety weight (`0.35 -> 0.78..0.90`) and holds Zerg `W* <= 52` (`46..52` band)
+;;     with `0` Drone orders and `B* <= 3` on `52` Drones & `1,450` Roach army until `>= 0.85x` safety parity,
+;;     then cleanly releases `W*` once parity is achieved;
+;;   - Unlocks and produces `ravager` + `hydralisk` + `lurker` + `baneling` alongside `roach` on 3 bases!
+(let ()
+  (define owm-zvp-timing
+    (mk-owm-summary #:frame 10752 #:enemy-race 'Protoss #:confirmed-bases 2
+                    #:confirmed-geysers 4 #:happy-bases 3 #:est-workers 44
+                    #:stopped-expanding? #f
+                    #:believed-army-sup 42 #:believed-army-val 3150 #:imminent-sup 14
+                    #:prod-cnt 7
+                    #:known-bldgs (hasheq 'nexus 2 'gateway 7 'cybernetics-core 1 'forge 2
+                                          'twilight-council 1 'robotics-facility 1 'robotics-bay 1
+                                          'templar-archive 1)
+                    #:known-units (hasheq 'zealot 10 'stalker 6 'immortal 3 'colossus 1 'archon 1)))
+  (define anchors-zvp-timing
+    (hasheq 'main (cons 32.0 32.0)
+            'natural (cons 52.0 32.0)
+            'wall (cons 44.0 34.0)
+            'third (cons 72.0 32.0)
+            'enemy-upgrades '(protoss-ground-weapons-2 protoss-ground-armor-1 charge extended-thermal-lance)
+            'enemy-max-atk-upg 2
+            'enemy-max-arm-upg 1))
+
+  ;; 1. Under-parity Zerg (`52` Drones, `14` Roaches + `1` Zerglingpair = `1,450` army value vs `3,150` +2 Protoss timing):
+  (define inp-zvp-under
+    (mk-step-input #:frame 10752 #:race 'Zerg #:enemy-race 'Protoss
+                   #:minerals 520 #:gas 320 #:supply-used 84 #:supply-cap 122 #:larva-count 6
+                   #:mineral-harvesters 40 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'lair 1 'hatchery 2 'extractor 4 'spawning-pool 1
+                                         'roach-warren 1 'hydralisk-den 1 'baneling-nest 1)
+                   #:units (hasheq 'drone 52 'queen 4 'roach 14 'zergling 2 'overlord 12)
+                   #:researched-upgrades '(metabolic-boost glial-reconstitution zerg-missile-weapons-1)
+                   #:owm owm-zvp-timing
+                   #:anchors-xy anchors-zvp-timing))
+  (define st-zvp-under (make-macro-engine-state))
+  (define out-zvp-under (step-macro-engine! st-zvp-under inp-zvp-under))
+  (define wstar-under (macro-step-output-worker-target out-zvp-under))
+  (define bstar-under (macro-step-output-target-bases out-zvp-under))
+  (define ords-under (macro-step-output-orders out-zvp-under))
+  (check-true (and (>= wstar-under 46) (<= wstar-under 52))
+              (format "w29-c1: ZvP vs 8:00 +2 Immortal/Colossus timing holds W* in 46..52 scenario band (got ~a)"
+                      wstar-under))
+  (check-false (orders-have-sym? ords-under 'drone)
+               "w29-c2: Zerg NEVER over-drones past 52 on 1,450 Roach army into 8:00 +2 Protoss timing")
+  (check-true (<= bstar-under 3)
+              (format "w29-c3: Zerg holds greedy 4th Hatchery (B* <= 3) until timing parity is met (got ~a)"
+                      bstar-under))
+
+  ;; 2. Parity-achieved Zerg (`3,200+` army value >= 0.85 * safety floor): releases `W* >= 58`!
+  (define inp-zvp-parity
+    (mk-step-input #:frame 10752 #:race 'Zerg #:enemy-race 'Protoss
+                   #:minerals 520 #:gas 320 #:supply-used 118 #:supply-cap 146 #:larva-count 6
+                   #:mineral-harvesters 40 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'lair 1 'hatchery 2 'extractor 4 'spawning-pool 1
+                                         'roach-warren 1 'hydralisk-den 1 'lurker-den 1 'baneling-nest 1)
+                   #:units (hasheq 'drone 52 'queen 4 'roach 10 'ravager 5 'hydralisk 8 'lurker 3 'baneling 4 'overlord 15)
+                   #:researched-upgrades '(metabolic-boost glial-reconstitution grooved-spines muscular-augments
+                                           zerg-missile-weapons-1 zerg-ground-armor-1)
+                   #:owm owm-zvp-timing
+                   #:anchors-xy anchors-zvp-timing))
+  (define out-zvp-parity (step-macro-engine! (make-macro-engine-state) inp-zvp-parity))
+  (check-true (>= (macro-step-output-worker-target out-zvp-parity) 58)
+              (format "w29-c4: Once Zerg achieves >= 0.85x army value/supply parity, W* releases >= 58 (got ~a)"
+                      (macro-step-output-worker-target out-zvp-parity)))
+
+  ;; 3. Closed-loop ZvP anti-timing tech density rollout (`50` Drones on 3 bases starting on pure T1 Roaches):
+  ;;    unlocks `baneling-nest`, `hydralisk-den`, and `lurker-den`, keeps Drones `<= 52` while under parity,
+  ;;    and produces `ravager`, `hydralisk`, `lurker`, and `baneling` alongside `roach`!
+  (define dist-zvp (build-believed-enemy-distribution inp-zvp-under))
+  (define sc-zvp (score-candidate-combat-units inp-zvp-under dist-zvp #:m-rate-sec 34.0 #:g-rate-sec 12.0))
+  (check-true (> (hash-ref sc-zvp 'ravager 0.0) 0.0)
+              "w29-c5: Non-Armored Corrosive-Bile Ravager gets positive score vs Immortal/Colossus/Archon timing")
+  (check-true (> (hash-ref sc-zvp 'lurker 0.0) (hash-ref sc-zvp 'roach 0.0))
+              "w29-c6: Armored-bonus splash Lurker scores strictly above T1 Roach vs Protoss ground timing")
+  (define mix-zvp
+    (compute-target-comp-mix 'Zerg sc-zvp dist-zvp
+                             (hasheq 'roach 0.45 'hydralisk 0.35 'zergling 0.20)))
+  (check-true (<= (hash-ref mix-zvp 'baneling 0.0) 0.180001)
+              "w29-c7: Baneling share stays bounded <= 18% against mixed Armored/Light Protoss timing")
+  (check-true (>= (+ (hash-ref mix-zvp 'ravager 0.0)
+                     (hash-ref mix-zvp 'hydralisk 0.0)
+                     (hash-ref mix-zvp 'lurker 0.0)
+                     (hash-ref mix-zvp 'baneling 0.0))
+                  0.55)
+              "w29-c8: ZvP comp-mix allocates >= 55% to Ravager/Hydralisk/Lurker/Baneling tech density")
+
+  (define st-zvp-sim (make-macro-engine-state))
+  (define z-bldgs
+    (make-hasheq (list (cons 'lair 1) (cons 'hatchery 2) (cons 'extractor 5)
+                       (cons 'spawning-pool 1) (cons 'roach-warren 1))))
+  (define z-units
+    (make-hasheq (list (cons 'drone 50) (cons 'queen 4) (cons 'roach 8) (cons 'overlord 14))))
+  (define z-upgs (list 'metabolic-boost 'glial-reconstitution))
+  (define z-min 480)
+  (define z-gas 320)
+  (define max-drones-under-parity 50)
+  (for ([step-idx (in-range 22)])
+    (define sup-used
+      (+ (hash-ref z-units 'drone 0)
+         (* 2 (hash-ref z-units 'queen 0))
+         (inexact->exact (ceiling (* 0.5 (hash-ref z-units 'zergling 0))))
+         (inexact->exact (ceiling (* 0.5 (hash-ref z-units 'baneling 0))))
+         (* 2 (hash-ref z-units 'roach 0))
+         (* 3 (hash-ref z-units 'ravager 0))
+         (* 2 (hash-ref z-units 'hydralisk 0))
+         (* 3 (hash-ref z-units 'lurker 0))))
+    (define rdy-imm (for/hasheq ([(k v) (in-hash z-bldgs)]) (values k v)))
+    (define units-imm (for/hasheq ([(k v) (in-hash z-units)]) (values k v)))
+    (define open-imm
+      (hasheq 'worker 35 'larva 5 'townhall-any 3
+              'roach (hash-ref z-units 'roach 0)
+              'zergling (hash-ref z-units 'zergling 0)
+              'hydralisk (hash-ref z-units 'hydralisk 0)))
+    (define step-in
+      (mk-step-input #:frame (+ 10200 (* step-idx 96))
+                     #:race 'Zerg #:enemy-race 'Protoss
+                     #:minerals z-min #:gas z-gas
+                     #:supply-used (min 194 sup-used) #:supply-cap 200 #:larva-count 5
+                     #:mineral-harvesters 35 #:gas-harvesters 15
+                     #:ready-bldgs rdy-imm #:units units-imm
+                     #:researched-upgrades z-upgs
+                     #:open-slots open-imm
+                     #:owm owm-zvp-timing
+                     #:anchors-xy anchors-zvp-timing))
+    (define step-out (step-macro-engine! st-zvp-sim step-in))
+    (define ally-v
+      (+ (* 100 (hash-ref z-units 'roach 0))
+         (* 200 (hash-ref z-units 'ravager 0))
+         (* 150 (hash-ref z-units 'hydralisk 0))
+         (* 300 (hash-ref z-units 'lurker 0))
+         (* 75  (hash-ref z-units 'baneling 0))
+         (* 25  (hash-ref z-units 'zergling 0))))
+    (for ([o (in-list (macro-step-output-orders step-out))])
+      (define sym (macro-order-sym o))
+      (define cnt (macro-order-count o))
+      (define nd (lookup-sc2-tech-node sym))
+      (when nd
+        (set! z-min (max 0 (- z-min (* cnt (sc2-tech-node-min-cost nd)))))
+        (set! z-gas (max 0 (- z-gas (* cnt (sc2-tech-node-gas-cost nd))))))
+      (case (macro-order-kind o)
+        [(build expand)
+         (hash-set! z-bldgs sym (+ (hash-ref z-bldgs sym 0) cnt))]
+        [(morph-bldg)
+         (hash-set! z-bldgs sym (+ (hash-ref z-bldgs sym 0) cnt))]
+        [(train-batch morph-unit-batch)
+         (cond
+           [(eq? sym 'ravager)
+            (hash-set! z-units 'roach (max 0 (- (hash-ref z-units 'roach 0) cnt)))
+            (hash-set! z-units 'ravager (+ (hash-ref z-units 'ravager 0) cnt))]
+           [(eq? sym 'lurker)
+            (hash-set! z-units 'hydralisk (max 0 (- (hash-ref z-units 'hydralisk 0) cnt)))
+            (hash-set! z-units 'lurker (+ (hash-ref z-units 'lurker 0) cnt))]
+           [(eq? sym 'baneling)
+            (hash-set! z-units 'zergling (max 0 (- (hash-ref z-units 'zergling 0) cnt)))
+            (hash-set! z-units 'baneling (+ (hash-ref z-units 'baneling 0) cnt))]
+           [(eq? sym 'zergling)
+            (hash-set! z-units 'zergling (+ (hash-ref z-units 'zergling 0) (* 2 cnt)))]
+           [else
+            (hash-set! z-units sym (+ (hash-ref z-units sym 0) cnt))])]
+        [(research)
+         (unless (memq sym z-upgs)
+           (set! z-upgs (cons sym z-upgs)))]))
+    (when (< ally-v 1900)
+      (set! max-drones-under-parity (max max-drones-under-parity (hash-ref z-units 'drone 0))))
+    (set! z-min (min 1200 (+ z-min 250)))
+    (set! z-gas (min 900 (+ z-gas 170))))
+
+  (check-true (<= max-drones-under-parity 52)
+              (format "w29-c9: Closed-loop ZvP holds Drones <= 52 while army value is below safety floor (max=~a)"
+                      max-drones-under-parity))
+  (check-true (and (>= (hash-ref z-bldgs 'baneling-nest 0) 1)
+                   (>= (hash-ref z-bldgs 'hydralisk-den 0) 1)
+                   (>= (hash-ref z-bldgs 'lurker-den 0) 1))
+              "w29-c10: Closed-loop ZvP unlocks Baneling Nest + Hydralisk Den + Lurker Den on 3 bases")
+  (check-true (>= (hash-ref z-units 'ravager 0) 1)
+              "w29-c11: Closed-loop ZvP morphs Ravagers instead of stalling on pure Roaches")
+  (check-true (>= (+ (hash-ref z-units 'hydralisk 0) (hash-ref z-units 'lurker 0)) 2)
+              "w29-c12: Closed-loop ZvP produces Hydralisks and Lurkers")
+  (check-true (>= (hash-ref z-units 'lurker 0) 1)
+              "w29-c13: Closed-loop ZvP feeds Hydralisk parents and morphs Lurkers")
+  (check-true (>= (hash-ref z-units 'baneling 0) 1)
+              "w29-c14: Closed-loop ZvP feeds Zergling parents and morphs Banelings vs Chargelots"))
+
+;; (w29-d) Post-Pressure / Disrupted 1-Base Graduation (`vc` Div-10 Fix across Terran, Zerg, Protoss):
+;;   - When graduating from early pressure (`handoff-active?` on `< 2` ready bases, `home_enemy_val < 200`)
+;;     against a 2-base defender, exits false `'defend-rush`, prioritizes Natural TownHall at `'T0-survival`
+;;     BEFORE worker top-off can drain 300-400M, and recovers Vespene harvesting (`G* >= 3` instead of `0`)!
+(let ()
+  (define owm-2b-defender
+    (mk-owm-summary #:frame 4928 #:enemy-race 'Protoss #:confirmed-bases 2
+                    #:confirmed-geysers 3 #:happy-bases 2 #:est-workers 34
+                    #:believed-army-sup 18 #:believed-army-val 1350 #:imminent-sup 12
+                    #:prod-cnt 4
+                    #:known-bldgs (hasheq 'nexus 2 'gateway 4 'cybernetics-core 1)
+                    #:known-units (hasheq 'stalker 6 'zealot 2)))
+
+  ;; 1. Terran 1-1-1 graduation at 220s (`r-bases = 1`, `410M` -- 1 SCV before CC would drop to `360M < 400M`!):
+  (define t-grad-pb
+    (bo-playbook 'tvp-w29-grad 'TvP 'Terran "111-grad" 'early-pressure "test"
+                 '() (bo-energy-hints '() #f 'immediate 0.0 'inject-first-then-creep) '()
+                 (bo-handoff-spec #t (hasheq 'marine 0.50 'siege-tank 0.30 'medivac 0.20)
+                                  '(factory starport) '(stimpack) 20 180.0 2)
+                 #f))
+  (define out-t-grad
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 4928 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 410 #:gas 60 #:supply-used 31 #:supply-cap 47
+                    #:mineral-harvesters 18 #:gas-harvesters 3
+                    #:ready-bldgs (hasheq 'orbital-command 1 'supply-depot 3 'refinery 2
+                                          'barracks 1 'barracks-reactor 1
+                                          'factory 1 'factory-techlab 1 'starport 1)
+                    #:open-slots (hasheq 'worker 18 'townhall-any 1 'barracks-reactor 2
+                                         'factory-techlab 1 'starport 1)
+                    #:units (hasheq 'scv 21 'marine 6 'siege-tank 1)
+                    #:owm owm-2b-defender
+                    #:override-playbook t-grad-pb)))
+  (define t-grad-ords (macro-step-output-orders out-t-grad))
+  (define t-grad-gs (flow-stoichiometry-report-target-gas-workers (macro-step-output-flow-report out-t-grad)))
+  (check-equal? (macro-step-output-posture out-t-grad) 'macro-expand
+                "w29-d1: 1-base Terran graduating with 0 home enemy threat exits false defend-rush into macro-expand")
+  (check-true (>= (macro-step-output-target-bases out-t-grad) 2)
+              "w29-d2: Disrupted 1-base Terran graduation sets target-bases >= 2 immediately")
+  (check-true (orders-have-sym? t-grad-ords 'command-center)
+              "w29-d3: Natural Command Center commits at T0-survival BEFORE SCV top-off drains 410M below 400M")
+  (check-true (>= t-grad-gs 3)
+              (format "w29-d4: 1-base Terran graduation recovers Vespene stoichiometry G* >= 3 instead of G*=0 (got ~a)"
+                      t-grad-gs))
+
+  ;; 2. Zerg 12-Pool graduation at 195s (`r-bases = 1`, `320M` -- 1 Drone before Hatchery would drop to `270M < 300M`!):
+  (define z-grad-pb
+    (bo-playbook 'zvp-w29-grad 'ZvP 'Zerg "12p-grad" 'cheese "test"
+                 '() (bo-energy-hints '() #f 'immediate 0.0 'inject-first-then-creep) '()
+                 (bo-handoff-spec #t (hasheq 'zergling 0.50 'roach 0.50)
+                                  '(roach-warren) '(metabolic-boost) 19 165.0 1)
+                 (bo-cheese-meta 19 1 'none 0.0 0 '() (hasheq 'min-sec 85.0) 0 165.0 'ZvP-16-HATCH-ROACH-HYDRA)))
+  (define st-z-grad (make-macro-engine-state))
+  (set-macro-engine-state-active-playbook! st-z-grad z-grad-pb)
+  (define out-z-grad
+    (step-macro-engine!
+     st-z-grad
+     (mk-step-input #:frame 4368 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 320 #:gas 40 #:supply-used 24 #:supply-cap 36 #:larva-count 3
+                    #:mineral-harvesters 17 #:gas-harvesters 0
+                    #:ready-bldgs (hasheq 'hatchery 1 'spawning-pool 1 'roach-warren 1)
+                    #:open-slots (hasheq 'worker 17 'larva 3 'townhall-any 1)
+                    #:units (hasheq 'drone 17 'queen 1 'zergling 8 'overlord 3)
+                    #:owm owm-2b-defender)))
+  (define z-grad-ords (macro-step-output-orders out-z-grad))
+  (check-equal? (macro-step-output-posture out-z-grad) 'macro-expand
+                "w29-d5: Graduated Zerg early-pool with clear home perimeter transitions to macro-expand")
+  (check-true (orders-have-sym? z-grad-ords 'hatchery)
+              "w29-d6: Disrupted 1-base Zerg graduation commits Natural Hatchery at 320M before Drone morphs")
+
+  ;; 3. Protoss Proxy graduation at 210s (`r-bases = 1`, `cybernetics-core = 1` ready, `420M`):
+  (define p-grad-pb
+    (bo-playbook 'pvt-w29-grad 'PvT 'Protoss "proxy-grad" 'early-pressure "test"
+                 '() (bo-energy-hints '() #f 'immediate 0.0 'inject-first-then-creep) '()
+                 (bo-handoff-spec #t (hasheq 'stalker 0.60 'immortal 0.40)
+                                  '(robotics-facility) '(warp-gate-research) 20 175.0 3)
+                 #f))
+  (define out-p-grad
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame 4704 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 420 #:gas 80 #:supply-used 28 #:supply-cap 39
+                    #:mineral-harvesters 16 #:gas-harvesters 4
+                    #:ready-bldgs (hasheq 'nexus 1 'pylon 3 'assimilator 2 'gateway 3 'cybernetics-core 1)
+                    #:open-slots (hasheq 'worker 16 'townhall-any 1 'gateway 3)
+                    #:units (hasheq 'probe 20 'stalker 4)
+                    #:owm (mk-owm-summary #:frame 4704 #:enemy-race 'Terran #:confirmed-bases 2
+                                          #:confirmed-geysers 3 #:happy-bases 2 #:est-workers 32
+                                          #:believed-army-sup 16 #:believed-army-val 1200 #:imminent-sup 10
+                                          #:prod-cnt 3)
+                    #:override-playbook p-grad-pb)))
+  (check-equal? (macro-step-output-posture out-p-grad) 'macro-expand
+                "w29-d7: 1-base Protoss graduation with ready Cybernetics Core transitions to macro-expand")
+  (check-true (orders-have-sym? (macro-step-output-orders out-p-grad) 'nexus)
+              "w29-d8: 1-base Protoss graduation commits Natural Nexus at 420M before Probe top-off"))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))
