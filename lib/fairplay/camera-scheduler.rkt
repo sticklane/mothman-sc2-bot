@@ -44,7 +44,10 @@
          OVERDUE-MACRO-MAX-SPM
          ACTIVE-COMBAT-GLANCE-ALLOW-LOOPS
          ACTIVE-COMBAT-ROUTINE-SALIENCE-CAP
-         EMERGENCY-CRISIS-GLANCE-DWELL-LOOPS)
+         EMERGENCY-CRISIS-GLANCE-DWELL-LOOPS
+         URGENT-ECON-GLANCE-INTERVAL-LOOPS
+         URGENT-ECON-GLANCE-MAX-SPM
+         URGENT-ECON-GLANCE-DWELL-LOOPS)
 
 (define BASE-TOUR-INTERVAL-LOOPS 96) ; pro-data: ~4.3s periodic human base macro glance cadence
 (define BASE-TOUR-BASE-SALIENCE 0.36) ; governor-param: baseline salience for due macro base tour
@@ -66,6 +69,10 @@
 (define ACTIVE-COMBAT-GLANCE-CD-LOOPS 64) ; pro-data: >=2.85s (64f) minimum cooldown between emergency glances during decisive combat
 (define ACTIVE-COMBAT-ROUTINE-SALIENCE-CAP 0.88) ; governor-param: <=0.88 salience ceiling for routine base tour / P2 saturation during active combat
 (define EMERGENCY-CRISIS-GLANCE-DWELL-LOOPS 12) ; pro-data: 12f (0.54s) emergency P0 build/warp/inject glance request dwell
+(define URGENT-ECON-GLANCE-INTERVAL-LOOPS 134) ; pro-data: 6.0s (134f) minimum cadence for base-1..4 economy glances during standoffs
+(define URGENT-ECON-GLANCE-MAX-SPM 38.0) ; governor-param: <=38.0 rolling SPM ceiling for base-1..4 combat economy glances
+(define URGENT-ECON-GLANCE-DWELL-LOOPS 8) ; pro-data: 8f (0.36s) brief base-1..4 economy glance request dwell (>=16f saccade floor preserved)
+(define URGENT-ECON-GLANCE-MIN-SALIENCE 0.78) ; governor-param: P0/P1 idle-worker/geyser salience floor (> P2 0.62 routine sat/tour)
 (define FAIRPLAY-MIN-SACCADE-DWELL-LOOPS 16) ; physics: FP-7 hard floor (>=16f between >=12.0t camera jumps so short-dwell-violations == 0)
 (define PERIMETER-WATCH-MIN-FRAME 5376) ; pro-data: >= 4.0m match duration before 1-base perimeter scout checks
 (define PERIMETER-WATCH-INTERVAL-LOOPS 160) ; pro-data: ~7.1s (~8.4 SPM) routine 1-base perimeter check interval
@@ -105,11 +112,15 @@
 (define (urgent-infra-or-warp-region? reg)
   (and (memq reg '(base-warp base-expand base-build base-build-gas remote-build)) #t))
 
+(define (per-base-econ-glance-region? reg)
+  (and (memq reg '(base-1 base-2 base-3 base-4)) #t))
+
 (define (emergency-combat-glance-region? reg)
   (or (urgent-infra-or-warp-region? reg)
       (unbound-sync-region? reg)
       (eq? reg 'unit-morph-glance)
       (base-macro-region? reg)
+      (per-base-econ-glance-region? reg)
       (eq? reg 'perimeter-watch)))
 
 (struct camera-scheduler
@@ -402,12 +413,19 @@
           (max 0 (- frame (hash-ref visited-ht reg frame)))
           0))
     (define eff-wait-loops (max wait-loops unvisited-loops))
+    (define per-base-econ? (per-base-econ-glance-region? reg))
+    (define urgent-econ-bid?
+      (and per-base-econ?
+           (or (camera-bid-urgent-crisis? b)
+               (>= (camera-bid-salience b) URGENT-ECON-GLANCE-MIN-SALIENCE)
+               (<= (camera-bid-min-dwell-loops b) EMERGENCY-CRISIS-GLANCE-DWELL-LOOPS))))
     (define req-wait-loops
       (cond
         [(unbound-sync-region? reg) OVERDUE-UNBOUND-SYNC-WAIT-LOOPS]
         [(memq reg '(base-build base-build-gas remote-build)) OVERDUE-BUILD-WAIT-LOOPS]
         [(eq? reg 'unit-morph-glance) OVERDUE-UNBOUND-SYNC-WAIT-LOOPS]
         [(eq? reg 'base-warp) OVERDUE-WARP-WAIT-LOOPS]
+        [(and active-combat-crisis? per-base-econ?) URGENT-ECON-GLANCE-INTERVAL-LOOPS]
         [else OVERDUE-MACRO-WAIT-LOOPS]))
     (define reg-req-combat-dwell
       (cond
@@ -415,12 +433,20 @@
         [(unbound-sync-region? reg) FAIRPLAY-MIN-SACCADE-DWELL-LOOPS]
         [else req-combat-dwell]))
     (define reg-cd-ready?
-      (if (unbound-sync-region? reg) unbound-sync-cd-ready? glance-cd-ready?))
+      (cond
+        [(unbound-sync-region? reg) unbound-sync-cd-ready?]
+        [(and active-combat-crisis? per-base-econ?)
+         (and (<= spm-now URGENT-ECON-GLANCE-MAX-SPM)
+              (>= (- frame (camera-scheduler-last-macro-glance-frame sched))
+                  URGENT-ECON-GLANCE-INTERVAL-LOOPS))]
+        [else glance-cd-ready?]))
     (define combat-permits-reg?
       (cond
         [active-combat-crisis?
          (and (>= combat-elapsed reg-req-combat-dwell)
-              (emergency-combat-glance-region? reg))]
+              (if per-base-econ?
+                  urgent-econ-bid?
+                  (emergency-combat-glance-region? reg)))]
         [offscreen-combat-crisis?
          (unbound-sync-region? reg)]
         [else #t]))
@@ -445,6 +471,7 @@
                (home-macro-or-base-region? reg)
                (or (>= wait-loops req-wait-loops)
                    (and (camera-bid-urgent-crisis? b)
+                        (not per-base-econ?)
                         (emergency-combat-glance-region? reg)
                         (>= wait-loops (if active-combat-crisis? reg-req-combat-dwell OVERDUE-BUILD-WAIT-LOOPS)))
                    (and (not active-combat-crisis?)
@@ -475,6 +502,8 @@
         [force-perim-watch? PERIMETER-WATCH-DWELL-LOOPS]
         [(and overdue-macro? (unbound-sync-region? reg))
          (max UNBOUND-SYNC-GLANCE-DWELL-LOOPS (camera-bid-min-dwell-loops b))]
+        [(and overdue-macro? per-base-econ? active-combat-crisis?)
+         URGENT-ECON-GLANCE-DWELL-LOOPS]
         [(and overdue-macro? active-combat-crisis?)
          (max EMERGENCY-CRISIS-GLANCE-DWELL-LOOPS
               OVERDUE-MACRO-GLANCE-DWELL-LOOPS)]
@@ -665,7 +694,8 @@
                       [(or is-macro-glance?
                            is-unbound-sync-reg?
                            (memq best-reg '(unit-morph-glance creep-front))
-                           (base-macro-region? best-reg))
+                           (base-macro-region? best-reg)
+                           (per-base-econ-glance-region? best-reg))
                        (max OVERDUE-MACRO-GLANCE-DWELL-LOOPS
                             (camera-bid-min-dwell-loops best-overall))]
                       [(and (not routine-dwell-done?) crisis-override-ok?)

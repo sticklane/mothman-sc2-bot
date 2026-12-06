@@ -1008,7 +1008,7 @@
      ;; MORPH_ARCHON requires no target and strictly 2 distinct allied Templar tags
      (if (or has-point? (> target-tag 0))
          #f
-         (let ([actors (make-non-empty-unit-tags unit-tags)])
+         (let ([actors (filter-non-empty-unit-tags unit-tags)])
            (if (and actors
                     (pair? (NonEmptyUnitTags-tail actors))
                     (null? (cdr (NonEmptyUnitTags-tail actors))))
@@ -1019,7 +1019,7 @@
     [has-point?
      (define ab (lookup-point-target-ability ab-id))
      (define pt (make-world-point2d px py))
-     (define actors (make-non-empty-unit-tags unit-tags))
+     (define actors (filter-non-empty-unit-tags unit-tags))
      (if (and ab pt actors)
          (WireCmdPoint ab actors pt queue?)
          #f)]
@@ -1027,14 +1027,14 @@
      (define eff-ab-id (canonicalize-harvest-gather-ability-id ab-id))
      (define ab (lookup-unit-target-ability eff-ab-id))
      (define tgt (make-unit-tag target-tag))
-     (define actors (make-non-empty-unit-tags unit-tags))
+     (define actors (filter-non-empty-unit-tags unit-tags))
      (if (and ab tgt actors)
          (WireCmdUnit ab actors tgt queue?)
          #f)]
     [else
      (define eff-ab-id (canonicalize-harvest-return-ability-id ab-id))
      (define ab (lookup-no-target-ability eff-ab-id))
-     (define actors (make-non-empty-unit-tags unit-tags))
+     (define actors (filter-non-empty-unit-tags unit-tags))
      (if (and ab actors)
          (WireCmdNone ab actors queue?)
          #f)]))
@@ -1292,7 +1292,7 @@
      (let loop ([cur : (Listof Any) v]
                 [acc : (Listof Integer) '()])
        (cond
-         [(null? cur) (make-non-empty-unit-tags (reverse acc))]
+         [(null? cur) (filter-non-empty-unit-tags (reverse acc))]
          [(exact-integer? (car cur))
           (loop (cdr cur) (cons (car cur) acc))]
          [else #f]))]

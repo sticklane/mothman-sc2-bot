@@ -31,6 +31,7 @@
          attention-controller-feedback
          attention-controller-telemetry
          attention-controller-bind-control-group!
+         DEFAULT-SQUAD-CG-MAP
          GLOBAL-HOTKEY-NONE-IDS
          classify-ability-locality
          point-in-active-viewport?
@@ -376,14 +377,14 @@
 
 (define MINIMAP-COARSE-POINT-IDS
   (list->seteqv
-   '(16 17 23 3674 3794 3795)))
+   '(16 17 23 3674 3690 3794 3795))) ; physics: Move/Patrol/Attack-Move/RallyWorkers TargetPoint minimap IDs
 
 ;; Maps `(ability-id, target-kind)` to its mandatory human locality class:
 ;;   - 'global-hotkey   : bound CG 4..8 NoTarget train/morph/research
-;;   - 'minimap-coarse  : bound CG 1..3 coarse Move/Patrol/Attack-Move (TargetPoint ONLY!)
+;;   - 'minimap-coarse  : bound CG 0..4/9 coarse Move/Patrol/Attack-Move & TownHall RallyWorkers 3690 (TargetPoint ONLY!)
 ;;   - 'viewport-screen : ALL builds, Warp-Ins, Inject/MULE/Chrono, Orbital Scan 399 (raw_abil=4448),
-;;                        Rally, Gather 3666, target_unit_tag focus-fire/spells, AoE spells,
-;;                        Siege/Burrow, Archon 1766!
+;;                        RallyUnits 3673, unit-targeted RallyWorkers 3690, Gather 3666,
+;;                        target_unit_tag focus-fire/spells, AoE spells, Siege/Burrow, Archon 1766!
 (define (classify-ability-locality ability-id target-kind)
   (cond
     ;; Archon morph (1766) requires on-screen Templar pairing
@@ -612,17 +613,25 @@
         (string->symbol (string-append "base-macro-" (substring s 5)))] ; governor-param: suffix after "base-"
        [else 'base-macro-1])]))
 
-;; Maps `sat-directive` (`lib/plan/worker-saturation-policy.rkt`) into an `'viewport-screen`
-;; `intent-cmd` anchored at `(base-x, base-y)` with >= 48-loop human check cadence.
-(define (sat-cmd->intent-cmd sc base-x base-y #:base-id [base-id 'base-main])
+;; Maps `sat-directive` (`lib/plan/worker-saturation-policy.rkt`) into an `intent-cmd`
+;; anchored at `(base-x, base-y)` (`'viewport-screen` unit-target by default, or `'minimap-coarse`
+;; point-target for cross-base `RALLY_WORKERS` 3690 when `#:target-kind 'point`).
+(define (sat-cmd->intent-cmd sc base-x base-y
+                             #:base-id [base-id 'base-main]
+                             #:target-kind [target-kind 'unit])
   (define tags
     (filter (lambda (t) (and (exact-integer? t) (> t 0))) ; physics: positive SC2 unit tags
             (sat-directive-unit-tags sc)))
+  (define kind (sat-directive-kind sc))
+  (define point-rally?
+    (and (eq? kind 'rally-workers) (eq? target-kind 'point)))
   (define ttag (sat-directive-target-tag sc))
   (cond
-    [(or (null? tags) (not (exact-integer? ttag)) (<= ttag 0)) #f] ; physics: invalid unit/target tag guard
+    [(or (null? tags)
+         (and (not point-rally?)
+              (or (not (exact-integer? ttag)) (<= ttag 0)))) ; physics: invalid unit/target tag guard
+     #f]
     [else
-     (define kind (sat-directive-kind sc))
      (define ab-id (if (eq? kind 'rally-workers) 3690 3666)) ; physics: 3690 RALLY_WORKERS, 3666 HARVEST_GATHER
      (define prio (if (sat-directive-urgent? sc) 1 2)) ; governor-param: P1 urgent vs P2 routine saturation
      (define grp-id
@@ -634,10 +643,10 @@
                       #:squad-or-group-id grp-id
                       #:unit-tags tags
                       #:ability-id ab-id
-                      #:target-kind 'unit
+                      #:target-kind (if point-rally? 'point 'unit)
                       #:target-x base-x
                       #:target-y base-y
-                      #:target-unit-tag ttag)]))
+                      #:target-unit-tag (if point-rally? 0 ttag))]))
 
 ;; Maps `tactical-command-batch` (`lib/tactics/tactics-types.rkt`) into `intent-cmd`.
 (define (tactical-batch->intent-cmd batch)
@@ -756,7 +765,20 @@
    (and (camera-salience-request-urgent-crisis? req) #t)
    (max 1 (camera-salience-request-min-dwell-frames req))))
 
-(define (attention-feedback->tactical-budget fb [assigned-cgs (hasheq)])
+(define DEFAULT-SQUAD-CG-MAP
+  (make-immutable-hasheq
+   '((main-army . 1)
+     (squad-main . 1)
+     (harass-prong-a . 2)
+     (home-defense . 3)
+     (squad-home . 3)
+     (harass-prong-b . 0)
+     (reinforce-staging . 0)
+     (detectors-support . 9)
+     (worker-scout . 9)
+     (recon-scout . 9))))
+
+(define (attention-feedback->tactical-budget fb [assigned-cgs DEFAULT-SQUAD-CG-MAP])
   (define fix? (attention-feedback-fixation-ready? fb))
   (define step-ev (attention-feedback-apm-step-budget-events fb))
   (define max-on (if fix? (min 6 (quotient step-ev 2)) 0)) ; governor-param: <= 6 batched squad cmds/step
@@ -876,9 +898,14 @@
 (define (attention-controller-telemetry ctrl)
   (attention-controller-last-telemetry ctrl))
 
-(define (attention-controller-bind-control-group! ctrl idx tags #:append? [append? #t])
+(define (attention-controller-bind-control-group!
+         ctrl idx tags
+         #:append? [append? #t]
+         #:steal-from-cgs [steal-from-cgs '()])
   (selection-batcher-bind-group! (attention-controller-sel-batcher ctrl)
-                                 idx tags #:append? append?)
+                                 idx tags
+                                 #:append? append?
+                                 #:steal-from-cgs steal-from-cgs)
   (define prof (attention-controller-profile ctrl))
   (define sched (attention-controller-cam-sched ctrl))
   (define sb (attention-controller-sel-batcher ctrl))
@@ -1322,7 +1349,9 @@
   (sort coalesced < #:key intent-cmd-priority))
 
 ;; Executes one 4-frame step of the Layer 4.5 Fair-Play & Attention Controller.
-(define (step-human-attention-controller! ctrl fp frame intents [explicit-cam-bids '()])
+(define (step-human-attention-controller!
+         ctrl fp frame intents [explicit-cam-bids '()]
+         #:auto-sweep-cg1-exclude-tags [auto-sweep-cg1-exclude-tags #f])
   (define prof (attention-controller-profile ctrl))
   (define sched (attention-controller-cam-sched ctrl))
   (define sb (attention-controller-sel-batcher ctrl))
@@ -1332,7 +1361,9 @@
   (define cam-x0 (camera-scheduler-cam-x sched))
   (define cam-y0 (camera-scheduler-cam-y sched))
   (define fix0? (camera-scheduler-fixation-ready? sched prof frame))
-  (selection-batcher-sync-onscreen-groups! sb fp cam-x0 cam-y0 fix0?)
+  (selection-batcher-sync-onscreen-groups!
+   sb fp cam-x0 cam-y0 fix0?
+   #:auto-sweep-cg1-exclude-tags auto-sweep-cg1-exclude-tags)
 
   ;; Determine whether FramePerception has live unit map populated for strict CG 4..8 checks
   (define fp-live-units?
@@ -1406,7 +1437,8 @@
                          (priority->camera-salience prio))]
                     [bid-dwell
                      (cond
-                       [(and is-per-base-macro-ab? (<= prio 1)) ; governor-param: fast per-base macro glance
+                       [(and (or is-per-base-macro-ab? (eq? src 'macro-sat))
+                             (<= prio 1)) ; governor-param: 8f fast per-base macro & urgent econ glance
                         PER-BASE-MACRO-ABILITY-DWELL-LOOPS]
                        [(= prio 0) ; governor-param: emergency P0 crisis glance dwell
                         EMERGENCY-CRISIS-GLANCE-DWELL-LOOPS]
@@ -1486,7 +1518,9 @@
     (and (camera-scheduler-fixation-ready? sched prof frame)
          (or (not wire-cam) fix0?)))
   (when fix-now?
-    (selection-batcher-sync-onscreen-groups! sb fp eff-cam-x eff-cam-y #t))
+    (selection-batcher-sync-onscreen-groups!
+     sb fp eff-cam-x eff-cam-y #t
+     #:auto-sweep-cg1-exclude-tags auto-sweep-cg1-exclude-tags))
 
   (define post-cgs-ht (selection-batcher-control-groups-hash sb))
   (define post-bound-tags-set
@@ -1550,25 +1584,48 @@
            (set! offscreen-withheld (add1 offscreen-withheld)))]
 
         [(minimap-coarse)
-         (define tx (intent-cmd-target-x it))
-         (define ty (intent-cmd-target-y it))
-         (cond
-           ;; On-screen & fixated: execute at full viewport precision
-           [(and fix-now? (in-fairplay-viewport? eff-cam-x eff-cam-y tx ty))
-            (set! locality-admitted (cons it locality-admitted))]
-           ;; Off-screen (or during post-jump fixation): coarse 3.0t minimap click at >= 45f cadence
-           [(selection-batcher-minimap-ready? sb (intent-cmd-squad-or-group-id it) prof frame)
-            (define qx (quantize-fairplay-grid tx FAIRPLAY-MINIMAP-GRID-TILES))
-            (define qy (quantize-fairplay-grid ty FAIRPLAY-MINIMAP-GRID-TILES))
-            (selection-batcher-mark-minimap-used! sb (intent-cmd-squad-or-group-id it) frame)
-            (set! locality-admitted
-                  (cons (struct-copy intent-cmd it
-                                     [target-x qx]
-                                     [target-y qy]
-                                     [allow-2box-split? #f])
-                        locality-admitted))]
-           [else
-            (void)])]
+         (define is-rally-workers-pt? (= (intent-cmd-ability-id it) 3690)) ; physics: 3690 RALLY_WORKERS
+         (define-values (mc-tags mc-withheld)
+           (if (and is-rally-workers-pt? fp-live-units?)
+               (partition
+                (lambda (t)
+                  (or (set-member? post-bound-tags-set t)
+                      (and fix-now?
+                           (let ([e (hash-ref post-ally-bt t #f)])
+                             (and e
+                                  (let-values ([(ux uy uok?) (fp-rec-xy e)])
+                                    (and uok? (in-fairplay-viewport? eff-cam-x eff-cam-y ux uy))))))))
+                (intent-cmd-unit-tags it))
+               (values (intent-cmd-unit-tags it) '())))
+         (when (pair? mc-withheld)
+           (set! offscreen-withheld (add1 offscreen-withheld)))
+         (when (pair? mc-tags)
+           (define it-mc
+             (if (null? mc-withheld) it (struct-copy intent-cmd it [unit-tags mc-tags])))
+           (define tx (intent-cmd-target-x it-mc))
+           (define ty (intent-cmd-target-y it-mc))
+           (define mc-grp
+             (if (and is-rally-workers-pt?
+                      (memq (intent-cmd-squad-or-group-id it-mc) '(default base-macro cg-macro-th)))
+                 (string->symbol (format "rally-th-~a" (car mc-tags)))
+                 (intent-cmd-squad-or-group-id it-mc)))
+           (cond
+             ;; On-screen & fixated: execute at full viewport precision
+             [(and fix-now? (in-fairplay-viewport? eff-cam-x eff-cam-y tx ty))
+              (set! locality-admitted (cons it-mc locality-admitted))]
+             ;; Off-screen (or during post-jump fixation): coarse 3.0t minimap click at >= 45f cadence
+             [(selection-batcher-minimap-ready? sb mc-grp prof frame)
+              (define qx (quantize-fairplay-grid tx FAIRPLAY-MINIMAP-GRID-TILES))
+              (define qy (quantize-fairplay-grid ty FAIRPLAY-MINIMAP-GRID-TILES))
+              (selection-batcher-mark-minimap-used! sb mc-grp frame)
+              (set! locality-admitted
+                    (cons (struct-copy intent-cmd it-mc
+                                       [target-x qx]
+                                       [target-y qy]
+                                       [allow-2box-split? #f])
+                          locality-admitted))]
+             [else
+              (void)]))]
 
         [(viewport-screen)
          (define-values (ax ay has-xy?)
@@ -1581,8 +1638,9 @@
            [(not in-vp?)
             ;; NEVER execute off-screen or before 4-frame visual fixation completes!
             (set! offscreen-withheld (add1 offscreen-withheld))]
-           [(eq? (intent-cmd-source it) 'macro-sat)
-            ;; Stage on-screen saturation intents per base so same-base batches coalesce
+           [(and (eq? (intent-cmd-source it) 'macro-sat)
+                 (not (intent-cmd-queue? it)))
+            ;; Stage unqueued on-screen saturation intents per base so same-base batches coalesce
             ;; BEFORE checking >= 48-loop `selection-batcher-base-sat-ready?`!
             (define grp (intent-cmd-squad-or-group-id it))
             (unless (hash-has-key? onscreen-sat-by-base grp)

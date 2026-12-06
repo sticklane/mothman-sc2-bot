@@ -2354,7 +2354,8 @@
       (check-true (>= gs 3)
                   (format "w25-p2-a1 (~a @ ~aG): steady G* >= 3 without cliff drop (got ~a)"
                           race g-bank gs)))
-    ;; Genuine extreme surplus (`g0 = 950G > 350 + 550`) tapers cleanly to 0
+    ;; Wave 34 Gas Lock: high gas on healthy mineral economy tapers to floor (> 0, <= 3), never 0;
+    ;; severe mineral-starvation emergency (< 75M, >= 600G, < 8 mineral workers) drops G* cleanly to 0
     (define inp-surplus
       (mk-step-input #:frame 6400 #:race race #:enemy-race 'Terran
                      #:minerals 280 #:gas 950
@@ -2363,8 +2364,18 @@
     (define gs-surplus
       (flow-stoichiometry-report-target-gas-workers
        (compute-flow-stoichiometry (make-resource-ledger inp-surplus) inp-surplus #:comp-mix cm)))
-    (check-equal? gs-surplus 0
-                  (format "w25-p2-a2 (~a @ 950G): extreme gas surplus tapers G* cleanly to 0" race))))
+    (check-true (and (> gs-surplus 0) (<= gs-surplus 3))
+                (format "w25-p2-a2 (~a @ 950G/280M): Gas Lock holds G* at floor 1..3 (got ~a)" race gs-surplus))
+    (define inp-min-emerg
+      (mk-step-input #:frame 6400 #:race race #:enemy-race 'Terran
+                     #:minerals 60 #:gas 950
+                     #:mineral-harvesters 6 #:gas-harvesters 6
+                     #:ready-bldgs rdy))
+    (define gs-min-emerg
+      (flow-stoichiometry-report-target-gas-workers
+       (compute-flow-stoichiometry (make-resource-ledger inp-min-emerg) inp-min-emerg #:comp-mix cm)))
+    (check-equal? gs-min-emerg 0
+                  (format "w34-p2-a2b (~a @ 950G/60M/6mw): severe mineral emergency tapers G* to 0" race))))
 
 ;; (p25-b) Protoss on `4` Nexuses (`70` Probes) with `gateway = 2` and Robo-heavy `comp-mix`
 ;; (`phi0('gateway) < 0.05`) enforces unconditional primary Gateway backbone (`>= 5 -> 7` Gateways)
@@ -4185,13 +4196,14 @@
     (when (= k 0)
       (check-true (>= (compute-active-spatial-fronts inp-4f) 3.5)
                   "w30-c4: Split-map 4-prong army + 5 bases + heavy stealth yields >= 3.5 active fronts")
-      (check-true (> (compute-marginal-detector-net-value inp-4f #:n-det 3) 0.0)
-                  "w30-c5: 4-front stealth state has positive marginal NetValue for 4th+ Observer"))
+      (check-true (> (compute-marginal-detector-net-value inp-4f #:n-det 2) 0.0)
+                  "w30-c5: 4-front active-cloak state has positive marginal NetValue for 3rd Observer")
+      (check-true (< (compute-marginal-detector-net-value inp-4f #:n-det 3) 0.0)
+                  "w34-c5b: Active-cloak Observer cap rejects 4th+ Observer to prevent Robo noncombat waste"))
     (define out-4f (step-macro-engine! st-4f inp-4f))
     (set! obs-cnt-4f (+ obs-cnt-4f (orders-count-for-sym (macro-step-output-orders out-4f) 'observer))))
-  (check-true (>= obs-cnt-4f 4)
-              (format "w30-c6: 4-front stealth state scales smoothly to >= 4 Observers without hardcoded cap (got ~a)"
-                      obs-cnt-4f)))
+  (check-equal? obs-cnt-4f 3
+                "w30-c6: Active-cloak stealth state scales to 3 Observers and caps cleanly at <= 3"))
 
 ;; (w30-d) TC Post-Reaper/Banshee Graduation with `18` Marines (`#5174561` missing Stim/Shield fix):
 ;;   - `Stimpack` and `Combat Shield` achieve top affected-mass ROI and get researched immediately!
@@ -4975,6 +4987,238 @@
   (check-true (and (>= (macro-step-output-worker-target out-c5) 38)
                    (orders-have-sym? (macro-step-output-orders out-c5) 'command-center))
               "w33-c5: Mined-out 2-base Terran keeps W*>=38 and triggers emergency CommandCenter expand at 460M"))
+
+;; =============================================================================
+;; 17. Wave 34 Worker Harvesting Parity, Gas Lock, Living-Base W*, ZvZ Roach & Robo Cap
+;; =============================================================================
+(printf "[17/17] Verifying Wave 34 Multi-Patch Evac, Gas Lock, Living-Base W*, ZvZ Roach & Robo Cap...\n")
+
+(let ()
+  ;; (w34-a) Multi-patch evac (<=3/patch), 112f hysteresis, poke-safe gas & pre-4:30 cross-base RALLY_WORKERS
+  (define st-ev (make-worker-sat-state))
+  (define mins-dst (for/list ([i (in-range 8)]) (sat-mineral-info (+ 601 i) 68.0 (+ 26.0 (* 1.0 i)) 1500 2 #t)))
+  (define m-src (sat-mineral-info 501 25.0 30.0 1500 1 #t))
+  (define b-off (sat-base-info 1 'nexus 30.0 30.0 #t #f 12 16 #t '(501)))
+  (define b-on  (sat-base-info 2 'nexus 62.0 30.0 #t #f 2 16 #f (map sat-mineral-info-tag mins-dst)))
+  (define ws-12 (for/list ([i (in-range 12)]) (sat-worker-info (+ 100 i) 'probe 26.0 (+ 28.0 (* 0.2 i)) 298 501 #f #f #f #f)))
+  (define ds-ev1
+    (filter (lambda (d) (eq? (sat-directive-reason d) 'offline-base-evac))
+            (evaluate-worker-saturation-policy!
+             st-ev #:loop 3000 #:race 'Protoss #:minerals 200 #:gas 50
+             #:workers ws-12 #:bases (list b-off b-on) #:gas-buildings '() #:minerals-fields (cons m-src mins-dst))))
+  (check-true (and (>= (length ds-ev1) 4)
+                   (>= (length (remove-duplicates (map sat-directive-target-tag ds-ev1))) 4)
+                   (andmap (lambda (d) (<= (length (sat-directive-unit-tags d)) 3)) ds-ev1))
+              "w34-a1: 12 evacuated workers split across >=4 mineral patches at <=3 per patch")
+  (define ws-at-2 (for/list ([i (in-range 12)]) (sat-worker-info (+ 100 i) 'probe 65.0 30.0 298 601 #f #f #f #f)))
+  (define b1-safe (sat-base-info 1 'nexus 30.0 30.0 #t #f 0 16 #f '(501)))
+  (define b2-poke (sat-base-info 2 'nexus 62.0 30.0 #t #f 12 16 #t (map sat-mineral-info-tag mins-dst)))
+  (define ds-ping40
+    (filter (lambda (d) (eq? (sat-directive-reason d) 'offline-base-evac))
+            (evaluate-worker-saturation-policy!
+             st-ev #:loop 3040 #:race 'Protoss #:minerals 200 #:gas 50
+             #:workers ws-at-2 #:bases (list b1-safe b2-poke) #:gas-buildings '() #:minerals-fields (cons m-src mins-dst))))
+  (define ds-ping120
+    (filter (lambda (d) (eq? (sat-directive-reason d) 'offline-base-evac))
+            (evaluate-worker-saturation-policy!
+             st-ev #:loop 3120 #:race 'Protoss #:minerals 200 #:gas 50
+             #:workers ws-at-2 #:bases (list b1-safe b2-poke) #:gas-buildings '() #:minerals-fields (cons m-src mins-dst))))
+  (check-true (and (null? ds-ping40) (pair? ds-ping120))
+              "w34-a2: 112f evacuation hysteresis blocks +40f reverse ping-pong and unlocks at +120f")
+  (define st-rg (make-worker-sat-state))
+  (define g-poke (sat-gas-info 10 'assimilator 30.0 24.0 #t 1800 3 3 1 #f))
+  (define b1-16 (sat-base-info 1 'nexus 30.0 30.0 #t #f 16 16 #f '(501)))
+  (define b1-poke (sat-base-info 1 'nexus 30.0 30.0 #t #f 14 16 #t '(501)))
+  (define ws-gas3 (for/list ([i (in-range 3)]) (sat-worker-info (+ 200 i) 'probe 30.0 25.0 298 10 #f #f #f #f)))
+  (define ds-poke-gas
+    (evaluate-worker-saturation-policy!
+     st-rg #:loop 2400 #:race 'Protoss #:minerals 200 #:gas 80
+     #:workers (append ws-12 ws-gas3) #:bases (list b1-poke b-on) #:gas-buildings (list g-poke)
+     #:minerals-fields (cons m-src mins-dst)))
+  (define ds-pre430-rally
+    (filter (lambda (d) (eq? (sat-directive-kind d) 'rally-workers))
+            (evaluate-worker-saturation-policy!
+             (make-worker-sat-state) #:loop 2400 #:race 'Protoss #:minerals 200 #:gas 80
+             #:workers ws-12 #:bases (list b1-16 b-on) #:gas-buildings '() #:minerals-fields (cons m-src mins-dst))))
+  (define cmd-gas-tags (apply append (map sat-directive-unit-tags ds-poke-gas)))
+  (check-true (and (not (memv 200 cmd-gas-tags))
+                   (not (memv 201 cmd-gas-tags))
+                   (not (memv 202 cmd-gas-tags))
+                   (ormap (lambda (d) (and (equal? (sat-directive-unit-tags d) '(1))
+                                           (>= (sat-directive-target-tag d) 601)))
+                          ds-pre430-rally))
+              "w34-a3: Transient TH poke retains gas harvesters on geyser and 16/16 Main rallies to Natural pre-4:30"))
+
+(let ()
+  ;; (w34-b) Gas Lock (`resource-ledger.rkt`) & (w34-c) Living-Base W* + TC 200s Natural Pivot
+  (define inp-13w
+    (mk-step-input #:frame 5400 #:race 'Zerg #:enemy-race 'Terran #:minerals 90 #:gas 260
+                   #:mineral-harvesters 11 #:gas-harvesters 2
+                   #:ready-bldgs (hasheq 'hatchery 2 'extractor 1 'spawning-pool 1)))
+  (define gs-13w
+    (flow-stoichiometry-report-target-gas-workers
+     (compute-flow-stoichiometry (make-resource-ledger inp-13w) inp-13w #:comp-mix (hasheq 'zergling 1.0))))
+  (define inp-zpull-ok
+    (mk-step-input #:frame 2600 #:race 'Zerg #:enemy-race 'Protoss #:minerals 120 #:gas 105
+                   #:mineral-harvesters 15 #:gas-harvesters 3
+                   #:ready-bldgs (hasheq 'hatchery 2 'extractor 1 'spawning-pool 1)))
+  (define gs-zpull-ok
+    (flow-stoichiometry-report-target-gas-workers
+     (compute-flow-stoichiometry (make-resource-ledger inp-zpull-ok) inp-zpull-ok
+                                 #:active-gas-pull-count 3 #:comp-mix (hasheq 'zergling 1.0))))
+  (check-true (and (> gs-13w 0) (= gs-zpull-ok 0))
+              "w34-b1: Gas Lock holds G*>0 at 13w/260G and allows G*=0 on <19w/<3:00 BO speed pull")
+
+  (define fp-3b-threat
+    (build-frame-perception
+     11200
+     (list (mk-fp-unit 1 'probe 32.0 32.0) (mk-fp-unit 2 'stalker 34.0 34.0))
+     (list (mk-fp-unit 10 'nexus 32.0 32.0 #:hp 1000.0 #:max-hp 1000.0)
+           (mk-fp-unit 11 'nexus 56.0 32.0 #:hp 1000.0 #:max-hp 1000.0)
+           (mk-fp-unit 12 'nexus 80.0 32.0 #:hp 1000.0 #:max-hp 1000.0)
+           (mk-fp-unit 13 'nexus 104.0 32.0 #:hp 600.0 #:max-hp 1000.0 #:build-progress 0.60))
+     (list (mk-fp-unit 901 'marine 60.0 32.0) (mk-fp-unit 902 'marine 84.0 32.0))
+     '() #:race 'Protoss #:minerals 300 #:vespene 150 #:supply-used 74 #:supply-cap 102))
+  (define out-3b-thr
+    (step-macro-engine! (make-macro-engine-state)
+     (mk-step-input #:frame 11200 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 300 #:gas 150 #:supply-used 74 #:supply-cap 102
+                    #:mineral-harvesters 28 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'nexus 3 'pylon 8 'assimilator 4 'warp-gate 5 'cybernetics-core 1)
+                    #:total-bldgs (hasheq 'nexus 4 'pylon 8 'assimilator 4 'warp-gate 5 'cybernetics-core 1)
+                    #:units (hasheq 'probe 34 'stalker 12 'zealot 6) #:perception fp-3b-threat)))
+  (define fp-doomed-th
+    (build-frame-perception
+     11200 (list (mk-fp-unit 1 'probe 32.0 32.0))
+     (list (mk-fp-unit 10 'nexus 32.0 32.0 #:hp 1000.0 #:max-hp 1000.0)
+           (mk-fp-unit 11 'nexus 56.0 32.0 #:hp 150.0 #:max-hp 1000.0))
+     (list (mk-fp-unit 901 'marauder 58.0 32.0)) '()
+     #:race 'Protoss #:minerals 200 #:vespene 100 #:supply-used 50 #:supply-cap 70))
+  (define out-doomed
+    (step-macro-engine! (make-macro-engine-state)
+     (mk-step-input #:frame 11200 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 200 #:gas 100 #:supply-used 50 #:supply-cap 70
+                    #:mineral-harvesters 20 #:gas-harvesters 3
+                    #:ready-bldgs (hasheq 'nexus 2 'pylon 5 'assimilator 1 'warp-gate 3 'cybernetics-core 1)
+                    #:units (hasheq 'probe 23 'stalker 8) #:perception fp-doomed-th)))
+  (check-true (and (>= (macro-step-output-worker-target out-3b-thr) 56)
+                   (<= (macro-step-output-worker-target out-doomed) 25))
+              "w34-c1..c2: Threatened 3 bases + 60% 4th keep W*>=56 while <25% HP undefended TH is discounted")
+
+  (define out-tc200
+    (step-macro-engine! (make-macro-engine-state)
+     (mk-step-input #:frame 4480 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 420 #:gas 90 #:supply-used 34 #:supply-cap 46
+                    #:mineral-harvesters 15 #:gas-harvesters 4
+                    #:ready-bldgs (hasheq 'orbital-command 1 'supply-depot 3 'refinery 2 'barracks 2 'factory 1)
+                    #:units (hasheq 'scv 19 'reaper 6 'hellion 2)
+                    #:owm (mk-owm-summary #:frame 4480 #:enemy-race 'Terran #:confirmed-bases 2)
+                    #:override-playbook (lookup-playbook-by-id 'tvt-proxy-2rax-reaper))))
+  (check-true (and (not (eq? (macro-step-output-posture out-tc200) 'cheese-commit))
+                   (>= (macro-step-output-target-bases out-tc200) 2)
+                   (or (orders-have-sym? (macro-step-output-orders out-tc200) 'command-center)
+                       (reservations-have-sym? (macro-step-output-reservations out-tc200) 'command-center)))
+              "w34-c3: TC cheese-commit transitions out of B*=1 at 200s when enemy Natural is alive"))
+
+(let ()
+  ;; (w34-d) ZvZ >=19w RoachWarren unlock, Larva 100G Roach reserve, Glial ROI, WP<=2 & Obs<=2/3+448f backoff
+  (define st-zvz (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-zvz #t)
+  (define owm-zvz-rush
+    (mk-owm-summary #:frame 4200 #:enemy-race 'Zerg #:confirmed-bases 2 #:believed-army-sup 16
+                    #:believed-army-val 900 #:imminent-sup 8 #:known-units (hasheq 'zergling 12 'roach 6)))
+  (define fp-zvz-rush
+    (build-frame-perception
+     4200 (list (mk-fp-unit 1 'drone 32.0 32.0) (mk-fp-unit 2 'zergling 48.0 32.0))
+     (list (mk-fp-unit 10 'hatchery 32.0 32.0 #:hp 1500.0 #:max-hp 1500.0)
+           (mk-fp-unit 11 'hatchery 52.0 32.0 #:hp 1500.0 #:max-hp 1500.0))
+     (list (mk-fp-unit 901 'roach 66.0 34.0) (mk-fp-unit 902 'roach 67.0 34.0))
+     '() #:race 'Zerg #:minerals 220 #:vespene 110 #:supply-used 34 #:supply-cap 52))
+  (define out-rw19
+    (step-macro-engine! st-zvz
+     (mk-step-input #:frame 4200 #:race 'Zerg #:enemy-race 'Zerg #:minerals 220 #:gas 110
+                    #:supply-used 34 #:supply-cap 52 #:larva-count 4 #:mineral-harvesters 18 #:gas-harvesters 3
+                    #:ready-bldgs (hasheq 'hatchery 2 'extractor 1 'spawning-pool 1)
+                    #:open-slots (hasheq 'worker 18 'larva 4)
+                    #:units (hasheq 'drone 21 'queen 2 'zergling 10 'overlord 3)
+                    #:researched-upgrades '(metabolic-boost) #:perception fp-zvz-rush #:owm owm-zvz-rush)))
+  (define out-larva-res
+    (step-macro-engine! st-zvz
+     (mk-step-input #:frame 4300 #:race 'Zerg #:enemy-race 'Zerg #:minerals 60 #:gas 120
+                    #:supply-used 36 #:supply-cap 52 #:larva-count 4 #:mineral-harvesters 18 #:gas-harvesters 3
+                    #:ready-bldgs (hasheq 'hatchery 2 'extractor 1 'spawning-pool 1 'roach-warren 1 'baneling-nest 1)
+                    #:open-slots (hasheq 'worker 18 'larva 4)
+                    #:units (hasheq 'drone 21 'queen 2 'overlord 3)
+                    #:researched-upgrades '(metabolic-boost) #:perception fp-zvz-rush #:owm owm-zvz-rush)))
+  (define st-glial (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-glial #t)
+  (define out-glial
+    (step-macro-engine! st-glial
+     (mk-step-input #:frame 5200 #:race 'Zerg #:enemy-race 'Zerg #:minerals 320 #:gas 220
+                    #:supply-used 48 #:supply-cap 68 #:larva-count 1 #:mineral-harvesters 20 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'hatchery 2 'lair 1 'extractor 2 'spawning-pool 1 'roach-warren 1 'baneling-nest 1)
+                    #:open-slots (hasheq 'worker 20 'larva 1 'roach-warren 1)
+                    #:units (hasheq 'drone 26 'queen 2 'roach 6 'overseer 1 'overlord 4)
+                    #:researched-upgrades '(metabolic-boost)
+                    #:owm (mk-owm-summary #:frame 5200 #:enemy-race 'Zerg #:confirmed-bases 2
+                                          #:believed-army-sup 10 #:believed-army-val 600 #:imminent-sup 4
+                                          #:known-units (hasheq 'roach 6)))))
+  (check-true (and (or (orders-have-sym? (macro-step-output-orders out-rw19) 'roach-warren)
+                       (reservations-have-sym? (macro-step-output-reservations out-rw19) 'roach-warren))
+                   (not (orders-have-sym? (macro-step-output-orders out-larva-res) 'zergling))
+                   (reservations-have-sym? (macro-step-output-reservations out-larva-res) 'roach)
+                   (or (orders-have-sym? (macro-step-output-orders out-glial) 'glial-reconstitution)
+                       (reservations-have-sym? (macro-step-output-reservations out-glial) 'glial-reconstitution)))
+              "w34-d1..d3: ZvZ 21w unlocks RoachWarren, 60M/120G locks out Ling Zeno-drain for Roach, and Glial fires")
+
+  (define st-wp (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-wp #t)
+  (define out-wp
+    (step-macro-engine! st-wp
+     (mk-step-input #:frame 12000 #:race 'Protoss #:enemy-race 'Zerg #:minerals 1400 #:gas 900
+                    #:supply-used 140 #:supply-cap 200 #:mineral-harvesters 56 #:gas-harvesters 18
+                    #:ready-bldgs (hasheq 'nexus 4 'pylon 14 'assimilator 6 'warp-gate 10 'cybernetics-core 1 'robotics-facility 4)
+                    #:open-slots (hasheq 'worker 56 'townhall-any 4 'warp-gate 10 'robotics-facility 4)
+                    #:units (hasheq 'probe 74 'stalker 14 'immortal 4 'observer 2 'warp-prism 1)
+                    #:researched-upgrades '(warp-gate-research))))
+  (define st-obs-cd (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-obs-cd #t)
+  (define owm-cloak
+    (mk-owm-summary #:frame 10000 #:enemy-race 'Protoss #:confirmed-bases 3 #:req-det? #t
+                    #:known-bldgs (hasheq 'dark-shrine 1) #:known-units (hasheq 'dark-templar 2)))
+  (define fp-obs-cd
+    (build-frame-perception
+     10700 (list (mk-fp-unit 1 'stalker 50.0 50.0)) (list (mk-fp-unit 10 'nexus 32.0 32.0))
+     (list (mk-fp-unit 901 'dark-templar 60.0 50.0 #:hp 40.0 #:max-hp 40.0 #:cloak 1))
+     '() #:race 'Protoss #:minerals 950 #:vespene 350 #:supply-used 90 #:supply-cap 130))
+  (define rdy-obs-cd
+    (hasheq 'nexus 4 'pylon 10 'assimilator 6 'warp-gate 6 'cybernetics-core 1
+            'twilight-council 1 'forge 1 'robotics-facility 2))
+  (void (step-macro-engine! st-obs-cd
+         (mk-step-input #:frame 10000 #:race 'Protoss #:enemy-race 'Protoss #:minerals 950 #:gas 350
+                        #:supply-used 90 #:supply-cap 130 #:mineral-harvesters 40 #:gas-harvesters 12
+                        #:ready-bldgs rdy-obs-cd #:open-slots (hasheq 'robotics-facility 2)
+                        #:units (hasheq 'probe 52 'stalker 14 'observer 2)
+                        #:researched-upgrades '(warp-gate-research) #:perception fp-obs-cd #:owm owm-cloak)))
+  (define out-obs-200
+    (step-macro-engine! st-obs-cd
+     (mk-step-input #:frame 10200 #:race 'Protoss #:enemy-race 'Protoss #:minerals 950 #:gas 350
+                    #:supply-used 90 #:supply-cap 130 #:mineral-harvesters 40 #:gas-harvesters 12
+                    #:ready-bldgs rdy-obs-cd #:open-slots (hasheq 'robotics-facility 2)
+                    #:units (hasheq 'probe 52 'stalker 14 'observer 0) #:produced-units (hasheq 'observer 2)
+                    #:researched-upgrades '(warp-gate-research) #:perception fp-obs-cd #:owm owm-cloak)))
+  (define out-obs-700
+    (step-macro-engine! st-obs-cd
+     (mk-step-input #:frame 10700 #:race 'Protoss #:enemy-race 'Protoss #:minerals 950 #:gas 350
+                    #:supply-used 90 #:supply-cap 130 #:mineral-harvesters 40 #:gas-harvesters 12
+                    #:ready-bldgs rdy-obs-cd #:open-slots (hasheq 'robotics-facility 2)
+                    #:units (hasheq 'probe 52 'stalker 14 'observer 0) #:produced-units (hasheq 'observer 2)
+                    #:researched-upgrades '(warp-gate-research) #:perception fp-obs-cd #:owm owm-cloak)))
+  (check-true (and (<= (+ 1 (orders-count-for-sym (macro-step-output-orders out-wp) 'warp-prism)) 2)
+                   (= (orders-count-for-sym (macro-step-output-orders out-wp) 'observer) 0)
+                   (not (orders-have-sym? (macro-step-output-orders out-obs-200) 'observer))
+                   (orders-have-sym? (macro-step-output-orders out-obs-700) 'observer))
+              "w34-d4..d5: Warp Prisms cap at <=2, non-cloak Observers cap at <=2, and 2+ Observer deaths hold 448f backoff"))
 
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)

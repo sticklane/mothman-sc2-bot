@@ -4844,18 +4844,25 @@
                           #:ally-combat-units a-combat
                           #:live-obs? live-obs?
                           #:rush-posterior rush-post))
-  (define natural-blockers
-    (filter (lambda (e)
-              (and (hash? e)
-                   (<= (dist2d nat-x nat-y (hash-ref e 'x 9999) (hash-ref e 'y 9999))
+  (define nat-bldg-blockers
+    (filter (lambda (eb)
+              (and (hash? eb)
+                   (<= (dist2d nat-x nat-y (hash-ref eb 'x 9999) (hash-ref eb 'y 9999))
                        SC2-NATURAL-BLOCK-RADIUS)))
-            (append e-units e-bldgs)))
+            e-bldgs))
+  (define nat-combat-blockers
+    (filter (lambda (eu)
+              (and (placement-combat-unit-record? eu)
+                   (<= (dist2d nat-x nat-y (hash-ref eu 'x 9999) (hash-ref eu 'y 9999))
+                       SC2-NATURAL-BLOCK-RADIUS)))
+            e-units))
   (define natural-blocked?
     (or obs-natural-blocked?
-        (>= (camped-post nat-x nat-y) 0.55)
-        (and (<= (length ths) 1)
-             (< frame 2500)
-             (not (null? natural-blockers)))))
+        (if (and (<= (length ths) 1)
+                 (< frame 2500)) ; pro-data: 2500f (~111.6s) natural expansion timing window
+            (or (pair? nat-bldg-blockers)
+                (>= (length nat-combat-blockers) 2)) ; physics: block only on enemy structure or >= 2 combat units
+            (>= (camped-post nat-x nat-y) 0.55)))) ; governor-param: 0.55 Bayesian camp posterior threshold
   (cond
     [(and prefer-natural?
           (not natural-blocked?)
@@ -5765,10 +5772,19 @@
          (filter pair?
                  (list (and (hash? ramp-wall) (hash-ref ramp-wall 'depot-1 #f))
                        (and (hash? ramp-wall) (hash-ref ramp-wall 'depot-2 #f)))))
+       (define has-nat-cc?
+         (for/or ([cc-b (in-list (filter-ally-structures-by-syms
+                                  ally-bldgs '(command-center orbital-command planetary-fortress)))])
+           (<= (dist2d nx-f ny-f
+                       (exact->inexact (hash-ref cc-b 'x -9999.0)) ; physics: off-map sentinel
+                       (exact->inexact (hash-ref cc-b 'y -9999.0))) ; physics: off-map sentinel
+               10.0))) ; physics: 10.0t Natural Command Center match radius
        (define want-nat-depot-wall?
          (and (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
+              (not (memq placement-dir '(main in-main-safe proxy)))
               (or (memq placement-dir '(natural natural-wall))
-                  (eq? enemy-race 'Zerg))))
+                  (memq enemy-race '(Zerg zerg))
+                  (and (memq enemy-race '(Protoss protoss)) has-nat-cc?))))
        (define (pick-tvz-natural-wall-depot)
          (and want-nat-depot-wall?
               (let* ([nwall (solve-terran-natural-wall bx-f by-f nx-f ny-f
@@ -5859,7 +5875,8 @@
          (length (filter-ally-structures-by-syms ally-bldgs '(command-center orbital-command planetary-fortress))))
        (define main-ramp-bk
          (and (or (memq placement-dir '(main in-main-safe))
-                  (and (not (eq? placement-dir 'proxy)) (= terran-th-cnt 1))) ; physics: 1-base Terran places Bunker behind Main ramp
+                  (and (not (memq placement-dir '(proxy natural natural-wall)))
+                       (= terran-th-cnt 1))) ; physics: 1-base Terran places Bunker behind Main ramp
               (< (length existing-bunkers) 2) ; pro-data: up to 2 Main-ramp Bunkers on 1-base rush defense
               (let* ([rdx (- bx-f rampx)]
                      [rdy (- by-f rampy)]
@@ -5925,9 +5942,11 @@
                 (let ([ac (simcity-anchor-def-cands ax0 ay0)])
                   (or (first-valid ac ah0 (list matrix-aabb))
                       (first-valid ac #f (list matrix-aabb) #f))))))
-       ;; Keep 1-base `'main` ramp Bunker first, then 1-2 Bunkers at Natural/3rd choke, mineral lines, and infra
+       ;; Keep 1-base `'main` ramp Bunker first, then Natural/3rd choke (`solve-terran-natural-wall`), mineral lines, and infra
        (or main-ramp-bk
-           (if (and (< choke-bunkers 2) (< (length existing-bunkers) 2))
+           (if (or (memq placement-dir '(natural natural-wall))
+                   (= choke-bunkers 0)
+                   (and (< choke-bunkers 2) (< (length existing-bunkers) 2)))
                (or (pick-choke-bunker) (pick-mineral-bunker) (pick-infra-bunker))
                (or (pick-mineral-bunker) (pick-infra-bunker) (pick-choke-bunker))))]
       ;; 4. Missile Turret covering all active mineral lines (<= 9.0 tiles), then critical tech/production anchors (<= 9.5 tiles)
@@ -6374,7 +6393,8 @@
            (and (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
                 (solve-protoss-matchup-wall bx-f by-f nx-f ny-f 'Zerg
                                             #:map-grids map-grids
-                                            #:enemy-x ex-f #:enemy-y ey-f)))
+                                            #:enemy-x ex-f #:enemy-y ey-f
+                                            #:force-natural-choke? #t)))
          (define wall-pyl-pts
            (filter pair?
                    (list (and (hash? pwall-nat) (hash-ref pwall-nat 'pylon #f))
@@ -6410,20 +6430,47 @@
           (or (best-scored-pylon cands b-h 2.0 proto-egress-corridors grids-ok? #:repower? #t) ; physics: 2.0t gap
               (best-scored-pylon cands b-h 1.5 proto-egress-corridors grids-ok? #:repower? #t) ; physics: 1.5t gap
               (best-scored-pylon spine-pylon-cands main-h 2.0 proto-egress-corridors grids-ok? #:repower? #t))] ; physics: 2.0t fallback
-         ;; (b) Anchor open-plateau Main spine first when Main has zero open-plateau Pylons
+         ;; (b) PvP Main-Ramp Wall Pylon #1 (`us_mw -> pro 80%`) or Open-Plateau Main Spine
          [(and (not existing-main-pylon)
                (not want-nat-pylon?)
                (not (memq placement-dir '(natural natural-wall))))
+          (define pvp-ramp-pyl-cands
+            (if (and (memq enemy-race '(Protoss protoss))
+                     (null? existing-pylon-pts)
+                     (not (memq placement-dir '(in-main-safe proxy))))
+                (let ([pw-mr (solve-protoss-matchup-wall bx-f by-f nx-f ny-f 'Protoss
+                                                         #:map-grids map-grids
+                                                         #:enemy-x ex-f #:enemy-y ey-f
+                                                         #:force-main-ramp? #t)])
+                  (filter pair? (list (and (hash? pw-mr) (hash-ref pw-mr 'pylon #f)))))
+                '()))
           (define non-clumped-spine
             (filter (lambda (pt) (non-clumped-6t? (snap-fn (car pt)) (snap-fn (cdr pt)))) spine-pylon-cands))
-          (or (first-valid non-clumped-spine main-h #:min-gap 2.0) ; physics: >=6.0t dispersed + 2.0t gap
+          (or (and (pair? pvp-ramp-pyl-cands)
+                   (first-valid pvp-ramp-pyl-cands main-h #:min-gap 0.0 #:egress '())) ; physics: exact main-ramp wall Pylon
+              (first-valid non-clumped-spine main-h #:min-gap 2.0) ; physics: >=6.0t dispersed + 2.0t gap
               (first-valid spine-pylon-cands main-h #:min-gap 2.0) ; physics: 2.0t gap
               (first-valid spine-pylon-cands main-h #:min-gap 1.75) ; physics: 1.75t gap
               (first-valid spine-pylon-cands #f #f #:min-gap 2.0))] ; physics: gridless fallback
-         ;; (c) Natural perimeter / choke Pylon (#2/#3 in PvP, PvT, PvZ or once Natural Nexus exists)
+         ;; (c) Natural perimeter / choke Pylon (#1 in PvZ / natural-wall, #2/#3 in PvP/PvT or once Natural Nexus exists)
          [want-nat-pylon?
           (define nat-cands (build-nat-pylon-cands))
-          (or (best-scored-pylon nat-cands nat-h 2.0 (list main-egress-corridor) grids-ok? ; physics: 2.0t gap on nat-h
+          (define exact-nat-wall-pyls
+            (if (or (eq? placement-dir 'natural-wall)
+                    (and (memq enemy-race '(Zerg zerg)) (= nat-pylon-cnt 0))) ; physics: 1st PvZ natural choke wall Pylon
+                (let ([pw-nw (and (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
+                                  (solve-protoss-matchup-wall bx-f by-f nx-f ny-f 'Zerg
+                                                              #:map-grids map-grids
+                                                              #:enemy-x ex-f #:enemy-y ey-f
+                                                              #:force-natural-choke? #t))])
+                  (filter (lambda (pt) (and (pair? pt) (non-clumped-6t? (snap-fn (car pt)) (snap-fn (cdr pt)))))
+                          (list (and (hash? pw-nw) (hash-ref pw-nw 'pylon #f))
+                                (and (hash? pw-nw) (hash-ref pw-nw 'backup-pylon #f)))))
+                '()))
+          (or (and (pair? exact-nat-wall-pyls)
+                   (or (first-valid exact-nat-wall-pyls nat-h #:min-gap 0.0 #:egress (list main-egress-corridor)) ; physics: exact natural wall Pylon
+                       (first-valid exact-nat-wall-pyls #f grids-ok? #:min-gap 0.0 #:egress (list main-egress-corridor)))) ; physics: terrain-verified wall Pylon
+              (best-scored-pylon nat-cands nat-h 2.0 (list main-egress-corridor) grids-ok? ; physics: 2.0t gap on nat-h
                                  #:want-nat? #t #:extra-pred non-clumped-6t?)
               (best-scored-pylon nat-cands nat-h 1.25 (list main-egress-corridor) grids-ok? ; physics: 1.25t gap on nat-h
                                  #:want-nat? #t #:extra-pred non-clumped-6t?)
@@ -6525,12 +6572,27 @@
       [(memq canon '(shield-battery photon-cannon))
        (define existing-defs (filter-ally-structures-by-syms ally-bldgs (list canon)))
        (define def-pts (simcity-point-list existing-defs bx-f by-f))
-       (define-values (choke-cands exp-h _nat-def-cnt _is-3rd?) (resolve-protoss-choke-context canon))
+       (define-values (raw-choke-cands exp-h _nat-def-cnt is-3rd-def?) (resolve-protoss-choke-context canon))
+       (define wall-sb-cands
+         (if (and (not is-3rd-def?)
+                  (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
+                  (not (memq placement-dir '(main in-main-safe proxy))))
+             (let ([pw-sb (solve-protoss-matchup-wall
+                           bx-f by-f nx-f ny-f
+                           (if (or (eq? placement-dir 'natural-wall) (memq enemy-race '(Zerg zerg))) 'Zerg enemy-race)
+                           #:map-grids map-grids
+                           #:enemy-x ex-f #:enemy-y ey-f
+                           #:force-natural-choke? (or (eq? placement-dir 'natural-wall)
+                                                      (memq enemy-race '(Zerg zerg))))])
+               (filter pair? (list (and (hash? pw-sb) (hash-ref pw-sb 'shield-battery #f)))))
+             '()))
+       (define choke-cands (append wall-sb-cands raw-choke-cands))
        (define (only-powered cands)
          (filter (lambda (pt) (point-powered? (snap-fn (car pt)) (snap-fn (cdr pt)))) cands))
        (define choke-anchor (if (pair? choke-cands) (car choke-cands) (cons nx-f ny-f)))
        (define choke-needs-this?
-         (not (simcity-locus-covered? (car choke-anchor) (cdr choke-anchor) def-pts 12.0))) ; physics: 12.0t choke coverage radius
+         (or (eq? placement-dir 'natural-wall)
+             (not (simcity-locus-covered? (car choke-anchor) (cdr choke-anchor) def-pts 12.0)))) ; physics: 12.0t choke coverage radius
        (define powered-choke-cands (only-powered choke-cands))
        (define base-loci
          (simcity-active-base-mineral-loci ally-bldgs '(nexus)
@@ -6569,7 +6631,10 @@
              '()
              (sort powered-pylon-ring-cands
                    < #:key (lambda (pt) (dist2d (car pt) (cdr pt) (car choke-anchor) (cdr choke-anchor))))))
-       (or (and choke-needs-this? (first-def-valid powered-choke-cands exp-h))
+       (or (and choke-needs-this?
+                (or (first-def-valid powered-choke-cands exp-h)
+                    (and (eq? placement-dir 'natural-wall)
+                         (first-def-valid powered-choke-cands #f grids-ok?))))
            (pick-mineral-line)
            (pick-infra)
            (first-def-valid powered-choke-cands exp-h)
@@ -6594,15 +6659,62 @@
        (define main-prod-cnt
          (count (lambda (b) (<= (dist2d bx-f by-f (hash-ref b 'x 9999.0) (hash-ref b 'y 9999.0)) 20.0)) ; physics: 20.0t main base radius
                 (filter-ally-structures-by-syms ally-bldgs '(gateway warp-gate cybernetics-core robotics-facility twilight-council))))
+       (define nat-wall-3x3-cnt
+         (count (lambda (b) (<= (dist2d nx-f ny-f (hash-ref b 'x 9999.0) (hash-ref b 'y 9999.0)) 15.0)) ; physics: 15.0t natural wall zone
+                (filter-ally-structures-by-syms ally-bldgs '(gateway warp-gate cybernetics-core forge))))
+       (define ramp-3x3-cnt
+         (count (lambda (b)
+                  (memq (sc2-canonical-structure-sym (unit-type-sym b))
+                        '(gateway warp-gate cybernetics-core forge)))
+                ramp-wall-bldgs))
+       (define want-nat-wall?
+         (and (memq canon '(gateway warp-gate cybernetics-core forge))
+              (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
+              (not (memq placement-dir '(main in-main-safe proxy)))
+              (or (eq? placement-dir 'natural-wall)
+                  (and (memq enemy-race '(Zerg zerg)) (< nat-wall-3x3-cnt 2))))) ; pro-data: 2-building PvZ natural choke wall
+       (define want-pvp-ramp-wall?
+         (and (memq canon '(gateway warp-gate cybernetics-core))
+              (memq enemy-race '(Protoss protoss))
+              (not (memq placement-dir '(in-main-safe natural natural-wall proxy)))
+              (< ramp-3x3-cnt 2))) ; pro-data: 2-building PvP main-ramp wall (80% pro rate)
+       (define nat-wall-powered
+         (if want-nat-wall?
+             (let ([pw-n (solve-protoss-matchup-wall bx-f by-f nx-f ny-f 'Zerg
+                                                     #:map-grids map-grids
+                                                     #:enemy-x ex-f #:enemy-y ey-f
+                                                     #:force-natural-choke? #t)])
+               (filter (lambda (pt) (and (pair? pt) (point-powered? (snap-fn (car pt)) (snap-fn (cdr pt)))))
+                       (list (and (hash? pw-n) (hash-ref pw-n 'slot-1 #f))
+                             (and (hash? pw-n) (hash-ref pw-n 'slot-2 #f))
+                             (and (hash? pw-n) (hash-ref pw-n 'slot-3 #f)))))
+             '()))
+       (define ramp-wall-powered
+         (if want-pvp-ramp-wall?
+             (let ([pw-r (solve-protoss-matchup-wall bx-f by-f nx-f ny-f 'Protoss
+                                                     #:map-grids map-grids
+                                                     #:enemy-x ex-f #:enemy-y ey-f
+                                                     #:force-main-ramp? #t)])
+               (filter (lambda (pt) (and (pair? pt) (point-powered? (snap-fn (car pt)) (snap-fn (cdr pt)))))
+                       (list (and (hash? pw-r) (hash-ref pw-r 'slot-1 #f))
+                             (and (hash? pw-r) (hash-ref pw-r 'slot-2 #f))
+                             (and (hash? pw-r) (hash-ref pw-r 'slot-3 #f)))))
+             '()))
        (define want-flank?
          (and allow-flank?
-              (or (eq? canon 'forge) (and (>= main-prod-cnt 2) (< nat-def-cnt 2)) is-3rd?))) ; governor-param: flank wedge after >= 2 main prod
+              (or want-nat-wall? (eq? canon 'forge) (and (>= main-prod-cnt 2) (< nat-def-cnt 2)) is-3rd?))) ; governor-param: natural/3rd flank wedge
        (define flank-powered
          (if allow-flank?
              (filter (lambda (pt) (point-powered? (snap-fn (car pt)) (snap-fn (cdr pt)))) flank-cands)
              '()))
        (define robo-cliff-min (if (eq? canon 'robotics-facility) 2.5 0.0)) ; physics: 2.5t Immortal/Colossus cliff spawn clearance
-       (or (and want-flank? (first-valid flank-powered exp-h #:min-gap 0.9 #:egress (list main-egress-corridor) #:excl-pts proto-ramp-wall-pts)) ; physics: 0.9t Zergling-tight flank
+       (or (and want-nat-wall?
+                (or (first-valid nat-wall-powered nat-h #:min-gap 0.0 #:egress (list main-egress-corridor)) ; physics: exact natural wall slot
+                    (first-valid nat-wall-powered #f grids-ok? #:min-gap 0.0 #:egress (list main-egress-corridor)))) ; physics: terrain-verified wall slot
+           (and want-pvp-ramp-wall?
+                (or (first-valid ramp-wall-powered main-h #:min-gap 0.0 #:egress '() #:excl-pts '()) ; physics: exact PvP main-ramp wall slot
+                    (first-valid ramp-wall-powered #f grids-ok? #:min-gap 0.0 #:egress '() #:excl-pts '()))) ; physics: terrain-verified ramp wall slot
+           (and want-flank? (first-valid flank-powered exp-h #:min-gap 0.9 #:egress (list main-egress-corridor) #:excl-pts proto-ramp-wall-pts)) ; physics: 0.9t Zergling-tight flank
            (and want-flank? (first-valid flank-powered exp-h #:min-gap 0.0 #:egress (list main-egress-corridor) #:excl-pts proto-ramp-wall-pts)) ; physics: 0.0t abutting flank
            (and (> robo-cliff-min 0.0)
                 (or (first-valid dual-powered-slots main-h #:min-gap 2.0 #:min-cliff-dist robo-cliff-min #:excl-pts proto-ramp-wall-pts) ; physics: 2.0t Immortal lane
@@ -6622,6 +6734,7 @@
            (and allow-flank? (first-valid flank-powered exp-h #:min-gap 0.9 #:egress (list main-egress-corridor) #:excl-pts proto-ramp-wall-pts)) ; physics: 0.9t flank
            (and allow-flank? (first-valid flank-powered exp-h #:min-gap 0.0 #:egress (list main-egress-corridor) #:excl-pts proto-ramp-wall-pts)) ; physics: 0.0t flank
            (first-valid powered-pylon-ring-cands #f grids-ok? #:min-gap 0.9 #:excl-pts proto-ramp-wall-pts) ; physics: any-plateau powered ring
+           (first-valid powered-pylon-ring-cands main-h #:min-gap 1.25) ; physics: main-h fallback clear of 3.0t egress
            (first-valid powered-pylon-ring-cands #f grids-ok? #:min-gap 0.0))] ; physics: emergency powered ring preserving egress
       [requires-power?
        (or (first-valid powered-pylon-ring-cands main-h #:min-gap 2.0 #:excl-pts proto-ramp-wall-pts) ; physics: 2.0t powered ring
@@ -6746,7 +6859,7 @@
   (define (resolve-zerg-choke)
     (define choke-wall-cnt
       (count (lambda (b) (<= (dist2d nx-f ny-f (hash-ref b 'x bx-f) (hash-ref b 'y by-f)) 15.5))
-             (filter-ally-structures-by-syms ally-bldgs '(evolution-chamber roach-warren))))
+             (filter-ally-structures-by-syms ally-bldgs '(evolution-chamber))))
     (define-values (tx-f ty-f is-3rd?)
       (select-simcity-expansion-locus bx-f by-f nx-f ny-f ally-bldgs exp-pads choke-wall-cnt '(hatchery lair hive)))
     (define-values (cx cy px py ox oy exp-h)
@@ -6754,10 +6867,11 @@
     (values tx-f ty-f cx cy px py ox oy exp-h))
   (define picked
     (cond
-      ;; 1. Mineral-Pocket Tech Tuck (Pool, BanelingNest, HydraDen, LurkerDen, Spire, InfestationPit, UltraCavern, plus Evo vs Terran ranged siege/bio)
-      [(or (memq canon '(spawning-pool baneling-nest hydralisk-den lurker-den spire greater-spire infestation-pit ultralisk-cavern))
+      ;; 1. Mineral-Pocket Tech Tuck (Pool, RoachWarren, BanelingNest, HydraDen, LurkerDen, Spire, InfestationPit, UltraCavern, plus Evo vs Terran or in-main)
+      [(or (memq canon '(spawning-pool roach-warren baneling-nest hydralisk-den lurker-den spire greater-spire infestation-pit ultralisk-cavern))
            (and (eq? canon 'evolution-chamber)
-                (or (eq? enemy-race 'Terran)
+                (not (eq? placement-dir 'natural-wall))
+                (or (memq enemy-race '(Terran terran))
                     (memq placement-dir '(main in-main-safe)))))
        (define pocket-pts (append (list (cons bx-f by-f) (cons min-cx min-cy)) local-geysers))
        (define pocket-x (/ (for/sum ([p (in-list pocket-pts)]) (car p)) (length pocket-pts)))
@@ -6799,17 +6913,68 @@
                                                         #:corridor-min-dist 2.1))) ; physics: 2.1t mining lane clearance
              (cons sx sy))
            (pick-crept-base-ring #f))]
-      ;; 2. EvolutionChamber & RoachWarren: Natural / 3rd Choke Anti-Runby Semi-Wall (falling back to crept Main/Natural ring)
-      [(memq canon '(evolution-chamber roach-warren))
-       (define-values (_tx _ty cx cy px py ox oy exp-h) (resolve-zerg-choke))
-       (define semi-wall-cands
-         (for*/list ([lat (in-list '(0.0 4.0 -4.0 3.0 -3.0 8.0 -8.0 5.0 -5.0))]
-                     [back (in-list '(0.0 -1.5 -3.0 1.5))])
-           (cons (+ cx (* lat px) (* back ox))
-                 (+ cy (* lat py) (* back oy)))))
-       (or (first-valid semi-wall-cands exp-h)
-           (first-valid semi-wall-cands #f grids-ok?)
-           (pick-crept-base-ring #t))]
+      ;; 2. EvolutionChamber: ZvP defaults to safe crept base ring unless `'natural-wall` is requested (pro 15.4% ZvP wall rate);
+      ;;    when walling (`'natural-wall` or ZvZ), enforce <= 0.5t flush 3x3 choke placement (`0.00t` edge-to-edge).
+      [(eq? canon 'evolution-chamber)
+       (cond
+         [(and (memq enemy-race '(Protoss protoss))
+               (not (eq? placement-dir 'natural-wall)))
+          (pick-crept-base-ring #f)]
+         [else
+          (define-values (tx-f ty-f cx cy px py ox oy exp-h) (resolve-zerg-choke))
+          (define zwall
+            (and (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
+                 (<= (dist2d tx-f ty-f nx-f ny-f) 6.0) ; physics: natural locus
+                 (solve-zerg-natural-wall bx-f by-f nx-f ny-f
+                                          #:map-grids map-grids
+                                          #:enemy-x ex-f #:enemy-y ey-f)))
+          (define zdoor (and (hash? zwall) (hash-ref zwall 'door #f)))
+          (define zwall-slots
+            (filter pair?
+                    (list (and (hash? zwall) (hash-ref zwall 'slot-1 #f))
+                          (and (hash? zwall) (hash-ref zwall 'slot-2 #f))
+                          (and (hash? zwall) (hash-ref zwall 'slot-3 #f)))))
+          (define choke-evos
+            (filter (lambda (b) (<= (dist2d tx-f ty-f (hash-ref b 'x bx-f) (hash-ref b 'y by-f)) 15.5)) ; physics: 15.5t choke zone
+                    (filter-ally-structures-by-syms ally-bldgs '(evolution-chamber))))
+          (define-values (eff-ex-zw eff-ey-zw)
+            (effective-enemy-wall-ref bx-f by-f nx-f ny-f ex-f ey-f))
+          (define nat-locus? (<= (dist2d tx-f ty-f nx-f ny-f) 6.0)) ; physics: natural locus
+          (define (wall-cand-home-ok? pt)
+            (or (not nat-locus?)
+                (home-wall-point-legal? (snap-fn (car pt)) (snap-fn (cdr pt)) bx-f by-f eff-ex-zw eff-ey-zw #f)))
+          (define flush-adj-cands
+            (sort
+             (filter
+              wall-cand-home-ok?
+              (append-map
+               (lambda (eb)
+                 (define wx (snap-3x3-coord (hash-ref eb 'x cx)))
+                 (define wy (snap-3x3-coord (hash-ref eb 'y cy)))
+                 (filter (lambda (pt)
+                           (or (not (pair? zdoor))
+                               (footprints-disjoint? (car pt) (cdr pt) 1.5 1.5 (car zdoor) (cdr zdoor) 0.5 0.5))) ; physics: keep 1x1 Queen door open
+                         (list (cons (- wx 3.0) wy) (cons (+ wx 3.0) wy) ; physics: 3.0t = 0.00t flush 3x3 edge gap (<=0.5t)
+                               (cons wx (- wy 3.0)) (cons wx (+ wy 3.0))
+                               (cons (- wx 3.0) (- wy 1.0)) (cons (- wx 3.0) (+ wy 1.0))
+                               (cons (+ wx 3.0) (- wy 1.0)) (cons (+ wx 3.0) (+ wy 1.0))
+                               (cons (- wx 1.0) (- wy 3.0)) (cons (+ wx 1.0) (- wy 3.0))
+                               (cons (- wx 1.0) (+ wy 3.0)) (cons (+ wx 1.0) (+ wy 3.0)))))
+               choke-evos))
+             < #:key (lambda (pt) (+ (dist2d (car pt) (cdr pt) cx cy)
+                                     (* 0.25 (dist2d (car pt) (cdr pt) nx-f ny-f))))))
+          (define semi-wall-cands
+            (filter wall-cand-home-ok?
+                    (append flush-adj-cands
+                            (if (null? choke-evos) zwall-slots '())
+                            (for*/list ([lat (in-list '(0.0 3.0 -3.0 6.0 -6.0))] ; physics: 3.0t flush 3x3 step (<=0.5t gap)
+                                        [back (in-list '(0.0 -1.5 -3.0 1.5))]) ; physics: choke depth scan
+                              (cons (+ cx (* lat px) (* back ox))
+                                    (+ cy (* lat py) (* back oy))))
+                            zwall-slots)))
+          (or (first-valid semi-wall-cands exp-h)
+              (first-valid semi-wall-cands #f grids-ok?)
+              (pick-crept-base-ring #t))])]
       ;; 3. SpineCrawler: defensive slots strictly behind the Natural / 3rd Choke Semi-Wall (or crept Main/Natural ring)
       [(eq? canon 'spine-crawler)
        (define existing-spines (filter-ally-structures-by-syms ally-bldgs '(spine-crawler)))
@@ -6817,7 +6982,7 @@
        (define-values (tx-f ty-f cx cy px py ox oy exp-h) (resolve-zerg-choke))
        (define wall-bldgs
          (filter (lambda (b) (<= (dist2d tx-f ty-f (hash-ref b 'x bx-f) (hash-ref b 'y by-f)) 15.5))
-                 (filter-ally-structures-by-syms ally-bldgs '(evolution-chamber roach-warren))))
+                 (filter-ally-structures-by-syms ally-bldgs '(evolution-chamber))))
        (define behind-wall-cands
          (append-map
           (lambda (wb)

@@ -999,20 +999,37 @@
     (if (<= eff-gas-taper-floor 400.0)
         400.0 ; governor-param: 400..800G pre-saturation smooth taper span
         MACRO-GAS-TAPER-SPAN))
+  (define m0 (max 0 (macro-step-input-minerals input)))
+  (define opening-bo-gas-pull-zero-ok?
+    (and (< frame 4032) ; pro-data: < 3:00 (4032f) opening Metabolic Boost / Fast-Factory CC gas-pull window
+         (< w-alive 19) ; pro-data: < 19 workers during < 3:00 opening mineral-for-CC/3rd ramp
+         (> active-gas-pull-count 0))) ; physics: explicit opening BO #:pull-off-gas directive only
+  (define severe-min-starvation-emergency?
+    (and (< m0 75)     ; physics: < 75M severe mineral-starvation emergency threshold
+         (>= g0 600.0) ; physics: >= 600G high vespene bank during mineral emergency
+         (< mw 8)))    ; physics: < 8 mineral harvesters emergency floor
+  (define allow-zero-gas-floor?
+    (or (<= r-geysers 0)
+        (<= w-alive 0)
+        opening-bo-gas-pull-zero-ok?
+        severe-min-starvation-emergency?))
   (define std-active-floor-workers
     (cond
-      [(or (<= r-geysers 0) (>= g0 eff-gas-taper-floor) (> active-gas-pull-count 0))
+      [allow-zero-gas-floor?
        0]
+      [(> active-gas-pull-count 0)
+       (max 1 (min max-gas-slots (- max-gas-slots active-gas-pull-count)))] ; physics: keep >=1 harvester on safe geyser outside Zerg <19w/<3:00 speed pull
+      [(>= g0 eff-gas-taper-floor)
+       (min 3 max-gas-slots)] ; physics: keep >=1 saturated geyser (<=3 workers) during high-gas taper without whipsawing to 0
       [(and (>= w-alive 20)
             (or (eq? posture 'defend-rush)
                 (>= w-alive 50) ; pro-data: >= 50w 3-base saturation sustains >= 6 gas workers continuously
                 (< g0 90.0))) ; physics: < 90G low-bank recovery sustains 2 saturated geysers at >= 20w
        (min 6 max-gas-slots)] ; physics: 2 saturated geysers (6 workers) continuous combat/tech gas floor
-      [(>= w-alive 16) ; pro-data: >= 16 live workers sustains >= 1 saturated geyser
+      [(>= w-alive 11) ; pro-data: >= 11 live workers sustains >= 1 saturated geyser (8 mineral + 3 gas)
        (min 3 max-gas-slots)] ; physics: 1 saturated geyser (3 workers) baseline gas floor
-      [(< g0 50.0) ; physics: < 50G cannot fund any LotV gas unit or tech upgrade
-       (min 3 max-gas-slots)] ; physics: 1-geyser zero-gas recovery floor
-      [else 0]))
+      [else
+       (min (max 1 (- w-alive 6)) (min 3 max-gas-slots))])) ; physics: >=1 active gas harvester on non-depleted geyser
 
   (define comp-uses-gas?
     (and (hash? comp-mix)
@@ -1061,6 +1078,8 @@
          (* 8 (min r-bases 4)))) ; physics: 8 mineral workers/base standard backbone
   (define w-min-backbone
     (cond
+      [severe-min-starvation-emergency?
+       w-alive] ; physics: return all harvesters to minerals under <75M / >=600G / <8mw emergency
       [(>= w-alive 20) ; pro-data: >= 20w guarantees required active gas floor slots remain unblocked
        (define req-open-g (min (max 3 std-active-floor-workers) max-gas-slots))
        (min w-alive
@@ -1069,8 +1088,10 @@
       [(>= w-alive 16) ; pro-data: 16..19w guarantees up to 3 gas slots remain unblocked
        (min w-alive
             (max MACRO-MIN-BACKBONE-FLOOR (- w-alive (min 3 max-gas-slots))))] ; physics: >= 12 mineral workers + 3 gas slots
+      [allow-zero-gas-floor?
+       (min w-alive MACRO-MIN-BACKBONE-FLOOR)]
       [else
-       (min w-alive MACRO-MIN-BACKBONE-FLOOR)]))
+       (min (max 0 (sub1 w-alive)) MACRO-MIN-BACKBONE-FLOOR)])) ; physics: keep 12 mineral workers at 13..15w while preserving >=1 gas slot
   (define max-allowed-g (min max-gas-slots (max 0 (- w-alive w-min-backbone))))
   (define g-floor
     (if (> std-active-floor-workers 0)

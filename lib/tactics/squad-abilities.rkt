@@ -797,7 +797,9 @@
     (for/fold ([acc '()]) ([t (in-list combined-tags)])
       (define u (fp-ally-unit-by-tag fp t))
       (cond
-        [(not u) acc]
+        [(or (not u)
+             (eq? (hash-ref u 'hallucination? (hash-ref u 'is-hallucination #f)) #t))
+         acc]
         [(unit-channel-or-swing-locked? st oledger u frame)
          (hash-set! acted-tags t #t)
          acc]
@@ -1211,18 +1213,26 @@
                                                'batch-move 'move
                                                (list tr-id) 0 dtx dty #f)))]
                    [else (void)])]
+                ;; Unloaded forward harass Warp Prism (>36t from home, >11t from AA) morphs to Phasing for warp-ins
+                [(and (eq? tr-sym 'warp-prism)
+                      (memq tr-sid '(harass-prong-a harass-prong-b))
+                      (fl<= tr-cargo 0.0)
+                      (>= (- frame (hash-ref (squad-ability-state-mode-last-frame-ht st) tr-id -9999))
+                          SIEGE-MODE-DWELL-MIN-FRAMES)
+                      (fl> (dist2d trx try map-home-x map-home-y) 36.0) ; physics: >36.0t forward drop/warp-in anchor
+                      (fl> (nearest-enemy-dist-to trx try) 11.0)) ; physics: >11.0t clear of local anti-air
+                 (hash-set! (squad-ability-state-mode-last-frame-ht st) tr-id frame)
+                 (emit-batch!
+                  (tactical-command-batch tr-sid 'single-caster #t
+                                          'batch-ability-no-target 'morph-warp-prism-phasing
+                                          (list tr-id) 0 #f #f #f))]
                 [else (void)])]))))
 
      ;; A0b (deferred after combat passes): Low-Priority On-Screen Defensive Structures & SCV Auto-Repair
      (define (run-low-priority-a0b!)
      (when (> rem-batches 0)
        (define mode-ht-bldg (squad-ability-state-mode-last-frame-ht st))
-       (define (clamp-safe-vp x y)
-         (define hw (flmax 5.0 (fl- (fl* 0.5 (fairplay-tactical-budget-viewport-w budget)) 2.0))) ; physics: 2.0t viewport edge margin
-         (define hh (flmax 4.0 (fl- (fl* 0.5 (fairplay-tactical-budget-viewport-h budget)) 2.0))) ; physics: 2.0t viewport edge margin
-         (values (flmax (fl- cam-x hw) (flmin (fl+ cam-x hw) x))
-                 (flmax (fl- cam-y hh) (flmin (fl+ cam-y hh) y))))
-       ;; Pass A0b-1: Urgent Ramp Raise & 22t/14t Bunker Garrison (before non-urgent depot lower / tumor / chrono)
+       ;; Pass A0b-1: Urgent Ramp Raise & 22t/14t Bunker Garrison (before non-urgent depot lower)
        (for ([b (in-list ally-bldgs)] #:when (and (> rem-batches 0) (hash? b)))
          (define bid (uh-tag b))
          (define bsym (uh-sym b))
@@ -1286,53 +1296,7 @@
                  (tactical-command-batch sid 'viewport-type-click #t
                                          'batch-ability-no-target 'morph-supply-depot-lower
                                          (list bid) 0 #f #f #f))]
-             [(and (eq? bsym 'creep-tumor-burrowed)
-                   (not (hash-has-key? mode-ht-bldg (cons bid 'tumor-used)))
-                   (> (- frame (hash-ref mode-ht-bldg (cons bid 'tumor-try) -9999)) 45)) ; pro-data: 45f tumor spread retry
-              (define has-active-ord? (pair? (hash-ref b 'orders '())))
-              (define tries (hash-ref mode-ht-bldg (cons bid 'tumor-tries) 0))
-              (cond
-                [(or has-active-ord? (>= tries 4)) ; governor-param: cap at 4 spread attempts per burrowed tumor
-                 (hash-set! mode-ht-bldg (cons bid 'tumor-used) frame)]
-                [else
-                 (define base-th (real->double-flonum (atan (fl- map-enemy-y by) (fl- map-enemy-x bx))))
-                 (define rot-ang
-                   (case tries
-                     [(0) 0.0]
-                     [(1) 0.48] ; physics: +27.5 deg terrain-obstacle retry offset
-                     [(2) -0.48] ; physics: -27.5 deg terrain-obstacle retry offset
-                     [else 0.92])) ; physics: +52.7 deg wide cliff-bypass retry offset
-                 (define ang (fl+ base-th rot-ang))
-                 (define-values (tx ty)
-                   (clamp-safe-vp (fl+ bx (fl* 8.5 (flcos ang))) ; physics: 8.5t inside 10.0t Creep Tumor spread range
-                                  (fl+ by (fl* 8.5 (flsin ang)))))
-                 (when (fl>= (dist2d bx by tx ty) 3.0) ; physics: >=3.0t meaningful creep extension
-                   (hash-set! mode-ht-bldg (cons bid 'tumor-tries) (+ tries 1))
-                   (hash-set! mode-ht-bldg (cons bid 'tumor-try) frame)
-                   (emit-batch!
-                    (tactical-command-batch sid 'single-caster #t
-                                            'cast-point 'spread-creep-tumor
-                                            (list bid) 0 tx ty #f)))])]
-             [(and (eq? bsym 'nexus)
-                   (fl>= (to-fl (hash-ref b 'energy 0.0) 0.0) 50.0) ; physics: 50.0 energy Chrono Boost cost
-                   (> (- frame (hash-ref mode-ht-bldg (cons bid 'chrono) -9999)) 90)) ; pro-data: 90f Chrono Boost cadence
-              (define active-prod
-                (for/or ([pb (in-list ally-bldgs)] #:when (hash? pb))
-                  (define psym (uh-sym pb))
-                  (define-values (px py) (uh-xy pb bx by))
-                  (define pbuffs (hash-ref pb 'buffs '()))
-                  (and (memq psym '(robotics-facility stargate gateway warp-gate forge cybernetics-core twilight-council))
-                       (pair? (hash-ref pb 'orders '()))
-                       (not (and (list? pbuffs) (or (memv 281 pbuffs) (memq 'chrono-boost pbuffs))))
-                       (point-in-budget-viewport? budget px py)
-                       pb)))
-              (when active-prod
-                (hash-set! mode-ht-bldg (cons bid 'chrono) frame)
-                (emit-batch!
-                 (tactical-command-batch sid 'single-caster #t
-                                         'cast-unit 'chrono-boost
-                                         (list bid) (uh-tag active-prod) #f #f #f)))]
-             [else (void)]))))
+               [else (void)]))))
        (define (enemy-combat-val-within bx0 by0 r0)
          (for/fold ([cnt 0] [val 0.0])
                    ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) bx0 by0 r0))])
@@ -1411,8 +1375,10 @@
                 [else acc]))
             (for/fold ([acc '()]) ([u (in-list onscreen-units)])
               (define hpf (uh-hp-frac u))
-              (if (and (memq (uh-sym u) '(thor thor-ap siege-tank siege-tank-sieged battlecruiser liberator medivac))
-                       (fl< hpf 0.85)) ; physics: <85% HP damaged mechanical unit
+              (define usym (uh-sym u))
+              (if (and (memq usym '(thor thor-ap siege-tank siege-tank-sieged battlecruiser))
+                       (or (not (eq? usym 'battlecruiser)) (null? enemy-units))
+                       (fl< hpf 0.85)) ; physics: <85% HP damaged ground mech (excludes airborne medivac/liberator)
                   (cons (cons hpf u) acc)
                   acc))))
          (define repair-target
@@ -1506,7 +1472,11 @@
              (define cid (spell-directive-caster-tag rd))
              (define ttag (spell-directive-target-tag rd))
              (define te-u (or (fp-ally-unit-by-tag fp ttag) (fp-enemy-unit-by-tag fp ttag)))
+             (define combat-airborne-rep?
+               (and te-u (pair? enemy-units)
+                    (memq (uh-sym te-u) '(medivac liberator liberator-ag))))
              (when (and (> cid 0) (> ttag 0) (not (hash-has-key? acted-tags cid))
+                        (not combat-airborne-rep?)
                         (or (not te-u)
                             (let-values ([(tx0 ty0) (uh-xy te-u cam-x cam-y)])
                               (point-in-budget-viewport? budget tx0 ty0))))
@@ -1752,34 +1722,80 @@
                                        (not (hash-has-key? acted-tags tid))))
                   (cons tid (cdr act))))
               (when (pair? step-entries)
-                (define step-tags (map car step-entries))
+                (define raw-step-tags (map car step-entries))
                 (define fn (exact->inexact (length step-entries)))
                 (define avg-lx (fl/ (for/fold ([s 0.0]) ([se (in-list step-entries)]) (fl+ s (cadr se))) fn))
                 (define avg-ly (fl/ (for/fold ([s 0.0]) ([se (in-list step-entries)]) (fl+ s (cddr se))) fn))
                 (define-values (clx cly) (clamp-b-vp-pt avg-lx avg-ly))
+                (define step-tags
+                  (if (or (>= (length raw-step-tags) 4) (< (length onscreen-units) 8)) ; pro-data: >=4 cohort when vis>=8
+                      raw-step-tags
+                      (for/fold ([ts raw-step-tags]) ([u (in-list onscreen-units)])
+                        (define ut (uh-tag u))
+                        (define usym (uh-sym u))
+                        (if (and (< (length ts) 4)
+                                 (not (memv ut ts))
+                                 (not (hash-has-key? acted-tags ut))
+                                 (not (hash-has-key? support-set ut))
+                                 (eq? (owner-sid-for ut) sid)
+                                 (not (hash-has-key? IMMOBILE-SIEGED-MODE-SYMS usym))
+                                 (let-values ([(ux uy) (uh-xy u clx cly)])
+                                   (and (fl<= (dist2d ux uy clx cly) 9.0) ; physics: 9.0t local leapfrog escort radius
+                                        (or (fl> (uh-weapon-cd-frames u) 0.15)
+                                            (fl> (nearest-enemy-dist-to ux uy) 10.5))))) ; physics: >10.5t out of ground range
+                            (append ts (list ut))
+                            ts))))
                 (when (point-in-budget-viewport? budget clx cly)
                   (emit-batch!
                    (tactical-command-batch sid (if (= (length step-tags) 1) 'single-caster 'viewport-box) #t
                                            'batch-move 'move
                                            step-tags 0 clx cly #f)))))])))
 
-     ;; Lurker batched burrow (2108) within 11.0t & unburrow (2110) + idle Liberator-AG (2560) / Widow Mine (2097) clear
+     ;; Liberator (2558/2560) & Widow Mine (2095/2097) single-owner Pass B mode toggle + Lurker burrow
      (when (> rem-batches 0)
-       (define idle-lib-ags
-         (for/list ([u (in-list onscreen-units)]
-                    #:when (and (not (hash-has-key? support-set (uh-tag u)))
-                                (not (hash-has-key? acted-tags (uh-tag u)))
-                                (eq? (uh-sym u) 'liberator-ag)
-                                (mode-dwell-ready? (uh-tag u))
-                                (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
-                                  (fl> (nearest-enemy-dist-to ux uy) 16.0)))) ; physics: >16.0t empty Defender Zone unsieges to Fighter
-           (uh-tag u)))
-       (when (pair? idle-lib-ags)
-         (mark-mode-toggled! idle-lib-ags)
-         (emit-batch!
-          (tactical-command-batch sid 'viewport-type-click #t
-                                  'batch-ability-no-target 'morph-liberator-aa
-                                  idle-lib-ags 0 #f #f #f)))
+       (define wm-lib-pool
+         (filter (lambda (u)
+                   (and (not (hash-has-key? support-set (uh-tag u)))
+                        (not (hash-has-key? acted-tags (uh-tag u)))
+                        (memq (uh-sym u) '(widow-mine widow-mine-burrowed liberator liberator-ag))))
+                 onscreen-units))
+       (when (pair? wm-lib-pool)
+         (define m-trk (squad-ability-state-mode-tracker st))
+         (sync-unit-mode-tracker! m-trk wm-lib-pool enemy-units frame)
+         (define wm-dirs
+           (plan-widow-mine-modes wm-lib-pool enemy-units #:tracker m-trk #:current-frame frame))
+         (define lib-dirs
+           (plan-liberator-modes wm-lib-pool enemy-units
+                                 #:tracker m-trk
+                                 #:current-frame frame
+                                 #:has-range-upg? (not (not (memq 'advanced-ballistics ally-upgrades)))))
+         (define wl-sexps
+           (for/list ([d (in-list (append lib-dirs wm-dirs))])
+             (define sx (unit-mode-directive->sexp d))
+             (if (and (pair? sx) (= (length sx) 5) (eq? (first sx) 'cast-spell))
+                 (let-values ([(cx0 cy0) (clamp-b-vp-pt (to-fl (fourth sx) scx) (to-fl (fifth sx) scy))])
+                   (list 'cast-spell (second sx) (third sx) cx0 cy0))
+                 sx)))
+         (attach-unit-mode-sexps! sid scx scy wl-sexps acted-tags emit-batch! (lambda () rem-batches)
+                                  #:budget budget
+                                  #:mode-last-ht mode-last-ht
+                                  #:frame frame))
+       (when (> rem-batches 0)
+         (define idle-lib-ags
+           (for/list ([u (in-list onscreen-units)]
+                      #:when (and (not (hash-has-key? support-set (uh-tag u)))
+                                  (not (hash-has-key? acted-tags (uh-tag u)))
+                                  (eq? (uh-sym u) 'liberator-ag)
+                                  (mode-dwell-ready? (uh-tag u))
+                                  (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
+                                    (fl> (nearest-enemy-dist-to ux uy) 16.0)))) ; physics: >16.0t empty Defender Zone unsieges
+             (uh-tag u)))
+         (when (pair? idle-lib-ags)
+           (mark-mode-toggled! idle-lib-ags)
+           (emit-batch!
+            (tactical-command-batch sid 'viewport-type-click #t
+                                    'batch-ability-no-target 'morph-liberator-aa
+                                    idle-lib-ags 0 #f #f #f))))
        (when (> rem-batches 0)
          (define idle-burr-wms
            (for/list ([u (in-list onscreen-units)]
@@ -1788,7 +1804,7 @@
                                   (eq? (uh-sym u) 'widow-mine-burrowed)
                                   (mode-dwell-ready? (uh-tag u))
                                   (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
-                                    (fl> (nearest-enemy-dist-to ux uy) 15.0)))) ; physics: >15.0t clear Widow Mine unburrows to advance
+                                    (fl> (nearest-enemy-dist-to ux uy) 15.0)))) ; physics: >15.0t clear Widow Mine unburrows
              (uh-tag u)))
          (when (pair? idle-burr-wms)
            (mark-mode-toggled! idle-burr-wms)
@@ -1913,11 +1929,29 @@
                                        (not (hash-has-key? acted-tags lid))))
                   (cons lid (cdr act))))
               (when (pair? l-step-entries)
-                (define step-tags (map car l-step-entries))
+                (define raw-step-tags (map car l-step-entries))
                 (define fn (exact->inexact (length l-step-entries)))
                 (define avg-lx (fl/ (for/fold ([s 0.0]) ([se (in-list l-step-entries)]) (fl+ s (cadr se))) fn))
                 (define avg-ly (fl/ (for/fold ([s 0.0]) ([se (in-list l-step-entries)]) (fl+ s (cddr se))) fn))
                 (define-values (clx cly) (clamp-b-vp-pt avg-lx avg-ly))
+                (define step-tags
+                  (if (or (>= (length raw-step-tags) 4) (< (length onscreen-units) 8)) ; pro-data: >=4 cohort when vis>=8
+                      raw-step-tags
+                      (for/fold ([ts raw-step-tags]) ([u (in-list onscreen-units)])
+                        (define ut (uh-tag u))
+                        (define usym (uh-sym u))
+                        (if (and (< (length ts) 4)
+                                 (not (memv ut ts))
+                                 (not (hash-has-key? acted-tags ut))
+                                 (not (hash-has-key? support-set ut))
+                                 (eq? (owner-sid-for ut) sid)
+                                 (not (hash-has-key? IMMOBILE-SIEGED-MODE-SYMS usym))
+                                 (let-values ([(ux uy) (uh-xy u clx cly)])
+                                   (and (fl<= (dist2d ux uy clx cly) 9.0) ; physics: 9.0t local leapfrog escort radius
+                                        (or (fl> (uh-weapon-cd-frames u) 0.15)
+                                            (fl> (nearest-enemy-dist-to ux uy) 10.5))))) ; physics: >10.5t out of ground range
+                            (append ts (list ut))
+                            ts))))
                 (when (point-in-budget-viewport? budget clx cly)
                   (emit-batch!
                    (tactical-command-batch sid (if (= (length step-tags) 1) 'single-caster 'viewport-box) #t
@@ -2057,6 +2091,7 @@
                         0]
                        [else 2]))
                    (< (d-rank a) (d-rank b)))))
+         (define disruptor-leash-rev '())
          (for ([da (in-list sorted-d-acts)]
                #:when (and (> rem-batches 0) (pair? da) (>= (length da) 3)))
            (define head (car da))
@@ -2076,11 +2111,14 @@
                     (record-disruptor-nova-cast! claims frame)))]
                [(and (eq? head 'move) (>= (length da) 4))
                 (define-values (mtx mty) (clamp-d-vp (to-fl (third da) scx) (to-fl (fourth da) scy)))
+                (define u0 (fp-ally-unit-by-tag fp uid))
                 (when (point-in-budget-viewport? budget mtx mty)
-                  (emit-batch!
-                   (tactical-command-batch dsid 'single-caster #t
-                                           'batch-move 'move
-                                           (list uid) 0 mtx mty #f)))]
+                  (if (and u0 (eq? (uh-sym u0) 'disruptor-phased))
+                      (emit-batch!
+                       (tactical-command-batch dsid 'single-caster #t
+                                               'batch-move 'move
+                                               (list uid) 0 mtx mty #f))
+                      (set! disruptor-leash-rev (cons (list uid mtx mty) disruptor-leash-rev))))]
                [(and (eq? head 'blink) (>= (length da) 4))
                 (define-values (btx bty) (clamp-d-vp (to-fl (third da) scx) (to-fl (fourth da) scy)))
                 (when (point-in-budget-viewport? budget btx bty)
@@ -2099,7 +2137,18 @@
                    (tactical-command-batch dsid 'single-caster #t
                                            'batch-attack-unit 'attack
                                            (list uid) etag #f #f #f)))]
-               [else (void)])))))
+               [else (void)])))
+         (when (and (> rem-batches 0) (pair? disruptor-leash-rev))
+           (define dl-entries (reverse disruptor-leash-rev))
+           (define dl-tags (map first dl-entries))
+           (define fn-dl (exact->inexact (length dl-entries)))
+           (define dl-x (fl/ (for/fold ([s 0.0]) ([e (in-list dl-entries)]) (fl+ s (second e))) fn-dl))
+           (define dl-y (fl/ (for/fold ([s 0.0]) ([e (in-list dl-entries)]) (fl+ s (third e))) fn-dl))
+           (emit-batch!
+            (tactical-command-batch (owner-sid-for (car dl-tags))
+                                    (if (= (length dl-tags) 1) 'single-caster 'viewport-box) #t
+                                    'batch-move 'move
+                                    dl-tags 0 dl-x dl-y #f)))))
 
      ;; E. Pro-Calibrated Spellcasters, Stalker Blink & Combat Unit Abilities
      (when (> rem-batches 0)
@@ -2311,16 +2360,28 @@
                           (memq (spell-directive-pattern-name bd)
                                 '(stalker-blink-forward-snipe stalker-blink-uphill-in)))
                         b-dirs))
-           (for ([bd (in-list back-single-dirs)] #:when (> rem-batches 0))
-             (define cid (spell-directive-caster-tag bd))
-             (when (and (> cid 0) (not (hash-has-key? acted-tags cid)))
-               (define-values (bx by)
-                 (clamp-vp-pt (spell-directive-target-x bd) (spell-directive-target-y bd)))
+           (when (and (> rem-batches 0) (pair? back-single-dirs))
+             (define-values (bd-rev btags-rev bsx bsy bcnt)
+               (for/fold ([ds '()] [ts '()] [sx 0.0] [sy 0.0] [n 0]) ([bd (in-list back-single-dirs)])
+                 (define cid (spell-directive-caster-tag bd))
+                 (if (and (> cid 0) (not (hash-has-key? acted-tags cid)))
+                     (values (cons bd ds) (cons cid ts)
+                             (fl+ sx (spell-directive-target-x bd))
+                             (fl+ sy (spell-directive-target-y bd))
+                             (+ n 1))
+                     (values ds ts sx sy n))))
+             (when (> bcnt 0)
+               (define back-tags (reverse btags-rev))
+               (define fn-b (exact->inexact bcnt))
+               (define-values (bx by) (clamp-vp-pt (fl/ bsx fn-b) (fl/ bsy fn-b)))
                (when (emit-batch!
-                      (tactical-command-batch (owner-sid-for cid) 'single-caster #t
+                      (tactical-command-batch (owner-sid-for (car back-tags))
+                                              (if (= (length back-tags) 1) 'single-caster 'squad-cohort) #t
                                               'cast-point 'blink
-                                              (list cid) 0 bx by #f))
-                 (commit-admitted-spell-directive! claims trial-b-claims bd frame))))
+                                              back-tags 0 bx by #f))
+                 (for ([bd (in-list (reverse bd-rev))]
+                       #:when (hash-has-key? acted-tags (spell-directive-caster-tag bd)))
+                   (commit-admitted-spell-directive! claims trial-b-claims bd frame)))))
            (when (and (> rem-batches 0) (pair? fwd-cohort-dirs))
              (define-values (cd-rev ctags-rev csx csy ccnt)
                (for/fold ([ds '()] [ts '()] [sx 0.0] [sy 0.0] [n 0]) ([bd (in-list fwd-cohort-dirs)])
@@ -2332,9 +2393,23 @@
                              (+ n 1))
                      (values ds ts sx sy n))))
              (when (> ccnt 0)
-               (define cohort-tags (reverse ctags-rev))
+               (define base-ctags (reverse ctags-rev))
                (define fn (exact->inexact ccnt))
                (define-values (cbx cby) (clamp-vp-pt (fl/ csx fn) (fl/ csy fn)))
+               (define cohort-tags
+                 (if (or (>= (length base-ctags) 4) (< (length onscreen-units) 8)) ; pro-data: >=4 Stalker cohort when vis>=8
+                     base-ctags
+                     (for/fold ([ts base-ctags]) ([u (in-list onscreen-units)])
+                       (define ut (uh-tag u))
+                       (if (and (< (length ts) 4)
+                                (not (memv ut ts))
+                                (not (hash-has-key? acted-tags ut))
+                                (eq? (uh-sym u) 'stalker)
+                                (<= (to-fl (hash-ref u 'blink-cd 0.0) 0.0) 0.05)
+                                (let-values ([(ux uy) (uh-xy u cbx cby)])
+                                  (fl<= (dist2d ux uy cbx cby) 8.5))) ; physics: <=8.0t Blink cast range + 0.5t margin
+                           (append ts (list ut))
+                           ts))))
                (when (emit-batch!
                       (tactical-command-batch (owner-sid-for (car cohort-tags)) 'squad-cohort #t
                                               'cast-point 'blink
@@ -2405,6 +2480,7 @@
                  (lambda (a b)
                    (< (if (memq (spell-directive-target-mode a) '(move kite)) 1 0)
                       (if (memq (spell-directive-target-mode b) '(move kite)) 1 0)))))
+         (define caster-leash-rev '())
          (for ([sd (in-list s-dirs)]
                #:when (> rem-batches 0))
            (define cid (spell-directive-caster-tag sd))
@@ -2453,10 +2529,9 @@
                                        (fl+ cam-y (fl* 8.5 (fl/ dy d)))))))
                   (and (point-in-budget-viewport? budget ptx pty)
                        (if (memq tmode '(move kite))
-                           (emit-batch!
-                            (tactical-command-batch csid 'single-caster #t
-                                                    'batch-move 'move
-                                                    (list cid) 0 ptx pty #f))
+                           (begin
+                             (set! caster-leash-rev (cons (list sd cid ptx pty) caster-leash-rev))
+                             #f)
                            (emit-batch!
                             (tactical-command-batch csid 'single-caster #t
                                                     'cast-point ab
@@ -2514,6 +2589,48 @@
                (when (eq? pat-name 'oracle-route-proactive-stasis-ward)
                  (hash-set! mode-ht-sp (cons cid 'oracle-proactive-route) frame))
                (commit-admitted-spell-directive! claims trial-claims sd frame))))
+         (when (and (> rem-batches 0) (pair? caster-leash-rev))
+           (define cl-entries
+             (filter (lambda (e) (not (hash-has-key? acted-tags (second e))))
+                     (reverse caster-leash-rev)))
+           (when (pair? cl-entries)
+             (define base-cl-tags (map second cl-entries))
+             (define fn-cl (exact->inexact (length cl-entries)))
+             (define cl-x (fl/ (for/fold ([s 0.0]) ([e (in-list cl-entries)]) (fl+ s (third e))) fn-cl))
+             (define cl-y (fl/ (for/fold ([s 0.0]) ([e (in-list cl-entries)]) (fl+ s (fourth e))) fn-cl))
+             (define has-non-caster-cl?
+               (for/or ([t (in-list base-cl-tags)])
+                 (define u0 (fp-ally-unit-by-tag fp t))
+                 (and u0
+                      (not (memq (uh-sym u0)
+                                 '(ghost high-templar dark-templar infestor viper raven
+                                   oracle sentry disruptor medivac warp-prism warp-prism-phasing queen))))))
+             (define cl-tags
+               (if (or (not has-non-caster-cl?) (>= (length base-cl-tags) 4) (< (length onscreen-units) 8)) ; pro-data: >=4 cohort when vis>=8
+                   base-cl-tags
+                   (for/fold ([ts base-cl-tags]) ([u (in-list onscreen-units)])
+                     (define ut (uh-tag u))
+                     (if (and (< (length ts) 4)
+                              (not (memv ut ts))
+                              (not (hash-has-key? acted-tags ut))
+                              (not (hash-has-key? support-set ut))
+                              (not (hash-has-key? IMMOBILE-SIEGED-MODE-SYMS (uh-sym u)))
+                              (fl> (uh-weapon-cd-frames u) 0.15)
+                              (let-values ([(ux uy) (uh-xy u cl-x cl-y)])
+                                (fl<= (dist2d ux uy cl-x cl-y) 8.0))) ; physics: 8.0t cooling squadmate step-back join
+                         (append ts (list ut))
+                         ts))))
+             (when (emit-batch!
+                    (tactical-command-batch (owner-sid-for (car cl-tags))
+                                            (if (= (length cl-tags) 1) 'single-caster 'viewport-box) #t
+                                            'batch-move 'move
+                                            cl-tags 0 cl-x cl-y #f))
+               (for ([e (in-list cl-entries)]
+                     #:when (hash-has-key? acted-tags (second e)))
+                 (define sd0 (first e))
+                 (when (eq? (spell-directive-pattern-name sd0) 'oracle-route-proactive-stasis-ward)
+                   (hash-set! mode-ht-sp (cons (second e) 'oracle-proactive-route) frame))
+                 (commit-admitted-spell-directive! claims trial-claims sd0 frame)))))
          (run-pass-e1!)
          (run-pass-e0!)))
 
@@ -2523,7 +2640,12 @@
        (define mode-pool
          (filter (lambda (u)
                    (and (not (hash-has-key? support-set (uh-tag u)))
-                        (not (hash-has-key? acted-tags (uh-tag u)))))
+                        (not (hash-has-key? acted-tags (uh-tag u)))
+                        (not (memq (uh-sym u)
+                                   '(siege-tank siege-tank-sieged
+                                     lurker lurker-mp lurker-burrowed lurker-mp-burrowed
+                                     widow-mine widow-mine-burrowed
+                                     liberator liberator-ag)))))
                  onscreen-units))
        (when (pair? mode-pool)
          (define m-sexps

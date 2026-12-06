@@ -442,6 +442,62 @@
       [else (max 1 r-bases)]))
   (values (map (lambda (rec) (cons (second rec) (third rec))) dedup-ths) (length raw-ths) live-cnt))
 
+;; Counts living grounded TownHalls with remaining mineral patches for W* physical capacity.
+;; Never subtracts bases merely because threatened?=#t; discounts a TownHall ONLY if HP < 25%
+;; under active lethal siege with 0 allied defenders.
+(define (count-wstar-living-mineral-ths input fp r-bases exp-recovering?)
+  (define anchors-ht (macro-step-input-anchors-xy input))
+  (define mps (if (and (hash? anchors-ht) (list? (hash-ref anchors-ht 'mineral-patches #f)))
+                  (hash-ref anchors-ht 'mineral-patches) '()))
+  (define raw-ths
+    (if (frame-perception? fp)
+        (filter-map (lambda (th)
+                      (and (hash? th) (not (eq? (hash-ref th 'flying? #f) #t)) (not (eq? (hash-ref th 'is-flying #f) #t))
+                           (>= (exact->inexact (hash-ref th 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)
+                           (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))
+                           (list th (exact->inexact (hash-ref th 'x)) (exact->inexact (hash-ref th 'y)))))
+                    (frame-perception-ally-ths fp))
+        '()))
+  (define dedup-ths
+    (reverse (for/fold ([acc '()]) ([rec (in-list raw-ths)])
+               (if (for/or ([ex (in-list acc)])
+                     (<= (+ (sqr (- (second rec) (second ex))) (sqr (- (third rec) (third ex)))) 196.0)) ; physics: 14.0t^2 pad sep
+                   acc (cons rec acc)))))
+  (cond
+    [(or (not (frame-perception? fp)) (null? dedup-ths) (< (length raw-ths) r-bases))
+     (max 1 r-bases)]
+    [else
+     (define egrid (frame-perception-enemy-all-grid fp))
+     (define agrid (frame-perception-ally-all-grid fp))
+     (define cnt
+       (for/sum ([rec (in-list dedup-ths)])
+         (define th (first rec)) (define tx (second rec)) (define ty (third rec))
+         (define has-mins?
+           (cond
+             [(pair? mps)
+              (for/or ([mp (in-list mps)] #:when (and (hash? mp) (real? (hash-ref mp 'x #f)) (real? (hash-ref mp 'y #f))))
+                (and (<= (+ (sqr (- (exact->inexact (hash-ref mp 'x)) tx)) (sqr (- (exact->inexact (hash-ref mp 'y)) ty))) 210.25) ; physics: 14.5t^2 gather radius
+                     (> (exact->inexact (or (hash-ref mp 'mineral-contents #f) (hash-ref mp 'minerals 0))) 0.0)))] ; physics: >0 remaining minerals
+             [(real? (or (hash-ref th 'remaining-minerals #f) (hash-ref th 'mineral-contents #f)))
+              (> (exact->inexact (or (hash-ref th 'remaining-minerals #f) (hash-ref th 'mineral-contents 0))) 0.0)] ; physics: >0 remaining minerals
+             [(real? (hash-ref th 'ideal-harvesters #f)) (> (ht-int th 'ideal-harvesters 16) 0)] ; physics: >=1 remaining mineral slot
+             [else #t]))
+         (define hp (exact->inexact (or (hash-ref th 'hp #f) (hash-ref th 'health 1500.0)))) ; physics: 1500 default TH HP
+         (define mhp (max 1.0 (exact->inexact (or (hash-ref th 'max-hp #f) (hash-ref th 'health-max hp))))) ; physics: >=1.0 max HP
+         (define doomed-under-siege?
+           (and (< (/ hp mhp) 0.25) ; physics: <25% HP critical TownHall threshold
+                (not (eq? (or (hash-ref th 'type #f) (hash-ref th 'unit-type #f)) 'planetary-fortress))
+                (fp-grid-ormap-within egrid tx ty 14.0 ; physics: 14.0t active siege radius
+                  (lambda (e _d2) (and (not (fp-entry-bldg? e)) (not (fp-entry-true-worker? e)))) #:include-bldgs? #f)
+                (not (fp-grid-ormap-within agrid tx ty 18.0 ; physics: 18.0t local defender radius
+                       (lambda (a _d2)
+                         (and (not (fp-entry-true-worker? a))
+                              (or (not (fp-entry-bldg? a))
+                                  (memq (fp-entry-sym a) '(photon-cannon bunker spine-crawler planetary-fortress)))))
+                       #:include-bldgs? #t))))
+         (if (and has-mins? (not doomed-under-siege?)) 1 0)))
+     (if (and (= cnt 0) exp-recovering?) (max 1 r-bases) cnt)]))
+
 (define (plan-worker-and-expand! st ledger input bo-front #:goals [goals #f])
   (define race (macro-step-input-race input))
   (define enemy-race (macro-step-input-enemy-race input))
@@ -693,8 +749,31 @@
   (define pb (and (bo-front-result? bo-front) (bo-front-result-active-playbook bo-front)))
   (define cheese-meta (and (bo-playbook? pb) (bo-playbook-cheese-meta pb)))
   (define handoff (and (bo-front-result? bo-front) (bo-front-result-handoff bo-front)))
+  (define fp-enemy-nat-alive?
+    (and (frame-perception? fp)
+         (let ([eths (frame-perception-enemy-ths fp)])
+           (or (>= (length eths) 2)
+               (for/or ([eth (in-list eths)])
+                 (and (hash? eth)
+                      (real? (hash-ref eth 'x #f))
+                      (real? (hash-ref eth 'y #f))
+                      (> (+ (sqr (- (exact->inexact (hash-ref eth 'x)) SC2-DEFAULT-ENEMY-BASE-X))
+                            (sqr (- (exact->inexact (hash-ref eth 'y)) SC2-DEFAULT-ENEMY-BASE-Y)))
+                         196.0))))))) ; physics: > 14.0t^2 from enemy main pad confirms enemy Natural TownHall
+  (define enemy-natural-alive?
+    (or (>= enemy-est-bases 2)
+        fp-enemy-nat-alive?
+        (and (hash? anchors-ht)
+             (or (eq? (hash-ref anchors-ht 'enemy-natural-alive? #f) #t)
+                 (and (list? (hash-ref anchors-ht 'enemy-base-pts #f))
+                      (>= (length (hash-ref anchors-ht 'enemy-base-pts)) 2))))))
+  (define cheese-nat-pivot-due?
+    (and cheese-meta
+         (>= frame 4480) ; pro-data: >= 200.0s (4480f) transitions 1-base cheese-commit out of B*=1 when enemy Natural lives
+         enemy-natural-alive?))
   (define handoff-cap-expired?
-    (or (and handoff
+    (or cheese-nat-pivot-due?
+        (and handoff
              (> (bo-handoff-spec-worker-cap-release-sec handoff) 0.0)
              (>= sec (bo-handoff-spec-worker-cap-release-sec handoff)))
         (and cheese-meta
@@ -1024,13 +1103,14 @@
     (and (= t-bases 1)
          (= pend-bases 0)
          (>= sec 315.0) ; pro-data: >= 5:15 1-base harass stabilization break-out window
-         (>= ally-army-sup 20.0) ; physics: >= 20 standing defender supply dominates 1-base harass
+         (>= ally-army-sup 18.0) ; physics: >= 18 standing defender supply stabilizes 1-base perimeter
          (or (< home-val-18 BO-HOME-THREAT-VAL-34)
-             (>= ally-army-sup (* 2.0 (max 1.0 imm-enemy-sup)))))) ; physics: >= 2.0x defender overmatch breaks cliff-Reaper 1-base lock
+             (>= ally-army-sup 22.0) ; physics: >= 22 standing 1-base defender supply breaks cliff-Reaper lock
+             (>= ally-army-sup (* 1.35 (max 1.0 imm-enemy-sup)))))) ; physics: >= 1.35x defender overmatch breaks 1-base harass lock
   (define target-bases
     (min max-bases-cap
          (max desired-bases-raw
-              (if one-base-stabilized-nat-due? 2 1)))) ; pro-data: unlock Natural target-bases=2 once 1-base defense stabilizes
+              (if (or one-base-stabilized-nat-due? cheese-nat-pivot-due?) 2 1)))) ; pro-data: unlock Natural B*>=2 on 1-base stabilization or 200s cheese pivot
 
   (define max-pend-exp
     (if (>= (resource-ledger-avail-min ledger) WE-DUAL-EXPAND-BANK-MIN) 2 1))
@@ -1079,28 +1159,35 @@
                  high-bank-expand-override?))))
   (define want-expand-now?
     (or (= t-bases 0)
-        (and (or handoff-active? cheese-followup? post-pressure-catchup?
+        (and (or handoff-active? cheese-followup? post-pressure-catchup? cheese-nat-pivot-due?
                  one-base-stabilized-nat-due? mined-out-emergency-expand?)
              expand-safe?
              (< t-bases target-bases)
              (< pend-bases max-pend-exp))))
 
-  ;; Compute `W*` with per-TH `pend-prog` (giving `0` pretrain while `eta > th_build_sec` on
-  ;; walking builders and never multiplying `pend-prog` by `pend-bases >= 2`!)
+  ;; Compute `W*` physical base capacity from ALL living grounded TownHalls with remaining
+  ;; mineral patches (plus 0.5 weight = 8 workers per TownHall at >= 55% build progress),
+  ;; discounting a TownHall ONLY if HP < 25% under active lethal siege with 0 defenders.
   (define exp-active? (or (> pend-bases 0) want-expand-now? (reservation-has-expand? ledger)))
   (define exp-sym (race-expand-sym race))
   (define th-build-sec
     (/ (exact->inexact (sc2-tech-node-build-frames (lookup-sc2-tech-node exp-sym)))
        SC2-FASTER-FPS))
+  (define half-base-workers
+    (inexact->exact (round (* 0.5 (exact->inexact SC2-IDEAL-WORKERS-PER-MINERAL-LINE))))) ; physics: 0.5 base weight = 8 mineral workers
   (define (prog->pretrain prog)
-    (inexact->exact
-     (round (* (exact->inexact WE-PENDING-BASE-PRETRAIN-MAX)
-               (clamp-fl (/ (- prog 0.35) 0.65) 0.0 1.0))))) ; physics: ramp worker pre-train over final 65% of TH build
+    (if (>= prog 0.55) ; physics: >= 55% TownHall build progress grants 0.5 base weight (8 workers)
+        half-base-workers
+        (inexact->exact
+         (round (* (exact->inexact half-base-workers)
+                   (clamp-fl (/ (- prog 0.35) 0.65) 0.0 1.0)))))) ; physics: smooth pre-train lead from 35% to 55%
   (define fp-inprog-th-progs
     (if (frame-perception? fp)
         (filter-map
          (lambda (th)
            (and (hash? th)
+                (not (eq? (hash-ref th 'flying? #f) #t))
+                (not (eq? (hash-ref th 'is-flying #f) #t))
                 (let ([bp (exact->inexact (hash-ref th 'build-progress 1.0))])
                   (and (< bp SC2-BUILD-COMPLETE-PROGRESS) bp))))
          (frame-perception-ally-ths fp))
@@ -1117,33 +1204,11 @@
            0 ; physics: walking builder (eta > th_build_sec) gets 0 pretrain
            (prog->pretrain (clamp-fl (- 1.0 (/ pend-eta (max 1.0 th-build-sec))) 0.0 1.0)))]
       [else
-       (prog->pretrain 0.50)])) ; physics: 50% progress fallback for 1 completing TH (never multiplied by pend-bases)
+       (prog->pretrain 0.55)])) ; physics: 55% progress fallback for 1 completing TH when perception is omitted
   (define std-g (max 0 (- r-geysers rich-geysers)))
   (define active-mining-bases
-    (if (and (pair? dedup-ready-th-pts)
-             (>= raw-grounded-th-cnt r-bases))
-        (max 1 (length dedup-ready-th-pts))
-        (max 1 r-bases)))
-  (define ready-safe-bases
-    (if (and (frame-perception? fp) (pair? dedup-ready-th-pts))
-        (let* ([egrid (frame-perception-enemy-all-grid fp)]
-               [overrun-cnt
-                (for/sum ([pt (in-list dedup-ready-th-pts)])
-                  (define heavy-val 0.0)
-                  (define raider-val 0.0)
-                  (fp-grid-for-each-within
-                   egrid (car pt) (cdr pt) 13.0 ; physics: 13.0t direct mineral-line overrun radius
-                   (lambda (e _d2)
-                     (unless (or (fp-entry-bldg? e) (fp-entry-true-worker? e))
-                       (define esym (fp-entry-sym e))
-                       (define ev (exact->inexact (sc2-combat-unit-resource-value esym)))
-                       (if (memq esym '(reaper adept hellion oracle banshee mutalisk))
-                           (set! raider-val (+ raider-val ev))
-                           (set! heavy-val (+ heavy-val ev)))))
-                   #:include-bldgs? #f)
-                  (if (or (>= heavy-val 300.0) (>= raider-val 900.0)) 1 0))]) ; physics: transient raiders do not mark base lost
-          (max 1 (- active-mining-bases overrun-cnt)))
-        active-mining-bases))
+    (count-wstar-living-mineral-ths input fp r-bases (or mined-out-emergency-expand? exp-active?)))
+  (define ready-safe-bases active-mining-bases)
   (define w-phys
     (+ (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE active-mining-bases)
        (* SC2-IDEAL-WORKERS-PER-GEYSER std-g)
@@ -1311,7 +1376,7 @@
                   [(and (memq race '(Terran Protoss)) (>= sec 300.0))
                    (min raw-fl (max (if (>= ready-safe-bases 2) 40 22) base-pro-ceil))] ; pro-data: >= 40w P/T floor on 2+ bases past 5:00
                   [else
-                   (min raw-fl base-pro-ceil)])])
+                   (min raw-fl (max (if (>= ready-safe-bases 2) 34 19) base-pro-ceil))])]) ; pro-data: >= 34w 2+-base floor preserves ZvZ Roach curve
           (if (and (eq? race 'Zerg)
                    timing-hold-active?
                    (not (eq? posture 'defend-rush)))
@@ -1638,8 +1703,14 @@
              (> (flow-stoichiometry-report-gas-demand-rate prev-flow)
                 (* 1.12 (max 50.0 max-rdy-gas-rate-min))))))
   (define pro-geysers0 (pro-target-geysers-at race enemy-race frame workers t-bases))
+  (define grounded-th-vent-bases
+    (max 1
+         active-mining-bases
+         (if (and (pair? dedup-ready-th-pts) (>= raw-grounded-th-cnt r-bases))
+             (length dedup-ready-th-pts)
+             r-bases)))
   (define max-vents-on-active-bases
-    (* SC2-GEYSERS-PER-BASE (max 1 active-mining-bases)))
+    (* SC2-GEYSERS-PER-BASE grounded-th-vent-bases))
   (define same-step-geysers
     (+ (for/sum ([req (in-list (ledger-committed-requests ledger))]
                  #:when (eq? (ledger-request-id req) geyser-sym))

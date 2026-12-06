@@ -4077,18 +4077,32 @@
                                         '(9980 9981 9982))))
                           gas-hold-cmds)))
 
-  ;; Case 3: When gas is already banked (>= 300G) and all Extractor bases are unsafe, do NOT force workers into unsafe gas!
+  ;; Case 3: When gas is already banked (>= 300G), directly threatened geysers (<= 12.0t enemy) are NEVER assigned,
+  ;;         while geysers outside direct 12.0t threat stay online despite non-lethal TownHall pokes (Wave 34)!
+  (define tempests-direct-both
+    (cons (mk-w17-u 9996 496 4 35.0 33.0 #:hp 200.0 #:shield 100.0 #:rad 1.25 #:flying? #t)
+          tempests-both))
+  (define gas-poke-cmds
+    (saturate-workers-and-gas-commands
+     (sc2-observation 12508 (sc2-player-common 1 600 320 80 44 4 20 0 0 0 0)
+                      (append (list th-m th-n th-3rd ex-air-only ex-gnd-camp min-m min-n min-3)
+                              z-drones-1 tempests-both)
+                      '() '() #f '() '() '() '() '() '())))
   (define obs-gas-banked
-    (sc2-observation 12508 (sc2-player-common 1 600 320 80 44 4 20 0 0 0 0)
+    (sc2-observation 12516 (sc2-player-common 1 600 320 80 44 4 20 0 0 0 0)
                      (append (list th-m th-n th-3rd ex-air-only ex-gnd-camp min-m min-n min-3)
-                             z-drones-1 tempests-both)
+                             z-drones-1 tempests-direct-both)
                      '() '() #f '() '() '() '() '() '()))
   (define gas-banked-cmds (saturate-workers-and-gas-commands obs-gas-banked))
   (check-true "w17-p0-3-no-unsafe-gas-assignment-when-gas-already-banked"
-              (not (ormap (lambda (c)
-                            (and (sc2-raw-unit-command? c)
-                                 (memv (sc2-raw-unit-command-target-unit-tag c) '(9955 9956))))
-                          gas-banked-cmds))))
+              (and (not (ormap (lambda (c)
+                                 (and (sc2-raw-unit-command? c)
+                                      (= (sc2-raw-unit-command-target-unit-tag c) 9956)))
+                               gas-poke-cmds))
+                   (not (ormap (lambda (c)
+                                 (and (sc2-raw-unit-command? c)
+                                      (memv (sc2-raw-unit-command-target-unit-tag c) '(9955 9956))))
+                               gas-banked-cmds)))))
 
 (printf "[Wave 18] Testing P1 macro-econ gas resat & P3 rescue, cargo fallback, gentle 1-worker pull, Factory TechLab nudge, and <3:30 rush placement...\n")
 (let ()
@@ -13029,13 +13043,14 @@
   ;; -3 hysteresis: Main at 14/16 (> 16-3 = 13) stays rallied to Nat!
   (define r-hyst-14
     (rally-cmds (saturate-workers-and-gas-commands (make-test-obs 1260 200 0 (list l61-main-14 l61-nat-2 l61-m1a l61-m2a)))))
-  ;; 224f routine cooldown: dropping to 13/16 at >= +224f (1270) switches back; re-saturating to 18/16 at +100f (1370) is held; at >= +224f (1500) routes to Nat!
+  ;; 224f return cd + Wave 34 48f fast cross-base shift cd: dropping to 13/16 at >= +224f (1270) switches back;
+  ;; re-saturating to 16/16 at +32f (1302 < 48f) is held; at >= +48f (1320) routes immediately to Nat!
   (define r-back-13
     (rally-cmds (saturate-workers-and-gas-commands (make-test-obs 1270 200 0 (list l61-main-13 l61-nat-2 l61-m1a l61-m2a)))))
-  (define r-cd-block-100
-    (rally-cmds (saturate-workers-and-gas-commands (make-test-obs 1370 200 0 (list l61-main-18 l61-nat-2 l61-m1a l61-m2a)))))
-  (define r-cd-allow-224
-    (rally-cmds (saturate-workers-and-gas-commands (make-test-obs 1500 200 0 (list l61-main-18 l61-nat-2 l61-m1a l61-m2a)))))
+  (define r-cd-block-32
+    (rally-cmds (saturate-workers-and-gas-commands (make-test-obs 1302 200 0 (list l61-main-16 l61-nat-2 l61-m1a l61-m2a)))))
+  (define r-cd-allow-48
+    (rally-cmds (saturate-workers-and-gas-commands (make-test-obs 1320 200 0 (list l61-main-16 l61-nat-2 l61-m1a l61-m2a)))))
   (check-true "l61-rally-workers-saturated-main-routes-to-nat-sticky-hysteresis-and-224f-cd"
               (and (ormap (lambda (c) (and (equal? (sc2-raw-unit-command-unit-tags c) '(81301))
                                            (= (sc2-raw-unit-command-target-unit-tag c) 81020)))
@@ -13046,10 +13061,10 @@
                    (ormap (lambda (c) (and (equal? (sc2-raw-unit-command-unit-tags c) '(81301))
                                            (= (sc2-raw-unit-command-target-unit-tag c) 81010)))
                           r-back-13)
-                   (null? r-cd-block-100)
+                   (null? r-cd-block-32)
                    (ormap (lambda (c) (and (equal? (sc2-raw-unit-command-unit-tags c) '(81301))
                                            (= (sc2-raw-unit-command-target-unit-tag c) 81020)))
-                          r-cd-allow-224)))
+                          r-cd-allow-48)))
 
   ;; (1d) Terran CC lifts off (`is-flying = #t`) and lands at expansion -> immediately re-rallies onto new base patch!
   (void (saturate-workers-and-gas-commands (make-test-obs 4 200 0 (list l61-m1a))))
@@ -13078,8 +13093,9 @@
                                       (= (sc2-raw-unit-command-target-unit-tag c) 81020)))
                      r-unsafe-divert))
 
-  ;; (2a) L61C (`#1652`): Midgame (cur-loop = 8000 > 4032): 0b offline evac of 8 workers emits 1 coalesced
-  ;;      3666 cmd at Tier P1 (macro-econ-cmd?), throttles at +24f (< 32f!), and allows retry cleanly at +32f!
+  ;; (2a) Wave 34 (`0b` multi-patch split + `112f` anti-ping-pong hysteresis): Midgame (cur-loop = 8000 > 4032):
+  ;;      0b offline evac of 8 workers across >=2 patches splits into <=3 workers per patch (3+3+2 = 8) at Tier P1,
+  ;;      blocks ping-pong re-evac at +24f and +80f (< 112f!), and allows retry cleanly at +112f!
   (void (saturate-workers-and-gas-commands (make-test-obs 4 200 0 (list l61-m1a))))
   (define l61-evac-ws
     (for/list ([i (in-range 8)])
@@ -13088,21 +13104,25 @@
   (define l61-evac-obs-1
     (make-test-obs 8000 200 0 (append (list l61-main-14 l61-nat-2 l61-m1a l61-m2a l61-m2b) l61-evac-ws l61-enemies-at-main)))
   (define l61-evac-obs-2
-    (make-test-obs 8024 200 0 (append (list l61-main-14 l61-nat-2 l61-m1a l61-m2a l61-m2b) l61-evac-ws l61-enemies-at-main)))
+    (make-test-obs 8080 200 0 (append (list l61-main-14 l61-nat-2 l61-m1a l61-m2a l61-m2b) l61-evac-ws l61-enemies-at-main)))
   (define l61-evac-obs-3
-    (make-test-obs 8032 200 0 (append (list l61-main-14 l61-nat-2 l61-m1a l61-m2a l61-m2b) l61-evac-ws l61-enemies-at-main)))
+    (make-test-obs 8112 200 0 (append (list l61-main-14 l61-nat-2 l61-m1a l61-m2a l61-m2b) l61-evac-ws l61-enemies-at-main)))
   (define evac-c1 (gather-3666-cmds (saturate-workers-and-gas-commands l61-evac-obs-1)))
   (define evac-c2 (gather-3666-cmds (saturate-workers-and-gas-commands l61-evac-obs-2)))
   (define evac-c3 (gather-3666-cmds (saturate-workers-and-gas-commands l61-evac-obs-3)))
   (check-true "l61-midgame-0b-evac-coalesced-1-cmd-p1-and-32f-throttled"
-              (and (= (length evac-c1) 1)
-                   (= (length (sc2-raw-unit-command-unit-tags (first evac-c1))) 8)
-                   (macro-econ-cmd? (first evac-c1))
-                   (= (wire-cmd-priority-tier (first evac-c1)) 1)
+              (and (= (length evac-c1) 3)
+                   (= (for/sum ([c (in-list evac-c1)]) (length (sc2-raw-unit-command-unit-tags c))) 8)
+                   (andmap (lambda (c) (and (<= (length (sc2-raw-unit-command-unit-tags c)) 3)
+                                            (macro-econ-cmd? c)
+                                            (= (wire-cmd-priority-tier c) 1)))
+                           evac-c1)
                    (null? evac-c2)
-                   (= (length evac-c3) 1)
-                   (macro-econ-cmd? (first evac-c3))
-                   (= (wire-cmd-priority-tier (first evac-c3)) 1)))
+                   (= (length evac-c3) 3)
+                   (andmap (lambda (c) (and (<= (length (sc2-raw-unit-command-unit-tags c)) 3)
+                                            (macro-econ-cmd? c)
+                                            (= (wire-cmd-priority-tier c) 1)))
+                           evac-c3)))
 
   ;; (2b) Midgame (cur-loop = 8050 > 6048): Sec 3 disables donor-candidates stripping at 15/16,
   ;;      only transfers strictly over-sat (18/16 -> 1 coalesced cmd P3), and throttles 48f per base!
@@ -13241,31 +13261,53 @@
     (gather-3666-cmds (saturate-workers-and-gas-commands
                        (make-test-obs 8832 200 100 (append (list l61-main-cc-15 l61-m1a l61-m1b) l61c-idle-4)))))
   (check-true "l61c-sec1-midgame-idle-coalesced-p1-and-32f-retry"
-              (and (= (length l61c-idle-c1) 1)
-                   (= (length (sc2-raw-unit-command-unit-tags (first l61c-idle-c1))) 4)
-                   (macro-econ-cmd? (first l61c-idle-c1))
-                   (= (wire-cmd-priority-tier (first l61c-idle-c1)) 1)
+              (and (= (length l61c-idle-c1) 2)
+                   (= (for/sum ([c (in-list l61c-idle-c1)])
+                        (length (sc2-raw-unit-command-unit-tags c)))
+                      4)
+                   (andmap (lambda (c)
+                             (and (<= (length (sc2-raw-unit-command-unit-tags c)) 3)
+                                  (macro-econ-cmd? c)
+                                  (= (wire-cmd-priority-tier c) 1)))
+                           l61c-idle-c1)
                    (null? l61c-idle-c2)
-                   (= (length l61c-idle-c3) 1)
-                   (macro-econ-cmd? (first l61c-idle-c3))
-                   (= (wire-cmd-priority-tier (first l61c-idle-c3)) 1)))
+                   (= (length l61c-idle-c3) 2)
+                   (andmap (lambda (c)
+                             (and (<= (length (sc2-raw-unit-command-unit-tags c)) 3)
+                                  (macro-econ-cmd? c)
+                                  (= (wire-cmd-priority-tier c) 1)))
+                           l61c-idle-c3)))
 
-  ;; (2g) L61C (`#1652`): RALLY_WORKERS `th-off?` uses `112f` (`5s`) cooldown tier (NOT `32f` urgent):
-  ;;      already-rallied Main going combat-unsafe is held at +60f (< 112f) and diverts cleanly at +112f!
+  ;; (2g) Wave 34 + L61C: RALLY_WORKERS self->expansion shift uses 48f fast cd (held at +32f, diverts at +48f),
+  ;;      and already cross-rallied `th-off?` re-diversion uses `112f` (`5s`) cooldown tier (held at +60f, diverts at +112f)!
   (void (saturate-workers-and-gas-commands (make-test-obs 4 200 0 (list l61-m1a))))
+  (define l61c-enemies-at-3rd
+    (for/list ([i (in-range 5)])
+      (mk-l61-u (+ 81580 i) 74 4 (+ 91.0 (* 0.5 i)) 31.0 #:hp 80.0 #:sh 80.0 #:rad 0.625)))
   (define r-l61c-init
     (rally-cmds (saturate-workers-and-gas-commands
-                 (make-test-obs 2000 200 0 (list l61-main-14 l61-nat-2 l61-m1a l61-m2a)))))
+                 (make-test-obs 2000 200 0 (list l61-main-14 l61-nat-2 l61-3rd-1 l61-m1a l61-m2a l61-m3a)))))
+  (define r-l61c-hold32
+    (rally-cmds (saturate-workers-and-gas-commands
+                 (make-test-obs 2032 200 0 (append (list l61-main-14 l61-nat-2 l61-3rd-1 l61-m1a l61-m2a l61-m3a) l61-enemies-at-main)))))
+  (define r-l61c-divert48
+    (rally-cmds (saturate-workers-and-gas-commands
+                 (make-test-obs 2048 200 0 (append (list l61-main-14 l61-nat-2 l61-3rd-1 l61-m1a l61-m2a l61-m3a) l61-enemies-at-main)))))
   (define r-l61c-hold60
     (rally-cmds (saturate-workers-and-gas-commands
-                 (make-test-obs 2060 200 0 (append (list l61-main-14 l61-nat-2 l61-m1a l61-m2a) l61-enemies-at-main)))))
+                 (make-test-obs 2108 200 0 (append (list l61-main-14 l61-nat-2 l61-3rd-1 l61-m1a l61-m2a l61-m3a) l61-enemies-at-main l61c-enemies-at-3rd)))))
   (define r-l61c-divert112
     (rally-cmds (saturate-workers-and-gas-commands
-                 (make-test-obs 2112 200 0 (append (list l61-main-14 l61-nat-2 l61-m1a l61-m2a) l61-enemies-at-main)))))
+                 (make-test-obs 2160 200 0 (append (list l61-main-14 l61-nat-2 l61-3rd-1 l61-m1a l61-m2a l61-m3a) l61-enemies-at-main l61c-enemies-at-3rd)))))
   (check-true "l61c-rally-workers-th-off-uses-112f-tier-not-32f"
               (and (ormap (lambda (c) (and (equal? (sc2-raw-unit-command-unit-tags c) '(81301))
                                            (= (sc2-raw-unit-command-target-unit-tag c) 81010)))
                           r-l61c-init)
+                   (not (ormap (lambda (c) (equal? (sc2-raw-unit-command-unit-tags c) '(81301)))
+                               r-l61c-hold32))
+                   (ormap (lambda (c) (and (equal? (sc2-raw-unit-command-unit-tags c) '(81301))
+                                           (= (sc2-raw-unit-command-target-unit-tag c) 81030)))
+                          r-l61c-divert48)
                    (not (ormap (lambda (c) (equal? (sc2-raw-unit-command-unit-tags c) '(81301)))
                                r-l61c-hold60))
                    (ormap (lambda (c) (and (equal? (sc2-raw-unit-command-unit-tags c) '(81301))
@@ -13394,34 +13436,32 @@
                    (equal? p2-arena-sat-101 '(82001))
                    (equal? p2-arena-cc-101 '(82001))))
 
-  ;; (2i) Loop 63 (`#1704`): Pro-Rate RALLY_WORKERS — requires own excess >= 2 (18/16), target >= 3
-  ;;      open slots (13/16 or less), and blocks cross-rally ping-pong (A->B while B->A)!
+  ;; (2i) Wave 34: Pre-4:30 & midgame cross-base RALLY_WORKERS routes any saturated TownHall (assigned >= ideal, e.g. 16/16)
+  ;;      onto an under-saturated expansion (>= 1 open slot), keeps under-saturated Main (15/16) on Main, holds when
+  ;;      target is full (16/16), and blocks cross-rally ping-pong (A->B while B->A)!
   (void (saturate-workers-and-gas-commands (make-test-obs 4 200 0 (list l61-m1a))))
-  (define l63-main-17 (mk-l61-u 81301 59 1 28.5 30.0 #:hp 1000.0 #:sh 1000.0 #:rad 2.75 #:assigned 17 #:ideal 16))
-  (define l63-nat-14  (mk-l61-u 81302 59 1 60.5 30.0 #:hp 1000.0 #:sh 1000.0 #:rad 2.75 #:assigned 14 #:ideal 16))
-  (define l63-nat-13  (mk-l61-u 81302 59 1 60.5 30.0 #:hp 1000.0 #:sh 1000.0 #:rad 2.75 #:assigned 13 #:ideal 16))
+  (define l63-main-15 (mk-l61-u 81301 59 1 28.5 30.0 #:hp 1000.0 #:sh 1000.0 #:rad 2.75 #:assigned 15 #:ideal 16))
+  (define l63-nat-16  (mk-l61-u 81302 59 1 60.5 30.0 #:hp 1000.0 #:sh 1000.0 #:rad 2.75 #:assigned 16 #:ideal 16))
+  (define l63-nat-15  (mk-l61-u 81302 59 1 60.5 30.0 #:hp 1000.0 #:sh 1000.0 #:rad 2.75 #:assigned 15 #:ideal 16))
   (define l63-nat-18  (mk-l61-u 81302 59 1 60.5 30.0 #:hp 1000.0 #:sh 1000.0 #:rad 2.75 #:assigned 18 #:ideal 16))
-  ;; Initial tick: Main 16/16 (excess 0) & Nat 2/16 -> Main stays on Main (81010), NOT Nat!
-  (define r63-ex0 (rally-cmds (saturate-workers-and-gas-commands (make-test-obs 1000 200 0 (list l61-main-16 l61-nat-2 l61-m1a l61-m2a)))))
-  ;; +250f: Main 17/16 (excess 1 < 2) -> still stays on Main (0 re-rally)!
-  (define r63-ex1 (rally-cmds (saturate-workers-and-gas-commands (make-test-obs 1250 200 0 (list l63-main-17 l61-nat-2 l61-m1a l61-m2a)))))
-  ;; +500f: Main 18/16 (excess 2) but Nat 14/16 (only 2 open slots < 3) -> still stays on Main (0 re-rally)!
-  (define r63-open2 (rally-cmds (saturate-workers-and-gas-commands (make-test-obs 1500 200 0 (list l61-main-18 l63-nat-14 l61-m1a l61-m2a)))))
-  ;; +750f: Main 18/16 (excess 2) & Nat 13/16 (3 open slots >= 3) -> routes to Nat (81020)!
-  (define r63-open3 (rally-cmds (saturate-workers-and-gas-commands (make-test-obs 1750 200 0 (list l61-main-18 l63-nat-13 l61-m1a l61-m2a)))))
-  ;; Anti-ping-pong: Main is currently rallied -> Nat (at 1750); at 1850 (+100f < 224f so Main is still
-  ;; rallied -> Nat, while Nat hasn't re-rallied since 1000 -> +850f >= 224f!), Nat (18/16) MUST NOT
+  ;; Initial tick: Main 15/16 (< ideal) & Nat 2/16 -> Main stays on Main (81010), NOT Nat!
+  (define r63-under (rally-cmds (saturate-workers-and-gas-commands (make-test-obs 1000 200 0 (list l63-main-15 l61-nat-2 l61-m1a l61-m2a)))))
+  ;; +250f: Main 16/16 (saturated) & Nat 16/16 (0 open slots) -> still stays on Main (0 re-rally)!
+  (define r63-open0 (rally-cmds (saturate-workers-and-gas-commands (make-test-obs 1250 200 0 (list l61-main-16 l63-nat-16 l61-m1a l61-m2a)))))
+  ;; +500f (pre-4:30!): Main 16/16 (assigned >= ideal) & Nat 15/16 (1 open slot >= 1) -> routes straight to Nat (81020)!
+  (define r63-sat16 (rally-cmds (saturate-workers-and-gas-commands (make-test-obs 1500 200 0 (list l61-main-16 l63-nat-15 l61-m1a l61-m2a)))))
+  ;; Anti-ping-pong: Main is currently rallied -> Nat (at 1500); at 1600 (+100f < 224f so Main is still
+  ;; rallied -> Nat, while Nat hasn't re-rallied since 1000 -> +600f >= 48f!), Nat (18/16) MUST NOT
   ;; cross-rally back onto Main (13/16) while Main's target is Nat!
-  (define r63-no-pp (rally-cmds (saturate-workers-and-gas-commands (make-test-obs 1850 200 0 (list l61-main-13 l63-nat-18 l61-m1a l61-m2a)))))
+  (define r63-no-pp (rally-cmds (saturate-workers-and-gas-commands (make-test-obs 1600 200 0 (list l61-main-13 l63-nat-18 l61-m1a l61-m2a)))))
   (check-true "l63-rally-workers-requires-excess2-target-open3-and-no-ping-pong"
               (and (ormap (lambda (c) (and (equal? (sc2-raw-unit-command-unit-tags c) '(81301))
                                            (= (sc2-raw-unit-command-target-unit-tag c) 81010)))
-                          r63-ex0)
-                   (null? r63-ex1)
-                   (null? r63-open2)
+                          r63-under)
+                   (null? r63-open0)
                    (ormap (lambda (c) (and (equal? (sc2-raw-unit-command-unit-tags c) '(81301))
                                            (= (sc2-raw-unit-command-target-unit-tag c) 81020)))
-                          r63-open3)
+                          r63-sat16)
                    (not (ormap (lambda (c) (and (equal? (sc2-raw-unit-command-unit-tags c) '(81302))
                                                 (= (sc2-raw-unit-command-target-unit-tag c) 81010)))
                                r63-no-pp))))

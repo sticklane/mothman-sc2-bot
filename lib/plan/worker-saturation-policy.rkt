@@ -566,14 +566,21 @@
 
   (define (th-combat-unsafe? th)
     (threat-flag? (sat-base-info-enemy-threat-near? th)))
+  (define (th-lethal-evac? th)
+    (define v (sat-base-info-enemy-threat-near? th))
+    (or (eq? v 'lethal)
+        (and (real? v) (>= v 5000.0)))) ; physics: >=5000.0 marks confirmed lethal overrun or HP-loss evacuation
+  (define (th-evac-cooldown-active? th)
+    (< (- cur-loop (hash-ref evac-last-ht (sat-base-info-tag th) -1000)) 112)) ; governor-param: 112f (5.0s) base-evacuation hysteresis cooldown
   (define (th-safety-score th)
     (threat-score (sat-base-info-enemy-threat-near? th)))
   (define (th-local-offline? th)
     (or (null? (minerals-near-th th))
         (th-combat-unsafe? th)))
 
+  ;; Keep geysers in safe-ready-gas-bldgs across transient pokes unless base is under lethal evacuation
   (define safe-gas-ready-townhalls
-    (filter (lambda (th) (not (th-combat-unsafe? th))) ready-townhalls))
+    (filter (lambda (th) (not (th-lethal-evac? th))) ready-townhalls))
 
   (define-values (offline-townhalls online-ready-townhalls)
     (let lp ([rem ready-townhalls] [off '()] [on '()])
@@ -815,10 +822,11 @@
        (values act-gb bkp-gb prot-list)]))
   (define gas-zero-freeze-rescue? (and gas-zero-freeze-rescue-bldg #t))
 
-  ;; Safe vs emergency under-saturated gas buildings
+  ;; Safe vs emergency under-saturated gas buildings (decoupled from transient TH poke flags)
   (define safe-ready-gas-bldgs
     (filter (lambda (u)
               (and (gas-near-any-th? u safe-gas-ready-townhalls)
+                   (not (gas-bldg-lethal-slaughter? u))
                    (not (threat-flag? (sat-gas-info-enemy-threat-near? u)))))
             ready-gas-bldgs))
   (define safe-under-gas
@@ -863,12 +871,16 @@
               (fl< sa sb))))]
       [else '()]))
 
+  (define non-evac-cd-online-ths
+    (filter (lambda (th) (not (th-evac-cooldown-active? th))) online-townhalls))
+  (define non-evac-cd-safe-online-ths
+    (sort non-evac-cd-online-ths fl< #:key th-safety-score))
   (define under-townhalls
     (sort
      (filter (lambda (th)
                (and (pair? (minerals-near-th th))
                     (< (th-effective-assigned th) (th-effective-ideal th))))
-             online-townhalls)
+             non-evac-cd-online-ths)
      fl<
      #:key th-safety-score))
   (define over-townhalls
@@ -927,16 +939,16 @@
     (define (th-not-rallied-to? cand-th src-tag)
       (define cprev (hash-ref th-rally-ht (sat-base-info-tag cand-th) #f))
       (not (and cprev (= (vector-ref cprev 0) src-tag))))
-    (define open3-under-townhalls
+    (define open-under-townhalls
       (filter (lambda (u)
-                (>= (- (th-effective-ideal u) (th-effective-assigned u)) 3))
+                (>= (- (th-effective-ideal u) (th-effective-assigned u)) 1)) ; physics: >=1 open harvester slot on destination base
               under-townhalls))
     (define (pick-best-under-for src-th-tag)
       (define cands
         (filter (lambda (u)
                   (and (not (= (sat-base-info-tag u) src-th-tag))
                        (th-not-rallied-to? u src-th-tag)))
-                open3-under-townhalls))
+                open-under-townhalls))
       (and (pair? cands)
            (argmin (lambda (u)
                      (fl+ (fl* 1000.0 (th-safety-score u))
@@ -984,15 +996,11 @@
                     (let ([su (hash-ref safe-online-by-tag prev-dst-th-tag #f)])
                       (and su (th-not-rallied-to? su th-tag) su)))
                best-safe-for-th)]
-          [(and (>= (- th-asgn th-idl) 2)
+          ;; Rally any saturated (>= ideal, e.g. 16/16) TownHall straight onto an under-saturated
+          ;; Natural/3rd/4th mineral line at all game times (including pre-4:30 openings).
+          [(and (>= th-asgn th-idl)
+                (> th-idl 0) ; physics: >0 ideal harvesters confirms non-depleted source base
                 (or sticky-under-th best-under-for-th))
-           (or sticky-under-th best-under-for-th)]
-          ;; Loop 72 A2: After 4:30 (> 6048f), rally saturated (>= ideal) TH straight onto a safe
-          ;; under-saturated 3rd/4th base (deficit >= 4) instead of waiting for +2 oversaturation!
-          [(and (or (> cur-loop 6048) post-hold-3rd-sat-window?) ; pro-data: 4:30 or post-hold 3rd-base rally window
-                (>= th-asgn th-idl)
-                (let ([u (or sticky-under-th best-under-for-th)])
-                  (and u (>= (- (th-effective-ideal u) (th-effective-assigned u)) 4))))
            (or sticky-under-th best-under-for-th)]
           [(and rallied-elsewhere?
                 (or sticky-under-th best-under-for-th)
@@ -1068,6 +1076,7 @@
             (cond
               [(and has-obs-rally-key? (= eff-ptag 0) (not recent-wire-rally-pending?)) 16] ; governor-param: 16f retry when engine confirms un-rallied
               [urgent-rerally? 32] ; governor-param: 32f (~1.4s) urgent rerally cooldown
+              [(and (= prev-dst-th-tag th-tag) (not (= dst-th-tag th-tag))) 48] ; governor-param: 48f (~2.1s) fast cross-base expansion rally shift
               [th-off? 112] ; governor-param: 112f (~5.0s) threatened-base rally cooldown
               [else 224])) ; governor-param: 224f (~10.0s) routine rebalance rally cooldown
           (define rally-cd
@@ -1201,10 +1210,11 @@
              (and prev-min-starved-pull?
                   (> cur-gas 500) ; governor-param: >500G Schmitt hysteresis stay floor
                   (< cur-min 260))))) ; governor-param: <260M Schmitt hysteresis stay ceiling
+  (define non-gas-worker-cnt (max 0 (- (length workers) eff-active-gas-workers))) ; physics: >=0 non-gas mineral workers
   (define glut-harv-cap
     (cond
-      [(and (> cur-gas 1100) (< cur-min 160)) 0] ; governor-param: >1100G & <160M pulls down to 0 gas workers
-      [(> cur-gas 850) (min 1 active-geyser-cnt)] ; governor-param: >850G pulls down to <=1 gas worker
+      [(and (< cur-min 75) (>= cur-gas 600) (< non-gas-worker-cnt 8)) 0] ; physics: severe mineral-starvation emergency (<75M, >=600G, <8 mineral workers)
+      [(> cur-gas 850) (min 1 active-geyser-cnt)] ; governor-param: >850G pulls down to <=1 gas worker (never 0)
       [else (min 2 active-geyser-cnt)])) ; governor-param: >700G (or latched >500G) pulls down to <=2 gas workers
   (define eff-min-starved-cap
     (if deep-gas-glut-pull? glut-harv-cap min-starved-harv-cap))
@@ -1441,6 +1451,7 @@
     (define evac-dst-th
       (cond
         [(and has-online-evac-base? (pair? under-townhalls)) (first under-townhalls)]
+        [(and has-online-evac-base? (pair? non-evac-cd-safe-online-ths)) (first non-evac-cd-safe-online-ths)]
         [has-online-evac-base? (first safe-online-townhalls)]
         [else #f]))
     (define evac-cand-mins
@@ -1515,6 +1526,7 @@
                           (or (and (or targeting-depleted-gas? stuck-gather-at-depleted-gas?)
                                    (not (worker-returning-cargo? w)))
                               (and has-online-evac-base?
+                                   (>= cur-loop (hash-ref xfer-cd-ht wtag 0)) ; governor-param: 112f (5.0s) per-worker evacuation ping-pong hysteresis
                                    (or targeting-offline-or-orphan-min?
                                        unleashed-attack-chase?
                                        (and near-offline-th? (not (worker-returning-cargo? w)))))))))
@@ -1548,7 +1560,8 @@
       (define evac-cd (if (> cur-loop 4032) 32 24)) ; governor-param: 32f post-3:00 vs 24f early evac retry cd
       (define rem-evac-gas-def (max 0 (- flow-gas-target eff-active-gas-workers))) ; physics: >=0 active gas worker deficit
       (for ([(grp-key grp-ws-rev) (in-hash evac-groups)])
-        (when (>= (- cur-loop (hash-ref evac-last-ht grp-key -1000)) evac-cd) ; governor-param: -1000 never-issued sentinel
+        (when (or (> grp-key 0) ; physics: >0 offline TownHall group uses per-worker 112f hysteresis so unadmitted cohorts evacuate next beat
+                  (>= (- cur-loop (hash-ref evac-last-ht grp-key -1000)) evac-cd)) ; governor-param: -1000 never-issued sentinel
           (define grp-ws (reverse grp-ws-rev))
           (define-values (gas-xfer-ws min-evac-ws)
             (if (and (< grp-key 0) ; physics: <0 depleted-geyser group key
@@ -1585,27 +1598,39 @@
           (when (and (pair? min-evac-ws)
                      (or (pair? evac-cand-mins) (pair? safe-map-minerals)))
             (define use-ldm? (null? evac-cand-mins))
-            (define best-min
-              (if use-ldm?
-                  (pick-nearest-safe-map-mineral (first min-evac-ws) safe-map-minerals)
-                  (pick-best-slot-patch (first min-evac-ws) evac-cand-mins)))
-            (define bmtag (sat-mineral-info-tag best-min))
-            (define evac-wtags
-              (for/list ([w (in-list min-evac-ws)])
-                (define wtag (sat-worker-info-tag w))
-                (set-add! commanded-this-frame wtag)
-                (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
-                wtag))
-            (when (pair? evac-wtags)
-              (stage-commit!
-               evac-wtags
-               3666 ; physics: AbilityId.HARVEST_GATHER = 3666
-               (lambda (admitted)
-                 (hash-set! evac-last-ht grp-key cur-loop)
-                 (unless use-ldm?
-                   (for ([wtag (in-list admitted)])
-                     (hash-set! patch-assign-ht wtag bmtag)))))
-              (emit-dir! 'harvest-gather evac-wtags bmtag (not use-ldm?) 'offline-base-evac)))))))
+            (define cand-pool (if use-ldm? safe-map-minerals evac-cand-mins))
+            (define per-patch-cap
+              (if (or (<= (length cand-pool) 1)
+                      (and (<= (length cand-pool) 2) (<= (length min-evac-ws) 5))) ; physics: <=2 remnant patches with <=5 workers coalesce into 1 urgent gather
+                  (length min-evac-ws)
+                  3)) ; physics: <=3 workers per mineral patch batch prevents 11..15-on-1 clumping
+            (let split-evac ([rem-ws min-evac-ws])
+              (when (pair? rem-ws)
+                (define-values (batch-ws rest-ws)
+                  (split-at rem-ws (min per-patch-cap (length rem-ws))))
+                (define best-min
+                  (if use-ldm?
+                      (pick-nearest-safe-map-mineral (first batch-ws) cand-pool)
+                      (pick-best-slot-patch (first batch-ws) cand-pool)))
+                (define bmtag (sat-mineral-info-tag best-min))
+                (define evac-wtags
+                  (for/list ([w (in-list batch-ws)])
+                    (define wtag (sat-worker-info-tag w))
+                    (set-add! commanded-this-frame wtag)
+                    (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
+                    wtag))
+                (when (pair? evac-wtags)
+                  (stage-commit!
+                   evac-wtags
+                   3666 ; physics: AbilityId.HARVEST_GATHER = 3666
+                   (lambda (admitted)
+                     (hash-set! evac-last-ht grp-key cur-loop)
+                     (for ([wtag (in-list admitted)])
+                       (hash-set! xfer-cd-ht wtag (+ cur-loop 112)) ; governor-param: 112f (5.0s) base-evacuation hysteresis cooldown
+                       (unless use-ldm?
+                         (hash-set! patch-assign-ht wtag bmtag)))))
+                  (emit-dir! 'harvest-gather evac-wtags bmtag (not use-ldm?) 'offline-base-evac))
+                (split-evac rest-ws))))))))
 
   ;; ===========================================================================
   ;; Sec 1: Idle Worker Recovery (NEVER throttled by APM backoff!)
@@ -1674,22 +1699,27 @@
           (define grp (reverse grp-rev))
           (define cmins (hash-ref dst-cand-mins-ht dkey owned-base-minerals))
           (when (and (pair? grp) (pair? cmins))
-            (define best-min (pick-best-slot-patch (first grp) cmins))
-            (define bmtag (sat-mineral-info-tag best-min))
-            (define wtags
-              (for/list ([w (in-list grp)])
-                (define wtag (sat-worker-info-tag w))
-                (set-add! commanded-this-frame wtag)
-                (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
-                wtag))
-            (stage-commit!
-             wtags
-             3666 ; physics: AbilityId.HARVEST_GATHER = 3666
-             (lambda (admitted)
-               (for ([wtag (in-list admitted)])
-                 (hash-set! idle-last-ht wtag cur-loop)
-                 (hash-set! patch-assign-ht wtag bmtag))))
-            (emit-dir! 'harvest-gather wtags bmtag #t 'idle-worker-recovery)))])]
+            (let slice-loop ([rem-ws grp])
+              (when (pair? rem-ws)
+                (define k (min 3 (length rem-ws))) ; pro-data: <=3 workers per mineral patch prevents clumping
+                (define chunk (take rem-ws k))
+                (define best-min (pick-best-slot-patch (first chunk) cmins))
+                (define bmtag (sat-mineral-info-tag best-min))
+                (define wtags
+                  (for/list ([w (in-list chunk)])
+                    (define wtag (sat-worker-info-tag w))
+                    (set-add! commanded-this-frame wtag)
+                    (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
+                    wtag))
+                (stage-commit!
+                 wtags
+                 3666 ; physics: AbilityId.HARVEST_GATHER = 3666
+                 (lambda (admitted)
+                   (for ([wtag (in-list admitted)])
+                     (hash-set! idle-last-ht wtag cur-loop)
+                     (hash-set! patch-assign-ht wtag bmtag))))
+                (emit-dir! 'harvest-gather wtags bmtag #t 'idle-worker-recovery)
+                (slice-loop (drop rem-ws k))))))])]
     [(and (not heavy-rush?) (null? owned-base-minerals) (pair? safe-map-minerals))
      (define ldm-ws
        (filter (lambda (w)
@@ -1701,21 +1731,26 @@
                           (>= (- cur-loop (hash-ref idle-last-ht wtag -1000)) 24)))) ; governor-param: 24f retry cd
                idle-workers))
      (when (pair? ldm-ws)
-       (define best-min (pick-nearest-safe-map-mineral (first ldm-ws) safe-map-minerals))
-       (define bmtag (sat-mineral-info-tag best-min))
-       (define ldm-wtags
-         (for/list ([w (in-list ldm-ws)])
-           (define wtag (sat-worker-info-tag w))
-           (set-add! commanded-this-frame wtag)
-           (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
-           wtag))
-       (stage-commit!
-        ldm-wtags
-        3666 ; physics: AbilityId.HARVEST_GATHER = 3666
-        (lambda (admitted)
-          (for ([wtag (in-list admitted)])
-            (hash-set! idle-last-ht wtag cur-loop))))
-       (emit-dir! 'harvest-gather ldm-wtags bmtag #f 'idle-long-distance-mine))])
+       (let ldm-loop ([rem-ws ldm-ws])
+         (when (pair? rem-ws)
+           (define k (min 3 (length rem-ws))) ; pro-data: <=3 workers per distant mineral patch
+           (define chunk (take rem-ws k))
+           (define best-min (pick-nearest-safe-map-mineral (first chunk) safe-map-minerals))
+           (define bmtag (sat-mineral-info-tag best-min))
+           (define ldm-wtags
+             (for/list ([w (in-list chunk)])
+               (define wtag (sat-worker-info-tag w))
+               (set-add! commanded-this-frame wtag)
+               (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
+               wtag))
+           (stage-commit!
+            ldm-wtags
+            3666 ; physics: AbilityId.HARVEST_GATHER = 3666
+            (lambda (admitted)
+              (for ([wtag (in-list admitted)])
+                (hash-set! idle-last-ht wtag cur-loop))))
+           (emit-dir! 'harvest-gather ldm-wtags bmtag #f 'idle-long-distance-mine)
+           (ldm-loop (drop rem-ws k)))))])
 
   ;; ===========================================================================
   ;; Sec 2: Flow-Balanced Gas Building Refill (Loop 88A)
@@ -1975,30 +2010,39 @@
         (define chosen-xfers (take ranked-xfers (min transfer-limit (length ranked-xfers))))
         (when (pair? chosen-xfers)
           (define src-th-tag (sat-base-info-tag src-th))
-          (define best-dst-min (pick-best-slot-patch (first chosen-xfers) dst-mins))
-          (define bmtag (sat-mineral-info-tag best-dst-min))
-          (define xfer-wtags
-            (for/list ([chosen-w (in-list chosen-xfers)])
-              (define wtag (sat-worker-info-tag chosen-w))
-              (set-add! commanded-this-frame wtag)
-              (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
-              wtag))
-          (when (pair? xfer-wtags)
-            (stage-commit!
-             xfer-wtags
-             3666 ; physics: AbilityId.HARVEST_GATHER = 3666
-             (lambda (admitted)
-               (hash-set! xfer-base-cd-ht src-th-tag cur-loop)
-               (for ([wtag (in-list admitted)])
-                 (hash-set! patch-assign-ht wtag bmtag)
-                 (hash-set! xfer-cd-ht wtag (+ cur-loop 96))))) ; governor-param: 96f (~4.3s) per-worker transfer cooldown
-            (emit-dir! 'harvest-gather
-                       xfer-wtags
-                       bmtag
-                       early-natural-split?
-                       (if early-natural-split?
-                           'early-natural-transfer
-                           'inter-base-transfer)))))))
+          (define xfer-per-patch
+            (if (<= (length dst-mins) 1)
+                (length chosen-xfers)
+                2)) ; physics: <=2 workers per destination mineral patch batch
+          (let split-xfer ([rem-xfers chosen-xfers])
+            (when (pair? rem-xfers)
+              (define-values (batch-xfers rest-xfers)
+                (split-at rem-xfers (min xfer-per-patch (length rem-xfers))))
+              (define best-dst-min (pick-best-slot-patch (first batch-xfers) dst-mins))
+              (define bmtag (sat-mineral-info-tag best-dst-min))
+              (define xfer-wtags
+                (for/list ([chosen-w (in-list batch-xfers)])
+                  (define wtag (sat-worker-info-tag chosen-w))
+                  (set-add! commanded-this-frame wtag)
+                  (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
+                  wtag))
+              (when (pair? xfer-wtags)
+                (stage-commit!
+                 xfer-wtags
+                 3666 ; physics: AbilityId.HARVEST_GATHER = 3666
+                 (lambda (admitted)
+                   (hash-set! xfer-base-cd-ht src-th-tag cur-loop)
+                   (for ([wtag (in-list admitted)])
+                     (hash-set! patch-assign-ht wtag bmtag)
+                     (hash-set! xfer-cd-ht wtag (+ cur-loop 96))))) ; governor-param: 96f (~4.3s) per-worker transfer cooldown
+                (emit-dir! 'harvest-gather
+                           xfer-wtags
+                           bmtag
+                           early-natural-split?
+                           (if early-natural-split?
+                               'early-natural-transfer
+                               'inter-base-transfer)))
+              (split-xfer rest-xfers)))))))
 
   ;; ===========================================================================
   ;; Sec 4: Flow-Balanced Gas Pullback Back to Minerals (Loop 88A)
@@ -2083,26 +2127,6 @@
       (when (pair? eligible-pulls)
         (define mined-out-evac-mode?
           (and (null? owned-base-minerals) mined-out-gas-evac?))
-        (define best-min
-          (if mined-out-evac-mode?
-              (pick-nearest-safe-map-mineral (first eligible-pulls) cand-mins)
-              (pick-best-slot-patch (first eligible-pulls) cand-mins)))
-        (define bmtag (sat-mineral-info-tag best-min))
-        (define pull-wtags
-          (for/list ([gw (in-list eligible-pulls)])
-            (define wtag (sat-worker-info-tag gw))
-            (set-add! commanded-this-frame wtag)
-            (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
-            wtag))
-        (stage-commit!
-         pull-wtags
-         3666 ; physics: AbilityId.HARVEST_GATHER = 3666
-         (lambda (admitted)
-           (set-box! gas-pull-last-box (cons cur-loop eff-active-gas-workers))
-           (set-box! gas-last-pull-box cur-loop)
-           (unless mined-out-evac-mode?
-             (for ([wtag (in-list admitted)])
-               (hash-set! patch-assign-ht wtag bmtag)))))
         (define pull-urgent?
           (or (<= cur-loop 2688) ; pro-data: <=2:00 early gas pullback priority window
               (and (not mined-out-evac-mode?) grms-urgent-pull?)))
@@ -2112,7 +2136,34 @@
             [(<= cur-loop 2688) 'gas-pull-early] ; pro-data: <=2:00 early gas pullback label
             [grms-urgent-pull? 'gas-pull-grms-urgent]
             [else 'gas-pull-routine]))
-        (emit-dir! 'harvest-gather pull-wtags bmtag pull-urgent? pull-reason))))
+        (define pull-patch-cap
+          (if (<= (length cand-mins) 1) (length eligible-pulls) 3)) ; pro-data: <=3 workers per mineral patch
+        (let split-pulls ([rem-pulls eligible-pulls])
+          (when (pair? rem-pulls)
+            (define-values (batch-pulls rest-pulls)
+              (split-at rem-pulls (min pull-patch-cap (length rem-pulls))))
+            (define best-min
+              (if mined-out-evac-mode?
+                  (pick-nearest-safe-map-mineral (first batch-pulls) cand-mins)
+                  (pick-best-slot-patch (first batch-pulls) cand-mins)))
+            (define bmtag (sat-mineral-info-tag best-min))
+            (define pull-wtags
+              (for/list ([gw (in-list batch-pulls)])
+                (define wtag (sat-worker-info-tag gw))
+                (set-add! commanded-this-frame wtag)
+                (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
+                wtag))
+            (stage-commit!
+             pull-wtags
+             3666 ; physics: AbilityId.HARVEST_GATHER = 3666
+             (lambda (admitted)
+               (set-box! gas-pull-last-box (cons cur-loop eff-active-gas-workers))
+               (set-box! gas-last-pull-box cur-loop)
+               (unless mined-out-evac-mode?
+                 (for ([wtag (in-list admitted)])
+                   (hash-set! patch-assign-ht wtag bmtag)))))
+            (emit-dir! 'harvest-gather pull-wtags bmtag pull-urgent? pull-reason)
+            (split-pulls rest-pulls))))))
 
   ;; ===========================================================================
   ;; Sec 5: Idle MULE Re-Tasking Onto Nearby Safe Mineral Patches
@@ -2244,7 +2295,7 @@
               (and pulled? (fl> cur-g 500.0) (fl< cur-m 260.0))) ; governor-param: >500G & <260M Schmitt stay
           (min norm-tgt
                (cond
-                 [(and (fl> cur-g 1100.0) (fl< cur-m 160.0)) 0] ; governor-param: >1100G & <160M -> 0 gas workers
+                 [(and (fl< cur-m 75.0) (fl>= cur-g 600.0)) 0] ; physics: severe mineral-starvation emergency (<75M & >=600G)
                  [(fl> cur-g 850.0) (min 1 n-geysers)] ; governor-param: >850G -> <=1 gas worker
                  [else (min 2 n-geysers)])) ; governor-param: >700G -> <=2 gas workers
           (min norm-tgt (max SC2-MIN-STARVED-MIN-GAS-WORKERS n-geysers))) ; physics: 1 worker/geyser, min 3 total

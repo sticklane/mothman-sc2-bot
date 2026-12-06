@@ -257,12 +257,18 @@
   (check-equal? (length (canary-world-units w1)) (length (canary-world-units w2)))
   (check-equal? (length (canary-world-buildings w1)) (length (canary-world-buildings w2))))
 
-(test-case "all 6 canonical scenarios are registered and short closed-loop subrun emits full telemetry"
-  (check-equal? (length CANONICAL-CANARY6-SCENARIOS) 6)
+(test-case "all 8 canonical Canary-8 scenarios are registered and short closed-loop subruns emit Wave 34 telemetry"
+  (check-equal? (length CANONICAL-CANARY8-SCENARIOS) 8)
+  (check-equal? CANONICAL-CANARY6-SCENARIOS CANONICAL-CANARY8-SCENARIOS)
+  (check-not-false (memq 'all_scout_peel_and_poke_harvest_parity CANONICAL-CANARY8-SCENARIOS))
+  (check-not-false (memq 'zvz_roach_safe_pocket_and_weapons_on CANONICAL-CANARY8-SCENARIOS))
   (define sr
-    (run-canary-subrun 'zvp_early_voidray_to_tempest 'short_smoke 'Zerg 'Protoss 45.0 #:dt-frames 8))
-  (check-equal? (hash-ref sr 'scenario_id) "zvp_early_voidray_to_tempest")
-  (check-true (> (hash-ref sr 'frames_simulated) 900))
+    (run-canary-subrun 'all_scout_peel_and_poke_harvest_parity 'short_smoke 'Zerg 'Zerg 85.0 #:dt-frames 8))
+  (check-equal? (hash-ref sr 'scenario_id) "all_scout_peel_and_poke_harvest_parity")
+  (check-true (> (hash-ref sr 'frames_simulated) 1800))
+  (check-true (<= (hash-ref sr 'peak_lone_scout_peeled_workers) 1))
+  (check-equal? (hash-ref sr 'clump_6plus_patch_evac_cmds) 0)
+  (check-equal? (hash-ref sr 'reinforce_swept_into_cg1) 0)
   (define fp (hash-ref sr 'fairplay))
   (check-equal? (hash-ref fp 'fixation_4f_violations) 0)
   (check-true (<= (hash-ref fp 'peak_60s_apm) 380.0))

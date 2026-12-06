@@ -589,7 +589,7 @@
     (define fp-s (build-frame-perception fr allies-p bldgs-p '() '()
                                          #:supply-used 60.0 #:supply-cap 100.0 #:race 'Protoss))
     (step-squad-registry! reg fp-s #f intent-p)
-    (check-false (squad-registry-owner-of reg 3199))
+    (check-equal? (squad-registry-owner-of reg 3199) 'recon-scout)
     (define main-sq (hash-ref (squad-registry-squads reg) 'main-army))
     (define ox (squad-record-objective-x main-sq))
     (define oy (squad-record-objective-y main-sq))
@@ -2698,6 +2698,188 @@
   (define res-bk-garr (step-tactics-engine! eng-bk fp-bk-garr #f #f (struct-copy fairplay-tactical-budget bud-bk [frame 1720]) #f))
   (check-true (ormap (lambda (cr) (camera-salience-request-urgent-crisis? cr))
                      (tactics-step-result-camera-requests res-bk-garr))))
+
+(test-case "Wave 34 (1): Close contact vs Tanks+Bio in stage, <4 minority shooters, 14f fighting retreat & >=36f Schmitt dwell"
+  ;; 1. Bio squad in 'stage at 7.5t vs 3 Sieged Tanks + 4 Marines (holding-outranged-standoff? previously wiped weapons off)
+  (define eng-zfr (make-tactics-engine-state))
+  (define bio-close
+    (append (for/list ([i (in-range 6)])
+              (mk-unit (+ 61001 i) 'marine (+ 94.0 (* 0.35 i)) 100.0 #:cd 0.0))
+            (for/list ([i (in-range 3)])
+              (mk-unit (+ 61021 i) 'marauder (+ 94.5 (* 0.4 i)) 101.0 #:cd 0.0))))
+  (define tank-bio-enemy
+    (append (for/list ([i (in-range 3)])
+              (mk-unit (+ 61501 i) 'siege-tank-sieged (+ 104.5 (* 0.6 i)) (+ 99.5 (* 0.6 i))))
+            (for/list ([i (in-range 4)])
+              (mk-unit (+ 61521 i) 'marine (+ 101.5 (* 0.35 i)) 100.0))))
+  (define fp-zfr (build-frame-perception 3200 bio-close '() tank-bio-enemy '()
+                                         #:supply-used 42.0 #:supply-cap 62.0 #:race 'Terran))
+  (define bud-zfr (make-default-fairplay-tactical-budget
+                   #:frame 3200 #:cam-x 98.0 #:cam-y 100.0 #:camera-fixated? #t
+                   #:focused-squad-id 'main-army #:max-onscreen-batches 4))
+  (define res-zfr (step-tactics-engine! eng-zfr fp-zfr #f #f bud-zfr (make-order-ledger)))
+  (define bs-zfr (tactics-step-result-command-batches res-zfr))
+  (define atk-cnt
+    (for/sum ([b (in-list bs-zfr)])
+      (if (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-attack-unit)) 1 0)))
+  (define mov-cnt
+    (for/sum ([b (in-list bs-zfr)])
+      (if (eq? (tactical-command-batch-kind b) 'batch-move) 1 0)))
+  (check-true (>= atk-cnt (max 1 mov-cnt))
+              (format "Close contact vs Bio+Tanks must emit ATTACK >= MOVE (got atk=~a mov=~a)" atk-cnt mov-cnt))
+
+  ;; 2. Minority ready shooters (2 ready + 6 cooling Marines with enemy at 4.8t) fire instead of wiping ready-units='()
+  (define eng-min (make-tactics-engine-state))
+  (define min-shooters
+    (append (list (mk-unit 61101 'marine 80.0 80.0 #:cd 0.0)
+                  (mk-unit 61102 'marine 80.3 80.4 #:cd 0.0))
+            (for/list ([i (in-range 6)])
+              (mk-unit (+ 61110 i) 'marine 79.8 (+ 79.0 (* 0.4 i)) #:cd 0.45))))
+  (define near-stalkers
+    (for/list ([i (in-range 4)]) (mk-unit (+ 61201 i) 'stalker 84.6 (+ 79.5 (* 0.4 i)))))
+  (define fp-min (build-frame-perception 3300 min-shooters '() near-stalkers '() #:race 'Terran))
+  (define bud-min (make-default-fairplay-tactical-budget
+                   #:frame 3300 #:cam-x 82.0 #:cam-y 80.0 #:camera-fixated? #t
+                   #:focused-squad-id 'main-army #:max-onscreen-batches 4))
+  (define res-min (step-tactics-engine! eng-min fp-min #f #f bud-min (make-order-ledger)))
+  (check-true (not (not (ormap (lambda (b) (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-attack-unit)))
+                               (tactics-step-result-command-batches res-min))))
+              "2 ready + 6 cooling Marines in weapon range must merge into firing rather than 0-shot batch-move")
+
+  ;; 3. Fighting retreat beat: 3 ready + 9 cooling Stalkers (24 sup -> main-army) in retreat at <=6.5t emit batch-attack-pos
+  (define eng-fr (make-tactics-engine-state))
+  (define ret-stalkers
+    (append (list (mk-unit 61401 'stalker 80.0 80.0 #:cd 0.0)
+                  (mk-unit 61402 'stalker 80.2 80.4 #:cd 0.0)
+                  (mk-unit 61403 'stalker 80.1 79.6 #:cd 0.0))
+            (for/list ([i (in-range 9)])
+              (mk-unit (+ 61410 i) 'stalker 79.8 (+ 78.5 (* 0.35 i)) #:cd 0.50))))
+  (define near-marauders
+    (for/list ([i (in-range 16)]) (mk-unit (+ 61301 i) 'marauder 84.8 (+ 78.2 (* 0.3 i)))))
+  (for ([u (in-list ret-stalkers)])
+    (hash-set! (squad-registry-tag-owner (tactics-engine-state-registry eng-fr)) (hash-ref u 'id) 'main-army))
+  (define fp-fr (build-frame-perception 3400 ret-stalkers (list (mk-bldg 61399 'nexus 32.5 32.5))
+                                        near-marauders '() #:supply-used 42.0 #:supply-cap 62.0 #:race 'Protoss))
+  (define bud-fr (make-default-fairplay-tactical-budget
+                  #:frame 3400 #:cam-x 82.0 #:cam-y 80.0 #:camera-fixated? #t
+                  #:focused-squad-id 'main-army #:max-onscreen-batches 4))
+  (define res-fr (step-tactics-engine! eng-fr fp-fr #f #f bud-fr (make-order-ledger)))
+  (check-true (not (not (ormap (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-attack-pos))
+                               (tactics-step-result-command-batches res-fr))))
+              "Retreating squad at <=6.5t with ready ranged units emits 14f fighting-retreat batch-attack-pos"))
+
+(test-case "Wave 34 (2): 2-Wing commit lateral concave (+/-4.5t around enemy centroid) & ab-cap >= 2 retention"
+  (define eng-cc (make-tactics-engine-state))
+  (define marines-12
+    (for/list ([i (in-range 12)])
+      (mk-unit (+ 62001 i) 'marine (+ 91.5 (* 0.25 (quotient i 4))) (+ 98.5 (* 0.8 (modulo i 4))) #:cd 0.0)))
+  (define enemy-6
+    (for/list ([i (in-range 6)])
+      (mk-unit (+ 62501 i) 'marine (+ 100.0 (* 0.3 (quotient i 3))) (+ 99.0 (* 0.7 (modulo i 3))))))
+  ;; Step 1 at f=4000 casts batched Stimpack; Step 2 at f=4006 splits into 2 lateral batch-attack-pos concave wings!
+  (define fp-c0 (build-frame-perception 4000 marines-12 '() enemy-6 '() #:supply-used 40.0 #:supply-cap 62.0 #:race 'Terran))
+  (define bud-c0 (make-default-fairplay-tactical-budget
+                  #:frame 4000 #:cam-x 96.0 #:cam-y 100.0 #:camera-fixated? #t
+                  #:focused-squad-id 'main-army #:max-onscreen-batches 4))
+  (void (step-tactics-engine! eng-cc fp-c0 #f #f bud-c0 (make-order-ledger) #:ally-upgrades '(stimpack)))
+  (define fp-c1 (build-frame-perception 4006 marines-12 '() enemy-6 '() #:supply-used 40.0 #:supply-cap 62.0 #:race 'Terran))
+  (define bud-c1 (struct-copy fairplay-tactical-budget bud-c0 [frame 4006]))
+  (define res-c1 (step-tactics-engine! eng-cc fp-c1 #f #f bud-c1 (make-order-ledger) #:ally-upgrades '(stimpack)))
+  (define atk-pos-bs
+    (filter (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-attack-pos))
+            (tactics-step-result-command-batches res-c1)))
+  (check-equal? (length atk-pos-bs) 2 "Closing 12-Marine commit squad splits into Left & Right lateral attack wings")
+  (define w1 (first atk-pos-bs))
+  (define w2 (second atk-pos-bs))
+  (check-true (>= (length (tactical-command-batch-unit-tags w1)) 4))
+  (check-true (>= (length (tactical-command-batch-unit-tags w2)) 4))
+  (define lateral-sep
+    (abs (- (tactical-command-batch-target-y w1) (tactical-command-batch-target-y w2))))
+  (check-true (>= lateral-sep 6.0)
+              (format "Expected >=6.0t lateral concave wing separation, got ~a" lateral-sep)))
+
+(test-case "Wave 34 (3): Zero mining-SCV chase of airborne Medivac / Liberator in combat & 0 tumor crisis cam"
+  (define eng-scv (make-tactics-engine-state))
+  (define cc-b (list (mk-bldg 63001 'orbital-command 45.0 50.0)))
+  (define allies-scv
+    (append (list (mk-unit 63010 'marine 50.0 50.0)
+                  (hash-set (mk-unit 63011 'medivac 49.0 50.0 #:hp 65.0 #:max-hp 150.0 #:z 10.0) 'flying? #t)
+                  (hash-set (mk-unit 63012 'liberator 49.5 51.0 #:hp 80.0 #:max-hp 180.0 #:z 10.0) 'flying? #t))
+            (for/list ([i (in-range 6)])
+              (mk-unit (+ 63021 i) 'scv 46.0 (+ 48.5 (* 0.5 i)) #:hp 45.0))))
+  (define enemies-scv (list (mk-unit 63901 'stalker 56.0 50.0)))
+  (define fp-scv (build-frame-perception 4500 allies-scv cc-b enemies-scv '() #:race 'Terran))
+  (define bud-scv (make-default-fairplay-tactical-budget
+                   #:frame 4500 #:cam-x 50.0 #:cam-y 50.0 #:camera-fixated? #t
+                   #:focused-squad-id 'home-defense #:max-onscreen-batches 4))
+  (define res-scv (step-tactics-engine! eng-scv fp-scv #f #f bud-scv (make-order-ledger)))
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'repair))
+                      (tactics-step-result-command-batches res-scv))
+               "Mining SCVs must NEVER emit repair onto airborne Medivac or Liberator in combat")
+  ;; Also verify burrowed Creep Tumor never emits an urgent-crisis camera request
+  (define fp-tum (build-frame-perception 4510 '() (list (mk-bldg 63801 'hatchery 32.5 32.5)
+                                                        (mk-bldg 63802 'creep-tumor-burrowed 42.0 42.0))
+                                         '() '() #:race 'Zerg))
+  (check-false (ormap camera-salience-request-urgent-crisis?
+                      (compute-squad-camera-requests fp-tum '() #f '()))))
+
+(test-case "Wave 34 (4): Hallucination/Changeling/Observer#2 recon-scout steering, Choke Door HOLD_POSITION & 64-sup raid transport"
+  (define eng-rc (make-tactics-engine-state))
+  ;; Narrow 1.5t Protoss natural wall gap between Gateway (52.0, 38.0, 3x3) & CyberCore (56.5, 38.0, 3x3) -> gap = 4.5 - 3.0 = 1.5t at (54.25, 38.0)!
+  (define proto-wall-bldgs
+    (list (mk-bldg 64001 'nexus 32.5 32.5)
+          (mk-bldg 64002 'nexus 52.0 32.5)
+          (mk-bldg 64011 'gateway 52.0 38.0 #:harv 0)
+          (mk-bldg 64012 'cybernetics-core 56.5 38.0 #:harv 0)))
+  (define proto-allies
+    (list (mk-unit 64101 'zealot 54.25 38.0)
+          (mk-unit 64102 'stalker 48.0 36.0)
+          (mk-unit 64103 'stalker 48.5 36.5)
+          (hash-set (mk-unit 64110 'observer 49.0 36.0 #:z 10.0) 'flying? #t)
+          (hash-set (mk-unit 64111 'observer 60.0 42.0 #:z 10.0) 'flying? #t)
+          (hash-set* (mk-unit 64112 'phoenix 55.0 40.0 #:z 10.0) 'flying? #t 'hallucination? #t)
+          (mk-unit 64113 'changeling-zealot 56.0 41.0)
+          (hash-set (mk-unit 64120 'warp-prism 75.0 60.0 #:z 10.0 #:cargo 0) 'flying? #t)))
+  (define intent-rc
+    (make-default-macro-tactical-intent
+     #:defend-bases-xy '((32.5 . 32.5) (52.0 . 32.5))
+     #:primary-objective-xy '(160.0 . 160.0)
+     #:harass-enabled? #t))
+  (define fp-rc (build-frame-perception 5000 proto-allies proto-wall-bldgs '() '()
+                                        #:supply-used 68.0 #:supply-cap 94.0 #:race 'Protoss))
+  (define bud-rc (make-default-fairplay-tactical-budget
+                  #:frame 5000 #:cam-x 54.0 #:cam-y 38.0 #:camera-fixated? #t
+                  #:focused-squad-id 'home-defense #:max-onscreen-batches 4 #:max-offscreen-batches 2
+                  #:assigned-control-groups (hasheq 'main-army 1 'harass-prong-a 2 'home-defense 3
+                                                    'reinforce-staging 0 'detectors-support 9 'recon-scout 9)))
+  (define res-rc (step-tactics-engine! eng-rc fp-rc #f intent-rc bud-rc (make-order-ledger)))
+  (define reg-rc (tactics-engine-state-registry eng-rc))
+  ;; 1. Observer #1 stays in detectors-support; Observer #2 + Hallucination + Changeling enter recon-scout!
+  (check-equal? (squad-registry-owner-of reg-rc 64110) 'detectors-support)
+  (check-equal? (squad-registry-owner-of reg-rc 64111) 'recon-scout)
+  (check-equal? (squad-registry-owner-of reg-rc 64112) 'recon-scout)
+  (check-equal? (squad-registry-owner-of reg-rc 64113) 'recon-scout)
+  ;; 2. Empty Warp Prism stays in harass-prong-a at 68 supply (>= 64 MULTIPRONG-MIN-SUPPLY-USED)!
+  (check-equal? (squad-registry-owner-of reg-rc 64120) 'harass-prong-a)
+  ;; 3. Zealot standing in 1.5t wall gap emits HOLD_POSITION (batch-hold), and recon-scout emits off-screen batch-move!
+  (define bs-rc (tactics-step-result-command-batches res-rc))
+  (check-true (ormap (lambda (b)
+                       (and (eq? (tactical-command-batch-kind b) 'batch-hold)
+                            (equal? (tactical-command-batch-unit-tags b) '(64101))))
+                     bs-rc)
+              "Zealot in 1.5t natural wall gap must issue HOLD_POSITION")
+  (check-true (ormap (lambda (b)
+                       (and (eq? (tactical-command-batch-squad-id b) 'recon-scout)
+                            (eq? (tactical-command-batch-kind b) 'batch-move)))
+                     bs-rc)
+              "recon-scout must steer across stale enemy expansion pads via batch-move")
+  ;; 4. Pre-3:00 (f=2200 < 4032) lone Reaper #1 enters recon-scout (CG 9) when home is safe!
+  (define reg-rp (make-squad-registry))
+  (define fp-rp (build-frame-perception 2200 (list (mk-unit 64501 'reaper 50.0 50.0))
+                                        (list (mk-bldg 64510 'command-center 32.5 32.5))
+                                        '() '() #:supply-used 20.0 #:supply-cap 31.0 #:race 'Terran))
+  (step-squad-registry! reg-rp fp-rp #f intent-rc)
+  (check-equal? (squad-registry-owner-of reg-rp 64501) 'recon-scout))
 
 ))
 

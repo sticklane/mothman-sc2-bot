@@ -40,7 +40,8 @@
  compute-in-combat-concave-step-pt
  compute-defensive-pre-arc-pt
  compute-blind-uphill-retreat-pt
- plan-high-ground-vision-actions)
+ plan-high-ground-vision-actions
+ partition-commit-concave-wings)
 
 ;; =============================================================================
 ;; Classification Tables
@@ -80,7 +81,7 @@
     colossus tempest disruptor warp-prism void-ray voidray carrier phoenix oracle))
 
 (define RANGED-CONCAVE-SYMS
-  '(marine marauder ghost stalker adept immortal colossus sentry
+  '(marine marauder siege-tank ghost stalker adept immortal colossus sentry
     hydralisk roach ravager))
 
 (define ENEMY-SPLASH-SYMS
@@ -2217,3 +2218,62 @@
                  (hash-set! out mid (cons 'step-forward (cons lx ly)))
                  (hash-set! out mid 'hold-sieged))]))
         out])]))
+
+;; =============================================================================
+;; Two-Wing Commit Lateral Concave Partition (`+/- 4.5t` perpendicular to approach)
+;; =============================================================================
+
+(define COMMIT-CONCAVE-ELIGIBLE-SYMS
+  '(marine marauder siege-tank stalker roach hydralisk))
+
+(define (partition-commit-concave-wings
+         units scx scy ex ey fux fuy
+         #:unit-range-fn [unit-range-fn (lambda (_u) 5.0)]
+         #:lateral-span [lat-span 4.5]) ; physics: 4.5t lateral wing offset along concave arc
+  (define pux (fl- 0.0 fuy))
+  (define puy fux)
+  (define-values (elig-cnt rng-sum min-d deep-in-cnt)
+    (for/fold ([ec 0] [rs 0.0] [md 999.0] [dc 0]) ([u (in-list units)])
+      (define sym (rec-canon-sym u))
+      (cond
+        [(not (memq sym COMMIT-CONCAVE-ELIGIBLE-SYMS))
+         (values ec rs md dc)]
+        [else
+         (define ux (rec-x u scx))
+         (define uy (rec-y u scy))
+         (define rng (flmax 1.5 (fl->safe (unit-range-fn u) 5.0)))
+         (define d (dist2d-fl ux uy ex ey))
+         (values (+ ec 1)
+                 (fl+ rs rng)
+                 (flmin md d)
+                 (if (fl< d (fl- rng 0.5)) (+ dc 1) dc))]))) ; physics: rng - 0.5t point-blank firing envelope
+  (cond
+    [(< elig-cnt 8) #f] ; pro-data: >=8 ranged units required so Left & Right wings each hold >=4 units
+    [else
+     (define mean-rng (fl/ rng-sum (exact->inexact elig-cnt)))
+     (define in-approach-band?
+       (and (fl>= min-d (fl- mean-rng 0.5)) ; physics: rng - 0.5t inner approach band
+            (fl<= min-d (fl+ mean-rng 6.5)) ; physics: rng + 6.5t outer approach band
+            (fl< (fl/ (exact->inexact deep-in-cnt) (exact->inexact elig-cnt)) 0.85))) ; pro-data: <85% already deep in range
+     (if (not in-approach-band?)
+         #f
+         (let* ([sorted-u
+                 (sort units
+                       (lambda (a b)
+                         (define la (fl+ (fl* (fl- (rec-x a scx) scx) pux)
+                                         (fl* (fl- (rec-y a scy) scy) puy)))
+                         (define lb (fl+ (fl* (fl- (rec-x b scx) scx) pux)
+                                         (fl* (fl- (rec-y b scy) scy) puy)))
+                         (if (fl= la lb) (< (rec-id a) (rec-id b)) (fl< la lb))))]
+                [n-tot (length sorted-u)]
+                [k-half (quotient n-tot 2)]
+                [left-u (take sorted-u k-half)]
+                [right-u (drop sorted-u k-half)])
+           (and (>= (length left-u) 4) ; pro-data: >=4-unit wing cohort floor
+                (>= (length right-u) 4)
+                (list left-u
+                      (fl- ex (fl* lat-span pux))
+                      (fl- ey (fl* lat-span puy))
+                      right-u
+                      (fl+ ex (fl* lat-span pux))
+                      (fl+ ey (fl* lat-span puy))))))]))

@@ -13,7 +13,7 @@
 ;;   3. Hard rolling 60-second APM (`<= 380`), 5-second burst APM (`<= 460`),
 ;;      and rolling 60-second EPM (`<= 320`) caps.
 ;;   4. Pre-budget order-diff & 16-loop EPM deduplication (0 APM wasted on spam).
-;;   5. 32-loop post-move / post-build worker gather guard (0 mineral decel skips).
+;;   5. 32-loop post-move worker gather guard (0 mineral decel skips; BUILD_* exempt).
 ;;   6. Legal on-screen control-group binding (never globally sweeping off-screen).
 ;; =============================================================================
 
@@ -208,9 +208,12 @@
     (squad-main . 1)
     (harass-prong-a . 2)
     (harass-prong-b . 0)
+    (reinforce-staging . 0)
     (home-defense . 3)
     (squad-home . 3)
-    (detectors-support . 9)))
+    (detectors-support . 9)
+    (worker-scout . 9)
+    (recon-scout . 9)))
 
 (define (selection-batcher-squad-cg-map sb)
   (define cgs (selection-batcher-control-groups sb))
@@ -218,13 +221,30 @@
                #:when (pair? (vector-ref cgs (cdr p))))
     (values (car p) (cdr p))))
 
-(define (selection-batcher-bind-group! sb idx tags #:append? [append? #t])
-  (when (and (exact-integer? idx) (<= 0 idx 9))
+(define (selection-batcher-bind-group! sb idx tags
+                                       #:append? [append? #t]
+                                       #:steal-from-cgs [steal-from-cgs '()])
+  (when (and (exact-integer? idx) (<= 0 idx 9)) ; physics: SC2 control groups 0..9
     (define cgs (selection-batcher-control-groups sb))
+    (define clean-tags (canonical-sorted-tags tags))
+    (define steal-slots
+      (cond
+        [(list? steal-from-cgs) steal-from-cgs]
+        [(generic-set? steal-from-cgs) (set->list steal-from-cgs)]
+        [else '()]))
+    (when (and (pair? steal-slots) (pair? clean-tags))
+      (define steal-set (list->seteqv clean-tags))
+      (for ([other-idx (in-list steal-slots)]
+            #:when (and (exact-integer? other-idx)
+                        (<= 0 other-idx 9) ; physics: SC2 control groups 0..9
+                        (not (= other-idx idx))))
+        (vector-set! cgs other-idx
+                     (filter (lambda (t) (not (set-member? steal-set t)))
+                             (vector-ref cgs other-idx)))))
     (define merged
       (if append?
-          (canonical-sorted-tags (append (vector-ref cgs idx) tags))
-          (canonical-sorted-tags tags)))
+          (canonical-sorted-tags (append (vector-ref cgs idx) clean-tags))
+          clean-tags))
     (vector-set! cgs idx merged)))
 
 (define (selection-batcher-group-contains-all? sb idx-list tags)
@@ -267,11 +287,32 @@
     [(and (fp-entry? r) (hash? (fp-entry-unit r))) (fp-entry-unit r)]
     [else #f]))
 
+(define (normalize-exclude-tag-set raw)
+  (cond
+    [(not raw) #f]
+    [(generic-set? raw) raw]
+    [(list? raw)
+     (for/seteqv ([t (in-list raw)]
+                  #:when (and (exact-integer? t) (> t 0))) ; physics: positive unit tag
+       t)]
+    [(hash? raw) raw]
+    [else #f]))
+
+(define (tag-excluded-from-cg1-sweep? excl t)
+  (cond
+    [(not excl) #f]
+    [(generic-set? excl) (set-member? excl t)]
+    [(hash? excl) (and (hash-ref excl t #f) #t)]
+    [else #f]))
+
 ;; Prunes dead units and binds new ally structures/units ONLY when they lie inside
 ;; the currently fixated 24x18 camera viewport (never globally sweeping off-screen!).
-(define (selection-batcher-sync-onscreen-groups! sb fp cam-x cam-y fixation-ready?)
+(define (selection-batcher-sync-onscreen-groups!
+         sb fp cam-x cam-y fixation-ready?
+         #:auto-sweep-cg1-exclude-tags [auto-sweep-cg1-exclude-tags #f])
   (when (frame-perception? fp)
     (define cgs (selection-batcher-control-groups sb))
+    (define excl-cg1 (normalize-exclude-tag-set auto-sweep-cg1-exclude-tags))
     ;; 1. Prune dead tags whenever live ally-by-tag map is populated
     (define by-tag (frame-perception-ally-by-tag fp))
     (when (and (hash? by-tag) (> (hash-count by-tag) 0))
@@ -320,23 +361,34 @@
               (selection-batcher-bind-group! sb slot (list t) #:append? #t)))))
       ;; CG 8: Tech & upgrade buildings
       (bind-entries! (frame-perception-ally-tech-bldgs fp) 8)
-      ;; CG 1: On-screen combat units boxed into main army if unassigned to CG 2/3
+      ;; CG 1: On-screen combat units boxed into main army unless in CG 0/2/3/9 or excluded
+      (when (and excl-cg1 (pair? (vector-ref cgs 1)))
+        (vector-set! cgs 1
+                     (filter (lambda (t)
+                               (define-values (ux uy ok?) (lookup-unit-xy-in-fp fp t))
+                               (not (and ok?
+                                         (tag-excluded-from-cg1-sweep? excl-cg1 t)
+                                         (in-fairplay-viewport? cam-x cam-y ux uy))))
+                             (vector-ref cgs 1))))
       (when (list? (frame-perception-ally-combat-units fp))
-        (define cg23
-          (list->seteqv (append (vector-ref cgs 2) (vector-ref cgs 3) (vector-ref cgs 0))))
+        (define cg-non-main
+          (list->seteqv (append (vector-ref cgs 0) ; governor-param: CG 0 harass-prong-b / reinforce-staging
+                                (vector-ref cgs 2) ; governor-param: CG 2 harass-prong-a
+                                (vector-ref cgs 3) ; governor-param: CG 3 home-defense
+                                (vector-ref cgs 9)))) ; governor-param: CG 9 detectors / scouts
         (define new-main
           (for/fold ([acc '()]) ([e (in-list (frame-perception-ally-combat-units fp))])
             (define t (rec-tag e))
             (define-values (ex ey ok?) (rec-xy e))
-            (if (and (> t 0) ok?
-                     (not (set-member? cg23 t))
+            (if (and (> t 0) ok? ; physics: positive unit tag
+                     (not (set-member? cg-non-main t))
+                     (not (tag-excluded-from-cg1-sweep? excl-cg1 t))
                      (in-fairplay-viewport? cam-x cam-y ex ey))
                 (cons t acc)
                 acc)))
         (when (pair? new-main)
           (selection-batcher-bind-group! sb 1 new-main #:append? #t)))
-      ;; CG 9: On-screen spellcasters & mobile detectors
-      (bind-entries! (frame-perception-ally-spellcasters fp) 9)
+      ;; CG 9: On-screen mobile detectors only (combat spellcasters belong to combat CGs 0..3)
       (bind-entries! (frame-perception-ally-detectors fp) 9))))
 
 (define (prune-budget-windows! sb frame)
@@ -690,6 +742,15 @@
     (sort intents < #:key intent-cmd-priority))
   (define claimed-tags (mutable-seteqv))
   (define claimed-rally-tags (mutable-seteqv))
+  (define claimed-post-build-gather-tags (mutable-seteqv))
+  (define build-prio-by-tag (make-hasheqv))
+  (for ([bi (in-list sorted-intents)]
+        #:when (and (not (intent-cmd-queue? bi))
+                    (build-placement-ability? (intent-cmd-ability-id bi))))
+    (define bp (intent-cmd-priority bi))
+    (for ([bt (in-list (intent-cmd-unit-tags bi))])
+      (unless (hash-has-key? build-prio-by-tag bt)
+        (hash-set! build-prio-by-tag bt bp))))
   (define archon-tags '())
   (define archon-prio 2)
   (define archon-queue? #f)
@@ -700,20 +761,37 @@
 
   (for ([it (in-list sorted-intents)])
     (define ab-id (intent-cmd-ability-id it))
-    ;; Structure rally updates (3690 RALLY_WORKERS / 3673 RALLY_UNITS) are orthogonal to
-    ;; structure production/morph/cast queues in SC2 (e.g. CC selected: press S + right-click patch).
+    ;; Structure rally updates (3690 RALLY_WORKERS / 3673 RALLY_UNITS) and same-tick
+    ;; post-build shift-queued HARVEST_GATHER (3666) do not collide with primary tag claims.
+    (define post-build-queued-gather?
+      (and (intent-cmd-queue? it)
+           (harvest-gather-ability? ab-id)
+           (ormap (lambda (t) (hash-has-key? build-prio-by-tag t))
+                  (intent-cmd-unit-tags it))))
     (define active-claim-set
-      (if (memv ab-id '(195 196 197 198 3673 3674 3690))
-          claimed-rally-tags
-          claimed-tags))
+      (cond
+        [(memv ab-id '(195 196 197 198 3673 3674 3690)) claimed-rally-tags]
+        [post-build-queued-gather? claimed-post-build-gather-tags]
+        [else claimed-tags]))
     (define fresh-tags
       (for/list ([t (in-list (canonical-sorted-tags (intent-cmd-unit-tags it)))]
-                 #:when (not (set-member? active-claim-set t)))
+                 #:when (if post-build-queued-gather?
+                            (and (hash-has-key? build-prio-by-tag t)
+                                 (not (set-member? active-claim-set t)))
+                            (not (set-member? active-claim-set t))))
         (set-add! active-claim-set t)
         t))
     (when (pair? fresh-tags)
+      (define eff-prio
+        (if post-build-queued-gather?
+            (apply max (intent-cmd-priority it)
+                   (for/list ([t (in-list fresh-tags)])
+                     (hash-ref build-prio-by-tag t 0))) ; physics: 0 highest priority sentinel
+            (intent-cmd-priority it)))
       (define it*
-        (struct-copy intent-cmd it [unit-tags fresh-tags]))
+        (struct-copy intent-cmd it
+                     [priority eff-prio]
+                     [unit-tags fresh-tags]))
       (cond
         ;; 1. Archon morph (1766): collect distinct Templar tags for exact 2-tag pairing
         [(= ab-id ARCHON-MORPH-ABILITY-ID)
@@ -1155,14 +1233,15 @@
                   (and (eq? tk 'point)
                        (not (build-placement-ability? ab-id))
                        (pt-cmd-redundant-by-unit-euclid? sb fp tags ab-id tx ty frame dedup-loops))
-                  (batch-already-executing-in-fp?
-                   fp
-                   tags
-                   ab-id
-                   tk
-                   tx
-                   ty
-                   (fairplay-unit-cmd-target-unit-tag cmd))))
+                  (and (not (fairplay-unit-cmd-queue? cmd))
+                       (batch-already-executing-in-fp?
+                        fp
+                        tags
+                        ab-id
+                        tk
+                        tx
+                        ty
+                        (fairplay-unit-cmd-target-unit-tag cmd)))))
          (set-selection-batcher-redundant-noop-suppressed!
           sb (add1 (selection-batcher-redundant-noop-suppressed sb)))
          acc]
@@ -1206,9 +1285,12 @@
             (define cb (cdr b))
             (define sa? (or (standalone-straggler-cmd? ca) (small-8plus-combat-cmd? ca)))
             (define sb? (or (standalone-straggler-cmd? cb) (small-8plus-combat-cmd? cb)))
+            (define qa? (fairplay-unit-cmd-queue? ca))
+            (define qb? (fairplay-unit-cmd-queue? cb))
             (cond
               [(not (eq? sa? sb?)) (not sa?)]
               [(not (= pa pb)) (< pa pb)]
+              [(not (eq? qa? qb?)) (not qa?)]
               [(not (eq? (equal? (fairplay-unit-cmd-unit-tags ca) cur-sel)
                          (equal? (fairplay-unit-cmd-unit-tags cb) cur-sel)))
                (equal? (fairplay-unit-cmd-unit-tags ca) cur-sel)]
@@ -1310,10 +1392,9 @@
            (for ([t (in-list tags)])
              (define-values (ux uy uok?) (lookup-unit-xy-in-fp fp t))
              (hash-set! unit-pt-ht t (vector frame canon-ab ctx cty ux uy uok?))))
-         ;; Record worker move/build/smart/gather timestamps for decel & drill-stack guards
+         ;; Record worker move/hold/smart timestamps for FP-2 decel-skip guard (BUILD_* exempt)
          (when (or (= ab-id 1) ; physics: AbilityId.SMART = 1
-                   (move-or-hold-ability? ab-id)
-                   (build-placement-ability? ab-id))
+                   (move-or-hold-ability? ab-id))
            (for ([t (in-list tags)])
              (hash-set! worker-mb-ht t frame)))
          (when (harvest-gather-ability? ab-id)

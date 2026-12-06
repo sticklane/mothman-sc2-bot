@@ -2601,9 +2601,33 @@
     [_ #""]))
 
 (define SC2-TOTAL-WIRE-ACTION-DROP-COUNT (box 0))
+(define SC2-LAST-WIRE-STEP-LOOP (box 0))
 
 (define (get-total-wire-action-drop-count)
   (unbox SC2-TOTAL-WIRE-ACTION-DROP-COUNT))
+
+(define (log-wire-action-drop! act)
+  (define f (unbox SC2-LAST-WIRE-STEP-LOOP))
+  (cond
+    [(sc2-raw-unit-command? act)
+     (define tp (sc2-raw-unit-command-target-pos act))
+     (define tu (sc2-raw-unit-command-target-unit-tag act))
+     (define utags (sc2-raw-unit-command-unit-tags act))
+     (fprintf (current-error-port)
+              "[WIRE_DROP] f=~a ab=~s mode=~a tgt_tag=~s tags_len=~a\n"
+              f
+              (sc2-raw-unit-command-ability-id act)
+              (cond [tp 'point] [(and (exact-integer? tu) (> tu 0)) 'unit] [else 'none])
+              tu
+              (if (list? utags) (length utags) -1))]
+    [(sc2-ui-control-group? act)
+     (fprintf (current-error-port)
+              "[WIRE_DROP] f=~a kind=ui-control-group act=~s idx=~s\n"
+              f
+              (sc2-ui-control-group-action act)
+              (sc2-ui-control-group-control-group-index act))]
+    [else
+     (fprintf (current-error-port) "[WIRE_DROP] f=~a packet=~s\n" f act)]))
 
 (define (legacy-wire-action->typed-sc2-action act)
   (cond
@@ -2656,6 +2680,7 @@
        [else
         (set-box! SC2-TOTAL-WIRE-ACTION-DROP-COUNT
                   (add1 (unbox SC2-TOTAL-WIRE-ACTION-DROP-COUNT)))
+        (log-wire-action-drop! act)
         #""])]
     [else
      (define typed-act (legacy-wire-action->typed-sc2-action act))
@@ -2666,7 +2691,8 @@
         (unless (or (eq? act #f)
                     (and (bytes? act) (zero? (bytes-length act))))
           (set-box! SC2-TOTAL-WIRE-ACTION-DROP-COUNT
-                    (add1 (unbox SC2-TOTAL-WIRE-ACTION-DROP-COUNT))))
+                    (add1 (unbox SC2-TOTAL-WIRE-ACTION-DROP-COUNT)))
+          (log-wire-action-drop! act))
         #""])]))
 
 (define (make-request-action actions #:id [req-id #f])
@@ -11493,7 +11519,8 @@
   (set-box! SC2-LAST-BOT-ACTION-REJECTS '())
   (set-box! SC2-TOTAL-BOT-ACTION-REJECT-COUNT 0)
   (hash-clear! SC2-TOTAL-BOT-ACTION-REJECT-BY-KEY)
-  (set-box! SC2-TOTAL-WIRE-ACTION-DROP-COUNT 0))
+  (set-box! SC2-TOTAL-WIRE-ACTION-DROP-COUNT 0)
+  (set-box! SC2-LAST-WIRE-STEP-LOOP 0))
 
 (define (translate-bot-actions->sc2-raw-commands raw-actions obs
                                                  #:used-creep-tumors [used-tumors #f]
@@ -21142,55 +21169,91 @@
                (>= (attention-feedback-frame fb) 0))
           (attention-feedback-frame fb)]
          [else (max 0 (unbox SC2-WARPGATE-LAST-LOOP))]))
+     (set-box! SC2-LAST-WIRE-STEP-LOOP step-loop)
      (define raw-cam-list
        (if (fairplay-camera-move? cam)
-           (let* ([rx (exact->inexact (fairplay-camera-move-cam-x cam))]
-                  [ry (exact->inexact (fairplay-camera-move-cam-y cam))]
-                  [cx (if bvec (max (vector-ref bvec 0) (min (vector-ref bvec 1) rx)) rx)]
-                  [cy (if bvec (max (vector-ref bvec 2) (min (vector-ref bvec 3) ry)) ry)])
-             (list (sc2-raw-camera-move cx cy (exact->inexact (or (fairplay-camera-move-z cam) 0.0)))))
+           (let ([rx (fairplay-camera-move-cam-x cam)]
+                 [ry (fairplay-camera-move-cam-y cam)]
+                 [rz (or (fairplay-camera-move-z cam) 0.0)])
+             (if (and (real? rx) (rational? rx)
+                      (real? ry) (rational? ry)
+                      (real? rz) (rational? rz))
+                 (let* ([fx (exact->inexact rx)]
+                        [fy (exact->inexact ry)]
+                        [fz (exact->inexact rz)]
+                        [cx (max SC2-WORLD-COORD-MIN
+                                 (min SC2-WORLD-COORD-MAX
+                                      (if bvec (max (vector-ref bvec 0) (min (vector-ref bvec 1) fx)) fx)))]
+                        [cy (max SC2-WORLD-COORD-MIN
+                                 (min SC2-WORLD-COORD-MAX
+                                      (if bvec (max (vector-ref bvec 2) (min (vector-ref bvec 3) fy)) fy)))])
+                   (if (make-wire-camera-move cx cy fz)
+                       (list (sc2-raw-camera-move cx cy fz))
+                       '()))
+                 '()))
            '()))
      (define raw-unit-list
        (for/fold ([acc '()] #:result (reverse acc))
-                 ([uc (in-list ucmds)])
+                 ([uc (in-list (if (list? ucmds) ucmds '()))])
          (cond
+           [(and (sc2-ui-control-group? uc)
+                 (> (bytes-length (encode-action-ui-control-group uc)) 0))
+            (cons uc acc)]
            [(not (fairplay-unit-cmd? uc)) acc]
            [else
-            (define tags
-              (filter (lambda (t) (and (exact-integer? t) (> t 0)))
-                      (fairplay-unit-cmd-unit-tags uc)))
+            (define raw-tags (fairplay-unit-cmd-unit-tags uc))
+            (define ne-tags
+              (and (list? raw-tags)
+                   (filter-non-empty-unit-tags (filter exact-integer? raw-tags))))
+            (define ab-id (fairplay-unit-cmd-ability-id uc))
+            (define tkind (fairplay-unit-cmd-target-kind uc))
+            (define q? (and (fairplay-unit-cmd-queue? uc) #t))
+            (define-values (mode-ok? has-pt? px py tu)
+              (cond
+                [(eq? tkind 'point)
+                 (define rx (fairplay-unit-cmd-target-x uc))
+                 (define ry (fairplay-unit-cmd-target-y uc))
+                 (if (and (real? rx) (rational? rx) (real? ry) (rational? ry) (exact-integer? ab-id))
+                     (let* ([cpt (clamp-sc2-point2d-to-bounds
+                                  (sc2-point2d (exact->inexact rx) (exact->inexact ry)) ab-id bvec)]
+                            [cx (max SC2-WORLD-COORD-MIN (min SC2-WORLD-COORD-MAX (sc2-point2d-x cpt)))]
+                            [cy (max SC2-WORLD-COORD-MIN (min SC2-WORLD-COORD-MAX (sc2-point2d-y cpt)))])
+                       (values #t #t cx cy 0))
+                     (values #f #f 0.0 0.0 0))]
+                [(eq? tkind 'unit)
+                 (define ut (fairplay-unit-cmd-target-unit-tag uc))
+                 (if (and (exact-integer? ut) (> ut 0) (<= ut SC2-MAX-UINT64))
+                     (values #t #f 0.0 0.0 ut)
+                     (values #f #f 0.0 0.0 0))]
+                [(eq? tkind 'none)
+                 (values #t #f 0.0 0.0 0)]
+                [else (values #f #f 0.0 0.0 0)]))
+            (define clean-tags (and ne-tags (non-empty-unit-tags->list ne-tags)))
+            (define typed-cmd
+              (and mode-ok? clean-tags (exact-integer? ab-id)
+                   (validate-legacy-wire-command ab-id has-pt? px py tu clean-tags q?)))
             (cond
-              [(null? tags) acc]
+              [(not typed-cmd) acc]
               [else
-               (define ab-id (fairplay-unit-cmd-ability-id uc))
-               (define tkind (fairplay-unit-cmd-target-kind uc))
-               (define q? (and (fairplay-unit-cmd-queue? uc) #t))
                (when (memv ab-id SC2-WARP-IN-ABILITY-IDS)
                  (define base-cd (warpgate-ability-base-cd-loops ab-id))
                  (set-box! SC2-WARPGATE-LAST-LOOP step-loop)
                  (set-box! SC2-WARPGATE-PREV-LIVE-READY
-                           (max 0 (- (unbox SC2-WARPGATE-PREV-LIVE-READY) (length tags))))
-                 (for ([wtag (in-list tags)])
+                           (max 0 (- (unbox SC2-WARPGATE-PREV-LIVE-READY) (length clean-tags))))
+                 (for ([wtag (in-list clean-tags)])
                    (define cd-loops
                      (if (set-member? SC2-WARPGATE-CHRONO-TAGS wtag)
                          (inexact->exact (round (* base-cd 2/3))) ; physics: +50% Chronoboost rate = 2/3 cooldown duration
                          base-cd))
                    (hash-set! SC2-WARPGATE-WARP-START-LOOP wtag step-loop)
                    (hash-set! SC2-WARPGATE-COOLDOWN-UNTIL wtag (+ step-loop cd-loops))))
-               (define tp
-                 (if (eq? tkind 'point)
-                     (clamp-sc2-point2d-to-bounds
-                      (sc2-point2d (exact->inexact (or (fairplay-unit-cmd-target-x uc) 0.0))
-                                   (exact->inexact (or (fairplay-unit-cmd-target-y uc) 0.0)))
-                      ab-id
-                      bvec)
-                     #f))
-               (define tu
-                 (if (eq? tkind 'unit)
-                     (let ([ut (fairplay-unit-cmd-target-unit-tag uc)])
-                       (if (and (exact-integer? ut) (> ut 0)) ut 0))
-                     0))
-               (cons (sc2-raw-unit-command ab-id tp tu tags q?) acc)])])))
+               (define eff-ab-id
+                 (cond [(WireCmdNone? typed-cmd) (NoTargetAbility-id (WireCmdNone-ability typed-cmd))]
+                       [(WireCmdPoint? typed-cmd) (PointTargetAbility-id (WireCmdPoint-ability typed-cmd))]
+                       [(WireCmdUnit? typed-cmd) (UnitTargetAbility-id (WireCmdUnit-ability typed-cmd))]
+                       [else ab-id]))
+               (cons (sc2-raw-unit-command eff-ab-id (if has-pt? (sc2-point2d px py) #f) tu clean-tags q?)
+                     acc)])])))
      (append raw-cam-list raw-unit-list)]))
 
 (define SC2-COALESCABLE-ABILITIES

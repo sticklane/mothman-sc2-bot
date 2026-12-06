@@ -1729,6 +1729,8 @@
      (define v-army-bases
        (+ 260.0
           (* 580.0 (/ raw-ab-val (+ raw-ab-val 2100.0))))) ; physics: smooth [260..840] stealth/fog exposure value
+     (define obs-active-cloak? (>= cloak-risk 0.90)) ; physics: >= 0.90 posterior confirms active enemy cloak/burrow units
+     (define obs-max-cap (if obs-active-cloak? 3.0 2.0)) ; physics: <= 2 Observers standard, <= 3 vs active cloak
      (define fog-role-unsat
        (if (eq? det-sym 'observer)
            (max 0.0 (- 1.0 (* 0.50 have-det))) ; physics: main + flank non-stealth vision roles saturate at 2 Observers
@@ -1736,12 +1738,13 @@
      (define p-fog
        (cond
          [imm-danger? 0.0] ; physics: active rush/raid defense spends gas on fighters unless real cloak risk exists
+         [(and (eq? det-sym 'observer) (>= have-det obs-max-cap)) 0.0] ; physics: hard cap Observer fleet at <= 2 (<= 3 vs active cloak)
          [(eq? race 'Terran)
           (* 0.25 (clamp-fl (/ (- sup-used 70.0) 50.0) 0.0 1.0))] ; physics: Orbital Scans cover routine Terran fog vision
          [else
           (* 0.50 fog-role-unsat (clamp-fl (/ (- sup-used 46.0) 22.0) 0.0 1.0))])) ; physics: >= 68 supply reaches 0.50 vision value up to 2 Observers
      (define eff-cloak-for-robo
-       (if (and (eq? det-sym 'observer) (< cloak-risk CC-DETECTOR-URGENT-THRESH) (>= have-det 2.0)) ; physics: >= 2 Observers satisfy unverified fog/low-cloak
+       (if (and (eq? det-sym 'observer) (>= have-det obs-max-cap)) ; physics: >= 2 Observers (or >= 3 vs active cloak) saturates detection
            0.0
            cloak-risk))
      (define p-cloak-or-fog (max eff-cloak-for-robo p-fog))
@@ -2423,7 +2426,21 @@
                         (ht-fl enemy-dist 'carrier 0.0)
                         (ht-fl enemy-dist 'battlecruiser 0.0)
                         (ht-fl enemy-dist 'brood-lord 0.0))
-                     2.0))))
+                     2.0))
+            (and (eq? race 'Zerg)
+                 (not (eq? enemy-race 'Zerg))
+                 (memq raw-act-sym '(lurker-den ultralisk-cavern))
+                 (> (ledger-open-slot-count ledger 'evolution-chamber) 0) ; physics: >= 1 idle Evolution Chamber waiting for +2
+                 (> (count-equivalent-structures rdy 'lair) 0)
+                 (>= r-bases 3) ; pro-data: >= 3 bases Zerg starts +2 on idle Evolution Chamber before 150G Lurker Den
+                 (< air-share 0.35) ; physics: < 35% enemy air share
+                 (< (resource-ledger-avail-gas ledger) 375) ; physics: 375G = 225G Lair +2 upgrade + 150G Lurker Den
+                 (or (and (memq 'zerg-melee-weapons-1 r-upgs)
+                          (not (memq 'zerg-melee-weapons-2 r-upgs))
+                          (not (memq 'zerg-melee-weapons-2 p-upgs)))
+                     (and (memq 'zerg-ground-armor-1 r-upgs)
+                          (not (memq 'zerg-ground-armor-2 r-upgs))
+                          (not (memq 'zerg-ground-armor-2 p-upgs)))))))
       (define act-sym
         (if defer-ftl-reaper-cc?
             #f
@@ -2660,15 +2677,29 @@
            (try-promote-tech! 'starport-techlab 'T1-core 'urgent-aa-starport-techlab))
          (try-promote-tech! 'fusion-core 'T1-core 'urgent-aa-fusion-core))]))
 
+  ;; Unlock Zerg T1.5 Spawning-Pool tech ('roach-warren / 'baneling-nest) at workers >= 19
+  ;; even before 32w or under defend-rush once Spawning Pool is ready!
+  (when (and (eq? race 'Zerg)
+             handoff-active?
+             (not (eq? posture 'defend-worker-rush))
+             (> (count-equivalent-structures rdy 'spawning-pool) 0)
+             (>= workers 19) ; pro-data: >= 19w unlocks T1.5 Spawning-Pool Roach Warren / Baneling Nest
+             (or (not early-inner-breach?)
+                 (>= (resource-ledger-avail-min ledger) 150))) ; physics: >= 150M funds Roach Warren without starving inner defense
+    (when (> (+ (ht-fl comp-mix 'roach 0.0) (ht-fl comp-mix 'ravager 0.0)) 0.10) ; governor-param: > 0.10 Roach/Ravager share
+      (try-promote-tech! 'roach-warren 'T1-core 'overdue-core-t2))
+    (when (> (ht-fl comp-mix 'baneling 0.0) 0.08) ; governor-param: > 0.08 Baneling share unlocks Baneling Nest
+      (try-promote-tech! 'baneling-nest 'T1-core 'overdue-core-t2)))
+
   (when (and handoff-active?
              (or (not imminent-home-danger?) mature-econ-tech-override?)
              (>= r-bases 2))
     (case race
       [(Zerg)
-       (when (and (>= workers 32) ; pro-data: >= 32w unlocks Roach Warren at T1-core
+       (when (and (>= workers 19) ; pro-data: >= 19w unlocks Roach Warren at T1-core
                   (> (+ (ht-fl comp-mix 'roach 0.0) (ht-fl comp-mix 'ravager 0.0)) 0.10)) ; governor-param: > 0.10 Roach/Ravager share
          (try-promote-tech! 'roach-warren 'T1-core 'overdue-core-t2))
-       (when (and (>= workers 32) ; pro-data: >= 32w unlocks Baneling Nest vs Chargelot/Marine waves
+       (when (and (>= workers 19) ; pro-data: >= 19w unlocks Baneling Nest vs Chargelot/Marine waves
                   (> (ht-fl comp-mix 'baneling 0.0) 0.08)) ; governor-param: > 0.08 Baneling share unlocks Baneling Nest
          (try-promote-tech! 'baneling-nest 'T1-core 'overdue-core-t2))
        (define want-spire?
@@ -2718,21 +2749,37 @@
   ;; (`#5175580`: stops at 1..2 Observers in 1-front games and scales naturally to 4+ in 4-front split-map stealth!)
   (define det-sym (race-detector-sym race))
   (define have-det (count-equivalent-units units det-sym))
-  (define prev-det-rec (hash-ref *detector-loss-cooldown-table* st (cons 0 0)))
-  (define prev-det-cnt (car prev-det-rec))
-  (define prev-loss-frame (cdr prev-det-rec))
+  (define prev-det-rec (hash-ref *detector-loss-cooldown-table* st (vector 0 0 0)))
+  (define prev-det-cnt (if (vector? prev-det-rec) (vector-ref prev-det-rec 0) (car prev-det-rec)))
+  (define prev-loss-frame0 (if (vector? prev-det-rec) (vector-ref prev-det-rec 1) (cdr prev-det-rec)))
+  (define prev-cum-losses0 (if (vector? prev-det-rec) (vector-ref prev-det-rec 2) 0))
+  (define prev-loss-frame (if (< frame prev-loss-frame0) 0 prev-loss-frame0))
+  (define prev-cum-losses (if (< frame prev-loss-frame0) 0 prev-cum-losses0))
+  (define step-det-losses (max 0 (- prev-det-cnt have-det)))
   (define last-loss-frame
-    (if (< have-det prev-det-cnt) frame prev-loss-frame))
-  (hash-set! *detector-loss-cooldown-table* st (cons have-det last-loss-frame))
+    (if (> step-det-losses 0) frame prev-loss-frame))
+  (define cum-det-losses (+ prev-cum-losses step-det-losses))
+  (hash-set! *detector-loss-cooldown-table* st (vector have-det last-loss-frame cum-det-losses))
+  (define produced-det (ht-int (macro-step-input-produced-unit-counts input) det-sym 0))
+  (define total-det-deaths (max cum-det-losses (max 0 (- produced-det have-det))))
   (define active-cloaked-enemy-seen?
     (or (and ts (> (threat-summary-cloak-unit-cnt ts) 0))
         (and (frame-perception? fp)
              (pair? (frame-perception-enemy-cloaked-or-burrowed fp)))))
-  (define in-det-rebuild-cooldown?
-    (and (> last-loss-frame 0)
+  (define obs-live-cap
+    (if (or active-cloaked-enemy-seen? (>= cloak-risk 0.90)) 3 2)) ; physics: <= 2 Observers standard, <= 3 vs active cloak
+  (define in-obs-multi-death-backoff?
+    (and (eq? det-sym 'observer)
+         (>= total-det-deaths 2) ; physics: >= 2 Observer deaths triggers 448f (20.0s) rebuild backoff
+         (> last-loss-frame 0)
          (<= last-loss-frame frame)
-         (< (- frame last-loss-frame) CC-DETECTOR-REBUILD-CD-FRAMES)
-         (not active-cloaked-enemy-seen?)))
+         (< (- frame last-loss-frame) 448))) ; governor-param: 448f (20.0s) Observer multi-death rebuild backoff
+  (define in-det-rebuild-cooldown?
+    (or in-obs-multi-death-backoff?
+        (and (> last-loss-frame 0)
+             (<= last-loss-frame frame)
+             (< (- frame last-loss-frame) CC-DETECTOR-REBUILD-CD-FRAMES)
+             (not active-cloaked-enemy-seen?))))
   (define det-net-val0
     (compute-marginal-detector-net-value input
                                          #:n-det have-det
@@ -2759,14 +2806,16 @@
        (define dslot (resolve-producer-slot-for-node ledger det-sym))
        (let loop-det ([cur-n have-det])
          (define cur-nv
-           (compute-marginal-detector-net-value input
-                                                #:n-det cur-n
-                                                #:cloak-risk cloak-risk
-                                                #:comp-mix comp-mix
-                                                #:enemy-dist enemy-dist
-                                                #:ledger ledger
-                                                #:we-plan we-plan
-                                                #:imminent-home-danger? imminent-home-danger?))
+           (if (and (eq? det-sym 'observer) (>= cur-n obs-live-cap))
+               -1000.0 ; physics: hard cap Observer fleet at <= 2 (<= 3 vs active cloak)
+               (compute-marginal-detector-net-value input
+                                                    #:n-det cur-n
+                                                    #:cloak-risk cloak-risk
+                                                    #:comp-mix comp-mix
+                                                    #:enemy-dist enemy-dist
+                                                    #:ledger ledger
+                                                    #:we-plan we-plan
+                                                    #:imminent-home-danger? imminent-home-danger?)))
          (when (> cur-nv 0.0)
            (define dreq
              (ledger-request det-sym
@@ -2784,6 +2833,9 @@
            (cond
              [(ledger-try-commit! ledger dreq)
               (when (and (>= cloak-risk CC-DETECTOR-URGENT-THRESH)
+                         (or (not (eq? det-sym 'observer))
+                             (and (< (add1 cur-n) obs-live-cap)
+                                  (< total-det-deaths 2))) ; physics: never batch multiple Observers after 2+ deaths
                          (> (ledger-open-slot-count ledger dslot) 0))
                 (loop-det (add1 cur-n)))]
              [(and (= cur-n have-det) (>= cloak-risk CC-DETECTOR-CLOAK-LO))
@@ -3263,19 +3315,32 @@
            (and (>= r-bases 3)
                 (>= workers (if (>= existing-mid-t3 1) 62 52))))] ; pro-data: 1st T3 at 52w, 2nd T3 branch at 62w
       [(or req-aa? (>= cloak-risk CC-DETECTOR-CLOAK-LO)) #t]
+      [(memq tsym '(roach-warren baneling-nest))
+       (and (> (count-equivalent-structures rdy 'spawning-pool) 0)
+            (>= workers 19))] ; pro-data: >= 19w unlocks T1.5 Spawning-Pool buildings (Roach Warren / Baneling Nest)
       [else
        (and (>= r-bases 2)
             (or (>= workers 33) ; pro-data: >= 2 bases & >= 33w unlocks T2 tech chain
                 (and (>= g-tech CC-GOAL-TECH-UNLOCK-FLOOR) (>= workers t2-min-workers))))]))
 
   (define CORE-T2-CHAIN-SYMS
-    '(lair hydralisk-den spire baneling-nest evolution-chamber
+    '(lair roach-warren hydralisk-den spire baneling-nest evolution-chamber
       robotics-facility twilight-council stargate forge
       factory starport engineering-bay barracks-techlab barracks-reactor))
 
+  (define zerg-t15-pool-tech-override?
+    (and (eq? race 'Zerg)
+         (not (eq? posture 'defend-worker-rush))
+         (> (count-equivalent-structures rdy 'spawning-pool) 0)
+         (>= workers 19) ; pro-data: >= 19w T1.5 Spawning-Pool tech unlock even under pressure
+         (or (not early-inner-breach?)
+             (>= (resource-ledger-avail-min ledger) 150)))) ; physics: >= 150M funds Roach Warren without starving inner defense
+
   (when (and handoff-active?
-             (or (not imminent-home-danger?) mature-econ-tech-override?))
-    (when (and handoff (pair? (bo-handoff-spec-tech-chain handoff)) (>= r-bases 2))
+             (or (not imminent-home-danger?) mature-econ-tech-override? zerg-t15-pool-tech-override?))
+    (when (and handoff
+               (pair? (bo-handoff-spec-tech-chain handoff))
+               (or (>= r-bases 2) zerg-t15-pool-tech-override?))
       (define GND-ONLY-TECH-CHAIN-SYMS
         '(baneling-nest lurker-den roach-warren ultralisk-cavern robotics-bay dark-shrine))
       (define next-tech
@@ -3303,12 +3368,21 @@
       (unless (tech-prereqs-ready? u rdy units r-upgs)
         (define is-t3?
           (memq u '(ultralisk brood-lord viper lurker battlecruiser thor ghost carrier tempest colossus high-templar archon disruptor)))
+        (define missing-pool-bldg?
+          (let-values ([(act-s _m) (resolve-prereq-chain u rdy tot units r-upgs p-upgs)])
+            (and act-s (memq act-s '(roach-warren baneling-nest)) #t)))
         (define econ-allows?
           (and (not (and is-t3? unfulfilled-ready-splash-tech?))
+               (or (not imminent-home-danger?)
+                   mature-econ-tech-override?
+                   (and zerg-t15-pool-tech-override? missing-pool-bldg?))
                (or (not imminent-home-danger?)
                    (let-values ([(act-s _m) (resolve-prereq-chain u rdy tot units r-upgs p-upgs)])
                      (and act-s (memq act-s CORE-PRESSURE-SAFE-TECH-SYMS))))
                (or (and req-aa? (sc2-unit-can-attack-air? (if (eq? u 'viking-fighter) 'viking u)))
+                   (and missing-pool-bldg?
+                        (> (count-equivalent-structures rdy 'spawning-pool) 0)
+                        (>= workers 19)) ; pro-data: >= 19w unlocks Roach Warren / Baneling Nest buildings
                    (and capital-or-heavy-air-active?
                         (memq u '(raven viper high-templar archon))
                         (>= r-bases 3)
@@ -3564,21 +3638,30 @@
         (/ (* enemy-reaper-cnt-main (exact->inexact (max 25 (enemy-combat-unit-value 'reaper)))) enemy-tot-val)
         0.0))
   (define FOUNDATIONAL-COMBAT-UPGS
-    (append
-     '(stimpack combat-shield concussive-shells warp-gate-research charge blink metabolic-boost
-       zergling-attackspeed
-       psi-storm extended-thermal-lance centrifical-hooks grooved-spines muscular-augments adaptive-talons)
-     (if (>= reaper-share-main 0.20) '(glial-reconstitution) '()))) ; physics: fast Roach speed urgent vs >=20% Reaper share
+    '(stimpack combat-shield concussive-shells warp-gate-research charge blink metabolic-boost
+      zergling-attackspeed glial-reconstitution
+      psi-storm extended-thermal-lance centrifical-hooks grooved-spines muscular-augments adaptive-talons))
   (define best-foundational-upg-roi
     (for/fold ([best -1000.0]) ([up (in-list FOUNDATIONAL-COMBAT-UPGS)])
       (define u-roi (ht-fl upg-roi-ht up -1000.0))
-      (if (and (> u-roi best) (tech-prereqs-ready? up rdy units r-upgs))
+      (define skip-peaceful-prehandoff-glial?
+        (and (eq? up 'glial-reconstitution)
+             (not handoff-active?)
+             (not imminent-home-danger?)
+             (not (eq? posture 'defend-rush))
+             (< reaper-share-main 0.20))) ; physics: let peaceful Zerg finish BO steps before pre-handoff Glial
+      (if (and (not skip-peaceful-prehandoff-glial?)
+               (> u-roi best)
+               (tech-prereqs-ready? up rdy units r-upgs))
           u-roi
           best)))
   (define foundational-pressure-ready?
     (and (not contested-inner-breach?)
          (> best-foundational-upg-roi 20.0) ; physics: > 20.0 net ROI on ready-bay combat capability unlock
-         (>= workers 32) ; pro-data: >= 32w 2-base worker backbone sustains T1-core combat upgrade
+         (or (>= workers 32) ; pro-data: >= 32w 2-base worker backbone sustains T1-core combat upgrade
+             (and (eq? race 'Zerg)
+                  (>= workers 19) ; pro-data: >= 19w Zerg Roach/Speedling defense researches Glial on gas float
+                  (>= (resource-ledger-avail-gas ledger) 150))) ; physics: >= 150G surplus gas funds 100G Glial/Hooks
          (>= ally-sup 8.0))) ; physics: >= 8.0 standing army supply active
 
   (when (and (or handoff-active?
@@ -3727,14 +3810,15 @@
             (and zerg-peaceful-6m-guard?
                  (not (eq? up 'metabolic-boost))
                  (< workers 49) ; pro-data: < 49w peaceful 3-base Zerg prioritizes Drone quota before T2 unit upgrades
-                 (< (count-equivalent-units units 'baneling) 4) ; physics: >= 4 live Banelings override peaceful Drone guard
+                 (or (eq? up 'glial-reconstitution)
+                     (< (count-equivalent-units units 'baneling) 4)) ; physics: >= 4 Banelings only override guard for Hooks/+1
                  (< (resource-ledger-avail-min ledger) 350))) ; physics: >= 350M surplus funds both T2 upgrade and Drone wave
           (define upg-tier
             (if (and (not zerg-peaceful-drone-ramp-guard?)
                      (or (not imminent-home-danger?)
                          mature-econ-upg-override?
                          (and foundational-combat-upg? foundational-pressure-ready?))
-                     (or (and foundational-combat-upg? (> u-roi 20.0)) ; physics: high-ROI Stimpack/Shield/Charge/Storm/Hooks promotes to T1-core
+                     (or (and foundational-combat-upg? (> u-roi 20.0)) ; physics: high-ROI Stimpack/Shield/Charge/Storm/Hooks/Glial promotes to T1-core
                          (and (memq up PRIMARY-SCALING-UPGRADES)
                               (or (> u-roi (if (and zerg-peaceful-6m-guard? (< workers 49)) 40.0 0.0)) ; pro-data: < 49w peaceful Zerg 6m Drone guard
                                   (>= g-upgrades CC-GOAL-UPG-CORE-FLOOR))
@@ -3743,7 +3827,12 @@
                                        (> zerg-open-evo-slots 0)
                                        (>= r-bases 3) ; pro-data: >= 3 bases with live Banelings & open Evo promotes +1/+2 to T1-core
                                        (not (eq? enemy-race 'Zerg)) ; pro-data: ZvT/ZvP Ling-Bane starts +1/+2 ahead of Hooks (ZvZ prioritizes Roach speed/mass)
-                                       (>= (count-equivalent-units units 'baneling) 4) ; physics: >= 4 live Banelings matches line 3710 Hooks guard
+                                       (or (>= (count-equivalent-units units 'baneling) 4) ; physics: >= 4 live Banelings matches line 3710 Hooks guard
+                                           (and (or (not zerg-peaceful-6m-guard?) (>= workers 49)) ; pro-data: >= 49w peaceful Zerg 6m Drone guard
+                                                (> (count-equivalent-structures rdy 'baneling-nest) 0)
+                                                (or (memq 'centrifical-hooks r-upgs)
+                                                    (memq 'zerg-melee-weapons-1 r-upgs)
+                                                    (memq 'zerg-ground-armor-1 r-upgs))))
                                        (>= workers 38)))))) ; pro-data: >= 38w 3-base Zerg +1/+2 floor
                 'T1-core
                 base-upg-tier))
@@ -3832,7 +3921,9 @@
                                       (count-equivalent-structures rdy 'evolution-chamber))
                                    (not (memq 'zerg-ground-armor-1 r-upgs))
                                    (not (memq 'zerg-ground-armor-1 p-upgs))) ; physics: 2nd Evo building (<25s ETA) reserves 150G for +1 Armor
-                              (and zerg-active-ground-war?
+                              (and (or zerg-active-ground-war?
+                                       (and (not (eq? enemy-race 'Zerg))
+                                            (>= r-bases 3) (< air-share 0.35))) ; pro-data: 3-base ZvT/ZvP vs ground pre-banks 225G for +2
                                    (> (count-equivalent-structures rdy 'lair) 0)
                                    (or (memq 'zerg-melee-weapons-1 p-upgs)
                                        (memq 'zerg-ground-armor-1 p-upgs))
@@ -3855,7 +3946,10 @@
                                    (not (memq 'zerg-melee-weapons-1 p-upgs))
                                    (not (memq 'zerg-missile-weapons-1 r-upgs))
                                    (not (memq 'zerg-missile-weapons-1 p-upgs)))
-                              (and zerg-active-ground-war?
+                              (and (or zerg-active-ground-war?
+                                       (and (eq? enemy-race 'Terran)
+                                            (>= t-bases 3) ; pro-data: >= 3 total bases ZvT starts +1 Armor on Evo #2 before Hooks
+                                            (< air-share 0.35))) ; physics: < 35% enemy air share
                                    (or (> zerg-open-evo-slots 0)
                                        (>= (count-equivalent-structures tot 'evolution-chamber) 2)) ; physics: 2nd Evo ready or <25s from completion
                                    (not (memq 'zerg-ground-armor-1 r-upgs))
@@ -3941,16 +4035,31 @@
                       1))
                   (define dual-upg-w
                     (cond
-                      [(and (eq? race 'Zerg) zerg-active-ground-war? (>= frame 7504)) 36] ; pro-data: >= 36w active Zerg post-5:35 sustains dual-Evo +2/+2
+                      [(and (eq? race 'Zerg)
+                            (or zerg-active-ground-war?
+                                (and (not zerg-peaceful-6m-opening?)
+                                     (not (eq? enemy-race 'Zerg))
+                                     (>= (count-equivalent-structures rdy 'evolution-chamber) 2))) ; physics: 2 ready Evos sustain dual +1/+2 escrow in ZvT/ZvP
+                            (>= frame 7504)) ; pro-data: >= 5:35 (7504f) post-opening dual-Evo window
+                       36] ; pro-data: >= 36w active/dual-Evo Zerg post-5:35 sustains +2/+2
                       [(>= r-bases 3) 46] ; pro-data: >= 46w on 3+ bases unlocks +2 weapon escrow alongside expand/tech
                       [else 52])) ; pro-data: >= 52w on 2 bases preserves 3rd Nexus/CC before dual upgrade escrow
                   (define max-upg-resvs (if (>= workers dual-upg-w) 2 1)) ; pro-data: <= 1 upgrade escrow early; <= 2 on dual upgrade bays
-                  (define max-tot-resvs (if (>= workers dual-upg-w) 3 1)) ; governor-param: <= 1 total escrow early; <= 3 on mature economy
+                  (define max-tot-resvs
+                    (if (and (not (eq? enemy-race 'Zerg))
+                             (not zerg-peaceful-6m-opening?)
+                             (> zerg-open-evo-slots 0)
+                             (memq up PRIMARY-SCALING-UPGRADES)
+                             (>= workers 36)) ; pro-data: >= 36w open ZvT/ZvP Evo slot
+                        4 ; governor-param: <= 4 total escrows keeps idle Evolution Chamber funded alongside Hive/T3 tech
+                        (if (>= workers dual-upg-w) 3 1))) ; governor-param: <= 1 total escrow early; <= 3 on mature economy
                   (when (and (not (slot-has-active-reservation? ledger uslot))
                              (< existing-upg-resvs max-upg-resvs)
                              (<= (length (resource-ledger-reservations ledger)) max-tot-resvs)
                              (not (and (eq? race 'Zerg)
-                                       (not foundational-combat-upg?)
+                                       (or (not foundational-combat-upg?)
+                                           (and (eq? up 'glial-reconstitution)
+                                                (< (ht-int units 'roach 0) 4))) ; physics: < 4 live Roaches feeds Larvae before 2nd upgrade mineral lock
                                        (not (and (memq up PRIMARY-SCALING-UPGRADES)
                                                  (or (>= r-bases 3) ; pro-data: >= 3 bases protects +1/+2/+3 Evo escrow
                                                      (>= (count-equivalent-structures rdy 'evolution-chamber) 2)) ; physics: 2 ready Evos protect parallel +1/+2 escrow
@@ -4500,8 +4609,14 @@
                    (count-equivalent-units units 'viking-fighter)
                    (count-equivalent-units units 'thor))
                 0))) ; physics: 0 standing Terran AA allows emergency Marine/Viking on TechLab
+      (define allow-starport-combat-on-tl?
+        (and (eq? slot 'starport-techlab)
+             (memq u '(liberator viking-fighter medivac))
+             (or (>= (count-equivalent-units units 'raven) 1) ; physics: >= 1 Raven detector already active
+                 (< cloak-risk 0.50)))) ; physics: < 0.50 cloak posterior allows Starport combat units on TechLab
       (define filler-on-demanded-techlab?
         (and (not allow-early-hellion-vs-reapers?)
+             (not allow-starport-combat-on-tl?)
              (not zero-aa-crisis-override?)
              tl-demand-info
              (not (memq slot (sc2-tech-node-prereqs node)))
@@ -4547,18 +4662,28 @@
       (define enemy-swarm-cnt
         (for/fold ([sc 0.0]) ([(e ec) (in-hash enemy-dist)])
           (if (<= (unit-stat-fl e 'radius 0.625) 0.55) (+ sc ec) sc)))
+      (define enemy-light-or-bio-cnt
+        (for/fold ([lc 0.0]) ([(e ec) (in-hash enemy-dist)])
+          (if (memq e '(zergling marine zealot adept reaper hellion hydralisk baneling sentry high-templar dark-templar ghost))
+              (+ lc ec)
+              lc)))
       (define caster-max-cnt
         (case u
           [(viper)        4] ; physics: energy-caster support saturation (non-utility spellcasters)
           [(infestor)     4] ; physics: energy-caster support saturation
           [(high-templar) 8] ; physics: standing High Templars merge excess into Archons
+          [(warp-prism)   2] ; physics: main + flank Phasing warp-in roles saturate at 2 Warp Prisms
           [else           999]))
       (define bane-cap-slots
         (cond
           [(eq? u 'baneling)
-           (max 0 (min (quotient open-cnt 2) ; physics: retain >= 50% standing Zergling wrap screen
-                       (- (if (>= enemy-swarm-cnt 18.0) 32 14) ; physics: cap kamikaze Baneling count unless vs heavy swarm
-                          (count-equivalent-units units 'baneling))))]
+           (if (and imminent-home-danger?
+                    (>= enemy-tot-val 200.0) ; physics: >= 200 confirmed enemy army value
+                    (< enemy-light-or-bio-cnt 2.0)) ; physics: 0 Baneling morphs vs pure Armored push at home
+               0
+               (max 0 (min (quotient open-cnt 2) ; physics: retain >= 50% standing Zergling wrap screen
+                           (- (if (>= enemy-swarm-cnt 18.0) 32 14) ; physics: cap kamikaze Baneling count unless vs heavy swarm
+                              (count-equivalent-units units 'baneling)))))]
           [(< caster-max-cnt 999)
            (max 0 (min (quotient open-cnt units-per-cmd)
                        (- caster-max-cnt (count-equivalent-units units u))))]
@@ -4580,9 +4705,15 @@
         (define min-eta-sec
           (/ (exact->inexact min-shortfall)
              (max 4.0 (resource-ledger-m-rate-sec ledger))))
+        (define larva-rush-roach-res?
+          (and (eq? slot 'larva)
+               (>= avail-g 100) ; physics: >= 100G gas bank reserves 75M Roach ahead of 50M Zergling Zeno drain
+               (or imminent-home-danger?
+                   (eq? posture 'defend-rush)))) ; physics: active rush/danger locks Larva mineral headroom for Roaches
         (define req-gas-for-min-res
           (if (or first-splash-prio?
                   (>= u-gas 125) ; physics: >= 125G capital/splash unit (Colossus/Tank/HT/Thor) reserves minerals at 1x gas
+                  (and larva-rush-roach-res? (<= u-min 75)) ; physics: >= 100G reserves 75M Roach at 1x gas under rush
                   (and (memq slot '(robotics-facility barracks-techlab factory-techlab))
                        (or (>= u-gas 100) ; physics: >= 100G Robo/TechLab unit reserves minerals at 1x gas
                            (>= avail-g 150) ; physics: >= 150G bank feeds idle Robo/TechLab immediately
@@ -4600,6 +4731,7 @@
                (<= min-eta-sec CC-STEP6-MIN-RESERVE-SEC)
                (or (not imminent-home-danger?)
                    aa-u?
+                   (and (eq? slot 'larva) (>= avail-g 100)) ; physics: >= 100G gas bank reserves Larva Roach/Hydra under rush
                    (memq slot '(robotics-facility barracks-techlab factory-techlab))))) ; physics: keep Robo/TechLab defenders fed under rush
         (when eligible?
           (set! step6-zero-gas-min-floor (max step6-zero-gas-min-floor u-min)))
@@ -4640,8 +4772,10 @@
                           (>= (resource-ledger-avail-gas ledger) 100) ; physics: >= 100G gas bank waiting to fund gas units
                           (< (resource-ledger-avail-min ledger) 400)) ; physics: < 400M holds minerals from overbuilt 0G filler
                      (and zerg-gas-larva-ready?
-                          (>= (resource-ledger-avail-gas ledger) CC-STEP6-MIN-RESERVE-GAS)
-                          (< (resource-ledger-avail-min ledger) 200)))))) ; physics: < 200M holds minerals for Roach/Hydra/Corruptor
+                          (or (and (>= (resource-ledger-avail-gas ledger) 100) ; physics: >= 100G gas bank holds <75M for 75M/25G Roach
+                                   (< (resource-ledger-avail-min ledger) 75)) ; physics: 75M Roach mineral threshold
+                              (and (>= (resource-ledger-avail-gas ledger) CC-STEP6-MIN-RESERVE-GAS)
+                                   (< (resource-ledger-avail-min ledger) 200)))))))) ; physics: < 200M holds minerals for Roach/Hydra/Corruptor
       (define want-cmds
         (if overbuilt-zero-gas-zeno?
             0
@@ -4750,7 +4884,11 @@
         ;; when morph deficit > 0 and parent pool is empty (`#5175397` affordable batch clamp + HT gas reserve)!
         [(and (> def-sup 0.5)
               (or (not (eq? u 'baneling))
-                  (< (count-equivalent-units units 'zergling) 12)) ; physics: < 12 Zerglings seeds bounded Baneling morph pool
+                  (and (< (count-equivalent-units units 'zergling) 12) ; physics: < 12 Zerglings seeds bounded Baneling morph pool
+                       (not (and zerg-gas-larva-ready?
+                                 (> (+ (ht-fl comp-mix 'roach 0.0) (ht-fl comp-mix 'ravager 0.0)) 0.20) ; governor-param: >20% Roach+Ravager share
+                                 (< (resource-ledger-avail-min ledger) 75) ; physics: < 75M holds minerals for 75M/25G Roach
+                                 (>= (resource-ledger-avail-gas ledger) 100))))) ; physics: >= 100G gas bank prioritizes Roach over 50M Ling
               mp)
            (define mp-node (lookup-sc2-tech-node mp))
            (when (and mp-node (tech-prereqs-ready? mp rdy units r-upgs))
@@ -4850,8 +4988,17 @@
       (+ (count-equivalent-structures rdy 'warp-gate)
          (count-equivalent-structures rdy 'gateway)))
     (define wp-node (lookup-sc2-tech-node 'warp-prism))
-    (when (and wp-node (>= core-protoss-anchors 2) (>= n-wg-tot 4) (memq 'warp-gate-research r-upgs))
-      (define n-prism (exact->inexact (count-equivalent-units units 'warp-prism)))
+    (define same-step-prisms
+      (for/sum ([rq (in-list (ledger-committed-requests ledger))]
+                #:when (eq? (ledger-request-id rq) 'warp-prism))
+        (ledger-request-count rq)))
+    (define n-prism
+      (exact->inexact (+ (count-equivalent-units units 'warp-prism) same-step-prisms)))
+    (when (and wp-node
+               (< n-prism 2.0) ; physics: cap live + queued Warp Prisms strictly below 2.0 (<= 2 max)
+               (>= core-protoss-anchors 2)
+               (>= n-wg-tot 4)
+               (memq 'warp-gate-research r-upgs))
       (define g-harass
         (if (goal-activations? goals)
             (max (goal-activations-push goals) (goal-activations-sweep goals))

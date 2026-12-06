@@ -13,6 +13,11 @@
          "../lib/sc2-game-constants.rkt"
          "../lib/sc2-placement.rkt"
          "../lib/sc2-protobuf-ws.rkt"
+         (only-in "../lib/sc2-typed-commands.rkt"
+                  validate-legacy-wire-command
+                  WireCmdPoint?
+                  WireCmdPoint-actors
+                  non-empty-unit-tags->list)
          "../lib/fairplay/fairplay-types.rkt"
          "../lib/opponent-world-model.rkt"
          "../builds/evaluator.rkt"
@@ -1527,5 +1532,157 @@
   (assert-true! "w30-rt-cheese-bleed-drops-viability-below-0.22" (< (rt-cheese-opening-viability rt-ch) 0.22))
   (assert-eq! "w30-rt-cheese-bleed-pivots-to-fallback" (rt-cheese-phase rt-ch) 'fallback)
   (assert-eq! "w30-nil-attrition-zero-diff" (hash-ref (owm-bilateral-attrition #f) 'net-resources-lost-diff) 0))
+
+;; -----------------------------------------------------------------------------
+;; 11. Wave 34: Safe RoachWarren Tuck, Matchup Walling, Scout Unblock & Pre-Commit Wire Sanitization
+;; -----------------------------------------------------------------------------
+(printf "[11/11] Verifying safe RoachWarren tuck, Protoss/Terran/Zerg walling, scout unblock & zero silent wire drops...\n")
+(let ()
+  (define w 128)
+  (define h 128)
+  (define (in-main-plat? x y) (and (<= 16 x 45) (<= 18 y 50)))
+  (define (in-main-ramp? x y) (and (<= 46 x 47) (<= 31 y 34)))
+  (define (in-nat-area? x y) (and (<= 48 x 73) (<= 18 y 50)))
+  (define (in-nat-choke? x y) (and (<= 74 x 76) (<= 29 y 36)))
+  (define (in-outer? x y) (and (> x 76) (< x 120) (>= y 12) (< y 120)))
+  (define (walk? x y) (or (in-main-plat? x y) (in-main-ramp? x y) (in-nat-area? x y) (in-nat-choke? x y) (in-outer? x y)))
+  (define (build? x y) (and (walk? x y) (not (in-main-ramp? x y))))
+  (define (mk-w34-grids [creep-fn #f])
+    (hash 'width w 'height h
+          'pathing-ref (lambda (x y) (if (walk? x y) 1 0))
+          'placement-ref (lambda (x y) (if (build? x y) 1 0))
+          'height-ref (lambda (x y) (cond [(in-main-plat? x y) 144] [(in-main-ramp? x y) 136] [else 128]))
+          'creep-ref creep-fn))
+  (define mps (list (hasheq 'id 901 'x 24.5 'y 30.5) (hasheq 'id 902 'x 24.5 'y 32.5) (hasheq 'id 903 'x 24.5 'y 34.5)))
+  (define (e-gap x1 y1 hw1 hh1 x2 y2 hw2 hh2)
+    (sqrt (+ (sqr (max 0.0 (- (abs (- x1 x2)) (+ hw1 hw2))))
+             (sqr (max 0.0 (- (abs (- y1 y2)) (+ hh1 hh2)))))))
+
+  ;; 11a. Zerg RoachWarren stays tucked in Main mineral pocket even when Natural & choke have full creep;
+  ;;      ZvP EvolutionChamber defaults to safe crept base ring unless 'natural-wall (<= 0.5t gap when walling)
+  (define full-creep-grids (mk-w34-grids (lambda (_x _y) 1)))
+  (define z-two-base
+    (list (hasheq 'id 1 'type 'hatchery 'x 32.5 'y 32.5 'build-progress 1.0)
+          (hasheq 'id 2 'type 'hatchery 'x 64.5 'y 32.5 'build-progress 1.0)))
+  (for ([pdir (in-list '(auto natural-wall))])
+    (define-values (rwx rwy)
+      (solve-pro-simcity-layout-placement
+       'roach-warren 'Zerg 32.5 32.5 64.5 32.5
+       #:enemy-x 108.5 #:enemy-y 32.5 #:ally-bldgs z-two-base #:mineral-patches mps
+       #:map-grids full-creep-grids #:enemy-race 'Zerg #:placement-dir pdir))
+    (assert-true! (format "w34-roach-warren-main-tuck-~a" pdir)
+                  (and (real? rwx) (real? rwy) (< (pt-dist2d rwx rwy 32.5 32.5) 12.0))))
+  (define-values (zvp-evo-safe-x zvp-evo-safe-y)
+    (solve-pro-simcity-layout-placement
+     'evolution-chamber 'Zerg 32.5 32.5 64.5 32.5
+     #:enemy-x 108.5 #:enemy-y 32.5 #:ally-bldgs z-two-base #:mineral-patches mps
+     #:map-grids full-creep-grids #:enemy-race 'Protoss #:placement-dir 'auto))
+  (assert-true! "w34-zvp-evo-auto-avoids-natural-choke-wall"
+                (< (pt-dist2d zvp-evo-safe-x zvp-evo-safe-y 32.5 32.5) 12.0))
+  (define-values (zvp-w1x zvp-w1y)
+    (solve-pro-simcity-layout-placement
+     'evolution-chamber 'Zerg 32.5 32.5 64.5 32.5
+     #:enemy-x 108.5 #:enemy-y 32.5 #:ally-bldgs z-two-base #:mineral-patches mps
+     #:map-grids full-creep-grids #:enemy-race 'Protoss #:placement-dir 'natural-wall))
+  (define-values (zvp-w2x zvp-w2y)
+    (solve-pro-simcity-layout-placement
+     'evolution-chamber 'Zerg 32.5 32.5 64.5 32.5
+     #:enemy-x 108.5 #:enemy-y 32.5
+     #:ally-bldgs (append z-two-base (list (hasheq 'id 3 'type 'evolution-chamber 'x zvp-w1x 'y zvp-w1y 'build-progress 1.0)))
+     #:mineral-patches mps #:map-grids full-creep-grids #:enemy-race 'Protoss #:placement-dir 'natural-wall))
+  (assert-true! "w34-zvp-evo-explicit-natural-wall-at-choke-tight-gap"
+                (and (<= (pt-dist2d zvp-w1x zvp-w1y 64.5 32.5) 15.5)
+                     (<= (e-gap zvp-w1x zvp-w1y 1.5 1.5 zvp-w2x zvp-w2y 1.5 1.5) 0.50)))
+
+  ;; 11b. Protoss 'natural-wall (PvZ), PvP 'main-ramp wall, TvP natural Bunker/Depot wall & lone scout unblock
+  (define p-grids (mk-w34-grids #f))
+  (define pvz-bldgs (list (hasheq 'id 1 'type 'nexus 'x 32.5 'y 32.5 'build-progress 1.0)))
+  (for ([spec (in-list '((10 pylon) (11 gateway) (12 cybernetics-core) (13 shield-battery)))])
+    (define-values (px py)
+      (solve-pro-simcity-layout-placement
+       (second spec) 'Protoss 32.5 32.5 64.5 32.5
+       #:enemy-x 108.5 #:enemy-y 32.5 #:ally-bldgs pvz-bldgs #:mineral-patches mps
+       #:map-grids p-grids #:enemy-race 'Zerg #:placement-dir 'natural-wall))
+    (assert-true! (format "w34-pvz-natural-wall-~a" (second spec))
+                  (and (real? px) (real? py) (<= (pt-dist2d px py 64.5 32.5) 16.0)))
+    (set! pvz-bldgs (append pvz-bldgs (list (hasheq 'id (first spec) 'type (second spec) 'x px 'y py 'build-progress 1.0)))))
+  (define pvp-ramp-w (solve-protoss-matchup-wall 32.5 32.5 64.5 32.5 'Protoss #:map-grids p-grids #:enemy-x 108.5 #:enemy-y 32.5))
+  (define pvp-bldgs (list (hasheq 'id 1 'type 'nexus 'x 32.5 'y 32.5 'build-progress 1.0)))
+  (for ([spec (in-list '((20 pylon main) (21 gateway auto) (22 cybernetics-core auto)))])
+    (define-values (px py)
+      (solve-pro-simcity-layout-placement
+       (second spec) 'Protoss 32.5 32.5 64.5 32.5
+       #:enemy-x 108.5 #:enemy-y 32.5 #:ally-bldgs pvp-bldgs #:mineral-patches mps
+       #:map-grids p-grids #:enemy-race 'Protoss #:placement-dir (third spec)))
+    (set! pvp-bldgs (append pvp-bldgs (list (hasheq 'id (first spec) 'type (second spec) 'x px 'y py 'build-progress 1.0)))))
+  (assert-approx! "w34-pvp-gw1-uses-main-ramp-slot1"
+                  (pt-dist2d (hash-ref (third pvp-bldgs) 'x) (hash-ref (third pvp-bldgs) 'y)
+                             (car (hash-ref pvp-ramp-w 'slot-1)) (cdr (hash-ref pvp-ramp-w 'slot-1))) 0.0 0.05)
+  (assert-approx! "w34-pvp-cyb1-uses-main-ramp-slot2"
+                  (pt-dist2d (hash-ref (fourth pvp-bldgs) 'x) (hash-ref (fourth pvp-bldgs) 'y)
+                             (car (hash-ref pvp-ramp-w 'slot-2)) (cdr (hash-ref pvp-ramp-w 'slot-2))) 0.0 0.05)
+  ;; TvP natural Bunker + Depot wall once Natural CC is started/ready
+  (define tvp-rw (solve-terran-ramp-wall 32.5 32.5 64.5 32.5 #:map-grids p-grids))
+  (define tvp-bldgs
+    (list (hasheq 'id 1 'type 'command-center 'x 32.5 'y 32.5 'build-progress 1.0)
+          (hasheq 'id 2 'type 'supply-depot 'x (car (hash-ref tvp-rw 'depot-1)) 'y (cdr (hash-ref tvp-rw 'depot-1)) 'build-progress 1.0)
+          (hasheq 'id 3 'type 'supply-depot 'x (car (hash-ref tvp-rw 'depot-2)) 'y (cdr (hash-ref tvp-rw 'depot-2)) 'build-progress 1.0)
+          (hasheq 'id 4 'type 'barracks 'x (car (hash-ref tvp-rw 'barracks)) 'y (cdr (hash-ref tvp-rw 'barracks)) 'build-progress 1.0)
+          (hasheq 'id 5 'type 'command-center 'x 64.5 'y 32.5 'build-progress 0.25)))
+  (define-values (tvp-sdx tvp-sdy)
+    (solve-pro-simcity-layout-placement 'supply-depot 'Terran 32.5 32.5 64.5 32.5
+                                        #:enemy-x 108.5 #:enemy-y 32.5 #:ally-bldgs tvp-bldgs #:mineral-patches mps
+                                        #:map-grids p-grids #:enemy-race 'Protoss #:placement-dir 'auto))
+  (define-values (tvp-bkx tvp-bky)
+    (solve-pro-simcity-layout-placement 'bunker 'Terran 32.5 32.5 64.5 32.5
+                                        #:enemy-x 108.5 #:enemy-y 32.5 #:ally-bldgs tvp-bldgs #:mineral-patches mps
+                                        #:map-grids p-grids #:enemy-race 'Protoss #:placement-dir 'auto))
+  (assert-true! "w34-tvp-nat-depot-wall-once-nat-cc-started" (<= (pt-dist2d tvp-sdx tvp-sdy 64.5 32.5) 16.0))
+  (assert-true! "w34-tvp-nat-bunker-wall-once-nat-cc-started" (<= (pt-dist2d tvp-bkx tvp-bky 64.5 32.5) 16.0))
+
+  ;; 11c. Lone enemy scout worker unblock in select-uncamped-expansion-pad & pre-commit wire sanitization
+  (define main-ths (list (hasheq 'id 1 'type 'command-center 'x 32.5 'y 32.5)))
+  (define-values (ux-scout uy-scout)
+    (select-uncamped-expansion-pad (list '(84.5 . 52.5)) #t
+                                   #:base-x 32.5 #:base-y 32.5 #:nat-x 64.5 #:nat-y 32.5 #:third-x 84.5 #:third-y 52.5
+                                   #:townhalls main-ths #:frame 1800 #:live-obs? #t
+                                   #:enemy-units (list (hasheq 'id 91 'type 'probe 'x 64.5 'y 32.5)
+                                                       (hasheq 'id 92 'type 'overlord 'x 65.0 'y 33.0))))
+  (assert-approx! "w34-lone-scout-workers-do-not-block-natural" (pt-dist2d ux-scout uy-scout 64.5 32.5) 0.0 0.01)
+  (define-values (ux-bldg uy-bldg)
+    (select-uncamped-expansion-pad (list '(84.5 . 52.5)) #t
+                                   #:base-x 32.5 #:base-y 32.5 #:nat-x 64.5 #:nat-y 32.5 #:third-x 84.5 #:third-y 52.5
+                                   #:townhalls main-ths #:frame 1800 #:live-obs? #t
+                                   #:enemy-bldgs (list (hasheq 'id 93 'type 'pylon 'x 64.5 'y 32.5))))
+  (assert-approx! "w34-enemy-pylon-blocks-natural-to-third" (pt-dist2d ux-bldg uy-bldg 84.5 52.5) 0.0 0.01)
+
+  ;; Pre-commit wire command sanitization: mixed <= 0 tags stripped, invalid commands filtered BEFORE encode-sc2-action
+  (define san-cmd (validate-legacy-wire-command 23 #t 80.0 90.0 0 '(101 0 -5 102 101) #f))
+  (assert-true! "w34-validate-legacy-wire-command-strips-nonpositive-tags"
+                (and (WireCmdPoint? san-cmd)
+                     (equal? (non-empty-unit-tags->list (WireCmdPoint-actors san-cmd)) '(101 102))))
+  (reset-typed-command-gate-stats!)
+  (define fp-mixed
+    (fairplay-step-result
+     (fairplay-camera-move 64.0 32.0 0.0)
+     (list (fairplay-unit-cmd 23 'point 80.0 90.0 0 '(101 0 102) #f)      ;; valid after tag sanitization -> '(101 102)
+           (fairplay-unit-cmd 3666 'unit 0.0 0.0 0 '(201) #f)             ;; invalid (unit target tag = 0) -> filtered pre-wire!
+           (fairplay-unit-cmd 16 'point +nan.0 50.0 0 '(202) #f)          ;; invalid (NaN coord) -> filtered pre-wire!
+           (fairplay-unit-cmd 320 'point 40.0 40.0 0 '(203) #f))          ;; invalid (Refinery given point) -> filtered pre-wire!
+     (attention-feedback 320 64.0 32.0 24.0 18.0 #t 'main-army 16 120.0 100.0 20.0 4 (hasheqv))
+     (fairplay-telemetry 1 0 1 1 0 0 0 120.0 100.0 20.0)))
+  (define clean-raw (fairplay-step-result->sc2-raw-actions fp-mixed))
+  (assert-eq! "w34-precommit-keeps-cam-and-1-valid-unit-cmd" (length clean-raw) 2)
+  (assert-eq! "w34-precommit-sanitizes-batch-tags" (sc2-raw-unit-command-unit-tags (second clean-raw)) '(101 102))
+  (define req-bs (make-request-action clean-raw #:id 77))
+  (assert-true! "w34-precommit-request-action-nonempty" (> (bytes-length req-bs) 0))
+  (assert-eq! "w34-zero-silent-wire-drops-after-precommit" (get-total-wire-action-drop-count) 0)
+  (define err-out (open-output-string))
+  (parameterize ([current-error-port err-out])
+    (assert-eq! "w34-direct-malformed-encode-returns-empty"
+                (encode-sc2-action (sc2-raw-unit-command 320 (sc2-point2d 40.0 40.0) 0 '(203) #f)) #""))
+  (assert-eq! "w34-direct-malformed-increments-drop-count" (get-total-wire-action-drop-count) 1)
+  (assert-true! "w34-direct-malformed-logs-wire-drop-stderr"
+                (pair? (regexp-match #rx"\\[WIRE_DROP\\]" (get-output-string err-out)))))
 
 (printf "\nALL ~a WIRE SCHEMA & PLACEMENT CONTRACT CHECKS PASSED!\n" total-checks)

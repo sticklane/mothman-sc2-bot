@@ -93,7 +93,7 @@
 (define HARASS-MODE-MIN-DWELL-FRAMES 64)   ; governor-param: 2.86s minimum mode dwell eliminates 1..2s reversal thrashing
 (define MULTIPRONG-CORTEX-DRIVE-MIN 0.58)  ; governor-param: >=0.58 Cortex push/sweep unlocks multi-prong outer-base pressure
 (define MULTIPRONG-CORTEX-HOLD-MIN 0.48)   ; governor-param: 0.48 Schmitt hold floor preserves active multi-prong cohort
-(define MULTIPRONG-MIN-SUPPLY-USED 105)    ; pro-data: >=105 supply macro mid/late-game multi-prong threshold
+(define MULTIPRONG-MIN-SUPPLY-USED 64)     ; pro-data: >=64 supply midgame multi-prong drop/raider threshold
 (define MULTIPRONG-MAX-COHORT-SUPPLY 16.0) ; pro-data: <=16 supply bounded multi-prong raid/flank sub-cohort
 (define MULTIPRONG-MIN-COHORT-SUPPLY 6.0)  ; pro-data: >=6 supply minimum ground multi-prong cohort prevents trickle
 (define MULTIPRONG-ENEMY-ARMY-CLEAR-DIST 22.0) ; physics: >=22.0t separation from main enemy army centroid
@@ -107,6 +107,10 @@
 (define ATTRITION-BREAKER-MAX-RATIO 0.55)  ; governor-param: <0.55x rolling-60s trade ratio trips circuit-breaker
 (define ATTRITION-BREAKER-RELEASE-RATIO 1.35) ; governor-param: >=1.35x overwhelming trade ratio overrides circuit-breaker
 
+(define CHANGELING-SYMS
+  (hasheq 'changeling #t 'changeling-zealot #t 'changeling-marine #t
+          'changeling-marine-shield #t 'changeling-zergling #t 'changeling-zergling-wings #t))
+
 (define SQUAD-EXCLUDED-SYMS
   (hasheq 'larva #t 'egg #t 'cocoon #t 'overlord-cocoon #t 'baneling-cocoon #t
           'ravager-cocoon #t 'lurker-egg #t 'brood-lord-cocoon #t
@@ -116,8 +120,6 @@
           'disruptor-phased #t 'force-field #t 'kd8-charge #t
           'parasitic-bomb-dummy #t 'interceptor #t 'broodling #t
           'locust #t 'locust-flying #t 'auto-turret #t 'point-defense-drone #t
-          'changeling #t 'changeling-zealot #t 'changeling-marine #t
-          'changeling-marine-shield #t 'changeling-zergling #t 'changeling-zergling-wings #t
           'mule #t))
 
 (define DETECTOR-OR-SUPPORT-SYMS
@@ -215,6 +217,9 @@
    urgent-scout-xy)
   #:transparent)
 
+(define REGISTRY-SQUAD-IDS
+  (append CANONICAL-SQUAD-IDS '(recon-scout)))
+
 (define (make-fresh-squad-record id)
   (squad-record id 'regroup 0
                 SC2-DEFAULT-NATURAL-X SC2-DEFAULT-NATURAL-Y
@@ -223,7 +228,7 @@
 
 (define (make-squad-registry)
   (define sq-ht (make-hasheq))
-  (for ([id (in-list CANONICAL-SQUAD-IDS)])
+  (for ([id (in-list REGISTRY-SQUAD-IDS)])
     (hash-set! sq-ht id (make-fresh-squad-record id)))
   (squad-registry (make-hasheqv) (make-hasheqv) (make-hasheqv) sq-ht (make-hash)
                   -9999 (mutable-seteq) 0 -9999))
@@ -233,7 +238,7 @@
   (hash-clear! (squad-registry-tag-assigned-frame reg))
   (hash-clear! (squad-registry-tether-map reg))
   (hash-clear! (squad-registry-visited-sweep-pads reg))
-  (for ([id (in-list CANONICAL-SQUAD-IDS)])
+  (for ([id (in-list REGISTRY-SQUAD-IDS)])
     (hash-set! (squad-registry-squads reg) id (make-fresh-squad-record id)))
   (set-squad-registry-last-home-threat-frame! reg -9999)
   (set-clear! (squad-registry-seen-upgrades reg))
@@ -446,6 +451,15 @@
     [(list? raid) (filter exact-positive-integer? raid)]
     [else '()]))
 
+(define (entry-is-hallucination? ee)
+  (define u (fp-entry-unit ee))
+  (and (hash? u)
+       (eq? (hash-ref u 'hallucination? (hash-ref u 'is-hallucination #f)) #t)))
+
+(define (recon-only-entry? ee)
+  (or (entry-is-hallucination? ee)
+      (hash-ref CHANGELING-SYMS (fp-entry-sym ee) #f)))
+
 (define (collect-eligible-ally-entries fp leased-worker-set home-breach?
                                        #:release-queens-for-air-sweep? [release-queens-for-air-sweep? #f])
   (define seen (make-hasheqv))
@@ -464,15 +478,13 @@
     (define tag (fp-entry-tag ee))
     (when (and (> tag 0) (not (fp-entry-bldg? ee)) (not (hash-has-key? seen tag)))
       (define sym (fp-entry-sym ee))
-      (define u (fp-entry-unit ee))
       (define is-worker? (memq sym '(scv probe drone drone-burrowed)))
-      (define hallu?
-        (and (hash? u) (eq? (hash-ref u 'hallucination? (hash-ref u 'is-hallucination #f)) #t)))
+      (define hallu? (entry-is-hallucination? ee))
       (unless (or (hash-ref SQUAD-EXCLUDED-SYMS sym #f)
-                  hallu?
-                  (and is-worker? (not (hash-has-key? leased-worker-set tag))))
+                  (and is-worker? (or hallu? (not (hash-has-key? leased-worker-set tag)))))
         (define near-own-th?
           (and (eq? sym 'queen)
+               (not hallu?)
                (for/or ([th (in-list ths)])
                  (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) (rec-x th) (rec-y th))
                        10.0)))) ; physics: 10.0t Queen inject tether radius around Hatchery
@@ -487,6 +499,59 @@
               (hash-set! seen tag #t)
               (set! out (cons ee out)))))))
   (reverse out))
+
+(define (wall-bldg-half-size sym)
+  (case sym
+    [(nexus hatchery lair hive command-center orbital-command planetary-fortress) 2.5] ; physics: 5x5 TownHall half-width
+    [(pylon photon-cannon shield-battery spine-crawler spore-crawler supply-depot) 1.0] ; physics: 2x2 wall pylon/defense half-width
+    [(gateway warp-gate cybernetics-core forge twilight-council robotics-facility stargate
+      templar-archives dark-shrine evolution-chamber roach-warren baneling-nest
+      spawning-pool hydralisk-den lurker-den infestation-pit spire barracks factory) 1.5] ; physics: 3x3 wall tech/prod half-width
+    [else #f]))
+
+(define (find-narrow-choke-wall-door fp home-xy nat-xy enemy-x enemy-y)
+  (define ag (frame-perception-ally-all-grid fp))
+  (define av (spatial-grid-entries ag))
+  (define bldgs
+    (for/fold ([acc '()]) ([i (in-range (spatial-grid-count ag))])
+      (define ae (vector-ref av i))
+      (define hs (and (fp-entry-bldg? ae) (wall-bldg-half-size (fp-entry-sym ae))))
+      (define uh (fp-entry-unit ae))
+      (define prog (if (hash? uh) (to-fl (hash-ref uh 'build-progress 1.0) 1.0) 1.0))
+      (define bx (fp-entry-x ae))
+      (define by (fp-entry-y ae))
+      (if (and hs (fl>= prog 0.50) ; physics: >=50% solid wall footprint active on grid
+               (or (fl<= (dist2d bx by (car home-xy) (cdr home-xy)) 28.0) ; physics: 28.0t Main ramp/wall scan
+                   (fl<= (dist2d bx by (car nat-xy) (cdr nat-xy)) 24.0))) ; physics: 24.0t Natural choke wall scan
+          (cons (vector (fp-entry-tag ae) bx by hs (fl< hs 2.4)) acc)
+          acc)))
+  (for/fold ([best-xy #f] [best-d 1e9] #:result best-xy)
+            ([b1 (in-list bldgs)] [idx (in-naturals)])
+    (for/fold ([bxy best-xy] [bd best-d]) ([b2 (in-list (drop bldgs (+ idx 1)))])
+      (cond
+        [(not (or (vector-ref b1 4) (vector-ref b2 4))) (values bxy bd)]
+        [else
+         (define x1 (vector-ref b1 1)) (define y1 (vector-ref b1 2)) (define h1 (vector-ref b1 3))
+         (define x2 (vector-ref b2 1)) (define y2 (vector-ref b2 2)) (define h2 (vector-ref b2 3))
+         (define gx (flmax 0.0 (fl- (flabs (fl- x1 x2)) (fl+ h1 h2))))
+         (define gy (flmax 0.0 (fl- (flabs (fl- y1 y2)) (fl+ h1 h2))))
+         (define gap (flsqrt (fl+ (fl* gx gx) (fl* gy gy))))
+         (if (not (and (fl>= gap 1.0) (fl<= gap 2.2))) ; physics: 1.0..2.2t narrow single-unit choke door gap
+             (values bxy bd)
+             (let* ([dx (fl- x2 x1)] [dy (fl- y2 y1)]
+                    [d (flmax 0.01 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))]
+                    [ux (fl/ dx d)] [uy (fl/ dy d)]
+                    [mx (fl* 0.5 (fl+ (fl+ x1 (fl* h1 ux)) (fl- x2 (fl* h2 ux))))]
+                    [my (fl* 0.5 (fl+ (fl+ y1 (fl* h1 uy)) (fl- y2 (fl* h2 uy))))]
+                    [blocked? (for/or ([b3 (in-list bldgs)])
+                                (and (not (= (vector-ref b3 0) (vector-ref b1 0)))
+                                     (not (= (vector-ref b3 0) (vector-ref b2 0)))
+                                     (fl< (flabs (fl- mx (vector-ref b3 1))) (fl+ (vector-ref b3 3) 0.35))
+                                     (fl< (flabs (fl- my (vector-ref b3 2))) (fl+ (vector-ref b3 3) 0.35))))]
+                    [de (dist2d mx my enemy-x enemy-y)])
+               (if (and (not blocked?) (fl< de bd))
+                   (values (cons mx my) de)
+                   (values bxy bd))))]))))
 
 ;; -----------------------------------------------------------------------------
 ;; 5. Spatial Metrics, Anchors & Schmitt-Trigger Transitions
@@ -1642,15 +1707,28 @@
   (for ([ee (in-list eligible-entries)])
     (hash-set! alive-map (fp-entry-tag ee) ee))
 
-  ;; 1. Prune dead or released tags
+  ;; 1. Prune dead or released tags (preserving pre-morph squad owner across live Zerg cocoons)
+  (define v-sweep-ht (squad-registry-visited-sweep-pads reg))
+  (define cocoon-owners
+    (hash-ref! v-sweep-ht 'cocoon-owners (lambda () (make-hasheqv))))
+  (define raw-by-tag (frame-perception-ally-by-tag fp))
+  (for ([ct (in-list (hash-keys cocoon-owners))])
+    (unless (and (hash? raw-by-tag) (hash-has-key? raw-by-tag ct))
+      (hash-remove! cocoon-owners ct)))
   (for ([t (in-list (hash-keys (squad-registry-tag-owner reg)))])
     (unless (hash-has-key? alive-map t)
+      (define prev-s (hash-ref (squad-registry-tag-owner reg) t #f))
+      (define raw-u (and (hash? raw-by-tag) (hash-ref raw-by-tag t #f)))
+      (when (and prev-s raw-u
+                 (memq (rec-sym raw-u)
+                       '(queen queen-burrowed
+                         baneling-cocoon ravager-cocoon lurker-egg lurker-mp-egg brood-lord-cocoon)))
+        (hash-set! cocoon-owners t prev-s))
       (hash-remove! (squad-registry-tag-owner reg) t)
       (hash-remove! (squad-registry-tag-assigned-frame reg) t)
       (hash-remove! (squad-registry-tether-map reg) t)))
 
   ;; 2. Track fresh upgrade power-spike windows (30s = 672f timing push when major combat tech finishes)
-  (define v-sweep-ht (squad-registry-visited-sweep-pads reg))
   (define seen-upgs (squad-registry-seen-upgrades reg))
   (define prev-f (squad-registry-prev-step-frame reg))
   (for ([u (in-list ally-upgrades)] #:when (symbol? u))
@@ -1704,6 +1782,7 @@
       (define s (fp-entry-sym ee))
       (define sid0 (squad-registry-owner-of reg (fp-entry-tag ee)))
       (if (and (or (not sid0) (eq? sid0 'reinforce-staging))
+               (not (recon-only-entry? ee))
                (not (hash-ref DETECTOR-OR-SUPPORT-SYMS s #f))
                (not (hash-has-key? leased-set (fp-entry-tag ee))))
           (fl+ rs (flmax 0.5 (fp-entry-sup ee)))
@@ -1726,8 +1805,9 @@
            (define sid0 (squad-registry-owner-of reg (fp-entry-tag ee)))
            (define uh (fp-entry-unit ee))
            (if (and (hash? uh)
+                    (not (recon-only-entry? ee))
                     (not (hash-ref DETECTOR-OR-SUPPORT-SYMS s #f))
-                    (not (memq sid0 '(harass-prong-a harass-prong-b))))
+                    (not (memq sid0 '(harass-prong-a harass-prong-b recon-scout))))
                (cons (hash-set (hash-set uh 'x form-x) 'y form-y) acc)
                acc)))
        (define siege-ees
@@ -1778,12 +1858,13 @@
   (define has-non-harass-core?
     (for/or ([ee (in-list eligible-entries)])
       (define s (fp-entry-sym ee))
-      (and (not (hash-ref DETECTOR-OR-SUPPORT-SYMS s #f))
+      (and (not (recon-only-entry? ee))
+           (not (hash-ref DETECTOR-OR-SUPPORT-SYMS s #f))
            (not (hash-ref HARASS-CANDIDATE-SYMS s #f))
            (not (memq s '(scv probe drone medivac warp-prism warp-prism-phasing overlord-transport))))))
   (define total-harass-cand-cnt
     (for/sum ([ee (in-list eligible-entries)])
-      (if (hash-ref HARASS-CANDIDATE-SYMS (fp-entry-sym ee) #f) 1 0)))
+      (if (and (not (recon-only-entry? ee)) (hash-ref HARASS-CANDIDATE-SYMS (fp-entry-sym ee) #f)) 1 0)))
   (define cur-harass-sup 0.0)
   (for ([(t sid) (in-hash (squad-registry-tag-owner reg))])
     (when (or (eq? sid 'harass-prong-a) (eq? sid 'harass-prong-b))
@@ -1795,45 +1876,116 @@
       (define s (rec-sym he))
       (memq s '(dark-templar banshee lurker lurker-burrowed widow-mine-burrowed roach-burrowed observer))))
   (define assigned-home-det? #f)
+  (define keep-det-cnt (if (and home-breach? home-has-stealth-threat?) 2 1)) ; governor-param: keep #1 behind main-army (+1 home stealth)
+  (define (det-sort-key t)
+    (if (eq? (squad-registry-owner-of reg t) 'detectors-support) (- t 1000000000) t))
+  (define obs-tags-sorted
+    (sort (for/list ([ee (in-list eligible-entries)]
+                     #:when (and (not (recon-only-entry? ee))
+                                 (memq (fp-entry-sym ee) '(observer observer-siege-mode))))
+            (fp-entry-tag ee))
+          < #:key det-sort-key))
+  (define ovsr-tags-sorted
+    (sort (for/list ([ee (in-list eligible-entries)]
+                     #:when (and (not (recon-only-entry? ee))
+                                 (memq (fp-entry-sym ee) '(overseer overseer-siege-mode))))
+            (fp-entry-tag ee))
+          < #:key det-sort-key))
+  (define reaper-tags-sorted
+    (sort (for/list ([ee (in-list eligible-entries)]
+                     #:when (and (not (recon-only-entry? ee)) (eq? (fp-entry-sym ee) 'reaper)))
+            (fp-entry-tag ee))
+          <))
+  (define extra-recon-set (make-hasheqv))
+  (for ([t (in-list (if (> (length obs-tags-sorted) keep-det-cnt) (drop obs-tags-sorted keep-det-cnt) '()))])
+    (hash-set! extra-recon-set t #t))
+  (for ([t (in-list (if (> (length ovsr-tags-sorted) keep-det-cnt) (drop ovsr-tags-sorted keep-det-cnt) '()))])
+    (hash-set! extra-recon-set t #t))
+  (when (and (not skirmish-mode?) (not home-breach?)
+             (< frame 4032) ; pro-data: pre-3:00 (4032f) opening lone Reaper #1 recon sweep
+             (not has-non-harass-core?)
+             (= (length reaper-tags-sorted) 1))
+    (define rtag (car reaper-tags-sorted))
+    (define r-e (hash-ref alive-map rtag #f))
+    (when (and r-e (not (fp-active-enemy-combat-within? fp (fp-entry-x r-e) (fp-entry-y r-e) 14.0))) ; physics: 14t clear of enemy fight
+      (hash-set! extra-recon-set rtag #t)))
+  (define raid-tr-ht
+    (hash-ref! v-sweep-ht 'raid-transport-tags (lambda () (make-hasheqv))))
+  (for ([kt (in-list (hash-keys raid-tr-ht))])
+    (when (or (not (hash-has-key? alive-map kt)) last-stand-breach?)
+      (hash-remove! raid-tr-ht kt)))
 
   (for ([ee (in-list eligible-entries)])
     (define tag (fp-entry-tag ee))
     (define sym (fp-entry-sym ee))
     (define u-hash (fp-entry-unit ee))
     (define cur-sid (squad-registry-owner-of reg tag))
+    (define is-tr? (memq sym '(medivac warp-prism warp-prism-phasing overlord-transport)))
+    (when (and is-tr? (memq cur-sid '(harass-prong-a harass-prong-b)) (not last-stand-breach?))
+      (hash-set! raid-tr-ht tag cur-sid))
+    ;; Release Reaper #1 or Observer/Overseer #2+ out of 'recon-scout once window/threat changes
+    (when (and (eq? cur-sid 'recon-scout)
+               (not (recon-only-entry? ee))
+               (not (hash-has-key? extra-recon-set tag)))
+      (set! cur-sid #f))
     (cond
       ;; Leased workers strictly stay in 'home-defense
       [(hash-has-key? leased-set tag)
        (assign-tag! reg tag 'home-defense frame)]
+      ;; Hallucinations, Changelings, Observer/Overseer #2+, and pre-3:00 lone Reaper #1 -> 'recon-scout (CG 9)
+      [(or (recon-only-entry? ee)
+           (hash-has-key? extra-recon-set tag))
+       (assign-tag! reg tag 'recon-scout frame)]
+      ;; Persistent raid transports stay in 'harass-prong-a / b across loaded -> en-route -> phased/unloaded -> evac
+      [(and is-tr?
+            (not last-stand-breach?)
+            (or (hash-has-key? raid-tr-ht tag)
+                (hash-has-key? raid-set tag)
+                (and (macro-tactical-intent-harass-enabled? intent)
+                     (not home-breach?)
+                     (or (unit-has-cargo? u-hash)
+                         (and (not skirmish-mode?)
+                              (memq sym '(warp-prism warp-prism-phasing overlord-transport))
+                              (< (hash-count raid-tr-ht) 2) ; pro-data: <=2 dedicated raid transports
+                              (not (fp-active-enemy-combat-within? fp (fp-entry-x ee) (fp-entry-y ee) 20.0))))))) ; physics: 20t local combat pickup guard
+       (define target-prong
+         (if (eq? (or cur-sid (hash-ref raid-tr-ht tag #f)) 'harass-prong-b) 'harass-prong-b 'harass-prong-a))
+       (hash-set! raid-tr-ht tag target-prong)
+       (assign-tag! reg tag target-prong frame)]
       ;; Mobile detectors, Overlords & unarmed support escorts -> 'detectors-support
-      [(or (hash-ref DETECTOR-OR-SUPPORT-SYMS sym #f)
-           (and (memq sym '(medivac warp-prism warp-prism-phasing overlord-transport))
-                (or (not (unit-has-cargo? u-hash))
-                    (not (macro-tactical-intent-harass-enabled? intent)))
-                (not (eq? cur-sid 'harass-prong-a))
-                (not (eq? cur-sid 'harass-prong-b))))
+      [(or (hash-ref DETECTOR-OR-SUPPORT-SYMS sym #f) is-tr?)
        (define tether-target
          (if (and home-breach? home-has-stealth-threat? (not assigned-home-det?)
                   (not (eq? sym 'overlord)))
              (begin (set! assigned-home-det? #t) 'home-defense)
              'main-army))
        (assign-tag! reg tag 'detectors-support frame tether-target)]
-      ;; Maxout cycling raid or loaded drop transports -> 'harass-prong-a / b
+      ;; Maxout cycling raid -> 'harass-prong-a / b
       [(and (macro-tactical-intent-harass-enabled? intent)
             (not home-breach?)
-            (or (hash-has-key? raid-set tag)
-                (and (memq sym '(medivac warp-prism overlord-transport))
-                     (unit-has-cargo? u-hash))))
+            (hash-has-key? raid-set tag))
        (define target-prong
          (if (eq? cur-sid 'harass-prong-b) 'harass-prong-b 'harass-prong-a))
        (assign-tag! reg tag target-prong frame)]
-      ;; Newly spawned combat units (no current owner)
+      ;; Newly spawned or newly hatched combat units (no current owner)
       [(not cur-sid)
+       (define hatched-prev-sid (hash-ref cocoon-owners tag #f))
+       (when hatched-prev-sid (hash-remove! cocoon-owners tag))
+       (define near-raid-prong
+         (and (not skirmish-mode?)
+              (pair? base-pts)
+              (fl> (min-dist-to-own-bases (fp-entry-x ee) (fp-entry-y ee)) 32.0) ; physics: >32.0t forward drop/flank warp zone
+              (for/or ([(tr-t tr-sid) (in-hash raid-tr-ht)])
+                (define tr-e (hash-ref alive-map tr-t #f))
+                (and tr-e (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) (fp-entry-x tr-e) (fp-entry-y tr-e)) 12.0) ; physics: 12.0t drop/prism radius
+                     tr-sid))))
        (cond
+         [hatched-prev-sid
+          (assign-tag! reg tag hatched-prev-sid frame)]
          [skirmish-mode?
           (assign-tag! reg tag 'main-army frame)]
-         ;; Law 1: During outnumbered outer-base siege (<0.78x parity), pool fresh spawns in 'reinforce-staging
-         ;; at the rearward Main/Nat spine instead of streaming single-file into the siege!
+         [near-raid-prong
+          (assign-tag! reg tag near-raid-prong frame)]
          [outer-siege-regroup?
           (assign-tag! reg tag 'reinforce-staging frame)]
          [home-breach?
@@ -1920,10 +2072,12 @@
                         (dist2d (fp-entry-x ee) (fp-entry-y ee) hd-enemy-x hd-enemy-y)))
           (assign-tag! reg t 'main-army frame)))))
 
+  (define prev-door-tag (hash-ref v-sweep-ht 'choke-door-tag #f))
   (when (and (not home-breach?) (not home-recently-threatened?))
     (for ([ee (in-list (entries-for 'home-defense))])
       (define t (fp-entry-tag ee))
       (when (and (not (hash-has-key? leased-set t))
+                 (not (equal? t prev-door-tag))
                  (tenure-unlocked? reg t frame))
         (assign-tag! reg t 'main-army frame))))
 
@@ -1933,8 +2087,10 @@
     (compute-safe-staging-anchor fp base-pts SC2-DEFAULT-ENEMY-BASE-X SC2-DEFAULT-ENEMY-BASE-Y
                                  #:home-xy home-xy
                                  #:under-siege-xy active-siege-xy))
+  (define non-recon-eligible
+    (filter (lambda (ee) (not (recon-only-entry? ee))) eligible-entries))
   (define-values (all-cx0 all-cy0 _all-sup0 _all-sp0)
-    (entries-centroid-and-supply eligible-entries (car stage-anchor0) (cdr stage-anchor0)))
+    (entries-centroid-and-supply non-recon-eligible (car stage-anchor0) (cdr stage-anchor0)))
   (define obj-xy
     (resolve-primary-objective reg fp intent owm owm-ctx base-pts stage-anchor0 all-cx0 all-cy0 frame))
   (define stage-anchor
@@ -2146,7 +2302,7 @@
             (for/or ([pe (in-list (frame-perception-ally-prod-bldgs fp))])
               (define psym (if (fp-entry? pe) (fp-entry-sym pe) (rec-sym pe)))
               (memq psym '(factory starport robotics-facility stargate lair hive)))
-            (for/or ([ee (in-list eligible-entries)])
+            (for/or ([ee (in-list non-recon-eligible)])
               (memq (fp-entry-sym ee)
                     '(siege-tank siege-tank-sieged medivac viking liberator liberator-ag thor thor-ap
                       battlecruiser raven banshee cyclone
@@ -2225,7 +2381,82 @@
   (define nav-enemy-third-xy
     (if (>= (length sorted-enemy-ring-pads) 2)
         (cdadr sorted-enemy-ring-pads)
-        #f))
+        (let* ([dx (fl- (car home-xy) global-enemy-main-x)]
+               [dy (fl- (cdr home-xy) global-enemy-main-y)]
+               [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))]
+               [px (fl- 0.0 (fl/ dy d))]
+               [py (fl/ dx d)])
+          (cons (clamp-fl (fl+ global-enemy-main-x (fl* 28.0 px)) 16.0 184.0) ; physics: 28.0t lateral 3rd pad fallback
+                (clamp-fl (fl+ global-enemy-main-y (fl* 28.0 py)) 16.0 184.0)))))
+  (define nav-enemy-fourth-xy
+    (if (>= (length sorted-enemy-ring-pads) 3)
+        (cdaddr sorted-enemy-ring-pads)
+        (let* ([dx (fl- (car home-xy) global-enemy-main-x)]
+               [dy (fl- (cdr home-xy) global-enemy-main-y)]
+               [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))]
+               [px (fl- 0.0 (fl/ dy d))]
+               [py (fl/ dx d)])
+          (cons (clamp-fl (fl- global-enemy-main-x (fl* 28.0 px)) 16.0 184.0) ; physics: 28.0t opposite lateral 4th pad fallback
+                (clamp-fl (fl- global-enemy-main-y (fl* 28.0 py)) 16.0 184.0)))))
+  (define recon-ring-pts
+    (list (cons global-enemy-main-x global-enemy-main-y)
+          nav-enemy-nat-xy
+          nav-enemy-third-xy
+          nav-enemy-fourth-xy))
+  (for ([rp (in-list recon-ring-pts)])
+    (when (for/or ([ee (in-list eligible-entries)])
+            (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) (car rp) (cdr rp)) 9.0)) ; physics: 9.0t pad vision arrival
+      (hash-set! v-sweep-ht (cons 'recon-pad-f (pad-bucket-key (car rp) (cdr rp))) frame)))
+  (define recon-target-xy
+    (or (for/or ([rp (in-list recon-ring-pts)])
+          (define lf (hash-ref v-sweep-ht (cons 'recon-pad-f (pad-bucket-key (car rp) (cdr rp))) -9999))
+          (and (> (- frame lf) 1008) rp)) ; pro-data: >45.0s (1008f) stale enemy expansion ring pad
+        (argmin (lambda (rp)
+                  (hash-ref v-sweep-ht (cons 'recon-pad-f (pad-bucket-key (car rp) (cdr rp))) -9999))
+                recon-ring-pts)))
+  ;; Choke-door HOLD_POSITION guard on narrow (1.0..2.2t) Protoss/Zerg wall gap when main-army is not pushing out
+  (define main-pushing-out-now?
+    (let ([msq (hash-ref (squad-registry-squads reg) 'main-army)])
+      (and (pair? (entries-for 'main-army))
+           (eq? (squad-record-state msq) 'commit)
+           (not (point-in-own-territory? (squad-record-objective-x msq) (squad-record-objective-y msq)
+                                         base-pts global-enemy-main-x global-enemy-main-y)))))
+  (define raw-door-xy
+    (and (not skirmish-mode?)
+         (not last-stand-breach?)
+         (not main-pushing-out-now?)
+         (memq my-race '(Protoss protoss Zerg zerg))
+         (find-narrow-choke-wall-door fp home-xy nat-spine-xy global-enemy-main-x global-enemy-main-y)))
+  (define choke-door-tag
+    (if (not raw-door-xy)
+        (begin (hash-remove! v-sweep-ht 'choke-door-tag) #f)
+        (let* ([dx0 (car raw-door-xy)] [dy0 (cdr raw-door-xy)]
+               [door-rank (lambda (s)
+                            (if (memq my-race '(Protoss protoss))
+                                (case s [(zealot) 3] [(adept) 2] [(stalker) 1] [else 0])
+                                (case s [(queen) 2] [(roach) 1] [else 0])))]
+               [prev-e (and prev-door-tag (hash-ref alive-map prev-door-tag #f))]
+               [chosen-e
+                (if (and prev-e (> (door-rank (fp-entry-sym prev-e)) 0)
+                         (fl<= (dist2d (fp-entry-x prev-e) (fp-entry-y prev-e) dx0 dy0) 24.0)) ; physics: 24.0t sticky door leash
+                    prev-e
+                    (let ([cands (filter (lambda (ee)
+                                           (and (> (door-rank (fp-entry-sym ee)) 0)
+                                                (not (recon-only-entry? ee))
+                                                (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) dx0 dy0) 24.0)))
+                                         non-recon-eligible)])
+                      (and (pair? cands)
+                           (> (length non-recon-eligible) 1)
+                           (argmax (lambda (ee)
+                                     (fl- (fl* 100.0 (exact->inexact (door-rank (fp-entry-sym ee))))
+                                          (dist2d (fp-entry-x ee) (fp-entry-y ee) dx0 dy0)))
+                                   cands))))])
+          (if chosen-e
+              (let ([dt (fp-entry-tag chosen-e)])
+                (hash-set! v-sweep-ht 'choke-door-tag dt)
+                (assign-tag! reg dt 'home-defense frame)
+                dt)
+              (begin (hash-remove! v-sweep-ht 'choke-door-tag) #f)))))
   (define nav-owm-entropy
     (if owm
         (fl* 2.0 (owm-epistemic-fog-uncertainty owm #:fog-staleness fog-stale-fl)) ; governor-param: OWM epistemic tech entropy proxy
@@ -2241,6 +2472,8 @@
                      'enemy-nat-y (cdr nav-enemy-nat-xy)
                      'enemy-third-x (and nav-enemy-third-xy (car nav-enemy-third-xy))
                      'enemy-third-y (and nav-enemy-third-xy (cdr nav-enemy-third-xy))
+                     'choke-door-tag choke-door-tag
+                     'choke-door-xy (and choke-door-tag raw-door-xy)
                      'confirmed-enemy-geysers (owm-tactical-context-confirmed-geysers owm-ctx)
                      'owm-tech-entropy nav-owm-entropy))
 
@@ -2286,8 +2519,20 @@
     (define mp-cohere-r
       (clamp-fl (fl+ COHERE-BASE-RADIUS (fl* COHERE-PER-UNIT-SLOPE (exact->inexact (length mp-main-ents))))
                 COHERE-MIN-RADIUS COHERE-MAX-RADIUS))
+    (define main-safe-contain?
+      (or (memq (squad-record-state (hash-ref (squad-registry-squads reg) 'main-army)) '(stage regroup))
+          (point-in-own-territory? mp-mcx mp-mcy base-pts)))
+    (define has-dedicated-raider-or-tr?
+      (for/or ([ee (in-list mp-main-ents)])
+        (or (hash-ref HARASS-CANDIDATE-SYMS (fp-entry-sym ee) #f)
+            (memq (fp-entry-sym ee) '(adept hellion medivac warp-prism warp-prism-phasing overlord-transport)))))
+    (define min-mp-msup
+      (if (and (< sup-used-int 105) ; pro-data: 64..104 supply midgame multi-prong window
+               (or main-safe-contain? has-dedicated-raider-or-tr?))
+          20.0 ; pro-data: >=20 combat supply safe contain / raider core
+          36.0)) ; pro-data: >=36 combat supply linked main army core
     (define main-army-linked?
-      (and (fl>= mp-msup 36.0) ; pro-data: >=36 combat supply linked main army core
+      (and (fl>= mp-msup min-mp-msup)
            (fl< mp-rsup 12.0)  ; pro-data: <12 unmerged reinforcement supply confirms convoy link-up
            (fl<= mp-msp80 (fl+ mp-cohere-r 6.0)))) ; physics: cohesive main ball spread bound
     (when (and (macro-tactical-intent-harass-enabled? intent)
@@ -2390,9 +2635,11 @@
                                       (fp-entry-x seed-e) (fp-entry-y seed-e))
                               14.0)) ; physics: 14.0t cohesive wing peel radius
                       fast-cands))
+            (define keep-main-sup
+              (if (< sup-used-int 105) 14.0 28.0)) ; pro-data: preserve >=14 sup at 64..104, >=28 sup at 105+
             (define max-peel-sup
               (flmin MULTIPRONG-MAX-COHORT-SUPPLY
-                     (flmax 0.0 (fl- mp-msup 28.0)))) ; pro-data: preserve >=28 supply in linked MainArmy
+                     (flmax 0.0 (fl- mp-msup keep-main-sup))))
             (define-values (chosen-rev chosen-sup)
               (for/fold ([acc '()] [csup 0.0]) ([ee (in-list local-fast)])
                 (define usup (flmax 0.5 (fp-entry-sup ee)))
@@ -2412,7 +2659,7 @@
                 (assign-tag! reg (fp-entry-tag ee) target-prong frame))))))))
 
   (define views-rev '())
-  (for ([sid (in-list CANONICAL-SQUAD-IDS)])
+  (for ([sid (in-list REGISTRY-SQUAD-IDS)])
     (define sq (hash-ref (squad-registry-squads reg) sid))
     (define tags (squad-registry-tags-for reg sid))
     (define ents (entries-for sid))
@@ -2420,6 +2667,16 @@
       [(null? ents)
        (set-squad-record-state! sq 'regroup)
        (set-squad-record-verdict! sq #f)]
+      [(eq? sid 'recon-scout)
+       (define-values (cx cy _sup _sp) (entries-centroid-and-supply ents (car stage-anchor) (cdr stage-anchor)))
+       (define rx (car recon-target-xy))
+       (define ry (cdr recon-target-xy))
+       (set-squad-record-state! sq 'stage)
+       (set-squad-record-anchor-x! sq rx)
+       (set-squad-record-anchor-y! sq ry)
+       (set-squad-record-objective-x! sq rx)
+       (set-squad-record-objective-y! sq ry)
+       (set! views-rev (cons (squad-view sid 'stage tags #f cx cy 0.0 #f) views-rev))]
       [(eq? sid 'detectors-support)
        (define-values (cx cy sup _sp) (entries-centroid-and-supply ents (car stage-anchor) (cdr stage-anchor)))
        (set-squad-record-state! sq 'stage)
@@ -3135,15 +3392,17 @@
                                  nexus hatchery lair hive unknown))))
              (>= our-base-cnt 3) ; pro-data: >=3 bases active macro economy
              (fl>= (fl+ avail-min-fl (fl* 2.0 avail-gas-fl)) 600.0))) ; pro-data: >=600 weighted bank
+       (define prev-state (squad-record-state sq))
+       (define turtle-schmitt-thresh
+         (if (eq? prev-state 'commit) 1.08 1.18)) ; governor-param: 1.08 lower hold band vs 1.18 upper re-entry band
        (define sub-critical-vs-heavy-turtle?
          (and heavy-capital-or-siege-turtle?
               can-reinforce-army?
               (eq? sid 'main-army)
               (< sup-used-int 170) ; pro-data: >=170 total supply maxout unlocks siege-breaker commit
               (fl< (flmax sup total-combat-sup) critical-mass-army-sup)
-              (fl< sim-trade-ratio 1.15))) ; governor-param: >=1.15x combat-sim unlocks immediate cohesive dive
+              (fl< sim-trade-ratio turtle-schmitt-thresh)))
 
-       (define prev-state (squad-record-state sq))
        (define dwell (- frame (squad-record-state-entered-frame sq)))
        (define standoff-r (sim-verdict-standoff-radius verdict0))
        (define raw-rec (sim-verdict-recommended-action verdict0))
@@ -3450,7 +3709,7 @@
                                            (and (if (and rz bz0)
                                                     (fl< (flabs (fl- rz bz0)) 0.45) ; physics: <0.45z same elevation
                                                     (or (not (and rz mz-mean)) (fl< (flabs (fl- rz mz-mean)) 0.45)))
-                                                (fl<= (flmin (dist2d rx ry bx0 by0) (dist2d rx ry mcx0 mcy0)) 6.5))) ; physics: <=6.5t breach
+                                                (fl<= (flmin (dist2d rx ry bx0 by0) (dist2d rx ry mcx0 mcy0)) 13.5))) ; physics: <=13.5t same-elevation plateau breach
                                          (cons rx ry))))]
                             [near-h (filter (lambda (h) (fl<= (dist2d cx cy (vector-ref h 0) (vector-ref h 1)) 32.0)) th-hubs)]
                             [h* (and (pair? th-hubs)
@@ -3538,10 +3797,14 @@
                   (>= sup-used-int 170) ; pro-data: >=170 total supply maxout expedition
                   (and heavy-capital-or-siege-turtle?
                        (eq? raw-rec 'commit)
-                       (fl>= sim-trade-ratio 1.15)) ; governor-param: >=1.15x combat-sim unlocks cohesive dive
+                       (fl>= sim-trade-ratio turtle-schmitt-thresh))
                   midmap-favorable-contact?
                   (and (fl>= (flmax sup total-combat-sup) min-expedition-sup)
                        (fl>= sup safety-expedition-sup))))
+            (define entrenched-siege-reentry-ok?
+              (or (not (or heavy-capital-or-siege-turtle? (fl>= vis-siege-cnt 2.0))) ; pro-data: >=2 visible entrenched siege
+                  (>= sup-used-int 170) ; pro-data: >=170 supply siege-breaker
+                  (fl>= sim-trade-ratio 1.18))) ; governor-param: >=1.18x Schmitt upper band to re-enter commit vs siege
             (define own-terr-intercept-ok?
               (and own-terr?
                    (not outer-siege-regroup?)
@@ -3575,6 +3838,7 @@
                  [(or own-terr-intercept-ok?
                       (and (eq? eff-rec 'commit)
                            expedition-mass-ok?
+                           entrenched-siege-reentry-ok?
                            (not safety-hold-lock?)
                            harass-recommit-ready?
                            (or (>= dwell (if (or is-harass-prong? pure-weaponless-caster-squad?)
@@ -3594,6 +3858,8 @@
                   'retreat]
                  [else 'stage])]
               [(commit)
+               (define min-commit-stage-dwell
+                 (if active-combat-contact? 36 SQUAD-STAGE-DWELL-FRAMES)) ; governor-param: >=36f (1.6s) dwell under contact
                (cond
                  [(and (eq? eff-rec 'retreat)
                        can-retreat-here?
@@ -3602,12 +3868,13 @@
                  [(and (or pre-spike-staging-hold?
                            econ-lead-contain-hold?
                            attrition-circuit-breaker?)
-                       (fl> enemy-dist 14.0)) ; physics: >14.0t outside short-range contact holds stage/contain
+                       (fl> enemy-dist 14.0) ; physics: >14.0t outside short-range contact holds stage/contain
+                       (or (not active-combat-contact?) (>= dwell 36))) ; governor-param: >=36f hysteresis under contact
                   'stage]
                  [(and (not (eq? eff-rec 'commit))
                        (or (fl> enemy-dist standoff-r)
                            (fl>= standoff-r 17.5)) ; physics: step back to >=18.5t/17.5t standoff when outgunned by capital-air/siege
-                       (>= dwell (if sub-critical-vs-heavy-turtle? 4 SQUAD-STAGE-DWELL-FRAMES))) ; governor-param: 4f immediate halt vs heavy turtle
+                       (>= dwell min-commit-stage-dwell))
                   'stage]
                  [(and (not expedition-mass-ok?)
                        (fl> enemy-dist 26.0) ; physics: <expedition-mass returns to stage once >26t clear
@@ -3685,6 +3952,9 @@
             (cond
               [cliff-reaper-melee-anchor
                (values (car cliff-reaper-melee-anchor) (cdr cliff-reaper-melee-anchor))]
+              [(and (eq? sid 'home-defense) (not (pair? home-enemies))
+                    choke-door-tag raw-door-xy (= (length tags) 1))
+               (values (car raw-door-xy) (cdr raw-door-xy))]
               [(or outer-siege-regroup?
                    (and (eq? sid 'home-defense) (not (pair? home-enemies))))
                (values (car stage-anchor) (cdr stage-anchor))]

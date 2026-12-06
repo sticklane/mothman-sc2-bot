@@ -2516,6 +2516,7 @@
             (hash 'id 31105 'type 'assimilator 'x 95.5 'y 44.5 'hp 450 'max-hp 450 'shield 450 'max-shield 450
                   'build-progress 1.0 'vespene-contents 2250 'assigned-harvesters 0 'ideal-harvesters 3)
             (hash 'id 31201 'type 'pylon 'x 38.5 'y 35.5 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)
+            (hash 'id 31205 'type 'gateway 'x 38.5 'y 39.5 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0)
             (hash 'id 31202 'type 'cybernetics-core 'x 41.5 'y 35.5 'hp 550 'max-hp 550 'shield 550 'max-shield 550 'build-progress 1.0)
             (hash 'id 31203 'type 'robotics-facility 'x 41.5 'y 39.5 'hp 450 'max-hp 450 'shield 450 'max-shield 450 'build-progress 1.0)
             (hash 'id 31204 'type 'stargate 'x 45.5 'y 39.5 'hp 600 'max-hp 600 'shield 600 'max-shield 600 'build-progress 1.0)))
@@ -2695,10 +2696,15 @@
                     "Orbit waypoint must stay clear of solid 5x5 enemy TownHall center")))
 
     ;; 4. Stuck watchdog (`< 1.75t` displacement over `>= 64f` at frame 1128) advances `orbit-idx = 2`,
-    ;;    `orbit-steps = 2`, and with enemy main scouted transitions automatically to `'returning-home`!
-    (define r-ret (step-scout-at! 1128 132.5 135.2 #:see-main? #t))
+    ;;    `orbit-steps = 2` (staying in `'orbit-enemy-main` until `orbit-steps >= 3` sweeps back-of-main tech pocket),
+    ;;    and on the 3rd orbit step (`frame 1196`) transitions automatically to `'returning-home`!
+    (step-scout-at! 1128 132.5 135.2 #:see-main? #t)
     (check-equal? (hash-ref (rt-scout-state rt-orb) 'v2-scout-orbit-idx 0) 2)
     (check-equal? (hash-ref (rt-scout-state rt-orb) 'v2-scout-orbit-steps 0) 2)
+    (check-equal? (hash-ref (rt-scout-state rt-orb) 'v2-scout-phase #f) 'orbit-enemy-main)
+    (define r-ret (step-scout-at! 1196 132.5 135.2 #:see-main? #t))
+    (check-equal? (hash-ref (rt-scout-state rt-orb) 'v2-scout-orbit-idx 0) 3)
+    (check-equal? (hash-ref (rt-scout-state rt-orb) 'v2-scout-orbit-steps 0) 3)
     (check-equal? (hash-ref (rt-scout-state rt-orb) 'v2-scout-phase #f) 'returning-home)
     ;; While within 19.0t of enemy Nexus (`dist = 9.2t`), emits coarse MOVE (16) home and 0 HARVEST_GATHER (3666)!
     (define ret-cmds (fairplay-step-result-wire-unit-commands (hash-ref r-ret 'fairplay-step-result)))
@@ -3498,7 +3504,241 @@
                                             1560 #:initial-cam-xy '(82.5 . 52.5) #:strict-bot? #f))
     (check-equal? (hash-ref (hash-ref aud 'metrics) 'short_dwell_violations) 0)
     (check-equal? (hash-ref (hash-ref aud 'metrics) 'fixation_lock_violations) 0)
-    (check-equal? (hash-ref (hash-ref aud 'metrics) 'offscreen_viewport_violations) 0))))
+    (check-equal? (hash-ref (hash-ref aud 'metrics) 'offscreen_viewport_violations) 0))
+
+  ;; ===========================================================================
+  ;; Wave 34 Regression Tests:
+  ;;   (a) DEFAULT-SQUAD-CG-MAP ('reinforce-staging -> 0, 'recon-scout -> 9),
+  ;;       #:auto-sweep-cg1-exclude-tags (list/seteqv/hash + CG 9), & #:steal-from-cgs
+  ;;   (b) BUILD_* decel exemption & same-tick Build + Shift-Gather (3666) admission
+  ;;   (c) Point RALLY_WORKERS (3690) 'minimap-coarse from bound CG 4 / on-screen TH
+  ;;   (d) 'base-1..base-4 brief 8f economy glances every >= 134f at <= 38.0 SPM
+  ;; ===========================================================================
+
+  (test-case "Wave 34 (a): DEFAULT-SQUAD-CG-MAP, #:auto-sweep-cg1-exclude-tags, and #:steal-from-cgs exclusive combat CGs"
+    (check-equal? (hash-ref DEFAULT-SQUAD-CG-MAP 'main-army) 1)
+    (check-equal? (hash-ref DEFAULT-SQUAD-CG-MAP 'harass-prong-a) 2)
+    (check-equal? (hash-ref DEFAULT-SQUAD-CG-MAP 'home-defense) 3)
+    (check-equal? (hash-ref DEFAULT-SQUAD-CG-MAP 'harass-prong-b) 0)
+    (check-equal? (hash-ref DEFAULT-SQUAD-CG-MAP 'reinforce-staging) 0)
+    (check-equal? (hash-ref DEFAULT-SQUAD-CG-MAP 'detectors-support) 9)
+    (check-equal? (hash-ref DEFAULT-SQUAD-CG-MAP 'worker-scout) 9)
+    (check-equal? (hash-ref DEFAULT-SQUAD-CG-MAP 'recon-scout) 9)
+
+    ;; 1. #:auto-sweep-cg1-exclude-tags (list, seteqv, hash) + CG 9 exclusion
+    (define fp-home
+      (build-frame-perception
+       200
+       (list (hash 'id 90101 'type 'stalker  'x 32.0 'y 32.0 'hp 80 'max-hp 80) ; main-army candidate
+             (hash 'id 90102 'type 'zealot   'x 33.0 'y 32.0 'hp 100 'max-hp 100) ; reinforce-staging
+             (hash 'id 90103 'type 'reaper   'x 34.0 'y 32.0 'hp 60 'max-hp 60) ; recon-scout (in CG 9)
+             (hash 'id 90104 'type 'immortal 'x 35.0 'y 32.0 'hp 200 'max-hp 200)) ; excluded via set/hash
+       (list (hash 'id 90001 'type 'nexus 'x 32.0 'y 32.0 'build-progress 1.0)
+             (hash 'id 90005 'type 'gateway 'x 35.0 'y 34.0 'build-progress 1.0))
+       '() '() #:race 'Protoss))
+    (for ([excl-arg (list '(90102 90104)
+                          (seteqv 90102 90104)
+                          (hasheqv 90102 #t 90104 'reinforce-staging))])
+      (define ctrl-sw (make-human-attention-controller #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+      (attention-controller-bind-control-group! ctrl-sw 9 '(90103))
+      (define r-sw
+        (step-human-attention-controller!
+         ctrl-sw fp-home 200 '() '()
+         #:auto-sweep-cg1-exclude-tags excl-arg))
+      (define cgs-sw (attention-feedback-bound-control-group-tags (fairplay-step-result-feedback r-sw)))
+      (check-equal? (hash-ref cgs-sw 1 '()) '(90101))
+      (check-equal? (hash-ref cgs-sw 4 '()) '(90001))
+      (check-equal? (hash-ref cgs-sw 5 '()) '(90005))
+      (check-equal? (hash-ref cgs-sw 9 '()) '(90103)))
+
+    ;; 2. #:steal-from-cgs removes reassigned units from prior combat CGs cleanly
+    (define ctrl-st (make-human-attention-controller #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+    (attention-controller-bind-control-group! ctrl-st 0 '(91001 91002))
+    (attention-controller-bind-control-group! ctrl-st 1 '(91003 91004 91005 91006))
+    ;; Merge 91001, 91002 from CG 0 ('reinforce-staging) into CG 1 ('main-army)
+    (attention-controller-bind-control-group! ctrl-st 1 '(91001 91002)
+                                              #:append? #t #:steal-from-cgs '(0 1 2 3))
+    ;; Peel 91005, 91006 from CG 1 into CG 2 ('harass-prong-a)
+    (attention-controller-bind-control-group! ctrl-st 2 '(91005 91006)
+                                              #:append? #t #:steal-from-cgs '(0 1 2 3))
+    (define cgs-st (attention-feedback-bound-control-group-tags (attention-controller-feedback ctrl-st)))
+    (check-equal? (hash-ref cgs-st 0 '()) '())
+    (check-equal? (hash-ref cgs-st 1 '()) '(91001 91002 91003 91004))
+    (check-equal? (hash-ref cgs-st 2 '()) '(91005 91006)))
+
+  (test-case "Wave 34 (b): BUILD_* decel exemption and same-tick Build + Shift-Gather (3666) admission with 0 decel-skips"
+    (define ctrl-b (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Protoss)
+                                                    #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+    ;; Pre-consume base-1 48f saturation cd at frame 400 to verify queued post-build 3666 is NOT blocked
+    (define fp-b400
+      (build-frame-perception
+       400
+       (list (hash 'id 92001 'type 'probe 'x 30.0 'y 32.0 'hp 20 'max-hp 20
+                   'order-ability-id 298 'order-target-id 92901)
+             (hash 'id 92002 'type 'probe 'x 31.0 'y 32.0 'hp 20 'max-hp 20)
+             (hash 'id 92003 'type 'scv   'x 32.0 'y 33.0 'hp 45 'max-hp 45))
+       (list (hash 'id 92100 'type 'nexus 'x 32.0 'y 32.0 'build-progress 1.0))
+       '() '() #:race 'Protoss))
+    (define r400
+      (step-human-attention-controller!
+       ctrl-b fp-b400 400
+       (list (make-intent-cmd #:source 'macro-sat #:priority 2 #:squad-or-group-id 'base-1
+                              #:unit-tags '(92002) #:ability-id 3666 #:target-kind 'unit
+                              #:target-x 28.0 #:target-y 32.0 #:target-unit-tag 92902))))
+    (check-equal? (length (fairplay-step-result-wire-unit-commands r400)) 1)
+
+    ;; At frame 412 (< 48f base-sat cd!): Probe 92001 (currently mining 92901!) places BUILD_PYLON (881, P2)
+    ;; AND shift-queues HARVEST_GATHER (3666, queue?=#t, P1) back onto 92901 on the SAME tick!
+    (define r412
+      (step-human-attention-controller!
+       ctrl-b fp-b400 412
+       (list (make-intent-cmd #:source 'macro-sat #:priority 1 #:squad-or-group-id 'base-1
+                              #:unit-tags '(92001) #:ability-id 3666 #:target-kind 'unit
+                              #:target-x 28.0 #:target-y 32.0 #:target-unit-tag 92901 #:queue? #t)
+             (make-intent-cmd #:source 'macro-build #:priority 2 #:squad-or-group-id 'base-build
+                              #:unit-tags '(92001) #:ability-id 881 #:target-kind 'point
+                              #:target-x 35.0 #:target-y 34.0 #:queue? #f))))
+    (define cmds-412 (fairplay-step-result-wire-unit-commands r412))
+    (check-equal? (map fairplay-unit-cmd-ability-id cmds-412) '(881 3666))
+    (check-false (fairplay-unit-cmd-queue? (first cmds-412)))
+    (check-true (fairplay-unit-cmd-queue? (second cmds-412)))
+
+    ;; Post-build unqueued 3666 just 8 loops after BUILD_SUPPLY_DEPOT (319) also succeeds (< 32f)!
+    (define r420
+      (step-human-attention-controller!
+       ctrl-b fp-b400 420
+       (list (make-intent-cmd #:source 'macro-build #:priority 1 #:squad-or-group-id 'base-build
+                              #:unit-tags '(92003) #:ability-id 319 #:target-kind 'point
+                              #:target-x 36.0 #:target-y 35.0))))
+    (define r428
+      (step-human-attention-controller!
+       ctrl-b fp-b400 428
+       (list (make-intent-cmd #:source 'worker-retreat #:priority 1 #:squad-or-group-id 'base-1
+                              #:unit-tags '(92003) #:ability-id 3666 #:target-kind 'unit
+                              #:target-x 28.0 #:target-y 32.0 #:target-unit-tag 92901))))
+    (check-equal? (map fairplay-unit-cmd-ability-id (fairplay-step-result-wire-unit-commands r428)) '(3666))
+    (define b-trace
+      (controller-step-results->trace-events
+       (list (cons 400 r400) (cons 412 r412) (cons 420 r420) (cons 428 r428))
+       #:initial-cam-xy '(32.0 . 32.0)))
+    (define b-aud
+      (audit-event-trace-fairplay b-trace 500 #:initial-cam-xy '(32.0 . 32.0)
+                                  #:worker-tags (seteqv 92001 92002 92003) #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref b-aud 'metrics) 'decel_skips) 0)
+    (check-true (hash-ref (hash-ref b-aud 'gates) 'FP2_MINERAL_DECEL_SKIPS)))
+
+  (test-case "Wave 34 (c): Point RALLY_WORKERS (3690) executes via 'minimap-coarse from bound CG 4 or on-screen TownHall"
+    (check-equal? (classify-ability-locality 3690 'point) 'minimap-coarse)
+    (check-equal? (classify-ability-locality 3690 'unit) 'viewport-screen)
+
+    (define pt-sd (sat-directive 'rally-workers '(93001) 93501 #t 'cross-base-rally))
+    (define pt-it (sat-cmd->intent-cmd pt-sd 68.0 32.0 #:base-id 'base-1 #:target-kind 'point))
+    (check-equal? (intent-cmd-ability-id pt-it) 3690)
+    (check-equal? (intent-cmd-target-kind pt-it) 'point)
+    (check-equal? (intent-cmd-target-unit-tag pt-it) 0)
+
+    (define fp-rly
+      (build-frame-perception
+       600
+       '()
+       (list (hash 'id 93001 'type 'command-center 'x 32.0 'y 32.0 'build-progress 1.0) ; bound in CG 4
+             (hash 'id 93002 'type 'command-center 'x 62.0 'y 32.0 'build-progress 1.0) ; unbound off-screen initially
+             (hash 'id 93003 'type 'command-center 'x 120.0 'y 120.0 'build-progress 1.0)) ; on-screen at (120, 120)
+       '() '() #:race 'Terran))
+    (define ctrl-rly (make-human-attention-controller #:initial-cam-x 120.0 #:initial-cam-y 120.0))
+    (attention-controller-bind-control-group! ctrl-rly 4 '(93001))
+
+    (define r-rly
+      (step-human-attention-controller!
+       ctrl-rly fp-rly 600
+       (list pt-it
+             ;; Unbound off-screen TH 93002 MUST be withheld!
+             (make-intent-cmd #:source 'macro-rally #:priority 1 #:squad-or-group-id 'base-macro-2
+                              #:unit-tags '(93002) #:ability-id 3690 #:target-kind 'point
+                              #:target-x 32.0 #:target-y 96.0)
+             ;; On-screen TH 93003 at (120, 120) CAN rally off-screen via minimap-coarse!
+             (make-intent-cmd #:source 'macro-rally #:priority 1 #:squad-or-group-id 'base-macro-3
+                              #:unit-tags '(93003) #:ability-id 3690 #:target-kind 'point
+                              #:target-x 32.0 #:target-y 96.0))))
+    (define rly-cmds (fairplay-step-result-wire-unit-commands r-rly))
+    (check-equal? (length rly-cmds) 2)
+    (define rly-actors (sort (append-map fairplay-unit-cmd-unit-tags rly-cmds) <))
+    (check-equal? rly-actors '(93001 93003))
+    (define rly-trace (controller-step-results->trace-events (list (cons 600 r-rly)) #:initial-cam-xy '(120.0 . 120.0)))
+    (define rly-aud (audit-event-trace-fairplay rly-trace 700 #:initial-cam-xy '(120.0 . 120.0) #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref rly-aud 'metrics) 'offscreen_viewport_violations) 0)
+    (check-equal? (hash-ref (hash-ref rly-aud 'metrics) 'fixation_lock_violations) 0))
+
+  (test-case "Wave 34 (d): 'base-1..base-4 brief 8f economy glances every >= 134f at <= 38.0 SPM during mid-map standoffs"
+    (check-equal? URGENT-ECON-GLANCE-INTERVAL-LOOPS 134)
+    (check-equal? URGENT-ECON-GLANCE-MAX-SPM 38.0)
+    (check-equal? URGENT-ECON-GLANCE-DWELL-LOOPS 8)
+
+    (define ctrl-ec (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Protoss)
+                                                     #:initial-cam-x 96.0 #:initial-cam-y 96.0))
+    (define bldgs-ec
+      (list (hash 'id 94001 'type 'nexus 'x 32.0 'y 32.0 'build-progress 1.0)
+            (hash 'id 94002 'type 'nexus 'x 60.0 'y 32.0 'build-progress 1.0)
+            (hash 'id 94003 'type 'nexus 'x 32.0 'y 64.0 'build-progress 1.0)
+            (hash 'id 94004 'type 'nexus 'x 32.0 'y 96.0 'build-progress 1.0)))
+    (attention-controller-bind-control-group! ctrl-ec 4 '(94001 94002 94003 94004))
+    (define done-bases (make-hasheq))
+    (define glance-frames '())
+    (define rec-ec '())
+
+    (for ([frame (in-range 4 764 4)])
+      (define fp-ec
+        (build-frame-perception
+         frame
+         (for/list ([i (in-range 10)])
+           (hash 'id (+ 94101 i) 'type 'stalker 'x 96.0 'y 96.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80))
+         bldgs-ec
+         (list (hash 'id 94901 'type 'siege-tank-sieged 'x 111.0 'y 96.0 'hp 175 'max-hp 175))
+         '() #:race 'Protoss))
+      (define standoff-bid
+        (list (make-camera-bid #:region-id 'main-army #:focus-x 96.0 #:focus-y 96.0
+                               #:salience 1.08 #:urgent-crisis? #t #:min-dwell-loops 28)))
+      (define econ-its
+        (for/fold ([acc '()])
+                  ([bspec '((base-1 32.0 32.0 94201 94501)
+                            (base-2 60.0 32.0 94202 94502)
+                            (base-3 32.0 64.0 94203 94503)
+                            (base-4 32.0 96.0 94204 94504))])
+          (define bsym (first bspec))
+          (if (hash-ref done-bases bsym #f)
+              acc
+              (cons (sat-cmd->intent-cmd
+                     (sat-directive 'harvest-gather (list (fourth bspec)) (fifth bspec) #t 'gas-refill)
+                     (second bspec) (third bspec) #:base-id bsym)
+                    acc))))
+      (define rf (step-human-attention-controller! ctrl-ec fp-ec frame econ-its standoff-bid))
+      (set! rec-ec (cons (cons frame rf) rec-ec))
+      (define fb (fairplay-step-result-feedback rf))
+      (when (and (fairplay-camera-move? (fairplay-step-result-wire-camera-action rf))
+                 (memq (attention-feedback-focused-region-id fb) '(base-1 base-2 base-3 base-4)))
+        (set! glance-frames (cons frame glance-frames)))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands rf))]
+            #:when (= (fairplay-unit-cmd-ability-id c) 3666))
+        (case (fairplay-unit-cmd-target-unit-tag c)
+          [(94501) (hash-set! done-bases 'base-1 frame)]
+          [(94502) (hash-set! done-bases 'base-2 frame)]
+          [(94503) (hash-set! done-bases 'base-3 frame)]
+          [(94504) (hash-set! done-bases 'base-4 frame)])))
+
+    (for ([bsym '(base-1 base-2 base-3 base-4)])
+      (check-true (integer? (hash-ref done-bases bsym #f))
+                  (format "Expected ~a urgent economy glance to saturate during standoff" bsym)))
+    (define gf-chron (reverse glance-frames))
+    (for ([f1 (in-list gf-chron)] [f2 (in-list (cdr gf-chron))])
+      (check-true (>= (- f2 f1) 134) (format "Expected >= 134f between economy glances, got ~a->~a" f1 f2)))
+    (define ec-aud
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse rec-ec) #:initial-cam-xy '(96.0 . 96.0))
+       760 #:initial-cam-xy '(96.0 . 96.0) #:combat-army-count 10 #:strict-bot? #t))
+    (define ec-m (hash-ref ec-aud 'metrics))
+    (check-equal? (hash-ref ec-m 'short_dwell_violations) 0)
+    (check-equal? (hash-ref ec-m 'fixation_lock_violations) 0)
+    (check-equal? (hash-ref ec-m 'offscreen_viewport_violations) 0))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))
