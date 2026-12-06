@@ -45,12 +45,16 @@
          fairplay-step-result-emitted-cmd-sigs
          attention-controller-emitted-cmd-sigs
          emitted-cmd-sig-present?
-         fairplay-step-result->typed-wire-actions)
+         fairplay-step-result->typed-wire-actions
+         UNBOUND-MACRO-SYNC-SALIENCE
+         UNBOUND-PRODUCER-SYNC-SALIENCE)
 
 (define ENEMY-TH-DRILL-BAN-RADIUS 19.0) ; physics: forbid 3666/298 gather within 19.0t of visible enemy TH
 (define OWN-READY-TH-SAFE-GATHER-RADIUS 14.0) ; physics: allow mining within 14.0t of own completed landed TH
-(define UNBOUND-MACRO-SYNC-SALIENCE 0.72) ; governor-param: salience for unbound ready structure bind glance
-(define UNBOUND-MACRO-SYNC-MIN-DWELL-LOOPS 16) ; pro-data: 0.71s (>= 16f FP-7 floor) brief human control-group bind dwell
+(define UNBOUND-MACRO-SYNC-SALIENCE 0.72) ; governor-param: salience for unbound TownHall/unit bind glance
+(define UNBOUND-PRODUCER-SYNC-SALIENCE 0.89) ; governor-param: elevated salience when completed producer/tech structure is unbound
+(define UNBOUND-MACRO-SYNC-MIN-DWELL-LOOPS 12) ; pro-data: 12f (0.54s) bind glance request dwell (>=16f saccade floor in scheduler)
+(define UNBOUND-SYNC-CLUSTER-RADIUS-TILES 10.0) ; physics: <=10.0t co-screen cluster radius around centroid inside 24x18 viewport
 (define PER-BASE-MACRO-ABILITY-SALIENCE 0.84) ; governor-param: P1 per-base Inject/MULE/Chrono/Rally glance salience
 (define PER-BASE-MACRO-ABILITY-DWELL-LOOPS 8) ; pro-data: 8f (0.36s) fast per-base macro ability glance min-dwell
 (define MAX-COALESCED-SAT-BATCHES-PER-VISIT 2) ; pro-data: <=2 coalesced box-click saturation batches per base visit (mineral + gas)
@@ -739,7 +743,8 @@
                               #:target-x tx
                               #:target-y ty
                               #:target-unit-tag ttag
-                              #:queue? q?))]
+                              #:queue? q?
+                              #:allow-2box-split? split2?))]
        [else #f])]))
 
 (define (salience-req->camera-bid req)
@@ -1043,6 +1048,51 @@
      lurker-den lurker-den-mp infestation-pit ultralisk-cavern
      baneling-nest roach-warren spawning-pool nydus-network)))
 
+(define UNBOUND-PRIORITY-PRODUCER-SYMS
+  (list->seteq
+   '(robotics-facility stargate factory starport barracks
+     gateway warp-gate warpgate
+     robotics-bay robotics-support-bay fleet-beacon
+     fusion-core ghost-academy templar-archive templar-archives)))
+
+(define UNBOUND-TOWNHALL-SYMS
+  (list->seteq
+   '(command-center orbital-command planetary-fortress
+     nexus hatchery lair hive)))
+
+(define (cluster-unbound-sync-centroid seed cands)
+  (define sx (car seed))
+  (define sy (cdr seed))
+  (define pass1
+    (filter (lambda (pt)
+              (and (<= (abs (- (car pt) sx)) 20.0) ; physics: <=20.0t co-screen horizontal span
+                   (<= (abs (- (cdr pt) sy)) 16.0) ; physics: <=16.0t co-screen vertical span
+                   (<= (fairplay-dist2d sx sy (car pt) (cdr pt)) 18.0))) ; physics: <=18.0t pair span
+            cands))
+  (define n1 (max 1 (length pass1)))
+  (define mx1 (/ (for/sum ([pt (in-list pass1)]) (car pt)) (exact->inexact n1)))
+  (define my1 (/ (for/sum ([pt (in-list pass1)]) (cdr pt)) (exact->inexact n1)))
+  (define pass2
+    (filter (lambda (pt)
+              (and (<= (fairplay-dist2d mx1 my1 (car pt) (cdr pt)) UNBOUND-SYNC-CLUSTER-RADIUS-TILES)
+                   (<= (abs (- (cdr pt) my1)) 8.0))) ; physics: <=8.0t half-height margin inside 24x18 viewport
+            cands))
+  (define cluster
+    (if (and (pair? pass2) (member seed pass2))
+        pass2
+        (filter (lambda (pt)
+                  (and (<= (fairplay-dist2d sx sy (car pt) (cdr pt)) UNBOUND-SYNC-CLUSTER-RADIUS-TILES)
+                       (<= (abs (- (cdr pt) sy)) 8.0))) ; physics: <=8.0t half-height margin
+                cands)))
+  (define eff-cluster (if (pair? cluster) cluster (list seed)))
+  (define n2 (length eff-cluster))
+  (define cx (/ (for/sum ([pt (in-list eff-cluster)]) (car pt)) (exact->inexact n2)))
+  (define cy (/ (for/sum ([pt (in-list eff-cluster)]) (cdr pt)) (exact->inexact n2)))
+  (if (and (<= (fairplay-dist2d cx cy sx sy) UNBOUND-SYNC-CLUSTER-RADIUS-TILES)
+           (in-fairplay-viewport? cx cy sx sy))
+      (cons cx cy)
+      seed))
+
 (define (fp-rec-tag r)
   (cond
     [(fp-entry? r) (fp-entry-tag r)]
@@ -1077,10 +1127,11 @@
          (or (not (real? bp))
              (>= (exact->inexact bp) 0.999))))) ; physics: >= 99.9% SC2 completed structure progress
 
-;; Scans ready owned TownHalls, production/upgrade structures, and unbound global-hotkey
-;; intent producers so any newly completed off-screen structure automatically triggers a
-;; brief 18-loop camera glance (`salience = 0.72`, `overdue >= 56` loops) to bind into CG 4..8.
-(define (synthesize-unbound-macro-sync-bids sb fp cam-x0 cam-y0 fix0? fp-live-units? larva-at-cg4-fn intents)
+;; Scans ready owned combat/tech producers, TownHalls, and unbound global-hotkey intent
+;; producers so newly completed off-screen producers win a 12-loop bind glance (`0.89` salience,
+;; `<= 10.0t` centroid cluster) ahead of TownHalls to sync CG 4..8.
+(define (synthesize-unbound-macro-sync-bids sb fp cam-x0 cam-y0 fix0? fp-live-units? larva-at-cg4-fn intents
+                                            [spm0 0.0])
   (cond
     [(not fp-live-units?) '()]
     [else
@@ -1091,27 +1142,40 @@
            (set-add s2 t))))
      (define seen-tags (mutable-seteqv))
      (define rev-cands '())
-     (define (push-cand! x y)
+     (define has-unbound-prod-or-tech? #f)
+     (define blocked-prod-seed #f)
+     (define (push-cand! x y [is-prod-or-tech? #f])
        (unless (and fix0? (in-fairplay-viewport? cam-x0 cam-y0 x y))
+         (when is-prod-or-tech?
+           (set! has-unbound-prod-or-tech? #t))
          (set! rev-cands (cons (cons x y) rev-cands))))
-     (define (scan-bldg-list! entries)
+     (define (scan-bldg-list! entries sym-pred is-prod-or-tech?)
        (when (list? entries)
          (for ([e (in-list entries)])
            (define t (fp-rec-tag e))
+           (define sym (fp-rec-sym e))
            (when (and (> t 0)
                       (not (set-member? seen-tags t))
                       (not (set-member? bound-set t))
                       (fp-ready-landed-structure? e)
-                      (set-member? UNBOUND-MACRO-SYNC-STRUCTURE-SYMS (fp-rec-sym e)))
+                      (set-member? UNBOUND-MACRO-SYNC-STRUCTURE-SYMS sym)
+                      (sym-pred sym))
              (set-add! seen-tags t)
              (define-values (bx by ok?) (fp-rec-xy e))
              (when ok?
-               (push-cand! bx by))))))
-     ;; Priority order: TownHalls (CG 4) -> Production (CG 5..7) -> Tech/Upgrade (CG 8) -> Unbound Intent Producers
-     (scan-bldg-list! (frame-perception-ally-completed-ths fp))
-     (scan-bldg-list! (frame-perception-ally-ths fp))
-     (scan-bldg-list! (frame-perception-ally-prod-bldgs fp))
-     (scan-bldg-list! (frame-perception-ally-tech-bldgs fp))
+               (push-cand! bx by is-prod-or-tech?))))))
+     (define (priority-prod-sym? s) (set-member? UNBOUND-PRIORITY-PRODUCER-SYMS s))
+     (define (secondary-prod-tech-sym? s)
+       (and (not (set-member? UNBOUND-PRIORITY-PRODUCER-SYMS s))
+            (not (set-member? UNBOUND-TOWNHALL-SYMS s))))
+     (define (townhall-sym? s) (set-member? UNBOUND-TOWNHALL-SYMS s))
+     ;; Priority: Combat & Capital Tech Producers -> Secondary Tech/Upgrades -> TownHalls -> Intent Actors
+     (scan-bldg-list! (frame-perception-ally-prod-bldgs fp) priority-prod-sym? #t)
+     (scan-bldg-list! (frame-perception-ally-tech-bldgs fp) priority-prod-sym? #t)
+     (scan-bldg-list! (frame-perception-ally-prod-bldgs fp) secondary-prod-tech-sym? #t)
+     (scan-bldg-list! (frame-perception-ally-tech-bldgs fp) secondary-prod-tech-sym? #t)
+     (scan-bldg-list! (frame-perception-ally-completed-ths fp) townhall-sym? #f)
+     (scan-bldg-list! (frame-perception-ally-ths fp) townhall-sym? #f)
      (define ally-bt (and (frame-perception? fp) (frame-perception-ally-by-tag fp)))
      (for ([it (in-list intents)])
        (when (and (not (enemy-base-mineral-drill-exploit? fp it))
@@ -1128,34 +1192,52 @@
              (define pushed-any? #f)
              (when (hash? ally-bt)
                (for ([ut (in-list unbound-tags)])
-                 (unless (set-member? seen-tags ut)
-                   (define ue (hash-ref ally-bt ut #f))
-                   (when ue
-                     (define-values (ux uy uok?) (fp-rec-xy ue))
-                     (when uok?
+                 (define ue (hash-ref ally-bt ut #f))
+                 (when ue
+                   (define-values (ux uy uok?) (fp-rec-xy ue))
+                   (when uok?
+                     (define usym (fp-rec-sym ue))
+                     (define u-prod?
+                       (and (fp-ready-landed-structure? ue)
+                            (set-member? UNBOUND-MACRO-SYNC-STRUCTURE-SYMS usym)
+                            (not (set-member? UNBOUND-TOWNHALL-SYMS usym))))
+                     (when (and u-prod?
+                                (not blocked-prod-seed)
+                                (not (and fix0? (in-fairplay-viewport? cam-x0 cam-y0 ux uy))))
+                       (set! blocked-prod-seed (cons ux uy)))
+                     (unless (set-member? seen-tags ut)
                        (set-add! seen-tags ut)
                        (set! pushed-any? #t)
-                       (push-cand! ux uy))))))
+                       (push-cand! ux uy u-prod?))))))
              (unless pushed-any?
                (define-values (ax ay has-xy?)
                  (resolve-intent-viewport-anchor fp it cam-x0 cam-y0))
                (when has-xy?
-                 (push-cand! ax ay)))))))
+                 (push-cand! ax ay #f)))))))
      (define cands (reverse rev-cands))
      (cond
        [(null? cands) '()]
        [else
-        ;; Hold steady on an unbound target already inside `(cam-x0, cam-y0)` during 4f fixation
+        ;; Hold steady on an unbound target already inside `(cam-x0, cam-y0)` during 4f fixation,
+        ;; otherwise cluster co-screen unbound buildings within 10.0t around the centroid.
+        (define onscreen-during-fix?
+          (and (not fix0?)
+               (ormap (lambda (pt)
+                        (in-fairplay-viewport? cam-x0 cam-y0 (car pt) (cdr pt)))
+                      cands)))
+        (define seed-pt (or blocked-prod-seed (car cands)))
         (define chosen
-          (or (and (not fix0?)
-                   (findf (lambda (pt)
-                            (in-fairplay-viewport? cam-x0 cam-y0 (car pt) (cdr pt)))
-                          cands))
-              (car cands)))
+          (if onscreen-during-fix?
+              (cons cam-x0 cam-y0)
+              (cluster-unbound-sync-centroid seed-pt cands)))
+        (define sync-sal
+          (if has-unbound-prod-or-tech?
+              UNBOUND-PRODUCER-SYNC-SALIENCE
+              UNBOUND-MACRO-SYNC-SALIENCE))
         (list (camera-bid 'unbound-macro-sync
                           (car chosen)
                           (cdr chosen)
-                          UNBOUND-MACRO-SYNC-SALIENCE
+                          sync-sal
                           #f
                           UNBOUND-MACRO-SYNC-MIN-DWELL-LOOPS))])]))
 
@@ -1340,7 +1422,49 @@
 
   (define unbound-sync-bids
     (synthesize-unbound-macro-sync-bids
-     sb fp cam-x0 cam-y0 fix0? fp-live-units? larva-at-cg4-hatchery? intents))
+     sb fp cam-x0 cam-y0 fix0? fp-live-units? larva-at-cg4-hatchery? intents
+     (attention-feedback-spm-rolling-60s (attention-controller-last-feedback ctrl))))
+
+  (define normalized-explicit-bids
+    (let-values ([(pbind-bids other-bids)
+                  (partition (lambda (b)
+                               (and (camera-bid? b)
+                                    (eq? (camera-bid-region-id b) 'producer-bind-glance)))
+                             explicit-cam-bids)])
+      (cond
+        [(null? pbind-bids) explicit-cam-bids]
+        [else
+         (define sorted-pb (sort pbind-bids > #:key camera-bid-salience))
+         (define b0 (car sorted-pb))
+         (define pb-pts
+           (append (map (lambda (b) (cons (camera-bid-focus-x b) (camera-bid-focus-y b))) sorted-pb)
+                   (map (lambda (b) (cons (camera-bid-focus-x b) (camera-bid-focus-y b))) unbound-sync-bids)))
+         (define pb-onscreen-fix?
+           (and (not fix0?)
+                (ormap (lambda (pt) (in-fairplay-viewport? cam-x0 cam-y0 (car pt) (cdr pt))) pb-pts)))
+         (define pb-xy
+           (cond
+             [pb-onscreen-fix? (cons cam-x0 cam-y0)]
+             [(and (= (length sorted-pb) 1) ; physics: single explicit producer-bind bid aligns to full cluster centroid
+                   (pair? unbound-sync-bids)
+                   (<= (fairplay-dist2d (camera-bid-focus-x b0)
+                                        (camera-bid-focus-y b0)
+                                        (camera-bid-focus-x (car unbound-sync-bids))
+                                        (camera-bid-focus-y (car unbound-sync-bids)))
+                       UNBOUND-SYNC-CLUSTER-RADIUS-TILES))
+              (cons (camera-bid-focus-x (car unbound-sync-bids))
+                    (camera-bid-focus-y (car unbound-sync-bids)))]
+             [else
+              (cluster-unbound-sync-centroid
+               (cons (camera-bid-focus-x b0) (camera-bid-focus-y b0))
+               pb-pts)]))
+         (define pb-sal
+           (max UNBOUND-PRODUCER-SYNC-SALIENCE
+                (apply max (map camera-bid-salience sorted-pb))))
+         (define pb-crisis? (ormap camera-bid-urgent-crisis? sorted-pb))
+         (define pb-dwell (apply min (map camera-bid-min-dwell-loops sorted-pb)))
+         (cons (camera-bid 'producer-bind-glance (car pb-xy) (cdr pb-xy) pb-sal pb-crisis? pb-dwell)
+               other-bids)])))
 
   (define tour-bids
     (synthesize-base-tour-bids sched (extract-owned-base-tour-targets fp) frame routine-dwell))
@@ -1348,7 +1472,7 @@
   ;; 3. Advance camera scheduler (at most 1 camera move; >= 12t jump resets 4f fixation!)
   (define wire-cam
     (step-camera-scheduler! sched prof frame
-                            (append explicit-cam-bids intent-bids unbound-sync-bids tour-bids)))
+                            (append normalized-explicit-bids intent-bids unbound-sync-bids tour-bids)))
 
   ;; 4. Re-read post-camera state (if a >= 12t jump just fired, fix-now? is #f for 4 loops!).
   ;;    When `wire-cam` is non-#f (including < 12t smooth local edge-pans), SC2_x64 stamps

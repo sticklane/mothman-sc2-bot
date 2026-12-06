@@ -1,0 +1,269 @@
+#lang racket/base
+
+(require rackunit
+         racket/list
+         racket/set
+         "../lib/fairplay/fairplay-types.rkt"
+         "../tools/closed-loop-canary-sim.rkt")
+
+(define (mk-fb frame cx cy)
+  (attention-feedback frame cx cy 24.0 18.0 #t 'main-army 16 0.0 0.0 0.0 30 (hasheqv)))
+
+;; =============================================================================
+;; 1. Viewport (`24x16`), `4f` Fixation & Wire Control-Group (`CG 0..9`) Tests
+;; =============================================================================
+
+(test-case "canary-in-viewport-24x16? enforces strict 24x16 camera rectangle"
+  (check-equal? CANARY-VIEWPORT-W 24.0)
+  (check-equal? CANARY-VIEWPORT-H 16.0)
+  (check-true (canary-in-viewport-24x16? 32.5 32.5 32.5 32.5))
+  (check-true (canary-in-viewport-24x16? 32.5 32.5 44.5 40.5))
+  (check-false (canary-in-viewport-24x16? 32.5 32.5 44.6 32.5))
+  ;; |dy| = 8.5 exceeds strict 24x16 half-height 8.0
+  (check-false (canary-in-viewport-24x16? 32.5 32.5 32.5 41.0)))
+
+(test-case "canary-apply-wire-cg-cmd! updates CG 0..9 strictly from wire commands"
+  (define w (make-canary-world 'zvt_210_marine_33_bane_lurker 'unit_cg 'Zerg 'Terran))
+  (check-equal? (canary-world-wire-cg-cmds-emitted w) 0)
+  (for ([g (in-range 10)])
+    (check-equal? (vector-ref (canary-world-wire-cgs w) g) '()))
+
+  (canary-apply-wire-cg-cmd! w '(control-group-set 1 (101 103 102 101)))
+  (canary-apply-wire-cg-cmd! w '(control-group-set 4 (200)))
+  (check-equal? (canary-world-wire-cg-cmds-emitted w) 2)
+  (check-equal? (vector-ref (canary-world-wire-cgs w) 1) '(101 102 103))
+  (check-equal? (vector-ref (canary-world-wire-cgs w) 4) '(200))
+
+  (canary-apply-wire-cg-cmd! w '(control-group-append 4 (205 200)))
+  (check-equal? (vector-ref (canary-world-wire-cgs w) 4) '(200 205))
+
+  (canary-apply-wire-cg-cmd! w '(control-group-steal 2 (102 109)))
+  (check-equal? (vector-ref (canary-world-wire-cgs w) 1) '(101 103))
+  (check-equal? (vector-ref (canary-world-wire-cgs w) 2) '(102 109))
+
+  (canary-apply-wire-cg-cmd! w '(control-group-append-steal 2 (103)))
+  (check-equal? (vector-ref (canary-world-wire-cgs w) 1) '(101))
+  (check-equal? (vector-ref (canary-world-wire-cgs w) 2) '(102 103 109))
+  (check-equal? (canary-world-wire-cg-cmds-emitted w) 5))
+
+(test-case "canary-verify-wire-step! catches 4f fixation and missing off-screen wire CGs"
+  (define w (make-canary-world 'tvt_8base_siege_tank_line 'unit_verify 'Terran 'Terran))
+  (define off-rax (spawn-bldg! w 1 'barracks 82.5 38.5 #:ready? #t))
+  (define rtag (canary-bldg-tag off-rax))
+
+  ;; Step at frame 10: jump camera to (56.5, 34.5)
+  (set-canary-world-frame! w 10)
+  (define jump-res
+    (fairplay-step-result
+     (fairplay-camera-move 56.5 34.5 #f)
+     '()
+     (mk-fb 10 56.5 34.5)
+     (fairplay-telemetry 0 1 0 0 0 0 0 0.0 0.0 2.0)))
+  (canary-verify-wire-step! w jump-res '())
+  (check-equal? (canary-world-fixation-4f-violations w) 0)
+
+  ;; Step at frame 12 (dt=2 < 4f fixation): viewport-screen build command violates 4f fixation!
+  (set-canary-world-frame! w 12)
+  (define early-res
+    (fairplay-step-result
+     #f
+     (list (fairplay-unit-cmd 319 'point 56.5 34.5 0 '(101) #f))
+     (mk-fb 12 56.5 34.5)
+     (fairplay-telemetry 1 0 1 1 0 0 0 10.0 10.0 2.0)))
+  (canary-verify-wire-step! w early-res '())
+  (check-equal? (canary-world-fixation-4f-violations w) 1)
+
+  ;; Step at frame 16 (dt=6 >= 4f fixation): off-screen Barracks train (560) WITHOUT wire CG -> violation!
+  (set-canary-world-frame! w 16)
+  (define unbound-train-res
+    (fairplay-step-result
+     #f
+     (list (fairplay-unit-cmd 560 'none 0.0 0.0 0 (list rtag) #f))
+     (mk-fb 16 56.5 34.5)
+     (fairplay-telemetry 1 0 1 1 0 0 0 10.0 10.0 2.0)))
+  (canary-verify-wire-step! w unbound-train-res '())
+  (check-equal? (canary-world-offscreen-missing-wire-cg w) 1)
+
+  ;; Now emit explicit wire `(control-group-set 5 (rtag))` and train again -> 0 additional violations!
+  (set-canary-world-frame! w 20)
+  (canary-verify-wire-step! w unbound-train-res (list (list 'control-group-set 5 (list rtag))))
+  (check-equal? (canary-world-offscreen-missing-wire-cg w) 1))
+
+;; =============================================================================
+;; 2. LotV Production, Addons, Power Fields, Morphs & Combat Physics Unit Tests
+;; =============================================================================
+
+(test-case "Terran TechLab vs Reactor enforcement on unit production"
+  (define w (make-canary-world 'tvt_8base_siege_tank_line 'unit_terran 'Terran 'Terran))
+  (set-canary-world-minerals! w 1000)
+  (set-canary-world-gas! w 500)
+  (spawn-bldg! w 1 'supply-depot 28.0 28.0 #:ready? #t)
+  (define naked-rax (spawn-bldg! w 1 'barracks 36.0 32.0 #:ready? #t))
+  (define rx-rax (spawn-bldg! w 1 'barracks 36.0 36.0 #:ready? #t))
+  (set-canary-bldg-addon-kind! rx-rax 'reactor)
+  (define tl-rax (spawn-bldg! w 1 'barracks 36.0 28.0 #:ready? #t))
+  (define tl-addon (spawn-bldg! w 1 'barracks-techlab 38.5 27.5 #:ready? #t))
+  (set-canary-bldg-addon-tag! tl-rax (canary-bldg-tag tl-addon))
+  (set-canary-bldg-addon-kind! tl-rax 'techlab)
+
+  ;; Marauder (563) rejected on naked and Reactor Barracks, accepted on TechLab Barracks
+  (define fp-mar
+    (fairplay-step-result
+     #f
+     (list (fairplay-unit-cmd 563 'none 0.0 0.0 0
+                              (list (canary-bldg-tag naked-rax)
+                                    (canary-bldg-tag rx-rax)
+                                    (canary-bldg-tag tl-rax))
+                              #f))
+     (mk-fb 0 32.5 32.5)
+     (fairplay-telemetry 1 0 1 1 0 0 0 0.0 0.0 0.0)))
+  (execute-wire-commands! w fp-mar)
+  (check-equal? (length (canary-bldg-orders naked-rax)) 0)
+  (check-equal? (length (canary-bldg-orders rx-rax)) 0)
+  (check-equal? (length (canary-bldg-orders tl-rax)) 1)
+
+  ;; Reactor Barracks accepts 2 simultaneous Marine (560) orders; naked accepts only 1
+  (define fp-m2
+    (fairplay-step-result
+     #f
+     (list (fairplay-unit-cmd 560 'none 0.0 0.0 0 (list (canary-bldg-tag rx-rax) (canary-bldg-tag naked-rax)) #f)
+           (fairplay-unit-cmd 560 'none 0.0 0.0 0 (list (canary-bldg-tag rx-rax) (canary-bldg-tag naked-rax)) #f))
+     (mk-fb 0 32.5 32.5)
+     (fairplay-telemetry 2 0 2 2 0 0 0 0.0 0.0 0.0)))
+  (execute-wire-commands! w fp-m2)
+  (check-equal? (length (canary-bldg-orders rx-rax)) 2)
+  (check-equal? (length (canary-bldg-orders naked-rax)) 1))
+
+(test-case "Protoss WarpGate cooldown and Pylon / WarpPrismPhasing power circles"
+  (define w (make-canary-world 'pvp_26_tempest_and_offscreen_robo 'unit_protoss 'Protoss 'Protoss))
+  (set-canary-world-minerals! w 1000)
+  (set-canary-world-gas! w 500)
+  (set-canary-world-researched-upgrades! w '(warp-gate-research))
+  (spawn-bldg! w 1 'pylon 35.0 35.0 #:ready? #t)
+  (spawn-bldg! w 1 'cybernetics-core 36.0 34.0 #:ready? #t)
+  (define wg (spawn-bldg! w 1 'warp-gate 34.0 36.0 #:ready? #t))
+  (define prism (spawn-unit! w 1 'warp-prism-phasing 90.0 90.0))
+
+  (check-true (point-has-ally-pylon-power? w 38.0 38.0))
+  (check-true (point-has-ally-pylon-power? w 92.0 90.0))
+  (check-false (point-has-ally-pylon-power? w 70.0 70.0))
+  (check-equal? (canary-unit-type prism) 'warp-prism-phasing)
+
+  ;; Warp-in Stalker (1414) at unpowered (70, 70) fails; inside Prism power (91, 90) succeeds and sets 23s cooldown!
+  (define fp-warp
+    (fairplay-step-result
+     #f
+     (list (fairplay-unit-cmd 1414 'point 70.0 70.0 0 (list (canary-bldg-tag wg)) #f)
+           (fairplay-unit-cmd 1414 'point 91.0 90.0 0 (list (canary-bldg-tag wg)) #f))
+     (mk-fb 0 90.0 90.0)
+     (fairplay-telemetry 2 0 2 2 0 0 0 0.0 0.0 0.0)))
+  (execute-wire-commands! w fp-warp)
+  (check-equal? (length (canary-world-pending-warps w)) 1)
+  (check-equal? (canary-bldg-warp-cd-sec wg) 23.0)
+  (advance-world-physics! w 120)
+  (check-equal? (hash-ref (canary-world-produced-counts w) 'stalker 0) 1))
+
+(test-case "Zerg Inject, Baneling morph cocoon, and CreepTumorBurrowed maturation"
+  (define w (make-canary-world 'zvt_210_marine_33_bane_lurker 'unit_zerg 'Zerg 'Terran))
+  (set-canary-world-minerals! w 800)
+  (set-canary-world-gas! w 400)
+  (spawn-bldg! w 1 'spawning-pool 35.0 35.0 #:ready? #t)
+  (spawn-bldg! w 1 'baneling-nest 36.0 32.0 #:ready? #t)
+  (define h0 (findf (lambda (b) (and (= (canary-bldg-owner b) 1) (eq? (canary-bldg-type b) 'hatchery)))
+                    (canary-world-buildings w)))
+  (define q (spawn-unit! w 1 'queen 33.5 33.5))
+  (set-canary-unit-energy! q 75.0)
+  (define zling (spawn-unit! w 1 'zergling 34.0 34.0))
+
+  ;; Issue Inject (251), Queen Tumor (3691), and Morph Baneling (4121)
+  (define fp-z
+    (fairplay-step-result
+     #f
+     (list (fairplay-unit-cmd 251 'unit 32.5 32.5 (canary-bldg-tag h0) (list (canary-unit-tag q)) #f)
+           (fairplay-unit-cmd 3691 'point 38.0 34.0 0 (list (canary-unit-tag q)) #f)
+           (fairplay-unit-cmd 4121 'none 0.0 0.0 0 (list (canary-unit-tag zling)) #f))
+     (mk-fb 0 32.5 32.5)
+     (fairplay-telemetry 3 0 3 3 0 0 0 0.0 0.0 0.0)))
+  (execute-wire-commands! w fp-z)
+  (check-equal? (canary-world-banelings-morphed w) 1)
+  (check-equal? (canary-unit-type zling) 'baneling-cocoon)
+
+  ;; Advance 30s (672 frames): Inject pops +3 larva (3 -> 6), Baneling hatches, Tumor matures & cools down!
+  (for ([_ (in-range 28)])
+    (advance-world-physics! w 24))
+  (check-equal? (hash-ref (canary-world-produced-counts w) 'baneling 0) 1)
+  (define larva-cnt
+    (count (lambda (u) (and (= (canary-unit-owner u) 1) (eq? (canary-unit-type u) 'larva)))
+           (canary-world-units w)))
+  (check-equal? larva-cnt 6)
+  (define burrowed-tumors
+    (filter (lambda (b) (and (= (canary-bldg-owner b) 1) (eq? (canary-bldg-type b) 'creep-tumor-burrowed)))
+            (canary-world-buildings w)))
+  (check-equal? (length burrowed-tumors) 1)
+  (check-equal? (canary-bldg-tumor-cd-sec (car burrowed-tumors)) 0.0)
+
+  ;; Multi-building CG 8 research smart-cast dispatches 2nd upgrade to idle Evolution Chamber #2
+  (define evo1 (spawn-bldg! w 1 'evolution-chamber 28.0 28.0 #:ready? #t))
+  (define evo2 (spawn-bldg! w 1 'evolution-chamber 30.0 28.0 #:ready? #t))
+  (set-canary-world-minerals! w 600)
+  (set-canary-world-gas! w 600)
+  (define fp-evos
+    (fairplay-step-result
+     #f
+     (list (fairplay-unit-cmd 1186 'none 0.0 0.0 0 (list (canary-bldg-tag evo1) (canary-bldg-tag evo2)) #f)
+           (fairplay-unit-cmd 1189 'none 0.0 0.0 0 (list (canary-bldg-tag evo1) (canary-bldg-tag evo2)) #f))
+     (mk-fb 0 32.5 32.5)
+     (fairplay-telemetry 2 0 2 2 0 0 0 0.0 0.0 0.0)))
+  (execute-wire-commands! w fp-evos)
+  (check-equal? (map canary-order-sym (canary-bldg-orders evo1)) '(zerg-melee-weapons-1))
+  (check-equal? (map canary-order-sym (canary-bldg-orders evo2)) '(zerg-ground-armor-1)))
+
+(test-case "Cliff elevation z, Reaper cliff jump, Sieged Tank 13t splash, and Psi Storm AoE"
+  (define w (make-canary-world 'all_mass_reaper_cliff_harass 'unit_combat 'Terran 'Terran))
+  ;; Reaper at (43.5, 48.0) z=8.0 jumps directly across unpathable cliff y=45..46 onto Main z=12.0!
+  (define rpr (spawn-unit! w 2 'reaper 40.0 48.0 #:order-ab 16 #:order-tx 40.0 #:order-ty 42.0))
+  (check-equal? (canary-unit-z rpr) 8.0)
+  (for ([_ (in-range 10)])
+    (advance-world-physics! w 8))
+  (check-true (< (canary-unit-y rpr) 44.0))
+  (check-equal? (canary-unit-z rpr) 12.0)
+
+  ;; Sieged Tank at 12.5t hits clumped Marines with 13t range + 1.25t splash; Psi Storm damages units in radius
+  (define tk (spawn-unit! w 2 'siege-tank-sieged 100.0 100.0 #:order-ab 18))
+  (define m1 (spawn-unit! w 1 'marine 88.0 100.0 #:order-ab 18))
+  (define m2 (spawn-unit! w 1 'marine 88.6 100.0 #:order-ab 18))
+  (set-canary-world-effects!
+   w (list (canary-effect 'psi-storm 2 88.0 100.0 1.5 28.0 2.0)))
+  (check-not-false tk)
+  (advance-world-physics! w 16)
+  (check-true (< (canary-unit-hp m1) 45.0))
+  (check-true (< (canary-unit-hp m2) 45.0)))
+
+;; =============================================================================
+;; 3. Closed-Loop Determinism & Canonical Suite Smoke Tests
+;; =============================================================================
+
+(test-case "closed-loop Canary world steps deterministically through bot-runtime + fairplay"
+  (define w1 (make-canary-world 'pvt_proxy_concussive_marauder 'det_a 'Terran 'Terran))
+  (define w2 (make-canary-world 'pvt_proxy_concussive_marauder 'det_b 'Terran 'Terran))
+  (for ([_ (in-range 25)])
+    (step-canary-world! w1 8)
+    (step-canary-world! w2 8))
+  (check-equal? (canary-world-frame w1) 200)
+  (check-equal? (canary-world-minerals w1) (canary-world-minerals w2))
+  (check-equal? (canary-world-gas w1) (canary-world-gas w2))
+  (check-equal? (canary-world-cam-x w1) (canary-world-cam-x w2))
+  (check-equal? (canary-world-cam-y w1) (canary-world-cam-y w2))
+  (check-equal? (length (canary-world-units w1)) (length (canary-world-units w2)))
+  (check-equal? (length (canary-world-buildings w1)) (length (canary-world-buildings w2))))
+
+(test-case "all 6 canonical scenarios are registered and short closed-loop subrun emits full telemetry"
+  (check-equal? (length CANONICAL-CANARY6-SCENARIOS) 6)
+  (define sr
+    (run-canary-subrun 'zvp_early_voidray_to_tempest 'short_smoke 'Zerg 'Protoss 45.0 #:dt-frames 8))
+  (check-equal? (hash-ref sr 'scenario_id) "zvp_early_voidray_to_tempest")
+  (check-true (> (hash-ref sr 'frames_simulated) 900))
+  (define fp (hash-ref sr 'fairplay))
+  (check-equal? (hash-ref fp 'fixation_4f_violations) 0)
+  (check-true (<= (hash-ref fp 'peak_60s_apm) 380.0))
+  (check-true (<= (hash-ref fp 'peak_60s_spm) 42.0)))

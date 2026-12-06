@@ -3834,9 +3834,22 @@
   (define blended-net-army-val
     (exact-round (+ (* (- 1.0 net-blend) (exact->inexact analytic-total-army-val))
                     (* net-blend (max (exact->inexact analytic-total-army-val) net-p50-target-val)))))
+  (define known-queen-cnt-ehp
+    (if (eq? erace 'Zerg) (hash-ref known-unit-counts-mut 'queen 0) 0))
+  (define ally-has-queen-burst-counter?
+    (and (list? ally-units)
+         (for/or ([au (in-list ally-units)])
+           (and (hash? au)
+                (memq (unit-type-sym au) '(ghost high-templar archon viper disruptor))))))
+  (define queen-transfuse-ehp-bonus
+    (if (and (>= known-queen-cnt-ehp 8) (not ally-has-queen-burst-counter?)) ; pro-data: >= 8 Queens form active Transfuse sustain network
+        (exact-round (* (- (owm-queen-transfuse-ehp-factor known-queen-cnt-ehp) 1.0)
+                        (exact->inexact (* known-queen-cnt-ehp 150)))) ; physics: 150M base cost per Queen
+        0))
   (define believed-total-army-val
     (min (* max-army-sup 110) ; physics: 110 max weighted value per supply cap
-         (max known-army-val analytic-total-army-val blended-net-army-val)))
+         (+ queen-transfuse-ehp-bonus
+            (max known-army-val analytic-total-army-val blended-net-army-val))))
   (define believed-total-army-sup
     (min max-army-sup
          (max analytic-total-army-sup
@@ -4636,6 +4649,10 @@
     (and (eq? erace 'Zerg)
          (or (>= seen-or-recent-queens 6) ; pro-data: >= 6 observed Queens signals mass-Queen army
              (>= off-pad-hatcheries 2)))) ; pro-data: >= 2 off-pad Hatcheries signals mass-Queen / macro-Hatch flood
+  (define q-ehp-mult
+    (if mass-queen-active?
+        (owm-queen-transfuse-ehp-factor (max seen-or-recent-queens (+ est-bases (* 2 off-pad-hatcheries))))
+        1.0))
   (define (support-only-unit? ut)
     (and (memq ut UNIT-PROJECTION-SUPPORT-ONLY)
          (not (and mass-queen-active? (eq? ut 'queen)))))
@@ -4687,20 +4704,22 @@
     (define proj-budget (* 0.65 (exact->inexact delta-val))) ; governor-param: 0.65 conservative projection share
     (define tot-wt
       (for/sum ([p (in-list core-weights)])
+        (define pw (if (and mass-queen-active? (eq? (car p) 'queen)) (* (cdr p) q-ehp-mult) (cdr p)))
         (define u-cost (exact->inexact (max 50 (+ (max 0 (sc2-min-cost (car p))) (max 0 (sc2-gas-cost (car p))))))) ; physics: unit cost
-        (* (cdr p) u-cost)))
+        (* pw u-cost)))
     (when (> tot-wt 0.0)
       (for ([p (in-list core-weights)])
         (define ut (car p))
         (define wt-cnt (cdr p))
         (define u-cost (max 50 (+ (max 0 (sc2-min-cost ut)) (max 0 (sc2-gas-cost ut))))) ; physics: unit cost floor
         (define u-sup (max 1 (sc2-supply-cost ut)))
-        (define share (* proj-budget (/ (* wt-cnt (exact->inexact u-cost)) tot-wt)))
+        (define eff-wt (if (and mass-queen-active? (eq? ut 'queen)) (* wt-cnt q-ehp-mult) wt-cnt))
+        (define share (* proj-budget (/ (* eff-wt (exact->inexact u-cost)) tot-wt)))
         (define raw-add (exact-floor (/ share (exact->inexact u-cost))))
         (define cap-add
           (cond
             [(and mass-queen-active? (eq? ut 'queen))
-             (max 6 (min 36 (exact-round (* 2.5 wt-cnt))))] ; pro-data: lifted mass-Queen projection ceiling
+             (max 8 (min 42 (exact-round (* 2.5 eff-wt))))] ; pro-data: Transfuse-scaled mass-Queen projection ceiling
             [(<= u-sup 1)
              (max 4 (min 18 (exact-round (* 2.5 wt-cnt))))] ; pro-data: 1-supply unit projection ceiling
             [else
@@ -4710,6 +4729,12 @@
           (hash-update! out ut (lambda (c) (+ c add-n)) 0)))))
   (for/hasheq ([(k v) (in-hash out)] #:when (> v 0))
     (values k v)))
+
+;; Smooth Transfuse-network EHP multiplier for massed Zerg Queens (`>= 8` Queens -> up to `1.65x` at `24+`).
+(define (owm-queen-transfuse-ehp-factor n-queens)
+  (if (< n-queens 8) ; pro-data: < 8 Queens correspond to normal creep/inject defense
+      1.0
+      (+ 1.0 (* 0.65 (min 1.0 (max 0.0 (/ (exact->inexact (- n-queens 6)) 18.0))))))) ; physics: 125 HP Transfuse network scaling across 6..24 Queens
 
 ;; Canonical upgrade normalization (including `burrow-or-subterranean-tech -> burrow` for Zerg
 ;; and dropping it for Terran/Protoss so Widow Mines never produce false-positive `burrow`!).

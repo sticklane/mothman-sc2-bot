@@ -1517,6 +1517,44 @@
                     (> (flvector-ref ps-lead-choke 1) (flvector-ref ps-neutral 1)))
                (format "W30 bilateral posture (~a): +8wk/+800res lead into 0.85x unfavorable trade stages/holds instead of throwing army" r)))
 
+;; -----------------------------------------------------------------------------
+;; 16. Wave 33: Post-Pressure Worker-Depleted Recovery & Saturated 2-Base Catchup
+;; -----------------------------------------------------------------------------
+(for ([r '(Zerg Terran Protoss)])
+  (define gf-wk-rec
+    (make-belief-consistent-goal-features
+     #:race r #:workers 16.0 #:ready-bases 2 #:ready-geysers 2
+     #:avail-min 210.0 #:avail-gas 90.0
+     #:our-bases 2 #:enemy-estimated-bases 3
+     #:cheese-window-rem 0.0 #:t2-ready #t
+     #:ally-army-supply 16.0 #:ally-army-val 950.0
+     #:visible-enemy-val 0.0 #:believed-enemy-val 3400.0
+     #:home-enemy-val 0.0 #:imminent-enemy-supply 26.0))
+  (define y-wk-rec (evaluate-goal-cortex gf-wk-rec))
+  (check-true! (>= (goal-activations-workers y-wk-rec) 0.65)
+               (format "W33 post-pressure worker recovery (~a): 16w on 2b with home clear keeps workers >= 0.65 (got ~a)"
+                       r (goal-activations-workers y-wk-rec)))
+  (check-true! (> (goal-activations-hold y-wk-rec) (goal-activations-push y-wk-rec))
+               (format "W33 post-pressure worker recovery (~a): stages/holds instead of drip-feeding outnumbered army" r))
+
+  (define gf-2b-reexp
+    (make-belief-consistent-goal-features
+     #:race r #:workers 37.0 #:ready-bases 2 #:ready-geysers 3
+     #:avail-min 360.0 #:avail-gas 140.0
+     #:patch-depletion-urg 0.35
+     #:our-bases 2 #:enemy-estimated-bases 4.5
+     #:cheese-window-rem 0.0 #:t2-ready #t
+     #:ally-army-supply 28.0 #:ally-army-val 1800.0
+     #:visible-enemy-val 0.0 #:believed-enemy-val 4500.0
+     #:home-enemy-val 0.0 #:imminent-enemy-supply 22.0))
+  (define y-2b-reexp (evaluate-goal-cortex gf-2b-reexp))
+  (check-true! (>= (goal-activations-expand y-2b-reexp) 0.42)
+               (format "W33 post-pressure 2b re-expansion (~a): saturated 2b behind 4.5b enemy keeps expand >= 0.42 (got ~a)"
+                       r (goal-activations-expand y-2b-reexp)))
+  (check-true! (and (< (goal-activations-push y-2b-reexp) 0.20)
+                    (> (goal-activations-hold y-2b-reexp) (goal-activations-push y-2b-reexp)))
+               (format "W33 post-pressure 2b re-expansion (~a): holds defensively while escrowing 3rd base" r)))
+
 (unless (null? fail-msgs)
   (error 'goal-cortex-test "~a assertions failed: ~s" (length fail-msgs) (reverse fail-msgs)))
 (printf "  [PASS] goal-cortex-test.rkt: ~a/~a assertions passed.\n" pass-count pass-count)

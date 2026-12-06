@@ -19,9 +19,10 @@
    [21  barracks-techlab #:resaturate-gas #t]         ; 2:02 TechLab on Barracks #1 for ~265s Stim
    [22  supply-depot]
    [@barracks-techlab stimpack]                       ; 2:25 Stimpack start -> ~265s completion
-   [@fac factory-techlab]
-   [@fac starport]                                    ; 2:45 1-1-1 Starport
-   [@factory-techlab siege-tank]                      ; 3:05 Defensive Siege Tank #1
+   [@fac hellion 2]                                   ; 2:23 Pair of Hellions before TechLab for Reaper/map safety
+   [@fac starport]                                    ; 2:45 1-1-1 Starport in parallel with Hellions
+   [@starport factory-techlab]                        ; TechLab after 2 Hellions are out
+   [@factory-techlab siege-tank]                      ; Defensive Siege Tank #1
    [@starport viking-fighter]                         ; 3:10 Air control Viking #1
    [@command-center orbital-command #:total 2]
    [30  starport-techlab]
@@ -39,7 +40,7 @@
 
   #:handoff
   (#:at (all-steps-started?)
-   #:comp ([marine 0.45] [siege-tank 0.25] [viking-fighter 0.15] [medivac 0.15])
+   #:comp ([marine 0.32] [marauder 0.15] [siege-tank 0.25] [viking-fighter 0.14] [medivac 0.14])
    #:tech-chain (barracks-reactor starport-reactor armory)
    #:upgrades (terran-infantry-weapons-1 combat-shield terran-infantry-armor-1
                terran-infantry-weapons-2 terran-ship-weapons-1)))

@@ -392,6 +392,56 @@
                  (record-spike-eta! osym (* (- 1.0 (exact->inexact p0)) dur) p0)])))))))
   best-eta)
 
+;; Returns `(values dedup-ready-th-pts raw-th-cnt live-mining-bases)` for completed grounded TownHalls.
+(define (compute-live-mining-bases-and-th-pts input fp r-bases r-geysers mw workers sec)
+  (define anchors-ht (macro-step-input-anchors-xy input))
+  (define mps (if (and (hash? anchors-ht) (list? (hash-ref anchors-ht 'mineral-patches #f)))
+                  (hash-ref anchors-ht 'mineral-patches) '()))
+  (define raw-ths
+    (if (frame-perception? fp)
+        (filter-map (lambda (th)
+                      (and (hash? th) (not (eq? (hash-ref th 'flying? #f) #t)) (not (eq? (hash-ref th 'is-flying #f) #t))
+                           (>= (exact->inexact (hash-ref th 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)
+                           (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))
+                           (list th (exact->inexact (hash-ref th 'x)) (exact->inexact (hash-ref th 'y)))))
+                    (frame-perception-ally-ths fp))
+        '()))
+  (define dedup-ths
+    (reverse (for/fold ([acc '()]) ([rec (in-list raw-ths)])
+               (if (for/or ([ex (in-list acc)])
+                     (<= (+ (sqr (- (second rec) (second ex))) (sqr (- (third rec) (third ex)))) 196.0)) ; physics: 14.0t^2 pad sep
+                   acc (cons rec acc)))))
+  (define gas-bldgs (if (frame-perception? fp) (frame-perception-ally-gas-bldgs fp) '()))
+  (define live-cnt
+    (cond
+      [(and (hash? anchors-ht) (real? (hash-ref anchors-ht 'live-mining-bases #f)))
+       (ht-int anchors-ht 'live-mining-bases 0)]
+      [(pair? dedup-ths)
+       (for/sum ([rec (in-list dedup-ths)])
+         (define th (first rec)) (define tx (second rec)) (define ty (third rec))
+         (define min-ok?
+           (cond
+             [(pair? mps)
+              (>= (for/sum ([mp (in-list mps)] #:when (and (hash? mp) (real? (hash-ref mp 'x #f)) (real? (hash-ref mp 'y #f))))
+                    (if (<= (+ (sqr (- (exact->inexact (hash-ref mp 'x)) tx)) (sqr (- (exact->inexact (hash-ref mp 'y)) ty))) 144.0) ; physics: 12.0t^2
+                        (max 0.0 (exact->inexact (or (hash-ref mp 'mineral-contents #f) (hash-ref mp 'minerals #f) 0))) 0.0))
+                  300.0)] ; physics: >= 300 local remaining minerals
+             [(real? (or (hash-ref th 'remaining-minerals #f) (hash-ref th 'mineral-contents #f)))
+              (>= (exact->inexact (or (hash-ref th 'remaining-minerals #f) (hash-ref th 'mineral-contents 0))) 300.0)] ; physics: >= 300M
+             [(real? (hash-ref th 'ideal-harvesters #f)) (>= (ht-int th 'ideal-harvesters 16) 2)] ; physics: >= 1 live patch
+             [else (not (and (= mw 0) (= r-geysers 0) (>= workers 6) (>= sec 480.0)))])) ; physics: depleted check
+         (define gas-ok?
+           (for/or ([gb (in-list gas-bldgs)]
+                    #:when (and (hash? gb) (>= (exact->inexact (hash-ref gb 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)
+                                (real? (hash-ref gb 'x #f)) (real? (hash-ref gb 'y #f))))
+             (and (<= (+ (sqr (- (exact->inexact (hash-ref gb 'x)) tx)) (sqr (- (exact->inexact (hash-ref gb 'y)) ty))) 144.0) ; physics: 12.0t^2
+                  (> (exact->inexact (or (hash-ref gb 'vespene #f) (hash-ref gb 'vespene-contents #f) 1500)) 0.0)
+                  (> (ht-int gb 'ideal-harvesters 3) 0))))
+         (if (or min-ok? gas-ok?) 1 0))]
+      [(and (= mw 0) (= r-geysers 0) (>= workers 6) (>= sec 480.0)) 0] ; physics: all patches & geysers depleted
+      [else (max 1 r-bases)]))
+  (values (map (lambda (rec) (cons (second rec) (third rec))) dedup-ths) (length raw-ths) live-cnt))
+
 (define (plan-worker-and-expand! st ledger input bo-front #:goals [goals #f])
   (define race (macro-step-input-race input))
   (define enemy-race (macro-step-input-enemy-race input))
@@ -790,10 +840,34 @@
     (+ enemy-est-bases
        (max zerg-ahead-bonus econ-lead-base-bonus (if (eq? posture 'anti-turtle) 1 0))))
 
+  (define anchor-mps-we
+    (if (and (hash? anchors-ht) (list? (hash-ref anchors-ht 'mineral-patches #f)))
+        (hash-ref anchors-ht 'mineral-patches)
+        '()))
   (define-values (min-half-deplete-sec expiring-bases tot-rem-min)
     (if (frame-perception? fp)
-        (fp-base-half-depletion-horizon-sec fp)
+        (if (pair? anchor-mps-we)
+            (fp-base-half-depletion-horizon-sec fp anchor-mps-we)
+            (fp-base-half-depletion-horizon-sec fp))
         (values +inf.0 0 +inf.0)))
+  (define-values (dedup-ready-th-pts raw-grounded-th-cnt live-mining-bases)
+    (compute-live-mining-bases-and-th-pts input fp r-bases r-geysers mw workers sec))
+  (define enemy-within-24t-of-th?
+    (if (and (frame-perception? fp) (pair? dedup-ready-th-pts))
+        (let ([egrid (frame-perception-enemy-all-grid fp)])
+          (for/or ([pt (in-list dedup-ready-th-pts)])
+            (fp-grid-ormap-within
+             egrid (car pt) (cdr pt) 24.0 ; physics: 24.0t TownHall defense perimeter
+             (lambda (e _d2)
+               (and (not (fp-entry-bldg? e)) (not (fp-entry-true-worker? e))))
+             #:include-bldgs? #f)))
+        (and under-attack? (>= home-val-18 100.0)))) ; physics: >= 100 inner-18t combat value fallback
+  (define mined-out-emergency-expand?
+    (and (>= r-bases 1)
+         (< t-bases max-bases-cap)
+         (= pend-bases 0)
+         (or (< live-mining-bases (min 2 t-bases)) ; physics: initial bases mined out (< 2 live mining bases)
+             (and (>= t-bases 2) (= r-geysers 0) (> (ht-int tot geyser-sym 0) 0) (>= sec 480.0))))) ; physics: all built geysers depleted
   (define th-lead-sec (race-townhall-half-deplete-lead-sec race))
   (define raw-halving?
     (or (<= min-half-deplete-sec th-lead-sec) (> expiring-bases 0)))
@@ -867,13 +941,14 @@
          cap-air-proactive-bases
          catchup-desired-bases
          (if threat-covered? owm-match-bases 1)
-         (if (or patch-halving-due? sat-expand-due? bank-surge-due?)
+         (if (or mined-out-emergency-expand? patch-halving-due? sat-expand-due? bank-surge-due?)
              (add1 t-bases)
              t-bases)))
   ;; Hold greedy 4th+ base while uncovered against a sharp 2-base / +2 timing unless mining out or >=1800M bank
   (define desired-bases-unclamped
     (if (and timing-hold-active?
              (>= desired-bases-unclamped0 4)
+             (not mined-out-emergency-expand?)
              (not patch-halving-due?)
              (< (- (resource-ledger-avail-min ledger) larva-spend-headroom) WE-DUAL-EXPAND-BANK-MIN))
         (max 3 t-bases)
@@ -924,7 +999,8 @@
         (* 0.75 (+ (resource-ledger-m-rate-sec ledger)
                    (resource-ledger-g-rate-sec ledger))))) ; governor-param: >= 0.75x income-matched facility drain
   (define b4-unlocked?
-    (or b4-patches-low?
+    (or mined-out-emergency-expand?
+        b4-patches-low?
         (>= (resource-ledger-avail-min ledger) 900) ; physics: >= 900M high bank surge escape hatch
         (and econ-lead-consolidating?
              threat-covered?
@@ -944,7 +1020,17 @@
     (if (and (>= desired-bases-unclamped 4) (not b4-unlocked?))
         (max 3 t-bases)
         desired-bases-unclamped))
-  (define target-bases (min max-bases-cap desired-bases-raw))
+  (define one-base-stabilized-nat-due?
+    (and (= t-bases 1)
+         (= pend-bases 0)
+         (>= sec 315.0) ; pro-data: >= 5:15 1-base harass stabilization break-out window
+         (>= ally-army-sup 20.0) ; physics: >= 20 standing defender supply dominates 1-base harass
+         (or (< home-val-18 BO-HOME-THREAT-VAL-34)
+             (>= ally-army-sup (* 2.0 (max 1.0 imm-enemy-sup)))))) ; physics: >= 2.0x defender overmatch breaks cliff-Reaper 1-base lock
+  (define target-bases
+    (min max-bases-cap
+         (max desired-bases-raw
+              (if one-base-stabilized-nat-due? 2 1)))) ; pro-data: unlock Natural target-bases=2 once 1-base defense stabilizes
 
   (define max-pend-exp
     (if (>= (resource-ledger-avail-min ledger) WE-DUAL-EXPAND-BANK-MIN) 2 1))
@@ -954,36 +1040,47 @@
       [(Protoss) (> (count-equivalent-structures tot 'cybernetics-core) 0)]
       [else      (> (count-equivalent-structures tot 'barracks) 0)]))
   (define high-bank-expand-override?
-    (and (>= t-bases 2) ; pro-data: >= 2 established bases before high-bank expansion under perimeter pressure
-         (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY) ; sc2-constant: < 200 max supply
-         (>= (- (resource-ledger-avail-min ledger) larva-spend-headroom)
-             WE-DUAL-EXPAND-BANK-MIN)
-         (< home-val-18 BO-HOME-THREAT-VAL-34))) ; physics: no active enemy army inside 18t inner mineral line
+    (and (or (and (>= t-bases 2)
+                  (>= (- (resource-ledger-avail-min ledger) larva-spend-headroom)
+                      WE-DUAL-EXPAND-BANK-MIN)
+                  (< home-val-18 BO-HOME-THREAT-VAL-34))
+             (and one-base-stabilized-nat-due?
+                  (>= (- (resource-ledger-avail-min ledger) larva-spend-headroom)
+                      275))) ; physics: >= 275M funds 400M Natural Nexus/CC within <= 10s
+         (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY))) ; sc2-constant: < 200 max supply
+  (define mined-out-expand-safe?
+    (and mined-out-emergency-expand?
+         (not (eq? posture 'defend-worker-rush))
+         (< home-val-18 BO-HOME-THREAT-VAL-34))) ; physics: safe to replace mined-out base when inner TH is unbreached
   (define expand-safe?
-    (and (or (not (memq posture '(defend-worker-rush defend-rush cheese-commit)))
-             (and (eq? posture 'defend-rush) high-bank-expand-override?))
-         (or (not cheese-followup?) root-tech-ready-for-expand?)
-         (or (= t-bases 0)
-             (and (= t-bases 1) (not under-attack?)) ; pro-data: never lock peaceful 1-base macro out of natural
-             (and post-pressure-catchup?
-                  (or (< t-bases 2)
-                      (and (< t-bases enemy-est-bases)
-                           (or (>= ally-army-sup (* 0.35 s-safe)) ; governor-param: >= 0.35x parity catch-up 3rd base
-                               (< imm-enemy-sup 6.0))))) ; physics: < 6 reachable enemy supply allows catch-up expand
-             threat-covered?
-             (and cap-air-turtle-regime?
-                  (or (>= ally-army-sup (* 0.35 s-safe)) ; governor-param: proactive map control vs slow capital fleet
-                      bank-surge-due?))
-             (and (not under-attack?)
-                  (not timing-hold-active?)
-                  (< owm-raider-val 450.0) ; physics: hold 3rd+ expand vs >= 450 raider pack until threat-covered?
-                  (>= ally-army-sup (* 0.50 s-safe))) ; governor-param: peaceful map allows >= 0.50x s-safe expand
-             map-pinned?
-             bank-surge-due?
-             high-bank-expand-override?)))
+    (or mined-out-expand-safe?
+        (and (or (not (memq posture '(defend-worker-rush defend-rush cheese-commit)))
+                 (and (eq? posture 'defend-rush)
+                      (or high-bank-expand-override? one-base-stabilized-nat-due?)))
+             (or (not cheese-followup?) root-tech-ready-for-expand?)
+             (or (= t-bases 0)
+                 (and (= t-bases 1) (not under-attack?)) ; pro-data: never lock peaceful 1-base macro out of natural
+                 (and post-pressure-catchup?
+                      (or (< t-bases 2)
+                          (and (< t-bases enemy-est-bases)
+                               (or (>= ally-army-sup (* 0.35 s-safe)) ; governor-param: >= 0.35x parity catch-up 3rd base
+                                   (< imm-enemy-sup 6.0))))) ; physics: < 6 reachable enemy supply allows catch-up expand
+                 threat-covered?
+                 (and cap-air-turtle-regime?
+                      (or (>= ally-army-sup (* 0.35 s-safe)) ; governor-param: proactive map control vs slow capital fleet
+                          bank-surge-due?))
+                 (and (not under-attack?)
+                      (not timing-hold-active?)
+                      (< owm-raider-val 450.0) ; physics: hold 3rd+ expand vs >= 450 raider pack until threat-covered?
+                      (>= ally-army-sup (* 0.50 s-safe))) ; governor-param: peaceful map allows >= 0.50x s-safe expand
+                 map-pinned?
+                 bank-surge-due?
+                 one-base-stabilized-nat-due?
+                 high-bank-expand-override?))))
   (define want-expand-now?
     (or (= t-bases 0)
-        (and (or handoff-active? cheese-followup? post-pressure-catchup?)
+        (and (or handoff-active? cheese-followup? post-pressure-catchup?
+                 one-base-stabilized-nat-due? mined-out-emergency-expand?)
              expand-safe?
              (< t-bases target-bases)
              (< pend-bases max-pend-exp))))
@@ -1022,34 +1119,9 @@
       [else
        (prog->pretrain 0.50)])) ; physics: 50% progress fallback for 1 completing TH (never multiplied by pend-bases)
   (define std-g (max 0 (- r-geysers rich-geysers)))
-  ;; Deduplicate grounded completed TownHalls at 14.0t when full perception is present
-  ;; so in-base macro Hatcheries / extra CCs never inflate mineral-line or geyser-vent counts!
-  (define fp-grounded-ready-th-pts
-    (if (frame-perception? fp)
-        (filter-map
-         (lambda (th)
-           (and (hash? th)
-                (not (eq? (hash-ref th 'flying? #f) #t))
-                (not (eq? (hash-ref th 'is-flying #f) #t))
-                (>= (exact->inexact (hash-ref th 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)
-                (real? (hash-ref th 'x #f))
-                (real? (hash-ref th 'y #f))
-                (cons (exact->inexact (hash-ref th 'x))
-                      (exact->inexact (hash-ref th 'y)))))
-         (frame-perception-ally-ths fp))
-        '()))
-  (define dedup-ready-th-pts
-    (reverse
-     (for/fold ([acc '()]) ([pt (in-list fp-grounded-ready-th-pts)])
-       (if (for/or ([ex (in-list acc)])
-             (define dx (- (car pt) (car ex)))
-             (define dy (- (cdr pt) (cdr ex)))
-             (<= (+ (* dx dx) (* dy dy)) 196.0)) ; physics: 14.0t^2 distinct expansion pad separation
-           acc
-           (cons pt acc)))))
   (define active-mining-bases
     (if (and (pair? dedup-ready-th-pts)
-             (>= (length fp-grounded-ready-th-pts) r-bases))
+             (>= raw-grounded-th-cnt r-bases))
         (max 1 (length dedup-ready-th-pts))
         (max 1 r-bases)))
   (define ready-safe-bases
@@ -1057,16 +1129,19 @@
         (let* ([egrid (frame-perception-enemy-all-grid fp)]
                [overrun-cnt
                 (for/sum ([pt (in-list dedup-ready-th-pts)])
-                  (define inner-val 0.0)
+                  (define heavy-val 0.0)
+                  (define raider-val 0.0)
                   (fp-grid-for-each-within
                    egrid (car pt) (cdr pt) 13.0 ; physics: 13.0t direct mineral-line overrun radius
                    (lambda (e _d2)
                      (unless (or (fp-entry-bldg? e) (fp-entry-true-worker? e))
-                       (set! inner-val
-                             (+ inner-val
-                                (exact->inexact (sc2-combat-unit-resource-value (fp-entry-sym e)))))))
+                       (define esym (fp-entry-sym e))
+                       (define ev (exact->inexact (sc2-combat-unit-resource-value esym)))
+                       (if (memq esym '(reaper adept hellion oracle banshee mutalisk))
+                           (set! raider-val (+ raider-val ev))
+                           (set! heavy-val (+ heavy-val ev)))))
                    #:include-bldgs? #f)
-                  (if (>= inner-val 300.0) 1 0))]) ; physics: >= 300 combat value inside mineral line = overrun
+                  (if (or (>= heavy-val 300.0) (>= raider-val 900.0)) 1 0))]) ; physics: transient raiders do not mark base lost
           (max 1 (- active-mining-bases overrun-cnt)))
         active-mining-bases))
   (define w-phys
@@ -1082,20 +1157,34 @@
       [(and post-pressure-catchup? (= r-bases 1) (> pend-bases 0))
        6] ; physics: 6-worker catch-up transfer buffer while Natural TownHall completes
       [else 0]))
+  (define midgame-raider-buf
+    (if (and (>= sec 300.0)
+             (= active-mining-bases 2)
+             (or (eq? posture 'defend-rush)
+                 (>= owm-raider-val 100.0)
+                 (and (not handoff-active?) (>= own-workers-lost 1)))) ; pro-data: 2-base raider/rush recovery buffer
+        4 ; physics: +2 workers per base on 2 bases (38 + 4 = 42)
+        0))
   (define w-buf
     (if exp-active?
-        (max opening-nat-grace (* 3 (max 1 r-bases))) ; physics: 3-worker transfer buffer per ready base while expanding
-        opening-nat-grace))
+        (max opening-nat-grace midgame-raider-buf (* 3 (max 1 r-bases))) ; physics: 3-worker transfer buffer per ready base
+        (max opening-nat-grace midgame-raider-buf)))
 
   ;; Condition `pro-w0` on the active strategic regime (`two-base-timing` / `defensive-anti-allin`
   ;; worker band when uncovered against a sharp timing push; clean pro macro curve in standard macro).
   (define pro-w-macro (pro-target-workers-at race enemy-race frame))
+  (define pt-safe-townhall-ramp?
+    (and (memq race '(Terran Protoss))
+         (>= r-bases 2) ; pro-data: >= 2 bases P/T disjoint TownHall throughput saturates continuously
+         (or (>= sec 365.0) (not timing-hold-active?)) ; pro-data: >= 6:05 overrides timing-hold stall while preserving 6:00 push
+         (not enemy-within-24t-of-th?)
+         (not (memq posture '(defend-worker-rush cheese-commit)))))
   (define pro-w0
     (cond
       [(memq posture '(defend-worker-rush defend-rush cheese-commit))
        (pro-target-workers-at race enemy-race frame
                               #:scenario-weights (and (pair? scen-weights) scen-weights))]
-      [timing-hold-active?
+      [(and timing-hold-active? (not pt-safe-townhall-ramp?))
        (define mu-key (pro-matchup-key race enemy-race))
        (define tb-band (pro-scenario-metric-band-at mu-key 'two-base-timing 'workers sec))
        (define da-band (pro-scenario-metric-band-at mu-key 'defensive-anti-allin 'workers sec))
@@ -1168,7 +1257,10 @@
   (define end-w-cap
     (if (or (>= frame 14784) ; pro-data: >= 11:00 endgame worker shedding window
             (>= (macro-step-input-supply-used input) 192)) ; physics: >= 192 maxout supply pinch
-        (min race-macro-cap raw-end-w-cap)
+        (min race-macro-cap
+             (if (and (>= t-bases 2) (< (macro-step-input-supply-used input) 180)) ; physics: < 180 supply preserves >= 38w base recovery
+                 (max 38 raw-end-w-cap)
+                 raw-end-w-cap))
         race-macro-cap))
 
   ;; Zerg structures consume a live Drone when morphed; keep +3 Drone morph-replacement lead
@@ -1183,29 +1275,43 @@
     (if (goal-activations? goals) (goal-activations-workers goals) 0.80)) ; governor-param: default 0.80 worker activation
   (define base-pro-ceil
     (inexact->exact (ceiling (+ pro-w zerg-morph-lead))))
+  (define macro-pro-ceil
+    (inexact->exact (ceiling (+ pro-w-macro zerg-morph-lead))))
   (define terran-multi-base-floor
     (cond
       [(and (>= r-bases 4) cap-air-turtle-regime?) 60] ; pro-data: 60 SCVs on 4+ bases funds 6-8 gas anti-capital air
       [cap-air-turtle-regime?                      52] ; pro-data: 52 SCVs on 3 bases funds 6-gas Starport transition
       [else                                        46])) ; pro-data: >= 46w floor on 3+ bases fixes 1-base-skewed TvT curve
   (define midgame-sat-floor-active?
-    (and handoff-active?
-         (not (memq posture '(defend-worker-rush cheese-commit)))
-         (or (>= sec 300.0) ; pro-data: >= 5:00 midgame saturation floor prevents 16..22 W* collapse
-             (>= active-mining-bases 3)))) ; pro-data: >= 3 ready mining bases requires multi-base worker floor
+    (and (not (memq posture '(defend-worker-rush cheese-commit)))
+         (or (>= sec 300.0) ; pro-data: >= 5:00 midgame saturation floor prevents 16..22 W* collapse even pre-handoff
+             (and handoff-active? (>= active-mining-bases 3))
+             (and pt-safe-townhall-ramp? (>= sec 240.0))))) ; pro-data: >= 4:00 continuous P/T TownHall worker ramp
   (define midgame-base-sat-floor
     (if midgame-sat-floor-active?
         (let* ([raw-fl (min race-macro-cap
                             (+ (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE ready-safe-bases)
                                (* SC2-IDEAL-WORKERS-PER-GEYSER std-g)
-                               (* 2 rich-geysers)))] ; physics: 16*ready_safe_bases + 3*std_geysers + 2*rich_geysers
+                               (* 2 rich-geysers)
+                               (if (and (memq race '(Terran Protoss)) (>= sec 300.0) (>= ready-safe-bases 2))
+                                   (* 2 ready-safe-bases) ; physics: +2 P/T oversat/raider recovery per base (42 on 2b)
+                                   0)))]
                [curve-paced-fl
                 (cond
-                  [(>= sec 510.0) raw-fl] ; pro-data: >= 8:30 saturates all active bases up to race_macro_cap (fixes 55w cap on 8b)
+                  [(>= sec 510.0) raw-fl] ; pro-data: >= 8:30 saturates all active bases up to race_macro_cap
+                  [pt-safe-townhall-ramp?
+                   (min raw-fl
+                        (max base-pro-ceil
+                             macro-pro-ceil
+                             (if (and (>= sec 365.0) (>= ready-safe-bases 3))
+                                 48 ; pro-data: >= 48w post-6:05 3-base P/T floor fixes 31w PvP/TvT mirror stall
+                                 0)))] ; pro-data: unbreached P/T TownHalls track full pro worker ramp
                   [(eq? posture 'defend-rush)
-                   (min raw-fl (max 48 base-pro-ceil))] ; pro-data: >= 48w floor on 3+ bases under defend-rush (fixes 16..22 W* collapse)
+                   (min raw-fl (max (if (>= ready-safe-bases 3) 48 42) base-pro-ceil))] ; pro-data: >= 42w on 2b / >= 48w on 3b under defend-rush
+                  [(and (memq race '(Terran Protoss)) (>= sec 300.0))
+                   (min raw-fl (max (if (>= ready-safe-bases 2) 40 22) base-pro-ceil))] ; pro-data: >= 40w P/T floor on 2+ bases past 5:00
                   [else
-                   (min raw-fl base-pro-ceil)])]) ; pro-data: < 8:30 tracks empirical pro worker ramp without starving 6m/8m army
+                   (min raw-fl base-pro-ceil)])])
           (if (and (eq? race 'Zerg)
                    timing-hold-active?
                    (not (eq? posture 'defend-rush)))
@@ -1214,11 +1320,11 @@
         0))
   (define eff-pro-ceil
     (max midgame-base-sat-floor
-         (if (and (eq? race 'Terran)
+         (if (and (memq race '(Terran Protoss))
                   handoff-active?
                   (memq posture '(macro-expand counter-timing anti-turtle))
                   (>= r-bases 3)     ; pro-data: >= 3 ready bases unlocks multi-base mirror worker floor
-                  (>= sec 330.0)     ; pro-data: >= 5:30 3-base saturation window
+                  (>= sec 365.0)     ; pro-data: >= 6:05 3-base saturation window
                   (>= g-workers-prelim 0.50)) ; governor-param: >= 0.50 neural worker activation
              (max base-pro-ceil (min w-phys terran-multi-base-floor))
              base-pro-ceil)))
@@ -1234,9 +1340,17 @@
     (or (eq? posture 'defend-worker-rush)
         (and under-attack? (< ally-army-sup 6.0)) ; physics: < 6 army supply during active in-base attack
         (> imm-home-thr 0.70))) ; governor-param: > 0.70 imminent home threat yields 100% Larvae to defenders
+  (define peaceful-drone-surge-cap 53) ; pro-data: 53w 3-base opening ceiling before blended 53->64w Drone+Army ramp
+  (define zerg-gas-bank-flush-due?
+    (and (eq? race 'Zerg)
+         handoff-active?
+         (>= workers (if (eq? enemy-race 'Zerg) 52 53)) ; pro-data: >= 52w ZvZ / >= 53w ZvP-ZvT starts gas-army hatch lead time
+         (>= (resource-ledger-avail-gas ledger) 250))) ; physics: >= 250G unspent Vespene shifts Larvae into gas army
   (define zerg-peaceful-droning?
     (and (not under-attack?)
          (not timing-hold-active?)
+         (not zerg-gas-bank-flush-due?)
+         (< workers peaceful-drone-surge-cap)
          (< imm-enemy-sup 4.0) ; physics: < 4 reachable enemy supply = passive opening/natural posture
          (>= ally-army-sup (max 6.0 s-safe)))) ; pro-data: >= 6 standing army supply & safety floor covered
   (define worker-loss-recovery-active?
@@ -1253,7 +1367,10 @@
     (cond
       [(not (eq? race 'Zerg)) 1.0]
       [zerg-acute-breach? 0.0]
-      [(or (and (not handoff-active?) (not under-attack?) (< imm-enemy-sup 4.0)) ; physics: < 4 supply peaceful opening
+      [(or (and (not handoff-active?)
+                (not under-attack?)
+                (< imm-enemy-sup 4.0)
+                (< workers peaceful-drone-surge-cap)) ; physics: < 4 supply peaceful opening up to Drone benchmark
            zerg-peaceful-droning?)
        1.0]
       [(and worker-loss-recovery-active? (< workers 38)) ; pro-data: < 38w raid recovery prioritizes Drone replacement
@@ -1268,6 +1385,28 @@
        (max 0.65 raw-goal-larva-frac)] ; governor-param: >= 0.65 Drone Larva recovery floor when home is safe
       [(and (eq? posture 'defend-rush) (>= active-mining-bases 3) (< workers 44)) ; pro-data: < 44w on 3+ bases under defend-rush prevents Drone collapse
        (max 0.35 raw-goal-larva-frac)] ; governor-param: >= 0.35 Larva Drone share on under-saturated 3+ bases
+      [zerg-gas-bank-flush-due?
+       (cond
+         [(and (<= frame 10800) ; pro-data: <= 8:02 (10800f) 8m worker benchmark window
+               (>= workers (if (eq? enemy-race 'Zerg) 54 64)) ; pro-data: 54w ZvZ vs 64w ZvT/ZvP 8m Drone target
+               (< (resource-ledger-avail-min ledger) 200)) ; physics: < 200M mineral liquidity floor
+          0.0] ; physics: 0.0 breaks <200M Zeno Drone nibble once 8m worker target (64w) is met
+         [(< (resource-ledger-avail-min ledger) 200)
+          (min (if (<= frame 10800) 0.48 0.50) raw-goal-larva-frac)] ; governor-param: 0.48 reaches 64w+3100 army by 8m, 0.50 reaches 72w by 10m
+         [else
+          (min 0.50 raw-goal-larva-frac)])]
+      [(and (not under-attack?)
+            (not timing-hold-active?)
+            (< imm-enemy-sup 4.0) ; physics: < 4 reachable enemy supply = peaceful opening
+            (<= frame 7952) ; pro-data: <= 5:55 (7952f) 6:00 Zerg pro Drone ramp window
+            (< workers (if (eq? enemy-race 'Zerg) 43 50))) ; pro-data: 43w ZvZ mirror vs 50w ZvP/ZvT 6m Drone target
+       (max 0.82 raw-goal-larva-frac)] ; governor-param: >= 0.82 Drone Larva share hits 6:00 pro Drone benchmark
+      [(and (>= workers peaceful-drone-surge-cap) (not worker-loss-recovery-active?))
+       (min (cond
+              [(>= frame 10800) 0.55] ; governor-param: post-8:02 climbs 64w -> 72w+ for 10m saturation
+              [(>= workers (if (eq? enemy-race 'Zerg) 54 64)) 0.15] ; governor-param: once 64w met, pour Larvae into 8m army
+              [else 0.48]) ; governor-param: 53->64w blended ramp hits 64w + 5th base + 3100+ army by 8m
+            raw-goal-larva-frac)]
       [else raw-goal-larva-frac]))
 
   ;; 4 & 5. Paced Expansion Escrow vs Disjoint TownHall Worker Continuity (Law B):
@@ -1332,10 +1471,12 @@
       [else 0]))
 
   (define catchup-nat-urgent?
-    (and post-pressure-catchup? (< t-bases 2) (= pend-bases 0)))
+    (or (and post-pressure-catchup? (< t-bases 2) (= pend-bases 0))
+        mined-out-emergency-expand?))
   (define (try-commit-or-reserve-expansion!)
     (when (and want-expand-now?
                (or (= urgent-combat-spike-min-headroom 0)
+                   mined-out-emergency-expand?
                    patch-halving-due?
                    bank-surge-due?
                    (>= (resource-ledger-avail-min ledger)
@@ -1365,17 +1506,19 @@
                         1
                         exp-xy
                         (cond
-                          [catchup-nat-urgent? 'expand-catchup-natural]
-                          [patch-halving-due?  'expand-patch-depletion]
-                          [bank-surge-due?     'expand-bank-surge]
-                          [sat-expand-due?     'expand-saturation]
-                          [else                'expand-pro-curve])))
+                          [mined-out-emergency-expand? 'expand-mined-out-recovery]
+                          [catchup-nat-urgent?         'expand-catchup-natural]
+                          [patch-halving-due?          'expand-patch-depletion]
+                          [bank-surge-due?             'expand-bank-surge]
+                          [sat-expand-due?             'expand-saturation]
+                          [else                        'expand-pro-curve])))
       (unless (ledger-try-commit! ledger exp-req)
         (define avail-m (resource-ledger-avail-min ledger))
         (define missing-sec
           (/ (max 0.0 (- (exact->inexact exp-cost) (exact->inexact avail-m)))
              (max 4.0 (resource-ledger-m-rate-sec ledger)))) ; physics: 4.0 M/s harvest floor
         (when (or (<= r-bases 1)
+                  mined-out-emergency-expand?
                   patch-halving-due?
                   (and cap-air-turtle-regime? (<= missing-sec 18.0)) ; governor-param: <= 18.0s save window for 5th-7th base vs turtle
                   (<= missing-sec 12.0)) ; governor-param: <= 12.0s bounded midgame expansion save window
@@ -1383,6 +1526,7 @@
 
   (define g-workers
     (max (if worker-loss-recovery-active? 0.65 0.0) ; governor-param: >= 0.65 worker replacement floor after >= 6 lost workers
+         (if pt-safe-townhall-ramp? 0.55 0.0)       ; governor-param: >= 0.55 continuous P/T TownHall worker ramp when unbreached
          (if (goal-activations? goals) (goal-activations-workers goals) 0.80))) ; governor-param: default 0.80 worker activation
   (define pt-acute-survival-deficit?
     (or (eq? posture 'defend-worker-rush)
@@ -1395,6 +1539,7 @@
   (define expand-before-topoff?
     (and want-expand-now?
          (or catchup-nat-urgent?
+             one-base-stabilized-nat-due?
              (>= workers (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (max 1 r-bases)))))) ; physics: >= 16*r_bases full mineral saturation
 
   (when expand-before-topoff?

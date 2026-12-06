@@ -1760,7 +1760,7 @@
       [main-ramp? 120.0]
       [skip-1ab? 48.0]
       [(or allow-slot3-nat? (not require-pylon?)) 55.0]
-      [else 24.0]))
+      [else 45.0])) ; governor-param: 45ms one-time cached natural choke wall budget
   (define cand-deadline
     (if (real? deadline-ms)
         (min deadline-ms (+ start-ms default-budget))
@@ -2235,7 +2235,7 @@
      ;;     Pruned via pre-indexed touching neighbor graphs (s-touch-s, s-touch-p, p-touch-s),
      ;;     door-touching/<=4.5t s1 restriction, rear-side pylon pre-filter, and 10ms soft cap.
      (when (and (not skip-1ab?) require-pylon? (not best-wall) (eq? target-locus 'natural-choke) (not (timed-out?)))
-       (define b1-deadline (min cand-deadline (+ (current-inexact-milliseconds) 10.0)))
+       (define b1-deadline (min cand-deadline (+ (current-inexact-milliseconds) 28.0))) ; governor-param: 28ms cached natural seal cap
        (define (b1-timed-out?) (>= (current-inexact-milliseconds) b1-deadline))
        (define pylon2x2-cands
          (for*/list ([dy-i (in-range -7 8)]
@@ -5851,10 +5851,30 @@
                          (or (and best-0t (cons (second best-0t) (third best-0t)))
                              (first-valid (map (lambda (c) (cons (second c) (third c))) ring-0t) #f (list matrix-aabb) #f #:egress terran-egress-corridors)
                              (first-valid (map (lambda (c) (cons (second c) (third c))) ring-0t) #f (list matrix-aabb) #f))))))))]
-      ;; 3. Bunkers at Natural/3rd choke (prefer exact `solve-terran-natural-wall` `'bunker` slot first!)
+      ;; 3. Bunkers at Main ramp (1-base `'main` or `= 1` CC) or Natural/3rd choke (`solve-terran-natural-wall` `'bunker` slot)
       [(eq? canon 'bunker)
        (define existing-bunkers (filter-ally-structures-by-syms ally-bldgs '(bunker)))
        (define bunker-pts (simcity-point-list existing-bunkers bx-f by-f))
+       (define terran-th-cnt
+         (length (filter-ally-structures-by-syms ally-bldgs '(command-center orbital-command planetary-fortress))))
+       (define main-ramp-bk
+         (and (or (memq placement-dir '(main in-main-safe))
+                  (and (not (eq? placement-dir 'proxy)) (= terran-th-cnt 1))) ; physics: 1-base Terran places Bunker behind Main ramp
+              (< (length existing-bunkers) 2) ; pro-data: up to 2 Main-ramp Bunkers on 1-base rush defense
+              (let* ([rdx (- bx-f rampx)]
+                     [rdy (- by-f rampy)]
+                     [rlen (max 1.0 (sqrt (+ (* rdx rdx) (* rdy rdy))))] ; physics: >=1.0t norm floor
+                     [rux (/ rdx rlen)]
+                     [ruy (/ rdy rlen)]
+                     [rpx (- ruy)]
+                     [rpy rux]
+                     [mcands
+                      (for*/list ([back (in-list '(2.5 3.5 4.5 5.5))] ; physics: 2.5..5.5t right behind Main ramp wall
+                                  [lat (in-list '(0.0 2.0 -2.0 4.0 -4.0))]) ; physics: lateral ramp clearance
+                        (cons (snap-3x3-coord (+ rampx (* back rux) (* lat rpx)))
+                              (snap-3x3-coord (+ rampy (* back ruy) (* lat rpy)))))])
+                (or (first-valid mcands main-h '())
+                    (first-valid mcands #f '() #f)))))
        (define bcnt-nat (length existing-bunkers))
        (define-values (tx-f ty-f is-3rd?)
          (select-simcity-expansion-locus bx-f by-f nx-f ny-f ally-bldgs exp-pads bcnt-nat '(command-center orbital-command planetary-fortress)))
@@ -5905,10 +5925,11 @@
                 (let ([ac (simcity-anchor-def-cands ax0 ay0)])
                   (or (first-valid ac ah0 (list matrix-aabb))
                       (first-valid ac #f (list matrix-aabb) #f))))))
-       ;; Keep 1-2 Bunkers at Natural/3rd choke first, then uncoverd mineral lines, then critical infrastructure
-       (if (and (< choke-bunkers 2) (< (length existing-bunkers) 2))
-           (or (pick-choke-bunker) (pick-mineral-bunker) (pick-infra-bunker))
-           (or (pick-mineral-bunker) (pick-infra-bunker) (pick-choke-bunker)))]
+       ;; Keep 1-base `'main` ramp Bunker first, then 1-2 Bunkers at Natural/3rd choke, mineral lines, and infra
+       (or main-ramp-bk
+           (if (and (< choke-bunkers 2) (< (length existing-bunkers) 2))
+               (or (pick-choke-bunker) (pick-mineral-bunker) (pick-infra-bunker))
+               (or (pick-mineral-bunker) (pick-infra-bunker) (pick-choke-bunker))))]
       ;; 4. Missile Turret covering all active mineral lines (<= 9.0 tiles), then critical tech/production anchors (<= 9.5 tiles)
       [(eq? canon 'missile-turret)
        (define existing-turrets (filter-ally-structures-by-syms ally-bldgs '(missile-turret)))
@@ -6642,7 +6663,7 @@
 (define (solve-zerg-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
                                 ally-bldgs phys-aabbs addon-aabbs res-aabbs exp-pads
                                 min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors
-                                [map-grids #f])
+                                [map-grids #f] [enemy-race 'Unknown] [placement-dir 'auto])
   (define-values (_has-mins? min-cx min-cy away-ux away-uy _local-mins local-geysers)
     (compute-base-mineral-geometry bx-f by-f min-pts geyser-pts
                                    (/ (- nx-f bx-f) (max 1.0 (dist2d bx-f by-f nx-f ny-f)))
@@ -6733,8 +6754,11 @@
     (values tx-f ty-f cx cy px py ox oy exp-h))
   (define picked
     (cond
-      ;; 1. Mineral-Pocket Tech Tuck (Pool, BanelingNest, HydraDen, LurkerDen, Spire, InfestationPit, UltraCavern)
-      [(memq canon '(spawning-pool baneling-nest hydralisk-den lurker-den spire greater-spire infestation-pit ultralisk-cavern))
+      ;; 1. Mineral-Pocket Tech Tuck (Pool, BanelingNest, HydraDen, LurkerDen, Spire, InfestationPit, UltraCavern, plus Evo vs Terran ranged siege/bio)
+      [(or (memq canon '(spawning-pool baneling-nest hydralisk-den lurker-den spire greater-spire infestation-pit ultralisk-cavern))
+           (and (eq? canon 'evolution-chamber)
+                (or (eq? enemy-race 'Terran)
+                    (memq placement-dir '(main in-main-safe)))))
        (define pocket-pts (append (list (cons bx-f by-f) (cons min-cx min-cy)) local-geysers))
        (define pocket-x (/ (for/sum ([p (in-list pocket-pts)]) (car p)) (length pocket-pts)))
        (define pocket-y (/ (for/sum ([p (in-list pocket-pts)]) (cdr p)) (length pocket-pts)))
@@ -6939,30 +6963,52 @@
         (values (exact->inexact enemy-x) (exact->inexact enemy-y))))
   (define (cell-ok? fn gx gy)
     (if fn (grid-cell-positive? (fn (exact-floor gx) (exact-floor gy))) #t))
-  (define all-ground-bldgs
-    (filter (lambda (b)
-              (and (hash? b)
-                   (not (eq? (hash-ref b 'flying? #f) #t))
-                   (not (eq? (hash-ref b 'is-flying #f) #t))
-                   (real? (hash-ref b 'x #f))
-                   (real? (hash-ref b 'y #f))))
-            (append (if (list? ally-bldgs) ally-bldgs '())
-                    (if (list? enemy-bldgs) enemy-bldgs '()))))
+  (define max-step-r
+    (if (pair? step-radii) (exact->inexact (apply max step-radii)) 9.0)) ; physics: max CreepTumor step radius
+  (define bldg-cull-r (+ max-step-r 4.5)) ; physics: max step + 2.5t 5x5 TH half-dim + 0.75t margin
+  (define res-cull-r (+ max-step-r 2.6)) ; physics: max step + 2.35t resource clearance margin
+  (define tumor-cull-r (+ max-step-r 14.2)) ; physics: max step + 14.0t inter-tumor bonus cap
+  (define local-bldg-boxes
+    (for/fold ([acc '()])
+              ([b (in-list (append (if (list? ally-bldgs) ally-bldgs '())
+                                   (if (list? enemy-bldgs) enemy-bldgs '())))]
+               #:when (and (hash? b)
+                           (not (eq? (hash-ref b 'flying? #f) #t))
+                           (not (eq? (hash-ref b 'is-flying #f) #t))
+                           (real? (hash-ref b 'x #f))
+                           (real? (hash-ref b 'y #f))))
+      (define bx0 (exact->inexact (hash-ref b 'x -999.0))) ; physics: -999 off-map sentinel
+      (define by0 (exact->inexact (hash-ref b 'y -999.0))) ; physics: -999 off-map sentinel
+      (if (and (<= (abs (- bx0 sx0)) bldg-cull-r)
+               (<= (abs (- by0 sy0)) bldg-cull-r))
+          (let-values ([(bhw bhh) (sc2-structure-half-dims (sc2-canonical-structure-sym (unit-type-sym b)))])
+            (cons (vector bx0 by0 (+ bhw 0.75) (+ bhh 0.75)) acc)) ; physics: 0.75t 1x1 tumor margin
+          acc)))
   (define ally-tumor-pts
-    (for/list ([b (in-list (if (list? ally-bldgs) ally-bldgs '()))]
+    (for/fold ([acc '()])
+              ([b (in-list (if (list? ally-bldgs) ally-bldgs '()))]
                #:when (and (hash? b)
                            (memq (sc2-canonical-structure-sym (unit-type-sym b))
                                  '(creep-tumor creep-tumor-burrowed creep-tumor-queen))
                            (real? (hash-ref b 'x #f))
                            (real? (hash-ref b 'y #f))))
-      (cons (exact->inexact (hash-ref b 'x sx0))
-            (exact->inexact (hash-ref b 'y sy0)))))
+      (define tx0 (exact->inexact (hash-ref b 'x sx0)))
+      (define ty0 (exact->inexact (hash-ref b 'y sy0)))
+      (if (and (<= (abs (- tx0 sx0)) tumor-cull-r)
+               (<= (abs (- ty0 sy0)) tumor-cull-r))
+          (cons (cons tx0 ty0) acc)
+          acc)))
   (define all-res-pts
-    (for/list ([r (in-list (append (if (list? mineral-patches) mineral-patches '())
+    (for/fold ([acc '()])
+              ([r (in-list (append (if (list? mineral-patches) mineral-patches '())
                                    (if (list? geysers) geysers '())))]
                #:when (and (hash? r) (real? (hash-ref r 'x #f)) (real? (hash-ref r 'y #f))))
-      (cons (exact->inexact (hash-ref r 'x -999.0)) ; physics: -999 off-map sentinel
-            (exact->inexact (hash-ref r 'y -999.0))))) ; physics: -999 off-map sentinel
+      (define rx0 (exact->inexact (hash-ref r 'x -999.0))) ; physics: -999 off-map sentinel
+      (define ry0 (exact->inexact (hash-ref r 'y -999.0))) ; physics: -999 off-map sentinel
+      (if (and (<= (abs (- rx0 sx0)) res-cull-r)
+               (<= (abs (- ry0 sy0)) res-cull-r))
+          (cons (cons rx0 ry0) acc)
+          acc)))
   ;; Multi-lane highway targets: enemy main, map center, 3rd base, and expansion corridor pads
   (define raw-lane-targets
     (append
@@ -7002,11 +7048,9 @@
            (> (dist2d cx cy (car cp) (cdr cp)) 3.5)) ; physics: >3.5t sibling tumor spread separation
          (not (for/or ([rp (in-list all-res-pts)])
                 (<= (dist2d cx cy (car rp) (cdr rp)) 2.35))) ; physics: 1.6t resource + 0.75t tumor clearance
-         (not (for/or ([b (in-list all-ground-bldgs)])
-                (define bsym (sc2-canonical-structure-sym (unit-type-sym b)))
-                (define-values (bhw bhh) (sc2-structure-half-dims bsym))
-                (and (< (abs (- cx (exact->inexact (hash-ref b 'x -999.0)))) (+ bhw 0.75)) ; physics: 0.75t 1x1 tumor margin
-                     (< (abs (- cy (exact->inexact (hash-ref b 'y -999.0)))) (+ bhh 0.75))))))) ; physics: 0.75t 1x1 tumor margin
+         (not (for/or ([bv (in-list local-bldg-boxes)])
+                (and (< (abs (- cx (vector-ref bv 0))) (vector-ref bv 2))
+                     (< (abs (- cy (vector-ref bv 1))) (vector-ref bv 3)))))))
   (define base-ang (atan (- eff-ey sy0) (- eff-ex sx0)))
   (define angle-steps
     '(0.0 0.3927 -0.3927 0.7854 -0.7854 1.1781 -1.1781 1.5708 -1.5708
@@ -7086,19 +7130,56 @@
   (define min-cands (simcity-mineral-line-def-cands mcx0 mcy0 aux0 auy0 tx0 ty0))
   (define perim-ang0 (atan euy eux))
   (define perim-cands
-    (for*/list ([rad (in-list '(5.5 7.0 8.5 4.5 10.0))] ; physics: outer TownHall defense perimeter rings
+    (for*/list ([rad (in-list '(7.0 8.5 10.0 11.5 6.5 5.5))] ; physics: 6.5..11.5t outer TownHall defense perimeter rings
                 [da (in-list '(0.0 0.52 -0.52 1.05 -1.05 1.57 -1.57 2.09 -2.09 2.62 -2.62 3.14))]) ; physics: 30-deg fan
       (define ang (+ perim-ang0 da))
       (cons (+ tx0 (* rad (cos ang)))
             (+ ty0 (* rad (sin ang))))))
+  (define outer-pylon-ring-cands
+    (if (eq? canon 'pylon)
+        (let ([mang (atan (- mcy0 ty0) (- mcx0 tx0))])
+          (for*/list ([rad (in-list '(6.5 7.0 5.5 7.3))] ; physics: <=7.5t outer TH Pylon ring powers 6.5..13.5t static defense
+                      [da (in-list '(0.0 0.52 -0.52 1.05 -1.05 1.57 -1.57 2.09 -2.09 2.62 -2.62 3.14))]) ; physics: 30-deg fan
+            (define ang (+ mang da))
+            (cons (+ tx0 (* rad (cos ang)))
+                  (+ ty0 (* rad (sin ang))))))
+        '()))
+  (define local-power-disk-cands
+    (if need-power?
+        (for*/list ([p (in-list (filter-ally-structures-by-syms ally-bldgs '(pylon warp-prism-phasing)))]
+                    #:do [(define bp (hash-ref p 'build-progress #f))
+                          (define px0 (exact->inexact (hash-ref p 'x -9999.0)))
+                          (define py0 (exact->inexact (hash-ref p 'y -9999.0)))]
+                    #:when (and (or (not (real? bp)) (>= bp SC2-BUILD-COMPLETE-PROGRESS))
+                                (<= (dist2d px0 py0 tx0 ty0) 14.0)) ; physics: <=14.0t ready Pylon near outer TH
+                    [r (in-list '(3.0 4.5 5.8 2.0))] ; physics: concentric rings inside 6.45t Pylon power disk
+                    [k (in-range 12)] ; physics: 12-spoke angular lattice
+                    #:do [(define ang (* k (/ (* 2.0 pi) 12.0)))
+                          (define cx0 (+ px0 (* r (cos ang))))
+                          (define cy0 (+ py0 (* r (sin ang))))
+                          (define dth (dist2d cx0 cy0 tx0 ty0))]
+                    #:when (and (>= dth 5.0) (<= dth 13.5))) ; physics: 5.0..13.5t around outer TownHall
+          (cons cx0 cy0))
+        '()))
+  (define base-def-cands
+    (let ([raw-def
+           (if (memq canon '(bunker spine-crawler))
+               (let ([existing-same (filter-ally-structures-by-syms ally-bldgs (list canon))])
+                 (if (ormap (lambda (b) (<= (dist2d mcx0 mcy0 (hash-ref b 'x -9999.0) (hash-ref b 'y -9999.0)) 8.5)) ; physics: 8.5t mineral coverage
+                            existing-same)
+                     (append perim-cands min-cands local-power-disk-cands)
+                     (append min-cands perim-cands local-power-disk-cands)))
+               (append min-cands perim-cands local-power-disk-cands))])
+      (define-values (in-band fallback-band)
+        (partition (lambda (pt)
+                     (define d (dist2d (snap-fn (car pt)) (snap-fn (cdr pt)) tx0 ty0))
+                     (and (>= d 6.5) (<= d 13.5))) ; physics: prefer 6.5..13.5t outer TownHall defense band
+                   raw-def))
+      (append in-band fallback-band)))
   (define ordered-cands
-    (if (memq canon '(bunker spine-crawler))
-        (let ([existing-same (filter-ally-structures-by-syms ally-bldgs (list canon))])
-          (if (ormap (lambda (b) (<= (dist2d mcx0 mcy0 (hash-ref b 'x -9999.0) (hash-ref b 'y -9999.0)) 8.5)) ; physics: 8.5t mineral coverage
-                     existing-same)
-              (append perim-cands min-cands)
-              (append min-cands perim-cands)))
-        (append min-cands perim-cands)))
+    (if (eq? canon 'pylon)
+        (append outer-pylon-ring-cands base-def-cands)
+        base-def-cands))
   (define existing-pylons
     (if (eq? canon 'pylon) (filter-ally-structures-by-syms ally-bldgs '(pylon)) '()))
   (define (pick-from cands tgt-h req-terr? anti-clump-pylon?)
@@ -7214,16 +7295,23 @@
                              16.0)) ; physics: <=16.0t outer TownHall match radius
                        ths)])
            (and near-th
-                (if our-bfs
-                    (let ([bgd (sc2-ground-bfs-dist-at our-bfs in-bx-f in-by-f 3)]) ; physics: 3-tile footprint BFS lookup
-                      (and bgd (> bgd 22.0))) ; physics: >22.0t ground-BFS beyond Main base
-                    (ormap (lambda (b)
-                             (define tx (exact->inexact (hash-ref b 'x in-bx-f)))
-                             (define ty (exact->inexact (hash-ref b 'y in-by-f)))
-                             (and (> (dist2d tx ty in-bx-f in-by-f) 22.0) ; physics: >22.0t distinct earlier TownHall
-                                  (> (dist2d tx ty ex-f ey-f)
-                                     (+ (dist2d in-bx-f in-by-f ex-f ey-f) 4.0)))) ; physics: Main sits deeper than outer TH
-                           ths))
+                (let ([bgd (and our-bfs (sc2-ground-bfs-dist-at our-bfs in-bx-f in-by-f 5))]) ; physics: 5-tile footprint BFS lookup
+                  (if bgd
+                      (> bgd 22.0) ; physics: >22.0t ground-BFS beyond Main base
+                      (or (ormap (lambda (b)
+                                   (define tx (exact->inexact (hash-ref b 'x in-bx-f)))
+                                   (define ty (exact->inexact (hash-ref b 'y in-by-f)))
+                                   (and (> (dist2d tx ty in-bx-f in-by-f) 22.0) ; physics: >22.0t distinct earlier TownHall
+                                        (> (dist2d tx ty ex-f ey-f)
+                                           (+ (dist2d in-bx-f in-by-f ex-f ey-f) 4.0)))) ; physics: Main sits deeper than outer TH
+                                 ths)
+                          (>= (count (lambda (b)
+                                       (> (dist2d (exact->inexact (hash-ref b 'x in-bx-f))
+                                                  (exact->inexact (hash-ref b 'y in-by-f))
+                                                  in-bx-f in-by-f)
+                                          20.0)) ; physics: >20.0t distinct TownHall cluster
+                                     ths)
+                              2)))) ; physics: >=2 other TownHalls confirms 3rd+ lateral/outer base
                 near-th))))
   (define outer-picked
     (and target-outer-th
@@ -7250,7 +7338,8 @@
          [else
           (solve-zerg-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
                                   ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads
-                                  min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors map-grids)])]))
+                                  min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors
+                                  map-grids enemy-race placement-dir)])]))
   (define outer-th-legal-exempt?
     (and outer-static-or-power-sym?
          (real? rx0) (real? ry0)

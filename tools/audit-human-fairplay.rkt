@@ -626,11 +626,6 @@
     (define gl (car fr+res))
     (define res (cdr fr+res))
     (define cam (fairplay-step-result-wire-camera-action res))
-    (when (fairplay-camera-move? cam)
-      (set! evs (cons (fairplay-trace-ev gl uid 'cam-update
-                                         (list (fairplay-camera-move-cam-x cam)
-                                               (fairplay-camera-move-cam-y cam)))
-                      evs)))
     (for ([cmd (in-list (fairplay-step-result-wire-unit-commands res))])
       (define tags (fairplay-unit-cmd-unit-tags cmd))
       (unless (equal? tags cur-sel)
@@ -647,7 +642,13 @@
                                            (fairplay-unit-cmd-target-unit-tag cmd)
                                            tags
                                            ab-id))
-                  evs))))
+                  evs)))
+    ;; Live SC2 stamps ActionRawUnitCommand (ECmd at obs+1) before ActionRawCameraMove (ECameraUpdate at obs+2)
+    (when (fairplay-camera-move? cam)
+      (set! evs (cons (fairplay-trace-ev gl uid 'cam-update
+                                         (list (fairplay-camera-move-cam-x cam)
+                                               (fairplay-camera-move-cam-y cam)))
+                      evs))))
   (reverse evs))
 
 ;; =============================================================================

@@ -455,20 +455,22 @@
 
 (define DEFAULT-PRO-CORPUS-DIR "/home/sjaconette/repos/mothman-sc2-bot/replays/pro_corpus")
 (define DEFAULT-LADDER-DIRS
-  '("/tmp/prod_replays_dec04"
+  '("/home/sjaconette/repos/mothman-sc2-bot/replays/mothman_corpus"
+    "/tmp/prod_replays_dec04"
     "/tmp/prod_replays_dec05"
     "/tmp/prod_replays_w29"
-    "/tmp/prod_replays_w30"))
+    "/tmp/prod_replays_w30"
+    "/tmp/prod_replays_w31"
+    "/tmp/prod_replays_w32"
+    "/tmp/prod_replays_w32/run_47619401471"))
 
 (define (replay-content-fingerprint path)
   (with-handlers ([exn:fail? (lambda (_) #f)])
     (define sz (file-size path))
-    (call-with-input-file path
-      (lambda (in)
-        (define head-b (read-bytes 4096 in))
-        (and (bytes? head-b)
-             (>= (bytes-length head-b) 32)
-             (string-append (number->string sz) ":" (bytes->hex-string (sha1-bytes (open-input-bytes head-b)))))))))
+    (and (> sz 32)
+         (call-with-input-file path
+           (lambda (in)
+             (string-append (number->string sz) ":" (bytes->hex-string (sha1-bytes in))))))))
 
 (define (canonical-game-id-for-path path cohort-sym)
   (define bn (path->string (file-name-from-path path)))
@@ -1019,6 +1021,8 @@
                     ;; Aggregate causally retained enemy units (`seen-u-ht`) + causal Tech-DAG prerequisites
                     (define retained-army-w 0.0)
                     (define decayed-seen-wk 0.0)
+                    (define seen-reaper-cnt 0.0)
+                    (define seen-reaper-w 0.0)
                     (define any-combat-unit-seen? #f)
                     (define any-gas-unit-seen? #f)
                     (for ([(utag urec) (in-hash seen-u-ht)])
@@ -1040,9 +1044,11 @@
                          (set! decayed-seen-wk
                                (fl+ decayed-seen-wk (flexp (fl/ (fl- 0.0 age) 120.0))))]
                         [else
-                         (set! retained-army-w
-                               (fl+ retained-army-w
-                                    (fl* uw (flexp (fl/ (fl- 0.0 age) 90.0)))))]))
+                         (define ret-uw (fl* uw (flexp (fl/ (fl- 0.0 age) 90.0))))
+                         (set! retained-army-w (fl+ retained-army-w ret-uw))
+                         (when (and (<= age 90.0) (string=? uut "Reaper"))
+                           (set! seen-reaper-cnt (fl+ seen-reaper-cnt 1.0))
+                           (set! seen-reaper-w (fl+ seen-reaper-w ret-uw)))]))
 
                     ;; Causal Tech-DAG prerequisites (matching `implied-tech-prereqs` in live OWM)
                     (when (or any-gas-unit-seen? t2-seen? t3-seen? (> seen-tech-prod 0.0))
@@ -1109,16 +1115,23 @@
 
                     (define one-base-2g?
                       (and (<= conf-bases 1.0) (>= conf-gases 2.0) (>= nat-delay-sec 10.0) (<= cur-sec 270.0)))
+                    (define reaper-flood?
+                      (or (and (<= cur-sec 360.0) (>= seen-reaper-cnt 2.0))
+                          (and (>= seen-reaper-cnt 3.0)
+                               (>= seen-reaper-w (fl* 0.35 (flmax 1.0 retained-army-w))))))
                     (define aggro-decay
-                      (if (<= cur-sec 280.0)
+                      (if (or (<= cur-sec 280.0) reaper-flood?)
                           1.0
                           (flexp (fl/ (fl- 280.0 cur-sec) 120.0))))
                     (define raw-aggro
                       (flmax (hash-ref early-aggro-latch cp 0.0)
-                             (flmax (if one-base-2g? 0.78 0.0)
-                                    (if (and (<= cur-sec 260.0) (>= nat-delay-sec 18.0))
-                                        (* 0.72 (fltanh-s (/ nat-delay-sec 35.0)))
-                                        0.0))))
+                             (flmax (if reaper-flood?
+                                        (flclamp (fl+ 0.74 (fl* 0.05 seen-reaper-cnt)) 0.78 0.94)
+                                        0.0)
+                                    (flmax (if one-base-2g? 0.78 0.0)
+                                           (if (and (<= cur-sec 260.0) (>= nat-delay-sec 18.0))
+                                               (* 0.72 (fltanh-s (/ nat-delay-sec 35.0)))
+                                               0.0)))))
                     (define early-aggro-score (flclamp (* aggro-decay raw-aggro) 0.0 1.0))
 
                     (define tech-tier
@@ -1205,15 +1218,24 @@
                           (fl+ (to-fl (hash-ref qst 0 0))
                                (fl* 1.5 (to-fl (hash-ref qst 1 0))))
                           0.0))
-                    ;; Training sample weight: GM Pro priority (`3.00`) and smooth down-weighting
-                    ;; of bank-hoarding ladder scripts (`floating > 850`), while keeping x-vec
-                    ;; 100% causal and held-out validation 100% unweighted.
+                    ;; Training sample weight: GM Pro priority (`3.85`) and smooth down-weighting
+                    ;; of bank-hoarding (`floating > 850`) or passive unharassed low-conversion
+                    ;; ladder scripts, while keeping x-vec 100% causal and held-out val unweighted.
+                    (define bank-wt
+                      (flmax 0.14
+                             (flexp (fl/ (fl- 0.0 (flmax 0.0 (fl- enemy-floating-bank-w 850.0)))
+                                         850.0))))
+                    (define passive-script-mult
+                      (if (and (fl>= cur-sec 300.0)
+                               (fl< wk-k 5.0)
+                               (fl< str-k 350.0)
+                               (fl< (fl+ true-en-army-w ip-army-w) (fl* 0.30 unacc-phys-w)))
+                          0.65
+                          1.0))
                     (define train-wt
                       (if (eq? cohort-sym 'pro-corpus)
-                          3.00
-                          (flmax 0.14
-                                 (flexp (fl/ (fl- 0.0 (flmax 0.0 (fl- enemy-floating-bank-w 850.0)))
-                                             850.0)))))
+                          3.25
+                          (flmax 0.12 (fl* bank-wt passive-script-mult))))
 
                     (owm-replay-sample
                      game-id
@@ -1767,21 +1789,39 @@
       (let ([pairs '()])
         (for* ([our-r (in-list '(Zerg Terran Protoss))]
                [en-r  (in-list '(Zerg Terran Protoss))])
-          (define f-early
+          (define f-90
             (owm-obs-features->flvector
              (make-owm-obs-features #:our-race our-r #:enemy-race en-r
-                                    #:elapsed-sec 120.0 #:our-workers 24 #:our-bases 2
-                                    #:our-army-val-weighted 350.0 #:confirmed-enemy-bases 1
-                                    #:stale-unscouted-pads 4 #:dt-since-enemy-main-or-nat-seen 70.0
+                                    #:elapsed-sec 90.0 #:our-workers 19 #:our-bases 2
+                                    #:our-army-val-weighted 150.0 #:confirmed-enemy-bases 1
+                                    #:stale-unscouted-pads 4 #:dt-since-enemy-main-or-nat-seen 60.0
                                     #:dt-since-enemy-combat-seen 60.0)))
-          (define f-mid
+          (define f-240
             (owm-obs-features->flvector
              (make-owm-obs-features #:our-race our-r #:enemy-race en-r
-                                    #:elapsed-sec 480.0 #:our-workers 66 #:our-bases 4
+                                    #:elapsed-sec 240.0 #:our-workers 42 #:our-bases 3
+                                    #:our-army-val-weighted 1200.0 #:confirmed-enemy-bases 1
+                                    #:stale-unscouted-pads 4 #:dt-since-enemy-main-or-nat-seen 120.0
+                                    #:dt-since-enemy-combat-seen 100.0)))
+          (define f-480
+            (owm-obs-features->flvector
+             (make-owm-obs-features #:our-race our-r #:enemy-race en-r
+                                    #:elapsed-sec 480.0 #:our-workers 68 #:our-bases 4
                                     #:our-army-val-weighted 3800.0 #:confirmed-enemy-bases 1
                                     #:stale-unscouted-pads 4 #:dt-since-enemy-main-or-nat-seen 180.0
                                     #:dt-since-enemy-combat-seen 140.0)))
-          (set! pairs (cons (vector 'time-growth f-mid f-early) pairs))
+          (define f-prod-fog
+            (owm-obs-features->flvector
+             (make-owm-obs-features #:our-race our-r #:enemy-race en-r
+                                    #:elapsed-sec 440.0 #:our-workers 58 #:our-bases 4
+                                    #:our-army-val-weighted 2200.0 #:confirmed-enemy-bases 2
+                                    #:confirmed-enemy-gases 4 #:seen-primary-prod 4 #:seen-tech-prod 0
+                                    #:seen-tech-tier 0.0 #:stale-unscouted-pads 1
+                                    #:dt-since-enemy-main-or-nat-seen 0.0
+                                    #:dt-since-enemy-combat-seen 440.0)))
+          (set! pairs (cons (vector 'time-growth f-240 f-90) pairs))
+          (set! pairs (cons (vector 'time-growth f-480 f-240) pairs))
+          (set! pairs (cons (vector 'prod-fog f-prod-fog f-240) pairs))
 
           (define f-intact
             (owm-obs-features->flvector
@@ -1832,14 +1872,37 @@
             (define smp (vector-ref smp-vec (vector-ref idx-vec bi)))
             (define x (owm-replay-sample-x-vec smp))
             (define sw (fl* inv-b (owm-replay-sample-sample-weight smp)))
-            ;; Extra emphasis on midgame fog states so pre-contact 6-9m window calibrates tightly
+            ;; Extra emphasis on midgame fog states + extreme specialist compositions
             (define fog-boost
               (if (and (>= (owm-replay-sample-sec smp) 300.0)
                        (<= (owm-replay-sample-sec smp) 600.0)
                        (< (owm-replay-sample-vis-army-w smp) 400.0))
                   1.35
                   1.0))
-            (define eff-w (fl* sw fog-boost))
+            (define tc-smp (owm-replay-sample-true-clades-vec smp))
+            (define ya-smp (owm-replay-sample-true-army-w smp))
+            (define spec-boost
+              (cond
+                [(and (fl>= (owm-replay-sample-seen-prod smp) 4.0)
+                      (fl< (owm-replay-sample-vis-army-w smp) 200.0)
+                      (fl>= (owm-replay-sample-sec smp) 360.0)
+                      (fl>= ya-smp 2200.0))
+                 1.45]
+                [(and (fl>= ya-smp 450.0)
+                      (or (fl>= (flvector-ref tc-smp 4) 0.25)
+                          (fl>= (flvector-ref tc-smp 2) 0.30)
+                          (fl>= (flvector-ref tc-smp 3) 0.35)
+                          (fl>= ya-smp 7000.0)
+                          (and (eq? (owm-replay-sample-enemy-race smp) 'Zerg)
+                               (fl>= (owm-replay-sample-conf-bases smp) 4.0)
+                               (fl<= (owm-replay-sample-conf-gases smp) 3.0)
+                               (fl>= (flvector-ref tc-smp 0) 0.70))
+                          (and (eq? (owm-replay-sample-enemy-race smp) 'Terran)
+                               (fl>= (flvector-ref x 31) 0.70)
+                               (fl>= (flvector-ref tc-smp 0) 0.75))))
+                 1.25]
+                [else 1.0]))
+            (define eff-w (fl* sw (fl* fog-boost spec-boost)))
 
             (fwd-into-bufs! x)
             (for ([k (in-range OWM-STATE-OUT-DIM)]) (flvector-set! dz-buf k 0.0))
@@ -1917,11 +1980,12 @@
             (define p80 (fl+ p50 spread80))
             (define dp80-du80 (fl* ag exp-u80))
 
+            (define tau80 (if (fl< vis-w 400.0) 0.865 0.80))
             (define g-lp80
-              (fl* (smooth-pinball-grad (fllog (fl+ p80 200.0)) (fllog (fl+ ya 200.0)) 0.80 0.02)
+              (fl* (smooth-pinball-grad (fllog (fl+ p80 200.0)) (fllog (fl+ ya 200.0)) tau80 0.02)
                    (fl/ dp80-du80 (fl+ p80 200.0))))
             (define g-lin80
-              (fl* 0.45 (fl* (smooth-pinball-grad (fl/ p80 3000.0) (fl/ ya 3000.0) 0.80 0.02)
+              (fl* 0.45 (fl* (smooth-pinball-grad (fl/ p80 3000.0) (fl/ ya 3000.0) tau80 0.02)
                              (fl/ dp80-du80 3000.0))))
             (flvector-set! dz-buf 4
                            (fl* eff-w (fl* 1.50 (fl* (fl+ g-lp80 g-lin80) du80-dz4))))
@@ -1964,7 +2028,7 @@
               (define e4 (flexp (flclamp (fl- c4 cmax) -40.0 0.0)))
               (define es (flmax 1e-15 (fl+ (fl+ (fl+ e0 e1) (fl+ e2 e3)) e4)))
               (define tc (owm-replay-sample-true-clades-vec smp))
-              (define cw (fl* eff-w (fl* 0.55 clade-w)))
+              (define cw (fl* eff-w (fl* 0.65 clade-w)))
               (flvector-set! dz-buf 7  (fl* cw (fl- (fl/ e0 es) (flvector-ref tc 0))))
               (flvector-set! dz-buf 8  (fl* cw (fl- (fl/ e1 es) (flvector-ref tc 1))))
               (flvector-set! dz-buf 9  (fl* cw (fl- (fl/ e2 es) (flvector-ref tc 2))))
@@ -1988,7 +2052,7 @@
           (define z3-lo (flvector-ref z-buf 3))
           (define viol0 (fl- 0.35 (fl- z0-hi z0-lo)))
           (define viol1 (if (eq? mp-kind 'time-growth) (fl- 0.35 (fl- z1-hi z1-lo)) 0.0))
-          (define viol3 (fl- 0.45 (fl- z3-hi z3-lo)))
+          (define viol3 (fl- (if (eq? mp-kind 'prod-fog) 1.05 0.45) (fl- z3-hi z3-lo)))
           (when (or (fl> viol0 0.0) (fl> viol1 0.0) (fl> viol3 0.0))
             (for ([k (in-range OWM-STATE-OUT-DIM)]) (flvector-set! dz-buf k 0.0))
             (when (fl> viol0 0.0) (flvector-set! dz-buf 0 (fl* inv-b 0.45)))
@@ -2031,7 +2095,7 @@
         (define cov (/ (exact->inexact cov-cnt) (exact->inexact (max 1 (length train-samples)))))
         (define fog-cov (/ (exact->inexact fog-cov-cnt) (exact->inexact (max 1 fog-tot))))
         (define blend-cov (+ (* 0.65 cov) (* 0.35 fog-cov)))
-        (define gap (- 0.818 blend-cov))
+        (define gap (- 0.822 blend-cov))
         (when (> (abs gap) 0.002)
           (flvector-set! b-out 4 (fl+ (flvector-ref b-out 4) (* 1.8 gap)))))
       cur-wts)))
@@ -2435,6 +2499,68 @@
             'owm_state_net_bases (round-n (owm-state-prediction-bases pr) 2)
             'owm_state_net_gases (round-n (owm-state-prediction-gases pr) 2)))
 
+  (define (eval-extreme-comp-probe label our-r en-r sec our-w our-b our-army conf-b conf-g
+                                   prim-p tech-p tier upgs vis-w vis-unw ret-w unacc-w aggro)
+    (define f
+      (make-owm-obs-features
+       #:our-race our-r #:enemy-race en-r
+       #:elapsed-sec sec #:our-workers our-w #:our-bases our-b
+       #:our-army-val-weighted our-army
+       #:confirmed-enemy-bases conf-b
+       #:stale-unscouted-pads (max 0.0 (- 5.0 conf-b))
+       #:confirmed-enemy-gases conf-g
+       #:seen-primary-prod prim-p #:seen-tech-prod tech-p
+       #:seen-tech-tier tier #:seen-enemy-upgrades upgs
+       #:visible-enemy-army-val-weighted vis-w
+       #:fog-retained-army-val-weighted ret-w
+       #:dt-since-enemy-main-or-nat-seen 45.0
+       #:dt-since-enemy-combat-seen 20.0
+       #:physics-unaccounted-weighted unacc-w
+       #:early-aggro-signal aggro))
+    (define z
+      (evaluate-owm-state-raw-logits-with-weights
+       f
+       (owm-net-weights-w-skip trained-wts)
+       (owm-net-weights-b-out trained-wts)
+       (owm-net-weights-w1 trained-wts)
+       (owm-net-weights-b1 trained-wts)
+       (owm-net-weights-w2 trained-wts)
+       (owm-net-weights-b2 trained-wts)
+       (owm-net-weights-w3 trained-wts)))
+    (define pr
+      (decode-owm-state-logits
+       z
+       #:visible-army-val-weighted vis-w
+       #:visible-army-val-unweighted vis-unw
+       #:confirmed-bases conf-b
+       #:confirmed-gases conf-g
+       #:seen-prod-count (+ prim-p tech-p)
+       #:scouted-enemy-main? #t
+       #:seen-upgrades upgs))
+    (define cs (owm-state-prediction-clade-shares pr))
+    (hasheq 'label label
+            'elapsed_sec sec
+            'army_p50 (round-n (owm-state-prediction-army-val-p50 pr) 1)
+            'army_p80 (round-n (owm-state-prediction-army-val-p80 pr) 1)
+            'workers (round-n (owm-state-prediction-workers pr) 1)
+            'bases (round-n (owm-state-prediction-bases pr) 2)
+            'gases (round-n (owm-state-prediction-gases pr) 2)
+            'upgrades (round-n (owm-state-prediction-upgrades pr) 2)
+            'clade_shares
+            (hasheq 'bio_light (round-n (hash-ref cs 'bio-light 0.0) 3)
+                    'armored_mech_robo (round-n (hash-ref cs 'armored-mech-robo 0.0) 3)
+                    'splash_siege (round-n (hash-ref cs 'splash-siege 0.0) 3)
+                    'flyer_harass (round-n (hash-ref cs 'flyer-harass 0.0) 3)
+                    'capital_air (round-n (hash-ref cs 'capital-air 0.0) 3))))
+
+  (define extreme-comp-audits
+    (list
+     (eval-extreme-comp-probe "mass_queens_zvz_9m" 'Zerg 'Zerg 540.0 62.0 4.0 3400.0 4.0 1.0 1.0 0.0 0.0 1.0 450.0 450.0 900.0 3200.0 0.0)
+     (eval-extreme-comp-probe "mass_reapers_zvt_4m30s" 'Zerg 'Terran 270.0 34.0 2.0 900.0 1.0 2.0 3.0 0.0 0.0 0.0 375.0 300.0 750.0 950.0 0.89)
+     (eval-extreme-comp-probe "early_stargate_voidrays_zvp_5m15s" 'Zerg 'Protoss 315.0 42.0 3.0 1100.0 2.0 3.0 1.0 2.0 0.5 0.0 475.0 400.0 950.0 1650.0 0.45)
+     (eval-extreme-comp-probe "late_tempests_pvp_14m" 'Protoss 'Protoss 840.0 72.0 4.0 7200.0 4.0 8.0 4.0 3.0 1.0 3.0 900.0 750.0 2400.0 6200.0 0.0)
+     (eval-extreme-comp-probe "sieged_tank_line_zvt_11m" 'Zerg 'Terran 660.0 70.0 4.0 5400.0 3.0 6.0 3.0 3.0 0.5 2.0 825.0 700.0 2200.0 4500.0 0.0)))
+
   (define live-owm-audits
     (list
      (eval-live-owm-state "5176680_live_owm_f10752" 'Zerg 'Terran 10752 69 5 3200.0 1 1 3 2 0.0 1746 5012.5 5350.0)
@@ -2467,6 +2593,7 @@
      (hasheq 'legacy_baseline base-val-lad
              'owm_state_net net-val-lad)
      'train_fit_summary net-train-all
+     'extreme_composition_probes extreme-comp-audits
      'replay_audits
      (hasheq 'match_5176680 audit-680
              'match_5176681 audit-681

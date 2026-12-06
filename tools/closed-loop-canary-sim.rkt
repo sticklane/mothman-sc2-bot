@@ -1,0 +1,3978 @@
+#lang racket/base
+
+;; =============================================================================
+;; `tools/closed-loop-canary-sim.rkt`
+;; End-to-End Closed-Loop Canary-6 SC2 World & Wire Fair-Play Simulator.
+;;
+;; Runs the live v2 cognitive & fair-play pipeline in closed loop:
+;;   obs-hash -> `step-live-bot-runtime!` (`lib/bot-runtime.rkt`)
+;;            -> `step-human-attention-controller!` (`lib/fairplay/`)
+;;            -> `camera-scheduler.rkt` + `selection-batcher.rkt`
+;;            -> Wire Action Verifier + Deterministic LotV World Physics.
+;;
+;; Models:
+;;   - Real `(cam-x, cam-y)` viewport (`24x16`) + `4f` post-jump visual fixation
+;;   - Independent wire `CG 0..9` table updated ONLY from emitted wire
+;;     `action_control_group` commands (plus comparative controller CG snapshot)
+;;   - Unit production timers & Terran addon enforcement (`TechLab` vs `Reactor`)
+;;   - Protoss `WarpGate` cooldowns + `Pylon` (`6.5t`) / `WarpPrismPhasing` (`3.75t`) power
+;;   - Zerg `Larva` passive/Inject spawn + `morph-unit-batch` (`Baneling`, `Ravager`,
+;;     `Lurker`, `BroodLord`, `Overseer`) + `CreepTumorBurrowed` maturation & spread
+;;   - Full LotV upgrades (`+1/+2/+3`, `Stimpack`, `CentrifugalHooks`, `Blink`,
+;;     `Charge`, `SeismicSpines`, etc.)
+;;   - Spatial movement, cliff elevation `z` (`8.0` vs `12.0` + ramp + Reaper cliff
+;;     jumps), high-ground vision, Sieged Tank `13.0t` splash, `Psionic Storm`
+;;     hazard effects, `Bunker` garrison + SCV `Repair` (`3685`), and drip-feed tracking.
+;; =============================================================================
+
+(require json
+         racket/cmdline
+         racket/file
+         racket/flonum
+         racket/format
+         racket/future
+         racket/list
+         racket/match
+         racket/math
+         racket/path
+         racket/place
+         racket/port
+         racket/runtime-path
+         racket/set
+         racket/string
+         "../lib/sc2-game-constants.rkt"
+         "../lib/sc2-tech-graph.rkt"
+         "../lib/bot-runtime.rkt"
+         "../lib/fairplay/fairplay-types.rkt"
+         "../lib/fairplay/human-attention-controller.rkt"
+         "../lib/fairplay/camera-scheduler.rkt"
+         "../lib/fairplay/selection-batcher.rkt"
+         "audit-human-fairplay.rkt")
+
+(provide
+ CANONICAL-CANARY6-SCENARIOS
+ CANARY-VIEWPORT-W
+ CANARY-VIEWPORT-H
+ CANARY-DEFAULT-DT-FRAMES
+ (struct-out canary-order)
+ (struct-out canary-unit)
+ (struct-out canary-bldg)
+ (struct-out canary-resource)
+ (struct-out canary-effect)
+ (struct-out canary-world)
+ canary-in-viewport-24x16?
+ canary-apply-wire-cg-cmd!
+ canary-verify-wire-step!
+ spawn-unit!
+ spawn-bldg!
+ point-has-ally-pylon-power?
+ refresh-creep-grid!
+ execute-wire-commands!
+ advance-world-physics!
+ make-canary-world
+ step-canary-world!
+ run-canary-subrun
+ run-canary-scenario
+ run-closed-loop-canary-suite
+ canary-place-worker
+ format-canary-suite-report)
+
+(define-runtime-path SELF-MODULE-PATH "closed-loop-canary-sim.rkt")
+
+;; =============================================================================
+;; 1. Canonical Constants, Ability Tables & Unit Combat Physics
+;; =============================================================================
+
+(define CANARY-VIEWPORT-W 24.0)
+(define CANARY-VIEWPORT-H 16.0)
+(define CANARY-DEFAULT-DT-FRAMES 8)
+(define CANARY-MAP-W 200)
+(define CANARY-MAP-H 200)
+
+(define CANONICAL-CANARY6-SCENARIOS
+  '(zvt_210_marine_33_bane_lurker
+    pvp_26_tempest_and_offscreen_robo
+    tvt_8base_siege_tank_line
+    pvt_proxy_concussive_marauder
+    zvp_early_voidray_to_tempest
+    all_mass_reaper_cliff_harass))
+
+;; Base layout on 200x200 map:
+;;   0: Our Main (32.5, 32.5) z=12.0 plateau
+;;   1: Our Nat  (56.5, 34.5) z=8.0  (24.1t from Main -> off-screen from Main!)
+;;   2: Our 3rd  (38.5, 66.5) z=8.0  (34.5t from Main -> off-screen from Main!)
+;;   3: Our 4th  (82.5, 38.5) z=8.0  (50.4t from Main -> > 44.0t outer base!)
+;;   4: Our 5th  (44.5, 96.5) z=8.0  (65.1t from Main -> > 44.0t outer base!)
+;;   5: Our 6th  (108.5, 48.5) z=8.0
+;;   6: Our 7th  (58.5, 124.5) z=8.0
+;;   7: Our 8th  (92.5, 76.5) z=8.0
+(define PLAYER-BASE-SITES
+  '((32.5 . 32.5)
+    (56.5 . 34.5)
+    (38.5 . 66.5)
+    (82.5 . 38.5)
+    (44.5 . 96.5)
+    (108.5 . 48.5)
+    (58.5 . 124.5)
+    (92.5 . 76.5)))
+
+(define ENEMY-BASE-SITES
+  '((167.5 . 167.5)
+    (143.5 . 165.5)
+    (161.5 . 133.5)
+    (117.5 . 161.5)
+    (155.5 . 103.5)))
+
+;; Reverse ability-id -> symbol tables matching `human-attention-controller.rkt`
+(define BUILD-SYM-BY-ID
+  (hasheqv
+   1152 'hatchery 1154 'extractor 1155 'spawning-pool 1156 'evolution-chamber
+   1157 'hydralisk-den 1158 'spire 1159 'ultralisk-cavern 1160 'infestation-pit
+   1161 'nydus-network 1162 'baneling-nest 1163 'lurker-den 1165 'roach-warren
+   1166 'spine-crawler 1167 'spore-crawler 1768 'nydus-worm
+   318 'command-center 319 'supply-depot 320 'refinery 321 'barracks
+   322 'engineering-bay 323 'missile-turret 324 'bunker 326 'sensor-tower
+   327 'ghost-academy 328 'factory 329 'starport 331 'armory 333 'fusion-core
+   880 'nexus 881 'pylon 882 'assimilator 883 'gateway 884 'forge
+   885 'fleet-beacon 886 'twilight-council 887 'photon-cannon 889 'stargate
+   890 'templar-archive 891 'dark-shrine 892 'robotics-bay 893 'robotics-facility
+   894 'cybernetics-core 895 'shield-battery))
+
+(define ADDON-SYM-BY-ID
+  (hasheqv
+   421 'barracks-techlab 422 'barracks-reactor
+   454 'factory-techlab 455 'factory-reactor
+   487 'starport-techlab 488 'starport-reactor
+   3682 'techlab 3683 'reactor))
+
+(define TRAIN-SYM-BY-ID
+  (hasheqv
+   1342 'drone 1343 'zergling 1344 'overlord 1345 'hydralisk
+   1346 'mutalisk 1348 'ultralisk 1351 'roach 1352 'infestor
+   1353 'corruptor 1354 'viper 1356 'swarm-host 1632 'queen
+   524 'scv 560 'marine 561 'reaper 562 'ghost 563 'marauder
+   591 'siege-tank 594 'thor 595 'hellion 596 'hellbat 597 'cyclone
+   614 'widow-mine 620 'medivac 621 'banshee 622 'raven 623 'battlecruiser
+   624 'viking-fighter 626 'liberator
+   1006 'probe 916 'zealot 917 'stalker 919 'high-templar 920 'dark-templar
+   921 'sentry 922 'adept 976 'warp-prism 977 'observer 978 'colossus
+   979 'immortal 994 'disruptor 946 'phoenix 948 'carrier 950 'void-ray
+   954 'oracle 955 'tempest 110 'mothership))
+
+(define WARP-SYM-BY-ID
+  (hasheqv
+   1413 'zealot 1414 'stalker 1416 'high-templar
+   1417 'dark-templar 1418 'sentry 1419 'adept))
+
+(define UNIT-MORPH-SYM-BY-ID
+  (hasheqv
+   4121 'baneling 2330 'ravager 2332 'lurker
+   1372 'brood-lord 1448 'overseer 2708 'overlord-transport
+   1766 'archon))
+
+(define BLDG-MORPH-SYM-BY-ID
+  (hasheqv
+   1216 'lair 1218 'hive 1220 'greater-spire 2112 'lurker-den
+   1516 'orbital-command 1450 'planetary-fortress
+   1518 'warp-gate 1520 'gateway))
+
+;; Reverse research ability-id -> canonical `SC2-TECH-GRAPH` upgrade symbol
+(define RESEARCH-SYM-BY-ID
+  (let ([ht (make-hasheqv)])
+    (for ([n (in-list SC2-TECH-NODES-LIST)]
+          #:when (eq? (sc2-tech-node-kind n) 'research))
+      (define sym (sc2-tech-node-id n))
+      (define aid (resolve-symbol-ability-id 'research sym))
+      (when (and (exact-positive-integer? aid) (not (hash-has-key? ht aid)))
+        (hash-set! ht aid sym)))
+    ht))
+
+;; Unit combat stats:
+;; sym -> #(max-hp max-shield armor speed-tps gnd-range air-range gnd-dps air-dps splash-r flying? attrs)
+;; attrs: list of symbols ('light 'armored 'biological 'mechanical 'psionic 'massive 'cliff-walk)
+(define UNIT-COMBAT-STATS
+  (hasheq
+   ;; Workers & support
+   'drone              #(40.0    0.0 0 3.94  1.0  0.0  4.6  0.0 0.0 #f (light biological))
+   'scv                #(45.0    0.0 0 3.94  1.0  0.0  4.6  0.0 0.0 #f (light biological mechanical))
+   'probe              #(20.0   20.0 0 3.94  1.0  0.0  4.6  0.0 0.0 #f (light mechanical))
+   'mule               #(60.0    0.0 0 3.94  0.0  0.0  0.0  0.0 0.0 #f (light mechanical))
+   'larva              #(25.0    0.0 10 0.0  0.0  0.0  0.0  0.0 0.0 #f (light biological))
+   'egg                #(200.0   0.0 10 0.0  0.0  0.0  0.0  0.0 0.0 #f (biological))
+   'baneling-cocoon    #(35.0    0.0 2 0.0   0.0  0.0  0.0  0.0 0.0 #f (biological))
+   'ravager-cocoon     #(120.0   0.0 1 0.0   0.0  0.0  0.0  0.0 0.0 #f (biological))
+   'lurker-egg         #(200.0   0.0 1 0.0   0.0  0.0  0.0  0.0 0.0 #f (biological))
+   'brood-lord-cocoon  #(225.0   0.0 1 0.0   0.0  0.0  0.0  0.0 0.0 #t (biological))
+   'overseer-cocoon    #(200.0   0.0 1 0.0   0.0  0.0  0.0  0.0 0.0 #t (biological))
+   'overlord           #(200.0   0.0 0 0.90  0.0  0.0  0.0  0.0 0.0 #t (armored biological))
+   'overlord-transport #(200.0   0.0 0 1.88  0.0  0.0  0.0  0.0 0.0 #t (armored biological))
+   'overseer           #(200.0   0.0 1 2.62  0.0  0.0  0.0  0.0 0.0 #t (armored biological))
+   ;; Zerg combat
+   'queen              #(175.0   0.0 1 1.31  5.0  8.0 11.2 12.6 0.0 #f (biological psionic))
+   'zergling           #(35.0    0.0 0 4.13  1.0  0.0 10.0  0.0 0.0 #f (light biological))
+   'baneling           #(35.0    0.0 0 3.50  0.8  0.0 35.0  0.0 2.2 #f (biological))
+   'roach              #(145.0   0.0 1 3.15  4.0  0.0 11.2  0.0 0.0 #f (armored biological))
+   'ravager            #(120.0   0.0 1 3.85  6.0  0.0 14.0  0.0 0.0 #f (biological))
+   'hydralisk          #(90.0    0.0 0 3.15  5.0  5.0 20.4 20.4 0.0 #f (light biological))
+   'lurker             #(200.0   0.0 1 4.13  0.0  0.0  0.0  0.0 0.0 #f (armored biological))
+   'lurker-burrowed    #(200.0   0.0 1 0.00  8.0  0.0 21.0  0.0 1.4 #f (armored biological))
+   'mutalisk           #(120.0   0.0 0 5.60  3.0  3.0 11.9 11.9 0.0 #t (light biological))
+   'corruptor          #(200.0   0.0 2 4.72  0.0  6.0  0.0 14.7 0.0 #t (armored biological))
+   'viper              #(150.0   0.0 1 4.13  0.0  0.0  0.0  0.0 0.0 #t (armored biological psionic))
+   'infestor           #(90.0    0.0 0 3.15  0.0  0.0  0.0  0.0 0.0 #f (armored biological psionic))
+   'swarm-host         #(160.0   0.0 1 3.15  0.0  0.0  0.0  0.0 0.0 #f (armored biological))
+   'ultralisk          #(500.0   0.0 2 4.13  1.2  0.0 42.0  0.0 1.5 #f (armored biological massive))
+   'brood-lord         #(225.0   0.0 1 1.97 10.0  0.0 26.0  0.0 0.0 #t (armored biological massive))
+   ;; Terran combat
+   'marine             #(45.0    0.0 0 3.15  5.0  5.0  9.8  9.8 0.0 #f (light biological))
+   'marauder           #(125.0   0.0 1 3.15  6.0  0.0 13.4  0.0 0.0 #f (armored biological))
+   'reaper             #(60.0    0.0 0 5.25  5.0  0.0 10.1  0.0 0.0 #f (light biological cliff-walk))
+   'ghost              #(100.0   0.0 0 3.94  6.0  6.0 14.4 14.4 0.0 #f (biological psionic))
+   'hellion            #(90.0    0.0 0 5.95  5.0  0.0  8.8  0.0 1.0 #f (light mechanical))
+   'hellbat            #(135.0   0.0 0 3.15  2.0  0.0 18.0  0.0 1.2 #f (biological light mechanical))
+   'widow-mine         #(90.0    0.0 0 3.94  0.0  0.0  0.0  0.0 0.0 #f (light mechanical))
+   'widow-mine-burrowed #(90.0   0.0 0 0.00  5.0  5.0 16.0 16.0 1.75 #f (light mechanical))
+   'cyclone            #(120.0   0.0 1 4.72  6.0  6.0 18.0 18.0 0.0 #f (armored mechanical))
+   'siege-tank         #(175.0   0.0 1 3.15  7.0  0.0 25.0  0.0 0.0 #f (armored mechanical))
+   'siege-tank-sieged  #(175.0   0.0 1 0.00 13.0  0.0 22.0  0.0 1.25 #f (armored mechanical))
+   'thor               #(400.0   0.0 1 2.62  7.0 10.0 45.0 28.0 0.5 #f (armored mechanical massive))
+   'medivac            #(150.0   0.0 1 3.50  0.0  0.0  0.0  0.0 0.0 #t (armored mechanical))
+   'viking-fighter     #(135.0   0.0 0 3.85  0.0  9.0  0.0 14.0 0.0 #t (armored mechanical))
+   'viking             #(135.0   0.0 0 3.85  0.0  9.0  0.0 14.0 0.0 #t (armored mechanical))
+   'viking-assault     #(135.0   0.0 0 3.15  6.0  0.0 16.5  0.0 0.0 #f (armored mechanical))
+   'liberator          #(180.0   0.0 0 4.72  0.0  5.0  0.0 10.0 1.2 #t (armored mechanical))
+   'liberator-ag       #(180.0   0.0 0 0.00 10.0  0.0 58.0  0.0 0.0 #t (armored mechanical))
+   'banshee            #(140.0   0.0 0 3.85  6.0  0.0 27.0  0.0 0.0 #t (light mechanical))
+   'raven              #(140.0   0.0 1 4.13  0.0  0.0  0.0  0.0 0.0 #t (light mechanical))
+   'battlecruiser      #(550.0   0.0 3 2.62  6.0  6.0 49.8 31.1 0.0 #t (armored mechanical massive))
+   ;; Protoss combat
+   'zealot             #(100.0  50.0 1 3.15  1.0  0.0 18.6  0.0 0.0 #f (light biological))
+   'stalker            #(80.0   80.0 1 4.13  6.0  6.0 13.4 13.4 0.0 #f (armored mechanical))
+   'sentry             #(40.0   40.0 1 3.15  5.0  5.0  8.4  8.4 0.0 #f (light mechanical psionic))
+   'adept              #(70.0   70.0 1 3.50  4.0  0.0 11.0  0.0 0.0 #f (light biological))
+   'high-templar       #(40.0   40.0 0 2.62  6.0  0.0  3.2  0.0 0.0 #f (light biological psionic))
+   'dark-templar       #(40.0   80.0 1 3.94  1.0  0.0 37.2  0.0 0.0 #f (light biological psionic))
+   'archon             #(10.0  350.0 0 3.94  3.0  3.0 28.0 28.0 1.0 #f (psionic massive))
+   'observer           #(40.0   20.0 0 3.01  0.0  0.0  0.0  0.0 0.0 #t (light mechanical))
+   'warp-prism         #(80.0  100.0 0 4.13  0.0  0.0  0.0  0.0 0.0 #t (armored mechanical))
+   'warp-prism-phasing #(80.0  100.0 0 0.00  0.0  0.0  0.0  0.0 0.0 #t (armored mechanical))
+   'immortal           #(200.0 100.0 1 3.15  6.0  0.0 27.5  0.0 0.0 #f (armored mechanical))
+   'colossus           #(200.0 150.0 1 3.15  7.0  0.0 22.0  0.0 1.2 #f (armored mechanical massive))
+   'disruptor          #(100.0 100.0 1 3.15  0.0  0.0  0.0  0.0 0.0 #f (armored mechanical))
+   'phoenix            #(120.0  60.0 0 5.95  0.0  5.0  0.0 16.0 0.0 #t (light mechanical))
+   'void-ray           #(150.0 100.0 0 3.85  6.0  6.0 22.0 22.0 0.0 #t (armored mechanical))
+   'oracle             #(100.0  60.0 0 5.60  4.0  0.0 24.4  0.0 0.0 #t (light mechanical psionic))
+   'carrier            #(300.0 150.0 2 2.62  8.0  8.0 37.0 37.0 0.0 #t (armored mechanical massive))
+   'tempest            #(200.0 100.0 2 3.15 10.0 14.0 17.0 22.0 0.0 #t (armored mechanical massive))
+   'mothership         #(350.0 350.0 2 2.62  7.0  7.0 28.0 28.0 0.0 #t (armored mechanical psionic massive))))
+
+(define (lookup-unit-stats sym)
+  (hash-ref UNIT-COMBAT-STATS sym #(100.0 0.0 0 3.15 5.0 0.0 10.0 0.0 0.0 #f ())))
+
+(define BLDG-MAX-HP-SHIELD
+  (hasheq
+   'hatchery '(1500.0 . 0.0) 'lair '(2000.0 . 0.0) 'hive '(2500.0 . 0.0)
+   'extractor '(500.0 . 0.0) 'spawning-pool '(1000.0 . 0.0) 'roach-warren '(850.0 . 0.0)
+   'baneling-nest '(850.0 . 0.0) 'evolution-chamber '(750.0 . 0.0)
+   'hydralisk-den '(850.0 . 0.0) 'lurker-den '(850.0 . 0.0) 'infestation-pit '(850.0 . 0.0)
+   'spire '(850.0 . 0.0) 'greater-spire '(1000.0 . 0.0) 'ultralisk-cavern '(850.0 . 0.0)
+   'nydus-network '(850.0 . 0.0) 'nydus-worm '(300.0 . 0.0)
+   'spine-crawler '(300.0 . 0.0) 'spore-crawler '(400.0 . 0.0)
+   'creep-tumor '(50.0 . 0.0) 'creep-tumor-queen '(50.0 . 0.0) 'creep-tumor-burrowed '(50.0 . 0.0)
+   'command-center '(1500.0 . 0.0) 'orbital-command '(1500.0 . 0.0) 'planetary-fortress '(1500.0 . 0.0)
+   'supply-depot '(400.0 . 0.0) 'supply-depot-lowered '(400.0 . 0.0) 'refinery '(500.0 . 0.0)
+   'barracks '(1000.0 . 0.0) 'factory '(1250.0 . 0.0) 'starport '(1300.0 . 0.0)
+   'barracks-techlab '(400.0 . 0.0) 'barracks-reactor '(400.0 . 0.0)
+   'factory-techlab '(400.0 . 0.0) 'factory-reactor '(400.0 . 0.0)
+   'starport-techlab '(400.0 . 0.0) 'starport-reactor '(400.0 . 0.0)
+   'engineering-bay '(850.0 . 0.0) 'armory '(750.0 . 0.0) 'ghost-academy '(1250.0 . 0.0)
+   'fusion-core '(750.0 . 0.0) 'bunker '(400.0 . 0.0) 'missile-turret '(250.0 . 0.0)
+   'sensor-tower '(200.0 . 0.0)
+   'nexus '(1000.0 . 1000.0) 'pylon '(200.0 . 200.0) 'assimilator '(450.0 . 450.0)
+   'gateway '(500.0 . 500.0) 'warp-gate '(500.0 . 500.0) 'cybernetics-core '(550.0 . 550.0)
+   'forge '(400.0 . 400.0) 'photon-cannon '(150.0 . 150.0) 'shield-battery '(150.0 . 150.0)
+   'twilight-council '(500.0 . 500.0) 'robotics-facility '(450.0 . 450.0)
+   'robotics-bay '(500.0 . 500.0) 'stargate '(600.0 . 600.0) 'fleet-beacon '(500.0 . 500.0)
+   'templar-archive '(500.0 . 500.0) 'dark-shrine '(500.0 . 500.0)))
+
+(define (lookup-bldg-hp-sh sym)
+  (hash-ref BLDG-MAX-HP-SHIELD sym '(600.0 . 0.0)))
+
+;; =============================================================================
+;; 2. Mutable World Structs
+;; =============================================================================
+
+(struct canary-order
+  (ability-id
+   sym
+   kind            ;; 'train | 'research | 'morph-bldg | 'addon
+   target-id
+   tx
+   ty
+   elapsed-frames
+   total-frames)
+  #:mutable
+  #:transparent)
+
+(struct canary-unit
+  (tag
+   owner           ;; 1 = ally, 2 = enemy
+   type
+   x
+   y
+   z
+   hp
+   max-hp
+   shield
+   max-shield
+   energy
+   max-energy
+   order-ab-id
+   order-tgt-id
+   order-tx
+   order-ty
+   morph-sym
+   morph-rem-frames
+   morph-tot-frames
+   stim-rem-sec
+   slow-rem-sec
+   blink-cd-sec
+   out-of-combat-sec
+   atk-upg
+   arm-upg
+   shd-upg
+   in-bunker-tag
+   spawn-frame)
+  #:mutable
+  #:transparent)
+
+(struct canary-bldg
+  (tag
+   owner           ;; 1 = ally, 2 = enemy
+   type
+   x
+   y
+   z
+   hp
+   max-hp
+   shield
+   max-shield
+   energy
+   max-energy
+   build-progress
+   build-rem-frames
+   build-tot-frames
+   builder-tag
+   halted?
+   flying?
+   lowered?
+   addon-tag
+   addon-kind      ;; #f | 'techlab | 'reactor | 'addon-building
+   warp-cd-sec
+   chrono-rem-sec
+   inject-rem-sec
+   larva-acc-sec
+   tumor-cd-sec
+   tumor-used?
+   vespene-contents
+   rally-target-id
+   rally-x
+   rally-y
+   passengers      ;; list of canary-unit tags inside Bunker
+   orders          ;; list of canary-order
+   ever-seen-by-ally?)
+  #:mutable
+  #:transparent)
+
+(struct canary-resource
+  (tag
+   kind            ;; 'mineral | 'geyser
+   base-idx
+   x
+   y
+   contents)
+  #:mutable
+  #:transparent)
+
+(struct canary-effect
+  (type            ;; 'psi-storm | 'scanner-sweep | 'corrosive-bile | 'liberator-defender-zone
+   owner           ;; 1 = ally, 2 = enemy
+   x
+   y
+   radius
+   dps
+   rem-sec)
+  #:mutable
+  #:transparent)
+
+(struct canary-world
+  (scenario-id
+   subrun-id
+   race
+   enemy-race
+   frame
+   minerals
+   gas
+   min-frac
+   gas-frac
+   researched-upgrades
+   enemy-upgrades
+   units
+   buildings
+   resources
+   effects
+   mule-timers     ;; list of (cons patch-tag rem-sec)
+   pending-warps   ;; list of (vector sym x y rem-frames)
+   action-errors   ;; list of hasheq for next step obs
+   dead-tags-step  ;; list of tags killed in previous step
+   next-tag
+   ;; Terrain, Creep & Fog Grids (200x200 bytes)
+   pathing-bytes
+   placement-bytes
+   height-vec      ;; bytes of terrain z
+   creep-bytes
+   explored-bytes  ;; 0 = unexplored, 1 = explored
+   vis-bytes       ;; 0 = unexplored, 1 = fogged, 2 = visible
+   map-grids       ;; persistent map-grids hasheq for O(1) placement/BFS cache hits
+   enemy-reveal-ht ;; tag -> reveal-until-frame (when firing from fog/high-ground)
+   ;; Camera & Independent Wire Control-Group Verifier State
+   cam-x
+   cam-y
+   last-jump-frame
+   wire-cgs        ;; 10-element vector updated ONLY from emitted wire action_control_group cmds
+   ctrl-cgs        ;; latest snapshot of controller's internal CGs for diagnostic comparison
+   trace-step-results ;; reverse list of (cons frame fairplay-step-result)
+   worker-tags-seen
+   non-combat-tags-seen
+   mineral-tags-set
+   own-th-coords-seen
+   enemy-th-coords-seen
+   combat-tl-rev
+   peak-combat-cnt
+   ;; Diagnostic & Scenario Counters
+   wire-cg-cmds-emitted
+   fixation-4f-violations
+   offscreen-24x16-violations
+   offscreen-28x22-violations
+   offscreen-missing-wire-cg
+   offscreen-missing-ctrl-cg
+   produced-counts       ;; hasheq: sym -> total produced/morphed count
+   banelings-morphed
+   queen-tumors-spawned
+   child-tumors-spread
+   peak-unspent-min-sub185
+   sum-unspent-min-sub185
+   samples-sub185
+   offscreen-completed-robo-sg-tags
+   wire-cg5-bound-robo-sg-tags
+   ctrl-cg-bound-robo-sg-tags
+   factory-techlab-hellion-blocks
+   peak-bunker-repair-scvs
+   proactive-bunker-repair-scvs
+   total-combat-deaths
+   drip-feed-deaths
+   cliff-chase-ling-deaths
+   owm-rush-peak
+   w16-freeze-frames-post4m
+   workers-at-6m00
+   workers-at-6m45
+   workers-at-7m30
+   worker-target-at-7m30
+   queens-by-6m45
+   spores-by-6m45
+   upg-22-by-11m?
+   script-state          ;; mutable hasheq for scenario wave scheduling
+   runtime)
+  #:mutable
+  #:transparent)
+
+;; =============================================================================
+;; 3. Geometry, Terrain Plateau, Creep & Fog-of-War Helpers
+;; =============================================================================
+
+(define (dist2d x1 y1 x2 y2)
+  (define dx (- (exact->inexact x1) (exact->inexact x2)))
+  (define dy (- (exact->inexact y1) (exact->inexact y2)))
+  (sqrt (+ (* dx dx) (* dy dy))))
+
+(define (canary-in-viewport-24x16? cx cy x y)
+  (and (<= (abs (- (exact->inexact x) (exact->inexact cx))) (* 0.5 CANARY-VIEWPORT-W))
+       (<= (abs (- (exact->inexact y) (exact->inexact cy))) (* 0.5 CANARY-VIEWPORT-H))))
+
+(define (grid-idx ix iy)
+  (+ (* iy CANARY-MAP-W) ix))
+
+(define (in-grid? ix iy)
+  (and (exact-integer? ix) (exact-integer? iy)
+       (<= 0 ix (sub1 CANARY-MAP-W))
+       (<= 0 iy (sub1 CANARY-MAP-H))))
+
+(define (build-map-terrain-grids)
+  (define sz (* CANARY-MAP-W CANARY-MAP-H))
+  (define path-b (make-bytes sz 1))
+  (define place-b (make-bytes sz 1))
+  (define z-bytes (make-bytes sz 8))
+  ;; Map borders (2 tiles) unpathable/unbuildable
+  (for* ([iy (in-range CANARY-MAP-H)]
+         [ix (in-range CANARY-MAP-W)])
+    (define idx (grid-idx ix iy))
+    (when (or (< ix 4) (>= ix (- CANARY-MAP-W 4))
+              (< iy 4) (>= iy (- CANARY-MAP-H 4)))
+      (bytes-set! path-b idx 0)
+      (bytes-set! place-b idx 0))
+    ;; Player Main high-ground plateau: [16..45] x [16..45], z=12, cliff wall at perimeter
+    ;; except walkable ramp at ix in [43..47], iy in [31..37]
+    (when (and (<= 16 ix 45) (<= 16 iy 45))
+      (bytes-set! z-bytes idx 12))
+    (when (and (or (and (or (= ix 45) (= ix 46)) (<= 16 iy 46))
+                   (and (or (= iy 45) (= iy 46)) (<= 16 ix 46)))
+               (not (and (<= 44 ix 47) (<= 31 iy 37))))
+      (bytes-set! path-b idx 0)
+      (bytes-set! place-b idx 0))
+    ;; Ramp unbuildable (walkable only)
+    (when (and (<= 44 ix 47) (<= 31 iy 37))
+      (bytes-set! z-bytes idx 10)
+      (bytes-set! place-b idx 0))
+    ;; Symmetric Enemy Main high-ground plateau: [154..183] x [154..183], z=12,
+    ;; ramp at ix in [152..155], iy in [162..168]
+    (when (and (<= 154 ix 183) (<= 154 iy 183))
+      (bytes-set! z-bytes idx 12))
+    (when (and (or (and (or (= ix 153) (= ix 154)) (<= 153 iy 183))
+                   (and (or (= iy 153) (= iy 154)) (<= 153 ix 183)))
+               (not (and (<= 152 ix 155) (<= 162 iy 168))))
+      (bytes-set! path-b idx 0)
+      (bytes-set! place-b idx 0))
+    (when (and (<= 152 ix 155) (<= 162 iy 168))
+      (bytes-set! z-bytes idx 10)
+      (bytes-set! place-b idx 0)))
+  (values path-b place-b z-bytes))
+
+(define (world-z-at w x y)
+  (define ix (max 0 (min (sub1 CANARY-MAP-W) (exact-floor x))))
+  (define iy (max 0 (min (sub1 CANARY-MAP-H) (exact-floor y))))
+  (exact->inexact (bytes-ref (canary-world-height-vec w) (grid-idx ix iy))))
+
+(define (world-pathable-at? w x y)
+  (define ix (exact-floor x))
+  (define iy (exact-floor y))
+  (and (in-grid? ix iy)
+       (> (bytes-ref (canary-world-pathing-bytes w) (grid-idx ix iy)) 0)))
+
+(define (world-buildable-at? w x y)
+  (define ix (exact-floor x))
+  (define iy (exact-floor y))
+  (and (in-grid? ix iy)
+       (> (bytes-ref (canary-world-placement-bytes w) (grid-idx ix iy)) 0)))
+
+(define (world-crept-at? w x y)
+  (define ix (exact-floor x))
+  (define iy (exact-floor y))
+  (and (in-grid? ix iy)
+       (> (bytes-ref (canary-world-creep-bytes w) (grid-idx ix iy)) 0)))
+
+(define ONES-ROW-BYTES (make-bytes CANARY-MAP-W 1))
+(define TWOS-ROW-BYTES (make-bytes CANARY-MAP-W 2))
+
+(define (paint-circle-bytes! buf cx cy rad val)
+  (define r (exact->inexact rad))
+  (define r2 (* r r))
+  (define src (if (= val 2) TWOS-ROW-BYTES ONES-ROW-BYTES))
+  (define y0 (max 0 (exact-floor (- cy r))))
+  (define y1 (min (sub1 CANARY-MAP-H) (exact-ceiling (+ cy r))))
+  (for ([iy (in-range y0 (add1 y1))])
+    (define dy (- (+ iy 0.5) cy))
+    (define rem2 (- r2 (* dy dy)))
+    (when (>= rem2 0.0)
+      (define hw (sqrt rem2))
+      (define x0 (max 0 (exact-ceiling (- cx hw 0.5))))
+      (define x1 (min (sub1 CANARY-MAP-W) (exact-floor (- (+ cx hw) 0.5))))
+      (when (<= x0 x1)
+        (define span (+ 1 (- x1 x0)))
+        (bytes-copy! buf (+ (* iy CANARY-MAP-W) x0) src 0 span)))))
+
+(define (paint-vis-circle! eb vb cx cy rad)
+  (define r (exact->inexact rad))
+  (define r2 (* r r))
+  (define y0 (max 0 (exact-floor (- cy r))))
+  (define y1 (min (sub1 CANARY-MAP-H) (exact-ceiling (+ cy r))))
+  (for ([iy (in-range y0 (add1 y1))])
+    (define dy (- (+ iy 0.5) cy))
+    (define rem2 (- r2 (* dy dy)))
+    (when (>= rem2 0.0)
+      (define hw (sqrt rem2))
+      (define x0 (max 0 (exact-ceiling (- cx hw 0.5))))
+      (define x1 (min (sub1 CANARY-MAP-W) (exact-floor (- (+ cx hw) 0.5))))
+      (when (<= x0 x1)
+        (define s (+ (* iy CANARY-MAP-W) x0))
+        (define span (+ 1 (- x1 x0)))
+        (bytes-copy! eb s ONES-ROW-BYTES 0 span)
+        (bytes-copy! vb s TWOS-ROW-BYTES 0 span)))))
+
+(define (refresh-creep-grid! w)
+  (define cb (canary-world-creep-bytes w))
+  (bytes-fill! cb 0)
+  (for ([b (in-list (canary-world-buildings w))]
+        #:when (>= (canary-bldg-build-progress b) 1.0))
+    (define bt (canary-bldg-type b))
+    (cond
+      [(memq bt '(hatchery lair hive))
+       (paint-circle-bytes! cb (canary-bldg-x b) (canary-bldg-y b) 12.5 1)]
+      [(memq bt '(creep-tumor creep-tumor-queen creep-tumor-burrowed))
+       (paint-circle-bytes! cb (canary-bldg-x b) (canary-bldg-y b) 10.5 1)])))
+
+(define (refresh-visibility-grid! w)
+  (define eb (canary-world-explored-bytes w))
+  (define vb (canary-world-vis-bytes w))
+  ;; O(1) C memcpy downgrades previously visible cells to fogged (1), preserving unexplored (0)
+  (bytes-copy! vb 0 eb)
+  (for ([u (in-list (canary-world-units w))]
+        #:when (and (= (canary-unit-owner u) 1)
+                    (> (canary-unit-hp u) 0.0)
+                    (not (memq (canary-unit-type u) '(larva egg)))))
+    (define sr
+      (case (canary-unit-type u)
+        [(overlord overseer observer) 11.0]
+        [else 9.5]))
+    (paint-vis-circle! eb vb (canary-unit-x u) (canary-unit-y u) sr))
+  (for ([b (in-list (canary-world-buildings w))]
+        #:when (and (= (canary-bldg-owner b) 1) (> (canary-bldg-hp b) 0.0)))
+    (define sr
+      (if (memq (canary-bldg-type b) '(hatchery lair hive command-center orbital-command planetary-fortress nexus))
+          11.0
+          9.0))
+    (paint-vis-circle! eb vb (canary-bldg-x b) (canary-bldg-y b) sr))
+  (for ([eff (in-list (canary-world-effects w))]
+        #:when (and (= (canary-effect-owner eff) 1)
+                    (eq? (canary-effect-type eff) 'scanner-sweep)
+                    (> (canary-effect-rem-sec eff) 0.0)))
+    (paint-vis-circle! eb vb (canary-effect-x eff) (canary-effect-y eff) 13.0)))
+
+(define (world-vis-at w x y)
+  (define ix (max 0 (min (sub1 CANARY-MAP-W) (exact-floor x))))
+  (define iy (max 0 (min (sub1 CANARY-MAP-H) (exact-floor y))))
+  (bytes-ref (canary-world-vis-bytes w) (grid-idx ix iy)))
+
+(define (ally-has-high-ground-vision-at? w tx ty tz)
+  (or (<= tz 8.5)
+      (for/or ([u (in-list (canary-world-units w))]
+               #:when (and (= (canary-unit-owner u) 1) (> (canary-unit-hp u) 0.0)))
+        (define fly? (vector-ref (lookup-unit-stats (canary-unit-type u)) 9))
+        (and (or fly? (>= (canary-unit-z u) (- tz 0.5)))
+             (<= (dist2d (canary-unit-x u) (canary-unit-y u) tx ty) 10.5)))
+      (for/or ([b (in-list (canary-world-buildings w))]
+               #:when (and (= (canary-bldg-owner b) 1) (> (canary-bldg-hp b) 0.0)))
+        (and (or (canary-bldg-flying? b) (>= (canary-bldg-z b) (- tz 0.5)))
+             (<= (dist2d (canary-bldg-x b) (canary-bldg-y b) tx ty) 10.5)))
+      (for/or ([eff (in-list (canary-world-effects w))]
+               #:when (and (= (canary-effect-owner eff) 1)
+                           (eq? (canary-effect-type eff) 'scanner-sweep)
+                           (> (canary-effect-rem-sec eff) 0.0)))
+        (<= (dist2d (canary-effect-x eff) (canary-effect-y eff) tx ty) 13.0))))
+
+;; =============================================================================
+;; 4. World Initialization, Tag Allocation, Power Fields & Supply
+;; =============================================================================
+
+(define (alloc-tag! w)
+  (define t (canary-world-next-tag w))
+  (set-canary-world-next-tag! w (add1 t))
+  t)
+
+(define (spawn-unit! w owner sym x y
+                     #:atk-upg [atk 0]
+                     #:arm-upg [arm 0]
+                     #:shd-upg [shd 0]
+                     #:order-ab [oab 0]
+                     #:order-tgt [otgt 0]
+                     #:order-tx [otx #f]
+                     #:order-ty [oty #f])
+  (define tag (alloc-tag! w))
+  (define st (lookup-unit-stats sym))
+  (define mhp0 (vector-ref st 0))
+  (define mhp
+    (if (and (eq? sym 'marine)
+             (memq 'combat-shield
+                   (if (= owner 1)
+                       (canary-world-researched-upgrades w)
+                       (canary-world-enemy-upgrades w))))
+        55.0
+        mhp0))
+  (define msh (vector-ref st 1))
+  (define fly? (vector-ref st 9))
+  (define max-en
+    (if (memq sym '(queen high-templar sentry oracle infestor viper ghost raven medivac banshee battlecruiser))
+        200.0
+        0.0))
+  (define init-en
+    (case sym
+      [(queen) 25.0]
+      [(high-templar sentry oracle infestor viper medivac banshee) 50.0]
+      [(ghost raven) 75.0]
+      [else 0.0]))
+  (define z (if fly? 12.0 (world-z-at w x y)))
+  (define u
+    (canary-unit tag owner sym
+                 (exact->inexact x) (exact->inexact y) z
+                 mhp mhp msh msh init-en max-en
+                 oab otgt otx oty
+                 #f 0 0 0.0 0.0 0.0 10.0
+                 atk arm shd #f (canary-world-frame w)))
+  (set-canary-world-units! w (cons u (canary-world-units w)))
+  (when (= owner 1)
+    (cond
+      [(memq sym '(scv probe drone mule))
+       (set-add! (canary-world-worker-tags-seen w) tag)]
+      [(memq sym '(larva egg overlord overlord-transport overseer observer medivac warp-prism warp-prism-phasing raven queen high-templar sentry oracle infestor viper))
+       (set-add! (canary-world-non-combat-tags-seen w) tag)]))
+  u)
+
+(define (spawn-bldg! w owner sym x y
+                     #:ready? [ready? #t]
+                     #:build-frames [bf 400]
+                     #:builder-tag [btag 0])
+  (define tag (alloc-tag! w))
+  (define hp+sh (lookup-bldg-hp-sh sym))
+  (define mhp (car hp+sh))
+  (define msh (cdr hp+sh))
+  (define bp (if ready? 1.0 0.05))
+  (define hp0 (if ready? mhp (max 25.0 (* 0.15 mhp))))
+  (define sh0 (if ready? msh (* 0.15 msh)))
+  (define max-en
+    (if (memq sym '(nexus orbital-command shield-battery)) 200.0 0.0))
+  (define init-en
+    (if (and ready? (memq sym '(nexus orbital-command shield-battery))) 50.0 0.0))
+  (define vesp
+    (if (memq sym '(refinery assimilator extractor)) 2250 0))
+  (define b
+    (canary-bldg tag owner sym
+                 (exact->inexact x) (exact->inexact y) (world-z-at w x y)
+                 hp0 mhp sh0 msh init-en max-en
+                 bp (if ready? 0 (max 1 bf)) (max 1 bf) btag
+                 #f #f (eq? sym 'supply-depot-lowered)
+                 0 #f 0.0 0.0 0.0 0.0
+                 (if (and (memq sym '(creep-tumor creep-tumor-queen creep-tumor-burrowed)) (not ready?))
+                     11.43
+                     0.0)
+                 #f vesp 0 #f #f '() '() #f))
+  (set-canary-world-buildings! w (cons b (canary-world-buildings w)))
+  (when (memq sym '(hatchery lair hive command-center orbital-command planetary-fortress nexus))
+    (if (= owner 1)
+        (set-canary-world-own-th-coords-seen!
+         w (cons (cons (exact->inexact x) (exact->inexact y))
+                 (canary-world-own-th-coords-seen w)))
+        (set-canary-world-enemy-th-coords-seen!
+         w (cons (cons (exact->inexact x) (exact->inexact y))
+                 (canary-world-enemy-th-coords-seen w)))))
+  b)
+
+(define (populate-base-resources! w base-idx bx by)
+  ;; Mineral arc placed 6.5t away from map center (100, 100) so expansions are open toward center
+  (define away-ang (atan (- by 100.0) (- bx 100.0)))
+  (for ([i (in-range 8)])
+    (define da (* (- i 3.5) 0.22))
+    (define ang (+ away-ang da))
+    (define mx (+ bx (* 6.5 (cos ang))))
+    (define my (+ by (* 6.5 (sin ang))))
+    (define mtag (alloc-tag! w))
+    (define cap (if (< i 4) 900.0 1800.0))
+    (set-add! (canary-world-mineral-tags-set w) mtag)
+    (set-canary-world-resources!
+     w (cons (canary-resource mtag 'mineral base-idx mx my cap)
+             (canary-world-resources w))))
+  (for ([g (in-list '(-1.15 1.15))])
+    (define ang (+ away-ang g))
+    (define gx (+ bx (* 7.2 (cos ang))))
+    (define gy (+ by (* 7.2 (sin ang))))
+    (define gtag (alloc-tag! w))
+    (set-canary-world-resources!
+     w (cons (canary-resource gtag 'geyser base-idx gx gy 2250.0)
+             (canary-world-resources w)))))
+
+(define (point-has-ally-pylon-power? w x y)
+  (or (for/or ([b (in-list (canary-world-buildings w))]
+               #:when (and (= (canary-bldg-owner b) 1)
+                           (> (canary-bldg-hp b) 0.0)
+                           (>= (canary-bldg-build-progress b) 1.0)
+                           (eq? (canary-bldg-type b) 'pylon)))
+        (<= (dist2d x y (canary-bldg-x b) (canary-bldg-y b)) 6.5))
+      (for/or ([u (in-list (canary-world-units w))]
+               #:when (and (= (canary-unit-owner u) 1)
+                           (> (canary-unit-hp u) 0.0)
+                           (eq? (canary-unit-type u) 'warp-prism-phasing)))
+        (<= (dist2d x y (canary-unit-x u) (canary-unit-y u)) 3.75))))
+
+(define (protoss-bldg-needs-power? sym)
+  (not (not (memq sym '(gateway warp-gate cybernetics-core forge twilight-council
+                        robotics-facility robotics-bay stargate fleet-beacon
+                        templar-archive dark-shrine photon-cannon shield-battery)))))
+
+(define (unit-supply-weight sym)
+  (case sym
+    [(zergling baneling baneling-cocoon) 0.5]
+    [(ravager ravager-cocoon lurker lurker-egg lurker-burrowed) 3.0]
+    [(archon brood-lord brood-lord-cocoon) 4.0]
+    [(larva egg overlord overseer overseer-cocoon overlord-transport mule) 0.0]
+    [(siege-tank-sieged) 3.0]
+    [(viking-assault) 2.0]
+    [(liberator-ag) 3.0]
+    [(widow-mine-burrowed) 2.0]
+    [(warp-prism-phasing) 2.0]
+    [else
+     (define nd (lookup-sc2-tech-node sym))
+     (if nd (exact->inexact (sc2-tech-node-supply-cost nd)) 1.0)]))
+
+(define (recompute-ally-supply w)
+  (define cap-raw
+    (+ (for/sum ([b (in-list (canary-world-buildings w))]
+                 #:when (and (= (canary-bldg-owner b) 1)
+                             (> (canary-bldg-hp b) 0.0)
+                             (>= (canary-bldg-build-progress b) 1.0)))
+         (case (canary-bldg-type b)
+           [(hatchery lair hive) 6]
+           [(command-center orbital-command planetary-fortress nexus) 15]
+           [(supply-depot supply-depot-lowered pylon) 8]
+           [else 0]))
+       (for/sum ([u (in-list (canary-world-units w))]
+                 #:when (and (= (canary-unit-owner u) 1) (> (canary-unit-hp u) 0.0)))
+         (if (memq (canary-unit-type u) '(overlord overseer overseer-cocoon overlord-transport))
+             8
+             0))))
+  (define supply-cap (min 200 cap-raw))
+  (define used-units
+    (for/fold ([s 0.0]) ([u (in-list (canary-world-units w))]
+                         #:when (and (= (canary-unit-owner u) 1) (> (canary-unit-hp u) 0.0)))
+      (define ut (canary-unit-type u))
+      (cond
+        [(eq? ut 'egg)
+         (define ms (canary-unit-morph-sym u))
+         (define nd (and ms (lookup-sc2-tech-node ms)))
+         (+ s (if nd (exact->inexact (sc2-tech-node-supply-cost nd)) 0.0))]
+        [else (+ s (unit-supply-weight ut))])))
+  (define used-orders
+    (for*/fold ([s 0.0]) ([b (in-list (canary-world-buildings w))]
+                          #:when (and (= (canary-bldg-owner b) 1) (> (canary-bldg-hp b) 0.0))
+                          [o (in-list (canary-bldg-orders b))]
+                          #:when (eq? (canary-order-kind o) 'train))
+      (define nd (lookup-sc2-tech-node (canary-order-sym o)))
+      (+ s (if nd (exact->inexact (sc2-tech-node-supply-cost nd)) 0.0))))
+  (define used-warps
+    (for/fold ([s 0.0]) ([pw (in-list (canary-world-pending-warps w))])
+      (define nd (lookup-sc2-tech-node (vector-ref pw 0)))
+      (+ s (if nd (exact->inexact (sc2-tech-node-supply-cost nd)) 2.0))))
+  (values (inexact->exact (ceiling (- (+ used-units used-orders used-warps) 1e-9)))
+          supply-cap))
+
+(define (ally-has-prereq? w req-sym)
+  (or (memq req-sym (canary-world-researched-upgrades w))
+      (for/or ([b (in-list (canary-world-buildings w))]
+               #:when (and (= (canary-bldg-owner b) 1)
+                           (> (canary-bldg-hp b) 0.0)
+                           (>= (canary-bldg-build-progress b) 1.0)))
+        (define bt (canary-bldg-type b))
+        (or (eq? bt req-sym)
+            (and (eq? req-sym 'hatchery) (memq bt '(hatchery lair hive)))
+            (and (eq? req-sym 'lair) (memq bt '(lair hive)))
+            (and (eq? req-sym 'command-center) (memq bt '(command-center orbital-command planetary-fortress)))
+            (and (eq? req-sym 'supply-depot) (memq bt '(supply-depot supply-depot-lowered)))
+            (and (eq? req-sym 'gateway) (memq bt '(gateway warp-gate)))
+            (and (eq? req-sym 'spire) (memq bt '(spire greater-spire)))))))
+
+(define (make-canary-world scenario-id subrun-id race enemy-race)
+  (random-seed 20260333)
+  (define-values (path-b place-b z-b) (build-map-terrain-grids))
+  (define creep-b (make-bytes (* CANARY-MAP-W CANARY-MAP-H) 0))
+  (define exp-b (make-bytes (* CANARY-MAP-W CANARY-MAP-H) 0))
+  (define vis-b (make-bytes (* CANARY-MAP-W CANARY-MAP-H) 0))
+  (define persistent-grids
+    (hasheq 'width CANARY-MAP-W
+            'height CANARY-MAP-H
+            'pathing-ref (lambda (ix iy) (if (in-grid? ix iy) (bytes-ref path-b (grid-idx ix iy)) 0))
+            'placement-ref (lambda (ix iy) (if (in-grid? ix iy) (bytes-ref place-b (grid-idx ix iy)) 0))
+            'height-ref (lambda (ix iy) (if (in-grid? ix iy) (exact->inexact (bytes-ref z-b (grid-idx ix iy))) 8.0))
+            'creep-ref (lambda (ix iy) (if (in-grid? ix iy) (bytes-ref creep-b (grid-idx ix iy)) 0))
+            'visibility-ref (lambda (ix iy) (if (in-grid? ix iy) (bytes-ref vis-b (grid-idx ix iy)) 0))))
+  (define rt (make-live-bot-runtime #:race race))
+  (define w
+    (canary-world
+     scenario-id subrun-id race enemy-race
+     0 SC2-STARTING-MINERALS SC2-STARTING-GAS 0.0 0.0
+     '() '()
+     '() '() '() '() '() '() '() '()
+     100
+     path-b place-b z-b creep-b exp-b vis-b persistent-grids (make-hasheqv)
+     32.5 32.5 -100
+     (make-vector 10 '())
+     (hasheqv)
+     '()
+     (mutable-seteqv) (mutable-seteqv) (mutable-seteqv)
+     '() '() '() 0
+     0 0 0 0 0 0
+     (make-hasheq)
+     0 0 0
+     0 0.0 0
+     (mutable-seteqv) (mutable-seteqv) (mutable-seteqv)
+     0 0 0 0 0 0
+     0.0 0
+     0 0 0 0 0 0 #f
+     (make-hasheq)
+     rt))
+  ;; Populate resources on all player + enemy expansion bases
+  (for ([pt (in-list PLAYER-BASE-SITES)] [idx (in-naturals 0)])
+    (populate-base-resources! w idx (car pt) (cdr pt)))
+  (for ([pt (in-list ENEMY-BASE-SITES)] [idx (in-naturals 20)])
+    (populate-base-resources! w idx (car pt) (cdr pt)))
+  (set-canary-world-resources! w (reverse (canary-world-resources w)))
+
+  ;; Spawn initial player TownHall + 12 workers (+ Overlord + 3 Larva for Zerg)
+  (define th-sym (case race [(Zerg) 'hatchery] [(Terran) 'command-center] [else 'nexus]))
+  (define w-sym (case race [(Zerg) 'drone] [(Terran) 'scv] [else 'probe]))
+  (spawn-bldg! w 1 th-sym 32.5 32.5 #:ready? #t)
+  (define main-mins
+    (filter (lambda (r) (and (eq? (canary-resource-kind r) 'mineral)
+                             (= (canary-resource-base-idx r) 0)))
+            (canary-world-resources w)))
+  (for ([i (in-range SC2-STARTING-WORKERS)])
+    (define mp (list-ref main-mins (modulo i (length main-mins))))
+    (spawn-unit! w 1 w-sym
+                 (+ 30.5 (* 0.45 (modulo i 6)))
+                 (+ 30.5 (* 0.45 (quotient i 6)))
+                 #:order-ab 3666
+                 #:order-tgt (canary-resource-tag mp)))
+  (when (eq? race 'Zerg)
+    (spawn-unit! w 1 'overlord 35.0 35.0)
+    (for ([k (in-range 3)])
+      (spawn-unit! w 1 'larva (+ 31.0 (* 1.2 k)) 29.5)))
+
+  ;; Spawn initial Enemy Main TownHall
+  (define eth-sym (case enemy-race [(Zerg) 'hatchery] [(Terran) 'command-center] [else 'nexus]))
+  (spawn-bldg! w 2 eth-sym 167.5 167.5 #:ready? #t)
+
+  (refresh-creep-grid! w)
+  (refresh-visibility-grid! w)
+  w)
+
+;; =============================================================================
+;; 5. Independent Wire Control-Group & Human Fair-Play Step Verifier
+;; =============================================================================
+
+;; Updates `wire-cgs[0..9]` ONLY when an explicit wire control-group command is emitted.
+(define (canary-apply-wire-cg-cmd! w act)
+  (define cgs (canary-world-wire-cgs w))
+  (match act
+    [(list (and op (or 'control-group-set 'control-group-append
+                       'control-group-steal 'control-group-append-steal))
+           (? exact-integer? idx) raw-tags _ ...)
+     (when (<= 0 idx 9)
+       (define tags
+         (filter (lambda (t) (and (exact-integer? t) (> t 0)))
+                 (if (list? raw-tags) raw-tags (list raw-tags))))
+       (set-canary-world-wire-cg-cmds-emitted!
+        w (add1 (canary-world-wire-cg-cmds-emitted w)))
+       (case op
+         [(control-group-set)
+          (vector-set! cgs idx (remove-duplicates (sort tags <) =))]
+         [(control-group-append)
+          (vector-set! cgs idx (remove-duplicates (sort (append (vector-ref cgs idx) tags) <) =))]
+         [(control-group-steal)
+          (for ([g (in-range 10)])
+            (vector-set! cgs g (if (= g idx)
+                                   (remove-duplicates (sort tags <) = )
+                                   (filter (lambda (x) (not (memv x tags))) (vector-ref cgs g)))))]
+         [(control-group-append-steal)
+          (for ([g (in-range 10)])
+            (unless (= g idx)
+              (vector-set! cgs g (filter (lambda (x) (not (memv x tags))) (vector-ref cgs g)))))
+          (vector-set! cgs idx (remove-duplicates (sort (append (vector-ref cgs idx) tags) <) =))]))]
+    [_ (void)]))
+
+(define (prune-dead-wire-cgs! w alive-ally-tags)
+  (define cgs (canary-world-wire-cgs w))
+  (for ([g (in-range 10)])
+    (vector-set! cgs g (filter (lambda (t) (set-member? alive-ally-tags t))
+                               (vector-ref cgs g)))))
+
+(define (lookup-entity-xy w tag)
+  (or (for/or ([u (in-list (canary-world-units w))] #:when (= (canary-unit-tag u) tag))
+        (cons (canary-unit-x u) (canary-unit-y u)))
+      (for/or ([b (in-list (canary-world-buildings w))] #:when (= (canary-bldg-tag b) tag))
+        (cons (canary-bldg-x b) (canary-bldg-y b)))
+      (for/or ([r (in-list (canary-world-resources w))] #:when (= (canary-resource-tag r) tag))
+        (cons (canary-resource-x r) (canary-resource-y r)))))
+
+(define (larva-near-cg4-hatch? w ltag cg4-tags)
+  (define lu
+    (findf (lambda (u) (and (= (canary-unit-tag u) ltag)
+                            (eq? (canary-unit-type u) 'larva)))
+           (canary-world-units w)))
+  (and lu
+       (for/or ([htag (in-list cg4-tags)])
+         (define hb (findf (lambda (b) (= (canary-bldg-tag b) htag))
+                           (canary-world-buildings w)))
+         (and hb (<= (dist2d (canary-unit-x lu) (canary-unit-y lu)
+                             (canary-bldg-x hb) (canary-bldg-y hb))
+                     7.5)))))
+
+(define (canary-verify-wire-step! w fp-res bot-actions)
+  (define frame (canary-world-frame w))
+  ;; 1. Apply any explicit wire control-group commands
+  (for ([act (in-list bot-actions)])
+    (canary-apply-wire-cg-cmd! w act))
+
+  ;; 2. Pre-step camera anchor (SC2 stamps ECmd at obs+1 before ECameraUpdate at obs+2)
+  (define cam-x0 (canary-world-cam-x w))
+  (define cam-y0 (canary-world-cam-y w))
+  (define cam-mv (and fp-res (fairplay-step-result-wire-camera-action fp-res)))
+  (when (fairplay-camera-move? cam-mv)
+    (define nx (fairplay-camera-move-cam-x cam-mv))
+    (define ny (fairplay-camera-move-cam-y cam-mv))
+    (define d (dist2d cam-x0 cam-y0 nx ny))
+    (define dt (- frame (canary-world-last-jump-frame w)))
+    (when (and (>= d FAIRPLAY-SPM-MIN-JUMP-TILES)
+               (>= dt FAIRPLAY-SPM-MIN-DT-LOOPS))
+      (set-canary-world-last-jump-frame! w frame))
+    (set-canary-world-cam-x! w nx)
+    (set-canary-world-cam-y! w ny))
+
+  (define eff-cx (if cam-mv cam-x0 (canary-world-cam-x w)))
+  (define eff-cy (if cam-mv cam-y0 (canary-world-cam-y w)))
+  (define fix-ok? (>= (- frame (canary-world-last-jump-frame w)) 4))
+
+  ;; Snapshot controller internal CG bindings for diagnostic tracking
+  (define fb (and fp-res (fairplay-step-result-feedback fp-res)))
+  (define ctrl-cgs-ht (if fb (attention-feedback-bound-control-group-tags fb) (hasheqv)))
+  (set-canary-world-ctrl-cgs! w ctrl-cgs-ht)
+
+  ;; Track offscreen Robo/Stargate CG 5..7 binding (`CG 6 = Robo, CG 7 = Stargate`)
+  (define cg57-set
+    (SetUnion
+     (for*/seteqv ([g (in-list '(5 6 7))] [t (in-list (vector-ref (canary-world-wire-cgs w) g))]) t)
+     (for*/seteqv ([g (in-list '(5 6 7))] [t (in-list (hash-ref ctrl-cgs-ht g '()))]) t)))
+  (define ctrl-all-cg-set
+    (for*/seteqv ([(_idx ts) (in-hash ctrl-cgs-ht)] [t (in-list ts)]) t))
+  (for ([rtag (in-set (canary-world-offscreen-completed-robo-sg-tags w))])
+    (when (set-member? cg57-set rtag)
+      (set-add! (canary-world-wire-cg5-bound-robo-sg-tags w) rtag))
+    (when (set-member? ctrl-all-cg-set rtag)
+      (set-add! (canary-world-ctrl-cg-bound-robo-sg-tags w) rtag)))
+
+  (define wire-all-cg-set
+    (for*/seteqv ([g (in-range 10)] [t (in-list (vector-ref (canary-world-wire-cgs w) g))]) t))
+  (define wire-cg4-list (vector-ref (canary-world-wire-cgs w) 4))
+  (define ctrl-cg4-list (hash-ref ctrl-cgs-ht 4 '()))
+
+  ;; 3. Verify every emitted wire unit command
+  (for ([cmd (in-list (if fp-res (fairplay-step-result-wire-unit-commands fp-res) '()))])
+    (define ab-id (fairplay-unit-cmd-ability-id cmd))
+    (define tk (fairplay-unit-cmd-target-kind cmd))
+    (define tx (fairplay-unit-cmd-target-x cmd))
+    (define ty (fairplay-unit-cmd-target-y cmd))
+    (define ttag (fairplay-unit-cmd-target-unit-tag cmd))
+    (define tags (fairplay-unit-cmd-unit-tags cmd))
+    (define loc (classify-ability-locality ab-id tk))
+    (case loc
+      [(viewport-screen)
+       (unless fix-ok?
+         (set-canary-world-fixation-4f-violations!
+          w (add1 (canary-world-fixation-4f-violations w))))
+       (define tgt-xy
+         (cond
+           [(or (not (= tx 0.0)) (not (= ty 0.0))) (cons tx ty)]
+           [(and (eq? tk 'unit) (> ttag 0)) (lookup-entity-xy w ttag)]
+           [else #f]))
+       (when tgt-xy
+         (unless (canary-in-viewport-24x16? eff-cx eff-cy (car tgt-xy) (cdr tgt-xy))
+           (set-canary-world-offscreen-24x16-violations!
+            w (add1 (canary-world-offscreen-24x16-violations w))))
+         (unless (or (in-fairplay-viewport? cam-x0 cam-y0 (car tgt-xy) (cdr tgt-xy) 28.0 22.0)
+                     (in-fairplay-viewport? (canary-world-cam-x w) (canary-world-cam-y w) (car tgt-xy) (cdr tgt-xy) 28.0 22.0))
+           (set-canary-world-offscreen-28x22-violations!
+            w (add1 (canary-world-offscreen-28x22-violations w)))))]
+      [(global-hotkey)
+       (for ([t (in-list tags)])
+         (define ent-xy (lookup-entity-xy w t))
+         (define onscreen-24x16?
+           (and fix-ok? ent-xy (canary-in-viewport-24x16? eff-cx eff-cy (car ent-xy) (cdr ent-xy))))
+         (define in-wire-cg?
+           (or (set-member? wire-all-cg-set t)
+               (larva-near-cg4-hatch? w t wire-cg4-list)))
+         (define in-ctrl-cg?
+           (or (set-member? ctrl-all-cg-set t)
+               (larva-near-cg4-hatch? w t ctrl-cg4-list)))
+         (unless (or onscreen-24x16? in-wire-cg?)
+           (set-canary-world-offscreen-missing-wire-cg!
+            w (add1 (canary-world-offscreen-missing-wire-cg w))))
+         (unless (or (and fix-ok? ent-xy (in-fairplay-viewport? eff-cx eff-cy (car ent-xy) (cdr ent-xy)))
+                     in-ctrl-cg?)
+           (set-canary-world-offscreen-missing-ctrl-cg!
+            w (add1 (canary-world-offscreen-missing-ctrl-cg w)))))]
+      [else (void)]))
+
+  (when fp-res
+    (set-canary-world-trace-step-results!
+     w (cons (cons frame fp-res) (canary-world-trace-step-results w)))))
+
+;; =============================================================================
+;; 6. Observation Hash Builder (`obs` -> `step-live-bot-runtime!`)
+;; =============================================================================
+
+(define (build-canary-obs-hash w)
+  (define frame (canary-world-frame w))
+  (define-values (sup-used sup-cap) (recompute-ally-supply w))
+  ;; Count assigned harvesters per ready TownHall and Gas structure
+  (define th-assigned (make-hasheqv))
+  (define gas-assigned (make-hasheqv))
+  (define ally-ths
+    (filter (lambda (b)
+              (and (= (canary-bldg-owner b) 1)
+                   (> (canary-bldg-hp b) 0.0)
+                   (>= (canary-bldg-build-progress b) 1.0)
+                   (not (canary-bldg-flying? b))
+                   (memq (canary-bldg-type b)
+                         '(hatchery lair hive command-center orbital-command planetary-fortress nexus))))
+            (canary-world-buildings w)))
+  (define gas-by-tag (make-hasheqv))
+  (for ([b (in-list (canary-world-buildings w))]
+        #:when (and (= (canary-bldg-owner b) 1)
+                    (> (canary-bldg-hp b) 0.0)
+                    (>= (canary-bldg-build-progress b) 1.0)
+                    (memq (canary-bldg-type b) '(refinery assimilator extractor))))
+    (hash-set! gas-by-tag (canary-bldg-tag b) b))
+
+  (define min-harvesters 0)
+  (define gas-harvesters 0)
+  (for ([u (in-list (canary-world-units w))]
+        #:when (and (= (canary-unit-owner u) 1)
+                    (> (canary-unit-hp u) 0.0)
+                    (memq (canary-unit-type u) '(scv probe drone))
+                    (= (canary-unit-order-ab-id u) 3666)))
+    (define ttag (canary-unit-order-tgt-id u))
+    (cond
+      [(hash-has-key? gas-by-tag ttag)
+       (set! gas-harvesters (add1 gas-harvesters))
+       (hash-update! gas-assigned ttag add1 0)]
+      [(pair? ally-ths)
+       (define best-th
+         (argmin (lambda (th)
+                   (dist2d (canary-unit-x u) (canary-unit-y u)
+                           (canary-bldg-x th) (canary-bldg-y th)))
+                 ally-ths))
+       (when (<= (dist2d (canary-unit-x u) (canary-unit-y u)
+                         (canary-bldg-x best-th) (canary-bldg-y best-th))
+                 14.5)
+         (set! min-harvesters (add1 min-harvesters))
+         (hash-update! th-assigned (canary-bldg-tag best-th) add1 0))]))
+
+  (define ally-unit-hashes
+    (for/list ([u (in-list (canary-world-units w))]
+               #:when (and (= (canary-unit-owner u) 1)
+                           (> (canary-unit-hp u) 0.0)
+                           (not (canary-unit-in-bunker-tag u))))
+      (define ut (canary-unit-type u))
+      (define st (lookup-unit-stats ut))
+      (define fly? (vector-ref st 9))
+      (define burr? (not (not (memq ut '(lurker-burrowed widow-mine-burrowed)))))
+      (define oab (canary-unit-order-ab-id u))
+      (define otgt (canary-unit-order-tgt-id u))
+      (define otx (canary-unit-order-tx u))
+      (define oty (canary-unit-order-ty u))
+      (define is-build-ord?
+        (or (<= 318 oab 333) (<= 880 oab 895) (<= 1152 oab 1167) (= oab 1768)))
+      (define ords
+        (if (> oab 0)
+            (list (hasheq 'ability-id oab
+                          'target-id otgt
+                          'target-x otx
+                          'target-y oty
+                          'progress (if (> (canary-unit-morph-tot-frames u) 0)
+                                        (- 1.0 (/ (exact->inexact (canary-unit-morph-rem-frames u))
+                                                  (exact->inexact (canary-unit-morph-tot-frames u))))
+                                        0.0)))
+            '()))
+      (hasheq 'id (canary-unit-tag u)
+              'tag (canary-unit-tag u)
+              'type ut
+              'x (canary-unit-x u)
+              'y (canary-unit-y u)
+              'z (canary-unit-z u)
+              'hp (max 1 (exact-round (+ (canary-unit-hp u) (canary-unit-shield u))))
+              'hull-hp (max 1 (exact-round (canary-unit-hp u)))
+              'max-hp (max 1 (exact-round (+ (canary-unit-max-hp u) (canary-unit-max-shield u))))
+              'shield (max 0 (exact-round (canary-unit-shield u)))
+              'max-shield (max 0 (exact-round (canary-unit-max-shield u)))
+              'energy (canary-unit-energy u)
+              'energy-max (canary-unit-max-energy u)
+              'flying? fly?
+              'is-flying fly?
+              'burrowed burr?
+              'is-burrowed burr?
+              'sieged (not (not (memq ut '(siege-tank-sieged liberator-ag widow-mine-burrowed lurker-burrowed))))
+              'weapon-cooldown 0.0
+              'weapon-cooldown-frames 0
+              'carrying-minerals? #f
+              'carrying-vespene? #f
+              'has-build-order? is-build-ord?
+              'orders ords
+              'order-count (length ords)
+              'order-ability-id oab
+              'order-target-id otgt
+              'order-target-x otx
+              'order-target-y oty
+              'buffs (if (> (canary-unit-stim-rem-sec u) 0.0) '(stimpack) '())
+              'build-progress 1.0)))
+
+  ;; Synthesize in-transit building records + unpaid mineral/gas escrow for workers walking to build sites
+  ;; (matching `sc2-protobuf-ws.rkt:6354` so `bot-runtime.rkt:5724` `covered-in-transit?` never skips escrow!)
+  (define-values (in-transit-bldgs in-transit-min in-transit-gas)
+    (for/fold ([acc '()] [em 0] [eg 0])
+              ([u (in-list (canary-world-units w))]
+               #:when (and (= (canary-unit-owner u) 1)
+                           (> (canary-unit-hp u) 0.0)
+                           (memq (canary-unit-type u) '(scv probe drone))))
+      (define oab (canary-unit-order-ab-id u))
+      (define bsym (hash-ref BUILD-SYM-BY-ID oab #f))
+      (define otx (canary-unit-order-tx u))
+      (define oty (canary-unit-order-ty u))
+      (if (and bsym otx oty
+               (not (for/or ([b (in-list (canary-world-buildings w))]
+                             #:when (and (= (canary-bldg-owner b) 1) (> (canary-bldg-hp b) 0.0)))
+                      (and (eq? (canary-bldg-type b) bsym)
+                           (<= (dist2d otx oty (canary-bldg-x b) (canary-bldg-y b)) 5.0)))))
+          (let* ([nd (lookup-sc2-tech-node bsym)]
+                 [mc (if nd (sc2-tech-node-min-cost nd) 100)]
+                 [gc (if nd (sc2-tech-node-gas-cost nd) 0)])
+            (values
+             (cons (hasheq 'id (+ 9000000 (canary-unit-tag u))
+                           'type bsym
+                           'x otx 'y oty 'z (world-z-at w otx oty)
+                           'hp 200 'max-hp 500 'hp-pct 1.0
+                           'build-progress 0.05
+                           'vespene 2250 'vespene-contents 2250
+                           'assigned-harvesters 0 'ideal-harvesters 0
+                           'warp-cooldown 0.0 'rally-targets '()
+                           'in-transit? #t 'powered? #t 'orders '() 'halted #f 'buffs '())
+                   acc)
+             (+ em mc)
+             (+ eg gc)))
+          (values acc em eg))))
+
+  (define ally-bldg-hashes
+    (append
+     (for/list ([b (in-list (canary-world-buildings w))]
+                #:when (and (= (canary-bldg-owner b) 1) (> (canary-bldg-hp b) 0.0)))
+       (define bt (canary-bldg-type b))
+       (define bp (canary-bldg-build-progress b))
+       (define powered?
+         (if (and (eq? (canary-world-race w) 'Protoss) (protoss-bldg-needs-power? bt))
+             (point-has-ally-pylon-power? w (canary-bldg-x b) (canary-bldg-y b))
+             #t))
+       (define ords
+         (for/list ([o (in-list (canary-bldg-orders b))])
+           (hasheq 'ability-id (canary-order-ability-id o)
+                   'ability-sym (canary-order-sym o)
+                   'progress (min 0.99 (/ (exact->inexact (canary-order-elapsed-frames o))
+                                          (exact->inexact (max 1 (canary-order-total-frames o))))))))
+       (define wg-busy? (and (eq? bt 'warp-gate) (> (canary-bldg-warp-cd-sec b) 0.0)))
+       (define eff-oc (if wg-busy? (max 1 (length ords)) (length ords)))
+       (define buffs
+         (append (if (> (canary-bldg-chrono-rem-sec b) 0.0) '(chrono-boost) '())
+                 (if (> (canary-bldg-inject-rem-sec b) 0.0) '(queen-spawn-larva-timer) '())))
+       (define rallies
+         (cond
+           [(> (canary-bldg-rally-target-id b) 0)
+            (define rtid (canary-bldg-rally-target-id b))
+            (list (hasheq 'tag rtid
+                          'target-id rtid
+                          'x (or (canary-bldg-rally-x b) (canary-bldg-x b))
+                          'y (or (canary-bldg-rally-y b) (canary-bldg-y b))))]
+           [(and (canary-bldg-rally-x b) (canary-bldg-rally-y b))
+            (list (hasheq 'x (canary-bldg-rally-x b) 'y (canary-bldg-rally-y b)))]
+           [else '()]))
+       (hasheq 'id (canary-bldg-tag b)
+               'tag (canary-bldg-tag b)
+               'type bt
+               'x (canary-bldg-x b)
+               'y (canary-bldg-y b)
+               'z (canary-bldg-z b)
+               'hp (max 1 (exact-round (+ (canary-bldg-hp b) (canary-bldg-shield b))))
+               'max-hp (max 1 (exact-round (+ (canary-bldg-max-hp b) (canary-bldg-max-shield b))))
+               'hp-pct (/ (+ (canary-bldg-hp b) (canary-bldg-shield b))
+                          (max 1.0 (+ (canary-bldg-max-hp b) (canary-bldg-max-shield b))))
+               'shield (max 0 (exact-round (canary-bldg-shield b)))
+               'max-shield (max 0 (exact-round (canary-bldg-max-shield b)))
+               'energy (canary-bldg-energy b)
+               'energy-max (canary-bldg-max-energy b)
+               'build-progress bp
+               'halted (canary-bldg-halted? b)
+               'flying? (canary-bldg-flying? b)
+               'lowered? (canary-bldg-lowered? b)
+               'powered? powered?
+               'has-addon? (> (canary-bldg-addon-tag b) 0)
+               'add-on-tag (canary-bldg-addon-tag b)
+               'addon (canary-bldg-addon-kind b)
+               'addon-ready? (not (not (memq (canary-bldg-addon-kind b) '(techlab reactor))))
+               'warp-cooldown (canary-bldg-warp-cd-sec b)
+               'cooldown (if (eq? bt 'warp-gate)
+                             (canary-bldg-warp-cd-sec b)
+                             (canary-bldg-tumor-cd-sec b))
+               'vespene (canary-bldg-vespene-contents b)
+               'vespene-contents (canary-bldg-vespene-contents b)
+               'assigned-harvesters (cond
+                                      [(memq bt '(refinery assimilator extractor))
+                                       (hash-ref gas-assigned (canary-bldg-tag b) 0)]
+                                      [(memq bt '(hatchery lair hive command-center orbital-command planetary-fortress nexus))
+                                       (hash-ref th-assigned (canary-bldg-tag b) 0)]
+                                      [else 0])
+               'ideal-harvesters (cond
+                                   [(memq bt '(refinery assimilator extractor))
+                                    (if (> (canary-bldg-vespene-contents b) 0) 3 0)]
+                                   [(memq bt '(hatchery lair hive command-center orbital-command planetary-fortress nexus))
+                                    16]
+                                   [else 0])
+               'cargo-space-taken (* 1 (length (canary-bldg-passengers b)))
+               'cargo-space-max (if (eq? bt 'bunker) 4 0)
+               'rally-targets rallies
+               'buffs buffs
+               'orders ords
+               'order-count eff-oc
+               'order-ability-id (if (pair? (canary-bldg-orders b))
+                                     (canary-order-ability-id (car (canary-bldg-orders b)))
+                                     0)))
+     in-transit-bldgs))
+
+  ;; Visible or weapon-revealed enemy units
+  (define rev-ht (canary-world-enemy-reveal-ht w))
+  (define enemy-unit-hashes
+    (for/fold ([acc '()]) ([u (in-list (canary-world-units w))]
+                           #:when (and (= (canary-unit-owner u) 2)
+                                       (> (canary-unit-hp u) 0.0)
+                                       (not (canary-unit-in-bunker-tag u))))
+      (define vis?
+        (or (= (world-vis-at w (canary-unit-x u) (canary-unit-y u)) 2)
+            (<= frame (hash-ref rev-ht (canary-unit-tag u) -1))))
+      (if (not vis?)
+          acc
+          (let* ([ut (canary-unit-type u)]
+                 [st (lookup-unit-stats ut)]
+                 [fly? (vector-ref st 9)])
+            (cons (hasheq 'id (canary-unit-tag u)
+                          'tag (canary-unit-tag u)
+                          'type ut
+                          'x (canary-unit-x u)
+                          'y (canary-unit-y u)
+                          'z (canary-unit-z u)
+                          'hp (max 1 (exact-round (+ (canary-unit-hp u) (canary-unit-shield u))))
+                          'hull-hp (max 1 (exact-round (canary-unit-hp u)))
+                          'max-hp (max 1 (exact-round (+ (canary-unit-max-hp u) (canary-unit-max-shield u))))
+                          'shield (max 0 (exact-round (canary-unit-shield u)))
+                          'max-shield (max 0 (exact-round (canary-unit-max-shield u)))
+                          'energy (canary-unit-energy u)
+                          'flying? fly?
+                          'is-flying fly?
+                          'cloak 0
+                          'is-burrowed (eq? ut 'lurker-burrowed)
+                          'burrowed (eq? ut 'lurker-burrowed)
+                          'display-type 1
+                          'attack-upgrade-level (canary-unit-atk-upg u)
+                          'armor-upgrade-level (canary-unit-arm-upg u)
+                          'shield-upgrade-level (canary-unit-shd-upg u))
+                  acc)))))
+
+  ;; Visible + fog-snapshot enemy structures
+  (define enemy-bldg-hashes
+    (for/fold ([acc '()]) ([b (in-list (canary-world-buildings w))]
+                           #:when (and (= (canary-bldg-owner b) 2) (> (canary-bldg-hp b) 0.0)))
+      (define v (world-vis-at w (canary-bldg-x b) (canary-bldg-y b)))
+      (when (= v 2)
+        (set-canary-bldg-ever-seen-by-ally?! b #t))
+      (if (not (or (= v 2) (canary-bldg-ever-seen-by-ally? b)))
+          acc
+          (let ([is-proxy? (< (dist2d (canary-bldg-x b) (canary-bldg-y b) 32.5 32.5) 85.0)])
+            (cons (hasheq 'id (canary-bldg-tag b)
+                          'tag (canary-bldg-tag b)
+                          'type (canary-bldg-type b)
+                          'x (canary-bldg-x b)
+                          'y (canary-bldg-y b)
+                          'z (canary-bldg-z b)
+                          'hp (max 1 (exact-round (+ (canary-bldg-hp b) (canary-bldg-shield b))))
+                          'max-hp (max 1 (exact-round (+ (canary-bldg-max-hp b) (canary-bldg-max-shield b))))
+                          'hp-pct (/ (+ (canary-bldg-hp b) (canary-bldg-shield b))
+                                     (max 1.0 (+ (canary-bldg-max-hp b) (canary-bldg-max-shield b))))
+                          'build-progress (canary-bldg-build-progress b)
+                          'display-type (if (= v 2) 1 2)
+                          'snapshot? (not (= v 2))
+                          'is-proxy? is-proxy?)
+                  acc)))))
+
+  (define pending-upgs
+    (for*/list ([b (in-list (canary-world-buildings w))]
+                #:when (and (= (canary-bldg-owner b) 1) (> (canary-bldg-hp b) 0.0))
+                [o (in-list (canary-bldg-orders b))]
+                #:when (eq? (canary-order-kind o) 'research))
+      (canary-order-sym o)))
+
+  (define power-sources
+    (if (not (eq? (canary-world-race w) 'Protoss))
+        '()
+        (append
+         (for/list ([b (in-list (canary-world-buildings w))]
+                    #:when (and (= (canary-bldg-owner b) 1)
+                                (> (canary-bldg-hp b) 0.0)
+                                (>= (canary-bldg-build-progress b) 1.0)
+                                (eq? (canary-bldg-type b) 'pylon)))
+           (hasheq 'tag (canary-bldg-tag b)
+                   'x (canary-bldg-x b)
+                   'y (canary-bldg-y b)
+                   'radius 6.5))
+         (for/list ([u (in-list (canary-world-units w))]
+                    #:when (and (= (canary-unit-owner u) 1)
+                                (> (canary-unit-hp u) 0.0)
+                                (eq? (canary-unit-type u) 'warp-prism-phasing)))
+           (hasheq 'tag (canary-unit-tag u)
+                   'x (canary-unit-x u)
+                   'y (canary-unit-y u)
+                   'radius 3.75)))))
+
+  (define mineral-patches
+    (for/list ([r (in-list (canary-world-resources w))]
+               #:when (and (eq? (canary-resource-kind r) 'mineral)
+                           (> (canary-resource-contents r) 0.5)))
+      (define mc (exact-round (canary-resource-contents r)))
+      (hasheq 'id (canary-resource-tag r)
+              'tag (canary-resource-tag r)
+              'type 'mineral-field
+              'x (canary-resource-x r)
+              'y (canary-resource-y r)
+              'minerals mc
+              'mineral-contents mc)))
+
+  (define geysers
+    (for/list ([r (in-list (canary-world-resources w))]
+               #:when (eq? (canary-resource-kind r) 'geyser))
+      (define vc (exact-round (canary-resource-contents r)))
+      (hasheq 'id (canary-resource-tag r)
+              'tag (canary-resource-tag r)
+              'type 'vespene-geyser
+              'x (canary-resource-x r)
+              'y (canary-resource-y r)
+              'vespene vc
+              'vespene-contents vc)))
+
+  (define effect-hashes
+    (for/list ([eff (in-list (canary-world-effects w))]
+               #:when (> (canary-effect-rem-sec eff) 0.0))
+      (define friendly? (= (canary-effect-owner eff) 1))
+      (hasheq 'type (canary-effect-type eff)
+              'x (canary-effect-x eff)
+              'y (canary-effect-y eff)
+              'radius (canary-effect-radius eff)
+              'alliance (if friendly? 1 4)
+              'friendly? friendly?
+              'owner (canary-effect-owner eff))))
+
+  (define map-grids (canary-world-map-grids w))
+
+  (define exp-cands (cdr PLAYER-BASE-SITES))
+  (hasheq 'frame frame
+          'race (canary-world-race w)
+          'actual-race (canary-world-race w)
+          'enemy-race (canary-world-enemy-race w)
+          'opponent-requested-race (canary-world-enemy-race w)
+          'minerals (max 0 (- (canary-world-minerals w) in-transit-min))
+          'gas (max 0 (- (canary-world-gas w) in-transit-gas))
+          'supply-used sup-used
+          'supply-cap sup-cap
+          'supply-left (max 0 (- sup-cap sup-used))
+          'mineral-harvesters min-harvesters
+          'gas-harvesters gas-harvesters
+          'vespene-harvesters gas-harvesters
+          'map-width 200.0
+          'map-height 200.0
+          'base-x 32.5 'base-y 32.5
+          'natural-x 56.5 'natural-y 34.5
+          'third-x 38.5 'third-y 66.5
+          'enemy-x 167.5 'enemy-y 167.5
+          'enemy-expand-x 143.5 'enemy-expand-y 165.5
+          'enemy-natural-x 143.5 'enemy-natural-y 165.5
+          'enemy-third-x 161.5 'enemy-third-y 133.5
+          'enemy-fourth-x 117.5 'enemy-fourth-y 161.5
+          'expansion-candidates exp-cands
+          'expansion-pads exp-cands
+          'ally-units ally-unit-hashes
+          'ally-buildings ally-bldg-hashes
+          'enemy-units enemy-unit-hashes
+          'enemy-buildings enemy-bldg-hashes
+          'mineral-patches mineral-patches
+          'geysers geysers
+          'power-sources power-sources
+          'researched-upgrades (canary-world-researched-upgrades w)
+          'pending-upgrades pending-upgs
+          'effects effect-hashes
+          'action-errors (canary-world-action-errors w)
+          'dead-unit-tags (canary-world-dead-tags-step w)
+          'map-grids map-grids))
+
+;; =============================================================================
+;; 7. Wire Unit-Command Executor (SC2 Server Physics)
+;; =============================================================================
+
+(define (deduct-cost! w mcost gcost)
+  (and (>= (canary-world-minerals w) mcost)
+       (>= (canary-world-gas w) gcost)
+       (begin
+         (set-canary-world-minerals! w (- (canary-world-minerals w) mcost))
+         (set-canary-world-gas! w (- (canary-world-gas w) gcost))
+         #t)))
+
+(define (push-action-error! w tag code)
+  (set-canary-world-action-errors!
+   w (cons (hasheq 'unit-tag tag 'result code)
+           (canary-world-action-errors w))))
+
+(define (warpgate-cd-sec sym)
+  (case sym
+    [(zealot) 20.0]
+    [(stalker sentry adept) 23.0]
+    [(high-templar dark-templar) 32.0]
+    [else 23.0]))
+
+(define (execute-wire-commands! w fp-res)
+  (set-canary-world-action-errors! w '())
+  (when fp-res
+    (define unit-by-tag (make-hasheqv))
+    (for ([u (in-list (canary-world-units w))] #:when (and (= (canary-unit-owner u) 1) (> (canary-unit-hp u) 0.0)))
+      (hash-set! unit-by-tag (canary-unit-tag u) u))
+    (define bldg-by-tag (make-hasheqv))
+    (for ([b (in-list (canary-world-buildings w))] #:when (and (= (canary-bldg-owner b) 1) (> (canary-bldg-hp b) 0.0)))
+      (hash-set! bldg-by-tag (canary-bldg-tag b) b))
+
+    (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-res))])
+      (define ab-id (fairplay-unit-cmd-ability-id cmd))
+      (define tk (fairplay-unit-cmd-target-kind cmd))
+      (define tx (fairplay-unit-cmd-target-x cmd))
+      (define ty (fairplay-unit-cmd-target-y cmd))
+      (define ttag (fairplay-unit-cmd-target-unit-tag cmd))
+      (define tags (fairplay-unit-cmd-unit-tags cmd))
+
+      (cond
+        ;; 1. Move / Patrol / Attack / Hold / Stop / Gather / Repair
+        [(memv ab-id '(16 17 18 23 168 316 3665 3666 3674 3685 3793 3794 3795))
+         (for ([t (in-list tags)])
+           (define u (hash-ref unit-by-tag t #f))
+           (when u
+             (set-canary-unit-order-ab-id! u ab-id)
+             (set-canary-unit-order-tgt-id! u (if (eq? tk 'unit) ttag 0))
+             (set-canary-unit-order-tx! u (if (eq? tk 'point) tx #f))
+             (set-canary-unit-order-ty! u (if (eq? tk 'point) ty #f))))]
+
+        ;; 2. Rally Workers / Rally Units (3690 / 3673)
+        [(memv ab-id '(3690 3673))
+         (define rtxy (and (eq? tk 'unit) (> ttag 0) (lookup-entity-xy w ttag)))
+         (for ([t (in-list tags)])
+           (define b (hash-ref bldg-by-tag t #f))
+           (when b
+             (set-canary-bldg-rally-target-id! b (if (eq? tk 'unit) ttag 0))
+             (set-canary-bldg-rally-x! b (cond [(eq? tk 'point) tx] [rtxy (car rtxy)] [else #f]))
+             (set-canary-bldg-rally-y! b (cond [(eq? tk 'point) ty] [rtxy (cdr rtxy)] [else #f]))))]
+
+        ;; 3. Build / Expand Structures
+        [(hash-ref BUILD-SYM-BY-ID ab-id #f)
+         => (lambda (bsym)
+              (define w0 (and (pair? tags) (hash-ref unit-by-tag (car tags) #f)))
+              (when (and w0 (memq (canary-unit-type w0) '(scv probe drone)))
+                (define nd (lookup-sc2-tech-node bsym))
+                (define prereqs-ok?
+                  (or (not nd) (andmap (lambda (pr) (ally-has-prereq? w pr)) (sc2-tech-node-prereqs nd))))
+                (define geyser-r
+                  (and (memq bsym '(refinery assimilator extractor))
+                       (findf (lambda (r) (and (eq? (canary-resource-kind r) 'geyser)
+                                               (= (canary-resource-tag r) ttag)))
+                              (canary-world-resources w))))
+                (define eff-tx (if geyser-r (canary-resource-x geyser-r) tx))
+                (define eff-ty (if geyser-r (canary-resource-y geyser-r) ty))
+                (define power-ok?
+                  (or (not (eq? (canary-world-race w) 'Protoss))
+                      (not (protoss-bldg-needs-power? bsym))
+                      (point-has-ally-pylon-power? w eff-tx eff-ty)))
+                (define creep-ok?
+                  (or (not (eq? (canary-world-race w) 'Zerg))
+                      (memq bsym '(hatchery extractor))
+                      (world-crept-at? w eff-tx eff-ty)))
+                (define site-ok?
+                  (or geyser-r
+                      (and (world-buildable-at? w eff-tx eff-ty)
+                           (not (for/or ([b (in-list (canary-world-buildings w))]
+                                         #:when (and (> (canary-bldg-hp b) 0.0)
+                                                     (not (canary-bldg-flying? b))))
+                                  (< (dist2d eff-tx eff-ty (canary-bldg-x b) (canary-bldg-y b)) 2.2))))))
+                (cond
+                  [(not (and prereqs-ok? power-ok? creep-ok? site-ok?))
+                   (push-action-error! w (canary-unit-tag w0) 45)]
+                  [else
+                   (set-canary-unit-order-ab-id! w0 ab-id)
+                   (set-canary-unit-order-tgt-id! w0 (if geyser-r ttag 0))
+                   (set-canary-unit-order-tx! w0 eff-tx)
+                   (set-canary-unit-order-ty! w0 eff-ty)])))]
+
+        ;; 4. Terran Addon Construction
+        [(hash-ref ADDON-SYM-BY-ID ab-id #f)
+         => (lambda (asym)
+              (for ([t (in-list tags)])
+                (define b (hash-ref bldg-by-tag t #f))
+                (when (and b
+                           (>= (canary-bldg-build-progress b) 1.0)
+                           (not (canary-bldg-flying? b))
+                           (null? (canary-bldg-orders b))
+                           (not (canary-bldg-addon-kind b)))
+                  (define ptype (canary-bldg-type b))
+                  (define full-sym
+                    (case asym
+                      [(techlab) (string->symbol (format "~a-techlab" ptype))]
+                      [(reactor) (string->symbol (format "~a-reactor" ptype))]
+                      [else asym]))
+                  (define is-rx? (memq full-sym '(barracks-reactor factory-reactor starport-reactor)))
+                  (define mcost 50)
+                  (define gcost (if is-rx? 50 25))
+                  (define bf (if is-rx? 800 400))
+                  ;; Track FactoryTechLab stalling Hellion when < 2 Hellions produced
+                  (when (and (eq? full-sym 'factory-techlab)
+                             (< (hash-ref (canary-world-produced-counts w) 'hellion 0) 2))
+                    (set-canary-world-factory-techlab-hellion-blocks!
+                     w (add1 (canary-world-factory-techlab-hellion-blocks w))))
+                  (when (deduct-cost! w mcost gcost)
+                    (define ab (spawn-bldg! w 1 full-sym
+                                            (+ (canary-bldg-x b) 2.5)
+                                            (- (canary-bldg-y b) 0.5)
+                                            #:ready? #f
+                                            #:build-frames bf))
+                    (set-canary-bldg-addon-tag! b (canary-bldg-tag ab))
+                    (set-canary-bldg-addon-kind! b 'addon-building)
+                    (set-canary-bldg-orders!
+                     b (list (canary-order ab-id full-sym 'addon 0 0.0 0.0 0 bf)))))))]
+
+        ;; 5. Structure Morphs (OC, PF, Lair, Hive, GreaterSpire, LurkerDen, WarpGate)
+        [(hash-ref BLDG-MORPH-SYM-BY-ID ab-id #f)
+         => (lambda (msym)
+              (for ([t (in-list tags)])
+                (define b (hash-ref bldg-by-tag t #f))
+                (when (and b (>= (canary-bldg-build-progress b) 1.0) (null? (canary-bldg-orders b)))
+                  (cond
+                    [(eq? msym 'warp-gate)
+                     (when (and (eq? (canary-bldg-type b) 'gateway)
+                                (memq 'warp-gate-research (canary-world-researched-upgrades w)))
+                       (set-canary-bldg-orders!
+                        b (list (canary-order ab-id 'warp-gate 'morph-bldg 0 0.0 0.0 0 157))))]
+                    [else
+                     (define nd (lookup-sc2-tech-node msym))
+                     (when (and nd
+                                (andmap (lambda (pr) (ally-has-prereq? w pr)) (sc2-tech-node-prereqs nd))
+                                (deduct-cost! w (sc2-tech-node-min-cost nd) (sc2-tech-node-gas-cost nd)))
+                       (set-canary-bldg-orders!
+                        b (list (canary-order ab-id msym 'morph-bldg 0 0.0 0.0 0
+                                              (sc2-tech-node-build-frames nd)))))]))))]
+
+        ;; 6. Protoss Warp-In (1413..1419)
+        [(hash-ref WARP-SYM-BY-ID ab-id #f)
+         => (lambda (wsym)
+              (define nd (lookup-sc2-tech-node wsym))
+              (for ([t (in-list tags)])
+                (define wg (hash-ref bldg-by-tag t #f))
+                (define-values (su sc) (recompute-ally-supply w))
+                (when (and wg nd
+                           (eq? (canary-bldg-type wg) 'warp-gate)
+                           (>= (canary-bldg-build-progress wg) 1.0)
+                           (<= (canary-bldg-warp-cd-sec wg) 0.0)
+                           (point-has-ally-pylon-power? w (canary-bldg-x wg) (canary-bldg-y wg))
+                           (point-has-ally-pylon-power? w tx ty)
+                           (andmap (lambda (pr) (ally-has-prereq? w pr)) (sc2-tech-node-prereqs nd))
+                           (<= (+ su (sc2-tech-node-supply-cost nd)) sc)
+                           (deduct-cost! w (sc2-tech-node-min-cost nd) (sc2-tech-node-gas-cost nd)))
+                  (define cd-base (warpgate-cd-sec wsym))
+                  (define cd (if (> (canary-bldg-chrono-rem-sec wg) 0.0) (* cd-base 0.67) cd-base))
+                  (set-canary-bldg-warp-cd-sec! wg cd)
+                  (set-canary-world-pending-warps!
+                   w (cons (vector wsym tx ty 112) (canary-world-pending-warps w))))))]
+
+        ;; 7. Unit Morphs (Baneling 4121, Ravager 2330, Lurker 2332, BroodLord 1372, Overseer 1448, Archon 1766)
+        [(hash-ref UNIT-MORPH-SYM-BY-ID ab-id #f)
+         => (lambda (msym)
+              (cond
+                [(eq? msym 'archon)
+                 (when (= (length tags) 2)
+                   (define u1 (hash-ref unit-by-tag (car tags) #f))
+                   (define u2 (hash-ref unit-by-tag (cadr tags) #f))
+                   (when (and u1 u2
+                              (memq (canary-unit-type u1) '(high-templar dark-templar))
+                              (memq (canary-unit-type u2) '(high-templar dark-templar)))
+                     (set-canary-unit-hp! u2 0.0)
+                     (set-canary-unit-type! u1 'archon)
+                     (set-canary-unit-hp! u1 10.0)
+                     (set-canary-unit-max-hp! u1 10.0)
+                     (set-canary-unit-shield! u1 350.0)
+                     (set-canary-unit-max-shield! u1 350.0)
+                     (hash-update! (canary-world-produced-counts w) 'archon add1 0)))]
+                [else
+                 (define nd (lookup-sc2-tech-node msym))
+                 (when (and nd (andmap (lambda (pr) (ally-has-prereq? w pr)) (sc2-tech-node-prereqs nd)))
+                   (define parent-sym
+                     (case msym
+                       [(baneling) 'zergling]
+                       [(ravager) 'roach]
+                       [(lurker) 'hydralisk]
+                       [(brood-lord) 'corruptor]
+                       [(overseer overlord-transport) 'overlord]
+                       [else 'zergling]))
+                   (define cocoon-sym
+                     (case msym
+                       [(baneling) 'baneling-cocoon]
+                       [(ravager) 'ravager-cocoon]
+                       [(lurker) 'lurker-egg]
+                       [(brood-lord) 'brood-lord-cocoon]
+                       [else 'overseer-cocoon]))
+                   (define net-sup-delta
+                     (max 0.0 (- (unit-supply-weight msym) (unit-supply-weight parent-sym))))
+                   (for ([t (in-list tags)])
+                     (define u (hash-ref unit-by-tag t #f))
+                     (define-values (su sc) (recompute-ally-supply w))
+                     (when (and u
+                                (eq? (canary-unit-type u) parent-sym)
+                                (or (<= net-sup-delta 0.01)
+                                    (<= (+ su net-sup-delta) sc))
+                                (deduct-cost! w (sc2-tech-node-min-cost nd) (sc2-tech-node-gas-cost nd)))
+                       (set-canary-unit-type! u cocoon-sym)
+                       (set-canary-unit-morph-sym! u msym)
+                       (set-canary-unit-morph-rem-frames! u (sc2-tech-node-build-frames nd))
+                       (set-canary-unit-morph-tot-frames! u (sc2-tech-node-build-frames nd))
+                       (set-canary-unit-order-ab-id! u ab-id)
+                       (when (eq? msym 'baneling)
+                         (set-canary-world-banelings-morphed!
+                          w (add1 (canary-world-banelings-morphed w)))))))]))]
+
+        ;; 8. Unit Training (Larva + TownHalls + Barracks/Factory/Starport + Gateway/Robo/Stargate)
+        [(hash-ref TRAIN-SYM-BY-ID ab-id #f)
+         => (lambda (tsym)
+              (define nd (lookup-sc2-tech-node tsym))
+              (when (and nd (andmap (lambda (pr) (ally-has-prereq? w pr)) (sc2-tech-node-prereqs nd)))
+                (for ([t (in-list tags)])
+                  (define-values (su sc) (recompute-ally-supply w))
+                  (when (<= (+ su (sc2-tech-node-supply-cost nd)) sc)
+                    (cond
+                      [(eq? (sc2-tech-node-producer-slot nd) 'larva)
+                       (define lu (hash-ref unit-by-tag t #f))
+                       (when (and lu (eq? (canary-unit-type lu) 'larva)
+                                  (deduct-cost! w (sc2-tech-node-min-cost nd) (sc2-tech-node-gas-cost nd)))
+                         (set-canary-unit-type! lu 'egg)
+                         (set-canary-unit-morph-sym! lu tsym)
+                         (set-canary-unit-morph-rem-frames! lu (sc2-tech-node-build-frames nd))
+                         (set-canary-unit-morph-tot-frames! lu (sc2-tech-node-build-frames nd))
+                         (set-canary-unit-order-ab-id! lu ab-id)
+                         (set-add! (canary-world-non-combat-tags-seen w) t))]
+                      [else
+                       (define pb (hash-ref bldg-by-tag t #f))
+                       (when (and pb (>= (canary-bldg-build-progress pb) 1.0) (not (canary-bldg-flying? pb)))
+                         (define ak (canary-bldg-addon-kind pb))
+                         (define need-tl?
+                           (memq tsym '(marauder ghost siege-tank cyclone thor banshee raven battlecruiser)))
+                         (define max-q (if (and (eq? ak 'reactor) (not need-tl?)) 2 1))
+                         (define powered?
+                           (if (and (eq? (canary-world-race w) 'Protoss)
+                                    (protoss-bldg-needs-power? (canary-bldg-type pb)))
+                               (point-has-ally-pylon-power? w (canary-bldg-x pb) (canary-bldg-y pb))
+                               #t))
+                         (when (and powered?
+                                    (or (not need-tl?) (eq? ak 'techlab))
+                                    (< (length (canary-bldg-orders pb)) max-q)
+                                    (deduct-cost! w (sc2-tech-node-min-cost nd) (sc2-tech-node-gas-cost nd)))
+                           (set-canary-bldg-orders!
+                            pb (append (canary-bldg-orders pb)
+                                       (list (canary-order ab-id tsym 'train 0 0.0 0.0 0
+                                                           (sc2-tech-node-build-frames nd)))))))])))))]
+
+        ;; 9. Research Upgrades
+        [(hash-ref RESEARCH-SYM-BY-ID ab-id #f)
+         => (lambda (rsym)
+              (define nd (lookup-sc2-tech-node rsym))
+              (define prev-tier-ok?
+                (case rsym
+                  [(zerg-melee-weapons-2) (memq 'zerg-melee-weapons-1 (canary-world-researched-upgrades w))]
+                  [(zerg-melee-weapons-3) (memq 'zerg-melee-weapons-2 (canary-world-researched-upgrades w))]
+                  [(zerg-missile-weapons-2) (memq 'zerg-missile-weapons-1 (canary-world-researched-upgrades w))]
+                  [(zerg-missile-weapons-3) (memq 'zerg-missile-weapons-2 (canary-world-researched-upgrades w))]
+                  [(zerg-ground-armor-2) (memq 'zerg-ground-armor-1 (canary-world-researched-upgrades w))]
+                  [(zerg-ground-armor-3) (memq 'zerg-ground-armor-2 (canary-world-researched-upgrades w))]
+                  [(zerg-flyer-weapons-2) (memq 'zerg-flyer-weapons-1 (canary-world-researched-upgrades w))]
+                  [(zerg-flyer-weapons-3) (memq 'zerg-flyer-weapons-2 (canary-world-researched-upgrades w))]
+                  [(zerg-flyer-armor-2) (memq 'zerg-flyer-armor-1 (canary-world-researched-upgrades w))]
+                  [(zerg-flyer-armor-3) (memq 'zerg-flyer-armor-2 (canary-world-researched-upgrades w))]
+                  [(terran-infantry-weapons-2) (memq 'terran-infantry-weapons-1 (canary-world-researched-upgrades w))]
+                  [(terran-infantry-weapons-3) (memq 'terran-infantry-weapons-2 (canary-world-researched-upgrades w))]
+                  [(terran-infantry-armor-2) (memq 'terran-infantry-armor-1 (canary-world-researched-upgrades w))]
+                  [(terran-infantry-armor-3) (memq 'terran-infantry-armor-2 (canary-world-researched-upgrades w))]
+                  [(terran-vehicle-weapons-2) (memq 'terran-vehicle-weapons-1 (canary-world-researched-upgrades w))]
+                  [(terran-vehicle-weapons-3) (memq 'terran-vehicle-weapons-2 (canary-world-researched-upgrades w))]
+                  [(terran-ship-weapons-2) (memq 'terran-ship-weapons-1 (canary-world-researched-upgrades w))]
+                  [(terran-ship-weapons-3) (memq 'terran-ship-weapons-2 (canary-world-researched-upgrades w))]
+                  [(terran-vehicle-and-ship-plating-2) (memq 'terran-vehicle-and-ship-plating-1 (canary-world-researched-upgrades w))]
+                  [(terran-vehicle-and-ship-plating-3) (memq 'terran-vehicle-and-ship-plating-2 (canary-world-researched-upgrades w))]
+                  [(protoss-ground-weapons-2) (memq 'protoss-ground-weapons-1 (canary-world-researched-upgrades w))]
+                  [(protoss-ground-weapons-3) (memq 'protoss-ground-weapons-2 (canary-world-researched-upgrades w))]
+                  [(protoss-ground-armor-2) (memq 'protoss-ground-armor-1 (canary-world-researched-upgrades w))]
+                  [(protoss-ground-armor-3) (memq 'protoss-ground-armor-2 (canary-world-researched-upgrades w))]
+                  [(protoss-shields-2) (memq 'protoss-shields-1 (canary-world-researched-upgrades w))]
+                  [(protoss-shields-3) (memq 'protoss-shields-2 (canary-world-researched-upgrades w))]
+                  [(protoss-air-weapons-2) (memq 'protoss-air-weapons-1 (canary-world-researched-upgrades w))]
+                  [(protoss-air-weapons-3) (memq 'protoss-air-weapons-2 (canary-world-researched-upgrades w))]
+                  [(protoss-air-armor-2) (memq 'protoss-air-armor-1 (canary-world-researched-upgrades w))]
+                  [(protoss-air-armor-3) (memq 'protoss-air-armor-2 (canary-world-researched-upgrades w))]
+                  [else #t]))
+              (define already-researching?
+                (for/or ([b (in-list (canary-world-buildings w))]
+                         #:when (= (canary-bldg-owner b) 1))
+                  (ormap (lambda (o)
+                           (and (eq? (canary-order-kind o) 'research)
+                                (eq? (canary-order-sym o) rsym)))
+                         (canary-bldg-orders b))))
+              (when (and nd prev-tier-ok?
+                         (not already-researching?)
+                         (not (memq rsym (canary-world-researched-upgrades w)))
+                         (andmap (lambda (pr) (ally-has-prereq? w pr)) (sc2-tech-node-prereqs nd)))
+                (define want-slot (sc2-tech-node-producer-slot nd))
+                (define (bldg-matches-research-slot? b)
+                  (define bt (canary-bldg-type b))
+                  (case want-slot
+                    [(barracks-techlab barracks-techlab-research) (eq? bt 'barracks-techlab)]
+                    [(factory-techlab factory-techlab-research) (eq? bt 'factory-techlab)]
+                    [(starport-techlab starport-techlab-research) (eq? bt 'starport-techlab)]
+                    [(lair) (memq bt '(lair hive))]
+                    [(spire) (memq bt '(spire greater-spire))]
+                    [else (eq? bt want-slot)]))
+                (define b0
+                  (for/or ([t (in-list tags)])
+                    (define b (hash-ref bldg-by-tag t #f))
+                    (and b
+                         (>= (canary-bldg-build-progress b) 1.0)
+                         (null? (canary-bldg-orders b))
+                         (bldg-matches-research-slot? b)
+                         b)))
+                (when (and b0
+                           (deduct-cost! w (sc2-tech-node-min-cost nd) (sc2-tech-node-gas-cost nd)))
+                  (set-canary-bldg-orders!
+                   b0 (list (canary-order ab-id rsym 'research 0 0.0 0.0 0
+                                          (sc2-tech-node-build-frames nd)))))))]
+
+        ;; 10. Macro & Tactical Abilities (MULE 171, Scan 399, Chrono 3755, Inject 251,
+        ;;     Creep Tumor 3691/1694/1733, Siege 388/390, Lurker Burrow 2108/2110,
+        ;;     Liberator 2558/2560, Prism 1528/1530, Depot 556/558, Stim 3675/380/253,
+        ;;     Blink 3687/1442, PsiStorm 1036, Bunker Load 407/3668, Lift/Land 3679/3678)
+        [(= ab-id 171) ;; CALLDOWN_MULE
+         (for ([t (in-list tags)])
+           (define oc (hash-ref bldg-by-tag t #f))
+           (when (and oc (eq? (canary-bldg-type oc) 'orbital-command)
+                      (>= (canary-bldg-energy oc) 50.0) (> ttag 0))
+             (set-canary-bldg-energy! oc (- (canary-bldg-energy oc) 50.0))
+             (set-canary-world-mule-timers!
+              w (cons (cons ttag 64.0) (canary-world-mule-timers w)))))]
+
+        [(= ab-id 399) ;; SCANNER_SWEEP
+         (define oc (and (pair? tags) (hash-ref bldg-by-tag (car tags) #f)))
+         (when (and oc (eq? (canary-bldg-type oc) 'orbital-command) (>= (canary-bldg-energy oc) 50.0))
+           (set-canary-bldg-energy! oc (- (canary-bldg-energy oc) 50.0))
+           (set-canary-world-effects!
+            w (cons (canary-effect 'scanner-sweep 1 tx ty 13.0 0.0 12.3)
+                    (canary-world-effects w))))]
+
+        [(= ab-id 3755) ;; CHRONO_BOOST
+         (define nx (and (pair? tags) (hash-ref bldg-by-tag (car tags) #f)))
+         (define tgt (hash-ref bldg-by-tag ttag #f))
+         (when (and nx tgt (eq? (canary-bldg-type nx) 'nexus) (>= (canary-bldg-energy nx) 50.0))
+           (set-canary-bldg-energy! nx (- (canary-bldg-energy nx) 50.0))
+           (set-canary-bldg-chrono-rem-sec! tgt 20.0))]
+
+        [(= ab-id 251) ;; INJECT_LARVA
+         (define q (and (pair? tags) (hash-ref unit-by-tag (car tags) #f)))
+         (define h (hash-ref bldg-by-tag ttag #f))
+         (when (and q h (eq? (canary-unit-type q) 'queen) (>= (canary-unit-energy q) 25.0)
+                    (memq (canary-bldg-type h) '(hatchery lair hive))
+                    (<= (canary-bldg-inject-rem-sec h) 0.0))
+           (set-canary-unit-energy! q (- (canary-unit-energy q) 25.0))
+           (set-canary-bldg-inject-rem-sec! h 29.0))]
+
+        [(memv ab-id '(3691 1694)) ;; QUEEN SPAWN CREEP TUMOR
+         (define q (and (pair? tags) (hash-ref unit-by-tag (car tags) #f)))
+         (when (and q (eq? (canary-unit-type q) 'queen) (>= (canary-unit-energy q) 25.0))
+           (cond
+             [(and (world-buildable-at? w tx ty) (world-crept-at? w tx ty))
+              (set-canary-unit-energy! q (- (canary-unit-energy q) 25.0))
+              (set-canary-world-queen-tumors-spawned!
+               w (add1 (canary-world-queen-tumors-spawned w)))
+              (spawn-bldg! w 1 'creep-tumor-queen tx ty #:ready? #f #:build-frames 80)]
+             [else (push-action-error! w (canary-unit-tag q) 47)]))]
+
+        [(memv ab-id '(1733 3692)) ;; CREEP TUMOR SPREAD
+         (for ([t (in-list tags)])
+           (define tb (hash-ref bldg-by-tag t #f))
+           (when (and tb (eq? (canary-bldg-type tb) 'creep-tumor-burrowed)
+                      (not (canary-bldg-tumor-used? tb))
+                      (<= (canary-bldg-tumor-cd-sec tb) 0.0))
+             (cond
+               [(and (<= (dist2d (canary-bldg-x tb) (canary-bldg-y tb) tx ty) 10.5)
+                     (world-buildable-at? w tx ty)
+                     (world-crept-at? w tx ty))
+                (set-canary-bldg-tumor-used?! tb #t)
+                (set-canary-world-child-tumors-spread!
+                 w (add1 (canary-world-child-tumors-spread w)))
+                (spawn-bldg! w 1 'creep-tumor tx ty #:ready? #f #:build-frames 80)]
+               [else (push-action-error! w t 47)])))]
+
+        [(memv ab-id '(388 390 2108 2110 2095 2097 2558 2560 1528 1530 403 405 1998 1978))
+         (for ([t (in-list tags)])
+           (define u (hash-ref unit-by-tag t #f))
+           (when u
+             (case ab-id
+               [(388)  (when (eq? (canary-unit-type u) 'siege-tank) (set-canary-unit-type! u 'siege-tank-sieged))]
+               [(390)  (when (eq? (canary-unit-type u) 'siege-tank-sieged) (set-canary-unit-type! u 'siege-tank))]
+               [(2108) (when (eq? (canary-unit-type u) 'lurker) (set-canary-unit-type! u 'lurker-burrowed))]
+               [(2110) (when (eq? (canary-unit-type u) 'lurker-burrowed) (set-canary-unit-type! u 'lurker))]
+               [(2095) (when (eq? (canary-unit-type u) 'widow-mine) (set-canary-unit-type! u 'widow-mine-burrowed))]
+               [(2097) (when (eq? (canary-unit-type u) 'widow-mine-burrowed) (set-canary-unit-type! u 'widow-mine))]
+               [(2558) (when (eq? (canary-unit-type u) 'liberator) (set-canary-unit-type! u 'liberator-ag))]
+               [(2560) (when (eq? (canary-unit-type u) 'liberator-ag) (set-canary-unit-type! u 'liberator))]
+               [(1528) (when (eq? (canary-unit-type u) 'warp-prism) (set-canary-unit-type! u 'warp-prism-phasing))]
+               [(1530) (when (eq? (canary-unit-type u) 'warp-prism-phasing) (set-canary-unit-type! u 'warp-prism))]
+               [(403)  (when (memq (canary-unit-type u) '(viking viking-fighter)) (set-canary-unit-type! u 'viking-assault))]
+               [(405)  (when (eq? (canary-unit-type u) 'viking-assault) (set-canary-unit-type! u 'viking-fighter))]
+               [(1998) (when (and (eq? (canary-unit-type u) 'hellion) (ally-has-prereq? w 'armory))
+                         (set-canary-unit-type! u 'hellbat)
+                         (set-canary-unit-max-hp! u 135.0))]
+               [(1978) (when (eq? (canary-unit-type u) 'hellbat)
+                         (set-canary-unit-type! u 'hellion)
+                         (set-canary-unit-max-hp! u 90.0)
+                         (set-canary-unit-hp! u (min 90.0 (canary-unit-hp u))))])))]
+
+        [(memv ab-id '(556 558))
+         (for ([t (in-list tags)])
+           (define b (hash-ref bldg-by-tag t #f))
+           (when (and b (memq (canary-bldg-type b) '(supply-depot supply-depot-lowered)))
+             (set-canary-bldg-lowered?! b (= ab-id 556))
+             (set-canary-bldg-type! b (if (= ab-id 556) 'supply-depot-lowered 'supply-depot))))]
+
+        [(memv ab-id '(3675 380 253)) ;; STIMPACK
+         (when (memq 'stimpack (canary-world-researched-upgrades w))
+           (for ([t (in-list tags)])
+             (define u (hash-ref unit-by-tag t #f))
+             (when (and u (memq (canary-unit-type u) '(marine marauder))
+                        (<= (canary-unit-stim-rem-sec u) 1.0)
+                        (> (canary-unit-hp u) 15.0))
+               (define cost (if (eq? (canary-unit-type u) 'marauder) 20.0 10.0))
+               (set-canary-unit-hp! u (max 1.0 (- (canary-unit-hp u) cost)))
+               (set-canary-unit-stim-rem-sec! u 11.0))))]
+
+        [(memv ab-id '(3687 1442)) ;; BLINK
+         (when (memq 'blink (canary-world-researched-upgrades w))
+           (for ([t (in-list tags)])
+             (define u (hash-ref unit-by-tag t #f))
+             (when (and u (eq? (canary-unit-type u) 'stalker)
+                        (<= (canary-unit-blink-cd-sec u) 0.0)
+                        (world-pathable-at? w tx ty))
+               (define d (dist2d (canary-unit-x u) (canary-unit-y u) tx ty))
+               (define step (min 8.0 d))
+               (when (> d 0.1)
+                 (set-canary-unit-x! u (+ (canary-unit-x u) (* step (/ (- tx (canary-unit-x u)) d))))
+                 (set-canary-unit-y! u (+ (canary-unit-y u) (* step (/ (- ty (canary-unit-y u)) d))))
+                 (set-canary-unit-z! u (world-z-at w (canary-unit-x u) (canary-unit-y u)))
+                 (set-canary-unit-blink-cd-sec! u 7.0)))))]
+
+        [(= ab-id 1036) ;; PSI_STORM
+         (when (memq 'psi-storm (canary-world-researched-upgrades w))
+           (define ht (and (pair? tags) (hash-ref unit-by-tag (car tags) #f)))
+           (when (and ht (eq? (canary-unit-type ht) 'high-templar) (>= (canary-unit-energy ht) 75.0))
+             (set-canary-unit-energy! ht (- (canary-unit-energy ht) 75.0))
+             (set-canary-world-effects!
+              w (cons (canary-effect 'psi-storm 1 tx ty 1.5 28.0 2.86)
+                      (canary-world-effects w)))))]
+
+        [(memv ab-id '(407 3668)) ;; BUNKER / TRANSPORT LOAD
+         (define bk (and (pair? tags) (hash-ref bldg-by-tag (car tags) #f)))
+         (define bu (hash-ref unit-by-tag ttag #f))
+         (when (and bk bu (eq? (canary-bldg-type bk) 'bunker)
+                    (memq (canary-unit-type bu) '(marine marauder))
+                    (< (length (canary-bldg-passengers bk)) 4)
+                    (<= (dist2d (canary-bldg-x bk) (canary-bldg-y bk)
+                                (canary-unit-x bu) (canary-unit-y bu))
+                        14.0))
+           (set-canary-unit-in-bunker-tag! bu (canary-bldg-tag bk))
+           (set-canary-bldg-passengers! bk (cons ttag (canary-bldg-passengers bk))))]
+
+        [(= ab-id 3679) ;; LIFT
+         (for ([t (in-list tags)])
+           (define b (hash-ref bldg-by-tag t #f))
+           (when (and b (memq (canary-bldg-type b)
+                              '(barracks factory starport command-center orbital-command))
+                      (null? (canary-bldg-orders b)))
+             (set-canary-bldg-flying?! b #t)
+             (set-canary-bldg-addon-tag! b 0)
+             (set-canary-bldg-addon-kind! b #f)))]
+
+        [(= ab-id 3678) ;; LAND
+         (for ([t (in-list tags)])
+           (define b (hash-ref bldg-by-tag t #f))
+           (when (and b (canary-bldg-flying? b) (world-buildable-at? w tx ty))
+             (set-canary-bldg-x! b tx)
+             (set-canary-bldg-y! b ty)
+             (set-canary-bldg-z! b (world-z-at w tx ty))
+             (set-canary-bldg-flying?! b #f)
+             ;; Attach free addon if standing at (+ tx 2.5, - ty 0.5)
+             (define free-ad
+               (findf (lambda (ab)
+                        (and (= (canary-bldg-owner ab) 1)
+                             (> (canary-bldg-hp ab) 0.0)
+                             (>= (canary-bldg-build-progress ab) 1.0)
+                             (memq (canary-bldg-type ab)
+                                   '(barracks-techlab barracks-reactor
+                                     factory-techlab factory-reactor
+                                     starport-techlab starport-reactor))
+                             (<= (dist2d (+ tx 2.5) (- ty 0.5)
+                                         (canary-bldg-x ab) (canary-bldg-y ab))
+                                 1.6)))
+                      (canary-world-buildings w)))
+             (when free-ad
+               (set-canary-bldg-addon-tag! b (canary-bldg-tag free-ad))
+               (set-canary-bldg-addon-kind!
+                b (if (memq (canary-bldg-type free-ad)
+                            '(barracks-reactor factory-reactor starport-reactor))
+                      'reactor
+                      'techlab)))))]
+
+        [else (void)]))))
+
+;; =============================================================================
+;; 8. World Economy, Production, Movement & Combat Physics Tick
+;; =============================================================================
+
+(define (ally-weapon-upg-level w sym)
+  (define upgs (canary-world-researched-upgrades w))
+  (define (cnt s1 s2 s3)
+    (+ (if (memq s1 upgs) 1 0) (if (memq s2 upgs) 1 0) (if (memq s3 upgs) 1 0)))
+  (cond
+    [(memq sym '(zergling baneling ultralisk))
+     (cnt 'zerg-melee-weapons-1 'zerg-melee-weapons-2 'zerg-melee-weapons-3)]
+    [(memq sym '(roach ravager hydralisk lurker lurker-burrowed queen))
+     (cnt 'zerg-missile-weapons-1 'zerg-missile-weapons-2 'zerg-missile-weapons-3)]
+    [(memq sym '(mutalisk corruptor brood-lord))
+     (cnt 'zerg-flyer-weapons-1 'zerg-flyer-weapons-2 'zerg-flyer-weapons-3)]
+    [(memq sym '(marine marauder reaper ghost))
+     (cnt 'terran-infantry-weapons-1 'terran-infantry-weapons-2 'terran-infantry-weapons-3)]
+    [(memq sym '(hellion hellbat widow-mine widow-mine-burrowed cyclone siege-tank siege-tank-sieged thor viking-assault))
+     (cnt 'terran-vehicle-weapons-1 'terran-vehicle-weapons-2 'terran-vehicle-weapons-3)]
+    [(memq sym '(viking viking-fighter banshee liberator liberator-ag battlecruiser))
+     (cnt 'terran-ship-weapons-1 'terran-ship-weapons-2 'terran-ship-weapons-3)]
+    [(memq sym '(zealot stalker sentry adept high-templar dark-templar archon immortal colossus))
+     (cnt 'protoss-ground-weapons-1 'protoss-ground-weapons-2 'protoss-ground-weapons-3)]
+    [(memq sym '(phoenix void-ray oracle carrier tempest mothership))
+     (cnt 'protoss-air-weapons-1 'protoss-air-weapons-2 'protoss-air-weapons-3)]
+    [else 0]))
+
+(define (ally-armor-upg-level w sym)
+  (define upgs (canary-world-researched-upgrades w))
+  (define (cnt s1 s2 s3)
+    (+ (if (memq s1 upgs) 1 0) (if (memq s2 upgs) 1 0) (if (memq s3 upgs) 1 0)))
+  (cond
+    [(memq sym '(zergling baneling roach ravager hydralisk lurker lurker-burrowed ultralisk queen infestor swarm-host))
+     (cnt 'zerg-ground-armor-1 'zerg-ground-armor-2 'zerg-ground-armor-3)]
+    [(memq sym '(mutalisk corruptor brood-lord viper overlord overseer))
+     (cnt 'zerg-flyer-armor-1 'zerg-flyer-armor-2 'zerg-flyer-armor-3)]
+    [(memq sym '(marine marauder reaper ghost))
+     (cnt 'terran-infantry-armor-1 'terran-infantry-armor-2 'terran-infantry-armor-3)]
+    [(memq sym '(hellion hellbat widow-mine cyclone siege-tank siege-tank-sieged thor viking viking-fighter liberator liberator-ag medivac banshee raven battlecruiser))
+     (cnt 'terran-vehicle-and-ship-plating-1 'terran-vehicle-and-ship-plating-2 'terran-vehicle-and-ship-plating-3)]
+    [(memq sym '(zealot stalker sentry adept high-templar dark-templar archon immortal colossus disruptor))
+     (cnt 'protoss-ground-armor-1 'protoss-ground-armor-2 'protoss-ground-armor-3)]
+    [(memq sym '(phoenix void-ray oracle carrier tempest mothership warp-prism observer))
+     (cnt 'protoss-air-armor-1 'protoss-air-armor-2 'protoss-air-armor-3)]
+    [else 0]))
+
+(define (unit-effective-speed w u)
+  (define sym (canary-unit-type u))
+  (define base-spd (vector-ref (lookup-unit-stats sym) 3))
+  (define upgs (if (= (canary-unit-owner u) 1)
+                   (canary-world-researched-upgrades w)
+                   (canary-world-enemy-upgrades w)))
+  (define upg-mult
+    (cond
+      [(and (eq? sym 'zergling) (memq 'metabolic-boost upgs)) 1.40]
+      [(and (eq? sym 'baneling) (memq 'centrifical-hooks upgs)) 1.30]
+      [(and (eq? sym 'roach) (memq 'glial-reconstitution upgs)) 1.35]
+      [(and (eq? sym 'hydralisk) (memq 'muscular-augments upgs)) 1.25]
+      [(and (eq? sym 'zealot) (memq 'charge upgs)) 1.50]
+      [(and (memq sym '(marine marauder)) (> (canary-unit-stim-rem-sec u) 0.0)) 1.50]
+      [else 1.0]))
+  (define creep-mult
+    (if (and (memq sym '(queen zergling baneling roach ravager hydralisk lurker ultralisk infestor))
+             (world-crept-at? w (canary-unit-x u) (canary-unit-y u)))
+        1.30
+        1.0))
+  (define slow-mult (if (> (canary-unit-slow-rem-sec u) 0.0) 0.50 1.0))
+  (* base-spd upg-mult creep-mult slow-mult))
+
+(define (move-unit-toward! w u tx ty dt-sec)
+  (define spd (unit-effective-speed w u))
+  (when (> spd 0.01)
+    (define ux (canary-unit-x u))
+    (define uy (canary-unit-y u))
+    (define d (dist2d ux uy tx ty))
+    (when (> d 0.25)
+      (define step (min d (* spd dt-sec)))
+      (define nx (+ ux (* step (/ (- tx ux) d))))
+      (define ny (+ uy (* step (/ (- ty uy) d))))
+      (define st (lookup-unit-stats (canary-unit-type u)))
+      (define fly? (vector-ref st 9))
+      (define cliff-walk? (memq 'cliff-walk (vector-ref st 10)))
+      (cond
+        [(or fly? cliff-walk? (world-pathable-at? w nx ny))
+         (set-canary-unit-x! u (max 5.0 (min 195.0 nx)))
+         (set-canary-unit-y! u (max 5.0 (min 195.0 ny)))
+         (unless fly?
+           (set-canary-unit-z! u (world-z-at w (canary-unit-x u) (canary-unit-y u))))]
+        [else
+         ;; Ground unit blocked by cliff: route via nearest plateau ramp!
+         (define ramp-pt
+           (if (< (dist2d ux uy 45.5 34.0) (dist2d ux uy 154.0 165.0))
+               '(45.5 . 34.0)
+               '(154.0 . 165.0)))
+         (define rd (dist2d ux uy (car ramp-pt) (cdr ramp-pt)))
+         (when (> rd 0.25)
+           (define rx (+ ux (* step (/ (- (car ramp-pt) ux) rd))))
+           (define ry (+ uy (* step (/ (- (cdr ramp-pt) uy) rd))))
+           (when (world-pathable-at? w rx ry)
+             (set-canary-unit-x! u rx)
+             (set-canary-unit-y! u ry)
+             (set-canary-unit-z! u (world-z-at w rx ry))))]))))
+
+(define (apply-damage-to-unit! u dmg)
+  (define sh (canary-unit-shield u))
+  (cond
+    [(>= sh dmg)
+     (set-canary-unit-shield! u (- sh dmg))]
+    [else
+     (define rem (- dmg sh))
+     (set-canary-unit-shield! u 0.0)
+     (set-canary-unit-hp! u (- (canary-unit-hp u) rem))])
+  (set-canary-unit-out-of-combat-sec! u 0.0))
+
+(define (apply-damage-to-bldg! b dmg)
+  (define sh (canary-bldg-shield b))
+  (cond
+    [(>= sh dmg)
+     (set-canary-bldg-shield! b (- sh dmg))]
+    [else
+     (define rem (- dmg sh))
+     (set-canary-bldg-shield! b 0.0)
+     (set-canary-bldg-hp! b (- (canary-bldg-hp b) rem))]))
+
+(define (spawn-completed-ally-unit! w sym x y [rally-id 0] [rx #f] [ry #f])
+  (define atk (ally-weapon-upg-level w sym))
+  (define arm (ally-armor-upg-level w sym))
+  (define oab (if (and (memq sym '(scv probe drone)) (> rally-id 0)) 3666 0))
+  (define otgt (if (= oab 3666) rally-id 0))
+  (define u (spawn-unit! w 1 sym x y #:atk-upg atk #:arm-upg arm #:order-ab oab #:order-tgt otgt))
+  (when (and (not (memq sym '(scv probe drone larva egg overlord))) rx ry)
+    (set-canary-unit-order-ab-id! u 23)
+    (set-canary-unit-order-tx! u rx)
+    (set-canary-unit-order-ty! u ry))
+  (hash-update! (canary-world-produced-counts w) sym add1 0)
+  u)
+
+(define (advance-world-physics! w dt-frames)
+  (define dt-sec (/ (exact->inexact dt-frames) SC2-FASTER-FPS))
+  (define frame-next (+ (canary-world-frame w) dt-frames))
+  (define creep-dirty? #f)
+
+  ;; 1. Worker Movement to Build Sites, Construction Progress, Mining & MULEs
+  (define bldg-by-tag (make-hasheqv))
+  (for ([b (in-list (canary-world-buildings w))] #:when (> (canary-bldg-hp b) 0.0))
+    (hash-set! bldg-by-tag (canary-bldg-tag b) b))
+  (define res-by-tag (make-hasheqv))
+  (for ([r (in-list (canary-world-resources w))])
+    (hash-set! res-by-tag (canary-resource-tag r) r))
+
+  ;; Repair tracking per step
+  (define bunker-repairers-this-step 0)
+  (define proactive-bunker-repairers-this-step 0)
+
+  (for ([u (in-list (canary-world-units w))] #:when (> (canary-unit-hp u) 0.0))
+    (set-canary-unit-stim-rem-sec! u (max 0.0 (- (canary-unit-stim-rem-sec u) dt-sec)))
+    (set-canary-unit-slow-rem-sec! u (max 0.0 (- (canary-unit-slow-rem-sec u) dt-sec)))
+    (set-canary-unit-blink-cd-sec! u (max 0.0 (- (canary-unit-blink-cd-sec u) dt-sec)))
+    (set-canary-unit-out-of-combat-sec! u (+ (canary-unit-out-of-combat-sec u) dt-sec))
+    (when (> (canary-unit-max-energy u) 0.0)
+      (set-canary-unit-energy!
+       u (min (canary-unit-max-energy u) (+ (canary-unit-energy u) (* 0.7875 dt-sec)))))
+    ;; Reaper out-of-combat regeneration (15 HP/s after 5s out of combat)
+    (when (and (eq? (canary-unit-type u) 'reaper)
+               (>= (canary-unit-out-of-combat-sec u) 5.0))
+      (set-canary-unit-hp! u (min (canary-unit-max-hp u) (+ (canary-unit-hp u) (* 15.0 dt-sec)))))
+    ;; Protoss shield regeneration (2.8/s after 7s out of combat)
+    (when (and (> (canary-unit-max-shield u) 0.0)
+               (>= (canary-unit-out-of-combat-sec u) 7.0))
+      (set-canary-unit-shield!
+       u (min (canary-unit-max-shield u) (+ (canary-unit-shield u) (* 2.8 dt-sec)))))
+
+    ;; Egg / Cocoon hatching
+    (when (> (canary-unit-morph-rem-frames u) 0)
+      (define rem (- (canary-unit-morph-rem-frames u) dt-frames))
+      (set-canary-unit-morph-rem-frames! u (max 0 rem))
+      (when (<= rem 0)
+        (define msym (canary-unit-morph-sym u))
+        (define ux (canary-unit-x u))
+        (define uy (canary-unit-y u))
+        (set-canary-unit-hp! u 0.0) ;; consume egg/cocoon
+        (when msym
+          (define cnt (if (eq? msym 'zergling) 2 1))
+          ;; Pick default mineral patch if Drone hatched near Hatchery
+          (define near-mp
+            (and (eq? msym 'drone)
+                 (for/first ([r (in-list (canary-world-resources w))]
+                             #:when (and (eq? (canary-resource-kind r) 'mineral)
+                                         (> (canary-resource-contents r) 1.0)
+                                         (<= (dist2d ux uy (canary-resource-x r) (canary-resource-y r)) 12.0)))
+                   (canary-resource-tag r))))
+          (for ([k (in-range cnt)])
+            (spawn-completed-ally-unit!
+             w msym (+ ux (* 0.4 k)) uy (or near-mp 0))))))
+
+    ;; Worker build arrival, SCV repair, gather walk, and scout/reveal movement
+    (when (and (= (canary-unit-owner u) 1)
+               (> (canary-unit-hp u) 0.0)
+               (memq (canary-unit-type u) '(scv probe drone)))
+      (define oab (canary-unit-order-ab-id u))
+      (define bsym (hash-ref BUILD-SYM-BY-ID oab #f))
+      (define active-b
+        (and bsym
+             (eq? (canary-unit-type u) 'scv)
+             (for/or ([eb (in-hash-values bldg-by-tag)])
+               (and (< (canary-bldg-build-progress eb) 1.0)
+                    (= (canary-bldg-builder-tag eb) (canary-unit-tag u))
+                    eb))))
+      (cond
+        [active-b
+         ;; SCV is actively channeling construction on `active-b`; keep build order active
+         (void)]
+        [(and bsym
+              (> (canary-unit-order-tgt-id u) 0)
+              (not (hash-has-key? res-by-tag (canary-unit-order-tgt-id u))))
+         ;; SCV's target building finished or was destroyed; release build order cleanly
+         (set-canary-unit-order-ab-id! u 0)
+         (set-canary-unit-order-tgt-id! u 0)
+         (set-canary-unit-order-tx! u #f)
+         (set-canary-unit-order-ty! u #f)]
+        [bsym
+         (define btx (or (canary-unit-order-tx u) (canary-unit-x u)))
+         (define bty (or (canary-unit-order-ty u) (canary-unit-y u)))
+         (cond
+           [(> (dist2d (canary-unit-x u) (canary-unit-y u) btx bty) 2.6)
+            (move-unit-toward! w u btx bty dt-sec)]
+           [else
+            (define nd (lookup-sc2-tech-node bsym))
+            (define mcost (if nd (sc2-tech-node-min-cost nd) 100))
+            (define gcost (if nd (sc2-tech-node-gas-cost nd) 0))
+            (define bf (if nd (sc2-tech-node-build-frames nd) 480))
+            (cond
+              [(deduct-cost! w mcost gcost)
+               (define nb (spawn-bldg! w 1 bsym btx bty
+                                       #:ready? #f
+                                       #:build-frames bf
+                                       #:builder-tag (if (eq? (canary-unit-type u) 'scv)
+                                                         (canary-unit-tag u)
+                                                         0)))
+               (hash-set! bldg-by-tag (canary-bldg-tag nb) nb)
+               (case (canary-unit-type u)
+                 [(drone)
+                  (set-canary-unit-hp! u 0.0)]
+                 [(probe)
+                  (set-canary-unit-order-ab-id! u 0)
+                  (set-canary-unit-order-tx! u #f)
+                  (set-canary-unit-order-ty! u #f)]
+                 [(scv)
+                  ;; Keep `oab` (`318..333`) + clear `tx/ty` so `in-transit-bldgs` stops escrowing once paid
+                  (set-canary-unit-order-tx! u #f)
+                  (set-canary-unit-order-ty! u #f)
+                  (set-canary-unit-order-tgt-id! u (canary-bldg-tag nb))])]
+              [else
+               ;; SC2 cancels build order with CantAffordMinerals/Vespene when worker arrives short of cost
+               (push-action-error! w (canary-unit-tag u) 45)
+               (set-canary-unit-order-ab-id! u 0)
+               (set-canary-unit-order-tgt-id! u 0)
+               (set-canary-unit-order-tx! u #f)
+               (set-canary-unit-order-ty! u #f)])])]
+        ;; Resume halted Terran building via SMART (1)
+        [(and (= oab 1) (> (canary-unit-order-tgt-id u) 0))
+         (define hb (hash-ref bldg-by-tag (canary-unit-order-tgt-id u) #f))
+         (cond
+           [(or (not hb) (>= (canary-bldg-build-progress hb) 1.0))
+            (set-canary-unit-order-ab-id! u 0)
+            (set-canary-unit-order-tgt-id! u 0)]
+           [(> (dist2d (canary-unit-x u) (canary-unit-y u)
+                       (canary-bldg-x hb) (canary-bldg-y hb))
+               2.8)
+            (move-unit-toward! w u (canary-bldg-x hb) (canary-bldg-y hb) dt-sec)]
+           [else
+            (set-canary-bldg-halted?! hb #f)
+            (set-canary-bldg-builder-tag! hb (canary-unit-tag u))])]
+        ;; SCV Repair (168 / 316 / 3685)
+        [(and (memv oab '(168 316 3685)) (eq? (canary-unit-type u) 'scv) (> (canary-unit-order-tgt-id u) 0))
+         (define rtag (canary-unit-order-tgt-id u))
+         (define rb (hash-ref bldg-by-tag rtag #f))
+         (cond
+           [(or (not rb) (<= (canary-bldg-hp rb) 0.0))
+            (set-canary-unit-order-ab-id! u 0)
+            (set-canary-unit-order-tgt-id! u 0)]
+           [else
+            (when (eq? (canary-bldg-type rb) 'bunker)
+              (set! bunker-repairers-this-step (add1 bunker-repairers-this-step))
+              (when (>= (/ (canary-bldg-hp rb) (max 1.0 (canary-bldg-max-hp rb))) 0.92)
+                (set! proactive-bunker-repairers-this-step
+                      (add1 proactive-bunker-repairers-this-step))))
+            (cond
+              [(> (dist2d (canary-unit-x u) (canary-unit-y u)
+                          (canary-bldg-x rb) (canary-bldg-y rb))
+                  2.9)
+               (move-unit-toward! w u (canary-bldg-x rb) (canary-bldg-y rb) dt-sec)]
+              [(< (canary-bldg-hp rb) (canary-bldg-max-hp rb))
+               (set-canary-bldg-hp!
+                rb (min (canary-bldg-max-hp rb) (+ (canary-bldg-hp rb) (* 25.0 dt-sec))))])
+            (define enemy-near-rb?
+              (for/or ([eu (in-list (canary-world-units w))])
+                (and (= (canary-unit-owner eu) 2)
+                     (> (canary-unit-hp eu) 0.0)
+                     (<= (dist2d (canary-bldg-x rb) (canary-bldg-y rb)
+                                 (canary-unit-x eu) (canary-unit-y eu))
+                         15.0))))
+            (when (and (>= (canary-bldg-hp rb) (canary-bldg-max-hp rb))
+                       (not enemy-near-rb?))
+              (set-canary-unit-order-ab-id! u 0)
+              (set-canary-unit-order-tgt-id! u 0))])]
+        ;; Worker Gather walk (3666)
+        [(and (= oab 3666) (> (canary-unit-order-tgt-id u) 0))
+         (define ttag (canary-unit-order-tgt-id u))
+         (define mr (hash-ref res-by-tag ttag #f))
+         (define gb (hash-ref bldg-by-tag ttag #f))
+         (define tx0 (cond [mr (canary-resource-x mr)] [gb (canary-bldg-x gb)] [else #f]))
+         (define ty0 (cond [mr (canary-resource-y mr)] [gb (canary-bldg-y gb)] [else #f]))
+         (when (and tx0 ty0 (> (dist2d (canary-unit-x u) (canary-unit-y u) tx0 ty0) 3.5))
+           (move-unit-toward! w u tx0 ty0 dt-sec))]
+        ;; Worker Move / Patrol / Attack / Walk-to-Reveal (16, 17, 23, 3674, 3794, 3795)
+        [(memv oab '(16 17 23 3674 3794 3795))
+         (cond
+           [(and (= oab 23) (> (canary-unit-order-tgt-id u) 0))
+            (define txy (lookup-entity-xy w (canary-unit-order-tgt-id u)))
+            (cond
+              [(not txy)
+               (set-canary-unit-order-ab-id! u 0)
+               (set-canary-unit-order-tgt-id! u 0)]
+              [(> (dist2d (canary-unit-x u) (canary-unit-y u) (car txy) (cdr txy)) 1.1)
+               (move-unit-toward! w u (car txy) (cdr txy) dt-sec)])]
+           [(and (canary-unit-order-tx u) (canary-unit-order-ty u))
+            (move-unit-toward! w u (canary-unit-order-tx u) (canary-unit-order-ty u) dt-sec)
+            (when (and (= oab 16)
+                       (<= (dist2d (canary-unit-x u) (canary-unit-y u)
+                                   (canary-unit-order-tx u) (canary-unit-order-ty u))
+                           0.45))
+              (set-canary-unit-order-ab-id! u 0)
+              (set-canary-unit-order-tx! u #f)
+              (set-canary-unit-order-ty! u #f))])])))
+
+  (when (> bunker-repairers-this-step (canary-world-peak-bunker-repair-scvs w))
+    (set-canary-world-peak-bunker-repair-scvs! w bunker-repairers-this-step))
+  (when (> proactive-bunker-repairers-this-step (canary-world-proactive-bunker-repair-scvs w))
+    (set-canary-world-proactive-bunker-repair-scvs! w proactive-bunker-repairers-this-step))
+
+  ;; 2. Pending Protoss Warp-Ins
+  (define rem-warps '())
+  (for ([pw (in-list (canary-world-pending-warps w))])
+    (define rem (- (vector-ref pw 3) dt-frames))
+    (if (<= rem 0)
+        (spawn-completed-ally-unit! w (vector-ref pw 0) (vector-ref pw 1) (vector-ref pw 2))
+        (set! rem-warps (cons (vector (vector-ref pw 0) (vector-ref pw 1) (vector-ref pw 2) rem)
+                              rem-warps))))
+  (set-canary-world-pending-warps! w rem-warps)
+
+  ;; 3. Building Construction, Production Queues, Research, Morphs, Cooldowns & Larva
+  (define alive-unit-by-tag (make-hasheqv))
+  (for ([u (in-list (canary-world-units w))] #:when (> (canary-unit-hp u) 0.0))
+    (hash-set! alive-unit-by-tag (canary-unit-tag u) u))
+
+  (for ([b (in-list (canary-world-buildings w))] #:when (> (canary-bldg-hp b) 0.0))
+    (define bt (canary-bldg-type b))
+    (when (> (canary-bldg-max-energy b) 0.0)
+      (set-canary-bldg-energy!
+       b (min (canary-bldg-max-energy b) (+ (canary-bldg-energy b) (* 0.7875 dt-sec)))))
+    (set-canary-bldg-chrono-rem-sec! b (max 0.0 (- (canary-bldg-chrono-rem-sec b) dt-sec)))
+    (define rate-mult (if (> (canary-bldg-chrono-rem-sec b) 0.0) 1.5 1.0))
+    (define powered?
+      (if (and (= (canary-bldg-owner b) 1)
+               (eq? (canary-world-race w) 'Protoss)
+               (protoss-bldg-needs-power? bt))
+          (point-has-ally-pylon-power? w (canary-bldg-x b) (canary-bldg-y b))
+          #t))
+    (when powered?
+      (set-canary-bldg-warp-cd-sec!
+       b (max 0.0 (- (canary-bldg-warp-cd-sec b) (* rate-mult dt-sec)))))
+    (set-canary-bldg-tumor-cd-sec! b (max 0.0 (- (canary-bldg-tumor-cd-sec b) dt-sec)))
+
+    ;; Incomplete structure progress
+    (when (< (canary-bldg-build-progress b) 1.0)
+      ;; Terran non-addon buildings halt if SCV builder died or was pulled off construction
+      (when (and (= (canary-bldg-owner b) 1)
+                 (eq? (canary-world-race w) 'Terran)
+                 (> (canary-bldg-builder-tag b) 0))
+        (define b-scv (hash-ref alive-unit-by-tag (canary-bldg-builder-tag b) #f))
+        (when (or (not b-scv)
+                  (let ([soab (canary-unit-order-ab-id b-scv)])
+                    (not (or (= soab 1) (hash-has-key? BUILD-SYM-BY-ID soab)))))
+          (set-canary-bldg-halted?! b #t)
+          (set-canary-bldg-builder-tag! b 0)))
+      (unless (canary-bldg-halted? b)
+        (define rem (- (canary-bldg-build-rem-frames b) dt-frames))
+        (set-canary-bldg-build-rem-frames! b (max 0 rem))
+        (define prog (- 1.0 (/ (exact->inexact (max 0 rem))
+                               (exact->inexact (max 1 (canary-bldg-build-tot-frames b))))))
+        (set-canary-bldg-build-progress! b (min 1.0 (max 0.05 prog)))
+        (set-canary-bldg-hp!
+         b (min (canary-bldg-max-hp b)
+                (+ (canary-bldg-hp b)
+                   (* 0.85 (canary-bldg-max-hp b)
+                      (/ (exact->inexact dt-frames)
+                         (exact->inexact (max 1 (canary-bldg-build-tot-frames b))))))))
+        (when (<= rem 0)
+          (set-canary-bldg-build-progress! b 1.0)
+          (set-canary-bldg-hp! b (canary-bldg-max-hp b))
+          (set-canary-bldg-shield! b (canary-bldg-max-shield b))
+          (when (memq bt '(nexus shield-battery))
+            (set-canary-bldg-energy! b 50.0))
+          ;; Release Terran SCV builder
+          (when (> (canary-bldg-builder-tag b) 0)
+            (define scv (findf (lambda (u) (= (canary-unit-tag u) (canary-bldg-builder-tag b)))
+                               (canary-world-units w)))
+            (when scv
+              (set-canary-unit-order-ab-id! scv 0)
+              (set-canary-unit-order-tgt-id! scv 0))
+            (set-canary-bldg-builder-tag! b 0))
+          ;; Creep Tumor burrow maturation
+          (when (memq bt '(creep-tumor creep-tumor-queen))
+            (set-canary-bldg-type! b 'creep-tumor-burrowed)
+            (set-canary-bldg-tumor-cd-sec! b 11.43)
+            (set! creep-dirty? #t))
+          (when (memq bt '(hatchery lair hive))
+            (set! creep-dirty? #t))
+          ;; Track Robo/Stargate completing off-screen outside 24x18 fairplay viewport
+          (when (and (= (canary-bldg-owner b) 1)
+                     (memq bt '(robotics-facility stargate))
+                     (not (in-fairplay-viewport?
+                           (canary-world-cam-x w) (canary-world-cam-y w)
+                           (canary-bldg-x b) (canary-bldg-y b))))
+            (set-add! (canary-world-offscreen-completed-robo-sg-tags w)
+                      (canary-bldg-tag b))))))
+
+    ;; Ready building orders (train, research, morph-bldg, addon)
+    (when (and (>= (canary-bldg-build-progress b) 1.0)
+               powered?
+               (pair? (canary-bldg-orders b)))
+      (define eff-df (inexact->exact (round (* rate-mult (exact->inexact dt-frames)))))
+      (define next-ords '())
+      (for ([o (in-list (canary-bldg-orders b))])
+        (define el (+ (canary-order-elapsed-frames o) eff-df))
+        (set-canary-order-elapsed-frames! o el)
+        (cond
+          [(< el (canary-order-total-frames o))
+           (set! next-ords (cons o next-ords))]
+          [else
+           (define osym (canary-order-sym o))
+           (case (canary-order-kind o)
+             [(train)
+              ;; Pick default mineral patch if worker trained with 0 rally
+              (define r-id
+                (if (and (memq osym '(scv probe)) (= (canary-bldg-rally-target-id b) 0))
+                    (or (for/first ([r (in-list (canary-world-resources w))]
+                                    #:when (and (eq? (canary-resource-kind r) 'mineral)
+                                                (> (canary-resource-contents r) 1.0)
+                                                (<= (dist2d (canary-bldg-x b) (canary-bldg-y b)
+                                                            (canary-resource-x r) (canary-resource-y r))
+                                                    12.0)))
+                          (canary-resource-tag r))
+                        0)
+                    (canary-bldg-rally-target-id b)))
+              (spawn-completed-ally-unit!
+               w osym (+ (canary-bldg-x b) 2.5) (+ (canary-bldg-y b) 2.5)
+               r-id (canary-bldg-rally-x b) (canary-bldg-rally-y b))]
+             [(research)
+              (unless (memq osym (canary-world-researched-upgrades w))
+                (set-canary-world-researched-upgrades!
+                 w (cons osym (canary-world-researched-upgrades w)))
+                (when (eq? osym 'combat-shield)
+                  (for ([mu (in-list (canary-world-units w))]
+                        #:when (and (= (canary-unit-owner mu) 1)
+                                    (eq? (canary-unit-type mu) 'marine)
+                                    (> (canary-unit-hp mu) 0.0)))
+                    (set-canary-unit-max-hp! mu 55.0)
+                    (set-canary-unit-hp! mu (+ (canary-unit-hp mu) 10.0)))))]
+             [(morph-bldg)
+              (set-canary-bldg-type! b osym)
+              (define hp+sh (lookup-bldg-hp-sh osym))
+              (set-canary-bldg-max-hp! b (car hp+sh))
+              (set-canary-bldg-hp! b (car hp+sh))
+              (when (eq? osym 'orbital-command)
+                (set-canary-bldg-max-energy! b 200.0)
+                (set-canary-bldg-energy! b 50.0))
+              (hash-update! (canary-world-produced-counts w) osym add1 0)]
+             [(addon)
+              (set-canary-bldg-addon-kind!
+               b (if (memq osym '(barracks-reactor factory-reactor starport-reactor))
+                     'reactor
+                     'techlab))])]))
+      (set-canary-bldg-orders! b (reverse next-ords)))
+
+    ;; Zerg Hatchery Passive Larva + Queen Inject Yield
+    (when (and (= (canary-bldg-owner b) 1)
+               (>= (canary-bldg-build-progress b) 1.0)
+               (memq (canary-bldg-type b) '(hatchery lair hive)))
+      (define near-larva
+        (count (lambda (u)
+                 (and (= (canary-unit-owner u) 1)
+                      (> (canary-unit-hp u) 0.0)
+                      (eq? (canary-unit-type u) 'larva)
+                      (<= (dist2d (canary-unit-x u) (canary-unit-y u)
+                                  (canary-bldg-x b) (canary-bldg-y b))
+                          7.5)))
+               (canary-world-units w)))
+      (when (< near-larva 3)
+        (define acc (+ (canary-bldg-larva-acc-sec b) dt-sec))
+        (cond
+          [(>= acc 11.0)
+           (set-canary-bldg-larva-acc-sec! b (- acc 11.0))
+           (spawn-unit! w 1 'larva
+                        (+ (canary-bldg-x b) (- (* 1.1 (modulo near-larva 3)) 1.1))
+                        (- (canary-bldg-y b) 3.0))]
+          [else (set-canary-bldg-larva-acc-sec! b acc)]))
+      (when (> (canary-bldg-inject-rem-sec b) 0.0)
+        (define irem (- (canary-bldg-inject-rem-sec b) dt-sec))
+        (set-canary-bldg-inject-rem-sec! b (max 0.0 irem))
+        (when (<= irem 0.0)
+          (define add-n (min 3 (max 0 (- 19 near-larva))))
+          (for ([k (in-range add-n)])
+            (spawn-unit! w 1 'larva
+                         (+ (canary-bldg-x b) (- (* 0.9 k) 0.9))
+                         (- (canary-bldg-y b) 3.2)))))))
+
+  (when creep-dirty?
+    (refresh-creep-grid! w))
+
+  ;; 4. Mineral & Gas Harvesting + MULEs
+  (define ready-ally-ths
+    (filter (lambda (b)
+              (and (= (canary-bldg-owner b) 1)
+                   (> (canary-bldg-hp b) 0.0)
+                   (>= (canary-bldg-build-progress b) 1.0)
+                   (not (canary-bldg-flying? b))
+                   (memq (canary-bldg-type b)
+                         '(hatchery lair hive command-center orbital-command planetary-fortress nexus))))
+            (canary-world-buildings w)))
+
+  (for ([th (in-list ready-ally-ths)])
+    (define near-patches
+      (filter (lambda (r)
+                (and (eq? (canary-resource-kind r) 'mineral)
+                     (> (canary-resource-contents r) 0.5)
+                     (<= (dist2d (canary-bldg-x th) (canary-bldg-y th)
+                                 (canary-resource-x r) (canary-resource-y r))
+                         12.5)))
+              (canary-world-resources w)))
+    (when (pair? near-patches)
+      (define miners
+        (count (lambda (u)
+                 (and (= (canary-unit-owner u) 1)
+                      (> (canary-unit-hp u) 0.0)
+                      (memq (canary-unit-type u) '(scv probe drone))
+                      (= (canary-unit-order-ab-id u) 3666)
+                      (<= (dist2d (canary-unit-x u) (canary-unit-y u)
+                                  (canary-bldg-x th) (canary-bldg-y th))
+                          13.5)
+                      (let ([tr (hash-ref res-by-tag (canary-unit-order-tgt-id u) #f)])
+                        (and tr (eq? (canary-resource-kind tr) 'mineral)))))
+               (canary-world-units w)))
+      (define np (length near-patches))
+      (define opt (* 2 np))
+      (define eff-w
+        (+ (exact->inexact (min miners opt))
+           (* 0.5 (exact->inexact (max 0 (- (min miners (* 3 np)) opt))))))
+      (define yield (* eff-w (/ 58.0 60.0) dt-sec))
+      (when (> yield 0.0)
+        (define p0 (argmax canary-resource-contents near-patches))
+        (define taken (min yield (canary-resource-contents p0)))
+        (set-canary-resource-contents! p0 (- (canary-resource-contents p0) taken))
+        (define mtot (+ (canary-world-min-frac w) taken))
+        (define mwhole (inexact->exact (floor mtot)))
+        (set-canary-world-minerals! w (+ (canary-world-minerals w) mwhole))
+        (set-canary-world-min-frac! w (- mtot mwhole)))))
+
+  ;; Active MULEs
+  (define rem-mules '())
+  (for ([mt (in-list (canary-world-mule-timers w))])
+    (define ptag (car mt))
+    (define rem (- (cdr mt) dt-sec))
+    (define mr (hash-ref res-by-tag ptag #f))
+    (when (and mr (> (canary-resource-contents mr) 0.5))
+      (define taken (min (* (/ 210.0 60.0) dt-sec) (canary-resource-contents mr)))
+      (set-canary-resource-contents! mr (- (canary-resource-contents mr) taken))
+      (define mtot (+ (canary-world-min-frac w) taken))
+      (define mwhole (inexact->exact (floor mtot)))
+      (set-canary-world-minerals! w (+ (canary-world-minerals w) mwhole))
+      (set-canary-world-min-frac! w (- mtot mwhole)))
+    (when (> rem 0.0)
+      (set! rem-mules (cons (cons ptag rem) rem-mules))))
+  (set-canary-world-mule-timers! w rem-mules)
+
+  ;; Gas structures
+  (for ([gb (in-list (canary-world-buildings w))]
+        #:when (and (= (canary-bldg-owner gb) 1)
+                    (> (canary-bldg-hp gb) 0.0)
+                    (>= (canary-bldg-build-progress gb) 1.0)
+                    (> (canary-bldg-vespene-contents gb) 0)
+                    (memq (canary-bldg-type gb) '(refinery assimilator extractor))))
+    (define g-miners
+      (min 3
+           (count (lambda (u)
+                    (and (= (canary-unit-owner u) 1)
+                         (> (canary-unit-hp u) 0.0)
+                         (memq (canary-unit-type u) '(scv probe drone))
+                         (= (canary-unit-order-ab-id u) 3666)
+                         (= (canary-unit-order-tgt-id u) (canary-bldg-tag gb))
+                         (<= (dist2d (canary-unit-x u) (canary-unit-y u)
+                                     (canary-bldg-x gb) (canary-bldg-y gb))
+                             12.5)))
+                  (canary-world-units w))))
+    (when (> g-miners 0)
+      (define gyield (min (exact->inexact (canary-bldg-vespene-contents gb))
+                          (* (exact->inexact g-miners) (/ 54.0 60.0) dt-sec)))
+      (set-canary-bldg-vespene-contents!
+       gb (max 0 (exact-round (- (canary-bldg-vespene-contents gb) gyield))))
+      (define gtot (+ (canary-world-gas-frac w) gyield))
+      (define gwhole (inexact->exact (floor gtot)))
+      (set-canary-world-gas! w (+ (canary-world-gas w) gwhole))
+      (set-canary-world-gas-frac! w (- gtot gwhole))))
+
+  ;; 5. Combat Unit Movement, Hazard Effects, Support Heals & Weapon Exchanges
+  (define ally-units
+    (filter (lambda (u) (and (= (canary-unit-owner u) 1) (> (canary-unit-hp u) 0.0) (not (canary-unit-in-bunker-tag u))))
+            (canary-world-units w)))
+  (define enemy-units
+    (filter (lambda (u) (and (= (canary-unit-owner u) 2) (> (canary-unit-hp u) 0.0) (not (canary-unit-in-bunker-tag u))))
+            (canary-world-units w)))
+  (define ally-bldgs
+    (filter (lambda (b) (and (= (canary-bldg-owner b) 1) (> (canary-bldg-hp b) 0.0)))
+            (canary-world-buildings w)))
+  (define enemy-bldgs
+    (filter (lambda (b) (and (= (canary-bldg-owner b) 2) (> (canary-bldg-hp b) 0.0)))
+            (canary-world-buildings w)))
+
+  ;; Sync ally upgrade levels onto alive ally units
+  (for ([u (in-list ally-units)])
+    (set-canary-unit-atk-upg! u (ally-weapon-upg-level w (canary-unit-type u)))
+    (set-canary-unit-arm-upg! u (ally-armor-upg-level w (canary-unit-type u))))
+
+  ;; Move non-worker combat/scout units toward active Move/Attack targets when out of weapon range
+  (for ([u (in-list (append ally-units enemy-units))])
+    (define sym (canary-unit-type u))
+    (unless (memq sym '(scv probe drone larva egg baneling-cocoon ravager-cocoon lurker-egg brood-lord-cocoon))
+      (define oab (canary-unit-order-ab-id u))
+      (define st (lookup-unit-stats sym))
+      (define max-rng
+        (let ([r0 (max (vector-ref st 4) (vector-ref st 5))])
+          (cond
+            [(and (eq? sym 'hydralisk) (= (canary-unit-owner u) 1)
+                  (memq 'grooved-spines (canary-world-researched-upgrades w)))
+             6.0]
+            [(and (eq? sym 'lurker-burrowed) (= (canary-unit-owner u) 1)
+                  (memq 'seismic-spines (canary-world-researched-upgrades w)))
+             10.0]
+            [else r0])))
+      (define enemies-list (if (= (canary-unit-owner u) 1) enemy-units ally-units))
+      (define enemy-b-list (if (= (canary-unit-owner u) 1) enemy-bldgs ally-bldgs))
+      (define has-in-range-target?
+        (and (not (= oab 16)) ;; pure MOVE (16) ignores targets and walks!
+             (> max-rng 0.1)
+             (or (for/or ([eu (in-list enemies-list)])
+                   (define efly? (vector-ref (lookup-unit-stats (canary-unit-type eu)) 9))
+                   (define wrng (if efly? (vector-ref st 5) max-rng))
+                   (and (> wrng 0.1)
+                        (<= (dist2d (canary-unit-x u) (canary-unit-y u)
+                                    (canary-unit-x eu) (canary-unit-y eu))
+                            wrng)))
+                 (for/or ([eb (in-list enemy-b-list)])
+                   (define wrng (if (canary-bldg-flying? eb) (vector-ref st 5) max-rng))
+                   (and (> wrng 0.1)
+                        (<= (dist2d (canary-unit-x u) (canary-unit-y u)
+                                    (canary-bldg-x eb) (canary-bldg-y eb))
+                            (+ wrng 1.5)))))))
+      (when (not has-in-range-target?)
+        (cond
+          [(and (memv oab '(16 17 23 3674 3794 3795))
+                (canary-unit-order-tx u) (canary-unit-order-ty u))
+           (move-unit-toward! w u (canary-unit-order-tx u) (canary-unit-order-ty u) dt-sec)]
+          [(and (= oab 23) (> (canary-unit-order-tgt-id u) 0))
+           (define txy (lookup-entity-xy w (canary-unit-order-tgt-id u)))
+           (when txy
+             (move-unit-toward! w u (car txy) (cdr txy) dt-sec))]))))
+
+  ;; Hazard Effects (Psionic Storm, Scanner Sweep, etc.)
+  (define rem-effs '())
+  (for ([eff (in-list (canary-world-effects w))])
+    (define rem (- (canary-effect-rem-sec eff) dt-sec))
+    (when (> (canary-effect-dps eff) 0.0)
+      (define dmg (* (canary-effect-dps eff) dt-sec))
+      (for ([u (in-list (append ally-units enemy-units))]
+            #:when (and (> (canary-unit-hp u) 0.0)
+                        (not (memq (canary-unit-type u) '(larva egg)))
+                        (<= (dist2d (canary-unit-x u) (canary-unit-y u)
+                                    (canary-effect-x eff) (canary-effect-y eff))
+                            (+ (canary-effect-radius eff) 0.5))))
+        ;; Psionic Storm hits ALL biological/ground/air units inside its radius!
+        (apply-damage-to-unit! u dmg)))
+    (when (> rem 0.0)
+      (set-canary-effect-rem-sec! eff rem)
+      (set! rem-effs (cons eff rem-effs))))
+  (set-canary-world-effects! w rem-effs)
+
+  ;; Medivac heal & Shield Battery restore
+  (for ([med (in-list (append ally-units enemy-units))]
+        #:when (and (eq? (canary-unit-type med) 'medivac) (> (canary-unit-energy med) 2.0)))
+    (define pool (if (= (canary-unit-owner med) 1) ally-units enemy-units))
+    (define wounded
+      (findf (lambda (u)
+               (and (< (canary-unit-hp u) (canary-unit-max-hp u))
+                    (memq 'biological (vector-ref (lookup-unit-stats (canary-unit-type u)) 10))
+                    (<= (dist2d (canary-unit-x med) (canary-unit-y med)
+                                (canary-unit-x u) (canary-unit-y u))
+                        4.5)))
+             pool))
+    (when wounded
+      (define h-amt (* 12.6 dt-sec))
+      (set-canary-unit-hp! wounded (min (canary-unit-max-hp wounded) (+ (canary-unit-hp wounded) h-amt)))
+      (set-canary-unit-energy! med (max 0.0 (- (canary-unit-energy med) (* 4.2 dt-sec))))))
+
+  (for ([sb (in-list ally-bldgs)]
+        #:when (and (eq? (canary-bldg-type sb) 'shield-battery)
+                    (>= (canary-bldg-build-progress sb) 1.0)
+                    (> (canary-bldg-energy sb) 2.0)
+                    (point-has-ally-pylon-power? w (canary-bldg-x sb) (canary-bldg-y sb))))
+    (define wounded
+      (findf (lambda (u)
+               (and (< (canary-unit-shield u) (canary-unit-max-shield u))
+                    (<= (dist2d (canary-bldg-x sb) (canary-bldg-y sb)
+                                (canary-unit-x u) (canary-unit-y u))
+                        6.0)))
+             ally-units))
+    (when wounded
+      (define s-amt (* 50.4 dt-sec))
+      (set-canary-unit-shield!
+       wounded (min (canary-unit-max-shield wounded) (+ (canary-unit-shield wounded) s-amt)))
+      (set-canary-bldg-energy! sb (max 0.0 (- (canary-bldg-energy sb) (* 16.8 dt-sec))))))
+
+  ;; Bilateral Weapon Fire (Simultaneous Snapshot Evaluation)
+  (define (resolve-attacker! u opp-units opp-bldgs)
+    (define sym (canary-unit-type u))
+    (define st (lookup-unit-stats sym))
+    (define gnd-r0 (vector-ref st 4))
+    (define air-r0 (vector-ref st 5))
+    (define gnd-dps0 (vector-ref st 6))
+    (define air-dps0 (vector-ref st 7))
+    (define splash-r (vector-ref st 8))
+    (define gnd-r
+      (cond
+        [(and (eq? sym 'hydralisk) (= (canary-unit-owner u) 1)
+              (memq 'grooved-spines (canary-world-researched-upgrades w)))
+         6.0]
+        [(and (eq? sym 'lurker-burrowed) (= (canary-unit-owner u) 1)
+              (memq 'seismic-spines (canary-world-researched-upgrades w)))
+         10.0]
+        [else gnd-r0]))
+    (define air-r
+      (if (and (eq? sym 'hydralisk) (= (canary-unit-owner u) 1)
+               (memq 'grooved-spines (canary-world-researched-upgrades w)))
+          6.0
+          air-r0))
+    (when (and (> (+ gnd-dps0 air-dps0) 0.1)
+               (not (= (canary-unit-order-ab-id u) 16))) ;; pure Move does not stop to shoot
+      ;; Baneling detonation on ground contact
+      (cond
+        [(eq? sym 'baneling)
+         (define hit-enemies
+           (filter (lambda (eu)
+                     (and (> (canary-unit-hp eu) 0.0)
+                          (not (vector-ref (lookup-unit-stats (canary-unit-type eu)) 9))
+                          (<= (dist2d (canary-unit-x u) (canary-unit-y u)
+                                      (canary-unit-x eu) (canary-unit-y eu))
+                              2.2)))
+                   opp-units))
+         (when (pair? hit-enemies)
+           (for ([eu (in-list hit-enemies)])
+             (define attrs (vector-ref (lookup-unit-stats (canary-unit-type eu)) 10))
+             (define bdmg (+ (if (memq 'light attrs) 35.0 16.0)
+                             (* 2.0 (canary-unit-atk-upg u))))
+             (apply-damage-to-unit! eu bdmg))
+           (set-canary-unit-hp! u 0.0))]
+        [else
+         ;; SC2 weapon TargetPriority: combat threats (20) acquired ahead of passive harvesters/support (10)
+         (define focus-tid
+           (if (and (= (canary-unit-owner u) 1) (= (canary-unit-order-ab-id u) 23))
+               (canary-unit-order-tgt-id u)
+               0))
+         (define best-eu #f)
+         (define best-prio -1)
+         (define best-d +inf.0)
+         (for ([eu (in-list opp-units)] #:when (> (canary-unit-hp eu) 0.0))
+           (define esym (canary-unit-type eu))
+           (unless (memq esym '(larva egg))
+             (define efly? (vector-ref (lookup-unit-stats esym) 9))
+             (define wrng (if efly? air-r gnd-r))
+             (when (> wrng 0.1)
+               (define d (dist2d (canary-unit-x u) (canary-unit-y u)
+                                 (canary-unit-x eu) (canary-unit-y eu)))
+               (define min-r (if (eq? sym 'siege-tank-sieged) 2.0 0.0))
+               (define hg-ok?
+                 (or (= (canary-unit-owner u) 2)
+                     efly?
+                     (ally-has-high-ground-vision-at? w (canary-unit-x eu) (canary-unit-y eu) (canary-unit-z eu))))
+               (define prio
+                 (cond
+                   [(and (> focus-tid 0) (= (canary-unit-tag eu) focus-tid)) 30]
+                   [(and (memq esym '(scv probe drone))
+                         (not (= (canary-unit-order-ab-id eu) 23)))
+                    10]
+                   [(memq esym '(mule overlord overseer observer warp-prism)) 10]
+                   [else 20]))
+               (when (and (>= d min-r) (<= d wrng) hg-ok?
+                          (or (> prio best-prio)
+                              (and (= prio best-prio) (< d best-d))))
+                 (set! best-prio prio)
+                 (set! best-d d)
+                 (set! best-eu eu)))))
+         ;; Armed defensive structures (garrisoned Bunker, Cannon, Spine, Spore, Turret, PF) have SC2
+         ;; TargetPriority = 20, so attackers engage them ahead of passive prio=10 workers/overlords.
+         (define best-armed-eb
+           (and (< best-prio 20) (> gnd-r 0.1)
+                (let ([best-b #f] [best-bd +inf.0])
+                  (for ([eb (in-list opp-bldgs)]
+                        #:when (and (> (canary-bldg-hp eb) 0.0)
+                                    (>= (canary-bldg-build-progress eb) 1.0)
+                                    (or (and (eq? (canary-bldg-type eb) 'bunker)
+                                             (pair? (canary-bldg-passengers eb)))
+                                        (memq (canary-bldg-type eb)
+                                              '(photon-cannon spine-crawler spore-crawler
+                                                              missile-turret planetary-fortress)))))
+                    (define wrng (if (canary-bldg-flying? eb) air-r (+ gnd-r 1.5)))
+                    (define d (dist2d (canary-unit-x u) (canary-unit-y u)
+                                      (canary-bldg-x eb) (canary-bldg-y eb)))
+                    (when (and (> wrng 0.1) (<= d wrng) (< d best-bd))
+                      (set! best-bd d)
+                      (set! best-b eb)))
+                  best-b)))
+         (cond
+           [best-armed-eb
+            (when (= (canary-unit-owner u) 2)
+              (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag u) (+ frame-next 45)))
+            (define stim-mult (if (> (canary-unit-stim-rem-sec u) 0.0) 1.50 1.0))
+            (apply-damage-to-bldg! best-armed-eb (* gnd-dps0 stim-mult dt-sec))]
+           [best-eu
+            ;; Enemy firing reveals itself to ally for 45 frames
+            (when (= (canary-unit-owner u) 2)
+              (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag u) (+ frame-next 45)))
+            (define esym (canary-unit-type best-eu))
+            (define est (lookup-unit-stats esym))
+            (define efly? (vector-ref est 9))
+            (define eattrs (vector-ref est 10))
+            (define base-dps (if efly? air-dps0 gnd-dps0))
+            (define stim-mult (if (> (canary-unit-stim-rem-sec u) 0.0) 1.50 1.0))
+            ;; Upgrade & attribute bonus scaling
+            (define attr-mult
+              (cond
+                [(and (memq sym '(marauder immortal siege-tank siege-tank-sieged void-ray corruptor stalker))
+                      (or (memq 'armored eattrs) (memq 'massive eattrs)))
+                 1.45]
+                [(and (memq sym '(hellion hellbat colossus adept archon phoenix))
+                      (memq 'light eattrs))
+                 1.45]
+                [else 1.0]))
+            (define net-upg (- (canary-unit-atk-upg u)
+                               (+ (vector-ref est 2) (canary-unit-arm-upg best-eu))))
+            (define upg-mult (max 0.45 (+ 1.0 (* 0.12 net-upg))))
+            (define dmg (* base-dps stim-mult attr-mult upg-mult dt-sec))
+            (apply-damage-to-unit! best-eu dmg)
+            ;; Concussive Shells slow
+            (when (and (eq? sym 'marauder)
+                       (not (memq 'massive eattrs))
+                       (memq 'concussive-shells
+                             (if (= (canary-unit-owner u) 1)
+                                 (canary-world-researched-upgrades w)
+                                 (canary-world-enemy-upgrades w))))
+              (set-canary-unit-slow-rem-sec! best-eu 3.0))
+            ;; Splash damage (Sieged Tank 1.25t, Lurker 1.4t, Colossus 1.2t, Archon 1.0t)
+            (when (> splash-r 0.1)
+              (for ([su (in-list opp-units)]
+                    #:when (and (not (eq? su best-eu))
+                                (> (canary-unit-hp su) 0.0)
+                                (eq? (vector-ref (lookup-unit-stats (canary-unit-type su)) 9) efly?)
+                                (<= (dist2d (canary-unit-x best-eu) (canary-unit-y best-eu)
+                                            (canary-unit-x su) (canary-unit-y su))
+                                    splash-r)))
+                (apply-damage-to-unit! su (* 0.55 dmg))))]
+           [else
+            ;; Shoot enemy buildings in range if ground weapon > 0
+            (when (> gnd-r 0.1)
+              (define best-eb #f)
+              (define best-bd +inf.0)
+              (for ([eb (in-list opp-bldgs)] #:when (> (canary-bldg-hp eb) 0.0))
+                (define wrng (if (canary-bldg-flying? eb) air-r (+ gnd-r 1.5)))
+                (when (> wrng 0.1)
+                  (define d (dist2d (canary-unit-x u) (canary-unit-y u)
+                                    (canary-bldg-x eb) (canary-bldg-y eb)))
+                  (when (and (<= d wrng) (< d best-bd))
+                    (set! best-bd d)
+                    (set! best-eb eb))))
+              (when best-eb
+                (when (= (canary-unit-owner u) 2)
+                  (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag u) (+ frame-next 45)))
+                (define stim-mult (if (> (canary-unit-stim-rem-sec u) 0.0) 1.50 1.0))
+                (apply-damage-to-bldg! best-eb (* gnd-dps0 stim-mult dt-sec))))])])))
+
+  (for ([u (in-list ally-units)]) (resolve-attacker! u enemy-units enemy-bldgs))
+  (for ([u (in-list enemy-units)]) (resolve-attacker! u ally-units ally-bldgs))
+
+  ;; Static defense & garrisoned Bunker fire
+  (for ([b (in-list (append ally-bldgs enemy-bldgs))]
+        #:when (>= (canary-bldg-build-progress b) 1.0))
+    (define bt (canary-bldg-type b))
+    (define opp-u (if (= (canary-bldg-owner b) 1) enemy-units ally-units))
+    (cond
+      [(and (eq? bt 'bunker) (pair? (canary-bldg-passengers b)))
+       (define n-pax (length (canary-bldg-passengers b)))
+       (define tgt
+         (findf (lambda (eu)
+                  (and (> (canary-unit-hp eu) 0.0)
+                       (<= (dist2d (canary-bldg-x b) (canary-bldg-y b)
+                                   (canary-unit-x eu) (canary-unit-y eu))
+                           7.85)))
+                opp-u))
+       (when tgt
+         (apply-damage-to-unit! tgt (* n-pax 11.0 dt-sec)))]
+      [(memq bt '(photon-cannon spine-crawler spore-crawler missile-turret planetary-fortress))
+       (define powered?
+         (or (not (eq? bt 'photon-cannon))
+             (= (canary-bldg-owner b) 2)
+             (point-has-ally-pylon-power? w (canary-bldg-x b) (canary-bldg-y b))))
+       (when powered?
+         (define-values (gr ar dps)
+           (case bt
+             [(photon-cannon) (values 8.0 8.0 22.4)]
+             [(spine-crawler) (values 8.0 0.0 21.0)]
+             [(spore-crawler) (values 0.0 8.0 25.0)]
+             [(missile-turret) (values 0.0 8.0 28.0)]
+             [(planetary-fortress) (values 8.5 0.0 32.0)]))
+         (define tgt
+           (findf (lambda (eu)
+                    (and (> (canary-unit-hp eu) 0.0)
+                         (let ([efly? (vector-ref (lookup-unit-stats (canary-unit-type eu)) 9)])
+                           (and (> (if efly? ar gr) 0.1)
+                                (<= (dist2d (canary-bldg-x b) (canary-bldg-y b)
+                                            (canary-unit-x eu) (canary-unit-y eu))
+                                    (if efly? ar gr))))))
+                  opp-u))
+         (when tgt
+           (apply-damage-to-unit! tgt (* dps dt-sec))))]))
+
+  ;; 6. Reap Dead Units & Buildings + Track Drip-Feed & Cliff-Chase Deaths
+  (define dead-tags '())
+  (define surviving-bldgs '())
+  (for ([b (in-list (canary-world-buildings w))])
+    (cond
+      [(> (canary-bldg-hp b) 0.0)
+       (set! surviving-bldgs (cons b surviving-bldgs))]
+      [else
+       (set! dead-tags (cons (canary-bldg-tag b) dead-tags))
+       (when (memq (canary-bldg-type b) '(hatchery lair hive creep-tumor creep-tumor-queen creep-tumor-burrowed))
+         (set! creep-dirty? #t))
+       ;; Unload surviving Bunker passengers when Bunker is destroyed!
+       (when (pair? (canary-bldg-passengers b))
+         (for ([ptag (in-list (canary-bldg-passengers b))])
+           (define pu (findf (lambda (u) (= (canary-unit-tag u) ptag)) (canary-world-units w)))
+           (when pu (set-canary-unit-in-bunker-tag! pu #f))))]))
+  (set-canary-world-buildings! w (reverse surviving-bldgs))
+
+  (define surviving-units '())
+  (for ([u (in-list (canary-world-units w))])
+    (cond
+      [(> (canary-unit-hp u) 0.0)
+       (set! surviving-units (cons u surviving-units))]
+      [else
+       (define ut (canary-unit-type u))
+       (unless (memq ut '(larva egg baneling-cocoon ravager-cocoon lurker-egg brood-lord-cocoon overseer-cocoon))
+         (set! dead-tags (cons (canary-unit-tag u) dead-tags)))
+       (when (and (= (canary-unit-owner u) 1)
+                  (not (memq ut '(scv probe drone mule larva egg overlord overseer observer
+                                      baneling-cocoon ravager-cocoon lurker-egg brood-lord-cocoon))))
+         (set-canary-world-total-combat-deaths!
+          w (add1 (canary-world-total-combat-deaths w)))
+         ;; Drip-feed death: combat unit died > 42t from own bases with < 5 pre-volley allied combat units within 15t
+         (define min-own-th-d
+           (if (pair? ready-ally-ths)
+               (apply min (map (lambda (th)
+                                 (dist2d (canary-unit-x u) (canary-unit-y u)
+                                         (canary-bldg-x th) (canary-bldg-y th)))
+                               ready-ally-ths))
+               99.0))
+         (define nearby-friends
+           (count (lambda (fu)
+                    (and (not (eq? fu u))
+                         (not (memq (canary-unit-type fu) '(scv probe drone mule larva egg overlord overseer observer)))
+                         (<= (dist2d (canary-unit-x u) (canary-unit-y u)
+                                     (canary-unit-x fu) (canary-unit-y fu))
+                             15.0)))
+                  ally-units))
+         (when (and (> min-own-th-d 42.0) (< nearby-friends 5))
+           (set-canary-world-drip-feed-deaths!
+            w (add1 (canary-world-drip-feed-deaths w))))
+         ;; Cliff-chase Zergling death: Zergling ran off high-ground (< 11.5z) > 15t from Main chasing Reapers
+         (when (and (eq? ut 'zergling)
+                    (< (canary-unit-z u) 11.5)
+                    (> (dist2d (canary-unit-x u) (canary-unit-y u) 32.5 32.5) 15.0)
+                    (for/or ([eu (in-list enemy-units)])
+                      (and (eq? (canary-unit-type eu) 'reaper)
+                           (<= (dist2d (canary-unit-x u) (canary-unit-y u)
+                                       (canary-unit-x eu) (canary-unit-y eu))
+                               8.0))))
+           (set-canary-world-cliff-chase-ling-deaths!
+            w (add1 (canary-world-cliff-chase-ling-deaths w)))))]))
+  (set-canary-world-units! w (reverse surviving-units))
+  (set-canary-world-dead-tags-step! w dead-tags)
+
+  (when creep-dirty?
+    (refresh-creep-grid! w))
+  (set-canary-world-frame! w frame-next)
+  (refresh-visibility-grid! w))
+
+;; =============================================================================
+;; 9. Division 1-4 Opponent Scenario Scripts (6 Canonical Stress Scenarios)
+;; =============================================================================
+
+(define (fire-once? sst key sec-now trigger-sec)
+  (and (>= sec-now trigger-sec)
+       (not (hash-ref sst key #f))
+       (begin (hash-set! sst key #t) #t)))
+
+(define (step-scenario-opponent! w)
+  (define frame (canary-world-frame w))
+  (define sec (/ (exact->inexact frame) SC2-FASTER-FPS))
+  (define sst (canary-world-script-state w))
+  (case (canary-world-scenario-id w)
+
+    ;; -------------------------------------------------------------------------
+    ;; 1. `zvt_210_marine_33_bane_lurker`: Zerg vs +3/+3 210-Marine/Medivac bio
+    ;; -------------------------------------------------------------------------
+    [(zvt_210_marine_33_bane_lurker)
+     (when (fire-once? sst 'init sec 1.0)
+       (set-canary-world-enemy-upgrades! w '(stimpack combat-shield))
+       (spawn-bldg! w 2 'orbital-command 143.5 165.5 #:ready? #t)
+       (for ([i (in-range 6)])
+         (spawn-bldg! w 2 'barracks (- 162.0 (* i 3.5)) 160.0 #:ready? #t)))
+     (when (fire-once? sst 'b3 sec 210.0)
+       (spawn-bldg! w 2 'orbital-command 161.5 133.5 #:ready? #t)
+       (spawn-bldg! w 2 'engineering-bay 165.0 156.0 #:ready? #t)
+       (spawn-bldg! w 2 'engineering-bay 161.0 156.0 #:ready? #t)
+       (spawn-bldg! w 2 'starport 156.0 156.0 #:ready? #t))
+     (when (fire-once? sst 'b4 sec 360.0)
+       (spawn-bldg! w 2 'planetary-fortress 117.5 161.5 #:ready? #t)
+       (spawn-bldg! w 2 'armory 152.0 156.0 #:ready? #t))
+     (when (fire-once? sst 'b5 sec 500.0)
+       (spawn-bldg! w 2 'planetary-fortress 155.5 103.5 #:ready? #t))
+     (define upg-lvl
+       (cond [(>= sec 610.0) 3]
+             [(>= sec 450.0) 2]
+             [(>= sec 290.0) 1]
+             [else 0]))
+     ;; Cumulative 210+ Marines + 10 Medivacs across 5 bio timing waves
+     (define waves
+       '((w1 300.0 18 2)
+         (w2 420.0 34 2)
+         (w3 540.0 48 2)
+         (w4 660.0 56 2)
+         (w5 750.0 58 2)))
+     (for ([wv (in-list waves)])
+       (when (fire-once? sst (first wv) sec (second wv))
+         (define n-mar (third wv))
+         (define n-med (fourth wv))
+         (for ([i (in-range n-mar)])
+           (define u (spawn-unit! w 2 'marine
+                                  (+ 138.0 (* 0.55 (modulo i 10)))
+                                  (+ 156.0 (* 0.55 (quotient i 10)))
+                                  #:atk-upg upg-lvl #:arm-upg upg-lvl
+                                  #:order-ab 23 #:order-tx 56.5 #:order-ty 34.5))
+           (set-canary-unit-max-hp! u 55.0)
+           (set-canary-unit-hp! u 55.0)
+           (set-canary-unit-stim-rem-sec! u 10.0))
+         (for ([m (in-range n-med)])
+           (spawn-unit! w 2 'medivac (+ 140.0 (* 1.5 m)) 158.0
+                        #:arm-upg upg-lvl #:order-ab 16 #:order-tx 62.0 #:order-ty 40.0))))]
+
+    ;; -------------------------------------------------------------------------
+    ;; 2. `pvp_26_tempest_and_offscreen_robo`: Stalker poke @ Nat/3rd -> 26 Tempests
+    ;; -------------------------------------------------------------------------
+    [(pvp_26_tempest_and_offscreen_robo)
+     (when (fire-once? sst 'init sec 1.0)
+       (spawn-bldg! w 2 'gateway 162.0 162.0 #:ready? #t)
+       (spawn-bldg! w 2 'cybernetics-core 159.0 162.0 #:ready? #t))
+     (when (fire-once? sst 'nat sec 105.0)
+       (spawn-bldg! w 2 'nexus 143.5 165.5 #:ready? #t))
+     ;; Stalker poke at Natural (56.5, 34.5) & 3rd (38.5, 66.5) at 3:30..5:45
+     ;; pulls Mothman's camera off Main while Main Robo & Stargate finish!
+     (when (fire-once? sst 'poke1 sec 210.0)
+       (for ([i (in-range 4)])
+         (spawn-unit! w 2 'stalker (+ 72.0 (* 0.8 i)) 40.0
+                      #:order-ab 23 #:order-tx 56.5 #:order-ty 34.5)))
+     (when (fire-once? sst 'poke2 sec 285.0)
+       (spawn-bldg! w 2 'nexus 161.5 133.5 #:ready? #t)
+       (spawn-bldg! w 2 'stargate 164.0 158.0 #:ready? #t)
+       (spawn-bldg! w 2 'stargate 160.0 158.0 #:ready? #t)
+       (spawn-bldg! w 2 'fleet-beacon 156.0 158.0 #:ready? #t)
+       (for ([i (in-range 4)])
+         (spawn-unit! w 2 'stalker (+ 52.0 (* 0.8 i)) 74.0
+                      #:order-ab 23 #:order-tx 38.5 #:order-ty 66.5))
+       (spawn-unit! w 2 'oracle 64.0 52.0 #:order-ab 23 #:order-tx 56.5 #:order-ty 34.5))
+     ;; Tempest waves building up to 26 Tempests (revealed on outer corridor so OWM tracks air-fleet!)
+     (define twaves
+       '((tw1 400.0 6  112.0 112.0)
+         (tw2 500.0 7  104.0 100.0)
+         (tw3 600.0 7   94.0  86.0)
+         (tw4 700.0 6   84.0  72.0)))
+     (for ([tw (in-list twaves)])
+       (when (fire-once? sst (first tw) sec (second tw))
+         (when (= (second tw) 400.0)
+           (spawn-bldg! w 2 'nexus 117.5 161.5 #:ready? #t))
+         (for ([i (in-range (third tw))])
+           (define tu
+             (spawn-unit! w 2 'tempest
+                          (+ (fourth tw) (* 1.2 (modulo i 4)))
+                          (+ (fifth tw) (* 1.2 (quotient i 4)))
+                          #:atk-upg 2 #:arm-upg 1
+                          #:order-ab 23 #:order-tx 56.5 #:order-ty 34.5))
+           ;; Ensure forward Tempests are spotted on radar/vision like Canary #12
+           (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag tu) (+ frame 900)))))]
+
+    ;; -------------------------------------------------------------------------
+    ;; 3. `tvt_8base_siege_tank_line`: Terran vs 16..24 Sieged Tanks + Marines
+    ;; -------------------------------------------------------------------------
+    [(tvt_8base_siege_tank_line)
+     (when (fire-once? sst 'init sec 1.0)
+       (spawn-bldg! w 2 'barracks 162.0 162.0 #:ready? #t)
+       (spawn-bldg! w 2 'factory 158.0 162.0 #:ready? #t))
+     (when (fire-once? sst 'nat sec 105.0)
+       (spawn-bldg! w 2 'orbital-command 143.5 165.5 #:ready? #t))
+     ;; Entrenched 13t Sieged Tank arc across mid-enemy corridor (118..134, 118..134)
+     (when (fire-once? sst 'line1 sec 260.0)
+       (spawn-bldg! w 2 'planetary-fortress 161.5 133.5 #:ready? #t)
+       (for ([i (in-range 6)])
+         (define tk (spawn-unit! w 2 'siege-tank-sieged
+                                 (+ 124.0 (* 2.2 i)) (- 132.0 (* 1.4 i))
+                                 #:atk-upg 1 #:arm-upg 1 #:order-ab 18))
+         (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag tk) (+ frame 2400)))
+       (for ([m (in-range 16)])
+         (spawn-unit! w 2 'marine (+ 120.0 (* 0.6 m)) 124.0 #:atk-upg 1 #:order-ab 18)))
+     (when (fire-once? sst 'line2 sec 440.0)
+       (spawn-bldg! w 2 'planetary-fortress 117.5 161.5 #:ready? #t)
+       (for ([i (in-range 6)])
+         (define tk (spawn-unit! w 2 'siege-tank-sieged
+                                 (+ 118.0 (* 2.2 i)) (- 128.0 (* 1.4 i))
+                                 #:atk-upg 2 #:arm-upg 2 #:order-ab 18))
+         (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag tk) (+ frame 2400)))
+       (for ([m (in-range 16)])
+         (spawn-unit! w 2 'marine (+ 116.0 (* 0.6 m)) 120.0 #:atk-upg 2 #:order-ab 18)))
+     (when (fire-once? sst 'line3 sec 600.0)
+       (for ([i (in-range 6)])
+         (define tk (spawn-unit! w 2 'siege-tank-sieged
+                                 (+ 114.0 (* 2.2 i)) (- 124.0 (* 1.4 i))
+                                 #:atk-upg 3 #:arm-upg 2 #:order-ab 18))
+         (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag tk) (+ frame 2400))))]
+
+    ;; -------------------------------------------------------------------------
+    ;; 4. `pvt_proxy_concussive_marauder`: P & T vs 2-Rax Proxy Concussive Marauder
+    ;; -------------------------------------------------------------------------
+    [(pvt_proxy_concussive_marauder)
+     (when (fire-once? sst 'proxy sec 55.0)
+       (set-canary-world-enemy-upgrades! w '(concussive-shells))
+       (define r1 (spawn-bldg! w 2 'barracks 76.0 46.0 #:ready? #t))
+       (define r2 (spawn-bldg! w 2 'barracks 76.0 50.0 #:ready? #t))
+       (spawn-bldg! w 2 'barracks-techlab 78.5 45.5 #:ready? #t)
+       (spawn-bldg! w 2 'barracks-techlab 78.5 49.5 #:ready? #t)
+       (set-canary-bldg-ever-seen-by-ally?! r1 #t)
+       (set-canary-bldg-ever-seen-by-ally?! r2 #t))
+     ;; Continuous 2-Rax Concussive Marauder waves from 2:45 (165s) through 4:35 (275s)
+     (for ([widx (in-range 6)])
+       (define tsec (+ 165.0 (* 22.0 widx)))
+       (when (fire-once? sst (string->symbol (format "mar-~a" widx)) sec tsec)
+         (define cnt 2)
+         (for ([k (in-range cnt)])
+           (spawn-unit! w 2 'marauder (+ 73.0 (* 0.8 k)) 46.0
+                        #:order-ab 23 #:order-tx 36.5 #:order-ty 34.5))))]
+
+    ;; -------------------------------------------------------------------------
+    ;; 5. `zvp_early_voidray_to_tempest`: Zerg vs 3 VoidRay @ 6:30 -> Tempest + Storm
+    ;; -------------------------------------------------------------------------
+    [(zvp_early_voidray_to_tempest)
+     (when (fire-once? sst 'init sec 1.0)
+       (spawn-bldg! w 2 'gateway 162.0 162.0 #:ready? #t)
+       (spawn-bldg! w 2 'cybernetics-core 159.0 162.0 #:ready? #t))
+     (when (fire-once? sst 'nat sec 105.0)
+       (spawn-bldg! w 2 'nexus 143.5 165.5 #:ready? #t)
+       (define sg (spawn-bldg! w 2 'stargate 162.0 157.0 #:ready? #t))
+       (set-canary-bldg-ever-seen-by-ally?! sg #t))
+     ;; 3 Void Rays arrive at Zerg Natural/3rd at 6:30 (390s)
+     (when (fire-once? sst 'vr3 sec 390.0)
+       (for ([i (in-range 3)])
+         (spawn-unit! w 2 'void-ray (+ 68.0 (* 1.4 i)) 44.0
+                      #:atk-upg 1 #:order-ab 23 #:order-tx 56.5 #:order-ty 34.5)))
+     ;; Transition to Fleet Beacon + Tempests + High Templar Psi Storm hazards
+     (when (fire-once? sst 'fb sec 455.0)
+       (spawn-bldg! w 2 'nexus 161.5 133.5 #:ready? #t)
+       (define fb (spawn-bldg! w 2 'fleet-beacon 156.0 157.0 #:ready? #t))
+       (set-canary-bldg-ever-seen-by-ally?! fb #t))
+     (for ([tw (in-list '((t1 520.0 5) (t2 610.0 6) (t3 700.0 6)))])
+       (when (fire-once? sst (first tw) sec (second tw))
+         (for ([i (in-range (third tw))])
+           (define tu
+             (spawn-unit! w 2 'tempest (+ 102.0 (* 1.3 i)) (+ 98.0 (* 0.8 i))
+                          #:atk-upg 2 #:arm-upg 1
+                          #:order-ab 23 #:order-tx 44.5 #:order-ty 66.5))
+           (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag tu) (+ frame 900)))
+         ;; Drop a hostile Psionic Storm on any clumped allied army within mid-map!
+         (define ally-combat
+           (filter (lambda (u)
+                     (and (= (canary-unit-owner u) 1)
+                          (> (canary-unit-hp u) 0.0)
+                          (not (memq (canary-unit-type u) '(drone larva egg overlord queen)))))
+                   (canary-world-units w)))
+         (when (>= (length ally-combat) 6)
+           (define u0 (car ally-combat))
+           (set-canary-world-effects!
+            w (cons (canary-effect 'psi-storm 2 (canary-unit-x u0) (canary-unit-y u0) 1.5 28.0 2.86)
+                    (canary-world-effects w))))))]
+
+    ;; -------------------------------------------------------------------------
+    ;; 6. `all_mass_reaper_cliff_harass`: T, P, Z vs 24 cliff-jumping Reapers
+    ;; -------------------------------------------------------------------------
+    [(all_mass_reaper_cliff_harass)
+     (when (fire-once? sst 'init sec 35.0)
+       (for ([i (in-range 3)])
+         (define rb (spawn-bldg! w 2 'barracks (- 162.0 (* 3.5 i)) 162.0 #:ready? #t))
+         (set-canary-bldg-ever-seen-by-ally?! rb #t)))
+     (when (fire-once? sst 'nat sec 150.0)
+       (spawn-bldg! w 2 'orbital-command 143.5 165.5 #:ready? #t))
+     ;; Spawn 24 cliff-jumping Reapers arriving after cross-map travel via Main/Natural cliff ledge
+     (define rwaves
+       '((rw1 155.0 2)
+         (rw2 205.0 3)
+         (rw3 260.0 4)
+         (rw4 320.0 5)
+         (rw5 385.0 5)
+         (rw6 450.0 5)))
+     (for ([rw (in-list rwaves)])
+       (when (fire-once? sst (first rw) sec (second rw))
+         (for ([i (in-range (third rw))])
+           (spawn-unit! w 2 'reaper (+ 38.0 (* 0.9 i)) 49.0
+                        #:order-ab 23 #:order-tx 36.5 #:order-ty 35.5))))
+     ;; Active Reaper cliff-jump kiting AI: when wounded (< 55% HP), jump back down the cliff
+     ;; to (39.0, 51.0) to regenerate; when healthy (>= 85% HP), jump up cliff into Main!
+     (for ([u (in-list (canary-world-units w))]
+           #:when (and (= (canary-unit-owner u) 2)
+                       (> (canary-unit-hp u) 0.0)
+                       (eq? (canary-unit-type u) 'reaper)))
+       (define hpf (/ (canary-unit-hp u) (max 1.0 (canary-unit-max-hp u))))
+       (cond
+         [(< hpf 0.55)
+          (set-canary-unit-order-ab-id! u 16)
+          (set-canary-unit-order-tx! u 39.0)
+          (set-canary-unit-order-ty! u 51.0)]
+         [(>= hpf 0.85)
+          (set-canary-unit-order-ab-id! u 23)
+          (set-canary-unit-order-tx! u 36.5)
+          (set-canary-unit-order-ty! u 35.5)]))]
+
+    [else (void)]))
+
+;; =============================================================================
+;; 10. Closed-Loop Step & Subrun Runner
+;; =============================================================================
+
+(define (record-step-metrics! w step-res)
+  (define frame (canary-world-frame w))
+  (define sec (/ (exact->inexact frame) SC2-FASTER-FPS))
+  (define tel (hash-ref step-res 'telemetry (hasheq)))
+  (define rush-p (exact->inexact (hash-ref tel 'rush-posterior 0.0)))
+  (when (> rush-p (canary-world-owm-rush-peak w))
+    (set-canary-world-owm-rush-peak! w rush-p))
+
+  (define w-tgt (hash-ref tel 'target-workers 0))
+  (when (and (>= sec 240.0) (> w-tgt 0) (<= w-tgt 16))
+    (set-canary-world-w16-freeze-frames-post4m!
+     w (+ (canary-world-w16-freeze-frames-post4m w) 1)))
+
+  (define-values (sup-used _sup-cap) (recompute-ally-supply w))
+  (when (< sup-used 185)
+    (define m (canary-world-minerals w))
+    (when (> m (canary-world-peak-unspent-min-sub185 w))
+      (set-canary-world-peak-unspent-min-sub185! w m))
+    (set-canary-world-sum-unspent-min-sub185!
+     w (+ (canary-world-sum-unspent-min-sub185 w) (exact->inexact m)))
+    (set-canary-world-samples-sub185! w (add1 (canary-world-samples-sub185 w))))
+
+  (define live-workers
+    (count (lambda (u)
+             (and (= (canary-unit-owner u) 1)
+                  (> (canary-unit-hp u) 0.0)
+                  (memq (canary-unit-type u) '(scv probe drone))))
+           (canary-world-units w)))
+  (define live-combat
+    (count (lambda (u)
+             (and (= (canary-unit-owner u) 1)
+                  (> (canary-unit-hp u) 0.0)
+                  (not (canary-unit-in-bunker-tag u))
+                  (not (memq (canary-unit-type u)
+                             '(scv probe drone mule larva egg overlord overlord-transport
+                                   overseer observer medivac warp-prism warp-prism-phasing
+                                   raven queen high-templar sentry oracle infestor viper)))))
+           (canary-world-units w)))
+  (when (> live-combat (canary-world-peak-combat-cnt w))
+    (set-canary-world-peak-combat-cnt! w live-combat))
+  (set-canary-world-combat-tl-rev!
+   w (cons (cons frame live-combat) (canary-world-combat-tl-rev w)))
+
+  (define sst (canary-world-script-state w))
+  (when (and (>= sec 360.0) (not (hash-ref sst 'sampled-6m00 #f)))
+    (hash-set! sst 'sampled-6m00 #t)
+    (set-canary-world-workers-at-6m00! w live-workers))
+  (when (and (>= sec 405.0) (not (hash-ref sst 'sampled-6m45 #f)))
+    (hash-set! sst 'sampled-6m45 #t)
+    (set-canary-world-workers-at-6m45! w live-workers)
+    (define q-cnt
+      (max (hash-ref (canary-world-produced-counts w) 'queen 0)
+           (count (lambda (u) (and (= (canary-unit-owner u) 1) (> (canary-unit-hp u) 0.0) (eq? (canary-unit-type u) 'queen)))
+                  (canary-world-units w))))
+    (define sp-cnt
+      (count (lambda (b) (and (= (canary-bldg-owner b) 1) (> (canary-bldg-hp b) 0.0) (eq? (canary-bldg-type b) 'spore-crawler)))
+             (canary-world-buildings w)))
+    (set-canary-world-queens-by-6m45! w (max (canary-world-queens-by-6m45 w) q-cnt))
+    (set-canary-world-spores-by-6m45! w (max (canary-world-spores-by-6m45 w) sp-cnt)))
+  (when (and (>= sec 450.0) (not (hash-ref sst 'sampled-7m30 #f)))
+    (hash-set! sst 'sampled-7m30 #t)
+    (set-canary-world-workers-at-7m30! w live-workers)
+    (set-canary-world-worker-target-at-7m30! w w-tgt))
+  (when (<= sec 660.0)
+    (define upgs (canary-world-researched-upgrades w))
+    (define has-w2?
+      (or (memq 'zerg-melee-weapons-2 upgs)
+          (memq 'zerg-missile-weapons-2 upgs)))
+    (define has-a2? (memq 'zerg-ground-armor-2 upgs))
+    (when (and has-w2? has-a2?)
+      (set-canary-world-upg-22-by-11m?! w #t))))
+
+(define (world-has-active-combat-proximity? w)
+  (define enemies
+    (filter (lambda (u) (and (= (canary-unit-owner u) 2) (> (canary-unit-hp u) 0.0)))
+            (canary-world-units w)))
+  (and (pair? enemies)
+       (or (for*/or ([eu (in-list enemies)]
+                     [au (in-list (canary-world-units w))]
+                     #:when (and (= (canary-unit-owner au) 1)
+                                 (> (canary-unit-hp au) 0.0)
+                                 (not (memq (canary-unit-type au) '(larva egg)))))
+             (<= (dist2d (canary-unit-x eu) (canary-unit-y eu)
+                         (canary-unit-x au) (canary-unit-y au))
+                 18.0))
+           (for*/or ([eu (in-list enemies)]
+                     [ab (in-list (canary-world-buildings w))]
+                     #:when (and (= (canary-bldg-owner ab) 1) (> (canary-bldg-hp ab) 0.0)))
+             (<= (dist2d (canary-unit-x eu) (canary-unit-y eu)
+                         (canary-bldg-x ab) (canary-bldg-y ab))
+                 18.0)))))
+
+(define (step-canary-world! w [dt-frames CANARY-DEFAULT-DT-FRAMES]
+                            #:adaptive? [adaptive? #f])
+  (step-scenario-opponent! w)
+  (define obs (build-canary-obs-hash w))
+  (define step-res
+    (parameterize ([current-error-port (open-output-nowhere)])
+      (step-live-bot-runtime! (canary-world-runtime w) obs)))
+  (define fp-res (hash-ref step-res 'fairplay-step-result #f))
+  (define bot-acts
+    (append (hash-ref step-res 'actions '())
+            (hash-ref step-res 'mirror-actions '())))
+
+  (canary-verify-wire-step! w fp-res bot-acts)
+  (execute-wire-commands! w fp-res)
+  (record-step-metrics! w step-res)
+  (define eff-dt
+    (cond
+      [(not adaptive?) dt-frames]
+      [(and fp-res (fairplay-camera-move? (fairplay-step-result-wire-camera-action fp-res)))
+       (min 4 dt-frames)]
+      [(> (length (canary-world-buildings w)) 28)
+       (* 4 dt-frames)]
+      [(world-has-active-combat-proximity? w)
+       (exact-round (* 1.5 dt-frames))]
+      [else
+       (* 2 dt-frames)]))
+  (advance-world-physics! w eff-dt)
+  (define alive-ally-set
+    (SetUnion
+     (for/seteqv ([u (in-list (canary-world-units w))] #:when (and (= (canary-unit-owner u) 1) (> (canary-unit-hp u) 0.0)))
+       (canary-unit-tag u))
+     (for/seteqv ([b (in-list (canary-world-buildings w))] #:when (and (= (canary-bldg-owner b) 1) (> (canary-bldg-hp b) 0.0)))
+       (canary-bldg-tag b))))
+  (prune-dead-wire-cgs! w alive-ally-set)
+  step-res)
+
+(define (SetUnion a b)
+  (set-union a b))
+
+(define (round2 x)
+  (/ (round (* 100.0 (exact->inexact x))) 100.0))
+
+(define (run-canary-subrun scenario-id subrun-id race enemy-race horizon-sec
+                           #:dt-frames [dt-frames CANARY-DEFAULT-DT-FRAMES])
+  (random-seed 202633)
+  (define t0 (current-inexact-monotonic-milliseconds))
+  (define w (make-canary-world scenario-id subrun-id race enemy-race))
+  (define horizon-frames (SC2-SECONDS->FRAMES horizon-sec))
+  (let loop ()
+    (when (< (canary-world-frame w) horizon-frames)
+      (step-canary-world! w dt-frames #:adaptive? #t)
+      (loop)))
+
+  ;; Run trace fairplay audit (`tools/audit-human-fairplay.rkt`)
+  (define trace-evs
+    (controller-step-results->trace-events
+     (reverse (canary-world-trace-step-results w))
+     #:initial-cam-xy '(32.5 . 32.5)))
+  (define fp-audit
+    (audit-event-trace-fairplay
+     trace-evs
+     (canary-world-frame w)
+     #:initial-cam-xy '(32.5 . 32.5)
+     #:worker-tags (canary-world-worker-tags-seen w)
+     #:non-combat-tags (canary-world-non-combat-tags-seen w)
+     #:mineral-tags (canary-world-mineral-tags-set w)
+     #:player-th-coords (canary-world-own-th-coords-seen w)
+     #:enemy-th-coords (canary-world-enemy-th-coords-seen w)
+     #:combat-army-count (canary-world-peak-combat-cnt w)
+     #:combat-count-timeline (reverse (canary-world-combat-tl-rev w))
+     #:min-fixation-dt 4
+     #:strict-bot? #t))
+  (define fp-metrics (hash-ref fp-audit 'metrics (hasheq)))
+
+  ;; Summarize end-of-run structures, upgrades, units & checks
+  (define ally-bldgs
+    (filter (lambda (b) (and (= (canary-bldg-owner b) 1) (> (canary-bldg-hp b) 0.0)))
+            (canary-world-buildings w)))
+  (define bldg-counts (make-hasheq))
+  (for ([b (in-list ally-bldgs)] #:when (>= (canary-bldg-build-progress b) 1.0))
+    (hash-update! bldg-counts (canary-bldg-type b) add1 0))
+
+  (define outer-static-gt44
+    (count (lambda (b)
+             (and (>= (canary-bldg-build-progress b) 1.0)
+                  (memq (canary-bldg-type b)
+                        '(photon-cannon shield-battery bunker missile-turret
+                                        planetary-fortress spine-crawler spore-crawler))
+                  (> (dist2d (canary-bldg-x b) (canary-bldg-y b) 32.5 32.5) 44.0)))
+           ally-bldgs))
+
+  (define main-th-alive?
+    (for/or ([b (in-list ally-bldgs)])
+      (and (memq (canary-bldg-type b)
+                 '(hatchery lair hive command-center orbital-command planetary-fortress nexus))
+           (<= (dist2d (canary-bldg-x b) (canary-bldg-y b) 32.5 32.5) 10.0))))
+
+  (define final-workers
+    (count (lambda (u)
+             (and (= (canary-unit-owner u) 1)
+                  (> (canary-unit-hp u) 0.0)
+                  (memq (canary-unit-type u) '(scv probe drone))))
+           (canary-world-units w)))
+
+  (define prod (canary-world-produced-counts w))
+  (define upgs (canary-world-researched-upgrades w))
+  (define-values (sup-used sup-cap) (recompute-ally-supply w))
+  (define mean-float-sub185
+    (if (> (canary-world-samples-sub185 w) 0)
+        (round2 (/ (canary-world-sum-unspent-min-sub185 w)
+                   (exact->inexact (canary-world-samples-sub185 w))))
+        0.0))
+  (define drip-ratio
+    (if (> (canary-world-total-combat-deaths w) 0)
+        (round2 (/ (exact->inexact (canary-world-drip-feed-deaths w))
+                   (exact->inexact (canary-world-total-combat-deaths w))))
+        0.0))
+  (define q-produced (max 1 (hash-ref prod 'queen 0)))
+  (define creep-child-per-queen
+    (round2 (/ (exact->inexact (canary-world-child-tumors-spread w))
+               (exact->inexact q-produced))))
+  (define creep-child-per-root
+    (round2 (/ (exact->inexact (canary-world-child-tumors-spread w))
+               (exact->inexact (max 1 (canary-world-queen-tumors-spawned w))))))
+
+  (define peak-60s-apm (hash-ref fp-metrics 'peak_60s_apm 0.0))
+  (define peak-60s-spm (hash-ref fp-metrics 'peak_60s_spm 0.0))
+  (define strict-wire-fp-ok?
+    (and (hash-ref fp-audit 'pass #f)
+         (= (canary-world-fixation-4f-violations w) 0)
+         (= (canary-world-offscreen-28x22-violations w) 0)
+         (= (canary-world-offscreen-missing-ctrl-cg w) 0)
+         (<= peak-60s-apm 380.0)
+         (<= peak-60s-spm 42.0)))
+
+  (define elapsed-ms (round2 (- (current-inexact-monotonic-milliseconds) t0)))
+  (hasheq
+   'scenario_id (symbol->string scenario-id)
+   'subrun_id (symbol->string subrun-id)
+   'race (symbol->string race)
+   'enemy_race (symbol->string enemy-race)
+   'frames_simulated (canary-world-frame w)
+   'minutes_simulated (round2 (/ (exact->inexact (canary-world-frame w)) 1344.0))
+   'elapsed_ms elapsed-ms
+   'final_minerals (canary-world-minerals w)
+   'final_gas (canary-world-gas w)
+   'final_supply_used sup-used
+   'final_supply_cap sup-cap
+   'final_workers final-workers
+   'main_th_alive main-th-alive?
+   'researched_upgrades (map symbol->string (reverse upgs))
+   'ready_buildings (for/hasheq ([(k v) (in-hash bldg-counts)]) (values k v))
+   'produced_units (for/hasheq ([(k v) (in-hash prod)]) (values k v))
+   'banelings_morphed (canary-world-banelings-morphed w)
+   'queen_tumors_spawned (canary-world-queen-tumors-spawned w)
+   'child_tumors_spread (canary-world-child-tumors-spread w)
+   'creep_child_per_queen creep-child-per-queen
+   'creep_child_per_root_tumor creep-child-per-root
+   'peak_unspent_min_sub185 (canary-world-peak-unspent-min-sub185 w)
+   'mean_unspent_min_sub185 mean-float-sub185
+   'upg_22_by_11m (canary-world-upg-22-by-11m? w)
+   'outer_static_gt_44t outer-static-gt44
+   'offscreen_completed_robo_sg (set-count (canary-world-offscreen-completed-robo-sg-tags w))
+   'wire_cg5_bound_robo_sg (set-count (canary-world-wire-cg5-bound-robo-sg-tags w))
+   'ctrl_cg_bound_robo_sg (set-count (canary-world-ctrl-cg-bound-robo-sg-tags w))
+   'factory_techlab_hellion_blocks (canary-world-factory-techlab-hellion-blocks w)
+   'peak_bunker_repair_scvs (canary-world-peak-bunker-repair-scvs w)
+   'proactive_bunker_repair_scvs (canary-world-proactive-bunker-repair-scvs w)
+   'total_combat_deaths (canary-world-total-combat-deaths w)
+   'drip_feed_deaths (canary-world-drip-feed-deaths w)
+   'drip_feed_deaths_ratio drip-ratio
+   'cliff_chase_ling_deaths (canary-world-cliff-chase-ling-deaths w)
+   'owm_rush_peak (round2 (canary-world-owm-rush-peak w))
+   'w16_freeze_frames_post4m (canary-world-w16-freeze-frames-post4m w)
+   'workers_at_6m00 (canary-world-workers-at-6m00 w)
+   'workers_at_6m45 (canary-world-workers-at-6m45 w)
+   'workers_at_7m30 (canary-world-workers-at-7m30 w)
+   'worker_target_at_7m30 (canary-world-worker-target-at-7m30 w)
+   'queens_by_6m45 (canary-world-queens-by-6m45 w)
+   'spores_by_6m45 (canary-world-spores-by-6m45 w)
+   'fairplay
+   (hasheq 'strict_wire_pass strict-wire-fp-ok?
+           'trace_audit_pass (hash-ref fp-audit 'pass #f)
+           'wire_cg_cmds_emitted (canary-world-wire-cg-cmds-emitted w)
+           'fixation_4f_violations (canary-world-fixation-4f-violations w)
+           'offscreen_24x16_violations (canary-world-offscreen-24x16-violations w)
+           'offscreen_28x22_violations (canary-world-offscreen-28x22-violations w)
+           'offscreen_missing_wire_cg (canary-world-offscreen-missing-wire-cg w)
+           'offscreen_missing_ctrl_cg (canary-world-offscreen-missing-ctrl-cg w)
+           'mean_apm (hash-ref fp-metrics 'mean_apm 0.0)
+           'peak_60s_apm peak-60s-apm
+           'mean_spm (hash-ref fp-metrics 'mean_spm 0.0)
+           'peak_60s_spm peak-60s-spm
+           'avg_combat_batch_tags (hash-ref fp-metrics 'avg_combat_batch_tags 0.0))))
+
+;; =============================================================================
+;; 11. Scenario Check Evaluator & Parallel Place Runner
+;; =============================================================================
+
+(define (scenario-subrun-specs scenario-id)
+  (case scenario-id
+    [(zvt_210_marine_33_bane_lurker)
+     (list (list scenario-id 'zerg_vs_33_marine 'Zerg 'Terran 810.0))]
+    [(pvp_26_tempest_and_offscreen_robo)
+     (list (list scenario-id 'protoss_vs_26_tempest 'Protoss 'Protoss 810.0))]
+    [(tvt_8base_siege_tank_line)
+     (list (list scenario-id 'terran_vs_siege_line 'Terran 'Terran 810.0))]
+    [(pvt_proxy_concussive_marauder)
+     (list (list scenario-id 'protoss_vs_proxy_marauder 'Protoss 'Terran 720.0)
+           (list scenario-id 'terran_vs_proxy_marauder 'Terran 'Terran 720.0))]
+    [(zvp_early_voidray_to_tempest)
+     (list (list scenario-id 'zerg_vs_voidray_tempest 'Zerg 'Protoss 780.0))]
+    [(all_mass_reaper_cliff_harass)
+     (list (list scenario-id 'terran_vs_24_reaper 'Terran 'Terran 720.0)
+           (list scenario-id 'protoss_vs_24_reaper 'Protoss 'Terran 720.0)
+           (list scenario-id 'zerg_vs_24_reaper 'Zerg 'Terran 720.0))]
+    [else (error 'scenario-subrun-specs "Unknown scenario: ~a" scenario-id)]))
+
+(define (hget h k [def 0])
+  (cond
+    [(not (hash? h)) def]
+    [(hash-has-key? h k) (hash-ref h k)]
+    [(and (symbol? k) (hash-has-key? h (symbol->string k)))
+     (hash-ref h (symbol->string k))]
+    [(and (string? k) (hash-has-key? h (string->symbol k)))
+     (hash-ref h (string->symbol k))]
+    [else def]))
+
+(define (evaluate-scenario-checks scenario-id subruns)
+  (define checks '())
+  (define (chk! name ok? detail)
+    (set! checks (cons (hasheq 'check (symbol->string name)
+                               'passed (and ok? #t)
+                               'detail detail)
+                       checks)))
+
+  ;; Universal fair-play wire check across subruns
+  (for ([sr (in-list subruns)])
+    (define fp (hget sr 'fairplay (hasheq)))
+    (define sname (hget sr 'subrun_id "subrun"))
+    (chk! (string->symbol (format "~a_wire_fairplay" sname))
+          (hget fp 'strict_wire_pass #f)
+          (format "missing_cg=~a offscreen_28x22=~a fix4f=~a apm60=~a spm60=~a"
+                  (hget fp 'offscreen_missing_ctrl_cg 0)
+                  (hget fp 'offscreen_28x22_violations 0)
+                  (hget fp 'fixation_4f_violations 0)
+                  (hget fp 'peak_60s_apm 0.0)
+                  (hget fp 'peak_60s_spm 0.0))))
+
+  (case scenario-id
+    [(zvt_210_marine_33_bane_lurker)
+     (define sr (first subruns))
+     (define rb (hget sr 'ready_buildings (hasheq)))
+     (define banes (hget sr 'banelings_morphed 0))
+     (define upg22? (hget sr 'upg_22_by_11m #f))
+     (define hive? (> (hget rb 'hive 0) 0))
+     (define cpq (hget sr 'creep_child_per_queen 0.0))
+     (define pk-float (hget sr 'peak_unspent_min_sub185 0))
+     (chk! 'banelings_morphed_ge_12 (>= banes 12) (format "banelings_morphed=~a" banes))
+     (chk! 'plus_2_2_by_11m upg22? (format "upg_22_by_11m=~a upgs=~a" upg22? (hget sr 'researched_upgrades '())))
+     (chk! 'hive_unlocked hive? (format "ready_hive=~a" (hget rb 'hive 0)))
+     (chk! 'creep_child_per_queen_ge_1_4 (>= cpq 1.4)
+           (format "creep_child_per_queen=~a (child=~a root=~a)"
+                   cpq (hget sr 'child_tumors_spread 0) (hget sr 'queen_tumors_spawned 0)))
+     (chk! 'unspent_float_lt_1200_sub185 (< pk-float 1200)
+           (format "peak_unspent_min_sub185=~a mean=~a" pk-float (hget sr 'mean_unspent_min_sub185 0.0)))]
+
+    [(pvp_26_tempest_and_offscreen_robo)
+     (define sr (first subruns))
+     (define prod (hget sr 'produced_units (hasheq)))
+     (define upgs (hget sr 'researched_upgrades '()))
+     (define robo-sg-units
+       (+ (hget prod 'void-ray 0) (hget prod 'tempest 0)
+          (hget prod 'phoenix 0) (hget prod 'oracle 0) (hget prod 'carrier 0)
+          (hget prod 'immortal 0) (hget prod 'colossus 0) (hget prod 'disruptor 0)
+          (hget prod 'warp-prism 0) (hget prod 'observer 0)))
+     (define has-w2?
+       (or (member "protoss-ground-weapons-2" upgs)
+           (member "protoss-air-weapons-2" upgs)))
+     (define out-st (hget sr 'outer_static_gt_44t 0))
+     (define rb (hget sr 'ready_buildings (hasheq)))
+     (define off-cnt (hget sr 'offscreen_completed_robo_sg 0))
+     (define cg57-b (hget sr 'wire_cg5_bound_robo_sg 0))
+     (define ctrl-b (hget sr 'ctrl_cg_bound_robo_sg 0))
+     (define ready-robo-sg (+ (hget rb 'robotics-facility 0) (hget rb 'stargate 0)))
+     (chk! 'offscreen_robo_stargate_bound_cg5
+           (if (> off-cnt 0) (>= cg57-b off-cnt) (> ready-robo-sg 0))
+           (format "offscreen_completed=~a cg57_bound=~a ctrl_cg_bound=~a ready_robo_sg=~a"
+                   off-cnt cg57-b ctrl-b ready-robo-sg))
+     (chk! 'robo_stargate_units_ge_4 (>= robo-sg-units 4)
+           (format "robo_stargate_units=~a (vr=~a temp=~a imm=~a)"
+                   robo-sg-units (hget prod 'void-ray 0) (hget prod 'tempest 0) (hget prod 'immortal 0)))
+     (chk! 'plus_2_weapons has-w2? (format "upgs=~a" upgs))
+     (chk! 'outer_static_gt_44t_ge_2 (>= out-st 2) (format "outer_static_gt_44t=~a" out-st))]
+
+    [(tvt_8base_siege_tank_line)
+     (define sr (first subruns))
+     (define rb (hget sr 'ready_buildings (hasheq)))
+     (define prod (hget sr 'produced_units (hasheq)))
+     (define fac-tot (+ (hget rb 'barracks 0) (hget rb 'factory 0) (hget rb 'starport 0)))
+     (define mar (hget prod 'marauder 0))
+     (define libs (hget prod 'liberator 0))
+     (define viks (+ (hget prod 'viking-fighter 0) (hget prod 'viking 0)))
+     (define tanks (hget prod 'siege-tank 0))
+     (define df-ratio (hget sr 'drip_feed_deaths_ratio 0.0))
+     (chk! 'prod_facilities_ge_10 (>= fac-tot 10)
+           (format "rax+fac+sp=~a (rax=~a fac=~a sp=~a)"
+                   fac-tot (hget rb 'barracks 0) (hget rb 'factory 0) (hget rb 'starport 0)))
+     (chk! 'marauders_ge_8 (>= mar 8) (format "marauders=~a" mar))
+     (chk! 'combined_arms_lib_vik_tank (and (>= libs 1) (>= viks 1) (>= tanks 2))
+           (format "lib=~a vik=~a tank=~a" libs viks tanks))
+     (chk! 'drip_feed_deaths_ratio_lt_0_35 (< df-ratio 0.35)
+           (format "drip_ratio=~a (~a/~a)"
+                   df-ratio (hget sr 'drip_feed_deaths 0) (hget sr 'total_combat_deaths 0)))]
+
+    [(pvt_proxy_concussive_marauder)
+     (define sr-p (first subruns))
+     (define sr-t (second subruns))
+     (define prod-p (hget sr-p 'produced_units (hasheq)))
+     (define rb-p (hget sr-p 'ready_buildings (hasheq)))
+     (define rb-t (hget sr-t 'ready_buildings (hasheq)))
+     (define st+imm (+ (hget prod-p 'stalker 0) (hget prod-p 'immortal 0)))
+     (define zlts (hget prod-p 'zealot 0))
+     (define batts (hget rb-p 'shield-battery 0))
+     (define pk-rep (hget sr-t 'peak_bunker_repair_scvs 0))
+     (define pro-rep (hget sr-t 'proactive_bunker_repair_scvs 0))
+     (chk! 'protoss_stalker_immortal_and_battery
+           (and (>= st+imm 4) (>= st+imm zlts) (>= batts 1))
+           (format "stalker+immortal=~a zealot=~a battery=~a" st+imm zlts batts))
+     (chk! 'protoss_holds_base
+           (and (hget sr-p 'main_th_alive #f) (>= (hget sr-p 'workers_at_6m00 0) 16))
+           (format "main_alive=~a workers@6m=~a" (hget sr-p 'main_th_alive #f) (hget sr-p 'workers_at_6m00 0)))
+     (chk! 'terran_proactive_bunker_repair_ge_4_scvs
+           (and (>= pk-rep 4) (>= pro-rep 4))
+           (format "peak_repair_scvs=~a proactive_repair_scvs=~a bunkers=~a"
+                   pk-rep pro-rep (hget rb-t 'bunker 0)))
+     (chk! 'terran_holds_base
+           (and (hget sr-t 'main_th_alive #f) (>= (hget sr-t 'workers_at_6m00 0) 16))
+           (format "main_alive=~a workers@6m=~a" (hget sr-t 'main_th_alive #f) (hget sr-t 'workers_at_6m00 0)))]
+
+    [(zvp_early_voidray_to_tempest)
+     (define sr (first subruns))
+     (define rb (hget sr 'ready_buildings (hasheq)))
+     (define prod (hget sr 'produced_units (hasheq)))
+     (define q645 (hget sr 'queens_by_6m45 0))
+     (define sp645 (hget sr 'spores_by_6m45 0))
+     (define spire? (> (+ (hget rb 'spire 0) (hget rb 'greater-spire 0)) 0))
+     (define corr (hget prod 'corruptor 0))
+     (chk! 'queens_ge_6_by_6m45 (>= q645 6) (format "queens@6:45=~a" q645))
+     (chk! 'spore_crawler_by_6m45 (>= sp645 1) (format "spores@6:45=~a" sp645))
+     (chk! 'spire_unlocked spire? (format "spire=~a greater_spire=~a" (hget rb 'spire 0) (hget rb 'greater-spire 0)))
+     (chk! 'corruptors_ge_8 (>= corr 8)
+           (format "corruptors=~a hydralisks=~a" corr (hget prod 'hydralisk 0)))]
+
+    [(all_mass_reaper_cliff_harass)
+     (define sr-t (first subruns))
+     (define sr-p (second subruns))
+     (define sr-z (third subruns))
+     (define min-rush
+       (min (hget sr-t 'owm_rush_peak 0.0)
+            (hget sr-p 'owm_rush_peak 0.0)
+            (hget sr-z 'owm_rush_peak 0.0)))
+     (define prod-t (hget sr-t 'produced_units (hasheq)))
+     (define hm-t (+ (hget prod-t 'hellion 0) (hget prod-t 'marauder 0)))
+     (define ftl-blk (hget sr-t 'factory_techlab_hellion_blocks 0))
+     (define p-w730 (hget sr-p 'workers_at_7m30 0))
+     (define p-wtgt (hget sr-p 'worker_target_at_7m30 0))
+     (define p-frz (hget sr-p 'w16_freeze_frames_post4m 0))
+     (define z-w730 (hget sr-z 'workers_at_7m30 0))
+     (define z-chase (hget sr-z 'cliff_chase_ling_deaths 0))
+     (chk! 'owm_rush_ge_0_78 (>= min-rush 0.78)
+           (format "rush_peaks=(T:~a P:~a Z:~a)"
+                   (hget sr-t 'owm_rush_peak 0.0)
+                   (hget sr-p 'owm_rush_peak 0.0)
+                   (hget sr-z 'owm_rush_peak 0.0)))
+     (chk! 'terran_hellion_marauder_zero_ftl_block
+           (and (>= hm-t 4) (= ftl-blk 0))
+           (format "hellion=~a marauder=~a ftl_blocks=~a"
+                   (hget prod-t 'hellion 0) (hget prod-t 'marauder 0) ftl-blk))
+     (chk! 'protoss_holds_probes_w_target_ge_36
+           (and (>= p-w730 28) (>= p-wtgt 36) (= p-frz 0))
+           (format "probes@7:30=~a W*@7:30=~a w16_freeze_steps=~a" p-w730 p-wtgt p-frz))
+     (chk! 'zerg_holds_minerals_no_cliff_ling_feed
+           (and (>= z-w730 28) (<= z-chase 12))
+           (format "drones@7:30=~a cliff_chase_ling_deaths=~a" z-w730 z-chase))])
+
+  (define ordered (reverse checks))
+  (define passed? (andmap (lambda (c) (hget c 'passed #f)) ordered))
+  (hasheq 'scenario_id (symbol->string scenario-id)
+          'passed passed?
+          'checks_total (length ordered)
+          'checks_passed (count (lambda (c) (hget c 'passed #f)) ordered)
+          'checks ordered
+          'subruns subruns))
+
+(define (run-canary-scenario scenario-id #:dt-frames [dt-frames CANARY-DEFAULT-DT-FRAMES])
+  (define specs (scenario-subrun-specs scenario-id))
+  (define subruns
+    (for/list ([sp (in-list specs)])
+      (run-canary-subrun (first sp) (second sp) (third sp) (fourth sp) (fifth sp)
+                         #:dt-frames dt-frames)))
+  (evaluate-scenario-checks scenario-id subruns))
+
+(define CANARY-WORKER-POOL-SIZE 3)
+
+(define (canary-place-worker pch)
+  (let loop ()
+    (define msg (place-channel-get pch))
+    (cond
+      [(eq? msg 'done) (void)]
+      [(eq? msg 'ping)
+       (place-channel-put pch 'pong)
+       (loop)]
+      [else
+       (with-handlers ([exn:fail?
+                        (lambda (e)
+                          (place-channel-put pch (cons 'error (exn-message e))))])
+         (match-define (list scen-id sub-id race erace horizon-sec dt-frames) msg)
+         (define res (run-canary-subrun scen-id sub-id race erace horizon-sec #:dt-frames dt-frames))
+         (place-channel-put pch (jsexpr->string res)))
+       (loop)])))
+
+(define (run-closed-loop-canary-suite
+         #:scenarios [scenarios CANONICAL-CANARY6-SCENARIOS]
+         #:dt-frames [dt-frames CANARY-DEFAULT-DT-FRAMES]
+         #:parallel? [parallel? #t])
+  (define t0 (current-inexact-monotonic-milliseconds))
+  (define all-specs
+    (apply append (map scenario-subrun-specs scenarios)))
+  (define subrun-by-id (make-hasheq))
+  (cond
+    [(and parallel? (place-enabled?) (> (length all-specs) 1))
+     (define n-workers (min CANARY-WORKER-POOL-SIZE (length all-specs)))
+     (define pool
+       (for/list ([_ (in-range n-workers)])
+         (dynamic-place SELF-MODULE-PATH 'canary-place-worker)))
+     ;; Pre-warm every worker place so cold module loading never races placement wall-clock budgets.
+     (for ([p (in-list pool)])
+       (place-channel-put p 'ping))
+     (for ([p (in-list pool)])
+       (place-channel-get p))
+     (define pending all-specs)
+     (define active (make-hasheq))
+     (define (dispatch-next! p)
+       (when (pair? pending)
+         (define sp (car pending))
+         (set! pending (cdr pending))
+         (hash-set! active p (second sp))
+         (place-channel-put p (append sp (list dt-frames)))))
+     (for ([p (in-list pool)])
+       (dispatch-next! p))
+     (let drain ()
+       (when (> (hash-count active) 0)
+         (define done-pr
+           (apply sync
+                  (for/list ([(p sid) (in-hash active)])
+                    (handle-evt p (lambda (raw) (list p sid raw))))))
+         (match-define (list p sid raw) done-pr)
+         (hash-remove! active p)
+         (when (and (pair? raw) (eq? (car raw) 'error))
+           (for ([wp (in-list pool)])
+             (place-channel-put wp 'done))
+           (error 'run-closed-loop-canary-suite "Worker place failed on ~a: ~a" sid (cdr raw)))
+         (hash-set! subrun-by-id sid (string->jsexpr raw))
+         (dispatch-next! p)
+         (drain)))
+     (for ([p (in-list pool)])
+       (place-channel-put p 'done)
+       (place-wait p))]
+    [else
+     (for ([sp (in-list all-specs)])
+       (hash-set! subrun-by-id
+                  (second sp)
+                  (run-canary-subrun (first sp) (second sp) (third sp) (fourth sp) (fifth sp)
+                                     #:dt-frames dt-frames)))])
+
+  (define scen-reports
+    (for/list ([sc (in-list scenarios)])
+      (define specs (scenario-subrun-specs sc))
+      (define srs (for/list ([sp (in-list specs)]) (hash-ref subrun-by-id (second sp))))
+      (evaluate-scenario-checks sc srs)))
+
+  (define elapsed-ms (round2 (- (current-inexact-monotonic-milliseconds) t0)))
+  (define n-pass (count (lambda (r) (hget r 'passed #f)) scen-reports))
+  (define tot-checks (for/sum ([r (in-list scen-reports)]) (hget r 'checks_total 0)))
+  (define pass-checks (for/sum ([r (in-list scen-reports)]) (hget r 'checks_passed 0)))
+  (hasheq 'suite "closed_loop_canary6"
+          'dt_frames dt-frames
+          'elapsed_ms elapsed-ms
+          'scenarios_run (length scen-reports)
+          'scenarios_passed n-pass
+          'scenarios_failed (- (length scen-reports) n-pass)
+          'checks_total tot-checks
+          'checks_passed pass-checks
+          'checks_failed (- tot-checks pass-checks)
+          'passed (= n-pass (length scen-reports))
+          'scenarios scen-reports))
+
+(define (format-canary-suite-report rep)
+  (define out (open-output-string))
+  (fprintf out "=== CLOSED-LOOP CANARY-6 RUNTIME & FAIRPLAY AUDIT (~a ms, dt=~af) ===\n"
+           (hget rep 'elapsed_ms 0.0)
+           (hget rep 'dt_frames CANARY-DEFAULT-DT-FRAMES))
+  (fprintf out "Scenarios Passed: ~a / ~a | Checks Passed: ~a / ~a\n\n"
+           (hget rep 'scenarios_passed 0)
+           (hget rep 'scenarios_run 0)
+           (hget rep 'checks_passed 0)
+           (hget rep 'checks_total 0))
+  (for ([sc (in-list (hget rep 'scenarios '()))])
+    (fprintf out "[~a] ~a (~a/~a checks)\n"
+             (if (hget sc 'passed #f) "PASS" "FAIL")
+             (hget sc 'scenario_id "unknown")
+             (hget sc 'checks_passed 0)
+             (hget sc 'checks_total 0))
+    (for ([c (in-list (hget sc 'checks '()))])
+      (fprintf out "  ~a ~a: ~a\n"
+               (if (hget c 'passed #f) "OK  " "FAIL")
+               (hget c 'check "?")
+               (hget c 'detail ""))))
+  (get-output-string out))
+
+;; =============================================================================
+;; 12. CLI Entrypoint
+;; =============================================================================
+
+(module+ main
+  (define json-out-path #f)
+  (define scenarios-arg #f)
+  (define dt-frames CANARY-DEFAULT-DT-FRAMES)
+  (define parallel? #t)
+  (define strict-exit? #f)
+
+  (command-line
+   #:program "closed-loop-canary-sim"
+   #:once-each
+   [("--json") p "Write structured JSON report to path"
+               (set! json-out-path p)]
+   [("--scenarios") s "Comma-separated scenario IDs"
+                    (set! scenarios-arg s)]
+   [("--dt-frames") df "Simulation step interval in Faster frames (default: 8)"
+                    (set! dt-frames (max 1 (exact-round (or (string->number df) 8))))]
+   [("--sequential") "Run subruns sequentially without racket/place"
+                     (set! parallel? #f)]
+   [("--strict") "Exit with code 1 when any scenario check fails"
+                 (set! strict-exit? #t)])
+
+  (define scen-list
+    (if scenarios-arg
+        (for/list ([tok (in-list (string-split scenarios-arg #rx"[, ]+"))]
+                   #:when (not (string=? (string-trim tok) "")))
+          (string->symbol (string-trim tok)))
+        CANONICAL-CANARY6-SCENARIOS))
+
+  (define rep
+    (run-closed-loop-canary-suite
+     #:scenarios scen-list
+     #:dt-frames dt-frames
+     #:parallel? parallel?))
+
+  (display (format-canary-suite-report rep))
+  (flush-output)
+
+  (when json-out-path
+    (define out-p (string->path json-out-path))
+    (define parent-d (path-only out-p))
+    (when parent-d
+      (make-directory* parent-d))
+    (call-with-output-file out-p
+      (lambda (out)
+        (write-json rep out)
+        (newline out))
+      #:exists 'replace))
+
+  (when (and strict-exit? (not (hget rep 'passed #f)))
+    (exit 1)))

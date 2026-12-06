@@ -197,6 +197,11 @@
              [mhp (flmax 1.0 (to-fl (or (hash-ref u 'max-hp #f) (hash-ref u 'health-max hp)) hp))])
         (fl/ hp mhp))))
 
+(define (uh-progress u)
+  (if (hash? u)
+      (to-fl (or (hash-ref u 'build-progress #f) (hash-ref u 'progress 1.0)) 1.0)
+      1.0))
+
 ;; Normalizes SC2 weapon cooldown to frames (`sc2-observation->runtime-obs-hash` sets `'hull-hp` and stores seconds)
 (define (uh-weapon-cd-frames u)
   (cond
@@ -802,7 +807,7 @@
              (begin (hash-set! seen-onscreen t #t) (cons u acc))
              acc)])))
   ;; Augment onscreen-units with non-inject >= 50e base Queens (or emergency Transfuse Queens) on camera
-  (define onscreen-units
+  (define queen-onscreen-units
     (for/fold ([acc base-onscreen-units]) ([qu (in-list all-fp-queens)])
       (define qid (uh-tag qu))
       (define qen (to-fl (hash-ref qu 'energy 0.0) 0.0))
@@ -829,6 +834,51 @@
                       urgent-transfuse-ally?))
              (begin (hash-set! seen-onscreen qid #t) (cons qu acc))
              acc)])))
+  ;; Include up to 6 healthy (hp >= 25) on-screen mining SCVs when a friendly Bunker, PF, Tank, or Thor is damaged or threatened <=18t
+  (define repair-anchor-xy
+    (let ([ag0 (frame-perception-ally-all-grid fp)]
+          [eg0 (frame-perception-enemy-all-grid fp)])
+      (define av0 (spatial-grid-entries ag0))
+      (for/or ([i (in-range (spatial-grid-count ag0))])
+        (define ae (vector-ref av0 i))
+        (define asym (fp-entry-sym ae))
+        (define au (fp-entry-unit ae))
+        (and (hash? au)
+             (memq asym '(bunker planetary-fortress siege-tank siege-tank-sieged thor thor-ap))
+             (or (not (fp-entry-bldg? ae)) (fl>= (uh-progress au) 0.999))
+             (point-in-budget-viewport? budget (fp-entry-x ae) (fp-entry-y ae))
+             (or (fl< (uh-hp-frac au) 0.999)
+                 (for/or ([ee (in-list (fp-grid-query-radius eg0 (fp-entry-x ae) (fp-entry-y ae) 18.0))]) ; physics: 18.0t threat horizon
+                   (and (not (fp-entry-bldg? ee))
+                        (not (memq (fp-entry-sym ee) '(scv probe drone drone-burrowed overlord observer))))))
+             (cons (fp-entry-x ae) (fp-entry-y ae))))))
+  (define onscreen-units
+    (if (not repair-anchor-xy)
+        queen-onscreen-units
+        (let* ([rax (car repair-anchor-xy)] [ray (cdr repair-anchor-xy)]
+               [sorted-ws
+                (sort (for/fold ([wacc '()]) ([we (in-list (frame-perception-ally-workers fp))])
+                        (define wu (if (fp-entry? we) (fp-entry-unit we) we))
+                        (if (and (hash? wu) (eq? (uh-sym wu) 'scv)) (cons wu wacc) wacc))
+                      <
+                      #:key (lambda (wu) (let-values ([(wx wy) (uh-xy wu rax ray)]) (dist2d wx wy rax ray))))])
+          (for/fold ([acc queen-onscreen-units] [added 0] #:result acc) ([wu (in-list sorted-ws)])
+            (define wid (uh-tag wu))
+            (define-values (wx wy) (uh-xy wu cam-x cam-y))
+            (define constructing?
+              (for/or ([o (in-list (let ([v (hash-ref wu 'orders '())]) (if (list? v) v '())))])
+                (define aid (if (hash? o) (hash-ref o 'ability-id 0) 0))
+                (<= 318 aid 333)))
+            (if (and (< added 6) ; governor-param: up to 6 healthy on-screen mining SCVs
+                     (> wid 0)
+                     (not (hash-has-key? seen-onscreen wid))
+                     (not (hash-has-key? acted-tags wid))
+                     (not constructing?)
+                     (fl>= (to-fl (hash-ref wu 'hp 45.0) 45.0) 25.0) ; physics: >=25 HP healthy SCV floor
+                     (point-in-budget-viewport? budget wx wy))
+                (begin (hash-set! seen-onscreen wid #t)
+                       (values (cons wu acc) (+ added 1)))
+                (values acc added))))))
 
   ;; Global Hotkey Pass 0: Orbital Command Emergency & Endgame Sweep Scanner Sweep (399)
   (when (and (> rem-batches 0) (fairplay-tactical-budget-camera-fixated? budget))
@@ -1172,6 +1222,7 @@
          (define hh (flmax 4.0 (fl- (fl* 0.5 (fairplay-tactical-budget-viewport-h budget)) 2.0))) ; physics: 2.0t viewport edge margin
          (values (flmax (fl- cam-x hw) (flmin (fl+ cam-x hw) x))
                  (flmax (fl- cam-y hh) (flmin (fl+ cam-y hh) y))))
+       ;; Pass A0b-1: Urgent Ramp Raise & 22t/14t Bunker Garrison (before non-urgent depot lower / tumor / chrono)
        (for ([b (in-list ally-bldgs)] #:when (and (> rem-batches 0) (hash? b)))
          (define bid (uh-tag b))
          (define bsym (uh-sym b))
@@ -1190,28 +1241,51 @@
                (tactical-command-batch sid 'viewport-type-click #t
                                        'batch-ability-no-target 'morph-supply-depot-raise
                                        (list bid) 0 #f #f #f))]
-             [(and (eq? bsym 'supply-depot)
-                   (not gnd-e-near?)
-                   (> (- frame (hash-ref mode-ht-bldg (cons bid 'depot-mode) -9999)) 24)) ; pro-data: 24f depot toggle debounce
-              (hash-set! mode-ht-bldg (cons bid 'depot-mode) frame)
-              (emit-batch!
-               (tactical-command-batch sid 'viewport-type-click #t
-                                       'batch-ability-no-target 'morph-supply-depot-lower
-                                       (list bid) 0 #f #f #f))]
              [(and (eq? bsym 'bunker)
+                   (fl>= (uh-progress b) 0.999)
                    (< (to-fl (hash-ref b 'cargo-space-taken 0) 0.0) 4.0) ; physics: SC2 Bunker 4-cargo capacity
-                   (fl<= (nearest-enemy-dist-to bx by) 13.5)) ; physics: 13.5t bunker garrison threat radius
-              (define near-bio
-                (for/or ([u (in-list onscreen-units)])
-                  (and (not (hash-has-key? acted-tags (uh-tag u)))
-                       (memq (uh-sym u) '(marine marauder))
-                       (let-values ([(ux uy) (uh-xy u bx by)])
-                         (and (fl<= (dist2d ux uy bx by) 6.5) u))))) ; physics: 6.5t immediate bunker load proximity
-              (when near-bio
+                   (fl<= (nearest-enemy-dist-to bx by) 22.0)) ; physics: 22.0t proactive bunker garrison threat radius
+              (define rem-cargo (fl- 4.0 (to-fl (hash-ref b 'cargo-space-taken 0) 0.0)))
+              (define bio-cands
+                (sort (filter (lambda (u)
+                                (define utag (uh-tag u))
+                                (define usym (uh-sym u))
+                                (define ucargo (if (eq? usym 'marauder) 2.0 1.0)) ; physics: Marauder 2 cargo, Marine 1 cargo
+                                (and (not (hash-has-key? acted-tags utag))
+                                     (memq usym '(marine marauder))
+                                     (fl<= ucargo rem-cargo)
+                                     (let-values ([(ux uy) (uh-xy u bx by)])
+                                       (fl<= (dist2d ux uy bx by) 14.0)))) ; physics: 14.0t bunker garrison pull radius
+                              onscreen-units)
+                      <
+                      #:key (lambda (u) (let-values ([(ux uy) (uh-xy u bx by)]) (dist2d ux uy bx by)))))
+              (when (pair? bio-cands)
+                (define near-bio (car bio-cands))
+                (when (emit-batch!
+                       (tactical-command-batch sid 'single-caster #t
+                                               'cast-unit 'bunker-load
+                                               (list bid) (uh-tag near-bio) #f #f #f))
+                  (hash-set! acted-tags (uh-tag near-bio) #t)))]
+             [else (void)])))
+       (define (run-non-urgent-bldg-a0b!)
+         (for ([b (in-list ally-bldgs)] #:when (and (> rem-batches 0) (hash? b)))
+           (define bid (uh-tag b))
+           (define bsym (uh-sym b))
+           (define-values (bx by) (uh-xy b cam-x cam-y))
+           (when (and (> bid 0)
+                      (not (hash-has-key? acted-tags bid))
+                      (point-in-budget-viewport? budget bx by))
+             (define gnd-e-near?
+               (depot-ground-combat-threat-near? fp bx by))
+             (cond
+               [(and (eq? bsym 'supply-depot)
+                     (not gnd-e-near?)
+                     (> (- frame (hash-ref mode-ht-bldg (cons bid 'depot-mode) -9999)) 24)) ; pro-data: 24f depot toggle debounce
+                (hash-set! mode-ht-bldg (cons bid 'depot-mode) frame)
                 (emit-batch!
-                 (tactical-command-batch sid 'single-caster #t
-                                         'cast-unit 'bunker-load
-                                         (list bid) (uh-tag near-bio) #f #f #f)))]
+                 (tactical-command-batch sid 'viewport-type-click #t
+                                         'batch-ability-no-target 'morph-supply-depot-lower
+                                         (list bid) 0 #f #f #f))]
              [(and (eq? bsym 'creep-tumor-burrowed)
                    (not (hash-has-key? mode-ht-bldg (cons bid 'tumor-used)))
                    (> (- frame (hash-ref mode-ht-bldg (cons bid 'tumor-try) -9999)) 45)) ; pro-data: 45f tumor spread retry
@@ -1258,8 +1332,55 @@
                  (tactical-command-batch sid 'single-caster #t
                                          'cast-unit 'chrono-boost
                                          (list bid) (uh-tag active-prod) #f #f #f)))]
-             [else (void)])))
-       ;; On-screen SCV auto-repair of lowest-HP damaged mechanical unit or fortification (PF, Bunker, Tank, Thor, BC)
+             [else (void)]))))
+       (define (enemy-combat-val-within bx0 by0 r0)
+         (for/fold ([cnt 0] [val 0.0])
+                   ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) bx0 by0 r0))])
+           (define esym (fp-entry-sym ee))
+           (if (or (fp-entry-bldg? ee)
+                   (memq esym '(scv probe drone drone-burrowed overlord observer)))
+               (values cnt val)
+               (values (+ cnt 1)
+                       (fl+ val (exact->inexact (+ (sc2-min-cost esym 50) (sc2-gas-cost esym 0))))))))
+       (define (scv-repairing-target? su tid)
+         (or (and (memv (hash-ref su 'order-ability-id 0) '(168 316 3685))
+                  (equal? (hash-ref su 'order-target-id 0) tid))
+             (for/or ([o (in-list (let ([v (hash-ref su 'orders '())]) (if (list? v) v '())))])
+               (and (hash? o)
+                    (memv (hash-ref o 'ability-id 0) '(168 316 3685))
+                    (let ([tt (or (hash-ref o 'target-unit-tag #f)
+                                  (hash-ref o 'target-id #f)
+                                  (hash-ref o 'target-tag 0))])
+                      (and (exact-integer? tt) (= tt tid)))))))
+       (define (scv-walking-to-pt? su px py)
+         (or (and (equal? (hash-ref su 'order-ability-id 0) 16)
+                  (real? (hash-ref su 'order-target-x #f))
+                  (real? (hash-ref su 'order-target-y #f))
+                  (fl<= (dist2d px py (to-fl (hash-ref su 'order-target-x 0.0) 0.0)
+                                      (to-fl (hash-ref su 'order-target-y 0.0) 0.0))
+                        5.5)) ; physics: <=5.5t Bunker pre-stage arrival radius
+             (for/or ([o (in-list (let ([v (hash-ref su 'orders '())]) (if (list? v) v '())))])
+               (and (hash? o)
+                    (equal? (hash-ref o 'ability-id 0) 16)
+                    (real? (hash-ref o 'target-x #f))
+                    (real? (hash-ref o 'target-y #f))
+                    (fl<= (dist2d px py (to-fl (hash-ref o 'target-x 0.0) 0.0)
+                                        (to-fl (hash-ref o 'target-y 0.0) 0.0))
+                          5.5)))))
+       (define (scv-pullable? su sid0)
+         (define ow (and owner-lookup (> sid0 0) (owner-lookup sid0)))
+         (define top-ab (let ([v (hash-ref su 'order-ability-id 0)]) (if (exact-integer? v) v 0)))
+         (and (> sid0 0)
+              (or (not ow) (eq? ow sid))
+              (not (hash-has-key? acted-tags sid0))
+              (not (eq? (hash-ref su 'has-build-order? #f) #t))
+              (not (<= 318 top-ab 333))
+              (not (memv top-ab '(168 316 3685)))
+              (fl>= (to-fl (hash-ref su 'hp 45.0) 45.0) 25.0) ; physics: >=25 HP healthy SCV floor
+              (not (for/or ([o (in-list (let ([v (hash-ref su 'orders '())]) (if (list? v) v '())))])
+                     (define aid (if (hash? o) (hash-ref o 'ability-id 0) 0))
+                     (or (<= 318 aid 333) (memv aid '(168 316 3685)))))))
+       ;; Pass A0b-2: Proactive (<=15.0t Bunker threat) & Reactive SCV auto-repair (20.0t pull radius, 4..5 SCVs)
        (when (> rem-batches 0)
          (define repair-cands
            (append
@@ -1267,11 +1388,27 @@
               (define bsym (uh-sym b))
               (define-values (bx by) (uh-xy b cam-x cam-y))
               (define hpf (uh-hp-frac b))
-              (if (and (memq bsym '(planetary-fortress bunker missile-turret))
-                       (point-in-budget-viewport? budget bx by)
-                       (fl< hpf 0.92)) ; physics: <92% HP damaged fortification
-                  (cons (cons hpf b) acc)
-                  acc))
+              (define in-strict-vp?
+                (and (point-in-budget-viewport? budget bx by)
+                     (fl<= (flabs (fl- bx cam-x)) 11.5) ; physics: strict 24x16 viewport x half-span
+                     (fl<= (flabs (fl- by cam-y)) 7.5))) ; physics: strict 24x16 viewport y half-span
+              (cond
+                [(or (not in-strict-vp?)
+                     (fl< (uh-progress b) 0.999))
+                 acc]
+                [(eq? bsym 'bunker)
+                 (define-values (ec15 _ev15) (enemy-combat-val-within bx by 15.0)) ; physics: 15.0t proactive Bunker repair trigger
+                 (if (or (fl< hpf 0.999) (> ec15 0))
+                     (cons (cons (if (> ec15 0) (fl- hpf 1.0) hpf) b) acc)
+                     acc)]
+                [(eq? bsym 'planetary-fortress)
+                 (define-values (ec15 _ev15) (enemy-combat-val-within bx by 15.0))
+                 (if (or (fl< hpf 0.95) (and (fl< hpf 0.999) (> ec15 0)))
+                     (cons (cons (if (> ec15 0) (fl- hpf 0.5) hpf) b) acc)
+                     acc)]
+                [(and (eq? bsym 'missile-turret) (fl< hpf 0.92)) ; physics: <92% HP damaged turret
+                 (cons (cons hpf b) acc)]
+                [else acc]))
             (for/fold ([acc '()]) ([u (in-list onscreen-units)])
               (define hpf (uh-hp-frac u))
               (if (and (memq (uh-sym u) '(thor thor-ap siege-tank siege-tank-sieged battlecruiser liberator medivac))
@@ -1282,32 +1419,87 @@
            (and (pair? repair-cands)
                 (cdr (argmin car repair-cands))))
          (when repair-target
+           (define rtid (uh-tag repair-target))
+           (define rsym (uh-sym repair-target))
            (define-values (rx ry) (uh-xy repair-target cam-x cam-y))
+           (define pull-r
+             (if (memq rsym '(bunker planetary-fortress)) 20.0 12.0)) ; physics: 20.0t Bunker/PF SCV pull radius
+           (define-values (_ec15 r-ev15) (enemy-combat-val-within rx ry 15.0))
+           (define max-repairers
+             (cond
+               [(eq? rsym 'bunker)
+                (if (fl>= r-ev15 200.0) 5 4)] ; pro-data: 4..5 SCVs (5 when >=200 enemy combat val within 15.0t)
+               [(eq? rsym 'planetary-fortress)
+                (if (fl>= r-ev15 250.0) 5 4)] ; pro-data: 4..5 SCVs on Planetary Fortress
+               [else 3])) ; governor-param: up to 3 SCVs on mobile mech/turret
            (define near-scv-entries
-             (sort (fp-grid-query-radius ally-all-g rx ry 9.5) ; physics: 9.5t local SCV pull-to-repair radius
+             (sort (fp-grid-query-radius ally-all-g rx ry pull-r)
                    <
                    #:key (lambda (ae) (dist2d rx ry (fp-entry-x ae) (fp-entry-y ae)))))
+           (define already-rep
+             (for/sum ([ae (in-list near-scv-entries)])
+               (if (and (eq? (fp-entry-sym ae) 'scv)
+                        (scv-repairing-target? (fp-entry-unit ae) rtid))
+                   1 0)))
+           (define need-rep (max 0 (- max-repairers already-rep)))
            (define repair-scvs
              (for/fold ([acc '()]) ([ae (in-list near-scv-entries)])
                (define su (fp-entry-unit ae))
                (define sid0 (uh-tag su))
-               (if (and (< (length acc) 3) ; governor-param: pull up to 3 nearby SCVs per repair batch
-                        (> sid0 0)
+               (if (and (< (length acc) need-rep)
                         (eq? (fp-entry-sym ae) 'scv)
-                        (not (hash-has-key? acted-tags sid0))
+                        (scv-pullable? su sid0)
+                        (not (scv-repairing-target? su rtid))
                         (let-values ([(sx sy) (uh-xy su rx ry)])
-                          (point-in-budget-viewport? budget sx sy))
-                        ;; Never pull an SCV actively constructing a building!
-                        (not (for/or ([o (in-list (let ([v (hash-ref su 'orders '())]) (if (list? v) v '())))])
-                               (define aid (if (hash? o) (hash-ref o 'ability-id 0) 0))
-                               (<= 318 aid 333))))
+                          (point-in-budget-viewport? budget sx sy)))
                    (cons sid0 acc)
                    acc)))
            (when (pair? repair-scvs)
              (emit-batch!
               (tactical-command-batch sid 'viewport-box #t
                                       'cast-unit 'repair
-                                      (reverse repair-scvs) (uh-tag repair-target) #f #f #f))))
+                                      (reverse repair-scvs) rtid rx ry #f))))
+         ;; Pre-stage Main SCVs via minimap move when an off-screen Bunker/PF <=34t lacks >=4 local SCVs
+         (when (> rem-batches 0)
+           (for ([b (in-list ally-bldgs)] #:when (and (> rem-batches 0) (hash? b)))
+             (define bsym (uh-sym b))
+             (define-values (bx by) (uh-xy b cam-x cam-y))
+             (when (and (memq bsym '(bunker planetary-fortress))
+                        (fl>= (uh-progress b) 0.999)
+                        (fl<= (dist2d cam-x cam-y bx by) 34.0)) ; physics: 34.0t Main-to-Natural SCV pull span
+               (define-values (ec18 ev18) (enemy-combat-val-within bx by 15.0)) ; physics: 15.0t Bunker proactive SCV pull
+               (when (or (fl< (uh-hp-frac b) 0.999) (> ec18 0))
+                 (define req-rep (if (fl>= ev18 125.0) 5 4)) ; pro-data: pull 5 SCVs against Armored/multi-unit pressure
+                 (define btag (uh-tag b))
+                 (define scv34 (fp-grid-query-radius ally-all-g bx by 34.0))
+                 (define ready-or-walking
+                   (for/sum ([ae (in-list scv34)])
+                     (define su (fp-entry-unit ae))
+                     (if (and (eq? (fp-entry-sym ae) 'scv)
+                              (or (and (fl<= (flabs (fl- (fp-entry-x ae) bx)) 8.5) ; physics: <=8.5t guaranteed co-screen x span around Bunker
+                                       (fl<= (flabs (fl- (fp-entry-y ae) by)) 5.5)) ; physics: <=5.5t guaranteed co-screen y span around Bunker
+                                  (scv-repairing-target? su btag)
+                                  (scv-walking-to-pt? su bx by)))
+                         1 0)))
+                 (define need-stage (max 0 (- req-rep ready-or-walking)))
+                 (when (> need-stage 0)
+                   (define stage-scvs
+                     (for/fold ([acc '()]) ([ae (in-list scv34)])
+                       (define su (fp-entry-unit ae))
+                       (define sid0 (uh-tag su))
+                       (if (and (< (length acc) need-stage)
+                                (eq? (fp-entry-sym ae) 'scv)
+                                (scv-pullable? su sid0)
+                                (not (scv-walking-to-pt? su bx by))
+                                (let-values ([(sx sy) (uh-xy su cam-x cam-y)])
+                                  (point-in-budget-viewport? budget sx sy)))
+                           (cons sid0 acc)
+                           acc)))
+                   (when (pair? stage-scvs)
+                     (emit-batch!
+                      (tactical-command-batch sid 'viewport-box #f
+                                              'batch-move 'move
+                                              (reverse stage-scvs) 0 bx by #f))))))))
          ;; Also run any deferred E2 SCV repair directives after high-impact combat casts
          (when (and (> rem-batches 0) (pair? deferred-repair-dirs) deferred-repair-trial)
            (for ([rd (in-list deferred-repair-dirs)] #:when (> rem-batches 0))
@@ -1322,7 +1514,8 @@
                       (tactical-command-batch (owner-sid-for cid) 'single-caster #t
                                               'cast-unit 'repair
                                               (list cid) ttag #f #f #f))
-                 (commit-admitted-spell-directive! claims deferred-repair-trial rd frame))))))))
+                 (commit-admitted-spell-directive! claims deferred-repair-trial rd frame)))))
+         (run-non-urgent-bldg-a0b!))))
 
      ;; A0c-guard: Protect units actively executing a short bypass walk BEFORE combat passes
      (let ([prog-ht (squad-ability-kinematic-progress-ht st)]
@@ -1360,7 +1553,9 @@
          (define hh-kw (flmax 4.0 (fl- (fl* 0.5 (fairplay-tactical-budget-viewport-h budget)) 1.5))) ; physics: 1.5t safe screen margin
          (define stuck-hits '())
          (for ([u (in-list onscreen-units)]
-               #:when (not (hash-has-key? acted-tags (uh-tag u))))
+               #:when (and (not (hash-has-key? acted-tags (uh-tag u)))
+                           (not (and (memq (uh-sym u) '(scv probe drone drone-burrowed))
+                                     (not (and owner-lookup (owner-lookup (uh-tag u))))))))
            (define bp (step-unit-kinematic-watchdog! prog-ht u frame #:fp fp #:oledger oledger))
            (when bp
              (set! stuck-hits (cons (list u (car bp) (cdr bp)) stuck-hits))))

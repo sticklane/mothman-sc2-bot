@@ -565,7 +565,7 @@
   ;; 0. Initialize orthogonal per-step resource & disjoint producer-slot ledger
   (define ledger
     (make-resource-ledger input #:rich-geysers rich-geysers))
-  (define-values (home-val-34 _home-val-18 home-sup-34 real-home-threat?)
+  (define-values (home-val-34 home-val-18 home-sup-34 real-home-threat?)
     (fp-home-threat-values fp))
   (define workers-now
     (+ (macro-step-input-mineral-harvesters input)
@@ -589,13 +589,17 @@
            [(Protoss) (count-equivalent-structures rdy-eng 'nexus)]
            [else      (count-equivalent-structures rdy-eng 'command-center)])))
   ;; Law A (`#5171242` fix): `'T0-survival` combat units only preempt `'T1-core` tech/enabler
-  ;; reservations when home is under immediate threat (`< 3` bases or enemy within `26t` of TH)
-  ;; AND `army_parity < 0.85`!
+  ;; reservations when home is under immediate inner breach (`< 3` bases or enemy within `18t` of TH)
+  ;; AND `army_parity < 0.85`! Outer `26t` siege/air pokes on `>= 3` bases keep T1-core escrow intact.
+  (define inner-th-breach?
+    (and (frame-perception? fp)
+         (or (fp-enemy-near-th-14? fp)
+             (>= home-val-18 150.0)))) ; governor-param: >= 150 inner-18t enemy army value marks real TH breach
   (set-ledger-crisis-preempt?!
    ledger
    (and real-home-threat?
         (or (< r-bases-eng 3) ; pro-data: < 3 bases early/2-base defense allows crisis preemption
-            (and (frame-perception? fp) (fp-enemy-near-th-26? fp)))
+            inner-th-breach?)
         (< ally-val-now (* 0.85 (max 150.0 bel-enemy-val-now))))) ; governor-param: < 0.85 army parity crisis preemption gate
 
   (define-values (bo-world bo-scouts)
@@ -632,8 +636,8 @@
   (define imminent-crisis-outnumbered?
     (and imminent-home-danger-eng?
          (or (eq? posture-now 'defend-worker-rush)
-             (< r-bases-eng 3) ; pro-data: mature >= 3-base economy protects T1-core Spire/Stargate/+2/+3 escrow unless breached <= 26t
-             (and (frame-perception? fp) (fp-enemy-near-th-26? fp)))
+             (< r-bases-eng 3) ; pro-data: mature >= 3-base economy protects T1-core Spire/Stargate/+2/+3 escrow unless inner TH breached
+             inner-th-breach?)
          (or (< ally-val-now (* 0.85 (max 150.0 bel-enemy-val-now))) ; governor-param: < 0.85 value parity
              (< ally-sup-now (* 0.85 (max 4.0 home-sup-34 (worker-expand-plan-army-safety-floor we-plan))))))) ; governor-param: < 0.85 supply parity
   (set-ledger-crisis-preempt?! ledger imminent-crisis-outnumbered?)
@@ -682,8 +686,26 @@
 
   ;; Top off any leftover unspent Zerg Larvae into Drones up to `W*` when not in acute breach,
   ;; and run fallback Infra Scaler if deferred during Step 5b.
+  (define fp-topoff (macro-step-input-perception input))
+  (define hold-topoff-for-aa-queen?
+    (and (eq? race 'Zerg)
+         (frame-perception? fp-topoff)
+         (> (+ (fp-enemy-count fp-topoff 'stargate)
+               (fp-enemy-count fp-topoff 'fleet-beacon)
+               (fp-enemy-count fp-topoff 'spire))
+            0) ; physics: scouted enemy air tech bay
+         (< (count-equivalent-units (macro-step-input-unit-counts input) 'queen) 6) ; pro-data: 6 AA Queens target
+         (>= workers-now 34) ; pro-data: >= 34w 2-base Drone floor established
+         (> (ledger-open-slot-count ledger 'townhall-any) 0)
+         (< (resource-ledger-avail-min ledger) 150))) ; physics: hold < 150M topoff so open Hatchery trains AA Queen next step
   (when (and (eq? race 'Zerg)
-             (> (worker-expand-plan-zerg-worker-frac we-plan) 0.0))
+             (not hold-topoff-for-aa-queen?)
+             (> (worker-expand-plan-zerg-worker-frac we-plan) 0.0)
+             (not (and (<= (macro-step-input-frame input) 10800)
+                       (>= workers-now (if (eq? (macro-step-input-enemy-race input) 'Zerg) 54 64)))) ; pro-data: hold post-Step-6 topoff once 8m worker target met
+             (not (and (>= workers-now (if (eq? (macro-step-input-enemy-race input) 'Zerg) 54 64)) ; pro-data: 64w 8m floor met
+                       (>= (resource-ledger-avail-gas ledger) 250) ; physics: >= 250G unspent Vespene needs >=100M for Hydra/Roach/Corruptor
+                       (< (resource-ledger-avail-min ledger) 200)))) ; physics: preserve < 200M for Step 6 gas army instead of Zeno 50M Drone nibble
     (run-worker-training! ledger input we-plan #:tier 'T2-macro))
   (unless infra-ran?
     (set! desired-addons

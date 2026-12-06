@@ -77,7 +77,7 @@
 (define SIM-COMMIT-RATIO-TIMING 0.95)   ; governor-param: timing/maxout commit trade-ratio floor
 (define SIM-COMMIT-RATIO-CHOKE 1.40)    ; governor-param: uphill/narrow-choke commit trade-ratio floor
 (define SIM-SURVIVE-FRAC-FLOOR 0.30)    ; governor-param: minimum surviving army value fraction on commit
-(define SIM-FIRST-SHOT-LOSS-CAP 0.52)   ; governor-param: closing-attrition cap before first friendly shot
+(define SIM-FIRST-SHOT-LOSS-CAP 0.42)   ; governor-param: per-bucket pre-fire closing-loss cap before commit rejection
 (define SIM-RETREAT-ADV-MARGIN 0.15)    ; governor-param: net value margin required to turn back mid-fight
 (define SIM-RETREAT-SURVIVE-MIN 0.25)   ; governor-param: minimum escape survival fraction to justify retreat
 (define SIM-MOBILE-PURSUIT-HORIZON 18.0) ; physics: 18.0t mobile enemy closing threat horizon
@@ -433,7 +433,7 @@
   (define def-hp (sim-unit-profile-max-hp prof))
   (define def-sh (sim-unit-profile-max-shield prof))
   (if (hash? h)
-      (let ([hp (to-fl (or (hash-ref h 'hp #f) (hash-ref h 'health #f) def-hp) def-hp)]
+      (let ([hp (to-fl (or (hash-ref h 'hull-hp #f) (hash-ref h 'hp #f) (hash-ref h 'health #f) def-hp) def-hp)]
             [sh (to-fl (or (hash-ref h 'shield #f) (hash-ref h 'shields #f) def-sh) def-sh)])
         (values (flmax 1.0 hp) (flmax 0.0 sh)))
       (values def-hp def-sh)))
@@ -707,57 +707,77 @@
      (fl+ base-r 2.0)] ; physics: Seismic Spines Lurker range 8 -> 10
     [else base-r]))
 
-(define (bucket-single-unit-dps atk-prof tgt-prof w-lvl tgt-arm-lvl tgt-has-gs? atk-upgs)
+(define (bucket-single-unit-dps-and-period atk-prof tgt-prof w-lvl tgt-arm-lvl tgt-has-gs? atk-upgs)
+  (define atk-sym (sim-unit-profile-sym atk-prof))
   (define tgt-sym (sim-unit-profile-sym tgt-prof))
   (define tgt-air? (sim-unit-profile-flying? tgt-prof))
-  (define colossus? (eq? tgt-sym 'colossus))
-  (define use-air-wpn?
-    (or tgt-air?
-        (and colossus?
-             (fx> (sim-unit-profile-air-hits atk-prof) 0)
-             (or (fx= (sim-unit-profile-gnd-hits atk-prof) 0)
-                 (fl> (fl* (exact->inexact (sim-unit-profile-air-hits atk-prof))
-                           (fl+ (sim-unit-profile-air-base atk-prof) (sim-unit-profile-air-bonus atk-prof)))
-                      (fl* (exact->inexact (sim-unit-profile-gnd-hits atk-prof))
-                           (fl+ (sim-unit-profile-gnd-base atk-prof) (sim-unit-profile-gnd-bonus atk-prof))))))))
-  (define hits (if use-air-wpn? (sim-unit-profile-air-hits atk-prof) (sim-unit-profile-gnd-hits atk-prof)))
   (cond
-    [(fx<= hits 0) (values 0.0 0.0)]
+    [(eq? atk-sym 'disruptor)
+     (if tgt-air?
+         (values 0.0 0.0 21.4) ; physics: Purification Nova hits ground targets only (21.4s cd)
+         (let ([nova-dmg (if (fl> (sim-unit-profile-max-shield tgt-prof) 0.0) 200.0 145.0)]) ; physics: 145 + 55 vs shields
+           (values (fl/ nova-dmg 21.4) 11.0 21.4)))] ; physics: 11.0t Nova reach, 21.4s cooldown
     [else
-     (define base (if use-air-wpn? (sim-unit-profile-air-base atk-prof) (sim-unit-profile-gnd-base atk-prof)))
-     (define ubase (if use-air-wpn? (sim-unit-profile-air-upg atk-prof) (sim-unit-profile-gnd-upg atk-prof)))
-     (define bmask (if use-air-wpn? (sim-unit-profile-air-bmask atk-prof) (sim-unit-profile-gnd-bmask atk-prof)))
-     (define bonus (if use-air-wpn? (sim-unit-profile-air-bonus atk-prof) (sim-unit-profile-gnd-bonus atk-prof)))
-     (define ubonus (if use-air-wpn? (sim-unit-profile-air-ubonus atk-prof) (sim-unit-profile-gnd-ubonus atk-prof)))
-     (define period0 (if use-air-wpn? (sim-unit-profile-air-period atk-prof) (sim-unit-profile-gnd-period atk-prof)))
-     (define ranged? (if use-air-wpn? (sim-unit-profile-air-ranged? atk-prof) (sim-unit-profile-gnd-ranged? atk-prof)))
-     (define atk-sym (sim-unit-profile-sym atk-prof))
-     (define period
-       (if (and (memq atk-sym '(marine marauder)) (has-upgrade-sym? atk-upgs 'stimpack))
-           (fl/ period0 1.40) ; physics: Stimpack attack-speed multiplier
-           period0))
-     (define tmask (sim-unit-profile-attr-mask tgt-prof))
-     (define has-bonus? (and (fx> bmask 0) (fx> (fxand tmask bmask) 0)))
-     (define raw-shot
-       (fl+ base
-            (fl* w-lvl ubase)
-            (if has-bonus? (fl+ bonus (fl* w-lvl ubonus)) 0.0)))
-     (define gs-red (if (and tgt-has-gs? ranged?) SIM-GUARDIAN-SHIELD-RED 0.0))
-     (define eff-armor (fl+ (sim-unit-profile-armor tgt-prof) tgt-arm-lvl gs-red))
-     (define per-hit (flmax SIM-MIN-HIT-DAMAGE (fl- raw-shot eff-armor)))
-     (define dps (fl/ (fl* (exact->inexact hits) per-hit) (flmax 0.10 period)))
-     (define rng (effective-weapon-range atk-prof (and use-air-wpn? (not colossus?)) atk-upgs))
-     (values dps rng)]))
+     (define colossus? (eq? tgt-sym 'colossus))
+     (define use-air-wpn?
+       (or tgt-air?
+           (and colossus?
+                (fx> (sim-unit-profile-air-hits atk-prof) 0)
+                (or (fx= (sim-unit-profile-gnd-hits atk-prof) 0)
+                    (fl> (fl* (exact->inexact (sim-unit-profile-air-hits atk-prof))
+                              (fl+ (sim-unit-profile-air-base atk-prof) (sim-unit-profile-air-bonus atk-prof)))
+                         (fl* (exact->inexact (sim-unit-profile-gnd-hits atk-prof))
+                              (fl+ (sim-unit-profile-gnd-base atk-prof) (sim-unit-profile-gnd-bonus atk-prof))))))))
+     (define hits (if use-air-wpn? (sim-unit-profile-air-hits atk-prof) (sim-unit-profile-gnd-hits atk-prof)))
+     (cond
+       [(fx<= hits 0) (values 0.0 0.0 1.0)]
+       [else
+        (define base (if use-air-wpn? (sim-unit-profile-air-base atk-prof) (sim-unit-profile-gnd-base atk-prof)))
+        (define ubase (if use-air-wpn? (sim-unit-profile-air-upg atk-prof) (sim-unit-profile-gnd-upg atk-prof)))
+        (define bmask (if use-air-wpn? (sim-unit-profile-air-bmask atk-prof) (sim-unit-profile-gnd-bmask atk-prof)))
+        (define bonus (if use-air-wpn? (sim-unit-profile-air-bonus atk-prof) (sim-unit-profile-gnd-bonus atk-prof)))
+        (define ubonus (if use-air-wpn? (sim-unit-profile-air-ubonus atk-prof) (sim-unit-profile-gnd-ubonus atk-prof)))
+        (define period0 (if use-air-wpn? (sim-unit-profile-air-period atk-prof) (sim-unit-profile-gnd-period atk-prof)))
+        (define ranged? (if use-air-wpn? (sim-unit-profile-air-ranged? atk-prof) (sim-unit-profile-gnd-ranged? atk-prof)))
+        (define period
+          (cond
+            [(and (memq atk-sym '(marine marauder)) (has-upgrade-sym? atk-upgs 'stimpack))
+             (fl/ period0 1.40)] ; physics: Stimpack attack-speed multiplier
+            [(memq atk-sym '(lurker lurker-burrowed lurker-mp-burrowed))
+             1.43] ; physics: 1.43s LotV Lurker spine volley cooldown
+            [else period0]))
+        (define tmask (sim-unit-profile-attr-mask tgt-prof))
+        (define has-bonus? (and (fx> bmask 0) (fx> (fxand tmask bmask) 0)))
+        (define raw-shot
+          (fl+ base
+               (fl* w-lvl ubase)
+               (if has-bonus? (fl+ bonus (fl* w-lvl ubonus)) 0.0)))
+        (define gs-red (if (and tgt-has-gs? ranged?) SIM-GUARDIAN-SHIELD-RED 0.0))
+        (define eff-armor (fl+ (sim-unit-profile-armor tgt-prof) tgt-arm-lvl gs-red))
+        (define per-hit (flmax SIM-MIN-HIT-DAMAGE (fl- raw-shot eff-armor)))
+        (define eff-prd (flmax 0.10 period))
+        (define dps (fl/ (fl* (exact->inexact hits) per-hit) eff-prd))
+        (define rng (effective-weapon-range atk-prof (and use-air-wpn? (not colossus?)) atk-upgs))
+        (values dps rng eff-prd)])]))
+
+(define (bucket-single-unit-dps atk-prof tgt-prof w-lvl tgt-arm-lvl tgt-has-gs? atk-upgs)
+  (define-values (dps rng _prd)
+    (bucket-single-unit-dps-and-period atk-prof tgt-prof w-lvl tgt-arm-lvl tgt-has-gs? atk-upgs))
+  (values dps rng))
 
 (define (splash-multiplier atk-prof tgt-density)
-  (define sr (sim-unit-profile-splash-radius atk-prof))
+  (define asym (sim-unit-profile-sym atk-prof))
+  (define sr
+    (if (eq? asym 'disruptor)
+        1.5 ; physics: 1.5t Purification Nova blast radius
+        (sim-unit-profile-splash-radius atk-prof)))
   (cond
     [(fl<= sr 0.05) 1.0]
     [(sim-unit-profile-linear-splash? atk-prof)
      ;; Linear beam/spine geometry (Lurker, Colossus, Hellion, Hellbat)
      (clamp-fl (fl+ 1.0 (fl* 4.5 (fl* sr tgt-density))) 1.0 4.5)] ; physics: linear AoE packing bound
     [else
-     ;; Radial splash geometry (Siege Tank, Baneling, Archon, PF, Widow Mine, Thor-Air)
+     ;; Radial splash geometry (Siege Tank, Baneling, Archon, PF, Widow Mine, Disruptor, Thor-Air)
      (clamp-fl (fl+ 1.0 (fl* 2.04 (fl* (fl* sr sr) tgt-density))) 1.0 5.0)])) ; physics: 0.65 * pi * r^2 * rho
 
 (define (compute-side-sustain-and-spells buckets)
@@ -788,8 +808,6 @@
        (set! untargeted-aoe-dmg (fl+ untargeted-aoe-dmg (fl* casts 160.0)))] ; physics: EMP/Snipe impulse
       [(ravager)
        (set! untargeted-aoe-dmg (fl+ untargeted-aoe-dmg (fl* cnt 60.0)))] ; physics: Corrosive Bile 60 spell dmg
-      [(disruptor)
-       (set! untargeted-aoe-dmg (fl+ untargeted-aoe-dmg (fl* cnt 220.0)))] ; physics: Purification Nova AoE impulse
       [(infestor infestor-burrowed)
        (define fungals (flmin cnt (flfloor (fl/ (flmax en (fl* cnt 75.0)) 75.0))))
        (set! untargeted-aoe-dmg (fl+ untargeted-aoe-dmg (fl* fungals 110.0)))] ; physics: Fungal AoE impulse
@@ -840,6 +858,7 @@
     (unless (sim-bucket-flying? b)
       (set! a-gnd-cnt0 (fl+ a-gnd-cnt0 (exact->inexact (sim-bucket-count0 b))))))
 
+  (define n-e-queens 0)
   (for ([j (in-range ne)])
     (define b (vector-ref e-vec j))
     (define p (sim-bucket-prof b))
@@ -849,8 +868,23 @@
     (flvector-set! e-val  j v)
     (flvector-set! e-spd  j (effective-bucket-speed p e-upgs #f))
     (set! e-tot-val0 (fl+ e-tot-val0 v))
+    (when (eq? (sim-unit-profile-sym p) 'queen)
+      (set! n-e-queens (+ n-e-queens (sim-bucket-count0 b))))
     (unless (sim-bucket-flying? b)
       (set! e-gnd-cnt0 (fl+ e-gnd-cnt0 (exact->inexact (sim-bucket-count0 b))))))
+
+  (define ally-has-anti-queen-spell?
+    (for/or ([b (in-list a-buckets)])
+      (define asym (sim-unit-profile-sym (sim-bucket-prof b)))
+      (define aen (sim-bucket-energy-tot b))
+      (and (memq asym '(ghost high-templar viper))
+           (or (fl<= aen 0.0) (fl>= aen 50.0))))) ; physics: EMP (75), Feedback (50), or Blinding Cloud (100) counters Transfuse
+  (when (and (>= n-e-queens 8) (not ally-has-anti-queen-spell?)) ; pro-data: >= 8 mass Queens sustain via chained Transfuse
+    (define queen-ehp-mult
+      (fl+ 1.0 (fl* 0.65 (clamp-fl (fl/ (fl- (exact->inexact n-e-queens) 6.0) 18.0) 0.0 1.0)))) ; physics: mass Queen EHP multiplier
+    (for ([j (in-range ne)])
+      (when (eq? (sim-unit-profile-sym (sim-bucket-prof (vector-ref e-vec j))) 'queen)
+        (flvector-set! e-ehp0 j (fl* (flvector-ref e-ehp0 j) queen-ehp-mult)))))
 
   (define-values (a-heal-hps a-burst a-aoe-imp a-disables a-gs?)
     (compute-side-sustain-and-spells a-buckets))
@@ -858,10 +892,11 @@
     (compute-side-sustain-and-spells e-buckets))
   (void e-disables)
 
+  (define eff-e-burst (if ally-has-anti-queen-spell? (fl* 0.25 e-burst) e-burst)) ; physics: EMP/Feedback drains Queen burst pool
   (when (and (fl> a-burst 0.0) (> na 0))
     (flvector-set! a-ehp0 0 (fl+ (flvector-ref a-ehp0 0) a-burst)))
-  (when (and (fl> e-burst 0.0) (> ne 0))
-    (flvector-set! e-ehp0 0 (fl+ (flvector-ref e-ehp0 0) e-burst)))
+  (when (and (fl> eff-e-burst 0.0) (> ne 0))
+    (flvector-set! e-ehp0 0 (fl+ (flvector-ref e-ehp0 0) eff-e-burst)))
 
   (define a-density (clamp-fl (fl/ a-gnd-cnt0 28.0) 0.05 1.25)) ; physics: local ground hull packing
   (define e-density (clamp-fl (fl/ e-gnd-cnt0 28.0) 0.05 1.25)) ; physics: local enemy hull packing
@@ -875,8 +910,10 @@
   (define pair-dist0 (make-flvector n-pairs 0.0))
   (define ae-dps (make-flvector n-pairs 0.0))
   (define ae-rng (make-flvector n-pairs 0.0))
+  (define ae-prd (make-flvector n-pairs 1.0))
   (define ea-dps (make-flvector n-pairs 0.0))
   (define ea-rng (make-flvector n-pairs 0.0))
+  (define ea-prd (make-flvector n-pairs 1.0))
 
   (for ([i (in-range na)])
     (define bi (vector-ref a-vec i))
@@ -905,20 +942,22 @@
              (eq? (sim-unit-profile-sym pj) 'reaper)
              (fl>= (flabs (fl- (sim-bucket-cz bj) (sim-bucket-cz bi))) 1.4))) ; physics: >= 1.4z SC2 cliff step
       (unless (or uphill-blocked? (sim-bucket-undetected? bj))
-        (define-values (ud urng)
-          (bucket-single-unit-dps pi pj a-wlvl e-alvl e-gs? a-upgs))
+        (define-values (ud urng uprd)
+          (bucket-single-unit-dps-and-period pi pj a-wlvl e-alvl e-gs? a-upgs))
         (define eff-ud
           (if cliff-reaper-deny-melee?
               (fl* 0.08 ud) ; physics: cliff-jumping Reaper denies melee contact across >= 1.4z cliff
               ud))
         (flvector-set! ae-dps idx eff-ud)
-        (flvector-set! ae-rng idx urng))
+        (flvector-set! ae-rng idx urng)
+        (flvector-set! ae-prd idx uprd))
 
       (unless bi-undet?
-        (define-values (ed erng)
-          (bucket-single-unit-dps pj pi e-wlvl a-alvl a-gs? e-upgs))
+        (define-values (ed erng eprd)
+          (bucket-single-unit-dps-and-period pj pi e-wlvl a-alvl a-gs? e-upgs))
         (flvector-set! ea-dps idx ed)
-        (flvector-set! ea-rng idx erng))))
+        (flvector-set! ea-rng idx erng)
+        (flvector-set! ea-prd idx eprd))))
 
   (define a-choke-cap (make-flvector na 9999.0))
   (when (fl< choke-width SIM-NARROW-CHOKE-MAX)
@@ -951,22 +990,32 @@
         0.0
         (for/fold ([md 9999.0]) ([idx (in-range (* na ne))])
           (flmin md (flvector-ref pair-dist0 idx)))))
-  (define max-pair-rng
-    (if (or (= na 0) (= ne 0))
-        6.0
-        (for/fold ([mr 6.0]) ([idx (in-range (* na ne))])
-          (flmax mr (flmax (flvector-ref ae-rng idx) (flvector-ref ea-rng idx))))))
-  (define contact-boundary (fl+ max-pair-rng 1.5)) ; physics: 1.5t pre-contact approach margin
-  (define commit-shift (flmax 0.0 (fl- min-pair-d0 contact-boundary)))
   (define distant-march? (fl> min-pair-d0 22.0)) ; physics: >22.0t cross-map march arrives as cohesive squad
+  (define comp-dist (make-flvector n-pairs 0.0))
+  (for ([i (in-range na)])
+    (for ([j (in-range ne)])
+      (define idx (+ (* i ne) j))
+      (define raw-d (flvector-ref pair-dist0 idx))
+      (define esym (sim-unit-profile-sym (sim-bucket-prof (vector-ref e-vec j))))
+      (define max-depth-slack
+        (if (memq esym '(siege-tank-sieged lurker lurker-burrowed lurker-mp-burrowed liberator-ag tempest))
+            12.0 ; physics: up to 12.0t back-row siege depth behind forward screeners
+            3.5)) ; physics: 3.5t max arrival column depth
+      (define cd
+        (if distant-march?
+            (fl+ min-pair-d0 (flmin max-depth-slack (flmax 0.0 (fl- raw-d min-pair-d0))))
+            raw-d))
+      (flvector-set! comp-dist idx cd)))
+  (define eff-commit-shift
+    (if (or (= na 0) (= ne 0))
+        0.0
+        (flmax 0.0
+               (for/fold ([ms 9999.0]) ([idx (in-range (* na ne))])
+                 (define pr (flmax 6.0 (flmax (flvector-ref ae-rng idx) (flvector-ref ea-rng idx))))
+                 (flmin ms (fl- (flvector-ref comp-dist idx) (fl+ pr 1.5))))))) ; physics: 1.5t pre-contact margin
   (define pair-dist-commit (make-flvector n-pairs 0.0))
   (for ([idx (in-range (* na ne))])
-    (define raw-d (flvector-ref pair-dist0 idx))
-    (define eff-d
-      (if distant-march?
-          (fl+ contact-boundary (flmin 3.5 (flmax 0.0 (fl- raw-d min-pair-d0)))) ; physics: 3.5t max arrival column depth
-          (flmax 0.1 (fl- raw-d commit-shift))))
-    (flvector-set! pair-dist-commit idx eff-d))
+    (flvector-set! pair-dist-commit idx (flmax 0.1 (fl- (flvector-ref comp-dist idx) eff-commit-shift))))
 
   (vector na ne a-vec e-vec
           a-ehp0 a-val a-spd a-spl a-choke-cap a-tot-val0
@@ -974,7 +1023,7 @@
           pair-dist0 ae-dps ae-rng ea-dps ea-rng
           a-heal-hps a-aoe-imp a-disables
           e-heal-hps e-aoe-imp ally-escape-speed
-          pair-dist-commit))
+          pair-dist-commit ae-prd ea-prd))
 
 (define (run-rollout-trajectory mode pre)
   (define na        (vector-ref pre 0))
@@ -1004,14 +1053,29 @@
   (define e-heal-hps (vector-ref pre 23))
   (define e-aoe-imp  (vector-ref pre 24))
   (define ally-escape-speed (vector-ref pre 25))
+  (define ae-prd    (vector-ref pre 27))
+  (define ea-prd    (vector-ref pre 28))
 
   (define a-ehp (flvector-copy a-ehp0))
   (define e-ehp (flvector-copy e-ehp0))
-  (define a-wm-fired (make-vector na #f))
-  (define e-wm-fired (make-vector ne #f))
+  (define commit? (eq? mode 'commit))
+  (define a-next-fire-t (make-flvector (max 1 na) 0.0))
+  (define e-next-fire-t (make-flvector (max 1 ne) 0.0))
+  (for ([i (in-range na)])
+    (define si (sim-unit-profile-sym (sim-bucket-prof (vector-ref a-vec i))))
+    (cond
+      [(eq? si 'widow-mine) (flvector-set! a-next-fire-t i (if commit? 2.0 999.0))] ; physics: 2.0s Widow Mine burrow delay
+      [(eq? si 'lurker)     (flvector-set! a-next-fire-t i (if commit? 1.0 999.0))] ; physics: 1.0s Lurker burrow delay
+      [else (void)]))
+  (for ([j (in-range ne)])
+    (define sj (sim-unit-profile-sym (sim-bucket-prof (vector-ref e-vec j))))
+    (cond
+      [(eq? sj 'widow-mine) (flvector-set! e-next-fire-t j (if commit? 2.0 999.0))]
+      [(eq? sj 'lurker)     (flvector-set! e-next-fire-t j (if commit? 1.0 999.0))]
+      [else (void)]))
 
   (define e-disabled (make-flvector (max 1 ne) 0.0))
-  (when (and (eq? mode 'commit) (> a-disables 0) (> ne 0))
+  (when (and commit? (> a-disables 0) (> ne 0))
     (define rem a-disables)
     (for ([j (in-range ne)] #:when (> rem 0))
       (define bj (vector-ref e-vec j))
@@ -1022,15 +1086,15 @@
         (flvector-set! e-disabled j (fl/ (exact->inexact dis-cnt) (exact->inexact (max 1 cnt-j))))
         (set! rem (- rem dis-cnt)))))
 
-  (define ally-fired-yet? #f)
+  (define bucket-fired-vec (make-vector (max 1 na) #f))
   (define ally-lost-pre-first-shot 0.0)
   (define aoe-applied? #f)
 
   (define dmg-to-e (make-flvector (max 1 ne) 0.0))
   (define dmg-to-a (make-flvector (max 1 na) 0.0))
-  (define commit? (eq? mode 'commit))
 
   (for ([step (in-range SIM-STEPS)])
+    (define t-elapsed (fl* (exact->inexact step) SIM-STEP-DT-SEC))
     (for ([j (in-range ne)]) (flvector-set! dmg-to-e j 0.0))
     (for ([i (in-range na)]) (flvector-set! dmg-to-a i 0.0))
 
@@ -1048,6 +1112,7 @@
           (define best-score -1e9)
           (define best-dps 0.0)
           (define best-rng 0.0)
+          (define best-prd 1.0)
           (for ([j (in-range ne)])
             (when (fl> (flvector-ref e-ehp j) 0.0)
               (define idx (+ row j))
@@ -1058,7 +1123,8 @@
                 (define pj (sim-bucket-prof (vector-ref e-vec j)))
                 (define armed-bonus
                   (if (or (fx> (sim-unit-profile-gnd-hits pj) 0)
-                          (fx> (sim-unit-profile-air-hits pj) 0))
+                          (fx> (sim-unit-profile-air-hits pj) 0)
+                          (eq? (sim-unit-profile-sym pj) 'disruptor))
                       2000.0 ; physics: SC2 A-move strictly targets armed units/static-def before 0-DPS buildings
                       0.0))
                 (define sc (fl+ armed-bonus
@@ -1067,26 +1133,38 @@
                   (set! best-j j)
                   (set! best-score sc)
                   (set! best-dps u-dps)
-                  (set! best-rng u-rng)))))
+                  (set! best-rng u-rng)
+                  (set! best-prd (flvector-ref ae-prd idx))))))
           (when (>= best-j 0)
             (define d (flvector-ref pair-dist (+ row best-j)))
             (cond
               [(fl<= d best-rng)
-               (set! ally-fired-yet? #t)
                (define eff-n (flmin n-alive (flvector-ref a-ccap i)))
                (define spl (flvector-ref a-spl i))
                (cond
                  [(eq? sym-i 'baneling)
+                  (vector-set! bucket-fired-vec i #t)
                   (define det-dmg (fl* eff-n (fl* 35.0 spl))) ; physics: Baneling splash burst
                   (flvector-set! dmg-to-e best-j (fl+ (flvector-ref dmg-to-e best-j) det-dmg))
                   (flvector-set! dmg-to-a i (fl+ (flvector-ref dmg-to-a i) ehp-i))]
-                 [(and (or (eq? sym-i 'widow-mine-burrowed)
-                           (and (eq? sym-i 'widow-mine) (>= step 4))) ; physics: 2.0s (4 steps) unburrowed Widow Mine burrow delay
-                       (not (vector-ref a-wm-fired i)))
-                  (vector-set! a-wm-fired i #t)
-                  (define wm-dmg (fl* eff-n (fl* 125.0 spl))) ; physics: Sentinel Missile 125 + splash
-                  (flvector-set! dmg-to-e best-j (fl+ (flvector-ref dmg-to-e best-j) wm-dmg))]
-                 [(not (memq sym-i '(widow-mine widow-mine-burrowed)))
+                 [(memq sym-i '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed lurker
+                                widow-mine-burrowed widow-mine tempest disruptor))
+                  (define nxt (flvector-ref a-next-fire-t i))
+                  (when (fl>= (fl+ t-elapsed 1e-6) nxt)
+                    (vector-set! bucket-fired-vec i #t)
+                    (define shot-dmg
+                      (cond
+                        [(memq sym-i '(widow-mine widow-mine-burrowed)) 125.0] ; physics: Sentinel Missile 125 single shot
+                        [(eq? sym-i 'lurker) (fl* best-dps 1.875)] ; physics: unamortize 0.80x/1.50s Lurker spine shot
+                        [else (fl* best-dps best-prd)]))
+                    (define volley-dmg (fl* eff-n (fl* shot-dmg spl)))
+                    (flvector-set! dmg-to-e best-j (fl+ (flvector-ref dmg-to-e best-j) volley-dmg))
+                    (flvector-set! a-next-fire-t i
+                                   (if (fl> (fl- t-elapsed nxt) SIM-STEP-DT-SEC)
+                                       (fl+ t-elapsed best-prd)
+                                       (fl+ nxt best-prd))))]
+                 [else
+                  (vector-set! bucket-fired-vec i #t)
                   (define step-dmg (fl* eff-n (fl* best-dps (fl* spl SIM-STEP-DT-SEC))))
                   (flvector-set! dmg-to-e best-j (fl+ (flvector-ref dmg-to-e best-j) step-dmg))])]
               [else
@@ -1096,10 +1174,16 @@
                  (flvector-set! pair-dist idx (flmax 0.1 (fl- (flvector-ref pair-dist idx) step-close))))]))))
       (when (and (not aoe-applied?) (= step 1) (fl> a-aoe-imp 0.0) (> ne 0))
         (set! aoe-applied? #t)
-        (set! ally-fired-yet? #t)
         (flvector-set! dmg-to-e 0 (fl+ (flvector-ref dmg-to-e 0) a-aoe-imp))))
 
     ;; 2. Enemy buckets act (unboxed flvector lookups only)
+    (define enemy-siege-anchor-alive?
+      (and commit?
+           (for/or ([k (in-range ne)])
+             (and (fl> (flvector-ref e-ehp k) 0.0)
+                  (memq (sim-unit-profile-sym (sim-bucket-prof (vector-ref e-vec k)))
+                        '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed
+                          planetary-fortress bunker photon-cannon))))))
     (for ([j (in-range ne)])
       (define ehp-j (flvector-ref e-ehp j))
       (when (fl> ehp-j 0.0)
@@ -1114,6 +1198,7 @@
           (define best-score -1e9)
           (define best-dps 0.0)
           (define best-rng 0.0)
+          (define best-prd 1.0)
           (for ([i (in-range na)])
             (when (fl> (flvector-ref a-ehp i) 0.0)
               (define idx (+ (* i ne) j))
@@ -1126,7 +1211,8 @@
                   (set! best-i i)
                   (set! best-score sc)
                   (set! best-dps u-dps)
-                  (set! best-rng u-rng)))))
+                  (set! best-rng u-rng)
+                  (set! best-prd (flvector-ref ea-prd idx))))))
           (when (>= best-i 0)
             (define idx (+ (* best-i ne) j))
             (define d (flvector-ref pair-dist idx))
@@ -1140,20 +1226,43 @@
                   (define det-dmg (fl* n-alive (fl* 35.0 spl)))
                   (flvector-set! dmg-to-a best-i (fl+ (flvector-ref dmg-to-a best-i) det-dmg))
                   (flvector-set! dmg-to-e j (fl+ (flvector-ref dmg-to-e j) ehp-j))]
-                 [(and (or (eq? sym-j 'widow-mine-burrowed)
-                           (and commit? (eq? sym-j 'widow-mine) (>= step 4))) ; physics: 2.0s (4 steps) Widow Mine burrow + arming delay
-                       (not (vector-ref e-wm-fired j)))
-                  (vector-set! e-wm-fired j #t)
-                  (define wm-dmg (fl* n-alive (fl* 125.0 spl))) ; physics: 125 Sentinel Missile + splash
-                  (flvector-set! dmg-to-a best-i (fl+ (flvector-ref dmg-to-a best-i) wm-dmg))]
-                 [(not (memq sym-j '(widow-mine widow-mine-burrowed)))
+                 [(memq sym-j '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed lurker
+                                widow-mine-burrowed widow-mine tempest disruptor))
+                  (define nxt (flvector-ref e-next-fire-t j))
+                  (when (fl>= (fl+ t-elapsed 1e-6) nxt)
+                    (define shot-dmg
+                      (cond
+                        [(memq sym-j '(widow-mine widow-mine-burrowed)) 125.0] ; physics: 125 Sentinel Missile single shot
+                        [(eq? sym-j 'lurker) (fl* best-dps 1.875)] ; physics: unamortize 0.80x/1.50s Lurker spine shot
+                        [else (fl* best-dps best-prd)]))
+                    (define volley-dmg (fl* n-alive (fl* shot-dmg spl)))
+                    (flvector-set! dmg-to-a best-i (fl+ (flvector-ref dmg-to-a best-i) volley-dmg))
+                    (flvector-set! e-next-fire-t j
+                                   (if (fl> (fl- t-elapsed nxt) SIM-STEP-DT-SEC)
+                                       (fl+ t-elapsed best-prd)
+                                       (fl+ nxt best-prd))))]
+                 [else
                   (define step-dmg (fl* n-alive (fl* best-dps (fl* spl SIM-STEP-DT-SEC))))
                   (flvector-set! dmg-to-a best-i (fl+ (flvector-ref dmg-to-a best-i) step-dmg))])]
               [commit?
-               (define step-close (fl* (flvector-ref e-spd j) SIM-STEP-DT-SEC))
-               (for ([i (in-range na)])
-                 (define k (+ (* i ne) j))
-                 (flvector-set! pair-dist k (flmax 0.1 (fl- (flvector-ref pair-dist k) step-close))))]
+               (define guard-screener?
+                 (and enemy-siege-anchor-alive?
+                      (memq sym-j '(marine marauder hellbat zealot stalker hydralisk))
+                      (fl> d (flvector-ref ae-rng idx)) ; physics: screener holds guard line only while outside allied fire
+                      (for/or ([k (in-range ne)])
+                        (and (fl> (flvector-ref e-ehp k) 0.0)
+                             (memq (sim-unit-profile-sym (sim-bucket-prof (vector-ref e-vec k)))
+                                   '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed
+                                     planetary-fortress bunker photon-cannon))
+                             (let* ([ak-idx (+ (* best-i ne) k)]
+                                    [d-ak (flvector-ref pair-dist ak-idx)])
+                               (and (fl<= d (fl+ d-ak 1.0)) ; physics: screener stands at or ahead of siege anchor
+                                    (fl> d-ak (flvector-ref ae-rng ak-idx)))))))) ; physics: step in if anchor is exposed
+               (unless guard-screener?
+                 (define step-close (fl* (flvector-ref e-spd j) SIM-STEP-DT-SEC))
+                 (for ([i (in-range na)])
+                   (define k (+ (* i ne) j))
+                   (flvector-set! pair-dist k (flmax 0.1 (fl- (flvector-ref pair-dist k) step-close)))))]
               [else (void)])))))
 
     (when (and (= step 1) (fl> e-aoe-imp 0.0) (> na 0))
@@ -1199,23 +1308,26 @@
     ;; 4. Apply damage & active healing simultaneously at end of step
     (define a-heal-step (fl* a-heal-hps SIM-STEP-DT-SEC))
     (define e-heal-step (fl* e-heal-hps SIM-STEP-DT-SEC))
-    (define step-a-val-before
-      (if ally-fired-yet?
-          0.0
-          (for/fold ([s 0.0]) ([i (in-range na)])
-            (fl+ s (fl* (flvector-ref a-val i)
-                        (clamp-fl (fl/ (flvector-ref a-ehp i) (flvector-ref a-ehp0 i)) 0.0 1.0))))))
     (for ([i (in-range na)])
       (define cur (flvector-ref a-ehp i))
       (when (fl> cur 0.0)
+        (define ehp0-i (flvector-ref a-ehp0 i))
+        (define frac-before (clamp-fl (fl/ cur ehp0-i) 0.0 1.0))
         (define raw-next (fl- cur (flvector-ref dmg-to-a i)))
         (define healed
           (if (and (fl> raw-next 0.0) (fl> a-heal-step 0.0))
-              (let ([give (flmin a-heal-step (flmax 0.0 (fl- (flvector-ref a-ehp0 i) raw-next)))])
+              (let ([give (flmin a-heal-step (flmax 0.0 (fl- ehp0-i raw-next)))])
                 (set! a-heal-step (fl- a-heal-step give))
                 (fl+ raw-next give))
               raw-next))
-        (flvector-set! a-ehp i (flmax 0.0 healed))))
+        (define new-ehp (flmax 0.0 healed))
+        (flvector-set! a-ehp i new-ehp)
+        (unless (or (vector-ref bucket-fired-vec i)
+                    (eq? (sim-unit-profile-sym (sim-bucket-prof (vector-ref a-vec i))) 'baneling))
+          (define frac-after (clamp-fl (fl/ new-ehp ehp0-i) 0.0 1.0))
+          (set! ally-lost-pre-first-shot
+                (fl+ ally-lost-pre-first-shot
+                     (flmax 0.0 (fl* (flvector-ref a-val i) (fl- frac-before frac-after))))))))
     (for ([j (in-range ne)])
       (define cur (flvector-ref e-ehp j))
       (when (fl> cur 0.0)
@@ -1226,14 +1338,7 @@
                 (set! e-heal-step (fl- e-heal-step give))
                 (fl+ raw-next give))
               raw-next))
-        (flvector-set! e-ehp j (flmax 0.0 healed))))
-    (unless ally-fired-yet?
-      (define step-a-val-after
-        (for/fold ([s 0.0]) ([i (in-range na)])
-          (fl+ s (fl* (flvector-ref a-val i)
-                      (clamp-fl (fl/ (flvector-ref a-ehp i) (flvector-ref a-ehp0 i)) 0.0 1.0)))))
-      (set! ally-lost-pre-first-shot
-            (fl+ ally-lost-pre-first-shot (flmax 0.0 (fl- step-a-val-before step-a-val-after))))))
+        (flvector-set! e-ehp j (flmax 0.0 healed)))))
 
   (define a-surv-val
     (for/fold ([s 0.0]) ([i (in-range na)])
@@ -1296,7 +1401,8 @@
                                    #:neural-risk-weight [neural-risk-weight #f]
                                    #:enemy-race [enemy-race 'Unknown]
                                    #:eval-x [eval-x #f]
-                                   #:eval-y [eval-y #f])
+                                   #:eval-y [eval-y #f]
+                                   #:defending-last-th? [defending-last-th? #f])
   ;; Compute conflict locus from enemy combat centroid (fallback to eval-x/eval-y or ally centroid)
   (define-values (ecx ecy ecnt)
     (for/fold ([sx 0.0] [sy 0.0] [n 0]) ([e (in-list (append enemy-units enemy-buildings))])
@@ -1373,11 +1479,25 @@
        [(null? a-buckets)
         (sim-verdict -300.0 0.0 0.0 0.0 1.0 16.0 #f 'retreat 0)]
        [else
+        (define ally-ths
+          (filter (lambda (b)
+                    (memq (u-sym b) '(command-center orbital-command planetary-fortress
+                                      nexus hatchery lair hive)))
+                  ally-buildings))
+        (define eff-last-th?
+          (or (and (boolean? defending-last-th?) defending-last-th?)
+              (and (= (length ally-ths) 1)
+                   (let-values ([(bx by) (u-xy (car ally-ths) amx amy)])
+                     (define dx (fl- amx bx))
+                     (define dy (fl- amy by))
+                     (fl<= (fl+ (fl* dx dx) (fl* dy dy)) (fl* 16.0 16.0)))))) ; physics: <= 16.0t last TownHall defense
         (define max-enemy-rng
           (for/fold ([mr 0.0]) ([eb (in-list e-buckets)])
             (define ep (sim-bucket-prof eb))
-            (flmax mr (flmax (effective-weapon-range ep #f enemy-upgrades)
-                             (effective-weapon-range ep #t enemy-upgrades)))))
+            (define d-rng (if (eq? (sim-unit-profile-sym ep) 'disruptor) 11.0 0.0)) ; physics: 11.0t Purification Nova range
+            (flmax mr (flmax d-rng
+                             (flmax (effective-weapon-range ep #f enemy-upgrades)
+                                    (effective-weapon-range ep #t enemy-upgrades))))))
         ;; Count enemy capital-air & entrenched multi-siege threat mass across visible + fog buckets
         (define-values (cap-air-cnt cap-air-val siege-cnt wm-cnt max-standoff-threat-rng)
           (for/fold ([cc 0] [cv 0.0] [sc 0] [wc 0] [msr max-enemy-rng]) ([eb (in-list e-buckets)])
@@ -1388,13 +1508,14 @@
             (define is-cap? (not (not (memq esym '(tempest carrier battlecruiser brood-lord mothership)))))
             (define is-siege?
               (not (not (memq esym '(siege-tank-sieged planetary-fortress photon-cannon spine-crawler
-                                     lurker-burrowed colossus liberator-ag)))))
+                                     lurker-burrowed colossus liberator-ag disruptor)))))
             (define is-wm? (not (not (memq esym '(widow-mine widow-mine-burrowed)))))
             (define spec-rng
               (cond
                 [(eq? esym 'tempest) 14.0] ; physics: 14.0t Tempest Kinetic Overload air range
                 [(eq? esym 'siege-tank-sieged) 13.0] ; physics: 13.0t Sieged Tank artillery range
                 [(eq? esym 'carrier) 12.0] ; physics: 12.0t Carrier Interceptor leash envelope
+                [(eq? esym 'disruptor) 11.0] ; physics: 11.0t Purification Nova range
                 [(memq esym '(brood-lord liberator-ag battlecruiser)) 10.0] ; physics: 10.0t Brood Lord / Liberator-AG / Yamato range
                 [else 0.0]))
             (values (if is-cap? (+ cc cnt) cc)
@@ -1560,8 +1681,12 @@
         (define in-danger-ring?
           (for/or ([eb (in-list real-e-buckets)])
             (define ep (sim-bucket-prof eb))
+            (define esym (sim-unit-profile-sym ep))
             (for/or ([ab (in-list a-buckets)])
-              (define erng (effective-weapon-range ep (sim-bucket-flying? ab) enemy-upgrades))
+              (define erng
+                (if (and (eq? esym 'disruptor) (not (sim-bucket-flying? ab)))
+                    11.0 ; physics: 11.0t Purification Nova ground range
+                    (effective-weapon-range ep (sim-bucket-flying? ab) enemy-upgrades)))
               (and (fl> erng 0.0)
                    (let* ([dx (fl- (sim-bucket-cx ab) (sim-bucket-cx eb))]
                           [dy (fl- (sim-bucket-cy ab) (sim-bucket-cy eb))]
@@ -1619,13 +1744,18 @@
              (if has-neural-lam? (flmax 1.18 (fl+ 0.18 neural-base-ratio)) SIM-COMMIT-RATIO-CHOKE)] ; governor-param: narrow-choke premium
             [else neural-base-ratio]))
 
+        (define closing-loss-veto?
+          (and (fl>= first-loss-frac SIM-FIRST-SHOT-LOSS-CAP)
+               (not eff-last-th?)))
+
         (define commit-favorable?
           (and (not undetected-threat?)
                (not uphill-blind?)
+               (not closing-loss-veto?)
                (or (fl>= e-kill-c (fl* 0.92 e-val0)) ; physics: decisive wipe clears enemy force
                    (and (fl>= trade-ratio req-ratio)
                         (fl>= surv-frac SIM-SURVIVE-FRAC-FLOOR)
-                        (fl<= first-loss-frac SIM-FIRST-SHOT-LOSS-CAP)))))
+                        (fl< first-loss-frac SIM-FIRST-SHOT-LOSS-CAP)))))
 
         ;; Counterfactual capital-air & artillery dive gating:
         ;; Against mass capital-air (>=4 ships or >=1400 value) or entrenched multi-siege (>=4 siege),
@@ -1673,6 +1803,7 @@
         (define capital-air-dive?
           (and (not undetected-threat?)
                (not uphill-blind?)
+               (or (not can-reinforce?) (not closing-loss-veto?))
                (pair? real-e-buckets)
                (> ally-aa-cnt 0)
                (fl> cap-air-dps 0.0)
@@ -1691,6 +1822,7 @@
         (define favorable-artillery-dive?
           (and (not undetected-threat?)
                (not uphill-blind?)
+               (not closing-loss-veto?)
                (fl>= eff-choke SIM-NARROW-CHOKE-MAX)
                (or (and (fl>= trade-ratio (if mass-cap-or-siege? 1.08 (fl* 0.85 req-ratio))) ; governor-param: >=1.08x vs entrenched multi-siege
                         (fl>= surv-frac SIM-SURVIVE-FRAC-FLOOR))
@@ -1716,6 +1848,7 @@
                  (hash-ref TIMED-SUMMON-SYMS (sim-unit-profile-sym (sim-bucket-prof eb)) #f))))
         (define exposed-host-punish?
           (and (not undetected-threat?)
+               (not closing-loss-veto?)
                (for/or ([eb (in-list real-e-buckets)])
                  (and (memq (sim-unit-profile-sym (sim-bucket-prof eb)) '(swarm-host swarm-host-mp))
                       (for/or ([ab (in-list a-buckets)])
@@ -1747,7 +1880,11 @@
              'standoff]
             ;; Inside danger ring & outgunned: retreat when escaping preserves strictly more value/survival!
             [(and can-mobile-retreat?
-                  (or (and artillery-outgunned?
+                  (or (and closing-loss-veto?
+                           (or (fl> retreat-net commit-net)
+                               (fl>= escape-frac 0.05)
+                               (fl>= max-enemy-rng 9.0))) ; physics: >= 42% pre-fire closing loss into artillery or escapable danger ring retreats
+                      (and artillery-outgunned?
                            (or (fl>= escape-frac SIM-RETREAT-SURVIVE-MIN)
                                (fl> escape-frac surv-frac)))
                       (and (fl>= escape-frac SIM-RETREAT-SURVIVE-MIN)
@@ -1825,13 +1962,22 @@
      (define ally-sdef
        (for/list ([ee (in-list (frame-perception-ally-static-def fp))])
          (if (fp-entry? ee) (fp-entry-unit ee) ee)))
+     (define ths (frame-perception-ally-ths fp))
+     (define fp-last-th?
+       (and (= (length ths) 1)
+            (let ([th (car ths)])
+              (define thx (if (fp-entry? th) (fp-entry-x th) (let-values ([(bx _) (u-xy th squad-cx squad-cy)]) bx)))
+              (define thy (if (fp-entry? th) (fp-entry-y th) (let-values ([(_ by) (u-xy th squad-cx squad-cy)]) by)))
+              (define dx (fl- squad-cx thx))
+              (define dy (fl- squad-cy thy))
+              (fl<= (fl+ (fl* dx dx) (fl* dy dy)) (fl* 16.0 16.0))))) ; physics: <= 16.0t last TownHall defense
      (define fp-can-reinforce?
        (or (pair? (frame-perception-ally-tech-bldgs fp))
            (for/or ([pe (in-list (frame-perception-ally-prod-bldgs fp))])
              (define psym (if (fp-entry? pe) (fp-entry-sym pe) 'unknown))
              (not (memq psym '(command-center orbital-command planetary-fortress
                                nexus hatchery lair hive unknown))))
-           (>= (length (frame-perception-ally-ths fp)) 3) ; pro-data: >=3 bases active macro economy
+           (>= (length ths) 3) ; pro-data: >=3 bases active macro economy
            (>= (+ (frame-perception-minerals fp) (* 2 (frame-perception-vespene fp))) 600))) ; pro-data: >=600 weighted bank
      (simulate-squad-engagement (append ally-recs nearby-medivacs ally-dets)
                                 enemy-units
@@ -1850,4 +1996,5 @@
                                 #:neural-risk-weight neural-risk-weight
                                 #:enemy-race enemy-race
                                 #:eval-x locus-x
-                                #:eval-y locus-y)]))
+                                #:eval-y locus-y
+                                #:defending-last-th? fp-last-th?)]))

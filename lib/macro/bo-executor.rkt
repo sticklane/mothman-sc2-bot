@@ -47,7 +47,8 @@
 (define BO-CHEESE-REC-HANDOFF-FR   5376)  ; pro-data: >= 4:00 post-prereq cheese recovery hands off to macro
 (define BO-CHEESE-DEFLECT-HOLD-SEC 45.0)  ; pro-data: >= 45s after cheese hit-min-sec checks deflection deficit
 (define BO-CHEESE-DEFLECT-NET-W    10.0)  ; physics: >= 10 net uncompensated worker deficit marks deflected cheese
-(define BO-EARLY-ATTACK-MIN-VAL    300.0) ; physics: >= 300.0 visible enemy army value = real multi-unit attack
+(define BO-EARLY-ATTACK-MIN-VAL    200.0) ; physics: >= 200.0 visible enemy army value = real multi-unit attack
+(define BO-EARLY-RUSH-UNIT-MAX-FR  5040)  ; pro-data: <= 3:45 (5040f) early tech/raider rush unit arrival window
 (define BO-LATE-SCOUT-RETIRE-FRAME 3360)  ; pro-data: >= 2:30 retire unproduced opening Reaper under attack
 (define BO-BREACH-CONTESTED-RATIO  0.85)  ; governor-param: >= 0.85x defender value inside 26t = contested breach
 (define BO-BREACH-MIN-DEFENDER-VAL 100.0) ; physics: 100.0 (2 Marines / 1 Zealot) minimum defender floor
@@ -69,9 +70,10 @@
   '(supply-depot pylon overlord))
 
 (define BO-BREACH-CORE-PREREQ-SYMS
-  '(spawning-pool roach-warren baneling-nest
-    cybernetics-core gateway
-    barracks factory barracks-reactor barracks-techlab factory-techlab))
+  '(spawning-pool roach-warren baneling-nest extractor
+    cybernetics-core gateway robotics-facility warp-gate-research assimilator
+    barracks factory barracks-reactor barracks-techlab factory-techlab
+    stimpack combat-shield concussive-shells refinery))
 
 (define (breach-essential-sym? sym)
   (not (not (or (memq sym BO-BREACH-COMBAT-UNIT-SYMS)
@@ -267,11 +269,24 @@
                           (= (owm-home-prod-count owm) 0)
                           (>= frame 1680))))))) ; pro-data: >= 1:15 scouted empty P/T main = proxy
 
+(define (early-rush-unit-signature? owm fp frame)
+  (and (<= frame BO-EARLY-RUSH-UNIT-MAX-FR)
+       (let* ([sum (resolve-owm-summary owm)]
+              [ku (if sum (opponent-world-summary-known-unit-counts sum) (hasheq))]
+              [ecnt (lambda (sym)
+                      (max (if (frame-perception? fp) (fp-enemy-count fp sym) 0)
+                           (ht-int ku sym 0)))])
+         (or (>= (ecnt 'marauder) 1) ; pro-data: >= 1 Marauder before 3:45 signals proxy/tech pressure
+             (>= (ecnt 'siege-tank) 1) ; pro-data: >= 1 Siege Tank before 3:45 signals 1-base push
+             (>= (ecnt 'siege-tank-sieged) 1)
+             (>= (ecnt 'cyclone) 1) ; pro-data: >= 1 Cyclone before 3:45 signals early Factory pressure
+             (>= (ecnt 'reaper) 2))))) ; pro-data: >= 2 Reapers before 3:45 signals multi-Reaper rush
+
 ;; True ONLY when verified scouting / combat evidence confirms the opponent skipped expanding:
 ;;   1. Overdue expansion pad was actually inspected after `nat-pro-frame` / `third-pro-frame`
 ;;      and confirmed empty within the last 75s, OR
 ;;   2. >= 3 enemy production structures or an offensive proxy structure observed on 1 base, OR
-;;   3. Real multi-unit enemy attack (`visible-army-val >= 300.0`) arrived before 4:00.
+;;   3. Real multi-unit enemy attack (`visible-army-val >= 200.0`) arrived before 4:00.
 (define (verified-enemy-stopped-expanding? owm fp our-race enemy-race frame)
   (define sum (resolve-owm-summary owm))
   (define conf-b
@@ -313,9 +328,10 @@
     (verified-proxy-or-missing-prod? owm fp enemy-race frame))
 
   (define early-multi-unit-attack?
-    (and (<= frame BO-EARLY-ATTACK-MAX-FRAME) ; pro-data: <= 4:00 early multi-unit pressure arrival
-         (frame-perception? fp)
-         (>= (fp-enemy-visible-army-val fp) BO-EARLY-ATTACK-MIN-VAL)))
+    (or (early-rush-unit-signature? owm fp frame)
+        (and (<= frame BO-EARLY-ATTACK-MAX-FRAME) ; pro-data: <= 4:00 early multi-unit pressure arrival
+             (frame-perception? fp)
+             (>= (fp-enemy-visible-army-val fp) BO-EARLY-ATTACK-MIN-VAL))))
 
   (not (not (or pad-inspected-empty?
                 (and (<= conf-b 1) (or (>= obs-prod-cnt 3) proxy-bldg-1b?)) ; pro-data: >= 3 1-base prod = all-in
@@ -517,6 +533,8 @@
                       (> (ht-int (opponent-world-summary-known-bldg-counts sum) 'bunker) 0))))))
   (define one-base-allin?
     (or multi-fac-rush-flood?
+        (and (<= conf-enemy-bases 1)
+             (early-rush-unit-signature? owm fp frame))
         (and verified-1base-ev?
              (or (>= frame BO-ALLIN-DETECT-MIN-FRAME) ; pro-data: >= 115s verified 1-base non-expanding all-in
                  (eq? (owm-scenario-anomaly owm race) 'allin-base-deficit)
@@ -814,12 +832,19 @@
   (define rush-defend-cheese-hold?
     (and (eq? eff-branch-reason 'cheese-rush-defend)
          enemy-rush-emergency-hold?))
+  (define protoss-early-proxy-or-3rax-rush?
+    (and (eq? race 'Protoss)
+         (< frame 4500) ; pro-data: <= 3:20 verified early proxy / 1-base 3-facility rush window
+         (<= est-eb 1) ; physics: <= 1 confirmed enemy base
+         (or (bo-scout-signals-enemy-proxy-or-missing-prod? scouts)
+             (>= bel-eprod 3)))) ; pro-data: >= 3 1-base enemy production facilities before 3:20 = all-in rush
   (define eff-forced-posture
     (or (bo-front-result-forced-posture raw-front)
         (cond
           [(bo-scout-signals-enemy-worker-rush? scouts) 'defend-worker-rush]
           [(or (bo-scout-signals-enemy-cannon-rush? scouts)
                (and (bo-scout-signals-enemy-early-pool? scouts) (< frame 4500)) ; pro-data: <= 3:20 early pool defense
+               protoss-early-proxy-or-3rax-rush?
                under-home-pressure?
                enemy-flood-rush?
                cheese-rush-emergency-grad?
@@ -842,6 +867,91 @@
   (define directives-ht (make-hasheq))
   (define swap-orders-rev '())
   (define repaired-rev '())
+
+  ;; Terran rush-defense invariants (active both pre- and post-handoff):
+  ;; 1. Defer `factory-techlab` vs `>= 2` Reapers until `>= 2` produced Hellions & `>= 3` Hellion+Tank;
+  ;;    immediately train `hellion` on any open `factory-naked` slot so Factory never idles.
+  ;; 2. Guarantee `>= 1` front `'bunker` before `5:30` (`7392f`) under early ground rush when `bunker == 0`.
+  (define ku-bo (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+  (define (bo-ecnt sym)
+    (max (if (frame-perception? fp) (fp-enemy-count fp sym) 0) (ht-int ku-bo sym 0)))
+  (define e-reaper-bo (bo-ecnt 'reaper))
+  (define e-marauder-bo (bo-ecnt 'marauder))
+  (define prod-hellion-bo (ht-int (macro-engine-state-produced-units st) 'hellion 0))
+  (define live-fac-units-bo
+    (+ (ht-int (bo-eval-world-live-units world) 'hellion 0)
+       (ht-int (bo-eval-world-live-units world) 'hellbat 0)
+       (ht-int (bo-eval-world-live-units world) 'siege-tank 0)
+       (ht-int (bo-eval-world-live-units world) 'siege-tank-sieged 0)))
+  (define e-rax-bo
+    (max (if (frame-perception? fp) (fp-enemy-count fp 'barracks) 0)
+         (if sum (ht-int (opponent-world-summary-known-bldg-counts sum) 'barracks 0) 0)))
+  (define defer-ftl-for-hellions?
+    (and (eq? race 'Terran)
+         (<= frame 9408) ; pro-data: <= 7:00 anti-Reaper Hellion stabilization window
+         (or (>= e-reaper-bo 2) ; pro-data: >= 2 Reapers require Hellions before locking Factory on TechLab
+             (and (>= e-rax-bo 3) (= e-marauder-bo 0))) ; pro-data: >= 3 naked Barracks (3-Rax Reaper) holds Factory for Hellions
+         (or (< (ht-int (bo-eval-world-live-units world) 'hellion 0) 2) ; physics: >= 2 live completed Hellions on map
+             (< prod-hellion-bo 2)
+             (< live-fac-units-bo 3)))) ; pro-data: >= 2 produced Hellions and >= 3 Factory units
+  (when (and defer-ftl-for-hellions?
+             (> (ledger-open-slot-count ledger 'factory-naked) 0))
+    (define hnode (lookup-sc2-tech-node 'hellion))
+    (when hnode
+      (ledger-try-commit!
+       ledger
+       (ledger-request 'hellion 'bo 'T0-survival 'train
+                       (sc2-tech-node-min-cost hnode) (sc2-tech-node-gas-cost hnode)
+                       (sc2-tech-node-supply-cost hnode) 'factory-naked
+                       (tech-node-slot-duration-sec hnode) 1 #f 'anti-reaper-hellion))))
+  (define rush-post-bo
+    (max (owm-inferred-proxy-rush-floor owm)
+         (if sum (opponent-world-summary-rush-posterior-floor sum) 0.0)
+         (let ([anch-bo (macro-step-input-anchors-xy input)])
+           (if (and (hash? anch-bo) (real? (hash-ref anch-bo 'rush-posterior #f)))
+               (exact->inexact (hash-ref anch-bo 'rush-posterior 0.0))
+               0.0))
+         (if (or (eq? eff-forced-posture 'defend-rush)
+                 (bo-scout-signals-enemy-proxy-or-missing-prod? scouts)
+                 (bo-scout-signals-enemy-1base-allin? scouts))
+             0.75 ; pro-data: >= 0.70 early ground rush posterior
+             0.0)))
+  (define open-def-bo?
+    (> (+ (ledger-open-slot-count ledger 'barracks)
+          (ledger-open-slot-count ledger 'barracks-reactor)
+          (ledger-open-slot-count ledger 'barracks-techlab)
+          (ledger-open-slot-count ledger 'factory))
+       0))
+  (define contested-low-min-bo?
+    (and (frame-perception? fp)
+         (fp-enemy-near-th-26? fp)
+         real-home-threat?
+         (< (resource-ledger-avail-min ledger) 150) ; physics: < 150M leaves < 50M for Marine defender on open Barracks
+         open-def-bo?))
+  (when (and (eq? race 'Terran)
+             (<= frame 7392) ; pro-data: <= 5:30 early ground rush front-Bunker window
+             (not (bo-scout-signals-enemy-worker-rush? scouts))
+             (not contested-low-min-bo?)
+             (>= (count-equivalent-structures (bo-eval-world-ready-buildings world) 'barracks) 1)
+             (= (count-equivalent-structures (bo-eval-world-total-buildings world) 'bunker) 0)
+             (or (bo-scout-signals-enemy-proxy-or-missing-prod? scouts)
+                 (and (<= est-eb 1)
+                      (or (>= e-marauder-bo 2)
+                          (and (>= rush-post-bo 0.70) ; governor-param: >= 0.70 1-base ground rush posterior triggers front Bunker
+                               (or (< e-reaper-bo 2) (> e-marauder-bo 0)))))
+                 (and real-home-threat? (>= e-marauder-bo 2)))) ; pro-data: >= 2 Marauders attacking home warrants Bunker
+    (define bnode (lookup-sc2-tech-node 'bunker))
+    (when bnode
+      (define b-anchors (macro-step-input-anchors-xy input))
+      (define b-place (if (>= (bo-eval-world-ready-bases world) 2) 'natural 'main))
+      (define b-xy (and (hash? b-anchors) (hash-ref b-anchors b-place #f)))
+      (hash-set! directives-ht 'bunker (bo-directives #f 0 #f b-place #f #t))
+      (define breq
+        (ledger-request 'bunker 'bo 'T0-survival 'build
+                        (sc2-tech-node-min-cost bnode) (sc2-tech-node-gas-cost bnode) 0
+                        'worker (tech-node-slot-duration-sec bnode) 1 b-xy 'rush-front-bunker))
+      (unless (ledger-try-commit! ledger breq)
+        (ledger-reserve! ledger (struct-copy ledger-request breq [tier 'T1-core])))))
 
   ;; 3. Execute / reserve frontier steps when opening is still active
   (unless eff-handoff?
@@ -980,15 +1090,23 @@
                    (not cheese-followup-active?))
               (memq (bo-playbook-archetype next-pb) '(reactive-defense anti-rush defend-rush defensive-anti-allin))))
         (define skip-greedy-under-rush?
-          (or (and contested-base-breach?
+          (or (and defer-ftl-for-hellions?
+                   (eq? raw-sym 'factory-techlab))
+              (and contested-base-breach?
                    (not (breach-essential-sym? raw-sym)))
               (and (memq eff-forced-posture '(defend-worker-rush defend-rush))
                    (or (not reactive-defense-pb?)
                        (and active-base-breach?
-                            (memq raw-sym '(refinery assimilator extractor orbital-command command-center nexus hatchery lair))))
+                            (memq raw-sym '(orbital-command command-center nexus hatchery lair))))
                    (not (and (eq? (bo-step-kind step) 'train)
-                             (memq raw-sym '(marine marauder zealot stalker adept zergling roach queen))))
-                   (not (memq raw-sym '(bunker shield-battery photon-cannon spine-crawler spawning-pool gateway cybernetics-core barracks supply-depot pylon overlord))))))
+                             (memq raw-sym '(marine marauder hellion siege-tank zealot stalker adept immortal zergling baneling roach ravager queen))))
+                   (not (memq raw-sym
+                              '(bunker shield-battery photon-cannon spine-crawler spore-crawler
+                                spawning-pool roach-warren baneling-nest queen extractor
+                                gateway cybernetics-core robotics-facility warp-gate-research assimilator
+                                barracks barracks-techlab barracks-reactor factory factory-techlab
+                                stimpack combat-shield concussive-shells siege-tank refinery
+                                supply-depot pylon overlord))))))
 
         (cond
           [retire-late-reaper?
@@ -1049,7 +1167,11 @@
                  (or act-sym raw-sym)))
            (define node (lookup-sc2-tech-node eff-sym))
            (cond
-             ;; Skip repaired non-essential prereqs (e.g. `refinery`/`starport`) during contested base breach
+             ;; Skip `factory-techlab` prereq repair while stabilizing with Hellions vs >= 2 Reapers
+             [(and defer-ftl-for-hellions? (eq? eff-sym 'factory-techlab))
+              (when (pair? (cdr steps))
+                (loop-steps (cdr steps) blocked-slots))]
+             ;; Skip repaired non-essential prereqs (e.g. `starport`) during contested base breach
              [(and contested-base-breach? (not (breach-essential-sym? eff-sym)))
               (when (pair? (cdr steps))
                 (loop-steps (cdr steps) blocked-slots))]

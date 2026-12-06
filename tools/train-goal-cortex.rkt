@@ -23,7 +23,8 @@
 ;;   4. 115 / 295 Tactical Arena Analytical Policy-Gradient (`L_SAC-PG`).
 ;; =============================================================================
 
-(require json
+(require file/sha1
+         json
          racket/cmdline
          racket/file
          racket/fixnum
@@ -34,6 +35,7 @@
          racket/path
          racket/random
          racket/string
+         racket/vector
          "../lib/neural/goal-cortex-weights.rkt"
          "../lib/neural/goal-cortex.rkt"
          "rl-pro-tactics-scorer.rkt")
@@ -362,8 +364,16 @@
     (flclamp (fl+ (fl* 1.45 (flmax 0.0 (fl- (fl- 0.0 bp0) 0.18)))
                   (fl* 0.45 mt0))
              0.0 1.0))
+  (define post-pressure-wk-rec?
+    (and (fl< ht0 0.18) (fl< ch0 0.22) (fl<= bd0 0.0)
+         (fl< cap0 0.34) (fl< sat0 0.66)))
+  (define post-pressure-reexpand?
+    (and (fl< ht0 0.16) (fl< ch0 0.22) (fl<= bd0 -0.26)
+         (fl<= cap0 0.52) (fl>= bp0 -0.66)
+         (fl>= sat0 0.88) (or (fl>= pu0 0.22) (fl>= mb0 0.16))))
+  (define def-cap-floor (if post-pressure-wk-rec? 0.48 0.36))
   (define w-def-cap
-    (fl* w-max (flclamp (fl- 0.98 (fl* 0.60 deficit-sev)) 0.36 0.98)))
+    (fl* w-max (flclamp (fl- 0.98 (fl* 0.60 deficit-sev)) def-cap-floor 0.98)))
 
   ;; 12 steps x 5.0s = 60.0s closed-loop macro trajectory integration
   (for ([st-i (in-range 12)])
@@ -429,13 +439,20 @@
       (set! m-cur (flmax 0.0 (fl- m-cur drain-waste)))
       (set! wasted-infra-m (fl+ wasted-infra-m drain-waste)))
 
-    ;; 1. Expansion spend (350M -> +1 base after lag; escrowed out of m-cur; destroyed if attempted into timing/cheese/breach!)
+    ;; Gas-starved tech/infra reservation lock (`sav` deadlock when `gdr > 1.05` & low gas without AA crisis)
+    (when (and (fl> gdr 1.05) (fl< g-cur 110.0) (fl< aad0 0.18) (fl> (flmax a2 a4) 0.54))
+      (define sav-waste (flmin (fl* 0.30 m-cur)
+                               (fl* 75.0 (fl* (fl- (flmax a2 a4) 0.45) (flmin 1.5 (fl- gdr 0.90))))))
+      (set! m-cur (flmax 0.0 (fl- m-cur sav-waste)))
+      (set! wasted-infra-m (fl+ wasted-infra-m sav-waste)))
+
+    ;; 1. Expansion spend (350M -> +1 base after lag; escrowed out of m-cur; allowed in saturated 1-2b post-pressure catchup)
     (define m-exp-escrow (flmin m-cur (fl* m-cur (fl* 0.52 s-exp))))
     (set! m-cur (fl- m-cur m-exp-escrow))
     (set! pend-exp (fl+ pend-exp m-exp-escrow))
     (cond
-      [(or (fl> ht0 0.50) (fl> ch0 0.50) (fl<= bp0 -0.24))
-       ;; Escrowing minerals for an expansion while outnumbered / under timing pressure starves immediate army!
+      [(or (fl> ht0 0.50) (fl> ch0 0.50) (and (fl<= bp0 -0.24) (not post-pressure-reexpand?)))
+       ;; Escrowing minerals for an expansion while outnumbered on >=3 bases or under active breach/cheese starves army!
        (set! wasted-infra-m (fl+ wasted-infra-m (fl* 0.92 m-exp-escrow)))
        (set! pend-exp 0.0)]
       [(fl>= pend-exp 340.0)
@@ -613,18 +630,22 @@
               (if (and (fl< end-acap 0.72) (fl> end-mb 0.62))
                   (fl* 0.28 (fl- end-mb 0.55))
                   0.0))))
-  ;; Discounted post-60s worker/expansion continuation NPV in peaceful unsaturated or base-deficit states
+  ;; Discounted post-60s worker/expansion continuation NPV in peaceful unsaturated or post-pressure catchup states
   (define peaceful-macro?
     (and (fl> bp0 -0.22) (fl< ht0 0.12) (fl< mt0 0.18) (fl< ch0 0.22)))
   (define exp-cont-npv
-    (if (and peaceful-macro?
-             (or (and (fl>= sat0 0.68) (fl< cap0 0.66) (fl>= mb0 0.30))
-                 (fl<= bd0 -0.34)))
-        (fl* 0.14 a1)
-        0.0))
+    (cond
+      [post-pressure-reexpand? (fl* 0.18 a1)]
+      [(and peaceful-macro?
+            (or (and (fl>= sat0 0.68) (fl< cap0 0.66) (fl>= mb0 0.30))
+                (fl<= bd0 -0.34)))
+       (fl* 0.14 a1)]
+      [else 0.0]))
   (define larva-econ-term
     (fl+ exp-cont-npv
          (cond
+           [post-pressure-wk-rec?
+            (if (fl> iz 0.5) (fl* 0.28 larva-wk-frac) (fl* 0.24 a0))]
            [(and peaceful-macro? (fl< sat0 0.85) (fl< cap0 0.72))
             (if (fl> iz 0.5) (fl* 0.38 larva-wk-frac) (fl* 0.22 a0))]
            [(and (fl> iz 0.5) (fl< sat0 0.85) (fl< ht0 0.15) (fl>= mt0 0.30) (fl<= mt0 0.58))
@@ -735,7 +756,7 @@
                                 1.0 0.0 0.0 0.0 (urand 0.12 0.32) -0.18 -0.18
                                 (urand 0.0 0.08) (urand 0.36 0.54) -0.15 0.48 0.05
                                 0.0 0.15 (urand 0.25 0.50) iz it ip)])
-               (push-state! (- -4100 sub-idx) rsym x 4.6))
+               (push-state! (- -4100 sub-idx) rsym x (if (eq? rsym 'Zerg) 9.6 4.6)))
              (let ([x (flvector (urand 0.45 0.95) (urand 0.25 0.72) (urand 0.10 0.50) (urand 0.05 0.40)
                                 (urand 0.40 0.80) (urand 0.20 0.65) 0.0 (urand -0.40 0.10) 0.0 0.0
                                 0.0 0.0 0.0 0.0 (urand 0.06 0.28) -0.40 -0.40
@@ -903,6 +924,71 @@
                      worst-r 1.65 0.0 0.0 0.0 0.0 0.0)
                     neg-windows))))
 
+    ;; Post-loop orthogonal GRPO block: 180 post-pressure worker-depleted & 2b-catchup states
+    ;; (evaluated after the 2,880 base states so base PRNG trajectories stay 100% invariant!)
+    (define rec-basis
+      (vector-append basis-candidates
+                     (vector (flvector 0.92 0.18 0.45 0.35 0.25 0.88 0.03 0.88 0.24 0.04)
+                             (flvector 0.52 0.88 0.55 0.45 0.30 0.86 0.03 0.87 0.24 0.04)
+                             (flvector 0.05 0.04 0.88 0.38 0.36 0.94 0.03 0.86 0.28 0.03))))
+    (define n-rbas (vector-length rec-basis))
+    (for ([ri (in-range 180)])
+      (define-values (rsym iz it ip) (race-flags ri))
+      (define sidx (quotient ri 3))
+      (define x
+        (case (modulo sidx 3)
+          [(0)
+           (let ([bp (urand -0.78 -0.24)] [vp (urand -0.40 0.60)])
+             (flvector (urand 0.22 0.50) (urand 0.10 0.28) (urand 0.10 0.52) (urand 0.06 0.42)
+                       (urand 0.35 0.80) (urand 0.15 0.45) (urand 0.0 0.30) (urand -0.60 -0.05) 0.0 0.0
+                       1.0 0.0 (urand -0.35 0.10) (urand -0.10 0.20) (urand 0.08 0.30)
+                       vp bp (urand 0.0 0.12) (urand 0.35 0.92) (urand -0.60 -0.15) (urand 0.22 0.55) (urand 0.0 0.12)
+                       0.0 (urand 0.15 0.60) (urand 0.22 0.56) iz it ip))]
+          [(1)
+           (let ([bp (urand -0.60 -0.24)] [vp (urand -0.35 0.60)])
+             (flvector (urand 0.90 1.16) (urand 0.38 0.50) (urand 0.24 0.66) (urand 0.10 0.52)
+                       (urand 0.35 0.82) (urand 0.15 0.45) (urand 0.24 0.62) (urand -0.86 -0.34) 0.0 0.0
+                       1.0 0.0 (urand -0.40 0.15) (urand -0.10 0.20) (urand 0.16 0.40)
+                       vp bp (urand 0.0 0.10) (urand 0.35 0.88) (urand -0.55 -0.15) (urand 0.24 0.56) (urand 0.0 0.12)
+                       0.0 (urand 0.15 0.60) (urand 0.32 0.68) iz it ip))]
+          [else
+           (let ([bp (urand -0.72 -0.38)] [vp (urand -0.58 -0.24)])
+             (flvector (urand 0.80 0.96) (urand 0.60 0.86) (urand 0.20 0.46) (urand 0.28 0.56)
+                       (urand 0.0 0.35) (urand 0.0 0.25) 0.0 (urand 0.08 0.42) 0.0 0.0
+                       (if (> (random) 0.5) 1.0 0.0) 0.0 (urand -0.60 -0.25) (urand -0.05 0.25) (urand 0.0 0.32)
+                       vp bp (urand 0.04 0.18) (urand 0.32 0.64) (urand -0.58 -0.28) (urand 0.20 0.36) (urand 0.0 0.18)
+                       0.0 (urand 0.0 0.35) (urand 0.45 0.65) iz it ip))]))
+      (define r-sum 0.0)
+      (define best-b 0)
+      (define best-r -999.0)
+      (define r-vec (make-flvector n-rbas 0.0))
+      (for ([b (in-range n-rbas)])
+        (define-values (rg _zt) (simulate-fast-closed-loop-60s x (vector-ref rec-basis b) phi-mdl))
+        (flvector-set! r-vec b rg)
+        (set! r-sum (fl+ r-sum rg))
+        (when (fl> rg best-r) (set! best-r rg) (set! best-b b)))
+      (define mu-r (fl/ r-sum (exact->inexact n-rbas)))
+      (define std-r (flmax 0.05 (flsqrt (fl/ (for/fold ([vs 0.0]) ([b (in-range n-rbas)])
+                                               (define d (fl- (flvector-ref r-vec b) mu-r))
+                                               (fl+ vs (fl* d d)))
+                                             (exact->inexact n-rbas)))))
+      (define gacc (make-flvector HEAD-DIM 0.0))
+      (define gz 0.0)
+      (for ([b (in-range n-rbas)])
+        (define ah (fl/ (fl- (flvector-ref r-vec b) mu-r) std-r))
+        (when (fl>= ah 1.0)
+          (define wg (flexp (flclamp (fl* 5.5 (fl- ah 1.55)) -20.0 6.0)))
+          (define ab (vector-ref rec-basis b))
+          (set! gz (fl+ gz wg))
+          (for ([k (in-range HEAD-DIM)])
+            (flvector-set! gacc k (fl+ (flvector-ref gacc k) (fl* wg (flvector-ref ab k)))))))
+      (define ract
+        (if (fl> gz 1e-9)
+            (for/flvector #:length HEAD-DIM ([k (in-range HEAD-DIM)]) (fl/ (flvector-ref gacc k) gz))
+            (vector-ref rec-basis best-b)))
+      (define rid (if (even? sidx) (- -6100 sidx) (- -6300 sidx)))
+      (set! out-samples (cons (cortex-sample rid rsym x ract 4.2) out-samples)))
+
     (if return-neg?
         (values (reverse out-samples) (reverse neg-windows))
         (reverse out-samples))))
@@ -911,22 +997,40 @@
 ;; 3. Dataset Builders (`extract-pro-replay-dataset` & `build-multi-source-rl-dataset`)
 ;; -----------------------------------------------------------------------------
 
-;; Pure IQL weight converter: weights replay transition `(z_t, a_t)` SOLELY by
-;; `exp((min(Q_1, Q_2)(z_t, a_t) - V_psi(z_t)) / beta)`!
+;; IQL weight converter: weights replay transition `(z_t, a_t)` by IQL advantage
+;; while smoothly down-weighting drip-feed / siege-zero-dps attrition (`trickle-pen`)
+;; and passive 2-base freeze, and rewarding clean post-pressure re-expansion & worker recovery.
 (define (rl-window->iql-cortex-sample w [source-scale 1.0])
   (define adv (rl-trajectory-window-advantage w))
-  ;; In Kostrikov et al. IQL, suboptimal negative-advantage actions receive exponentially
-  ;; decayed weight exp(A_IQL / beta), while high-Q demonstrations receive strong positive weight!
-  (define iql-w
+  (define x (rl-trajectory-window-x w))
+  (define yb (rl-trajectory-window-y-beh w))
+  (define tp (rl-trajectory-window-trickle-pen w))
+  (define sat (flvector-ref x 0))
+  (define cap (flvector-ref x 1))
+  (define bd  (flvector-ref x 7))
+  (define ch  (flvector-ref x 9))
+  (define ht  (flvector-ref x 17))
+  (define trickle-mult (flexp (fl* -4.5 (flmax 0.0 tp))))
+  (define recovery-mult
+    (cond
+      [(and (fl<= tp 0.02) (fl< ht 0.18) (fl< ch 0.22) (fl<= bd -0.20) (fl<= cap 0.56)
+            (or (fl>= (flvector-ref yb 1) 0.40)
+                (and (fl<= cap 0.42) (fl>= (flvector-ref yb 0) 0.55))))
+       1.35]
+      [(and (fl< ht 0.18) (fl< ch 0.22) (fl<= bd -0.28) (fl>= sat 0.88) (fl<= cap 0.55)
+            (fl< (flvector-ref yb 1) 0.10))
+       0.25]
+      [else 1.0]))
+  (define base-iql
     (if (fl>= adv 0.0)
         (fl* source-scale (rl-trajectory-window-awr-weight w))
         (fl* source-scale (fl* 0.12 (rl-trajectory-window-awr-weight w)))))
   (cortex-sample
    (rl-trajectory-window-replay-id w)
    (rl-trajectory-window-race-sym w)
-   (rl-trajectory-window-x w)
-   (rl-trajectory-window-y-beh w)
-   iql-w))
+   x
+   yb
+   (fl* base-iql (fl* trickle-mult recovery-mult))))
 
 ;; Backward-compatible 6-value extractor used by `tests/goal-cortex-test.rkt`
 (define (extract-pro-replay-dataset corpus-dir #:max-replays [max-replays 260])
@@ -959,17 +1063,85 @@
           (length grpo-samples)
           race-counts))
 
-;; Full Wave 31 Dataset + IQ-Learn Potential + Twin-Critic IQL + Closed-Loop GRPO Builder
+(define LEGACY-V1-COHORTS
+  (hash "v1_full_by_bot" #t "v1_pre_by_bot" #t "v1_post_by_bot" #t "v1_w27_by_bot" #t "v1_w28_by_bot" #t))
+
+(define (replay-sha1-key path)
+  (with-handlers ([exn:fail? (lambda (_) #f)])
+    (define sz (file-size path))
+    (and (> sz 32)
+         (call-with-input-file path
+           (lambda (in) (string-append (number->string sz) ":" (bytes->hex-string (sha1-bytes in))))))))
+
+(define (stage-deduplicated-mothman-replays! prod-dir-or-dirs pro-corpus-dir
+                                             [stage-root "/tmp/w33_neural/mothman_dedup_stage"])
+  (define roots (if (list? prod-dir-or-dirs) prod-dir-or-dirs (list prod-dir-or-dirs)))
+  (define pro-hashes (make-hash))
+  (when (and pro-corpus-dir (directory-exists? pro-corpus-dir))
+    (for ([p (in-directory pro-corpus-dir)]
+          #:when (and (file-exists? p) (string-suffix? (path->string p) ".SC2Replay")))
+      (define hk (replay-sha1-key p))
+      (when hk (hash-set! pro-hashes hk #t))))
+  (when (directory-exists? stage-root) (delete-directory/files stage-root #:must-exist? #f))
+  (define cohort-out (build-path stage-root "staged" "w33_dedup_by_bot"))
+  (make-directory* cohort-out)
+  (define seen-match (make-hash))
+  (define seen-hash  (make-hash))
+  (define (try-stage! bname rf)
+    (define rbase (path->string (file-name-from-path rf)))
+    (define m (regexp-match #rx"^([0-9]+)_" rbase))
+    (define mkey (cons bname (if m (string-append "match:" (cadr m)) rbase)))
+    (define hk (replay-sha1-key rf))
+    (when (and hk (not (hash-has-key? pro-hashes hk))
+               (not (hash-has-key? seen-match mkey))
+               (not (hash-has-key? seen-hash (cons bname hk))))
+      (hash-set! seen-match mkey #t)
+      (hash-set! seen-hash (cons bname hk) #t)
+      (define bdir (build-path cohort-out bname))
+      (make-directory* bdir)
+      (define dst (build-path bdir rbase))
+      (unless (file-exists? dst) (make-file-or-directory-link (path->complete-path rf) dst))))
+  (define (scan-flat-dir! d)
+    (when (directory-exists? d)
+      (for ([rf (in-list (sort (directory-list d #:build? #t)
+                               (lambda (a b) (string<? (path->string a) (path->string b)))))]
+            #:when (and (file-exists? rf) (string-suffix? (path->string rf) ".SC2Replay")))
+        (define m (regexp-match #rx"^([0-9]+)_(.+)_vs_(.+)\\.SC2Replay$" (path->string (file-name-from-path rf))))
+        (when m
+          (for ([bn (in-list (list (caddr m) (cadddr m)))])
+            (when (and (string-prefix? bn "Mothman-") (or (string-suffix? bn "2") (string-suffix? bn "C")))
+              (try-stage! bn rf)))))))
+  (for ([rd (in-list roots)] #:when (and rd (directory-exists? rd)))
+    (define stg (build-path rd "staged"))
+    (when (directory-exists? stg)
+      (for ([cp (in-list (sort (directory-list stg #:build? #t) (lambda (a b) (string<? (path->string a) (path->string b)))))]
+            #:when (directory-exists? cp))
+        (define cn (path->string (file-name-from-path cp)))
+        (when (and (string-suffix? cn "_by_bot") (not (string-suffix? cn "_ext_by_bot")) (not (hash-has-key? LEGACY-V1-COHORTS cn)))
+          (for ([bd (in-list (sort (directory-list cp #:build? #t) (lambda (a b) (string<? (path->string a) (path->string b)))))]
+                #:when (directory-exists? bd))
+            (define bn (path->string (file-name-from-path bd)))
+            (for ([rf (in-list (sort (directory-list bd #:build? #t) (lambda (a b) (string<? (path->string a) (path->string b)))))]
+                  #:when (and (file-exists? rf) (string-suffix? (path->string rf) ".SC2Replay")))
+              (try-stage! bn rf))))))
+    (scan-flat-dir! (build-path rd "raw"))
+    (scan-flat-dir! rd))
+  stage-root)
+
+;; Full Wave 33 Dataset + IQ-Learn Potential + Twin-Critic IQL + Closed-Loop GRPO Builder
 (define (build-multi-source-rl-dataset
          #:pro-corpus-dir [pro-corpus-dir "/home/sjaconette/repos/mothman-sc2-bot/replays/pro_corpus"]
          #:pro-deep-path [pro-deep-path #f]
          #:prod-replays-dir [prod-replays-dir #f]
          #:prod-replays-dirs [prod-replays-dirs
-                              '("/tmp/prod_replays_dec04"
+                              '("/home/sjaconette/repos/mothman-sc2-bot/replays/mothman_corpus"
+                                "/tmp/prod_replays_dec04"
                                 "/tmp/prod_replays_dec05"
                                 "/tmp/prod_replays_w29"
                                 "/tmp/prod_replays_w30"
-                                "/tmp/prod_replays_w31")]
+                                "/tmp/prod_replays_w31"
+                                "/tmp/prod_replays_w32"
+                                "/tmp/prod_replays_w32/run_47619401471")]
          #:scenarios-path [scenarios-path "/home/sjaconette/repos/mothman-sc2-bot/tools/arena-scenarios.json"]
          #:empirical-arena-path [empirical-arena-path "/tmp/mothman_v2_media/w27_tactics_arena_core.json"]
          #:max-pro-replays [max-pro-replays 500])
@@ -980,8 +1152,9 @@
                                   #:max-replays max-pro-replays
                                   #:phi-model init-phi))
   (define eff-prod-dirs (or prod-replays-dir prod-replays-dirs))
+  (define staged-mm-root (stage-deduplicated-mothman-replays! eff-prod-dirs pro-corpus-dir))
   (define-values (mm-all0 mm-tr0 mm-va0 n-mm-reps mm-w mm-l mm-d _mm-iql0)
-    (extract-mothman-arena-rl-windows eff-prod-dirs specs-ht #:phi-model init-phi))
+    (extract-mothman-arena-rl-windows staged-mm-root specs-ht #:phi-model init-phi))
 
   ;; Stage A: Fit IQ-Learn Neural State Potential `Phi_theta(z)` across all GM + Mothman training windows
   (define combined-raw-tr (append pro-tr0 mm-tr0))
@@ -1039,15 +1212,30 @@
   (for ([w (in-list (append pro-tr pro-va mm-all))])
     (hash-update! race-counts (rl-trajectory-window-race-sym w) add1 0))
 
-  ;; Weight replay updates SOLELY by learned IQL advantage `exp((min Q(z, a) - V_psi(z)) / beta)`!
-  ;; Filter strictly to positive-advantage IQL transitions (`A_IQL >= 0.025`) so suboptimal
-  ;; actions and passive early-clock openings never pollute the policy actor!
-  (define pro-tr-pos (filter (lambda (w) (fl>= (rl-trajectory-window-advantage w) 0.025)) pro-tr))
-  (define pro-va-pos (filter (lambda (w) (fl>= (rl-trajectory-window-advantage w) 0.025)) pro-va))
-  (define mm-tr-pos  (filter (lambda (w) (and (> (rl-trajectory-window-win-val w) 0.0)
+  ;; Filter strictly to positive-advantage IQL transitions (`A_IQL >= 0.025`) while excluding
+  ;; drip-feed / siege-zero-dps attrition (`trickle-pen >= 0.10` or suicidal siege pushes)
+  (define (clean-actor-demo? w)
+    (define x (rl-trajectory-window-x w))
+    (define yb (rl-trajectory-window-y-beh w))
+    (and (fl< (rl-trajectory-window-trickle-pen w) 0.10)
+         (not (and (fl>= (flvector-ref x 9) 0.50)
+                   (or (fl>= (flvector-ref yb 0) 0.36)
+                       (fl>= (flvector-ref yb 1) 0.28))))
+         (not (and (fl> (flmax (flvector-ref yb 6) (flvector-ref yb 9)) 0.32)
+                   (or (fl>= (flvector-ref x 21) 0.24)
+                       (and (fl< (flvector-ref x 16) -0.26) (fl< (flvector-ref x 19) -0.20)))))))
+  (define pro-tr-pos (filter (lambda (w) (and (fl< (rl-trajectory-window-trickle-pen w) 0.12)
+                                              (fl>= (rl-trajectory-window-advantage w) -0.02)))
+                             pro-tr))
+  (define pro-va-pos (filter (lambda (w) (and (fl< (rl-trajectory-window-trickle-pen w) 0.12)
+                                              (fl>= (rl-trajectory-window-advantage w) -0.02)))
+                             pro-va))
+  (define mm-tr-pos  (filter (lambda (w) (and (clean-actor-demo? w)
+                                              (> (rl-trajectory-window-win-val w) 0.0)
                                               (fl>= (rl-trajectory-window-advantage w) 0.05)))
                              mm-tr))
-  (define mm-va-pos  (filter (lambda (w) (and (> (rl-trajectory-window-win-val w) 0.0)
+  (define mm-va-pos  (filter (lambda (w) (and (clean-actor-demo? w)
+                                              (> (rl-trajectory-window-win-val w) 0.0)
                                               (fl>= (rl-trajectory-window-advantage w) 0.05)))
                              mm-va))
 
@@ -1061,14 +1249,29 @@
     (define rcnt (exact->inexact (max 1 (hash-ref actor-rc (rl-trajectory-window-race-sym w) 1))))
     (fl* base-sc (flclamp (fl/ ref-race-cnt rcnt) 0.46 1.00)))
 
-  (define pro-tr-s (map (lambda (w) (rl-window->iql-cortex-sample w (race-bal-scale 0.39 w))) pro-tr-pos))
-  (define pro-va-s (map (lambda (w) (rl-window->iql-cortex-sample w (race-bal-scale 0.39 w))) pro-va-pos))
-  (define mm-tr-s  (map (lambda (w) (rl-window->iql-cortex-sample w (race-bal-scale 0.08 w))) mm-tr-pos))
-  (define mm-va-s  (map (lambda (w) (rl-window->iql-cortex-sample w (race-bal-scale 0.08 w))) mm-va-pos))
+  (define pro-tr-s (map (lambda (w) (rl-window->iql-cortex-sample w (race-bal-scale 0.78 w))) pro-tr-pos))
+  (define pro-va-s (map (lambda (w) (rl-window->iql-cortex-sample w (race-bal-scale 0.78 w))) pro-va-pos))
+  (define mm-tr-s  (map (lambda (w) (rl-window->iql-cortex-sample w (race-bal-scale 0.28 w))) mm-tr-pos))
+  (define mm-va-s  (map (lambda (w) (rl-window->iql-cortex-sample w (race-bal-scale 0.28 w))) mm-va-pos))
 
-  (define-values (cf-tr cf-va)
+  (define (scale-cf sc s)
+    (cortex-sample (cortex-sample-replay-id s)
+                   (cortex-sample-race-sym s)
+                   (cortex-sample-x s)
+                   (cortex-sample-y s)
+                   (fl* sc (cortex-sample-weight s))))
+  (define-values (cf-tr0 cf-va0)
     (partition (lambda (s) (not (= (modulo (abs (cortex-sample-replay-id s)) 5) 0)))
                grpo-samples))
+  (define cf-tr (map (lambda (s) (scale-cf 1.52 s)) cf-tr0))
+  (define cf-va (map (lambda (s) (scale-cf 1.52 s)) cf-va0))
+
+  (define q-stride (max 1 (quotient (max 1 (length mm-tr)) 640)))
+  (define q-ascent-states
+    (for/list ([w (in-list mm-tr)]
+               [k (in-naturals 0)]
+               #:when (= (modulo k q-stride) 0))
+      (rl-trajectory-window-x w)))
 
   (define all-pg-scens
     (build-tactical-arena-pg-scenarios
@@ -1138,7 +1341,11 @@
                 'race_counts race-counts
                 'phi_model trained-phi
                 'iql_critics joint-iql
-                'mm_ope_iql mm-ope-iql)))
+                'mm_ope_iql mm-ope-iql
+                'q_ascent_states q-ascent-states
+                'pro_va pro-va
+                'specs_ht specs-ht
+                'pd_meta _meta)))
 
 ;; -----------------------------------------------------------------------------
 ;; 4. Joint Twin-Critic IQL + Differentiable Q-Ascent + GRPO + Tactical PG Optimizer
@@ -1153,15 +1360,34 @@
       (for ([i (in-range n)])
         (flvector-set! v i (* scale (- (* 2.0 (random)) 1.0))))
       v)
-    (cortex-weights
-     GOAL-PRIOR-W
-     GOAL-PRIOR-B
-     (rand-flvec (* H1-DIM FEAT-DIM) 0.08)
-     (make-flvector H1-DIM 0.0)
-     (rand-flvec (* H2-DIM H1-DIM) 0.08)
-     (make-flvector H2-DIM 0.0)
-     (rand-flvec (* HEAD-DIM H2-DIM) 0.01)
-     (make-flvector HEAD-DIM 0.0))))
+    (define (warm-plus-dormant base-v scale)
+      (define n (flvector-length base-v))
+      (define v (make-flvector n 0.0))
+      (for ([i (in-range n)])
+        (define bv (flvector-ref base-v i))
+        (flvector-set! v i (if (< (abs bv) 1e-4)
+                               (* scale (- (* 2.0 (random)) 1.0))
+                               bv)))
+      v)
+    (cond
+      [(= seed 20261299)
+       (cortex-weights
+        GOAL-PRIOR-W GOAL-PRIOR-B
+        (warm-plus-dormant GOAL-W1 0.0015) (clone-flvec GOAL-B1)
+        (warm-plus-dormant GOAL-W2 0.0015) (clone-flvec GOAL-B2)
+        (warm-plus-dormant GOAL-W3 0.0003) (clone-flvec GOAL-B3))]
+      [(>= seed 20261300)
+       (cortex-weights
+        GOAL-PRIOR-W GOAL-PRIOR-B
+        (rand-flvec (* H1-DIM FEAT-DIM) 0.15) (make-flvector H1-DIM 0.0)
+        (rand-flvec (* H2-DIM H1-DIM) 0.15) (make-flvector H2-DIM 0.0)
+        (rand-flvec (* HEAD-DIM H2-DIM) 0.06) (make-flvector HEAD-DIM 0.0))]
+      [else
+       (cortex-weights
+        GOAL-PRIOR-W GOAL-PRIOR-B
+        (rand-flvec (* H1-DIM FEAT-DIM) 0.08) (make-flvector H1-DIM 0.0)
+        (rand-flvec (* H2-DIM H1-DIM) 0.08) (make-flvector H2-DIM 0.0)
+        (rand-flvec (* HEAD-DIM H2-DIM) 0.01) (make-flvector HEAD-DIM 0.0))])))
 
 (define (clone-flvec v)
   (define n (flvector-length v))
@@ -1181,13 +1407,14 @@
    (clone-flvec (cortex-weights-w3 cw))
    (clone-flvec (cortex-weights-b3 cw))))
 
-(define (adam-step! param grad m v step lr l2-decay beta1 beta2 eps)
+(define (adam-step! param grad m v step lr l2-decay beta1 beta2 eps [anchor #f])
   (define b1-corr (- 1.0 (expt beta1 step)))
   (define b2-corr (- 1.0 (expt beta2 step)))
   (define n (flvector-length param))
   (for ([i (in-range n)])
     (define p (flvector-ref param i))
-    (define g (fl+ (flvector-ref grad i) (fl* l2-decay p)))
+    (define p0 (if anchor (flvector-ref anchor i) 0.0))
+    (define g (fl+ (flvector-ref grad i) (fl* l2-decay (fl- p p0))))
     (define mi (fl+ (fl* beta1 (flvector-ref m i)) (fl* (fl- 1.0 beta1) g)))
     (define vi (fl+ (fl* beta2 (flvector-ref v i)) (fl* (fl- 1.0 beta2) (fl* g g))))
     (flvector-set! m i mi)
@@ -1202,6 +1429,8 @@
 
 (define (train-goal-cortex-weights train-samples val-samples
                                    #:iql-critics [iql-critics #f]
+                                   #:aux-iql-critics [aux-iql-critics #f]
+                                   #:q-ascent-states [q-ascent-states '()]
                                    #:q-grad-weight [q-grad-weight 0.03]
                                    #:pg-train-scenarios [pg-train-scenarios '()]
                                    #:pg-val-scenarios [pg-val-scenarios '()]
@@ -1212,6 +1441,7 @@
                                    #:lr [base-lr 0.0026]
                                    #:l2 [l2-decay 0.0018]
                                    #:num-restarts [num-restarts 1]
+                                   #:init-seed-base [init-seed-base 20261205]
                                    #:verbose? [verbose? #t])
   (define zero-cw
     (cortex-weights GOAL-PRIOR-W GOAL-PRIOR-B
@@ -1233,7 +1463,7 @@
 
   (define best-cw (clone-weights (make-init-residual-weights 20261205)))
   (define best-val-bce prior-val-loss)
-  (define best-joint-obj (+ prior-val-loss (* 0.25 prior-pg-val-loss)))
+  (define best-joint-obj (+ prior-val-loss (* 0.28 prior-pg-val-loss)))
   (define best-restart-idx 0)
 
   (define gw1 (make-flvector (* H1-DIM FEAT-DIM) 0.0))
@@ -1327,12 +1557,19 @@
   (define n-train (vector-length train-vec))
 
   (for ([restart-idx (in-range (max 1 num-restarts))])
-    (define init-seed (+ 20261205 (* 31 restart-idx)))
+    (define init-seed (+ init-seed-base (* 31 restart-idx)))
     (define shuf-seed (+ 133730 (* 97 restart-idx)))
     (define cw (make-init-residual-weights init-seed))
+    (define use-anchor? (= init-seed 20261299))
+    (define aw1 (and use-anchor? GOAL-W1))
+    (define ab1 (and use-anchor? GOAL-B1))
+    (define aw2 (and use-anchor? GOAL-W2))
+    (define ab2 (and use-anchor? GOAL-B2))
+    (define aw3 (and use-anchor? GOAL-W3))
+    (define ab3 (and use-anchor? GOAL-B3))
     (for ([v (in-list (list mw1 vw1 mb1 vb1 mw2 vw2 mb2 vb2 mw3 vw3 mb3 vb3))])
       (zero-flvec! v))
-    (define run-best-obj (+ prior-val-loss (* 0.25 prior-pg-val-loss)))
+    (define run-best-obj (+ prior-val-loss (* 0.28 prior-pg-val-loss)))
     (define run-best-bce prior-val-loss)
 
     (define prng (make-pseudo-random-generator))
@@ -1389,9 +1626,14 @@
                 (flvector-set! y-cur k (flsigmoid (fl+ pz rz))))
 
               (define dq-da
-                (if iql-critics
-                    (iql-grad-wrt-action iql-critics x y-cur)
-                    #f))
+                (cond
+                  [(and iql-critics aux-iql-critics)
+                   (define g1 (iql-grad-wrt-action iql-critics x y-cur))
+                   (define g2 (iql-grad-wrt-action aux-iql-critics x y-cur))
+                   (for/flvector #:length HEAD-DIM ([k (in-range HEAD-DIM)])
+                     (fl* 0.5 (fl+ (flvector-ref g1 k) (flvector-ref g2 k))))]
+                  [iql-critics (iql-grad-wrt-action iql-critics x y-cur)]
+                  [else #f]))
 
               (define is-real-replay? (>= (cortex-sample-replay-id s) 0))
               (define non-combat-replay?
@@ -1400,12 +1642,13 @@
                      (fl< (flvector-ref t 8) 0.22)))
               (for ([k (in-range HEAD-DIM)])
                 (define yk (flvector-ref y-cur k))
-                (define head-mask (if (and non-combat-replay? (fx>= k 6)) 0.78 1.0))
+                (define head-mask (if (and non-combat-replay? (fx>= k 6)) 0.55 1.0))
                 (define bce-grad (fl* head-mask (fl/ (fl- yk (flvector-ref t k)) 10.0)))
-                ;; Differentiable Twin-Critic ascent on macro heads: -q_grad_weight * (dQ_min/dy_k) * y_k * (1 - y_k)
+                ;; Differentiable Twin-Critic ascent on macro heads `k < 6` plus gentler 0.30x posture Q-ascent
+                (define q-head-scale (if (fx< k 6) 1.0 0.30))
                 (define q-ascent-grad
-                  (if (and dq-da (fx< k 6))
-                      (fl* (fl- 0.0 q-grad-weight)
+                  (if dq-da
+                      (fl* (fl- 0.0 (fl* q-head-scale q-grad-weight))
                            (fl* (fl/ (flvector-ref dq-da k) 10.0)
                                 (fl* yk (fl- 1.0 yk))))
                       0.0))
@@ -1418,12 +1661,12 @@
                 (flvector-set! v i (fl* inv-bw (flvector-ref v i)))))
 
             (set! step (add1 step))
-            (adam-step! w1 gw1 mw1 vw1 step lr l2-decay 0.9 0.999 1e-8)
-            (adam-step! b1 gb1 mb1 vb1 step lr (* 0.2 l2-decay) 0.9 0.999 1e-8)
-            (adam-step! w2 gw2 mw2 vw2 step lr l2-decay 0.9 0.999 1e-8)
-            (adam-step! b2 gb2 mb2 vb2 step lr (* 0.2 l2-decay) 0.9 0.999 1e-8)
-            (adam-step! w3 gw3 mw3 vw3 step lr (* 0.85 l2-decay) 0.9 0.999 1e-8)
-            (adam-step! b3 gb3 mb3 vb3 step lr (* 0.2 l2-decay) 0.9 0.999 1e-8)
+            (adam-step! w1 gw1 mw1 vw1 step lr l2-decay 0.9 0.999 1e-8 aw1)
+            (adam-step! b1 gb1 mb1 vb1 step lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab1)
+            (adam-step! w2 gw2 mw2 vw2 step lr l2-decay 0.9 0.999 1e-8 aw2)
+            (adam-step! b2 gb2 mb2 vb2 step lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab2)
+            (adam-step! w3 gw3 mw3 vw3 step lr (* 0.85 l2-decay) 0.9 0.999 1e-8 aw3)
+            (adam-step! b3 gb3 mb3 vb3 step lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab3)
 
             ;; 2. Interleaved Analytical Tactical Policy-Gradient Step (`L_SAC-PG`)
             (set! batch-counter (add1 batch-counter))
@@ -1480,19 +1723,62 @@
                   (flvector-set! v i (fl* inv-pgw (flvector-ref v i)))))
               (set! step (add1 step))
               (define pg-lr (* 0.65 lr))
-              (adam-step! w1 gw1 mw1 vw1 step pg-lr l2-decay 0.9 0.999 1e-8)
-              (adam-step! b1 gb1 mb1 vb1 step pg-lr (* 0.2 l2-decay) 0.9 0.999 1e-8)
-              (adam-step! w2 gw2 mw2 vw2 step pg-lr l2-decay 0.9 0.999 1e-8)
-              (adam-step! b2 gb2 mb2 vb2 step pg-lr (* 0.2 l2-decay) 0.9 0.999 1e-8)
-              (adam-step! w3 gw3 mw3 vw3 step pg-lr (* 0.85 l2-decay) 0.9 0.999 1e-8)
-              (adam-step! b3 gb3 mb3 vb3 step pg-lr (* 0.2 l2-decay) 0.9 0.999 1e-8))
+              (adam-step! w1 gw1 mw1 vw1 step pg-lr l2-decay 0.9 0.999 1e-8 aw1)
+              (adam-step! b1 gb1 mb1 vb1 step pg-lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab1)
+              (adam-step! w2 gw2 mw2 vw2 step pg-lr l2-decay 0.9 0.999 1e-8 aw2)
+              (adam-step! b2 gb2 mb2 vb2 step pg-lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab2)
+              (adam-step! w3 gw3 mw3 vw3 step pg-lr (* 0.85 l2-decay) 0.9 0.999 1e-8 aw3)
+              (adam-step! b3 gb3 mb3 vb3 step pg-lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab3))
+
+            ;; 3. Interleaved Off-Policy Twin-Critic Q-Ascent (`TD3+BC / SAC-N` over training states)
+            (when (and (pair? q-ascent-states)
+                       (or aux-iql-critics iql-critics)
+                       (fl> q-grad-weight 0.0)
+                       (= (modulo batch-counter 6) 3))
+              (zero-flvec! gw1) (zero-flvec! gb1)
+              (zero-flvec! gw2) (zero-flvec! gb2)
+              (zero-flvec! gw3) (zero-flvec! gb3)
+              (define q-crit (or aux-iql-critics iql-critics))
+              (define inv-qn (fl/ 1.0 (exact->inexact (length q-ascent-states))))
+              (for ([qx (in-list q-ascent-states)])
+                (forward-hidden! qx w1 b1 w2 b2)
+                (for ([k (in-range HEAD-DIM)])
+                  (define prow (fx* k FEAT-DIM))
+                  (define rrow (fx* k H2-DIM))
+                  (define pz
+                    (for/fold ([acc (flvector-ref bp k)]) ([j (in-range FEAT-DIM)])
+                      (fl+ acc (fl* (flvector-ref wp (fx+ prow j)) (flvector-ref qx j)))))
+                  (define rz
+                    (for/fold ([acc (flvector-ref b3 k)]) ([j (in-range H2-DIM)])
+                      (fl+ acc (fl* (flvector-ref w3 (fx+ rrow j)) (flvector-ref h2 j)))))
+                  (flvector-set! y-cur k (flsigmoid (fl+ pz rz))))
+                (define dq (iql-grad-wrt-action q-crit qx y-cur))
+                (for ([k (in-range HEAD-DIM)])
+                  (define yk (flvector-ref y-cur k))
+                  (define qhs (if (fx< k 6) 1.0 0.35))
+                  (flvector-set! dz k
+                                 (fl* (fl- 0.0 (fl* qhs q-grad-weight))
+                                      (fl* (fl/ (flvector-ref dq k) 10.0)
+                                           (fl* yk (fl- 1.0 yk))))))
+                (backprop-dz! qx w1 w2 w3))
+              (for ([v (in-list (list gw1 gb1 gw2 gb2 gw3 gb3))])
+                (for ([i (in-range (flvector-length v))])
+                  (flvector-set! v i (fl* inv-qn (flvector-ref v i)))))
+              (set! step (add1 step))
+              (define q-lr (* 0.50 lr))
+              (adam-step! w1 gw1 mw1 vw1 step q-lr l2-decay 0.9 0.999 1e-8 aw1)
+              (adam-step! b1 gb1 mb1 vb1 step q-lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab1)
+              (adam-step! w2 gw2 mw2 vw2 step q-lr l2-decay 0.9 0.999 1e-8 aw2)
+              (adam-step! b2 gb2 mb2 vb2 step q-lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab2)
+              (adam-step! w3 gw3 mw3 vw3 step q-lr (* 0.85 l2-decay) 0.9 0.999 1e-8 aw3)
+              (adam-step! b3 gb3 mb3 vb3 step q-lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab3))
 
             (bloop end)))
 
-        (when (or (= ep 1) (= (modulo ep 5) 0) (= ep epochs))
+        (when #t
           (define vloss (dataset-bce-loss cw val-samples))
           (define vpg   (dataset-tactical-pg-loss cw pg-val-scenarios))
-          (define jobj  (+ vloss (* 0.25 vpg)))
+          (define jobj  (+ vloss (* 0.28 vpg)))
           (when (< jobj run-best-obj)
             (set! run-best-obj jobj)
             (set! run-best-bce vloss))
@@ -1609,10 +1895,13 @@
 
 (module+ main
   (define max-replays 500)
-  (define epochs 54)
-  (define lr 0.0026)
-  (define l2 0.0018)
-  (define pg-weight 1.24)
+  (define epochs 18)
+  (define lr 0.000185)
+  (define l2 0.0020)
+  (define pg-weight 3.05)
+  (define q-grad-weight 0.60)
+  (define num-restarts 1)
+  (define init-seed-base 20261299)
   (define eval-only? #f)
   (define metrics-json-out #f)
   (define corpus-dir "/home/sjaconette/repos/mothman-sc2-bot/replays/pro_corpus")
@@ -1626,6 +1915,9 @@
    [("--lr") l "Base Adam learning rate" (set! lr (string->number l))]
    [("--l2") d "L2 weight decay on residual MLP" (set! l2 (string->number d))]
    [("--pg-weight") pw "Tactical Policy-Gradient weight" (set! pg-weight (string->number pw))]
+   [("--q-grad-weight") qw "Twin-Critic dQ/da ascent weight" (set! q-grad-weight (string->number qw))]
+   [("--restarts") rs "Multi-start count" (set! num-restarts (max 1 (string->number rs)))]
+   [("--weights-out") wp "Output weights .rkt path" (set! weights-out wp)]
    [("--metrics-json") p "Optional JSON output path for training metrics" (set! metrics-json-out p)]
    [("--eval-only") "Evaluate without writing weights" (set! eval-only? #t)])
 
@@ -1641,6 +1933,7 @@
   (define trained-phi (hash-ref ds-meta 'phi_model))
   (define joint-iql   (hash-ref ds-meta 'iql_critics))
   (define mm-ope-iql  (hash-ref ds-meta 'mm_ope_iql joint-iql))
+  (define q-states    (hash-ref ds-meta 'q_ascent_states '()))
 
   (printf "[RL-DATA] Extracted & fit Phi_theta + Twin-Critic IQL in ~as:\n" (~r dt-extract #:precision '(= 2)))
   (printf "  Pro=~a reps (~a win) + Mothman=~a reps (~aW-~aL-~aD, ~a win) = ~a real transitions + GRPO=~a rollouts + ArenaPG=~a scens\n"
@@ -1664,13 +1957,17 @@
   (define-values (best-cw prior-val-loss best-val-loss)
     (train-goal-cortex-weights train-set val-set
                                #:iql-critics joint-iql
-                               #:q-grad-weight 0.03
+                               #:aux-iql-critics mm-ope-iql
+                               #:q-ascent-states q-states
+                               #:q-grad-weight q-grad-weight
                                #:pg-train-scenarios pg-tr
                                #:pg-val-scenarios pg-va
                                #:pg-weight pg-weight
                                #:epochs epochs
                                #:lr lr
                                #:l2 l2
+                               #:num-restarts num-restarts
+                               #:init-seed-base init-seed-base
                                #:verbose? #t))
 
   (define prior-mdl (make-prior-only-rl-model))
@@ -1730,8 +2027,8 @@
               (~r best-val-loss #:precision '(= 5))
               (hash-ref tac-p 'expected_return)
               (hash-ref tac-t 'expected_return)))
-    (write-goal-cortex-weights-file! weights-out best-cw summary #:phi-model trained-phi)
-    (printf "[WRITE] Emitted Wave 31 OWM-Net + IQL + Phi_theta trained weights to ~a\n" weights-out))
+    (write-goal-cortex-weights-file! weights-out best-cw summary #:phi-model pre-retrain-phi)
+    (printf "[WRITE] Emitted Wave 33 OWM-Net + IQL + Phi_theta trained weights to ~a\n" weights-out))
 
   (when metrics-json-out
     (make-parent-directory* metrics-json-out)

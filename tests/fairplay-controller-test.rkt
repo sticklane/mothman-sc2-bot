@@ -1461,8 +1461,8 @@
     (check-true (integer? returned-hd-frame))
     (check-true (<= (- returned-hd-frame warped-frame) 24)))
 
-  (test-case "Wave N.1 (1): Encapsulated unbound-macro-sync glances >= 56f to bind newly completed off-screen CC & Factory"
-    (check-equal? OVERDUE-UNBOUND-SYNC-WAIT-LOOPS 56)
+  (test-case "Wave N.1 (1): Encapsulated unbound-macro-sync glances >= 28f to bind newly completed off-screen CC & Factory"
+    (check-equal? OVERDUE-UNBOUND-SYNC-WAIT-LOOPS 28)
     (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
                                                   #:initial-cam-x 32.0
                                                   #:initial-cam-y 32.0))
@@ -1527,9 +1527,9 @@
                  (< (abs (- (attention-feedback-cam-x fb) 120.0)) 1.0))
         (set! return-army-frame frame)))
 
-    ;; Glance jumped right at 100 + 56 = 156, bound both CC 502 (CG 4) and Factory 503 (CG 6) at 160, and returned by 176!
-    (check-equal? bind-jump-frame 156)
-    (check-equal? bound-frame 160)
+    ;; Glance jumped right at 100 + 28 = 128, bound both CC 502 (CG 4) and Factory 503 (CG 6) at 132, and returned by 152!
+    (check-equal? bind-jump-frame 128)
+    (check-equal? bound-frame 132)
     (check-true (and (integer? return-army-frame) (<= (- return-army-frame bind-jump-frame) 24)))
 
     ;; Now while camera watches army at (120, 120), global-hotkey SCV (524) on CC 502 & Tank (591) on Factory 503 fire 100% off-screen!
@@ -3333,7 +3333,172 @@
     (check-equal? (hash-ref e-tf 'type) 'force-field)
     (check-equal? (hash-ref e-tf 'effect-id) 4)
     (check-false (hash-ref e-tf 'friendly?))
-    (check-true (< (abs (- (hash-ref e-tf 'radius) 1.5)) 1e-3)))))
+    (check-true (< (abs (- (hash-ref e-tf 'radius) 1.5)) 1e-3)))
+
+  ;; ===========================================================================
+  ;; Wave 33 Regression Tests:
+  ;;   (a) Off-screen newly completed Main RoboticsFacility + Stargate + RoboticsBay
+  ;;       win a bind glance and enter CG 6..8 within <= 48 loops at 38..41 SPM
+  ;;       under Natural/3rd base-warp + home-defense contention (0 FP violations)
+  ;;   (b) Explicit 'producer-bind-glance bid & <= 44.0 SPM headroom with decoupled
+  ;;       last-unbound-sync-frame cooldown
+  ;; ===========================================================================
+
+  (test-case "Wave 33 (a): Off-screen Main RoboticsFacility + Stargate win bind glance <= 48f at 38..41 SPM under base-warp + home-defense contention"
+    (check-equal? OVERDUE-UNBOUND-SYNC-WAIT-LOOPS 28)
+    (check-equal? OVERDUE-UNBOUND-SYNC-MAX-SPM 44.0)
+    (check-equal? UNBOUND-SYNC-GLANCE-DWELL-LOOPS 12)
+    (check-equal? UNBOUND-PRODUCER-SYNC-SALIENCE 0.89)
+    (check-equal? UNBOUND-MACRO-SYNC-SALIENCE 0.72)
+
+    (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Protoss)
+                                                  #:initial-cam-x 82.5
+                                                  #:initial-cam-y 52.5))
+    (define def-stalkers '(80101 80102 80103 80104 80105 80106 80107 80108))
+    (define wgate-tags '(80011 80012 80013 80014))
+    (attention-controller-bind-control-group! ctrl 3 def-stalkers)
+    (attention-controller-bind-control-group! ctrl 4 '(80001 80002 80003))
+    (attention-controller-bind-control-group! ctrl 5 wgate-tags)
+
+    (define recorded '())
+    (define spm-at-complete #f)
+    (define bind-jump-frame #f)
+    (define bound-cg67-frame #f)
+    (define offscreen-trained? #f)
+    (define t-complete 1340)
+
+    (for ([frame (in-range 4 1564 4)])
+      (define done? (>= frame t-complete))
+      (define phase (quotient (max 0 (- frame 40)) 32))
+      (define-values (hd-x hd-y)
+        (cond
+          [(< frame 40) (values 82.5 52.5)]
+          [(< frame 1256)
+           (if (even? phase) (values 56.5 34.5) (values 38.5 66.5))]
+          [else (values 82.5 52.5)]))
+      (define stalker-units
+        (for/list ([t (in-list def-stalkers)] [k (in-naturals)])
+          (hash 'id t 'type 'stalker 'x (+ hd-x (* 0.4 k)) 'y hd-y
+                'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+      (define bldgs
+        (list (hash 'id 80001 'type 'nexus 'x 32.5 'y 32.5 'build-progress 1.0)
+              (hash 'id 80002 'type 'nexus 'x 56.5 'y 34.5 'build-progress 1.0)
+              (hash 'id 80003 'type 'nexus 'x 38.5 'y 66.5 'build-progress 1.0)
+              (hash 'id 80004 'type 'nexus 'x 82.5 'y 96.5 'build-progress (if done? 1.0 0.5))
+              (hash 'id 80021 'type 'robotics-facility 'x 29.0 'y 30.5 'build-progress (if done? 1.0 0.6))
+              (hash 'id 80022 'type 'stargate 'x 36.0 'y 34.5 'build-progress (if done? 1.0 0.6))
+              (hash 'id 80023 'type 'robotics-bay 'x 31.5 'y 35.5 'build-progress (if done? 1.0 0.6))))
+      (define fp-step (build-frame-perception frame stalker-units bldgs '() '() #:race 'Protoss))
+      (define warp-intents
+        (cond
+          [(<= 1260 frame 1324)
+           (list (make-intent-cmd #:source 'macro-warp #:priority 0 #:squad-or-group-id 'base-warp
+                                  #:unit-tags wgate-tags #:ability-id 1414 #:target-kind 'point
+                                  #:target-x 38.5 #:target-y 66.5))]
+          [(>= frame 1336)
+           (list (make-intent-cmd #:source 'macro-warp #:priority 0 #:squad-or-group-id 'base-warp
+                                  #:unit-tags wgate-tags #:ability-id 1414 #:target-kind 'point
+                                  #:target-x 56.5 #:target-y 34.5))]
+          [else '()]))
+      (define prod-intents
+        (if (and bound-cg67-frame (> frame (+ bound-cg67-frame 20)) (not offscreen-trained?))
+            (list (make-intent-cmd #:source 'macro-train #:priority 1 #:squad-or-group-id 'cg-macro-prod
+                                   #:unit-tags '(80021) #:ability-id 979 #:target-kind 'none
+                                   #:target-x 29.0 #:target-y 30.5)
+                  (make-intent-cmd #:source 'macro-train #:priority 1 #:squad-or-group-id 'cg-macro-prod
+                                   #:unit-tags '(80022) #:ability-id 950 #:target-kind 'none
+                                   #:target-x 36.0 #:target-y 34.5))
+            '()))
+      (define combat-intents
+        (if (= (modulo frame 24) 0)
+            (list (make-intent-cmd #:source 'tactical-squad #:priority 2 #:squad-or-group-id 'home-defense
+                                   #:unit-tags def-stalkers #:ability-id 23 #:target-kind 'point
+                                   #:target-x (+ hd-x 3.0) #:target-y hd-y))
+            '()))
+      (define hd-bid
+        (list (make-camera-bid #:region-id 'home-defense #:focus-x hd-x #:focus-y hd-y
+                               #:salience 0.96 #:urgent-crisis? #t #:min-dwell-loops 24)))
+      (define rf
+        (step-human-attention-controller!
+         ctrl fp-step frame (append warp-intents prod-intents combat-intents) hd-bid))
+      (set! recorded (cons (cons frame rf) recorded))
+      (define fb (fairplay-step-result-feedback rf))
+      (define wcam (fairplay-step-result-wire-camera-action rf))
+      (define cgs (attention-feedback-bound-control-group-tags fb))
+      (when (= frame t-complete)
+        (set! spm-at-complete (attention-feedback-spm-rolling-60s fb)))
+      (when (and done? (not bind-jump-frame) (fairplay-camera-move? wcam)
+                 (< (fairplay-dist2d (fairplay-camera-move-cam-x wcam)
+                                     (fairplay-camera-move-cam-y wcam)
+                                     32.5 33.5)
+                    6.0))
+        (set! bind-jump-frame frame)
+        (check-false (attention-feedback-fixation-ready? fb)))
+      (when (and done? (not bound-cg67-frame)
+                 (memv 80021 (hash-ref cgs 6 '()))
+                 (memv 80022 (hash-ref cgs 7 '()))
+                 (memv 80023 (hash-ref cgs 8 '())))
+        (set! bound-cg67-frame frame)
+        ;; Completed producers in Main bound ahead of unbound 4th Nexus (80004)!
+        (check-false (memv 80004 (hash-ref cgs 4 '()))))
+      (define cids (map fairplay-unit-cmd-ability-id (fairplay-step-result-wire-unit-commands rf)))
+      (when (and (memv 979 cids) (memv 950 cids))
+        (set! offscreen-trained? #t)))
+
+    (check-true (and (real? spm-at-complete) (<= 38.0 spm-at-complete 41.0))
+                (format "Expected 38..41 SPM at completion, got ~a" spm-at-complete))
+    (check-true (integer? bind-jump-frame))
+    (check-true (integer? bound-cg67-frame))
+    (check-true (<= (- bound-cg67-frame t-complete) 48)
+                (format "Expected Robo+Stargate bound in CG 6/7 within <= 48 loops, got ~a"
+                        (- bound-cg67-frame t-complete)))
+    (check-true offscreen-trained? "Bound Robo (CG 6) & Stargate (CG 7) must train Immortal + VoidRay off-screen")
+
+    (define w33-trace
+      (controller-step-results->trace-events (reverse recorded) #:initial-cam-xy '(82.5 . 52.5)))
+    (define w33-audit
+      (audit-event-trace-fairplay w33-trace 1560
+                                  #:initial-cam-xy '(82.5 . 52.5)
+                                  #:combat-army-count 8
+                                  #:strict-bot? #t))
+    (define w33-m (hash-ref w33-audit 'metrics))
+    (check-equal? (hash-ref w33-m 'short_dwell_violations) 0)
+    (check-equal? (hash-ref w33-m 'fixation_lock_violations) 0)
+    (check-equal? (hash-ref w33-m 'offscreen_viewport_violations) 0)
+    (check-true (hash-ref w33-audit 'pass) (format "Expected full FP audit pass; metrics=~s" w33-m)))
+
+  (test-case "Wave 33 (b): Explicit 'producer-bind-glance bid wins up to <= 44.0 SPM with 0 dwell/fixation violations"
+    (define prof46 (make-pro-fairplay-profile 'Protoss #:rolling-60s-spm-cap 46.0))
+    (define ctrl (make-human-attention-controller #:profile prof46 #:initial-cam-x 82.5 #:initial-cam-y 52.5))
+    (attention-controller-bind-control-group! ctrl 4 '(81001))
+    (define rec '())
+    (define pb-bound-frame #f)
+    (for ([frame (in-range 4 1564 4)])
+      (define done? (>= frame 1380))
+      (define ph (quotient frame 32))
+      (define-values (hx hy) (if (< frame 1376) (if (even? ph) (values 56.5 34.5) (values 82.5 66.5)) (values 82.5 66.5)))
+      (define fp-b
+        (build-frame-perception frame '()
+                                (list (hash 'id 81001 'type 'nexus 'x 32.5 'y 32.5 'build-progress 1.0)
+                                      (hash 'id 81021 'type 'robotics-facility 'x 30.0 'y 31.0 'build-progress (if done? 1.0 0.5))
+                                      (hash 'id 81022 'type 'stargate 'x 35.0 'y 34.0 'build-progress (if done? 1.0 0.5)))
+                                '() '() #:race 'Protoss))
+      (define bids
+        (append (list (make-camera-bid #:region-id 'home-defense #:focus-x hx #:focus-y hy #:salience 0.95 #:urgent-crisis? #t #:min-dwell-loops 24))
+                (if (and done? (not pb-bound-frame))
+                    (list (make-camera-bid #:region-id 'producer-bind-glance #:focus-x 30.0 #:focus-y 31.0 #:salience 0.94 #:urgent-crisis? #f #:min-dwell-loops 12))
+                    '())))
+      (define rf (step-human-attention-controller! ctrl fp-b frame '() bids))
+      (set! rec (cons (cons frame rf) rec))
+      (define cgs (attention-feedback-bound-control-group-tags (fairplay-step-result-feedback rf)))
+      (when (and done? (not pb-bound-frame) (memv 81021 (hash-ref cgs 6 '())) (memv 81022 (hash-ref cgs 7 '())))
+        (set! pb-bound-frame frame)))
+    (check-true (and (integer? pb-bound-frame) (<= (- pb-bound-frame 1380) 48)))
+    (define aud (audit-event-trace-fairplay (controller-step-results->trace-events (reverse rec) #:initial-cam-xy '(82.5 . 52.5))
+                                            1560 #:initial-cam-xy '(82.5 . 52.5) #:strict-bot? #f))
+    (check-equal? (hash-ref (hash-ref aud 'metrics) 'short_dwell_violations) 0)
+    (check-equal? (hash-ref (hash-ref aud 'metrics) 'fixation_lock_violations) 0)
+    (check-equal? (hash-ref (hash-ref aud 'metrics) 'offscreen_viewport_violations) 0))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

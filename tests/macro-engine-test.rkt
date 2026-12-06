@@ -4714,6 +4714,268 @@
   (check-true (> (hash-ref p-queen-sc 'immortal -999.0) (hash-ref p-queen-sc 'zealot -999.0))
               "w32-e4: Protoss Immortal outscores Zealot vs mass Transfuse Queens"))
 
+;; -----------------------------------------------------------------------------
+;; 16. Wave 33 TechLab Priority, +2/+2 Pairing, Counters & Mined-Out Recovery
+;; -----------------------------------------------------------------------------
+(printf "[16/16] Verifying Wave 33 TechLab Priority, +2/+2 Pairing, Matchup Counters & Mined-Out Recovery...\n")
+
+(let ()
+  ;; w33-a1: 1-base <24w Terran at 120M/35G vs Stalkers reserves BarracksTechLab for Marauder (no Marine hijack)
+  (define fp-1b-tl
+    (build-frame-perception 5400 (list (mk-fp-unit 1 'scv 32.0 32.0))
+     (list (mk-fp-unit 10 'orbital-command 32.0 32.0) (mk-fp-unit 11 'barracks 38.0 34.0))
+     (list (mk-fp-unit 91 'stalker 46.0 34.0) (mk-fp-unit 92 'stalker 47.0 34.0)) '()
+     #:race 'Terran #:minerals 165 #:vespene 35 #:supply-used 24 #:supply-cap 39))
+  (define st-a1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-a1 #t)
+  (define out-1b-tl
+    (step-macro-engine! st-a1
+     (mk-step-input #:frame 5400 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 165 #:gas 35 #:supply-used 24 #:supply-cap 39
+                    #:mineral-harvesters 16 #:gas-harvesters 3
+                    #:ready-bldgs (hasheq 'orbital-command 1 'supply-depot 3 'refinery 2 'barracks 1 'barracks-techlab 1 'factory 1 'factory-techlab 1 'starport 1 'bunker 1)
+                    #:researched-upgrades '(stimpack)
+                    #:open-slots (hasheq 'barracks-techlab 1 'barracks 1 'worker 16)
+                    #:units (hasheq 'scv 19 'marine 4) #:perception fp-1b-tl
+                    #:override-playbook (bo-playbook 'w33-1b 'TvP 'Terran "w33-1b" 'defend "" '()
+                                                     (bo-energy-hints '() #t 'default 0.0 'default) '()
+                                                     (bo-handoff-spec '(always) (hasheq 'marine 0.50 'marauder 0.50) '() '() #f 0.0 #f) #f)
+                    #:owm (mk-owm-summary #:frame 5400 #:enemy-race 'Protoss #:confirmed-bases 1 #:stopped-expanding? #t
+                                          #:believed-army-sup 12 #:believed-army-val 700 #:imminent-sup 12
+                                          #:known-units (hasheq 'stalker 4)))))
+  (check-true (and (orders-have-sym? (macro-step-output-orders out-1b-tl) 'marauder)
+                   (not (orders-have-sym? (macro-step-output-orders out-1b-tl) 'marine)))
+              "w33-a1: 1-base <24w Terran trains Marauder (not Marine) on open BarracksTechLab at 165M/35G")
+
+  ;; w33-a2: 4 Barracks vs >=30% Armored ground scales BarracksTechLab >= 50% (adds 2nd TechLab)
+  (define st-a2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-a2 #t)
+  (define out-a2
+    (step-macro-engine! st-a2
+     (mk-step-input #:frame 9500 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 420 #:gas 220 #:supply-used 96 #:supply-cap 126
+                    #:mineral-harvesters 42 #:gas-harvesters 9
+                    #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 9 'refinery 4
+                                          'barracks 4 'barracks-techlab 1 'barracks-reactor 1
+                                          'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1)
+                    #:units (hasheq 'scv 51 'marine 16 'marauder 2 'siege-tank 3 'medivac 2)
+                    #:researched-upgrades '(stimpack combat-shield)
+                    #:owm (mk-owm-summary #:frame 9500 #:enemy-race 'Terran #:confirmed-bases 3
+                                          #:believed-army-sup 36 #:believed-army-val 2200
+                                          #:known-units (hasheq 'siege-tank 5 'marauder 4 'marine 6)))))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-a2) 'barracks-techlab)
+                  (reservations-have-sym? (macro-step-output-reservations out-a2) 'barracks-techlab))
+              "w33-a2: >=30% enemy Armored ground scales BarracksTechLab to >=50% of Barracks")
+
+  ;; w33-a3 & w33-a4: Defer factory-techlab vs >=2 Reapers (<3 Hellions) & build front Bunker vs Marauder rush
+  (define out-a3
+    (step-macro-engine! (make-macro-engine-state)
+     (mk-step-input #:frame 3500 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 220 #:gas 90 #:supply-used 24 #:supply-cap 39
+                    #:mineral-harvesters 16 #:gas-harvesters 4
+                    #:ready-bldgs (hasheq 'orbital-command 1 'supply-depot 3 'refinery 2 'barracks 1 'factory 1 'starport 1)
+                    #:units (hasheq 'scv 20 'marine 2 'reaper 1 'hellion 0)
+                    #:owm (mk-owm-summary #:frame 3500 #:enemy-race 'Terran #:confirmed-bases 1
+                                          #:stopped-expanding? #t #:known-units (hasheq 'reaper 3)))))
+  (check-true (and (orders-have-sym? (macro-step-output-orders out-a3) 'hellion)
+                   (not (orders-have-sym? (macro-step-output-orders out-a3) 'factory-techlab)))
+              "w33-a3: >=2 Reapers with <3 Factory units defers factory-techlab and trains Hellion")
+
+  (define fp-a4
+    (build-frame-perception 3900 (list (mk-fp-unit 1 'scv 32.0 32.0))
+     (list (mk-fp-unit 10 'orbital-command 32.0 32.0) (mk-fp-unit 11 'barracks 42.0 34.0))
+     (list (mk-fp-unit 91 'marauder 54.0 34.0) (mk-fp-unit 92 'marauder 55.0 34.0)) '()
+     #:race 'Terran #:minerals 260 #:vespene 60 #:supply-used 25 #:supply-cap 39))
+  (define out-a4
+    (step-macro-engine! (make-macro-engine-state)
+     (mk-step-input #:frame 3900 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 260 #:gas 60 #:supply-used 25 #:supply-cap 39
+                    #:ready-bldgs (hasheq 'orbital-command 1 'supply-depot 3 'refinery 2 'barracks 1 'barracks-techlab 1)
+                    #:units (hasheq 'scv 20 'marauder 1 'marine 2) #:perception fp-a4
+                    #:owm (mk-owm-summary #:frame 3900 #:enemy-race 'Terran #:confirmed-bases 1
+                                          #:stopped-expanding? #t #:known-units (hasheq 'marauder 2)))))
+  (check-true (orders-have-sym? (macro-step-output-orders out-a4) 'bunker)
+              "w33-a4: Terran builds front Bunker under early Marauder rush when bunker == 0")
+
+  ;; w33-b1: Zerg dual Evo pairs primary weapon +2 and ground-armor +1 ahead of off-comp Roach upgrades
+  (define st-b1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-b1 #t)
+  (define out-b1
+    (step-macro-engine! st-b1
+     (mk-step-input #:frame 10000 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 650 #:gas 450 #:supply-used 118 #:supply-cap 154 #:larva-count 3
+                    #:mineral-harvesters 46 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'hatchery 3 'lair 1 'spawning-pool 1 'roach-warren 1
+                                          'baneling-nest 1 'hydralisk-den 1 'lurker-den 1 'evolution-chamber 2 'extractor 6)
+                    #:units (hasheq 'drone 58 'queen 5 'zergling 18 'baneling 6 'hydralisk 10 'roach 1)
+                    #:researched-upgrades '(metabolic-boost zerg-missile-weapons-1))))
+  (define b1-ords (macro-step-output-orders out-b1))
+  (check-true (and (orders-have-sym? b1-ords 'zerg-missile-weapons-2)
+                   (orders-have-sym? b1-ords 'zerg-ground-armor-1)
+                   (not (orders-have-sym? b1-ords 'tunneling-claws)))
+              "w33-b1: Zerg dual Evos pair +2 weapons & +1 carapace ahead of off-comp Roach claws")
+
+  ;; w33-b2 & w33-b3: Protoss >=420s outer >44t Nexus static anchor + Air +1 & AA escrow crisis protection
+  (define far-4th (cons 96.0 48.0))
+  (define fp-b2
+    (build-frame-perception 9632 (list (mk-fp-unit 1 'void-ray 60.0 40.0 #:flying? #t))
+     (list (mk-fp-unit 10 'nexus 32.0 32.0) (mk-fp-unit 11 'nexus 52.0 32.0)
+           (mk-fp-unit 12 'nexus 72.0 32.0) (mk-fp-unit 13 'nexus 96.0 48.0)
+           (mk-fp-unit 14 'pylon 52.0 34.0) (mk-fp-unit 15 'photon-cannon 53.0 34.0) (mk-fp-unit 16 'shield-battery 51.0 34.0)
+           (mk-fp-unit 17 'pylon 72.0 34.0) (mk-fp-unit 18 'photon-cannon 73.0 34.0) (mk-fp-unit 19 'shield-battery 71.0 34.0)
+           (mk-fp-unit 20 'pylon 96.0 49.0))
+     (list (mk-fp-unit 91 'tempest 110.0 80.0 #:flying? #t) (mk-fp-unit 92 'tempest 112.0 80.0 #:flying? #t)) '()
+     #:race 'Protoss #:minerals 1150 #:vespene 380 #:supply-used 112 #:supply-cap 146))
+  (define st-b2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-b2 #t)
+  (define out-b2
+    (step-macro-engine! st-b2
+     (mk-step-input #:frame 9632 #:race 'Protoss #:enemy-race 'Protoss
+                    #:minerals 1150 #:gas 380 #:supply-used 112 #:supply-cap 146
+                    #:mineral-harvesters 48 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'nexus 4 'pylon 10 'assimilator 6 'gateway 1 'warp-gate 3
+                                          'cybernetics-core 1 'forge 1 'stargate 2 'fleet-beacon 1
+                                          'photon-cannon 2 'shield-battery 2)
+                    #:units (hasheq 'probe 60 'void-ray 3 'tempest 2 'stalker 6)
+                    #:researched-upgrades '(warp-gate-research) #:perception fp-b2
+                    #:owm (mk-owm-summary #:frame 9632 #:enemy-race 'Protoss #:confirmed-bases 3 #:req-aa? #t
+                                          #:believed-army-sup 24 #:believed-army-val 1800
+                                          #:known-units (hasheq 'tempest 3) #:known-bldgs (hasheq 'stargate 2 'fleet-beacon 1))
+                    #:anchors-xy (hasheq 'main (cons 32.0 32.0) 'natural (cons 52.0 32.0) 'third (cons 72.0 32.0) 'fourth far-4th))))
+  (check-true (and (orders-have-sym? (macro-step-output-orders out-b2) 'protoss-air-weapons-1)
+                   (ormap (lambda (o) (and (memq (macro-order-sym o) '(photon-cannon shield-battery))
+                                           (equal? (macro-order-hint-xy o) far-4th)))
+                          (macro-step-output-orders out-b2)))
+              "w33-b2: Protoss at 430s researches Air +1 and places outer >44t static defense at 4th Nexus")
+
+  ;; w33-b3: T1-core AA tech reservation ('spire) is never preempted by ledger-crisis-preempt?
+  (define led-b3
+    (make-resource-ledger (mk-step-input #:frame 7000 #:race 'Zerg #:minerals 180 #:gas 200
+                                         #:ready-bldgs (hasheq 'hatchery 2 'lair 1 'spawning-pool 1)
+                                         #:units (hasheq 'drone 38))))
+  (set-ledger-crisis-preempt?! led-b3 #t)
+  (ledger-reserve! led-b3 (ledger-request 'spire 'counter-comp 'T1-core 'build 200 200 0 'worker 71.0 1 #f 'urgent-aa-spire))
+  (check-false (ledger-try-commit! led-b3 (ledger-request 'roach 'counter-comp 'T0-survival 'train 75 25 2 'larva 19.0 1 #f 'defend))
+               "w33-b3: T1-core Spire AA escrow cannot be drained by T0-survival ground unit under crisis-preempt")
+
+  ;; w33-c1..c3: Mass Queens (HT/Ghost/Viper), Proxy Concussive Marauder (0 Zealot, <=1 Sentry), & Early Stargate->Tempest
+  (define mq-dist (hasheq 'queen 14.0))
+  (define t-mq-sc
+    (score-candidate-combat-units
+     (mk-step-input #:frame 9000 #:race 'Terran #:enemy-race 'Zerg
+                    #:ready-bldgs (hasheq 'orbital-command 3 'barracks 4 'barracks-techlab 2 'ghost-academy 1))
+     mq-dist #:m-rate-sec 34.0 #:g-rate-sec 9.0))
+  (define p-mq-sc
+    (score-candidate-combat-units
+     (mk-step-input #:frame 9000 #:race 'Protoss #:enemy-race 'Zerg
+                    #:ready-bldgs (hasheq 'nexus 3 'warp-gate 5 'cybernetics-core 1 'twilight-council 1 'templar-archive 1))
+     mq-dist #:m-rate-sec 34.0 #:g-rate-sec 9.0))
+  (check-true (and (> (hash-ref t-mq-sc 'ghost -999.0) (hash-ref t-mq-sc 'marine -999.0))
+                   (> (hash-ref p-mq-sc 'high-templar -999.0) (hash-ref p-mq-sc 'zealot -999.0)))
+              "w33-c1: Ghost and High Templar outscore Marine and Zealot vs 14 Transfuse Queens")
+
+  (define st-c2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-c2 #t)
+  (define out-c2
+    (step-macro-engine! st-c2
+     (mk-step-input #:frame 5400 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 520 #:gas 120 #:supply-used 46 #:supply-cap 62
+                    #:mineral-harvesters 26 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'nexus 2 'pylon 5 'assimilator 2 'warp-gate 3 'cybernetics-core 1
+                                          'robotics-facility 1 'shield-battery 1)
+                    #:units (hasheq 'probe 32 'stalker 3 'sentry 1 'immortal 0)
+                    #:researched-upgrades '(warp-gate-research)
+                    #:owm (mk-owm-summary #:frame 5400 #:enemy-race 'Terran #:confirmed-bases 1 #:stopped-expanding? #t
+                                          #:believed-army-sup 14 #:believed-army-val 900 #:imminent-sup 12
+                                          #:known-units (hasheq 'marauder 5 'marine 2)))))
+  (define c2-ords (macro-step-output-orders out-c2))
+  (check-true (and (not (orders-have-sym? c2-ords 'zealot))
+                   (not (orders-have-sym? c2-ords 'sentry))
+                   (or (orders-have-sym? c2-ords 'immortal) (orders-have-sym? c2-ords 'stalker)))
+              "w33-c2: Protoss vs Concussive Marauders (no Charge) suppresses Zealot & 2nd Sentry for Immortal/Stalker")
+
+  (define st-c3 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-c3 #t)
+  (define out-c3-sg
+    (step-macro-engine! st-c3
+     (mk-step-input #:frame 6000 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 360 #:gas 80 #:supply-used 52 #:supply-cap 68 #:larva-count 2
+                    #:mineral-harvesters 30 #:gas-harvesters 4
+                    #:ready-bldgs (hasheq 'hatchery 3 'spawning-pool 1 'extractor 2)
+                    #:units (hasheq 'drone 34 'queen 4 'zergling 8)
+                    #:owm (mk-owm-summary #:frame 6000 #:enemy-race 'Protoss #:confirmed-bases 2
+                                          #:known-bldgs (hasheq 'stargate 1)))))
+  (check-true (and (orders-have-sym? (macro-step-output-orders out-c3-sg) 'spore-crawler)
+                   (or (orders-have-sym? (macro-step-output-orders out-c3-sg) 'queen)
+                       (reservations-have-sym? (macro-step-output-reservations out-c3-sg) 'queen)))
+              "w33-c3a: Scouted Stargate before 6:30 triggers Zerg SporeCrawler & boosted Queen scaling")
+
+  ;; w33-c3b..c5: Spire Corruptor over Hydra vs Tempests, ZvP Anti-Storm Lurker, Robo <=2 Obs/WP, Reaper W* & Mined-Out Expand
+  (define st-c3b (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-c3b #t)
+  (define out-c3b
+    (step-macro-engine! st-c3b
+     (mk-step-input #:frame 10000 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 720 #:gas 180 #:supply-used 110 #:supply-cap 140 #:larva-count 3
+                    #:mineral-harvesters 48 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'hatchery 3 'lair 1 'spawning-pool 1 'hydralisk-den 1 'spire 1 'extractor 6)
+                    #:units (hasheq 'drone 60 'queen 6 'hydralisk 4 'corruptor 1)
+                    #:owm (mk-owm-summary #:frame 10000 #:enemy-race 'Protoss #:confirmed-bases 3 #:req-aa? #t
+                                          #:believed-army-sup 28 #:believed-army-val 1800
+                                          #:known-units (hasheq 'tempest 4 'void-ray 2)))))
+  (check-true (and (or (orders-have-sym? (macro-step-output-orders out-c3b) 'corruptor)
+                       (reservations-have-sym? (macro-step-output-reservations out-c3b) 'corruptor))
+                   (not (orders-have-sym? (macro-step-output-orders out-c3b) 'hydralisk)))
+              "w33-c3b: Ready Spire vs Tempests holds <250G gas for Corruptor instead of Hydralisk")
+
+  (define st-c4 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-c4 #t)
+  (define out-c4-zvp
+    (step-macro-engine! st-c4
+     (mk-step-input #:frame 11000 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 450 #:gas 260 #:supply-used 120 #:supply-cap 154 #:larva-count 3
+                    #:mineral-harvesters 50 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'hatchery 3 'lair 1 'spawning-pool 1 'hydralisk-den 1 'extractor 6)
+                    #:units (hasheq 'drone 62 'queen 6 'zergling 20 'hydralisk 8)
+                    #:owm (mk-owm-summary #:frame 11000 #:enemy-race 'Protoss #:confirmed-bases 3
+                                          #:believed-army-sup 36 #:believed-army-val 2200
+                                          #:known-units (hasheq 'high-templar 4 'archon 2 'zealot 8)))))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-c4-zvp) 'lurker-den)
+                  (reservations-have-sym? (macro-step-output-reservations out-c4-zvp) 'lurker-den))
+              "w33-c4a: ZvP vs High Templar/Archon splash promotes Lurker Den over pure Ling+Hydra")
+
+  (define st-c4b (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-c4b #t)
+  (define out-c4-robo
+    (step-macro-engine! st-c4b
+     (mk-step-input #:frame 9500 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 420 #:gas 220 #:supply-used 108 #:supply-cap 138
+                    #:mineral-harvesters 46 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'nexus 3 'pylon 9 'assimilator 5 'warp-gate 5 'cybernetics-core 1 'robotics-facility 2)
+                    #:units (hasheq 'probe 58 'stalker 8 'zealot 6 'immortal 2 'observer 2 'warp-prism 2)
+                    #:researched-upgrades '(warp-gate-research))))
+  (check-true (and (not (orders-have-sym? (macro-step-output-orders out-c4-robo) 'observer))
+                   (not (orders-have-sym? (macro-step-output-orders out-c4-robo) 'warp-prism)))
+              "w33-c4b: >=2 live Observers & >=2 Warp Prisms suppress extra support on RoboticsFacility")
+
+  (define fp-mined
+    (build-frame-perception 12000 (list (mk-fp-unit 1 'scv 32.0 32.0))
+     (list (mk-fp-unit 10 'orbital-command 32.0 32.0) (mk-fp-unit 11 'orbital-command 52.0 32.0)
+           (hash-set (mk-fp-unit 20 'refinery 29.0 32.0) 'vespene-contents 0)
+           (hash-set (mk-fp-unit 21 'refinery 49.0 32.0) 'vespene-contents 0))
+     '() (list (hash-set (mk-fp-unit 301 'mineral-field 35.0 32.0) 'mineral-contents 80))
+     #:race 'Terran #:minerals 460 #:vespene 40 #:supply-used 76 #:supply-cap 110))
+  (define out-c5
+    (step-macro-engine! (make-macro-engine-state)
+     (mk-step-input #:frame 12000 #:race 'Terran #:enemy-race 'Zerg
+                    #:minerals 460 #:gas 40 #:supply-used 76 #:supply-cap 110
+                    #:mineral-harvesters 34 #:gas-harvesters 0
+                    #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 8 'refinery 2 'barracks 3 'factory 1)
+                    #:units (hasheq 'scv 34 'marine 18 'siege-tank 3) #:perception fp-mined)))
+  (check-true (and (>= (macro-step-output-worker-target out-c5) 38)
+                   (orders-have-sym? (macro-step-output-orders out-c5) 'command-center))
+              "w33-c5: Mined-out 2-base Terran keeps W*>=38 and triggers emergency CommandCenter expand at 460M"))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))

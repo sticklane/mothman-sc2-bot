@@ -2534,6 +2534,171 @@
                "Melee Zerglings must NOT chase cliff-perched Reapers across z-cliff without ranged support")
   (check-true (ormap (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) rp-batches)))
 
+;; -----------------------------------------------------------------------------
+;; Wave 33 Regression Suite: Discrete Siege Alpha-Volleys, Anti-Stream Staging,
+;; Cliff-Reaper Melee Hold & Proactive 4-5 SCV Bunker Repair
+;; -----------------------------------------------------------------------------
+
+(test-case "Wave 33 (1): Discrete t=0s Tank alpha-volley, 12t back-row depth, 0.42 closing-loss gate & Mass Queen EHP"
+  ;; 1a. 6 Roaches at 12t inside 5 Sieged Tanks + 6 Marines take >=0.42 pre-fire closing loss -> 'retreat
+  (define roaches-6
+    (for/list ([i (in-range 6)]) (mk-unit (+ 51001 i) 'roach 52.0 (+ 50.0 (* 0.5 i)))))
+  (define tank-screen
+    (append (for/list ([i (in-range 5)]) (mk-unit (+ 51101 i) 'siege-tank-sieged 64.0 (+ 49.5 i)))
+            (for/list ([i (in-range 6)]) (mk-unit (+ 51121 i) 'marine 60.0 (+ 50.0 (* 0.5 i))))))
+  (define v-tank-ret (simulate-squad-engagement roaches-6 tank-screen))
+  (check-true (>= (sim-verdict-first-contact-loss-frac v-tank-ret) 0.42))
+  (check-equal? (sim-verdict-recommended-action v-tank-ret) 'retreat)
+
+  ;; 1b. Distant march (>22t): back-row Sieged Tanks 6.5t behind stationary Marine screen deal strictly worse trade vs co-located
+  (define march-stalkers
+    (for/list ([i (in-range 12)]) (mk-unit (+ 51201 i) 'stalker 20.0 (+ 50.0 (* 0.5 i)))))
+  (define e-colocated
+    (append (for/list ([i (in-range 4)]) (mk-unit (+ 51301 i) 'marine 60.0 (+ 49.5 (* 0.4 i))))
+            (for/list ([i (in-range 3)]) (mk-unit (+ 51321 i) 'siege-tank-sieged 60.0 (+ 50.0 i)))))
+  (define e-backrow
+    (append (for/list ([i (in-range 4)]) (mk-unit (+ 51401 i) 'marine 60.0 (+ 49.5 (* 0.4 i))))
+            (for/list ([i (in-range 3)]) (mk-unit (+ 51421 i) 'siege-tank-sieged 66.5 (+ 50.0 i)))))
+  (define v-coloc (simulate-squad-engagement march-stalkers e-colocated))
+  (define v-back  (simulate-squad-engagement march-stalkers e-backrow))
+  (check-true (< (sim-verdict-commit-net-delta v-back)
+                 (sim-verdict-commit-net-delta v-coloc)))
+  (check-true (< (sim-verdict-trade-ratio v-back)
+                 (sim-verdict-trade-ratio v-coloc)))
+
+  ;; 1c. Mass Queen (>=8) Transfuse EHP scaling vs EMP/Feedback counter
+  (define bio-no-emp
+    (append (for/list ([i (in-range 12)]) (mk-unit (+ 51501 i) 'marine 50.0 (+ 48.0 (* 0.4 i))))
+            (for/list ([i (in-range 4)])  (mk-unit (+ 51521 i) 'marauder 51.0 (+ 49.0 (* 0.5 i))))))
+  (define queens-12
+    (for/list ([i (in-range 12)]) (mk-unit (+ 51601 i) 'queen 56.0 (+ 48.0 (* 0.4 i)) #:energy 0.0)))
+  (define v-q-raw (simulate-squad-engagement bio-no-emp queens-12))
+  (define v-q-emp (simulate-squad-engagement (cons (mk-unit 51599 'ghost 50.5 50.0 #:energy 100.0) bio-no-emp)
+                                             queens-12))
+  (check-true (> (sim-verdict-trade-ratio v-q-emp) (sim-verdict-trade-ratio v-q-raw))))
+
+(test-case "Wave 33 (2): 1-unit auto-promotion prevention, regroup-sup-floor, retreat hold & 3-point corridor check"
+  (define reg1 (make-squad-registry))
+  (define ths (list (mk-bldg 52001 'nexus 32.0 32.0) (mk-bldg 52002 'nexus 52.0 32.0)))
+  (define intent-hold (make-default-macro-tactical-intent
+                       #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0))
+                       #:harass-enabled? #f))
+  ;; 2a. 1 newly spawned Stalker (rspread0 = 0.0, msup0 = 0.0 < 6.0) MUST stay in 'reinforce-staging
+  (define s1 (list (mk-unit 52101 'stalker 50.0 34.0)))
+  (step-squad-registry! reg1 (build-frame-perception 500 s1 ths '() '() #:race 'Protoss) #f intent-hold)
+  (check-equal? (squad-registry-owner-of reg1 52101) 'reinforce-staging)
+  ;; 3 Stalkers (6.0 sup < 10.0 regroup-sup-floor) STILL hold in 'reinforce-staging
+  (define s3 (for/list ([i (in-range 3)]) (mk-unit (+ 52101 i) 'stalker (+ 50.0 (* 0.5 i)) 34.0)))
+  (step-squad-registry! reg1 (build-frame-perception 540 s3 ths '() '() #:race 'Protoss) #f intent-hold)
+  (check-equal? (squad-registry-owner-of reg1 52101) 'reinforce-staging)
+  ;; 6 Stalkers (12.0 sup >= 10.0 regroup-sup-floor) promote cohesively to 'main-army
+  (define s6 (for/list ([i (in-range 6)]) (mk-unit (+ 52101 i) 'stalker (+ 50.0 (* 0.5 i)) 34.0)))
+  (step-squad-registry! reg1 (build-frame-perception 580 s6 ths '() '() #:race 'Protoss) #f intent-hold)
+  (check-equal? (squad-registry-owner-of reg1 52101) 'main-army)
+
+  ;; 2b. 3-point corridor check (25% point at (70,70) along (50,50)->(130,130)) & 'retreat convoy suppression
+  (define reg2 (make-squad-registry))
+  (define main-8 (for/list ([i (in-range 8)]) (mk-unit (+ 52201 i) 'stalker (+ 130.0 (* 0.4 i)) 130.0)))
+  (define reinf-4 (for/list ([i (in-range 4)]) (mk-unit (+ 52301 i) 'stalker (+ 50.0 (* 0.4 i)) 50.0)))
+  (for ([u (in-list main-8)])
+    (hash-set! (squad-registry-tag-owner reg2) (hash-ref u 'id) 'main-army)
+    (hash-set! (squad-registry-tag-assigned-frame reg2) (hash-ref u 'id) 0))
+  (for ([u (in-list reinf-4)])
+    (hash-set! (squad-registry-tag-owner reg2) (hash-ref u 'id) 'reinforce-staging)
+    (hash-set! (squad-registry-tag-assigned-frame reg2) (hash-ref u 'id) 600))
+  ;; Enemy raiders at 25% corridor point (70, 70) block convoy even though 50% midpoint (90, 90) is empty
+  (define interdict-25 (list (mk-unit 52901 'marauder 70.0 70.0) (mk-unit 52902 'marauder 70.5 70.0)))
+  (define-values (svs-blk _det1 _br1)
+    (step-squad-registry! reg2 (build-frame-perception 620 (append main-8 reinf-4) ths interdict-25 '() #:race 'Protoss)
+                          #f intent-hold))
+  (define rv-blk (findf (lambda (sv) (eq? (squad-view-id sv) 'reinforce-staging)) svs-blk))
+  (check-not-false rv-blk)
+  (check-not-equal? (squad-view-state rv-blk) 'commit)
+  ;; Overwhelming 6 Sieged Tanks at (138, 130) force 'main-army into 'retreat -> 'reinforce-staging holds (never 'commit)
+  (define tanks-6 (for/list ([i (in-range 6)]) (mk-unit (+ 52951 i) 'siege-tank-sieged 138.0 (+ 128.5 i))))
+  (define-values (svs-ret _det2 _br2)
+    (step-squad-registry! reg2 (build-frame-perception 660 (append main-8 reinf-4) ths tanks-6 '() #:race 'Protoss)
+                          #f intent-hold))
+  (define mv-ret (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-ret))
+  (define rv-ret (findf (lambda (sv) (eq? (squad-view-id sv) 'reinforce-staging)) svs-ret))
+  (check-equal? (squad-view-state mv-ret) 'retreat)
+  (check-not-false rv-ret)
+  (check-not-equal? (squad-view-state rv-ret) 'commit))
+
+(test-case "Wave 33 (3): Cliff-Reaper melee hold (Queen present) vs same-elevation <=6.5t mineral-line breach"
+  (define eng-cr (make-tactics-engine-state))
+  (define hatch-hi (list (hash-set (mk-bldg 53000 'hatchery 33.0 33.0) 'z 12.0)))
+  (define drones-6
+    (for/list ([i (in-range 6)]) (mk-unit (+ 53011 i) 'drone 29.5 (+ 30.5 (* 0.4 i)) #:z 12.0)))
+  (define lings-q
+    (cons (mk-unit 53099 'queen 34.5 36.5 #:z 12.0 #:energy 25.0)
+          (for/list ([i (in-range 10)]) (mk-unit (+ 53101 i) 'zergling 34.0 (+ 34.0 (* 0.35 i)) #:z 12.0))))
+  ;; 3a. 4 Reapers below cliff at z=8.0 (within Queen's 13t check): melee squad holds <=9.0t from TH/minerals (0 attack!)
+  (define reapers-low
+    (for/list ([i (in-range 4)]) (mk-unit (+ 53901 i) 'reaper 28.0 (+ 41.0 (* 0.5 i)) #:z 8.0)))
+  (define fp-cr1 (build-frame-perception 1600 (append drones-6 lings-q) hatch-hi reapers-low '() #:race 'Zerg))
+  (define bud-cr1 (make-default-fairplay-tactical-budget
+                   #:frame 1600 #:cam-x 33.0 #:cam-y 35.0 #:camera-fixated? #t
+                   #:focused-squad-id 'home-defense #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+  (define res-cr1 (step-tactics-engine! eng-cr fp-cr1 #f #f bud-cr1 #f))
+  (define bs-cr1 (tactics-step-result-command-batches res-cr1))
+  (check-false (ormap (lambda (b) (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-attack-unit))) bs-cr1))
+  (define mv-cr1 (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) bs-cr1))
+  (check-not-false mv-cr1)
+  (check-true (<= (sqrt (+ (sqr (- (tactical-command-batch-target-x mv-cr1) 33.0))
+                           (sqr (- (tactical-command-batch-target-y mv-cr1) 33.0))))
+                  9.0))
+  ;; 3b. 1 Reaper jumps onto same-elevation mineral line (30.5, 31.5, z=12.0) while 3 wounded Reapers stay at z=8.0
+  (define reapers-mixed
+    (cons (mk-unit 53910 'reaper 30.5 31.5 #:z 12.0 #:hp 60.0)
+          (for/list ([i (in-range 3)]) (mk-unit (+ 53921 i) 'reaper 28.0 (+ 40.0 (* 0.5 i)) #:z 8.0 #:hp 15.0))))
+  (define fp-cr2 (build-frame-perception 1620 (append drones-6 lings-q) hatch-hi reapers-mixed '() #:race 'Zerg))
+  (define res-cr2 (step-tactics-engine! eng-cr fp-cr2 #f #f (struct-copy fairplay-tactical-budget bud-cr1 [frame 1620]) #f))
+  (define bs-cr2 (tactics-step-result-command-batches res-cr2))
+  (define atk-cr2
+    (findf (lambda (b) (memq (tactical-command-batch-kind b) '(batch-attack-unit batch-attack-pos))) bs-cr2))
+  (check-not-false atk-cr2 "Zerglings engage Reaper inside <=6.5t same-elevation mineral line")
+  (when (eq? (tactical-command-batch-kind atk-cr2) 'batch-attack-unit)
+    (check-equal? (tactical-command-batch-target-tag atk-cr2) 53910)))
+
+(test-case "Wave 33 (4): Proactive 4-5 SCV 20t Bunker repair at 100% HP & 14t/22t bunker-load"
+  (define eng-bk (make-tactics-engine-state))
+  (define bldgs-bk
+    (list (mk-bldg 54001 'orbital-command 45.0 52.0)
+          (hash-set* (mk-bldg 54002 'bunker 54.0 56.0)
+                     'hp 400.0 'max-hp 400.0 'cargo-space-taken 0)))
+  ;; 1 Marine 10.5t from Bunker (6.5t < 10.5t <= 14.0t) + 6 healthy mining SCVs 12.8t from Bunker (>9.5t, <=20.0t)
+  (define allies-bk
+    (cons (mk-unit 54010 'marine 43.5 56.0)
+          (for/list ([i (in-range 6)])
+            (mk-unit (+ 54021 i) 'scv 44.0 (+ 48.0 (* 0.4 i)) #:hp 45.0))))
+  ;; 3 enemy Roaches (val = 300 >= 200) at 14.0t from Bunker (<=15.0t proactive repair & <=22.0t bunker-load)
+  (define enemies-bk
+    (for/list ([i (in-range 3)]) (mk-unit (+ 54901 i) 'roach 68.0 (+ 55.5 (* 0.5 i)))))
+  (define fp-bk (build-frame-perception 1700 allies-bk bldgs-bk enemies-bk '() #:race 'Terran))
+  (define bud-bk (make-default-fairplay-tactical-budget
+                  #:frame 1700 #:cam-x 50.0 #:cam-y 53.0 #:camera-fixated? #t
+                  #:focused-squad-id 'home-defense #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+  (define res-bk (step-tactics-engine! eng-bk fp-bk #f #f bud-bk #f))
+  (define bs-bk (tactics-step-result-command-batches res-bk))
+  (define load-b
+    (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'bunker-load)) bs-bk))
+  (check-not-false load-b "Bunker loads Marine at 10.5t (<=14.0t) when enemies are <=22.0t")
+  (check-equal? (tactical-command-batch-target-tag load-b) 54010)
+  (check-false (ormap (lambda (b) (memv 54010 (tactical-command-batch-unit-tags b))) bs-bk)
+               "Loaded Marine is protected in acted-tags from conflicting same-tick movement")
+  (define rep-b
+    (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'repair)) bs-bk))
+  (check-not-false rep-b "Proactive SCV repair fires at 100% HP when enemies enter <=15.0t of Bunker")
+  (check-equal? (tactical-command-batch-target-tag rep-b) 54002)
+  (check-equal? (length (tactical-command-batch-unit-tags rep-b)) 5
+                "Enemy combat val >= 200 within 15.0t scales proactive Bunker repairers to 5 SCVs")
+  ;; Also verify camera salience is requested even when 0 Marines are outside the Bunker
+  (define fp-bk-garr (build-frame-perception 1720 (cdr allies-bk) bldgs-bk enemies-bk '() #:race 'Terran))
+  (define res-bk-garr (step-tactics-engine! eng-bk fp-bk-garr #f #f (struct-copy fairplay-tactical-budget bud-bk [frame 1720]) #f))
+  (check-true (ormap (lambda (cr) (camera-salience-request-urgent-crisis? cr))
+                     (tactics-step-result-camera-requests res-bk-garr))))
+
 ))
 
 (define failures (run-tests tactics-wave21-suite))

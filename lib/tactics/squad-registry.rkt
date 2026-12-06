@@ -1953,11 +1953,32 @@
   (define reinf-cohere-r
     (clamp-fl (fl+ COHERE-BASE-RADIUS (fl* COHERE-PER-UNIT-SLOPE (exact->inexact (length reinf-entries0))))
               COHERE-MIN-RADIUS COHERE-MAX-RADIUS))
-  (define mid-x (fl* 0.5 (fl+ rcx0 mcx0)))
-  (define mid-y (fl* 0.5 (fl+ rcy0 mcy0)))
+  (define (corridor-interdicted-3pt? rx ry mx my)
+    (and (fl> (dist2d rx ry mx my) CONVOY-LINK-DIST-TILES)
+         (for/or ([frac (in-list '(0.25 0.50 0.75))]) ; physics: 25%, 50%, 75% convoy corridor checkpoints
+           (define sx (fl+ rx (fl* frac (fl- mx rx))))
+           (define sy (fl+ ry (fl* frac (fl- my ry))))
+           (fp-active-enemy-combat-within? fp sx sy CONVOY-INTERDICT-RADIUS))))
   (define corridor-blocked?
-    (and (fl> (dist2d rcx0 rcy0 mcx0 mcy0) CONVOY-LINK-DIST-TILES)
-         (fp-active-enemy-combat-within? fp mid-x mid-y CONVOY-INTERDICT-RADIUS)))
+    (corridor-interdicted-3pt? rcx0 rcy0 mcx0 mcy0))
+  (define vis-enemy-front-sup
+    (let ([eg0 (frame-perception-enemy-all-grid fp)])
+      (define ev0 (spatial-grid-entries eg0))
+      (for/fold ([es 0.0]) ([i (in-range (spatial-grid-count eg0))])
+        (define ee (vector-ref ev0 i))
+        (define esym (fp-entry-sym ee))
+        (if (or (fp-entry-bldg? ee)
+                (hash-ref ENDGAME-NOISE-SYMS esym #f)
+                (memq esym '(scv probe drone drone-burrowed overlord observer)))
+            es
+            (fl+ es (flmax 0.5 (fp-entry-sup ee)))))))
+  (define owm-believed-front-sup
+    (fl/ (flmax 0.0 (owm-tactical-context-believed-army-val owm-ctx)) 70.0)) ; physics: ~70.0 res/supply army conversion
+  (define believed-enemy-front-sup (flmax vis-enemy-front-sup owm-believed-front-sup))
+  (define regroup-sup-floor
+    (flmin 24.0 (flmax 10.0 (fl* 0.70 believed-enemy-front-sup)))) ; pro-data: [10.0, 24.0] cohesive regroup supply floor
+  (define main-prev-order
+    (squad-record-state (hash-ref (squad-registry-squads reg) 'main-army)))
 
   ;; Enemy capital-air & multi-siege threat breakdown (OWM belief + live visible grid)
   (define owm-cap-siege (owm-capital-and-siege-breakdown owm))
@@ -2004,27 +2025,44 @@
        (hash-set! v-sweep-ht 'outer-siege-regroup? #f)
        (for ([ee (in-list reinf-entries0)])
          (assign-tag! reg (fp-entry-tag ee) 'home-defense frame)))]
-    [(and (pair? reinf-entries0) (fl< msup0 CONVOY-MIN-SUPPLY)
-          (not home-breach?)
-          (or (fl>= rsup0 CONVOY-MIN-SUPPLY) (fl<= rspread0 reinf-cohere-r)))
-     ;; Promote cohesive initial wave directly to MainArmy
-     (for ([ee (in-list reinf-entries0)])
-       (assign-tag! reg (fp-entry-tag ee) 'main-army frame))]
+    [(fl< msup0 CONVOY-MIN-SUPPLY)
+     ;; Hold units in 'reinforce-staging until cohesive (>=4 units or >=6.0 sup) AND regroup-sup-floor
+     (define n-reinf0 (length reinf-entries0))
+     (define already-forward-army?
+       (and (null? main-entries0)
+            (fl<= rspread0 reinf-cohere-r)
+            (pair? base-pts)
+            (fl> (min-dist-to-own-bases rcx0 rcy0) 30.0))) ; physics: >30.0t cohesive forward squad already on map
+     (when (and (pair? reinf-entries0)
+                (or already-forward-army?
+                    (and home-breach? (fl>= rsup0 4.0)) ; pro-data: >=4.0 sup emergency home-breach promotion
+                    (and (or (fl>= rsup0 CONVOY-MIN-SUPPLY)
+                             (and (>= n-reinf0 4) (fl<= rspread0 reinf-cohere-r))) ; pro-data: >=4 units required for spread promotion
+                         (not home-breach?)
+                         (fl>= (fl+ msup0 rsup0) regroup-sup-floor))))
+       (for ([ee (in-list reinf-entries0)])
+         (assign-tag! reg (fp-entry-tag ee) 'main-army frame)))]
     [(and (pair? reinf-entries0)
           (not home-breach?)
           (not corridor-blocked?)
-          (or (fl<= (dist2d rcx0 rcy0 mcx0 mcy0)
-                    (if (or mass-cap-or-siege-front? imminent-spike-eta attrition-bleeding-global?)
-                        34.0 ; physics: 34.0t critical-mass / pre-spike / attrition-regroup link-up radius
-                        CONVOY-LINK-DIST-TILES))
-              (and (>= (frame-perception-supply-used fp) 168) ; pro-data: >=168 near-maxed supply merges all reinforcements for siege break
-                   (fl<= (dist2d rcx0 rcy0 mcx0 mcy0) 48.0)))) ; physics: 48.0t maxout convoy rally corridor
+          (or (fl<= (dist2d rcx0 rcy0 mcx0 mcy0) CONVOY-LINK-DIST-TILES)
+              (and (not (eq? main-prev-order 'retreat))
+                   (fl>= (fl+ msup0 rsup0) (fl* 0.72 believed-enemy-front-sup)) ; governor-param: >=0.72x front parity
+                   (or (fl<= (dist2d rcx0 rcy0 mcx0 mcy0)
+                             (if (or mass-cap-or-siege-front? imminent-spike-eta attrition-bleeding-global?)
+                                 34.0 ; physics: 34.0t critical-mass / pre-spike / attrition-regroup link-up radius
+                                 CONVOY-LINK-DIST-TILES))
+                       (and (>= (frame-perception-supply-used fp) 168) ; pro-data: >=168 near-maxed supply merges all reinforcements
+                            (fl<= (dist2d rcx0 rcy0 mcx0 mcy0) 48.0)))))) ; physics: 48.0t maxout convoy rally corridor
      ;; Link-up complete: merge convoy seamlessly into MainArmy so combat-sim & dive act as one ball
      (for ([ee (in-list reinf-entries0)])
        (assign-tag! reg (fp-entry-tag ee) 'main-army frame))]
     [(and (pair? reinf-entries0)
           (pair? main-entries0)
-          (not corridor-blocked?))
+          (not corridor-blocked?)
+          (not (eq? main-prev-order 'retreat))
+          (or (point-in-own-territory? mcx0 mcy0 base-pts)
+              (fl>= (fl+ msup0 rsup0) (fl* 0.72 believed-enemy-front-sup))))
      ;; Per-unit arrival merge: forward reinforcements already near MainArmy merge even when home spawns shift rcx0/rcy0
      (for ([ee (in-list reinf-entries0)])
        (when (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) mcx0 mcy0)
@@ -2396,10 +2434,20 @@
        (define main-ents-now (entries-for 'main-army))
        (define-values (mx my msup _ms)
          (entries-centroid-and-supply main-ents-now (car stage-anchor) (cdr stage-anchor)))
+       (define main-cur-order
+         (squad-record-state (hash-ref (squad-registry-squads reg) 'main-army)))
+       (define main-inner-home-def?
+         (and (pair? base-pts) (fl<= (min-dist-to-own-bases mx my) 20.0))) ; physics: <=20.0t inner home defense perimeter
+       (define convoy-corridor-blocked?
+         (corridor-interdicted-3pt? cx cy mx my))
        (define convoy-ready?
-         (and (not outer-siege-regroup?)
+         (and (pair? main-ents-now)
+              (not outer-siege-regroup?)
+              (not (eq? main-cur-order 'retreat))
               (fl>= sup (flmax CONVOY-MIN-SUPPLY (fl* CONVOY-MAIN-FRAC msup)))
-              (not corridor-blocked?)))
+              (or main-inner-home-def?
+                  (fl>= (fl+ msup sup) (fl* 0.72 believed-enemy-front-sup))) ; governor-param: >=0.72x front supply parity
+              (not convoy-corridor-blocked?)))
        (define is-harass-prong? (not (not (memq sid '(harass-prong-a harass-prong-b)))))
        (define squad-has-aa?
          (for/or ([ee (in-list ents)])
@@ -2425,8 +2473,15 @@
          (cond
            [(eq? sid 'home-defense)
             (if (and (pair? squad-home-enemies) (not outer-siege-regroup?))
-                (cons (rec-x (car squad-home-enemies) (car stage-anchor))
-                      (rec-y (car squad-home-enemies) (cdr stage-anchor)))
+                (let ([breach-he
+                       (or (for/or ([he (in-list squad-home-enemies)])
+                             (define hx0 (rec-x he (car stage-anchor)))
+                             (define hy0 (rec-y he (cdr stage-anchor)))
+                             (and (fl<= (min-dist-to-own-bases hx0 hy0) 9.0) ; physics: <=9.0t mineral-line/TH breach target
+                                  he))
+                           (car squad-home-enemies))])
+                  (cons (rec-x breach-he (car stage-anchor))
+                        (rec-y breach-he (cdr stage-anchor))))
                 stage-anchor)]
            [(eq? sid 'reinforce-staging)
             (if convoy-ready?
@@ -2723,16 +2778,6 @@
              (clamp-fl (fl* 8.5 (fl- (fl/ (exact->inexact frame) SC2-FASTER-FPS) 150.0))
                        0.0 2000.0) ; pro-data: 2:30..6:25 unscouted macro defender growth floor
              0.0))
-       (define floored-believed-val
-         (if (fl< (owm-tactical-context-believed-army-val owm-ctx) unscouted-macro-floor)
-             unscouted-macro-floor
-             (owm-tactical-context-believed-army-val owm-ctx)))
-       (define raw-fog-val
-         (flmax floored-believed-val
-                (fl* bank-weight (owm-tactical-context-unaccounted-bank owm-ctx))))
-       (define eff-believed-enemy-val
-         (fl* raw-fog-val (fl* base-prod-decay silence-decay)))
-
        (define our-base-cnt (max 1 (length base-pts)))
        ;; Law 1: Use estimated enemy bases rather than confirmed-only bases
        (define enemy-base-cnt
@@ -2741,6 +2786,26 @@
              (max (length eths)
                   (owm-tactical-context-confirmed-bases owm-ctx)
                   (if owm (owm-estimated-enemy-bases owm) 0))))
+       ;; Bound phantom neural army belief when enemy base is scouted on <=2 bases with zero units ever observed
+       (define raw-owm-believed-val
+         (let ([bv (owm-tactical-context-believed-army-val owm-ctx)])
+           (if (and (pair? eths)
+                    (not any-vis-enemy-combat?)
+                    (opponent-world-model? owm)
+                    (zero? (hash-count (opponent-world-model-known-units owm)))
+                    (> enemy-base-cnt 0)
+                    (<= enemy-base-cnt 2))
+               (flmin bv (fl+ 800.0 (fl* 1100.0 (exact->inexact enemy-base-cnt)))) ; physics: <=2-base zero-unit economy ceiling
+               bv)))
+       (define floored-believed-val
+         (if (fl< raw-owm-believed-val unscouted-macro-floor)
+             unscouted-macro-floor
+             raw-owm-believed-val))
+       (define raw-fog-val
+         (flmax floored-believed-val
+                (fl* bank-weight (owm-tactical-context-unaccounted-bank owm-ctx))))
+       (define eff-believed-enemy-val
+         (fl* raw-fog-val (fl* base-prod-decay silence-decay)))
 
        (define-values (local-vis-enemy-val local-vis-air-val)
          (for/fold ([vv 0.0] [av 0.0])
@@ -3285,22 +3350,27 @@
              (not harass-threat-outranges-or-outguns?)))
        (define spike-cohesive? (fl<= sp80 cohere-r))
 
-       ;; Cliff-Reaper Anti-Chase: prevent melee-heavy ground squads (>= 0.65 zergling/zealot share)
-       ;; from chasing cliff-jumping Reaper packs (>= 0.65 reaper share across >= 1.4z cliff or
-       ;; >= 2 Reapers outside 24.0t own-base plateau) unless friendly ranged defenders can hit them.
-       (define cliff-reaper-melee-anchor
+       ;; Cliff-Reaper Anti-Chase: anchor melee-heavy home/natural squads (>= 0.55 melee share)
+       ;; within 9.0t of friendly TownHall/mineral-line centroids unless an enemy Reaper is on the
+       ;; same elevation (|dz| < 0.45) AND within 6.5t of a friendly TownHall or mineral line.
+       (define-values (cliff-reaper-melee-anchor cliff-reaper-breach-xy)
          (let* ([n-ents (length ents)]
                 [any-fly-sq? (for/or ([ee (in-list ents)]) (fp-entry-air? ee))]
                 [melee-cnt
                  (for/sum ([ee (in-list ents)])
                    (if (memq (fp-entry-sym ee) '(zergling zealot baneling ultralisk dark-templar broodling))
                        1 0))]
+                [defending-home-nat?
+                 (and (pair? base-pts)
+                      (or (eq? sid 'home-defense)
+                          (fl<= (min-dist-to-own-bases cx cy) 38.0)))] ; physics: <=38.0t home/natural defense zone
                 [melee-heavy?
                  (and (> n-ents 0)
                       (not any-fly-sq?)
-                      (fl>= (fl/ (exact->inexact melee-cnt) (exact->inexact n-ents)) 0.65))]) ; pro-data: >=0.65 melee squad share
+                      defending-home-nat?
+                      (fl>= (fl/ (exact->inexact melee-cnt) (exact->inexact n-ents)) 0.55))]) ; pro-data: >=0.55 melee share
            (if (not melee-heavy?)
-               #f
+               (values #f #f)
                (let* ([eg (frame-perception-enemy-all-grid fp)]
                       [near-es
                        (for/list ([ee (in-list (fp-grid-query-radius eg cx cy 28.0))] ; physics: 28.0t Reaper cliff harass scan
@@ -3311,11 +3381,13 @@
                          ee)]
                       [ne-cnt (length near-es)]
                       [reapers (filter (lambda (ee) (eq? (fp-entry-sym ee) 'reaper)) near-es)]
-                      [r-cnt (length reapers)])
-                 (if (or (= ne-cnt 0)
-                         (= r-cnt 0)
-                         (fl< (fl/ (exact->inexact r-cnt) (exact->inexact ne-cnt)) 0.65)) ; pro-data: >=0.65 Reaper pack share
-                     #f
+                      [r-cnt (length reapers)]
+                      [r-val (fl* (exact->inexact r-cnt) 100.0)] ; physics: Reaper unit value 100
+                      [near-e-val
+                       (for/fold ([sv 0.0]) ([ee (in-list near-es)])
+                         (fl+ sv (flmax 25.0 (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym ee))))))])
+                 (if (or (= ne-cnt 0) (= r-cnt 0))
+                     (values #f #f)
                      (let* ([mz-vals
                              (filter real?
                                      (for/list ([ee (in-list ents)])
@@ -3340,59 +3412,77 @@
                                       (exact->inexact r-cnt))]
                             [rcy (fl/ (for/fold ([s 0.0]) ([re (in-list reapers)]) (fl+ s (fp-entry-y re)))
                                       (exact->inexact r-cnt))]
-                            [min-r-base-d
-                             (if (null? base-pts)
-                                 0.0
-                                 (for/fold ([md 999.0]) ([re (in-list reapers)])
-                                   (flmin md (min-dist-to-own-bases (fp-entry-x re) (fp-entry-y re)))))]
-                            [across-cliff?
-                             (or (and mz-mean rz-mean (fl>= (flabs (fl- rz-mean mz-mean)) 1.4)) ; physics: >=1.4z SC2 cliff step
-                                 (and (>= r-cnt 2) (pair? base-pts) (fl> min-r-base-d 24.0)))] ; physics: >24.0t outer cliff lip
+                            [lone-cliff?
+                             (and (= r-cnt 1) (= ne-cnt 1) mz-mean rz-mean
+                                  (fl>= (flabs (fl- rz-mean mz-mean)) 0.45))] ; physics: >=0.45z cliff step
+                            [reaper-dom?
+                             (or (and (>= r-cnt 2) (fl>= r-val (fl* 0.60 (flmax 1.0 near-e-val)))) ; pro-data: >=2 Reapers & >=0.60 val
+                                 lone-cliff?)]
                             [ag (frame-perception-ally-all-grid fp)]
-                            [ranged-ally-can-hit?
-                             (for/or ([re (in-list reapers)])
-                               (define rx (fp-entry-x re))
-                               (define ry (fp-entry-y re))
-                               (define ruh (fp-entry-unit re))
-                               (define rz (and (hash? ruh) (real? (hash-ref ruh 'z #f)) (to-fl (hash-ref ruh 'z 8.0) 8.0)))
-                               (for/or ([ae (in-list (fp-grid-query-radius ag rx ry 13.0))]) ; physics: 13.0t max ranged defender reach
-                                 (define asym (fp-entry-sym ae))
-                                 (define p (lookup-sim-unit-profile asym))
-                                 (define gr (sim-unit-profile-gnd-range p))
-                                 (and (fl> gr 1.8) ; physics: >1.8t non-melee ranged weapon
-                                      (not (memq asym '(scv probe drone drone-burrowed)))
-                                      (let* ([auh (fp-entry-unit ae)]
-                                             [az (and (hash? auh) (real? (hash-ref auh 'z #f)) (to-fl (hash-ref auh 'z 8.0) 8.0))]
-                                             [d-ar (dist2d (fp-entry-x ae) (fp-entry-y ae) rx ry)])
-                                        (and (fl<= d-ar (fl+ gr 2.5)) ; physics: weapon range + 2.5t intercept reach
-                                             (or (fp-entry-air? ae)
-                                                 (not (and rz az (fl>= (fl- rz az) 1.4)))))))))]
-                            [anchor-base
-                             (if (pair? base-pts)
-                                 (argmin (lambda (bp) (dist2d cx cy (car bp) (cdr bp))) base-pts)
-                                 stage-anchor)])
-                       (if (and across-cliff? (not ranged-ally-can-hit?))
-                           (let* ([bx (car anchor-base)]
-                                  [by (cdr anchor-base)]
-                                  [vx (fl- rcx bx)]
-                                  [vy (fl- rcy by)]
-                                  [vd (flmax 1.0 (flsqrt (fl+ (fl* vx vx) (fl* vy vy))))]
-                                  ;; Anchor 5.5t toward ramp/mineral perimeter from owned TownHall, >= 8.5t clear of cliff Reapers
-                                  [step-out (flmin 5.5 (flmax 0.0 (fl- vd 8.5)))])
-                             (cons (fl+ bx (fl* step-out (fl/ vx vd)))
-                                   (fl+ by (fl* step-out (fl/ vy vd)))))
-                           #f)))))))
+                            [th-hubs
+                             (for/fold ([acc '()])
+                                       ([th (in-list (append (frame-perception-ally-completed-ths fp)
+                                                             (frame-perception-ally-ths fp)))])
+                               (define bh (if (fp-entry? th) (fp-entry-unit th) th))
+                               (if (not (hash? bh))
+                                   acc
+                                   (let* ([bx0 (rec-x bh cx)] [by0 (rec-y bh cy)]
+                                          [bz0 (let ([zv (hash-ref bh 'z #f)]) (and (real? zv) (to-fl zv 8.0)))]
+                                          [ws (filter (lambda (ae)
+                                                        (define wz (hash-ref (fp-entry-unit ae) 'z #f))
+                                                        (and (memq (fp-entry-sym ae) '(scv probe drone drone-burrowed))
+                                                             (or (not bz0) (not (real? wz))
+                                                                 (fl< (flabs (fl- (to-fl wz 8.0) bz0)) 0.45))))
+                                                      (fp-grid-query-radius ag bx0 by0 11.0))] ; physics: 11.0t mineral line
+                                          [wn (length ws)]
+                                          [mcx0 (if (> wn 0) (fl/ (for/fold ([s 0.0]) ([w (in-list ws)]) (fl+ s (fp-entry-x w))) (exact->inexact wn)) bx0)]
+                                          [mcy0 (if (> wn 0) (fl/ (for/fold ([s 0.0]) ([w (in-list ws)]) (fl+ s (fp-entry-y w))) (exact->inexact wn)) by0)])
+                                     (cons (vector bx0 by0 bz0 mcx0 mcy0) acc))))]
+                            [any-breached-reaper?
+                             (and (pair? th-hubs)
+                                  (for/or ([re (in-list reapers)])
+                                    (define rx (fp-entry-x re)) (define ry (fp-entry-y re))
+                                    (define ruh (fp-entry-unit re))
+                                    (define rz (and (hash? ruh) (real? (hash-ref ruh 'z #f)) (to-fl (hash-ref ruh 'z 8.0) 8.0)))
+                                    (and (for/or ([h (in-list th-hubs)])
+                                           (define bx0 (vector-ref h 0)) (define by0 (vector-ref h 1)) (define bz0 (vector-ref h 2))
+                                           (define mcx0 (vector-ref h 3)) (define mcy0 (vector-ref h 4))
+                                           (and (if (and rz bz0)
+                                                    (fl< (flabs (fl- rz bz0)) 0.45) ; physics: <0.45z same elevation
+                                                    (or (not (and rz mz-mean)) (fl< (flabs (fl- rz mz-mean)) 0.45)))
+                                                (fl<= (flmin (dist2d rx ry bx0 by0) (dist2d rx ry mcx0 mcy0)) 6.5))) ; physics: <=6.5t breach
+                                         (cons rx ry))))]
+                            [near-h (filter (lambda (h) (fl<= (dist2d cx cy (vector-ref h 0) (vector-ref h 1)) 32.0)) th-hubs)]
+                            [h* (and (pair? th-hubs)
+                                     (argmin (lambda (h) (dist2d rcx rcy (vector-ref h 0) (vector-ref h 1)))
+                                             (if (pair? near-h) near-h th-hubs)))])
+                       (cond
+                         [(and reaper-dom? any-breached-reaper?)
+                          (values #f any-breached-reaper?)]
+                         [(and reaper-dom? h*)
+                          (let* ([bx (vector-ref h* 0)] [by (vector-ref h* 1)]
+                                 [mcx (vector-ref h* 3)] [mcy (vector-ref h* 4)]
+                                 [gx (fl* 0.5 (fl+ bx mcx))] [gy (fl* 0.5 (fl+ by mcy))]
+                                 [vx (fl- rcx gx)] [vy (fl- rcy gy)]
+                                 [vd (flmax 1.0 (flsqrt (fl+ (fl* vx vx) (fl* vy vy))))]
+                                 [step-out (flmin 3.5 (flmax 0.0 (fl- vd 4.0)))]) ; physics: <=9.0t TownHall/mineral-line anchor
+                            (values (cons (fl+ gx (fl* step-out (fl/ vx vd)))
+                                          (fl+ gy (fl* step-out (fl/ vy vd))))
+                                    #f))]
+                         [else (values #f #f)])))))))
 
        (define next-state
          (cond
            [cliff-reaper-melee-anchor 'stage]
            [(eq? sid 'reinforce-staging)
             (cond
-              [(and convoy-ready? (not (eq? eff-rec 'retreat)))
+              [(and convoy-ready?
+                    (not (eq? main-cur-order 'retreat))
+                    (not (eq? eff-rec 'retreat)))
                'commit]
               [(and (fl<= sp80 cohere-r)
                     (fl>= sup CONVOY-MIN-SUPPLY)
-                    (not corridor-blocked?)
+                    (not convoy-corridor-blocked?)
                     (not outer-siege-regroup?)
                     (not (eq? eff-rec 'retreat)))
                'stage]
@@ -3604,14 +3694,18 @@
                (values (fl+ tx (fl* standoff-r (fl/ dx d)))
                        (fl+ ty (fl* standoff-r (fl/ dy d))))])]
            [(commit)
-            (values eval-x eval-y)]
+            (if cliff-reaper-breach-xy
+                (values (car cliff-reaper-breach-xy) (cdr cliff-reaper-breach-xy))
+                (values eval-x eval-y))]
            [else
             (values (car stage-anchor) (cdr stage-anchor))]))
 
        (set-squad-record-anchor-x! sq ax)
        (set-squad-record-anchor-y! sq ay)
-       (set-squad-record-objective-x! sq (if (eq? next-state 'commit) eval-x (car squad-obj)))
-       (set-squad-record-objective-y! sq (if (eq? next-state 'commit) eval-y (cdr squad-obj)))
+       (define commit-obj-x (if cliff-reaper-breach-xy (car cliff-reaper-breach-xy) eval-x))
+       (define commit-obj-y (if cliff-reaper-breach-xy (cdr cliff-reaper-breach-xy) eval-y))
+       (set-squad-record-objective-x! sq (if (eq? next-state 'commit) commit-obj-x (car squad-obj)))
+       (set-squad-record-objective-y! sq (if (eq? next-state 'commit) commit-obj-y (cdr squad-obj)))
        (define eff-verdict
          (if (eq? eff-rec raw-rec)
              verdict0

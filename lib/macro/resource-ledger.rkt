@@ -339,8 +339,9 @@
     (when bslot
       (hash-set! busy-bays bslot (add1 (hash-ref busy-bays bslot 0)))))
   (for ([tl-r (in-list '(barracks-techlab-research factory-techlab-research starport-techlab-research))])
-    (define cur (ht-int slots tl-r 0))
-    (hash-set! slots tl-r (max 0 (- cur (hash-ref busy-bays tl-r 0)))))
+    (unless (and (hash? raw-open) (hash-has-key? raw-open tl-r))
+      (define cur (ht-int slots tl-r 0))
+      (hash-set! slots tl-r (max 0 (- cur (hash-ref busy-bays tl-r 0))))))
   (for ([bay (in-list '(spawning-pool roach-warren baneling-nest evolution-chamber
                         hydralisk-den lurker-den infestation-pit spire ultralisk-cavern
                         engineering-bay armory ghost-academy fusion-core
@@ -572,12 +573,19 @@
            ;; T0-survival emergency actions may preempt lower-tier reservations, EXCEPT
            ;; T1-core tech/enabler reservations (`armory`, `cybernetics-core`, `lair`, etc.)
            ;; unless `imminent-home-danger?` with `army_parity < 0.85` (`ledger-crisis-preempt?`)
-           ;; or hard 0-supply deadlock (`'supply-unblock`).
+           ;; or hard 0-supply deadlock (`'supply-unblock`). AA tech unlock structures remain
+           ;; protected from crisis preemption so outer air/siege pokes never raid AA escrow.
+           (define r-aa-tech-protected?
+             (and (memq (ledger-request-id r-req)
+                        '(fleet-beacon stargate spire greater-spire hydralisk-den lair hive
+                          starport starport-techlab fusion-core armory cybernetics-core))
+                  (not (eq? (ledger-request-reason req) 'supply-unblock))))
            (define t1-tech-protected?
              (and (eq? (ledger-request-tier r-req) 'T1-core)
                   (memq (ledger-request-action-kind r-req) '(build morph-bldg addon research))
                   (not (eq? (ledger-request-reason req) 'supply-unblock))
-                  (not (ledger-crisis-preempt? ledger))))
+                  (or r-aa-tech-protected?
+                      (not (ledger-crisis-preempt? ledger)))))
            (cond
              [(and (eq? tier-b 'T0-survival)
                    (not (eq? (ledger-request-tier r-req) 'T0-survival))
@@ -737,6 +745,10 @@
        MACRO-BO-EXPAND-RESERVE-HORIZON]
       [is-expand?
        MACRO-EXPAND-RESERVE-HORIZON]
+      [(and (eq? tier 'T1-core)
+            (eq? (ledger-request-action-kind req) 'research)
+            (>= (ledger-request-gas-cost req) 150)) ; physics: >= 150G +2/+3 upgrades (175..300G) need up to 68s gas save on 3..5 geysers
+       68.0] ; governor-param: 68.0s T1-core high-gas research escrow horizon
       [(memq tier '(T1-core T2-macro))
        MACRO-CORE-RESERVE-HORIZON]
       [else 0.0]))

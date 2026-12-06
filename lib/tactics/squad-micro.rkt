@@ -111,6 +111,11 @@
       (values (to-fl (hash-ref u 'x dx) dx) (to-fl (hash-ref u 'y dy) dy))
       (values dx dy)))
 
+(define (uh-progress u)
+  (if (hash? u)
+      (to-fl (or (hash-ref u 'build-progress #f) (hash-ref u 'progress 1.0)) 1.0)
+      1.0))
+
 (define (clamp-fl v lo hi)
   (flmax lo (flmin hi v)))
 
@@ -499,8 +504,105 @@
                               (not (memq (fp-entry-sym near-a) '(scv overlord medivac))))))
                   (camera-salience-request 'home-defense bx by 1.10 #t 16)] ; governor-param: 1.10 lower ramp depot for exiting army
                  [else #f]))))))
+  (define bunker-repair-req
+    (let ([ag (frame-perception-ally-all-grid fp)])
+      (for/fold ([best #f]) ([sd (in-list (frame-perception-ally-static-def fp))])
+        (define su0 (if (fp-entry? sd) (fp-entry-unit sd) sd))
+        (define raw-bsym (uh-sym su0))
+        (define-values (bx by) (uh-xy su0 32.0 32.0))
+        (define btag (uh-tag su0))
+        (define b-damaged?
+          (and (hash? su0)
+               (let* ([hp0 (to-fl (hash-ref su0 'hp 400.0) 400.0)]
+                      [mhp0 (flmax 1.0 (to-fl (hash-ref su0 'max-hp hp0) hp0))])
+                 (fl< (fl/ hp0 mhp0) 0.999))))
+        (if (not (and (memq raw-bsym '(bunker planetary-fortress))
+                      (fl>= (uh-progress su0) 0.999)
+                      (for/or ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) bx by
+                                                                  (if b-damaged? 22.0 15.0)))]) ; physics: 15.0t proactive / 22.0t damaged Bunker threat
+                        (and (not (fp-entry-bldg? ee))
+                             (not (memq (fp-entry-sym ee) '(scv probe drone drone-burrowed overlord observer)))))))
+            best
+            (let* ([scv-near
+                    (sort (filter (lambda (se)
+                                    (define su (fp-entry-unit se))
+                                    (and (eq? (fp-entry-sym se) 'scv)
+                                         (hash? su)
+                                         (not (eq? (hash-ref su 'has-build-order? #f) #t))
+                                         (fl>= (to-fl (hash-ref su 'hp 45.0) 45.0) 25.0)))
+                                  (fp-grid-query-radius ag bx by 34.0)) ; physics: 34.0t Main-to-Natural SCV pull scan
+                          <
+                          #:key (lambda (se) (dist2d bx by (fp-entry-x se) (fp-entry-y se))))]
+                   [rep-cnt
+                    (for/sum ([se (in-list scv-near)])
+                      (define su (fp-entry-unit se))
+                      (if (or (and (memv (hash-ref su 'order-ability-id 0) '(168 316 3685))
+                                   (equal? (hash-ref su 'order-target-id 0) btag))
+                              (for/or ([o (in-list (let ([v (hash-ref su 'orders '())]) (if (list? v) v '())))])
+                                (and (hash? o)
+                                     (memv (hash-ref o 'ability-id 0) '(168 316 3685))
+                                     (equal? (or (hash-ref o 'target-unit-tag #f)
+                                                 (hash-ref o 'target-id #f)
+                                                 (hash-ref o 'target-tag 0))
+                                             btag))))
+                          1 0))]
+                   [co-scvs
+                    (filter (lambda (se)
+                              (and (fl<= (flabs (fl- (fp-entry-x se) bx)) 15.0) ; physics: <=15.0t co-screen span in 24x16
+                                   (fl<= (flabs (fl- (fp-entry-y se) by)) 9.5))) ; physics: <=9.5t co-screen span in 24x16
+                            scv-near)]
+                   [walk-cnt
+                    (for/sum ([se (in-list scv-near)])
+                      (define su (fp-entry-unit se))
+                      (if (and (equal? (hash-ref su 'order-ability-id 0) 16)
+                               (real? (hash-ref su 'order-target-x #f))
+                               (real? (hash-ref su 'order-target-y #f))
+                               (fl<= (dist2d bx by (to-fl (hash-ref su 'order-target-x 0.0) 0.0)
+                                                   (to-fl (hash-ref su 'order-target-y 0.0) 0.0))
+                                     5.5))
+                          1 0))]
+                   [first-load-f
+                    (hash-ref! stranded-cam-last-ht (cons 'bunker-first-f btag) (lambda () frame))]
+                   [needs-bunker-load?
+                    (and (eq? raw-bsym 'bunker)
+                         (<= (- frame first-load-f) 8) ; physics: 8f immediate garrison window when >=3 bio stand beside Bunker
+                         (>= (for/sum ([be (in-list (fp-grid-query-radius ag bx by 2.5))]) ; physics: 2.5t adjacent Bunker apron
+                               (if (memq (fp-entry-sym be) '(marine marauder)) 1 0))
+                             3))]
+                   [cand
+                    (begin
+                      (when (>= (+ (length co-scvs) walk-cnt) 4)
+                        (hash-set! stranded-cam-last-ht (cons 'bunker-scv btag) frame))
+                      (cond
+                        [(>= rep-cnt 4)
+                         (camera-salience-request 'home-defense bx by 1.08 #t 20)]
+                        [(>= (length co-scvs) 4)
+                         (define top4 (take co-scvs 4))
+                         (define min-x (apply min bx (map fp-entry-x top4)))
+                         (define max-x (apply max bx (map fp-entry-x top4)))
+                         (define min-y (apply min by (map fp-entry-y top4)))
+                         (define max-y (apply max by (map fp-entry-y top4)))
+                         (define cx* (clamp-fl (fl* 0.5 (fl+ min-x max-x)) (fl- bx 10.0) (fl+ bx 10.0)))
+                         (define cy* (clamp-fl (fl* 0.5 (fl+ min-y max-y)) (fl- by 6.5) (fl+ by 6.5)))
+                         (camera-salience-request 'home-defense cx* cy* 1.15 #t 16)] ; governor-param: 1.15 frames Bunker + >=4 SCVs
+                        [(and (not needs-bunker-load?)
+                              (< (+ (length co-scvs) walk-cnt) 4)
+                              (pair? scv-near)
+                              (>= (- frame (hash-ref stranded-cam-last-ht (cons 'bunker-scv btag) -9999)) 112)) ; governor-param: 112f post-pull cd
+                         (define s0 (car scv-near))
+                         (camera-salience-request 'home-defense (fp-entry-x s0) (fp-entry-y s0) 1.15 #t 12)] ; governor-param: 12f Main SCV pull glance
+                        [else
+                         (camera-salience-request 'home-defense bx by 1.15 #t 16)]))])
+              (if (or (not best)
+                      (fl> (camera-salience-request-salience cand)
+                           (camera-salience-request-salience best)))
+                  cand
+                  best))))))
   (define all-reqs
-    (append (if depot-exit-req (list depot-exit-req) '()) det-reqs combat-reqs))
+    (append (if bunker-repair-req (list bunker-repair-req) '())
+            (if depot-exit-req (list depot-exit-req) '())
+            det-reqs
+            combat-reqs))
   (cond
     [(pair? all-reqs) all-reqs]
     [else
@@ -917,6 +1019,121 @@
            (set-squad-record-last-offscreen-y! sq qy)
            (list batch)])])]))
 
+(define (cliff-reaper-th-hubs fp scx scy)
+  (define seen (make-hasheqv))
+  (define ag (frame-perception-ally-all-grid fp))
+  (for/fold ([acc '()] #:result (reverse acc))
+            ([th (in-list (append (frame-perception-ally-completed-ths fp)
+                                  (frame-perception-ally-ths fp)))])
+    (define bh (if (fp-entry? th) (fp-entry-unit th) th))
+    (define tid (if (hash? bh) (uh-tag bh) 0))
+    (cond
+      [(or (not (hash? bh)) (and (> tid 0) (hash-has-key? seen tid))) acc]
+      [else
+       (when (> tid 0) (hash-set! seen tid #t))
+       (define-values (bx by) (uh-xy bh scx scy))
+       (define bz (let ([zv (hash-ref bh 'z #f)]) (and (real? zv) (to-fl zv 8.0))))
+       (define-values (wsx wsy wcnt)
+         (for/fold ([sx 0.0] [sy 0.0] [cnt 0])
+                   ([ae (in-list (fp-grid-query-radius ag bx by 11.0))]) ; physics: 11.0t base mineral-line radius
+           (define wz (hash-ref (fp-entry-unit ae) 'z #f))
+           (if (and (memq (fp-entry-sym ae) '(scv probe drone drone-burrowed))
+                    (or (not bz) (not (real? wz)) (fl< (flabs (fl- (to-fl wz 8.0) bz)) 0.45))) ; physics: <0.45z same elevation
+               (values (fl+ sx (fp-entry-x ae)) (fl+ sy (fp-entry-y ae)) (+ cnt 1))
+               (values sx sy cnt))))
+       (define mcx (if (> wcnt 0) (fl/ wsx (exact->inexact wcnt)) bx))
+       (define mcy (if (> wcnt 0) (fl/ wsy (exact->inexact wcnt)) by))
+       (cons (vector bx by bz mcx mcy) acc)])))
+
+(define (resolve-cliff-reaper-melee-guard fp sid scx scy vis-units real-enemy-entries)
+  (define nu (length vis-units))
+  (define any-fly-c? (for/or ([u (in-list vis-units)]) (uh-flying? u)))
+  (define mcnt
+    (for/sum ([u (in-list vis-units)])
+      (if (memq (uh-sym u) '(zergling zealot baneling ultralisk dark-templar broodling)) 1 0)))
+  (define qcnt
+    (for/sum ([u (in-list vis-units)])
+      (if (eq? (uh-sym u) 'queen) 1 0)))
+  (define non-q-nu (max 1 (- nu qcnt)))
+  (define th-hubs (cliff-reaper-th-hubs fp scx scy))
+  (define combat-es
+    (filter (lambda (ee)
+              (and (not (fp-entry-bldg? ee))
+                   (not (memq (fp-entry-sym ee) '(scv probe drone drone-burrowed)))))
+            real-enemy-entries))
+  (define reapers (filter (lambda (ee) (eq? (fp-entry-sym ee) 'reaper)) combat-es))
+  (define rcnt (length reapers))
+  (define local-r-val (fl* (exact->inexact rcnt) 100.0)) ; physics: Reaper unit value 100
+  (define local-e-val
+    (for/fold ([sv 0.0]) ([ee (in-list combat-es)])
+      (fl+ sv (flmax 25.0 (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym ee)))))))
+  (define-values (g-rcnt g-rval g-eval)
+    (for/fold ([rc 0] [rv 0.0] [ev 0.0]) ([ee (in-list (frame-perception-enemy-combat-units fp))])
+      (define esym (if (fp-entry? ee) (fp-entry-sym ee) (uh-sym ee)))
+      (define uv (flmax 25.0 (sim-unit-profile-value (lookup-sim-unit-profile esym))))
+      (values (if (eq? esym 'reaper) (+ rc 1) rc)
+              (if (eq? esym 'reaper) (fl+ rv uv) rv)
+              (fl+ ev uv))))
+  (define mzs (filter real? (map (lambda (u) (hash-ref u 'z #f)) vis-units)))
+  (define mz (and (pair? mzs) (fl/ (for/fold ([s 0.0]) ([z (in-list mzs)]) (fl+ s (to-fl z 8.0))) (exact->inexact (length mzs)))))
+  (define rzs (filter real? (map (lambda (re) (hash-ref (fp-entry-unit re) 'z #f)) reapers)))
+  (define rz-mean (and (pair? rzs) (fl/ (for/fold ([s 0.0]) ([z (in-list rzs)]) (fl+ s (to-fl z 8.0))) (exact->inexact (length rzs)))))
+  (define lone-cliff? (and (= rcnt 1) (= (length combat-es) 1) mz rz-mean (fl>= (flabs (fl- rz-mean mz)) 0.45))) ; physics: >=0.45z cliff step
+  (define defending-home-nat?
+    (and (pair? th-hubs)
+         (or (eq? sid 'home-defense)
+             (for/or ([h (in-list th-hubs)])
+               (fl<= (dist2d scx scy (vector-ref h 0) (vector-ref h 1)) 38.0))))) ; physics: <=38.0t home/natural defense zone
+  (define reaper-dom?
+    (and (>= mcnt 1) (not any-fly-c?) (> rcnt 0) defending-home-nat?
+         (fl>= (fl/ (exact->inexact mcnt) (exact->inexact non-q-nu)) 0.55) ; pro-data: >=0.55 melee squad share
+         (or (and (>= rcnt 2) (fl>= local-r-val (fl* 0.60 (flmax 1.0 local-e-val)))) ; pro-data: >=2 Reapers & >=0.60 enemy val
+             (and (>= g-rcnt 2) (fl>= g-rval (fl* 0.60 (flmax 1.0 g-eval)))
+                  (fl>= local-r-val (fl* 0.60 (flmax 1.0 local-e-val))))
+             lone-cliff?)))
+  (cond
+    [(not reaper-dom?)
+     (values real-enemy-entries #f #f)]
+    [else
+     (define engageable-es
+       (filter
+        (lambda (ee)
+          (define uh (fp-entry-unit ee))
+          (define ez0 (let ([zv (and (hash? uh) (hash-ref uh 'z #f))]) (and (real? zv) (to-fl zv 8.0))))
+          (cond
+            [(eq? (fp-entry-sym ee) 'reaper)
+             (define rx (fp-entry-x ee))
+             (define ry (fp-entry-y ee))
+             (for/or ([h (in-list th-hubs)])
+               (define bx (vector-ref h 0)) (define by (vector-ref h 1)) (define bz (vector-ref h 2))
+               (define mcx (vector-ref h 3)) (define mcy (vector-ref h 4))
+               (and (if (and ez0 bz)
+                        (fl< (flabs (fl- ez0 bz)) 0.45) ; physics: <0.45z same elevation as TownHall
+                        (or (not (and ez0 mz)) (fl< (flabs (fl- ez0 mz)) 0.45)))
+                    (fl<= (flmin (dist2d rx ry bx by) (dist2d rx ry mcx mcy)) 6.5)))] ; physics: <=6.5t mineral-line/TH breach
+            [else
+             (and (or (fp-entry-air? ee) (not (and ez0 mz)) (fl< (flabs (fl- ez0 mz)) 0.45))
+                  (for/or ([h (in-list th-hubs)])
+                    (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) (vector-ref h 0) (vector-ref h 1)) 9.0)))]))
+        real-enemy-entries))
+     (if (pair? engageable-es)
+         (values engageable-es #f #t)
+         (let* ([rcx (fl/ (for/fold ([s 0.0]) ([re (in-list reapers)]) (fl+ s (fp-entry-x re))) (exact->inexact rcnt))]
+                [rcy (fl/ (for/fold ([s 0.0]) ([re (in-list reapers)]) (fl+ s (fp-entry-y re))) (exact->inexact rcnt))]
+                [near-h (filter (lambda (h) (fl<= (dist2d scx scy (vector-ref h 0) (vector-ref h 1)) 32.0)) th-hubs)]
+                [h* (argmin (lambda (h) (dist2d rcx rcy (vector-ref h 0) (vector-ref h 1)))
+                            (if (pair? near-h) near-h th-hubs))]
+                [bx (vector-ref h* 0)] [by (vector-ref h* 1)]
+                [mcx (vector-ref h* 3)] [mcy (vector-ref h* 4)]
+                [gx (fl* 0.5 (fl+ bx mcx))] [gy (fl* 0.5 (fl+ by mcy))]
+                [vx (fl- rcx gx)] [vy (fl- rcy gy)]
+                [vd (flmax 1.0 (flsqrt (fl+ (fl* vx vx) (fl* vy vy))))]
+                [step-o (flmin 3.5 (flmax 0.0 (fl- vd 4.0)))]) ; physics: <=9.0t TownHall/mineral-line perimeter hold
+           (values (if (> (- nu mcnt) 0) real-enemy-entries '())
+                   (cons (clamp-playable (fl+ gx (fl* step-o (fl/ vx vd))))
+                         (clamp-playable (fl+ gy (fl* step-o (fl/ vy vd)))))
+                   #f)))]))
+
 (define (step-onscreen-squad! sq sv fp budget oledger acted-tags effects rem-onscreen [total-combat-cnt 0])
   (define frame (fairplay-tactical-budget-frame budget))
   (define sid (squad-view-id sv))
@@ -1051,7 +1268,7 @@
                (tactical-command-batch sid 'viewport-box #t kind ab-sym tags 0 wx wy #f))))]))
 
      (define raw-enemy-entries
-       (fp-grid-query-radius (frame-perception-enemy-all-grid fp) scx scy 22.0)) ; physics: 22t local tactical scan covers range-14 siege/capital units
+       (fp-grid-query-radius (frame-perception-enemy-all-grid fp) scx scy 28.0)) ; physics: 28t local tactical scan covers back-row 13t Sieged Tanks + screeners
      (define has-local-detection?
        (or (for/or ([du (in-list (frame-perception-ally-detectors fp))])
              (and (hash? du)
@@ -1092,7 +1309,8 @@
                       (or (not (entry-is-creep-tumor? ee))
                           (and allow-tumors-now? (tumor-revealed-here? ee uh)))))
                raw-enemy-entries))
-     (define enemy-entries real-enemy-entries)
+     (define-values (enemy-entries cliff-reaper-hold-pt reaper-breach-engage?)
+       (resolve-cliff-reaper-melee-guard fp sid scx scy vis-units real-enemy-entries))
      (define near-enemy-e
        (for/fold ([best #f] [bd 999.0] #:result best) ([ee (in-list enemy-entries)])
          (define d (dist2d scx scy (fp-entry-x ee) (fp-entry-y ee)))
@@ -1533,76 +1751,24 @@
                                         (if use-left? ly ry)
                                         #f))])])))
 
-     (define rem-units
+     (define raw-rem-units
        (filter (lambda (u) (not (hash-has-key? local-acted (uh-tag u)))) vis-units))
+     (define rem-units
+       (if (not cliff-reaper-hold-pt)
+           raw-rem-units
+           (let-values ([(melee-hold ranged-keep)
+                         (partition (lambda (u)
+                                      (memq (uh-sym u) '(zergling zealot baneling ultralisk dark-templar broodling)))
+                                    raw-rem-units)])
+             (when (and (> rem 0) (pair? melee-hold))
+               (try-emit-point! 'batch-move 'move (map uh-tag melee-hold)
+                                (car cliff-reaper-hold-pt) (cdr cliff-reaper-hold-pt)))
+             ranged-keep)))
 
      ;; Priority 2 & 3: State-Driven Group Micro
      (when (and (> rem 0) (pair? rem-units))
-       (define cliff-reaper-hold-pt
-         (let* ([nu (length rem-units)]
-                [any-fly-c? (for/or ([u (in-list rem-units)]) (uh-flying? u))]
-                [mcnt (for/sum ([u (in-list rem-units)])
-                        (if (memq (uh-sym u) '(zergling zealot baneling ultralisk dark-templar broodling)) 1 0))]
-                [combat-es (filter (lambda (ee)
-                                     (and (not (fp-entry-bldg? ee))
-                                          (not (memq (fp-entry-sym ee) '(scv probe drone drone-burrowed)))))
-                                   enemy-entries)]
-                [ne-c (length combat-es)]
-                [reapers (filter (lambda (ee) (eq? (fp-entry-sym ee) 'reaper)) combat-es)]
-                [rcnt (length reapers)])
-           (if (or (= nu 0) any-fly-c? (= ne-c 0) (= rcnt 0)
-                   (fl< (fl/ (exact->inexact mcnt) (exact->inexact nu)) 0.65) ; pro-data: >=0.65 melee share
-                   (fl< (fl/ (exact->inexact rcnt) (exact->inexact ne-c)) 0.65)) ; pro-data: >=0.65 Reaper share
-               #f
-               (let* ([mzs (filter real? (map (lambda (u) (hash-ref u 'z #f)) rem-units))]
-                      [rzs (filter real? (map (lambda (re) (hash-ref (fp-entry-unit re) 'z #f)) reapers))]
-                      [mz (and (pair? mzs) (fl/ (for/fold ([s 0.0]) ([z (in-list mzs)]) (fl+ s (to-fl z 8.0))) (exact->inexact (length mzs))))]
-                      [rz (and (pair? rzs) (fl/ (for/fold ([s 0.0]) ([z (in-list rzs)]) (fl+ s (to-fl z 8.0))) (exact->inexact (length rzs))))]
-                      [ths (append (frame-perception-ally-completed-ths fp) (frame-perception-ally-ths fp))]
-                      [th-pts (for/fold ([acc '()]) ([th (in-list ths)])
-                                (define bh (if (fp-entry? th) (fp-entry-unit th) th))
-                                (if (hash? bh)
-                                    (let-values ([(bx by) (uh-xy bh scx scy)]) (cons (cons bx by) acc))
-                                    acc))]
-                      [rcx (fl/ (for/fold ([s 0.0]) ([re (in-list reapers)]) (fl+ s (fp-entry-x re))) (exact->inexact rcnt))]
-                      [rcy (fl/ (for/fold ([s 0.0]) ([re (in-list reapers)]) (fl+ s (fp-entry-y re))) (exact->inexact rcnt))]
-                      [min-th-d (if (null? th-pts) 0.0
-                                    (for/fold ([md 999.0]) ([re (in-list reapers)])
-                                      (flmin md (apply min (map (lambda (bp) (dist2d (fp-entry-x re) (fp-entry-y re) (car bp) (cdr bp))) th-pts)))))]
-                      [across-cliff?
-                       (or (and mz rz (fl>= (flabs (fl- rz mz)) 1.4)) ; physics: >=1.4z SC2 cliff step
-                           (and (>= rcnt 2) (pair? th-pts) (fl> min-th-d 24.0)))] ; physics: >24.0t outer cliff lip
-                      [ag (frame-perception-ally-all-grid fp)]
-                      [ranged-can-hit?
-                       (for/or ([re (in-list reapers)])
-                         (define rx (fp-entry-x re))
-                         (define ry (fp-entry-y re))
-                         (define rz0 (let ([zv (hash-ref (fp-entry-unit re) 'z #f)]) (and (real? zv) (to-fl zv 8.0))))
-                         (for/or ([ae (in-list (fp-grid-query-radius ag rx ry 13.0))]) ; physics: 13.0t max ranged ground support check
-                           (define asym (fp-entry-sym ae))
-                           (define gr (sim-unit-profile-gnd-range (lookup-sim-unit-profile asym)))
-                           (and (fl> gr 1.8) ; physics: >1.8t non-melee ranged attacker
-                                (not (memq asym '(scv probe drone drone-burrowed)))
-                                (let ([az0 (let ([zv (hash-ref (fp-entry-unit ae) 'z #f)]) (and (real? zv) (to-fl zv 8.0)))])
-                                  (and (fl<= (dist2d (fp-entry-x ae) (fp-entry-y ae) rx ry) (fl+ gr 2.5)) ; physics: weapon range + 2.5t close step
-                                       (or (fp-entry-air? ae)
-                                           (not (and rz0 az0 (fl>= (fl- rz0 az0) 1.4)))))))))] ; physics: >=1.4z cliff step
-                      [base-pt (if (pair? th-pts)
-                                   (argmin (lambda (bp) (dist2d scx scy (car bp) (cdr bp))) th-pts)
-                                   (cons (clamp-playable (fl- scx (fl* 7.0 fux))) ; physics: 7.0t fallback pullback
-                                         (clamp-playable (fl- scy (fl* 7.0 fuy)))))])
-                 (if (and across-cliff? (not ranged-can-hit?))
-                     (let* ([bx (car base-pt)] [by (cdr base-pt)]
-                            [vx (fl- rcx bx)] [vy (fl- rcy by)]
-                            [vd (flmax 1.0 (flsqrt (fl+ (fl* vx vx) (fl* vy vy))))]
-                            [step-o (flmin 5.5 (flmax 0.0 (fl- vd 8.5)))]) ; physics: 5.5t base mineral-line / ramp perimeter anchor
-                       (cons (clamp-playable (fl+ bx (fl* step-o (fl/ vx vd))))
-                             (clamp-playable (fl+ by (fl* step-o (fl/ vy vd))))))
-                     #f)))))
-       (if cliff-reaper-hold-pt
-           (try-emit-point! 'batch-move 'move (map uh-tag rem-units)
-                            (car cliff-reaper-hold-pt) (cdr cliff-reaper-hold-pt))
-           (case st
+       (define eff-st (if (or reaper-breach-engage? cliff-reaper-hold-pt) 'commit st))
+       (case eff-st
          [(regroup)
           (define tx (clamp-playable (squad-record-anchor-x sq)))
           (define ty (clamp-playable (squad-record-anchor-y sq)))
@@ -1926,7 +2092,7 @@
                       (when (fl>= (dist2d (fl/ wsx wn) (fl/ wsy wn) wx wy)
                                   CONCAVE-WING-LAG-MIN-TILES)
                         (try-emit-point! stage-kind stage-ab (map uh-tag w-units) wx wy))))]))])]
-         [else (void)])))
+         [else (void)]))
 
      (when (pair? batches-rev)
        (set-squad-record-last-micro-frame! sq frame))
@@ -2028,10 +2194,19 @@
                        (and (memq (uh-sym u0) '(high-templar ghost viper infestor sentry raven queen oracle))
                             (fl>= (to-fl (hash-ref u0 'energy 0.0) 0.0) 50.0))))
               1 0)))
-      ;; Reserve >=1 batch for movement/hazard micro when rem-on >= 2, allowing >=2 spell batches when multiple casters fire
+      (define onscreen-bunker-urgent?
+        (for/or ([sd (in-list (frame-perception-ally-static-def fp))])
+          (define su (if (fp-entry? sd) (fp-entry-unit sd) sd))
+          (and (hash? su)
+               (memq (uh-sym su) '(bunker planetary-fortress))
+               (fl>= (uh-progress su) 0.999)
+               (let-values ([(bx0 by0) (uh-xy su (squad-view-centroid-x sv) (squad-view-centroid-y sv))])
+                 (and (point-in-budget-viewport? budget bx0 by0)
+                      (pair? (fp-grid-query-radius (frame-perception-enemy-all-grid fp) bx0 by0 22.0))))))) ; physics: 22.0t Bunker garrison/repair window
+      ;; Reserve >=1 batch for movement/hazard micro when rem-on >= 2, allowing >=2 spell/bunker batches when urgent
       (define ab-cap
         (min rem-on
-             (max 1 (if (and (>= ready-caster-cnt 2)
+             (max 1 (if (and (or (>= ready-caster-cnt 2) onscreen-bunker-urgent?)
                              (null? (extract-live-hazards fp (squad-view-centroid-x sv) (squad-view-centroid-y sv) effects)))
                         (max 2 (- rem-on 1))
                         (- rem-on 1)))))
