@@ -48,6 +48,7 @@
          MIN-BOT-ZIP-SIZE-BYTES
          MIN-STANDALONE-ELF-BYTES
          VARIANTS
+         PRUNED-DEAD-RUNTIME-MODULES
          detect-build-version-metadata
          build-bot-config-json-bytes
          ensure-portable-racket-815-runtime!
@@ -78,6 +79,27 @@
 
 (define INCLUDE-DIRS '("bots" "ffi"))
 (define INCLUDE-TOP-FILES '("run.py" "main.rkt" "info.rkt"))
+
+;; Dead legacy facades, pruned tactical/plan modules, and offline-only tools excluded from ladder compilation and packaging.
+(define PRUNED-DEAD-RUNTIME-MODULES
+  '("lib/plan-sim.rkt"
+    "lib/tactics-sim.rkt"
+    "lib/plan/situational-counter.rkt"
+    "lib/plan/creep-and-changeling.rkt"
+    "lib/plan/wall-and-block.rkt"
+    "lib/plan/static-defense.rkt"
+    "lib/plan/nydus.rkt"
+    "lib/plan/terran-addon-swap.rkt"
+    "lib/plan/multitask-harass-and-proxy.rkt"
+    "lib/plan/map-elements-and-experiments.rkt"
+    "lib/tactics/arena-minimax.rkt"
+    "lib/tactics/zerg-burrow-micro.rkt"
+    "lib/tactics/stealth-shimmer-response.rkt"
+    "lib/bot-crash-fuzzer.rkt"
+    "lib/state-machine-verifier.rkt"
+    "lib/sc2-mpq-replay-parser.rkt"
+    "lib/pro-replay-starvation-audit.rkt"
+    "lib/sc2-unit-tester-lotv.rkt"))
 
 (define VARIANTS
   '(("Mothman-X" "Random"  "bots/Mothman-R.rkt")
@@ -359,9 +381,11 @@
       (sort
        (for/list ([p (in-directory d)]
                   #:when (and (file-exists? p)
-                              (let ([s (path->string p)])
+                              (let ([s (path->string p)]
+                                    [rel (path->string (find-relative-path ROOT-DIR p))])
                                 (and (string-suffix? s ".rkt")
-                                     (not (string-contains? s "/compiled/"))))))
+                                     (not (string-contains? s "/compiled/"))
+                                     (not (member rel PRUNED-DEAD-RUNTIME-MODULES))))))
          (path->string (find-relative-path ROOT-DIR p)))
        string<?)
       '()))
@@ -436,7 +460,6 @@
        "lib/tactics/concave-positioning.rkt"
        "lib/tactics/pro-spellcaster-micro.rkt"
        "lib/tactics/unit-mode-micro.rkt"
-       "lib/tactics/zerg-burrow-micro.rkt"
        "lib/tactics/disruptor-micro.rkt"
        "lib/tactics/transport-drop-micro.rkt"
        "lib/tactics/overlord-vision-network.rkt"
@@ -456,11 +479,7 @@
      '(;; Layer 5/6 Runtime, Wire, Sim & Bots
        "lib/econ-ledger.rkt"
        "lib/mirror-mind-predictor.rkt"
-       "lib/plan-sim.rkt"
-       "lib/tactics-sim.rkt"
-       "lib/sc2-mpq-replay-parser.rkt"
        "lib/bot-runtime.rkt"
-       "lib/bot-crash-fuzzer.rkt"
        "lib/sc2-protobuf-ws.rkt")
      ;; Ensure any future lib/ submodules are also compiled
      lib-all-subfiles
@@ -471,7 +490,9 @@
        "bots/Mothman-T.rkt"
        "bots/Mothman-P.rkt"
        "bots/Mothman-R.rkt")))
-  (define targets (remove-duplicates ordered-core-targets string=?))
+  (define targets
+    (filter (lambda (rel) (not (member rel PRUNED-DEAD-RUNTIME-MODULES)))
+            (remove-duplicates ordered-core-targets string=?)))
   (parameterize ([current-directory-for-user ROOT-DIR]
                  [current-write-relative-directory (cons ROOT-DIR ROOT-DIR)])
     (for ([rel (in-list targets)])
@@ -722,12 +743,7 @@
                       (string-suffix? rel ".SC2Replay")
                       (string-suffix? rel ".tar.xz")
                       (string-prefix? rel "compiler/lakefillq")
-                      (member rel
-                              '("lib/bot-crash-fuzzer.rkt"
-                                "lib/state-machine-verifier.rkt"
-                                "lib/sc2-mpq-replay-parser.rkt"
-                                "lib/pro-replay-starvation-audit.rkt"
-                                "lib/sc2-unit-tester-lotv.rkt"))
+                      (member rel PRUNED-DEAD-RUNTIME-MODULES)
                       ;; In `sc-bot/`, only pack `sc-bot/main.rkt`
                       (and (string-prefix? rel "sc-bot/")
                            (not (equal? rel "sc-bot/main.rkt"))))

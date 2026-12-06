@@ -33,6 +33,12 @@
          attention-controller-bind-control-group!
          DEFAULT-SQUAD-CG-MAP
          GLOBAL-HOTKEY-NONE-IDS
+         NON-STRAGGLER-UNIT-SYMS
+         NON-STRAGGLER-RALLY-GROUPS
+         NOVA-BALL-STEER-DEDUP-DIST-TILES
+         NOVA-BALL-STEER-MIN-GAP-LOOPS
+         NOVA-BALL-HOLD-MAX-LOOPS
+         NOVA-BALL-CRISIS-MIN-SALIENCE
          classify-ability-locality
          point-in-active-viewport?
          resolve-symbol-ability-id
@@ -278,16 +284,19 @@
      (pulsar-beam . 2375) (pulsar-beam-on . 2375) (pulsar-beam-off . 2376)
      (build-interceptors . 1042) (hydralisk-frenzy . 4109)
      (spawn-changeling . 181) (overlord-generate-creep . 1692)
-     (cancel-adept-phase-shift . 2594) (cancel-adept-shade . 2596)
+     (cancel-adept-phase-shift . 2594) (cancel-phase-shift . 2594) (cancel-adept-shade . 2596)
      (emp-round . 1628) (emp . 1628) (psi-storm . 1036) (psistorm . 1036)
      (force-field . 1526) (forcefield . 1526)
      (blink . 3687) (blink-stalker . 1442) (shadow-stride . 2700)
      (adept-phase-shift . 2544) (purification-nova . 2346)
      (oracle-revelation . 2146) (revelation . 2146) (stasis-ward . 2505)
-     (time-warp . 2244) (mass-recall . 3757) (mothership-mass-recall . 142)
+     (time-warp . 2244) (mass-recall . 3757) (nexus-mass-recall . 3757) (strategic-recall . 3757)
+     (mothership-mass-recall . 142)
      (fungal-growth . 74) (microbial-shroud . 4111) (corrosive-bile . 2338)
      (blinding-cloud . 2063) (spawn-locusts . 2704) (locust-swoop . 2387)
      (spawn-creep-tumor . 1694) (spread-creep-tumor . 1733) (build-creep-tumor . 3691)
+     (spine-crawler-uproot . 1725) (spine-crawler-root . 1729)
+     (spore-crawler-uproot . 1727) (spore-crawler-root . 1731)
      (scanner-sweep . 399) (scan . 399) (tactical-jump . 2358)
      (kd8-charge . 2588) (auto-turret . 1764) (nuke-calldown . 1622)
      (unload-all-at . 3669) (medivac-unload-all-at . 396)
@@ -356,9 +365,9 @@
      ;; Protoss Train & WarpGate/Gateway Morph + Interceptors
      110 916 917 919 920 921 922 946 948 950 954 955 976 977 978 979 994 1006
      1042 1518 1520
-     ;; Self-cast squad buffs & Sentry hallucinations usable via control group
+     ;; Self-cast squad buffs, shade cancel, & Sentry hallucinations usable via control group
      76 146 148 150 152 154 156 158 160 162 164 181 253 380 382 383 392 393
-     1692 2114 2116 2328 2375 2376 2389 2391 2393 3675 4109
+     1692 2114 2116 2328 2375 2376 2389 2391 2393 2594 2596 3675 4109
      ;; Research abilities (Zerg, Terran, Protoss + generic 3692..3710)
      44 46 48 49 216 217 263 265
      650 652 653 654 656 657 658
@@ -564,7 +573,10 @@
           [hint
            (list (make-intent-cmd #:source 'macro-ability
                                   #:priority prio
-                                  #:squad-or-group-id 'base-macro
+                                  #:squad-or-group-id (cond
+                                                        [(= ab-id 3757) 'strategic-recall] ; physics: EFFECT_MASSRECALL_NEXUS
+                                                        [(= ab-id 399) 'orbital-scan] ; physics: SCANNER_SWEEP
+                                                        [else 'base-macro])
                                   #:unit-tags clean-tags
                                   #:ability-id ab-id
                                   #:target-kind 'point
@@ -662,6 +674,7 @@
      (define src (if req-vp? 'tactical-viewport 'tactical-squad))
      (define prio
        (cond
+         [(eq? (tactical-command-batch-squad-id batch) 'nova-ball) 0] ; governor-param: P0 active Nova steering claims tag first
          [(memq kind '(cast-point cast-unit)) 1]
          [(eq? (tactical-command-batch-squad-id batch) 'home-defense) 1]
          [else 2]))
@@ -719,7 +732,7 @@
        [(batch-ability-no-target)
         (define ab-id (resolve-symbol-ability-id 'ability asym))
         (and ab-id
-             (make-intent-cmd #:source src
+             (make-intent-cmd #:source (if (memv ab-id '(2594 2596)) 'tactical-squad src) ; physics: 2594/2596 shade cancel via CG hotkey
                               #:priority prio
                               #:squad-or-group-id (tactical-command-batch-squad-id batch)
                               #:unit-tags tags
@@ -1206,7 +1219,9 @@
      (define ally-bt (and (frame-perception? fp) (frame-perception-ally-by-tag fp)))
      (for ([it (in-list intents)])
        (when (and (not (enemy-base-mineral-drill-exploit? fp it))
-                  (eq? (effective-intent-locality it) 'global-hotkey))
+                  (eq? (effective-intent-locality it) 'global-hotkey)
+                  (not (eq? (intent-cmd-source it) 'tactical-squad))
+                  (not (memv (intent-cmd-ability-id it) '(2594 2596)))) ; physics: CG shade cancel never forces camera jump
          (define tags (intent-cmd-unit-tags it))
          (when (and (pair? tags)
                     (not (larva-at-cg4-fn tags)))
@@ -1405,16 +1420,24 @@
                     [src (intent-cmd-source it)]
                     [ab-id (intent-cmd-ability-id it)]
                     [is-expand-ab? (memv ab-id '(318 880 1152))] ; physics: CC 318, Nexus 880, Hatchery 1152
+                    [is-remote-th-cast?
+                     (or (= ab-id 3757) ; physics: EFFECT_MASSRECALL_NEXUS targets remote army disc
+                         (memq raw-reg '(strategic-recall orbital-scan enemy-scan)))]
                     [is-per-base-macro-ab?
-                     (or (memv ab-id '(171 251 3690 3755 4126)) ; physics: MULE 171, Inject 251, RallyWorkers 3690, Chrono 3755, EnergyRecharge 4126
-                         (eq? src 'macro-rally)
-                         (and (eq? src 'macro-ability)
-                              (or (memq raw-reg '(default base-macro))
-                                  (let ([s (symbol->string raw-reg)])
-                                    (and (>= (string-length s) 11) ; governor-param: "base-macro-" prefix length
-                                         (string=? (substring s 0 11) "base-macro-"))))))] ; governor-param: per-base macro prefix
+                     (and (not is-remote-th-cast?)
+                          (or (memv ab-id '(171 251 3690 3755 4126)) ; physics: MULE 171, Inject 251, RallyWorkers 3690, Chrono 3755, EnergyRecharge 4126
+                              (eq? src 'macro-rally)
+                              (and (eq? src 'macro-ability)
+                                   (or (memq raw-reg '(default base-macro))
+                                       (let ([s (symbol->string raw-reg)])
+                                         (and (>= (string-length s) 11) ; governor-param: "base-macro-" prefix length
+                                              (string=? (substring s 0 11) "base-macro-")))))))] ; governor-param: per-base macro prefix
                     [reg (cond
                            [(eq? src 'macro-warp) 'base-warp]
+                           [(or (= ab-id 3757) (eq? raw-reg 'strategic-recall)) ; physics: EFFECT_MASSRECALL_NEXUS camera region
+                            'strategic-recall]
+                           [(memq raw-reg '(orbital-scan enemy-scan))
+                            raw-reg]
                            [(or (eq? raw-reg 'base-expand)
                                 (and (eq? src 'macro-build)
                                      is-expand-ab?
@@ -1585,8 +1608,11 @@
 
         [(minimap-coarse)
          (define is-rally-workers-pt? (= (intent-cmd-ability-id it) 3690)) ; physics: 3690 RALLY_WORKERS
+         (define needs-actor-sel-check?
+           (or is-rally-workers-pt?
+               (eq? (intent-cmd-squad-or-group-id it) 'crawler-reposition)))
          (define-values (mc-tags mc-withheld)
-           (if (and is-rally-workers-pt? fp-live-units?)
+           (if (and needs-actor-sel-check? fp-live-units?)
                (partition
                 (lambda (t)
                   (or (set-member? post-bound-tags-set t)
@@ -1634,9 +1660,26 @@
            (and fix-now?
                 has-xy?
                 (in-fairplay-viewport? eff-cam-x eff-cam-y ax ay)))
+         (define remote-th-cast?
+           (and (memv (intent-cmd-ability-id it) '(399 3757)) ; physics: SCANNER_SWEEP 399 & EFFECT_MASSRECALL_NEXUS 3757
+                #t))
+         (define-values (vp-tags vp-actor-withheld)
+           (if (and in-vp? remote-th-cast? fp-live-units?)
+               (partition
+                (lambda (t)
+                  (or (set-member? post-bound-tags-set t)
+                      (let ([e (hash-ref post-ally-bt t #f)])
+                        (or (not e)
+                            (let-values ([(ux uy uok?) (fp-rec-xy e)])
+                              (and uok? (in-fairplay-viewport? eff-cam-x eff-cam-y ux uy)))))))
+                (intent-cmd-unit-tags it))
+               (values (intent-cmd-unit-tags it) '())))
          (cond
            [(not in-vp?)
             ;; NEVER execute off-screen or before 4-frame visual fixation completes!
+            (set! offscreen-withheld (add1 offscreen-withheld))]
+           [(null? vp-tags)
+            ;; Off-screen unbound OrbitalCommand / Nexus actor cannot cast 399 / 3757 without CG 4 bind!
             (set! offscreen-withheld (add1 offscreen-withheld))]
            [(and (eq? (intent-cmd-source it) 'macro-sat)
                  (not (intent-cmd-queue? it)))
@@ -1647,7 +1690,11 @@
               (set! onscreen-sat-base-order-rev (cons grp onscreen-sat-base-order-rev)))
             (hash-update! onscreen-sat-by-base grp (lambda (prev) (cons it prev)) '())]
            [else
-            (set! locality-admitted (cons it locality-admitted))])])))
+            (when (pair? vp-actor-withheld)
+              (set! offscreen-withheld (add1 offscreen-withheld)))
+            (define it-vp
+              (if (null? vp-actor-withheld) it (struct-copy intent-cmd it [unit-tags vp-tags])))
+            (set! locality-admitted (cons it-vp locality-admitted))])])))
 
   ;; 5b. Coalesce same-base `'macro-sat` intents and admit up to 2 coalesced batches
   ;;     (e.g. mineral transfer/idle + gas refill/pull) per fixated base visit!

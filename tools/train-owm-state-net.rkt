@@ -462,7 +462,9 @@
     "/tmp/prod_replays_w30"
     "/tmp/prod_replays_w31"
     "/tmp/prod_replays_w32"
-    "/tmp/prod_replays_w32/run_47619401471"))
+    "/tmp/prod_replays_w32/run_47619401471"
+    "/tmp/prod_replays_w33_morning"
+    "/tmp/prod_replays_w34"))
 
 (define (replay-content-fingerprint path)
   (with-handlers ([exn:fail? (lambda (_) #f)])
@@ -537,12 +539,13 @@
 
   (for ([ld (in-list ladder-dirs)]
         #:when (directory-exists? ld))
-    ;; Prefer `raw/` first, then `staged/`
-    (define raw-dir (build-path ld "raw"))
-    (when (directory-exists? raw-dir)
-      (for ([p (in-list (sort (collect-sc2replay-files-rec raw-dir)
-                              (lambda (a b) (string<? (path->string a) (path->string b)))))])
-        (try-add! p 'ladder-arena)))
+    ;; Prefer `raw/` and `raw_dl/` first, then `staged/`
+    (for ([sub (in-list '("raw" "raw_dl"))])
+      (define raw-dir (build-path ld sub))
+      (when (directory-exists? raw-dir)
+        (for ([p (in-list (sort (collect-sc2replay-files-rec raw-dir)
+                                (lambda (a b) (string<? (path->string a) (path->string b)))))])
+          (try-add! p 'ladder-arena))))
     (for ([p (in-list (sort (collect-sc2replay-files-rec ld)
                             (lambda (a b) (string<? (path->string a) (path->string b)))))])
       (try-add! p 'ladder-arena)))
@@ -1232,10 +1235,19 @@
                                (fl< (fl+ true-en-army-w ip-army-w) (fl* 0.30 unacc-phys-w)))
                           0.65
                           1.0))
+                    (define stalled-econ-mult
+                      (if (and (fl>= cur-sec 240.0)
+                               (fl< wk-k 5.0)
+                               (fl< str-k 350.0)
+                               (>= (length true-en-th-pts) 2)
+                               (or (fl< true-en-workers 26.0)
+                                   (and (fl>= cur-sec 300.0) (fl<= true-en-gases 1.0))))
+                          0.30
+                          1.0))
                     (define train-wt
                       (if (eq? cohort-sym 'pro-corpus)
                           3.25
-                          (flmax 0.12 (fl* bank-wt passive-script-mult))))
+                          (flmax 0.12 (fl* bank-wt (fl* passive-script-mult stalled-econ-mult)))))
 
                     (owm-replay-sample
                      game-id
@@ -1571,13 +1583,14 @@
      (fl+ (fl- 0.0 tau)
           (fl* 0.5 (fl/ (fl+ diff eps) eps)))]))
 
-(define (adam-step! param grad m v step lr l2)
+(define (adam-step! param grad m v step lr l2 [anchor #f])
   (define b1c (- 1.0 (expt 0.9 step)))
   (define b2c (- 1.0 (expt 0.999 step)))
   (define n (flvector-length param))
   (for ([i (in-range n)])
     (define p (flvector-ref param i))
-    (define g (fl+ (flvector-ref grad i) (fl* l2 p)))
+    (define p0 (if anchor (flvector-ref anchor i) 0.0))
+    (define g (fl+ (flvector-ref grad i) (fl* l2 (fl- p p0))))
     (define mi (fl+ (fl* 0.9 (flvector-ref m i)) (fl* 0.1 g)))
     (define vi (fl+ (fl* 0.999 (flvector-ref v i)) (fl* 0.001 (fl* g g))))
     (flvector-set! m i mi)
@@ -1681,12 +1694,17 @@
    #:scouted-enemy-main? (owm-replay-sample-scouted-main? smp)
    #:seen-upgrades (owm-replay-sample-seen-upgs smp)))
 
+(define (clone-owm-flvec v)
+  (for/flvector #:length (flvector-length v) ([i (in-range (flvector-length v))])
+    (flvector-ref v i)))
+
 (define (train-owm-state-weights
          train-samples
          #:epochs [epochs 42]
          #:batch-size [batch-size 128]
          #:lr [base-lr 0.0028]
          #:l2 [l2-decay 0.0004]
+         #:init-weights [init-wts #f]
          #:seed [seed 20263101])
   (define prng (make-pseudo-random-generator))
   (parameterize ([current-pseudo-random-generator prng])
@@ -1697,12 +1715,34 @@
         (flvector-set! v i (* scale (- (* 2.0 (random)) 1.0))))
       v)
 
-    (define-values (w-skip b-out) (init-prior-skip-and-bias))
-    (define w1 (rand-flvec (* OWM-STATE-H1-DIM OWM-OBS-FEATURE-DIM) 0.08))
-    (define b1 (make-flvector OWM-STATE-H1-DIM 0.0))
-    (define w2 (rand-flvec (* OWM-STATE-H2-DIM OWM-STATE-H1-DIM) 0.07))
-    (define b2 (make-flvector OWM-STATE-H2-DIM 0.0))
-    (define w3 (rand-flvec (* OWM-STATE-OUT-DIM OWM-STATE-H2-DIM) 0.04))
+    (define-values (w-skip0 b-out0) (init-prior-skip-and-bias))
+    (define w-skip (if init-wts (clone-owm-flvec (owm-net-weights-w-skip init-wts)) w-skip0))
+    (define b-out  (if init-wts (clone-owm-flvec (owm-net-weights-b-out init-wts)) b-out0))
+    (define w1 (if init-wts
+                   (clone-owm-flvec (owm-net-weights-w1 init-wts))
+                   (rand-flvec (* OWM-STATE-H1-DIM OWM-OBS-FEATURE-DIM) 0.08)))
+    (define b1 (if init-wts
+                   (clone-owm-flvec (owm-net-weights-b1 init-wts))
+                   (make-flvector OWM-STATE-H1-DIM 0.0)))
+    (define w2 (if init-wts
+                   (clone-owm-flvec (owm-net-weights-w2 init-wts))
+                   (rand-flvec (* OWM-STATE-H2-DIM OWM-STATE-H1-DIM) 0.07)))
+    (define b2 (if init-wts
+                   (clone-owm-flvec (owm-net-weights-b2 init-wts))
+                   (make-flvector OWM-STATE-H2-DIM 0.0)))
+    (define w3 (if init-wts
+                   (clone-owm-flvec (owm-net-weights-w3 init-wts))
+                   (rand-flvec (* OWM-STATE-OUT-DIM OWM-STATE-H2-DIM) 0.04)))
+    (define all-anchors
+      (if init-wts
+          (list (owm-net-weights-w-skip init-wts)
+                (owm-net-weights-b-out init-wts)
+                (owm-net-weights-w1 init-wts)
+                (owm-net-weights-b1 init-wts)
+                (owm-net-weights-w2 init-wts)
+                (owm-net-weights-b2 init-wts)
+                (owm-net-weights-w3 init-wts))
+          '(#f #f #f #f #f #f #f)))
 
     (define all-p (list w-skip b-out w1 b1 w2 b2 w3))
     (define all-g (map (lambda (p) (make-flvector (flvector-length p) 0.0)) all-p))
@@ -1816,7 +1856,7 @@
                                     #:elapsed-sec 440.0 #:our-workers 58 #:our-bases 4
                                     #:our-army-val-weighted 2200.0 #:confirmed-enemy-bases 2
                                     #:confirmed-enemy-gases 4 #:seen-primary-prod 4 #:seen-tech-prod 0
-                                    #:seen-tech-tier 0.0 #:stale-unscouted-pads 1
+                                    #:seen-tech-tier 0.0 #:seen-enemy-upgrades 1 #:stale-unscouted-pads 2
                                     #:dt-since-enemy-main-or-nat-seen 0.0
                                     #:dt-since-enemy-combat-seen 440.0)))
           (set! pairs (cons (vector 'time-growth f-240 f-90) pairs))
@@ -1887,7 +1927,7 @@
                       (fl< (owm-replay-sample-vis-army-w smp) 200.0)
                       (fl>= (owm-replay-sample-sec smp) 360.0)
                       (fl>= ya-smp 2200.0))
-                 1.45]
+                 1.65]
                 [(and (fl>= ya-smp 450.0)
                       (or (fl>= (flvector-ref tc-smp 4) 0.25)
                           (fl>= (flvector-ref tc-smp 2) 0.30)
@@ -2052,7 +2092,7 @@
           (define z3-lo (flvector-ref z-buf 3))
           (define viol0 (fl- 0.35 (fl- z0-hi z0-lo)))
           (define viol1 (if (eq? mp-kind 'time-growth) (fl- 0.35 (fl- z1-hi z1-lo)) 0.0))
-          (define viol3 (fl- (if (eq? mp-kind 'prod-fog) 1.05 0.45) (fl- z3-hi z3-lo)))
+          (define viol3 (fl- (if (eq? mp-kind 'prod-fog) 1.62 0.45) (fl- z3-hi z3-lo)))
           (when (or (fl> viol0 0.0) (fl> viol1 0.0) (fl> viol3 0.0))
             (for ([k (in-range OWM-STATE-OUT-DIM)]) (flvector-set! dz-buf k 0.0))
             (when (fl> viol0 0.0) (flvector-set! dz-buf 0 (fl* inv-b 0.45)))
@@ -2071,34 +2111,59 @@
                 [g (in-list all-g)]
                 [m (in-list all-m)]
                 [v (in-list all-v)]
+                [anc (in-list all-anchors)]
                 [is-bias? (in-list '(#f #t #f #t #f #t #f))])
-            (adam-step! p g m v step lr (if is-bias? (* 0.05 l2-decay) l2-decay)))
+            (adam-step! p g m v step lr (if is-bias? (* 0.05 l2-decay) l2-decay) anc))
           (bloop end))))
 
     ;; Post-hoc 1-D conformal bias calibration of `b-out[4]` (`z_spread_80`)
     ;; STRICTLY on the 80% training split so empirical `P(true_army <= p80)` = 0.805
-    (let ([cur-wts (owm-net-weights w-skip b-out w1 b1 w2 b2 w3)])
+    (let* ([p50-vec (make-flvector n-smp 0.0)]
+           [z4nb-vec (make-flvector n-smp 0.0)]
+           [ag-vec (make-flvector n-smp 0.0)]
+           [ya-vec (make-flvector n-smp 0.0)]
+           [fog-vec (make-bytes n-smp 0)]
+           [fog-tot 0]
+           [b4-init (flvector-ref b-out 4)])
+      (for ([s (in-list train-samples)]
+            [idx (in-naturals 0)])
+        (fwd-into-bufs! (owm-replay-sample-x-vec s))
+        (define ag
+          (compute-owm-alive-gate
+           #:scouted-enemy-main? (owm-replay-sample-scouted-main? s)
+           #:confirmed-bases (owm-replay-sample-conf-bases s)
+           #:seen-prod-count (owm-replay-sample-seen-prod s)))
+        (define u50 (flclamp (flsoftplus-s (flvector-ref z-buf 3)) 0.0 9.8))
+        (define p50 (fl+ (owm-replay-sample-vis-army-w s)
+                         (fl* ag (fl- (flexp u50) 1.0))))
+        (flvector-set! p50-vec idx p50)
+        (flvector-set! z4nb-vec idx (fl- (flvector-ref z-buf 4) b4-init))
+        (flvector-set! ag-vec idx ag)
+        (flvector-set! ya-vec idx (owm-replay-sample-true-army-w s))
+        (when (and (fl>= (owm-replay-sample-sec s) 360.0)
+                   (fl<= (owm-replay-sample-sec s) 540.0)
+                   (fl< (owm-replay-sample-vis-army-w s) 400.0))
+          (bytes-set! fog-vec idx 1)
+          (set! fog-tot (add1 fog-tot))))
       (for ([_ (in-range 22)])
+        (define b4 (flvector-ref b-out 4))
         (define cov-cnt 0)
         (define fog-cov-cnt 0)
-        (define fog-tot 0)
-        (for ([s (in-list train-samples)])
-          (define pr (evaluate-sample-with-weights s cur-wts))
-          (define hit? (fl<= (owm-replay-sample-true-army-w s)
-                             (owm-state-prediction-army-val-p80 pr)))
-          (when hit? (set! cov-cnt (add1 cov-cnt)))
-          (when (and (fl>= (owm-replay-sample-sec s) 360.0)
-                     (fl<= (owm-replay-sample-sec s) 540.0)
-                     (fl< (owm-replay-sample-vis-army-w s) 400.0))
-            (set! fog-tot (add1 fog-tot))
-            (when hit? (set! fog-cov-cnt (add1 fog-cov-cnt)))))
-        (define cov (/ (exact->inexact cov-cnt) (exact->inexact (max 1 (length train-samples)))))
+        (for ([idx (in-range n-smp)])
+          (define u80 (flclamp (flsoftplus-s (fl+ (flvector-ref z4nb-vec idx) b4)) 0.0 9.5))
+          (define p80 (fl+ (flvector-ref p50-vec idx)
+                           (fl* (flvector-ref ag-vec idx) (fl- (flexp u80) 1.0))))
+          (when (fl<= (flvector-ref ya-vec idx) p80)
+            (set! cov-cnt (add1 cov-cnt))
+            (when (= (bytes-ref fog-vec idx) 1)
+              (set! fog-cov-cnt (add1 fog-cov-cnt)))))
+        (define cov (/ (exact->inexact cov-cnt) (exact->inexact (max 1 n-smp))))
         (define fog-cov (/ (exact->inexact fog-cov-cnt) (exact->inexact (max 1 fog-tot))))
         (define blend-cov (+ (* 0.65 cov) (* 0.35 fog-cov)))
         (define gap (- 0.822 blend-cov))
         (when (> (abs gap) 0.002)
-          (flvector-set! b-out 4 (fl+ (flvector-ref b-out 4) (* 1.8 gap)))))
-      cur-wts)))
+          (flvector-set! b-out 4 (fl+ b4 (* 1.8 gap)))))
+      (owm-net-weights w-skip b-out w1 b1 w2 b2 w3))))
 
 ;; -----------------------------------------------------------------------------
 ;; 7. Held-Out Validation Metrics & Weights File Emitter
@@ -2328,14 +2393,23 @@
 ;; -----------------------------------------------------------------------------
 
 (module+ main
-  (define epochs 42)
+  (define epochs 20)
+  (define lr 0.00095)
+  (define l2 0.0006)
+  (define warm-start? #t)
   (define weights-out "/home/sjaconette/repos/mothman-sc2-bot/lib/neural/owm-state-weights.rkt")
-  (define eval-json-out "/tmp/w31_owm_training/owm_state_net_eval.json")
+  (define eval-json-out "/tmp/w35_neural/owm_w35_eval.json")
+  (define pre-retrain-wts
+    (owm-net-weights OWM-STATE-W-SKIP OWM-STATE-B-OUT OWM-STATE-W1 OWM-STATE-B1
+                     OWM-STATE-W2 OWM-STATE-B2 OWM-STATE-W3))
 
   (command-line
    #:program "train-owm-state-net"
    #:once-each
    [("--epochs") ep "Number of training epochs" (set! epochs (max 1 (string->number ep)))]
+   [("--lr") l "Base Adam learning rate" (set! lr (string->number l))]
+   [("--l2") d "L2 / proximal anchor decay" (set! l2 (string->number d))]
+   [("--cold-start") "Train from cold prior+random init" (set! warm-start? #f)]
    [("--weights-out") wp "Output weights .rkt path" (set! weights-out wp)]
    [("--eval-out") ep-json "Output evaluation JSON path" (set! eval-json-out ep-json)])
 
@@ -2393,7 +2467,12 @@
   (define t1 (current-inexact-milliseconds))
   (printf "[w31-owm] Training 32->48->32->12 GELU + Skip OWM State Net for ~a epochs...\n" epochs)
   (flush-output)
-  (define trained-wts (train-owm-state-weights train-samples #:epochs epochs))
+  (define trained-wts
+    (train-owm-state-weights train-samples
+                             #:epochs epochs
+                             #:lr lr
+                             #:l2 l2
+                             #:init-weights (and warm-start? pre-retrain-wts)))
   (define t-train (round-n (/ (- (current-inexact-milliseconds) t1) 1000.0) 2))
   (printf "[w31-owm] Training finished in ~as. Evaluating held-out validation split...\n" t-train)
   (flush-output)
@@ -2403,10 +2482,13 @@
   (define val-ladder (filter (lambda (s) (eq? (owm-replay-sample-cohort-sym s) 'ladder-arena)) val-samples))
 
   (define base-val-all (evaluate-owm-dataset-metrics val-samples evaluate-legacy-envelope-baseline))
+  (define pre-val-all  (evaluate-owm-dataset-metrics val-samples (lambda (s) (evaluate-sample-with-weights s pre-retrain-wts))))
   (define net-val-all  (evaluate-owm-dataset-metrics val-samples (lambda (s) (evaluate-sample-with-weights s trained-wts))))
   (define base-val-pro (evaluate-owm-dataset-metrics val-pro evaluate-legacy-envelope-baseline))
+  (define pre-val-pro  (evaluate-owm-dataset-metrics val-pro (lambda (s) (evaluate-sample-with-weights s pre-retrain-wts))))
   (define net-val-pro  (evaluate-owm-dataset-metrics val-pro (lambda (s) (evaluate-sample-with-weights s trained-wts))))
   (define base-val-lad (evaluate-owm-dataset-metrics val-ladder evaluate-legacy-envelope-baseline))
+  (define pre-val-lad  (evaluate-owm-dataset-metrics val-ladder (lambda (s) (evaluate-sample-with-weights s pre-retrain-wts))))
   (define net-val-lad  (evaluate-owm-dataset-metrics val-ladder (lambda (s) (evaluate-sample-with-weights s trained-wts))))
   (define net-train-all (evaluate-owm-dataset-metrics train-samples (lambda (s) (evaluate-sample-with-weights s trained-wts))))
 
@@ -2585,12 +2667,15 @@
              'train_sec t-train)
      'held_out_val_all
      (hasheq 'legacy_baseline base-val-all
+             'pre_retrain_net pre-val-all
              'owm_state_net net-val-all)
      'held_out_val_pro_corpus
      (hasheq 'legacy_baseline base-val-pro
+             'pre_retrain_net pre-val-pro
              'owm_state_net net-val-pro)
      'held_out_val_ladder_arena
      (hasheq 'legacy_baseline base-val-lad
+             'pre_retrain_net pre-val-lad
              'owm_state_net net-val-lad)
      'train_fit_summary net-train-all
      'extreme_composition_probes extreme-comp-audits
@@ -2616,6 +2701,16 @@
           (hash-ref base-val-all 'gas_mae)
           (hash-ref base-val-all 'upgrade_mae)
           (hash-ref base-val-all 'clade_kl_div))
+  (printf "  Pre-Retrain W33 : army_MAE=~a | med_rel=~a | lp_RMSE=~a | p80_cov=~a | wk_MAE=~a | base_MAE=~a | gas_MAE=~a | upg_MAE=~a | clade_KL=~a\n"
+          (hash-ref pre-val-all 'army_p50_mae)
+          (hash-ref pre-val-all 'army_p50_median_rel_err)
+          (hash-ref pre-val-all 'army_log_parity_rmse)
+          (hash-ref pre-val-all 'army_p80_coverage)
+          (hash-ref pre-val-all 'worker_mae)
+          (hash-ref pre-val-all 'base_mae)
+          (hash-ref pre-val-all 'gas_mae)
+          (hash-ref pre-val-all 'upgrade_mae)
+          (hash-ref pre-val-all 'clade_kl_div))
   (printf "  OWM-State-Net   : army_MAE=~a | med_rel=~a | lp_RMSE=~a | p80_cov=~a | wk_MAE=~a | base_MAE=~a | gas_MAE=~a | upg_MAE=~a | clade_KL=~a\n"
           (hash-ref net-val-all 'army_p50_mae)
           (hash-ref net-val-all 'army_p50_median_rel_err)

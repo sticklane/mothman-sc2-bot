@@ -5711,6 +5711,20 @@
                            [enemy-combat-18?
                             (or enemy-combat-16?
                                 (any-unit-within? all-enemies ux uy 18.0 sc2-enemy-unit-targetable?))]
+                           [enemy-ranged-16?
+                            (any-unit-within? all-enemies ux uy 16.0 ; physics: 16.0t ranged combat approach horizon
+                                              (lambda ([e : Any])
+                                                (and (sc2-enemy-unit-targetable? e)
+                                                     (enemy-ranged-threat? e))))]
+                           [gs-active-45?
+                            (or (uh-has-buff? u 'guardian-shield)
+                                (any-effect-within? effects 'guardian-shield ux uy 4.5 effect-friendly?) ; physics: 4.5t Guardian Shield aura
+                                (any-unit-within? ally-units ux uy 4.5 ; physics: 4.5t Guardian Shield aura
+                                                  (lambda ([a : Any]) (uh-has-buff? a 'guardian-shield))))]
+                           [combat-halluc-gs-ok?
+                            (or (not enemy-ranged-16?)
+                                gs-active-45?
+                                (>= en (+ SC2-SENTRY-GUARDIAN-SHIELD-ENERGY 75.0)))] ; physics: 75.0 GS reserve + 75.0 Hallucination = 150.0e
                            [heavy-siege-armored-16?
                             (any-unit-within?
                              enemy-units ux uy 16.0
@@ -5721,6 +5735,7 @@
                                     #t)))])
                       (cond
                         [(and enemy-combat-16?
+                              combat-halluc-gs-ok?
                               (or (and heavy-siege-armored-16? (>= en 75.0))
                                   (>= en 125.0))
                               (spell-claim-unit?! claims 'hallucination-archon tag current-frame 24 #:caster-tag tag))
@@ -5734,12 +5749,13 @@
                               (not enemy-combat-18?))
                          (set-spell-claims-last-hallucination-phoenix-frame! claims current-frame)
                          (spell-directive tag 'sentry 'hallucination-phoenix 'none 0 ux uy 'sentry-hallucination-phoenix-scout)]
-                        [(and (<= current-frame 7200)
+                        [(and (<= current-frame 7200) ; pro-data: <=5:21 early scouting Phoenix window
                               no-recent-phoenix?
                               (not enemy-combat-18?))
                          (set-spell-claims-last-hallucination-phoenix-frame! claims current-frame)
                          (spell-directive tag 'sentry 'hallucination-phoenix 'none 0 ux uy 'sentry-hallucination-phoenix-scout)]
                         [(and enemy-combat-16?
+                              combat-halluc-gs-ok?
                               heavy-siege-armored-16?
                               (spell-claim-unit?! claims 'hallucination-zealot tag current-frame 24 #:caster-tag tag))
                          (spell-directive tag 'sentry 'hallucination-zealot 'none 0 ux uy 'sentry-hallucination-bait-fire)]

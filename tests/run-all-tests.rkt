@@ -60,7 +60,8 @@
     "l89-frame-perception-test.rkt"
     "l96b-canonical-base-counting-test.rkt"
     "sc2-protobuf-ws-test.rkt"
-    "wire-schema-contract-test.rkt"))
+    "wire-schema-contract-test.rkt"
+    "w35-runtime-ports-test.rkt"))
 
 (define total-assertions 0)
 (define suite-start-total-ms (current-inexact-monotonic-milliseconds))

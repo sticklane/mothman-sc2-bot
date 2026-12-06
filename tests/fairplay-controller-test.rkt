@@ -3738,7 +3738,333 @@
     (define ec-m (hash-ref ec-aud 'metrics))
     (check-equal? (hash-ref ec-m 'short_dwell_violations) 0)
     (check-equal? (hash-ref ec-m 'fixation_lock_violations) 0)
-    (check-equal? (hash-ref ec-m 'offscreen_viewport_violations) 0))))
+    (check-equal? (hash-ref ec-m 'offscreen_viewport_violations) 0))
+
+  ;; ===========================================================================
+  ;; Wave 35 Regression Tests:
+  ;;   (a) 'nova-ball + 'main-army opposite Move (16) isolation (#5178582 repro)
+  ;;       & 0.75t / 4f fine steering bypass
+  ;;   (b) 'nova-ball 48f camera focus hold against overdue-macro?
+  ;;   (c) 2594 / 2596 off-screen bound-CG Adept shade cancel
+  ;;   (d) 1725 / 1729 / 1727 / 1731 Spine & Spore 'viewport-screen admission
+  ;;   (e) CG 4 home Nexus casting 3757 ('strategic-recall) onto fixated disc
+  ;; ===========================================================================
+
+  (test-case "Wave 35 (a): 'nova-ball + 'main-army opposite Move (16) never merge (#5178582 repro) and 1.2t steering passes after 4f"
+    (for ([gsym '(worker-scout recon-scout nova-ball adept-shades)])
+      (check-true (set-member? NON-STRAGGLER-RALLY-GROUPS gsym)))
+    (for ([usym '(adept-phase-shift disruptor-phased spine-crawler-uprooted spore-crawler-uprooted)])
+      (check-true (set-member? NON-STRAGGLER-UNIT-SYMS usym)))
+    (check-equal? NOVA-BALL-STEER-DEDUP-DIST-TILES 0.75)
+    (check-equal? NOVA-BALL-STEER-MIN-GAP-LOOPS 4)
+
+    (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Protoss)
+                                                  #:initial-cam-x 112.0 #:initial-cam-y 50.0))
+    (define stalker-tags '(95101 95102 95103 95104 95105 95106 95107 95108))
+    (define (mk-fp frame nova-tx nova-ty)
+      (build-frame-perception
+       frame
+       (append
+        (for/list ([t (in-list stalker-tags)] [k (in-naturals)])
+          (hash 'id t 'type 'stalker 'x (+ 108.0 (* 0.3 k)) 'y 50.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80))
+        (list (hash 'id 95109 'type 'disruptor 'x 106.0 'y 50.0 'hp 100 'max-hp 100 'shield 100 'max-shield 100)
+              (hash 'id 95110 'type 'disruptor 'x 106.5 'y 50.0 'hp 100 'max-hp 100 'shield 100 'max-shield 100)
+              (if nova-tx
+                  (hash 'id 95201 'type 'disruptor-phased 'x 112.0 'y 50.0 'hp 1 'max-hp 1
+                        'order-ability-id 16 'order-target-x nova-tx 'order-target-y nova-ty)
+                  (hash 'id 95201 'type 'disruptor-phased 'x 112.0 'y 50.0 'hp 1 'max-hp 1))
+              (hash 'id 95301 'type 'adept-phase-shift 'x 114.0 'y 52.0 'hp 1 'max-hp 1)
+              (hash 'id 95302 'type 'adept-phase-shift 'x 114.5 'y 52.0 'hp 1 'max-hp 1)))
+       '() '() '() #:race 'Protoss))
+
+    ;; Frame 100 (#5178582 repro): 'main-army kites backward to (102.0, 46.0) (even accidentally listing 95201),
+    ;; while 'nova-ball steers forward to (116.0, 50.0) and 'adept-shades steers to (119.0, 54.0).
+    (define nova-b100
+      (tactical-batch->intent-cmd
+       (tactical-command-batch 'nova-ball 'single-caster #t 'batch-move 'move '(95201) 0 116.0 50.0 #f)))
+    (define army-b100
+      (make-intent-cmd #:source 'tactical-viewport #:priority 2 #:squad-or-group-id 'main-army
+                       #:unit-tags (append stalker-tags '(95201)) #:ability-id 16 #:target-kind 'point
+                       #:target-x 102.0 #:target-y 46.0))
+    (define shade-b100
+      (make-intent-cmd #:source 'tactical-viewport #:priority 2 #:squad-or-group-id 'adept-shades
+                       #:unit-tags '(95301 95302) #:ability-id 16 #:target-kind 'point
+                       #:target-x 119.0 #:target-y 54.0))
+    (define r100 (step-human-attention-controller! ctrl (mk-fp 100 #f #f) 100 (list army-b100 nova-b100 shade-b100)))
+    (define cmds100 (fairplay-step-result-wire-unit-commands r100))
+    (check-equal? (length cmds100) 3)
+    (define c-nova100 (findf (lambda (c) (equal? (fairplay-unit-cmd-unit-tags c) '(95201))) cmds100))
+    (define c-army100 (findf (lambda (c) (equal? (fairplay-unit-cmd-unit-tags c) stalker-tags)) cmds100))
+    (define c-shade100 (findf (lambda (c) (equal? (fairplay-unit-cmd-unit-tags c) '(95301 95302))) cmds100))
+    (check-not-false c-nova100)
+    (check-not-false c-army100)
+    (check-not-false c-shade100)
+    (check-equal? (fairplay-unit-cmd-target-x c-nova100) 116.0)
+    (check-equal? (fairplay-unit-cmd-target-x c-army100) 102.0)
+
+    ;; Frame 102 (dt = 2 < 4f min gap): 'nova-ball 1.2t shift is suppressed before 4f!
+    (define r102
+      (step-human-attention-controller!
+       ctrl (mk-fp 102 116.0 50.0) 102
+       (list (make-intent-cmd #:source 'tactical-viewport #:priority 0 #:squad-or-group-id 'nova-ball
+                              #:unit-tags '(95201) #:ability-id 16 #:target-kind 'point
+                              #:target-x 117.2 #:target-y 50.0))))
+    (check-null (fairplay-step-result-wire-unit-commands r102))
+
+    ;; Frame 104 (dt = 4 >= 4f, dist = 1.204t > 0.75t inside same 2.0t cell (116.0,50.0)->(116.8,50.9)):
+    ;; 'nova-ball fine steering PASSES while 'main-army 1.2t shift (< 3.5t) stays suppressed!
+    (define r104
+      (step-human-attention-controller!
+       ctrl (mk-fp 104 116.0 50.0) 104
+       (list (make-intent-cmd #:source 'tactical-viewport #:priority 0 #:squad-or-group-id 'nova-ball
+                              #:unit-tags '(95201) #:ability-id 16 #:target-kind 'point
+                              #:target-x 116.8 #:target-y 50.9)
+             (make-intent-cmd #:source 'tactical-viewport #:priority 2 #:squad-or-group-id 'main-army
+                              #:unit-tags stalker-tags #:ability-id 16 #:target-kind 'point
+                              #:target-x 103.2 #:target-y 46.0))))
+    (define cmds104 (fairplay-step-result-wire-unit-commands r104))
+    (check-equal? (length cmds104) 1)
+    (check-equal? (fairplay-unit-cmd-unit-tags (car cmds104)) '(95201))
+    (check-true (< (fairplay-dist2d (fairplay-unit-cmd-target-x (car cmds104))
+                                    (fairplay-unit-cmd-target-y (car cmds104))
+                                    116.8 50.9)
+                   1e-3))
+
+    ;; Frame 108 (dt = 4, sub-0.75t jitter 0.36t -> suppressed so stationary targets never spam):
+    (define r108
+      (step-human-attention-controller!
+       ctrl (mk-fp 108 116.8 50.9) 108
+       (list (make-intent-cmd #:source 'tactical-viewport #:priority 0 #:squad-or-group-id 'nova-ball
+                              #:unit-tags '(95201) #:ability-id 16 #:target-kind 'point
+                              #:target-x 117.1 #:target-y 51.1))))
+    (check-null (fairplay-step-result-wire-unit-commands r108)))
+
+  (test-case "Wave 35 (b): 'nova-ball 48f camera focus hold blocks routine overdue-macro? mid-Nova with <= 42 SPM & >= 16f dwell"
+    (check-equal? NOVA-BALL-HOLD-MAX-LOOPS 50)
+    (check-equal? NOVA-BALL-CRISIS-MIN-SALIENCE 0.98)
+    (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Protoss)
+                                                  #:initial-cam-x 110.0 #:initial-cam-y 50.0))
+    (attention-controller-bind-control-group! ctrl 4 '(96001))
+    (attention-controller-bind-control-group! ctrl 5 '(96011 96012))
+    (define stalkers-8
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 96101 i) 'type 'stalker 'x (+ 108.0 (* 0.4 i)) 'y 50.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+    (define bldgs
+      (list (hash 'id 96001 'type 'nexus 'x 32.0 'y 32.0 'build-progress 1.0)
+            (hash 'id 96011 'type 'warp-gate 'x 35.0 'y 32.0 'build-progress 1.0)
+            (hash 'id 96012 'type 'warp-gate 'x 37.0 'y 32.0 'build-progress 1.0)))
+    (define rec '())
+    (define jumped-during-nova? #f)
+    (define post-nova-warp-f #f)
+
+    ;; Frames 4..44: off-screen home Warp-In (32, 32) + Chrono (32, 32) accumulate wait under army crisis.
+    ;; Frames 48..92 (48f Nova flight!): 'nova-ball P0 crisis bid holds focus right across the 60f/64f/80f
+    ;; overdue-macro? thresholds; overdue-macro? MUST NOT yank camera home mid-Nova!
+    ;; Frames 96..136: Nova completes -> overdue Warp-In glances home cleanly and fires 1414 after 4f fixation!
+    (for ([frame (in-range 4 140 4)])
+      (define nova-live? (<= 48 frame 92))
+      (define nx (+ 110.0 (* 0.12 (max 0 (- frame 48)))))
+      (define fp-s
+        (build-frame-perception
+         frame
+         (if nova-live?
+             (cons (hash 'id 96201 'type 'disruptor-phased 'x nx 'y 50.0 'hp 1 'max-hp 1) stalkers-8)
+             stalkers-8)
+         bldgs '() '() #:race 'Protoss))
+      (define warp-its
+        (if post-nova-warp-f
+            '()
+            (list (make-intent-cmd #:source 'macro-warp #:priority 1 #:squad-or-group-id 'base-warp
+                                   #:unit-tags '(96011 96012) #:ability-id 1414 #:target-kind 'point
+                                   #:target-x 32.0 #:target-y 32.0)
+                  (make-intent-cmd #:source 'macro-ability #:priority 1 #:squad-or-group-id 'base-macro-1
+                                   #:unit-tags '(96001) #:ability-id 3755 #:target-kind 'unit
+                                   #:target-x 35.0 #:target-y 32.0 #:target-unit-tag 96011))))
+      (define bids
+        (append (list (make-camera-bid #:region-id 'main-army #:focus-x 110.0 #:focus-y 50.0
+                                       #:salience 1.02 #:urgent-crisis? #t #:min-dwell-loops 24))
+                (if nova-live?
+                    (list (make-camera-bid #:region-id 'nova-ball #:focus-x nx #:focus-y 50.0
+                                           #:salience 0.99 #:urgent-crisis? #t #:min-dwell-loops 48))
+                    '())))
+      (define rf (step-human-attention-controller! ctrl fp-s frame warp-its bids))
+      (set! rec (cons (cons frame rf) rec))
+      (define fb (fairplay-step-result-feedback rf))
+      (when nova-live?
+        (check-equal? (attention-feedback-focused-region-id fb) 'nova-ball)
+        (when (< (fairplay-dist2d (attention-feedback-cam-x fb) (attention-feedback-cam-y fb) 32.0 32.0) 20.0)
+          (set! jumped-during-nova? #t)))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands rf))]
+            #:when (= (fairplay-unit-cmd-ability-id c) 1414))
+        (set! post-nova-warp-f frame)))
+
+    (check-false jumped-during-nova? "overdue-macro? must NEVER yank camera home during active 48f Nova flight")
+    (check-true (and (integer? post-nova-warp-f) (> post-nova-warp-f 92))
+                (format "Expected overdue Warp-In after Nova completion (> 92), got ~a" post-nova-warp-f))
+    (define aud-b
+      (audit-event-trace-fairplay (controller-step-results->trace-events (reverse rec) #:initial-cam-xy '(110.0 . 50.0))
+                                  200 #:initial-cam-xy '(110.0 . 50.0) #:combat-army-count 8 #:strict-bot? #t))
+    (define mb (hash-ref aud-b 'metrics))
+    (check-equal? (hash-ref mb 'short_dwell_violations) 0)
+    (check-equal? (hash-ref mb 'fixation_lock_violations) 0)
+    (check-equal? (hash-ref mb 'offscreen_viewport_violations) 0)
+    (check-true (<= (hash-ref mb 'peak_60s_spm) 42.0)))
+
+  (test-case "Wave 35 (c): 2594 / 2596 Adept shade cancel fires via CG 1 / CG 2 hotkey off-screen without camera jump"
+    (for ([ab-id '(2594 2596)])
+      (check-true (set-member? GLOBAL-HOTKEY-NONE-IDS ab-id))
+      (check-true (set-member? GLOBAL-MACRO-NONE-ABILITY-IDS ab-id))
+      (check-equal? (classify-ability-locality ab-id 'none) 'global-hotkey))
+    (check-equal? (resolve-symbol-ability-id 'ability 'cancel-adept-phase-shift) 2594)
+    (check-equal? (resolve-symbol-ability-id 'ability 'cancel-adept-shade) 2596)
+
+    (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Protoss)
+                                                  #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+    (attention-controller-bind-control-group! ctrl 1 '(97101 97102 97103 97104))
+    (attention-controller-bind-control-group! ctrl 2 '(97105 97106))
+    (define fp-ad
+      (build-frame-perception
+       200
+       (list (hash 'id 97101 'type 'adept 'x 108.0 'y 96.0 'hp 70 'max-hp 70 'shield 70 'max-shield 70)
+             (hash 'id 97102 'type 'adept 'x 108.5 'y 96.0 'hp 70 'max-hp 70 'shield 70 'max-shield 70)
+             (hash 'id 97103 'type 'adept 'x 109.0 'y 96.0 'hp 70 'max-hp 70 'shield 70 'max-shield 70)
+             (hash 'id 97104 'type 'adept 'x 109.5 'y 96.0 'hp 70 'max-hp 70 'shield 70 'max-shield 70)
+             (hash 'id 97105 'type 'adept 'x 112.0 'y 98.0 'hp 70 'max-hp 70 'shield 70 'max-shield 70)
+             (hash 'id 97106 'type 'adept 'x 112.5 'y 98.0 'hp 70 'max-hp 70 'shield 70 'max-shield 70)
+             ;; Unbound off-screen Adept 97107 MUST be withheld while bound CG 1/2 Adepts fire immediately!
+             (hash 'id 97107 'type 'adept 'x 64.0 'y 48.0 'hp 70 'max-hp 70 'shield 70 'max-shield 70))
+       (list (hash 'id 97001 'type 'nexus 'x 32.0 'y 32.0 'build-progress 1.0))
+       '() '() #:race 'Protoss))
+    ;; Even when tactical-command-batch sets requires-viewport? = #t, 2594 uses 'global-hotkey!
+    (define cancel-it
+      (tactical-batch->intent-cmd
+       (tactical-command-batch 'main-army 'control-group #t 'batch-ability-no-target
+                               'cancel-adept-phase-shift
+                               '(97101 97102 97103 97104 97105 97106 97107)
+                               0 #f #f #f)))
+    (define r200 (step-human-attention-controller! ctrl fp-ad 200 (list cancel-it)))
+    (check-false (fairplay-step-result-wire-camera-action r200))
+    (define cmds200 (fairplay-step-result-wire-unit-commands r200))
+    (check-equal? (length cmds200) 1)
+    (check-equal? (fairplay-unit-cmd-ability-id (car cmds200)) 2594)
+    (check-equal? (fairplay-unit-cmd-unit-tags (car cmds200)) '(97101 97102 97103 97104 97105 97106))
+    (define aud-c
+      (audit-event-trace-fairplay (controller-step-results->trace-events (list (cons 200 r200)) #:initial-cam-xy '(32.0 . 32.0))
+                                  300 #:initial-cam-xy '(32.0 . 32.0) #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-c 'metrics) 'offscreen_viewport_violations) 0)
+    (check-true (hash-ref aud-c 'pass)))
+
+  (test-case "Wave 35 (d): Spine (1725 / 1729) & Spore (1727 / 1731) Uproot / Root strictly gated to 'viewport-screen"
+    (check-equal? (resolve-symbol-ability-id 'spell 'spine-crawler-uproot) 1725)
+    (check-equal? (resolve-symbol-ability-id 'spell 'spine-crawler-root) 1729)
+    (check-equal? (resolve-symbol-ability-id 'spell 'spore-crawler-uproot) 1727)
+    (check-equal? (resolve-symbol-ability-id 'spell 'spore-crawler-root) 1731)
+    (check-equal? (classify-ability-locality 1725 'none) 'viewport-screen)
+    (check-equal? (classify-ability-locality 1727 'none) 'viewport-screen)
+    (check-equal? (classify-ability-locality 1729 'point) 'viewport-screen)
+    (check-equal? (classify-ability-locality 1731 'point) 'viewport-screen)
+
+    (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Zerg)
+                                                  #:initial-cam-x 92.0 #:initial-cam-y 64.0))
+    (define roaches-10
+      (for/list ([i (in-range 10)])
+        (hash 'id (+ 98101 i) 'type 'roach 'x (+ 90.0 (* 0.4 i)) 'y 64.0 'hp 145 'max-hp 145)))
+    (define fp-up
+      (build-frame-perception
+       40 roaches-10
+       (list (hash 'id 98001 'type 'hatchery 'x 32.0 'y 32.0 'build-progress 1.0)
+             (hash 'id 98002 'type 'hatchery 'x 92.0 'y 64.0 'build-progress 1.0)
+             (hash 'id 98011 'type 'spine-crawler 'x 35.0 'y 33.0 'build-progress 1.0)
+             (hash 'id 98012 'type 'spore-crawler 'x 29.0 'y 31.0 'build-progress 1.0))
+       '() '() #:race 'Zerg))
+    (define uproot-its
+      (list (make-intent-cmd #:source 'macro-ability #:priority 2 #:squad-or-group-id 'spine-reposition
+                             #:unit-tags '(98011) #:ability-id 1725 #:target-kind 'none #:target-x 35.0 #:target-y 33.0)
+            (make-intent-cmd #:source 'macro-ability #:priority 2 #:squad-or-group-id 'spine-reposition
+                             #:unit-tags '(98012) #:ability-id 1727 #:target-kind 'none #:target-x 29.0 #:target-y 31.0)))
+    ;; Frame 40: crawlers at Main (32, 32) are off-screen -> withheld while camera jumps!
+    (define ru40 (step-human-attention-controller! ctrl fp-up 40 uproot-its))
+    (check-null (fairplay-step-result-wire-unit-commands ru40))
+    (check-true (fairplay-camera-move? (fairplay-step-result-wire-camera-action ru40)))
+    (for ([f '(41 42 43)])
+      (check-null (fairplay-step-result-wire-unit-commands (step-human-attention-controller! ctrl fp-up f uproot-its))))
+    (define ru44 (step-human-attention-controller! ctrl fp-up 44 uproot-its))
+    (check-equal? (sort (map fairplay-unit-cmd-ability-id (fairplay-step-result-wire-unit-commands ru44)) <) '(1725 1727))
+
+    ;; Frame 80 (>= 32f routine dwell): uprooted crawlers arrive at 3rd (92, 64); 1729/1731 withhold, jump, fixate 4f, and fire!
+    (define fp-rt
+      (build-frame-perception
+       80
+       (append roaches-10
+               (list (hash 'id 98011 'type 'spine-crawler-uprooted 'x 93.0 'y 65.0 'hp 300 'max-hp 300)
+                     (hash 'id 98012 'type 'spore-crawler-uprooted 'x 89.0 'y 62.0 'hp 400 'max-hp 400)))
+       (list (hash 'id 98001 'type 'hatchery 'x 32.0 'y 32.0 'build-progress 1.0)
+             (hash 'id 98002 'type 'hatchery 'x 92.0 'y 64.0 'build-progress 1.0))
+       '() '() #:race 'Zerg))
+    (define root-its
+      (list (make-intent-cmd #:source 'macro-ability #:priority 1 #:squad-or-group-id 'spine-reposition
+                             #:unit-tags '(98011) #:ability-id 1729 #:target-kind 'point #:target-x 94.0 #:target-y 66.0)
+            (make-intent-cmd #:source 'macro-ability #:priority 1 #:squad-or-group-id 'spine-reposition
+                             #:unit-tags '(98012) #:ability-id 1731 #:target-kind 'point #:target-x 89.0 #:target-y 62.0)))
+    (define rr80 (step-human-attention-controller! ctrl fp-rt 80 root-its))
+    (check-null (fairplay-step-result-wire-unit-commands rr80))
+    (for ([f '(81 82 83)])
+      (check-null (fairplay-step-result-wire-unit-commands (step-human-attention-controller! ctrl fp-rt f root-its))))
+    (define rr84 (step-human-attention-controller! ctrl fp-rt 84 root-its))
+    (check-equal? (sort (map fairplay-unit-cmd-ability-id (fairplay-step-result-wire-unit-commands rr84)) <) '(1729 1731))
+    (define aud-d
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (list (cons 40 ru40) (cons 44 ru44) (cons 80 rr80) (cons 84 rr84))
+                                              #:initial-cam-xy '(92.0 . 64.0))
+       200 #:initial-cam-xy '(92.0 . 64.0) #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-d 'metrics) 'offscreen_viewport_violations) 0)
+    (check-equal? (hash-ref (hash-ref aud-d 'metrics) 'fixation_lock_violations) 0))
+
+  (test-case "Wave 35 (e): CG 4 home Nexus casts 3757 ('strategic-recall) onto fixated (recall-tx, recall-ty) while unbound Nexus is withheld"
+    (check-equal? (classify-ability-locality 3757 'point) 'viewport-screen)
+    (check-equal? (resolve-symbol-ability-id 'macro-ability 'strategic-recall) 3757)
+
+    (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Protoss)
+                                                  #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+    (define fp-rec
+      (build-frame-perception
+       40
+       (list (hash 'id 99101 'type 'stalker 'x 116.0 'y 112.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80))
+       (list (hash 'id 99001 'type 'nexus 'x 32.0 'y 32.0 'energy 65.0 'build-progress 1.0) ; bound in CG 4 on frame 40
+             (hash 'id 99002 'type 'nexus 'x 60.0 'y 48.0 'energy 65.0 'build-progress 1.0)) ; unbound off-screen
+       '() '() #:race 'Protoss))
+    (define recall-bound
+      (make-intent-cmd #:source 'macro-ability #:priority 0 #:squad-or-group-id 'strategic-recall
+                       #:unit-tags '(99001) #:ability-id 3757 #:target-kind 'point
+                       #:target-x 116.0 #:target-y 112.0))
+    (define recall-unbound
+      (make-intent-cmd #:source 'macro-ability #:priority 0 #:squad-or-group-id 'strategic-recall
+                       #:unit-tags '(99002) #:ability-id 3757 #:target-kind 'point
+                       #:target-x 116.0 #:target-y 112.0))
+
+    ;; Frame 40: Nexus 99001 syncs into CG 4 at (32, 32), target (116, 112) is off-screen -> withhold & jump to 'strategic-recall!
+    (define r40 (step-human-attention-controller! ctrl fp-rec 40 (list recall-bound recall-unbound)))
+    (check-null (fairplay-step-result-wire-unit-commands r40))
+    (check-true (fairplay-camera-move? (fairplay-step-result-wire-camera-action r40)))
+    (check-equal? (attention-feedback-focused-region-id (fairplay-step-result-feedback r40)) 'strategic-recall)
+    (for ([f '(41 42 43)])
+      (check-null (fairplay-step-result-wire-unit-commands
+                   (step-human-attention-controller! ctrl fp-rec f (list recall-bound recall-unbound)))))
+
+    ;; Frame 44: fixated at (116, 112) -> off-screen CG 4 Nexus 99001 casts 3757 while unbound 99002 is withheld!
+    (define r44 (step-human-attention-controller! ctrl fp-rec 44 (list recall-bound recall-unbound)))
+    (define cmds44 (fairplay-step-result-wire-unit-commands r44))
+    (check-equal? (length cmds44) 1)
+    (check-equal? (fairplay-unit-cmd-ability-id (car cmds44)) 3757)
+    (check-equal? (fairplay-unit-cmd-unit-tags (car cmds44)) '(99001))
+    (check-true (emitted-cmd-sig-present? (fairplay-step-result-emitted-cmd-sigs r44) 99001 3757))
+    (check-false (emitted-cmd-sig-present? (fairplay-step-result-emitted-cmd-sigs r44) 99002 3757))
+    (define aud-e
+      (audit-event-trace-fairplay (controller-step-results->trace-events (list (cons 40 r40) (cons 44 r44)) #:initial-cam-xy '(32.0 . 32.0))
+                                  200 #:initial-cam-xy '(32.0 . 32.0) #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-e 'metrics) 'offscreen_viewport_violations) 0)
+    (check-equal? (hash-ref (hash-ref aud-e 'metrics) 'fixation_lock_violations) 0)
+    (check-true (hash-ref aud-e 'pass)))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

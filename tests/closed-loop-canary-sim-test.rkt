@@ -257,11 +257,43 @@
   (check-equal? (length (canary-world-units w1)) (length (canary-world-units w2)))
   (check-equal? (length (canary-world-buildings w1)) (length (canary-world-buildings w2))))
 
-(test-case "all 8 canonical Canary-8 scenarios are registered and short closed-loop subruns emit Wave 34 telemetry"
-  (check-equal? (length CANONICAL-CANARY8-SCENARIOS) 8)
-  (check-equal? CANONICAL-CANARY6-SCENARIOS CANONICAL-CANARY8-SCENARIOS)
-  (check-not-false (memq 'all_scout_peel_and_poke_harvest_parity CANONICAL-CANARY8-SCENARIOS))
-  (check-not-false (memq 'zvz_roach_safe_pocket_and_weapons_on CANONICAL-CANARY8-SCENARIOS))
+(test-case "all 10 canonical Canary-10 scenarios are registered and Wave 34/35 physics + telemetry pass"
+  (check-equal? (length CANONICAL-CANARY10-SCENARIOS) 10)
+  (check-equal? CANONICAL-CANARY8-SCENARIOS CANONICAL-CANARY10-SCENARIOS)
+  (check-equal? CANONICAL-CANARY6-SCENARIOS CANONICAL-CANARY10-SCENARIOS)
+  (check-not-false (memq 'all_scout_peel_and_poke_harvest_parity CANONICAL-CANARY10-SCENARIOS))
+  (check-not-false (memq 'zvz_roach_safe_pocket_and_weapons_on CANONICAL-CANARY10-SCENARIOS))
+  (check-not-false (memq 'pvp_robo_headroom_gs_nova_and_recall CANONICAL-CANARY10-SCENARIOS))
+  (check-not-false (memq 'proxy_4gate_adept_cancel_uproot_and_rocks CANONICAL-CANARY10-SCENARIOS))
+
+  ;; Quick physics check on Wave 35 abilities (76 GS, 2346 Nova, 3757 Recall, 2544/2594 Adept, 1725/1729 Spine)
+  (define wp (make-canary-world 'pvp_robo_headroom_gs_nova_and_recall 'unit_w35 'Protoss 'Protoss))
+  (define nx0 (findf (lambda (b) (and (= (canary-bldg-owner b) 1) (eq? (canary-bldg-type b) 'nexus)))
+                     (canary-world-buildings wp)))
+  (set-canary-bldg-energy! nx0 75.0)
+  (canary-apply-wire-cg-cmd! wp (list 'control-group-set 4 (list (canary-bldg-tag nx0))))
+  (define imm0 (spawn-unit! wp 1 'immortal 110.0 110.0))
+  (define adp0 (spawn-unit! wp 1 'adept 90.0 90.0))
+  (execute-wire-commands!
+   wp
+   (fairplay-step-result
+    #f
+    (list (fairplay-unit-cmd 3757 'point 110.0 110.0 0 (list (canary-bldg-tag nx0)) #f)
+          (fairplay-unit-cmd 2544 'point 98.0 98.0 0 (list (canary-unit-tag adp0)) #f))
+    (mk-fb 0 110.0 110.0)
+    (fairplay-telemetry 2 0 2 2 0 0 0 0.0 0.0 0.0)))
+  (check-true (< (canary-unit-x imm0) 40.0))
+  (execute-wire-commands!
+   wp
+   (fairplay-step-result
+    #f
+    (list (fairplay-unit-cmd 2594 'none 0.0 0.0 0 (list (canary-unit-tag adp0)) #f))
+    (mk-fb 8 32.5 32.5)
+    (fairplay-telemetry 1 0 1 1 0 0 0 0.0 0.0 0.0)))
+  (check-equal? (count (lambda (u) (and (> (canary-unit-hp u) 0.0) (eq? (canary-unit-type u) 'adept-phase-shift)))
+                       (canary-world-units wp))
+                0)
+
   (define sr
     (run-canary-subrun 'all_scout_peel_and_poke_harvest_parity 'short_smoke 'Zerg 'Zerg 85.0 #:dt-frames 8))
   (check-equal? (hash-ref sr 'scenario_id) "all_scout_peel_and_poke_harvest_parity")

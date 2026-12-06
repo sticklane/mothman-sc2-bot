@@ -6047,7 +6047,7 @@
 (define (solve-protoss-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
                                    ally-bldgs phys-aabbs addon-aabbs res-aabbs exp-pads
                                    min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors
-                                   [map-grids #f] [enemy-race 'Unknown] [placement-dir 'auto])
+                                   [map-grids #f] [enemy-race 'Unknown] [placement-dir 'auto] [frame 0])
   (define-values (_has-mins? min-cx min-cy away-ux away-uy _lm _lg)
     (compute-base-mineral-geometry bx-f by-f min-pts geyser-pts
                                    (/ (- nx-f bx-f) (max 1.0 (dist2d bx-f by-f nx-f ny-f)))
@@ -6069,22 +6069,24 @@
         (values (- ramp-x (* 2.5 ramp-dx)) (- ramp-y (* 2.5 ramp-dy)))))
   (define main-egress-corridor (list bx-f by-f ramp-x ramp-y))
   (define proto-egress-corridors
-    (list main-egress-corridor
-          (list ramp-x ramp-y nx-f ny-f)))
+    (if (eq? placement-dir 'proxy)
+        '()
+        (list main-egress-corridor
+              (list ramp-x ramp-y nx-f ny-f))))
   (define pylons (filter-ally-structures-by-syms ally-bldgs '(pylon)))
-  (define ready-pylons
-    (filter (lambda (p)
-              (define bp (hash-ref p 'build-progress #f))
-              (or (not (real? bp)) (>= bp SC2-BUILD-COMPLETE-PROGRESS)))
-            pylons))
+  (define (pylon-ready? p)
+    (define bp (hash-ref p 'build-progress (hash-ref p 'build_progress #f)))
+    (or (not (real? bp)) (>= bp SC2-BUILD-COMPLETE-PROGRESS)))
+  (define ready-pylons (filter pylon-ready? pylons))
+  (define warping-pylons (filter (lambda (p) (not (pylon-ready? p))) pylons))
   (define ready-prisms
     (filter (lambda (b)
               (and (hash? b)
                    (eq? (sc2-canonical-structure-sym (unit-type-sym b)) 'warp-prism-phasing)
-                   (let ([bp (hash-ref b 'build-progress #f)])
+                   (let ([bp (hash-ref b 'build-progress (hash-ref b 'build_progress #f))])
                      (or (not (real? bp)) (>= bp SC2-BUILD-COMPLETE-PROGRESS)))))
             (if (list? ally-bldgs) ally-bldgs '())))
-  (define ready-power-sources
+  (define all-ready-power-sources
     (append
      (for/list ([p (in-list ready-pylons)])
        (list (exact->inexact (hash-ref p 'x -9999.0)) ; physics: off-map sentinel
@@ -6095,6 +6097,25 @@
              (exact->inexact (hash-ref pr 'y -9999.0)) ; physics: off-map sentinel
              3.70)))) ; physics: 3.75t Warp Prism Phasing power radius minus margin
   (define requires-power? (sc2-structure-requires-pylon-power? canon))
+  (define ready-power-sources
+    (if (and (eq? placement-dir 'proxy) requires-power?)
+        (let* ([game-sec (/ (exact->inexact (max 0 frame)) SC2-FASTER-FPS)] ; physics: 22.4 fps Faster game seconds
+               [near-24 (filter (lambda (ps) (<= (dist2d (first ps) (second ps) bx-f by-f) 24.0)) ; physics: 24.0t proxy Pylon zone
+                                all-ready-power-sources)]
+               [near-28 (filter (lambda (ps) (<= (dist2d (first ps) (second ps) bx-f by-f) 28.0)) ; physics: <=28.0t blocks Main/Nat Pylon fallback
+                                all-ready-power-sources)]
+               [warping-24? (for/or ([wp (in-list warping-pylons)])
+                              (<= (dist2d (exact->inexact (hash-ref wp 'x -9999.0)) ; physics: off-map sentinel
+                                          (exact->inexact (hash-ref wp 'y -9999.0)) ; physics: off-map sentinel
+                                          bx-f by-f)
+                                  24.0))]) ; physics: 24.0t warping proxy Pylon wait zone
+          (cond
+            [(pair? near-24) near-28]
+            [warping-24?     '()]
+            [(pair? near-28) near-28]
+            [(>= game-sec 210.0) all-ready-power-sources] ; pro-data: >=210.0s explicit proxy abandonment fallback
+            [else            '()]))
+        all-ready-power-sources))
   (define pow-bldgs
     (filter (lambda (b) (sc2-structure-requires-pylon-power? (unit-type-sym b)))
             (filter-ally-structures-by-syms ally-bldgs
@@ -6208,7 +6229,10 @@
                                    (> (dist2d cx0 cy0 px0 py0) 1.8))) ; physics: clear 2x2 Pylon center
              (hash-set! seen-pts key #t)
              (cons key acc))
-           < #:key (lambda (pt) (dist2d (car pt) (cdr pt) raw-hub-x raw-hub-y))))))
+           < #:key (lambda (pt)
+                     (dist2d (car pt) (cdr pt)
+                             (if (eq? placement-dir 'proxy) bx-f raw-hub-x)
+                             (if (eq? placement-dir 'proxy) by-f raw-hub-y)))))))
   (define (first-valid cands [tgt-h main-h] [req-terr? #t]
                        #:min-gap [min-gap 2.0]
                        #:egress [egress proto-egress-corridors]
@@ -6369,7 +6393,8 @@
          (count (lambda (pp) (<= (dist2d nx-f ny-f (car pp) (cdr pp)) 14.0)) ; pro-data: 14.0t pro_deep natural supply zone
                 existing-pylon-pts))
        (define want-nat-pylon?
-         (and (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
+         (and (not (eq? placement-dir 'proxy))
+              (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
               (or (memq placement-dir '(natural natural-wall))
                   (and (= nat-pylon-cnt 0) ; physics: 0 natural Pylons placed/reserved yet
                        (or has-nat-nexus?
@@ -7452,6 +7477,7 @@
     (memq canon '(pylon photon-cannon shield-battery missile-turret bunker spine-crawler spore-crawler)))
   (define target-outer-th
     (and outer-static-or-power-sym?
+         (not (eq? placement-dir 'proxy))
          (let ([near-th
                 (findf (lambda (b)
                          (<= (dist2d in-bx-f in-by-f
@@ -7499,7 +7525,7 @@
           (solve-protoss-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
                                      ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads
                                      min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors
-                                     map-grids enemy-race placement-dir)]
+                                     map-grids enemy-race placement-dir frame)]
          [else
           (solve-zerg-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
                                   ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads

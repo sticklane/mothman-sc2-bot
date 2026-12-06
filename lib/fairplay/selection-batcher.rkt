@@ -49,6 +49,10 @@
          selection-batcher-budget-deferred
          selection-batcher-apm-peak
          selection-batcher-epm-peak
+         NON-STRAGGLER-UNIT-SYMS
+         NON-STRAGGLER-RALLY-GROUPS
+         NOVA-BALL-STEER-DEDUP-DIST-TILES
+         NOVA-BALL-STEER-MIN-GAP-LOOPS
          single-combat-straggler?
          step-selection-batcher!)
 
@@ -61,6 +65,8 @@
 (define STRAGGLER-MIN-GAP-LOOPS 24) ; governor-param: >= 1.07s spacing between standalone 1-tag straggler cmds
 (define LOCAL-UNIT-COALESCE-DIST 16.0) ; physics: max actor distance to join viewport unit focus-fire batch
 (define PT-EUCLID-DEDUP-DIST-TILES 3.5) ; governor-param: 3.5t boundary-free Euclidean point dedup radius
+(define NOVA-BALL-STEER-DEDUP-DIST-TILES 0.75) ; physics: 0.75t (half 1.5t Purification Nova radius) fine steering dedup
+(define NOVA-BALL-STEER-MIN-GAP-LOOPS 4) ; physics: 4f (178ms) step cadence for active DisruptorPhased steering
 (define PINNED-FLYER-MOVE-SUPPRESS-LOOPS 64) ; governor-param: 64f backoff for map-border-pinned flyer scouts
 (define PINNED-FLYER-MOVED-EPS 0.25) ; physics: < 0.25t displacement marks pinned flyer scout
 (define PINNED-FLYER-DIR-COS-MIN 0.5) ; physics: cos(60deg) = 0.5 same-border push direction
@@ -455,6 +461,12 @@
 (define (combat-move-or-attack-ability? ab-id)
   (and (memv ab-id '(16 17 19 20 23 24 25 3674 3794 3795)) #t))
 
+;; Dedicated scout, Nova-projectile, and steered-shade groups that never merge into
+;; combat squad vectors and never suffer 112f straggler deferral.
+(define NON-STRAGGLER-RALLY-GROUPS
+  (list->seteq
+   '(worker-scout recon-scout nova-ball adept-shades)))
+
 ;; Non-combat, worker, scout, detector, transport, and pure-caster unit symbols
 ;; (aligned 1-for-1 with `non-combat-type-names` in `tools/audit-human-fairplay.rkt`).
 (define NON-STRAGGLER-UNIT-SYMS
@@ -463,7 +475,7 @@
      larva egg cocoon overlord-cocoon transport-overlord-cocoon
      baneling-cocoon ravager-cocoon brood-lord-cocoon lurker-egg overseer-cocoon
      creep-tumor creep-tumor-burrowed creep-tumor-queen
-     adept-phase-shift disruptor-phased kd8-charge parasitic-bomb-dummy
+     adept-phase-shift adept-shade disruptor-phased kd8-charge parasitic-bomb-dummy
      oracle-stasis-trap stasis-ward force-field interceptor broodling broodling-escort
      locust locust-mp locust-flying locust-mp-flying
      auto-turret point-defense-drone raven-repair-drone
@@ -474,7 +486,7 @@
      oracle high-templar sentry ghost
      infestor infestor-burrowed viper
      swarm-host swarm-host-mp swarm-host-burrowed swarm-host-burrowed-mp
-     disruptor
+     disruptor spine-crawler-uprooted spore-crawler-uprooted
      changeling changeling-zealot changeling-marine
      changeling-marine-shield changeling-zergling changeling-zergling-wings)))
 
@@ -484,6 +496,8 @@
      larva egg cocoon overlord overlord-transport overseer overseer-siege-mode
      observer observer-siege-mode medivac warp-prism warp-prism-phasing raven
      queen queen-burrowed
+     adept-phase-shift adept-shade disruptor-phased
+     spine-crawler-uprooted spore-crawler-uprooted
      interceptor broodling broodling-escort locust locust-mp locust-flying locust-mp-flying
      auto-turret point-defense-drone raven-repair-drone
      changeling changeling-zealot changeling-marine
@@ -570,7 +584,7 @@
        (= (length tags) 1)
        (combat-move-or-attack-ability? ab-id)
        (not (eq? (intent-cmd-source it) 'macro-scout))
-       (not (eq? (intent-cmd-squad-or-group-id it) 'worker-scout))
+       (not (set-member? NON-STRAGGLER-RALLY-GROUPS (intent-cmd-squad-or-group-id it)))
        (single-combat-straggler-tag? sb fp (car tags) live-cnt frame)))
 
 (define (single-combat-straggler-tag? sb fp t live-combat-cnt frame)
@@ -592,7 +606,8 @@
 
 ;; Checks if live FramePerception unit hashes already show >= 80% of tags
 ;; executing the exact same order.
-(define (batch-already-executing-in-fp? fp tags ab-id target-kind tx ty target-unit-tag)
+(define (batch-already-executing-in-fp? fp tags ab-id target-kind tx ty target-unit-tag
+                                        [pt-bucket-tiles FAIRPLAY-EPM-POINT-BUCKET-TILES])
   (cond
     [(not (frame-perception? fp)) #f]
     [else
@@ -638,7 +653,7 @@
                     (or (hash-ref u 'order-target-y #f)
                         (and ord0 (hash-ref ord0 'target-y (hash-ref ord0 'ty #f)))))
                   (if (and (real? ox) (real? oy)
-                           (<= (fairplay-dist2d ox oy tx ty) FAIRPLAY-EPM-POINT-BUCKET-TILES))
+                           (<= (fairplay-dist2d ox oy tx ty) pt-bucket-tiles))
                       1 ; physics: 1 matched point-order unit
                       0)] ; physics: 0 unmatched point-order unit
                  [else 1])]))) ; physics: 1 matched no-target unit
@@ -913,9 +928,11 @@
         (if e (rec-xy e) (values 0.0 0.0 #f)))
       (values 0.0 0.0 #f)))
 
-;; Boundary-free per-unit Euclidean point dedup (<= dedup-loops & <= 3.5t) +
+;; Boundary-free per-unit Euclidean point dedup (<= dedup-loops & <= 3.5t, or
+;; 0.75t / 4f min-gap fine steering strictly for 'nova-ball) +
 ;; 64-loop backoff for non-combat flyer scouts pinned against map borders.
-(define (pt-cmd-redundant-by-unit-euclid? sb fp tags ab-id tx ty frame dedup-loops)
+(define (pt-cmd-redundant-by-unit-euclid? sb fp tags ab-id tx ty frame dedup-loops
+                                          [nova-ball? #f])
   (define unit-pt-ht (selection-batcher-unit-last-pt-cmd-ht sb))
   (define canon-ab (canonicalize-pt-dedup-ability ab-id))
   (and (pair? tags)
@@ -926,30 +943,35 @@
               (let ([dt (- frame (vector-ref rec 0))]
                     [prev-tx (vector-ref rec 2)]
                     [prev-ty (vector-ref rec 3)])
-                (or (and (< dt dedup-loops)
-                         (<= (fairplay-dist2d tx ty prev-tx prev-ty) PT-EUCLID-DEDUP-DIST-TILES))
-                    (and (= canon-ab 16) ; physics: SC2 MOVE
-                         (> dt 0)
-                         (<= dt PINNED-FLYER-MOVE-SUPPRESS-LOOPS)
-                         (vector-ref rec 6)
-                         (flyer-scout-tag-in-fp? fp t)
-                         (let-values ([(ux uy uok?) (lookup-unit-xy-in-fp fp t)])
-                           (and uok?
-                                (let* ([prev-ux (vector-ref rec 4)]
-                                       [prev-uy (vector-ref rec 5)]
-                                       [moved (fairplay-dist2d ux uy prev-ux prev-uy)]
-                                       [v1x (fl- prev-tx prev-ux)]
-                                       [v1y (fl- prev-ty prev-uy)]
-                                       [n1 (flsqrt (fl+ (fl* v1x v1x) (fl* v1y v1y)))]
-                                       [v2x (fl- tx ux)]
-                                       [v2y (fl- ty uy)]
-                                       [n2 (flsqrt (fl+ (fl* v2x v2x) (fl* v2y v2y)))])
-                                  (and (fl< moved PINNED-FLYER-MOVED-EPS)
-                                       (fl> n1 PINNED-FLYER-MOVED-EPS)
-                                       (fl> n2 PINNED-FLYER-MOVED-EPS)
-                                       (fl> (fl/ (fl+ (fl* v1x v2x) (fl* v1y v2y))
-                                                 (fl* n1 n2))
-                                            PINNED-FLYER-DIR-COS-MIN))))))))))))
+                (if nova-ball?
+                    (or (< dt NOVA-BALL-STEER-MIN-GAP-LOOPS)
+                        (and (< dt dedup-loops)
+                             (<= (fairplay-dist2d tx ty prev-tx prev-ty)
+                                 NOVA-BALL-STEER-DEDUP-DIST-TILES)))
+                    (or (and (< dt dedup-loops)
+                             (<= (fairplay-dist2d tx ty prev-tx prev-ty) PT-EUCLID-DEDUP-DIST-TILES))
+                        (and (= canon-ab 16) ; physics: SC2 MOVE
+                             (> dt 0)
+                             (<= dt PINNED-FLYER-MOVE-SUPPRESS-LOOPS)
+                             (vector-ref rec 6)
+                             (flyer-scout-tag-in-fp? fp t)
+                             (let-values ([(ux uy uok?) (lookup-unit-xy-in-fp fp t)])
+                               (and uok?
+                                    (let* ([prev-ux (vector-ref rec 4)]
+                                           [prev-uy (vector-ref rec 5)]
+                                           [moved (fairplay-dist2d ux uy prev-ux prev-uy)]
+                                           [v1x (fl- prev-tx prev-ux)]
+                                           [v1y (fl- prev-ty prev-uy)]
+                                           [n1 (flsqrt (fl+ (fl* v1x v1x) (fl* v1y v1y)))]
+                                           [v2x (fl- tx ux)]
+                                           [v2y (fl- ty uy)]
+                                           [n2 (flsqrt (fl+ (fl* v2x v2x) (fl* v2y v2y)))])
+                                      (and (fl< moved PINNED-FLYER-MOVED-EPS)
+                                           (fl> n1 PINNED-FLYER-MOVED-EPS)
+                                           (fl> n2 PINNED-FLYER-MOVED-EPS)
+                                           (fl> (fl/ (fl+ (fl* v1x v2x) (fl* v1y v2y))
+                                                     (fl* n1 n2))
+                                                PINNED-FLYER-DIR-COS-MIN)))))))))))))
 
 (define (siege-unit-target-fire-tag-in-fp? fp t)
   (and (frame-perception? fp)
@@ -982,7 +1004,9 @@
          (if (and (eq? (fairplay-unit-cmd-target-kind cmd) 'point)
                   (combat-move-or-attack-ability? ab-id))
              (for/fold ([s2 s]) ([t (in-list (fairplay-unit-cmd-unit-tags cmd))])
-               (if (single-combat-straggler-tag? sb fp t live-combat-cnt frame)
+               (if (and (not (set-member? NON-STRAGGLER-RALLY-GROUPS
+                                          (hash-ref tag->group-ht t 'default)))
+                        (single-combat-straggler-tag? sb fp t live-combat-cnt frame))
                    (set-add s2 t)
                    s2))
              s)))
@@ -1006,7 +1030,7 @@
                (eq? tk 'point)
                (combat-move-or-attack-ability? ab-id)
                (let ([grp (hash-ref tag->group-ht (car tags) 'default)])
-                 (not (eq? grp 'worker-scout)))
+                 (not (set-member? NON-STRAGGLER-RALLY-GROUPS grp)))
                (for/and ([t (in-list tags)])
                  (single-combat-straggler-tag? sb fp t live-combat-cnt frame))))
         batches))
@@ -1044,8 +1068,10 @@
             (when (and (combat-move-or-attack-ability? h-ab)
                        (eq? (fairplay-unit-cmd-queue? h-cmd) s-q?)
                        (eq? h-tk 'point)
+                       (not (set-member? NON-STRAGGLER-RALLY-GROUPS h-grp))
                        (not (ormap (lambda (st) (memv st h-tags)) s-tags))
                        (not (ormap (lambda (ht) (worker-tag-in-fp? fp ht)) h-tags))
+                       (not (ormap (lambda (ht) (non-straggler-tag-in-fp? fp ht)) h-tags))
                        (or (= h-ab s-ab)
                            (and (not (eq? s-grp h-grp))
                                 (memv s-ab '(16 17 23))
@@ -1148,12 +1174,18 @@
   (define worker-mb-ht (selection-batcher-worker-move-build-frame sb))
   (define worker-gather-ht (selection-batcher-worker-last-gather-frame sb))
   (define tag->group-ht (make-hasheqv))
+  (define tag->prio-ht (make-hasheqv))
   (define legal-intents
     (for/fold ([acc '()]) ([it (in-list locality-admitted-intents)])
       (define ab-id (intent-cmd-ability-id it))
       (define grp-id (intent-cmd-squad-or-group-id it))
+      (define prio (intent-cmd-priority it))
       (for ([t (in-list (intent-cmd-unit-tags it))])
-        (unless (hash-has-key? tag->group-ht t)
+        (define prev-p (hash-ref tag->prio-ht t #f))
+        (when (or (not prev-p)
+                  (< prio prev-p)
+                  (and (= prio prev-p) (eq? grp-id 'nova-ball)))
+          (hash-set! tag->prio-ht t prio)
           (hash-set! tag->group-ht t grp-id)))
       (cond
         ;; Never allow explicit HARVEST_RETURN (3667) overrides or loop-0 worker splits
@@ -1214,6 +1246,11 @@
       (when (and (vector? v) (< (vector-ref v 0) old-pt-cut))
         (hash-remove! unit-pt-ht k))))
 
+  (define (nova-ball-batch? tags)
+    (and (pair? tags)
+         (for/and ([t (in-list tags)])
+           (eq? (hash-ref tag->group-ht t 'default) 'nova-ball))))
+
   (define non-redundant-batches0
     (for/fold ([acc '()]) ([prio+cmd (in-list batches)])
       (define cmd (cdr prio+cmd))
@@ -1224,15 +1261,23 @@
       (define tx (fairplay-unit-cmd-target-x cmd))
       (define ty (fairplay-unit-cmd-target-y cmd))
       (define tags (fairplay-unit-cmd-unit-tags cmd))
+      (define nova-pt?
+        (and (eq? tk 'point)
+             (not (build-placement-ability? ab-id))
+             (nova-ball-batch? tags)))
+      (define eff-sig-dedup-loops
+        (if nova-pt? NOVA-BALL-STEER-MIN-GAP-LOOPS dedup-loops))
+      (define eff-pt-bucket
+        (if nova-pt? NOVA-BALL-STEER-DEDUP-DIST-TILES FAIRPLAY-EPM-POINT-BUCKET-TILES))
       (define repeatable-prod?
         (or (<= 1413 ab-id 1419) ; physics: Protoss Warp-In multiple units onto power field
             (= ab-id ARCHON-MORPH-ABILITY-ID)))
       (cond
         [(and (not repeatable-prod?)
-              (or (< (- frame prev-f) dedup-loops)
+              (or (< (- frame prev-f) eff-sig-dedup-loops)
                   (and (eq? tk 'point)
                        (not (build-placement-ability? ab-id))
-                       (pt-cmd-redundant-by-unit-euclid? sb fp tags ab-id tx ty frame dedup-loops))
+                       (pt-cmd-redundant-by-unit-euclid? sb fp tags ab-id tx ty frame dedup-loops nova-pt?))
                   (and (not (fairplay-unit-cmd-queue? cmd))
                        (batch-already-executing-in-fp?
                         fp
@@ -1241,7 +1286,8 @@
                         tk
                         tx
                         ty
-                        (fairplay-unit-cmd-target-unit-tag cmd)))))
+                        (fairplay-unit-cmd-target-unit-tag cmd)
+                        eff-pt-bucket))))
          (set-selection-batcher-redundant-noop-suppressed!
           sb (add1 (selection-batcher-redundant-noop-suppressed sb)))
          acc]
@@ -1258,7 +1304,7 @@
     (and (= (length tags) 1)
          (combat-move-or-attack-ability? ab-id)
          (let ([grp (hash-ref tag->group-ht (car tags) 'default)])
-           (not (eq? grp 'worker-scout)))
+           (not (set-member? NON-STRAGGLER-RALLY-GROUPS grp)))
          (single-combat-straggler-tag? sb fp (car tags) live-combat-cnt frame)))
 
   (define (small-8plus-combat-cmd? cmd)
@@ -1268,7 +1314,7 @@
          (<= 1 (length tags) 3) ; governor-param: < 4-tag combat batch subject to >= 4.5 running mean guard
          (combat-move-or-attack-ability? ab-id)
          (let ([grp (hash-ref tag->group-ht (car tags) 'default)])
-           (not (eq? grp 'worker-scout)))
+           (not (set-member? NON-STRAGGLER-RALLY-GROUPS grp)))
          (not (ormap (lambda (t) (non-straggler-tag-in-fp? fp t)) tags))
          (for/and ([t (in-list tags)])
            (single-combat-straggler-tag? sb fp t live-combat-cnt frame))))
@@ -1407,6 +1453,8 @@
            (set-selection-batcher-last-1u-straggler-frame! sb frame))
          (when (and (>= live-combat-cnt MIN-ARMY-FOR-STRAGGLER-GUARD)
                     (combat-move-or-attack-ability? ab-id)
+                    (let ([grp (if (pair? tags) (hash-ref tag->group-ht (car tags) 'default) 'default)])
+                      (not (set-member? NON-STRAGGLER-RALLY-GROUPS grp)))
                     (not (ormap (lambda (t) (non-straggler-tag-in-fp? fp t)) tags)))
            (set-selection-batcher-emitted-combat-batches!
             sb (add1 (selection-batcher-emitted-combat-batches sb)))

@@ -40,6 +40,7 @@
          "../lib/macro/counter-comp-solver.rkt"
          "../lib/macro/infra-scaler.rkt"
          "../lib/macro/engine.rkt"
+         (only-in "../lib/sc2-placement.rkt" solve-pro-simcity-layout-placement)
          "../lib/headless-macro-sim.rkt")
 
 ;; Strict RackUnit pass/fail tracker so any failed check exits non-zero.
@@ -5219,6 +5220,106 @@
                    (not (orders-have-sym? (macro-step-output-orders out-obs-200) 'observer))
                    (orders-have-sym? (macro-step-output-orders out-obs-700) 'observer))
               "w34-d4..d5: Warp Prisms cap at <=2, non-cloak Observers cap at <=2, and 2+ Observer deaths hold 448f backoff"))
+
+(let ()
+  ;; (w35-a..b) >450G idle Robo 275M Immortal headroom ahead of Step 4/5 infra + unscouted PvP B*=3 gate
+  (define st-robo-save (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-robo-save #t)
+  (define owm-blind-pvp
+    (mk-owm-summary #:frame 6832 #:enemy-race 'Protoss #:confirmed-bases 1
+                    #:believed-army-sup 18 #:believed-army-val 1350 #:imminent-sup 10
+                    #:known-units (hasheq 'stalker 8)))
+  (define rdy-pvp-2b
+    (hasheq 'nexus 2 'pylon 5 'assimilator 3 'warp-gate 2 'cybernetics-core 1 'robotics-facility 1))
+  (define out-robo-220m
+    (step-macro-engine! st-robo-save
+     (mk-step-input #:frame 6832 #:race 'Protoss #:enemy-race 'Protoss #:minerals 220 #:gas 547
+                    #:supply-used 54 #:supply-cap 78 #:mineral-harvesters 29 #:gas-harvesters 9
+                    #:ready-bldgs rdy-pvp-2b
+                    #:open-slots (hasheq 'worker 29 'townhall-any 0 'warp-gate 2 'robotics-facility 1)
+                    #:units (hasheq 'probe 38 'stalker 6 'sentry 1 'observer 1)
+                    #:researched-upgrades '(warp-gate-research) #:owm owm-blind-pvp)))
+  (define st-robo-train (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-robo-train #t)
+  (define out-robo-300m
+    (step-macro-engine! st-robo-train
+     (mk-step-input #:frame 6832 #:race 'Protoss #:enemy-race 'Protoss #:minerals 300 #:gas 547
+                    #:supply-used 54 #:supply-cap 78 #:mineral-harvesters 29 #:gas-harvesters 9
+                    #:ready-bldgs rdy-pvp-2b
+                    #:open-slots (hasheq 'worker 29 'townhall-any 0 'warp-gate 2 'robotics-facility 1)
+                    #:units (hasheq 'probe 38 'stalker 6 'sentry 1 'observer 1)
+                    #:researched-upgrades '(warp-gate-research) #:owm owm-blind-pvp)))
+  (define st-pvp-28s (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-pvp-28s #t)
+  (define out-pvp-28sup
+    (step-macro-engine! st-pvp-28s
+     (mk-step-input #:frame 6832 #:race 'Protoss #:enemy-race 'Protoss #:minerals 500 #:gas 200
+                    #:supply-used 68 #:supply-cap 94 #:mineral-harvesters 29 #:gas-harvesters 9
+                    #:ready-bldgs rdy-pvp-2b
+                    #:open-slots (hasheq 'worker 29 'townhall-any 0 'warp-gate 2 'robotics-facility 0)
+                    #:units (hasheq 'probe 38 'stalker 11 'immortal 2 'observer 1)
+                    #:researched-upgrades '(warp-gate-research) #:owm owm-blind-pvp)))
+  (check-true (and (= (macro-step-output-target-bases out-robo-220m) 2)
+                   (not (orders-have-sym? (macro-step-output-orders out-robo-220m) 'nexus))
+                   (not (orders-have-sym? (macro-step-output-orders out-robo-220m) 'gateway))
+                   (not (orders-have-sym? (macro-step-output-orders out-robo-220m) 'forge))
+                   (reservations-have-sym? (macro-step-output-reservations out-robo-220m) 'immortal)
+                   (orders-have-sym? (macro-step-output-orders out-robo-300m) 'immortal)
+                   (>= (macro-step-output-target-bases out-pvp-28sup) 3))
+              "w35-a..b: >450G idle Robo reserves/trains Immortal ahead of Step 4/5 infra, and unscouted PvP holds B*=2 until >=28 army supply"))
+
+(let ()
+  ;; (w35-c) #:placement 'proxy Gateway waits for warping proxy Pylon instead of falling back 78t to Main
+  (define pb-p4g (lookup-playbook-by-id 'pvt-proxy-4gate-zealot-stalker))
+  (define bldgs-warping
+    (list (mk-fp-unit 10 'nexus 46.0 52.0 #:hp 1000.0 #:max-hp 1000.0 #:build-progress 1.0)
+          (mk-fp-unit 11 'pylon 46.0 56.0 #:hp 200.0 #:max-hp 200.0 #:build-progress 1.0)
+          (mk-fp-unit 12 'pylon 107.0 112.0 #:hp 100.0 #:max-hp 200.0 #:build-progress 0.50)))
+  (define bldgs-ready
+    (list (mk-fp-unit 10 'nexus 46.0 52.0 #:hp 1000.0 #:max-hp 1000.0 #:build-progress 1.0)
+          (mk-fp-unit 11 'pylon 46.0 56.0 #:hp 200.0 #:max-hp 200.0 #:build-progress 1.0)
+          (mk-fp-unit 12 'pylon 107.0 112.0 #:hp 200.0 #:max-hp 200.0 #:build-progress 1.0)))
+  (define-values (wx wy)
+    (solve-pro-simcity-layout-placement 'gateway 'Protoss 107.0 112.0 120.0 124.0
+                                        #:enemy-x 140.0 #:enemy-y 140.0
+                                        #:ally-bldgs bldgs-warping
+                                        #:frame 1380 #:enemy-race 'Terran #:placement-dir 'proxy))
+  (define-values (rx ry)
+    (solve-pro-simcity-layout-placement 'gateway 'Protoss 107.0 112.0 120.0 124.0
+                                        #:enemy-x 140.0 #:enemy-y 140.0
+                                        #:ally-bldgs bldgs-ready
+                                        #:frame 1700 #:enemy-race 'Terran #:placement-dir 'proxy))
+  (define fp-warping
+    (build-frame-perception 1380 (list (mk-fp-unit 1 'probe 106.0 111.0)) bldgs-warping '() '()
+                            #:race 'Protoss #:minerals 300 #:vespene 0 #:supply-used 16 #:supply-cap 23))
+  (define fp-ready
+    (build-frame-perception 1700 (list (mk-fp-unit 1 'probe 106.0 111.0)) bldgs-ready '() '()
+                            #:race 'Protoss #:minerals 450 #:vespene 0 #:supply-used 16 #:supply-cap 31))
+  (define proxy-anchors
+    (hasheq 'main (cons 46.0 52.0) 'natural (cons 66.0 56.0) 'proxy (cons 107.0 112.0)))
+  (define out-proxy-wait
+    (step-macro-engine! (make-macro-engine-state)
+     (mk-step-input #:frame 1380 #:race 'Protoss #:enemy-race 'Terran #:minerals 300 #:gas 0
+                    #:supply-used 16 #:supply-cap 23 #:pending-supply 8 #:mineral-harvesters 16 #:gas-harvesters 0
+                    #:ready-bldgs (hasheq 'nexus 1 'pylon 1) #:total-bldgs (hasheq 'nexus 1 'pylon 2)
+                    #:units (hasheq 'probe 16) #:perception fp-warping
+                    #:override-playbook pb-p4g #:anchors-xy proxy-anchors)))
+  (define out-proxy-rdy
+    (step-macro-engine! (make-macro-engine-state)
+     (mk-step-input #:frame 1700 #:race 'Protoss #:enemy-race 'Terran #:minerals 450 #:gas 0
+                    #:supply-used 16 #:supply-cap 31 #:mineral-harvesters 16 #:gas-harvesters 0
+                    #:ready-bldgs (hasheq 'nexus 1 'pylon 2) #:total-bldgs (hasheq 'nexus 1 'pylon 2)
+                    #:units (hasheq 'probe 16) #:perception fp-ready
+                    #:override-playbook pb-p4g #:anchors-xy proxy-anchors)))
+  (define gw-ord (findf (lambda (o) (eq? (macro-order-sym o) 'gateway)) (macro-step-output-orders out-proxy-rdy)))
+  (check-true (and (not wx) (not wy)
+                   (real? rx) (real? ry)
+                   (<= (sqrt (+ (sqr (- rx 107.0)) (sqr (- ry 112.0)))) 8.0)
+                   (not (orders-have-sym? (macro-step-output-orders out-proxy-wait) 'gateway))
+                   (reservations-have-sym? (macro-step-output-reservations out-proxy-wait) 'gateway)
+                   (macro-order? gw-ord)
+                   (eq? (macro-order-placement-directive gw-ord) 'proxy))
+              "w35-c: #:placement 'proxy Gateway defers until proxy Pylon completes and places at proxy, never 78t back in Main"))
 
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)

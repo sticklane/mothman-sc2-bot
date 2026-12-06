@@ -624,8 +624,31 @@
   (define goals (evaluate-goal-cortex goal-feats))
 
   ;; Stage 3: Worker, Expansion & TownHall Governor (Disjoint P/T workers -> Expand -> OC/PF)
+  (define sec-eng (/ (exact->inexact (macro-step-input-frame input)) SC2-FASTER-FPS)) ; physics: Faster game seconds
+  (define sig-eng (owm-build-control-signals owm))
+  (define scouted-eb-eng
+    (max 1
+         (owm-control-signals-confirmed-bases sig-eng)
+         (if sum (opponent-world-summary-confirmed-bases sum) 1)
+         (if (frame-perception? fp) (length (frame-perception-enemy-ths fp)) 0)))
+  (define t-bases-eng
+    (max r-bases-eng
+         (count-equivalent-structures (macro-step-input-total-bldg-counts input) 'nexus)))
+  (define bo-front-for-we
+    (let ([pb-we (and (bo-front-result? bo-front) (bo-front-result-active-playbook bo-front))])
+      (if (and (eq? race 'Protoss)
+               (eq? (macro-step-input-enemy-race input) 'Protoss)
+               (<= scouted-eb-eng 1) ; physics: <= 1 scouted enemy base
+               (< ally-sup-now 28.0) ; pro-data: >= 28 army supply before blind PvP 3rd Nexus
+               (< sec-eng 390.0) ; pro-data: >= 390.0s safety timer unlocks PvP 3rd Nexus
+               (>= t-bases-eng 2)
+               (bo-playbook? pb-we)
+               (bo-playbook-cheese-meta pb-we))
+          (struct-copy bo-front-result bo-front
+                       [active-playbook (struct-copy bo-playbook pb-we [cheese-meta #f])])
+          bo-front)))
   (define we-plan
-    (plan-worker-and-expand! st ledger input bo-front #:goals goals))
+    (plan-worker-and-expand! st ledger input bo-front-for-we #:goals goals))
   (define posture-now (worker-expand-plan-posture we-plan))
   (define imminent-home-danger-eng?
     (or real-home-threat?
@@ -708,8 +731,17 @@
                        (< (resource-ledger-avail-min ledger) 200)))) ; physics: preserve < 200M for Step 6 gas army instead of Zeno 50M Drone nibble
     (run-worker-training! ledger input we-plan #:tier 'T2-macro))
   (unless infra-ran?
-    (set! desired-addons
-          (run-infra-scaler! ledger input bo-front we-plan comp-mix)))
+    (define post-cc-core-hm
+      (if (and (macro-engine-state-cap-air-latched? st)
+               (>= r-bases-eng 3) ; pro-data: >= 3 bases anti-capital fleet scaling
+               (>= ally-sup-now (* 0.75 (worker-expand-plan-army-safety-floor we-plan)))) ; governor-param: >= 0.75x AA parity
+          0
+          (idle-core-tech-unit-min-headroom ledger input we-plan comp-mix
+                                            #:suppressed-units suppressed-t1)))
+    (when (or (= post-cc-core-hm 0)
+              (>= (resource-ledger-avail-min ledger) (+ post-cc-core-hm 150))) ; physics: 150M Gate/Rax + <=275M core tech headroom
+      (set! desired-addons
+            (run-infra-scaler! ledger input bo-front we-plan comp-mix))))
 
   ;; Stage 5c: Endgame Split-Map Continuous Pre-Expansion, Orthogonal T3 Pre-Unlock & Air Chaining
   (apply-endgame-split-map-goals! ledger input owm fp r-bases-eng workers-now imminent-home-danger-eng?)

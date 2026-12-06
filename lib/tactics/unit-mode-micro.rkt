@@ -2266,14 +2266,16 @@
          #:current-frame Integer
          #:home-x Real
          #:home-y Real
-         #:claimed-targets (Option (Mutable-HashTable Integer Boolean)))
+         #:claimed-targets (Option (Mutable-HashTable Integer Boolean))
+         #:allow-lock-acquire? Boolean)
         (Option unit-mode-directive)))
 (define (evaluate-cyclone-micro cy enemy-units _ally-units
                                 #:tracker [tr #f]
                                 #:current-frame [current-frame 0]
                                 #:home-x [home-x SC2-DEFAULT-HOME-BASE-X]
                                 #:home-y [home-y SC2-DEFAULT-HOME-BASE-Y]
-                                #:claimed-targets [claimed-targets #f])
+                                #:claimed-targets [claimed-targets #f]
+                                #:allow-lock-acquire? [allow-lock-acquire? #t])
   (define ut (exact-unit-type cy))
   (define tag (u-tag cy))
   (cond
@@ -2346,7 +2348,7 @@
                                 'cyclone-tether-orbit)])]
 
        ;; Ready to Lock On (`cd-rem == 0`) within 6.5 tiles
-       [(zero? cd-rem)
+       [(and (zero? cd-rem) allow-lock-acquire?)
         (define-values (best-tgt best-score)
           (for/fold ([bt : (Option Any) #f]
                      [bs : Float -1e9])
@@ -4204,6 +4206,7 @@
          #:carrier-mode Symbol
          #:liberator-harass-targets (Option (HashTable Integer (Pairof Real Real)))
          #:liberator-range-upg? Boolean
+         #:max-cyclone-locks-per-step (Option Integer)
          #:perception Any)
         (Listof (Listof Any))))
 (define (step-unit-mode-micro! ally-units enemy-units
@@ -4219,6 +4222,7 @@
                                #:carrier-mode [carrier-mode 'none]
                                #:liberator-harass-targets [lib-harass-targets #f]
                                #:liberator-range-upg? [lib-range-upg? #f]
+                               #:max-cyclone-locks-per-step [max-cyclone-locks #f]
                                #:perception [fp #f])
   (define tr (or tr-arg (make-unit-mode-tracker)))
   (define thor-tbl (unit-mode-tracker-thor-modes tr))
@@ -4328,15 +4332,24 @@
     (if (null? cyclones-rev)
         '()
         (let ([claimed : (Mutable-HashTable Integer Boolean) (make-hasheqv)])
-          (for/fold ([acc : (Listof unit-mode-directive) '()] #:result (reverse acc))
+          (for/fold ([acc : (Listof unit-mode-directive) '()]
+                     [locks : Integer 0]
+                     #:result (reverse acc))
                     ([a (in-list (reverse cyclones-rev))])
+            (define allow-lock?
+              (or (not max-cyclone-locks) (< locks max-cyclone-locks)))
             (define d (evaluate-cyclone-micro a enemy-units ally-units
                                               #:tracker tr
                                               #:current-frame current-frame
                                               #:home-x home-x
                                               #:home-y home-y
-                                              #:claimed-targets claimed))
-            (if d (cons d acc) acc)))))
+                                              #:claimed-targets claimed
+                                              #:allow-lock-acquire? allow-lock?))
+            (define next-locks
+              (if (and d (eq? (unit-mode-directive-ability d) 'lock-on))
+                  (+ locks 1)
+                  locks))
+            (values (if d (cons d acc) acc) next-locks)))))
   (define marauder-orders
     (if (null? marauders-rev)
         '()

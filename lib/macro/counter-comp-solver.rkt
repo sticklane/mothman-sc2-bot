@@ -43,6 +43,7 @@
          compute-target-comp-mix
          compute-cloak-threat-posterior
          reset-detector-cooldown-state!
+         idle-core-tech-unit-min-headroom
          run-counter-comp-solver!)
 
 (define CC-UNACCOUNTED-PRIOR-MIN-VAL  300.0) ; physics: >= 300 unaccounted M+1.5G seeds hidden-clade prior
@@ -2072,6 +2073,52 @@
                [cost (+ (* cm lam-m) (* cg lam-g))])
           (values up (- (* wf gross-gain) cost))))))
 
+(define CORE-TECH-HEADROOM-UNIT-SYMS
+  '(colossus immortal disruptor siege-tank thor raven banshee))
+
+;; Returns mineral headroom (up to 275M) whenever an idle ready RoboticsFacility,
+;; Factory (with TechLab), or Starport wants a core tech unit and `avail-gas >= 100`.
+(define (idle-core-tech-unit-min-headroom ledger input we-plan comp-mix
+                                          #:suppressed-units [suppressed-units '()])
+  (define avail-g (resource-ledger-avail-gas ledger))
+  (if (or (< avail-g 100) (not (hash? comp-mix))) ; physics: >= 100G Vespene floor for core tech unit
+      0
+      (let* ([race (macro-step-input-race input)]
+             [enemy-race (macro-step-input-enemy-race input)]
+             [frame (macro-step-input-frame input)]
+             [rdy (macro-step-input-ready-bldg-counts input)]
+             [units (macro-step-input-unit-counts input)]
+             [r-upgs (macro-step-input-researched-upgrades input)]
+             [s-safe (if (worker-expand-plan? we-plan) (worker-expand-plan-army-safety-floor we-plan) 0.0)]
+             [ally-sup (if (worker-expand-plan? we-plan) (worker-expand-plan-ally-army-supply we-plan) 0.0)]
+             [pro-sup (pro-target-army-supply-at race enemy-race frame)]
+             [s-target (max 12.0 s-safe pro-sup (+ ally-sup 16.0))]) ; physics: positive reinforce horizon
+        (for/fold ([best 0]) ([u (in-list CORE-TECH-HEADROOM-UNIT-SYMS)])
+          (define w (ht-fl comp-mix u 0.0))
+          (define node (and (> w 0.05) ; governor-param: > 0.05 active composition share
+                            (not (memq u suppressed-units))
+                            (tech-prereqs-ready? u rdy units r-upgs)
+                            (lookup-sc2-tech-node u)))
+          (if (not node)
+              best
+              (let* ([slot (resolve-producer-slot-for-node ledger u)]
+                     [u-min (sc2-tech-node-min-cost node)]
+                     [u-gas (sc2-tech-node-gas-cost node)]
+                     [u-sup (sc2-tech-node-supply-cost node)]
+                     [have-cnt (count-equivalent-units units u)]
+                     [eff-sup (max 0.5 (exact->inexact u-sup))]
+                     [def-sup (- (* w s-target) (* eff-sup (exact->inexact have-cnt)))])
+                (if (and (memq slot '(robotics-facility factory-techlab starport-techlab starport))
+                         (> (ledger-open-slot-count ledger slot) 0)
+                         (> def-sup 0.5) ; physics: > 0.5 supply deficit on idle tech queue
+                         (not (and (eq? u 'raven) (>= have-cnt 4))) ; physics: caster saturation guard
+                         (or (>= (resource-ledger-avail-supply ledger) u-sup)
+                             (> (macro-step-input-pending-supply input) 0))
+                         (or (>= avail-g u-gas)
+                             (and (= have-cnt 0) (>= (resource-ledger-g-rate-sec ledger) 1.5)))) ; physics: gas-ready
+                    (max best (min 275 u-min)) ; physics: <= 275M core tech-unit mineral headroom
+                    best)))))))
+
 (define (run-counter-comp-solver! st ledger input bo-front we-plan
                                   #:suppressed-units [suppressed-units '()]
                                   #:worker-train-thunk [worker-train-thunk #f]
@@ -2481,7 +2528,20 @@
             [(and node (tech-node-true-singleton? node))
              (tech-satisfied? act-sym rdy eff-tot units r-upgs p-upgs 1)]
             [else #f]))
+        (define non-crisis-tech-starves-core-slot?
+          (and bldg-action?
+               (memq reason '(overdue-core-t2 handoff-tech-chain counter-unit-tech
+                              upgrade-tier-enabler anti-storm-lurker-tech
+                              anti-storm-hive-tech anti-storm-ultra-tech))
+               (not req-aa?)
+               (not (and capital-or-heavy-air-active? (>= r-bases 3))) ; pro-data: >= 3 bases vs capital air unlocks 2nd Armory
+               (let ([hm (idle-core-tech-unit-min-headroom ledger input we-plan comp-mix
+                                                           #:suppressed-units suppressed-units)])
+                 (and (> hm 0)
+                      (< (resource-ledger-avail-min ledger)
+                         (+ hm (sc2-tech-node-min-cost node)))))))
         (when (and node
+                   (not non-crisis-tech-starves-core-slot?)
                    (not (memq act-sym promoted-tech-rev))
                    (not already-have-act?))
           (define slot (resolve-producer-slot-for-node ledger act-sym))
@@ -3838,13 +3898,24 @@
                 base-upg-tier))
           (define ug-cost (sc2-tech-node-gas-cost unode))
           (define avail-g-now (resource-ledger-avail-gas ledger))
+          (define step5-core-hm
+            (if (and capital-or-heavy-air-active?
+                     (>= ally-sup (* 0.75 s-safe)) ; governor-param: >= 0.75x AA parity unlocks dual-Armory ship/vehicle upgrades
+                     (>= r-bases 3)) ; pro-data: >= 3 bases anti-capital upgrade scaling
+                0
+                (idle-core-tech-unit-min-headroom ledger input we-plan comp-mix
+                                                  #:suppressed-units suppressed-units)))
           (define starving-open-first-splash-slot?
-            (and (> ug-cost 0)
-                 (or (and (or (< workers 42) (= (count-equivalent-units units 'siege-tank) 0)) ; pro-data: never starve 1st Tank or <42w ramp
-                          (< avail-g-now (+ ug-cost 125)) ; physics: 125G Siege Tank reserve
-                          (> (ledger-open-slot-count ledger 'factory-techlab) 0)
-                          (> (ht-fl comp-mix 'siege-tank 0.0) 0.12)
-                          (< (count-equivalent-units units 'siege-tank) 2))
+            (or (and (> step5-core-hm 0)
+                     (not (memq up '(warp-gate-research stimpack combat-shield metabolic-boost)))
+                     (< (resource-ledger-avail-min ledger)
+                        (+ step5-core-hm (sc2-tech-node-min-cost unode))))
+                (and (> ug-cost 0)
+                     (or (and (or (< workers 42) (= (count-equivalent-units units 'siege-tank) 0)) ; pro-data: never starve 1st Tank or <42w ramp
+                              (< avail-g-now (+ ug-cost 125)) ; physics: 125G Siege Tank reserve
+                              (> (ledger-open-slot-count ledger 'factory-techlab) 0)
+                              (> (ht-fl comp-mix 'siege-tank 0.0) 0.12)
+                              (< (count-equivalent-units units 'siege-tank) 2))
                      (and (= (count-equivalent-units units 'colossus) 0) ; physics: never let ETL/upgs starve Colossus #1
                           (> (count-equivalent-structures rdy 'robotics-bay) 0)
                           (> (ledger-open-slot-count ledger 'robotics-facility) 0)
@@ -3964,7 +4035,7 @@
                           (let ([evo-res (if (> (count-equivalent-structures rdy 'lair) 0) 225 150)]) ; physics: 150M/150G +1 or 225M/225G Lair +2 Evo reserve
                             (or (and (or zerg-active-ground-war? (not (eq? enemy-race 'Zerg)))
                                      (< (resource-ledger-avail-min ledger) (+ (sc2-tech-node-min-cost unode) evo-res)))
-                                (< avail-g-now (+ ug-cost evo-res))))))))
+                                (< avail-g-now (+ ug-cost evo-res)))))))))
           (when (and (> (ledger-open-slot-count ledger uslot) 0)
                      (not early-larva-starve?)
                      (not starving-open-first-splash-slot?))
@@ -4193,9 +4264,18 @@
          (< ally-sup (* 0.75 s-safe)) ; governor-param: fill idle AA facilities before adding empty ones under parity
          (> open-aa-fac-slots 0)
          (< (resource-ledger-avail-min ledger) 550))) ; physics: < 550M cannot fund both 150M facility and 300-400M Thor/BC
+  (define step5b-core-hm
+    (if (and capital-or-heavy-air-active?
+             (>= ally-sup (* 0.75 s-safe)) ; governor-param: >= 0.75x AA parity unlocks multi-Starport/Armory scaling vs capital air
+             (>= r-bases 3)) ; pro-data: >= 3 bases anti-capital fleet scaling
+        0
+        (idle-core-tech-unit-min-headroom ledger input we-plan comp-mix
+                                          #:suppressed-units suppressed-units)))
   (define defer-infra-behind-open-splash?
     (and can-scale-infra?
          (or unfulfilled-ready-splash-tech?
+             (and (> step5b-core-hm 0)
+                  (< (resource-ledger-avail-min ledger) (+ step5b-core-hm 150))) ; physics: 150M Gate/Rax + <=275M core tech headroom
              (and (eq? race 'Zerg)
                   (>= (ledger-open-slot-count ledger 'larva) 2) ; physics: >= 2 post-Drone Larvae reserved for combat split
                   (< (resource-ledger-avail-min ledger) 450)) ; physics: < 450M morphs army Larvae before Queen/Evo infra
@@ -4251,7 +4331,7 @@
   (when (and (eq? race 'Protoss)
              (>= frame 9408) ; pro-data: >= 420s outer-base static anchor window
              (>= r-bases 3)
-             (>= (resource-ledger-avail-min ledger) 250)) ; physics: >= 250M places outer Pylon/Battery/Cannon
+             (>= (resource-ledger-avail-min ledger) (+ 250 step5b-core-hm))) ; physics: >= 250M + core tech headroom places outer Pylon/Battery/Cannon
     (try-build-outer-base-static-anchors!))
 
   (define bio-stim-need-medivac?
@@ -4323,9 +4403,10 @@
                            techlab-prio-active-cc?)) ; physics: 0 produced units on ready Robo/TechLab/Stargate gets mineral priority
                   (and (> raw-def 0.5)
                        (>= (resource-ledger-avail-gas ledger)
-                           (if (and (eq? u-slot-dr 'barracks-techlab) techlab-prio-active-cc?)
-                               u-gas-dr
-                               150)))))) ; physics: 25G Marauder post-handoff/vs-Armored / >=150G Robo-Tank claims open TechLab
+                           (cond
+                             [(and (eq? u-slot-dr 'barracks-techlab) techlab-prio-active-cc?) u-gas-dr]
+                             [(memq u CORE-TECH-HEADROOM-UNIT-SYMS) (max 100 u-gas-dr)] ; physics: >=100G feeds core Robo/TechLab/Starport unit
+                             [else 150])))))) ; physics: >=150G claims open Stargate/TechLab queue
        (define def-sup
          (cond
            [yield-to-first-bc?
@@ -4714,14 +4795,14 @@
           (if (or first-splash-prio?
                   (>= u-gas 125) ; physics: >= 125G capital/splash unit (Colossus/Tank/HT/Thor) reserves minerals at 1x gas
                   (and larva-rush-roach-res? (<= u-min 75)) ; physics: >= 100G reserves 75M Roach at 1x gas under rush
-                  (and (memq slot '(robotics-facility barracks-techlab factory-techlab))
-                       (or (>= u-gas 100) ; physics: >= 100G Robo/TechLab unit reserves minerals at 1x gas
+                  (and (memq slot '(robotics-facility barracks-techlab factory-techlab starport-techlab))
+                       (or (>= u-gas 100) ; physics: >= 100G Robo/TechLab/Starport unit reserves minerals at 1x gas
                            (>= avail-g 150) ; physics: >= 150G bank feeds idle Robo/TechLab immediately
                            (= (count-equivalent-units units u) 0)))) ; physics: 0 produced units on idle Robo/TechLab claims mineral headroom
               u-gas
               (max CC-STEP6-MIN-RESERVE-GAS (* 2 u-gas))))
         (define eligible?
-          (and handoff-active?
+          (and (or handoff-active? (>= r-bases 2))
                (> rem-def-sup 0.5)
                (> u-gas 0)
                (> (ledger-open-slot-count ledger slot) 0)
@@ -4732,14 +4813,15 @@
                (or (not imminent-home-danger?)
                    aa-u?
                    (and (eq? slot 'larva) (>= avail-g 100)) ; physics: >= 100G gas bank reserves Larva Roach/Hydra under rush
-                   (memq slot '(robotics-facility barracks-techlab factory-techlab))))) ; physics: keep Robo/TechLab defenders fed under rush
+                   (memq slot '(robotics-facility barracks-techlab factory-techlab starport-techlab))))) ; physics: keep Robo/TechLab/Starport fed under rush
         (when eligible?
           (set! step6-zero-gas-min-floor (max step6-zero-gas-min-floor u-min)))
+        (define max-step6-resvs
+          (if (memq slot '(robotics-facility factory-techlab starport-techlab)) 2 1)) ; governor-param: allow Robo/TechLab/Starport headroom alongside 1 expand/upg escrow
         (and eligible?
              (not step6-min-headroom-reserved?)
-             (or (eq? race 'Zerg) (< avail-g 450)) ; physics: >= 450G P/T overflow lets disjoint gas slots spend gas
              (not (slot-has-active-reservation? ledger slot))
-             (<= (length (resource-ledger-reservations ledger)) 1)
+             (<= (length (resource-ledger-reservations ledger)) max-step6-resvs)
              (let ([req-min-1
                     (ledger-request u
                                     'counter-comp

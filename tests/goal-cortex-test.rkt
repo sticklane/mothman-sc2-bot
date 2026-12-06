@@ -1555,6 +1555,77 @@
                     (> (goal-activations-hold y-2b-reexp) (goal-activations-push y-2b-reexp)))
                (format "W33 post-pressure 2b re-expansion (~a): holds defensively while escrowing 3rd base" r)))
 
+;; -----------------------------------------------------------------------------
+;; 17. Wave 35: Zero-Fire-Retreat / Scout-Peel / Single-Patch-Evac Down-Weighting
+;;     & Clean Macro/Combat Win Reinforcement
+;; -----------------------------------------------------------------------------
+(let ()
+  (define x-even
+    (goal-features->flvector
+     (make-gf #:race 'Terran #:sat 0.85 #:cap 0.60 #:min-bank 0.28 #:gas-bank 0.25
+              #:t2 1.0 #:army-cap 0.42 #:vis-par 0.12 #:bel-par 0.10
+              #:sim-adv 0.12 #:sim-surv 0.62 #:pre-shot 0.05)))
+  (define x-killzone
+    (goal-features->flvector
+     (make-gf #:race 'Terran #:sat 0.85 #:cap 0.60 #:t2 1.0 #:army-cap 0.42
+              #:vis-par -0.35 #:bel-par -0.35 #:sim-adv -0.45 #:sim-surv 0.22 #:pre-shot 0.55)))
+  (define y-ret-heavy (flvector 0.55 0.35 0.50 0.50 0.35 0.78 0.06 0.14 0.82 0.05))
+  (define y-clean-win (flvector 0.62 0.58 0.65 0.68 0.48 0.82 0.68 0.28 0.05 0.52))
+
+  (define (mk-win win-v yb r-st util gdr tp op bsp)
+    (rl-trajectory-window
+     10500 'mothman-arena 'Terran 'Protoss "TvP" 'macro-3base 360.0 win-v
+     x-even yb x-even #f yb r-st r-st 0.20 0.05 0.25 0.20 1.50
+     util gdr bsp tp 0.0 op 0.0))
+
+  (define w-zfr     (mk-win -1.0 y-ret-heavy -0.22 -0.15 0.70 0.00 0.00 0.0))
+  (define w-legit-r (rl-trajectory-window
+                     10501 'mothman-arena 'Terran 'Protoss "TvP" 'macro-3base 360.0 -1.0
+                     x-killzone y-ret-heavy x-killzone #f y-ret-heavy -0.10 -0.10 -0.10 0.0 0.10 0.10 1.50
+                     -0.10 0.70 0.0 0.0 0.0 0.0 0.0))
+  (define w-orphan  (mk-win -1.0 y-clean-win -0.12 -0.10 0.75 0.00 0.24 0.0))
+  (define w-evac    (mk-win -1.0 y-clean-win -0.25 -0.20 1.65 0.00 0.00 0.0))
+  (define w-neutral (mk-win  1.0 y-clean-win  0.00  0.10 0.70 0.00 0.00 0.0))
+  (define w-clean   (mk-win  1.0 y-clean-win  0.18  0.42 0.65 0.00 0.00 0.0))
+
+  (check-true! (zero-fire-retreat-window? w-zfr)
+               "W35 zero-fire-retreat-window? detects unforced retreat bleed without pre-shot/parity deficit")
+  (check-true! (not (zero-fire-retreat-window? w-legit-r))
+               "W35 zero-fire-retreat-window? spares genuine kill-zone / outnumbered retreat")
+  (check-true! (single-patch-evac-collapse-window? w-orphan)
+               "W35 single-patch-evac-collapse-window? detects stranded scout-peel orphan workers")
+  (check-true! (single-patch-evac-collapse-window? w-evac)
+               "W35 single-patch-evac-collapse-window? detects nominal-sat gas-starved harvest collapse")
+  (check-true! (not (single-patch-evac-collapse-window? w-clean))
+               "W35 single-patch-evac-collapse-window? spares clean macro/combat wins")
+
+  (define sw-zfr     (cortex-sample-weight (rl-window->iql-cortex-sample w-zfr 1.0)))
+  (define sw-orphan  (cortex-sample-weight (rl-window->iql-cortex-sample w-orphan 1.0)))
+  (define sw-evac    (cortex-sample-weight (rl-window->iql-cortex-sample w-evac 1.0)))
+  (define sw-neutral (cortex-sample-weight (rl-window->iql-cortex-sample w-neutral 1.0)))
+  (define sw-clean   (cortex-sample-weight (rl-window->iql-cortex-sample w-clean 1.0)))
+
+  (check-true! (< sw-zfr (* 0.20 sw-neutral))
+               (format "W35 IQL weight down-weights ZERO_FIRE_RETREAT < 0.20x neutral (~a vs ~a)" sw-zfr sw-neutral))
+  (check-true! (< sw-orphan (* 0.12 sw-neutral))
+               (format "W35 IQL weight down-weights scout-peel orphan workers < 0.12x neutral (~a vs ~a)" sw-orphan sw-neutral))
+  (check-true! (< sw-evac (* 0.20 sw-neutral))
+               (format "W35 IQL weight down-weights single-patch evac collapse < 0.20x neutral (~a vs ~a)" sw-evac sw-neutral))
+  (check-true! (> sw-clean (* 1.25 sw-neutral))
+               (format "W35 IQL weight boosts clean macro/combat wins > 1.25x neutral (~a vs ~a)" sw-clean sw-neutral))
+
+  (for ([r '(Zerg Terran Protoss)])
+    (define y-open
+      (evaluate-goal-cortex
+       (make-gf #:race r #:sat 0.90 #:cap 0.68 #:min-bank 0.30 #:gas-bank 0.25
+                #:t2 1.0 #:army-cap 0.48 #:vis-par 0.22 #:bel-par 0.20
+                #:sim-adv 0.22 #:sim-surv 0.68 #:pre-shot 0.04)))
+    (check-true! (and (< (goal-activations-retreat y-open) 0.18)
+                      (> (max (goal-activations-push y-open) (goal-activations-hold y-open))
+                         (+ (goal-activations-retreat y-open) 0.35)))
+                 (format "W35 anti-zero-fire-retreat (~a): favorable open contact suppresses retreat (~a)"
+                         r (goal-activations-retreat y-open)))))
+
 (unless (null? fail-msgs)
   (error 'goal-cortex-test "~a assertions failed: ~s" (length fail-msgs) (reverse fail-msgs)))
 (printf "  [PASS] goal-cortex-test.rkt: ~a/~a assertions passed.\n" pass-count pass-count)

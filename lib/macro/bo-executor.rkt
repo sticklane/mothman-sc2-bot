@@ -625,6 +625,78 @@
   (or (and fu-id (lookup-playbook-by-id fu-id))
       (lookup-default-playbook race enemy-race)))
 
+;; Returns `(values status proxy-xy)` where `status` is `'ready | 'wait-warping | 'fallback-home`
+;; for Protoss Pylon-powered structures with `#:placement 'proxy`:
+;;   - Never falls back > 28t to Main/Natural Pylons while proxy is active (< 210.0s).
+;;   - Defers cleanly (`'wait-warping`) while an allied Pylon within 24.0t of proxy anchor is warping in
+;;     (or before 210.0s when 0 ready Pylons exist within 24.0t).
+;;   - Only falls back (`'fallback-home`) if neither ready nor warping Pylon is within 24.0t and sec >= 210.0s.
+(define (resolve-protoss-proxy-power-status race eff-sym raw-placement anchors fp sec rdy tot pb)
+  (cond
+    [(not (and (eq? race 'Protoss)
+               (eq? raw-placement 'proxy)
+               (sc2-structure-requires-pylon-power? eff-sym)))
+     (values 'ready #f)]
+    [else
+     (define raw-pxy (and (hash? anchors) (hash-ref anchors 'proxy #f)))
+     (define main-xy (and (hash? anchors) (hash-ref anchors 'main #f)))
+     (define nat-xy (and (hash? anchors) (hash-ref anchors 'natural #f)))
+     (define mx (if (and (pair? main-xy) (real? (car main-xy))) (exact->inexact (car main-xy)) 32.0)) ; physics: 32.0t default main X
+     (define my (if (and (pair? main-xy) (real? (cdr main-xy))) (exact->inexact (cdr main-xy)) 32.0)) ; physics: 32.0t default main Y
+     (define nx (if (and (pair? nat-xy) (real? (car nat-xy))) (exact->inexact (car nat-xy)) 52.0)) ; physics: 52.0t default nat X
+     (define ny (if (and (pair? nat-xy) (real? (cdr nat-xy))) (exact->inexact (cdr nat-xy)) 32.0)) ; physics: 32.0t default nat Y
+     (define proxy-xy
+       (cond
+         [(and (pair? raw-pxy) (real? (car raw-pxy)) (real? (cdr raw-pxy)))
+          (cons (exact->inexact (car raw-pxy)) (exact->inexact (cdr raw-pxy)))]
+         [(frame-perception? fp)
+          (define ag (frame-perception-ally-all-grid fp))
+          (define av (spatial-grid-entries ag))
+          (for/or ([i (in-range (spatial-grid-count ag))])
+            (define ae (vector-ref av i))
+            (and (memq (fp-entry-sym ae) '(pylon warp-prism-phasing))
+                 (> (+ (sqr (- (fp-entry-x ae) mx)) (sqr (- (fp-entry-y ae) my))) 784.0) ; physics: >28.0t^2 from Main
+                 (> (+ (sqr (- (fp-entry-x ae) nx)) (sqr (- (fp-entry-y ae) ny))) 784.0) ; physics: >28.0t^2 from Natural
+                 (cons (fp-entry-x ae) (fp-entry-y ae))))]
+         [else #f]))
+     (cond
+       [(and (frame-perception? fp) proxy-xy)
+        (define agrid (frame-perception-ally-all-grid fp))
+        (define px (car proxy-xy))
+        (define py (cdr proxy-xy))
+        (define ready-24?
+          (fp-grid-ormap-within
+           agrid px py 24.0 ; physics: 24.0t proxy Pylon power zone
+           (lambda (e _d2)
+             (and (memq (fp-entry-sym e) '(pylon warp-prism-phasing))
+                  (let* ([uh (fp-entry-unit e)]
+                         [bp (and (hash? uh) (hash-ref uh 'build-progress (hash-ref uh 'build_progress 1.0)))])
+                    (or (not (real? bp)) (>= (exact->inexact bp) SC2-BUILD-COMPLETE-PROGRESS)))))
+           #:include-bldgs? #t))
+        (define warping-24?
+          (fp-grid-ormap-within
+           agrid px py 24.0 ; physics: 24.0t warping proxy Pylon wait zone
+           (lambda (e _d2)
+             (and (eq? (fp-entry-sym e) 'pylon)
+                  (let* ([uh (fp-entry-unit e)]
+                         [bp (and (hash? uh) (hash-ref uh 'build-progress (hash-ref uh 'build_progress 1.0)))])
+                    (and (real? bp) (< (exact->inexact bp) SC2-BUILD-COMPLETE-PROGRESS)))))
+           #:include-bldgs? #t))
+        (cond
+          [ready-24?        (values 'ready proxy-xy)]
+          [warping-24?      (values 'wait-warping proxy-xy)]
+          [(>= sec 210.0)   (values 'fallback-home #f)] ; pro-data: >=210.0s explicit proxy abandonment fallback
+          [else             (values 'wait-warping proxy-xy)])]
+       [(and (bo-playbook? pb)
+             (< sec 210.0) ; pro-data: <210.0s active proxy window
+             (< (count-equivalent-structures rdy 'pylon) (count-equivalent-structures tot 'pylon))
+             (for/or ([s (in-list (bo-playbook-steps pb))])
+               (and (eq? (bo-step-target-sym s) 'pylon)
+                    (eq? (bo-step-directives-placement (bo-step-directives s)) 'proxy))))
+        (values 'wait-warping proxy-xy)]
+       [else
+        (values 'ready proxy-xy)])]))
+
 (define (run-bo-executor! st ledger input world scouts)
   (define race (macro-step-input-race input))
   (define enemy-race (macro-step-input-enemy-race input))
@@ -852,6 +924,36 @@
            'defend-rush]
           [else #f])))
 
+  (define scouted-eb-bo
+    (max 1
+         (owm-control-signals-confirmed-bases sig)
+         (if sum (opponent-world-summary-confirmed-bases sum) 1)
+         (if (frame-perception? fp) (length (frame-perception-enemy-ths fp)) 0)))
+  (define unscouted-pvp-b3-hold?
+    (and (eq? race 'Protoss)
+         (eq? enemy-race 'Protoss)
+         (<= scouted-eb-bo 1) ; physics: <= 1 scouted enemy base (blind or 1-base opponent)
+         (< standing-combat-sup 28.0) ; pro-data: >= 28 army supply before blind PvP 3rd Nexus
+         (< sec 390.0))) ; pro-data: >= 390.0s (6:30) safety timer unlocks PvP 3rd Nexus
+  (define eff-handoff-spec
+    (let ([raw-ho (bo-front-result-handoff raw-front)])
+      (if (not unscouted-pvp-b3-hold?)
+          raw-ho
+          (let ([cap-b (max 2 (bo-eval-world-total-bases world))])
+            (if (bo-handoff-spec? raw-ho)
+                (let* ([orig-wc (bo-handoff-spec-worker-cap raw-ho)]
+                       [orig-rs (bo-handoff-spec-worker-cap-release-sec raw-ho)]
+                       [orig-mb (bo-handoff-spec-max-bases raw-ho)]
+                       [eff-wc (if (and orig-wc (> orig-rs 0.0) (>= sec orig-rs)) #f orig-wc)])
+                  (bo-handoff-spec (bo-handoff-spec-at-sexp raw-ho)
+                                   (bo-handoff-spec-base-comp raw-ho)
+                                   (bo-handoff-spec-tech-chain raw-ho)
+                                   (bo-handoff-spec-upgrade-chain raw-ho)
+                                   eff-wc
+                                   (max orig-rs 390.0) ; pro-data: 390.0s unscouted PvP B*=3 release
+                                   (if orig-mb (min orig-mb cap-b) cap-b)))
+                (bo-handoff-spec #t (hasheq) '() '() #f 390.0 cap-b)))))) ; pro-data: 390.0s PvP B*=3 hold
+
   (define front
     (bo-front-result
      next-pb
@@ -862,7 +964,7 @@
      (if eff-handoff? '() (bo-front-result-frontier-steps raw-front))
      (if eff-handoff? 0 (bo-front-result-active-gas-pull-count raw-front))
      (bo-front-result-energy-hints raw-front)
-     (bo-front-result-handoff raw-front)))
+     eff-handoff-spec))
 
   (define directives-ht (make-hasheq))
   (define swap-orders-rev '())
@@ -1055,11 +1157,15 @@
         (define dirs (bo-step-directives step))
         (define par? (bo-step-directives-parallel? dirs))
 
-        ;; Skip greedy `'expand` steps during cheese recovery until core prerequisites are started!
+        ;; Skip greedy `'expand` steps during cheese recovery until core prerequisites are started,
+        ;; or pre-390s unscouted PvP 3rd Nexus while standing combat supply < 28!
         (define skip-expand-before-core-prereqs?
-          (and cheese-followup-active?
-               (not core-prereqs-ok?)
-               (eq? (bo-step-kind step) 'expand)))
+          (or (and cheese-followup-active?
+                   (not core-prereqs-ok?)
+                   (eq? (bo-step-kind step) 'expand))
+              (and unscouted-pvp-b3-hold?
+                   (eq? (bo-step-kind step) 'expand)
+                   (>= (bo-eval-world-total-bases world) 2))))
 
         ;; `w18-tac-3` guard: never escrow gas/barracks for an unproduced opening Reaper
         ;; past 2:30 while under enemy attack, 1-base pressure, or mature 2+ base midgame!
@@ -1180,7 +1286,14 @@
               (when par?
                 (loop-steps (cdr steps) blocked-slots))]
              [else
-              (hash-set! directives-ht eff-sym dirs)
+              (define raw-placement (bo-step-directives-placement dirs))
+              (define-values (proxy-pow-status resolved-proxy-xy)
+                (resolve-protoss-proxy-power-status race eff-sym raw-placement anchors fp sec rdy tot next-pb))
+              (define eff-dirs
+                (if (eq? proxy-pow-status 'fallback-home)
+                    (struct-copy bo-directives dirs [placement 'auto])
+                    dirs))
+              (hash-set! directives-ht eff-sym eff-dirs)
               (define have (if (eq? eff-sym raw-sym) (step-current-have step world) 0))
               (define need-cnt (max 1 (- (bo-step-target-count step) have)))
               (define kind (tech-node-action-kind node))
@@ -1191,16 +1304,17 @@
                         need-cnt)
                     (if par? need-cnt 1)))
               (define slot (resolve-producer-slot-for-node ledger eff-sym))
-              (define placement (bo-step-directives-placement dirs))
+              (define placement (bo-step-directives-placement eff-dirs))
               (define hint-xy
-                (and (hash? anchors)
-                     (case placement
-                       [(main in-main-safe) (hash-ref anchors 'main #f)]
-                       [(natural)           (hash-ref anchors 'natural #f)]
-                       [(natural-wall)      (or (hash-ref anchors 'wall #f)
-                                                (hash-ref anchors 'natural #f))]
-                       [(third)             (hash-ref anchors 'third #f)]
-                       [else #f])))
+                (case placement
+                  [(proxy) resolved-proxy-xy]
+                  [(main in-main-safe) (and (hash? anchors) (hash-ref anchors 'main #f))]
+                  [(natural)           (and (hash? anchors) (hash-ref anchors 'natural #f))]
+                  [(natural-wall)      (and (hash? anchors)
+                                            (or (hash-ref anchors 'wall #f)
+                                                (hash-ref anchors 'natural #f)))]
+                  [(third)             (and (hash? anchors) (hash-ref anchors 'third #f))]
+                  [else #f]))
               (define tier
                 (if (memq eff-forced-posture '(defend-worker-rush defend-rush))
                     'T0-survival
@@ -1222,6 +1336,7 @@
               (define slot-already-blocked? (hash-ref blocked-slots slot #f))
               (define committed
                 (and (not slot-already-blocked?)
+                     (not (eq? proxy-pow-status 'wait-warping))
                      (bo-step-trigger-ready? step world)
                      (ledger-try-commit! ledger req)))
               ;; G*=0 gas-deadlock guard: never reserve mineral/gas escrow for a step needing

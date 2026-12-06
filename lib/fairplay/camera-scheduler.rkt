@@ -47,7 +47,9 @@
          EMERGENCY-CRISIS-GLANCE-DWELL-LOOPS
          URGENT-ECON-GLANCE-INTERVAL-LOOPS
          URGENT-ECON-GLANCE-MAX-SPM
-         URGENT-ECON-GLANCE-DWELL-LOOPS)
+         URGENT-ECON-GLANCE-DWELL-LOOPS
+         NOVA-BALL-HOLD-MAX-LOOPS
+         NOVA-BALL-CRISIS-MIN-SALIENCE)
 
 (define BASE-TOUR-INTERVAL-LOOPS 96) ; pro-data: ~4.3s periodic human base macro glance cadence
 (define BASE-TOUR-BASE-SALIENCE 0.36) ; governor-param: baseline salience for due macro base tour
@@ -73,6 +75,8 @@
 (define URGENT-ECON-GLANCE-MAX-SPM 38.0) ; governor-param: <=38.0 rolling SPM ceiling for base-1..4 combat economy glances
 (define URGENT-ECON-GLANCE-DWELL-LOOPS 8) ; pro-data: 8f (0.36s) brief base-1..4 economy glance request dwell (>=16f saccade floor preserved)
 (define URGENT-ECON-GLANCE-MIN-SALIENCE 0.78) ; governor-param: P0/P1 idle-worker/geyser salience floor (> P2 0.62 routine sat/tour)
+(define NOVA-BALL-HOLD-MAX-LOOPS 50) ; physics: 2.23s (>= 48f SC2 DisruptorPhased lifetime) max Nova focus hold
+(define NOVA-BALL-CRISIS-MIN-SALIENCE 0.98) ; governor-param: P0 crisis salience threshold for active Nova ball
 (define FAIRPLAY-MIN-SACCADE-DWELL-LOOPS 16) ; physics: FP-7 hard floor (>=16f between >=12.0t camera jumps so short-dwell-violations == 0)
 (define PERIMETER-WATCH-MIN-FRAME 5376) ; pro-data: >= 4.0m match duration before 1-base perimeter scout checks
 (define PERIMETER-WATCH-INTERVAL-LOOPS 160) ; pro-data: ~7.1s (~8.4 SPM) routine 1-base perimeter check interval
@@ -123,6 +127,11 @@
       (per-base-econ-glance-region? reg)
       (eq? reg 'perimeter-watch)))
 
+(define (active-nova-ball-crisis-bid? b)
+  (and (eq? (camera-bid-region-id b) 'nova-ball)
+       (camera-bid-urgent-crisis? b)
+       (>= (camera-bid-salience b) NOVA-BALL-CRISIS-MIN-SALIENCE)))
+
 (struct camera-scheduler
   (cam-x
    cam-y
@@ -134,6 +143,7 @@
    last-unbound-sync-frame
    last-pan-frame
    home-defense-since-frame
+   nova-hold-since-frame
    continuous-since-frame
    last-step-frame
    spm-jump-frames
@@ -160,6 +170,7 @@
    -1000 ; governor-param: unbound producer sync glance ready at match start
    -100 ; physics: local pan ready at match start
    -1 ; governor-param: not in home-defense at match start
+   -1 ; governor-param: not in active Nova focus hold at match start
    0
    -1
    '()
@@ -185,6 +196,7 @@
   (set-camera-scheduler-last-unbound-sync-frame! sched -1000) ; governor-param: reset unbound sync cd
   (set-camera-scheduler-last-pan-frame! sched -100) ; physics: reset pan cd
   (set-camera-scheduler-home-defense-since-frame! sched -1) ; governor-param: reset home-defense timer
+  (set-camera-scheduler-nova-hold-since-frame! sched -1) ; governor-param: reset Nova focus hold timer
   (set-camera-scheduler-continuous-since-frame! sched 0)
   (set-camera-scheduler-last-step-frame! sched -1)
   (set-camera-scheduler-spm-jump-frames! sched '())
@@ -338,12 +350,45 @@
            (in-fairplay-viewport? cx0 cy0
                                   (camera-bid-focus-x b)
                                   (camera-bid-focus-y b)))))
+  (define onscreen-nova-crisis?
+    (for/or ([b (in-list bids)])
+      (and (active-nova-ball-crisis-bid? b)
+           (in-fairplay-viewport? cx0 cy0
+                                  (camera-bid-focus-x b)
+                                  (camera-bid-focus-y b)))))
+  (define offscreen-nova-crisis?
+    (for/or ([b (in-list bids)])
+      (and (active-nova-ball-crisis-bid? b)
+           (not (in-fairplay-viewport? cx0 cy0
+                                       (camera-bid-focus-x b)
+                                       (camera-bid-focus-y b))))))
+  (cond
+    [onscreen-nova-crisis?
+     (when (< (camera-scheduler-nova-hold-since-frame sched) 0) ; governor-param: -1 inactive Nova timer sentinel
+       (set-camera-scheduler-nova-hold-since-frame! sched frame))]
+    [(not offscreen-nova-crisis?)
+     (when (and (>= (camera-scheduler-nova-hold-since-frame sched) 0) ; governor-param: release early-detonated Nova hold
+                (eq? (camera-scheduler-focused-region-id sched) 'nova-ball))
+       (set-camera-scheduler-dwell-until-frame!
+        sched
+        (min (camera-scheduler-dwell-until-frame sched)
+             (max frame
+                  (+ (camera-scheduler-last-jump-frame sched)
+                     FAIRPLAY-MIN-SACCADE-DWELL-LOOPS)))))
+     (set-camera-scheduler-nova-hold-since-frame! sched -1)]) ; governor-param: -1 inactive Nova timer sentinel
+  (define nova-hold-elapsed
+    (if (and onscreen-nova-crisis? (>= (camera-scheduler-nova-hold-since-frame sched) 0)) ; governor-param: nonnegative active Nova timer
+        (max 0 (- frame (camera-scheduler-nova-hold-since-frame sched))) ; physics: nonnegative elapsed Nova frames
+        0)) ; physics: 0 elapsed Nova frames when inactive
+  (define active-nova-focus-hold?
+    (and onscreen-nova-crisis?
+         (< nova-hold-elapsed NOVA-BALL-HOLD-MAX-LOOPS)))
   (define active-combat-crisis?
-    (or defending-home-crisis? active-army-crisis?))
+    (or defending-home-crisis? active-army-crisis? active-nova-focus-hold?))
   (define offscreen-combat-crisis?
     (for/or ([b (in-list bids)])
       (and (camera-bid-urgent-crisis? b)
-           (memq (camera-bid-region-id b) '(main-army home-defense))
+           (memq (camera-bid-region-id b) '(main-army home-defense nova-ball strategic-recall))
            (not (in-fairplay-viewport? cx0 cy0
                                        (camera-bid-focus-x b)
                                        (camera-bid-focus-y b))))))
@@ -442,6 +487,7 @@
         [else glance-cd-ready?]))
     (define combat-permits-reg?
       (cond
+        [(or active-nova-focus-hold? offscreen-nova-crisis?) #f]
         [active-combat-crisis?
          (and (>= combat-elapsed reg-req-combat-dwell)
               (if per-base-econ?
@@ -549,15 +595,21 @@
     (and (unbound-sync-region? reg)
          (hash-ref overdue-regs reg #f)
          (hash-ref producer-sync-regs reg #f)))
+  (define (active-nova-priority? b)
+    (and (active-nova-ball-crisis-bid? b)
+         (or active-nova-focus-hold? offscreen-nova-crisis?)))
   (define sorted-bids
     (sort (hash-values by-reg)
           (lambda (a b)
             (define ca? (camera-bid-urgent-crisis? a))
             (define cb? (camera-bid-urgent-crisis? b))
+            (define na? (active-nova-priority? a))
+            (define nb? (active-nova-priority? b))
             (define pa? (or (offscreen-hd-crisis? a) (overdue-producer-sync? a)))
             (define pb? (or (offscreen-hd-crisis? b) (overdue-producer-sync? b)))
             (cond
               [(not (eq? ca? cb?)) ca?]
+              [(not (eq? na? nb?)) na?]
               [(not (eq? pa? pb?)) pa?]
               [else (> (camera-bid-salience a) (camera-bid-salience b))]))))
   (values sorted-bids overdue-regs))
@@ -611,6 +663,18 @@
          ;; 1. Best target is already inside viewport (or < 12t local pan):
          [(< dist FAIRPLAY-SPM-MIN-JUMP-TILES)
           (set-camera-scheduler-focused-region-id! sched (camera-bid-region-id best-overall))
+          (when (active-nova-ball-crisis-bid? best-overall)
+            (when (< (camera-scheduler-nova-hold-since-frame sched) 0) ; governor-param: -1 inactive Nova timer sentinel
+              (set-camera-scheduler-nova-hold-since-frame! sched frame))
+            (define nova-since (camera-scheduler-nova-hold-since-frame sched))
+            (when (< (- frame nova-since) NOVA-BALL-HOLD-MAX-LOOPS)
+              (define nova-end
+                (+ nova-since
+                   (min NOVA-BALL-HOLD-MAX-LOOPS
+                        (max FAIRPLAY-MIN-SACCADE-DWELL-LOOPS
+                             (camera-bid-min-dwell-loops best-overall)))))
+              (when (> nova-end (camera-scheduler-dwell-until-frame sched))
+                (set-camera-scheduler-dwell-until-frame! sched nova-end))))
           (define pan-box-w (if (camera-bid-urgent-crisis? best-overall) 9.0 16.0)) ; physics: 9.0t crisis co-frame box vs 16.0t routine comfort box
           (define pan-box-h (if (camera-bid-urgent-crisis? best-overall) 7.0 12.0)) ; physics: 7.0t crisis co-frame box vs 12.0t routine comfort box
           (define do-local-pan?
@@ -669,28 +733,49 @@
           (define dt-last-jump (- frame (camera-scheduler-last-jump-frame sched)))
           (define debounce-ok? (>= dt-last-jump FAIRPLAY-SPM-MIN-DT-LOOPS))
           (define routine-dwell-done? (>= frame (camera-scheduler-dwell-until-frame sched)))
+          (define onscreen-nova-hold?
+            (and best-onscreen
+                 (active-nova-ball-crisis-bid? best-onscreen)
+                 (>= (camera-scheduler-nova-hold-since-frame sched) 0) ; governor-param: active Nova hold timer
+                 (< (- frame (camera-scheduler-nova-hold-since-frame sched))
+                    NOVA-BALL-HOLD-MAX-LOOPS)))
+          (define is-nova-crisis-jump? (active-nova-ball-crisis-bid? best-overall))
           (define unbound-sync-override-ok?
-            (and is-unbound-sync-glance?
+            (and (not onscreen-nova-hold?)
+                 is-unbound-sync-glance?
+                 (>= dt-last-jump FAIRPLAY-MIN-SACCADE-DWELL-LOOPS)))
+          (define nova-crisis-override-ok?
+            (and (not onscreen-nova-hold?)
+                 is-nova-crisis-jump?
                  (>= dt-last-jump FAIRPLAY-MIN-SACCADE-DWELL-LOOPS)))
           (define crisis-override-ok?
-            (and (camera-bid-urgent-crisis? best-overall)
+            (and (not onscreen-nova-hold?)
+                 (camera-bid-urgent-crisis? best-overall)
                  (>= dt-last-jump (fairplay-profile-min-crisis-dwell-loops profile))
                  (>= (- frame (camera-scheduler-last-crisis-override-frame sched))
                      (fairplay-profile-crisis-override-cd-loops profile))))
           (define beats-onscreen?
-            (or (not best-onscreen)
-                (and (camera-bid-urgent-crisis? best-overall)
-                     (not (camera-bid-urgent-crisis? best-onscreen)))
-                (> (camera-bid-salience best-overall)
-                   (+ (camera-bid-salience best-onscreen) SWITCH-HYSTERESIS-MARGIN))))
+            (and (not onscreen-nova-hold?)
+                 (or (not best-onscreen)
+                     is-nova-crisis-jump?
+                     (and (camera-bid-urgent-crisis? best-overall)
+                          (not (camera-bid-urgent-crisis? best-onscreen)))
+                     (> (camera-bid-salience best-overall)
+                        (+ (camera-bid-salience best-onscreen) SWITCH-HYSTERESIS-MARGIN)))))
           (cond
             [(and spm-headroom?
                   debounce-ok?
-                  (or routine-dwell-done? crisis-override-ok? unbound-sync-override-ok?)
+                  (or routine-dwell-done?
+                      crisis-override-ok?
+                      unbound-sync-override-ok?
+                      nova-crisis-override-ok?)
                   beats-onscreen?)
              (define req-dwell
                (max FAIRPLAY-MIN-SACCADE-DWELL-LOOPS
                     (cond
+                      [is-nova-crisis-jump?
+                       (min NOVA-BALL-HOLD-MAX-LOOPS
+                            (camera-bid-min-dwell-loops best-overall))]
                       [(or is-macro-glance?
                            is-unbound-sync-reg?
                            (memq best-reg '(unit-morph-glance creep-front))
@@ -707,6 +792,9 @@
              (set-camera-scheduler-cam-x! sched bx)
              (set-camera-scheduler-cam-y! sched by)
              (set-camera-scheduler-focused-region-id! sched best-reg)
+             (if is-nova-crisis-jump?
+                 (set-camera-scheduler-nova-hold-since-frame! sched frame)
+                 (set-camera-scheduler-nova-hold-since-frame! sched -1)) ; governor-param: -1 inactive Nova timer sentinel
              (if (or (eq? best-reg 'home-defense)
                      (and (eq? best-reg 'main-army)
                           (camera-bid-urgent-crisis? best-overall)))

@@ -29,6 +29,9 @@
  ONSCREEN-MICRO-BEAT-FRAMES
  FOCUS-FIRE-IN-RANGE-QUORUM
  REDUNDANT-BATCH-QUORUM
+ current-tactical-neutral-units
+ current-tactical-expansion-centers
+ select-idle-staging-destructible-rock
  select-squad-focus-enemy
  compute-squad-camera-requests
  step-squad-micro!)
@@ -69,6 +72,8 @@
 (define SQUAD-HAZARD-SPLIT-TABLE (make-weak-hasheq))
 (define SQUAD-FIGHTING-RETREAT-TABLE (make-weak-hasheq))
 (define UNIT-APPROACH-CAST-TABLE (make-hasheqv))
+(define current-tactical-neutral-units (make-parameter '()))
+(define current-tactical-expansion-centers (make-parameter '()))
 
 ;; -----------------------------------------------------------------------------
 ;; 2. Math & Unit Helpers
@@ -621,8 +626,10 @@
                            (camera-salience-request-salience best)))
                   cand
                   best))))))
+  (define nova-ball-req (active-ally-nova-camera-request fp))
   (define all-reqs
-    (append (if bunker-repair-req (list bunker-repair-req) '())
+    (append (if nova-ball-req (list nova-ball-req) '())
+            (if bunker-repair-req (list bunker-repair-req) '())
             (if depot-exit-req (list depot-exit-req) '())
             det-reqs
             combat-reqs))
@@ -1170,9 +1177,89 @@
                          (clamp-playable (fl+ gy (fl* step-o (fl/ vy vd)))))
                    #f)))]))
 
+(define (neutral-destructible-rock-hash? u)
+  (and (hash? u)
+       (> (uh-tag u) 0)
+       (fl> (to-fl (or (hash-ref u 'hp #f) (hash-ref u 'health 100.0)) 100.0) 0.0)
+       (let* ([utid (let ([v (or (hash-ref u 'unit_type #f) (hash-ref u 'unit-type-id #f) (hash-ref u 'unit-type 0))])
+                      (if (exact-integer? v) v 0))]
+              [sym (uh-sym u)]
+              [sname (string-downcase (symbol->string sym))]
+              [al (hash-ref u 'alliance #f)])
+         (and (not (= utid 149)) ; physics: SC2 149 Xel'Naga Watchtower
+              (not (<= 472 utid 474)) ; physics: SC2 472..474 intact unbuildable plates/bricks
+              (not (regexp-match? #rx"unbuildable|mineral-field|vespene|geyser|xelnaga-tower" sname))
+              (not (and (regexp-match? #rx"plate|brick" sname)
+                        (not (regexp-match? #rx"destructible|collapsible|debris|rock" sname))))
+              (or (eq? (hash-ref u 'destructible? #f) #t)
+                  (regexp-match? #rx"destructible|rock|debris|collapsible" sname)
+                  (and (or (eqv? al 3) (eq? al 'neutral))
+                       (not (regexp-match? #rx"mineral|vespene|geyser|tower|critter" sname))))))))
+
+(define (select-idle-staging-destructible-rock fp scx scy obj-x obj-y budget neutral-units expansion-centers)
+  (define cands
+    (append
+     (filter neutral-destructible-rock-hash? (if (list? neutral-units) neutral-units '()))
+     (if (not (frame-perception? fp))
+         '()
+         (let* ([eg (frame-perception-enemy-all-grid fp)]
+                [ev (spatial-grid-entries eg)])
+           (for/fold ([acc '()]) ([i (in-range (spatial-grid-count eg))])
+             (define eu (fp-entry-unit (vector-ref ev i)))
+             (if (and (hash? eu)
+                      (or (eqv? (hash-ref eu 'alliance #f) 3) (eq? (hash-ref eu 'alliance #f) 'neutral)
+                          (eq? (hash-ref eu 'destructible? #f) #t))
+                      (neutral-destructible-rock-hash? eu))
+                 (cons eu acc)
+                 acc))))))
+  (cond
+    [(null? cands) #f]
+    [else
+     (define owned-pads
+       (if (not (frame-perception? fp))
+           '()
+           (for/fold ([acc '()]) ([th (in-list (append (frame-perception-ally-ths fp)
+                                                       (frame-perception-ally-completed-ths fp)
+                                                       (frame-perception-enemy-ths fp)))])
+             (define bh (if (fp-entry? th) (fp-entry-unit th) th))
+             (if (hash? bh)
+                 (let-values ([(bx by) (uh-xy bh 0.0 0.0)]) (cons (cons bx by) acc))
+                 acc))))
+     (define unowned-pads
+       (for/fold ([acc '()]) ([p (in-list (if (list? expansion-centers) expansion-centers '()))])
+         (define px (cond [(pair? p) (to-fl (car p) -1.0)] [(hash? p) (to-fl (hash-ref p 'x -1.0) -1.0)] [else -1.0]))
+         (define py (cond [(pair? p) (to-fl (cdr p) -1.0)] [(hash? p) (to-fl (hash-ref p 'y -1.0) -1.0)] [else -1.0]))
+         (if (and (fl>= px 0.0) (fl>= py 0.0)
+                  (not (for/or ([op (in-list owned-pads)]) (fl<= (dist2d px py (car op) (cdr op)) 4.5)))) ; physics: 4.5t owned TH pad
+             (cons (cons px py) acc)
+             acc)))
+     (define adx (fl- obj-x scx))
+     (define ady (fl- obj-y scy))
+     (define ad (flmax 1.0 (flsqrt (fl+ (fl* adx adx) (fl* ady ady)))))
+     (define aux (fl/ adx ad))
+     (define auy (fl/ ady ad))
+     (define-values (best-r _bd)
+       (for/fold ([br #f] [bd 999.0]) ([ru (in-list cands)])
+         (define-values (rx ry) (uh-xy ru scx scy))
+         (define d-sq (dist2d scx scy rx ry))
+         (define near-unowned-pad?
+           (for/or ([up (in-list unowned-pads)])
+             (fl<= (dist2d rx ry (car up) (cdr up)) 7.5))) ; physics: <=7.5t expansion-pad rock blocker
+         (define along-approach?
+           (and (fl<= d-sq 14.0) ; physics: <=14.0t staging approach rock clearance
+                (fl>= (fl+ (fl* (fl- rx scx) aux) (fl* (fl- ry scy) auy)) -1.0)))
+         (if (and (or (not budget) (point-in-budget-viewport? budget rx ry))
+                  (or near-unowned-pad? along-approach?)
+                  (fl< d-sq bd))
+             (values (vector (uh-tag ru) rx ry) d-sq)
+             (values br bd))))
+     best-r]))
+
 (define (step-onscreen-squad! sq sv fp budget oledger acted-tags effects rem-onscreen [total-combat-cnt 0]
                               #:choke-door-tag [choke-door-tag #f]
-                              #:choke-door-xy [choke-door-xy #f])
+                              #:choke-door-xy [choke-door-xy #f]
+                              #:neutral-units [neutral-units (current-tactical-neutral-units)]
+                              #:expansion-centers [expansion-centers (current-tactical-expansion-centers)])
   (define frame (fairplay-tactical-budget-frame budget))
   (define sid (squad-view-id sv))
   (define st (squad-view-state sv))
@@ -1339,7 +1426,13 @@
      (define real-enemy-entries
        (filter (lambda (ee)
                  (define uh (fp-entry-unit ee))
-                 (and (not (hash-ref MICRO-ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f))
+                 (define neutral-rock?
+                   (and (hash? uh)
+                        (or (eqv? (hash-ref uh 'alliance #f) 3)
+                            (eq? (hash-ref uh 'alliance #f) 'neutral)
+                            (eq? (hash-ref uh 'destructible? #f) #t))))
+                 (and (not neutral-rock?)
+                      (not (hash-ref MICRO-ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f))
                       (not (eqv? (and (hash? uh) (hash-ref uh 'cloak 0)) 1))
                       (or (not (entry-is-creep-tumor? ee))
                           (and allow-tumors-now? (tumor-revealed-here? ee uh)))))
@@ -1895,6 +1988,43 @@
                                 (car cliff-reaper-hold-pt) (cdr cliff-reaper-hold-pt)))
              (if ranged-can-poke-alone? ranged-keep '()))))
 
+     ;; Idle Staging Destructible Rock Clearing (main-army stage/defend, 0 enemies in 20t, >=4 ground combat units)
+     (when (and (> rem 0)
+                (eq? sid 'main-army)
+                (memq st '(stage defend))
+                (fairplay-tactical-budget-camera-fixated? budget))
+       (define any-enemy-20t?
+         (for/or ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) scx scy 20.0))]) ; physics: 20.0t zero-enemy safety gate
+           (define uh (fp-entry-unit ee))
+           (not (or (memq (fp-entry-sym ee) '(larva egg))
+                    (and (hash? uh)
+                         (or (eqv? (hash-ref uh 'alliance #f) 3)
+                             (eq? (hash-ref uh 'alliance #f) 'neutral)
+                             (eq? (hash-ref uh 'destructible? #f) #t)))))))
+       (define rock-attackers
+         (filter (lambda (u)
+                   (and (unit-can-hit-ground? u)
+                        (not (eq? (uh-sym u) 'siege-tank-sieged))))
+                 rem-units))
+       (when (and (not any-enemy-20t?)
+                  (>= (length rock-attackers) 4)) ; pro-data: >=4 on-screen cohort required to clear rocks
+         (define rock-vec
+           (select-idle-staging-destructible-rock
+            fp scx scy (squad-record-objective-x sq) (squad-record-objective-y sq)
+            budget neutral-units expansion-centers))
+         (when rock-vec
+           (try-emit!
+            (tactical-command-batch sid 'viewport-box #t
+                                    'batch-attack-unit 'attack
+                                    (map uh-tag rock-attackers)
+                                    (vector-ref rock-vec 0)
+                                    (vector-ref rock-vec 1)
+                                    (vector-ref rock-vec 2)
+                                    #f))
+           (set! rem-units
+                 (filter (lambda (u) (not (hash-has-key? local-acted (uh-tag u))))
+                         rem-units)))))
+
      ;; Priority 2 & 3: State-Driven Group Micro
      (when (and (> rem 0) (pair? rem-units))
        (cond
@@ -2293,13 +2423,23 @@
 
 (define (step-squad-micro! reg ability-st fp squad-views budget oledger
                            #:ally-upgrades [ally-upgrades '()]
-                           #:effects [effects '()])
+                           #:effects [effects '()]
+                           #:neutral-units [neutral-units (current-tactical-neutral-units)]
+                           #:expansion-centers [expansion-centers (current-tactical-expansion-centers)])
   (define rem-on (fairplay-tactical-budget-max-onscreen-batches budget))
   (define rem-off (fairplay-tactical-budget-max-offscreen-batches budget))
   (define focus-hint (fairplay-tactical-budget-focused-squad-id budget))
 
   (define nav-meta
     (and (squad-registry? reg) (hash-ref (squad-registry-tether-map reg) 0 #f)))
+  (define eff-neutral-units
+    (if (pair? neutral-units)
+        neutral-units
+        (or (and (hash? nav-meta) (hash-ref nav-meta 'neutral-units #f)) '())))
+  (define eff-expansion-centers
+    (if (pair? expansion-centers)
+        expansion-centers
+        (or (and (hash? nav-meta) (hash-ref nav-meta 'expansion-centers #f)) '())))
   (define choke-door-tag
     (and (hash? nav-meta) (hash-ref nav-meta 'choke-door-tag #f)))
   (define choke-door-xy
@@ -2439,7 +2579,9 @@
         (define m-batches
           (step-onscreen-squad! sq sv fp budget oledger acted-tags effects rem-on total-combat-cnt
                                 #:choke-door-tag choke-door-tag
-                                #:choke-door-xy choke-door-xy))
+                                #:choke-door-xy choke-door-xy
+                                #:neutral-units eff-neutral-units
+                                #:expansion-centers eff-expansion-centers))
         (set! rem-on (- rem-on (length m-batches)))
         (set! all-batches (append all-batches m-batches)))))
 

@@ -38,8 +38,7 @@
          typed/racket/unsafe
          "../sc2-types.rkt"
          "../sc2-geometry.rkt"
-         (except-in "../sc2-game-constants.rkt" aabb-overlaps?)
-         (only-in "zerg-burrow-micro.rkt" disruptor-nova-catchable-range))
+         (except-in "../sc2-game-constants.rkt" aabb-overlaps?))
 
 ;; Safe bridge for inspecting heterogeneous untyped/mutable/immutable unit hashes.
 (module dyn-hash-ops racket/base
@@ -444,7 +443,6 @@
  DISRUPTOR-PRESPLIT-THREAT-RANGE
  DISRUPTOR-PRESPLIT-SPACING-TARGET
  DISRUPTOR-COOLDOWN-DIVE-MIN-FRAMES
- disruptor-nova-catchable-range
 
  ;; Output & state structs
  (struct-out nova-impact-score)
@@ -728,7 +726,10 @@
        [else 'unknown])]
     [(hash? u)
      (define ut (unit-type-sym u))
-     (define uid-type (safe-exact-int (dyn-hash-ref u 'unit_type 0) 0))
+     (define uid-type
+       (safe-exact-int (or (dyn-hash-ref u 'unit_type #f)
+                           (dyn-hash-ref u 'unit-type 0))
+                       0))
      (cond
        [(not (eq? ut 'unknown)) (sc2-canonical-unit-sym ut)]
        [(= uid-type DISRUPTOR-UNIT-TYPE-ID) 'disruptor]
@@ -736,6 +737,16 @@
        [(= uid-type 74) 'stalker]
        [else 'unknown])]
     [else 'unknown]))
+
+;; Speed-aware Disruptor Purification Nova catchable standoff range.
+(: disruptor-nova-catchable-range
+   (->* (Real) (Boolean #:disruptor-ready? Boolean) Flonum))
+(define (disruptor-nova-catchable-range unit-speed-tps [clumped? #f] #:disruptor-ready? [ready? #t])
+  (if (not ready?)
+      0.0
+      (let* ([spd (max 0.0 (safe-finite-real unit-speed-tps 3.15))] ; physics: 3.15 tps nominal ground speed
+             [raw (+ (- 14.25 (* 1.85 spd)) (if clumped? 1.0 0.0))]) ; physics: 2.1s Nova travel minus unit dodge
+        (max 6.5 (min 13.5 raw)))))
 
 (: unit-x (-> Any Float))
 (define (unit-x u)

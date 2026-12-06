@@ -5,13 +5,13 @@
 (define-build zvt-26d-roach-ravager-bust
   #:matchup ZvT
   #:archetype roach-ravager-timing
-  #:summary "16 Hatch, 18 Gas, 17 Pool, 22 2nd Gas, 26-Drone cutoff into 12 Roaches, 4 Ravagers, and Speedling bunker bust"
+  #:summary "16 Hatch, 17 Pool, 17 Gas, 22 2nd Gas, 26-Drone cutoff into 12 Roaches, 4 Ravagers, and Speedling bunker bust"
 
   #:steps
   ([13  overlord]
    [16  expand]
-   [18  extractor]
    [17  spawning-pool]
+   [17  extractor]
    [19  overlord]
    [@pool queen 2]
    [@pool zergling 4]

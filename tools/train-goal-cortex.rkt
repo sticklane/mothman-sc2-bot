@@ -45,6 +45,10 @@
          (struct-out cortex-sample)
          (struct-out cortex-weights)
          simulate-fast-closed-loop-60s
+         zero-fire-retreat-window?
+         single-patch-evac-collapse-window?
+         rl-window->iql-cortex-sample
+         stage-deduplicated-mothman-replays!
          extract-pro-replay-dataset
          generate-counterfactual-samples
          build-multi-source-rl-dataset
@@ -998,22 +1002,55 @@
 ;; -----------------------------------------------------------------------------
 
 ;; IQL weight converter: weights replay transition `(z_t, a_t)` by IQL advantage
-;; while smoothly down-weighting drip-feed / siege-zero-dps attrition (`trickle-pen`)
-;; and passive 2-base freeze, and rewarding clean post-pressure re-expansion & worker recovery.
+;; while smoothly down-weighting drip-feed / zero-fire-retreat (`trickle-pen`),
+;; scout-peel / single-patch evacuation harvest collapse (`orphan-pen`), and
+;; passive 2-base freeze, while rewarding clean macro/combat wins & recovery.
+(define (zero-fire-retreat-window? w)
+  (define x (rl-trajectory-window-x w))
+  (define yb (rl-trajectory-window-y-beh w))
+  (and (fl>= (flvector-ref yb 8) 0.68)
+       (fl< (flvector-ref x 21) 0.22)
+       (fl>= (flvector-ref x 15) -0.22)
+       (fl< (rl-trajectory-window-r-step w) -0.05)))
+
+(define (single-patch-evac-collapse-window? w)
+  (define x (rl-trajectory-window-x w))
+  (and (< (rl-trajectory-window-win-val w) 0.0)
+       (or (fl> (rl-trajectory-window-orphan-pen w) 0.0)
+           (and (fl>= (flvector-ref x 0) 0.65)
+                (fl< (rl-trajectory-window-r-step w) -0.18)
+                (fl> (rl-trajectory-window-gas-drain-ratio w) 1.35)))))
+
 (define (rl-window->iql-cortex-sample w [source-scale 1.0])
   (define adv (rl-trajectory-window-advantage w))
   (define x (rl-trajectory-window-x w))
   (define yb (rl-trajectory-window-y-beh w))
   (define tp (rl-trajectory-window-trickle-pen w))
+  (define op (rl-trajectory-window-orphan-pen w))
   (define sat (flvector-ref x 0))
   (define cap (flvector-ref x 1))
   (define bd  (flvector-ref x 7))
   (define ch  (flvector-ref x 9))
   (define ht  (flvector-ref x 17))
-  (define trickle-mult (flexp (fl* -4.5 (flmax 0.0 tp))))
+  (define trickle-orphan-mult
+    (fl* (flexp (fl- (fl* -4.5 (flmax 0.0 tp)) (fl* 3.5 (flmax 0.0 op))))
+         (if (or (zero-fire-retreat-window? w)
+                 (single-patch-evac-collapse-window? w))
+             0.18
+             1.0)))
+  (define clean-win-mult
+    (if (and (eq? (rl-trajectory-window-source-sym w) 'mothman-arena)
+             (> (rl-trajectory-window-win-val w) 0.0)
+             (fl<= tp 0.01)
+             (fl<= op 0.01)
+             (fl<= (rl-trajectory-window-bank-stall-pen w) 0.05)
+             (fl>= (rl-trajectory-window-utilized-power w) 0.18)
+             (fl>= (rl-trajectory-window-r-step w) 0.02))
+        1.28
+        1.0))
   (define recovery-mult
     (cond
-      [(and (fl<= tp 0.02) (fl< ht 0.18) (fl< ch 0.22) (fl<= bd -0.20) (fl<= cap 0.56)
+      [(and (fl<= tp 0.02) (fl<= op 0.02) (fl< ht 0.18) (fl< ch 0.22) (fl<= bd -0.20) (fl<= cap 0.56)
             (or (fl>= (flvector-ref yb 1) 0.40)
                 (and (fl<= cap 0.42) (fl>= (flvector-ref yb 0) 0.55))))
        1.35]
@@ -1030,7 +1067,7 @@
    (rl-trajectory-window-race-sym w)
    x
    yb
-   (fl* base-iql (fl* trickle-mult recovery-mult))))
+   (fl* base-iql (fl* trickle-orphan-mult (fl* clean-win-mult recovery-mult)))))
 
 ;; Backward-compatible 6-value extractor used by `tests/goal-cortex-test.rkt`
 (define (extract-pro-replay-dataset corpus-dir #:max-replays [max-replays 260])
@@ -1074,7 +1111,7 @@
            (lambda (in) (string-append (number->string sz) ":" (bytes->hex-string (sha1-bytes in))))))))
 
 (define (stage-deduplicated-mothman-replays! prod-dir-or-dirs pro-corpus-dir
-                                             [stage-root "/tmp/w33_neural/mothman_dedup_stage"])
+                                             [stage-root "/tmp/w35_neural/mothman_dedup_stage"])
   (define roots (if (list? prod-dir-or-dirs) prod-dir-or-dirs (list prod-dir-or-dirs)))
   (define pro-hashes (make-hash))
   (when (and pro-corpus-dir (directory-exists? pro-corpus-dir))
@@ -1083,10 +1120,13 @@
       (define hk (replay-sha1-key p))
       (when hk (hash-set! pro-hashes hk #t))))
   (when (directory-exists? stage-root) (delete-directory/files stage-root #:must-exist? #f))
-  (define cohort-out (build-path stage-root "staged" "w33_dedup_by_bot"))
+  (define cohort-out (build-path stage-root "staged" "w35_dedup_by_bot"))
   (make-directory* cohort-out)
   (define seen-match (make-hash))
   (define seen-hash  (make-hash))
+  (define (redesigned-bot-name? bn)
+    (and (string-prefix? bn "Mothman-")
+         (or (string-suffix? bn "2") (string-suffix? bn "C"))))
   (define (try-stage! bname rf)
     (define rbase (path->string (file-name-from-path rf)))
     (define m (regexp-match #rx"^([0-9]+)_" rbase))
@@ -1109,7 +1149,7 @@
         (define m (regexp-match #rx"^([0-9]+)_(.+)_vs_(.+)\\.SC2Replay$" (path->string (file-name-from-path rf))))
         (when m
           (for ([bn (in-list (list (caddr m) (cadddr m)))])
-            (when (and (string-prefix? bn "Mothman-") (or (string-suffix? bn "2") (string-suffix? bn "C")))
+            (when (redesigned-bot-name? bn)
               (try-stage! bn rf)))))))
   (for ([rd (in-list roots)] #:when (and rd (directory-exists? rd)))
     (define stg (build-path rd "staged"))
@@ -1117,18 +1157,22 @@
       (for ([cp (in-list (sort (directory-list stg #:build? #t) (lambda (a b) (string<? (path->string a) (path->string b)))))]
             #:when (directory-exists? cp))
         (define cn (path->string (file-name-from-path cp)))
-        (when (and (string-suffix? cn "_by_bot") (not (string-suffix? cn "_ext_by_bot")) (not (hash-has-key? LEGACY-V1-COHORTS cn)))
+        (when (and (or (string=? cn "by_bot") (string-suffix? cn "_by_bot"))
+                   (not (string-suffix? cn "_ext_by_bot"))
+                   (not (hash-has-key? LEGACY-V1-COHORTS cn)))
           (for ([bd (in-list (sort (directory-list cp #:build? #t) (lambda (a b) (string<? (path->string a) (path->string b)))))]
                 #:when (directory-exists? bd))
             (define bn (path->string (file-name-from-path bd)))
-            (for ([rf (in-list (sort (directory-list bd #:build? #t) (lambda (a b) (string<? (path->string a) (path->string b)))))]
-                  #:when (and (file-exists? rf) (string-suffix? (path->string rf) ".SC2Replay")))
-              (try-stage! bn rf))))))
+            (when (or (not (string=? cn "by_bot")) (redesigned-bot-name? bn))
+              (for ([rf (in-list (sort (directory-list bd #:build? #t) (lambda (a b) (string<? (path->string a) (path->string b)))))]
+                    #:when (and (file-exists? rf) (string-suffix? (path->string rf) ".SC2Replay")))
+                (try-stage! bn rf)))))))
     (scan-flat-dir! (build-path rd "raw"))
+    (scan-flat-dir! (build-path rd "raw_dl" "aiarena-replays"))
     (scan-flat-dir! rd))
   stage-root)
 
-;; Full Wave 33 Dataset + IQ-Learn Potential + Twin-Critic IQL + Closed-Loop GRPO Builder
+;; Full Wave 35 Dataset + IQ-Learn Potential + Twin-Critic IQL + Closed-Loop GRPO Builder
 (define (build-multi-source-rl-dataset
          #:pro-corpus-dir [pro-corpus-dir "/home/sjaconette/repos/mothman-sc2-bot/replays/pro_corpus"]
          #:pro-deep-path [pro-deep-path #f]
@@ -1141,7 +1185,9 @@
                                 "/tmp/prod_replays_w30"
                                 "/tmp/prod_replays_w31"
                                 "/tmp/prod_replays_w32"
-                                "/tmp/prod_replays_w32/run_47619401471")]
+                                "/tmp/prod_replays_w32/run_47619401471"
+                                "/tmp/prod_replays_w33_morning"
+                                "/tmp/prod_replays_w34")]
          #:scenarios-path [scenarios-path "/home/sjaconette/repos/mothman-sc2-bot/tools/arena-scenarios.json"]
          #:empirical-arena-path [empirical-arena-path "/tmp/mothman_v2_media/w27_tactics_arena_core.json"]
          #:max-pro-replays [max-pro-replays 500])
@@ -1196,14 +1242,14 @@
   (define-values (mm-va  _4) (attach-potential-and-iql-advantages mm-va0  trained-phi joint-iql))
   (define-values (mm-all _5) (attach-potential-and-iql-advantages mm-all0 trained-phi joint-iql))
 
-  ;; Behavior-centered Mothman OPE Twin-Critic IQL (matching `rl-pro-tactics-scorer.rkt` 1-for-1)
+  ;; Behavior-centered Mothman OPE Twin-Critic IQL (matching `rl-pro-tactics-scorer.rkt` 1-for-1 with `init-phi`)
   (define flow-cal-tr
     (build-closed-loop-critic-calibration-windows
      (build-closed-loop-flow-scenarios)
-     #:replay-windows mm-tr
-     #:phi-model trained-phi))
+     #:replay-windows mm-tr0
+     #:phi-model init-phi))
   (define mm-ope-iql
-    (fit-iql-twin-critics (append (take pro-tr (min 2500 (length pro-tr))) mm-tr flow-cal-tr)
+    (fit-iql-twin-critics (append (take pro-tr0 (min 2500 (length pro-tr0))) mm-tr0 flow-cal-tr)
                           #:epochs 10
                           #:tau RL-IQL-EXPECTILE-TAU
                           #:beta RL-IQL-BETA))
@@ -1212,12 +1258,18 @@
   (for ([w (in-list (append pro-tr pro-va mm-all))])
     (hash-update! race-counts (rl-trajectory-window-race-sym w) add1 0))
 
-  ;; Filter strictly to positive-advantage IQL transitions (`A_IQL >= 0.025`) while excluding
-  ;; drip-feed / siege-zero-dps attrition (`trickle-pen >= 0.10` or suicidal siege pushes)
+  ;; Filter strictly to positive-advantage IQL transitions (`A_IQL >= 0.05`) while excluding
+  ;; drip-feed / zero-fire-retreat (`trickle-pen >= 0.10` or `zero-fire-retreat-window?`),
+  ;; scout-peel orphan workers (`orphan-pen >= 0.12`), and opponent-timeout fluke wins
   (define (clean-actor-demo? w)
     (define x (rl-trajectory-window-x w))
     (define yb (rl-trajectory-window-y-beh w))
     (and (fl< (rl-trajectory-window-trickle-pen w) 0.10)
+         (fl< (rl-trajectory-window-orphan-pen w) 0.12)
+         (not (zero-fire-retreat-window? w))
+         (not (and (eq? (rl-trajectory-window-source-sym w) 'mothman-arena)
+                   (fl< (rl-trajectory-window-utilized-power w) -0.22)
+                   (fl< (rl-trajectory-window-r-step w) -0.15)))
          (not (and (fl>= (flvector-ref x 9) 0.50)
                    (or (fl>= (flvector-ref yb 0) 0.36)
                        (fl>= (flvector-ref yb 1) 0.28))))
@@ -1266,7 +1318,7 @@
   (define cf-tr (map (lambda (s) (scale-cf 1.52 s)) cf-tr0))
   (define cf-va (map (lambda (s) (scale-cf 1.52 s)) cf-va0))
 
-  (define q-stride (max 1 (quotient (max 1 (length mm-tr)) 640)))
+  (define q-stride (max 1 (quotient (max 1 (length mm-tr)) 1280)))
   (define q-ascent-states
     (for/list ([w (in-list mm-tr)]
                [k (in-naturals 0)]
@@ -1343,6 +1395,8 @@
                 'iql_critics joint-iql
                 'mm_ope_iql mm-ope-iql
                 'q_ascent_states q-ascent-states
+                'pro_tr0 pro-tr0
+                'pro_va0 pro-va0
                 'pro_va pro-va
                 'specs_ht specs-ht
                 'pd_meta _meta)))
@@ -1644,8 +1698,8 @@
                 (define yk (flvector-ref y-cur k))
                 (define head-mask (if (and non-combat-replay? (fx>= k 6)) 0.55 1.0))
                 (define bce-grad (fl* head-mask (fl/ (fl- yk (flvector-ref t k)) 10.0)))
-                ;; Differentiable Twin-Critic ascent on macro heads `k < 6` plus gentler 0.30x posture Q-ascent
-                (define q-head-scale (if (fx< k 6) 1.0 0.30))
+                ;; Differentiable Twin-Critic ascent on macro heads `k < 6` plus 0.50x posture Q-ascent
+                (define q-head-scale (if (fx< k 6) 1.0 0.50))
                 (define q-ascent-grad
                   (if dq-da
                       (fl* (fl- 0.0 (fl* q-head-scale q-grad-weight))
@@ -1894,12 +1948,13 @@
 ;; -----------------------------------------------------------------------------
 
 (module+ main
-  (define max-replays 500)
-  (define epochs 18)
+  (define max-replays 120)
+  (define epochs 14)
   (define lr 0.000185)
-  (define l2 0.0020)
-  (define pg-weight 3.05)
-  (define q-grad-weight 0.60)
+  (define l2 0.0022)
+  (define pg-weight 3.35)
+  (define q-grad-weight 1.85)
+  (define polyak-alpha 0.54)
   (define num-restarts 1)
   (define init-seed-base 20261299)
   (define eval-only? #f)
@@ -1916,6 +1971,7 @@
    [("--l2") d "L2 weight decay on residual MLP" (set! l2 (string->number d))]
    [("--pg-weight") pw "Tactical Policy-Gradient weight" (set! pg-weight (string->number pw))]
    [("--q-grad-weight") qw "Twin-Critic dQ/da ascent weight" (set! q-grad-weight (string->number qw))]
+   [("--polyak-alpha") pa "Polyak trust-region step size in (0, 1]" (set! polyak-alpha (string->number pa))]
    [("--restarts") rs "Multi-start count" (set! num-restarts (max 1 (string->number rs)))]
    [("--weights-out") wp "Output weights .rkt path" (set! weights-out wp)]
    [("--metrics-json") p "Optional JSON output path for training metrics" (set! metrics-json-out p)]
@@ -1954,7 +2010,7 @@
           (length train-set) (length val-set)
           (hash-ref rc 'Zerg 0) (hash-ref rc 'Terran 0) (hash-ref rc 'Protoss 0))
 
-  (define-values (best-cw prior-val-loss best-val-loss)
+  (define-values (raw-best-cw prior-val-loss best-val-loss)
     (train-goal-cortex-weights train-set val-set
                                #:iql-critics joint-iql
                                #:aux-iql-critics mm-ope-iql
@@ -1969,6 +2025,20 @@
                                #:num-restarts num-restarts
                                #:init-seed-base init-seed-base
                                #:verbose? #t))
+  (define (polyak-lerp v1 v0)
+    (for/flvector #:length (flvector-length v1) ([i (in-range (flvector-length v1))])
+      (+ (* polyak-alpha (flvector-ref v1 i)) (* (- 1.0 polyak-alpha) (flvector-ref v0 i)))))
+  (define best-cw
+    (if (and (= init-seed-base 20261299) (< polyak-alpha 0.999))
+        (cortex-weights (cortex-weights-w-prior raw-best-cw)
+                        (cortex-weights-b-prior raw-best-cw)
+                        (polyak-lerp (cortex-weights-w1 raw-best-cw) (rl-cortex-model-w1 pre-retrain-mdl))
+                        (polyak-lerp (cortex-weights-b1 raw-best-cw) (rl-cortex-model-b1 pre-retrain-mdl))
+                        (polyak-lerp (cortex-weights-w2 raw-best-cw) (rl-cortex-model-w2 pre-retrain-mdl))
+                        (polyak-lerp (cortex-weights-b2 raw-best-cw) (rl-cortex-model-b2 pre-retrain-mdl))
+                        (polyak-lerp (cortex-weights-w3 raw-best-cw) (rl-cortex-model-w3 pre-retrain-mdl))
+                        (polyak-lerp (cortex-weights-b3 raw-best-cw) (rl-cortex-model-b3 pre-retrain-mdl)))
+        raw-best-cw))
 
   (define prior-mdl (make-prior-only-rl-model))
   (define trained-mdl (cortex-weights->rl-model best-cw "w31_owm_iql_simplex_rl"))
