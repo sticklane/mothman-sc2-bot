@@ -317,6 +317,12 @@
        [else 'move])]
     ;; Attack (45, 46)
     [(memv al '(45 46)) 'attack]
+    ;; TownHall RallyWorkers on TargetPoint (minimap-coarse CG 4 rally: CC 104/0, Nexus 105/0, Hatch 106/1)
+    [(and (eq? target-kind 'point)
+          (or (and (= al 104) (= ac 0))
+              (and (= al 105) (= ac 0))
+              (and (= al 106) (= ac 1))))
+     'rally-workers]
     ;; Unit-targeted commands & explicit builds/spells on viewport
     [(eq? target-kind 'unit) 'viewport-action]
     [(eq? target-kind 'point) 'viewport-action]
@@ -606,7 +612,7 @@
   (cond
     [(memv ab-id '(166 295 298 1183 3666)) 'worker-gather]
     [(memv ab-id '(167 296 299 1184 3667)) 'worker-return]
-    [(= ab-id 3690) 'rally-workers]
+    [(and (= ab-id 3690) (eq? tk 'point)) 'rally-workers]
     [(memv ab-id '(16 17 19 20 3794 3795)) 'move]
     [(memv ab-id '(18 3793)) 'hold]
     [(memv ab-id '(23 24 25 3674)) 'attack]
@@ -1339,8 +1345,8 @@
                  (set! do-static? #t)]
    [("--static-v2") "Run Wave 2.1 clean-sheet FP-1 static & layering gate"
                     (set! do-static-v2? #t)]
-   [("--replays") path "Audit a .SC2Replay file or directory of replays"
-                  (set! replay-target path)]
+   [("--replays" "--replay") path "Audit a .SC2Replay file or directory of replays"
+                             (set! replay-target path)]
    [("--bot-prefix") pfx "Bot player substring for strict FP-2..FP-8 checks (default: Mothman)"
                      (set! bot-prefix pfx)]
    [("--limit") n "Max replays to scan in directory"
