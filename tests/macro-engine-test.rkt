@@ -4418,6 +4418,302 @@
   (check-true (>= (orders-count-for-sym (macro-step-output-orders out-zerg-bleed) 'drone) 3)
               "w30-f8: Losing 9 Drones while home is safe boosts Zerg Drone replacement (>= 3 of 5 Larvae)"))
 
+;; =============================================================================
+;; Suite 15: Wave 32 Upgrade Escrow, Dual Bays, Anti-Capital-Air, W* Floor & Outer Anchors
+;; =============================================================================
+
+(printf "[15/15] Verifying Wave 32 +1->+2->+3 Escrow, Dual Bays, Anti-Tempest Spire/FleetBeacon, W* Floor & Outer Anchors...\n")
+
+;; (b) +1 -> +2 -> +3 upgrade reservation under < 80G combat gas drain + Terran EBay #2 alongside Bio-Tank
+;;     + proactive Armory #1 / TwilightCouncil at >= 55% +1 progress
+(let ()
+  ;; 1) Mature 3-base Zerg under outer defend-rush pressure at 65G (< 80G!) reserves +2 upgrade at T1-core
+  ;;    instead of failing a Zeno avail-gas >= 100 gate and draining gas into Roaches!
+  (define owm-standoff
+    (mk-owm-summary #:frame 11200 #:enemy-race 'Terran #:confirmed-bases 3
+                    #:believed-army-sup 42 #:believed-army-val 3000 #:imminent-sup 28
+                    #:known-units (hasheq 'marine 20 'siege-tank 4 'medivac 2)))
+  (define inp-upg-escrow
+    (mk-step-input #:frame 11200 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 320 #:gas 65 #:supply-used 118 #:supply-cap 148 #:larva-count 6
+                   #:mineral-harvesters 44 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'hatchery 3 'lair 1 'spawning-pool 1 'roach-warren 1
+                                         'baneling-nest 1 'hydralisk-den 1 'lurker-den 1
+                                         'infestation-pit 1 'evolution-chamber 2 'extractor 6)
+                   #:open-slots (hasheq 'worker 44 'townhall-any 4 'larva 6
+                                        'evolution-chamber 2 'evolution-chamber-research 2)
+                   #:units (hasheq 'drone 56 'queen 4 'zergling 8 'roach 12 'hydralisk 10 'ravager 3 'lurker 2)
+                   #:researched-upgrades '(metabolic-boost zerg-missile-weapons-1 zerg-ground-armor-1
+                                           grooved-spines muscular-augments glial-reconstitution
+                                           centrifical-hooks adaptive-talons)
+                   #:owm owm-standoff))
+  (define st-b1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-b1 #t)
+  (define out-upg-escrow (step-macro-engine! st-b1 inp-upg-escrow))
+  (define res-upg-escrow (macro-step-output-reservations out-upg-escrow))
+  (check-true (or (reservations-have-sym? res-upg-escrow 'zerg-missile-weapons-2)
+                  (reservations-have-sym? res-upg-escrow 'zerg-ground-armor-2))
+              "w32-b1: 3+-base Zerg at 65G (< 80G) places T1-core reservation for +2 weapon/armor upgrade")
+  (check-equal? (orders-count-for-sym (macro-step-output-orders out-upg-escrow) 'roach) 0
+                "w32-b2: T1-core +2 upgrade reservation blocks gas-draining Roach commits at 65G")
+
+  ;; 2) Terran Bio-Tank (bio share >= 0.35 alongside Siege Tank + Medivac) builds EngineeringBay #2
+  ;;    AND proactively starts Armory #1 once +1 Infantry reaches >= 55% progress!
+  (define owm-biotank
+    (mk-owm-summary #:frame 8960 #:enemy-race 'Zerg #:confirmed-bases 3
+                    #:believed-army-sup 30 #:believed-army-val 2100 #:imminent-sup 6
+                    #:known-units (hasheq 'zergling 24 'baneling 8 'mutalisk 6)))
+  (define inp-biotank
+    (mk-step-input #:frame 8960 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 680 #:gas 220 #:supply-used 98 #:supply-cap 126
+                   #:mineral-harvesters 40 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'orbital-command 4 'supply-depot 11 'refinery 6
+                                         'barracks 5 'barracks-techlab 2 'barracks-reactor 3
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                         'engineering-bay 1)
+                   #:open-slots (hasheq 'worker 40 'townhall-any 4 'barracks-techlab 2 'barracks-reactor 6
+                                        'factory-techlab 1 'starport-reactor 2)
+                   #:in-progress-etas-sec (hasheq 'terran-infantry-weapons-1 40.0) ; 40s / 114s rem => 65% >= 55%
+                   #:units (hasheq 'scv 52 'marine 18 'marauder 4 'siege-tank 3 'medivac 2)
+                   #:researched-upgrades '(stimpack combat-shield)
+                   #:pending-upgrades '(terran-infantry-weapons-1)
+                   #:owm owm-biotank))
+  (define st-b3 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-b3 #t)
+  (define out-biotank (step-macro-engine! st-b3 inp-biotank))
+  (define ords-biotank (macro-step-output-orders out-biotank))
+  (define res-biotank (macro-step-output-reservations out-biotank))
+  (check-true (or (orders-have-sym? ords-biotank 'engineering-bay)
+                  (reservations-have-sym? res-biotank 'engineering-bay))
+              "w32-b3: Terran Bio-Tank (bio >= 0.35) builds EngineeringBay #2 independently of Factory/Starport")
+  (check-true (or (orders-have-sym? ords-biotank 'armory)
+                  (reservations-have-sym? res-biotank 'armory))
+              "w32-b4: Terran starts Armory #1 proactively once +1 Infantry reaches >= 55% progress")
+
+  ;; 3) Protoss ground army starts TwilightCouncil proactively once +1 Ground reaches >= 55% progress
+  (define inp-p-twilight
+    (mk-step-input #:frame 8960 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 380 #:gas 160 #:supply-used 94 #:supply-cap 124
+                   #:mineral-harvesters 38 #:gas-harvesters 10
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 10 'assimilator 4
+                                         'warp-gate 5 'cybernetics-core 1 'robotics-facility 1 'forge 1)
+                   #:open-slots (hasheq 'worker 38 'townhall-any 3 'warp-gate 5 'robotics-facility 1)
+                   #:in-progress-etas-sec (hasheq 'protoss-ground-weapons-1 45.0)
+                   #:units (hasheq 'probe 48 'stalker 10 'zealot 6 'immortal 2)
+                   #:researched-upgrades '(warp-gate-research)
+                   #:pending-upgrades '(protoss-ground-weapons-1)))
+  (define out-p-twilight (step-macro-engine! (make-macro-engine-state) inp-p-twilight))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-p-twilight) 'twilight-council)
+                  (reservations-have-sym? (macro-step-output-reservations out-p-twilight) 'twilight-council))
+              "w32-b5: Protoss starts TwilightCouncil proactively once +1 Ground reaches >= 55% progress"))
+
+;; (c) Anti-Tempest / Capital-Air Step 4 gas reservation (even when HydraliskDen / Stalkers exist!)
+;;     & strict <= 1 singleton tech building cap + <= 2 * active_bases geyser cap
+(let ()
+  ;; 1) Zerg with ready HydraliskDen + 8 Hydralisks facing 3 Tempests (armored air >= 800) at 110G (< 200G Spire):
+  ;;    ready-gas-aa? MUST NOT treat ground Hydralisks as sufficient; reserves Spire at T1-core!
+  (define owm-tempest
+    (mk-owm-summary #:frame 11500 #:enemy-race 'Protoss #:confirmed-bases 3 #:req-aa? #t
+                    #:believed-army-sup 36 #:believed-army-val 2600 #:imminent-sup 24
+                    #:known-bldgs (hasheq 'stargate 2 'fleet-beacon 1 'photon-cannon 3)
+                    #:known-units (hasheq 'tempest 3 'void-ray 2 'stalker 3)))
+  (define inp-z-vs-tempest
+    (mk-step-input #:frame 11500 #:race 'Zerg #:enemy-race 'Protoss
+                   #:minerals 340 #:gas 110 #:supply-used 116 #:supply-cap 148 #:larva-count 6
+                   #:mineral-harvesters 40 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'roach-warren 1
+                                         'hydralisk-den 1 'evolution-chamber 1 'extractor 6)
+                   #:total-bldgs (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'roach-warren 1
+                                         'hydralisk-den 1 'evolution-chamber 1 'extractor 6)
+                   #:open-slots (hasheq 'worker 40 'townhall-any 3 'larva 6)
+                   #:units (hasheq 'drone 52 'queen 4 'hydralisk 8 'roach 8)
+                   #:researched-upgrades '(metabolic-boost grooved-spines muscular-augments)
+                   #:owm owm-tempest))
+  (define out-z-tempest (step-macro-engine! (make-macro-engine-state) inp-z-vs-tempest))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-z-tempest) 'spire)
+                  (reservations-have-sym? (macro-step-output-reservations out-z-tempest) 'spire))
+              "w32-c1: Zerg vs 3 Tempests reserves/builds Spire even when HydraliskDen + 8 Hydras are ready")
+  (check-equal? (orders-count-for-sym (macro-step-output-orders out-z-tempest) 'spawning-pool) 0
+                "w32-c2: Singleton SpawningPool cap (<= 1) never queues duplicate SpawningPool")
+  (check-equal? (orders-count-for-sym (macro-step-output-orders out-z-tempest) 'extractor) 0
+                "w32-c3: Geyser cap (<= 2 * active_bases = 6 on 3 bases) never builds 7th Extractor")
+
+  ;; 2) Protoss with Stalkers + 1 Stargate facing 3 Tempests + 2 Carriers reserves/builds FleetBeacon
+  ;;    and never duplicates pending CyberneticsCore / FleetBeacon!
+  (define inp-p-vs-tempest
+    (mk-step-input #:frame 11500 #:race 'Protoss #:enemy-race 'Protoss
+                   #:minerals 360 #:gas 140 #:supply-used 112 #:supply-cap 144
+                   #:mineral-harvesters 38 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 10 'assimilator 6
+                                         'warp-gate 4 'cybernetics-core 1 'stargate 1)
+                   #:total-bldgs (hasheq 'nexus 3 'pylon 10 'assimilator 6
+                                         'warp-gate 4 'cybernetics-core 1 'stargate 1)
+                   #:open-slots (hasheq 'worker 38 'townhall-any 3 'warp-gate 4 'stargate 1)
+                   #:units (hasheq 'probe 50 'stalker 10 'void-ray 1)
+                   #:researched-upgrades '(warp-gate-research)
+                   #:owm owm-tempest))
+  (define out-p-tempest (step-macro-engine! (make-macro-engine-state) inp-p-vs-tempest))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-p-tempest) 'fleet-beacon)
+                  (reservations-have-sym? (macro-step-output-reservations out-p-tempest) 'fleet-beacon)
+                  (orders-have-sym? (macro-step-output-orders out-p-tempest) 'stargate)
+                  (reservations-have-sym? (macro-step-output-reservations out-p-tempest) 'stargate))
+              "w32-c4: Protoss vs capital air reserves/builds FleetBeacon or Stargate despite 10 Stalkers")
+  (check-equal? (orders-count-for-sym (macro-step-output-orders out-p-tempest) 'cybernetics-core) 0
+                "w32-c5: Singleton CyberneticsCore cap (<= 1) never queues duplicate CyberneticsCore"))
+
+;; (d) W* 3+-base floor under defend-rush (never collapses to 16..22 on 3-4 bases or 55 on 8 bases!)
+(let ()
+  (define owm-heavy-rush
+    (mk-owm-summary #:frame 9500 #:enemy-race 'Zerg #:confirmed-bases 2 #:stopped-expanding? #t
+                    #:believed-army-sup 46 #:believed-army-val 3200 #:imminent-sup 38
+                    #:known-units (hasheq 'queen 12 'roach 10 'ravager 4)))
+  (define fp-3b-rush
+    (build-frame-perception
+     9500
+     (list (mk-fp-unit 101 'stalker 68.0 34.0) (mk-fp-unit 102 'immortal 67.0 34.0))
+     (list (mk-fp-unit 201 'nexus 32.0 32.0)
+           (mk-fp-unit 202 'nexus 52.0 32.0)
+           (mk-fp-unit 203 'nexus 72.0 32.0))
+     (list (mk-fp-unit 901 'queen 94.0 36.0) (mk-fp-unit 902 'roach 95.0 36.0))
+     '()
+     #:minerals 300 #:vespene 150 #:supply-used 56 #:supply-cap 86 #:race 'Protoss))
+  (define inp-3b-rush
+    (mk-step-input #:frame 9500 #:race 'Protoss #:enemy-race 'Zerg
+                   #:minerals 300 #:gas 150 #:supply-used 56 #:supply-cap 86
+                   #:mineral-harvesters 18 #:gas-harvesters 4
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 7 'assimilator 4
+                                         'warp-gate 4 'cybernetics-core 1 'robotics-facility 1)
+                   #:open-slots (hasheq 'worker 18 'townhall-any 3 'warp-gate 4 'robotics-facility 1)
+                   #:units (hasheq 'probe 22 'stalker 8 'immortal 2)
+                   #:researched-upgrades '(warp-gate-research)
+                   #:perception fp-3b-rush
+                   #:owm owm-heavy-rush))
+  (define out-3b-rush (step-macro-engine! (make-macro-engine-state) inp-3b-rush))
+  (check-equal? (macro-step-output-posture out-3b-rush) 'defend-rush
+                "w32-d1: 3-base Protoss under heavy imminent push enters defend-rush")
+  (check-true (>= (macro-step-output-worker-target out-3b-rush) 48)
+              (format "w32-d2: 3-base defend-rush W* stays >= 48 (got ~a, never collapses to 16..22)"
+                      (macro-step-output-worker-target out-3b-rush)))
+
+  ;; 8-base Terran at 600s scales W* to 66 instead of plateauing at 55!
+  (define inp-8b-terr
+    (mk-step-input #:frame 13440 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 3800 #:gas 600 #:supply-used 130 #:supply-cap 170
+                   #:mineral-harvesters 43 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'orbital-command 5 'planetary-fortress 3 'supply-depot 16
+                                         'refinery 8 'barracks 8 'factory 2 'starport 2)
+                   #:open-slots (hasheq 'worker 43 'townhall-any 8 'barracks 8)
+                   #:units (hasheq 'scv 55 'marine 30 'marauder 10 'siege-tank 4 'medivac 4)
+                   #:researched-upgrades '(stimpack combat-shield)))
+  (define out-8b-terr (step-macro-engine! (make-macro-engine-state) inp-8b-terr))
+  (check-true (>= (macro-step-output-worker-target out-8b-terr) 64)
+              (format "w32-d3: 8-base Terran at 600s lifts W* >= 64 (got ~a, never stuck at 55)"
+                      (macro-step-output-worker-target out-8b-terr)))
+  (check-true (orders-have-sym? (macro-step-output-orders out-8b-terr) 'barracks)
+              "w32-d4: 8-Barracks Terran floating 3800M scales Barracks > 8 via bank amortization"))
+
+;; (e) >= 480s outer-base static anchor hint-xy across Terran, Protoss & Zerg
+;;     + anti-Reaper / anti-Queen counter checks
+(let ()
+  (define fourth-xy (cons 96.0 44.0))
+  ;; 1) Terran at 500s on 4 bases (bare 4th CC at (96.0, 44.0)) morphs PF + builds MissileTurret with hint-xy = (96.0 . 44.0)
+  (define fp-t-outer
+    (build-frame-perception
+     11200
+     (list (mk-fp-unit 11 'marine 60.0 40.0))
+     (list (mk-fp-unit 21 'orbital-command 32.0 32.0)
+           (mk-fp-unit 22 'orbital-command 52.0 32.0)
+           (mk-fp-unit 23 'orbital-command 72.0 32.0)
+           (mk-fp-unit 24 'command-center 96.0 44.0)
+           (mk-fp-unit 25 'engineering-bay 36.0 36.0))
+     '() '()
+     #:minerals 950 #:vespene 300 #:supply-used 128 #:supply-cap 158 #:race 'Terran))
+  (define inp-t-outer
+    (mk-step-input #:frame 11200 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 950 #:gas 300 #:supply-used 128 #:supply-cap 158
+                   #:mineral-harvesters 54 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'orbital-command 3 'command-center 1 'supply-depot 15
+                                         'refinery 8 'barracks 6 'barracks-reactor 4 'barracks-techlab 2
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                         'engineering-bay 2 'armory 1)
+                   #:open-slots (hasheq 'worker 54 'townhall-any 4 'townhall-bare 1)
+                   #:units (hasheq 'scv 66 'marine 30 'siege-tank 4 'medivac 4)
+                   #:researched-upgrades '(stimpack combat-shield terran-infantry-weapons-1 terran-infantry-armor-1)
+                   #:perception fp-t-outer
+                   #:anchors-xy (hasheq 'main (cons 32.0 32.0)
+                                        'natural (cons 52.0 32.0)
+                                        'third (cons 72.0 32.0)
+                                        'fourth fourth-xy)))
+  (define st-e1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-e1 #t)
+  (define out-t-outer (step-macro-engine! st-e1 inp-t-outer))
+  (define pf-or-turret-outer
+    (findf (lambda (o)
+             (and (memq (macro-order-sym o) '(planetary-fortress missile-turret bunker))
+                  (equal? (macro-order-hint-xy o) fourth-xy)))
+           (macro-step-output-orders out-t-outer)))
+  (check-true (and pf-or-turret-outer #t)
+              "w32-e1: Terran >= 480s 4th base emits Bunker/MissileTurret order with hint-xy = 4th CC coords")
+
+  ;; 2) Zerg at 500s on 4 bases emits SpineCrawler / SporeCrawler with hint-xy = 4th Hatchery coords
+  (define fp-z-outer
+    (build-frame-perception
+     11200
+     (list (mk-fp-unit 31 'roach 60.0 40.0))
+     (list (mk-fp-unit 41 'lair 32.0 32.0)
+           (mk-fp-unit 42 'hatchery 52.0 32.0)
+           (mk-fp-unit 43 'hatchery 72.0 32.0)
+           (mk-fp-unit 44 'hatchery 96.0 44.0)
+           (mk-fp-unit 45 'spawning-pool 36.0 36.0))
+     '() '()
+     #:minerals 950 #:vespene 300 #:supply-used 128 #:supply-cap 158 #:race 'Zerg))
+  (define inp-z-outer
+    (mk-step-input #:frame 11200 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 950 #:gas 300 #:supply-used 128 #:supply-cap 158 #:larva-count 2
+                   #:mineral-harvesters 54 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'hatchery 4 'lair 1 'spawning-pool 1 'roach-warren 1
+                                         'baneling-nest 1 'hydralisk-den 1 'lurker-den 1
+                                         'infestation-pit 1 'evolution-chamber 2 'extractor 8)
+                   #:open-slots (hasheq 'worker 54 'townhall-any 5 'larva 2)
+                   #:units (hasheq 'drone 66 'queen 6 'zergling 8 'roach 15 'hydralisk 10)
+                   #:researched-upgrades '(metabolic-boost zerg-missile-weapons-1 zerg-ground-armor-1
+                                           grooved-spines muscular-augments glial-reconstitution
+                                           centrifical-hooks adaptive-talons)
+                   #:perception fp-z-outer
+                   #:anchors-xy (hasheq 'main (cons 32.0 32.0)
+                                        'natural (cons 52.0 32.0)
+                                        'third (cons 72.0 32.0)
+                                        'fourth fourth-xy)))
+  (define st-e2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-e2 #t)
+  (define out-z-outer (step-macro-engine! st-e2 inp-z-outer))
+  (define crawler-outer
+    (findf (lambda (o)
+             (and (memq (macro-order-sym o) '(spine-crawler spore-crawler))
+                  (equal? (macro-order-hint-xy o) fourth-xy)))
+           (macro-step-output-orders out-z-outer)))
+  (check-true (and crawler-outer #t)
+              "w32-e2: Zerg >= 480s 4th base emits SpineCrawler/SporeCrawler order with hint-xy = 4th Hatch coords")
+
+  ;; 3) Counter-scoring: Stalker outscores Zealot+Sentry vs Reaper rush, and Immortal/Ghost/Lurker outscore Zealot/Zergling vs mass Queen!
+  (define reaper-dist (hasheq 'reaper 8.0))
+  (define p-reaper-sc
+    (score-candidate-combat-units
+     (mk-step-input #:frame 3800 #:race 'Protoss #:enemy-race 'Terran
+                    #:ready-bldgs (hasheq 'nexus 2 'gateway 2 'cybernetics-core 1))
+     reaper-dist #:m-rate-sec 22.0 #:g-rate-sec 5.0))
+  (check-true (and (> (hash-ref p-reaper-sc 'stalker -999.0) (hash-ref p-reaper-sc 'zealot -999.0))
+                   (> (hash-ref p-reaper-sc 'stalker -999.0) (hash-ref p-reaper-sc 'sentry -999.0)))
+              "w32-e3: Protoss Stalker strictly outscores unupgraded Zealot and Sentry vs mass Reapers")
+  (define queen-dist (hasheq 'queen 14.0 'zergling 8.0))
+  (define p-queen-sc
+    (score-candidate-combat-units
+     (mk-step-input #:frame 9000 #:race 'Protoss #:enemy-race 'Zerg
+                    #:ready-bldgs (hasheq 'nexus 3 'warp-gate 5 'cybernetics-core 1 'robotics-facility 2 'robotics-bay 1))
+     queen-dist #:m-rate-sec 36.0 #:g-rate-sec 9.0))
+  (check-true (> (hash-ref p-queen-sc 'immortal -999.0) (hash-ref p-queen-sc 'zealot -999.0))
+              "w32-e4: Protoss Immortal outscores Zealot vs mass Transfuse Queens"))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))

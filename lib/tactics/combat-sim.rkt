@@ -899,10 +899,19 @@
              (not (sim-bucket-flying? bj))
              (fl>= (fl- (sim-bucket-cz bj) (sim-bucket-cz bi)) SIM-HIGH-GROUND-DELTA-Z)
              (not ally-uphill-vision?)))
+      (define cliff-reaper-deny-melee?
+        (and (not bi-air?)
+             (fl<= (sim-unit-profile-gnd-range pi) 1.5) ; physics: <= 1.5t ground melee weapon range
+             (eq? (sim-unit-profile-sym pj) 'reaper)
+             (fl>= (flabs (fl- (sim-bucket-cz bj) (sim-bucket-cz bi))) 1.4))) ; physics: >= 1.4z SC2 cliff step
       (unless (or uphill-blocked? (sim-bucket-undetected? bj))
         (define-values (ud urng)
           (bucket-single-unit-dps pi pj a-wlvl e-alvl e-gs? a-upgs))
-        (flvector-set! ae-dps idx ud)
+        (define eff-ud
+          (if cliff-reaper-deny-melee?
+              (fl* 0.08 ud) ; physics: cliff-jumping Reaper denies melee contact across >= 1.4z cliff
+              ud))
+        (flvector-set! ae-dps idx eff-ud)
         (flvector-set! ae-rng idx urng))
 
       (unless bi-undet?

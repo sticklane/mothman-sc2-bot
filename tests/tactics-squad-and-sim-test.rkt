@@ -2339,6 +2339,201 @@
               (format "Rolling 60s circuit-breaker halts forward commit into retreat/stage (got ~a)"
                       (squad-view-state main-bleed))))
 
+(test-case "Wave 32 (1): Hazard splits on (hx, hy) (>=8 2-wing, 4..7 1-batch, 18f debounce, Liberator zone & friendly Cloud) + post-admission spell claims"
+  ;; 1. Liberator zone hazard + friendly Blinding Cloud / Guardian Shield ignored
+  (define marines-8
+    (for/list ([i (in-range 8)])
+      (mk-unit (+ 41000 i) 'marine 80.0 (+ 78.2 (* 0.5 i)))))
+  (define zealots-e (list (mk-unit 41901 'zealot 86.0 80.0)))
+  (define fp-hz (build-frame-perception 600 marines-8 '() zealots-e '() #:race 'Terran))
+  (define eff-friendly
+    (list (hasheq 'type 'blinding-cloud 'x 80.0 'y 80.0 'friendly? #t)
+          (hasheq 'type 'guardian-shield 'x 80.0 'y 80.0 'alliance 1)
+          (hasheq 'type 'liberator-defender-zone 'x 81.0 'y 80.0 'alliance 4)))
+  (define eng-hz (make-tactics-engine-state))
+  (define bud-hz (make-default-fairplay-tactical-budget
+                  #:frame 600 #:cam-x 81.0 #:cam-y 80.0 #:camera-fixated? #t
+                  #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+  ;; Hostile Psi Storm at (80.5, 80.0): 8 Marines split into 2 wings of 4 each anchored on (hx, hy)
+  (define res-8
+    (step-tactics-engine! eng-hz fp-hz #f #f bud-hz #f
+                          #:effects (list (hasheq 'type 'psi-storm 'x 80.5 'y 80.0 'radius 2.0 'alliance 4))))
+  (define mv-8
+    (filter (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move))
+            (tactics-step-result-command-batches res-8)))
+  (check-equal? (length mv-8) 2 "8 affected Marines split into 2 wings of >=4")
+  (check-true (andmap (lambda (b) (>= (length (tactical-command-batch-unit-tags b)) 4)) mv-8))
+  ;; T+4 (frame 604 < 618): 18f debounce prevents re-collapsing active split!
+  (define fp-hz-604 (build-frame-perception 604 marines-8 '() zealots-e '() #:race 'Terran))
+  (define bud-hz-604 (struct-copy fairplay-tactical-budget bud-hz [frame 604]))
+  (define res-604
+    (step-tactics-engine! eng-hz fp-hz-604 #f #f bud-hz-604 #f
+                          #:effects (list (hasheq 'type 'psi-storm 'x 80.5 'y 80.0 'radius 2.0 'alliance 4))))
+  (check-equal? (length (tactics-step-result-command-batches res-604)) 0
+                "18f hazard debounce suppresses T+4 split re-collapse")
+  ;; 6 Marines in hostile Liberator zone (friendly Cloud ignored): emits 1 cohesive lateral step batch
+  (define eng-hz6 (make-tactics-engine-state))
+  (define fp-hz6 (build-frame-perception 700 (take marines-8 6) '() zealots-e '() #:race 'Terran))
+  (define bud-hz6 (struct-copy fairplay-tactical-budget bud-hz [frame 700]))
+  (define res-6 (step-tactics-engine! eng-hz6 fp-hz6 #f #f bud-hz6 #f #:effects eff-friendly))
+  (define mv-6
+    (filter (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move))
+            (tactics-step-result-command-batches res-6)))
+  (check-equal? (length mv-6) 1 "6 Marines in Liberator zone emit 1 cohesive lateral escape batch")
+
+  ;; 2. Post-admission spell claim commit: max-batches=1 with 2 Ghosts only locks admitted Ghost!
+  (define ab-st (make-squad-ability-state))
+  (define ghosts-2 (list (mk-unit 42001 'ghost 76.0 79.0 #:energy 100.0)
+                         (mk-unit 42002 'ghost 76.0 81.0 #:energy 100.0)))
+  (define ravs-2 (list (mk-unit 42901 'ravager 83.0 79.0)
+                       (mk-unit 42902 'ravager 83.0 81.0)))
+  (define fp-gh (build-frame-perception 800 ghosts-2 '() ravs-2 '() #:race 'Terran))
+  (define sv-gh (squad-view 'main-army 'commit '(42001 42002) #f 76.0 80.0 4.0 #f))
+  (define bud-gh (make-default-fairplay-tactical-budget
+                  #:frame 800 #:cam-x 79.5 #:cam-y 80.0 #:camera-fixated? #t #:max-onscreen-batches 1))
+  (define-values (gb1 _) (step-squad-abilities! ab-st fp-gh sv-gh bud-gh (make-order-ledger) #:max-batches 1))
+  (check-equal? (length gb1) 1)
+  (define admitted-gid (car (tactical-command-batch-unit-tags (car gb1))))
+  (define other-gid (if (= admitted-gid 42001) 42002 42001))
+  (check-false (snipe-channel-locked? (squad-ability-state-claims ab-st) other-gid 800)
+               "Un-admitted Ghost must NOT be locked into phantom 34f Snipe channel"))
+
+(test-case "Wave 32 (2): Siege Tank <= 12.6t deadzone gate + 72f fractional leapfrog unsiege & step-forward + Lurker 7.8t/9.8t Seismic Spines"
+  ;; 1. Unsieged Tank at 14.2t (> 12.6t) holds mobile; Tank at 11.8t (<= 12.6t) sieges!
+  (define st-t1 (make-squad-ability-state))
+  (define tank-oor (list (mk-unit 43001 'siege-tank 70.0 80.0)))
+  (define roach-14 (list (mk-unit 43901 'roach 84.2 80.0)))
+  (define fp-oor (build-frame-perception 900 tank-oor '() roach-14 '() #:race 'Terran))
+  (define bud-t (make-default-fairplay-tactical-budget
+                 #:frame 900 #:cam-x 77.0 #:cam-y 80.0 #:camera-fixated? #t #:max-onscreen-batches 3))
+  (define-values (tb-oor _ign1)
+    (step-squad-abilities! st-t1 fp-oor (squad-view 'main-army 'commit '(43001) #f 70.0 80.0 3.0 #f)
+                           bud-t (make-order-ledger)))
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'siege-mode)) tb-oor)
+               "Tank at 14.2t (> 12.6t) must NOT siege in deadzone")
+  (define tank-in (list (mk-unit 43001 'siege-tank 72.4 80.0)))
+  (define fp-in (build-frame-perception 910 tank-in '() roach-14 '() #:race 'Terran))
+  (define-values (tb-in _ign2)
+    (step-squad-abilities! st-t1 fp-in (squad-view 'main-army 'commit '(43001) #f 72.4 80.0 3.0 #f)
+                           (struct-copy fairplay-tactical-budget bud-t [frame 910]) (make-order-ledger)))
+  (check-true (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'siege-mode)) tb-in)
+              "Tank at 11.8t (<= 12.6t) sieges cleanly")
+
+  ;; 2. 4 Sieged Tanks (3 front <= 13.0t, 1 rear at 15.2t): after 72f OOR dwell, rear 1 (25%) unsieges and steps forward!
+  (define st-lf (make-squad-ability-state))
+  (define tanks-4
+    (list (mk-unit 43101 'siege-tank-sieged 69.0 80.0)
+          (mk-unit 43102 'siege-tank-sieged 72.0 79.0)
+          (mk-unit 43103 'siege-tank-sieged 72.5 80.0)
+          (mk-unit 43104 'siege-tank-sieged 73.0 81.0)))
+  (define sv-lf (squad-view 'main-army 'commit '(43101 43102 43103 43104) #f 72.0 80.0 12.0 #f))
+  ;; Frame 1000: records tank-oor-since for 43101 (< 72f -> 0 unsiege)
+  (define-values (lfb-0 _ign3)
+    (step-squad-abilities! st-lf (build-frame-perception 1000 tanks-4 '() roach-14 '() #:race 'Terran)
+                           sv-lf (struct-copy fairplay-tactical-budget bud-t [frame 1000]) (make-order-ledger)))
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) lfb-0))
+  ;; Frame 1074 (+74f >= 72f): ONLY rear Tank 43101 unsieges while 3 front Tanks stay sieged!
+  (define-values (lfb-74 _ign4)
+    (step-squad-abilities! st-lf (build-frame-perception 1074 tanks-4 '() roach-14 '() #:race 'Terran)
+                           sv-lf (struct-copy fairplay-tactical-budget bud-t [frame 1074]) (make-order-ledger)))
+  (define uns-b (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) lfb-74))
+  (check-not-false uns-b)
+  (check-equal? (tactical-command-batch-unit-tags uns-b) '(43101))
+  ;; Frame 1084: now mobile 43101 emits step-forward batch-move while 3 front Tanks remain sieged!
+  (define tanks-4-mob (cons (mk-unit 43101 'siege-tank 69.0 80.0) (cdr tanks-4)))
+  (define-values (lfb-step _ign5)
+    (step-squad-abilities! st-lf (build-frame-perception 1084 tanks-4-mob '() roach-14 '() #:race 'Terran)
+                           sv-lf (struct-copy fairplay-tactical-budget bud-t [frame 1084]) (make-order-ledger)))
+  (define step-b (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) lfb-step))
+  (check-not-false step-b "Unsieged rear Tank emits leapfrog step-forward batch-move")
+  (check-equal? (tactical-command-batch-unit-tags step-b) '(43101))
+  (check-true (> (tactical-command-batch-target-x step-b) 72.5))
+
+  ;; 3. Lurker at 8.8t gated on seismic-spines (7.8t base vs 9.8t upgraded)
+  (define st-lk (make-squad-ability-state))
+  (define lurk-88 (list (mk-unit 43201 'lurker 75.4 80.0)))
+  (define sv-lk (squad-view 'main-army 'commit '(43201) #f 75.4 80.0 3.0 #f))
+  (define-values (lkb-no _ign6)
+    (step-squad-abilities! st-lk (build-frame-perception 1100 lurk-88 '() roach-14 '() #:race 'Zerg)
+                           sv-lk (struct-copy fairplay-tactical-budget bud-t [frame 1100]) (make-order-ledger)))
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'lurker-burrow)) lkb-no))
+  (define-values (lkb-up _ign7)
+    (step-squad-abilities! st-lk (build-frame-perception 1110 lurk-88 '() roach-14 '() #:race 'Zerg)
+                           sv-lk (struct-copy fairplay-tactical-budget bud-t [frame 1110]) (make-order-ledger)
+                           #:ally-upgrades '(seismic-spines)))
+  (check-true (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'lurker-burrow)) lkb-up)))
+
+(test-case "Wave 32 (3-5): Disruptor 733 steering, Viking vs BC 8.5..9.0t kiting, unloaded Medivac tether, & melee anti-cliff-Reaper hold"
+  ;; 1. Friendly disruptor-phased (733) steered toward enemy clump in Pass D
+  (define st-dp (make-squad-ability-state))
+  (define dis-allies (list (mk-unit 44001 'disruptor 74.0 80.0)
+                           (mk-unit 44002 'disruptor-phased 79.0 80.0)))
+  (define dis-enemies (for/list ([i (in-range 4)]) (mk-unit (+ 44901 i) 'marauder 83.5 (+ 79.5 (* 0.4 i)))))
+  (define fp-dp (build-frame-perception 1200 dis-allies '() dis-enemies '() #:race 'Protoss))
+  (define bud-dp (make-default-fairplay-tactical-budget
+                  #:frame 1200 #:cam-x 79.0 #:cam-y 80.0 #:camera-fixated? #t #:max-onscreen-batches 3))
+  (define-values (dp-batches _)
+    (step-squad-abilities! st-dp fp-dp (squad-view 'main-army 'commit '(44001) #f 74.0 80.0 3.0 #f)
+                           bud-dp (make-order-ledger) #:max-batches 2))
+  (define nova-steer
+    (findf (lambda (b)
+             (and (eq? (tactical-command-batch-kind b) 'batch-move)
+                  (equal? (tactical-command-batch-unit-tags b) '(44002))))
+           dp-batches))
+  (check-not-false nova-steer "Friendly disruptor-phased (733) receives homing batch-move in Pass D")
+  (check-true (> (tactical-command-batch-target-x nova-steer) 81.0))
+
+  ;; 2. Vikings on cooldown at 8.8t vs Battlecruisers kite BACKWARD (x < 78.0) instead of diving to 7.0t!
+  (define eng-vk (make-tactics-engine-state))
+  (define vikings-6
+    (for/list ([i (in-range 6)])
+      (mk-unit (+ 45001 i) 'viking 78.0 (+ 78.5 (* 0.5 i)) #:cd 12.0 #:z 10.0)))
+  (define bcs-2 (list (mk-unit 45901 'battlecruiser 86.8 79.5 #:z 10.0)
+                      (mk-unit 45902 'battlecruiser 86.8 80.5 #:z 10.0)))
+  (define fp-vk (build-frame-perception 1300 vikings-6 '() bcs-2 '() #:race 'Terran))
+  (define bud-vk (make-default-fairplay-tactical-budget
+                  #:frame 1300 #:cam-x 81.0 #:cam-y 80.0 #:camera-fixated? #t
+                  #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+  (define res-vk (step-tactics-engine! eng-vk fp-vk #f #f bud-vk #f))
+  (define vk-mv (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move))
+                       (tactics-step-result-command-batches res-vk)))
+  (check-not-false vk-mv "Cooling Vikings at 8.8t kite Battlecruisers backward")
+  (check-true (< (tactical-command-batch-target-x vk-mv) 77.5)
+              (format "Expected Viking kite x < 77.5 (got ~a)" (tactical-command-batch-target-x vk-mv)))
+
+  ;; 3. Unloaded Medivac tethers behind bio instead of A-moving ahead; un-upgraded Raven skips Matrix
+  (define eng-med (make-tactics-engine-state))
+  (define bio-med
+    (cons (mk-unit 46099 'medivac 81.0 80.0 #:energy 5.0 #:cargo 0 #:z 10.0)
+          (for/list ([i (in-range 6)]) (mk-unit (+ 46001 i) 'marine 79.0 (+ 78.5 (* 0.5 i))))))
+  (define fp-med (build-frame-perception 1400 bio-med '() (list (mk-unit 46901 'roach 84.5 80.0)) '() #:race 'Terran))
+  (define res-med (step-tactics-engine! eng-med fp-med #f #f (struct-copy fairplay-tactical-budget bud-vk [frame 1400]) #f))
+  (define med-mv
+    (findf (lambda (b)
+             (and (eq? (tactical-command-batch-kind b) 'batch-move)
+                  (memv 46099 (tactical-command-batch-unit-tags b))))
+           (tactics-step-result-command-batches res-med)))
+  (check-not-false med-mv "Unloaded Medivac receives rear bio tether batch-move")
+  (check-true (< (tactical-command-batch-target-x med-mv) 77.0))
+
+  ;; 4. Melee anti-cliff-Reaper hold (#381 #16): 8 Zerglings (z=8.0) vs 3 cliff Reapers (z=10.0) hold perimeter (0 attack!)
+  (define eng-rp (make-tactics-engine-state))
+  (define lings-8 (for/list ([i (in-range 8)]) (mk-unit (+ 47001 i) 'zergling 40.0 (+ 32.0 (* 0.4 i)) #:z 8.0)))
+  (define hatch-1 (list (mk-bldg 47000 'hatchery 34.0 32.0)))
+  (define cliff-reapers
+    (list (mk-unit 47901 'reaper 45.0 32.0 #:z 10.0)
+          (mk-unit 47902 'reaper 45.5 32.5 #:z 10.0)
+          (mk-unit 47903 'reaper 45.5 31.5 #:z 10.0)))
+  (define fp-rp (build-frame-perception 1500 lings-8 hatch-1 cliff-reapers '() #:race 'Zerg))
+  (define bud-rp (make-default-fairplay-tactical-budget
+                  #:frame 1500 #:cam-x 40.0 #:cam-y 32.0 #:camera-fixated? #t
+                  #:focused-squad-id 'home-defense #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+  (define res-rp (step-tactics-engine! eng-rp fp-rp #f #f bud-rp #f))
+  (define rp-batches (tactics-step-result-command-batches res-rp))
+  (check-false (ormap (lambda (b) (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-attack-unit))) rp-batches)
+               "Melee Zerglings must NOT chase cliff-perched Reapers across z-cliff without ranged support")
+  (check-true (ormap (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) rp-batches)))
+
 ))
 
 (define failures (run-tests tactics-wave21-suite))

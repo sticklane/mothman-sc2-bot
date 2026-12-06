@@ -50,9 +50,9 @@
 (define OVERDUE-UNBOUND-SYNC-WAIT-LOOPS 56) ; pro-data: 2.5s (56f) max wait before camera flicks to bind newly ready off-screen structure
 (define OVERDUE-WARP-WAIT-LOOPS 60) ; pro-data: ~2.7s max off-screen Protoss Warp-In wait before Pylon glance
 (define OVERDUE-MACRO-WAIT-LOOPS 80) ; pro-data: ~3.6s max off-screen macro/saturation wait before home glance
-(define OVERDUE-MACRO-GLANCE-DWELL-LOOPS 18) ; pro-data: 0.80s brief human macro/saturation glance dwell
+(define OVERDUE-MACRO-GLANCE-DWELL-LOOPS 16) ; pro-data: 0.71s (>= 16f FP-7 floor) brief human macro/saturation glance dwell
 (define OVERDUE-MACRO-GLANCE-CD-LOOPS 80) ; governor-param: ~3.6s min interval between routine macro glances
-(define OVERDUE-MACRO-MAX-SPM 36.0) ; governor-param: require <= 36.0 rolling SPM headroom for macro glance
+(define OVERDUE-MACRO-MAX-SPM 40.0) ; governor-param: require <= 40.0 rolling SPM headroom for macro glance
 (define OVERDUE-MACRO-SALIENCE-FLOOR 1.08) ; governor-param: beats on-screen P0/P1 distant army + 0.08 hysteresis
 (define HOME-DEFENSE-ACTIVE-SALIENCE 0.75) ; governor-param: active on-screen home-defense salience floor
 (define HOME-DEFENSE-GLANCE-ALLOW-LOOPS 48) ; pro-data: 2.14s active home-defense dwell before brief Warp/Build glance
@@ -85,7 +85,8 @@
 (define (home-macro-or-base-region? reg)
   (and (symbol? reg)
        (or (memq reg '(base-warp base-expand base-build base-build-gas remote-build
-                       base-macro cg-macro-prod unbound-macro-sync))
+                       base-macro cg-macro-prod unbound-macro-sync
+                       unit-morph-glance creep-front))
            (base-macro-region? reg)
            (let ([s (symbol->string reg)])
              (and (>= (string-length s) 5) ; governor-param: "base-" region prefix length
@@ -96,7 +97,7 @@
 
 (define (emergency-combat-glance-region? reg)
   (or (urgent-infra-or-warp-region? reg)
-      (eq? reg 'unbound-macro-sync)
+      (memq reg '(unbound-macro-sync unit-morph-glance))
       (base-macro-region? reg)
       (eq? reg 'perimeter-watch)))
 
@@ -284,7 +285,7 @@
 
 ;; Deduplicate bids by region-id, keeping the highest-salience bid per region
 ;; and promoting overdue home-base macro/warp/saturation/tour bids when
-;; rolling SPM <= 36.0 (allowing base-warp/expand/build glances during extended
+;; rolling SPM <= 40.0 (allowing base-warp/expand/build glances during extended
 ;; home-defense once home-defense has dwelt >= 48 loops).
 (define (coalesce-camera-bids sched bids frame spm-now)
   (define by-reg (make-hasheq))
@@ -374,7 +375,7 @@
     (define req-wait-loops
       (cond
         [(memq reg '(base-build base-build-gas remote-build)) OVERDUE-BUILD-WAIT-LOOPS]
-        [(eq? reg 'unbound-macro-sync) OVERDUE-UNBOUND-SYNC-WAIT-LOOPS]
+        [(memq reg '(unbound-macro-sync unit-morph-glance)) OVERDUE-UNBOUND-SYNC-WAIT-LOOPS]
         [(eq? reg 'base-warp) OVERDUE-WARP-WAIT-LOOPS]
         [else OVERDUE-MACRO-WAIT-LOOPS]))
     (define combat-permits-reg?
@@ -579,9 +580,10 @@
                (max FAIRPLAY-MIN-SACCADE-DWELL-LOOPS
                     (cond
                       [(or is-macro-glance?
-                           (eq? (camera-bid-region-id best-overall) 'unbound-macro-sync)
+                           (memq (camera-bid-region-id best-overall)
+                                 '(unbound-macro-sync unit-morph-glance creep-front))
                            (base-macro-region? (camera-bid-region-id best-overall)))
-                       (max (fairplay-profile-min-crisis-dwell-loops profile)
+                       (max OVERDUE-MACRO-GLANCE-DWELL-LOOPS
                             (camera-bid-min-dwell-loops best-overall))]
                       [(and (not routine-dwell-done?) crisis-override-ok?)
                        (max (fairplay-profile-min-crisis-dwell-loops profile)

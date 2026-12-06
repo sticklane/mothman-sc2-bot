@@ -1137,6 +1137,113 @@
       (define ae (vector-ref ally-v i))
       (if (fp-entry-bldg? ae) (cons (cons (fp-entry-x ae) (fp-entry-y ae)) acc) acc)))
   (define bldg-hunt-sup? (fl>= (fp-ally-army-supply fp) 24.0)) ; pro-data: >=24 supply prioritizes structures/pads over lone workers
+  (define sup-used-obj (frame-perception-supply-used fp))
+  (define late-maxout-flank? (>= sup-used-obj 180)) ; pro-data: >=180 supply rewards exposed outer 4th/5th enemy bases
+  (define ally-combat-val-obj
+    (for/fold ([av 0.0]) ([i (in-range ally-n)])
+      (define ae (vector-ref ally-v i))
+      (define asym (fp-entry-sym ae))
+      (if (or (fp-entry-bldg? ae) (memq asym '(scv probe drone drone-burrowed mule overlord larva egg)))
+          av
+          (fl+ av (sim-unit-profile-value (lookup-sim-unit-profile asym))))))
+  (define vis-enemy-combat-val-obj
+    (for/fold ([ev 0.0]) ([i (in-range enemy-n)])
+      (define ee (vector-ref enemy-v i))
+      (define esym (fp-entry-sym ee))
+      (if (or (hash-ref ENDGAME-NOISE-SYMS esym #f)
+              (memq esym '(scv probe drone drone-burrowed))
+              (and (entry-is-real-enemy-bldg? ee)
+                   (not (memq esym '(planetary-fortress bunker photon-cannon shield-battery
+                                     spine-crawler spore-crawler missile-turret)))))
+          ev
+          (fl+ ev (sim-unit-profile-value (lookup-sim-unit-profile esym))))))
+  (define est-enemy-val-obj
+    (flmax vis-enemy-combat-val-obj
+           (if owm-ctx (owm-tactical-context-believed-army-val owm-ctx) 0.0)))
+  (define overwhelming-army-adv?
+    (and (fl> ally-combat-val-obj 0.0)
+         (fl>= ally-combat-val-obj (fl* 1.60 (flmax 1.0 est-enemy-val-obj))))) ; governor-param: >=1.6x army advantage crushes fortified chokes
+  (define obj-eths (fp-all-enemy-townhall-entries fp))
+  (define-values (obj-emain-x obj-emain-y)
+    (cond
+      [(pair? explicit-cands)
+       (values (to-fl (caar explicit-cands) SC2-DEFAULT-ENEMY-BASE-X)
+               (to-fl (cdar explicit-cands) SC2-DEFAULT-ENEMY-BASE-Y))]
+      [(pair? obj-eths)
+       (define best-eth
+         (argmax (lambda (eth)
+                   (define ex0 (rec-x eth SC2-DEFAULT-ENEMY-BASE-X))
+                   (define ey0 (rec-y eth SC2-DEFAULT-ENEMY-BASE-Y))
+                   (if (null? base-pts)
+                       0.0
+                       (apply min (map (lambda (bp) (dist2d ex0 ey0 (car bp) (cdr bp))) base-pts))))
+                 obj-eths))
+       (values (rec-x best-eth SC2-DEFAULT-ENEMY-BASE-X)
+               (rec-y best-eth SC2-DEFAULT-ENEMY-BASE-Y))]
+      [(pair? owm-pads)
+       (values (to-fl (pad-belief-entry-x (car owm-pads)) SC2-DEFAULT-ENEMY-BASE-X)
+               (to-fl (pad-belief-entry-y (car owm-pads)) SC2-DEFAULT-ENEMY-BASE-Y))]
+      [else
+       (values SC2-DEFAULT-ENEMY-BASE-X SC2-DEFAULT-ENEMY-BASE-Y)]))
+
+  (define (fortification-equiv-near px py)
+    (define vis-fort
+      (for/fold ([feq 0.0]) ([ee (in-list (fp-grid-query-radius enemy-g px py 15.0))]) ; physics: 15.0t Siege Tank / PF / Cannon choke radius
+        (fl+ feq
+             (case (fp-entry-sym ee)
+               [(planetary-fortress) 2.2] ; governor-param: Planetary Fortress choke weight
+               [(siege-tank-sieged) 1.3]  ; governor-param: Sieged Tank choke weight
+               [(lurker-burrowed lurker-mp-burrowed) 1.2]
+               [(liberator-ag) 1.0]
+               [(bunker) 1.0]
+               [(photon-cannon) 0.9]
+               [(siege-tank) 0.75]
+               [(spine-crawler) 0.75]
+               [(shield-battery) 0.65]
+               [else 0.0]))))
+    (define owm-fort
+      (if (not (opponent-world-model? owm))
+          0.0
+          (for/fold ([ofeq 0.0]) ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+            (define bx (tracked-enemy-bldg-x rec))
+            (define by (tracked-enemy-bldg-y rec))
+            (define bsym (tracked-enemy-bldg-canon-type rec))
+            (define w
+              (case bsym
+                [(planetary-fortress) 2.2]
+                [(bunker) 1.0]
+                [(photon-cannon) 0.9]
+                [(spine-crawler) 0.75]
+                [(shield-battery) 0.65]
+                [else 0.0]))
+            (if (and (fl> w 0.0)
+                     (fl<= (dist2d px py bx by) 15.0) ; physics: 15.0t known static fortification radius
+                     (not (fp-grid-ormap-within enemy-g bx by 2.0
+                                                (lambda (ve _d2) (eq? (fp-entry-sym ve) bsym)))))
+                (fl+ ofeq w)
+                ofeq))))
+    (fl+ vis-fort owm-fort))
+
+  (define max-vis-th-fort
+    (for/fold ([mf 0.0]) ([eth (in-list obj-eths)])
+      (flmax mf (fortification-equiv-near (rec-x eth obj-emain-x) (rec-y eth obj-emain-y)))))
+
+  (define (objective-tactical-bias px py outer-owm-cand?)
+    (if overwhelming-army-adv?
+        0.0
+        (let* ([fort (fortification-equiv-near px py)]
+               [fort-pen (flmin 1350.0 (fl* 115.0 fort))] ; governor-param: choke fortification penalty
+               [d-emain (dist2d px py obj-emain-x obj-emain-y)]
+               [outer-4th-5th? (fl>= d-emain 34.0)] ; physics: >=34.0t outer 4th/5th expansion distance from enemy Main
+               [outer-bonus
+                (if (and late-maxout-flank? outer-4th-5th? (fl< fort 1.8))
+                    (fl+ 340.0 ; governor-param: >=180 supply outer 4th/5th base flank reward
+                         (flmin 160.0 (fl* 2.5 (fl- d-emain 34.0)))
+                         (if (and outer-owm-cand? (fl>= max-vis-th-fort 3.2))
+                             760.0 ; governor-param: elevate unfortified OWM outer 4th/5th above fortified visible choke
+                             0.0))
+                    0.0)])
+          (fl- outer-bonus fort-pen))))
 
   ;; Band (1) & (2): Score all visible weapon-reachable real enemy units and structures continuously
   (for ([i (in-range enemy-n)])
@@ -1171,6 +1278,12 @@
           (not (not (memq sym '(reaper adept banshee oracle dark-templar mutalisk hellion)))))
         (define is-nydus?
           (not (not (memq sym '(nydus-canal nydus-worm)))))
+        (define tac-bias
+          (if (or is-th? is-bldg?)
+              (objective-tactical-bias ex ey #f)
+              (if overwhelming-army-adv?
+                  0.0
+                  (fl- 0.0 (flmin 900.0 (fl* 90.0 (fortification-equiv-near ex ey)))))))
         (cond
           [(and threatens-own-terr? army-near-home?)
            (define sc
@@ -1181,11 +1294,11 @@
           [is-nydus?
            (consider! ex ey (fl- 2420.0 d-squad) #f)] ; governor-param: Band 2 emerging Nydus Worm priority
           [in-prog-th?
-           (consider! ex ey (fl- 2380.0 d-squad) #f)] ; governor-param: Band 2a exposed unfinished enemy TownHall
+           (consider! ex ey (fl+ (fl- 2380.0 d-squad) tac-bias) #f)] ; governor-param: Band 2a exposed unfinished enemy TownHall
           [is-th?
-           (consider! ex ey (fl- 2260.0 d-squad) #f)] ; governor-param: Band 2b visible enemy TownHall
+           (consider! ex ey (fl+ (fl- 2260.0 d-squad) tac-bias) #f)] ; governor-param: Band 2b visible enemy TownHall
           [(or is-bldg? (not is-worker?))
-           (consider! ex ey (fl- 2120.0 d-squad) #f)] ; governor-param: Band 2c visible enemy combat/structure
+           (consider! ex ey (fl+ (fl- 2120.0 d-squad) tac-bias) #f)] ; governor-param: Band 2c visible enemy combat/structure
           [else
            (consider! ex ey
                       (if bldg-hunt-sup?
@@ -1199,7 +1312,10 @@
              (pair? (frame-perception-enemy-ths fp)))
     (define sx (to-fl (car soft-hint) SC2-DEFAULT-ENEMY-BASE-X))
     (define sy (to-fl (cdr soft-hint) SC2-DEFAULT-ENEMY-BASE-Y))
-    (consider! sx sy (fl- 2320.0 (fl* 0.80 (dist2d army-ref-x army-ref-y sx sy))) #f)) ; governor-param: Band 2 softest base hint
+    (consider! sx sy
+               (fl+ (fl- 2320.0 (fl* 0.80 (dist2d army-ref-x army-ref-y sx sy)))
+                    (objective-tactical-bias sx sy #f))
+               #f)) ; governor-param: Band 2 softest base hint
 
   ;; Band (3): Known uncleared OWM enemy bases, known OWM structures, & uncleared explicit start objective
   (define (pad-uncleared? px py)
@@ -1211,15 +1327,18 @@
   (for ([pt (in-list confirmed-owm-cands)])
     (when (pad-uncleared? (car pt) (cdr pt))
       (define d (dist2d army-ref-x army-ref-y (car pt) (cdr pt)))
-      (consider! (car pt) (cdr pt) (fl- 1120.0 (fl* 0.50 d)) #f))) ; governor-param: Band 3a confirmed OWM enemy base
+      (define bias (objective-tactical-bias (car pt) (cdr pt) #t))
+      (consider! (car pt) (cdr pt) (fl+ (fl- 1120.0 (fl* 0.50 d)) bias) #f))) ; governor-param: Band 3a confirmed OWM enemy base
   (for ([pt (in-list explicit-cands)])
     (when (pad-uncleared? (car pt) (cdr pt))
       (define d (dist2d army-ref-x army-ref-y (car pt) (cdr pt)))
-      (consider! (car pt) (cdr pt) (fl- 1090.0 (fl* 0.50 d)) #f))) ; governor-param: Band 3b uncleared enemy main objective
+      (define bias (objective-tactical-bias (car pt) (cdr pt) #f))
+      (consider! (car pt) (cdr pt) (fl+ (fl- 1090.0 (fl* 0.50 d)) bias) #f))) ; governor-param: Band 3b uncleared enemy main objective
   (for ([pt (in-list owm-known-bldg-cands)])
     (when (pad-uncleared? (car pt) (cdr pt))
       (define d (dist2d army-ref-x army-ref-y (car pt) (cdr pt)))
-      (consider! (car pt) (cdr pt) (fl- 1060.0 (fl* 0.50 d)) #f))) ; governor-param: Band 3c known OWM enemy structure
+      (define bias (objective-tactical-bias (car pt) (cdr pt) #f))
+      (consider! (car pt) (cdr pt) (fl+ (fl- 1060.0 (fl* 0.50 d)) bias) #f))) ; governor-param: Band 3c known OWM enemy structure
 
   ;; Band (4): All map expansion pads + 9-point interior grid scored by (staleness_sec - 0.30 * dist_from_squad)
   (for ([pt (in-list all-pad-cands)])
@@ -3166,8 +3285,107 @@
              (not harass-threat-outranges-or-outguns?)))
        (define spike-cohesive? (fl<= sp80 cohere-r))
 
+       ;; Cliff-Reaper Anti-Chase: prevent melee-heavy ground squads (>= 0.65 zergling/zealot share)
+       ;; from chasing cliff-jumping Reaper packs (>= 0.65 reaper share across >= 1.4z cliff or
+       ;; >= 2 Reapers outside 24.0t own-base plateau) unless friendly ranged defenders can hit them.
+       (define cliff-reaper-melee-anchor
+         (let* ([n-ents (length ents)]
+                [any-fly-sq? (for/or ([ee (in-list ents)]) (fp-entry-air? ee))]
+                [melee-cnt
+                 (for/sum ([ee (in-list ents)])
+                   (if (memq (fp-entry-sym ee) '(zergling zealot baneling ultralisk dark-templar broodling))
+                       1 0))]
+                [melee-heavy?
+                 (and (> n-ents 0)
+                      (not any-fly-sq?)
+                      (fl>= (fl/ (exact->inexact melee-cnt) (exact->inexact n-ents)) 0.65))]) ; pro-data: >=0.65 melee squad share
+           (if (not melee-heavy?)
+               #f
+               (let* ([eg (frame-perception-enemy-all-grid fp)]
+                      [near-es
+                       (for/list ([ee (in-list (fp-grid-query-radius eg cx cy 28.0))] ; physics: 28.0t Reaper cliff harass scan
+                                  #:when (let ([s (fp-entry-sym ee)])
+                                           (and (not (hash-ref ENDGAME-NOISE-SYMS s #f))
+                                                (not (entry-is-real-enemy-bldg? ee))
+                                                (not (memq s '(scv probe drone drone-burrowed))))))
+                         ee)]
+                      [ne-cnt (length near-es)]
+                      [reapers (filter (lambda (ee) (eq? (fp-entry-sym ee) 'reaper)) near-es)]
+                      [r-cnt (length reapers)])
+                 (if (or (= ne-cnt 0)
+                         (= r-cnt 0)
+                         (fl< (fl/ (exact->inexact r-cnt) (exact->inexact ne-cnt)) 0.65)) ; pro-data: >=0.65 Reaper pack share
+                     #f
+                     (let* ([mz-vals
+                             (filter real?
+                                     (for/list ([ee (in-list ents)])
+                                       (define uh (fp-entry-unit ee))
+                                       (and (hash? uh) (hash-ref uh 'z #f))))]
+                            [rz-vals
+                             (filter real?
+                                     (for/list ([re (in-list reapers)])
+                                       (define uh (fp-entry-unit re))
+                                       (and (hash? uh) (hash-ref uh 'z #f))))]
+                            [mz-mean
+                             (if (pair? mz-vals)
+                                 (fl/ (for/fold ([s 0.0]) ([v (in-list mz-vals)]) (fl+ s (to-fl v 8.0)))
+                                      (exact->inexact (length mz-vals)))
+                                 #f)]
+                            [rz-mean
+                             (if (pair? rz-vals)
+                                 (fl/ (for/fold ([s 0.0]) ([v (in-list rz-vals)]) (fl+ s (to-fl v 8.0)))
+                                      (exact->inexact (length rz-vals)))
+                                 #f)]
+                            [rcx (fl/ (for/fold ([s 0.0]) ([re (in-list reapers)]) (fl+ s (fp-entry-x re)))
+                                      (exact->inexact r-cnt))]
+                            [rcy (fl/ (for/fold ([s 0.0]) ([re (in-list reapers)]) (fl+ s (fp-entry-y re)))
+                                      (exact->inexact r-cnt))]
+                            [min-r-base-d
+                             (if (null? base-pts)
+                                 0.0
+                                 (for/fold ([md 999.0]) ([re (in-list reapers)])
+                                   (flmin md (min-dist-to-own-bases (fp-entry-x re) (fp-entry-y re)))))]
+                            [across-cliff?
+                             (or (and mz-mean rz-mean (fl>= (flabs (fl- rz-mean mz-mean)) 1.4)) ; physics: >=1.4z SC2 cliff step
+                                 (and (>= r-cnt 2) (pair? base-pts) (fl> min-r-base-d 24.0)))] ; physics: >24.0t outer cliff lip
+                            [ag (frame-perception-ally-all-grid fp)]
+                            [ranged-ally-can-hit?
+                             (for/or ([re (in-list reapers)])
+                               (define rx (fp-entry-x re))
+                               (define ry (fp-entry-y re))
+                               (define ruh (fp-entry-unit re))
+                               (define rz (and (hash? ruh) (real? (hash-ref ruh 'z #f)) (to-fl (hash-ref ruh 'z 8.0) 8.0)))
+                               (for/or ([ae (in-list (fp-grid-query-radius ag rx ry 13.0))]) ; physics: 13.0t max ranged defender reach
+                                 (define asym (fp-entry-sym ae))
+                                 (define p (lookup-sim-unit-profile asym))
+                                 (define gr (sim-unit-profile-gnd-range p))
+                                 (and (fl> gr 1.8) ; physics: >1.8t non-melee ranged weapon
+                                      (not (memq asym '(scv probe drone drone-burrowed)))
+                                      (let* ([auh (fp-entry-unit ae)]
+                                             [az (and (hash? auh) (real? (hash-ref auh 'z #f)) (to-fl (hash-ref auh 'z 8.0) 8.0))]
+                                             [d-ar (dist2d (fp-entry-x ae) (fp-entry-y ae) rx ry)])
+                                        (and (fl<= d-ar (fl+ gr 2.5)) ; physics: weapon range + 2.5t intercept reach
+                                             (or (fp-entry-air? ae)
+                                                 (not (and rz az (fl>= (fl- rz az) 1.4)))))))))]
+                            [anchor-base
+                             (if (pair? base-pts)
+                                 (argmin (lambda (bp) (dist2d cx cy (car bp) (cdr bp))) base-pts)
+                                 stage-anchor)])
+                       (if (and across-cliff? (not ranged-ally-can-hit?))
+                           (let* ([bx (car anchor-base)]
+                                  [by (cdr anchor-base)]
+                                  [vx (fl- rcx bx)]
+                                  [vy (fl- rcy by)]
+                                  [vd (flmax 1.0 (flsqrt (fl+ (fl* vx vx) (fl* vy vy))))]
+                                  ;; Anchor 5.5t toward ramp/mineral perimeter from owned TownHall, >= 8.5t clear of cliff Reapers
+                                  [step-out (flmin 5.5 (flmax 0.0 (fl- vd 8.5)))])
+                             (cons (fl+ bx (fl* step-out (fl/ vx vd)))
+                                   (fl+ by (fl* step-out (fl/ vy vd)))))
+                           #f)))))))
+
        (define next-state
          (cond
+           [cliff-reaper-melee-anchor 'stage]
            [(eq? sid 'reinforce-staging)
             (cond
               [(and convoy-ready? (not (eq? eff-rec 'retreat)))
@@ -3375,6 +3593,8 @@
             (define dy (fl- cy ty))
             (define d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
             (cond
+              [cliff-reaper-melee-anchor
+               (values (car cliff-reaper-melee-anchor) (cdr cliff-reaper-melee-anchor))]
               [(or outer-siege-regroup?
                    (and (eq? sid 'home-defense) (not (pair? home-enemies))))
                (values (car stage-anchor) (cdr stage-anchor))]

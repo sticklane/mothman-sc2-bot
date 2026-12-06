@@ -262,7 +262,24 @@
 
 (define (owm-inferred-proxy-rush-floor x)
   (define v (owm-proxy-state-vec x))
-  (if (vector? v) (vector-ref v 5) 0.0))
+  (define base-fl (if (vector? v) (vector-ref v 5) 0.0))
+  (cond
+    [(opponent-world-summary? x)
+     (max base-fl
+          (compute-reaper-rush-posterior-floor
+           (opponent-world-summary-known-unit-counts x)
+           (opponent-world-summary-frame x)
+           #f))]
+    [(opponent-world-model? x)
+     (define ls (opponent-world-model-last-summary x))
+     (if ls
+         (max base-fl
+              (compute-reaper-rush-posterior-floor
+               (opponent-world-summary-known-unit-counts ls)
+               (opponent-world-summary-frame ls)
+               #f))
+         base-fl)]
+    [else base-fl]))
 
 ;; L86 Track 1: ABI-preserving weak side-tables for full map expansion-ring tracking,
 ;; confirmed enemy base positions, and static-defense/siege/mine turtle breakdown.
@@ -525,7 +542,8 @@
            (opponent-world-summary-rush-posterior-floor owm-sum)
            0.0))
      (define proxy-floor (owm-inferred-proxy-rush-floor owm-sum))
-     (max base-p wr-floor proxy-floor)]
+     (define rp-floor (opponent-world-summary-rush-posterior-floor owm-sum))
+     (max base-p wr-floor proxy-floor rp-floor)]
     [(opponent-world-model? owm-sum)
      (max base-p (owm-inferred-proxy-rush-floor owm-sum))]
     [else base-p]))
@@ -3745,11 +3763,17 @@
       [(< confirmed-bases 3)
        (* 0.5 (max 0.0 (- f-sec (+ third-med-net 35.0))))] ; pro-data: unscouted late-3rd softer residual
       [else 0.0]))
+  (define reaper-rush-floor
+    (compute-reaper-rush-posterior-floor
+     known-unit-counts-mut
+     frame
+     (hash-ref ring-st 'recent-comp-weights #f)))
   (define early-aggro-net
     (max (if early-worker-rush-active? 0.91 0.0) ; governor-param: worker rush aggro score
          (if proxy-bldg-remembered? 0.85 0.0)    ; pro-data: scouted proxy building aggro score
          (if enemy-1base-double-gas? 0.75 0.0)   ; pro-data: 1-base 2-gas aggro score
-         (if early-pool-latched? 0.72 0.0)))     ; pro-data: early pool aggro score
+         (if early-pool-latched? 0.72 0.0)       ; pro-data: early pool aggro score
+         reaper-rush-floor))                     ; pro-data: multi-Reaper rush aggro score
   (define own-tot-lost-net
     (+ (* 50 cur-own-wk-lost) cur-own-army-lost cur-own-struct-lost)) ; physics: 50M per friendly worker + army + structures
   (define enemy-tot-killed-net
@@ -3999,13 +4023,14 @@
        (values 'none 0.0 -9999)]))
   (define inferred-proxy-rush-floor
     (max (if early-worker-rush-active? 0.91 0.0)
-         latched-floor))
+         latched-floor
+         reaper-rush-floor))
 
   (hash-set! owm-summary-worker-rush-table
              summary
              (vector enemy-workers-near-us
                      (not (not early-worker-rush-active?))
-                     rush-posterior-floor))
+                     (max rush-posterior-floor reaper-rush-floor)))
   (define proxy-state-vec
     (vector home-prod-cnt
             home-tech-cnt
@@ -7091,6 +7116,23 @@
               (for/or ([bs (in-list '(dark-shrine ghost-academy starport-techlab lurker-den stargate spire))])
                 (> (hash-ref bldg-counts bs 0) 0))]
              [stale-pads (if (hash? ring-st) (hash-ref ring-st 'stale-ring-pad-cnt 0) 0)]
+             [eff-belief-frame
+              (owm-extract-belief-frame belief ring-st sum kw-frame)]
+             [unit-counts-tb
+              (cond
+                [(and (hash? ring-st) (hash? (hash-ref ring-st 'combat-unit-counts #f)))
+                 (hash-ref ring-st 'combat-unit-counts)]
+                [sum (opponent-world-summary-known-unit-counts sum)]
+                [(and (hash? belief) (hash? (hash-ref belief 'known-unit-counts #f)))
+                 (hash-ref belief 'known-unit-counts)]
+                [(and (hash? belief) (hash? (hash-ref belief 'units #f)))
+                 (hash-ref belief 'units)]
+                [else (owm-calibrated-unit-counts belief)])]
+             [reaper-rush-fl
+              (compute-reaper-rush-posterior-floor
+               unit-counts-tb
+               eff-belief-frame
+               (and (hash? ring-st) (hash-ref ring-st 'recent-comp-weights #f)))]
 
              ;; Smooth physical conservation features
              [eff-gas (max gas-dep unacc-g)]
@@ -7108,8 +7150,8 @@
                  (if (and (>= proxy-fl 0.70) (not one-base-2gas?) (< eff-gas 110.0))
                      2.30 ; pro-data: remembered proxy structure / early-pool / worker-rush boost
                      0.0)
-                 (if (and (>= conf-b 2) (< nat-del 8.0))
-                     -1.40 ; pro-data: on-time 2nd base refutes 1-base proxy aggro
+                 (if (and (>= conf-b 2) (< nat-del 8.0) (<= reaper-rush-fl 0.0))
+                     -1.40 ; pro-data: on-time 2nd base refutes 1-base proxy aggro unless Reaper rush
                      0.0))]
              [l-hidden-tech
               (+ -1.35 ; pro-data: baseline hidden-tech prior logit
@@ -7140,12 +7182,18 @@
                      0.45 ; pro-data: on-curve base count confirmation
                      0.0))]
              [m-max (max l-proxy l-hidden-tech l-two-base l-hidden-exp l-std)]
-             [w-proxy (exp (- l-proxy m-max))]
+             [w-proxy-raw (exp (- l-proxy m-max))]
              [w-htech (exp (- l-hidden-tech m-max))]
              [w-2base (exp (- l-two-base m-max))]
              [w-hexp  (exp (- l-hidden-exp m-max))]
              [w-std   (exp (- l-std m-max))]
-             [w-tot   (+ w-proxy w-htech w-2base w-hexp w-std)])
+             [w-other (+ w-htech w-2base w-hexp w-std)]
+             [w-proxy
+              (if (> reaper-rush-fl 0.0)
+                  (max w-proxy-raw
+                       (* (/ reaper-rush-fl (max 0.04 (- 1.0 reaper-rush-fl))) w-other)) ; pro-data: Reaper rush posterior odds floor
+                  w-proxy-raw)]
+             [w-tot   (+ w-proxy w-other)])
         (hasheq 'proxy-aggro (/ w-proxy w-tot)
                 'hidden-tech-cloak (/ w-htech w-tot)
                 'two-base-timing (/ w-2base w-tot)
@@ -7506,5 +7554,70 @@
    #:seen-prod-count (+ prim-p tech-p)
    #:scouted-enemy-main? scouted-main?
    #:seen-upgrades seen-u))
+
+;; Continuous [0.78, 0.96] rush/aggression posterior floor for multi-Reaper pressure
+;; and sustained Reaper-heavy compositions (placed at module tail with fixed arity
+;; so all pre-existing exported lift indices remain 100% invariant).
+(define (compute-reaper-rush-posterior-floor unit-counts frame recent-comp)
+  (if (not (hash? unit-counts))
+      0.0
+      (let* ([fr (if (real? frame) (max 0.0 (exact->inexact frame)) 0.0)]
+             [f-sec (/ fr 22.4)] ; physics: 22.4 Faster loops/sec
+             [cur-reapers
+              (let ([v (hash-ref unit-counts 'reaper 0)])
+                (if (real? v) (max 0.0 (exact->inexact v)) 0.0))]
+             [rec-reapers
+              (if (hash? recent-comp)
+                  (let ([p (hash-ref recent-comp 'reaper #f)])
+                    (if (and (pair? p) (real? (car p)) (exact-integer? (cdr p)))
+                        (let ([age-s (/ (max 0.0 (- fr (exact->inexact (cdr p)))) 22.4)]) ; physics: 22.4 Faster loops/sec
+                          (if (<= age-s 180.0) ; pro-data: 180s fog retention horizon
+                              (* (max 0.0 (exact->inexact (car p))) (expt 0.5 (/ age-s 150.0)))
+                              0.0))
+                        0.0))
+                  0.0)]
+             [eff-reapers (max cur-reapers rec-reapers)])
+        (if (< eff-reapers 2.0) ; pro-data: 1 scouting Reaper is standard macro opening
+            0.0
+            (let-values ([(reaper-val non-reaper-val)
+                          (for/fold ([rv (* eff-reapers 125.0)] [nrv 0.0]) ; physics: 50M + 1.5*50G = 125 weighted Reaper value
+                                    ([(ut raw-cnt) (in-hash unit-counts)])
+                            (cond
+                              [(or (not (symbol? ut))
+                                   (eq? ut 'reaper)
+                                   (hash-has-key? WORKER-SYM-SET ut)
+                                   (hash-has-key? FREE-SUMMON-SET ut)
+                                   (hash-has-key? NONCOMBAT-UNIT-SET ut)
+                                   (hash-has-key? TOWNHALL-SYM-SET ut)
+                                   (hash-has-key? GEYSER-BLDG-SYM-SET ut))
+                               (values rv nrv)]
+                              [else
+                               (define c (if (real? raw-cnt) (max 0.0 (exact->inexact raw-cnt)) 0.0))
+                               (if (<= c 0.0)
+                                   (values rv nrv)
+                                   (let ([uval (* c (max 50.0 (+ (exact->inexact (max 0 (sc2-min-cost ut)))
+                                                                 (* 1.5 (exact->inexact (max 0 (sc2-gas-cost ut)))))))]) ; physics: 1.0*M + 1.5*G combat value
+                                     (values rv (+ nrv uval))))]))])
+              (define tot-val (+ reaper-val non-reaper-val))
+              (define reaper-share (if (> tot-val 0.0) (/ reaper-val tot-val) 0.0))
+              (define active-reaper-rush?
+                (or (>= reaper-share 0.35) ; pro-data: >= 35% army value in Reapers indicates committed Reaper play
+                    (and (< f-sec 360.0)   ; pro-data: < 360s multi-Reaper opening aggression window
+                         (or (>= reaper-share 0.25)
+                             (< non-reaper-val 500.0))))) ; pro-data: < 500 non-Reaper combat value before transition
+              (if (not active-reaper-rush?)
+                  0.0
+                  (let* ([cnt-excess (max 0.0 (- eff-reapers 2.0))]
+                         [prod-rate-pm
+                          (if (> f-sec 40.0)
+                              (/ (* 60.0 eff-reapers) (max 50.0 (- f-sec 35.0))) ; physics: Reapers/min after 35s Barracks start
+                              (* 1.5 eff-reapers))]
+                         [rate-term (tanh (/ (max 0.0 (- prod-rate-pm 1.2)) 4.5))] ; pro-data: multi-Barracks Reaper rate scale
+                         [share-term (max 0.0 (min 1.0 (/ (- reaper-share 0.30) 0.70)))] ; physics: [0,1] normalized share excess
+                         [ramp (tanh (+ (* 0.19 cnt-excess)
+                                        (* 0.30 rate-term)
+                                        (* 0.16 share-term)))]
+                         [raw-p (+ 0.78 (* 0.18 ramp))]) ; governor-param: continuous [0.78, 0.96] rush posterior band
+                    (max 0.78 (min 0.96 raw-p)))))))))
 
 

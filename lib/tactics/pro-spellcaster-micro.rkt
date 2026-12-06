@@ -397,6 +397,8 @@
 
  ;; Claim, lockout & stagger primitives
  prune-spell-claims!
+ clone-spell-claims
+ commit-admitted-spell-directive!
  spell-point-claimed?
  spell-claim-point?!
  spell-unit-claim-count
@@ -413,6 +415,7 @@
  spellcaster-channel-protected?
  oracle-pulsar-beam-active?
  spell-directive->sexp
+ lurker-seismic-spines-researched?
 
  ;; Race planners & top-level orchestrators
  plan-zerg-spellcaster-micro
@@ -1809,6 +1812,165 @@
 (define (record-disruptor-nova-cast! claims current-frame)
   (set-spell-claims-last-disruptor-nova-frame! claims current-frame))
 
+(: clone-int-int-ht (-> (HashTable Integer Integer) (HashTable Integer Integer)))
+(define (clone-int-int-ht src)
+  (define dst : (HashTable Integer Integer) ((inst make-hasheqv Integer Integer)))
+  (for ([(k v) (in-hash src)])
+    (hash-set! dst k v))
+  dst)
+
+(: clone-int-vec-ht
+   (-> (HashTable Integer (Vector Integer Float Float))
+       (HashTable Integer (Vector Integer Float Float))))
+(define (clone-int-vec-ht src)
+  (define dst : (HashTable Integer (Vector Integer Float Float))
+    ((inst make-hasheqv Integer (Vector Integer Float Float))))
+  (for ([(k v) (in-hash src)])
+    (hash-set! dst k (vector (vector-ref v 0) (vector-ref v 1) (vector-ref v 2))))
+  dst)
+
+;; Deep-clone `spell-claims` (including weak side-tables) so planners can evaluate
+;; intra-tick delta-f = 0 spatial/unit dedup on a trial copy and commit ONLY those
+;; directives that pass fair-play batch admission (`emit-batch!`).
+(: clone-spell-claims (-> spell-claims spell-claims))
+(define (clone-spell-claims src)
+  (define dst
+    (spell-claims
+     (spell-claims-point-claims src)
+     (spell-claims-unit-claims src)
+     (spell-claims-last-disruptor-nova-frame src)
+     (spell-claims-last-guardian-shield-frame src)
+     (spell-claims-last-hallucination-phoenix-frame src)
+     (clone-int-int-ht (spell-claims-ghost-snipe-unlock src))
+     (clone-int-int-ht (spell-claims-oracle-beam-start src))
+     (clone-int-int-ht (spell-claims-ravager-bile-ready-frame src))
+     (clone-int-int-ht (spell-claims-ht-storm-frame src))
+     (clone-int-int-ht (spell-claims-ht-merge-lock-until src))
+     (clone-int-int-ht (spell-claims-ghost-cloak-frame src))
+     (clone-int-int-ht (spell-claims-medivac-boost-ready-frame src))
+     (clone-int-int-ht (spell-claims-cyclone-lock-on-ready-frame src))
+     (clone-int-int-ht (spell-claims-bc-jump-ready-frame src))
+     (clone-int-int-ht (spell-claims-bc-yamato-ready-frame src))
+     (clone-int-int-ht (spell-claims-corruptor-spray-ready-frame src))
+     (clone-int-int-ht (spell-claims-dt-blink-ready-frame src))
+     (clone-int-vec-ht (spell-claims-dt-blink-issue-state src))
+     (clone-int-int-ht (spell-claims-bc-yamato-issue-frame src))
+     (clone-int-int-ht (spell-claims-stalker-blink-ready-frame src))
+     (clone-int-int-ht (spell-claims-viper-abduct-lock-frame src))))
+  (hash-set! sentry-gs-frame-table dst (clone-int-int-ht (get-sentry-gs-table src)))
+  (hash-set! disruptor-nova-ready-table dst (clone-int-int-ht (get-disruptor-nova-ready-table src)))
+  (hash-set! oracle-rev-retreat-table dst (clone-int-vec-ht (get-oracle-rev-retreat-table src)))
+  dst)
+
+(: sync-int-key! (-> (HashTable Integer Integer) (HashTable Integer Integer) Integer Void))
+(define (sync-int-key! dst src k)
+  (when (> k 0)
+    (if (hash-has-key? src k)
+        (hash-set! dst k (hash-ref src k (lambda () 0)))
+        (hash-remove! dst k))))
+
+(: sync-vec-key!
+   (-> (HashTable Integer (Vector Integer Float Float))
+       (HashTable Integer (Vector Integer Float Float))
+       Integer
+       Void))
+(define (sync-vec-key! dst src k)
+  (when (> k 0)
+    (define v (hash-ref src k (lambda () #f)))
+    (if v
+        (hash-set! dst k (vector (vector-ref v 0) (vector-ref v 1) (vector-ref v 2)))
+        (hash-remove! dst k))))
+
+;; Commit per-caster cooldowns, channel locks, unit claims, and spatial point claims
+;; from `trial` into `dst` strictly for an admitted `spell-directive` `d`.
+(: commit-admitted-spell-directive! (-> spell-claims spell-claims spell-directive Integer Void))
+(define (commit-admitted-spell-directive! dst trial d current-frame)
+  (define ctag (spell-directive-caster-tag d))
+  (define ttag (spell-directive-target-tag d))
+  (define mode (spell-directive-target-mode d))
+  (define raw-ab (spell-directive-ability d))
+  (define ab (canonical-spell-key raw-ab))
+  (define tx (spell-directive-target-x d))
+  (define ty (spell-directive-target-y d))
+  ;; Sync per-caster cooldown / channel / state entries
+  (sync-int-key! (spell-claims-ghost-snipe-unlock dst) (spell-claims-ghost-snipe-unlock trial) ctag)
+  (sync-int-key! (spell-claims-oracle-beam-start dst) (spell-claims-oracle-beam-start trial) ctag)
+  (sync-int-key! (spell-claims-ravager-bile-ready-frame dst) (spell-claims-ravager-bile-ready-frame trial) ctag)
+  (sync-int-key! (spell-claims-ht-storm-frame dst) (spell-claims-ht-storm-frame trial) ctag)
+  (sync-int-key! (spell-claims-ht-merge-lock-until dst) (spell-claims-ht-merge-lock-until trial) ctag)
+  (when (eq? mode 'pair)
+    (sync-int-key! (spell-claims-ht-merge-lock-until dst) (spell-claims-ht-merge-lock-until trial) ttag))
+  (sync-int-key! (spell-claims-ghost-cloak-frame dst) (spell-claims-ghost-cloak-frame trial) ctag)
+  (sync-int-key! (spell-claims-medivac-boost-ready-frame dst) (spell-claims-medivac-boost-ready-frame trial) ctag)
+  (sync-int-key! (spell-claims-cyclone-lock-on-ready-frame dst) (spell-claims-cyclone-lock-on-ready-frame trial) ctag)
+  (sync-int-key! (spell-claims-bc-jump-ready-frame dst) (spell-claims-bc-jump-ready-frame trial) ctag)
+  (sync-int-key! (spell-claims-bc-yamato-ready-frame dst) (spell-claims-bc-yamato-ready-frame trial) ctag)
+  (sync-int-key! (spell-claims-corruptor-spray-ready-frame dst) (spell-claims-corruptor-spray-ready-frame trial) ctag)
+  (sync-int-key! (spell-claims-dt-blink-ready-frame dst) (spell-claims-dt-blink-ready-frame trial) ctag)
+  (sync-vec-key! (spell-claims-dt-blink-issue-state dst) (spell-claims-dt-blink-issue-state trial) ctag)
+  (sync-int-key! (spell-claims-bc-yamato-issue-frame dst) (spell-claims-bc-yamato-issue-frame trial) ctag)
+  (sync-int-key! (spell-claims-stalker-blink-ready-frame dst) (spell-claims-stalker-blink-ready-frame trial) ctag)
+  (sync-int-key! (spell-claims-viper-abduct-lock-frame dst) (spell-claims-viper-abduct-lock-frame trial) ctag)
+  (sync-int-key! (get-sentry-gs-table dst) (get-sentry-gs-table trial) ctag)
+  (sync-int-key! (get-disruptor-nova-ready-table dst) (get-disruptor-nova-ready-table trial) ctag)
+  (sync-vec-key! (get-oracle-rev-retreat-table dst) (get-oracle-rev-retreat-table trial) ctag)
+  ;; Sync army-wide timestamps when matching ability was admitted
+  (when (eq? ab 'guardian-shield)
+    (set-spell-claims-last-guardian-shield-frame! dst (spell-claims-last-guardian-shield-frame trial)))
+  (when (or (eq? raw-ab 'hallucination-phoenix) (eq? ab 'hallucination-phoenix))
+    (set-spell-claims-last-hallucination-phoenix-frame! dst (spell-claims-last-hallucination-phoenix-frame trial)))
+  (when (eq? ab 'purification-nova)
+    (set-spell-claims-last-disruptor-nova-frame! dst (spell-claims-last-disruptor-nova-frame trial)))
+  ;; Commit any unit-claims added or renewed by `ctag` in `trial`
+  (when (> ctag 0)
+    (define base-ucs
+      (for/list : (Listof unit-claim)
+                ([uc (in-list (spell-claims-unit-claims dst))]
+                 #:when (> (unit-claim-expires-frame uc) current-frame))
+        (define renewed-match
+          (for/or : (Option unit-claim) ([tc (in-list (spell-claims-unit-claims trial))])
+            (and (= (unit-claim-caster-tag tc) ctag)
+                 (eq? (unit-claim-ability tc) (unit-claim-ability uc))
+                 (= (unit-claim-target-tag tc) (unit-claim-target-tag uc))
+                 (> (unit-claim-expires-frame tc) (unit-claim-expires-frame uc))
+                 tc)))
+        (or renewed-match uc)))
+    (define fresh-ucs
+      (for/list : (Listof unit-claim)
+                ([tc (in-list (spell-claims-unit-claims trial))]
+                 #:when (and (= (unit-claim-caster-tag tc) ctag)
+                             (= (unit-claim-frame tc) current-frame)
+                             (not (for/or : Boolean ([uc (in-list base-ucs)])
+                                    (and (= (unit-claim-caster-tag uc) ctag)
+                                         (eq? (unit-claim-ability uc) (unit-claim-ability tc))
+                                         (= (unit-claim-target-tag uc) (unit-claim-target-tag tc))
+                                         (= (unit-claim-frame uc) current-frame))))))
+        tc))
+    (set-spell-claims-unit-claims! dst (append fresh-ucs base-ucs)))
+  ;; Commit any spatial point-claims added at `current-frame` for this directive
+  (define base-pcs
+    (for/list : (Listof point-claim)
+              ([pc (in-list (spell-claims-point-claims dst))]
+               #:when (> (point-claim-expires-frame pc) current-frame))
+      pc))
+  (define fresh-pcs
+    (for/list : (Listof point-claim)
+              ([tc (in-list (spell-claims-point-claims trial))]
+               #:when (and (= (point-claim-frame tc) current-frame)
+                           (or (eq? (point-claim-ability tc) ab)
+                               (and (eq? ab 'parasitic-bomb)
+                                    (eq? (point-claim-ability tc) 'parasitic-bomb-zone)))
+                           (<= (dist2 (point-claim-x tc) (point-claim-y tc) tx ty) 0.35)
+                           (not (for/or : Boolean ([pc (in-list base-pcs)])
+                                  (and (eq? (point-claim-ability pc) (point-claim-ability tc))
+                                       (= (point-claim-frame pc) current-frame)
+                                       (<= (dist2 (point-claim-x pc) (point-claim-y pc)
+                                                  (point-claim-x tc) (point-claim-y tc))
+                                           0.05))))))
+      tc))
+  (when (pair? fresh-pcs)
+    (set-spell-claims-point-claims! dst (append fresh-pcs base-pcs))))
+
 ;; Check #115 `28f-32f` (`med=31f`) army-wide Disruptor Purification Nova stagger gate.
 ;; When `#:commit? #t` is passed and ready, atomically advances the Nova timestamp.
 (: disruptor-nova-stagger-ready? (->* (spell-claims Integer) (Integer #:commit? Boolean) Boolean))
@@ -2533,7 +2695,13 @@
 
 (: effect-friendly? (-> Any Boolean))
 (define (effect-friendly? eff)
-  (eq? (dyn-hash-ref eff 'friendly? #f) #t))
+  (or (eq? (dyn-hash-ref eff 'friendly? #f) #t)
+      (let ([al (dyn-hash-ref eff 'alliance #f)])
+        (or (eqv? al 1)
+            (eq? al 'self)
+            (eq? al 'ally)
+            (equal? al "Self")
+            (equal? al "Ally")))))
 
 (: any-effect-within? (-> (Listof Any) Symbol Float Float Float (-> Any Boolean) Boolean))
 (define (any-effect-within? effects target-type cx cy radius extra-pred)
@@ -2711,7 +2879,7 @@
 (define ZERG-BILE-SIEGE-STATIC-SYMS : (Listof Symbol)
   '(siege-tank-sieged liberator-ag lurker-burrowed lurker-mp-burrowed
     warp-prism-phasing photon-cannon bunker shield-battery
-    spine-crawler spore-crawler missile-turret))
+    spine-crawler spore-crawler missile-turret pylon))
 
 (: zerg-bile-siege-or-static? (-> Any Boolean))
 (define (zerg-bile-siege-or-static? e)
@@ -3030,6 +3198,36 @@
           (for/or : Boolean ([up (in-list upgrades)])
             (eq? (safe-sym up 'unknown) target-sym)))))
 
+(: lurker-seismic-spines-researched? (-> (Listof Any) Boolean))
+(define (lurker-seismic-spines-researched? upgrades)
+  (for/or : Boolean ([up (in-list upgrades)])
+    (or (eqv? up 292)
+        (let ([s (safe-sym up 'unknown)])
+          (and (memq s '(seismic-spines lurker-range)) #t)))))
+
+(: protoss-pylon-powers-defense-or-artosis? (-> Float Float Integer (Listof Any) Boolean))
+(define (protoss-pylon-powers-defense-or-artosis? px py ptag all-enemies)
+  (define other-pylon-near?
+    (any-unit-within?
+     all-enemies px py 6.5 ; physics: 6.5t Protoss Pylon power matrix radius
+     (lambda ([o : Any])
+       (and (not (= (uh-tag o) ptag))
+            (eq? (uh-mode-sym o) 'pylon)))))
+  (and (not other-pylon-near?)
+       (or (any-unit-within?
+            all-enemies px py 6.5 ; physics: 6.5t Pylon power radius on static defense
+            (lambda ([o : Any])
+              (and (memq (uh-mode-sym o) '(photon-cannon shield-battery)) #t)))
+           (>= (count-units-within
+                all-enemies px py 6.5 ; physics: 6.5t Pylon power radius on production/tech
+                (lambda ([o : Any])
+                  (and (memq (uh-mode-sym o)
+                             '(gateway warp-gate robotics-facility stargate
+                               cybernetics-core twilight-council forge
+                               templar-archive dark-shrine robotics-bay fleet-beacon))
+                       #t)))
+               2))))
+
 (: run-zerg-spellcaster-micro
    (->* ((Listof Any) (Listof Any) (Listof Any) spell-claims Integer
          (Listof Any) (Listof Any) (Listof Any) Float Float Float Float
@@ -3239,10 +3437,15 @@
                                              (let* ([ex0 (uh-x e)]
                                                     [ey0 (uh-y e)]
                                                     [msym (uh-mode-sym e)]
+                                                    [pylon-ok?
+                                                     (or (not (eq? msym 'pylon))
+                                                         (protoss-pylon-powers-defense-or-artosis? ex0 ey0 (uh-tag e) all-enemies)
+                                                         (< (count-units-within ground-enemies ux uy bile-rng sc2-enemy-unit-targetable?) 2))]
                                                     [hv-siege? (and (memq msym '(siege-tank-sieged liberator-ag lurker-burrowed lurker-mp-burrowed)) #t)]
                                                     [max-b (min 3 (max 1 (safe-ceil-div (max 60.0 (uh-total-hp e)) 60.0)))]
                                                     [cur-b (count-active-bile-claims-near claims ex0 ey0 current-frame)])
-                                               (and (< cur-b max-b)
+                                               (and pylon-ok?
+                                                    (< cur-b max-b)
                                                     (corrosive-bile-target-safe?
                                                      ex0 ey0 all-allies
                                                      #:ignore-expendable-lings?
@@ -3256,6 +3459,10 @@
                                             [(liberator-ag) 132.0]
                                             [(lurker-burrowed lurker-mp-burrowed) 128.0]
                                             [(warp-prism-phasing) 115.0]
+                                            [(pylon)
+                                             (if (protoss-pylon-powers-defense-or-artosis? (uh-x e) (uh-y e) (uh-tag e) all-enemies)
+                                                 112.0
+                                                 85.0)]
                                             [(bunker photon-cannon shield-battery) 100.0]
                                             [else 85.0]))
                                         (define cur-b (count-active-bile-claims-near claims (uh-x e) (uh-y e) current-frame))
@@ -3327,7 +3534,24 @@
                                      [fx (if use-led? tx0 ex0)]
                                      [fy (if use-led? ty0 ey0)])
                                 (ravager-try-bile-point! claims tag ux uy fx fy (uh-total-hp tgt) #f
-                                                         current-frame 'ravager-single-target-bile))))))]
+                                                         current-frame 'ravager-single-target-bile)))
+                       ;; Priority 4b: Remaining enemy Pylons in range once ground combat clumps/targets are handled
+                       (let-values ([(ok? tgt _w)
+                                     (best-unit-target
+                                      ux uy bile-rng all-enemies
+                                      (lambda ([e : Any])
+                                        (and (eq? (uh-mode-sym e) 'pylon)
+                                             (let* ([ex0 (uh-x e)]
+                                                    [ey0 (uh-y e)]
+                                                    [max-b (min 3 (max 1 (safe-ceil-div (max 60.0 (uh-total-hp e)) 60.0)))]
+                                                    [cur-b (count-active-bile-claims-near claims ex0 ey0 current-frame)])
+                                               (and (< cur-b max-b)
+                                                    (corrosive-bile-target-safe? ex0 ey0 all-allies)))))
+                                      (lambda ([e : Any])
+                                        (- 85.0 (* 0.25 (dist2 ux uy (uh-x e) (uh-y e))))))])
+                         (and ok?
+                              (ravager-try-bile-point! claims tag ux uy (uh-x tgt) (uh-y tgt) (uh-total-hp tgt) #f
+                                                       current-frame 'ravager-siege-static-bile))))))]
 
              ;; --- INFESTOR ---
              [(infestor infestor-burrowed)
@@ -3585,8 +3809,10 @@
                                   (not (uh-has-buff? e 'blinding-cloud))
                                   (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))))))
                  (or
-                  ;; 0. Loop 74 C1: Safe Consume FIRST when `energy < 75.0` (freshly spawned at 50e
-                  ;;    or post-cast with no castable offensive spell) and no targetable enemy <= 10.0t.
+                  ;; 0. Loop 74 C1 + W32-P5: Safe Consume FIRST when `energy < 75.0` (freshly spawned
+                  ;;    at 50e or post-cast with no castable offensive spell) and no targetable enemy <= 10.0t.
+                  ;;    When `dist > 10.0t`, step the Viper toward the friendly structure first so
+                  ;;    out-of-range / off-screen `viper-consume` orders are never dropped!
                   (and (< en 75.0)
                        (not (any-unit-within? all-enemies ux uy 10.0 sc2-enemy-unit-targetable?))
                        (let-values ([(ok? bldg _w)
@@ -3597,10 +3823,14 @@
                                         (- (zerg-consume-structure-weight b)
                                            (* 1.5 (dist2 ux uy (uh-x b) (uh-y b))))))])
                          (and ok?
-                              (spell-claim-unit?! claims 'viper-consume (uh-tag bldg) current-frame UNIT-SPELL-CLAIM-TTL
-                                                  #:caster-tag tag)
-                              (spell-directive tag 'viper 'viper-consume 'unit (uh-tag bldg)
-                                               (uh-x bldg) (uh-y bldg) 'viper-safe-consume))))
+                              (let ([bx (uh-x bldg)]
+                                    [by (uh-y bldg)])
+                                (if (> (dist2 ux uy bx by) 10.0) ; physics: 10.0t Consume approach threshold
+                                    (spell-directive tag 'viper 'move 'move 0 bx by 'viper-approach-consume)
+                                    (and (spell-claim-unit?! claims 'viper-consume (uh-tag bldg) current-frame UNIT-SPELL-CLAIM-TTL
+                                                             #:caster-tag tag)
+                                         (spell-directive tag 'viper 'viper-consume 'unit (uh-tag bldg)
+                                                          bx by 'viper-safe-consume)))))))
                   ;; 1. Blinding Cloud on >= 2 ground ranged clumps, strictly prioritizing stationary
                   ;;    `siege-tank-sieged` / `lurker-burrowed` lines (including Tanks spaced up to
                   ;;    `4.2t` apart whose midpoint covers both radii inside `2.0t + 0.875t`) above
@@ -4031,12 +4261,17 @@
                            (lambda ([e : Any])
                              (define ez (uh-z e))
                              (and (ground-enemy? e) (or (not ez) (< (- ez luz) 1.5))))))))
+              (define seismic-ok? (lurker-seismic-spines-researched? researched-upgrades))
+              (define lurker-burrow-rng : Float
+                (if seismic-ok? 9.8 7.8)) ; physics: 8.0t base vs 10.0t Seismic Spines Lurker weapon range
+              (define lurker-unburrow-rng : Float
+                (if seismic-ok? 11.5 9.5)) ; physics: unburrow slack above 8.0t/10.0t Lurker weapon range
               (cond
                 [(and (not lurker-is-burrowed?) (memq sym '(lurker lurker-mp)))
                  (and (not cliff-ladder-ready?)
                       (not (spellcaster-channel-protected? u))
                       (not (= (safe-int (dyn-hash-ref u 'order-ability-id 0) 0) 2108))
-                      (any-unit-within? enemy-units ux uy 10.5 ground-enemy?)
+                      (any-unit-within? enemy-units ux uy lurker-burrow-rng ground-enemy?)
                       (spell-directive tag sym 'burrow-lurker 'none 0 ux uy 'lurker-burrow-choke-siege))]
                 [else
                  (define hazard?
@@ -4048,7 +4283,7 @@
                       (or hazard?
                           cliff-ladder-ready?
                           (and (>= idle-frames 16)
-                               (not (any-unit-within? enemy-units ux uy 11.5 ground-enemy?))))
+                               (not (any-unit-within? enemy-units ux uy lurker-unburrow-rng ground-enemy?))))
                       (spell-directive tag sym 'unburrow-lurker 'none 0 ux uy 'lurker-unburrow-reposition))])]
 
              [else #f]))
@@ -5417,6 +5652,7 @@
                ;; 1. Guardian Shield (`r=5.0 ttl=246f`, >= 3 allies within 4.5, >= 2 enemy ranged < 10.0)
                (and (>= en SC2-SENTRY-GUARDIAN-SHIELD-ENERGY)
                     (not (uh-has-buff? u 'guardian-shield))
+                    (not (any-effect-within? effects 'guardian-shield ux uy 4.2 effect-friendly?)) ; physics: 4.5t Guardian Shield aura
                     (>= (count-units-within ally-units ux uy 4.5 unit-combat-relevant?) 3)
                     (>= (count-units-within enemy-units ux uy 10.0 enemy-ranged-threat?) 2)
                     (spell-claim-point?! claims 'guardian-shield ux uy

@@ -31,6 +31,7 @@
          attention-controller-feedback
          attention-controller-telemetry
          attention-controller-bind-control-group!
+         GLOBAL-HOTKEY-NONE-IDS
          classify-ability-locality
          point-in-active-viewport?
          resolve-symbol-ability-id
@@ -49,7 +50,7 @@
 (define ENEMY-TH-DRILL-BAN-RADIUS 19.0) ; physics: forbid 3666/298 gather within 19.0t of visible enemy TH
 (define OWN-READY-TH-SAFE-GATHER-RADIUS 14.0) ; physics: allow mining within 14.0t of own completed landed TH
 (define UNBOUND-MACRO-SYNC-SALIENCE 0.72) ; governor-param: salience for unbound ready structure bind glance
-(define UNBOUND-MACRO-SYNC-MIN-DWELL-LOOPS 18) ; pro-data: 0.80s brief human control-group bind dwell
+(define UNBOUND-MACRO-SYNC-MIN-DWELL-LOOPS 16) ; pro-data: 0.71s (>= 16f FP-7 floor) brief human control-group bind dwell
 (define PER-BASE-MACRO-ABILITY-SALIENCE 0.84) ; governor-param: P1 per-base Inject/MULE/Chrono/Rally glance salience
 (define PER-BASE-MACRO-ABILITY-DWELL-LOOPS 8) ; pro-data: 8f (0.36s) fast per-base macro ability glance min-dwell
 (define MAX-COALESCED-SAT-BATCHES-PER-VISIT 2) ; pro-data: <=2 coalesced box-click saturation batches per base visit (mineral + gas)
@@ -116,13 +117,19 @@
    '((baneling . 4121) (morph-baneling . 4121)
      (ravager . 2330) (morph-ravager . 2330)
      (lurker . 2332) (lurker-mp . 2332) (morph-lurker . 2332)
-     (brood-lord . 1372) (broodlord . 1372)
+     (brood-lord . 1372) (broodlord . 1372) (morph-brood-lord . 1372)
      (overseer . 1448) (morph-overseer . 1448)
-     (overlord-transport . 2708) (dropperlord . 2708)
+     (overlord-transport . 2708) (dropperlord . 2708) (morph-overlord-transport . 2708)
      (archon . 1766) (morph-archon . 1766) (archon-warp . 1766)
-     (lair . 1216) (hive . 1218) (greater-spire . 1220)
-     (orbital-command . 1516) (planetary-fortress . 1450)
-     (warp-gate . 1518) (warpgate . 1518) (gateway . 1520)
+     (lair . 1216) (morph-lair . 1216)
+     (hive . 1218) (morph-hive . 1218)
+     (greater-spire . 1220) (morph-greater-spire . 1220)
+     (lurker-den . 2112) (lurker-den-mp . 2112)
+     (morph-lurker-den . 2112) (morph-lurker-den-mp . 2112)
+     (orbital-command . 1516) (morph-orbital-command . 1516)
+     (planetary-fortress . 1450) (morph-planetary-fortress . 1450)
+     (warp-gate . 1518) (warpgate . 1518) (morph-warpgate . 1518) (morph-warp-gate . 1518)
+     (gateway . 1520) (morph-gateway . 1520)
      (siege-mode . 388) (morph-siege-mode . 388)
      (unsiege . 390) (unsiege-mode . 390) (morph-unsiege . 390)
      (hellbat . 1998) (morph-hellbat . 1998)
@@ -335,9 +342,9 @@
   (list->seteqv
    '(;; Stop / Hold / Cancel
      4 18 314 3665 3793
-     ;; Zerg Train & Larva/Structure Morphs (excludes Archon 1766 which is viewport)
+     ;; Zerg Train & Larva/Structure/Cocoon Morphs (excludes Archon 1766 which is viewport)
      1342 1343 1344 1345 1346 1348 1351 1352 1353 1354 1356 1632
-     80 4121 1216 1218 1220 1372 1448 2330 2332 2708
+     80 4121 1156 1162 1216 1218 1220 1372 1448 2112 2330 2332 2708
      ;; Terran Train, Structure Morphs, In-Place Addons
      524 560 561 562 563 591 594 595 596 597 614 620 621 622 623 624 626
      1450 1516 421 422 454 455 487 488 3682 3683
@@ -464,8 +471,8 @@
                                       #:target-y ty
                                       #:target-unit-tag target-unit-tag))
                '())]
-          ;; Structure morphs routed through build (Lair/Hive/OC/PF/GreaterSpire)
-          [(memv bid '(1216 1218 1220 1450 1516))
+          ;; Structure morphs routed through build (Lair/Hive/OC/PF/GreaterSpire/LurkerDen-morph)
+          [(memv bid '(1216 1218 1220 1450 1516 2112))
            (list (make-intent-cmd #:source 'macro-morph-bldg
                                   #:priority prio
                                   #:squad-or-group-id 'cg-macro-th
@@ -1105,17 +1112,35 @@
      (scan-bldg-list! (frame-perception-ally-ths fp))
      (scan-bldg-list! (frame-perception-ally-prod-bldgs fp))
      (scan-bldg-list! (frame-perception-ally-tech-bldgs fp))
+     (define ally-bt (and (frame-perception? fp) (frame-perception-ally-by-tag fp)))
      (for ([it (in-list intents)])
        (when (and (not (enemy-base-mineral-drill-exploit? fp it))
                   (eq? (effective-intent-locality it) 'global-hotkey))
          (define tags (intent-cmd-unit-tags it))
          (when (and (pair? tags)
-                    (not (for/and ([t (in-list tags)]) (set-member? bound-set t)))
                     (not (larva-at-cg4-fn tags)))
-           (define-values (ax ay has-xy?)
-             (resolve-intent-viewport-anchor fp it cam-x0 cam-y0))
-           (when has-xy?
-             (push-cand! ax ay)))))
+           (define unbound-tags
+             (filter (lambda (t)
+                       (and (not (set-member? bound-set t))
+                            (not (larva-at-cg4-fn (list t)))))
+                     tags))
+           (when (pair? unbound-tags)
+             (define pushed-any? #f)
+             (when (hash? ally-bt)
+               (for ([ut (in-list unbound-tags)])
+                 (unless (set-member? seen-tags ut)
+                   (define ue (hash-ref ally-bt ut #f))
+                   (when ue
+                     (define-values (ux uy uok?) (fp-rec-xy ue))
+                     (when uok?
+                       (set-add! seen-tags ut)
+                       (set! pushed-any? #t)
+                       (push-cand! ux uy))))))
+             (unless pushed-any?
+               (define-values (ax ay has-xy?)
+                 (resolve-intent-viewport-anchor fp it cam-x0 cam-y0))
+               (when has-xy?
+                 (push-cand! ax ay)))))))
      (define cands (reverse rev-cands))
      (cond
        [(null? cands) '()]
@@ -1339,6 +1364,41 @@
   (when fix-now?
     (selection-batcher-sync-onscreen-groups! sb fp eff-cam-x eff-cam-y #t))
 
+  (define post-cgs-ht (selection-batcher-control-groups-hash sb))
+  (define post-bound-tags-set
+    (for/fold ([s (seteqv)]) ([(_idx ts) (in-hash post-cgs-ht)])
+      (for/fold ([s2 s]) ([t (in-list ts)])
+        (set-add s2 t))))
+  (define post-ally-bt
+    (and fp-live-units? (frame-perception-ally-by-tag fp)))
+  (define post-cg4-coords
+    (if fp-live-units?
+        (for/fold ([acc '()]) ([htag (in-list (hash-ref post-cgs-ht 4 '()))]) ; governor-param: CG 4 TownHalls
+          (define hu (hash-ref post-ally-bt htag #f))
+          (define-values (hx hy hok?) (fp-rec-xy hu))
+          (if hok? (cons (cons hx hy) acc) acc))
+        '()))
+  (define (tag-admissible-global-hotkey? it t)
+    (or (not fp-live-units?)
+        (set-member? post-bound-tags-set t)
+        (and (pair? post-cg4-coords)
+             (let ([u (hash-ref post-ally-bt t #f)])
+               (and (hash? u)
+                    (eq? (hash-ref u 'type (hash-ref u 'unit-type #f)) 'larva)
+                    (let-values ([(lx ly lok?) (fp-rec-xy u)])
+                      (and lok?
+                           (for/or ([hxy (in-list post-cg4-coords)])
+                             (<= (fairplay-dist2d lx ly (car hxy) (cdr hxy)) 7.5))))))) ; physics: SC2 Hatchery larva spawn ring radius
+        (and fix-now?
+             (let ([e (hash-ref post-ally-bt t #f)])
+               (if e
+                   (let-values ([(ux uy uok?) (fp-rec-xy e)])
+                     (and uok? (in-fairplay-viewport? eff-cam-x eff-cam-y ux uy)))
+                   (let ([tx (intent-cmd-target-x it)]
+                         [ty (intent-cmd-target-y it)])
+                     (and (or (not (= tx 0.0)) (not (= ty 0.0))) ; physics: non-origin fallback target coordinate
+                          (in-fairplay-viewport? eff-cam-x eff-cam-y tx ty))))))))
+
   ;; 5. Gate every intent by strict locality across ALL priorities (P0..P4)
   (define locality-admitted '())
   (define onscreen-sat-by-base (make-hasheq))
@@ -1350,21 +1410,20 @@
       (define loc (effective-intent-locality it))
       (case loc
         [(global-hotkey)
-         ;; Global hotkey macro requires producer structures to be bound in CG 0..9
-         ;; (or Zerg Larva spawned at a Hatchery/Lair/Hive bound in CG 4 via standard
-         ;; 4 -> S Select Larva CommandCard hotkey, or currently visible on the fixated screen).
+         ;; Partition producer/morph tags into admissible-tags (bound in CG 0..9, Larva at a CG 4
+         ;; Hatchery/Lair/Hive, or inside the fixated 24x18 viewport) and unbound-offscreen-tags so a
+         ;; single newly finished unbound facility or rallied unit never poisons the bound batch!
          (define tags (intent-cmd-unit-tags it))
-         (define bound-ok?
-           (or (not fp-live-units?)
-               (selection-batcher-group-contains-all? sb '(0 1 2 3 4 5 6 7 8 9) tags) ; physics: SC2 10 control groups 0..9
-               (larva-at-cg4-hatchery? tags)
-               (let-values ([(ax ay has-xy?) (resolve-intent-viewport-anchor fp it eff-cam-x eff-cam-y)])
-                 (and fix-now? has-xy? (in-fairplay-viewport? eff-cam-x eff-cam-y ax ay)))))
-         (cond
-           [bound-ok?
-            (set! locality-admitted (cons it locality-admitted))]
-           [else
-            (set! offscreen-withheld (add1 offscreen-withheld))])]
+         (define-values (admissible-tags unbound-offscreen-tags)
+           (partition (lambda (t) (tag-admissible-global-hotkey? it t)) tags))
+         (when (pair? admissible-tags)
+           (set! locality-admitted
+                 (cons (if (null? unbound-offscreen-tags)
+                           it
+                           (struct-copy intent-cmd it [unit-tags admissible-tags]))
+                       locality-admitted)))
+         (when (pair? unbound-offscreen-tags)
+           (set! offscreen-withheld (add1 offscreen-withheld)))]
 
         [(minimap-coarse)
          (define tx (intent-cmd-target-x it))

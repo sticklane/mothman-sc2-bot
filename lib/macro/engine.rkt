@@ -286,6 +286,7 @@
              'chrono-hint-targets (if hints (bo-energy-hints-chrono-targets hints) '()))]
 
     [else
+     (define active-tumor-cnt (resolve-active-tumor-count input fp))
      (define queen-dec
        (plan-zerg-queen-macro-abilities
         #:queens (frame-perception-ally-queens fp)
@@ -293,9 +294,11 @@
         #:loop frame
         #:perception fp
         #:under-pressure? under-pressure?
+        #:active-tumor-count active-tumor-cnt
         #:supply-used (macro-step-input-supply-used input)
         #:total-larva-count (macro-step-input-larva-count input)))
      (hasheq 'race 'Zerg
+             'active-tumor-count active-tumor-cnt
              'queen-decision queen-dec)]))
 
 (define (clamp-fl v lo hi)
@@ -578,11 +581,21 @@
   (define bel-enemy-val-now
     (max home-val-34
          (exact->inexact (if sum (opponent-world-summary-believed-total-army-value sum) 0))))
+  (define rdy-eng (macro-step-input-ready-bldg-counts input))
+  (define r-bases-eng
+    (max 1
+         (case race
+           [(Zerg)    (count-equivalent-structures rdy-eng 'hatchery)]
+           [(Protoss) (count-equivalent-structures rdy-eng 'nexus)]
+           [else      (count-equivalent-structures rdy-eng 'command-center)])))
   ;; Law A (`#5171242` fix): `'T0-survival` combat units only preempt `'T1-core` tech/enabler
-  ;; reservations when home is under immediate threat AND `army_parity < 0.85`!
+  ;; reservations when home is under immediate threat (`< 3` bases or enemy within `26t` of TH)
+  ;; AND `army_parity < 0.85`!
   (set-ledger-crisis-preempt?!
    ledger
    (and real-home-threat?
+        (or (< r-bases-eng 3) ; pro-data: < 3 bases early/2-base defense allows crisis preemption
+            (and (frame-perception? fp) (fp-enemy-near-th-26? fp)))
         (< ally-val-now (* 0.85 (max 150.0 bel-enemy-val-now))))) ; governor-param: < 0.85 army parity crisis preemption gate
 
   (define-values (bo-world bo-scouts)
@@ -609,14 +622,25 @@
   ;; Stage 3: Worker, Expansion & TownHall Governor (Disjoint P/T workers -> Expand -> OC/PF)
   (define we-plan
     (plan-worker-and-expand! st ledger input bo-front #:goals goals))
+  (define posture-now (worker-expand-plan-posture we-plan))
+  (define imminent-home-danger-eng?
+    (or real-home-threat?
+        (eq? posture-now 'defend-worker-rush)
+        (and (eq? posture-now 'defend-rush)
+             (or (< r-bases-eng 3) ; pro-data: < 3 bases rush defense holds home guard
+                 (and (frame-perception? fp) (fp-enemy-near-th-38? fp))))))
   (define imminent-crisis-outnumbered?
-    (and (or real-home-threat?
-             (memq (worker-expand-plan-posture we-plan) '(defend-worker-rush defend-rush)))
+    (and imminent-home-danger-eng?
+         (or (eq? posture-now 'defend-worker-rush)
+             (< r-bases-eng 3) ; pro-data: mature >= 3-base economy protects T1-core Spire/Stargate/+2/+3 escrow unless breached <= 26t
+             (and (frame-perception? fp) (fp-enemy-near-th-26? fp)))
          (or (< ally-val-now (* 0.85 (max 150.0 bel-enemy-val-now))) ; governor-param: < 0.85 value parity
              (< ally-sup-now (* 0.85 (max 4.0 home-sup-34 (worker-expand-plan-army-safety-floor we-plan))))))) ; governor-param: < 0.85 supply parity
   (set-ledger-crisis-preempt?! ledger imminent-crisis-outnumbered?)
 
   ;; Post-190 Maxout Supply-Cycling & T1 Clutter Suppression (`endgame-supply-cycling.rkt`)
+  (define-values (owm-enemy-base-pts enemy-main-x enemy-main-y)
+    (resolve-endgame-enemy-bases-and-main input owm fp))
   (define cycling-dir
     (evaluate-maxout-supply-cycling
      race
@@ -626,11 +650,13 @@
      #:gas (resource-ledger-avail-gas ledger)
      #:mineral-rate (resource-ledger-m-rate-sec ledger)
      #:gas-rate (resource-ledger-g-rate-sec ledger)
+     #:enemy-base-pts owm-enemy-base-pts
+     #:enemy-main-x enemy-main-x
+     #:enemy-main-y enemy-main-y
      #:desired-comp-mix (macro-engine-state-last-comp-mix st)
      #:ready-bldg-counts (macro-step-input-ready-bldg-counts input)
      #:researched-upgrades (macro-step-input-researched-upgrades input)
-     #:under-immediate-attack? (memq (worker-expand-plan-posture we-plan)
-                                     '(defend-worker-rush defend-rush))
+     #:under-immediate-attack? imminent-home-danger-eng?
      #:perception fp))
   (define suppressed-t1
     (if (maxout-cycling-directive-suppress-t1-fillers? cycling-dir)
@@ -662,6 +688,9 @@
   (unless infra-ran?
     (set! desired-addons
           (run-infra-scaler! ledger input bo-front we-plan comp-mix)))
+
+  ;; Stage 5c: Endgame Split-Map Continuous Pre-Expansion, Orthogonal T3 Pre-Unlock & Air Chaining
+  (apply-endgame-split-map-goals! ledger input owm fp r-bases-eng workers-now imminent-home-danger-eng?)
 
   ;; Decoupled Gas Stoichiometry Report (`G*` strictly independent of `worker-target` & mineral `sav=`)
   (define gas-pull-cnt
@@ -783,3 +812,227 @@
    (macro-step-output-telemetry-line out)
    flow-demand
    (macro-step-output-desired-addons out)))
+
+;; =============================================================================
+;; Wave 32 Tail Helpers (fixed positional arity for 100% `.zo` linklet invariance)
+;; =============================================================================
+
+(define ENGINE-SINGLETON-TECH-SYMS
+  '(spawning-pool roach-warren baneling-nest hydralisk-den lurker-den lurker-den-mp
+    infestation-pit spire greater-spire ultralisk-cavern
+    cybernetics-core twilight-council robotics-bay templar-archive dark-shrine fleet-beacon
+    ghost-academy fusion-core))
+
+(define (resolve-active-tumor-count input fp)
+  (define anchors (macro-step-input-anchors-xy input))
+  (define explicit-cnt
+    (and (hash? anchors)
+         (let ([v (hash-ref anchors 'active-tumor-count #f)])
+           (and (real? v) (max 0 (inexact->exact (floor v)))))))
+  (cond
+    [explicit-cnt explicit-cnt]
+    [else
+     (define tot (macro-step-input-total-bldg-counts input))
+     (define units (macro-step-input-unit-counts input))
+     (define from-tot
+       (+ (ht-int tot 'creep-tumor 0)
+          (ht-int tot 'creep-tumor-burrowed 0)
+          (ht-int tot 'creep-tumor-queen 0)))
+     (define from-units
+       (+ (ht-int units 'creep-tumor 0)
+          (ht-int units 'creep-tumor-burrowed 0)
+          (ht-int units 'creep-tumor-queen 0)))
+     (define from-fp
+       (if (frame-perception? fp)
+           (+ (fp-ally-total-count fp 'creep-tumor)
+              (fp-ally-total-count fp 'creep-tumor-burrowed)
+              (fp-ally-total-count fp 'creep-tumor-queen))
+           0))
+     (max from-tot from-units from-fp)]))
+
+(define (resolve-endgame-enemy-bases-and-main input owm fp)
+  (define anchors (macro-step-input-anchors-xy input))
+  (define anchor-main
+    (and (hash? anchors)
+         (or (let ([p (hash-ref anchors 'enemy-main #f)])
+               (and (pair? p) (real? (car p)) (real? (cdr p))
+                    (cons (exact->inexact (car p)) (exact->inexact (cdr p)))))
+             (let ([ex (hash-ref anchors 'enemy-x #f)]
+                   [ey (hash-ref anchors 'enemy-y #f)])
+               (and (real? ex) (real? ey)
+                    (cons (exact->inexact ex) (exact->inexact ey)))))))
+  (define anchor-pts
+    (if (and (hash? anchors) (list? (hash-ref anchors 'enemy-base-pts #f)))
+        (filter (lambda (p) (and (pair? p) (real? (car p)) (real? (cdr p))))
+                (hash-ref anchors 'enemy-base-pts '()))
+        '()))
+  (define owm-pts
+    (if owm (owm-confirmed-enemy-base-pts owm) '()))
+  (define ring-pts
+    (if owm
+        (for/list ([pe (in-list (owm-expansion-ring-pad-entries owm))]
+                   #:when (and (pad-belief-entry? pe)
+                               (eq? (pad-belief-entry-state pe) 'confirmed-base)))
+          (cons (exact->inexact (pad-belief-entry-x pe))
+                (exact->inexact (pad-belief-entry-y pe))))
+        '()))
+  (define fp-pts
+    (if (frame-perception? fp)
+        (filter-map
+         (lambda (th)
+           (and (hash? th)
+                (real? (hash-ref th 'x #f))
+                (real? (hash-ref th 'y #f))
+                (cons (exact->inexact (hash-ref th 'x))
+                      (exact->inexact (hash-ref th 'y)))))
+         (frame-perception-enemy-ths fp))
+        '()))
+  (define merged-pts
+    (let loop ([rem (append anchor-pts owm-pts ring-pts fp-pts)] [acc '()])
+      (cond
+        [(null? rem) (reverse acc)]
+        [else
+         (define p (car rem))
+         (define px (exact->inexact (car p)))
+         (define py (exact->inexact (cdr p)))
+         (define dup?
+           (for/or ([q (in-list acc)])
+             (define dx (- px (car q)))
+             (define dy (- py (cdr q)))
+             (<= (+ (* dx dx) (* dy dy)) 64.0))) ; physics: 8.0t^2 duplicate enemy TownHall pad dedup radius
+         (loop (cdr rem) (if dup? acc (cons (cons px py) acc)))])))
+  (define main-pt
+    (or anchor-main
+        (and (pair? owm-pts) (car owm-pts))
+        (and (pair? merged-pts) (car merged-pts))))
+  (values merged-pts
+          (and main-pt (car main-pt))
+          (and main-pt (cdr main-pt))))
+
+(define (apply-endgame-split-map-goals! ledger input owm fp r-bases workers imminent-home-danger?)
+  (define sup-used (macro-step-input-supply-used input))
+  (define avail-m (resource-ledger-avail-min ledger))
+  (define avail-g (resource-ledger-avail-gas ledger))
+  (define has-min-core-resv?
+    (for/or ([rv (in-list (resource-ledger-reservations ledger))])
+      (define rq (ledger-reservation-req rv))
+      (and (eq? (ledger-request-tier rq) 'T1-core)
+           (> (ledger-request-min-cost rq) 0))))
+  (when (and (>= r-bases 3) ; pro-data: >= 3 ready bases before endgame split-map planner engages
+             (not imminent-home-danger?)
+             (or (>= avail-m 1200) ; pro-data: >= 1200M mineral bank split-map / remax window
+                 (and (>= sup-used 184) ; pro-data: >= 184 supply near-maxout pre-unlock window
+                      (>= avail-m 450)  ; physics: >= 450M ensures +2/+3 250M upgrades are never starved
+                      (not has-min-core-resv?))))
+    (define race (macro-step-input-race input))
+    (define rdy (macro-step-input-ready-bldg-counts input))
+    (define tot0 (macro-step-input-total-bldg-counts input))
+    (define r-upgs (macro-step-input-researched-upgrades input))
+    (define p-upgs0 (macro-step-input-pending-upgrades input))
+    (define live-tot (make-hasheq))
+    (when (hash? tot0)
+      (for ([(k v) (in-hash tot0)])
+        (hash-set! live-tot k (ht-int tot0 k 0))))
+    (define live-p-upgs p-upgs0)
+    (for ([req (in-list (ledger-committed-requests ledger))])
+      (define rid (ledger-request-id req))
+      (if (eq? (ledger-request-action-kind req) 'research)
+          (unless (memq rid live-p-upgs)
+            (set! live-p-upgs (cons rid live-p-upgs)))
+          (hash-set! live-tot rid (+ (hash-ref live-tot rid 0) (ledger-request-count req)))))
+    (for ([res (in-list (resource-ledger-reservations ledger))])
+      (define req (ledger-reservation-req res))
+      (define rid (ledger-request-id req))
+      (if (eq? (ledger-request-action-kind req) 'research)
+          (unless (memq rid live-p-upgs)
+            (set! live-p-upgs (cons rid live-p-upgs)))
+          (hash-set! live-tot rid (+ (hash-ref live-tot rid 0) (ledger-request-count req)))))
+    (define t-bases
+      (max r-bases
+           (case race
+             [(Zerg)    (count-equivalent-structures live-tot 'hatchery)]
+             [(Protoss) (count-equivalent-structures live-tot 'nexus)]
+             [else      (count-equivalent-structures live-tot 'command-center)])))
+    (define-values (min-half-sec exp-bases _rem-val)
+      (if (frame-perception? fp)
+          (fp-base-half-depletion-horizon-sec fp)
+          (values +inf.0 0 0.0)))
+    (define anti-hint (if owm (owm-anti-counter-t3-recommendation owm) #f))
+    (define split-plan
+      (plan-endgame-split-map-goals
+       race
+       #:active-bases r-bases
+       #:total-bases t-bases
+       #:depleting-bases exp-bases
+       #:min-base-half-deplete-sec min-half-sec
+       #:expiring-base-count exp-bases
+       #:minerals avail-m
+       #:gas avail-g
+       #:supply-used sup-used
+       #:workers workers
+       #:ready-bldg-counts rdy
+       #:total-bldg-counts live-tot
+       #:researched-upgrades r-upgs
+       #:pending-upgrades live-p-upgs
+       #:enemy-anti-counter-hint anti-hint
+       #:under-rush-crisis? imminent-home-danger?))
+    (define units (macro-step-input-unit-counts input))
+    (define refusals (macro-step-input-physical-refusals input))
+    (define frame (macro-step-input-frame input))
+    (for ([g (in-list (endgame-split-map-plan-goal-specs split-plan))])
+      (define gid (endgame-goal-spec-id g))
+      (define gkind (endgame-goal-spec-kind g))
+      (define gtgt (endgame-goal-spec-target-count g))
+      (define node (lookup-sc2-tech-node gid))
+      (when (and node
+                 (not (refusal-active? refusals gid frame))
+                 (tech-prereqs-ready? gid rdy units r-upgs))
+        (define cur-cnt
+          (if (eq? gkind 'research)
+              (if (or (memq gid r-upgs) (memq gid live-p-upgs)) 1 0)
+              (count-equivalent-structures live-tot gid)))
+        (define eff-tgt
+          (if (memq gid ENGINE-SINGLETON-TECH-SYMS)
+              (min 1 gtgt)
+              gtgt))
+        (when (< cur-cnt eff-tgt)
+          (define slot (resolve-producer-slot-for-node ledger gid))
+          (define tier
+            (if (memq (endgame-goal-spec-track g) '(economy-expansion tech-infrastructure))
+                'T1-core
+                'T3-scaling))
+          (define mc (sc2-tech-node-min-cost node))
+          (define gc (sc2-tech-node-gas-cost node))
+          (define req
+            (ledger-request gid
+                            'infra
+                            tier
+                            (tech-node-action-kind node)
+                            mc
+                            gc
+                            0
+                            slot
+                            (tech-node-slot-duration-sec node)
+                            1
+                            #f
+                            (endgame-goal-spec-reason g)))
+          (define dt-fund
+            (max (/ (exact->inexact (max 0 (- mc (resource-ledger-avail-min ledger))))
+                    (max 0.5 (resource-ledger-m-rate-sec ledger))) ; physics: >= 0.5 M/s floor
+                 (if (> gc 0)
+                     (/ (exact->inexact (max 0 (- gc (resource-ledger-avail-gas ledger))))
+                        (max 0.25 (resource-ledger-g-rate-sec ledger))) ; physics: >= 0.25 G/s floor
+                     0.0)))
+          (cond
+            [(ledger-try-commit! ledger req)
+             (if (eq? gkind 'research)
+                 (set! live-p-upgs (cons gid live-p-upgs))
+                 (hash-set! live-tot gid (add1 (hash-ref live-tot gid 0))))]
+            [(and (eq? tier 'T1-core)
+                  (not (eq? (tech-node-action-kind node) 'morph-bldg))
+                  (<= dt-fund 28.0)) ; governor-param: <= 28.0s funding window for endgame expansion / orthogonal T3 unlock
+             (when (ledger-reserve! ledger req)
+               (if (eq? gkind 'research)
+                   (set! live-p-upgs (cons gid live-p-upgs))
+                   (hash-set! live-tot gid (add1 (hash-ref live-tot gid 0)))))])))))
+  (void))

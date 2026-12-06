@@ -117,10 +117,10 @@
 (define HMS-ESCROW-STARVE-MAX-FRAMES (SC2-SECONDS->FRAMES 45.0))  ; governor-param: <= 45.0s escrow starvation ceiling
 (define HMS-CLOAK-CHECK-FRAME        (SC2-SECONDS->FRAMES 245.0)) ; pro-data: 4:05 detection deadline vs 3:50 DT arrival
 (define HMS-FOURTH-DEADLINE-FRAME    (SC2-SECONDS->FRAMES 720.0)) ; pro-data: 12:00 split-map 4th base deadline
-(define HMS-SUPPLY-EVAL-MIN-FRAME    (SC2-SECONDS->FRAMES 30.0))  ; physics: evaluate supply-block ratio after 0:30 opening
+(define HMS-SUPPLY-EVAL-MIN-FRAME    (SC2-SECONDS->FRAMES 40.0))  ; physics: evaluate supply-block ratio after 0:40 14-Depot/Pylon/Overlord completion
 (define HMS-SUPPLY-DEADLOCK-FRAMES   (SC2-SECONDS->FRAMES 12.0))  ; physics: <= 12.0s max single supply-block duration
 (define HMS-PEACEFUL-SUPPLY-MAX      0.020)                       ; governor-param: < 2.0% peaceful supply-blocked ratio
-(define HMS-CRISIS-SUPPLY-MAX        0.040)                       ; governor-param: < 4.0% crisis supply-blocked ratio
+(define HMS-CRISIS-SUPPLY-MAX        0.035)                       ; governor-param: < 3.5% crisis supply-blocked ratio
 (define HMS-BRANCH-SWITCH-MAX-SEC    2.0)                         ; governor-param: < 2.0s reactive branch switch limit
 (define HMS-NAT-START-TOLERANCE-SEC  8.0)                         ; pro-data: natural started <= nat_sec + 8.0s
 (define HMS-THIRD-START-TOL-SEC      15.0)                        ; pro-data: 3rd base started <= third_sec + 15.0s
@@ -1900,9 +1900,11 @@
   (when (and (>= frame HMS-SUPPLY-EVAL-MIN-FRAME)
              (< post-sc SC2-MAX-SUPPLY))
     (set-hms-state-supply-eligible-steps! st (add1 (hms-state-supply-eligible-steps st)))
+    (define true-supply-blocked-now?
+      (and (>= post-su post-sc) (< post-sc SC2-MAX-SUPPLY)))
     (define hard-blocked-now?
-      (and (<= post-sl 0) (= post-pend-sup 0)))
-    (when hard-blocked-now?
+      (and true-supply-blocked-now? (= post-pend-sup 0)))
+    (when true-supply-blocked-now?
       (set-hms-state-supply-blocked-steps! st (add1 (hms-state-supply-blocked-steps st))))
     (if hard-blocked-now?
         (begin

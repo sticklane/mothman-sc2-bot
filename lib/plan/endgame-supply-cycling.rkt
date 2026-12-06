@@ -1118,20 +1118,42 @@
 
      (define ally-cx (if (> ally-pos-cnt 0) (/ ally-cx-sum ally-pos-cnt) #f))
      (define ally-cy (if (> ally-pos-cnt 0) (/ ally-cy-sum ally-pos-cnt) #f))
+     (define army-near-home-48?
+       (and ally-cx ally-cy
+            (for/or ([th (in-list eff-ally-ths)])
+              (define-values (tx ty) (entity-xy th))
+              (and tx ty (<= (dist-sq ally-cx ally-cy tx ty) 2304.0))))) ; physics: 48.0t^2 home-territory perimeter around own TownHall
+     (define imminent-home-danger?
+       (or under-immediate-attack?
+           enemy-near-base-38?
+           army-near-home-48?))
+     (define active-midmap-brawl?
+       (and ally-cx ally-cy
+            (>= (for/sum ([en (in-list armed-enemies)])
+                  (define-values (ex ey) (entity-xy en))
+                  (if (and ex ey (<= (dist-sq ally-cx ally-cy ex ey) 400.0)) ; physics: 20.0t^2 active weapon-engagement clash radius
+                      1
+                      0))
+                3))) ; physics: >= 3 armed enemies actively engaging main army centroid
      (define enemy-near-army-28?
-       (or (and (frame-perception? fp)
+       (if (frame-perception? fp)
+           (and (or imminent-home-danger? active-midmap-brawl?)
                 ally-cx ally-cy
                 (fp-active-enemy-combat-within? fp ally-cx ally-cy SC2-ENDGAME-ARMY-THREAT-GUARD-DIST))
-           (and ally-cx ally-cy
-                (for/or ([en (in-list armed-enemies)])
-                  (define-values (ex ey) (entity-xy en))
-                  (and ex ey (<= (dist-sq ally-cx ally-cy ex ey) army-guard-r2))))
-           (for*/or ([au (in-list eff-allies)]
-                     #:when (and (entity-alive? au) (entity-sym au))
-                     [en (in-list armed-enemies)])
-             (define-values (ax ay) (entity-xy au))
-             (define-values (ex ey) (entity-xy en))
-             (and ax ay ex ey (<= (dist-sq ax ay ex ey) army-guard-r2)))))
+           (or (and ally-cx ally-cy
+                    (for/or ([en (in-list armed-enemies)])
+                      (define-values (ex ey) (entity-xy en))
+                      (and ex ey (<= (dist-sq ally-cx ally-cy ex ey) army-guard-r2))))
+               (for*/or ([au (in-list eff-allies)]
+                         #:when (and (entity-alive? au)
+                                     (entity-sym au)
+                                     (or (not ally-cx)
+                                         (let-values ([(ax ay) (entity-xy au)])
+                                           (and ax ay (<= (dist-sq ax ay ally-cx ally-cy) 576.0))))) ; physics: 24.0t^2 main-army cohesion radius excludes stray scouts
+                         [en (in-list armed-enemies)])
+                 (define-values (ax ay) (entity-xy au))
+                 (define-values (ex ey) (entity-xy en))
+                 (and ax ay ex ey (<= (dist-sq ax ay ex ey) army-guard-r2))))))
 
      (define guard-blocked? (or enemy-near-base-38? enemy-near-army-28?))
 

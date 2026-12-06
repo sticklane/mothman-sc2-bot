@@ -32,6 +32,7 @@
 
 (provide (struct-out fairplay-trace-ev)
          BANNED-EXPLOIT-IDENTIFIERS
+         GLOBAL-MACRO-NONE-ABILITY-IDS
          audit-static-fairplay
          parse-fairplay-game-events
          controller-step-results->trace-events
@@ -444,8 +445,10 @@
                     (define cocoon-morph?
                       (and (= cg-id 10)
                            (pair? add-tags)
+                           (ormap (lambda (t) (tag-is-cocoon-or-egg-at? t gl*)) add-tags)
                            (for/and ([t (in-list add-tags)])
-                             (tag-is-cocoon-or-egg-at? t gl*))))
+                             (or (memv t prev-sel)
+                                 (tag-is-cocoon-or-egg-at? t gl*)))))
                     (values ns (or death-shrink? cocoon-morph?))]
                    [else (values '() #f)]))
                (fairplay-trace-ev gl* uid 'sel-delta (list cg-id new-sel passive-cand?))]
@@ -596,6 +599,9 @@
 ;; 3. Controller Step-Result -> SC2 Replay Trace Converter
 ;; =============================================================================
 
+;; Strict lockstep global-hotkey NoTarget macro & morph table shared with Layer 4.5
+(define GLOBAL-MACRO-NONE-ABILITY-IDS GLOBAL-HOTKEY-NONE-IDS)
+
 (define (wire-ab-id->abil-kind ab-id tk)
   (cond
     [(memv ab-id '(166 295 298 1183 3666)) 'worker-gather]
@@ -604,6 +610,7 @@
     [(memv ab-id '(16 17 19 20 3794 3795)) 'move]
     [(memv ab-id '(18 3793)) 'hold]
     [(memv ab-id '(23 24 25 3674)) 'attack]
+    [(and (eq? tk 'none) (set-member? GLOBAL-MACRO-NONE-ABILITY-IDS ab-id)) 'global-macro]
     [(eq? (classify-ability-locality ab-id tk) 'viewport-screen) 'viewport-action]
     [else 'global-macro]))
 

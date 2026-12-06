@@ -42,6 +42,14 @@
                   ally-forward-or-proxy-structure?
                   rt-zero-econ-last-stand?)
          (only-in "../lib/sc2-protobuf-ws.rkt"
+                  encode-uint32
+                  encode-int32
+                  encode-float32
+                  encode-point2d
+                  encode-submessage-field
+                  decode-sc2-response
+                  sc2-response-observation
+                  sc2-observation->runtime-obs-hash
                   sc2-raw-camera-move?
                   sc2-raw-unit-command?
                   sc2-raw-unit-command-ability-id
@@ -856,8 +864,8 @@
                                        60.0 48.0)
                       2.0))
           (set! glance-jump-frame frame)
-          ;; Verify brief 18-loop macro glance dwell!
-          (check-equal? (attention-feedback-dwell-remaining-loops fb) 18)
+          ;; Verify brief 16-loop macro glance dwell!
+          (check-equal? (attention-feedback-dwell-remaining-loops fb) OVERDUE-MACRO-GLANCE-DWELL-LOOPS)
           (check-false (attention-feedback-fixation-ready? fb)))
         (when (and glance-jump-frame
                    (not army-return-frame)
@@ -881,9 +889,9 @@
                 (format "Expected base-expand within <= 100 loops (4.5s), got ~a" (- expand-placed-frame 8)))
     ;; 4-loop fixation lock honored between jump and placement
     (check-true (>= (- expand-placed-frame glance-jump-frame) 4))
-    ;; Camera returned cleanly to main-army right after >= 18f glance dwell!
+    ;; Camera returned cleanly to main-army right after >= 16f glance dwell!
     (check-true (integer? army-return-frame))
-    (check-true (<= 18 (- army-return-frame glance-jump-frame) 24))
+    (check-true (<= OVERDUE-MACRO-GLANCE-DWELL-LOOPS (- army-return-frame glance-jump-frame) 24))
     ;; 2. Next home glance serviced worker-saturation (3666) at base-1 cleanly!
     (check-true (integer? sat-transferred-frame))
     (check-true (<= (- sat-transferred-frame army-return-frame) 104))
@@ -1507,7 +1515,7 @@
                                      60.0 48.0)
                     4.0))
         (set! bind-jump-frame frame)
-        (check-equal? (attention-feedback-dwell-remaining-loops fb) 18)
+        (check-equal? (attention-feedback-dwell-remaining-loops fb) OVERDUE-MACRO-GLANCE-DWELL-LOOPS)
         (check-false (attention-feedback-fixation-ready? fb)))
       (when (and (not bound-frame)
                  (memv 502 (hash-ref cgs 4 '()))
@@ -3085,7 +3093,247 @@
                  'base-x 34.0 'base-y 74.0 'natural-x 58.0 'natural-y 74.0 'enemy-x 146.0 'enemy-y 74.0
                  'ally-buildings (list (hash 'id 63001 'type 'hatchery 'x 34.0 'y 74.0 'hp 1500 'max-hp 1500 'build-progress 1.0))
                  'ally-units (list (hash 'id 63201 'type 'larva 'x 34.0 'y 73.0 'hp 25 'max-hp 25)))))
-    (check-false (rt-zero-econ-last-stand? rt-rec)))))
+    (check-false (rt-zero-econ-last-stand? rt-rec)))
+
+  ;; ===========================================================================
+  ;; Wave 32 Regression Tests:
+  ;;   (a) 2-wing Storm split during 18f cooldown & <4-unit wing splits step to
+  ;;       safe wing instead of Storm midpoint (0 FP-8 violations)
+  ;;   (b) Mixed bound+unbound Barracks/Zergling batches admit bound/on-screen
+  ;;       tags immediately while withholding only unbound off-screen tags
+  ;;   (c) Effect metadata preservation (type, x, y, alliance, friendly?, owner,
+  ;;       radius, effect-id) across decode-effect-bytes & runtime obs hashes
+  ;; ===========================================================================
+
+  (test-case "Wave 32 (a): 2-wing Storm split during 18f cooldown or <4-unit wing steps to safe wing instead of Storm midpoint"
+    (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                  #:initial-cam-x 100.0
+                                                  #:initial-cam-y 100.0))
+    (define marines-8
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 70101 i) 'type 'marine
+              'x (if (< i 4) 98.5 101.5) 'y 100.0
+              'hp 45 'max-hp 45)))
+    (define fp-storm
+      (build-frame-perception 100 marines-8 '() '() '() #:race 'Terran))
+
+    ;; Frame 100 (cooldown ready, 4+4 tags, Storm centered at (100.0, 100.0)):
+    ;; Emits 2 legal 4-unit lateral wing batches to (95.0, 100.0) and (105.0, 100.0).
+    (define r100
+      (step-human-attention-controller!
+       ctrl fp-storm 100
+       (list (make-intent-cmd #:source 'tactical-viewport #:priority 1 #:squad-or-group-id 'main-army
+                              #:unit-tags '(70101 70102 70103 70104) #:ability-id 16 #:target-kind 'point
+                              #:target-x 95.0 #:target-y 100.0 #:allow-2box-split? #t)
+             (make-intent-cmd #:source 'tactical-viewport #:priority 1 #:squad-or-group-id 'main-army
+                              #:unit-tags '(70105 70106 70107 70108) #:ability-id 16 #:target-kind 'point
+                              #:target-x 105.0 #:target-y 100.0 #:allow-2box-split? #t))))
+    (define cmds-100 (fairplay-step-result-wire-unit-commands r100))
+    (check-equal? (length cmds-100) 2)
+
+    ;; Frame 104 (dt = 4 < 18f cooldown active! Storm centered at (100.0, 100.0)):
+    ;; Re-emitted 2-wing split (5 left -> (94.0, 96.0), 3 right -> (106.0, 104.0)) MUST select
+    ;; the larger safe wing (94.0, 96.0) in 1 legal 8-tag batch and NEVER average into (98.5, 99.0) inside Storm!
+    (define r104
+      (step-human-attention-controller!
+       ctrl fp-storm 104
+       (list (make-intent-cmd #:source 'tactical-viewport #:priority 1 #:squad-or-group-id 'main-army
+                              #:unit-tags '(70101 70102 70103 70104 70105) #:ability-id 16 #:target-kind 'point
+                              #:target-x 94.0 #:target-y 96.0 #:allow-2box-split? #t)
+             (make-intent-cmd #:source 'tactical-viewport #:priority 1 #:squad-or-group-id 'main-army
+                              #:unit-tags '(70106 70107 70108) #:ability-id 16 #:target-kind 'point
+                              #:target-x 106.0 #:target-y 104.0 #:allow-2box-split? #t))))
+    (define cmds-104 (fairplay-step-result-wire-unit-commands r104))
+    (check-equal? (length cmds-104) 1)
+    (define c104 (car cmds-104))
+    (check-equal? (fairplay-unit-cmd-unit-tags c104) '(70101 70102 70103 70104 70105 70106 70107 70108))
+    (check-true (< (fairplay-dist2d (fairplay-unit-cmd-target-x c104)
+                                    (fairplay-unit-cmd-target-y c104)
+                                    94.0 96.0)
+                   0.01)
+                (format "Expected safe larger wing (94.0, 96.0), got (~a, ~a)"
+                        (fairplay-unit-cmd-target-x c104) (fairplay-unit-cmd-target-y c104)))
+    (check-true (> (fairplay-dist2d (fairplay-unit-cmd-target-x c104)
+                                    (fairplay-unit-cmd-target-y c104)
+                                    100.0 100.0)
+                   5.0)
+                "2-wing split during 18f cooldown must NEVER collapse toward Storm center (100, 100)")
+
+    ;; Frame 200 (cooldown ready, 2+5 asymmetric <4-unit wing split around Nova at (100.0, 100.0)):
+    ;; Selects the 5-unit right wing (105.0, 102.0) for all 7 units in 1 batch (0 FP-8 violations).
+    (define r200
+      (step-human-attention-controller!
+       ctrl fp-storm 200
+       (list (make-intent-cmd #:source 'tactical-viewport #:priority 1 #:squad-or-group-id 'main-army
+                              #:unit-tags '(70101 70102) #:ability-id 16 #:target-kind 'point
+                              #:target-x 95.0 #:target-y 98.0 #:allow-2box-split? #t)
+             (make-intent-cmd #:source 'tactical-viewport #:priority 1 #:squad-or-group-id 'main-army
+                              #:unit-tags '(70103 70104 70105 70106 70107) #:ability-id 16 #:target-kind 'point
+                              #:target-x 105.0 #:target-y 102.0 #:allow-2box-split? #t))))
+    (define cmds-200 (fairplay-step-result-wire-unit-commands r200))
+    (check-equal? (length cmds-200) 1)
+    (define c200 (car cmds-200))
+    (check-equal? (fairplay-unit-cmd-unit-tags c200) '(70101 70102 70103 70104 70105 70106 70107))
+    (check-true (< (fairplay-dist2d (fairplay-unit-cmd-target-x c200)
+                                    (fairplay-unit-cmd-target-y c200)
+                                    105.0 102.0)
+                   0.01))
+
+    (define split-trace
+      (controller-step-results->trace-events (list (cons 100 r100) (cons 104 r104) (cons 200 r200))
+                                             #:initial-cam-xy '(100.0 . 100.0)))
+    (define split-audit
+      (audit-event-trace-fairplay split-trace 1000
+                                  #:initial-cam-xy '(100.0 . 100.0)
+                                  #:combat-army-count 8
+                                  #:strict-bot? #t))
+    (check-true (hash-ref (hash-ref split-audit 'gates) 'FP8_VIEWPORT_LOCALITY_AND_BATCHING)))
+
+  (test-case "Wave 32 (b): Mixed bound+unbound Barracks/Zergling batch admits bound/on-screen tags immediately and withholds only unbound off-screen tags"
+    ;; 1. Verify OVERDUE-MACRO-MAX-SPM = 40.0, OVERDUE-MACRO-GLANCE-DWELL-LOOPS = 16, and lockstep morph IDs
+    (check-equal? OVERDUE-MACRO-MAX-SPM 40.0)
+    (check-equal? OVERDUE-MACRO-GLANCE-DWELL-LOOPS 16)
+    (check-equal? GLOBAL-HOTKEY-NONE-IDS GLOBAL-MACRO-NONE-ABILITY-IDS)
+    (for ([ab-id '(1450 1220 2112 1156 1162 80 4121 2330 2332 1448 1372)])
+      (check-true (set-member? GLOBAL-HOTKEY-NONE-IDS ab-id)
+                  (format "Expected ability ~a in GLOBAL-HOTKEY-NONE-IDS" ab-id))
+      (check-true (set-member? GLOBAL-MACRO-NONE-ABILITY-IDS ab-id)
+                  (format "Expected ability ~a in GLOBAL-MACRO-NONE-ABILITY-IDS" ab-id))
+      (check-equal? (classify-ability-locality ab-id 'none) 'global-hotkey))
+    (check-equal? (resolve-symbol-ability-id 'morph-bldg 'morph-lurker-den) 2112)
+    (check-equal? (resolve-symbol-ability-id 'build 'lurker-den) 1163)
+    (check-equal? (classify-ability-locality 1156 'point) 'viewport-screen)
+    (check-equal? (classify-ability-locality 1162 'point) 'viewport-screen)
+
+    ;; 2. Mixed Terran Barracks batch: 71001 & 71002 bound in CG 5 at (32, 32), 71003 unbound off-screen at (60, 48),
+    ;;    while camera is fixated on main-army fight at (120, 120).
+    (define ctrl-t (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                    #:initial-cam-x 120.0
+                                                    #:initial-cam-y 120.0))
+    (attention-controller-bind-control-group! ctrl-t 4 '(71000))
+    (attention-controller-bind-control-group! ctrl-t 5 '(71001 71002))
+    (define fp-terran
+      (build-frame-perception
+       100
+       (list (hash 'id 71101 'type 'marine 'x 120.0 'y 120.0 'hp 45 'max-hp 45))
+       (list (hash 'id 71000 'type 'command-center 'x 32.0 'y 32.0 'build-progress 1.0)
+             (hash 'id 71001 'type 'barracks 'x 34.0 'y 32.0 'build-progress 1.0)
+             (hash 'id 71002 'type 'barracks 'x 37.0 'y 32.0 'build-progress 1.0)
+             (hash 'id 71003 'type 'barracks 'x 60.0 'y 48.0 'build-progress 1.0))
+       '() '() #:race 'Terran))
+    (define mixed-rax-it
+      (make-intent-cmd #:source 'macro-train #:priority 1 #:squad-or-group-id 'cg-macro-prod
+                       #:unit-tags '(71001 71002 71003) #:ability-id 560 #:target-kind 'none
+                       #:target-x 34.0 #:target-y 32.0))
+    (define army-bid
+      (list (make-camera-bid #:region-id 'main-army #:focus-x 120.0 #:focus-y 120.0
+                             #:salience 0.95 #:urgent-crisis? #t #:min-dwell-loops 24)))
+    (define rt-100 (step-human-attention-controller! ctrl-t fp-terran 100 (list mixed-rax-it) army-bid))
+    ;; Zero camera jump on frame 100, bound 71001 & 71002 fire 560 immediately, unbound 71003 withheld!
+    (check-false (fairplay-step-result-wire-camera-action rt-100))
+    (define cmds-rt-100 (fairplay-step-result-wire-unit-commands rt-100))
+    (check-equal? (length cmds-rt-100) 1)
+    (check-equal? (fairplay-unit-cmd-ability-id (car cmds-rt-100)) 560)
+    (check-equal? (fairplay-unit-cmd-unit-tags (car cmds-rt-100)) '(71001 71002))
+    (check-equal? (fairplay-telemetry-offscreen-queued-for-cam (fairplay-step-result-telemetry rt-100)) 1)
+
+    ;; 3. Mixed Zerg Baneling morph (4121): 72001..72003 bound in CG 1 (at (60, 48)), 72004 unbound on-screen at (118, 120),
+    ;;    and 72005 newly rallied unbound off-screen at (32, 32) while camera is fixated at (120, 120).
+    (define ctrl-z (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Zerg)
+                                                    #:initial-cam-x 120.0
+                                                    #:initial-cam-y 120.0))
+    (attention-controller-bind-control-group! ctrl-z 4 '(72000))
+    (attention-controller-bind-control-group! ctrl-z 1 '(72001 72002 72003))
+    (define fp-zerg
+      (build-frame-perception
+       100
+       (list (hash 'id 72001 'type 'zergling 'x 60.0 'y 48.0 'hp 35 'max-hp 35)
+             (hash 'id 72002 'type 'zergling 'x 60.5 'y 48.0 'hp 35 'max-hp 35)
+             (hash 'id 72003 'type 'zergling 'x 61.0 'y 48.0 'hp 35 'max-hp 35)
+             (hash 'id 72004 'type 'zergling 'x 118.0 'y 120.0 'hp 35 'max-hp 35)
+             (hash 'id 72005 'type 'zergling 'x 32.0 'y 32.0 'hp 35 'max-hp 35))
+       (list (hash 'id 72000 'type 'hatchery 'x 32.0 'y 32.0 'build-progress 1.0))
+       '() '() #:race 'Zerg))
+    (define mixed-bane-it
+      (make-intent-cmd #:source 'macro-train #:priority 1 #:squad-or-group-id 'cg-macro-prod
+                       #:unit-tags '(72001 72002 72003 72004 72005) #:ability-id 4121 #:target-kind 'none
+                       #:target-x 60.0 #:target-y 48.0))
+    (define rz-100 (step-human-attention-controller! ctrl-z fp-zerg 100 (list mixed-bane-it) army-bid))
+    (check-false (fairplay-step-result-wire-camera-action rz-100))
+    (define cmds-rz-100 (fairplay-step-result-wire-unit-commands rz-100))
+    (check-equal? (length cmds-rz-100) 1)
+    (check-equal? (fairplay-unit-cmd-ability-id (car cmds-rz-100)) 4121)
+    (check-equal? (fairplay-unit-cmd-unit-tags (car cmds-rz-100)) '(72001 72002 72003 72004))
+    (check-equal? (fairplay-telemetry-offscreen-queued-for-cam (fairplay-step-result-telemetry rz-100)) 1)
+
+    (define z-trace
+      (controller-step-results->trace-events (list (cons 100 rz-100)) #:initial-cam-xy '(120.0 . 120.0)))
+    (define z-audit
+      (audit-event-trace-fairplay z-trace 1000 #:initial-cam-xy '(120.0 . 120.0) #:strict-bot? #t))
+    (check-true (hash-ref z-audit 'pass))
+    (for ([gk '(FP5_HUMAN_APM_AND_BURST
+                FP6_HUMAN_EPM_AND_SPAM_RATIO
+                FP7_HUMAN_SPM_AND_FIXATION_DWELL
+                FP8_VIEWPORT_LOCALITY_AND_BATCHING)])
+      (check-true (hash-ref (hash-ref z-audit 'gates) gk))))
+
+  (test-case "Wave 32 (c): Effect metadata (type, effect-id, x, y, alliance, friendly?, owner, radius) preserved end-to-end"
+    (define (enc-effect eff-id pts alliance owner radius)
+      (bytes-append
+       (encode-uint32 1 eff-id)
+       (apply bytes-append
+              (for/list ([pt (in-list pts)])
+                (encode-submessage-field 2 (encode-point2d (car pt) (cdr pt)))))
+       (encode-int32 3 alliance)
+       (encode-int32 4 owner)
+       (encode-float32 5 radius)))
+    (define raw-bytes
+      (bytes-append
+       ;; Friendly Blinding Cloud (effect-id=10, alliance=1, owner=1, radius=2.0)
+       (encode-submessage-field 5 (enc-effect 10 '((74.5 . 82.0)) 1 1 2.0))
+       ;; Hostile Liberator Defender Zone (effect-id=9, alliance=4, owner=2, radius=5.0)
+       (encode-submessage-field 5 (enc-effect 9 '((96.0 . 64.0)) 4 2 5.0))
+       ;; Hostile Nuke Persistent (effect-id=7, alliance=4, owner=2, radius=8.0)
+       (encode-submessage-field 5 (enc-effect 7 '((32.5 . 36.5)) 4 2 8.0))
+       ;; Hostile Temporal Field -> normalized type 'force-field, effect-id=4, radius=1.5
+       (encode-submessage-field 5 (enc-effect 4 '((50.0 . 52.0)) 4 2 1.5))))
+    (define obs-inner (bytes-append (encode-uint32 9 600) (encode-submessage-field 5 raw-bytes)))
+    (define resp-obs (encode-submessage-field 3 obs-inner))
+    (define full-resp (bytes-append (encode-submessage-field 10 resp-obs) (encode-int32 99 3)))
+    (define dec (decode-sc2-response full-resp))
+    (define obs-h (sc2-observation->runtime-obs-hash (sc2-response-observation dec)))
+    (define effs (hash-ref obs-h 'effects '()))
+    (check-equal? (length effs) 4)
+
+    (define e-cloud (first effs))
+    (check-equal? (hash-ref e-cloud 'type) 'blinding-cloud)
+    (check-equal? (hash-ref e-cloud 'effect-id) 10)
+    (check-true (< (abs (- (hash-ref e-cloud 'x) 74.5)) 1e-3))
+    (check-true (< (abs (- (hash-ref e-cloud 'y) 82.0)) 1e-3))
+    (check-equal? (hash-ref e-cloud 'alliance) 1)
+    (check-true (hash-ref e-cloud 'friendly?))
+    (check-equal? (hash-ref e-cloud 'owner) 1)
+    (check-true (< (abs (- (hash-ref e-cloud 'radius) 2.0)) 1e-3))
+
+    (define e-lib (second effs))
+    (check-equal? (hash-ref e-lib 'type) 'liberator-defender-zone)
+    (check-equal? (hash-ref e-lib 'effect-id) 9)
+    (check-equal? (hash-ref e-lib 'alliance) 4)
+    (check-false (hash-ref e-lib 'friendly?))
+    (check-equal? (hash-ref e-lib 'owner) 2)
+    (check-true (< (abs (- (hash-ref e-lib 'radius) 5.0)) 1e-3))
+
+    (define e-nuke (third effs))
+    (check-equal? (hash-ref e-nuke 'type) 'nuke-persistent)
+    (check-equal? (hash-ref e-nuke 'effect-id) 7)
+    (check-false (hash-ref e-nuke 'friendly?))
+    (check-true (< (abs (- (hash-ref e-nuke 'radius) 8.0)) 1e-3))
+
+    (define e-tf (fourth effs))
+    (check-equal? (hash-ref e-tf 'type) 'force-field)
+    (check-equal? (hash-ref e-tf 'effect-id) 4)
+    (check-false (hash-ref e-tf 'friendly?))
+    (check-true (< (abs (- (hash-ref e-tf 'radius) 1.5)) 1e-3)))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

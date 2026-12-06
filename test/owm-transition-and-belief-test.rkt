@@ -618,7 +618,48 @@
   (check-eq! (sub1 (vector-length (struct->vector sig-680))) 38
              "owm-control-signals arity = 38")
   (check-eq! (sub1 (vector-length (struct->vector owm-680))) 20
-             "opponent-world-model arity = 20"))
+             "opponent-world-model arity = 20")
+
+  ;; (g) Wave 32: Mass-Reaper rush posterior calibration (>= 0.78 on 6 Reapers vs 0.0 on lone FE Reaper)
+  (define owm-1reaper (make-opponent-world-model 'Terran))
+  (define sum-1reaper
+    (step-opponent-world-model!
+     owm-1reaper
+     (mk-obs 3584 #:our-race 'Zerg #:enemy-race 'Terran
+             #:our-workers 24 #:our-bases 2 #:our-army-val-weighted 200.0
+             #:enemy-buildings
+             (list (hasheq 'id 3101 'type 'orbital-command 'x 160.0 'y 160.0 'build-progress 1.0)
+                   (hasheq 'id 3102 'type 'command-center  'x 140.0 'y 148.0 'build-progress 1.0)
+                   (hasheq 'id 3103 'type 'barracks        'x 152.0 'y 156.0 'build-progress 1.0))
+             #:enemy-units
+             (list (hasheq 'id 3201 'type 'reaper 'x 62.0 'y 42.0 'hp 60)))))
+  (check-approx! (owm-inferred-proxy-rush-floor sum-1reaper) 0.0 1e-6
+                 "w32-a1: lone 1-Reaper 2-CC FE scout keeps Reaper rush floor at 0.0")
+
+  (define owm-6reaper (make-opponent-world-model 'Terran))
+  (define six-reapers
+    (for/list ([i (in-range 6)])
+      (hasheq 'id (+ 3300 i) 'type 'reaper 'x (+ 58.0 (* 0.5 i)) 'y 40.0 'hp 60)))
+  (define sum-6reaper
+    (step-opponent-world-model!
+     owm-6reaper
+     (mk-obs 4032 #:our-race 'Protoss #:enemy-race 'Terran
+             #:our-workers 26 #:our-bases 2 #:our-army-val-weighted 300.0
+             #:enemy-buildings
+             (list (hasheq 'id 3110 'type 'command-center 'x 160.0 'y 160.0 'build-progress 1.0))
+             #:enemy-units six-reapers)))
+  (define floor-6reaper (owm-inferred-proxy-rush-floor sum-6reaper))
+  (define sum-floor-6reaper (opponent-world-summary-rush-posterior-floor sum-6reaper))
+  (define branch-6reaper (owm-timing-branch-posteriors sum-6reaper #:our-race 'Protoss))
+  (check-true! (and (>= floor-6reaper 0.78) (<= floor-6reaper 0.96))
+               (format "w32-a2: 6-Reaper rush inferred floor in [0.78, 0.96] (got ~a)" floor-6reaper))
+  (check-true! (>= sum-floor-6reaper 0.78)
+               (format "w32-a3: 6-Reaper summary rush-posterior-floor >= 0.78 (got ~a)" sum-floor-6reaper))
+  (check-true! (>= (apply-worker-rush-posterior-floor 0.05 sum-6reaper) 0.78)
+               "w32-a4: apply-worker-rush-posterior-floor lifts 0.05 peaceful prior to >= 0.78 on 6 Reapers")
+  (check-true! (>= (hash-ref branch-6reaper 'proxy-aggro 0.0) 0.65)
+               (format "w32-a5: 6-Reaper timing branch posterior assigns dominant proxy-aggro (got ~a)"
+                       (hash-ref branch-6reaper 'proxy-aggro 0.0))))
 
 (printf "\nOWM Transition & Belief Suite: ~a passed, ~a failed.\n"
         pass-count (length fail-msgs))

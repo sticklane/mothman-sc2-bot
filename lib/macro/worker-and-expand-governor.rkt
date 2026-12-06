@@ -468,12 +468,6 @@
          (or (owm-control-signals-stopped-expanding? sig)
              (and sum (opponent-world-summary-stopped-expanding? sum)))
          (verified-enemy-stopped-expanding? owm fp race enemy-race frame)))
-  (define proxy-p
-    (if (verified-proxy-or-missing-prod? owm fp enemy-race frame)
-        (max 0.70 ; pro-data: >= 0.70 arrival probability on verified physical/scouted proxy
-             (owm-inferred-proxy-rush-floor owm)
-             (owm-control-signals-inferred-proxy-rush-floor sig))
-        0.0))
   (define owm-known-units
     (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
   (define owm-cal-units (owm-calibrated-unit-counts owm))
@@ -485,6 +479,20 @@
     (max (ht-int owm-cal-units sym 0)
          (ht-int owm-known-units sym 0)
          (ht-int fp-enemy-units sym 0)))
+  (define raw-owm-rush-floor
+    (max (owm-inferred-proxy-rush-floor owm)
+         (owm-control-signals-inferred-proxy-rush-floor sig)
+         (if sum (opponent-world-summary-rush-posterior-floor sum) 0.0)))
+  (define confirmed-reaper-rush?
+    (and (>= (enemy-unit-cnt 'reaper) 2) ; pro-data: >= 2 observed Reapers confirms multi-Reaper pressure
+         (>= raw-owm-rush-floor 0.78)))  ; pro-data: >= 0.78 calibrated Reaper rush floor
+  (define proxy-p
+    (cond
+      [confirmed-reaper-rush? raw-owm-rush-floor]
+      [(verified-proxy-or-missing-prod? owm fp enemy-race frame)
+       (max 0.70 ; pro-data: >= 0.70 arrival probability on verified physical/scouted proxy
+            raw-owm-rush-floor)]
+      [else 0.0]))
   (define owm-raider-val
     (+ (* 100.0 (exact->inexact (enemy-unit-cnt 'reaper)))   ; physics: 50M/50G cliff-jumping Reaper raider value
        (* 200.0 (exact->inexact (enemy-unit-cnt 'mutalisk))) ; physics: 100M/100G flying Mutalisk pack value
@@ -1014,8 +1022,55 @@
       [else
        (prog->pretrain 0.50)])) ; physics: 50% progress fallback for 1 completing TH (never multiplied by pend-bases)
   (define std-g (max 0 (- r-geysers rich-geysers)))
+  ;; Deduplicate grounded completed TownHalls at 14.0t when full perception is present
+  ;; so in-base macro Hatcheries / extra CCs never inflate mineral-line or geyser-vent counts!
+  (define fp-grounded-ready-th-pts
+    (if (frame-perception? fp)
+        (filter-map
+         (lambda (th)
+           (and (hash? th)
+                (not (eq? (hash-ref th 'flying? #f) #t))
+                (not (eq? (hash-ref th 'is-flying #f) #t))
+                (>= (exact->inexact (hash-ref th 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)
+                (real? (hash-ref th 'x #f))
+                (real? (hash-ref th 'y #f))
+                (cons (exact->inexact (hash-ref th 'x))
+                      (exact->inexact (hash-ref th 'y)))))
+         (frame-perception-ally-ths fp))
+        '()))
+  (define dedup-ready-th-pts
+    (reverse
+     (for/fold ([acc '()]) ([pt (in-list fp-grounded-ready-th-pts)])
+       (if (for/or ([ex (in-list acc)])
+             (define dx (- (car pt) (car ex)))
+             (define dy (- (cdr pt) (cdr ex)))
+             (<= (+ (* dx dx) (* dy dy)) 196.0)) ; physics: 14.0t^2 distinct expansion pad separation
+           acc
+           (cons pt acc)))))
+  (define active-mining-bases
+    (if (and (pair? dedup-ready-th-pts)
+             (>= (length fp-grounded-ready-th-pts) r-bases))
+        (max 1 (length dedup-ready-th-pts))
+        (max 1 r-bases)))
+  (define ready-safe-bases
+    (if (and (frame-perception? fp) (pair? dedup-ready-th-pts))
+        (let* ([egrid (frame-perception-enemy-all-grid fp)]
+               [overrun-cnt
+                (for/sum ([pt (in-list dedup-ready-th-pts)])
+                  (define inner-val 0.0)
+                  (fp-grid-for-each-within
+                   egrid (car pt) (cdr pt) 13.0 ; physics: 13.0t direct mineral-line overrun radius
+                   (lambda (e _d2)
+                     (unless (or (fp-entry-bldg? e) (fp-entry-true-worker? e))
+                       (set! inner-val
+                             (+ inner-val
+                                (exact->inexact (sc2-combat-unit-resource-value (fp-entry-sym e)))))))
+                   #:include-bldgs? #f)
+                  (if (>= inner-val 300.0) 1 0))]) ; physics: >= 300 combat value inside mineral line = overrun
+          (max 1 (- active-mining-bases overrun-cnt)))
+        active-mining-bases))
   (define w-phys
-    (+ (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (max 1 r-bases))
+    (+ (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE active-mining-bases)
        (* SC2-IDEAL-WORKERS-PER-GEYSER std-g)
        (* 2 rich-geysers) ; physics: rich geyser saturates efficiently with ~2 harvesters
        pretrain-pend))
@@ -1133,15 +1188,40 @@
       [(and (>= r-bases 4) cap-air-turtle-regime?) 60] ; pro-data: 60 SCVs on 4+ bases funds 6-8 gas anti-capital air
       [cap-air-turtle-regime?                      52] ; pro-data: 52 SCVs on 3 bases funds 6-gas Starport transition
       [else                                        46])) ; pro-data: >= 46w floor on 3+ bases fixes 1-base-skewed TvT curve
+  (define midgame-sat-floor-active?
+    (and handoff-active?
+         (not (memq posture '(defend-worker-rush cheese-commit)))
+         (or (>= sec 300.0) ; pro-data: >= 5:00 midgame saturation floor prevents 16..22 W* collapse
+             (>= active-mining-bases 3)))) ; pro-data: >= 3 ready mining bases requires multi-base worker floor
+  (define midgame-base-sat-floor
+    (if midgame-sat-floor-active?
+        (let* ([raw-fl (min race-macro-cap
+                            (+ (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE ready-safe-bases)
+                               (* SC2-IDEAL-WORKERS-PER-GEYSER std-g)
+                               (* 2 rich-geysers)))] ; physics: 16*ready_safe_bases + 3*std_geysers + 2*rich_geysers
+               [curve-paced-fl
+                (cond
+                  [(>= sec 510.0) raw-fl] ; pro-data: >= 8:30 saturates all active bases up to race_macro_cap (fixes 55w cap on 8b)
+                  [(eq? posture 'defend-rush)
+                   (min raw-fl (max 48 base-pro-ceil))] ; pro-data: >= 48w floor on 3+ bases under defend-rush (fixes 16..22 W* collapse)
+                  [else
+                   (min raw-fl base-pro-ceil)])]) ; pro-data: < 8:30 tracks empirical pro worker ramp without starving 6m/8m army
+          (if (and (eq? race 'Zerg)
+                   timing-hold-active?
+                   (not (eq? posture 'defend-rush)))
+              (min WE-ZERG-TIMING-WORKER-CAP curve-paced-fl)
+              curve-paced-fl))
+        0))
   (define eff-pro-ceil
-    (if (and (eq? race 'Terran)
-             handoff-active?
-             (memq posture '(macro-expand counter-timing anti-turtle))
-             (>= r-bases 3)     ; pro-data: >= 3 ready bases unlocks multi-base mirror worker floor
-             (>= sec 330.0)     ; pro-data: >= 5:30 3-base saturation window
-             (>= g-workers-prelim 0.50)) ; governor-param: >= 0.50 neural worker activation
-        (max base-pro-ceil (min w-phys terran-multi-base-floor))
-        base-pro-ceil))
+    (max midgame-base-sat-floor
+         (if (and (eq? race 'Terran)
+                  handoff-active?
+                  (memq posture '(macro-expand counter-timing anti-turtle))
+                  (>= r-bases 3)     ; pro-data: >= 3 ready bases unlocks multi-base mirror worker floor
+                  (>= sec 330.0)     ; pro-data: >= 5:30 3-base saturation window
+                  (>= g-workers-prelim 0.50)) ; governor-param: >= 0.50 neural worker activation
+             (max base-pro-ceil (min w-phys terran-multi-base-floor))
+             base-pro-ceil)))
   (define w-star
     (max SC2-STARTING-WORKERS
          (min (or bo-w-cap race-macro-cap)
@@ -1186,6 +1266,8 @@
        (max 0.68 raw-goal-larva-frac)] ; governor-param: >= 0.68 Drone Larva share replaces lost workers when safe
       [(and post-pressure-catchup? (< workers 32)) ; pro-data: < 32w post-cheese catch-up prioritizes steady Drone recovery
        (max 0.65 raw-goal-larva-frac)] ; governor-param: >= 0.65 Drone Larva recovery floor when home is safe
+      [(and (eq? posture 'defend-rush) (>= active-mining-bases 3) (< workers 44)) ; pro-data: < 44w on 3+ bases under defend-rush prevents Drone collapse
+       (max 0.35 raw-goal-larva-frac)] ; governor-param: >= 0.35 Larva Drone share on under-saturated 3+ bases
       [else raw-goal-larva-frac]))
 
   ;; 4 & 5. Paced Expansion Escrow vs Disjoint TownHall Worker Continuity (Law B):
@@ -1346,6 +1428,36 @@
                'orbital-command)))
     (when morph-sym
       (define mnode (lookup-sc2-tech-node morph-sym))
+      (define pf-hint-xy
+        (and (eq? morph-sym 'planetary-fortress)
+             (let* ([anch (macro-step-input-anchors-xy input)]
+                    [main-p (and (hash? anch)
+                                 (let ([mp (or (hash-ref anch 'main #f) (hash-ref anch 'base #f))])
+                                   (and (pair? mp) (real? (car mp)) (real? (cdr mp))
+                                        (cons (exact->inexact (car mp)) (exact->inexact (cdr mp))))))]
+                    [bare-ccs
+                     (if (frame-perception? fp)
+                         (filter-map
+                          (lambda (th)
+                            (and (hash? th)
+                                 (eq? (or (hash-ref th 'type #f) (hash-ref th 'unit-type #f)) 'command-center)
+                                 (not (eq? (hash-ref th 'flying? #f) #t))
+                                 (>= (exact->inexact (hash-ref th 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)
+                                 (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))
+                                 (cons (exact->inexact (hash-ref th 'x)) (exact->inexact (hash-ref th 'y)))))
+                          (frame-perception-ally-ths fp))
+                         '())])
+               (cond
+                 [(and (pair? bare-ccs) main-p)
+                  (car (sort bare-ccs >
+                             #:key (lambda (p)
+                                     (define dx (- (car p) (car main-p)))
+                                     (define dy (- (cdr p) (cdr main-p)))
+                                     (+ (* dx dx) (* dy dy)))))]
+                 [(pair? bare-ccs) (last bare-ccs)]
+                 [(hash? anch)
+                  (or (hash-ref anch 'fourth #f) (hash-ref anch 'third #f))]
+                 [else #f]))))
       (define mreq
         (ledger-request morph-sym
                         'worker-expand
@@ -1357,7 +1469,7 @@
                         'townhall-bare
                         (tech-node-slot-duration-sec mnode)
                         1
-                        #f
+                        pf-hint-xy
                         'morph-bare-townhall))
       (unless (ledger-try-commit! ledger mreq)
         (ledger-reserve! ledger mreq))))
@@ -1368,8 +1480,12 @@
          (> (bo-front-result-active-gas-pull-count bo-front) 0)))
   (define prev-flow (macro-engine-state-last-flow-report st))
   (define max-rdy-gas-rate-min (* 54.0 3.0 (exact->inexact r-geysers))) ; physics: 162 G/min per active saturated geyser
+  (define min-surplus-gas-starved-we?
+    (and (> (macro-step-input-minerals input) 900) ; governor-param: > 900M mineral float unlocks missing geysers
+         (< (macro-step-input-gas input) 200)))     ; governor-param: < 200G gas scarcity under > 900M surplus
   (define flow-wants-geyser?
-    (or (and (>= r-bases 2) (= active-t-geysers 0) (< (macro-step-input-gas input) 300)) ; physics: 0 active geysers on >=2b needs replacement
+    (or min-surplus-gas-starved-we?
+        (and (>= r-bases 2) (= active-t-geysers 0) (< (macro-step-input-gas input) 300)) ; physics: 0 active geysers on >=2b needs replacement
         (and post-pressure-catchup?
              (< active-t-geysers (if (>= t-bases 2) 2 1))
              (< (macro-step-input-gas input) 200)) ; physics: < 200G post-pressure catch-up restores 1-2 active geysers
@@ -1377,8 +1493,19 @@
              (> (flow-stoichiometry-report-gas-demand-rate prev-flow)
                 (* 1.12 (max 50.0 max-rdy-gas-rate-min))))))
   (define pro-geysers0 (pro-target-geysers-at race enemy-race frame workers t-bases))
+  (define max-vents-on-active-bases
+    (* SC2-GEYSERS-PER-BASE (max 1 active-mining-bases)))
+  (define same-step-geysers
+    (+ (for/sum ([req (in-list (ledger-committed-requests ledger))]
+                 #:when (eq? (ledger-request-id req) geyser-sym))
+         (ledger-request-count req))
+       (for/sum ([res (in-list (resource-ledger-reservations ledger))]
+                 #:when (eq? (ledger-request-id (ledger-reservation-req res)) geyser-sym))
+         (ledger-request-count (ledger-reservation-req res)))))
   (define pro-geysers
     (cond
+      [min-surplus-gas-starved-we?
+       (max pro-geysers0 max-vents-on-active-bases)]
       [(and cap-air-turtle-regime? (>= r-bases 4) (< (macro-step-input-gas input) 450)) ; physics: < 450G funds heavy Starport/FleetBeacon/Spire fleet
        (max pro-geysers0 8)]
       [(and cap-air-turtle-regime? (>= r-bases 3) (< (macro-step-input-gas input) 450)) ; physics: < 450G funds 3-base 6-gas anti-capital tech
@@ -1389,7 +1516,7 @@
   (define min-starved-surplus-gas?
     (and (< (macro-step-input-minerals input) WE-GEYSER-MIN-STARVED-CUTOFF)
          (>= (macro-step-input-gas input) WE-GEYSER-SURPLUS-GAS-CUTOFF)))
-  (define max-geysers-by-workers
+  (define max-geysers-by-workers0
     (cond
       [(>= workers 66) 8] ; pro-data: >= 66 workers unlocks 7th-8th late-game geysers
       [(and (>= workers 52) (>= r-bases 4) cap-air-turtle-regime?) 8] ; pro-data: >= 52w on 4+ bases funds 8-gas anti-capital fleet
@@ -1401,17 +1528,25 @@
       [(>= workers 20) 2] ; pro-data: >= 20 workers unlocks 2nd geyser
       [(and post-pressure-catchup? (>= workers 18) (>= t-bases 2)) 2] ; pro-data: >= 18w with Natural started unlocks 2nd geyser
       [else            1]))
+  (define max-geysers-by-workers
+    (min max-vents-on-active-bases
+         (if min-surplus-gas-starved-we?
+             (max max-geysers-by-workers0
+                  (quotient (max 0 (- workers 10)) SC2-IDEAL-WORKERS-PER-GEYSER)) ; physics: preserve >=10 mineral workers
+             max-geysers-by-workers0)))
   (define free-geyser-vents-on-ready-bases?
-    (< occ-geyser-vents (* SC2-GEYSERS-PER-BASE (max 1 r-bases))))
+    (< (+ occ-geyser-vents same-step-geysers) max-vents-on-active-bases))
+  (define eff-active-t-geysers (+ active-t-geysers same-step-geysers))
+  (define eff-pend-geysers (+ pend-geysers same-step-geysers))
   (define posture-allows-geyser?
     (and (not (eq? posture 'defend-worker-rush))
          (or (not (eq? posture 'defend-rush))
-             (and (= active-t-geysers 0)
+             (and (= eff-active-t-geysers 0)
                   (>= workers 15) ; pro-data: >= 15 workers can spare 1 geyser without collapsing mineral defense
                   (>= (resource-ledger-avail-min ledger) 150)) ; physics: >= 150M emergency 0-gas recovery on 1+ base
              (and (>= r-bases 2) ; pro-data: >= 2 bases midgame rush-hold replaces depleted/missing geysers
                   (>= (resource-ledger-avail-min ledger)
-                      (if (= active-t-geysers 0) 150 350)))))) ; physics: 150M emergency 0-gas replacement; 350M preserves Tank+Medivac liquidity
+                      (if (= eff-active-t-geysers 0) 150 350)))))) ; physics: 150M emergency 0-gas replacement; 350M preserves Tank+Medivac liquidity
 
   (when (and (or handoff-active?
                  (and post-pressure-catchup?
@@ -1421,9 +1556,9 @@
              (not (and catchup-nat-urgent? (reservation-has-expand? ledger)))
              posture-allows-geyser?
              free-geyser-vents-on-ready-bases?
-             (< active-t-geysers max-geysers-by-workers)
-             (< pend-geysers 2)
-             (or (< active-t-geysers pro-geysers)
+             (< eff-active-t-geysers max-geysers-by-workers)
+             (< eff-pend-geysers 2)
+             (or (< eff-active-t-geysers pro-geysers)
                  (and flow-wants-geyser? (< (macro-step-input-gas input) 300)))) ; physics: avoid extra geysers when floating >= 300G
     (define gnode (lookup-sc2-tech-node geyser-sym))
     (define g-tier (if (= active-t-geysers 0) 'T1-core 'T2-macro))

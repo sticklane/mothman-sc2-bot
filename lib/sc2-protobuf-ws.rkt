@@ -3224,7 +3224,11 @@
   (define positions (map decode-point2d-bytes (field-all-bytes fields 2)))
   (define alliance (field-first-varint fields 3 4))
   (define owner (field-first-varint fields 4 2))
-  (define radius (field-first-float32 fields 5 1.5))
+  (define radius
+    (let ([r (field-first-float32 fields 5 #f)])
+      (if (and (real? r) (> r 0.0) (not (nan? r)) (not (infinite? r)))
+          (exact->inexact r)
+          (sc2-live-effect-radius (effect-id->symbol eff-id) 1.5))))
   (sc2-effect eff-id positions alliance owner radius))
 
 (define (decode-power-source-bytes bstr)
@@ -6732,14 +6736,35 @@
     (filter (lambda (eb) (eq? (hash-ref eb 'is-proxy? #f) #t)) enemy-bldg-records))
 
   ;; Persistent effects + L59-P2 (`#1531` Live Div-5 Bug #1): live Nuke alert & exact coordinates!
+  ;; Wave 32: preserve `'alliance`, `'friendly?` (`= alliance 1`), `'owner`, `'radius`, and `'effect-id`.
   (define effect-records
     (apply append
            (for/list ([eff (in-list (sc2-observation-effects obs))])
-             (define esym (effect-id->symbol (sc2-effect-effect-id eff)))
+             (define eid (sc2-effect-effect-id eff))
+             (define esym (effect-id->symbol eid))
+             (define eff-alliance
+               (let ([a (sc2-effect-alliance eff)])
+                 (if (exact-integer? a) a 4))) ; physics: SC2 Alliance.Enemy = 4 fallback
+             (define eff-owner
+               (let ([o (sc2-effect-owner eff)])
+                 (if (exact-integer? o) o 2))) ; physics: opponent player-id 2 fallback
+             (define raw-rad (sc2-effect-radius eff))
+             (define eff-rad
+               (if (and (real? raw-rad)
+                        (> raw-rad 0.0)
+                        (let ([fr (exact->inexact raw-rad)])
+                          (and (not (nan? fr)) (not (infinite? fr)))))
+                   (exact->inexact raw-rad)
+                   (sc2-live-effect-radius esym 1.5))) ; physics: 1.5t SC2 Psi Storm default radius
              (for/list ([pt (in-list (sc2-effect-positions eff))])
                (hasheq 'type (if (memq esym '(temporal-field temporal-field-growing)) 'force-field esym)
+                       'effect-id eid
                        'x (sc2-point2d-x pt)
-                       'y (sc2-point2d-y pt))))))
+                       'y (sc2-point2d-y pt)
+                       'alliance eff-alliance
+                       'friendly? (= eff-alliance 1) ; physics: SC2 Alliance.Self = 1
+                       'owner eff-owner
+                       'radius eff-rad)))))
   (define nuke-points
     (for*/list ([eff (in-list (sc2-observation-effects obs))]
                 #:when (= (sc2-effect-effect-id eff) 7) ;; EffectId=7 NukePersistent

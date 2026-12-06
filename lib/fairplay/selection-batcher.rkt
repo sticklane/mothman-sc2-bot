@@ -594,14 +594,18 @@
             ORDER-MATCH-FRAC-THRESHOLD)])]))
 
 ;; Splits point-move/attack intents into 2 wing sub-boxes when allow-2box-split?
-;; is #t, cooldown >= 18 loops, and intents span >= 4.5 tiles; otherwise 1 squad box.
+;; is #t, cooldown >= 18 loops, intents span >= 4.5 tiles, and both wings have
+;; >= 4 units; when < 4 units on a wing or 18-loop cooldown is active on a
+;; >= 4.5-tile split, steps the entire cohort to the larger safe wing target
+;; (never averaging opposite wings into the hazard center).
 (define (collapse-squad-point-group sb grp-sym ab-id queue? intents frame live-combat-cnt)
   (define prio (apply min (map intent-cmd-priority intents)))
-  (define allow-2box?
+  (define want-2box?
     (and (ormap intent-cmd-allow-2box-split? intents)
-         (>= (length intents) 2)
-         (>= (- frame (hash-ref (selection-batcher-squad-2box-last-frame sb) grp-sym -1000))
-             FAIRPLAY-2BOX-SPLIT-CD-LOOPS)))
+         (>= (length intents) 2))) ; physics: >= 2 intents required to form 2 lateral wings
+  (define cd-ready?
+    (>= (- frame (hash-ref (selection-batcher-squad-2box-last-frame sb) grp-sym -1000)) ; governor-param: initial ready sentinel
+        FAIRPLAY-2BOX-SPLIT-CD-LOOPS))
   (define first-i (car intents))
   (define farthest-i
     (argmax (lambda (it)
@@ -616,10 +620,8 @@
                      (intent-cmd-target-x farthest-i)
                      (intent-cmd-target-y farthest-i)))
   (cond
-    [(and allow-2box? (>= span FAIRPLAY-2BOX-MIN-SEP-TILES))
-     (define ax (intent-cmd-target-x first-i))
-     (define ay (intent-cmd-target-y first-i))
-     ;; Pick seed A as farthest from first-i, and seed B as farthest from seed A
+    [(and want-2box? (>= span FAIRPLAY-2BOX-MIN-SEP-TILES))
+     ;; Pick seed B as farthest from first-i, and seed A as farthest from seed B
      (define bx (intent-cmd-target-x farthest-i))
      (define by (intent-cmd-target-y farthest-i))
      (define seed-a
@@ -637,34 +639,45 @@
        (canonical-sorted-tags (append-map intent-cmd-unit-tags wing-a)))
      (define wing-b-tags
        (canonical-sorted-tags (append-map intent-cmd-unit-tags wing-b)))
-     ;; Never split a 4..7-unit pack (or any squad where a wing has < 4 units) into < 4-unit sub-batches
+     ;; Never split a 4..7-unit pack (or any squad where a wing has < 4 units) into < 4-unit sub-batches,
+     ;; and never average opposite wings into the center of a Storm/Nova during cooldown!
      (define min-wing-tags 4) ; governor-param: >= 4 tags per wing preserves avg_combat_batch_tags >= 4.0
      (cond
-       [(or (< (length wing-a-tags) min-wing-tags)
-            (< (length wing-b-tags) min-wing-tags))
-        (collapse-single-point-batch prio grp-sym ab-id queue? intents)]
-       [else
+       [(and cd-ready?
+             (>= (length wing-a-tags) min-wing-tags)
+             (>= (length wing-b-tags) min-wing-tags))
         (hash-set! (selection-batcher-squad-2box-last-frame sb) grp-sym frame)
         (append (collapse-single-point-batch prio grp-sym ab-id queue? wing-a)
-                (collapse-single-point-batch prio grp-sym ab-id queue? wing-b))])]
+                (collapse-single-point-batch prio grp-sym ab-id queue? wing-b))]
+       [else
+        (define all-tags
+          (canonical-sorted-tags (append wing-a-tags wing-b-tags)))
+        (define chosen-wing
+          (if (>= (length wing-a-tags) (length wing-b-tags))
+              (if (pair? wing-a) wing-a intents)
+              (if (pair? wing-b) wing-b intents)))
+        (collapse-single-point-batch-with-tags prio ab-id queue? all-tags chosen-wing)])]
     [else
      (collapse-single-point-batch prio grp-sym ab-id queue? intents)]))
+
+(define (collapse-single-point-batch-with-tags prio ab-id queue? all-tags coord-intents)
+  (cond
+    [(or (null? all-tags) (null? coord-intents)) '()]
+    [else
+     (define-values (wx wy wtot)
+       (for/fold ([sx 0.0] [sy 0.0] [sw 0.0]) ([it (in-list coord-intents)])
+         (define w (max 1.0 (exact->inexact (length (intent-cmd-unit-tags it))))) ; physics: >= 1.0 tag weight
+         (values (fl+ sx (fl* w (intent-cmd-target-x it)))
+                 (fl+ sy (fl* w (intent-cmd-target-y it)))
+                 (fl+ sw w))))
+     (define cx (fl/ wx (max 1.0 wtot))) ; physics: non-zero denominator
+     (define cy (fl/ wy (max 1.0 wtot))) ; physics: non-zero denominator
+     (list (cons prio (fairplay-unit-cmd ab-id 'point cx cy 0 all-tags queue?)))]))
 
 (define (collapse-single-point-batch prio grp-sym ab-id queue? intents)
   (define all-tags
     (canonical-sorted-tags (append-map intent-cmd-unit-tags intents)))
-  (cond
-    [(null? all-tags) '()]
-    [else
-     (define-values (wx wy wtot)
-       (for/fold ([sx 0.0] [sy 0.0] [sw 0.0]) ([it (in-list intents)])
-         (define w (max 1.0 (exact->inexact (length (intent-cmd-unit-tags it)))))
-         (values (fl+ sx (fl* w (intent-cmd-target-x it)))
-                 (fl+ sy (fl* w (intent-cmd-target-y it)))
-                 (fl+ sw w))))
-     (define cx (fl/ wx (max 1.0 wtot)))
-     (define cy (fl/ wy (max 1.0 wtot)))
-     (list (cons prio (fairplay-unit-cmd ab-id 'point cx cy 0 all-tags queue?)))]))
+  (collapse-single-point-batch-with-tags prio ab-id queue? all-tags intents))
 
 ;; Coalesces validated intents into candidate `(cons priority fairplay-unit-cmd)` pairs.
 ;; Enforces:

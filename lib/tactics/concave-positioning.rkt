@@ -2091,11 +2091,15 @@
 (define (plan-fractional-siege-leapfrog
          units target-x target-y frame
          #:sieged-pred sieged-pred
+         #:in-range-pred [in-range-pred #f]
+         #:oor-frames-fn [oor-frames-fn #f]
+         #:min-oor-frames [min-oor-frames 0]
+         #:min-standoff-dist [min-standoff-d 10.2]
          #:anchor-fraction [anchor-fraction (/ 2.0 3.0)]
          #:step-dist [step-dist 4.5]
          #:min-leapfrog-dist [min-lf-d 10.0]
-         #:max-leapfrog-dist [max-lf-d 22.0]
-         #:cadence-frames [cadence-frames (SC2-SECONDS->FRAMES 4.0)]
+         #:max-leapfrog-dist [max-lf-d 26.0]
+         #:cadence-frames [cadence-frames (SC2-SECONDS->FRAMES 3.2)]
          #:defending-home? [defending-home? #f]
          #:outnumbered? [outnumbered? #f]
          #:map-width [map-w 200.0]
@@ -2121,9 +2125,12 @@
        (filter (lambda (u) (fl<= (dist2d-fl (rec-x u gcx) (rec-y u gcy) gcx gcy) 20.0)) valid))
      (define ln (length local-units))
      (define d-group (dist2d-fl gcx gcy ftx fty))
+     (define any-oor?
+       (and (procedure? in-range-pred)
+            (ormap (lambda (u) (not (in-range-pred u))) local-units)))
      (cond
        [(or (< ln 2)
-            (fl< d-group (exact->inexact min-lf-d))
+            (and (not any-oor?) (fl< d-group (exact->inexact min-lf-d)))
             (fl> d-group (exact->inexact max-lf-d)))
         (hasheqv)]
        [else
@@ -2158,7 +2165,7 @@
         (define front-anchor-proj
           (for/fold ([mp -9999.0]) ([a (in-list anchors)])
             (flmax mp (u-proj a))))
-        (define cad (max 16 (if (exact-integer? cadence-frames) cadence-frames 90)))
+        (define cad (max 16 (if (exact-integer? cadence-frames) cadence-frames 72)))
         (define unsiege-ready?
           (if (hash? state-ht)
               (let ([last-f (hash-ref state-ht 'last-leapfrog-unsiege-frame -9999)])
@@ -2168,6 +2175,7 @@
         (for ([a (in-list anchors)])
           (hash-set! out (rec-id a) 'hold-sieged))
         (define fstep (exact->inexact step-dist))
+        (define max-safe-proj (fl- dn (exact->inexact min-standoff-d)))
         (define stamped-unsiege? #f)
         (for ([m (in-list movers)])
           (define mid (rec-id m))
@@ -2175,13 +2183,26 @@
           (define my (rec-y m gcy))
           (define mproj (u-proj m))
           (define mlat (fl+ (fl* (fl- mx gcx) pux) (fl* (fl- my gcy) puy)))
-          (define tgt-proj (fl+ front-anchor-proj fstep))
+          (define raw-tgt-proj (fl+ front-anchor-proj fstep))
+          (define tgt-proj
+            (if (fl> raw-tgt-proj max-safe-proj)
+                (flmax (fl+ mproj 1.5) max-safe-proj)
+                raw-tgt-proj))
           (define lx (clamp-fl (fl+ gcx (fl+ (fl* tgt-proj fux) (fl* mlat pux))) 4.0 (fl- mw 4.0)))
           (define ly (clamp-fl (fl+ gcy (fl+ (fl* tgt-proj fuy) (fl* mlat puy))) 4.0 (fl- mh 4.0)))
+          (define m-in-range? (and (procedure? in-range-pred) (in-range-pred m)))
+          (define m-oor-ok?
+            (or (<= min-oor-frames 0)
+                (not (procedure? oor-frames-fn))
+                (>= (oor-frames-fn m) min-oor-frames)))
           (cond
             [(sieged-pred m)
-             ;; Only unsiege rear movers once >= anchor-cnt cover units are ALREADY sieged and cadence permits!
-             (if (and (>= sieged-total anchor-cnt) unsiege-ready?)
+             ;; Only unsiege rear out-of-range movers once >= anchor-cnt cover units remain sieged,
+             ;; the rear unit has had 0 targets in range for >= min-oor-frames, and cadence permits!
+             (if (and (not m-in-range?)
+                      m-oor-ok?
+                      (>= sieged-total anchor-cnt)
+                      unsiege-ready?)
                  (begin
                    (when (and (hash? state-ht) (not stamped-unsiege?))
                      (set! stamped-unsiege? #t)
@@ -2189,8 +2210,10 @@
                    (hash-set! out mid 'unsiege))
                  (hash-set! out mid 'hold-sieged))]
             [else
-             ;; Mobile mover advances +step-dist past front anchor, then re-sieges as new front!
-             (if (fl< mproj (fl+ front-anchor-proj (fl* 0.65 fstep)))
+             ;; Mobile mover advances to (lx, ly) ONLY when >= anchor-cnt front cover units are already sieged!
+             (if (and (>= sieged-total anchor-cnt)
+                      (or (not m-in-range?)
+                          (fl< mproj (fl- front-anchor-proj 1.2))))
                  (hash-set! out mid (cons 'step-forward (cons lx ly)))
                  (hash-set! out mid 'hold-sieged))]))
         out])]))
