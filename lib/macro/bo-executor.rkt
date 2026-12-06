@@ -669,6 +669,46 @@
          (exact->inexact (if sum (opponent-world-summary-believed-total-army-value sum) 0))
          (* 75.0 (exact->inexact (max (owm-control-signals-believed-army-supply sig)
                                       (if sum (opponent-world-summary-believed-total-army-supply sum) 0))))))
+  (define anchors-bo (macro-step-input-anchors-xy input))
+  (define enemy-rush-post
+    (max (if (and (hash? anchors-bo) (real? (hash-ref anchors-bo 'rush-posterior #f)))
+             (exact->inexact (hash-ref anchors-bo 'rush-posterior 0.0))
+             0.0)
+         (let ([rf (owm-inferred-proxy-rush-floor owm)])
+           (if (real? rf) (exact->inexact rf) 0.0))
+         (if sum (exact->inexact (opponent-world-summary-rush-posterior-floor sum)) 0.0)
+         (if (or (bo-scout-signals-enemy-worker-rush? scouts)
+                 (bo-scout-signals-enemy-cannon-rush? scouts)
+                 (and (bo-scout-signals-enemy-early-pool? scouts) (< frame 4500))) ; pro-data: <= 3:20 early pool rush signal
+             0.90 ; governor-param: 0.90 confirmed early scout rush posterior floor
+             0.0)))
+  (define standing-combat-sup
+    (if (frame-perception? fp)
+        (exact->inexact (fp-ally-army-supply fp))
+        (max 0.0 (exact->inexact (- (bo-eval-world-supply-used world)
+                                    (bo-eval-world-workers world))))))
+  (define imm-reach-sup
+    (exact->inexact
+     (max (owm-control-signals-imminent-reachable-supply sig)
+          (if sum (opponent-world-summary-imminent-reachable-supply sum) 0))))
+  (define enemy-rush-emergency-hold?
+    (and (>= frame 2240) ; pro-data: >= 1:40 (2240f @ 22.4fps) early rush confirmation horizon
+         (>= enemy-rush-post 0.88) ; governor-param: >= 0.88 Bayesian enemy rush posterior threshold
+         (< standing-combat-sup (max 8.0 (* 0.80 imm-reach-sup))))) ; physics: < max(8.0, 0.80 * imminent_reachable_supply) defender deficit
+  ;; Law E.2b: Greedy 2-Base / Late-Spike Cheese Emergency Rush Graduation:
+  ;; Any cheese playbook with spike `hit_min_sec >= 200.0s` (or >= 2 TownHalls started/ready on non-early-rush)
+  ;; immediately suspends greedy `cheese-commit` to `defend-rush` when `enemy_rush_post >= 0.88` past `1:40`,
+  ;; while genuine 1-base early rush playbooks (`< 200s` spike) keep committing cleanly!
+  (define cheese-rush-emergency-grad?
+    (and (bo-cheese-meta? prelim-cm)
+         enemy-rush-emergency-hold?
+         (let* ([hit-ht (bo-cheese-meta-hit-trigger prelim-cm)]
+                [hit-min-sec (if (hash? hit-ht)
+                                 (exact->inexact (hash-ref hit-ht 'min-sec 150.0))
+                                 150.0)]) ; pro-data: 150.0s default cheese spike window
+           (or (>= hit-min-sec 200.0) ; pro-data: >= 200.0s late-spike timing cannot race a 1:40 rush naked
+               (and (>= (bo-eval-world-total-bases world) 2)
+                    (>= hit-min-sec 160.0)))))) ; pro-data: >= 2 TownHalls started/ready on >= 160s cheese yields to rush hold
   (define cheese-deflected?
     (and (bo-cheese-meta? prelim-cm)
          (let* ([hit-ht (bo-cheese-meta-hit-trigger prelim-cm)]
@@ -687,12 +727,16 @@
                 (< ally-army-val (* 1.15 (max 1.0 bel-enemy-army-val))))))) ; physics: < 1.15x army ratio cannot break defender
 
   (define init-pb
-    (if cheese-deflected?
-        (begin
-          (set-macro-engine-state-bo-branched-reason! st 'cheese-deflected-followup)
-          (set-macro-engine-state-bo-handoff-active?! st #f)
-          (resolve-cheese-followup-pb prelim-pb race enemy-race))
-        prelim-pb))
+    (cond
+      [cheese-rush-emergency-grad?
+       (set-macro-engine-state-bo-branched-reason! st 'cheese-rush-defend)
+       (set-macro-engine-state-bo-handoff-active?! st #f)
+       (resolve-cheese-followup-pb prelim-pb race enemy-race)]
+      [cheese-deflected?
+       (set-macro-engine-state-bo-branched-reason! st 'cheese-deflected-followup)
+       (set-macro-engine-state-bo-handoff-active?! st #f)
+       (resolve-cheese-followup-pb prelim-pb race enemy-race)]
+      [else prelim-pb]))
 
   ;; 2. Evaluate declarative frontier & reactive branch transitions
   (define raw-front (evaluate-bo-step-front init-pb world scouts))
@@ -700,6 +744,7 @@
   (define prev-pb-id (and (bo-playbook? cur-active-pb) (bo-playbook-id cur-active-pb)))
   (define switched-pb?
     (or override-released-cheese?
+        cheese-rush-emergency-grad?
         cheese-deflected?
         (not (eq? (bo-playbook-id next-pb) (bo-playbook-id init-pb)))
         (and prev-pb-id (not (eq? (bo-playbook-id next-pb) prev-pb-id)))))
@@ -713,7 +758,7 @@
     (or (bo-front-result-branched-reason raw-front)
         (macro-engine-state-bo-branched-reason st)))
   (define cheese-followup-active?
-    (not (not (memq eff-branch-reason '(cheese-fallback-followup cheese-deflected-followup)))))
+    (not (not (memq eff-branch-reason '(cheese-fallback-followup cheese-deflected-followup cheese-rush-defend)))))
   (define core-prereqs-ok?
     (core-opening-prereqs-satisfied? race world))
 
@@ -729,7 +774,8 @@
   (define cheese-recovery-handoff?
     (and cheese-followup-active?
          core-prereqs-ok?
-         (>= frame BO-CHEESE-REC-HANDOFF-FR)))
+         (or (eq? eff-branch-reason 'cheese-rush-defend)
+             (>= frame BO-CHEESE-REC-HANDOFF-FR))))
   (define eff-handoff?
     (or (bo-front-result-handoff-active? raw-front)
         cold-midgame-snapshot?
@@ -765,6 +811,9 @@
                       (and (>= bel-eprod 4)
                            (owm-control-signals-stopped-expanding? sig)))))
          (< ally-army-val (* 1.15 (max 150.0 bel-enemy-army-val))))) ; physics: outnumbered vs enemy flood
+  (define rush-defend-cheese-hold?
+    (and (eq? eff-branch-reason 'cheese-rush-defend)
+         enemy-rush-emergency-hold?))
   (define eff-forced-posture
     (or (bo-front-result-forced-posture raw-front)
         (cond
@@ -772,7 +821,9 @@
           [(or (bo-scout-signals-enemy-cannon-rush? scouts)
                (and (bo-scout-signals-enemy-early-pool? scouts) (< frame 4500)) ; pro-data: <= 3:20 early pool defense
                under-home-pressure?
-               enemy-flood-rush?)
+               enemy-flood-rush?
+               cheese-rush-emergency-grad?
+               rush-defend-cheese-hold?)
            'defend-rush]
           [else #f])))
 
@@ -925,7 +976,8 @@
                    (* BO-BREACH-CONTESTED-RATIO
                       (max BO-BREACH-MIN-DEFENDER-VAL (fp-ally-army-val fp))))))
         (define reactive-defense-pb?
-          (or (bo-front-result-branched-reason front)
+          (or (and (bo-front-result-branched-reason front)
+                   (not cheese-followup-active?))
               (memq (bo-playbook-archetype next-pb) '(reactive-defense anti-rush defend-rush defensive-anti-allin))))
         (define skip-greedy-under-rush?
           (or (and contested-base-breach?
@@ -935,8 +987,8 @@
                        (and active-base-breach?
                             (memq raw-sym '(refinery assimilator extractor orbital-command command-center nexus hatchery lair))))
                    (not (and (eq? (bo-step-kind step) 'train)
-                             (memq raw-sym '(marine marauder zealot stalker zergling roach queen))))
-                   (not (memq raw-sym '(bunker shield-battery photon-cannon spine-crawler spawning-pool gateway barracks supply-depot pylon overlord))))))
+                             (memq raw-sym '(marine marauder zealot stalker adept zergling roach queen))))
+                   (not (memq raw-sym '(bunker shield-battery photon-cannon spine-crawler spawning-pool gateway cybernetics-core barracks supply-depot pylon overlord))))))
 
         (cond
           [retire-late-reaper?

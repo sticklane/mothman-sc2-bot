@@ -1364,24 +1364,65 @@
                                     'batch-ability-no-target 'burrow-up
                                     healed-roaches 0 #f #f #f)))))
 
-     ;; C. Dry High Templar Exact 2-Tag Archon Pair Merge (`ability 1766` invariant, grouped by owner squad)
+     ;; C. Proactive High Templar Exact 2-Tag Archon Pair Merge (`ability 1766` invariant, grouped by owner squad)
+     ;; Merges <= 8.0t friendly High Templars whenever `psi-storm` is unresearched OR both have `< 50.0` energy
+     ;; (and no >= 50.0 energy enemy Feedback target sits within 9.0t), across staging/hold/defend/attack!
      (when (> rem-batches 0)
+       (define has-psi-storm-c?
+         (for/or ([up (in-list ally-upgrades)])
+           (not (not (memv up '(psi-storm psistorm psi-storm-tech psistorm-tech psionic-storm 1126 52))))))
        (define ht-by-owner (make-hasheq))
        (for ([u (in-list onscreen-units)]
              #:when (and (not (hash-has-key? acted-tags (uh-tag u)))
-                         (eq? (uh-sym u) 'high-templar)
-                         (fl< (to-fl (hash-ref u 'energy 0.0) 0.0) 50.0))) ; physics: < 50 energy cannot Storm or Feedback
+                         (eq? (uh-sym u) 'high-templar)))
          (define tid (uh-tag u))
-         (define osid (resolved-batch-owner tid sid))
-         (hash-set! ht-by-owner osid (cons tid (hash-ref ht-by-owner osid '()))))
-       (for ([(osid rev-tags) (in-hash ht-by-owner)]
-             #:when (and (> rem-batches 0) (>= (length rev-tags) 2))) ; physics: exact 2-Templar Archon pair
-         (define ordered (reverse rev-tags))
-         (define pair-tags (list (first ordered) (second ordered)))
-         (emit-batch!
-          (tactical-command-batch osid 'viewport-box #t
-                                  'batch-ability-no-target 'archon-warp
-                                  pair-tags 0 #f #f #f))))
+         (define-values (ux uy) (uh-xy u cam-x cam-y))
+         (define u-en (to-fl (hash-ref u 'energy 0.0) 0.0))
+         (define close-combat-85t?
+           (and (fl>= u-en 50.0) ; physics: >= 50.0 energy energized Templar mid-fight cocoon guard
+                (for/or ([ee (in-list local-enemy-entries)] #:when (not (fp-entry-bldg? ee)))
+                  (fl<= (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)) 8.5)))) ; physics: 8.5t mid-fight cocoon exclusion radius
+         (define fb-target-9t?
+           (and (fl>= u-en 50.0) ; physics: 50.0 energy Feedback cast requirement
+                (for/or ([ee (in-list local-enemy-entries)] #:when (not (fp-entry-bldg? ee)))
+                  (and (fl<= (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)) 9.0) ; physics: 9.0t local Feedback window
+                       (fl>= (to-fl (hash-ref (fp-entry-unit ee) 'energy 0.0) 0.0) 50.0))))) ; physics: >= 50.0e enemy caster
+         (when (and (not close-combat-85t?)
+                    (not fb-target-9t?)
+                    (or (not has-psi-storm-c?)
+                        (fl< u-en 50.0))) ; physics: < 50.0 energy cannot Storm or Feedback
+           (define osid (resolved-batch-owner tid sid))
+           (hash-set! ht-by-owner osid (cons (vector tid ux uy) (hash-ref ht-by-owner osid '())))))
+       (for ([(osid rev-recs) (in-hash ht-by-owner)]
+             #:when (and (> rem-batches 0) (>= (length rev-recs) 2))) ; physics: exact 2-Templar Archon pair
+         (let loop-pairs ([rem (reverse rev-recs)] [used-p (make-hasheqv)])
+           (when (and (> rem-batches 0) (pair? rem) (pair? (cdr rem)))
+             (define r1 (car rem))
+             (define t1 (vector-ref r1 0))
+             (cond
+               [(hash-has-key? used-p t1)
+                (loop-pairs (cdr rem) used-p)]
+               [else
+                (define x1 (vector-ref r1 1))
+                (define y1 (vector-ref r1 2))
+                (define-values (best-r2 _bd)
+                  (for/fold ([br #f] [bd 8.001]) ; physics: <= 8.0t adjacent Templar merge radius
+                            ([r2 (in-list (cdr rem))]
+                             #:when (not (hash-has-key? used-p (vector-ref r2 0))))
+                    (define d (dist2d x1 y1 (vector-ref r2 1) (vector-ref r2 2)))
+                    (if (fl< d bd) (values r2 d) (values br bd))))
+                (cond
+                  [best-r2
+                   (define t2 (vector-ref best-r2 0))
+                   (hash-set! used-p t1 #t)
+                   (hash-set! used-p t2 #t)
+                   (emit-batch!
+                    (tactical-command-batch osid 'viewport-box #t
+                                            'batch-ability-no-target 'archon-warp
+                                            (list t1 t2) 0 #f #f #f))
+                   (loop-pairs (cdr rem) used-p)]
+                  [else
+                   (loop-pairs (cdr rem) used-p)])])))))
 
      ;; D. Disruptor Purification Nova (stagger-gated at 31 frames)
      (when (> rem-batches 0)
@@ -1702,7 +1743,17 @@
                [(archon morph-archon) 'archon-warp]
                [else raw-ab]))
            (define tmode (spell-directive-target-mode sd))
-           (when (and (> cid 0) (not (hash-has-key? acted-tags cid)))
+           (define pat-name (spell-directive-pattern-name sd))
+           (define suppress-oracle-route?
+             (and (eq? pat-name 'oracle-route-proactive-stasis-ward)
+                  (or (memq csid '(harass-prong-a harass-prong-b))
+                      (not (memq sstate '(stage regroup)))
+                      (<= (- frame (hash-ref mode-ht-sp (cons cid 'oracle-proactive-route) -9999)) 224)))) ; pro-data: 10.0s (224f) route debounce prevents solo-osc
+           (when (and (> cid 0)
+                      (not suppress-oracle-route?)
+                      (not (hash-has-key? acted-tags cid)))
+             (when (eq? pat-name 'oracle-route-proactive-stasis-ward)
+               (hash-set! mode-ht-sp (cons cid 'oracle-proactive-route) frame))
              (case tmode
                [(none)
                 (emit-batch!

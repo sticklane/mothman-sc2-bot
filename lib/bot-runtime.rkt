@@ -1108,6 +1108,31 @@
                 (or (> cur-worker-cnt-sync 0) ; physics: >0 observed workers
                     (> (hash-ref cst 'peak-worker-cnt 0) 0) ; physics: >0 prior observed workers
                     (hash-has-key? obs 'mineral-harvesters)))))
+     (define prev-tel-sync (live-bot-runtime-last-telemetry rt))
+     (define rush-post-sync
+       (flmax (if (hash? prev-tel-sync)
+                  (exact->inexact (safe-finite-real (hash-ref prev-tel-sync 'rush-posterior 0.0) 0.0)) ; physics: 0.0 default rush posterior
+                  0.0) ; physics: 0.0 default rush posterior
+              (flmax (if owm-sync
+                         (exact->inexact (safe-finite-real (owm-inferred-proxy-rush-floor owm-sync) 0.0)) ; physics: 0.0 default floor
+                         0.0) ; physics: 0.0 default floor
+                     (if owm-sum-sync
+                         (exact->inexact (opponent-world-summary-rush-posterior-floor owm-sum-sync))
+                         0.0)))) ; physics: 0.0 default floor
+     (define imm-sup-sync
+       (if owm-sum-sync
+           (exact->inexact (opponent-world-summary-imminent-reachable-supply owm-sum-sync))
+           0.0)) ; physics: 0.0 default imminent reachable supply
+     (define hit-min-s0
+       (exact->inexact (hash-ref (cheese-build-spec-hit-trigger cspec) 'min-sec 120.0))) ; pro-data: 120.0s default hit timing
+     (define late-cheese-rush-abort?
+       (and (not committed-now?)
+            (>= frame 2240) ; pro-data: >= 1:40 (2240f @ 22.4fps) early rush confirmation horizon
+            (fl>= rush-post-sync 0.88) ; governor-param: >= 0.88 Bayesian enemy rush posterior
+            (or (fl>= hit-min-s0 200.0) ; pro-data: >= 200.0s late-spike cheese yields to rush defense
+                (and (>= cur-th-cnt-sync 2) ; physics: >= 2 TownHalls started or ready
+                     (fl>= hit-min-s0 160.0))) ; pro-data: >= 160.0s expanded cheese yields to rush hold
+            (fl< live-combat-sup (flmax 8.0 (fl* 0.80 imm-sup-sync))))) ; physics: < max(8.0, 0.80 * imminent_sup) defender deficit
      (define stalled-cheese-macro-abort?
        (and (not prism-wave-bank?)
             (or (and (fl>= elapsed-sec 245.0) ; pro-data: 4:05 1-base cheese stall horizon
@@ -1174,7 +1199,7 @@
        (exact->inexact (hash-ref (cheese-build-spec-hit-trigger cspec) 'min-sec 120.0))) ; pro-data: 120.0s default hit timing
      (define v-econ
        (cond
-         [(or enemy-home-cheese-abort? stalled-cheese-macro-abort? no-fplan-float-fallback?)
+         [(or enemy-home-cheese-abort? late-cheese-rush-abort? stalled-cheese-macro-abort? no-fplan-float-fallback?)
           0.05] ; governor-param: 0.05 collapsed home/stalled economy viability
          [(and (not prism-wave-bank?)
                (fl>= elapsed-sec (fl+ hit-min-sec-sync 35.0)) ; pro-data: +35.0s post-hit evaluation window
@@ -1199,7 +1224,7 @@
        (fl< p-viable 0.22)) ; governor-param: <0.22 continuous opening viability abort floor
      (when (or followup-graduated? legacy-timeout-fallback? proxy-destroyed-fallback?
                no-fplan-float-fallback? cannon-deadlock-fallback? opening-viability-collapsed?
-               enemy-home-cheese-abort? stalled-cheese-macro-abort?)
+               enemy-home-cheese-abort? late-cheese-rush-abort? stalled-cheese-macro-abort?)
        (hash-set! cst 'fallback-triggered? #t)
        (hash-set! cst 'cheese-phase 'fallback)
        (hash-set! cst 'proxy-worker-tags '())
@@ -5868,6 +5893,10 @@
                'proxy proxy-pt
                'opening-viability opening-viability-now
                'cheese-window-rem smooth-cheese-window-rem
+               'rush-posterior (let ([lt (live-bot-runtime-last-telemetry rt)])
+                                 (if (hash? lt)
+                                     (exact->inexact (safe-finite-real (hash-ref lt 'rush-posterior 0.0) 0.0)) ; physics: 0.0 default rush posterior
+                                     0.0)) ; physics: 0.0 default rush posterior
                'zero-econ-last-stand? zero-econ-last-stand?
                'enemy-capital-air-count clean-enemy-capital-air-count
                'enemy-capital-air-value clean-enemy-capital-air-value
@@ -6720,12 +6749,15 @@
              [(overseer overlord-transport) (values 'overlord 1)] ; physics: 1 Overlord per Overseer/Dropperlord
              [else                 (values 'zergling 1)])) ; physics: 1 parent unit fallback
          (define non-combat-morph? (memq sym '(overseer overlord-transport)))
-         (define cands
+         (define raw-cands
            (filter (lambda (u)
                      (define uid (hash-ref u 'id 0)) ; physics: 0 null tag
+                     (define ut-sym (fast-canonical-unit-sym (unit-type-sym u)))
                      (and (> uid 0) ; physics: positive unit tag
                           (not (set-member? claimed-producers uid))
-                          (eq? (fast-canonical-unit-sym (unit-type-sym u)) parent-sym)
+                          (if (eq? sym 'archon)
+                              (memq ut-sym '(high-templar dark-templar))
+                              (eq? ut-sym parent-sym))
                           (or non-combat-morph?
                               (let ([ux (exact->inexact (hash-ref u 'x base-x))]
                                     [uy (exact->inexact (hash-ref u 'y base-y))])
@@ -6738,6 +6770,11 @@
                                                        12.0))) ; physics: 12.0t frontline combat exclusion so units never cocoon mid-fight
                                             enemy-units))))))
                    ally-units))
+         ;; Sort Archon parent Templars by ascending energy so spellless / <50e Templars merge first
+         (define cands
+           (if (eq? sym 'archon)
+               (sort raw-cands < #:key (lambda (u) (exact->inexact (safe-finite-real (hash-ref u 'energy 0.0) 0.0)))) ; physics: 0.0 energy default
+               raw-cands))
          (define avail-groups (quotient (length cands) per-out))
          (when (> avail-groups 0)
            (define chosen (take cands (* (min cnt avail-groups) per-out)))
@@ -7841,13 +7878,36 @@
   (define fb-pre (fp2:attention-controller-feedback ctrl))
   (define t-budget (fp2:attention-feedback->tactical-budget fb-pre V2-SQUAD-CG-SLOTS))
 
+  (define (parse-goal-net-push-hold line)
+    (if (not (string? line))
+        (values #f #f)
+        (let ([mp (regexp-match #rx"push=([0-9]+\\.[0-9]+)" line)]
+              [mh (regexp-match #rx"hold=([0-9]+\\.[0-9]+)" line)])
+          (values (and mp (string->number (cadr mp)))
+                  (and mh (string->number (cadr mh)))))))
   (define raw-posture (if m-out (m2:macro-step-output-posture m-out) 'counter-timing))
+  (define-values (gn-push-step gn-hold-step)
+    (parse-goal-net-push-hold (and m-out (m2:macro-step-output-telemetry-line m-out))))
+  (define owm-sum-step (and b-owm (opponent-world-model-last-summary b-owm)))
+  (define bel-e-sup-step
+    (exact->inexact
+     (max (if owm-sum-step (opponent-world-summary-believed-total-army-supply owm-sum-step) 0) ; physics: 0 default enemy supply
+          (inexact->exact (round (/ (exact->inexact (fp-enemy-visible-army-val step-fp)) 75.0)))))) ; physics: ~75 val/supply fallback
+  (define goal-net-defensive-hold?
+    (and (not skip-bo?)
+         (not zero-econ-last-stand?)
+         (real? gn-push-step)
+         (real? gn-hold-step)
+         (< gn-push-step 0.18) ; governor-param: < 0.18 neural push activation suppresses attack
+         (> gn-hold-step 0.70) ; governor-param: > 0.70 neural hold activation enforces defensive hold
+         (< (- ally-combat-sup bel-e-sup-step) 0.0))) ; physics: < 0.0 negative combat supply advantage
   (define t-posture
     (cond
       [skip-bo? 'counter-timing]
       [zero-econ-last-stand? 'counter-timing]
-      [(and (cheese-mode-active? rt) (rt-cheese-committed? rt)) 'cheese-commit]
       [(memq raw-posture '(defend-worker-rush defend-rush)) 'defend-rush]
+      [(and (cheese-mode-active? rt) (rt-cheese-committed? rt)) 'cheese-commit]
+      [goal-net-defensive-hold? 'macro-expand]
       [(memq raw-posture '(counter-timing macro-expand anti-turtle cheese-commit)) raw-posture]
       [else 'macro-expand]))
   (define safety-floor
@@ -7857,12 +7917,16 @@
       [else 0.0])) ; physics: 0.0 default safety floor
   (define supply-used (safe-nonneg-int (hash-ref obs 'supply-used 0) 0)) ; physics: 0 supply-used floor
   (define timing-ready?
-    (or skip-bo?
-        zero-econ-last-stand?
-        (eq? t-posture 'cheese-commit)
-        (>= supply-used 184) ; physics: near-maxout 184+ supply push window
-        (and (eq? t-posture 'counter-timing)
-             (>= ally-combat-sup (max 12.0 (* 1.20 safety-floor)))))) ; governor-param: timing push army threshold
+    (and (not (and (not skip-bo?)
+                   (not zero-econ-last-stand?)
+                   (or (eq? t-posture 'defend-rush)
+                       goal-net-defensive-hold?)))
+         (or skip-bo?
+             zero-econ-last-stand?
+             (eq? t-posture 'cheese-commit)
+             (>= supply-used 184) ; physics: near-maxout 184+ supply push window
+             (and (eq? t-posture 'counter-timing)
+                  (>= ally-combat-sup (max 12.0 (* 1.20 safety-floor))))))) ; governor-param: timing push army threshold
 
   (define primary-obj-xy
     (let ([eths (frame-perception-enemy-ths step-fp)]
@@ -7896,6 +7960,40 @@
                ths)
           (if skip-bo? '() (list (cons base-x base-y))))))
 
+  ;; Per-Oracle Schmitt energy/shield hysteresis (`>= 50.0e & >= 50%` shield engage vs `< 25.0e` or `< 50%` shield retreat)
+  ;; prevents boundary oscillation (`solo-osc-hits`) around the 35.0-energy squad raider threshold.
+  (define oracle-schmitt-ht
+    (hash-ref! (rt-l2-scratch rt) 'oracle-raid-schmitt-ht (lambda () (make-hasheqv))))
+  (define-values (oracle-cnt non-oracle-protoss-raider-cnt ready-oracle-cnt)
+    (if (not (eq? race 'Protoss))
+        (values 0 0 0) ; physics: 0 Protoss Oracles on Terran/Zerg
+        (for/fold ([oc 0] [nrc 0] [roc 0]) ([u (in-list ally-units)] #:when (hash? u))
+          (define usym (fast-canonical-unit-sym (unit-type-sym u)))
+          (cond
+            [(eq? usym 'oracle)
+             (define oid (safe-nonneg-int (hash-ref u 'id 0) 0)) ; physics: 0 null tag
+             (define oen (exact->inexact (safe-finite-real (hash-ref u 'energy 0.0) 0.0))) ; physics: 0.0 energy floor
+             (define osh (max 0.0 (exact->inexact (safe-finite-real (hash-ref u 'shield 60.0) 60.0)))) ; physics: 60.0 Oracle shield
+             (define raw-omsh (exact->inexact (safe-finite-real (hash-ref u 'max-shield (hash-ref u 'shield-max 0.0)) 0.0))) ; physics: 0.0 unpopulated max-shield sentinel
+             (define osh-f (if (> raw-omsh 0.0) (/ osh raw-omsh) 1.0)) ; physics: 1.0 full-shield ratio when max-shield unpopulated in synthetic obs
+             (define prev-r? (and (> oid 0) (hash-ref oracle-schmitt-ht oid #f))) ; physics: >0 valid unit tag
+             (define next-r?
+               (if prev-r?
+                   (and (>= oen 25.0) (>= osh-f 0.50)) ; physics: < 25.0 energy or < 50% shield latches retreat
+                   (and (>= oen 50.0) (>= osh-f 0.50)))) ; physics: >= 50.0 energy & >= 50% shield latches engage
+             (when (> oid 0)
+               (hash-set! oracle-schmitt-ht oid next-r?))
+             (values (+ oc 1) nrc (if next-r? (+ roc 1) roc))]
+            [(memq usym '(adept phoenix dark-templar warp-prism))
+             (values oc (+ nrc 1) roc)]
+            [else
+             (values oc nrc roc)]))))
+  (define harass-enabled-step?
+    (and (not skip-bo?)
+         (or (= oracle-cnt 0)
+             (> non-oracle-protoss-raider-cnt 0)
+             (> ready-oracle-cnt 0))))
+
   (define t-intent
     (t2:macro-tactical-intent
      t-posture
@@ -7907,7 +8005,7 @@
      leased-def-worker-tags
      (and m-out (m2:macro-step-output-cycling-raid m-out))
      (eq? race 'Terran)
-     (not skip-bo?)))
+     harass-enabled-step?))
 
   (define t-out
     (t2:step-tactics-engine!
@@ -8046,8 +8144,12 @@
   ;; ---------------------------------------------------------------------------
   ;; Stage 5: Layer 4.5 Fair-Play & Attention Controller (`fp2:step-human-attention-controller!`)
   ;; ---------------------------------------------------------------------------
+  (define urgent-tactical-scans
+    (filter (lambda (ic) (= (fp2:intent-cmd-ability-id ic) 399)) tactical-intents)) ; physics: 399 = SCANNER_SWEEP preempts same-OC train-scv/MULE
+  (define other-tactical-intents
+    (filter (lambda (ic) (not (= (fp2:intent-cmd-ability-id ic) 399))) tactical-intents)) ; physics: non-scan tactical intents
   (define all-intents
-    (append (reverse macro-intents) (reverse sat-intents) tactical-intents (reverse last-stand-intents)))
+    (append urgent-tactical-scans (reverse macro-intents) (reverse sat-intents) other-tactical-intents (reverse last-stand-intents)))
   (define all-cam-bids
     (append macro-cam-bids tactical-cam-bids last-stand-cam-bids))
 
@@ -8163,11 +8265,24 @@
     (findf (lambda (sv) (eq? (t2:squad-view-id sv) 'home-defense)) svs))
   (define main-nonempty? (and main-sv (pair? (t2:squad-view-unit-tags main-sv))))
   (define hd-nonempty? (and hd-sv (pair? (t2:squad-view-unit-tags hd-sv))))
+  (define defensive-posture-clamp?
+    (and (not skip-bo?)
+         (not zero-econ-last-stand?)
+         (or (memq raw-posture '(defend-worker-rush defend-rush))
+             (eq? t-posture 'defend-rush)
+             goal-net-defensive-hold?)))
   (define v2-fap-posture
     (cond
-      [(or (and main-nonempty? (eq? (t2:squad-view-state main-sv) 'commit))
-           (and hd-nonempty? (eq? (t2:squad-view-state hd-sv) 'commit)))
+      [defensive-posture-clamp?
+       (if (or (and hd-nonempty? (eq? (t2:squad-view-state hd-sv) 'commit))
+               (and main-nonempty? (eq? (t2:squad-view-state main-sv) 'commit))
+               (fp-enemy-near-th-38? step-fp))
+           'defend
+           'hold)]
+      [(and main-nonempty? (eq? (t2:squad-view-state main-sv) 'commit))
        'attack]
+      [(and hd-nonempty? (eq? (t2:squad-view-state hd-sv) 'commit))
+       'defend]
       [(and main-nonempty?
             (eq? (t2:squad-view-state main-sv) 'retreat)
             (not (and hd-nonempty? (eq? (t2:squad-view-state hd-sv) 'commit))))
@@ -9105,6 +9220,28 @@
                        (remove-duplicates (append (map cdr scored) (if nat-safe? (list nat-sec) '())))))))
        (define dyn-retreat-sector
          (best-retreat-sector (live-bot-runtime-perception rt) safest-th-sec safe-th-secs))
+       (define raw-log-fap-posture (hash-ref telemetry0 'fap-posture 'hold))
+       (define log-prio-line (hash-ref telemetry0 'priority-log-line ""))
+       (define log-gn-push
+         (and (string? log-prio-line)
+              (let ([mp (regexp-match #rx"push=([0-9]+\\.[0-9]+)" log-prio-line)])
+                (and mp (string->number (cadr mp))))))
+       (define log-gn-hold
+         (and (string? log-prio-line)
+              (let ([mh (regexp-match #rx"hold=([0-9]+\\.[0-9]+)" log-prio-line)])
+                (and mh (string->number (cadr mh))))))
+       (define log-defensive-clamp?
+         (and (not (hash-ref telemetry0 'zero-econ-last-stand? #f))
+              (or (memq cur-mind-posture '(defend-rush defend-worker-rush))
+                  (and (real? log-gn-push)
+                       (real? log-gn-hold)
+                       (< log-gn-push 0.18) ; governor-param: < 0.18 neural push activation suppresses attack log
+                       (> log-gn-hold 0.70) ; governor-param: > 0.70 neural hold activation enforces defensive hold
+                       (< snowball-adv 0.0))))) ; physics: < 0.0 negative snowball advantage
+       (define eff-log-fap-posture
+         (if (and log-defensive-clamp? (eq? raw-log-fap-posture 'attack))
+             'defend
+             raw-log-fap-posture))
        (define state-rec
          (extract-bot-step-log-record
           (hash 'frame step-frame
@@ -9143,7 +9280,7 @@
                 'target-army-supply (hash-ref telemetry0 'target-army-supply 0)
                 'scheduled-ids (hash-ref prio-sum 'scheduled-ids '())
                 'escrow-blocked-ids escrow-blocked-ids)
-          (hash 'combat-posture (hash-ref telemetry0 'fap-posture 'hold)
+          (hash 'combat-posture eff-log-fap-posture
                 'snowball-adv snowball-adv
                 'retreat-sector dyn-retreat-sector
                 'burrowed-count burrowed-cnt

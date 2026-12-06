@@ -11,6 +11,8 @@
 
 (require (for-syntax racket/base racket/struct-info)
          racket/list
+         racket/math
+         racket/string
          "sc2-types.rkt"
          "sc2-game-constants.rkt")
 
@@ -30,7 +32,22 @@
          TERRAN-BO-NODE-BY-ID
          PROTOSS-BO-NODE-BY-ID
          lookup-race-build-order-tree
-         lookup-race-bo-node-by-id)
+         lookup-race-bo-node-by-id
+         (struct-out sc2-transition-edge)
+         SC2-TRANSITION-EDGES-LIST
+         SC2-TRANSITION-GRAPH
+         lookup-sc2-transition-edge
+         tracker-unit-str->canonical-sym
+         sc2-entity-incremental-cost
+         sc2-entity-cumulative-cost
+         sc2-foundation-consumes-worker?
+         sc2-entity-ancestor-workers
+         sc2-is-morph-cocoon?
+         sc2-is-true-free-summon?
+         sc2-same-identity-family?
+         (struct-out sc2-obs-entity)
+         (struct-out sc2-matched-transition)
+         match-sc2-state-transitions)
 
 (struct raw-sc2-tech-node
   (id                   ;; Symbol (e.g. 'zergling, 'barracks-techlab, 'stimpack)
@@ -620,3 +637,908 @@
     [(Zerg)    ZERG-BO-NODE-BY-ID]
     [(Terran)  TERRAN-BO-NODE-BY-ID]
     [(Protoss) PROTOSS-BO-NODE-BY-ID]))
+
+;; =============================================================================
+;; Canonical SC2 Entity Transition & Valuation Graph (`SC2-TRANSITION-GRAPH`)
+;;
+;; Single data-driven table for every SC2 unit train, foundation build/expand,
+;; Terran addon, unit cocoon, morphed unit, 2->1 Templar->Archon merge,
+;; in-place structure upgrade, zero-cost reversible mode toggle, Zerg building
+;; cancel, and temporary free summon.
+;; =============================================================================
+
+(struct sc2-transition-edge
+  (id              ;; Symbol
+   race            ;; 'Zerg | 'Terran | 'Protoss | 'Neutral
+   kind            ;; 'train | 'build | 'expand | 'addon | 'morph-unit | 'morph-bldg | 'cocoon | 'merge | 'mode-toggle | 'summon
+   consumed-inputs ;; (Listof (Pairof (U Symbol (Listof Symbol)) Exact-Positive-Integer))
+   delta-min       ;; Exact-Nonnegative-Integer
+   delta-gas       ;; Exact-Nonnegative-Integer
+   build-frames    ;; Exact-Nonnegative-Integer (at 22.4 fps Faster)
+   identity-group  ;; (Option Symbol)
+   free-summon?)   ;; Boolean
+  #:transparent)
+
+(struct sc2-obs-entity
+  (tag
+   sym
+   x
+   y
+   build-progress
+   min-cost
+   gas-cost)
+  #:transparent)
+
+(struct sc2-matched-transition
+  (kind
+   out-entity
+   consumed-entities
+   carried-min
+   carried-gas
+   worker-delta
+   cancel-fee-min)
+  #:transparent)
+
+(define SC2-VESPENE-WEIGHT-FACTOR 1.5) ; physics: 1.0*M + 1.5*G LotV resource tactical weighting
+(define SC2-ZERG-CANCEL-FEE-FRAC  0.25) ; physics: SC2 cancels refund 75% and forfeit 25% of cost
+(define SC2-CANCEL-MAX-PROGRESS   0.99) ; physics: structures >= 99% complete cannot cancel into worker
+(define SC2-DEFAULT-MORPH-RADIUS  5.0) ; physics: max tile offset across morph/merge/snapshot
+(define SC2-DEFAULT-CANCEL-RADIUS 3.5) ; physics: max tile offset of Drone emerging from cancelled bldg
+
+(define SC2-TRANSITION-EDGES-LIST
+  (list
+   ;; --------------------------------------------------------------------------
+   ;; ZERG: Trains (per-individual entity valuation; 1 Zergling = 25M/0G)
+   ;; --------------------------------------------------------------------------
+   (sc2-transition-edge 'drone     'Zerg 'train '()  50   0 270 'drone-group     #f) ; physics: LotV Drone 50M/0G
+   (sc2-transition-edge 'overlord  'Zerg 'train '() 100   0 400 #f               #f) ; physics: LotV Overlord 100M/0G
+   (sc2-transition-edge 'queen     'Zerg 'train '() 175   0 800 'queen-group     #f) ; physics: LotV 5.0.14 Queen 175M/0G
+   (sc2-transition-edge 'zergling  'Zerg 'train '()  25   0 380 'zergling-group  #f) ; physics: 50M pair -> 25M per individual Zergling
+   (sc2-transition-edge 'roach     'Zerg 'train '()  75  25 430 'roach-group     #f) ; physics: LotV Roach 75M/25G
+   (sc2-transition-edge 'hydralisk 'Zerg 'train '() 100  50 540 'hydralisk-group #f) ; physics: LotV Hydralisk 100M/50G
+   (sc2-transition-edge 'infestor  'Zerg 'train '() 100 150 670 'infestor-group  #f) ; physics: LotV Infestor 100M/150G
+   (sc2-transition-edge 'swarm-host 'Zerg 'train '() 100 75 640 'swarm-host-group #f) ; physics: LotV Swarm Host 100M/75G
+   (sc2-transition-edge 'mutalisk  'Zerg 'train '() 100 100 540 #f               #f) ; physics: LotV Mutalisk 100M/100G
+   (sc2-transition-edge 'corruptor 'Zerg 'train '() 150 100 640 #f               #f) ; physics: LotV Corruptor 150M/100G
+   (sc2-transition-edge 'viper     'Zerg 'train '() 100 200 640 #f               #f) ; physics: LotV Viper 100M/200G
+   (sc2-transition-edge 'ultralisk 'Zerg 'train '() 275 200 880 'ultralisk-group #f) ; physics: LotV Ultralisk 275M/200G
+
+   ;; --------------------------------------------------------------------------
+   ;; ZERG: Worker-Consuming Foundations ('((drone . 1))) & Nydus Worm
+   ;; --------------------------------------------------------------------------
+   (sc2-transition-edge 'hatchery          'Zerg 'expand '((drone . 1)) 275   0 1590 'hatchery-group #f) ; physics: LotV Hatchery 275M + 1 Drone
+   (sc2-transition-edge 'extractor         'Zerg 'build  '((drone . 1))  25   0  480 #f              #f) ; physics: LotV Extractor 25M + 1 Drone
+   (sc2-transition-edge 'extractor-rich    'Zerg 'build  '((drone . 1))  25   0  480 #f              #f) ; physics: Rich Extractor 25M + 1 Drone
+   (sc2-transition-edge 'spawning-pool     'Zerg 'build  '((drone . 1)) 200   0 1040 #f              #f) ; physics: LotV Spawning Pool 200M + 1 Drone
+   (sc2-transition-edge 'roach-warren      'Zerg 'build  '((drone . 1)) 150   0  880 #f              #f) ; physics: LotV Roach Warren 150M + 1 Drone
+   (sc2-transition-edge 'baneling-nest     'Zerg 'build  '((drone . 1)) 100  50  960 #f              #f) ; physics: LotV Baneling Nest 100M/50G + 1 Drone
+   (sc2-transition-edge 'evolution-chamber 'Zerg 'build  '((drone . 1))  75   0  560 #f              #f) ; physics: LotV Evolution Chamber 75M + 1 Drone
+   (sc2-transition-edge 'hydralisk-den     'Zerg 'build  '((drone . 1)) 100 100  640 #f              #f) ; physics: LotV Hydralisk Den 100M/100G + 1 Drone
+   (sc2-transition-edge 'lurker-den        'Zerg 'build  '((drone . 1)) 100 150 1288 #f              #f) ; physics: LotV Lurker Den 100M/150G + 1 Drone
+   (sc2-transition-edge 'infestation-pit   'Zerg 'build  '((drone . 1)) 100 100  800 #f              #f) ; physics: LotV Infestation Pit 100M/100G + 1 Drone
+   (sc2-transition-edge 'spire             'Zerg 'build  '((drone . 1)) 200 200 1600 'spire-group    #f) ; physics: LotV Spire 200M/200G + 1 Drone
+   (sc2-transition-edge 'nydus-network     'Zerg 'build  '((drone . 1)) 150 150  800 #f              #f) ; physics: LotV Nydus Network 150M/150G + 1 Drone
+   (sc2-transition-edge 'ultralisk-cavern  'Zerg 'build  '((drone . 1)) 150 200 1040 #f              #f) ; physics: LotV Ultralisk Cavern 150M/200G + 1 Drone
+   (sc2-transition-edge 'spine-crawler     'Zerg 'build  '((drone . 1)) 100   0  800 'spine-group    #f) ; physics: LotV Spine Crawler 100M + 1 Drone
+   (sc2-transition-edge 'spore-crawler     'Zerg 'build  '((drone . 1))  75   0  480 'spore-group    #f) ; physics: LotV Spore Crawler 75M + 1 Drone
+   (sc2-transition-edge 'nydus-worm        'Zerg 'build  '()             75  75  288 #f              #f) ; physics: Nydus Worm 75M/75G (no Drone consumed, not free)
+
+   ;; --------------------------------------------------------------------------
+   ;; ZERG: In-Place Structure Upgrades (0 new Drones consumed)
+   ;; --------------------------------------------------------------------------
+   (sc2-transition-edge 'lair          'Zerg 'morph-bldg '((hatchery . 1)) 150 100 1280 'hatchery-group #f) ; physics: Hatchery -> Lair +150M/+100G (cum 425/100)
+   (sc2-transition-edge 'hive          'Zerg 'morph-bldg '((lair . 1))     200 150 1600 'hatchery-group #f) ; physics: Lair -> Hive +200M/+150G (cum 625/250)
+   (sc2-transition-edge 'greater-spire 'Zerg 'morph-bldg '((spire . 1))    100 150 1600 'spire-group    #f) ; physics: Spire -> Greater Spire +100M/+150G (cum 300/350)
+
+   ;; --------------------------------------------------------------------------
+   ;; ZERG: Unit Morph Cocoons & Hatched Morphed Units (conserve parent + delta)
+   ;; --------------------------------------------------------------------------
+   (sc2-transition-edge 'baneling-cocoon           'Zerg 'cocoon     '((zergling . 1))                  25  25 320 #f                        #f) ; physics: Zergling(25/0) + 25/25 = 50M/25G
+   (sc2-transition-edge 'baneling                  'Zerg 'morph-unit '((baneling-cocoon . 1))            0   0   0 'baneling-group           #f) ; physics: hatches from BanelingCocoon (cum 50M/25G)
+   (sc2-transition-edge 'ravager-cocoon            'Zerg 'cocoon     '((roach . 1))                     25  75 190 #f                        #f) ; physics: Roach(75/25) + 25/75 = 100M/100G
+   (sc2-transition-edge 'ravager                   'Zerg 'morph-unit '((ravager-cocoon . 1))             0   0   0 'ravager-group            #f) ; physics: hatches from RavagerCocoon (cum 100M/100G)
+   (sc2-transition-edge 'lurker-mp-egg             'Zerg 'cocoon     '((hydralisk . 1))                 50 100 403 #f                        #f) ; physics: Hydralisk(100/50) + 50/100 = 150M/150G
+   (sc2-transition-edge 'lurker                    'Zerg 'morph-unit '((lurker-mp-egg . 1))              0   0   0 'lurker-group             #f) ; physics: hatches from LurkerMPEgg (cum 150M/150G)
+   (sc2-transition-edge 'brood-lord-cocoon         'Zerg 'cocoon     '((corruptor . 1))                150 150 540 #f                        #f) ; physics: Corruptor(150/100) + 150/150 = 300M/250G
+   (sc2-transition-edge 'brood-lord                'Zerg 'morph-unit '((brood-lord-cocoon . 1))          0   0   0 #f                        #f) ; physics: hatches from BroodLordCocoon (cum 300M/250G)
+   (sc2-transition-edge 'overlord-cocoon           'Zerg 'cocoon     '((overlord . 1))                  50  50 270 #f                        #f) ; physics: Overlord(100/0) + 50/50 = 150M/50G
+   (sc2-transition-edge 'overseer                  'Zerg 'morph-unit '((overlord-cocoon . 1))            0   0   0 'overseer-group           #f) ; physics: hatches from OverlordCocoon (cum 150M/50G)
+   (sc2-transition-edge 'transport-overlord-cocoon 'Zerg 'cocoon     '((overlord . 1))                  25  25 270 #f                        #f) ; physics: Overlord(100/0) + 25/25 = 125M/25G
+   (sc2-transition-edge 'overlord-transport        'Zerg 'morph-unit '((transport-overlord-cocoon . 1))  0   0   0 'overlord-transport-group #f) ; physics: hatches from TransportOverlordCocoon (cum 125M/25G)
+
+   ;; --------------------------------------------------------------------------
+   ;; ZERG: Reversible Mode Toggles (Burrow, Uproot, Oversight)
+   ;; --------------------------------------------------------------------------
+   (sc2-transition-edge 'drone-burrowed          'Zerg 'mode-toggle '((drone . 1))         0 0 22 'drone-group      #f) ; physics: 0-cost reversible burrow
+   (sc2-transition-edge 'zergling-burrowed       'Zerg 'mode-toggle '((zergling . 1))      0 0 22 'zergling-group   #f) ; physics: 0-cost reversible burrow
+   (sc2-transition-edge 'baneling-burrowed       'Zerg 'mode-toggle '((baneling . 1))      0 0 22 'baneling-group   #f) ; physics: 0-cost reversible burrow
+   (sc2-transition-edge 'roach-burrowed          'Zerg 'mode-toggle '((roach . 1))         0 0 22 'roach-group      #f) ; physics: 0-cost reversible burrow
+   (sc2-transition-edge 'ravager-burrowed        'Zerg 'mode-toggle '((ravager . 1))       0 0 22 'ravager-group    #f) ; physics: 0-cost reversible burrow
+   (sc2-transition-edge 'hydralisk-burrowed      'Zerg 'mode-toggle '((hydralisk . 1))     0 0 22 'hydralisk-group  #f) ; physics: 0-cost reversible burrow
+   (sc2-transition-edge 'lurker-burrowed         'Zerg 'mode-toggle '((lurker . 1))        0 0 45 'lurker-group     #f) ; physics: 0-cost reversible burrow
+   (sc2-transition-edge 'infestor-burrowed       'Zerg 'mode-toggle '((infestor . 1))      0 0 22 'infestor-group   #f) ; physics: 0-cost reversible burrow
+   (sc2-transition-edge 'swarm-host-burrowed     'Zerg 'mode-toggle '((swarm-host . 1))    0 0 22 'swarm-host-group #f) ; physics: 0-cost reversible burrow
+   (sc2-transition-edge 'queen-burrowed          'Zerg 'mode-toggle '((queen . 1))         0 0 22 'queen-group      #f) ; physics: 0-cost reversible burrow
+   (sc2-transition-edge 'ultralisk-burrowed      'Zerg 'mode-toggle '((ultralisk . 1))     0 0 22 'ultralisk-group  #f) ; physics: 0-cost reversible burrow
+   (sc2-transition-edge 'overseer-siege-mode     'Zerg 'mode-toggle '((overseer . 1))      0 0 38 'overseer-group   #f) ; physics: 0-cost Oversight mode toggle
+   (sc2-transition-edge 'spine-crawler-uprooted  'Zerg 'mode-toggle '((spine-crawler . 1)) 0 0 45 'spine-group      #f) ; physics: 0-cost Spine uproot/root
+   (sc2-transition-edge 'spore-crawler-uprooted  'Zerg 'mode-toggle '((spore-crawler . 1)) 0 0 45 'spore-group      #f) ; physics: 0-cost Spore uproot/root
+
+   ;; --------------------------------------------------------------------------
+   ;; TERRAN: Trains, Structures, Addons, In-Place Upgrades & Mode Toggles
+   ;; --------------------------------------------------------------------------
+   (sc2-transition-edge 'scv            'Terran 'train '()  50   0  270 #f                 #f) ; physics: LotV SCV 50M/0G
+   (sc2-transition-edge 'marine         'Terran 'train '()  50   0  400 #f                 #f) ; physics: LotV Marine 50M/0G
+   (sc2-transition-edge 'marauder       'Terran 'train '() 100  25  480 #f                 #f) ; physics: LotV Marauder 100M/25G
+   (sc2-transition-edge 'reaper         'Terran 'train '()  50  50  720 #f                 #f) ; physics: LotV Reaper 50M/50G
+   (sc2-transition-edge 'ghost          'Terran 'train '() 150 125  640 #f                 #f) ; physics: LotV Ghost 150M/125G
+   (sc2-transition-edge 'hellion        'Terran 'train '() 100   0  480 'hellion-group     #f) ; physics: LotV Hellion 100M/0G
+   (sc2-transition-edge 'widow-mine     'Terran 'train '()  75  25  450 'widow-mine-group  #f) ; physics: LotV Widow Mine 75M/25G
+   (sc2-transition-edge 'cyclone        'Terran 'train '() 150 100  720 #f                 #f) ; physics: LotV Cyclone 150M/100G
+   (sc2-transition-edge 'siege-tank     'Terran 'train '() 150 125  720 'siege-tank-group  #f) ; physics: LotV Siege Tank 150M/125G
+   (sc2-transition-edge 'thor           'Terran 'train '() 300 200  960 'thor-group        #f) ; physics: LotV Thor 300M/200G
+   (sc2-transition-edge 'medivac        'Terran 'train '() 100 100  670 #f                 #f) ; physics: LotV Medivac 100M/100G
+   (sc2-transition-edge 'viking-fighter 'Terran 'train '() 150  75  670 'viking-group      #f) ; physics: LotV Viking 150M/75G
+   (sc2-transition-edge 'liberator      'Terran 'train '() 150 125  960 'liberator-group   #f) ; physics: LotV Liberator 150M/125G
+   (sc2-transition-edge 'banshee        'Terran 'train '() 150 100  960 #f                 #f) ; physics: LotV Banshee 150M/100G
+   (sc2-transition-edge 'raven          'Terran 'train '() 100 150  760 #f                 #f) ; physics: LotV Raven 100M/150G
+   (sc2-transition-edge 'battlecruiser  'Terran 'train '() 400 300 1440 #f                 #f) ; physics: LotV Battlecruiser 400M/300G
+
+   (sc2-transition-edge 'command-center   'Terran 'expand '() 400   0 1600 'cc-group           #f) ; physics: LotV Command Center 400M/0G
+   (sc2-transition-edge 'supply-depot     'Terran 'build  '() 100   0  480 'supply-depot-group #f) ; physics: LotV Supply Depot 100M/0G
+   (sc2-transition-edge 'refinery         'Terran 'build  '()  75   0  480 #f                  #f) ; physics: LotV Refinery 75M/0G
+   (sc2-transition-edge 'refinery-rich    'Terran 'build  '()  75   0  480 #f                  #f) ; physics: Rich Refinery 75M/0G
+   (sc2-transition-edge 'barracks         'Terran 'build  '() 150   0 1040 'barracks-group     #f) ; physics: LotV Barracks 150M/0G
+   (sc2-transition-edge 'engineering-bay  'Terran 'build  '() 125   0  560 #f                  #f) ; physics: LotV Engineering Bay 125M/0G
+   (sc2-transition-edge 'bunker           'Terran 'build  '() 100   0  640 #f                  #f) ; physics: LotV Bunker 100M/0G
+   (sc2-transition-edge 'missile-turret   'Terran 'build  '() 100   0  400 #f                  #f) ; physics: LotV Missile Turret 100M/0G
+   (sc2-transition-edge 'sensor-tower     'Terran 'build  '() 100  50  400 #f                  #f) ; physics: LotV Sensor Tower 100M/50G
+   (sc2-transition-edge 'ghost-academy    'Terran 'build  '() 150  50  640 #f                  #f) ; physics: LotV Ghost Academy 150M/50G
+   (sc2-transition-edge 'factory          'Terran 'build  '() 150 100  960 'factory-group      #f) ; physics: LotV Factory 150M/100G
+   (sc2-transition-edge 'armory           'Terran 'build  '() 150 100 1040 #f                  #f) ; physics: LotV Armory 150M/100G
+   (sc2-transition-edge 'starport         'Terran 'build  '() 150 100  800 'starport-group     #f) ; physics: LotV Starport 150M/100G
+   (sc2-transition-edge 'fusion-core      'Terran 'build  '() 150 150 1040 #f                  #f) ; physics: LotV Fusion Core 150M/150G
+
+   (sc2-transition-edge 'barracks-techlab 'Terran 'addon '() 50 25 400 #f #f) ; physics: LotV TechLab 50M/25G
+   (sc2-transition-edge 'barracks-reactor 'Terran 'addon '() 50 50 800 #f #f) ; physics: LotV Reactor 50M/50G
+   (sc2-transition-edge 'factory-techlab  'Terran 'addon '() 50 25 400 #f #f) ; physics: LotV TechLab 50M/25G
+   (sc2-transition-edge 'factory-reactor  'Terran 'addon '() 50 50 800 #f #f) ; physics: LotV Reactor 50M/50G
+   (sc2-transition-edge 'starport-techlab 'Terran 'addon '() 50 25 400 #f #f) ; physics: LotV TechLab 50M/25G
+   (sc2-transition-edge 'starport-reactor 'Terran 'addon '() 50 50 800 #f #f) ; physics: LotV Reactor 50M/50G
+   (sc2-transition-edge 'tech-lab         'Terran 'addon '() 50 25 400 #f #f) ; physics: detached TechLab 50M/25G
+   (sc2-transition-edge 'reactor          'Terran 'addon '() 50 50 800 #f #f) ; physics: detached Reactor 50M/50G
+
+   (sc2-transition-edge 'orbital-command    'Terran 'morph-bldg '((command-center . 1)) 150   0 560 'cc-group #f) ; physics: CC -> Orbital +150M/0G (cum 550/0)
+   (sc2-transition-edge 'planetary-fortress 'Terran 'morph-bldg '((command-center . 1)) 150 150 800 'cc-group #f) ; physics: CC -> PF +150M/150G (cum 550/150)
+
+   (sc2-transition-edge 'siege-tank-sieged      'Terran 'mode-toggle '((siege-tank . 1))      0 0 64 'siege-tank-group   #f) ; physics: 0-cost Siege/Unsiege
+   (sc2-transition-edge 'viking-assault         'Terran 'mode-toggle '((viking-fighter . 1))  0 0 64 'viking-group       #f) ; physics: 0-cost Fighter/Assault
+   (sc2-transition-edge 'hellbat                'Terran 'mode-toggle '((hellion . 1))         0 0 64 'hellion-group      #f) ; physics: 0-cost Hellion/Hellbat (cum 100/0)
+   (sc2-transition-edge 'liberator-ag           'Terran 'mode-toggle '((liberator . 1))       0 0 64 'liberator-group    #f) ; physics: 0-cost Defender/Fighter
+   (sc2-transition-edge 'thor-ap                'Terran 'mode-toggle '((thor . 1))            0 0 64 'thor-group         #f) ; physics: 0-cost High-Impact/Explosive
+   (sc2-transition-edge 'widow-mine-burrowed    'Terran 'mode-toggle '((widow-mine . 1))      0 0 45 'widow-mine-group   #f) ; physics: 0-cost Widow Mine burrow
+   (sc2-transition-edge 'supply-depot-lowered   'Terran 'mode-toggle '((supply-depot . 1))    0 0 22 'supply-depot-group #f) ; physics: 0-cost Depot lower/raise
+   (sc2-transition-edge 'command-center-flying  'Terran 'mode-toggle '((command-center . 1))  0 0 34 'cc-group           #f) ; physics: 0-cost CC lift/land
+   (sc2-transition-edge 'orbital-command-flying 'Terran 'mode-toggle '((orbital-command . 1)) 0 0 34 'cc-group           #f) ; physics: 0-cost Orbital lift/land
+   (sc2-transition-edge 'barracks-flying        'Terran 'mode-toggle '((barracks . 1))        0 0 34 'barracks-group     #f) ; physics: 0-cost Barracks lift/land
+   (sc2-transition-edge 'factory-flying         'Terran 'mode-toggle '((factory . 1))         0 0 34 'factory-group      #f) ; physics: 0-cost Factory lift/land
+   (sc2-transition-edge 'starport-flying        'Terran 'mode-toggle '((starport . 1))        0 0 34 'starport-group     #f) ; physics: 0-cost Starport lift/land
+
+   ;; --------------------------------------------------------------------------
+   ;; PROTOSS: Trains, 2->1 Archon Merge, Structures & Mode Toggles
+   ;; --------------------------------------------------------------------------
+   (sc2-transition-edge 'probe           'Protoss 'train '()  50   0  270 #f                #f) ; physics: LotV Probe 50M/0G
+   (sc2-transition-edge 'zealot          'Protoss 'train '() 100   0  600 #f                #f) ; physics: LotV Zealot 100M/0G
+   (sc2-transition-edge 'stalker         'Protoss 'train '() 125  50  670 #f                #f) ; physics: LotV Stalker 125M/50G
+   (sc2-transition-edge 'sentry          'Protoss 'train '()  50 100  580 #f                #f) ; physics: LotV Sentry 50M/100G
+   (sc2-transition-edge 'adept           'Protoss 'train '() 100  25  670 #f                #f) ; physics: LotV Adept 100M/25G
+   (sc2-transition-edge 'high-templar    'Protoss 'train '()  50 150  880 #f                #f) ; physics: LotV High Templar 50M/150G
+   (sc2-transition-edge 'dark-templar    'Protoss 'train '() 125 125  880 #f                #f) ; physics: LotV Dark Templar 125M/125G
+   (sc2-transition-edge 'observer        'Protoss 'train '()  25  75  480 'observer-group   #f) ; physics: LotV Observer 25M/75G
+   (sc2-transition-edge 'warp-prism      'Protoss 'train '() 250   0  800 'warp-prism-group #f) ; physics: LotV Warp Prism 250M/0G
+   (sc2-transition-edge 'immortal        'Protoss 'train '() 250 100  880 #f                #f) ; physics: LotV Immortal 250M/100G
+   (sc2-transition-edge 'colossus        'Protoss 'train '() 300 200 1200 #f                #f) ; physics: LotV Colossus 300M/200G
+   (sc2-transition-edge 'disruptor       'Protoss 'train '() 150 150  800 #f                #f) ; physics: LotV Disruptor 150M/150G
+   (sc2-transition-edge 'phoenix         'Protoss 'train '() 150 100  560 #f                #f) ; physics: LotV Phoenix 150M/100G
+   (sc2-transition-edge 'oracle          'Protoss 'train '() 150 150  830 #f                #f) ; physics: LotV Oracle 150M/150G
+   (sc2-transition-edge 'void-ray        'Protoss 'train '() 250 150  960 #f                #f) ; physics: LotV Void Ray 250M/150G
+   (sc2-transition-edge 'carrier         'Protoss 'train '() 350 250 1440 #f                #f) ; physics: LotV Carrier 350M/250G
+   (sc2-transition-edge 'tempest         'Protoss 'train '() 250 175  960 #f                #f) ; physics: LotV Tempest 250M/175G
+   (sc2-transition-edge 'mothership      'Protoss 'train '() 400 400 1994 #f                #f) ; physics: LotV Mothership 400M/400G
+   (sc2-transition-edge 'mothership-core 'Protoss 'train '() 100 100  672 #f                #f) ; physics: legacy Mothership Core 100M/100G
+
+   (sc2-transition-edge 'archon 'Protoss 'merge '(((high-templar dark-templar) . 2)) 0 0 270 #f #f) ; physics: 2x Templar -> 1 Archon (default 100M/300G)
+
+   (sc2-transition-edge 'nexus             'Protoss 'expand '() 400   0 1600 #f             #f) ; physics: LotV Nexus 400M/0G
+   (sc2-transition-edge 'pylon             'Protoss 'build  '() 100   0  400 'pylon-group   #f) ; physics: LotV Pylon 100M/0G
+   (sc2-transition-edge 'assimilator       'Protoss 'build  '()  75   0  480 #f             #f) ; physics: LotV Assimilator 75M/0G
+   (sc2-transition-edge 'assimilator-rich  'Protoss 'build  '()  75   0  480 #f             #f) ; physics: Rich Assimilator 75M/0G
+   (sc2-transition-edge 'gateway           'Protoss 'build  '() 150   0 1040 'gateway-group #f) ; physics: LotV Gateway 150M/0G
+   (sc2-transition-edge 'cybernetics-core  'Protoss 'build  '() 150   0  800 #f             #f) ; physics: LotV Cybernetics Core 150M/0G
+   (sc2-transition-edge 'forge             'Protoss 'build  '() 150   0  720 #f             #f) ; physics: LotV Forge 150M/0G
+   (sc2-transition-edge 'photon-cannon     'Protoss 'build  '() 150   0  640 #f             #f) ; physics: LotV Photon Cannon 150M/0G
+   (sc2-transition-edge 'shield-battery    'Protoss 'build  '() 100   0  400 #f             #f) ; physics: LotV Shield Battery 100M/0G
+   (sc2-transition-edge 'twilight-council  'Protoss 'build  '() 150 100  800 #f             #f) ; physics: LotV Twilight Council 150M/100G
+   (sc2-transition-edge 'templar-archive   'Protoss 'build  '() 150 200  800 #f             #f) ; physics: LotV Templar Archive 150M/200G
+   (sc2-transition-edge 'dark-shrine       'Protoss 'build  '() 150 150 1600 #f             #f) ; physics: LotV Dark Shrine 150M/150G
+   (sc2-transition-edge 'robotics-facility 'Protoss 'build  '() 150 100 1040 #f             #f) ; physics: LotV Robotics Facility 150M/100G
+   (sc2-transition-edge 'robotics-bay      'Protoss 'build  '() 150 150 1040 #f             #f) ; physics: LotV Robotics Bay 150M/150G
+   (sc2-transition-edge 'stargate          'Protoss 'build  '() 150 150  960 #f             #f) ; physics: LotV Stargate 150M/150G
+   (sc2-transition-edge 'fleet-beacon      'Protoss 'build  '() 300 200  960 #f             #f) ; physics: LotV Fleet Beacon 300M/200G
+
+   (sc2-transition-edge 'warp-gate           'Protoss 'mode-toggle '((gateway . 1))    0 0 160 'gateway-group    #f) ; physics: 0-cost Gateway/WarpGate transform
+   (sc2-transition-edge 'warp-prism-phasing  'Protoss 'mode-toggle '((warp-prism . 1)) 0 0  38 'warp-prism-group #f) ; physics: 0-cost Phasing/Transport mode
+   (sc2-transition-edge 'observer-siege-mode 'Protoss 'mode-toggle '((observer . 1))   0 0  38 'observer-group   #f) ; physics: 0-cost Surveillance mode
+   (sc2-transition-edge 'pylon-overcharged   'Protoss 'mode-toggle '((pylon . 1))      0 0   0 'pylon-group      #f) ; physics: 0-cost Pylon Overcharge state
+
+   ;; --------------------------------------------------------------------------
+   ;; GENUINE FREE SUMMONS & TEMPORARY ENTITIES (free-summon? = #t, cost 0/0)
+   ;; --------------------------------------------------------------------------
+   (sc2-transition-edge 'larva                     'Zerg    'summon '() 0 0 0 #f #t) ; physics: free Hatchery Larva
+   (sc2-transition-edge 'egg                       'Zerg    'summon '() 0 0 0 #f #t) ; physics: generic Larva Egg
+   (sc2-transition-edge 'cocoon                    'Zerg    'summon '() 0 0 0 #f #t) ; physics: generic untyped Cocoon only
+   (sc2-transition-edge 'locust                    'Zerg    'summon '() 0 0 0 #f #t) ; physics: temporary Swarm Host summon
+   (sc2-transition-edge 'locust-mp                 'Zerg    'summon '() 0 0 0 #f #t) ; physics: temporary Swarm Host summon
+   (sc2-transition-edge 'locust-flying             'Zerg    'summon '() 0 0 0 #f #t) ; physics: temporary flying Locust
+   (sc2-transition-edge 'locust-mp-flying          'Zerg    'summon '() 0 0 0 #f #t) ; physics: temporary flying Locust
+   (sc2-transition-edge 'locust-precursor          'Zerg    'summon '() 0 0 0 #f #t) ; physics: temporary Locust precursor
+   (sc2-transition-edge 'broodling                 'Zerg    'summon '() 0 0 0 #f #t) ; physics: temporary Broodling summon
+   (sc2-transition-edge 'broodling-escort          'Zerg    'summon '() 0 0 0 #f #t) ; physics: Brood Lord escort Broodling
+   (sc2-transition-edge 'changeling                'Zerg    'summon '() 0 0 0 #f #t) ; physics: Overseer Changeling summon
+   (sc2-transition-edge 'changeling-zealot         'Zerg    'summon '() 0 0 0 #f #t) ; physics: disguised Changeling
+   (sc2-transition-edge 'changeling-marine         'Zerg    'summon '() 0 0 0 #f #t) ; physics: disguised Changeling
+   (sc2-transition-edge 'changeling-marine-shield  'Zerg    'summon '() 0 0 0 #f #t) ; physics: disguised Changeling
+   (sc2-transition-edge 'changeling-zergling       'Zerg    'summon '() 0 0 0 #f #t) ; physics: disguised Changeling
+   (sc2-transition-edge 'changeling-zergling-wings 'Zerg    'summon '() 0 0 0 #f #t) ; physics: disguised Changeling
+   (sc2-transition-edge 'parasitic-bomb-dummy      'Zerg    'summon '() 0 0 0 #f #t) ; physics: Parasitic Bomb effect dummy
+   (sc2-transition-edge 'creep-tumor               'Zerg    'summon '() 0 0 0 #f #t) ; physics: energy-spawned Creep Tumor
+   (sc2-transition-edge 'creep-tumor-burrowed      'Zerg    'summon '() 0 0 0 #f #t) ; physics: burrowed Creep Tumor
+   (sc2-transition-edge 'creep-tumor-queen         'Zerg    'summon '() 0 0 0 #f #t) ; physics: Queen-placed Creep Tumor
+   (sc2-transition-edge 'infested-terran           'Zerg    'summon '() 0 0 0 #f #t) ; physics: legacy energy summon
+   (sc2-transition-edge 'infestor-terran           'Zerg    'summon '() 0 0 0 #f #t) ; physics: legacy energy summon
+   (sc2-transition-edge 'infestor-terrans-egg      'Zerg    'summon '() 0 0 0 #f #t) ; physics: legacy energy summon egg
+   (sc2-transition-edge 'mule                      'Terran  'summon '() 0 0 0 #f #t) ; physics: Orbital energy MULE
+   (sc2-transition-edge 'auto-turret               'Terran  'summon '() 0 0 0 #f #t) ; physics: Raven energy Auto-Turret
+   (sc2-transition-edge 'point-defense-drone       'Terran  'summon '() 0 0 0 #f #t) ; physics: Raven energy PDD
+   (sc2-transition-edge 'raven-repair-drone        'Terran  'summon '() 0 0 0 #f #t) ; physics: Raven Repair Drone
+   (sc2-transition-edge 'kd8-charge                'Terran  'summon '() 0 0 0 #f #t) ; physics: Reaper KD8 Charge projectile
+   (sc2-transition-edge 'interceptor               'Protoss 'summon '() 0 0 0 #f #t) ; physics: Carrier Interceptor sub-unit
+   (sc2-transition-edge 'oracle-stasis-trap        'Protoss 'summon '() 0 0 0 #f #t) ; physics: Oracle energy Stasis Ward
+   (sc2-transition-edge 'force-field               'Protoss 'summon '() 0 0 0 #f #t) ; physics: Sentry energy Force Field
+   (sc2-transition-edge 'adept-phase-shift         'Protoss 'summon '() 0 0 0 #f #t) ; physics: Adept Psionic Transfer shade
+   (sc2-transition-edge 'disruptor-phased          'Protoss 'summon '() 0 0 0 #f #t) ; physics: Disruptor Purification Nova ball
+   (sc2-transition-edge 'hallucination             'Protoss 'summon '() 0 0 0 #f #t))) ; physics: Sentry Hallucination summon
+
+(define SC2-TRANSITION-ALIAS-TABLE
+  (hasheq
+   'lurker-den-mp              'lurker-den
+   'lurker-egg                 'lurker-mp-egg
+   'lurker-mp                  'lurker
+   'lurker-mp-burrowed         'lurker-burrowed
+   'lurker-burrowed-mp         'lurker-burrowed
+   'swarm-host-mp              'swarm-host
+   'swarmhost                  'swarm-host
+   'swarm-host-mp-burrowed     'swarm-host-burrowed
+   'swarm-host-burrowed-mp     'swarm-host-burrowed
+   'broodlord                  'brood-lord
+   'dropperlord                'overlord-transport
+   'nydus-canal                'nydus-worm
+   'viking                     'viking-fighter
+   'hellion-tank               'hellbat
+   'warpgate                   'warp-gate
+   'observer-surveillance-mode 'observer-siege-mode
+   'overseer-oversight-mode    'overseer-siege-mode
+   'stasis-ward                'oracle-stasis-trap
+   'autoturret                 'auto-turret
+   'locustmp                   'locust-mp
+   'locust-mp-precursor        'locust-precursor
+   'locustmpprecursor          'locust-precursor
+   'barracks-tech-lab          'barracks-techlab
+   'factory-tech-lab           'factory-techlab
+   'starport-tech-lab          'starport-techlab
+   'techlab                    'tech-lab
+   'voidray                    'void-ray
+   'robotics-support-bay       'robotics-bay
+   'templar-archives           'templar-archive
+   'battle-cruiser             'battlecruiser))
+
+(define SC2-TRANSITION-PRIMARY-GRAPH
+  (for/hasheq ([e (in-list SC2-TRANSITION-EDGES-LIST)])
+    (values (sc2-transition-edge-id e) e)))
+
+(define SC2-TRANSITION-GRAPH
+  (for/fold ([ht SC2-TRANSITION-PRIMARY-GRAPH])
+            ([(alias-sym canon-sym) (in-hash SC2-TRANSITION-ALIAS-TABLE)])
+    (define base-edge (hash-ref SC2-TRANSITION-PRIMARY-GRAPH canon-sym #f))
+    (if base-edge
+        (hash-set ht alias-sym (struct-copy sc2-transition-edge base-edge [id alias-sym]))
+        ht)))
+
+;; Splits CamelCase / acronym / snake_case tracker strings into kebab-case symbols:
+;; e.g. "SpawningPool" -> 'spawning-pool, "LurkerMPEgg" -> 'lurker-mp-egg,
+;;      "SCV" -> 'scv, "MULE" -> 'mule, "KD8Charge" -> 'kd8-charge, "ThorAP" -> 'thor-ap.
+(define (camel-or-snake-str->kebab-sym raw-str)
+  (define s (string-trim raw-str))
+  (define len (string-length s))
+  (cond
+    [(zero? len) 'unknown]
+    [else
+     (define chars
+       (for/fold ([acc '()]) ([i (in-range len)])
+         (define ch (string-ref s i))
+         (cond
+           [(or (char=? ch #\_) (char=? ch #\-) (char-whitespace? ch))
+            (if (or (null? acc) (char=? (car acc) #\-))
+                acc
+                (cons #\- acc))]
+           [else
+            (define prev (and (> i 0) (string-ref s (sub1 i))))
+            (define prev-sep?
+              (and prev (or (char=? prev #\_) (char=? prev #\-) (char-whitespace? prev))))
+            (define need-hyphen?
+              (and prev
+                   (not prev-sep?)
+                   (pair? acc)
+                   (not (char=? (car acc) #\-))
+                   (char-upper-case? ch)
+                   (or (char-lower-case? prev)
+                       (char-numeric? prev)
+                       (and (< (add1 i) len)
+                            (char-lower-case? (string-ref s (add1 i)))))))
+            (define lo (char-downcase ch))
+            (if need-hyphen?
+                (cons lo (cons #\- acc))
+                (cons lo acc))])))
+     (define trimmed
+       (if (and (pair? chars) (char=? (car chars) #\-))
+           (cdr chars)
+           chars))
+     (if (null? trimmed)
+         'unknown
+         (string->symbol (list->string (reverse trimmed))))]))
+
+(define (resolve-canonical-transition-sym sym)
+  (hash-ref SC2-TRANSITION-ALIAS-TABLE sym sym))
+
+(define TRACKER-STR-FAST-TABLE
+  (for/fold ([ht (hash "" 'unknown "SCV" 'scv "MULE" 'mule)])
+            ([str (in-list '("Drone" "DroneBurrowed" "Overlord" "OverlordCocoon"
+                             "TransportOverlordCocoon" "OverlordTransport" "Overseer"
+                             "OverseerSiegeMode" "Queen" "QueenBurrowed"
+                             "Zergling" "ZerglingBurrowed" "BanelingCocoon" "Baneling" "BanelingBurrowed"
+                             "Roach" "RoachBurrowed" "RavagerCocoon" "Ravager" "RavagerBurrowed"
+                             "Hydralisk" "HydraliskBurrowed" "LurkerMPEgg" "LurkerEgg"
+                             "LurkerMP" "Lurker" "LurkerMPBurrowed" "LurkerBurrowed"
+                             "Infestor" "InfestorBurrowed" "SwarmHostMP" "SwarmHost" "SwarmHostBurrowedMP"
+                             "Mutalisk" "Corruptor" "BroodLordCocoon" "BroodLord"
+                             "Viper" "Ultralisk" "UltraliskBurrowed"
+                             "Hatchery" "Lair" "Hive" "Extractor" "ExtractorRich"
+                             "SpawningPool" "RoachWarren" "BanelingNest" "EvolutionChamber"
+                             "HydraliskDen" "LurkerDenMP" "LurkerDen" "InfestationPit"
+                             "Spire" "GreaterSpire" "NydusNetwork" "NydusCanal" "NydusWorm"
+                             "UltraliskCavern" "SpineCrawler" "SpineCrawlerUprooted"
+                             "SporeCrawler" "SporeCrawlerUprooted"
+                             "CreepTumor" "CreepTumorBurrowed" "CreepTumorQueen"
+                             "Larva" "Egg" "Cocoon" "LocustMP" "LocustMPFlying" "LocustMPPrecursor"
+                             "Broodling" "BroodlingEscort" "ParasiticBombDummy"
+                             "Changeling" "ChangelingZealot" "ChangelingMarine"
+                             "ChangelingMarineShield" "ChangelingZergling" "ChangelingZerglingWings"
+                             "Marine" "Marauder" "Reaper" "Ghost" "Hellion" "HellionTank" "Hellbat"
+                             "WidowMine" "WidowMineBurrowed" "Cyclone" "SiegeTank" "SiegeTankSieged"
+                             "Thor" "ThorAP" "Medivac" "VikingFighter" "VikingAssault"
+                             "Liberator" "LiberatorAG" "Banshee" "Raven" "Battlecruiser"
+                             "CommandCenter" "CommandCenterFlying" "OrbitalCommand" "OrbitalCommandFlying"
+                             "PlanetaryFortress" "SupplyDepot" "SupplyDepotLowered"
+                             "Refinery" "RefineryRich" "Barracks" "BarracksFlying"
+                             "Factory" "FactoryFlying" "Starport" "StarportFlying"
+                             "EngineeringBay" "Bunker" "MissileTurret" "SensorTower"
+                             "GhostAcademy" "Armory" "FusionCore"
+                             "BarracksTechLab" "BarracksReactor" "FactoryTechLab" "FactoryReactor"
+                             "StarportTechLab" "StarportReactor" "TechLab" "Reactor"
+                             "AutoTurret" "PointDefenseDrone" "RavenRepairDrone" "KD8Charge"
+                             "Probe" "Zealot" "Stalker" "Sentry" "Adept" "AdeptPhaseShift"
+                             "HighTemplar" "DarkTemplar" "Archon" "Observer" "ObserverSiegeMode"
+                             "WarpPrism" "WarpPrismPhasing" "Immortal" "Colossus"
+                             "Disruptor" "DisruptorPhased" "Phoenix" "Oracle" "OracleStasisTrap"
+                             "VoidRay" "Carrier" "Interceptor" "Tempest" "Mothership" "MothershipCore"
+                             "Nexus" "Pylon" "PylonOvercharged" "Assimilator" "AssimilatorRich"
+                             "Gateway" "WarpGate" "CyberneticsCore" "Forge" "PhotonCannon"
+                             "ShieldBattery" "TwilightCouncil" "TemplarArchive" "DarkShrine"
+                             "RoboticsFacility" "RoboticsBay" "Stargate" "FleetBeacon"
+                             "ForceField" "Hallucination"))])
+    (hash-set ht str (resolve-canonical-transition-sym (camel-or-snake-str->kebab-sym str)))))
+
+(define (symbol-has-uppercase-or-underscore? s)
+  (define str (symbol->string s))
+  (for/or ([ch (in-string str)])
+    (or (char-upper-case? ch) (char=? ch #\_))))
+
+(define (tracker-unit-str->canonical-sym raw)
+  (cond
+    [(symbol? raw)
+     (cond
+       [(hash-has-key? SC2-TRANSITION-PRIMARY-GRAPH raw) raw]
+       [(hash-has-key? SC2-TRANSITION-ALIAS-TABLE raw)
+        (hash-ref SC2-TRANSITION-ALIAS-TABLE raw)]
+       [(symbol-has-uppercase-or-underscore? raw)
+        (resolve-canonical-transition-sym
+         (camel-or-snake-str->kebab-sym (symbol->string raw)))]
+       [else raw])]
+    [(string? raw)
+     (or (hash-ref TRACKER-STR-FAST-TABLE raw #f)
+         (resolve-canonical-transition-sym (camel-or-snake-str->kebab-sym raw)))]
+    [(bytes? raw)
+     (tracker-unit-str->canonical-sym (bytes->string/utf-8 raw #\?))]
+    [(exact-integer? raw)
+     (define id-sym (hash-ref SC2-UNIT-ID->SYM-TABLE raw #f))
+     (if id-sym
+         (resolve-canonical-transition-sym id-sym)
+         'unknown)]
+    [else 'unknown]))
+
+(define (lookup-sc2-transition-edge sym-or-str)
+  (or (and (symbol? sym-or-str)
+           (hash-ref SC2-TRANSITION-GRAPH sym-or-str #f))
+      (let ([canon (tracker-unit-str->canonical-sym sym-or-str)])
+        (hash-ref SC2-TRANSITION-GRAPH canon #f))))
+
+(define (sc2-entity-incremental-cost sym)
+  (define edge (lookup-sc2-transition-edge sym))
+  (cond
+    [edge
+     (values (sc2-transition-edge-delta-min edge)
+             (sc2-transition-edge-delta-gas edge))]
+    [else
+     (define canon (tracker-unit-str->canonical-sym sym))
+     (define node (lookup-sc2-tech-node canon))
+     (if node
+         (values (sc2-tech-node-min-cost node)
+                 (sc2-tech-node-gas-cost node))
+         (values 0 0))])) ; physics: zero fallback cost for unknown non-graph symbols
+
+(define (default-consumed-input-sym spec)
+  (cond
+    [(symbol? spec) spec]
+    [(and (pair? spec) (symbol? (car spec))) (car spec)]
+    [else #f]))
+
+(define (edge-direct-worker-input? edge input-sym)
+  (and (memq (sc2-transition-edge-kind edge) '(build expand))
+       (memq (resolve-canonical-transition-sym input-sym) '(drone scv probe))
+       #t))
+
+(define (compute-cumulative-min-gas sym include-consumed-worker? depth)
+  (cond
+    [(> depth 8) (values 0 0)] ; physics: max transition DAG depth bound
+    [else
+     (define edge (lookup-sc2-transition-edge sym))
+     (cond
+       [(not edge)
+        (define canon (tracker-unit-str->canonical-sym sym))
+        (define node (lookup-sc2-tech-node canon))
+        (if node
+            (values (sc2-tech-node-min-cost node)
+                    (sc2-tech-node-gas-cost node))
+            (values 0 0))]
+       [(sc2-transition-edge-free-summon? edge)
+        (values 0 0)]
+       [else
+        (for/fold ([tot-m (sc2-transition-edge-delta-min edge)]
+                   [tot-g (sc2-transition-edge-delta-gas edge)])
+                  ([inp (in-list (sc2-transition-edge-consumed-inputs edge))])
+          (define p-sym (default-consumed-input-sym (car inp)))
+          (define cnt (cdr inp))
+          (cond
+            [(not p-sym) (values tot-m tot-g)]
+            [(and (not include-consumed-worker?)
+                  (edge-direct-worker-input? edge p-sym))
+             (values tot-m tot-g)]
+            [else
+             (define-values (pm pg)
+               (compute-cumulative-min-gas p-sym include-consumed-worker? (add1 depth)))
+             (values (+ tot-m (* cnt pm))
+                     (+ tot-g (* cnt pg)))]))])]))
+
+(define (sc2-entity-cumulative-cost sym [include-consumed-worker? #f])
+  (define-values (m g) (compute-cumulative-min-gas sym include-consumed-worker? 0))
+  (define unweighted (+ m g))
+  (define weighted (exact-round (+ m (* SC2-VESPENE-WEIGHT-FACTOR g))))
+  (values m g unweighted weighted))
+
+(define (sc2-foundation-consumes-worker? sym)
+  (define edge (lookup-sc2-transition-edge sym))
+  (and edge
+       (memq (sc2-transition-edge-kind edge) '(build expand))
+       (for/or ([inp (in-list (sc2-transition-edge-consumed-inputs edge))])
+         (define p-sym (default-consumed-input-sym (car inp)))
+         (and p-sym (eq? (resolve-canonical-transition-sym p-sym) 'drone)))
+       #t))
+
+(define (compute-ancestor-workers sym depth)
+  (cond
+    [(> depth 8) 0] ; physics: max transition DAG depth bound
+    [else
+     (define edge (lookup-sc2-transition-edge sym))
+     (cond
+       [(or (not edge) (sc2-transition-edge-free-summon? edge)) 0]
+       [else
+        (for/sum ([inp (in-list (sc2-transition-edge-consumed-inputs edge))])
+          (define p-sym (default-consumed-input-sym (car inp)))
+          (define cnt (cdr inp))
+          (cond
+            [(not p-sym) 0]
+            [(edge-direct-worker-input? edge p-sym) cnt]
+            [else (* cnt (compute-ancestor-workers p-sym (add1 depth)))]))])]))
+
+(define (sc2-entity-ancestor-workers sym)
+  (compute-ancestor-workers sym 0))
+
+(define (sc2-is-morph-cocoon? sym)
+  (define edge (lookup-sc2-transition-edge sym))
+  (and edge
+       (eq? (sc2-transition-edge-kind edge) 'cocoon)
+       #t))
+
+(define (sc2-is-true-free-summon? sym)
+  (define edge (lookup-sc2-transition-edge sym))
+  (and edge
+       (sc2-transition-edge-free-summon? edge)
+       #t))
+
+(define (sc2-same-identity-family? sym1 sym2)
+  (define c1 (tracker-unit-str->canonical-sym sym1))
+  (define c2 (tracker-unit-str->canonical-sym sym2))
+  (cond
+    [(or (eq? c1 'unknown) (eq? c2 'unknown)) #f]
+    [(eq? c1 c2) #t]
+    [else
+     (define e1 (lookup-sc2-transition-edge c1))
+     (define e2 (lookup-sc2-transition-edge c2))
+     (and e1 e2
+          (sc2-transition-edge-identity-group e1)
+          (eq? (sc2-transition-edge-identity-group e1)
+               (sc2-transition-edge-identity-group e2))
+          #t)]))
+
+;; -----------------------------------------------------------------------------
+;; Precomputed Mode-Toggle Components & Multi-Step Ancestor Paths
+;; -----------------------------------------------------------------------------
+
+;; Connected components of reversible 0-cost `'mode-toggle` edges among primary symbols.
+(define SC2-MODE-TOGGLE-PEERS-TABLE
+  (let ([adj (make-hasheq)])
+    (for ([e (in-list SC2-TRANSITION-EDGES-LIST)]
+          #:when (eq? (sc2-transition-edge-kind e) 'mode-toggle))
+      (define u (sc2-transition-edge-id e))
+      (for ([inp (in-list (sc2-transition-edge-consumed-inputs e))])
+        (define v (default-consumed-input-sym (car inp)))
+        (when v
+          (define cv (resolve-canonical-transition-sym v))
+          (hash-update! adj u (lambda (xs) (if (memq cv xs) xs (cons cv xs))) '())
+          (hash-update! adj cv (lambda (xs) (if (memq u xs) xs (cons u xs))) '()))))
+    (for/hasheq ([u (in-hash-keys adj)])
+      (define visited (make-hasheq))
+      (let dfs ([cur u])
+        (unless (hash-ref visited cur #f)
+          (hash-set! visited cur #t)
+          (for ([nxt (in-list (hash-ref adj cur '()))])
+            (dfs nxt))))
+      (values u (hash-keys visited)))))
+
+(define (mode-toggle-peers-of canon-sym)
+  (hash-ref SC2-MODE-TOGGLE-PEERS-TABLE canon-sym (list canon-sym)))
+
+;; Precomputes 1-to-1 ancestor transition specs for each canonical target symbol:
+;; maps `out-canon-sym -> (hasheq ancestor-canon-sym -> (vector match-kind delta-min delta-gas worker-delta hop))`
+(define SC2-1TO1-ANCESTOR-SPEC-TABLE
+  (for/hasheq ([out-edge (in-list SC2-TRANSITION-EDGES-LIST)])
+    (define out-sym (sc2-transition-edge-id out-edge))
+    (define specs (make-hasheq))
+    (define (record-spec! anc-sym mkind dmin dgas wdelta hop)
+      (define prev (hash-ref specs anc-sym #f))
+      (when (or (not prev) (< hop (vector-ref prev 4)))
+        (hash-set! specs anc-sym (vector mkind dmin dgas wdelta hop))))
+    ;; Hop 0: reversible mode-toggle peers (excluding self `out-sym`)
+    (for ([peer (in-list (mode-toggle-peers-of out-sym))]
+          #:when (not (eq? peer out-sym)))
+      (record-spec! peer 'mode-toggle 0 0 0 0))
+    ;; Walk 1-to-1 directed morph/cocoon/build/expand ancestors from `out-sym`
+    ;; (and from `out-sym`'s mode-toggle base when `out-sym` is e.g. `ravager-burrowed`)
+    (define start-roots
+      (if (eq? (sc2-transition-edge-kind out-edge) 'mode-toggle)
+          (mode-toggle-peers-of out-sym)
+          (list out-sym)))
+    (for ([root-sym (in-list start-roots)])
+      (define root-edge (hash-ref SC2-TRANSITION-PRIMARY-GRAPH root-sym #f))
+      (define base-hop (if (eq? root-sym out-sym) 0 1))
+      (let walk ([cur-edge root-edge]
+                 [first-kind #f]
+                 [acc-m 0]
+                 [acc-g 0]
+                 [acc-w 0]
+                 [step 1])
+        (when (and cur-edge (<= step 4)) ; physics: max 4-step morph/cocoon/upgrade chain
+          (define ekind (sc2-transition-edge-kind cur-edge))
+          (define allow-step?
+            (or (memq ekind '(cocoon morph-unit morph-bldg))
+                (and (= step 1) (memq ekind '(build expand)))))
+          (when allow-step?
+            (define inps (sc2-transition-edge-consumed-inputs cur-edge))
+            (when (and (= (length inps) 1)
+                       (= (cdar inps) 1)
+                       (symbol? (caar inps)))
+              (define p-sym (resolve-canonical-transition-sym (caar inps)))
+              (define eff-kind (or first-kind ekind))
+              (define next-m (+ acc-m (sc2-transition-edge-delta-min cur-edge)))
+              (define next-g (+ acc-g (sc2-transition-edge-delta-gas cur-edge)))
+              (define next-w
+                (+ acc-w (if (and (memq ekind '(build expand)) (eq? p-sym 'drone)) -1 0)))
+              (define hop (+ base-hop step))
+              (for ([p-peer (in-list (mode-toggle-peers-of p-sym))]
+                    #:when (not (eq? p-peer out-sym)))
+                (record-spec! p-peer eff-kind next-m next-g next-w hop))
+              (define p-edge (hash-ref SC2-TRANSITION-PRIMARY-GRAPH p-sym #f))
+              (when (and p-edge
+                         (memq (sc2-transition-edge-kind p-edge) '(cocoon morph-unit morph-bldg)))
+                (walk p-edge eff-kind next-m next-g next-w (add1 step))))))))
+    (values out-sym (for/hasheq ([(k v) (in-hash specs)]) (values k v)))))
+
+;; -----------------------------------------------------------------------------
+;; Generic Spatial & Graph State-Transition Matcher
+;; -----------------------------------------------------------------------------
+
+(define (obs-dist2 a b)
+  (define dx (- (exact->inexact (sc2-obs-entity-x a))
+                (exact->inexact (sc2-obs-entity-x b))))
+  (define dy (- (exact->inexact (sc2-obs-entity-y a))
+                (exact->inexact (sc2-obs-entity-y b))))
+  (+ (* dx dx) (* dy dy)))
+
+;; Resolves an observed entity's conserved `(values min-cost gas-cost)` and upgrades
+;; under-populated entities (e.g. raw `0/0` or incremental cocoon costs) to full cumulative cost.
+(define (hydrate-obs-entity-cost ent)
+  (define canon (tracker-unit-str->canonical-sym (sc2-obs-entity-sym ent)))
+  (cond
+    [(sc2-is-true-free-summon? canon)
+     (values ent 0 0)]
+    [(memq canon '(zergling zergling-burrowed))
+     ;; Enforce exact 25M/0G per individual Zergling even if caller passed 50M pair cost
+     (define fixed-ent
+       (if (and (equal? (sc2-obs-entity-min-cost ent) 25)
+                (equal? (sc2-obs-entity-gas-cost ent) 0))
+           ent
+           (struct-copy sc2-obs-entity ent [min-cost 25] [gas-cost 0]))) ; physics: 25M/0G per individual Zergling
+     (values fixed-ent 25 0)]
+    [else
+     (define raw-m (sc2-obs-entity-min-cost ent))
+     (define raw-g (sc2-obs-entity-gas-cost ent))
+     (define given-m (if (real? raw-m) (max 0 (exact-round raw-m)) 0))
+     (define given-g (if (real? raw-g) (max 0 (exact-round raw-g)) 0))
+     (define-values (cum-m cum-g _unw _w) (sc2-entity-cumulative-cost canon #f))
+     (if (< (+ given-m given-g) (+ cum-m cum-g))
+         (values (struct-copy sc2-obs-entity ent [min-cost cum-m] [gas-cost cum-g])
+                 cum-m
+                 cum-g)
+         (values ent given-m given-g))]))
+
+(define (merge-input-matches-sym? edge v-canon)
+  (for/or ([inp (in-list (sc2-transition-edge-consumed-inputs edge))])
+    (define spec (car inp))
+    (cond
+      [(symbol? spec) (eq? (resolve-canonical-transition-sym spec) v-canon)]
+      [(list? spec)
+       (for/or ([s (in-list spec)])
+         (eq? (resolve-canonical-transition-sym s) v-canon))]
+      [else #f])))
+
+(define (merge-required-count edge)
+  (for/sum ([inp (in-list (sc2-transition-edge-consumed-inputs edge))])
+    (cdr inp)))
+
+(define (match-sc2-state-transitions vanished-entities candidate-new-entities
+                                     #:morph-radius [morph-r SC2-DEFAULT-MORPH-RADIUS]
+                                     #:cancel-radius [cancel-r SC2-DEFAULT-CANCEL-RADIUS])
+  (define morph-r2
+    (let ([r (max 0.0 (exact->inexact morph-r))])
+      (* r r)))
+  (define cancel-r2
+    (let ([r (max 0.0 (exact->inexact cancel-r))])
+      (* r r)))
+
+  ;; Step 1: Filter out true free summons from `vanished-entities` and hydrate entity costs.
+  (define elig-vec
+    (list->vector
+     (for/list ([v (in-list vanished-entities)]
+                #:when (and (sc2-obs-entity? v)
+                            (not (sc2-is-true-free-summon? (sc2-obs-entity-sym v)))))
+       (define-values (hv hm hg) (hydrate-obs-entity-cost v))
+       (vector hv (tracker-unit-str->canonical-sym (sc2-obs-entity-sym hv)) hm hg))))
+  (define n-van (vector-length elig-vec))
+  (define van-matched? (make-vector n-van #f))
+
+  (define new-vec
+    (list->vector
+     (for/list ([ne (in-list candidate-new-entities)]
+                #:when (sc2-obs-entity? ne))
+       (vector ne (tracker-unit-str->canonical-sym (sc2-obs-entity-sym ne))))))
+  (define n-new (vector-length new-vec))
+  (define new-matched-tr (make-vector n-new #f))
+
+  ;; Step 2A: 2->1 Merge transitions (e.g. `archon` consuming up to 2 vanished Templars)
+  (define merge-cand-pairs '())
+  (for ([ni (in-range n-new)])
+    (define out-rec (vector-ref new-vec ni))
+    (define out-ent (vector-ref out-rec 0))
+    (define out-canon (vector-ref out-rec 1))
+    (define out-edge (hash-ref SC2-TRANSITION-PRIMARY-GRAPH out-canon #f))
+    (when (and out-edge (eq? (sc2-transition-edge-kind out-edge) 'merge))
+      (for ([vi (in-range n-van)])
+        (define v-rec (vector-ref elig-vec vi))
+        (define v-ent (vector-ref v-rec 0))
+        (define v-canon (vector-ref v-rec 1))
+        (when (merge-input-matches-sym? out-edge v-canon)
+          (define d2 (obs-dist2 out-ent v-ent))
+          (when (<= d2 morph-r2)
+            (set! merge-cand-pairs (cons (vector d2 ni vi) merge-cand-pairs)))))))
+
+  (define sorted-merge-pairs
+    (sort merge-cand-pairs < #:key (lambda (p) (vector-ref p 0))))
+  (define merge-assigned-by-ni (make-hasheqv))
+  (for ([p (in-list sorted-merge-pairs)])
+    (define ni (vector-ref p 1))
+    (define vi (vector-ref p 2))
+    (unless (vector-ref van-matched? vi)
+      (define out-canon (vector-ref (vector-ref new-vec ni) 1))
+      (define out-edge (hash-ref SC2-TRANSITION-PRIMARY-GRAPH out-canon))
+      (define req-cnt (merge-required-count out-edge))
+      (define cur-vis (hash-ref merge-assigned-by-ni ni '()))
+      (when (< (length cur-vis) req-cnt)
+        (vector-set! van-matched? vi #t)
+        (hash-set! merge-assigned-by-ni ni (append cur-vis (list vi))))))
+
+  (for ([(ni vis) (in-hash merge-assigned-by-ni)]
+        #:when (pair? vis))
+    (define out-rec (vector-ref new-vec ni))
+    (define out-ent (vector-ref out-rec 0))
+    (define out-canon (vector-ref out-rec 1))
+    (define out-edge (hash-ref SC2-TRANSITION-PRIMARY-GRAPH out-canon))
+    (define req-cnt (merge-required-count out-edge))
+    (define consumed-ents
+      (for/list ([vi (in-list vis)])
+        (vector-ref (vector-ref elig-vec vi) 0)))
+    (define sum-m
+      (for/sum ([vi (in-list vis)])
+        (vector-ref (vector-ref elig-vec vi) 2)))
+    (define sum-g
+      (for/sum ([vi (in-list vis)])
+        (vector-ref (vector-ref elig-vec vi) 3)))
+    ;; Conserve full Archon value when only 1 of the 2 parent Templars was seen before merging
+    (define scale (if (and (= (length vis) 1) (> req-cnt 1)) req-cnt 1))
+    (define carried-m (+ (* scale sum-m) (sc2-transition-edge-delta-min out-edge)))
+    (define carried-g (+ (* scale sum-g) (sc2-transition-edge-delta-gas out-edge)))
+    (vector-set! new-matched-tr ni
+                 (sc2-matched-transition 'merge out-ent consumed-ents carried-m carried-g 0 0)))
+
+  ;; Step 2B: 1->1 Graph transitions (`mode-toggle`, `cocoon`, `morph-unit`, `morph-bldg`, worker `build`/`expand`)
+  ;; Globally sorted by `(hop, d2)` so direct parent matches always take precedence over transitive skips.
+  (define one-to-one-cands '())
+  (for ([ni (in-range n-new)]
+        #:when (not (vector-ref new-matched-tr ni)))
+    (define out-rec (vector-ref new-vec ni))
+    (define out-ent (vector-ref out-rec 0))
+    (define out-canon (vector-ref out-rec 1))
+    (define anc-ht (hash-ref SC2-1TO1-ANCESTOR-SPEC-TABLE out-canon #f))
+    (when (and anc-ht (not (zero? (hash-count anc-ht))))
+      (for ([vi (in-range n-van)]
+            #:when (not (vector-ref van-matched? vi)))
+        (define v-rec (vector-ref elig-vec vi))
+        (define v-ent (vector-ref v-rec 0))
+        (define v-canon (vector-ref v-rec 1))
+        (define spec (hash-ref anc-ht v-canon #f))
+        (when spec
+          (define d2 (obs-dist2 out-ent v-ent))
+          (when (<= d2 morph-r2)
+            (set! one-to-one-cands
+                  (cons (vector (vector-ref spec 4) d2 ni vi spec) one-to-one-cands)))))))
+
+  (define sorted-1to1
+    (sort one-to-one-cands
+          (lambda (a b)
+            (define ha (vector-ref a 0))
+            (define hb (vector-ref b 0))
+            (if (= ha hb)
+                (< (vector-ref a 1) (vector-ref b 1))
+                (< ha hb)))))
+
+  (for ([cand (in-list sorted-1to1)])
+    (define ni (vector-ref cand 2))
+    (define vi (vector-ref cand 3))
+    (define spec (vector-ref cand 4))
+    (when (and (not (vector-ref new-matched-tr ni))
+               (not (vector-ref van-matched? vi)))
+      (vector-set! van-matched? vi #t)
+      (define out-ent (vector-ref (vector-ref new-vec ni) 0))
+      (define v-rec (vector-ref elig-vec vi))
+      (define v-ent (vector-ref v-rec 0))
+      (define pm (vector-ref v-rec 2))
+      (define pg (vector-ref v-rec 3))
+      (define mkind (vector-ref spec 0))
+      (define dm (vector-ref spec 1))
+      (define dg (vector-ref spec 2))
+      (define wdelta (vector-ref spec 3))
+      (vector-set! new-matched-tr ni
+                   (sc2-matched-transition mkind out-ent (list v-ent) (+ pm dm) (+ pg dg) wdelta 0))))
+
+  ;; Step 3: Zerg building cancels (`sc2-foundation-consumes-worker? = #t` and `build-progress < 0.99`
+  ;; matched against an unmatched newly-appearing `'drone` within `cancel-r`)
+  (define cancel-cands '())
+  (for ([vi (in-range n-van)]
+        #:when (not (vector-ref van-matched? vi)))
+    (define v-rec (vector-ref elig-vec vi))
+    (define v-ent (vector-ref v-rec 0))
+    (define v-canon (vector-ref v-rec 1))
+    (define bp-raw (sc2-obs-entity-build-progress v-ent))
+    (define bp (if (real? bp-raw) (exact->inexact bp-raw) 1.0)) ; physics: default 1.0 completed
+    (when (and (sc2-foundation-consumes-worker? v-canon)
+               (< bp SC2-CANCEL-MAX-PROGRESS))
+      (for ([ni (in-range n-new)]
+            #:when (not (vector-ref new-matched-tr ni)))
+        (define out-rec (vector-ref new-vec ni))
+        (define out-ent (vector-ref out-rec 0))
+        (define out-canon (vector-ref out-rec 1))
+        (when (eq? out-canon 'drone)
+          (define d2 (obs-dist2 v-ent out-ent))
+          (when (<= d2 cancel-r2)
+            (set! cancel-cands (cons (vector d2 vi ni) cancel-cands)))))))
+
+  (define sorted-cancels
+    (sort cancel-cands < #:key (lambda (c) (vector-ref c 0))))
+  (define cancel-transitions '())
+  (for ([c (in-list sorted-cancels)])
+    (define vi (vector-ref c 1))
+    (define ni (vector-ref c 2))
+    (when (and (not (vector-ref van-matched? vi))
+               (not (vector-ref new-matched-tr ni)))
+      (vector-set! van-matched? vi #t)
+      (define v-rec (vector-ref elig-vec vi))
+      (define v-ent (vector-ref v-rec 0))
+      (define v-canon (vector-ref v-rec 1))
+      (define out-ent (vector-ref (vector-ref new-vec ni) 0))
+      (define-values (_hd dm dg) (hydrate-obs-entity-cost out-ent))
+      (define-values (bldg-delta-min _bldg-delta-gas) (sc2-entity-incremental-cost v-canon))
+      (define cancel-fee (exact-round (* SC2-ZERG-CANCEL-FEE-FRAC bldg-delta-min)))
+      (define tr
+        (sc2-matched-transition 'cancel out-ent (list v-ent) dm dg 1 cancel-fee)) ; physics: +1 returned Drone
+      (vector-set! new-matched-tr ni tr)
+      (set! cancel-transitions (cons (cons vi tr) cancel-transitions))))
+
+  ;; Step 4: Collect genuine deaths, matched transitions, net worker consumptions & cancel fees
+  (define genuine-deaths
+    (for/list ([vi (in-range n-van)]
+               #:when (not (vector-ref van-matched? vi)))
+      (vector-ref (vector-ref elig-vec vi) 0)))
+
+  (define step2-transitions
+    (for/list ([ni (in-range n-new)]
+               #:when (let ([tr (vector-ref new-matched-tr ni)])
+                        (and tr (not (eq? (sc2-matched-transition-kind tr) 'cancel)))))
+      (vector-ref new-matched-tr ni)))
+
+  (define step3-transitions
+    (map cdr (sort cancel-transitions < #:key car)))
+
+  (define all-transitions
+    (append step2-transitions step3-transitions))
+
+  (define net-worker-consumptions
+    (for/sum ([tr (in-list all-transitions)])
+      (- (sc2-matched-transition-worker-delta tr))))
+
+  (define total-cancel-fee-min
+    (for/sum ([tr (in-list all-transitions)])
+      (sc2-matched-transition-cancel-fee-min tr)))
+
+  (values genuine-deaths
+          all-transitions
+          net-worker-consumptions
+          total-cancel-fee-min))

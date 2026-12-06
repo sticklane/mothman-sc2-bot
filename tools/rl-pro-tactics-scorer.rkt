@@ -1,15 +1,16 @@
 #lang racket/base
 
 ;; =============================================================================
-;; Wave 30 Unified Twin-Critic IQL, IQ-Learn Potential, Causal Vision &
-;; Closed-Loop Flow-Ledger Scorer (`tools/rl-pro-tactics-scorer.rkt`)
+;; Wave 31 Unified Twin-Critic IQL, IQ-Learn Potential, Causal Vision + OWM-Net
+;; & Closed-Loop Flow-Ledger Scorer (`tools/rl-pro-tactics-scorer.rkt`)
 ;;
 ;; Zero replay-oracle leakage, zero hand-coded y_cf target tables, zero raw
 ;; wall-clock feature scripting:
-;;   1. Causal Vision + Resource-Integral Replay Trajectory Extractor:
-;;      Tracks enemy units strictly via friendly vision radii + fog decay +
-;;      cumulative resource-conservation upper bounds across GM Pro (`replays/pro_corpus/`)
-;;      and live Mothman AI Arena replays (`dec04 + dec05 + w29`, > 45,000 transitions).
+;;   1. Morph-Clean Causal Vision + `owm-state-net` Replay Trajectory Extractor:
+;;      Tracks enemy units & foundations strictly via friendly vision radii +
+;;      `lib/sc2-tech-graph.rkt` morph/merge/cocoon valuation + `evaluate-owm-state-net`
+;;      across GM Pro (`replays/pro_corpus/`) and live Mothman AI Arena replays
+;;      (`dec04 + dec05 + w29 + w30 + w31`, deduplicated by match ID).
 ;;   2. Inverse Q-Learning / Potential-Based Reward Shaping (`Phi_theta(z)`):
 ;;      Fits neural state potential `Phi_theta(z)` in [-1, 1] on utilized economic,
 ;;      army, and upgrade power + terminal match outcomes (strictly penalizing
@@ -40,6 +41,7 @@
          racket/string
          "../lib/neural/goal-cortex-weights.rkt"
          "../lib/neural/goal-cortex.rkt"
+         "../lib/neural/owm-state-net.rkt"
          (only-in "../lib/pro-corpus-data.rkt"
                   pro-scenario-band
                   pro-scenario-band-p25
@@ -48,6 +50,7 @@
          "../lib/plan/pro-curves.rkt"
          "../lib/sc2-game-constants.rkt"
          "../lib/sc2-mpq-replay-parser.rkt"
+         "../lib/sc2-tech-graph.rkt"
          "../lib/tactics/combat-sim.rkt"
          "../lib/tactics/tactics-types.rkt")
 
@@ -57,6 +60,7 @@
          RL-AWR-MAX-W
          RL-IQL-EXPECTILE-TAU
          RL-IQL-BETA
+         DEFAULT-MOTHMAN-PROD-DIRS
          (struct-out rl-cortex-model)
          (struct-out pro-potential-model)
          (struct-out iql-twin-critic-system)
@@ -934,17 +938,19 @@
 (define (attach-potential-and-iql-advantages windows phi-mdl [iql-opt #f])
   (define shaped-wins
     (for/list ([w (in-list windows)])
-      (define z (rl-trajectory-window-x w))
-      (define zn (rl-trajectory-window-z-next w))
-      (define gdr (rl-trajectory-window-gas-drain-ratio w))
-      (define phi-z (evaluate-potential-model phi-mdl z gdr))
-      (define phi-zn
-        (if (rl-trajectory-window-terminal? w)
-            (flclamp (fl* 0.85 (rl-trajectory-window-win-val w)) -0.95 0.95)
-            (evaluate-potential-model phi-mdl zn)))
-      (define f-shape (fl- (fl* RL-GAMMA phi-zn) phi-z))
-      (define r-sh (flclamp (fl+ (rl-trajectory-window-r-step w) f-shape) -1.50 1.50))
-      (struct-copy rl-trajectory-window w [r-shaped r-sh])))
+      (if (eq? (rl-trajectory-window-source-sym w) 'closed-loop-cal)
+          w
+          (let* ([z (rl-trajectory-window-x w)]
+                 [zn (rl-trajectory-window-z-next w)]
+                 [gdr (rl-trajectory-window-gas-drain-ratio w)]
+                 [phi-z (evaluate-potential-model phi-mdl z gdr)]
+                 [phi-zn
+                  (if (rl-trajectory-window-terminal? w)
+                      (flclamp (fl* 0.85 (rl-trajectory-window-win-val w)) -0.95 0.95)
+                      (evaluate-potential-model phi-mdl zn))]
+                 [f-shape (fl- (fl* RL-GAMMA phi-zn) phi-z)]
+                 [r-sh (flclamp (fl+ (rl-trajectory-window-r-step w) f-shape) -1.50 1.50)])
+            (struct-copy rl-trajectory-window w [r-shaped r-sh])))))
   (define iql
     (or iql-opt (fit-iql-twin-critics shaped-wins #:epochs 8)))
   (define out-wins
@@ -1456,8 +1462,8 @@
     "LurkerDenMP" "LurkerDen" "HydraliskDen"))
 (define AIR-COMBAT-STRS
   '("Mutalisk" "Corruptor" "BroodLord" "Viper"
-    "VikingFighter" "Medivac" "Liberator" "LiberatorAG" "Raven" "Banshee" "Battlecruiser"
-    "Phoenix" "Oracle" "VoidRay" "Tempest" "Carrier" "Mothership" "WarpPrism"))
+    "VikingFighter" "Liberator" "LiberatorAG" "Raven" "Banshee" "Battlecruiser"
+    "Phoenix" "Oracle" "VoidRay" "Tempest" "Carrier" "Mothership"))
 (define AA-COMBAT-STRS
   '("Queen" "Hydralisk" "Mutalisk" "Corruptor" "Infestor"
     "Marine" "Ghost" "VikingFighter" "Cyclone" "Thor" "ThorAP" "Liberator" "Battlecruiser"
@@ -1475,9 +1481,78 @@
   '("SiegeTank" "SiegeTankSieged" "Colossus" "LurkerMP" "LurkerMPBurrowed"
     "Lurker" "Tempest" "LiberatorAG" "Disruptor"))
 
+(define AIR-VISION-UNIT-STRS
+  '("Overlord" "OverlordTransport" "Overseer" "OverseerSiegeMode"
+    "Observer" "ObserverSiegeMode" "Mutalisk" "Corruptor" "BroodLord" "Viper"
+    "VikingFighter" "Medivac" "Liberator" "LiberatorAG" "Raven" "Banshee" "Battlecruiser"
+    "Phoenix" "Oracle" "VoidRay" "Carrier" "Tempest" "Mothership" "WarpPrism"))
+
+(define RL-ALL-STRUCTURE-SET
+  (hash "Hatchery" #t "Lair" #t "Hive" #t
+        "CommandCenter" #t "CommandCenterFlying" #t "OrbitalCommand" #t "OrbitalCommandFlying" #t "PlanetaryFortress" #t
+        "Nexus" #t
+        "Extractor" #t "ExtractorRich" #t "Refinery" #t "RefineryRich" #t "Assimilator" #t "AssimilatorRich" #t
+        "SpawningPool" #t "RoachWarren" #t "BanelingNest" #t "EvolutionChamber" #t
+        "HydraliskDen" #t "LurkerDen" #t "LurkerDenMP" #t "Spire" #t "GreaterSpire" #t
+        "InfestationPit" #t "UltraliskCavern" #t "NydusNetwork" #t "NydusCanal" #t "NydusWorm" #t
+        "SpineCrawler" #t "SpineCrawlerUprooted" #t "SporeCrawler" #t "SporeCrawlerUprooted" #t
+        "SupplyDepot" #t "SupplyDepotLowered" #t "Barracks" #t "BarracksFlying" #t
+        "Factory" #t "FactoryFlying" #t "Starport" #t "StarportFlying" #t
+        "EngineeringBay" #t "Armory" #t "Bunker" #t "MissileTurret" #t "SensorTower" #t
+        "GhostAcademy" #t "FusionCore" #t
+        "BarracksTechLab" #t "BarracksReactor" #t "FactoryTechLab" #t "FactoryReactor" #t
+        "StarportTechLab" #t "StarportReactor" #t "TechLab" #t "Reactor" #t
+        "Pylon" #t "PylonOvercharged" #t "Gateway" #t "WarpGate" #t "CyberneticsCore" #t
+        "Forge" #t "PhotonCannon" #t "ShieldBattery" #t "TwilightCouncil" #t
+        "RoboticsFacility" #t "RoboticsBay" #t "Stargate" #t "FleetBeacon" #t
+        "TemplarArchive" #t "DarkShrine" #t))
+
+(define RL-PRIMARY-PROD-SET
+  (hash "Barracks" #t "BarracksFlying" #t "Gateway" #t "WarpGate" #t "SpawningPool" #t))
+
+(define RL-TECH-PROD-SET
+  (hash "Factory" #t "FactoryFlying" #t "Starport" #t "StarportFlying" #t
+        "RoboticsFacility" #t "Stargate" #t
+        "RoachWarren" #t "BanelingNest" #t "HydraliskDen" #t "LurkerDen" #t "LurkerDenMP" #t
+        "Spire" #t "GreaterSpire" #t "UltraliskCavern" #t))
+
+(define RL-T2-EVIDENCE-SET
+  (hash "Lair" #t "Hive" #t "HydraliskDen" #t "LurkerDen" #t "LurkerDenMP" #t
+        "Spire" #t "InfestationPit" #t "NydusNetwork" #t "Hydralisk" #t "HydraliskBurrowed" #t
+        "Mutalisk" #t "Corruptor" #t "Infestor" #t "InfestorBurrowed" #t
+        "SwarmHostMP" #t "SwarmHostBurrowed" #t "Overseer" #t "OverseerSiegeMode" #t
+        "Factory" #t "FactoryFlying" #t "Starport" #t "StarportFlying" #t "Armory" #t
+        "GhostAcademy" #t "SiegeTank" #t "SiegeTankSieged" #t "Cyclone" #t "WidowMine" #t
+        "WidowMineBurrowed" #t "Hellion" #t "HellionTank" #t "Medivac" #t "VikingFighter" #t
+        "VikingAssault" #t "Liberator" #t "LiberatorAG" #t "Banshee" #t "Raven" #t "Ghost" #t
+        "TwilightCouncil" #t "RoboticsFacility" #t "Stargate" #t
+        "Immortal" #t "WarpPrism" #t "WarpPrismPhasing" #t "Observer" #t
+        "Phoenix" #t "Oracle" #t "VoidRay" #t))
+
+(define RL-T3-EVIDENCE-SET
+  (hash "Hive" #t "GreaterSpire" #t "UltraliskCavern" #t
+        "Ultralisk" #t "UltraliskBurrowed" #t "BroodLord" #t "BroodLordCocoon" #t "Viper" #t
+        "LurkerMP" #t "LurkerMPBurrowed" #t "LurkerMPEgg" #t "LurkerEgg" #t
+        "FusionCore" #t "Battlecruiser" #t "Thor" #t "ThorAP" #t
+        "RoboticsBay" #t "FleetBeacon" #t "TemplarArchive" #t "DarkShrine" #t
+        "Colossus" #t "Disruptor" #t "HighTemplar" #t "DarkTemplar" #t "Archon" #t
+        "Carrier" #t "Tempest" #t "Mothership" #t))
+
+(define RL-PROXY-CANDIDATE-SET
+  (hash "Barracks" #t "Factory" #t "Starport" #t "Bunker" #t
+        "Gateway" #t "RoboticsFacility" #t "Stargate" #t "PhotonCannon" #t "ShieldBattery" #t
+        "SpawningPool" #t "RoachWarren" #t "SpineCrawler" #t "NydusCanal" #t "NydusWorm" #t))
+
 (struct rl-live-unit
-  ([pid #:mutable] [utype #:mutable] [ready? #:mutable] done-sec
+  ([pid #:mutable] [utype #:mutable] [ready? #:mutable] init-gl [done-sec #:mutable] is-start-th?
    [x #:mutable] [y #:mutable] [prev-x #:mutable] [prev-y #:mutable] [prev-sec #:mutable])
+  #:transparent)
+
+(struct rl-pad-entry
+  (x y is-enemy-main? is-enemy-nat? is-enemy-third?
+   [state #:mutable]          ;; 'unscouted | 'confirmed-base | 'confirmed-empty
+   [last-seen-sec #:mutable]
+   [last-cleared-sec #:mutable])
   #:transparent)
 
 (define (b->s b)
@@ -1491,10 +1566,107 @@
   (define dy (fl- (to-fl y1) (to-fl y2)))
   (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))
 
+(define (rl-dummy-or-neutral-utype? ut)
+  (or (string=? ut "")
+      (string-prefix? ut "Beacon")
+      (string-contains? ut "Dummy")
+      (string-contains? ut "Mineral")
+      (string-contains? ut "Vespene")
+      (string-contains? ut "Geyser")
+      (string-contains? ut "Destructible")
+      (string-contains? ut "Unbuildable")
+      (string-contains? ut "Critter")
+      (string-contains? ut "XelNaga")))
+
+;; Memoized transition-graph valuation & classification cache:
+;; Returns `#(sym free-summon? cocoon? combat-unit? worker? struct? consumes-zerg-drone? unw-val w-val build-dur-sec)`
+(define RL-TRACKER-SPEC-CACHE (make-hash))
+
+(define (rl-lookup-tracker-spec u-str)
+  (or (hash-ref RL-TRACKER-SPEC-CACHE u-str #f)
+      (let* ([sym (tracker-unit-str->canonical-sym u-str)]
+             [free-s? (or (sc2-is-true-free-summon? sym)
+                          (rl-dummy-or-neutral-utype? u-str))]
+             [cocoon? (sc2-is-morph-cocoon? sym)]
+             [wk? (not (not (memq sym '(drone drone-burrowed scv probe))))]
+             [struct? (hash-has-key? RL-ALL-STRUCTURE-SET u-str)]
+             [zerg-drone-bldg?
+              (and struct?
+                   (or (sc2-foundation-consumes-worker? sym)
+                       (> (sc2-entity-ancestor-workers sym) 0)))]
+             [non-combat-util?
+              (not (not (memq sym '(overlord overlord-cocoon overlord-transport
+                                    transport-overlord-cocoon overseer overseer-siege-mode
+                                    observer observer-siege-mode))))]
+             [edge (lookup-sc2-transition-edge sym)])
+        (define-values (_m _g unw-int w-int) (sc2-entity-cumulative-cost sym #f))
+        (define unw-v (to-fl unw-int))
+        (define w-v (to-fl w-int))
+        (define combat-u?
+          (and (not struct?)
+               (not wk?)
+               (not free-s?)
+               (not non-combat-util?)
+               (fl> unw-v 0.0)))
+        (define bdur-sec
+          (if (and edge (> (sc2-transition-edge-build-frames edge) 0))
+              (/ (to-fl (sc2-transition-edge-build-frames edge)) 22.4)
+              35.0))
+        (define rec
+          (vector sym free-s? cocoon? combat-u? wk? struct? zerg-drone-bldg? unw-v w-v bdur-sec))
+        (hash-set! RL-TRACKER-SPEC-CACHE u-str rec)
+        rec)))
+
 (define (combat-upg-str? upg)
   (or (string-contains? upg "WeaponsLevel")
       (string-contains? upg "ArmorsLevel")
       (string-contains? upg "ShieldsLevel")))
+
+(define (owm-combat-upg-str? upg)
+  (and (not (string=? upg ""))
+       (not (string-prefix? upg "Spray"))
+       (not (string-prefix? upg "RewardDance"))
+       (not (string-prefix? upg "GameHeart"))
+       (not (string-prefix? upg "GhostAlternate"))
+       (not (string-contains? upg "Observer"))
+       (or (combat-upg-str? upg)
+           (string-contains? upg "PlatingLevel")
+           (string-contains? upg "Stimpack")
+           (string-contains? upg "ShieldWall")
+           (string-contains? upg "CombatShield")
+           (string-contains? upg "PunisherGrenades")
+           (string-contains? upg "Concussive")
+           (string-contains? upg "HighCapacityBarrels")
+           (string-contains? upg "Infernal")
+           (string-contains? upg "Drill")
+           (string-contains? upg "SmartServos")
+           (string-contains? upg "Banshee")
+           (string-contains? upg "PersonalCloaking")
+           (string-contains? upg "Battlecruiser")
+           (string-contains? upg "Cyclone")
+           (string-contains? upg "HiSecAutoTracking")
+           (string-contains? upg "zerglingmovementspeed")
+           (string-contains? upg "zerglingattackspeed")
+           (string-contains? upg "GlialReconstitution")
+           (string-contains? upg "TunnelingClaws")
+           (string-contains? upg "CentrifugalHooks")
+           (string-contains? upg "GroovedSpines")
+           (string-contains? upg "MuscularAugments")
+           (string-contains? upg "DiggingClaws")
+           (string-contains? upg "AdaptiveTalons")
+           (string-contains? upg "LurkerRange")
+           (string-contains? upg "ChitinousPlating")
+           (string-contains? upg "AnabolicSynthesis")
+           (string-contains? upg "NeuralParasite")
+           (string-contains? upg "Charge")
+           (string-contains? upg "Blink")
+           (string-contains? upg "AdeptPiercingAttack")
+           (string-contains? upg "ResonatingGlaives")
+           (string-contains? upg "PsiStorm")
+           (string-contains? upg "ExtendedThermalLance")
+           (string-contains? upg "GraviticDrive")
+           (string-contains? upg "AnionPulseCrystals")
+           (string-contains? upg "FluxVanes"))))
 
 (define (spike-upg-str? upg)
   (or (combat-upg-str? upg)
@@ -1505,43 +1677,60 @@
       (string-contains? upg "CentrifugalHooks")
       (string-contains? upg "Charge")
       (string-contains? upg "Blink")
+      (string-contains? upg "PsiStorm")
       (string-contains? upg "ExtendedThermalLance")))
 
-(define FREE-SUMMON-STRS
-  '("LocustMP" "LocustMPFlying" "LocustMPPrecursor" "Broodling" "BroodlingEscort"
-    "Interceptor" "Changeling" "ChangelingZealot" "ChangelingMarine"
-    "ChangelingMarineShield" "ChangelingZergling" "ChangelingZerglingWings"
-    "AutoTurret" "Larva" "Egg" "Cocoon" "BanelingCocoon" "RavagerCocoon"
-    "LurkerMPEgg" "BroodLordCocoon" "OverlordCocoon"))
+(define (rl-optimal-nat-and-third-sec enemy-race our-race)
+  (case enemy-race
+    [(Protoss)
+     (case our-race
+       [(Protoss) (values 117.7 348.4)]
+       [(Terran)  (values 88.2  244.9)]
+       [else      (values 84.6  241.9)])]
+    [(Terran)
+     (case our-race
+       [(Protoss) (values 99.4  350.3)]
+       [(Terran)  (values 106.0 377.1)]
+       [else      (values 98.4  252.5)])]
+    [else
+     (case our-race
+       [(Protoss) (values 47.6  157.5)]
+       [(Terran)  (values 45.3  147.2)]
+       [else      (values 46.5  153.6)])]))
+
+(define (rl-cluster-resource-pads pts)
+  (let loop ([rem pts] [clusters '()])
+    (if (null? rem)
+        (map (lambda (cl)
+               (define n (exact->inexact (max 1 (length cl))))
+               (cons (/ (for/sum ([p (in-list cl)]) (car p)) n)
+                     (/ (for/sum ([p (in-list cl)]) (cdr p)) n)))
+             clusters)
+        (let* ([pt (car rem)]
+               [px (car pt)]
+               [py (cdr pt)])
+          (let find-c ([cs clusters] [acc '()])
+            (cond
+              [(null? cs)
+               (loop (cdr rem) (cons (list pt) clusters))]
+              [else
+               (define cl (car cs))
+               (define n (exact->inexact (length cl)))
+               (define cx (/ (for/sum ([q (in-list cl)]) (car q)) n))
+               (define cy (/ (for/sum ([q (in-list cl)]) (cdr q)) n))
+               (if (<= (dist-xy px py cx cy) 14.0)
+                   (loop (cdr rem) (append (reverse acc) (list (cons pt cl)) (cdr cs)))
+                   (find-c (cdr cs) (cons cl acc)))]))))))
 
 (define (approx-bldg-val u-str)
-  (cond
-    [(member u-str '("Hatchery" "CommandCenter" "Nexus")) 400.0]
-    [(member u-str '("Lair" "OrbitalCommand" "PlanetaryFortress")) 550.0]
-    [(string=? u-str "Hive") 800.0]
-    [(member u-str '("Factory" "Starport" "RoboticsFacility" "Stargate"
-                     "TwilightCouncil" "RoboticsBay" "TemplarArchive"
-                     "DarkShrine" "LurkerDenMP" "Spire")) 275.0]
-    [(member u-str '("Gateway" "WarpGate" "Barracks" "SpawningPool"
-                     "CyberneticsCore" "RoachWarren" "BanelingNest"
-                     "HydraliskDen" "PhotonCannon" "SpineCrawler")) 160.0]
-    [(member u-str '("Pylon" "SupplyDepot" "SupplyDepotLowered"
-                     "ShieldBattery" "Bunker" "MissileTurret"
-                     "SporeCrawler" "Extractor" "Refinery" "Assimilator")) 100.0]
-    [else 0.0]))
+  (define sp (rl-lookup-tracker-spec u-str))
+  (if (vector-ref sp 5) (vector-ref sp 7) 0.0))
 
 (define (approx-unit-val u-str)
+  (define sp (rl-lookup-tracker-spec u-str))
   (cond
-    [(member u-str WORKER-STRS) 50.0]
-    [(member u-str '("Zergling" "Baneling")) 37.5]
-    [(string=? u-str "Marine") 50.0]
-    [(member u-str '("Roach" "Marauder" "Adept" "Hellion" "HellionTank" "WidowMine" "Queen")) 125.0]
-    [(member u-str '("Hydralisk" "Stalker" "Sentry" "Medivac" "VikingFighter" "Banshee" "Mutalisk" "Ravager")) 185.0]
-    [(member u-str '("SiegeTank" "SiegeTankSieged" "Cyclone" "Liberator" "LiberatorAG" "Raven"
-                     "Immortal" "WarpPrism" "Phoenix" "Oracle" "VoidRay" "LurkerMP" "LurkerMPBurrowed"
-                     "Corruptor" "Infestor" "SwarmHostMP" "HighTemplar" "DarkTemplar")) 285.0]
-    [(member u-str '("Colossus" "Disruptor" "Archon" "Thor" "ThorAP" "Ultralisk" "BroodLord" "Viper" "Tempest")) 450.0]
-    [(member u-str '("Carrier" "Battlecruiser" "Mothership")) 650.0]
+    [(vector-ref sp 4) 50.0]
+    [(vector-ref sp 3) (vector-ref sp 7)]
     [else 0.0]))
 
 (define (disc-kern dt plateau-sec tau-sec)
@@ -1565,7 +1754,7 @@
                (define bb (and (hash? ver) (hash-ref ver 5 0)))
                (and (exact-integer? bb) (>= bb 38215))))))))
 
-;; Parses a single LotV replay into causal-vision RL trajectory windows.
+;; Parses a single LotV replay into morph-clean causal-vision + `owm-state-net` RL trajectory windows.
 (define (parse-replay-rl-trajectories rep-path rep-id source-sym specs-ht
                                       #:target-bot-name [target-bot-name #f])
   (with-handlers ([exn:fail? (lambda (_) #f)])
@@ -1578,9 +1767,11 @@
            (define plist (if (hash? details) (hash-ref details 0 '()) '()))
            (define evs (decode-tracker-stream (hash-ref mpq "replay.tracker.events")))
            (define start-xy (make-hasheqv))
+           (define start-th-tag (make-hasheqv))
            (define rolled-race (make-hasheqv))
            (define f0-workers (make-hasheqv))
            (define setup-slot (make-hasheqv))
+           (define f0-res-pts '())
 
            (define max-gl 0)
            (for ([ev (in-list evs)])
@@ -1596,17 +1787,26 @@
              (when (and (<= gl 16) (= eid 1) (hash? pl))
                (define cp (hash-ref pl 3 0))
                (define ut (b->s (hash-ref pl 2 #"")))
-               (define ux (hash-ref pl 5 0))
-               (define uy (hash-ref pl 6 0))
-               (when (and (exact-integer? cp) (> cp 0))
-                 (when (member ut '("Hatchery" "CommandCenter" "Nexus"))
-                   (hash-set! start-xy cp (cons (to-fl ux) (to-fl uy))))
-                 (when (member ut WORKER-STRS)
-                   (hash-update! f0-workers cp add1 0))
-                 (cond
-                   [(member ut '("Hatchery" "Drone")) (hash-set! rolled-race cp 'Zerg)]
-                   [(member ut '("CommandCenter" "SCV")) (hash-set! rolled-race cp 'Terran)]
-                   [(member ut '("Nexus" "Probe")) (hash-set! rolled-race cp 'Protoss)]))))
+               (define ux (to-fl (hash-ref pl 5 0)))
+               (define uy (to-fl (hash-ref pl 6 0)))
+               (define tag (bitwise-ior (arithmetic-shift (hash-ref pl 0 0) 18)
+                                        (hash-ref pl 1 0)))
+               (cond
+                 [(= cp 0)
+                  (when (or (string-contains? ut "Mineral")
+                            (string-contains? ut "Vespene")
+                            (string-contains? ut "Geyser"))
+                    (set! f0-res-pts (cons (cons ux uy) f0-res-pts)))]
+                 [(and (exact-integer? cp) (> cp 0) (not (rl-dummy-or-neutral-utype? ut)))
+                  (when (member ut '("Hatchery" "CommandCenter" "Nexus"))
+                    (hash-set! start-xy cp (cons ux uy))
+                    (hash-set! start-th-tag cp tag))
+                  (when (member ut WORKER-STRS)
+                    (hash-update! f0-workers cp add1 0))
+                  (cond
+                    [(member ut '("Hatchery" "Drone")) (hash-set! rolled-race cp 'Zerg)]
+                    [(member ut '("CommandCenter" "SCV")) (hash-set! rolled-race cp 'Terran)]
+                    [(member ut '("Nexus" "Probe")) (hash-set! rolled-race cp 'Protoss)])])))
 
            (define active-pids
              (sort (for/list ([(cp _) (in-hash start-xy)]
@@ -1655,7 +1855,104 @@
                          (define rush-dist (flmax 35.0 (dist-xy (car pA-start) (cdr pA-start)
                                                                 (car pB-start) (cdr pB-start))))
 
-                         ;; Pass 1: Pre-collect player spend events & combat deaths
+                         ;; Pre-index Zerg foundation inits (`sc2-foundation-consumes-worker?`) and
+                         ;; Protoss `Archon` merges (`SUnitInitEvent` / `SUnitBornEvent`) for spatial/loop
+                         ;; (`<= 4` loops & `<= 5.0t`) morph-death filtering in both Pass 1 (slot 3) and Pass 2 (slot 4).
+                         (define zerg-bldg-inits (make-hasheqv (list (cons pA '()) (cons pB '()))))
+                         (define archon-inits (make-hasheqv (list (cons pA '()) (cons pB '()))))
+                         (for ([ev (in-list evs)])
+                           (define gl (car ev))
+                           (define eid (cadr ev))
+                           (define pl (caddr ev))
+                           (when (and (> gl 16) (hash? pl))
+                             (case eid
+                               [(6)
+                                (define cp (hash-ref pl 3 0))
+                                (define ut (b->s (hash-ref pl 2 #"")))
+                                (define ux (to-fl (hash-ref pl 5 0)))
+                                (define uy (to-fl (hash-ref pl 6 0)))
+                                (when (memv cp active-pids)
+                                  (define sym (tracker-unit-str->canonical-sym ut))
+                                  (when (sc2-foundation-consumes-worker? sym)
+                                    (hash-update! zerg-bldg-inits cp
+                                                  (lambda (l) (cons (vector gl ux uy #f #f) l))))
+                                  (when (eq? sym 'archon)
+                                    (hash-update! archon-inits cp
+                                                  (lambda (l) (cons (vector gl ux uy 2 2) l)))))]
+                               [(1)
+                                (define cp (hash-ref pl 3 0))
+                                (define ut (b->s (hash-ref pl 2 #"")))
+                                (define ux (to-fl (hash-ref pl 5 0)))
+                                (define uy (to-fl (hash-ref pl 6 0)))
+                                (when (and (memv cp active-pids)
+                                           (eq? (tracker-unit-str->canonical-sym ut) 'archon))
+                                  (hash-update! archon-inits cp
+                                                (lambda (l) (cons (vector gl ux uy 2 2) l))))])))
+
+                         (define (consume-zerg-bldg-morph! cp gl dx dy slot-idx)
+                           (for/or ([rec (in-list (hash-ref zerg-bldg-inits cp '()))])
+                             (and (not (vector-ref rec slot-idx))
+                                  (<= (abs (- (vector-ref rec 0) gl)) 4)
+                                  (<= (dist-xy (vector-ref rec 1) (vector-ref rec 2) dx dy) 5.0)
+                                  (begin (vector-set! rec slot-idx #t) #t))))
+
+                         (define (consume-archon-morph! cp gl dx dy slot-idx)
+                           (for/or ([rec (in-list (hash-ref archon-inits cp '()))])
+                             (define rem-slots (vector-ref rec slot-idx))
+                             (and (> rem-slots 0)
+                                  (<= (abs (- (vector-ref rec 0) gl)) 4)
+                                  (<= (dist-xy (vector-ref rec 1) (vector-ref rec 2) dx dy) 5.0)
+                                  (begin (vector-set! rec slot-idx (sub1 rem-slots)) #t))))
+
+                         (define (noncombat-morph-merge-or-summon? dead-cp opp-cp dead-ut sp kpid gl dx dy slot-idx)
+                           (define dead-sym (vector-ref sp 0))
+                           (define free-s?  (vector-ref sp 1))
+                           (define cocoon?  (vector-ref sp 2))
+                           (define struct?  (vector-ref sp 5))
+                           (or free-s?
+                               (and (not (equal? kpid opp-cp))
+                                    (or (is-morph-death? dead-ut kpid)
+                                        (and (memq dead-sym '(drone drone-burrowed))
+                                             (or (not kpid)
+                                                 (equal? kpid dead-cp)
+                                                 (consume-zerg-bldg-morph! dead-cp gl dx dy slot-idx)))
+                                        (and (memq dead-sym '(high-templar dark-templar))
+                                             (or (not kpid)
+                                                 (equal? kpid dead-cp)
+                                                 (consume-archon-morph! dead-cp gl dx dy slot-idx)))
+                                        (and (or cocoon? struct?)
+                                             (or (not kpid) (equal? kpid dead-cp)))))))
+
+                         ;; Map expansion pads per viewer `cp` (static map resource geometry known at frame 0)
+                         (define map-pads (rl-cluster-resource-pads (reverse f0-res-pts)))
+                         (define pads-by-viewer (make-hasheqv))
+                         (for ([cp (in-list active-pids)])
+                           (define qp (other-pid cp))
+                           (define our-main (hash-ref start-xy cp))
+                           (define en-main (hash-ref start-xy qp))
+                           (define sorted-en
+                             (sort (filter (lambda (pt)
+                                             (define d-our (dist-xy (car pt) (cdr pt) (car our-main) (cdr our-main)))
+                                             (define d-en  (dist-xy (car pt) (cdr pt) (car en-main) (cdr en-main)))
+                                             (and (> d-our 16.0)
+                                                  (<= d-en (* 1.12 d-our))))
+                                           map-pads)
+                                   <
+                                   #:key (lambda (pt) (dist-xy (car pt) (cdr pt) (car en-main) (cdr en-main)))))
+                           (define non-main
+                             (filter (lambda (pt)
+                                       (> (dist-xy (car pt) (cdr pt) (car en-main) (cdr en-main)) 14.0))
+                                     sorted-en))
+                           (define pad-objs
+                             (cons (rl-pad-entry (car en-main) (cdr en-main) #t #f #f 'confirmed-base 0.0 -999.0)
+                                   (for/list ([pt (in-list non-main)]
+                                              [idx (in-naturals)])
+                                     (rl-pad-entry (car pt) (cdr pt)
+                                                   #f (= idx 0) (= idx 1)
+                                                   'unscouted -999.0 -999.0))))
+                           (hash-set! pads-by-viewer cp pad-objs))
+
+                         ;; Pass 1: Pre-collect player spend events & morph-clean combat deaths
                          (define worker-starts (make-hasheqv (list (cons pA '()) (cons pB '()))))
                          (define expand-inits (make-hasheqv (list (cons pA '()) (cons pB '()))))
                          (define tech-inits (make-hasheqv (list (cons pA '()) (cons pB '()))))
@@ -1695,12 +1992,13 @@
                                 (hash-set! tag-owner-p1 tag cp)
                                 (hash-set! tag-type-p1 tag ut)
                                 (when (and (memv cp active-pids) (> gl 16))
+                                  (define sp (rl-lookup-tracker-spec ut))
                                   (cond
-                                    [(member ut WORKER-STRS)
+                                    [(vector-ref sp 4)
                                      (hash-update! worker-starts cp
                                                    (lambda (l) (cons (max 0.0 (- sec 12.0)) l)))]
-                                    [else
-                                     (define aval (approx-unit-val ut))
+                                    [(vector-ref sp 3)
+                                     (define aval (vector-ref sp 7))
                                      (when (> aval 0.0)
                                        (hash-update! army-starts cp
                                                      (lambda (l) (cons (cons (max 0.0 (- sec 20.0)) aval) l))))]))]
@@ -1756,11 +2054,20 @@
                                 (define ut (b->s (hash-ref pl 2 #"")))
                                 (when (not (string=? ut ""))
                                   (hash-set! tag-type-p1 tag ut))
-                                (when (and (memv cp active-pids) (> gl 16)
-                                           (member ut '("Lair" "Hive" "GreaterSpire")))
-                                  (define mdur (if (string=? ut "Lair") 57.0 71.0))
-                                  (hash-update! tech-inits cp
-                                                (lambda (l) (cons (max 0.0 (- sec mdur)) l))))]
+                                (when (and (memv cp active-pids) (> gl 16))
+                                  (define sym (tracker-unit-str->canonical-sym ut))
+                                  (cond
+                                    [(member ut '("Lair" "Hive" "GreaterSpire"))
+                                     (define mdur (if (string=? ut "Lair") 57.0 71.0))
+                                     (hash-update! tech-inits cp
+                                                   (lambda (l) (cons (max 0.0 (- sec mdur)) l)))]
+                                    [(and (sc2-is-morph-cocoon? sym)
+                                          (not (memq sym '(overlord-cocoon transport-overlord-cocoon))))
+                                     (define-values (dm dg) (sc2-entity-incremental-cost sym))
+                                     (define inc-val (to-fl (+ dm dg)))
+                                     (when (> inc-val 0.0)
+                                       (hash-update! army-starts cp
+                                                     (lambda (l) (cons (cons sec inc-val) l))))]))]
                                [(5)
                                 (define cp (hash-ref pl 0 0))
                                 (define upg (b->s (hash-ref pl 1 #"")))
@@ -1778,11 +2085,15 @@
                                 (define kpid (hash-ref pl 2 #f))
                                 (define dx (to-fl (hash-ref pl 3 0)))
                                 (define dy (to-fl (hash-ref pl 4 0)))
-                                (when (and (memv cp active-pids) kpid (not (is-morph-death? ut kpid)))
-                                  (define val
-                                    (let ([uv (approx-unit-val ut)])
-                                      (if (> uv 0.0) uv (if (member ut TH-STRS) 400.0 100.0))))
-                                  (set! combat-deaths (cons (vector sec cp dx dy val (member ut WORKER-STRS)) combat-deaths)))])))
+                                (when (memv cp active-pids)
+                                  (define opp-cp (other-pid cp))
+                                  (define sp (rl-lookup-tracker-spec ut))
+                                  (unless (noncombat-morph-merge-or-summon? cp opp-cp ut sp kpid gl dx dy 3)
+                                    (define val (vector-ref sp 7))
+                                    (when (> val 0.0)
+                                      (set! combat-deaths
+                                            (cons (vector sec cp dx dy val (vector-ref sp 4))
+                                                  combat-deaths)))))])))
 
                          (for ([cp (in-list active-pids)])
                            (when (= (hash-ref pid-result cp 0.0) 0.0)
@@ -1801,19 +2112,39 @@
                          (set! combat-deaths (reverse combat-deaths))
 
                          ;; Pass 2: Chronological simulation with strictly CAUSAL enemy vision memory
+                         ;; and `evaluate-owm-state-net` opponent-state predictions (ZERO oracle leakage!)
                          (define live-units (make-hasheqv))
                          (define idx->tag (make-hasheqv))
                          (define latest-stats (make-hasheqv))
                          (define last-sample-sec (make-hasheqv (list (cons pA -999.0) (cons pB -999.0))))
                          (define comp-upgs (make-hasheqv (list (cons pA 0) (cons pB 0))))
                          (define seen-enemy-upgs (make-hasheqv (list (cons pA 0) (cons pB 0))))
+                         (define owm-true-upgs (make-hasheqv (list (cons pA 0) (cons pB 0))))
+                         (define owm-seen-enemy-upgs (make-hasheqv (list (cons pA 0) (cons pB 0))))
                          (define last-spike-sec (make-hasheqv (list (cons pA -999.0) (cons pB -999.0))))
-                         (define last-contact-by-pid (make-hasheqv (list (cons pA -30.0) (cons pB -30.0))))
-                         ;; Causal enemy memory: cp -> (hasheqv etag -> (vector ut uval last-seen-sec))
+                         (define last-contact-by-pid (make-hasheqv (list (cons pA 0.0) (cons pB 0.0))))
+                         (define last-home-seen-by-pid (make-hasheqv (list (cons pA 0.0) (cons pB 0.0))))
+                         (define scouted-main-by-pid (make-hasheqv (list (cons pA #f) (cons pB #f))))
+                         (define obs-nat-start-by-pid (make-hasheqv (list (cons pA #f) (cons pB #f))))
+                         (define obs-third-start-by-pid (make-hasheqv (list (cons pA #f) (cons pB #f))))
+                         (define early-aggro-latch (make-hasheqv (list (cons pA 0.0) (cons pB 0.0))))
+                         ;; Causal enemy unit memory: cp -> (hasheqv etag -> #(ut unw-val w-val is-wk? last-seen-sec))
                          (define seen-enemy-by-pid
                            (make-hasheqv (list (cons pA (make-hasheqv))
                                                (cons pB (make-hasheqv)))))
+                         ;; Causal enemy structure memory: cp -> (hasheqv etag -> #(ut ex ey causal-init-sec causal-ready-sec is-start-th? last-seen-sec))
+                         (define seen-bldgs-by-pid
+                           (make-hasheqv (list (cons pA (make-hasheqv))
+                                               (cons pB (make-hasheqv)))))
+                         ;; Scouted enemy Zerg worker-consuming foundation tags per viewer `cp`
+                         (define seen-zerg-found-tags-by-pid
+                           (make-hasheqv (list (cons pA (make-hasheqv))
+                                               (cons pB (make-hasheqv)))))
                          (define confirmed-enemy-losses
+                           (make-hasheqv (list (cons pA 0.0) (cons pB 0.0))))
+                         (define confirmed-enemy-losses-w
+                           (make-hasheqv (list (cons pA 0.0) (cons pB 0.0))))
+                         (define own-res-lost-w-by-pid
                            (make-hasheqv (list (cons pA 0.0) (cons pB 0.0))))
                          (define confirmed-enemy-wk-kills
                            (make-hasheqv (list (cons pA 0.0) (cons pB 0.0))))
@@ -1825,8 +2156,88 @@
                            (make-hasheqv (list (cons pA 0.0) (cons pB 0.0))))
                          (define en-struct-killed-by-pid
                            (make-hasheqv (list (cons pA 0.0) (cons pB 0.0))))
+                         (define en-struct-killed-w-by-pid
+                           (make-hasheqv (list (cons pA 0.0) (cons pB 0.0))))
                          (define permanent-death-ledger '())
                          (define traj-by-pid (make-hasheqv (list (cons pA '()) (cons pB '()))))
+
+                         (define (build-friendly-vision-pts vw)
+                           (for/list ([lu (in-hash-values live-units)]
+                                      #:when (and (= (rl-live-unit-pid lu) vw)
+                                                  (rl-live-unit-ready? lu)))
+                             (define ut (rl-live-unit-utype lu))
+                             (define vr
+                               (if (or (member ut TH-STRS)
+                                       (member ut AIR-VISION-UNIT-STRS))
+                                   11.5
+                                   9.5))
+                             (vector (rl-live-unit-x lu) (rl-live-unit-y lu) vr)))
+
+                         (define (pt-in-friendly-vision? av-pts px py)
+                           (for/or ([av (in-list av-pts)])
+                             (define ax (vector-ref av 0))
+                             (define ay (vector-ref av 1))
+                             (define vr (vector-ref av 2))
+                             (and (<= (abs (- px ax)) vr)
+                                  (<= (abs (- py ay)) vr)
+                                  (<= (dist-xy px py ax ay) vr))))
+
+                         ;; Causally record an enemy structure or unit observed inside viewer `vw`'s vision
+                         (define (record-causal-enemy-sighting! vw etag elu cur-sec)
+                           (define qp (other-pid vw))
+                           (define eut (rl-live-unit-utype elu))
+                           (define ex (rl-live-unit-x elu))
+                           (define ey (rl-live-unit-y elu))
+                           (define rdy? (rl-live-unit-ready? elu))
+                           (define sp (rl-lookup-tracker-spec eut))
+                           (define struct? (vector-ref sp 5))
+                           (cond
+                             [struct?
+                              (define sb-ht (hash-ref seen-bldgs-by-pid vw))
+                              (define prev-b (hash-ref sb-ht etag #f))
+                              (define bdur (vector-ref sp 9))
+                              ;; Strict causality: `build_progress` reveals exact start time only when seen in-progress;
+                              ;; if first seen already complete (`rdy? = #t`), live API only sees `build_progress = 1.0`.
+                              (define c-init-sec
+                                (cond
+                                  [prev-b (vector-ref prev-b 3)]
+                                  [(not rdy?) (/ (to-fl (rl-live-unit-init-gl elu)) 22.4)]
+                                  [else (max 0.0 (- cur-sec bdur))]))
+                              (define c-rdy-sec
+                                (cond
+                                  [(and prev-b rdy? (> (vector-ref prev-b 4) cur-sec)) cur-sec]
+                                  [prev-b (vector-ref prev-b 4)]
+                                  [(not rdy?) (+ c-init-sec bdur)]
+                                  [else cur-sec]))
+                              (define sth? (rl-live-unit-is-start-th? elu))
+                              (hash-set! sb-ht etag
+                                         (vector eut ex ey c-init-sec c-rdy-sec sth? cur-sec))
+                              (when (and (not sth?) (vector-ref sp 6))
+                                (hash-set! (hash-ref seen-zerg-found-tags-by-pid vw) etag #t))
+                              (define en-main (hash-ref start-xy qp))
+                              (when (and (<= cur-sec 240.0)
+                                         (hash-has-key? RL-PROXY-CANDIDATE-SET eut)
+                                         (> (dist-xy ex ey (car en-main) (cdr en-main)) (* 0.45 rush-dist)))
+                                (hash-set! early-aggro-latch vw
+                                           (flmax (hash-ref early-aggro-latch vw 0.0) 0.90)))
+                              (when (and (string=? eut "SpawningPool") (<= c-init-sec 36.0))
+                                (hash-set! early-aggro-latch vw
+                                           (flmax (hash-ref early-aggro-latch vw 0.0) 0.85)))]
+                             [else
+                              (define is-wk? (vector-ref sp 4))
+                              (define is-cmb? (vector-ref sp 3))
+                              (when (or is-wk? is-cmb?)
+                                (hash-set! (hash-ref seen-enemy-by-pid vw) etag
+                                           (vector eut (vector-ref sp 7) (vector-ref sp 8) is-wk? cur-sec)))
+                              (when is-cmb?
+                                (hash-set! last-contact-by-pid vw cur-sec)
+                                (hash-set! seen-enemy-upgs vw (hash-ref comp-upgs qp 0))
+                                (hash-set! owm-seen-enemy-upgs vw (hash-ref owm-true-upgs qp 0))
+                                (define our-main (hash-ref start-xy vw))
+                                (when (and (<= cur-sec 190.0)
+                                           (<= (dist-xy ex ey (car our-main) (cdr our-main)) 38.0))
+                                  (hash-set! early-aggro-latch vw
+                                             (flmax (hash-ref early-aggro-latch vw 0.0) 0.82))))]))
 
                          (for ([ev (in-list evs)])
                            (define gl (car ev))
@@ -1844,14 +2255,22 @@
                                 (define ux (to-fl (hash-ref pl 5 0)))
                                 (define uy (to-fl (hash-ref pl 6 0)))
                                 (hash-set! idx->tag tidx tag)
-                                (when (memv cp active-pids)
+                                (when (and (memv cp active-pids)
+                                           (not (rl-dummy-or-neutral-utype? ut)))
+                                  (define is-sth? (equal? (hash-ref start-th-tag cp #f) tag))
+                                  (define sp (rl-lookup-tracker-spec ut))
+                                  (define rdy0? (= eid 1))
                                   (hash-set! live-units tag
-                                             (rl-live-unit cp ut (= eid 1) sec ux uy ux uy sec)))]
+                                             (rl-live-unit cp ut rdy0? gl
+                                                           (if rdy0? sec (+ sec (vector-ref sp 9)))
+                                                           is-sth? ux uy ux uy sec)))]
                                [(7)
                                 (define tag (bitwise-ior (arithmetic-shift (hash-ref pl 0 0) 18)
                                                          (hash-ref pl 1 0)))
                                 (define lu (hash-ref live-units tag #f))
-                                (when lu (set-rl-live-unit-ready?! lu #t))]
+                                (when lu
+                                  (set-rl-live-unit-ready?! lu #t)
+                                  (set-rl-live-unit-done-sec! lu sec))]
                                [(3)
                                 (define tag (bitwise-ior (arithmetic-shift (hash-ref pl 0 0) 18)
                                                          (hash-ref pl 1 0)))
@@ -1869,24 +2288,68 @@
                                                          (hash-ref pl 1 0)))
                                 (define lu (hash-ref live-units tag #f))
                                 (define kpid (hash-ref pl 2 #f))
+                                (define dx (to-fl (hash-ref pl 3 0)))
+                                (define dy (to-fl (hash-ref pl 4 0)))
+                                (define k-idx (hash-ref pl 5 #f))
+                                (define k-rec (hash-ref pl 6 #f))
+                                (define ktag
+                                  (and (exact-integer? k-idx)
+                                       (exact-integer? k-rec)
+                                       (bitwise-ior (arithmetic-shift k-idx 18) k-rec)))
                                 (when lu
                                   (define dead-cp (rl-live-unit-pid lu))
                                   (define dead-ut (rl-live-unit-utype lu))
                                   (when (memv dead-cp active-pids)
                                     (define opp-cp (other-pid dead-cp))
-                                    (define was-seen? (hash-has-key? (hash-ref seen-enemy-by-pid opp-cp) tag))
-                                    (for ([vw (in-list active-pids)])
-                                      (hash-remove! (hash-ref seen-enemy-by-pid vw) tag))
-                                    (unless (member dead-ut FREE-SUMMON-STRS)
-                                      (define uval (approx-unit-val dead-ut))
-                                      (define bval (approx-bldg-val dead-ut))
-                                      (define tot-v (if (> uval 0.0) uval bval))
-                                      (define wk? (not (not (member dead-ut WORKER-STRS))))
-                                      (define conf? (or (equal? kpid opp-cp) was-seen?))
-                                      (when kpid
-                                        (for ([vw (in-list active-pids)])
-                                          (hash-set! last-contact-by-pid vw sec)
-                                          (hash-set! seen-enemy-upgs vw (hash-ref comp-upgs (other-pid vw) 0))))
+                                    ;; When `opp-cp`'s unit kills `dead-cp`'s unit, `dead-cp` causally sees `ktag`
+                                    (when (and ktag (equal? kpid opp-cp))
+                                      (define klu (hash-ref live-units ktag #f))
+                                      (when klu
+                                        (record-causal-enemy-sighting! dead-cp ktag klu sec)))
+                                    (define sp (rl-lookup-tracker-spec dead-ut))
+                                    (define dead-sym (vector-ref sp 0))
+                                    (define cocoon?  (vector-ref sp 2))
+                                    (define combat-u? (vector-ref sp 3))
+                                    (define wk?      (vector-ref sp 4))
+                                    (define struct?  (vector-ref sp 5))
+                                    (define unw-v    (vector-ref sp 7))
+                                    (define w-v      (vector-ref sp 8))
+                                    (define av-opp (build-friendly-vision-pts opp-cp))
+                                    (define in-opp-vis? (pt-in-friendly-vision? av-opp dx dy))
+                                    (define was-seen?
+                                      (or (hash-has-key? (hash-ref seen-enemy-by-pid opp-cp) tag)
+                                          (hash-has-key? (hash-ref seen-bldgs-by-pid opp-cp) tag)))
+                                    (define conf? (or (equal? kpid opp-cp) in-opp-vis? was-seen?))
+                                    ;; Purge from `opp-cp`'s causal memory only when death/morph/cancel is observed or credited
+                                    (when (or (equal? kpid opp-cp) in-opp-vis?)
+                                      (hash-remove! (hash-ref seen-enemy-by-pid opp-cp) tag)
+                                      (hash-remove! (hash-ref seen-bldgs-by-pid opp-cp) tag)
+                                      (when (and struct?
+                                                 (not (rl-live-unit-ready? lu))
+                                                 (or (not kpid) (equal? kpid dead-cp)))
+                                        (hash-remove! (hash-ref seen-zerg-found-tags-by-pid opp-cp) tag)))
+                                    ;; Exclude morphs (`Drone -> Structure`), merges (`HT/DT -> Archon`),
+                                    ;; self-cancels, and `sc2-is-true-free-summon?`; count sniped Zerg cocoons
+                                    ;; (`sc2-is-morph-cocoon?` with `kpid = opp-cp`) at full cumulative cost!
+                                    (unless (noncombat-morph-merge-or-summon?
+                                             dead-cp opp-cp dead-ut sp kpid gl dx dy 4)
+                                      (define uval
+                                        (cond
+                                          [combat-u? unw-v]
+                                          [(and cocoon? (equal? kpid opp-cp)) unw-v]
+                                          [else 0.0]))
+                                      (define bval (if struct? unw-v 0.0))
+                                      (define tot-v (if (> uval 0.0) uval unw-v))
+                                      (when (> w-v 0.0)
+                                        (hash-update! own-res-lost-w-by-pid dead-cp (lambda (s) (+ s w-v)) 0.0))
+                                      (when conf?
+                                        (hash-set! last-contact-by-pid opp-cp sec)
+                                        (hash-set! seen-enemy-upgs opp-cp (hash-ref comp-upgs dead-cp 0))
+                                        (hash-set! owm-seen-enemy-upgs opp-cp (hash-ref owm-true-upgs dead-cp 0)))
+                                      (when (equal? kpid opp-cp)
+                                        (hash-set! last-contact-by-pid dead-cp sec)
+                                        (hash-set! seen-enemy-upgs dead-cp (hash-ref comp-upgs opp-cp 0))
+                                        (hash-set! owm-seen-enemy-upgs dead-cp (hash-ref owm-true-upgs opp-cp 0)))
                                       (cond
                                         [wk?
                                          (hash-update! own-wk-lost-by-pid dead-cp (lambda (s) (+ s 1.0)) 0.0)
@@ -1897,9 +2360,11 @@
                                          (when conf?
                                            (hash-update! en-army-killed-by-pid opp-cp (lambda (s) (+ s uval)) 0.0))]
                                         [(and (> bval 0.0) conf?)
-                                         (hash-update! en-struct-killed-by-pid opp-cp (lambda (s) (+ s bval)) 0.0)])
+                                         (hash-update! en-struct-killed-by-pid opp-cp (lambda (s) (+ s bval)) 0.0)
+                                         (hash-update! en-struct-killed-w-by-pid opp-cp (lambda (s) (+ s w-v)) 0.0)])
                                       (when (and conf? (> tot-v 0.0))
-                                        (hash-update! confirmed-enemy-losses opp-cp (lambda (s) (+ s tot-v)) 0.0))
+                                        (hash-update! confirmed-enemy-losses opp-cp (lambda (s) (+ s tot-v)) 0.0)
+                                        (hash-update! confirmed-enemy-losses-w opp-cp (lambda (s) (+ s w-v)) 0.0))
                                       (when (> tot-v 0.0)
                                         (set! permanent-death-ledger
                                               (cons (vector sec dead-cp tot-v conf?) permanent-death-ledger)))))
@@ -1910,11 +2375,14 @@
                                 (when (memv cp active-pids)
                                   (when (combat-upg-str? upg)
                                     (hash-update! comp-upgs cp add1 0))
+                                  (when (owm-combat-upg-str? upg)
+                                    (hash-update! owm-true-upgs cp add1 0))
                                   (when (spike-upg-str? upg)
                                     (hash-set! last-spike-sec cp sec)))]
                                [(8)
                                 (define first-idx (hash-ref pl 0 0))
                                 (define items (hash-ref pl 1 '()))
+                                (define moved-tags '())
                                 (let ploop ([cur-idx first-idx] [rem items])
                                   (when (and (pair? rem) (pair? (cdr rem)) (pair? (cddr rem)))
                                     (define next-idx (+ cur-idx (car rem)))
@@ -1927,8 +2395,22 @@
                                       (set-rl-live-unit-prev-y! lu (rl-live-unit-y lu))
                                       (set-rl-live-unit-prev-sec! lu sec)
                                       (set-rl-live-unit-x! lu px)
-                                      (set-rl-live-unit-y! lu py))
-                                    (ploop next-idx (cdddr rem))))]
+                                      (set-rl-live-unit-y! lu py)
+                                      (set! moved-tags (cons (cons tag lu) moved-tags)))
+                                    (ploop next-idx (cdddr rem))))
+                                ;; Update causal sightings when enemy units move through friendly vision
+                                (when (pair? moved-tags)
+                                  (for ([vw (in-list active-pids)])
+                                    (define av-pts (build-friendly-vision-pts vw))
+                                    (define qp (other-pid vw))
+                                    (for ([pr (in-list moved-tags)])
+                                      (define mtag (car pr))
+                                      (define mlu (cdr pr))
+                                      (when (and (= (rl-live-unit-pid mlu) qp)
+                                                 (pt-in-friendly-vision? av-pts
+                                                                         (rl-live-unit-x mlu)
+                                                                         (rl-live-unit-y mlu)))
+                                        (record-causal-enemy-sighting! vw mtag mlu sec)))))]
                                [(0)
                                 (define cp (hash-ref pl 0 0))
                                 (define st (hash-ref pl 1 #f))
@@ -1976,163 +2458,440 @@
                                     (define ally-vision-pts '())
                                     (define raw-enemy-live '())
 
-                                    (for ([(tag lu) (in-hash live-units)]
-                                          #:when (rl-live-unit-ready? lu))
+                                    (for ([(tag lu) (in-hash live-units)])
                                       (define upid (rl-live-unit-pid lu))
                                       (define ut (rl-live-unit-utype lu))
                                       (define ux (rl-live-unit-x lu))
                                       (define uy (rl-live-unit-y lu))
+                                      (define rdy? (rl-live-unit-ready? lu))
                                       (cond
                                         [(= upid cp)
-                                         (define vr (if (or (member ut TH-STRS) (member ut AIR-COMBAT-STRS)) 11.5 9.5))
-                                         (set! ally-vision-pts (cons (vector ux uy vr) ally-vision-pts))
-                                         (when (member ut WORKER-STRS)
-                                           (set! worker-units (cons lu worker-units)))
-                                         (when (member ut TH-STRS)
-                                           (set! our-bases (add1 our-bases))
-                                           (set! own-th-coords (cons (cons ux uy) own-th-coords))
-                                           (define age (- sec (rl-live-unit-done-sec lu)))
-                                           (define rem-min
-                                             (cond [(<= age 330.0) 16.0]
-                                                   [(>= age 600.0) 8.0]
-                                                   [else (- 16.0 (* 8.0 (/ (- age 330.0) 270.0)))]))
-                                           (set! ideal-min (+ ideal-min rem-min))
-                                           (when (> age 300.0)
-                                             (set! patch-urg-sum
-                                                   (+ patch-urg-sum (flclamp (/ (- age 300.0) 240.0) 0.0 1.0))))
-                                           (when (eq? r-sym 'Zerg)
-                                             (set! total-prod-slots (+ total-prod-slots 2.5))
-                                             (set! fac-drain-sec (+ fac-drain-sec 6.5))))
-                                         (when (member ut GAS-STRS) (set! our-gases (add1 our-gases)))
-                                         (when (member ut T2-STRS) (set! t2? #t))
-                                         (when (member ut T3-STRS) (set! t3? #t))
-                                         (when (member ut '("Gateway" "WarpGate" "Barracks"))
-                                           (set! primary-gates-or-rax (add1 primary-gates-or-rax)))
-                                         (when (member ut '("Stargate" "Starport" "StarportFlying" "Spire" "GreaterSpire"))
-                                           (set! our-fac-air (add1 our-fac-air))
-                                           (set! has-harass-tech? #t))
-                                         (when (member ut TECH-GAS-FAC-STRS)
-                                           (set! nom-tech-g-drain (+ nom-tech-g-drain 3.7)))
-                                         (when (member ut '("FactoryTechLab" "StarportTechLab"))
-                                           (set! nom-tech-g-drain (+ nom-tech-g-drain 1.1)))
-                                         (when (member ut '("DarkShrine" "WarpPrism" "NydusNetwork" "Mutalisk" "Oracle" "Banshee"))
-                                           (set! has-harass-tech? #t))
-                                         (when (member ut '("SiegeTank" "SiegeTankSieged" "Colossus"
-                                                            "RoboticsBay" "Spire" "GreaterSpire" "LurkerDenMP" "LurkerDen"))
-                                           (set! has-tank-or-colossus-or-spire? #t))
-                                         (when (or (member ut UPG-BLDG-STRS) (string=? ut "Armory"))
-                                           (set! has-upg-bay? #t)
-                                           (set! our-upg-bays (add1 our-upg-bays)))
-                                         (when (member ut TERRAN-FAC-STRS) (set! ready-t-facs (add1 ready-t-facs)))
-                                         (when (member ut TERRAN-ADDON-STRS)
-                                           (set! ready-t-addons (add1 ready-t-addons))
-                                           (when (string-suffix? ut "Reactor")
+                                         (define sp (rl-lookup-tracker-spec ut))
+                                         (when rdy?
+                                           (define vr
+                                             (if (or (member ut TH-STRS)
+                                                     (member ut AIR-VISION-UNIT-STRS))
+                                                 11.5
+                                                 9.5))
+                                           (set! ally-vision-pts (cons (vector ux uy vr) ally-vision-pts))
+                                           (when (vector-ref sp 4)
+                                             (set! worker-units (cons lu worker-units)))
+                                           (when (member ut TH-STRS)
+                                             (set! our-bases (add1 our-bases))
+                                             (set! own-th-coords (cons (cons ux uy) own-th-coords))
+                                             (define age (- sec (rl-live-unit-done-sec lu)))
+                                             (define rem-min
+                                               (cond [(<= age 330.0) 16.0]
+                                                     [(>= age 600.0) 8.0]
+                                                     [else (- 16.0 (* 8.0 (/ (- age 330.0) 270.0)))]))
+                                             (set! ideal-min (+ ideal-min rem-min))
+                                             (when (> age 300.0)
+                                               (set! patch-urg-sum
+                                                     (+ patch-urg-sum (flclamp (/ (- age 300.0) 240.0) 0.0 1.0))))
+                                             (when (eq? r-sym 'Zerg)
+                                               (set! total-prod-slots (+ total-prod-slots 2.5))
+                                               (set! fac-drain-sec (+ fac-drain-sec 6.5))))
+                                           (when (member ut GAS-STRS) (set! our-gases (add1 our-gases)))
+                                           (when (member ut T2-STRS) (set! t2? #t))
+                                           (when (member ut T3-STRS) (set! t3? #t))
+                                           (when (member ut '("Gateway" "WarpGate" "Barracks"))
+                                             (set! primary-gates-or-rax (add1 primary-gates-or-rax)))
+                                           (when (member ut '("Stargate" "Starport" "StarportFlying" "Spire" "GreaterSpire"))
+                                             (set! our-fac-air (add1 our-fac-air))
+                                             (set! has-harass-tech? #t))
+                                           (when (member ut TECH-GAS-FAC-STRS)
+                                             (set! nom-tech-g-drain (+ nom-tech-g-drain 3.7)))
+                                           (when (member ut '("FactoryTechLab" "StarportTechLab"))
+                                             (set! nom-tech-g-drain (+ nom-tech-g-drain 1.1)))
+                                           (when (member ut '("DarkShrine" "WarpPrism" "NydusNetwork" "Mutalisk" "Oracle" "Banshee"))
+                                             (set! has-harass-tech? #t))
+                                           (when (member ut '("SiegeTank" "SiegeTankSieged" "Colossus"
+                                                              "RoboticsBay" "Spire" "GreaterSpire" "LurkerDenMP" "LurkerDen"))
+                                             (set! has-tank-or-colossus-or-spire? #t))
+                                           (when (or (member ut UPG-BLDG-STRS) (string=? ut "Armory"))
+                                             (set! has-upg-bay? #t)
+                                             (set! our-upg-bays (add1 our-upg-bays)))
+                                           (when (member ut TERRAN-FAC-STRS) (set! ready-t-facs (add1 ready-t-facs)))
+                                           (when (member ut TERRAN-ADDON-STRS)
+                                             (set! ready-t-addons (add1 ready-t-addons))
+                                             (when (string-suffix? ut "Reactor")
+                                               (set! total-prod-slots (+ total-prod-slots 1.0))
+                                               (set! fac-drain-sec (+ fac-drain-sec 3.5))))
+                                           (when (member ut PROD-FAC-STRS)
                                              (set! total-prod-slots (+ total-prod-slots 1.0))
-                                             (set! fac-drain-sec (+ fac-drain-sec 3.5))))
-                                         (when (member ut PROD-FAC-STRS)
-                                           (set! total-prod-slots (+ total-prod-slots 1.0))
-                                           (set! fac-drain-sec (+ fac-drain-sec 5.2)))
-                                         (define uval (approx-unit-val ut))
-                                         (when (and (> uval 0.0) (not (member ut WORKER-STRS)))
-                                           (set! ally-u-val (+ ally-u-val uval))
+                                             (set! fac-drain-sec (+ fac-drain-sec 5.2))))
+                                         ;; Friendly ready combat units + active combat cocoons (`1.0*M + 1.5*G` weighted)
+                                         (when (and (vector-ref sp 3) (or rdy? (vector-ref sp 2)))
+                                           (define uw (vector-ref sp 8))
+                                           (set! ally-u-val (+ ally-u-val uw))
                                            (when (member ut AIR-COMBAT-STRS)
-                                             (set! ally-air-val (+ ally-air-val uval)))
+                                             (set! ally-air-val (+ ally-air-val uw)))
                                            (when (member ut AA-COMBAT-STRS)
-                                             (set! ally-aa-val (+ ally-aa-val uval)))
+                                             (set! ally-aa-val (+ ally-aa-val uw)))
                                            (when (member ut HEAVY-CAP-AA-STRS)
-                                             (set! ally-cap-aa-val (+ ally-cap-aa-val uval)))
+                                             (set! ally-cap-aa-val (+ ally-cap-aa-val uw)))
                                            (when (member ut SPLASH-CLADE-UNIT-STRS)
-                                             (set! ally-splash-val (+ ally-splash-val uval)))
+                                             (set! ally-splash-val (+ ally-splash-val uw)))
                                            (when (> (dist-xy ux uy (car hxy) (cdr hxy)) (* 0.48 rush-dist))
-                                             (set! fwd-ally-val (+ fwd-ally-val uval))
+                                             (set! fwd-ally-val (+ fwd-ally-val uw))
                                              (set! fwd-combat-pts (cons (cons ux uy) fwd-combat-pts))))]
                                         [(= upid qp)
-                                         (set! raw-enemy-live (cons (vector tag ut ux uy) raw-enemy-live))]))
+                                         (set! raw-enemy-live (cons (cons tag lu) raw-enemy-live))]))
 
-                                    ;; 2. Causal Vision Filtering + Resource-Integral Conservation Bound (ZERO oracle qst!)
+                                    ;; 2. Strictly Causal Vision Filtering + `owm-state-net` Belief Evaluation (ZERO oracle!)
                                     (define seen-ht (hash-ref seen-enemy-by-pid cp))
+                                    (define seen-b-ht (hash-ref seen-bldgs-by-pid cp))
                                     (define vis-enemy-val 0.0)
+                                    (define vis-enemy-val-unw 0.0)
                                     (define home-enemy-val 0.0)
                                     (define midmap-enemy-val 0.0)
-                                    (for ([ev-u (in-list raw-enemy-live)])
-                                      (define etag (vector-ref ev-u 0))
-                                      (define eut (vector-ref ev-u 1))
-                                      (define ex (vector-ref ev-u 2))
-                                      (define ey (vector-ref ev-u 3))
-                                      (define euval (approx-unit-val eut))
-                                      (define in-friendly-vis?
-                                        (for/or ([av (in-list ally-vision-pts)])
-                                          (define ax (vector-ref av 0))
-                                          (define ay (vector-ref av 1))
-                                          (define vr (vector-ref av 2))
-                                          (and (<= (abs (- ex ax)) vr)
-                                               (<= (abs (- ey ay)) vr)
-                                               (<= (dist-xy ex ey ax ay) vr))))
-                                      (when in-friendly-vis?
-                                        (hash-set! seen-ht etag (vector eut euval sec))
-                                        (hash-set! last-contact-by-pid cp sec)
-                                        (when (and (> euval 0.0) (not (member eut WORKER-STRS)))
-                                          (set! vis-enemy-val (+ vis-enemy-val euval))
+                                    (define vis-en-th-pts '())
+
+                                    (for ([ev-pr (in-list raw-enemy-live)])
+                                      (define etag (car ev-pr))
+                                      (define elu (cdr ev-pr))
+                                      (define eut (rl-live-unit-utype elu))
+                                      (define ex (rl-live-unit-x elu))
+                                      (define ey (rl-live-unit-y elu))
+                                      (define erdy? (rl-live-unit-ready? elu))
+                                      (when (pt-in-friendly-vision? ally-vision-pts ex ey)
+                                        (record-causal-enemy-sighting! cp etag elu sec)
+                                        (when (member eut TH-STRS)
+                                          (set! vis-en-th-pts (cons (cons ex ey) vis-en-th-pts)))
+                                        (define esp (rl-lookup-tracker-spec eut))
+                                        (when (and (vector-ref esp 3) (or erdy? (vector-ref esp 2)))
+                                          (define euw (vector-ref esp 8))
+                                          (define euunw (vector-ref esp 7))
+                                          (set! vis-enemy-val (+ vis-enemy-val euw))
+                                          (set! vis-enemy-val-unw (+ vis-enemy-val-unw euunw))
                                           (define dh (dist-xy ex ey (car hxy) (cdr hxy)))
                                           (when (<= dh 36.0)
-                                            (set! home-enemy-val (+ home-enemy-val euval)))
+                                            (set! home-enemy-val (+ home-enemy-val euw)))
                                           (when (<= dh (* 0.65 rush-dist))
-                                            (set! midmap-enemy-val (+ midmap-enemy-val euval))))))
+                                            (set! midmap-enemy-val (+ midmap-enemy-val euw))))))
 
-                                    ;; Aggregate causally retained enemy units & buildings
+                                    ;; Purge remembered enemy buildings whose footprint is currently in friendly vision
+                                    ;; if the building tag is no longer alive (killed or canceled earlier in fog)
+                                    (for ([btag (in-list (hash-keys seen-b-ht))])
+                                      (unless (hash-has-key? live-units btag)
+                                        (define brec (hash-ref seen-b-ht btag))
+                                        (when (pt-in-friendly-vision? ally-vision-pts
+                                                                      (vector-ref brec 1)
+                                                                      (vector-ref brec 2))
+                                          (hash-remove! seen-b-ht btag))))
+
+                                    ;; Update causal pad beliefs for viewer `cp` (checking ONLY visible/remembered THs!)
+                                    (define pads (hash-ref pads-by-viewer cp))
+                                    (for ([pd (in-list pads)])
+                                      (define px (rl-pad-entry-x pd))
+                                      (define py (rl-pad-entry-y pd))
+                                      (when (pt-in-friendly-vision? ally-vision-pts px py)
+                                        (set-rl-pad-entry-last-seen-sec! pd sec)
+                                        (when (rl-pad-entry-is-enemy-main? pd)
+                                          (hash-set! scouted-main-by-pid cp #t)
+                                          (hash-set! last-home-seen-by-pid cp sec))
+                                        (when (rl-pad-entry-is-enemy-nat? pd)
+                                          (hash-set! last-home-seen-by-pid cp sec))
+                                        (define has-vis-th?
+                                          (for/or ([tp (in-list vis-en-th-pts)])
+                                            (<= (dist-xy px py (car tp) (cdr tp)) 13.0)))
+                                        (cond
+                                          [has-vis-th?
+                                           (set-rl-pad-entry-state! pd 'confirmed-base)
+                                           (when (and (rl-pad-entry-is-enemy-nat? pd)
+                                                      (not (hash-ref obs-nat-start-by-pid cp #f)))
+                                             (for ([brec (in-hash-values seen-b-ht)])
+                                               (when (and (member (vector-ref brec 0) TH-STRS)
+                                                          (<= (dist-xy px py (vector-ref brec 1) (vector-ref brec 2)) 13.0))
+                                                 (hash-set! obs-nat-start-by-pid cp (vector-ref brec 3)))))
+                                           (when (and (rl-pad-entry-is-enemy-third? pd)
+                                                      (not (hash-ref obs-third-start-by-pid cp #f)))
+                                             (for ([brec (in-hash-values seen-b-ht)])
+                                               (when (and (member (vector-ref brec 0) TH-STRS)
+                                                          (<= (dist-xy px py (vector-ref brec 1) (vector-ref brec 2)) 13.0))
+                                                 (hash-set! obs-third-start-by-pid cp (vector-ref brec 3)))))]
+                                          [else
+                                           (set-rl-pad-entry-state! pd 'confirmed-empty)
+                                           (set-rl-pad-entry-last-cleared-sec! pd sec)])))
+
+                                    ;; Aggregate causally remembered enemy structures
+                                    (define scouted-main? (hash-ref scouted-main-by-pid cp #f))
+                                    (define seen-th-pts '())
+                                    (define macro-hatch-cnt 0.0)
+                                    (define conf-enemy-gases 0.0)
+                                    (define dep-gas-est 0.0)
+                                    (define seen-prim-prod 0.0)
+                                    (define seen-tech-prod 0.0)
+                                    (define en-t2-seen? #f)
+                                    (define en-t3-seen? #f)
+                                    (define en-air-tech-seen? #f)
+
+                                    (for ([brec (in-hash-values seen-b-ht)])
+                                      (define but (vector-ref brec 0))
+                                      (define bx (vector-ref brec 1))
+                                      (define by (vector-ref brec 2))
+                                      (define rsec (vector-ref brec 4))
+                                      (define lsec (vector-ref brec 6))
+                                      (when (hash-has-key? RL-T2-EVIDENCE-SET but) (set! en-t2-seen? #t))
+                                      (when (hash-has-key? RL-T3-EVIDENCE-SET but) (set! en-t3-seen? #t))
+                                      (when (member but '("Stargate" "FleetBeacon" "Spire" "GreaterSpire"
+                                                          "StarportTechLab" "FusionCore"))
+                                        (set! en-air-tech-seen? #t))
+                                      (when (string=? but "WarpGate")
+                                        (hash-set! owm-seen-enemy-upgs cp
+                                                   (max 1 (hash-ref owm-seen-enemy-upgs cp 0))))
+                                      (cond
+                                        [(member but TH-STRS)
+                                         (if (for/or ([p (in-list seen-th-pts)])
+                                               (<= (dist-xy bx by (car p) (cdr p)) 13.0))
+                                             (when (eq? er-sym 'Zerg)
+                                               (set! macro-hatch-cnt (fl+ macro-hatch-cnt 1.0)))
+                                             (set! seen-th-pts (cons (cons bx by) seen-th-pts)))]
+                                        [(member but GAS-STRS)
+                                         (set! conf-enemy-gases (fl+ conf-enemy-gases 1.0))
+                                         (when (fl> lsec rsec)
+                                           (set! dep-gas-est
+                                                 (fl+ dep-gas-est (flmin 2250.0 (fl* 2.52 (fl- lsec rsec))))))]
+                                        [(hash-has-key? RL-PRIMARY-PROD-SET but)
+                                         (set! seen-prim-prod (fl+ seen-prim-prod 1.0))]
+                                        [(hash-has-key? RL-TECH-PROD-SET but)
+                                         (set! seen-tech-prod (fl+ seen-tech-prod 1.0))]))
+
+                                    ;; Aggregate causally retained enemy units (`seen-ht`)
                                     (define retained-enemy-val 0.0)
-                                    (define seen-enemy-bases 0)
-                                    (define seen-tech-sunk 0.0)
+                                    (define decayed-seen-wk 0.0)
+                                    (define any-combat-unit-seen? #f)
+                                    (define any-gas-unit-seen? #f)
                                     (define enemy-air-val 0.0)
                                     (define enemy-cap-air-cnt 0)
                                     (define enemy-siege-val 0.0)
                                     (define enemy-splash-val 0.0)
                                     (for ([rec (in-hash-values seen-ht)])
                                       (define eut (vector-ref rec 0))
-                                      (define euval (vector-ref rec 1))
-                                      (define lsec (vector-ref rec 2))
-                                      (define age (max 0.0 (- sec lsec)))
+                                      (define euunw (vector-ref rec 1))
+                                      (define euw (vector-ref rec 2))
+                                      (define is-wk? (vector-ref rec 3))
+                                      (define lsec (vector-ref rec 4))
+                                      (define age (flmax 0.0 (fl- sec lsec)))
+                                      (when (hash-has-key? RL-T2-EVIDENCE-SET eut) (set! en-t2-seen? #t))
+                                      (when (hash-has-key? RL-T3-EVIDENCE-SET eut) (set! en-t3-seen? #t))
+                                      (unless is-wk?
+                                        (set! any-combat-unit-seen? #t)
+                                        (when (fl> (fl- euw euunw) 1.0)
+                                          (set! any-gas-unit-seen? #t)))
                                       (cond
-                                        [(member eut TH-STRS)
-                                         (set! seen-enemy-bases (add1 seen-enemy-bases))]
-                                        [(member eut TECH-INIT-STRS)
-                                         (set! seen-tech-sunk (+ seen-tech-sunk 225.0))]
-                                        [(and (> euval 0.0) (not (member eut WORKER-STRS)))
+                                        [(> age 360.0) (void)]
+                                        [is-wk?
+                                         (set! decayed-seen-wk
+                                               (fl+ decayed-seen-wk (flexp (fl/ (fl- 0.0 age) 120.0))))]
+                                        [(> euw 0.0)
                                          (define w-ret (flexp (fl/ (fl- 0.0 age) 90.0)))
-                                         (define rv (* euval w-ret))
-                                         (set! retained-enemy-val (+ retained-enemy-val rv))
+                                         (define rv (fl* euw w-ret))
+                                         (set! retained-enemy-val (fl+ retained-enemy-val rv))
                                          (when (member eut AIR-COMBAT-STRS)
-                                           (set! enemy-air-val (+ enemy-air-val rv)))
+                                           (set! enemy-air-val (fl+ enemy-air-val rv)))
                                          (when (and (member eut CAPITAL-AIR-UNIT-STRS) (<= age 120.0))
                                            (set! enemy-cap-air-cnt (add1 enemy-cap-air-cnt)))
                                          (when (member eut SIEGE-KILLZONE-STRS)
-                                           (set! enemy-siege-val (+ enemy-siege-val rv)))
+                                           (set! enemy-siege-val (fl+ enemy-siege-val rv)))
                                          (when (member eut SPLASH-CLADE-UNIT-STRS)
-                                           (set! enemy-splash-val (+ enemy-splash-val rv)))]))
+                                           (set! enemy-splash-val (fl+ enemy-splash-val rv)))]))
 
-                                    (define fog-staleness
-                                      (flclamp (/ (max 0.0 (- sec (hash-ref last-contact-by-pid cp))) 120.0) 0.0 1.0))
-                                    (define est-enemy-bases
-                                      (max 1 seen-enemy-bases
-                                           (min 3 (+ 1 (inexact->exact (floor (/ (max 0.0 (- sec 105.0)) 155.0)))))))
-                                    (define est-enemy-workers
-                                      (flclamp (- (+ 12.0 (* 0.135 sec (min 2.35 (to-fl est-enemy-bases))))
-                                                  (hash-ref confirmed-enemy-wk-kills cp 0.0))
-                                               8.0 70.0))
-                                    (define cum-enemy-income
-                                      (* sec 0.48 (+ 12.0 est-enemy-workers)))
-                                    (define sunk-enemy-non-army
-                                      (+ (* 400.0 (to-fl (sub1 est-enemy-bases)))
-                                         (* 50.0 (max 0.0 (- est-enemy-workers 12.0)))
-                                         seen-tech-sunk
-                                         (hash-ref confirmed-enemy-losses cp 0.0)))
-                                    (define unaccounted-army-bound
-                                      (flclamp (* 0.58 (max 0.0 (- cum-enemy-income sunk-enemy-non-army retained-enemy-val)))
-                                               0.0 4500.0))
+                                    ;; Causal Tech-DAG prerequisites (matching live `implied-tech-prereqs`)
+                                    (when (or any-gas-unit-seen? en-t2-seen? en-t3-seen? (> seen-tech-prod 0.0))
+                                      (set! conf-enemy-gases (flmax 1.0 conf-enemy-gases)))
+                                    (when (or any-combat-unit-seen? en-t2-seen? en-t3-seen? (> seen-tech-prod 0.0))
+                                      (set! seen-prim-prod (flmax 1.0 seen-prim-prod)))
+                                    (when (or en-t2-seen? en-t3-seen?)
+                                      (set! seen-tech-prod (flmax 1.0 seen-tech-prod)))
+
+                                    (define conf-enemy-bases
+                                      (if scouted-main?
+                                          (to-fl (length seen-th-pts))
+                                          (flmax 1.0 (to-fl (length seen-th-pts)))))
+                                    (define tot-seen-prim (fl+ seen-prim-prod macro-hatch-cnt))
+                                    (define seen-zerg-found
+                                      (if (eq? er-sym 'Zerg)
+                                          (to-fl (hash-count (hash-ref seen-zerg-found-tags-by-pid cp)))
+                                          0.0))
+
+                                    ;; Pad summary counts (excluding pads within 16t of our own TownHalls)
+                                    (define recent-empty-pads 0.0)
+                                    (define stale-unscouted-pads 0.0)
+                                    (define nat-cleared-sec -999.0)
+                                    (define third-cleared-sec -999.0)
+                                    (for ([pd (in-list pads)])
+                                      (define px (rl-pad-entry-x pd))
+                                      (define py (rl-pad-entry-y pd))
+                                      (define near-our-th?
+                                        (for/or ([op (in-list own-th-coords)])
+                                          (<= (dist-xy px py (car op) (cdr op)) 16.0)))
+                                      (unless near-our-th?
+                                        (when (rl-pad-entry-is-enemy-nat? pd)
+                                          (set! nat-cleared-sec (rl-pad-entry-last-cleared-sec pd)))
+                                        (when (rl-pad-entry-is-enemy-third? pd)
+                                          (set! third-cleared-sec (rl-pad-entry-last-cleared-sec pd)))
+                                        (define pst (rl-pad-entry-state pd))
+                                        (when (and (eq? pst 'confirmed-empty)
+                                                   (<= (- sec (rl-pad-entry-last-cleared-sec pd)) 75.0))
+                                          (set! recent-empty-pads (fl+ recent-empty-pads 1.0)))
+                                        (when (and (not (rl-pad-entry-is-enemy-main? pd))
+                                                   (not (eq? pst 'confirmed-base))
+                                                   (or (< (rl-pad-entry-last-seen-sec pd) 0.0)
+                                                       (>= (- sec (rl-pad-entry-last-seen-sec pd)) 60.0)))
+                                          (set! stale-unscouted-pads (fl+ stale-unscouted-pads 1.0)))))
+
+                                    ;; Causal timing delays & early-aggro score
+                                    (define-values (nat-opt third-opt) (rl-optimal-nat-and-third-sec er-sym r-sym))
+                                    (define en-wk-killed-causal (hash-ref confirmed-enemy-wk-kills cp 0.0))
+                                    (define en-str-killed-w (hash-ref en-struct-killed-w-by-pid cp 0.0))
+                                    (define reset-off-sec
+                                      (flmin 150.0 (/ (+ (* 50.0 en-wk-killed-causal) en-str-killed-w) 11.0)))
+                                    (define nat-delay-sec
+                                      (cond
+                                        [(hash-ref obs-nat-start-by-pid cp #f)
+                                         => (lambda (ns) (flmax 0.0 (- ns (+ nat-opt reset-off-sec))))]
+                                        [(>= conf-enemy-bases 2.0) 0.0]
+                                        [(>= nat-cleared-sec 0.0)
+                                         (flmax 0.0 (- nat-cleared-sec (+ nat-opt reset-off-sec)))]
+                                        [else 0.0]))
+                                    (define third-delay-sec
+                                      (cond
+                                        [(hash-ref obs-third-start-by-pid cp #f)
+                                         => (lambda (ts) (flmax 0.0 (- ts (+ third-opt reset-off-sec))))]
+                                        [(>= conf-enemy-bases 3.0) 0.0]
+                                        [(>= third-cleared-sec 0.0)
+                                         (flmax 0.0 (- third-cleared-sec (+ third-opt reset-off-sec)))]
+                                        [else 0.0]))
+                                    (define one-base-2g?
+                                      (and (<= conf-enemy-bases 1.0)
+                                           (>= conf-enemy-gases 2.0)
+                                           (>= nat-delay-sec 10.0)
+                                           (<= sec 270.0)))
+                                    (define aggro-decay
+                                      (if (<= sec 280.0)
+                                          1.0
+                                          (flexp (fl/ (fl- 280.0 sec) 120.0))))
+                                    (define raw-aggro
+                                      (flmax (hash-ref early-aggro-latch cp 0.0)
+                                             (flmax (if one-base-2g? 0.78 0.0)
+                                                    (if (and (<= sec 260.0) (>= nat-delay-sec 18.0))
+                                                        (* 0.72 (fltanh-s (/ nat-delay-sec 35.0)))
+                                                        0.0))))
+                                    (define early-aggro-score (flclamp (* aggro-decay raw-aggro) 0.0 1.0))
+
+                                    (define workers (to-fl (hash-ref st 4 12)))
+                                    (define min-cur (to-fl (hash-ref st 0 0)))
+                                    (define gas-cur (to-fl (hash-ref st 1 0)))
+                                    (define m-rate-sec (max 1.0 (/ (to-fl (hash-ref st 2 0)) 60.0)))
+                                    (define g-rate-sec (max 0.5 (/ (to-fl (hash-ref st 3 0)) 60.0)))
+                                    (define food-used (/ (to-fl (hash-ref st 29 0)) 4096.0))
+                                    (define ally-army-sup (max 0.0 (- food-used workers)))
+                                    (define ally-val
+                                      (max ally-u-val
+                                           (+ (to-fl (hash-ref st 11 0))
+                                              (* 1.5 (to-fl (hash-ref st 14 0))))))
+
+                                    (define en-tech-tier
+                                      (cond [en-t3-seen? 1.0] [en-t2-seen? 0.5] [else 0.0]))
+                                    (define owm-seen-u-cnt (to-fl (hash-ref owm-seen-enemy-upgs cp 0)))
+                                    (define dt-home (flmax 0.0 (- sec (hash-ref last-home-seen-by-pid cp 0.0))))
+                                    (define dt-combat (flmax 0.0 (- sec (hash-ref last-contact-by-pid cp 0.0))))
+                                    (define fog-staleness (flclamp (/ dt-combat 120.0) 0.0 1.0))
+                                    (define conf-en-res-killed-w (hash-ref confirmed-enemy-losses-w cp 0.0))
+                                    (define own-lost-w-causal
+                                      (max (+ (to-fl (hash-ref st 17 0))
+                                              (to-fl (hash-ref st 18 0))
+                                              (to-fl (hash-ref st 19 0))
+                                              (* 1.5 (+ (to-fl (hash-ref st 20 0))
+                                                        (to-fl (hash-ref st 21 0))
+                                                        (to-fl (hash-ref st 22 0)))))
+                                           (hash-ref own-res-lost-w-by-pid cp 0.0)))
+
+                                    ;; Exact 32-dim `make-owm-obs-features` + `evaluate-owm-state-net`
+                                    (define unacc-phys-w
+                                      (compute-causal-physics-unaccounted
+                                       #:elapsed-sec sec
+                                       #:enemy-race er-sym
+                                       #:confirmed-enemy-bases conf-enemy-bases
+                                       #:confirmed-enemy-gases conf-enemy-gases
+                                       #:recent-confirmed-empty-pads recent-empty-pads
+                                       #:stale-unscouted-pads stale-unscouted-pads
+                                       #:confirmed-enemy-workers-killed en-wk-killed-causal
+                                       #:seen-zerg-foundation-bldgs seen-zerg-found
+                                       #:confirmed-enemy-resources-killed conf-en-res-killed-w
+                                       #:confirmed-or-depleted-gas dep-gas-est
+                                       #:seen-primary-prod tot-seen-prim
+                                       #:seen-tech-prod seen-tech-prod
+                                       #:seen-enemy-upgrades owm-seen-u-cnt
+                                       #:fog-retained-army-val-weighted retained-enemy-val
+                                       #:nat-delay-sec nat-delay-sec
+                                       #:third-delay-sec third-delay-sec
+                                       #:early-aggro-signal early-aggro-score))
+
+                                    (define owm-obs-feats
+                                      (make-owm-obs-features
+                                       #:our-race r-sym
+                                       #:enemy-race er-sym
+                                       #:elapsed-sec sec
+                                       #:our-workers workers
+                                       #:our-bases (max 1 our-bases)
+                                       #:our-army-val-weighted ally-val
+                                       #:own-total-resources-lost own-lost-w-causal
+                                       #:confirmed-enemy-resources-killed conf-en-res-killed-w
+                                       #:confirmed-enemy-workers-killed en-wk-killed-causal
+                                       #:seen-zerg-foundation-bldgs seen-zerg-found
+                                       #:confirmed-enemy-bases conf-enemy-bases
+                                       #:recent-confirmed-empty-pads recent-empty-pads
+                                       #:stale-unscouted-pads stale-unscouted-pads
+                                       #:confirmed-enemy-gases conf-enemy-gases
+                                       #:confirmed-or-depleted-gas dep-gas-est
+                                       #:decayed-seen-enemy-workers decayed-seen-wk
+                                       #:seen-primary-prod tot-seen-prim
+                                       #:seen-tech-prod seen-tech-prod
+                                       #:seen-tech-tier en-tech-tier
+                                       #:seen-enemy-upgrades owm-seen-u-cnt
+                                       #:visible-enemy-army-val-weighted vis-enemy-val
+                                       #:fog-retained-army-val-weighted retained-enemy-val
+                                       #:dt-since-enemy-main-or-nat-seen dt-home
+                                       #:dt-since-enemy-combat-seen dt-combat
+                                       #:nat-delay-sec nat-delay-sec
+                                       #:third-delay-sec third-delay-sec
+                                       #:physics-unaccounted-weighted unacc-phys-w
+                                       #:early-aggro-signal early-aggro-score))
+
+                                    (define owm-pred
+                                      (evaluate-owm-state-net
+                                       owm-obs-feats
+                                       #:visible-army-val-weighted vis-enemy-val
+                                       #:visible-army-val-unweighted vis-enemy-val-unw
+                                       #:confirmed-bases conf-enemy-bases
+                                       #:confirmed-gases conf-enemy-gases
+                                       #:seen-prod-count (fl+ tot-seen-prim seen-tech-prod)
+                                       #:scouted-enemy-main? scouted-main?
+                                       #:seen-upgrades owm-seen-u-cnt))
+
+                                    (define est-enemy-bases (owm-state-prediction-bases owm-pred))
+                                    (define est-enemy-bases-int (max 1 (inexact->exact (round est-enemy-bases))))
+                                    (define est-enemy-workers (owm-state-prediction-workers owm-pred))
+                                    (define owm-army-p50 (owm-state-prediction-army-val-p50 owm-pred))
+                                    (define owm-army-p80 (owm-state-prediction-army-val-p80 owm-pred))
+                                    (define owm-clades (owm-state-prediction-clade-shares owm-pred))
+                                    (define recent-en-killed-25s
+                                      (for/fold ([rk 0.0]) ([dr (in-list permanent-death-ledger)])
+                                        (define dsec (vector-ref dr 0))
+                                        (if (and (>= dsec (- sec 25.0))
+                                                 (<= dsec sec)
+                                                 (= (vector-ref dr 1) qp)
+                                                 (vector-ref dr 3))
+                                            (+ rk (vector-ref dr 2))
+                                            rk)))
+                                    (define fresh-wipe-deduct
+                                      (flmax 0.0 (- recent-en-killed-25s 250.0)))
                                     (define causal-bel-enemy-val
-                                      (max vis-enemy-val
-                                           (+ retained-enemy-val
-                                              (* (+ 0.35 (* 0.40 fog-staleness)) unaccounted-army-bound))))
+                                      (flmax vis-enemy-val
+                                             (flmax retained-enemy-val
+                                                    (- owm-army-p50 (* 0.65 fresh-wipe-deduct)))))
 
                                     (define orphan-workers
                                       (if (or (< sec 140.0) (null? own-th-coords))
@@ -2162,16 +2921,6 @@
                                                            nc)))
                                                    (if (>= nbrs 3) (add1 lc) lc))])
                                             (/ (exact->inexact linked-cnt) (exact->inexact n-fwd)))))
-
-                                    (define workers (to-fl (hash-ref st 4 12)))
-                                    (define min-cur (to-fl (hash-ref st 0 0)))
-                                    (define gas-cur (to-fl (hash-ref st 1 0)))
-                                    (define m-rate-sec (max 1.0 (/ (to-fl (hash-ref st 2 0)) 60.0)))
-                                    (define g-rate-sec (max 0.5 (/ (to-fl (hash-ref st 3 0)) 60.0)))
-                                    (define food-used (/ (to-fl (hash-ref st 29 0)) 4096.0))
-                                    (define ally-army-sup (max 0.0 (- food-used workers)))
-                                    (define ally-val
-                                      (max ally-u-val (+ (to-fl (hash-ref st 11 0)) (to-fl (hash-ref st 14 0)))))
 
                                     ;; Next 20s combat trades
                                     (define p-lost-20s 0.0)
@@ -2297,11 +3046,43 @@
                                                                       (hash-ref seen-enemy-upgs cp)))
                                                             2.0))
                                                -1.0 1.0))
+                                    (define clade-prior-w
+                                      (if (< retained-enemy-val 600.0)
+                                          (flclamp (/ (- 600.0 retained-enemy-val) 600.0) 0.0 1.0)
+                                          0.0))
+                                    (define has-air-evidence?
+                                      (or en-air-tech-seen?
+                                          (> enemy-air-val 0.0)
+                                          (>= enemy-cap-air-cnt 1)))
+                                    ;; Guard capital-air prior to 0.0 when no T3/air-tech/capital-air evidence seen,
+                                    ;; and temper flyer-harass transport share when 0 air tech/units seen so unseen
+                                    ;; ground armies never falsely trigger `capital-air-turtle` (`>= 0.40`).
+                                    (define pred-cap-air-sh
+                                      (if (or en-t3-seen? (>= enemy-cap-air-cnt 1))
+                                          (hash-ref owm-clades 'capital-air 0.0)
+                                          0.0))
+                                    (define pred-air-sh
+                                      (if has-air-evidence?
+                                          (flclamp (fl+ (fl* 0.65 (hash-ref owm-clades 'flyer-harass 0.0))
+                                                        pred-cap-air-sh)
+                                                   0.0 0.85)
+                                          (flclamp (fl* 0.30 (hash-ref owm-clades 'flyer-harass 0.0))
+                                                   0.0 0.12)))
+                                    (define pred-splash-sh
+                                      (flclamp (fl* (if (or en-t2-seen? en-t3-seen?) 0.65 0.35)
+                                                    (hash-ref owm-clades 'splash-siege 0.0))
+                                               0.0 0.55))
+                                    (define unseen-enemy-val
+                                      (flmax 0.0 (- causal-bel-enemy-val retained-enemy-val)))
+                                    (define bel-air-denom (flmax 350.0 causal-bel-enemy-val))
                                     (define enemy-air-share
                                       (flmax (if (>= enemy-cap-air-cnt 1)
                                                  (flclamp (+ 0.38 (* 0.08 (to-fl enemy-cap-air-cnt))) 0.38 0.92)
                                                  0.0)
-                                             (/ enemy-air-val (max 150.0 causal-bel-enemy-val))))
+                                             (flclamp (/ (+ enemy-air-val
+                                                            (* unseen-enemy-val clade-prior-w pred-air-sh))
+                                                         bel-air-denom)
+                                                      0.0 1.0)))
                                     (define eff-ally-aa-val
                                       (if (>= enemy-cap-air-cnt 2)
                                           (+ ally-cap-aa-val (* 0.25 (max 0.0 (- ally-aa-val ally-cap-aa-val))))
@@ -2335,7 +3116,10 @@
                                     (define imminent-midmap-threat
                                       (flclamp (fltanh-s (/ imm-sup (max 8.0 (+ ally-army-sup 4.0)))) 0.0 1.0))
                                     (define enemy-splash-share
-                                      (flclamp (/ enemy-splash-val (max 200.0 causal-bel-enemy-val)) 0.0 1.0))
+                                      (flclamp (/ (+ enemy-splash-val
+                                                     (* unseen-enemy-val clade-prior-w pred-splash-sh))
+                                                  bel-air-denom)
+                                               0.0 1.0))
                                     (define r60-bleed-floor
                                       (if (< r60-trade-ratio 0.75)
                                           (* 0.24 (flclamp (/ (- 0.75 r60-trade-ratio) 0.55) 0.0 1.0))
@@ -2346,7 +3130,11 @@
                                                     (* (/ enemy-siege-val (max 350.0 (+ ally-val 250.0)))
                                                        (if (> ally-air-val (* 0.6 ally-val)) 0.20 0.75)))
                                                0.0 1.0))
-                                    (define risk-bel-val (* causal-bel-enemy-val (+ 1.0 (* 0.18 fog-sigma))))
+                                    (define p80-fog-w (* 0.55 fog-staleness))
+                                    (define risk-bel-val
+                                      (flmax causal-bel-enemy-val
+                                             (+ (* (- 1.0 p80-fog-w) owm-army-p50)
+                                                (* p80-fog-w owm-army-p80))))
                                     (define est-commit-net
                                       (- (* ally-val (- 1.0 (* 0.75 pre-shot-loss))) risk-bel-val))
                                     (define attr-commit-shift
@@ -2510,7 +3298,7 @@
                                        r-sym er-sym cur-frame
                                        #:sec sec
                                        #:our-bases our-bases
-                                       #:enemy-bases est-enemy-bases
+                                       #:enemy-bases est-enemy-bases-int
                                        #:workers workers
                                        #:ally-army-val ally-val
                                        #:believed-enemy-val causal-bel-enemy-val
@@ -2726,16 +3514,20 @@
 (define DEFAULT-MOTHMAN-PROD-DIRS
   '("/tmp/prod_replays_dec04"
     "/tmp/prod_replays_dec05"
-    "/tmp/prod_replays_w29"))
+    "/tmp/prod_replays_w29"
+    "/tmp/prod_replays_w30"
+    "/tmp/prod_replays_w31"))
 
-(define REDESIGNED-COHORT-SUBDIRS
-  '("w25_v2_by_bot" "w25_vc_by_bot"
-    "w26_v2_by_bot" "w26_vc_by_bot"
-    "w27_v2_by_bot" "w27_vc_by_bot"
-    "w28_v2_by_bot" "w28_vc_by_bot"
-    "w28_tail_v2_by_bot" "w28_tail_vc_by_bot"
-    "w29_v2_by_bot" "w29_vc_by_bot"
-    "v1_w28_tail_by_bot" "v1_w29_by_bot"))
+(define LEGACY-PRE-W285-V1-COHORT-SET
+  (hash "v1_full_by_bot" #t
+        "v1_pre_by_bot" #t
+        "v1_post_by_bot" #t
+        "v1_w27_by_bot" #t
+        "v1_w28_by_bot" #t))
+
+(define (canonical-replay-match-key rbase)
+  (define m (regexp-match #rx"^([0-9]+)_" rbase))
+  (if m (string-append "match:" (cadr m)) rbase))
 
 (define (discover-mothman-redesigned-replay-pairs prod-dir-or-dirs)
   (define roots
@@ -2745,25 +3537,47 @@
       [else DEFAULT-MOTHMAN-PROD-DIRS]))
   (define seen-keys (make-hash))
   (define pairs '())
+  (define (try-add-pair! bname rf)
+    (define rbase (path->string (file-name-from-path rf)))
+    (define dedup-key (cons bname (canonical-replay-match-key rbase)))
+    (unless (hash-has-key? seen-keys dedup-key)
+      (hash-set! seen-keys dedup-key #t)
+      (set! pairs (cons (cons bname rf) pairs))))
+
   (for ([root-dir (in-list roots)]
         #:when (directory-exists? root-dir))
     (define staged-dir (build-path root-dir "staged"))
     (when (directory-exists? staged-dir)
-      (for ([cname (in-list REDESIGNED-COHORT-SUBDIRS)])
-        (define cohort-dir (build-path staged-dir cname))
-        (when (directory-exists? cohort-dir)
-          (for ([bot-dir (in-list (sort (directory-list cohort-dir #:build? #t)
+      (for ([cohort-path (in-list (sort (directory-list staged-dir #:build? #t)
+                                        (lambda (a b) (string<? (path->string a) (path->string b)))))]
+            #:when (directory-exists? cohort-path))
+        (define cname (path->string (file-name-from-path cohort-path)))
+        (when (and (string-suffix? cname "_by_bot")
+                   (not (string-suffix? cname "_ext_by_bot"))
+                   (not (hash-has-key? LEGACY-PRE-W285-V1-COHORT-SET cname)))
+          (for ([bot-dir (in-list (sort (directory-list cohort-path #:build? #t)
                                         (lambda (a b) (string<? (path->string a) (path->string b)))))]
                 #:when (directory-exists? bot-dir))
             (define bname (path->string (file-name-from-path bot-dir)))
             (for ([rf (in-list (sort (directory-list bot-dir #:build? #t)
                                      (lambda (a b) (string<? (path->string a) (path->string b)))))]
                   #:when (string-suffix? (path->string rf) ".SC2Replay"))
-              (define rbase (path->string (file-name-from-path rf)))
-              (define dedup-key (cons bname rbase))
-              (unless (hash-has-key? seen-keys dedup-key)
-                (hash-set! seen-keys dedup-key #t)
-                (set! pairs (cons (cons bname rf) pairs)))))))))
+              (try-add-pair! bname rf))))))
+
+    ;; Also scan `raw/*.SC2Replay` for redesigned `Mothman-*2` / `Mothman-*C` participations
+    (define raw-dir (build-path root-dir "raw"))
+    (when (directory-exists? raw-dir)
+      (for ([rf (in-list (sort (directory-list raw-dir #:build? #t)
+                               (lambda (a b) (string<? (path->string a) (path->string b)))))]
+            #:when (string-suffix? (path->string rf) ".SC2Replay"))
+        (define rbase (path->string (file-name-from-path rf)))
+        (define m (regexp-match #rx"^([0-9]+)_(.+)_vs_(.+)\\.SC2Replay$" rbase))
+        (when m
+          (for ([bname (in-list (list (caddr m) (cadddr m)))])
+            (when (and (string-prefix? bname "Mothman-")
+                       (or (string-suffix? bname "2")
+                           (string-suffix? bname "C")))
+              (try-add-pair! bname rf)))))))
   (reverse pairs))
 
 (define (extract-mothman-arena-rl-windows prod-dir-or-dirs specs-ht [shared-iql #f]
@@ -3182,7 +3996,7 @@
       [(fl< raw-par-ratio 0.78)
        (fl- (fl* 0.35 p-hold) (fl* 0.65 (fl+ p-push mp-fr)))]
       ;; Decisive lead / maxed siege-breaker / passive cap-air contest: push + sweep beats passive hold
-      [(or (fl>= raw-par-ratio 1.35)
+      [(or (and (fl>= (fl/ (fl+ a-val 200.0) (fl+ bel-ev 200.0)) 1.45) (fl<= home-ev 50.0))
            (and (fl>= (+ w-cur (/ a-val 75.0)) 162.0) (fl>= raw-par-ratio 0.92))
            (and (fl>= en-air-sh 0.45) (fl<= home-ev 50.0) (fl>= raw-par-ratio 0.85)))
        (fl- (fl* 0.42 (fl+ (fl* 0.60 p-push) (fl* 0.40 mp-fr)))
@@ -3311,6 +4125,7 @@
   (define op0   (flvector-ref z 5))
   (define pu0   (flvector-ref z 6))
   (define bd0   (flvector-ref z 7))
+  (define madd0 (flvector-ref z 8))
   (define ch0   (flvector-ref z 9))
   (define t20   (flvector-ref z 10))
   (define t30   (flvector-ref z 11))
@@ -3331,23 +4146,28 @@
   (define ip    (flvector-ref z 27))
 
   (define w-max (cond [(fl> iz 0.5) 76.0] [(fl> ip 0.5) 70.0] [else 66.0]))
-  (define w-cur (flmax 10.0 (fl* cap0 w-max)))
-  (define b-cur (flmax 1.0 (flmin 5.0 (fl/ w-cur (flmax 12.0 (fl* 19.0 (flmax 0.45 sat0)))))))
-  (define g-cnt (flmax 1.0 (fl* 1.65 b-cur)))
-  (define m-rate0 (flmax 3.0 (fl* 0.94 (flmin w-cur (fl* 16.0 b-cur)))))
-  (define g-rate0 (flmax 0.8 (fl* 0.87 (flmin (flmax 0.0 (fl- w-cur 10.0)) (fl* 3.0 g-cnt)))))
-  (define m-cur (fl* (fl* 20.0 m-rate0) (flmin 2.4 (fl/ mb0 (flmax 0.14 (fl- 1.05 mb0))))))
-  (define g-cur (fl* (fl* 20.0 g-rate0) (flmin 2.4 (fl/ gb0 (flmax 0.14 (fl- 1.05 gb0))))))
-  (define prim-f (flmax 1.5 (fl* 2.2 (fl* b-cur (fl+ 0.35 dr0)))))
-  (define tech-f (flmax 0.5 (fl* 1.6 (fl* (fl+ t20 t30) (fl+ 0.30 dr0)))))
-  (define a-val (flmax 150.0 (fl* 9000.0 acap0)))
-  (define par0 (flexp (flclamp (fl* 1.35 bp0) -2.4 2.4)))
-  (define bel-ev (flmax 100.0 (fl- (fl/ (fl+ a-val 200.0) par0) 200.0)))
-  (define en-bases (flclamp (fl- b-cur (fl* 2.5 bd0)) 1.0 5.5))
+  (define w-cur (flmax 8.0 (fl* cap0 w-max)))
+  (define ideal-0 (flmax 16.0 (fl/ w-cur (flmax 0.25 sat0))))
+  (define b-cur (flclamp (fl/ ideal-0 20.0) 1.0 6.0))
+  (define g-cnt (flmax 0.0 (flmin (fl* 2.0 b-cur) (fl/ (flmax 0.0 (fl- ideal-0 (fl* 16.0 b-cur))) 3.0))))
+  (define m-rate0 (flmax 4.0 (fl* 0.94 (flmin w-cur (fl* 16.0 b-cur)))))
+  (define g-rate0 (flmax 1.0 (fl* 0.87 (flmin (flmax 0.0 (fl- w-cur 10.0)) (flmax 1.5 (fl* 3.0 g-cnt))))))
+  (define m-cur (fl* (fl* 20.0 m-rate0) (fl/ mb0 (flmax 0.15 (fl- 1.05 (fl* 0.55 mb0))))))
+  (define g-cur (fl* (fl* 20.0 g-rate0) (fl/ gb0 (flmax 0.15 (fl- 1.05 (fl* 0.55 gb0))))))
+  (define tot-drain0 (fl* (fl+ m-rate0 g-rate0) (fl/ dr0 (flmax 0.20 (fl- 1.05 (fl* 0.55 dr0))))))
+  (define prim-f (flmax 1.0 (fl/ (fl* 0.62 tot-drain0) 5.0)))
+  (define tech-f (flmax (if (fl> t20 0.5) 1.0 0.2) (fl/ (fl* 0.38 tot-drain0) 6.0)))
+  (define a-val (flmax 100.0 (fl* 9000.0 acap0)))
+  (define par0 (flexp (flclamp (fl* 1.45 bp0) -2.4 2.4)))
+  (define bel-ev (flmax 0.0 (fl- (fl/ (fl+ a-val 200.0) par0) 200.0)))
+  (define en-bases (flmax 1.0 (fl- b-cur (fl* 2.5 bd0))))
   (define upg-diff (fl* 2.0 ud0))
-  (define aa-cov 0.50)
+  (define aa-cov (flclamp (fl- 0.50 aad0) 0.0 1.0))
+  (define home-ev (if (fl> ht0 0.05) (fl* ht0 (fl+ 250.0 (fl* 1.15 a-val))) 0.0))
+  (define mid-ev  (if (fl> mt0 0.05) (fl* mt0 (fl+ 300.0 (fl* 0.95 a-val))) 0.0))
   (define splash-tech 0.0)
   (define wasted-m 0.0)
+  (define home-wk-lost 0.0)
 
   (define a0 (flvector-ref a 0))
   (define a1 (flvector-ref a 1))
@@ -3359,6 +4179,9 @@
   (define a7 (flvector-ref a 7))
   (define a8 (flvector-ref a 8))
   (define a9 (flvector-ref a 9))
+  (define ps-vec (goal-posture-simplex a))
+  (define p-hold (flvector-ref ps-vec 1))
+  (define larva-wk-frac (if (fl> iz 0.5) (goal-larva-worker-fraction a) 1.0))
 
   (define pend-exp 0.0)
   (define pend-prim 0.0)
@@ -3367,14 +4190,31 @@
   (define def-sev (flclamp (fl+ (fl* 1.65 (flmax 0.0 (fl- (fl- 0.0 bp0) 0.12))) (fl* 0.55 mt0)) 0.0 1.0))
   (define w-def-cap (fl* w-max (flclamp (fl- 0.98 (fl* 0.62 def-sev)) 0.34 0.98)))
 
-  (for ([_st (in-range 12)])
+  (for ([st-i (in-range 12)])
     (define m-rate (flmax 2.0 (fl* 0.94 (flmin w-cur (fl* 16.0 b-cur)))))
     (define g-rate (flmax 0.5 (fl* 0.87 (flmin (flmax 0.0 (fl- w-cur 10.0)) (fl* 3.0 g-cnt)))))
     (define gdr (fl/ (fl* 3.8 tech-f) g-rate))
     (define mdr (fl/ (fl+ (fl* 5.0 prim-f) (fl* 5.5 tech-f)) m-rate))
     (set! m-cur (fl+ m-cur (fl* 5.0 m-rate)))
     (set! g-cur (fl+ g-cur (fl* 5.0 g-rate)))
-    (set! bel-ev (fl+ bel-ev (fl* 5.0 (if (fl< bel-ev 120.0) 0.0 (fl* 9.5 en-bases)))))
+    (set! bel-ev (fl+ bel-ev (fl* 5.0 (if (fl< bel-ev 120.0) 0.0 (if (fl> ch0 0.50) 14.0 (fl* 9.5 en-bases))))))
+
+    ;; Active home/midmap threat attrition when army + hold are under-allocated or marching away
+    (when (fl> home-ev 40.0)
+      (define home-guard (fl* a-val (fl* (fl+ 0.35 (fl* 0.65 a5))
+                                         (fl* (fl+ 0.30 (fl* 0.70 p-hold))
+                                              (fl- 1.0 (fl* 0.65 (flmax a6 a9)))))))
+      (when (fl< home-guard home-ev)
+        (define kl (flmin (fl* 0.35 w-cur) (fl/ (fl- home-ev home-guard) 160.0)))
+        (set! w-cur (flmax 4.0 (fl- w-cur kl)))
+        (set! home-wk-lost (fl+ home-wk-lost kl)))
+      (set! home-ev (flmax 0.0 (fl- home-ev (fl* 0.30 home-guard)))))
+    (when (and (fl> mid-ev 80.0) (<= st-i 6))
+      (define mid-guard (fl* a-val (fl+ 0.45 (fl* 0.55 a5))))
+      (when (fl< mid-guard (fl* 0.85 mid-ev))
+        (define leak (fl/ (fl- (fl* 0.85 mid-ev) mid-guard) 260.0))
+        (set! w-cur (flmax 6.0 (fl- w-cur leak)))
+        (set! home-wk-lost (fl+ home-wk-lost leak))))
 
     (define fs (goal-flow-simplex a #:gas-drain-ratio gdr #:min-drain-ratio mdr))
     (define hsum (flmax 1e-6 (fl+ a0 (fl+ a1 (fl+ a2 (fl+ a3 (fl+ a4 a5)))))))
@@ -3386,8 +4226,8 @@
     (define s-arm  (fl+ (fl* 0.40 (flvector-ref fs 2)) (fl* 0.60 (fl/ a5 hsum))))
 
     ;; Overbuild spam under gas/mineral saturation wastes resources
-    (when (and (fl> (flmax a2 a4) 0.55) (or (and (fl> gdr 1.10) (fl< g-cur 90.0)) (and (fl> mdr 1.05) (fl< m-cur 340.0))))
-      (define lock-w (flmin (fl* 0.45 m-cur) (fl* 85.0 (flmax a2 a4))))
+    (when (and (fl> a4 0.30) (fl> mdr 0.95) (fl< m-cur 360.0) (fl< madd0 0.10))
+      (define lock-w (flmin (fl* 0.45 m-cur) (fl* 95.0 (fl* a4 (fl- mdr 0.85)))))
       (set! m-cur (flmax 0.0 (fl- m-cur lock-w)))
       (set! wasted-m (fl+ wasted-m lock-w)))
 
@@ -3406,7 +4246,7 @@
 
     ;; Workers (penalize oversaturating existing patches or droning past timing ceiling!)
     (define wk-step
-      (if (fl> iz 0.5) (fl* 2.2 (fl* b-cur (goal-larva-worker-fraction a))) (fl* 1.0 (fl* b-cur a0))))
+      (if (fl> iz 0.5) (fl* 2.2 (fl* b-cur larva-wk-frac)) (fl* 1.0 (fl* b-cur a0))))
     (define wk-add (flmax 0.0 (flmin wk-step (fl/ (fl* m-cur (fl* 0.68 s-wk)) 50.0))))
     (define patch-cap (fl+ (fl* 16.0 b-cur) (fl+ (fl* 3.0 g-cnt) 2.0)))
     (set! m-cur (flmax 0.0 (fl- m-cur (fl* 50.0 wk-add))))
@@ -3425,13 +4265,13 @@
       (set! tech-f (fl+ tech-f 0.65))
       (set! aa-cov (flmin 1.0 (fl+ aa-cov 0.34))))
 
-    ;; Upgrades (gated by a3 >= 0.22)
+    ;; Upgrades (gated by a3 >= 0.22 and scaled by active tech tier!)
     (set! pend-upg (fl+ pend-upg (fl* (flmin m-cur (fl* 1.4 g-cur)) (fl* 0.75 s-upg))))
     (when (and (fl>= pend-upg 135.0) (fl>= m-cur 110.0) (fl>= g-cur 110.0))
       (set! m-cur (fl- m-cur 110.0))
       (set! g-cur (fl- g-cur 110.0))
       (set! pend-upg 0.0)
-      (set! upg-diff (fl+ upg-diff 0.75)))
+      (set! upg-diff (fl+ upg-diff (fl* 0.85 (fl+ 0.35 (fl+ (fl* 0.45 t20) (fl* 0.30 t30)))))))
 
     ;; Primary infra (gated by a4 >= 0.22)
     (set! pend-prim (fl+ pend-prim (fl* m-cur (fl* 0.65 s-inf))))
@@ -3440,8 +4280,9 @@
       (set! pend-prim 0.0)
       (set! prim-f (fl+ prim-f 0.90)))
 
-    ;; Army bounded by active facility slots! (Sparse 0.06 infra/tech caps slot throughput & hoards bank!)
-    (define slot-cap (fl* 5.0 (fl+ (fl* 5.8 prim-f) (fl* 7.0 tech-f))))
+    ;; Army bounded by active facility slots AND Zerg shared-Larva conservation!
+    (define zerg-army-gate (if (fl> iz 0.5) (fl- 1.0 (fl* 0.82 larva-wk-frac)) 1.0))
+    (define slot-cap (fl* 5.0 (fl* zerg-army-gate (fl+ (fl* 5.8 prim-f) (fl* 7.0 tech-f)))))
     (define want-a (fl* (fl+ m-cur (fl* 1.4 g-cur)) (flmin 1.0 (fl* 1.65 s-arm))))
     (define act-a (flmin slot-cap want-a))
     (define mu (flmin m-cur (fl* 0.68 act-a)))
@@ -3451,28 +4292,66 @@
     (set! a-val (fl+ a-val (fl+ mu (fl* 1.4 gu)))))
 
   (define aa-gap (flmax 0.0 (fl- aad0 (fl- aa-cov 0.50))))
+  (define splash-mult (fl* (if (fl< bp0 -0.20) 0.58 0.20) (fltanh-s splash-tech)))
   (define eff-a
     (fl* a-val
-         (fl* (fl+ 1.0 (fl+ (fl* 0.20 (fltanh-s splash-tech))
-                            (fl* 0.11 (flclamp upg-diff -3.0 3.0))))
-              (flmax 0.45 (fl- 1.0 (fl* 0.35 aa-gap))))))
+         (fl* (fl+ 1.0 (fl+ splash-mult
+                            (fl+ (fl* 0.12 (flclamp upg-diff -3.0 3.0))
+                                 (fl* 0.12 spk0))))
+              (flmax 0.38 (fl- 1.0 (fl* 0.50 aa-gap))))))
   (define end-par (fl/ (fl+ eff-a 180.0) (fl+ bel-ev 180.0)))
   (define end-lp (flclamp (fltanh-s (fllog end-par)) -1.0 1.0))
 
   (define tac-sc
     (cond
       [(and (fl>= ps0 0.24) (fl< sa0 -0.10))
-       (fl- (fl* 0.65 (flmax a7 a8)) (fl* 1.35 (fl+ a6 a9)))]
-      [(or (fl< bp0 -0.20) (fl< sa0 -0.18))
-       (fl- (fl* 0.58 (flmax a7 (fl* 0.75 a8))) (fl* 0.95 (fl+ a6 a9)))]
-      [(and (fl>= aad0 0.35) (fl>= mb0 0.40) (fl< ht0 0.20))
-       (fl- (fl* 0.55 (fl+ (flmax a6 a9) (fl* 0.50 a2))) (fl* 0.72 a7))]
-      [(or (and (fl>= bp0 0.45) (fl>= acap0 0.50) (fl< ht0 0.20))
+       (define ret-need (flclamp (fl+ 0.45 (fl* 0.80 ps0)) 0.50 0.98))
+       (define hold-ok (if (fl> ps0 0.42) 0.25 0.82))
+       (fl- (fl+ (fl* 0.62 (fl* ret-need a8))
+                 (fl* 0.24 (fl- 1.0 (abs (fl- a7 hold-ok)))))
+            (fl* 1.45 (fl+ a6 a9)))]
+      [(or (fl< bp0 -0.24) (fl< sa0 -0.20))
+       (define ret-t (if (fl< vp0 -0.25) 0.72 0.28))
+       (fl- (fl+ (fl* 0.55 a7)
+                 (fl* 0.25 (fl- 1.0 (abs (fl- a8 ret-t)))))
+            (fl* 0.90 (fl+ a6 a9)))]
+      [(and (fl>= bp0 0.48) (fl>= acap0 0.52) (fl< ht0 0.20))
+       (fl- (fl+ (fl* 0.55 a6) (fl* 0.50 a9))
+            (fl* 0.75 (fl+ a7 a8)))]
+      [(and (fl>= aad0 0.28) (fl< ht0 0.20) (fl>= bp0 -0.18) (fl>= acap0 0.34)
+            (or (fl>= mb0 0.35) (fl>= gb0 0.30)))
+       (fl- (fl+ (fl* 0.45 a6) (fl+ (fl* 0.55 a9) (fl+ (fl* 0.28 a2) (fl* 0.26 a1))))
+            (fl+ (fl* 0.75 a7) (fl* 0.50 a8)))]
+      [(or (and (fl>= ch0 0.60) (fl>= bp0 0.05))
+           (and (fl>= acap0 0.74) (fl>= bp0 -0.06) (fl< ht0 0.20))
            (and (fl>= t20 0.5) (fl>= acap0 0.36) (fl< ht0 0.20) (fl< ps0 0.20)
-                (or (fl>= bp0 0.08) (and (fl<= bd0 -0.35) (fl>= bp0 -0.06)))))
-       (fl- (fl* 0.62 (fl+ a6 (fl* 0.55 a9))) (fl* 0.72 (fl+ a7 a8)))]
+                (or (fl>= bp0 0.075) (and (fl<= bd0 -0.35) (fl>= bp0 -0.06)))))
+       (define swp-tgt (flclamp (fl+ 0.32 (fl+ (fl* 0.48 acap0) (fl* 0.18 stl0))) 0.25 0.94))
+       (fl- (fl+ (fl* 0.62 a6)
+                 (fl* 0.32 (fl- 1.0 (abs (fl- a9 swp-tgt)))))
+            (fl+ (fl* 0.68 a7) (fl* 0.55 a8)))]
       [else
-       (fl- 0.20 (fl* 0.25 (abs (fl- a7 (flclamp (fl- 0.72 (fl* 0.45 (flmax 0.0 bp0))) 0.15 0.88)))))]))
+       (define p-tgt
+         (flclamp (fl+ 0.16 (fl+ (fl* 0.28 spk0)
+                                 (fl+ (fl* 0.42 (flmax 0.0 bp0))
+                                      (fl* 0.35 (flmax 0.0 sa0)))))
+                  0.05 0.82))
+       (define h-tgt
+         (flclamp (fl- (fl+ 0.74 (fl* 0.20 ht0))
+                       (fl+ (fl* 0.28 spk0) (fl* 0.35 (flmax 0.0 sa0))))
+                  0.18 0.90))
+       (define r-tgt
+         (flclamp (fl+ 0.08 (fl+ (fl* 0.45 ps0) (fl* 0.35 (flmax 0.0 (fl- 0.0 sa0)))))
+                  0.04 0.85))
+       (define s-tgt
+         (flclamp (fl* (fl- 1.0 ht0)
+                       (fl+ 0.14 (fl+ (fl* 0.30 acap0) (fl* 0.28 stl0))))
+                  0.03 0.82))
+       (fl- 0.35
+            (fl* 0.45 (fl+ (abs (fl- a6 p-tgt))
+                           (fl+ (abs (fl- a7 h-tgt))
+                                (fl+ (abs (fl- a8 r-tgt))
+                                     (abs (fl- a9 s-tgt)))))))]))
 
   (define end-cap (flclamp (fl/ w-cur w-max) 0.0 1.2))
   (define end-sat (flclamp (fl/ w-cur (flmax 16.0 (fl+ (fl* 16.0 b-cur) (fl* 3.0 g-cnt)))) 0.0 1.5))
@@ -3484,7 +4363,7 @@
   (define z-term
     (flvector end-sat end-cap end-mb end-gb dr0 op0 pu0 end-bd (flvector-ref z 8) (fl* 0.5 ch0)
               t20 t30 end-ud (flclamp aa-gap -1.0 1.0) end-acap end-lp end-lp
-              ht0 mt0 end-lp ss0 ps0 spk0 stl0 (flvector-ref z 24) iz it ip))
+              (flclamp (fl/ home-ev 1500.0) 0.0 1.0) mt0 end-lp ss0 ps0 spk0 stl0 (flvector-ref z 24) iz it ip))
   (define phi-t
     (if phi-mdl (evaluate-potential-model phi-mdl z-term) (evaluate-pro-state-potential z-term)))
   (define bank-hoard-pen
@@ -3492,6 +4371,14 @@
         (fl+ (fl* 0.42 (flmax 0.0 (fl- end-mb 0.46)))
              (fl* 0.34 (flmax 0.0 (fl- end-gb 0.50))))
         0.0))
+  (define larva-econ-term
+    (cond
+      [(and (fl> iz 0.5) (fl< sat0 0.85) (fl< cap0 0.72) (fl> bp0 -0.22)
+            (fl< ht0 0.12) (fl< mt0 0.18) (fl< ch0 0.25))
+       (fl* 0.34 larva-wk-frac)]
+      [(and (fl> iz 0.5) (fl< sat0 0.85) (fl< ht0 0.15) (fl>= mt0 0.30) (fl<= mt0 0.58))
+       (fl- 0.18 (fl* 0.80 (abs (fl- larva-wk-frac 0.45))))]
+      [else 0.0]))
   (define surv-econ-gate (flclamp (fl+ 0.62 (fl* 0.65 end-lp)) 0.12 1.0))
   (define econ-gain
     (fl* surv-econ-gate
@@ -3501,8 +4388,11 @@
     (flclamp (fl+ (fl* 0.42 end-lp)
                   (fl+ (fl* 0.26 phi-t)
                        (fl+ econ-gain
-                            (fl- (fl* 0.42 tac-sc)
-                                 (fl+ bank-hoard-pen (fl* 0.00085 wasted-m))))))
+                            (fl+ larva-econ-term
+                                 (fl- (fl* 0.42 tac-sc)
+                                      (fl+ bank-hoard-pen
+                                           (fl+ (fl* 0.032 home-wk-lost)
+                                                (fl* 0.00085 wasted-m))))))))
              -1.35 1.35))
   (values ret z-term))
 
@@ -3511,40 +4401,56 @@
                                                       #:total-real-windows [total-real-windows #f]
                                                       #:phi-model [phi-model #f])
   (define basis-acts
-    (list (flvector 0.50 0.66 0.76 0.72 0.54 0.86 0.24 0.58 0.08 0.30)
+    (list (flvector 0.56 0.62 0.74 0.68 0.42 0.72 0.36 0.56 0.18 0.30)
           (flvector 0.06 0.05 0.90 0.72 0.24 0.96 0.04 0.86 0.34 0.04)
           (flvector 0.46 0.44 0.64 0.64 0.36 0.85 0.02 0.28 0.92 0.02)
-          (flvector 0.46 0.78 0.88 0.76 0.72 0.86 0.84 0.12 0.03 0.78)))
+          (flvector 0.46 0.78 0.88 0.76 0.72 0.86 0.84 0.12 0.03 0.78)
+          (flvector 0.74 0.62 0.72 0.82 0.48 0.54 0.42 0.58 0.28 0.42)
+          (flvector 0.86 0.72 0.74 0.88 0.56 0.42 0.48 0.50 0.28 0.50)))
   (define out '())
   (for ([sc (in-list flow-scens)] [sidx (in-naturals 1)])
-    (for ([ac (in-list basis-acts)])
-      (define res (simulate-closed-loop-flow-rollout sc #f #:override-acts ac #:phi-model phi-model))
+    (define sc-res-list
+      (for/list ([ac (in-list basis-acts)])
+        (cons ac (simulate-closed-loop-flow-rollout sc #f #:override-acts ac #:phi-model phi-model))))
+    (define sc-mean-r
+      (/ (for/sum ([pr (in-list sc-res-list)]) (hash-ref (cdr pr) 'total_return))
+         (exact->inexact (max 1 (length sc-res-list)))))
+    (for ([pr (in-list sc-res-list)])
+      (define ac (car pr))
+      (define res (cdr pr))
       (define z0 (goal-features->flvector (hash-ref res 'initial_gf)))
       (define zt (goal-features->flvector (hash-ref res 'terminal_gf)))
-      (define r-step (* 0.34 (hash-ref res 'total_return)))
+      (define r-step (flclamp (* 0.65 (- (hash-ref res 'total_return) sc-mean-r)) -1.50 1.50))
       (set! out
             (cons (rl-trajectory-window
                    (- -50000 sidx) 'closed-loop-cal (flow-rollout-scenario-race-sym sc)
                    (flow-rollout-scenario-enemy-race-sym sc) "TvT" 'macro-3base
-                   300.0 (if (>= r-step 0.0) 1.0 -1.0) z0 ac zt #f ac r-step r-step r-step
+                   300.0 (if (>= r-step 0.0) 1.0 -1.0) z0 ac zt #t ac r-step r-step r-step
                    0.0 0.0 0.0 1.0 r-step 0.55 0.0 0.0 0.0 0.0 0.0)
                   out))))
 
-  ;; Proportional replay-state closed-loop calibration (~320 strided states x 5 actions = ~1,600 transitions)
-  (define stride (max 32 (quotient (max 1 (length replay-windows)) 320)))
+  ;; Behavior-anchored counterfactual closed-loop calibration (~750 strided states x 6 basis actions):
+  ;; Preserves exact replay Bellman level `rw.r_shaped + gamma * V(z_next)` at `a_beh` while teaching
+  ;; `Q_{1,2}(z, a)` the exact 60s closed-loop differential `0.68 * (R_sim(z, a) - R_sim(z, a_beh))`!
+  (define stride (max 14 (quotient (max 1 (length replay-windows)) 750)))
   (for ([rw (in-list replay-windows)] [ridx (in-naturals 0)]
         #:when (= (modulo ridx stride) 0))
     (define z (rl-trajectory-window-x rw))
-    (define rsym (rl-trajectory-window-race-sym rw))
     (define abeh (rl-trajectory-window-y-beh rw))
-    (for ([ac (in-list (cons abeh basis-acts))])
-      (define-values (r zt) (simulate-state-vector-60s-rollout z ac phi-model))
-      (define r-step (* 0.32 r))
+    (define-values (r-beh _zt-beh) (simulate-state-vector-60s-rollout z abeh phi-model))
+    (for ([ac (in-list basis-acts)])
+      (define-values (r-ac _zt-ac) (simulate-state-vector-60s-rollout z ac phi-model))
+      (define dr (* 0.68 (- r-ac r-beh)))
+      (define r-st-cal (flclamp (+ (rl-trajectory-window-r-step rw) dr) -1.50 1.50))
+      (define r-sh-cal (flclamp (+ (rl-trajectory-window-r-shaped rw) dr) -1.50 1.50))
       (set! out
-            (cons (rl-trajectory-window
-                   (- -60000 ridx) 'closed-loop-cal rsym 'Terran "TvT" 'macro-3base
-                   300.0 (if (>= r-step 0.0) 1.0 -1.0) z ac zt #f ac r-step r-step r-step
-                   0.0 0.0 0.0 1.0 r-step 0.55 0.0 0.0 0.0 0.0 0.0)
+            (cons (struct-copy rl-trajectory-window rw
+                               [replay-id (- -60000 ridx)]
+                               [source-sym 'closed-loop-cal]
+                               [y-beh ac]
+                               [y-rl ac]
+                               [r-step r-st-cal]
+                               [r-shaped r-sh-cal])
                   out))))
   out)
 
@@ -4097,6 +5003,7 @@
           'trained_w28_rl_policy mm-ope-trained
           'trained_w29_situational_rl_policy mm-ope-trained
           'trained_w30_iql_simplex_rl_policy mm-ope-trained
+          'trained_w31_owm_iql_rl_policy mm-ope-trained
           'delta_j_iql_trained_vs_prior (round-n delta-j-iql-vs-prior 5)
           'delta_j_iql_trained_vs_behavior (hash-ref mm-ope-trained 'delta_j_iql_vs_behavior 0.0)
           'delta_j_rl_trained_vs_prior (round-n delta-j-dr-vs-prior 5)
@@ -4107,8 +5014,8 @@
 
   (define elapsed-ms (- (current-inexact-monotonic-milliseconds) t0))
   (hash
-   'schema_version 3
-   'pipeline "wave30_causal_vision_iq_learn_potential_twin_critic_iql_closed_loop_grpo"
+   'schema_version 4
+   'pipeline "wave31_morph_clean_owm_state_net_iq_learn_potential_twin_critic_iql_closed_loop_grpo"
    'elapsed_ms (round-n elapsed-ms 1)
    'hyperparameters
    (hash 'discount_gamma RL-GAMMA
@@ -4156,6 +5063,7 @@
          'trained_w28_rl (round-n composite-trained 2)
          'trained_w29_situational_rl (round-n composite-trained 2)
          'trained_w30_iql_simplex_rl (round-n composite-trained 2)
+         'trained_w31_owm_iql_rl (round-n composite-trained 2)
          'delta_improvement (round-n (- composite-trained composite-prior) 2)
          'by_benchmark_trained_100
          (hash 'pro_curve_awr (round-n pro-score-trained 2)
@@ -4238,7 +5146,7 @@
   (define t115-p (hash-ref b4 'fast_core_115_prior))
   (define t115-t (hash-ref b4 'fast_core_115_trained))
 
-  (printf "=== Wave 30 Causal-Vision + IQ-Learn Potential + Twin-Critic IQL Scorer (~ams) ===\n"
+  (printf "=== Wave 31 Morph-Clean + OWM-State-Net + IQ-Learn Potential + Twin-Critic IQL Scorer (~ams) ===\n"
           (hash-ref rep 'elapsed_ms))
   (printf "  [0] IQ-Learn Potential & Twin-Critic IQL (~a transitions, tau=~a): Q1_mse=~a Q2_mse=~a V_loss=~a | Phi(util vs bloat)=+~a\n"
           (hash-ref iql-m 'total_transitions_fitted)

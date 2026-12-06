@@ -5989,13 +5989,18 @@
                                          (<= (dist2 ux uy (uh-x nx) (uh-y nx)) 34.0)))]
                                  [proactive-unwarded-site : (Option (Pairof Float Float))
                                   (and proactive-home-macro?
-                                       (let* ([third-site : (Listof (Pairof Float Float))
-                                               (if (>= (length own-ready-nexuses) 3)
+                                       (let* ([near-nexuses : (Listof Any)
+                                               (for/list : (Listof Any) ([nx (in-list own-ready-nexuses)]
+                                                                         #:when (<= (dist2 ux uy (uh-x nx) (uh-y nx)) 36.0)) ; physics: <= 36.0t local Nexus horizon avoids cross-map routing
+                                                 nx)]
+                                              [third-site : (Listof (Pairof Float Float))
+                                               (if (and (>= (length own-ready-nexuses) 3)
+                                                        (pair? near-nexuses))
                                                    (let* ([nx3
-                                                           (for/fold ([bn : Any (car own-ready-nexuses)]
+                                                           (for/fold ([bn : Any (car near-nexuses)]
                                                                       [bd : Float -1.0]
                                                                       #:result bn)
-                                                                     ([nx (in-list own-ready-nexuses)])
+                                                                     ([nx (in-list near-nexuses)])
                                                              (define d (dist2 home-x home-y (uh-x nx) (uh-y nx)))
                                                              (if (> d bd) (values nx d) (values bn bd)))]
                                                           [n3x (uh-x nx3)]
@@ -6171,11 +6176,28 @@
                [(null? rem) #f]
                [(<= (dist2 ux uy (uh-x (car rem)) (uh-y (car rem))) rech-approach-rng) (car rem)]
                [else (loop-nx (cdr rem))])))))
+  (: ht-merge-eligible? (-> Any Boolean))
+  (define (ht-merge-eligible? u)
+    (and (hash? u)
+         (eq? (uh-type u) 'high-templar)
+         (> (uh-tag u) 0)
+         (not (uh-hallucination? u))
+         (not (spellcaster-channel-protected? u))
+         (or (< (uh-energy u) 50.0) ; physics: < 50.0 energy cannot cast Psi Storm or Feedback
+             (and (not storm-ok?) ; physics: unresearched Psi Storm High Templar merges proactively outside <= 8.5t close gunfire
+                  (not (any-unit-within?
+                        all-enemies (uh-x u) (uh-y u) 8.5
+                        (lambda ([e : Any])
+                          (and (sc2-enemy-unit-targetable? e)
+                               (unit-combat-relevant? e)))))))
+         (not (and (>= (uh-energy u) 50.0) ; physics: >= 50.0 energy retains HT only if enemy Feedback caster is within 9.0t
+                   (any-unit-within? enemy-units (uh-x u) (uh-y u) 9.0
+                                     (lambda ([e : Any]) (> (ht-feedback-priority e) 0.0)))))))
   (define dry-hts : (Listof Any)
     (if (null? friendly-hts)
         '()
         (for/list ([u (in-list friendly-hts)]
-                   #:when (and (ht-dry-for-archon? u)
+                   #:when (and (ht-merge-eligible? u)
                                (not (memv (uh-tag u) used-tags))))
           u)))
   (define-values (recharge-dirs-rev mergeable-dry-hts)
@@ -6230,8 +6252,8 @@
                            [else
                             (define x1 (uh-x ht1))
                             (define y1 (uh-y ht1))
-                            ;; Find closest dry HT partner within 20.0 tiles
-                            (define-values (partner _best-d)
+                            ;; Find closest mergeable HT partner within 20.0 tiles
+                            (define-values (partner best-d)
                               (for/fold ([best : Any #f]
                                          [bd : Float 20.001])
                                         ([cand (in-list (cdr rem))])
@@ -6244,13 +6266,16 @@
                                           (values best bd))))))
                             (cond
                               [(and (hash? partner)
-                                    (let ([mx (* 0.5 (+ x1 (uh-x partner)))]
-                                          [my (* 0.5 (+ y1 (uh-y partner)))])
-                                      (not (any-unit-within?
-                                            all-enemies mx my 8.5
-                                            (lambda ([e : Any])
-                                              (and (sc2-enemy-unit-targetable? e)
-                                                   (unit-combat-relevant? e)))))))
+                                    (or (and (<= best-d 8.0) ; physics: <= 8.0t adjacent dry (< 50e) Templars merge in all postures
+                                             (< (uh-energy ht1) 50.0) ; physics: < 50.0 energy dry Templar
+                                             (< (uh-energy partner) 50.0)) ; physics: < 50.0 energy dry partner
+                                        (let ([mx (* 0.5 (+ x1 (uh-x partner)))]
+                                              [my (* 0.5 (+ y1 (uh-y partner)))])
+                                          (not (any-unit-within?
+                                                all-enemies mx my 8.5
+                                                (lambda ([e : Any])
+                                                  (and (sc2-enemy-unit-targetable? e)
+                                                       (unit-combat-relevant? e))))))))
                                (define t2 (uh-tag partner))
                                (define mx (* 0.5 (+ x1 (uh-x partner))))
                                (define my (* 0.5 (+ y1 (uh-y partner))))

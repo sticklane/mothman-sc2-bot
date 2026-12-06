@@ -104,9 +104,17 @@
            (hash-ref TRUE-SINGLETON-BLDG-SYMS (sc2-tech-node-id node) #f))))
 
 ;; Returns `(values parent-sym parent-count)` for morph targets, or `(values #f 0)` otherwise.
-(define (tech-node-morph-parent sym)
+(define (tech-node-morph-parent sym [units #f])
   (case sym
-    [(archon)             (values 'high-templar 2)] ; physics: 2 Templars merge into 1 Archon
+    [(archon)
+     (if (and (hash? units)
+              (> (count-equivalent-units units 'dark-templar)
+                 (count-equivalent-units units 'high-templar))
+              (>= (+ (count-equivalent-units units 'high-templar)
+                     (count-equivalent-units units 'dark-templar))
+                  2)) ; physics: 2 High or Dark Templars merge into 1 Archon
+         (values 'dark-templar 2)
+         (values 'high-templar 2))] ; physics: 2 Templars merge into 1 Archon
     [(ravager)            (values 'roach 1)]
     [(baneling)           (values 'zergling 1)]
     [(lurker)             (values 'hydralisk 1)]
@@ -223,12 +231,23 @@
       (> (count-equivalent-units units p) 0)
       (upgrade-satisfied? p researched-upgs)))
 
+(define (archon-templar-count units)
+  (+ (count-equivalent-units units 'high-templar)
+     (count-equivalent-units units 'dark-templar)))
+
+(define (archon-shrine-ready? ready-bldgs units researched-upgs)
+  (or (single-prereq-ready? 'templar-archive ready-bldgs units researched-upgs)
+      (single-prereq-ready? 'dark-shrine ready-bldgs units researched-upgs)))
+
 (define (tech-prereqs-ready? sym ready-bldgs units researched-upgs)
   (define node (lookup-sc2-tech-node sym))
   (cond
     [(not node) #t]
+    [(eq? sym 'archon)
+     (and (>= (archon-templar-count units) 2) ; physics: any 2 High/Dark Templars merge into 1 Archon
+          (archon-shrine-ready? ready-bldgs units researched-upgs))]
     [else
-     (define-values (mp mcnt) (tech-node-morph-parent sym))
+     (define-values (mp mcnt) (tech-node-morph-parent sym units))
      (define morph-ok?
        (cond
          [(not mp) #t]
@@ -257,16 +276,30 @@
        (define node (lookup-sc2-tech-node sym))
        (cond
          [(not node) (values #f '())]
+         [(and (eq? sym 'archon)
+               (>= (archon-templar-count units) 2)
+               (archon-shrine-ready? ready-bldgs units researched-upgs))
+          (values 'archon '())]
          [else
-          (define-values (mp mcnt) (tech-node-morph-parent sym))
+          (define use-dt-archon-path?
+            (and (eq? sym 'archon)
+                 (single-prereq-ready? 'dark-shrine ready-bldgs units researched-upgs)
+                 (= (count-equivalent-structures total-bldgs 'templar-archive) 0)))
+          (define-values (mp mcnt)
+            (if use-dt-archon-path?
+                (values 'dark-templar 2) ; physics: Dark Shrine path merges 2 Dark Templars
+                (tech-node-morph-parent sym units)))
           (define prereq-list
-            (if (and mp (not (memq mp (sc2-tech-node-prereqs node))))
-                (append (sc2-tech-node-prereqs node) (list mp))
-                (sc2-tech-node-prereqs node)))
+            (cond
+              [use-dt-archon-path? '(dark-shrine dark-templar)]
+              [(and mp (not (memq mp (sc2-tech-node-prereqs node))))
+               (append (sc2-tech-node-prereqs node) (list mp))]
+              [else
+               (sc2-tech-node-prereqs node)]))
           (let loop ([ps prereq-list] [missing '()])
             (cond
               [(null? ps)
-               ;; Check strict morph parent count (e.g. 2 HTs for Archon, or bare CC for OC)
+               ;; Check strict morph parent count (e.g. 2 Templars for Archon, or bare CC for OC)
                (cond
                  [(and mp (memq sym '(orbital-command planetary-fortress lair hive greater-spire)))
                   (define bare-ready (if (hash? ready-bldgs) (hash-ref ready-bldgs mp 0) 0))
@@ -275,6 +308,8 @@
                     [(>= bare-ready mcnt) (values sym (reverse missing))]
                     [(>= bare-total mcnt) (values #f (reverse (cons mp missing)))]
                     [else (values mp (reverse (cons mp missing)))])]
+                 [(and (eq? sym 'archon) (>= (archon-templar-count units) mcnt))
+                  (values sym (reverse missing))]
                  [(and mp (> mcnt (count-equivalent-units units mp)))
                   (define-values (act sub-chain) (walk mp (add1 depth)))
                   (values act (append (reverse missing) (if (pair? sub-chain) sub-chain (list mp))))]
