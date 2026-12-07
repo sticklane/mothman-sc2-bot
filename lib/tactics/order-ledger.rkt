@@ -523,13 +523,21 @@
   (hash-clear! step-issued)
 
   (define ally-units (hash-ref obs 'ally-units '()))
-  (define ally-bldgs (hash-ref obs 'ally-buildings '()))
+  (define ally-bldgs
+    (for/list ([b (in-list (hash-ref obs 'ally-buildings '()))]
+               #:when (and (hash? b)
+                           (not (memq (hash-ref b 'type #f)
+                                      '(creep-tumor-burrowed creep-tumor creep-tumor-queen)))))
+      b))
   (define alive-ids (make-hasheqv))
 
-  ;; 1. Ingest live SC2 engine orders from all allied units and structures (including multi-order Reactors)
-  (for ([u (in-list ally-units)] #:when (hash? u))
+  ;; 1. Ingest live SC2 engine orders from all allied non-tumor units and structures (including multi-order Reactors)
+  (for ([u (in-list ally-units)]
+        #:when (and (hash? u)
+                    (not (memq (hash-ref u 'type #f)
+                               '(creep-tumor-burrowed creep-tumor creep-tumor-queen)))))
     (ledger-process-ally-unit! alive-ids u-orders t-counts ally-bldgs frame u))
-  (for ([u (in-list ally-bldgs)] #:when (hash? u))
+  (for ([u (in-list ally-bldgs)])
     (ledger-process-ally-unit! alive-ids u-orders t-counts ally-bldgs frame u))
 
   ;; 1b. Ingest explicit en-route worker build orders from `(hash-ref obs 'in-progress-orders '())`

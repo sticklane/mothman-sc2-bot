@@ -49,15 +49,15 @@
 
 (define PROTOSS-FRONT-SYMS '(zealot archon))
 (define PROTOSS-MID-SYMS   '(stalker adept))
-(define PROTOSS-HEAVY-BACK-SYMS '(immortal colossus sentry high-templar))
+(define PROTOSS-HEAVY-BACK-SYMS '(immortal colossus sentry high-templar tempest carrier))
 (define PROTOSS-CORE-SYMS  '(zealot archon stalker adept immortal))
-(define PROTOSS-CASTER-SYMS '(high-templar sentry disruptor colossus))
+(define PROTOSS-CASTER-SYMS '(high-templar sentry disruptor colossus tempest carrier))
 (define FRIENDLY-MELEE-ENGAGE-SYMS '(zealot archon zergling ultralisk hellbat dark-templar baneling))
 
 (define TERRAN-FRONT-SYMS  '(marauder hellbat))
 (define TERRAN-MID-SYMS    '(marine))
 (define TERRAN-BIO-SYMS    '(marine marauder hellbat ghost reaper))
-(define TERRAN-CASTER-SYMS '(medivac raven ghost))
+(define TERRAN-CASTER-SYMS '(medivac raven ghost siege-tank liberator))
 
 (define ZERG-FRONT-SYMS         '(zergling baneling roach ultralisk))
 (define ZERG-DURABLE-FRONT-SYMS '(roach ultralisk baneling))
@@ -66,7 +66,7 @@
 (define ZERG-SURROUND-SYMS '(zergling))
 (define ZERG-MID-SYMS      '(hydralisk ravager))
 (define ZERG-CORE-SYMS     '(zergling baneling roach ravager hydralisk ultralisk))
-(define ZERG-CASTER-SYMS   '(infestor viper lurker lurker-mp))
+(define ZERG-CASTER-SYMS   '(infestor viper lurker lurker-mp brood-lord broodlord))
 (define ZERG-GROUND-HOLD-SYMS '(zergling baneling roach hydralisk ultralisk))
 (define ZERG-UPHILL-BREAKER-SYMS '(ravager viper brood-lord broodlord mutalisk corruptor swarm-host swarm-host-mp))
 
@@ -940,7 +940,7 @@
                   (combat-pos-ctx-p-front-cx pos-ctx)
                   (combat-pos-ctx-p-front-cy pos-ctx)
                   (combat-pos-ctx-p-front-proj pos-ctx)
-                  2.8 6.0 16.0)]
+                  2.8 6.0 18.0)] ; physics: 2.8t rear screen offset across 6.0..18.0t approach (covers 14t Tempest)
          [(memq sym TERRAN-MID-SYMS)
           (values (combat-pos-ctx-t-front-cnt pos-ctx)
                   (combat-pos-ctx-t-front-cx pos-ctx)
@@ -1101,14 +1101,14 @@
            (define tol
              (fl->safe (or max-ahead-tol
                            (cond
-                             [(eq? sym 'medivac) -2.5]
-                             [(memq sym '(raven high-templar disruptor infestor viper)) -0.5]
-                             [(eq? sym 'colossus) 0.0]
-                             [(memq sym '(sentry lurker lurker-mp)) 0.2]
+                             [(eq? sym 'medivac) -2.5] ; physics: -2.5t Medivac rear pocket behind Bio
+                             [(memq sym '(raven high-templar disruptor infestor viper)) -0.5] ; physics: -0.5t fragile caster leash
+                             [(memq sym '(colossus tempest carrier brood-lord broodlord)) -0.8] ; physics: -0.8t backline artillery/capital leash behind screen
+                             [(memq sym '(sentry lurker lurker-mp siege-tank liberator)) 0.2] ; physics: 0.2t mid-backline tolerance
                              [ghost-cloaked-emp-lead?
-                              (if (fl>= (fl->safe (hash-ref u 'energy 0.0) 0.0) 125.0) 3.5 3.0)]
-                             [else 1.0]))
-                       0.5))
+                              (if (fl>= (fl->safe (hash-ref u 'energy 0.0) 0.0) 125.0) 3.5 3.0)] ; physics: cloaked EMP Ghost lead
+                             [else 1.0])) ; physics: 1.0t default ahead tolerance
+                       0.5)) ; physics: 0.5t fallback tolerance
            (define eff-rdist
              (if (and (eq? sym 'viper) (>= lurk-cnt 2)) 2.5 rear-dist))
            (define rdist
@@ -1160,14 +1160,16 @@
                         (fl> d-enemy 6.5))])]
                [(eq? sym 'infestor)
                 (and (fl> caster-proj tol)
-                     (fl> d-enemy 6.5))]
-               [(eq? sym 'colossus)
+                     (fl> d-enemy 6.5))] ; physics: >6.5t Infestor approach leash
+               [(memq sym '(colossus tempest carrier brood-lord broodlord))
+                (fl> caster-proj tol)]
+               [(memq sym '(siege-tank liberator))
                 (and (fl> caster-proj tol)
-                     (fl> d-enemy 8.0))]
+                     (fl> d-enemy 7.0))] ; physics: >7.0t mobile Siege Tank / Liberator rear screen leash
                [(memq sym '(lurker lurker-mp))
                 (and (not burrowed?)
                      (fl> caster-proj tol)
-                     (fl> d-enemy 9.0))]
+                     (fl> d-enemy 9.0))] ; physics: >9.0t unburrowed Lurker approach leash
                [else #f]))
            (if needs-leash?
                (values lx ly)
@@ -2235,7 +2237,9 @@
 ;; =============================================================================
 
 (define COMMIT-CONCAVE-ELIGIBLE-SYMS
-  '(marine marauder siege-tank stalker roach hydralisk))
+  '(marine marauder siege-tank thor thor-ap
+    stalker adept immortal colossus archon tempest void-ray
+    roach ravager hydralisk corruptor))
 
 (define (partition-commit-concave-wings
          units scx scy ex ey fux fuy
@@ -2252,14 +2256,14 @@
         [else
          (define ux (rec-x u scx))
          (define uy (rec-y u scy))
-         (define rng (flmax 1.5 (fl->safe (unit-range-fn u) 5.0)))
+         (define rng (flmax 1.5 (fl->safe (unit-range-fn u) 5.0))) ; physics: >=1.5t weapon range floor
          (define d (dist2d-fl ux uy ex ey))
          (values (+ ec 1)
                  (fl+ rs rng)
                  (flmin md d)
                  (if (fl< d (fl- rng 0.5)) (+ dc 1) dc))]))) ; physics: rng - 0.5t point-blank firing envelope
   (cond
-    [(< elig-cnt 8) #f] ; pro-data: >=8 ranged units required so Left & Right wings each hold >=4 units
+    [(< elig-cnt 5) #f] ; pro-data: >=5 deathball/ranged units triggers 2-wing concave when wings hold >=4 units
     [else
      (define mean-rng (fl/ rng-sum (exact->inexact elig-cnt)))
      (define in-approach-band?

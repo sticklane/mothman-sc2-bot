@@ -39,9 +39,12 @@
  SIM-STEPS
  SIM-HORIZON-SEC
  SIM-ENGAGE-HORIZON-TILES
+ SIM-ATTACK-RAY-HORIZON-TILES
  SIM-STANDOFF-BUFFER-TILES
  (struct-out sim-unit-profile)
  lookup-sim-unit-profile
+ upgrade-levels-for-unit
+ compute-side-sustain-and-spells
  resolve-local-choke-width
  sim-verdict-cvar-net-delta
  sim-verdict-cvar-survive-frac
@@ -58,6 +61,8 @@
 (define SIM-HORIZON-SEC 8.0)            ; physics: 8.0 game-second combat rollout window
 (define SIM-MAX-BUCKETS 16)             ; governor-param: max archetype buckets per side
 (define SIM-ENGAGE-HORIZON-TILES 26.0)  ; physics: 26.0t local combat evaluation radius
+(define SIM-ATTACK-RAY-HORIZON-TILES 34.0) ; physics: 34.0t attack-ray enemy cluster horizon behind outer structures
+(define SIM-VANGUARD-TRAIL-CUTOFF-TILES 18.0) ; physics: 18.0t trailing gap behind vanguard before walk-in arrival filter
 (define SIM-STANDOFF-BUFFER-TILES 3.0)  ; physics: 3.0t safety margin outside max enemy weapon range (>15.5t vs Tank)
 (define SIM-DEFAULT-STANDOFF-TILES 9.5) ; physics: default staging standoff radius vs short-range army
 (define SIM-OPEN-CHOKE-WIDTH 24.0)      ; physics: unobstructed open-field aperture width in tiles
@@ -68,6 +73,12 @@
 (define SIM-BATTERY-RADIUS 6.0)         ; physics: Protoss Shield Battery restore range in tiles
 (define SIM-MEDIVAC-HEAL-HPS 12.6)      ; physics: SC2 Medivac Caduceus Reactor heal rate (HP/sec)
 (define SIM-BATTERY-HEAL-SPS 50.4)      ; physics: SC2 Shield Battery restore rate (shields/sec)
+(define SIM-BATTERY-OVERCHARGE-SPS 150.0) ; physics: SC2 Nexus Battery Overcharge restore rate (150 shields/sec)
+(define SIM-BATTERY-OVERCHARGE-RADIUS 12.0) ; physics: 8.0t Nexus Overcharge range + 3.75t Nexus/Battery radii
+(define SIM-BATTERY-SHIELDS-PER-ENERGY 3.0) ; physics: SC2 Shield Battery 3.0 shields restored per 1.0 energy
+(define SIM-SCV-REPAIR-HPS 13.8)        ; physics: ~13.8 HP/sec SC2 SCV mechanical repair rate on PF/Bunker/Thor
+(define SIM-BUNKER-LOADED-BIO-VALUE 200.0) ; physics: 4 loaded Marines (4 x 50M = 200) inside manned Bunker
+(define SIM-BUNKER-LOADED-BIO-HP 180.0) ; physics: 4 loaded Marines (4 x 45 HP = 180) emerging when manned Bunker breaks
 (define SIM-QUEEN-TRANSFUSE-HP 125.0)   ; physics: SC2 Transfusion total heal per 50 energy
 (define SIM-QUEEN-TRANSFUSE-COST 50.0)  ; physics: SC2 Transfusion energy cost
 (define SIM-GUARDIAN-SHIELD-RED 2.0)    ; physics: Sentry Guardian Shield ranged damage reduction
@@ -152,7 +163,7 @@
           'ravager-cocoon #t 'lurker-egg #t 'brood-lord-cocoon #t
           'transport-overlord-cocoon #t 'overseer-cocoon #t
           'adept-phase-shift #t 'kd8-charge #t 'parasitic-bomb-dummy #t
-          'force-field #t 'mule #t))
+          'force-field #t 'mule #t 'interceptor #t 'broodling-escort #t))
 
 (define (to-fl v fallback)
   (cond
@@ -165,13 +176,20 @@
 (define (clamp-fl v lo hi)
   (flmax lo (flmin hi v)))
 
+(define NORM-SYM-CACHE (make-hasheq))
+
 (define (normalize-mode-sym raw burrowed?)
   (define s0
     (cond
       [(symbol? raw) raw]
       [(string? raw) (string->symbol (string-downcase raw))]
       [else 'unknown]))
-  (define s1 (or (hash-ref MODE-PRESERVE-SYMS s0 #f) (sc2-canonical-unit-sym s0)))
+  (define s1
+    (or (hash-ref MODE-PRESERVE-SYMS s0 #f)
+        (hash-ref NORM-SYM-CACHE s0 #f)
+        (let ([c (sc2-canonical-unit-sym s0)])
+          (hash-set! NORM-SYM-CACHE s0 c)
+          c)))
   (cond
     [(and burrowed? (eq? s1 'lurker)) 'lurker-burrowed]
     [(and burrowed? (eq? s1 'widow-mine)) 'widow-mine-burrowed]
@@ -203,7 +221,12 @@
 (define SIM-PROFILE-CACHE (make-hasheq))
 
 (define (build-sim-unit-profile sym)
-  (define lookup-sym (if (eq? sym 'locust) 'locust-mp sym))
+  (define empty-bunker? (eq? sym 'bunker-empty))
+  (define lookup-sym
+    (cond
+      [(eq? sym 'locust) 'locust-mp]
+      [empty-bunker? 'bunker]
+      [else sym]))
   (define stats (hash-ref SC2-UNIT-COMBAT-STATS-TABLE lookup-sym (lambda () #f)))
   (define locust-fb? (and (not stats) (memq sym '(locust locust-mp))))
   (define nydus-fb? (memq sym '(nydus-worm nydus-canal)))
@@ -230,11 +253,13 @@
               (lambda () (if stats (flmax 0.25 (to-fl (hash-ref stats 'radius 0.5) 0.5)) 0.5))))
   (define min-c (sc2-min-cost lookup-sym 50))
   (define gas-c (sc2-gas-cost lookup-sym 0))
+  (define base-cost-val (flmax 15.0 (exact->inexact (+ min-c gas-c))))
   (define val
     (cond
       [(hash-ref TIMED-SUMMON-SYMS sym #f) SIM-TIMED-SUMMON-VALUE]
       [nydus-fb? 300.0] ; governor-param: emerging Nydus Worm strategic reinforcement conduit value
-      [else (flmax 15.0 (exact->inexact (+ min-c gas-c)))]))
+      [(eq? sym 'bunker) (fl+ base-cost-val SIM-BUNKER-LOADED-BIO-VALUE)] ; physics: 100M Bunker + 200M manned 4-Marine bio value
+      [else base-cost-val]))
   (define flying? (if stats (eq? (hash-ref stats 'flying? #f) #t) #f))
   (define detector? (if stats (eq? (hash-ref stats 'detector? #f) #t) #f))
   (define widow-unburrowed? (eq? sym 'widow-mine))
@@ -244,19 +269,25 @@
   (define amask (unit-attribute-mask lookup-sym))
   (define g-rng0
     (cond
+      [empty-bunker? 0.0]
+      [(eq? sym 'carrier)
+       (flmax 12.5 (if stats (to-fl (hash-ref stats 'ground-range 12.5) 12.5) 12.5))] ; physics: 12.5t LotV Carrier Interceptor leash
       [stats (flmax 0.0 (to-fl (hash-ref stats 'ground-range 0.0) 0.0))]
       [overcharged-pylon? 7.0] ; physics: Photon Overcharge 7.0t weapon range
       [locust-fb? 3.0] ; physics: LotV Locust acid spit range 3.0t
       [else 0.0]))
   (define a-rng0
     (cond
+      [empty-bunker? 0.0]
       [(eq? sym 'tempest)
        (flmax 14.0 (if stats (to-fl (hash-ref stats 'air-range 14.0) 14.0) 14.0))] ; physics: 14.0t LotV Tempest Kinetic Overload air range
+      [(eq? sym 'carrier)
+       (flmax 12.5 (if stats (to-fl (hash-ref stats 'air-range 12.5) 12.5) 12.5))] ; physics: 12.5t LotV Carrier Interceptor leash
       [stats (flmax 0.0 (to-fl (hash-ref stats 'air-range 0.0) 0.0))]
       [overcharged-pylon? 7.0] ; physics: Photon Overcharge 7.0t air range
       [else 0.0]))
-  (define gw (hash-ref SC2-GROUND-WEAPON-TABLE lookup-sym (lambda () (sc2-ground-weapon lookup-sym))))
-  (define aw (hash-ref SC2-AIR-WEAPON-TABLE lookup-sym (lambda () (sc2-air-weapon lookup-sym))))
+  (define gw (and (not empty-bunker?) (hash-ref SC2-GROUND-WEAPON-TABLE lookup-sym (lambda () (sc2-ground-weapon lookup-sym)))))
+  (define aw (and (not empty-bunker?) (hash-ref SC2-AIR-WEAPON-TABLE lookup-sym (lambda () (sc2-air-weapon lookup-sym)))))
   ;; Unburrowed Lurker (~1s burrow), Fighter Liberator (~2.9s Defender Zone morph), and
   ;; unburrowed Widow Mine (~2.0s burrow) deploy ground/missile mode inside an 8.0s commit fight
   (define lurker-unburrowed? (eq? sym 'lurker))
@@ -440,9 +471,13 @@
 
 (define (u-energy u)
   (define h (u-raw-hash u))
-  (if (hash? h)
-      (flmax 0.0 (to-fl (hash-ref h 'energy 0.0) 0.0))
-      0.0))
+  (cond
+    [(not (hash? h)) 0.0]
+    [(hash-has-key? h 'energy)
+     (flmax 0.0 (to-fl (hash-ref h 'energy 0.0) 0.0))]
+    [(eq? (u-sym u) 'shield-battery)
+     50.0] ; physics: LotV Shield Battery 50.0 starting energy when energy field is omitted
+    [else 0.0]))
 
 (define (u-hallucination? u)
   (define h (u-raw-hash u))
@@ -510,24 +545,95 @@
     (cond
       [(or (has-upgrade-sym? upgs 'terran-infantry-armor-3)
            (has-upgrade-sym? upgs 'terran-vehicle-and-ship-plating-3)
+           (has-upgrade-sym? upgs 'terran-vehicle-plating-3)
            (has-upgrade-sym? upgs 'protoss-ground-armor-3)
            (has-upgrade-sym? upgs 'protoss-air-armor-3)
            (has-upgrade-sym? upgs 'zerg-ground-carapace-3)
-           (has-upgrade-sym? upgs 'zerg-flyer-carapace-3)) 3.0]
+           (has-upgrade-sym? upgs 'zerg-ground-armor-3)
+           (has-upgrade-sym? upgs 'zerg-flyer-carapace-3)
+           (has-upgrade-sym? upgs 'zerg-flyer-armor-3)) 3.0]
       [(or (has-upgrade-sym? upgs 'terran-infantry-armor-2)
            (has-upgrade-sym? upgs 'terran-vehicle-and-ship-plating-2)
+           (has-upgrade-sym? upgs 'terran-vehicle-plating-2)
            (has-upgrade-sym? upgs 'protoss-ground-armor-2)
            (has-upgrade-sym? upgs 'protoss-air-armor-2)
            (has-upgrade-sym? upgs 'zerg-ground-carapace-2)
-           (has-upgrade-sym? upgs 'zerg-flyer-carapace-2)) 2.0]
+           (has-upgrade-sym? upgs 'zerg-ground-armor-2)
+           (has-upgrade-sym? upgs 'zerg-flyer-carapace-2)
+           (has-upgrade-sym? upgs 'zerg-flyer-armor-2)) 2.0]
       [(or (has-upgrade-sym? upgs 'terran-infantry-armor-1)
+           (has-upgrade-sym? upgs 'infantry-armor-1)
            (has-upgrade-sym? upgs 'terran-vehicle-and-ship-plating-1)
+           (has-upgrade-sym? upgs 'terran-vehicle-plating-1)
            (has-upgrade-sym? upgs 'protoss-ground-armor-1)
+           (has-upgrade-sym? upgs 'ground-armor-1)
            (has-upgrade-sym? upgs 'protoss-air-armor-1)
            (has-upgrade-sym? upgs 'zerg-ground-carapace-1)
-           (has-upgrade-sym? upgs 'zerg-flyer-carapace-1)) 1.0]
+           (has-upgrade-sym? upgs 'zerg-ground-armor-1)
+           (has-upgrade-sym? upgs 'ground-carapace-1)
+           (has-upgrade-sym? upgs 'zerg-flyer-carapace-1)
+           (has-upgrade-sym? upgs 'zerg-flyer-armor-1)) 1.0]
       [else 0.0]))
   (values w-lvl a-lvl))
+
+(define (max-upg-tier upgs s1 s2 s3)
+  (cond
+    [(ormap (lambda (s) (has-upgrade-sym? upgs s)) s3) 3.0] ; physics: +3 upgrade tier
+    [(ormap (lambda (s) (has-upgrade-sym? upgs s)) s2) 2.0] ; physics: +2 upgrade tier
+    [(ormap (lambda (s) (has-upgrade-sym? upgs s)) s1) 1.0] ; physics: +1 upgrade tier
+    [else 0.0]))
+
+(define (upgrade-levels-for-unit unit-or-prof upgs)
+  (cond
+    [(not (pair? upgs)) (values 0.0 0.0)]
+    [else
+     (define prof
+       (cond
+         [(sim-unit-profile? unit-or-prof) unit-or-prof]
+         [(symbol? unit-or-prof) (lookup-sim-unit-profile unit-or-prof)]
+         [else (lookup-sim-unit-profile (u-sym unit-or-prof))]))
+     (define sym (sim-unit-profile-sym prof))
+     (define fly? (sim-unit-profile-flying? prof))
+     (cond
+       [fly?
+        (values (max-upg-tier upgs
+                              '(terran-ship-weapons-1 protoss-air-weapons-1 zerg-flyer-weapons-1 zerg-flyer-attacks-1)
+                              '(terran-ship-weapons-2 protoss-air-weapons-2 zerg-flyer-weapons-2 zerg-flyer-attacks-2)
+                              '(terran-ship-weapons-3 protoss-air-weapons-3 zerg-flyer-weapons-3 zerg-flyer-attacks-3))
+                (max-upg-tier upgs
+                              '(terran-vehicle-and-ship-plating-1 terran-ship-plating-1 terran-ship-armor-1
+                                protoss-air-armor-1 zerg-flyer-armor-1 zerg-flyer-carapace-1)
+                              '(terran-vehicle-and-ship-plating-2 terran-ship-plating-2 terran-ship-armor-2
+                                protoss-air-armor-2 zerg-flyer-armor-2 zerg-flyer-carapace-2)
+                              '(terran-vehicle-and-ship-plating-3 terran-ship-plating-3 terran-ship-armor-3
+                                protoss-air-armor-3 zerg-flyer-armor-3 zerg-flyer-carapace-3)))]
+       [else
+        (define w
+          (cond
+            [(memq sym '(zergling baneling baneling-burrowed ultralisk broodling))
+             (max-upg-tier upgs '(zerg-melee-weapons-1 zerg-melee-attacks-1)
+                                '(zerg-melee-weapons-2 zerg-melee-attacks-2)
+                                '(zerg-melee-weapons-3 zerg-melee-attacks-3))]
+            [(memq sym '(roach ravager hydralisk lurker lurker-burrowed queen swarm-host swarm-host-burrowed locust locust-mp))
+             (max-upg-tier upgs '(zerg-missile-weapons-1 zerg-missile-attacks-1 missile-attacks-1)
+                                '(zerg-missile-weapons-2 zerg-missile-attacks-2)
+                                '(zerg-missile-weapons-3 zerg-missile-attacks-3))]
+            [else
+             (max-upg-tier upgs '(terran-infantry-weapons-1 infantry-weapons-1 terran-vehicle-weapons-1 vehicle-weapons-1
+                                  protoss-ground-weapons-1 ground-weapons-1 zerg-melee-weapons-1 zerg-missile-weapons-1)
+                                '(terran-infantry-weapons-2 terran-vehicle-weapons-2 protoss-ground-weapons-2
+                                  zerg-melee-weapons-2 zerg-missile-weapons-2)
+                                '(terran-infantry-weapons-3 terran-vehicle-weapons-3 protoss-ground-weapons-3
+                                  zerg-melee-weapons-3 zerg-missile-weapons-3))]))
+        (define base-a
+          (max-upg-tier upgs '(terran-infantry-armor-1 infantry-armor-1 terran-vehicle-and-ship-plating-1 terran-vehicle-plating-1
+                               protoss-ground-armor-1 ground-armor-1 zerg-ground-armor-1 zerg-ground-carapace-1 ground-carapace-1)
+                             '(terran-infantry-armor-2 terran-vehicle-and-ship-plating-2 terran-vehicle-plating-2
+                               protoss-ground-armor-2 zerg-ground-armor-2 zerg-ground-carapace-2)
+                             '(terran-infantry-armor-3 terran-vehicle-and-ship-plating-3 terran-vehicle-plating-3
+                               protoss-ground-armor-3 zerg-ground-armor-3 zerg-ground-carapace-3)))
+        (define chit-a (if (and (eq? sym 'ultralisk) (has-upgrade-sym? upgs 'chitinous-plating)) 2.0 0.0)) ; physics: Chitinous +2 armor
+        (values w (fl+ base-a chit-a))])]))
 
 (define (side-has-detection-near? units bldgs ref-x ref-y allow-scan-or-rev?)
   (or allow-scan-or-rev?
@@ -550,14 +656,44 @@
                      (define dy (fl- by ref-y))
                      (fl<= (fl+ (fl* dx dx) (fl* dy dy)) (fl* SIM-DETECTOR-RADIUS SIM-DETECTOR-RADIUS)))))))))
 
-(define (build-side-buckets units bldgs locus-x locus-y opp-has-det? include-workers?)
+(define (bunker-manned? rec enemy-side?)
+  (define h (u-raw-hash rec))
+  (cond
+    [(not (hash? h)) #t]
+    [(eq? (hash-ref h 'empty? #f) #t) #f]
+    [enemy-side? #t]
+    [(or (pair? (hash-ref h 'passengers '()))
+         (> (to-fl (hash-ref h 'cargo-space-taken 0) 0.0) 0.0)) #t]
+    [(hash-has-key? h 'cargo-space-taken) #f]
+    [else #t]))
+
+(define (build-side-buckets units bldgs locus-x locus-y opp-has-det? include-workers?
+                            [horizon-tiles SIM-ENGAGE-HORIZON-TILES]
+                            #:enemy-side? [enemy-side? #f]
+                            #:ref-enemy-xy [ref-enemy-xy #f]
+                            #:side-upgrades [side-upgs '()])
   (define acc-ht (make-hash))
-  (define r2-max (fl* SIM-ENGAGE-HORIZON-TILES SIM-ENGAGE-HORIZON-TILES))
+  (define r2-max (fl* horizon-tiles horizon-tiles))
+  (define ref-ex (if (pair? ref-enemy-xy) (car ref-enemy-xy) 0.0))
+  (define ref-ey (if (pair? ref-enemy-xy) (cdr ref-enemy-xy) 0.0))
+  (define vang-d-to-ref
+    (if (pair? ref-enemy-xy)
+        (let ([dx (fl- locus-x ref-ex)] [dy (fl- locus-y ref-ey)])
+          (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))
+        0.0))
   (define (in-horizon? rec)
     (define-values (ux uy) (u-xy rec locus-x locus-y))
     (define dx (fl- ux locus-x))
     (define dy (fl- uy locus-y))
     (fl<= (fl+ (fl* dx dx) (fl* dy dy)) r2-max))
+  (define has-brood-lord?
+    (for/or ([u (in-list units)])
+      (and (not (u-hallucination? u)) (eq? (u-sym u) 'brood-lord) (in-horizon? u))))
+  (define has-swarm-host?
+    (for/or ([u (in-list units)])
+      (and (not (u-hallucination? u))
+           (memq (u-sym u) '(swarm-host swarm-host-mp swarm-host-burrowed))
+           (in-horizon? u))))
   (define has-armed-non-tumor?
     (or (for/or ([u (in-list units)])
           (and (not (u-hallucination? u))
@@ -583,15 +719,23 @@
                       (in-horizon? b)))))))
   (define (ingest! rec is-bldg?)
     (unless (u-hallucination? rec)
-      (define sym (u-sym rec))
+      (define raw-sym (u-sym rec))
+      (define sym
+        (if (and (eq? raw-sym 'bunker) (not (bunker-manned? rec enemy-side?)))
+            'bunker-empty
+            raw-sym))
       (define is-tumor? (hash-ref CREEP-TUMOR-SYMS sym #f))
+      (define dup-parent-summon?
+        (or (and has-brood-lord? (eq? sym 'broodling))
+            (and has-swarm-host? (memq sym '(locust locust-mp locust-flying locust-mp-flying)))))
       (unless (or (eq? sym 'unknown)
                   (hash-ref NON-COMBAT-SKIP-SYMS sym #f)
+                  dup-parent-summon?
                   (and is-tumor? has-armed-non-tumor?)
                   (and (not include-workers?) (memq sym '(scv probe drone)))
                   (and is-bldg?
                        (not is-tumor?)
-                       (not (memq sym '(bunker missile-turret planetary-fortress auto-turret
+                       (not (memq sym '(bunker bunker-empty missile-turret planetary-fortress auto-turret
                                         photon-cannon shield-battery spine-crawler spore-crawler
                                         nydus-worm nydus-canal pylon-overcharged)))))
         (define-values (ux uy) (u-xy rec locus-x locus-y))
@@ -599,19 +743,31 @@
         (define dy (fl- uy locus-y))
         (when (fl<= (fl+ (fl* dx dx) (fl* dy dy)) r2-max)
           (define prof (lookup-sim-unit-profile sym))
+          (define trail-dist
+            (if (and (pair? ref-enemy-xy) (not is-bldg?))
+                (let ([edx (fl- ux ref-ex)] [edy (fl- uy ref-ey)])
+                  (fl- (flsqrt (fl+ (fl* edx edx) (fl* edy edy))) vang-d-to-ref))
+                0.0))
+          (define trailing-band? (fl> trail-dist SIM-VANGUARD-TRAIL-CUTOFF-TILES))
+          (define trail-too-late?
+            (and trailing-band?
+                 (let ([spd (effective-bucket-speed prof side-upgs #f)])
+                   (or (fl<= spd 0.1)
+                       (fl>= (fl/ trail-dist spd) 6.0))))) ; physics: >= 6.0s walk-in delay misses 8.0s vanguard fight
           (define undet? (u-undetected-stealth? rec prof opp-has-det?))
           ;; Skip non-weapon, non-caster, non-sustain support hulls (and undetected tumors) from bucket dilution
-          (when (and (or (not is-tumor?) (not undet?))
+          (when (and (not trail-too-late?)
+                     (or (not is-tumor?) (not undet?))
                      (or (fx> (sim-unit-profile-gnd-hits prof) 0)
                          (fx> (sim-unit-profile-air-hits prof) 0)
                          is-tumor?
-                         (memq sym '(medivac shield-battery high-templar ghost ravager disruptor
+                         (memq sym '(medivac shield-battery bunker-empty high-templar ghost ravager disruptor
                                      viper infestor infestor-burrowed raven sentry queen widow-mine-burrowed
                                      swarm-host swarm-host-mp swarm-host-burrowed
                                      nydus-worm nydus-canal pylon-overcharged))))
             (define z (u-z rec))
             (define z-band (exact-round (fl* 0.5 z)))
-            (define key (list sym (sim-unit-profile-flying? prof) undet? z-band))
+            (define key (list sym (sim-unit-profile-flying? prof) undet? z-band trailing-band?))
             (define-values (hp sh) (u-hp-sh rec prof))
             (define u-max-ehp (flmax 10.0 (fl+ (sim-unit-profile-max-hp prof) (sim-unit-profile-max-shield prof))))
             (define u-ehp-frac (clamp-fl (fl/ (flmax 1.0 (fl+ hp sh)) u-max-ehp) 0.01 1.0))
@@ -780,8 +936,83 @@
      ;; Radial splash geometry (Siege Tank, Baneling, Archon, PF, Widow Mine, Disruptor, Thor-Air)
      (clamp-fl (fl+ 1.0 (fl* 2.04 (fl* (fl* sr sr) tgt-density))) 1.0 5.0)])) ; physics: 0.65 * pi * r^2 * rho
 
-(define (compute-side-sustain-and-spells buckets)
-  (define heal-hps 0.0)
+(define (battery-bucket-sps b side-bldgs)
+  (define cnt-i (sim-bucket-count0 b))
+  (define cnt (exact->inexact cnt-i))
+  (define en (sim-bucket-energy-tot b))
+  (define bx (sim-bucket-cx b))
+  (define by (sim-bucket-cy b))
+  (define r2-oc (fl* SIM-BATTERY-OVERCHARGE-RADIUS SIM-BATTERY-OVERCHARGE-RADIUS))
+  (define-values (buff-oc nexus-oc)
+    (for/fold ([boc 0] [noc 0]) ([rec (in-list side-bldgs)])
+      (define h (u-raw-hash rec))
+      (define s (u-sym rec))
+      (cond
+        [(eq? s 'shield-battery)
+         (define bfs (if (hash? h) (let ([v (hash-ref h 'buffs '())]) (if (list? v) v '())) '()))
+         (if (or (memq 'battery-overcharge bfs) (memv 297 bfs)) ; physics: SC2 BuffId 297 BatteryOvercharge
+             (values (+ boc 1) noc)
+             (values boc noc))]
+        [(eq? s 'nexus)
+         (define-values (nx ny) (u-xy rec bx by))
+         (define dx (fl- nx bx))
+         (define dy (fl- ny by))
+         (define nen (if (and (hash? h) (hash-has-key? h 'energy))
+                         (to-fl (hash-ref h 'energy 0.0) 0.0)
+                         50.0)) ; physics: 50.0 Nexus energy threshold for Overcharge when omitted
+         (if (and (fl<= (fl+ (fl* dx dx) (fl* dy dy)) r2-oc)
+                  (fl>= nen 50.0)) ; physics: 50.0 Nexus energy required for Battery Overcharge
+             (values boc (+ noc 1))
+             (values boc noc))]
+        [else (values boc noc)])))
+  (define n-oc (min cnt-i (max buff-oc nexus-oc)))
+  (define oc-fl (exact->inexact n-oc))
+  (define rem-cnt (flmax 0.0 (fl- cnt oc-fl)))
+  (define rem-en (if (fl> cnt 0.0) (fl* en (fl/ rem-cnt cnt)) 0.0))
+  (define norm-sps
+    (flmin (fl* rem-cnt SIM-BATTERY-HEAL-SPS)
+           (fl/ (fl* SIM-BATTERY-SHIELDS-PER-ENERGY rem-en) 6.0))) ; physics: 3.0 sh/energy over 6.0s contact
+  (fl+ (fl* oc-fl SIM-BATTERY-OVERCHARGE-SPS) norm-sps))
+
+(define (adjacent-repair-scv-hps buckets side-units)
+  (define anchors
+    (for/list ([b (in-list buckets)]
+               #:when (memq (sim-unit-profile-sym (sim-bucket-prof b))
+                            '(planetary-fortress bunker thor thor-ap siege-tank-sieged battlecruiser missile-turret)))
+      b))
+  (cond
+    [(null? anchors) 0.0]
+    [else
+     (define max-slots
+       (for/sum ([ab (in-list anchors)])
+         (define c (sim-bucket-count0 ab))
+         (case (sim-unit-profile-sym (sim-bucket-prof ab))
+           [(planetary-fortress) (* 12 c)] ; physics: up to 12 SCVs around 5x5 Planetary Fortress
+           [(bunker) (* 5 c)]              ; physics: up to 5 SCVs around 3x3 Bunker
+           [(thor thor-ap battlecruiser) (* 4 c)] ; physics: up to 4 SCVs around capital mech hull
+           [else (* 3 c)])))               ; physics: up to 3 SCVs around Tank/Turret
+     (define (near-anchor? ux uy)
+       (for/or ([ab (in-list anchors)])
+         (define reach (fl+ (sim-bucket-spread ab) 4.5)) ; physics: 4.5t adjacent SCV repair envelope
+         (define dx (fl- ux (sim-bucket-cx ab)))
+         (define dy (fl- uy (sim-bucket-cy ab)))
+         (fl<= (fl+ (fl* dx dx) (fl* dy dy)) (fl* reach reach))))
+     (define n-scvs
+       (if (pair? side-units)
+           (for/sum ([u (in-list side-units)])
+             (if (and (not (u-hallucination? u)) (eq? (u-sym u) 'scv))
+                 (let-values ([(ux uy) (u-xy u 0.0 0.0)])
+                   (if (near-anchor? ux uy) 1 0))
+                 0))
+           (for/sum ([b (in-list buckets)])
+             (if (and (eq? (sim-unit-profile-sym (sim-bucket-prof b)) 'scv)
+                      (near-anchor? (sim-bucket-cx b) (sim-bucket-cy b)))
+                 (sim-bucket-count0 b)
+                 0))))
+     (fl* (exact->inexact (min max-slots n-scvs)) SIM-SCV-REPAIR-HPS)]))
+
+(define (compute-side-sustain-and-spells buckets #:units [side-units '()] #:buildings [side-bldgs '()])
+  (define heal-hps (adjacent-repair-scv-hps buckets side-units))
   (define burst-pool 0.0)
   (define untargeted-aoe-dmg 0.0)
   (define disable-siege-count 0)
@@ -794,7 +1025,7 @@
       [(medivac)
        (set! heal-hps (fl+ heal-hps (fl* cnt SIM-MEDIVAC-HEAL-HPS)))]
       [(shield-battery)
-       (set! heal-hps (fl+ heal-hps (fl* cnt SIM-BATTERY-HEAL-SPS)))]
+       (set! heal-hps (fl+ heal-hps (battery-bucket-sps b side-bldgs)))]
       [(queen)
        (define casts (flfloor (fl/ en SIM-QUEEN-TRANSFUSE-COST)))
        (set! burst-pool (fl+ burst-pool (fl* casts SIM-QUEEN-TRANSFUSE-HP)))]
@@ -812,8 +1043,10 @@
        (define fungals (flmin cnt (flfloor (fl/ (flmax en (fl* cnt 75.0)) 75.0))))
        (set! untargeted-aoe-dmg (fl+ untargeted-aoe-dmg (fl* fungals 110.0)))] ; physics: Fungal AoE impulse
       [(viper)
-       (define casts (exact-floor (flmin cnt (flfloor (fl/ (flmax en (fl* cnt 75.0)) 75.0)))))
-       (set! disable-siege-count (+ disable-siege-count casts))]
+       (define casts (exact-floor (flmin cnt (flfloor (fl/ (flmax en (fl* cnt 75.0)) 75.0))))) ; physics: Abduct/BlindingCloud 75 energy
+       (define pbombs (flmin cnt (flfloor (fl/ en 125.0)))) ; physics: Parasitic Bomb 125 energy
+       (set! disable-siege-count (+ disable-siege-count casts))
+       (set! untargeted-aoe-dmg (fl+ untargeted-aoe-dmg (fl* pbombs 240.0)))] ; physics: 120 dmg x ~2.0 clumped air hulls
       [(raven)
        (define casts (exact-floor (flmin cnt (flfloor (fl/ (flmax en (fl* cnt 75.0)) 75.0)))))
        (set! disable-siege-count (+ disable-siege-count casts))]
@@ -825,7 +1058,12 @@
                                        a-wlvl a-alvl e-wlvl e-alvl
                                        choke-width
                                        ally-uphill-vision?
-                                       on-creep?)
+                                       on-creep?
+                                       #:ally-units [ally-units '()]
+                                       #:ally-buildings [ally-bldgs '()]
+                                       #:enemy-units [enemy-units '()]
+                                       #:enemy-buildings [enemy-bldgs '()])
+  (void a-wlvl a-alvl e-wlvl e-alvl)
   (define na (length a-buckets))
   (define ne (length e-buckets))
   (define a-vec (list->vector a-buckets))
@@ -835,11 +1073,15 @@
   (define a-val  (make-flvector na 0.0))
   (define a-spd  (make-flvector na 0.0))
   (define a-spl  (make-flvector na 1.0))
+  (define a-wvec (make-flvector na 0.0))
+  (define a-avec (make-flvector na 0.0))
 
   (define e-ehp0 (make-flvector ne 0.0))
   (define e-val  (make-flvector ne 0.0))
   (define e-spd  (make-flvector ne 0.0))
   (define e-spl  (make-flvector ne 1.0))
+  (define e-wvec (make-flvector ne 0.0))
+  (define e-avec (make-flvector ne 0.0))
 
   (define a-tot-val0 0.0)
   (define e-tot-val0 0.0)
@@ -849,29 +1091,39 @@
   (for ([i (in-range na)])
     (define b (vector-ref a-vec i))
     (define p (sim-bucket-prof b))
-    (define ehp (fl+ (sim-bucket-hp-tot0 b) (sim-bucket-sh-tot0 b)))
-    (define v (fl* (exact->inexact (sim-bucket-count0 b)) (sim-unit-profile-value p)))
+    (define fcnt (exact->inexact (sim-bucket-count0 b)))
+    (define bio-hp (if (eq? (sim-unit-profile-sym p) 'bunker) (fl* fcnt SIM-BUNKER-LOADED-BIO-HP) 0.0))
+    (define ehp (fl+ (sim-bucket-hp-tot0 b) (fl+ (sim-bucket-sh-tot0 b) bio-hp)))
+    (define v (fl* fcnt (sim-unit-profile-value p)))
+    (define-values (uw ua) (upgrade-levels-for-unit p a-upgs))
     (flvector-set! a-ehp0 i (flmax 1.0 ehp))
     (flvector-set! a-val  i v)
     (flvector-set! a-spd  i (effective-bucket-speed p a-upgs on-creep?))
+    (flvector-set! a-wvec i uw)
+    (flvector-set! a-avec i ua)
     (set! a-tot-val0 (fl+ a-tot-val0 v))
     (unless (sim-bucket-flying? b)
-      (set! a-gnd-cnt0 (fl+ a-gnd-cnt0 (exact->inexact (sim-bucket-count0 b))))))
+      (set! a-gnd-cnt0 (fl+ a-gnd-cnt0 fcnt))))
 
   (define n-e-queens 0)
   (for ([j (in-range ne)])
     (define b (vector-ref e-vec j))
     (define p (sim-bucket-prof b))
-    (define ehp (fl+ (sim-bucket-hp-tot0 b) (sim-bucket-sh-tot0 b)))
-    (define v (fl* (exact->inexact (sim-bucket-count0 b)) (sim-unit-profile-value p)))
+    (define fcnt (exact->inexact (sim-bucket-count0 b)))
+    (define bio-hp (if (eq? (sim-unit-profile-sym p) 'bunker) (fl* fcnt SIM-BUNKER-LOADED-BIO-HP) 0.0))
+    (define ehp (fl+ (sim-bucket-hp-tot0 b) (fl+ (sim-bucket-sh-tot0 b) bio-hp)))
+    (define v (fl* fcnt (sim-unit-profile-value p)))
+    (define-values (uw ua) (upgrade-levels-for-unit p e-upgs))
     (flvector-set! e-ehp0 j (flmax 1.0 ehp))
     (flvector-set! e-val  j v)
     (flvector-set! e-spd  j (effective-bucket-speed p e-upgs #f))
+    (flvector-set! e-wvec j uw)
+    (flvector-set! e-avec j ua)
     (set! e-tot-val0 (fl+ e-tot-val0 v))
     (when (eq? (sim-unit-profile-sym p) 'queen)
       (set! n-e-queens (+ n-e-queens (sim-bucket-count0 b))))
     (unless (sim-bucket-flying? b)
-      (set! e-gnd-cnt0 (fl+ e-gnd-cnt0 (exact->inexact (sim-bucket-count0 b))))))
+      (set! e-gnd-cnt0 (fl+ e-gnd-cnt0 fcnt))))
 
   (define ally-has-anti-queen-spell?
     (for/or ([b (in-list a-buckets)])
@@ -887,9 +1139,9 @@
         (flvector-set! e-ehp0 j (fl* (flvector-ref e-ehp0 j) queen-ehp-mult)))))
 
   (define-values (a-heal-hps a-burst a-aoe-imp a-disables a-gs?)
-    (compute-side-sustain-and-spells a-buckets))
+    (compute-side-sustain-and-spells a-buckets #:units ally-units #:buildings ally-bldgs))
   (define-values (e-heal-hps e-burst e-aoe-imp e-disables e-gs?)
-    (compute-side-sustain-and-spells e-buckets))
+    (compute-side-sustain-and-spells e-buckets #:units enemy-units #:buildings enemy-bldgs))
   (void e-disables)
 
   (define eff-e-burst (if ally-has-anti-queen-spell? (fl* 0.25 e-burst) e-burst)) ; physics: EMP/Feedback drains Queen burst pool
@@ -943,7 +1195,7 @@
              (fl>= (flabs (fl- (sim-bucket-cz bj) (sim-bucket-cz bi))) 1.4))) ; physics: >= 1.4z SC2 cliff step
       (unless (or uphill-blocked? (sim-bucket-undetected? bj))
         (define-values (ud urng uprd)
-          (bucket-single-unit-dps-and-period pi pj a-wlvl e-alvl e-gs? a-upgs))
+          (bucket-single-unit-dps-and-period pi pj (flvector-ref a-wvec i) (flvector-ref e-avec j) e-gs? a-upgs))
         (define eff-ud
           (if cliff-reaper-deny-melee?
               (fl* 0.08 ud) ; physics: cliff-jumping Reaper denies melee contact across >= 1.4z cliff
@@ -954,7 +1206,7 @@
 
       (unless bi-undet?
         (define-values (ed erng eprd)
-          (bucket-single-unit-dps-and-period pj pi e-wlvl a-alvl a-gs? e-upgs))
+          (bucket-single-unit-dps-and-period pj pi (flvector-ref e-wvec j) (flvector-ref a-avec i) a-gs? e-upgs))
         (flvector-set! ea-dps idx ed)
         (flvector-set! ea-rng idx erng)
         (flvector-set! ea-prd idx eprd))))
@@ -998,7 +1250,7 @@
       (define raw-d (flvector-ref pair-dist0 idx))
       (define esym (sim-unit-profile-sym (sim-bucket-prof (vector-ref e-vec j))))
       (define max-depth-slack
-        (if (memq esym '(siege-tank-sieged lurker lurker-burrowed lurker-mp-burrowed liberator-ag tempest))
+        (if (memq esym '(siege-tank-sieged lurker lurker-burrowed lurker-mp-burrowed liberator-ag tempest carrier))
             12.0 ; physics: up to 12.0t back-row siege depth behind forward screeners
             3.5)) ; physics: 3.5t max arrival column depth
       (define cd
@@ -1080,7 +1332,7 @@
     (for ([j (in-range ne)] #:when (> rem 0))
       (define bj (vector-ref e-vec j))
       (define sj (sim-unit-profile-sym (sim-bucket-prof bj)))
-      (when (memq sj '(siege-tank-sieged colossus lurker-burrowed liberator-ag tempest battlecruiser thor thor-ap))
+      (when (memq sj '(siege-tank-sieged colossus lurker-burrowed liberator-ag tempest carrier brood-lord battlecruiser thor thor-ap))
         (define cnt-j (sim-bucket-count0 bj))
         (define dis-cnt (min rem cnt-j))
         (flvector-set! e-disabled j (fl/ (exact->inexact dis-cnt) (exact->inexact (max 1 cnt-j))))
@@ -1381,6 +1633,159 @@
                          (sim-unit-profile-flying? prof) #f 0.0 0 1.0)
              acc))]))
 
+(define (compute-enemy-conflict-locus enemy-units enemy-buildings eval-x eval-y)
+  (define asx 0.0)
+  (define asy 0.0)
+  (define an 0)
+  (define tsx 0.0)
+  (define tsy 0.0)
+  (define tn 0)
+  (define (scan! rec is-bldg?)
+    (unless (u-hallucination? rec)
+      (define s (u-sym rec))
+      (unless (or (eq? s 'unknown)
+                  (hash-ref NON-COMBAT-SKIP-SYMS s #f)
+                  (memq s '(scv probe drone)))
+        (define-values (ex ey) (u-xy rec 88.0 88.0)) ; physics: 88.0 map-center fallback
+        (set! tsx (fl+ tsx ex))
+        (set! tsy (fl+ tsy ey))
+        (set! tn (+ tn 1))
+        (define armed-or-tac?
+          (if is-bldg?
+              (memq s '(bunker missile-turret planetary-fortress auto-turret
+                        photon-cannon shield-battery spine-crawler spore-crawler
+                        nydus-worm nydus-canal pylon-overcharged))
+              (let ([p (lookup-sim-unit-profile s)])
+                (or (fx> (sim-unit-profile-gnd-hits p) 0)
+                    (fx> (sim-unit-profile-air-hits p) 0)
+                    (memq s '(medivac high-templar ghost ravager disruptor
+                              viper infestor infestor-burrowed raven sentry queen
+                              widow-mine-burrowed swarm-host swarm-host-mp swarm-host-burrowed
+                              nydus-worm nydus-canal))))))
+        (when armed-or-tac?
+          (set! asx (fl+ asx ex))
+          (set! asy (fl+ asy ey))
+          (set! an (+ an 1))))))
+  (for ([e (in-list enemy-units)]) (scan! e #f))
+  (for ([b (in-list enemy-buildings)]) (scan! b #t))
+  (cond
+    [(> an 0)
+     (values (fl/ asx (exact->inexact an)) (fl/ asy (exact->inexact an)) tn)]
+    [(> tn 0)
+     (values (fl/ tsx (exact->inexact tn)) (fl/ tsy (exact->inexact tn)) tn)]
+    [else
+     (values (to-fl (or eval-x 160.0) 160.0) ; physics: 160.0 default enemy-corner fallback
+             (to-fl (or eval-y 160.0) 160.0)
+             0)]))
+
+(define (vanguard-fallback-cluster xs ys vs armed-vec any-armed? n)
+  (define best-i 0)
+  (define best-v -1.0)
+  (define r2 (fl* 18.0 18.0)) ; physics: 18.0t cohesive pre-march staging cluster radius
+  (for ([i (in-range n)])
+    (when (or (not any-armed?) (vector-ref armed-vec i))
+      (define xi (flvector-ref xs i))
+      (define yi (flvector-ref ys i))
+      (define cv
+        (for/fold ([sv 0.0]) ([j (in-range n)])
+          (if (or (not any-armed?) (vector-ref armed-vec j))
+              (let ([dx (fl- xi (flvector-ref xs j))]
+                    [dy (fl- yi (flvector-ref ys j))])
+                (if (fl<= (fl+ (fl* dx dx) (fl* dy dy)) r2)
+                    (fl+ sv (flvector-ref vs j))
+                    sv))
+              sv)))
+      (when (fl> cv best-v)
+        (set! best-v cv)
+        (set! best-i i))))
+  (values (flvector-ref xs best-i) (flvector-ref ys best-i)))
+
+(define (vanguard-medoid-from-vecs xs ys ds vs armed-vec any-armed? n)
+  (cond
+    [(= n 0) (values 32.0 32.0 0)] ; physics: default home-corner fallback
+    [else
+     (define d-min 99999.0)
+     (define tot-val 0.0)
+     (for ([i (in-range n)])
+       (when (or (not any-armed?) (vector-ref armed-vec i))
+         (define di (flvector-ref ds i))
+         (when (fl< di d-min) (set! d-min di))
+         (set! tot-val (fl+ tot-val (flvector-ref vs i)))))
+     (define front-cut (fl+ d-min 14.0)) ; physics: 14.0t cohesive forward vanguard depth envelope
+     (define front-val 0.0)
+     (for ([i (in-range n)])
+       (when (and (or (not any-armed?) (vector-ref armed-vec i))
+                  (fl<= (flvector-ref ds i) front-cut))
+         (set! front-val (fl+ front-val (flvector-ref vs i)))))
+     (define use-front?
+       (or (fl<= d-min 30.0) ; physics: <= 30.0t active front-line contact horizon
+           (fl>= front-val (fl* 0.25 (flmax 1.0 tot-val))))) ; governor-param: >= 25% vanguard mass share
+     (define-values (cx cy)
+       (if use-front?
+           (let ([wx 0.0] [wy 0.0] [wsum 0.0])
+             (for ([i (in-range n)])
+               (when (and (or (not any-armed?) (vector-ref armed-vec i))
+                          (fl<= (flvector-ref ds i) front-cut))
+                 (define w (flvector-ref vs i))
+                 (set! wx (fl+ wx (fl* w (flvector-ref xs i))))
+                 (set! wy (fl+ wy (fl* w (flvector-ref ys i))))
+                 (set! wsum (fl+ wsum w))))
+             (if (fl> wsum 0.0)
+                 (values (fl/ wx wsum) (fl/ wy wsum))
+                 (values (flvector-ref xs 0) (flvector-ref ys 0))))
+           (vanguard-fallback-cluster xs ys vs armed-vec any-armed? n)))
+     (define med-x cx)
+     (define med-y cy)
+     (define best-d2 1e18)
+     (for ([i (in-range n)])
+       (when (and (or (not any-armed?) (vector-ref armed-vec i))
+                  (or (not use-front?) (fl<= (flvector-ref ds i) front-cut)))
+         (define dx (fl- (flvector-ref xs i) cx))
+         (define dy (fl- (flvector-ref ys i) cy))
+         (define d2 (fl+ (fl* dx dx) (fl* dy dy)))
+         (when (fl< d2 best-d2)
+           (set! best-d2 d2)
+           (set! med-x (flvector-ref xs i))
+           (set! med-y (flvector-ref ys i)))))
+     (values med-x med-y n)]))
+
+(define (compute-allied-vanguard-medoid ally-units ref-ex ref-ey include-workers?)
+  (define cap (length ally-units))
+  (cond
+    [(= cap 0) (values 32.0 32.0 0)] ; physics: default home-corner fallback
+    [else
+     (define xs (make-flvector cap 0.0))
+     (define ys (make-flvector cap 0.0))
+     (define ds (make-flvector cap 0.0))
+     (define vs (make-flvector cap 0.0))
+     (define armed-vec (make-vector cap #f))
+     (define n 0)
+     (define any-armed? #f)
+     (for ([a (in-list ally-units)])
+       (unless (u-hallucination? a)
+         (define s (u-sym a))
+         (unless (or (eq? s 'unknown)
+                     (hash-ref NON-COMBAT-SKIP-SYMS s #f)
+                     (and (not include-workers?) (memq s '(scv probe drone))))
+           (define-values (ax ay) (u-xy a 32.0 32.0)) ; physics: 32.0 default home fallback
+           (define p (lookup-sim-unit-profile s))
+           (define arm?
+             (or (fx> (sim-unit-profile-gnd-hits p) 0)
+                 (fx> (sim-unit-profile-air-hits p) 0)
+                 (memq s '(medivac high-templar ghost ravager disruptor
+                           viper infestor infestor-burrowed raven sentry queen
+                           widow-mine-burrowed swarm-host swarm-host-mp swarm-host-burrowed))))
+           (define dx (fl- ax ref-ex))
+           (define dy (fl- ay ref-ey))
+           (flvector-set! xs n ax)
+           (flvector-set! ys n ay)
+           (flvector-set! ds n (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))
+           (flvector-set! vs n (flmax 15.0 (sim-unit-profile-value p))) ; physics: 15.0 min value weight
+           (vector-set! armed-vec n arm?)
+           (when arm? (set! any-armed? #t))
+           (set! n (+ n 1)))))
+     (vanguard-medoid-from-vecs xs ys ds vs armed-vec any-armed? n)]))
+
 (define (simulate-squad-engagement ally-units enemy-units
                                    #:ally-buildings [ally-buildings '()]
                                    #:enemy-buildings [enemy-buildings '()]
@@ -1404,22 +1809,11 @@
                                    #:eval-x [eval-x #f]
                                    #:eval-y [eval-y #f]
                                    #:defending-last-th? [defending-last-th? #f])
-  ;; Compute conflict locus from enemy combat centroid (fallback to eval-x/eval-y or ally centroid)
-  (define-values (ecx ecy ecnt)
-    (for/fold ([sx 0.0] [sy 0.0] [n 0]) ([e (in-list (append enemy-units enemy-buildings))])
-      (define s (u-sym e))
-      (if (or (eq? s 'unknown) (hash-ref NON-COMBAT-SKIP-SYMS s #f) (memq s '(scv probe drone)))
-          (values sx sy n)
-          (let-values ([(ex ey) (u-xy e 88.0 88.0)])
-            (values (fl+ sx ex) (fl+ sy ey) (+ n 1))))))
-  (define-values (acx acy acnt)
-    (for/fold ([sx 0.0] [sy 0.0] [n 0]) ([a (in-list ally-units)])
-      (define s (u-sym a))
-      (if (or (eq? s 'unknown) (hash-ref NON-COMBAT-SKIP-SYMS s #f)
-              (and (not include-ally-workers?) (memq s '(scv probe drone))))
-          (values sx sy n)
-          (let-values ([(ax ay) (u-xy a 32.0 32.0)])
-            (values (fl+ sx ax) (fl+ sy ay) (+ n 1))))))
+  ;; Compute conflict locus from armed/tactical enemy cluster & forward allied vanguard medoid
+  (define-values (emx emy ecnt)
+    (compute-enemy-conflict-locus enemy-units enemy-buildings eval-x eval-y))
+  (define-values (amx amy acnt)
+    (compute-allied-vanguard-medoid ally-units emx emy include-ally-workers?))
   (define eff-fog-val (to-fl fog-reserve-val 0.0))
   (cond
     [(and (= ecnt 0) (fl< eff-fog-val 50.0))
@@ -1427,17 +1821,6 @@
     [(= acnt 0)
      (sim-verdict -500.0 0.0 0.0 0.0 1.0 16.0 #f 'retreat 0)]
     [else
-     (define amx (fl/ acx (exact->inexact acnt)))
-     (define amy (fl/ acy (exact->inexact acnt)))
-     (define emx
-       (if (> ecnt 0)
-           (fl/ ecx (exact->inexact ecnt))
-           (to-fl (or eval-x 160.0) 160.0)))
-     (define emy
-       (if (> ecnt 0)
-           (fl/ ecy (exact->inexact ecnt))
-           (to-fl (or eval-y 160.0) 160.0)))
-
      (define ally-has-det?
        (side-has-detection-near? ally-units ally-buildings emx emy allow-orbital-scan?))
      (define enemy-has-det?
@@ -1452,8 +1835,16 @@
                    (fl<= (fl+ (fl* dx dx) (fl* dy dy))
                          (fl* 20.0 20.0)))) ; physics: 20.0t static defense participation radius
                ally-buildings))
-     (define a-buckets (build-side-buckets ally-units local-ally-bldgs amx amy enemy-has-det? include-ally-workers?))
-     (define real-e-buckets (build-side-buckets enemy-units enemy-buildings emx emy ally-has-det? #f))
+     (define a-buckets
+       (build-side-buckets ally-units local-ally-bldgs amx amy enemy-has-det? include-ally-workers?
+                           SIM-ENGAGE-HORIZON-TILES
+                           #:ref-enemy-xy (cons emx emy)
+                           #:side-upgrades ally-upgrades))
+     (define real-e-buckets
+       (build-side-buckets enemy-units enemy-buildings emx emy ally-has-det? #f
+                           SIM-ATTACK-RAY-HORIZON-TILES
+                           #:enemy-side? #t
+                           #:side-upgrades enemy-upgrades))
      (define-values (fog-fx fog-fy)
        (if (> ecnt 0)
            (let* ([dx (fl- emx amx)]
@@ -1499,23 +1890,26 @@
             (flmax mr (flmax d-rng
                              (flmax (effective-weapon-range ep #f enemy-upgrades)
                                     (effective-weapon-range ep #t enemy-upgrades))))))
-        ;; Count enemy capital-air & entrenched multi-siege threat mass across visible + fog buckets
-        (define-values (cap-air-cnt cap-air-val siege-cnt wm-cnt max-standoff-threat-rng)
-          (for/fold ([cc 0] [cv 0.0] [sc 0] [wc 0] [msr max-enemy-rng]) ([eb (in-list e-buckets)])
+        ;; Count enemy capital-air, static-defense & entrenched multi-siege threat mass across visible + fog buckets
+        (define-values (cap-air-cnt cap-air-val siege-cnt wm-cnt static-def-cnt has-pf? max-standoff-threat-rng)
+          (for/fold ([cc 0] [cv 0.0] [sc 0] [wc 0] [sdc 0] [pf? #f] [msr max-enemy-rng]) ([eb (in-list e-buckets)])
             (define ep (sim-bucket-prof eb))
             (define esym (sim-unit-profile-sym ep))
             (define cnt (sim-bucket-count0 eb))
             (define bval (fl* (exact->inexact cnt) (sim-unit-profile-value ep)))
             (define is-cap? (not (not (memq esym '(tempest carrier battlecruiser brood-lord mothership)))))
             (define is-siege?
-              (not (not (memq esym '(siege-tank-sieged planetary-fortress photon-cannon spine-crawler
+              (not (not (memq esym '(siege-tank-sieged planetary-fortress photon-cannon bunker spine-crawler
                                      lurker-burrowed colossus liberator-ag disruptor)))))
+            (define is-sdef?
+              (not (not (memq esym '(photon-cannon shield-battery bunker planetary-fortress
+                                     spine-crawler spore-crawler missile-turret pylon-overcharged)))))
             (define is-wm? (not (not (memq esym '(widow-mine widow-mine-burrowed)))))
             (define spec-rng
               (cond
                 [(eq? esym 'tempest) 14.0] ; physics: 14.0t Tempest Kinetic Overload air range
                 [(eq? esym 'siege-tank-sieged) 13.0] ; physics: 13.0t Sieged Tank artillery range
-                [(eq? esym 'carrier) 12.0] ; physics: 12.0t Carrier Interceptor leash envelope
+                [(eq? esym 'carrier) 12.5] ; physics: 12.5t Carrier Interceptor leash envelope
                 [(eq? esym 'disruptor) 11.0] ; physics: 11.0t Purification Nova range
                 [(memq esym '(brood-lord liberator-ag battlecruiser)) 10.0] ; physics: 10.0t Brood Lord / Liberator-AG / Yamato range
                 [else 0.0]))
@@ -1523,11 +1917,18 @@
                     (if is-cap? (fl+ cv bval) cv)
                     (if is-siege? (+ sc cnt) sc)
                     (if is-wm? (+ wc cnt) wc)
+                    (if is-sdef? (+ sdc cnt) sdc)
+                    (or pf? (eq? esym 'planetary-fortress))
                     (flmax msr spec-rng))))
         (define mass-cap-or-siege?
           (or (>= cap-air-cnt 4) ; pro-data: >= 4 capital ships form long-range poke/focus ball
               (fl>= cap-air-val 1400.0) ; pro-data: >= 1400 resource capital-air fleet
               (>= siege-cnt 4))) ; pro-data: >= 4 entrenched siege structures/units
+        (define fortified-turtle?
+          (or mass-cap-or-siege?
+              (>= static-def-cnt 2) ; pro-data: >= 2 static defenses / Shield Batteries form fortified position
+              (and (>= static-def-cnt 1) (>= (+ siege-cnt cap-air-cnt) 2)) ; pro-data: static defense + >=2 siege/capital anchors
+              has-pf?)) ; physics: Planetary Fortress 1500-HP 3-armor splash fortification
         ;; Critical-Mass Standoff Law: stage strictly outside max_enemy_weapon_range + 4.5..5.0t
         ;; (>= 18.5..19.0t vs range-14 Tempests, >= 17.5..18.0t vs range-13 Sieged Tanks) so enemy gets zero free pokes!
         (define standoff-r
@@ -1601,7 +2002,11 @@
           (precompute-engagement-tables a-buckets e-buckets
                                         ally-upgrades enemy-upgrades
                                         a-wlvl a-alvl e-wlvl e-alvl
-                                        eff-choke uphill-vis? on-creep?))
+                                        eff-choke uphill-vis? on-creep?
+                                        #:ally-units ally-units
+                                        #:ally-buildings local-ally-bldgs
+                                        #:enemy-units enemy-units
+                                        #:enemy-buildings enemy-buildings))
         (define-values (a-val0 e-val0 a-surv-c0 a-lost-c0 e-kill-c0 pre-shot-lost)
           (run-rollout-trajectory 'commit pre))
         (define-values (_av0 _ev0 a-surv-r a-lost-r e-kill-r _psl)
@@ -1635,7 +2040,11 @@
                (precompute-engagement-tables a-buckets tail-eb
                                              ally-upgrades enemy-upgrades
                                              a-wlvl a-alvl e-wlvl e-alvl
-                                             eff-choke uphill-vis? on-creep?))
+                                             eff-choke uphill-vis? on-creep?
+                                             #:ally-units ally-units
+                                             #:ally-buildings local-ally-bldgs
+                                             #:enemy-units enemy-units
+                                             #:enemy-buildings enemy-buildings))
              (define-values (_avt evt a-surv-t a-lost-t e-kill-t _pslt)
                (run-rollout-trajectory 'commit pre-tail))
              (void _avt _pslt)
@@ -1698,10 +2107,16 @@
                      (fl<= d ring))))))
 
         ;; Mobile pursuit check: whether a predominantly mobile enemy force can close onto us within 18.0t
+        (define ally-esc-spd0 (vector-ref pre 25))
+        (define (can-pursue-ally? ep)
+          (define espd (sim-unit-profile-speed ep))
+          (and (fl> espd 0.5) ; physics: mobile combat unit speed > 0.5 tps
+               (or (fl> espd 2.75) ; physics: > 2.75 tps mobile pursuit hull (excludes <=2.62 slow capital/Queen anchors)
+                   (fl>= espd (fl- ally-esc-spd0 0.25))))) ; physics: matches retreating squad escape speed
         (define mobile-e-val
           (for/fold ([mv 0.0]) ([eb (in-list e-buckets)])
             (define ep (sim-bucket-prof eb))
-            (if (fl> (sim-unit-profile-speed ep) 0.5) ; physics: mobile combat unit speed > 0.5 tps
+            (if (can-pursue-ally? ep)
                 (fl+ mv (fl* (exact->inexact (sim-bucket-count0 eb))
                              (flmax 25.0 (sim-unit-profile-value ep))))
                 mv)))
@@ -1713,7 +2128,7 @@
         (define min-mobile-enemy-dist
           (for/fold ([md 999.0]) ([eb (in-list e-buckets)])
             (define ep (sim-bucket-prof eb))
-            (if (fl> (sim-unit-profile-speed ep) 0.5)
+            (if (can-pursue-ally? ep)
                 (for/fold ([md2 md]) ([ab (in-list a-buckets)])
                   (define dx (fl- (sim-bucket-cx ab) (sim-bucket-cx eb)))
                   (define dy (fl- (sim-bucket-cy ab) (sim-bucket-cy eb)))
@@ -1766,12 +2181,15 @@
               SIM-COMMIT-RATIO-BASE))
         (define req-ratio
           (cond
-            [(or timing-commit? (memq posture '(counter-timing cheese-commit)))
+            [(and (or timing-commit? (memq posture '(counter-timing cheese-commit)))
+                  (not fortified-turtle?))
              (if zerg-offcreep-melee-vs-armored-ranged?
                  1.12 ; governor-param: >=1.12x off-creep Zerg melee commit floor vs Armored ranged balls (<180 supply)
                  SIM-COMMIT-RATIO-TIMING)]
             [(fl< eff-choke SIM-NARROW-CHOKE-MAX)
              (if has-neural-lam? (flmax 1.18 (fl+ 0.18 neural-base-ratio)) SIM-COMMIT-RATIO-CHOKE)] ; governor-param: narrow-choke premium
+            [fortified-turtle?
+             (flmax 1.12 neural-base-ratio)] ; governor-param: >=1.12x commit floor against fortified static-defense/siege turtles
             [else
              (if zerg-offcreep-melee-vs-armored-ranged?
                  (flmax 1.12 neural-base-ratio) ; governor-param: >=1.12x off-creep Zerg melee floor
@@ -1847,11 +2265,16 @@
                ;; Bellman reinforcement gating: when `can-reinforce?` is #f (zero combat production/tech & <600 bank,
                ;; d(Army)/dt = 0), waiting cannot grow critical mass so >=6 AA units inside 18.5t dive immediately;
                ;; when `can-reinforce?` is #t, mass capital-air strictly requires >=1.08x trade (or maxed >=0.88x)!
-               (if (and can-reinforce? mass-cap-or-siege?)
-                   (or (fl>= trade-ratio 1.08) ; governor-param: >= 1.08x required before diving mass capital-air fleet
-                       (and maxed-supply? (fl>= trade-ratio 0.88))) ; pro-data: maxed siege-breaker capital dive floor
+               (if (and can-reinforce? (or mass-cap-or-siege? fortified-turtle?))
+                   (or (fl>= trade-ratio 1.08) ; governor-param: >= 1.08x required before diving fortified capital-air fleet
+                       (and (= static-def-cnt 0) ; physics: 0 static defense open-field capital-air engagement
+                            (fl>= trade-ratio 0.92) ; governor-param: >= 0.92x parity trade with dedicated AA counter-ball
+                            (>= ally-aa-cnt 6) ; pro-data: >= 6 dedicated AA units
+                            (fl>= ally-aa-val (fl* 1.25 (flmax 1.0 cap-air-val)))) ; governor-param: >= 1.25x AA value over capital hulls
+                       (and maxed-supply?
+                            (fl>= trade-ratio (if (>= static-def-cnt 4) 1.02 0.88)))) ; pro-data: maxed siege-breaker capital dive floor
                    (or (fl>= trade-ratio 0.85) ; governor-param: >= 0.85x rollout trade dive
-                       (and (>= ally-aa-cnt 6) ; pro-data: >= 6 AA units dive when d(Army)/dt = 0 or vs <=3 capital ships
+                       (and (>= ally-aa-cnt 6) ; pro-data: >= 6 AA units dive when d(Army)/dt = 0 or vs <=3 unfortified capital ships
                             (or (not can-reinforce?)
                                 (fl>= ally-aa-val (fl* 1.25 (flmax 1.0 cap-air-val)))))))))
         (define favorable-artillery-dive?
@@ -1899,10 +2322,53 @@
                    (and (fl> first-loss-frac 0.25) ; physics: >= 25% closing loss into artillery kill zone
                         (fl< trade-ratio 0.70))))) ; governor-param: < 0.70x outgunned artillery trade ratio
 
+        (define has-fortification-or-siege?
+          (or fortified-turtle?
+              (>= static-def-cnt 1) ; physics: >= 1 defensive structure / battery
+              (>= siege-cnt 1)      ; physics: >= 1 siege anchor
+              (>= cap-air-cnt 1)))  ; physics: >= 1 capital ship
+        (define max-ally-poke-rng
+          (for/fold ([mr 0.0]) ([ab (in-list a-buckets)])
+            (define ap (sim-bucket-prof ab))
+            (define asym (sim-unit-profile-sym ap))
+            (define pr
+              (case asym
+                [(tempest) (if (> cap-air-cnt 0) 14.0 10.0)] ; physics: 14.0t air / 10.0t ground Tempest poke
+                [(viper) 13.5] ; physics: 9.0t cast + Blinding Cloud / Abduct perimeter reach
+                [(disruptor) 13.5] ; physics: 13.5t Purification Nova travel + blast reach
+                [(swarm-host swarm-host-mp swarm-host-burrowed) 14.0] ; physics: 14.0t Locust wave siege poke
+                [(siege-tank-sieged) 13.0] ; physics: 13.0t Sieged Tank artillery poke
+                [(liberator liberator-ag) (if (has-upgrade-sym? ally-upgrades 'advanced-ballistics) 13.5 10.5)] ; physics: Defender Zone reach
+                [(brood-lord) 10.5] ; physics: 10.0t Brood Lord strike + lunge reach
+                [(colossus) 9.0] ; physics: 9.0t Thermal Lance poke reach
+                [(lurker-burrowed lurker-mp-burrowed) (if (has-upgrade-sym? ally-upgrades 'seismic-spines) 10.0 8.0)] ; physics: Lurker spine reach
+                [else 0.0]))
+            (flmax mr pr)))
+        (define min-enemy-weapon-margin
+          (for/fold ([mm 999.0]) ([eb (in-list real-e-buckets)])
+            (define ep (sim-bucket-prof eb))
+            (define esym (sim-unit-profile-sym ep))
+            (for/fold ([mm2 mm]) ([ab (in-list a-buckets)])
+              (define erng
+                (if (and (eq? esym 'disruptor) (not (sim-bucket-flying? ab)))
+                    11.0 ; physics: 11.0t Purification Nova ground range
+                    (effective-weapon-range ep (sim-bucket-flying? ab) enemy-upgrades)))
+              (if (fl> erng 0.0)
+                  (let* ([dx (fl- (sim-bucket-cx ab) (sim-bucket-cx eb))]
+                         [dy (fl- (sim-bucket-cy ab) (sim-bucket-cy eb))])
+                    (flmin mm2 (fl- (flsqrt (fl+ (fl* dx dx) (fl* dy dy))) erng)))
+                  mm2))))
+        (define siege-breaker-perimeter-poke?
+          (and has-fortification-or-siege?
+               (fl>= max-ally-poke-rng 8.0) ; physics: >= 8.0t long-range siege-breaker present
+               (or (fl> min-enemy-weapon-margin 0.25) ; physics: outside enemy weapon fire inside danger buffer
+                   (and (fl>= max-ally-poke-rng (fl- max-enemy-rng 0.5)) ; physics: siege-breaker matches/outranges fortification
+                        (fl>= min-enemy-weapon-margin -0.75) ; physics: grazing perimeter
+                        (fl<= a-lost-r (fl* 0.08 (flmax 1.0 a-val0))))))) ; governor-param: <= 8% perimeter exposure
+
         (define rec-action
           (cond
             [pure-timed-summons?
-             ;; Never burn permanent army HP fighting expiring free Locusts/Broodlings when host is unexposed
              'retreat]
             [(and undetected-threat? (not commit-favorable?))
              'await-detector]
@@ -1910,23 +2376,32 @@
              'commit]
             [(and can-mobile-retreat? mobile-pursuit-threat?)
              'retreat]
-            [(not in-danger-ring?)
-             ;; Safely outside danger ring: hold clean standoff at standoff-r (>= 18.5t vs Tempests, >= 17.5t vs Tanks)!
+            [(or (not in-danger-ring?) siege-breaker-perimeter-poke?)
              'standoff]
-            ;; Inside danger ring & outgunned: retreat when escaping preserves strictly more value/survival!
             [(and can-mobile-retreat?
+                  (not eff-last-th?)
                   (or (and closing-loss-veto?
                            (or (fl> retreat-net commit-net)
-                               (fl>= escape-frac 0.05)
-                               (fl>= max-enemy-rng 9.0))) ; physics: >= 42% pre-fire closing loss into artillery or escapable danger ring retreats
+                               (fl>= escape-frac 0.05) ; governor-param: >= 5% escapable closing-veto retreat
+                               (fl>= max-enemy-rng 9.0))) ; physics: >= 9.0t artillery closing-veto retreat
                       (and artillery-outgunned?
                            (or (fl>= escape-frac SIM-RETREAT-SURVIVE-MIN)
                                (fl> escape-frac surv-frac)))
+                      (and fortified-turtle?
+                           (fl< trade-ratio req-ratio)
+                           (or (fl>= escape-frac SIM-RETREAT-SURVIVE-MIN)
+                               (fl> retreat-net commit-net)))
                       (and (fl>= escape-frac SIM-RETREAT-SURVIVE-MIN)
                            (or (and (fl< trade-ratio 0.70) ; governor-param: decisive losing local trade ratio threshold
                                     (fl> retreat-net commit-net))
                                (fl> retreat-net (fl+ commit-net (fl* SIM-RETREAT-ADV-MARGIN a-val0)))))))
              'retreat]
+            [(or uphill-blind?
+                 (and fortified-turtle?
+                      (fl< trade-ratio req-ratio)
+                      (or (not can-mobile-retreat?)
+                          (fl<= a-lost-r (fl* 0.05 (flmax 1.0 a-val0)))))) ; governor-param: <= 5% perimeter hold
+             'standoff]
             [else
              'commit]))
 
@@ -1943,6 +2418,47 @@
          cvar-net
          cvar-surv
          cvar-trade)])]))
+
+(define (collect-perception-enemy-entries fp squad-cx squad-cy has-squad? locus-x locus-y radius)
+  (define e-grid (frame-perception-enemy-all-grid fp))
+  (define seen (make-hasheqv))
+  (define acc '())
+  (define (add-list! lst [fort-only? #f])
+    (for ([ee (in-list lst)])
+      (define tag (fp-entry-tag ee))
+      (when (not (hash-has-key? seen tag))
+        (define keep?
+          (or (not fort-only?)
+              (not (fp-entry-bldg? ee))
+              (memq (fp-entry-sym ee)
+                    '(photon-cannon shield-battery bunker planetary-fortress missile-turret
+                      spine-crawler spore-crawler auto-turret nydus-worm nydus-canal
+                      pylon-overcharged nexus))))
+        (when keep?
+          (hash-set! seen tag #t)
+          (set! acc (cons ee acc))))))
+  (add-list! (fp-grid-query-radius e-grid locus-x locus-y radius) #f)
+  (add-list! (fp-grid-query-radius e-grid locus-x locus-y (flmax radius SIM-ATTACK-RAY-HORIZON-TILES)) #t)
+  (when has-squad?
+    (add-list! (fp-grid-query-radius e-grid squad-cx squad-cy SIM-ENGAGE-HORIZON-TILES) #t)
+    (define rdx (fl- locus-x squad-cx))
+    (define rdy (fl- locus-y squad-cy))
+    (define rlen (flsqrt (fl+ (fl* rdx rdx) (fl* rdy rdy))))
+    (when (fl>= rlen 1.0) ; physics: >= 1.0t well-defined attack-ray vector
+      (define ray-x (fl+ locus-x (fl* 12.0 (fl/ rdx rlen)))) ; physics: 12.0t step behind outer target
+      (define ray-y (fl+ locus-y (fl* 12.0 (fl/ rdy rlen))))
+      (add-list! (fp-grid-query-radius e-grid ray-x ray-y 22.0) #t))) ; physics: 12+22 = 34.0t ray reach
+  ;; Connected static-defense / siege / capital cluster extension behind outer structure
+  (define-values (csx csy ccnt)
+    (for/fold ([sx 0.0] [sy 0.0] [n 0]) ([ee (in-list acc)])
+      (if (memq (fp-entry-sym ee)
+                '(photon-cannon shield-battery bunker planetary-fortress spine-crawler spore-crawler
+                  carrier tempest siege-tank-sieged colossus liberator-ag lurker-burrowed lurker-mp-burrowed brood-lord))
+          (values (fl+ sx (fp-entry-x ee)) (fl+ sy (fp-entry-y ee)) (+ n 1))
+          (values sx sy n))))
+  (when (> ccnt 0)
+    (add-list! (fp-grid-query-radius e-grid (fl/ csx (exact->inexact ccnt)) (fl/ csy (exact->inexact ccnt)) 16.0) #t)) ; physics: 16.0t cluster link
+  acc)
 
 (define (evaluate-perception-engagement fp squad-tags locus-x locus-y
                                         #:radius [radius SIM-ENGAGE-HORIZON-TILES]
@@ -1966,12 +2482,10 @@
          (hash-set! seen-squad-tags t #t)
          (define u (fp-ally-unit-by-tag fp t))
          (if u (cons u acc) acc)))
-     (define-values (scx scy scnt)
-       (for/fold ([sx 0.0] [sy 0.0] [n 0]) ([u (in-list ally-recs)])
-         (let-values ([(ux uy) (u-xy u locus-x locus-y)])
-           (values (fl+ sx ux) (fl+ sy uy) (+ n 1)))))
-     (define squad-cx (if (> scnt 0) (fl/ scx (exact->inexact scnt)) locus-x))
-     (define squad-cy (if (> scnt 0) (fl/ scy (exact->inexact scnt)) locus-y))
+     (define-values (med-cx med-cy scnt)
+       (compute-allied-vanguard-medoid ally-recs locus-x locus-y #f))
+     (define squad-cx (if (> scnt 0) med-cx locus-x))
+     (define squad-cy (if (> scnt 0) med-cy locus-y))
      (define nearby-medivacs
        (if (zero? scnt)
            '()
@@ -1984,7 +2498,7 @@
                  (cons (fp-entry-unit ae) macc)
                  macc))))
      (define enemy-entries
-       (fp-grid-query-radius (frame-perception-enemy-all-grid fp) locus-x locus-y radius))
+       (collect-perception-enemy-entries fp squad-cx squad-cy (> scnt 0) locus-x locus-y radius))
      (define enemy-units
        (for/list ([ee (in-list enemy-entries)] #:when (not (fp-entry-bldg? ee)))
          (fp-entry-unit ee)))

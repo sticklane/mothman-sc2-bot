@@ -586,6 +586,10 @@
     (max (ht-int owm-cal-units sym 0)
          (ht-int owm-known-units sym 0)
          (ht-int fp-enemy-units sym 0)))
+  (define enemy-kb-we (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
+  (define (enemy-bldg-cnt-we sym)
+    (max (ht-int enemy-kb-we sym 0)
+         (if (frame-perception? fp) (fp-enemy-count fp sym) 0)))
   (define raw-owm-rush-floor
     (max (owm-inferred-proxy-rush-floor owm)
          (owm-control-signals-inferred-proxy-rush-floor sig)
@@ -612,9 +616,16 @@
 
   ;; Situation Regime Inference from OWM (2-base/sharp timing vs capital-air/passive turtle)
   (define anchors-ht (macro-step-input-anchors-xy input))
+  (define enemy-static-fort-cnt
+    (+ (enemy-bldg-cnt-we 'photon-cannon)
+       (enemy-bldg-cnt-we 'shield-battery)
+       (enemy-bldg-cnt-we 'planetary-fortress)
+       (enemy-bldg-cnt-we 'bunker)
+       (enemy-bldg-cnt-we 'spine-crawler)))
   (define turtle-cnt
     (max (owm-control-signals-enemy-siege-or-turtle-count sig)
-         (if sum (opponent-world-summary-enemy-siege-or-turtle-count sum) 0)))
+         (if sum (opponent-world-summary-enemy-siege-or-turtle-count sum) 0)
+         (quotient enemy-static-fort-cnt 2))) ; pro-data: >= 6 static fortifications (>= 3 pairs) marks fortified turtle wall
   (define enemy-est-bases
     (max 1
          (owm-estimated-enemy-bases owm)
@@ -1044,10 +1055,6 @@
          (if (or mined-out-emergency-expand? patch-halving-due? sat-expand-due? bank-surge-due?)
              (add1 t-bases)
              t-bases)))
-  (define enemy-kb-we (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
-  (define (enemy-bldg-cnt-we sym)
-    (max (ht-int enemy-kb-we sym 0)
-         (if (frame-perception? fp) (fp-enemy-count fp sym) 0)))
   (define enemy-2base-tech-prod-active?
     (or (> (+ (enemy-bldg-cnt-we 'robotics-facility)
               (enemy-bldg-cnt-we 'stargate)
@@ -1212,12 +1219,52 @@
              (or (eq? race 'Zerg)
                  (>= sec 365.0) ; pro-data: >= 6:05 P/T 4th Nexus/CC after 6m 3-base standing-army spike
                  (>= workers 50))))) ; pro-data: >= 50w 3-base saturation unlocks P/T 4th base
+  (define have-prod-slots-b5
+    (case race
+      [(Terran)  (+ have-combat-facs
+                    (count-equivalent-structures tot 'barracks-reactor)
+                    (count-equivalent-structures tot 'factory-reactor)
+                    (count-equivalent-structures tot 'starport-reactor))]
+      [(Protoss) have-combat-facs]
+      [else      8])) ; physics: Zerg Larva queues scale directly across Hatcheries + Queens
+  (define b5-bank-escape?
+    (>= (- (resource-ledger-avail-min ledger) larva-spend-headroom) 1200)) ; governor-param: >= 1200M mineral bank surge unlocks 5th+ base
+  (define b5-army-parity-ok?
+    (if cap-air-turtle-regime?
+        (or threat-covered?
+            (>= ally-army-sup (* 0.60 s-safe)) ; governor-param: >= 0.60x safety floor vs passive capital-air turtle
+            bank-surge-due?)
+        (and threat-covered?
+             (or (<= bel-enemy-sup 0.0)
+                 (>= ally-army-sup
+                     (* (if (<= enemy-est-bases 3) 0.85 0.70) ; governor-param: >= 0.85x parity vs <=3b timing flood, >= 0.70x vs 4+b
+                        bel-enemy-sup))))))
+  (define b5-unlocked?
+    (or (and (eq? race 'Zerg) b4-unlocked? threat-covered?) ; physics: Zerg Hatcheries scale Larva production directly once home threat covered
+        mined-out-emergency-expand?
+        b5-bank-escape?
+        (and b4-patches-low?
+             (or (eq? race 'Zerg) (>= have-prod-slots-b5 8))) ; pro-data: >= 8 production slots required before P/T 5th base
+        (and b4-unlocked?
+             (>= have-prod-slots-b5 8) ; pro-data: >= 8 production slots required before P/T 5th base
+             b5-army-parity-ok?)))
+  (define b6-unlocked?
+    (or (and (eq? race 'Zerg) b5-unlocked?)
+        mined-out-emergency-expand?
+        b5-bank-escape?
+        (and b5-unlocked?
+             (or cap-air-turtle-regime?
+                 (>= have-prod-slots-b5 10))))) ; pro-data: >= 10 production slots required before P/T 6th+ non-turtle base
   (define desired-bases-raw
     (cond
       [(and (>= desired-bases-unclamped 3) (not b3-unlocked?))
        (max 2 t-bases)]
       [(and (>= desired-bases-unclamped 4) (not b4-unlocked?))
        (max 3 t-bases)]
+      [(and (>= desired-bases-unclamped 5) (not b5-unlocked?))
+       (max 4 t-bases)]
+      [(and (>= desired-bases-unclamped 6) (not b6-unlocked?))
+       (max 5 t-bases)]
       [else desired-bases-unclamped]))
   (define one-base-stabilized-nat-due?
     (and (= t-bases 1)
@@ -1918,6 +1965,8 @@
        (max pro-geysers0 8)]
       [(and cap-air-turtle-regime? (>= r-bases 3) (< (macro-step-input-gas input) 450)) ; physics: < 450G funds 3-base 6-gas anti-capital tech
        (max pro-geysers0 6)]
+      [(and (eq? race 'Terran) (>= r-bases 2) (>= t-bases 3) (>= workers 34)) ; pro-data: >= 34 SCVs with 3rd Terran CC unlocks 3rd-4th Refineries
+       (max pro-geysers0 4)]
       [post-pressure-catchup?
        (max pro-geysers0 (if (and (>= t-bases 2) (>= workers 18)) 2 1))] ; pro-data: >= 18w on 2 started bases recovers 2nd geyser
       [else pro-geysers0]))
@@ -1932,7 +1981,9 @@
        8]
       [(>= workers 50) 6] ; pro-data: >= 50 workers unlocks 5th-6th geysers (preserving 32+ mineral workers)
       [(and (>= workers 45) (>= r-bases 3) cap-air-turtle-regime?) 6] ; pro-data: >= 45w on 3+ bases funds 6-gas anti-capital fleet
-      [(>= workers 37) 4] ; pro-data: >= 37 workers unlocks 3rd-4th geysers
+      [(or (>= workers 37) ; pro-data: >= 37 workers unlocks 3rd-4th geysers
+           (and (eq? race 'Terran) (>= r-bases 2) (>= t-bases 3) (>= workers 34))) ; pro-data: >= 34 SCVs with 3rd Terran CC unlocks 3rd-4th Refineries
+       4]
       [(>= workers 20) 2] ; pro-data: >= 20 workers unlocks 2nd geyser
       [(and post-pressure-catchup? (>= workers 18) (>= t-bases 2)) 2] ; pro-data: >= 18w with Natural started unlocks 2nd geyser
       [else            1]))

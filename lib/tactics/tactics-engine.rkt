@@ -26,6 +26,7 @@
  (struct-out tactics-engine-state)
  make-tactics-engine-state
  reset-tactics-engine-state!
+ assert-squads-pairwise-disjoint!
  assert-disjoint-squad-commands!
  record-batches-in-order-ledger!
  step-tactics-engine!)
@@ -40,22 +41,47 @@
   #:mutable
   #:transparent)
 
+;; Weak per-instance membership & CG-sync cache (preserves 2-field struct ABI)
+(define engine-membership-cache-ht (make-weak-hasheq))
+
 (define (make-tactics-engine-state)
   (tactics-engine-state
    (make-squad-registry)
    (make-squad-ability-state)))
 
 (define (reset-tactics-engine-state! st)
+  (hash-remove! engine-membership-cache-ht st)
   (reset-squad-registry! (tactics-engine-state-registry st))
   (reset-squad-ability-state! (tactics-engine-state-ability-state st)))
 
 ;; -----------------------------------------------------------------------------
-;; 2. Hard Runtime Invariant Gate (`assert-disjoint-squad-commands!`)
+;; 2. Hard Runtime Invariant Gates (`assert-squads-pairwise-disjoint!` & Commands)
 ;; -----------------------------------------------------------------------------
 
+(define (assert-squads-pairwise-disjoint! reg squad-views)
+  (define seen (make-hasheqv))
+  (for ([sv (in-list squad-views)])
+    (define sid (squad-view-id sv))
+    (for ([t (in-list (squad-view-unit-tags sv))])
+      (when (hash-has-key? seen t)
+        (error 'assert-squads-pairwise-disjoint!
+               "unit tag ~a appears in both ~a and ~a"
+               t (hash-ref seen t) sid))
+      (when reg
+        (define owner (squad-registry-owner-of reg t))
+        (when (and owner (not (eq? owner sid)))
+          (error 'assert-squads-pairwise-disjoint!
+                 "unit tag ~a owned by ~a in registry but listed in ~a"
+                 t owner sid)))
+      (hash-set! seen t sid)))
+  #t)
+
 (define (assert-disjoint-squad-commands! reg batches)
-  (define acted-tags (make-hasheqv))
-  (for ([b (in-list batches)])
+  (cond
+    [(null? batches) #t]
+    [else
+     (define acted-tags (make-hasheqv))
+     (for ([b (in-list batches)])
     (unless (tactical-command-batch? b)
       (error 'assert-disjoint-squad-commands! "expected tactical-command-batch, got ~v" b))
     (define sid (tactical-command-batch-squad-id b))
@@ -91,7 +117,7 @@
                "duplicate same-tick command for unit tag ~a (~a vs ~a)"
                t (hash-ref acted-tags t) sid))
       (hash-set! acted-tags t sid)))
-  #t)
+     #t]))
 
 ;; -----------------------------------------------------------------------------
 ;; 3. Control-Group Sync & Order-Ledger Recording
@@ -203,16 +229,32 @@
        (step-squad-registry! reg fp owm intent
                              #:ally-upgrades ally-upgrades
                              #:chokes chokes))
+     (define cur-mem-sig
+       (for/list ([sv (in-list squad-views)])
+         (cons (squad-view-id sv) (squad-view-unit-tags sv))))
+     (define prev-cache (hash-ref engine-membership-cache-ht st #f))
+     (define mem-unchanged?
+       (and (vector? prev-cache)
+            (equal? cur-mem-sig (vector-ref prev-cache 0))))
+     (unless mem-unchanged?
+       (assert-squads-pairwise-disjoint! reg squad-views))
      (define cam-reqs
        (compute-squad-camera-requests fp squad-views home-breach? effects))
      (define batches
        (step-squad-micro! reg ab-st fp squad-views budget oledger
                           #:ally-upgrades ally-upgrades
                           #:effects effects))
-     (assert-disjoint-squad-commands! reg batches)
+     (when (pair? batches)
+       (assert-disjoint-squad-commands! reg batches))
      (when commit-ledger?
        (record-batches-in-order-ledger! oledger batches (fairplay-tactical-budget-frame budget)))
-     (define cg-sync (build-control-group-sync squad-views budget))
+     (define cg-map (fairplay-tactical-budget-assigned-control-groups budget))
+     (define cg-sync
+       (if (and mem-unchanged? (equal? cg-map (vector-ref prev-cache 1)))
+           (vector-ref prev-cache 2)
+           (let ([sync (build-control-group-sync squad-views budget)])
+             (hash-set! engine-membership-cache-ht st (vector cur-mem-sig cg-map sync))
+             sync)))
      (tactics-step-result st
                           batches
                           cam-reqs

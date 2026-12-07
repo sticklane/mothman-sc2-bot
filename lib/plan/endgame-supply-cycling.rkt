@@ -973,6 +973,7 @@
          #:researched-upgrades [researched-upgrades '()]
          #:under-immediate-attack? [under-immediate-attack? #f]
          #:require-air-hunter-headroom? [require-air-hunter-headroom? #f]
+         #:believed-enemy-air-val [believed-enemy-air-val #f]
          #:perception [fp #f])
   (define race (normalize-race-sym raw-race))
   (define supply-used (exact->inexact raw-supply-used))
@@ -1033,6 +1034,28 @@
         (set! ally-cy-sum (+ ally-cy-sum uy))
         (set! ally-pos-cnt (add1 ally-pos-cnt)))))
 
+  (define enemy-air-present?
+    (or (and (real? believed-enemy-air-val)
+             (> believed-enemy-air-val 0.0))
+        (for/or ([en (in-list eff-enemies)]
+                 #:when (armed-enemy-combat-entity? en))
+          (memq (entity-sym en)
+                '(mutalisk corruptor brood-lord viper viking viking-fighter
+                  banshee liberator liberator-ag battlecruiser raven
+                  phoenix void-ray oracle carrier tempest mothership)))))
+  (define excess-corruptor-cnt
+    (if (and (eq? race 'Zerg)
+             (not enemy-air-present?)
+             (> (hash-ref live-counts 'corruptor 0) 10) ; governor-param: preserve <= 10 Corruptors for BroodLord morphs
+             (or (> (ht-cnt ready-bldg-counts 'greater-spire) 0)
+                 (>= min-bank 3000.0))) ; governor-param: >= 3000M late-game bank unlocks dead-weight Corruptor cycling
+        (- (hash-ref live-counts 'corruptor 0) 10) ; governor-param: excess Corruptors above 10-unit reserve
+        0))
+  (when (> excess-corruptor-cnt 0)
+    (set! clutter-supply
+          (+ clutter-supply
+             (* 2.0 (exact->inexact excess-corruptor-cnt))))) ; physics: 2.0 supply per excess Corruptor
+
   ;; Candidate T3 / high-gas units for this race
   ;; On gas-rich / mineral-poor (< 500M, >= 1200G) split maps, prioritize unlocked
   ;; gas-dense morphs/casters (archon, high-templar, viper, infestor, ghost) first
@@ -1087,6 +1110,14 @@
         (set! blocked-t3 (cons u blocked-t3))
         (set! blocked-sup-demand (+ blocked-sup-demand (max 2.0 need-sup))))))
   (set! fundable-t3 (reverse fundable-t3))
+  (when (and (> excess-corruptor-cnt 0)
+             (< supply-left SC2-ENDGAME-T1-SUPPRESS-MAX-SUPPLY-LEFT))
+    (when (null? blocked-t3)
+      (set! blocked-t3 '(brood-lord)))
+    (set! blocked-sup-demand
+          (max blocked-sup-demand
+               (min SC2-ENDGAME-RAID-MAX-SUPPLY
+                    (* 2.0 (exact->inexact excess-corruptor-cnt)))))) ; physics: 2.0 supply freed per cycled Corruptor
   (set! blocked-t3
         (if gas-rich-min-poor?
             (sort (reverse blocked-t3)
@@ -1116,6 +1147,7 @@
      ;; (a) L2 T1 Production Suppression while supply-left < 8 and gas >= 400 (or reserving air-hunter headroom)
      (define suppress-t1?
        (or air-headroom-pinched?
+           (> excess-corruptor-cnt 0)
            (and (< supply-left SC2-ENDGAME-T1-SUPPRESS-MAX-SUPPLY-LEFT)
                 (>= gas-bank SC2-ENDGAME-T1-SUPPRESS-MIN-GAS))))
      (define suppressed-types
@@ -1123,7 +1155,8 @@
          [(not suppress-t1?) '()]
          [air-headroom-pinched?
           (case race
-            [(Zerg)    '(zergling baneling roach ravager lurker queen ultralisk infestor)]
+            [(Zerg)    (append '(zergling baneling roach ravager lurker queen ultralisk infestor)
+                               (if (> excess-corruptor-cnt 0) '(corruptor) '()))]
             [(Protoss) '(zealot stalker adept sentry immortal colossus disruptor archon high-templar dark-templar)]
             [else      '(marine marauder reaper hellion hellbat widow-mine siege-tank cyclone thor ghost)])]
          [else
@@ -1132,6 +1165,7 @@
              (define ling-sup (* 0.5 (hash-ref live-counts 'zergling 0)))
              (define ling-upgraded? (memq 'adrenal-glands researched-upgrades))
              (append '(roach)
+                     (if (> excess-corruptor-cnt 0) '(corruptor) '())
                      (if (or (>= ling-sup SC2-ENDGAME-RUNBY-RESERVE-SUPPLY)
                              (not ling-upgraded?))
                          '(zergling)
@@ -1240,7 +1274,9 @@
                                  (let ([csym (entity-sym u)])
                                    (and csym
                                         (unit-belongs-to-race? csym race)
-                                        (memq csym SC2-ENDGAME-EXPENDABLE-RAID-UNITS)))))
+                                        (or (memq csym SC2-ENDGAME-EXPENDABLE-RAID-UNITS)
+                                            (and (eq? csym 'corruptor)
+                                                 (> excess-corruptor-cnt 0)))))))
             (define csym (entity-sym u))
             (define tag (entity-tag u))
             (define-values (_mc _gc usup) (unit-cumulative-cost-supply csym))
@@ -1278,23 +1314,26 @@
         (define desired-raid-sup
           (clamp-fl blocked-sup-demand SC2-ENDGAME-RAID-MIN-SUPPLY SC2-ENDGAME-RAID-MAX-SUPPLY))
 
-        (define-values (sel-tags-rev sel-sup _mar-used)
-          (for/fold ([tags '()] [acc-sup 0.0] [m-used 0])
+        (define-values (sel-tags-rev sel-sup _mar-used _cor-used)
+          (for/fold ([tags '()] [acc-sup 0.0] [m-used 0] [cor-used 0])
                     ([c (in-list sorted-candidates)])
             (define tag (vector-ref c 0))
             (define csym (vector-ref c 1))
             (define usup (vector-ref c 2))
             (cond
               [(>= acc-sup desired-raid-sup)
-               (values tags acc-sup m-used)]
+               (values tags acc-sup m-used cor-used)]
               [(> (+ acc-sup usup) SC2-ENDGAME-RAID-MAX-SUPPLY)
-               (values tags acc-sup m-used)]
+               (values tags acc-sup m-used cor-used)]
               [(and (eq? csym 'marine) (>= m-used max-peelable-marines))
-               (values tags acc-sup m-used)]
+               (values tags acc-sup m-used cor-used)]
+              [(and (eq? csym 'corruptor) (>= cor-used excess-corruptor-cnt))
+               (values tags acc-sup m-used cor-used)]
               [else
                (values (cons tag tags)
                        (+ acc-sup usup)
-                       (if (eq? csym 'marine) (add1 m-used) m-used))])))
+                       (if (eq? csym 'marine) (add1 m-used) m-used)
+                       (if (eq? csym 'corruptor) (add1 cor-used) cor-used))])))
 
         (if (>= sel-sup SC2-ENDGAME-RAID-MIN-SUPPLY)
             (maxout-cycling-directive

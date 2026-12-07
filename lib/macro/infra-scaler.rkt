@@ -394,10 +394,15 @@
       (+ (ht-fl comp-mix 'raven 0.0)
          (ht-fl comp-mix 'banshee 0.0)
          (ht-fl comp-mix 'battlecruiser 0.0)))
+    (define sp-need-detector-tl?
+      (or (>= sp1-cloak-risk 0.40) ; governor-param: >= 0.40 cloak risk guarantees >= 1 StarportTechLab on >= 2 Starports
+          (owm-control-signals-requires-detection? sig-addon)
+          (and sum-in (opponent-world-summary-requires-detection? sum-in))))
     (define multi-sp-mixed?
       (and (eq? fac 'starport)
            (>= n-rdy 2)
            (or cap-air-addon? ; physics: >= 2 Starports vs capital air or post-FusionCore always guarantees >= 1 TechLab
+               sp-need-detector-tl?
                (> (count-equivalent-structures tot 'fusion-core) 0)
                (>= (ht-fl comp-mix 'raven 0.0) 0.05) ; governor-param: >= 0.05 Raven share guarantees >= 1 StarportTechLab
                (>= (ht-fl comp-mix 'battlecruiser 0.0) 0.05) ; governor-param: >= 0.05 BC share guarantees >= 1 StarportTechLab
@@ -870,18 +875,41 @@
               (enemy-capital-or-heavy-air-input? input)))
        (define rdy-refineries
          (+ (ht-int rdy 'refinery 0) (ht-int rdy 'refinery-rich 0)))
+       (define rdy-assimilators
+         (+ (ht-int rdy 'assimilator 0) (ht-int rdy 'assimilator-rich 0)))
+       (define enemy-cap-ships-inf
+         (let ([cal-u (owm-calibrated-unit-counts owm)]
+               [kn-u (if sum (opponent-world-summary-known-unit-counts sum) (hasheq))]
+               [fp-i (macro-step-input-perception input)]
+               [anc-i (macro-step-input-anchors-xy input)])
+           (max (if (hash? anc-i) (ht-fl anc-i 'enemy-capital-air-count 0.0) 0.0)
+                (for/fold ([cs 0.0]) ([s (in-list '(tempest carrier battlecruiser brood-lord mothership))])
+                  (+ cs (max (ht-fl cal-u s 0.0)
+                             (ht-fl kn-u s 0.0)
+                             (if (frame-perception? fp-i)
+                                 (exact->inexact (fp-enemy-count fp-i s))
+                                 0.0)))))))
+       (define protoss-cap-sg-target
+         (if (and (eq? race 'Protoss)
+                  (>= r-bases 4) ; pro-data: >= 4 bases funds multi-Stargate capital-air counter production
+                  (>= rdy-assimilators 3) ; physics: >= 3 Assimilators sustains >= 2 Stargates
+                  (>= workers 44) ; pro-data: >= 44w 4-base economy
+                  (>= enemy-cap-ships-inf 3.0)) ; pro-data: >= 3 enemy Tempests/Carriers/BCs demands 2..3 Stargates
+             (if (and (>= enemy-cap-ships-inf 5.0) (>= rdy-assimilators 5) (>= workers 54)) 3 2) ; pro-data: 3 Stargates vs >= 5 capital ships
+             0))
        (define terran-mech-air-heavy?
          (and (eq? race 'Terran)
               (or terran-cap-air-active?
                   (>= (+ fac-share sp-share) INFRA-MECH-AIR-HEAVY-SHARE))))
        (define protoss-tech-heavy?
          (and (eq? race 'Protoss)
-              (>= (+ robo-share sg-share) INFRA-MECH-AIR-HEAVY-SHARE)
-              (or (>= sg-share 0.30) ; pro-data: >= 30% Stargate fleet share justifies Skytoss Gateway pacing
-                  (> (count-equivalent-structures tot 'fleet-beacon) 0)
-                  (and sum
-                       (opponent-world-summary-requires-anti-air? sum)
-                       (>= sg-share 0.22))))) ; pro-data: >= 22% Stargate share prevents ground Robo wars classifying as Skytoss
+              (or (> protoss-cap-sg-target 0)
+                  (and (>= (+ robo-share sg-share) INFRA-MECH-AIR-HEAVY-SHARE)
+                       (or (>= sg-share 0.30) ; pro-data: >= 30% Stargate fleet share justifies Skytoss Gateway pacing
+                           (> (count-equivalent-structures tot 'fleet-beacon) 0)
+                           (and sum
+                                (opponent-world-summary-requires-anti-air? sum)
+                                (>= sg-share 0.22))))))) ; pro-data: >= 22% Stargate share prevents ground Robo wars classifying as Skytoss
 
        (define pro-prim-cap
          (if (eq? race 'Terran)
@@ -928,7 +956,9 @@
        (define prim-backbone-deficit?
          (< (count-equivalent-structures tot prim-sym) prim-backbone-floor))
        (define tech-fac-deficit?
-         (or (and terran-mech-air-heavy?
+         (or (and (> protoss-cap-sg-target 0)
+                  (< (count-equivalent-structures tot 'stargate) protoss-cap-sg-target))
+             (and terran-mech-air-heavy?
                   (< (+ (count-equivalent-structures tot 'factory)
                         (count-equivalent-structures tot 'starport))
                      (if (>= r-bases 4) 7 5))) ; pro-data: >= 5..7 Factory+Starport slots under Mech/Air regime
@@ -1055,6 +1085,7 @@
              (if (and (memq f '(factory starport robotics-facility stargate))
                       (>= g-single INFRA-LOW-GAS-DRAIN-FLOOR))
                  (max (if (and (eq? f 'starport) terran-cap-air-active? (>= rdy-refineries 2)) 2 0) ; physics: >= 2 Refineries sustains >= 2 Starports vs capital air
+                      (if (eq? f 'stargate) protoss-cap-sg-target 0)
                       (if (>= comp-f-share 0.08) 1 0) ; physics: >= 8% share unlocks 1st facility if >= 1 geyser active
                       (inexact->exact
                        (ceiling (/ (* INFRA-THROUGHPUT-HEADROOM psi-g g-combat-avail)
@@ -1130,11 +1161,12 @@
                         2]
                        [else 0])]
                     [(stargate)
-                     (cond
-                       [(and (>= comp-f-share 0.48) (>= r-bases 4) (>= workers 50)) 4] ; pro-data: 4 Stargates on 4+ bases
-                       [(and (>= comp-f-share 0.38) (>= r-bases 3) (>= workers 42)) 3] ; pro-data: 3 Stargates on 3+ bases
-                       [(and (>= comp-f-share 0.22) (>= r-bases 2) (>= workers 34)) 2] ; pro-data: 2 Stargates air counter
-                       [else 0])]
+                     (max protoss-cap-sg-target
+                          (cond
+                            [(and (>= comp-f-share 0.48) (>= r-bases 4) (>= workers 50)) 4] ; pro-data: 4 Stargates on 4+ bases
+                            [(and (>= comp-f-share 0.38) (>= r-bases 3) (>= workers 42)) 3] ; pro-data: 3 Stargates on 3+ bases
+                            [(and (>= comp-f-share 0.22) (>= r-bases 2) (>= workers 34)) 2] ; pro-data: 2 Stargates air counter
+                            [else 0]))]
                     [(robotics-facility)
                      (cond
                        [(and (>= comp-f-share 0.45) (>= r-bases 4) (>= workers 52)) 3] ; pro-data: 3 Robos on 4+ bases
@@ -1215,11 +1247,15 @@
                         (>= (resource-ledger-avail-min ledger)
                             (+ (sc2-tech-node-min-cost fnode) 150))))) ; physics: 150M reserve keeps ready Siege Tank/Immortal slot fed
              (define want-cap-sp2-early?
-               (and (eq? f 'starport)
-                    terran-cap-air-active?
-                    (< have-tot 2)
-                    (>= rdy-refineries 2) ; physics: >= 2 Refineries sustains 2nd Starport commit/escrow vs capital air
-                    (= pend 0)))
+               (or (and (eq? f 'starport)
+                        terran-cap-air-active?
+                        (< have-tot 2)
+                        (>= rdy-refineries 2) ; physics: >= 2 Refineries sustains 2nd Starport commit/escrow vs capital air
+                        (= pend 0))
+                   (and (eq? f 'stargate)
+                        (> protoss-cap-sg-target 0)
+                        (< have-tot protoss-cap-sg-target)
+                        (= pend 0))))
              (when (or (and gas-liquidity-ok? min-liquidity-ok?)
                        want-cap-sp2-early?)
                (define tier (if (> bank-flush-sec 6.0) 'T2-macro 'T2-macro))
@@ -1254,12 +1290,16 @@
                                (max 4.0 r-m))
                             INFRA-BACKBONE-RESERVE-SEC)))
                  (define want-cap-sp2-res?
-                   (and (eq? f 'starport)
-                        terran-cap-air-active?
-                        (< have-tot 2)
-                        (>= rdy-refineries 2) ; physics: >= 2 Refineries sustains 2nd Starport escrow vs capital air
-                        (= pend 0)
-                        (<= (length (resource-ledger-reservations ledger)) 2)))
+                   (and (= pend 0)
+                        (or (and (eq? f 'starport)
+                                 (<= (length (resource-ledger-reservations ledger)) 2)
+                                 terran-cap-air-active?
+                                 (< have-tot 2)
+                                 (>= rdy-refineries 2)) ; physics: >= 2 Refineries sustains 2nd Starport escrow vs capital air
+                            (and (eq? f 'stargate)
+                                 (<= (length (resource-ledger-reservations ledger)) 4) ; governor-param: <= 4 escrows keeps 2nd/3rd Stargate active alongside Forge/upgs
+                                 (> protoss-cap-sg-target 0)
+                                 (< have-tot protoss-cap-sg-target)))))
                  (when (or want-backbone-res? want-cap-sp2-res?)
                    (ledger-reserve! ledger (struct-copy ledger-request freq [tier 'T1-core]))))))))]
 
@@ -1458,7 +1498,7 @@
                           (min 2 (max 2 pro-bays))] ; pro-data: >= 45% ground share on 3b with active Forge #1 unlocks 2nd Forge (<= 2)
                          [(or (>= p-ground-w 0.15)
                               two-base-bay-rebuild-ok?
-                              (and (>= r-bases 3) (>= workers 42) (>= sec 390.0))) ; pro-data: >= 3b 42w unlocks Forge #1 for outer PhotonCannons & upgrades
+                              (and (>= r-bases 3) (>= workers 36))) ; pro-data: >= 3b 36w promptly rebuilds/unlocks Forge #1
                           1]
                          [else 0])))]
         [else
@@ -1523,18 +1563,37 @@
               1 ; physics: finish 1st upgrade bay before starting a 2nd bay
               (min 2 want-bays)))
         (when (and (< have-bays eff-want-bays)
-                   (not hold-min-for-ready-tank?)
+                   (or (not hold-min-for-ready-tank?)
+                       (and (= have-bays 0)
+                            (memq bay-sym '(forge engineering-bay evolution-chamber))
+                            (>= r-bases 3)
+                            (>= workers 36))) ; pro-data: never starve 0-count 3-base Forge/EBay/Evo rebuild
                    (tech-prereqs-ready? bay-sym rdy units r-upgs))
           (define bnode (lookup-sc2-tech-node bay-sym))
           (define armory-mech-air-t1?
             (and (eq? bay-sym 'armory)
                  (or (>= (max 0.0 (- mech-air-w (ht-fl comp-mix 'medivac 0.0))) 0.32) ; pro-data: >= 0.32 Fac+Starport combat share promotes Armory to T1-core
                      (enemy-capital-or-heavy-air-input? input))))
+          (define destroyed-bay-upg-done?
+            (case bay-sym
+              [(forge)
+               (ormap (lambda (u) (memq u r-upgs))
+                      '(protoss-ground-weapons-1 protoss-ground-armor-1 protoss-shields-1))]
+              [(engineering-bay)
+               (ormap (lambda (u) (memq u r-upgs))
+                      '(terran-infantry-weapons-1 terran-infantry-armor-1 hisec-auto-tracking))]
+              [(evolution-chamber)
+               (ormap (lambda (u) (memq u r-upgs))
+                      '(zerg-melee-weapons-1 zerg-missile-weapons-1 zerg-ground-armor-1))]
+              [else #f]))
           (define first-bay-overdue?
             (and (= have-bays 0)
                  (or (not (eq? bay-sym 'armory)) armory-mech-air-t1?)
                  (or armory-mech-air-t1?
-                     (and (>= r-bases 3) ; pro-data: >= 3 bases overdue 1st Evo/EBay/Forge/Armory guard
+                     (and (>= r-bases 3) ; pro-data: >= 3 bases promptly rebuilds destroyed primary upgrade bay at T1-core
+                          (>= workers 36) ; pro-data: >= 36w 3-base economy sustains primary upgrade bay rebuild
+                          (or destroyed-bay-upg-done? (>= sec 420.0))) ; pro-data: destroyed bay or >= 7:00 overdue 0-bay catchup
+                     (and (>= r-bases 3) ; pro-data: >= 3 bases overdue 0-bay catchup
                           (>= workers 48) ; pro-data: >= 48w mature 3-base economy
                           (>= sec 450.0) ; pro-data: >= 7:30 overdue 0-bay catchup
                           (>= g-upg-bay 0.35))))) ; governor-param: >= 0.35 neural upgrade activation
@@ -1583,6 +1642,7 @@
                        (not (eq? posture 'defend-worker-rush))
                        (<= (length (resource-ledger-reservations ledger))
                            (cond [zerg-combat-evo-due? 2]
+                                 [first-bay-overdue? 2] ; governor-param: <= 2 prior reservations allows destroyed/overdue 0-bay T1-core rebuild
                                  [armory-mech-air-t1? 1] ; governor-param: <= 1 prior reservation allows Mech/Air Armory escrow
                                  [else 0]))) ; governor-param: 0 active reservations in peaceful macro prevents >45s escrow starvation
               (ledger-reserve! ledger (struct-copy ledger-request breq [tier 'T1-core]))))))))

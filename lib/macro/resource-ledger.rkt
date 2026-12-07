@@ -66,6 +66,7 @@
 
 ;; Per-ledger crisis preemption flag & per-engine-state G* hysteresis table (zero global cross-instance state)
 (define *ledger-crisis-preempt-table* (make-weak-hasheq))
+(define *ledger-at-max-supply-cap-table* (make-weak-hasheq))
 (define *stoich-hysteresis-table* (make-weak-hasheq))
 (define *stale-short-slot-wait-table* (make-weak-hasheq))
 (define *ledger-stale-slots-table* (make-weak-hasheq))
@@ -407,6 +408,8 @@
      (macro-step-input-physical-refusals input)
      '()
      '()))
+  (when (>= (macro-step-input-supply-cap input) SC2-MAX-SUPPLY)
+    (hash-set! *ledger-at-max-supply-cap-table* ledger #t))
   (when state-key
     (define since-ht (hash-ref! *stale-short-slot-wait-table* state-key make-hasheq))
     (define stale-ht (make-hasheq))
@@ -803,10 +806,16 @@
                                       (exact->inexact (resource-ledger-avail-min ledger))))]
                [eff-m-rate (max 4.0 (resource-ledger-m-rate-sec ledger))]) ; physics: 4.0 M/s harvest floor
           (<= (/ missing-m eff-m-rate) MACRO-EXPAND-RESERVE-HORIZON))))
+  (define req-sup (ledger-request-supply-cost req))
+  (define supply-ok-for-resv?
+    (or (<= req-sup 0)
+        (not (hash-ref *ledger-at-max-supply-cap-table* ledger #f))
+        (>= (resource-ledger-avail-supply ledger) req-sup)))
   (cond
     [(or (<= h-max 0.0)
          (not slot-reachable?)
          (not expand-window-ok?)
+         (not supply-ok-for-resv?)
          (refusal-active? (resource-ledger-physical-refusals ledger)
                           id
                           (resource-ledger-frame ledger)))
@@ -1026,16 +1035,33 @@
     (clamp-fl (+ (* 0.45 g-army-act) (* 0.30 g-tech-act) (* 0.25 g-upg-act)) 0.35 1.0)) ; governor-param: convex neural gas drive
 
   (define max-gas-slots (* SC2-IDEAL-WORKERS-PER-GEYSER r-geysers))
-  (define eff-gas-taper-floor
-    (if (and (not (memq posture '(defend-rush anti-turtle)))
-             (< w-alive 50)) ; pro-data: pre-50w macro/timing tapers gas above 400G to preserve mineral velocity
-        400.0 ; physics: > 400G pre-saturation opening surplus shifts workers toward mineral production
-        MACRO-GAS-TAPER-FLOOR))
-  (define eff-gas-taper-span
-    (if (<= eff-gas-taper-floor 400.0)
-        400.0 ; governor-param: 400..800G pre-saturation smooth taper span
-        MACRO-GAS-TAPER-SPAN))
   (define m0 (max 0 (macro-step-input-minerals input)))
+  (define avail-g-post (exact->inexact (max 0 (resource-ledger-avail-gas ledger))))
+  (define late-t3-gas-tech-active?
+    (and (>= r-bases 4) ; pro-data: >= 4 ready bases with T3 gas sinks sustains >= 4 geysers (12 workers)
+         (or (>= m0 350) (< g0 MACRO-GAS-TAPER-FLOOR)) ; physics: yield gas lock to minerals when < 350M and already floating >= 450G
+         (> (+ (count-equivalent-structures tot 'templar-archive)
+               (count-equivalent-structures tot 'fleet-beacon)
+               (count-equivalent-structures tot 'robotics-bay)
+               (if (>= m0 600) (count-equivalent-structures tot 'hive) 0) ; physics: >= 600M mineral bank required before locking 12 gas Drones on Hive
+               (count-equivalent-structures tot 'starport-techlab))
+            0)))
+  (define eff-g-bank
+    (if late-t3-gas-tech-active? avail-g-post g0))
+  (define eff-gas-taper-floor
+    (cond
+      [late-t3-gas-tech-active?
+       600.0] ; physics: >= 600G post-commit Vespene bank required before tapering 4+ base T3 gas
+      [(and (not (memq posture '(defend-rush anti-turtle)))
+            (< w-alive 50)) ; pro-data: pre-50w macro/timing tapers gas above 400G to preserve mineral velocity
+       400.0] ; physics: > 400G pre-saturation opening surplus shifts workers toward mineral production
+      [else
+       MACRO-GAS-TAPER-FLOOR]))
+  (define eff-gas-taper-span
+    (cond
+      [late-t3-gas-tech-active? 600.0] ; governor-param: 600..1200G smooth late-game T3 Vespene taper span
+      [(<= eff-gas-taper-floor 400.0) 400.0] ; governor-param: 400..800G pre-saturation smooth taper span
+      [else MACRO-GAS-TAPER-SPAN]))
   (define opening-bo-gas-pull-zero-ok?
     (and (< frame 4032) ; pro-data: < 3:00 (4032f) opening Metabolic Boost / Fast-Factory CC gas-pull window
          (< w-alive 19) ; pro-data: < 19 workers during < 3:00 opening mineral-for-CC/3rd ramp
@@ -1055,8 +1081,12 @@
        0]
       [(> active-gas-pull-count 0)
        (max 1 (min max-gas-slots (- max-gas-slots active-gas-pull-count)))] ; physics: keep >=1 harvester on safe geyser outside Zerg <19w/<3:00 speed pull
-      [(>= g0 eff-gas-taper-floor)
-       (min 3 max-gas-slots)] ; physics: keep >=1 saturated geyser (<=3 workers) during high-gas taper without whipsawing to 0
+      [(and late-t3-gas-tech-active? (< avail-g-post 600.0)) ; physics: < 600G avail Vespene on 4+ bases with T3 tech locks >= 12 gas workers
+       (min 12 max-gas-slots)] ; pro-data: >= 4 saturated geysers (12 workers) feeds HT/Archon/Tempest/Colossus/Viper/BC
+      [(>= eff-g-bank eff-gas-taper-floor)
+       (if (and late-t3-gas-tech-active? (< avail-g-post 1200.0)) ; pro-data: < 1200G 4+ base T3 keeps >= 2 geysers active
+           (min 6 max-gas-slots) ; physics: 2 saturated geysers (6 workers) mid-taper floor on 4+ bases
+           (min 3 max-gas-slots))] ; physics: keep >=1 saturated geyser (<=3 workers) during high-gas taper without whipsawing to 0
       [(and (>= w-alive 20)
             (or (eq? posture 'defend-rush)
                 (>= w-alive 50) ; pro-data: >= 50w 3-base saturation sustains >= 6 gas workers continuously
@@ -1092,11 +1122,11 @@
             (/ (exact->inexact res-gas-tot) MACRO-FLOW-HORIZON-SEC))
          continuous-floor-gas-sec))
 
-  ;; Smooth gas-bank taper strictly above `eff-gas-taper-floor + res_gas` up to `900G + res_gas`
+  ;; Smooth gas-bank taper strictly above `eff-gas-taper-floor + res_gas`
   (define taper-floor (+ eff-gas-taper-floor (exact->inexact res-gas-tot)))
   (define gas-bank-taper
-    (if (> g0 taper-floor)
-        (clamp-fl (/ (- (+ taper-floor eff-gas-taper-span) g0) eff-gas-taper-span) 0.0 1.0)
+    (if (> eff-g-bank taper-floor)
+        (clamp-fl (/ (- (+ taper-floor eff-gas-taper-span) eff-g-bank) eff-gas-taper-span) 0.0 1.0)
         1.0))
   (define r-g-tapered (* r-g-raw gas-bank-taper))
 

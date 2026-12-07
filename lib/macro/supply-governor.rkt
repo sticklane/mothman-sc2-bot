@@ -14,11 +14,14 @@
          (only-in "../perception/frame-perception.rkt"
                   frame-perception?
                   frame-perception-ally-all-grid
+                  frame-perception-enemy-all-grid
                   spatial-grid-entries
                   spatial-grid-count
                   fp-entry-sym
                   fp-entry-x
                   fp-entry-y
+                  fp-entry-bldg?
+                  fp-entry-combat?
                   fp-entry-unit
                   fp-grid-ormap-within)
          "macro-types.rkt"
@@ -234,11 +237,16 @@
   (define raw-req (inexact->exact (ceiling (+ (* t-sup eff-burn-sec) s-burst))))
   (values (max safety-floor wave-req raw-req) eff-burn-sec s-burst))
 
+(define NON-SHOOTER-SUPPORT-SYMS
+  '(observer observer-siege-mode overseer overseer-siege-mode
+    overlord overlord-transport warp-prism warp-prism-phasing medivac))
+
 (define (find-unpowered-protoss-repower-xy input)
   (define fp (macro-step-input-perception input))
   (and (eq? (macro-step-input-race input) 'Protoss)
        (frame-perception? fp)
        (let* ([agrid (frame-perception-ally-all-grid fp)]
+              [egrid (frame-perception-enemy-all-grid fp)]
               [av (spatial-grid-entries agrid)]
               [acnt (spatial-grid-count agrid)])
          (for/or ([i (in-range acnt)])
@@ -248,13 +256,25 @@
                 (sc2-structure-requires-pylon-power? (fp-entry-sym e))
                 (let ([bp (hash-ref uh 'build-progress (hash-ref uh 'build_progress 1.0))])
                   (or (not (real? bp)) (>= (exact->inexact bp) SC2-BUILD-COMPLETE-PROGRESS)))
-                (eq? (hash-ref uh 'powered? #t) #f)
+                (eq? (hash-ref uh 'powered?
+                               (hash-ref uh 'is-powered
+                                         (hash-ref uh 'is_powered #t)))
+                     #f)
                 (let ([ux (fp-entry-x e)]
                       [uy (fp-entry-y e)])
                   (and (not (fp-grid-ormap-within
                              agrid ux uy 6.45 ; physics: 6.45t Pylon power radius
                              (lambda (pe _d2)
                                (memq (fp-entry-sym pe) '(pylon warp-prism-phasing)))
+                             #:include-bldgs? #t))
+                       (not (fp-grid-ormap-within
+                             egrid ux uy 11.0 ; physics: 0 enemy shooters within 11.0t prevents incomplete Pylon snipe loop
+                             (lambda (pe _d2)
+                               (define ps (fp-entry-sym pe))
+                               (or (and (fp-entry-combat? pe)
+                                        (not (fp-entry-bldg? pe))
+                                        (not (memq ps NON-SHOOTER-SUPPORT-SYMS)))
+                                   (memq ps '(photon-cannon bunker planetary-fortress spine-crawler auto-turret))))
                              #:include-bldgs? #t))
                        (cons ux uy))))))))
 
@@ -290,18 +310,21 @@
   (define pend-includes-th?
     (and (> pend-ths 0)
          (>= pend-sup pend-th-sup-total)
-         (not (= (modulo pend-sup SC2-SUPPLY-PER-PROVIDER) 0))
+         (or (not (= (modulo pend-sup SC2-SUPPLY-PER-PROVIDER) 0))
+             (and (>= sup-used sup-cap) (= bldg-pend-providers 0))) ; physics: discount 71s incomplete TH when hard-blocked
          (or (eq? race 'Zerg)
              (>= (- pend-sup pend-th-sup-total) bldg-prov-sup))))
   (define prov-pend-sup
     (if pend-includes-th?
         (max bldg-prov-sup (- pend-sup pend-th-sup-total))
         (max bldg-prov-sup pend-sup)))
-  (define completing-th-sup
-    (if (and (> pend-ths 0) (<= th-eta t-sup))
+  (define pend-th-supply
+    (if (and (< sup-used sup-cap) ; physics: pend-th-supply = 0 whenever sup-used >= sup-cap so 71s Nexus never suppresses 8s unblock Pylon
+             (> pend-ths 0)
+             (<= th-eta t-sup))
         th-sup-per
         0))
-  (define eff-pend-sup (+ prov-pend-sup completing-th-sup))
+  (define eff-pend-sup (+ prov-pend-sup pend-th-supply))
   (define hard-blocked?
     (and (>= sup-used (+ sup-cap eff-pend-sup))
          (< (+ sup-cap eff-pend-sup) SC2-MAX-SUPPLY)))

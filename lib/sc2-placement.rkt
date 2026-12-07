@@ -100,6 +100,7 @@
  ;; Zerg Creep Highway & Safe Build Anchors
  nudge-off-expansion-pads
  next-creep-highway-target
+ build-creep-blocker-index
  pick-valid-creep-tumor-target
  safe-zerg-build-anchor
 
@@ -4041,64 +4042,70 @@
                      (> (reserved-aabb-expires-frame r) frame))))
           (if (list? aabbs) aabbs '())))
 
+(define COLLECT-BLDG-AABBS-LAST-BOX (box #f))
+
 ;; Partitions active physical footprints vs Terran add-on pads from AABBs, site hashes, and buildings.
 (define (collect-placement-blocking-aabbs #:reserved-aabbs [reserved-aabbs '()]
                                           #:reserved-sites [reserved-sites '()]
                                           #:ally-bldgs [ally-bldgs '()]
                                           #:frame [frame 0])
-  (define physical-aabbs '())
-  (define addon-pad-aabbs '())
-  (define (push-phys! box) (set! physical-aabbs (cons box physical-aabbs)))
-  (define (push-addon! box) (set! addon-pad-aabbs (cons box addon-pad-aabbs)))
-
-  (for ([r (in-list (prune-expired-aabbs reserved-aabbs frame))])
-    (if (eq? (reserved-aabb-kind r) 'addon-pad)
-        (push-addon! r)
-        (push-phys! r)))
-
-  (for ([s (in-list (if (list? reserved-sites) reserved-sites '()))])
-    (cond
-      [(reserved-aabb? s)
-       (when (or (<= (reserved-aabb-expires-frame s) 0)
-                 (> (reserved-aabb-expires-frame s) frame))
-         (if (eq? (reserved-aabb-kind s) 'addon-pad)
-             (push-addon! s)
-             (push-phys! s)))]
-      [(hash? s)
-       (define sx (exact->inexact (hash-ref s 'x 0.0)))
-       (define sy (exact->inexact (hash-ref s 'y 0.0)))
-       (define raw-st (hash-ref s 'bldg-sym (hash-ref s 'type #f)))
-       (define stype (if (symbol? raw-st) (sc2-canonical-structure-sym raw-st) raw-st))
-       (define-values (shw shh)
-         (if (symbol? stype) (sc2-structure-half-dims stype) (values 1.5 1.5)))
-       (define owner (hash-ref s 'builder-id (hash-ref s 'owner-tag 0)))
-       (define exp-f (hash-ref s 'expires-frame 0))
-       (when (or (<= exp-f 0) (<= frame exp-f))
-         (push-phys! (reserved-aabb sx sy shw shh 'reserved-site owner exp-f))
-         (when (memq stype '(barracks factory starport))
-           (push-addon! (terran-addon-pad-aabb sx sy owner exp-f))))]))
-
-  (for ([b (in-list (if (list? ally-bldgs) ally-bldgs '()))]
-        #:when (hash? b))
-    (define raw-bt (hash-ref b 'type #f))
-    (define flying?
-      (or (memq raw-bt '(barracks-flying factory-flying starport-flying
-                         command-center-flying orbital-command-flying
-                         spine-crawler-uprooted spore-crawler-uprooted))
-          (eq? (hash-ref b 'flying? #f) #t)
-          (eq? (hash-ref b 'is-flying #f) #t)))
-    (unless flying?
-      (define bx (exact->inexact (hash-ref b 'x 0.0)))
-      (define by (exact->inexact (hash-ref b 'y 0.0)))
-      (define btype (if (symbol? raw-bt) (sc2-canonical-structure-sym raw-bt) raw-bt))
-      (define-values (bhw bhh)
-        (if (symbol? btype) (sc2-structure-half-dims btype) (values 1.5 1.5)))
-      (define bid (hash-ref b 'id 0))
-      (push-phys! (reserved-aabb bx by bhw bhh 'ally-bldg bid 0))
-      (when (memq btype '(barracks factory starport))
-        (push-addon! (terran-addon-pad-aabb bx by bid 0)))))
-
-  (values physical-aabbs addon-pad-aabbs))
+  (define-values (bldg-phys bldg-addon)
+    (let ([prev (unbox COLLECT-BLDG-AABBS-LAST-BOX)])
+      (if (and (pair? ally-bldgs) (vector? prev) (eq? (vector-ref prev 0) ally-bldgs))
+          (values (vector-ref prev 1) (vector-ref prev 2))
+          (let ([bp '()] [ba '()])
+            (for ([b (in-list (if (list? ally-bldgs) ally-bldgs '()))]
+                  #:when (hash? b))
+              (define raw-bt (hash-ref b 'type #f))
+              (define flying?
+                (or (memq raw-bt '(barracks-flying factory-flying starport-flying
+                                   command-center-flying orbital-command-flying
+                                   spine-crawler-uprooted spore-crawler-uprooted))
+                    (eq? (hash-ref b 'flying? #f) #t)
+                    (eq? (hash-ref b 'is-flying #f) #t)))
+              (unless flying?
+                (define bx (exact->inexact (hash-ref b 'x 0.0)))
+                (define by (exact->inexact (hash-ref b 'y 0.0)))
+                (define btype (if (symbol? raw-bt) (sc2-canonical-structure-sym raw-bt) raw-bt))
+                (define-values (bhw bhh)
+                  (if (symbol? btype) (sc2-structure-half-dims btype) (values 1.5 1.5)))
+                (define bid (hash-ref b 'id 0))
+                (set! bp (cons (reserved-aabb bx by bhw bhh 'ally-bldg bid 0) bp))
+                (when (memq btype '(barracks factory starport))
+                  (set! ba (cons (terran-addon-pad-aabb bx by bid 0) ba)))))
+            (when (pair? ally-bldgs)
+              (set-box! COLLECT-BLDG-AABBS-LAST-BOX (vector ally-bldgs bp ba)))
+            (values bp ba)))))
+  (if (and (null? reserved-aabbs) (or (not (list? reserved-sites)) (null? reserved-sites)))
+      (values bldg-phys bldg-addon)
+      (let ([physical-aabbs bldg-phys]
+            [addon-pad-aabbs bldg-addon])
+        (for ([r (in-list (prune-expired-aabbs reserved-aabbs frame))])
+          (if (eq? (reserved-aabb-kind r) 'addon-pad)
+              (set! addon-pad-aabbs (cons r addon-pad-aabbs))
+              (set! physical-aabbs (cons r physical-aabbs))))
+        (for ([s (in-list (if (list? reserved-sites) reserved-sites '()))])
+          (cond
+            [(reserved-aabb? s)
+             (when (or (<= (reserved-aabb-expires-frame s) 0)
+                       (> (reserved-aabb-expires-frame s) frame))
+               (if (eq? (reserved-aabb-kind s) 'addon-pad)
+                   (set! addon-pad-aabbs (cons s addon-pad-aabbs))
+                   (set! physical-aabbs (cons s physical-aabbs))))]
+            [(hash? s)
+             (define sx (exact->inexact (hash-ref s 'x 0.0)))
+             (define sy (exact->inexact (hash-ref s 'y 0.0)))
+             (define raw-st (hash-ref s 'bldg-sym (hash-ref s 'type #f)))
+             (define stype (if (symbol? raw-st) (sc2-canonical-structure-sym raw-st) raw-st))
+             (define-values (shw shh)
+               (if (symbol? stype) (sc2-structure-half-dims stype) (values 1.5 1.5)))
+             (define owner (hash-ref s 'builder-id (hash-ref s 'owner-tag 0)))
+             (define exp-f (hash-ref s 'expires-frame 0))
+             (when (or (<= exp-f 0) (<= frame exp-f))
+               (set! physical-aabbs (cons (reserved-aabb sx sy shw shh 'reserved-site owner exp-f) physical-aabbs))
+               (when (memq stype '(barracks factory starport))
+                 (set! addon-pad-aabbs (cons (terran-addon-pad-aabb sx sy owner exp-f) addon-pad-aabbs))))]))
+        (values physical-aabbs addon-pad-aabbs))))
 
 ;; Returns #t if `(cx, cy)` encroaches within 4.5 Chebyshev tiles of any non-townhall expansion pad.
 (define (placement-point-overlaps-expansion-pad? cx cy expansion-pads [is-townhall? #f])
@@ -7415,9 +7422,56 @@
      (spiral-search-free-point canon (+ bx-f (* 6.0 rear-ux)) (+ by-f (* 6.0 rear-uy))
                                phys-aabbs addon-aabbs exp-pads #f)]))
 
+;; Shared 8.0t spatial blocker index across a Zerg creep-spread wave (`O(B + R)` once instead of `O(T * (B + R))`).
+(struct creep-blocker-index (bldg-cells tumor-cells res-cells) #:transparent)
+(define CREEP-BLOCKER-LAST-INDEX-BOX (box #f))
+
+(define (creep-idx-cell-key x y)
+  (+ (* (+ (quotient (inexact->exact (floor x)) 8) 64) 256) ; physics: 8.0t spatial bucket key
+     (+ (quotient (inexact->exact (floor y)) 8) 64)))
+
+(define (build-creep-blocker-index ally-bldgs enemy-bldgs mineral-patches geysers)
+  (define prev (unbox CREEP-BLOCKER-LAST-INDEX-BOX))
+  (cond
+    [(and (vector? prev)
+          (eq? (vector-ref prev 0) ally-bldgs)
+          (eq? (vector-ref prev 1) enemy-bldgs)
+          (eq? (vector-ref prev 2) mineral-patches)
+          (eq? (vector-ref prev 3) geysers))
+     (vector-ref prev 4)]
+    [else
+     (define bcells (make-hasheqv))
+     (define tcells (make-hasheqv))
+     (define rcells (make-hasheqv))
+     (define (ingest-bldg! b ally?)
+       (when (and (hash? b)
+                  (not (eq? (hash-ref b 'flying? #f) #t))
+                  (not (eq? (hash-ref b 'is-flying #f) #t))
+                  (real? (hash-ref b 'x #f))
+                  (real? (hash-ref b 'y #f)))
+         (define bx0 (exact->inexact (hash-ref b 'x -999.0))) ; physics: -999 off-map sentinel
+         (define by0 (exact->inexact (hash-ref b 'y -999.0))) ; physics: -999 off-map sentinel
+         (define csym (sc2-canonical-structure-sym (unit-type-sym b)))
+         (define-values (bhw bhh) (sc2-structure-half-dims csym))
+         (define ck (creep-idx-cell-key bx0 by0))
+         (hash-set! bcells ck (cons (vector bx0 by0 (+ bhw 0.75) (+ bhh 0.75)) (hash-ref bcells ck '()))) ; physics: 0.75t 1x1 tumor margin
+         (when (and ally? (memq csym '(creep-tumor creep-tumor-burrowed creep-tumor-queen)))
+           (hash-set! tcells ck (cons (cons bx0 by0) (hash-ref tcells ck '()))))))
+     (when (list? ally-bldgs) (for ([b (in-list ally-bldgs)]) (ingest-bldg! b #t)))
+     (when (list? enemy-bldgs) (for ([b (in-list enemy-bldgs)]) (ingest-bldg! b #f)))
+     (define (ingest-res! r)
+       (when (and (hash? r) (real? (hash-ref r 'x #f)) (real? (hash-ref r 'y #f)))
+         (define rx0 (exact->inexact (hash-ref r 'x -999.0))) ; physics: -999 off-map sentinel
+         (define ry0 (exact->inexact (hash-ref r 'y -999.0))) ; physics: -999 off-map sentinel
+         (define ck (creep-idx-cell-key rx0 ry0))
+         (hash-set! rcells ck (cons (cons rx0 ry0) (hash-ref rcells ck '())))))
+     (when (list? mineral-patches) (for ([r (in-list mineral-patches)]) (ingest-res! r)))
+     (when (list? geysers) (for ([r (in-list geysers)]) (ingest-res! r)))
+     (define idx (creep-blocker-index bcells tcells rcells))
+     (set-box! CREEP-BLOCKER-LAST-INDEX-BOX (vector ally-bldgs enemy-bldgs mineral-patches geysers idx))
+     idx]))
+
 ;; Multi-lane expansion-corridor + outward creep-frontier tumor target selector (`<= 10.0t` step).
-;; Scores all 360-degree candidate directions so tumors spread along uncovered 3rd/4th/mid-map
-;; expansion highways and active creep edges when the direct enemy cone is already crept or blocked.
 (define (pick-valid-creep-tumor-target src-x src-y
                                        [step-radii '(9.0 7.5 6.0 4.5)] ; physics: <=10.0t SC2 CreepTumor spawn radii
                                        #:base-x [base-x SC2-DEFAULT-HOME-BASE-X]
@@ -7435,7 +7489,8 @@
                                        #:geysers [geysers '()]
                                        #:map-grids [map-grids #f]
                                        #:rejected-sites [rejected-sites #f]
-                                       #:claimed-pts [claimed-pts '()])
+                                       #:claimed-pts [claimed-pts '()]
+                                       #:blocker-index [blocker-index #f])
   (define sx0 (exact->inexact src-x))
   (define sy0 (exact->inexact src-y))
   (define bx-f (exact->inexact base-x))
@@ -7459,46 +7514,44 @@
   (define bldg-cull-r (+ max-step-r 4.5)) ; physics: max step + 2.5t 5x5 TH half-dim + 0.75t margin
   (define res-cull-r (+ max-step-r 2.6)) ; physics: max step + 2.35t resource clearance margin
   (define tumor-cull-r (+ max-step-r 14.2)) ; physics: max step + 14.0t inter-tumor bonus cap
+  (define eff-idx
+    (if (creep-blocker-index? blocker-index)
+        blocker-index
+        (build-creep-blocker-index ally-bldgs enemy-bldgs mineral-patches geysers)))
+  (define scx (+ (quotient (inexact->exact (floor sx0)) 8) 64)) ; physics: 8.0t cell X index
+  (define scy (+ (quotient (inexact->exact (floor sy0)) 8) 64)) ; physics: 8.0t cell Y index
+  (define bc-span (inexact->exact (ceiling (/ bldg-cull-r 8.0)))) ; physics: 8.0t cell span for buildings
+  (define tc-span (inexact->exact (ceiling (/ tumor-cull-r 8.0)))) ; physics: 8.0t cell span for tumors
+  (define rc-span (inexact->exact (ceiling (/ res-cull-r 8.0)))) ; physics: 8.0t cell span for resources
+  (define bcells (creep-blocker-index-bldg-cells eff-idx))
+  (define tcells (creep-blocker-index-tumor-cells eff-idx))
+  (define rcells (creep-blocker-index-res-cells eff-idx))
   (define local-bldg-boxes
-    (for/fold ([acc '()])
-              ([b (in-list (append (if (list? ally-bldgs) ally-bldgs '())
-                                   (if (list? enemy-bldgs) enemy-bldgs '())))]
-               #:when (and (hash? b)
-                           (not (eq? (hash-ref b 'flying? #f) #t))
-                           (not (eq? (hash-ref b 'is-flying #f) #t))
-                           (real? (hash-ref b 'x #f))
-                           (real? (hash-ref b 'y #f))))
-      (define bx0 (exact->inexact (hash-ref b 'x -999.0))) ; physics: -999 off-map sentinel
-      (define by0 (exact->inexact (hash-ref b 'y -999.0))) ; physics: -999 off-map sentinel
-      (if (and (<= (abs (- bx0 sx0)) bldg-cull-r)
-               (<= (abs (- by0 sy0)) bldg-cull-r))
-          (let-values ([(bhw bhh) (sc2-structure-half-dims (sc2-canonical-structure-sym (unit-type-sym b)))])
-            (cons (vector bx0 by0 (+ bhw 0.75) (+ bhh 0.75)) acc)) ; physics: 0.75t 1x1 tumor margin
+    (for*/fold ([acc '()])
+               ([dx (in-range (- bc-span) (add1 bc-span))]
+                [dy (in-range (- bc-span) (add1 bc-span))]
+                [bv (in-list (hash-ref bcells (+ (* (+ scx dx) 256) (+ scy dy)) '()))])
+      (if (and (<= (abs (- (vector-ref bv 0) sx0)) bldg-cull-r)
+               (<= (abs (- (vector-ref bv 1) sy0)) bldg-cull-r))
+          (cons bv acc)
           acc)))
   (define ally-tumor-pts
-    (for/fold ([acc '()])
-              ([b (in-list (if (list? ally-bldgs) ally-bldgs '()))]
-               #:when (and (hash? b)
-                           (memq (sc2-canonical-structure-sym (unit-type-sym b))
-                                 '(creep-tumor creep-tumor-burrowed creep-tumor-queen))
-                           (real? (hash-ref b 'x #f))
-                           (real? (hash-ref b 'y #f))))
-      (define tx0 (exact->inexact (hash-ref b 'x sx0)))
-      (define ty0 (exact->inexact (hash-ref b 'y sy0)))
-      (if (and (<= (abs (- tx0 sx0)) tumor-cull-r)
-               (<= (abs (- ty0 sy0)) tumor-cull-r))
-          (cons (cons tx0 ty0) acc)
+    (for*/fold ([acc '()])
+               ([dx (in-range (- tc-span) (add1 tc-span))]
+                [dy (in-range (- tc-span) (add1 tc-span))]
+                [tp (in-list (hash-ref tcells (+ (* (+ scx dx) 256) (+ scy dy)) '()))])
+      (if (and (<= (abs (- (car tp) sx0)) tumor-cull-r)
+               (<= (abs (- (cdr tp) sy0)) tumor-cull-r))
+          (cons tp acc)
           acc)))
   (define all-res-pts
-    (for/fold ([acc '()])
-              ([r (in-list (append (if (list? mineral-patches) mineral-patches '())
-                                   (if (list? geysers) geysers '())))]
-               #:when (and (hash? r) (real? (hash-ref r 'x #f)) (real? (hash-ref r 'y #f))))
-      (define rx0 (exact->inexact (hash-ref r 'x -999.0))) ; physics: -999 off-map sentinel
-      (define ry0 (exact->inexact (hash-ref r 'y -999.0))) ; physics: -999 off-map sentinel
-      (if (and (<= (abs (- rx0 sx0)) res-cull-r)
-               (<= (abs (- ry0 sy0)) res-cull-r))
-          (cons (cons rx0 ry0) acc)
+    (for*/fold ([acc '()])
+               ([dx (in-range (- rc-span) (add1 rc-span))]
+                [dy (in-range (- rc-span) (add1 rc-span))]
+                [rp (in-list (hash-ref rcells (+ (* (+ scx dx) 256) (+ scy dy)) '()))])
+      (if (and (<= (abs (- (car rp) sx0)) res-cull-r)
+               (<= (abs (- (cdr rp) sy0)) res-cull-r))
+          (cons rp acc)
           acc)))
   ;; Multi-lane highway targets: enemy main, map center, 3rd base, and expansion corridor pads
   (define raw-lane-targets
@@ -7516,6 +7569,15 @@
            (let ([uncrept-pad? (and cref (not (cell-ok? cref (car xy) (cdr xy))))])
              (cons (list (car xy) (cdr xy) (if uncrept-pad? 1.20 0.85)) acc)) ; governor-param: prioritize uncrept expansion lanes
            acc))))
+  (define pad-cull-r (+ max-step-r 3.5)) ; physics: max step + 2.5t 5x5 TownHall pad half-width + 1.0t margin
+  (define local-pad-pts
+    (for/fold ([acc '()]) ([p (in-list (if (list? expansion-pads) expansion-pads '()))])
+      (define xy (pad->xy p third-x third-y))
+      (if (and xy
+               (<= (abs (- (car xy) sx0)) pad-cull-r)
+               (<= (abs (- (cdr xy) sy0)) pad-cull-r))
+          (cons (cons (exact->inexact (car xy)) (exact->inexact (cdr xy))) acc)
+          acc)))
   (define lane-uvecs
     (for/list ([lt (in-list raw-lane-targets)])
       (define lx (first lt))
@@ -7524,21 +7586,25 @@
       (define dx (- lx sx0))
       (define dy (- ly sy0))
       (define dm (max 1.0 (sqrt (+ (* dx dx) (* dy dy))))) ; physics: >=1.0t norm floor
-      (list (/ dx dm) (/ dy dm) lw)))
+      (vector (/ dx dm) (/ dy dm) lw)))
   (define (point-legal? cx cy)
     (and (placement-in-playable-bounds? cx cy)
          (or (not grids-ok?)
              (and (>= cx 2.0) (<= cx (- mw 2.0)) (>= cy 2.0) (<= cy (- mh 2.0)))) ; physics: 2.0t grid border margin
-         (not (placement-point-overlaps-expansion-pad? cx cy expansion-pads #f))
+         (cell-ok? cref cx cy)
          (cell-ok? pref cx cy)
          (cell-ok? bref cx cy)
-         (cell-ok? cref cx cy)
+         (not (for/or ([pp (in-list local-pad-pts)])
+                (and (< (abs (- cx (car pp))) 3.0) ; physics: 2.5t 5x5 TownHall half-width + 0.5t 1x1 tumor half-width
+                     (< (abs (- cy (cdr pp))) 3.0)))) ; physics: 2.5t 5x5 TownHall half-width + 0.5t 1x1 tumor half-width
          (not (and (hash? rejected-sites)
                    (hash-has-key? rejected-sites (cons (exact-round cx) (exact-round cy)))))
          (for/and ([cp (in-list claimed-pts)])
-           (> (dist2d cx cy (car cp) (cdr cp)) 3.5)) ; physics: >3.5t sibling tumor spread separation
+           (let ([dx (- cx (car cp))] [dy (- cy (cdr cp))])
+             (> (+ (* dx dx) (* dy dy)) 12.25))) ; physics: >3.5t^2 sibling tumor spread separation
          (not (for/or ([rp (in-list all-res-pts)])
-                (<= (dist2d cx cy (car rp) (cdr rp)) 2.35))) ; physics: 1.6t resource + 0.75t tumor clearance
+                (let ([dx (- cx (car rp))] [dy (- cy (cdr rp))])
+                  (<= (+ (* dx dx) (* dy dy)) 5.5225)))) ; physics: (1.6t resource + 0.75t tumor)^2 = 2.35^2
          (not (for/or ([bv (in-list local-bldg-boxes)])
                 (and (< (abs (- cx (vector-ref bv 0))) (vector-ref bv 2))
                      (< (abs (- cy (vector-ref bv 1))) (vector-ref bv 3)))))))
@@ -7546,6 +7612,8 @@
   (define angle-steps
     '(0.0 0.3927 -0.3927 0.7854 -0.7854 1.1781 -1.1781 1.5708 -1.5708
       1.9635 -1.9635 2.3562 -2.3562 2.7489 -2.7489 3.1416)) ; physics: full 16-spoke 360-deg angular lattice (pi/8 rad)
+  (define probe-65-dx '#(6.5 4.596194 0.0 -4.596194 -6.5 -4.596194 0.0 4.596194)) ; physics: 6.5t * cos(k*pi/4)
+  (define probe-65-dy '#(0.0 4.596194 6.5 4.596194 0.0 -4.596194 -6.5 -4.596194)) ; physics: 6.5t * sin(k*pi/4)
   (define best-strict-pt #f)
   (define best-strict-sc -1e9) ; physics: -1e9 initial score floor
   (define best-any-pt #f)
@@ -7558,17 +7626,19 @@
     (define cx (+ sx0 (* r ux)))
     (define cy (+ sy0 (* r uy)))
     (when (point-legal? cx cy)
-      (define min-td
-        (for/fold ([md 14.0]) ([tp (in-list ally-tumor-pts)]) ; physics: 14.0t cap on inter-tumor distance bonus
-          (define d (dist2d cx cy (car tp) (cdr tp)))
-          (if (< d 0.25) md (min md d)))) ; physics: ignore self tumor at (sx0, sy0) when d < 0.25t
+      (define min-td2
+        (for/fold ([md2 196.0]) ([tp (in-list ally-tumor-pts)]) ; physics: 14.0t^2 cap on inter-tumor distance bonus
+          (define dx (- cx (car tp)))
+          (define dy (- cy (cdr tp)))
+          (define d2 (+ (* dx dx) (* dy dy)))
+          (if (< d2 0.0625) md2 (min md2 d2)))) ; physics: ignore self tumor when d < 0.25t (d2 < 0.0625)
+      (define min-td (sqrt min-td2))
       (define uncrept-frontier-cnt
         (if (not cref)
             0 ; physics: 0 frontier probes when no creep grid provided
             (for/sum ([k (in-range 8)]) ; physics: 8-way frontier probe ring at 6.5t
-              (define pang (* k (/ (* 2.0 pi) 8.0)))
-              (define px (+ cx (* 6.5 (cos pang)))) ; physics: 6.5t outward creep edge probe
-              (define py (+ cy (* 6.5 (sin pang)))) ; physics: 6.5t outward creep edge probe
+              (define px (+ cx (vector-ref probe-65-dx k)))
+              (define py (+ cy (vector-ref probe-65-dy k)))
               (if (and (placement-in-playable-bounds? px py)
                        (cell-ok? pref px py)
                        (not (cell-ok? cref px py)))
@@ -7576,7 +7646,7 @@
                   0))))
       (define best-lane-align
         (for/fold ([ba -1.0]) ([lu (in-list lane-uvecs)])
-          (max ba (* (third lu) (+ (* ux (first lu)) (* uy (second lu)))))))
+          (max ba (* (vector-ref lu 2) (+ (* ux (vector-ref lu 0)) (* uy (vector-ref lu 1)))))))
       (define sc
         (+ (* 4.5 (exact->inexact uncrept-frontier-cnt)) ; governor-param: active creep-frontier expansion reward
            (* 1.6 (exact->inexact r)) ; governor-param: step reach reward
@@ -7692,6 +7762,19 @@
         base-def-cands))
   (define existing-pylons
     (if (eq? canon 'pylon) (filter-ally-structures-by-syms ally-bldgs '(pylon)) '()))
+  (define (aabb-within-22? ab)
+    (and (<= (abs (- (reserved-aabb-cx ab) tx0)) 22.0) ; physics: 22.0t local outer-TH candidate AABB cull radius
+         (<= (abs (- (reserved-aabb-cy ab) ty0)) 22.0))) ; physics: 22.0t local outer-TH candidate AABB cull radius
+  (define local-phys-aabbs (filter aabb-within-22? phys-aabbs))
+  (define local-addon-aabbs (filter aabb-within-22? addon-aabbs))
+  (define local-res-aabbs (filter aabb-within-22? res-aabbs))
+  (define local-exp-pads
+    (filter (lambda (p)
+              (define xy (pad->xy p tx0 ty0))
+              (or (not xy)
+                  (and (<= (abs (- (car xy) tx0)) 22.0) ; physics: 22.0t local expansion pad cull radius
+                       (<= (abs (- (cdr xy) ty0)) 22.0)))) ; physics: 22.0t local expansion pad cull radius
+            (if (list? exp-pads) exp-pads '())))
   (define (pick-from cands tgt-h req-terr? anti-clump-pylon?)
     (for/first ([pt (in-list cands)]
                 #:do [(define sx (snap-fn (car pt)))
@@ -7703,7 +7786,7 @@
                             (or (not anti-clump-pylon?)
                                 (for/and ([p (in-list existing-pylons)])
                                   (>= (dist2d sx sy (hash-ref p 'x -9999.0) (hash-ref p 'y -9999.0)) 5.5))) ; pro-data: >=5.5t Pylon dispersion
-                            (simcity-site-valid? canon sx sy phys-aabbs addon-aabbs res-aabbs exp-pads
+                            (simcity-site-valid? canon sx sy local-phys-aabbs local-addon-aabbs local-res-aabbs local-exp-pads
                                                  grids-ok? w h pref bref href tgt-h
                                                  #:corridors corridors
                                                  #:corridor-min-dist (if (memq canon '(pylon supply-depot)) 2.0 1.6) ; physics: mining lane clearance

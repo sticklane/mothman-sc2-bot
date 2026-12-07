@@ -81,6 +81,9 @@
 (define SQUAD-RETREAT-DWELL-FRAMES 56)     ; governor-param: 2.50s minimum dwell in Retreat before Regroup
 (define OWN-TERRITORY-RADIUS-TILES 38.0)   ; physics: 38.0t own-base defense perimeter (non-retreat zone)
 (define CONVOY-LINK-DIST-TILES 14.0)       ; physics: 14.0t proximity at which ReinforceStaging merges
+(define CONVOY-ACTIVE-COMMIT-MERGE-DIST 16.0) ; physics: 16.0t max merge distance into active commit/engaged vanguard
+(define CONVOY-REAR-STAGING-OFFSET-TILES 23.0) ; physics: 23.0t safe convoy staging pocket (20..26t behind vanguard)
+(define ESCORT-PRISM-MIN-MAIN-SUPPLY 26.0) ; pro-data: >=26.0 combat supply unlocks 1st WarpPrism main-army escort
 (define CONVOY-INTERDICT-RADIUS 18.0)      ; physics: 18.0t corridor enemy interdiction scan radius
 (define CONVOY-MIN-SUPPLY 6.0)             ; governor-param: minimum quantum supply for cross-map convoy
 (define CONVOY-MAIN-FRAC 0.25)             ; governor-param: convoy supply fraction relative to MainArmy
@@ -581,6 +584,49 @@
                         (exact-floor (* 0.80 (exact->inexact (length dists)))))) ; physics: p80 cohesion quantile
      (values cx cy sup (list-ref dists idx80))]))
 
+(define ARMY-SUPPORT-NON-COMBAT-SYMS
+  (hasheq 'medivac #t 'warp-prism #t 'warp-prism-phasing #t 'overlord-transport #t
+          'observer #t 'observer-siege-mode #t 'overseer #t 'overseer-siege-mode #t
+          'overlord #t))
+
+(define (compute-vanguard-locus-and-supply entries target-x target-y fallback-x fallback-y)
+  (define combat-ents
+    (filter (lambda (ee) (not (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS (fp-entry-sym ee) #f)))
+            entries))
+  (cond
+    [(null? combat-ents)
+     (define-values (cx cy _sup _sp) (entries-centroid-and-supply entries fallback-x fallback-y))
+     (values cx cy 0.0)]
+    [else
+     (define sorted-ents
+       (sort combat-ents fl<
+             #:key (lambda (ee) (dist2d (fp-entry-x ee) (fp-entry-y ee) target-x target-y))))
+     (define k (min 4 (length sorted-ents))) ; pro-data: 4-unit forward FP8 vanguard seed
+     (define kf (exact->inexact k))
+     (define-values (fsx fsy)
+       (for/fold ([sx 0.0] [sy 0.0]) ([ee (in-list (take sorted-ents k))])
+         (values (fl+ sx (fp-entry-x ee)) (fl+ sy (fp-entry-y ee)))))
+     (define seed-x (fl/ fsx kf))
+     (define seed-y (fl/ fsy kf))
+     (define tot-csup
+       (for/fold ([ts 0.0]) ([ee (in-list combat-ents)])
+         (fl+ ts (flmax 0.5 (fp-entry-sup ee))))) ; physics: >=0.5 minimum unit supply quantum
+     (define (cluster-around rx ry)
+       (define-values (csx csy csup cnt)
+         (for/fold ([sx 0.0] [sy 0.0] [sp 0.0] [n 0]) ([ee (in-list combat-ents)])
+           (if (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) rx ry) 22.0) ; physics: 22.0t local cohesive vanguard radius
+               (values (fl+ sx (fp-entry-x ee)) (fl+ sy (fp-entry-y ee))
+                       (fl+ sp (flmax 0.5 (fp-entry-sup ee))) (+ n 1))
+               (values sx sy sp n))))
+       (if (> cnt 0)
+           (values (fl/ csx (exact->inexact cnt)) (fl/ csy (exact->inexact cnt)) csup)
+           (values rx ry 0.0)))
+     (define-values (vgx vgy vg-sup) (cluster-around seed-x seed-y))
+     (if (and (fl< vg-sup CONVOY-MIN-SUPPLY) (fl>= tot-csup 18.0)) ; pro-data: ignore 1..2 stray scouts ahead of >=18.0 sup body
+         (let-values ([(mcx mcy _msup _msp) (entries-centroid-and-supply combat-ents fallback-x fallback-y)])
+           (cluster-around mcx mcy))
+         (values vgx vgy vg-sup))]))
+
 (define (point-territory-voronoi-margin x y base-pts enemy-x enemy-y)
   (define d-ours
     (if (null? base-pts)
@@ -777,6 +823,23 @@
                     (and (> (sim-unit-profile-air-hits p) 0)
                          (fl> (sim-unit-profile-air-range p) 0.0))))))))
 
+;; True when allied entry `ee` can damage or disrupt ground targets (excludes air-only Corruptor/Phoenix/VikingFighter).
+(define (ally-entry-has-gnd-dps? ee)
+  (and (fp-entry? ee)
+       (not (fp-entry-bldg? ee))
+       (let* ([sym (fp-entry-sym ee)]
+              [u (fp-entry-unit ee)]
+              [raw-s (and (hash? u) (or (hash-ref u 'type #f) (hash-ref u 'unit-type #f)))]
+              [flying-viking?
+               (or (eq? raw-s 'viking-fighter)
+                   (and (eq? sym 'viking)
+                        (hash? u)
+                        (or (eq? (hash-ref u 'flying? #f) #t)
+                            (eq? (hash-ref u 'is-flying #f) #t))))])
+         (and (not flying-viking?)
+              (or (memq sym '(oracle disruptor high-templar sentry infestor viper widow-mine widow-mine-burrowed))
+                  (> (sim-unit-profile-gnd-hits (lookup-sim-unit-profile sym)) 0))))))
+
 ;; Fast mobile raider / dropper / flanker eligibility based on LotV unit speed + upgrades.
 (define (multiprong-fast-raider-entry? ee ally-upgrades)
   (and (fp-entry? ee)
@@ -944,6 +1007,59 @@
       [else
        (define d (dist2d cx cy (fp-entry-x ee) (fp-entry-y ee)))
        (if (fl< d bd) (values ee d) (values best bd))])))
+
+(define ARMED-ENEMY-FORT-SYMS
+  (hasheq 'photon-cannon #t 'shield-battery #t 'bunker #t 'planetary-fortress #t
+          'spine-crawler #t 'spore-crawler #t 'missile-turret #t 'auto-turret #t
+          'pylon-overcharged #t 'nydus-canal #t 'nydus-worm #t))
+
+(define (entry-is-armed-or-fortification? ee)
+  (define esym (fp-entry-sym ee))
+  (and (not (hash-ref ENDGAME-NOISE-SYMS esym #f))
+       (not (hash-ref SQUAD-EXCLUDED-SYMS esym #f))
+       (not (entry-is-hallucination? ee))
+       (not (memq esym '(scv probe drone drone-burrowed)))
+       (if (or (entry-is-real-enemy-bldg? ee) (entry-is-flying-enemy-bldg? ee))
+           (hash-ref ARMED-ENEMY-FORT-SYMS esym #f)
+           (if (memq esym '(medivac warp-prism warp-prism-phasing overlord-transport))
+               (unit-has-cargo? (fp-entry-unit ee))
+               #t))))
+
+(define (resolve-armed-cluster-eval-xy fp cx cy near-e squad-has-aa?)
+  (define nx (fp-entry-x near-e))
+  (define ny (fp-entry-y near-e))
+  (define raw-34
+    (fp-grid-query-radius (frame-perception-enemy-all-grid fp) nx ny 34.0)) ; physics: 34.0t backline siege/static-defense lookahead
+  (define armed-cands
+    (filter (lambda (ee)
+              (and (entry-is-armed-or-fortification? ee)
+                   (or squad-has-aa?
+                       (not (enemy-rec-flying? ee))
+                       (> (sim-unit-profile-gnd-hits (lookup-sim-unit-profile (fp-entry-sym ee))) 0) ; physics: >0 air-to-ground threat
+                       (memq (fp-entry-sym ee) '(carrier battlecruiser brood-lord tempest void-ray banshee oracle mutalisk)))))
+            raw-34))
+  (cond
+    [(null? armed-cands)
+     (values nx ny #f)]
+    [else
+     (define seed-e
+       (argmin (lambda (ee) (dist2d cx cy (fp-entry-x ee) (fp-entry-y ee))) armed-cands))
+     (define sx0 (fp-entry-x seed-e))
+     (define sy0 (fp-entry-y seed-e))
+     (define-values (wsx wsy wsum)
+       (for/fold ([ax 0.0] [ay 0.0] [ws 0.0]) ([ae (in-list armed-cands)])
+         (if (fl<= (dist2d (fp-entry-x ae) (fp-entry-y ae) sx0 sy0) 18.0) ; physics: 18.0t connected siege/fortification cluster radius
+             (let ([w (flmax 50.0 (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym ae))))]) ; physics: >=50.0 value weight
+               (values (fl+ ax (fl* w (fp-entry-x ae))) (fl+ ay (fl* w (fp-entry-y ae))) (fl+ ws w)))
+             (values ax ay ws))))
+     (define acx (if (fl> wsum 0.0) (fl/ wsx wsum) sx0))
+     (define acy (if (fl> wsum 0.0) (fl/ wsy wsum) sy0))
+     (if (entry-is-armed-or-fortification? near-e)
+         (let* ([dx (fl- acx nx)] [dy (fl- acy ny)] [d (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))])
+           (if (fl<= d 20.0) ; physics: <=20.0t shift keeps armed front unit inside 26.0t sim horizon
+               (values acx acy seed-e)
+               (values (fl+ nx (fl* 20.0 (fl/ dx d))) (fl+ ny (fl* 20.0 (fl/ dy d))) seed-e))) ; physics: 20.0t clamped cluster shift
+         (values acx acy seed-e))]))
 
 (define (find-nearest-real-enemy-target-xy fp ref-x ref-y #:ally-has-aa? [ally-has-aa? #t])
   (define g (frame-perception-enemy-all-grid fp))
@@ -1767,8 +1883,12 @@
     (fl+ (dist2d (fp-entry-x ee) (fp-entry-y ee) hx hy)
          (fl+ (if (hash-has-key? reinf-tags (fp-entry-tag ee)) -16.0 0.0) ; governor-param: prefer staging units
               (if (hash-ref SLOW-NON-RETREATABLE-SYMS (fp-entry-sym ee) #f) 24.0 0.0)))) ; governor-param: keep slow siege forward
+  (define ground-only-breach?
+    (and (fl> invading-val 0.0) (fl<= invading-fly-val 0.0)))
   (define base-sorted
-    (sort (filter (lambda (ee) (or (not flying-only?) (ally-entry-has-aa-dps? ee)))
+    (sort (filter (lambda (ee)
+                    (and (or (not flying-only?) (ally-entry-has-aa-dps? ee))
+                         (or (not ground-only-breach?) (ally-entry-has-gnd-dps? ee))))
                   (append reinf-now main-now))
           fl< #:key peel-cost))
   (define picked (make-hasheqv))
@@ -2187,6 +2307,39 @@
   (for ([kt (in-list (hash-keys raid-tr-ht))])
     (when (or (not (hash-has-key? alive-map kt)) last-stand-breach?)
       (hash-remove! raid-tr-ht kt)))
+  (define owned-main-combat-sup
+    (for/fold ([ms 0.0]) ([ee (in-list eligible-entries)])
+      (if (and (eq? (squad-registry-owner-of reg (fp-entry-tag ee)) 'main-army)
+               (not (recon-only-entry? ee))
+               (not (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS (fp-entry-sym ee) #f)))
+          (fl+ ms (flmax 0.5 (fp-entry-sup ee))) ; physics: >=0.5 minimum combat supply quantum
+          ms)))
+  (define all-prism-entries
+    (filter (lambda (ee)
+              (and (not (recon-only-entry? ee))
+                   (memq (fp-entry-sym ee) '(warp-prism warp-prism-phasing))))
+            eligible-entries))
+  (define escort-prism-entry
+    (and (not skirmish-mode?)
+         (not last-stand-breach?)
+         (not home-breach?)
+         (pair? all-prism-entries)
+         (fl>= (flmax owned-main-combat-sup total-combat-sup) ESCORT-PRISM-MIN-MAIN-SUPPLY)
+         (or (findf (lambda (ee) (eq? (squad-registry-owner-of reg (fp-entry-tag ee)) 'main-army))
+                    all-prism-entries)
+             (findf (lambda (ee)
+                      (define t (fp-entry-tag ee))
+                      (and (not (hash-has-key? raid-set t))
+                           (not (hash-has-key? raid-tr-ht t))
+                           (not (unit-has-cargo? (fp-entry-unit ee)))))
+                    all-prism-entries)
+             (findf (lambda (ee)
+                      (and (not (hash-has-key? raid-set (fp-entry-tag ee)))
+                           (not (unit-has-cargo? (fp-entry-unit ee)))))
+                    all-prism-entries))))
+  (define escort-prism-tag (and escort-prism-entry (fp-entry-tag escort-prism-entry)))
+  (when escort-prism-tag
+    (hash-remove! raid-tr-ht escort-prism-tag))
 
   (for ([ee (in-list eligible-entries)])
     (define tag (fp-entry-tag ee))
@@ -2194,7 +2347,10 @@
     (define u-hash (fp-entry-unit ee))
     (define cur-sid (squad-registry-owner-of reg tag))
     (define is-tr? (memq sym '(medivac warp-prism warp-prism-phasing overlord-transport)))
-    (when (and is-tr? (memq cur-sid '(harass-prong-a harass-prong-b)) (not last-stand-breach?))
+    (when (and is-tr?
+               (not (equal? tag escort-prism-tag))
+               (memq cur-sid '(harass-prong-a harass-prong-b))
+               (not last-stand-breach?))
       (hash-set! raid-tr-ht tag cur-sid))
     ;; Release Observer/Overseer #2+ out of 'recon-scout once window/threat changes
     (when (and (eq? cur-sid 'recon-scout)
@@ -2236,18 +2392,24 @@
                 (not (fp-active-enemy-combat-within? fp (fp-entry-x ee) (fp-entry-y ee) 14.0)))) ; physics: 14.0t local fight guard
        (set! cur-harass-sup (fl+ cur-harass-sup (fp-entry-sup ee)))
        (assign-tag! reg tag 'harass-prong-a frame)]
-      ;; Persistent raid transports stay in 'harass-prong-a / b across loaded -> en-route -> phased/unloaded -> evac
+      ;; 1st WarpPrism attaches to 'main-army as forward mobile power-field escort when main-army >= 26 supply
+      [(and escort-prism-tag
+            (equal? tag escort-prism-tag)
+            (fl>= owned-main-combat-sup ESCORT-PRISM-MIN-MAIN-SUPPLY))
+       (assign-tag! reg tag 'main-army frame)]
+      ;; Persistent raid transports (2nd+ WarpPrism or loaded drop) stay in 'harass-prong-a / b
       [(and is-tr?
+            (not (equal? tag escort-prism-tag))
             (not last-stand-breach?)
             (or (hash-has-key? raid-tr-ht tag)
                 (hash-has-key? raid-set tag)
                 (and (macro-tactical-intent-harass-enabled? intent)
                      (not home-breach?)
+                     (not (fp-active-enemy-combat-within? fp (fp-entry-x ee) (fp-entry-y ee) 20.0)) ; physics: 20t local combat juggle/pickup guard
                      (or (unit-has-cargo? u-hash)
                          (and (not skirmish-mode?)
                               (memq sym '(warp-prism warp-prism-phasing overlord-transport))
-                              (< (hash-count raid-tr-ht) 2) ; pro-data: <=2 dedicated raid transports
-                              (not (fp-active-enemy-combat-within? fp (fp-entry-x ee) (fp-entry-y ee) 20.0))))))) ; physics: 20t local combat pickup guard
+                              (< (hash-count raid-tr-ht) 2)))))) ; pro-data: <=2 dedicated raid transports
        (define target-prong
          (if (eq? (or cur-sid (hash-ref raid-tr-ht tag #f)) 'harass-prong-b) 'harass-prong-b 'harass-prong-a))
        (hash-set! raid-tr-ht tag target-prong)
@@ -2271,8 +2433,17 @@
       [(not cur-sid)
        (define hatched-prev-sid (hash-ref cocoon-owners tag #f))
        (when hatched-prev-sid (hash-remove! cocoon-owners tag))
+       (define near-main-escort-prism?
+         (and escort-prism-entry
+              (not outer-siege-regroup?)
+              (not home-breach?)
+              (eq? (squad-registry-owner-of reg escort-prism-tag) 'main-army)
+              (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee)
+                            (fp-entry-x escort-prism-entry) (fp-entry-y escort-prism-entry))
+                    14.0))) ; physics: <=14.0t WarpPrism power-field + formation warp-in radius
        (define near-raid-prong
          (and (not skirmish-mode?)
+              (not near-main-escort-prism?)
               (pair? base-pts)
               (fl> (min-dist-to-own-bases (fp-entry-x ee) (fp-entry-y ee)) 32.0) ; physics: >32.0t forward drop/flank warp zone
               (for/or ([(tr-t tr-sid) (in-hash raid-tr-ht)])
@@ -2282,7 +2453,7 @@
        (cond
          [hatched-prev-sid
           (assign-tag! reg tag hatched-prev-sid frame)]
-         [skirmish-mode?
+         [(or skirmish-mode? near-main-escort-prism?)
           (assign-tag! reg tag 'main-army frame)]
          [near-raid-prong
           (assign-tag! reg tag near-raid-prong frame)]
@@ -2362,10 +2533,13 @@
       (and (pair? main-pre0)
            (fl> (dist2d mcx-pre0 mcy-pre0 (car home-xy) (cdr home-xy)) OWN-TERRITORY-RADIUS-TILES)
            (not (fl> invading-home-val (fl* 0.45 main-val-pre0))))) ; governor-param: >0.45x main-army marks full-army breach
+    (define home-breach-ground-only?
+      (and (fl> invading-home-val 0.0) (fl<= invading-fly-val 0.0)))
     ;; Pull home ReinforceStaging into HomeDefense first (keeping forward >38t convoy near MainArmy intact)
     (unless outer-siege-regroup?
       (for ([ee (in-list (entries-for 'reinforce-staging))]
             #:when (and (or (not home-breach-flying-only?) (ally-entry-has-aa-dps? ee))
+                        (or (not home-breach-ground-only?) (ally-entry-has-gnd-dps? ee))
                         (or (not proportional-home-peel?)
                             (fl<= (min-dist-to-own-bases (fp-entry-x ee) (fp-entry-y ee)) OWN-TERRITORY-RADIUS-TILES)
                             (fl> (dist2d (fp-entry-x ee) (fp-entry-y ee) mcx-pre0 mcy-pre0) 22.0)))) ; physics: 22.0t forward link radius
@@ -2387,7 +2561,8 @@
                    (fl< (sim-verdict-surviving-value-frac hd-verdict) 0.35))) ; governor-param: home defense emergency threshold
       (if (not proportional-home-peel?)
           (for ([ee (in-list (entries-for 'main-army))]
-                #:when (or (not home-breach-flying-only?) (ally-entry-has-aa-dps? ee)))
+                #:when (and (or (not home-breach-flying-only?) (ally-entry-has-aa-dps? ee))
+                            (or (not home-breach-ground-only?) (ally-entry-has-gnd-dps? ee))))
             (assign-tag! reg (fp-entry-tag ee) 'home-defense frame))
           (peel-proportional-home-defenders!
            reg frame hd-enemy-x hd-enemy-y invading-home-val invading-fly-val
@@ -2436,9 +2611,11 @@
   (define reinf-entries0 (entries-for 'reinforce-staging))
   (define-values (mcx0 mcy0 msup0 mspread0)
     (entries-centroid-and-supply main-entries0 (car stage-anchor) (cdr stage-anchor)))
+  (define-values (mvx0 mvy0 mvsup0)
+    (compute-vanguard-locus-and-supply main-entries0 (car obj-xy) (cdr obj-xy) mcx0 mcy0))
   (define-values (rcx0 rcy0 rsup0 rspread0)
     (entries-centroid-and-supply reinf-entries0 (car stage-anchor) (cdr stage-anchor)))
-  (void mspread0)
+  (void mspread0 mvsup0)
 
   (define reinf-cohere-r
     (clamp-fl (fl+ COHERE-BASE-RADIUS (fl* COHERE-PER-UNIT-SLOPE (exact->inexact (length reinf-entries0))))
@@ -2450,7 +2627,7 @@
            (define sy (fl+ ry (fl* frac (fl- my ry))))
            (fp-active-enemy-combat-within? fp sx sy CONVOY-INTERDICT-RADIUS))))
   (define corridor-blocked?
-    (corridor-interdicted-3pt? rcx0 rcy0 mcx0 mcy0))
+    (corridor-interdicted-3pt? rcx0 rcy0 mvx0 mvy0))
   (define vis-enemy-front-sup
     (let ([eg0 (frame-perception-enemy-all-grid fp)])
       (define ev0 (spatial-grid-entries eg0))
@@ -2459,16 +2636,39 @@
         (define esym (fp-entry-sym ee))
         (if (or (fp-entry-bldg? ee)
                 (hash-ref ENDGAME-NOISE-SYMS esym #f)
+                (hash-ref SQUAD-EXCLUDED-SYMS esym #f)
+                (entry-is-hallucination? ee)
                 (memq esym '(scv probe drone drone-burrowed overlord observer)))
             es
-            (fl+ es (flmax 0.5 (fp-entry-sup ee)))))))
+            (fl+ es (flmax 0.5 (fp-entry-sup ee))))))) ; physics: >=0.5 minimum unit supply quantum
   (define owm-believed-front-sup
     (fl/ (flmax 0.0 (owm-tactical-context-believed-army-val owm-ctx)) 70.0)) ; physics: ~70.0 res/supply army conversion
   (define believed-enemy-front-sup (flmax vis-enemy-front-sup owm-believed-front-sup))
+  (define worker-cnt-0 (exact->inexact (length (frame-perception-ally-workers fp))))
+  (define sup-used-0 (frame-perception-supply-used fp))
+  (define macro-regroup-cap
+    (flmin (flmax 24.0 (fl- 176.0 worker-cnt-0)) ; physics: 200 supply cap headroom minus worker fleet
+           (fl+ 72.0 ; pro-data: 72.0..84.0 late-game cohesive deathball regroup ceiling
+                (fl* 12.0 (clamp-fl (fl/ (fl- worker-cnt-0 44.0) 22.0) 0.0 1.0))))) ; pro-data: 44..66 worker macro ramp
   (define regroup-sup-floor
-    (flmin 24.0 (flmax 10.0 (fl* 0.70 believed-enemy-front-sup)))) ; pro-data: [10.0, 24.0] cohesive regroup supply floor
+    (cond
+      [(>= sup-used-0 184) ; pro-data: >=184 near-maxout supply releases regroup immediately
+       CONVOY-MIN-SUPPLY]
+      [(fl< believed-enemy-front-sup 24.0) ; pro-data: <24.0 enemy supply permits early cohesive push
+       (flmin 24.0 (flmax 10.0 (fl* 0.68 believed-enemy-front-sup)))] ; governor-param: 0.68x enemy front supply parity
+      [(and (not home-breach?) (fl>= worker-cnt-0 44.0)) ; pro-data: >=44 workers (3..8 base macro) scales regroup floor
+       (flmin macro-regroup-cap
+              (flmax 24.0 (fl* 0.68 believed-enemy-front-sup)))] ; governor-param: 0.68x enemy front supply up to 72..84
+      [else
+       (flmin 24.0 (flmax 10.0 (fl* 0.68 believed-enemy-front-sup)))])) ; pro-data: [10.0, 24.0] early-game regroup floor
   (define main-prev-order
     (squad-record-state (hash-ref (squad-registry-squads reg) 'main-army)))
+  (define main-engaged-22t?
+    (for/or ([ee (in-list main-entries0)])
+      (fp-active-enemy-combat-within? fp (fp-entry-x ee) (fp-entry-y ee) 22.0))) ; physics: 22.0t active enemy engagement horizon
+  (define main-commit-or-engaged?
+    (or (memq main-prev-order '(commit retreat))
+        main-engaged-22t?))
 
   ;; Enemy capital-air & multi-siege threat breakdown (OWM belief + live visible grid)
   (define owm-cap-siege (owm-capital-and-siege-breakdown owm))
@@ -2516,49 +2716,102 @@
        (for ([ee (in-list reinf-entries0)])
          (assign-tag! reg (fp-entry-tag ee) 'home-defense frame)))]
     [(fl< msup0 CONVOY-MIN-SUPPLY)
-     ;; Hold units in 'reinforce-staging until cohesive (>=4 units or >=6.0 sup) AND regroup-sup-floor
+     ;; Hold units in 'reinforce-staging until cohesive (>=4 units or >=6.0 sup) AND regroup-sup-floor;
+     ;; if a forward vanguard cluster (>30.0t from own bases) is split >16.0t ahead of rear spawns,
+     ;; promote ONLY the forward vanguard cluster so >16.0t rear reinforcements stay in 'reinforce-staging!
      (define n-reinf0 (length reinf-entries0))
+     (define-values (rvgx0 rvgy0 rvgsup0)
+       (compute-vanguard-locus-and-supply reinf-entries0 (car obj-xy) (cdr obj-xy) rcx0 rcy0))
+     (define split-forward-vanguard-only?
+       (and (pair? reinf-entries0)
+            (not home-breach?)
+            (fl>= rvgsup0 CONVOY-MIN-SUPPLY)
+            (pair? base-pts)
+            (fl> (min-dist-to-own-bases rvgx0 rvgy0) 30.0) ; physics: >30.0t forward vanguard already across map
+            (for/or ([ee (in-list reinf-entries0)])
+              (fl> (dist2d (fp-entry-x ee) (fp-entry-y ee) rvgx0 rvgy0)
+                   CONVOY-ACTIVE-COMMIT-MERGE-DIST))))
      (define already-forward-army?
        (and (null? main-entries0)
             (fl<= rspread0 reinf-cohere-r)
             (pair? base-pts)
             (fl> (min-dist-to-own-bases rcx0 rcy0) 30.0))) ; physics: >30.0t cohesive forward squad already on map
-     (when (and (pair? reinf-entries0)
-                (or already-forward-army?
-                    (and home-breach? (fl>= rsup0 4.0)) ; pro-data: >=4.0 sup emergency home-breach promotion
-                    (and (or (fl>= rsup0 CONVOY-MIN-SUPPLY)
-                             (and (>= n-reinf0 4) (fl<= rspread0 reinf-cohere-r))) ; pro-data: >=4 units required for spread promotion
-                         (not home-breach?)
-                         (fl>= (fl+ msup0 rsup0) regroup-sup-floor))))
-       (for ([ee (in-list reinf-entries0)])
-         (assign-tag! reg (fp-entry-tag ee) 'main-army frame)))]
+     (cond
+       [split-forward-vanguard-only?
+        (for ([ee (in-list reinf-entries0)])
+          (when (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) rvgx0 rvgy0) 22.0) ; physics: 22.0t local vanguard cluster
+            (assign-tag! reg (fp-entry-tag ee) 'main-army frame)))]
+       [(and (pair? reinf-entries0)
+             (or already-forward-army?
+                 (and home-breach? (fl>= rsup0 4.0)) ; pro-data: >=4.0 sup emergency home-breach promotion
+                 (and (or (fl>= rsup0 CONVOY-MIN-SUPPLY)
+                          (and (>= n-reinf0 4) (fl<= rspread0 reinf-cohere-r))) ; pro-data: >=4 units required for spread promotion
+                      (not home-breach?)
+                      (or (>= sup-used-0 184) ; pro-data: >=184 near-maxout supply releases regroup immediately
+                          (fl>= (fl+ msup0 rsup0) regroup-sup-floor)))))
+        (for ([ee (in-list reinf-entries0)])
+          (assign-tag! reg (fp-entry-tag ee) 'main-army frame))]
+       [else (void)])]
     [(and (pair? reinf-entries0)
           (not home-breach?)
           (not corridor-blocked?)
-          (or (fl<= (dist2d rcx0 rcy0 mcx0 mcy0) CONVOY-LINK-DIST-TILES)
-              (and (not (eq? main-prev-order 'retreat))
-                   (fl>= (fl+ msup0 rsup0) (fl* 0.72 believed-enemy-front-sup)) ; governor-param: >=0.72x front parity
-                   (or (fl<= (dist2d rcx0 rcy0 mcx0 mcy0)
-                             (if (or mass-cap-or-siege-front? imminent-spike-eta attrition-bleeding-global?)
-                                 34.0 ; physics: 34.0t critical-mass / pre-spike / attrition-regroup link-up radius
-                                 CONVOY-LINK-DIST-TILES))
-                       (and (>= (frame-perception-supply-used fp) 168) ; pro-data: >=168 near-maxed supply merges all reinforcements
-                            (fl<= (dist2d rcx0 rcy0 mcx0 mcy0) 48.0)))))) ; physics: 48.0t maxout convoy rally corridor
-     ;; Link-up complete: merge convoy seamlessly into MainArmy so combat-sim & dive act as one ball
+          (fl<= (dist2d rcx0 rcy0 mvx0 mvy0) CONVOY-LINK-DIST-TILES)
+          (fl<= rspread0 (fl+ reinf-cohere-r 6.0))) ; physics: <=14.0t cohesive physical rendezvous links up even from retreat
      (for ([ee (in-list reinf-entries0)])
        (assign-tag! reg (fp-entry-tag ee) 'main-army frame))]
-    [(and (pair? reinf-entries0)
-          (pair? main-entries0)
+    [(and main-commit-or-engaged?
+          (pair? reinf-entries0)
+          (not home-breach?)
           (not corridor-blocked?)
-          (not (eq? main-prev-order 'retreat))
-          (or (point-in-own-territory? mcx0 mcy0 base-pts)
-              (fl>= (fl+ msup0 rsup0) (fl* 0.72 believed-enemy-front-sup))))
-     ;; Per-unit arrival merge: forward reinforcements already near MainArmy merge even when home spawns shift rcx0/rcy0
+          (not (eq? main-prev-order 'retreat)))
+     ;; During active commit/engagement, NEVER merge reinforcements >16.0t behind vanguard locus into CG 1!
+     (define arrived-16
+       (filter (lambda (ee)
+                 (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) mvx0 mvy0)
+                       CONVOY-ACTIVE-COMMIT-MERGE-DIST))
+               reinf-entries0))
+     (define arrived-sup
+       (for/fold ([as 0.0]) ([ee (in-list arrived-16)])
+         (fl+ as (flmax 0.5 (fp-entry-sup ee))))) ; physics: >=0.5 minimum unit supply quantum
+     (when (and (pair? arrived-16)
+                (or (= (length arrived-16) (length reinf-entries0))
+                    (>= (length arrived-16) 4) ; pro-data: >=4-unit FP8 arrival batch prevents single-file trickle
+                    (fl>= arrived-sup CONVOY-MIN-SUPPLY)))
+       (for ([ee (in-list arrived-16)])
+         (assign-tag! reg (fp-entry-tag ee) 'main-army frame)))]
+    [(and (not main-commit-or-engaged?)
+          (pair? reinf-entries0)
+          (not home-breach?)
+          (not corridor-blocked?)
+          (fl<= (dist2d rcx0 rcy0 mvx0 mvy0)
+                (if (point-in-own-territory? mcx0 mcy0 base-pts) 30.0 24.0))) ; physics: 30.0t own-base vs 24.0t out-of-combat link-up
      (for ([ee (in-list reinf-entries0)])
-       (when (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) mcx0 mcy0)
-                   (if mass-cap-or-siege-front? 30.0 22.0)) ; physics: 30.0t vs capital/siege standoff, 22.0t standard
+       (assign-tag! reg (fp-entry-tag ee) 'main-army frame))]
+    [(and (not main-commit-or-engaged?)
+          (pair? reinf-entries0)
+          (pair? main-entries0)
+          (not home-breach?)
+          (not corridor-blocked?))
+     (define link-r (if (point-in-own-territory? mcx0 mcy0 base-pts) 26.0 20.0)) ; physics: 26.0t own-base vs 20.0t out-of-combat arrival
+     (for ([ee (in-list reinf-entries0)])
+       (when (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) mvx0 mvy0) link-r)
          (assign-tag! reg (fp-entry-tag ee) 'main-army frame)))]
     [else (void)])
+
+  ;; Sync 1st WarpPrism escort into 'main-army once main-army reaches >=26.0 combat supply (or back to support if wiped)
+  (when escort-prism-tag
+    (define post-main-csup
+      (for/fold ([ms 0.0]) ([ee (in-list (entries-for 'main-army))])
+        (if (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS (fp-entry-sym ee) #f)
+            ms
+            (fl+ ms (flmax 0.5 (fp-entry-sup ee)))))) ; physics: >=0.5 minimum combat supply quantum
+    (cond
+      [(fl>= post-main-csup ESCORT-PRISM-MIN-MAIN-SUPPLY)
+       (assign-tag! reg escort-prism-tag 'main-army frame)]
+      [(and (fl< post-main-csup CONVOY-MIN-SUPPLY)
+            (eq? (squad-registry-owner-of reg escort-prism-tag) 'main-army))
+       (assign-tag! reg escort-prism-tag 'detectors-support frame 'main-army)]
+      [else (void)]))
 
   ;; 5. Update Per-Squad FSM, Belief-Augmented Sim & Neural Goal-Activation Cortex
   (define posture (macro-tactical-intent-posture intent))
@@ -2999,7 +3252,8 @@
             (sort
              (filter (lambda (ee)
                        (define t (fp-entry-tag ee))
-                       (and (multiprong-fast-raider-entry? ee ally-upgrades)
+                       (and (not (equal? t escort-prism-tag))
+                            (multiprong-fast-raider-entry? ee ally-upgrades)
                             (tenure-unlocked? reg t frame)
                             (not (fp-active-enemy-combat-within? fp (fp-entry-x ee) (fp-entry-y ee) 18.0)))) ; physics: never peel from active 18t combat
                      mp-main-ents)
@@ -3125,19 +3379,40 @@
        (define main-ents-now (entries-for 'main-army))
        (define-values (mx my msup _ms)
          (entries-centroid-and-supply main-ents-now (car stage-anchor) (cdr stage-anchor)))
+       (define-values (mvx mvy mvsup)
+         (compute-vanguard-locus-and-supply main-ents-now (car obj-xy) (cdr obj-xy) mx my))
+       (define reinf-ents-now (entries-for 'reinforce-staging))
+       (define-values (rcx-now rcy-now reinf-pending-sup _rsp-now)
+         (entries-centroid-and-supply reinf-ents-now (car stage-anchor) (cdr stage-anchor)))
        (define main-cur-order
          (squad-record-state (hash-ref (squad-registry-squads reg) 'main-army)))
+       (define main-engaged-now?
+         (for/or ([ee (in-list main-ents-now)])
+           (fp-active-enemy-combat-within? fp (fp-entry-x ee) (fp-entry-y ee) 22.0))) ; physics: 22.0t active enemy engagement horizon
+       (define main-active-front?
+         (or (memq main-cur-order '(commit retreat)) main-engaged-now?))
+       (define convoy-rear-stage-xy
+         (let* ([sdx (fl- (car stage-anchor) mvx)]
+                [sdy (fl- (cdr stage-anchor) mvy)]
+                [sd (flsqrt (fl+ (fl* sdx sdx) (fl* sdy sdy)))])
+           (if (fl<= sd CONVOY-REAR-STAGING-OFFSET-TILES)
+               stage-anchor
+               (cons (fl+ mvx (fl* CONVOY-REAR-STAGING-OFFSET-TILES (fl/ sdx sd)))
+                     (fl+ mvy (fl* CONVOY-REAR-STAGING-OFFSET-TILES (fl/ sdy sd)))))))
+       (define convoy-staged-at-rear-pocket?
+         (and (fl<= sp80 cohere-r)
+              (fl<= (dist2d cx cy (car convoy-rear-stage-xy) (cdr convoy-rear-stage-xy)) 9.0))) ; physics: <=9.0t arrived at 23.0t rear pocket
        (define main-inner-home-def?
          (and (pair? base-pts) (fl<= (min-dist-to-own-bases mx my) 20.0))) ; physics: <=20.0t inner home defense perimeter
        (define convoy-corridor-blocked?
-         (corridor-interdicted-3pt? cx cy mx my))
+         (corridor-interdicted-3pt? cx cy mvx mvy))
        (define convoy-ready?
          (and (pair? main-ents-now)
               (not outer-siege-regroup?)
               (not (eq? main-cur-order 'retreat))
-              (fl>= sup (flmax CONVOY-MIN-SUPPLY (fl* CONVOY-MAIN-FRAC msup)))
+              (fl>= sup (flmax CONVOY-MIN-SUPPLY (fl* CONVOY-MAIN-FRAC mvsup)))
               (or main-inner-home-def?
-                  (fl>= (fl+ msup sup) (fl* 0.72 believed-enemy-front-sup))) ; governor-param: >=0.72x front supply parity
+                  (fl>= (fl+ mvsup sup) (fl* 0.72 believed-enemy-front-sup))) ; governor-param: >=0.72x front supply parity
               (not convoy-corridor-blocked?)))
        (define is-harass-prong? (not (not (memq sid '(harass-prong-a harass-prong-b)))))
        (define squad-has-aa?
@@ -3175,9 +3450,18 @@
                         (rec-y breach-he (cdr stage-anchor))))
                 stage-anchor)]
            [(eq? sid 'reinforce-staging)
-            (if convoy-ready?
-                (cons mx my)
-                stage-anchor)]
+            (cond
+              [(and convoy-ready?
+                    (not main-active-front?))
+               (cons mvx mvy)]
+              [(and (pair? main-ents-now)
+                    (not outer-siege-regroup?)
+                    (not (memq main-cur-order '(retreat regroup)))
+                    (not convoy-corridor-blocked?)
+                    (fl<= sp80 cohere-r)
+                    (fl>= sup CONVOY-MIN-SUPPLY))
+               convoy-rear-stage-xy]
+              [else stage-anchor])]
            [(and (eq? sid 'harass-prong-a) air-hunter-prong-target-xy)
             air-hunter-prong-target-xy]
            [(and (eq? sid 'harass-prong-b) outer-exp-2)
@@ -3214,6 +3498,7 @@
                                    #:ally-has-aa? squad-has-aa?))
        (define raw-best-clus
          (and (not is-harass-prong?)
+              (not (eq? sid 'reinforce-staging))
               (not near-e)
               (not bldg-hunt-mode?)
               (enemy-grid-has-real-targets? fp)
@@ -3225,19 +3510,23 @@
                         [by0 (to-fl (vector-ref raw-best-clus 1) (cdr squad-obj))])
                     (pair? (fp-grid-query-radius (frame-perception-enemy-ground-grid fp) bx0 by0 10.0)))) ; physics: 10t ground-reachable cluster check
               raw-best-clus))
-       (define-values (eval-x eval-y)
+       (define-values (eval-x eval-y near-armed-e)
          (cond
            [near-e
-            (values (fp-entry-x near-e) (fp-entry-y near-e))]
+            (resolve-armed-cluster-eval-xy fp cx cy near-e squad-has-aa?)]
            [(and best-clus
                  (let ([bx (to-fl (vector-ref best-clus 0) (car squad-obj))]
                        [by (to-fl (vector-ref best-clus 1) (cdr squad-obj))])
                    (fl<= (dist2d cx cy bx by)
                          (fl+ 12.0 (dist2d cx cy (car squad-obj) (cdr squad-obj)))))) ; physics: blocking enemy force
             (values (to-fl (vector-ref best-clus 0) (car squad-obj))
-                    (to-fl (vector-ref best-clus 1) (cdr squad-obj)))]
+                    (to-fl (vector-ref best-clus 1) (cdr squad-obj))
+                    #f)]
            [else
-            (values (car squad-obj) (cdr squad-obj))]))
+            (values (car squad-obj) (cdr squad-obj) #f)]))
+       (define-values (_sq-vx _sq-vy local-vanguard-sup)
+         (compute-vanguard-locus-and-supply ents eval-x eval-y cx cy))
+       (void msup _sq-vx _sq-vy)
 
        ;; Compute exact mineral+gas squad combat value and anti-air share
        (define-values (raw-squad-val raw-squad-aa-val)
@@ -3502,6 +3791,39 @@
        (define eff-believed-enemy-val
          (fl* raw-fog-val (fl* base-prod-decay silence-decay)))
 
+       (define local-vanguard-commit-mass?
+         (or (fl>= local-vanguard-sup 84.0) ; pro-data: >=84.0 local cohesive vanguard combat supply
+             (and (>= sup-used-int 192) ; pro-data: >=192 actual maxout global supply ceiling
+                  (fl>= local-vanguard-sup 64.0)))) ; pro-data: >=64.0 local vanguard combat supply at maxout
+       (define local-vanguard-siege-breaker-mass?
+         (or (fl>= local-vanguard-sup 92.0) ; pro-data: >=92.0 local cohesive vanguard siege-breaker supply
+             (and (>= sup-used-int 192) ; pro-data: >=192 actual maxout global supply ceiling
+                  (fl>= local-vanguard-sup 64.0)))) ; pro-data: >=64.0 local vanguard combat supply at maxout
+       (define sq-has-air-units?
+         (for/or ([ae (in-list ents)]) (fp-entry-air? ae)))
+       (define local-vis-enemy-threat-sup
+         (for/fold ([ts 0.0])
+                   ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
+                                                       eval-x eval-y 34.0))]) ; physics: 34.0t local enemy front + siege backline horizon
+           (define esym (fp-entry-sym ee))
+           (cond
+             [(or (hash-ref ENDGAME-NOISE-SYMS esym #f)
+                  (hash-ref SQUAD-EXCLUDED-SYMS esym #f)
+                  (entry-is-hallucination? ee)
+                  (memq esym '(scv probe drone drone-burrowed)))
+              ts]
+             [(or (entry-is-real-enemy-bldg? ee) (entry-is-flying-enemy-bldg? ee))
+              (define uh (fp-entry-unit ee))
+              (fl+ ts
+                   (case esym
+                     [(planetary-fortress) 8.0] ; physics: PF 1500 HP + AoE splash ~= 8 combat supply
+                     [(bunker) (fl+ 3.0 (to-fl (and (hash? uh) (hash-ref uh 'cargo-space-taken 4)) 4.0))] ; physics: Bunker hull + loaded bio
+                     [(photon-cannon spine-crawler pylon-overcharged) 2.5] ; physics: static defense supply equivalent
+                     [(spore-crawler missile-turret auto-turret) (if sq-has-air-units? 2.0 0.0)] ; physics: static AA supply equivalent vs air
+                     [(shield-battery) 1.5] ; physics: Shield Battery sustain supply equivalent
+                     [else 0.0]))]
+             [else
+              (fl+ ts (flmax 0.5 (fp-entry-sup ee)))]))) ; physics: >=0.5 minimum unit supply quantum
        (define-values (local-vis-enemy-val local-vis-air-val)
          (for/fold ([vv 0.0] [av 0.0])
                    ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
@@ -3572,7 +3894,7 @@
               (if (and (not enemy-ths-cleared?)
                        (not raw-power-spike?)
                        (not (eq? posture 'cheese-commit))
-                       (< sup-used-int 170) ; pro-data: <170 supply still grows by staging rather than marching into reinforcement
+                       (not local-vanguard-siege-breaker-mass?)
                        (fl> raw-fog-val 0.0)
                        (fl> d-march 24.0)) ; physics: >24.0t cross-map march horizon
                   (fl* (clamp-fl (fl* (fl- d-march 24.0) 3.2) 0.0 320.0) ; physics: defender production accrued during march
@@ -3581,6 +3903,10 @@
             (fl+ (fl* discount unseen-rem) r-march)]))
 
        (define contested-believed-val (fl+ vis-val eff-fog-reserve))
+       (define local-enemy-threat-sup
+         (if (or (fl> local-vis-enemy-threat-sup 0.0) (fl<= d-emain 30.0)) ; physics: <=30.0t enemy base defense radius
+             (flmax local-vis-enemy-threat-sup (fl/ contested-believed-val 75.0)) ; physics: ~75.0 res/supply contested enemy threat floor
+             0.0))
        (define ally-tot-val (flmax squad-est-val (fp-ally-army-val fp)))
        (define believed-parity-ratio
          (fl/ squad-est-val (flmax 150.0 contested-believed-val))) ; physics: squad combat value vs believed enemy value
@@ -3588,7 +3914,7 @@
          (fl/ ally-tot-val (flmax 150.0 (flmax vis-val eff-believed-enemy-val)))) ; physics: total standing army vs believed enemy army
        (define pre-decisive-lead?
          (and (>= sup-used-int 110) ; pro-data: >=110 total supply macro army lead threshold
-              (fl>= sup 24.0) ; pro-data: >=24 squad supply cohesive push floor
+              (fl>= local-vanguard-sup (flmax 24.0 regroup-sup-floor)) ; pro-data: >=24.0 local vanguard & regroup floor
               (fl>= believed-parity-ratio 1.50))) ; governor-param: >=1.50x believed parity lead
 
        ;; Epistemic fog uncertainty `sigma_fog` from OWM + pre-sim neural risk-aversion prior `lambda_risk(d)`
@@ -3678,19 +4004,19 @@
        ;; greedy opponent enemy_bases >= our_bases + 1 on >=3 bases at >=0.95x parity OR >=165 supply near maxout)
        (define cohesive-midgame-timing?
          (and (not heavy-capital-or-siege-turtle?)
-              (fl>= (flmax sup total-combat-sup) 44.0) ; pro-data: >=44 combat supply cohesive midgame army
+              (fl>= local-vanguard-sup (flmax 44.0 regroup-sup-floor)) ; pro-data: >=44.0 local vanguard & regroup floor
               (fl>= t2-ready-fl 0.5) ; physics: core T2 tech/unit enablers online
               (fl< home-thr-est 0.25) ; governor-param: <0.25 low home threat permits map pressure
-              (or (fl>= global-believed-parity 1.10) ; pro-data: >=1.10x believed army parity timing
+              (or (fl>= believed-parity-ratio 1.10) ; pro-data: >=1.10x local squad vs believed enemy parity timing
                   (and (>= enemy-base-cnt (+ our-base-cnt 1))
                        (>= our-base-cnt 3) ; pro-data: >=3 bases vs greedy 4th/5th+ base macro opponent
-                       (fl>= global-believed-parity 0.95)) ; pro-data: >=0.95x parity punishes greedy expansion investment
-                  (>= sup-used-int 165)))) ; pro-data: >=165 near-maxout supply pressure
+                       (fl>= believed-parity-ratio 0.95)) ; pro-data: >=0.95x local parity punishes greedy expansion investment
+                  local-vanguard-commit-mass?)))
 
        (define pre-timing-commit?
          (or pre-decisive-lead?
              cohesive-midgame-timing?
-             (>= sup-used-int 165) ; pro-data: >=165 near-maxout siege-breaker evaluation
+             local-vanguard-commit-mass?
              (and (or raw-power-spike?
                       (macro-tactical-intent-timing-attack-ready? intent))
                   (or (and raw-power-spike?
@@ -3745,7 +4071,7 @@
              decisive-believed-lead?
              cohesive-midgame-timing?
              (macro-tactical-intent-timing-attack-ready? intent)
-             (>= sup-used-int 165))) ; pro-data: >=165 near-maxout supply push threshold
+             local-vanguard-commit-mass?))
 
        ;; Fixed-point Stochastic -> Neural evaluation incorporating two-point expected & CVaR combat-sim moments
        (define g-feats
@@ -3838,8 +4164,8 @@
          (and heavy-capital-or-siege-turtle?
               can-reinforce-army?
               (eq? sid 'main-army)
-              (< sup-used-int 170) ; pro-data: >=170 total supply maxout unlocks siege-breaker commit
-              (fl< (flmax sup total-combat-sup) critical-mass-army-sup)
+              (not local-vanguard-siege-breaker-mass?)
+              (fl< local-vanguard-sup critical-mass-army-sup)
               (fl< sim-trade-ratio turtle-schmitt-thresh)))
 
        (define dwell (- frame (squad-record-state-entered-frame sq)))
@@ -3867,6 +4193,8 @@
        (define neural-retreat?
          (and active-combat-contact?
               (not (eq? raw-rec 'commit))
+              (or (not (eq? raw-rec 'standoff))
+                  (fl< vanguard-enemy-dist (fl- standoff-r 1.5))) ; physics: >= standoff-r - 1.5t holds safe perimeter standoff
               can-retreat-here?
               (not skirmish-mode?)
               (not (eq? posture 'cheese-commit))
@@ -4007,9 +4335,26 @@
              air-corner-hunter-commit?
              (and enemy-ths-cleared?
                   (or (fl>= g-swp 0.35) (fl>= sup 16.0))) ; governor-param: cleared-TH endgame mop-up sweep drive
-             (and (fl>= sup 44.0) (fl> g-push g-hold))  ; governor-param: >=44 sup positive neural push drive
-             (and (fl>= sup 28.0) (fl>= g-push 0.68))   ; governor-param: >=28 sup high-confidence push drive
-             (>= sup-used-int 165)))                    ; pro-data: >=165 near-maxout supply push
+             (and (fl>= local-vanguard-sup (flmax 44.0 regroup-sup-floor)) (fl> g-push g-hold)) ; governor-param: >=44 local vanguard push drive
+             (and (fl>= local-vanguard-sup (flmax 28.0 regroup-sup-floor)) (fl>= g-push 0.68))  ; governor-param: >=28 local vanguard high-confidence drive
+             local-vanguard-commit-mass?))
+
+       (define vanguard-pullback-to-reinforce?
+         (and (eq? sid 'main-army)
+              can-retreat-here?
+              (not own-terr?)
+              (not skirmish-mode?)
+              (not (eq? posture 'cheese-commit))
+              (not enemy-ths-cleared?)
+              (fl>= reinf-pending-sup 20.0) ; pro-data: >=20.0 rear supply in reinforce-staging triggers link-up regroup
+              (or (fl< local-vanguard-sup (fl* 0.55 local-enemy-threat-sup)) ; governor-param: <0.55x local vanguard vs enemy threat supply
+                  (and (fl< sim-trade-ratio 0.55) ; governor-param: <0.55x losing sim trade with >=20 rear supply pulls back to regroup
+                       (fl< local-vanguard-sup local-enemy-threat-sup)))))
+       (define regroup-linkup-xy
+         (if (and (pair? reinf-ents-now)
+                  (not (fp-active-enemy-combat-within? fp rcx-now rcy-now 22.0))) ; physics: 22.0t enemy-clear reinforcement rendezvous
+             (cons rcx-now rcy-now)
+             stage-anchor))
 
        (define enemy-dist
          (flmin vanguard-enemy-dist
@@ -4035,6 +4380,7 @@
                   outer-siege-regroup?
                   attrition-circuit-breaker?
                   sub-critical-vs-heavy-turtle?
+                  vanguard-pullback-to-reinforce?
                   neural-retreat?
                   (fl< sim-trade-ratio 0.65)))) ; governor-param: heavily outgunned <0.65x uses fast retreat dwell
        (define req-commit-dwell
@@ -4182,9 +4528,11 @@
          (cond
            [cliff-reaper-melee-anchor 'stage]
            [(eq? sid 'reinforce-staging)
+            (void convoy-staged-at-rear-pocket?)
             (cond
               [(and convoy-ready?
-                    (not (eq? main-cur-order 'retreat))
+                    (not main-active-front?)
+                    (not (memq main-cur-order '(retreat regroup)))
                     (not (eq? eff-rec 'retreat)))
                'commit]
               [(and (fl<= sp80 cohere-r)
@@ -4223,16 +4571,30 @@
                    (fl< sup safety-floor)
                    (not timing-go?)
                    (fl< g-swp 0.85))) ; governor-param: maxed sweep overrides stale hold lock
+            (define forward-deployed-no-rear-convoy?
+              (and (not own-terr?)
+                   (fl< reinf-pending-sup 12.0) ; pro-data: <12.0 rear reinforcement supply waiting at home
+                   (fl>= local-vanguard-sup 36.0) ; pro-data: >=36.0 cohesive forward army already across map
+                   (fl>= local-vanguard-sup (fl* 0.85 local-vis-enemy-threat-sup)))) ; governor-param: >=0.85x local visible parity
             (define min-expedition-sup
               (flmax (if active-power-spike? 16.0 22.0) ; pro-data: minimum cohesive expedition supply (16 spike, 22 standard)
+                     (if (and (eq? sid 'main-army)
+                              can-reinforce-army?
+                              (not home-breach?)
+                              (or (not active-power-spike?) (fl>= worker-cnt-fl 44.0))) ; pro-data: >=44 workers enforce macro regroup floor
+                         (if forward-deployed-no-rear-convoy?
+                             (flmin 36.0 regroup-sup-floor) ; pro-data: keep >=36-sup unsplit forward push advancing
+                             regroup-sup-floor)
+                         0.0)
                      (if sub-critical-vs-heavy-turtle? critical-mass-army-sup 0.0)))
             (define safety-expedition-sup
-              (if (or active-power-spike? decisive-believed-lead? (fl>= sup 32.0)) ; pro-data: >=32 supply cohesive army satisfies floor cap
+              (if (or active-power-spike? decisive-believed-lead? (fl>= local-vanguard-sup 32.0)) ; pro-data: >=32 local vanguard supply floor
                   0.0
                   (flmin 24.0 (fl* 0.85 safety-floor)))) ; governor-param: 0.85 * safety-floor expedition floor capped at 24 sup
             (define midmap-favorable-contact?
               (and (not own-terr?)
                    (not sub-critical-vs-heavy-turtle?)
+                   (not vanguard-pullback-to-reinforce?)
                    active-combat-contact?
                    (eq? raw-rec 'commit)))
             (define expedition-mass-ok?
@@ -4243,16 +4605,16 @@
                   air-corner-hunter-commit?
                   enemy-ths-cleared?
                   decisive-believed-lead?
-                  (>= sup-used-int 170) ; pro-data: >=170 total supply maxout expedition
+                  local-vanguard-siege-breaker-mass?
                   (and heavy-capital-or-siege-turtle?
                        (eq? raw-rec 'commit)
                        (fl>= sim-trade-ratio turtle-schmitt-thresh))
                   midmap-favorable-contact?
-                  (and (fl>= (flmax sup total-combat-sup) min-expedition-sup)
-                       (fl>= sup safety-expedition-sup))))
+                  (and (fl>= local-vanguard-sup min-expedition-sup)
+                       (fl>= local-vanguard-sup safety-expedition-sup))))
             (define entrenched-siege-reentry-ok?
               (or (not (or heavy-capital-or-siege-turtle? (fl>= vis-siege-cnt 2.0))) ; pro-data: >=2 visible entrenched siege
-                  (>= sup-used-int 170) ; pro-data: >=170 supply siege-breaker
+                  local-vanguard-siege-breaker-mass?
                   (fl>= sim-trade-ratio 1.18))) ; governor-param: >=1.18x Schmitt upper band to re-enter commit vs siege
             (define own-terr-intercept-ok?
               (and own-terr?
@@ -4262,9 +4624,13 @@
                    (or last-stand-breach?
                        squad-home-raider-26?
                        (fl<= enemy-dist 26.0)))) ; physics: 26.0t own-territory holdable invader intercept
+            (define pulling-back-to-linkup?
+              (and vanguard-pullback-to-reinforce?
+                   (fl> (dist2d cx cy (car regroup-linkup-xy) (cdr regroup-linkup-xy)) 10.0))) ; physics: >10.0t walking back to link-up
             (case prev-state
               [(regroup)
                (cond
+                 [pulling-back-to-linkup? 'regroup]
                  [(or (and (eq? eff-rec 'commit)
                            expedition-mass-ok?
                            (not safety-hold-lock?)
@@ -4275,7 +4641,7 @@
                                (fl<= enemy-dist 18.0) ; physics: immediate combat contact skips pre-march stage dwell
                                (and (fl<= sp80 cohere-r)
                                     (>= dwell SQUAD-STAGE-DWELL-FRAMES)
-                                    (or timing-go? (fl>= sup safety-floor)))))
+                                    (or timing-go? (fl>= local-vanguard-sup safety-floor)))))
                       own-terr-intercept-ok?)
                   'commit]
                  [(and (eq? eff-rec 'retreat) can-retreat-here?) 'retreat]
@@ -4284,6 +4650,8 @@
                  [else 'regroup])]
               [(stage)
                (cond
+                 [(and pulling-back-to-linkup? (>= dwell SQUAD-STAGE-DWELL-FRAMES))
+                  'regroup]
                  [(or own-terr-intercept-ok?
                       (and (eq? eff-rec 'commit)
                            expedition-mass-ok?
@@ -4300,7 +4668,7 @@
                            (or timing-go?
                                decisive-cortex-drive?
                                is-harass-prong?
-                               (fl>= sup safety-floor)
+                               (fl>= local-vanguard-sup safety-floor)
                                (fl<= enemy-dist (flmax 18.0 standoff-r)))))
                   'commit]
                  [(and (eq? eff-rec 'retreat) can-retreat-here?)
@@ -4310,6 +4678,9 @@
                (define min-commit-stage-dwell
                  (if active-combat-contact? 36 SQUAD-STAGE-DWELL-FRAMES)) ; governor-param: >=36f (1.6s) dwell under contact
                (cond
+                 [(and vanguard-pullback-to-reinforce?
+                       (>= dwell req-commit-dwell))
+                  'regroup]
                  [(and (eq? eff-rec 'retreat)
                        can-retreat-here?
                        (>= dwell req-commit-dwell))
@@ -4326,12 +4697,14 @@
                        (>= dwell min-commit-stage-dwell))
                   'stage]
                  [(and (not expedition-mass-ok?)
-                       (fl> enemy-dist 26.0) ; physics: <expedition-mass returns to stage once >26t clear
+                       (fl> enemy-dist 18.0) ; physics: <expedition-mass pulls back once >18.0t clear of close contact
                        (>= dwell SQUAD-STAGE-DWELL-FRAMES))
-                  'stage]
+                  (if (fl>= reinf-pending-sup 20.0) 'regroup 'stage)] ; pro-data: >=20.0 rear supply regroups to link up
                  [else 'commit])]
               [(retreat)
                (cond
+                 [(and pulling-back-to-linkup? (>= dwell 8)) ; governor-param: 8f fast link-up pullback into regroup
+                  'regroup]
                  [(and (eq? eff-rec 'commit)
                        (not (and is-harass-prong? harass-threat-outranges-or-outguns?))
                        (not caster-retreat-latched?)
@@ -4379,26 +4752,44 @@
          (set-squad-record-state-entered-frame! sq frame))
 
        ;; Compute standoff or retreat anchor coordinates (stage at home choke when holding against distant fog)
+       (define forward-siege-contain-active?
+         (and (not own-terr?)
+              (fl> dist-to-stage-anchor SIM-ENGAGE-HORIZON-TILES)
+              (>= (for/sum ([ee (in-list ents)])
+                    (if (memq (fp-entry-sym ee)
+                              '(siege-tank siege-tank-sieged lurker lurker-mp lurker-burrowed lurker-mp-burrowed))
+                        1
+                        0))
+                  4))) ; pro-data: >=4 deployed Siege Tanks / Lurkers hold forward contain line through brief fog transitions
        (define hold-home-pocket?
          (and (not skirmish-mode?)
+              (not forward-siege-contain-active?)
               (fl> enemy-dist SIM-ENGAGE-HORIZON-TILES)
               (or (not (eq? eff-rec 'commit))
                   (and owm (not obj-in-own-terr?)))))
        (define-values (ax ay)
          (case next-state
            [(regroup)
-            (values (car stage-anchor) (cdr stage-anchor))]
+            (if vanguard-pullback-to-reinforce?
+                (values (car regroup-linkup-xy) (cdr regroup-linkup-xy))
+                (values (car stage-anchor) (cdr stage-anchor)))]
            [(retreat)
             (if (and is-harass-prong? (fl<= dist-to-stage-anchor 14.0)) ; physics: retreat deep to Main when AA chases past Natural
                 (values (car home-xy) (cdr home-xy))
                 (values (car stage-anchor) (cdr stage-anchor)))]
            [(stage)
-            (define tx eval-x)
-            (define ty eval-y)
+            (define-values (tx ty)
+              (if (and near-armed-e
+                       (fl< (dist2d cx cy (fp-entry-x near-armed-e) (fp-entry-y near-armed-e))
+                            (dist2d cx cy eval-x eval-y)))
+                  (values (fp-entry-x near-armed-e) (fp-entry-y near-armed-e))
+                  (values eval-x eval-y)))
             (define dx (fl- cx tx))
             (define dy (fl- cy ty))
             (define d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
             (cond
+              [(eq? sid 'reinforce-staging)
+               (values (car squad-obj) (cdr squad-obj))]
               [cliff-reaper-melee-anchor
                (values (car cliff-reaper-melee-anchor) (cdr cliff-reaper-melee-anchor))]
               [(and (eq? sid 'home-defense) (not (pair? home-enemies))
@@ -4423,8 +4814,12 @@
        (set-squad-record-anchor-y! sq ay)
        (define commit-obj-x (if cliff-reaper-breach-xy (car cliff-reaper-breach-xy) eval-x))
        (define commit-obj-y (if cliff-reaper-breach-xy (cdr cliff-reaper-breach-xy) eval-y))
-       (set-squad-record-objective-x! sq (if (eq? next-state 'commit) commit-obj-x (car squad-obj)))
-       (set-squad-record-objective-y! sq (if (eq? next-state 'commit) commit-obj-y (cdr squad-obj)))
+       (define eff-obj-xy
+         (if (and (eq? next-state 'regroup) vanguard-pullback-to-reinforce?)
+             regroup-linkup-xy
+             squad-obj))
+       (set-squad-record-objective-x! sq (if (eq? next-state 'commit) commit-obj-x (car eff-obj-xy)))
+       (set-squad-record-objective-y! sq (if (eq? next-state 'commit) commit-obj-y (cdr eff-obj-xy)))
        (define eff-verdict
          (if (eq? eff-rec raw-rec)
              verdict0

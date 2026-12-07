@@ -600,22 +600,32 @@
 ;;  `lurker[-mp-egg] = 150/150`, `brood-lord[-cocoon] = 300/250`,
 ;;  `overseer/overlord-cocoon = 150/50`, `overlord-transport/transport-overlord-cocoon = 125/25`,
 ;;  `warp-gate = 150/0`, `archon = 100/300`, `greater-spire = 300/350`).
+(define ENTITY-CUM-COST-MEMO-HT (make-hasheq))
+
 (define (entity-cumulative-min-gas sym)
+  (define cached (and (symbol? sym) (hash-ref ENTITY-CUM-COST-MEMO-HT sym #f)))
   (cond
-    [(attrition-excluded-sym? sym) (values 0 0)] ; physics: 0 cost for temporary/free summons
+    [cached (values (car cached) (cdr cached))]
     [else
-     (define canon (tracker-unit-str->canonical-sym sym))
-     (cond
-       [(or (attrition-excluded-sym? canon) (sc2-is-true-free-summon? canon))
-        (values 0 0)] ; physics: 0 cost for true free summons
-       [(memq canon '(zergling zergling-burrowed))
-        (values 25 0)] ; physics: 25M/0G per individual Zergling (50M spawns pair)
-       [else
-        (define-values (cm cg _unw _w) (sc2-entity-cumulative-cost canon #f))
-        (if (> (+ cm cg) 0)
-            (values cm cg)
-            (values (max 0 (sc2-min-cost sym))
-                    (max 0 (sc2-gas-cost sym))))])]))
+     (define-values (rm rg)
+       (cond
+         [(attrition-excluded-sym? sym) (values 0 0)] ; physics: 0 cost for temporary/free summons
+         [else
+          (define canon (tracker-unit-str->canonical-sym sym))
+          (cond
+            [(or (attrition-excluded-sym? canon) (sc2-is-true-free-summon? canon))
+             (values 0 0)] ; physics: 0 cost for true free summons
+            [(memq canon '(zergling zergling-burrowed))
+             (values 25 0)] ; physics: 25M/0G per individual Zergling (50M spawns pair)
+            [else
+             (define-values (cm cg _unw _w) (sc2-entity-cumulative-cost canon #f))
+             (if (> (+ cm cg) 0)
+                 (values cm cg)
+                 (values (max 0 (sc2-min-cost sym))
+                         (max 0 (sc2-gas-cost sym))))])]))
+     (when (symbol? sym)
+       (hash-set! ENTITY-CUM-COST-MEMO-HT sym (cons rm rg)))
+     (values rm rg)]))
 
 (define (entity-cumulative-supply sym)
   (define canon (tracker-unit-str->canonical-sym sym))
@@ -843,17 +853,20 @@
 ;;     avg `2.65` effective gas-workers per active geyser) and earlier `baseline-g` ramp
 ;;     starting at `55s` (suppressed when main was swept gas-free early).
 ;; Public `integrate-opponent-economy` preserves its exact 5-value return arity.
+(define OWM-DEFAULT-ECON-CACHE-BOX (box #f))
+
 (define (integrate-opponent-economy/rates enemy-race frame base-ready-frames geyser-entries workers-killed
                                           [kill-events '()]
                                           [seen-workers 0]
                                           [main-gas-free? #f]
-                                          [zerg-morph-events '()])
-  (define f-sec (/ (exact->inexact (max 0 frame)) 22.4))
+                                          [zerg-morph-events '()]
+                                          #:econ-cache-box [econ-cache-box #f])
+  (define f-sec (/ (exact->inexact (max 0 frame)) 22.4)) ; physics: 22.4 Faster loops/sec
   (define w-cap-race
     (case enemy-race
-      [(Zerg) 70.0]
-      [(Protoss) 68.0]
-      [else 64.0]))
+      [(Zerg) 70.0] ; pro-data: Zerg macro drone ceiling
+      [(Protoss) 68.0] ; pro-data: Protoss macro probe ceiling
+      [else 64.0])) ; pro-data: Terran macro SCV ceiling (with MULEs)
   (define w-rate-mult
     (case enemy-race
       ;; Zerg shares Larva across Drones/Overlords/Army and consumes Drones into structures,
@@ -892,9 +905,40 @@
                   #:when (and (<= (car ms) f-sec) (<= (- f-sec (car ms)) 60.0))) ; physics: 60.0s Zerg building-wave rebuild horizon
           (cdr ms))
         0.0))
-  (let loop ([s 0.0] [w 12.0] [w-born 12.0] [cum-m 50.0] [cum-g-rate 0.0] [cum-g-unobs 0.0]
-             [last-b 1] [last-g 0] [last-eff-g 0.0] [last-sat-cap 18.0]
-             [last-opt-rate 0.0] [last-mule-bonus 0.0])
+  (define s-grid (* 5.0 (floor (/ f-sec 5.0)))) ; physics: 5.0s integration grid boundary <= f-sec
+  (define s-chk-target
+    (if (and (eq? enemy-race 'Zerg) has-morph-events?)
+        (* 5.0 (floor (/ (max 0.0 (- f-sec 45.0)) 5.0))) ; physics: 45.0s margin ahead of 40.0s implied Zerg foundation window
+        s-grid))
+  (define can-checkpoint? (or (= workers-killed 0) has-kill-events? has-morph-events?))
+  (define cbox (and can-checkpoint? (or econ-cache-box OWM-DEFAULT-ECON-CACHE-BOX)))
+  (define cache-sig
+    (and cbox
+         (list enemy-race base-ready-frames geyser-ready-secs main-gas-free? kill-sec-events
+               (if (and (eq? enemy-race 'Zerg) has-morph-events?)
+                   (filter (lambda (ms) (< (car ms) s-chk-target)) zerg-morph-sec-events)
+                   '()))))
+  (define prev-chk (and cbox (unbox cbox)))
+  (define reuse-chk?
+    (and (vector? prev-chk) (= (vector-length prev-chk) 14)
+         (equal? (vector-ref prev-chk 0) cache-sig)
+         (<= (vector-ref prev-chk 1) s-chk-target)))
+  (let loop ([s (if reuse-chk? (vector-ref prev-chk 1) 0.0)]
+             [w (if reuse-chk? (vector-ref prev-chk 2) 12.0)]
+             [w-born (if reuse-chk? (vector-ref prev-chk 3) 12.0)]
+             [cum-m (if reuse-chk? (vector-ref prev-chk 4) 50.0)]
+             [cum-g-rate (if reuse-chk? (vector-ref prev-chk 5) 0.0)]
+             [cum-g-unobs (if reuse-chk? (vector-ref prev-chk 6) 0.0)]
+             [last-b (if reuse-chk? (vector-ref prev-chk 7) 1)]
+             [last-g (if reuse-chk? (vector-ref prev-chk 8) 0)]
+             [last-eff-g (if reuse-chk? (vector-ref prev-chk 9) 0.0)]
+             [last-sat-cap (if reuse-chk? (vector-ref prev-chk 10) 18.0)]
+             [last-opt-rate (if reuse-chk? (vector-ref prev-chk 11) 0.0)]
+             [last-mule-bonus (if reuse-chk? (vector-ref prev-chk 12) 0.0)]
+             [saved-chk? (and reuse-chk? (= (vector-ref prev-chk 1) s-chk-target))])
+    (when (and cbox (not saved-chk?) (= s s-chk-target))
+      (set-box! cbox (vector cache-sig s w w-born cum-m cum-g-rate cum-g-unobs
+                             last-b last-g last-eff-g last-sat-cap last-opt-rate last-mule-bonus #t)))
     (if (>= s f-sec)
         (let* (;; Apply kills and Zerg Drone->foundation morphs occurring at exact current frame (`>= f-sec`),
                ;; or stateless decayed kill debt when caller didn't pass timestamped `kill-events`.
@@ -1033,7 +1077,8 @@
                [dg-conf (* dt 0.87 wg-conf)]
                [dg-unobs (* dt 0.87 wg-unobs)])
           (loop s-next w-next (+ w-born dw) (+ cum-m dm) (+ cum-g-rate dg-conf) (+ cum-g-unobs dg-unobs)
-                b g eff-g sat-cap opt-rate mule-bonus)))))
+                b g eff-g sat-cap opt-rate mule-bonus
+                (or saved-chk? (= s s-chk-target)))))))
 
 (define (integrate-opponent-economy enemy-race frame base-ready-frames geyser-entries workers-killed)
   (define-values (cum-m final-gas cum-g-unobs eff-w w-born _min-rate _gas-rate)
@@ -1068,24 +1113,41 @@
        [(stalker immortal colossus ghost siege-tank siege-tank-sieged thor) 100.0] ; physics: 10.0t^2
        [else 81.0])])) ; physics: 9.0t^2 standard ground sight
 
-(define (ally-sees-point? ally-units px py [r2 81.0] [pad-z #f])
-  (define max-r2 (exact->inexact r2))
-  (for/or ([u (in-list ally-units)])
-    (and (hash? u)
-         (let* ([fly? (ally-unit-flying-for-sight? u)]
-                [uz (hash-ref u 'z #f)]
-                [elev-ok?
-                 (or fly?
-                     (not (real? pad-z))
-                     (not (real? uz))
-                     (>= (exact->inexact uz) (- (exact->inexact pad-z) 0.5)))]
-                [sr (hash-ref u 'sight-range #f)]
-                [eff-r2
-                 (if (and (real? sr) (> sr 0.0))
-                     (min max-r2 (* (exact->inexact sr) (exact->inexact sr)))
-                     (min max-r2 (ally-unit-default-sight-r2 u fly?)))])
-           (and elev-ok?
-                (<= (dist2 (hash-ref u 'x -999.0) (hash-ref u 'y -999.0) px py) eff-r2))))))
+(define (sc2-image-grid-vis-ref vg ix iy)
+  (define gv (and vg (struct? vg) (struct->vector vg)))
+  (cond
+    [(not (and (vector? gv) (= (vector-length gv) 7) (eq? (vector-ref gv 0) 'struct:sc2-image-grid))) 0] ; physics: 0 Hidden
+    [else
+     (define bpp (vector-ref gv 1))
+     (define w (vector-ref gv 2))
+     (define h (vector-ref gv 3))
+     (define data (vector-ref gv 4))
+     (define yflip? (vector-ref gv 5))
+     (if (and (= bpp 8) (bytes? data) (>= ix 0) (< ix w) (>= iy 0) (< iy h)) ; physics: 8-bpp MapState.visibility
+         (let ([pidx (+ ix (* (if yflip? (- h 1 iy) iy) w))])
+           (if (< pidx (bytes-length data)) (bytes-ref data pidx) 0))
+         0)]))
+
+(define (ally-sees-point? ally-units px py [r2 81.0] [pad-z #f] [vis-grid #f])
+  (if (and vis-grid (struct? vis-grid))
+      (= (sc2-image-grid-vis-ref vis-grid (inexact->exact (floor px)) (inexact->exact (floor py))) 2) ; physics: 2 = Visible
+      (let ([max-r2 (exact->inexact r2)])
+        (for/or ([u (in-list ally-units)])
+          (and (hash? u)
+               (let* ([fly? (ally-unit-flying-for-sight? u)]
+                      [uz (hash-ref u 'z #f)]
+                      [elev-ok?
+                       (or fly?
+                           (not (real? pad-z))
+                           (not (real? uz))
+                           (>= (exact->inexact uz) (- (exact->inexact pad-z) 0.5)))]
+                      [sr (hash-ref u 'sight-range #f)]
+                      [eff-r2
+                       (if (and (real? sr) (> sr 0.0))
+                           (min max-r2 (* (exact->inexact sr) (exact->inexact sr)))
+                           (min max-r2 (ally-unit-default-sight-r2 u fly?)))])
+                 (and elev-ok?
+                      (<= (dist2 (hash-ref u 'x -999.0) (hash-ref u 'y -999.0) px py) eff-r2))))))))
 
 (define (step-opponent-world-model! owm raw-obs)
   (define obs (if (hash? raw-obs) raw-obs (hash)))
@@ -1618,50 +1680,78 @@
                 (set! cur-rec-dest-min (+ cur-rec-dest-min (exact->inexact gm)))
                 (set! cur-rec-dest-gas (+ cur-rec-dest-gas (exact->inexact gg)))))])])))
 
-  ;; Register currently alive friendly units and structures (strictly excluding summons)
+  ;; Register currently alive friendly units and structures (4-frame/4-step cadence position refresh, 0 steady-state vec allocs!)
+  (define raw-ally-sym-ht
+    (hash-ref! ring-st 'raw-ally-sym-ht (lambda () (make-hasheqv))))
+  (define last-ally-vec-sync-f (hash-ref ring-st 'last-ally-vec-sync-f -1000))
+  (define refresh-ally-pos?
+    (or (pair? dead-tags-now)
+        (< frame last-ally-vec-sync-f)
+        (>= (- frame last-ally-vec-sync-f) 16))) ; governor-param: 16f (4 ladder steps @ 4f/step) ally vec refresh cadence
+  (when refresh-ally-pos?
+    (hash-set! ring-st 'last-ally-vec-sync-f frame))
   (for ([au (in-list ally-units)] #:when (hash? au))
     (define atag (hash-ref au 'id 0))
     (define autype (unit-type-sym au))
-    (when (and (exact-integer? atag)
-               (> atag 0) ; physics: valid positive SC2 tag
-               (not (set-member? dead-tags-this-step atag))
-               (not (set-member? dead-ally-tags atag))
-               (not (attrition-excluded-unit-hash? au autype)))
-      (define aux (exact->inexact (hash-ref au 'x base-x)))
-      (define auy (exact->inexact (hash-ref au 'y base-y)))
-      (define abprog (max 0.0 (min 1.0 (exact->inexact (hash-ref au 'build-progress 1.0))))) ; physics: [0,1] progress
+    (when (and (exact-integer? atag) (> atag 0) ; physics: valid positive SC2 tag
+               (not (memq autype '(creep-tumor-burrowed creep-tumor creep-tumor-queen larva egg))))
+      (define prev-u (hash-ref known-ally-units atag #f))
+      (define carried (hash-ref carried-ally-cost-ht atag #f))
       (cond
-        [(ally-sym-is-structure? (sc2-canonical-structure-sym autype))
-         (define sct (resolve-obs-canon-sym autype #t))
-         (define-values (bm bg) (entity-cumulative-min-gas sct))
-         (hash-set! known-ally-bldgs atag (vector sct aux auy (+ bm bg) abprog bm bg))]
-        [else
-         (define actype (resolve-obs-canon-sym autype #f))
-         (define ais-w? (hash-has-key? WORKER-SYM-SET actype))
-         (define carried (hash-ref carried-ally-cost-ht atag #f))
-         (define prev-u (hash-ref known-ally-units atag #f))
-         (define-values (um ug)
-           (cond
-             [ais-w? (values 50 0)] ; physics: 50M/0G worker cost
-             [carried (values (car carried) (cdr carried))]
-             [(and prev-u (eq? (vector-ref prev-u 0) actype) (>= (vector-length prev-u) 7))
-              (values (vector-ref prev-u 5) (vector-ref prev-u 6))]
-             [else (entity-cumulative-min-gas actype)]))
-         (hash-set! known-ally-units atag (vector actype aux auy (+ um ug) ais-w? um ug))])))
+        [(and prev-u (not carried)
+              (eq? (hash-ref raw-ally-sym-ht atag #f) autype)
+              (not (set-member? dead-tags-this-step atag))
+              (not (set-member? dead-ally-tags atag)))
+         (when refresh-ally-pos?
+           (vector-set! prev-u 1 (exact->inexact (hash-ref au 'x base-x)))
+           (vector-set! prev-u 2 (exact->inexact (hash-ref au 'y base-y))))]
+        [(and (not (set-member? dead-tags-this-step atag))
+              (not (set-member? dead-ally-tags atag))
+              (not (attrition-excluded-unit-hash? au autype)))
+         (hash-set! raw-ally-sym-ht atag autype)
+         (define aux (exact->inexact (hash-ref au 'x base-x)))
+         (define auy (exact->inexact (hash-ref au 'y base-y)))
+         (cond
+           [(ally-sym-is-structure? (sc2-canonical-structure-sym autype))
+            (define sct (resolve-obs-canon-sym autype #t))
+            (define abprog (max 0.0 (min 1.0 (exact->inexact (hash-ref au 'build-progress 1.0))))) ; physics: [0,1] progress
+            (define-values (bm bg) (entity-cumulative-min-gas sct))
+            (hash-set! known-ally-bldgs atag (vector sct aux auy (+ bm bg) abprog bm bg))]
+           [else
+            (define actype (resolve-obs-canon-sym autype #f))
+            (define ais-w? (hash-has-key? WORKER-SYM-SET actype))
+            (define-values (um ug)
+              (cond
+                [ais-w? (values 50 0)] ; physics: 50M/0G worker cost
+                [carried (values (car carried) (cdr carried))]
+                [(and prev-u (eq? (vector-ref prev-u 0) actype) (>= (vector-length prev-u) 7))
+                 (values (vector-ref prev-u 5) (vector-ref prev-u 6))]
+                [else (entity-cumulative-min-gas actype)]))
+            (hash-set! known-ally-units atag (vector actype aux auy (+ um ug) ais-w? um ug))])])))
   (for ([ab (in-list ally-bldgs)] #:when (hash? ab))
     (define atag (hash-ref ab 'id 0))
     (define abtype (unit-type-sym ab))
-    (when (and (exact-integer? atag)
-               (> atag 0) ; physics: valid positive SC2 tag
-               (not (set-member? dead-tags-this-step atag))
-               (not (set-member? dead-ally-tags atag))
-               (not (attrition-excluded-unit-hash? ab abtype)))
-      (define sct (resolve-obs-canon-sym abtype #t))
-      (define abx (exact->inexact (hash-ref ab 'x base-x)))
-      (define aby (exact->inexact (hash-ref ab 'y base-y)))
-      (define abprog (max 0.0 (min 1.0 (exact->inexact (hash-ref ab 'build-progress 1.0))))) ; physics: [0,1] progress
-      (define-values (bm bg) (entity-cumulative-min-gas sct))
-      (hash-set! known-ally-bldgs atag (vector sct abx aby (+ bm bg) abprog bm bg))))
+    (when (and (exact-integer? atag) (> atag 0) ; physics: valid positive SC2 tag
+               (not (memq abtype '(creep-tumor-burrowed creep-tumor creep-tumor-queen))))
+      (define prev-b (hash-ref known-ally-bldgs atag #f))
+      (cond
+        [(and prev-b (eq? (hash-ref raw-ally-sym-ht atag #f) abtype)
+              (not (set-member? dead-tags-this-step atag))
+              (not (set-member? dead-ally-tags atag)))
+         (when refresh-ally-pos?
+           (vector-set! prev-b 1 (exact->inexact (hash-ref ab 'x base-x)))
+           (vector-set! prev-b 2 (exact->inexact (hash-ref ab 'y base-y)))
+           (vector-set! prev-b 4 (max 0.0 (min 1.0 (exact->inexact (hash-ref ab 'build-progress 1.0))))))] ; physics: [0,1] progress
+        [(and (not (set-member? dead-tags-this-step atag))
+              (not (set-member? dead-ally-tags atag))
+              (not (attrition-excluded-unit-hash? ab abtype)))
+         (hash-set! raw-ally-sym-ht atag abtype)
+         (define sct (resolve-obs-canon-sym abtype #t))
+         (define abx (exact->inexact (hash-ref ab 'x base-x)))
+         (define aby (exact->inexact (hash-ref ab 'y base-y)))
+         (define abprog (max 0.0 (min 1.0 (exact->inexact (hash-ref ab 'build-progress 1.0))))) ; physics: [0,1] progress
+         (define-values (bm bg) (entity-cumulative-min-gas sct))
+         (hash-set! known-ally-bldgs atag (vector sct abx aby (+ bm bg) abprog bm bg))])))
   (hash-set! ring-st 'recent-destroyed-min cur-rec-dest-min)
   (hash-set! ring-st 'recent-destroyed-gas cur-rec-dest-gas)
   (hash-set! ring-st 'recent-destroyed-last-frame frame)
@@ -2468,19 +2558,33 @@
                            (not (tracked-enemy-bldg-is-proxy? rec))))
       rec))
   (define obs-mineral-pts
-    (let ([raw-m (hash-ref obs 'mineral-patches #f)])
-      (if (and (list? raw-m) (>= (length raw-m) 4)) ; physics: >=4 patches form a canonical base mineral line
-          (for/list ([mp (in-list raw-m)]
-                     #:when (and (hash? mp) (real? (hash-ref mp 'x #f)) (real? (hash-ref mp 'y #f))))
-            (cons (exact->inexact (hash-ref mp 'x)) (exact->inexact (hash-ref mp 'y))))
-          '())))
+    (let* ([raw-m (hash-ref obs 'mineral-patches #f)]
+           [m-len (if (list? raw-m) (length raw-m) 0)]
+           [prev-mc (hash-ref ring-st 'cached-obs-min-pts #f)])
+      (cond
+        [(< m-len 4) '()] ; physics: >=4 patches form a canonical base mineral line
+        [(and (pair? prev-mc) (= (car prev-mc) m-len)) (cdr prev-mc)]
+        [else
+         (define pts
+           (for/list ([mp (in-list raw-m)]
+                      #:when (and (hash? mp) (real? (hash-ref mp 'x #f)) (real? (hash-ref mp 'y #f))))
+             (cons (exact->inexact (hash-ref mp 'x)) (exact->inexact (hash-ref mp 'y)))))
+         (hash-set! ring-st 'cached-obs-min-pts (cons m-len pts))
+         pts])))
   (define obs-geyser-pts
-    (let ([raw-g (hash-ref obs 'geysers (hash-ref obs 'vespene-geysers #f))])
-      (if (and (list? raw-g) (>= (length raw-g) 2)) ; physics: >=2 geysers indicate map resource geometry
-          (for/list ([gy (in-list raw-g)]
-                     #:when (and (hash? gy) (real? (hash-ref gy 'x #f)) (real? (hash-ref gy 'y #f))))
-            (cons (exact->inexact (hash-ref gy 'x)) (exact->inexact (hash-ref gy 'y))))
-          '())))
+    (let* ([raw-g (hash-ref obs 'geysers (hash-ref obs 'vespene-geysers #f))]
+           [g-len (if (list? raw-g) (length raw-g) 0)]
+           [prev-gc (hash-ref ring-st 'cached-obs-gey-pts #f)])
+      (cond
+        [(< g-len 2) '()] ; physics: >=2 geysers indicate map resource geometry
+        [(and (pair? prev-gc) (= (car prev-gc) g-len)) (cdr prev-gc)]
+        [else
+         (define pts
+           (for/list ([gy (in-list raw-g)]
+                      #:when (and (hash? gy) (real? (hash-ref gy 'x #f)) (real? (hash-ref gy 'y #f))))
+             (cons (exact->inexact (hash-ref gy 'x)) (exact->inexact (hash-ref gy 'y)))))
+         (hash-set! ring-st 'cached-obs-gey-pts (cons g-len pts))
+         pts])))
   (define has-explicit-exp-pads?
     (let ([p1 (hash-ref obs 'expansion-pads #f)])
       (and (list? p1) (pair? p1))))
@@ -2500,7 +2604,44 @@
           (<= (dist2 tx ty (car mp) (cdr mp)) 64.0)) ; physics: 8.0t^2 canonical mineral patch proximity
         (for/or ([gp (in-list obs-geyser-pts)])
           (<= (dist2 tx ty (car gp) (cdr gp)) 90.25)))) ; physics: 9.5t^2 canonical vespene geyser proximity
-  (define flying-ally-units (filter (lambda (u) (and (hash? u) (ally-unit-flying-for-sight? u))) ally-units))
+  (define obs-vis-grid
+    (let ([vg (or (and obs-map-grids (hash-ref obs-map-grids 'visibility-grid #f))
+                  (hash-ref obs 'visibility-grid #f))])
+      (and vg (struct? vg) vg)))
+  (define ally-sight-cells
+    (if obs-vis-grid
+        #f
+        (let ([cells (make-hasheqv)])
+          (for ([u (in-list ally-units)] #:when (hash? u))
+            (define ux (exact->inexact (hash-ref u 'x -999.0))) ; physics: off-map sentinel
+            (define uy (exact->inexact (hash-ref u 'y -999.0))) ; physics: off-map sentinel
+            (when (and (> ux -500.0) (> uy -500.0))
+              (define fly? (ally-unit-flying-for-sight? u))
+              (define uz (hash-ref u 'z #f))
+              (define sr (hash-ref u 'sight-range #f))
+              (define base-r2
+                (if (and (real? sr) (> sr 0.0))
+                    (* (exact->inexact sr) (exact->inexact sr))
+                    (ally-unit-default-sight-r2 u fly?)))
+              (define ck (+ (* (+ (quotient (inexact->exact (floor ux)) 16) 64) 256) ; physics: 16.0t sight bucket
+                            (+ (quotient (inexact->exact (floor uy)) 16) 64)))
+              (hash-set! cells ck (cons (vector ux uy uz fly? base-r2) (hash-ref cells ck '())))))
+          cells)))
+  (define (fast-ally-sees? px py max-r2 [pad-z #f] [fly-only? #f])
+    (if obs-vis-grid
+        (= (sc2-image-grid-vis-ref obs-vis-grid (inexact->exact (floor px)) (inexact->exact (floor py))) 2) ; physics: 2 = Visible
+        (let ([cx (+ (quotient (inexact->exact (floor px)) 16) 64)]
+              [cy (+ (quotient (inexact->exact (floor py)) 16) 64)]
+              [mr2 (exact->inexact max-r2)])
+          (for*/or ([dx (in-range -1 2)] [dy (in-range -1 2)]) ; physics: 3x3 16t cells cover <=16.0t sight radius
+            (for/or ([sv (in-list (hash-ref ally-sight-cells (+ (* (+ cx dx) 256) (+ cy dy)) '()))])
+              (define fly? (vector-ref sv 3))
+              (and (or (not fly-only?) fly?)
+                   (let ([uz (vector-ref sv 2)])
+                     (or fly? (not (real? pad-z)) (not (real? uz))
+                         (>= (exact->inexact uz) (- (exact->inexact pad-z) 0.5))))
+                   (<= (dist2 (vector-ref sv 0) (vector-ref sv 1) px py)
+                       (min mr2 (vector-ref sv 4)))))))))
   (define pad-clear-verified-ht
     (let ([ht (hash-ref ring-st 'pad-clear-verified #f)])
       (if (hash? ht)
@@ -2508,16 +2649,15 @@
           (let ([m (make-hasheq)])
             (hash-set! ring-st 'pad-clear-verified m)
             m))))
-  ;; Verify whether an expansion pad center is genuinely sight-cleared empty:
-  ;; flyers confirm within 9.0t (`81.0`), elevation-verified ground units confirm within 7.5t (`56.25`),
-  ;; and unverified-elevation ground units only confirm direct on-pad vision (`<= 5.0t` = `25.0`).
   (define (pad-sight-clear-status px py pz)
-    (define fly-clears? (ally-sees-point? flying-ally-units px py 81.0 pz))
-    (define elev-gnd-clears? (and (real? pz) (ally-sees-point? ally-units px py 56.25 pz)))
-    (define close-gnd-clears? (ally-sees-point? ally-units px py 25.0 pz))
-    (define loose-gnd-clears? (ally-sees-point? ally-units px py 56.25 pz))
-    (values (or fly-clears? elev-gnd-clears? loose-gnd-clears?)
-            (or fly-clears? elev-gnd-clears? close-gnd-clears?)))
+    (if obs-vis-grid
+        (let ([vis? (= (sc2-image-grid-vis-ref obs-vis-grid (inexact->exact (floor px)) (inexact->exact (floor py))) 2)])
+          (values vis? vis?))
+        (let* ([fly-clears? (fast-ally-sees? px py 81.0 pz #t)]
+               [elev-gnd-clears? (and (real? pz) (fast-ally-sees? px py 56.25 pz #f))]
+               [close-gnd-clears? (or fly-clears? elev-gnd-clears? (fast-ally-sees? px py 25.0 pz #f))]
+               [loose-gnd-clears? (or close-gnd-clears? (fast-ally-sees? px py 56.25 pz #f))])
+          (values loose-gnd-clears? close-gnd-clears?))))
 
   (for ([pd (in-list (opponent-world-model-pads owm))])
     (define px (pad-belief-entry-x pd))
@@ -2580,7 +2720,7 @@
             (cons (exact->inexact (hash-ref ef 'x)) (exact->inexact (hash-ref ef 'y))))
           '())))
   (define (ally-or-scan-sees-point? px py r2 [pz #f])
-    (or (ally-sees-point? ally-units px py r2 (or pz (resolve-pad-z px py #f)))
+    (or (fast-ally-sees? px py r2 (or pz (resolve-pad-z px py #f)))
         (for/or ([sp (in-list scanner-sweep-pts)])
           (<= (dist2 (car sp) (cdr sp) px py) 169.0))))
   (define (visible-enemy-th-near? px py r2)
@@ -2758,7 +2898,7 @@
   (define scouted-enemy-main?
     (or prev-scouted-main?
         (eq? (hash-ref obs 'scouted-enemy-main? #f) #t)
-        (ally-sees-point? ally-units enemy-x enemy-y 121.0)
+        (fast-ally-sees? enemy-x enemy-y 121.0)
         saw-main-interior-bldg?))
 
   ;; L85C: Remembered home production & home tech structure counts: include buildings within
@@ -3216,10 +3356,13 @@
              (cons (max 448 (- frame 896)) 1)))) ; pro-data: ~40s (896f) prior implied Zerg foundation start
         '()))
 
+  (define econ-cache-box
+    (hash-ref! ring-st 'econ-integrator-cache-box (lambda () (box #f))))
   (define-values (cum-min cum-gas est-unobs-gas est-workers est-workers-born
                   est-min-rate est-gas-rate)
     (integrate-opponent-economy/rates erace frame eff-base-ready-frames eff-geysers eff-workers-killed
-                                      cur-kill-events seen-workers-pre main-gas-free-early? zerg-morph-events))
+                                      cur-kill-events seen-workers-pre main-gas-free-early? zerg-morph-events
+                                      #:econ-cache-box econ-cache-box))
 
   ;; Step G: Conservation of Resources (`M_cum = Econ + Tech/Prod + AliveArmy + Dead + Bank + UnseenThreat`)
   (define f-sec (/ (exact->inexact frame) 22.4))
@@ -4092,7 +4235,8 @@
   (define known-queen-cnt-ehp
     (if (eq? erace 'Zerg) (hash-ref known-unit-counts-mut 'queen 0) 0))
   (define ally-has-queen-burst-counter?
-    (and (list? ally-units)
+    (and (>= known-queen-cnt-ehp 8) ; pro-data: only scan burst counters when >= 8 enemy Queens active
+         (list? ally-units)
          (for/or ([au (in-list ally-units)])
            (and (hash? au)
                 (memq (unit-type-sym au) '(ghost high-templar archon viper disruptor))))))
@@ -4117,23 +4261,21 @@
   ;; Also credit captured Xel'Naga Watchtowers (`tid=149`, 22.0t vision radius when an ally ground unit holds <= 2.75t).
   (define mid-x (* 0.5 (+ nat-x enemy-nat-x)))
   (define mid-y (* 0.5 (+ nat-y enemy-nat-y)))
-  (define watchtower-sees-mid?
-    (let ([nus (hash-ref obs 'neutral-units (hash-ref obs 'watchtowers '()))])
-      (and (list? nus)
-           (for/or ([nu (in-list nus)])
-             (and (hash? nu)
-                  (or (memq (unit-type-sym nu) '(xelnaga-tower xel-naga-tower watchtower))
-                      (equal? (hash-ref nu 'unit-type-id #f) 149))
-                  (let ([tx (hash-ref nu 'x -999.0)]
-                        [ty (hash-ref nu 'y -999.0)])
-                    (and (<= (dist2 tx ty mid-x mid-y) 484.0) ; physics: 22.0t Watchtower vision radius^2
-                         (for/or ([au (in-list ally-units)])
-                           (and (hash? au)
-                                (not (ally-unit-flying-for-sight? au))
-                                (<= (dist2 (hash-ref au 'x -999.0) (hash-ref au 'y -999.0) tx ty) 7.5625)))))))))) ; physics: 2.75t Watchtower capture pad^2
   (define mid-map-clear?
-    (or (ally-sees-point? ally-units mid-x mid-y 225.0)
-        watchtower-sees-mid?))
+    (or (fast-ally-sees? mid-x mid-y 225.0)
+        (let ([nus (hash-ref obs 'neutral-units (hash-ref obs 'watchtowers '()))])
+          (and (list? nus)
+               (for/or ([nu (in-list nus)])
+                 (and (hash? nu)
+                      (or (memq (unit-type-sym nu) '(xelnaga-tower xel-naga-tower watchtower))
+                          (equal? (hash-ref nu 'unit-type-id #f) 149))
+                      (let ([tx (hash-ref nu 'x -999.0)]
+                            [ty (hash-ref nu 'y -999.0)])
+                        (and (<= (dist2 tx ty mid-x mid-y) 484.0) ; physics: 22.0t Watchtower vision radius^2
+                             (for/or ([au (in-list ally-units)])
+                               (and (hash? au)
+                                    (not (ally-unit-flying-for-sight? au))
+                                    (<= (dist2 (hash-ref au 'x -999.0) (hash-ref au 'y -999.0) tx ty) 7.5625))))))))))) ; physics: 2.75t Watchtower capture pad^2
   (define imm-unseen-sup
     (cond
       [(< frame 2240) 0]

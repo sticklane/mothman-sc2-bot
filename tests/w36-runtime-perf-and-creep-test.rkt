@@ -1039,3 +1039,127 @@
   (define xfer-d (findf (lambda (d) (eq? (wsat:sat-directive-reason d) 'inter-base-transfer)) dirs))
   (check-true (and (not (eq? xfer-d #f)) (wsat:sat-directive-urgent? xfer-d))
               "Expected post-4:30 depleted-base (>= 6 surplus workers) transfer to set urgent? = #t"))
+
+;; -----------------------------------------------------------------------------
+;; (n) W40 8-Base 213-Tumor Zerg Step Latency (< 5.0 ms) + >96 Spread Cap & Safe-Home Unblock Pylon (#5181190)
+;; -----------------------------------------------------------------------------
+(test-case "W40: 8-base 213-tumor Zerg step < 5.0 ms with >96 tumor spread cap, and supply-blocked / besieged-3rd-Nexus unblock Pylon stays at safe Main/Natural"
+  (define z213-rt (make-live-bot-runtime #:race 'Zerg))
+  (define z213-ths
+    (for/list ([bp (in-list own-pads)] [i (in-range 8)])
+      (hash 'id (+ 20000 i) 'type (if (= i 0) 'hive 'hatchery) 'x (car bp) 'y (cdr bp)
+            'hp 1500.0 'max-hp 1500.0 'build-progress 1.0 'assigned-harvesters 10 'ideal-harvesters 16)))
+  (define z213-exts
+    (for*/list ([bp (in-list own-pads)] [off (in-list '((-6.5 . 4.5) (4.5 . -6.5)))])
+      (hash 'id (nid!) 'type 'extractor 'x (+ (car bp) (car off)) 'y (+ (cdr bp) (cdr off))
+            'hp 500.0 'max-hp 500.0 'vespene-contents 900 'assigned-harvesters 3 'ideal-harvesters 3 'build-progress 1.0)))
+  (define z213-tech
+    (list (hash 'id (nid!) 'type 'spawning-pool 'x 31.5 'y 31.5 'hp 1000.0 'max-hp 1000.0 'build-progress 1.0)
+          (hash 'id (nid!) 'type 'roach-warren 'x 35.5 'y 31.5 'hp 850.0 'max-hp 850.0 'build-progress 1.0)
+          (hash 'id (nid!) 'type 'hydralisk-den 'x 39.5 'y 31.5 'hp 850.0 'max-hp 850.0 'build-progress 1.0)
+          (hash 'id (nid!) 'type 'lurker-den 'x 43.5 'y 31.5 'hp 850.0 'max-hp 850.0 'build-progress 1.0)
+          (hash 'id (nid!) 'type 'infestation-pit 'x 31.5 'y 41.5 'hp 850.0 'max-hp 850.0 'build-progress 1.0)
+          (hash 'id (nid!) 'type 'greater-spire 'x 35.5 'y 41.5 'hp 1000.0 'max-hp 1000.0 'build-progress 1.0)
+          (hash 'id (nid!) 'type 'ultralisk-cavern 'x 39.5 'y 41.5 'hp 850.0 'max-hp 850.0 'build-progress 1.0)))
+  (define z213-tumors
+    (for/list ([i (in-range 213)])
+      (define tid (+ 30000 i))
+      (when (< i 150) (set-add! (live-bot-runtime-used-creep-tumors z213-rt) tid))
+      (hash 'id tid 'type 'creep-tumor-burrowed
+            'x (+ 48.5 (* 4.5 (modulo i 22))) 'y (+ 48.5 (* 4.5 (quotient i 22)))
+            'hp 50.0 'max-hp 50.0 'build-progress 1.0 'cooldown 0.0 'orders '() 'order-count 0)))
+  (define z213-unspent (drop z213-tumors 150))
+  (define z213-drones
+    (append* (for/list ([bp (in-list own-pads)])
+               (for/list ([k (in-range 10)])
+                 (hash 'id (nid!) 'type 'drone 'x (+ (car bp) (* 0.3 k)) 'y (+ (cdr bp) 2.5)
+                       'hp 40.0 'max-hp 40.0 'order-ability-id 3666)))))
+  (define z213-army
+    (append
+     (for/list ([k (in-range 8)]) (hash 'id (nid!) 'type 'queen 'x (+ 62.5 (* 0.5 k)) 'y 41.5 'hp 175.0 'max-hp 175.0 'energy 80.0))
+     (for/list ([k (in-range 16)]) (hash 'id (nid!) 'type 'hydralisk 'x (+ 118.0 (* 0.5 k)) 'y 118.0 'hp 90.0 'max-hp 90.0))
+     (for/list ([k (in-range 10)]) (hash 'id (nid!) 'type 'corruptor 'x (+ 120.0 (* 0.6 k)) 'y 120.0 'hp 200.0 'max-hp 200.0 'flying? #t))
+     (for/list ([k (in-range 4)]) (hash 'id (nid!) 'type 'viper 'x (+ 117.0 k) 'y 117.0 'hp 150.0 'max-hp 150.0 'energy 125.0 'flying? #t))))
+  (define z213-enemies
+    (for/list ([k (in-range 20)])
+      (hash 'id (nid!) 'type 'stalker 'x (+ 142.0 (* 0.5 k)) 'y 148.0 'hp 80.0 'max-hp 80.0 'shield 80.0 'max-shield 80.0)))
+  (define z213-grids (make-fresh-map-grids #t))
+  (define (mk-z213-obs f)
+    (hasheq '__sanitized? #t 'frame f 'engine-mode 'v2 'race 'Zerg 'enemy-race 'Protoss 'opponent-requested-race 'Protoss
+            'map-grids z213-grids 'map-width W 'map-height H
+            'minerals 2400 'gas 1400 'supply-used 186 'supply-cap 200 'pending-supply-points 0
+            'mineral-harvesters 56 'gas-harvesters 24 'larva-count 8
+            'base-x 36.5 'base-y 36.5 'natural-x 62.5 'natural-y 38.5 'third-x 38.5 'third-y 70.5
+            'enemy-x 163.5 'enemy-y 163.5 'enemy-natural-x 137.5 'enemy-natural-y 161.5
+            'expansion-pads (map (lambda (p) (hash 'x (car p) 'y (cdr p))) base-pads)
+            'mineral-patches mineral-patches 'vespene-geysers geysers
+            'ally-units (append z213-drones z213-army)
+            'ally-buildings (append z213-ths z213-exts z213-tech z213-tumors)
+            'ally-creep-tumors z213-unspent
+            'enemy-units z213-enemies 'enemy-buildings '()
+            'researched-upgrades '(metabolic-boost grooved-spines muscular-augments) 'pending-upgrades '()))
+  (step-live-bot-runtime! z213-rt (mk-z213-obs 60000) #:skip-sexp-roundtrip? #t)
+  (step-live-bot-runtime! z213-rt (mk-z213-obs 60004) #:skip-sexp-roundtrip? #t)
+  (define z213-spread-cmds 0)
+  (define z213-times
+    (for/list ([k (in-range 10)])
+      (define obs-k (mk-z213-obs (+ 60008 (* k 4))))
+      (define t0 (current-inexact-monotonic-milliseconds))
+      (define res-k (step-live-bot-runtime! z213-rt obs-k #:skip-sexp-roundtrip? #t))
+      (define dt (- (current-inexact-monotonic-milliseconds) t0))
+      (define cmds-k (fp2:fairplay-step-result-wire-unit-commands (hash-ref res-k 'fairplay-step-result)))
+      (set! z213-spread-cmds
+            (+ z213-spread-cmds
+               (count (lambda (c) (memv (fp2:fairplay-unit-cmd-ability-id c) '(1733 3691))) cmds-k)))
+      dt))
+  (define z213-mean-ms (/ (apply + z213-times) (length z213-times)))
+  (check-true (< z213-mean-ms 5.0) ; governor-param: <5.0ms 8-base 213-tumor Zerg step latency ceiling
+              (format "Expected 8-base 213-tumor Zerg mean step < 5.0 ms, got ~a ms" z213-mean-ms))
+  (check-equal? z213-spread-cmds 0 "Expected 0 creep spread commands once live map tumors (213) exceed 96")
+
+  ;; Besieged outer 3rd Nexus (82.5, 102.5, >44t from Main) & supply-blocked (54/54) emergency unblock Pylon (#5181190):
+  (define p3-ths
+    (list (hash 'id 40001 'type 'nexus 'x 36.5 'y 36.5 'hp 1000.0 'max-hp 1000.0 'shield 1000.0 'max-shield 1000.0 'build-progress 1.0 'assigned-harvesters 16 'ideal-harvesters 16)
+          (hash 'id 40002 'type 'nexus 'x 62.5 'y 38.5 'hp 1000.0 'max-hp 1000.0 'shield 1000.0 'max-shield 1000.0 'build-progress 1.0 'assigned-harvesters 14 'ideal-harvesters 16)
+          (hash 'id 40003 'type 'nexus 'x 82.5 'y 102.5 'hp 1000.0 'max-hp 1000.0 'shield 1000.0 'max-shield 1000.0 'build-progress 1.0 'assigned-harvesters 6 'ideal-harvesters 16)))
+  (define p3-bldgs
+    (append p3-ths
+            (list (hash 'id 40010 'type 'pylon 'x 32.0 'y 34.0 'hp 200.0 'max-hp 200.0 'shield 200.0 'max-shield 200.0 'build-progress 1.0)
+                  (hash 'id 40011 'type 'pylon 'x 40.0 'y 34.0 'hp 200.0 'max-hp 200.0 'shield 200.0 'max-shield 200.0 'build-progress 1.0)
+                  (hash 'id 40012 'type 'pylon 'x 66.0 'y 42.0 'hp 200.0 'max-hp 200.0 'shield 200.0 'max-shield 200.0 'build-progress 1.0)
+                  (hash 'id 40013 'type 'cybernetics-core 'x 35.5 'y 31.5 'hp 550.0 'max-hp 550.0 'shield 550.0 'max-shield 550.0 'build-progress 1.0 'powered? #t)
+                  (hash 'id 40014 'type 'warp-gate 'x 31.5 'y 37.5 'hp 500.0 'max-hp 500.0 'shield 500.0 'max-shield 500.0 'build-progress 1.0 'powered? #t)
+                  (hash 'id 40015 'type 'warp-gate 'x 39.5 'y 37.5 'hp 500.0 'max-hp 500.0 'shield 500.0 'max-shield 500.0 'build-progress 1.0 'powered? #t))))
+  (define p3-probes
+    (for/list ([k (in-range 36)])
+      (define bp (cond [(< k 16) '(36.5 . 36.5)] [(< k 30) '(62.5 . 38.5)] [else '(82.5 . 102.5)]))
+      (hash 'id (+ 40100 k) 'type 'probe 'x (+ (car bp) (* 0.2 (modulo k 8))) 'y (+ (cdr bp) 2.5)
+            'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0 'order-ability-id 3666)))
+  (define p3-siege-enemies
+    (list (hash 'id 40901 'type 'immortal 'x 86.5 'y 104.5 'hp 200.0 'max-hp 200.0 'shield 100.0 'max-shield 100.0)
+          (hash 'id 40902 'type 'stalker 'x 88.0 'y 105.0 'hp 80.0 'max-hp 80.0 'shield 80.0 'max-shield 80.0)))
+  (for ([enemies-case (in-list (list p3-siege-enemies '()))])
+    (define p3-rt (make-live-bot-runtime #:race 'Protoss))
+    (define py-cmd
+      (for/or ([f (in-range 9200 9264 4)])
+        (define p3-obs
+          (hash 'frame f 'engine-mode 'v2 'race 'Protoss 'enemy-race 'Protoss 'opponent-requested-race 'Protoss
+                'map-grids (make-fresh-map-grids) 'map-width W 'map-height H
+                'minerals 200 'gas 100 'supply-used 54 'supply-cap 54 'pending-supply-points 0
+                'mineral-harvesters 36 'gas-harvesters 0 'warp-gate-count 2
+                'base-x 36.5 'base-y 36.5 'natural-x 62.5 'natural-y 38.5 'third-x 82.5 'third-y 102.5
+                'enemy-x 163.5 'enemy-y 163.5
+                'expansion-pads (map (lambda (p) (hash 'x (car p) 'y (cdr p))) base-pads)
+                'mineral-patches mineral-patches 'vespene-geysers geysers
+                'ally-units p3-probes 'ally-buildings p3-bldgs
+                'enemy-units enemies-case 'enemy-buildings '()))
+        (define res (step-live-bot-runtime! p3-rt p3-obs))
+        (define cmds (fp2:fairplay-step-result-wire-unit-commands (hash-ref res 'fairplay-step-result)))
+        (findf (lambda (c) (= (fp2:fairplay-unit-cmd-ability-id c) 881)) cmds))) ; physics: 881 = PROTOSSBUILD_PYLON
+    (check-true (not (eq? py-cmd #f)) "Expected supply-blocked (54/54) Protoss to emit BUILD_PYLON (881)")
+    (define px (fp2:fairplay-unit-cmd-target-x py-cmd))
+    (define py (fp2:fairplay-unit-cmd-target-y py-cmd))
+    (check-true (> (dist2d px py 82.5 102.5) 35.0)
+                (format "Emergency unblock Pylon must NOT redirect to outer 3rd Nexus (82.5,102.5), got (~a,~a)" px py))
+    (check-true (or (<= (dist2d px py 36.5 36.5) 22.0) (<= (dist2d px py 62.5 38.5) 18.0))
+                (format "Emergency unblock Pylon must land at safe Main or Natural, got (~a,~a)" px py))))

@@ -799,6 +799,20 @@
               (values #f #f))]
          [else (values #f #f)]))
      ;; Pre-push splash/SiegeTank scan fires EVEN when `has-raven?` is `#t` (`11.0t` Raven sight < `13.0t` Tank range)
+     (define (vanguard-xy-near ftx fty)
+       (define-values (vsx vsy vn)
+         (for/fold ([sx 0.0] [sy 0.0] [n 0])
+                   ([u (in-list self-units)]
+                    #:when (and (macro-self-unit-info? u)
+                                (set-member? COMBAT-ADVANCE-SELF-SYMS (macro-self-unit-info-sym u))))
+           (define ux0 (exact->inexact (macro-self-unit-info-x u)))
+           (define uy0 (exact->inexact (macro-self-unit-info-y u)))
+           (if (<= (dist2d ux0 uy0 ftx fty) 28.0) ; physics: <= 28.0t forward vanguard excludes home rally skew
+               (values (+ sx ux0) (+ sy uy0) (add1 n))
+               (values sx sy n))))
+       (if (>= vn 6) ; pro-data: >= 6 forward units form advancing vanguard centroid
+           (values (/ vsx (exact->inexact vn)) (/ vsy (exact->inexact vn)))
+           (values army-cx army-cy)))
      (define detected-splash-xy
        (cond
          [(and (pair? fog-splash-threat-xy)
@@ -806,16 +820,19 @@
                (real? (cdr fog-splash-threat-xy)))
           (define ftx (exact->inexact (car fog-splash-threat-xy)))
           (define fty (exact->inexact (cdr fog-splash-threat-xy)))
-          (if (and army-cx army-cy)
-              (and (<= (dist2d army-cx army-cy ftx fty) 26.0) ; physics: <= 26.0t pre-push scan engagement horizon
-                   (project-pre-push-scan-xy army-cx army-cy ftx fty))
+          (define-values (vcx vcy) (vanguard-xy-near ftx fty))
+          (if (and vcx vcy)
+              (and (<= (dist2d vcx vcy ftx fty) 26.0) ; physics: <= 26.0t pre-push scan engagement horizon
+                   (project-pre-push-scan-xy vcx vcy ftx fty))
               (cons ftx fty))]
          [(and army-cx army-cy)
           (for/or ([e (in-list enemy-units)])
             (and (macro-enemy-info? e)
                  (set-member? FOG-SPLASH-THREAT-ENEMY-SYMS (macro-enemy-info-sym e))
-                 (<= (dist2d army-cx army-cy (macro-enemy-info-x e) (macro-enemy-info-y e)) 15.0) ; physics: <= 15.0t Tank/Lurker/Storm horizon
-                 (project-pre-push-scan-xy army-cx army-cy (macro-enemy-info-x e) (macro-enemy-info-y e))))]
+                 (let-values ([(vcx vcy) (vanguard-xy-near (macro-enemy-info-x e) (macro-enemy-info-y e))])
+                   (and vcx vcy
+                        (<= (dist2d vcx vcy (macro-enemy-info-x e) (macro-enemy-info-y e)) 15.0) ; physics: <= 15.0t Tank/Lurker/Storm horizon
+                        (project-pre-push-scan-xy vcx vcy (macro-enemy-info-x e) (macro-enemy-info-y e))))))]
          [else #f]))
      (define detected-creep-xy
        (cond

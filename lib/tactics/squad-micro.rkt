@@ -73,9 +73,18 @@
 (define SQUAD-HAZARD-SPLIT-TABLE (make-weak-hasheq))
 (define SQUAD-FIGHTING-RETREAT-TABLE (make-weak-hasheq))
 (define SQUAD-WORKER-RUSH-STICKY-TABLE (make-weak-hasheq))
+(define SQUAD-OFFSCREEN-MARCH-EVAL-TABLE (make-weak-hasheq))
 (define UNIT-APPROACH-CAST-TABLE (make-hasheqv))
 (define current-tactical-neutral-units (make-parameter '()))
 (define current-tactical-expansion-centers (make-parameter '()))
+
+(define BACKLINE-NO-DIVE-SYMS
+  '(colossus tempest carrier brood-lord broodlord
+    siege-tank siege-tank-sieged lurker lurker-mp lurker-burrowed lurker-mp-burrowed
+    immortal sentry liberator liberator-ag))
+
+(define BACKLINE-REAR-LEASH-SYMS
+  '(colossus tempest carrier brood-lord broodlord))
 
 ;; -----------------------------------------------------------------------------
 ;; 2. Math & Unit Helpers
@@ -376,49 +385,60 @@
            (for/or ([t (in-list (squad-view-unit-tags sv))])
              (define u (fp-ally-unit-by-tag fp t))
              (and (hash? u)
-                  (not (unit-busy-in-fp? fp t))
-                  (let-values ([(ux uy) (uh-xy u cx cy)])
-                    (define usym (uh-sym u))
-                    (define ubuffs (let ([v (hash-ref u 'buffs '())]) (if (list? v) v '())))
-                    (define u-ne (fp-grid-nearest e-grid ux uy 30.0)) ; physics: 30t per-unit local enemy scan
-                    (define u-edist (if u-ne (dist2d ux uy (fp-entry-x u-ne) (fp-entry-y u-ne)) 999.0))
-                    (define viper-consume-ready?
-                      (and (eq? usym 'viper)
-                           (fl< (to-fl (hash-ref u 'energy 0.0) 0.0) 60.0) ; physics: <60en Viper needs Consume recharge
-                           (fl> u-edist 12.0) ; physics: >12.0t clear of enemy threats during Consume
-                           (let ([ag0 (frame-perception-ally-all-grid fp)])
-                             (for/or ([ae0 (in-list (fp-grid-query-radius ag0 ux uy 16.0))]) ; physics: 16.0t nearby Zerg structure scan
-                               (and (fp-entry-bldg? ae0)
-                                    (let ([bh (fp-entry-unit ae0)])
-                                      (and (hash? bh)
-                                           (fl> (to-fl (or (hash-ref bh 'hp #f) (hash-ref bh 'health #f) 0.0) 0.0)
-                                                450.0)))))))) ; physics: >450 HP safe Zerg building for Consume
-                    (define needs-visit?
-                      (or viper-consume-ready?
-                          (and (memq usym '(siege-tank-sieged lurker-mp-burrowed lurker-burrowed liberator-ag))
-                               (fl> u-edist 20.0)) ; physics: >20.0t stranded siege unit needs non-crisis viewport unsiege
-                          (and (eq? usym 'widow-mine-burrowed)
-                               (fl> u-edist 24.0)) ; physics: >24.0t idle burrowed mine clear of enemies
-                          (and (eq? usym 'oracle)
-                               (fl>= (to-fl (hash-ref u 'energy 0.0) 0.0) 95.0) ; physics: Stasis Ward ready
-                               (not (memv 99 ubuffs)) ; physics: SC2 buff 99 Oracle weapon
-                               (not (memv 56 ubuffs))))) ; physics: SC2 buff 56 Pulsar Beam
-                    (and needs-visit?
-                         (let* ([prev-f (hash-ref stranded-cam-last-ht t -9999)] ; governor-param: -9999 never-visited sentinel
-                                [cam-arrived?
-                                 (and (pair? eff-cam-xy)
-                                      (fl<= (dist2d (car eff-cam-xy) (cdr eff-cam-xy) ux uy) 12.0))]) ; physics: <=12.0t camera arrival
-                           (hash-set! stranded-cam-pending-ht t (cons ux uy))
-                           (cond
-                             [(<= (- frame prev-f) 8) ; physics: 8f fixation sub-step continuation window
-                              (list ux uy viper-consume-ready?)]
-                             [(>= (- frame prev-f) 180) ; governor-param: >=180f (8.0s) cooldown prevents camera starvation
-                              (when cam-arrived?
-                                (hash-set! stranded-cam-last-ht t frame))
-                              (list ux uy viper-consume-ready?)]
-                             [else #f])))))))
+                  (let ([usym (uh-sym u)])
+                    (and (memq usym '(viper siege-tank-sieged lurker-mp-burrowed lurker-burrowed
+                                      liberator-ag widow-mine-burrowed oracle))
+                         (not (unit-busy-in-fp? fp t))
+                         (let-values ([(ux uy) (uh-xy u cx cy)])
+                           (define ubuffs (let ([v (hash-ref u 'buffs '())]) (if (list? v) v '())))
+                           (define u-ne (fp-grid-nearest e-grid ux uy 30.0)) ; physics: 30t per-unit local enemy scan
+                           (define u-edist (if u-ne (dist2d ux uy (fp-entry-x u-ne) (fp-entry-y u-ne)) 999.0))
+                           (define viper-consume-ready?
+                             (and (eq? usym 'viper)
+                                  (fl< (to-fl (hash-ref u 'energy 0.0) 0.0) 60.0) ; physics: <60en Viper needs Consume recharge
+                                  (fl> u-edist 12.0) ; physics: >12.0t clear of enemy threats during Consume
+                                  (let ([ag0 (frame-perception-ally-all-grid fp)])
+                                    (for/or ([ae0 (in-list (fp-grid-query-radius ag0 ux uy 16.0))]) ; physics: 16.0t nearby Zerg structure scan
+                                      (and (fp-entry-bldg? ae0)
+                                           (let ([bh (fp-entry-unit ae0)])
+                                             (and (hash? bh)
+                                                  (fl> (to-fl (or (hash-ref bh 'hp #f) (hash-ref bh 'health #f) 0.0) 0.0)
+                                                       450.0)))))))) ; physics: >450 HP safe Zerg building for Consume
+                           (define needs-visit?
+                             (or viper-consume-ready?
+                                 (and (memq usym '(siege-tank-sieged lurker-mp-burrowed lurker-burrowed liberator-ag))
+                                      (fl> u-edist 20.0)) ; physics: >20.0t stranded siege unit needs non-crisis viewport unsiege
+                                 (and (eq? usym 'widow-mine-burrowed)
+                                      (fl> u-edist 24.0)) ; physics: >24.0t idle burrowed mine clear of enemies
+                                 (and (eq? usym 'oracle)
+                                      (fl>= (to-fl (hash-ref u 'energy 0.0) 0.0) 95.0) ; physics: Stasis Ward ready
+                                      (not (memv 99 ubuffs)) ; physics: SC2 buff 99 Oracle weapon
+                                      (not (memv 56 ubuffs))))) ; physics: SC2 buff 56 Pulsar Beam
+                           (and needs-visit?
+                                (let* ([prev-f (hash-ref stranded-cam-last-ht t -9999)] ; governor-param: -9999 never-visited sentinel
+                                       [cam-arrived?
+                                        (and (pair? eff-cam-xy)
+                                             (fl<= (dist2d (car eff-cam-xy) (cdr eff-cam-xy) ux uy) 12.0))]) ; physics: <=12.0t camera arrival
+                                  (hash-set! stranded-cam-pending-ht t (cons ux uy))
+                                  (cond
+                                    [(<= (- frame prev-f) 8) ; physics: 8f fixation sub-step continuation window
+                                     (list ux uy viper-consume-ready?)]
+                                    [(>= (- frame prev-f) 180) ; governor-param: >=180f (8.0s) cooldown prevents camera starvation
+                                     (when cam-arrived?
+                                       (hash-set! stranded-cam-last-ht t frame))
+                                     (list ux uy viper-consume-ready?)]
+                                    [else #f])))))))))
          ;; Compute active armed-enemy range envelope for Law 3 camera salience (covers range-13/14 Tempests/Tanks even in 'stage)
          (define local-e-cands (fp-grid-query-radius e-grid cx cy 28.0)) ; physics: 28t engagement & artillery camera scan
+         (define sq-xy-pts
+           (if (null? local-e-cands)
+               '()
+               (for/fold ([acc '()]) ([t (in-list (squad-view-unit-tags sv))])
+                 (define u0 (fp-ally-unit-by-tag fp t))
+                 (if (not u0)
+                     acc
+                     (let-values ([(ux0 uy0) (uh-xy u0 cx cy)])
+                       (cons (cons ux0 uy0) acc))))))
          (define-values (armed-edist max-e-weapon-rng)
            (for/fold ([mad 999.0] [mwr 0.0]) ([ee (in-list local-e-cands)])
              (define esym (fp-entry-sym ee))
@@ -438,12 +458,8 @@
                     (values mad mwr)
                     (let ([d-min
                            (for/fold ([d0 (dist2d cx cy (fp-entry-x ee) (fp-entry-y ee))])
-                                     ([t (in-list (squad-view-unit-tags sv))])
-                             (define u0 (fp-ally-unit-by-tag fp t))
-                             (if (not u0)
-                                 d0
-                                 (let-values ([(ux0 uy0) (uh-xy u0 cx cy)])
-                                   (flmin d0 (dist2d ux0 uy0 (fp-entry-x ee) (fp-entry-y ee))))))])
+                                     ([pt (in-list sq-xy-pts)])
+                             (flmin d0 (dist2d (car pt) (cdr pt) (fp-entry-x ee) (fp-entry-y ee))))])
                       (values (flmin mad d-min) (flmax mwr wr))))])))
          (define armed-crisis-horizon
            (flmax 19.0 (fl+ max-e-weapon-rng 3.5))) ; physics: max(19.0, max_enemy_weapon_rng + 3.5) active engagement envelope
@@ -553,10 +569,14 @@
                (list (camera-salience-request 'detectors-support dx dy SALIENCE-HARASS-CONTACT #f 24)))]
             [else '()]))))
   ;; Check if a Supply Depot needs urgent ramp raise (enemy ground <=10t) or lower-for-exit (friendly army <=6.5t)
+  (define maybe-terran-fp?
+    (let ([rc (frame-perception-race fp)])
+      (or (not rc) (memq rc '(Terran terran Random random)))))
   (define depot-exit-req
-    (let ([ag (frame-perception-ally-all-grid fp)])
-      (define av (spatial-grid-entries ag))
-      (for/or ([i (in-range (spatial-grid-count ag))])
+    (and maybe-terran-fp?
+         (let ([ag (frame-perception-ally-all-grid fp)])
+           (define av (spatial-grid-entries ag))
+           (for/or ([i (in-range (spatial-grid-count ag))])
         (define ae (vector-ref av i))
         (and (fp-entry-bldg? ae)
              (let ([bsym (fp-entry-sym ae)]
@@ -581,9 +601,10 @@
                                   (for/or ([near-a (in-list near-squad-u)])
                                     (unit-busy-in-fp? fp (fp-entry-tag near-a)))))))
                   (camera-salience-request 'home-defense bx by 0.92 #f 12)] ; governor-param: 0.92 (<1.08 battle lock) ramp depot lower
-                 [else #f]))))))
+                 [else #f])))))))
   (define bunker-repair-req
-    (let ([ag (frame-perception-ally-all-grid fp)])
+    (and maybe-terran-fp?
+         (let ([ag (frame-perception-ally-all-grid fp)])
       (for/fold ([best #f]) ([sd (in-list (frame-perception-ally-static-def fp))])
         (define su0 (if (fp-entry? sd) (fp-entry-unit sd) sd))
         (define raw-bsym (uh-sym su0))
@@ -675,7 +696,7 @@
                       (fl> (camera-salience-request-salience cand)
                            (camera-salience-request-salience best)))
                   cand
-                  best))))))
+                  best)))))))
   (define nova-ball-req (active-ally-nova-camera-request fp ability-st))
   (define all-reqs
     (append (if nova-ball-req (list nova-ball-req) '())
@@ -934,6 +955,11 @@
        (for/or ([ee (in-list enemy-entries)])
          (and (not (entry-is-spawned-submunition? ee))
               (entry-is-armed-or-tactical-threat? ee))))
+     (define ready-vecs
+       (for/list ([au (in-list ready-units)])
+         (define-values (ux uy) (uh-xy au scx scy))
+         (define ap (lookup-sim-unit-profile (uh-sym au)))
+         (vector au ux uy (flmax 1.5 (sim-unit-profile-speed ap))))) ; physics: >=1.5 tps closing speed floor
      (define-values (any-real-targetable? real-or-parent-in-window?)
        (for/fold ([any-rt? #f] [in-win? #f]) ([ee (in-list enemy-entries)])
          (cond
@@ -952,8 +978,10 @@
             (define ex0 (fp-entry-x ee))
             (define ey0 (fp-entry-y ee))
             (define-values (rt-here? win-here?)
-              (for/fold ([r? #f] [w? #f]) ([au (in-list ready-units)])
-                (define-values (ux uy) (uh-xy au scx scy))
+              (for/fold ([r? #f] [w? #f]) ([rv (in-list ready-vecs)])
+                (define au (vector-ref rv 0))
+                (define ux (vector-ref rv 1))
+                (define uy (vector-ref rv 2))
                 (define eff-rng (can-unit-attack-entry? au ee ux uy))
                 (if (not eff-rng)
                     (values r? w?)
@@ -990,13 +1018,14 @@
           (define ex (fp-entry-x ee))
           (define ey (fp-entry-y ee))
           (define-values (capable-cnt sum-close-sec)
-            (for/fold ([cap 0] [csec 0.0]) ([au (in-list ready-units)])
-              (define-values (ux uy) (uh-xy au scx scy))
+            (for/fold ([cap 0] [csec 0.0]) ([rv (in-list ready-vecs)])
+              (define au (vector-ref rv 0))
+              (define ux (vector-ref rv 1))
+              (define uy (vector-ref rv 2))
               (define eff-rng (can-unit-attack-entry? au ee ux uy))
               (if (not eff-rng)
                   (values cap csec)
-                  (let* ([ap (lookup-sim-unit-profile (uh-sym au))]
-                         [spd (flmax 1.5 (sim-unit-profile-speed ap))] ; physics: >= 1.5 tps closing speed floor
+                  (let* ([spd (vector-ref rv 3)]
                          [gap (flmax 0.0 (fl- (dist2d ux uy ex ey) eff-rng))]
                          [dt-close (fl/ gap spd)])
                     (values (+ cap 1) (fl+ csec dt-close))))))
@@ -1175,20 +1204,39 @@
                (pair? all-sq-tags)))
      #f]
     [else
-     (define anchors '())
+     (define heavy-anchors '())
+     (define hydra-units '())
      (define vanguards '())
+     (define corruptor-flyers '())
      (for ([t (in-list all-sq-tags)])
        (define u (fp-ally-unit-by-tag fp t))
-       (when (hash? u)
+       (when (and (hash? u)
+                  (not (eq? (hash-ref u 'burrowed #f) #t))
+                  (not (eq? (hash-ref u 'is-burrowed #f) #t)))
          (define s (uh-sym u))
          (cond
-           [(memq s '(immortal colossus siege-tank thor thor-ap))
-            (set! anchors (cons u anchors))]
-           [(memq s '(stalker zealot adept))
+           [(memq s '(immortal colossus tempest siege-tank thor thor-ap
+                      brood-lord broodlord lurker lurker-mp ultralisk queen))
+            (set! heavy-anchors (cons u heavy-anchors))]
+           [(eq? s 'hydralisk)
+            (set! hydra-units (cons u hydra-units))]
+           [(memq s '(stalker zealot adept archon
+                      marine marauder hellion hellbat
+                      zergling baneling roach ravager))
             (set! vanguards (cons u vanguards))]
+           [(eq? s 'corruptor)
+            (set! corruptor-flyers (cons u corruptor-flyers))]
            [else (void)])))
+     (define has-brood-lord?
+       (for/or ([au (in-list heavy-anchors)])
+         (memq (uh-sym au) '(brood-lord broodlord))))
+     (define anchors heavy-anchors)
+     (define eff-vanguards
+       (if has-brood-lord?
+           (append corruptor-flyers hydra-units vanguards)
+           vanguards))
      (cond
-       [(or (null? anchors) (null? vanguards)) #f]
+       [(or (null? anchors) (null? eff-vanguards)) #f]
        [else
         (define na (exact->inexact (length anchors)))
         (define-values (asx asy)
@@ -1198,8 +1246,8 @@
         (define anc-x (fl/ asx na))
         (define anc-y (fl/ asy na))
         (define eg (frame-perception-enemy-all-grid fp))
-        (define (combat-enemy-in-13t? x0 y0)
-          (for/or ([ee (in-list (fp-grid-query-radius eg x0 y0 13.0))]) ; physics: <=13.0t active combat disengages march leash
+        (define (combat-enemy-in-16t? x0 y0)
+          (for/or ([ee (in-list (fp-grid-query-radius eg x0 y0 16.0))]) ; physics: <=16.0t pre-contact siege window disengages march leash
             (define es (fp-entry-sym ee))
             (define uh (fp-entry-unit ee))
             (and (not (hash-ref MICRO-ENDGAME-NOISE-SYMS es #f))
@@ -1209,18 +1257,18 @@
                                (eq? (hash-ref uh 'alliance #f) 'neutral)
                                (eq? (hash-ref uh 'destructible? #f) #t)))))))
         (define max-vg-home-d
-          (for/fold ([md 0.0]) ([vu (in-list vanguards)])
+          (for/fold ([md 0.0]) ([vu (in-list eff-vanguards)])
             (define-values (vx vy) (uh-xy vu anc-x anc-y))
             (flmax md (dist2d vx vy home-x home-y))))
-        (define any-combat-13t?
-          (or (combat-enemy-in-13t? anc-x anc-y)
-              (for/or ([vu (in-list vanguards)])
+        (define any-combat-16t?
+          (or (combat-enemy-in-16t? anc-x anc-y)
+              (for/or ([vu (in-list eff-vanguards)])
                 (define-values (vx vy) (uh-xy vu anc-x anc-y))
-                (combat-enemy-in-13t? vx vy))))
+                (combat-enemy-in-16t? vx vy))))
         (define anc-home-d (dist2d anc-x anc-y home-x home-y))
         (define obj-home-d (dist2d raw-tx raw-ty home-x home-y))
         (cond
-          [(or any-combat-13t?
+          [(or any-combat-16t?
                (fl<= max-vg-home-d 28.0) ; physics: >28.0t cross-map advance perimeter outside home
                (fl<= obj-home-d 28.0)
                (fl<= obj-home-d (fl+ anc-home-d 4.0))) ; physics: only pace outward cross-map advances
@@ -1233,7 +1281,7 @@
            (define px (if (fl<= d 0.01) anc-x (clamp-playable (fl+ anc-x (fl* step (fl/ dx d))))))
            (define py (if (fl<= d 0.01) anc-y (clamp-playable (fl+ anc-y (fl* step (fl/ dy d))))))
            (define overextended?
-             (for/or ([vu (in-list vanguards)])
+             (for/or ([vu (in-list eff-vanguards)])
                (define-values (vx vy) (uh-xy vu anc-x anc-y))
                (fl> (dist2d vx vy anc-x anc-y) 9.0))) ; physics: >9.0t vanguard separation triggers regroup pull-back
            (vector px py anc-x anc-y overextended?)])])]))
@@ -1312,7 +1360,8 @@
            (squad-record-objective-y sq)
            base-raw-ty))
      (define convoy-pace-off
-       (compute-convoy-anchor-paced-target fp sid st (or all-squad-tags tags) pace-goal-x pace-goal-y home-x home-y))
+       (and (not (eq? sid 'home-defense))
+            (compute-convoy-anchor-paced-target fp sid st (or all-squad-tags tags) pace-goal-x pace-goal-y home-x home-y)))
      (define raw-tx (if convoy-pace-off (vector-ref convoy-pace-off 0) base-raw-tx))
      (define raw-ty (if convoy-pace-off (vector-ref convoy-pace-off 1) base-raw-ty))
      (define qx (quantize-minimap raw-tx))
@@ -1331,14 +1380,21 @@
                      (squad-record-last-offscreen-y sq))
              OFFSCREEN-MINIMAP-GRID-TILES))
      (define idle-or-passive-in-commit?
-       (and (eq? st 'commit)
-            fp
-            (>= (for/sum ([t (in-list tags)])
-                  (define u0 (fp-ally-unit-by-tag fp t))
-                  (if (or (not (unit-busy-in-fp? fp t))
-                          (and u0 (memv 16 (unit-order-ability-ids-micro u0)))) ; physics: SC2 16 MOVE passive in commit
-                      1 0))
-                (max 1 (quotient (length tags) 2))))) ; governor-param: >=50% idle/passive off-screen commit quorum reissues
+       (and fp
+            (or (and (eq? st 'commit)
+                     (>= (for/sum ([t (in-list tags)])
+                           (define u0 (fp-ally-unit-by-tag fp t))
+                           (if (or (not (unit-busy-in-fp? fp t))
+                                   (and u0 (memv 16 (unit-order-ability-ids-micro u0)))) ; physics: SC2 16 MOVE passive in commit
+                               1 0))
+                         (max 1 (quotient (length tags) 2)))) ; governor-param: >=50% idle/passive off-screen commit quorum reissues
+                (and (eq? sid 'home-defense)
+                     (for/or ([t (in-list tags)])
+                       (define u0 (fp-ally-unit-by-tag fp t))
+                       (and u0
+                            (not (unit-busy-in-fp? fp t))
+                            (let-values ([(ux uy) (uh-xy u0 qx qy)])
+                              (fl> (dist2d ux uy qx qy) 8.0)))))))) ; physics: > 8.0t idle peeled defender far from breach target
      (cond
        [(or recon-already-moving-3.5t?
             (not (or state-just-changed? moved-enough? idle-or-passive-in-commit?)))
@@ -1848,20 +1904,31 @@
             (set-squad-record-last-offscreen-y! sq qy)
             (try-emit! b))]
          [else
-          (define vcx (fairplay-tactical-budget-cam-x budget))
-          (define vcy (fairplay-tactical-budget-cam-y budget))
-          (define hw (flmax 6.0 (fl- (fl* 0.5 (fairplay-tactical-budget-viewport-w budget)) 2.0))) ; physics: 2.0t safe viewport margin
-          (define hh (flmax 4.5 (fl- (fl* 0.5 (fairplay-tactical-budget-viewport-h budget)) 2.0))) ; physics: 2.0t safe viewport margin
-          (define dx (fl- tx scx))
-          (define dy (fl- ty scy))
-          (define d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
-          (define step-r (flmin d VIEWPORT-EDGE-STEP-TILES))
-          (define raw-wx (clamp-playable (fl+ scx (fl* step-r (fl/ dx d)))))
-          (define raw-wy (clamp-playable (fl+ scy (fl* step-r (fl/ dy d)))))
-          (define wx (flmax (fl- vcx hw) (flmin (fl+ vcx hw) raw-wx)))
-          (define wy (flmax (fl- vcy hh) (flmin (fl+ vcy hh) raw-wy)))
-          (try-emit!
-           (tactical-command-batch sid 'viewport-box #t kind ab-sym tags 0 wx wy #f))]))
+          (define qx0 (quantize-minimap tx))
+          (define qy0 (quantize-minimap ty))
+          (define already-marching-to-minimap-goal?
+            (and (> (squad-record-last-offscreen-frame sq) 0) ; physics: >0 prior minimap command recorded
+                 (fl< (dist2d qx0 qy0
+                              (squad-record-last-offscreen-x sq)
+                              (squad-record-last-offscreen-y sq))
+                      OFFSCREEN-MINIMAP-GRID-TILES)
+                 (for/and ([t (in-list tags)])
+                   (unit-busy-in-fp? fp t))))
+          (unless already-marching-to-minimap-goal?
+            (define vcx (fairplay-tactical-budget-cam-x budget))
+            (define vcy (fairplay-tactical-budget-cam-y budget))
+            (define hw (flmax 6.0 (fl- (fl* 0.5 (fairplay-tactical-budget-viewport-w budget)) 2.0))) ; physics: 2.0t safe viewport margin
+            (define hh (flmax 4.5 (fl- (fl* 0.5 (fairplay-tactical-budget-viewport-h budget)) 2.0))) ; physics: 2.0t safe viewport margin
+            (define dx (fl- tx scx))
+            (define dy (fl- ty scy))
+            (define d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
+            (define step-r (flmin d VIEWPORT-EDGE-STEP-TILES))
+            (define raw-wx (clamp-playable (fl+ scx (fl* step-r (fl/ dx d)))))
+            (define raw-wy (clamp-playable (fl+ scy (fl* step-r (fl/ dy d)))))
+            (define wx (flmax (fl- vcx hw) (flmin (fl+ vcx hw) raw-wx)))
+            (define wy (flmax (fl- vcy hh) (flmin (fl+ vcy hh) raw-wy)))
+            (try-emit!
+             (tactical-command-batch sid 'viewport-box #t kind ab-sym tags 0 wx wy #f)))]))
 
      (define raw-enemy-entries
        (fp-grid-query-radius (frame-perception-enemy-all-grid fp) scx scy 28.0)) ; physics: 28t local tactical scan covers back-row 13t Sieged Tanks + screeners
@@ -2080,21 +2147,52 @@
            (define has-splash-or-army-front?
              (or (not fe)
                  (>= (length gnd-enemies) 6) ; pro-data: >=6 ground enemies warrants 2-wing concave arc
+                 (>= (length air-enemies) 4) ; pro-data: >=4 air enemies warrants 2-wing air concave arc
                  (for/or ([ee (in-list enemy-entries)])
                    (memq (fp-entry-sym ee)
                          '(siege-tank-sieged siege-tank lurker-burrowed lurker-mp-burrowed
-                           colossus archon high-templar disruptor planetary-fortress bunker widow-mine-burrowed)))))
+                           colossus archon high-templar disruptor planetary-fortress bunker widow-mine-burrowed
+                           thor thor-ap liberator viper infestor)))))
            (define commit-wings
              (and (eq? sid 'main-army)
                   (eq? st 'commit)
                   (>= rem 2)
-                  (>= (length core-u) 12) ; pro-data: >=12 squad units ensures >=6-unit wing batches for FP8
+                  (>= (length core-u) 8) ; pro-data: >=8 squad units ensures >=4-unit FP8-safe wing batches
                   has-splash-or-army-front?
                   (not urgent-focus-snipe?)
-                  (not (and fe (fp-entry-air? fe)))
+                  (or (not (and fe (fp-entry-air? fe)))
+                      (and (>= (length air-enemies) 4) ; pro-data: >=4 air targets allows pure-AA 2-wing spread
+                           (andmap unit-can-hit-air? core-u)))
                   (partition-commit-concave-wings core-u scx scy ex ey fux fuy
                                                   #:unit-range-fn unit-max-range
                                                   #:lateral-span CONCAVE-LATERAL-SPAN-TILES)))
+           ;; Pre-range Front-to-Back Approach Layering: hold >=4 role-inverted mid/backliners behind >=4 frontliners
+           (define ftb-split
+             (and (not commit-wings)
+                  (>= rem 2)
+                  (>= (length core-u) 8) ; pro-data: >=8 units required for two >=4-unit FP8 cohorts
+                  (pair? enemy-entries)
+                  (let ([pctx (build-combat-positioning-context core-u (map fp-entry-unit enemy-entries)
+                                                                #:enemy-fallback-x ex #:enemy-fallback-y ey)])
+                    (define-values (inv-list fwd-list hsx hsy hcnt)
+                      (for/fold ([inv '()] [fwd '()] [sx 0.0] [sy 0.0] [n 0]) ([u (in-list core-u)])
+                        (define-values (hx hy)
+                          (compute-front-to-back-advance-pt pctx u ex ey (unit-max-range u)))
+                        (if (and hx hy)
+                            (values (cons u inv) fwd (fl+ sx hx) (fl+ sy hy) (+ n 1))
+                            (values inv (cons u fwd) sx sy n))))
+                    (and (>= hcnt 4) ; pro-data: >=4 role-inverted backliners
+                         (>= (length fwd-list) 4) ; pro-data: >=4 advancing frontliners
+                         (list (reverse inv-list)
+                               (fl/ hsx (exact->inexact hcnt))
+                               (fl/ hsy (exact->inexact hcnt))
+                               (reverse fwd-list))))))
+           (when ftb-split
+             (try-emit-point! 'batch-attack-pos 'attack
+                              (map uh-tag (first ftb-split))
+                              (second ftb-split)
+                              (third ftb-split))
+             (set! core-u (fourth ftb-split)))
            (cond
              [commit-wings
               (define base-lu (first commit-wings))
@@ -2163,8 +2261,13 @@
                 [else
                  (try-emit-point! 'batch-attack-pos 'attack (map uh-tag core-u) ex ey)])]))))
 
-     ;; Shared two-cohort stutter-step + inward siege/capital dive + caster rear-leash emitter for active combat
-     (define (emit-stutter-engage! pool)
+     ;; Shared two-cohort stutter-step + inward siege/capital dive + caster/artillery rear-leash emitter for active combat
+     (define (emit-stutter-engage! pool [pos-ctx-arg #f])
+       (define eff-pos-ctx
+         (or pos-ctx-arg
+             (build-combat-positioning-context pool (map fp-entry-unit enemy-entries)
+                                               #:enemy-fallback-x ex
+                                               #:enemy-fallback-y ey)))
        (define bio-melee-kite-urgent?
          (melee-swarm-closing-on-bio? pool enemy-entries scx scy))
        (define max-enemy-gnd-rng
@@ -2175,6 +2278,7 @@
            (if (memq (uh-sym u) '(zealot marauder immortal ultralisk archon hellbat)) 1 0)))
        (define caster-leash-units '())
        (define unloaded-medivac-units '())
+       (define unloaded-escort-prisms '())
        (define ready-non-casters '())
        (define cooling-non-casters '())
        (define dive-inward-non-casters '())
@@ -2186,6 +2290,12 @@
          (define cd (uh-weapon-cooldown-frames u))
          (define-values (ux uy) (uh-xy u scx scy))
          (cond
+           [(and (eq? sid 'main-army)
+                 (eq? sym 'warp-prism)
+                 (fl<= (+ (to-fl (hash-ref u 'cargo-space-taken 0) 0.0)
+                          (if (pair? (hash-ref u 'passengers #f)) 1.0 0.0))
+                       0.0)) ; physics: 0-cargo main-army escort WarpPrism parks 6.8t behind centroid for 1528 phasing
+            (set! unloaded-escort-prisms (cons u unloaded-escort-prisms))]
            [(medivac-unloaded? u)
             ;; Unloaded Medivacs never A-move ahead of bio; tether 3.8t behind bio centroid!
             (define proj-rel (fl+ (fl* (fl- ux scx) fux) (fl* (fl- uy scy) fuy)))
@@ -2205,34 +2315,36 @@
                         (fl<= (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)) 6.5)))) ; physics: 6.5t Carrier leash outside Marine 5t range
             (set! cooling-non-casters (cons u cooling-non-casters))]
            [else
+            ;; NEVER push long-range backline artillery/flyers (Colossus/Tempest/Carrier/BroodLord/Tank/Lurker/Immortal/Sentry/Liberator) into inward cooldown dives!
             (define outranged-siege-cap-ee
-              (for/fold ([best-ee #f] [best-d 999.0] #:result best-ee)
-                        ([ee (in-list enemy-entries)]
-                         #:when (memq (fp-entry-sym ee)
-                                      '(tempest brood-lord carrier battlecruiser liberator-ag
-                                        siege-tank-sieged colossus lurker-burrowed lurker-mp-burrowed)))
-                (define esym (fp-entry-sym ee))
-                (define ep (lookup-sim-unit-profile esym))
-                (define e-rng-vs-u
-                  (if u-fly?
-                      (if (eq? esym 'tempest) 14.0 (sim-unit-profile-air-range ep)) ; physics: Tempest 14.0t, BC 6.0t ATS air range
-                      (sim-unit-profile-gnd-range ep)))
-                (define e-max-rng
-                  (cond
-                    [(eq? esym 'tempest) 14.0] ; physics: Tempest 14.0t Kinetic Overload range
-                    [(eq? esym 'battlecruiser)
-                     (if u-fly? 6.0 10.0)] ; physics: BC 6.0t ATS air weapon range (Vikings kite at 8.5..9.0t!), 10.0t vs ground
-                    [else (flmax (sim-unit-profile-gnd-range ep) (sim-unit-profile-air-range ep))]))
-                (define d (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
-                (if (and (fl< d best-d)
-                         (or (fl> e-rng-vs-u (fl+ rng 0.5)) ; physics: enemy siege/capital outranges unit
-                             (and (can-unit-attack-entry? u ee ux uy)
-                                  (fl> e-max-rng (fl+ rng 0.5))))) ; physics: anti-artillery unit diving long-range siege/capital
-                    (values ee d)
-                    (values best-ee best-d))))
+              (and (not (memq sym BACKLINE-NO-DIVE-SYMS))
+                   (for/fold ([best-ee #f] [best-d 999.0] #:result best-ee)
+                             ([ee (in-list enemy-entries)]
+                              #:when (memq (fp-entry-sym ee)
+                                           '(tempest brood-lord carrier battlecruiser liberator-ag
+                                             siege-tank-sieged colossus lurker-burrowed lurker-mp-burrowed)))
+                     (define esym (fp-entry-sym ee))
+                     (define ep (lookup-sim-unit-profile esym))
+                     (define e-rng-vs-u
+                       (if u-fly?
+                           (if (eq? esym 'tempest) 14.0 (sim-unit-profile-air-range ep)) ; physics: Tempest 14.0t, BC 6.0t ATS air range
+                           (sim-unit-profile-gnd-range ep)))
+                     (define e-max-rng
+                       (cond
+                         [(eq? esym 'tempest) 14.0] ; physics: Tempest 14.0t Kinetic Overload range
+                         [(eq? esym 'battlecruiser)
+                          (if u-fly? 6.0 10.0)] ; physics: BC 6.0t ATS air weapon range (Vikings kite at 8.5..9.0t!), 10.0t vs ground
+                         [else (flmax (sim-unit-profile-gnd-range ep) (sim-unit-profile-air-range ep))]))
+                     (define d (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
+                     (if (and (fl< d best-d)
+                              (or (fl> e-rng-vs-u (fl+ rng 0.5)) ; physics: enemy siege/capital outranges unit
+                                  (and (can-unit-attack-entry? u ee ux uy)
+                                       (fl> e-max-rng (fl+ rng 0.5))))) ; physics: anti-artillery unit diving long-range siege/capital
+                         (values ee d)
+                         (values best-ee best-d)))))
             (cond
               [outranged-siege-cap-ee
-               ;; Law 2: Suppress backward kiting when outranged by siege/capital units; step inward to rng - 2.0t while cooling
+               ;; Law 2: Suppress backward kiting when mobile brawler is outranged by siege/capital; step inward to rng - 2.0t while cooling
                (define sc-d (dist2d ux uy (fp-entry-x outranged-siege-cap-ee) (fp-entry-y outranged-siege-cap-ee)))
                (define inward-r (flmax 1.5 (fl- rng 2.0))) ; physics: rng - 2.0t inward dive pocket
                (if (and (fl> rng 1.5)
@@ -2244,20 +2356,34 @@
                      (set! dive-target-entries (cons outranged-siege-cap-ee dive-target-entries)))
                    (set! ready-non-casters (cons u ready-non-casters)))]
               [else
+               (define backline-rear-leash-needed?
+                 (and (memq sym BACKLINE-REAR-LEASH-SYMS)
+                      (pair? enemy-entries)
+                      (or (let-values ([(lx0 ly0) (compute-caster-rear-leash-pt eff-pos-ctx u #:enemy-fallback-x ex #:enemy-fallback-y ey)])
+                            (and lx0 ly0 #t))
+                          (for/or ([ee (in-list enemy-entries)] #:when (not (fp-entry-bldg? ee)))
+                            (define ep (lookup-sim-unit-profile (fp-entry-sym ee)))
+                            (define e-rng (if u-fly?
+                                              (if (eq? (fp-entry-sym ee) 'tempest) 14.0 (sim-unit-profile-air-range ep)) ; physics: 14.0t Tempest air range
+                                              (sim-unit-profile-gnd-range ep)))
+                            (fl<= (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee))
+                                  (flmax (fl+ rng 1.5) (fl+ e-rng 1.5))))))) ; physics: enemy firing or artillery danger envelope
                (define kite-worthy-threat?
-                 (for/or ([ee (in-list enemy-entries)]
-                          #:when (not (fp-entry-bldg? ee)))
-                   (define ep (lookup-sim-unit-profile (fp-entry-sym ee)))
-                   (define e-rng (if u-fly?
-                                     (sim-unit-profile-air-range ep)
-                                     (sim-unit-profile-gnd-range ep)))
-                   (define d (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
-                   (if (fl> e-rng (fl+ rng 0.25)) ; physics: enemy outranges unit -> only kite point-blank overlap <= rng - 1.2t
-                       (fl<= d (flmax 2.2 (fl- rng 1.2)))
-                       (fl<= d (fl+ rng 1.2))))) ; physics: equal/shorter-range threat -> kite inside rng + 1.2t
+                 (or backline-rear-leash-needed?
+                     (for/or ([ee (in-list enemy-entries)]
+                              #:when (not (fp-entry-bldg? ee)))
+                       (define ep (lookup-sim-unit-profile (fp-entry-sym ee)))
+                       (define e-rng (if u-fly?
+                                         (sim-unit-profile-air-range ep)
+                                         (sim-unit-profile-gnd-range ep)))
+                       (define d (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
+                       (if (fl> e-rng (fl+ rng 0.25)) ; physics: enemy outranges unit -> only kite point-blank overlap <= rng - 1.2t
+                           (fl<= d (flmax 2.2 (fl- rng 1.2)))
+                           (fl<= d (fl+ rng 1.2)))))) ; physics: equal/shorter-range threat -> kite inside rng + 1.2t
                ;; Cohesion guard: when >=3 tanky frontline screeners engage enemy ranged units, keep mid-cd ground backline firing
                (define screened-mid-cd-hold?
                  (and (not bio-melee-kite-urgent?)
+                      (not (memq sym BACKLINE-REAR-LEASH-SYMS))
                       (>= screeners-cnt 3) ; governor-param: >=3 frontline tanky screeners
                       (fl> max-enemy-gnd-rng 2.0) ; physics: enemy is ranged, not pure melee swarm
                       (fl<= cd 10.0) ; physics: <=10f mid-cooldown holds formation behind screeners
@@ -2323,13 +2449,13 @@
                 (and (not (uh-flying? ru))
                      (fl< (unit-max-range ru) 7.5)))) ; physics: <7.5t ground shooter (e.g. 5t Marine)
             (define-values (sep-fly-kiters mergeable-cooling)
-              (if (not has-short-ground-ready?)
-                  (values '() cooling-non-casters)
-                  (partition (lambda (cu)
-                               (and (uh-flying? cu)
+              (partition (lambda (cu)
+                           (or (memq (uh-sym cu) BACKLINE-REAR-LEASH-SYMS)
+                               (and has-short-ground-ready?
+                                    (uh-flying? cu)
                                     (or (fl>= (unit-max-range cu) 8.5) ; physics: >=8.5t long-range flyer kiter
-                                        (memq (uh-sym cu) '(viking viking-fighter corruptor tempest)))))
-                             cooling-non-casters)))
+                                        (memq (uh-sym cu) '(viking viking-fighter corruptor tempest))))))
+                         cooling-non-casters))
             (cond
               [(< rem-nc 4) ; pro-data: small <4-unit skirmish keeps natural ready/cooling split
                (values (append anchored-ready-tanks eff-ready) (append caster-leash-units cooling-non-casters) eff-dive)]
@@ -2349,8 +2475,52 @@
               [else
                (values anchored-ready-tanks (append caster-leash-units eff-ready cooling-non-casters) eff-dive)])]))
 
-       (when (pair? ready-units)
-         (emit-ready-attack-batches! ready-units))
+       (define eff-live-cnt
+         (max total-combat-cnt
+              (if (frame-perception? fp) (length (frame-perception-ally-combat-units fp)) 0)))
+       (define-values (final-ready-units final-cooling-units hold-backline-only?)
+         (let* ([has-backline-leash?
+                 (for/or ([cu (in-list cooling-units)])
+                   (memq (uh-sym cu) BACKLINE-REAR-LEASH-SYMS))]
+                [all-exempt-cool?
+                 (and (pair? cooling-units)
+                      (for/and ([cu (in-list cooling-units)])
+                        (unit-caster-or-scout-exempt? cu sid eff-live-cnt)))]
+                [req-cool-min
+                 (cond [(>= eff-live-cnt 8) 4] ; pro-data: >=4-unit FP8 cohort floor when live-combat >= 8
+                       [(>= eff-live-cnt 4) 2] ; pro-data: >=2-unit non-straggler floor when live-combat >= 4
+                       [else 1])])
+           (cond
+             [(or (not has-backline-leash?)
+                  all-exempt-cool?
+                  (>= (length cooling-units) req-cool-min))
+              (values ready-units cooling-units #f)]
+             [else
+              (define need-pad (- req-cool-min (length cooling-units)))
+              (define mobile-ready
+                (filter (lambda (ru) (not (eq? (uh-sym ru) 'siege-tank-sieged))) ready-units))
+              (cond
+                [(>= (- (length mobile-ready) need-pad) req-cool-min)
+                 (define sorted-pad
+                   (sort mobile-ready
+                         (lambda (a b)
+                           (define ma? (not (not (memq (uh-sym a) '(zealot archon zergling baneling ultralisk hellbat dark-templar)))))
+                           (define mb? (not (not (memq (uh-sym b) '(zealot archon zergling baneling ultralisk hellbat dark-templar)))))
+                           (if (not (eq? ma? mb?))
+                               (not ma?)
+                               (let-values ([(ax0 ay0) (uh-xy a scx scy)]
+                                            [(bx0 by0) (uh-xy b scx scy)])
+                                 (fl< (fl+ (fl* (fl- ax0 scx) fux) (fl* (fl- ay0 scy) fuy))
+                                      (fl+ (fl* (fl- bx0 scx) fux) (fl* (fl- by0 scy) fuy))))))))
+                 (define pad-us (take sorted-pad need-pad))
+                 (values (filter (lambda (ru) (not (memq ru pad-us))) ready-units)
+                         (append cooling-units pad-us)
+                         #f)]
+                [else
+                 (values ready-units cooling-units #t)])])))
+
+       (when (pair? final-ready-units)
+         (emit-ready-attack-batches! final-ready-units))
 
        (when (and (> rem 0) (pair? dive-inward-units))
          (define dn (exact->inexact (length dive-inward-units)))
@@ -2378,17 +2548,69 @@
          (define iy (clamp-playable (fl+ mcy (fl* step-d (fl/ vdy vd)))))
          (try-emit-point! 'batch-move 'move (map uh-tag dive-inward-units) ix iy))
 
-       (when (and (> rem 0) (pair? cooling-units))
-         (define cn (exact->inexact (length cooling-units)))
-         (define-values (ccx ccy)
-           (for/fold ([sx 0.0] [sy 0.0]) ([u (in-list cooling-units)])
-             (define-values (ux uy) (uh-xy u scx scy))
-             (values (fl+ sx ux) (fl+ sy uy))))
-         (define mcx (fl/ ccx cn))
-         (define mcy (fl/ ccy cn))
-         (define kx (clamp-playable (fl- mcx (fl* SHARED-KITE-STEP-TILES fux))))
-         (define ky (clamp-playable (fl- mcy (fl* SHARED-KITE-STEP-TILES fuy))))
-         (try-emit-point! 'batch-move 'move (map uh-tag cooling-units) kx ky))
+       (when (and (> rem 0) (pair? final-cooling-units))
+         (cond
+           [hold-backline-only?
+            (define hold-tags
+              (for/list ([cu (in-list final-cooling-units)]
+                         #:when (not (memv 18 (unit-order-ability-ids-micro cu)))) ; physics: SC2 18 HOLD_POSITION
+                (uh-tag cu)))
+            (when (pair? hold-tags)
+              (try-emit!
+               (tactical-command-batch sid (if (= (length hold-tags) 1) 'single-caster 'viewport-box) #t
+                                       'batch-hold 'hold-position hold-tags 0 #f #f #f)))]
+           [else
+            (define cn (exact->inexact (length final-cooling-units)))
+            (define-values (ccx ccy lsx lsy lcnt)
+              (for/fold ([sx 0.0] [sy 0.0] [lx-s 0.0] [ly-s 0.0] [ln 0])
+                        ([u (in-list final-cooling-units)])
+                (define-values (ux uy) (uh-xy u scx scy))
+                (define-values (lx0 ly0)
+                  (compute-caster-rear-leash-pt eff-pos-ctx u
+                                                #:rear-dist 2.8 ; physics: 2.8t rear pocket behind Zealot/Archon/Stalker screen
+                                                #:enemy-fallback-x ex
+                                                #:enemy-fallback-y ey))
+                (if (and lx0 ly0)
+                    (values (fl+ sx ux) (fl+ sy uy) (fl+ lx-s lx0) (fl+ ly-s ly0) (+ ln 1))
+                    (values (fl+ sx ux) (fl+ sy uy) lx-s ly-s ln))))
+            (define mcx (fl/ ccx cn))
+            (define mcy (fl/ ccy cn))
+            (define kx0 (clamp-playable (fl- mcx (fl* SHARED-KITE-STEP-TILES fux))))
+            (define ky0 (clamp-playable (fl- mcy (fl* SHARED-KITE-STEP-TILES fuy))))
+            (define-values (kx ky)
+              (if (> lcnt 0)
+                  (let* ([lfn (exact->inexact lcnt)]
+                         [alx (clamp-playable (fl/ lsx lfn))]
+                         [aly (clamp-playable (fl/ lsy lfn))]
+                         [leash-further-back?
+                          (fl< (fl+ (fl* (fl- alx kx0) fux) (fl* (fl- aly ky0) fuy)) 0.0)])
+                    (if leash-further-back? (values alx aly) (values kx0 ky0)))
+                  (values kx0 ky0)))
+            (try-emit-point! 'batch-move 'move (map uh-tag final-cooling-units) kx ky)]))
+
+       (when (and (> rem 0) (pair? unloaded-escort-prisms))
+         (define non-prism-pool
+           (filter (lambda (u) (not (memq (uh-sym u) '(warp-prism warp-prism-phasing)))) pool))
+         (define-values (pcx0 pcy0)
+           (if (null? non-prism-pool)
+               (values scx scy)
+               (let ([pn (exact->inexact (length non-prism-pool))])
+                 (define-values (psx psy)
+                   (for/fold ([sx 0.0] [sy 0.0]) ([u (in-list non-prism-pool)])
+                     (define-values (ux uy) (uh-xy u scx scy))
+                     (values (fl+ sx ux) (fl+ sy uy))))
+                 (values (fl/ psx pn) (fl/ psy pn)))))
+         (define ptx (clamp-playable (fl- pcx0 (fl* 6.8 fux)))) ; physics: 6.8t rear escort pocket inside 5.0..9.0t 1528 phase band
+         (define pty (clamp-playable (fl- pcy0 (fl* 6.8 fuy))))
+         (define lag-prisms
+           (filter (lambda (pu)
+                     (define-values (ux uy) (uh-xy pu pcx0 pcy0))
+                     (define d-p (dist2d ux uy pcx0 pcy0))
+                     (define proj-p (fl+ (fl* (fl- ux pcx0) fux) (fl* (fl- uy pcy0) fuy)))
+                     (or (fl< d-p 5.2) (fl> d-p 8.8) (fl> proj-p -2.0))) ; physics: outside 5.2..8.8t rear pocket
+                   unloaded-escort-prisms))
+         (when (pair? lag-prisms)
+           (try-emit-point! 'batch-move 'move (map uh-tag lag-prisms) ptx pty)))
 
        (when (and (> rem 0) (pair? unloaded-medivac-units))
          (define bio-pool (filter (lambda (u) (not (medivac-unloaded? u))) pool))
@@ -2880,7 +3102,7 @@
                               (fl/ hsy (exact->inexact hcnt)))))))
           (define convoy-pace-c
             (and (not uphill-hold-pt-c)
-                 (fl> vanguard-ed-c 13.0) ; physics: >13.0t out of direct weapon contact keeps convoy leashed to anchors
+                 (fl> vanguard-ed-c 16.0) ; physics: >16.0t marching out of enemy siege range keeps convoy leashed to anchors
                  (compute-convoy-anchor-paced-target fp sid eff-st (squad-view-unit-tags sv)
                                                      (squad-record-objective-x sq)
                                                      (squad-record-objective-y sq)
@@ -2898,7 +3120,7 @@
                               (vector-ref convoy-pace-c 0)
                               (vector-ref convoy-pace-c 1))]
             [else
-             (emit-stutter-engage! rem-units)])]
+             (emit-stutter-engage! rem-units pos-ctx-c)])]
 
          [(stage)
           ;; Pre-contact concave setup & uphill Tank/Lurker hold around standoff anchor
@@ -3049,10 +3271,34 @@
                  [else
                   (values '() rem-units)]))
              (when (pair? engaged-in-stage)
-               (emit-stutter-engage! engaged-in-stage))
+               (emit-stutter-engage! engaged-in-stage pos-ctx))
              (when (and (> rem 0) (pair? reposition-units))
+               (define-values (stage-escort-prisms base-reposition-units)
+                 (if (and (eq? sid 'main-army)
+                          (fl> (dist2d ax ay home-x home-y) 24.0)) ; physics: >24.0t forward staging positions escort WarpPrism 6.8t behind
+                     (partition (lambda (u)
+                                  (and (eq? (uh-sym u) 'warp-prism)
+                                       (fl<= (+ (to-fl (hash-ref u 'cargo-space-taken 0) 0.0)
+                                                (if (pair? (hash-ref u 'passengers #f)) 1.0 0.0))
+                                             0.0)))
+                                reposition-units)
+                     (values '() reposition-units)))
+               (set! reposition-units base-reposition-units)
+               (when (and (> rem 0) (pair? stage-escort-prisms))
+                 (define ptx-s (clamp-playable (fl- ax (fl* 6.8 fux)))) ; physics: 6.8t behind staging anchor inside 5.0..9.0t 1528 phase pocket
+                 (define pty-s (clamp-playable (fl- ay (fl* 6.8 fuy))))
+                 (define lag-ps
+                   (filter (lambda (pu)
+                             (define-values (ux uy) (uh-xy pu ax ay))
+                             (define dp (dist2d ux uy ax ay))
+                             (define pp (fl+ (fl* (fl- ux ax) fux) (fl* (fl- uy ay) fuy)))
+                             (or (fl< dp 5.2) (fl> dp 8.8) (fl> pp -2.0))) ; physics: outside 5.2..8.8t rear pocket
+                           stage-escort-prisms))
+                 (when (pair? lag-ps)
+                   (try-emit-point! 'batch-move 'move (map uh-tag lag-ps) ptx-s pty-s)))
+               (when (and (> rem 0) (pair? reposition-units))
                (define convoy-pace-s
-                 (and (fl> vanguard-ed 13.0) ; physics: >13.0t out of active combat keeps march leashed <=9.0t to anchors
+                 (and (fl> vanguard-ed 16.0) ; physics: >16.0t marching out of enemy siege range keeps march leashed <=9.0t to anchors
                       (compute-convoy-anchor-paced-target fp sid eff-st (squad-view-unit-tags sv)
                                                           ax ay home-x home-y)))
                (cond
@@ -3101,7 +3347,7 @@
                           (values (fl+ sx ux) (fl+ sy uy))))
                       (when (fl>= (dist2d (fl/ wsx wn) (fl/ wsy wn) wx wy)
                                   CONCAVE-WING-LAG-MIN-TILES)
-                        (try-emit-point! stage-kind stage-ab (map uh-tag w-units) wx wy))))]))])]
+                        (try-emit-point! stage-kind stage-ab (map uh-tag w-units) wx wy))))])))])]
          [else (void)]))]))
 
      (when (pair? batches-rev)
@@ -3191,6 +3437,9 @@
   (define det-view
     (for/or ([sv (in-list squad-views)])
       (and (eq? (squad-view-id sv) 'detectors-support) sv)))
+  (define main-sv
+    (for/or ([sv (in-list squad-views)])
+      (and (eq? (squad-view-id sv) 'main-army) sv)))
   (define det-tags
     (if det-view (squad-view-unit-tags det-view) '()))
   (define total-combat-cnt
@@ -3344,7 +3593,8 @@
                                    #:max-batches ab-cap
                                    #:max-offscreen-batches rem-off
                                    #:support-tags all-onscreen-aux-tags
-                                   #:owner-lookup (lambda (uid) (squad-registry-owner-of reg uid)))))
+                                   #:owner-lookup (lambda (uid) (squad-registry-owner-of reg uid))
+                                   #:main-squad-view main-sv)))
       (for ([(t _) (in-hash acted-tags)])
         (hash-set! global-acted-tags t #t))
       (define ab-on-cnt (count tactical-command-batch-requires-viewport? ab-batches))
@@ -3394,7 +3644,8 @@
                              #:max-batches det-cap
                              #:max-offscreen-batches rem-off
                              #:support-tags all-onscreen-aux-tags
-                             #:owner-lookup (lambda (uid) (squad-registry-owner-of reg uid))))
+                             #:owner-lookup (lambda (uid) (squad-registry-owner-of reg uid))
+                             #:main-squad-view main-sv))
     (for ([(t _) (in-hash det-acted)])
       (hash-set! global-acted-tags t #t))
     (define det-on-cnt (count tactical-command-batch-requires-viewport? det-ab-batches))
@@ -3403,29 +3654,43 @@
     (set! rem-off (max 0 (- rem-off det-off-cnt)))
     (set! all-batches (append all-batches det-ab-batches)))
 
-  ;; 2. Execute off-camera combat squads via CG + minimap macro-orders (>= 45f, 3.0t grid)
+  ;; 2. Execute off-camera combat squads via CG + minimap macro-orders (>= 45f, 3.0t grid, 4f non-contact poll)
   (for ([sv (in-list squad-views)])
     (define sid (squad-view-id sv))
     (when (and (not (eq? sid 'detectors-support))
                (not (eq? sid active-onscreen-sid))
                (> rem-off 0))
-      (define unacted-tags
-        (filter (lambda (t) (not (hash-has-key? global-acted-tags t)))
-                (squad-view-unit-tags sv)))
-      (when (pair? unacted-tags)
-        (define sq (hash-ref (squad-registry-squads reg) sid))
-        (define off-b
-          (step-offscreen-squad! sq (struct-copy squad-view sv [unit-tags unacted-tags])
-                                 fp budget oledger rem-off total-combat-cnt
-                                 #:choke-door-tag choke-door-tag
-                                 #:ability-st ability-st
-                                 #:nat-x eff-nat-x
-                                 #:nat-y eff-nat-y
-                                 #:home-x eff-home-x
-                                 #:home-y eff-home-y
-                                 #:all-squad-tags (squad-view-unit-tags sv)))
-        (set! rem-off (- rem-off (length off-b)))
-        (set! all-batches (append all-batches off-b)))))
+      (define sq (hash-ref (squad-registry-squads reg) sid))
+      (define last-eval-f (hash-ref SQUAD-OFFSCREEN-MARCH-EVAL-TABLE sq -9999))
+      (define elapsed-eval (- b-frame last-eval-f))
+      (define offscreen-contact-within-24t?
+        (and (frame-perception? fp)
+             (fp-grid-nearest (frame-perception-enemy-all-grid fp)
+                              (squad-view-centroid-x sv)
+                              (squad-view-centroid-y sv)
+                              24.0) ; physics: <=24.0t contact radius bypasses 4f off-screen march poll throttle
+             #t))
+      (when (or (< elapsed-eval 0)
+                (>= elapsed-eval 4) ; governor-param: 4f off-screen non-contact march poll cadence
+                (> (squad-record-state-entered-frame sq) last-eval-f)
+                offscreen-contact-within-24t?)
+        (hash-set! SQUAD-OFFSCREEN-MARCH-EVAL-TABLE sq b-frame)
+        (define unacted-tags
+          (filter (lambda (t) (not (hash-has-key? global-acted-tags t)))
+                  (squad-view-unit-tags sv)))
+        (when (pair? unacted-tags)
+          (define off-b
+            (step-offscreen-squad! sq (struct-copy squad-view sv [unit-tags unacted-tags])
+                                   fp budget oledger rem-off total-combat-cnt
+                                   #:choke-door-tag choke-door-tag
+                                   #:ability-st ability-st
+                                   #:nat-x eff-nat-x
+                                   #:nat-y eff-nat-y
+                                   #:home-x eff-home-x
+                                   #:home-y eff-home-y
+                                   #:all-squad-tags (squad-view-unit-tags sv)))
+          (set! rem-off (- rem-off (length off-b)))
+          (set! all-batches (append all-batches off-b))))))
 
   ;; 3. Detector & Support Tether (skipping any support units that already cast a spell/drop above)
   (when (and det-view (or (> rem-on 0) (> rem-off 0)))

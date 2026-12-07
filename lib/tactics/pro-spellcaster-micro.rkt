@@ -3809,6 +3809,47 @@
                    (count-units-within
                     ally-units ux uy 14.5 ; physics: 14.5t standoff siege-breaker ally pull horizon
                     (lambda ([a : Any]) (and (not (= (uh-tag a) tag)) (unit-combat-relevant? a)))))
+                 (define aa-allies-145-cnt : Integer
+                   (count-units-within
+                    ally-units ux uy 14.5 ; physics: 14.5t anti-air killer pull support horizon
+                    (lambda ([a : Any])
+                      (and (not (= (uh-tag a) tag))
+                           (unit-combat-relevant? a)
+                           (sc2-unit-can-attack-air? (uh-type a))))))
+                 (define high-val-cap-ship? : (-> Any Boolean)
+                   (lambda ([e : Any]) : Boolean
+                     (and (uh-flying? e)
+                          (sc2-enemy-unit-targetable? e)
+                          (not (not (memq (uh-type e)
+                                          '(tempest carrier void-ray voidray battlecruiser)))))))
+                 (define solo-175e-cap-ship? : (-> Any Boolean)
+                   (lambda ([e : Any]) : Boolean
+                     (and (>= en 175.0) ; governor-param: >=175.0e high-energy Viper solo capital Parasitic Bomb threshold
+                          (uh-flying? e)
+                          (sc2-enemy-unit-targetable? e)
+                          (not (not (memq (uh-type e) '(tempest carrier battlecruiser))))
+                          (let ([ew (viper-abduct-weight (uh-mode-sym e))])
+                            (not (any-unit-within?
+                                  enemy-units ux uy 13.0 ; physics: 9.0t Abduct + 4.0t approach check for higher-value pull
+                                  (lambda ([o : Any])
+                                    (define oms (uh-mode-sym o))
+                                    (and (sc2-enemy-unit-targetable? o)
+                                         (not (unit-attr-has-any? oms SC2-UNIT-ATTR-HEROIC))
+                                         (> (viper-abduct-weight oms) ew)
+                                         (if (and (uh-flying? o) (not (eq? oms 'colossus)))
+                                             (>= aa-allies-145-cnt 3) ; governor-param: >=3 AA killers required for air Abduct
+                                             (>= allies-145-cnt 2)) ; governor-param: >=2 ground killers required for ground Abduct
+                                         (not (uh-has-buff? o 'blinding-cloud))
+                                         (= (spell-unit-claim-count claims 'abduct (uh-tag o) current-frame) 0)))))))))
+                 (define cap-ship-pbomb-ready? : Boolean
+                   (and (>= en 125.0) ; physics: 125.0e Parasitic Bomb energy cost
+                        (any-unit-within?
+                         enemy-units ux uy 15.5 ; physics: 15.5t covers 14.0t Tempest / Carrier standoff fleet
+                         (lambda ([e : Any])
+                           (and (not (uh-has-buff? e 'parasitic-bomb))
+                                (or (and (high-val-cap-ship? e)
+                                         (>= (count-units-within enemy-units (uh-x e) (uh-y e) 4.0 high-val-cap-ship?) 2)) ; physics: <=4.0t capital ship clump
+                                    (solo-175e-cap-ship? e)))))))
                  (define entrenched-siege-nearby? : Boolean
                    (or (any-unit-within?
                         enemy-units ux uy 16.0 ; physics: 16.0t entrenched Siege Tank / Lurker / artillery scan
@@ -3935,7 +3976,7 @@
                                                            (if (unit-attr-has-any? esym SC2-UNIT-ATTR-MECHANICAL) 0.40 0.0))))])
                                           (values (+ cnt 1) (+ sc w) (or has-s? (> siege-bonus 0.0))))
                                         (values cnt sc has-s?))))
-                                (if (and (>= rcnt (if cap-ship-abduct-ready? 4 2)) ; governor-param: skip 2-3 unit generic bcloud when >=250-val capital ship Abduct is ready
+                                (if (and (>= rcnt (if (or cap-ship-abduct-ready? cap-ship-pbomb-ready?) 4 2)) ; governor-param: skip 2-3 unit generic bcloud when capital Abduct/PBomb is ready
                                          (or siege-in-cl? (<= (dist2 ux uy px py) bc-approach))
                                          (not (spell-point-claimed? claims 'blinding-cloud px py bc-claim-r current-frame)))
                                     score
@@ -3951,16 +3992,18 @@
                            (and ok?
                                 (spell-claim-point?! claims 'blinding-cloud cx cy bc-claim-r current-frame BLINDING-CLOUD-CLAIM-TTL)
                                 (spell-directive tag 'viper 'blinding-cloud 'point 0 cx cy 'viper-blinding-cloud)))))
-                  ;; 2. L27-P0-3 / L28-P0-3 / L29-P0-3 (`z07`/`z08`/`#16`) + Loop 79 A3 + Loop 89P-T1 (`#3130`):
-                  ;;    Prioritize Parasitic Bomb (`energy >= 125`, `r=8.5`, `>= 2` air within `4.5t`, OR
-                  ;;    `>= 4` Interceptors within `3.5t` strictly in `'interceptor-burn` mode!) ABOVE Abduct
-                  ;;    AND HOLD Abduct whenever an unbombed clump (incl. one with only a sister Viper's
-                  ;;    in-flight `'parasitic-bomb-zone` claim and no live `824` dummy yet) sits inside `13.0t`!
+                  ;; 2. L27-P0-3 / L28-P0-3 / L29-P0-3 + Wave 40:
+                  ;;    Prioritize Parasitic Bomb (`energy >= 125`, `r=8.5`, `>= 2` capital ships within `4.0t`,
+                  ;;    `>= 2` air within `4.5t`, `1` Tempest/Carrier/BC at `>= 175e` w/ 0 higher-value Abduct angle,
+                  ;;    OR `>= 4` Interceptors within `3.5t` strictly in `'interceptor-burn` mode) ABOVE Abduct!
                   (let* ([pbomb-unbombed-clump-unit?
                           (lambda ([e : Any]) : Boolean
                             (and (not (uh-has-buff? e 'parasitic-bomb))
-                                 (or (and (enemy-air-capital-or-ranged? e)
-                                          (>= (count-units-within enemy-units (uh-x e) (uh-y e) 4.5 enemy-air-capital-or-ranged?) 2))
+                                 (or (and (high-val-cap-ship? e)
+                                          (>= (count-units-within enemy-units (uh-x e) (uh-y e) 4.0 high-val-cap-ship?) 2)) ; physics: <=4.0t high-value capital ship splash cluster
+                                     (solo-175e-cap-ship? e)
+                                     (and (enemy-air-capital-or-ranged? e)
+                                          (>= (count-units-within enemy-units (uh-x e) (uh-y e) 4.5 enemy-air-capital-or-ranged?) 2)) ; physics: <=4.5t ranged air splash cluster
                                      (and interceptor-burn-mode?
                                           (eq? (uh-type e) 'interceptor)
                                           (sc2-enemy-unit-targetable? e)
@@ -3990,8 +4033,12 @@
                                                                           (sc2-enemy-unit-targetable? o))))])
                                   (- (* 22.0 (->float int-cnt)) (* 0.01 d-e)))
                                 (let ([air-cnt (count-units-within enemy-units (uh-x e) (uh-y e) 4.5 enemy-air-capital-or-ranged?)]
+                                      [cap-cnt (if (high-val-cap-ship? e)
+                                                   (count-units-within enemy-units (uh-x e) (uh-y e) 4.0 high-val-cap-ship?)
+                                                   0)]
                                       [pack (aoe-radius-packing-multiplier (unit-collision-radius (uh-type e)) 3.0)])
                                   (- (+ (* 20.0 pack (->float air-cnt))
+                                        (if (>= cap-cnt 2) 45.0 (if (high-val-cap-ship? e) 25.0 0.0)) ; governor-param: capital ship Parasitic Bomb priority bonus
                                         (min 100.0 (* 0.2 (uh-total-hp e))))
                                      (* 0.01 d-e)))))])
                     (or
@@ -4005,13 +4052,17 @@
                                    (spell-claim-point?! claims 'parasitic-bomb-zone (uh-x tgt) (uh-y tgt) 3.5 current-frame 64)
                                    (spell-directive tag 'viper 'parasitic-bomb 'unit (uh-tag tgt)
                                                     (uh-x tgt) (uh-y tgt) 'viper-parasitic-bomb)))))
-                     ;; 2b. Eliminate [8.51t .. 13.0t] deadzone at >=125e: either Abduct an in-range (<=9.0t)
+                     ;; 2b. Eliminate [8.51t .. 15.5t] deadzone at >=125e: either Abduct an in-range (<=9.0t)
                      ;;     capital ship/Colossus/Tank immediately OR approach toward 8.3t Parasitic Bomb range!
                      (and (>= en 125.0)
                           (let-values ([(pb13-ok? pb-tgt _pbw)
-                                        (best-unit-target ux uy 13.0 enemy-units pbomb-eligible? pbomb-score-fn)]) ; physics: 13.0t air clump approach horizon
+                                        (best-unit-target ux uy (if cap-ship-pbomb-ready? 15.5 13.0) ; physics: 15.5t capital standoff vs 13.0t air clump horizon
+                                                          enemy-units pbomb-eligible? pbomb-score-fn)])
                             (and pb13-ok?
                                  (or (and (>= allies-145-cnt 2)
+                                          (not (solo-175e-cap-ship? pb-tgt))
+                                          (not (and (high-val-cap-ship? pb-tgt)
+                                                    (>= (count-units-within enemy-units (uh-x pb-tgt) (uh-y pb-tgt) 4.0 high-val-cap-ship?) 2))) ; physics: preserve >=125e for >=2 capital ship PBomb
                                           (let ([abduct-rng0 (sc2-spell-cast-range 'abduct 9.0)])
                                             (let-values ([(a-ok? a-tgt _aw)
                                                           (best-unit-target
@@ -4100,19 +4151,48 @@
               (cond
                 [(or (spellcaster-channel-protected? u) (not spray-ready?)) #f]
                 [else
+                 (define local-corruptor-ehp : Float
+                   (for/fold ([ehp : Float 0.0])
+                             ([a (in-list ally-units)]
+                              #:when (and (hash? a)
+                                          (eq? (uh-type a) 'corruptor)
+                                          (<= (dist2 ux uy (uh-x a) (uh-y a)) 14.0))) ; physics: 14.0t coordinated Corruptor wing radius
+                     (+ ehp (max 1.0 (uh-total-hp a)))))
+                 (define local-aa-dps : Float
+                   (for/fold ([dps : Float 0.0])
+                             ([e (in-list all-enemies)]
+                              #:when (and (hash? e)
+                                          (<= (dist2 ux uy (uh-x e) (uh-y e)) 11.5) ; physics: 11.5t local anti-air threat fire envelope
+                                          (enemy-anti-air-or-air-threat? e)))
+                     (define st (cached-unit-combat-stats (uh-type e)))
+                     (+ dps (max 0.0 (safe-fl (hash-ref st 'air-dps (lambda () 0.0)) 0.0)))))
+                 (define corruptor-ehp-overmatch? : Boolean
+                   (>= local-corruptor-ehp (* 2.5 (* local-aa-dps 6.0)))) ; governor-param: >= 2.5x 6.0s local AA DPS EHP overmatch unlocks Caustic Spray
+                 (define active-air-or-col-in-weapon-11t? : Boolean
+                   (any-unit-within?
+                    enemy-units ux uy 11.0 ; physics: 11.0t immediate Corruptor AA combat engagement radius
+                    (lambda ([e : Any])
+                      (and (sc2-enemy-unit-targetable? e)
+                           (not (memq (uh-type e)
+                                      '(overlord overlord-transport observer observer-siege-mode
+                                        overseer overseer-siege-mode interceptor parasitic-bomb-dummy)))
+                           (or (uh-flying? e)
+                               (eq? (uh-type e) 'colossus))))))
                  (define air-or-col-threat-near?
-                   (any-unit-within? enemy-units ux uy 28.0
+                   (any-unit-within? enemy-units ux uy 28.0 ; physics: 28.0t wide air/Colossus scan when Corruptors lack EHP overmatch
                                      (lambda ([e : Any])
                                        (and (sc2-enemy-unit-targetable? e)
                                             (or (uh-flying? e)
                                                 (eq? (uh-type e) 'colossus))))))
                  (define aa-threat-near?
-                   (any-unit-within? all-enemies ux uy 11.0 enemy-anti-air-or-air-threat?))
-                 (and (not aa-threat-near?)
-                      (not air-or-col-threat-near?)
+                   (any-unit-within? all-enemies ux uy 11.0 enemy-anti-air-or-air-threat?)) ; physics: 11.0t solo Corruptor AA avoidance radius
+                 (and (not active-air-or-col-in-weapon-11t?)
+                      (or corruptor-ehp-overmatch?
+                          (and (not aa-threat-near?)
+                               (not air-or-col-threat-near?)))
                       (let-values ([(ok? tgt _w)
                                     (best-unit-target
-                                     ux uy 28.0 all-enemies
+                                     ux uy 28.0 all-enemies ; physics: 28.0t structure acquisition horizon
                                      (lambda ([e : Any])
                                        (define et (uh-type e))
                                        (and (or (memq et SC2-TOWNHALL-STRUCTURE-SYMS)
@@ -4134,10 +4214,12 @@
                                        (define et (uh-type e))
                                        (define mult
                                          (cond
-                                           [(memq et SC2-TOWNHALL-STRUCTURE-SYMS) 2.5]
-                                           [(memq et '(robotics-facility stargate starport factory
-                                                       gateway warp-gate barracks spire greater-spire))
-                                            1.5]
+                                           [(memq et SC2-TOWNHALL-STRUCTURE-SYMS) 2.8] ; governor-param: Nexus / PlanetaryFortress / TownHall top melt priority
+                                           [(memq et '(fleet-beacon greater-spire fusion-core)) 2.2] ; governor-param: T3 capital air tech beacon snipe priority
+                                           [(memq et '(photon-cannon missile-turret spore-crawler bunker
+                                                       robotics-facility robotics-bay stargate starport factory
+                                                       gateway warp-gate barracks spire))
+                                            1.6] ; governor-param: active AA static defense & production facility priority
                                            [else 1.0]))
                                        (- (* mult (max 100.0 (uh-total-hp e)))
                                           (* 20.0 (dist2 ux uy (uh-x e) (uh-y e))))))])

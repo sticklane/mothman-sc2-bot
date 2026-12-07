@@ -43,6 +43,8 @@
          step-macro-engine!
          macro-step-output->legacy-decision)
 
+(define *engine-comp-memo-table* (make-weak-hasheq))
+
 (define (make-macro-engine-state)
   (macro-engine-state
    #f
@@ -69,6 +71,7 @@
   (set-macro-engine-state-last-flow-report! st #f)
   (reset-ledger-stoichiometry-hysteresis! st)
   (reset-detector-cooldown-state! st)
+  (hash-remove! *engine-comp-memo-table* st)
   (void))
 
 (define (ht-int ht k [d 0])
@@ -725,6 +728,48 @@
              (< ally-sup-now (* 0.85 (max 4.0 home-sup-34 (worker-expand-plan-army-safety-floor we-plan))))))) ; governor-param: < 0.85 supply parity
   (set-ledger-crisis-preempt?! ledger imminent-crisis-outnumbered?)
 
+  ;; 4-Frame Target-Comp & Candidate-Score Memoization when unit/building/tech counts are unchanged
+  (define frame-eng (macro-step-input-frame input))
+  (define handoff-memo-key
+    (let ([ho (and (bo-front-result? bo-front) (bo-front-result-handoff bo-front))])
+      (and ho (bo-handoff-spec-base-comp ho))))
+  (define (ht-memo-digest h)
+    (if (hash? h)
+        (for/fold ([acc (hash-count h)]) ([(k v) (in-hash h)])
+          (bitwise-xor acc (equal-hash-code (cons k v))))
+        0)) ; physics: 0 empty hash digest
+  (define comp-memo-sig
+    (vector race
+            (macro-step-input-enemy-race input)
+            posture-now
+            handoff-memo-key
+            (ht-memo-digest (macro-step-input-unit-counts input))
+            (ht-memo-digest (macro-step-input-ready-bldg-counts input))
+            (ht-memo-digest (macro-step-input-total-bldg-counts input))
+            (macro-step-input-researched-upgrades input)
+            (macro-step-input-pending-upgrades input)
+            (ht-memo-digest (and (frame-perception? fp) (frame-perception-enemy-counts fp)))
+            (ht-memo-digest (and sum (opponent-world-summary-known-unit-counts sum)))
+            (ht-memo-digest (and sum (opponent-world-summary-known-bldg-counts sum)))
+            (quotient (max 0 (resource-ledger-avail-min ledger)) 200) ; governor-param: 200M coarse liquidity bucket
+            (quotient (max 0 (resource-ledger-avail-gas ledger)) 100) ; governor-param: 100G coarse liquidity bucket
+            (quotient (max 0 (inexact->exact (floor (macro-step-input-supply-used input)))) 4))) ; governor-param: 4-supply pinch bucket
+  (define prev-memo-rec (hash-ref *engine-comp-memo-table* st #f))
+  (define memo-hit-vec
+    (and (vector? prev-memo-rec)
+         (let ([c-frame (vector-ref prev-memo-rec 0)]
+               [c-hits (vector-ref prev-memo-rec 1)]
+               [c-sig (vector-ref prev-memo-rec 2)]
+               [c-vec (vector-ref prev-memo-rec 3)])
+           (and (<= 0 (- frame-eng c-frame) 12) ; governor-param: 4-step memoization window (0..12 elapsed frames across step_size 1..4)
+                (< c-hits 3) ; governor-param: at most 3 cached reuses per fresh 4-step evaluation
+                (equal? comp-memo-sig c-sig)
+                (begin
+                  (hash-set! *engine-comp-memo-table* st
+                             (vector c-frame (add1 c-hits) c-sig c-vec))
+                  c-vec)))))
+  (define comp-memo-box (box memo-hit-vec))
+
   ;; Post-190 Maxout Supply-Cycling & T1 Clutter Suppression (`endgame-supply-cycling.rkt`)
   (define-values (owm-enemy-base-pts enemy-main-x enemy-main-y)
     (resolve-endgame-enemy-bases-and-main input owm fp))
@@ -732,6 +777,21 @@
   (define flyer-aa-sup-eng (ally-mobile-flyer-aa-supply race (macro-step-input-unit-counts input)))
   (define reserve-air-hunter-eng?
     (and corner-float-eng? (< flyer-aa-sup-eng 8.0))) ; physics: 8.0 supply reserved strictly for mobile air hunters
+  (define believed-enemy-air-val-eng
+    (if memo-hit-vec
+        (vector-ref memo-hit-vec 4)
+        (let ([cal-u-e (owm-calibrated-unit-counts owm)]
+              [kn-u-e (if sum (opponent-world-summary-known-unit-counts sum) (hasheq))]
+              [fp-u-e (if (and (frame-perception? fp) (hash? (frame-perception-enemy-counts fp)))
+                          (frame-perception-enemy-counts fp)
+                          (hasheq))])
+          (for/fold ([av 0.0]) ([s (in-list '(mutalisk corruptor brood-lord viper viking viking-fighter
+                                              banshee liberator liberator-ag battlecruiser raven
+                                              phoenix void-ray oracle carrier tempest mothership))])
+            (define c (max (if (hash? cal-u-e) (hash-ref cal-u-e s 0.0) 0.0)
+                           (if (hash? kn-u-e) (hash-ref kn-u-e s 0.0) 0.0)
+                           (if (hash? fp-u-e) (hash-ref fp-u-e s 0.0) 0.0)))
+            (+ av (* (exact->inexact c) 150.0)))))) ; physics: >= 150.0 combat value per armed enemy flyer
   (define (ledger-used-sup-now)
     (define init-avail (max 0 (- (macro-step-input-supply-cap input) (macro-step-input-supply-used input))))
     (define spent-now (max 0 (- init-avail (resource-ledger-avail-supply ledger))))
@@ -753,6 +813,7 @@
      #:researched-upgrades (macro-step-input-researched-upgrades input)
      #:under-immediate-attack? imminent-home-danger-eng?
      #:require-air-hunter-headroom? reserve-air-hunter-eng?
+     #:believed-enemy-air-val believed-enemy-air-val-eng
      #:perception fp))
   (define suppressed-t1
     (if (maxout-cycling-directive-suppress-t1-fillers? cycling-dir)
@@ -765,6 +826,7 @@
   (define cc-out
     (run-counter-comp-solver! st ledger input bo-front we-plan
                               #:suppressed-units suppressed-t1
+                              #:comp-memo-box comp-memo-box
                               #:worker-train-thunk
                               (lambda ()
                                 (unless (and reserve-air-hunter-eng?
@@ -776,6 +838,9 @@
                                 (set! desired-addons
                                       (run-infra-scaler! ledger input bo-front we-plan cm
                                                          #:reserve-air-hunter-supply? reserve-air-hunter-eng?)))))
+  (when (and (not memo-hit-vec) (vector? (unbox comp-memo-box)))
+    (hash-set! *engine-comp-memo-table* st
+               (vector frame-eng 0 comp-memo-sig (unbox comp-memo-box))))
   (define comp-mix (counter-comp-outcome-comp-mix cc-out))
   (when (= (hash-count desired-addons) 0)
     (set! desired-addons (counter-comp-outcome-desired-addons cc-out)))
@@ -1249,6 +1314,10 @@
         (values 0.0 0.0 0)))
   (define army-cx (and (> acnt 0) (/ acx (exact->inexact acnt))))
   (define army-cy (and (> acnt 0) (/ acy (exact->inexact acnt))))
+  (define ally-cus
+    (if (and (frame-perception? fp) (pair? (frame-perception-ally-combat-units fp)))
+        (frame-perception-ally-combat-units fp)
+        '()))
   (define owm-fog-unit-xy
     (and (not explicit-fog-xy)
          army-cx army-cy
@@ -1261,7 +1330,18 @@
                         (<= age 1568)) ; pro-data: <= 70.0s recent fogged siege/splash sighting
                (define ux (tracked-enemy-unit-x rec))
                (define uy (tracked-enemy-unit-y rec))
-               (define d2 (+ (sqr (- ux army-cx)) (sqr (- uy army-cy))))
+               (define-values (fsx fsy fn)
+                 (for/fold ([sx 0.0] [sy 0.0] [n 0]) ([cu (in-list ally-cus)])
+                   (if (and (hash? cu) (real? (hash-ref cu 'x #f)) (real? (hash-ref cu 'y #f)))
+                       (let ([cx0 (exact->inexact (hash-ref cu 'x))]
+                             [cy0 (exact->inexact (hash-ref cu 'y))])
+                         (if (<= (+ (sqr (- ux cx0)) (sqr (- uy cy0))) 784.0) ; physics: <= 28.0t^2 forward push vanguard
+                             (values (+ sx cx0) (+ sy cy0) (add1 n))
+                             (values sx sy n)))
+                       (values sx sy n))))
+               (define ref-cx (if (>= fn 6) (/ fsx (exact->inexact fn)) army-cx)) ; pro-data: >= 6 vanguard units override home-rally skew
+               (define ref-cy (if (>= fn 6) (/ fsy (exact->inexact fn)) army-cy))
+               (define d2 (+ (sqr (- ux ref-cx)) (sqr (- uy ref-cy))))
                (when (and (>= d2 100.0) (<= d2 625.0) (< d2 best-d2)) ; physics: 10.0..25.0t pre-push scan band
                  (set! best-d2 d2)
                  (set! best-pt (cons ux uy)))))

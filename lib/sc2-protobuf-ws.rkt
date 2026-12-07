@@ -4693,13 +4693,14 @@
       (define mc (sc2-unit-mineral-contents u))
       (define vc (sc2-unit-vespene-contents u))
       (define p (sc2-unit-pos u))
+      (define res-tot (+ mc vc))
+      (define res-alive-bit (if (> res-tot 0) 1 0)) ; physics: >0 remaining resource node indicator
       (define h-item
         (bitwise-and
          #x3fffffff
          (+ (* (bitwise-and #xfffff (sc2-unit-tag u)) 26544357)
             (* (sc2-unit-unit-type u) 4099)
-            (* mc 131)
-            (* vc 257)
+            (* res-alive-bit 131)
             (* (inexact->exact (round (* 2.0 (sc2-point3d-x p)))) 521)
             (* (inexact->exact (round (* 2.0 (sc2-point3d-y p)))) 1031))))
       (set! res-cnt (add1 res-cnt))
@@ -5736,6 +5737,8 @@
           'energy-max (max 0 (exact-round (sc2-passenger-unit-energy-max pu)))))
 
 (define SC2-STATIC-GRID-REF-CACHE (make-weak-hasheq))
+(define SC2-DEFAULT-VISIBLE-BYTES-CACHE (make-hasheqv))
+(define SC2-TUMOR-RUNTIME-HASH-CACHE (make-hasheqv))
 
 (define (cached-sc2-image-grid-ref-proc g)
   (and (sc2-image-grid? g)
@@ -5765,6 +5768,7 @@
     (reset-sc2-nexus-recharge-cooldown!)
     (hash-clear! SC2-CREEP-TUMOR-FIRST-SEEN-LOOP)
     (hash-clear! SC2-CREEP-TUMOR-EMIT-COUNT)
+    (hash-clear! SC2-TUMOR-RUNTIME-HASH-CACHE)
     (hash-clear! SC2-SUPPLY-DROP-USED-DEPOTS)
     (hash-clear! SC2-WORKER-BUILD-ORDER-START)
     (set-box! SC2-HOME-BASE-ANCHOR #f)
@@ -5841,7 +5845,8 @@
              (define vis-bytes
                (if (sc2-image-grid? vg)
                    (sc2-image-grid-data vg)
-                   (make-bytes (* w h) 2))) ; physics: Visible=2 default when MapState.visibility omitted
+                   (hash-ref! SC2-DEFAULT-VISIBLE-BYTES-CACHE (* w h)
+                              (lambda () (make-bytes (* w h) 2))))) ; physics: Visible=2 default when MapState.visibility omitted
              (define vis-ref
                (if (sc2-image-grid? vg)
                    (lambda (ix iy)
@@ -6263,50 +6268,69 @@
                 (sc2-unit-orders th)))
        egg-drone-cnt))
 
+  ;; Fast cached constructor for Zerg Creep Tumor records (`87`, `137`, `138`), kept strictly out of `ally-units`!
+  (when (> (hash-count SC2-TUMOR-RUNTIME-HASH-CACHE) 512) ; governor-param: 512 max cached tumor runtime records
+    (hash-clear! SC2-TUMOR-RUNTIME-HASH-CACHE))
+  (define (sc2-tumor-unit->runtime-hash u)
+    (define utag (sc2-unit-tag u))
+    (define ut (sc2-unit-unit-type u))
+    (define t-ords (sc2-unit-orders u))
+    (define t-ord0 (and (pair? t-ords) (first t-ords)))
+    (define t-aid0 (if t-ord0 (sc2-unit-order-ability-id t-ord0) 0)) ; physics: 0 idle order
+    (define t-hp (max 1 (exact-round (+ (sc2-unit-health u) (sc2-unit-shield u))))) ; physics: >= 1 HP on alive tumor
+    (define t-bprog (max 0.0 (min 1.0 (exact->inexact (sc2-unit-build-progress u))))) ; physics: [0.0, 1.0] progress
+    (define prev-cv (and (null? (if (pair? t-ords) (cdr t-ords) '()))
+                         (hash-ref SC2-TUMOR-RUNTIME-HASH-CACHE utag #f)))
+    (if (and (vector? prev-cv)
+             (= (vector-ref prev-cv 0) ut)
+             (= (vector-ref prev-cv 1) t-hp)
+             (= (vector-ref prev-cv 2) t-bprog)
+             (= (vector-ref prev-cv 3) t-aid0))
+        (vector-ref prev-cv 4)
+        (let* ([p (sc2-unit-pos u)]
+               [tsym (cond [(= ut 137) 'creep-tumor-burrowed] [(= ut 138) 'creep-tumor-queen] [else 'creep-tumor])] ; physics: SC2 tumor IDs 87/137/138
+               [t-ord-hashes (if (null? t-ords) '() (map sc2-unit-order->runtime-hash t-ords))]
+               [t-max-hp (max 1 (exact-round (+ (sc2-unit-health-max u) (sc2-unit-shield-max u))))] ; physics: >= 1 max HP
+               [t-burr? (or (= ut 137) (sc2-unit-is-burrowed u))] ; physics: 137 is burrowed creep tumor
+               [trec
+                (hasheq 'id utag 'type tsym
+                        'x (sc2-point3d-x p) 'y (sc2-point3d-y p) 'z (sc2-point3d-z p)
+                        'hp t-hp 'hull-hp (max 1 (exact-round (sc2-unit-health u))) 'max-hp t-max-hp
+                        'hp-pct (min 1.0 (/ (exact->inexact t-hp) (exact->inexact t-max-hp))) ; physics: normalized HP fraction
+                        'shield 0 'energy 0 'energy-max 0 ; physics: Zerg Creep Tumor has 0 shields and 0 energy
+                        'build-progress t-bprog 'flying? #f 'radius (exact->inexact (sc2-unit-radius u))
+                        'weapon-cooldown 0.0 'weapon-cooldown-frames 0.0 ; physics: Creep Tumor has no weapon
+                        'carrying-minerals? #f 'carrying-vespene? #f
+                        'is-burrowed t-burr? 'burrowed t-burr? 'is-hallucination #f 'hallucination #f
+                        'cloak (sc2-unit-cloak u) 'engaged-target-tag (sc2-unit-engaged-target-tag u)
+                        'powered? #t 'halted #f 'rally-targets '() 'warp-cooldown 0.0 ; physics: 0.0s non-warpgate
+                        'assigned-harvesters 0 'ideal-harvesters 0 'vespene 0 'vespene-contents 0 ; physics: 0 harvesters/vespene
+                        'has-addon? #f 'add-on-tag 0 'addon #f 'addon-ready? #f 'addon-type #f ; physics: no Terran addon
+                        'orders t-ord-hashes 'order-count (length t-ords) 'busy? (pair? t-ords)
+                        'order-ability-id t-aid0
+                        'order-ability-sym (if t-ord0 (sc2-id->ability-symbol t-aid0 #f) #f)
+                        'buffs '())])
+          (when (null? (if (pair? t-ords) (cdr t-ords) '()))
+            (hash-set! SC2-TUMOR-RUNTIME-HASH-CACHE utag (vector ut t-hp t-bprog t-aid0 trec)))
+          trec)))
+
   ;; Mature unused burrowed creep tumors strictly restricted to `unit-type = 137` (`creep-tumor-burrowed`)
+  (define unused-tumor-rec-by-tag (make-hasheqv))
   (define ally-creep-tumor-records
     (for/list ([u (in-list self-structures)]
                #:when (and (= (sc2-unit-unit-type u) 137) ; physics: UnitTypeId.CREEPTUMORBURROWED = 137
                            (>= (sc2-unit-build-progress u) SC2-BUILD-COMPLETE-PROGRESS)
                            (not (set-member? used-tumors (sc2-unit-tag u)))))
       (hash-ref! SC2-CREEP-TUMOR-FIRST-SEEN-LOOP (sc2-unit-tag u) cur-loop)
-      (define p (sc2-unit-pos u))
-      (define t-ords (sc2-unit-orders u))
-      (define t-ord-hashes (if (null? t-ords) '() (map sc2-unit-order->runtime-hash t-ords)))
-      (define t-hp (max 1 (exact-round (sc2-unit-health u)))) ; physics: >= 1 hull HP on alive tumor
-      (define t-max-hp (max 1 (exact-round (+ (sc2-unit-health-max u) (sc2-unit-shield-max u))))) ; physics: >= 1 max HP
-      (hasheq 'id (sc2-unit-tag u)
-              'type 'creep-tumor-burrowed
-              'x (sc2-point3d-x p)
-              'y (sc2-point3d-y p)
-              'z (sc2-point3d-z p)
-              'hp t-hp
-              'hull-hp t-hp
-              'max-hp t-max-hp
-              'shield 0 ; physics: Zerg Creep Tumor has 0 shields
-              'energy 0 ; physics: Zerg Creep Tumor uses cooldown, 0 energy
-              'build-progress (max 0.0 (min 1.0 (exact->inexact (sc2-unit-build-progress u)))) ; physics: [0.0, 1.0] progress
-              'flying? #f
-              'radius (exact->inexact (sc2-unit-radius u))
-              'weapon-cooldown 0.0 ; physics: Creep Tumor has no weapon
-              'weapon-cooldown-frames 0.0 ; physics: Creep Tumor has no weapon
-              'carrying-minerals? #f
-              'carrying-vespene? #f
-              'is-burrowed #t
-              'burrowed #t
-              'is-hallucination #f
-              'hallucination #f
-              'cloak (sc2-unit-cloak u)
-              'engaged-target-tag (sc2-unit-engaged-target-tag u)
-              'orders t-ord-hashes
-              'order-count (length t-ords)
-              'buffs '())))
+      (define trec (sc2-tumor-unit->runtime-hash u))
+      (hash-set! unused-tumor-rec-by-tag (sc2-unit-tag u) trec)
+      trec))
 
-  ;; Convert ally mobile units (including Zerg Larva 151 and Egg 103 plus mature creep tumors!)
+  ;; Convert ally mobile units (including Zerg Larva 151 and Egg 103; strictly excluding creep tumors!)
   (define ally-unit-records
-    (append
-     (for/list ([u (in-list self-units)]
-                #:when (not (sc2-unit-is-structure? u)))
+    (for/list ([u (in-list self-units)]
+               #:when (and (not (sc2-unit-is-structure? u))
+                           (not (memv (sc2-unit-unit-type u) '(87 137 138))))) ; physics: exclude creep-tumor* from ally-units
        (define p (sc2-unit-pos u))
        (define utype-sym (sc2-id->unit-symbol (sc2-unit-unit-type u)))
        (define ords (sc2-unit-orders u))
@@ -6376,8 +6400,7 @@
                'order-target-y (and (any-point? ord0-pos) (any-point-y ord0-pos))
                'order-progress (if ord0 (sc2-unit-order-progress ord0) 0.0)
                'has-build-order? (not (not build-target-sym))
-               'build-target build-target-sym))
-     ally-creep-tumor-records))
+               'build-target build-target-sym)))
 
   ;; Convert ally buildings (plus in-transit worker build orders across ALL queued worker orders
   ;; so buildings aren't spammed while the worker finishes a mineral return or walks to the site;
@@ -6498,8 +6521,15 @@
     (append in-transit-order-bldg-records reserved-th-in-transit-records))
 
   (set-clear! SC2-WARPGATE-CHRONO-TAGS)
+  (define-values (non-tumor-self-structures tumor-self-structures)
+    (partition (lambda (b) (not (memv (sc2-unit-unit-type b) '(87 137 138)))) ; physics: separate creep-tumor* from buildings
+               self-structures))
   (define sorted-self-structures
-    (sort-townhalls-main-first self-structures))
+    (sort-townhalls-main-first non-tumor-self-structures))
+  (define tumor-bldg-records
+    (for/list ([tb (in-list tumor-self-structures)])
+      (or (hash-ref unused-tumor-rec-by-tag (sc2-unit-tag tb) #f)
+          (sc2-tumor-unit->runtime-hash tb))))
   (define ally-bldg-records
     (append
      (for/list ([b (in-list sorted-self-structures)])
@@ -6621,6 +6651,7 @@
                'busy? (or wg-busy? (>= eff-order-count (if (eq? addon-kind 'reactor) 2 1))) ; physics: Reactor has 2 concurrent slots
                'order-ability-id (if b-ord0 (sc2-unit-order-ability-id b-ord0) 0)
                'order-ability-sym (if b-ord0 (sc2-id->ability-symbol (sc2-unit-order-ability-id b-ord0) #f) #f)))
+     tumor-bldg-records
      in-transit-bldg-records))
 
   ;; Enemy units & buildings (including subtle shimmer / display_type = Hidden (3), hallucination, cloak & burrow)
@@ -7020,12 +7051,12 @@
   (define pre-depleting-bases depleting-bases)
 
   (define busy-facilities
-    (for/sum ([b (in-list self-units)]
+    (for/sum ([b (in-list non-tumor-self-structures)]
               #:when (and (set-member? PRODUCTION-FACILITY-SYMS
                                        (sc2-id->unit-symbol (sc2-unit-unit-type b)))
                           (>= (sc2-unit-build-progress b) SC2-BUILD-COMPLETE-PROGRESS)
                           (or (pair? (sc2-unit-orders b))
-                              (and (= (sc2-unit-unit-type b) 133)
+                              (and (= (sc2-unit-unit-type b) 133) ; physics: WarpGate = 133
                                    (< cur-loop (hash-ref SC2-WARPGATE-COOLDOWN-UNTIL (sc2-unit-tag b) 0))))))
       1))
 

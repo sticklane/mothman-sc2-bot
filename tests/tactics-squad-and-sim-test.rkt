@@ -3988,6 +3988,195 @@
   (check-not-false wp-ph-b "Parked (<=2.5t) off-screen CG 2 WarpPrism with 0 AA within 10t must emit 1528 morph-warp-prism-phasing")
   (check-false (tactical-command-batch-requires-viewport? wp-ph-b)))
 
+(test-case "Wave 40 (1): Colossus & Tempest on cooldown vs 13t SiegeTank step/hold behind Zealots (0 inward 7t MOVE dives) & >=5 Protoss concave"
+  (define reg-c (make-squad-registry))
+  (define ab-c (make-squad-ability-state))
+  (define zealots-6
+    (for/list ([i (in-range 6)])
+      (mk-unit (+ 105001 i) 'zealot 84.0 (+ 78.5 (* 0.5 i)) #:cd 0.0)))
+  (define colossi-2-cd
+    (list (mk-unit 105007 'colossus 83.2 79.5 #:cd 18.0)
+          (mk-unit 105008 'colossus 83.2 80.5 #:cd 18.0)))
+  (define p-army (append zealots-6 colossi-2-cd))
+  (define p-tags (map (lambda (u) (hash-ref u 'id)) p-army))
+  (for ([t (in-list p-tags)])
+    (hash-set! (squad-registry-tag-owner reg-c) t 'main-army))
+  (define sq-c (hash-ref (squad-registry-squads reg-c) 'main-army))
+  (set-squad-record-state! sq-c 'commit)
+  (set-squad-record-objective-x! sq-c 96.0)
+  (set-squad-record-objective-y! sq-c 80.0)
+  (define e-siege
+    (list (mk-unit 105901 'siege-tank-sieged 94.5 79.5)
+          (mk-unit 105902 'siege-tank-sieged 94.5 80.5)
+          (mk-unit 105903 'marauder 88.0 80.0)))
+  (define sv-c (squad-view 'main-army 'commit p-tags #f 83.8 80.0 16.0
+                           (sim-verdict 220.0 -60.0 1.35 0.15 0.05 9.0 #f 'commit 105903)))
+  (define bud-c (make-default-fairplay-tactical-budget
+                 #:frame 9100 #:cam-x 87.0 #:cam-y 80.0 #:camera-fixated? #t
+                 #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 1))
+  (define bs-c
+    (step-squad-micro! reg-c ab-c (build-frame-perception 9100 p-army '() e-siege '() #:race 'Protoss)
+                       (list sv-c) bud-c (make-order-ledger)))
+  (define colossus-stepped-or-held? #f)
+  (for ([b (in-list bs-c)])
+    (when (or (memv 105007 (tactical-command-batch-unit-tags b))
+              (memv 105008 (tactical-command-batch-unit-tags b)))
+      (set! colossus-stepped-or-held? #t)
+      (when (eq? (tactical-command-batch-kind b) 'batch-move)
+        (check-true (fl< (tactical-command-batch-target-x b) 83.2)
+                    "Colossus on weapon cooldown vs 13t SiegeTank must step backward behind Zealots (0 inward 7.0t MOVE dives)")
+        (check-true (>= (length (tactical-command-batch-unit-tags b)) 4)
+                    "FP8: when live-combat >= 8, backward step cohort must hold >= 4 units"))))
+  (check-true colossus-stepped-or-held?
+              "Cooling Colossi vs 13t SiegeTank must receive an active rear-leash step-back or hold batch")
+  ;; Expanded COMMIT-CONCAVE-ELIGIBLE-SYMS (>=5 Protoss Immortal/Colossus/Archon units) forms 2-wing >=4-tag concave
+  (define p-deathball
+    (append (for/list ([i (in-range 3)]) (mk-unit (+ 105101 i) 'immortal 81.0 (+ 78.5 (* 1.2 i))))
+            (for/list ([i (in-range 3)]) (mk-unit (+ 105104 i) 'archon 82.0 (+ 78.8 (* 1.2 i))))
+            (for/list ([i (in-range 2)]) (mk-unit (+ 105107 i) 'colossus 79.5 (+ 79.2 (* 1.5 i))))))
+  (define wings-p
+    (partition-commit-concave-wings p-deathball 81.0 80.0 90.0 80.0 1.0 0.0
+                                    #:unit-range-fn (lambda (u) (if (eq? (hash-ref u 'type) 'colossus) 9.0 6.0))))
+  (check-not-false wings-p "Protoss Immortal/Archon/Colossus deathball (>=5 eligible, >=8 units) must partition into 2-wing concave")
+  (check-true (and (>= (length (first wings-p)) 4) (>= (length (fourth wings-p)) 4))))
+
+(test-case "Wave 40 (2): Forward main-army escort WarpPrism auto-phases (1528) 5..9t behind stage/commit centroid & unphases (1530) >14t or <=8.5t AA"
+  (define st-mp (make-squad-ability-state))
+  (define stalkers-6
+    (for/list ([i (in-range 6)])
+      (mk-unit (+ 106001 i) 'stalker 90.0 (+ 78.5 (* 0.5 i)))))
+  (define wp-escort (hash-set (mk-unit 106099 'warp-prism 83.0 80.0 #:z 10.0 #:cargo 0) 'flying? #t))
+  (define main-tags-p (cons 106099 (map (lambda (u) (hash-ref u 'id)) stalkers-6)))
+  (define sv-mp (squad-view 'main-army 'stage main-tags-p #f 90.0 80.0 13.0 #f))
+  (define bud-mp (make-default-fairplay-tactical-budget
+                  #:frame 9200 #:cam-x 88.0 #:cam-y 80.0 #:camera-fixated? #t
+                  #:focused-squad-id 'main-army #:max-onscreen-batches 3 #:max-offscreen-batches 2))
+  (define-values (mp-bs1 _mp1)
+    (step-squad-abilities! st-mp (build-frame-perception 9200 (cons wp-escort stalkers-6) '() '() '() #:race 'Protoss)
+                           sv-mp bud-mp (make-order-ledger)
+                           #:push-target-xy '(125.0 . 80.0) #:max-batches 3 #:max-offscreen-batches 2
+                           #:owner-lookup (lambda (_uid) 'main-army) #:main-squad-view sv-mp))
+  (define mp-phase-b (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'morph-warp-prism-phasing)) mp-bs1))
+  (check-not-false mp-phase-b "Escort WarpPrism 7.0t behind staging main-army centroid (>10t clear of AA) must emit 1528 morph-warp-prism-phasing")
+  (check-equal? (tactical-command-batch-unit-tags mp-phase-b) '(106099))
+  ;; When main-army advances >14.0t away to (106.0, 80.0), phased escort Prism at (83.0, 80.0) unphases via 1530!
+  (define stalkers-6-far (for/list ([i (in-range 6)]) (mk-unit (+ 106001 i) 'stalker 106.0 (+ 78.5 (* 0.5 i)))))
+  (define wp-phased (hash-set (mk-unit 106099 'warp-prism-phasing 83.0 80.0 #:z 10.0 #:cargo 0) 'flying? #t))
+  (define sv-mp-far (squad-view 'main-army 'commit main-tags-p #f 106.0 80.0 13.0 #f))
+  (define-values (mp-bs2 _mp2)
+    (step-squad-abilities! st-mp (build-frame-perception 9245 (cons wp-phased stalkers-6-far) '() '() '() #:race 'Protoss)
+                           sv-mp-far (struct-copy fairplay-tactical-budget bud-mp [frame 9245] [cam-x 106.0])
+                           (make-order-ledger) #:push-target-xy '(125.0 . 80.0) #:max-batches 2 #:max-offscreen-batches 2
+                           #:owner-lookup (lambda (_uid) 'main-army) #:main-squad-view sv-mp-far))
+  (check-not-false (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'morph-warp-prism-transport)) mp-bs2)
+                   "Phased main-army WarpPrism >14.0t behind army centroid must unphase via 1530 morph-warp-prism-transport")
+  ;; Also unphases via 1530 when enemy AA closes within <=8.5t even if army is 7.0t ahead
+  (define e-vik (list (hash-set (mk-unit 106901 'viking 89.5 80.0 #:z 10.0) 'flying? #t)))
+  (define-values (mp-bs3 _mp3)
+    (step-squad-abilities! (make-squad-ability-state)
+                           (build-frame-perception 9260 (cons wp-phased stalkers-6) '() e-vik '() #:race 'Protoss)
+                           sv-mp (struct-copy fairplay-tactical-budget bud-mp [frame 9260])
+                           (make-order-ledger) #:push-target-xy '(125.0 . 80.0) #:max-batches 3 #:max-offscreen-batches 2
+                           #:owner-lookup (lambda (_uid) 'main-army) #:main-squad-view sv-mp))
+  (check-not-false (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'morph-warp-prism-transport)) mp-bs3)
+                   "Phased main-army WarpPrism with enemy AA within <=8.5t must unphase via 1530 morph-warp-prism-transport"))
+
+(test-case "Wave 40 (3): >=8 Corruptors cast coordinated Caustic Spray (2324) on Nexus despite 1 PhotonCannon & Viper Parasitic Bomb (2542) vs Tempests"
+  (define corruptors-8
+    (for/list ([i (in-range 8)])
+      (hash-set (mk-unit (+ 107001 i) 'corruptor 125.5 (+ 123.6 (* 0.4 i)) #:z 10.0) 'flying? #t)))
+  (define c-tags (map (lambda (u) (hash-ref u 'id)) corruptors-8))
+  (define e-nexus-and-cannon
+    (list (mk-bldg 107901 'nexus 130.0 125.0)
+          (hash-set* (mk-bldg 107902 'photon-cannon 131.0 126.0 #:harv 0) 'hp 150.0 'max-hp 150.0 'shield 150.0)))
+  (define sv-cs (squad-view 'main-army 'commit c-tags #f 125.5 125.0 16.0 #f))
+  (define bud-cs (make-default-fairplay-tactical-budget
+                  #:frame 9400 #:cam-x 127.0 #:cam-y 125.0 #:camera-fixated? #t
+                  #:focused-squad-id 'main-army #:max-onscreen-batches 3 #:max-offscreen-batches 1))
+  (define-values (cs-bs _cs1)
+    (step-squad-abilities! (make-squad-ability-state)
+                           (build-frame-perception 9400 corruptors-8 '() '() e-nexus-and-cannon #:race 'Zerg)
+                           sv-cs bud-cs (make-order-ledger) #:max-batches 3))
+  (define spray-b (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'caustic-spray)) cs-bs))
+  (check-not-false spray-b ">=8 Corruptors (1600 EHP >= 2.5 * 22.4 * 6s = 336) must cast Caustic Spray (2324) despite 1 PhotonCannon")
+  (check-equal? (tactical-command-batch-target-tag spray-b) 107901 "Caustic Spray must prioritize enemy Nexus (107901) over PhotonCannon")
+  (check-true (>= (length (tactical-command-batch-unit-tags spray-b)) 4) "Coordinated Caustic Spray must coalesce >=4 Corruptors into 1 batch")
+  ;; Lone bruised Corruptor (100 HP) vs 2 PhotonCannons (672 required EHP) remains vetoed from channeling Caustic Spray
+  (define lone-corr (list (hash-set (mk-unit 107099 'corruptor 127.0 125.0 #:hp 100.0 #:z 10.0) 'flying? #t)))
+  (define e-2cannons
+    (append e-nexus-and-cannon
+            (list (hash-set* (mk-bldg 107903 'photon-cannon 130.5 124.0 #:harv 0) 'hp 150.0 'max-hp 150.0 'shield 150.0))))
+  (define-values (lone-bs _cs2)
+    (step-squad-abilities! (make-squad-ability-state)
+                           (build-frame-perception 9420 lone-corr '() '() e-2cannons #:race 'Zerg)
+                           (squad-view 'main-army 'commit '(107099) #f 127.0 125.0 2.0 #f) bud-cs (make-order-ledger) #:max-batches 2))
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'caustic-spray)) lone-bs))
+  ;; Viper Parasitic Bomb (2542): casts on 2 Tempests within 4.0t AND on 1 solo Tempest at >=175e with 0 higher-value Abduct angle
+  (define vip-130 (hash-set (mk-unit 107201 'viper 110.0 100.0 #:energy 130.0 #:z 10.0) 'flying? #t))
+  (define tempests-2
+    (list (hash-set (mk-unit 107911 'tempest 117.5 99.0 #:z 10.0) 'flying? #t)
+          (hash-set (mk-unit 107912 'tempest 117.5 101.5 #:z 10.0) 'flying? #t)))
+  (define bud-vip (make-default-fairplay-tactical-budget
+                   #:frame 9500 #:cam-x 113.0 #:cam-y 100.0 #:camera-fixated? #t #:focused-squad-id 'main-army #:max-onscreen-batches 3))
+  (define-values (pb-bs2 _pb1)
+    (step-squad-abilities! (make-squad-ability-state)
+                           (build-frame-perception 9500 (list vip-130) '() tempests-2 '() #:race 'Zerg)
+                           (squad-view 'main-army 'commit '(107201) #f 110.0 100.0 3.0 #f) bud-vip (make-order-ledger) #:max-batches 2))
+  (check-not-false (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'parasitic-bomb)) pb-bs2)
+                   "Viper at >=125e must cast Parasitic Bomb (2542) on 2 Tempests within 4.0t")
+  (define vip-180 (hash-set (mk-unit 107202 'viper 110.0 100.0 #:energy 180.0 #:z 10.0) 'flying? #t))
+  (define-values (pb-bs1 _pb2)
+    (step-squad-abilities! (make-squad-ability-state)
+                           (build-frame-perception 9520 (list vip-180) '() (list (first tempests-2)) '() #:race 'Zerg)
+                           (squad-view 'main-army 'commit '(107202) #f 110.0 100.0 3.0 #f)
+                           (struct-copy fairplay-tactical-budget bud-vip [frame 9520]) (make-order-ledger) #:max-batches 2))
+  (check-not-false (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'parasitic-bomb)) pb-bs1)
+                   "Viper at >=175e with 0 higher-value Abduct angle must cast Parasitic Bomb (2542) on 1 Tempest"))
+
+(test-case "Wave 40 (4): Zerg convoy anchor pacing, membership-gated disjoint check & 4-frame off-screen non-contact march cadence"
+  ;; (a) Zerg fast Zerglings at x=82 outrunning slow BroodLords at x=54 (>16t from enemy) pace back toward anchors instead of sprinting to x=140
+  (define reg-z (make-squad-registry))
+  (define lings-6 (for/list ([i (in-range 6)]) (mk-unit (+ 108001 i) 'zergling 82.0 (+ 78.5 (* 0.5 i)))))
+  (define bls-2 (list (hash-set (mk-unit 108007 'brood-lord 54.0 79.5 #:z 10.0) 'flying? #t)
+                      (hash-set (mk-unit 108008 'brood-lord 54.0 80.5 #:z 10.0) 'flying? #t)))
+  (define z-army (append lings-6 bls-2))
+  (define z-tags (map (lambda (u) (hash-ref u 'id)) z-army))
+  (for ([t (in-list z-tags)]) (hash-set! (squad-registry-tag-owner reg-z) t 'main-army))
+  (define sq-z (hash-ref (squad-registry-squads reg-z) 'main-army))
+  (set-squad-record-state! sq-z 'commit)
+  (set-squad-record-objective-x! sq-z 140.0)
+  (set-squad-record-objective-y! sq-z 80.0)
+  (define sv-z (squad-view 'main-army 'commit z-tags #f 75.0 80.0 8.0 #f))
+  (define bud-off1 (make-default-fairplay-tactical-budget
+                    #:frame 9600 #:cam-x 32.5 #:cam-y 32.5 #:camera-fixated? #t #:max-onscreen-batches 2 #:max-offscreen-batches 2))
+  (define bs-off1
+    (step-squad-micro! reg-z (make-squad-ability-state)
+                       (build-frame-perception 9600 z-army '() '() '() #:race 'Zerg)
+                       (list sv-z) bud-off1 (make-order-ledger)))
+  (define march-b1 (findf (lambda (b) (memq (tactical-command-batch-kind b) '(batch-move batch-attack-pos))) bs-off1))
+  (check-not-false march-b1)
+  (check-true (fl< (tactical-command-batch-target-x march-b1) 75.0)
+              "Zerg convoy pacing must pull overextended Zerglings back toward slow BroodLord anchors (target-x < 75.0, not 140.0)")
+  ;; (b) Off-screen non-contact (edist > 24.0t) 4-frame march throttle: even after resetting last-offscreen-frame to -9999,
+  ;;     T+1 (f=9601) is throttled in non-contact, whereas T+4 (f=9604) evaluates immediately!
+  (set-squad-record-last-offscreen-frame! sq-z -9999)
+  (set-squad-record-last-offscreen-x! sq-z 0.0)
+  (define bs-off-t1
+    (step-squad-micro! reg-z (make-squad-ability-state)
+                       (build-frame-perception 9601 z-army '() '() '() #:race 'Zerg)
+                       (list sv-z) (struct-copy fairplay-tactical-budget bud-off1 [frame 9601]) (make-order-ledger)))
+  (check-true (null? bs-off-t1) "Off-screen non-contact (edist > 24.0t) squad march must throttle on T+1..T+3")
+  (define bs-off-t4
+    (step-squad-micro! reg-z (make-squad-ability-state)
+                       (build-frame-perception 9604 z-army '() '() '() #:race 'Zerg)
+                       (list sv-z) (struct-copy fairplay-tactical-budget bud-off1 [frame 9604]) (make-order-ledger)))
+  (check-false (null? bs-off-t4) "Off-screen non-contact squad march must evaluate cleanly on T+4")
+  ;; (c) assert-squads-pairwise-disjoint! catches duplicate tags across squads
+  (check-exn exn:fail?
+             (lambda ()
+               (assert-squads-pairwise-disjoint! #f (list (squad-view 'main-army 'stage '(108001) #f 70.0 70.0 1.0 #f)
+                                                          (squad-view 'harass-prong-a 'stage '(108001) #f 70.0 70.0 1.0 #f))))))
+
 ))
 
 (define failures (run-tests tactics-wave21-suite))

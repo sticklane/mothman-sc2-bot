@@ -6133,6 +6133,216 @@
                        (reservations-have-sym? (macro-step-output-reservations out-xreact) 'engineering-bay)))
               "w39-d1..d3: 3b Protoss (<6 facs, <950M) scales Gateways before Nexus #4, cheese recovery synthesizes T2 backbone, and de-escalated TvX reactive restores TvP priors"))
 
+;; =============================================================================
+;; Wave 40 Regression Suite: Protoss Comp/Pylon/Stargate/Forge, Zerg 74-Corruptor
+;; 200/200 Fix + Parallel Spire Upgrades + Anti-Muta, & 4-Frame Memoization
+;; =============================================================================
+(let ()
+  ;; (w40-a) Mode-pair dedup + static-wall Tempest + Protoss HT/Zealot+Stalker buffer + multi-Stargate + Forge rebuild
+  (define fp-dedup
+    (build-frame-perception
+     20000
+     (list (mk-fp-unit 1 'probe 40.0 40.0))
+     (list (mk-fp-unit 2 'nexus 40.0 40.0))
+     (list (mk-fp-unit 101 'siege-tank-sieged 140.0 140.0)
+           (mk-fp-unit 102 'siege-tank-sieged 141.0 140.0)
+           (mk-fp-unit 103 'liberator-ag 142.0 140.0)
+           (mk-fp-unit 104 'viking-fighter 143.0 140.0)
+           (mk-fp-unit 105 'widow-mine-burrowed 144.0 140.0))
+     (list (mk-fp-unit 201 'photon-cannon 145.0 145.0)
+           (mk-fp-unit 202 'shield-battery 146.0 145.0))
+     #:minerals 800 #:vespene 400 #:supply-used 100 #:supply-cap 140 #:race 'Protoss))
+  (define owm-dedup
+    (mk-owm-summary #:frame 20000 #:enemy-race 'Terran #:confirmed-bases 3
+                    #:known-units (hasheq 'siege-tank 2 'liberator 1 'viking-assault 1 'widow-mine 1)
+                    #:known-bldgs (hasheq 'photon-cannon 8 'shield-battery 6)))
+  (define ed-dedup
+    (build-believed-enemy-distribution
+     (mk-step-input #:frame 20000 #:race 'Protoss #:enemy-race 'Terran
+                    #:perception fp-dedup #:owm owm-dedup)))
+  (define st-pvt5 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-pvt5 #t)
+  (define out-pvt5
+    (step-macro-engine! st-pvt5
+     (mk-step-input #:frame 33600 #:race 'Protoss #:enemy-race 'Terran #:minerals 1200 #:gas 800
+                    #:supply-used 142 #:supply-cap 200 #:mineral-harvesters 54 #:gas-harvesters 20
+                    #:ready-bldgs (hasheq 'nexus 5 'pylon 18 'assimilator 10 'gateway 10 'cybernetics-core 1
+                                          'robotics-facility 2 'robotics-bay 1 'twilight-council 1
+                                          'templar-archive 1 'stargate 2 'fleet-beacon 1 'forge 2)
+                    #:open-slots (hasheq 'nexus 5 'warp-gate 10 'robotics-facility 2 'stargate 2 'forge 2)
+                    #:units (hasheq 'probe 74 'zealot 10 'stalker 12 'immortal 4 'observer 1 'oracle 2)
+                    #:researched-upgrades '(warp-gate-research charge blink extended-thermal-lance psi-storm
+                                            protoss-ground-weapons-2 protoss-ground-armor-2)
+                    #:owm (mk-owm-summary #:frame 33600 #:enemy-race 'Terran #:confirmed-bases 4
+                                          #:believed-army-sup 90 #:believed-army-val 7500
+                                          #:known-units (hasheq 'marine 24 'marauder 12 'siege-tank-sieged 10
+                                                                'medivac 4 'viking-fighter 4 'liberator-ag 3)
+                                          #:known-bldgs (hasheq 'planetary-fortress 1 'bunker 4 'command-center 3)))))
+  (define mix-pvt5 (macro-step-output-comp-mix out-pvt5))
+  (check-true (and (= (hash-ref ed-dedup 'siege-tank 0.0) 2.0)
+                   (= (hash-ref ed-dedup 'siege-tank-sieged 0.0) 0.0)
+                   (= (hash-ref ed-dedup 'liberator 0.0) 1.0)
+                   (= (hash-ref ed-dedup 'viking-fighter 0.0) 1.0)
+                   (= (hash-ref ed-dedup 'widow-mine 0.0) 1.0)
+                   (= (hash-ref ed-dedup 'photon-cannon 0.0) 8.0)
+                   (= (hash-ref ed-dedup 'shield-battery 0.0) 6.0)
+                   (= (hash-ref mix-pvt5 'warp-prism 0.0) 0.0)
+                   (> (hash-ref mix-pvt5 'high-templar 0.0) 0.05)
+                   (>= (+ (hash-ref mix-pvt5 'zealot 0.0) (hash-ref mix-pvt5 'stalker 0.0)) 0.24)
+                   (not (orders-have-sym? (macro-step-output-orders out-pvt5) 'oracle)))
+              "w40-a1: Mode-pair dedup, static-bldg edist, 0% warp-prism comp-mix eviction, HT caster slot, >=0.24 Zealot+Stalker buffer, and <=2 Oracle clamp"))
+
+(let ()
+  ;; (w40-a2..a4) Static-wall Tempest unlock, 4-base multi-Stargate vs >=3 Carriers, & destroyed Forge T1-core rebuild
+  (define st-wall (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-wall #t)
+  (define out-wall
+    (step-macro-engine! st-wall
+     (mk-step-input #:frame 33600 #:race 'Protoss #:enemy-race 'Protoss #:minerals 1200 #:gas 800
+                    #:supply-used 138 #:supply-cap 200 #:mineral-harvesters 54 #:gas-harvesters 20
+                    #:ready-bldgs (hasheq 'nexus 5 'pylon 16 'assimilator 10 'gateway 10 'cybernetics-core 1
+                                          'robotics-facility 2 'twilight-council 1 'forge 2)
+                    #:open-slots (hasheq 'nexus 5 'warp-gate 10 'robotics-facility 2 'forge 2 'worker 74)
+                    #:units (hasheq 'probe 74 'zealot 8 'stalker 16 'immortal 4)
+                    #:researched-upgrades '(warp-gate-research charge blink protoss-ground-weapons-2)
+                    #:owm (mk-owm-summary #:frame 33600 #:enemy-race 'Protoss #:confirmed-bases 4
+                                          #:believed-army-sup 42 #:believed-army-val 3100
+                                          #:known-units (hasheq 'stalker 10 'archon 3)
+                                          #:known-bldgs (hasheq 'nexus 4 'photon-cannon 12 'shield-battery 8)))))
+  (define st-msg (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-msg #t)
+  (define out-msg
+    (step-macro-engine! st-msg
+     (mk-step-input #:frame 22000 #:race 'Protoss #:enemy-race 'Protoss #:minerals 700 #:gas 450
+                    #:supply-used 128 #:supply-cap 180 #:mineral-harvesters 48 #:gas-harvesters 15
+                    #:ready-bldgs (hasheq 'nexus 4 'pylon 14 'assimilator 5 'gateway 7 'cybernetics-core 1
+                                          'stargate 1 'fleet-beacon 1 'twilight-council 1 'forge 0)
+                    #:open-slots (hasheq 'nexus 4 'warp-gate 7 'stargate 0 'worker 63)
+                    #:units (hasheq 'probe 63 'stalker 14 'tempest 2 'archon 2)
+                    #:researched-upgrades '(warp-gate-research blink protoss-ground-weapons-1 protoss-air-weapons-1)
+                    #:owm (mk-owm-summary #:frame 22000 #:enemy-race 'Protoss #:confirmed-bases 4 #:req-aa? #t
+                                          #:believed-army-sup 60 #:believed-army-val 5200
+                                          #:known-units (hasheq 'carrier 4 'void-ray 2 'stalker 6)
+                                          #:known-bldgs (hasheq 'stargate 3 'fleet-beacon 1)))))
+  (check-true (and (> (hash-ref (macro-step-output-comp-mix out-wall) 'tempest 0.0) 0.05)
+                   (orders-have-sym? (macro-step-output-orders out-wall) 'stargate)
+                   (or (orders-have-sym? (macro-step-output-orders out-msg) 'stargate)
+                       (reservations-have-sym? (macro-step-output-reservations out-msg) 'stargate))
+                   (or (orders-have-sym? (macro-step-output-orders out-msg) 'forge)
+                       (reservations-have-sym? (macro-step-output-reservations out-msg) 'forge)))
+              (format "w40-a2..a4: wall-mix=~s wall-ords=~s msg-ords=~s msg-resv=~s"
+                      (macro-step-output-comp-mix out-wall)
+                      (map macro-order-sym (macro-step-output-orders out-wall))
+                      (map macro-order-sym (macro-step-output-orders out-msg))
+                      (map (lambda (r) (ledger-request-id (ledger-reservation-req r)))
+                           (macro-step-output-reservations out-msg)))))
+
+(let ()
+  ;; (w40-b) Zerg 74-Corruptor 200/200 fix + excess Corruptor cycling + parallel Spire Flyer +1 + anti-Muta clamp
+  (define st-z190 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-z190 #t)
+  (set-macro-engine-state-cap-air-latched?! st-z190 #t)
+  (define out-z190
+    (step-macro-engine! st-z190
+     (mk-step-input #:frame 26000 #:race 'Zerg #:enemy-race 'Terran #:minerals 1800 #:gas 700
+                    #:supply-used 190 #:supply-cap 200 #:larva-count 10
+                    #:mineral-harvesters 56 #:gas-harvesters 18
+                    #:ready-bldgs (hasheq 'hive 1 'hatchery 4 'extractor 8 'spawning-pool 1
+                                          'hydralisk-den 1 'infestation-pit 1 'greater-spire 1 'evolution-chamber 2)
+                    #:open-slots (hasheq 'larva 10 'corruptor 10 'evolution-chamber 2 'greater-spire 1)
+                    #:units (hasheq 'drone 74 'queen 5 'corruptor 10 'hydralisk 16 'roach 10 'overlord 24)
+                    #:researched-upgrades '(metabolic-boost grooved-spines muscular-augments)
+                    #:owm (mk-owm-summary #:frame 26000 #:enemy-race 'Terran #:confirmed-bases 4
+                                          #:believed-army-sup 96 #:believed-army-val 7800
+                                          #:known-units (hasheq 'siege-tank-sieged 12 'thor 3 'marine 24)
+                                          #:known-bldgs (hasheq 'planetary-fortress 2 'bunker 4)))))
+  (define out-z200
+    (step-macro-engine! (make-macro-engine-state)
+     (mk-step-input #:frame 26000 #:race 'Zerg #:enemy-race 'Terran #:minerals 160 #:gas 60
+                    #:supply-used 200 #:supply-cap 200 #:larva-count 6
+                    #:mineral-harvesters 56 #:gas-harvesters 18
+                    #:ready-bldgs (hasheq 'hive 1 'hatchery 4 'extractor 8 'spawning-pool 1 'spire 1)
+                    #:open-slots (hasheq 'larva 6)
+                    #:units (hasheq 'drone 74 'corruptor 20 'hydralisk 20 'overlord 24)
+                    #:owm (mk-owm-summary #:frame 26000 #:enemy-race 'Terran #:confirmed-bases 4
+                                          #:believed-army-sup 80 #:believed-army-val 6500
+                                          #:known-units (hasheq 'widow-mine-burrowed 8 'viking-fighter 10 'battlecruiser 2)))))
+  (define cyc-cor
+    (evaluate-maxout-supply-cycling
+     'Zerg #:supply-used 198 #:supply-cap 200 #:minerals 3400 #:gas 600
+     #:ally-units (for/list ([i (in-range 16)]) (mk-fp-unit (+ 500 i) 'corruptor 60.0 60.0 #:flying? #t))
+     #:enemy-base-pts (list (cons 140.0 140.0))
+     #:ready-bldg-counts (hasheq 'hive 1 'greater-spire 1)
+     #:believed-enemy-air-val 0.0))
+  (check-true (and (not (orders-have-sym? (macro-step-output-orders out-z190) 'corruptor))
+                   (orders-have-sym? (macro-step-output-orders out-z190) 'brood-lord)
+                   (orders-have-sym? (macro-step-output-orders out-z190) 'zerg-flyer-weapons-1)
+                   (not (for/or ([rv (in-list (macro-step-output-reservations out-z200))])
+                          (> (ledger-request-supply-cost (ledger-reservation-req rv)) 0)))
+                   (not (reservations-have-sym? (macro-step-output-reservations out-z200) 'mutalisk))
+                   (= (hash-ref (macro-step-output-comp-mix out-z200) 'mutalisk 0.0) 0.0)
+                   (memq 'corruptor (maxout-cycling-directive-suppressed-unit-types cyc-cor))
+                   (maxout-cycling-directive-cycling-raid-active? cyc-cor)
+                   (<= (length (maxout-cycling-directive-cycling-raid-tags cyc-cor)) 6))
+              "w40-b1..b5: Zerg stops Corruptors at 190/200 to morph BroodLords, schedules parallel Spire Flyer +1, places 0 supply>0 reservations at 200/200, clamps Mutas vs Mines/Vikings/BCs, and cycles >10 Corruptors"))
+
+(let ()
+  ;; (w40-c) Threat-safe repower Pylon + 74/70 pend-th-supply=0 unblock + B*>=5 >=8-fac gate + G*>=12 floor + 4-frame memoization
+  (define unpow-hot (hash-set (mk-fp-unit 301 'gateway 90.0 90.0) 'is-powered #f))
+  (define unpow-safe (hash-set (mk-fp-unit 302 'gateway 38.0 38.0) 'is-powered #f))
+  (define fp-repower
+    (build-frame-perception
+     12000
+     (list (mk-fp-unit 310 'probe 36.0 36.0))
+     (list (mk-fp-unit 311 'nexus 36.0 36.0) unpow-hot unpow-safe)
+     (list (mk-fp-unit 320 'marauder 95.0 90.0))
+     '()
+     #:minerals 400 #:vespene 100 #:supply-used 60 #:supply-cap 62 #:race 'Protoss))
+  (define inp-rep
+    (mk-step-input #:frame 12000 #:race 'Protoss #:minerals 400 #:gas 100
+                   #:supply-used 60 #:supply-cap 62
+                   #:mineral-harvesters 28 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'nexus 2 'pylon 5 'gateway 4)
+                   #:open-slots (hasheq 'worker 20)
+                   #:perception fp-repower))
+  (define ldg-rep (make-resource-ledger inp-rep))
+  (run-supply-governor! ldg-rep inp-rep)
+  (define rep-reqs (ledger-committed-requests ldg-rep))
+  (define inp-blk74
+    (mk-step-input #:frame 9000 #:race 'Protoss #:minerals 250 #:gas 100
+                   #:supply-used 74 #:supply-cap 70 #:pending-supply 15
+                   #:mineral-harvesters 30 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'nexus 2 'pylon 6 'gateway 4)
+                   #:total-bldgs (hasheq 'nexus 3 'pylon 6 'gateway 4)
+                   #:open-slots (hasheq 'worker 30)))
+  (define ldg-blk74 (make-resource-ledger inp-blk74))
+  (run-supply-governor! ldg-blk74 inp-blk74)
+  (define st-b5g (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-b5g #t)
+  (define (mk-b5g-in fr)
+    (mk-step-input #:frame fr #:race 'Protoss #:enemy-race 'Protoss #:minerals 720 #:gas 240
+                   #:supply-used 118 #:supply-cap 158 #:mineral-harvesters 56 #:gas-harvesters 8
+                   #:ready-bldgs (hasheq 'nexus 4 'pylon 14 'assimilator 5 'gateway 5 'cybernetics-core 1
+                                         'robotics-facility 1 'twilight-council 1 'templar-archive 1 'forge 1)
+                   #:open-slots (hasheq 'nexus 4 'warp-gate 5 'robotics-facility 1 'worker 64)
+                   #:units (hasheq 'probe 64 'zealot 10 'stalker 10 'immortal 2)
+                   #:researched-upgrades '(warp-gate-research charge blink)
+                   #:owm (mk-owm-summary #:frame fr #:enemy-race 'Protoss #:confirmed-bases 3
+                                         #:believed-army-sup 68 #:believed-army-val 5100
+                                         #:known-units (hasheq 'zealot 20 'stalker 14))))
+  (define out-b5-0 (step-macro-engine! st-b5g (mk-b5g-in 20000)))
+  (define out-b5-1 (step-macro-engine! st-b5g (mk-b5g-in 20001)))
+  (define out-b5-2 (step-macro-engine! st-b5g (mk-b5g-in 20002)))
+  (check-true (and (pair? rep-reqs)
+                   (equal? (ledger-request-hint-xy (car rep-reqs)) (cons 38.0 38.0))
+                   (pair? (ledger-committed-requests ldg-blk74))
+                   (eq? (ledger-request-id (car (ledger-committed-requests ldg-blk74))) 'pylon)
+                   (<= (macro-step-output-target-bases out-b5-0) 4)
+                   (>= (flow-stoichiometry-report-target-gas-workers (macro-step-output-flow-report out-b5-0)) 12)
+                   (equal? (macro-step-output-comp-mix out-b5-0) (macro-step-output-comp-mix out-b5-1))
+                   (equal? (macro-step-output-comp-mix out-b5-1) (macro-step-output-comp-mix out-b5-2)))
+              "w40-c1..c5: Repower Pylon skips <=11t enemy fire, 74/70 block ignores pending Nexus supply, B*>=5 gates on >=8 facs/parity, 4b T3 enforces G*>=12 at <600G, and 4-frame memoization holds"))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))
