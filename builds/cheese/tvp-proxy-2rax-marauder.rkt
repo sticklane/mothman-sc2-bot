@@ -27,7 +27,9 @@
   #:branches
   ([(enemy-worker-rush?)      -> (abort-to-handoff #:posture defend-worker-rush)]
    [(enemy-cannon-rush?)      -> TvP-REAPER-FE-3RAX-STIM]
-   [(enemy-1base-double-gas?) -> TvP-REAPER-FE-3RAX-STIM])
+   [(enemy-1base-double-gas?) -> TvP-REAPER-FE-3RAX-STIM]
+   [(and (time>= 135.0) (not (natural-safe?))) ; pro-data: >= 2:15 home breach pulls back to defend-rush
+    -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff
   (#:at (all-steps-started?)
@@ -35,7 +37,7 @@
    #:release-at 390.0
    #:max-bases 1
    #:comp ([marauder 0.85] [marine 0.15])
-   #:tech-chain ()
+   #:tech-chain (barracks-techlab factory engineering-bay)
    #:upgrades (stimpack combat-shield))
 
   #:cheese

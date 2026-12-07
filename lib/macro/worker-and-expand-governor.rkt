@@ -35,6 +35,7 @@
          (only-in "bo-executor.rkt"
                   BO-HOME-THREAT-VAL-34
                   fp-home-threat-values
+                  fp-inner-home-threat-values
                   verified-proxy-or-missing-prod?
                   verified-enemy-stopped-expanding?))
 
@@ -557,7 +558,7 @@
      (max (owm-control-signals-imminent-reachable-supply sig)
           (if sum (opponent-world-summary-imminent-reachable-supply sum) 0))))
   (define-values (home-val-34 home-val-18 home-sup-34 real-home-threat?)
-    (fp-home-threat-values fp))
+    (fp-inner-home-threat-values fp (macro-step-input-anchors-xy input)))
   (define vis-near-sup
     (if real-home-threat?
         (max home-sup-34 (/ home-val-34 75.0)) ; physics: ~75 val/supply visible perimeter threat
@@ -849,15 +850,23 @@
          (< imm-home-thr WE-SPIKE-HOLD-MAX-HOME-THR)
          (< (macro-step-input-supply-used input) 180))) ; pro-data: < 180 supply holds push for <=18s power spike
 
+  (define rush-scope-inner-or-midgame?
+    (or (<= r-bases 3) ; pro-data: <= 3 bases early/midgame rush defense window
+        (< sec 600.0) ; pro-data: < 10:00 midgame timing window (outer >38t already filtered by fp-inner-home-threat-values)
+        (>= home-val-34 BO-HOME-THREAT-VAL-34))) ; physics: >= 175 combat value within 34t of inner <=38t home bases
   (define posture
     (cond
       [(eq? forced-p 'defend-worker-rush) 'defend-worker-rush]
-      [(and (or (not post-pressure-catchup?)
+      [(and rush-scope-inner-or-midgame?
+            (or (not post-pressure-catchup?)
                 (and (eq? br-reason 'cheese-rush-defend)
                      (eq? forced-p 'defend-rush)
                      (>= imm-enemy-sup 6.0) ; physics: >= 6 imminent enemy supply keeps emergency rush defense active
                      (< ally-army-sup (* 0.85 s-safe)))) ; governor-param: uncovered rush deficit
-            (or (eq? forced-p 'defend-rush)
+            (or (and (eq? forced-p 'defend-rush)
+                     (or (<= r-bases 3) ; pro-data: <= 3 bases allows forced BO rush posture
+                         (< sec 600.0) ; pro-data: < 10:00 allows forced BO rush posture
+                         (>= home-val-34 BO-HOME-THREAT-VAL-34)))
                 (and under-attack?
                      (>= home-val-34 BO-HOME-THREAT-VAL-34)
                      (< ally-army-sup (max 4.0 s-safe))))) ; physics: >= 175 val rush outnumbering local defenders
@@ -1153,6 +1162,21 @@
                (and (>= n-h (min (max 1 r-bases) 3))
                     (> (count-equivalent-structures rdy 'spawning-pool) 0))
                pool-ok?)]))
+  (define have-combat-facs
+    (case race
+      [(Terran)  (+ (count-equivalent-structures tot 'barracks)
+                    (count-equivalent-structures tot 'factory)
+                    (count-equivalent-structures tot 'starport))]
+      [(Protoss) (+ (count-equivalent-structures tot 'gateway)
+                    (count-equivalent-structures tot 'robotics-facility)
+                    (count-equivalent-structures tot 'stargate))]
+      [else      6])) ; physics: Zerg Larva production scales directly on Hatcheries + Queens
+  (define b4-high-bank-5fac-ok?
+    (and (>= (resource-ledger-avail-min ledger) 950) ; physics: >= 950M high bank surge escape hatch
+         (>= have-combat-facs 5) ; pro-data: >= 5 combat facilities required even on >= 950M 4th-base escape
+         b4-min900-primary-ok?))
+  (define b4-fac-gate-ok?
+    (or b4-backbone-ok? b4-high-bank-5fac-ok?))
   (define b4-patches-low?
     (or (and patch-halving-due?
              (or (eq? race 'Zerg) (>= sec 365.0) (>= workers 50))) ; pro-data: P/T 4th TH waits past 6m spike unless <1.5 patches/base
@@ -1168,17 +1192,17 @@
                    (resource-ledger-g-rate-sec ledger))))) ; governor-param: >= 0.75x income-matched facility drain
   (define b4-unlocked?
     (or mined-out-emergency-expand?
-        b4-patches-low?
+        (and b4-patches-low? (or (eq? race 'Zerg) b4-fac-gate-ok?))
         (>= (resource-ledger-avail-min ledger) WE-DUAL-EXPAND-BANK-MIN)
-        (and (>= (resource-ledger-avail-min ledger) 900) ; physics: >= 900M high bank surge escape hatch
-             b4-min900-primary-ok?)
+        b4-high-bank-5fac-ok?
         (and econ-lead-consolidating?
              threat-covered?
-             b3-backbone-ok?
+             b4-fac-gate-ok?
              (>= r-bases 3)
-             (>= workers 42)) ; pro-data: >= 42w with >= 6 net worker lead unlocks 4th base consolidation
+             (>= workers 42)) ; pro-data: >= 42w with >= 6 net worker lead unlocks 4th base once >= 6 facilities exist
         (and cap-air-turtle-regime?
-             b3-backbone-ok?
+             (or b4-fac-gate-ok?
+                 (and (eq? race 'Terran) (>= t-bases 4) b3-backbone-ok?)) ; pro-data: 4+ base Terran Reactor fleet unlocks 5th+ CC
              (>= r-bases 3)
              (or (>= sec 345.0) ; pro-data: >= 5:45 proactive 4th+ base unlock vs passive capital-air turtle
                  (>= workers 42) ; pro-data: >= 42w 3-base mineral saturation unlocks anti-turtle 4th+ base
@@ -1198,11 +1222,12 @@
   (define one-base-stabilized-nat-due?
     (and (= t-bases 1)
          (= pend-bases 0)
-         (>= sec 315.0) ; pro-data: >= 5:15 1-base harass stabilization break-out window
-         (>= ally-army-sup 18.0) ; physics: >= 18 standing defender supply stabilizes 1-base perimeter
+         (not (eq? posture 'cheese-commit))
+         (>= sec 255.0) ; pro-data: >= 4:15 1-base harass stabilization break-out window
+         (>= ally-army-sup 12.0) ; pro-data: >= 12 standing defender supply (>= 6 Stalkers) stabilizes 1-base perimeter
          (or (< home-val-18 BO-HOME-THREAT-VAL-34)
-             (>= ally-army-sup 22.0) ; physics: >= 22 standing 1-base defender supply breaks cliff-Reaper lock
-             (>= ally-army-sup (* 1.35 (max 1.0 imm-enemy-sup)))))) ; physics: >= 1.35x defender overmatch breaks 1-base harass lock
+             (>= ally-army-sup 18.0) ; physics: >= 18 standing 1-base defender supply breaks cliff-Reaper lock
+             (>= ally-army-sup (* 1.25 (max 1.0 imm-enemy-sup)))))) ; physics: >= 1.25x defender overmatch breaks 1-base harass lock
   (define target-bases
     (min max-bases-cap
          (max desired-bases-raw
@@ -1995,7 +2020,7 @@
   (define deficit (- w-star (+ workers committed-this-step)))
 
   (define-values (_hv34 _hv18 _hs34 home-under-attack?)
-    (fp-home-threat-values fp))
+    (fp-inner-home-threat-values fp (macro-step-input-anchors-xy input)))
   ;; P/T disjoint-TownHall pause ONLY during acute in-base survival deficit (< 100M & ally-sup < s-safe)
   (define pt-acute-pause?
     (and (not (eq? race 'Zerg))

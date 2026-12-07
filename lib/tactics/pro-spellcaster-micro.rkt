@@ -5751,7 +5751,9 @@
                                  (define fy (clamp-coord (+ my (* off (/ dy d)))))
                                  (define ally-trapped?
                                    (any-unit-within? ally-units fx fy 1.799
-                                                     (lambda ([a : Any]) (not (uh-flying? a)))))
+                                                     (lambda ([a : Any])
+                                                       (and (not (uh-flying? a))
+                                                            (not (memq (uh-type a) '(adept-phase-shift disruptor-phased))))))) ; physics: intangible shades/novas phase through Force Fields
                                  (define existing-ff?
                                    (any-effect-within? effects 'force-field fx fy 2.2 (lambda ([_e : Any]) #t)))
                                  (and (<= (dist2 ux uy fx fy) 9.0)

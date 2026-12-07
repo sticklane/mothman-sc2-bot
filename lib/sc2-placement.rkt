@@ -73,6 +73,8 @@
  terran-facility-has-addon?
  terran-addon-pad-clear?
  footprint-on-creep?
+ extract-simcity-creep-ref
+ footprint-free-of-creep?
  make-wall-reserved-aabbs
  wall-aabbs-for-build
  make-build-site-aabb
@@ -5097,7 +5099,43 @@
               [lim (- (exact->inexact min-gap) 1e-3)]) ; physics: 1e-3 float tolerance
          (< (+ (* gx gx) (* gy gy)) (* lim lim)))))
 
-;; Checks site clearance: O(1) bounds, power, and terrain/height FIRST before spatial AABB & corridor scans.
+(define current-simcity-creep-ref (make-parameter #f))
+
+(define (extract-simcity-creep-ref map-grids)
+  (and map-grids
+       (cond
+         [(and (hash? map-grids)
+               (let ([c (or (hash-ref map-grids 'creep-ref #f)
+                            (hash-ref map-grids 'creep-pred #f))])
+                 (and (procedure? c) (procedure-arity-includes? c 2) c)))
+          => values]
+         [else
+          (define-values (cref _cw _ch)
+            (cheese-grid->accessor map-grids '(creep-grid creep-ref creep-pred)))
+          (and (procedure? cref) (procedure-arity-includes? cref 2) cref)]))) ; physics: 2-arg (ix, iy) creep accessor
+
+(define NON-ZERG-CREEP-EXEMPT-SYMS
+  '(hatchery lair hive extractor extractor-rich
+    spawning-pool roach-warren baneling-nest evolution-chamber
+    hydralisk-den lurker-den lurker-den-mp infestation-pit
+    spire greater-spire ultralisk-cavern nydus-network nydus-canal nydus-worm
+    spine-crawler spore-crawler creep-tumor creep-tumor-burrowed creep-tumor-queen))
+
+(define (non-zerg-structure-sym? sym)
+  (and (symbol? sym)
+       (not (memq sym NON-ZERG-CREEP-EXEMPT-SYMS))))
+
+(define (footprint-free-of-creep? cx cy hw hh cref)
+  (or (not (procedure? cref))
+      (let ([x0 (inexact->exact (floor (- cx hw)))]
+            [x1 (inexact->exact (floor (+ cx (- hw 0.01))))] ; physics: footprint inclusive tile upper bound
+            [y0 (inexact->exact (floor (- cy hh)))]
+            [y1 (inexact->exact (floor (+ cy (- hh 0.01))))]) ; physics: footprint inclusive tile upper bound
+        (for*/and ([ix (in-range x0 (add1 x1))]
+                   [iy (in-range y0 (add1 y1))])
+          (not (grid-cell-positive? (cref ix iy)))))))
+
+;; Checks site clearance: O(1) bounds, creep, power, and terrain/height FIRST before spatial AABB & corridor scans.
 (define (simcity-site-valid? canon cx cy phys-aabbs addon-aabbs res-aabbs exp-pads
                              grids-ok? w h pref bref href target-h
                              #:disallow-aabbs [disallow-aabbs '()]
@@ -5113,15 +5151,20 @@
                              #:power-pred [power-pred #f]
                              #:phys-grid [phys-grid #f]
                              #:addon-grid [addon-grid #f]
-                             #:res-grid [res-grid #f])
+                             #:res-grid [res-grid #f]
+                             #:creep-ref [cref (current-simcity-creep-ref)])
   (define-values (hw hh) (if (symbol? canon) (sc2-structure-half-dims canon) (values 1.5 1.5))) ; physics: 3x3 default half-dims
   (define addon-fac? (and (not allow-addon-overlap?) (memq canon '(barracks factory starport))))
+  (define forbid-creep? (and (procedure? cref) (non-zerg-structure-sym? canon)))
   (define is-th? (and (symbol? canon) (memq canon SC2-TOWNHALL-STRUCTURE-SYMS)))
   (define eff-addon-aabbs (if allow-addon-overlap? '() addon-aabbs))
   (define eff-addon-grid (if allow-addon-overlap? #f addon-grid))
   (define-values (ax ay) (terran-addon-pad-pos cx cy))
   (and (placement-in-playable-bounds? cx cy)
        (or (not addon-fac?) (placement-in-playable-bounds? ax ay))
+       (or (not forbid-creep?)
+           (and (footprint-free-of-creep? cx cy hw hh cref)
+                (or (not addon-fac?) (footprint-free-of-creep? ax ay 1.0 1.0 cref)))) ; physics: 2x2 addon half-dims 1.0x1.0
        (or (not power-pred) (power-pred cx cy))
        (or (not require-terrain?)
            (not grids-ok?)
@@ -5595,9 +5638,18 @@
     [found (values (car found) (cdr found))]
     [else
      (define fb (or fallback-pt (and (pair? anchors) (car anchors)) (cons 64.0 64.0)))
-     (spiral-search-free-point canon (car fb) (cdr fb)
-                               phys-aabbs (if (and allow-addon-fallback? is-addon-fac?) '() addon-aabbs)
-                               exp-pads #f)]))
+     (define-values (fb-hw fb-hh) (if (symbol? canon) (sc2-structure-half-dims canon) (values 1.5 1.5))) ; physics: 3x3 default half-dims
+     (define fb-cref (current-simcity-creep-ref))
+     (define fb-forbid-creep? (and (procedure? fb-cref) (non-zerg-structure-sym? canon)))
+     (spiral-search-free-point
+      canon (car fb) (cdr fb)
+      phys-aabbs (if (and allow-addon-fallback? is-addon-fac?) '() addon-aabbs)
+      exp-pads #f
+      (lambda (cx cy)
+        (and (or (not fb-forbid-creep?)
+                 (footprint-free-of-creep? cx cy fb-hw fb-hh fb-cref))
+             (or (not grids-ok?)
+                 (footprint-buildable-at-height? cx cy fb-hw fb-hh w h bref href 0.0 #f pref)))))]))
 
 ;; Pro-Deep Spatial Potential Score for Terran production (`Barracks`/`Factory`/`Starport`):
 ;;   1. Strongly rewards clear 2x2 `(sx + 2.5, sy - 0.5)` `+x` addon pad (`+180.0` vs `-220.0`).
@@ -5911,9 +5963,9 @@
              (define base-ang (atan away-uy away-ux))
              (define (build-ring-cands gap-v eg-corr)
                (sort
-                (for*/list ([rad (in-list '(13.0 15.0 11.5 17.5 9.5))]
-                            [k (in-range 0 16)])
-                  (define ang (+ base-ang (* k (/ (* 2.0 pi) 16.0))))
+                (for*/list ([rad (in-list '(13.0 15.0 11.5 17.5 9.5 7.5 19.5 6.0))] ; physics: 6.0..19.5t Main plateau Depot rings
+                            [k (in-range 0 24)]) ; physics: 24-spoke 15-deg angular lattice (192 Main candidates)
+                  (define ang (+ base-ang (* k (/ (* 2.0 pi) 24.0)))) ; physics: 2*pi/24 rad spoke step
                   (define rx (snap-2x2-coord (+ bx-f (* rad (cos ang)))))
                   (define ry (snap-2x2-coord (+ by-f (* rad (sin ang)))))
                   (define valid?
@@ -5925,18 +5977,45 @@
                                          #:min-bldg-gap gap-v))
                   (define sc
                     (if (not valid?)
-                        -99999.0
+                        -99999.0 ; physics: invalid candidate sentinel
                         (let ([cdist (simcity-cliff-edge-dist rx ry main-h grids-ok? w h pref href)]
                               [sep-score
                                (for/sum ([ed (in-list existing-depots)])
                                  (define d (dist2d rx ry (hash-ref ed 'x bx-f) (hash-ref ed 'y by-f)))
-                                 (if (< d 4.5) (* -25.0 (- 4.5 d)) (min 8.0 d)))])
+                                 (if (< d 4.5) (* -25.0 (- 4.5 d)) (min 8.0 d)))]) ; pro-data: disperse Depots >=4.5t
                           (+ (* -12.0 cdist)
                              (* 1.2 (min 18.0 rad))
                              (* 0.3 sep-score)
                              (if (and has-mins? (> (dist2d rx ry min-cx min-cy) 4.0)) 6.0 0.0)))))
                   (list sc rx ry))
                 > #:key first))
+             (define (pick-overflow-th-depot)
+               (and (not (memq placement-dir '(main in-main-safe proxy)))
+                    (let* ([own-ths
+                            (sort (filter (lambda (b)
+                                            (> (dist2d bx-f by-f
+                                                       (exact->inexact (hash-ref b 'x bx-f))
+                                                       (exact->inexact (hash-ref b 'y by-f)))
+                                               10.0)) ; physics: >10.0t non-Main owned Terran TownHall
+                                          (filter-ally-structures-by-syms
+                                           ally-bldgs '(command-center orbital-command planetary-fortress)))
+                                  < #:key (lambda (b) (dist2d bx-f by-f (hash-ref b 'x bx-f) (hash-ref b 'y by-f))))])
+                      (for/or ([th (in-list own-ths)])
+                        (define tx0 (exact->inexact (hash-ref th 'x nx-f)))
+                        (define ty0 (exact->inexact (hash-ref th 'y ny-f)))
+                        (define th-h
+                          (and grids-ok?
+                               (simcity-grid-height-or-false
+                                href (max 0 (min (sub1 w) (exact-floor tx0)))
+                                (max 0 (min (sub1 h) (exact-floor ty0))) nat-h)))
+                        (define th-cands
+                          (for*/list ([rad (in-list '(7.5 9.5 11.5 6.0 13.5))] ; physics: 6.0..13.5t safe expansion Depot rings
+                                      [k (in-range 0 16)]) ; physics: 16-spoke 22.5-deg ring
+                            (define ang (* k (/ (* 2.0 pi) 16.0)))
+                            (cons (+ tx0 (* rad (cos ang))) (+ ty0 (* rad (sin ang))))))
+                        (or (first-valid th-cands th-h '() grids-ok? #:min-gap 1.25)
+                            (first-valid th-cands th-h '() grids-ok? #:min-gap 0.0)
+                            (first-valid th-cands #f '() grids-ok? #:min-gap 0.0))))))
              (define ring-2t (build-ring-cands 2.0 terran-egress-corridors))
              (define best-2t (findf (lambda (c) (> (first c) -9000.0)) ring-2t))
              (or (and best-2t (cons (second best-2t) (third best-2t)))
@@ -5946,8 +6025,9 @@
                        (let* ([ring-0t (build-ring-cands 0.0 terran-egress-corridors)]
                               [best-0t (findf (lambda (c) (> (first c) -9000.0)) ring-0t)])
                          (or (and best-0t (cons (second best-0t) (third best-0t)))
-                             (first-valid (map (lambda (c) (cons (second c) (third c))) ring-0t) #f (list matrix-aabb) #f #:egress terran-egress-corridors)
-                             (first-valid (map (lambda (c) (cons (second c) (third c))) ring-0t) #f (list matrix-aabb) #f))))))))]
+                             (pick-overflow-th-depot)
+                             (first-valid (map (lambda (c) (cons (second c) (third c))) ring-0t) #f (list matrix-aabb) grids-ok? #:egress terran-egress-corridors)
+                             (first-valid (map (lambda (c) (cons (second c) (third c))) ring-0t) #f (list matrix-aabb) grids-ok?))))))))]
       ;; 3. Bunkers at Main ramp (1-base `'main` or `= 1` CC) or Natural/3rd choke (`solve-terran-natural-wall` `'bunker` slot)
       [(eq? canon 'bunker)
        (define existing-bunkers (filter-ally-structures-by-syms ally-bldgs '(bunker)))
@@ -7530,11 +7610,7 @@
                                        (max 0 (min (sub1 w) (exact-floor tx0)))
                                        (max 0 (min (sub1 h) (exact-floor ty0)))
                                        #f)))
-  (define cref
-    (and (hash? map-grids)
-         (let ([cf (or (hash-ref map-grids 'creep-ref #f)
-                       (hash-ref map-grids 'creep-pred #f))])
-           (and (procedure? cf) (procedure-arity-includes? cf 2) cf)))) ; physics: 2-arg (x, y) creep grid accessor
+  (define cref (extract-simcity-creep-ref map-grids))
   (define need-power? (and (eq? r-norm 'Protoss) (sc2-structure-requires-pylon-power? canon)))
   (define need-creep? (and (eq? r-norm 'Zerg) (procedure? cref)))
   (define snap-fn (if (sc2-odd-footprint-structure? canon) snap-3x3-coord snap-2x2-coord))
@@ -7549,13 +7625,13 @@
       (cons (+ tx0 (* rad (cos ang)))
             (+ ty0 (* rad (sin ang))))))
   (define perim-cands
-    (for*/list ([rad (in-list '(7.0 8.5 10.0 11.5 6.5 5.5))] ; physics: 6.5..11.5t outer TownHall defense perimeter rings
+    (for*/list ([rad (in-list '(7.0 8.5 10.0 11.5 6.5 5.5 13.0))] ; physics: 5.5..13.0t outer TownHall perimeter rings
                 [da (in-list '(0.0 0.52 -0.52 1.05 -1.05 1.57 -1.57 2.09 -2.09 2.62 -2.62 3.14))]) ; physics: 30-deg fan
       (define ang (+ perim-ang0 da))
       (cons (+ tx0 (* rad (cos ang)))
             (+ ty0 (* rad (sin ang))))))
   (define outer-pylon-ring-cands
-    (if (eq? canon 'pylon)
+    (if (memq canon '(pylon supply-depot))
         (let* ([mang (atan (- mcy0 ty0) (- mcx0 tx0))]
                [front-pyl-covered?
                 (ormap (lambda (p)
@@ -7576,7 +7652,7 @@
                   (define ang (+ mang da))
                   (cons (+ tx0 (* rad (cos ang)))
                         (+ ty0 (* rad (sin ang)))))])
-          (if front-pyl-covered?
+          (if (or (eq? canon 'supply-depot) front-pyl-covered?)
               (append rear-pyls front-pyls)
               (append front-pyls rear-pyls)))
         '()))
@@ -7611,7 +7687,7 @@
                    raw-def))
       (append in-band fallback-band)))
   (define ordered-cands
-    (if (eq? canon 'pylon)
+    (if (memq canon '(pylon supply-depot))
         (append outer-pylon-ring-cands base-def-cands)
         base-def-cands))
   (define existing-pylons
@@ -7630,9 +7706,10 @@
                             (simcity-site-valid? canon sx sy phys-aabbs addon-aabbs res-aabbs exp-pads
                                                  grids-ok? w h pref bref href tgt-h
                                                  #:corridors corridors
-                                                 #:corridor-min-dist (if (eq? canon 'pylon) 2.0 1.6) ; physics: mining lane clearance
-                                                 #:min-bldg-gap (if (eq? canon 'pylon) 1.25 0.0) ; physics: static defense may abut
-                                                 #:require-terrain? req-terr?)))
+                                                 #:corridor-min-dist (if (memq canon '(pylon supply-depot)) 2.0 1.6) ; physics: mining lane clearance
+                                                 #:min-bldg-gap (if (memq canon '(pylon supply-depot)) 1.25 0.0) ; physics: static defense may abut
+                                                 #:require-terrain? req-terr?
+                                                 #:creep-ref cref)))
       (cons sx sy)))
   (or (and (eq? canon 'pylon) (pick-from ordered-cands th-h grids-ok? #t))
       (pick-from ordered-cands th-h grids-ok? #f)
@@ -7655,6 +7732,30 @@
                                             #:enemy-race [enemy-race 'Unknown]
                                             #:placement-dir [placement-dir 'auto]
                                             #:allow-choke-wall? [allow-choke-wall? #t])
+  (parameterize ([current-simcity-creep-ref (extract-simcity-creep-ref map-grids)])
+    (solve-pro-simcity-layout-placement-inner
+     bldg-sym race base-x base-y nat-x nat-y
+     #:enemy-x enemy-x #:enemy-y enemy-y #:ally-bldgs ally-bldgs
+     #:mineral-patches mineral-patches #:geysers geysers
+     #:reserved-sites reserved-sites #:reserved-aabbs reserved-aabbs
+     #:expansion-pads expansion-pads #:map-grids map-grids
+     #:frame frame #:enemy-race enemy-race
+     #:placement-dir placement-dir #:allow-choke-wall? allow-choke-wall?)))
+
+(define (solve-pro-simcity-layout-placement-inner bldg-sym race base-x base-y nat-x nat-y
+                                                  #:enemy-x [enemy-x SC2-DEFAULT-ENEMY-BASE-X]
+                                                  #:enemy-y [enemy-y SC2-DEFAULT-ENEMY-BASE-Y]
+                                                  #:ally-bldgs [ally-bldgs '()]
+                                                  #:mineral-patches [mineral-patches '()]
+                                                  #:geysers [geysers '()]
+                                                  #:reserved-sites [reserved-sites '()]
+                                                  #:reserved-aabbs [reserved-aabbs '()]
+                                                  #:expansion-pads [expansion-pads '()]
+                                                  #:map-grids [map-grids #f]
+                                                  #:frame [frame 0]
+                                                  #:enemy-race [enemy-race 'Unknown]
+                                                  #:placement-dir [placement-dir 'auto]
+                                                  #:allow-choke-wall? [allow-choke-wall? #t])
   (define canon (if (symbol? bldg-sym) (sc2-canonical-structure-sym bldg-sym) bldg-sym))
   (define r-norm (normalize-simcity-race race canon))
   (define in-bx-f (exact->inexact base-x))
@@ -7720,7 +7821,7 @@
                          ths))
   (define corridors (collect-mining-corridors bx-f by-f min-pts geyser-pts extra-ths))
   (define outer-static-or-power-sym?
-    (memq canon '(pylon photon-cannon shield-battery missile-turret bunker spine-crawler spore-crawler)))
+    (memq canon '(pylon supply-depot photon-cannon shield-battery missile-turret bunker spine-crawler spore-crawler)))
   (define target-outer-th
     (and outer-static-or-power-sym?
          (not (eq? placement-dir 'proxy))

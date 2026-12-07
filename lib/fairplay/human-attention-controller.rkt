@@ -142,19 +142,19 @@
      (warp-gate . 1518) (warpgate . 1518) (morph-warpgate . 1518) (morph-warp-gate . 1518)
      (gateway . 1520) (morph-gateway . 1520)
      (siege-mode . 388) (morph-siege-mode . 388)
-     (unsiege . 390) (unsiege-mode . 390) (morph-unsiege . 390)
+     (unsiege . 390) (unsiege-mode . 390) (morph-unsiege . 390) (unsiege-tank . 390)
      (hellbat . 1998) (morph-hellbat . 1998)
      (hellion . 1978) (morph-hellion . 1978)
      (viking-assault . 403) (morph-viking-assault . 403)
      (viking-fighter . 405) (morph-viking-fighter . 405)
      (liberator-ag . 2558) (morph-liberator-ag . 2558)
-     (liberator-aa . 2560) (morph-liberator-aa . 2560)
+     (liberator-aa . 2560) (morph-liberator-aa . 2560) (morph-liberator-aa-mode . 2560) (morph-liberatoraamode . 2560)
      (thor-high-impact . 2362) (morph-thor-high-impact . 2362)
      (thor-explosive . 2364) (morph-thor-explosive . 2364)
      (supply-depot-lower . 556) (morph-supply-depot-lower . 556)
      (supply-depot-raise . 558) (morph-supply-depot-raise . 558)
-     (warp-prism-phasing . 1528) (morph-warp-prism-phasing . 1528)
-     (warp-prism-transport . 1530) (morph-warp-prism-transport . 1530)
+     (warp-prism-phasing . 1528) (morph-warp-prism-phasing . 1528) (morph-warpprismphasing . 1528)
+     (warp-prism-transport . 1530) (morph-warp-prism-transport . 1530) (morph-warpprismtransport . 1530)
      (observer-mode . 3739) (morph-observer-mode . 3739)
      (observer-siege-mode . 3741) (morph-observer-siege-mode . 3741)
      (oversight-mode . 3743) (morph-oversight-mode . 3743)
@@ -163,8 +163,8 @@
      (widow-mine-burrow . 2095) (burrow-widow-mine . 2095)
      (lurker-burrow . 2108) (burrow-lurker . 2108)
      (unburrow . 3662) (burrow-up . 3662)
-     (widow-mine-unburrow . 2097) (unburrow-widow-mine . 2097)
-     (lurker-unburrow . 2110) (unburrow-lurker . 2110)
+     (widow-mine-unburrow . 2097) (unburrow-widow-mine . 2097) (burrow-up-widow-mine . 2097)
+     (lurker-unburrow . 2110) (unburrow-lurker . 2110) (burrow-up-lurker . 2110)
      (spine-crawler-uproot . 1725) (spore-crawler-uproot . 1727) (uproot . 3681)
      (spine-crawler-root . 1729) (spore-crawler-root . 1731) (root . 3680)
      (lift . 3679) (land . 3678))))
@@ -306,7 +306,8 @@
      (viper-consume . 2073) (consume . 2073) (viper-consume-structure . 2073)
      (contaminate . 1825) (caustic-spray . 2324)
      (calldown-mule . 171) (mule-drop . 171)
-     (supply-drop . 255) (heal . 386) (repair . 3685) (effect-repair . 3685)
+     (supply-drop . 255) (calldown-extra-supplies . 255) (extra-supplies . 255)
+     (heal . 386) (repair . 3685) (effect-repair . 3685)
      (load . 3668) (bunker-load . 407) (nydus-load . 1437) (nydus-worm-load . 2370)
      (steady-targeting . 2714) (snipe . 2714) (yamato-cannon . 401) (yamato . 401)
      (interference-matrix . 3747) (anti-armor-missile . 3753) (lock-on . 2350)
@@ -350,8 +351,13 @@
 ;; 2. Immutable Ability Locality Classifier (Enforced Across P0..P4)
 ;; =============================================================================
 
+;; NoTarget bound-CG tactical mode/unroot/phase/shade ability IDs routed via CG 1..3 hotkeys
+;; without triggering CG 4..8 macro structure bind glances.
+(define BOUND-CG-TACTICAL-HOTKEY-NONE-IDS
+  '(390 1528 1530 2097 2108 2110 2362 2560 2594 2596)) ; physics: Unsiege/PrismPhase/Unburrow/LurkerBurrow/ThorAP/ShadeCancel
+
 ;; Global hotkey NoTarget ability IDs: production, larva/bldg morphs, research,
-;; in-place addons, and cancel/stop/hold.
+;; in-place addons, bound-CG mode/unroot/phase hotkeys, and cancel/stop/hold.
 (define GLOBAL-HOTKEY-NONE-IDS
   (list->seteqv
    '(;; Stop / Hold / Cancel
@@ -365,9 +371,9 @@
      ;; Protoss Train & WarpGate/Gateway Morph + Interceptors
      110 916 917 919 920 921 922 946 948 950 954 955 976 977 978 979 994 1006
      1042 1518 1520
-     ;; Self-cast squad buffs, shade cancel, bound-CG Lurker burrow / ThorAP, & Sentry hallucinations
-     76 146 148 150 152 154 156 158 160 162 164 181 253 380 382 383 392 393
-     1692 2108 2114 2116 2328 2362 2375 2376 2389 2391 2393 2594 2596 3675 4109
+     ;; Self-cast squad buffs, shade cancel, bound-CG unroot/phase/burrow/ThorAP, & Sentry hallucinations
+     76 146 148 150 152 154 156 158 160 162 164 181 253 380 382 383 390 392 393
+     1528 1530 1692 2097 2108 2110 2114 2116 2328 2362 2375 2376 2389 2391 2393 2560 2594 2596 3675 4109
      ;; Research abilities (Zerg, Terran, Protoss + generic 3692..3710)
      44 46 48 49 216 217 263 265
      650 652 653 654 656 657 658
@@ -675,7 +681,7 @@
      (define prio
        (cond
          [(eq? (tactical-command-batch-squad-id batch) 'nova-ball) 0] ; governor-param: P0 active Nova steering claims tag first
-         [(memq kind '(cast-point cast-unit)) 1]
+         [(memq kind '(cast-point cast-unit batch-ability-no-target)) 1] ; governor-param: P1 mode/unroot/buff claims tag over P2 move
          [(eq? (tactical-command-batch-squad-id batch) 'home-defense) 1]
          [else 2]))
      (define tx (or (tactical-command-batch-target-x batch) 0.0))
@@ -732,7 +738,7 @@
        [(batch-ability-no-target)
         (define ab-id (resolve-symbol-ability-id 'ability asym))
         (and ab-id
-             (make-intent-cmd #:source (if (memv ab-id '(2108 2362 2594 2596)) 'tactical-squad src) ; physics: CG Lurker burrow/ThorAP/shade cancel hotkey
+             (make-intent-cmd #:source (if (memv ab-id BOUND-CG-TACTICAL-HOTKEY-NONE-IDS) 'tactical-squad src) ; physics: bound-CG mode/unroot/phase/shade hotkey
                               #:priority prio
                               #:squad-or-group-id (tactical-command-batch-squad-id batch)
                               #:unit-tags tags
@@ -861,8 +867,13 @@
   (define tel (build-telemetry-snapshot sched sb 0))
   (attention-controller profile sched sb 0 fb tel))
 
+(define STAGED-XFER-EXPIRE-LOOPS 672) ; governor-param: 672f (30.0s) cross-base staged worker transfer window
 (define STEP-RESULT-EMITTED-SIGS-HT (make-weak-hasheq))
 (define CTRL-LAST-EMITTED-SIGS-HT (make-weak-hasheq))
+(define CTRL-STAGED-XFER-WORKERS-HT (make-weak-hasheq))
+
+(define (ctrl-staged-xfer-ht ctrl)
+  (hash-ref! CTRL-STAGED-XFER-WORKERS-HT ctrl (lambda () (make-hasheqv))))
 
 (define (wire-cmds->emitted-cmd-sigs wire-cmds)
   (for*/hash ([cmd (in-list (if (list? wire-cmds) wire-cmds '()))]
@@ -898,6 +909,7 @@
   (define sched (attention-controller-cam-sched ctrl))
   (define sb (attention-controller-sel-batcher ctrl))
   (hash-remove! CTRL-LAST-EMITTED-SIGS-HT ctrl)
+  (hash-remove! CTRL-STAGED-XFER-WORKERS-HT ctrl)
   (reset-camera-scheduler! sched #:initial-x cam-x #:initial-y cam-y #:sync-wire-cam? sync-wire?)
   (reset-selection-batcher! sb)
   (set-attention-controller-offscreen-queued-count! ctrl 0) ; physics: 0 initial offscreen queue
@@ -905,8 +917,15 @@
   (set-attention-controller-last-telemetry! ctrl (build-telemetry-snapshot sched sb 0)) ; physics: 0 initial offscreen count
   (void))
 
-(define (attention-controller-feedback ctrl)
-  (attention-controller-last-feedback ctrl))
+(define (attention-controller-feedback ctrl [frame #f])
+  (define last-fb (attention-controller-last-feedback ctrl))
+  (if (and (exact-integer? frame)
+           (> frame (attention-feedback-frame last-fb)))
+      (build-feedback-snapshot (attention-controller-profile ctrl)
+                               (attention-controller-cam-sched ctrl)
+                               (attention-controller-sel-batcher ctrl)
+                               frame)
+      last-fb))
 
 (define (attention-controller-telemetry ctrl)
   (attention-controller-last-telemetry ctrl))
@@ -985,7 +1004,10 @@
         (define actor-e
           (and (pair? tags) (hash? ally-by-tag) (hash-ref ally-by-tag (car tags) #f)))
         (define-values (ax ay aok?) (fp-rec-xy actor-e))
-        (if aok?
+        (define is-unit-gather?
+          (and (eq? (intent-cmd-target-kind it) 'unit)
+               (memv (intent-cmd-ability-id it) '(166 295 298 1183 3666)))) ; physics: SC2 HARVEST_GATHER ability IDs
+        (if (and aok? (not is-unit-gather?))
             (values ax ay #t)
             (values fallback-x fallback-y #f))])]))
 
@@ -1226,7 +1248,7 @@
        (when (and (not (enemy-base-mineral-drill-exploit? fp it))
                   (eq? (effective-intent-locality it) 'global-hotkey)
                   (not (eq? (intent-cmd-source it) 'tactical-squad))
-                  (not (memv (intent-cmd-ability-id it) '(2108 2362 2594 2596)))) ; physics: CG Lurker/ThorAP/shade hotkey never forces camera jump
+                  (not (memv (intent-cmd-ability-id it) BOUND-CG-TACTICAL-HOTKEY-NONE-IDS))) ; physics: bound-CG mode/unroot/phase/shade hotkey never forces camera jump
          (define tags (intent-cmd-unit-tags it))
          (when (and (pair? tags)
                     (not (larva-at-cg4-fn tags)))
@@ -1368,6 +1390,94 @@
                          [unit-tags merged-tags])))))
   (sort coalesced < #:key intent-cmd-priority))
 
+(define (harvest-gather-intent? it)
+  (and (eq? (intent-cmd-target-kind it) 'unit)
+       (memv (intent-cmd-ability-id it) '(166 295 298 1183 3666)) ; physics: SC2 HARVEST_GATHER ability IDs
+       #t))
+
+(define (worker-already-walking-toward? e ax ay)
+  (define u (cond [(fp-entry? e) (fp-entry-unit e)] [(hash? e) e] [else #f]))
+  (and (hash? u)
+       (let* ([ords (hash-ref u 'orders '())]
+              [ord0 (and (pair? ords) (hash? (car ords)) (car ords))]
+              [top-ab (hash-ref u 'order-ability-id 0)] ; physics: 0 null ability sentinel
+              [ab (if (> top-ab 0) ; physics: positive SC2 ability-id
+                      top-ab
+                      (if ord0 (hash-ref ord0 'ability-id (hash-ref ord0 'ability_id 0)) 0))] ; physics: 0 null ability sentinel
+              [ox (or (hash-ref u 'order-target-x #f)
+                      (and ord0 (hash-ref ord0 'target-x (hash-ref ord0 'tx #f))))]
+              [oy (or (hash-ref u 'order-target-y #f)
+                      (and ord0 (hash-ref ord0 'target-y (hash-ref ord0 'ty #f))))])
+         (and (= ab 16) ; physics: SC2 AbilityId.MOVE = 16
+              (real? ox)
+              (real? oy)
+              (<= (fairplay-dist2d ox oy ax ay) 10.0))))) ; physics: <=10.0t walking destination match radius
+
+(define (resolve-per-base-econ-region fp ax ay raw-reg)
+  (cond
+    [(and (frame-perception? fp)
+          (list? (frame-perception-ally-ths fp))
+          (pair? (frame-perception-ally-ths fp)))
+     (define-values (best-idx best-d)
+       (for/fold ([bi #f] [bd +inf.0])
+                 ([e (in-list (frame-perception-ally-ths fp))]
+                  [idx (in-naturals 1)]) ; physics: 1-based TownHall index
+         (define-values (bx by ok?) (fp-rec-xy e))
+         (if ok?
+             (let ([d (fairplay-dist2d ax ay bx by)])
+               (if (< d bd) (values idx d) (values bi bd)))
+             (values bi bd))))
+     (if (and best-idx (<= best-d 18.0)) ; physics: <=18.0t base resource cluster radius
+         (string->symbol (format "base-~a" best-idx))
+         (if (eq? raw-reg 'default) 'base-1 raw-reg))]
+    [(eq? raw-reg 'default) 'base-1]
+    [else raw-reg]))
+
+(define (worker-staged-for-xfer? staged-ht t frame)
+  (define sf (and (hash? staged-ht) (hash-ref staged-ht t #f)))
+  (and (exact-integer? sf)
+       (>= frame sf)
+       (<= (- frame sf) STAGED-XFER-EXPIRE-LOOPS)))
+
+(define (resolve-harvest-camera-bid-xy fp fp-live-units? staged-ht frame it ax ay)
+  (cond
+    [(or (not fp-live-units?)
+         (not (harvest-gather-intent? it))
+         (intent-cmd-queue? it))
+     (values ax ay #t)]
+    [else
+     (define ally-bt (frame-perception-ally-by-tag fp))
+     (define co-mid-pt #f)
+     (define has-direct-coscreen? #f)
+     (define has-unpos-tag? #f)
+     (define has-ready-staged? #f)
+     (define far-unstaged-pts '())
+     (for ([t (in-list (intent-cmd-unit-tags it))])
+       (define e (hash-ref ally-bt t #f))
+       (cond
+         [(not e) (set! has-unpos-tag? #t)]
+         [else
+          (define-values (ux uy uok?) (fp-rec-xy e))
+          (cond
+            [(not uok?) (set! has-unpos-tag? #t)]
+            [(and (<= (abs (- ux ax)) 11.5) (<= (abs (- uy ay)) 7.5)) ; physics: <=11.5x7.5t co-screen around target inside 23x15 inset
+             (set! has-direct-coscreen? #t)]
+            [(and (<= (abs (- ux ax)) 22.0) (<= (abs (- uy ay)) 14.0)) ; physics: <=22.0x14.0t co-screen via midpoint viewport
+             (unless co-mid-pt
+               (set! co-mid-pt (cons (* 0.5 (+ ux ax)) (* 0.5 (+ uy ay)))))] ; physics: geometric midpoint between worker and patch
+            [(or (worker-staged-for-xfer? staged-ht t frame)
+                 (worker-already-walking-toward? e ax ay))
+             (set! has-ready-staged? #t)]
+            [else
+             (set! far-unstaged-pts (cons (cons ux uy) far-unstaged-pts))])]))
+     (cond
+       [(or has-direct-coscreen? has-unpos-tag? has-ready-staged?) (values ax ay #t)]
+       [co-mid-pt (values (car co-mid-pt) (cdr co-mid-pt) #t)]
+       [(pair? far-unstaged-pts)
+        (define pt0 (car (reverse far-unstaged-pts)))
+        (values (car pt0) (cdr pt0) #t)]
+       [else (values 0.0 0.0 #f)])]))
+
 ;; Executes one 4-frame step of the Layer 4.5 Fair-Play & Attention Controller.
 (define (step-human-attention-controller!
          ctrl fp frame intents [explicit-cam-bids '()]
@@ -1411,14 +1521,23 @@
                                      (<= (fairplay-dist2d lx ly hx hy) 7.5))))))))))) ; physics: SC2 Hatchery larva spawn ring radius
 
   ;; 2. Synthesize camera bids from viewport-requiring intents + unbound structures/producers + base tour
+  (define staged-xfer-ht (ctrl-staged-xfer-ht ctrl))
+  (for ([k (in-list (hash-keys staged-xfer-ht))])
+    (define sf (hash-ref staged-xfer-ht k -1000)) ; governor-param: -1000 unseen sentinel
+    (when (or (< frame sf) (> (- frame sf) STAGED-XFER-EXPIRE-LOOPS))
+      (hash-remove! staged-xfer-ht k)))
   (define intent-bids
     (for/fold ([acc '()]) ([it (in-list intents)])
       (define loc (effective-intent-locality it))
       (cond
         [(enemy-base-mineral-drill-exploit? fp it) acc]
         [(eq? loc 'viewport-screen)
-         (define-values (ax ay has-xy?)
+         (define-values (ax0 ay0 has-xy0?)
            (resolve-intent-viewport-anchor fp it cam-x0 cam-y0))
+         (define-values (ax ay has-xy?)
+           (if has-xy0?
+               (resolve-harvest-camera-bid-xy fp fp-live-units? staged-xfer-ht frame it ax0 ay0)
+               (values ax0 ay0 #f)))
          (if has-xy?
              (let* ([prio (intent-cmd-priority it)]
                     [raw-reg (intent-cmd-squad-or-group-id it)]
@@ -1430,7 +1549,7 @@
                          (memq raw-reg '(strategic-recall orbital-scan enemy-scan)))]
                     [is-per-base-macro-ab?
                      (and (not is-remote-th-cast?)
-                          (or (memv ab-id '(171 251 3690 3755 4126)) ; physics: MULE 171, Inject 251, RallyWorkers 3690, Chrono 3755, EnergyRecharge 4126
+                          (or (memv ab-id '(171 251 255 3690 3755 4126)) ; physics: MULE 171, Inject 251, SupplyDrop 255, RallyWorkers 3690, Chrono 3755, EnergyRecharge 4126
                               (eq? src 'macro-rally)
                               (and (eq? src 'macro-ability)
                                    (or (memq raw-reg '(default base-macro))
@@ -1455,12 +1574,14 @@
                                 (if (eq? raw-reg 'base-build-gas) 'base-build-gas 'base-build))]
                            [is-per-base-macro-ab?
                             (resolve-per-base-macro-region fp ax ay raw-reg)]
-                           [(and (eq? raw-reg 'default)
-                                 (eq? src 'macro-sat))
-                            'base-1]
+                           [(and (eq? src 'macro-sat)
+                                 (or (eq? raw-reg 'default)
+                                     (not (and (= ax ax0) (= ay ay0)))))
+                            (resolve-per-base-econ-region fp ax ay raw-reg)]
                            [else raw-reg])]
                     [bid-sal
-                     (if (and is-per-base-macro-ab? (<= prio 1)) ; governor-param: P0/P1 macro ability priority
+                     (if (and (or is-per-base-macro-ab? (eq? src 'macro-sat))
+                              (<= prio 1)) ; governor-param: P0/P1 macro ability & urgent base-evac priority
                          (max PER-BASE-MACRO-ABILITY-SALIENCE (priority->camera-salience prio))
                          (priority->camera-salience prio))]
                     [bid-dwell
@@ -1529,10 +1650,24 @@
   (define tour-bids
     (synthesize-base-tour-bids sched (extract-owned-base-tour-targets fp) frame routine-dwell))
 
+  (define last-th-dying?
+    (and (frame-perception? fp)
+         (list? (frame-perception-ally-ths fp))
+         (= (length (frame-perception-ally-ths fp)) 1) ; physics: single surviving TownHall
+         (or (fp-enemy-near-th-14? fp)
+             (let* ([th0 (car (frame-perception-ally-ths fp))]
+                    [u0 (if (fp-entry? th0) (fp-entry-unit th0) th0)]
+                    [hp0 (and (hash? u0) (or (hash-ref u0 'hp #f) (hash-ref u0 'health #f)))]
+                    [mhp0 (and (hash? u0) (or (hash-ref u0 'max-hp #f) (hash-ref u0 'hp-max #f) (hash-ref u0 'health-max #f)))])
+               (and (real? hp0) (real? mhp0) (> hp0 0.0) (> mhp0 0.0)
+                    (< hp0 (* 0.65 mhp0)) ; physics: <65% HP critically damaged sole surviving TownHall
+                    (fp-enemy-near-th-26? fp))))))
+
   ;; 3. Advance camera scheduler (at most 1 camera move; >= 12t jump resets 4f fixation!)
   (define wire-cam
     (step-camera-scheduler! sched prof frame
-                            (append normalized-explicit-bids intent-bids unbound-sync-bids tour-bids)))
+                            (append normalized-explicit-bids intent-bids unbound-sync-bids tour-bids)
+                            #:last-townhall-dying? last-th-dying?))
 
   ;; 4. Re-read post-camera state (if a >= 12t jump just fired, fix-now? is #f for 4 loops!).
   ;;    When `wire-cam` is non-#f (including < 12t smooth local edge-pans), SC2_x64 stamps
@@ -1670,11 +1805,13 @@
                 has-xy?
                 (in-fairplay-viewport? eff-cam-x eff-cam-y ax ay)))
          (define remote-th-cast?
-           (and (memv (intent-cmd-ability-id it) '(399 3755 3757 4126)) ; physics: Scan 399, Chrono 3755, MassRecall 3757, EnergyRecharge 4126
+           (and (memv (intent-cmd-ability-id it) '(171 255 399 3755 3757 4126)) ; physics: MULE 171, SupplyDrop 255, Scan 399, Chrono 3755, MassRecall 3757, EnergyRecharge 4126
                 #t))
+         (define is-gather-it? (harvest-gather-intent? it))
          (define actor-sel-check?
            (or remote-th-cast?
-               (eq? (intent-cmd-target-kind it) 'none))) ; physics: NoTarget abilities require actor in CG 0..9 or fixated viewport
+               is-gather-it?
+               (eq? (intent-cmd-target-kind it) 'none))) ; physics: remote TH casts, gather, and NoTarget abilities require bound CG or on-screen actor
          (define-values (vp-tags vp-actor-withheld)
            (if (and in-vp? actor-sel-check? fp-live-units?)
                (partition
@@ -1682,12 +1819,44 @@
                   (and (not (fp-phantom-in-transit-tag? t))
                        (or (set-member? post-bound-tags-set t)
                            (let ([e (hash-ref post-ally-bt t #f)])
-                             (and e
-                                  (let-values ([(ux uy uok?) (fp-rec-xy e)])
-                                    (and uok? (in-fairplay-viewport? eff-cam-x eff-cam-y ux uy 23.0 15.0)))))))) ; physics: 0.5t quantization-safe 24x16 inset
+                             (if (not e)
+                                 is-gather-it?
+                                 (let-values ([(ux uy uok?) (fp-rec-xy e)])
+                                   (if (not uok?)
+                                       is-gather-it?
+                                       (or (in-fairplay-viewport? eff-cam-x eff-cam-y ux uy 23.0 15.0) ; physics: 0.5t quantization-safe 24x16 inset
+                                           (and is-gather-it?
+                                                (or (worker-staged-for-xfer? staged-xfer-ht t frame)
+                                                    (worker-already-walking-toward? e ax ay)))))))))))
                 (intent-cmd-unit-tags it))
                (values (filter (lambda (t) (not (fp-phantom-in-transit-tag? t))) (intent-cmd-unit-tags it)) '())))
+         (define stage-xfer-tags
+           (if (and (not in-vp?)
+                    is-gather-it?
+                    fp-live-units?
+                    fix-now?
+                    has-xy?
+                    (> frame 0) ; physics: >0 loop guard against frame-0 worker splits
+                    (eq? (intent-cmd-source it) 'macro-sat)
+                    (not (intent-cmd-queue? it)))
+               (filter
+                (lambda (t)
+                  (and (not (fp-phantom-in-transit-tag? t))
+                       (not (worker-staged-for-xfer? staged-xfer-ht t frame))
+                       (let ([e (hash-ref post-ally-bt t #f)])
+                         (and e
+                              (let-values ([(ux uy uok?) (fp-rec-xy e)])
+                                (and uok?
+                                     (in-fairplay-viewport? eff-cam-x eff-cam-y ux uy 23.0 15.0) ; physics: 23x15 on-screen source worker inset
+                                     (or (> (abs (- ux ax)) 22.0) (> (abs (- uy ay)) 14.0)) ; physics: cross-screen transfer span
+                                     (not (worker-already-walking-toward? e ax ay))))))))
+                (intent-cmd-unit-tags it))
+               '()))
          (cond
+           [(pair? stage-xfer-tags)
+            (set! offscreen-withheld (add1 offscreen-withheld))
+            (for ([st (in-list stage-xfer-tags)])
+              (hash-set! staged-xfer-ht st frame))]
            [(not in-vp?)
             ;; NEVER execute off-screen or before 4-frame visual fixation completes!
             (set! offscreen-withheld (add1 offscreen-withheld))]
@@ -1698,10 +1867,14 @@
                  (not (intent-cmd-queue? it)))
             ;; Stage unqueued on-screen saturation intents per base so same-base batches coalesce
             ;; BEFORE checking >= 48-loop `selection-batcher-base-sat-ready?`!
-            (define grp (intent-cmd-squad-or-group-id it))
+            (when (pair? vp-actor-withheld)
+              (set! offscreen-withheld (add1 offscreen-withheld)))
+            (define it-vp
+              (if (null? vp-actor-withheld) it (struct-copy intent-cmd it [unit-tags vp-tags])))
+            (define grp (intent-cmd-squad-or-group-id it-vp))
             (unless (hash-has-key? onscreen-sat-by-base grp)
               (set! onscreen-sat-base-order-rev (cons grp onscreen-sat-base-order-rev)))
-            (hash-update! onscreen-sat-by-base grp (lambda (prev) (cons it prev)) '())]
+            (hash-update! onscreen-sat-by-base grp (lambda (prev) (cons it-vp prev)) '())]
            [else
             (when (pair? vp-actor-withheld)
               (set! offscreen-withheld (add1 offscreen-withheld)))
@@ -1730,6 +1903,11 @@
   (define wire-cmds
     (step-selection-batcher! sb prof fp frame (reverse locality-admitted)))
   (define emitted-sigs (wire-cmds->emitted-cmd-sigs wire-cmds))
+  (for ([cmd (in-list wire-cmds)]
+        #:when (and (fairplay-unit-cmd? cmd)
+                    (memv (fairplay-unit-cmd-ability-id cmd) '(166 295 298 1183 3666)))) ; physics: SC2 HARVEST_GATHER ability IDs
+    (for ([utag (in-list (fairplay-unit-cmd-unit-tags cmd))])
+      (hash-remove! staged-xfer-ht utag)))
 
   ;; 6b. Mark `base-sat` 48f cadence used ONLY for bases whose coalesced saturation
   ;;     batch actually emitted >= 1 wire unit command!

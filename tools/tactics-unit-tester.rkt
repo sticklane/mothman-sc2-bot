@@ -526,7 +526,7 @@
 ;; Audits single-tick human fair-play invariants on `fairplay-step-result`:
 ;;   1. Zero duplicate non-queued unit tags across `sc2-raw-unit-command`s in a single tick.
 ;;   2. Zero off-screen `'viewport-screen` point or unit-targeted commands.
-(define (audit-single-step-fairplay-violations fp-res wire-cmds obs)
+(define (audit-single-step-fairplay-violations fp-res wire-cmds obs #:pre-cam-xy [pre-cam-xy #f])
   (define violations 0)
   (define seen-tags (make-hasheqv))
   (for ([c (in-list wire-cmds)] #:when (sc2-raw-unit-command? c))
@@ -539,10 +539,16 @@
             (hash-set! seen-tags t #t)))))
   (when (fairplay-step-result? fp-res)
     (define fb (fairplay-step-result-feedback fp-res))
+    (define cam-act (fairplay-step-result-wire-camera-action fp-res))
     (define cx (attention-feedback-cam-x fb))
     (define cy (attention-feedback-cam-y fb))
     (define vw (attention-feedback-viewport-w fb))
     (define vh (attention-feedback-viewport-h fb))
+    (define (in-step-viewport? x y)
+      (or (in-fairplay-viewport? cx cy x y (+ vw 1.0) (+ vh 1.0))
+          (and cam-act
+               pre-cam-xy
+               (in-fairplay-viewport? (car pre-cam-xy) (cdr pre-cam-xy) x y (+ vw 1.0) (+ vh 1.0)))))
     (define unit-xy-by-tag (make-hasheqv))
     (for ([u (in-list (sc2-observation-units obs))])
       (define p (sc2-unit-pos u))
@@ -555,14 +561,12 @@
       (when (eq? loc 'viewport-screen)
         (cond
           [(eq? tk 'point)
-           (unless (in-fairplay-viewport? cx cy
-                                          (fairplay-unit-cmd-target-x uc)
-                                          (fairplay-unit-cmd-target-y uc)
-                                          (+ vw 1.0) (+ vh 1.0))
+           (unless (in-step-viewport? (fairplay-unit-cmd-target-x uc)
+                                      (fairplay-unit-cmd-target-y uc))
              (set! violations (add1 violations)))]
           [(eq? tk 'unit)
            (define txy (hash-ref unit-xy-by-tag (fairplay-unit-cmd-target-unit-tag uc) #f))
-           (when (and txy (not (in-fairplay-viewport? cx cy (car txy) (cdr txy) (+ vw 1.0) (+ vh 1.0))))
+           (when (and txy (not (in-step-viewport? (car txy) (cdr txy))))
              (set! violations (add1 violations)))]
           [else (void)]))))
   violations)
@@ -576,6 +580,12 @@
   (define obs-hash
     (for/fold ([h base-hash]) ([(k v) (in-hash obs-overlay)])
       (hash-set h k v)))
+  (define pre-cam-xy
+    (let ([c0 (rt-attention-controller rt)])
+      (and c0
+           (let ([fb0 (attention-controller-feedback c0)])
+             (cons (attention-feedback-cam-x fb0)
+                   (attention-feedback-cam-y fb0))))))
   (define step-res (step-live-bot-runtime! rt obs-hash))
   (define bot-actions (hash-ref step-res 'actions '()))
   (define fp-res (hash-ref step-res 'fairplay-step-result #f))
@@ -588,7 +598,8 @@
          (+ (if (fairplay-step-result-wire-camera-action fp-res) 1 0)
             (length (fairplay-step-result-wire-unit-commands fp-res))))
        (define typed-rejs (max 0 (- expected-cnt (length typed-wcmds))))
-       (define fp-viols (audit-single-step-fairplay-violations fp-res raw-wcmds obs))
+       (define fp-viols
+         (audit-single-step-fairplay-violations fp-res raw-wcmds obs #:pre-cam-xy pre-cam-xy))
        (values raw-wcmds (+ typed-rejs fp-viols))]
       [else
        (reset-typed-command-gate-stats!)

@@ -34,4 +34,8 @@
   (#:at (all-steps-started?)
    #:comp ([zealot 0.35] [immortal 0.25] [archon 0.25] [stalker 0.15])
    #:tech-chain (twilight-council robotics-facility forge templar-archive)
-   #:upgrades (charge protoss-ground-weapons-1 psi-storm protoss-ground-armor-1)))
+   #:upgrades (charge blink
+               protoss-ground-weapons-1 protoss-ground-armor-1
+               psi-storm
+               protoss-ground-weapons-2 protoss-ground-armor-2
+               protoss-ground-weapons-3 protoss-ground-armor-3)))

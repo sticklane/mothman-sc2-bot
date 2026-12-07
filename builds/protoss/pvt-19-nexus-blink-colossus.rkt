@@ -41,6 +41,10 @@
   #:handoff
   (#:at (all-steps-started?)
    #:comp ([stalker 0.30] [zealot 0.30] [colossus 0.20] [immortal 0.10] [archon 0.10])
-   #:tech-chain (templar-archive)
-   #:upgrades (extended-thermal-lance charge protoss-ground-weapons-1
-               protoss-ground-armor-1 psi-storm protoss-ground-weapons-2)))
+   #:tech-chain (twilight-council robotics-facility forge robotics-bay templar-archive)
+   #:upgrades (extended-thermal-lance charge
+               protoss-ground-weapons-1 protoss-ground-armor-1
+               psi-storm
+               protoss-ground-weapons-2 protoss-ground-armor-2
+               protoss-ground-weapons-3 protoss-ground-armor-3
+               protoss-shields-1 protoss-shields-2 protoss-shields-3)))

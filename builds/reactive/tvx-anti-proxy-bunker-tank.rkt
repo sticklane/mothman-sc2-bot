@@ -44,5 +44,11 @@
   #:handoff
   (#:at (all-steps-started?)
    #:comp ([marine 0.45] [siege-tank 0.25] [viking-fighter 0.15] [medivac 0.15])
-   #:tech-chain (barracks-reactor barracks-techlab engineering-bay armory)
-   #:upgrades (stimpack combat-shield terran-infantry-weapons-1 terran-infantry-armor-1 terran-infantry-weapons-2)))
+   #:tech-chain (factory factory-techlab starport barracks-techlab barracks-reactor engineering-bay armory)
+   #:upgrades (stimpack combat-shield
+               terran-infantry-weapons-1 terran-infantry-armor-1
+               terran-infantry-weapons-2 terran-infantry-armor-2
+               terran-vehicle-weapons-1 terran-vehicle-and-ship-plating-1
+               terran-infantry-weapons-3 terran-infantry-armor-3
+               terran-vehicle-weapons-2 terran-vehicle-and-ship-plating-2
+               terran-vehicle-weapons-3 terran-vehicle-and-ship-plating-3)))

@@ -30,7 +30,11 @@
   (#:chrono-targets (charge warp-gate-research warp-prism)
    #:recall-reserve-under-attack? #f)
 
-  #:branches ()
+  #:branches
+  ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
+   [(enemy-early-pool?)  -> PvZ-ANTI-EARLY-POOL]
+   [(and (time>= 135.0) (not (natural-safe?))) ; pro-data: >= 2:15 home breach shifts to defend-rush
+    -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff
   (#:at (all-steps-started?)
@@ -38,7 +42,7 @@
    #:release-at 405.0
    #:max-bases 2
    #:comp ([zealot 0.70] [stalker 0.15] [adept 0.10] [warp-prism 0.05])
-   #:tech-chain (templar-archive)
+   #:tech-chain (twilight-council robotics-facility forge templar-archive)
    #:upgrades ())
 
   #:cheese

@@ -303,7 +303,8 @@
         0))
   (define eff-pend-sup (+ prov-pend-sup completing-th-sup))
   (define hard-blocked?
-    (and (<= (- sup-cap sup-used) 0) (= eff-pend-sup 0) (< sup-cap SC2-MAX-SUPPLY)))
+    (and (>= sup-used (+ sup-cap eff-pend-sup))
+         (< (+ sup-cap eff-pend-sup) SC2-MAX-SUPPLY)))
   (define in-prog-providers
     (max bldg-pend-providers (quotient prov-pend-sup SC2-SUPPLY-PER-PROVIDER)))
   (define repower-xy
@@ -340,12 +341,25 @@
      (define near-cap-urgent?
        (and (>= sup-cap MACRO-WAVE-LEAD-MIN-CAP)
             (<= live-free-sup 2))) ; physics: <= 2 live free supply requires immediate unblock slot
-     (define max-concurrent
+     (define post-loss-parallel-recovery?
+       (and (<= live-free-sup 0) ; physics: live supply block (e.g. 46/39 post-Depot loss)
+            (<= s-eff-free SC2-CRITICAL-LOW-SUPPLY)
+            (>= (resource-ledger-avail-min ledger)
+                (if (= in-prog-providers 0) 200 100)))) ; physics: 200M funds 2 parallel Depots; 100M funds 2nd Depot alongside 1 WIP
+     (define base-max-concurrent
        (+ (cond
             [(>= sup-cap MACRO-CONCURRENT-CAP-MID) 3]
             [(or (>= sup-cap MACRO-CONCURRENT-CAP-EARLY) wave-deficit-conc?) 2]
             [else 1])
           (if (or hard-blocked? near-cap-urgent? repower-xy) 1 0)))
+     (define max-concurrent
+       (cond
+         [(and hard-blocked?
+               (>= (resource-ledger-avail-min ledger) 200)) ; physics: >= 200M while sup-used >= sup-cap + eff-pend-sup unlocks parallel recovery
+          (max 2 base-max-concurrent (min 3 (add1 in-prog-providers)))]
+         [post-loss-parallel-recovery?
+          (max 2 base-max-concurrent)]
+         [else base-max-concurrent]))
      (define allowed-new (max 0 (- max-concurrent in-prog-providers)))
      (define n-to-schedule (min raw-need allowed-new))
 

@@ -38,6 +38,10 @@
 
   #:handoff
   (#:at (all-steps-started?)
-   #:comp ([stalker 0.30] [immortal 0.25] [archon 0.20] [zealot 0.15] [disruptor 0.10])
-   #:tech-chain (forge robotics-bay templar-archive)
-   #:upgrades (blink protoss-ground-weapons-1 charge protoss-ground-weapons-2 extended-thermal-lance)))
+   #:comp ([stalker 0.45] [immortal 0.25] [zealot 0.20] [archon 0.10])
+   #:tech-chain (robotics-facility twilight-council forge templar-archive)
+   #:upgrades (blink charge
+               protoss-ground-weapons-1 protoss-ground-armor-1
+               protoss-ground-weapons-2 protoss-ground-armor-2
+               protoss-ground-weapons-3 protoss-ground-armor-3
+               protoss-shields-1 protoss-shields-2 protoss-shields-3)))

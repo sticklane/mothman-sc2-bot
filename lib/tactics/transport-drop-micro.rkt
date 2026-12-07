@@ -2982,10 +2982,10 @@
 (define DROP-LOADED-FOCUS-FIRE-BONUS 50.0)
 
 (: COUNTER-DROP-DEFENSE-POWER-MULT Float)
-(define COUNTER-DROP-DEFENSE-POWER-MULT 1.25)
+(define COUNTER-DROP-DEFENSE-POWER-MULT 1.35) ; governor-param: 1.35x invading threat proportional defense multiplier
 
 (: COUNTER-DROP-MAX-ARMY-PULL-FRACTION Float)
-(define COUNTER-DROP-MAX-ARMY-PULL-FRACTION 0.35)
+(define COUNTER-DROP-MAX-ARMY-PULL-FRACTION 0.35) ; governor-param: <=35% total combat power max peel fraction
 
 ;; Single unit defense assignment against an incoming or unloaded enemy drop.
 (struct counter-drop-order
@@ -3354,7 +3354,7 @@
   (: near-our-base? (-> Float Float Boolean))
   (define (near-our-base? ux uy)
     (for/or : Boolean ([b (in-list bases)])
-      (<= (dist-2d ux uy (car b) (cdr b)) 20.0)))
+      (<= (dist-2d ux uy (car b) (cdr b)) 38.0))) ; physics: 38.0t own-base defense perimeter
   (define enemy-drop-transports
     (for/list : (Listof Any) ([e (in-list enemy-units)]
                               #:when (and (u-alive? e)
@@ -3412,23 +3412,38 @@
      (define primary-tag (u-tag primary-threat))
      (define ptx (u-x primary-threat))
      (define pty (u-y primary-threat))
-     ;; Prefer nearest local/base defenders first so distant front-line main army stays put
+     (define any-flying-inv? : Boolean
+       (or (pair? enemy-drop-transports)
+           (for/or : Boolean ([r (in-list unloaded-raiders)]) (u-flying? r))))
+     (define flying-only-inv? : Boolean
+       (and any-flying-inv?
+            (for/and : Boolean ([r (in-list unloaded-raiders)]) (u-flying? r))))
+     (define hard-cap-pwr : Float (* cap-frac total-army-power))
+     (define min-fp8-cnt : Integer (if (>= (length friendly-combat) 8) 4 1)) ; pro-data: >=4 FP8 defender cohort when live-combat>=8
+     ;; Prefer nearest local/base defenders first (+ AA priority when invader flies) so distant front-line main army stays put
      (: defender-cost (-> Any Float))
      (define (defender-cost a)
        (+ (dist-2d (u-x a) (u-y a) ptx pty)
-          (if (anti-air-defender-sym? (exact-unit-type a)) -6.0 0.0)
-          (if (near-our-base? (u-x a) (u-y a)) -12.0 18.0)))
+          (if (anti-air-defender-sym? (exact-unit-type a)) (if any-flying-inv? -24.0 -6.0) 0.0) ; governor-param: AA priority bias
+          (if (near-our-base? (u-x a) (u-y a)) -12.0 18.0))) ; governor-param: home-proximity bias
+     (define elig-defenders
+       (if flying-only-inv?
+           (filter (lambda ([a : Any]) (anti-air-defender-sym? (exact-unit-type a))) friendly-combat)
+           friendly-combat))
      (define sorted-defenders
-       (sort friendly-combat
+       (sort elig-defenders
              (lambda ([a : Any] [b : Any]) (< (defender-cost a) (defender-cost b)))))
      (define-values (rev-orders assigned-power)
        (for/fold ([orders : (Listof counter-drop-order) '()]
                   [acc-pwr : Float 0.0])
                  ([a (in-list sorted-defenders)])
          (define a-pwr (drop-unit-combat-power a))
-         (if (or (>= acc-pwr max-pull-power)
+         (define need-fp8? (< (length orders) min-fp8-cnt))
+         (if (or (and (>= acc-pwr max-pull-power) (not need-fp8?))
+                 (> (+ acc-pwr a-pwr) hard-cap-pwr)
                  (and (pair? orders)
-                      (> (+ acc-pwr a-pwr) (* 1.05 max-pull-power))))
+                      (not need-fp8?)
+                      (> (+ acc-pwr a-pwr) (* 1.05 max-pull-power)))) ; governor-param: 1.05x power tolerance
              (values orders acc-pwr)
              (let* ([atag (u-tag a)]
                     [at (exact-unit-type a)]

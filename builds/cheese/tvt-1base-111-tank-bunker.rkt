@@ -27,7 +27,11 @@
   #:energy
   (#:mule-policy save-for-push #:scan-reserve-sec 220.0)
 
-  #:branches ()
+  #:branches
+  ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
+   [(enemy-cannon-rush?) -> (abort-to-handoff #:posture defend-rush)]
+   [(and (time>= 135.0) (not (natural-safe?))) ; pro-data: >= 2:15 home breach shifts to defend-rush
+    -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff
   (#:at (all-steps-started?)
@@ -35,7 +39,7 @@
    #:release-at 390.0
    #:max-bases 1
    #:comp ([siege-tank 0.35] [marine 0.35] [viking-fighter 0.20] [medivac 0.10])
-   #:tech-chain ()
+   #:tech-chain (factory factory-techlab starport engineering-bay)
    #:upgrades ())
 
   #:cheese

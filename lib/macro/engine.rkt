@@ -26,6 +26,7 @@
          "supply-governor.rkt"
          (only-in "bo-executor.rkt"
                   fp-home-threat-values
+                  fp-inner-home-threat-values
                   playbook-owns-pre16-supply?
                   build-bo-eval-world-and-scouts
                   run-bo-executor!
@@ -211,6 +212,7 @@
                 (frame-perception-ally-detectors fp))))
      (define hold-scan-hint?
        (and hints (eq? (bo-energy-hints-mule-policy hints) 'hold-one-scan-on-cloak-risk)))
+     (define cloak-known-ab? (or (>= cloak-risk 0.45) hold-scan-hint?)) ; governor-param: >= 0.45 cloak risk holds Scan energy
      (define mule-pol
        (evaluate-terran-mule-policy
         #:latch latch
@@ -223,20 +225,50 @@
                           (macro-step-input-gas-harvesters input))
         #:known-enemy-race (macro-step-input-enemy-race input)
         #:under-pressure? under-pressure?
-        #:cloak-threat-known? (or (>= cloak-risk 0.45) hold-scan-hint?)
+        #:cloak-threat-known? cloak-known-ab?
         #:owm-tech-entropy entropy
         #:perception fp))
+     (define depot-infos
+       (extract-terran-supply-drop-depots fp))
+     (define depot-nearly-done?
+       (terran-depot-nearly-done? input fp))
+     (define-values (_hv34-ab _hv18-ab _hs34-ab inner-ht-ab?)
+       (fp-inner-home-threat-values fp (macro-step-input-anchors-xy input)))
+     (define sdrop-dec
+       (evaluate-terran-supply-drop-policy
+        #:loop frame
+        #:supply-used (macro-step-input-supply-used input)
+        #:supply-cap (macro-step-input-supply-cap input)
+        #:ready-ocs ready-ocs
+        #:depots depot-infos
+        #:under-pressure? (or under-pressure? inner-ht-ab?)
+        #:cloak-seen? cloak-known-ab?
+        #:depot-nearly-done? depot-nearly-done?
+        #:mule-policy mule-pol))
+     (define sdrop-oc-tag
+       (and (terran-supply-drop-decision? sdrop-dec)
+            (terran-supply-drop-decision-oc-tag sdrop-dec)))
      (define allowed-mule-ocs
        (for/list ([oc (in-list ready-ocs)]
-                  #:when (terran-oc-mule-allowed? mule-pol
-                                                  (macro-oc-info-tag oc)
-                                                  (macro-oc-info-energy oc)))
+                  #:when (and (terran-oc-mule-allowed? mule-pol
+                                                       (macro-oc-info-tag oc)
+                                                       (macro-oc-info-energy oc))
+                              (or (not sdrop-oc-tag)
+                                  (not (= (macro-oc-info-tag oc) sdrop-oc-tag))
+                                  (>= (exact->inexact (macro-oc-info-energy oc)) 100.0)))) ; physics: >= 100.0e funds 50e Supply Drop + 50e MULE
          (macro-oc-info-tag oc)))
      (define-values (fog-splash-xy en-tech-x en-tech-y)
        (resolve-terran-fog-splash-and-tech-xy input owm fp frame posture))
+     (define anchors-ab (macro-step-input-anchors-xy input))
+     (define runtime-scan-loop
+       (and (hash? anchors-ab)
+            (real? (hash-ref anchors-ab 'last-proactive-scan-loop #f))
+            (inexact->exact (round (hash-ref anchors-ab 'last-proactive-scan-loop -9999))))) ; physics: wire-confirmed scan loop from runtime
      (define prev-scan-loop
-       (let ([pl (hash-ref engine-proactive-scan-loop-table latch -9999)])
-         (if (> pl frame) -9999 pl)))
+       (if runtime-scan-loop
+           (if (> runtime-scan-loop frame) -9999 runtime-scan-loop)
+           (let ([pl (hash-ref engine-proactive-scan-loop-table latch -9999)])
+             (if (> pl frame) -9999 pl))))
      (define scan-dec
        (evaluate-terran-proactive-scan-policy
         #:loop frame
@@ -251,11 +283,13 @@
         #:fog-splash-threat-xy fog-splash-xy
         #:last-proactive-scan-loop prev-scan-loop
         #:perception fp))
-     (when (terran-scanner-sweep-decision-oc-tag scan-dec)
+     (when (and (not runtime-scan-loop)
+                (terran-scanner-sweep-decision-oc-tag scan-dec))
        (hash-set! engine-proactive-scan-loop-table latch frame))
      (hasheq 'race 'Terran
              'mule-policy mule-pol
              'allowed-mule-oc-tags allowed-mule-ocs
+             'supply-drop sdrop-dec
              'proactive-scan scan-dec)]
 
     [(eq? race 'Protoss)
@@ -513,7 +547,7 @@
     (max (owm-signals-enemy-air-share sig) vis-air-share))
 
   (define-values (home-val-34 _home-val-18 _home-sup-34 real-home-threat?)
-    (fp-home-threat-values fp))
+    (fp-inner-home-threat-values fp (macro-step-input-anchors-xy input)))
   (define imm-enemy-sup
     (exact->inexact
      (max (owm-control-signals-imminent-reachable-supply sig)
@@ -578,9 +612,9 @@
 
   ;; 0. Initialize orthogonal per-step resource & disjoint producer-slot ledger
   (define ledger
-    (make-resource-ledger input #:rich-geysers rich-geysers))
+    (make-resource-ledger input #:rich-geysers rich-geysers #:state-key st))
   (define-values (home-val-34 home-val-18 home-sup-34 real-home-threat?)
-    (fp-home-threat-values fp))
+    (fp-inner-home-threat-values fp (macro-step-input-anchors-xy input)))
   (define workers-now
     (+ (macro-step-input-mineral-harvesters input)
        (macro-step-input-gas-harvesters input)))
@@ -607,8 +641,8 @@
   ;; AND `army_parity < 0.85`! Outer `26t` siege/air pokes on `>= 3` bases keep T1-core escrow intact.
   (define inner-th-breach?
     (and (frame-perception? fp)
-         (or (fp-enemy-near-th-14? fp)
-             (>= home-val-18 150.0)))) ; governor-param: >= 150 inner-18t enemy army value marks real TH breach
+         (or (and (<= r-bases-eng 3) (fp-enemy-near-th-14? fp)) ; pro-data: <= 3 bases allows 14t TH perimeter check
+             (>= home-val-18 150.0)))) ; governor-param: >= 150 inner-18t enemy army value at inner <=38t home bases marks real TH breach
   (set-ledger-crisis-preempt?!
    ledger
    (and real-home-threat?
@@ -783,7 +817,8 @@
               (>= (resource-ledger-avail-min ledger) (+ post-cc-core-hm 150))) ; physics: 150M Gate/Rax + <=275M core tech headroom
       (set! desired-addons
             (run-infra-scaler! ledger input bo-front we-plan comp-mix
-                               #:reserve-air-hunter-supply? reserve-air-hunter-eng?))))
+                               #:reserve-air-hunter-supply? reserve-air-hunter-eng?
+                               #:allow-backbone-reserve? #f))))
 
   ;; Stage 5c: Endgame Split-Map Continuous Pre-Expansion, Orthogonal T3 Pre-Unlock & Air Chaining
   (apply-endgame-split-map-goals! ledger input owm fp r-bases-eng workers-now imminent-home-danger-eng?)
@@ -1132,6 +1167,61 @@
                    (set! live-p-upgs (cons gid live-p-upgs))
                    (hash-set! live-tot gid (add1 (hash-ref live-tot gid 0)))))])))))
   (void))
+
+(define (extract-terran-supply-drop-depots fp)
+  (if (not (frame-perception? fp))
+      '()
+      (let ([by-tag (frame-perception-ally-by-tag fp)]
+            [acc '()])
+        (for ([b (in-hash-values by-tag)] #:when (hash? b))
+          (define raw-sym (or (hash-ref b 'type #f) (hash-ref b 'unit-type #f)))
+          (when (memq raw-sym '(supply-depot supply-depot-lowered))
+            (define dtag (or (hash-ref b 'id #f) (hash-ref b 'tag 0)))
+            (define bp-raw (or (hash-ref b 'build-progress #f) (hash-ref b 'build_progress 1.0)))
+            (define done?
+              (and (>= (if (real? bp-raw) (exact->inexact bp-raw) 1.0) SC2-BUILD-COMPLETE-PROGRESS)
+                   (not (eq? (hash-ref b 'under-construction #f) #t))
+                   (not (eq? (hash-ref b 'is-completed #t) #f))))
+            (define buffs (hash-ref b 'buffs '()))
+            (define buff-ids (hash-ref b 'buff-ids (hash-ref b 'buff_ids '())))
+            (define already-up?
+              (or (eq? (hash-ref b 'already-upgraded? #f) #t)
+                  (eq? (hash-ref b 'supply-drop? #f) #t)
+                  (and (list? buffs)
+                       (or (memv 12 buffs) ; physics: SC2 BuffId.SUPPLYDROP = 12
+                           (memq 'supply-drop buffs)
+                           (memq 'supplydrop buffs)
+                           (memq 'extra-supplies buffs)
+                           (memq 'calldown-extra-supplies buffs)))
+                  (and (list? buff-ids)
+                       (memv 12 buff-ids)))) ; physics: SC2 BuffId.SUPPLYDROP = 12
+            (when (and (exact-integer? dtag) (> dtag 0) done? (not already-up?))
+              (set! acc
+                    (cons (macro-depot-info dtag
+                                            raw-sym
+                                            (exact->inexact (hash-ref b 'x 32.0))
+                                            (exact->inexact (hash-ref b 'y 32.0))
+                                            #t
+                                            #f)
+                          acc)))))
+        acc)))
+
+(define (terran-depot-nearly-done? input fp)
+  (define etas (macro-step-input-in-progress-etas-sec input))
+  (define eta-near?
+    (and (hash? etas)
+         (let ([d-eta (hash-ref etas 'supply-depot #f)])
+           (and (real? d-eta) (> d-eta 0.0) (<= d-eta 3.5))))) ; physics: <= 3.5s remaining on completing SupplyDepot
+  (or eta-near?
+      (and (frame-perception? fp)
+           (for/or ([ib (in-list (frame-perception-ally-in-prog-bldgs fp))])
+             (and (hash? ib)
+                  (memq (or (hash-ref ib 'type #f) (hash-ref ib 'unit-type #f))
+                        '(supply-depot supply-depot-lowered))
+                  (let ([bp (or (hash-ref ib 'build-progress #f) (hash-ref ib 'build_progress 0.0))])
+                    (and (real? bp)
+                         (>= (exact->inexact bp) 0.84) ; physics: >= 84% progress = <= 3.4s left on 21s SupplyDepot
+                         (< (exact->inexact bp) SC2-BUILD-COMPLETE-PROGRESS))))))))
 
 (define engine-proactive-scan-loop-table (make-weak-hasheq))
 

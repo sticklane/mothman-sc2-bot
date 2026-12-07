@@ -29,7 +29,7 @@
          "macro-types.rkt"
          "tech-dag.rkt"
          "resource-ledger.rkt"
-         (only-in "bo-executor.rkt" fp-home-threat-values)
+         (only-in "bo-executor.rkt" fp-home-threat-values fp-inner-home-threat-values)
          "worker-and-expand-governor.rkt"
          (only-in "infra-scaler.rkt" plan-terran-addons!))
 
@@ -710,7 +710,8 @@
     (cond
       [(worker-expand-plan? we-plan) (worker-expand-plan-imminent-home-threat we-plan)]
       [else
-       (define-values (hv34 _hv18 _hs34 real-ht?) (fp-home-threat-values fp))
+       (define-values (hv34 _hv18 _hs34 real-ht?)
+         (fp-inner-home-threat-values fp (macro-step-input-anchors-xy input)))
        (if real-ht?
            (tanh (/ hv34 (max 200.0 (+ (* 52.5 ally-sup) 150.0)))) ; physics: normalized home threat
            0.0)]))
@@ -764,7 +765,8 @@
 
 (define (acute-home-siege-active? input we-plan)
   (define fp (macro-step-input-perception input))
-  (define-values (_hv34 _hv18 _hs34 real-ht?) (fp-home-threat-values fp))
+  (define-values (_hv34 _hv18 _hs34 real-ht?)
+    (fp-inner-home-threat-values fp (macro-step-input-anchors-xy input)))
   (define posture (if (worker-expand-plan? we-plan) (worker-expand-plan-posture we-plan) 'macro))
   (define s-safe (if (worker-expand-plan? we-plan) (worker-expand-plan-army-safety-floor we-plan) 0.0))
   (define workers
@@ -2787,7 +2789,7 @@
                             (ht-int (opponent-world-summary-known-bldg-counts sum) 'templar-archive 0)
                             (ht-int (opponent-world-summary-known-bldg-counts sum) 'dark-shrine 0))
                          0))))))
-  (define comp-mix
+  (define comp-mix0
     (cond
       [(and suspect-corner-float? (< ally-flyer-aa-sup 8.0)) ; physics: prioritize mobile air hunter until >= 8.0 supply
        (define hunter-u
@@ -2820,6 +2822,29 @@
        (define bsum (for/fold ([s 0.0]) ([v (in-hash-values boosted)]) (+ s v)))
        (for/hasheq ([(k v) (in-hash boosted)]) (values k (/ v bsum)))]
       [else base-mix]))
+  (define live-bio-sup-cm
+    (if (eq? race 'Terran)
+        (+ (count-equivalent-units units 'marine)
+           (* 2 (count-equivalent-units units 'marauder))
+           (* 2 (count-equivalent-units units 'ghost)))
+        0))
+  (define comp-mix
+    (if (and (eq? race 'Terran)
+             (not (and suspect-corner-float? (< ally-flyer-aa-sup 8.0))) ; physics: mobile air hunter takes priority under corner float
+             (>= live-bio-sup-cm 16) ; pro-data: >= 16 Bio supply requires minimum Medivac heal support share
+             (< air-share 0.80)) ; physics: ground/mixed Bio engagement
+        (let* ([bio-sh (max (+ (ht-fl comp-mix0 'marine 0.0)
+                               (ht-fl comp-mix0 'marauder 0.0)
+                               (ht-fl comp-mix0 'ghost 0.0))
+                            (/ (exact->inexact live-bio-sup-cm) (max 16.0 ally-sup)))]
+               [min-med-sh (min 0.14 (max 0.08 (* 0.17 bio-sh)))] ; pro-data: 8..14% Medivac share (~1 Medivac per 12 Bio supply)
+               [cur-med-sh (ht-fl comp-mix0 'medivac 0.0)])
+          (if (>= cur-med-sh min-med-sh)
+              comp-mix0
+              (let* ([m1 (hash-set comp-mix0 'medivac min-med-sh)]
+                     [ms (for/fold ([s 0.0]) ([v (in-hash-values m1)]) (+ s v))])
+                (for/hasheq ([(k v) (in-hash m1)]) (values k (/ v (max 1e-6 ms)))))))
+        comp-mix0))
   (set-macro-engine-state-last-comp-mix! st comp-mix)
   (define upg-roi-ht
     (score-candidate-upgrades input comp-mix
@@ -2851,7 +2876,7 @@
          (< ally-sup (* 0.85 s-safe)))) ; governor-param: < 0.85x safety parity holds greedy tech/infra
 
   (define-values (_hth-val34 hth-val18 hth-sup34 home-under-attack?)
-    (fp-home-threat-values fp))
+    (fp-inner-home-threat-values fp (macro-step-input-anchors-xy input)))
   (define imminent-home-danger?
     (or (memq posture '(defend-worker-rush defend-rush))
         unanswered-raider-danger?
@@ -2860,7 +2885,9 @@
     (acute-home-siege-active? input we-plan))
   (define early-inner-breach?
     (and (frame-perception? fp)
-         (fp-enemy-near-th-26? fp)
+         (if (or (> r-bases 3) (>= frame 13440)) ; pro-data: > 3 bases or >= 10:00 scopes inner breach to inner <=38t bases
+             (>= hth-val18 100.0) ; physics: >= 100 inner-18t combat value at inner home bases
+             (fp-enemy-near-th-26? fp))
          home-under-attack?
          (< ally-sup (* 0.85 (max 6.0 s-safe))))) ; governor-param: < 0.85 parity inside 26t suppresses fragile naked addon builds
 
@@ -3111,8 +3138,9 @@
             (and (eq? race 'Zerg)
                  (memq raw-act-sym '(infestation-pit hive greater-spire))
                  (> (count-equivalent-structures rdy 'spire) 0)
-                 (< (count-equivalent-units units 'corruptor) 6) ; physics: first 6 Corruptors from ready Spire before 100G Pit/Hive
-                 (< (resource-ledger-avail-gas ledger) 350)
+                 (< (count-equivalent-units units 'corruptor) 6) ; physics: first 6 Corruptors from ready Spire before 100M/100G Pit/Hive
+                 (or (< (resource-ledger-avail-gas ledger) 350) ; physics: < 350G preserves 200G Corruptor pair + 100-150G Pit/Hive
+                     (< (resource-ledger-avail-min ledger) 450)) ; physics: < 450M preserves 300M Corruptor pair + 100-150M Pit/Hive
                  (>= (+ (ht-fl enemy-dist 'tempest 0.0)
                         (ht-fl enemy-dist 'carrier 0.0)
                         (ht-fl enemy-dist 'battlecruiser 0.0)
@@ -3214,6 +3242,7 @@
             [else #f]))
         (define non-crisis-tech-starves-core-slot?
           (and bldg-action?
+               (not reactor-lock-pfac?)
                (memq reason '(overdue-core-t2 handoff-tech-chain counter-unit-tech
                               upgrade-tier-enabler anti-storm-lurker-tech
                               anti-storm-hive-tech anti-storm-ultra-tech))
@@ -4265,7 +4294,12 @@
                      (>= workers 48)) ; pro-data: >= 48w on >= 3 bases unlocks GhostAcademy vs Chargelot/Archon/HT
                 (and (>= r-bases 3)
                      (>= workers (if (>= existing-mid-t3 1) 62 52)))))] ; pro-data: 1st T3 at 52w, 2nd T3 branch at 62w
-      [(or req-aa? (>= cloak-risk CC-DETECTOR-CLOAK-LO)) #t]
+      [(and (or req-aa? (>= cloak-risk CC-DETECTOR-CLOAK-LO))
+            (memq tsym '(lair hydralisk-den spire greater-spire
+                         stargate fleet-beacon robotics-facility twilight-council
+                         engineering-bay forge factory starport starport-techlab
+                         armory fusion-core cybernetics-core)))
+       #t]
       [(eq? tsym 'hydralisk-den)
        (if (eq? enemy-race 'Zerg)
            (and (>= r-bases 3) (>= workers 44)) ; pro-data: ZvZ holds Hydralisk Den until >= 44w on >= 3 bases
@@ -4276,8 +4310,15 @@
        (and (> (count-equivalent-structures rdy 'spawning-pool) 0)
             (>= workers 19))] ; pro-data: >= 19w unlocks T1.5 Spawning-Pool buildings (Roach Warren / Baneling Nest)
       [else
+       (define cheese-rec-backbone?
+         (and (bo-front-result? bo-front)
+              (memq (bo-front-result-branched-reason bo-front)
+                    '(cheese-fallback-followup cheese-deflected-followup cheese-rush-defend))
+              (memq tsym '(engineering-bay evolution-chamber lair robotics-facility forge twilight-council factory starport))
+              (>= workers 26))) ; pro-data: >= 26w on >= 2 bases unlocks post-4:00 cheese-recovery T1.5/T2 backbone
        (and (>= r-bases 2)
-            (or (>= workers 33) ; pro-data: >= 2 bases & >= 33w unlocks T2 tech chain
+            (or cheese-rec-backbone?
+                (>= workers 33) ; pro-data: >= 2 bases & >= 33w unlocks T2 tech chain
                 (and (>= g-tech CC-GOAL-TECH-UNLOCK-FLOOR) (>= workers t2-min-workers))))]))
 
   (define CORE-T2-CHAIN-SYMS
@@ -4347,7 +4388,7 @@
                (or (>= r-bases 2) zerg-t15-pool-tech-override?))
       (define eff-tot-hc (live-total-bldg-counts))
       (define GND-ONLY-TECH-CHAIN-SYMS
-        '(baneling-nest lurker-den roach-warren ultralisk-cavern robotics-bay dark-shrine))
+        '(baneling-nest lurker-den roach-warren evolution-chamber ultralisk-cavern robotics-bay dark-shrine))
       (define next-tech
         (findf (lambda (tsym)
                  (and (not (tech-satisfied? tsym rdy eff-tot-hc units r-upgs p-upgs 1))
@@ -4357,7 +4398,8 @@
                                          (= (count-equivalent-units units 'raven) 0)
                                          (< (count-equivalent-structures eff-tot-hc 'starport) 2)))))
                       (not (and capital-or-heavy-air-active?
-                                (>= air-share 0.75) ; physics: >= 75% enemy air skips ground-only tech-chain buildings
+                                (or (>= air-share 0.75) ; physics: >= 75% enemy air skips ground-only tech-chain buildings
+                                    (and imminent-home-danger? (< (resource-ledger-avail-min ledger) 450))) ; physics: < 450M under air siege feeds AA
                                 (memq tsym GND-ONLY-TECH-CHAIN-SYMS)))))
                (bo-handoff-spec-tech-chain handoff)))
       (when (and next-tech
@@ -4490,9 +4532,10 @@
     (define step4-bay-hm
       (idle-core-tech-unit-min-headroom ledger input we-plan comp-mix
                                         #:suppressed-units suppressed-units))
+    (define static-aa-needs-bay?
+      (or req-aa? sig-air-threat? (>= cloak-risk 0.45))) ; physics: MissileTurret / PhotonCannon AA & detection requires EBay / Forge
     (when (and (>= r-bases 2)
                (>= workers 42) ; pro-data: >= 42w saturated 2-base economy promotes missing 1st EBay/Forge
-               (not capital-or-heavy-air-active?)
                (or (not imminent-home-danger?)
                    (and (not early-inner-breach?)
                         (>= (resource-ledger-avail-min ledger) (+ 250 step4-bay-hm))) ; physics: >= 250M + core tech-unit headroom
@@ -4506,7 +4549,14 @@
          (define bio-w0
            (max (+ (ht-fl comp-mix 'marine 0.0) (ht-fl comp-mix 'marauder 0.0) (ht-fl comp-mix 'ghost 0.0))
                 (if (> ally-sup 4.0) (/ live-bio-s0 (max 1.0 ally-sup)) 0.0)))
-         (when (and (>= bio-w0 0.18)
+         (define t-gnd-w0
+           (+ bio-w0 (ht-fl comp-mix 'reaper 0.0)
+              (ht-fl comp-mix 'hellion 0.0) (ht-fl comp-mix 'hellbat 0.0)
+              (ht-fl comp-mix 'widow-mine 0.0) (ht-fl comp-mix 'cyclone 0.0)
+              (ht-fl comp-mix 'siege-tank 0.0) (ht-fl comp-mix 'thor 0.0)))
+         (when (and (if capital-or-heavy-air-active?
+                        (or (>= t-gnd-w0 0.25) static-aa-needs-bay?) ; pro-data: >= 0.25 ground share or static AA keeps EBay T1-core active
+                        (>= bio-w0 0.18))
                     (= (count-equivalent-structures (live-total-bldg-counts) 'engineering-bay) 0)
                     (>= (resource-ledger-avail-min ledger)
                         (if imminent-home-danger? (max 250 (+ 125 step4-bay-hm)) 125))) ; physics: 125M EBay + defender buffer
@@ -4514,12 +4564,23 @@
         [(Protoss)
          (define p-gnd-w0
            (+ (ht-fl comp-mix 'zealot 0.0) (ht-fl comp-mix 'stalker 0.0)
-              (ht-fl comp-mix 'adept 0.0) (ht-fl comp-mix 'immortal 0.0) (ht-fl comp-mix 'archon 0.0)))
-         (when (and (>= p-gnd-w0 0.18)
+              (ht-fl comp-mix 'adept 0.0) (ht-fl comp-mix 'sentry 0.0)
+              (ht-fl comp-mix 'immortal 0.0) (ht-fl comp-mix 'colossus 0.0)
+              (ht-fl comp-mix 'disruptor 0.0) (ht-fl comp-mix 'high-templar 0.0)
+              (ht-fl comp-mix 'dark-templar 0.0) (ht-fl comp-mix 'archon 0.0)))
+         (define open-sg-air-hm
+           (if (and capital-or-heavy-air-active?
+                    (> (ledger-open-slot-count ledger 'stargate) 0)
+                    (>= (resource-ledger-avail-gas ledger) 150)) ; physics: >= 150G ready for VoidRay/Tempest on open Stargate
+               (* 250 (min 2 (ledger-open-slot-count ledger 'stargate))) ; physics: 250M per open Stargate slot
+               0))
+         (when (and (if capital-or-heavy-air-active?
+                        (or (>= p-gnd-w0 0.25) static-aa-needs-bay?) ; pro-data: >= 0.25 ground share or static AA keeps Forge T1-core active
+                        (>= p-gnd-w0 0.18))
                     (>= (count-equivalent-structures (live-total-bldg-counts) 'gateway)
                         protoss-gw-backbone-floor) ; pro-data: finish Gateway backbone before Step 4 Forge
                     (= (count-equivalent-structures (live-total-bldg-counts) 'forge) 0)
-                    (>= (resource-ledger-avail-min ledger) (+ 150 step4-bay-hm))) ; physics: 150M Forge + core headroom
+                    (>= (resource-ledger-avail-min ledger) (+ 150 (max step4-bay-hm open-sg-air-hm)))) ; physics: 150M Forge + core/Stargate headroom
            (try-promote-tech! 'forge 'T1-core 'upgrade-tier-enabler))]))
     (define zerg-bane-detonated-evo2?
       (let ([pu (macro-step-input-produced-unit-counts input)])
@@ -4605,10 +4666,34 @@
          (define bio-enab-w
            (max (+ (ht-fl comp-mix 'marine 0.0) (ht-fl comp-mix 'marauder 0.0) (ht-fl comp-mix 'ghost 0.0))
                 (if (> ally-sup 4.0) (/ live-bio-sup-enab (max 1.0 ally-sup)) 0.0)))
-         (when (and (>= bio-enab-w 0.35) ; pro-data: >= 35% Bio share starts Armory #1 at >= 55% +1 progress
-                    (>= (resource-ledger-avail-min ledger) 60) ; physics: >= 60M avoids 45s mineral-starved Armory escrow at 0M
-                    (any-upg-progress>=? '(terran-infantry-weapons-1 terran-infantry-armor-1) 0.55))
-           (try-promote-tech! 'armory 'T1-core 'upgrade-tier-enabler))]
+         (define mech-air-enab-w
+           (+ (ht-fl comp-mix 'hellion 0.0) (ht-fl comp-mix 'hellbat 0.0)
+              (ht-fl comp-mix 'widow-mine 0.0) (ht-fl comp-mix 'cyclone 0.0)
+              (ht-fl comp-mix 'siege-tank 0.0) (ht-fl comp-mix 'thor 0.0)
+              (ht-fl comp-mix 'viking-fighter 0.0) (ht-fl comp-mix 'viking 0.0)
+              (ht-fl comp-mix 'banshee 0.0) (ht-fl comp-mix 'raven 0.0)
+              (ht-fl comp-mix 'liberator 0.0) (ht-fl comp-mix 'battlecruiser 0.0)))
+         (define mech-air-armory-enab?
+           (and (> (count-equivalent-structures rdy 'factory) 0)
+                (or (>= mech-air-enab-w 0.32) ; pro-data: >= 0.32 Factory+Starport combat weight unlocks T1-core Armory #1/#2
+                    capital-or-heavy-air-active?)))
+         (when (and (>= (resource-ledger-avail-min ledger) 60) ; physics: >= 60M avoids 45s mineral-starved Armory escrow at 0M
+                    (or mech-air-armory-enab?
+                        (and (>= bio-enab-w 0.35) ; pro-data: >= 35% Bio share starts Armory #1 at >= 55% +1 progress
+                             (any-upg-progress>=? '(terran-infantry-weapons-1 terran-infantry-armor-1) 0.55))))
+           (try-promote-tech! 'armory 'T1-core 'upgrade-tier-enabler))
+         (when (and mech-air-armory-enab?
+                    (> (count-equivalent-structures rdy 'armory) 0)
+                    (< (count-equivalent-structures (live-total-bldg-counts) 'armory) 2) ; physics: 2nd Armory for parallel Vehicle/Ship Weap+Plating
+                    (>= workers 44) ; pro-data: >= 44w on >= 3 bases sustains dual Armory upgrades
+                    (>= (resource-ledger-avail-min ledger) 75)) ; physics: >= 75M funds 150M/100G 2nd Armory escrow promptly
+           (define arm2-nd (lookup-sc2-tech-node 'armory))
+           (define arm2-req
+             (ledger-request 'armory 'counter-comp 'T1-core 'build
+                             (sc2-tech-node-min-cost arm2-nd) (sc2-tech-node-gas-cost arm2-nd) 0 'worker 0.0 1 #f 'dual-armory-enabler))
+           (unless (ledger-try-commit! ledger arm2-req)
+             (when (<= (length (resource-ledger-reservations ledger)) 2) ; governor-param: <= 2 prior reservations allows 2nd Armory escrow
+               (ledger-reserve! ledger arm2-req))))]
         [(Protoss)
          (define p-gnd-enab-w
            (+ (ht-fl comp-mix 'zealot 0.0) (ht-fl comp-mix 'stalker 0.0)
@@ -4649,8 +4734,8 @@
     (and (frame-perception? fp)
          home-under-attack?
          (if (>= r-bases 3)
-             (and (or (fp-enemy-near-th-14? fp)
-                      (>= hth-val18 150.0)) ; physics: >= 150 inner-18t enemy army value marks real TH breach on 3+ bases
+             (and (or (and (<= r-bases 3) (< frame 13440) (fp-enemy-near-th-14? fp)) ; pro-data: <= 3b & < 10:00 allows 14t check
+                      (>= hth-val18 150.0)) ; physics: >= 150 inner-18t enemy value at inner <=38t home bases marks real breach
                   (< eff-ally-def-sup (* 0.85 (max 6.0 hth-sup34)))) ; governor-param: < 0.85 local defender parity
              (and (fp-enemy-near-th-26? fp) ; physics: <= 26t 1-2 base natural/ramp defense
                   (< eff-ally-def-sup (* 0.85 (max 6.0 s-safe))))))) ; governor-param: < 0.85 rush safety parity
@@ -5477,7 +5562,8 @@
   (define defer-infra-behind-open-aa?
     (and can-scale-infra?
          capital-or-heavy-air-active?
-         (< ally-sup (* 0.75 s-safe)) ; governor-param: fill idle AA facilities before adding empty ones under parity
+         (or (< ally-sup (* 0.75 s-safe)) ; governor-param: fill idle AA facilities before adding empty ones under parity
+             (< (resource-ledger-avail-min ledger) 300)) ; physics: < 300M fills idle Starport/Stargate before adding 150M facility
          (> open-aa-fac-slots 0)
          (< (resource-ledger-avail-min ledger) 550))) ; physics: < 550M cannot fund both 150M facility and 300-400M Thor/BC
   (define step5b-core-hm
@@ -5604,13 +5690,21 @@
              (>= (resource-ledger-avail-min ledger) (+ 250 (max step5b-core-hm open-stargate-aa-hm)))) ; physics: >= 250M + core/Stargate headroom
     (try-build-outer-base-static-anchors!))
 
+  (define live-bio-sup-med-cc
+    (+ (count-equivalent-units units 'marine)
+       (* 2 (count-equivalent-units units 'marauder))
+       (* 2 (count-equivalent-units units 'ghost))))
+  (define target-bio-medivac-floor
+    (cond
+      [(>= live-bio-sup-med-cc 16) ; pro-data: >= 16 Bio supply maintains >= 1 Medivac per 12 Bio supply up to 6
+       (min 6 (max 2 (inexact->exact (ceiling (/ (exact->inexact live-bio-sup-med-cc) 12.0)))))]
+      [(and (memq 'stimpack r-upgs) (>= live-bio-sup-med-cc 10)) ; physics: >= 10 Stim Bio supply needs 2 Medivacs
+       2]
+      [else 0]))
   (define bio-stim-need-medivac?
     (and (eq? race 'Terran)
-         (memq 'stimpack r-upgs)
-         (< (count-equivalent-units units 'medivac) 2) ; pro-data: first 2 Medivacs sustain Stim Bio and lift vs Banelings
-         (>= (+ (count-equivalent-units units 'marine)
-                (* 2 (count-equivalent-units units 'marauder)))
-             10))) ; physics: >= 10 Bio supply loses >= 100 HP per Stim without Medivac heal
+         (not (and suspect-corner-float? (< ally-flyer-aa-sup 8.0))) ; physics: mobile air hunter takes priority under corner float
+         (< (count-equivalent-units units 'medivac) target-bio-medivac-floor)))
 
   (define known-uc-cc
     (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
@@ -5804,6 +5898,11 @@
           [else      (if prefer-armored-aa?
                          '(viking-fighter thor battlecruiser raven ghost marine)
                          '(viking-fighter thor marine cyclone raven ghost battlecruiser))])))
+  (define interleave-medivac-ahead-of-vikings?
+    (and bio-stim-need-medivac?
+         (not (and suspect-corner-float? (< ally-flyer-aa-sup 8.0)))
+         (>= (count-equivalent-units units 'viking-fighter)
+             (max 2 (* 2 (count-equivalent-units units 'medivac)))))) ; pro-data: once Vikings >= max(2, 2*Medivacs), fill Bio Medivac floor
   (define candidate-vec-list
     (cond
       [(or capital-or-heavy-air-active? flying-enemy-bldg? suspect-corner-float?)
@@ -5863,7 +5962,11 @@
              all-aa))
        (define existing-gnd
          (filter (lambda (v) (not (aa-capable-combat-unit? (vector-ref v 0)))) deficit-ranked))
-       (append ordered-aa existing-gnd)]
+       (if interleave-medivac-ahead-of-vikings?
+           (append (filter (lambda (v) (eq? (vector-ref v 0) 'medivac)) existing-gnd)
+                   ordered-aa
+                   (filter (lambda (v) (not (eq? (vector-ref v 0) 'medivac))) existing-gnd))
+           (append ordered-aa existing-gnd))]
       [else
        ;; Standard ground `'defend-rush`: include basic fallback defender (`marine`/`stalker`-or-`zealot`/`zergling`)
        (define fallback-def-sym
@@ -6006,6 +6109,7 @@
                (or (< (resource-ledger-avail-min ledger) 400) ; physics: < 400M holds minerals for Lair/Spire/Hydra/Corruptor
                    (< (resource-ledger-avail-supply ledger) 16))) ; physics: < 16 free supply keeps cap open for weapon AA
           (and (not aa-u?)
+               (not (and (eq? u 'medivac) interleave-medivac-ahead-of-vikings? (not pure-or-dom-air?)))
                capital-or-heavy-air-active?
                (or (and ready-gas-aa?
                         (>= (resource-ledger-avail-gas ledger) 50) ; physics: >= 50G funds Hydra/Stalker/Corruptor/Viking

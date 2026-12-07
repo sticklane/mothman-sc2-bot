@@ -4379,7 +4379,307 @@
     (check-equal? (length cmds-b) 1)
     (check-equal? (fairplay-unit-cmd-ability-id (car cmds-b)) 4126)
     (check-equal? (fairplay-unit-cmd-unit-tags (car cmds-b)) '(96001))
-    (check-equal? (fairplay-unit-cmd-target-unit-tag (car cmds-b)) 96101))))
+    (check-equal? (fairplay-unit-cmd-target-unit-tag (car cmds-b)) 96101))
+
+  (test-case "Wave 39 (a): Starved CG 8 upgrade-bay unbound-sync (>= 268f, SPM <= 39.0) beats high-salience on-screen combat crisis (unless last TownHall dying)"
+    (check-equal? STARVED-UNBOUND-SYNC-OVERRIDE-WAIT-LOOPS 268)
+    (check-equal? STARVED-UNBOUND-SYNC-OVERRIDE-MAX-SPM 39.0)
+    (define ctrl-u (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                    #:initial-cam-x 120.0 #:initial-cam-y 120.0))
+    (attention-controller-bind-control-group! ctrl-u 4 '(97001 97002))
+    (define marines-10
+      (for/list ([i (in-range 10)])
+        (hash 'id (+ 97101 i) 'type 'marine 'x (+ 118.0 (* 0.4 i)) 'y 120.0 'hp 45 'max-hp 45)))
+    (define fp-u
+      (build-frame-perception
+       100 marines-10
+       (list (hash 'id 97001 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+             (hash 'id 97002 'type 'orbital-command 'x 62.0 'y 36.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+             (hash 'id 97011 'type 'engineering-bay 'x 34.0 'y 34.0 'hp 850 'max-hp 850 'build-progress 1.0)
+             (hash 'id 97012 'type 'armory 'x 36.0 'y 35.0 'hp 750 'max-hp 750 'build-progress 1.0))
+       (list (hash 'id 97901 'type 'siege-tank-sieged 'x 131.0 'y 120.0 'hp 175 'max-hp 175))
+       '() #:race 'Terran))
+    (define sync-jump-f #f)
+    (define cg8-bound-f #f)
+    (define return-combat-f #f)
+    (define rec-u '())
+    (for ([frame (in-range 100 432 4)])
+      ;; Salience 1.48 (> 1.36 - 0.08 = 1.28) previously starved CG 8 binding indefinitely!
+      (define crisis-bids
+        (list (make-camera-bid #:region-id 'main-army #:focus-x 120.0 #:focus-y 120.0
+                               #:salience 1.48 #:urgent-crisis? #t #:min-dwell-loops 24)))
+      (define rf (step-human-attention-controller! ctrl-u fp-u frame '() crisis-bids))
+      (set! rec-u (cons (cons frame rf) rec-u))
+      (define wcam (fairplay-step-result-wire-camera-action rf))
+      (define fb (fairplay-step-result-feedback rf))
+      (define cg8 (hash-ref (attention-feedback-bound-control-group-tags fb) 8 '()))
+      (when (and (fairplay-camera-move? wcam) (not sync-jump-f)
+                 (< (fairplay-dist2d (fairplay-camera-move-cam-x wcam) (fairplay-camera-move-cam-y wcam) 35.0 34.5) 4.0))
+        (set! sync-jump-f frame)
+        (check-equal? (attention-feedback-dwell-remaining-loops fb) OVERDUE-MACRO-GLANCE-DWELL-LOOPS))
+      (when (and (not cg8-bound-f) (memv 97011 cg8) (memv 97012 cg8))
+        (set! cg8-bound-f frame))
+      (when (and cg8-bound-f (not return-combat-f) (> frame cg8-bound-f)
+                 (< (fairplay-dist2d (attention-feedback-cam-x fb) (attention-feedback-cam-y fb) 120.0 120.0) 2.0))
+        (set! return-combat-f frame)))
+    (check-equal? sync-jump-f 368)
+    (check-equal? cg8-bound-f 372)
+    (check-equal? (- return-combat-f sync-jump-f) 16)
+    ;; Bound CG 8 upgrade bays now fire research off-screen at 0 SPM during combat!
+    (define r-upg
+      (step-human-attention-controller!
+       ctrl-u fp-u 436
+       (list (make-intent-cmd #:source 'macro-train #:priority 1 #:squad-or-group-id 'cg-macro-prod
+                              #:unit-tags '(97011) #:ability-id 652 #:target-kind 'none)
+             (make-intent-cmd #:source 'macro-train #:priority 1 #:squad-or-group-id 'cg-macro-prod
+                              #:unit-tags '(97012) #:ability-id 855 #:target-kind 'none))
+       (list (make-camera-bid #:region-id 'main-army #:focus-x 120.0 #:focus-y 120.0
+                              #:salience 1.48 #:urgent-crisis? #t #:min-dwell-loops 24))))
+    (check-equal? (sort (map fairplay-unit-cmd-ability-id (fairplay-step-result-wire-unit-commands r-upg)) <) '(652 855))
+    (define aud-u
+      (audit-event-trace-fairplay (controller-step-results->trace-events (reverse rec-u) #:initial-cam-xy '(120.0 . 120.0))
+                                  440 #:initial-cam-xy '(120.0 . 120.0) #:combat-army-count 10 #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-u 'metrics) 'short_dwell_violations) 0)
+    (check-equal? (hash-ref (hash-ref aud-u 'metrics) 'fixation_lock_violations) 0)
+
+    ;; Last surviving TownHall actively dying under <=14.0t breach NEVER yields camera to distant unbound bay
+    (define ctrl-ls (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                     #:initial-cam-x 34.0 #:initial-cam-y 32.0))
+    (define fp-ls
+      (build-frame-perception
+       100 '()
+       (list (hash 'id 97501 'type 'command-center 'x 32.0 'y 32.0 'hp 400.0 'max-hp 1500.0 'build-progress 1.0)
+             (hash 'id 97512 'type 'armory 'x 96.0 'y 32.0 'hp 750.0 'max-hp 750.0 'build-progress 1.0))
+       (list (hash 'id 97999 'type 'roach 'x 36.0 'y 32.0 'hp 145.0 'max-hp 145.0))
+       '() #:race 'Terran))
+    (for ([frame (in-range 100 420 4)])
+      (define rls
+        (step-human-attention-controller!
+         ctrl-ls fp-ls frame '()
+         (list (make-camera-bid #:region-id 'home-defense #:focus-x 34.0 #:focus-y 32.0
+                                #:salience 1.48 #:urgent-crisis? #t #:min-dwell-loops 24))))
+      (check-equal? (attention-feedback-cam-x (fairplay-step-result-feedback rls)) 34.0)))
+
+  (test-case "Wave 39 (b): 24f transient mineral-flicker wait retention & 16f combat glance for 'base-build, 'remote-build & 'base-warp"
+    (check-equal? TRANSIENT-BUILD-WAIT-KEEP-LOOPS 24)
+    ;; 1. Off-screen 'base-build (Armory 331) with <24f mineral flickers at frames 20, 24 & 40
+    ;;    wins a 16f combat glance at wait >= 48f (frame 52), places 331 at 56, and returns at 68!
+    (define ctrl-bb (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                     #:initial-cam-x 120.0 #:initial-cam-y 120.0))
+    (define arm-it
+      (make-intent-cmd #:source 'macro-build #:priority 2 #:squad-or-group-id 'base-build
+                       #:unit-tags '(97201) #:ability-id 331 #:target-kind 'point
+                       #:target-x 36.0 #:target-y 34.0))
+    (define bb-jump-f #f)
+    (define bb-place-f #f)
+    (define bb-ret-f #f)
+    (for ([frame (in-range 4 96 4)])
+      (define army-bid
+        (list (make-camera-bid #:region-id 'main-army #:focus-x 120.0 #:focus-y 120.0
+                               #:salience 1.32 #:urgent-crisis? #t #:min-dwell-loops 24)))
+      (define cur-its (if (or bb-place-f (memv frame '(20 24 40))) '() (list arm-it)))
+      (define r (step-human-attention-controller! ctrl-bb #f frame cur-its army-bid))
+      (define wcam (fairplay-step-result-wire-camera-action r))
+      (define fb (fairplay-step-result-feedback r))
+      (when (and (fairplay-camera-move? wcam) (not bb-jump-f)
+                 (< (fairplay-dist2d (fairplay-camera-move-cam-x wcam) (fairplay-camera-move-cam-y wcam) 36.0 34.0) 2.0))
+        (set! bb-jump-f frame)
+        (check-equal? (attention-feedback-dwell-remaining-loops fb) OVERDUE-MACRO-GLANCE-DWELL-LOOPS))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands r))])
+        (when (= (fairplay-unit-cmd-ability-id c) 331) (set! bb-place-f frame)))
+      (when (and bb-place-f (not bb-ret-f) (> frame bb-place-f)
+                 (< (fairplay-dist2d (attention-feedback-cam-x fb) (attention-feedback-cam-y fb) 120.0 120.0) 2.0))
+        (set! bb-ret-f frame)))
+    (check-equal? bb-jump-f 52)
+    (check-equal? bb-place-f 56)
+    (check-equal? (- bb-ret-f bb-jump-f) 16)
+
+    ;; 2. Off-screen 'base-warp (1414) with <24f flicker at frames 28..32 wins 16f combat glance at 60f wait (frame 64)
+    (define ctrl-wp (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Protoss)
+                                                     #:initial-cam-x 120.0 #:initial-cam-y 120.0))
+    (define wp-it
+      (make-intent-cmd #:source 'macro-warp #:priority 1 #:squad-or-group-id 'base-warp
+                       #:unit-tags '(97301 97302) #:ability-id 1414 #:target-kind 'point
+                       #:target-x 34.0 #:target-y 34.0))
+    (define wp-jump-f #f)
+    (define wp-fire-f #f)
+    (define wp-ret-f #f)
+    (for ([frame (in-range 4 108 4)])
+      (define army-bid
+        (list (make-camera-bid #:region-id 'main-army #:focus-x 120.0 #:focus-y 120.0
+                               #:salience 1.32 #:urgent-crisis? #t #:min-dwell-loops 24)))
+      (define cur-its (if (or wp-fire-f (memv frame '(28 32))) '() (list wp-it)))
+      (define r (step-human-attention-controller! ctrl-wp #f frame cur-its army-bid))
+      (define wcam (fairplay-step-result-wire-camera-action r))
+      (define fb (fairplay-step-result-feedback r))
+      (when (and (fairplay-camera-move? wcam) (not wp-jump-f)
+                 (< (fairplay-dist2d (fairplay-camera-move-cam-x wcam) (fairplay-camera-move-cam-y wcam) 34.0 34.0) 2.0))
+        (set! wp-jump-f frame))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands r))])
+        (when (= (fairplay-unit-cmd-ability-id c) 1414) (set! wp-fire-f frame)))
+      (when (and wp-fire-f (not wp-ret-f) (> frame wp-fire-f)
+                 (< (fairplay-dist2d (attention-feedback-cam-x fb) (attention-feedback-cam-y fb) 120.0 120.0) 2.0))
+        (set! wp-ret-f frame)))
+    (check-equal? wp-jump-f 64)
+    (check-equal? wp-fire-f 68)
+    (check-equal? (- wp-ret-f wp-jump-f) 16))
+
+  (test-case "Wave 39 (c): Dynamic base-1..12 economy glance regions & base-6 urgent evacuation under offscreen-combat-crisis?"
+    (define ctrl-b6 (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Zerg)
+                                                     #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+    ;; Camera starts on base-1 (32, 32) while off-screen main-army crisis is at (96, 132)
+    ;; and 6th base ('base-6) at (140, 48) emits an urgent offline-base-evac saturation directive!
+    (define evac-it
+      (sat-cmd->intent-cmd
+       (sat-directive 'harvest-gather '(97601 97602) 97699 #t 'offline-base-evac)
+       140.0 48.0 #:base-id 'base-6))
+    (define b6-evac-f #f)
+    (define rec-b6 '())
+    (for ([frame (in-range 4 280 4)])
+      (define bids
+        (list (make-camera-bid #:region-id 'base-1 #:focus-x 32.0 #:focus-y 32.0
+                               #:salience 1.12 #:urgent-crisis? #f #:min-dwell-loops 16)
+              (make-camera-bid #:region-id 'main-army #:focus-x 96.0 #:focus-y 132.0
+                               #:salience 1.02 #:urgent-crisis? #t #:min-dwell-loops 24)))
+      (define r (step-human-attention-controller! ctrl-b6 #f frame (if b6-evac-f '() (list evac-it)) bids))
+      (set! rec-b6 (cons (cons frame r) rec-b6))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands r))])
+        (when (and (= (fairplay-unit-cmd-ability-id c) 3666)
+                   (= (fairplay-unit-cmd-target-unit-tag c) 97699))
+          (set! b6-evac-f frame))))
+    (check-true (integer? b6-evac-f) "Expected base-6 urgent offline-base-evac glance to fire during combat crisis")
+    (define aud-b6
+      (audit-event-trace-fairplay (controller-step-results->trace-events (reverse rec-b6) #:initial-cam-xy '(32.0 . 32.0))
+                                  280 #:initial-cam-xy '(32.0 . 32.0) #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-b6 'metrics) 'short_dwell_violations) 0)
+    (check-equal? (hash-ref (hash-ref aud-b6 'metrics) 'offscreen_viewport_violations) 0))
+
+  (test-case "Wave 39 (d): Bound-CG off-screen mode-unroot & Prism-phase hotkeys (390, 2560, 2110, 2097, 1528, 1530) at 0 SPM"
+    (for ([ab-id '(390 1528 1530 2097 2110 2560)])
+      (check-true (set-member? GLOBAL-HOTKEY-NONE-IDS ab-id))
+      (check-true (set-member? GLOBAL-MACRO-NONE-ABILITY-IDS ab-id))
+      (check-equal? (classify-ability-locality ab-id 'none) 'global-hotkey))
+    (define ctrl-hk (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                     #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+    (attention-controller-bind-control-group! ctrl-hk 1 '(98101 98102 98103 98104))
+    (attention-controller-bind-control-group! ctrl-hk 2 '(98201))
+    (define fp-hk
+      (build-frame-perception
+       200
+       (list (hash 'id 98101 'type 'siege-tank-sieged 'x 96.0 'y 72.0 'hp 175 'max-hp 175)
+             (hash 'id 98111 'type 'siege-tank-sieged 'x 98.0 'y 72.0 'hp 175 'max-hp 175)
+             (hash 'id 98102 'type 'liberator-ag 'x 96.5 'y 72.0 'hp 180 'max-hp 180)
+             (hash 'id 98112 'type 'liberator-ag 'x 98.5 'y 72.0 'hp 180 'max-hp 180)
+             (hash 'id 98103 'type 'lurker-mp-burrowed 'x 97.0 'y 72.0 'hp 200 'max-hp 200)
+             (hash 'id 98113 'type 'lurker-mp-burrowed 'x 99.0 'y 72.0 'hp 200 'max-hp 200)
+             (hash 'id 98104 'type 'widow-mine-burrowed 'x 97.5 'y 72.0 'hp 90 'max-hp 90)
+             (hash 'id 98114 'type 'widow-mine-burrowed 'x 99.5 'y 72.0 'hp 90 'max-hp 90)
+             (hash 'id 98201 'type 'warp-prism 'x 132.0 'y 48.0 'hp 80 'max-hp 80 'shield 100 'max-shield 100)
+             (hash 'id 98211 'type 'warp-prism 'x 134.0 'y 48.0 'hp 80 'max-hp 80 'shield 100 'max-shield 100))
+       '() '() '()))
+    (define its-200
+      (map tactical-batch->intent-cmd
+           (list (tactical-command-batch 'main-army 'control-group #f 'batch-ability-no-target 'unsiege '(98101 98111) 0 #f #f #f)
+                 (tactical-command-batch 'main-army 'control-group #f 'batch-ability-no-target 'morph-liberator-aa '(98102 98112) 0 #f #f #f)
+                 (tactical-command-batch 'main-army 'control-group #f 'batch-ability-no-target 'lurker-unburrow '(98103 98113) 0 #f #f #f)
+                 (tactical-command-batch 'main-army 'control-group #f 'batch-ability-no-target 'widow-mine-unburrow '(98104 98114) 0 #f #f #f)
+                 (tactical-command-batch 'harass-prong-a 'control-group #t 'batch-ability-no-target 'morph-warp-prism-phasing '(98201 98211) 0 #f #f #f))))
+    (define r200 (step-human-attention-controller! ctrl-hk fp-hk 200 its-200))
+    (check-false (fairplay-step-result-wire-camera-action r200))
+    (define cmds200 (fairplay-step-result-wire-unit-commands r200))
+    (check-equal? (sort (map fairplay-unit-cmd-ability-id cmds200) <) '(390 1528 2097 2110 2560))
+    (check-equal? (sort (append-map fairplay-unit-cmd-unit-tags cmds200) <) '(98101 98102 98103 98104 98201))
+    ;; Step 224: bound CG 2 WarpPrism unphases back to Transport (1530) off-screen at 0 SPM while unbound 98211 is withheld
+    (define r224
+      (step-human-attention-controller!
+       ctrl-hk fp-hk 224
+       (list (tactical-batch->intent-cmd
+              (tactical-command-batch 'harass-prong-a 'control-group #f 'batch-ability-no-target 'morph-warp-prism-transport '(98201 98211) 0 #f #f #f)))))
+    (check-false (fairplay-step-result-wire-camera-action r224))
+    (check-equal? (map fairplay-unit-cmd-ability-id (fairplay-step-result-wire-unit-commands r224)) '(1530))
+    (check-equal? (fairplay-unit-cmd-unit-tags (car (fairplay-step-result-wire-unit-commands r224))) '(98201))
+    (define aud-hk
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (list (cons 200 r200) (cons 224 r224)) #:initial-cam-xy '(32.0 . 32.0))
+       300 #:initial-cam-xy '(32.0 . 32.0) #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-hk 'metrics) 'offscreen_viewport_violations) 0))
+
+  (test-case "Wave 39 (e): Orbital Supply Drop (255) CG 4 locality & cross-base HARVEST_GATHER (3666) source-worker locality"
+    ;; 1. Ability 255 (CALLDOWN_EXTRA_SUPPLIES): bound CG 4 OC -> on-screen Depot succeeds;
+    ;;    unbound off-screen OC OR off-screen target Depot is strictly withheld!
+    (define ctrl-sd (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                     #:initial-cam-x 88.0 #:initial-cam-y 64.0))
+    (attention-controller-bind-control-group! ctrl-sd 4 '(99001))
+    (define fp-sd
+      (build-frame-perception
+       200 '()
+       (list (hash 'id 99001 'type 'orbital-command 'x 32.0 'y 32.0 'energy 75.0 'build-progress 1.0)
+             (hash 'id 99002 'type 'orbital-command 'x 60.0 'y 36.0 'energy 75.0 'build-progress 1.0)
+             (hash 'id 99010 'type 'supply-depot 'x 89.0 'y 63.0 'hp 400.0 'max-hp 400.0 'build-progress 1.0)
+             (hash 'id 99011 'type 'supply-depot 'x 35.0 'y 34.0 'hp 400.0 'max-hp 400.0 'build-progress 1.0))
+       '() '() #:race 'Terran))
+    (define r-sd-leak
+      (step-human-attention-controller!
+       ctrl-sd fp-sd 200
+       (list (make-intent-cmd #:source 'macro-ability #:priority 0 #:squad-or-group-id 'base-macro-2
+                              #:unit-tags '(99002) #:ability-id 255 #:target-kind 'unit
+                              #:target-x 89.0 #:target-y 63.0 #:target-unit-tag 99010)
+             (make-intent-cmd #:source 'macro-ability #:priority 0 #:squad-or-group-id 'base-macro-1
+                              #:unit-tags '(99001) #:ability-id 255 #:target-kind 'unit
+                              #:target-x 35.0 #:target-y 34.0 #:target-unit-tag 99011))
+       (list (make-camera-bid #:region-id 'main-army #:focus-x 88.0 #:focus-y 64.0
+                              #:salience 1.25 #:urgent-crisis? #t #:min-dwell-loops 24))))
+    (check-null (fairplay-step-result-wire-unit-commands r-sd-leak))
+    (define r-sd-ok
+      (step-human-attention-controller!
+       ctrl-sd fp-sd 204
+       (list (make-intent-cmd #:source 'macro-ability #:priority 0 #:squad-or-group-id 'base-macro-3
+                              #:unit-tags '(99001) #:ability-id 255 #:target-kind 'unit
+                              #:target-x 89.0 #:target-y 63.0 #:target-unit-tag 99010))
+       (list (make-camera-bid #:region-id 'main-army #:focus-x 88.0 #:focus-y 64.0
+                              #:salience 1.25 #:urgent-crisis? #t #:min-dwell-loops 24))))
+    (define sd-cmds (fairplay-step-result-wire-unit-commands r-sd-ok))
+    (check-equal? (length sd-cmds) 1)
+    (check-equal? (fairplay-unit-cmd-ability-id (car sd-cmds)) 255)
+    (check-equal? (fairplay-unit-cmd-unit-tags (car sd-cmds)) '(99001))
+    (check-equal? (fairplay-unit-cmd-target-unit-tag (car sd-cmds)) 99010)
+
+    ;; 2. Cross-base HARVEST_GATHER (3666) locality: never selects off-screen workers or clicks off-screen patch;
+    ;;    stages on-screen source workers via minimap MOVE (16), then fires 3666 once co-screen!
+    (define fp-xf-src
+      (build-frame-perception
+       200
+       (list (hash 'id 99101 'type 'scv 'x 30.0 'y 32.0 'hp 45 'max-hp 45)
+             (hash 'id 99102 'type 'scv 'x 30.5 'y 32.0 'hp 45 'max-hp 45))
+       (list (hash 'id 99201 'type 'command-center 'x 32.0 'y 32.0 'build-progress 1.0)
+             (hash 'id 99204 'type 'command-center 'x 32.0 'y 96.0 'build-progress 1.0))
+       '() '() #:race 'Terran))
+    (define xfer-it
+      (sat-cmd->intent-cmd
+       (sat-directive 'harvest-gather '(99101 99102) 99504 #f 'inter-base-transfer)
+       26.0 96.0 #:base-id 'base-4))
+    ;; (a) Camera at destination (26, 96) with source workers 64t off-screen at (30, 32) -> 0 omniscient selection!
+    (define ctrl-dst (make-human-attention-controller #:initial-cam-x 26.0 #:initial-cam-y 96.0))
+    (attention-controller-bind-control-group! ctrl-dst 4 '(99201 99204))
+    (define r-dst (step-human-attention-controller! ctrl-dst fp-xf-src 200 (list xfer-it)))
+    (check-null (fairplay-step-result-wire-unit-commands r-dst))
+    ;; (b) Camera fixated at source base (32, 32) -> acquires source workers on-screen while withholding off-screen target click!
+    (define ctrl-src (make-human-attention-controller #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+    (attention-controller-bind-control-group! ctrl-src 4 '(99201 99204))
+    (define r-src (step-human-attention-controller! ctrl-src fp-xf-src 200 (list xfer-it)))
+    (check-null (fairplay-step-result-wire-unit-commands r-src))
+    ;; (c) Next step after dwell (frame 236 -> fixated at 240): camera jumps to base-4 (26, 96) & fires 3666 cleanly with 0 FP-8/FP-2 violations!
+    (define r-j260 (step-human-attention-controller! ctrl-src fp-xf-src 236 (list xfer-it)))
+    (check-true (fairplay-camera-move? (fairplay-step-result-wire-camera-action r-j260)))
+    (define r-g264 (step-human-attention-controller! ctrl-src fp-xf-src 240 (list xfer-it)))
+    (check-equal? (map fairplay-unit-cmd-ability-id (fairplay-step-result-wire-unit-commands r-g264)) '(3666))
+    (check-equal? (fairplay-unit-cmd-unit-tags (car (fairplay-step-result-wire-unit-commands r-g264))) '(99101 99102))
+    (define aud-xf
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (list (cons 200 r-src) (cons 236 r-j260) (cons 240 r-g264)) #:initial-cam-xy '(32.0 . 32.0))
+       320 #:initial-cam-xy '(32.0 . 32.0) #:worker-tags (seteqv 99101 99102) #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-xf 'metrics) 'decel_skips) 0)
+    (check-equal? (hash-ref (hash-ref aud-xf 'metrics) 'offscreen_viewport_violations) 0))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

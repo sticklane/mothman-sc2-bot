@@ -144,6 +144,7 @@
     ['(enemy-early-pool-or-proxy?) #t]
     ['(enemy-proxy-or-missing-prod?) #t]
     ['(enemy-cannon-rush?) #t]
+    ['(enemy-rush-detected?) #t]
     ['(enemy-1base-allin?) #t]
     [(list 'enemy-1base-allin? '#:by t)
      (not (not (mmss-or-sec->real t)))]
@@ -664,6 +665,7 @@
                   "unreachable-step-count" unreachable-cnt))))
 
   (define post-tech (hash-copy prefix-counts))
+  (define seen-tech-chain-unique-syms (mutable-seteq))
   (for ([tsym (in-list (bo-handoff-spec-tech-chain handoff))])
     (define tnode (require-race-tech-node tsym "#:handoff #:tech-chain"))
     (unless (memq (sc2-tech-node-kind tnode) '(build morph addon expand))
@@ -671,9 +673,9 @@
                 (format "'~a' in #:tech-chain is '~a', expected structure/morph/addon"
                         tsym (sc2-tech-node-kind tnode))
                 "symbol" tsym))
-    (when (and (sc2-tech-node-unique? tnode) (set-member? seen-unique-syms tsym))
+    (when (and (sc2-tech-node-unique? tnode) (set-member? seen-tech-chain-unique-syms tsym))
       (bo-fail! pb 'R6-duplicate-tech-chain
-                (format "singleton '~a' in #:tech-chain was already built in #:steps or earlier in #:tech-chain" tsym)
+                (format "singleton '~a' in #:tech-chain appears multiple times in #:tech-chain" tsym)
                 "symbol" tsym))
     (for ([p (in-list (sc2-tech-node-prereqs tnode))])
       (unless (prefix-has? post-tech p)
@@ -681,8 +683,11 @@
                   (format "'~a' in #:tech-chain is missing prerequisite '~a'" tsym p)
                   "symbol" tsym "missing-prereq" p)))
     (when (sc2-tech-node-unique? tnode)
+      (set-add! seen-tech-chain-unique-syms tsym)
       (set-add! seen-unique-syms tsym))
-    (hash-update! post-tech tsym add1 0))
+    (if (sc2-tech-node-unique? tnode)
+        (hash-set! post-tech tsym (max 1 (hash-ref post-tech tsym 0))) ; physics: 1 singleton tech structure
+        (hash-update! post-tech tsym add1 0)))
 
   ;; Rule 10c + Rule 3 on #:comp
   (define comp (bo-handoff-spec-base-comp handoff))

@@ -22,7 +22,12 @@
   (#:chrono-targets (zealot)
    #:recall-reserve-under-attack? #f)
 
-  #:branches ()
+  #:branches
+  ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
+   [(and (time>= 135.0) ; pro-data: >= 2:15 enemy proxy/home breach shifts to defend-rush
+         (or (enemy-rush-detected?)
+             (not (natural-safe?))))
+    -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff
   (#:at (all-steps-started?)
@@ -30,7 +35,7 @@
    #:release-at 360.0
    #:max-bases 1
    #:comp ([zealot 1.00])
-   #:tech-chain (assimilator cybernetics-core)
+   #:tech-chain (assimilator cybernetics-core robotics-facility twilight-council forge)
    #:upgrades (warp-gate-research))
 
   #:cheese

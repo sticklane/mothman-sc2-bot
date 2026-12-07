@@ -20,15 +20,21 @@
   #:energy
   (#:queen-policy inject-first-then-creep)
 
-  #:branches ()
+  #:branches
+  ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
+   [(enemy-cannon-rush?) -> (abort-to-handoff #:posture defend-rush)]
+   [(and (time>= 120.0) (not (natural-safe?))) ; pro-data: >= 2:00 home breach aborts 12-Pool flood
+    -> (abort-to-handoff #:posture defend-rush)]
+   [(and (time>= 165.0) (enemy-rush-detected?)) ; pro-data: >= 2:45 2-Gate Zealot hold exits to Roach defense
+    -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff
   (#:at (all-steps-started?)
    #:worker-cap 14
    #:release-at 360.0
    #:max-bases 2
-   #:comp ([zergling 0.85] [queen 0.15])
-   #:tech-chain (roach-warren)
+   #:comp ([zergling 0.55] [roach 0.30] [queen 0.15])
+   #:tech-chain (extractor roach-warren evolution-chamber)
    #:upgrades ())
 
   #:cheese

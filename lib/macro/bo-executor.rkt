@@ -30,6 +30,7 @@
          BO-HOME-THREAT-VAL-34
          BO-HOME-THREAT-VAL-18
          fp-home-threat-values
+         fp-inner-home-threat-values
          fp-in-progress-th-morph-counts
          verified-proxy-or-missing-prod?
          verified-enemy-stopped-expanding?
@@ -140,10 +141,55 @@
           'gateway #t 'warp-gate #t 'robotics-facility #t 'stargate #t
           'roach-warren #t 'baneling-nest #t 'hydralisk-den #t 'spire #t 'greater-spire #t))
 
-;; Computes `(values val-34 val-18 sup-34 real-home-threat?)` around owned TownHalls.
-;; Requires real combat threat (`>= 175.0` within 34t, OR `>= 100.0` within 18t, OR worker rush)
-;; so a single scouting worker or lone perimeter poke at 19..38t never triggers rush panic.
-(define (fp-home-threat-values fp)
+(define BO-INNER-HOME-CLUSTER-SQ   1444.0); physics: 38.0t^2 Main/Natural/3rd inner home base cluster radius squared
+
+;; Resolves inner home TownHall points (`<= 3` bases -> all owned THs; `>= 4` bases -> THs within `<= 38t` of Main).
+(define (resolve-inner-home-th-pts fp anchors-xy)
+  (define th-recs
+    (filter-map
+     (lambda (th)
+       (and (hash? th)
+            (real? (hash-ref th 'x #f))
+            (real? (hash-ref th 'y #f))
+            (let ([raw-t (or (hash-ref th 'id #f) (hash-ref th 'tag 0))])
+              (vector (if (exact-integer? raw-t) raw-t 0)
+                      (exact->inexact (hash-ref th 'x))
+                      (exact->inexact (hash-ref th 'y))))))
+     (frame-perception-ally-ths fp)))
+  (cond
+    [(null? th-recs) '()]
+    [(<= (length th-recs) 3) ; pro-data: <= 3 owned bases are all inner/midgame home bases
+     (for/list ([r (in-list th-recs)]) (cons (vector-ref r 1) (vector-ref r 2)))]
+    [else
+     (define anchor-main
+       (and (hash? anchors-xy)
+            (let ([mp (or (hash-ref anchors-xy 'main #f) (hash-ref anchors-xy 'base #f))])
+              (and (pair? mp) (real? (car mp)) (real? (cdr mp))
+                   (cons (exact->inexact (car mp)) (exact->inexact (cdr mp)))))))
+     (define main-pt
+       (or anchor-main
+           (let ([pos-tagged (filter (lambda (r) (> (vector-ref r 0) 0)) th-recs)])
+             (if (pair? pos-tagged)
+                 (let ([mrec (argmin (lambda (r) (vector-ref r 0)) pos-tagged)])
+                   (cons (vector-ref mrec 1) (vector-ref mrec 2)))
+                 (cons (vector-ref (car th-recs) 1) (vector-ref (car th-recs) 2))))))
+     (define mx (car main-pt))
+     (define my (cdr main-pt))
+     (define within-38
+       (for/list ([r (in-list th-recs)]
+                  #:when (<= (+ (sqr (- (vector-ref r 1) mx))
+                                (sqr (- (vector-ref r 2) my)))
+                             BO-INNER-HOME-CLUSTER-SQ))
+         (cons (vector-ref r 1) (vector-ref r 2))))
+     (if (pair? within-38)
+         within-38
+         (map (lambda (r) (cons (vector-ref r 1) (vector-ref r 2)))
+              (take (sort th-recs < #:key (lambda (r) (+ (sqr (- (vector-ref r 1) mx)) (sqr (- (vector-ref r 2) my)))))
+                    (min 3 (length th-recs)))))])) ; physics: <= 3 nearest surviving bases if original Main cluster wiped
+
+;; Computes `(values val-34 val-18 sup-34 real-home-threat?)` around inner owned TownHalls.
+;; Requires real combat threat (`>= 175.0` within 34t, OR `>= 100.0` within 18t, OR worker rush).
+(define (fp-inner-home-threat-values fp [anchors-xy #f])
   (if (not (frame-perception? fp))
       (values 0.0 0.0 0.0 #f)
       (let* ([ts (frame-perception-threat-summary fp)]
@@ -153,15 +199,7 @@
                  (not worker-rush?)
                  (not proxy-near?))
             (values 0.0 0.0 0.0 #f)
-            (let ([th-pts
-                   (filter-map
-                    (lambda (th)
-                      (and (hash? th)
-                           (real? (hash-ref th 'x #f))
-                           (real? (hash-ref th 'y #f))
-                           (cons (exact->inexact (hash-ref th 'x))
-                                 (exact->inexact (hash-ref th 'y)))))
-                    (frame-perception-ally-ths fp))])
+            (let ([th-pts (resolve-inner-home-th-pts fp anchors-xy)])
               (if (null? th-pts)
                   (values 0.0 0.0 0.0 #f)
                   (let* ([grid (frame-perception-enemy-all-grid fp)]
@@ -199,6 +237,9 @@
                           (>= val-34 BO-HOME-THREAT-VAL-34)
                           (>= val-18 BO-HOME-THREAT-VAL-18)))
                     (values val-34 val-18 sup-34 real-threat?))))))))
+
+(define (fp-home-threat-values fp)
+  (fp-inner-home-threat-values fp #f))
 
 ;; Scans `(frame-perception-ally-ths fp)` for active TownHall morph orders that retain their
 ;; base `unit-type` in live SC2 protobuf until morph completion (`1516 -> orbital-command`,
@@ -556,9 +597,9 @@
     (and (frame-perception? fp) (fp-enemy-near-th-26? fp)))
   (define near-home-38?
     (and (frame-perception? fp) (fp-enemy-near-th-38? fp)))
-  (define-values (home-val-34 _home-val-18 _home-sup-34 real-home-threat?)
-    (fp-home-threat-values fp))
   (define anchors (macro-step-input-anchors-xy input))
+  (define-values (home-val-34 _home-val-18 _home-sup-34 real-home-threat?)
+    (fp-inner-home-threat-values fp anchors))
   (define nat-xy (and (hash? anchors) (hash-ref anchors 'natural #f)))
   (define nat-blocked?
     (cond
@@ -892,18 +933,21 @@
                  (define mid-pb (lookup-playbook-by-id mid-id))
                  (and (bo-playbook? mid-pb)
                       (not (not (memq dst-id (playbook-direct-targets mid-pb))))))))))
-  ;; Law E.1: Whenever `override-playbook` transitions from cheese to `#f` while `cur-active-pb`
-  ;; still holds a cheese playbook, immediately graduate to `followup-build-id`!
+  ;; Law E.1: Whenever `override-playbook` transitions from cheese to `#f` or to a macro followup playbook
+  ;; while `cur-active-pb` still holds a cheese playbook, immediately graduate to the followup playbook!
   (define override-released-cheese?
-    (and (not (bo-playbook? ovr-pb))
-         (bo-playbook? cur-active-pb)
-         (bo-cheese-meta? (bo-playbook-cheese-meta cur-active-pb))))
+    (and (bo-playbook? cur-active-pb)
+         (bo-cheese-meta? (bo-playbook-cheese-meta cur-active-pb))
+         (or (not (bo-playbook? ovr-pb))
+             (not (bo-cheese-meta? (bo-playbook-cheese-meta ovr-pb))))))
   (define prelim-pb
     (cond
       [override-released-cheese?
        (set-macro-engine-state-bo-branched-reason! st 'cheese-fallback-followup)
        (set-macro-engine-state-bo-handoff-active?! st #f)
-       (resolve-cheese-followup-pb cur-active-pb race enemy-race)]
+       (if (bo-playbook? ovr-pb)
+           ovr-pb
+           (resolve-cheese-followup-pb cur-active-pb race enemy-race))]
       [(and (bo-playbook? ovr-pb)
             (bo-playbook? cur-active-pb)
             (macro-engine-state-bo-branched-reason st)
@@ -970,7 +1014,15 @@
     (max (if (frame-perception? fp) (fp-enemy-count fp 'zergling) 0)
          (if sum (ht-int (opponent-world-summary-known-unit-counts sum) 'zergling) 0)))
   (define-values (_hv34-grad _hv18-grad _hs34-grad rht-grad?)
-    (fp-home-threat-values fp))
+    (fp-inner-home-threat-values fp anchors-bo))
+  (define CROSS-REACTIVE-PB-IDS
+    '(ZvX-ANTI-EARLY-RUSH PvT-ANTI-1BASE-PROXY TvX-ANTI-PROXY-BUNKER-TANK))
+  (define std-macro-pb
+    (if (and (bo-playbook? ovr-pb)
+             (not (bo-cheese-meta? (bo-playbook-cheese-meta ovr-pb)))
+             (not (memq (bo-playbook-id ovr-pb) CROSS-REACTIVE-PB-IDS)))
+        ovr-pb
+        (lookup-default-playbook race enemy-race)))
   (define early-pool-cleared-peaceful-bo?
     (and (>= conf-eb-grad 2) ; physics: >= 2 confirmed enemy TownHalls
          (or (and (eq? enemy-race 'Zerg)
@@ -984,20 +1036,28 @@
          (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
          (not (bo-scout-signals-enemy-1base-allin? scouts))
          (not rht-grad?)))
+  (define post-rush-stabilized-bo?
+    (and (>= sec 270.0) ; pro-data: >= 4:30 post-opening stabilization releases temporary reactive lock
+         (>= (bo-eval-world-ready-bases world) 2)
+         (not rht-grad?)
+         (not enemy-rush-emergency-hold?)
+         (not (bo-scout-signals-enemy-worker-rush? scouts))
+         (>= standing-combat-sup (max 8.0 (* 0.85 imm-reach-sup))))) ; physics: >= 0.85x reachable parity
   (define reactive-deescalate-to-macro?
     (and (bo-playbook? prelim-pb)
-         (memq (bo-playbook-id prelim-pb)
-               '(ZvX-ANTI-EARLY-RUSH PvT-ANTI-1BASE-PROXY TvX-ANTI-PROXY-BUNKER-TANK))
-         (or early-pool-cleared-peaceful-bo?
-             (and (memq (bo-playbook-id prelim-pb) '(PvT-ANTI-1BASE-PROXY TvX-ANTI-PROXY-BUNKER-TANK))
-                  (>= conf-eb-grad 2) ; physics: >= 2 confirmed enemy bases cancels 1-base anti-proxy hold
-                  (not rht-grad?)))
-         (not (bo-scout-signals-enemy-worker-rush? scouts))
-         (not (bo-scout-signals-enemy-cannon-rush? scouts))
-         (not (bo-scout-signals-enemy-early-pool? scouts))
-         (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
-         (not (bo-scout-signals-enemy-1base-allin? scouts))
-         (not (bo-scout-signals-enemy-1base-double-gas? scouts))))
+         (memq (bo-playbook-id prelim-pb) CROSS-REACTIVE-PB-IDS)
+         (not (and (bo-playbook? ovr-pb) (eq? (bo-playbook-id ovr-pb) (bo-playbook-id prelim-pb))))
+         (or post-rush-stabilized-bo?
+             (and (or early-pool-cleared-peaceful-bo?
+                      (and (memq (bo-playbook-id prelim-pb) '(PvT-ANTI-1BASE-PROXY TvX-ANTI-PROXY-BUNKER-TANK))
+                           (>= conf-eb-grad 2) ; physics: >= 2 confirmed enemy bases cancels 1-base anti-proxy hold
+                           (not rht-grad?)))
+                  (not (bo-scout-signals-enemy-worker-rush? scouts))
+                  (not (bo-scout-signals-enemy-cannon-rush? scouts))
+                  (not (bo-scout-signals-enemy-early-pool? scouts))
+                  (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
+                  (not (bo-scout-signals-enemy-1base-allin? scouts))
+                  (not (bo-scout-signals-enemy-1base-double-gas? scouts))))))
   (define cheese-rush-emergency-grad?
     (and (bo-cheese-meta? prelim-cm)
          enemy-rush-emergency-hold?
@@ -1080,7 +1140,7 @@
       [reactive-deescalate-to-macro?
        (set-macro-engine-state-bo-branched-reason! st #f)
        (set-macro-engine-state-bo-handoff-active?! st #f)
-       (lookup-default-playbook race enemy-race)]
+       std-macro-pb]
       [else prelim-pb]))
 
   ;; 2. Evaluate declarative frontier & reactive branch transitions
@@ -1099,12 +1159,20 @@
                      [total-buildings (hash-set (bo-eval-world-total-buildings world) 'spine-crawler 1)])
         world))
   (define scouts-for-front
-    (if (and (eq? (macro-engine-state-bo-branched-reason st) 'cheese-deflected-followup)
-             (not rht-grad?)
-             (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
-             (not (bo-scout-signals-enemy-cannon-rush? scouts)))
-        (struct-copy bo-scout-signals scouts [enemy-1base-allin? #f])
-        scouts))
+    (cond
+      [reactive-deescalate-to-macro?
+       (struct-copy bo-scout-signals scouts
+                    [enemy-cannon-rush? #f]
+                    [enemy-early-pool? #f]
+                    [enemy-proxy-or-missing-prod? #f]
+                    [enemy-1base-allin? #f]
+                    [enemy-1base-double-gas? #f])]
+      [(and (eq? (macro-engine-state-bo-branched-reason st) 'cheese-deflected-followup)
+            (not rht-grad?)
+            (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
+            (not (bo-scout-signals-enemy-cannon-rush? scouts)))
+       (struct-copy bo-scout-signals scouts [enemy-1base-allin? #f])]
+      [else scouts]))
   (define raw-front (evaluate-bo-step-front init-pb world-for-front scouts-for-front))
   (define next-pb (bo-front-result-active-playbook raw-front))
   (define prev-pb-id (and (bo-playbook? cur-active-pb) (bo-playbook-id cur-active-pb)))
@@ -1143,6 +1211,10 @@
          core-prereqs-ok?
          (or (eq? eff-branch-reason 'cheese-rush-defend)
              (>= frame BO-CHEESE-REC-HANDOFF-FR))))
+  (define reactive-recovery-handoff?
+    (and reactive-deescalate-to-macro?
+         core-prereqs-ok?
+         (>= frame BO-CHEESE-REC-HANDOFF-FR)))
   (define handoff-safety-valve?
     (and core-prereqs-ok?
          (not (bo-cheese-meta? (bo-playbook-cheese-meta next-pb)))
@@ -1153,13 +1225,14 @@
     (or (bo-front-result-handoff-active? raw-front)
         cold-midgame-snapshot?
         cheese-recovery-handoff?
+        reactive-recovery-handoff?
         handoff-safety-valve?
         (and (not switched-pb?) (macro-engine-state-bo-handoff-active? st))))
   (set-macro-engine-state-bo-handoff-active?! st eff-handoff?)
 
   ;; Acute home rush / multi-facility flood override if playbook lacks explicit reactive branch
   (define-values (home-val-34 _home-val-18 _home-sup-34 real-home-threat?)
-    (fp-home-threat-values fp))
+    (fp-inner-home-threat-values fp anchors-bo))
   (define under-home-pressure?
     (and (frame-perception? fp)
          real-home-threat?
@@ -1226,8 +1299,50 @@
                       (bo-scout-signals-enemy-1base-double-gas? scouts))))
          (< standing-combat-sup 28.0) ; pro-data: >= 28 army supply before 3rd Nexus/CC vs 1-base opponent
          (< sec 390.0))) ; pro-data: >= 390.0s (6:30) safety timer unlocks 3rd base
+  (define BO-HANDOFF-SYNTH-BACKBONE-SYMS
+    '(engineering-bay factory starport
+      roach-warren baneling-nest evolution-chamber lair
+      robotics-facility forge twilight-council))
+  (define cross-reactive-deescalated-ho?
+    (and (bo-playbook? next-pb)
+         (memq (bo-playbook-id next-pb) '(TvX-ANTI-PROXY-BUNKER-TANK ZvX-ANTI-EARLY-RUSH))
+         (bo-playbook? std-macro-pb)
+         (not (memq eff-forced-posture '(defend-rush defend-worker-rush)))
+         (not under-home-pressure?)))
+  (define ho-source-pb
+    (if cross-reactive-deescalated-ho? std-macro-pb next-pb))
+  (when (and cross-reactive-deescalated-ho? eff-handoff?)
+    (set-macro-engine-state-active-playbook! st std-macro-pb)
+    (set-macro-engine-state-bo-branched-reason! st #f))
+  (define synth-backbone-chain
+    (if (and eff-handoff?
+             (or cheese-followup-active? reactive-recovery-handoff?)
+             (bo-playbook? ho-source-pb))
+        (let* ([tot-w (bo-eval-world-total-buildings world)]
+               [src-steps (if (pair? (bo-playbook-steps ho-source-pb))
+                              (bo-playbook-steps ho-source-pb)
+                              (if (and cheese-followup-active? (bo-playbook? std-macro-pb))
+                                  (bo-playbook-steps std-macro-pb)
+                                  '()))])
+          (remove-duplicates
+           (for/list ([s (in-list src-steps)]
+                      #:when (let ([ts (bo-step-target-sym s)])
+                               (and (memq ts BO-HANDOFF-SYNTH-BACKBONE-SYMS)
+                                    (= (count-equivalent-structures tot-w ts) 0))))
+             (bo-step-target-sym s))))
+        '()))
+  (define base-handoff-spec
+    (let ([raw-ho (if (and cross-reactive-deescalated-ho? (bo-playbook-handoff std-macro-pb))
+                      (bo-playbook-handoff std-macro-pb)
+                      (bo-front-result-handoff raw-front))])
+      (if (and (bo-handoff-spec? raw-ho) (pair? synth-backbone-chain))
+          (struct-copy bo-handoff-spec raw-ho
+                       [tech-chain (remove-duplicates
+                                    (append synth-backbone-chain
+                                            (bo-handoff-spec-tech-chain raw-ho)))])
+          raw-ho)))
   (define eff-handoff-spec
-    (let ([raw-ho (bo-front-result-handoff raw-front)])
+    (let ([raw-ho base-handoff-spec])
       (if (not unscouted-pvp-b3-hold?)
           raw-ho
           (let ([cap-b (max 2 (bo-eval-world-total-bases world))])
@@ -1243,11 +1358,11 @@
                                    eff-wc
                                    (max orig-rs 390.0) ; pro-data: 390.0s unscouted PvP B*=3 release
                                    (if orig-mb (min orig-mb cap-b) cap-b)))
-                (bo-handoff-spec #t (hasheq) '() '() #f 390.0 cap-b)))))) ; pro-data: 390.0s PvP B*=3 hold
+                (bo-handoff-spec #t (hasheq) synth-backbone-chain '() #f 390.0 cap-b)))))) ; pro-data: 390.0s PvP B*=3 hold
 
   (define front
     (bo-front-result
-     next-pb
+     (if (and cross-reactive-deescalated-ho? eff-handoff?) std-macro-pb next-pb)
      (or (bo-front-result-branched-reason raw-front)
          (macro-engine-state-bo-branched-reason st))
      eff-handoff?

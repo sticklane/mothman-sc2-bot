@@ -1261,10 +1261,11 @@
           (define val (or (fp-sym-meta-val meta) (fast-fl (hash-ref u 'value 50.0) 50.0)))
           (when (> tag 0)
             (hash-set! ally-by-tag tag u))
-          (hash-inc! ally-total-counts sym)
-          (if done?
-              (hash-inc! ally-counts sym)
-              (hash-inc! ally-in-prog-counts sym))
+          (unless hall?
+            (hash-inc! ally-total-counts sym)
+            (if done?
+                (hash-inc! ally-counts sym)
+                (hash-inc! ally-in-prog-counts sym)))
           (when has-xy?
             (define entry (fp-entry tag x y val sup air? #f sym u efl))
             (grid-insert! ally-all-cells x y entry)
@@ -1288,8 +1289,9 @@
             (if air?
                 (set! ally-air-combat-rev (cons u ally-air-combat-rev))
                 (set! ally-ground-combat-rev (cons u ally-ground-combat-rev)))
-            (set! ally-army-supply (fl+ ally-army-supply sup))
-            (set! ally-army-val (fl+ ally-army-val val)))
+            (unless hall?
+              (set! ally-army-supply (fl+ ally-army-supply sup))
+              (set! ally-army-val (fl+ ally-army-val val))))
           ;; Injured high-value / non-worker Queen Transfuse candidates
           (when (and done? (not is-worker?) (fl>= hp 0.0))
             (define mhp (extract-max-hp u))

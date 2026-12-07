@@ -26,7 +26,11 @@
   #:energy
   (#:mule-policy immediate #:scan-reserve-sec 260.0)
 
-  #:branches ()
+  #:branches
+  ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
+   [(enemy-cannon-rush?) -> (abort-to-handoff #:posture defend-rush)]
+   [(and (time>= 135.0) (not (natural-safe?))) ; pro-data: >= 2:15 home breach shifts to defend-rush
+    -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff
   (#:at (all-steps-started?)
@@ -34,7 +38,7 @@
    #:release-at 390.0
    #:max-bases 1
    #:comp ([cyclone 0.45] [marine 0.25] [widow-mine 0.15] [viking-fighter 0.15])
-   #:tech-chain ()
+   #:tech-chain (factory factory-techlab starport engineering-bay)
    #:upgrades ())
 
   #:cheese

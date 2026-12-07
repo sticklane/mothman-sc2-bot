@@ -6,6 +6,7 @@
          racket/set
          "../lib/bot-runtime.rkt"
          (prefix-in pl: "../lib/sc2-placement.rkt")
+         (prefix-in wsat: "../lib/plan/worker-saturation-policy.rkt")
          (prefix-in fp2: "../lib/fairplay/human-attention-controller.rkt"))
 
 ;; -----------------------------------------------------------------------------
@@ -760,3 +761,281 @@
   (define cmds-ready (fp2:fairplay-step-result-wire-unit-commands (hash-ref r-ready 'fairplay-step-result)))
   (check-true (not (eq? (findf (lambda (c) (= (fp2:fairplay-unit-cmd-ability-id c) 4126)) cmds-ready) #f))
               "Expected Energy Recharge (4126) to fire again after >= 1344f cooldown"))
+
+;; -----------------------------------------------------------------------------
+;; (i) W39 Crept-Tile SupplyDepot Rejection + 8-Base Outer SupplyDepot Spillover
+;; -----------------------------------------------------------------------------
+(test-case "W39: non-Zerg SupplyDepot rejects crept tiles (creep-ref > 0) and spills cleanly across 8 bases without occupied fallback"
+  ;; 1. Partial creep on Main plateau: creep covers all of Main except 28..35 x 26..33
+  (define partial-creep-fn
+    (lambda (ix iy)
+      (if (and (<= (dist2d ix iy 36.5 36.5) 18.0)
+               (not (and (>= ix 28) (<= ix 35) (>= iy 26) (<= iy 33))))
+          1 0)))
+  (define partial-crept-grids
+    (hash-set (make-fresh-map-grids) 'creep-ref partial-creep-fn))
+  (define main-oc (hash 'id 8101 'type 'orbital-command 'x 36.5 'y 36.5 'build-progress 1.0))
+  (define-values (sd-x1 sd-y1)
+    (pl:solve-pro-simcity-layout-placement
+     'supply-depot 'Terran 36.5 36.5 62.5 38.5
+     #:enemy-x 163.5 #:enemy-y 163.5 #:ally-bldgs (list main-oc)
+     #:mineral-patches mineral-patches #:geysers geysers
+     #:expansion-pads (map (lambda (p) (hash 'x (car p) 'y (cdr p))) base-pads)
+     #:map-grids partial-crept-grids #:enemy-race 'Zerg #:placement-dir 'main))
+  (check-true (pl:footprint-free-of-creep? sd-x1 sd-y1 1.0 1.0 partial-creep-fn)
+              (format "Expected SupplyDepot footprint free of creep, got (~a,~a)" sd-x1 sd-y1))
+
+  ;; 2. Full Main+Natural creep + crowded Main (including occupied (43.0, 41.0) = (+ base-x 6.5, + base-y 4.5))
+  ;;    across an 8-base Terran -> SupplyDepot spills to an uncrept owned outer base ring!
+  (define main-nat-creep-fn
+    (lambda (ix iy)
+      (if (or (<= (dist2d ix iy 36.5 36.5) 20.0)
+              (<= (dist2d ix iy 62.5 38.5) 18.0))
+          1 0)))
+  (define crept-8b-grids
+    (hash-set (make-fresh-map-grids) 'creep-ref main-nat-creep-fn))
+  (define t8-ths
+    (for/list ([bp (in-list own-pads)] [i (in-range 8)])
+      (hash 'id (+ 8200 i) 'type 'orbital-command 'x (car bp) 'y (cdr bp)
+            'hp 1500.0 'max-hp 1500.0 'energy 25.0 'build-progress 1.0
+            'assigned-harvesters 10 'ideal-harvesters 16)))
+  (define t8-main-crowd
+    (cons (hash 'id 8299 'type 'supply-depot 'x 43.0 'y 41.0 'hp 400.0 'max-hp 400.0 'build-progress 1.0)
+          (for/list ([k (in-range 14)])
+            (hash 'id (+ 8220 k) 'type 'supply-depot
+                  'x (+ 27.0 (* (modulo k 5) 2.5)) 'y (+ 27.0 (* (quotient k 5) 2.5))
+                  'hp 400.0 'max-hp 400.0 'build-progress 1.0))))
+  (define-values (sd-x2 sd-y2)
+    (pl:solve-pro-simcity-layout-placement
+     'supply-depot 'Terran 38.5 70.5 44.5 76.5
+     #:enemy-x 163.5 #:enemy-y 163.5
+     #:ally-bldgs (append t8-ths t8-main-crowd)
+     #:mineral-patches mineral-patches #:geysers geysers
+     #:expansion-pads (map (lambda (p) (hash 'x (car p) 'y (cdr p))) base-pads)
+     #:map-grids crept-8b-grids #:enemy-race 'Zerg #:placement-dir 'auto #:allow-choke-wall? #f))
+  (check-true (pl:footprint-free-of-creep? sd-x2 sd-y2 1.0 1.0 main-nat-creep-fn))
+  (check-true (> (dist2d sd-x2 sd-y2 43.0 41.0) 3.0) "Never fall back to occupied (+ base-x 6.5, + base-y 4.5)")
+  (check-true (<= (dist2d sd-x2 sd-y2 38.5 70.5) 16.0) "Expected outer 3rd-base SupplyDepot safe-ring placement"))
+
+;; -----------------------------------------------------------------------------
+;; (j) W39 Home-Clamped Terran Landing (<= 34.0t from Main) & >= 1008f Lift Cooldown
+;; -----------------------------------------------------------------------------
+(test-case "W39: lifted Terran Starport/Barracks clamps landing to <= 34.0t safe home perimeter and stamps >= 1008f lift cooldown"
+  (define tl-rt (make-live-bot-runtime #:race 'Terran))
+  (define tl-ths
+    (for/list ([bp (in-list (take own-pads 6))] [i (in-range 6)])
+      (hash 'id (+ 8400 i) 'type 'orbital-command 'x (car bp) 'y (cdr bp)
+            'hp 1500.0 'max-hp 1500.0 'energy 25.0 'build-progress 1.0
+            'assigned-harvesters 12 'ideal-harvesters 16)))
+  (define tl-crowd
+    (append
+     (for/list ([k (in-range 10)])
+       (hash 'id (+ 8420 k) 'type 'supply-depot 'x (+ 27.0 (* (modulo k 5) 2.5)) 'y (+ 27.0 (* (quotient k 5) 2.5))
+             'hp 400.0 'max-hp 400.0 'build-progress 1.0))
+     (for/list ([k (in-range 5)])
+       (hash 'id (+ 8440 k) 'type 'barracks 'x (+ 28.5 (* k 3.5)) 'y 42.5 'hp 1000.0 'max-hp 1000.0 'build-progress 1.0))))
+  (define fly-sp
+    (hash 'id 8490 'type 'starport-flying 'x 36.5 'y 36.5 'flying? #t 'is-flying #t
+          'hp 1300.0 'max-hp 1300.0 'build-progress 1.0 'order-ability-id 0 'order-count 0))
+  (define enemy-at-outer
+    (list (hash 'id 8901 'type 'stalker 'x 75.5 'y 69.5 'hp 80.0 'max-hp 80.0 'shield 80.0 'max-shield 80.0)))
+  (define tl-scvs
+    (for/list ([k (in-range 32)])
+      (hash 'id (+ 8500 k) 'type 'scv 'x 36.5 'y 38.5 'hp 45.0 'max-hp 45.0 'order-ability-id 3666)))
+  (define (mk-tl-obs f)
+    (hash 'frame f 'engine-mode 'v2 'race 'Terran 'enemy-race 'Protoss 'opponent-requested-race 'Protoss
+          'map-grids (make-fresh-map-grids) 'map-width W 'map-height H
+          'minerals 100 'gas 50 'supply-used 60 'supply-cap 110 'mineral-harvesters 32 'gas-harvesters 0
+          'base-x 36.5 'base-y 36.5 'natural-x 62.5 'natural-y 38.5 'third-x 38.5 'third-y 70.5
+          'enemy-x 163.5 'enemy-y 163.5
+          'expansion-pads (map (lambda (p) (hash 'x (car p) 'y (cdr p))) base-pads)
+          'mineral-patches mineral-patches 'vespene-geysers geysers
+          'ally-units tl-scvs 'ally-buildings (append tl-ths tl-crowd (list fly-sp))
+          'enemy-units enemy-at-outer 'enemy-buildings '()
+          'researched-upgrades '() 'pending-upgrades '()))
+  (define sp-land-cmd
+    (for/or ([f (in-list '(5000 5004 5008 5012))])
+      (define res (step-live-bot-runtime! tl-rt (mk-tl-obs f)))
+      (define cmds (fp2:fairplay-step-result-wire-unit-commands (hash-ref res 'fairplay-step-result)))
+      (findf (lambda (c) (and (= (fp2:fairplay-unit-cmd-ability-id c) 3678)
+                              (memv 8490 (fp2:fairplay-unit-cmd-unit-tags c))))
+             cmds)))
+  (check-true (not (eq? sp-land-cmd #f)) "Expected flying Starport 8490 to emit LAND (3678)")
+  (define sp-lx (fp2:fairplay-unit-cmd-target-x sp-land-cmd))
+  (define sp-ly (fp2:fairplay-unit-cmd-target-y sp-land-cmd))
+  (check-true (<= (dist2d sp-lx sp-ly 36.5 36.5) 34.0)
+              (format "Expected Starport LAND <= 34.0t from Main, got (~a,~a) dist=~a"
+                      sp-lx sp-ly (dist2d sp-lx sp-ly 36.5 36.5)))
+  (define cd-ht (hash-ref (rt-l2-scratch tl-rt) 'v2-terran-lift-cd-ht #f))
+  (check-true (and (hash? cd-ht) (>= (- (hash-ref cd-ht 8490 0) 5000) 1008))
+              "Expected >= 1008f (45.0s) per-tag lift cooldown in v2-terran-lift-cd-ht"))
+
+;; -----------------------------------------------------------------------------
+;; (k) W39 Orbital Extra Supplies (255) When Supply-Blocked + < 100e MULE Reserve
+;; -----------------------------------------------------------------------------
+(test-case "W39: supply-blocked Terran (< 192 cap) emits Orbital Extra Supplies (255) on unbuffed Depot and holds < 100e Orbital out of MULEs"
+  (define sd-rt (make-live-bot-runtime #:race 'Terran))
+  (define oc-60e
+    (hash 'id 8601 'type 'orbital-command 'x 36.5 'y 36.5 'hp 1500.0 'max-hp 1500.0
+          'energy 60.0 'build-progress 1.0 'assigned-harvesters 16 'ideal-harvesters 16 'order-count 0))
+  (define dep-unbuffed
+    (hash 'id 8602 'type 'supply-depot-lowered 'x 40.0 'y 36.0 'hp 400.0 'max-hp 400.0
+          'build-progress 1.0 'lowered? #t 'buffs '()))
+  (define rax-1
+    (hash 'id 8603 'type 'barracks 'x 32.5 'y 40.5 'hp 1000.0 'max-hp 1000.0 'build-progress 1.0 'order-count 0))
+  (define sd-scvs
+    (for/list ([k (in-range 16)])
+      (hash 'id (+ 8610 k) 'type 'scv 'x 36.5 'y 38.5 'hp 45.0 'max-hp 45.0 'order-ability-id 3666)))
+  (define (mk-sd-obs f)
+    (hash 'frame f 'engine-mode 'v2 'race 'Terran 'enemy-race 'Zerg 'opponent-requested-race 'Zerg
+          'map-grids (make-fresh-map-grids) 'map-width W 'map-height H
+          'minerals 150 'gas 50 'supply-used 46 'supply-cap 46 'pending-supply-points 0
+          'mineral-harvesters 16 'gas-harvesters 0
+          'base-x 36.5 'base-y 36.5 'natural-x 62.5 'natural-y 38.5 'third-x 38.5 'third-y 70.5
+          'enemy-x 163.5 'enemy-y 163.5
+          'mineral-patches mineral-patches 'vespene-geysers geysers
+          'ally-units sd-scvs 'ally-buildings (list oc-60e dep-unbuffed rax-1)
+          'enemy-units '() 'enemy-buildings '()
+          'researched-upgrades '() 'pending-upgrades '()))
+  (define sd-step
+    (for/or ([f (in-list '(5200 5204 5208))])
+      (define res (step-live-bot-runtime! sd-rt (mk-sd-obs f)))
+      (define cmds (fp2:fairplay-step-result-wire-unit-commands (hash-ref res 'fairplay-step-result)))
+      (define c255 (findf (lambda (c) (= (fp2:fairplay-unit-cmd-ability-id c) 255)) cmds))
+      (and c255 (cons c255 cmds))))
+  (check-true (pair? sd-step) "Expected supply-blocked Orbital (60e) to emit CALLDOWN_EXTRASUPPLIES (255)")
+  (define cmd-255 (car sd-step))
+  (define same-step-cmds (cdr sd-step))
+  (check-equal? (fp2:fairplay-unit-cmd-unit-tags cmd-255) '(8601))
+  (check-equal? (fp2:fairplay-unit-cmd-target-unit-tag cmd-255) 8602)
+  ;; Verify 60e (< 100e) Orbital 8601 was held OUT of CALLDOWN_MULE (171) on that step!
+  (check-false (findf (lambda (c) (= (fp2:fairplay-unit-cmd-ability-id c) 171)) same-step-cmds)
+               "60e Orbital casting Extra Supplies (255) must not also queue MULE (171) unless energy >= 100"))
+
+;; -----------------------------------------------------------------------------
+;; (l) W39 vc 'follow-up -> followup-build-id Switch, Posture Release & Worker-Rush Retention
+;; -----------------------------------------------------------------------------
+(test-case "W39: vc 'follow-up switches to followup-build-id & releases cheese-commit posture, and defend-worker-rush retains healthy defenders"
+  (define vc-rt (make-live-bot-runtime #:race 'Terran))
+  (set-rt-cheese-mode?! vc-rt #t)
+  (define vc-cc (hash 'id 9101 'type 'command-center 'x 36.5 'y 36.5 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0 'order-count 0))
+  (define vc-dep (hash 'id 9102 'type 'supply-depot-lowered 'x 40.0 'y 36.0 'hp 400.0 'max-hp 400.0 'build-progress 1.0))
+  (define vc-rax (hash 'id 9103 'type 'barracks 'x 112.5 'y 112.5 'hp 1000.0 'max-hp 1000.0 'build-progress 1.0 'order-count 0))
+  (define vc-scvs
+    (for/list ([k (in-range 16)])
+      (hash 'id (+ 9120 k) 'type 'scv 'x 36.5 'y 38.5 'hp 45.0 'max-hp 45.0 'order-ability-id 3666)))
+  (define vc-marines
+    (for/list ([k (in-range 8)])
+      (hash 'id (+ 9150 k) 'type 'marine 'x 135.0 'y 158.0 'hp 45.0 'max-hp 45.0)))
+  (define (mk-vc-obs f mins eths)
+    (hash 'frame f 'engine-mode 'v2 'race 'Terran 'enemy-race 'Zerg 'opponent-requested-race 'Zerg
+          'map-grids (make-fresh-map-grids) 'map-width W 'map-height H
+          'minerals mins 'gas 0 'supply-used 24 'supply-cap 31 'mineral-harvesters 16 'gas-harvesters 0
+          'base-x 36.5 'base-y 36.5 'natural-x 62.5 'natural-y 38.5 'third-x 38.5 'third-y 70.5
+          'enemy-x 163.5 'enemy-y 163.5 'enemy-natural-x 137.5 'enemy-natural-y 161.5
+          'expansion-pads (map (lambda (p) (hash 'x (car p) 'y (cdr p))) base-pads)
+          'mineral-patches mineral-patches 'vespene-geysers geysers
+          'ally-units (append vc-scvs vc-marines) 'ally-buildings (list vc-cc vc-dep vc-rax)
+          'enemy-units '() 'enemy-buildings eths
+          'researched-upgrades '() 'pending-upgrades '()))
+  ;; Step 1 at f=4200 (187.5s) with enemy Natural Hatchery visible -> 'commit / 'cheese-commit
+  (step-live-bot-runtime! vc-rt (mk-vc-obs 4200 150 (list (hash 'id 9901 'type 'hatchery 'x 137.5 'y 161.5 'hp 1500.0 'max-hp 1500.0))))
+  (check-equal? (live-bot-runtime-posture vc-rt) 'cheese-commit)
+  ;; Step 2 at f=5000 (223.2s >= edge-sec & >= 30s post-commit, 450M bank) -> 'follow-up!
+  (step-live-bot-runtime! vc-rt (mk-vc-obs 5000 450 '()))
+  (check-equal? (rt-cheese-phase vc-rt) 'follow-up)
+  (check-true (symbol? (hash-ref (rt-cheese-state vc-rt) 'followup-build-id #f))
+              "Expected cheese-sync-state! to populate followup-build-id on 'follow-up transition")
+  (check-not-equal? (live-bot-runtime-posture vc-rt) 'cheese-commit
+                    "Expected 'follow-up transition to immediately release 'cheese-commit posture")
+
+  ;; Worker-Rush Defender Retention: 5 enemy Probes within 10t of Main TownHall + 2 friendly Marines (2.0..4.0 supply)
+  ;; -> healthy pulled SCVs remain in v2-sticky-def-worker-tags and receive 0 HARVEST_GATHER (3666) peel orders!
+  (define wr-rt (make-live-bot-runtime #:race 'Terran))
+  (define enemy-rushers
+    (for/list ([k (in-range 5)])
+      (hash 'id (+ 9300 k) 'type 'probe 'x (+ 37.5 (* 0.4 k)) 'y 37.5 'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0 'order-ability-id 23)))
+  (define (mk-wr-obs f n-marines)
+    (hash 'frame f 'engine-mode 'v2 'race 'Terran 'enemy-race 'Protoss 'opponent-requested-race 'Protoss
+          'minerals 100 'gas 0 'supply-used (+ 16 n-marines) 'supply-cap 23
+          'base-x 36.5 'base-y 36.5 'natural-x 62.5 'natural-y 38.5 'third-x 38.5 'third-y 70.5 'enemy-x 163.5 'enemy-y 163.5
+          'mineral-patches mineral-patches 'vespene-geysers geysers
+          'ally-units (append vc-scvs (for/list ([k (in-range n-marines)])
+                                        (hash 'id (+ 9350 k) 'type 'marine 'x 38.0 'y 38.0 'hp 45.0 'max-hp 45.0)))
+          'ally-buildings (list vc-cc vc-dep) 'enemy-units enemy-rushers 'enemy-buildings '()))
+  (step-live-bot-runtime! wr-rt (mk-wr-obs 900 0))
+  (define sticky-0 (hash-ref (rt-l2-scratch wr-rt) 'v2-sticky-def-worker-tags '()))
+  (check-true (>= (length sticky-0) 5) "Expected >= 5 SCVs pulled against 5-Probe worker rush")
+  (define res-wr2 (step-live-bot-runtime! wr-rt (mk-wr-obs 904 4)))
+  (void res-wr2)
+  (define sticky-4 (hash-ref (rt-l2-scratch wr-rt) 'v2-sticky-def-worker-tags '()))
+  (check-true (>= (length sticky-4) (length sticky-0))
+              "Healthy defending SCVs must NOT be peeled off when 4 Marines spawn while >= 3 enemy workers remain within 15t"))
+
+;; -----------------------------------------------------------------------------
+;; (m) W39 Nuke Red-Dot (EffectId=7) >= 11.5t Evacuation & Urgent Post-4:30 Depleted Transfers
+;; -----------------------------------------------------------------------------
+(test-case "W39: Nuke red-dot (EffectId=7 / nuke-points) triggers urgent camera glance & >= 4-unit >= 11.5t evacuation Move, and post-4:30 depleted bases transfer urgently"
+  (define nk-rt (make-live-bot-runtime #:race 'Terran))
+  (define nk-ths
+    (list (hash 'id 9501 'type 'orbital-command 'x 36.5 'y 36.5 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0 'assigned-harvesters 16 'ideal-harvesters 16)
+          (hash 'id 9502 'type 'orbital-command 'x 62.5 'y 38.5 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0 'assigned-harvesters 8 'ideal-harvesters 16)))
+  (define nat-scvs
+    (for/list ([k (in-range 8)])
+      (hash 'id (+ 9520 k) 'type 'scv 'x (+ 61.5 (* 0.3 k)) 'y 39.5 'hp 45.0 'max-hp 45.0 'order-ability-id 3666)))
+  (define front-marines
+    (for/list ([k (in-range 10)])
+      (hash 'id (+ 9550 k) 'type 'marine 'x (+ 115.0 (* 0.4 k)) 'y 115.0 'hp 45.0 'max-hp 45.0)))
+  (define (mk-nk-obs f with-nuke?)
+    (hash 'frame f 'engine-mode 'v2 'race 'Terran 'enemy-race 'Terran 'opponent-requested-race 'Terran
+          'map-grids (make-fresh-map-grids) 'map-width W 'map-height H
+          'minerals 200 'gas 100 'supply-used 40 'supply-cap 62
+          'base-x 36.5 'base-y 36.5 'natural-x 62.5 'natural-y 38.5 'third-x 38.5 'third-y 70.5 'enemy-x 163.5 'enemy-y 163.5
+          'mineral-patches mineral-patches 'vespene-geysers geysers
+          'ally-units (append nat-scvs front-marines) 'ally-buildings nk-ths
+          'enemy-units '() 'enemy-buildings '()
+          'effects (if with-nuke? (list (hash 'effect-id 7 'x 62.5 'y 38.5)) '())))
+  ;; Pull camera to front army (115, 115) first so Natural (62.5, 38.5) is off-screen
+  (for ([f (in-list '(8980 8984 8988 8992 8996))])
+    (step-live-bot-runtime! nk-rt (mk-nk-obs f #f)))
+  ;; Drop Nuke red dot (EffectId=7) on Natural (62.5, 38.5) at f=9000..9032 -> urgent 'nuke-evac glance + >= 4-unit Move >= 11.5t clear!
+  (define evac-cmd
+    (for/or ([f (in-range 9000 9036 4)])
+      (define res (step-live-bot-runtime! nk-rt (mk-nk-obs f #t)))
+      (define cmds (fp2:fairplay-step-result-wire-unit-commands (hash-ref res 'fairplay-step-result)))
+      ;; Verify 0 HARVEST_GATHER (3666) issued to any endangered Natural SCV (FP-2 protection)!
+      (for ([c (in-list cmds)])
+        (when (= (fp2:fairplay-unit-cmd-ability-id c) 3666)
+          (for ([ut (in-list (fp2:fairplay-unit-cmd-unit-tags c))])
+            (check-false (<= 9520 ut 9527) "Evacuating Natural SCV must never receive HARVEST_GATHER (3666)"))))
+      (findf (lambda (c)
+               (and (= (fp2:fairplay-unit-cmd-ability-id c) 16)
+                    (ormap (lambda (ut) (<= 9520 ut 9527)) (fp2:fairplay-unit-cmd-unit-tags c))))
+             cmds)))
+  (check-true (not (eq? evac-cmd #f)) "Expected off-screen Natural SCVs under Nuke red dot to glance and emit evacuation MOVE (16)")
+  (check-true (>= (length (fp2:fairplay-unit-cmd-unit-tags evac-cmd)) 4)
+              "Expected >= 4-unit batched evacuation cohort")
+  (check-true (>= (dist2d (fp2:fairplay-unit-cmd-target-x evac-cmd)
+                          (fp2:fairplay-unit-cmd-target-y evac-cmd)
+                          62.5 38.5)
+                  11.5)
+              "Expected Nuke evacuation MOVE target >= 11.5t clear of Nuke red dot (62.5, 38.5)")
+
+  ;; Post-4:30 (loop = 7000 > 6048) depleted base (>= 6 surplus workers on 1-patch Main -> open 2nd base) marks transfer urgent? = #t
+  (define ws-st (wsat:make-worker-sat-state))
+  (define dep-b1 (wsat:sat-base-info 1 'orbital-command 36.5 36.5 #t #f 10 2 #f '(9800)))
+  (define open-b2 (wsat:sat-base-info 2 'orbital-command 62.5 38.5 #t #f 2 16 #f '(9801 9802 9803 9804 9805 9806)))
+  (define b2-mins
+    (cons (wsat:sat-mineral-info 9800 32.0 36.5 150 1 #t)
+          (for/list ([k (in-range 6)])
+            (wsat:sat-mineral-info (+ 9801 k) (+ 64.0 (* 0.5 k)) 42.0 1500 2 #t))))
+  (define b1-ws
+    (for/list ([k (in-range 10)])
+      (wsat:sat-worker-info (+ 9820 k) 'scv (+ 36.5 (* 0.2 k)) 37.5 298 9800 #f #f #f #f)))
+  (define dirs
+    (wsat:evaluate-worker-saturation-policy!
+     ws-st #:loop 7000 #:race 'Terran #:minerals 200 #:gas 100
+     #:workers b1-ws #:bases (list dep-b1 open-b2) #:gas-buildings '() #:minerals-fields b2-mins #:mules '()))
+  (define xfer-d (findf (lambda (d) (eq? (wsat:sat-directive-reason d) 'inter-base-transfer)) dirs))
+  (check-true (and (not (eq? xfer-d #f)) (wsat:sat-directive-urgent? xfer-d))
+              "Expected post-4:30 depleted-base (>= 6 surplus workers) transfer to set urgent? = #t"))

@@ -41,6 +41,11 @@
   #:handoff
   (#:at (all-steps-started?)
    #:comp ([marine 0.32] [marauder 0.15] [siege-tank 0.25] [viking-fighter 0.14] [medivac 0.14])
-   #:tech-chain (barracks-reactor engineering-bay armory)
-   #:upgrades (terran-infantry-weapons-1 combat-shield terran-infantry-armor-1
-               terran-infantry-weapons-2 terran-ship-weapons-1)))
+   #:tech-chain (barracks-techlab barracks-reactor factory factory-techlab starport starport-techlab engineering-bay armory)
+   #:upgrades (combat-shield concussive-shells
+               terran-infantry-weapons-1 terran-infantry-armor-1
+               terran-vehicle-weapons-1 terran-vehicle-and-ship-plating-1 terran-ship-weapons-1
+               terran-infantry-weapons-2 terran-infantry-armor-2
+               terran-vehicle-weapons-2 terran-vehicle-and-ship-plating-2 terran-ship-weapons-2
+               terran-infantry-weapons-3 terran-infantry-armor-3
+               terran-vehicle-weapons-3 terran-vehicle-and-ship-plating-3 terran-ship-weapons-3)))

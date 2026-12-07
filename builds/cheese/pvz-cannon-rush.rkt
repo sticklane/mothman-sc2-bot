@@ -24,7 +24,10 @@
   (#:chrono-targets (probe stalker warp-gate-research)
    #:recall-reserve-under-attack? #t)
 
-  #:branches ()
+  #:branches
+  ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
+   [(and (time>= 135.0) (not (natural-safe?))) ; pro-data: >= 2:15 home breach shifts to defend-rush
+    -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff
   (#:at (all-steps-started?)
@@ -32,7 +35,7 @@
    #:release-at 360.0
    #:max-bases 2
    #:comp ([stalker 0.50] [adept 0.25] [zealot 0.25])
-   #:tech-chain ()
+   #:tech-chain (gateway assimilator cybernetics-core robotics-facility twilight-council forge)
    #:upgrades (warp-gate-research))
 
   #:cheese

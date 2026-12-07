@@ -24,6 +24,9 @@
          "../neural/goal-cortex.rkt"
          "tactics-types.rkt"
          "combat-sim.rkt"
+         (only-in "transport-drop-micro.rkt"
+                  COUNTER-DROP-DEFENSE-POWER-MULT
+                  COUNTER-DROP-MAX-ARMY-PULL-FRACTION)
          (only-in "concave-positioning.rkt"
                   compute-active-mining-spine-anchor))
 
@@ -1739,6 +1742,59 @@
                (record-eta! osym (fl* (fl- 1.0 pf) dur) pf)]))))))
   best-eta)
 
+(define (peel-proportional-home-defenders!
+         reg frame hx hy invading-val invading-fly-val
+         flying-only? hd-now reinf-now main-now)
+  (define (uval ee)
+    (flmax 25.0 (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym ee))))) ; physics: 25.0 min combat unit value
+  (define cur-hd-val (for/fold ([s 0.0]) ([ee (in-list hd-now)]) (fl+ s (uval ee))))
+  (define cur-aa-val
+    (for/fold ([s 0.0]) ([ee (in-list hd-now)])
+      (if (ally-entry-has-aa-dps? ee) (fl+ s (uval ee)) s)))
+  (define reinf-val (for/fold ([s 0.0]) ([ee (in-list reinf-now)]) (fl+ s (uval ee))))
+  (define main-val (for/fold ([s 0.0]) ([ee (in-list main-now)]) (fl+ s (uval ee))))
+  (define tot-val (fl+ cur-hd-val (fl+ reinf-val main-val)))
+  (define tot-cnt (+ (length hd-now) (length reinf-now) (length main-now)))
+  (define max-hd-val (fl* COUNTER-DROP-MAX-ARMY-PULL-FRACTION tot-val))
+  (define req-hd-val (flmin max-hd-val (fl* COUNTER-DROP-DEFENSE-POWER-MULT invading-val)))
+  (define req-aa-val
+    (if (fl> invading-fly-val 0.0) (flmin max-hd-val (fl* COUNTER-DROP-DEFENSE-POWER-MULT invading-fly-val)) 0.0))
+  (define min-fp8-cnt (if (>= tot-cnt 8) 4 1)) ; pro-data: >=4 FP8 defender cohort when live-combat>=8
+  (define min-main-keep (if (>= (length main-now) 8) 4 1)) ; pro-data: keep >=4 forward cohort in main-army
+  (define reinf-tags (make-hasheqv))
+  (for ([ee (in-list reinf-now)]) (hash-set! reinf-tags (fp-entry-tag ee) #t))
+  (define (peel-cost ee)
+    (fl+ (dist2d (fp-entry-x ee) (fp-entry-y ee) hx hy)
+         (fl+ (if (hash-has-key? reinf-tags (fp-entry-tag ee)) -16.0 0.0) ; governor-param: prefer staging units
+              (if (hash-ref SLOW-NON-RETREATABLE-SYMS (fp-entry-sym ee) #f) 24.0 0.0)))) ; governor-param: keep slow siege forward
+  (define base-sorted
+    (sort (filter (lambda (ee) (or (not flying-only?) (ally-entry-has-aa-dps? ee)))
+                  (append reinf-now main-now))
+          fl< #:key peel-cost))
+  (define picked (make-hasheqv))
+  (define-values (av1 _aav1 cnt1 mrem1)
+    (for/fold ([av cur-hd-val] [aav cur-aa-val] [cnt (length hd-now)] [mrem (length main-now)])
+              ([ee (in-list base-sorted)] #:when (ally-entry-has-aa-dps? ee))
+      (define v (uval ee))
+      (define t (fp-entry-tag ee))
+      (define from-m? (not (hash-has-key? reinf-tags t)))
+      (if (and (fl< aav req-aa-val) (fl<= (fl+ av v) max-hd-val) (or (not from-m?) (> mrem min-main-keep)))
+          (begin (hash-set! picked t #t) (assign-tag! reg t 'home-defense frame)
+                 (values (fl+ av v) (fl+ aav v) (+ cnt 1) (if from-m? (- mrem 1) mrem)))
+          (values av aav cnt mrem))))
+  (for/fold ([av av1] [cnt cnt1] [mrem mrem1])
+            ([ee (in-list base-sorted)] #:when (not (hash-has-key? picked (fp-entry-tag ee))))
+    (define v (uval ee))
+    (define t (fp-entry-tag ee))
+    (define from-m? (not (hash-has-key? reinf-tags t)))
+    (if (and (or (fl< av req-hd-val) (< cnt min-fp8-cnt))
+             (fl<= (fl+ av v) max-hd-val)
+             (or (not from-m?) (> mrem min-main-keep)))
+        (begin (assign-tag! reg t 'home-defense frame)
+               (values (fl+ av v) (+ cnt 1) (if from-m? (- mrem 1) mrem)))
+        (values av cnt mrem)))
+  (void))
+
 (define (step-squad-registry! reg fp owm intent
                               #:ally-upgrades [ally-upgrades '()]
                               #:chokes [chokes '()]
@@ -2280,10 +2336,39 @@
            (enemy-rec-flying? he))))
 
   (when home-breach?
-    ;; Only pull ReinforceStaging into HomeDefense when NOT pooling at rearward anchor under Law 1
+    (define (non-worker-def-entry? ee)
+      (not (memq (fp-entry-sym ee) '(scv probe drone drone-burrowed))))
+    (define (entry-def-val ee)
+      (flmax 25.0 (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym ee))))) ; physics: 25.0 min combat unit value
+    (define-values (invading-home-val invading-fly-val)
+      (if (null? real-home-combat-enemies)
+          (values (fl* 50.0 (exact->inexact (length home-enemies))) 0.0) ; physics: 50.0 worker rush unit value
+          (for/fold ([iv 0.0] [fv 0.0]) ([he (in-list real-home-combat-enemies)])
+            (define es (rec-sym he))
+            (define uh (rec-hash he))
+            (define base-v (flmax 25.0 (sim-unit-profile-value (lookup-sim-unit-profile es)))) ; physics: 25.0 min threat value
+            (define cargo-v
+              (if (memq es '(medivac warp-prism warp-prism-phasing overlord-transport))
+                  (fl* 50.0 (to-fl (and (hash? uh) (hash-ref uh 'cargo-space-taken 0)) 0.0)) ; physics: ~50 res/cargo slot
+                  0.0))
+            (define ev (fl+ base-v cargo-v))
+            (values (fl+ iv ev) (if (enemy-rec-flying? he) (fl+ fv ev) fv)))))
+    (define main-pre0 (filter non-worker-def-entry? (entries-for 'main-army)))
+    (define-values (mcx-pre0 mcy-pre0 _msup-pre0 _msp-pre0)
+      (entries-centroid-and-supply main-pre0 (car home-xy) (cdr home-xy)))
+    (define main-val-pre0
+      (for/fold ([mv 0.0]) ([ee (in-list main-pre0)]) (fl+ mv (entry-def-val ee))))
+    (define proportional-home-peel?
+      (and (pair? main-pre0)
+           (fl> (dist2d mcx-pre0 mcy-pre0 (car home-xy) (cdr home-xy)) OWN-TERRITORY-RADIUS-TILES)
+           (not (fl> invading-home-val (fl* 0.45 main-val-pre0))))) ; governor-param: >0.45x main-army marks full-army breach
+    ;; Pull home ReinforceStaging into HomeDefense first (keeping forward >38t convoy near MainArmy intact)
     (unless outer-siege-regroup?
       (for ([ee (in-list (entries-for 'reinforce-staging))]
-            #:when (or (not home-breach-flying-only?) (ally-entry-has-aa-dps? ee)))
+            #:when (and (or (not home-breach-flying-only?) (ally-entry-has-aa-dps? ee))
+                        (or (not proportional-home-peel?)
+                            (fl<= (min-dist-to-own-bases (fp-entry-x ee) (fp-entry-y ee)) OWN-TERRITORY-RADIUS-TILES)
+                            (fl> (dist2d (fp-entry-x ee) (fp-entry-y ee) mcx-pre0 mcy-pre0) 22.0)))) ; physics: 22.0t forward link radius
         (assign-tag! reg (fp-entry-tag ee) 'home-defense frame)))
     ;; Evaluate whether HomeDefense alone holds the breach
     (define hd-tags (squad-registry-tags-for reg 'home-defense))
@@ -2296,14 +2381,19 @@
                                       #:chokes chokes
                                       #:allow-orbital-scan? (macro-tactical-intent-allow-orbital-scan? intent)
                                       #:posture 'defend-rush))
-    (when (or (null? hd-tags)
-              (fl< (sim-verdict-trade-ratio hd-verdict) 1.0)
-              (fl< (sim-verdict-surviving-value-frac hd-verdict) 0.35)) ; governor-param: home defense emergency threshold
-      ;; Recall MainArmy unless it is actively wiping enemy townhall in cheese-commit
-      (unless (eq? (macro-tactical-intent-posture intent) 'cheese-commit)
-        (for ([ee (in-list (entries-for 'main-army))]
-              #:when (or (not home-breach-flying-only?) (ally-entry-has-aa-dps? ee)))
-          (assign-tag! reg (fp-entry-tag ee) 'home-defense frame))))
+    (when (and (not (eq? (macro-tactical-intent-posture intent) 'cheese-commit))
+               (or (null? hd-tags)
+                   (fl< (sim-verdict-trade-ratio hd-verdict) 1.0) ; governor-param: 1.0x parity floor
+                   (fl< (sim-verdict-surviving-value-frac hd-verdict) 0.35))) ; governor-param: home defense emergency threshold
+      (if (not proportional-home-peel?)
+          (for ([ee (in-list (entries-for 'main-army))]
+                #:when (or (not home-breach-flying-only?) (ally-entry-has-aa-dps? ee)))
+            (assign-tag! reg (fp-entry-tag ee) 'home-defense frame))
+          (peel-proportional-home-defenders!
+           reg frame hd-enemy-x hd-enemy-y invading-home-val invading-fly-val
+           home-breach-flying-only? (filter non-worker-def-entry? (entries-for 'home-defense))
+           (filter non-worker-def-entry? (entries-for 'reinforce-staging))
+           (filter non-worker-def-entry? (entries-for 'main-army)))))
     ;; When two own bases are breached > 24t apart by real combat raiders, split closer defenders into MainArmy
     (when (and secondary-home-breach-pt (not outer-siege-regroup?))
       (define hx2 (car secondary-home-breach-pt))

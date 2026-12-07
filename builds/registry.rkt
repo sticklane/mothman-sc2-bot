@@ -358,13 +358,15 @@
               [fu-ho (bo-playbook-handoff fu-pb)]
               [fu-bo (playbook->legacy-build-order-spec fu-pb)]
               [comp-keys (hash-keys (bo-handoff-spec-base-comp fu-ho))])
-         (hasheq 'max-bases (or (bo-handoff-spec-max-bases fu-ho) 3)
-                 'worker-cap (or (bo-handoff-spec-worker-cap fu-ho) 44)
+         (hasheq 'followup-build-id (bo-playbook-id fu-pb)
+                 'max-bases (or (bo-handoff-spec-max-bases fu-ho) 3) ; pro-data: 3-base macro followup floor
+                 'worker-cap (or (bo-handoff-spec-worker-cap fu-ho) 44) ; pro-data: 44-worker macro followup floor
                  'bo-steps (build-order-spec-steps fu-bo)
                  'army-comp comp-keys
+                 'tech-chain (bo-handoff-spec-tech-chain fu-ho)
                  'tech-upgrades (bo-handoff-spec-upgrade-chain fu-ho)
-                 'edge-sec (max 165.0 (- fb-sec 185.0))
-                 'held-sec (max 215.0 (- fb-sec 135.0))
+                 'edge-sec (max 165.0 (- fb-sec 185.0)) ; pro-data: >= 2:45 early damage followup onset
+                 'held-sec (max 215.0 (- fb-sec 135.0)) ; pro-data: >= 3:35 held-cheese followup onset
                  'graduate-sec fb-sec))))
 
 ;; -----------------------------------------------------------------------------

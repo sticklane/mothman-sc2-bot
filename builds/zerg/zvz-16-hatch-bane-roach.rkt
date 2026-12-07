@@ -37,6 +37,8 @@
   #:handoff
   (#:at (all-steps-started?)
    #:comp ([roach 0.40] [ravager 0.15] [hydralisk 0.20] [lurker 0.10] [zergling 0.10] [baneling 0.05])
-   #:tech-chain (hydralisk-den lurker-den infestation-pit hive)
-   #:upgrades (zerg-missile-weapons-1 glial-reconstitution grooved-spines
-               zerg-ground-armor-1 zerg-missile-weapons-2 adaptive-talons seismic-spines)))
+   #:tech-chain (baneling-nest roach-warren evolution-chamber lair hydralisk-den lurker-den infestation-pit hive)
+   #:upgrades (zerg-missile-weapons-1 glial-reconstitution zerg-ground-armor-1
+               zerg-missile-weapons-2 zerg-ground-armor-2
+               adaptive-talons seismic-spines
+               zerg-missile-weapons-3 zerg-ground-armor-3)))

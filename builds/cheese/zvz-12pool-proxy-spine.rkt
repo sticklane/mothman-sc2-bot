@@ -17,15 +17,21 @@
   #:energy
   (#:queen-policy inject-first-then-creep)
 
-  #:branches ()
+  #:branches
+  ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
+   [(enemy-cannon-rush?) -> (abort-to-handoff #:posture defend-rush)]
+   [(and (time>= 120.0) (not (natural-safe?))) ; pro-data: >= 2:00 home breach aborts proxy spine commit
+    -> (abort-to-handoff #:posture defend-rush)]
+   [(and (time>= 165.0) (enemy-rush-detected?)) ; pro-data: >= 2:45 enemy rush/hold exits to Roach defense
+    -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff
   (#:at (all-steps-started?)
    #:worker-cap 15
    #:release-at 360.0
    #:max-bases 1
-   #:comp ([zergling 1.00])
-   #:tech-chain ()
+   #:comp ([zergling 0.70] [roach 0.20] [queen 0.10])
+   #:tech-chain (extractor roach-warren evolution-chamber)
    #:upgrades ())
 
   #:cheese

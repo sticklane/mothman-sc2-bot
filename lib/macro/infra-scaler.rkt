@@ -397,8 +397,10 @@
     (define multi-sp-mixed?
       (and (eq? fac 'starport)
            (>= n-rdy 2)
-           (or (and cap-air-addon?
-                    (= (count-equivalent-structures rdy 'fusion-core) 0)) ; physics: pre-FusionCore >= 2 Starports vs capital air enforces 1 TechLab (Raven Matrix) + 1+ Reactor (Vikings)
+           (or cap-air-addon? ; physics: >= 2 Starports vs capital air or post-FusionCore always guarantees >= 1 TechLab
+               (> (count-equivalent-structures tot 'fusion-core) 0)
+               (>= (ht-fl comp-mix 'raven 0.0) 0.05) ; governor-param: >= 0.05 Raven share guarantees >= 1 StarportTechLab
+               (>= (ht-fl comp-mix 'battlecruiser 0.0) 0.05) ; governor-param: >= 0.05 BC share guarantees >= 1 StarportTechLab
                (and (>= sp-rx-share 0.12) ; governor-param: >= 0.12 Viking/Medivac/Lib share keeps >= 1 Starport Reactor
                     (>= sp-tl-share 0.08))))) ; governor-param: >= 0.08 Raven/BC/Banshee share keeps >= 1 Starport TechLab
     (define marauder-share (ht-fl comp-mix 'marauder 0.0))
@@ -448,9 +450,10 @@
         [multi-sp-mixed?
          (clamp-int raw-target-tl
                     1
-                    (if (and (>= n-rdy 4) (>= sp-rx-share 0.20)) ; pro-data: >= 4 Starports with >= 20% Viking/Medivac keeps >= 2 Reactors
-                        (- n-rdy 2)
-                        (sub1 n-rdy)))]
+                    (cond
+                      [(and (>= n-rdy 4) (>= sp-rx-share 0.20)) (- n-rdy 2)] ; pro-data: >= 4 Starports with >= 20% Viking/Medivac keeps >= 2 Reactors
+                      [(>= sp-rx-share 0.08) (sub1 n-rdy)] ; governor-param: >= 8% Reactor share keeps >= 1 Starport Reactor
+                      [else n-rdy]))]
         [(and (eq? fac 'barracks) (>= n-rdy 2) (> marine-share 0.15))
          (min (sub1 n-rdy) raw-target-tl)] ; physics: keep >= 1 Reactor for Marines whenever Marine share > 0.15
         [else raw-target-tl]))
@@ -538,7 +541,8 @@
   (for/hasheq ([(k v) (in-hash out)]) (values k v)))
 
 (define (run-infra-scaler! ledger input bo-front we-plan comp-mix
-                           #:reserve-air-hunter-supply? [reserve-air-hunter-supply? #f])
+                           #:reserve-air-hunter-supply? [reserve-air-hunter-supply? #f]
+                           #:allow-backbone-reserve? [allow-backbone-reserve? #t])
   (define race (macro-step-input-race input))
   (define enemy-race (macro-step-input-enemy-race input))
   (define frame (macro-step-input-frame input))
@@ -873,9 +877,11 @@
        (define protoss-tech-heavy?
          (and (eq? race 'Protoss)
               (>= (+ robo-share sg-share) INFRA-MECH-AIR-HEAVY-SHARE)
-              (or (>= sg-share 0.30) ; pro-data: >= 30% Stargate fleet share justifies Skytoss Gateway reduction
+              (or (>= sg-share 0.30) ; pro-data: >= 30% Stargate fleet share justifies Skytoss Gateway pacing
                   (> (count-equivalent-structures tot 'fleet-beacon) 0)
-                  (and sum (opponent-world-summary-requires-anti-air? sum)))))
+                  (and sum
+                       (opponent-world-summary-requires-anti-air? sum)
+                       (>= sg-share 0.22))))) ; pro-data: >= 22% Stargate share prevents ground Robo wars classifying as Skytoss
 
        (define pro-prim-cap
          (if (eq? race 'Terran)
@@ -888,7 +894,10 @@
                 (count-equivalent-structures tot 'starport))
              (+ (count-equivalent-structures tot 'robotics-facility)
                 (count-equivalent-structures tot 'stargate))))
-       (define total-backbone-floor (* 2 (min r-bases 3))) ; pro-data: >= 2 * min(r_bases, 3) total combat facilities
+       (define total-backbone-floor
+         (if (and (eq? race 'Protoss) (= r-bases 3))
+             7 ; pro-data: 3-base Protoss scales to >= 6..7 total production structures (>= 5 WarpGates + Robo/SG)
+             (* 2 (min r-bases 3)))) ; pro-data: >= 2 * min(r_bases, 3) total combat facilities
        (define prim-backbone-floor
          (if (and (>= r-bases 2)
                   (or (>= workers 28) (>= avail-m 400.0))) ; pro-data: >= 2 bases & >= 28w enforces Gate/Rax backbone
@@ -900,11 +909,11 @@
                   [(< rax-share 0.35) (min 4 (+ 2 (quotient (max 0 (- r-bases 2)) 2)))] ; pro-data: 2..4 Barracks mixed Mech/Air
                   [else               (min 5 (+ 2 (sub1 r-bases)))])]
                [protoss-tech-heavy?
-                ;; Preserve Warp-Gate buffer (3 on 2b, 4 on 3b, 5-6 on 4b, 6-8 on 5b) without 11-14 Gate mineral dump!
+                ;; Preserve Warp-Gate density (3 on 2b, >= 5 & 6..7 total on 3b, 5-6 on 4b, 6-8 on 5b)
                 (cond
                   [(>= r-bases 5) (if (>= avail-m 1200.0) 8 6)] ; pro-data: 6..8 Warp-Gates alongside Stargate/Robo fleet
                   [(= r-bases 4)  (if (or (>= workers 64) (>= avail-m 900.0)) 6 5)] ; pro-data: >= 5..6 Warp-Gates on 4 Nexuses
-                  [(= r-bases 3)  4] ; pro-data: 4 Warp-Gates on 3 Nexuses when Robo+Stargate >= 0.45
+                  [(= r-bases 3)  (max 5 (- 7 other-combat-facs))] ; pro-data: >= 5 Warp-Gates and >= 6..7 total production on 3 Nexuses
                   [else           3])]
                [else
                 (let ([bb (max (- total-backbone-floor other-combat-facs)
@@ -1188,13 +1197,23 @@
              (define starved-prim-backbone?
                (and (memq f '(barracks gateway))
                     (< have-tot f-min))) ; pro-data: recover primary Gate/Rax backbone up to f-min without Robo/Fac lock
+             (define open-sg-cap-hm
+               (if (and (eq? f 'gateway)
+                        protoss-tech-heavy?
+                        (> (ledger-open-slot-count ledger 'stargate) 0)
+                        (>= (resource-ledger-avail-gas ledger) 150)) ; physics: >= 150G ready for Tempest/VoidRay on open Stargate
+                   250 ; physics: reserve 250M for ready Stargate unit before extra Gateway
+                   0))
              (define min-liquidity-ok?
-               (or (= have-tot 0)
-                   starved-prim-backbone?
-                   (not has-open-high-gas-slot?)
-                   (< (resource-ledger-avail-gas ledger) 100) ; physics: < 100G means high-gas slot is gas-waiting anyway
-                   (>= (resource-ledger-avail-min ledger)
-                       (+ (sc2-tech-node-min-cost fnode) 150)))) ; physics: 150M reserve keeps ready Siege Tank/Immortal slot fed
+               (and (or (= open-sg-cap-hm 0)
+                        (>= (resource-ledger-avail-min ledger)
+                            (+ (sc2-tech-node-min-cost fnode) open-sg-cap-hm)))
+                    (or (= have-tot 0)
+                        starved-prim-backbone?
+                        (not has-open-high-gas-slot?)
+                        (< (resource-ledger-avail-gas ledger) 100) ; physics: < 100G means high-gas slot is gas-waiting anyway
+                        (>= (resource-ledger-avail-min ledger)
+                            (+ (sc2-tech-node-min-cost fnode) 150))))) ; physics: 150M reserve keeps ready Siege Tank/Immortal slot fed
              (define want-cap-sp2-early?
                (and (eq? f 'starport)
                     terran-cap-air-active?
@@ -1222,7 +1241,8 @@
                  ;; when `have_tot < prim_backbone_floor` or `(avail_gas >= 400 & open_slots == 0)`
                  ;; so mineral filler never starves 150M Gateways/Barracks while gas floats!
                  (define want-backbone-res?
-                   (and (memq f '(barracks gateway))
+                   (and allow-backbone-reserve?
+                        (memq f '(barracks gateway))
                         (= pend 0)
                         (<= (length (resource-ledger-reservations ledger)) 1)
                         (not (memq posture '(defend-worker-rush defend-rush)))
@@ -1442,6 +1462,11 @@
                           1]
                          [else 0])))]
         [else
+         (define mech-air-combat-w
+           (max 0.0 (- mech-air-w (ht-fl comp-mix 'medivac 0.0))))
+         (define mech-air-armory-due?
+           (or (>= mech-air-combat-w 0.32) ; pro-data: >= 0.32 Factory+Starport combat weight unlocks T1-core Armory #1/#2
+               (enemy-capital-or-heavy-air-input? input)))
          (define want-ebay
            (cond
              [(and (>= bio-w 0.35) (>= r-bases 3) (>= workers INFRA-DUAL-BAY-MIN-WORKERS) safe?)
@@ -1453,11 +1478,12 @@
                (memq 'terran-infantry-armor-1 r-upgs)))
          (define want-armory
            (cond
-             [(and (>= mech-air-w 0.65) (>= r-bases 3) (>= workers 44)) ; pro-data: >= 65% Mech/Air on 3b unlocks Armory #2
+             [(and mech-air-armory-due? (>= r-bases 3) (>= workers 44)) ; pro-data: >= 32% Mech/Air or capital-air on 3b unlocks Armory #2
               2]
-             [(and (>= r-bases 3) (>= workers 44)
-                   (or (>= mech-air-w 0.22)
-                       (and (>= bio-w 0.35) any-inf-1-done?))) ; physics: Armory #1 required for +2/+2 Infantry & Vehicle upgrades
+             [(or (and mech-air-armory-due? (>= r-bases 2) (>= workers 36)) ; pro-data: >= 2b & >= 36w Mech/Air unlocks Armory #1
+                  (and (>= r-bases 3) (>= workers 44)
+                       (or (>= mech-air-w 0.22)
+                           (and (>= bio-w 0.35) any-inf-1-done?)))) ; physics: Armory #1 required for +2/+2 Infantry & Vehicle upgrades
               1]
              [else 0]))
          (list (vector 'engineering-bay want-ebay)
@@ -1500,13 +1526,18 @@
                    (not hold-min-for-ready-tank?)
                    (tech-prereqs-ready? bay-sym rdy units r-upgs))
           (define bnode (lookup-sc2-tech-node bay-sym))
+          (define armory-mech-air-t1?
+            (and (eq? bay-sym 'armory)
+                 (or (>= (max 0.0 (- mech-air-w (ht-fl comp-mix 'medivac 0.0))) 0.32) ; pro-data: >= 0.32 Fac+Starport combat share promotes Armory to T1-core
+                     (enemy-capital-or-heavy-air-input? input))))
           (define first-bay-overdue?
             (and (= have-bays 0)
-                 (not (eq? bay-sym 'armory))
-                 (>= r-bases 3) ; pro-data: >= 3 bases overdue 1st Evo/EBay/Forge guard
-                 (>= workers 48) ; pro-data: >= 48w mature 3-base economy
-                 (>= sec 450.0) ; pro-data: >= 7:30 overdue 0-bay catchup
-                 (>= g-upg-bay 0.35))) ; governor-param: >= 0.35 neural upgrade activation
+                 (or (not (eq? bay-sym 'armory)) armory-mech-air-t1?)
+                 (or armory-mech-air-t1?
+                     (and (>= r-bases 3) ; pro-data: >= 3 bases overdue 1st Evo/EBay/Forge/Armory guard
+                          (>= workers 48) ; pro-data: >= 48w mature 3-base economy
+                          (>= sec 450.0) ; pro-data: >= 7:30 overdue 0-bay catchup
+                          (>= g-upg-bay 0.35))))) ; governor-param: >= 0.35 neural upgrade activation
           (define zerg-combat-evo-due?
             (and (eq? bay-sym 'evolution-chamber)
                  zerg-ground-combat-active?))
@@ -1517,16 +1548,18 @@
           (define second-bay-reserve?
             (and (= have-bays 1)
                  (= eff-want-bays 2)
-                 (not (eq? bay-sym 'armory))
+                 (or (not (eq? bay-sym 'armory)) armory-mech-air-t1?)
                  (or (>= r-bases 3)
                      (and zerg-combat-evo-due?
                           (or (>= t-bases 3)
-                              (and (>= r-bases 2) (not (eq? enemy-race 'Zerg)))))) ; pro-data: >= 2 bases ZvT/ZvP war or >= 3 total bases sustains 75M 2nd Evo escrow
-                 (>= workers (if zerg-combat-evo-due? (if (eq? enemy-race 'Zerg) 35 24) 48)) ; pro-data: >= 24w ZvT/ZvP combat, >= 35w ZvZ, >= 48w standard
+                              (and (>= r-bases 2) (not (eq? enemy-race 'Zerg)))))) ; pro-data: >= 2 bases ZvT/ZvP war or >= 3 total bases sustains 2nd bay escrow
+                 (>= workers (cond [zerg-combat-evo-due? (if (eq? enemy-race 'Zerg) 35 24)]
+                                   [armory-mech-air-t1? 44] ; pro-data: >= 44w 3-base Mech/Air unlocks 2nd Armory escrow
+                                   [else 48])) ; pro-data: >= 24w ZvT/ZvP combat, >= 35w ZvZ, >= 48w standard
                  (>= (resource-ledger-avail-min ledger) (if zerg-combat-evo-due? 0 75)) ; physics: >= 0M combat Evo escrow, >= 75M standard
                  (>= r-m 8.0))) ; physics: >= 8.0 M/s mineral collection rate
           (define b-tier
-            (if (or first-bay-overdue? zerg-evo-reserve? second-bay-reserve?) 'T1-core 'T2-macro))
+            (if (or armory-mech-air-t1? first-bay-overdue? zerg-evo-reserve? second-bay-reserve?) 'T1-core 'T2-macro))
           (define breq
             (ledger-request bay-sym
                             'infra
@@ -1549,7 +1582,9 @@
                                 (>= r-m 6.0))) ; physics: >= 6.0 M/s funds 75M Evo in <= 12.5s
                        (not (eq? posture 'defend-worker-rush))
                        (<= (length (resource-ledger-reservations ledger))
-                           (if zerg-combat-evo-due? 2 0))) ; governor-param: 0 active reservations in peaceful macro prevents >45s escrow starvation
+                           (cond [zerg-combat-evo-due? 2]
+                                 [armory-mech-air-t1? 1] ; governor-param: <= 1 prior reservation allows Mech/Air Armory escrow
+                                 [else 0]))) ; governor-param: 0 active reservations in peaceful macro prevents >45s escrow starvation
               (ledger-reserve! ledger (struct-copy ledger-request breq [tier 'T1-core]))))))))
 
   ;; 5. Terran Addon Stoichiometry

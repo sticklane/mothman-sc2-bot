@@ -1930,7 +1930,7 @@
                          (>= (th-effective-assigned th) donor-min-workers)))
                   online-ready-townhalls)
           '()))
-    (define-values (src-th _src-surplus transfer-limit transfer-eligible?)
+    (define-values (src-th src-surplus transfer-limit transfer-eligible?)
       (cond
         [(pair? over-townhalls)
          (define sth (first over-townhalls))
@@ -2038,10 +2038,13 @@
                    (for ([wtag (in-list admitted)])
                      (hash-set! patch-assign-ht wtag bmtag)
                      (hash-set! xfer-cd-ht wtag (+ cur-loop 96))))) ; governor-param: 96f (~4.3s) per-worker transfer cooldown
+                (define depleted-base-urgent-xfer?
+                  (and (> cur-loop 6048) ; pro-data: >4:30 (6048f) post-opening depleted-base resaturation window
+                       (>= src-surplus 6))) ; pro-data: >=6 surplus workers on depleted/mined-out base marks urgent resaturation
                 (emit-dir! 'harvest-gather
                            xfer-wtags
                            bmtag
-                           early-natural-split?
+                           (or early-natural-split? depleted-base-urgent-xfer?)
                            (if early-natural-split?
                                'early-natural-transfer
                                'inter-base-transfer)))

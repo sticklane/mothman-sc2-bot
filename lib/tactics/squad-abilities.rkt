@@ -1288,6 +1288,141 @@
 ;; 4. Focused On-Camera Squad Ability & Mode Pass
 ;; -----------------------------------------------------------------------------
 
+(define (pass-0d-any-real-enemy-within? fp ux uy radius)
+  (for/or ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) ux uy radius))])
+    (define euh (fp-entry-unit ee))
+    (and (not (memq (fp-entry-sym ee) '(larva egg)))
+         (not (and (hash? euh)
+                   (or (eqv? (hash-ref euh 'alliance #f) 3) ; physics: SC2 neutral alliance 3
+                       (eq? (hash-ref euh 'alliance #f) 'neutral)
+                       (eq? (hash-ref euh 'destructible? #f) #t)))))))
+
+(define (pass-0d-offscreen-unroot-main!
+         fp squad-view budget frame cam-x cam-y map-home-x map-home-y map-enemy-x map-enemy-y
+         push-target-xy known-enemy-pts owner-lookup mode-ht0d sw-ht0d acted-tags emit-batch! rem-off-fn)
+  (define sid (squad-view-id squad-view))
+  (define sstate (squad-view-state squad-view))
+  (define scx (squad-view-centroid-x squad-view))
+  (define scy (squad-view-centroid-y squad-view))
+  (define fix0d? (fairplay-tactical-budget-camera-fixated? budget))
+  (define (in-main? uid)
+    (if owner-lookup
+        (eq? (owner-lookup uid) 'main-army)
+        (and (eq? sid 'main-army)
+             (or (null? (squad-view-unit-tags squad-view))
+                 (not (not (memv uid (squad-view-unit-tags squad-view))))))))
+  (define-values (gx gy)
+    (cond
+      [(and (eq? sid 'main-army) (eq? sstate 'retreat)) (values map-home-x map-home-y)]
+      [(and (pair? push-target-xy) (real? (car push-target-xy)) (real? (cdr push-target-xy)))
+       (values (to-fl (car push-target-xy) map-enemy-x) (to-fl (cdr push-target-xy) map-enemy-y))]
+      [(and (pair? known-enemy-pts) (pair? (car known-enemy-pts)))
+       (values (to-fl (caar known-enemy-pts) map-enemy-x) (to-fl (cdar known-enemy-pts) map-enemy-y))]
+      [else (values map-enemy-x map-enemy-y)]))
+  (define main-us
+    (for/fold ([acc '()]) ([ae (in-list (frame-perception-ally-combat-units fp))])
+      (define u (if (fp-entry? ae) (fp-entry-unit ae) ae))
+      (define uid (if (hash? u) (uh-tag u) 0))
+      (if (and (> uid 0) (in-main? uid)) (cons u acc) acc)))
+  (when (pair? main-us)
+    (define-values (vg-x vg-y vg-d)
+      (for/fold ([bx (if (eq? sid 'main-army) scx #f)]
+                 [by (if (eq? sid 'main-army) scy #f)]
+                 [bd (if (eq? sid 'main-army) (dist2d scx scy gx gy) 1e9)]) ; physics: 1e9 sentinel distance
+                ([u (in-list main-us)])
+        (define-values (ux uy) (uh-xy u cam-x cam-y))
+        (define dg (dist2d ux uy gx gy))
+        (if (fl< dg bd) (values ux uy dg) (values bx by bd))))
+    (when vg-x
+      (define by-ab (make-hasheq))
+      (for ([u (in-list main-us)])
+        (define uid (uh-tag u))
+        (define usym (uh-sym u))
+        (define unroot-ab
+          (cond [(eq? usym 'siege-tank-sieged) 'unsiege]
+                [(eq? usym 'liberator-ag) 'morph-liberator-aa]
+                [(or (memq usym '(lurker-burrowed lurker-mp-burrowed))
+                     (and (memq usym '(lurker lurker-mp)) (zerg-unit-burrowed? u 'lurker-burrowed)))
+                 'lurker-unburrow]
+                [(or (eq? usym 'widow-mine-burrowed)
+                     (and (eq? usym 'widow-mine)
+                          (or (eq? (hash-ref u 'burrowed #f) #t) (eq? (hash-ref u 'is-burrowed #f) #t))))
+                 'widow-mine-unburrow]
+                [else #f]))
+        (define pf (max (hash-ref mode-ht0d uid -9999)
+                        (hash-ref sw-ht0d uid -9999)
+                        (hash-ref mode-ht0d (cons uid 'offscreen-burrow-try) -9999)))
+        (when (and unroot-ab
+                   (not (hash-has-key? acted-tags uid))
+                   (or (< pf 0) (< frame pf) (>= (- frame pf) UNIT-MODE-MORPH-DWELL-MIN-FRAMES))
+                   (>= (- frame (hash-ref mode-ht0d (cons uid 'offscreen-unroot-try) -9999)) 16)) ; physics: 16f off-screen retry cd
+          (define-values (ux uy) (uh-xy u cam-x cam-y))
+          (when (and (not (and fix0d? (point-in-budget-viewport? budget ux uy)))
+                     (fl> (dist2d ux uy vg-x vg-y) 20.0) ; physics: >20.0t stranded behind advancing squad vanguard
+                     (fl> (dist2d ux uy gx gy) vg-d)
+                     (not (pass-0d-any-real-enemy-within? fp ux uy 15.0))) ; physics: 15.0t zero-enemy unroot clearance
+            (hash-set! by-ab unroot-ab (cons uid (hash-ref by-ab unroot-ab '()))))))
+      (for ([ab (in-list '(unsiege morph-liberator-aa lurker-unburrow widow-mine-unburrow))]
+            #:when (and (> (rem-off-fn) 0) (pair? (hash-ref by-ab ab '()))))
+        (define tags (reverse (hash-ref by-ab ab '())))
+        (when (emit-batch!
+               (tactical-command-batch 'main-army 'control-group #f
+                                       'batch-ability-no-target ab tags 0 #f #f #f))
+          (for ([uid (in-list tags)] #:when (hash-has-key? acted-tags uid))
+            (hash-set! mode-ht0d (cons uid 'offscreen-unroot-try) frame)))))))
+
+(define (pass-0d-offscreen-prism-phase!
+         fp squad-view budget frame cam-x cam-y map-home-x map-home-y
+         push-target-xy harass-anchor-xy resolved-batch-owner mode-ht0d sw-ht0d acted-tags emit-batch! rem-off-fn)
+  (define sid (squad-view-id squad-view))
+  (define scx (squad-view-centroid-x squad-view))
+  (define scy (squad-view-centroid-y squad-view))
+  (define fix0d? (fairplay-tactical-budget-camera-fixated? budget))
+  (define raw-anchors
+    (cond [(and (pair? harass-anchor-xy) (real? (car harass-anchor-xy)) (real? (cdr harass-anchor-xy)))
+           (list (cons (to-fl (car harass-anchor-xy) -999.0) (to-fl (cdr harass-anchor-xy) -999.0)))] ; physics: -999 sentinel
+          [(list? harass-anchor-xy)
+           (for/fold ([acc '()]) ([p (in-list harass-anchor-xy)])
+             (if (and (pair? p) (real? (car p)) (real? (cdr p)))
+                 (cons (cons (to-fl (car p) -999.0) (to-fl (cdr p) -999.0)) acc) ; physics: -999 sentinel
+                 acc))]
+          [else '()]))
+  (for ([te (in-list (frame-perception-ally-transports fp))] #:when (> (rem-off-fn) 0))
+    (define tr-u (if (fp-entry? te) (fp-entry-unit te) te))
+    (define tr-id (if (hash? tr-u) (uh-tag tr-u) 0))
+    (define tr-sym (if (hash? tr-u) (uh-sym tr-u) 'unknown))
+    (define tr-sid (and (> tr-id 0) (resolved-batch-owner tr-id sid)))
+    (define pf (max (hash-ref mode-ht0d tr-id -9999) (hash-ref sw-ht0d tr-id -9999)))
+    (when (and (> tr-id 0)
+               (eq? tr-sym 'warp-prism)
+               (memq tr-sid '(harass-prong-a harass-prong-b))
+               (not (hash-has-key? acted-tags tr-id))
+               (fl<= (+ (to-fl (hash-ref tr-u 'cargo-space-taken 0) 0.0)
+                        (if (pair? (hash-ref tr-u 'passengers #f)) 1.0 0.0)) 0.0) ; physics: 0 cargo unloaded Prism
+               (or (< pf 0) (< frame pf) (>= (- frame pf) UNIT-MODE-MORPH-DWELL-MIN-FRAMES))
+               (>= (- frame (hash-ref mode-ht0d (cons tr-id 'offscreen-prism-try) -9999)) 16)) ; physics: 16f retry cd
+      (define-values (trx try) (uh-xy tr-u cam-x cam-y))
+      (define cand-anchors
+        (if (pair? raw-anchors)
+            raw-anchors
+            (append (if (and (pair? push-target-xy) (real? (car push-target-xy)) (real? (cdr push-target-xy)))
+                        (list (cons (to-fl (car push-target-xy) -999.0) (to-fl (cdr push-target-xy) -999.0))) '()) ; physics: -999 sentinel
+                    (if (and (memq sid '(harass-prong-a harass-prong-b))
+                             (null? (let ([v (hash-ref tr-u 'orders '())]) (if (list? v) v '()))))
+                        (list (cons scx scy)) '()))))
+      (define parked-at-anchor?
+        (for/or ([ap (in-list cand-anchors)])
+          (and (fl> (dist2d (car ap) (cdr ap) map-home-x map-home-y) 36.0) ; physics: >36.0t forward drop/warp anchor
+               (fl<= (dist2d trx try (car ap) (cdr ap)) 2.5)))) ; physics: <=2.5t parked at drop/warp anchor
+      (when (and (not (and fix0d? (point-in-budget-viewport? budget trx try)))
+                 parked-at-anchor?
+                 (not (fp-enemy-aa-within? fp trx try 10.0))) ; physics: 10.0t zero-AA phasing clearance
+        (when (emit-batch!
+               (tactical-command-batch tr-sid 'control-group #f
+                                       'batch-ability-no-target 'morph-warp-prism-phasing
+                                       (list tr-id) 0 #f #f #f))
+          (hash-set! mode-ht0d (cons tr-id 'offscreen-prism-try) frame))))))
+
 (define (step-squad-abilities! st fp squad-view budget oledger
                                #:support-tags [support-tags '()]
                                #:owner-lookup [owner-lookup #f]
@@ -1295,6 +1430,7 @@
                                #:effects [effects '()]
                                #:allow-forward-blink? [allow-forward-blink? #t]
                                #:push-target-xy [push-target-xy #f]
+                               #:harass-anchor-xy [harass-anchor-xy #f]
                                #:known-enemy-pts [known-enemy-pts '()]
                                #:max-batches [max-batches 2]
                                #:max-offscreen-batches [max-offscreen-batches #f])
@@ -1604,9 +1740,9 @@
                                  (list oc-id) 0 sx sy #f)))))
 
   ;; Global Hotkey Pass 0b: Bound Oracle Pulsar Beam Off (2376, GLOBAL-HOTKEY-NONE-IDS) after >=100f idle dwell
-  (when (> rem-batches 0)
+  (when (> rem-off-batches 0)
     (define mode-ht0b (squad-ability-state-mode-last-frame-ht st))
-    (for ([ce (in-list (frame-perception-ally-spellcasters fp))] #:when (> rem-batches 0))
+    (for ([ce (in-list (frame-perception-ally-spellcasters fp))] #:when (> rem-off-batches 0))
       (define cu (if (fp-entry? ce) (fp-entry-unit ce) ce))
       (when (and (hash? cu) (eq? (uh-sym cu) 'oracle))
         (define cid (uh-tag cu))
@@ -1617,19 +1753,27 @@
         (cond
           [beam-on?
            (define on-since (hash-ref! mode-ht0b (cons cid 'oracle-beam-since) (lambda () frame)))
+           (define prev-off-try (hash-ref mode-ht0b (cons cid 'oracle-beam-off-try) -9999)) ; physics: -9999 ready sentinel
            (define-values (ox oy) (uh-xy cu scx scy))
            (define near-gnd-e?
              (pair? (fp-grid-query-radius (frame-perception-enemy-ground-grid fp) ox oy 9.0))) ; physics: 9.0t beam engage window
-           (when (and (not near-gnd-e?)
-                      (not (hash-has-key? acted-tags cid))
-                      (>= (- frame on-since) 100)) ; pro-data: >=100f idle beam shutoff dwell
-             (hash-remove! mode-ht0b (cons cid 'oracle-beam-since))
-             (emit-batch!
-              (tactical-command-batch (owner-sid-for cid) 'control-group #f
-                                      'batch-ability-no-target 'pulsar-beam-off
-                                      (list cid) 0 #f #f #f)))]
+           (cond
+             [(and (not near-gnd-e?)
+                   (>= frame prev-off-try)
+                   (< (- frame prev-off-try) 8)) ; physics: 8f in-flight 2376 shutoff protection window
+              (hash-set! acted-tags cid #t)]
+             [(and (not near-gnd-e?)
+                   (not (hash-has-key? acted-tags cid))
+                   (>= (- frame on-since) 100) ; pro-data: >=100f idle beam shutoff dwell
+                   (>= (- frame (if (< frame prev-off-try) -9999 prev-off-try)) 16)) ; physics: 16f retry debounce if deferred
+              (when (emit-batch!
+                     (tactical-command-batch (owner-sid-for cid) 'control-group #f
+                                             'batch-ability-no-target 'pulsar-beam-off
+                                             (list cid) 0 #f #f #f))
+                (hash-set! mode-ht0b (cons cid 'oracle-beam-off-try) frame))])]
           [else
-           (hash-remove! mode-ht0b (cons cid 'oracle-beam-since))]))))
+           (hash-remove! mode-ht0b (cons cid 'oracle-beam-since))
+           (hash-remove! mode-ht0b (cons cid 'oracle-beam-off-try))]))))
 
   ;; Global Hotkey Pass 0c: Sync active Adept Shades (311) & Terminal Window Cancel (2594, GLOBAL-HOTKEY-NONE-IDS)
   (define live-adept-shades
@@ -1674,6 +1818,7 @@
                (zerg-unit-burrowed? lu 'lurker-burrowed)
                (memq (resolved-batch-owner lid sid) '(detectors-support recon-scout))
                (< (- frame (hash-ref mode-ht0d lid -9999)) SIEGE-REENTER-DWELL-MIN-FRAMES)
+               (< (- frame (hash-ref mode-ht0d (cons lid 'offscreen-unroot-try) -9999)) SIEGE-REENTER-DWELL-MIN-FRAMES)
                (< (- frame (hash-ref mode-ht0d (cons lid 'offscreen-burrow-try) -9999)) 16)) ; physics: 16f off-screen retry cd without locking on-screen burrow
            acc]
           [else
@@ -1737,7 +1882,17 @@
                                            'batch-ability-no-target 'morph-thor-high-impact
                                            ttags 0 #f #f #f))
               (for ([tid (in-list ttags)] #:when (hash-has-key? acted-tags tid))
-                (hash-set! mode-ht0d (cons tid 'offscreen-thor-try) frame))))))))
+                (hash-set! mode-ht0d (cons tid 'offscreen-thor-try) frame)))))))
+    (when (> rem-off-batches 0)
+      (pass-0d-offscreen-unroot-main!
+       fp squad-view budget frame cam-x cam-y map-home-x map-home-y map-enemy-x map-enemy-y
+       push-target-xy known-enemy-pts owner-lookup mode-ht0d sw-ht0d acted-tags emit-batch!
+       (lambda () rem-off-batches)))
+    (when (> rem-off-batches 0)
+      (pass-0d-offscreen-prism-phase!
+       fp squad-view budget frame cam-x cam-y map-home-x map-home-y
+       push-target-xy harass-anchor-xy resolved-batch-owner mode-ht0d sw-ht0d acted-tags emit-batch!
+       (lambda () rem-off-batches))))
 
   (cond
     [(or (not (fairplay-tactical-budget-camera-fixated? budget))
@@ -1967,14 +2122,14 @@
                                                'batch-move 'move
                                                (list tr-id) 0 dtx dty #f)))]
                    [else (void)])]
-                ;; Unloaded forward harass Warp Prism (>36t from home, >11t from AA) morphs to Phasing for warp-ins
+                ;; Unloaded forward harass Warp Prism (>36t from home, >10t clear of AA) morphs to Phasing for warp-ins
                 [(and (eq? tr-sym 'warp-prism)
                       (memq tr-sid '(harass-prong-a harass-prong-b))
                       (fl<= tr-cargo 0.0)
                       (>= (- frame (hash-ref (squad-ability-state-mode-last-frame-ht st) tr-id -9999))
-                          SIEGE-MODE-DWELL-MIN-FRAMES)
+                          UNIT-MODE-MORPH-DWELL-MIN-FRAMES)
                       (fl> (dist2d trx try map-home-x map-home-y) 36.0) ; physics: >36.0t forward drop/warp-in anchor
-                      (fl> (nearest-enemy-dist-to trx try) 11.0)) ; physics: >11.0t clear of local anti-air
+                      (not (fp-enemy-aa-within? fp trx try 10.0))) ; physics: 10.0t zero-AA phasing clearance
                  (hash-set! (squad-ability-state-mode-last-frame-ht st) tr-id frame)
                  (emit-batch!
                   (tactical-command-batch tr-sid 'single-caster #t
@@ -2364,7 +2519,9 @@
      (define (mode-dwell-ready? uid)
        (>= (- frame (hash-ref mode-last-ht uid -9999)) SIEGE-MODE-DWELL-MIN-FRAMES))
      (define (reenter-siege-ready? uid)
-       (>= (- frame (hash-ref mode-last-ht uid -9999)) SIEGE-REENTER-DWELL-MIN-FRAMES))
+       (and (>= (- frame (hash-ref mode-last-ht uid -9999)) SIEGE-REENTER-DWELL-MIN-FRAMES)
+            (>= (- frame (hash-ref mode-last-ht (cons uid 'offscreen-unroot-try) -9999))
+                SIEGE-REENTER-DWELL-MIN-FRAMES)))
      (define (mark-mode-toggled! tags)
        (for ([uid (in-list tags)])
          (hash-set! mode-last-ht uid frame)))
@@ -4047,8 +4204,7 @@
          (for/list ([ae (in-list local-ally-entries)] #:when (not (fp-entry-bldg? ae)))
            (fp-entry-unit ae)))
        (define enemy-hashes
-         (for/list ([ee (in-list local-enemy-entries)] #:when (not (fp-entry-bldg? ee)))
-           (fp-entry-unit ee)))
+         (map fp-entry-unit local-enemy-entries))
        (for ([tr-u (in-list transport-units)]
              #:when (< (length out) (fairplay-tactical-budget-max-onscreen-batches budget)))
          (define tr-id (uh-tag tr-u))
@@ -4116,6 +4272,13 @@
                 (set! out
                       (cons (tactical-command-batch 'detectors-support 'single-caster #t
                                                     'batch-ability-no-target 'morph-warp-prism-transport
+                                                    (list tr-id) 0 #f #f #f)
+                            out))]
+               [(memq dkind '(medivac-boost ignite-afterburners))
+                (hash-set! acted-transports tr-id #t)
+                (set! out
+                      (cons (tactical-command-batch 'detectors-support 'single-caster #t
+                                                    'batch-ability-no-target 'medivac-boost
                                                     (list tr-id) 0 #f #f #f)
                             out))]
                [(memq dkind '(approach-save-pickup move-to-drop hold-and-reposition))

@@ -67,6 +67,8 @@
 ;; Per-ledger crisis preemption flag & per-engine-state G* hysteresis table (zero global cross-instance state)
 (define *ledger-crisis-preempt-table* (make-weak-hasheq))
 (define *stoich-hysteresis-table* (make-weak-hasheq))
+(define *stale-short-slot-wait-table* (make-weak-hasheq))
+(define *ledger-stale-slots-table* (make-weak-hasheq))
 
 (define (set-ledger-crisis-preempt?! ledger flag?)
   (when (resource-ledger? ledger)
@@ -78,7 +80,8 @@
 
 (define (reset-ledger-stoichiometry-hysteresis! key)
   (when key
-    (hash-remove! *stoich-hysteresis-table* key)))
+    (hash-remove! *stoich-hysteresis-table* key)
+    (hash-remove! *stale-short-slot-wait-table* key)))
 
 (struct resource-ledger
   (frame                ;; Exact-Nonnegative-Integer
@@ -359,8 +362,10 @@
 
 (define (make-resource-ledger input
                               #:active-mules [active-mules 0]
-                              #:rich-geysers [rich-geysers 0])
+                              #:rich-geysers [rich-geysers 0]
+                              #:state-key [state-key #f])
   (define race (macro-step-input-race input))
+  (define frame (macro-step-input-frame input))
   (define rdy (macro-step-input-ready-bldg-counts input))
   (define units (macro-step-input-unit-counts input))
   (define mules (max active-mules (ht-int units 'mule)))
@@ -383,21 +388,41 @@
   (define sup-free
     (- (min SC2-MAX-SUPPLY (macro-step-input-supply-cap input))
        (macro-step-input-supply-used input)))
-  (resource-ledger
-   (macro-step-input-frame input)
-   race
-   (max 0 (macro-step-input-minerals input))
-   (max 0 (macro-step-input-gas input))
-   sup-free
-   m-rate
-   g-rate
-   (build-disjoint-open-slots input)
-   (if (hash? (macro-step-input-slot-next-free-sec input))
-       (macro-step-input-slot-next-free-sec input)
-       (hasheq))
-   (macro-step-input-physical-refusals input)
-   '()
-   '()))
+  (define slots (build-disjoint-open-slots input))
+  (define next-free
+    (if (hash? (macro-step-input-slot-next-free-sec input))
+        (macro-step-input-slot-next-free-sec input)
+        (hasheq)))
+  (define ledger
+    (resource-ledger
+     frame
+     race
+     (max 0 (macro-step-input-minerals input))
+     (max 0 (macro-step-input-gas input))
+     sup-free
+     m-rate
+     g-rate
+     slots
+     next-free
+     (macro-step-input-physical-refusals input)
+     '()
+     '()))
+  (when state-key
+    (define since-ht (hash-ref! *stale-short-slot-wait-table* state-key make-hasheq))
+    (define stale-ht (make-hasheq))
+    (for ([k (in-list (hash-keys since-ht))])
+      (define w (ht-fl next-free k 0.0))
+      (when (or (> (ht-int slots k 0) 0) (<= w 0.0) (> w 2.0) (< frame (hash-ref since-ht k 0))) ; governor-param: <= 2.0s synthetic placeholder bound
+        (hash-remove! since-ht k)))
+    (for ([(s raw-w) (in-hash next-free)] #:when (symbol? s))
+      (define w (ht-fl next-free s 0.0))
+      (when (and (= (ht-int slots s 0) 0) (> w 0.0) (<= w 2.0)) ; governor-param: <= 2.0s synthetic unbound-bay placeholder wait
+        (define f0 (hash-ref! since-ht s (lambda () frame)))
+        (when (> (- frame f0) 134) ; governor-param: > 6.0s (134f @ 22.4fps) repeated <= 2.0s wait confirms unbound placeholder
+          (hash-set! stale-ht s #t))))
+    (when (> (hash-count stale-ht) 0)
+      (hash-set! *ledger-stale-slots-table* ledger stale-ht)))
+  ledger)
 
 (define (ledger-open-slot-count ledger slot-sym)
   (ht-int (resource-ledger-open-slots ledger) slot-sym 0))
@@ -755,11 +780,22 @@
   (define slot (ledger-request-producer-slot req))
   (define open-cnt (ledger-open-slot-count ledger slot))
   (define s-wait (slot-busy-wait-sec ledger slot))
-  ;; If producer slot is nonexistent (0 open AND 0 next-free ETA, except worker/larva), do not ghost-reserve
+  (define stale-unbound-slot?
+    (let ([st-ht (hash-ref *ledger-stale-slots-table* ledger #f)])
+      (and (hash? st-ht) (hash-ref st-ht slot #f))))
+  (define abundant-bank-busy-slot?
+    (and (= open-cnt 0)
+         (not (memq slot '(worker larva)))
+         (>= (resource-ledger-avail-min ledger) 600) ; physics: >= 600M covers upgrade + concurrent production without busy-slot escrow
+         (>= (resource-ledger-avail-gas ledger) 300))) ; physics: >= 300G covers full upgrade gas + tech production without busy-slot escrow
+  ;; If producer slot is nonexistent, stuck on unbound <= 2.0s placeholder > 6s, or bank already covers all queues, do not ghost-reserve
   (define slot-reachable?
     (or (> open-cnt 0)
         (memq slot '(worker larva))
-        (and (> s-wait 0.0) (<= s-wait MACRO-BUSY-SLOT-RESERVE-MAX-SEC))))
+        (and (> s-wait 0.0)
+             (<= s-wait MACRO-BUSY-SLOT-RESERVE-MAX-SEC)
+             (not stale-unbound-slot?)
+             (not abundant-bank-busy-slot?))))
   (define expand-window-ok?
     (or (not is-expand?)
         is-bo-expand?

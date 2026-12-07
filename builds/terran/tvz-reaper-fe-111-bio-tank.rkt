@@ -40,6 +40,10 @@
   #:handoff
   (#:at (all-steps-started?)
    #:comp ([marine 0.55] [siege-tank 0.20] [medivac 0.15] [marauder 0.10])
-   #:tech-chain (starport-reactor factory-techlab armory ghost-academy)
-   #:upgrades (terran-infantry-weapons-1 terran-infantry-armor-1 combat-shield
-               concussive-shells terran-infantry-weapons-2 terran-infantry-armor-2 drilling-claws)))
+   #:tech-chain (barracks-techlab barracks-reactor factory factory-techlab starport starport-reactor engineering-bay armory ghost-academy)
+   #:upgrades (terran-infantry-weapons-1 terran-infantry-armor-1 combat-shield concussive-shells
+               terran-infantry-weapons-2 terran-infantry-armor-2
+               terran-vehicle-weapons-1 terran-vehicle-and-ship-plating-1 drilling-claws
+               terran-infantry-weapons-3 terran-infantry-armor-3
+               terran-vehicle-weapons-2 terran-vehicle-and-ship-plating-2
+               terran-vehicle-weapons-3 terran-vehicle-and-ship-plating-3)))

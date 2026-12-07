@@ -27,7 +27,13 @@
   #:energy
   (#:queen-policy inject-first-then-creep)
 
-  #:branches ()
+  #:branches
+  ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
+   [(enemy-cannon-rush?) -> (abort-to-handoff #:posture defend-rush)]
+   [(and (time>= 120.0) ; pro-data: >= 2:00 early rush/breach aborts naked 3-Hatch Nydus into Roach defense
+         (or (enemy-rush-detected?)
+             (not (natural-safe?))))
+    -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff
   (#:at (all-steps-started?)
@@ -35,7 +41,7 @@
    #:release-at 405.0
    #:max-bases 3
    #:comp ([queen 0.55] [zergling 0.45])
-   #:tech-chain ()
+   #:tech-chain (roach-warren evolution-chamber lair)
    #:upgrades ())
 
   #:cheese

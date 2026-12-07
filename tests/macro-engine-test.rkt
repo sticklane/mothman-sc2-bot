@@ -5916,6 +5916,223 @@
                    (orders-have-sym? (macro-step-output-orders out-1b-anc) 'shield-battery))
               "w38-c1..c3: Pre-handoff blocks starport-reactor, 36w cloak-risk Reactor-Lock adds 2nd Starport, and >=210s 2b vs 1b builds choke ShieldBattery"))
 
+(printf "[18/18] Verifying Wave 39 46/39 Depot Recovery, Supply Drop, Unbound-Bay Escrow, 6b Outer Breach, Armory/STL/Medivac & 6-Fac Nexus #4...\n")
+
+(let ()
+  ;; (w39-a) 46/39 (< 54 cap) post-Depot-loss parallel 2-Depot recovery & Orbital 'supply-drop decision
+  (define fp-46-39
+    (build-frame-perception
+     4800
+     (list (mk-fp-unit 1 'scv 32.0 32.0) (mk-fp-unit 2 'marine 44.0 34.0))
+     (list (mk-fp-unit 101 'orbital-command 32.0 32.0 #:energy 62.0)
+           (mk-fp-unit 102 'orbital-command 52.0 32.0 #:energy 112.0)
+           (mk-fp-unit 201 'supply-depot 36.0 34.0)
+           (hash-set (mk-fp-unit 202 'supply-depot-lowered 42.0 34.0) 'buffs '(12)))
+     '() '()
+     #:race 'Terran #:minerals 240 #:vespene 80 #:supply-used 46 #:supply-cap 39))
+  (define out-2dep
+    (step-macro-engine! (make-macro-engine-state)
+     (mk-step-input #:frame 4800 #:race 'Terran #:enemy-race 'Zerg #:minerals 240 #:gas 80
+                    #:supply-used 46 #:supply-cap 39 #:pending-supply 0
+                    #:mineral-harvesters 24 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 3 'refinery 2 'barracks 2 'factory 1)
+                    #:units (hasheq 'scv 30 'marine 12 'siege-tank 2)
+                    #:perception fp-46-39)))
+  (define out-2nd-wip
+    (step-macro-engine! (make-macro-engine-state)
+     (mk-step-input #:frame 4820 #:race 'Terran #:enemy-race 'Zerg #:minerals 140 #:gas 80
+                    #:supply-used 46 #:supply-cap 39 #:pending-supply 8
+                    #:mineral-harvesters 24 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 3 'refinery 2 'barracks 2 'factory 1)
+                    #:total-bldgs (hasheq 'orbital-command 2 'supply-depot 4 'refinery 2 'barracks 2 'factory 1)
+                    #:in-progress-etas-sec (hasheq 'supply-depot 18.0)
+                    #:units (hasheq 'scv 30 'marine 12 'siege-tank 2))))
+  (define ab-46-39 (macro-step-output-ability-decisions out-2dep))
+  (define sdrop (hash-ref ab-46-39 'supply-drop #f))
+  (check-true (and (>= (orders-count-for-sym (macro-step-output-orders out-2dep) 'supply-depot) 2)
+                   (>= (orders-count-for-sym (macro-step-output-orders out-2nd-wip) 'supply-depot) 1)
+                   (terran-supply-drop-decision? sdrop)
+                   (= (terran-supply-drop-decision-depot-tag sdrop) 201)
+                   (and (memv 102 (hash-ref ab-46-39 'allowed-mule-oc-tags '())) #t))
+              "w39-a1..a2: 46/39 cap builds 2 Depots in parallel, casts Supply Drop on unbuffed Depot 201, and keeps >=100e OC 102 MULE-eligible")
+  (define fp-1oc
+    (build-frame-perception
+     4800
+     (list (mk-fp-unit 1 'scv 32.0 32.0))
+     (list (mk-fp-unit 101 'orbital-command 32.0 32.0 #:energy 62.0)
+           (mk-fp-unit 201 'supply-depot-lowered 36.0 34.0))
+     '() '()
+     #:race 'Terran #:minerals 240 #:vespene 80 #:supply-used 46 #:supply-cap 39))
+  (define out-1oc
+    (step-macro-engine! (make-macro-engine-state)
+     (mk-step-input #:frame 4800 #:race 'Terran #:enemy-race 'Zerg #:minerals 240 #:gas 80
+                    #:supply-used 46 #:supply-cap 39 #:mineral-harvesters 20 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'orbital-command 1 'supply-depot 3 'refinery 2 'barracks 2)
+                    #:units (hasheq 'scv 26 'marine 10) #:perception fp-1oc)))
+  (define ab-1oc (macro-step-output-ability-decisions out-1oc))
+  (check-true (and (terran-supply-drop-decision? (hash-ref ab-1oc 'supply-drop #f))
+                   (not (memv 101 (hash-ref ab-1oc 'allowed-mule-oc-tags '()))))
+              "w39-a3: Supply Drop on <100e OC 101 reserves its 50e out of allowed-mule-oc-tags"))
+
+(let ()
+  ;; (w39-b) Stage-5c unbound-bay 1.5s placeholder / >=600M>=300G non-escrow & 6-base outer breach non-defend-rush
+  (define st-unb (make-macro-engine-state))
+  (define (mk-unb-in fr mins gas)
+    (mk-step-input #:frame fr #:race 'Terran #:enemy-race 'Terran #:minerals mins #:gas gas
+                   #:supply-used 130 #:supply-cap 166 #:mineral-harvesters 48 #:gas-harvesters 16
+                   #:ready-bldgs (hasheq 'orbital-command 4 'supply-depot 14 'refinery 6 'barracks 5 'barracks-reactor 3
+                                         'barracks-techlab 2 'factory 2 'factory-techlab 2 'starport 2 'starport-techlab 1
+                                         'engineering-bay 2 'armory 2 'fusion-core 1)
+                   #:units (hasheq 'scv 64 'marine 20 'siege-tank 6 'viking-fighter 6 'battlecruiser 2)
+                   #:open-slots (hasheq 'armory 0 'armory-research 0 'engineering-bay 0 'engineering-bay-research 0
+                                        'starport-techlab 1 'factory-techlab 1 'barracks-reactor 3)
+                   #:slot-next-free-sec (hasheq 'armory 1.5 'armory-research 1.5 'engineering-bay 1.5 'engineering-bay-research 1.5)))
+  (void (step-macro-engine! st-unb (mk-unb-in 15000 320 220)))
+  (define out-unb-stale (step-macro-engine! st-unb (mk-unb-in 15160 320 220)))
+  (define out-unb-bank (step-macro-engine! (make-macro-engine-state) (mk-unb-in 15000 720 380)))
+  (check-true (and (not (reservations-have-sym? (macro-step-output-reservations out-unb-stale) 'terran-vehicle-and-ship-plating-1))
+                   (not (reservations-have-sym? (macro-step-output-reservations out-unb-bank) 'terran-vehicle-and-ship-plating-1)))
+              "w39-b1: Stale <=2.0s unbound-bay placeholder (>6s) and >=600M/>=300G bank never lock perpetual busy-slot upgrade escrow")
+  (define fp-6b-outer
+    (build-frame-perception
+     20160
+     (list (mk-fp-unit 1 'scv 32.0 32.0) (mk-fp-unit 2 'siege-tank 52.0 34.0))
+     (list (mk-fp-unit 10 'orbital-command 32.0 32.0)
+           (mk-fp-unit 11 'orbital-command 52.0 32.0)
+           (mk-fp-unit 12 'orbital-command 58.0 52.0)
+           (mk-fp-unit 13 'planetary-fortress 84.0 42.0)
+           (mk-fp-unit 14 'planetary-fortress 42.0 88.0)
+           (mk-fp-unit 15 'planetary-fortress 116.0 116.0))
+     (for/list ([i (in-range 10)])
+       (mk-fp-unit (+ 900 i) 'roach (+ 118.0 (* 0.4 i)) 118.0))
+     '()
+     #:race 'Terran #:minerals 640 #:vespene 420 #:supply-used 154 #:supply-cap 200))
+  (define st-6b (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-6b #t)
+  (define out-6b
+    (step-macro-engine! st-6b
+     (mk-step-input #:frame 20160 #:race 'Terran #:enemy-race 'Zerg #:minerals 640 #:gas 420
+                    #:supply-used 154 #:supply-cap 200 #:mineral-harvesters 50 #:gas-harvesters 18
+                    #:ready-bldgs (hasheq 'orbital-command 3 'planetary-fortress 3 'supply-depot 18 'refinery 8
+                                          'barracks 6 'barracks-reactor 4 'barracks-techlab 2 'factory 2 'factory-techlab 2
+                                          'starport 2 'starport-reactor 1 'engineering-bay 2 'armory 2)
+                    #:units (hasheq 'scv 68 'marine 28 'marauder 8 'siege-tank 6 'medivac 4)
+                    #:researched-upgrades '(stimpack combat-shield terran-infantry-weapons-1 terran-infantry-armor-1)
+                    #:perception fp-6b-outer
+                    #:owm (mk-owm-summary #:frame 20160 #:enemy-race 'Zerg #:confirmed-bases 5
+                                          #:believed-army-sup 80 #:imminent-sup 36
+                                          #:known-units (hasheq 'roach 16 'hydralisk 12)))))
+  (check-true (and (not (eq? (macro-step-output-posture out-6b) 'defend-rush))
+                   (or (orders-have-sym? (macro-step-output-orders out-6b) 'terran-infantry-weapons-2)
+                       (orders-have-sym? (macro-step-output-orders out-6b) 'terran-infantry-armor-2)
+                       (orders-have-sym? (macro-step-output-orders out-6b) 'terran-vehicle-weapons-1)))
+              "w39-b2: Contesting an outer 6th base (>38t from Main at 15:00) does not latch defend-rush or freeze Stage 5 upgrades"))
+
+(let ()
+  ;; (w39-c) Mech/Air T1-core Armory #1/#2, cap-air EBay, post-FusionCore StarportTechLab, & Bio Medivac floor
+  (define owm-bc-mech
+    (mk-owm-summary #:frame 11000 #:enemy-race 'Terran #:confirmed-bases 3 #:req-aa? #t
+                    #:known-units (hasheq 'battlecruiser 2 'siege-tank 6 'marine 12)))
+  (define st-arm1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-arm1 #t)
+  (set-macro-engine-state-cap-air-latched?! st-arm1 #t)
+  (define out-arm1
+    (step-macro-engine! st-arm1
+     (mk-step-input #:frame 11000 #:race 'Terran #:enemy-race 'Terran #:minerals 520 #:gas 320
+                    #:supply-used 104 #:supply-cap 134 #:mineral-harvesters 36 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 11 'refinery 5 'barracks 3 'barracks-reactor 2
+                                          'barracks-techlab 1 'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 1
+                                          'fusion-core 1)
+                    #:units (hasheq 'scv 48 'marine 12 'siege-tank 6 'viking-fighter 6))))
+  (define st-arm2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-arm2 #t)
+  (define out-arm2
+    (step-macro-engine! st-arm2
+     (mk-step-input #:frame 11500 #:race 'Terran #:enemy-race 'Terran #:minerals 520 #:gas 260
+                    #:supply-used 112 #:supply-cap 142 #:mineral-harvesters 38 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 12 'refinery 6 'barracks 3 'barracks-reactor 2
+                                          'barracks-techlab 1 'factory 3 'factory-techlab 3 'starport 2 'starport-techlab 1
+                                          'starport-reactor 1 'engineering-bay 1 'armory 1 'fusion-core 1 'missile-turret 4)
+                    #:total-bldgs (hasheq 'orbital-command 3 'command-center 1 'supply-depot 12 'refinery 6 'barracks 3
+                                          'barracks-reactor 2 'barracks-techlab 1 'factory 3 'factory-techlab 3 'starport 2
+                                          'starport-techlab 1 'starport-reactor 1 'engineering-bay 1 'armory 1 'fusion-core 1
+                                          'missile-turret 4)
+                    #:units (hasheq 'scv 50 'marine 10 'siege-tank 8 'viking-fighter 6)
+                    #:owm owm-bc-mech)))
+  (define st-med (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-med #t)
+  (define out-med
+    (step-macro-engine! st-med
+     (mk-step-input #:frame 12000 #:race 'Terran #:enemy-race 'Terran #:minerals 380 #:gas 220
+                    #:supply-used 124 #:supply-cap 158 #:mineral-harvesters 40 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 13 'refinery 6 'barracks 5 'barracks-reactor 3
+                                          'barracks-techlab 2 'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 1
+                                          'starport-techlab 1 'engineering-bay 2 'armory 2 'fusion-core 1 'missile-turret 4)
+                    #:total-bldgs (hasheq 'orbital-command 3 'command-center 1 'supply-depot 13 'refinery 6 'barracks 5
+                                          'barracks-reactor 3 'barracks-techlab 2 'factory 2 'factory-techlab 2 'starport 2
+                                          'starport-reactor 1 'starport-techlab 1 'engineering-bay 2 'armory 2 'fusion-core 1
+                                          'missile-turret 4)
+                    #:open-slots (hasheq 'starport 1 'starport-reactor 1 'starport-techlab 0 'barracks-reactor 0 'barracks-techlab 0
+                                         'factory-techlab 0 'engineering-bay 0 'armory 0 'fusion-core 0
+                                         'engineering-bay-research 0 'armory-research 0 'fusion-core-research 0
+                                         'barracks-techlab-research 0 'factory-techlab-research 0 'starport-techlab-research 0)
+                    #:units (hasheq 'scv 52 'marine 20 'marauder 6 'siege-tank 4 'viking-fighter 6 'medivac 1)
+                    #:researched-upgrades '(stimpack combat-shield concussive-shells terran-infantry-weapons-1 terran-infantry-armor-1)
+                    #:owm owm-bc-mech)))
+  (check-true (and (orders-have-sym? (macro-step-output-orders out-arm1) 'armory)
+                   (orders-have-sym? (macro-step-output-orders out-arm1) 'engineering-bay)
+                   (orders-have-sym? (macro-step-output-orders out-arm1) 'starport-techlab)
+                   (or (orders-have-sym? (macro-step-output-orders out-arm2) 'armory)
+                       (reservations-have-sym? (macro-step-output-reservations out-arm2) 'armory))
+                   (orders-have-sym? (macro-step-output-orders out-med) 'medivac))
+              "w39-c1..c4: Mech/Air unlocks Armory #1/#2 without +1 Infantry, keeps EBay under cap-air, attaches StarportTechLab post-FusionCore, and interleaves Bio Medivac floor"))
+
+(let ()
+  ;; (w39-d) Protoss Nexus #4 >= 6-facility gate + 3b Gateway density & post-4:00 cheese/reactive recovery backbone
+  (define st-p3b (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-p3b #t)
+  (define out-p3b
+    (step-macro-engine! st-p3b
+     (mk-step-input #:frame 10800 #:race 'Protoss #:enemy-race 'Zerg #:minerals 520 #:gas 260
+                    #:supply-used 108 #:supply-cap 142 #:mineral-harvesters 42 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'nexus 3 'pylon 12 'assimilator 5 'cybernetics-core 1 'warp-gate 3
+                                          'robotics-facility 1 'twilight-council 1 'forge 1 'robotics-bay 1)
+                    #:open-slots (hasheq 'warp-gate 0 'robotics-facility 0 'forge 0 'twilight-council 0)
+                    #:units (hasheq 'probe 54 'stalker 10 'immortal 3 'colossus 1)
+                    #:researched-upgrades '(warp-gate-research blink)
+                    #:owm (mk-owm-summary #:frame 10800 #:enemy-race 'Zerg #:confirmed-bases 2
+                                          #:believed-army-sup 28 #:known-units (hasheq 'roach 12)))))
+  (define st-cheese-rec (make-macro-engine-state))
+  (set-macro-engine-state-active-playbook! st-cheese-rec (lookup-playbook-by-id 'PvP-PROXY-2GATE-ZEALOT))
+  (define out-cheese-rec
+    (step-macro-engine! st-cheese-rec
+     (mk-step-input #:frame 7200 #:race 'Protoss #:enemy-race 'Protoss #:minerals 420 #:gas 220
+                    #:supply-used 62 #:supply-cap 86 #:mineral-harvesters 28 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'nexus 2 'pylon 6 'assimilator 2 'cybernetics-core 1 'warp-gate 3)
+                    #:units (hasheq 'probe 34 'stalker 8 'zealot 3)
+                    #:researched-upgrades '(warp-gate-research))))
+  (define st-xreact (make-macro-engine-state))
+  (set-macro-engine-state-active-playbook! st-xreact (lookup-playbook-by-id 'TvX-ANTI-PROXY-BUNKER-TANK))
+  (define out-xreact
+    (step-macro-engine! st-xreact
+     (mk-step-input #:frame 7500 #:race 'Terran #:enemy-race 'Protoss #:minerals 380 #:gas 180
+                    #:supply-used 64 #:supply-cap 94 #:mineral-harvesters 30 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 6 'refinery 2 'barracks 3 'barracks-techlab 1
+                                          'factory 1 'factory-techlab 1 'starport 1 'bunker 1)
+                    #:units (hasheq 'scv 36 'marine 14 'siege-tank 2))))
+  (check-true (and (not (orders-have-sym? (macro-step-output-orders out-p3b) 'nexus))
+                   (orders-have-sym? (macro-step-output-orders out-p3b) 'gateway)
+                   (or (orders-have-sym? (macro-step-output-orders out-cheese-rec) 'robotics-facility)
+                       (reservations-have-sym? (macro-step-output-reservations out-cheese-rec) 'robotics-facility))
+                   (or (orders-have-sym? (macro-step-output-orders out-cheese-rec) 'twilight-council)
+                       (reservations-have-sym? (macro-step-output-reservations out-cheese-rec) 'twilight-council))
+                   (or (orders-have-sym? (macro-step-output-orders out-cheese-rec) 'forge)
+                       (reservations-have-sym? (macro-step-output-reservations out-cheese-rec) 'forge))
+                   (equal? (macro-engine-state-active-playbook st-xreact) (lookup-playbook-by-id 'TvP-REAPER-FE-3RAX-STIM))
+                   (or (orders-have-sym? (macro-step-output-orders out-xreact) 'engineering-bay)
+                       (reservations-have-sym? (macro-step-output-reservations out-xreact) 'engineering-bay)))
+              "w39-d1..d3: 3b Protoss (<6 facs, <950M) scales Gateways before Nexus #4, cheese recovery synthesizes T2 backbone, and de-escalated TvX reactive restores TvP priors"))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))

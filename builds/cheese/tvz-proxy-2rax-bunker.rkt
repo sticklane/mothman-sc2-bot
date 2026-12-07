@@ -22,7 +22,12 @@
   #:energy
   (#:mule-policy immediate #:scan-reserve-sec 300.0)
 
-  #:branches ()
+  #:branches
+  ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
+   [(and (time>= 120.0) ; pro-data: >= 2:00 enemy rush/home breach aborts proxy 2-Rax into home defense
+         (or (enemy-rush-detected?)
+             (not (natural-safe?))))
+    -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff
   (#:at (all-steps-started?)
@@ -30,7 +35,7 @@
    #:release-at 360.0
    #:max-bases 1
    #:comp ([marine 0.80] [marauder 0.20])
-   #:tech-chain (barracks-techlab factory)
+   #:tech-chain (refinery barracks-techlab factory engineering-bay)
    #:upgrades ())
 
   #:cheese

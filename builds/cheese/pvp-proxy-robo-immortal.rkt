@@ -27,7 +27,11 @@
   (#:chrono-targets (immortal warp-prism stalker warp-gate-research)
    #:recall-reserve-under-attack? #f)
 
-  #:branches ()
+  #:branches
+  ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
+   [(enemy-cannon-rush?) -> PvP-ANTI-1BASE-ALLIN]
+   [(and (time>= 135.0) (not (natural-safe?))) ; pro-data: >= 2:15 home breach shifts to defend-rush
+    -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff
   (#:at (all-steps-started?)
@@ -35,7 +39,7 @@
    #:release-at 390.0
    #:max-bases 1
    #:comp ([immortal 0.45] [stalker 0.35] [adept 0.10] [warp-prism 0.10])
-   #:tech-chain ()
+   #:tech-chain (robotics-facility twilight-council forge)
    #:upgrades ())
 
   #:cheese

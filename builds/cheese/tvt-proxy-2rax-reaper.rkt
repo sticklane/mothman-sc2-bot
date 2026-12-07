@@ -26,8 +26,11 @@
 
   #:branches
   ([(enemy-worker-rush?)      -> (abort-to-handoff #:posture defend-worker-rush)]
-   [(enemy-cannon-rush?)      -> TvT-DOUBLE-GAS-111-RAVEN-TANK]
-   [(enemy-1base-double-gas?) -> TvT-DOUBLE-GAS-111-RAVEN-TANK])
+   [(enemy-cannon-rush?)      -> TvX-ANTI-PROXY-BUNKER-TANK]
+   [(enemy-1base-double-gas?) -> TvT-DOUBLE-GAS-111-RAVEN-TANK]
+   [(or (enemy-rush-detected?)
+        (and (time>= 135.0) (not (natural-safe?)))) ; pro-data: >= 2:15 proxy Marauder/home breach defense
+    -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff
   (#:at (all-steps-started?)
@@ -35,8 +38,8 @@
    #:release-at 390.0
    #:max-bases 1
    #:comp ([reaper 0.45] [hellion 0.25] [cyclone 0.15] [marine 0.15])
-   #:tech-chain (factory-techlab starport)
-   #:upgrades ())
+   #:tech-chain (factory factory-techlab starport engineering-bay)
+   #:upgrades (terran-infantry-weapons-1 terran-infantry-armor-1))
 
   #:cheese
   (#:worker-cap 19

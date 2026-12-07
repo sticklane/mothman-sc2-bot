@@ -30,7 +30,11 @@
   #:energy
   (#:mule-policy hold-one-scan-on-cloak-risk #:scan-reserve-sec 225.0)
 
-  #:branches ()
+  #:branches
+  ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
+   [(enemy-early-pool?)  -> TvZ-ANTI-EARLY-POOL]
+   [(and (time>= 135.0) (not (natural-safe?))) ; pro-data: >= 2:15 home breach shifts to defend-rush
+    -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff
   (#:at (all-steps-started?)
@@ -38,7 +42,7 @@
    #:release-at 390.0
    #:max-bases 2
    #:comp ([banshee 0.40] [hellion 0.30] [marine 0.30])
-   #:tech-chain (barracks-techlab factory-techlab)
+   #:tech-chain (barracks-techlab factory factory-techlab starport engineering-bay)
    #:upgrades (stimpack))
 
   #:cheese

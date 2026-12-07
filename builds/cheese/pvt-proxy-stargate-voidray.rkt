@@ -27,7 +27,10 @@
   (#:chrono-targets (void-ray stalker warp-gate-research)
    #:recall-reserve-under-attack? #f)
 
-  #:branches ()
+  #:branches
+  ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
+   [(and (time>= 135.0) (not (natural-safe?))) ; pro-data: >= 2:15 home breach shifts to defend-rush
+    -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff
   (#:at (all-steps-started?)
@@ -35,7 +38,7 @@
    #:release-at 390.0
    #:max-bases 1
    #:comp ([void-ray 0.50] [stalker 0.30] [adept 0.10] [zealot 0.10])
-   #:tech-chain (fleet-beacon)
+   #:tech-chain (stargate robotics-facility forge fleet-beacon)
    #:upgrades (flux-vanes))
 
   #:cheese

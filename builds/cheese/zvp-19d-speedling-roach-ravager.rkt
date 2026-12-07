@@ -28,6 +28,13 @@
 
   #:branches
   ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
+   [(enemy-cannon-rush?) -> (abort-to-handoff #:posture defend-rush)]
+   [(and (time>= 135.0) (not (natural-safe?))) ; pro-data: >= 2:15 home breach shifts to rush defense
+    -> (abort-to-handoff #:posture defend-rush)]
+   [(and (time>= 165.0) ; pro-data: >= 2:45 early 2-Gate/all-in pressure before Roach Warren
+         (enemy-rush-detected?)
+         (not (started? roach-warren)))
+    -> (abort-to-handoff #:posture defend-rush)]
    [(and (>= ready-bases 2)
          (time>= 285.0)
          (not (enemy-proxy-or-missing-prod?)))
@@ -39,7 +46,7 @@
    #:release-at 390.0
    #:max-bases 2
    #:comp ([ravager 0.40] [roach 0.35] [zergling 0.25])
-   #:tech-chain ()
+   #:tech-chain (roach-warren evolution-chamber lair)
    #:upgrades ())
 
   #:cheese

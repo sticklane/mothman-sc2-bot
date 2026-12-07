@@ -1511,7 +1511,9 @@
   (define pending-set (for/seteq ([u (in-list pending-upgrades)] #:when (symbol? u)) u))
 
   (cond
-    [(or under-rush-crisis? (< active-bases SC2-ENDGAME-MIN-MACRO-BASES))
+    [(or (and under-rush-crisis?
+              (< active-bases 5)) ; pro-data: >= 5 active bases outer skirmishes never freeze endgame split-map & upgrade chaining
+         (< active-bases SC2-ENDGAME-MIN-MACRO-BASES))
      (endgame-split-map-plan
       race (max 1 total-bases) #f '() (hasheq) 0 0 (hasheq) '())]
     [else

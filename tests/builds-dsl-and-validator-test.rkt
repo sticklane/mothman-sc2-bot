@@ -1052,6 +1052,178 @@
               "w38-pf2: Outer bare CC (>42t from Main) selects PlanetaryFortress even at r-bases == 3"))
 
 ;; =============================================================================
+;; 8. Wave 39 Post-4:00 Graduation #:tech-chain & Dual-Bay #:upgrades Closures,
+;;    PvT-ANTI-1BASE-PROXY Post-Abort Tech Chain, PvP 2-Base Focus, & Proxy Exits
+;; =============================================================================
+(let ()
+  ;; 8a. R6 allows singleton structure in both #:steps and #:handoff #:tech-chain (graduation closure)
+  ;;     while still rejecting duplicate singletons within #:tech-chain itself.
+  (define idem-pb
+    (compile-build-sexp
+     '(build OK-IDEMPOTENT-SINGLETON-TECH-CHAIN
+        #:matchup PvT
+        #:steps ([14 pylon] [16 gateway] [16 assimilator] [19 cybernetics-core] [24 twilight-council])
+        #:handoff (#:at (all-steps-started?)
+                   #:comp ([stalker 0.60] [zealot 0.40])
+                   #:tech-chain (twilight-council templar-archive)
+                   #:upgrades (blink charge)))))
+  (check-true (bo-playbook? idem-pb)
+              "w39-r6-1: Singleton structure in both #:steps and #:handoff #:tech-chain compiles cleanly")
+  (check-exn-contract
+   (lambda ()
+     (compile-build-sexp
+      '(build BAD-R6-DUP-TECH-CHAIN
+         #:matchup PvT
+         #:steps ([14 pylon] [16 gateway] [16 assimilator] [19 cybernetics-core])
+         #:handoff (#:comp ([stalker 1.0])
+                    #:tech-chain (twilight-council twilight-council)))))
+   "r6-duplicate-tech-chain"
+   "w39-r6-2: R6 still rejects duplicate singleton repeated within #:tech-chain")
+
+  ;; 8b. PvT-ANTI-1BASE-PROXY post-abort closure when abort-to-handoff fires at robotics-facility (< 36 twilight-council)
+  (define pvt-anti (lookup-playbook-by-id 'PvT-ANTI-1BASE-PROXY))
+  (define w-pvt-abort
+    (bo-eval-world 'Protoss 'Terran (* 170 22) 320 140 31 46 25 1 2
+                   (hasheq 'nexus 1 'pylon 3 'gateway 2 'assimilator 2 'cybernetics-core 1 'shield-battery 1)
+                   (hasheq 'nexus 2 'pylon 3 'gateway 2 'assimilator 2 'cybernetics-core 1 'shield-battery 1 'robotics-facility 1)
+                   (hasheq 'probe 25 'stalker 2) (hasheq 'probe 25 'stalker 2) '(warp-gate-research) '() #t))
+  (define res-pvt-abort (evaluate-bo-step-front pvt-anti w-pvt-abort CALM-SCOUTS))
+  (define pvt-anti-ho (bo-front-result-handoff res-pvt-abort))
+  (define pvt-anti-tc (bo-handoff-spec-tech-chain pvt-anti-ho))
+  (define pvt-anti-up (bo-handoff-spec-upgrade-chain pvt-anti-ho))
+  (check-true (and (bo-front-result-handoff-active? res-pvt-abort)
+                   (eq? (bo-front-result-forced-posture res-pvt-abort) 'macro-expand))
+              "w39-pvt1: PvT-ANTI-1BASE-PROXY aborts to macro-expand handoff once robotics-facility starts on 2 bases")
+  (for ([req-t (in-list '(robotics-facility twilight-council forge robotics-bay templar-archive))])
+    (check-true (not (not (memq req-t pvt-anti-tc)))
+                (format "w39-pvt2: PvT-ANTI-1BASE-PROXY #:tech-chain includes ~a" req-t)))
+  (for ([req-u (in-list '(blink charge extended-thermal-lance psi-storm
+                          protoss-ground-weapons-1 protoss-ground-armor-1
+                          protoss-ground-weapons-2 protoss-ground-armor-2
+                          protoss-ground-weapons-3 protoss-ground-armor-3))])
+    (check-true (not (not (memq req-u pvt-anti-up)))
+                (format "w39-pvt3: PvT-ANTI-1BASE-PROXY #:upgrades includes ~a" req-u))))
+
+(let ()
+  ;; 8c. Complete post-4:00 cheese-followup-plan graduation closure across all 18 cheese -> 9 macro playbooks:
+  ;;     upgrade bays + core T1.5/T2 backbone + topological prerequisite self-containment when #:steps are skipped!
+  (define (minimal-t1-core-set race)
+    (case race
+      [(Zerg)    '(hatchery spawning-pool)]
+      [(Terran)  '(command-center supply-depot barracks orbital-command)]
+      [else      '(nexus pylon gateway assimilator cybernetics-core)]))
+  (define (set-has-prereq? have-ht p)
+    (case p
+      [(hatchery) (> (+ (hash-ref have-ht 'hatchery 0) (hash-ref have-ht 'lair 0) (hash-ref have-ht 'hive 0)) 0)]
+      [(lair)     (> (+ (hash-ref have-ht 'lair 0) (hash-ref have-ht 'hive 0)) 0)]
+      [(command-center) (> (+ (hash-ref have-ht 'command-center 0) (hash-ref have-ht 'orbital-command 0)) 0)]
+      [else (> (hash-ref have-ht p 0) 0)]))
+
+  (for ([cpb (in-list CHEESE-PLAYBOOKS)])
+    (define cid (bo-playbook-id cpb))
+    (define fplan (cheese-followup-plan cid))
+    (define fu-id (hash-ref fplan 'followup-build-id #f))
+    (define fu-pb (lookup-playbook-by-id fu-id))
+    (check-true (bo-playbook? fu-pb) (format "w39-fu1 (~a): cheese-followup-plan resolves ~a" cid fu-id))
+    (check-eq (hash-ref fplan 'tech-chain #f)
+              (bo-handoff-spec-tech-chain (bo-playbook-handoff fu-pb))
+              (format "w39-fu2 (~a): cheese-followup-plan exposes target #:tech-chain" cid)))
+
+  (for ([mpb (in-list MACRO-PLAYBOOKS)])
+    (define mid (bo-playbook-id mpb))
+    (define mrace (bo-playbook-race mpb))
+    (define mho (bo-playbook-handoff mpb))
+    (define mtc (bo-handoff-spec-tech-chain mho))
+    (define mup (bo-handoff-spec-upgrade-chain mho))
+    (define req-backbone
+      (case mrace
+        [(Terran)  '(barracks-techlab barracks-reactor factory factory-techlab starport engineering-bay armory)]
+        [(Zerg)    '(roach-warren baneling-nest evolution-chamber lair hydralisk-den lurker-den infestation-pit hive)]
+        [else      '(robotics-facility twilight-council forge templar-archive)]))
+    (for ([bsym (in-list req-backbone)])
+      (check-true (not (not (memq bsym mtc)))
+                  (format "w39-mac-tc (~a): #:tech-chain includes core backbone/bay ~a" mid bsym)))
+    (define req-upgs
+      (case mrace
+        [(Terran)  '(terran-infantry-weapons-1 terran-infantry-armor-1
+                     terran-infantry-weapons-2 terran-infantry-armor-2
+                     terran-infantry-weapons-3 terran-infantry-armor-3
+                     terran-vehicle-weapons-1 terran-vehicle-and-ship-plating-1
+                     terran-vehicle-weapons-2 terran-vehicle-and-ship-plating-2
+                     terran-vehicle-weapons-3 terran-vehicle-and-ship-plating-3)]
+        [(Zerg)    '(zerg-ground-armor-1 zerg-ground-armor-2 zerg-ground-armor-3
+                     zerg-missile-weapons-1 zerg-missile-weapons-2 zerg-missile-weapons-3)]
+        [else      '(protoss-ground-weapons-1 protoss-ground-armor-1
+                     protoss-ground-weapons-2 protoss-ground-armor-2
+                     protoss-ground-weapons-3 protoss-ground-armor-3
+                     protoss-shields-1 protoss-shields-2 protoss-shields-3)]))
+    (for ([usym (in-list req-upgs)])
+      (check-true (not (not (memq usym mup)))
+                  (format "w39-mac-up (~a): #:upgrades includes dual-bay scaling ~a" mid usym)))
+    (define have-ht (make-hasheq (map (lambda (s) (cons s 1)) (minimal-t1-core-set mrace))))
+    (for ([tsym (in-list mtc)])
+      (define tnode (lookup-sc2-tech-node tsym))
+      (for ([p (in-list (sc2-tech-node-prereqs tnode))])
+        (check-true (set-has-prereq? have-ht p)
+                    (format "w39-topo (~a): skipped-steps graduation satisfies prereq ~a before ~a" mid p tsym)))
+      (hash-set! have-ht tsym 1))
+    (for ([usym (in-list mup)])
+      (for ([p (in-list (sc2-tech-node-prereqs (lookup-sc2-tech-node usym)))])
+        (check-true (set-has-prereq? have-ht p)
+                    (format "w39-topo-up (~a): skipped-steps graduation satisfies upgrade prereq ~a for ~a" mid p usym))))))
+
+(let ()
+  ;; 8d. PvP 2-base Stalker+Immortal+Blink/Charge focus (#5182151, #5181802) & vc proxy/pool defensive exits (#5182153, #5182155)
+  (for ([pvp-id (in-list '(PvP-2GATE-EXPAND-BLINK-IMMORTAL PvP-ANTI-1BASE-ALLIN))])
+    (define ho (bo-playbook-handoff (lookup-playbook-by-id pvp-id)))
+    (define comp (bo-handoff-spec-base-comp ho))
+    (define tc (bo-handoff-spec-tech-chain ho))
+    (check-true (>= (+ (hash-ref comp 'stalker 0.0) (hash-ref comp 'immortal 0.0)) 0.70)
+                (format "w39-pvp1 (~a): >= 70%% Stalker+Immortal core focus" pvp-id))
+    (check-true (and (memq 'robotics-facility tc) (memq 'twilight-council tc) (memq 'forge tc)
+                     (not (memq 'stargate tc)) (not (memq 'robotics-bay tc))
+                     (= (hash-ref comp 'disruptor 0.0) 0.0))
+                (format "w39-pvp2 (~a): avoids 2-base Stargate + RoboticsBay gas dilution" pvp-id)))
+
+  ;; #5182153: tvt-proxy-2rax-reaper aborts to defend-rush when proxy Marauders are scouted or breach home
+  (define tvt-prx (lookup-playbook-by-id 'tvt-proxy-2rax-reaper))
+  (define prx-scouts (bo-scout-signals #f #f #t #f #f #f #f)) ; enemy-proxy-or-missing-prod? = #t
+  (define w-tvt-180
+    (bo-eval-world 'Terran 'Terran (* 180 22) 200 100 22 31 19 1 1
+                   (hasheq 'orbital-command 1 'supply-depot 2 'barracks 2 'refinery 2)
+                   (hasheq 'orbital-command 1 'supply-depot 2 'barracks 2 'refinery 2)
+                   (hasheq 'scv 19 'reaper 2) (hasheq 'scv 19 'reaper 2) '() '() #t))
+  (define res-tvt-calm (evaluate-bo-step-front tvt-prx w-tvt-180 CALM-SCOUTS))
+  (define res-tvt-prx  (evaluate-bo-step-front tvt-prx w-tvt-180 prx-scouts))
+  (define res-tvt-brch (evaluate-bo-step-front tvt-prx (struct-copy bo-eval-world w-tvt-180 [natural-safe? #f]) CALM-SCOUTS))
+  (check-false (bo-front-result-forced-posture res-tvt-calm) "w39-tvt1: tvt-proxy-2rax-reaper keeps opening active when calm")
+  (check-eq (bo-front-result-forced-posture res-tvt-prx) 'defend-rush "w39-tvt2: tvt-proxy-2rax-reaper aborts to defend-rush vs enemy proxy")
+  (check-eq (bo-front-result-forced-posture res-tvt-brch) 'defend-rush "w39-tvt3: tvt-proxy-2rax-reaper aborts to defend-rush on home breach")
+
+  ;; #5182155: zvp-12pool-ling-flood & zvz-13-12-ling-bane commit at 100s then exit to defend-rush + Roach survival at >= 165s vs 2-Gate hold
+  (define allin-scouts (bo-scout-signals #f #f #f #f #t #f #f)) ; enemy-1base-allin? = #t
+  (for ([zid (in-list '(zvp-12pool-ling-flood zvz-13-12-ling-bane))])
+    (define zpb (lookup-playbook-by-id zid))
+    (define w-z100 (bo-eval-world 'Zerg 'Protoss (* 100 22) 150 50 18 22 14 1 1
+                                  (hasheq 'hatchery 1 'spawning-pool 1) (hasheq 'hatchery 1 'spawning-pool 1)
+                                  (hasheq 'drone 14 'zergling 6) (hasheq 'drone 14 'zergling 6) '() '() #t))
+    (define w-z170 (struct-copy bo-eval-world w-z100 [frame (* 170 23)]))
+    (check-false (bo-front-result-forced-posture (evaluate-bo-step-front zpb w-z100 allin-scouts))
+                 (format "w39-zvp1 (~a): commits initial Ling wave before 165s" zid))
+    (define res-z170 (evaluate-bo-step-front zpb w-z170 allin-scouts))
+    (check-true (and (bo-front-result-handoff-active? res-z170)
+                     (eq? (bo-front-result-forced-posture res-z170) 'defend-rush)
+                     (> (hash-ref (bo-handoff-spec-base-comp (bo-front-result-handoff res-z170)) 'roach 0.0) 0.0))
+                (format "w39-zvp2 (~a): aborts to defend-rush with Roach comp at >= 165s vs 1-base hold" zid)))
+
+  (for ([cpb (in-list CHEESE-PLAYBOOKS)])
+    (define cid (bo-playbook-id cpb))
+    (define ctc (bo-handoff-spec-tech-chain (bo-playbook-handoff cpb)))
+    (define req-surv (case (bo-playbook-race cpb) [(Terran) 'engineering-bay] [(Zerg) 'roach-warren] [else 'forge]))
+    (check-true (not (not (memq req-surv ctc)))
+                (format "w39-ch-surv (~a): cheese #:handoff includes survival tech ~a" cid req-surv))))
+
+;; =============================================================================
 ;; Summary & Exit Gate
 ;; =============================================================================
 

@@ -195,6 +195,13 @@
         ['(enemy-proxy-or-missing-prod?)
          (bo-scout-signals-enemy-proxy-or-missing-prod? scouts)]
         ['(enemy-cannon-rush?) (bo-scout-signals-enemy-cannon-rush? scouts)]
+        ['(enemy-rush-detected?)
+         (or (bo-scout-signals-enemy-early-pool? scouts)
+             (bo-scout-signals-enemy-proxy-or-missing-prod? scouts)
+             (bo-scout-signals-enemy-cannon-rush? scouts)
+             (bo-scout-signals-enemy-1base-allin? scouts)
+             (and (not (bo-eval-world-natural-safe? world))
+                  (not (bo-scout-signals-natural-blocked? scouts))))]
         ['(enemy-1base-allin?) (bo-scout-signals-enemy-1base-allin? scouts)]
         [(list 'enemy-1base-allin? '#:by t)
          (and (bo-scout-signals-enemy-1base-allin? scouts)
