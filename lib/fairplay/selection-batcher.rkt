@@ -332,13 +332,16 @@
                (selection-batcher-active-selection-tags sb))))
     ;; 2. Bind structures & units that are currently inside the fixated viewport
     (when fixation-ready?
+      (define (real-placed-rec? e)
+        (define u (rec-unit-hash e))
+        (not (and (hash? u) (eq? (hash-ref u 'in-transit? #f) #t))))
       (define (bind-entries! entries cg-idx)
         (when (list? entries)
           (define onscreen-tags
             (for/fold ([acc '()]) ([e (in-list entries)])
               (define t (rec-tag e))
               (define-values (ex ey ok?) (rec-xy e))
-              (if (and (> t 0) ok? (in-fairplay-viewport? cam-x cam-y ex ey))
+              (if (and (> t 0) ok? (real-placed-rec? e) (in-fairplay-viewport? cam-x cam-y ex ey))
                   (cons t acc)
                   acc)))
           (when (pair? onscreen-tags)
@@ -350,7 +353,7 @@
         (for ([e (in-list (frame-perception-ally-prod-bldgs fp))])
           (define t (rec-tag e))
           (define-values (ex ey ok?) (rec-xy e))
-          (when (and (> t 0) ok? (in-fairplay-viewport? cam-x cam-y ex ey))
+          (when (and (> t 0) ok? (real-placed-rec? e) (in-fairplay-viewport? cam-x cam-y ex ey))
             (define raw-sym (rec-sym e))
             (define sym
               (cond

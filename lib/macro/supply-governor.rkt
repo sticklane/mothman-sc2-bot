@@ -11,6 +11,16 @@
 (require racket/list
          racket/math
          "../sc2-game-constants.rkt"
+         (only-in "../perception/frame-perception.rkt"
+                  frame-perception?
+                  frame-perception-ally-all-grid
+                  spatial-grid-entries
+                  spatial-grid-count
+                  fp-entry-sym
+                  fp-entry-x
+                  fp-entry-y
+                  fp-entry-unit
+                  fp-grid-ormap-within)
          "macro-types.rkt"
          "tech-dag.rkt"
          "resource-ledger.rkt")
@@ -224,6 +234,30 @@
   (define raw-req (inexact->exact (ceiling (+ (* t-sup eff-burn-sec) s-burst))))
   (values (max safety-floor wave-req raw-req) eff-burn-sec s-burst))
 
+(define (find-unpowered-protoss-repower-xy input)
+  (define fp (macro-step-input-perception input))
+  (and (eq? (macro-step-input-race input) 'Protoss)
+       (frame-perception? fp)
+       (let* ([agrid (frame-perception-ally-all-grid fp)]
+              [av (spatial-grid-entries agrid)]
+              [acnt (spatial-grid-count agrid)])
+         (for/or ([i (in-range acnt)])
+           (define e (vector-ref av i))
+           (define uh (fp-entry-unit e))
+           (and (hash? uh)
+                (sc2-structure-requires-pylon-power? (fp-entry-sym e))
+                (let ([bp (hash-ref uh 'build-progress (hash-ref uh 'build_progress 1.0))])
+                  (or (not (real? bp)) (>= (exact->inexact bp) SC2-BUILD-COMPLETE-PROGRESS)))
+                (eq? (hash-ref uh 'powered? #t) #f)
+                (let ([ux (fp-entry-x e)]
+                      [uy (fp-entry-y e)])
+                  (and (not (fp-grid-ormap-within
+                             agrid ux uy 6.45 ; physics: 6.45t Pylon power radius
+                             (lambda (pe _d2)
+                               (memq (fp-entry-sym pe) '(pylon warp-prism-phasing)))
+                             #:include-bldgs? #t))
+                       (cons ux uy))))))))
+
 ;; Runs Stage 1 Supply Governor, committing or reserving `supply-depot`/`pylon`/`overlord`
 ;; into `ledger`. Returns count of providers committed or reserved this step.
 (define (run-supply-governor! ledger input
@@ -270,12 +304,19 @@
   (define eff-pend-sup (+ prov-pend-sup completing-th-sup))
   (define hard-blocked?
     (and (<= (- sup-cap sup-used) 0) (= eff-pend-sup 0) (< sup-cap SC2-MAX-SUPPLY)))
+  (define in-prog-providers
+    (max bldg-pend-providers (quotient prov-pend-sup SC2-SUPPLY-PER-PROVIDER)))
+  (define repower-xy
+    (and (eq? race 'Protoss)
+         (= in-prog-providers 0)
+         (find-unpowered-protoss-repower-xy input)))
 
   (cond
-    ;; At 200 max cap (including effective pending supply), zero providers ever needed
-    [(>= (+ sup-cap eff-pend-sup) SC2-MAX-SUPPLY) 0]
+    ;; At 200 max cap (without an unpowered Protoss structure), zero providers needed
+    [(and (not repower-xy) (>= (+ sup-cap eff-pend-sup) SC2-MAX-SUPPLY)) 0]
     ;; Yield pre-16 supply to `bo-executor` for exact 14-Depot / 14-Pylon / 14-Overlord openings
-    [(and (<= sup-used MACRO-PRE16-OPENING-CUTOFF) ; pro-data: <= 15 supply opening yield
+    [(and (not repower-xy)
+          (<= sup-used MACRO-PRE16-OPENING-CUTOFF) ; pro-data: <= 15 supply opening yield
           bo-owns-pre16-supply?
           (not hard-blocked?))
      0]
@@ -284,10 +325,11 @@
        (compute-supply-burn-and-headroom ledger input #:worker-target worker-target))
      (define s-eff-free (- (min SC2-MAX-SUPPLY (+ sup-cap eff-pend-sup)) sup-used))
      (define raw-need
-       (if (>= s-eff-free s-req)
-           0
-           (inexact->exact (ceiling (/ (exact->inexact (- s-req s-eff-free))
-                                       (exact->inexact SC2-SUPPLY-PER-PROVIDER))))))
+       (max (if repower-xy 1 0)
+            (if (or (>= (+ sup-cap eff-pend-sup) SC2-MAX-SUPPLY) (>= s-eff-free s-req))
+                0
+                (inexact->exact (ceiling (/ (exact->inexact (- s-req s-eff-free))
+                                            (exact->inexact SC2-SUPPLY-PER-PROVIDER)))))))
 
      ;; Concurrency cap on in-progress supply providers (excluding slow 71s TownHalls)
      (define wave-supply (compute-facility-wave-supply race rdy tot etas (macro-step-input-unit-counts input) t-sup))
@@ -298,14 +340,12 @@
      (define near-cap-urgent?
        (and (>= sup-cap MACRO-WAVE-LEAD-MIN-CAP)
             (<= live-free-sup 2))) ; physics: <= 2 live free supply requires immediate unblock slot
-     (define in-prog-providers
-       (max bldg-pend-providers (quotient prov-pend-sup SC2-SUPPLY-PER-PROVIDER)))
      (define max-concurrent
        (+ (cond
             [(>= sup-cap MACRO-CONCURRENT-CAP-MID) 3]
             [(or (>= sup-cap MACRO-CONCURRENT-CAP-EARLY) wave-deficit-conc?) 2]
             [else 1])
-          (if (or hard-blocked? near-cap-urgent?) 1 0)))
+          (if (or hard-blocked? near-cap-urgent? repower-xy) 1 0)))
      (define allowed-new (max 0 (- max-concurrent in-prog-providers)))
      (define n-to-schedule (min raw-need allowed-new))
 
@@ -315,7 +355,8 @@
         (define node (lookup-sc2-tech-node prov-sym))
         (define slot (resolve-producer-slot-for-node ledger prov-sym))
         (define tier
-          (if (or (<= s-eff-free SC2-CRITICAL-LOW-SUPPLY)
+          (if (or repower-xy
+                  (<= s-eff-free SC2-CRITICAL-LOW-SUPPLY)
                   (<= live-free-sup SC2-CRITICAL-LOW-SUPPLY))
               'T0-survival
               'T1-core))
@@ -326,7 +367,8 @@
         (let loop ([rem n-to-schedule] [scheduled 0])
           (if (<= rem 0)
               scheduled
-              (let* ([req (ledger-request prov-sym
+              (let* ([repower-first? (and (= scheduled 0) (pair? repower-xy))]
+                     [req (ledger-request prov-sym
                                           'supply
                                           tier
                                           (tech-node-action-kind node)
@@ -336,8 +378,11 @@
                                           slot
                                           dur
                                           1
-                                          #f
-                                          (if hard-blocked? 'supply-unblock 'supply-lead-time))]
+                                          (if repower-first? repower-xy #f)
+                                          (cond
+                                            [repower-first? 'repower-unpowered-bldg]
+                                            [hard-blocked?  'supply-unblock]
+                                            [else           'supply-lead-time]))]
                      [committed (ledger-try-commit! ledger req)])
                 (cond
                   [committed

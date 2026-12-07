@@ -460,16 +460,22 @@
   (define worker-rush?
     (or (and ts (threat-summary-worker-rush? ts))
         (and sum (opponent-world-summary-early-worker-rush-active? sum))))
+  (define conf-enemy-bases
+    (max 1
+         (owm-control-signals-confirmed-bases sig)
+         (if sum (opponent-world-summary-confirmed-bases sum) 1)
+         (if (frame-perception? fp) (length (frame-perception-enemy-ths fp)) 0)))
+  (define obs-zergling-cnt
+    (max (if (frame-perception? fp) (fp-enemy-count fp 'zergling) 0)
+         (if sum (ht-int (opponent-world-summary-known-unit-counts sum) 'zergling) 0)))
   (define early-pool?
     (or (owm-early-pool-latched? owm)
         (owm-control-signals-early-pool-latched? sig)
         (and (<= frame BO-EARLY-POOL-MAX-FRAME) ; pro-data: <= 2:50 early pool window
-             (or (and (frame-perception? fp) (> (fp-enemy-count fp 'zergling) 0))
-                 (and sum (> (ht-int (opponent-world-summary-known-unit-counts sum) 'zergling) 0))))))
-  (define conf-enemy-bases
-    (max 1
-         (owm-control-signals-confirmed-bases sig)
-         (if sum (opponent-world-summary-confirmed-bases sum) 1)))
+             (> obs-zergling-cnt 0)
+             (or (< conf-enemy-bases 2) ; physics: 1-base Zerglings <= 2:50 confirm early pool
+                 (>= obs-zergling-cnt 4) ; pro-data: < 4 Zerglings on >= 2 bases is anti-scout pair, not early pool
+                 real-home-threat?))))
   (define est-enemy-bases
     (max conf-enemy-bases
          (owm-estimated-enemy-bases owm)))
@@ -789,9 +795,29 @@
   ;; Any cheese playbook with spike `hit_min_sec >= 200.0s` (or >= 2 TownHalls started/ready on non-early-rush)
   ;; immediately suspends greedy `cheese-commit` to `defend-rush` when `enemy_rush_post >= 0.88` past `1:40`,
   ;; while genuine 1-base early rush playbooks (`< 200s` spike) keep committing cleanly!
+  (define conf-eb-grad
+    (max 1
+         (owm-control-signals-confirmed-bases sig)
+         (if sum (opponent-world-summary-confirmed-bases sum) 1)
+         (if (frame-perception? fp) (length (frame-perception-enemy-ths fp)) 0)))
+  (define e-ling-grad
+    (max (if (frame-perception? fp) (fp-enemy-count fp 'zergling) 0)
+         (if sum (ht-int (opponent-world-summary-known-unit-counts sum) 'zergling) 0)))
+  (define early-pool-cleared-peaceful-bo?
+    (and (eq? enemy-race 'Zerg)
+         (>= conf-eb-grad 2) ; physics: >= 2 confirmed enemy Hatcheries
+         (< e-ling-grad 4) ; pro-data: < 4 enemy Zerglings seen (peaceful Pool-first / Hatch-first)
+         (not (owm-early-pool-latched? owm))
+         (not (owm-control-signals-early-pool-latched? sig))
+         (not (bo-scout-signals-enemy-worker-rush? scouts))
+         (not (bo-scout-signals-enemy-cannon-rush? scouts))
+         (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
+         (let-values ([(_hv34 _hv18 _hs34 rht?) (fp-home-threat-values fp)])
+           (not rht?))))
   (define cheese-rush-emergency-grad?
     (and (bo-cheese-meta? prelim-cm)
          enemy-rush-emergency-hold?
+         (not early-pool-cleared-peaceful-bo?)
          (let* ([hit-ht (bo-cheese-meta-hit-trigger prelim-cm)]
                 [hit-min-sec (if (hash? hit-ht)
                                  (exact->inexact (hash-ref hit-ht 'min-sec 150.0))
@@ -996,6 +1022,32 @@
          (or (< (ht-int (bo-eval-world-live-units world) 'hellion 0) 2) ; physics: >= 2 live completed Hellions on map
              (< prod-hellion-bo 2)
              (< live-fac-units-bo 3)))) ; pro-data: >= 2 produced Hellions and >= 3 Factory units
+  (define defer-robo-vs-mass-reapers?
+    (and (eq? race 'Protoss)
+         (<= frame 10800) ; pro-data: <= 8:02 (10800f) anti-mass-Reaper Stalker/Battery stabilization window
+         (or (>= e-reaper-bo 2) ; pro-data: >= 2 cliff-jumping Light Reapers require Stalkers/Adepts before slow Immortals
+             (and (>= e-rax-bo 3) (= e-marauder-bo 0))) ; pro-data: >= 3 naked Barracks (3-Rax Reaper) holds Robo for Stalkers
+         (= (+ e-marauder-bo (bo-ecnt 'siege-tank) (bo-ecnt 'siege-tank-sieged) (bo-ecnt 'cyclone)) 0))) ; physics: 0 armored Marauder/Mech threats
+  (when (and defer-robo-vs-mass-reapers?
+             core-prereqs-ok?
+             (>= (+ (ht-int (bo-eval-world-live-units world) 'stalker 0)
+                    (ht-int (bo-eval-world-live-units world) 'adept 0))
+                 4)) ; pro-data: >= 4 live Stalkers/Adepts graduates reactive anti-Reaper opening to macro expand handoff
+    (set-macro-engine-state-bo-handoff-active?! st #t))
+  (when (and defer-robo-vs-mass-reapers?
+             (> (count-equivalent-structures (bo-eval-world-ready-buildings world) 'cybernetics-core) 0)
+             (< (+ (ht-int (bo-eval-world-live-units world) 'stalker 0)
+                   (ht-int (bo-eval-world-live-units world) 'adept 0))
+                6)) ; pro-data: >= 6 ranged Stalkers/Adepts before Robo tech under 3-Rax Reaper flood
+    (define snode (lookup-sc2-tech-node 'stalker))
+    (define sslot (and snode (resolve-producer-slot-for-node ledger 'stalker)))
+    (when (and snode sslot (> (ledger-open-slot-count ledger sslot) 0))
+      (ledger-try-commit!
+       ledger
+       (ledger-request 'stalker 'bo 'T0-survival (tech-node-action-kind snode)
+                       (sc2-tech-node-min-cost snode) (sc2-tech-node-gas-cost snode)
+                       (sc2-tech-node-supply-cost snode) sslot
+                       (tech-node-slot-duration-sec snode) 1 #f 'anti-reaper-stalker))))
   (when (and defer-ftl-for-hellions?
              (> (ledger-open-slot-count ledger 'factory-naked) 0))
     (define hnode (lookup-sc2-tech-node 'hellion))
@@ -1076,11 +1128,25 @@
            (<= fp-assigned-gas-harvesters 0)
            (<= (resource-ledger-g-rate-sec ledger) 1e-6))) ; physics: 0 gas miners & 0 G/s cannot fund missing vespene
 
-    ;; Law E.3: Prereq-First Followup Recovery (`#5171502` fix):
-    ;; When recovering from cheese with missing core prerequisites (`cybernetics-core`,
-    ;; `assimilator`, `warp-gate-research`, `barracks`, `orbital-command`, `spawning-pool`),
-    ;; commit/reserve those missing core items at `'T1-core` BEFORE any 400M `'expand` step!
-    (when (and cheese-followup-active? (not core-prereqs-ok?))
+    ;; Law E.3: Prereq-First Followup & Destroyed-Core Recovery (`#5171502` + Reaper Cyber-snipe fix):
+    ;; When recovering from cheese OR when a previously unlocked core tech prerequisite (`cybernetics-core`
+    ;; or `spawning-pool`) is sniped down to 0 mid-opening, rebuild it at `'T1-core` before 400M `'expand`!
+    (define core-prereq-destroyed-mid-bo?
+      (and (>= frame 3360) ; pro-data: >= 2:30 (3360f) post-start core tech structure loss check
+           (or (and (eq? race 'Protoss)
+                    (= (count-equivalent-structures tot 'cybernetics-core) 0)
+                    (or (memq 'warp-gate-research r-upgs)
+                        (> (+ (count-equivalent-structures tot 'warp-gate)
+                              (count-equivalent-structures tot 'robotics-facility)
+                              (count-equivalent-structures tot 'twilight-council))
+                           0)))
+               (and (eq? race 'Zerg)
+                    (= (count-equivalent-structures tot 'spawning-pool) 0)
+                    (> (+ (count-equivalent-structures tot 'roach-warren)
+                          (count-equivalent-structures tot 'baneling-nest)
+                          (count-equivalent-structures tot 'lair))
+                       0)))))
+    (when (and (or cheese-followup-active? core-prereq-destroyed-mid-bo?) (not core-prereqs-ok?))
       (define core-seq
         (case race
           [(Protoss) '(gateway cybernetics-core assimilator warp-gate-research)]
@@ -1198,6 +1264,8 @@
         (define skip-greedy-under-rush?
           (or (and defer-ftl-for-hellions?
                    (eq? raw-sym 'factory-techlab))
+              (and defer-robo-vs-mass-reapers?
+                   (memq raw-sym '(robotics-facility observer immortal warp-prism robotics-bay)))
               (and contested-base-breach?
                    (not (breach-essential-sym? raw-sym)))
               (and (memq eff-forced-posture '(defend-worker-rush defend-rush))

@@ -668,6 +668,14 @@
   ;; Post-190 Maxout Supply-Cycling & T1 Clutter Suppression (`endgame-supply-cycling.rkt`)
   (define-values (owm-enemy-base-pts enemy-main-x enemy-main-y)
     (resolve-endgame-enemy-bases-and-main input owm fp))
+  (define corner-float-eng? (suspect-terran-corner-float? st input))
+  (define flyer-aa-sup-eng (ally-mobile-flyer-aa-supply race (macro-step-input-unit-counts input)))
+  (define reserve-air-hunter-eng?
+    (and corner-float-eng? (< flyer-aa-sup-eng 8.0))) ; physics: 8.0 supply reserved strictly for mobile air hunters
+  (define (ledger-used-sup-now)
+    (define init-avail (max 0 (- (macro-step-input-supply-cap input) (macro-step-input-supply-used input))))
+    (define spent-now (max 0 (- init-avail (resource-ledger-avail-supply ledger))))
+    (+ (macro-step-input-supply-used input) spent-now))
   (define cycling-dir
     (evaluate-maxout-supply-cycling
      race
@@ -684,6 +692,7 @@
      #:ready-bldg-counts (macro-step-input-ready-bldg-counts input)
      #:researched-upgrades (macro-step-input-researched-upgrades input)
      #:under-immediate-attack? imminent-home-danger-eng?
+     #:require-air-hunter-headroom? reserve-air-hunter-eng?
      #:perception fp))
   (define suppressed-t1
     (if (maxout-cycling-directive-suppress-t1-fillers? cycling-dir)
@@ -697,12 +706,16 @@
     (run-counter-comp-solver! st ledger input bo-front we-plan
                               #:suppressed-units suppressed-t1
                               #:worker-train-thunk
-                              (lambda () (run-worker-training! ledger input we-plan))
+                              (lambda ()
+                                (unless (and reserve-air-hunter-eng?
+                                             (>= (ledger-used-sup-now) (- SC2-MAX-SUPPLY 8))) ; physics: 192/200 ground cap
+                                  (run-worker-training! ledger input we-plan)))
                               #:safe-infra-proc
                               (lambda (cm)
                                 (set! infra-ran? #t)
                                 (set! desired-addons
-                                      (run-infra-scaler! ledger input bo-front we-plan cm)))))
+                                      (run-infra-scaler! ledger input bo-front we-plan cm
+                                                         #:reserve-air-hunter-supply? reserve-air-hunter-eng?)))))
   (define comp-mix (counter-comp-outcome-comp-mix cc-out))
   (when (= (hash-count desired-addons) 0)
     (set! desired-addons (counter-comp-outcome-desired-addons cc-out)))
@@ -723,6 +736,8 @@
          (< (resource-ledger-avail-min ledger) 150))) ; physics: hold < 150M topoff so open Hatchery trains AA Queen next step
   (when (and (eq? race 'Zerg)
              (not hold-topoff-for-aa-queen?)
+             (not (and reserve-air-hunter-eng?
+                       (>= (ledger-used-sup-now) (- SC2-MAX-SUPPLY 8)))) ; physics: preserve 192..200 supply for air hunters
              (> (worker-expand-plan-zerg-worker-frac we-plan) 0.0)
              (not (and (<= (macro-step-input-frame input) 10800)
                        (>= workers-now (if (eq? (macro-step-input-enemy-race input) 'Zerg) 54 64)))) ; pro-data: hold post-Step-6 topoff once 8m worker target met
@@ -741,7 +756,8 @@
     (when (or (= post-cc-core-hm 0)
               (>= (resource-ledger-avail-min ledger) (+ post-cc-core-hm 150))) ; physics: 150M Gate/Rax + <=275M core tech headroom
       (set! desired-addons
-            (run-infra-scaler! ledger input bo-front we-plan comp-mix))))
+            (run-infra-scaler! ledger input bo-front we-plan comp-mix
+                               #:reserve-air-hunter-supply? reserve-air-hunter-eng?))))
 
   ;; Stage 5c: Endgame Split-Map Continuous Pre-Expansion, Orthogonal T3 Pre-Unlock & Air Chaining
   (apply-endgame-split-map-goals! ledger input owm fp r-bases-eng workers-now imminent-home-danger-eng?)

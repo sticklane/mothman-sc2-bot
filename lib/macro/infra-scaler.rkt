@@ -389,7 +389,8 @@
 
   (for/hasheq ([(k v) (in-hash out)]) (values k v)))
 
-(define (run-infra-scaler! ledger input bo-front we-plan comp-mix)
+(define (run-infra-scaler! ledger input bo-front we-plan comp-mix
+                           #:reserve-air-hunter-supply? [reserve-air-hunter-supply? #f])
   (define race (macro-step-input-race input))
   (define enemy-race (macro-step-input-enemy-race input))
   (define frame (macro-step-input-frame input))
@@ -559,11 +560,22 @@
                (>= (ledger-open-slot-count ledger 'larva) 8) ; physics: >= 8 open Larvae waiting for minerals
                (< (resource-ledger-avail-min ledger)
                   (* 75 (ledger-open-slot-count ledger 'larva)))))) ; physics: 75M/Larva Roach-equivalent morph budget first
-    (when (and (< have-q q-star) (not larva-abundant-low-min?))
+    (define queen-ground-cap-rem
+      (if (not reserve-air-hunter-supply?)
+          (resource-ledger-avail-supply ledger)
+          (max 0
+               (- (- SC2-MAX-SUPPLY 8) ; sc2-constant: 192/200 ground cap reserves 8 supply for air hunters
+                  (+ (inexact->exact (ceiling (macro-step-input-supply-used input)))
+                     (for/sum ([rq (in-list (ledger-committed-requests ledger))])
+                       (ledger-request-supply-cost rq)))))))
+    (when (and (< have-q q-star)
+               (not larva-abundant-low-min?)
+               (>= queen-ground-cap-rem 2)) ; physics: Queen costs 2 ground supply
       (define qnode (lookup-sc2-tech-node 'queen))
+      (define max-q-sup (quotient queen-ground-cap-rem (max 1 (sc2-tech-node-supply-cost qnode))))
       (define q-batch
         (if core-queen-t1?
-            (max 1 (min 2 (- q-star have-q) (ledger-open-slot-count ledger 'townhall-any))) ; pro-data: dual-Hatch AA Queen surge
+            (max 1 (min 2 max-q-sup (- q-star have-q) (ledger-open-slot-count ledger 'townhall-any))) ; pro-data: dual-Hatch AA Queen surge
             1))
       (define qreq
         (ledger-request 'queen
@@ -633,7 +645,10 @@
               (>= (+ fac-share sp-share) INFRA-MECH-AIR-HEAVY-SHARE)))
        (define protoss-tech-heavy?
          (and (eq? race 'Protoss)
-              (>= (+ robo-share sg-share) INFRA-MECH-AIR-HEAVY-SHARE)))
+              (>= (+ robo-share sg-share) INFRA-MECH-AIR-HEAVY-SHARE)
+              (or (>= sg-share 0.30) ; pro-data: >= 30% Stargate fleet share justifies Skytoss Gateway reduction
+                  (> (count-equivalent-structures tot 'fleet-beacon) 0)
+                  (and sum (opponent-world-summary-requires-anti-air? sum)))))
 
        (define pro-prim-cap
          (if (eq? race 'Terran)
@@ -1038,12 +1053,24 @@
   ;; 4. Independent Per-Track Upgrade Bay Scaling (`<= 2` weapon+armor parallel bays;
   ;;    `CyberneticsCore` stays a `<= 1` singleton tech unlock; `EngineeringBay #2`,
   ;;    `Armory #1/#2`, `Forge #1/#2`, and `EvolutionChamber #1/#2` scale independently!)
+  (define two-base-bay-rebuild-ok?
+    (and (>= r-bases 2)
+         (>= workers 42) ; pro-data: >= 42w saturated 2-base economy sustains 1st upgrade bay rebuild
+         (or (not (eq? race 'Zerg))
+             (> frame 8176) ; pro-data: > 6:05 (8176f) preserves peaceful Zerg 6:00 Drone curve when Evo consumes a Drone
+             (eq? posture 'defend-rush))
+         (or (>= (resource-ledger-avail-min ledger) 250) ; physics: >= 250M covers bay + defender mineral buffer
+             (and (>= (macro-step-input-minerals input) 250) ; physics: >= 250M step liquidity before Stage 1 facility commit
+                  (>= (resource-ledger-avail-min ledger) 125))))) ; physics: >= 125M remaining covers Engineering Bay / Evo
   (define mature-bay-under-pressure?
     (and (eq? posture 'defend-rush)
-         (or (>= r-bases 3) (and (>= r-bases 2) (>= t-bases 3))) ; pro-data: >= 3 started bases sustains upgrade bay progression
+         (or (>= r-bases 3)
+             (and (>= r-bases 2) (>= t-bases 3)) ; pro-data: >= 3 started bases sustains upgrade bay progression
+             two-base-bay-rebuild-ok?)
          (>= workers 38) ; pro-data: >= 38w 2-3 base economy sustains 75..125M 0-gas upgrade bay
          (>= ally-sup 6.0))) ; physics: >= 6 standing army supply active
   (when (and (or handoff-active?
+                 two-base-bay-rebuild-ok?
                  (and (eq? race 'Zerg) (> frame 8176) (>= t-bases 3) (>= workers 35))) ; pro-data: > 6:05 3b >=35w Zerg unlocks 2nd Evo pre-handoff
              (not (eq? posture 'defend-worker-rush))
              (or (not (eq? posture 'defend-rush)) mature-bay-under-pressure?)
@@ -1099,29 +1126,41 @@
     (define prod-units-b (macro-step-input-produced-unit-counts input))
     (define anchors-b (macro-step-input-anchors-xy input))
     (define bilat-b (and (hash? anchors-b) (hash-ref anchors-b 'bilateral-attrition #f)))
-    (define zerg-combat-losses?
+    (define zerg-true-blood-spilled?
       (or (and (hash? bilat-b) (> (ht-fl bilat-b 'own-total-resources-lost 0.0) 0.0))
           (> (ht-int prod-units-b 'baneling 0) (count-equivalent-units units 'baneling)) ; physics: >= 1 detonated Baneling
           (> (ht-int prod-units-b 'queen 0) (count-equivalent-units units 'queen)) ; physics: >= 1 lost Queen
-          (>= (ht-int prod-units-b 'baneling 0) 8) ; pro-data: >= 8 morphed Banelings confirms active ground war
+          (>= (ht-int prod-units-b 'baneling 0) 8))) ; pro-data: >= 8 morphed Banelings confirms active ground war
+    (define zerg-combat-losses?
+      (or zerg-true-blood-spilled?
           (and (opponent-world-model? owm)
                (> (length (owm-calibrated-upgrades owm))
                   (length (macro-step-input-researched-upgrades input)))))) ; physics: combat losses or enemy upgrade lead confirms active ground war
     (define zerg-ground-combat-active?
       (and (not enemy-dedicated-air-bays?)
-           (or (and (> frame 8176) zerg-combat-losses?) ; physics: post-6:05 active combat attrition unlocks 2nd Evo
-               (and (> frame 8176) (>= workers 54))))) ; pro-data: > 6:05 & >= 54w peaceful Zerg runs dual Evolution Chambers
+           (or (and zerg-true-blood-spilled?
+                    (> (count-equivalent-structures rdy 'evolution-chamber) 0)) ; physics: true combat + ready Evo #1 unlocks Evo #2
+               (and (> frame 8176) ; pro-data: > 6:05 (8176f) post-opening window preserves 6:00 Drone benchmark
+                    (or zerg-combat-losses?
+                        (>= workers 54)))))) ; pro-data: > 6:05 & >= 54w peaceful Zerg runs dual Evolution Chambers
     (define zerg-dual-evo-w-min
-      (if (or (eq? posture 'defend-rush)
-              zerg-ground-combat-active?
-              (and (>= sec 365.0) (not enemy-dedicated-air-bays?))) ; pro-data: >= 35w vs active ground unlocks 2nd Evo for <11m +2/+2
-          35
-          50)) ; pro-data: >= 50w pre-6:05 peaceful or vs air preserves 6:00 Drone & Spire Corruptor gas
+      (cond
+        [(and (not (eq? enemy-race 'Zerg))
+              (or (eq? posture 'defend-rush)
+                  zerg-true-blood-spilled?
+                  (and (> frame 8176) zerg-combat-losses?))) 24] ; pro-data: >= 24w ZvT/ZvP active ground war sustains 75M Evo #2
+        [(or (eq? posture 'defend-rush)
+             zerg-ground-combat-active?
+             (and (>= sec 365.0) (not enemy-dedicated-air-bays?))) 35] ; pro-data: >= 35w ZvZ or post-6:05 vs ground unlocks 2nd Evo
+        [else 50])) ; pro-data: >= 50w pre-6:05 peaceful or vs air preserves 6:00 Drone & Spire Corruptor gas
     (define bay-specs
       (case race
         [(Zerg)
          (list (vector 'evolution-chamber
-                       (if (and (or (>= r-bases 3) (and (>= r-bases 2) (>= t-bases 3)))
+                       (if (and (or (>= r-bases 3)
+                                    (and (>= r-bases 2)
+                                         (or (>= t-bases 3)
+                                             (and zerg-combat-losses? (not (eq? enemy-race 'Zerg)))))) ; pro-data: >= 2 bases under ZvT/ZvP war or >= 3 total bases sustains 2nd Evo
                                 (>= workers zerg-dual-evo-w-min)
                                 (or safe?
                                     zerg-ground-combat-active?
@@ -1137,6 +1176,7 @@
                                safe?)
                           (max 2 pro-bays)] ; pro-data: >= 45% ground share on 3b unlocks 2nd Forge
                          [(or (>= p-ground-w 0.15)
+                              two-base-bay-rebuild-ok?
                               (and (>= r-bases 3) (>= workers 42) (>= sec 390.0))) ; pro-data: >= 3b 42w unlocks Forge #1 for outer PhotonCannons & upgrades
                           1]
                          [else 0])))]
@@ -1145,7 +1185,7 @@
            (cond
              [(and (>= bio-w 0.35) (>= r-bases 3) (>= workers INFRA-DUAL-BAY-MIN-WORKERS) safe?)
               (max 2 pro-bays)] ; pro-data: >= 35% bio share on 3b unlocks EngineeringBay #2 alongside Bio-Tank
-             [(or (>= bio-w 0.18) (< mech-air-w 0.70)) 1]
+             [(or (>= bio-w 0.18) (< mech-air-w 0.70) two-base-bay-rebuild-ok?) 1]
              [else 0]))
          (define any-inf-1-done?
            (or (memq 'terran-infantry-weapons-1 r-upgs)
@@ -1217,8 +1257,11 @@
             (and (= have-bays 1)
                  (= eff-want-bays 2)
                  (not (eq? bay-sym 'armory))
-                 (or (>= r-bases 3) (and zerg-combat-evo-due? (>= t-bases 3))) ; pro-data: >= 3 total bases sustains Zerg 75M 2nd Evo escrow
-                 (>= workers (if zerg-combat-evo-due? 35 48)) ; pro-data: >= 35w combat Zerg, >= 48w standard
+                 (or (>= r-bases 3)
+                     (and zerg-combat-evo-due?
+                          (or (>= t-bases 3)
+                              (and (>= r-bases 2) (not (eq? enemy-race 'Zerg)))))) ; pro-data: >= 2 bases ZvT/ZvP war or >= 3 total bases sustains 75M 2nd Evo escrow
+                 (>= workers (if zerg-combat-evo-due? (if (eq? enemy-race 'Zerg) 35 24) 48)) ; pro-data: >= 24w ZvT/ZvP combat, >= 35w ZvZ, >= 48w standard
                  (>= (resource-ledger-avail-min ledger) (if zerg-combat-evo-due? 0 75)) ; physics: >= 0M combat Evo escrow, >= 75M standard
                  (>= r-m 8.0))) ; physics: >= 8.0 M/s mineral collection rate
           (define b-tier

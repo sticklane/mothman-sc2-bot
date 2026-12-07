@@ -5735,6 +5735,13 @@
           'energy (max 0 (exact-floor (sc2-passenger-unit-energy pu)))
           'energy-max (max 0 (exact-round (sc2-passenger-unit-energy-max pu)))))
 
+(define SC2-STATIC-GRID-REF-CACHE (make-weak-hasheq))
+
+(define (cached-sc2-image-grid-ref-proc g)
+  (and (sc2-image-grid? g)
+       (hash-ref! SC2-STATIC-GRID-REF-CACHE g
+                  (lambda () (lambda (ix iy) (sc2-grid-ref g ix iy))))))
+
 (define (sc2-observation->runtime-obs-hash obs
                                            #:game-info [game-info #f]
                                            #:our-player-id [our-player-id 1]
@@ -5851,9 +5858,9 @@
                    'creep-grid cg
                    'visibility-grid vg
                    'visibility vis-bytes
-                   'pathing-ref (and (sc2-image-grid? pg) (lambda (ix iy) (sc2-grid-ref pg ix iy)))
-                   'placement-ref (and (sc2-image-grid? plg) (lambda (ix iy) (sc2-grid-ref plg ix iy)))
-                   'height-ref (and (sc2-image-grid? thg) (lambda (ix iy) (sc2-grid-ref thg ix iy)))
+                   'pathing-ref (cached-sc2-image-grid-ref-proc pg)
+                   'placement-ref (cached-sc2-image-grid-ref-proc plg)
+                   'height-ref (cached-sc2-image-grid-ref-proc thg)
                    'creep-ref (and (sc2-image-grid? cg)
                                    (lambda (ix iy) (sc2-grid-ref cg ix iy)))
                    'visibility-ref vis-ref)))))

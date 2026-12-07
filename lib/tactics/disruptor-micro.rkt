@@ -1799,6 +1799,36 @@
                    (for/list : (Listof point2d) ([a (in-list (filter-nova-eval-units-within eval-allies nx ny (+ travel-reach 2.5)))])
                      (point2d (nova-eval-unit-x a) (nova-eval-unit-y a)))))
              (cond
+               [(and (pair? near-ally-pts) (pair? (get-ground-enemies)))
+                ;; Escape friendly frontline forward or forward-laterally (+/-75 deg toward enemy) - never pull Nova backward into backline!
+                (define ground-enemies (get-ground-enemies))
+                (define-values (nearest-e elen)
+                  (for/fold ([best : Any (car ground-enemies)]
+                             [bd : Float (dist-2d nx ny (unit-x (car ground-enemies)) (unit-y (car ground-enemies)))])
+                            ([e (in-list (cdr ground-enemies))])
+                    (define d (dist-2d nx ny (unit-x e) (unit-y e)))
+                    (if (< d bd) (values e d) (values best bd))))
+                (define edx (- (unit-x nearest-e) nx))
+                (define edy (- (unit-y nearest-e) ny))
+                (define ux : Float (if (> elen 0.01) (/ edx elen) 1.0))
+                (define uy : Float (if (> elen 0.01) (/ edy elen) 0.0))
+                (define slen : Float (min 5.0 (max 2.5 travel-reach))) ; physics: 2.5..5.0t anti-FF forward/lateral clearance step
+                (define cands : (Listof point2d)
+                  (list (clamp-to-playable (+ nx (* slen ux)) (+ ny (* slen uy)))
+                        (clamp-to-playable (+ nx (* slen (- (* 0.26 ux) (* 0.97 uy)))) ; physics: +75 deg forward-flank escape
+                                           (+ ny (* slen (+ (* 0.97 ux) (* 0.26 uy)))))
+                        (clamp-to-playable (+ nx (* slen (+ (* 0.26 ux) (* 0.97 uy)))) ; physics: -75 deg forward-flank escape
+                                           (+ ny (* slen (- (* 0.26 uy) (* 0.97 ux)))))))
+                (define (min-ally-d2 [pt : point2d]) : Float
+                  (for/fold ([md2 : Float 999999.0]) ([ap (in-list near-ally-pts)])
+                    (min md2 (dist-sq-2d (point2d-x pt) (point2d-y pt) (point2d-x ap) (point2d-y ap)))))
+                (define-values (best-esc _best-d2)
+                  (for/fold ([bp : point2d (car cands)] [bd2 : Float (min-ally-d2 (car cands))])
+                            ([cp (in-list (cdr cands))])
+                    (define cd2 (min-ally-d2 cp))
+                    (if (> cd2 bd2) (values cp cd2) (values bp bd2))))
+                (set! orders (cons (nova-steer-order nid (point2d-x best-esc) (point2d-y best-esc) 0.0 0)
+                                   orders))]
                [(pair? near-ally-pts)
                 (define ac (centroid-2d near-ally-pts))
                 (define away-pt (clamp-point-to-map

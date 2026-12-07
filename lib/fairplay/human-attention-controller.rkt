@@ -1092,6 +1092,8 @@
   (list->seteq
    '(robotics-facility stargate factory starport barracks
      gateway warp-gate warpgate
+     evolution-chamber engineering-bay armory forge cybernetics-core twilight-council
+     spire greater-spire infestation-pit lurker-den lurker-den-mp hydralisk-den
      robotics-bay robotics-support-bay fleet-beacon
      fusion-core ghost-academy templar-archive templar-archives)))
 
@@ -1559,26 +1561,29 @@
           (define-values (hx hy hok?) (fp-rec-xy hu))
           (if hok? (cons (cons hx hy) acc) acc))
         '()))
+  (define (fp-phantom-in-transit-tag? t)
+    (and fp-live-units?
+         (let* ([e (hash-ref post-ally-bt t #f)]
+                [u (cond [(fp-entry? e) (fp-entry-unit e)] [(hash? e) e] [else #f])])
+           (and (hash? u) (eq? (hash-ref u 'in-transit? #f) #t)))))
   (define (tag-admissible-global-hotkey? it t)
-    (or (not fp-live-units?)
-        (set-member? post-bound-tags-set t)
-        (and (pair? post-cg4-coords)
-             (let ([u (hash-ref post-ally-bt t #f)])
-               (and (hash? u)
-                    (eq? (hash-ref u 'type (hash-ref u 'unit-type #f)) 'larva)
-                    (let-values ([(lx ly lok?) (fp-rec-xy u)])
-                      (and lok?
-                           (for/or ([hxy (in-list post-cg4-coords)])
-                             (<= (fairplay-dist2d lx ly (car hxy) (cdr hxy)) 7.5))))))) ; physics: SC2 Hatchery larva spawn ring radius
-        (and fix-now?
-             (let ([e (hash-ref post-ally-bt t #f)])
-               (if e
-                   (let-values ([(ux uy uok?) (fp-rec-xy e)])
-                     (and uok? (in-fairplay-viewport? eff-cam-x eff-cam-y ux uy)))
-                   (let ([tx (intent-cmd-target-x it)]
-                         [ty (intent-cmd-target-y it)])
-                     (and (or (not (= tx 0.0)) (not (= ty 0.0))) ; physics: non-origin fallback target coordinate
-                          (in-fairplay-viewport? eff-cam-x eff-cam-y tx ty))))))))
+    (void it)
+    (and (not (fp-phantom-in-transit-tag? t))
+         (or (not fp-live-units?)
+             (set-member? post-bound-tags-set t)
+             (and (pair? post-cg4-coords)
+                  (let ([u (hash-ref post-ally-bt t #f)])
+                    (and (hash? u)
+                         (eq? (hash-ref u 'type (hash-ref u 'unit-type #f)) 'larva)
+                         (let-values ([(lx ly lok?) (fp-rec-xy u)])
+                           (and lok?
+                                (for/or ([hxy (in-list post-cg4-coords)])
+                                  (<= (fairplay-dist2d lx ly (car hxy) (cdr hxy)) 7.5))))))) ; physics: SC2 Hatchery larva spawn ring radius
+             (and fix-now?
+                  (let ([e (hash-ref post-ally-bt t #f)])
+                    (and e
+                         (let-values ([(ux uy uok?) (fp-rec-xy e)])
+                           (and uok? (in-fairplay-viewport? eff-cam-x eff-cam-y ux uy 23.0 15.0))))))))) ; physics: 0.5t quantization-safe 24x16 viewport inset
 
   ;; 5. Gate every intent by strict locality across ALL priorities (P0..P4)
   (define locality-admitted '())
@@ -1615,14 +1620,15 @@
            (if (and needs-actor-sel-check? fp-live-units?)
                (partition
                 (lambda (t)
-                  (or (set-member? post-bound-tags-set t)
-                      (and fix-now?
-                           (let ([e (hash-ref post-ally-bt t #f)])
-                             (and e
-                                  (let-values ([(ux uy uok?) (fp-rec-xy e)])
-                                    (and uok? (in-fairplay-viewport? eff-cam-x eff-cam-y ux uy))))))))
+                  (and (not (fp-phantom-in-transit-tag? t))
+                       (or (set-member? post-bound-tags-set t)
+                           (and fix-now?
+                                (let ([e (hash-ref post-ally-bt t #f)])
+                                  (and e
+                                       (let-values ([(ux uy uok?) (fp-rec-xy e)])
+                                         (and uok? (in-fairplay-viewport? eff-cam-x eff-cam-y ux uy 23.0 15.0))))))))) ; physics: 0.5t quantization-safe 24x16 inset
                 (intent-cmd-unit-tags it))
-               (values (intent-cmd-unit-tags it) '())))
+               (values (filter (lambda (t) (not (fp-phantom-in-transit-tag? t))) (intent-cmd-unit-tags it)) '())))
          (when (pair? mc-withheld)
            (set! offscreen-withheld (add1 offscreen-withheld)))
          (when (pair? mc-tags)
@@ -1663,17 +1669,21 @@
          (define remote-th-cast?
            (and (memv (intent-cmd-ability-id it) '(399 3757)) ; physics: SCANNER_SWEEP 399 & EFFECT_MASSRECALL_NEXUS 3757
                 #t))
+         (define actor-sel-check?
+           (or remote-th-cast?
+               (eq? (intent-cmd-target-kind it) 'none))) ; physics: NoTarget abilities require actor in CG 0..9 or fixated viewport
          (define-values (vp-tags vp-actor-withheld)
-           (if (and in-vp? remote-th-cast? fp-live-units?)
+           (if (and in-vp? actor-sel-check? fp-live-units?)
                (partition
                 (lambda (t)
-                  (or (set-member? post-bound-tags-set t)
-                      (let ([e (hash-ref post-ally-bt t #f)])
-                        (or (not e)
-                            (let-values ([(ux uy uok?) (fp-rec-xy e)])
-                              (and uok? (in-fairplay-viewport? eff-cam-x eff-cam-y ux uy)))))))
+                  (and (not (fp-phantom-in-transit-tag? t))
+                       (or (set-member? post-bound-tags-set t)
+                           (let ([e (hash-ref post-ally-bt t #f)])
+                             (and e
+                                  (let-values ([(ux uy uok?) (fp-rec-xy e)])
+                                    (and uok? (in-fairplay-viewport? eff-cam-x eff-cam-y ux uy 23.0 15.0)))))))) ; physics: 0.5t quantization-safe 24x16 inset
                 (intent-cmd-unit-tags it))
-               (values (intent-cmd-unit-tags it) '())))
+               (values (filter (lambda (t) (not (fp-phantom-in-transit-tag? t))) (intent-cmd-unit-tags it)) '())))
          (cond
            [(not in-vp?)
             ;; NEVER execute off-screen or before 4-frame visual fixation completes!

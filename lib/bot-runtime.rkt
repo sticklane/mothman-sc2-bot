@@ -1339,7 +1339,7 @@
 (define-rt-weak-state rt-construction-table (make-hash))
 (define-rt-weak-state rt-rejected-sites-ht (make-hash))
 (define-rt-weak-state rt-halted-resume-ht (make-hasheqv))
-(define-rt-weak-state rt-addon-swap-state (make-hasheq))
+(define-rt-weak-state rt-addon-swap-state (make-hash))
 
 (define (reset-wave3-tactical-state! rt)
   (reset-rt-disruptor-tracker! rt)
@@ -5565,7 +5565,7 @@
                                         ally-bldgs enemy-units enemy-bldgs mineral-patches geysers expansion-pads map-grids)))
 
 ;; Clean-Sheet v2 Single-Step Pipeline (Stages 2 -> 3 -> 4 -> 5).
-(define (step-v2-macro-tactics-fairplay! rt obs raw-obs step-fp arena-reset-triggered?)
+(define (step-v2-macro-tactics-fairplay! rt obs raw-obs step-fp arena-reset-triggered? [skip-sexp? #f])
   (define frame (safe-nonneg-int (hash-ref obs 'frame 0) 0))
   (define skip-bo? (rt-skip-build-order? rt))
   (define base-x (exact->inexact (hash-ref obs 'base-x SC2-DEFAULT-HOME-BASE-X)))
@@ -5640,6 +5640,10 @@
         (when (hash? l2s)
           (hash-remove! l2s 'v2-tumor-backoff-ht)
           (hash-remove! l2s 'v2-tumor-birth-ht)
+          (hash-remove! l2s 'v2-tumor-attempt-ht)
+          (hash-remove! l2s 'v2-last-tumor-spread-frame)
+          (hash-remove! l2s 'v2-simcity-memo-sig)
+          (hash-remove! l2s 'v2-simcity-memo-ht)
           (hash-remove! l2s 'v2-last-creep-cam-frame)
           (hash-remove! l2s 'v2-last-creep-check-frame)
           (hash-remove! l2s 'v2-prod-rally-ht)
@@ -5768,6 +5772,7 @@
   (define pending-scan-actor #f)
   (define pending-last-stand-tags '())
   (define pending-tumor-spread-tids '())
+  (define pending-queen-tumor-qtag #f)
   (define pending-prod-rally #f)
   (define pending-recon-cast #f)
   (define pending-released-def-wids '())
@@ -6225,11 +6230,13 @@
             (set-add! claimed-builders c-wid)])])))
 
   ;; Reconcile Zerg `used-tumors`, maturation cooldowns (`256f` when observed incomplete),
-  ;; and `action-errors` recovery (un-retiring any rejected tumor spread into a `64f` retry backoff).
+  ;; and `action-errors` / `48f` retry recovery (retiring `tid` ONLY on confirmed spread).
   (define tumor-backoff-ht
     (hash-ref! (rt-l2-scratch rt) 'v2-tumor-backoff-ht (lambda () (make-hasheqv))))
   (define tumor-birth-ht
     (hash-ref! (rt-l2-scratch rt) 'v2-tumor-birth-ht (lambda () (make-hasheqv))))
+  (define tumor-attempt-ht
+    (hash-ref! (rt-l2-scratch rt) 'v2-tumor-attempt-ht (lambda () (make-hasheqv))))
   (define any-error-actor-ids (mutable-seteqv))
   (for ([ae (in-list obs-action-errors)] #:when (hash? ae))
     (define e-uid (safe-nonneg-int (hash-ref ae 'unit-tag (hash-ref ae 'unit-id 0)) 0)) ; physics: 0 null tag
@@ -6262,7 +6269,7 @@
              (hash-set! tumor-birth-ht tid (+ frame 256))] ; physics: 256f (~11.4s) LotV tumor burrow maturation cooldown
             [(set-member? any-error-actor-ids tid)
              (set-remove! used-tumors tid)
-             (hash-set! tumor-backoff-ht tid (+ frame 64))] ; governor-param: 64f retry backoff after SC2 rejection
+             (hash-set! tumor-backoff-ht tid (+ frame 48))] ; governor-param: 48f retry backoff after SC2 rejection
             [(eq? tsym 'creep-tumor-burrowed)
              (define ords (hash-ref b 'orders '()))
              (define top-aid (safe-nonneg-int (hash-ref b 'order-ability-id 0) 0)) ; physics: 0 null ability
@@ -6274,8 +6281,30 @@
                                       (memv (safe-nonneg-int (hash-ref o 'ability-id (hash-ref o 'ability_id 0)) 0) ; physics: 0 null ability
                                             '(1733 3691 3692)))) ; physics: 1733/3691/3692 CreepTumor spread ability IDs
                                ords))))
-             (when active-spread?
-               (set-add! used-tumors tid))])))))
+             (define av (hash-ref tumor-attempt-ht tid #f))
+             (define post-attempt-cd?
+               (and (vector? av)
+                    (> (exact->inexact (hash-ref b 'cooldown 0.0)) 0.0))) ; physics: >0.0s post-spread cooldown
+             (define child-spawned-within-90f?
+               (and (vector? av)
+                    (>= frame (vector-ref av 0))
+                    (<= (- frame (vector-ref av 0)) 90) ; physics: <=90f (4.0s) child tumor spawn window
+                    (let ([bx0 (exact->inexact (hash-ref b 'x nat-x))]
+                          [by0 (exact->inexact (hash-ref b 'y nat-y))]
+                          [known-near (vector-ref av 3)])
+                      (for/or ([r2 (in-list all-ally-tumor-recs)])
+                        (define cid (hash-ref r2 'id 0)) ; physics: 0 null tag
+                        (and (> cid 0) ; physics: positive tumor tag
+                             (not (= cid tid))
+                             (not (set-member? known-near cid))
+                             (<= (fast-dist2d bx0 by0
+                                              (exact->inexact (hash-ref r2 'x -9999.0))
+                                              (exact->inexact (hash-ref r2 'y -9999.0)))
+                                 10.5)))))) ; physics: <=10.5t child tumor spawn radius
+             (when (or active-spread? post-attempt-cd? child-spawned-within-90f?)
+               (set-add! used-tumors tid)
+               (hash-remove! tumor-attempt-ht tid)
+               (hash-set! (rt-l2-scratch rt) 'v2-last-tumor-spread-frame frame))])))))
 
   ;; ---------------------------------------------------------------------------
   ;; Stage 2: Clean-Sheet Macro Engine (`m2:step-macro-engine!`, skipped in `--no-macro`)
@@ -6580,7 +6609,7 @@
       (define promote-pbind?
         (and (>= (- frame since-f) 68) ; pro-data: >= 3.0s (68f) starved unbound producer/bay triggers brief bind glance
              (>= (- frame (if (< frame last-prom-f) -1000 last-prom-f)) 180) ; governor-param: >= 8.0s (180f) cooldown between promoted glances
-             (<= (fp2:attention-feedback-spm-rolling-60s fb-pre) 39.5) ; pro-data: <= 39.5 SPM keeps +1 jump safely inside 42.0 SPM cap
+             (<= (fp2:attention-feedback-spm-rolling-60s fb-pre) 44.0) ; pro-data: <= 44.0 SPM ceiling for CG 8 research-bay / producer sync
              (not (fp-enemy-near-th-26? step-fp)))) ; physics: never steal camera during <= 26t inner TownHall breach
       (when promote-pbind?
         (hash-set! l2s-pb 'v2-last-prom-pbind-f frame))
@@ -7004,7 +7033,34 @@
     ;; Helper: fallback spiral placement when offline unit tests omit `map-grids`
     (define step-reserved-pts '())
     (define spillover-auto-bldg-syms
-      '(pylon gateway barracks factory starport robotics-facility stargate forge engineering-bay))
+      '(pylon gateway barracks factory starport robotics-facility stargate))
+    (define high-tech-main-only-syms
+      '(templar-archive dark-shrine robotics-bay fleet-beacon infestation-pit
+        lurker-den spire greater-spire ultralisk-cavern fusion-core ghost-academy
+        forge twilight-council cybernetics-core engineering-bay armory evolution-chamber))
+    (define simcity-step-sig
+      (list race enemy-race
+            (exact-round base-x) (exact-round base-y)
+            (exact-round nat-x) (exact-round nat-y)
+            (length ally-bldgs)
+            (count bldg-ready? ally-bldgs)
+            (for/fold ([acc 0]) ([b (in-list ally-bldgs)] #:when (hash? b)) ; physics: 0 initial coordinate checksum
+              (bitwise-xor acc
+                           (+ (* 131 (exact-round (exact->inexact (hash-ref b 'x 0.0)))) ; governor-param: 131 hash prime
+                              (exact-round (exact->inexact (hash-ref b 'y 0.0)))))) ; physics: 0.0 fallback coord
+            (hash-count rej-sites-ht)
+            (hash-count ctable)
+            (length (in-progress-order-ledger-reserved-sites oledger))
+            (length recent-bldg-death-sites)))
+    (define simcity-memo-ht
+      (let* ([l2s-sc (rt-l2-scratch rt)]
+             [prev-sig (hash-ref l2s-sc 'v2-simcity-memo-sig #f)]
+             [ht0 (hash-ref! l2s-sc 'v2-simcity-memo-ht (lambda () (make-hash)))])
+        (when (or (not (equal? prev-sig simcity-step-sig))
+                  (> (hash-count ht0) 128)) ; governor-param: 128 max cached SimCity queries
+          (hash-clear! ht0)
+          (hash-set! l2s-sc 'v2-simcity-memo-sig simcity-step-sig))
+        ht0))
     (define (count-ally-bldgs-within-14 px py)
       (for/sum ([b (in-list ally-bldgs)]
                 #:when (and (hash? b)
@@ -7166,13 +7222,35 @@
                            missile-turret bunker planetary-fortress)))
            (or (>= (enemy-combat-val-within-18t cx cy) 100.0) ; governor-param: >=100.0 enemy combat value threat floor
                (corpse-site-within-12t? cx cy))))
-    (define (resolve-structure-xy bsym placement-dir hint-xy)
+    (define (resolve-structure-xy bsym raw-placement-dir hint-xy)
       (define canon-b0 (fast-canonical-structure-sym bsym))
+      (define high-tech-main-only?
+        (and (memq canon-b0 high-tech-main-only-syms)
+             (not (eq? raw-placement-dir 'proxy))
+             (not (and (eq? raw-placement-dir 'natural-wall)
+                       (= (hash-ref tot-bldg-ht canon-b0 0) 0) ; physics: 0 existing copies allows explicit 1st natural-wall piece
+                       (not (and (eq? canon-b0 'evolution-chamber)
+                                 (memq enemy-race '(Zerg zerg))))))))
+      (define one-base-rush-main-hold?
+        (and (eq? race 'Protoss)
+             (eq? raw-placement-dir 'auto)
+             (<= (length (frame-perception-ally-ths step-fp)) 1) ; physics: <= 1 owned/in-progress Nexus
+             m-out
+             (memq (m2:macro-step-output-posture m-out) '(defend-rush defend-worker-rush))
+             (memq canon-b0 '(pylon shield-battery photon-cannon gateway))))
+      (define placement-dir
+        (cond
+          [high-tech-main-only?
+           (if (eq? raw-placement-dir 'in-main-safe) 'in-main-safe 'main)]
+          [one-base-rush-main-hold? 'main]
+          [else raw-placement-dir]))
       (define outer-def-cand-pt
-        (and (not (memq placement-dir '(proxy main in-main-safe natural-wall)))
+        (and (not high-tech-main-only?)
+             (not (memq placement-dir '(proxy main in-main-safe natural-wall)))
              (find-unprotected-outer-th-pt bsym)))
       (define anchor-pt
         (cond
+          [high-tech-main-only? (cons base-x base-y)]
           [(and (pair? hint-xy) (real? (car hint-xy)) (real? (cdr hint-xy)))
            (define hx0 (exact->inexact (car hint-xy)))
            (define hy0 (exact->inexact (cdr hint-xy)))
@@ -7191,7 +7269,7 @@
       (define ay (cdr anchor-pt))
       (cond
         [map-grids
-         (define rsites
+         (define (make-rsites)
            (append
             (if (eq? placement-dir 'in-main-safe)
                 '()
@@ -7272,21 +7350,37 @@
                     (and (eq? placement-dir 'auto)
                          (or (<= (fast-dist2d ax ay base-x base-y) 14.0) ; physics: <=14.0t Main SimCity zone
                              (<= (fast-dist2d ax ay nat-x nat-y) 14.0)))))) ; physics: <=14.0t Natural SimCity zone
+         (define allow-choke-wall?
+           (<= (fast-dist2d sim-bx sim-by base-x base-y) 10.0)) ; physics: <=10.0t Main/Natural frame only; never choke-wall 3rd..8th spillover
+         (define memo-key
+           (list canon-b0 placement-dir allow-choke-wall?
+                 (exact-round (* 2.0 sim-bx)) ; physics: 0.5t lattice key
+                 (exact-round (* 2.0 sim-by)) ; physics: 0.5t lattice key
+                 (exact-round (* 2.0 sim-nx)) ; physics: 0.5t lattice key
+                 (exact-round (* 2.0 sim-ny)) ; physics: 0.5t lattice key
+                 step-reserved-pts))
+         (define cached-sxy (hash-ref simcity-memo-ht memo-key #f))
          (define-values (sx sy)
-           (placement:solve-pro-simcity-layout-placement
-            bsym race sim-bx sim-by sim-nx sim-ny
-            #:enemy-x enemy-x
-            #:enemy-y enemy-y
-            #:ally-bldgs ally-bldgs
-            #:mineral-patches step-mps
-            #:geysers step-geysers
-            #:reserved-sites rsites
-            #:reserved-aabbs '()
-            #:expansion-pads expansion-pads
-            #:map-grids map-grids
-            #:frame frame
-            #:enemy-race enemy-race
-            #:placement-dir placement-dir))
+           (if cached-sxy
+               (values (car cached-sxy) (cdr cached-sxy))
+               (let-values ([(rx ry)
+                             (placement:solve-pro-simcity-layout-placement
+                              bsym race sim-bx sim-by sim-nx sim-ny
+                              #:enemy-x enemy-x
+                              #:enemy-y enemy-y
+                              #:ally-bldgs ally-bldgs
+                              #:mineral-patches step-mps
+                              #:geysers step-geysers
+                              #:reserved-sites (make-rsites)
+                              #:reserved-aabbs '()
+                              #:expansion-pads expansion-pads
+                              #:map-grids map-grids
+                              #:frame frame
+                              #:enemy-race enemy-race
+                              #:placement-dir placement-dir
+                              #:allow-choke-wall? allow-choke-wall?)])
+                 (hash-set! simcity-memo-ht memo-key (cons rx ry))
+                 (values rx ry))))
          (define raw-fx (if (and (real? sx) (not (nan? sx))) (exact->inexact sx) (+ ax 6.5))) ; physics: 6.5t safe build offset
          (define raw-fy (if (and (real? sy) (not (nan? sy))) (exact->inexact sy) (+ ay 4.5))) ; physics: 4.5t safe build offset
          (define-values (fx fy)
@@ -7476,26 +7570,53 @@
           (let ([v (vis-ref-fn (exact-floor tx) (exact-floor ty))])
             (if (real? v) (exact-floor v) 2)) ; physics: 2 = Visible default
           2)) ; physics: 2 = Visible when no visibility grid is provided
+    (define step-obs-grid-box (box #f))
+    (define (ensure-step-obs-grid!)
+      (or (unbox step-obs-grid-box)
+          (let ([grid (make-hasheqv)])
+            (define (ins! ox oy hw hh circ-flag)
+              (define flv (flvector ox oy hw hh circ-flag))
+              (define ix0 (exact-floor (fl* 0.125 (fl- ox hw)))) ; physics: 1/8.0t spatial bucket index
+              (define ix1 (exact-floor (fl* 0.125 (fl+ ox hw)))) ; physics: 1/8.0t spatial bucket index
+              (define iy0 (exact-floor (fl* 0.125 (fl- oy hh)))) ; physics: 1/8.0t spatial bucket index
+              (define iy1 (exact-floor (fl* 0.125 (fl+ oy hh)))) ; physics: 1/8.0t spatial bucket index
+              (for* ([ix (in-range ix0 (add1 ix1))] [iy (in-range iy0 (add1 iy1))])
+                (define k (+ (* iy 1024) ix)) ; physics: 1024 stride 2D cell key
+                (hash-set! grid k (cons flv (hash-ref grid k '())))))
+            (define (scan-bldgs! blist)
+              (for ([b (in-list blist)]
+                    #:when (and (hash? b) (not (eq? (hash-ref b 'flying? #f) #t)) (not (eq? (hash-ref b 'is-flying #f) #t))
+                                (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))))
+                (define-values (bhw bhh) (sc2-structure-half-dims (fast-canonical-structure-sym (unit-type-sym b))))
+                (ins! (exact->inexact (hash-ref b 'x -999.0)) (exact->inexact (hash-ref b 'y -999.0)) bhw bhh 0.0)))
+            (define (scan-res! rlist)
+              (for ([r (in-list rlist)] #:when (and (hash? r) (real? (hash-ref r 'x #f)) (real? (hash-ref r 'y #f))))
+                (ins! (exact->inexact (hash-ref r 'x -999.0)) (exact->inexact (hash-ref r 'y -999.0)) 1.6 1.6 1.0))) ; physics: 1.6t resource half-footprint
+            (scan-bldgs! ally-bldgs)
+            (scan-bldgs! enemy-bldgs)
+            (scan-res! step-mps)
+            (scan-res! step-geysers)
+            (set-box! step-obs-grid-box grid)
+            grid)))
     (define (point-clear-of-obstacles? cx cy pad-margin)
       (and (placement:placement-in-playable-bounds? cx cy)
-           (not (for/or ([b (in-list (append ally-bldgs enemy-bldgs))]
-                         #:when (and (hash? b)
-                                     (not (eq? (hash-ref b 'flying? #f) #t))
-                                     (not (eq? (hash-ref b 'is-flying #f) #t))
-                                     (real? (hash-ref b 'x #f))
-                                     (real? (hash-ref b 'y #f))))
-                  (define bsym (fast-canonical-structure-sym (unit-type-sym b)))
-                  (define-values (bhw bhh) (sc2-structure-half-dims bsym))
-                  (and (< (abs (- cx (exact->inexact (hash-ref b 'x -999.0)))) (+ bhw pad-margin)) ; physics: -999 sentinel
-                       (< (abs (- cy (exact->inexact (hash-ref b 'y -999.0)))) (+ bhh pad-margin))))) ; physics: -999 sentinel
-           (not (for/or ([r (in-list (append step-mps step-geysers))]
-                         #:when (and (hash? r)
-                                     (real? (hash-ref r 'x #f))
-                                     (real? (hash-ref r 'y #f))))
-                  (<= (fast-dist2d cx cy
-                                   (exact->inexact (hash-ref r 'x -999.0)) ; physics: -999 sentinel
-                                   (exact->inexact (hash-ref r 'y -999.0))) ; physics: -999 sentinel
-                      (+ 1.6 pad-margin)))))) ; physics: 1.6t mineral/geyser half-footprint
+           (let* ([grid (ensure-step-obs-grid!)]
+                  [fcx (exact->inexact cx)]
+                  [fcy (exact->inexact cy)]
+                  [fpad (exact->inexact pad-margin)]
+                  [ix0 (exact-floor (fl* 0.125 (fl- fcx fpad)))]
+                  [ix1 (exact-floor (fl* 0.125 (fl+ fcx fpad)))]
+                  [iy0 (exact-floor (fl* 0.125 (fl- fcy fpad)))]
+                  [iy1 (exact-floor (fl* 0.125 (fl+ fcy fpad)))])
+             (not (for*/or ([ix (in-range ix0 (add1 ix1))]
+                            [iy (in-range iy0 (add1 iy1))]
+                            [flv (in-list (hash-ref grid (+ (* iy 1024) ix) '()))]) ; physics: 1024 stride 2D cell key
+                    (define dx (flabs (fl- fcx (flvector-ref flv 0))))
+                    (define dy (flabs (fl- fcy (flvector-ref flv 1))))
+                    (if (fl> (flvector-ref flv 4) 0.5) ; physics: circular resource vs AABB building flag
+                        (let ([rr (fl+ 1.6 fpad)]) (fl<= (fl+ (fl* dx dx) (fl* dy dy)) (fl* rr rr)))
+                        (and (fl< dx (fl+ (flvector-ref flv 2) fpad))
+                             (fl< dy (fl+ (flvector-ref flv 3) fpad)))))))))
     (define (maybe-push-protoss-post-build-gather! wid wx wy build-aid grp-id prio tx ty)
       (when (and (eq? race 'Protoss)
                  (<= 880 build-aid 895) ; physics: Protoss BUILD_* warp-structure ability IDs 880..895
@@ -7767,40 +7888,67 @@
                             #:target-y by
                             #:target-unit-tag bid)
                            macro-intents)))]))
-        ;; (b) Idle flying Terran Barracks/Factory/Starport -> land onto swap pad or clear 3x3+addon site!
+        ;; (b) Flying Terran Barracks/Factory/Starport -> land onto swap pad or clear 3x3+addon site!
+        ;;     Re-solves `land-xy` after >48f airborne without landing and emits `'base-build` camera-bid!
+        (when (and (> bid 0) (not flying?) (memq csym '(barracks factory starport))) ; physics: landed cleanup
+          (hash-remove! swap-st bid)
+          (hash-remove! swap-st (cons 'land-assign-f bid)))
         (when (and (> bid 0) ; physics: positive building tag
                    flying?
                    (memq csym '(barracks factory starport))
-                   (zero? (bldg-order-cnt b))
                    (not (set-member? claimed-producers bid)))
           (define assigned-xy (hash-ref swap-st bid #f))
+          (define assign-f (hash-ref! swap-st (cons 'land-assign-f bid) (lambda () frame)))
+          (define air-dt (- frame (if (< frame assign-f) frame assign-f)))
+          (define fbx (exact->inexact (hash-ref b 'x base-x)))
+          (define fby (exact->inexact (hash-ref b 'y base-y)))
           (define donor-blocking-tag (hash-ref swap-st (cons 'wait-lift bid) #f))
           (define donor-still-landed?
             (and donor-blocking-tag
+                 (<= air-dt 96) ; governor-param: <=96f max wait for swap donor lift before fallback re-land
                  (let ([db (hash-ref bldg-by-tag donor-blocking-tag #f)])
                    (and db
                         (not (eq? (hash-ref db 'flying? #f) #t))
                         (not (eq? (hash-ref db 'is-flying #f) #t))
-                        (not (memq (unit-type-sym db)
-                                   '(barracks-flying factory-flying starport-flying)))))))
-          (unless donor-still-landed?
+                        (not (memq (unit-type-sym db) '(barracks-flying factory-flying starport-flying)))))))
+          (define stale-land-xy?
+            (and (pair? assigned-xy) (real? (car assigned-xy)) (real? (cdr assigned-xy))
+                 (or (set-member? any-error-actor-ids bid)
+                     (and (> air-dt 48) ; governor-param: >48f (~2.1s) airborne without landing invalidates blocked land-xy
+                          (or (zero? (bldg-order-cnt b))
+                              (<= (fast-dist2d fbx fby (car assigned-xy) (cdr assigned-xy)) 4.5) ; physics: hovering over blocked site
+                              (> air-dt 160))) ; governor-param: >160f stalled flight fallback
+                     (for/or ([ob (in-list ally-bldgs)]
+                              #:when (and (hash? ob) (not (= (hash-ref ob 'id 0) bid))
+                                          (not (eq? (hash-ref ob 'flying? #f) #t)) (not (eq? (hash-ref ob 'is-flying #f) #t))
+                                          (not (memq (unit-type-sym ob) '(barracks-flying factory-flying starport-flying command-center-flying orbital-command-flying)))
+                                          (real? (hash-ref ob 'x #f)) (real? (hash-ref ob 'y #f))))
+                       (< (fast-dist2d (car assigned-xy) (cdr assigned-xy)
+                                       (exact->inexact (hash-ref ob 'x -9999.0)) (exact->inexact (hash-ref ob 'y -9999.0)))
+                          2.5))))) ; physics: <2.5t occupied by grounded structure
+          (when (and (not donor-still-landed?) (or (zero? (bldg-order-cnt b)) stale-land-xy?))
+            (when stale-land-xy?
+              (hash-set! rej-sites-ht (cons (exact-round (car assigned-xy)) (exact-round (cdr assigned-xy))) (+ frame 448)) ; governor-param: 448f blocked land-xy TTL
+              (hash-remove! swap-st bid))
+            (define cur-xy (hash-ref swap-st bid #f))
             (define land-xy
-              (if (and (pair? assigned-xy) (real? (car assigned-xy)) (real? (cdr assigned-xy)))
-                  assigned-xy
+              (if (and (pair? cur-xy) (real? (car cur-xy)) (real? (cdr cur-xy)))
+                  cur-xy
                   (let ([xy (resolve-structure-xy csym 'auto #f)])
                     (hash-set! swap-st bid xy)
+                    (hash-set! swap-st (cons 'land-assign-f bid) frame)
                     xy)))
             (set-add! claimed-producers bid)
+            (define lx (car land-xy))
+            (define ly (cdr land-xy))
+            (define on-vp? (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y lx ly 22.0 15.0)) ; physics: 22x15 inner viewport margin
+            (set! macro-cam-bids
+                  (cons (fp2:camera-bid 'base-build (if on-vp? eff-cam-x lx) (if on-vp? eff-cam-y ly) 0.96 #f 12) ; governor-param: 0.96 salience / 12f land glance
+                        macro-cam-bids))
             (set! macro-intents
-                  (cons (fp2:make-intent-cmd
-                         #:source 'macro-swap-addon
-                         #:priority 1 ; governor-param: P1 land flying production facility
-                         #:squad-or-group-id 'base-build
-                         #:unit-tags (list bid)
-                         #:ability-id 3678 ; physics: AbilityId.LAND = 3678
-                         #:target-kind 'point
-                         #:target-x (car land-xy)
-                         #:target-y (cdr land-xy))
+                  (cons (fp2:make-intent-cmd #:source 'macro-swap-addon #:priority 1 #:squad-or-group-id 'base-build
+                                             #:unit-tags (list bid) #:ability-id 3678 #:target-kind 'point ; physics: AbilityId.LAND = 3678
+                                             #:target-x lx #:target-y ly)
                         macro-intents))))
         ;; (c) Flying CommandCenter / OrbitalCommand -> land (3678) onto safest mineral-rich untaken pad!
         (when (and (> bid 0) ; physics: positive building tag
@@ -7948,6 +8096,7 @@
                     macro-intents))))
 
     ;; Translate each committed `macro-order` into Layer 4.5 `intent-cmd`s
+    (define step-warp-cache-box (box #f))
     (for ([ord (in-list (m2:macro-step-output-orders m-out))])
       (define kind (m2:macro-order-kind ord))
       (define sym (m2:macro-order-sym ord))
@@ -8070,6 +8219,7 @@
               (define bpid (hash-ref bp0 'id 0)) ; physics: 0 null tag
               (define new-xy (resolve-structure-xy parent-sym 'auto #f))
               (hash-set! (rt-addon-swap-state rt) bpid new-xy)
+              (hash-set! (rt-addon-swap-state rt) (cons 'land-assign-f bpid) frame)
               (set! macro-intents
                     (cons (fp2:make-intent-cmd
                            #:source 'macro-train
@@ -8288,195 +8438,223 @@
                    (zero? (bldg-order-cnt b))
                    (<= (exact->inexact (hash-ref b 'warp-cooldown (hash-ref b 'cooldown 0.0))) 0.0) ; physics: 0.0s ready WarpGate
                    (not (eq? (hash-ref b 'powered? #t) #f))))))
-         (define obs-ps
-           (let ([ps (hash-ref obs 'power-sources '())])
-             (if (list? ps) (filter hash? ps) '())))
-         (define power-sources
-           (cond
-             [(pair? obs-ps) obs-ps]
-             [else
-              (append
-               (filter-map (lambda (u)
-                             (and (hash? u)
-                                  (memq (unit-type-sym u) '(warp-prism-phasing warpprismphasing))
-                                  (if (hash-has-key? u 'radius) u (hash-set u 'radius 3.75)))) ; physics: 3.75t WarpPrismPhasing field
-                           ally-units)
-               (filter (lambda (b)
-                         (and (bldg-ready? b)
-                              (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'pylon)))
-                       ally-bldgs))]))
-         (when (and (pair? wgs) (pair? power-sources))
-           (define enemy-warp-recs
-             (for/fold ([acc '()])
-                       ([eu (in-list enemy-units)]
-                        #:when (and (hash? eu) (combat-unit-record? eu #t)
-                                    (real? (hash-ref eu 'x #f)) (real? (hash-ref eu 'y #f))))
-               (define raw-es (unit-type-sym eu))
-               (define esym (fast-canonical-unit-sym raw-es))
-               (define siege14?
-                 (or (memq raw-es '(siege-tank-sieged lurker-mp-burrowed lurker-burrowed))
-                     (and (eq? (hash-ref eu 'sieged #f) #t) (memq esym '(siege-tank lurker)))))
-               (define fly?
-                 (or (eq? (hash-ref eu 'flying? #f) #t)
-                     (eq? (hash-ref eu 'is-flying #f) #t)
-                     (memq esym '(phoenix void-ray oracle carrier tempest mothership
-                                  mutalisk corruptor brood-lord viper viking-fighter viking
-                                  banshee liberator liberator-ag raven battlecruiser medivac warp-prism))))
-               (define cp (sc2-unit-total-cost-pair esym '(100 . 0))) ; physics: 100M fallback unit cost
-               (define ev (max 50.0 (+ (exact->inexact (car cp)) (* 1.5 (exact->inexact (cdr cp)))))) ; physics: 1.5x gas combat weight
-               (cons (vector (exact->inexact (hash-ref eu 'x 9999.0))
-                             (exact->inexact (hash-ref eu 'y 9999.0))
-                             ev (not fly?) siege14?)
-                     acc)))
-           (define ally-warp-recs
-             (for/fold ([acc '()])
-                       ([au (in-list ally-units)]
-                        #:when (and (hash? au) (combat-unit-record? au #f)
-                                    (real? (hash-ref au 'x #f)) (real? (hash-ref au 'y #f))))
-               (define asym (fast-canonical-unit-sym (unit-type-sym au)))
-               (define cp (sc2-unit-total-cost-pair asym '(100 . 0))) ; physics: 100M fallback unit cost
-               (define av (max 50.0 (+ (exact->inexact (car cp)) (* 1.5 (exact->inexact (cdr cp)))))) ; physics: 1.5x gas combat weight
-               (cons (vector (exact->inexact (hash-ref au 'x base-x))
-                             (exact->inexact (hash-ref au 'y base-y))
-                             av)
-                     acc)))
-           (define (local-vals-14t qx qy)
-             (values
-              (for/sum ([av (in-list ally-warp-recs)])
-                (if (<= (fast-dist2d qx qy (vector-ref av 0) (vector-ref av 1)) 14.0) ; physics: 14.0t local combat support radius
-                    (vector-ref av 2) 0.0))
-              (for/sum ([ev (in-list enemy-warp-recs)])
-                (if (<= (fast-dist2d qx qy (vector-ref ev 0) (vector-ref ev 1)) 14.0) ; physics: 14.0t local enemy threat radius
-                    (vector-ref ev 2) 0.0))))
-           (define (warp-pt-enemy-safe? wx wy)
-             (define in-killzone?
-               (for/or ([ev (in-list enemy-warp-recs)])
-                 (define d (fast-dist2d wx wy (vector-ref ev 0) (vector-ref ev 1)))
-                 (or (and (vector-ref ev 4) (<= d 14.0)) ; physics: 14.0t Sieged Tank / Burrowed Lurker range + splash
-                     (and (vector-ref ev 3) (<= d 11.5))))) ; physics: 11.5t enemy ground combat warp-in danger zone
-             (or (not in-killzone?)
-                 (let-values ([(av14 ev14) (local-vals-14t wx wy)])
-                   (> av14 (* 1.35 ev14))))) ; governor-param: >1.35x local allied value supremacy override
-           (define (valid-warp-pt? wx wy)
-             (and (point-clear-of-obstacles? wx wy 0.65) ; physics: 0.65t ground unit radius clearance
-                  (grid-pos? pathing-ref-fn wx wy #t)
-                  (grid-pos? placement-ref-fn wx wy #t)
-                  (for/and ([rp (in-list step-reserved-pts)])
-                    (> (fast-dist2d wx wy (car rp) (cdr rp)) 1.35)))) ; physics: >1.35t same-step warp/build spoke separation
-           (define ally-by-tag-w (frame-perception-ally-by-tag step-fp))
-           (define scored-ps
-             (sort
-              (filter-map
-               (lambda (ps)
-                 (define px (exact->inexact (hash-ref ps 'x nat-x)))
-                 (define py (exact->inexact (hash-ref ps 'y nat-y)))
-                 (define raw-rad (exact->inexact (hash-ref ps 'radius 6.5))) ; physics: 6.5t Pylon / 3.75t Prism radius
-                 (define max-r (min 6.0 (max 2.5 raw-rad))) ; physics: <=6.0t safe interior of power field
-                 (define cand-pts
-                   (for*/list ([r (in-list (list 2.2 3.4 4.6 5.7))] ; physics: concentric warp-in rings inside power field
-                               #:when (<= r max-r)
-                               [i (in-range 12)] ; physics: 12-spoke 30-degree ring lattice
-                               [ang (in-value (* 0.5236 (exact->inexact i)))] ; physics: pi/6 = 0.5236 rad spoke spacing
-                               [wx (in-value (+ px (* r (cos ang))))]
-                               [wy (in-value (+ py (* r (sin ang))))]
-                               #:when (and (valid-warp-pt? wx wy)
-                                           (warp-pt-enemy-safe? wx wy)))
-                     (cons wx wy)))
-                 (and (pair? cand-pts)
-                      (let*-values ([(ps-av14 ps-ev14) (local-vals-14t px py)])
-                        (let* ([on-cam? (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y px py 22.0 15.0)] ; physics: strict 24x16 inner viewport margin
-                               [ps-tid (safe-nonneg-int (hash-ref ps 'tag (hash-ref ps 'id 0)) 0)] ; physics: 0 null tag
-                               [ps-rec (and (> ps-tid 0) (hash? ally-by-tag-w) (hash-ref ally-by-tag-w ps-tid #f))]
-                               [is-prism?
-                                (or (memq (unit-type-sym ps) '(warp-prism-phasing warpprismphasing))
-                                    (<= raw-rad 4.5) ; physics: 3.75t WarpPrismPhasing power field vs 6.5t Pylon
-                                    (and (hash? ps-rec)
-                                         (memq (unit-type-sym ps-rec) '(warp-prism-phasing warpprismphasing))))]
-                               [dist-home (fast-dist2d px py base-x base-y)]
-                               [is-fwd? (> dist-home 18.0)] ; physics: >18.0t outside Main base
-                               [flank-prism?
-                                (and is-prism?
-                                     (> dist-home 32.0) ; physics: >32.0t forward flank Phasing Prism
-                                     (<= ps-ev14 ps-av14)
-                                     (<= (fp2:attention-feedback-spm-rolling-60s fb-pre) 38.0))] ; pro-data: <=38.0 SPM headroom ceiling
-                               [contested-pen (if (> ps-ev14 ps-av14) 25000.0 0.0)] ; governor-param: +25000.0 contested Pylon/Prism penalty
-                               [rank-sc
-                                (+ contested-pen
-                                   (if (or on-cam? flank-prism?) 0.0 10000.0) ; governor-param: (a) on-screen or uncontested flank Prism
-                                   (cond [flank-prism? -500.0] [is-prism? 0.0] [is-fwd? 500.0] [else 1500.0]) ; governor-param: (b) flank Prism first
-                                   (- (exact->inexact (min 48 (length cand-pts)))) ; governor-param: (c) most open warp spokes
-                                   (* 0.01 (fast-dist2d px py eff-cam-x eff-cam-y)))]) ; governor-param: proximity tie-breaker
-                          (list rank-sc px py on-cam? cand-pts flank-prism?)))))
-               power-sources)
-              < #:key first))
-           (define eff-scored-ps
-             (if (pair? scored-ps)
-                 scored-ps
-                 (filter-map
-                  (lambda (ps)
-                    (define px (exact->inexact (hash-ref ps 'x nat-x)))
-                    (define py (exact->inexact (hash-ref ps 'y nat-y)))
-                    (and (<= (fast-dist2d px py base-x base-y) 18.0) ; physics: <=18.0t emergency Main-base Pylon fallback
-                         (let* ([raw-rad (exact->inexact (hash-ref ps 'radius 6.5))]
-                                [max-r (min 6.0 (max 2.5 raw-rad))]
-                                [fb-pts
-                                 (sort
-                                  (for*/list ([r (in-list (list 2.2 3.4 4.6 5.7))]
+         (when (pair? wgs)
+           (define warp-st
+             (or (unbox step-warp-cache-box)
+                 (let* ([obs-ps (let ([ps (hash-ref obs 'power-sources '())]) (if (list? ps) (filter hash? ps) '()))]
+                        [power-sources
+                         (if (pair? obs-ps)
+                             obs-ps
+                             (append
+                              (filter-map (lambda (u)
+                                            (and (hash? u)
+                                                 (memq (unit-type-sym u) '(warp-prism-phasing warpprismphasing))
+                                                 (if (hash-has-key? u 'radius) u (hash-set u 'radius 3.75)))) ; physics: 3.75t WarpPrismPhasing field
+                                          ally-units)
+                              (filter (lambda (b)
+                                        (and (bldg-ready? b)
+                                             (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'pylon)))
+                                      ally-bldgs)))])
+                   (if (null? power-sources)
+                       (let ([empty-v (vector 'empty)])
+                         (set-box! step-warp-cache-box empty-v)
+                         empty-v)
+                       (let* ([enemy-warp-recs
+                               (for/fold ([acc '()])
+                                         ([eu (in-list enemy-units)]
+                                          #:when (and (hash? eu) (combat-unit-record? eu #t)
+                                                      (real? (hash-ref eu 'x #f)) (real? (hash-ref eu 'y #f))))
+                                 (define raw-es (unit-type-sym eu))
+                                 (define esym (fast-canonical-unit-sym raw-es))
+                                 (define siege14?
+                                   (or (memq raw-es '(siege-tank-sieged lurker-mp-burrowed lurker-burrowed))
+                                       (and (eq? (hash-ref eu 'sieged #f) #t) (memq esym '(siege-tank lurker)))))
+                                 (define fly?
+                                   (or (eq? (hash-ref eu 'flying? #f) #t)
+                                       (eq? (hash-ref eu 'is-flying #f) #t)
+                                       (memq esym '(phoenix void-ray oracle carrier tempest mothership
+                                                    mutalisk corruptor brood-lord viper viking-fighter viking
+                                                    banshee liberator liberator-ag raven battlecruiser medivac warp-prism))))
+                                 (define cp (sc2-unit-total-cost-pair esym '(100 . 0))) ; physics: 100M fallback unit cost
+                                 (define ev (max 50.0 (+ (exact->inexact (car cp)) (* 1.5 (exact->inexact (cdr cp)))))) ; physics: 1.5x gas combat weight
+                                 (cons (vector (exact->inexact (hash-ref eu 'x 9999.0))
+                                               (exact->inexact (hash-ref eu 'y 9999.0))
+                                               ev (not fly?) siege14?)
+                                       acc))]
+                              [ally-warp-recs
+                               (for/fold ([acc '()])
+                                         ([au (in-list ally-units)]
+                                          #:when (and (hash? au) (combat-unit-record? au #f)
+                                                      (real? (hash-ref au 'x #f)) (real? (hash-ref au 'y #f))))
+                                 (define asym (fast-canonical-unit-sym (unit-type-sym au)))
+                                 (define cp (sc2-unit-total-cost-pair asym '(100 . 0))) ; physics: 100M fallback unit cost
+                                 (define av (max 50.0 (+ (exact->inexact (car cp)) (* 1.5 (exact->inexact (cdr cp)))))) ; physics: 1.5x gas combat weight
+                                 (cons (vector (exact->inexact (hash-ref au 'x base-x))
+                                               (exact->inexact (hash-ref au 'y base-y))
+                                               av)
+                                       acc))]
+                              [ally-by-tag-w (frame-perception-ally-by-tag step-fp)]
+                              [any-ps-near-vp?
+                               (and (fp2:attention-feedback-fixation-ready? fb-pre)
+                                    (for/or ([ps (in-list power-sources)])
+                                      (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y
+                                                                 (exact->inexact (hash-ref ps 'x nat-x))
+                                                                 (exact->inexact (hash-ref ps 'y nat-y))
+                                                                 34.0 27.0)))]) ; physics: 22x15 inner viewport + 2*6.0t Pylon field reach
+                         (vector 'init power-sources enemy-warp-recs ally-warp-recs ally-by-tag-w any-ps-near-vp?))))))
+           (when (eq? (vector-ref warp-st 0) 'init)
+             (define power-sources (vector-ref warp-st 1))
+             (define enemy-warp-recs (vector-ref warp-st 2))
+             (define ally-warp-recs (vector-ref warp-st 3))
+             (define ally-by-tag-w (vector-ref warp-st 4))
+             (define any-ps-near-vp? (vector-ref warp-st 5))
+             (define (local-vals-14t qx qy)
+               (values
+                (for/sum ([av (in-list ally-warp-recs)])
+                  (if (<= (fast-dist2d qx qy (vector-ref av 0) (vector-ref av 1)) 14.0) (vector-ref av 2) 0.0)) ; physics: 14.0t support radius
+                (for/sum ([ev (in-list enemy-warp-recs)])
+                  (if (<= (fast-dist2d qx qy (vector-ref ev 0) (vector-ref ev 1)) 14.0) (vector-ref ev 2) 0.0)))) ; physics: 14.0t threat radius
+             (define (ps-meta ps px py raw-rad)
+               (define-values (ps-av14 ps-ev14) (local-vals-14t px py))
+               (define on-cam? (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y px py 22.0 15.0)) ; physics: strict 24x16 inner viewport margin
+               (define ps-tid (safe-nonneg-int (hash-ref ps 'tag (hash-ref ps 'id 0)) 0)) ; physics: 0 null tag
+               (define ps-rec (and (> ps-tid 0) (hash? ally-by-tag-w) (hash-ref ally-by-tag-w ps-tid #f)))
+               (define is-prism?
+                 (or (memq (unit-type-sym ps) '(warp-prism-phasing warpprismphasing))
+                     (<= raw-rad 4.5) ; physics: 3.75t WarpPrismPhasing power field vs 6.5t Pylon
+                     (and (hash? ps-rec) (memq (unit-type-sym ps-rec) '(warp-prism-phasing warpprismphasing)))))
+               (define dist-home (fast-dist2d px py base-x base-y))
+               (define is-fwd? (> dist-home 18.0)) ; physics: >18.0t outside Main base
+               (define flank-prism?
+                 (and is-prism? (> dist-home 32.0) (<= ps-ev14 ps-av14) ; physics: >32.0t forward flank Phasing Prism
+                      (<= (fp2:attention-feedback-spm-rolling-60s fb-pre) 38.0))) ; pro-data: <=38.0 SPM headroom ceiling
+               (define base-sc
+                 (+ (if (> ps-ev14 ps-av14) 25000.0 0.0) ; governor-param: +25000.0 contested Pylon/Prism penalty
+                    (if (or on-cam? flank-prism?) 0.0 10000.0) ; governor-param: on-screen or uncontested flank Prism
+                    (cond [flank-prism? -500.0] [is-prism? 0.0] [is-fwd? 500.0] [else 1500.0]) ; governor-param: flank Prism first
+                    (* 0.01 (fast-dist2d px py eff-cam-x eff-cam-y)))) ; governor-param: proximity tie-breaker
+               (values on-cam? flank-prism? base-sc))
+             (cond
+               [(not any-ps-near-vp?)
+                ;; Off-screen short-circuit: O(P) center selection for `'base-warp` camera bid (0 spoke points generated!)
+                (define best-off
+                  (argmin car
+                          (for/list ([ps (in-list power-sources)])
+                            (define px (exact->inexact (hash-ref ps 'x nat-x)))
+                            (define py (exact->inexact (hash-ref ps 'y nat-y)))
+                            (define raw-rad (exact->inexact (hash-ref ps 'radius 6.5))) ; physics: 6.5t Pylon / 3.75t Prism radius
+                            (define-values (_on? flank-p? bsc) (ps-meta ps px py raw-rad))
+                            (list bsc px py flank-p?))))
+                (set! warp-st (vector 'offscreen (second best-off) (third best-off) (fourth best-off)))
+                (set-box! step-warp-cache-box warp-st)]
+               [else
+                (define (warp-pt-enemy-safe? wx wy)
+                  (define in-killzone?
+                    (for/or ([ev (in-list enemy-warp-recs)])
+                      (define d (fast-dist2d wx wy (vector-ref ev 0) (vector-ref ev 1)))
+                      (or (and (vector-ref ev 4) (<= d 14.0)) ; physics: 14.0t Sieged Tank / Burrowed Lurker range + splash
+                          (and (vector-ref ev 3) (<= d 11.5))))) ; physics: 11.5t enemy ground combat warp-in danger zone
+                  (or (not in-killzone?)
+                      (let-values ([(av14 ev14) (local-vals-14t wx wy)])
+                        (> av14 (* 1.35 ev14))))) ; governor-param: >1.35x local allied value supremacy override
+                (define (valid-warp-pt? wx wy)
+                  (and (point-clear-of-obstacles? wx wy 0.65) ; physics: 0.65t ground unit radius clearance
+                       (grid-pos? pathing-ref-fn wx wy #t)
+                       (grid-pos? placement-ref-fn wx wy #t)
+                       (for/and ([rp (in-list step-reserved-pts)])
+                         (> (fast-dist2d wx wy (car rp) (cdr rp)) 1.35)))) ; physics: >1.35t same-step warp/build spoke separation
+                (define (score-ps-pool ps-pool)
+                  (sort
+                   (filter-map
+                    (lambda (ps)
+                      (define px (exact->inexact (hash-ref ps 'x nat-x)))
+                      (define py (exact->inexact (hash-ref ps 'y nat-y)))
+                      (define raw-rad (exact->inexact (hash-ref ps 'radius 6.5))) ; physics: 6.5t Pylon / 3.75t Prism radius
+                      (define max-r (min 6.0 (max 2.5 raw-rad))) ; physics: <=6.0t safe interior of power field
+                      (define-values (on-cam? flank-prism? bsc) (ps-meta ps px py raw-rad))
+                      (and (or (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y px py 34.0 27.0) flank-prism?) ; physics: co-screen or flank Prism only
+                           (let ([cand-pts
+                                  (for*/list ([r (in-list '(2.2 3.4 4.6 5.7))] ; physics: concentric warp-in rings inside power field
                                               #:when (<= r max-r)
-                                              [i (in-range 12)]
-                                              [ang (in-value (* 0.5236 (exact->inexact i)))]
+                                              [i (in-range 12)] ; physics: 12-spoke 30-degree ring lattice
+                                              [ang (in-value (* 0.5236 (exact->inexact i)))] ; physics: pi/6 = 0.5236 rad spoke spacing
                                               [wx (in-value (+ px (* r (cos ang))))]
                                               [wy (in-value (+ py (* r (sin ang))))]
-                                              #:when (valid-warp-pt? wx wy))
-                                    (cons wx wy))
-                                  > #:key (lambda (pt)
-                                            (for/fold ([md 99.0]) ([ev (in-list enemy-warp-recs)])
-                                              (min md (fast-dist2d (car pt) (cdr pt) (vector-ref ev 0) (vector-ref ev 1))))))])
-                           (and (pair? fb-pts)
-                                (list 50000.0 px py (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y px py 22.0 15.0) fb-pts)))))
-                  power-sources)))
-           (when (pair? eff-scored-ps)
-             (define ps0 (car eff-scored-ps))
-             (define p0x (second ps0))
-             (define p0y (third ps0))
-             (define p0-on-cam? (fourth ps0))
-             (define scr-cx (if p0-on-cam? eff-cam-x p0x))
-             (define scr-cy (if p0-on-cam? eff-cam-y p0y))
-             (define need-n (length wgs))
-             (define pooled-rev
-               (for*/fold ([acc '()])
-                          ([entry (in-list eff-scored-ps)]
-                           [pt (in-list (fifth entry))]
-                           #:break (>= (length acc) need-n))
-                 (define wx (car pt))
-                 (define wy (cdr pt))
-                 (if (and (fp2:in-fairplay-viewport? scr-cx scr-cy wx wy 22.0 15.0) ; physics: strict 24x16 inner viewport margin
-                          (for/and ([prev (in-list acc)])
-                            (> (fast-dist2d wx wy (car prev) (cdr prev)) 1.35))) ; physics: >1.35t pairwise warp spoke clearance
-                     (cons pt acc)
-                     acc)))
-             (define valid-pts
-               (let ([pts (reverse pooled-rev)])
-                 (if (pair? pts) pts (fifth ps0))))
-             (define use-wgs (take wgs (min need-n (length valid-pts))))
-             (define wpts (take valid-pts (length use-wgs)))
-             (set! step-reserved-pts (append wpts step-reserved-pts))
-             (define p0-flank-prism? (and (>= (length ps0) 6) (sixth ps0)))
-             (unless (or p0-on-cam?
-                         (ormap (lambda (cb) (eq? (fp2:camera-bid-region-id cb) 'base-warp))
-                                macro-cam-bids))
-               (set! macro-cam-bids
-                     (cons (fp2:camera-bid 'base-warp p0x p0y
-                                           (if p0-flank-prism? 0.89 0.78) ; governor-param: 0.89 flank Prism glance vs 0.78 routine warp glance
-                                           #f 8) ; governor-param: 8f co-screen warp glance
-                           macro-cam-bids)))
-             (define icmds
-               (fp2:macro-order->intent-cmds
-                ord
-                (map (lambda (b) (hash-ref b 'id 0)) use-wgs) ; physics: 0 null tag
-                #:target-xy (cons p0x p0y)
-                #:warp-points wpts))
-             (set! macro-intents (append (reverse icmds) macro-intents))))]
+                                              #:when (and (valid-warp-pt? wx wy) (warp-pt-enemy-safe? wx wy)))
+                                    (cons wx wy))])
+                             (and (pair? cand-pts)
+                                  (vector (- bsc (exact->inexact (min 48 (length cand-pts)))) px py on-cam? cand-pts flank-prism?)))))
+                    ps-pool)
+                   < #:key (lambda (v) (vector-ref v 0))))
+                (define scored-ps (score-ps-pool power-sources))
+                (define eff-scored-ps
+                  (if (pair? scored-ps)
+                      scored-ps
+                      (filter-map
+                       (lambda (ps)
+                         (define px (exact->inexact (hash-ref ps 'x nat-x)))
+                         (define py (exact->inexact (hash-ref ps 'y nat-y)))
+                         (and (<= (fast-dist2d px py base-x base-y) 18.0) ; physics: <=18.0t emergency Main-base Pylon fallback
+                              (let* ([raw-rad (exact->inexact (hash-ref ps 'radius 6.5))]
+                                     [max-r (min 6.0 (max 2.5 raw-rad))]
+                                     [fb-pts
+                                      (sort
+                                       (for*/list ([r (in-list '(2.2 3.4 4.6 5.7))] #:when (<= r max-r)
+                                                   [i (in-range 12)]
+                                                   [ang (in-value (* 0.5236 (exact->inexact i)))]
+                                                   [wx (in-value (+ px (* r (cos ang))))]
+                                                   [wy (in-value (+ py (* r (sin ang))))]
+                                                   #:when (valid-warp-pt? wx wy))
+                                         (cons wx wy))
+                                       > #:key (lambda (pt)
+                                                 (for/fold ([md 99.0]) ([ev (in-list enemy-warp-recs)])
+                                                   (min md (fast-dist2d (car pt) (cdr pt) (vector-ref ev 0) (vector-ref ev 1))))))])
+                                (and (pair? fb-pts)
+                                     (vector 50000.0 px py (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y px py 22.0 15.0) fb-pts #f)))))
+                       power-sources)))
+                (set! warp-st (vector 'onscreen eff-scored-ps))
+                (set-box! step-warp-cache-box warp-st)]))
+           (case (vector-ref warp-st 0)
+             [(offscreen)
+              (define p0x (vector-ref warp-st 1))
+              (define p0y (vector-ref warp-st 2))
+              (define p0-flank? (vector-ref warp-st 3))
+              (unless (ormap (lambda (cb) (eq? (fp2:camera-bid-region-id cb) 'base-warp)) macro-cam-bids)
+                (set! macro-cam-bids
+                      (cons (fp2:camera-bid 'base-warp p0x p0y (if p0-flank? 0.89 0.78) #f 8) ; governor-param: 0.89 flank Prism vs 0.78 routine
+                            macro-cam-bids)))
+              (define icmds (fp2:macro-order->intent-cmds ord (map (lambda (b) (hash-ref b 'id 0)) wgs) #:target-xy (cons p0x p0y))) ; physics: 0 null tag
+              (set! macro-intents (append (reverse icmds) macro-intents))]
+             [(onscreen)
+              (define active-ps (filter (lambda (v) (pair? (vector-ref v 4))) (vector-ref warp-st 1)))
+              (when (pair? active-ps)
+                (define ps0 (car active-ps))
+                (define p0x (vector-ref ps0 1))
+                (define p0y (vector-ref ps0 2))
+                (define p0-on-cam? (vector-ref ps0 3))
+                (define scr-cx (if p0-on-cam? eff-cam-x p0x))
+                (define scr-cy (if p0-on-cam? eff-cam-y p0y))
+                (define need-n (length wgs))
+                (define pooled-rev
+                  (for*/fold ([acc '()])
+                             ([entry (in-list active-ps)]
+                              [pt (in-list (vector-ref entry 4))]
+                              #:break (>= (length acc) need-n))
+                    (if (and (fp2:in-fairplay-viewport? scr-cx scr-cy (car pt) (cdr pt) 22.0 15.0) ; physics: strict 24x16 inner viewport margin
+                             (for/and ([prev (in-list acc)]) (> (fast-dist2d (car pt) (cdr pt) (car prev) (cdr prev)) 1.35))) ; physics: >1.35t spoke clearance
+                        (cons pt acc)
+                        acc)))
+                (define valid-pts (let ([pts (reverse pooled-rev)]) (if (pair? pts) pts (vector-ref ps0 4))))
+                (define use-wgs (take wgs (min need-n (length valid-pts))))
+                (define wpts (take valid-pts (length use-wgs)))
+                (set! step-reserved-pts (append wpts step-reserved-pts))
+                (for ([ent (in-list (vector-ref warp-st 1))])
+                  (vector-set! ent 4 (filter (lambda (pt) (for/and ([wp (in-list wpts)]) (> (fast-dist2d (car pt) (cdr pt) (car wp) (cdr wp)) 1.35))) (vector-ref ent 4))))
+                (define p0-flank-prism? (vector-ref ps0 5))
+                (unless (or p0-on-cam? (ormap (lambda (cb) (eq? (fp2:camera-bid-region-id cb) 'base-warp)) macro-cam-bids))
+                  (set! macro-cam-bids (cons (fp2:camera-bid 'base-warp p0x p0y (if p0-flank-prism? 0.89 0.78) #f 8) macro-cam-bids)))
+                (define icmds (fp2:macro-order->intent-cmds ord (map (lambda (b) (hash-ref b 'id 0)) use-wgs) #:target-xy (cons p0x p0y) #:warp-points wpts))
+                (set! macro-intents (append (reverse icmds) macro-intents)))]))]
 
         [(research)
          (define r-slot
@@ -8829,30 +9007,32 @@
                (values (- map-w-z base-x) (- map-h-z base-y))
                (values enemy-x enemy-y)))
          (define step-creep-claimed-pts '())
-         (define (pick-creep-target src-x src-y step-radii)
-           (placement:pick-valid-creep-tumor-target
-            src-x src-y step-radii
-            #:base-x base-x #:base-y base-y
-            #:nat-x nat-x #:nat-y nat-y
-            #:third-x third-x #:third-y third-y
-            #:enemy-x eff-creep-ex #:enemy-y eff-creep-ey
-            #:expansion-pads expansion-pads
-            #:ally-bldgs ally-bldgs
-            #:enemy-bldgs enemy-bldgs
-            #:mineral-patches step-mps
-            #:geysers step-geysers
-            #:map-grids
-            (let ([cf (and (hash? map-grids)
-                           (or (hash-ref map-grids 'creep-ref #f)
-                               (hash-ref map-grids 'creep-pred #f)))])
-              (if (and (procedure? cf)
-                       (procedure-arity-includes? cf 2)
-                       (let ([v (cf (exact-floor src-x) (exact-floor src-y))])
-                         (or (not v) (and (real? v) (<= v 0))))) ; physics: synthetic 0-creep test grid fallback
-                  (hash-remove (hash-remove map-grids 'creep-ref) 'creep-pred)
-                  map-grids))
-            #:rejected-sites rej-sites-ht
-            #:claimed-pts step-creep-claimed-pts))
+         (define raw-last-spread-f (hash-ref (rt-l2-scratch rt) 'v2-last-tumor-spread-frame 0)) ; governor-param: 0 initial spread frame
+         (define eff-last-spread-f (if (< frame raw-last-spread-f) 0 raw-last-spread-f)) ; governor-param: rewind-safe spread frame
+         (define overdue-creep-180? (>= (- frame eff-last-spread-f) 180)) ; pro-data: >=180f (8.0s) overdue creep highway spread
+         (define (pick-creep-target src-x src-y step-radii [extra-excl-pts '()])
+           (define eff-grids
+             (let ([cf (and (hash? map-grids)
+                            (or (hash-ref map-grids 'creep-ref #f)
+                                (hash-ref map-grids 'creep-pred #f)))])
+               (if (and (procedure? cf)
+                        (procedure-arity-includes? cf 2)
+                        (let ([v (cf (exact-floor src-x) (exact-floor src-y))])
+                          (or (not v) (and (real? v) (<= v 0))))) ; physics: synthetic 0-creep test grid fallback
+                   (hash-remove (hash-remove map-grids 'creep-ref) 'creep-pred)
+                   map-grids)))
+           (define (run-pick cpts)
+             (placement:pick-valid-creep-tumor-target
+              src-x src-y step-radii
+              #:base-x base-x #:base-y base-y #:nat-x nat-x #:nat-y nat-y
+              #:third-x third-x #:third-y third-y #:enemy-x eff-creep-ex #:enemy-y eff-creep-ey
+              #:expansion-pads expansion-pads #:ally-bldgs ally-bldgs #:enemy-bldgs enemy-bldgs
+              #:mineral-patches step-mps #:geysers step-geysers #:map-grids eff-grids
+              #:rejected-sites rej-sites-ht #:claimed-pts cpts))
+           (if (pair? extra-excl-pts)
+               (or (run-pick (append extra-excl-pts step-creep-claimed-pts))
+                   (run-pick step-creep-claimed-pts))
+               (run-pick step-creep-claimed-pts)))
          (define qdec (hash-ref ab-decs 'queen-decision #f))
          (when (zerg-queen-ability-decision? qdec)
            (for ([pr (in-list (zerg-queen-ability-decision-inject-pairs qdec))])
@@ -8896,6 +9076,7 @@
                                 (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y (car t-xy) (cdr t-xy) 22.0 15.0))
                        (hash-set! q-cd-ht qtag frame)
                        (set! on-q-fired? #t)
+                       (set! pending-queen-tumor-qtag qtag)
                        (set! step-creep-claimed-pts (cons t-xy step-creep-claimed-pts))
                        (set! macro-cam-bids
                              (cons (fp2:camera-bid 'creep-front eff-cam-x eff-cam-y 0.90 #f 8) ; governor-param: 0-SPM hold prevents same-step pan clipping
@@ -8930,9 +9111,12 @@
                      (when (and (fp2:in-fairplay-viewport? mid-x mid-y qx qy 22.0 15.0)
                                 (fp2:in-fairplay-viewport? mid-x mid-y (car t-xy) (cdr t-xy) 22.0 15.0))
                        (set! on-q-fired? #t)
+                       (set! pending-queen-tumor-qtag qtag)
                        (set! step-creep-claimed-pts (cons t-xy step-creep-claimed-pts))
                        (set! macro-cam-bids
-                             (cons (fp2:camera-bid 'creep-front mid-x mid-y 0.86 #f 8) ; governor-param: 0.86 salience / 8f glance
+                             (cons (fp2:camera-bid 'creep-front mid-x mid-y
+                                                   (if overdue-creep-180? 0.99 0.86) ; governor-param: 0.99 overdue boost vs 0.86 standard glance
+                                                   #f 8) ; governor-param: 8f glance
                                    macro-cam-bids))
                        (set! macro-intents
                              (cons (fp2:make-intent-cmd
@@ -8958,15 +9142,21 @@
            (define ty (exact->inexact (hash-ref b 'y nat-y)))
            (- (fast-dist2d tx ty base-x base-y)
               (* 0.35 (fast-dist2d tx ty eff-creep-ex eff-creep-ey)))) ; governor-param: frontier progress toward mid-map/enemy
+         (define (tumor-retry-excl-pts tid)
+           (define av (hash-ref tumor-attempt-ht tid #f))
+           (if (vector? av) (vector-ref av 2) '()))
          (define raw-ready-tumors
            (filter (lambda (b)
                      (define tid (hash-ref b 'id 0)) ; physics: 0 null tag
+                     (define av (hash-ref tumor-attempt-ht tid #f))
                      (and (> tid 0) ; physics: positive tumor tag
                           (bldg-ready? b)
                           (eq? (unit-type-sym b) 'creep-tumor-burrowed)
                           (zero? (bldg-order-cnt b))
                           (<= (exact->inexact (hash-ref b 'cooldown 0.0)) 0.0) ; physics: 0.0s ready cooldown
                           (not (set-member? used-tumors tid))
+                          (or (not (vector? av))
+                              (>= (- frame (if (< frame (vector-ref av 0)) -1000 (vector-ref av 0))) 48)) ; governor-param: 48f retry backoff on unconfirmed spread
                           (>= frame (hash-ref tumor-backoff-ht tid 0)) ; governor-param: 160f boxed-in backoff expiry
                           (>= frame (hash-ref tumor-birth-ht tid 0)))) ; physics: 256f maturation cooldown expiry
                    all-ally-tumor-recs))
@@ -8986,13 +9176,13 @@
                (define tid (hash-ref b 'id 0)) ; physics: 0 null tag
                (define tx0 (exact->inexact (hash-ref b 'x nat-x)))
                (define ty0 (exact->inexact (hash-ref b 'y nat-y)))
-               (define s-xy (pick-creep-target tx0 ty0 '(9.0 7.5 6.0 4.5))) ; physics: <=10t Creep Tumor spawn range
+               (define s-xy (pick-creep-target tx0 ty0 '(9.0 7.5 6.0 4.5) (tumor-retry-excl-pts tid))) ; physics: <=10t Creep Tumor spawn range
                (cond
                  [(not s-xy)
                   (hash-set! tumor-backoff-ht tid (+ frame 160))] ; governor-param: 160f backoff on boxed-in tumor
                  [(fp2:in-fairplay-viewport? eff-cam-x eff-cam-y (car s-xy) (cdr s-xy) 22.0 15.0) ; physics: 22x15 safe viewport margin
                   (set! step-creep-claimed-pts (cons s-xy step-creep-claimed-pts))
-                  (set! pending-tumor-spread-tids (cons tid pending-tumor-spread-tids))
+                  (set! pending-tumor-spread-tids (cons (vector tid tx0 ty0 (car s-xy) (cdr s-xy)) pending-tumor-spread-tids))
                   (set! emitted-on (add1 emitted-on))
                   (set! macro-intents
                         (cons (fp2:make-intent-cmd
@@ -9031,7 +9221,7 @@
                       (pair? raw-offscreen-tumors)
                       (not (ormap (lambda (cb) (eq? (fp2:camera-bid-region-id cb) 'creep-front)) macro-cam-bids))
                       (<= spm-now 39.0) ; pro-data: <=39.0 SPM headroom ceiling
-                      (>= (- frame eff-last-creep-f) 88) ; governor-param: 88f (3.9s) creep glance interval
+                      (>= (- frame eff-last-creep-f) (if overdue-creep-180? 48 88)) ; governor-param: 48f overdue retry vs 88f routine creep glance interval
                       (>= (- frame eff-last-chk-f) 24) ; governor-param: 24f (1.0s) retry when previous bid did not win camera
                       (not urgent-crisis?))
              (hash-set! (rt-l2-scratch rt) 'v2-last-creep-check-frame frame)
@@ -9047,7 +9237,7 @@
                (define ty0 (exact->inexact (hash-ref b 'y nat-y)))
                (when (or (not lead-xy)
                          (fp2:in-fairplay-viewport? (car lead-xy) (cdr lead-xy) tx0 ty0 14.0 10.0)) ; physics: co-screen tumor margin
-                 (define s-xy (pick-creep-target tx0 ty0 '(9.0 7.5 6.0 4.5))) ; physics: <=10t Creep Tumor spawn range
+                 (define s-xy (pick-creep-target tx0 ty0 '(9.0 7.5 6.0 4.5) (tumor-retry-excl-pts tid))) ; physics: <=10t Creep Tumor spawn range
                  (cond
                    [(not s-xy)
                     (hash-set! tumor-backoff-ht tid (+ frame 160))] ; governor-param: 160f backoff on boxed-in tumor
@@ -9060,7 +9250,7 @@
                                (fp2:in-fairplay-viewport? lx0 ly0 (car s-xy) (cdr s-xy) 22.0 15.0)) ; physics: tumor+target inside 24x16 glance
                       (unless lead-xy (set! lead-xy (cons mid-x mid-y)))
                       (set! step-creep-claimed-pts (cons s-xy step-creep-claimed-pts))
-                      (set! pending-tumor-spread-tids (cons tid pending-tumor-spread-tids))
+                      (set! pending-tumor-spread-tids (cons (vector tid tx0 ty0 (car s-xy) (cdr s-xy)) pending-tumor-spread-tids))
                       (set! emitted-cnt (add1 emitted-cnt))
                       (set! sum-cx (+ sum-cx (* 0.5 (+ tx0 (car s-xy)))))
                       (set! sum-cy (+ sum-cy (* 0.5 (+ ty0 (cdr s-xy)))))
@@ -9080,7 +9270,10 @@
                      (cons (fp2:camera-bid 'creep-front
                                            (/ sum-cx (exact->inexact emitted-cnt))
                                            (/ sum-cy (exact->inexact emitted-cnt))
-                                           (if (<= spm-now 36.0) 0.92 0.68) ; governor-param: 0.92 salience clears 0.86+0.05 idle base-macro hysteresis
+                                           (cond
+                                             [overdue-creep-180? 0.99] ; governor-param: 0.99 overdue boost clears 0.94 producer-bind glance
+                                             [(<= spm-now 36.0) 0.92] ; governor-param: 0.92 clears 0.86+0.05 idle hysteresis
+                                             [else 0.68]) ; governor-param: 0.68 high-SPM conservative bid
                                            #f 8) ; governor-param: 8f creep frontier glance
                            macro-cam-bids)))))
          (define crawler-up-ht
@@ -10543,6 +10736,22 @@
   (define tactical-cam-bids
     (map fp2:salience-req->camera-bid (t2:tactics-step-result-camera-requests t-out)))
 
+  (when (and (pair? wt-scout-tags)
+             (not wt-crisis?)
+             (not (ormap (lambda (cb) (eq? (fp2:camera-bid-region-id cb) 'worker-scout-bind)) macro-cam-bids)))
+    (let* ([cg9-now (hash-ref bound-cg-ht 9 '())] ; governor-param: CG 9 scout slot
+           [by-tag-wt (frame-perception-ally-by-tag step-fp)]
+           [unb-wt (findf (lambda (t) (and (not (memv t cg9-now)) (hash? by-tag-wt) (hash? (hash-ref by-tag-wt t #f))))
+                          wt-scout-tags)])
+      (when unb-wt
+        (let ([wu (hash-ref by-tag-wt unb-wt)])
+          (set! macro-cam-bids
+                (cons (fp2:camera-bid 'worker-scout-bind
+                                      (exact->inexact (hash-ref wu 'x base-x))
+                                      (exact->inexact (hash-ref wu 'y base-y))
+                                      0.86 #f 8) ; governor-param: 0.86 salience / 8f watchtower scout CG 9 bind glance
+                      macro-cam-bids))))))
+
   (when (and (pair? wt-moves)
              (not (ormap (lambda (ic)
                            (and (eq? (fp2:intent-cmd-squad-or-group-id ic) 'recon-scout)
@@ -10611,11 +10820,14 @@
       (for/fold ([s prong-ab-set]) ([t (in-list reinforce-tags)]) (set-add s t)))
     (define (raid-cargo-sz usym)
       (cond [(memq usym '(marine baneling zergling)) 1] ; physics: 1-cargo infantry
-            [(memq usym '(marauder ghost widow-mine hellion zealot adept stalker sentry high-templar dark-templar roach hydralisk)) 2] ; physics: 2-cargo infantry
-            [(memq usym '(hellbat siege-tank immortal archon disruptor)) 4] ; physics: 4-cargo heavy raid
+            [(memq usym '(marauder ghost widow-mine hellion zealot adept stalker sentry high-templar dark-templar roach hydralisk queen infestor)) 2] ; physics: 2-cargo infantry
+            [(memq usym '(hellbat siege-tank immortal archon disruptor ravager lurker lurker-mp)) 4] ; physics: 4-cargo heavy raid
+            [(eq? usym 'ultralisk) 8] ; physics: 8-cargo Ultralisk
             [else 0])) ; physics: 0 non-passenger
     (for ([u (in-list ally-units)]
-          #:when (and (hash? u) (memq (unit-type-sym u) '(medivac warp-prism))))
+          #:when (and (hash? u)
+                      (memq (fast-canonical-unit-sym (unit-type-sym u))
+                            '(medivac warp-prism overlord-transport))))
       (define tr-id (hash-ref u 'id 0)) ; physics: 0 null tag
       (define tx (exact->inexact (hash-ref u 'x -999.0))) ; physics: -999 sentinel
       (define ty (exact->inexact (hash-ref u 'y -999.0))) ; physics: -999 sentinel
@@ -10623,7 +10835,7 @@
       (define c-max (let ([m (safe-nonneg-int (hash-ref u 'cargo-space-max 8) 8)]) (if (> m 0) m 8))) ; physics: 8 transport capacity
       (define c-free (- c-max c-taken))
       (when (and (> tr-id 0) (> c-free 0) (not (set-member? tac-urgent-tr tr-id))
-                 (memv (safe-nonneg-int (hash-ref u 'order-ability-id 0) 0) '(0 18)) ; physics: 0 idle / 18 hold
+                 (memv (safe-nonneg-int (hash-ref u 'order-ability-id 0) 0) '(0 16 17 18 23)) ; physics: 0 idle / 16 move / 17 patrol / 18 hold / 23 scan-move staging
                  (fp2:in-fairplay-viewport? cx-tr cy-tr tx ty)
                  (<= (min-dist-to-own-th tx ty) 30.0) ; physics: <=30.0t home/natural staging perimeter
                  (not (ormap (lambda (e)
@@ -10795,8 +11007,29 @@
      (append urgent-recall-intents urgent-tactical-scans (reverse urgent-macro-scans) (reverse rem-macro-intents) (reverse sat-intents) other-tactical-intents (reverse last-stand-intents))
      recall-stun-ht
      frame))
+  (define main-army-combat-20t?
+    (let ([msv (findf (lambda (sv) (eq? (t2:squad-view-id sv) 'main-army))
+                      (t2:tactics-step-result-squad-views t-out))])
+      (and msv
+           (pair? (t2:squad-view-unit-tags msv))
+           (let ([mcx (t2:squad-view-centroid-x msv)]
+                 [mcy (t2:squad-view-centroid-y msv)])
+             (for/or ([eu (in-list enemy-units)] #:when (and (hash? eu) (combat-unit-record? eu #t)))
+               (<= (fast-dist2d mcx mcy
+                                (exact->inexact (hash-ref eu 'x 9999.0))
+                                (exact->inexact (hash-ref eu 'y 9999.0)))
+                   20.0)))))) ; physics: <=20.0t active main-army combat radius
+  (define eff-macro-cam-bids
+    (if main-army-combat-20t?
+        (map (lambda (cb)
+               (if (and (eq? (fp2:camera-bid-region-id cb) 'creep-front)
+                        (> (fp2:camera-bid-salience cb) 0.92)) ; governor-param: clamp overdue 0.99 creep boost during <=20t main-army combat
+                   (struct-copy fp2:camera-bid cb [salience 0.86]) ; governor-param: 0.86 non-boosted salience during combat
+                   cb))
+             macro-cam-bids)
+        macro-cam-bids))
   (define all-cam-bids
-    (append macro-cam-bids tactical-cam-bids last-stand-cam-bids))
+    (append eff-macro-cam-bids tactical-cam-bids last-stand-cam-bids))
 
   (define fp-res
     (let-values ([(_ opt-kws) (procedure-keywords fp2:step-human-attention-controller!)])
@@ -10926,13 +11159,33 @@
     (for ([p (in-list pending-last-stand-tags)])
       (when (fp2:emitted-cmd-sig-present? emitted-sigs (car p) (cdr p))
         (hash-set! last-stand-rally-ht (car p) frame)))
+    (when (and pending-queen-tumor-qtag
+               (fp2:emitted-cmd-sig-present? emitted-sigs pending-queen-tumor-qtag 3691)) ; physics: 3691 = BUILD_CREEPTUMOR_QUEEN
+      (hash-set! (rt-l2-scratch rt) 'v2-last-tumor-spread-frame frame))
     (when (pair? pending-tumor-spread-tids)
-      (define used-tumors (live-bot-runtime-used-creep-tumors rt))
-      (when (set-mutable? used-tumors)
-        (for ([tid (in-list pending-tumor-spread-tids)])
-          (when (or (fp2:emitted-cmd-sig-present? emitted-sigs tid 1733) ; physics: 1733 = BUILD_CREEPTUMOR_TUMOR
-                    (fp2:emitted-cmd-sig-present? emitted-sigs tid 3692)) ; physics: 3692 = BUILD_CREEPTUMOR_TUMOR alias
-            (set-add! used-tumors tid)))))
+      ;; Never add `tid` to `used-tumors` solely on wire emission (`1733`); record `48f` retry backoff
+      ;; with rotated candidate exclusion until active spread order, cooldown, or child tumor confirms!
+      (for ([trec (in-list pending-tumor-spread-tids)] #:when (vector? trec))
+        (define tid (vector-ref trec 0)) ; governor-param: tumor tag slot
+        (when (or (fp2:emitted-cmd-sig-present? emitted-sigs tid 1733) ; physics: 1733 = BUILD_CREEPTUMOR_TUMOR
+                  (fp2:emitted-cmd-sig-present? emitted-sigs tid 3692)) ; physics: 3692 = BUILD_CREEPTUMOR_TUMOR alias
+          (define tx0 (vector-ref trec 1)) ; governor-param: tumor X slot
+          (define ty0 (vector-ref trec 2)) ; governor-param: tumor Y slot
+          (define sx (vector-ref trec 3)) ; governor-param: target spread X slot
+          (define sy (vector-ref trec 4)) ; governor-param: target spread Y slot
+          (define prev (hash-ref tumor-attempt-ht tid #f))
+          (define prev-cnt (if (vector? prev) (vector-ref prev 1) 0)) ; physics: 0 prior attempts
+          (define prev-excl (if (vector? prev) (vector-ref prev 2) '()))
+          (define next-excl (let ([pts (cons (cons sx sy) prev-excl)]) (if (> (length pts) 4) (list (cons sx sy)) pts))) ; governor-param: rotate <=4 failed angles
+          (define known-near-ids
+            (for/seteqv ([r (in-list all-ally-tumor-recs)]
+                         #:when (and (not (= (hash-ref r 'id 0) tid))
+                                     (<= (fast-dist2d tx0 ty0
+                                                      (exact->inexact (hash-ref r 'x -9999.0))
+                                                      (exact->inexact (hash-ref r 'y -9999.0)))
+                                         10.5))) ; physics: <=10.5t child tumor spawn radius
+              (hash-ref r 'id 0))) ; physics: 0 null tag
+          (hash-set! tumor-attempt-ht tid (vector frame (add1 prev-cnt) next-excl known-near-ids)))))
     (when (vector? pending-prod-rally)
       (define pr-bids (vector-ref pending-prod-rally 0)) ; governor-param: producer tag list slot
       (define pr-x (vector-ref pending-prod-rally 1)) ; governor-param: staging rally X slot
@@ -10961,34 +11214,37 @@
     (vector-set! cortex 1 (fp2:attention-feedback-cam-x fb-post))
     (vector-set! cortex 2 (fp2:attention-feedback-cam-y fb-post)))
 
-  (define prev-cg-ht
-    (let ([existing (hash-ref (rt-l2-scratch rt) 'v2-prev-emitted-cg-ht #f)])
-      (if (hash? existing)
-          existing
-          (let ([ht (make-hasheqv)])
-            (hash-set! (rt-l2-scratch rt) 'v2-prev-emitted-cg-ht ht)
-            ht))))
-  (define post-cg-ht (fp2:attention-feedback-bound-control-group-tags fb-post))
-  (define cg-sync-acts
-    (for/fold ([acc '()]) ([cg-idx (in-range 10)]) ; physics: SC2 10 control groups 0..9
-      (define cur-tags (hash-ref post-cg-ht cg-idx '()))
-      (define prev-tags (hash-ref prev-cg-ht cg-idx '()))
-      (cond
-        [(equal? cur-tags prev-tags) acc]
-        [(null? cur-tags)
-         (hash-remove! prev-cg-ht cg-idx)
-         acc]
-        [(and (pair? prev-tags)
-              (for/and ([pt (in-list prev-tags)]) (memv pt cur-tags)))
-         (define added (filter (lambda (t) (not (memv t prev-tags))) cur-tags))
-         (define op (if (memv cg-idx '(0 1 2 3)) 'control-group-append-steal 'control-group-append)) ; governor-param: exclusive combat CGs 0..3 steal on wire
-         (hash-set! prev-cg-ht cg-idx cur-tags)
-         (cons (list op cg-idx added) acc)]
-        [else
-         (define op (if (memv cg-idx '(0 1 2 3)) 'control-group-steal 'control-group-set)) ; governor-param: exclusive combat CGs 0..3 steal on wire
-         (hash-set! prev-cg-ht cg-idx cur-tags)
-         (cons (list op cg-idx cur-tags) acc)])))
-  (define sexp-acts (append (reverse cg-sync-acts) (fairplay-step-result->bot-sexps fp-res)))
+  (define sexp-acts
+    (if skip-sexp?
+        '()
+        (let* ([prev-cg-ht
+                (let ([existing (hash-ref (rt-l2-scratch rt) 'v2-prev-emitted-cg-ht #f)])
+                  (if (hash? existing)
+                      existing
+                      (let ([ht (make-hasheqv)])
+                        (hash-set! (rt-l2-scratch rt) 'v2-prev-emitted-cg-ht ht)
+                        ht)))]
+               [post-cg-ht (fp2:attention-feedback-bound-control-group-tags fb-post)]
+               [cg-sync-acts
+                (for/fold ([acc '()]) ([cg-idx (in-range 10)]) ; physics: SC2 10 control groups 0..9
+                  (define cur-tags (hash-ref post-cg-ht cg-idx '()))
+                  (define prev-tags (hash-ref prev-cg-ht cg-idx '()))
+                  (cond
+                    [(equal? cur-tags prev-tags) acc]
+                    [(null? cur-tags)
+                     (hash-remove! prev-cg-ht cg-idx)
+                     acc]
+                    [(and (pair? prev-tags)
+                          (for/and ([pt (in-list prev-tags)]) (memv pt cur-tags)))
+                     (define added (filter (lambda (t) (not (memv t prev-tags))) cur-tags))
+                     (define op (if (memv cg-idx '(0 1 2 3)) 'control-group-append-steal 'control-group-append)) ; governor-param: exclusive combat CGs 0..3 steal on wire
+                     (hash-set! prev-cg-ht cg-idx cur-tags)
+                     (cons (list op cg-idx added) acc)]
+                    [else
+                     (define op (if (memv cg-idx '(0 1 2 3)) 'control-group-steal 'control-group-set)) ; governor-param: exclusive combat CGs 0..3 steal on wire
+                     (hash-set! prev-cg-ht cg-idx cur-tags)
+                     (cons (list op cg-idx cur-tags) acc)]))])
+          (append (reverse cg-sync-acts) (fairplay-step-result->bot-sexps fp-res)))))
   (define svs (t2:tactics-step-result-squad-views t-out))
   (define vanguard-cnt
     (for/sum ([sv (in-list svs)] #:when (memq (t2:squad-view-id sv) '(main-army harass-prong-a harass-prong-b)))
@@ -11058,7 +11314,7 @@
           fp-res
           v2-tel))
 
-(define (step-live-bot-runtime! rt [obs-or-sexp (hash)])
+(define (step-live-bot-runtime! rt [obs-or-sexp (hash)] #:skip-sexp-roundtrip? [skip-sexp? #f])
   (define t0-step-ms (current-inexact-monotonic-milliseconds))
   (define raw-obs
     (cond
@@ -11206,7 +11462,7 @@
               (hash-set obs 'frame-perception step-fp)))))
   (void posture-acts obs-with-mirror)
   (define-values (econ-acts tactic-acts vanguard-cnt reserve-cnt accepted dropped spell-throttled pro-apm-acts step-fp-res v2-tel-overrides)
-    (step-v2-macro-tactics-fairplay! rt obs raw-obs step-fp arena-reset-triggered?))
+    (step-v2-macro-tactics-fairplay! rt obs raw-obs step-fp arena-reset-triggered? skip-sexp?))
 
   (define cortex (live-bot-runtime-cortex rt))
   (define mstate (live-bot-runtime-mastermind rt))
@@ -11222,10 +11478,14 @@
   (define hist (live-bot-runtime-posture-history rt))
   (define recent-switches
     (max 1 (min 7 (sub1 (max 1 (length hist))))))
+  (define emitted-cmd-cnt
+    (if (and skip-sexp? step-fp-res)
+        (length (fp2:fairplay-step-result-wire-unit-commands step-fp-res))
+        (length accepted)))
   (define pda
     (make-pda-trace #:scouted-sectors scouted-sec-cnt
                     #:posture-switches recent-switches
-                    #:actions-emitted (+ (length accepted) dropped spell-throttled)
+                    #:actions-emitted (+ emitted-cmd-cnt dropped spell-throttled)
                     #:actions-dropped (+ dropped spell-throttled)))
   (define rplan
     (evaluate-random-stealth-harass-plan
@@ -11534,7 +11794,7 @@
       (tel-push! 'random-perimeter-flight? (random-stealth-harass-plan-perimeter-flight-path? rplan))
       (tel-push! 'random-fake-normal-front? (random-stealth-harass-plan-fake-normal-front? rplan))
       (tel-push! 'epm 0)
-      (tel-push! 'accepted (length accepted))
+      (tel-push! 'accepted emitted-cmd-cnt)
       (tel-push! 'dropped dropped)
       (tel-push! 'spell-throttled spell-throttled)
       (tel-push! 'cam-x (if (and (vector? cortex) (= (vector-length cortex) 4)) (vector-ref cortex 1) SC2-DEFAULT-HOME-BASE-X))
@@ -11681,20 +11941,21 @@
             (hash-set acc k v))
           th-merged)))
 
-  (define rt-pos-cache (rt-enemy-pos-cache rt))
-  (define rt-valid-tags (ensure-rt-valid-enemy-tags! rt obs))
-  (define final-actions
-    (sanitize-stale-target-actions
-     (append accepted pro-apm-acts)
-     obs
-     #:pos-cache rt-pos-cache
-     #:precomputed-valid-tags rt-valid-tags))
-  (define final-mirror-actions
-    (sanitize-stale-target-actions
-     mirror-acts
-     obs
-     #:pos-cache rt-pos-cache
-     #:precomputed-valid-tags rt-valid-tags))
+  (define-values (final-actions final-mirror-actions)
+    (if (and skip-sexp? use-v2?)
+        (values '() '())
+        (let ([rt-pos-cache (rt-enemy-pos-cache rt)]
+              [rt-valid-tags (ensure-rt-valid-enemy-tags! rt obs)])
+          (values (sanitize-stale-target-actions
+                   (append accepted pro-apm-acts)
+                   obs
+                   #:pos-cache rt-pos-cache
+                   #:precomputed-valid-tags rt-valid-tags)
+                  (sanitize-stale-target-actions
+                   mirror-acts
+                   obs
+                   #:pos-cache rt-pos-cache
+                   #:precomputed-valid-tags rt-valid-tags)))))
 
   ;; Structured step state log (`lib/sc2-logging.rkt`) - defer heavy Bayesian posteriors & snapshot allocation
   ;; until `should-emit-step-log?` fires (every 22 frames or on posture / build-goal transitions).
@@ -12036,7 +12297,7 @@
                 'burrowed-count burrowed-cnt
                 'shimmer-alerts shimmer-cnt
                 'swapped-addons addon-cnt
-                'issued-orders (length final-actions))))
+                'issued-orders (if (and skip-sexp? use-v2?) emitted-cmd-cnt (length final-actions)))))
        (define raw-state-log-line
          (if emit-state-log? (format-bot-step-log-line state-rec) ""))
        (define final-state-log-line

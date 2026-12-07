@@ -785,7 +785,7 @@
   (define forced-p (and (bo-front-result? bo-front) (bo-front-result-forced-posture bo-front)))
   (define br-reason (and (bo-front-result? bo-front) (bo-front-result-branched-reason bo-front)))
   (define cheese-followup?
-    (not (not (memq br-reason '(cheese-fallback-followup cheese-deflected-followup)))))
+    (not (not (memq br-reason '(cheese-fallback-followup cheese-deflected-followup cheese-rush-defend)))))
   (define own-nat-pro-sec
     (/ (exact->inexact (pro-natural-frame race enemy-race)) SC2-FASTER-FPS))
   (define graduated-early-pressure?
@@ -844,7 +844,11 @@
   (define posture
     (cond
       [(eq? forced-p 'defend-worker-rush) 'defend-worker-rush]
-      [(and (not post-pressure-catchup?)
+      [(and (or (not post-pressure-catchup?)
+                (and (eq? br-reason 'cheese-rush-defend)
+                     (eq? forced-p 'defend-rush)
+                     (>= imm-enemy-sup 6.0) ; physics: >= 6 imminent enemy supply keeps emergency rush defense active
+                     (< ally-army-sup (* 0.85 s-safe)))) ; governor-param: uncovered rush deficit
             (or (eq? forced-p 'defend-rush)
                 (and under-attack?
                      (>= home-val-34 BO-HOME-THREAT-VAL-34)
@@ -1132,11 +1136,37 @@
     (and mined-out-emergency-expand?
          (not (eq? posture 'defend-worker-rush))
          (< home-val-18 BO-HOME-THREAT-VAL-34))) ; physics: safe to replace mined-out base when inner TH is unbreached
+  (define eff-ally-def-sup-we
+    (+ ally-army-sup
+       (if (eq? race 'Zerg)
+           (* 2.0 (exact->inexact (max 0 (- (count-equivalent-units (macro-step-input-unit-counts input) 'queen) r-bases)))) ; physics: 2.0 supply per creep/defense Queen beyond 1 inject Queen/base
+           0.0)))
+  (define contested-inner-breach?
+    (cond
+      [(frame-perception? fp)
+       (and under-attack?
+            (if (>= r-bases 3)
+                (and (or (fp-enemy-near-th-14? fp)
+                         (>= home-val-18 150.0)) ; physics: >= 150 inner-18t enemy army value marks real TH breach on 3+ bases
+                     (< eff-ally-def-sup-we (* 0.85 (max 6.0 home-sup-34)))) ; governor-param: < 0.85 local defender parity
+                (and (fp-enemy-near-th-26? fp) ; physics: <= 26t 1-2 base natural/ramp defense
+                     (< eff-ally-def-sup-we (* 0.85 (max 6.0 s-safe))))))] ; governor-param: < 0.85 rush safety parity
+      [else
+       (and under-attack? (>= home-val-18 100.0))])) ; physics: >= 100 inner-18t combat value fallback
+  (define saturated-3rd-expand-override?
+    (and (= t-bases 2)
+         (= pend-bases 0)
+         (not contested-inner-breach?)
+         (>= workers 42) ; pro-data: >= 42w saturated 2-base economy needs 3rd TownHall
+         (>= (- (resource-ledger-avail-min ledger) larva-spend-headroom) 450) ; physics: >= 450M covers 400M Nexus/CC + worker buffer
+         (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY))) ; sc2-constant: < 200 max supply
   (define expand-safe?
     (or mined-out-expand-safe?
         (and (or (not (memq posture '(defend-worker-rush defend-rush cheese-commit)))
                  (and (eq? posture 'defend-rush)
-                      (or high-bank-expand-override? one-base-stabilized-nat-due?)))
+                      (or high-bank-expand-override?
+                          one-base-stabilized-nat-due?
+                          saturated-3rd-expand-override?)))
              (or (not cheese-followup?) root-tech-ready-for-expand?)
              (or (= t-bases 0)
                  (and (= t-bases 1) (not under-attack?)) ; pro-data: never lock peaceful 1-base macro out of natural
@@ -1156,7 +1186,8 @@
                  map-pinned?
                  bank-surge-due?
                  one-base-stabilized-nat-due?
-                 high-bank-expand-override?))))
+                 high-bank-expand-override?
+                 saturated-3rd-expand-override?))))
   (define want-expand-now?
     (or (= t-bases 0)
         (and (or handoff-active? cheese-followup? post-pressure-catchup? cheese-nat-pivot-due?

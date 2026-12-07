@@ -317,7 +317,7 @@
 (define stranded-cam-last-ht (make-hasheqv))
 (define stranded-cam-last-global-frame -9999)
 
-(define (compute-squad-camera-requests fp squad-views home-under-breach? [effects '()])
+(define (compute-squad-camera-requests fp squad-views home-under-breach? [effects '()] [ability-st #f])
   (define frame (frame-perception-frame fp))
   (when (< frame stranded-cam-last-global-frame)
     (hash-clear! stranded-cam-last-ht))
@@ -626,7 +626,7 @@
                            (camera-salience-request-salience best)))
                   cand
                   best))))))
-  (define nova-ball-req (active-ally-nova-camera-request fp))
+  (define nova-ball-req (active-ally-nova-camera-request fp ability-st))
   (define all-reqs
     (append (if nova-ball-req (list nova-ball-req) '())
             (if bunker-repair-req (list bunker-repair-req) '())
@@ -740,8 +740,8 @@
   (define sym (uh-sym u))
   (cond
     [(eq? sym 'raven)
-     ;; Energized Ravens (>= 75e) escort main-army at 8.5t front-support for Matrix/AAM; dry Ravens leash safely
-     (fl< (to-fl (and (hash? u) (hash-ref u 'energy 0.0)) 0.0) 75.0)] ; physics: 75.0 energy Interference Matrix / AAM threshold
+     ;; Keep Ravens behind main-army unless step-squad-abilities! emits Matrix/AAM
+     #t]
     [(eq? sym 'medivac)
      ;; Unloaded Medivacs use dedicated 3.8t rear bio tether; loaded Medivacs stay on safety leash
      (not (medivac-unloaded? u))]
@@ -967,7 +967,10 @@
                  (and u0 (not (unit-caster-or-scout-exempt? u0 sid)))))])))
 
 (define (step-offscreen-squad! sq sv fp budget oledger rem-offscreen [total-combat-cnt 0]
-                               #:choke-door-tag [choke-door-tag #f])
+                               #:choke-door-tag [choke-door-tag #f]
+                               #:ability-st [ability-st #f]
+                               #:nat-x [nat-x SC2-DEFAULT-HOME-BASE-X]
+                               #:nat-y [nat-y SC2-DEFAULT-HOME-BASE-Y])
   (define frame (fairplay-tactical-budget-frame budget))
   (define sid (squad-view-id sv))
   (define tags
@@ -976,8 +979,15 @@
               (not (unit-channeling-order? u)))
             (squad-view-unit-tags sv)))
   (define st (squad-view-state sv))
+  (define recon-flee-pt
+    (and (eq? sid 'recon-scout)
+         fp
+         (for/or ([t (in-list tags)])
+           (define u (fp-ally-unit-by-tag fp t))
+           (and u (fragile-flyer-aa-retreat-target ability-st fp u nat-x nat-y frame)))))
   (define eff-cadence
     (cond
+      [recon-flee-pt 12] ; physics: 12f urgent anti-air peel cadence for recon-scout detector
       [(eq? sid 'recon-scout) 32] ; pro-data: 1.43s (32f) recon expansion-pad sweep cadence
       [(and (eq? sid 'reinforce-staging)
             (< (length tags) 4)) ; pro-data: <4-unit reinforcement accumulates into >=4 cohort
@@ -994,13 +1004,15 @@
      '()]
     [else
      (define raw-tx
-       (if (eq? st 'commit)
-           (squad-record-objective-x sq)
-           (squad-record-anchor-x sq)))
+       (cond
+         [recon-flee-pt (car recon-flee-pt)]
+         [(eq? st 'commit) (squad-record-objective-x sq)]
+         [else (squad-record-anchor-x sq)]))
      (define raw-ty
-       (if (eq? st 'commit)
-           (squad-record-objective-y sq)
-           (squad-record-anchor-y sq)))
+       (cond
+         [recon-flee-pt (cdr recon-flee-pt)]
+         [(eq? st 'commit) (squad-record-objective-y sq)]
+         [else (squad-record-anchor-y sq)]))
      (define qx (quantize-minimap raw-tx))
      (define qy (quantize-minimap raw-ty))
      (define state-just-changed?
@@ -1258,6 +1270,9 @@
 (define (step-onscreen-squad! sq sv fp budget oledger acted-tags effects rem-onscreen [total-combat-cnt 0]
                               #:choke-door-tag [choke-door-tag #f]
                               #:choke-door-xy [choke-door-xy #f]
+                              #:ability-st [ability-st #f]
+                              #:nat-x [nat-x SC2-DEFAULT-HOME-BASE-X]
+                              #:nat-y [nat-y SC2-DEFAULT-HOME-BASE-Y]
                               #:neutral-units [neutral-units (current-tactical-neutral-units)]
                               #:expansion-centers [expansion-centers (current-tactical-expansion-centers)])
   (define frame (fairplay-tactical-budget-frame budget))
@@ -1858,9 +1873,9 @@
                      (define-values (ux uy) (uh-xy u scx scy))
                      (values (fl+ sx ux) (fl+ sy uy))))
                  (values (fl/ bsx bn) (fl/ bsy bn)))))
-         (define mtx (clamp-playable (fl- bcx (fl* 3.8 fux)))) ; physics: 3.8t rear tether behind bio centroid
-         (define mty (clamp-playable (fl- bcy (fl* 3.8 fuy))))
-         (try-emit-point! 'batch-move 'move (map uh-tag unloaded-medivac-units) mtx mty)))
+         (define mtx (clamp-playable (fl- bcx (fl* MEDIVAC-ESCORT-REAR-TILES fux)))) ; physics: 3.0t rear Scan-Move tether behind bio
+         (define mty (clamp-playable (fl- bcy (fl* MEDIVAC-ESCORT-REAR-TILES fuy))))
+         (try-emit-point! 'batch-attack-pos 'attack (map uh-tag unloaded-medivac-units) mtx mty)))
 
      ;; Priority 1: Live AoE Hazard OR Approaching Enemy Baneling 2-Wing Lateral Split (<= 2 batches, 18f debounced!)
      (define near-enemy-baneling
@@ -2029,10 +2044,13 @@
      (when (and (> rem 0) (pair? rem-units))
        (cond
          [(eq? sid 'recon-scout)
-          (define rtx (clamp-playable (squad-record-anchor-x sq)))
-          (define rty (clamp-playable (squad-record-anchor-y sq)))
+          (define recon-flee
+            (for/or ([u (in-list rem-units)])
+              (fragile-flyer-aa-retreat-target ability-st fp u nat-x nat-y frame)))
+          (define rtx (clamp-playable (if recon-flee (car recon-flee) (squad-record-anchor-x sq))))
+          (define rty (clamp-playable (if recon-flee (cdr recon-flee) (squad-record-anchor-y sq))))
           (if (and (not (point-in-safe-viewport? rtx rty))
-                   (>= (- frame (squad-record-last-offscreen-frame sq)) 24)) ; pro-data: 24f minimap recon pad sweep
+                   (>= (- frame (squad-record-last-offscreen-frame sq)) (if recon-flee 12 24))) ; pro-data: 12f AA flee / 24f recon sweep
               (let* ([qx (quantize-minimap rtx)]
                      [qy (quantize-minimap rty)]
                      [b (tactical-command-batch 'recon-scout 'control-group #f
@@ -2429,9 +2447,14 @@
   (define rem-on (fairplay-tactical-budget-max-onscreen-batches budget))
   (define rem-off (fairplay-tactical-budget-max-offscreen-batches budget))
   (define focus-hint (fairplay-tactical-budget-focused-squad-id budget))
+  (ensure-transport-tracker-synced! ability-st fp (fairplay-tactical-budget-frame budget))
 
   (define nav-meta
     (and (squad-registry? reg) (hash-ref (squad-registry-tether-map reg) 0 #f)))
+  (define eff-nat-x
+    (to-fl (and (hash? nav-meta) (hash-ref nav-meta 'nat-x #f)) SC2-DEFAULT-HOME-BASE-X))
+  (define eff-nat-y
+    (to-fl (and (hash? nav-meta) (hash-ref nav-meta 'nat-y #f)) SC2-DEFAULT-HOME-BASE-Y))
   (define eff-neutral-units
     (if (pair? neutral-units)
         neutral-units
@@ -2580,6 +2603,9 @@
           (step-onscreen-squad! sq sv fp budget oledger acted-tags effects rem-on total-combat-cnt
                                 #:choke-door-tag choke-door-tag
                                 #:choke-door-xy choke-door-xy
+                                #:ability-st ability-st
+                                #:nat-x eff-nat-x
+                                #:nat-y eff-nat-y
                                 #:neutral-units eff-neutral-units
                                 #:expansion-centers eff-expansion-centers))
         (set! rem-on (- rem-on (length m-batches)))
@@ -2622,7 +2648,10 @@
         (define off-b
           (step-offscreen-squad! sq (struct-copy squad-view sv [unit-tags unacted-tags])
                                  fp budget oledger rem-off total-combat-cnt
-                                 #:choke-door-tag choke-door-tag))
+                                 #:choke-door-tag choke-door-tag
+                                 #:ability-st ability-st
+                                 #:nat-x eff-nat-x
+                                 #:nat-y eff-nat-y))
         (set! rem-off (- rem-off (length off-b)))
         (set! all-batches (append all-batches off-b)))))
 

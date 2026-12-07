@@ -46,6 +46,7 @@
          "../lib/sc2-proto-wire-verifier.rkt")
 
 (define-runtime-path HERE ".")
+(current-directory (simplify-path (build-path HERE "..")))
 
 (define SUB-SUITE-FILES
   '("builds-dsl-and-validator-test.rkt"
@@ -61,7 +62,8 @@
     "l96b-canonical-base-counting-test.rkt"
     "sc2-protobuf-ws-test.rkt"
     "wire-schema-contract-test.rkt"
-    "w35-runtime-ports-test.rkt"))
+    "w35-runtime-ports-test.rkt"
+    "w36-runtime-perf-and-creep-test.rkt"))
 
 (define total-assertions 0)
 (define suite-start-total-ms (current-inexact-monotonic-milliseconds))

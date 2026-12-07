@@ -53,6 +53,7 @@
  extract-owm-tactical-context
  extract-tactical-bilateral-attrition
  select-exposed-outer-enemy-expansion
+ compute-air-corner-sweep-ring
  squad-registry-owner-of
  squad-registry-tags-for
  verify-squad-partition-disjoint!
@@ -1001,6 +1002,141 @@
          (hash-set! v-ht bk frame)
          (hash-set! v-ht (cons 'cleared bk) frame))])))
 
+(define AIR-FLYING-BLDG-SYMS
+  (hasheq 'command-center-flying #t 'orbital-command-flying #t
+          'barracks-flying #t 'factory-flying #t 'starport-flying #t))
+
+(define AIR-CORNER-HUNTER-SYMS
+  (hasheq 'mutalisk #t 'corruptor #t 'viking #t 'viking-fighter #t
+          'phoenix #t 'void-ray #t 'liberator #t 'battlecruiser #t
+          'carrier #t 'tempest #t))
+
+(define (compute-air-corner-sweep-ring bx0 by0 bx1 by1)
+  (define x0 (to-fl bx0 4.0))
+  (define y0 (to-fl by0 4.0))
+  (define x1 (flmax (fl+ x0 48.0) (to-fl bx1 196.0)))
+  (define y1 (flmax (fl+ y0 48.0) (to-fl by1 196.0)))
+  (define xm (fl* 0.5 (fl+ x0 x1)))
+  (define ym (fl* 0.5 (fl+ y0 y1)))
+  (list
+   ;; 4 dead-air outer corners: (min+6, min+6), (max-6, min+6), (min+6, max-6), (max-6, max-6)
+   (cons (fl+ x0 6.0) (fl+ y0 6.0))
+   (cons (fl- x1 6.0) (fl+ y0 6.0))
+   (cons (fl+ x0 6.0) (fl- y1 6.0))
+   (cons (fl- x1 6.0) (fl- y1 6.0))
+   ;; 4 border-edge midpoints
+   (cons xm (fl+ y0 6.0))
+   (cons xm (fl- y1 6.0))
+   (cons (fl+ x0 6.0) ym)
+   (cons (fl- x1 6.0) ym)
+   ;; 4 quarter-corner dead-air pockets
+   (cons (fl+ x0 18.0) (fl+ y0 18.0))
+   (cons (fl- x1 18.0) (fl+ y0 18.0))
+   (cons (fl+ x0 18.0) (fl- y1 18.0))
+   (cons (fl- x1 18.0) (fl- y1 18.0))))
+
+(define (visible-enemy-ground-structure-exists? fp)
+  (define eg (frame-perception-enemy-all-grid fp))
+  (define ev (spatial-grid-entries eg))
+  (for/or ([i (in-range (spatial-grid-count eg))])
+    (define ee (vector-ref ev i))
+    (and (entry-is-real-enemy-bldg? ee)
+         (not (fp-entry-air? ee))
+         (not (entry-is-flying-enemy-bldg? ee))
+         (not (hash-has-key? AIR-FLYING-BLDG-SYMS (fp-entry-sym ee))))))
+
+(define (enemy-static-aa-detection-confirmed? reg fp owm)
+  (define v-ht (squad-registry-visited-sweep-pads reg))
+  (define eg (frame-perception-enemy-all-grid fp))
+  (define ev (spatial-grid-entries eg))
+  (define vis-aa-det?
+    (for/or ([i (in-range (spatial-grid-count eg))])
+      (memq (fp-entry-sym (vector-ref ev i))
+            '(missile-turret spore-crawler spore-crawler-uprooted photon-cannon))))
+  (define owm-aa-det?
+    (cond
+      [(opponent-world-model? owm)
+       (for/or ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+         (memq (tracked-enemy-bldg-canon-type rec)
+               '(missile-turret spore-crawler photon-cannon)))]
+      [(opponent-world-summary? owm)
+       (define kb (opponent-world-summary-known-bldg-counts owm))
+       (> (+ (hash-ref kb 'missile-turret 0)
+             (hash-ref kb 'spore-crawler 0)
+             (hash-ref kb 'photon-cannon 0))
+          0)]
+      [else #f]))
+  (when (or vis-aa-det? owm-aa-det?)
+    (hash-set! v-ht 'enemy-static-aa-det-confirmed? #t))
+  (eq? (hash-ref v-ht 'enemy-static-aa-det-confirmed? #f) #t))
+
+(define (endgame-air-corner-sweep-active? reg fp intent owm base-pts frame)
+  (cond
+    [(or (< frame 8064) ; pro-data: >=6:00 (8064f) lifted-structure dead-air sweep horizon
+         (visible-enemy-ground-structure-exists? fp))
+     #f]
+    [else
+     (define v-ht (squad-registry-visited-sweep-pads reg))
+     (define ally-g (frame-perception-ally-all-grid fp))
+     (define ally-v (spatial-grid-entries ally-g))
+     (define ally-n (spatial-grid-count ally-g))
+     (define enemy-g (frame-perception-enemy-all-grid fp))
+     (define enemy-v (spatial-grid-entries enemy-g))
+     (define enemy-n (spatial-grid-count enemy-g))
+     (define (pad-cleared-now? px py)
+       (or (hash-has-key? v-ht (cons 'cleared (pad-bucket-key px py)))
+           (and (not (fp-grid-ormap-within enemy-g px py 14.0 ; physics: 14.0t non-noise enemy blocks clearance
+                                           (lambda (ee _d2)
+                                             (not (hash-ref ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f)))))
+                (for/or ([ae-i (in-range ally-n)])
+                  (define ae (vector-ref ally-v ae-i))
+                  (fl<= (dist2d (fp-entry-x ae) (fp-entry-y ae) px py) SWEEP-CLEAR-RADIUS-TILES)))))
+     (define exp-xy (macro-tactical-intent-primary-objective-xy intent))
+     (define-values (emx emy)
+       (cond
+         [(and (opponent-world-model? owm) (pair? (opponent-world-model-pads owm)))
+          (define p0 (car (opponent-world-model-pads owm)))
+          (values (to-fl (pad-belief-entry-x p0) SC2-DEFAULT-ENEMY-BASE-X)
+                  (to-fl (pad-belief-entry-y p0) SC2-DEFAULT-ENEMY-BASE-Y))]
+         [(and (pair? exp-xy) (real? (car exp-xy)) (real? (cdr exp-xy)))
+          (values (to-fl (car exp-xy) SC2-DEFAULT-ENEMY-BASE-X)
+                  (to-fl (cdr exp-xy) SC2-DEFAULT-ENEMY-BASE-Y))]
+         [else (values SC2-DEFAULT-ENEMY-BASE-X SC2-DEFAULT-ENEMY-BASE-Y)]))
+     (void base-pts)
+     (define main-cleared? (pad-cleared-now? emx emy))
+     (define active?
+       (cond
+         [(opponent-world-model? owm)
+          (define unc-pads?
+            (for/or ([p (in-list (opponent-world-model-pads owm))])
+              (and (eq? (pad-belief-entry-state p) 'confirmed-base)
+                   (not (pad-cleared-now? (to-fl (pad-belief-entry-x p) emx)
+                                          (to-fl (pad-belief-entry-y p) emy))))))
+          (define unc-gnd-bldgs?
+            (for/or ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+              (define bt (tracked-enemy-bldg-canon-type rec))
+              (define raw-bt (tracked-enemy-bldg-type rec))
+              (and (not (hash-has-key? AIR-FLYING-BLDG-SYMS bt))
+                   (not (hash-has-key? AIR-FLYING-BLDG-SYMS raw-bt))
+                   (not (hash-ref ENDGAME-NOISE-SYMS bt #f))
+                   (not (pad-cleared-now? (tracked-enemy-bldg-x rec) (tracked-enemy-bldg-y rec))))))
+          (and (not unc-pads?)
+               (not unc-gnd-bldgs?)
+               (or main-cleared? (opponent-world-model-pads-initialized? owm)))]
+         [(opponent-world-summary? owm)
+          (or main-cleared? (= (opponent-world-summary-confirmed-bases owm) 0))]
+         [else
+          (or main-cleared?
+              (for/and ([i (in-range enemy-n)])
+                (define ee (vector-ref enemy-v i))
+                (or (fp-entry-air? ee)
+                    (entry-is-flying-enemy-bldg? ee)
+                    (hash-has-key? AIR-FLYING-BLDG-SYMS (fp-entry-sym ee))
+                    (hash-ref ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f))))]))
+     (when active?
+       (hash-remove! v-ht 'enemy-static-aa-det-confirmed?))
+     active?]))
+
 (define (fp-all-enemy-townhall-entries fp)
   (define g (frame-perception-enemy-all-grid fp))
   (define vec (spatial-grid-entries g))
@@ -1027,11 +1163,14 @@
 
   ;; 1. Expire visited pad marks older than 120s (2688f) so rebuilt hidden bases re-age and get re-swept
   (for ([k (in-list (hash-keys v-ht))])
-    (when (and (pair? k) (exact-integer? (car k))
+    (when (and (pair? k)
+               (or (exact-integer? (car k))
+                   (eq? (car k) 'air-corner-f))
                (> (- frame (hash-ref v-ht k -9999)) SWEEP-VISIT-TTL-FRAMES))
       (hash-remove! v-ht k)))
 
-  ;; Rotate stuck active sweep waypoint (>672f = 30s in 'commit without <=9.0t sight clearance)
+  ;; Rotate stuck active ground sweep waypoint (>672f = 30s in 'commit without <=9.0t sight clearance);
+  ;; NEVER mark an unpathable dead-air corner waypoint visited on 672f ground-stuck timeout!
   (define prev-target (hash-ref v-ht 'active-sweep-pt #f))
   (define prev-since  (hash-ref v-ht 'active-sweep-since -9999))
   (cond
@@ -1039,6 +1178,7 @@
      (when (pair? prev-target)
        (hash-set! v-ht 'active-sweep-since frame))]
     [(and (pair? prev-target)
+          (not (hash-ref v-ht 'active-sweep-is-air-corner? #f))
           (> (- frame prev-since) SWEEP-WAYPOINT-TIMEOUT-FRAMES))
      (hash-set! v-ht (pad-bucket-key (car prev-target) (cdr prev-target)) frame)
      (hash-remove! v-ht 'active-sweep-pt)
@@ -1137,7 +1277,8 @@
             '())))))
 
   ;; Derive dynamic playable bounds & 4x4 edge/corner-inclusive sweep grid (0.10, 0.37, 0.63, 0.90)
-  (define-values (min-obs-x min-obs-y max-obs-x max-obs-y)
+  (define-values (min-obs-x min-obs-y max-obs-x max-obs-y
+                  pad-min-x pad-min-y pad-max-x pad-max-y)
     (let* ([upd (lambda (px py minx miny maxx maxy)
                   (define fx (if (real? px) (to-fl px 32.0) 32.0))
                   (define fy (if (real? py) (to-fl py 32.0) 32.0))
@@ -1145,21 +1286,47 @@
                           (if (and (fl> fy 1.0) (fl< fy miny)) fy miny)
                           (if (fl> fx maxx) fx maxx)
                           (if (fl> fy maxy) fy maxy)))])
-      (define-values (mnx1 mny1 mxx1 mxy1)
+      (define-values (pmnx1 pmny1 pmxx1 pmxy1)
         (for/fold ([mnx 32.0] [mny 32.0] [mxx 0.0] [mxy 0.0])
-                  ([bp (in-list (append base-pts explicit-cands confirmed-owm-cands owm-known-bldg-cands other-owm-cands))])
+                  ([bp (in-list (append base-pts explicit-cands confirmed-owm-cands other-owm-cands))])
+          (upd (car bp) (cdr bp) mnx mny mxx mxy)))
+      (define-values (mnx1 mny1 mxx1 mxy1)
+        (for/fold ([mnx pmnx1] [mny pmny1] [mxx pmxx1] [mxy pmxy1])
+                  ([bp (in-list owm-known-bldg-cands)])
           (upd (car bp) (cdr bp) mnx mny mxx mxy)))
       (define-values (mnx2 mny2 mxx2 mxy2)
         (for/fold ([mnx mnx1] [mny mny1] [mxx mxx1] [mxy mxy1]) ([i (in-range ally-n)])
           (define ae (vector-ref ally-v i))
           (upd (fp-entry-x ae) (fp-entry-y ae) mnx mny mxx mxy)))
-      (for/fold ([mnx mnx2] [mny mny2] [mxx mxx2] [mxy mxy2]) ([i (in-range enemy-n)])
-        (define ee (vector-ref enemy-v i))
-        (upd (fp-entry-x ee) (fp-entry-y ee) mnx mny mxx mxy))))
+      (define-values (mnx3 mny3 mxx3 mxy3)
+        (for/fold ([mnx mnx2] [mny mny2] [mxx mxx2] [mxy mxy2]) ([i (in-range enemy-n)])
+          (define ee (vector-ref enemy-v i))
+          (upd (fp-entry-x ee) (fp-entry-y ee) mnx mny mxx mxy)))
+      (values mnx3 mny3 mxx3 mxy3 pmnx1 pmny1 (flmax 140.0 pmxx1) (flmax 140.0 pmxy1))))
   (define play-x0 (clamp-fl (fl- min-obs-x 16.0) 14.0 24.0)) ; physics: inferred playable X lower bound
   (define play-y0 (clamp-fl (fl- min-obs-y 16.0) 14.0 24.0)) ; physics: inferred playable Y lower bound
   (define play-x1 (flmax 148.0 (flmin 224.0 (fl+ max-obs-x 16.0)))) ; physics: inferred playable X upper bound
   (define play-y1 (flmax 148.0 (flmin 224.0 (fl+ max-obs-y 16.0)))) ; physics: inferred playable Y upper bound
+  (define border-x0 (clamp-fl (fl- pad-min-x 29.5) 3.0 10.0)) ; physics: static expansion-pad outer dead-air X min border
+  (define border-y0 (clamp-fl (fl- pad-min-y 29.5) 3.0 10.0)) ; physics: static expansion-pad outer dead-air Y min border
+  (define border-x1 (clamp-fl (fl+ pad-max-x 29.5) 148.0 232.0)) ; physics: static expansion-pad outer dead-air X max border
+  (define border-y1 (clamp-fl (fl+ pad-max-y 29.5) 148.0 232.0)) ; physics: static expansion-pad outer dead-air Y max border
+  (define air-corner-ring-pts
+    (compute-air-corner-sweep-ring border-x0 border-y0 border-x1 border-y1))
+  (hash-set! v-ht 'air-corner-ring-pts air-corner-ring-pts)
+  ;; Mark dead-air corner waypoints visited ONLY when a flying ally arrives within <=7.5t (ensuring >=10t sight covers true corner)!
+  (for ([cp (in-list air-corner-ring-pts)])
+    (define cpx (car cp))
+    (define cpy (cdr cp))
+    (when (and (not (fp-grid-ormap-within enemy-g cpx cpy 14.0 ; physics: 14.0t non-noise enemy blocks air-corner clearance
+                                          (lambda (ee _d2)
+                                            (not (hash-ref ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f)))))
+               (for/or ([ae-i (in-range ally-n)])
+                 (define ae (vector-ref ally-v ae-i))
+                 (and (fp-entry-air? ae)
+                      (fl<= (dist2d (fp-entry-x ae) (fp-entry-y ae) cpx cpy)
+                            7.5)))) ; physics: <=7.5t flyer arrival guarantees 10.0t sight covers outer corner pocket
+      (hash-set! v-ht (cons 'air-corner-f (pad-bucket-key cpx cpy)) frame)))
   (define fallback-grid-cands
     (for*/list ([fx (in-list '(0.10 0.37 0.63 0.90))] ; physics: 4x4 edge/corner-inclusive X sweep quantiles
                 [fy (in-list '(0.10 0.37 0.63 0.90))]) ; physics: 4x4 edge/corner-inclusive Y sweep quantiles
@@ -1433,6 +1600,7 @@
             (car explicit-cands)
             (cons SC2-DEFAULT-ENEMY-BASE-X SC2-DEFAULT-ENEMY-BASE-Y))))
 
+  (hash-set! v-ht 'active-sweep-is-air-corner? #f)
   (when (and best-is-sweep?
              (or (not (pair? prev-target))
                  (fl> (dist2d (car chosen) (cdr chosen) (car prev-target) (cdr prev-target)) 4.0))) ; physics: 4.0t new waypoint reset
@@ -1896,12 +2064,36 @@
                      #:when (and (not (recon-only-entry? ee)) (eq? (fp-entry-sym ee) 'reaper)))
             (fp-entry-tag ee))
           <))
+  (define air-corner-sweep-active?
+    (endgame-air-corner-sweep-active? reg fp intent owm base-pts frame))
+  (define static-aa-det-confirmed?
+    (and (not air-corner-sweep-active?)
+         (enemy-static-aa-detection-confirmed? reg fp owm)))
   (define extra-recon-set (make-hasheqv))
-  (for ([t (in-list (if (> (length obs-tags-sorted) keep-det-cnt) (drop obs-tags-sorted keep-det-cnt) '()))])
-    (hash-set! extra-recon-set t #t))
-  (for ([t (in-list (if (> (length ovsr-tags-sorted) keep-det-cnt) (drop ovsr-tags-sorted keep-det-cnt) '()))])
-    (hash-set! extra-recon-set t #t))
-  (when (and (not skirmish-mode?) (not home-breach?)
+  ;; Keep Observer #2+ / Overseer #2+ out of enemy-main recon-scout suicide loops once static AA/detection is confirmed
+  (when (or air-corner-sweep-active? (not static-aa-det-confirmed?))
+    (for ([t (in-list (if (> (length obs-tags-sorted) keep-det-cnt) (drop obs-tags-sorted keep-det-cnt) '()))])
+      (hash-set! extra-recon-set t #t))
+    (for ([t (in-list (if (> (length ovsr-tags-sorted) keep-det-cnt) (drop ovsr-tags-sorted keep-det-cnt) '()))])
+      (hash-set! extra-recon-set t #t)))
+  ;; During endgame 12-point dead-air corner sweep, ensure >=1 flying scout (Overlord or idle Overseer/Observer) enters recon-scout
+  (when (and air-corner-sweep-active? (not home-breach?))
+    (define has-flying-recon?
+      (or (> (hash-count extra-recon-set) 0)
+          (for/or ([ee (in-list eligible-entries)])
+            (and (recon-only-entry? ee) (fp-entry-air? ee)))))
+    (unless has-flying-recon?
+      (define ovl-cand
+        (for/or ([ee (in-list eligible-entries)])
+          (and (eq? (fp-entry-sym ee) 'overlord) (fp-entry-tag ee))))
+      (define det-cand
+        (and (not ovl-cand)
+             (null? (frame-perception-enemy-cloaked-or-burrowed fp))
+             (or (and (pair? ovsr-tags-sorted) (car ovsr-tags-sorted))
+                 (and (pair? obs-tags-sorted) (car obs-tags-sorted)))))
+      (when (or ovl-cand det-cand)
+        (hash-set! extra-recon-set (or ovl-cand det-cand) #t))))
+  (when (and (not skirmish-mode?) (not home-breach?) (not air-corner-sweep-active?)
              (< frame 4032) ; pro-data: pre-3:00 (4032f) opening lone Reaper #1 recon sweep
              (not has-non-harass-core?)
              (= (length reaper-tags-sorted) 1))
@@ -1932,7 +2124,7 @@
       ;; Leased workers strictly stay in 'home-defense
       [(hash-has-key? leased-set tag)
        (assign-tag! reg tag 'home-defense frame)]
-      ;; Hallucinations, Changelings, Observer/Overseer #2+, and pre-3:00 lone Reaper #1 -> 'recon-scout (CG 9)
+      ;; Hallucinations, Changelings, Observer/Overseer #2+, and Reaper #1 -> 'recon-scout (CG 9)
       [(or (recon-only-entry? ee)
            (hash-has-key? extra-recon-set tag))
        (assign-tag! reg tag 'recon-scout frame)]
@@ -2398,22 +2590,67 @@
                [py (fl/ dx d)])
           (cons (clamp-fl (fl- global-enemy-main-x (fl* 28.0 px)) 16.0 184.0) ; physics: 28.0t opposite lateral 4th pad fallback
                 (clamp-fl (fl- global-enemy-main-y (fl* 28.0 py)) 16.0 184.0)))))
+  (define air-corner-ring-pts
+    (or (hash-ref v-sweep-ht 'air-corner-ring-pts #f)
+        (compute-air-corner-sweep-ring 4.0 4.0 196.0 196.0)))
+  (define (air-corner-visited? cp)
+    (define lf (hash-ref v-sweep-ht (cons 'air-corner-f (pad-bucket-key (car cp) (cdr cp))) -9999))
+    (and (>= lf 0) (<= (- frame lf) SWEEP-VISIT-TTL-FRAMES)))
+  (define recon-flyer-ents
+    (filter fp-entry-air? (entries-for 'recon-scout)))
+  (define recon-air-corner-mode?
+    (and air-corner-sweep-active? (pair? recon-flyer-ents)))
   (define recon-ring-pts
-    (list (cons global-enemy-main-x global-enemy-main-y)
-          nav-enemy-nat-xy
-          nav-enemy-third-xy
-          nav-enemy-fourth-xy))
-  (for ([rp (in-list recon-ring-pts)])
-    (when (for/or ([ee (in-list eligible-entries)])
-            (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) (car rp) (cdr rp)) 9.0)) ; physics: 9.0t pad vision arrival
-      (hash-set! v-sweep-ht (cons 'recon-pad-f (pad-bucket-key (car rp) (cdr rp))) frame)))
+    (cond
+      [recon-air-corner-mode?
+       air-corner-ring-pts]
+      [static-aa-det-confirmed?
+       (list nav-enemy-nat-xy nav-enemy-third-xy nav-enemy-fourth-xy)]
+      [else
+       (list (cons global-enemy-main-x global-enemy-main-y)
+             nav-enemy-nat-xy
+             nav-enemy-third-xy
+             nav-enemy-fourth-xy)]))
+  (unless recon-air-corner-mode?
+    (for ([rp (in-list recon-ring-pts)])
+      (when (for/or ([ee (in-list eligible-entries)])
+              (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) (car rp) (cdr rp)) 9.0)) ; physics: 9.0t pad vision arrival
+        (hash-set! v-sweep-ht (cons 'recon-pad-f (pad-bucket-key (car rp) (cdr rp))) frame))))
   (define recon-target-xy
-    (or (for/or ([rp (in-list recon-ring-pts)])
-          (define lf (hash-ref v-sweep-ht (cons 'recon-pad-f (pad-bucket-key (car rp) (cdr rp))) -9999))
-          (and (> (- frame lf) 1008) rp)) ; pro-data: >45.0s (1008f) stale enemy expansion ring pad
-        (argmin (lambda (rp)
-                  (hash-ref v-sweep-ht (cons 'recon-pad-f (pad-bucket-key (car rp) (cdr rp))) -9999))
-                recon-ring-pts)))
+    (if recon-air-corner-mode?
+        (let* ([prev-rc (hash-ref v-sweep-ht 'active-recon-air-corner #f)]
+               [prev-hc0 (hash-ref v-sweep-ht 'active-hunter-air-corner #f)]
+               [unvis0 (filter (lambda (cp) (not (air-corner-visited? cp))) air-corner-ring-pts)]
+               [unvis-sep (if (pair? prev-hc0)
+                              (filter (lambda (cp) (fl> (dist2d (car cp) (cdr cp) (car prev-hc0) (cdr prev-hc0)) 6.0)) unvis0) ; physics: >6.0t away from active armed air-hunter waypoint
+                              unvis0)]
+               [unvis (if (pair? unvis-sep) unvis-sep unvis0)]
+               [rcx (fp-entry-x (car recon-flyer-ents))]
+               [rcy (fp-entry-y (car recon-flyer-ents))]
+               [picked
+                (cond
+                  [(and (pair? prev-rc)
+                        (not (air-corner-visited? prev-rc))
+                        (member prev-rc air-corner-ring-pts)
+                        (or (not (pair? prev-hc0))
+                            (fl> (dist2d (car prev-rc) (cdr prev-rc) (car prev-hc0) (cdr prev-hc0)) 6.0))) ; physics: yield shared corner to armed air-hunter
+                   prev-rc]
+                  [(pair? unvis)
+                   (argmin (lambda (cp) (dist2d rcx rcy (car cp) (cdr cp))) unvis)]
+                  [else
+                   (argmin (lambda (cp)
+                             (hash-ref v-sweep-ht (cons 'air-corner-f (pad-bucket-key (car cp) (cdr cp))) -9999))
+                           air-corner-ring-pts)])])
+          (hash-set! v-sweep-ht 'active-recon-air-corner picked)
+          picked)
+        (begin
+          (hash-remove! v-sweep-ht 'active-recon-air-corner)
+          (or (for/or ([rp (in-list recon-ring-pts)])
+                (define lf (hash-ref v-sweep-ht (cons 'recon-pad-f (pad-bucket-key (car rp) (cdr rp))) -9999))
+                (and (> (- frame lf) 1008) rp)) ; pro-data: >45.0s (1008f) stale enemy expansion ring pad
+              (argmin (lambda (rp)
+                        (hash-ref v-sweep-ht (cons 'recon-pad-f (pad-bucket-key (car rp) (cdr rp))) -9999))
+                      recon-ring-pts)))))
   ;; Choke-door HOLD_POSITION guard on narrow (1.0..2.2t) Protoss/Zerg wall gap when main-army is not pushing out
   (define main-pushing-out-now?
     (let ([msq (hash-ref (squad-registry-squads reg) 'main-army)])
@@ -2658,6 +2895,61 @@
               (for ([ee (in-list chosen)])
                 (assign-tag! reg (fp-entry-tag ee) target-prong frame))))))))
 
+  ;; 4c. Endgame 12-Point Dead-Air Corner Sweep Routing (EXCLUSIVELY flying hunters; ground units stay on pathable pads)
+  (define-values (air-hunter-prong-target-xy pure-flyer-main-air-target-xy)
+    (cond
+      [(not (and air-corner-sweep-active? (not home-breach?)))
+       (hash-remove! v-sweep-ht 'active-hunter-air-corner)
+       (values #f #f)]
+      [else
+       (define air-hunter-ents
+         (filter (lambda (ee)
+                   (and (fp-entry-air? ee)
+                        (hash-has-key? AIR-CORNER-HUNTER-SYMS (fp-entry-sym ee))))
+                 non-recon-eligible))
+       (define eg0 (frame-perception-enemy-all-grid fp))
+       (define ev0 (spatial-grid-entries eg0))
+       (define vis-fly-bldg-xy
+         (for/or ([i (in-range (spatial-grid-count eg0))])
+           (define ee (vector-ref ev0 i))
+           (and (or (entry-is-flying-enemy-bldg? ee)
+                    (hash-has-key? AIR-FLYING-BLDG-SYMS (fp-entry-sym ee)))
+                (cons (fp-entry-x ee) (fp-entry-y ee)))))
+       (cond
+         [(or (null? air-hunter-ents)
+              (and (not vis-fly-bldg-xy)
+                   (enemy-grid-has-real-combat-or-buildings? fp)))
+          (values #f #f)]
+         [else
+          (define hcx (fp-entry-x (car air-hunter-ents)))
+          (define hcy (fp-entry-y (car air-hunter-ents)))
+          (define unvis-all (filter (lambda (cp) (not (air-corner-visited? cp))) air-corner-ring-pts))
+          (define unvis-distinct
+            (filter (lambda (cp) (fl> (dist2d (car cp) (cdr cp) (car recon-target-xy) (cdr recon-target-xy)) 6.0))
+                    unvis-all))
+          (define cand-pool (if (pair? unvis-distinct) unvis-distinct (if (pair? unvis-all) unvis-all air-corner-ring-pts)))
+          (define prev-hc (hash-ref v-sweep-ht 'active-hunter-air-corner #f))
+          (define h-tgt
+            (or vis-fly-bldg-xy
+                (and (pair? prev-hc) (not (air-corner-visited? prev-hc)) (member prev-hc air-corner-ring-pts) prev-hc)
+                (argmin (lambda (cp) (dist2d hcx hcy (car cp) (cdr cp))) cand-pool)))
+          (hash-set! v-sweep-ht 'active-hunter-air-corner h-tgt)
+          (define has-gnd-combat?
+            (for/or ([ee (in-list non-recon-eligible)])
+              (and (not (fp-entry-air? ee))
+                   (not (hash-ref DETECTOR-OR-SUPPORT-SYMS (fp-entry-sym ee) #f)))))
+          (if has-gnd-combat?
+              (begin
+                (for ([ee (in-list (entries-for 'harass-prong-a))])
+                  (unless (fp-entry-air? ee)
+                    (assign-tag! reg (fp-entry-tag ee) 'main-army frame)))
+                (for ([ee (in-list air-hunter-ents)])
+                  (assign-tag! reg (fp-entry-tag ee) 'harass-prong-a frame))
+                (values h-tgt #f))
+              (begin
+                (hash-set! v-sweep-ht 'active-sweep-is-air-corner? #t)
+                (values #f h-tgt)))])]))
+
   (define views-rev '())
   (for ([sid (in-list REGISTRY-SQUAD-IDS)])
     (define sq (hash-ref (squad-registry-squads reg) sid))
@@ -2744,6 +3036,8 @@
             (if convoy-ready?
                 (cons mx my)
                 stage-anchor)]
+           [(and (eq? sid 'harass-prong-a) air-hunter-prong-target-xy)
+            air-hunter-prong-target-xy]
            [(and (eq? sid 'harass-prong-b) outer-exp-2)
             outer-exp-2]
            [(and is-harass-prong? outer-exp-1)
@@ -2761,11 +3055,13 @@
                  (pair? squad-home-enemies))
             (cons (rec-x (car squad-home-enemies) (car stage-anchor))
                   (rec-y (car squad-home-enemies) (cdr stage-anchor)))]
+           [(and (eq? sid 'main-army) pure-flyer-main-air-target-xy)
+            pure-flyer-main-air-target-xy]
            [else obj-xy]))
 
        (define bldg-hunt-mode?
          (and (not (enemy-grid-has-real-combat-or-buildings? fp))
-              (fl>= sup 24.0))) ; pro-data: >=24 supply endgame building hunt ignores lone fleeing workers
+              (fl>= (flmax sup total-combat-sup) 24.0))) ; pro-data: >=24 total army supply endgame building hunt ignores lone workers
        (define skip-worker-distraction?
          (or bldg-hunt-mode?
              (and squad-home-raider-26?
@@ -3521,11 +3817,17 @@
               (< sup-used-int 185) ; pro-data: <185 supply regroups bleeding army instead of drip-feeding
               (fl< sim-trade-ratio ATTRITION-BREAKER-RELEASE-RATIO)))
 
+       (define air-corner-hunter-commit?
+         (and (or (and (eq? sid 'harass-prong-a) air-hunter-prong-target-xy)
+                  (and (eq? sid 'main-army) pure-flyer-main-air-target-xy))
+              (not harass-threat-outranges-or-outguns?)
+              (for/and ([ee (in-list ents)]) (fp-entry-air? ee))))
+
        (define eff-rec
          (cond
            [(and is-harass-prong? harass-threat-outranges-or-outguns?)
             'retreat]
-           [energized-oracle-harass?
+           [(or energized-oracle-harass? air-corner-hunter-commit?)
             'commit]
            [pure-weaponless-caster-squad?
             (if caster-retreat-latched? 'retreat 'standoff)]
@@ -3557,6 +3859,7 @@
        (define decisive-cortex-drive?
          (or decisive-believed-lead?
              cohesive-midgame-timing?
+             air-corner-hunter-commit?
              (and enemy-ths-cleared?
                   (or (fl>= g-swp 0.35) (fl>= sup 16.0))) ; governor-param: cleared-TH endgame mop-up sweep drive
              (and (fl>= sup 44.0) (fl> g-push g-hold))  ; governor-param: >=44 sup positive neural push drive
@@ -3792,6 +4095,7 @@
                   (and obj-in-own-terr? (not outer-siege-regroup?))
                   skirmish-mode?
                   (eq? posture 'cheese-commit)
+                  air-corner-hunter-commit?
                   enemy-ths-cleared?
                   decisive-believed-lead?
                   (>= sup-used-int 170) ; pro-data: >=170 total supply maxout expedition

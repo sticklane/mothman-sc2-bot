@@ -5215,11 +5215,19 @@
                     #:ready-bldgs rdy-obs-cd #:open-slots (hasheq 'robotics-facility 2)
                     #:units (hasheq 'probe 52 'stalker 14 'observer 0) #:produced-units (hasheq 'observer 2)
                     #:researched-upgrades '(warp-gate-research) #:perception fp-obs-cd #:owm owm-cloak)))
+  (define out-obs-1300
+    (step-macro-engine! st-obs-cd
+     (mk-step-input #:frame 11300 #:race 'Protoss #:enemy-race 'Protoss #:minerals 950 #:gas 350
+                    #:supply-used 90 #:supply-cap 130 #:mineral-harvesters 40 #:gas-harvesters 12
+                    #:ready-bldgs rdy-obs-cd #:open-slots (hasheq 'robotics-facility 2)
+                    #:units (hasheq 'probe 52 'stalker 14 'observer 0) #:produced-units (hasheq 'observer 2)
+                    #:researched-upgrades '(warp-gate-research) #:perception fp-obs-cd #:owm owm-cloak)))
   (check-true (and (<= (+ 1 (orders-count-for-sym (macro-step-output-orders out-wp) 'warp-prism)) 2)
                    (= (orders-count-for-sym (macro-step-output-orders out-wp) 'observer) 0)
                    (not (orders-have-sym? (macro-step-output-orders out-obs-200) 'observer))
-                   (orders-have-sym? (macro-step-output-orders out-obs-700) 'observer))
-              "w34-d4..d5: Warp Prisms cap at <=2, non-cloak Observers cap at <=2, and 2+ Observer deaths hold 448f backoff"))
+                   (not (orders-have-sym? (macro-step-output-orders out-obs-700) 'observer))
+                   (orders-have-sym? (macro-step-output-orders out-obs-1300) 'observer))
+              "w34-d4..d5: Warp Prisms cap at <=2, non-cloak Observers cap at <=2, and 2+ Observer deaths hold 1008f backoff"))
 
 (let ()
   ;; (w35-a..b) >450G idle Robo 275M Immortal headroom ahead of Step 4/5 infra + unscouted PvP B*=3 gate
@@ -5320,6 +5328,241 @@
                    (macro-order? gw-ord)
                    (eq? (macro-order-placement-directive gw-ord) 'proxy))
               "w35-c: #:placement 'proxy Gateway defers until proxy Pylon completes and places at proxy, never 78t back in Main"))
+
+;; (w36-a) #5180759 200/200 Zerg vs FactoryFlying morphs Drones to Spore/Spine (preserving last 4 Hydras), then trains Corruptor/Muta at 196/200!
+(let ()
+  (define fp-fly
+    (build-frame-perception 18000
+     (list (mk-fp-unit 1 'drone 32.0 32.0) (mk-fp-unit 2 'hydralisk 50.0 50.0))
+     (list (mk-fp-unit 10 'hive 32.0 32.0) (mk-fp-unit 11 'spawning-pool 35.0 32.0) (mk-fp-unit 12 'spire 35.0 35.0)
+           (mk-fp-unit 13 'hatchery 52.0 32.0) (mk-fp-unit 14 'hatchery 72.0 32.0))
+     (list (mk-fp-unit 900 'factory-flying 140.0 140.0 #:flying? #t))
+     (list (hash-set (mk-fp-unit 501 'mineral-field 28.0 32.0) 'mineral-contents 1500)
+           (hash-set (mk-fp-unit 502 'mineral-field 48.0 32.0) 'mineral-contents 1500)
+           (hash-set (mk-fp-unit 503 'mineral-field 68.0 32.0) 'mineral-contents 1500))
+     #:race 'Zerg #:minerals 750 #:vespene 450 #:supply-used 200 #:supply-cap 200))
+  (define owm-fly
+    (mk-owm-summary #:frame 18000 #:enemy-race 'Terran #:confirmed-bases 0
+                    #:believed-army-sup 0 #:believed-army-val 0 #:imminent-sup 0
+                    #:known-bldgs (hasheq 'factory-flying 1)))
+  (define st-al (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-al #t)
+  (define rdy-z-max
+    (hasheq 'hatchery 3 'hive 1 'spawning-pool 1 'roach-warren 1 'hydralisk-den 1
+            'lurker-den 1 'spire 1 'infestation-pit 1 'extractor 8))
+  (define out-al-200
+    (step-macro-engine! st-al
+     (mk-step-input #:frame 18000 #:race 'Zerg #:enemy-race 'Terran #:minerals 750 #:gas 450
+                    #:supply-used 200 #:supply-cap 200 #:larva-count 4
+                    #:mineral-harvesters 52 #:gas-harvesters 16 #:ready-bldgs rdy-z-max
+                    #:units (hasheq 'drone 68 'queen 5 'roach 30 'hydralisk 4 'lurker 8)
+                    #:researched-upgrades '(metabolic-boost glial-reconstitution grooved-spines muscular-augments)
+                    #:perception fp-fly #:owm owm-fly)))
+  (define out-al-196
+    (step-macro-engine! st-al
+     (mk-step-input #:frame 18016 #:race 'Zerg #:enemy-race 'Terran #:minerals 450 #:gas 450
+                    #:supply-used 196 #:supply-cap 200 #:larva-count 4
+                    #:mineral-harvesters 48 #:gas-harvesters 16 #:ready-bldgs rdy-z-max
+                    #:units (hasheq 'drone 64 'queen 5 'roach 30 'hydralisk 4 'lurker 8)
+                    #:researched-upgrades '(metabolic-boost glial-reconstitution grooved-spines muscular-augments)
+                    #:perception fp-fly #:owm owm-fly)))
+  (define ords-200 (macro-step-output-orders out-al-200))
+  (define ords-196 (macro-step-output-orders out-al-196))
+  (check-true (and (>= (+ (orders-count-for-sym ords-200 'spore-crawler)
+                          (orders-count-for-sym ords-200 'spine-crawler))
+                       2)
+                   (not (orders-have-sym? ords-200 'lurker))
+                   (or (orders-have-sym? ords-196 'corruptor) (orders-have-sym? ords-196 'mutalisk))
+                   (not (orders-have-sym? ords-196 'drone))
+                   (not (orders-have-sym? ords-196 'roach))
+                   (not (orders-have-sym? ords-196 'lurker)))
+              "w36-a: 200/200 Zerg vs FactoryFlying morphs >=2 Drones to Spore/Spine, preserves last 4 Hydras, and trains Corruptor/Muta at 196/200"))
+
+;; (w36-b) ZvZ open-Evo +1 + Glial/Hooks fire at 40w without 325..375G deadlock while Hydra/Lurker Den holds until >=44w
+(let ()
+  (define owm-zvz
+    (mk-owm-summary #:frame 7600 #:enemy-race 'Zerg #:confirmed-bases 3
+                    #:believed-army-sup 22 #:believed-army-val 1150 #:imminent-sup 14
+                    #:known-units (hasheq 'roach 8 'zergling 14)))
+  (define st-zvz1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-zvz1 #t)
+  (define out-zvz1
+    (step-macro-engine! st-zvz1
+     (mk-step-input #:frame 7600 #:race 'Zerg #:enemy-race 'Zerg #:minerals 660 #:gas 260
+                    #:supply-used 76 #:supply-cap 102 #:larva-count 3
+                    #:mineral-harvesters 31 #:gas-harvesters 9
+                    #:ready-bldgs (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'roach-warren 1
+                                          'baneling-nest 1 'evolution-chamber 1 'extractor 3)
+                    #:units (hasheq 'drone 40 'queen 3 'roach 8 'baneling 6 'zergling 8)
+                    #:produced-units (hasheq 'baneling 6 'roach 8)
+                    #:researched-upgrades '(metabolic-boost)
+                    #:owm owm-zvz)))
+  (define st-zvz2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-zvz2 #t)
+  (define out-zvz2
+    (step-macro-engine! st-zvz2
+     (mk-step-input #:frame 8400 #:race 'Zerg #:enemy-race 'Zerg #:minerals 420 #:gas 165
+                    #:supply-used 80 #:supply-cap 106 #:larva-count 2
+                    #:mineral-harvesters 31 #:gas-harvesters 9
+                    #:ready-bldgs (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'roach-warren 1
+                                          'baneling-nest 1 'evolution-chamber 1 'extractor 3)
+                    #:units (hasheq 'drone 40 'queen 3 'roach 8 'baneling 6 'zergling 8)
+                    #:produced-units (hasheq 'baneling 6 'roach 8)
+                    #:researched-upgrades '(metabolic-boost glial-reconstitution)
+                    #:pending-upgrades '(zerg-missile-weapons-1)
+                    #:owm owm-zvz)))
+  (define ords-z1 (macro-step-output-orders out-zvz1))
+  (define ords-z2 (macro-step-output-orders out-zvz2))
+  (check-true (and (or (orders-have-sym? ords-z1 'zerg-missile-weapons-1)
+                       (orders-have-sym? ords-z1 'zerg-ground-armor-1))
+                   (or (orders-have-sym? ords-z1 'glial-reconstitution)
+                       (orders-have-sym? ords-z1 'centrifical-hooks))
+                   (orders-have-sym? ords-z2 'centrifical-hooks)
+                   (not (orders-have-sym? ords-z1 'hydralisk-den))
+                   (not (orders-have-sym? ords-z1 'lurker-den)))
+              "w36-b: ZvZ at 40w fires open-Evo +1 + Glial/Hooks without 325..375G deadlock and holds Hydra/Lurker Den until >=44w"))
+
+;; (w36-c) 2-base 48w Terran under defend-rush researches Armory/EBay upgrades and rebuilds sniped Engineering Bay
+(let ()
+  (define fp-t-2b
+    (build-frame-perception 9800
+     (append (list (mk-fp-unit 1 'scv 32.0 32.0)
+                   (mk-fp-unit 30 'siege-tank 49.0 32.0)
+                   (mk-fp-unit 31 'siege-tank 49.5 32.0))
+             (for/list ([m (in-range 12)])
+               (mk-fp-unit (+ 2 m) 'marine (+ 50.0 (* 0.2 m)) 32.0)))
+     (list (mk-fp-unit 10 'orbital-command 32.0 32.0) (mk-fp-unit 11 'orbital-command 52.0 32.0)
+           (mk-fp-unit 12 'bunker 56.0 32.0) (mk-fp-unit 13 'barracks 42.0 33.0)
+           (hash-set (mk-fp-unit 14 'refinery 29.0 32.0) 'vespene-contents 1400)
+           (hash-set (mk-fp-unit 15 'refinery 55.0 32.0) 'vespene-contents 1400)
+           (hash-set (mk-fp-unit 16 'refinery 29.0 35.0) 'vespene-contents 1400)
+           (hash-set (mk-fp-unit 17 'refinery 55.0 35.0) 'vespene-contents 1400))
+     (for/list ([i (in-range 12)])
+       (mk-fp-unit (+ 900 i) 'roach (+ 68.0 (* 0.3 i)) 32.0 #:hp 145.0 #:max-hp 145.0))
+     (list (hash-set (mk-fp-unit 601 'mineral-field 28.0 32.0) 'mineral-contents 1500)
+           (hash-set (mk-fp-unit 602 'mineral-field 48.0 32.0) 'mineral-contents 1500))
+     #:race 'Terran #:minerals 460 #:vespene 280 #:supply-used 106 #:supply-cap 134))
+  (define owm-t-2b
+    (mk-owm-summary #:frame 9800 #:enemy-race 'Zerg #:confirmed-bases 3
+                    #:believed-army-sup 42 #:believed-army-val 2100 #:imminent-sup 30
+                    #:known-units (hasheq 'roach 16 'ravager 3)))
+  (define st-t1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-t1 #t)
+  (define out-t-upg
+    (step-macro-engine! st-t1
+     (mk-step-input #:frame 9800 #:race 'Terran #:enemy-race 'Zerg #:minerals 460 #:gas 280
+                    #:supply-used 106 #:supply-cap 134 #:mineral-harvesters 36 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 10 'refinery 4 'bunker 1
+                                          'barracks 4 'barracks-techlab 1 'barracks-reactor 3
+                                          'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                          'engineering-bay 1 'armory 1)
+                    #:units (hasheq 'scv 48 'marine 18 'marauder 4 'siege-tank 3 'medivac 2)
+                    #:researched-upgrades '(stimpack combat-shield concussive-shells terran-infantry-weapons-1)
+                    #:perception fp-t-2b #:owm owm-t-2b)))
+  (define st-t2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-t2 #t)
+  (define out-t-ebay
+    (step-macro-engine! st-t2
+     (mk-step-input #:frame 9800 #:race 'Terran #:enemy-race 'Zerg #:minerals 620 #:gas 180
+                    #:supply-used 106 #:supply-cap 134 #:mineral-harvesters 36 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 10 'refinery 4 'bunker 1
+                                          'barracks 4 'barracks-techlab 1 'barracks-reactor 3
+                                          'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1 'armory 1)
+                    #:units (hasheq 'scv 48 'marine 18 'marauder 4 'siege-tank 3 'medivac 2)
+                    #:researched-upgrades '(stimpack combat-shield concussive-shells)
+                    #:perception fp-t-2b #:owm owm-t-2b)))
+  (define ords-tu (macro-step-output-orders out-t-upg))
+  (check-true (and (eq? (macro-step-output-posture out-t-upg) 'defend-rush)
+                   (or (orders-have-sym? ords-tu 'terran-infantry-weapons-2)
+                       (orders-have-sym? ords-tu 'terran-infantry-armor-1)
+                       (orders-have-sym? ords-tu 'terran-vehicle-weapons-1))
+                   (orders-have-sym? (macro-step-output-orders out-t-ebay) 'engineering-bay))
+              "w36-c: 2-base 48w Terran under defend-rush researches Armory/EBay upgrades and rebuilds missing Engineering Bay"))
+
+;; (w36-d) ZvT 8 Medivacs + Bio-Tank avoids Muta/Corruptor pivot + Overseer 1008f multi-death backoff + PvP pure-ground/HT gates
+(let ()
+  (define owm-zvt-bt
+    (mk-owm-summary #:frame 13200 #:enemy-race 'Terran #:confirmed-bases 3 #:req-aa? #t
+                    #:believed-army-sup 68 #:believed-army-val 4200 #:imminent-sup 42
+                    #:known-bldgs (hasheq 'barracks 5 'factory 2 'starport 2)
+                    #:known-units (hasheq 'marine 18 'marauder 6 'siege-tank-sieged 5 'medivac 8)))
+  (define st-bt (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-bt #t)
+  (define out-bt
+    (step-macro-engine! st-bt
+     (mk-step-input #:frame 13200 #:race 'Zerg #:enemy-race 'Terran #:minerals 650 #:gas 420
+                    #:supply-used 132 #:supply-cap 170 #:larva-count 5
+                    #:mineral-harvesters 48 #:gas-harvesters 16
+                    #:ready-bldgs (hasheq 'hatchery 3 'hive 1 'spawning-pool 1 'roach-warren 1
+                                          'baneling-nest 1 'hydralisk-den 1 'lurker-den 1 'spire 1
+                                          'infestation-pit 1 'evolution-chamber 2 'extractor 8)
+                    #:units (hasheq 'drone 64 'queen 5 'zergling 20 'baneling 8 'hydralisk 8 'lurker 2 'overseer 2)
+                    #:researched-upgrades '(metabolic-boost centrifical-hooks grooved-spines muscular-augments
+                                            zerg-melee-weapons-1 zerg-melee-weapons-2 zerg-ground-armor-1 zerg-ground-armor-2)
+                    #:owm owm-zvt-bt)))
+  (define ords-bt (macro-step-output-orders out-bt))
+  (define mix-bt (macro-step-output-comp-mix out-bt))
+  (check-true (and (< (+ (hash-ref mix-bt 'mutalisk 0.0) (hash-ref mix-bt 'corruptor 0.0)) 0.15)
+                   (not (orders-have-sym? ords-bt 'mutalisk))
+                   (not (orders-have-sym? ords-bt 'corruptor))
+                   (or (orders-have-sym? ords-bt 'lurker)
+                       (orders-have-sym? ords-bt 'viper)
+                       (orders-have-sym? ords-bt 'seismic-spines)))
+              "w36-d1: ZvT vs 8 Medivacs + Bio/5 Tanks avoids Muta/Corruptor pivot and prioritizes Lurker/Viper/Seismic Spines"))
+
+(let ()
+  ;; Overseer 1008f multi-death backoff + PvP pure-ground Stargate/2nd-T3/solo-HT/Glaives gates
+  (define st-ovs (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-ovs #t)
+  (define owm-cloak-z
+    (mk-owm-summary #:frame 10000 #:enemy-race 'Terran #:confirmed-bases 3 #:req-det? #t
+                    #:known-bldgs (hasheq 'ghost-academy 1) #:known-units (hasheq 'ghost 2)))
+  (define rdy-ovs (hasheq 'hatchery 3 'lair 1 'spawning-pool 1 'roach-warren 1 'hydralisk-den 1 'spire 1 'extractor 8))
+  (void (step-macro-engine! st-ovs
+         (mk-step-input #:frame 10000 #:race 'Zerg #:enemy-race 'Terran #:minerals 600 #:gas 350
+                        #:supply-used 96 #:supply-cap 130 #:larva-count 2 #:mineral-harvesters 42 #:gas-harvesters 12
+                        #:ready-bldgs rdy-ovs
+                        #:units (hasheq 'drone 54 'roach 16 'overlord 8 'overseer 2) #:owm owm-cloak-z)))
+  (define out-ovs-200
+    (step-macro-engine! st-ovs
+     (mk-step-input #:frame 10200 #:race 'Zerg #:enemy-race 'Terran #:minerals 600 #:gas 350
+                    #:supply-used 96 #:supply-cap 130 #:larva-count 2 #:mineral-harvesters 42 #:gas-harvesters 12
+                    #:ready-bldgs rdy-ovs
+                    #:units (hasheq 'drone 54 'roach 16 'overlord 8 'overseer 0) #:produced-units (hasheq 'overseer 2) #:owm owm-cloak-z)))
+  (define out-ovs-700
+    (step-macro-engine! st-ovs
+     (mk-step-input #:frame 10700 #:race 'Zerg #:enemy-race 'Terran #:minerals 600 #:gas 350
+                    #:supply-used 96 #:supply-cap 130 #:larva-count 2 #:mineral-harvesters 42 #:gas-harvesters 12
+                    #:ready-bldgs rdy-ovs
+                    #:units (hasheq 'drone 54 'roach 16 'overlord 8 'overseer 0) #:produced-units (hasheq 'overseer 2) #:owm owm-cloak-z)))
+  (define out-ovs-1300
+    (step-macro-engine! st-ovs
+     (mk-step-input #:frame 11300 #:race 'Zerg #:enemy-race 'Terran #:minerals 600 #:gas 350
+                    #:supply-used 96 #:supply-cap 130 #:larva-count 2 #:mineral-harvesters 42 #:gas-harvesters 12
+                    #:ready-bldgs rdy-ovs
+                    #:units (hasheq 'drone 54 'roach 16 'overlord 8 'overseer 0) #:produced-units (hasheq 'overseer 2) #:owm owm-cloak-z)))
+  (define st-pvp (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-pvp #t)
+  (define out-pvp-ht
+    (step-macro-engine! st-pvp
+     (mk-step-input #:frame 9000 #:race 'Protoss #:enemy-race 'Protoss #:minerals 520 #:gas 180
+                    #:supply-used 84 #:supply-cap 114 #:mineral-harvesters 32 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'nexus 2 'pylon 8 'assimilator 4 'warp-gate 2 'cybernetics-core 1
+                                          'robotics-facility 1 'twilight-council 1 'templar-archive 1)
+                    #:units (hasheq 'probe 44 'stalker 8 'immortal 3 'adept 3 'observer 1)
+                    #:researched-upgrades '(warp-gate-research blink charge)
+                    #:pending-upgrades '(psi-storm) #:in-progress-etas-sec (hasheq 'psi-storm 60.0)
+                    #:owm (mk-owm-summary #:frame 9000 #:enemy-race 'Protoss #:confirmed-bases 2
+                                          #:known-units (hasheq 'stalker 8 'immortal 3 'zealot 6)))))
+  (define ords-pvp (macro-step-output-orders out-pvp-ht))
+  (check-true (and (not (orders-have-sym? (macro-step-output-orders out-ovs-200) 'overseer))
+                   (not (orders-have-sym? (macro-step-output-orders out-ovs-700) 'overseer))
+                   (orders-have-sym? (macro-step-output-orders out-ovs-1300) 'overseer)
+                   (not (orders-have-sym? ords-pvp 'stargate))
+                   (not (orders-have-sym? ords-pvp 'robotics-bay))
+                   (not (orders-have-sym? ords-pvp 'resonating-glaives))
+                   (not (orders-have-sym? ords-pvp 'high-templar)))
+              "w36-d2: Overseer holds 1008f multi-death backoff, and PvP blocks pure-ground Stargate/2nd-T3/Glaives & solo pre-Storm HT"))
 
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)

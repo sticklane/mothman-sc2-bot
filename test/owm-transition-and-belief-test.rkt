@@ -9,9 +9,16 @@
 (require racket/list
          racket/math
          racket/set
+         "../builds/schema.rkt"
+         "../builds/registry.rkt"
          "../lib/opponent-world-model.rkt"
          "../lib/sc2-tech-graph.rkt"
-         "../lib/neural/owm-state-net.rkt")
+         "../lib/neural/owm-state-net.rkt"
+         "../lib/perception/frame-perception.rkt"
+         "../lib/macro/macro-types.rkt"
+         "../lib/macro/resource-ledger.rkt"
+         "../lib/macro/bo-executor.rkt"
+         "../lib/macro/worker-and-expand-governor.rkt")
 
 (define pass-count 0)
 (define fail-msgs '())
@@ -660,6 +667,137 @@
   (check-true! (>= (hash-ref branch-6reaper 'proxy-aggro 0.0) 0.65)
                (format "w32-a5: 6-Reaper timing branch posterior assigns dominant proxy-aggro (got ~a)"
                        (hash-ref branch-6reaper 'proxy-aggro 0.0))))
+
+;; -----------------------------------------------------------------------------
+;; 10. Wave 36: Deep-Fog 1-Base 2-Gas Expiry (#5180723) & Peaceful Pool-First
+;;     Latch / Emergency-Grad / 3rd-Base Recovery (#5180030)
+;; -----------------------------------------------------------------------------
+(printf "[10/10] Wave 36 deep-fog 1b-2gas expiry, peaceful Pool-first clear & 3rd-base recovery...\n")
+(let ()
+  ;; (a) #5180723: 1-base double-gas spotted early (f=4200 -> stopped-expanding?=#t),
+  ;;     then un-scouted in deep fog at f=12000 (8:55) & f=21252 (15:49) -> MUST NOT
+  ;;     lock stopped-expanding?=#t or freeze eB=1/1!
+  (define owm-723 (make-opponent-world-model 'Terran))
+  (define t-main-2gas
+    (list (hasheq 'id 4001 'type 'orbital-command 'x 160.0 'y 160.0 'build-progress 1.0)
+          (hasheq 'id 4002 'type 'refinery        'x 156.0 'y 164.0 'build-progress 1.0)
+          (hasheq 'id 4003 'type 'refinery        'x 164.0 'y 156.0 'build-progress 1.0)
+          (hasheq 'id 4004 'type 'barracks        'x 152.0 'y 154.0 'build-progress 1.0)
+          (hasheq 'id 4005 'type 'factory         'x 148.0 'y 150.0 'build-progress 1.0)))
+  (define sum-723-early
+    (step-opponent-world-model!
+     owm-723
+     (mk-obs 4200 #:our-race 'Terran #:enemy-race 'Terran
+             #:our-workers 28 #:our-bases 2 #:our-army-val-weighted 550.0
+             #:scouted-main? #t #:enemy-buildings t-main-2gas)))
+  (define sum-723-12k
+    (step-opponent-world-model!
+     owm-723
+     (mk-obs 12000 #:our-race 'Terran #:enemy-race 'Terran
+             #:our-workers 52 #:our-bases 3 #:our-army-val-weighted 2800.0
+             #:enemy-buildings '() #:enemy-units '())))
+  (define sum-723-16m
+    (step-opponent-world-model!
+     owm-723
+     (mk-obs 21252 #:our-race 'Terran #:enemy-race 'Terran
+             #:our-workers 55 #:our-bases 3 #:our-army-val-weighted 3200.0
+             #:enemy-buildings '() #:enemy-units '())))
+  (check-eq! (opponent-world-summary-stopped-expanding? sum-723-early) #t
+             "w36-a1: 1-base 2-gas at f=4200 (<=6384f) still sets stopped-expanding?=#t")
+  (check-eq! (opponent-world-summary-stopped-expanding? sum-723-12k) #f
+             "w36-a2: 1-base 2-gas at f=12000 with stale Nat/3rd pads clears stopped-expanding?=#f")
+  (check-true! (>= (owm-estimated-enemy-bases sum-723-12k) 3)
+               (format "w36-a3: f=12000 stale-fog estimated enemy bases >= 3 (got ~a)"
+                       (owm-estimated-enemy-bases sum-723-12k)))
+  (check-true! (>= (opponent-world-summary-estimated-workers sum-723-12k) 40)
+               (format "w36-a4: f=12000 stale-fog estimated workers >= 40, not 22 (got ~a)"
+                       (opponent-world-summary-estimated-workers sum-723-12k)))
+  (check-true! (>= (owm-estimated-enemy-bases sum-723-16m) 4)
+               (format "w36-a5: f=21252 (15:49) stale-fog estimated enemy bases >= 4 (got ~a)"
+                       (owm-estimated-enemy-bases sum-723-16m)))
+
+  ;; (b) #5180030: 29s Pool (f=650) + 77s Natural Hatchery (f=1725) + 0 Zerglings
+  ;;     latches on 1-base Pool at f=1048, then clears BEFORE 2:00 (f < 2688)!
+  (define owm-030 (make-opponent-world-model 'Zerg))
+  (define sum-030-pool
+    (step-opponent-world-model!
+     owm-030
+     (mk-obs 1048 #:our-race 'Protoss #:enemy-race 'Zerg
+             #:ally-units (list (hasheq 'id 11 'type 'probe 'x 158.0 'y 158.0 'hp 20))
+             #:enemy-buildings
+             (list (hasheq 'id 4101 'type 'hatchery      'x 160.0 'y 160.0 'build-progress 1.0)
+                   (hasheq 'id 4102 'type 'spawning-pool 'x 156.0 'y 158.0 'build-progress 0.39)))))
+  (define sum-030-nat
+    (step-opponent-world-model!
+     owm-030
+     (mk-obs 1800 #:our-race 'Protoss #:enemy-race 'Zerg
+             #:ally-units (list (hasheq 'id 11 'type 'probe 'x 141.0 'y 145.0 'hp 20))
+             #:enemy-buildings
+             (list (hasheq 'id 4101 'type 'hatchery      'x 160.0 'y 160.0 'build-progress 1.0)
+                   (hasheq 'id 4102 'type 'spawning-pool 'x 156.0 'y 158.0 'build-progress 1.0)
+                   (hasheq 'id 4103 'type 'hatchery      'x 140.0 'y 144.0 'build-progress 0.05)))))
+  (define sum-030-fog
+    (step-opponent-world-model!
+     owm-030
+     (mk-obs 2240 #:our-race 'Protoss #:enemy-race 'Zerg
+             #:enemy-buildings '() #:enemy-units '())))
+  (check-eq! (owm-early-pool-latched? sum-030-pool) #t
+             "w36-b1: 29s Pool on 1 base at f=1048 initially latches early-pool-latched?=#t")
+  (check-eq! (owm-early-pool-latched? sum-030-nat) #f
+             "w36-b2: spotting 77s Natural Hatchery + 0 Lings at f=1800 (<2688) clears early-pool-latched?")
+  (check-eq! (owm-early-pool-latched? sum-030-fog) #f
+             "w36-b3: peaceful Pool-first clear persists across fog at f=2240 (<2688)")
+  (check-approx! (owm-inferred-proxy-rush-floor sum-030-fog) 0.0 1e-6
+                 "w36-b4: peaceful Pool-first clears inferred-proxy-rush-floor to 0.0")
+
+  ;; (c) #5180030 BO executor + Governor: no double-branch into PvZ-ANTI-EARLY-POOL on
+  ;;     peaceful 2-base Pool-first, 'cheese-rush-defend catchup, & 3rd Nexus at 44w/500M!
+  (define cheese-pb (lookup-playbook-by-id 'pvz-32p-8gate-chargelot-prism))
+  (define st-bo (macro-engine-state #f #f #f (make-hasheq) (hasheq) 'macro-expand #f #f (hasheq) #f))
+  (define inp-bo
+    (macro-step-input
+     2240 'Protoss 'Zerg 250 50 22 31 0 0 19 3
+     (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 1)
+     (hasheq 'nexus 2 'pylon 2 'gateway 1 'cybernetics-core 1 'assimilator 1)
+     (hasheq 'probe 22) #f '() '() (hasheq) (hasheq) (hasheq) '() #f owm-030 cheese-pb
+     (hasheq 'rush-posterior 0.91)))
+  (define led-bo (make-resource-ledger inp-bo))
+  (define-values (w-bo sc-bo) (build-bo-eval-world-and-scouts st-bo inp-bo))
+  (define out-bo (run-bo-executor! st-bo led-bo inp-bo w-bo sc-bo))
+  (define active-id-bo (bo-playbook-id (bo-front-result-active-playbook (bo-exec-outcome-front-result out-bo))))
+  (check-eq! active-id-bo 'pvz-32p-8gate-chargelot-prism
+             "w36-c1: peaceful 2-base Pool-first does NOT emergency-abort into PvZ-ANTI-EARLY-POOL")
+
+  ;; 'cheese-rush-defend catch-up worker scaling + 3rd Nexus commit under outer poke (no inner breach)
+  (define st-we (macro-engine-state #f 'cheese-rush-defend #t (make-hasheq) (hasheq) 'defend-rush #f #f (hasheq) #f))
+  (define fp-outer-poke
+    (build-frame-perception
+     8500
+     (list (hasheq 'id 3 'type 'immortal 'x 52.0 'y 34.0 'hp 200 'shield 100 'build-progress 1.0))
+     (list (hasheq 'id 1 'type 'nexus 'x 32.0 'y 32.0 'hp 1000 'max-hp 1000 'build-progress 1.0)
+           (hasheq 'id 2 'type 'nexus 'x 50.0 'y 32.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+     (list (hasheq 'id 91 'type 'roach 'x 80.0 'y 32.0 'hp 145 'build-progress 1.0)
+           (hasheq 'id 92 'type 'roach 'x 81.0 'y 32.0 'hp 145 'build-progress 1.0)
+           (hasheq 'id 93 'type 'roach 'x 82.0 'y 32.0 'hp 145 'build-progress 1.0))
+     '()
+     #:race 'Protoss))
+  (define inp-we
+    (macro-step-input
+     8500 'Protoss 'Zerg 500 150 58 78 0 0 38 6
+     (hasheq 'nexus 2 'pylon 6 'warp-gate 4 'cybernetics-core 1 'robotics-facility 1 'assimilator 2)
+     (hasheq 'nexus 2 'pylon 6 'warp-gate 4 'cybernetics-core 1 'robotics-facility 1 'assimilator 2)
+     (hasheq 'probe 44 'immortal 2 'stalker 3) #f '(warp-gate-research) '()
+     (hasheq) (hasheq) (hasheq) '() fp-outer-poke #f #f (hasheq 'third (cons 32.0 56.0))))
+  (define led-we (make-resource-ledger inp-we))
+  (define front-we (bo-front-result #f 'cheese-rush-defend #t 'defend-rush '() 0 '() #f))
+  (define plan-we (plan-worker-and-expand! st-we led-we inp-we front-we))
+  (define committed-3rd?
+    (for/or ([r (in-list (ledger-committed-requests led-we))])
+      (and (eq? (ledger-request-action-kind r) 'expand) (eq? (ledger-request-id r) 'nexus))))
+  (check-true! committed-3rd?
+               "w36-c2: 2-base 44w/500M Protoss under defend-rush outer poke immediately commits 3rd Nexus")
+  (check-true! (>= (worker-expand-plan-target-bases plan-we) 3)
+               "w36-c3: target-bases >= 3 on saturated 2-base cheese-rush-defend recovery"))
 
 (printf "\nOWM Transition & Belief Suite: ~a passed, ~a failed.\n"
         pass-count (length fail-msgs))

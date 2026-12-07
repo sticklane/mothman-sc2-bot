@@ -173,6 +173,7 @@
  ;; Predicates, Danger Detection & Spatial Helpers
  transport-unit-sym?
  transport-unload-ability-id
+ transport-unload-ability-sym
  transport-pickup-range
  unit-cargo-size
  collect-active-danger-zones
@@ -1068,6 +1069,15 @@
     [(warp-prism warp-prism-phasing) WARP-PRISM-UNLOAD-ALL-AT-ABILITY-ID]
     [(overlord-transport)          OVERLORD-UNLOAD-ALL-AT-ABILITY-ID]
     [else                          UNLOAD-ALL-AT-ABILITY-ID]))
+
+;; Returns unit-specific `UnloadAllAt` Fair-Play symbol (`396` Medivac, `913` Prism, `1408` Overlord).
+(: transport-unload-ability-sym (-> Symbol Symbol))
+(define (transport-unload-ability-sym tr-sym)
+  (case tr-sym
+    [(medivac)                       'medivac-unload-all-at]
+    [(warp-prism warp-prism-phasing) 'warp-prism-unload-all-at]
+    [(overlord-transport)            'overlord-unload-all-at]
+    [else                            'medivac-unload-all-at]))
 
 ;; Pickup range: WarpPrism `5.0` tiles vs Medivac / OverlordTransport `1.5` tiles.
 (: transport-pickup-range (-> Symbol Float))
@@ -2333,6 +2343,7 @@
             (transport-has-healthy-combat-cargo? tr-u)
             (>= carry-dwell ACTIVE-FIGHT-HEALTHY-CARGO-MAX-HOLD-FRAMES)))
      (define unload-ab-id (transport-unload-ability-id tr-sym))
+     (define unload-ab-sym (transport-unload-ability-sym tr-sym))
      ;; Loop 89: Active SC2 unload-channel lock (`44f` / active cargo drain / active unload order)
      ;; so `396`/`913`/`1408` NEVER resets SC2's unload channel mid-drop!
      (define already-unloading?
@@ -2388,10 +2399,10 @@
                 (hash-set! (get-backswing-last-unload-ht tr) tr-tag current-frame)
                 (transport-tracker-record-unload! tr tr-tag current-frame))
               (if pos-safe?
-                  (transport-directive tr-tag 'warp-prism 'transport-drop-point 'unload-all-at
+                  (transport-directive tr-tag 'warp-prism 'transport-drop-point 'warp-prism-unload-all-at
                                        WARP-PRISM-UNLOAD-ALL-AT-ABILITY-ID 0 ptags tx ty
                                        'warp-prism-backswing-cooldown-redrop)
-                  (transport-directive tr-tag 'warp-prism 'transport-drop-point 'unload-all-at
+                  (transport-directive tr-tag 'warp-prism 'transport-drop-point 'warp-prism-unload-all-at
                                        WARP-PRISM-UNLOAD-ALL-AT-ABILITY-ID 0 ptags sx sy
                                        'warp-prism-backswing-cooldown-redrop)))
             (transport-directive tr-tag 'warp-prism 'hold-and-reposition 'move
@@ -2435,7 +2446,7 @@
                     (or has-bane-cargo? (eq? tr-sym 'medivac) (> d-ml 3.5)))
                (transport-directive tr-tag tr-sym 'transport-drop-moving 'transport-drop-moving
                                     unload-ab-id tr-tag ptags sx sy 'offensive-mineral-line-moving-drop)
-               (transport-directive tr-tag tr-sym 'transport-drop-point 'unload-all-at
+               (transport-directive tr-tag tr-sym 'transport-drop-point unload-ab-sym
                                     unload-ab-id 0 ptags sx sy 'offensive-mineral-line-drop))]
           [(and boost-available? (> d-ml 5.0))
            (when tr (transport-tracker-record-boost! tr tr-tag current-frame))
@@ -2457,7 +2468,7 @@
         (if (and pos-safe? tr-safe-from-static-aa?)
             (transport-directive tr-tag tr-sym 'transport-drop-moving 'transport-drop-moving
                                  unload-ab-id tr-tag ptags tx ty 'emergency-low-hp-dump)
-            (transport-directive tr-tag tr-sym 'transport-drop-point 'unload-all-at
+            (transport-directive tr-tag tr-sym 'transport-drop-point unload-ab-sym
                                  unload-ab-id 0 ptags sx sy 'emergency-low-hp-offset-dump))]
 
        ;; 1b. Active-fight healthy combat cargo hold cap (`<= 56f` / `2.5s`):
@@ -2478,7 +2489,7 @@
            (if (and (<= d-sup 2.2) pos-safe? tr-safe-from-static-aa?)
                (transport-directive tr-tag tr-sym 'transport-drop-moving 'transport-drop-moving
                                     unload-ab-id tr-tag ptags sup-x sup-y 'active-fight-cargo-56f-cap-drop)
-               (transport-directive tr-tag tr-sym 'transport-drop-point 'unload-all-at
+               (transport-directive tr-tag tr-sym 'transport-drop-point unload-ab-sym
                                     unload-ab-id 0 ptags sup-x sup-y 'active-fight-cargo-56f-cap-drop))]
           [else
            (define-values (nav-x nav-y)
@@ -2494,7 +2505,7 @@
         (if pos-safe?
             (transport-directive tr-tag tr-sym 'transport-drop-moving 'transport-drop-moving
                                  unload-ab-id tr-tag ptags tx ty 'stuck-cargo-ceiling-672f)
-            (transport-directive tr-tag tr-sym 'transport-drop-point 'unload-all-at
+            (transport-directive tr-tag tr-sym 'transport-drop-point unload-ab-sym
                                  unload-ab-id 0 ptags sx sy 'stuck-cargo-ceiling-offset-672f))]
 
        ;; 3. `< eff-min-dwell` carry dwell or `< eff-load-cd` Load->UnloadAt cooldown -> hold/reposition safely
@@ -2535,7 +2546,7 @@
         (if prefer-moving-drop?
             (transport-directive tr-tag tr-sym 'transport-drop-moving 'transport-drop-moving
                                  unload-ab-id tr-tag ptags sx sy 'transport-moving-self-drop)
-            (transport-directive tr-tag tr-sym 'transport-drop-point 'unload-all-at
+            (transport-directive tr-tag tr-sym 'transport-drop-point unload-ab-sym
                                  unload-ab-id 0 ptags sx sy 'safe-rear-offset-drop))]
 
        ;; 7. Still transiting to safe drop zone (detouring around any 7.5t static-AA ring)
@@ -3237,7 +3248,7 @@
              [(and (= dl-unload-cd 0) (not has-baneling-cargo?) (<= d-target 5.5))
               (when tr (transport-tracker-record-unload! tr dtag current-frame))
               (transport-directive dtag 'overlord-transport 'transport-drop-point
-                                   'unload-all-at OVERLORD-UNLOAD-ALL-AT-ABILITY-ID
+                                   'overlord-unload-all-at OVERLORD-UNLOAD-ALL-AT-ABILITY-ID
                                    dtag ptags-dl tx ty
                                    (if (= edge-side 1)
                                        'mini-dropperlord-unload-left-edge
@@ -3605,7 +3616,7 @@
            [cliff-unloading? #f]
            [(and (<= d-dest 2.2) dest-safe?)
             (when tr (transport-tracker-record-unload! tr tr-tag current-frame))
-            (transport-directive tr-tag tr-sym 'transport-drop-point 'unload-all-at
+            (transport-directive tr-tag tr-sym 'transport-drop-point (transport-unload-ability-sym tr-sym)
                                  unload-ab 0 ptags dx-f dy-f 'cliff-ladder-unload)]
            [else
             (transport-directive tr-tag tr-sym 'move-to-drop 'move 16
@@ -4015,7 +4026,7 @@
                      (for ([ht-id (in-list ptags)])
                        (hash-set! drop-ht ht-id current-frame)))
                    (transport-tracker-record-unload! tr ptag current-frame))
-                 (transport-directive ptag 'warp-prism 'transport-drop-point 'unload-all-at
+                 (transport-directive ptag 'warp-prism 'transport-drop-point 'warp-prism-unload-all-at
                                       WARP-PRISM-UNLOAD-ALL-AT-ABILITY-ID 0 ptags drop-x drop-y
                                       'storm-bus-drop-for-psi-storm)]
                 [else

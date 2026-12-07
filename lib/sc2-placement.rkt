@@ -9,6 +9,8 @@
 (require racket/match
          racket/list
          racket/math
+         racket/flonum
+         racket/promise
          racket/set
          "sc2-types.rkt"
          (except-in "sc2-geometry.rkt" aabb-overlaps?)
@@ -83,6 +85,8 @@
  solve-spiral-placement
  score-pro-deep-terran-prod-potential
  score-pro-deep-protoss-pylon-potential
+ PROTOSS-SIMCITY-RAMP-CACHE
+ PROTOSS-MATCHUP-WALL-CACHE
  solve-pro-simcity-layout-placement
 
  ;; Pylon Power & Protoss Placement Anchors
@@ -1757,9 +1761,9 @@
   (define main-ramp? (eq? target-locus 'main-ramp))
   (define default-budget
     (cond
-      [main-ramp? 120.0]
-      [skip-1ab? 48.0]
-      [(or allow-slot3-nat? (not require-pylon?)) 55.0]
+      [main-ramp? 120.0] ; governor-param: 120ms safety ceiling for 1-time cached main-ramp wall solve
+      [skip-1ab? 48.0] ; governor-param: 48ms safety ceiling for 1-time cached Pass 1B/2 wall solve
+      [(or allow-slot3-nat? (not require-pylon?)) 55.0] ; governor-param: 55ms 1-time cached Zerg/3-slot natural wall budget
       [else 45.0])) ; governor-param: 45ms one-time cached natural choke wall budget
   (define cand-deadline
     (if (real? deadline-ms)
@@ -2148,7 +2152,11 @@
      (define best-wall #f)
      (define best-wsc -1e9)
      (define best-sealed? #f)
-     (define a1-deadline (min cand-deadline (+ start-ms (if main-ramp? 60.0 10.0))))
+     (define a1-deadline
+       (min cand-deadline
+            (+ start-ms (if main-ramp? 60.0 10.0)))) ; governor-param: Pass 1a budget (<150ms total wall solve)
+     (define a1-pair-cap (if main-ramp? 2400 900)) ; governor-param: deterministic Pass 1a pair-evaluation cap eliminating GC jitter
+     (define a1-pairs 0)
      (when (not skip-1ab?)
      (define door-cands-1a
        (let* ([filtered
@@ -2174,7 +2182,8 @@
                                [else d])))])
          (if (> (length ordered) 40) (take ordered 40) ordered)))
      (for ([dc (in-list door-cands-1a)]
-           #:break (or (>= (current-inexact-milliseconds) a1-deadline)
+           #:break (or (>= a1-pairs a1-pair-cap)
+                       (>= (current-inexact-milliseconds) a1-deadline)
                        (and (not (door-tucked-anchor? (first dc) (second dc)))
                             (<= (+ 600.0 (* -8.0 (dist2d (first dc) (second dc) center-x center-y))) best-wsc))))
        (match-define (list door-x door-y dlx dly) dc)
@@ -2192,9 +2201,11 @@
        (define edge-door-set (list->set edge-door-s))
        (define seen-pairs (make-hash))
        (for ([s1 (in-list edge-door-s)]
-             #:break (>= (current-inexact-milliseconds) a1-deadline))
+             #:break (or (>= a1-pairs a1-pair-cap)
+                         (>= (current-inexact-milliseconds) a1-deadline)))
          (define s2-pool (remove-duplicates (append adj-door-s (hash-ref s-touch-s s1 '()))))
          (for ([s2 (in-list s2-pool)]
+               #:break (>= a1-pairs a1-pair-cap)
                #:when (and (not (equal? s1 s2))
                            (<= (dist2d (car s2) (cdr s2) door-x door-y) 5.0)
                            (footprints-disjoint? (car s2) (cdr s2) 1.5 1.5 door-x door-y 0.5 0.5)
@@ -2205,6 +2216,7 @@
                           (cons s2 s1)))
            (unless (hash-has-key? seen-pairs pk)
              (hash-set! seen-pairs pk #t)
+             (set! a1-pairs (add1 a1-pairs))
              (define s2-edge-door? (set-member? edge-door-set s2))
              (define tuck-b (door-tuck-bonus door-x door-y s2-edge-door?))
              (define sc
@@ -2929,9 +2941,9 @@
              ;; in < 0.3ms per candidate, paired with two-stage sealed Pass 1A (2-slot `1a`/`1b` <= 10ms)
              ;; + Pass 1B (dedicated 3-slot `slot-3` on top choke cands up to `nat-sealed-deadline` 130ms).
              (define nat-start-ms (current-inexact-milliseconds))
-             (define nat-pass1a-deadline (+ nat-start-ms 62.0))
-             (define nat-sealed-deadline (+ nat-start-ms 130.0))
-             (define nat-total-deadline (+ nat-start-ms 146.0))
+             (define nat-pass1a-deadline (+ nat-start-ms 62.0)) ; governor-param: 62ms 1-time cached natural Pass 1A budget
+             (define nat-sealed-deadline (+ nat-start-ms 130.0)) ; governor-param: 130ms 1-time cached natural Pass 1B budget
+             (define nat-total-deadline (+ nat-start-ms 146.0)) ; governor-param: 146ms (<150ms) 1-time cached natural total budget
              (define rgeom (find-main-ramp-geometry bx-f by-f nx-f ny-f map-grids))
              (define ramp-lg-src (and (hash-ref rgeom 'grid-solved? #f) (hash-ref rgeom 'lg-dst #f)))
              (define wide-seal-ok?
@@ -3115,16 +3127,16 @@
           (format-zerg-wall
            (solve-protoss-matchup-wall-analytical bx-f by-f nx-f ny-f 'natural-choke ex-f ey-f))]
          [else
-          (define nat-start-ms (current-inexact-milliseconds))
-          (define nat-sealed-deadline (+ nat-start-ms 95.0))
-          (define nat-total-deadline (+ nat-start-ms 115.0))
-          (define rgeom (find-main-ramp-geometry bx-f by-f nx-f ny-f map-grids))
+          (define rgeom (cached-simcity-main-ramp-geometry bx-f by-f nx-f ny-f map-grids grids-ok? w h))
           (define ramp-lg-src (and (hash-ref rgeom 'grid-solved? #f) (hash-ref rgeom 'lg-dst #f)))
           (define wide-seal-ok?
             (make-full-map-wide-seal-verifier bx-f by-f nx-f ny-f ex-f ey-f w h pref))
           (define nat-cands-raw
             (find-natural-choke-candidates bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href
                                            #:our-ground-bfs our-bfs))
+          (define nat-start-ms (current-inexact-milliseconds))
+          (define nat-sealed-deadline (+ nat-start-ms 95.0)) ; governor-param: 95ms 1-time cached natural seal budget
+          (define nat-total-deadline (+ nat-start-ms 115.0)) ; governor-param: 115ms 1-time cached natural total budget
           (define nat-cands
             (if (> (length nat-cands-raw) 6) (take nat-cands-raw 6) nat-cands-raw))
           (define (nat-src-xy out-dx out-dy)
@@ -5021,18 +5033,71 @@
             r)
           8.0)))
 
-;; Returns `#t` if candidate AABB `(cx, cy, hw, hh)` has Euclidean edge-to-edge gap `< min-gap`
-;; from existing `reserved-aabb` `b`. Used to enforce >= 2.0t unit-egress avenues around non-wall structures.
+;; Builds an 8.0t-cell spatial hash of unpacked flvector `(bx by bhw bhh)` footprints (0 chaperone crossings).
+(define (build-aabb-spatial-grid aabbs)
+  (define grid (make-hasheqv))
+  (for ([b (in-list (if (list? aabbs) aabbs '()))] #:when (reserved-aabb? b))
+    (define bx (exact->inexact (reserved-aabb-cx b)))
+    (define by (exact->inexact (reserved-aabb-cy b)))
+    (define bhw (exact->inexact (reserved-aabb-half-w b)))
+    (define bhh (exact->inexact (reserved-aabb-half-h b)))
+    (define flv (flvector bx by bhw bhh))
+    (define ix0 (exact-floor (fl* 0.125 (fl- bx bhw)))) ; physics: 1/8.0t spatial bucket index
+    (define ix1 (exact-floor (fl* 0.125 (fl+ bx bhw)))) ; physics: 1/8.0t spatial bucket index
+    (define iy0 (exact-floor (fl* 0.125 (fl- by bhh)))) ; physics: 1/8.0t spatial bucket index
+    (define iy1 (exact-floor (fl* 0.125 (fl+ by bhh)))) ; physics: 1/8.0t spatial bucket index
+    (for* ([ix (in-range ix0 (add1 ix1))]
+           [iy (in-range iy0 (add1 iy1))])
+      (define k (+ (* iy 1024) ix)) ; physics: 1024 stride 2D cell key
+      (hash-set! grid k (cons flv (hash-ref grid k '())))))
+  grid)
+
+(define (spatial-grid-overlaps? grid cx cy hw hh)
+  (define fcx (exact->inexact cx))
+  (define fcy (exact->inexact cy))
+  (define fhw (exact->inexact hw))
+  (define fhh (exact->inexact hh))
+  (define ix0 (exact-floor (fl* 0.125 (fl- fcx fhw)))) ; physics: 1/8.0t spatial bucket index
+  (define ix1 (exact-floor (fl* 0.125 (fl+ fcx fhw)))) ; physics: 1/8.0t spatial bucket index
+  (define iy0 (exact-floor (fl* 0.125 (fl- fcy fhh)))) ; physics: 1/8.0t spatial bucket index
+  (define iy1 (exact-floor (fl* 0.125 (fl+ fcy fhh)))) ; physics: 1/8.0t spatial bucket index
+  (for*/or ([ix (in-range ix0 (add1 ix1))]
+            [iy (in-range iy0 (add1 iy1))]
+            [flv (in-list (hash-ref grid (+ (* iy 1024) ix) '()))]) ; physics: 1024 stride 2D cell key
+    (and (fl< (flabs (fl- fcx (flvector-ref flv 0))) (fl- (fl+ fhw (flvector-ref flv 2)) 1e-6))
+         (fl< (flabs (fl- fcy (flvector-ref flv 1))) (fl- (fl+ fhh (flvector-ref flv 3)) 1e-6)))))
+
+(define (spatial-grid-edge-gap-lt? grid cx cy hw hh min-gap)
+  (define fcx (exact->inexact cx))
+  (define fcy (exact->inexact cy))
+  (define fhw (exact->inexact hw))
+  (define fhh (exact->inexact hh))
+  (define fgap (exact->inexact min-gap))
+  (define lim (fl- fgap 1e-3)) ; physics: 1e-3 float tolerance
+  (define lim2 (fl* lim lim))
+  (define rx (fl+ fhw fgap))
+  (define ry (fl+ fhh fgap))
+  (define ix0 (exact-floor (fl* 0.125 (fl- fcx rx)))) ; physics: 1/8.0t spatial bucket index
+  (define ix1 (exact-floor (fl* 0.125 (fl+ fcx rx)))) ; physics: 1/8.0t spatial bucket index
+  (define iy0 (exact-floor (fl* 0.125 (fl- fcy ry)))) ; physics: 1/8.0t spatial bucket index
+  (define iy1 (exact-floor (fl* 0.125 (fl+ fcy ry)))) ; physics: 1/8.0t spatial bucket index
+  (for*/or ([ix (in-range ix0 (add1 ix1))]
+            [iy (in-range iy0 (add1 iy1))]
+            [flv (in-list (hash-ref grid (+ (* iy 1024) ix) '()))]) ; physics: 1024 stride 2D cell key
+    (define gx (flmax 0.0 (fl- (flabs (fl- fcx (flvector-ref flv 0))) (fl+ fhw (flvector-ref flv 2)))))
+    (define gy (flmax 0.0 (fl- (flabs (fl- fcy (flvector-ref flv 1))) (fl+ fhh (flvector-ref flv 3)))))
+    (fl< (fl+ (fl* gx gx) (fl* gy gy)) lim2)))
+
 (define (aabb-edge-gap-lt? cx cy hw hh b min-gap)
   (and (reserved-aabb? b)
        (let* ([dx (abs (- (exact->inexact cx) (exact->inexact (reserved-aabb-cx b))))]
               [dy (abs (- (exact->inexact cy) (exact->inexact (reserved-aabb-cy b))))]
               [gx (max 0.0 (- dx (+ (exact->inexact hw) (exact->inexact (reserved-aabb-half-w b)))))]
               [gy (max 0.0 (- dy (+ (exact->inexact hh) (exact->inexact (reserved-aabb-half-h b)))))]
-              [lim (- (exact->inexact min-gap) 1e-3)])
+              [lim (- (exact->inexact min-gap) 1e-3)]) ; physics: 1e-3 float tolerance
          (< (+ (* gx gx) (* gy gy)) (* lim lim)))))
 
-;; Checks site clearance against AABBs, resources, mining lanes, exclusions, and optional terrain grids.
+;; Checks site clearance: O(1) bounds, power, and terrain/height FIRST before spatial AABB & corridor scans.
 (define (simcity-site-valid? canon cx cy phys-aabbs addon-aabbs res-aabbs exp-pads
                              grids-ok? w h pref bref href target-h
                              #:disallow-aabbs [disallow-aabbs '()]
@@ -5044,39 +5109,55 @@
                              #:egress-min-dist [egress-min-dist 3.0]
                              #:min-bldg-gap [min-bldg-gap 0.0]
                              #:require-terrain? [require-terrain? #t]
-                             #:allow-addon-overlap? [allow-addon-overlap? #f])
-  (define-values (hw hh) (if (symbol? canon) (sc2-structure-half-dims canon) (values 1.5 1.5)))
+                             #:allow-addon-overlap? [allow-addon-overlap? #f]
+                             #:power-pred [power-pred #f]
+                             #:phys-grid [phys-grid #f]
+                             #:addon-grid [addon-grid #f]
+                             #:res-grid [res-grid #f])
+  (define-values (hw hh) (if (symbol? canon) (sc2-structure-half-dims canon) (values 1.5 1.5))) ; physics: 3x3 default half-dims
   (define addon-fac? (and (not allow-addon-overlap?) (memq canon '(barracks factory starport))))
-  ;; When addon overlap fallback is explicitly enabled for 3x3 Terran production, skip East addon clearance while preserving 3x3 footprint.
-  (define free-canon (if (and allow-addon-overlap? (memq canon '(barracks factory starport))) 'engineering-bay canon))
+  (define is-th? (and (symbol? canon) (memq canon SC2-TOWNHALL-STRUCTURE-SYMS)))
   (define eff-addon-aabbs (if allow-addon-overlap? '() addon-aabbs))
+  (define eff-addon-grid (if allow-addon-overlap? #f addon-grid))
   (define-values (ax ay) (terran-addon-pad-pos cx cy))
-  (and (placement-site-free? free-canon cx cy phys-aabbs eff-addon-aabbs exp-pads #f)
-       (or (<= min-bldg-gap 0.0)
-           (and (not (ormap (lambda (b) (aabb-edge-gap-lt? cx cy hw hh b min-bldg-gap)) phys-aabbs))
-                (not (ormap (lambda (b) (aabb-edge-gap-lt? cx cy hw hh b min-bldg-gap)) eff-addon-aabbs))
-                (or (not addon-fac?)
-                    (not (ormap (lambda (b) (aabb-edge-gap-lt? ax ay 1.0 1.0 b min-bldg-gap)) phys-aabbs)))))
-       (or (null? excl-pts)
-           (not (ormap (lambda (ep) (<= (dist2d cx cy (car ep) (cdr ep)) excl-radius)) excl-pts)))
-       (not (ormap (lambda (b) (aabb-overlaps? cx cy hw hh b)) res-aabbs))
-       (not (ormap (lambda (b) (aabb-overlaps? cx cy hw hh b)) disallow-aabbs))
-       (or (not addon-fac?)
-           (and (not (ormap (lambda (b) (aabb-overlaps? ax ay 1.0 1.0 b)) res-aabbs))
-                (not (ormap (lambda (b) (aabb-overlaps? ax ay 1.0 1.0 b)) disallow-aabbs))))
+  (and (placement-in-playable-bounds? cx cy)
+       (or (not addon-fac?) (placement-in-playable-bounds? ax ay))
+       (or (not power-pred) (power-pred cx cy))
        (or (not require-terrain?)
            (not grids-ok?)
            (and (footprint-buildable-at-height? cx cy hw hh w h bref href (if (real? target-h) target-h 0.0) (real? target-h) pref)
                 (or (not addon-fac?)
                     (footprint-buildable-at-height? ax ay 1.0 1.0 w h bref href (if (real? target-h) target-h 0.0) (real? target-h) pref))))
-       (not (ormap (lambda (seg)
-                     (< (point-to-segment-dist2d cx cy (car seg) (cadr seg) (caddr seg) (cadddr seg))
-                        corridor-min-dist))
-                   corridors))
-       (not (ormap (lambda (seg)
-                     (< (point-to-segment-dist2d cx cy (car seg) (cadr seg) (caddr seg) (cadddr seg))
-                        egress-min-dist))
-                   egress-corridors))))
+       (or (null? excl-pts)
+           (not (ormap (lambda (ep) (<= (dist2d cx cy (car ep) (cdr ep)) excl-radius)) excl-pts)))
+       (not (placement-point-overlaps-expansion-pad? cx cy exp-pads is-th?))
+       (or (not addon-fac?) (not (placement-point-overlaps-expansion-pad? ax ay exp-pads #f)))
+       (if phys-grid (not (spatial-grid-overlaps? phys-grid cx cy hw hh))
+           (not (ormap (lambda (b) (aabb-overlaps? cx cy hw hh b)) phys-aabbs)))
+       (if eff-addon-grid (not (spatial-grid-overlaps? eff-addon-grid cx cy hw hh))
+           (not (ormap (lambda (b) (aabb-overlaps? cx cy hw hh b)) eff-addon-aabbs)))
+       (or (not addon-fac?)
+           (and (if phys-grid (not (spatial-grid-overlaps? phys-grid ax ay 1.0 1.0))
+                    (not (ormap (lambda (b) (aabb-overlaps? ax ay 1.0 1.0 b)) phys-aabbs)))
+                (if eff-addon-grid (not (spatial-grid-overlaps? eff-addon-grid ax ay 1.0 1.0))
+                    (not (ormap (lambda (b) (aabb-overlaps? ax ay 1.0 1.0 b)) eff-addon-aabbs)))))
+       (if res-grid (not (spatial-grid-overlaps? res-grid cx cy hw hh))
+           (not (ormap (lambda (b) (aabb-overlaps? cx cy hw hh b)) res-aabbs)))
+       (not (ormap (lambda (b) (aabb-overlaps? cx cy hw hh b)) disallow-aabbs))
+       (or (not addon-fac?)
+           (and (if res-grid (not (spatial-grid-overlaps? res-grid ax ay 1.0 1.0))
+                    (not (ormap (lambda (b) (aabb-overlaps? ax ay 1.0 1.0 b)) res-aabbs)))
+                (not (ormap (lambda (b) (aabb-overlaps? ax ay 1.0 1.0 b)) disallow-aabbs))))
+       (or (<= min-bldg-gap 0.0)
+           (and (if phys-grid (not (spatial-grid-edge-gap-lt? phys-grid cx cy hw hh min-bldg-gap))
+                    (not (ormap (lambda (b) (aabb-edge-gap-lt? cx cy hw hh b min-bldg-gap)) phys-aabbs)))
+                (if eff-addon-grid (not (spatial-grid-edge-gap-lt? eff-addon-grid cx cy hw hh min-bldg-gap))
+                    (not (ormap (lambda (b) (aabb-edge-gap-lt? cx cy hw hh b min-bldg-gap)) eff-addon-aabbs)))
+                (or (not addon-fac?)
+                    (if phys-grid (not (spatial-grid-edge-gap-lt? phys-grid ax ay 1.0 1.0 min-bldg-gap))
+                        (not (ormap (lambda (b) (aabb-edge-gap-lt? ax ay 1.0 1.0 b min-bldg-gap)) phys-aabbs))))))
+       (not (ormap (lambda (seg) (< (point-to-segment-dist2d cx cy (car seg) (cadr seg) (caddr seg) (cadddr seg)) corridor-min-dist)) corridors))
+       (not (ormap (lambda (seg) (< (point-to-segment-dist2d cx cy (car seg) (cadr seg) (caddr seg) (cadddr seg)) egress-min-dist)) egress-corridors))))
 
 ;; Builds Drone/SCV/Probe mining-lane segments around townhalls and local minerals/geysers.
 (define (collect-mining-corridors base-x base-y min-pts geyser-pts [extra-townhalls '()])
@@ -6030,13 +6111,16 @@
 (define PROTOSS-SIMCITY-RAMP-CACHE (make-hash))
 
 (define (cached-simcity-main-ramp-geometry bx-f by-f nx-f ny-f map-grids grids-ok? w h)
-  (define href-id (and (hash? map-grids) (eq-hash-code (hash-ref map-grids 'height-ref #f))))
-  (define bref-id (and (hash? map-grids) (eq-hash-code (hash-ref map-grids 'placement-ref #f))))
-  (define key (list grids-ok? w h href-id bref-id
+  (define href (and (hash? map-grids) (or (hash-ref map-grids 'height-ref #f) (hash-ref map-grids 'height-pred #f))))
+  (define h-sample
+    (and grids-ok? (procedure? href) (procedure-arity-includes? href 2)
+         (cons (exact-round (grid-height-val href (max 0 (min (sub1 w) (exact-floor bx-f))) (max 0 (min (sub1 h) (exact-floor by-f))) 0.0))
+               (exact-round (grid-height-val href (max 0 (min (sub1 w) (exact-floor nx-f))) (max 0 (min (sub1 h) (exact-floor ny-f))) 0.0)))))
+  (define key (list grids-ok? w h h-sample
                     (exact-round bx-f) (exact-round by-f) (exact-round nx-f) (exact-round ny-f)))
   (or (hash-ref PROTOSS-SIMCITY-RAMP-CACHE key #f)
       (let ([res (find-main-ramp-geometry bx-f by-f nx-f ny-f map-grids)])
-        (when (> (hash-count PROTOSS-SIMCITY-RAMP-CACHE) 64)
+        (when (> (hash-count PROTOSS-SIMCITY-RAMP-CACHE) 128) ; governor-param: 128-entry static map ramp cache cap
           (hash-clear! PROTOSS-SIMCITY-RAMP-CACHE))
         (hash-set! PROTOSS-SIMCITY-RAMP-CACHE key res)
         res)))
@@ -6047,7 +6131,11 @@
 (define (solve-protoss-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
                                    ally-bldgs phys-aabbs addon-aabbs res-aabbs exp-pads
                                    min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors
-                                   [map-grids #f] [enemy-race 'Unknown] [placement-dir 'auto] [frame 0])
+                                   [map-grids #f] [enemy-race 'Unknown] [placement-dir 'auto] [frame 0]
+                                   [allow-choke-wall? #t])
+  (define phys-grid (build-aabb-spatial-grid phys-aabbs))
+  (define addon-grid (build-aabb-spatial-grid addon-aabbs))
+  (define res-grid (build-aabb-spatial-grid res-aabbs))
   (define-values (_has-mins? min-cx min-cy away-ux away-uy _lm _lg)
     (compute-base-mineral-geometry bx-f by-f min-pts geyser-pts
                                    (/ (- nx-f bx-f) (max 1.0 (dist2d bx-f by-f nx-f ny-f)))
@@ -6209,13 +6297,31 @@
       (cons (+ spine-x (* (+ col side) perp-ux) (* pair-dy away-ux))
             (+ spine-y (* (+ col side) perp-uy) (* pair-dy away-uy)))))
   (define snap-fn (if (sc2-odd-footprint-structure? canon) snap-3x3-coord snap-2x2-coord))
-  (define powered-pylon-ring-cands
-    (if (null? ready-power-sources)
+  (define-values (cand-hw cand-hh) (if (symbol? canon) (sc2-structure-half-dims canon) (values 1.5 1.5))) ; physics: 3x3 default half-dims
+  (define-values (main-h-pylons outer-pylons)
+    (partition (lambda (p)
+                 (define px (exact->inexact (hash-ref p 'x -9999.0))) ; physics: off-map sentinel
+                 (define py (exact->inexact (hash-ref p 'y -9999.0))) ; physics: off-map sentinel
+                 (or (point-at-main-height? px py)
+                     (<= (dist2d px py bx-f by-f) 24.0))) ; physics: <=24.0t main cliff-lip power zone
+               ready-pylons))
+  (void outer-pylons)
+  (define main-h-power-sources
+    (if (eq? placement-dir 'proxy)
+        ready-power-sources
+        (filter (lambda (ps)
+                  (or (point-at-main-height? (first ps) (second ps))
+                      (<= (dist2d (first ps) (second ps) bx-f by-f) 24.0))) ; physics: <=24.0t main power zone
+                ready-power-sources)))
+  (define (build-filtered-pylon-ring ps-list tgt-h req-terr?)
+    (if (null? ps-list)
         '()
-        (let ([seen-pts (make-hash)])
+        (let ([seen-pts (make-hash)]
+              [ref-x (if (eq? placement-dir 'proxy) bx-f raw-hub-x)]
+              [ref-y (if (eq? placement-dir 'proxy) by-f raw-hub-y)])
           (sort
            (for*/fold ([acc '()])
-                      ([ps (in-list ready-power-sources)]
+                      ([ps (in-list ps-list)]
                        #:do [(define px0 (first ps))
                              (define py0 (second ps))
                              (define prad (third ps))]
@@ -6226,13 +6332,21 @@
                              (define key (cons cx0 cy0))]
                        #:when (and (not (hash-has-key? seen-pts key))
                                    (<= (dist2d cx0 cy0 px0 py0) prad)
-                                   (> (dist2d cx0 cy0 px0 py0) 1.8))) ; physics: clear 2x2 Pylon center
-             (hash-set! seen-pts key #t)
+                                   (> (dist2d cx0 cy0 px0 py0) 1.8) ; physics: clear 2x2 Pylon center
+                                   (begin (hash-set! seen-pts key #t) #t)
+                                   (simcity-site-valid? canon cx0 cy0 phys-aabbs addon-aabbs res-aabbs exp-pads
+                                                        grids-ok? w h pref bref href tgt-h
+                                                        #:corridors corridors
+                                                        #:min-bldg-gap 0.0
+                                                        #:require-terrain? req-terr?
+                                                        #:phys-grid phys-grid
+                                                        #:addon-grid addon-grid
+                                                        #:res-grid res-grid)))
              (cons key acc))
-           < #:key (lambda (pt)
-                     (dist2d (car pt) (cdr pt)
-                             (if (eq? placement-dir 'proxy) bx-f raw-hub-x)
-                             (if (eq? placement-dir 'proxy) by-f raw-hub-y)))))))
+           < #:key (lambda (pt) (dist2d (car pt) (cdr pt) ref-x ref-y))))))
+  (define main-h-pylon-ring-p (delay (build-filtered-pylon-ring (if (= (length main-h-pylons) (length ready-pylons)) ready-power-sources main-h-power-sources) main-h #t)))
+  (define all-pylon-ring-p (delay (build-filtered-pylon-ring ready-power-sources #f grids-ok?)))
+  (define eff-power-pred (and requires-power? point-powered?))
   (define (first-valid cands [tgt-h main-h] [req-terr? #t]
                        #:min-gap [min-gap 2.0]
                        #:egress [egress proto-egress-corridors]
@@ -6250,7 +6364,11 @@
                                                  #:egress-corridors egress
                                                  #:egress-min-dist egress-min-dist
                                                  #:min-bldg-gap min-gap
-                                                 #:require-terrain? req-terr?)
+                                                 #:require-terrain? req-terr?
+                                                 #:power-pred eff-power-pred
+                                                 #:phys-grid phys-grid
+                                                 #:addon-grid addon-grid
+                                                 #:res-grid res-grid)
                             (or (<= min-cliff-dist 0.0)
                                 (not grids-ok?)
                                 (>= (simcity-cliff-edge-dist sx sy tgt-h grids-ok? w h pref href) min-cliff-dist))))
@@ -6363,7 +6481,10 @@
                                              #:egress-corridors eg-list
                                              #:egress-min-dist 3.0 ; physics: 3.0t egress corridor clearance
                                              #:min-bldg-gap gap-v
-                                             #:require-terrain? req-terr?))
+                                             #:require-terrain? req-terr?
+                                             #:phys-grid phys-grid
+                                             #:addon-grid addon-grid
+                                             #:res-grid res-grid))
                (define cdist
                  (if grids-ok?
                      (simcity-cliff-edge-dist sx sy tgt-h grids-ok? w h pref href)
@@ -6393,7 +6514,8 @@
          (count (lambda (pp) (<= (dist2d nx-f ny-f (car pp) (cdr pp)) 14.0)) ; pro-data: 14.0t pro_deep natural supply zone
                 existing-pylon-pts))
        (define want-nat-pylon?
-         (and (not (eq? placement-dir 'proxy))
+         (and allow-choke-wall?
+              (not (memq placement-dir '(main in-main-safe proxy)))
               (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
               (or (memq placement-dir '(natural natural-wall))
                   (and (= nat-pylon-cnt 0) ; physics: 0 natural Pylons placed/reserved yet
@@ -6451,16 +6573,25 @@
                   (cons (+ ux 0.5) (+ uy 4.5)) (cons (+ ux 0.5) (- uy 4.5))
                   (cons (+ ux 3.5) (+ uy 3.5)) (cons (- ux 3.5) (+ uy 3.5))
                   (cons (+ ux 3.5) (- uy 3.5)) (cons (- ux 3.5) (- uy 3.5))))
+          (define repower-ring
+            (for*/list ([rad (in-list '(3.5 4.5 5.5))] ; physics: <=6.25t guaranteed Pylon power ring
+                        [k (in-range 16)]) ; governor-param: 16-angle emergency re-power sweep
+              (define ang (* k (/ (* 2.0 pi) 16.0))) ; physics: 2*pi / 16 angular step
+              (cons (+ ux (* rad (cos ang)))
+                    (+ uy (* rad (sin ang))))))
           (define b-h (if (<= (dist2d ux uy nx-f ny-f) 15.0) nat-h main-h)) ; physics: match plateau of unpowered bldg
           (or (best-scored-pylon cands b-h 2.0 proto-egress-corridors grids-ok? #:repower? #t) ; physics: 2.0t gap
               (best-scored-pylon cands b-h 1.5 proto-egress-corridors grids-ok? #:repower? #t) ; physics: 1.5t gap
+              (best-scored-pylon repower-ring b-h 0.0 '() grids-ok? #:repower? #t ; physics: 0.0t touching gap
+                                 #:extra-pred (lambda (sx sy) (<= (dist2d sx sy ux uy) 6.25))) ; physics: <=6.25t hard power reach
               (best-scored-pylon spine-pylon-cands main-h 2.0 proto-egress-corridors grids-ok? #:repower? #t))] ; physics: 2.0t fallback
          ;; (b) PvP Main-Ramp Wall Pylon #1 (`us_mw -> pro 80%`) or Open-Plateau Main Spine
          [(and (not existing-main-pylon)
                (not want-nat-pylon?)
                (not (memq placement-dir '(natural natural-wall))))
           (define pvp-ramp-pyl-cands
-            (if (and (memq enemy-race '(Protoss protoss))
+            (if (and allow-choke-wall?
+                     (memq enemy-race '(Protoss protoss))
                      (null? existing-pylon-pts)
                      (not (memq placement-dir '(in-main-safe proxy))))
                 (let ([pw-mr (solve-protoss-matchup-wall bx-f by-f nx-f ny-f 'Protoss
@@ -6568,7 +6699,10 @@
                                        #:corridors corridors
                                        #:egress-corridors proto-egress-corridors
                                        #:egress-min-dist 3.0 ; physics: 3.0t egress lane clearance
-                                       #:min-bldg-gap 2.0) ; physics: 2.0t Immortal-safe gap
+                                       #:min-bldg-gap 2.0 ; physics: 2.0t Immortal-safe gap
+                                       #:phys-grid phys-grid
+                                       #:addon-grid addon-grid
+                                       #:res-grid res-grid)
                   (let* ([cdist (simcity-cliff-edge-dist sx sy main-h grids-ok? w h pref href)]
                          [shadow-dot (+ (* (- sx bx-f) rear-ux) (* (- sy by-f) rear-uy))]
                          [sc (+ (* 20.0 (min 2 p-cnt)) ; governor-param: dual-pylon redundancy bonus
@@ -6587,11 +6721,11 @@
                 (cons (second (car scored-shadow)) (third (car scored-shadow))))
            (first-valid dual-powered-tech main-h #:min-gap 2.0 #:excl-pts proto-ramp-wall-pts) ; physics: 2.0t gap
            (first-valid single-powered-tech main-h #:min-gap 2.0 #:excl-pts proto-ramp-wall-pts) ; physics: 2.0t gap
-           (first-valid powered-pylon-ring-cands main-h #:min-gap 2.0 #:excl-pts proto-ramp-wall-pts) ; physics: 2.0t gap
+           (first-valid (force main-h-pylon-ring-p) main-h #:min-gap 2.0 #:excl-pts proto-ramp-wall-pts) ; physics: 2.0t gap
            (first-valid dual-powered-tech main-h #:min-gap 1.25 #:excl-pts proto-ramp-wall-pts) ; physics: 1.25t compact gap
            (first-valid single-powered-tech main-h #:min-gap 1.25 #:excl-pts proto-ramp-wall-pts) ; physics: 1.25t compact gap
-           (first-valid powered-pylon-ring-cands main-h #:min-gap 1.25 #:excl-pts proto-ramp-wall-pts) ; physics: 1.25t compact gap
-           (first-valid powered-pylon-ring-cands #f grids-ok? #:min-gap 0.9 #:excl-pts proto-ramp-wall-pts))] ; physics: 0.9t powered ring
+           (first-valid (force main-h-pylon-ring-p) main-h #:min-gap 1.25 #:excl-pts proto-ramp-wall-pts) ; physics: 1.25t compact gap
+           (first-valid (force all-pylon-ring-p) #f grids-ok? #:min-gap 0.9 #:excl-pts proto-ramp-wall-pts))] ; physics: 0.9t powered ring
       ;; 3. ShieldBattery & PhotonCannon: keep 1 Battery + 1 Cannon at Natural/3rd choke first,
       ;;    then cover all active Nexus mineral lines (<= 9.0 tiles, Pylon-powered), then critical infrastructure (<= 9.5 tiles)
       [(memq canon '(shield-battery photon-cannon))
@@ -6599,7 +6733,8 @@
        (define def-pts (simcity-point-list existing-defs bx-f by-f))
        (define-values (raw-choke-cands exp-h _nat-def-cnt is-3rd-def?) (resolve-protoss-choke-context canon))
        (define wall-sb-cands
-         (if (and (not is-3rd-def?)
+         (if (and allow-choke-wall?
+                  (not is-3rd-def?)
                   (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
                   (not (memq placement-dir '(main in-main-safe proxy))))
              (let ([pw-sb (solve-protoss-matchup-wall
@@ -6651,11 +6786,12 @@
                 (let ([cands (only-powered (simcity-anchor-def-cands ax0 ay0))])
                   (or (first-def-valid cands ah0)
                       (first-def-valid cands #f grids-ok?))))))
-       (define pylon-ring-cands
-         (if (null? ready-power-sources)
-             '()
-             (sort powered-pylon-ring-cands
-                   < #:key (lambda (pt) (dist2d (car pt) (cdr pt) (car choke-anchor) (cdr choke-anchor))))))
+       (define pylon-ring-cands-p
+         (delay
+           (if (null? ready-power-sources)
+               '()
+               (sort (force all-pylon-ring-p)
+                     < #:key (lambda (pt) (dist2d (car pt) (cdr pt) (car choke-anchor) (cdr choke-anchor)))))))
        (or (and choke-needs-this?
                 (or (first-def-valid powered-choke-cands exp-h)
                     (and (eq? placement-dir 'natural-wall)
@@ -6663,16 +6799,22 @@
            (pick-mineral-line)
            (pick-infra)
            (first-def-valid powered-choke-cands exp-h)
-           (and (pair? pylon-ring-cands)
-                (or (first-def-valid pylon-ring-cands exp-h)
-                    (first-def-valid pylon-ring-cands main-h)
-                    (first-def-valid pylon-ring-cands #f grids-ok?))))]
+           (let ([prc (force pylon-ring-cands-p)])
+             (and (pair? prc)
+                  (or (first-def-valid prc exp-h)
+                      (first-def-valid prc main-h)
+                      (first-def-valid prc #f grids-ok?)))))]
       ;; 4. Gateway, CyberneticsCore, Forge, RoboticsFacility, TwilightCouncil:
       ;;    Dual-Pylon Matrix (`>= 2` pylons, `>= 2.0`-tile Immortal-safe avenues).
-      ;;    Strictly exclude `robotics-facility` and `twilight-council` from `want-flank?` / `anchor-wedged`
-      ;;    1.0t choke-walling so Immortals/Stalkers/Sentries never spawn trapped in ramp/choke cages!
+      ;;    Strictly exclude `robotics-facility`, `twilight-council`, and non-wall `forge` from `want-flank?` / `anchor-wedged`
+      ;;    1.0t choke-walling so Immortals/Stalkers/Sentries never spawn trapped and Forges stay Main-safe!
       [(memq canon '(gateway warp-gate cybernetics-core forge robotics-facility twilight-council))
-       (define allow-flank? (not (memq canon '(robotics-facility twilight-council))))
+       (define allow-flank?
+         (and allow-choke-wall?
+              (not (memq placement-dir '(main in-main-safe proxy)))
+              (not (memq canon '(robotics-facility twilight-council)))
+              (or (not (eq? canon 'forge))
+                  (eq? placement-dir 'natural-wall))))
        (define-values (flank-cands exp-h nat-def-cnt is-3rd?)
          (if allow-flank?
              (resolve-protoss-choke-context canon)
@@ -6693,13 +6835,16 @@
                         '(gateway warp-gate cybernetics-core forge)))
                 ramp-wall-bldgs))
        (define want-nat-wall?
-         (and (memq canon '(gateway warp-gate cybernetics-core forge))
+         (and allow-choke-wall?
+              (memq canon '(gateway warp-gate cybernetics-core forge))
               (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
               (not (memq placement-dir '(main in-main-safe proxy)))
               (or (eq? placement-dir 'natural-wall)
-                  (and (memq enemy-race '(Zerg zerg)) (< nat-wall-3x3-cnt 2))))) ; pro-data: 2-building PvZ natural choke wall
+                  (and (not (eq? canon 'forge))
+                       (memq enemy-race '(Zerg zerg)) (< nat-wall-3x3-cnt 2))))) ; pro-data: 2-building PvZ natural choke wall
        (define want-pvp-ramp-wall?
-         (and (memq canon '(gateway warp-gate cybernetics-core))
+         (and allow-choke-wall?
+              (memq canon '(gateway warp-gate cybernetics-core))
               (memq enemy-race '(Protoss protoss))
               (not (memq placement-dir '(in-main-safe natural natural-wall proxy)))
               (< ramp-3x3-cnt 2))) ; pro-data: 2-building PvP main-ramp wall (80% pro rate)
@@ -6744,28 +6889,29 @@
            (and (> robo-cliff-min 0.0)
                 (or (first-valid dual-powered-slots main-h #:min-gap 2.0 #:min-cliff-dist robo-cliff-min #:excl-pts proto-ramp-wall-pts) ; physics: 2.0t Immortal lane
                     (first-valid single-powered-slots main-h #:min-gap 2.0 #:min-cliff-dist robo-cliff-min #:excl-pts proto-ramp-wall-pts) ; physics: 2.0t Immortal lane
-                    (first-valid powered-pylon-ring-cands main-h #:min-gap 2.0 #:min-cliff-dist robo-cliff-min #:excl-pts proto-ramp-wall-pts) ; physics: 2.0t Immortal lane
-                    (first-valid powered-pylon-ring-cands main-h #:min-gap 1.25 #:min-cliff-dist robo-cliff-min #:excl-pts proto-ramp-wall-pts))) ; physics: 1.25t compact lane
+                    (first-valid (force main-h-pylon-ring-p) main-h #:min-gap 2.0 #:min-cliff-dist robo-cliff-min #:excl-pts proto-ramp-wall-pts) ; physics: 2.0t Immortal lane
+                    (first-valid (force main-h-pylon-ring-p) main-h #:min-gap 1.25 #:min-cliff-dist robo-cliff-min #:excl-pts proto-ramp-wall-pts))) ; physics: 1.25t compact lane
            (first-valid dual-powered-slots main-h #:min-gap 2.0 #:excl-pts proto-ramp-wall-pts) ; physics: 2.0t lane
            (first-valid single-powered-slots main-h #:min-gap 2.0 #:excl-pts proto-ramp-wall-pts) ; physics: 2.0t lane
-           (first-valid powered-pylon-ring-cands main-h #:min-gap 2.0 #:excl-pts proto-ramp-wall-pts) ; physics: 2.0t lane
-           (first-valid powered-pylon-ring-cands main-h #:min-gap 1.75 #:excl-pts proto-ramp-wall-pts) ; physics: 1.75t lane
+           (first-valid (force main-h-pylon-ring-p) main-h #:min-gap 2.0 #:excl-pts proto-ramp-wall-pts) ; physics: 2.0t lane
+           (first-valid (force main-h-pylon-ring-p) main-h #:min-gap 1.75 #:excl-pts proto-ramp-wall-pts) ; physics: 1.75t lane
            (first-valid dual-powered-slots main-h #:min-gap 1.75 #:excl-pts proto-ramp-wall-pts) ; physics: 1.75t lane
            (first-valid single-powered-slots main-h #:min-gap 1.75 #:excl-pts proto-ramp-wall-pts) ; physics: 1.75t lane
            (first-valid dual-powered-slots main-h #:min-gap 1.25 #:excl-pts proto-ramp-wall-pts) ; physics: 1.25t compact lane
            (first-valid single-powered-slots main-h #:min-gap 1.25 #:excl-pts proto-ramp-wall-pts) ; physics: 1.25t compact lane
-           (first-valid powered-pylon-ring-cands main-h #:min-gap 1.25 #:excl-pts proto-ramp-wall-pts) ; physics: 1.25t compact lane
-           (first-valid powered-pylon-ring-cands main-h #:min-gap 0.9 #:excl-pts proto-ramp-wall-pts) ; physics: 0.9t tight powered slot
+           (first-valid (force main-h-pylon-ring-p) main-h #:min-gap 1.25 #:excl-pts proto-ramp-wall-pts) ; physics: 1.25t compact lane
+           (first-valid (force main-h-pylon-ring-p) main-h #:min-gap 0.9 #:excl-pts proto-ramp-wall-pts) ; physics: 0.9t tight powered slot
            (and allow-flank? (first-valid flank-powered exp-h #:min-gap 0.9 #:egress (list main-egress-corridor) #:excl-pts proto-ramp-wall-pts)) ; physics: 0.9t flank
            (and allow-flank? (first-valid flank-powered exp-h #:min-gap 0.0 #:egress (list main-egress-corridor) #:excl-pts proto-ramp-wall-pts)) ; physics: 0.0t flank
-           (first-valid powered-pylon-ring-cands #f grids-ok? #:min-gap 0.9 #:excl-pts proto-ramp-wall-pts) ; physics: any-plateau powered ring
-           (first-valid powered-pylon-ring-cands main-h #:min-gap 1.25) ; physics: main-h fallback clear of 3.0t egress
-           (first-valid powered-pylon-ring-cands #f grids-ok? #:min-gap 0.0))] ; physics: emergency powered ring preserving egress
+           (first-valid (force main-h-pylon-ring-p) main-h #:min-gap 1.25) ; physics: main-h fallback clear of 3.0t egress
+           (first-valid (force main-h-pylon-ring-p) main-h #:min-gap 0.0) ; physics: main-h tight fallback before spilling off plateau
+           (first-valid (force all-pylon-ring-p) #f grids-ok? #:min-gap 0.9 #:excl-pts proto-ramp-wall-pts) ; physics: any-plateau powered ring
+           (first-valid (force all-pylon-ring-p) #f grids-ok? #:min-gap 0.0))] ; physics: emergency powered ring preserving egress
       [requires-power?
-       (or (first-valid powered-pylon-ring-cands main-h #:min-gap 2.0 #:excl-pts proto-ramp-wall-pts) ; physics: 2.0t powered ring
-           (first-valid powered-pylon-ring-cands main-h #:min-gap 1.25 #:excl-pts proto-ramp-wall-pts) ; physics: 1.25t powered ring
-           (first-valid powered-pylon-ring-cands #f grids-ok? #:min-gap 0.9 #:excl-pts proto-ramp-wall-pts) ; physics: 0.9t powered ring
-           (first-valid powered-pylon-ring-cands #f grids-ok? #:min-gap 0.0))] ; physics: 0.0t powered ring
+       (or (first-valid (force main-h-pylon-ring-p) main-h #:min-gap 2.0 #:excl-pts proto-ramp-wall-pts) ; physics: 2.0t powered ring
+           (first-valid (force main-h-pylon-ring-p) main-h #:min-gap 1.25 #:excl-pts proto-ramp-wall-pts) ; physics: 1.25t powered ring
+           (first-valid (force all-pylon-ring-p) #f grids-ok? #:min-gap 0.9 #:excl-pts proto-ramp-wall-pts) ; physics: 0.9t powered ring
+           (first-valid (force all-pylon-ring-p) #f grids-ok? #:min-gap 0.0))] ; physics: 0.0t powered ring
       [else
        (or (first-valid matrix-3x3-slots main-h #:min-gap 2.0 #:excl-pts proto-ramp-wall-pts) ; physics: 2.0t non-powered structure lane
            (first-valid matrix-3x3-slots main-h #:min-gap 1.25 #:excl-pts proto-ramp-wall-pts) ; physics: 1.25t non-powered structure lane
@@ -6892,11 +7038,11 @@
     (values tx-f ty-f cx cy px py ox oy exp-h))
   (define picked
     (cond
-      ;; 1. Mineral-Pocket Tech Tuck (Pool, RoachWarren, BanelingNest, HydraDen, LurkerDen, Spire, InfestationPit, UltraCavern, plus Evo vs Terran or in-main)
+      ;; 1. Mineral-Pocket Tech Tuck (Pool, RoachWarren, BanelingNest, HydraDen, LurkerDen, Spire, InfestationPit, UltraCavern, plus Evo vs Terran/Zerg or in-main)
       [(or (memq canon '(spawning-pool roach-warren baneling-nest hydralisk-den lurker-den spire greater-spire infestation-pit ultralisk-cavern))
            (and (eq? canon 'evolution-chamber)
                 (not (eq? placement-dir 'natural-wall))
-                (or (memq enemy-race '(Terran terran))
+                (or (memq enemy-race '(Terran terran Zerg zerg))
                     (memq placement-dir '(main in-main-safe)))))
        (define pocket-pts (append (list (cons bx-f by-f) (cons min-cx min-cy)) local-geysers))
        (define pocket-x (/ (for/sum ([p (in-list pocket-pts)]) (car p)) (length pocket-pts)))
@@ -7409,7 +7555,8 @@
                                             #:map-grids [map-grids #f]
                                             #:frame [frame 0]
                                             #:enemy-race [enemy-race 'Unknown]
-                                            #:placement-dir [placement-dir 'auto])
+                                            #:placement-dir [placement-dir 'auto]
+                                            #:allow-choke-wall? [allow-choke-wall? #t])
   (define canon (if (symbol? bldg-sym) (sc2-canonical-structure-sym bldg-sym) bldg-sym))
   (define r-norm (normalize-simcity-race race canon))
   (define in-bx-f (exact->inexact base-x))
@@ -7525,7 +7672,7 @@
           (solve-protoss-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
                                      ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads
                                      min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors
-                                     map-grids enemy-race placement-dir frame)]
+                                     map-grids enemy-race placement-dir frame allow-choke-wall?)]
          [else
           (solve-zerg-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
                                   ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads

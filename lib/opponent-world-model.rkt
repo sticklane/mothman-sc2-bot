@@ -2674,11 +2674,61 @@
                    (and (>= bp 0.99) (<= frame 1950))
                    (and (>= bp 0.50) (<= frame 1450)))))
         (and (<= frame 2700) (>= early-zergling-cnt 6))))
-  ;; Clear early-pool latch cleanly once opponent has `>= 2` bases and no active Ling wave past `3:15` (`4368f`)
+  ;; Clear early-pool latch immediately on peaceful Pool-first -> Natural Hatchery (`<= 85s` natural
+  ;; start or `> 27s` non-12-Pool macro Pool-first) with `< 4` Zerglings seen and `0` near our side,
+  ;; or past `3:15` (`4368f`) once opponent has `>= 2` bases and `< 6` recent Zerglings.
+  (define total-zerglings-seen
+    (+ (for/sum ([rec (in-hash-values known-units)])
+         (if (eq? (tracked-enemy-unit-type rec) 'zergling) 1 0))
+       (hash-ref killed-unit-counts-ht 'zergling 0)
+       (for/sum ([u (in-list enemy-units)] #:when (hash? u))
+         (define tag (hash-ref u 'id 0))
+         (if (and (or (not (exact-integer? tag)) (<= tag 0))
+                  (eq? (sc2-canonical-unit-sym (unit-type-sym u)) 'zergling))
+             1 0))))
+  (define zergling-near-our-side?
+    (or (for/or ([rec (in-hash-values known-units)])
+          (and (eq? (tracked-enemy-unit-type rec) 'zergling)
+               (let ([ux (tracked-enemy-unit-x rec)]
+                     [uy (tracked-enemy-unit-y rec)])
+                 (< (min (dist2 ux uy base-x base-y) (dist2 ux uy nat-x nat-y))
+                    (dist2 ux uy enemy-x enemy-y)))))
+        (for/or ([u (in-list enemy-units)] #:when (hash? u))
+          (and (eq? (sc2-canonical-unit-sym (unit-type-sym u)) 'zergling)
+               (let ([ux (exact->inexact (hash-ref u 'x enemy-x))]
+                     [uy (exact->inexact (hash-ref u 'y enemy-y))])
+                 (< (min (dist2 ux uy base-x base-y) (dist2 ux uy nat-x nat-y))
+                    (dist2 ux uy enemy-x enemy-y)))))))
+  (define earliest-exp-th-start-f
+    (if (pair? dedup-exp-th-start-frames)
+        (car dedup-exp-th-start-frames)
+        (for/fold ([best #f]) ([b (in-list enemy-bldgs)] #:when (hash? b))
+          (define ct (sc2-canonical-structure-sym (unit-type-sym b)))
+          (define bx (exact->inexact (hash-ref b 'x enemy-x)))
+          (define by (exact->inexact (hash-ref b 'y enemy-y)))
+          (if (and (hash-has-key? TOWNHALL-SYM-SET ct)
+                   (> (dist2 bx by enemy-x enemy-y) 196.0)) ; physics: > 14.0t^2 from enemy main
+              (let* ([bp (max 0.0 (min 1.0 (exact->inexact (hash-ref b 'build-progress 1.0))))]
+                     [sf (max 0 (- frame (exact-round (* bp (structure-build-frames ct)))))])
+                (if (or (not best) (< sf best)) sf best))
+              best))))
+  (define earliest-pool-start-f
+    (for/fold ([best #f]) ([rec (in-hash-values known-bldgs)])
+      (if (eq? (tracked-enemy-bldg-canon-type rec) 'spawning-pool)
+          (let ([sf (tracked-enemy-bldg-start-frame rec)])
+            (if (or (not best) (< sf best)) sf best))
+          best)))
+  (define peaceful-pool-first-nat?
+    (and (>= confirmed-bases 2) ; physics: >= 2 confirmed enemy bases (main + natural Hatchery)
+         (< total-zerglings-seen 4) ; pro-data: < 4 Zerglings seen on defensive Pool-first
+         (not zergling-near-our-side?)
+         (or (and earliest-exp-th-start-f (<= earliest-exp-th-start-f 1904)) ; pro-data: <= 85.0s (1904f) natural Hatchery start
+             (and earliest-pool-start-f (> earliest-pool-start-f 605))))) ; pro-data: > 27.0s (605f) non-12-Pool macro Pool-first
   (define early-pool-cleared-peaceful?
-    (and (>= confirmed-bases 2)
-         (> frame 4368)
-         (< recent-zergling-cnt 6)))
+    (or peaceful-pool-first-nat?
+        (and (>= confirmed-bases 2)
+             (> frame 4368) ; pro-data: > 3:15 (4368f) peaceful 2-base expiry
+             (< recent-zergling-cnt 6))))
   (define early-pool-latched?
     (and (not early-pool-cleared-peaceful?)
          (or prev-early-pool? early-pool-now?)))
@@ -2839,13 +2889,32 @@
              (< stale-ring-pads-now 3))))
   ;; Do NOT collapse `eff-bases` or trigger `0.85` all-in unseen weight purely from unverified
   ;; natural/3rd sight-cliff checks (`overdue-pad-clear-verified?` requires flyer, verified elevation,
-  ;; or direct on-pad vision <= 5.0t).
+  ;; or direct on-pad vision <= 5.0t). Cap 1-base double-gas inference at `<= 6384f` (`4:45`)
+  ;; whenever enemy natural/ring expansion pads are unscouted or stale (`> 1344f` = `60s`).
+  (define (belief-pad-stale-or-unscouted? pd)
+    (and pd
+         (not (eq? (pad-belief-entry-state pd) 'confirmed-base))
+         (or (not (eq? (pad-belief-entry-state pd) 'confirmed-empty))
+             (< (pad-belief-entry-last-cleared-frame pd) 0)
+             (> (- frame (pad-belief-entry-last-cleared-frame pd)) 1344)))) ; physics: > 60.0s (1344f) stale pad check
+  (define enemy-exp-pads-unscouted-or-stale?
+    (if (pair? cur-ring-pads)
+        (or (>= stale-ring-pads-now 2) ; physics: >= 2 stale/unscouted outer ring pads (> 60s)
+            (belief-pad-stale-or-unscouted? nat-pad))
+        (or (belief-pad-stale-or-unscouted? nat-pad)
+            (belief-pad-stale-or-unscouted? third-pad))))
+  (define one-base-double-gas-blocks-expand?
+    (and (= confirmed-bases 1)
+         (>= confirmed-geyser-cnt 2)
+         (>= frame 3584) ; pro-data: 1-base 2-gas cutoff 2:40 (3584f)
+         (or (<= frame 6384) ; pro-data: 4:45 (6384f) upper cap when enemy expansion pads are stale/unscouted
+             (not enemy-exp-pads-unscouted-or-stale?))))
   (define stopped-expanding?
     (or early-worker-rush-active?
         (and (< confirmed-bases happy-bases)
              (or overdue-pad-clear-verified?
                  prod-surge-blocks-expand?
-                 (and (= confirmed-bases 1) (>= confirmed-geyser-cnt 2) (>= frame 3584)))))) ; pro-data: 1-base 2-gas cutoff 2:40
+                 one-base-double-gas-blocks-expand?))))
 
   (define unscouted-expansion-ambiguity?
     (and (< confirmed-bases happy-bases)
@@ -3331,7 +3400,7 @@
          (not enemy-lost-expansion?)
          (or early-worker-rush-active?
              prod-surge-blocks-expand?
-             (and (= confirmed-bases 1) (>= confirmed-geyser-cnt 2) (>= frame 3584)) ; pro-data: confirmed 1-base 2-gas all-in
+             one-base-double-gas-blocks-expand?
              (and overdue-pad-clear-verified? (>= confirmed-bases 2) (>= f-sec 390.0))))) ; pro-data: confirmed no-3rd past 6:30
   (define bank-raw-min
     (+ 125

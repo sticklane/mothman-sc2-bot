@@ -21,6 +21,7 @@
          "../lib/tactics/squad-micro.rkt"
          "../lib/tactics/tactics-engine.rkt"
          "../lib/tactics/order-ledger.rkt"
+         "../lib/tactics/transport-drop-micro.rkt"
          "../lib/tactics/concave-positioning.rkt")
 
 (define (mk-unit id sym x y
@@ -2514,10 +2515,11 @@
   (define res-med (step-tactics-engine! eng-med fp-med #f #f (struct-copy fairplay-tactical-budget bud-vk [frame 1400]) #f))
   (define med-mv
     (findf (lambda (b)
-             (and (eq? (tactical-command-batch-kind b) 'batch-move)
+             (and (eq? (tactical-command-batch-kind b) 'batch-attack-pos)
+                  (eq? (tactical-command-batch-ability-sym b) 'attack)
                   (memv 46099 (tactical-command-batch-unit-tags b))))
            (tactics-step-result-command-batches res-med)))
-  (check-not-false med-mv "Unloaded Medivac receives rear bio tether batch-move")
+  (check-not-false med-mv "Unloaded Medivac receives rear bio Scan-Move tether (batch-attack-pos)")
   (check-true (< (tactical-command-batch-target-x med-mv) 77.0))
 
   ;; 4. Melee anti-cliff-Reaper hold (#381 #16): 8 Zerglings (z=8.0) vs 3 cliff Reapers (z=10.0) hold perimeter (0 attack!)
@@ -3064,7 +3066,7 @@
                "Forward shade into >=2 heavy armored blockers at 0.75..1.25 parity must be HARD BANNED")
   ;; Terminal window (age = 130f in 116..152f) shade cancel (2594) when enemies at shade > 1.10x Adept pack value
   (define st-can (make-squad-ability-state))
-  (hash-set! ADEPT-SHADE-BIRTH-HT 74888 (- 9300 130))
+  (hash-set! (squad-ability-state-adept-shade-birth-ht st-can) 74888 (- 9300 130))
   (define live-shade (hash-set* (mk-unit 74888 'adept-phase-shift 95.0 95.0) 'unit_type 311 'birth-frame (- 9300 130)))
   (define ambush-enemies (for/list ([i (in-range 6)]) (mk-unit (+ 74910 i) 'roach 95.5 (+ 94.0 (* 0.4 i)))))
   (define fp-can (build-frame-perception 9300 (cons live-shade adepts-4) (list (mk-bldg 74000 'nexus 32.5 32.5))
@@ -3117,6 +3119,149 @@
                              (= (tactical-command-batch-target-tag b) 75801)))
                       (tactics-step-result-command-batches res-rk-e))
                "Rock clearing must NEVER fire when an enemy is within 20.0t"))
+
+(test-case "Wave 36 (1): 12-point dead-air corner sweep routed exclusively to flyers & cleared ONLY on <=9.0t arrival"
+  (define ring-12 (compute-air-corner-sweep-ring 4.0 4.0 196.0 196.0))
+  (check-equal? (length ring-12) 12 "Must generate 12 dead-air border, midpoint & quarter-corner waypoints")
+  (check-not-false (member '(10.0 . 10.0) ring-12))
+  (check-not-false (member '(190.0 . 10.0) ring-12))
+  (check-not-false (member '(10.0 . 190.0) ring-12))
+  (check-not-false (member '(190.0 . 190.0) ring-12))
+  (define reg-ac (make-squad-registry))
+  (define zerg-home (list (mk-bldg 86001 'hatchery 32.5 32.5)))
+  (define roaches-6 (for/list ([i (in-range 6)]) (mk-unit (+ 86101 i) 'roach 158.0 (+ 157.0 (* 0.5 i)))))
+  (define mutas-3
+    (for/list ([i (in-range 3)])
+      (hash-set (mk-unit (+ 86201 i) 'mutalisk 40.0 (+ 40.0 (* 0.6 i)) #:z 10.0) 'flying? #t)))
+  (define ovl-1 (hash-set (mk-unit 86301 'overlord 24.0 24.0 #:z 10.0) 'flying? #t))
+  (define intent-ac
+    (make-default-macro-tactical-intent #:defend-bases-xy '((32.5 . 32.5)) #:primary-objective-xy '(160.0 . 160.0)))
+  (define fp-ac1 (build-frame-perception 9000 (cons ovl-1 (append roaches-6 mutas-3)) zerg-home '() '()
+                                         #:supply-used 42.0 #:supply-cap 66.0 #:race 'Zerg))
+  (step-squad-registry! reg-ac fp-ac1 #f intent-ac)
+  ;; Flying Overlord enters recon-scout; flying Mutalisks enter harass-prong-a; ground Roaches stay in main-army!
+  (check-equal? (squad-registry-owner-of reg-ac 86301) 'recon-scout)
+  (check-equal? (squad-registry-owner-of reg-ac 86201) 'harass-prong-a)
+  (check-equal? (squad-registry-owner-of reg-ac 86101) 'main-army)
+  (define rc-sq (hash-ref (squad-registry-squads reg-ac) 'recon-scout))
+  (define ha-sq (hash-ref (squad-registry-squads reg-ac) 'harass-prong-a))
+  (define ma-sq (hash-ref (squad-registry-squads reg-ac) 'main-army))
+  (define rc-tgt1 (cons (squad-record-objective-x rc-sq) (squad-record-objective-y rc-sq)))
+  (define ha-tgt1 (cons (squad-record-objective-x ha-sq) (squad-record-objective-y ha-sq)))
+  (define ma-tgt1 (cons (squad-record-objective-x ma-sq) (squad-record-objective-y ma-sq)))
+  (check-not-false (member rc-tgt1 (hash-ref (squad-registry-visited-sweep-pads reg-ac) 'air-corner-ring-pts '())))
+  (check-not-false (member ha-tgt1 (hash-ref (squad-registry-visited-sweep-pads reg-ac) 'air-corner-ring-pts '())))
+  (check-false (member ma-tgt1 (hash-ref (squad-registry-visited-sweep-pads reg-ac) 'air-corner-ring-pts '()))
+               "Ground main-army must NEVER be routed to unpathable dead-air corner waypoints")
+  ;; Advance > 672f (f=9800) WITHOUT any unit reaching <=9.0t of rc-tgt1 -> corner MUST NOT time out as visited!
+  (define fp-ac2 (build-frame-perception 9800 (cons ovl-1 (append roaches-6 mutas-3)) zerg-home '() '()
+                                         #:supply-used 42.0 #:supply-cap 66.0 #:race 'Zerg))
+  (step-squad-registry! reg-ac fp-ac2 #f intent-ac)
+  (check-equal? (cons (squad-record-objective-x rc-sq) (squad-record-objective-y rc-sq)) rc-tgt1
+                "Dead-air corner waypoint must NOT mark visited on >672f timeout")
+  ;; Move flying Overlord within <=9.0t of rc-tgt1 -> clears rc-tgt1 and rotates to next corner!
+  (define ovl-arr (hash-set (mk-unit 86301 'overlord (+ (car rc-tgt1) 5.0) (+ (cdr rc-tgt1) 5.0) #:z 10.0) 'flying? #t))
+  (define fp-ac3 (build-frame-perception 9850 (cons ovl-arr (append roaches-6 mutas-3)) zerg-home '() '()
+                                         #:supply-used 42.0 #:supply-cap 66.0 #:race 'Zerg))
+  (step-squad-registry! reg-ac fp-ac3 #f intent-ac)
+  (check-not-equal? (cons (squad-record-objective-x rc-sq) (squad-record-objective-y rc-sq)) rc-tgt1
+                    "Dead-air corner waypoint must clear once flyer arrives within <=9.0t"))
+
+(test-case "Wave 36 (2): Detector <=front_ally+0.5t stealth clamp, <=11t AA retreat, Medivac Scan-Move & Obs#2 AA guard"
+  ;; (a) Overseer + Medivac + Raven escorting Marines (x=80) near LurkerBurrowed (x=92):
+  ;;     Overseer clamped <= 80.5 (front_ally + 0.5t); Medivac escorts behind via batch-attack-pos; Raven stays <= 78.0!
+  (define st-det (make-squad-ability-state))
+  (define bio-6 (for/list ([i (in-range 6)]) (mk-unit (+ 87001 i) 'marine 80.0 (+ 78.5 (* 0.5 i)))))
+  (define ovsr-u (hash-set (mk-unit 87101 'overseer 74.0 80.0 #:z 10.0) 'flying? #t))
+  (define med-u (hash-set (mk-unit 87102 'medivac 72.0 80.0 #:energy 50.0 #:cargo 0 #:z 10.0) 'flying? #t))
+  (define rav-u (hash-set (mk-unit 87103 'raven 81.0 80.0 #:energy 85.0 #:z 10.0) 'flying? #t))
+  (define lurk-b (mk-unit 87901 'lurker-burrowed 92.0 80.0 #:burrowed? #t #:cloak 1))
+  (define fp-det (build-frame-perception 4000 (append bio-6 (list ovsr-u med-u rav-u))
+                                         (list (mk-bldg 87000 'command-center 32.5 32.5))
+                                         (list lurk-b) '() #:race 'Terran))
+  (define sv-main (squad-view 'main-army 'commit '(87001 87002 87003 87004 87005 87006) #f 80.0 80.0 6.0 #f))
+  (define sv-det (squad-view 'detectors-support 'stage '(87101 87102 87103) 'main-army 75.5 80.0 4.0 #f))
+  (define bud-det (make-default-fairplay-tactical-budget
+                   #:frame 4000 #:cam-x 80.0 #:cam-y 80.0 #:camera-fixated? #t
+                   #:focused-squad-id 'main-army #:max-onscreen-batches 6 #:max-offscreen-batches 2))
+  (define det-bs (step-detector-support-tether! st-det fp-det sv-det (list sv-main sv-det) (hasheqv) bud-det #f))
+  (define ovsr-b (findf (lambda (b) (memv 87101 (tactical-command-batch-unit-tags b))) det-bs))
+  (define med-b  (findf (lambda (b) (memv 87102 (tactical-command-batch-unit-tags b))) det-bs))
+  (define rav-b  (findf (lambda (b) (memv 87103 (tactical-command-batch-unit-tags b))) det-bs))
+  (check-not-false ovsr-b "Overseer steps up to reveal stealth")
+  (check-true (<= (tactical-command-batch-target-x ovsr-b) 80.51)
+              (format "Overseer target-x (~a) must NEVER exceed front_ally + 0.5t (80.5)" (tactical-command-batch-target-x ovsr-b)))
+  (check-false (memv 87102 (tactical-command-batch-unit-tags ovsr-b)) "Medivac must NEVER join near-stealth detector tags")
+  (check-not-false med-b "Escort Medivac receives rear Scan-Move tether")
+  (check-equal? (tactical-command-batch-kind med-b) 'batch-attack-pos)
+  (check-true (<= 76.5 (tactical-command-batch-target-x med-b) 77.5) "Medivac escorts 2.5..3.5t behind front ground cluster")
+  (check-not-false rav-b "Non-casting energized Raven pulls back -2.0t behind main-army")
+  (check-true (<= (tactical-command-batch-target-x rav-b) 78.01))
+  ;; (b) <=11.0t enemy AA triggers immediate backward retreat for Observer, AND confirmed Turret keeps Obs#2 out of recon-scout!
+  (define obs-exp (hash-set (mk-unit 87201 'observer 80.0 80.0 #:z 10.0) 'flying? #t))
+  (define obs-2   (hash-set (mk-unit 87202 'observer 50.0 50.0 #:z 10.0) 'flying? #t))
+  (define e-turret (mk-bldg 87950 'missile-turret 88.5 80.0))
+  (define fp-aa (build-frame-perception 4100 (append bio-6 (list obs-exp obs-2))
+                                        (list (mk-bldg 87000 'nexus 32.5 32.5))
+                                        '() (list e-turret) #:race 'Protoss))
+  (define reg-aa (make-squad-registry))
+  (step-squad-registry! reg-aa fp-aa #f (make-default-macro-tactical-intent #:primary-objective-xy '(88.5 . 80.0)))
+  (check-equal? (squad-registry-owner-of reg-aa 87202) 'detectors-support
+                "Observer #2 must stay out of recon-scout once enemy Missile Turret is confirmed")
+  (define aa-bs
+    (step-detector-support-tether! st-det fp-aa
+                                   (squad-view 'detectors-support 'stage '(87201) 'main-army 80.0 80.0 1.0 #f)
+                                   (list sv-main) (hasheqv) (struct-copy fairplay-tactical-budget bud-det [frame 4100]) #f))
+  (define obs-flee (findf (lambda (b) (memv 87201 (tactical-command-batch-unit-tags b))) aa-bs))
+  (check-not-false obs-flee "Observer within <=11.0t of Missile Turret retreats immediately")
+  (check-true (< (tactical-command-batch-target-x obs-flee) 75.0)))
+
+(test-case "Wave 36 (3): Fair-Play v2 913/1408 transport unloads, sync-transport-tracker! dwell & isolated ability-state"
+  (define st-tr (make-squad-ability-state))
+  (define wp-loaded
+    (hash-set* (mk-unit 88001 'warp-prism 100.0 100.0 #:hp 20.0 #:max-hp 80.0 #:shield 0.0 #:cargo 4 #:z 10.0)
+               'flying? #t 'passengers (list 88011 88012)))
+  (define ovt-loaded
+    (hash-set* (mk-unit 88002 'overlord-transport 104.0 100.0 #:hp 40.0 #:max-hp 200.0 #:cargo 4 #:z 10.0)
+               'flying? #t 'passengers (list 88021 88022)))
+  (define wp-phased
+    (hash-set (mk-unit 88003 'warp-prism-phasing 60.0 60.0 #:z 10.0) 'flying? #t))
+  (define bud-tr1 (make-default-fairplay-tactical-budget
+                   #:frame 5000 #:cam-x 102.0 #:cam-y 100.0 #:camera-fixated? #f
+                   #:focused-squad-id 'harass-prong-a #:max-onscreen-batches 4))
+  (define fp-tr1 (build-frame-perception 5000 (list wp-loaded ovt-loaded wp-phased) '() '() '() #:race 'Protoss))
+  (define sv-tr (squad-view 'harass-prong-a 'commit '(88001 88002) #f 102.0 100.0 4.0 #f))
+  ;; Step 1 (f=5000, off-camera): sync-transport-tracker! records initial pickup & prism phase start!
+  (step-squad-abilities! st-tr fp-tr1 sv-tr bud-tr1 #f #:max-batches 4)
+  ;; Step 2 (f=5060, on-camera): carry-dwell is now 60f (>=56f) and prism-phase-dwell is 60f!
+  (define fp-tr2 (build-frame-perception 5060 (list wp-loaded ovt-loaded wp-phased) '() '() '() #:race 'Protoss))
+  (define bud-tr2 (struct-copy fairplay-tactical-budget bud-tr1 [frame 5060] [camera-fixated? #t]))
+  (define-values (tr-bs _tr-act) (step-squad-abilities! st-tr fp-tr2 sv-tr bud-tr2 #f #:max-batches 4))
+  (define trk (squad-ability-state-transport-tracker st-tr))
+  (check-equal? (transport-tracker-carry-dwell-frames trk 88001 '(88011 88012) 5060) 60)
+  (check-equal? (transport-tracker-prism-phase-dwell trk 88003 5060) 60)
+  (check-true (ormap (lambda (b)
+                       (and (equal? (tactical-command-batch-unit-tags b) '(88001))
+                            (eq? (tactical-command-batch-ability-sym b) 'warp-prism-unload-all-at)))
+                     tr-bs)
+              "WarpPrism must emit warp-prism-unload-all-at (913), never generic unload-all-at (3669)")
+  (check-true (ormap (lambda (b)
+                       (and (equal? (tactical-command-batch-unit-tags b) '(88002))
+                            (eq? (tactical-command-batch-ability-sym b) 'overlord-unload-all-at)))
+                     tr-bs)
+              "OverlordTransport must emit overlord-unload-all-at (1408), never generic unload-all-at (3669)")
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unload-all-at)) tr-bs))
+  ;; Instance isolation across dual-runtime squad-ability-state instances (mode-switch, shade-birth, nova-cast)
+  (define st-a (make-squad-ability-state))
+  (define st-b (make-squad-ability-state))
+  (hash-set! (squad-ability-state-mode-switch-last-frame-ht st-a) 901 6000)
+  (hash-set! (squad-ability-state-adept-shade-birth-ht st-a) 902 5950)
+  (set-squad-ability-state-latest-ally-nova-cast! st-a (vector 6000 88.0 88.0))
+  (check-false (hash-has-key? (squad-ability-state-mode-switch-last-frame-ht st-b) 901))
+  (check-false (hash-has-key? (squad-ability-state-adept-shade-birth-ht st-b) 902))
+  (define fp-empty (build-frame-perception 6010 '() '() '() '() #:race 'Protoss))
+  (check-not-false (active-ally-nova-camera-request fp-empty st-a))
+  (check-false (active-ally-nova-camera-request fp-empty st-b) "Nova cast state must NEVER leak across instances"))
 
 ))
 

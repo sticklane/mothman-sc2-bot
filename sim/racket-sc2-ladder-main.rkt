@@ -1188,8 +1188,8 @@
                      (define now-ms (current-inexact-monotonic-milliseconds))
                      (values (reverse cmds) "" 'none "" #f now-ms now-ms)]
                     [else
-                     ;; Step clean-sheet v2 cognitive architecture
-                     (define step-res (step-live-bot-runtime! runtime obs-hash))
+                     ;; Step clean-sheet v2 cognitive architecture (skip dead S-exp roundtrip on 1:1 raw wire)
+                     (define step-res (step-live-bot-runtime! runtime obs-hash #:skip-sexp-roundtrip? #t))
                      (when (and skip-build-order? (hash-ref step-res 'arena-reset? #f))
                        (set! wire-apm-gov (make-wire-apm-governor)))
                      (define rt1 (current-inexact-monotonic-milliseconds))

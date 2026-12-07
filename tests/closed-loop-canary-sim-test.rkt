@@ -257,14 +257,17 @@
   (check-equal? (length (canary-world-units w1)) (length (canary-world-units w2)))
   (check-equal? (length (canary-world-buildings w1)) (length (canary-world-buildings w2))))
 
-(test-case "all 10 canonical Canary-10 scenarios are registered and Wave 34/35 physics + telemetry pass"
-  (check-equal? (length CANONICAL-CANARY10-SCENARIOS) 10)
-  (check-equal? CANONICAL-CANARY8-SCENARIOS CANONICAL-CANARY10-SCENARIOS)
-  (check-equal? CANONICAL-CANARY6-SCENARIOS CANONICAL-CANARY10-SCENARIOS)
-  (check-not-false (memq 'all_scout_peel_and_poke_harvest_parity CANONICAL-CANARY10-SCENARIOS))
-  (check-not-false (memq 'zvz_roach_safe_pocket_and_weapons_on CANONICAL-CANARY10-SCENARIOS))
-  (check-not-false (memq 'pvp_robo_headroom_gs_nova_and_recall CANONICAL-CANARY10-SCENARIOS))
-  (check-not-false (memq 'proxy_4gate_adept_cancel_uproot_and_rocks CANONICAL-CANARY10-SCENARIOS))
+(test-case "all 12 canonical Canary-12 scenarios are registered and Wave 34/35/36 physics + telemetry pass"
+  (check-equal? (length CANONICAL-CANARY12-SCENARIOS) 12)
+  (check-equal? CANONICAL-CANARY10-SCENARIOS CANONICAL-CANARY12-SCENARIOS)
+  (check-equal? CANONICAL-CANARY8-SCENARIOS CANONICAL-CANARY12-SCENARIOS)
+  (check-equal? CANONICAL-CANARY6-SCENARIOS CANONICAL-CANARY12-SCENARIOS)
+  (check-not-false (memq 'all_scout_peel_and_poke_harvest_parity CANONICAL-CANARY12-SCENARIOS))
+  (check-not-false (memq 'zvz_roach_safe_pocket_and_weapons_on CANONICAL-CANARY12-SCENARIOS))
+  (check-not-false (memq 'pvp_robo_headroom_gs_nova_and_recall CANONICAL-CANARY12-SCENARIOS))
+  (check-not-false (memq 'proxy_4gate_adept_cancel_uproot_and_rocks CANONICAL-CANARY12-SCENARIOS))
+  (check-not-false (memq 'zvt_200cap_antilift_and_creep_retry CANONICAL-CANARY12-SCENARIOS))
+  (check-not-false (memq 'tvt_deepfog_upgs_reland_and_protoss_perf CANONICAL-CANARY12-SCENARIOS))
 
   ;; Quick physics check on Wave 35 abilities (76 GS, 2346 Nova, 3757 Recall, 2544/2594 Adept, 1725/1729 Spine)
   (define wp (make-canary-world 'pvp_robo_headroom_gs_nova_and_recall 'unit_w35 'Protoss 'Protoss))
@@ -293,6 +296,24 @@
   (check-equal? (count (lambda (u) (and (> (canary-unit-hp u) 0.0) (eq? (canary-unit-type u) 'adept-phase-shift)))
                        (canary-world-units wp))
                 0)
+
+  ;; Wave 36 physics check: WarpPrism 913 unload & Corruptor air weapon vs FactoryFlying
+  (define prm0 (spawn-unit! wp 1 'warp-prism 80.0 80.0))
+  (set-canary-unit-in-bunker-tag! imm0 (canary-unit-tag prm0))
+  (execute-wire-commands!
+   wp
+   (fairplay-step-result
+    #f
+    (list (fairplay-unit-cmd 913 'point 82.0 81.0 0 (list (canary-unit-tag prm0)) #f))
+    (mk-fb 16 80.0 80.0)
+    (fairplay-telemetry 1 0 1 1 0 0 0 0.0 0.0 0.0)))
+  (check-false (canary-unit-in-bunker-tag imm0))
+  (check-equal? (canary-unit-x imm0) 82.0)
+  (define ff0 (spawn-bldg! wp 2 'factory-flying 120.0 120.0 #:ready? #t))
+  (set-canary-bldg-flying?! ff0 #t)
+  (spawn-unit! wp 1 'corruptor 116.0 120.0 #:order-ab 23 #:order-tx 120.0 #:order-ty 120.0)
+  (advance-world-physics! wp 32)
+  (check-true (< (canary-bldg-hp ff0) 1250.0))
 
   (define sr
     (run-canary-subrun 'all_scout_peel_and_poke_harvest_parity 'short_smoke 'Zerg 'Zerg 85.0 #:dt-frames 8))

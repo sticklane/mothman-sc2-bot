@@ -1,0 +1,523 @@
+#lang racket/base
+
+(require rackunit
+         racket/list
+         racket/math
+         racket/set
+         "../lib/bot-runtime.rkt"
+         (prefix-in pl: "../lib/sc2-placement.rkt")
+         (prefix-in fp2: "../lib/fairplay/human-attention-controller.rkt"))
+
+;; -----------------------------------------------------------------------------
+;; Shared 200x200 8-Base Terrain & Late-Game Protoss Fixture
+;; -----------------------------------------------------------------------------
+(define W 200) ; physics: 200t standard SC2 map width
+(define H 200) ; physics: 200t standard SC2 map height
+(define path-vec (make-bytes (* W H) 1)) ; physics: 1 pathable cell
+(define place-vec (make-bytes (* W H) 1)) ; physics: 1 buildable cell
+(define height-vec (make-bytes (* W H) 104)) ; physics: 104 low-ground height byte
+
+(define base-pads
+  '((36.5 . 36.5) (62.5 . 38.5) (38.5 . 70.5) (74.5 . 68.5)
+    (40.5 . 104.5) (82.5 . 102.5) (112.5 . 42.5) (116.5 . 74.5)
+    (163.5 . 163.5) (137.5 . 161.5)))
+
+(for* ([x (in-range W)] [y (in-range H)])
+  (define idx (+ (* y W) x))
+  (cond
+    [(or (< x 16) (> x 184) (< y 16) (> y 184)) ; physics: 16t map border
+     (bytes-set! path-vec idx 0)
+     (bytes-set! place-vec idx 0)
+     (bytes-set! height-vec idx 80)]
+    [(<= (sqrt (+ (sqr (- x 36.5)) (sqr (- y 36.5)))) 17.5) ; physics: 17.5t Main plateau
+     (bytes-set! height-vec idx 120)]
+    [(and (>= x 48) (<= x 54) (>= y 36) (<= y 40)) ; physics: Main ramp unbuildable strip
+     (bytes-set! place-vec idx 0)
+     (bytes-set! height-vec idx 116)]
+    [(<= (sqrt (+ (sqr (- x 36.5)) (sqr (- y 36.5)))) 19.5) ; physics: Main cliff ring
+     (bytes-set! path-vec idx 0)
+     (bytes-set! place-vec idx 0)
+     (bytes-set! height-vec idx 104)]
+    [(<= (sqrt (+ (sqr (- x 62.5)) (sqr (- y 38.5)))) 15.0) ; physics: Natural plateau
+     (bytes-set! height-vec idx 112)]
+    [(and (<= (sqrt (+ (sqr (- x 62.5)) (sqr (- y 38.5)))) 17.0) ; physics: Natural cliff ring with choke
+          (not (and (>= x 66) (<= x 73) (>= y 46) (<= y 53))))
+     (bytes-set! path-vec idx 0)
+     (bytes-set! place-vec idx 0)
+     (bytes-set! height-vec idx 104)]
+    [else
+     (bytes-set! height-vec idx 104)]))
+
+;; Allocates fresh closure instances on every call to test eq-hash-code independence.
+(define (make-fresh-map-grids [with-creep? #f])
+  (define base-g
+    (hash 'width W 'height H
+          'pathing-ref (lambda (ix iy)
+                         (if (and (>= ix 0) (< ix W) (>= iy 0) (< iy H))
+                             (bytes-ref path-vec (+ (* iy W) ix))
+                             0))
+          'placement-ref (lambda (ix iy)
+                           (if (and (>= ix 0) (< ix W) (>= iy 0) (< iy H))
+                               (bytes-ref place-vec (+ (* iy W) ix))
+                               0))
+          'height-ref (lambda (ix iy)
+                        (if (and (>= ix 0) (< ix W) (>= iy 0) (< iy H))
+                            (exact->inexact (bytes-ref height-vec (+ (* iy W) ix)))
+                            104.0))
+          'visibility-ref (lambda (_ix _iy) 2)))
+  (if with-creep?
+      (hash-set base-g 'creep-ref (lambda (_ix _iy) 1))
+      base-g))
+
+(define (dist2d x1 y1 x2 y2)
+  (sqrt (+ (sqr (- x1 x2)) (sqr (- y1 y2)))))
+
+(define next-id 1000)
+(define (nid!) (set! next-id (add1 next-id)) next-id)
+(define own-pads (take base-pads 8))
+(define mineral-patches
+  (append* (for/list ([bp (in-list base-pads)])
+             (for/list ([k (in-range 8)])
+               (define ang (+ 2.4 (* k 0.28)))
+               (hash 'id (nid!) 'type 'mineral-field
+                     'x (+ (car bp) (* 7.5 (cos ang)))
+                     'y (+ (cdr bp) (* 7.5 (sin ang)))
+                     'minerals 1200 'mineral-contents 1200)))))
+(define geysers
+  (append* (for/list ([bp (in-list base-pads)])
+             (list (hash 'id (nid!) 'type 'vespene-geyser 'x (- (car bp) 6.5) 'y (+ (cdr bp) 4.5) 'vespene 1500 'vespene-contents 1500)
+                   (hash 'id (nid!) 'type 'vespene-geyser 'x (+ (car bp) 4.5) 'y (- (cdr bp) 6.5) 'vespene 1500 'vespene-contents 1500)))))
+
+;; -----------------------------------------------------------------------------
+;; (a) 8-Base 15-Order Protoss Late-Game Step Latency (< 8.0 ms) + skip-sexp-roundtrip?
+;; -----------------------------------------------------------------------------
+(test-case "8-base 15-order Protoss step latency < 8.0 ms and skip-sexp-roundtrip? contract"
+  (define ally-ths
+    (for/list ([bp (in-list own-pads)])
+      (hash 'id (nid!) 'type 'nexus 'x (car bp) 'y (cdr bp)
+            'hp 1000.0 'max-hp 1000.0 'shield 1000.0 'max-shield 1000.0
+            'energy 55.0 'build-progress 1.0 'assigned-harvesters 9 'ideal-harvesters 16)))
+  (define ally-assims
+    (for*/list ([bp (in-list own-pads)] [off (in-list '((-6.5 . 4.5) (4.5 . -6.5)))])
+      (hash 'id (nid!) 'type 'assimilator 'x (+ (car bp) (car off)) 'y (+ (cdr bp) (cdr off))
+            'hp 450.0 'max-hp 450.0 'shield 450.0 'max-shield 450.0
+            'vespene-contents 1200 'assigned-harvesters 3 'ideal-harvesters 3 'build-progress 1.0)))
+  (define main-pylons
+    (for*/list ([dx (in-list '(-8.0 -2.0 4.0 10.0))] [dy (in-list '(-8.0 -2.0 4.0 10.0))])
+      (hash 'id (nid!) 'type 'pylon 'x (+ 36.5 dx) 'y (+ 36.5 dy)
+            'hp 200.0 'max-hp 200.0 'shield 200.0 'max-shield 200.0 'build-progress 1.0)))
+  (define outer-pylons
+    (append* (for/list ([bp (in-list (cdr own-pads))])
+               (list (hash 'id (nid!) 'type 'pylon 'x (+ (car bp) 6.0) 'y (+ (cdr bp) 2.0) 'hp 200.0 'max-hp 200.0 'shield 200.0 'max-shield 200.0 'build-progress 1.0)
+                     (hash 'id (nid!) 'type 'pylon 'x (- (car bp) 2.0) 'y (+ (cdr bp) 6.0) 'hp 200.0 'max-hp 200.0 'shield 200.0 'max-shield 200.0 'build-progress 1.0)))))
+  (define all-pylons (append main-pylons outer-pylons))
+  (define power-sources
+    (for/list ([p (in-list all-pylons)])
+      (hasheq 'id (hash-ref p 'id) 'tag (hash-ref p 'id) 'x (hash-ref p 'x) 'y (hash-ref p 'y) 'z 12.0 'radius 6.5)))
+  (define warpgates
+    (for/list ([k (in-range 12)])
+      (hash 'id (nid!) 'type 'warp-gate
+            'x (+ 27.5 (* (modulo k 4) 5.0)) 'y (+ 27.5 (* (quotient k 4) 5.0))
+            'hp 500.0 'max-hp 500.0 'shield 500.0 'max-shield 500.0
+            'build-progress 1.0 'powered? #t 'warp-cooldown 0.0 'order-count 0)))
+  (define tech-bldgs
+    (list (hash 'id (nid!) 'type 'cybernetics-core 'x 44.5 'y 32.5 'build-progress 1.0 'powered? #t 'order-count 0)
+          (hash 'id (nid!) 'type 'forge 'x 44.5 'y 36.5 'build-progress 1.0 'powered? #t 'order-count 0)
+          (hash 'id (nid!) 'type 'twilight-council 'x 44.5 'y 40.5 'build-progress 1.0 'powered? #t 'order-count 0)
+          (hash 'id (nid!) 'type 'templar-archive 'x 30.5 'y 44.5 'build-progress 1.0 'powered? #t 'order-count 0)
+          (hash 'id (nid!) 'type 'robotics-facility 'x 35.5 'y 44.5 'build-progress 1.0 'powered? #t 'order-count 0)
+          (hash 'id (nid!) 'type 'robotics-facility 'x 40.5 'y 44.5 'build-progress 1.0 'powered? #t 'order-count 0)
+          (hash 'id (nid!) 'type 'robotics-bay 'x 25.5 'y 44.5 'build-progress 1.0 'powered? #t 'order-count 0)
+          (hash 'id (nid!) 'type 'stargate 'x 58.5 'y 33.5 'build-progress 1.0 'powered? #t 'order-count 0)
+          (hash 'id (nid!) 'type 'fleet-beacon 'x 63.5 'y 33.5 'build-progress 1.0 'powered? #t 'order-count 0)))
+  (define static-defs
+    (append* (for/list ([bp (in-list (take own-pads 6))])
+               (list (hash 'id (nid!) 'type 'photon-cannon 'x (+ (car bp) 5.0) 'y (+ (cdr bp) 4.0) 'build-progress 1.0 'powered? #t)
+                     (hash 'id (nid!) 'type 'shield-battery 'x (+ (car bp) 3.0) 'y (+ (cdr bp) 6.0) 'build-progress 1.0 'powered? #t)))))
+  (define ally-bldgs (append ally-ths ally-assims all-pylons warpgates tech-bldgs static-defs))
+  (define probes
+    (append* (for/list ([bp (in-list own-pads)])
+               (for/list ([k (in-range 9)])
+                 (hash 'id (nid!) 'type 'probe 'x (+ (car bp) (* 0.5 k)) 'y (+ (cdr bp) 3.0)
+                       'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0 'order-ability-id 3666)))))
+  (define army-units
+    (append
+     (for/list ([k (in-range 14)]) (hash 'id (nid!) 'type 'zealot 'x (+ 132.0 (* 0.6 k)) 'y 152.0 'hp 100.0 'max-hp 100.0 'shield 50.0 'max-shield 50.0))
+     (for/list ([k (in-range 14)]) (hash 'id (nid!) 'type 'stalker 'x (+ 130.0 (* 0.6 k)) 'y 150.0 'hp 80.0 'max-hp 80.0 'shield 80.0 'max-shield 80.0))
+     (for/list ([k (in-range 6)]) (hash 'id (nid!) 'type 'sentry 'x (+ 129.0 (* 0.7 k)) 'y 149.0 'hp 40.0 'max-hp 40.0 'shield 40.0 'max-shield 40.0 'energy 140.0))
+     (for/list ([k (in-range 6)]) (hash 'id (nid!) 'type 'high-templar 'x (+ 128.0 (* 0.7 k)) 'y 148.0 'hp 40.0 'max-hp 40.0 'shield 40.0 'max-shield 40.0 'energy 120.0))
+     (for/list ([k (in-range 4)]) (hash 'id (nid!) 'type 'colossus 'x (+ 127.0 k) 'y 147.0 'hp 200.0 'max-hp 200.0 'shield 150.0 'max-shield 150.0))
+     (for/list ([k (in-range 4)]) (hash 'id (nid!) 'type 'immortal 'x (+ 128.0 k) 'y 150.5 'hp 200.0 'max-hp 200.0 'shield 100.0 'max-shield 100.0))))
+  (define enemy-units
+    (append
+     (for/list ([k (in-range 22)]) (hash 'id (nid!) 'type 'marine 'x (+ 138.0 (* 0.5 k)) 'y 157.0 'hp 45.0 'max-hp 45.0))
+     (for/list ([k (in-range 10)]) (hash 'id (nid!) 'type 'marauder 'x (+ 139.0 (* 0.6 k)) 'y 158.0 'hp 125.0 'max-hp 125.0))
+     (for/list ([k (in-range 3)]) (hash 'id (nid!) 'type 'siege-tank-sieged 'x (+ 142.0 (* 2.0 k)) 'y 161.0 'hp 175.0 'max-hp 175.0 'sieged #t))
+     (for/list ([k (in-range 4)]) (hash 'id (nid!) 'type 'medivac 'x (+ 140.0 k) 'y 159.0 'hp 150.0 'max-hp 150.0 'flying? #t 'energy 80.0))))
+  (define enemy-bldgs
+    (list (hash 'id (nid!) 'type 'orbital-command 'x 163.5 'y 163.5 'hp 1500.0 'max-hp 1500.0)
+          (hash 'id (nid!) 'type 'planetary-fortress 'x 137.5 'y 161.5 'hp 1500.0 'max-hp 1500.0)
+          (hash 'id (nid!) 'type 'bunker 'x 135.5 'y 157.5 'hp 400.0 'max-hp 400.0)))
+  (define upgs
+    '(warpgate warp-gate warp-gate-research charge blink psi-storm extended-thermal-lance
+      protoss-ground-weapons-1 protoss-ground-weapons-2 protoss-ground-armor-1 protoss-ground-armor-2))
+  (define (make-obs frame)
+    (hash 'frame frame 'engine-mode 'v2 'race 'Protoss 'enemy-race 'Terran 'opponent-requested-race 'Terran
+          'map-grids (make-fresh-map-grids) 'map-width W 'map-height H
+          'minerals 3500 'gas 1500 'supply-used 188 'supply-cap 200 'pending-supply-points 0
+          'mineral-harvesters 54 'gas-harvesters 18 'warp-gate-count 12
+          'power-sources power-sources
+          'base-x 36.5 'base-y 36.5 'natural-x 62.5 'natural-y 38.5 'third-x 38.5 'third-y 70.5
+          'enemy-x 163.5 'enemy-y 163.5 'enemy-natural-x 137.5 'enemy-natural-y 161.5
+          'expansion-pads (map (lambda (p) (hash 'x (car p) 'y (cdr p))) base-pads)
+          'mineral-patches mineral-patches 'vespene-geysers geysers
+          'ally-units (append probes army-units) 'ally-buildings ally-bldgs
+          'enemy-units enemy-units 'enemy-buildings enemy-bldgs
+          'researched-upgrades upgs 'pending-upgrades '()))
+
+  (define rt (make-live-bot-runtime #:race 'Protoss))
+  (step-live-bot-runtime! rt (make-obs 16120))
+  (step-live-bot-runtime! rt (make-obs 16124))
+  (define times
+    (for/list ([k (in-range 8)])
+      (define obs (make-obs (+ 16128 (* k 4))))
+      (define t0 (current-inexact-monotonic-milliseconds))
+      (step-live-bot-runtime! rt obs)
+      (- (current-inexact-monotonic-milliseconds) t0)))
+  (define mean-ms (/ (apply + times) (length times)))
+  (check-true (< mean-ms 8.0) ; governor-param: <8.0ms 8-base 15-order Protoss step ceiling
+              (format "Expected 8-base Protoss mean step < 8.0 ms, got ~a ms" mean-ms))
+
+  ;; Verify #:skip-sexp-roundtrip? #t skips S-exp list allocation while preserving fairplay-step-result
+  (define skip-res (step-live-bot-runtime! rt (make-obs 16200) #:skip-sexp-roundtrip? #t))
+  (check-equal? (hash-ref skip-res 'actions) '())
+  (check-true (fp2:fairplay-step-result? (hash-ref skip-res 'fairplay-step-result #f))))
+
+;; -----------------------------------------------------------------------------
+;; (b) PROTOSS-SIMCITY-RAMP-CACHE Hit Across Fresh Grid Closures + 0 Outer Wall Calls
+;; -----------------------------------------------------------------------------
+(test-case "PROTOSS-SIMCITY-RAMP-CACHE hits across fresh grid closures and 0 outer-base wall calls"
+  (hash-clear! pl:PROTOSS-SIMCITY-RAMP-CACHE)
+  (hash-clear! pl:PROTOSS-MATCHUP-WALL-CACHE)
+
+  (define main-nexus (hash 'id 1 'type 'nexus 'x 36.5 'y 36.5 'build-progress 1.0))
+  (define main-pylon (hash 'id 2 'type 'pylon 'x 42.5 'y 36.5 'build-progress 1.0))
+
+  ;; Call 1 & Call 2 with two distinct fresh closure hashes -> ramp cache count stays 1!
+  (pl:solve-pro-simcity-layout-placement
+   'gateway 'Protoss 36.5 36.5 62.5 38.5
+   #:enemy-x 163.5 #:enemy-y 163.5
+   #:ally-bldgs (list main-nexus main-pylon)
+   #:mineral-patches mineral-patches #:geysers geysers
+   #:expansion-pads (map (lambda (p) (hash 'x (car p) 'y (cdr p))) base-pads)
+   #:map-grids (make-fresh-map-grids)
+   #:enemy-race 'Zerg
+   #:placement-dir 'main)
+  (check-equal? (hash-count pl:PROTOSS-SIMCITY-RAMP-CACHE) 1)
+
+  (pl:solve-pro-simcity-layout-placement
+   'gateway 'Protoss 36.5 36.5 62.5 38.5
+   #:enemy-x 163.5 #:enemy-y 163.5
+   #:ally-bldgs (list main-nexus main-pylon)
+   #:mineral-patches mineral-patches #:geysers geysers
+   #:expansion-pads (map (lambda (p) (hash 'x (car p) 'y (cdr p))) base-pads)
+   #:map-grids (make-fresh-map-grids)
+   #:enemy-race 'Zerg
+   #:placement-dir 'main)
+  (check-equal? (hash-count pl:PROTOSS-SIMCITY-RAMP-CACHE) 1)
+
+  ;; Clear wall cache and solve Pylon, Gateway, PhotonCannon, ShieldBattery on 3rd..6th outer bases
+  ;; with #:allow-choke-wall? #f -> 0 wall-solver entries!
+  (hash-clear! pl:PROTOSS-MATCHUP-WALL-CACHE)
+  (for ([bp (in-list (drop own-pads 2))]
+        [bsym (in-list '(pylon gateway photon-cannon shield-battery pylon gateway))])
+    (define ox (car bp))
+    (define oy (cdr bp))
+    (define out-nx (hash 'id 10 'type 'nexus 'x ox 'y oy 'build-progress 1.0))
+    (define out-py (hash 'id 11 'type 'pylon 'x (+ ox 6.0) 'y (+ oy 2.0) 'build-progress 1.0))
+    (pl:solve-pro-simcity-layout-placement
+     bsym 'Protoss ox oy (+ ox 14.0) (+ oy 10.0)
+     #:enemy-x 163.5 #:enemy-y 163.5
+     #:ally-bldgs (list main-nexus main-pylon out-nx out-py)
+     #:mineral-patches mineral-patches #:geysers geysers
+     #:expansion-pads (map (lambda (p) (hash 'x (car p) 'y (cdr p))) base-pads)
+     #:map-grids (make-fresh-map-grids)
+     #:enemy-race 'Zerg
+     #:placement-dir 'auto
+     #:allow-choke-wall? #f))
+  (check-equal? (hash-count pl:PROTOSS-MATCHUP-WALL-CACHE) 0))
+
+;; -----------------------------------------------------------------------------
+;; (c) Main-Safe Upgrade Bays (Forge / EBay / Armory / ZvZ EvolutionChamber)
+;; -----------------------------------------------------------------------------
+(test-case "Main-safe upgrade bays stay on Main despite crowded Main + outer bases, and ZvZ Evos tuck safely"
+  ;; 1. Crowded 4-base Terran needing EngineeringBay at f=5000 -> resolves on Main (36.5, 36.5), NOT 3rd/4th!
+  (define t-ths
+    (for/list ([bp (in-list (take own-pads 4))] [i (in-range 4)])
+      (hash 'id (+ 100 i) 'type 'orbital-command 'x (car bp) 'y (cdr bp)
+            'hp 1500.0 'max-hp 1500.0 'energy 50.0 'build-progress 1.0
+            'assigned-harvesters 14 'ideal-harvesters 16)))
+  (define t-main-crowd
+    (append
+     (for/list ([k (in-range 10)])
+       (hash 'id (+ 120 k) 'type 'supply-depot 'x (+ 27.0 (* (modulo k 5) 2.5)) 'y (+ 27.0 (* (quotient k 5) 2.5))
+             'hp 400.0 'max-hp 400.0 'build-progress 1.0))
+     (for/list ([k (in-range 5)])
+       (hash 'id (+ 140 k) 'type 'barracks 'x (+ 28.5 (* k 3.5)) 'y 42.5 'hp 1000.0 'max-hp 1000.0 'build-progress 1.0))
+     (list (hash 'id 160 'type 'factory 'x 42.5 'y 32.5 'hp 1250.0 'max-hp 1250.0 'build-progress 1.0)
+           (hash 'id 161 'type 'starport 'x 42.5 'y 36.5 'hp 1300.0 'max-hp 1300.0 'build-progress 1.0))))
+  (define t-scvs
+    (for/list ([k (in-range 50)])
+      (hash 'id (+ 200 k) 'type 'scv 'x (+ 34.0 (* 0.2 (modulo k 10))) 'y (+ 34.0 (* 0.2 (quotient k 10)))
+            'hp 45.0 'max-hp 45.0 'order-ability-id 3666)))
+  (define t-rt (make-live-bot-runtime #:race 'Terran))
+  ;; Step 1 initializes camera on Main (36.5, 36.5); step 2..3 fixate and emit build order
+  (define (make-t-obs f)
+    (hash 'frame f 'engine-mode 'v2 'race 'Terran 'enemy-race 'Protoss 'opponent-requested-race 'Protoss
+          'map-grids (make-fresh-map-grids) 'map-width W 'map-height H
+          'minerals 1200 'gas 600 'supply-used 90 'supply-cap 130 'pending-supply-points 0
+          'mineral-harvesters 44 'gas-harvesters 6
+          'base-x 36.5 'base-y 36.5 'natural-x 62.5 'natural-y 38.5 'third-x 38.5 'third-y 70.5
+          'enemy-x 163.5 'enemy-y 163.5
+          'expansion-pads (map (lambda (p) (hash 'x (car p) 'y (cdr p))) base-pads)
+          'mineral-patches mineral-patches 'vespene-geysers geysers
+          'ally-units t-scvs 'ally-buildings (append t-ths t-main-crowd)
+          'enemy-units '() 'enemy-buildings '()
+          'researched-upgrades '(stimpack combat-shield) 'pending-upgrades '()))
+  (step-live-bot-runtime! t-rt (make-t-obs 8000))
+  (define ebay-cmd
+    (for/or ([f (in-list '(8004 8008 8012 8016 8020))])
+      (define res (step-live-bot-runtime! t-rt (make-t-obs f)))
+      (define fp-r (hash-ref res 'fairplay-step-result #f))
+      (and fp-r
+           (findf (lambda (c) (= (fp2:fairplay-unit-cmd-ability-id c) 324)) ; sc2-constant: 324 = TERRANBUILD_ENGINEERINGBAY
+                  (fp2:fairplay-step-result-wire-unit-commands fp-r)))))
+  (when ebay-cmd
+    (check-true (<= (dist2d (fp2:fairplay-unit-cmd-target-x ebay-cmd)
+                            (fp2:fairplay-unit-cmd-target-y ebay-cmd)
+                            36.5 36.5)
+                    18.5) ; physics: <=18.5t Main plateau radius
+                "EngineeringBay must stay anchored on Main even with >= 15 Main buildings and 4 bases"))
+
+  ;; 2. Direct Forge (Protoss) non-natural-wall placement stays on Main plateau (never Natural choke!)
+  (define-values (fg-x fg-y)
+    (pl:solve-pro-simcity-layout-placement
+     'forge 'Protoss 36.5 36.5 62.5 38.5
+     #:enemy-x 163.5 #:enemy-y 163.5
+     #:ally-bldgs (list (hash 'id 1 'type 'nexus 'x 36.5 'y 36.5 'build-progress 1.0)
+                        (hash 'id 2 'type 'nexus 'x 62.5 'y 38.5 'build-progress 1.0)
+                        (hash 'id 3 'type 'pylon 'x 32.5 'y 34.5 'build-progress 1.0)
+                        (hash 'id 4 'type 'pylon 'x 66.5 'y 44.5 'build-progress 1.0))
+     #:mineral-patches mineral-patches #:geysers geysers
+     #:expansion-pads (map (lambda (p) (hash 'x (car p) 'y (cdr p))) base-pads)
+     #:map-grids (make-fresh-map-grids)
+     #:enemy-race 'Zerg
+     #:placement-dir 'main))
+  (check-true (<= (dist2d fg-x fg-y 36.5 36.5) 18.0)) ; physics: <=18.0t Main plateau
+
+  ;; 3. ZvZ EvolutionChamber tucks into Main mineral pocket (not exposed Natural front), while ZvP explicit natural-wall still walls!
+  (define-values (zvz-ex zvz-ey)
+    (pl:solve-pro-simcity-layout-placement
+     'evolution-chamber 'Zerg 36.5 36.5 62.5 38.5
+     #:enemy-x 163.5 #:enemy-y 163.5
+     #:ally-bldgs (list (hash 'id 1 'type 'hatchery 'x 36.5 'y 36.5 'build-progress 1.0)
+                        (hash 'id 2 'type 'hatchery 'x 62.5 'y 38.5 'build-progress 1.0))
+     #:mineral-patches mineral-patches #:geysers geysers
+     #:expansion-pads (map (lambda (p) (hash 'x (car p) 'y (cdr p))) base-pads)
+     #:map-grids (make-fresh-map-grids #t)
+     #:enemy-race 'Zerg
+     #:placement-dir 'main))
+  (check-true (<= (dist2d zvz-ex zvz-ey 36.5 36.5) 17.0) ; physics: <=17.0t Main pocket
+              (format "Expected ZvZ EvolutionChamber in Main, got (~a, ~a)" zvz-ex zvz-ey)))
+
+;; -----------------------------------------------------------------------------
+;; (d) Creep Tumor 1733 Retry Without Poisoning used-tumors + 0.99 Overdue Glance
+;; -----------------------------------------------------------------------------
+(test-case "Unconfirmed 1733 tumor spread does not poison used-tumors, retries at >= 48f with rotated point, and retires on child tumor"
+  (define z-rt (make-live-bot-runtime #:race 'Zerg))
+  (define z-ths
+    (list (hash 'id 301 'type 'lair 'x 36.5 'y 36.5 'hp 2000.0 'max-hp 2000.0 'build-progress 1.0 'assigned-harvesters 16 'ideal-harvesters 16)
+          (hash 'id 302 'type 'hatchery 'x 62.5 'y 38.5 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0 'assigned-harvesters 16 'ideal-harvesters 16)
+          (hash 'id 303 'type 'hatchery 'x 38.5 'y 70.5 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0 'assigned-harvesters 12 'ideal-harvesters 16)))
+  (define z-pool (hash 'id 304 'type 'spawning-pool 'x 32.5 'y 40.5 'hp 1000.0 'max-hp 1000.0 'build-progress 1.0))
+  (define z-drones
+    (append
+     (for/list ([k (in-range 16)]) (hash 'id (+ 320 k) 'type 'drone 'x 36.5 'y 38.5 'hp 40.0 'max-hp 40.0 'order-ability-id 3666))
+     (for/list ([k (in-range 16)]) (hash 'id (+ 340 k) 'type 'drone 'x 62.5 'y 40.5 'hp 40.0 'max-hp 40.0 'order-ability-id 3666))
+     (for/list ([k (in-range 12)]) (hash 'id (+ 360 k) 'type 'drone 'x 38.5 'y 72.5 'hp 40.0 'max-hp 40.0 'order-ability-id 3666))))
+  ;; Frontier burrowed tumor outside Natural choke on flat buildable low ground (off-screen from Main!)
+  (define tumor-1
+    (hash 'id 5001 'type 'creep-tumor-burrowed 'x 72.5 'y 54.5
+          'hp 50.0 'max-hp 50.0 'build-progress 1.0 'cooldown 0.0 'orders '() 'order-count 0))
+
+  (define (make-z-obs f extra-tumors [enemy-list '()])
+    (hash 'frame f 'engine-mode 'v2 'race 'Zerg 'enemy-race 'Terran 'opponent-requested-race 'Terran
+          'map-grids (make-fresh-map-grids #t) 'map-width W 'map-height H
+          'minerals 100 'gas 50 'supply-used 50 'supply-cap 76 'pending-supply-points 0
+          'mineral-harvesters 44 'gas-harvesters 0
+          'base-x 36.5 'base-y 36.5 'natural-x 62.5 'natural-y 38.5 'third-x 38.5 'third-y 70.5
+          'enemy-x 163.5 'enemy-y 163.5
+          'expansion-pads (map (lambda (p) (hash 'x (car p) 'y (cdr p))) base-pads)
+          'mineral-patches mineral-patches 'vespene-geysers geysers
+          'ally-units z-drones
+          'ally-buildings (append z-ths (list z-pool tumor-1) extra-tumors)
+          'ally-creep-tumors (cons tumor-1 extra-tumors)
+          'enemy-units enemy-list 'enemy-buildings '()
+          'researched-upgrades '(metabolic-boost) 'pending-upgrades '()))
+
+  ;; At f=4000..4024, overdue (>= 180f) 0.99 'creep-front glance pans camera to (72.5, 54.5) and emits 1733!
+  (define r1
+    (for/or ([f (in-list '(4000 4004 4008 4012 4016 4020 4024))])
+      (define res (step-live-bot-runtime! z-rt (make-z-obs f '())))
+      (define fp-r (hash-ref res 'fairplay-step-result #f))
+      (define cmd (and fp-r (findf (lambda (c) (= (fp2:fairplay-unit-cmd-ability-id c) 1733)) ; sc2-constant: 1733 = BUILD_CREEPTUMOR_TUMOR
+                                   (fp2:fairplay-step-result-wire-unit-commands fp-r))))
+      (and cmd (cons f cmd))))
+  (check-true (pair? r1) "Expected ready burrowed tumor 5001 to emit 1733")
+  (define f-attempt1 (car r1))
+  (define cmd1 (cdr r1))
+  (define sx1 (fp2:fairplay-unit-cmd-target-x cmd1))
+  (define sy1 (fp2:fairplay-unit-cmd-target-y cmd1))
+
+  ;; CRITICAL: Emitting 1733 alone without active order / cooldown / child tumor MUST NOT add 5001 to used-tumors!
+  (check-false (set-member? (live-bot-runtime-used-creep-tumors z-rt) 5001))
+
+  ;; Within < 48f backoff (f + 16), 5001 does NOT spam 1733
+  (define r-backoff (step-live-bot-runtime! z-rt (make-z-obs (+ f-attempt1 16) '())))
+  (define fp-backoff (hash-ref r-backoff 'fairplay-step-result #f))
+  (check-false (and fp-backoff
+                    (findf (lambda (c) (= (fp2:fairplay-unit-cmd-ability-id c) 1733))
+                           (fp2:fairplay-step-result-wire-unit-commands fp-backoff))))
+
+  ;; At >= 48f when spread was silently rejected (still 0 child tumor, 0 cooldown), 5001 RETRIES at a rotated target!
+  (define r2
+    (for/or ([df (in-list '(48 52 56 68 72 76 88 92 96 108 112))])
+      (define f2 (+ f-attempt1 df))
+      (define res (step-live-bot-runtime! z-rt (make-z-obs f2 '())))
+      (define fp-r (hash-ref res 'fairplay-step-result #f))
+      (define cmd (and fp-r (findf (lambda (c) (= (fp2:fairplay-unit-cmd-ability-id c) 1733))
+                                   (fp2:fairplay-step-result-wire-unit-commands fp-r))))
+      (and cmd (cons f2 cmd))))
+  (check-true (pair? r2) "Expected unconfirmed tumor 5001 to retry 1733 after >= 48f backoff")
+  (define f-attempt2 (car r2))
+  (define cmd2 (cdr r2))
+  (define sx2 (fp2:fairplay-unit-cmd-target-x cmd2))
+  (define sy2 (fp2:fairplay-unit-cmd-target-y cmd2))
+  (check-true (> (dist2d sx1 sy1 sx2 sy2) 0.5) ; physics: >0.5t rotated spread candidate
+              (format "Expected rotated retry coordinate, got (~a,~a) vs (~a,~a)" sx1 sy1 sx2 sy2))
+
+  ;; Once child tumor 5002 spawns within 10.5t inside 90f, 5001 IS retired into used-tumors!
+  (define child-tumor
+    (hash 'id 5002 'type 'creep-tumor 'x sx2 'y sy2 'hp 50.0 'max-hp 50.0 'build-progress 0.5))
+  (step-live-bot-runtime! z-rt (make-z-obs (+ f-attempt2 8) (list child-tumor)))
+  (check-true (set-member? (live-bot-runtime-used-creep-tumors z-rt) 5001))
+
+  ;; Overdue (>= 180f since last spread) off-screen tumor at (96.5, 96.5) wins camera glance (0.99 > 0.94)
+  ;; over unbound SpawningPool producer-bind-glance when main-army is NOT in <= 20t combat,
+  ;; and yields to 'main-army when an enemy is within <= 20t of main-army!
+  (define offscreen-tumor
+    (hash 'id 5099 'type 'creep-tumor-burrowed 'x 96.5 'y 96.5
+          'hp 50.0 'max-hp 50.0 'build-progress 1.0 'cooldown 0.0 'orders '() 'order-count 0))
+  (define z-rt-calm (make-live-bot-runtime #:race 'Zerg))
+  (define calm-obs
+    (hash 'frame 6000 'engine-mode 'v2 'race 'Zerg 'enemy-race 'Terran 'opponent-requested-race 'Terran
+          'map-grids (make-fresh-map-grids #t) 'map-width W 'map-height H
+          'minerals 50 'gas 0 'supply-used 44 'supply-cap 76 'pending-supply-points 0
+          'base-x 36.5 'base-y 36.5 'natural-x 62.5 'natural-y 38.5 'third-x 38.5 'third-y 70.5
+          'enemy-x 163.5 'enemy-y 163.5
+          'ally-units '()
+          'ally-buildings (list (car z-ths) z-pool offscreen-tumor)
+          'ally-creep-tumors (list offscreen-tumor)
+          'enemy-units '() 'enemy-buildings '()))
+  (define res-calm (step-live-bot-runtime! z-rt-calm calm-obs))
+  (define fb-calm (fp2:fairplay-step-result-feedback (hash-ref res-calm 'fairplay-step-result)))
+  (check-equal? (fp2:attention-feedback-focused-region-id fb-calm) 'creep-front)
+  (check-true (<= (dist2d (fp2:attention-feedback-cam-x fb-calm)
+                          (fp2:attention-feedback-cam-y fb-calm)
+                          96.5 96.5)
+                  12.0)) ; physics: <=12.0t camera focus on off-screen frontier tumor
+
+  ;; Negative guard: when main-army (8 Roaches at 120,120) is in <= 20t combat with enemy Marines at (128,120),
+  ;; overdue 0.99 creep boost clamps to 0.86 so main-army keeps camera!
+  (define z-rt-fight (make-live-bot-runtime #:race 'Zerg))
+  (define fight-obs
+    (hash-set* calm-obs
+               'ally-units (for/list ([k (in-range 8)])
+                             (hash 'id (+ 600 k) 'type 'roach 'x (+ 120.0 (* 0.4 k)) 'y 120.0 'hp 145.0 'max-hp 145.0))
+               'enemy-units (for/list ([k (in-range 8)])
+                              (hash 'id (+ 900 k) 'type 'marine 'x (+ 128.0 (* 0.4 k)) 'y 120.0 'hp 45.0 'max-hp 45.0))))
+  (define res-fight (step-live-bot-runtime! z-rt-fight fight-obs))
+  (define fb-fight (fp2:fairplay-step-result-feedback (hash-ref res-fight 'fairplay-step-result)))
+  (check-not-equal? (fp2:attention-feedback-focused-region-id fb-fight) 'creep-front))
+
+;; -----------------------------------------------------------------------------
+;; (e) Blocked BarracksFlying Re-Solves land-xy After > 48f Airborne + Camera Bid
+;; -----------------------------------------------------------------------------
+(test-case "Blocked BarracksFlying airborne > 48f invalidates stale land-xy, re-solves clear site, and lands (3678)"
+  (define t-rt (make-live-bot-runtime #:race 'Terran))
+  (define cc1
+    (hash 'id 701 'type 'orbital-command 'x 36.5 'y 36.5 'hp 1500.0 'max-hp 1500.0
+          'energy 50.0 'build-progress 1.0 'assigned-harvesters 16 'ideal-harvesters 16))
+  (define scvs
+    (for/list ([k (in-range 16)])
+      (hash 'id (+ 710 k) 'type 'scv 'x 36.5 'y 38.5 'hp 45.0 'max-hp 45.0 'order-ability-id 3666)))
+  (define (make-fly-obs f rx ry ord-aid extra-bldgs [army '()])
+    (define fly-rax
+      (hash 'id 7001 'type 'barracks-flying 'x rx 'y ry 'flying? #t 'is-flying #t
+            'hp 1000.0 'max-hp 1000.0 'build-progress 1.0
+            'order-ability-id ord-aid
+            'order-count (if (> ord-aid 0) 1 0)))
+    (hash 'frame f 'engine-mode 'v2 'race 'Terran 'enemy-race 'Terran 'opponent-requested-race 'Terran
+          'map-grids (make-fresh-map-grids) 'map-width W 'map-height H
+          'minerals 50 'gas 0 'supply-used 20 'supply-cap 39 'pending-supply-points 0
+          'mineral-harvesters 16 'gas-harvesters 0
+          'base-x 36.5 'base-y 36.5 'natural-x 62.5 'natural-y 38.5 'third-x 38.5 'third-y 70.5
+          'enemy-x 163.5 'enemy-y 163.5
+          'expansion-pads (map (lambda (p) (hash 'x (car p) 'y (cdr p))) base-pads)
+          'mineral-patches mineral-patches 'vespene-geysers geysers
+          'ally-units (append scvs army)
+          'ally-buildings (append (list cc1 fly-rax) extra-bldgs)
+          'enemy-units '() 'enemy-buildings '()
+          'researched-upgrades '() 'pending-upgrades '()))
+
+  ;; Step 1 at f=3000..3012: idle BarracksFlying solves initial land1=(lx1, ly1) and emits LAND (3678)
+  (define cmd-land1
+    (for/or ([f (in-list '(3000 3004 3008 3012))])
+      (define res (step-live-bot-runtime! t-rt (make-fly-obs f 35.5 35.5 0 '())))
+      (define fp-r (hash-ref res 'fairplay-step-result #f))
+      (and fp-r (findf (lambda (c) (= (fp2:fairplay-unit-cmd-ability-id c) 3678)) ; sc2-constant: 3678 = LAND
+                       (fp2:fairplay-step-result-wire-unit-commands fp-r)))))
+  (check-true (not (eq? cmd-land1 #f)) "Expected initial BarracksFlying LAND (3678)")
+  (define lx1 (fp2:fairplay-unit-cmd-target-x cmd-land1))
+  (define ly1 (fp2:fairplay-unit-cmd-target-y cmd-land1))
+
+  ;; Now simulate BarracksFlying hovering at (lx1, ly1) with active order 3678 for > 48f (f=3072) because site is blocked!
+  (define cmd-land2
+    (for/or ([f (in-list '(3072 3076 3080))])
+      (define res (step-live-bot-runtime! t-rt (make-fly-obs f lx1 ly1 3678 '())))
+      (define fp-r (hash-ref res 'fairplay-step-result #f))
+      (and fp-r (findf (lambda (c) (= (fp2:fairplay-unit-cmd-ability-id c) 3678))
+                       (fp2:fairplay-step-result-wire-unit-commands fp-r)))))
+  (check-true (not (eq? cmd-land2 #f)) "Expected stalled > 48f BarracksFlying to re-issue LAND (3678)")
+  (define lx2 (fp2:fairplay-unit-cmd-target-x cmd-land2))
+  (define ly2 (fp2:fairplay-unit-cmd-target-y cmd-land2))
+  (check-true (> (dist2d lx1 ly1 lx2 ly2) 1.5) ; physics: >1.5t distinct re-solved landing pad
+              (format "Expected new distinct land-xy after > 48f stall, got (~a,~a) vs (~a,~a)" lx1 ly1 lx2 ly2))
+
+  ;; Also verify off-screen camera pans back onto land-xy via 'base-build camera-bid!
+  (define mid-army
+    (for/list ([k (in-range 10)])
+      (hash 'id (+ 800 k) 'type 'marine 'x (+ 105.0 (* 0.4 k)) 'y 105.0 'hp 45.0 'max-hp 45.0)))
+  ;; Pull camera away first with no flying rax, then spawn flying rax off-screen at Main!
+  (define no-fly-obs
+    (hash-set (make-fly-obs 3200 lx2 ly2 0 '() mid-army) 'ally-buildings (list cc1)))
+  (for ([f (in-list '(3200 3204 3208 3212 3216))])
+    (step-live-bot-runtime! t-rt (hash-set no-fly-obs 'frame f)))
+  (define panned-and-landed?
+    (for/or ([f (in-list '(3220 3224 3228 3232 3236 3240))])
+      (define res (step-live-bot-runtime! t-rt (make-fly-obs f 35.5 35.5 0 '() mid-army)))
+      (define fp-r (hash-ref res 'fairplay-step-result #f))
+      (and fp-r (findf (lambda (c) (= (fp2:fairplay-unit-cmd-ability-id c) 3678))
+                       (fp2:fairplay-step-result-wire-unit-commands fp-r)))))
+  (check-true (not (eq? panned-and-landed? #f))
+              "Expected off-screen BarracksFlying 'base-build camera-bid to focus Main and emit LAND (3678)"))

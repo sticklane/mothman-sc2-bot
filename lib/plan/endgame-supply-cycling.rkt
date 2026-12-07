@@ -102,6 +102,7 @@
  ;; 1. Dynamic Late-Game Worker Cap & Post-Maxout Trim
  compute-endgame-worker-cap
  evaluate-endgame-worker-trim-policy
+ compute-zerg-antilift-crawler-morphs
 
  ;; 2. Post-190-Supply Quality Ratchet & Supply-Freeing Raid Cycling
  evaluate-maxout-supply-cycling
@@ -813,6 +814,49 @@
     #:live-workers live-workers
     #:cheese-worker-cap cheese-worker-cap)))
 
+;; Active Zerg 200/200 pure-ground deadlock breaker against lifted/island stalemates:
+;; morphs 2..4 surplus Drones into Spore/Spine Crawlers on creep to free >= 4 supply immediately.
+(define SC2-ENDGAME-ANTILIFT-TRIM-MIN-SUPPLY  197.0) ; sc2-constant: >= 197/200 leaves < 4 supply for 2 flyers
+(define SC2-ENDGAME-ANTILIFT-MIN-FLYER-AA-SUP 4.0)   ; physics: 2 Mutalisks / Corruptors = 4.0 flyer-AA supply
+(define SC2-ENDGAME-ANTILIFT-MIN-MINERALS     400.0) ; physics: >= 400M funds crawlers + 2x Corruptor/Mutalisk
+(define SC2-ENDGAME-ANTILIFT-WORKER-FLOOR     16)    ; pro-data: preserve >= 16 mineral/gas Drones on active base
+
+(define (compute-zerg-antilift-crawler-morphs
+         #:race raw-race
+         #:supply-used raw-sup-used
+         #:ally-flyer-aa-supply raw-flyer-sup
+         #:minerals raw-minerals
+         #:workers raw-workers
+         #:spawning-pool-ready? [pool-ready? #t]
+         #:refusing-spore? [refusing-spore? #f]
+         #:refusing-spine? [refusing-spine? #f])
+  (define race (normalize-race-sym raw-race))
+  (define sup-used (exact->inexact raw-sup-used))
+  (define flyer-sup (exact->inexact raw-flyer-sup))
+  (define min-bank (exact->inexact raw-minerals))
+  (define workers (max 0 (inexact->exact (floor (exact->inexact raw-workers)))))
+  (cond
+    [(or (not (eq? race 'Zerg))
+         (not pool-ready?)
+         (and refusing-spore? refusing-spine?)
+         (< sup-used SC2-ENDGAME-ANTILIFT-TRIM-MIN-SUPPLY)
+         (>= flyer-sup SC2-ENDGAME-ANTILIFT-MIN-FLYER-AA-SUP)
+         (< min-bank SC2-ENDGAME-ANTILIFT-MIN-MINERALS)
+         (<= workers SC2-ENDGAME-ANTILIFT-WORKER-FLOOR))
+     '()]
+    [else
+     (define free-sup (max 0 (inexact->exact (floor (- SC2-ENDGAME-MAX-SUPPLY sup-used)))))
+     (define need-cnt (min 4 (max 2 (- 4 free-sup)))) ; physics: free 2..4 supply so >= 2 air hunters hatch
+     (define surplus-w (max 0 (- workers SC2-ENDGAME-ANTILIFT-WORKER-FLOOR)))
+     (define afford-n (max 0 (inexact->exact (floor (/ (- min-bank 150.0) 100.0))))) ; physics: keep >= 150M flyer buffer
+     (define morph-n (min 4 need-cnt surplus-w afford-n))
+     (for/list ([i (in-range morph-n)])
+       (cond
+         [refusing-spore? 'spine-crawler]
+         [refusing-spine? 'spore-crawler]
+         [(even? i)       'spore-crawler]
+         [else            'spine-crawler]))]))
+
 ;; =============================================================================
 ;; 5. Post-190-Supply Quality Ratchet & Supply-Freeing Raid Detachment
 ;; =============================================================================
@@ -928,6 +972,7 @@
          #:ready-bldg-counts [ready-bldg-counts (hasheq)]
          #:researched-upgrades [researched-upgrades '()]
          #:under-immediate-attack? [under-immediate-attack? #f]
+         #:require-air-hunter-headroom? [require-air-hunter-headroom? #f]
          #:perception [fp #f])
   (define race (normalize-race-sym raw-race))
   (define supply-used (exact->inexact raw-supply-used))
@@ -1053,51 +1098,63 @@
                     (> ga-ratio gb-ratio)))
             (reverse blocked-t3)))
 
+  (define air-headroom-pinched?
+    (and require-air-hunter-headroom?
+         (<= supply-left SC2-ENDGAME-T1-SUPPRESS-MAX-SUPPLY-LEFT)))
   (cond
-    [(< supply-used SC2-ENDGAME-CYCLING-MIN-SUPPLY)
+    [(and (not air-headroom-pinched?)
+          (< supply-used SC2-ENDGAME-CYCLING-MIN-SUPPLY))
      (maxout-cycling-directive
       #f live-vps target-vps '() #f '() #f '() 0.0 #f #f 'below-190-supply)]
-    [(or (null? blocked-t3)
-         (< clutter-supply SC2-ENDGAME-MIN-CLUTTER-SUPPLY))
+    [(and (not air-headroom-pinched?)
+          (or (null? blocked-t3)
+              (< clutter-supply SC2-ENDGAME-MIN-CLUTTER-SUPPLY)))
      (maxout-cycling-directive
       #f live-vps target-vps blocked-t3 #f '() #f '() 0.0 #f #f
       (if (null? blocked-t3) 'no-fundable-t3-supply-blocked 'no-low-density-clutter))]
     [else
-     ;; (a) L2 T1 Production Suppression while supply-left < 8 and gas >= 400
+     ;; (a) L2 T1 Production Suppression while supply-left < 8 and gas >= 400 (or reserving air-hunter headroom)
      (define suppress-t1?
-       (and (< supply-left SC2-ENDGAME-T1-SUPPRESS-MAX-SUPPLY-LEFT)
-            (>= gas-bank SC2-ENDGAME-T1-SUPPRESS-MIN-GAS)))
+       (or air-headroom-pinched?
+           (and (< supply-left SC2-ENDGAME-T1-SUPPRESS-MAX-SUPPLY-LEFT)
+                (>= gas-bank SC2-ENDGAME-T1-SUPPRESS-MIN-GAS))))
      (define suppressed-types
-       (if (not suppress-t1?)
-           '()
-           (case race
-             [(Zerg)
-              (define ling-sup (* 0.5 (hash-ref live-counts 'zergling 0)))
-              (define ling-upgraded? (memq 'adrenal-glands researched-upgrades))
-              (append '(roach)
-                      (if (or (>= ling-sup SC2-ENDGAME-RUNBY-RESERVE-SUPPLY)
-                              (not ling-upgraded?))
-                          '(zergling)
-                          '()))]
-             [(Protoss)
-              (define zealot-sup (* 2.0 (hash-ref live-counts 'zealot 0)))
-              (define charge-done? (memq 'charge researched-upgrades))
-              (append '(stalker adept)
-                      (if (or (>= zealot-sup SC2-ENDGAME-RUNBY-RESERVE-SUPPLY)
-                              (not charge-done?))
-                          '(zealot)
-                          '()))]
-             [else
-              (define marine-sup (* 1.0 (hash-ref live-counts 'marine 0)))
-              (define bio-upgraded?
-                (and (memq 'stimpack researched-upgrades)
-                     (memq 'combat-shield researched-upgrades)))
-              (append '(hellion hellbat reaper)
-                      (if (or (> marine-sup (+ SC2-ENDGAME-TERRAN-CORE-MARINE-FLOOR
-                                               SC2-ENDGAME-RUNBY-RESERVE-SUPPLY))
-                              (not bio-upgraded?))
-                          '(marine)
-                          '()))])))
+       (cond
+         [(not suppress-t1?) '()]
+         [air-headroom-pinched?
+          (case race
+            [(Zerg)    '(zergling baneling roach ravager lurker queen ultralisk infestor)]
+            [(Protoss) '(zealot stalker adept sentry immortal colossus disruptor archon high-templar dark-templar)]
+            [else      '(marine marauder reaper hellion hellbat widow-mine siege-tank cyclone thor ghost)])]
+         [else
+          (case race
+            [(Zerg)
+             (define ling-sup (* 0.5 (hash-ref live-counts 'zergling 0)))
+             (define ling-upgraded? (memq 'adrenal-glands researched-upgrades))
+             (append '(roach)
+                     (if (or (>= ling-sup SC2-ENDGAME-RUNBY-RESERVE-SUPPLY)
+                             (not ling-upgraded?))
+                         '(zergling)
+                         '()))]
+            [(Protoss)
+             (define zealot-sup (* 2.0 (hash-ref live-counts 'zealot 0)))
+             (define charge-done? (memq 'charge researched-upgrades))
+             (append '(stalker adept)
+                     (if (or (>= zealot-sup SC2-ENDGAME-RUNBY-RESERVE-SUPPLY)
+                             (not charge-done?))
+                         '(zealot)
+                         '()))]
+            [else
+             (define marine-sup (* 1.0 (hash-ref live-counts 'marine 0)))
+             (define bio-upgraded?
+               (and (memq 'stimpack researched-upgrades)
+                    (memq 'combat-shield researched-upgrades)))
+             (append '(hellion hellbat reaper)
+                     (if (or (> marine-sup (+ SC2-ENDGAME-TERRAN-CORE-MARINE-FLOOR
+                                              SC2-ENDGAME-RUNBY-RESERVE-SUPPLY))
+                             (not bio-upgraded?))
+                         '(marine)
+                         '()))])]))
 
      ;; (b) Strict Main-Army Negative Guard: NEVER peel units when an enemy combat
      ;; army is within 28t of our army OR within 38t of any owned base!
