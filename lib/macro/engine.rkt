@@ -16,6 +16,7 @@
          "../sc2-game-constants.rkt"
          "../perception/frame-perception.rkt"
          "../opponent-world-model.rkt"
+         (only-in "../plan/pro-curves.rkt" pro-natural-frame)
          "../plan/macro-ability-policy.rkt"
          "../plan/endgame-supply-cycling.rkt"
          "../neural/goal-cortex.rkt"
@@ -231,6 +232,11 @@
                                                   (macro-oc-info-tag oc)
                                                   (macro-oc-info-energy oc)))
          (macro-oc-info-tag oc)))
+     (define-values (fog-splash-xy en-tech-x en-tech-y)
+       (resolve-terran-fog-splash-and-tech-xy input owm fp frame posture))
+     (define prev-scan-loop
+       (let ([pl (hash-ref engine-proactive-scan-loop-table latch -9999)])
+         (if (> pl frame) -9999 pl)))
      (define scan-dec
        (evaluate-terran-proactive-scan-policy
         #:loop frame
@@ -238,9 +244,15 @@
         #:self-units self-infos
         #:enemy-units enemy-infos
         #:owm-tech-entropy entropy
+        #:enemy-tech-x en-tech-x
+        #:enemy-tech-y en-tech-y
         #:cloak-seen? (>= cloak-risk 0.45)
         #:mule-policy mule-pol
+        #:fog-splash-threat-xy fog-splash-xy
+        #:last-proactive-scan-loop prev-scan-loop
         #:perception fp))
+     (when (terran-scanner-sweep-decision-oc-tag scan-dec)
+       (hash-set! engine-proactive-scan-loop-table latch frame))
      (hasheq 'race 'Terran
              'mule-policy mule-pol
              'allowed-mule-oc-tags allowed-mule-ocs
@@ -279,6 +291,8 @@
         #:enemy-units-present? (pair? (frame-perception-enemy-combat-units fp))
         #:recharge-available? #t
         #:recharge-off-cooldown? #t
+        #:enemy-x (and under-pressure? (pair? ready-nxs) (macro-nexus-info-x (car ready-nxs)))
+        #:enemy-y (and under-pressure? (pair? ready-nxs) (macro-nexus-info-y (car ready-nxs)))
         #:loop frame
         #:perception fp))
      (hasheq 'race 'Protoss
@@ -633,14 +647,26 @@
          (if (frame-perception? fp) (length (frame-perception-enemy-ths fp)) 0)))
   (define t-bases-eng
     (max r-bases-eng
-         (count-equivalent-structures (macro-step-input-total-bldg-counts input) 'nexus)))
+         (case race
+           [(Zerg)    (count-equivalent-structures (macro-step-input-total-bldg-counts input) 'hatchery)]
+           [(Protoss) (count-equivalent-structures (macro-step-input-total-bldg-counts input) 'nexus)]
+           [else      (count-equivalent-structures (macro-step-input-total-bldg-counts input) 'command-center)])))
+  (define enemy-nat-pro-sec-eng
+    (/ (exact->inexact (pro-natural-frame (macro-step-input-enemy-race input) race)) SC2-FASTER-FPS))
+  (define est-eb-eng
+    (max 1 (owm-estimated-enemy-bases owm) scouted-eb-eng))
   (define bo-front-for-we
     (let ([pb-we (and (bo-front-result? bo-front) (bo-front-result-active-playbook bo-front))])
-      (if (and (eq? race 'Protoss)
-               (eq? (macro-step-input-enemy-race input) 'Protoss)
+      (if (and (not (eq? race 'Zerg))
                (<= scouted-eb-eng 1) ; physics: <= 1 scouted enemy base
-               (< ally-sup-now 28.0) ; pro-data: >= 28 army supply before blind PvP 3rd Nexus
-               (< sec-eng 390.0) ; pro-data: >= 390.0s safety timer unlocks PvP 3rd Nexus
+               (or (and (eq? race 'Protoss) (eq? (macro-step-input-enemy-race input) 'Protoss))
+                   (and (>= sec-eng (+ enemy-nat-pro-sec-eng 30.0)) ; pro-data: >= 30s past enemy pro Natural timing
+                        (or (<= est-eb-eng 1)
+                            (bo-scout-signals-enemy-1base-allin? bo-scouts)
+                            (bo-scout-signals-enemy-proxy-or-missing-prod? bo-scouts)
+                            (bo-scout-signals-enemy-1base-double-gas? bo-scouts))))
+               (< ally-sup-now 28.0) ; pro-data: >= 28 army supply before 3rd Nexus/CC vs 1-base opponent
+               (< sec-eng 390.0) ; pro-data: >= 390.0s safety timer unlocks 3rd base
                (>= t-bases-eng 2)
                (bo-playbook? pb-we)
                (bo-playbook-cheese-meta pb-we))
@@ -1106,3 +1132,79 @@
                    (set! live-p-upgs (cons gid live-p-upgs))
                    (hash-set! live-tot gid (add1 (hash-ref live-tot gid 0)))))])))))
   (void))
+
+(define engine-proactive-scan-loop-table (make-weak-hasheq))
+
+(define ENGINE-FOG-SPLASH-SYMS
+  '(siege-tank siege-tank-sieged lurker lurker-mp lurker-burrowed lurker-mp-burrowed
+    high-templar disruptor colossus widow-mine-burrowed))
+
+(define (resolve-terran-fog-splash-and-tech-xy input owm fp frame posture)
+  (define anchors (macro-step-input-anchors-xy input))
+  (define-values (eb-pts en-main-x en-main-y)
+    (resolve-endgame-enemy-bases-and-main input owm fp))
+  (define explicit-fog-xy
+    (and (hash? anchors)
+         (let ([p (hash-ref anchors 'fog-splash-threat-xy #f)])
+           (and (pair? p) (real? (car p)) (real? (cdr p))
+                (cons (exact->inexact (car p)) (exact->inexact (cdr p)))))))
+  (define-values (acx acy acnt)
+    (if (and (frame-perception? fp) (pair? (frame-perception-ally-combat-units fp)))
+        (for/fold ([sx 0.0] [sy 0.0] [n 0]) ([cu (in-list (frame-perception-ally-combat-units fp))])
+          (if (and (hash? cu) (real? (hash-ref cu 'x #f)) (real? (hash-ref cu 'y #f)))
+              (values (+ sx (exact->inexact (hash-ref cu 'x)))
+                      (+ sy (exact->inexact (hash-ref cu 'y)))
+                      (add1 n))
+              (values sx sy n)))
+        (values 0.0 0.0 0)))
+  (define army-cx (and (> acnt 0) (/ acx (exact->inexact acnt))))
+  (define army-cy (and (> acnt 0) (/ acy (exact->inexact acnt))))
+  (define owm-fog-unit-xy
+    (and (not explicit-fog-xy)
+         army-cx army-cy
+         (opponent-world-model? owm)
+         (let ([best-pt #f] [best-d2 +inf.0])
+           (for ([rec (in-hash-values (opponent-world-model-known-units owm))])
+             (define age (- frame (tracked-enemy-unit-last-seen-frame rec)))
+             (when (and (memq (tracked-enemy-unit-type rec) ENGINE-FOG-SPLASH-SYMS)
+                        (> age 8) ; physics: > 8f unseen in fog (not currently in visible frame)
+                        (<= age 1568)) ; pro-data: <= 70.0s recent fogged siege/splash sighting
+               (define ux (tracked-enemy-unit-x rec))
+               (define uy (tracked-enemy-unit-y rec))
+               (define d2 (+ (sqr (- ux army-cx)) (sqr (- uy army-cy))))
+               (when (and (>= d2 100.0) (<= d2 625.0) (< d2 best-d2)) ; physics: 10.0..25.0t pre-push scan band
+                 (set! best-d2 d2)
+                 (set! best-pt (cons ux uy)))))
+           best-pt)))
+  (define sum (resolve-owm-summary owm))
+  (define enemy-has-siege-or-splash?
+    (or (and sum (> (opponent-world-summary-enemy-siege-or-turtle-count sum) 0))
+        (and sum
+             (let ([ku (opponent-world-summary-known-unit-counts sum)])
+               (for/or ([s (in-list ENGINE-FOG-SPLASH-SYMS)]) (> (ht-int ku s 0) 0))))
+        (and (eq? (macro-step-input-enemy-race input) 'Terran)
+             (>= frame 4032)))) ; pro-data: >= 3:00 TvT/TvX front push risks fogged 13t Siege Tanks
+  (define vis-splash-already-close?
+    (and army-cx army-cy (frame-perception? fp)
+         (for/or ([eu (in-list (frame-perception-enemy-combat-units fp))])
+           (and (hash? eu)
+                (memq (or (hash-ref eu 'type #f) (hash-ref eu 'unit-type #f)) ENGINE-FOG-SPLASH-SYMS)
+                (real? (hash-ref eu 'x #f)) (real? (hash-ref eu 'y #f))
+                (<= (+ (sqr (- (exact->inexact (hash-ref eu 'x)) army-cx))
+                       (sqr (- (exact->inexact (hash-ref eu 'y)) army-cy)))
+                    182.25))))) ; physics: <= 13.5t^2 already spotted in live vision
+  (define owm-front-pad-xy
+    (and (not explicit-fog-xy)
+         (not owm-fog-unit-xy)
+         army-cx army-cy
+         (not (memq posture '(defend-worker-rush defend-rush)))
+         enemy-has-siege-or-splash?
+         (not vis-splash-already-close?)
+         (let ([best-pt #f] [best-d2 +inf.0])
+           (for ([bp (in-list eb-pts)])
+             (define d2 (+ (sqr (- (car bp) army-cx)) (sqr (- (cdr bp) army-cy))))
+             (when (and (>= d2 169.0) (<= d2 529.0) (< d2 best-d2)) ; physics: 13.0..23.0t approaching enemy front
+               (set! best-d2 d2)
+               (set! best-pt bp)))
+           best-pt)))
+  (values (or explicit-fog-xy owm-fog-unit-xy owm-front-pad-xy) en-main-x en-main-y))

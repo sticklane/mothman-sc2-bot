@@ -70,6 +70,7 @@
                   make-owm-obs-features
                   compute-causal-physics-unaccounted
                   evaluate-owm-state-net
+                  owm-state-prediction
                   owm-state-prediction?
                   owm-state-prediction-workers
                   owm-state-prediction-bases
@@ -341,6 +342,9 @@
   (hash-set! ht 'owm-unseen-decay-mult 1.0) ; physics: initial 1.0 unseen decay multiplier
   (hash-set! ht 'last-home-seen-frame -9999) ; physics: uninitialized enemy home sighting sentinel
   (hash-set! ht 'last-combat-seen-frame -9999) ; physics: uninitialized enemy combat sighting sentinel
+  (hash-set! ht 'ever-completed-th-pts '())
+  (hash-set! ht 'ghost-nat-cancelled-1base? #f)
+  (hash-set! ht 'decayed-ghost-th-pts '())
   ht)
 
 (define owm-l86-ring-state-table (make-weak-hasheq))
@@ -1686,15 +1690,39 @@
       [else
        6.25])) ; 2.5t (distinct adjacent 3x3+ buildings are >= 3.0t apart -> dist2 >= 9.0)
   (define seen-bldg-tags-now (mutable-seteqv))
+  (define live-seen-bldg-tags-now (mutable-seteqv))
   (for ([b (in-list enemy-bldgs)] #:when (hash? b))
     (define tag (hash-ref b 'id 0))
     (define btype (unit-type-sym b))
+    (define b-snapshot?
+      (or (eq? (hash-ref b 'snapshot? #f) #t)
+          (equal? (hash-ref b 'display-type 1) 2)))
+    (define bx0 (exact->inexact (hash-ref b 'x enemy-x)))
+    (define by0 (exact->inexact (hash-ref b 'y enemy-y)))
+    (define bprog0 (max 0.0 (min 1.0 (exact->inexact (hash-ref b 'build-progress 1.0)))))
+    (define b-incomplete-snap? (and b-snapshot? (< bprog0 0.99))) ; physics: only incomplete fog snapshots lack completion confirmation
+    (define ctype0 (sc2-canonical-structure-sym btype))
+    (define decayed-pts0 (hash-ref ring-st 'decayed-ghost-th-pts '()))
+    (define decayed-ghost-snap?
+      (and b-snapshot?
+           (< bprog0 0.99)
+           (hash-has-key? TOWNHALL-SYM-SET ctype0)
+           (for/or ([dpt (in-list decayed-pts0)])
+             (<= (dist2 bx0 by0 (car dpt) (cdr dpt)) 100.0)))) ; physics: 10.0t^2 decayed ghost TH pad match
+    (when (and (not decayed-ghost-snap?)
+               (pair? decayed-pts0)
+               (hash-has-key? TOWNHALL-SYM-SET ctype0)
+               (or (not b-snapshot?) (>= bprog0 0.99)))
+      (hash-set! ring-st 'decayed-ghost-th-pts
+                 (filter (lambda (dpt) (> (dist2 bx0 by0 (car dpt) (cdr dpt)) 100.0)) ; physics: 10.0t^2 pad match
+                         decayed-pts0)))
     (define b-halluc?
       (or (eq? (hash-ref b 'is-hallucination #f) #t)
           (eq? (hash-ref b 'hallucination #f) #t)
           (eq? (hash-ref b 'hallucination? #f) #t)
           (eq? btype 'hallucination)))
     (cond
+      [decayed-ghost-snap? (void)]
       [(or b-halluc? (free-summon-unit-sym? btype))
        (set! active-summon-cnt (add1 active-summon-cnt))
        (unless b-halluc?
@@ -1702,37 +1730,41 @@
            (set-add! implied-set p)))]
       [(and (exact-integer? tag) (> tag 0) (not (set-member? dead-tags-this-step tag)))
        (set-add! seen-bldg-tags-now tag)
+       (unless b-snapshot?
+         (set-add! live-seen-bldg-tags-now tag))
        (define prev-direct (hash-ref known-bldgs tag #f))
-       (define bx (exact->inexact (hash-ref b 'x enemy-x)))
-      (define by (exact->inexact (hash-ref b 'y enemy-y)))
-      (define bhp (max 1 (exact-round (hash-ref b 'hp 500))))
-      (define bprog (max 0.0 (min 1.0 (exact->inexact (hash-ref b 'build-progress 1.0)))))
-      (define vcont (hash-ref b 'vespene-contents 0))
-      (define act? (not (not (or (hash-ref b 'active? #f) (hash-ref b 'active #f)))))
-      (define prox? (not (not (hash-ref b 'is-proxy? #f))))
-      (cond
-        ;; L86E O(1) Fast Path (~99% of calls): already-tracked tag with unchanged type skips
-        ;; full-hash spatial dedup scan, `implied-tech-prereqs`, and `near-pad` scan completely!
-        [(and prev-direct (eq? (tracked-enemy-bldg-type prev-direct) btype))
-         (define old-vcont (tracked-enemy-bldg-vespene-contents prev-direct))
-         (define best-vcont
-           (cond
-             [(and (exact-integer? vcont) (> vcont 0))
-              (if (> old-vcont 0) (min vcont old-vcont) vcont)]
-             [(> old-vcont 0) old-vcont]
-             [else 0]))
-         (hash-set! known-bldgs tag
-                    (tracked-enemy-bldg tag
-                                        btype
-                                        (tracked-enemy-bldg-canon-type prev-direct)
-                                        bx by bhp
-                                        (max bprog (tracked-enemy-bldg-build-progress prev-direct))
-                                        (tracked-enemy-bldg-start-frame prev-direct)
-                                        (tracked-enemy-bldg-ready-frame prev-direct)
-                                        best-vcont
-                                        act? prox? frame
-                                        (tracked-enemy-bldg-min-cost prev-direct)
-                                        (tracked-enemy-bldg-gas-cost prev-direct)))]
+       (define bx bx0)
+       (define by by0)
+       (define bhp (max 1 (exact-round (hash-ref b 'hp 500)))) ; physics: 500 fallback building HP
+       (define bprog bprog0)
+       (define vcont (hash-ref b 'vespene-contents 0))
+       (define act? (not (not (or (hash-ref b 'active? #f) (hash-ref b 'active #f)))))
+       (define prox? (not (not (hash-ref b 'is-proxy? #f))))
+       (cond
+         ;; L86E O(1) Fast Path (~99% of calls): already-tracked tag with unchanged type skips
+         ;; full-hash spatial dedup scan, `implied-tech-prereqs`, and `near-pad` scan completely!
+         [(and prev-direct (eq? (tracked-enemy-bldg-type prev-direct) btype))
+          (define old-vcont (tracked-enemy-bldg-vespene-contents prev-direct))
+          (define best-vcont
+            (cond
+              [(and (exact-integer? vcont) (> vcont 0))
+               (if (> old-vcont 0) (min vcont old-vcont) vcont)]
+              [(> old-vcont 0) old-vcont]
+              [else 0]))
+          (define eff-seen-f
+            (if b-incomplete-snap? (tracked-enemy-bldg-last-seen-frame prev-direct) frame))
+          (hash-set! known-bldgs tag
+                     (tracked-enemy-bldg tag
+                                         btype
+                                         (tracked-enemy-bldg-canon-type prev-direct)
+                                         bx by bhp
+                                         (max bprog (tracked-enemy-bldg-build-progress prev-direct))
+                                         (tracked-enemy-bldg-start-frame prev-direct)
+                                         (tracked-enemy-bldg-ready-frame prev-direct)
+                                         best-vcont
+                                         act? prox? eff-seen-f
+                                         (tracked-enemy-bldg-min-cost prev-direct)
+                                         (tracked-enemy-bldg-gas-cost prev-direct)))]
         [else
          (define ctype (sc2-canonical-structure-sym btype))
          (when (eq? ctype 'warp-gate)
@@ -1797,9 +1829,13 @@
                             (tracked-enemy-bldg-vespene-contents pr)))])
              (if (pair? pos-vals) (apply min pos-vals) 0)))
          (define-values (bldg-cum-m bldg-cum-g) (entity-cumulative-min-gas ctype))
+         (define eff-seen-f2
+           (if (and b-incomplete-snap? (pair? prior-recs))
+               (apply max (map tracked-enemy-bldg-last-seen-frame prior-recs))
+               frame))
          (hash-set! known-bldgs tag
                     (tracked-enemy-bldg tag btype ctype bx by bhp best-bprog start-f ready-f
-                                        best-vcont act? prox? frame
+                                        best-vcont act? prox? eff-seen-f2
                                         bldg-cum-m
                                         bldg-cum-g))
          (record-tech-first-seen! ctype ready-f)
@@ -2318,6 +2354,112 @@
          (and (real? hz) (exact->inexact hz)))]
       [(map-grids-pad-z px py) => values]
       [else #f]))
+  (define ever-completed-th-pts
+    (let* ([prev-pts (hash-ref ring-st 'ever-completed-th-pts '())]
+           [obs-comp-pts
+            (append
+             (for/list ([rec (in-hash-values known-bldgs)]
+                        #:when (and (hash-has-key? TOWNHALL-SYM-SET (tracked-enemy-bldg-canon-type rec))
+                                    (not (tracked-enemy-bldg-is-proxy? rec))
+                                    (not (memq (tracked-enemy-bldg-type rec)
+                                               '(command-center-flying orbital-command-flying)))
+                                    (>= (tracked-enemy-bldg-build-progress rec) 0.99))) ; physics: >= 0.99 completed TownHall
+               (cons (tracked-enemy-bldg-x rec) (tracked-enemy-bldg-y rec)))
+             (for/list ([b (in-list enemy-bldgs)]
+                        #:when (and (hash? b)
+                                    (not (hash-ref b 'is-proxy? #f))
+                                    (hash-has-key? TOWNHALL-SYM-SET (sc2-canonical-structure-sym (unit-type-sym b)))
+                                    (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))
+                                    (>= (exact->inexact (hash-ref b 'build-progress 1.0)) 0.99))) ; physics: >= 0.99 completed TownHall
+               (cons (exact->inexact (hash-ref b 'x)) (exact->inexact (hash-ref b 'y)))))])
+      (for/fold ([acc prev-pts]) ([pt (in-list obs-comp-pts)])
+        (if (for/or ([ex (in-list acc)]) (<= (dist2 (car pt) (cdr pt) (car ex) (cdr ex)) 64.0)) ; physics: 8.0t^2 pad dedup
+            acc
+            (cons pt acc)))))
+  (hash-set! ring-st 'ever-completed-th-pts ever-completed-th-pts)
+  (define raw-obs-prod-cnt
+    (for/sum ([rec (in-hash-values known-bldgs)])
+      (define ct (tracked-enemy-bldg-canon-type rec))
+      (if (and (hash-has-key? PROD-FACILITY-SYM-SET ct) (not (memq ct '(hatchery lair hive)))) 1 0)))
+  (define raw-home-prod-cnt
+    (for/sum ([rec (in-hash-values known-bldgs)])
+      (define ct (tracked-enemy-bldg-canon-type rec))
+      (if (and (hash-has-key? PROD-FACILITY-SYM-SET ct)
+               (not (memq ct '(hatchery lair hive)))
+               (<= (dist2 (tracked-enemy-bldg-x rec) (tracked-enemy-bldg-y rec) enemy-x enemy-y) 484.0)) ; physics: 22.0t^2 main radius
+          1 0)))
+  (define raw-obs-plus-killed-combat-val
+    (+ (hash-ref ring-st 'enemy-army-val-killed 0)
+       (for/sum ([urec (in-hash-values known-units)])
+         (define ut (tracked-enemy-unit-type urec))
+         (if (or (hash-has-key? WORKER-SYM-SET ut)
+                 (hash-has-key? NONCOMBAT-UNIT-SET ut)
+                 (free-summon-unit-sym? ut))
+             0
+             (+ (tracked-enemy-unit-min-cost urec) (tracked-enemy-unit-gas-cost urec))))))
+  (define raw-obs-t23-unit-cnt
+    (for/sum ([urec (in-hash-values known-units)])
+      (if (memq (tracked-enemy-unit-type urec)
+                '(siege-tank siege-tank-sieged medivac viking-fighter liberator thor battlecruiser
+                  immortal colossus high-templar archon disruptor carrier tempest
+                  hydralisk lurker lurker-burrowed mutalisk corruptor ultralisk brood-lord viper))
+          1 0)))
+  (define (natural-pad-devoid-of-enemy-infra? tx ty)
+    (and (not (for/or ([brec (in-hash-values known-bldgs)])
+                (define bct (tracked-enemy-bldg-canon-type brec))
+                (define bx (tracked-enemy-bldg-x brec))
+                (define by (tracked-enemy-bldg-y brec))
+                (define d2-nat (dist2 tx ty bx by))
+                (define d2-main (dist2 enemy-x enemy-y bx by))
+                (and (not (hash-has-key? TOWNHALL-SYM-SET bct))
+                     (< d2-nat d2-main)
+                     (if (hash-has-key? GEYSER-BLDG-SYM-SET bct)
+                         (<= d2-nat 110.25) ; physics: <= 10.5t^2 Natural vespene geyser footprint
+                         (<= d2-nat 64.0))))) ; physics: <= 8.0t^2 on-pad Natural structure (excludes Main cliff buildings)
+         (not (for/or ([urec (in-hash-values known-units)])
+                (and (<= (- frame (tracked-enemy-unit-last-seen-frame urec)) 1344) ; physics: 60.0s recent natural presence
+                     (<= (dist2 tx ty (tracked-enemy-unit-x urec) (tracked-enemy-unit-y urec)) 81.0)))))) ; physics: <= 9.0t^2 Natural pad units
+  (define (outer-th-onebase-flood-signal? rec)
+    (or (>= raw-obs-prod-cnt 4) ; pro-data: >= 4 observed production facilities
+        (>= raw-home-prod-cnt 3) ; pro-data: >= 3 main-base facilities without completed Natural
+        (and (>= (tracked-enemy-bldg-start-frame rec) 2688) ; pro-data: >= 120.0s delayed/fake Natural start
+             (>= raw-obs-plus-killed-combat-val 900)) ; pro-data: >= 900 1-base flood army density
+        (and (< frame 8960) ; pro-data: < 6:40 pure T1 flood window without T2/T3 tech
+             (= raw-obs-t23-unit-cnt 0)
+             (>= raw-obs-plus-killed-combat-val 1200)))) ; pro-data: >= 1200 pure T1 1-base flood value
+  (define pad-clear-pre-ht
+    (let ([ht (hash-ref ring-st 'pad-clear-verified #f)])
+      (if (hash? ht) ht (let ([m (make-hasheq)]) (hash-set! ring-st 'pad-clear-verified m) m))))
+  (for ([kv (in-list (hash->list known-bldgs))])
+    (define tag (car kv))
+    (define rec (cdr kv))
+    (define tx (tracked-enemy-bldg-x rec))
+    (define ty (tracked-enemy-bldg-y rec))
+    (when (and (hash-has-key? TOWNHALL-SYM-SET (tracked-enemy-bldg-canon-type rec))
+               (not (tracked-enemy-bldg-is-proxy? rec))
+               (> (dist2 tx ty enemy-x enemy-y) 196.0) ; physics: > 14.0t^2 outer/natural pad
+               (not (set-member? live-seen-bldg-tags-now tag))
+               (< (tracked-enemy-bldg-build-progress rec) 0.99) ; physics: < 0.99 never seen complete
+               (not (for/or ([cpt (in-list ever-completed-th-pts)])
+                      (<= (dist2 tx ty (car cpt) (cdr cpt)) 100.0))) ; physics: 10.0t^2 completion memory check
+               (>= (- frame (tracked-enemy-bldg-last-seen-frame rec)) 3024) ; pro-data: >= 135.0s (3024f) unconfirmed incomplete TH
+               (>= frame (+ (tracked-enemy-bldg-ready-frame rec) 672)) ; physics: >= 30.0s past nominal build ETA
+               (natural-pad-devoid-of-enemy-infra? tx ty)
+               (outer-th-onebase-flood-signal? rec))
+      (hash-remove! known-bldgs tag)
+      (hash-set! ring-st 'ghost-nat-cancelled-1base? #t)
+      (hash-set! ring-st 'decayed-ghost-th-pts
+                 (cons (cons tx ty) (hash-ref ring-st 'decayed-ghost-th-pts '())))
+      (for ([pd (in-list (opponent-world-model-pads owm))]
+            #:when (and (not (eq? (pad-belief-entry-label pd) 'enemy-main))
+                        (<= (dist2 tx ty (pad-belief-entry-x pd) (pad-belief-entry-y pd)) 169.0))) ; physics: 13.0t^2 pad match
+        (set-pad-belief-entry-state! pd 'confirmed-empty)
+        (set-pad-belief-entry-base-tag! pd #f)
+        (set-pad-belief-entry-last-cleared-frame! pd frame)
+        (hash-set! pad-clear-pre-ht (pad-belief-entry-label pd) #t))
+      (for ([rp (in-list cur-ring-pads)]
+            #:when (<= (dist2 tx ty (vector-ref rp 0) (vector-ref rp 1)) 100.0)) ; physics: 10.0t^2 ring pad match
+        (vector-set! rp 3 #f))))
   (define th-bldgs
     (for/list ([rec (in-hash-values known-bldgs)]
                #:when (and (hash-has-key? TOWNHALL-SYM-SET (tracked-enemy-bldg-canon-type rec))
@@ -2414,6 +2556,8 @@
   (define visible-enemy-th-pts
     (for/list ([b (in-list enemy-bldgs)]
                #:when (and (hash? b)
+                           (not (eq? (hash-ref b 'snapshot? #f) #t))
+                           (not (equal? (hash-ref b 'display-type 1) 2)) ; physics: 2 = DisplayType.Snapshot
                            (not (eq? (hash-ref b 'flying? #f) #t))
                            (not (eq? (hash-ref b 'flying #f) #t))
                            (not (eq? (hash-ref b 'is-flying #f) #t))
@@ -2495,6 +2639,22 @@
              dedup
              (cons pt dedup))))))
   (hash-set! ring-st 'confirmed-enemy-base-pts confirmed-enemy-base-pts)
+  (define any-outer-th-completed?
+    (for/or ([cpt (in-list ever-completed-th-pts)])
+      (> (dist2 (car cpt) (cdr cpt) enemy-x enemy-y) 196.0))) ; physics: > 14.0t^2 outer TownHall observed complete
+  (when any-outer-th-completed?
+    (hash-set! ring-st 'ghost-nat-cancelled-1base? #f))
+  (define outer-th-recs
+    (filter (lambda (th) (> (dist2 (tracked-enemy-bldg-x th) (tracked-enemy-bldg-y th) enemy-x enemy-y) 196.0)) ; physics: > 14.0t^2
+            th-bldgs))
+  (define uncompleted-outer-th-blocks-b3?
+    (and (not any-outer-th-completed?)
+         (pair? outer-th-recs)
+         (for/and ([th (in-list outer-th-recs)])
+           (and (< (tracked-enemy-bldg-build-progress th) 0.99) ; physics: < 0.99 never observed complete
+                (>= frame (+ (tracked-enemy-bldg-ready-frame th) 672)) ; physics: >= 30.0s overdue completion confirmation
+                (natural-pad-devoid-of-enemy-infra? (tracked-enemy-bldg-x th) (tracked-enemy-bldg-y th))
+                (or (outer-th-onebase-flood-signal? th) (>= raw-obs-prod-cnt 3)))))) ; pro-data: >= 3 facilities on unconfirmed Nat
 
   ;; Step F: Reconstruct Base & Geyser Timelines + Happy-Path Deviation
   ;; L86D + L96B: Filter to canonically placed enemy TownHalls and spatially deduplicate
@@ -2911,8 +3071,12 @@
          (>= frame 3584) ; pro-data: 1-base 2-gas cutoff 2:40 (3584f)
          (or (<= frame 6384) ; pro-data: 4:45 (6384f) upper cap when enemy expansion pads are stale/unscouted
              (not enemy-exp-pads-unscouted-or-stale?))))
+  (define ghost-nat-1base-latched?
+    (and (= confirmed-bases 1)
+         (eq? (hash-ref ring-st 'ghost-nat-cancelled-1base? #f) #t)))
   (define stopped-expanding?
     (or early-worker-rush-active?
+        ghost-nat-1base-latched?
         (and (< confirmed-bases happy-bases)
              (or overdue-pad-clear-verified?
                  prod-surge-blocks-expand?
@@ -2920,6 +3084,7 @@
 
   (define unscouted-expansion-ambiguity?
     (and (< confirmed-bases happy-bases)
+         (not uncompleted-outer-th-blocks-b3?)
          (not stopped-expanding?)))
 
   (define urgent-scout-pad
@@ -3851,10 +4016,12 @@
   (define enemy-tot-killed-net
     (+ (* 50 eff-workers-killed) cur-enemy-army-killed cur-enemy-struct-dest)) ; physics: 50M per enemy worker + army + structures
   (define eff-unscouted-pads-net
-    (if (pair? cur-ring-pads)
-        stale-ring-pads-now
-        (max 0 (- 6 confirmed-bases (exact-round recent-empty-pads-net))))) ; physics: standard 6-pad opponent half fallback
-  (define owm-net-pred
+    (if (or ghost-nat-1base-latched? uncompleted-outer-th-blocks-b3?)
+        0
+        (if (pair? cur-ring-pads)
+            stale-ring-pads-now
+            (max 0 (- 6 confirmed-bases (exact-round recent-empty-pads-net)))))) ; physics: standard 6-pad opponent half fallback
+  (define raw-owm-net-pred
     (owm-eval-state-net-step
      eff-our-race-net
      eff-erace-net
@@ -3886,6 +4053,22 @@
      third-delay-net
      early-aggro-net
      scouted-enemy-main?))
+  (define owm-net-pred
+    (if (and (owm-state-prediction? raw-owm-net-pred)
+             (or ghost-nat-1base-latched?
+                 uncompleted-outer-th-blocks-b3?
+                 (and (= confirmed-bases 1) stopped-expanding? (>= prod-bldg-cnt 4)))) ; pro-data: >= 4 1-base flood facilities
+        (let ([max-b (if ghost-nat-1base-latched? 1.0 (exact->inexact (min 2 confirmed-bases)))])
+          (owm-state-prediction
+           (min (owm-state-prediction-workers raw-owm-net-pred) (* 26.0 max-b)) ; physics: <= 26 workers per confirmed base
+           (min (owm-state-prediction-bases raw-owm-net-pred) max-b)
+           (min (owm-state-prediction-gases raw-owm-net-pred) (* 2.0 max-b)) ; physics: <= 2 geysers per confirmed base
+           (owm-state-prediction-army-val-p50 raw-owm-net-pred)
+           (owm-state-prediction-army-val-p80 raw-owm-net-pred)
+           (owm-state-prediction-army-val-unweighted-p50 raw-owm-net-pred)
+           (owm-state-prediction-upgrades raw-owm-net-pred)
+           (owm-state-prediction-clade-shares raw-owm-net-pred)))
+        raw-owm-net-pred))
 
   ;; Smooth activation across `frame = 1568..2688` (`70s..120s`) when full friendly macro
   ;; observation is active, respecting `unseen-decay-mult`, `confirmed-early-greed?`, and `early-worker-rush-active?`!

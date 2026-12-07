@@ -70,7 +70,7 @@
 (define STIMPACK-DURATION-FRAMES 246)        ; physics: 11.0s LotV Stimpack buff duration (246 frames)
 (define STIMPACK-MIN-HP-FRAC 0.65)           ; governor-param: minimum HP fraction required to trigger Stim
 (define STIMPACK-TRIGGER-RANGE 8.5)          ; physics: 8.5t bio engage range to trigger batched Stimpack
-(define SIEGE-ENGAGE-MAX-RANGE 12.6)         ; physics: <= 13.0t Siege Tank weapon range (eliminates 13..15.5t deadzone siege)
+(define SIEGE-ENGAGE-MAX-RANGE 13.2)         ; physics: 13.2t TvT re-siege threshold sits outside 13.0t enemy Sieged Tank fire
 (define SIEGE-ENGAGE-MIN-RANGE 5.5)          ; physics: avoid sieging inside close melee surround
 (define LURKER-BURROW-TALONS-RANGE 7.8)      ; physics: <= 8.0t fast-burrow Lurker range with Adaptive Talons
 (define LURKER-BURROW-BASE-RANGE 9.2)        ; physics: 9.2t pre-Talons Lurker burrow lead covers 2.0s burrow channel
@@ -1294,7 +1294,10 @@
                                #:ally-upgrades [ally-upgrades '()]
                                #:effects [effects '()]
                                #:allow-forward-blink? [allow-forward-blink? #t]
-                               #:max-batches [max-batches 2])
+                               #:push-target-xy [push-target-xy #f]
+                               #:known-enemy-pts [known-enemy-pts '()]
+                               #:max-batches [max-batches 2]
+                               #:max-offscreen-batches [max-offscreen-batches #f])
   (define frame (fairplay-tactical-budget-frame budget))
   (define-values (map-home-x map-home-y map-nat-x map-nat-y map-enemy-x map-enemy-y)
     (resolve-map-home-and-enemy-xy fp))
@@ -1334,10 +1337,15 @@
   (define acted-tags (make-hasheqv))
   (define batches-rev '())
   (define rem-batches max-batches)
+  (define rem-off-batches
+    (if (exact-nonnegative-integer? max-offscreen-batches)
+        max-offscreen-batches
+        (fairplay-tactical-budget-max-offscreen-batches budget)))
 
   (define (emit-batch! b)
+    (define need-vp? (tactical-command-batch-requires-viewport? b))
     (cond
-      [(<= rem-batches 0) #f]
+      [(if need-vp? (<= rem-batches 0) (<= rem-off-batches 0)) #f]
       [else
        (define emitted-any? #f)
        (define fallback-sid (tactical-command-batch-squad-id b))
@@ -1360,7 +1368,9 @@
                                        [squad-id o1]
                                        [unit-tags fresh-tags])
                           batches-rev))
-              (set! rem-batches (- rem-batches 1))
+              (if need-vp?
+                  (set! rem-batches (- rem-batches 1))
+                  (set! rem-off-batches (- rem-off-batches 1)))
               (set! emitted-any? #t)))]
          [else
           (define owner-order-rev '())
@@ -1371,7 +1381,7 @@
               (set! owner-order-rev (cons grp-sid owner-order-rev)))
             (hash-set! by-owner grp-sid (cons t (hash-ref by-owner grp-sid '()))))
           (for ([grp-sid (in-list (reverse owner-order-rev))]
-                #:when (> rem-batches 0))
+                #:when (if need-vp? (> rem-batches 0) (> rem-off-batches 0)))
             (define grp-tags (reverse (hash-ref by-owner grp-sid '())))
             (when (pair? grp-tags)
               (for ([t (in-list grp-tags)])
@@ -1381,7 +1391,9 @@
                                        [squad-id grp-sid]
                                        [unit-tags grp-tags])
                           batches-rev))
-              (set! rem-batches (- rem-batches 1))
+              (if need-vp?
+                  (set! rem-batches (- rem-batches 1))
+                  (set! rem-off-batches (- rem-off-batches 1)))
               (set! emitted-any? #t)))])
        emitted-any?]))
 
@@ -1635,7 +1647,7 @@
           live-adept-shades acted-tags emit-batch! owner-sid-for)))
 
   ;; Global Hotkey Pass 0d: Off-Screen CG 1..3 Lurker Burrow (2108) & Off-Screen ThorAP (2362)
-  (when (and (> rem-batches 0) (frame-perception? fp))
+  (when (and (> rem-off-batches 0) (frame-perception? fp))
     (define mode-ht0d (squad-ability-state-mode-last-frame-ht st))
     (define sw-ht0d (squad-ability-state-mode-switch-last-frame-ht st))
     (void sw-ht0d)
@@ -1678,14 +1690,14 @@
         (define osid0 (resolved-batch-owner lid sid))
         (define osid (if (memq osid0 '(detectors-support recon-scout)) 'main-army osid0))
         (hash-set! lurker-cg-ht osid (cons lid (hash-ref lurker-cg-ht osid '()))))
-      (for ([(lsid ltags) (in-hash lurker-cg-ht)] #:when (> rem-batches 0))
+      (for ([(lsid ltags) (in-hash lurker-cg-ht)] #:when (> rem-off-batches 0))
         (when (emit-batch!
                (tactical-command-batch lsid 'control-group #f
                                        'batch-ability-no-target 'lurker-burrow
                                        ltags 0 #f #f #f))
           (for ([lid (in-list ltags)] #:when (hash-has-key? acted-tags lid))
             (hash-set! mode-ht0d (cons lid 'offscreen-burrow-try) frame)))))
-    (when (> rem-batches 0)
+    (when (> rem-off-batches 0)
       (define-values (e-cap-air0d? e-muta-cnt0d)
         (for/fold ([cap? #f] [mc 0]) ([ee (in-list (frame-perception-enemy-combat-units fp))])
           (define es (if (fp-entry? ee) (fp-entry-sym ee) (uh-sym ee)))
@@ -1719,7 +1731,7 @@
             (define osid0 (resolved-batch-owner tid sid))
             (define osid (if (memq osid0 '(detectors-support recon-scout)) 'main-army osid0))
             (hash-set! thor-cg-ht osid (cons tid (hash-ref thor-cg-ht osid '()))))
-          (for ([(tsid ttags) (in-hash thor-cg-ht)] #:when (> rem-batches 0))
+          (for ([(tsid ttags) (in-hash thor-cg-ht)] #:when (> rem-off-batches 0))
             (when (emit-batch!
                    (tactical-command-batch tsid 'control-group #f
                                            'batch-ability-no-target 'morph-thor-high-impact
@@ -1765,11 +1777,11 @@
               (fl>= (to-fl (hash-ref b 'build-progress 1.0) 1.0) 0.999))))
 
      (define (nearest-enemy-dist-to ux uy)
-       (define ne (fp-grid-nearest (frame-perception-enemy-all-grid fp) ux uy 26.0))
+       (define ne (fp-grid-nearest (frame-perception-enemy-all-grid fp) ux uy 28.0)) ; physics: 28.0t covers 26.5t TvT leapfrog horizon
        (if ne (dist2d ux uy (fp-entry-x ne) (fp-entry-y ne)) 999.0))
 
      (define (nearest-ground-enemy-dist-to ux uy)
-       (define ne-g (fp-grid-nearest (frame-perception-enemy-ground-grid fp) ux uy 26.0))
+       (define ne-g (fp-grid-nearest (frame-perception-enemy-ground-grid fp) ux uy 28.0)) ; physics: 28.0t covers 26.5t TvT leapfrog horizon
        (define d-g (if ne-g (dist2d ux uy (fp-entry-x ne-g) (fp-entry-y ne-g)) 999.0))
        (for/fold ([md d-g]) ([eb (in-list enemy-bldgs)] #:when (and (hash? eb) (not (uh-flying? eb))))
          (let-values ([(bx by) (uh-xy eb ux uy)])
@@ -2364,10 +2376,73 @@
 
      ;; B. Per-Unit Nearest-Enemy Siege Tank / Lurker / Roach Burrow Mode & Fractional Leapfrog
      (when (> rem-batches 0)
+       (define rem-siege-pts-ht
+         (hash-ref! mode-last-ht 'remembered-enemy-siege-pts make-hash))
+       (let ([eg-all (frame-perception-enemy-all-grid fp)]
+             [ag-all (frame-perception-ally-all-grid fp)])
+         (define ev-all (spatial-grid-entries eg-all))
+         (for ([i (in-range (spatial-grid-count eg-all))])
+           (define ee (vector-ref ev-all i))
+           (when (or (fp-entry-bldg? ee)
+                     (memq (fp-entry-sym ee)
+                           '(siege-tank siege-tank-sieged lurker-burrowed lurker-mp-burrowed)))
+             (define bkey (cons (exact-round (fl/ (fp-entry-x ee) 2.0)) ; physics: 2.0t spatial bucket for remembered enemy siege/structures
+                                (exact-round (fl/ (fp-entry-y ee) 2.0))))
+             (hash-set! rem-siege-pts-ht bkey (cons (fp-entry-x ee) (fp-entry-y ee)))))
+         (for ([bkey (in-list (hash-keys rem-siege-pts-ht))])
+           (define pt (hash-ref rem-siege-pts-ht bkey #f))
+           (when (and (pair? pt)
+                      (pair? (fp-grid-query-radius ag-all (car pt) (cdr pt) 8.5)) ; physics: <=8.5t clear allied vision prunes cleared memory
+                      (null? (fp-grid-query-radius eg-all (car pt) (cdr pt) 2.5))) ; physics: 2.5t cleared bucket tolerance
+             (hash-remove! rem-siege-pts-ht bkey))))
+       (define all-known-enemy-pts
+         (append (for/fold ([acc '()]) ([p (in-list known-enemy-pts)])
+                   (if (and (pair? p) (real? (car p)) (real? (cdr p)))
+                       (cons (cons (to-fl (car p) map-enemy-x) (to-fl (cdr p) map-enemy-y)) acc)
+                       acc))
+                 (hash-values rem-siege-pts-ht)))
+       (define seen-squad-tanks (make-hasheqv))
+       (define all-squad-tanks
+         (reverse
+          (for/fold ([acc '()])
+                    ([u (in-list (append (filter values (map (lambda (t) (fp-ally-unit-by-tag fp t))
+                                                             (squad-view-unit-tags squad-view)))
+                                         onscreen-units))])
+            (define tid (if (hash? u) (uh-tag u) 0))
+            (if (and (> tid 0)
+                     (not (hash-has-key? seen-squad-tanks tid))
+                     (not (hash-has-key? support-set tid))
+                     (memq (uh-sym u) '(siege-tank siege-tank-sieged)))
+                (begin (hash-set! seen-squad-tanks tid #t) (cons u acc))
+                acc))))
+       (define multi-tank-line? (>= (length all-squad-tanks) 2))
+       (define tank-lf-active?
+         (and multi-tank-line?
+              (memq sstate '(stage commit))
+              (not (eq? sid 'home-defense))))
+       (define eff-push-xy
+         (let ([cand (if (and (pair? push-target-xy) (real? (car push-target-xy)) (real? (cdr push-target-xy)))
+                         (cons (to-fl (car push-target-xy) map-enemy-x) (to-fl (cdr push-target-xy) map-enemy-y))
+                         (and (memq sstate '(stage commit))
+                              (not (eq? sid 'home-defense))
+                              (cons map-enemy-x map-enemy-y)))])
+           (and cand
+                (memq sstate '(stage commit))
+                (not (eq? sid 'home-defense))
+                (fl> (dist2d (car cand) (cdr cand) map-home-x map-home-y) 32.0) ; physics: > 32.0t excludes home/Natural rally objectives
+                cand)))
+       (define (nearest-tank-hold-dist-to ux uy)
+         (define d0 (nearest-enemy-dist-to ux uy))
+         (define d1
+           (for/fold ([md d0]) ([pt (in-list all-known-enemy-pts)])
+             (flmin md (dist2d ux uy (car pt) (cdr pt)))))
+         (if (and multi-tank-line? eff-push-xy)
+             (flmin d1 (dist2d ux uy (car eff-push-xy) (cdr eff-push-xy)))
+             d1))
        (define (tank-in-weapon-range? u)
          (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
            (fl<= (nearest-ground-enemy-dist-to ux uy) 13.0))) ; physics: 13.0t Siege Tank weapon range
-       (for ([u (in-list onscreen-units)] #:when (eq? (uh-sym u) 'siege-tank-sieged))
+       (for ([u (in-list all-squad-tanks)] #:when (eq? (uh-sym u) 'siege-tank-sieged))
          (define tid (uh-tag u))
          (if (tank-in-weapon-range? u)
              (hash-remove! mode-last-ht (cons tid 'tank-oor-since))
@@ -2378,17 +2453,39 @@
            (max (let ([v (hash-ref u 'sieged-idle-frames 0)]) (if (exact-integer? v) v 0))
                 (let ([v (hash-ref u 'out-of-range-frames 0)]) (if (exact-integer? v) v 0))))
          (max obs-idle (max 0 (- frame (hash-ref mode-last-ht (cons tid 'tank-oor-since) frame)))))
-       (define all-squad-tanks
-         (filter (lambda (u)
-                   (and (not (hash-has-key? support-set (uh-tag u)))
-                        (memq (uh-sym u) '(siege-tank siege-tank-sieged))))
-                 onscreen-units))
-       (define gnd-es-t (filter (lambda (ee) (not (fp-entry-air? ee))) local-enemy-entries))
+       (define gnd-es-t
+         (filter (lambda (ee) (not (fp-entry-air? ee)))
+                 (fp-grid-query-radius (frame-perception-enemy-all-grid fp) scx scy 28.0))) ; physics: 28.0t covers 26.5t leapfrog band
        (define lf-tgt-e
          (and (pair? gnd-es-t)
               (argmin (lambda (ee) (dist2d scx scy (fp-entry-x ee) (fp-entry-y ee))) gnd-es-t)))
-       (define lfx (if lf-tgt-e (fp-entry-x lf-tgt-e) map-enemy-x))
-       (define lfy (if lf-tgt-e (fp-entry-y lf-tgt-e) map-enemy-y))
+       (define near-known-pt
+         (and (not lf-tgt-e)
+              (pair? all-known-enemy-pts)
+              (argmin (lambda (pt) (dist2d scx scy (car pt) (cdr pt))) all-known-enemy-pts)))
+       (define lfx
+         (cond [lf-tgt-e (fp-entry-x lf-tgt-e)]
+               [near-known-pt (car near-known-pt)]
+               [eff-push-xy (car eff-push-xy)]
+               [else map-enemy-x]))
+       (define lfy
+         (cond [lf-tgt-e (fp-entry-y lf-tgt-e)]
+               [near-known-pt (cdr near-known-pt)]
+               [eff-push-xy (cdr eff-push-xy)]
+               [else map-enemy-y]))
+       (define enemy-siege-or-standoff-130?
+         (or (not lf-tgt-e)
+             (for/or ([ee (in-list gnd-es-t)])
+               (memq (fp-entry-sym ee)
+                     '(siege-tank siege-tank-sieged planetary-fortress colossus
+                       lurker-burrowed lurker-mp-burrowed thor thor-ap)))
+             (for/and ([u (in-list all-squad-tanks)])
+               (let-values ([(ux uy) (uh-xy u scx scy)])
+                 (fl>= (dist2d ux uy lfx lfy) 13.0))))) ; physics: 13.0t standoff at enemy Siege Tank weapon range
+       (define (tank-in-resige-envelope? u)
+         (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
+           (fl<= (nearest-ground-enemy-dist-to ux uy)
+                 (if (eq? (uh-sym u) 'siege-tank) SIEGE-ENGAGE-MAX-RANGE 13.0)))) ; physics: 13.2t mobile re-siege vs 13.0t weapon range
        (define tank-lf-plan
          (if (and (>= (length all-squad-tanks) 2)
                   (memq sstate '(stage commit))
@@ -2396,10 +2493,11 @@
              (plan-fractional-siege-leapfrog
               all-squad-tanks lfx lfy frame
               #:sieged-pred (lambda (u) (eq? (uh-sym u) 'siege-tank-sieged))
-              #:in-range-pred tank-in-weapon-range?
+              #:in-range-pred tank-in-resige-envelope?
               #:oor-frames-fn tank-oor-frames
               #:min-oor-frames SIEGE-LEAPFROG-OOR-MIN-FRAMES
-              #:min-standoff-dist 10.2
+              #:min-standoff-dist (if enemy-siege-or-standoff-130? 13.0 10.2) ; physics: 13.0t TvT standoff at enemy Tank range
+              #:max-leapfrog-dist 26.5 ; physics: 26.5t fractional leapfrog approach envelope
               #:cadence-frames SIEGE-LEAPFROG-OOR-MIN-FRAMES
               #:defending-home? (eq? sid 'home-defense)
               #:state-ht (squad-ability-state-leapfrog-ht st))
@@ -2431,11 +2529,17 @@
                                   (not (hash-has-key? acted-tags (uh-tag u)))
                                   (eq? (uh-sym u) 'siege-tank-sieged)))
              u))
+         (define fallback-empty-view? (null? (squad-view-unit-tags squad-view)))
+         (define far-unsiege-thresh (if multi-tank-line? 26.5 18.0)) ; physics: 26.5t multi-Tank leapfrog envelope vs 18.0t solo clear unsiege
          (define far-idle-unsiege
            (for/list ([u (in-list sieged-tanks)]
                       #:when (and (mode-dwell-ready? (uh-tag u))
+                                  (not (and fallback-empty-view?
+                                            owner-lookup
+                                            (let ([ow (owner-lookup (uh-tag u))])
+                                              (and ow (not (eq? ow sid))))))
                                   (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
-                                    (fl> (nearest-enemy-dist-to ux uy) 18.0)))) ; physics: > 18.0t clear unsiege threshold
+                                    (fl> (nearest-tank-hold-dist-to ux uy) far-unsiege-thresh))))
              (uh-tag u)))
          (cond
            [(pair? far-idle-unsiege)
@@ -2447,7 +2551,9 @@
            [else
             (define unsiege-tags
               (for/list ([(tid act) (in-hash tank-lf-plan)]
-                         #:when (and (eq? act 'unsiege) (not (hash-has-key? acted-tags tid))))
+                         #:when (and (eq? act 'unsiege)
+                                     (hash-has-key? seen-onscreen tid)
+                                     (not (hash-has-key? acted-tags tid))))
                 tid))
             (when (and (> rem-batches 0) (pair? unsiege-tags))
               (when (emit-batch!
@@ -2461,6 +2567,7 @@
               (define step-entries
                 (for/list ([(tid act) (in-hash tank-lf-plan)]
                            #:when (and (pair? act) (eq? (car act) 'step-forward)
+                                       (hash-has-key? seen-onscreen tid)
                                        (not (hash-has-key? acted-tags tid))))
                   (cons tid (cdr act))))
               (when (pair? step-entries)
@@ -2522,6 +2629,39 @@
                                   #:budget budget
                                   #:mode-last-ht mode-last-ht
                                   #:frame frame))
+       ;; Burrowed Widow Mine (`2099` `widow-mine-attack`) dense-clump & friendly-Bio-safe retargeting
+       (when (and (> rem-batches 0) (>= (length enemy-units) 2))
+         (define wm-retargets 0)
+         (for ([u (in-list onscreen-units)]
+               #:when (and (> rem-batches 0)
+                           (< wm-retargets 2) ; pro-data: <= 2 Widow Mine retargets per step
+                           (eq? (uh-sym u) 'widow-mine-burrowed)))
+           (define wid (uh-tag u))
+           (when (and (> wid 0)
+                      (not (hash-has-key? support-set wid))
+                      (not (hash-has-key? acted-tags wid))
+                      (fl<= (uh-weapon-cd-frames u) 0.5) ; physics: Sentinel Missile ready (off 29s reload cd)
+                      (> (- frame (hash-ref mode-last-ht (cons wid 'widow-mine-attack) -9999)) 16)) ; pro-data: 16f retarget debounce
+             (define-values (wx wy) (uh-xy u cam-x cam-y))
+             (define in-rng-cnt
+               (for/sum ([eu (in-list enemy-units)] #:when (hash? eu))
+                 (let-values ([(ex0 ey0) (uh-xy eu wx wy)])
+                   (if (fl<= (dist2d wx wy ex0 ey0) 5.25) 1 0)))) ; physics: 5.0t Sentinel Missile range + 0.25t hull buffer
+             (when (>= in-rng-cnt 2)
+               (define best-wm-tgt
+                 (select-widow-mine-cluster-target u enemy-units #:ally-units onscreen-units))
+               (define ttag (if (hash? best-wm-tgt) (uh-tag best-wm-tgt) 0))
+               (when (and (> ttag 0)
+                          (not (= ttag (hash-ref mode-last-ht (cons wid 'widow-mine-tgt) -1))))
+                 (define-values (tx0 ty0) (uh-xy best-wm-tgt cam-x cam-y))
+                 (when (and (point-in-budget-viewport? budget tx0 ty0)
+                            (emit-batch!
+                             (tactical-command-batch (owner-sid-for wid) 'single-caster #t
+                                                     'cast-unit 'widow-mine-attack
+                                                     (list wid) ttag #f #f #f)))
+                   (set! wm-retargets (+ wm-retargets 1))
+                   (hash-set! mode-last-ht (cons wid 'widow-mine-attack) frame)
+                   (hash-set! mode-last-ht (cons wid 'widow-mine-tgt) ttag)))))))
        (when (> rem-batches 0)
          (define idle-lib-ags
            (for/list ([u (in-list onscreen-units)]
@@ -3331,17 +3471,44 @@
                                            'batch-hold 'hold-position
                                            (list cid) 0 #f #f #f))]
                  [(point move kite)
-                  (define raw-px (spell-directive-target-x sd))
-                  (define raw-py (spell-directive-target-y sd))
+                  (define raw-px (to-fl (spell-directive-target-x sd) cam-x))
+                  (define raw-py (to-fl (spell-directive-target-y sd) cam-y))
+                  (define edge-aoe-r
+                    (if (eq? tmode 'point)
+                        (case ab
+                          [(emp-round emp) (to-fl (sc2-spell-effect-radius 'emp-round 1.5) 1.5)]
+                          [(psi-storm psistorm) (to-fl (sc2-spell-effect-radius 'psi-storm 1.5) 1.5)]
+                          [(blinding-cloud) (to-fl (sc2-spell-effect-radius 'blinding-cloud 2.0) 2.0)]
+                          [(fungal-growth) (to-fl (sc2-spell-effect-radius 'fungal-growth 2.25) 2.25)]
+                          [(corrosive-bile) (flmax 1.0 (to-fl (sc2-spell-effect-radius 'corrosive-bile 1.0) 1.0))]
+                          [(force-field forcefield) (to-fl (sc2-spell-effect-radius 'force-field 1.7) 1.7)]
+                          [else 0.0])
+                        0.0))
                   (define-values (ptx pty)
-                    (if (or (point-in-budget-viewport? budget raw-px raw-py)
-                            (not (or (eq? ab 'tactical-jump) (memq tmode '(move kite)))))
-                        (values raw-px raw-py)
-                        (let* ([dx (fl- raw-px cam-x)]
-                               [dy (fl- raw-py cam-y)]
-                               [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))])
-                          (clamp-vp-pt (fl+ cam-x (fl* 8.5 (fl/ dx d))) ; physics: 8.5t in-viewport jump/escape vector
-                                       (fl+ cam-y (fl* 8.5 (fl/ dy d)))))))
+                    (cond
+                      [(point-in-budget-viewport? budget raw-px raw-py)
+                       (values raw-px raw-py)]
+                      [(or (eq? ab 'tactical-jump) (memq tmode '(move kite)))
+                       (let* ([dx (fl- raw-px cam-x)]
+                              [dy (fl- raw-py cam-y)]
+                              [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))])
+                         (clamp-vp-pt (fl+ cam-x (fl* 8.5 (fl/ dx d))) ; physics: 8.5t in-viewport jump/escape vector
+                                      (fl+ cam-y (fl* 8.5 (fl/ dy d)))))]
+                      [(fl> edge-aoe-r 0.0)
+                       (define vp-hw (fl* 0.5 (to-fl (fairplay-tactical-budget-viewport-w budget) 24.0)))
+                       (define vp-hh (fl* 0.5 (to-fl (fairplay-tactical-budget-viewport-h budget) 18.0)))
+                       (define nbx (flmax (fl- cam-x vp-hw) (flmin (fl+ cam-x vp-hw) raw-px)))
+                       (define nby (flmax (fl- cam-y vp-hh) (flmin (fl+ cam-y vp-hh) raw-py)))
+                       (define out-d (dist2d raw-px raw-py nbx nby))
+                       (define max-out (flmin 1.2 (fl* 0.8 edge-aoe-r))) ; physics: <= min(1.2t, 0.8 * aoe_r) edge AoE clip margin
+                       (if (fl<= out-d max-out)
+                           (let ([ihw (flmax 1.0 (fl- vp-hw 0.25))] ; physics: 0.25t inner margin guarantees 0 off-screen violations
+                                 [ihh (flmax 1.0 (fl- vp-hh 0.25))])
+                             (values (flmax (fl- cam-x ihw) (flmin (fl+ cam-x ihw) raw-px))
+                                     (flmax (fl- cam-y ihh) (flmin (fl+ cam-y ihh) raw-py))))
+                           (values raw-px raw-py))]
+                      [else
+                       (values raw-px raw-py)]))
                   (and (point-in-budget-viewport? budget ptx pty)
                        (if (memq tmode '(move kite))
                            (begin

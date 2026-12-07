@@ -5974,10 +5974,20 @@
                 (or (first-valid mcands main-h '())
                     (first-valid mcands #f '() #f)))))
        (define bcnt-nat (length existing-bunkers))
+       (define local-outer-frame? (<= (dist2d bx-f by-f nx-f ny-f) 12.0)) ; physics: <=12.0t local outer-base 7.5..9.5t choke projection
        (define-values (tx-f ty-f is-3rd?)
-         (select-simcity-expansion-locus bx-f by-f nx-f ny-f ally-bldgs exp-pads bcnt-nat '(command-center orbital-command planetary-fortress)))
+         (if local-outer-frame?
+             (values bx-f by-f #t)
+             (select-simcity-expansion-locus bx-f by-f nx-f ny-f ally-bldgs exp-pads bcnt-nat '(command-center orbital-command planetary-fortress))))
        (define-values (cx cy px py ox oy tgt-h)
-         (resolve-choke-frame bx-f by-f tx-f ty-f ex-f ey-f is-3rd? grids-ok? w h pref bref href main-h nat-h))
+         (if local-outer-frame?
+             (let* ([odx (- nx-f bx-f)]
+                    [ody (- ny-f by-f)]
+                    [od (max 1.0 (sqrt (+ (* odx odx) (* ody ody))))] ; physics: >=1.0t direction norm floor
+                    [oux (/ odx od)]
+                    [ouy (/ ody od)])
+               (values nx-f ny-f (- ouy) oux oux ouy main-h))
+             (resolve-choke-frame bx-f by-f tx-f ty-f ex-f ey-f is-3rd? grids-ok? w h pref bref href main-h nat-h)))
        (define nat-wall-bk
          (and (not is-3rd?)
               (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
@@ -6026,8 +6036,7 @@
        ;; Keep 1-base `'main` ramp Bunker first, then Natural/3rd choke (`solve-terran-natural-wall`), mineral lines, and infra
        (or main-ramp-bk
            (if (or (memq placement-dir '(natural natural-wall))
-                   (= choke-bunkers 0)
-                   (and (< choke-bunkers 2) (< (length existing-bunkers) 2)))
+                   (< choke-bunkers 2)) ; pro-data: up to 2 front-choke Bunkers per active expansion choke
                (or (pick-choke-bunker) (pick-mineral-bunker) (pick-infra-bunker))
                (or (pick-mineral-bunker) (pick-infra-bunker) (pick-choke-bunker))))]
       ;; 4. Missile Turret covering all active mineral lines (<= 9.0 tiles), then critical tech/production anchors (<= 9.5 tiles)
@@ -6375,14 +6384,36 @@
       (cons sx sy)))
   ;; Resolve Natural/3rd choke frame lazily only for flank/wall structures (never Pylon or hidden tech).
   (define (resolve-protoss-choke-context target-sym)
+    (define local-outer-frame? (<= (dist2d bx-f by-f nx-f ny-f) 12.0)) ; physics: <=12.0t local outer-base 7.5..9.5t choke projection
+    (define static-def-target? (memq target-sym '(shield-battery photon-cannon)))
     (define nat-def-cnt
       (count (lambda (b)
-               (<= (dist2d nx-f ny-f (hash-ref b 'x bx-f) (hash-ref b 'y by-f)) 15.0))
-             (filter-ally-structures-by-syms ally-bldgs '(gateway warp-gate cybernetics-core forge shield-battery photon-cannon))))
+               (<= (dist2d nx-f ny-f (hash-ref b 'x bx-f) (hash-ref b 'y by-f)) 15.0)) ; physics: <=15.0t Natural choke radius
+             (filter-ally-structures-by-syms
+              ally-bldgs
+              (if static-def-target?
+                  (list target-sym)
+                  '(gateway warp-gate cybernetics-core forge shield-battery photon-cannon)))))
     (define-values (tx-f ty-f is-3rd?)
-      (select-simcity-expansion-locus bx-f by-f nx-f ny-f ally-bldgs exp-pads nat-def-cnt '(nexus)))
+      (cond
+        [local-outer-frame?
+         (values bx-f by-f #t)]
+        [(memq placement-dir '(natural natural-wall))
+         (values nx-f ny-f #f)]
+        [else
+         (select-simcity-expansion-locus
+          bx-f by-f nx-f ny-f ally-bldgs
+          (if static-def-target? '() exp-pads) ; physics: never target unowned/unpowered 3rd pad for static defense
+          nat-def-cnt '(nexus))]))
     (define-values (cx cy px py ox oy exp-h)
-      (resolve-choke-frame bx-f by-f tx-f ty-f ex-f ey-f is-3rd? grids-ok? w h pref bref href main-h nat-h))
+      (if local-outer-frame?
+          (let* ([odx (- nx-f bx-f)]
+                 [ody (- ny-f by-f)]
+                 [od (max 1.0 (sqrt (+ (* odx odx) (* ody ody))))] ; physics: >=1.0t direction norm floor
+                 [oux (/ odx od)]
+                 [ouy (/ ody od)])
+            (values nx-f ny-f (- ouy) oux oux ouy main-h))
+          (resolve-choke-frame bx-f by-f tx-f ty-f ex-f ey-f is-3rd? grids-ok? w h pref bref href main-h nat-h)))
     (define (flank-anchor-rank b)
       (define atyp (sc2-canonical-structure-sym (unit-type-sym b)))
       (cond [(memq atyp '(gateway warp-gate cybernetics-core forge)) 0]
@@ -6792,10 +6823,41 @@
                '()
                (sort (force all-pylon-ring-p)
                      < #:key (lambda (pt) (dist2d (car pt) (cdr pt) (car choke-anchor) (cdr choke-anchor)))))))
+       (define front-powered-choke-ring-p
+         (delay
+           (let* ([local-outer? (<= (dist2d bx-f by-f nx-f ny-f) 12.0)] ; physics: <=12.0t local outer-base choke frame
+                  [hub-pt
+                   (if local-outer?
+                       (cons bx-f by-f)
+                       (let ([ths-p (filter-ally-structures-by-syms ally-bldgs '(nexus))])
+                         (if (and is-3rd-def? (pair? ths-p))
+                             (let ([best-th
+                                    (argmin (lambda (b)
+                                              (dist2d (car choke-anchor) (cdr choke-anchor)
+                                                      (exact->inexact (hash-ref b 'x nx-f))
+                                                      (exact->inexact (hash-ref b 'y ny-f))))
+                                            ths-p)])
+                               (cons (exact->inexact (hash-ref best-th 'x nx-f))
+                                     (exact->inexact (hash-ref best-th 'y ny-f))))
+                             (cons nx-f ny-f))))]
+                  [dhx (car hub-pt)]
+                  [dhy (cdr hub-pt)]
+                  [cdx (- (car choke-anchor) dhx)]
+                  [cdy (- (cdr choke-anchor) dhy)])
+             (filter (lambda (pt)
+                       (and (<= (dist2d (car pt) (cdr pt) dhx dhy) 13.5) ; physics: <=13.5t active expansion perimeter
+                            (<= (dist2d (car pt) (cdr pt) (car choke-anchor) (cdr choke-anchor)) 11.0) ; physics: <=11.0t front choke arc
+                            (>= (+ (* (- (car pt) dhx) cdx)
+                                   (* (- (cdr pt) dhy) cdy))
+                                6.0))) ; physics: strictly choke-facing half-plane (never behind mineral line)
+                     (force pylon-ring-cands-p)))))
        (or (and choke-needs-this?
                 (or (first-def-valid powered-choke-cands exp-h)
-                    (and (eq? placement-dir 'natural-wall)
-                         (first-def-valid powered-choke-cands #f grids-ok?))))
+                    (and (or (eq? canon 'shield-battery)
+                             (memq placement-dir '(natural natural-wall)))
+                         (or (first-def-valid (force front-powered-choke-ring-p) exp-h)
+                             (first-def-valid powered-choke-cands #f grids-ok?)
+                             (first-def-valid (force front-powered-choke-ring-p) #f grids-ok?)))))
            (pick-mineral-line)
            (pick-infra)
            (first-def-valid powered-choke-cands exp-h)
@@ -7028,13 +7090,23 @@
           (cons sx sy))))
   ;; Resolve Natural/3rd choke frame strictly in the choke/spine branches that actually use it.
   (define (resolve-zerg-choke)
+    (define local-outer-frame? (<= (dist2d bx-f by-f nx-f ny-f) 12.0)) ; physics: <=12.0t local outer-base 7.5..9.5t choke projection
     (define choke-wall-cnt
-      (count (lambda (b) (<= (dist2d nx-f ny-f (hash-ref b 'x bx-f) (hash-ref b 'y by-f)) 15.5))
-             (filter-ally-structures-by-syms ally-bldgs '(evolution-chamber))))
+      (count (lambda (b) (<= (dist2d nx-f ny-f (hash-ref b 'x bx-f) (hash-ref b 'y by-f)) 15.5)) ; physics: <=15.5t Natural choke radius
+             (filter-ally-structures-by-syms ally-bldgs '(evolution-chamber spine-crawler))))
     (define-values (tx-f ty-f is-3rd?)
-      (select-simcity-expansion-locus bx-f by-f nx-f ny-f ally-bldgs exp-pads choke-wall-cnt '(hatchery lair hive)))
+      (if local-outer-frame?
+          (values bx-f by-f #t)
+          (select-simcity-expansion-locus bx-f by-f nx-f ny-f ally-bldgs '() choke-wall-cnt '(hatchery lair hive))))
     (define-values (cx cy px py ox oy exp-h)
-      (resolve-choke-frame bx-f by-f tx-f ty-f ex-f ey-f is-3rd? grids-ok? w h pref bref href main-h nat-h))
+      (if local-outer-frame?
+          (let* ([odx (- nx-f bx-f)]
+                 [ody (- ny-f by-f)]
+                 [od (max 1.0 (sqrt (+ (* odx odx) (* ody ody))))] ; physics: >=1.0t direction norm floor
+                 [oux (/ odx od)]
+                 [ouy (/ ody od)])
+            (values nx-f ny-f (- ouy) oux oux ouy main-h))
+          (resolve-choke-frame bx-f by-f tx-f ty-f ex-f ey-f is-3rd? grids-ok? w h pref bref href main-h nat-h)))
     (values tx-f ty-f cx cy px py ox oy exp-h))
   (define picked
     (cond
@@ -7165,10 +7237,13 @@
                     (+ wy (* back oy) (* lat py)))))
           wall-bldgs))
        (define fallback-choke-behind
-         (for*/list ([back (in-list '(-3.5 -4.5 -2.5))]
-                     [lat (in-list '(0.0 2.5 -2.5 5.0 -5.0))])
-           (cons (+ cx (* back ox) (* lat px))
-                 (+ cy (* back oy) (* lat py)))))
+         (let ([back-offs (if (<= (dist2d bx-f by-f nx-f ny-f) 12.0) ; physics: <=12.0t local outer-base choke frame
+                              '(-1.0 -2.0 0.0 -3.5 -4.5) ; physics: 7.5..9.5t outer crept front choke arc
+                              '(-2.5 -3.5 -4.5 -1.5))]) ; physics: Natural front choke arc behind wall
+           (for*/list ([back (in-list back-offs)]
+                       [lat (in-list '(0.0 2.5 -2.5 5.0 -5.0))])
+             (cons (+ cx (* back ox) (* lat px))
+                   (+ cy (* back oy) (* lat py))))))
        (define choke-spines
          (count (lambda (dp) (<= (dist2d cx cy (car dp) (cdr dp)) 11.5)) spine-pts))
        (define (pick-choke-spine)
@@ -7203,8 +7278,8 @@
                 (let ([ac (simcity-anchor-def-cands ax0 ay0)])
                   (or (first-valid ac ah0)
                       (first-valid ac #f grids-ok?))))))
-       (or (if (and (< choke-spines 2) (< (length existing-spines) 2))
-               (or (pick-choke-spine) (pick-mineral-spine) (pick-infra-spine))
+       (or (if (< choke-spines 2) ; pro-data: up to 2 front-choke SpineCrawlers per active expansion choke
+               (or (pick-choke-spine) (pick-crept-base-ring #t) (pick-mineral-spine) (pick-infra-spine))
                (or (pick-mineral-spine) (pick-infra-spine) (pick-choke-spine)))
            (pick-crept-base-ring #t))]
       ;; 4. SporeCrawler covering all active Hatchery/Lair/Hive mineral lines (<= 9.0 tiles),
@@ -7465,6 +7540,14 @@
   (define snap-fn (if (sc2-odd-footprint-structure? canon) snap-3x3-coord snap-2x2-coord))
   (define min-cands (simcity-mineral-line-def-cands mcx0 mcy0 aux0 auy0 tx0 ty0))
   (define perim-ang0 (atan euy eux))
+  (define choke-x0 (+ tx0 (* 8.5 eux))) ; physics: 8.5t (7.5..9.5t) outer forward choke reference inside power/creep
+  (define choke-y0 (+ ty0 (* 8.5 euy))) ; physics: 8.5t (7.5..9.5t) outer forward choke reference inside power/creep
+  (define front-choke-cands
+    (for*/list ([rad (in-list '(8.5 7.5 9.5 6.8 10.2))] ; physics: 7.5..9.5t primary outer enemy-facing choke arc
+                [da (in-list '(0.0 0.32 -0.32 0.64 -0.64 0.96 -0.96))]) ; physics: +-55 deg front threat arc
+      (define ang (+ perim-ang0 da))
+      (cons (+ tx0 (* rad (cos ang)))
+            (+ ty0 (* rad (sin ang))))))
   (define perim-cands
     (for*/list ([rad (in-list '(7.0 8.5 10.0 11.5 6.5 5.5))] ; physics: 6.5..11.5t outer TownHall defense perimeter rings
                 [da (in-list '(0.0 0.52 -0.52 1.05 -1.05 1.57 -1.57 2.09 -2.09 2.62 -2.62 3.14))]) ; physics: 30-deg fan
@@ -7473,38 +7556,53 @@
             (+ ty0 (* rad (sin ang))))))
   (define outer-pylon-ring-cands
     (if (eq? canon 'pylon)
-        (let ([mang (atan (- mcy0 ty0) (- mcx0 tx0))])
-          (for*/list ([rad (in-list '(6.5 7.0 5.5 7.3))] ; physics: <=7.5t outer TH Pylon ring powers 6.5..13.5t static defense
-                      [da (in-list '(0.0 0.52 -0.52 1.05 -1.05 1.57 -1.57 2.09 -2.09 2.62 -2.62 3.14))]) ; physics: 30-deg fan
-            (define ang (+ mang da))
-            (cons (+ tx0 (* rad (cos ang)))
-                  (+ ty0 (* rad (sin ang))))))
+        (let* ([mang (atan (- mcy0 ty0) (- mcx0 tx0))]
+               [front-pyl-covered?
+                (ormap (lambda (p)
+                         (<= (dist2d choke-x0 choke-y0
+                                     (exact->inexact (hash-ref p 'x -9999.0))
+                                     (exact->inexact (hash-ref p 'y -9999.0)))
+                             9.0)) ; physics: <=9.0t existing Pylon covering outer front choke
+                       (filter-ally-structures-by-syms ally-bldgs '(pylon)))]
+               [front-pyls
+                (for*/list ([rad (in-list '(7.0 7.5 6.5 8.0))] ; physics: 6.5..8.0t outer choke Pylon powers 7.5..9.5t front arc
+                            [da (in-list '(0.0 0.35 -0.35 0.70 -0.70 1.05 -1.05))]) ; physics: front arc fan
+                  (define ang (+ perim-ang0 da))
+                  (cons (+ tx0 (* rad (cos ang)))
+                        (+ ty0 (* rad (sin ang)))))]
+               [rear-pyls
+                (for*/list ([rad (in-list '(6.5 7.0 5.5 7.3))] ; physics: <=7.5t outer TH Pylon ring
+                            [da (in-list '(0.0 0.52 -0.52 1.05 -1.05 1.57 -1.57 2.09 -2.09 2.62 -2.62 3.14))])
+                  (define ang (+ mang da))
+                  (cons (+ tx0 (* rad (cos ang)))
+                        (+ ty0 (* rad (sin ang)))))])
+          (if front-pyl-covered?
+              (append rear-pyls front-pyls)
+              (append front-pyls rear-pyls)))
         '()))
   (define local-power-disk-cands
     (if need-power?
-        (for*/list ([p (in-list (filter-ally-structures-by-syms ally-bldgs '(pylon warp-prism-phasing)))]
-                    #:do [(define bp (hash-ref p 'build-progress #f))
-                          (define px0 (exact->inexact (hash-ref p 'x -9999.0)))
-                          (define py0 (exact->inexact (hash-ref p 'y -9999.0)))]
-                    #:when (and (or (not (real? bp)) (>= bp SC2-BUILD-COMPLETE-PROGRESS))
-                                (<= (dist2d px0 py0 tx0 ty0) 14.0)) ; physics: <=14.0t ready Pylon near outer TH
-                    [r (in-list '(3.0 4.5 5.8 2.0))] ; physics: concentric rings inside 6.45t Pylon power disk
-                    [k (in-range 12)] ; physics: 12-spoke angular lattice
-                    #:do [(define ang (* k (/ (* 2.0 pi) 12.0)))
-                          (define cx0 (+ px0 (* r (cos ang))))
-                          (define cy0 (+ py0 (* r (sin ang))))
-                          (define dth (dist2d cx0 cy0 tx0 ty0))]
-                    #:when (and (>= dth 5.0) (<= dth 13.5))) ; physics: 5.0..13.5t around outer TownHall
-          (cons cx0 cy0))
+        (sort
+         (for*/list ([p (in-list (filter-ally-structures-by-syms ally-bldgs '(pylon warp-prism-phasing)))]
+                     #:do [(define bp (hash-ref p 'build-progress #f))
+                           (define px0 (exact->inexact (hash-ref p 'x -9999.0)))
+                           (define py0 (exact->inexact (hash-ref p 'y -9999.0)))]
+                     #:when (and (or (not (real? bp)) (>= bp SC2-BUILD-COMPLETE-PROGRESS))
+                                 (<= (dist2d px0 py0 tx0 ty0) 14.0)) ; physics: <=14.0t ready Pylon near outer TH
+                     [r (in-list '(3.0 4.5 5.8 2.0))] ; physics: concentric rings inside 6.45t Pylon power disk
+                     [k (in-range 12)] ; physics: 12-spoke angular lattice
+                     #:do [(define ang (* k (/ (* 2.0 pi) 12.0)))
+                           (define cx0 (+ px0 (* r (cos ang))))
+                           (define cy0 (+ py0 (* r (sin ang))))
+                           (define dth (dist2d cx0 cy0 tx0 ty0))]
+                     #:when (and (>= dth 5.0) (<= dth 13.5))) ; physics: 5.0..13.5t around outer TownHall
+           (cons cx0 cy0))
+         < #:key (lambda (pt) (dist2d (car pt) (cdr pt) choke-x0 choke-y0)))
         '()))
   (define base-def-cands
     (let ([raw-def
-           (if (memq canon '(bunker spine-crawler))
-               (let ([existing-same (filter-ally-structures-by-syms ally-bldgs (list canon))])
-                 (if (ormap (lambda (b) (<= (dist2d mcx0 mcy0 (hash-ref b 'x -9999.0) (hash-ref b 'y -9999.0)) 8.5)) ; physics: 8.5t mineral coverage
-                            existing-same)
-                     (append perim-cands min-cands local-power-disk-cands)
-                     (append min-cands perim-cands local-power-disk-cands)))
+           (if (memq canon '(shield-battery bunker spine-crawler))
+               (append front-choke-cands local-power-disk-cands perim-cands min-cands)
                (append min-cands perim-cands local-power-disk-cands))])
       (define-values (in-band fallback-band)
         (partition (lambda (pt)
@@ -7591,7 +7689,8 @@
   (define-values (grids-ok? w h pref bref href) (extract-map-grid-accessors map-grids))
   (define our-bfs (and (hash? map-grids) (hash-ref map-grids 'our-ground-bfs #f)))
   (define home-frame-dir?
-    (memq placement-dir '(main in-main-safe natural natural-wall auto)))
+    (and allow-choke-wall?
+         (memq placement-dir '(main in-main-safe natural natural-wall auto))))
   (define-values (nx-f ny-f)
     (if home-frame-dir?
         (sanitize-home-natural-anchor bx-f by-f raw-nx-f raw-ny-f ex-f ey-f
@@ -7633,23 +7732,24 @@
                              16.0)) ; physics: <=16.0t outer TownHall match radius
                        ths)])
            (and near-th
-                (let ([bgd (and our-bfs (sc2-ground-bfs-dist-at our-bfs in-bx-f in-by-f 5))]) ; physics: 5-tile footprint BFS lookup
-                  (if bgd
-                      (> bgd 22.0) ; physics: >22.0t ground-BFS beyond Main base
-                      (or (ormap (lambda (b)
-                                   (define tx (exact->inexact (hash-ref b 'x in-bx-f)))
-                                   (define ty (exact->inexact (hash-ref b 'y in-by-f)))
-                                   (and (> (dist2d tx ty in-bx-f in-by-f) 22.0) ; physics: >22.0t distinct earlier TownHall
-                                        (> (dist2d tx ty ex-f ey-f)
-                                           (+ (dist2d in-bx-f in-by-f ex-f ey-f) 4.0)))) ; physics: Main sits deeper than outer TH
-                                 ths)
-                          (>= (count (lambda (b)
-                                       (> (dist2d (exact->inexact (hash-ref b 'x in-bx-f))
-                                                  (exact->inexact (hash-ref b 'y in-by-f))
-                                                  in-bx-f in-by-f)
-                                          20.0)) ; physics: >20.0t distinct TownHall cluster
+                (or (not allow-choke-wall?)
+                    (let ([bgd (and our-bfs (sc2-ground-bfs-dist-at our-bfs in-bx-f in-by-f 5))]) ; physics: 5-tile footprint BFS lookup
+                      (if bgd
+                          (> bgd 22.0) ; physics: >22.0t ground-BFS beyond Main base
+                          (or (ormap (lambda (b)
+                                       (define tx (exact->inexact (hash-ref b 'x in-bx-f)))
+                                       (define ty (exact->inexact (hash-ref b 'y in-by-f)))
+                                       (and (> (dist2d tx ty in-bx-f in-by-f) 22.0) ; physics: >22.0t distinct earlier TownHall
+                                            (> (dist2d tx ty ex-f ey-f)
+                                               (+ (dist2d in-bx-f in-by-f ex-f ey-f) 4.0)))) ; physics: Main sits deeper than outer TH
                                      ths)
-                              2)))) ; physics: >=2 other TownHalls confirms 3rd+ lateral/outer base
+                              (>= (count (lambda (b)
+                                           (> (dist2d (exact->inexact (hash-ref b 'x in-bx-f))
+                                                      (exact->inexact (hash-ref b 'y in-by-f))
+                                                      in-bx-f in-by-f)
+                                              20.0)) ; physics: >20.0t distinct TownHall cluster
+                                         ths)
+                                  2))))) ; physics: >=2 other TownHalls confirms 3rd+ lateral/outer base
                 near-th))))
   (define outer-picked
     (and target-outer-th

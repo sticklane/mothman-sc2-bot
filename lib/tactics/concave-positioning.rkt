@@ -1142,11 +1142,22 @@
                               (or (fl> d-enemy 11.5)
                                   (fl< s-en 50.0)))))]
                [(eq? sym 'viper)
-                (if (>= lurk-cnt 2)
-                    (or (fl> caster-proj tol)
-                        (fl> (dist2d-fl ux uy lx ly) 3.5))
-                    (and (fl> caster-proj tol)
-                         (fl> d-enemy 6.5)))]
+                ;; Exempt cast-ready Vipers (>= 75 energy) inside <= 14.0t approach envelope unless
+                ;; drifting > 2.2t ahead of core, so Abduct (9.0t) / Blinding Cloud (11.0t) / PBomb (8.0t) fire!
+                (define v-en (fl->safe (hash-ref u 'energy 0.0) 0.0))
+                (define cast-approach?
+                  (and (fl>= v-en 75.0) ; physics: 75e Abduct / Consume spell threshold
+                       (fl<= d-enemy 14.0))) ; physics: 14.0t Viper approach-to-9t-Abduct envelope
+                (cond
+                  [cast-approach?
+                   (and (fl> d-enemy 6.5)
+                        (fl> caster-proj 2.2))] ; physics: allow up to 2.2t lead over Hydra/Lurker line to reach 9.0t cast range
+                  [(>= lurk-cnt 2)
+                   (or (fl> caster-proj tol)
+                       (fl> (dist2d-fl ux uy lx ly) 3.5))]
+                  [else
+                   (and (fl> caster-proj tol)
+                        (fl> d-enemy 6.5))])]
                [(eq? sym 'infestor)
                 (and (fl> caster-proj tol)
                      (fl> d-enemy 6.5))]

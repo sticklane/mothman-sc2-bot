@@ -4280,7 +4280,106 @@
     (define cmds-z (fairplay-step-result-wire-unit-commands res-z))
     (check-equal? (length cmds-z) 1)
     (check-equal? (fairplay-unit-cmd-ability-id (car cmds-z)) 2108)
-    (check-equal? (fairplay-unit-cmd-unit-tags (car cmds-z)) '(95101 95102)))))
+    (check-equal? (fairplay-unit-cmd-unit-tags (car cmds-z)) '(95101 95102)))
+
+  (test-case "Wave 38 (a): base-expand 32f overdue wait, <24f transient flicker persistence, and 48f/16f non-home-breach combat glance"
+    ;; 1. Calm off-screen base-expand (1152) with a 12f (<24f) mineral-flicker gap at frames 16..24
+    ;;    retains wait-ht['base-expand] (since=4) and jumps at frame 36 (32f wait), placing 1152 at frame 40!
+    (define ctrl-exp (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Zerg)
+                                                      #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+    (define exp-it
+      (make-intent-cmd #:source 'macro-build #:priority 2 #:squad-or-group-id 'base-expand
+                       #:unit-tags '(96011) #:ability-id 1152 #:target-kind 'point
+                       #:target-x 84.0 #:target-y 96.0))
+    (define calm-jump-f #f)
+    (define calm-place-f #f)
+    (for ([frame (in-range 4 64 4)] #:unless calm-place-f)
+      (define on-hold
+        (list (make-camera-bid #:region-id 'base-main #:focus-x 32.0 #:focus-y 32.0
+                               #:salience 0.85 #:min-dwell-loops 24)))
+      (define cur-its (if (memv frame '(16 20)) '() (list exp-it)))
+      (define r (step-human-attention-controller! ctrl-exp #f frame cur-its on-hold))
+      (define wcam (fairplay-step-result-wire-camera-action r))
+      (when (and (fairplay-camera-move? wcam) (not calm-jump-f)
+                 (< (fairplay-dist2d (fairplay-camera-move-cam-x wcam) (fairplay-camera-move-cam-y wcam) 84.0 96.0) 2.0))
+        (set! calm-jump-f frame))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands r))])
+        (when (= (fairplay-unit-cmd-ability-id c) 1152)
+          (set! calm-place-f frame))))
+    (check-equal? calm-jump-f 36)
+    (check-equal? calm-place-f 40)
+
+    ;; 2. Under active non-home-breach combat ('main-army crisis on-screen, SPM <= 38.0),
+    ;;    off-screen base-expand with a 1-step flicker at frame 24 still wins a 16f glance at wait >= 48f (frame 52)!
+    (define ctrl-cbt (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Zerg)
+                                                      #:initial-cam-x 120.0 #:initial-cam-y 120.0))
+    (define cbt-jump-f #f)
+    (define cbt-place-f #f)
+    (define cbt-return-f #f)
+    (for ([frame (in-range 4 100 4)])
+      (define army-bid
+        (list (make-camera-bid #:region-id 'main-army #:focus-x 120.0 #:focus-y 120.0
+                               #:salience 0.96 #:urgent-crisis? #t #:min-dwell-loops 24)))
+      (define cur-its
+        (if (or cbt-place-f (= frame 24)) '() (list exp-it)))
+      (define r (step-human-attention-controller! ctrl-cbt #f frame cur-its army-bid))
+      (define wcam (fairplay-step-result-wire-camera-action r))
+      (define fb (fairplay-step-result-feedback r))
+      (when (and (fairplay-camera-move? wcam) (not cbt-jump-f)
+                 (< (fairplay-dist2d (fairplay-camera-move-cam-x wcam) (fairplay-camera-move-cam-y wcam) 84.0 96.0) 2.0))
+        (set! cbt-jump-f frame)
+        (check-equal? (attention-feedback-dwell-remaining-loops fb) OVERDUE-MACRO-GLANCE-DWELL-LOOPS))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands r))])
+        (when (= (fairplay-unit-cmd-ability-id c) 1152)
+          (set! cbt-place-f frame)))
+      (when (and cbt-place-f (not cbt-return-f) (> frame cbt-place-f)
+                 (< (fairplay-dist2d (attention-feedback-cam-x fb) (attention-feedback-cam-y fb) 120.0 120.0) 2.0))
+        (set! cbt-return-f frame)))
+    (check-equal? cbt-jump-f 52)
+    (check-equal? cbt-place-f 56)
+    (check-equal? (- cbt-return-f cbt-jump-f) 16))
+
+  (test-case "Wave 38 (b): Nexus Energy Recharge (4126) & Chrono (3755) CG 4 remote locality vs unbound off-screen Nexus withholding"
+    (define ctrl-p (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Protoss)
+                                                    #:initial-cam-x 92.0 #:initial-cam-y 64.0))
+    ;; Bind home Nexus 96001 in CG 4; leave newly completed 3rd Nexus 96002 unbound off-screen at (60, 36)!
+    (attention-controller-bind-control-group! ctrl-p 4 '(96001))
+    (define fp-p
+      (build-frame-perception
+       200
+       (list (hash 'id 96101 'type 'sentry 'x 90.0 'y 63.0 'hp 40 'max-hp 40 'shield 40 'max-shield 40 'energy 35.0))
+       (list (hash 'id 96001 'type 'nexus 'x 32.0 'y 32.0 'hp 1000 'max-hp 1000 'energy 65.0 'build-progress 1.0)
+             (hash 'id 96002 'type 'nexus 'x 60.0 'y 36.0 'hp 1000 'max-hp 1000 'energy 65.0 'build-progress 1.0)
+             (hash 'id 96010 'type 'gateway 'x 91.0 'y 64.0 'hp 500 'max-hp 500 'build-progress 1.0 'order-count 1))
+       '() '() #:race 'Protoss))
+    ;; 1. Unbound off-screen Nexus 96002 MUST be withheld from casting 4126 or 3755 before CG 4 sync (0 leaks!)
+    (define r-unbound
+      (step-human-attention-controller!
+       ctrl-p fp-p 200
+       (list (make-intent-cmd #:source 'macro-ability #:priority 1 #:squad-or-group-id 'base-macro-2
+                              #:unit-tags '(96002) #:ability-id 4126 #:target-kind 'unit
+                              #:target-x 90.0 #:target-y 63.0 #:target-unit-tag 96101)
+             (make-intent-cmd #:source 'macro-ability #:priority 1 #:squad-or-group-id 'base-macro-2
+                              #:unit-tags '(96002) #:ability-id 3755 #:target-kind 'unit
+                              #:target-x 91.0 #:target-y 64.0 #:target-unit-tag 96010))
+       (list (make-camera-bid #:region-id 'main-army #:focus-x 92.0 #:focus-y 64.0
+                              #:salience 0.96 #:urgent-crisis? #t #:min-dwell-loops 24))))
+    (check-null (fairplay-step-result-wire-unit-commands r-unbound))
+
+    ;; 2. Bound CG 4 home Nexus 96001 casts 4126 directly onto front-line Sentry 96101 inside fixated combat viewport!
+    (define r-bound
+      (step-human-attention-controller!
+       ctrl-p fp-p 204
+       (list (make-intent-cmd #:source 'macro-ability #:priority 1 #:squad-or-group-id 'base-macro-1
+                              #:unit-tags '(96001) #:ability-id 4126 #:target-kind 'unit
+                              #:target-x 90.0 #:target-y 63.0 #:target-unit-tag 96101))
+       (list (make-camera-bid #:region-id 'main-army #:focus-x 92.0 #:focus-y 64.0
+                              #:salience 0.96 #:urgent-crisis? #t #:min-dwell-loops 24))))
+    (define cmds-b (fairplay-step-result-wire-unit-commands r-bound))
+    (check-equal? (length cmds-b) 1)
+    (check-equal? (fairplay-unit-cmd-ability-id (car cmds-b)) 4126)
+    (check-equal? (fairplay-unit-cmd-unit-tags (car cmds-b)) '(96001))
+    (check-equal? (fairplay-unit-cmd-target-unit-tag (car cmds-b)) 96101))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

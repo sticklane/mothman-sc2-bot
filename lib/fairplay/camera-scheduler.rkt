@@ -75,6 +75,9 @@
 (define URGENT-ECON-GLANCE-MAX-SPM 38.0) ; governor-param: <=38.0 rolling SPM ceiling for base-1..4 combat economy glances
 (define URGENT-ECON-GLANCE-DWELL-LOOPS 8) ; pro-data: 8f (0.36s) brief base-1..4 economy glance request dwell (>=16f saccade floor preserved)
 (define URGENT-ECON-GLANCE-MIN-SALIENCE 0.78) ; governor-param: P0/P1 idle-worker/geyser salience floor (> P2 0.62 routine sat/tour)
+(define COMBAT-EXPAND-GLANCE-WAIT-LOOPS 48) ; pro-data: 2.14s (48f) off-screen expansion build wait before brief combat glance
+(define COMBAT-EXPAND-GLANCE-MAX-SPM 38.0) ; governor-param: <=38.0 rolling SPM ceiling for combat expansion glance
+(define TRANSIENT-EXPAND-WAIT-KEEP-LOOPS 24) ; pro-data: <24f (~1.1s) transient <300M flicker retention for base-expand
 (define NOVA-BALL-HOLD-MAX-LOOPS 50) ; physics: 2.23s (>= 48f SC2 DisruptorPhased lifetime) max Nova focus hold
 (define NOVA-BALL-CRISIS-MIN-SALIENCE 0.98) ; governor-param: P0 crisis salience threshold for active Nova ball
 (define FAIRPLAY-MIN-SACCADE-DWELL-LOOPS 16) ; physics: FP-7 hard floor (>=16f between >=12.0t camera jumps so short-dwell-violations == 0)
@@ -392,6 +395,18 @@
            (not (in-fairplay-viewport? cx0 cy0
                                        (camera-bid-focus-x b)
                                        (camera-bid-focus-y b))))))
+  (define offscreen-home-or-recall-crisis?
+    (for/or ([b (in-list bids)])
+      (and (camera-bid-urgent-crisis? b)
+           (memq (camera-bid-region-id b) '(home-defense nova-ball strategic-recall))
+           (not (in-fairplay-viewport? cx0 cy0
+                                       (camera-bid-focus-x b)
+                                       (camera-bid-focus-y b))))))
+  (define home-breach-or-nova-crisis?
+    (or defending-home-crisis?
+        active-nova-focus-hold?
+        offscreen-nova-crisis?
+        offscreen-home-or-recall-crisis?))
   (cond
     [active-combat-crisis?
      (when (< (camera-scheduler-home-defense-since-frame sched) 0) ; governor-param: -1 inactive combat timer sentinel
@@ -445,10 +460,14 @@
       (cond
         [onscreen?
          (unless (hash-has-key? offscreen-seen-this-step wait-key)
-           (hash-remove! wait-ht wait-key))
+           (hash-remove! wait-ht wait-key)
+           (when (eq? wait-key 'base-expand)
+             (hash-remove! wait-ht '__base-expand-last-seen)))
          (values 0.0 0)]
         [else
          (hash-set! seen-offscreen wait-key #t)
+         (when (eq? wait-key 'base-expand)
+           (hash-set! wait-ht '__base-expand-last-seen frame))
          (define since (hash-ref! wait-ht wait-key (lambda () frame)))
          (define waited (max 0 (- frame since)))
          (values (min 0.55 (* 0.004 (exact->inexact waited))) ; governor-param: anti-starvation boost beats non-crisis hysteresis
@@ -464,10 +483,20 @@
            (or (camera-bid-urgent-crisis? b)
                (>= (camera-bid-salience b) URGENT-ECON-GLANCE-MIN-SALIENCE)
                (<= (camera-bid-min-dwell-loops b) EMERGENCY-CRISIS-GLANCE-DWELL-LOOPS))))
+    (define combat-expand-glance-ready?
+      (and (eq? reg 'base-expand)
+           (not onscreen?)
+           (or active-combat-crisis? offscreen-combat-crisis?)
+           (not home-breach-or-nova-crisis?)
+           (>= wait-loops COMBAT-EXPAND-GLANCE-WAIT-LOOPS)
+           (<= spm-now COMBAT-EXPAND-GLANCE-MAX-SPM)
+           (>= (- frame (camera-scheduler-last-macro-glance-frame sched))
+               ACTIVE-COMBAT-GLANCE-CD-LOOPS)
+           (>= (max combat-elapsed dt-no-jump) FAIRPLAY-MIN-SACCADE-DWELL-LOOPS)))
     (define req-wait-loops
       (cond
         [(unbound-sync-region? reg) OVERDUE-UNBOUND-SYNC-WAIT-LOOPS]
-        [(memq reg '(base-build base-build-gas remote-build)) OVERDUE-BUILD-WAIT-LOOPS]
+        [(memq reg '(base-expand base-build base-build-gas remote-build)) OVERDUE-BUILD-WAIT-LOOPS]
         [(eq? reg 'unit-morph-glance) OVERDUE-UNBOUND-SYNC-WAIT-LOOPS]
         [(eq? reg 'base-warp) OVERDUE-WARP-WAIT-LOOPS]
         [(and active-combat-crisis? per-base-econ?) URGENT-ECON-GLANCE-INTERVAL-LOOPS]
@@ -480,6 +509,7 @@
     (define reg-cd-ready?
       (cond
         [(unbound-sync-region? reg) unbound-sync-cd-ready?]
+        [combat-expand-glance-ready? #t]
         [(and active-combat-crisis? per-base-econ?)
          (and (<= spm-now URGENT-ECON-GLANCE-MAX-SPM)
               (>= (- frame (camera-scheduler-last-macro-glance-frame sched))
@@ -488,6 +518,7 @@
     (define combat-permits-reg?
       (cond
         [(or active-nova-focus-hold? offscreen-nova-crisis?) #f]
+        [combat-expand-glance-ready? #t]
         [active-combat-crisis?
          (and (>= combat-elapsed reg-req-combat-dwell)
               (if per-base-econ?
@@ -580,10 +611,21 @@
       (if cur-overdue?
           (hash-set! overdue-regs reg #t)
           (hash-remove! overdue-regs reg))))
-  ;; Clean stale wait entries for regions that no longer request camera
+  ;; Clean stale wait entries for regions that no longer request camera, retaining
+  ;; `base-expand` across <24f transient mineral flickers.
   (for ([k (in-list (hash-keys wait-ht))])
-    (unless (hash-has-key? seen-offscreen k)
-      (hash-remove! wait-ht k)))
+    (cond
+      [(eq? k '__base-expand-last-seen) (void)]
+      [(not (hash-has-key? seen-offscreen k))
+       (define keep-transient-expand?
+         (and (eq? k 'base-expand)
+              (let ([last-s (hash-ref wait-ht '__base-expand-last-seen -1000)]) ; governor-param: -1000 never-seen sentinel
+                (and (>= frame last-s)
+                     (< (- frame last-s) TRANSIENT-EXPAND-WAIT-KEEP-LOOPS)))))
+       (unless keep-transient-expand?
+         (hash-remove! wait-ht k)
+         (when (eq? k 'base-expand)
+           (hash-remove! wait-ht '__base-expand-last-seen)))]))
   (define (offscreen-hd-crisis? b)
     (and (camera-bid-urgent-crisis? b)
          (eq? (camera-bid-region-id b) 'home-defense)
@@ -693,6 +735,8 @@
                                                      (camera-bid-focus-y b)))))
             (hash-remove! (camera-scheduler-offscreen-wait-since-ht sched)
                           (camera-bid-region-id best-overall))
+            (when (eq? (camera-bid-region-id best-overall) 'base-expand)
+              (hash-remove! (camera-scheduler-offscreen-wait-since-ht sched) '__base-expand-last-seen))
             (when (unbound-sync-region? (camera-bid-region-id best-overall))
               (hash-remove! (camera-scheduler-offscreen-wait-since-ht sched) 'unbound-macro-sync)
               (hash-remove! (camera-scheduler-offscreen-wait-since-ht sched) 'producer-bind-glance)))
@@ -817,6 +861,8 @@
              (when (> new-spm (camera-scheduler-rolling-60s-spm-peak sched))
                (set-camera-scheduler-rolling-60s-spm-peak! sched new-spm))
              (hash-remove! (camera-scheduler-offscreen-wait-since-ht sched) best-reg)
+             (when (eq? best-reg 'base-expand)
+               (hash-remove! (camera-scheduler-offscreen-wait-since-ht sched) '__base-expand-last-seen))
              (when is-unbound-sync-reg?
                (hash-remove! (camera-scheduler-offscreen-wait-since-ht sched) 'unbound-macro-sync)
                (hash-remove! (camera-scheduler-offscreen-wait-since-ht sched) 'producer-bind-glance))

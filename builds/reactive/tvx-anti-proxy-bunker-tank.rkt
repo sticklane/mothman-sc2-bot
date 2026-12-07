@@ -21,6 +21,7 @@
    [@fac starport]
    [@factory-techlab siege-tank 2]
    [@starport viking-fighter]
+   [23  supply-depot]
    [28  expand           #:placement in-main-safe]
    [30  starport-techlab]
    [@starport-techlab raven]
@@ -29,7 +30,16 @@
   #:energy
   (#:mule-policy hold-one-scan-on-cloak-risk #:scan-reserve-sec 180.0)
 
-  #:branches ()
+  #:branches
+  ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
+   [(and (not (enemy-proxy-or-missing-prod?))
+         (not (enemy-1base-double-gas?))
+         (not (enemy-1base-allin?))
+         (not (enemy-cannon-rush?))
+         (natural-safe?)
+         (>= total-bases 2)
+         (started? factory))
+    -> (abort-to-handoff #:posture macro-expand)])
 
   #:handoff
   (#:at (all-steps-started?)

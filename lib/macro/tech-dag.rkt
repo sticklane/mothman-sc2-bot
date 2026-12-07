@@ -53,7 +53,7 @@
 (define UNIT-CAPABILITY-PROFILES
   (hasheq
    ;; Terran
-   'ghost            (unit-capability-profile 28.0 8.0  10.0 0.0  #f #f) ; physics: EMP 100 shield/energy strip + Steady Targeting
+   'ghost            (unit-capability-profile 30.0 14.0 14.0 0.0  #f #f) ; physics: EMP 100 AoE shield/energy strip + Steady Targeting
    'widow-mine       (unit-capability-profile 0.0  22.0 0.0  0.0  #f #f) ; physics: Sentinel Missile 125+35/40 AoE splash
    'siege-tank       (unit-capability-profile 0.0  14.0 18.0 0.0  #f #f) ; physics: 13t Crucio shock cannon zone control
    'liberator        (unit-capability-profile 0.0  0.0  24.0 0.0  #f #f) ; physics: 10t Defender Mode 65.8 DPS anti-ground zone
@@ -77,7 +77,7 @@
    'lurker           (unit-capability-profile 0.0  22.0 16.0 0.0  #f #f) ; physics: 8-10t spines linear AoE vs ground balls
    'viper            (unit-capability-profile 8.0  14.0 34.0 0.0  #f #f) ; physics: Abduct yanks Tanks/Colossi/Tempests + Blinding Cloud + ParaBomb
    'infestor         (unit-capability-profile 8.0  26.0 10.0 0.0  #f #f) ; physics: Fungal Growth root/AoE + Neural Parasite
-   'brood-lord       (unit-capability-profile 0.0  8.0  30.0 0.0  #f #f) ; physics: 10t air-to-ground siege outranges Tanks/Turrets/Archons
+   'brood-lord       (unit-capability-profile 0.0  12.0 38.0 0.0  #f #f) ; physics: 10t air-to-ground Broodling siege outranges Tanks/Turrets/Archons
    'corruptor        (unit-capability-profile 0.0  0.0  12.0 0.0  #f #f) ; physics: 2 base armor + anti-Massive vs Colossi/Tempests/BCs
    'overseer         (unit-capability-profile 0.0  0.0  0.0  0.0  #t #f) ; physics: Fast mobile detector + Contaminate
    'overlord-transport (unit-capability-profile 0.0 0.0 0.0  0.0  #f #t))) ; physics: Dropperlord mobile transport

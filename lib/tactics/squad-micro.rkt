@@ -269,11 +269,11 @@
       (define raw-r (to-fl (hash-ref ef 'radius def-r) def-r))
       (define er (flmax 1.2 (if (fl> raw-r 0.0) raw-r def-r)))
       (when (fl<= (dist2d cx cy ex ey) 16.0) ; physics: 16.0t local hazard proximity
-        (set! out (cons (list ex ey er) out)))))
+        (set! out (cons (list ex ey er et) out)))))
   ;; Include live enemy Purification Novas (`disruptor-phased`)
   (for ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) cx cy 14.0))])
     (when (eq? (fp-entry-sym ee) 'disruptor-phased)
-      (set! out (cons (list (fp-entry-x ee) (fp-entry-y ee) 2.2) out)))) ; physics: 1.5t Nova + 0.7t margin
+      (set! out (cons (list (fp-entry-x ee) (fp-entry-y ee) 2.2 'purification-nova) out)))) ; physics: 1.5t Nova + 0.7t margin
   out)
 
 ;; Computes an actual-unit vanguard/medoid focus point so split squads never focus empty space
@@ -761,6 +761,51 @@
        (eq? (uh-sym u) 'medivac)
        (fl<= (to-fl (hash-ref u 'cargo-space-taken 0) 0.0) 0.0)
        (not (pair? (hash-ref u 'passengers #f)))))
+
+(define (caster-ready-spell-window-hold? u ux uy enemy-entries)
+  (and (hash? u)
+       (pair? enemy-entries)
+       (memq (uh-sym u) '(viper ghost high-templar infestor infestor-burrowed))
+       (fl>= (to-fl (hash-ref u 'energy 0.0) 0.0) 75.0) ; physics: >=75.0e cast-ready offensive spell energy
+       (not (for/or ([ee (in-list enemy-entries)] #:when (not (fp-entry-bldg? ee)))
+              (fl<= (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)) 6.5))) ; physics: <=6.5t direct danger forces leash
+       (for/or ([ee (in-list enemy-entries)] #:when (not (fp-entry-bldg? ee)))
+         (define d (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
+         (and (fl>= d 7.5) ; physics: 7.5..14.0t offensive spell approach/cast window
+              (fl<= d 14.0)
+              (not (hash-ref MICRO-ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f))))))
+
+(define (melee-enemy-entry? ee)
+  (and (not (fp-entry-bldg? ee))
+       (not (fp-entry-air? ee))
+       (let ([esym (fp-entry-sym ee)])
+         (or (memq esym '(zealot zergling baneling ultralisk dark-templar broodling))
+             (fl<= (sim-unit-profile-gnd-range (lookup-sim-unit-profile esym)) 1.5)))))
+
+(define (melee-swarm-closing-on-bio? pool enemy-entries scx scy)
+  (define bio-units
+    (filter (lambda (u) (memq (uh-sym u) '(marine marauder ghost reaper))) pool))
+  (cond
+    [(or (null? bio-units) (null? enemy-entries)) #f]
+    [else
+     (define-values (gnd-cnt melee-cnt gnd-sup melee-sup)
+       (for/fold ([gc 0] [mc 0] [gs 0.0] [ms 0.0])
+                 ([ee (in-list enemy-entries)]
+                  #:when (and (not (fp-entry-bldg? ee))
+                              (not (fp-entry-air? ee))
+                              (not (memq (fp-entry-sym ee) '(scv probe drone drone-burrowed)))
+                              (not (hash-ref MICRO-ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f))))
+         (define esup (flmax 0.5 (fp-entry-sup ee)))
+         (if (melee-enemy-entry? ee)
+             (values (+ gc 1) (+ mc 1) (fl+ gs esup) (fl+ ms esup))
+             (values (+ gc 1) mc (fl+ gs esup) ms))))
+     (and (> gnd-cnt 0)
+          (or (fl>= (fl/ (exact->inexact melee-cnt) (exact->inexact gnd-cnt)) 0.35) ; pro-data: >=35% melee ground threat share
+              (and (fl> gnd-sup 0.0) (fl>= (fl/ melee-sup gnd-sup) 0.35)))
+          (for/or ([bu (in-list bio-units)])
+            (define-values (bx by) (uh-xy bu scx scy))
+            (for/or ([ee (in-list enemy-entries)] #:when (melee-enemy-entry? ee))
+              (fl<= (dist2d bx by (fp-entry-x ee) (fp-entry-y ee)) 4.0))))])) ; physics: <=4.0t melee closing distance on Bio
 
 (define (unit-fragile-caster-leash? u)
   (define sym (uh-sym u))
@@ -1478,10 +1523,29 @@
           (values (fl/ vsx vn) (fl/ vsy vn)))))
 
   (define hazards (extract-live-hazards fp scx scy effects))
-  (define last-haz-split-f (hash-ref SQUAD-HAZARD-SPLIT-TABLE sq -9999))
+  (define prev-haz-rec (hash-ref SQUAD-HAZARD-SPLIT-TABLE sq #f))
+  (define last-haz-split-f
+    (cond [(pair? prev-haz-rec) (car prev-haz-rec)]
+          [(exact-integer? prev-haz-rec) prev-haz-rec]
+          [else -9999]))
+  (define prev-haz-centers
+    (if (pair? prev-haz-rec) (cdr prev-haz-rec) '()))
+  (define new-overlapping-hazard?
+    (and (pair? hazards)
+         (pair? prev-haz-centers)
+         (for/or ([hz (in-list hazards)])
+           (define hx0 (first hz))
+           (define hy0 (second hz))
+           (and (for/and ([pc (in-list prev-haz-centers)])
+                  (fl> (dist2d hx0 hy0 (car pc) (cdr pc)) 1.5)) ; physics: >1.5t distinct new Storm/Nova center
+                (or (fl<= (dist2d hx0 hy0 scx scy) 9.5) ; physics: <=9.5t overlapping active squad formation
+                    (for/or ([pc (in-list prev-haz-centers)])
+                      (fl<= (dist2d hx0 hy0 (car pc) (cdr pc)) 7.5))))))) ; physics: <=7.5t adjacent to prior dodge zone
+  (define eff-haz-debounce
+    (if new-overlapping-hazard? 6 HAZARD-SPLIT-DEBOUNCE-FRAMES)) ; pro-data: 6f fast re-split on new overlapping Storm/Nova
   (define haz-split-debounced?
     (and (>= last-haz-split-f 0)
-         (< (- frame last-haz-split-f) HAZARD-SPLIT-DEBOUNCE-FRAMES)))
+         (< (- frame last-haz-split-f) eff-haz-debounce)))
   (define beat-ready?
     (or (and (pair? hazards) (not haz-split-debounced?))
         (= (squad-record-state-entered-frame sq) frame)
@@ -1672,9 +1736,44 @@
              [merge-air-into-main? (append air-only-cands base-main-u)]
              [else base-main-u]))
 
-         ;; 0. Sieged Tanks (strict >=2.0t minimum range deadzone enforcement)
+         ;; 0. Sieged Tanks (strict >=2.0t..<=13.0t range & <=1.65t friendly-Bio splash-safe focus-fire)
          (when (and (> rem 0) (pair? tank-u))
-           (define tfe (select-squad-focus-enemy tank-u gnd-enemies scx scy))
+           (define ag-tank (frame-perception-ally-ground-grid fp))
+           (define eg-tank (frame-perception-enemy-ground-grid fp))
+           (define-values (deeper-safe-es fallback-safe-es)
+             (for/fold ([deep '()] [fb '()]) ([ee (in-list gnd-enemies)])
+               (define ex0 (fp-entry-x ee))
+               (define ey0 (fp-entry-y ee))
+               (define-values (in-tank-rng? deeper-5-13?)
+                 (for/fold ([ir? #f] [dp? #f]) ([tu (in-list tank-u)])
+                   (define-values (tx0 ty0) (uh-xy tu scx scy))
+                   (define d0 (dist2d tx0 ty0 ex0 ey0))
+                   (values (or ir? (and (fl>= d0 2.0) (fl<= d0 13.0))) ; physics: 2.0..13.0t Sieged Tank firing band
+                           (or dp? (and (fl>= d0 5.0) (fl<= d0 13.0)))))) ; physics: 5.0..13.0t deeper splash-safe band
+               (cond
+                 [(not in-tank-rng?) (values deep fb)]
+                 [else
+                  (define-values (f-cnt f-bio-cnt f-sup)
+                    (for/fold ([fc 0] [fbc 0] [fs 0.0])
+                              ([ae (in-list (fp-grid-query-radius ag-tank ex0 ey0 1.65 #:include-bldgs? #f))]) ; physics: 1.65t >= 1.6t Tank blast guard
+                      (define as (fp-entry-sym ae))
+                      (values (+ fc 1)
+                              (if (memq as '(marine marauder ghost reaper scv)) (+ fbc 1) fbc)
+                              (fl+ fs (fp-entry-sup ae)))))
+                  (define e-sup
+                    (for/fold ([es 0.0])
+                              ([oe (in-list (fp-grid-query-radius eg-tank ex0 ey0 1.65 #:include-bldgs? #f))])
+                      (fl+ es (fp-entry-sup oe))))
+                  (define unsafe-splash?
+                    (or (>= f-cnt 2) ; physics: >=2 friendly ground units inside 1.65t blast radius
+                        (and (fl> f-sup 0.0) (fl>= f-sup e-sup))
+                        (and (melee-enemy-entry? ee) (>= f-bio-cnt 1)))) ; physics: never shell melee enemy hugging friendly Bio
+                  (cond
+                    [unsafe-splash? (values deep fb)]
+                    [(and (= f-cnt 0) deeper-5-13?) (values (cons ee deep) fb)]
+                    [else (values deep (cons ee fb))])])))
+           (define safe-tank-es (if (pair? deeper-safe-es) (reverse deeper-safe-es) (reverse fallback-safe-es)))
+           (define tfe (select-squad-focus-enemy tank-u safe-tank-es scx scy))
            (when (and tfe (point-in-budget-viewport? budget (fp-entry-x tfe) (fp-entry-y tfe)))
              (try-emit!
               (tactical-command-batch sid 'viewport-box #t
@@ -1842,6 +1941,8 @@
 
      ;; Shared two-cohort stutter-step + inward siege/capital dive + caster rear-leash emitter for active combat
      (define (emit-stutter-engage! pool)
+       (define bio-melee-kite-urgent?
+         (melee-swarm-closing-on-bio? pool enemy-entries scx scy))
        (define max-enemy-gnd-rng
          (for/fold ([mr 0.0]) ([ee (in-list enemy-entries)] #:when (not (fp-entry-bldg? ee)))
            (flmax mr (sim-unit-profile-gnd-range (lookup-sim-unit-profile (fp-entry-sym ee))))))
@@ -1869,9 +1970,10 @@
                         (fl<= (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)) 12.0))) ; physics: 12.0t threat leash
               (set! unloaded-medivac-units (cons u unloaded-medivac-units)))]
            [(unit-fragile-caster-leash? u)
-            ;; Fragile / weaponless casters stay safely behind frontline instead of A-move diving
-            (when (for/or ([ee (in-list enemy-entries)] #:when (not (fp-entry-bldg? ee)))
-                    (fl<= (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)) 12.0)) ; physics: 12.0t caster safety leash
+            ;; Do NOT yank cast-ready (>=75e) Viper/HT/Infestor backward at <=12t while spell target sits at 7.5..14t (>6.5t safe)
+            (when (and (not (caster-ready-spell-window-hold? u ux uy enemy-entries))
+                       (for/or ([ee (in-list enemy-entries)] #:when (not (fp-entry-bldg? ee)))
+                         (fl<= (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)) 12.0))) ; physics: 12.0t caster safety leash
               (set! caster-leash-units (cons u caster-leash-units)))]
            [(and (eq? sym 'carrier)
                  (for/or ([ee (in-list enemy-entries)] #:when (not (fp-entry-bldg? ee)))
@@ -1931,16 +2033,21 @@
                        (fl<= d (fl+ rng 1.2))))) ; physics: equal/shorter-range threat -> kite inside rng + 1.2t
                ;; Cohesion guard: when >=3 tanky frontline screeners engage enemy ranged units, keep mid-cd ground backline firing
                (define screened-mid-cd-hold?
-                 (and (>= screeners-cnt 3) ; governor-param: >=3 frontline tanky screeners
+                 (and (not bio-melee-kite-urgent?)
+                      (>= screeners-cnt 3) ; governor-param: >=3 frontline tanky screeners
                       (fl> max-enemy-gnd-rng 2.0) ; physics: enemy is ranged, not pure melee swarm
                       (fl<= cd 10.0) ; physics: <=10f mid-cooldown holds formation behind screeners
                       (not (and u-fly?
                                 (or (fl>= rng 8.5) ; physics: >=8.5t long-range flyer kiter stays at air standoff
                                     (memq sym '(viking viking-fighter corruptor tempest)))))
                       (not (memq sym '(zealot marauder immortal ultralisk archon hellbat)))))
+               (define ghost-cast-window-hold?
+                 (and (eq? sym 'ghost)
+                      (caster-ready-spell-window-hold? u ux uy enemy-entries)))
                (if (and (fl> rng 1.5)
                         (fl> cd READY-COOLDOWN-MAX-FRAMES)
                         kite-worthy-threat?
+                        (not ghost-cast-window-hold?)
                         (not screened-mid-cd-hold?))
                    (set! cooling-non-casters (cons u cooling-non-casters))
                    (set! ready-non-casters (cons u ready-non-casters)))])]))
@@ -1950,7 +2057,10 @@
        (define any-melee-or-screener-engaged?
          (for/or ([u (in-list ready-non-casters)])
            (or (fl<= (unit-max-range u) 1.5)
-               (memq (uh-sym u) '(zealot marauder immortal ultralisk archon hellbat)))))
+               (memq (uh-sym u)
+                     (if bio-melee-kite-urgent?
+                         '(zealot immortal ultralisk archon hellbat)
+                         '(zealot marauder immortal ultralisk archon hellbat))))))
        (define-values (ready-units cooling-units dive-inward-units)
          (cond
            [(and (pair? dive-inward-non-casters) (null? cooling-non-casters))
@@ -1971,10 +2081,12 @@
                             (or (null? ready-non-casters) (>= (length ready-non-casters) 4))
                             (or (null? cooling-non-casters) (>= (length cooling-non-casters) 4))))))
             (define eff-dive (if keep-dive? dive-inward-non-casters '()))
-            (define eff-ready
+            (define raw-eff-ready
               (if keep-dive?
                   ready-non-casters
                   (append dive-inward-non-casters ready-non-casters)))
+            (define-values (anchored-ready-tanks eff-ready)
+              (partition (lambda (u) (eq? (uh-sym u) 'siege-tank-sieged)) raw-eff-ready))
             (define rem-nc (+ (length eff-ready) (length cooling-non-casters)))
             (define any-ready-shooter-in-range?
               (for/or ([u (in-list eff-ready)])
@@ -1996,18 +2108,22 @@
                              cooling-non-casters)))
             (cond
               [(< rem-nc 4) ; pro-data: small <4-unit skirmish keeps natural ready/cooling split
-               (values eff-ready (append caster-leash-units cooling-non-casters) eff-dive)]
-              [(and (>= (length eff-ready) 4) ; pro-data: >=4 ready & >=4 cooling required for 2-cohort stutter split
-                    (>= (length cooling-non-casters) 4))
-               (values eff-ready (append caster-leash-units cooling-non-casters) eff-dive)]
+               (values (append anchored-ready-tanks eff-ready) (append caster-leash-units cooling-non-casters) eff-dive)]
+              [(and (>= (length eff-ready) 4) ; pro-data: >=4 ready & >=4 cooling/leash required for 2-cohort stutter split
+                    (>= (+ (length caster-leash-units) (length cooling-non-casters)) 4))
+               (values (append anchored-ready-tanks eff-ready) (append caster-leash-units cooling-non-casters) eff-dive)]
+              [(and bio-melee-kite-urgent?
+                    (< (length eff-ready) 4) ; pro-data: <4 ready vs >=35% melee <=4.0t kites full >=4 Bio batch backward
+                    (pair? cooling-non-casters))
+               (values anchored-ready-tanks (append caster-leash-units eff-ready cooling-non-casters) eff-dive)]
               [(or (>= (* 2 (length eff-ready)) rem-nc) ; pro-data: majority ready or ready shooter in range keeps squad firing
                    any-melee-or-screener-engaged?
                    any-ready-shooter-in-range?)
-               (values (append mergeable-cooling eff-ready)
+               (values (append anchored-ready-tanks mergeable-cooling eff-ready)
                        (append caster-leash-units sep-fly-kiters)
                        eff-dive)]
               [else
-               (values '() (append caster-leash-units eff-ready cooling-non-casters) eff-dive)])]))
+               (values anchored-ready-tanks (append caster-leash-units eff-ready cooling-non-casters) eff-dive)])]))
 
        (when (pair? ready-units)
          (emit-ready-attack-batches! ready-units))
@@ -2072,23 +2188,38 @@
               (fl<= (dist2d scx scy (fp-entry-x ee) (fp-entry-y ee)) 8.0) ; physics: 8.0t approaching Baneling pre-split horizon
               ee)))
      (when (and (> rem 0) (or (pair? hazards) near-enemy-baneling))
-       (define-values (hx hy hr baneling-only?)
-         (if (pair? hazards)
-             (let ([hz (car hazards)])
-               (values (first hz) (second hz) (third hz) #f))
-             (values (fp-entry-x near-enemy-baneling)
-                     (fp-entry-y near-enemy-baneling)
-                     2.2 ; physics: 2.2t SC2 Baneling splash radius
-                     #t)))
-       (define danger-r (if baneling-only? 7.5 (fl+ hr 1.25))) ; physics: 7.5t Light pre-split lead vs 1.25t persistent AoE buffer
+       (define baneling-only? (null? hazards))
+       (define active-hzs
+         (if baneling-only?
+             (list (list (fp-entry-x near-enemy-baneling)
+                         (fp-entry-y near-enemy-baneling)
+                         2.2 ; physics: 2.2t SC2 Baneling splash radius
+                         'baneling))
+             hazards))
        (define affected
          (filter (lambda (u)
                    (and (not (mobile-move-excluded-unit? u))
                         (or (not baneling-only?)
                             (hash-ref LIGHT-GROUND-SYMS (uh-sym u) #f))
                         (let-values ([(ux uy) (uh-xy u scx scy)])
-                          (fl<= (dist2d ux uy hx hy) danger-r))))
+                          (for/or ([hz (in-list active-hzs)])
+                            (define dr (if baneling-only? 7.5 (fl+ (third hz) 1.25))) ; physics: 7.5t Baneling lead vs 1.25t AoE buffer
+                            (fl<= (dist2d ux uy (first hz) (second hz)) dr)))))
                  vis-units))
+       (define hit-hzs
+         (let ([hs (filter (lambda (hz)
+                             (define dr (if baneling-only? 7.5 (fl+ (third hz) 1.25)))
+                             (for/or ([u (in-list affected)])
+                               (let-values ([(ux uy) (uh-xy u scx scy)])
+                                 (fl<= (dist2d ux uy (first hz) (second hz)) dr))))
+                           active-hzs)])
+           (if (pair? hs) hs (list (car active-hzs)))))
+       (define hzn (exact->inexact (length hit-hzs)))
+       (define hx (fl/ (for/fold ([s 0.0]) ([hz (in-list hit-hzs)]) (fl+ s (first hz))) hzn))
+       (define hy (fl/ (for/fold ([s 0.0]) ([hz (in-list hit-hzs)]) (fl+ s (second hz))) hzn))
+       (define hr (for/fold ([mr 2.0]) ([hz (in-list hit-hzs)]) (flmax mr (third hz))))
+       (define cur-haz-centers
+         (map (lambda (hz) (cons (first hz) (second hz))) active-hzs))
        (when (>= (length affected) 1)
          (cond
            [haz-split-debounced?
@@ -2105,33 +2236,84 @@
             (define hh-h (flmax 4.5 (fl- (fl* 0.5 (fairplay-tactical-budget-viewport-h budget)) 2.0)))
             (define (clamp-haz-x x) (clamp-playable (flmax (fl- vcx-h hw-h) (flmin (fl+ vcx-h hw-h) x))))
             (define (clamp-haz-y y) (clamp-playable (flmax (fl- vcy-h hh-h) (flmin (fl+ vcy-h hh-h) y))))
-            (define left-tags '())
-            (define right-tags '())
-            (for ([u (in-list affected)])
+            (define (u-haz-lat u)
               (define-values (ux uy) (uh-xy u scx scy))
-              (define lat (fl+ (fl* (fl- ux hx) pux) (fl* (fl- uy hy) puy)))
-              (if (fl>= lat 0.0)
-                  (set! left-tags (cons (uh-tag u) left-tags))
-                  (set! right-tags (cons (uh-tag u) right-tags))))
+              (fl+ (fl* (fl- ux hx) pux) (fl* (fl- uy hy) puy)))
+            (define raw-left '())
+            (define raw-right '())
+            (for ([u (in-list affected)])
+              (if (fl>= (u-haz-lat u) 0.0)
+                  (set! raw-left (cons (uh-tag u) raw-left))
+                  (set! raw-right (cons (uh-tag u) raw-right))))
+            (define aoe-splash-haz?
+              (for/or ([hz (in-list hit-hzs)])
+                (define ht (if (>= (length hz) 4) (fourth hz) 'psi-storm))
+                (not (memq ht '(liberator-defender-zone liberator-defender-zone-setup)))))
+            (define min-wing-sz
+              (if (or (>= total-combat-cnt 8) (not aoe-splash-haz?)) 4 2)) ; pro-data: >=4 per wing when live-combat>=8 (FP8) or static zone, >=2 for AoE when <8
+            (define-values (base-left-tags base-right-tags)
+              (if (and aoe-splash-haz?
+                       (>= (length affected) 4)
+                       (or (< (length raw-left) (min min-wing-sz (quotient (length affected) 2)))
+                           (< (length raw-right) (min min-wing-sz (quotient (length affected) 2)))))
+                  (let* ([sorted-aff (sort affected fl> #:key u-haz-lat)]
+                         [k (quotient (length sorted-aff) 2)])
+                    (values (map uh-tag (take sorted-aff k))
+                            (map uh-tag (drop sorted-aff k))))
+                  (values (reverse raw-left) (reverse raw-right))))
+            (define-values (left-tags right-tags)
+              (if (and aoe-splash-haz?
+                       (>= total-combat-cnt 8)
+                       (>= (length affected) 4)
+                       (or (< (length base-left-tags) 4) (< (length base-right-tags) 4)))
+                  (let* ([used-set (append base-left-tags base-right-tags)]
+                         [rim-cands
+                          (sort (filter (lambda (u0)
+                                          (define t0 (uh-tag u0))
+                                          (and (not (memv t0 used-set))
+                                               (not (mobile-move-excluded-unit? u0))
+                                               (not (eq? (uh-sym u0) 'siege-tank-sieged))
+                                               (let-values ([(ux0 uy0) (uh-xy u0 scx scy)])
+                                                 (fl<= (dist2d ux0 uy0 hx hy) 7.0)))) ; physics: 7.0t rim pre-split join
+                                        vis-units)
+                                fl> #:key u-haz-lat)])
+                    (for/fold ([lt base-left-tags] [rt base-right-tags]) ([u0 (in-list rim-cands)])
+                      (define t0 (uh-tag u0))
+                      (cond
+                        [(and (< (length lt) 4) (or (fl>= (u-haz-lat u0) 0.0) (>= (length rt) 4)))
+                         (values (append lt (list t0)) rt)]
+                        [(< (length rt) 4)
+                         (values lt (append rt (list t0)))]
+                        [else (values lt rt)])))
+                  (values base-left-tags base-right-tags)))
             (define lx (clamp-haz-x (fl+ hx (fl- (fl* lat-d pux) (fl* back-d fux)))))
             (define ly (clamp-haz-y (fl+ hy (fl- (fl* lat-d puy) (fl* back-d fuy)))))
             (define rx (clamp-haz-x (fl- hx (fl+ (fl* lat-d pux) (fl* back-d fux)))))
             (define ry (clamp-haz-y (fl- hy (fl+ (fl* lat-d puy) (fl* back-d fuy)))))
             (cond
               [(and (>= rem 2)
-                    (>= (length affected) 8) ; pro-data: >=8 affected units with >=4 per wing required for 2-wing split
-                    (>= (length left-tags) 4)
-                    (>= (length right-tags) 4))
-               (hash-set! SQUAD-HAZARD-SPLIT-TABLE sq frame)
+                    (>= (length affected) 4)
+                    (>= (length left-tags) min-wing-sz)
+                    (>= (length right-tags) min-wing-sz))
+               (hash-set! SQUAD-HAZARD-SPLIT-TABLE sq (cons frame cur-haz-centers))
                (try-emit!
                 (tactical-command-batch sid 'viewport-box #t 'batch-move 'move
-                                        (reverse left-tags) 0 lx ly #f))
+                                        left-tags 0 lx ly #f))
                (try-emit!
                 (tactical-command-batch sid 'viewport-box #t 'batch-move 'move
-                                        (reverse right-tags) 0 rx ry #f))]
+                                        right-tags 0 rx ry #f))]
               [else
-               (hash-set! SQUAD-HAZARD-SPLIT-TABLE sq frame)
-               (define use-left? (>= (length left-tags) (length right-tags)))
+               (hash-set! SQUAD-HAZARD-SPLIT-TABLE sq (cons frame cur-haz-centers))
+               (define l-min-hz-d
+                 (for/fold ([md 999.0]) ([hz (in-list active-hzs)])
+                   (flmin md (dist2d lx ly (first hz) (second hz)))))
+               (define r-min-hz-d
+                 (for/fold ([md 999.0]) ([hz (in-list active-hzs)])
+                   (flmin md (dist2d rx ry (first hz) (second hz)))))
+               (define use-left?
+                 (if (fl> (flabs (fl- l-min-hz-d r-min-hz-d)) 0.75) ; physics: prefer lateral wing clearer of 2nd Storm
+                     (fl> l-min-hz-d r-min-hz-d)
+                     (>= (length left-tags) (length right-tags))))
                (try-emit!
                 (tactical-command-batch sid 'viewport-box #t 'batch-move 'move
                                         (map uh-tag affected) 0
@@ -2275,6 +2457,19 @@
           ;; Fighting retreat: screen friendly Sieged Tanks if anchored nearby; else ready ranged & engaged melee fight while cooling units step back locally
           (define raw-tx (clamp-playable (squad-record-anchor-x sq)))
           (define raw-ty (clamp-playable (squad-record-anchor-y sq)))
+          (define bio-melee-retreat?
+            (melee-swarm-closing-on-bio? rem-units enemy-entries scx scy))
+          (define anchored-siege-pts
+            (for/fold ([acc '()]) ([t (in-list (squad-view-unit-tags sv))])
+              (define u0 (fp-ally-unit-by-tag fp t))
+              (if (and u0
+                       (or (memq (uh-sym u0) '(siege-tank-sieged widow-mine-burrowed lurker-burrowed lurker-mp-burrowed))
+                           (and (eq? (uh-sym u0) 'siege-tank) (hash-has-key? acted-tags t)))
+                       (let-values ([(ux0 uy0) (uh-xy u0 scx scy)])
+                         (fl<= (dist2d ux0 uy0 scx scy) 10.0))) ; physics: 10.0t friendly artillery/mine screen leash
+                  (let-values ([(ux0 uy0) (uh-xy u0 scx scy)])
+                    (cons (cons ux0 uy0) acc))
+                  acc)))
           (define has-anchored-siege?
             (for/or ([t (in-list (squad-view-unit-tags sv))])
               (define u0 (fp-ally-unit-by-tag fp t))
@@ -2284,7 +2479,7 @@
                    (let-values ([(ux0 uy0) (uh-xy u0 scx scy)])
                      (fl<= (dist2d ux0 uy0 scx scy) 10.0))))) ; physics: 10.0t friendly artillery screen leash
           (cond
-            [(and has-anchored-siege? (pair? enemy-entries))
+            [(and has-anchored-siege? (not bio-melee-retreat?) (pair? enemy-entries))
              (emit-stutter-engage! rem-units)]
             [else
              ;; Short 2.2t stutter-retreat step under <=12.0t mobile pursuit; full 7.5t step out of >=9.0t artillery range!
@@ -2305,6 +2500,15 @@
                    18.5)) ; physics: 18.5t default capital-air/artillery clearance
              (define-values (tx ty)
                (cond
+                 [(and bio-melee-retreat? (pair? anchored-siege-pts))
+                  (define asn (exact->inexact (length anchored-siege-pts)))
+                  (define asx (fl/ (for/fold ([s 0.0]) ([p (in-list anchored-siege-pts)]) (fl+ s (car p))) asn))
+                  (define asy (fl/ (for/fold ([s 0.0]) ([p (in-list anchored-siege-pts)]) (fl+ s (cdr p))) asn))
+                  (define dx (fl- raw-tx asx))
+                  (define dy (fl- raw-ty asy))
+                  (define d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
+                  (values (clamp-playable (fl+ asx (fl* 2.5 (fl/ dx d)))) ; physics: 2.5t behind Tank/Mine line
+                          (clamp-playable (fl+ asy (fl* 2.5 (fl/ dy d)))))]
                  [(and (pair? enemy-entries)
                        (not retreating-from-artillery?)
                        (fl<= retreat-vanguard-ed 12.0)) ; physics: <=12.0t close mobile pursuit uses 2.2t stutter-retreat step
@@ -2338,40 +2542,51 @@
              (define retreat-shooters '())
              (define retreat-movers '())
              (for ([u (in-list rem-units)])
+               (define usym (uh-sym u))
                (define cd (uh-weapon-cooldown-frames u))
                (define-values (ux uy) (uh-xy u scx scy))
                (define has-shot?
-                 (and (not pure-summons-only?)
-                      (not (unit-fragile-caster-leash? u))
-                      (for/or ([ee (in-list enemy-entries)]
-                               #:when (not (fp-entry-bldg? ee)))
-                        (define eff-r (can-unit-attack-entry? u ee ux uy))
-                        (and eff-r
-                             (let* ([ed (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee))]
-                                    [ep (lookup-sim-unit-profile (fp-entry-sym ee))]
-                                    [erng (flmax (sim-unit-profile-gnd-range ep) (sim-unit-profile-air-range ep))]
-                                    [outranged-by-artillery? (fl> erng (fl+ eff-r 1.0))]) ; physics: never step forward into out-ranging artillery
-                               (or (and (fl<= eff-r 1.5) (fl<= ed 3.0)) ; physics: engaged melee within 3.0t fights back instead of turning back
-                                   (and (fl<= cd READY-COOLDOWN-MAX-FRAMES)
-                                        (if outranged-by-artillery?
-                                            (fl<= ed (fl+ eff-r 0.4)) ; physics: fire only if already inside own weapon range
-                                            (fl<= ed (if (fl> eff-r 1.5) (fl+ eff-r 4.2) 5.5)))))))))) ; physics: engaged melee <=5.5t & ready ranged <=rng+4.2t step-fire
+                 (cond
+                   [(eq? usym 'siege-tank-sieged) #t]
+                   [bio-melee-retreat? #f] ; physics: pull Bio behind Tank/Mine line when >=35% melee closes <=4.0t
+                   [else
+                    (and (not pure-summons-only?)
+                         (not (unit-fragile-caster-leash? u))
+                         (for/or ([ee (in-list enemy-entries)]
+                                  #:when (not (fp-entry-bldg? ee)))
+                           (define eff-r (can-unit-attack-entry? u ee ux uy))
+                           (and eff-r
+                                (let* ([ed (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee))]
+                                       [ep (lookup-sim-unit-profile (fp-entry-sym ee))]
+                                       [erng (flmax (sim-unit-profile-gnd-range ep) (sim-unit-profile-air-range ep))]
+                                       [outranged-by-artillery? (fl> erng (fl+ eff-r 1.0))]) ; physics: never step forward into out-ranging artillery
+                                  (or (and (fl<= eff-r 1.5) (fl<= ed 3.0)) ; physics: engaged melee within 3.0t fights back instead of turning back
+                                      (and (fl<= cd READY-COOLDOWN-MAX-FRAMES)
+                                           (if outranged-by-artillery?
+                                               (fl<= ed (fl+ eff-r 0.4)) ; physics: fire only if already inside own weapon range
+                                               (fl<= ed (if (fl> eff-r 1.5) (fl+ eff-r 4.2) 5.5)))))))))])) ; physics: engaged melee <=5.5t & ready ranged <=rng+4.2t step-fire
                (if has-shot?
                    (set! retreat-shooters (cons u retreat-shooters))
                    (set! retreat-movers (cons u retreat-movers))))
-             ;; FP-8b Human Cohort Rule in retreat: when >=4 units exist, ONLY split into shooters + movers when BOTH >=4
+             ;; FP-8b Human Cohort Rule in retreat: when >=4 units exist, ONLY split into shooters + movers when BOTH >=4 (immobile Sieged Tanks exempt)
              (define rem-n (length rem-units))
+             (define all-shooters-sieged-tanks?
+               (and (pair? retreat-shooters)
+                    (for/and ([u (in-list retreat-shooters)])
+                      (eq? (uh-sym u) 'siege-tank-sieged))))
              (define minority-retreat-shooters? (< (* 2 (length retreat-shooters)) rem-n))
              (define fighting-retreat-beat?
-               (and (fl<= retreat-vanguard-ed 6.5) ; physics: <=6.5t close pursuit fighting-retreat window
+               (and (not bio-melee-retreat?)
+                    (fl<= retreat-vanguard-ed 6.5) ; physics: <=6.5t close pursuit fighting-retreat window
                     (for/or ([u (in-list retreat-shooters)])
                       (fl> (unit-max-range u) 1.5))
                     (>= (- frame (hash-ref SQUAD-FIGHTING-RETREAT-TABLE sq -9999)) 14))) ; pro-data: 14f fighting-retreat cadence
              (when (and (>= rem-n 4) ; pro-data: >=4 units in each cohort required for retreat split
+                        (not all-shooters-sieged-tanks?)
                         (not (and (>= (length retreat-shooters) 4)
                                   (>= (length retreat-movers) 4))))
                (cond
-                 [(not minority-retreat-shooters?) ; pro-data: majority ready shooters keep non-casters firing
+                 [(and (not bio-melee-retreat?) (not minority-retreat-shooters?)) ; pro-data: majority ready shooters keep non-casters firing
                   (set! retreat-shooters (filter (lambda (u) (not (unit-fragile-caster-leash? u))) rem-units))
                   (set! retreat-movers   (filter unit-fragile-caster-leash? rem-units))]
                  [fighting-retreat-beat?
@@ -2379,8 +2594,8 @@
                   (set! retreat-shooters (filter (lambda (u) (not (unit-fragile-caster-leash? u))) rem-units))
                   (set! retreat-movers   (filter unit-fragile-caster-leash? rem-units))]
                  [else
-                  (set! retreat-shooters '())
-                  (set! retreat-movers   rem-units)]))
+                  (set! retreat-shooters (filter (lambda (u) (eq? (uh-sym u) 'siege-tank-sieged)) rem-units))
+                  (set! retreat-movers   (filter (lambda (u) (not (eq? (uh-sym u) 'siege-tank-sieged))) rem-units))]))
              (when (pair? retreat-shooters)
                (if (and fighting-retreat-beat? minority-retreat-shooters?)
                    (try-emit-point! 'batch-attack-pos 'attack (map uh-tag retreat-shooters) ex ey)
@@ -2700,6 +2915,26 @@
     (and (hash? nav-meta) (hash-ref nav-meta 'choke-door-tag #f)))
   (define choke-door-xy
     (and (hash? nav-meta) (hash-ref nav-meta 'choke-door-xy #f)))
+  (define known-e-pts
+    (if (hash? nav-meta)
+        (let* ([p0 (let ([ex (hash-ref nav-meta 'enemy-x #f)]
+                         [ey (hash-ref nav-meta 'enemy-y #f)])
+                     (if (and (real? ex) (real? ey))
+                         (list (cons (to-fl ex 0.0) (to-fl ey 0.0)))
+                         '()))]
+               [p1 (let ([nx (hash-ref nav-meta 'enemy-nat-x #f)]
+                         [ny (hash-ref nav-meta 'enemy-nat-y #f)]
+                         [cg (hash-ref nav-meta 'confirmed-enemy-geysers 0)])
+                     (if (and (real? nx) (real? ny) (real? cg) (> cg 0))
+                         (cons (cons (to-fl nx 0.0) (to-fl ny 0.0)) p0)
+                         p0))]
+               [p2 (let ([tx (hash-ref nav-meta 'enemy-third-x #f)]
+                         [ty (hash-ref nav-meta 'enemy-third-y #f)])
+                     (if (and (real? tx) (real? ty))
+                         (cons (cons (to-fl tx 0.0) (to-fl ty 0.0)) p1)
+                         p1))])
+          p2)
+        '()))
   (define det-view
     (for/or ([sv (in-list squad-views)])
       (and (eq? (squad-view-id sv) 'detectors-support) sv)))
@@ -2824,18 +3059,25 @@
               1 0)))
       (define no-local-hazards?
         (null? (extract-live-hazards fp (squad-view-centroid-x sv) (squad-view-centroid-y sv) effects)))
-      ;; Retain >=2 batches for step-onscreen-squad! when vis-units >= 6, unless >=2 Ravagers are in <=11.5t Bile contact
+      ;; Retain >=2 batches for step-onscreen-squad! when vis-units >= 6, unless >=2 Ravagers/casters or urgent Bunker
       (define ab-cap
         (min rem-on
              (cond
-               [(and (>= on-ravager-contact-cnt 2) no-local-hazards?)
+               [(and (or (>= on-ravager-contact-cnt 2) ; pro-data: >=2 Ravagers in Bile contact boosts spell batch cap
+                         (>= ready-caster-cnt 2) ; pro-data: >=2 cast-ready spellcasters boosts spell batch cap
+                         onscreen-bunker-urgent?)
+                     no-local-hazards?)
                 (max 2 (- rem-on 1))]
                [(>= on-vis-cnt 6) ; pro-data: >=6 visible units retains >=2 batches for 2-wing concave/stutter
                 (max 1 (- rem-on 2))]
                [else
-                (max 1 (if (and (or (>= ready-caster-cnt 2) onscreen-bunker-urgent?) no-local-hazards?)
-                           (max 2 (- rem-on 1))
-                           (- rem-on 1)))])))
+                (max 1 (- rem-on 1))])))
+      (define sq-push-xy
+        (and (or (hash? nav-meta)
+                 (eq? (squad-view-state sv) 'commit)
+                 (not (and (fl= (squad-record-objective-x sq) SC2-DEFAULT-ENEMY-BASE-X)
+                           (fl= (squad-record-objective-y sq) SC2-DEFAULT-ENEMY-BASE-Y))))
+             (cons (squad-record-objective-x sq) (squad-record-objective-y sq))))
       (define-values (ab-batches acted-tags)
         (if (eq? sid 'recon-scout)
             (values '() (make-hasheqv))
@@ -2843,7 +3085,10 @@
                                    #:ally-upgrades ally-upgrades
                                    #:effects effects
                                    #:allow-forward-blink? (not suppress-fwd-blink?)
+                                   #:push-target-xy sq-push-xy
+                                   #:known-enemy-pts known-e-pts
                                    #:max-batches ab-cap
+                                   #:max-offscreen-batches rem-off
                                    #:support-tags all-onscreen-aux-tags
                                    #:owner-lookup (lambda (uid) (squad-registry-owner-of reg uid)))))
       (for ([(t _) (in-hash acted-tags)])
@@ -2883,13 +3128,15 @@
                       0.0 #f)))
     (define det-cap
       (if (fairplay-tactical-budget-camera-fixated? budget)
-          (max rem-on rem-off)
-          rem-off))
+          rem-on
+          0))
     (define-values (det-ab-batches det-acted)
       (step-squad-abilities! ability-st fp fallback-sv budget oledger
                              #:ally-upgrades ally-upgrades
                              #:effects effects
+                             #:known-enemy-pts known-e-pts
                              #:max-batches det-cap
+                             #:max-offscreen-batches rem-off
                              #:support-tags all-onscreen-aux-tags
                              #:owner-lookup (lambda (uid) (squad-registry-owner-of reg uid))))
     (for ([(t _) (in-hash det-acted)])

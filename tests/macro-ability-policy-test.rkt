@@ -1159,6 +1159,77 @@
   (check-eq "l67-chrono-nexus-no-boost-at-60w" sc-nx-min-60w 600.0)
   (check-eq "l67-chrono-nexus-no-boost-when-tech-busy" (<= sc-nx-min-busy-robo 0.0) #t))
 
+;; =============================================================================
+;; 7. Wave 38: Pre-Push `Scanner Sweep (399)` (100e OC, >= 16 Mech/Bio, Raven-On)
+;;    & Defensive `< 75e` Sentry `4126` Recharge Priority over Rear HT/Oracle
+;; =============================================================================
+(let ()
+  ;; 18-supply Mech army (`4` Tanks = 12, `2` Hellions = 4, `1` Raven = 2) at `(80, 80)` WITH `has-raven? = #t`:
+  ;; 11t Raven sight < 13t fogged Siege Tank range -> fires pre-push scan 13.5t ahead `(93.5, 80.0)` on 105e OC!
+  (define mech-raven-18
+    (list (mk-self 'siege-tank 33 80.0 80.0)
+          (mk-self 'siege-tank 33 80.0 80.0)
+          (mk-self 'siege-tank 33 80.0 80.0)
+          (mk-self 'siege-tank 33 80.0 80.0)
+          (mk-self 'hellion 53 80.0 80.0)
+          (mk-self 'hellion 53 80.0 80.0)
+          (mk-self 'raven 56 80.0 80.0)))
+  (define scan-mech-push
+    (evaluate-terran-proactive-scan-policy
+     #:loop 9000
+     #:ready-ocs (list (mk-oc 801 95.0) (mk-oc 802 105.0))
+     #:self-units mech-raven-18
+     #:fog-splash-threat-xy '(98.0 . 80.0)))
+  (check-eq "w38-pre-push-scan-fires-with-raven-on-105e-oc"
+            (list (terran-scanner-sweep-decision-oc-tag scan-mech-push)
+                  (terran-scanner-sweep-decision-reason scan-mech-push))
+            '(802 proactive-army-advance-scan))
+  (check-true "w38-pre-push-scan-projects-13-to-14t-ahead-of-army"
+              (and (<= 93.0 (terran-scanner-sweep-decision-target-x scan-mech-push) 94.0)
+                   (= (terran-scanner-sweep-decision-target-y scan-mech-push) 80.0)))
+
+  ;; Negative guards: < 100e OC and < 16 combat supply do NOT fire
+  (define scan-low-oc
+    (evaluate-terran-proactive-scan-policy
+     #:loop 9000 #:ready-ocs (list (mk-oc 801 95.0))
+     #:self-units mech-raven-18 #:fog-splash-threat-xy '(98.0 . 80.0)))
+  (check-eq "w38-pre-push-scan-holds-below-100e-oc"
+            (terran-scanner-sweep-decision-oc-tag scan-low-oc) #f)
+  (define scan-sub16
+    (evaluate-terran-proactive-scan-policy
+     #:loop 9000 #:ready-ocs (list (mk-oc 802 115.0))
+     #:self-units (take mech-raven-18 4) #:fog-splash-threat-xy '(98.0 . 80.0)))
+  (check-eq "w38-pre-push-scan-skips-under-16-supply"
+            (terran-scanner-sweep-decision-oc-tag scan-sub16) #f)
+
+  ;; Defensive < 75e Sentry at ramp `(39, 30)` beats rear HighTemplar `(32, 30)` & rear Oracle `(33, 30)`
+  (define dec-def-sentry
+    (evaluate-protoss-nexus-recharge-policy
+     #:ready-nexuses (list (mk-nx 401 75.0 30.0 30.0))
+     #:ally-casters (list (mk-caster 901 'high-templar 32.0 30.0 45.0)
+                          (mk-caster 902 'oracle 33.0 30.0 30.0)
+                          (mk-caster 903 'sentry 39.0 30.0 40.0))
+     #:enemy-units-present? #t
+     #:recharge-available? #t
+     #:recharge-off-cooldown? #t))
+  (check-eq "w38-recharge-prioritizes-front-defensive-sentry-over-rear-ht-and-oracle"
+            (list (protoss-nexus-recharge-decision-cast-nexus-tag dec-def-sentry)
+                  (protoss-nexus-recharge-decision-cast-target-tag dec-def-sentry))
+            '(401 903))
+  (define dec-pressure-sentry
+    (evaluate-protoss-nexus-recharge-policy
+     #:ready-nexuses (list (mk-nx 401 75.0 30.0 30.0))
+     #:ally-casters (list (mk-caster 901 'high-templar 38.0 30.0 45.0)
+                          (mk-caster 903 'sentry 36.0 30.0 40.0))
+     #:enemy-units-present? #t
+     #:enemy-x 48.0
+     #:enemy-y 30.0
+     #:recharge-available? #t
+     #:recharge-off-cooldown? #t))
+  (check-eq "w38-recharge-under-pressure-prioritizes-lt75e-sentry"
+            (protoss-nexus-recharge-decision-cast-target-tag dec-pressure-sentry)
+            903))
+
 (printf "macro-ability-policy-test: ~a/~a passed (~a failed)\n"
         passed (+ passed failed) failed)
 (when (> failed 0)

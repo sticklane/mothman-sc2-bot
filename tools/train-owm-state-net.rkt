@@ -464,7 +464,10 @@
     "/tmp/prod_replays_w32"
     "/tmp/prod_replays_w32/run_47619401471"
     "/tmp/prod_replays_w33_morning"
-    "/tmp/prod_replays_w34"))
+    "/tmp/prod_replays_w34"
+    "/tmp/prod_replays_w35"
+    "/tmp/prod_replays_w36"
+    "/tmp/prod_replays_w37"))
 
 (define (replay-content-fingerprint path)
   (with-handlers ([exn:fail? (lambda (_) #f)])
@@ -539,8 +542,8 @@
 
   (for ([ld (in-list ladder-dirs)]
         #:when (directory-exists? ld))
-    ;; Prefer `raw/` and `raw_dl/` first, then `staged/`
-    (for ([sub (in-list '("raw" "raw_dl"))])
+    ;; Prefer `raw/`, `raw_dl/`, and `aiarena-replays/` first, then `staged/`
+    (for ([sub (in-list '("raw" "raw_dl" "aiarena-replays"))])
       (define raw-dir (build-path ld sub))
       (when (directory-exists? raw-dir)
         (for ([p (in-list (sort (collect-sc2replay-files-rec raw-dir)
@@ -976,7 +979,11 @@
                                  (hash-set! obs-third-start-sec cp (vector-ref brec 3)))))]
                           [else
                            (set-sim-pad-entry-state! pd 'confirmed-empty)
-                           (set-sim-pad-entry-last-cleared-sec! pd cur-sec)])))
+                           (set-sim-pad-entry-last-cleared-sec! pd cur-sec)
+                           (when (sim-pad-entry-is-enemy-nat? pd)
+                             (hash-set! obs-nat-start-sec cp #f))
+                           (when (sim-pad-entry-is-enemy-third? pd)
+                             (hash-set! obs-third-start-sec cp #f))])))
 
                     ;; Aggregate causally remembered structures
                     (define scouted-main? (hash-ref scouted-main-by-pid cp #f))
@@ -1883,6 +1890,50 @@
         (list->vector pairs)))
     (define n-mono (vector-length mono-pairs))
 
+    ;; 1-base high-facility T1 flood anchors (#5180949 CtrlZedTerran 1-base 4..6-Rax 0-upg Marine flood)
+    ;; Prevents extrapolating 3 bases / 63 workers from 1-base multi-Barracks / multi-Gateway floods.
+    (define flood-1b-anchors
+      (let ([ancs '()])
+        (for* ([our-r (in-list '(Protoss Terran Zerg))]
+               [en-r  (in-list '(Terran Protoss))]
+               [sec   (in-list '(330.0 420.0 510.0))]
+               [prim  (in-list '(4.0 6.0))])
+          (define vis-v (fl+ 1450.0 (fl* 2.5 (fl- sec 240.0))))
+          (define ret-v (fl+ 1750.0 (fl* 2.5 (fl- sec 240.0))))
+          (for ([cfg (in-list '((1.0 1.0 0.68 35.0  24.0 1.05 1.5)
+                                (1.0 0.0 0.45 115.0 24.0 1.15 1.5)))])
+            (define cb (list-ref cfg 0))
+            (define emp (list-ref cfg 1))
+            (define agg (list-ref cfg 2))
+            (define dth (list-ref cfg 3))
+            (define nd (cond [(> emp 0.0) (- sec 110.0)] [(and (= cb 1.0) (> agg 0.0)) 65.0] [else 0.0]))
+            (define xf
+              (owm-obs-features->flvector
+               (make-owm-obs-features
+                #:our-race our-r #:enemy-race en-r
+                #:elapsed-sec sec #:our-workers 44.0 #:our-bases 2.0
+                #:our-army-val-weighted 1350.0
+                #:own-total-resources-lost 1400.0
+                #:confirmed-enemy-resources-killed 450.0
+                #:confirmed-enemy-bases cb
+                #:recent-confirmed-empty-pads emp
+                #:stale-unscouted-pads 3.0
+                #:confirmed-enemy-gases 1.0
+                #:decayed-seen-enemy-workers 0.0
+                #:seen-primary-prod prim
+                #:seen-tech-prod (if (= cb 2.0) 2.0 1.0)
+                #:seen-tech-tier 0.5
+                #:seen-enemy-upgrades 0.0
+                #:visible-enemy-army-val-weighted vis-v
+                #:fog-retained-army-val-weighted ret-v
+                #:dt-since-enemy-main-or-nat-seen dth
+                #:dt-since-enemy-combat-seen 3.0
+                #:nat-delay-sec nd
+                #:early-aggro-signal agg)))
+            (set! ancs (cons (vector xf (list-ref cfg 4) (list-ref cfg 5) (list-ref cfg 6)) ancs))))
+        (list->vector ancs)))
+    (define n-flood-ancs (vector-length flood-1b-anchors))
+
     (define smp-vec (list->vector train-samples))
     (define n-smp (vector-length smp-vec))
     (define idx-vec (for/vector ([i (in-range n-smp)]) i))
@@ -1923,6 +1974,10 @@
             (define ya-smp (owm-replay-sample-true-army-w smp))
             (define spec-boost
               (cond
+                [(and (fl<= (owm-replay-sample-true-bases smp) 1.0)
+                      (fl>= (owm-replay-sample-sec smp) 200.0)
+                      (fl>= ya-smp 500.0))
+                 2.65]
                 [(and (fl>= (owm-replay-sample-seen-prod smp) 4.0)
                       (fl< (owm-replay-sample-vis-army-w smp) 200.0)
                       (fl>= (owm-replay-sample-sec smp) 360.0)
@@ -2105,6 +2160,29 @@
             (for ([k (in-range OWM-STATE-OUT-DIM)])
               (flvector-set! dz-buf k (fl- 0.0 (flvector-ref dz-buf k))))
             (bwd-from-dz! x-hi))
+
+          ;; 1-base high-facility 0-upgrade unit-flood economy anchor (2 samples per minibatch)
+          (for ([foff (in-list '(0 1))])
+            (define fa
+              (vector-ref flood-1b-anchors
+                          (modulo (+ (* 2 (quotient start batch-size)) foff) n-flood-ancs)))
+            (define xf-a (vector-ref fa 0))
+            (fwd-into-bufs! xf-a)
+            (for ([k (in-range OWM-STATE-OUT-DIM)]) (flvector-set! dz-buf k 0.0))
+            (define fs0 (flsigmoid-s (flvector-ref z-buf 0)))
+            (define fs1 (flsigmoid-s (flvector-ref z-buf 1)))
+            (define fs2 (flsigmoid-s (flvector-ref z-buf 2)))
+            (define fw-wt (fl* inv-b 1.10))
+            (flvector-set! dz-buf 0
+                           (fl* fw-wt (fl* 0.045 (fl* (huber-grad (fl* 90.0 fs0) (vector-ref fa 1) 4.0)
+                                                      (fl* 90.0 (fl* fs0 (fl- 1.0 fs0)))))))
+            (flvector-set! dz-buf 1
+                           (fl* fw-wt (fl* 0.35 (fl* (huber-grad (fl* 8.0 fs1) (vector-ref fa 2) 0.30)
+                                                     (fl* 8.0 (fl* fs1 (fl- 1.0 fs1)))))))
+            (flvector-set! dz-buf 2
+                           (fl* fw-wt (fl* 0.20 (fl* (huber-grad (fl* 12.0 fs2) (vector-ref fa 3) 0.50)
+                                                     (fl* 12.0 (fl* fs2 (fl- 1.0 fs2)))))))
+            (bwd-from-dz! xf-a))
 
           (set! step (add1 step))
           (for ([p (in-list all-p)]
@@ -2393,12 +2471,12 @@
 ;; -----------------------------------------------------------------------------
 
 (module+ main
-  (define epochs 20)
-  (define lr 0.00095)
-  (define l2 0.0006)
+  (define epochs 18)
+  (define lr 0.00075)
+  (define l2 0.0010)
   (define warm-start? #t)
   (define weights-out "/home/sjaconette/repos/mothman-sc2-bot/lib/neural/owm-state-weights.rkt")
-  (define eval-json-out "/tmp/w35_neural/owm_w35_eval.json")
+  (define eval-json-out "/tmp/w38_audit/owm_w38_eval.json")
   (define pre-retrain-wts
     (owm-net-weights OWM-STATE-W-SKIP OWM-STATE-B-OUT OWM-STATE-W1 OWM-STATE-B1
                      OWM-STATE-W2 OWM-STATE-B2 OWM-STATE-W3))
@@ -2641,7 +2719,8 @@
      (eval-extreme-comp-probe "mass_reapers_zvt_4m30s" 'Zerg 'Terran 270.0 34.0 2.0 900.0 1.0 2.0 3.0 0.0 0.0 0.0 375.0 300.0 750.0 950.0 0.89)
      (eval-extreme-comp-probe "early_stargate_voidrays_zvp_5m15s" 'Zerg 'Protoss 315.0 42.0 3.0 1100.0 2.0 3.0 1.0 2.0 0.5 0.0 475.0 400.0 950.0 1650.0 0.45)
      (eval-extreme-comp-probe "late_tempests_pvp_14m" 'Protoss 'Protoss 840.0 72.0 4.0 7200.0 4.0 8.0 4.0 3.0 1.0 3.0 900.0 750.0 2400.0 6200.0 0.0)
-     (eval-extreme-comp-probe "sieged_tank_line_zvt_11m" 'Zerg 'Terran 660.0 70.0 4.0 5400.0 3.0 6.0 3.0 3.0 0.5 2.0 825.0 700.0 2200.0 4500.0 0.0)))
+     (eval-extreme-comp-probe "sieged_tank_line_zvt_11m" 'Zerg 'Terran 660.0 70.0 4.0 5400.0 3.0 6.0 3.0 3.0 0.5 2.0 825.0 700.0 2200.0 4500.0 0.0)
+     (eval-extreme-comp-probe "1base_6rax_marine_flood_pvt_7m" 'Protoss 'Terran 420.0 44.0 2.0 1350.0 1.0 1.0 6.0 1.0 0.5 0.0 2500.0 2500.0 2700.0 600.0 0.65)))
 
   (define live-owm-audits
     (list

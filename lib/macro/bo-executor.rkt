@@ -259,6 +259,28 @@
     (max 1
          (owm-control-signals-confirmed-bases sig)
          (if sum (opponent-world-summary-confirmed-bases sum) 1)))
+  (define protoss-nat-wall-fe-window?
+    (and (eq? enemy-race 'Protoss)
+         (< frame 2060) ; pro-data: < 92.0s (2060f) standard Protoss natural-wall 1-Gate FE window
+         (opponent-world-model? owm)
+         (let* ([nat-pd (findf (lambda (p) (eq? (pad-belief-entry-label p) 'enemy-natural))
+                               (opponent-world-model-pads owm))]
+                [nat-unscouted? (or (not nat-pd) (eq? (pad-belief-entry-state nat-pd) 'unscouted))]
+                [ep (findf (lambda (p) (eq? (pad-belief-entry-label p) 'enemy-main))
+                           (opponent-world-model-pads owm))]
+                [emx (if ep (pad-belief-entry-x ep) SC2-DEFAULT-ENEMY-BASE-X)]
+                [emy (if ep (pad-belief-entry-y ep) SC2-DEFAULT-ENEMY-BASE-Y)]
+                [main-pylons
+                 (for/sum ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+                   (if (and (eq? (tracked-enemy-bldg-canon-type rec) 'pylon)
+                            (<= (+ (sqr (- (tracked-enemy-bldg-x rec) emx))
+                                   (sqr (- (tracked-enemy-bldg-y rec) emy)))
+                                196.0)) ; physics: <= 14.0t^2 Pylon placed inside enemy main
+                       1 0))]
+                [conf-geysers (if sum (opponent-world-summary-confirmed-geysers sum) 0)])
+           (and nat-unscouted?
+                (or (= main-pylons 0) ; pro-data: 0 main Pylons = Pylon #1 + Gate #1 built at natural wall
+                    (= conf-geysers 1)))))) ; pro-data: 1 main Assimilator = standard 16-Gate 17-Gas 20-Nexus FE
   (and (<= conf-enemy-bases 1)
        (not (not (or (and ts (threat-summary-proxy? ts))
                      (and (opponent-world-model? owm)
@@ -269,7 +291,8 @@
                      (and (not (eq? enemy-race 'Zerg)) ; physics: Zerg trains from Hatcheries, so 0 Rax/Gate in main is normal
                           (owm-scouted-enemy-main? owm)
                           (= (owm-home-prod-count owm) 0)
-                          (>= frame 1680))))))) ; pro-data: >= 1:15 scouted empty P/T main = proxy
+                          (not protoss-nat-wall-fe-window?)
+                          (>= frame 1747))))))) ; pro-data: >= 78.0s (1747f) scouted empty P/T main = proxy
 
 (define BO-ENEMY-TH-SYMS
   '(command-center orbital-command planetary-fortress
@@ -963,9 +986,10 @@
          (not rht-grad?)))
   (define reactive-deescalate-to-macro?
     (and (bo-playbook? prelim-pb)
-         (memq (bo-playbook-id prelim-pb) '(ZvX-ANTI-EARLY-RUSH PvT-ANTI-1BASE-PROXY))
+         (memq (bo-playbook-id prelim-pb)
+               '(ZvX-ANTI-EARLY-RUSH PvT-ANTI-1BASE-PROXY TvX-ANTI-PROXY-BUNKER-TANK))
          (or early-pool-cleared-peaceful-bo?
-             (and (eq? (bo-playbook-id prelim-pb) 'PvT-ANTI-1BASE-PROXY)
+             (and (memq (bo-playbook-id prelim-pb) '(PvT-ANTI-1BASE-PROXY TvX-ANTI-PROXY-BUNKER-TANK))
                   (>= conf-eb-grad 2) ; physics: >= 2 confirmed enemy bases cancels 1-base anti-proxy hold
                   (not rht-grad?)))
          (not (bo-scout-signals-enemy-worker-rush? scouts))
@@ -1018,6 +1042,14 @@
                      (> (+ (ebldg-grad 'shield-battery) (eunit-grad 'immortal) (eunit-grad 'void-ray)) 0)
                      (or (>= sec 150.0) ; pro-data: >= 2:30 2-base Battery/Immortal defense holds 19-SCV Marauder proxy
                          (and (>= sec 120.0) (<= ew-killed-grad 0)))))] ; pro-data: >= 2:00 early 2-base Battery with 0 kills
+           [(zvp-19d-speedling-roach-ravager)
+            (and (>= (bo-eval-world-ready-bases world) 2)
+                 (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
+                 (not (bo-scout-signals-enemy-cannon-rush? scouts))
+                 (or (>= sec 285.0) ; pro-data: >= 4:45 (285.0s) post-spike 2-base transition window releases 19-Drone cap
+                     (and (>= sec 180.0) ; pro-data: >= 3:00 wiped enemy proxy production transitions immediately to macro
+                          (<= conf-eb-grad 1)
+                          (>= (if sum (opponent-world-summary-destroyed-min sum) 0) 200))))] ; physics: >= 200M enemy proxy destroyed
            [else #f])))
   (define cheese-deflected?
     (or scouted-cheese-countered?
@@ -1111,10 +1143,17 @@
          core-prereqs-ok?
          (or (eq? eff-branch-reason 'cheese-rush-defend)
              (>= frame BO-CHEESE-REC-HANDOFF-FR))))
+  (define handoff-safety-valve?
+    (and core-prereqs-ok?
+         (not (bo-cheese-meta? (bo-playbook-cheese-meta next-pb)))
+         (or (>= sec 360.0) ; pro-data: >= 6:00 (360.0s) hard upper bound on non-cheese opening BO lock
+             (and (>= sec 210.0) ; pro-data: >= 3:30 post-tier-1 opening window
+                  (>= (resource-ledger-avail-min ledger) 850))))) ; governor-param: >= 850M bank safety valve escapes stuck BO step
   (define eff-handoff?
     (or (bo-front-result-handoff-active? raw-front)
         cold-midgame-snapshot?
         cheese-recovery-handoff?
+        handoff-safety-valve?
         (and (not switched-pb?) (macro-engine-state-bo-handoff-active? st))))
   (set-macro-engine-state-bo-handoff-active?! st eff-handoff?)
 
@@ -1174,12 +1213,19 @@
          (owm-control-signals-confirmed-bases sig)
          (if sum (opponent-world-summary-confirmed-bases sum) 1)
          (if (frame-perception? fp) (length (frame-perception-enemy-ths fp)) 0)))
+  (define enemy-nat-pro-sec-bo
+    (/ (exact->inexact (pro-natural-frame enemy-race race)) SC2-FASTER-FPS))
   (define unscouted-pvp-b3-hold?
-    (and (eq? race 'Protoss)
-         (eq? enemy-race 'Protoss)
-         (<= scouted-eb-bo 1) ; physics: <= 1 scouted enemy base (blind or 1-base opponent)
-         (< standing-combat-sup 28.0) ; pro-data: >= 28 army supply before blind PvP 3rd Nexus
-         (< sec 390.0))) ; pro-data: >= 390.0s (6:30) safety timer unlocks PvP 3rd Nexus
+    (and (not (eq? race 'Zerg)) ; pro-data: P/T hold 3rd Nexus/CC vs 1-base opponent; Zerg 3rd Hatch gated in WE governor
+         (<= scouted-eb-bo 1) ; physics: <= 1 scouted enemy base
+         (or (and (eq? race 'Protoss) (eq? enemy-race 'Protoss))
+             (and (>= sec (+ enemy-nat-pro-sec-bo 30.0)) ; pro-data: >= 30s past enemy pro Natural timing without 2nd base
+                  (or (<= est-eb 1)
+                      (bo-scout-signals-enemy-1base-allin? scouts)
+                      (bo-scout-signals-enemy-proxy-or-missing-prod? scouts)
+                      (bo-scout-signals-enemy-1base-double-gas? scouts))))
+         (< standing-combat-sup 28.0) ; pro-data: >= 28 army supply before 3rd Nexus/CC vs 1-base opponent
+         (< sec 390.0))) ; pro-data: >= 390.0s (6:30) safety timer unlocks 3rd base
   (define eff-handoff-spec
     (let ([raw-ho (bo-front-result-handoff raw-front)])
       (if (not unscouted-pvp-b3-hold?)
@@ -1492,12 +1538,15 @@
                        (and active-base-breach?
                             (memq raw-sym '(orbital-command command-center nexus hatchery lair))))
                    (not (and (eq? (bo-step-kind step) 'train)
-                             (memq raw-sym '(marine marauder hellion siege-tank zealot stalker adept immortal zergling baneling roach ravager queen))))
+                             (memq raw-sym '(marine marauder hellion siege-tank zealot stalker adept immortal
+                                             zergling baneling roach ravager queen
+                                             raven viking-fighter cyclone observer sentry))))
                    (not (memq raw-sym
                               '(bunker shield-battery photon-cannon spine-crawler spore-crawler
                                 spawning-pool roach-warren baneling-nest queen extractor
                                 gateway cybernetics-core robotics-facility warp-gate-research assimilator
                                 barracks barracks-techlab barracks-reactor factory factory-techlab
+                                starport starport-techlab engineering-bay missile-turret
                                 stimpack combat-shield concussive-shells siege-tank refinery
                                 supply-depot pylon overlord))))))
 
@@ -1555,12 +1604,45 @@
                                       'bo-swap-addon)
                          swap-orders-rev)))
 
-           (define eff-sym
+           (define eff-sym0
              (if (and desired-addon-sym (eq? act-sym desired-addon-sym) donor-addon-ready?)
                  raw-sym
                  (or act-sym raw-sym)))
+           (define addon-parent-sym
+             (and (eq? race 'Terran) (sc2-addon-parent-facility eff-sym0)))
+           (define addon-locked?
+             (and addon-parent-sym
+                  (let* ([bare-slot (case addon-parent-sym
+                                      [(barracks) 'barracks-naked]
+                                      [(factory)  'factory-naked]
+                                      [else       'starport-naked])]
+                         [tl-sym    (case addon-parent-sym
+                                      [(barracks) 'barracks-techlab]
+                                      [(factory)  'factory-techlab]
+                                      [else       'starport-techlab])]
+                         [rc-sym    (case addon-parent-sym
+                                      [(barracks) 'barracks-reactor]
+                                      [(factory)  'factory-reactor]
+                                      [else       'starport-reactor])]
+                         [tot-pfac  (count-equivalent-structures tot addon-parent-sym)]
+                         [tot-padd  (+ (count-equivalent-structures tot tl-sym)
+                                       (count-equivalent-structures tot rc-sym))])
+                    (and (> tot-pfac 0)
+                         (<= (ledger-open-slot-count ledger bare-slot) 0)
+                         (<= tot-pfac tot-padd)))))
+           (define addon-parent-repair?
+             (and addon-locked? (< sec 330.0))) ; pro-data: < 5:30 (330.0s) build +1 parent facility to unlock BO addon
+           (when addon-parent-repair?
+             (set! repaired-rev (cons addon-parent-sym repaired-rev)))
+           (define eff-sym
+             (if addon-parent-repair? addon-parent-sym eff-sym0))
            (define node (lookup-sc2-tech-node eff-sym))
            (cond
+             ;; Past 5:30 (`>= 330.0s`), retire an addon-locked BO step so handoff is never blocked
+             [(and addon-locked? (>= sec 330.0)) ; pro-data: >= 5:30 (330.0s) retire addon-locked opening step
+              (if (null? (cdr steps))
+                  (set-macro-engine-state-bo-handoff-active?! st #t)
+                  (loop-steps (cdr steps) blocked-slots))]
              ;; Skip `factory-techlab` prereq repair while stabilizing with Hellions vs >= 2 Reapers
              [(and defer-ftl-for-hellions? (eq? eff-sym 'factory-techlab))
               (when (pair? (cdr steps))
@@ -1570,7 +1652,7 @@
               (when (pair? (cdr steps))
                 (loop-steps (cdr steps) blocked-slots))]
              ;; If a prerequisite is currently under construction (`act-sym == #f`), wait cleanly
-             [(or (not node) (and (not act-sym) (pair? missing-chain)))
+             [(or (not node) (and (not addon-parent-repair?) (not act-sym) (pair? missing-chain)))
               (when par?
                 (loop-steps (cdr steps) blocked-slots))]
              [else
@@ -1582,15 +1664,20 @@
                     (struct-copy bo-directives dirs [placement 'auto])
                     dirs))
               (hash-set! directives-ht eff-sym eff-dirs)
-              (define have (if (eq? eff-sym raw-sym) (step-current-have step world) 0))
-              (define need-cnt (max 1 (- (bo-step-target-count step) have)))
+              (define have
+                (if (and (not addon-parent-repair?) (eq? eff-sym raw-sym))
+                    (step-current-have step world)
+                    0))
+              (define need-cnt (if addon-parent-repair? 1 (max 1 (- (bo-step-target-count step) have))))
               (define kind (tech-node-action-kind node))
               (define batch-cnt
-                (if (memq kind '(train morph-unit))
-                    (if (eq? eff-sym 'zergling)
-                        (max 1 (inexact->exact (ceiling (/ (exact->inexact need-cnt) 2.0))))
-                        need-cnt)
-                    (if par? need-cnt 1)))
+                (cond
+                  [addon-parent-repair? 1]
+                  [(memq kind '(train morph-unit))
+                   (if (eq? eff-sym 'zergling)
+                       (max 1 (inexact->exact (ceiling (/ (exact->inexact need-cnt) 2.0))))
+                       need-cnt)]
+                  [else (if par? need-cnt 1)]))
               (define slot (resolve-producer-slot-for-node ledger eff-sym))
               (define placement (bo-step-directives-placement eff-dirs))
               (define hint-xy
@@ -1619,7 +1706,10 @@
                                 (tech-node-slot-duration-sec node)
                                 batch-cnt
                                 hint-xy
-                                (if (eq? eff-sym raw-sym) 'bo-step 'bo-prereq-repair)))
+                                (cond
+                                  [addon-parent-repair? 'bo-addon-lock-parent-repair]
+                                  [(eq? eff-sym raw-sym) 'bo-step]
+                                  [else 'bo-prereq-repair])))
 
               (define slot-already-blocked? (hash-ref blocked-slots slot #f))
               (define committed

@@ -3064,6 +3064,7 @@
   (define base
     (case sym
       [(mutalisk phoenix) 1.6]
+      [(immortal warp-prism warp-prism-phasing void-ray marauder) 1.5]
       [(stalker blink-stalker adept hellion reaper) 1.45]
       [(marine zergling baneling medivac viking viking-fighter banshee) 1.3]
       [(high-templar ghost oracle hydralisk dark-templar) 1.25]
@@ -3622,12 +3623,19 @@
                         (>= en SC2-INFESTOR-FUNGAL-ENERGY)
                         (let-values ([(ok? _fx _fy _s)
                                       (best-enemy-cluster
-                                       ux uy SC2-INFESTOR-FUNGAL-CAST-RANGE enemy-units 2.25 0.5
+                                       ux uy (+ SC2-INFESTOR-FUNGAL-CAST-RANGE 2.0) enemy-units 2.25 0.5 ; physics: 10.0t Fungal + 2.0t approach
                                        (lambda ([_cx : Float] [_cy : Float] [cl : (Listof Any)])
-                                         (define unb
-                                           (for/sum : Integer ([e (in-list cl)])
-                                             (if (not (uh-has-buff? e 'fungal-growth)) 1 0)))
-                                         (if (>= unb 3) (->float unb) 0.0)))])
+                                         (define-values (unb cval)
+                                           (for/fold ([cnt : Integer 0] [vsum : Integer 0]) ([e (in-list cl)])
+                                             (if (or (uh-has-buff? e 'fungal-growth) (eq? (uh-type e) 'interceptor))
+                                                 (values cnt vsum)
+                                                 (let ([es (uh-mode-sym e)])
+                                                   (values (add1 cnt)
+                                                           (+ vsum (+ (sc2-min-cost es 50) (sc2-gas-cost es 0))))))))
+                                         (if (or (and (>= unb 3) (<= (dist2 ux uy _cx _cy) SC2-INFESTOR-FUNGAL-CAST-RANGE))
+                                                 (and (>= unb 2) (>= cval 180))) ; governor-param: >=180 combined value unlocks 2-unit Fungal
+                                             (->float (+ (* 20 unb) cval))
+                                             0.0)))])
                           ok?)))
                  (or
                   ;; 1. L39-P0-1d (`z14`): Evaluate Neural Parasite (`100e`, ab `249`, range `9.0`,
@@ -3729,21 +3737,30 @@
                      (and (>= en fungal-en)
                           (let-values ([(ok? fx fy _s)
                                         (best-enemy-cluster
-                                         ux uy fungal-rng enemy-units fungal-rad 0.5
+                                         ux uy (+ fungal-rng 2.0) enemy-units fungal-rad 0.5 ; physics: 10.0t Fungal cast + 2.0t approach on >=180-val clumps
                                          (lambda ([cx : Float] [cy : Float] [cl : (Listof Any)])
-                                           (define-values (unbuffed-non-int int-cnt)
-                                             (for/fold ([non-i : (Listof Any) '()] [ic : Integer 0])
+                                           (define-values (unbuffed-non-int int-cnt clump-val)
+                                             (for/fold ([non-i : (Listof Any) '()] [ic : Integer 0] [cv : Integer 0])
                                                        ([e (in-list cl)]
                                                         #:when (not (uh-has-buff? e 'fungal-growth)))
                                                (if (eq? (uh-type e) 'interceptor)
-                                                   (values non-i (add1 ic))
-                                                   (values (cons e non-i) ic))))
-                                           (define burn-int-ok? (and interceptor-burn-mode? (>= int-cnt 4)))
-                                           (if (and (or (>= (length unbuffed-non-int) 2) burn-int-ok?)
+                                                   (values non-i (add1 ic) cv)
+                                                   (let ([es (uh-mode-sym e)])
+                                                     (values (cons e non-i)
+                                                             ic
+                                                             (+ cv (+ (sc2-min-cost es 50) (sc2-gas-cost es 0))))))))
+                                           (define non-i-cnt (length unbuffed-non-int))
+                                           (define high-val-2plus? (and (>= non-i-cnt 2) (>= clump-val 180))) ; governor-param: >=180 combined value air/Medivac/Immortal/Bio clump
+                                           (define in-direct-rng? (<= (dist2 ux uy cx cy) fungal-rng))
+                                           (define burn-int-ok? (and interceptor-burn-mode? (>= int-cnt 4) in-direct-rng?))
+                                           (if (and (or high-val-2plus?
+                                                        (and (>= non-i-cnt 2) in-direct-rng?)
+                                                        burn-int-ok?)
                                                     (not (spell-point-claimed? claims 'fungal-growth cx cy fungal-claim-r current-frame)))
                                                (+ (sum-units-fl unbuffed-non-int
                                                                 (lambda ([e : Any])
                                                                   (* 25.0 (enemy-fungal-value-weight (uh-type e)))))
+                                                  (if high-val-2plus? (* 0.12 (->float clump-val)) 0.0)
                                                   (if burn-int-ok? (* 24.0 (->float int-cnt)) 0.0))
                                                0.0)))])
                             (and ok?
@@ -3788,14 +3805,28 @@
                         current-frame))
                  #f]
                 [else
+                 (define allies-145-cnt : Integer
+                   (count-units-within
+                    ally-units ux uy 14.5 ; physics: 14.5t standoff siege-breaker ally pull horizon
+                    (lambda ([a : Any]) (and (not (= (uh-tag a) tag)) (unit-combat-relevant? a)))))
+                 (define entrenched-siege-nearby? : Boolean
+                   (or (any-unit-within?
+                        enemy-units ux uy 16.0 ; physics: 16.0t entrenched Siege Tank / Lurker / artillery scan
+                        (lambda ([e : Any])
+                          (and (sc2-enemy-unit-targetable? e)
+                               (memq (uh-mode-sym e)
+                                     '(siege-tank-sieged siege-tank lurker-burrowed lurker-mp-burrowed
+                                       colossus tempest brood-lord liberator-ag))
+                               #t)))
+                       (any-unit-within?
+                        enemy-buildings ux uy 16.0 ; physics: 16.0t entrenched Planetary Fortress / Bunker scan
+                        (lambda ([b : Any])
+                          (and (memq (uh-type b) '(planetary-fortress bunker)) #t)))))
                  (define cap-ship-abduct-ready? : Boolean
                    (let ([abduct-en0 (sc2-spell-energy 'abduct 75.0)]
                          [abduct-rng0 (sc2-spell-cast-range 'abduct 9.0)])
                      (and (>= en abduct-en0)
-                          (>= (count-units-within
-                               ally-units ux uy 11.0 ; physics: 11.0t friendly AA/combat support radius for Abduct kill
-                               (lambda ([a : Any]) (and (not (= (uh-tag a) tag)) (unit-combat-relevant? a))))
-                              3) ; governor-param: >= 3 friendly combat units to focus abducted capital ship
+                          (>= allies-145-cnt 3) ; governor-param: >= 3 friendly combat units within 14.5t to focus abducted capital ship
                           (any-unit-within?
                            enemy-units ux uy (+ abduct-rng0 4.0) ; physics: Abduct 9.0t cast + 4.0t approach
                            (lambda ([e : Any])
@@ -3805,7 +3836,7 @@
                                   (not (unit-attr-has-any? ms SC2-UNIT-ATTR-HEROIC))
                                   (>= val 250) ; physics: >= 250 resource value capital ship threshold
                                   (or (uh-flying? e)
-                                      (and (memq ms '(tempest carrier battlecruiser brood-lord liberator-ag liberator)) #t))
+                                      (and (memq ms '(tempest carrier battlecruiser brood-lord liberator-ag liberator colossus)) #t))
                                   (> (viper-abduct-weight ms) 0.0)
                                   (not (uh-has-buff? e 'blinding-cloud))
                                   (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))))))
@@ -3824,14 +3855,10 @@
                                         (- (zerg-consume-structure-weight b)
                                            (* 1.5 (dist2 ux uy (uh-x b) (uh-y b))))))])
                          (and ok?
-                              (let ([bx (uh-x bldg)]
-                                    [by (uh-y bldg)])
-                                (if (> (dist2 ux uy bx by) 10.0) ; physics: 10.0t Consume approach threshold
-                                    (spell-directive tag 'viper 'move 'move 0 bx by 'viper-approach-consume)
-                                    (and (spell-claim-unit?! claims 'viper-consume (uh-tag bldg) current-frame UNIT-SPELL-CLAIM-TTL
-                                                             #:caster-tag tag)
-                                         (spell-directive tag 'viper 'viper-consume 'unit (uh-tag bldg)
-                                                          bx by 'viper-safe-consume)))))))
+                              (spell-claim-unit?! claims 'viper-consume (uh-tag bldg) current-frame UNIT-SPELL-CLAIM-TTL
+                                                  #:caster-tag tag)
+                              (spell-directive tag 'viper 'viper-consume 'unit (uh-tag bldg)
+                                               (uh-x bldg) (uh-y bldg) 'viper-safe-consume))))
                   ;; 1. Blinding Cloud on >= 2 ground ranged clumps, strictly prioritizing stationary
                   ;;    `siege-tank-sieged` / `lurker-burrowed` lines (including Tanks spaced up to
                   ;;    `4.2t` apart whose midpoint covers both radii inside `2.0t + 0.875t`) above
@@ -3841,14 +3868,15 @@
                         [bc-claim-r (sc2-spell-claim-radius 'blinding-cloud BLINDING-CLOUD-CLAIM-RADIUS)]
                         [bc-en (sc2-spell-energy 'blinding-cloud 100.0)])
                     (and (>= en bc-en)
-                         (let* ([bc-approach (+ bc-rng 1.5)]
+                         (let* ([bc-approach (+ bc-rng 1.5)] ; physics: 11.0t cast + 1.5t generic approach
+                                [bc-siege-approach (if (>= allies-145-cnt 2) (+ bc-rng 3.5) bc-approach)] ; physics: 14.5t standoff siege-clump approach eliminates 12.5..15.0t deadzone
                                 [siege-cands
                                  (filter (lambda ([e : Any])
                                            (and (hash? e)
                                                 (sc2-enemy-unit-targetable? e)
                                                 (not (uh-has-buff? e 'blinding-cloud))
                                                 (memq (uh-mode-sym e) '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed))
-                                                (<= (dist2 ux uy (uh-x e) (uh-y e)) (+ bc-approach 2.5))))
+                                                (<= (dist2 ux uy (uh-x e) (uh-y e)) (+ bc-siege-approach 2.2)))) ; physics: +2.2t covers 4.2t-spaced midpoint inside bc-siege-approach
                                          enemy-units)])
                            (define-values (s-ok? scx scy s-sc)
                              (if (< (length siege-cands) 2)
@@ -3874,7 +3902,7 @@
                                                          (<= (dist2 mx my (uh-x m) (uh-y m)) 2.75))
                                                        members)])
                                          (if (and (>= (length covered) 2)
-                                                  (<= (dist2 ux uy mx my) bc-approach)
+                                                  (<= (dist2 ux uy mx my) bc-siege-approach)
                                                   (not (spell-point-claimed? claims 'blinding-cloud mx my bc-claim-r current-frame)))
                                              (let ([sc (for/fold ([acc : Float 0.0]) ([m (in-list covered)])
                                                          (+ acc (if (eq? (uh-mode-sym m) 'siege-tank-sieged) 6.3 5.4)))])
@@ -3884,10 +3912,10 @@
                                              (values bok? bx by bsc)))))))
                            (define-values (g-ok? gcx gcy g-sc)
                              (best-enemy-cluster
-                              ux uy bc-approach enemy-units bc-rad 0.0
+                              ux uy bc-siege-approach enemy-units bc-rad 0.0
                               (lambda ([px : Float] [py : Float] [cl : (Listof Any)])
-                                (define-values (rcnt score)
-                                  (for/fold ([cnt : Integer 0] [sc : Float 0.0])
+                                (define-values (rcnt score siege-in-cl?)
+                                  (for/fold ([cnt : Integer 0] [sc : Float 0.0] [has-s? : Boolean #f])
                                             ([e (in-list cl)])
                                     (if (and (viper-ranged-ground? e)
                                              (not (uh-has-buff? e 'blinding-cloud)))
@@ -3905,9 +3933,10 @@
                                                         (+ 1.0
                                                            (if (unit-attr-has-any? esym SC2-UNIT-ATTR-ARMORED) 0.40 0.0)
                                                            (if (unit-attr-has-any? esym SC2-UNIT-ATTR-MECHANICAL) 0.40 0.0))))])
-                                          (values (+ cnt 1) (+ sc w)))
-                                        (values cnt sc))))
+                                          (values (+ cnt 1) (+ sc w) (or has-s? (> siege-bonus 0.0))))
+                                        (values cnt sc has-s?))))
                                 (if (and (>= rcnt (if cap-ship-abduct-ready? 4 2)) ; governor-param: skip 2-3 unit generic bcloud when >=250-val capital ship Abduct is ready
+                                         (or siege-in-cl? (<= (dist2 ux uy px py) bc-approach))
                                          (not (spell-point-claimed? claims 'blinding-cloud px py bc-claim-r current-frame)))
                                     score
                                     0.0))))
@@ -3951,28 +3980,24 @@
                           (lambda ([e : Any]) : Boolean
                             (and (pbomb-unbombed-clump-unit? e)
                                  (not (spell-point-claimed? claims 'parasitic-bomb-zone (uh-x e) (uh-y e) 3.5 current-frame))))]
-                         [pbomb-clump-in-13t?
-                          (and (>= en 125.0)
-                               (any-unit-within? enemy-units ux uy 13.0 pbomb-unbombed-clump-unit?))])
+                         [pbomb-score-fn
+                          (lambda ([e : Any]) : Float
+                            (define d-e (dist2 ux uy (uh-x e) (uh-y e)))
+                            (if (eq? (uh-type e) 'interceptor)
+                                (let ([int-cnt (count-units-within enemy-units (uh-x e) (uh-y e) 3.5
+                                                                   (lambda ([o : Any])
+                                                                     (and (eq? (uh-type o) 'interceptor)
+                                                                          (sc2-enemy-unit-targetable? o))))])
+                                  (- (* 22.0 (->float int-cnt)) (* 0.01 d-e)))
+                                (let ([air-cnt (count-units-within enemy-units (uh-x e) (uh-y e) 4.5 enemy-air-capital-or-ranged?)]
+                                      [pack (aoe-radius-packing-multiplier (unit-collision-radius (uh-type e)) 3.0)])
+                                  (- (+ (* 20.0 pack (->float air-cnt))
+                                        (min 100.0 (* 0.2 (uh-total-hp e))))
+                                     (* 0.01 d-e)))))])
                     (or
                      (and (>= en 125.0)
                           (let-values ([(ok? tgt _w)
-                                        (best-unit-target
-                                         ux uy 8.5 enemy-units
-                                         pbomb-eligible?
-                                         (lambda ([e : Any])
-                                           (define d-e (dist2 ux uy (uh-x e) (uh-y e)))
-                                           (if (eq? (uh-type e) 'interceptor)
-                                               (let ([int-cnt (count-units-within enemy-units (uh-x e) (uh-y e) 3.5
-                                                                                  (lambda ([o : Any])
-                                                                                    (and (eq? (uh-type o) 'interceptor)
-                                                                                         (sc2-enemy-unit-targetable? o))))])
-                                                 (- (* 22.0 (->float int-cnt)) (* 0.01 d-e)))
-                                               (let ([air-cnt (count-units-within enemy-units (uh-x e) (uh-y e) 4.5 enemy-air-capital-or-ranged?)]
-                                                     [pack (aoe-radius-packing-multiplier (unit-collision-radius (uh-type e)) 3.0)])
-                                                 (- (+ (* 20.0 pack (->float air-cnt))
-                                                       (min 100.0 (* 0.2 (uh-total-hp e))))
-                                                    (* 0.01 d-e))))))])
+                                        (best-unit-target ux uy 8.5 enemy-units pbomb-eligible? pbomb-score-fn)])
                             (and ok?
                                  (spell-claim-unit?! claims 'parasitic-bomb (uh-tag tgt) current-frame UNIT-SPELL-CLAIM-TTL
                                                      #:caster-tag tag)
@@ -3980,75 +4005,90 @@
                                    (spell-claim-point?! claims 'parasitic-bomb-zone (uh-x tgt) (uh-y tgt) 3.5 current-frame 64)
                                    (spell-directive tag 'viper 'parasitic-bomb 'unit (uh-tag tgt)
                                                     (uh-x tgt) (uh-y tgt) 'viper-parasitic-bomb)))))
-                     ;; 3. Abduct into >= 4 friendly combat units within 9.0 (`energy >= 75`, approach <= 13.0),
-                     ;;    held when `pbomb-clump-in-13t?` OR `bcloud-clump-in-15t?` is active so Vipers
-                     ;;    always land Blinding Cloud (`100e`) / Parasitic Bomb (`125e`) before spending `75e` on Abduct!
-                     (let ([bcloud-clump-in-15t?
-                            (and (>= en 100.0)
-                                 (not cap-ship-abduct-ready?)
-                                 (any-unit-within?
-                                  enemy-units ux uy 15.0
-                                  (lambda ([e : Any])
-                                    (define ems (uh-mode-sym e))
-                                    (define is-st-siege? (and (memq ems '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed)) #t))
-                                    (and (viper-ranged-ground? e)
-                                         (not (uh-has-buff? e 'blinding-cloud))
-                                         (or (>= (count-units-within enemy-units (uh-x e) (uh-y e) 2.5
-                                                                     (lambda ([o : Any])
-                                                                       (and (viper-ranged-ground? o)
-                                                                            (not (uh-has-buff? o 'blinding-cloud)))))
-                                                 2)
-                                             (and is-st-siege?
-                                                  (>= (count-units-within enemy-units (uh-x e) (uh-y e) 4.2
-                                                                          (lambda ([o : Any])
-                                                                            (and (memq (uh-mode-sym o) '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed))
-                                                                                 (not (uh-has-buff? o 'blinding-cloud)))))
-                                                      2)))
-                                         (not (spell-point-claimed? claims 'blinding-cloud (uh-x e) (uh-y e)
-                                                                    (sc2-spell-claim-radius 'blinding-cloud BLINDING-CLOUD-CLAIM-RADIUS)
-                                                                    current-frame))))))])
-                       (let* ([en-below-100? (< en 100.0)]
-                              [ally-r (if (or en-below-100? cap-ship-abduct-ready?) 11.0 9.0)] ; physics: 11.0t AA squad pull radius
-                              [ally-min (if en-below-100? 2 (if cap-ship-abduct-ready? 3 4))]) ; governor-param: >= 3 allies for capital ship Abduct
-                         (and (not pbomb-clump-in-13t?)
-                              (not bcloud-clump-in-15t?)
-                              (>= en (sc2-spell-energy 'abduct 75.0))
-                              (>= (count-units-within ally-units ux uy ally-r
-                                                      (lambda ([a : Any]) (and (not (= (uh-tag a) tag)) (unit-combat-relevant? a))))
-                                  ally-min)
-                              (let ([abduct-rng (sc2-spell-cast-range 'abduct 9.0)])
-                                (let-values ([(ok? tgt _w)
-                                              (best-unit-target
-                                               ux uy (+ abduct-rng 4.0) enemy-units
-                                               (lambda ([e : Any])
-                                                 (define ms (uh-mode-sym e))
-                                                 (define d-e (dist2 ux uy (uh-x e) (uh-y e)))
-                                                 (and (not (unit-attr-has-any? ms SC2-UNIT-ATTR-HEROIC))
-                                                      (> (viper-abduct-weight ms) 0.0)
-                                                      ;; Keep `abduct-rng + 4.0` Abduct approach for capital targets, and allow
-                                                      ;; `abduct-rng + 2.5` Sieged Tank approach when `75 <= en < 100` (cannot cast
-                                                      ;; Blinding Cloud yet), keeping `<= abduct-rng` at `>= 100e` so Blinding Cloud wins!
-                                                      (or (<= d-e (if en-below-100? (+ abduct-rng 2.5) abduct-rng))
-                                                          (not (memq ms '(siege-tank siege-tank-sieged))))
-                                                      (not (uh-has-buff? e 'blinding-cloud))
-                                                      (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))
-                                               (lambda ([e : Any])
-                                                 (define ms (uh-mode-sym e))
-                                                 (define base-w (viper-abduct-weight ms))
-                                                 (if (and cap-ship-abduct-ready?
-                                                          (>= (+ (sc2-min-cost ms 0) (sc2-gas-cost ms 0)) 250) ; physics: >= 250 resource value capital ship
-                                                          (or (uh-flying? e)
-                                                              (and (memq ms '(tempest carrier battlecruiser brood-lord liberator-ag)) #t)))
-                                                     (+ base-w 30.0) ; governor-param: prioritize capital ship pull ahead of ground targets
-                                                     base-w)))])
-                                  (and ok?
-                                       (spell-claim-unit?! claims 'abduct (uh-tag tgt) current-frame UNIT-SPELL-CLAIM-TTL
-                                                           #:caster-tag tag)
-                                       (begin
-                                         (hash-set! (spell-claims-viper-abduct-lock-frame claims)
-                                                    tag (+ current-frame (sc2-spell-lockout-frames 'abduct VIPER-ABDUCT-LOCK-FRAMES)))
-                                         (spell-directive tag 'viper 'abduct 'unit (uh-tag tgt)
-                                                          (uh-x tgt) (uh-y tgt) 'viper-abduct)))))))))))])]
+                     ;; 2b. Eliminate [8.51t .. 13.0t] deadzone at >=125e: either Abduct an in-range (<=9.0t)
+                     ;;     capital ship/Colossus/Tank immediately OR approach toward 8.3t Parasitic Bomb range!
+                     (and (>= en 125.0)
+                          (let-values ([(pb13-ok? pb-tgt _pbw)
+                                        (best-unit-target ux uy 13.0 enemy-units pbomb-eligible? pbomb-score-fn)]) ; physics: 13.0t air clump approach horizon
+                            (and pb13-ok?
+                                 (or (and (>= allies-145-cnt 2)
+                                          (let ([abduct-rng0 (sc2-spell-cast-range 'abduct 9.0)])
+                                            (let-values ([(a-ok? a-tgt _aw)
+                                                          (best-unit-target
+                                                           ux uy abduct-rng0 enemy-units
+                                                           (lambda ([e : Any])
+                                                             (define ms (uh-mode-sym e))
+                                                             (and (not (unit-attr-has-any? ms SC2-UNIT-ATTR-HEROIC))
+                                                                  (> (viper-abduct-weight ms) 0.0)
+                                                                  (not (uh-has-buff? e 'blinding-cloud))
+                                                                  (not (spell-point-claimed? claims 'parasitic-bomb-zone (uh-x e) (uh-y e) 3.5 current-frame))
+                                                                  (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))
+                                                           (lambda ([e : Any]) (viper-abduct-weight (uh-mode-sym e))))])
+                                              (and a-ok?
+                                                   (spell-claim-unit?! claims 'abduct (uh-tag a-tgt) current-frame UNIT-SPELL-CLAIM-TTL
+                                                                       #:caster-tag tag)
+                                                   (begin
+                                                     (hash-set! (spell-claims-viper-abduct-lock-frame claims)
+                                                                tag (+ current-frame (sc2-spell-lockout-frames 'abduct VIPER-ABDUCT-LOCK-FRAMES)))
+                                                     (spell-directive tag 'viper 'abduct 'unit (uh-tag a-tgt)
+                                                                      (uh-x a-tgt) (uh-y a-tgt) 'viper-abduct))))))
+                                     (let* ([tx (uh-x pb-tgt)]
+                                            [ty (uh-y pb-tgt)]
+                                            [dx (- tx ux)]
+                                            [dy (- ty uy)]
+                                            [d (max 0.01 (flsqrt (+ (* dx dx) (* dy dy))))]
+                                            [step (min d (max 0.6 (- d 8.2)))] ; physics: close inside 8.3t Parasitic Bomb range
+                                            [ax (clamp-coord (+ ux (* step (/ dx d))))]
+                                            [ay (clamp-coord (+ uy (* step (/ dy d))))])
+                                       (spell-directive tag 'viper 'move 'move 0 ax ay 'viper-approach-parasitic-bomb))))))
+                     ;; 3. Abduct into friendly combat units (`energy >= 75`, approach up to 14.5t vs entrenched
+                     ;;    Siege Tanks/PFs when allies sit within 14.5t, even when `en >= 100`!).
+                     ;;    Blinding Cloud (`<= 14.5t` siege clumps) and Parasitic Bomb (`<= 13.0t` air clumps)
+                     ;;    already ran above, so zero `[8.51..13.0t]` or `[12.51..15.0t]` deadzone remains.
+                     (let* ([en-below-100? (< en 100.0)]
+                            [standoff-breaker? (or en-below-100? cap-ship-abduct-ready? entrenched-siege-nearby?)]
+                            [ally-r (if standoff-breaker? 14.5 11.0)] ; physics: 14.5t standoff siege-breaker ally pull horizon
+                            [ally-min (if (or en-below-100? entrenched-siege-nearby?) 2 3)]) ; governor-param: >= 2 allies within 14.5t for standoff Tank Abduct
+                       (and (>= en (sc2-spell-energy 'abduct 75.0))
+                            (>= (count-units-within ally-units ux uy ally-r
+                                                    (lambda ([a : Any]) (and (not (= (uh-tag a) tag)) (unit-combat-relevant? a))))
+                                ally-min)
+                            (let* ([abduct-rng (sc2-spell-cast-range 'abduct 9.0)]
+                                   [abduct-search-r (if entrenched-siege-nearby? (+ abduct-rng 5.5) (+ abduct-rng 4.0))]) ; physics: 14.5t perimeter Siege Tank pull vs 13.0t capital pull
+                              (let-values ([(ok? tgt _w)
+                                            (best-unit-target
+                                             ux uy abduct-search-r enemy-units
+                                             (lambda ([e : Any])
+                                               (define ms (uh-mode-sym e))
+                                               (define d-e (dist2 ux uy (uh-x e) (uh-y e)))
+                                               (define max-d-e
+                                                 (if (memq ms '(siege-tank siege-tank-sieged))
+                                                     (if (>= allies-145-cnt 2) (+ abduct-rng 5.5) (+ abduct-rng 2.5)) ; physics: 14.5t standoff perimeter Tank pull
+                                                     (+ abduct-rng 4.0))) ; physics: 13.0t capital/artillery pull
+                                               (and (not (unit-attr-has-any? ms SC2-UNIT-ATTR-HEROIC))
+                                                    (> (viper-abduct-weight ms) 0.0)
+                                                    (<= d-e max-d-e)
+                                                    (not (uh-has-buff? e 'blinding-cloud))
+                                                    (not (spell-point-claimed? claims 'parasitic-bomb-zone (uh-x e) (uh-y e) 3.5 current-frame))
+                                                    (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))
+                                             (lambda ([e : Any])
+                                               (define ms (uh-mode-sym e))
+                                               (define d-e (dist2 ux uy (uh-x e) (uh-y e)))
+                                               (define base-w (- (viper-abduct-weight ms) (* 0.35 d-e))) ; physics: pull nearest perimeter Tank first
+                                               (if (and cap-ship-abduct-ready?
+                                                        (>= (+ (sc2-min-cost ms 0) (sc2-gas-cost ms 0)) 250) ; physics: >= 250 resource value capital ship
+                                                        (or (uh-flying? e)
+                                                            (and (memq ms '(tempest carrier battlecruiser brood-lord liberator-ag)) #t)))
+                                                   (+ base-w 30.0) ; governor-param: prioritize capital ship pull ahead of ground targets
+                                                   base-w)))])
+                                (and ok?
+                                     (spell-claim-unit?! claims 'abduct (uh-tag tgt) current-frame UNIT-SPELL-CLAIM-TTL
+                                                         #:caster-tag tag)
+                                     (begin
+                                       (hash-set! (spell-claims-viper-abduct-lock-frame claims)
+                                                  tag (+ current-frame (sc2-spell-lockout-frames 'abduct VIPER-ABDUCT-LOCK-FRAMES)))
+                                       (spell-directive tag 'viper 'abduct 'unit (uh-tag tgt)
+                                                        (uh-x tgt) (uh-y tgt) 'viper-abduct))))))))))])]
 
              ;; --- CORRUPTOR ---
              [(corruptor)
@@ -5333,6 +5373,13 @@
        (<= (enemy-ground-range e) 4.5)
        (sc2-enemy-unit-targetable? e)))
 
+(: force-field-ramp-defender-target? (-> Any Boolean))
+(define (force-field-ramp-defender-target? e)
+  (and (not (uh-flying? e))
+       (not (memq (uh-type e) '(ultralisk ultralisk-burrowed archon colossus thor thor-ap)))
+       (<= (enemy-ground-range e) 6.5) ; physics: <=6.5t ground army (Marine 5t, Marauder 6t, Roach 4t, Hydra 6t, Stalker 6t)
+       (sc2-enemy-unit-targetable? e)))
+
 (: enemy-aa-dps-vs-oracle (-> Any Float))
 (define (enemy-aa-dps-vs-oracle e)
   (cond
@@ -5649,6 +5696,18 @@
            (case sym
              ;; --- SENTRY ---
              [(sentry)
+              (define (near-home-or-nat-18? [px : Float] [py : Float]) : Boolean
+                (or (<= (dist2 px py home-x home-y) 18.0) ; physics: <=18.0t Main base ramp/choke defense perimeter
+                    (<= (dist2 px py natural-x natural-y) 18.0) ; physics: <=18.0t Natural base ramp/choke defense perimeter
+                    (for/or : Boolean ([nx (in-list own-ready-nexuses)])
+                      (<= (dist2 px py (uh-x nx) (uh-y nx)) 18.0))
+                    (for/or : Boolean ([cp (in-list choke-points)])
+                      (let ([cpx (real->double-flonum (car cp))]
+                            [cpy (real->double-flonum (cdr cp))])
+                        (and (<= (dist2 px py cpx cpy) 6.0) ; physics: <=6.0t from map choke center
+                             (or (<= (dist2 cpx cpy home-x home-y) 22.0)
+                                 (<= (dist2 cpx cpy natural-x natural-y) 22.0)))))))
+              (define sentry-at-home-choke? : Boolean (near-home-or-nat-18? ux uy))
               (or
                ;; 1. Guardian Shield (`r=5.0 ttl=246f`, >= 3 allies within 4.5, >= 2 enemy ranged < 10.0)
                (and (>= en SC2-SENTRY-GUARDIAN-SHIELD-ENERGY)
@@ -5661,8 +5720,8 @@
                     (begin
                       (hash-set! sentry-gs-ht tag current-frame)
                       (spell-directive tag 'sentry 'guardian-shield 'none 0 ux uy 'sentry-guardian-shield)))
-               ;; 2. Force Field (`energy >= 50`, `~27f` PER-SENTRY post-GS stagger so sister Sentries
-               ;;    can immediately slice ramps/Roaches without global 27f lockout!)
+               ;; 2. Force Field (`energy >= 50`, `~27f` PER-SENTRY post-GS stagger; includes defensive
+               ;;    Main/Natural ramp/choke block vs `<= 6.5t`-range Marine/Marauder/Roach/Hydra pushes!)
                (let* ([last-self-gs (hash-ref sentry-gs-ht tag (lambda () -10000))]
                       [gs-stagger-ok? (or (< last-self-gs 0)
                                           (< current-frame last-self-gs)
@@ -5673,28 +5732,33 @@
                                     (best-enemy-cluster
                                      ux uy 10.5 enemy-units 3.5 0.0
                                      (lambda ([_cx : Float] [_cy : Float] [cl : (Listof Any)])
-                                       (define mcnt (count-units-within cl _cx _cy 3.5 force-field-splitter-target?))
+                                       (define home-def-ff? (or sentry-at-home-choke? (near-home-or-nat-18? _cx _cy)))
+                                       (define mcnt
+                                         (count-units-within
+                                          cl _cx _cy 3.5
+                                          (if home-def-ff? force-field-ramp-defender-target? force-field-splitter-target?)))
                                        (define cd (dist2 ux uy _cx _cy))
                                        (if (or (>= mcnt 3)
-                                               (and (>= mcnt 2) (<= cd 6.5)))
+                                               (and (>= mcnt 2) (<= cd (if home-def-ff? 8.5 6.5)))) ; physics: <=8.5t ramp block vs <=6.5t open-field split
                                            (->float mcnt)
                                            0.0)))])
                         (and ok?
                              (let* ([dx (- ux mx)]
                                     [dy (- uy my)]
-                                    [d (max 0.01 (flsqrt (+ (* dx dx) (* dy dy))))]
-                                    [fx (clamp-coord (+ mx (* 1.6 (/ dx d))))]
-                                    [fy (clamp-coord (+ my (* 1.6 (/ dy d))))]
-                                    [ally-trapped?
-                                     (any-unit-within? ally-units fx fy 1.799
-                                                       (lambda ([a : Any]) (not (uh-flying? a))))]
-                                    [existing-ff?
-                                     (any-effect-within? effects 'force-field fx fy 2.2 (lambda ([_e : Any]) #t))])
-                               (and (<= (dist2 ux uy fx fy) 9.0)
-                                    (not ally-trapped?)
-                                    (not existing-ff?)
-                                    (spell-claim-point?! claims 'force-field fx fy FORCE-FIELD-CLAIM-RADIUS current-frame FORCE-FIELD-CLAIM-TTL)
-                                    (spell-directive tag 'sentry 'force-field 'point 0 fx fy 'sentry-force-field)))))))
+                                    [d (max 0.01 (flsqrt (+ (* dx dx) (* dy dy))))])
+                               (for/or : (Option spell-directive) ([off (in-list '(1.6 0.8 0.0))])
+                                 (define fx (clamp-coord (+ mx (* off (/ dx d)))))
+                                 (define fy (clamp-coord (+ my (* off (/ dy d)))))
+                                 (define ally-trapped?
+                                   (any-unit-within? ally-units fx fy 1.799
+                                                     (lambda ([a : Any]) (not (uh-flying? a)))))
+                                 (define existing-ff?
+                                   (any-effect-within? effects 'force-field fx fy 2.2 (lambda ([_e : Any]) #t)))
+                                 (and (<= (dist2 ux uy fx fy) 9.0)
+                                      (not ally-trapped?)
+                                      (not existing-ff?)
+                                      (spell-claim-point?! claims 'force-field fx fy FORCE-FIELD-CLAIM-RADIUS current-frame FORCE-FIELD-CLAIM-TTL)
+                                      (spell-directive tag 'sentry 'force-field 'point 0 fx fy 'sentry-force-field))))))))
                ;; 3. Hallucination Archon (tank soak vs siege/armored/combat `<= 16.0t`) / Phoenix scout (`> 18.0t` safe)
                (and (>= en 75.0)
                     (let* ([scout-window? (and (>= current-frame 4480) (<= current-frame 7000))]
@@ -5722,10 +5786,18 @@
                                 (any-effect-within? effects 'guardian-shield ux uy 4.5 effect-friendly?) ; physics: 4.5t Guardian Shield aura
                                 (any-unit-within? ally-units ux uy 4.5 ; physics: 4.5t Guardian Shield aura
                                                   (lambda ([a : Any]) (uh-has-buff? a 'guardian-shield))))]
+                           [active-home-defense?
+                            (or under-home-nexus-attack?
+                                (and enemy-combat-18? sentry-at-home-choke?))]
+                           [def-energy-reserve
+                            (cond
+                              [(and enemy-ranged-16? (not gs-active-45?))
+                               SC2-SENTRY-GUARDIAN-SHIELD-ENERGY] ; physics: 75.0e Guardian Shield reserve
+                              [active-home-defense?
+                               SC2-SENTRY-FORCE-FIELD-ENERGY] ; physics: 50.0e Force Field reserve during active home defense
+                              [else 0.0])]
                            [combat-halluc-gs-ok?
-                            (or (not enemy-ranged-16?)
-                                gs-active-45?
-                                (>= en (+ SC2-SENTRY-GUARDIAN-SHIELD-ENERGY 75.0)))] ; physics: 75.0 GS reserve + 75.0 Hallucination = 150.0e
+                            (>= en (+ 75.0 def-energy-reserve))] ; physics: 75.0e Hallucination + defensive GS/FF reserve
                            [heavy-siege-armored-16?
                             (any-unit-within?
                              enemy-units ux uy 16.0

@@ -1600,10 +1600,13 @@
             (define use-ldm? (null? evac-cand-mins))
             (define cand-pool (if use-ldm? safe-map-minerals evac-cand-mins))
             (define per-patch-cap
-              (if (or (<= (length cand-pool) 1)
-                      (and (<= (length cand-pool) 2) (<= (length min-evac-ws) 5))) ; physics: <=2 remnant patches with <=5 workers coalesce into 1 urgent gather
-                  (length min-evac-ws)
-                  3)) ; physics: <=3 workers per mineral patch batch prevents 11..15-on-1 clumping
+              (cond
+                [(and (not closed-loop?) (<= (length cand-pool) 1))
+                 (length min-evac-ws)]
+                [(and (<= (length cand-pool) 2) (<= (length min-evac-ws) 5)) ; physics: <=2 remnant patches with <=5 workers coalesce into 1 urgent gather
+                 (length min-evac-ws)]
+                [else
+                 3])) ; physics: <=3 workers per mineral patch batch prevents 6+-on-1 clumping
             (let split-evac ([rem-ws min-evac-ws])
               (when (pair? rem-ws)
                 (define-values (batch-ws rest-ws)
@@ -2137,7 +2140,7 @@
             [grms-urgent-pull? 'gas-pull-grms-urgent]
             [else 'gas-pull-routine]))
         (define pull-patch-cap
-          (if (<= (length cand-mins) 1) (length eligible-pulls) 3)) ; pro-data: <=3 workers per mineral patch
+          (if (and (not closed-loop?) (<= (length cand-mins) 1)) (length eligible-pulls) 3)) ; governor-param: <=3 workers per mineral patch
         (let split-pulls ([rem-pulls eligible-pulls])
           (when (pair? rem-pulls)
             (define-values (batch-pulls rest-pulls)

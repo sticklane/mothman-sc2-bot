@@ -887,7 +887,13 @@
     (define q? (caddr key))
     (define prio (apply min (map intent-cmd-priority grp)))
     (define sample (car grp))
-    (define tags (canonical-sorted-tags (append-map intent-cmd-unit-tags grp)))
+    (define raw-tags (canonical-sorted-tags (append-map intent-cmd-unit-tags grp)))
+    (define tags
+      (if (and (harvest-gather-ability? ab-id)
+               (> frame 336) ; physics: >336f preserves opening split while preventing 6+-on-1 single-patch clumps
+               (> (length raw-tags) 5)) ; governor-param: cap single-resource gather click at <=4 workers when >=6 collide
+          (take raw-tags 4) ; governor-param: <=4 workers per single mineral/gas gather click
+          raw-tags))
     (when (pair? tags)
       (set! out
             (cons (cons prio

@@ -702,9 +702,16 @@
              (and (>= sec (max WE-TWO-BASE-TIMING-SEC (+ enemy-third-pro-sec 30.0))) ; pro-data: >= 30s past enemy pro 3rd-base timing
                   (or (>= bel-enemy-val-raw 900.0) ; pro-data: >= 900 believed combat value marks real 2-base timing
                       (>= p-timing-post 0.45)))))) ; pro-data: >= 0.45 OWM posterior on <=2-base timing/all-in
+  (define timing-home-breach?
+    (and under-attack?
+         (or (and (frame-perception? fp) (fp-enemy-near-th-26? fp))
+             (>= home-val-18 100.0)))) ; physics: >= 100 inner-18t combat value marks active home breach
   (define army-upg-density-surge?
     (and owm-present?
          (not cap-air-turtle-regime?)
+         (<= enemy-est-bases 3) ; pro-data: <= 3 enemy bases marks genuine 2-to-3-base timing window (4+b is macro)
+         (or (< frame 14784) ; pro-data: < 11:00 (14784f) timing ceiling prevents late-game W*=52 clamp
+             (and timing-home-breach? (< r-bases 4))) ; physics: active breach on <4 own bases extends <=3b timing hold
          (>= bel-enemy-val-raw WE-TIMING-SURGE-ARMY-VAL)
          (or (>= enemy-upg-adv 1)
              (>= enemy-upg-score 2) ; pro-data: >= +2 enemy combat upgrades marks midgame power spike
@@ -771,8 +778,10 @@
     (and cheese-meta
          (>= frame 4480) ; pro-data: >= 200.0s (4480f) transitions 1-base cheese-commit out of B*=1 when enemy Natural lives
          enemy-natural-alive?))
+  (define forced-p (and (bo-front-result? bo-front) (bo-front-result-forced-posture bo-front)))
   (define handoff-cap-expired?
     (or cheese-nat-pivot-due?
+        (eq? forced-p 'macro-expand)
         (and handoff
              (> (bo-handoff-spec-worker-cap-release-sec handoff) 0.0)
              (>= sec (bo-handoff-spec-worker-cap-release-sec handoff)))
@@ -782,7 +791,6 @@
   (define handoff-active?
     (or (not (bo-front-result? bo-front))
         (bo-front-result-handoff-active? bo-front)))
-  (define forced-p (and (bo-front-result? bo-front) (bo-front-result-forced-posture bo-front)))
   (define br-reason (and (bo-front-result? bo-front) (bo-front-result-branched-reason bo-front)))
   (define cheese-followup?
     (not (not (memq br-reason '(cheese-fallback-followup cheese-deflected-followup cheese-rush-defend)))))
@@ -1061,14 +1069,32 @@
          (if two-base-tech-army-deficit?
              (* WE-SAFETY-PARITY-FACTOR WE-ACTIVE-ARMY-WEIGHT bel-enemy-sup)
              0.0)))
+  (define enemy-nat-pro-sec
+    (/ (exact->inexact (pro-natural-frame enemy-race race)) SC2-FASTER-FPS))
+  (define hold-3rd-vs-1base?
+    (and owm-present?
+         (not cap-air-turtle-regime?)
+         (>= r-bases 2)
+         (<= enemy-est-bases 1) ; physics: <= 1 estimated enemy base
+         (or enemy-stopped-exp?
+             (>= sec (+ enemy-nat-pro-sec 30.0))) ; pro-data: >= 30s past enemy pro Natural timing without 2nd base
+         (not (and (>= ally-val-est (* 1.6 (max 600.0 bel-enemy-val-raw))) ; governor-param: >= 1.6x army value overmatch
+                   (>= (- (resource-ledger-avail-min ledger) larva-spend-headroom) 650))) ; governor-param: >= 650M safe bank
+         (not (and (not enemy-stopped-exp?)
+                   (>= ally-army-sup (max 28.0 (* 1.5 bel-enemy-sup))))))) ; pro-data: >= 28 supply & >= 1.5x parity vs unscouted 1-base
   (define hold-3rd-vs-2base-timing?
     (and (= t-bases 2)
          (<= enemy-est-bases 2)
          (or timing-hold-active? two-base-tech-army-deficit?)
          (< ally-army-sup (* 0.85 eff-b3-s-safe)))) ; governor-param: >= 0.85x parity unlocks 3rd base vs 2-base push
-  ;; Hold greedy 3rd base vs uncovered 2-base timing (and 4th+ base while uncovered unless mining out or >=1800M bank)
+  ;; Hold greedy 3rd base vs 1-base opponent or uncovered 2-base timing (and 4th+ base while uncovered)
   (define desired-bases-unclamped
     (cond
+      [(and hold-3rd-vs-1base?
+            (>= desired-bases-unclamped0 3)
+            (not mined-out-emergency-expand?)
+            (not patch-halving-due?))
+       (max 2 t-bases)]
       [(and hold-3rd-vs-2base-timing?
             (>= desired-bases-unclamped0 3)
             (not mined-out-emergency-expand?)
@@ -1083,9 +1109,10 @@
        (max 3 t-bases)]
       [else desired-bases-unclamped0]))
 
-  ;; Law D: Gate `B* >= 4` (unless mining patches depleting `< 1.5 * r_bases` or `avail_min >= 900`)
-  ;; on `fac_drain_sec >= 0.75 * (m_rate + g_rate)` AND backbone facility floor (`>= 2 * min(r_bases, 3)`).
-  (define-values (b4-fac-drain-sec b4-backbone-ok?)
+  ;; Law D: Enforce facility backbone starting at `B* >= 3` (`>= 3` combat facilities in P/T),
+  ;; and gate `B* >= 4` on `fac_drain_sec >= 0.75 * (m_rate + g_rate)` + `>= 6` facilities
+  ;; (requiring `>= 4` primary combat facilities even on the `avail_min >= 900` bank escape).
+  (define-values (b4-fac-drain-sec b3-backbone-ok? b4-backbone-ok? b4-min900-primary-ok?)
     (case race
       [(Terran)
        (define n-rax (count-equivalent-structures tot 'barracks))
@@ -1102,7 +1129,9 @@
                   (* 6.2 (exact->inexact n-fac))    ; physics: base Factory cycle burn
                   (* 6.8 (exact->inexact n-sp))     ; physics: base Starport cycle burn
                   (* 3.2 (exact->inexact n-addons))); physics: Reactor/TechLab extra throughput
-               (>= (+ n-rax n-fac n-sp) (* 2 (min (max 1 r-bases) 3))))] ; pro-data: >= 6 total combat facilities on 3 bases
+               (>= (+ n-rax n-fac n-sp) 3) ; pro-data: >= 3 combat facilities before 3rd Command Center
+               (>= (+ n-rax n-fac n-sp) (* 2 (min (max 1 r-bases) 3))) ; pro-data: >= 6 total combat facilities on 3 bases
+               (or (>= n-rax 4) (>= n-fac 3) (>= (+ n-rax n-fac n-sp) 6)))] ; pro-data: >= 4 primary Rax / >= 3 Fac before 900M 4th CC
       [(Protoss)
        (define n-gw   (count-equivalent-structures tot 'gateway))
        (define n-robo (count-equivalent-structures tot 'robotics-facility))
@@ -1110,19 +1139,29 @@
        (values (+ (* 5.8 (exact->inexact n-gw))     ; physics: ~5.8 M+G/sec per Gateway/WarpGate
                   (* 10.0 (exact->inexact n-robo))  ; physics: ~10.0 M+G/sec per Robotics Facility
                   (* 9.7 (exact->inexact n-sg)))    ; physics: ~9.7 M+G/sec per Stargate
-               (>= (+ n-gw n-robo n-sg) (* 2 (min (max 1 r-bases) 3))))] ; pro-data: >= 6 total combat facilities on 3 bases
+               (>= (+ n-gw n-robo n-sg) 3) ; pro-data: >= 3 combat facilities before 3rd Nexus
+               (>= (+ n-gw n-robo n-sg) (* 2 (min (max 1 r-bases) 3))) ; pro-data: >= 6 total combat facilities on 3 bases
+               (or (>= n-gw 4) (>= (+ n-gw n-robo n-sg) 6)))] ; pro-data: >= 4 primary Gateways before 900M 4th Nexus
       [else
        ;; Zerg Hatcheries ARE Larva production facilities; verify Spawning Pool + Queens before 4th+ Hatchery
        (define n-h (max 1 (count-equivalent-structures tot 'hatchery)))
        (define queens (count-equivalent-units (macro-step-input-unit-counts input) 'queen))
+       (define pool-ok? (> (count-equivalent-structures tot 'spawning-pool) 0))
        (values (+ (* 16.0 (exact->inexact n-h))     ; physics: natural Larva Roach/Hydra M+G spend capacity
                   (* 18.0 (exact->inexact (min n-h queens)))) ; physics: Queen-injected Larva M+G spend capacity
+               pool-ok?
                (and (>= n-h (min (max 1 r-bases) 3))
-                    (> (count-equivalent-structures rdy 'spawning-pool) 0)))]))
+                    (> (count-equivalent-structures rdy 'spawning-pool) 0))
+               pool-ok?)]))
   (define b4-patches-low?
     (or (and patch-halving-due?
              (or (eq? race 'Zerg) (>= sec 365.0) (>= workers 50))) ; pro-data: P/T 4th TH waits past 6m spike unless <1.5 patches/base
         (< tot-rem-min (* 1350.0 (exact->inexact (max 1 r-bases)))))) ; physics: < 1.5 * 900M patches per base
+  (define b3-unlocked?
+    (or b3-backbone-ok?
+        mined-out-emergency-expand?
+        b4-patches-low?
+        (>= (resource-ledger-avail-min ledger) WE-DUAL-EXPAND-BANK-MIN)))
   (define b4-drain-ok?
     (>= b4-fac-drain-sec
         (* 0.75 (+ (resource-ledger-m-rate-sec ledger)
@@ -1130,12 +1169,16 @@
   (define b4-unlocked?
     (or mined-out-emergency-expand?
         b4-patches-low?
-        (>= (resource-ledger-avail-min ledger) 900) ; physics: >= 900M high bank surge escape hatch
+        (>= (resource-ledger-avail-min ledger) WE-DUAL-EXPAND-BANK-MIN)
+        (and (>= (resource-ledger-avail-min ledger) 900) ; physics: >= 900M high bank surge escape hatch
+             b4-min900-primary-ok?)
         (and econ-lead-consolidating?
              threat-covered?
+             b3-backbone-ok?
              (>= r-bases 3)
              (>= workers 42)) ; pro-data: >= 42w with >= 6 net worker lead unlocks 4th base consolidation
         (and cap-air-turtle-regime?
+             b3-backbone-ok?
              (>= r-bases 3)
              (or (>= sec 345.0) ; pro-data: >= 5:45 proactive 4th+ base unlock vs passive capital-air turtle
                  (>= workers 42) ; pro-data: >= 42w 3-base mineral saturation unlocks anti-turtle 4th+ base
@@ -1146,9 +1189,12 @@
                  (>= sec 365.0) ; pro-data: >= 6:05 P/T 4th Nexus/CC after 6m 3-base standing-army spike
                  (>= workers 50))))) ; pro-data: >= 50w 3-base saturation unlocks P/T 4th base
   (define desired-bases-raw
-    (if (and (>= desired-bases-unclamped 4) (not b4-unlocked?))
-        (max 3 t-bases)
-        desired-bases-unclamped))
+    (cond
+      [(and (>= desired-bases-unclamped 3) (not b3-unlocked?))
+       (max 2 t-bases)]
+      [(and (>= desired-bases-unclamped 4) (not b4-unlocked?))
+       (max 3 t-bases)]
+      [else desired-bases-unclamped]))
   (define one-base-stabilized-nat-due?
     (and (= t-bases 1)
          (= pend-bases 0)
@@ -1203,7 +1249,9 @@
     (and (= t-bases 2)
          (= pend-bases 0)
          (not contested-inner-breach?)
+         (not hold-3rd-vs-1base?)
          (not hold-3rd-vs-2base-timing?)
+         b3-unlocked?
          (>= workers 42) ; pro-data: >= 42w saturated 2-base economy needs 3rd TownHall
          (>= (- (resource-ledger-avail-min ledger) larva-spend-headroom) 450) ; physics: >= 450M covers 400M Nexus/CC + worker buffer
          (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY))) ; sc2-constant: < 200 max supply
@@ -1228,6 +1276,7 @@
                           bank-surge-due?))
                  (and (not under-attack?)
                       (not timing-hold-active?)
+                      (not hold-3rd-vs-1base?)
                       (not hold-3rd-vs-2base-timing?)
                       (< owm-raider-val 450.0) ; physics: hold 3rd+ expand vs >= 450 raider pack until threat-covered?
                       (>= ally-army-sup (* 0.50 s-safe))) ; governor-param: peaceful map allows >= 0.50x s-safe expand
@@ -1712,9 +1761,63 @@
                  (and (eq? posture 'defend-rush)
                       (>= (resource-ledger-avail-min ledger) 150) ; physics: 150M exact Orbital/PF morph cost
                       (>= ally-army-sup 16.0)))) ; pro-data: >= 16 standing army supply unlocks midgame CC #2-#4 morph
+    (define anch-cc (macro-step-input-anchors-xy input))
+    (define main-p-cc
+      (or (and (hash? anch-cc)
+               (let ([mp (or (hash-ref anch-cc 'main #f) (hash-ref anch-cc 'base #f))])
+                 (and (pair? mp) (real? (car mp)) (real? (cdr mp))
+                      (cons (exact->inexact (car mp)) (exact->inexact (cdr mp))))))
+          (and (frame-perception? fp)
+               (for/first ([th (in-list (frame-perception-ally-ths fp))]
+                           #:when (and (hash? th)
+                                       (memq (or (hash-ref th 'type #f) (hash-ref th 'unit-type #f))
+                                             '(orbital-command planetary-fortress))
+                                       (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))))
+                 (cons (exact->inexact (hash-ref th 'x)) (exact->inexact (hash-ref th 'y)))))))
+    (define main-already-morphed?
+      (and main-p-cc
+           (frame-perception? fp)
+           (for/or ([th (in-list (frame-perception-ally-ths fp))])
+             (and (hash? th)
+                  (memq (or (hash-ref th 'type #f) (hash-ref th 'unit-type #f))
+                        '(orbital-command planetary-fortress))
+                  (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))
+                  (<= (+ (sqr (- (exact->inexact (hash-ref th 'x)) (car main-p-cc)))
+                         (sqr (- (exact->inexact (hash-ref th 'y)) (cdr main-p-cc))))
+                      256.0))))) ; physics: <= 16.0t^2 main-base TownHall footprint
+    (define bare-ccs
+      (if (frame-perception? fp)
+          (filter-map
+           (lambda (th)
+             (and (hash? th)
+                  (eq? (or (hash-ref th 'type #f) (hash-ref th 'unit-type #f)) 'command-center)
+                  (not (eq? (hash-ref th 'flying? #f) #t))
+                  (>= (exact->inexact (hash-ref th 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)
+                  (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))
+                  (cons (exact->inexact (hash-ref th 'x)) (exact->inexact (hash-ref th 'y)))))
+           (frame-perception-ally-ths fp))
+          '()))
+    (define non-main-safe-bare-ccs
+      (if (and main-p-cc main-already-morphed?)
+          (filter (lambda (p)
+                    (> (+ (sqr (- (car p) (car main-p-cc)))
+                          (sqr (- (cdr p) (cdr main-p-cc))))
+                       256.0)) ; physics: > 16.0t^2 excludes in-main-safe macro Command Centers from PF morph
+                  bare-ccs)
+          bare-ccs))
+    (define outer-bare-cc-gt42t?
+      (and main-p-cc
+           (for/or ([p (in-list non-main-safe-bare-ccs)])
+             (> (+ (sqr (- (car p) (car main-p-cc)))
+                   (sqr (- (cdr p) (cdr main-p-cc))))
+                1764.0)))) ; physics: > 42.0t^2 (1764.0) exposed outer Command Center requires Planetary Fortress
+    (define pf-eligible-now?
+      (and (> (count-equivalent-structures rdy 'engineering-bay) 0)
+           (or (null? bare-ccs) (pair? non-main-safe-bare-ccs))
+           (or (>= r-bases (add1 WE-ORBITAL-MAX-BASES))
+               outer-bare-cc-gt42t?)))
     (define morph-sym
-      (if (and (>= r-bases (add1 WE-ORBITAL-MAX-BASES))
-               (> (count-equivalent-structures rdy 'engineering-bay) 0))
+      (if pf-eligible-now?
           'planetary-fortress
           (and (> (count-equivalent-structures rdy 'barracks) 0)
                'orbital-command)))
@@ -1722,34 +1825,16 @@
       (define mnode (lookup-sc2-tech-node morph-sym))
       (define pf-hint-xy
         (and (eq? morph-sym 'planetary-fortress)
-             (let* ([anch (macro-step-input-anchors-xy input)]
-                    [main-p (and (hash? anch)
-                                 (let ([mp (or (hash-ref anch 'main #f) (hash-ref anch 'base #f))])
-                                   (and (pair? mp) (real? (car mp)) (real? (cdr mp))
-                                        (cons (exact->inexact (car mp)) (exact->inexact (cdr mp))))))]
-                    [bare-ccs
-                     (if (frame-perception? fp)
-                         (filter-map
-                          (lambda (th)
-                            (and (hash? th)
-                                 (eq? (or (hash-ref th 'type #f) (hash-ref th 'unit-type #f)) 'command-center)
-                                 (not (eq? (hash-ref th 'flying? #f) #t))
-                                 (>= (exact->inexact (hash-ref th 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)
-                                 (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))
-                                 (cons (exact->inexact (hash-ref th 'x)) (exact->inexact (hash-ref th 'y)))))
-                          (frame-perception-ally-ths fp))
-                         '())])
-               (cond
-                 [(and (pair? bare-ccs) main-p)
-                  (car (sort bare-ccs >
-                             #:key (lambda (p)
-                                     (define dx (- (car p) (car main-p)))
-                                     (define dy (- (cdr p) (cdr main-p)))
-                                     (+ (* dx dx) (* dy dy)))))]
-                 [(pair? bare-ccs) (last bare-ccs)]
-                 [(hash? anch)
-                  (or (hash-ref anch 'fourth #f) (hash-ref anch 'third #f))]
-                 [else #f]))))
+             (cond
+               [(and (pair? non-main-safe-bare-ccs) main-p-cc)
+                (car (sort non-main-safe-bare-ccs >
+                           #:key (lambda (p)
+                                   (+ (sqr (- (car p) (car main-p-cc)))
+                                      (sqr (- (cdr p) (cdr main-p-cc)))))))]
+               [(pair? non-main-safe-bare-ccs) (last non-main-safe-bare-ccs)]
+               [(hash? anch-cc)
+                (or (hash-ref anch-cc 'fourth #f) (hash-ref anch-cc 'third #f))]
+               [else #f])))
       (define mreq
         (ledger-request morph-sym
                         'worker-expand
@@ -1937,16 +2022,47 @@
            (>= (resource-ledger-avail-min ledger) 350) ; physics: >= 350M covers defenders + Bunker + OC
            (and (eq? posture 'defend-rush)
                 (>= ally-sup 16.0)))) ; pro-data: >= 16 standing army supply unlocks midgame CC #2-#4 morph
+     (define outer-bare-cc-w?
+       (and (eq? race 'Terran)
+            (> open-bare 0)
+            (frame-perception? fp)
+            (let* ([anch-w (macro-step-input-anchors-xy input)]
+                   [main-pw
+                    (or (and (hash? anch-w)
+                             (let ([mp (or (hash-ref anch-w 'main #f) (hash-ref anch-w 'base #f))])
+                               (and (pair? mp) (real? (car mp)) (real? (cdr mp))
+                                    (cons (exact->inexact (car mp)) (exact->inexact (cdr mp))))))
+                        (for/first ([th (in-list (frame-perception-ally-ths fp))]
+                                    #:when (and (hash? th)
+                                                (memq (or (hash-ref th 'type #f) (hash-ref th 'unit-type #f))
+                                                      '(orbital-command planetary-fortress))
+                                                (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))))
+                          (cons (exact->inexact (hash-ref th 'x)) (exact->inexact (hash-ref th 'y)))))])
+              (and main-pw
+                   (for/or ([th (in-list (frame-perception-ally-ths fp))])
+                     (and (hash? th)
+                          (eq? (or (hash-ref th 'type #f) (hash-ref th 'unit-type #f)) 'command-center)
+                          (not (eq? (hash-ref th 'flying? #f) #t))
+                          (>= (exact->inexact (hash-ref th 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)
+                          (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))
+                          (> (+ (sqr (- (exact->inexact (hash-ref th 'x)) (car main-pw)))
+                                (sqr (- (exact->inexact (hash-ref th 'y)) (cdr main-pw))))
+                             1764.0))))))) ; physics: > 42.0t^2 outer bare CC morphed into Planetary Fortress
+     (define pf-due-on-bare?
+       (and (> (count-equivalent-structures rdy 'engineering-bay) 0)
+            (or (> r-bases WE-ORBITAL-MAX-BASES)
+                outer-bare-cc-w?)))
      (define hold-bare-oc-slot?
        (and preserve-bare-for-oc?
             (eq? race 'Terran)
             (> open-bare 0)
             bare-morph-posture-ok?
             (> (count-equivalent-structures rdy 'barracks) 0)
-            (or (<= r-bases WE-ORBITAL-MAX-BASES)
-                (and (> (count-equivalent-structures rdy 'engineering-bay) 0)
-                     (>= (resource-ledger-avail-gas ledger) 150))) ; physics: 150G ready for 4th+ base PF morph
-            (>= (resource-ledger-avail-min ledger) 150))) ; physics: 150M exact bare Command Center morph cost
+            (if pf-due-on-bare?
+                (and (>= (resource-ledger-avail-min ledger) 135) ; governor-param: >= 135M approaching 150M PF morph
+                     (>= (resource-ledger-avail-gas ledger) 130)) ; governor-param: >= 130G approaching 150G PF morph
+                (and (<= r-bases WE-ORBITAL-MAX-BASES)
+                     (>= (resource-ledger-avail-min ledger) 150))))) ; physics: 150M exact Orbital Command morph cost
      (define open-cnt
        (if hold-bare-oc-slot?
            (min (max 0 (- open-cnt0 open-bare))

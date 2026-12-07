@@ -210,11 +210,25 @@
   (define units-in (macro-step-input-unit-counts input))
   (define owm-in (macro-step-input-owm input))
   (define fp-in (macro-step-input-perception input))
+  (define sig-addon (if (owm-control-signals? owm-in) owm-in (owm-build-control-signals owm-in)))
   (define sum-in
     (cond
       [(opponent-world-summary? owm-in) owm-in]
       [(opponent-world-model? owm-in) (opponent-world-model-last-summary owm-in)]
       [else #f]))
+  (define bldgs-in (if sum-in (opponent-world-summary-known-bldg-counts sum-in) (hasheq)))
+  (define entropy-in (owm-tech-posterior-entropy owm-in))
+  (define hidden-gas-in?
+    (or (owm-control-signals-hidden-gas-tech-risk? sig-addon)
+        (and sum-in (opponent-world-summary-hidden-gas-tech-risk? sum-in))
+        (owm-enemy-1base-double-gas? owm-in)))
+  (define cloak-bldg-in?
+    (> (+ (ht-int bldgs-in 'dark-shrine 0)
+          (ht-int bldgs-in 'ghost-academy 0)
+          (ht-int bldgs-in 'lurker-den 0)
+          (ht-int bldgs-in 'lurker-den-mp 0)
+          (ht-int bldgs-in 'starport-techlab 0))
+       0))
   (define en-units-in
     (if sum-in (opponent-world-summary-known-unit-counts sum-in) (hasheq)))
   (define (en-cnt-in sym)
@@ -324,10 +338,36 @@
            (= n-rdy 1)
            (= (+ have-tl have-rx) 0)
            zero-aa-vs-inbound-cap?)) ; physics: train Viking #1 immediately on bare Starport #1 before 36s Reactor lock vs inbound BC/Carrier
+    (define active-cloak-u-in?
+      (> (+ (en-cnt-in 'dark-templar)
+            (en-cnt-in 'banshee)
+            (en-cnt-in 'ghost)
+            (en-cnt-in 'lurker)
+            (en-cnt-in 'lurker-burrowed)
+            (en-cnt-in 'widow-mine)
+            (en-cnt-in 'widow-mine-burrowed))
+         0))
+    (define sp1-cloak-risk
+      (max (if active-cloak-u-in? 0.95 0.0)
+           (if cloak-bldg-in? 0.80 0.0)
+           (if (and hidden-gas-in? (>= entropy-in 1.15)) 0.55 0.0)
+           (min 0.55 (* 0.22 entropy-in)))) ; governor-param: matches cloak posterior in counter-comp-solver
+    (define sp1-block-reactor?
+      (and (eq? fac 'starport)
+           (or (not handoff-active?) ; physics: protect pre-handoff Starport #1 from Reactor lock
+               (and (< (+ (count-equivalent-structures tot 'starport)
+                          (for/sum ([r (in-list committed-reqs)] #:when (eq? (ledger-request-id r) 'starport))
+                            (ledger-request-count r)))
+                       2) ; physics: < 2 Starports must keep TechLab option open when 0 Ravens under cloak risk
+                    (= (count-equivalent-units units-in 'raven) 0)
+                    (or (>= sp1-cloak-risk 0.40) ; governor-param: >= 0.40 cloak risk reserves Starport #1 for Raven TechLab
+                        (owm-control-signals-requires-detection? sig-addon)
+                        (and sum-in (opponent-world-summary-requires-detection? sum-in)))))))
     (define starport1-prefer-reactor?
       (and (eq? fac 'starport)
            (= n-rdy 1)
            (not bc-inbound-hold-sp1-addon?)
+           (not sp1-block-reactor?)
            (> (+ (ht-fl comp-mix 'medivac 0.0)
                  (ht-fl comp-mix 'viking-fighter 0.0)
                  (ht-fl comp-mix 'viking 0.0))
@@ -431,7 +471,7 @@
       (define want-sym
         (cond
           [(< have-tl target-tl) tl-sym]
-          [(< have-rx target-rx) rx-sym]
+          [(and (< have-rx target-rx) (not sp1-block-reactor?)) rx-sym]
           [else #f]))
       (when want-sym
         (define is-techlab?
@@ -597,6 +637,65 @@
                         'rush-defense-2nd-prod))
       (ledger-try-commit! ledger preq)))
 
+  ;; 1b. Proactive Front-Choke Static Anchor (`ShieldBattery` / `Bunker`) vs 1-Base All-In:
+  ;; When holding >= 2 bases past 210s against an opponent still on <= 1 estimated base,
+  ;; anchor the natural/wall choke with 1..2 Batteries/Bunkers before 1-base floods enter 34t!
+  (define enemy-est-bases-inf
+    (if owm
+        (max 1
+             (owm-estimated-enemy-bases owm)
+             (owm-control-signals-estimated-bases sig)
+             (if sum (opponent-world-summary-confirmed-bases sum) 1))
+        2)) ; governor-param: default 2-base assumption when OWM is absent
+  (define proactive-1base-allin-inf?
+    (and owm
+         (memq race '(Protoss Terran))
+         (not (eq? posture 'defend-worker-rush))
+         (>= r-bases 2)
+         (<= enemy-est-bases-inf 1) ; pro-data: <= 1 enemy base while we hold >= 2 bases
+         (>= sec 210.0))) ; pro-data: >= 210s (3:30) past standard natural window confirms 1-base pressure
+  (when proactive-1base-allin-inf?
+    (define static-sym-inf (race-static-ground-sym race))
+    (define same-step-static-inf
+      (+ (for/sum ([r (in-list (ledger-committed-requests ledger))]
+                   #:when (eq? (ledger-request-id r) static-sym-inf))
+           (ledger-request-count r))
+         (for/sum ([rv (in-list (resource-ledger-reservations ledger))]
+                   #:when (eq? (ledger-request-id (ledger-reservation-req rv)) static-sym-inf))
+           (ledger-request-count (ledger-reservation-req rv)))))
+    (define have-static-inf (+ (count-equivalent-structures tot static-sym-inf) same-step-static-inf))
+    (define target-static-inf
+      (if (or (>= sec 270.0) ; pro-data: >= 4:30 1-base all-in adds 2nd front Battery/Bunker
+              (>= believed-enemy-prod 3) ; pro-data: >= 3 1-base enemy facilities warrants 2 anchors
+              (eq? posture 'defend-rush)
+              (owm-control-signals-stopped-expanding? sig)
+              (and sum (opponent-world-summary-stopped-expanding? sum)))
+          2
+          1))
+    (define hold-min-for-core-robo-tl-inf?
+      (or (and (> (ledger-open-slot-count ledger 'robotics-facility) 0)
+               (>= (resource-ledger-avail-gas ledger) 100) ; physics: >= 100G ready for Immortal on open Robo
+               (< (resource-ledger-avail-min ledger) 375)) ; physics: 275M Immortal + 100M Battery floor
+          (and (> (ledger-open-slot-count ledger 'factory-techlab) 0)
+               (>= (resource-ledger-avail-gas ledger) 125) ; physics: >= 125G ready for Siege Tank
+               (< (resource-ledger-avail-min ledger) 250)))) ; physics: 150M Siege Tank + 100M Bunker floor
+    (when (and (< have-static-inf target-static-inf)
+               (not hold-min-for-core-robo-tl-inf?)
+               (>= (resource-ledger-avail-min ledger) (if (= have-static-inf 0) 100 200)) ; physics: 100M 1st anchor, 200M 2nd anchor buffer
+               (tech-prereqs-ready? static-sym-inf rdy units r-upgs))
+      (define snode-inf (lookup-sc2-tech-node static-sym-inf))
+      (define anchors-inf (macro-step-input-anchors-xy input))
+      (define wall-xy-inf
+        (and (hash? anchors-inf)
+             (or (hash-ref anchors-inf 'wall #f) (hash-ref anchors-inf 'natural #f))))
+      (when snode-inf
+        (ledger-try-commit!
+         ledger
+         (ledger-request static-sym-inf 'infra
+                         (if (eq? posture 'defend-rush) 'T0-survival 'T1-core)
+                         'build (sc2-tech-node-min-cost snode-inf) 0 0 'worker 0.0 1
+                         wall-xy-inf 'proactive-1base-choke-anchor)))))
+
   ;; 2. Zerg Queen Scaling on `'townhall-any` (`Q* <= 9` under AA/creep demand)
   (when (and (eq? race 'Zerg)
              (> (count-equivalent-structures rdy 'spawning-pool) 0)
@@ -669,11 +768,24 @@
                (>= (ledger-open-slot-count ledger 'larva) 8) ; physics: >= 8 open Larvae waiting for minerals
                (< (resource-ledger-avail-min ledger)
                   (* 75 (ledger-open-slot-count ledger 'larva)))))) ; physics: 75M/Larva Roach-equivalent morph budget first
+    (define queen-hive-siege-reserve?
+      (and (> (count-equivalent-structures rdy 'hive) 0)
+           (or (> (count-equivalent-structures tot 'greater-spire) 0)
+               (enemy-capital-or-heavy-air-input? input)
+               (>= (owm-control-signals-enemy-siege-or-turtle-count sig) 2) ; pro-data: >= 2 siege/turtle structures
+               (and sum (>= (opponent-world-summary-enemy-siege-or-turtle-count sum) 2)))
+           (or (< (count-equivalent-units units 'viper) 2) ; physics: < 2 Vipers needs 3-supply Viper headroom
+               (< (count-equivalent-units units 'brood-lord) 4)))) ; physics: < 4 Brood Lords needs +2-supply morph headroom
+    (define queen-sup-reserve
+      (cond
+        [queen-hive-siege-reserve? 10] ; physics: 190/200 ground cap reserves 10 supply for Vipers & BroodLord morphs
+        [reserve-air-hunter-supply? 8] ; sc2-constant: 192/200 ground cap reserves 8 supply for air hunters
+        [else 0]))
     (define queen-ground-cap-rem
-      (if (not reserve-air-hunter-supply?)
+      (if (<= queen-sup-reserve 0)
           (resource-ledger-avail-supply ledger)
           (max 0
-               (- (- SC2-MAX-SUPPLY 8) ; sc2-constant: 192/200 ground cap reserves 8 supply for air hunters
+               (- (- SC2-MAX-SUPPLY queen-sup-reserve)
                   (+ (inexact->exact (ceiling (macro-step-input-supply-used input)))
                      (for/sum ([rq (in-list (ledger-committed-requests ledger))])
                        (ledger-request-supply-cost rq)))))))

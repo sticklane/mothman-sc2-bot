@@ -1932,6 +1932,7 @@
                     #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 5 'barracks 3
                                           'barracks-techlab 1 'barracks-reactor 2
                                           'factory 1 'factory-techlab 1 'refinery 2)
+                    #:owm (mk-owm-summary #:frame 6500 #:enemy-race 'Protoss #:confirmed-bases 2)
                     #:units (hasheq 'scv 30 'marine 12 'marauder 3 'siege-tank 1))))
   (check-true (orders-have-sym? (macro-step-output-orders out-t) 'scv)
               "w25-a1: Terran at 340M trains SCVs at T1-core while saving for 400M 3rd Command Center")
@@ -1951,6 +1952,7 @@
                     #:ready-bldgs (hasheq 'nexus 2 'pylon 5 'gateway 3 'warp-gate 3
                                           'cybernetics-core 1 'robotics-facility 1 'assimilator 2)
                     #:researched-upgrades '(warp-gate-research)
+                    #:owm (mk-owm-summary #:frame 6500 #:enemy-race 'Terran #:confirmed-bases 2)
                     #:units (hasheq 'probe 30 'stalker 8 'immortal 1))))
   (check-true (orders-have-sym? (macro-step-output-orders out-p) 'probe)
               "w25-a4: Protoss at 320M trains Probes at T1-core while saving for 400M 3rd Nexus")
@@ -5752,6 +5754,167 @@
                    (not (orders-have-sym? ords-pvt-t3 'cybernetics-core))
                    (not (orders-have-sym? ords-pvt-t3 'forge)))
               "w37-d1: Protoss on 2 WarpGates/3b gates 1st-T3, blocks 0-fleet Air upgrades, and deduplicates unpowered/in-prog CyberCore & Forges"))
+
+;; =============================================================================
+;; 19. Wave 38 Regressions: TvP Ghost EMP & Bio Retention, Zerg Hive Viper +
+;;     BroodLord Siege-Breaker / Single-T3 / 190-Cap, Cloak Reactor-Lock, & 1b Anchor
+;; =============================================================================
+(let ()
+  ;; (w38-a) TvP 5-Rax + 1-Fac Bio retains Marine/Marauder + Ghost (>= 0.14) vs Chargelot/Archon/HT & unlocks GhostAcademy at 48w
+  (define tvp-pb-w38 (lookup-playbook-by-id 'TvP-REAPER-FE-3RAX-STIM))
+  (define tvp-tc-w38 (bo-handoff-spec-tech-chain (bo-playbook-handoff tvp-pb-w38)))
+  (check-true (and (pair? (memq 'ghost-academy tvp-tc-w38))
+                   (pair? (memq 'armory (memq 'ghost-academy tvp-tc-w38))))
+              "w38-a1: TvP-REAPER-FE-3RAX-STIM promotes ghost-academy ahead of armory in #:tech-chain")
+  (define tvp-rdy-w38
+    (hasheq 'command-center 3 'orbital-command 3 'barracks 5 'barracks-techlab 2 'barracks-reactor 3
+            'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1 'engineering-bay 2 'armory 1))
+  (define tvp-edist-w38 (hasheq 'zealot 24.0 'archon 4.0 'high-templar 3.0 'immortal 3.0))
+  (define tvp-prior-w38
+    (hasheq 'marine 0.40 'marauder 0.25 'medivac 0.15 'siege-tank 0.10 'viking-fighter 0.05 'ghost 0.05))
+  (define tvp-inp-w38
+    (mk-step-input #:frame 10560 #:race 'Terran #:enemy-race 'Protoss #:minerals 400 #:gas 250
+                   #:supply-used 130 #:supply-cap 166 #:mineral-harvesters 36 #:gas-harvesters 12
+                   #:ready-bldgs tvp-rdy-w38
+                   #:units (hasheq 'scv 48 'marine 20 'marauder 10 'medivac 4 'siege-tank 3)
+                   #:researched-upgrades '(stimpack combat-shield concussive-shells terran-infantry-weapons-1 terran-infantry-armor-1)
+                   #:owm (mk-owm-summary #:frame 10560 #:enemy-race 'Protoss #:confirmed-bases 3
+                                         #:believed-army-sup 86 #:believed-army-val 5650
+                                         #:known-units (hasheq 'zealot 24 'archon 4 'high-templar 3 'immortal 3))))
+  (define tvp-sc-w38 (score-candidate-combat-units tvp-inp-w38 tvp-edist-w38 #:m-rate-sec 22.0 #:g-rate-sec 7.5))
+  (define tvp-mix-w38 (compute-target-comp-mix 'Terran tvp-sc-w38 tvp-edist-w38 tvp-prior-w38))
+  (check-true (and (>= (hash-ref tvp-mix-w38 'ghost 0.0) 0.14)
+                   (>= (+ (hash-ref tvp-mix-w38 'marine 0.0) (hash-ref tvp-mix-w38 'marauder 0.0)) 0.40)
+                   (= (hash-ref tvp-mix-w38 'hellbat 0.0) 0.0)
+                   (= (hash-ref tvp-mix-w38 'hellion 0.0) 0.0)
+                   (= (hash-ref tvp-mix-w38 'thor 0.0) 0.0))
+              "w38-a2: TvP 5-Rax Bio achieves ghost >= 0.14 and retains Bio backbone without un-upgraded 1-Fac Mech eviction")
+  (define st-tvp-ga (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-tvp-ga #t)
+  (define out-tvp-ga (step-macro-engine! st-tvp-ga (struct-copy macro-step-input tvp-inp-w38 [override-playbook tvp-pb-w38])))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-tvp-ga) 'ghost-academy)
+                  (reservations-have-sym? (macro-step-output-reservations out-tvp-ga) 'ghost-academy))
+              "w38-a3: TvP on 3 bases at 48 SCVs auto-unlocks GhostAcademy against Chargelot/Archon/HT"))
+
+(let ()
+  ;; (w38-b) Zerg Hive Viper + BroodLord + Corruptor vs 20 Tanks & Immortal/Archon/HT, Single-T3 Focus, Morph Staging, & 190/200 Cap
+  (define z-rdy-hive
+    (hasheq 'hatchery 4 'hive 1 'spawning-pool 1 'baneling-nest 1 'roach-warren 1 'hydralisk-den 1
+            'lurker-den 1 'infestation-pit 1 'spire 1 'greater-spire 1 'evolution-chamber 2 'extractor 8))
+  (define z-upgs '(metabolic-boost centrifugical-hooks centrifical-hooks glial-reconstitution tunneling-claws
+                   grooved-spines muscular-augments seismic-spines adaptive-talons burrow pneumatized-carapace
+                   zerg-melee-weapons-1 zerg-melee-weapons-2 zerg-melee-weapons-3
+                   zerg-missile-weapons-1 zerg-missile-weapons-2 zerg-missile-weapons-3
+                   zerg-ground-armor-1 zerg-ground-armor-2 zerg-ground-armor-3
+                   zerg-flyer-weapons-1 zerg-flyer-weapons-2 zerg-flyer-weapons-3
+                   zerg-flyer-armor-1 zerg-flyer-armor-2 zerg-flyer-armor-3))
+  (define ed-20t (hasheq 'siege-tank-sieged 20.0 'thor 3.0 'viking-fighter 4.0))
+  (define ed-iah (hasheq 'immortal 8.0 'archon 7.0 'high-templar 17.0 'stalker 30.0 'disruptor 3.0))
+  (define z-prior (hasheq 'hydralisk 0.45 'lurker 0.25 'zergling 0.20 'viper 0.10))
+  (define z-inp-20t
+    (mk-step-input #:frame 14000 #:race 'Zerg #:enemy-race 'Terran #:minerals 400 #:gas 250
+                   #:supply-used 130 #:supply-cap 200 #:mineral-harvesters 38 #:gas-harvesters 14
+                   #:ready-bldgs z-rdy-hive #:units (hasheq 'drone 52 'queen 5 'roach 10 'hydralisk 10 'lurker 6)
+                   #:researched-upgrades z-upgs))
+  (define z-mix-20t (compute-target-comp-mix 'Zerg (score-candidate-combat-units z-inp-20t ed-20t #:m-rate-sec 22.0 #:g-rate-sec 7.5) ed-20t z-prior))
+  (define z-inp-iah (struct-copy macro-step-input z-inp-20t [enemy-race 'Protoss]))
+  (define z-mix-iah (compute-target-comp-mix 'Zerg (score-candidate-combat-units z-inp-iah ed-iah #:m-rate-sec 22.0 #:g-rate-sec 7.5) ed-iah z-prior))
+  (check-true (and (> (hash-ref z-mix-20t 'viper 0.0) 0.0)
+                   (>= (hash-ref z-mix-20t 'brood-lord 0.0) 0.16)
+                   (> (hash-ref z-mix-20t 'corruptor 0.0) 0.0)
+                   (> (hash-ref z-mix-iah 'viper 0.0) 0.0)
+                   (>= (hash-ref z-mix-iah 'brood-lord 0.0) 0.16)
+                   (> (hash-ref z-mix-iah 'corruptor 0.0) 0.0))
+              "w38-b1: Zerg Hive achieves viper > 0, brood-lord >= 0.16, and corruptor > 0 vs 20 Tanks & Immortal/Archon/HT")
+
+  ;; Single-T3 Focus at 52w (< 700G): does NOT start UltraliskCavern when GreaterSpire is morphing/ready with 0 BroodLords
+  (define st-t3-focus (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-t3-focus #t)
+  (define out-t3-focus
+    (step-macro-engine! st-t3-focus
+     (mk-step-input #:frame 14000 #:race 'Zerg #:enemy-race 'Protoss #:minerals 500 #:gas 420
+                    #:supply-used 128 #:supply-cap 180 #:larva-count 4 #:mineral-harvesters 38 #:gas-harvesters 14
+                    #:ready-bldgs (hasheq 'hatchery 4 'hive 1 'spawning-pool 1 'baneling-nest 1 'roach-warren 1 'hydralisk-den 1
+                                          'lurker-den 1 'infestation-pit 1 'evolution-chamber 2 'extractor 8)
+                    #:total-bldgs (hasheq 'hatchery 4 'hive 1 'spawning-pool 1 'baneling-nest 1 'roach-warren 1 'hydralisk-den 1
+                                          'lurker-den 1 'infestation-pit 1 'greater-spire 1 'evolution-chamber 2 'extractor 8)
+                    #:in-progress-etas-sec (hasheq 'greater-spire 32.0)
+                    #:units (hasheq 'drone 52 'queen 5 'roach 10 'hydralisk 8 'lurker 5 'corruptor 0)
+                    #:researched-upgrades z-upgs
+                    #:owm (mk-owm-summary #:frame 14000 #:enemy-race 'Protoss #:confirmed-bases 4
+                                          #:believed-army-sup 96 #:believed-army-val 7800
+                                          #:known-units (hasheq 'immortal 6 'archon 5 'high-templar 8 'stalker 18)))))
+  (define ords-t3f (macro-step-output-orders out-t3-focus))
+  (define resv-t3f (macro-step-output-reservations out-t3-focus))
+  (check-true (and (not (orders-have-sym? ords-t3f 'ultralisk-cavern))
+                   (not (reservations-have-sym? resv-t3f 'ultralisk-cavern))
+                   (not (orders-have-sym? ords-t3f 'brood-lord))
+                   (orders-have-sym? ords-t3f 'corruptor))
+              "w38-b2: Single-T3 Focus blocks dual UltraliskCavern at <700G and stages Corruptors during >=0.35 GreaterSpire morph")
+  (define owm-20t (mk-owm-summary #:frame 14000 #:enemy-race 'Terran #:confirmed-bases 4
+                                  #:known-units (hasheq 'siege-tank-sieged 20 'thor 3)))
+  (define st-gs-resv (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-gs-resv #t)
+  (define out-gs-resv
+    (step-macro-engine! st-gs-resv
+     (mk-step-input #:frame 14000 #:race 'Zerg #:enemy-race 'Terran #:minerals 200 #:gas 60
+                    #:supply-used 144 #:supply-cap 200 #:larva-count 3 #:mineral-harvesters 50 #:gas-harvesters 16
+                    #:ready-bldgs z-rdy-hive #:units (hasheq 'drone 66 'queen 5 'roach 10 'hydralisk 10 'lurker 6)
+                    #:researched-upgrades z-upgs #:owm owm-20t)))
+  (define st-190cap (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-190cap #t)
+  (define out-190cap
+    (step-macro-engine! st-190cap
+     (mk-step-input #:frame 14000 #:race 'Zerg #:enemy-race 'Terran #:minerals 500 #:gas 400
+                    #:supply-used 192 #:supply-cap 200 #:larva-count 4 #:mineral-harvesters 50 #:gas-harvesters 16
+                    #:ready-bldgs z-rdy-hive
+                    #:units (hasheq 'drone 66 'queen 6 'roach 25 'hydralisk 15 'lurker 10 'corruptor 2 'brood-lord 1)
+                    #:researched-upgrades z-upgs #:owm owm-20t)))
+  (define ords-190 (macro-step-output-orders out-190cap))
+  (check-true (and (for/or ([r (in-list (macro-step-output-reservations out-gs-resv))])
+                     (and (eq? (ledger-request-id (ledger-reservation-req r)) 'corruptor)
+                          (eq? (ledger-request-tier (ledger-reservation-req r)) 'T1-core)))
+                   (not (orders-have-sym? ords-190 'roach))
+                   (not (orders-have-sym? ords-190 'hydralisk))
+                   (not (orders-have-sym? ords-190 'zergling))
+                   (or (orders-have-sym? ords-190 'viper) (orders-have-sym? ords-190 'brood-lord) (orders-have-sym? ords-190 'corruptor)))
+              "w38-b3: Ready GreaterSpire with <4 BLs reserves Corruptor at T1-core, and 190/200 cap reserves supply for Viper/BroodLord"))
+
+(let ()
+  ;; (w38-c) Pre-handoff blocks starport-reactor, 34w cloak-risk Reactor-Lock adds 2nd Starport, & >=210s 2b vs 1b builds choke anchor
+  (define tvp-pb (lookup-playbook-by-id 'TvP-REAPER-FE-3RAX-STIM))
+  (define out-pre-ho
+    (step-macro-engine! (make-macro-engine-state)
+     (mk-step-input #:frame 5200 #:race 'Terran #:enemy-race 'Protoss #:minerals 350 #:gas 200
+                    #:supply-used 52 #:supply-cap 78 #:mineral-harvesters 28 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 5 'refinery 2 'barracks 2 'factory 1 'starport 1)
+                    #:units (hasheq 'scv 34 'marine 10) #:override-playbook tvp-pb)))
+  (define st-cloak-rl (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-cloak-rl #t)
+  (define out-cloak-rl
+    (step-macro-engine! st-cloak-rl
+     (mk-step-input #:frame 7200 #:race 'Terran #:enemy-race 'Terran #:minerals 380 #:gas 220
+                    #:supply-used 68 #:supply-cap 94 #:mineral-harvesters 28 #:gas-harvesters 8
+                    #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 7 'refinery 3 'barracks 3 'barracks-reactor 2
+                                          'barracks-techlab 1 'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1)
+                    #:units (hasheq 'scv 36 'marine 14 'siege-tank 2)
+                    #:owm (mk-owm-summary #:frame 7200 #:enemy-race 'Terran #:confirmed-bases 2 #:req-det? #t
+                                          #:known-units (hasheq 'banshee 2 'marine 8)))))
+  (define st-1b-anc (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-1b-anc #t)
+  (define out-1b-anc
+    (step-macro-engine! st-1b-anc
+     (mk-step-input #:frame 6400 #:race 'Protoss #:enemy-race 'Terran #:minerals 260 #:gas 100
+                    #:supply-used 50 #:supply-cap 70 #:mineral-harvesters 28 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'nexus 2 'pylon 5 'assimilator 2 'cybernetics-core 1 'warp-gate 3)
+                    #:units (hasheq 'probe 34 'stalker 6 'sentry 1) #:researched-upgrades '(warp-gate-research)
+                    #:owm (mk-owm-summary #:frame 6400 #:enemy-race 'Terran #:confirmed-bases 1 #:happy-bases 1 #:believed-army-sup 20))))
+  (check-true (and (not (orders-have-sym? (macro-step-output-orders out-pre-ho) 'starport-reactor))
+                   (not (reservations-have-sym? (macro-step-output-reservations out-pre-ho) 'starport-reactor))
+                   (or (orders-have-sym? (macro-step-output-orders out-cloak-rl) 'starport)
+                       (reservations-have-sym? (macro-step-output-reservations out-cloak-rl) 'starport))
+                   (orders-have-sym? (macro-step-output-orders out-1b-anc) 'shield-battery))
+              "w38-c1..c3: Pre-handoff blocks starport-reactor, 36w cloak-risk Reactor-Lock adds 2nd Starport, and >=210s 2b vs 1b builds choke ShieldBattery"))
 
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)

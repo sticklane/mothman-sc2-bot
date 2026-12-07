@@ -1670,7 +1670,7 @@
                 has-xy?
                 (in-fairplay-viewport? eff-cam-x eff-cam-y ax ay)))
          (define remote-th-cast?
-           (and (memv (intent-cmd-ability-id it) '(399 3757)) ; physics: SCANNER_SWEEP 399 & EFFECT_MASSRECALL_NEXUS 3757
+           (and (memv (intent-cmd-ability-id it) '(399 3755 3757 4126)) ; physics: Scan 399, Chrono 3755, MassRecall 3757, EnergyRecharge 4126
                 #t))
          (define actor-sel-check?
            (or remote-th-cast?

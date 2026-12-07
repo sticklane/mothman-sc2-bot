@@ -871,6 +871,187 @@
                  (format "~a followup skips already-built cybernetics-core" id))))
 
 ;; =============================================================================
+;; 7. Wave 38 Playbook Exit Branches, Addon-Lock Repair, Late-Game Zerg W*/B*,
+;;    OWM Cancelled-Natural Ghost Base, Law D Backbone, & Outer-CC PF Hygiene
+;; =============================================================================
+(let ()
+  ;; 7a. Playbook fixes: TvT tech-chain, TvX-ANTI-PROXY-BUNKER-TANK [23 supply-depot] + exit branch,
+  ;;     and zvp-19d-speedling-roach-ravager 2-base >= 285.0s macro-expand exit branch.
+  (define tvt-pb (lookup-playbook-by-id 'TvT-DOUBLE-GAS-111-RAVEN-TANK))
+  (check-false (memq 'starport-reactor (bo-handoff-spec-tech-chain (bo-playbook-handoff tvt-pb)))
+               "w38-pb1: TvT-DOUBLE-GAS-111-RAVEN-TANK tech-chain never hijacks Starport #1 with starport-reactor")
+
+  (define tvx-pb (lookup-playbook-by-id 'TvX-ANTI-PROXY-BUNKER-TANK))
+  (define tvx-syms (map bo-step-target-sym (bo-playbook-steps tvx-pb)))
+  (define vik-idx (index-of tvx-syms 'viking-fighter))
+  (define cc2-idx (index-of tvx-syms 'command-center))
+  (check-true (and (integer? vik-idx) (integer? cc2-idx)
+                   (memq 'supply-depot (take (drop tvx-syms (add1 vik-idx)) (- cc2-idx (add1 vik-idx)))))
+              "w38-pb2: TvX-ANTI-PROXY-BUNKER-TANK includes [23 supply-depot] between viking-fighter and [28 expand]")
+  (define w-tvx-fe
+    (bo-eval-world 'Terran 'Protoss (* 110 23) 300 100 28 39 22 1 2
+                   (hasheq 'orbital-command 1 'supply-depot 3 'barracks 1 'refinery 2)
+                   (hasheq 'orbital-command 1 'command-center 1 'supply-depot 3 'barracks 1 'refinery 2 'factory 1)
+                   (hasheq 'scv 22 'marine 4) (hasheq 'scv 22 'marine 4) '() '() #t))
+  (define res-tvx-fe (evaluate-bo-step-front tvx-pb w-tvx-fe CALM-SCOUTS))
+  (check-true (and (bo-front-result-handoff-active? res-tvx-fe)
+                   (eq? (bo-front-result-forced-posture res-tvx-fe) 'macro-expand))
+              "w38-pb3: TvX-ANTI-PROXY-BUNKER-TANK exits to macro-expand handoff once 2nd CC & Factory started without proxy")
+
+  (define zvp19-pb (lookup-playbook-by-id 'zvp-19d-speedling-roach-ravager))
+  (define w-zvp19-240
+    (bo-eval-world 'Zerg 'Protoss (inexact->exact (round (* 240.0 22.4))) 300 100 44 52 19 2 2
+                   (hasheq 'hatchery 2 'extractor 1 'spawning-pool 1 'roach-warren 1)
+                   (hasheq 'hatchery 2 'extractor 1 'spawning-pool 1 'roach-warren 1)
+                   (hasheq 'drone 19 'queen 1 'roach 7 'zergling 12)
+                   (hasheq 'drone 19 'queen 1 'roach 7 'zergling 12) '(metabolic-boost) '() #t))
+  (define w-zvp19-290
+    (struct-copy bo-eval-world w-zvp19-240 [frame (inexact->exact (round (* 290.0 22.4)))]))
+  (check-false (eq? (bo-front-result-forced-posture (evaluate-bo-step-front zvp19-pb w-zvp19-240 CALM-SCOUTS))
+                    'macro-expand)
+               "w38-pb4: zvp-19d-speedling-roach-ravager stays active during 225..284s timing attack window")
+  (define res-zvp19-290 (evaluate-bo-step-front zvp19-pb w-zvp19-290 CALM-SCOUTS))
+  (check-true (and (bo-front-result-handoff-active? res-zvp19-290)
+                   (eq? (bo-front-result-forced-posture res-zvp19-290) 'macro-expand))
+              "w38-pb5: zvp-19d-speedling-roach-ravager aborts to macro-expand handoff at >= 285s on 2 bases"))
+
+(let ()
+  (local-require "../lib/perception/frame-perception.rkt"
+                 "../lib/opponent-world-model.rkt"
+                 "../lib/macro/bo-executor.rkt"
+                 "../lib/macro/engine.rkt")
+  (define (mk-inp frame race erace mins gas su sc mh gh rdy tot units slots fp owm pb anchors)
+    (macro-step-input frame race erace mins gas su sc 0 (if (eq? race 'Zerg) 8 0) mh gh
+                      rdy tot units units '() '() slots (hasheq) (hasheq) #f fp owm pb anchors))
+  (define (has-ord? out sym)
+    (not (not (ormap (lambda (o) (eq? (macro-order-sym o) sym)) (macro-step-output-orders out)))))
+
+  ;; 7b. #5181038 Addon-lock repair (<330s builds +1 parent Starport) & 360s/850M handoff safety valve
+  (define tvt-pb (lookup-playbook-by-id 'TvT-DOUBLE-GAS-111-RAVEN-TANK))
+  (define rdy-lock
+    (hasheq 'orbital-command 2 'supply-depot 5 'refinery 2 'barracks 1 'barracks-techlab 1
+            'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1))
+  (define st-lock (make-macro-engine-state))
+  (define out-lock
+    (step-macro-engine! st-lock
+      (mk-inp 6720 'Terran 'Terran 360 260 44 55 28 6 rdy-lock rdy-lock
+              (hasheq 'scv 34 'reaper 1 'hellion 2 'siege-tank 1 'viking-fighter 1)
+              (hasheq 'worker 28 'townhall-any 2 'barracks-techlab 1 'factory-techlab 1 'starport-reactor 2)
+              #f #f tvt-pb (hasheq))))
+  (check-true (has-ord? out-lock 'starport)
+              "w38-gov1: BO addon-lock on Starport #1 (carrying Reactor) repairs by ordering Starport #2")
+  (define st-valve (make-macro-engine-state))
+  (define out-valve
+    (step-macro-engine! st-valve
+      (mk-inp 8100 'Terran 'Terran 900 200 50 63 32 6 rdy-lock rdy-lock
+              (hasheq 'scv 38 'reaper 1 'hellion 2 'siege-tank 1 'viking-fighter 1)
+              (hasheq 'worker 32 'townhall-any 2) #f #f tvt-pb (hasheq))))
+  (check-true (bo-front-result-handoff-active? (macro-step-output-bo-front out-valve))
+              "w38-gov2: Bounded 360s/850M handoff safety valve escapes pre-handoff deadlock")
+
+  ;; 7c. #5181122 / #5181120 Late-game Zerg (>11:00, 4+ enemy bases) never clamps W*=52 or blocks 5th Hatch
+  (define owm-late4
+    (opponent-world-summary 15500 'Protoss 4 6 4 68 0 #f #f #f #f 0 0 0 0 0 0 0 56 3200 0 0 56 3200 16 8
+                            #f #f #f #f #f 0 0 (hasheq 'immortal 4 'colossus 2 'stalker 10) (hasheq 'gateway 8)))
+  (define st-zlate (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-zlate #t)
+  (define rdy-z4 (hasheq 'hatchery 3 'lair 1 'extractor 6 'spawning-pool 1 'roach-warren 1 'hydralisk-den 1))
+  (define out-zlate
+    (step-macro-engine! st-zlate
+      (mk-inp 15500 'Zerg 'Protoss 650 300 120 156 50 16 rdy-z4 rdy-z4
+              (hasheq 'drone 52 'queen 5 'roach 14 'hydralisk 10 'overlord 14)
+              (hasheq 'larva 8 'worker 50 'townhall-any 4) #f owm-late4 #f
+              (hasheq 'enemy-upgrades '(protoss-ground-weapons-2 protoss-ground-armor-2)))))
+  (check-true (and (> (macro-step-output-worker-target out-zlate) 52)
+                   (>= (macro-step-output-target-bases out-zlate) 5))
+              "w38-gov3: Late-game >=11m 4-base enemy never clamps Zerg to W*=52 and unlocks 5th Hatchery")
+
+  ;; 7d. #5180949 OWM cancelled-natural ghost base decay + 35-field ABI + Law D B*>=3 & B*>=4 backbone
+  (define owm-ghost (make-opponent-world-model 'Terran))
+  (step-opponent-world-model! owm-ghost
+    (hash 'frame 3360 'enemy-race 'Terran 'base-x 32.0 'base-y 32.0 'nat-x 52.0 'nat-y 32.0
+          'enemy-x 160.0 'enemy-y 160.0 'enemy-nat-x 140.0 'enemy-nat-y 160.0
+          'ally-units (list (hash 'id 1 'type 'probe 'x 142.0 'y 160.0))
+          'enemy-buildings (list (hash 'id 101 'type 'command-center 'x 160.0 'y 160.0 'build-progress 1.0)
+                                 (hash 'id 102 'type 'command-center 'x 140.0 'y 160.0 'build-progress 0.30)
+                                 (hash 'id 103 'type 'barracks 'x 158.0 'y 156.0 'build-progress 1.0)
+                                 (hash 'id 104 'type 'barracks 'x 155.0 'y 156.0 'build-progress 1.0)
+                                 (hash 'id 105 'type 'barracks 'x 152.0 'y 156.0 'build-progress 1.0)
+                                 (hash 'id 106 'type 'barracks 'x 149.0 'y 156.0 'build-progress 1.0))))
+  (define sum-ghost-late
+    (step-opponent-world-model! owm-ghost
+      (hash 'frame 7200 'enemy-race 'Terran 'base-x 32.0 'base-y 32.0 'nat-x 52.0 'nat-y 32.0
+            'enemy-x 160.0 'enemy-y 160.0 'enemy-nat-x 140.0 'enemy-nat-y 160.0
+            'ally-units (list (hash 'id 2 'type 'stalker 'x 60.0 'y 60.0))
+            'enemy-units (for/list ([i (in-range 14)])
+                           (hash 'id (+ 300 i) 'type 'marine 'x 80.0 'y 80.0)))))
+  (check-eq (vector-length (struct->vector sum-ghost-late)) 36
+            "w38-owm1: opponent-world-summary preserves exact 35-field ABI (vector-length 36)")
+  (check-true (and (= (opponent-world-summary-confirmed-bases sum-ghost-late) 1)
+                   (= (owm-estimated-enemy-bases owm-ghost) 1))
+              "w38-owm2: Stale incomplete outer CC decays under 1-base flood and never extrapolates b=2/3")
+
+  (define st-lawd3 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-lawd3 #t)
+  (define rdy-1gw (hasheq 'nexus 2 'pylon 5 'assimilator 2 'gateway 1 'cybernetics-core 1))
+  (define out-lawd3
+    (step-macro-engine! st-lawd3
+      (mk-inp 8500 'Protoss 'Terran 550 200 58 78 36 6 rdy-1gw rdy-1gw
+              (hasheq 'probe 42 'stalker 8) (hasheq 'worker 36 'townhall-any 2 'gateway 1)
+              #f sum-ghost-late #f (hasheq))))
+  (check-eq (macro-step-output-target-bases out-lawd3) 2
+            "w38-gov4: Law D + anti-1-base hold blocks 3rd Nexus on 1 Gateway vs 1-base opponent")
+
+  (define st-lawd4 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-lawd4 #t)
+  (define rdy-2rax (hasheq 'orbital-command 3 'supply-depot 8 'refinery 4 'barracks 2 'factory 1 'starport 1))
+  (define out-lawd4
+    (step-macro-engine! st-lawd4
+      (mk-inp 9200 'Terran 'Protoss 950 200 80 100 44 12 rdy-2rax rdy-2rax
+              (hasheq 'scv 56 'marine 12 'siege-tank 2) (hasheq 'worker 44 'townhall-any 3 'barracks 2)
+              #f #f #f (hasheq))))
+  (check-eq (macro-step-output-target-bases out-lawd4) 3
+            "w38-gov5: Law D blocks >=900M 4th Command Center when Terran has only 2 Barracks (<4 primary)")
+
+  ;; 7e. #5181957 75.6s Protoss natural-wall FE guard & outer-CC PlanetaryFortress + bare-CC SCV hold
+  (define owm-fe (make-opponent-world-model 'Protoss))
+  (step-opponent-world-model! owm-fe
+    (hash 'frame 1693 'enemy-race 'Protoss 'base-x 32.0 'base-y 32.0 'nat-x 52.0 'nat-y 32.0
+          'enemy-x 160.0 'enemy-y 160.0 'enemy-nat-x 140.0 'enemy-nat-y 160.0
+          'ally-units (list (hash 'id 10 'type 'scv 'x 159.0 'y 159.0))
+          'enemy-buildings (list (hash 'id 201 'type 'nexus 'x 160.0 'y 160.0 'build-progress 1.0)
+                                 (hash 'id 202 'type 'assimilator 'x 163.0 'y 158.0 'build-progress 1.0))))
+  (check-false (verified-proxy-or-missing-prod? owm-fe #f 'Protoss 1693)
+               "w38-fe1: 75.6s (f=1693) Protoss natural-wall FE does not false-trigger proxy-or-missing-prod")
+  (check-false (verified-proxy-or-missing-prod? owm-fe #f 'Protoss 1850)
+               "w38-fe2: 82.6s Protoss 1-Gas empty main with unscouted natural wall waits for natural scout")
+  (define fp-outer-cc
+    (build-frame-perception 9600
+      (list (hash 'id 1 'type 'scv 'x 32.0 'y 32.0 'hp 45.0 'max-hp 45.0))
+      (list (hash 'id 10 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0)
+            (hash 'id 11 'type 'orbital-command 'x 52.0 'y 32.0 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0)
+            (hash 'id 12 'type 'command-center 'x 84.0 'y 32.0 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0))
+      '() '() #:race 'Terran #:minerals 140 #:vespene 135 #:supply-used 72 #:supply-cap 100))
+  (define st-pf (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-pf #t)
+  (define rdy-pf (hasheq 'orbital-command 2 'command-center 1 'supply-depot 8 'refinery 4
+                         'barracks 4 'engineering-bay 1))
+  (define out-pf-hold
+    (step-macro-engine! st-pf
+      (mk-inp 9600 'Terran 'Zerg 140 135 72 100 36 12 rdy-pf rdy-pf
+              (hasheq 'scv 48 'marine 24) (hasheq 'worker 36 'townhall-any 1 'townhall-bare 1 'barracks 0)
+              fp-outer-cc #f #f (hasheq 'main '(32.0 . 32.0)))))
+  (check-false (has-ord? out-pf-hold 'scv)
+               "w38-pf1: Bare outer CC (>42t) at 140M/135G holds SCV queue so PlanetaryFortress is not starved")
+  (define out-pf-morph
+    (step-macro-engine! st-pf
+      (mk-inp 9620 'Terran 'Zerg 160 155 72 100 36 12 rdy-pf rdy-pf
+              (hasheq 'scv 48 'marine 24) (hasheq 'worker 36 'townhall-any 1 'townhall-bare 1 'barracks 0)
+              fp-outer-cc #f #f (hasheq 'main '(32.0 . 32.0)))))
+  (check-true (has-ord? out-pf-morph 'planetary-fortress)
+              "w38-pf2: Outer bare CC (>42t from Main) selects PlanetaryFortress even at r-bases == 3"))
+
+;; =============================================================================
 ;; Summary & Exit Gate
 ;; =============================================================================
 

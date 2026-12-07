@@ -686,20 +686,39 @@
         (terran-supply-drop-decision (macro-oc-info-tag chosen-oc)
                                      (macro-depot-info-tag chosen-depot))])]))
 
-;; OWM Entropy-Gated Tech Scan (3:35-4:30) + Proactive Bio Creep/Splash Advance Scan.
+;; OWM Entropy-Gated Tech Scan (3:35-4:30) + Proactive Mech/Bio Pre-Push & Splash Advance Scan.
 (define BIO-ADVANCE-SELF-SYMS
   (seteq 'marine 'marauder 'ghost 'medivac))
 
+(define COMBAT-ADVANCE-SELF-SYMS
+  (seteq 'marine 'marauder 'ghost 'medivac 'reaper
+         'hellion 'hellbat 'hellion-tank 'widow-mine 'widow-mine-burrowed
+         'siege-tank 'siege-tank-sieged 'cyclone 'thor 'thor-ap
+         'viking 'viking-fighter 'viking-assault 'banshee 'raven
+         'liberator 'liberator-ag 'battlecruiser))
+
 (define FOG-SPLASH-THREAT-ENEMY-SYMS
-  (seteq 'lurker 'lurker-mp 'lurker-burrowed 'lurker-mp-burrowed
+  (seteq 'siege-tank 'siege-tank-sieged 'colossus 'disruptor
+         'lurker 'lurker-mp 'lurker-burrowed 'lurker-mp-burrowed
          'high-templar 'baneling 'baneling-burrowed 'widow-mine-burrowed))
 
 (define (self-unit-supply-weight sym)
   (case sym
-    [(marine) 1.0]
-    [(marauder medivac) 2.0]
-    [(ghost) 3.0] ; sc2-constant: SC2 5.0.14 Ghost supply = 3
+    [(marine reaper) 1.0]
+    [(marauder medivac hellion hellbat hellion-tank widow-mine widow-mine-burrowed
+      viking viking-fighter viking-assault raven) 2.0]
+    [(ghost siege-tank siege-tank-sieged cyclone banshee liberator liberator-ag) 3.0] ; sc2-constant: LotV 3-supply combat units
+    [(thor thor-ap battlecruiser) 6.0] ; sc2-constant: LotV 6-supply capital/heavy combat units
     [else 0.0]))
+
+(define (project-pre-push-scan-xy cx cy tx ty)
+  (if (and (real? cx) (real? cy))
+      (let ([d (dist2d cx cy tx ty)])
+        (if (> d 14.0) ; physics: > 14.0t projects scan 13.5t (13..14t) ahead of advancing army
+            (cons (+ cx (* 13.5 (/ (- tx cx) d))) ; physics: 13.5t pre-push scan lead outranges 13.0t Siege Tank
+                  (+ cy (* 13.5 (/ (- ty cy) d))))
+            (cons (exact->inexact tx) (exact->inexact ty))))
+      (cons (exact->inexact tx) (exact->inexact ty))))
 
 (define (evaluate-terran-proactive-scan-policy
          #:loop cur-loop
@@ -744,40 +763,59 @@
                          (or (equal? (macro-self-unit-info-type-id u) 56)
                              (eq? (macro-self-unit-info-sym u) 'raven))))
                   self-units)))
-     (define-values (calc-bio-sup bio-sx bio-sy bio-cnt)
+     (define-values (calc-combat-sup army-sx army-sy army-cnt)
        (for/fold ([sup 0.0] [sx 0.0] [sy 0.0] [cnt 0])
                  ([u (in-list self-units)]
                   #:when (and (macro-self-unit-info? u)
-                              (set-member? BIO-ADVANCE-SELF-SYMS (macro-self-unit-info-sym u))))
+                              (set-member? COMBAT-ADVANCE-SELF-SYMS (macro-self-unit-info-sym u))))
          (values (+ sup (self-unit-supply-weight (macro-self-unit-info-sym u)))
                  (+ sx (exact->inexact (macro-self-unit-info-x u)))
                  (+ sy (exact->inexact (macro-self-unit-info-y u)))
                  (add1 cnt))))
-     (define eff-bio-sup
+     (define eff-combat-sup
        (cond
          [(real? bio-squad-supply) (exact->inexact bio-squad-supply)]
-         [(> calc-bio-sup 0.0) calc-bio-sup]
-         [(frame-perception? fp)
-          (+ (* 1.0 (fp-ally-count fp 'marine))
-             (* 2.0 (+ (fp-ally-count fp 'marauder) (fp-ally-count fp 'medivac)))
-             (* 3.0 (fp-ally-count fp 'ghost)))]
+         [(> calc-combat-sup 0.0)
+          (if (frame-perception? fp)
+              (max calc-combat-sup (exact->inexact (fp-ally-army-supply fp)))
+              calc-combat-sup)]
+         [(frame-perception? fp) (exact->inexact (fp-ally-army-supply fp))]
          [else 0.0]))
-     (define bio-cx (if (> bio-cnt 0) (/ bio-sx (exact->inexact bio-cnt)) #f))
-     (define bio-cy (if (> bio-cnt 0) (/ bio-sy (exact->inexact bio-cnt)) #f))
+     (define-values (army-cx army-cy)
+       (cond
+         [(> army-cnt 0)
+          (values (/ army-sx (exact->inexact army-cnt))
+                  (/ army-sy (exact->inexact army-cnt)))]
+         [(and (frame-perception? fp) (pair? (frame-perception-ally-combat-units fp)))
+          (define-values (fsx fsy fn)
+            (for/fold ([ax 0.0] [ay 0.0] [n 0]) ([cu (in-list (frame-perception-ally-combat-units fp))])
+              (if (and (hash? cu) (real? (hash-ref cu 'x #f)) (real? (hash-ref cu 'y #f)))
+                  (values (+ ax (exact->inexact (hash-ref cu 'x)))
+                          (+ ay (exact->inexact (hash-ref cu 'y)))
+                          (add1 n))
+                  (values ax ay n))))
+          (if (> fn 0)
+              (values (/ fsx (exact->inexact fn)) (/ fsy (exact->inexact fn)))
+              (values #f #f))]
+         [else (values #f #f)]))
+     ;; Pre-push splash/SiegeTank scan fires EVEN when `has-raven?` is `#t` (`11.0t` Raven sight < `13.0t` Tank range)
      (define detected-splash-xy
        (cond
          [(and (pair? fog-splash-threat-xy)
                (real? (car fog-splash-threat-xy))
                (real? (cdr fog-splash-threat-xy)))
-          (cons (exact->inexact (car fog-splash-threat-xy))
-                (exact->inexact (cdr fog-splash-threat-xy)))]
-         [(and bio-cx bio-cy (not has-raven?))
+          (define ftx (exact->inexact (car fog-splash-threat-xy)))
+          (define fty (exact->inexact (cdr fog-splash-threat-xy)))
+          (if (and army-cx army-cy)
+              (and (<= (dist2d army-cx army-cy ftx fty) 26.0) ; physics: <= 26.0t pre-push scan engagement horizon
+                   (project-pre-push-scan-xy army-cx army-cy ftx fty))
+              (cons ftx fty))]
+         [(and army-cx army-cy)
           (for/or ([e (in-list enemy-units)])
             (and (macro-enemy-info? e)
                  (set-member? FOG-SPLASH-THREAT-ENEMY-SYMS (macro-enemy-info-sym e))
-                 (<= (dist2d bio-cx bio-cy (macro-enemy-info-x e) (macro-enemy-info-y e)) 13.0) ; physics: 13.0t Lurker/Storm/Bane threat horizon
-                 (cons (exact->inexact (macro-enemy-info-x e))
-                       (exact->inexact (macro-enemy-info-y e)))))]
+                 (<= (dist2d army-cx army-cy (macro-enemy-info-x e) (macro-enemy-info-y e)) 15.0) ; physics: <= 15.0t Tank/Lurker/Storm horizon
+                 (project-pre-push-scan-xy army-cx army-cy (macro-enemy-info-x e) (macro-enemy-info-y e))))]
          [else #f]))
      (define detected-creep-xy
        (cond
@@ -786,17 +824,17 @@
                (real? (cdr bio-on-creep-xy)))
           (cons (exact->inexact (car bio-on-creep-xy))
                 (exact->inexact (cdr bio-on-creep-xy)))]
-         [(and bio-cx bio-cy (not has-raven?))
+         [(and army-cx army-cy (not has-raven?))
           (for/or ([e (in-list enemy-units)])
             (and (macro-enemy-info? e)
                  (set-member? CLOAK-THREAT-EXCLUDED-ENEMY-SYMS (macro-enemy-info-sym e))
-                 (<= (dist2d bio-cx bio-cy (macro-enemy-info-x e) (macro-enemy-info-y e)) 11.0) ; physics: 11.0t active creep tumor radius
+                 (<= (dist2d army-cx army-cy (macro-enemy-info-x e) (macro-enemy-info-y e)) 11.0) ; physics: 11.0t active creep tumor radius
                  (cons (exact->inexact (macro-enemy-info-x e))
                        (exact->inexact (macro-enemy-info-y e)))))]
          [else #f]))
      (define advance-target-xy (or detected-splash-xy detected-creep-xy))
-     (define oc-125
-       (findf (lambda (oc) (>= (exact->inexact (macro-oc-info-energy oc)) 125.0)) ; sc2-constant: >= 125e leaves >= 75e post-scan buffer
+     (define oc-100
+       (findf (lambda (oc) (>= (exact->inexact (macro-oc-info-energy oc)) 100.0)) ; sc2-constant: >= 100e leaves >= 50e emergency scan buffer
               valid-ocs))
      (define tech-scan-min-energy
        (cond
@@ -807,12 +845,12 @@
        (findf (lambda (oc) (>= (exact->inexact (macro-oc-info-energy oc)) tech-scan-min-energy))
               valid-ocs))
      (cond
-       ;; 1. Proactive Army-Advance Scan: >= 125e OC + >= 20-supply Bio stepping onto creep or <= 13t fog splash
-       [(and oc-125
+       ;; 1. Proactive Pre-Push / Army-Advance Scan: >= 100e OC + >= 16-supply Mech/Bio advancing into fog Tank/splash/creep
+       [(and oc-100
              advance-target-xy
-             (>= eff-bio-sup 20.0) ; pro-data: >= 20-supply Bio advance squad
+             (>= eff-combat-sup 16.0) ; pro-data: >= 16-supply Mech or Bio advancing main army
              (>= (- cur-loop last-proactive-scan-loop) (SC2-SECONDS->FRAMES 12.0)))
-        (terran-scanner-sweep-decision (macro-oc-info-tag oc-125)
+        (terran-scanner-sweep-decision (macro-oc-info-tag oc-100)
                                        (car advance-target-xy)
                                        (cdr advance-target-xy)
                                        'proactive-army-advance-scan)]
@@ -939,9 +977,25 @@
          #:caster-energy [caster-energy 40.0]
          #:oracle-count [oracle-count 0]
          #:recharge-available? [recharge-available? (sc2-ability-live-available? 4126)])
+  (score-caster-recharge-internal sym cur-loop caster-energy oracle-count #f #f #f recharge-available?))
+
+(define (score-caster-recharge-internal
+         sym cur-loop caster-energy oracle-count
+         enemy-units-present? under-pressure? front-defensive-sentry? recharge-available?)
   (define en (exact->inexact caster-energy))
   (cond
-    [(eq? sym 'high-templar) 910.0]
+    [(and (eq? sym 'sentry)
+          (< en 75.0) ; sc2-constant: < 75e lacks Guardian Shield (75e) or Force Field + Shield combo
+          (or under-pressure? front-defensive-sentry?))
+     935.0] ; governor-param: front/1-2b defensive <75e Sentry beats rear HighTemplar (910) & Oracle (885.5)
+    [(eq? sym 'high-templar)
+     (if (and (>= en 75.0) (or enemy-units-present? under-pressure?)) ; sc2-constant: >= 75e already holds 1 Psi Storm
+         875.0 ; governor-param: top-off HT with 1 Storm yields to <75e defensive Sentry (895.0)
+         910.0)]
+    [(and (eq? sym 'sentry)
+          (< en 75.0) ; sc2-constant: < 75e defensive Sentry energy floor
+          (or enemy-units-present? under-pressure?))
+     895.0] ; governor-param: <75e combat Sentry beats rear/spawn Oracle (885.5 / 800.0)
     ;; SC2 5.0.14 (`4126`) Spawn Overcharge (`885.0`): proactively boost a newly spawned
     ;; first `oracle` (`< 50e`) or pre-3:30 (`<= 210s`) `sentry` (`< 50e`).
     [(and recharge-available?
@@ -1062,7 +1116,14 @@
          #:perception [fp #f]
          #:cast-range [cast-range (sc2-spell-cast-range 'nexus-energy-recharge 14.5)]
          #:approach-hold-range [approach-hold-range (+ (exact->inexact cast-range) 4.0)])
-  (void enemy-units-present?)
+  (define eff-under-pressure?
+    (and (<= (length ready-nexuses) 2) ; pro-data: <= 2-base defensive Force Field / Guardian Shield window
+         (or (and (frame-perception? fp) (fp-enemy-near-th-38? fp))
+             (and (real? enemy-x) (real? enemy-y)
+                  (for/or ([nx (in-list ready-nexuses)])
+                    (and (macro-nexus-info? nx)
+                         (<= (dist2d (macro-nexus-info-x nx) (macro-nexus-info-y nx) enemy-x enemy-y)
+                             38.0))))))) ; physics: <= 38.0t enemy pressure near 1-2 base Nexus
   (define eff-cast-range (exact->inexact cast-range))
   (define eff-hold-range (max eff-cast-range (exact->inexact approach-hold-range)))
   (define recall-reserve-tag
@@ -1114,17 +1175,38 @@
           (define nx-en (exact->inexact (macro-nexus-info-energy nx)))
           (define nxx (macro-nexus-info-x nx))
           (define nxy (macro-nexus-info-y nx))
+          (define in-range-dry-hts
+            (filter (lambda (hc)
+                      (and (eq? (macro-caster-info-sym hc) 'high-templar)
+                           (< (exact->inexact (macro-caster-info-energy hc)) 75.0) ; sc2-constant: < 75e lacks Psi Storm
+                           (<= (dist2d nxx nxy (macro-caster-info-x hc) (macro-caster-info-y hc))
+                               eff-cast-range)))
+                    dry-casters))
           (define-values (best-cast-c _cast-prio _cast-d any-hold?)
             (for/fold ([bc #f] [bp -1.0] [bd +inf.0] [hold? #f]) ([c (in-list dry-casters)])
               (define d (dist2d nxx nxy (macro-caster-info-x c) (macro-caster-info-y c)))
               (cond
                 [(<= d eff-cast-range)
-                 (let ([p (score-protoss-caster-recharge-priority
+                 (define front-sentry?
+                   (and enemy-units-present?
+                        (eq? (macro-caster-info-sym c) 'sentry)
+                        (< (exact->inexact (macro-caster-info-energy c)) 75.0) ; sc2-constant: < 75e Sentry
+                        (pair? in-range-dry-hts)
+                        (for/and ([ht (in-list in-range-dry-hts)])
+                          (define d-ht-nx (dist2d nxx nxy (macro-caster-info-x ht) (macro-caster-info-y ht)))
+                          (or (<= (+ d-ht-nx 0.5) d) ; physics: rear HT sits >= 0.5t closer to home Nexus than front Sentry
+                              (and (real? enemy-x) (real? enemy-y)
+                                   (<= (+ (dist2d (macro-caster-info-x c) (macro-caster-info-y c) enemy-x enemy-y) 0.5)
+                                       (dist2d (macro-caster-info-x ht) (macro-caster-info-y ht) enemy-x enemy-y))))))) ; physics: Sentry >= 0.5t closer to enemy
+                 (let ([p (score-caster-recharge-internal
                            (macro-caster-info-sym c)
-                           #:loop cur-loop
-                           #:caster-energy (macro-caster-info-energy c)
-                           #:oracle-count total-oracles
-                           #:recharge-available? recharge-available?)])
+                           cur-loop
+                           (macro-caster-info-energy c)
+                           total-oracles
+                           enemy-units-present?
+                           eff-under-pressure?
+                           front-sentry?
+                           recharge-available?)])
                    (if (or (> p bp) (and (= p bp) (< d bd)))
                        (values c p d #t)
                        (values bc bp bd #t)))]

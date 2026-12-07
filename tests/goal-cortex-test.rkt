@@ -17,6 +17,7 @@
          "../lib/plan/pro-curves.rkt"
          "../lib/neural/goal-cortex-weights.rkt"
          "../lib/neural/goal-cortex.rkt"
+         "../lib/neural/owm-state-net.rkt"
          "../lib/opponent-world-model.rkt"
          "../lib/mirror-mind-predictor.rkt"
          "../tools/rl-pro-tactics-scorer.rkt"
@@ -1625,6 +1626,50 @@
                          (+ (goal-activations-retreat y-open) 0.35)))
                  (format "W35 anti-zero-fire-retreat (~a): favorable open contact suppresses retreat (~a)"
                          r (goal-activations-retreat y-open)))))
+
+;; -----------------------------------------------------------------------------
+;; 18. Wave 38: 1-Base High-Facility Flood Anti-Over-Extrapolation (#5180949)
+;; -----------------------------------------------------------------------------
+(let ()
+  (for* ([emp (in-list '(0.0 1.0))]
+         [rax (in-list '(4.0 6.0))])
+    (define f-1b-flood
+      (make-owm-obs-features
+       #:our-race 'Protoss #:enemy-race 'Terran
+       #:elapsed-sec 420.0 #:our-workers 44.0 #:our-bases 2.0
+       #:our-army-val-weighted 1350.0
+       #:own-total-resources-lost 1400.0
+       #:confirmed-enemy-resources-killed 450.0
+       #:confirmed-enemy-bases 1.0
+       #:recent-confirmed-empty-pads emp
+       #:stale-unscouted-pads 3.0
+       #:confirmed-enemy-gases 1.0
+       #:decayed-seen-enemy-workers 0.0
+       #:seen-primary-prod rax
+       #:seen-tech-prod 1.0
+       #:seen-tech-tier 0.5
+       #:seen-enemy-upgrades 0.0
+       #:visible-enemy-army-val-weighted 2500.0
+       #:fog-retained-army-val-weighted 2700.0
+       #:dt-since-enemy-main-or-nat-seen (if (> emp 0.0) 35.0 115.0)
+       #:dt-since-enemy-combat-seen 3.0
+       #:nat-delay-sec (if (> emp 0.0) 200.0 55.0)
+       #:early-aggro-signal (if (> emp 0.0) 0.68 0.45)))
+    (define pr-1b
+      (evaluate-owm-state-net f-1b-flood
+                              #:visible-army-val-weighted 2500.0
+                              #:visible-army-val-unweighted 2500.0
+                              #:confirmed-bases 1.0
+                              #:confirmed-gases 1.0
+                              #:seen-prod-count (+ rax 1.0)
+                              #:scouted-enemy-main? #t
+                              #:seen-upgrades 0.0))
+    (check-true! (< (owm-state-prediction-bases pr-1b) 1.50)
+                 (format "W38 #5180949 1-base ~a-Rax flood (emp=~a) predicts < 1.50 bases (got ~a)"
+                         rax emp (owm-state-prediction-bases pr-1b)))
+    (check-true! (< (owm-state-prediction-workers pr-1b) 36.0)
+                 (format "W38 #5180949 1-base ~a-Rax flood (emp=~a) predicts < 36 workers, never 63 (got ~a)"
+                         rax emp (owm-state-prediction-workers pr-1b)))))
 
 (unless (null? fail-msgs)
   (error 'goal-cortex-test "~a assertions failed: ~s" (length fail-msgs) (reverse fail-msgs)))

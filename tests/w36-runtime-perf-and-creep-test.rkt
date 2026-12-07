@@ -521,3 +521,242 @@
                        (fp2:fairplay-step-result-wire-unit-commands fp-r)))))
   (check-true (not (eq? panned-and-landed? #f))
               "Expected off-screen BarracksFlying 'base-build camera-bid to focus Main and emit LAND (3678)"))
+
+;; -----------------------------------------------------------------------------
+;; (f) Natural keep-main-nat-frame? & 3rd+ Outer-Base 7.5..9.5t Choke Arc Placement
+;; -----------------------------------------------------------------------------
+(test-case "Natural 'auto ShieldBattery/Bunker/SpineCrawler keep Main-Nat frame and 3rd+ outer anchors land on enemy-facing choke arc"
+  ;; 1. Natural 'auto ShieldBattery with 2 Natural Gateways already present (and 0 3rd Nexus!)
+  ;;    keeps (sim-bx, sim-by)=(36.5, 36.5), (sim-nx, sim-ny)=(62.5, 38.5), allow-choke-wall?=#t,
+  ;;    placing on the Natural front choke (x >= 65.0 or y >= 42.0 toward choke (69.5, 49.5)), NEVER Main or rear mineral line!
+  (define nat-p-bldgs
+    (list (hash 'id 11 'type 'nexus 'x 36.5 'y 36.5 'build-progress 1.0)
+          (hash 'id 12 'type 'nexus 'x 62.5 'y 38.5 'build-progress 1.0)
+          (hash 'id 13 'type 'pylon 'x 34.5 'y 34.5 'build-progress 1.0)
+          (hash 'id 14 'type 'pylon 'x 68.5 'y 45.5 'build-progress 1.0)
+          (hash 'id 15 'type 'gateway 'x 65.5 'y 46.5 'build-progress 1.0)
+          (hash 'id 16 'type 'cybernetics-core 'x 71.5 'y 46.5 'build-progress 1.0)))
+  (define-values (nat-sbx nat-sby)
+    (pl:solve-pro-simcity-layout-placement
+     'shield-battery 'Protoss 36.5 36.5 62.5 38.5
+     #:enemy-x 163.5 #:enemy-y 163.5 #:ally-bldgs nat-p-bldgs
+     #:mineral-patches mineral-patches #:geysers geysers
+     #:expansion-pads (map (lambda (p) (hash 'x (car p) 'y (cdr p))) base-pads)
+     #:map-grids (make-fresh-map-grids) #:enemy-race 'Terran
+     #:placement-dir 'auto #:allow-choke-wall? #t))
+  (check-true (> (dist2d nat-sbx nat-sby 36.5 36.5) 22.0) "Natural ShieldBattery must not fall back into Main")
+  (check-true (<= (dist2d nat-sbx nat-sby 69.5 49.5) 9.5)
+              (format "Expected Natural ShieldBattery near front choke (69.5, 49.5), got (~a,~a)" nat-sbx nat-sby))
+
+  ;; 2. 3rd+ outer base (74.5, 68.5) -> enemy (163.5, 163.5): ShieldBattery, Bunker, and SpineCrawler
+  ;;    with 8.5t projected choke reference land on the enemy-facing front arc (dot > 0 toward enemy)!
+  (define edx (- 163.5 74.5))
+  (define edy (- 163.5 68.5))
+  (define ed (sqrt (+ (* edx edx) (* edy edy))))
+  (define oux (/ edx ed))
+  (define ouy (/ edy ed))
+  (define out-nx (+ 74.5 (* 8.5 oux)))
+  (define out-ny (+ 68.5 (* 8.5 ouy)))
+  (define-values (o-sbx o-sby)
+    (pl:solve-pro-simcity-layout-placement
+     'shield-battery 'Protoss 74.5 68.5 out-nx out-ny
+     #:enemy-x 163.5 #:enemy-y 163.5
+     #:ally-bldgs (append nat-p-bldgs
+                          (list (hash 'id 17 'type 'nexus 'x 74.5 'y 68.5 'build-progress 1.0)
+                                (hash 'id 18 'type 'pylon 'x (+ 74.5 (* 7.0 oux)) 'y (+ 68.5 (* 7.0 ouy)) 'build-progress 1.0)))
+     #:mineral-patches mineral-patches #:geysers geysers
+     #:expansion-pads (map (lambda (p) (hash 'x (car p) 'y (cdr p))) base-pads)
+     #:map-grids (make-fresh-map-grids) #:enemy-race 'Terran
+     #:placement-dir 'auto #:allow-choke-wall? #f))
+  (check-true (> (+ (* (- o-sbx 74.5) oux) (* (- o-sby 68.5) ouy)) 4.0)
+              (format "Expected outer 3rd ShieldBattery on enemy-facing choke arc, got (~a,~a)" o-sbx o-sby))
+  (define-values (o-bkx o-bky)
+    (pl:solve-pro-simcity-layout-placement
+     'bunker 'Terran 74.5 68.5 out-nx out-ny
+     #:enemy-x 163.5 #:enemy-y 163.5
+     #:ally-bldgs (list (hash 'id 21 'type 'orbital-command 'x 36.5 'y 36.5 'build-progress 1.0)
+                        (hash 'id 22 'type 'orbital-command 'x 62.5 'y 38.5 'build-progress 1.0)
+                        (hash 'id 23 'type 'command-center 'x 74.5 'y 68.5 'build-progress 1.0))
+     #:mineral-patches mineral-patches #:geysers geysers
+     #:expansion-pads (map (lambda (p) (hash 'x (car p) 'y (cdr p))) base-pads)
+     #:map-grids (make-fresh-map-grids) #:enemy-race 'Protoss
+     #:placement-dir 'auto #:allow-choke-wall? #f))
+  (check-true (> (+ (* (- o-bkx 74.5) oux) (* (- o-bky 68.5) ouy)) 4.0)
+              (format "Expected outer 3rd Bunker on enemy-facing choke arc, got (~a,~a)" o-bkx o-bky))
+  (define-values (o-spx o-spy)
+    (pl:solve-pro-simcity-layout-placement
+     'spine-crawler 'Zerg 74.5 68.5 out-nx out-ny
+     #:enemy-x 163.5 #:enemy-y 163.5
+     #:ally-bldgs (list (hash 'id 31 'type 'hive 'x 36.5 'y 36.5 'build-progress 1.0)
+                        (hash 'id 32 'type 'hatchery 'x 62.5 'y 38.5 'build-progress 1.0)
+                        (hash 'id 33 'type 'hatchery 'x 74.5 'y 68.5 'build-progress 1.0))
+     #:mineral-patches mineral-patches #:geysers geysers
+     #:expansion-pads (map (lambda (p) (hash 'x (car p) 'y (cdr p))) base-pads)
+     #:map-grids (make-fresh-map-grids #t) #:enemy-race 'Terran
+     #:placement-dir 'auto #:allow-choke-wall? #f))
+  (check-true (> (+ (* (- o-spx 74.5) oux) (* (- o-spy 68.5) ouy)) 4.0)
+              (format "Expected outer 3rd SpineCrawler on enemy-facing choke arc, got (~a,~a)" o-spx o-spy)))
+
+;; -----------------------------------------------------------------------------
+;; (g) Fogged-Pad (visibility=1) 'base-expand Pre-Walk, 300M Escrow & <=14t Glance
+;; -----------------------------------------------------------------------------
+(test-case "Fogged (visibility=1) 5th-base expansion pre-walks Drone at dist > 14t holding 300M escrow, then glances & builds 1152 at dist <= 14t"
+  (define z-exp-rt (make-live-bot-runtime #:race 'Zerg))
+  (define fogged-grids
+    (hash-set (make-fresh-map-grids #t) 'visibility-ref (lambda (_ix _iy) 1))) ; physics: 1 = Fogged (not unexplored 0!)
+  (define z4-ths
+    (for/list ([bp (in-list (take own-pads 4))] [i (in-range 4)])
+      (hash 'id (+ 1200 i) 'type (if (= i 0) 'hive 'hatchery) 'x (car bp) 'y (cdr bp)
+            'hp 1500.0 'max-hp 1500.0 'build-progress 1.0 'assigned-harvesters 18 'ideal-harvesters 16)))
+  (define z4-tech
+    (list (hash 'id 1210 'type 'spawning-pool 'x 30.5 'y 38.5 'hp 1000.0 'max-hp 1000.0 'build-progress 1.0)
+          (hash 'id 1211 'type 'roach-warren 'x 30.5 'y 42.5 'hp 850.0 'max-hp 850.0 'build-progress 1.0)
+          (hash 'id 1212 'type 'hydralisk-den 'x 34.5 'y 42.5 'hp 850.0 'max-hp 850.0 'build-progress 1.0)))
+  (define base-drones
+    (append* (for/list ([bp (in-list (take own-pads 4))] [bi (in-range 4)])
+               (for/list ([k (in-range 18)])
+                 (hash 'id (+ 1300 (* bi 20) k) 'type 'drone 'x (+ (car bp) 1.5) 'y (+ (cdr bp) 1.5)
+                       'hp 40.0 'max-hp 40.0 'order-ability-id 3666)))))
+  (define front-army
+    (for/list ([k (in-range 14)])
+      (hash 'id (+ 1600 k) 'type 'roach 'x (+ 118.0 (* 0.4 k)) 'y 118.0 'hp 145.0 'max-hp 145.0)))
+  (define (mk-z5-obs f drones-list mins)
+    (hash 'frame f 'engine-mode 'v2 'race 'Zerg 'enemy-race 'Terran 'opponent-requested-race 'Terran
+          'map-grids fogged-grids 'map-width W 'map-height H
+          'minerals mins 'gas 100 'supply-used 112 'supply-cap 160 'pending-supply-points 0
+          'mineral-harvesters 72 'gas-harvesters 0 'larva-count 6
+          'base-x 36.5 'base-y 36.5 'natural-x 62.5 'natural-y 38.5 'third-x 38.5 'third-y 70.5
+          'enemy-x 163.5 'enemy-y 163.5
+          'expansion-pads (map (lambda (p) (hash 'x (car p) 'y (cdr p))) base-pads)
+          'mineral-patches mineral-patches 'vespene-geysers geysers
+          'ally-units (append drones-list front-army
+                              (for/list ([k (in-range 6)])
+                                (hash 'id (+ 1700 k) 'type 'larva 'x (+ 35.0 (* 0.4 k)) 'y 36.5 'hp 25.0 'max-hp 25.0)))
+          'ally-buildings (append z4-ths z4-tech)
+          'enemy-units '() 'enemy-buildings '()
+          'researched-upgrades '(metabolic-boost glial-reconstitution) 'pending-upgrades '()))
+
+  ;; Move camera to front army (118, 118) first with 100M, then trigger 340M 5th-base expand at f=15000!
+  (for ([f (in-list '(14980 14984 14988 14992 14996))])
+    (step-live-bot-runtime! z-exp-rt (mk-z5-obs f base-drones 100)))
+  (define r-walk (step-live-bot-runtime! z-exp-rt (mk-z5-obs 15000 base-drones 340)))
+  (define cmds-walk (fp2:fairplay-step-result-wire-unit-commands (hash-ref r-walk 'fairplay-step-result)))
+  (define walk-mv
+    (findf (lambda (c) (= (fp2:fairplay-unit-cmd-ability-id c) 16)) cmds-walk)) ; physics: 16 = MOVE pre-walk
+  (check-true (not (eq? walk-mv #f)) "Expected Drone pre-walk MOVE (16) toward fogged 5th expansion pad")
+  ;; Verify 300M escrow blocked Roach/Zergling larva training from spending the 340M bank!
+  (check-false (ormap (lambda (c) (memv (fp2:fairplay-unit-cmd-ability-id c) '(1343 1345 1351))) cmds-walk)
+               "300M expansion escrow must prevent Roach/Hydra/Ling training from draining 340M bank")
+
+  ;; Now advance the walking builder Drone within <= 10.0t of its target pad -> glances & emits BUILD_HATCHERY (1152)!
+  (define walk-wid (car (fp2:fairplay-unit-cmd-unit-tags walk-mv)))
+  (define pad-tx (fp2:fairplay-unit-cmd-target-x walk-mv))
+  (define pad-ty (fp2:fairplay-unit-cmd-target-y walk-mv))
+  (define arrived-drones
+    (map (lambda (d)
+           (if (= (hash-ref d 'id 0) walk-wid)
+               (hash-set* d 'x (- pad-tx 4.0) 'y (- pad-ty 4.0) 'order-ability-id 16)
+               d))
+         base-drones))
+  (define built-hatch?
+    (for/or ([f (in-range 15004 15072 4)])
+      (define r (step-live-bot-runtime! z-exp-rt (mk-z5-obs f arrived-drones 340)))
+      (define cs (fp2:fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))
+      (findf (lambda (c) (= (fp2:fairplay-unit-cmd-ability-id c) 1152)) cs))) ; physics: 1152 = BUILD_HATCHERY
+  (check-true (not (eq? built-hatch? #f))
+              "Expected arrived Drone (<= 14t) on fogged pad to win 32f glance and emit BUILD_HATCHERY (1152)"))
+
+;; -----------------------------------------------------------------------------
+;; (h) 4th+ Base pf-hint-xy (1450 vs in-main-safe CC) & Energy Recharge (4126) 1344f Cooldown
+;; -----------------------------------------------------------------------------
+(test-case "4th+ base pf-hint-xy morphs outer CC (1450) while excluding in-main-safe CC, and 4126 1344f cooldown unblocks Chrono (3755)"
+  ;; 1. 4-base Terran with Main OC (36.5,36.5), Nat OC (62.5,38.5), 3rd bare CC (38.5,70.5),
+  ;;    4th outer bare CC (82.5,102.5), AND an in-main-safe macro bare CC (41.5,38.5) ->
+  ;;    1450 (PlanetaryFortress) targets outer 4th CC (82.5,102.5) (tag 2104), NEVER in-main-safe 2199!
+  (define pf-rt (make-live-bot-runtime #:race 'Terran))
+  (void (step-live-bot-runtime! pf-rt (hash 'frame 4 'race 'Terran 'base-x 36.5 'base-y 36.5)))
+  (fp2:attention-controller-bind-control-group! (rt-attention-controller pf-rt) 4 '(2101 2102 2103 2104 2199) #:append? #f)
+  (define pf-bldgs
+    (list (hash 'id 2101 'type 'orbital-command 'x 36.5 'y 36.5 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0 'order-count 0)
+          (hash 'id 2102 'type 'orbital-command 'x 62.5 'y 38.5 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0 'order-count 0)
+          (hash 'id 2103 'type 'command-center 'x 38.5 'y 70.5 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0 'order-count 0)
+          (hash 'id 2104 'type 'command-center 'x 82.5 'y 102.5 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0 'order-count 0)
+          (hash 'id 2199 'type 'command-center 'x 41.5 'y 38.5 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0 'order-count 0)
+          (hash 'id 2110 'type 'engineering-bay 'x 32.5 'y 34.5 'hp 850.0 'max-hp 850.0 'build-progress 1.0 'order-count 0)
+          (hash 'id 2111 'type 'supply-depot 'x 30.0 'y 30.0 'hp 400.0 'max-hp 400.0 'build-progress 1.0)
+          (hash 'id 2112 'type 'barracks 'x 30.5 'y 38.5 'hp 1000.0 'max-hp 1000.0 'build-progress 1.0 'order-count 1)
+          (hash 'id 2113 'type 'factory 'x 34.5 'y 42.5 'hp 1250.0 'max-hp 1250.0 'build-progress 1.0 'order-count 1)
+          (hash 'id 2114 'type 'starport 'x 38.5 'y 42.5 'hp 1300.0 'max-hp 1300.0 'build-progress 1.0 'order-count 1)))
+  (define pf-scvs
+    (for/list ([k (in-range 56)])
+      (hash 'id (+ 2200 k) 'type 'scv 'x 36.5 'y 38.5 'hp 45.0 'max-hp 45.0 'order-ability-id 3666)))
+  (define res-pf
+    (step-live-bot-runtime!
+     pf-rt
+     (hash 'frame 12000 'engine-mode 'v2 'race 'Terran 'enemy-race 'Zerg 'opponent-requested-race 'Zerg
+           'minerals 600 'gas 150 'supply-used 110 'supply-cap 150 'mineral-harvesters 50 'gas-harvesters 6
+           'base-x 36.5 'base-y 36.5 'natural-x 62.5 'natural-y 38.5 'third-x 38.5 'third-y 70.5
+           'enemy-x 163.5 'enemy-y 163.5 'ally-units pf-scvs 'ally-buildings pf-bldgs
+           'enemy-units '() 'enemy-buildings '() 'researched-upgrades '() 'pending-upgrades '())))
+  (define pf-cmd
+    (findf (lambda (c) (= (fp2:fairplay-unit-cmd-ability-id c) 1450))
+           (fp2:fairplay-step-result-wire-unit-commands (hash-ref res-pf 'fairplay-step-result))))
+  (check-true (not (eq? pf-cmd #f)) "Expected MORPH_PLANETARYFORTRESS (1450) on 4+ base Terran")
+  (check-equal? (fp2:fairplay-unit-cmd-unit-tags pf-cmd) '(2104))
+
+  ;; Negative guard: when ONLY the in-main-safe float CC (2199) is bare alongside 4 outer Orbitals,
+  ;; runtime NEVER bricks 2199 into an un-liftable PlanetaryFortress (1450)!
+  (define pf-rt-neg (make-live-bot-runtime #:race 'Terran))
+  (void (step-live-bot-runtime! pf-rt-neg (hash 'frame 4 'race 'Terran 'base-x 36.5 'base-y 36.5)))
+  (fp2:attention-controller-bind-control-group! (rt-attention-controller pf-rt-neg) 4 '(2101 2102 2103 2104 2199) #:append? #f)
+  (define pf-bldgs-only-inmain
+    (map (lambda (b)
+           (if (memv (hash-ref b 'id 0) '(2103 2104))
+               (hash-set b 'type 'orbital-command)
+               b))
+         pf-bldgs))
+  (define res-pf-neg
+    (step-live-bot-runtime!
+     pf-rt-neg
+     (hash 'frame 12000 'engine-mode 'v2 'race 'Terran 'enemy-race 'Zerg 'opponent-requested-race 'Zerg
+           'minerals 1400 'gas 600 'supply-used 110 'supply-cap 150 'mineral-harvesters 50 'gas-harvesters 6
+           'base-x 36.5 'base-y 36.5 'natural-x 62.5 'natural-y 38.5 'third-x 38.5 'third-y 70.5
+           'enemy-x 163.5 'enemy-y 163.5 'ally-units pf-scvs 'ally-buildings pf-bldgs-only-inmain
+           'enemy-units '() 'enemy-buildings '() 'researched-upgrades '() 'pending-upgrades '())))
+  (check-false (findf (lambda (c) (= (fp2:fairplay-unit-cmd-ability-id c) 1450))
+                      (fp2:fairplay-step-result-wire-unit-commands (hash-ref res-pf-neg 'fairplay-step-result))))
+
+  ;; 2. Protoss Nexus Energy Recharge (4126) records 'v2-last-energy-recharge-frame on wire emission,
+  ;;    suppresses 4126 for 1344f (60.0s) while immediately releasing hold-nxs to cast Chrono Boost (3755)!
+  (define er-rt (make-live-bot-runtime #:race 'Protoss))
+  (define (mk-er-obs f)
+    (hash 'frame f 'engine-mode 'v2 'race 'Protoss 'enemy-race 'Terran 'opponent-requested-race 'Terran
+          'minerals 200 'gas 100 'supply-used 38 'supply-cap 54 'mineral-harvesters 22 'gas-harvesters 6
+          'base-x 36.5 'base-y 36.5 'natural-x 62.5 'natural-y 38.5 'third-x 38.5 'third-y 70.5
+          'enemy-x 163.5 'enemy-y 163.5
+          'ally-buildings (list (hash 'id 3101 'type 'nexus 'x 36.5 'y 36.5 'hp 1000.0 'max-hp 1000.0
+                                      'shield 1000.0 'max-shield 1000.0 'energy 65.0 'build-progress 1.0 'order-count 0)
+                                (hash 'id 3102 'type 'gateway 'x 40.5 'y 36.5 'hp 500.0 'max-hp 500.0
+                                      'shield 500.0 'max-shield 500.0 'build-progress 1.0 'powered? #t 'order-count 1 'buffs '())
+                                (hash 'id 3103 'type 'pylon 'x 40.5 'y 33.5 'hp 200.0 'max-hp 200.0 'build-progress 1.0))
+          'ally-units (list (hash 'id 3201 'type 'sentry 'x 38.5 'y 37.5 'hp 40.0 'max-hp 40.0
+                                  'shield 40.0 'max-shield 40.0 'energy 20.0))
+          'enemy-units (list (hash 'id 3901 'type 'marine 'x 46.5 'y 39.5 'hp 45.0 'max-hp 45.0))
+          'enemy-buildings '() 'researched-upgrades '() 'pending-upgrades '()))
+  (step-live-bot-runtime! er-rt (mk-er-obs 2000))
+  (define r-cast1 (step-live-bot-runtime! er-rt (mk-er-obs 2004)))
+  (define cmds-cast1 (fp2:fairplay-step-result-wire-unit-commands (hash-ref r-cast1 'fairplay-step-result)))
+  (define emitted-4126-f
+    (if (findf (lambda (c) (= (fp2:fairplay-unit-cmd-ability-id c) 4126)) cmds-cast1) 2004 2000))
+  (check-equal? (hash-ref (rt-l2-scratch er-rt) 'v2-last-energy-recharge-frame #f) emitted-4126-f)
+  ;; During the 1344f (60.0s) cooldown (f = emitted + 120), 4126 is suppressed AND Chrono Boost (3755) fires!
+  (define r-cd (step-live-bot-runtime! er-rt (mk-er-obs (+ emitted-4126-f 120))))
+  (define cmds-cd (fp2:fairplay-step-result-wire-unit-commands (hash-ref r-cd 'fairplay-step-result)))
+  (check-false (findf (lambda (c) (= (fp2:fairplay-unit-cmd-ability-id c) 4126)) cmds-cd))
+  (check-true (not (eq? (findf (lambda (c) (= (fp2:fairplay-unit-cmd-ability-id c) 3755)) cmds-cd) #f))
+              "Expected Chrono Boost (3755) to fire immediately while 4126 is on its 1344f global cooldown")
+  ;; Once >= 1344f elapses (f = emitted + 1348), 4126 fires again!
+  (define r-ready (step-live-bot-runtime! er-rt (mk-er-obs (+ emitted-4126-f 1348))))
+  (define cmds-ready (fp2:fairplay-step-result-wire-unit-commands (hash-ref r-ready 'fairplay-step-result)))
+  (check-true (not (eq? (findf (lambda (c) (= (fp2:fairplay-unit-cmd-ability-id c) 4126)) cmds-ready) #f))
+              "Expected Energy Recharge (4126) to fire again after >= 1344f cooldown"))

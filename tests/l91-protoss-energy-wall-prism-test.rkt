@@ -493,17 +493,19 @@
      (list sentry-late) '() #:claims (make-spell-claims) #:current-frame 11000 #:owm-tech-entropy 1.10))
   (check-true "sentry-high-owm-entropy-triggers-hallucination-phoenix"
               (and (pair? dirs-high-ent)
-                   (eq? (spell-directive-ability (car dirs-high-ent)) 'hallucination-phoenix)
+                   (not (not (memq (spell-directive-ability (car dirs-high-ent))
+                                   '(hallucination-oracle hallucination-phoenix))))
                    (eq? (spell-directive-pattern-name (car dirs-high-ent)) 'sentry-owm-entropy-hallucination-scout)))
 
-  ;; Main-Army Negative Guard: High entropy NEVER burns Sentry energy on Phoenix scout when enemies are <= 18t!
+  ;; Main-Army Negative Guard: High entropy NEVER burns Sentry energy on recon hallucination when enemies are <= 18t!
   (define dirs-combat-neg
     (plan-protoss-spellcaster-micro
      (list sentry-late)
      (list (hasheq 'id 1070 'type 'hydralisk 'x 72.0 'y 60.0 'hp 90.0 'max-hp 90.0))
      #:claims (make-spell-claims) #:current-frame 11000 #:owm-tech-entropy 1.40))
   (check-true "sentry-entropy-scout-negative-guard-in-combat"
-              (not (ormap (lambda (d) (eq? (spell-directive-ability d) 'hallucination-phoenix))
+              (not (ormap (lambda (d) (memq (spell-directive-ability d)
+                                            '(hallucination-oracle hallucination-phoenix)))
                           dirs-combat-neg))))
 
 (printf "l91-protoss-energy-wall-prism-test: ~a/~a passed (~a failed)\n"

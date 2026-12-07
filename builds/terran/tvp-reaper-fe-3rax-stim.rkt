@@ -40,6 +40,6 @@
   #:handoff
   (#:at (all-steps-started?)
    #:comp ([marine 0.40] [marauder 0.25] [medivac 0.15] [siege-tank 0.10] [viking-fighter 0.05] [ghost 0.05])
-   #:tech-chain (starport-reactor armory ghost-academy)
+   #:tech-chain (starport-reactor ghost-academy armory)
    #:upgrades (terran-infantry-weapons-1 combat-shield concussive-shells
                terran-infantry-armor-1 terran-infantry-weapons-2 personal-cloaking)))

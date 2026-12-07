@@ -1824,7 +1824,7 @@
              (values acc cnt))))
      ;; When live tracker (`tr`) is active and ZERO enemy air/Colossus remain (`not cap-air-15?`,
      ;; `not combat-air-25?`, `not splash-9.5?`), landed Assault Vikings fighting in a squad
-     ;; (`local-ally-cnt >= 2`) MUST NOT lift off (`405`) into weaponless Fighter mode — only lift
+     ;; (`local-ally-cnt >= 2`) MUST NOT lift off (`405`) into weaponless Fighter mode; only lift
      ;; off for air/Colossus, ground splash, or solo low-HP!
      (define zero-air-squad-cleanup?
        (and tr
@@ -2654,7 +2654,7 @@
   (plan-marauder-concussive-targets/list marauders enemy-units tr current-frame researched?))
 
 ;; =============================================================================
-;; 6. Counter-Unit-Mode Micro (`plan-counter-unit-mode-micro` — Wave 1C)
+;; 6. Counter-Unit-Mode Micro (`plan-counter-unit-mode-micro` - Wave 1C)
 ;; =============================================================================
 
 (: COUNTER-CYCLONE-TETHER-BREAK-TARGET Float)
@@ -3272,14 +3272,28 @@
      2.5]
     [else 2.0]))
 
-(: select-widow-mine-cluster-target (->* (Any (Listof Any)) (#:max-range Float) (Option Any)))
+(: select-widow-mine-cluster-target
+   (->* (Any (Listof Any)) (#:max-range Float #:ally-units (Listof Any)) (Option Any)))
 (define (select-widow-mine-cluster-target wm-u enemy-units
-                                          #:max-range [max-range (+ (sc2-spell-cast-range 'widow-mine-splash 5.0) 0.25)])
+                                          #:max-range [max-range (+ (sc2-spell-cast-range 'widow-mine-splash 5.0) 0.25)]
+                                          #:ally-units [ally-units '()])
+  (define wm-tag (u-tag wm-u))
   (define wx (u-x wm-u))
   (define wy (u-y wm-u))
   (define max-r2 (* max-range max-range))
   (define splash-r (sc2-spell-effect-radius 'widow-mine-splash 1.5))
   (define splash-r2 (* splash-r splash-r))
+  (define ff-splash-r2 (* 1.75 1.75)) ; physics: 1.75t LotV Sentinel Missile friendly splash radius squared
+  (define live-ff-allies
+    (if (null? ally-units)
+        '()
+        (for/list : (Listof Any)
+                  ([a (in-list ally-units)]
+                   #:when (and (hash? a)
+                               (u-alive? a)
+                               (not (= (u-tag a) wm-tag))
+                               (not (memq (exact-unit-type a) '(widow-mine widow-mine-burrowed)))))
+          a)))
   (define valid-enemies
     (for/list : (Listof Any)
               ([e (in-list enemy-units)]
@@ -3309,7 +3323,8 @@
      (define has-workers? (> w-cnt 0))
      (define wcx (if has-workers? (/ w-sx (->float w-cnt)) wx))
      (define wcy (if has-workers? (/ w-sy (->float w-cnt)) wy))
-     (for/fold ([best-e : (Option Any) #f] [best-sc : Float -1.0] #:result best-e)
+     (define init-min-sc : Float (if (pair? live-ff-allies) 0.0 -1.0)) ; governor-param: >0 net splash utility required when allies passed
+     (for/fold ([best-e : (Option Any) #f] [best-sc : Float init-min-sc] #:result best-e)
                ([cand (in-list in-range-enemies)])
        (define cx (u-x cand))
        (define cy (u-y cand))
@@ -3322,12 +3337,19 @@
            (if (<= (+ (* dx dx) (* dy dy)) splash-r2)
                (+ s (widow-mine-splash-target-weight other (exact-unit-type other)))
                s)))
+       (define ally-splash-pen
+         (for/fold ([p : Float 0.0]) ([ally (in-list live-ff-allies)])
+           (define adx (- cx (u-x ally)))
+           (define ady (- cy (u-y ally)))
+           (if (<= (+ (* adx adx) (* ady ady)) ff-splash-r2)
+               (+ p (* 2.6 (widow-mine-splash-target-weight ally (exact-unit-type ally)))) ; governor-param: 2.6x friendly-Bio splash penalty
+               p)))
        ;; Bonus for directly targeting a worker near the worker-cluster centroid (avoids edge misses)
        (define centroid-bonus
          (if (and has-workers? is-worker?)
              (max 0.0 (- 1.5 (* 0.35 (dist-2d cx cy wcx wcy))))
              0.0))
-       (define total-sc (+ cluster-val centroid-bonus (if is-worker? 0.5 0.0)))
+       (define total-sc (- (+ cluster-val centroid-bonus (if is-worker? 0.5 0.0)) ally-splash-pen))
        (if (> total-sc best-sc)
            (values cand total-sc)
            (values best-e best-sc)))]))
